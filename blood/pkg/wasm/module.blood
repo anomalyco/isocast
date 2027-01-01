@@ -1,0 +1,151 @@
+namespace wasm
+
+/// Numeric wasm32. Limits apply before expanding any compact representation.
+pub const MAX_BYTES: u64 = 64 * 1024 * 1024
+pub const CALL_FUEL: u64 = 5_000_000
+priv const PAGE: u64 = 65536
+priv const NONE: u64 = std.u64.MAX
+// 49152 slots and 4096 two-word continuations fit in 512 KiB.
+priv const SLOTS: u64 = 49152
+priv const FRAMES: u64 = 4096
+priv const MAX_CODE: u64 = 524288
+
+@derive(Copy, Eq) pub enum Error {
+    BadHeader, Truncated, BadLeb, BadUtf8, BadSection, BadCount, BadType,
+    Unsupported(u64), ImportDenied, BadIndex, DuplicateExport, MissingExport,
+    BadAlignment, BadControl, TypeMismatch, ImmutableGlobal, BadInitializer,
+    Limit, MemoryLimit, TableLimit, StackLimit, OutOfFuel, Unreachable,
+    MemoryBounds, TableBounds, IndirectCall, DivideByZero, IntegerOverflow,
+    InvalidConversion, HostTrap, Deadline,
+}
+
+pub const I32: u8 = 0x7f
+pub const I64: u8 = 0x7e
+pub const F32: u8 = 0x7d
+pub const F64: u8 = 0x7c
+pub const V128: u8 = 0x7b
+
+/// A signature has up to 32 logical values per side. Keep the two-bit
+/// scalar encoding and mark v128 positions separately. Only vectors take
+/// a second word on the stack (low 64 bits first, no alignment holes).
+@derive(Copy, Eq) priv struct Types { n: u8 = 0, words: u8 = 0, vectors: u32 = 0, bits: u64 = 0 }
+@derive(Copy, Eq) pub struct Signature { priv args: Types, priv results: Types }
+
+priv fn word_count(t: Types) -> u64 { t.words.to_u64() }
+
+priv fn append_kind(mut t: Types, kind: u8) {
+    if kind == V128 { t.vectors |= 1u32 << t.n.to_u32(); t.words += 1 }
+    else { t.bits |= (kind & 3).to_u64() << (t.n.to_u64() * 2) }
+    t.n += 1
+    t.words += 1
+}
+
+priv fn kind_at(t: Types, i: u64) -> u8 {
+    if (t.vectors >> i.to_u32()) & 1 != 0 { return V128 }
+    F64 | ((t.bits >> (i * 2)) & 3).to_u8()
+}
+
+priv fn Types.matches(t: Types, kinds: [u8]) -> bool {
+    if t.n.to_u64() != kinds.len() { return false }
+    for i in 0..t.n.to_u64() { if kind_at(t, i) != kinds[i] { return false } }
+    true
+}
+
+pub fn Signature.matches(s: Signature, args: [u8], results: [u8]) -> bool {
+    s.args.matches(args) && s.results.matches(results)
+}
+
+/// `bind` runs during validation. Return an opaque import id only for
+/// supported names AND signatures. A call gets the larger of its argument
+/// and result spans in words, with v128 flattened low then high. Write
+/// results starting at word zero.
+pub trait Host {
+    fn bind(h: Self, module_name: str, name: str, sig: Signature) -> Option<u64>
+    fn invoke(mut h: Self, id: u64, mut mem: [u8], mut slots: [u64], mut fuel: u64) fails { Error }
+}
+
+@derive(Copy) pub struct Closed {}
+impl Host for Closed {
+    fn bind(_h: Self, _module_name: str, _name: str, _sig: Signature) -> Option<u64> { .None }
+    fn invoke(mut _h: Self, _id: u64, mut _mem: [u8], mut _slots: [u64], mut _fuel: u64) fails { Error } {
+        fail .ImportDenied
+    }
+}
+
+@derive(Copy) priv struct Function {
+    sig: Signature, entry: u64 = 0, locals: u64 = 0, extent: u64 = 0,
+}
+@derive(Copy) priv struct Global { kind: u8, writable: bool, bits: u64, hi: u64 }
+priv struct Export { name: str, kind: u8, index: u64 }
+@derive(Copy) priv struct Frame { pc: u64, base: u64 }
+@derive(Copy) priv struct Label { pc: u64, dest: u64, count: u64 }
+
+/// `top` is the statically validated stack height before this instruction,
+/// relative to the start of the function's locals. The 0xfc prefix uses
+/// code 0x100 + subopcode. The vector forms of select/local/global use
+/// 0x11b and 0x120..0x124. SIMD subopcodes start at SIMD.
+priv const SIMD: u64 = 0x200
+@derive(Copy) priv struct Op { code: u64, top: u64, arg: u64 = 0, extra: u64 = 0 }
+
+pub struct Instance {
+    priv types: Vec<Signature> = [],
+    priv funcs: Vec<Function> = [],
+    priv imports: u64 = 0,
+    priv globals: Vec<Global> = [],
+    priv exports: Vec<Export> = [],
+    priv start: u64 = NONE,
+    priv has_mem: bool = false,
+    priv pages: u64 = 0,
+    priv mem: Vec<u8> = [],
+    priv has_table: bool = false,
+    priv table: Vec<u64> = [],
+    priv elements: Vec<Vec<u64>> = [],
+    priv data_count: u64 = NONE,
+    priv data: Vec<Vec<u8>> = [],
+    priv code: Vec<Op> = [],
+    priv labels: Vec<Label> = [],
+    priv arms: Vec<u64> = [],
+    priv slots: Vec<u64> = [],
+    priv frames: Vec<Frame> = [],
+    priv returned: u64 = 0,
+    priv deadline_ns: u64 = 0,
+}
+
+/// Absolute monotonic deadline from std.perf.now_ns(), or zero for fuel
+/// only. It persists across calls so start, lowering and post-return can
+/// share a deadline. Discard a trapped instance, as for OutOfFuel.
+pub fn Instance.set_deadline_ns(mut v: Instance, deadline: u64) { v.deadline_ns = deadline }
+
+@cold
+priv fn check_time(deadline: u64) fails { Error } {
+    if deadline != 0 && std.perf.now_ns() >= deadline { fail .Deadline }
+}
+
+pub fn Instance.memory(v: Instance) -> [u8] { v.mem.view_of() }
+
+/// Borrow exactly a checked region. Handles arbitrary host offsets too.
+pub fn Instance.region(mut v: Instance, at: u64, size: u64) -> [u8] fails { Error } {
+    if at > v.mem.len() || size > v.mem.len() - at { fail .MemoryBounds }
+    v.mem.slice_mut(at, at + size)
+}
+
+pub fn Instance.exports_memory(v: Instance, name: str) -> bool {
+    for e in v.exports { if e.kind == 2 && e.name == name { return true } }
+    false
+}
+
+pub fn Instance.function(v: Instance, name: str, args: [u8], results: [u8]) -> u64 fails { Error } {
+    for e in v.exports {
+        if e.name == name {
+            if e.kind != 0 || !v.funcs[e.index].sig.matches(args, results) { fail .TypeMismatch }
+            return e.index
+        }
+    }
+    fail .MissingExport
+}
+
+/// Word index, as for call arguments. A v128 result occupies two words.
+pub fn Instance.result(v: Instance, index: u64) -> u64 fails { Error } {
+    if index >= v.returned { fail .BadIndex }
+    v.slots[index]
+}

@@ -269,3 +269,65 @@ test "DNS-SD joins compressed split replies, rejects loops and expires goodbyes"
     more.put_u16_be(12, 0xc00c)
     assert answers(more.view_of(), 0).is_none()
 }
+
+priv fn advertise_deadline(start: u64, secs: Option<u64>) -> u64 fails { CommandError } {
+    let .Some(s) = secs else { return std.u64.MAX }
+    if s > 2592000 { fail invalid_arg("--seconds: expected at most 2592000") }
+    start.saturating_add(s * 1000000000)
+}
+
+/// Advertise a test engine through the OS responder until Ctrl-C or --seconds.
+/// Local-only development helper: uses Bonjour on macOS; refuses on Linux and
+/// Windows where OS registration requires Avahi D-Bus or Windows DNS-SD.
+priv fn debug_advertise_command(mut ctx: Ctx, p: Params) -> u8
+    needs { CtlHost, std.os.Libc, std.sys.Env, std.sys.Random, std.sys.Clock }
+    fails { CommandError }
+{
+    if ctx.conn.target.is_some() {
+        fail invalid_arg("debug advertise is local-only; select --engine local")
+    }
+    let name = arg_strval(p, "name")
+    if name.is_empty() || name.len() > 63 { fail invalid_arg("--name: expected 1..63 bytes") }
+    for i in 0..name.len() {
+        if name.byte(i) < 32 || name.byte(i) == 127 { fail invalid_arg("--name: control characters not allowed") }
+    }
+    let port_u64 = arg_get(p, "port").as_u64() ?? fail invalid_arg("--port is required")
+    if port_u64 == 0 || port_u64 > 65535 { fail invalid_arg("--port: expected 1..65535") }
+    let port = port_u64.to_u16()
+    let id = arg_get(p, "id").as_str() ?? "debug"
+    if id.len() > 200 { fail invalid_arg("--id: expected at most 200 bytes") }
+    let start = std.sys.Clock.now()
+    let until = advertise_deadline(start, arg_get(p, "seconds").as_u64())?
+
+    if std.os.target() is .MacOs {
+        if Native.signals() != 0 { fail failed("cannot install signal handlers") }
+        if Native.mdns_register(std.bytes.of_str(name).view_of(), port, std.bytes.of_str(id).view_of()) != 0 {
+            fail failed("Bonjour registration failed")
+        }
+        defer Native.mdns_unregister()
+        if ctx.g.json {
+            let info = object([("advertising", js(name)), ("service", js("_isocast._tcp")), ("port", ju(port_u64))])
+            let rc = emit_value(mut ctx, "debug advertise", info, false)
+            if rc != EXIT_OK { return rc }
+        } else {
+            let rc = emit_text(mut ctx, "Advertising \"$name\" (_isocast._tcp) on port $port_u64; Ctrl-C to stop.\n")
+            if rc != EXIT_OK { return rc }
+        }
+        while Native.interrupted() == 0 && std.sys.Clock.now() < until {
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        if !ctx.g.json { return emit_text(mut ctx, "Stopped advertising.\n") }
+        return EXIT_OK
+    }
+
+    if std.os.linux() {
+        fail failed("debug advertise is supported only on macOS (Bonjour); on Linux use avahi-publish-service or pair by address")
+    }
+    fail failed("debug advertise is supported only on macOS (Bonjour); on Windows pair by address")
+}
+
+test "debug advertise bounds --seconds against nanosecond overflow" {
+    assert advertise_deadline(100, .None)? == std.u64.MAX
+    assert advertise_deadline(100, .Some(5))? == 5000000100
+    assert (try advertise_deadline(100, .Some(2592001))).is_err()
+}

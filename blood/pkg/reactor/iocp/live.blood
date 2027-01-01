@@ -22,6 +22,8 @@ pub shareable extern service Sys {
     priv fn wake(key: u64) -> i32 = "blood_iocp_wake"
     priv fn add(key: u64, kind: i32, addr: Address, path: [u8], opts: Options, mut id: u64) -> i32 = "blood_iocp_add"
     priv fn info(key: u64, id: u64, mut addr: Address, mut opts: Options, mut path: [u8]) -> i32 = "blood_iocp_info"
+    priv fn peer(key: u64, id: u64, mut addr: Address) -> i32 = "blood_iocp_peer"
+    priv fn interfaces(mut rows: [reactor.NativeInterface]) -> u64 = "blood_iocp_interfaces"
     priv fn remove(key: u64, id: u64) -> i32 = "blood_iocp_remove"
     priv fn interest(key: u64, id: u64, mask: i32) -> i32 = "blood_iocp_interest"
     priv fn send(key: u64, id: u64, addr: Address, a: [u8], b: [u8], mut count: u64) -> i32 = "blood_iocp_send"
@@ -129,6 +131,17 @@ pub layer Live: reactor.Reactor needs { Sys } {
         if a.family != 0 { return decode(a)? }
         if a.port > 256 { fail .Invalid }
         .Unix(std.text.from_utf8_slice(path[0..a.port.to_u64()]) catch { std.Malformed { .. } => fail .Invalid })
+    }
+    fn peer_addr(l: reactor.Loop, handle: u64) -> reactor.Addr fails { reactor.Error } {
+        let a = Address.default()
+        check(Sys.peer(l.key(issuer)?, handle, mut a))?
+        decode(a)?
+    }
+    fn interfaces() -> Vec<(std.sys.IpAddr, u8)> {
+        let rows = [reactor.NativeInterface.default(); 128]
+        let n = Sys.interfaces(mut rows)
+        if n > rows.len() { return [] }
+        reactor.decode_interfaces(rows[0..n])
     }
     fn socket_options(l: reactor.Loop, handle: u64) -> reactor.SocketOptions fails { reactor.Error } {
         let a = Address.default()
@@ -241,6 +254,49 @@ test "wake from another thread, wake before sleep, and timeout" {
         let start = std.sys.Clock.now()
         if !((try reactor.Reactor.poll(mut l, 5, mut out)) is .Ok(1) && out[0] is .Timeout) { fail reactor.Error.Invalid }
         if !(std.sys.Clock.now() - start >= 4_000_000) { fail reactor.Error.Invalid }
+    }
+}
+
+test "resets queued before TCP accept leave the listener and established session usable" {
+    provide { Sys, Live, std.os.Libc, std.sys.Net.Live } {
+        let l = reactor.Reactor.open(reactor.Config { max_conns: 16 })?
+        defer reactor.Reactor.close(move l)
+        let listener = reactor.Reactor.listen_tcp(mut l, "127.0.0.1", 0)?
+        let dst = std.sys.SocketAddr.localhost(reactor.Reactor.local_addr(l, listener)?.port()?)
+        let timeout: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 2, nsec: 0 })
+        let first = std.sys.Net.connect(dst, timeout)?
+        defer std.sys.Net.close_quiet(move first)
+        let events = [reactor.Event.Timeout; 16]
+        let _ = reactor.Reactor.poll(mut l, 1000, mut events)?
+        let .Accepted { conn: established, .. } = events[0] else { fail reactor.Error.Invalid }
+        // No poll until all eight abortive closes have reached the backlog.
+        for _ in 0..8 {
+            let fd = std.sys.Net.connect(dst, timeout)?
+            defer std.sys.Net.close_quiet(move fd)
+            // Winsock linger is a pair of 16-bit fields: enabled, zero timeout.
+            std.os.set_option(fd, std.os.SOL_SOCKET, 0x80, 1)?
+        }
+        let fresh = std.sys.Net.connect(dst, timeout)?
+        defer std.sys.Net.close_quiet(move fresh)
+        std.sys.Net.send(first, b"a")?
+        std.sys.Net.send(fresh, b"b")?
+        let old_ok = false
+        let new_ok = false
+        for _ in 0..24 {
+            let n = reactor.Reactor.poll(mut l, 100, mut events)?
+            for j in 0..n {
+                if events[j] is .Closed { conn, .. } && (conn == listener || conn == established) { fail reactor.Error.Invalid }
+                if events[j] is .Readable { conn } {
+                    let byte = [0u8; 1]
+                    if (try reactor.Reactor.read(mut l, conn, mut byte)) is .Ok(.Bytes(1)) {
+                        if conn == established { old_ok = byte[0] == 'a' }
+                        else { new_ok = byte[0] == 'b' }
+                    }
+                }
+            }
+            if old_ok && new_ok { break }
+        }
+        if !old_ok || !new_ok { fail reactor.Error.Invalid }
     }
 }
 

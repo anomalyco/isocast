@@ -1,65 +1,232 @@
 namespace layout
 
+pub const DEFAULT_SPRING_STIFFNESS: f32 = 170.0
+pub const DEFAULT_SPRING_DAMPING: f32 = 26.0
+pub const DEFAULT_SPRING_MASS: f32 = 1.0
+priv const MAX_SPRING_SECS: f64 = 10.0
+
+@derive(Copy, Eq) pub enum StepPosition { Start, End, Both, None }
+
 @derive(Copy) pub enum Easing {
     Linear, EaseIn, EaseOut, EaseInOut, CubicBezier(f32, f32, f32, f32),
+    Steps { count: u32, position: StepPosition },
     Spring { stiffness: f32, damping: f32, mass: f32 }
 }
-priv fn cubic(a: f32, b: f32, u: f32) -> f32 {
-    let v = 1.0 - u
-    u * (3.0 * v * (v * a + u * b) + u * u)
-}
-// Invert the time curve with bracketed Newton steps, falling back to bisection.
-priv fn bezier(t: f32, a: f32, b: f32, c: f32, d: f32) -> f32 {
-    let x = unit(a)
-    let y = unit(c)
-    let lo = 0.0f32
-    let hi = 1.0f32
-    let u = t
-    for i in 0..24 {
-        let error = cubic(x, y, u) - t
-        if error.abs() < 0.0000001 { break }
-        if error > 0.0 { hi = u } else { lo = u }
-        let v = 1.0 - u
-        let slope = 3.0 * (v * v * x + 2.0 * v * u * (y - x) + u * u * (1.0 - y))
-        let next = if i < 8 && slope > 0.000001 { u - error / slope } else { lo }
-        u = if next > lo && next < hi { next } else { (lo + hi) * 0.5 }
-    }
-    finite(cubic(finite(b), finite(d), u))
+
+priv fn bezier_coeffs(p1: f64, p2: f64) -> (f64, f64, f64) {
+    let c = 3.0 * p1
+    let b = 3.0 * (p2 - p1) - c
+    (1.0 - c - b, b, c)
 }
 
-// Unit step, initially at rest. In the overdamped case use the product of
-// the roots to recover the slow pole without subtracting near-equal rates.
-priv fn spring(t: f32, stiffness: f32, damping: f32, mass: f32) -> f32 {
-    if size(stiffness) == 0.0 || size(mass) == 0.0 || !damping.is_finite() || damping < 0.0 { return t }
-    let m = mass.to_f64()
-    let k = stiffness.to_f64() / m
-    let a = damping.to_f64() / (2.0 * m)
-    let s = t.to_f64()
-    let q = k - a * a
-    let remaining = if q.abs() <= k * 0.00000001 {
-        (-a * s).exp() * (1.0 + a * s)
-    } else if q > 0.0 {
-        let w = q.sqrt()
-        let (sn, cs) = (w * s).sin_cos()
-        (-a * s).exp() * (cs + a / w * sn)
-    } else {
-        let fast = a + (-q).sqrt()
-        let slow = k / fast
-        (fast * (-slow * s).exp() - slow * (-fast * s).exp()) / (fast - slow)
+// Invert the time curve with Newton steps, falling back to bisection in f64.
+priv fn bezier(t: f32, a: f32, b: f32, c: f32, d: f32) -> f32 {
+    let x1 = unit(a).to_f64()
+    let y1 = finite(b).to_f64()
+    let x2 = unit(c).to_f64()
+    let y2 = finite(d).to_f64()
+    let x = unit(t).to_f64()
+    let (ax, bx, cx) = bezier_coeffs(x1, x2)
+    let (ay, by, cy) = bezier_coeffs(y1, y2)
+    let s = x
+    for _ in 0..8 {
+        let error = ((ax * s + bx) * s + cx) * s - x
+        if error.abs() < 0.000000001 && s >= 0.0 && s <= 1.0 {
+            return finite((((ay * s + by) * s + cy) * s).to_f32())
+        }
+        let slope = (3.0 * ax * s + 2.0 * bx) * s + cx
+        if slope.abs() < 0.000000001 { break }
+        s -= error / slope
     }
-    finite((1.0 - remaining).to_f32())
+    let lo = 0.0
+    let hi = 1.0
+    s = x
+    for _ in 0..64 {
+        let at = ((ax * s + bx) * s + cx) * s
+        if (at - x).abs() < 0.000000001 { break }
+        if at < x { lo = s } else { hi = s }
+        s = (lo + hi) * 0.5
+    }
+    finite((((ay * s + by) * s + cy) * s).to_f32())
 }
-/// One normalized second, with exact endpoints. Overshoot is allowed for geometry.
+
+priv fn bezier_slope(t: f32, a: f32, b: f32, c: f32, d: f32) -> f32 {
+    let h = 0.001f32
+    let lo = (t - h).max(0.0)
+    let hi = (t + h).min(1.0)
+    if (hi - lo).abs() < 0.000001 { return 0.0 }
+    finite((bezier(hi, a, b, c, d) - bezier(lo, a, b, c, d)) / (hi - lo))
+}
+
+priv fn stepped(count: u32, position: StepPosition, t: f32) -> f32 {
+    let steps = std.num.max(count, 1u32).to_f32()
+    let step = (t * steps).floor()
+    if position is .Start | .Both { step += 1.0 }
+    let jumps = match position {
+        .Start | .End => steps,
+        .Both => steps + 1.0,
+        .None => (steps - 1.0).max(1.0)
+    }
+    finite(step.min(jumps) / jumps)
+}
+
+/// Exact analytic damped harmonic oscillator solution for
+/// m*x'' + c*x' + k*(x - target) = 0 with initial conditions (x0, v0) at t = 0.
+/// Returns (value, velocity) at t_sec.
+pub fn spring_eval(stiffness: f32, damping: f32, mass: f32, t_sec: f32, x0: f32, v0: f32, target: f32) -> (f32, f32) {
+    if !t_sec.is_finite() || t_sec <= 0.0 {
+        return (if x0.is_finite() { x0 } else { 0.0 }, if v0.is_finite() { v0 } else { 0.0 })
+    }
+    let k = stiffness.to_f64()
+    let c = damping.to_f64()
+    let m = mass.to_f64()
+    let x0_d = x0.to_f64()
+    let v0_d = v0.to_f64()
+    let target_d = target.to_f64()
+    if !k.is_finite() || !c.is_finite() || !m.is_finite() || k <= 0.0 || c <= 0.0 || m <= 0.0
+        || !x0_d.is_finite() || !v0_d.is_finite() || !target_d.is_finite() {
+        return (if target.is_finite() { target } else { 0.0 }, 0.0)
+    }
+    let t = t_sec.to_f64()
+    let y0 = x0_d - target_d
+    let omega0 = (k / m).sqrt()
+    let zeta = c / (2.0 * (k * m).sqrt())
+    let crit_eps = 0.000001
+    let (y, dy): (f64, f64) = if zeta < 1.0 - crit_eps {
+        let decay_exp = -zeta * omega0 * t
+        if decay_exp < -700.0 {
+            (0.0, 0.0)
+        } else {
+            let decay = decay_exp.exp()
+            let wd = omega0 * (1.0 - zeta * zeta).sqrt()
+            let a = y0
+            let b = (v0_d + zeta * omega0 * y0) / wd
+            let (sn, cs) = (wd * t).sin_cos()
+            let yy = decay * (a * cs + b * sn)
+            let dyy = decay * ((-zeta * omega0 * a + wd * b) * cs + (-zeta * omega0 * b - wd * a) * sn)
+            (yy, dyy)
+        }
+    } else if zeta <= 1.0 + crit_eps {
+        let decay_exp = -omega0 * t
+        if decay_exp < -700.0 {
+            (0.0, 0.0)
+        } else {
+            let decay = decay_exp.exp()
+            let a = y0
+            let b = v0_d + omega0 * y0
+            let poly = a + b * t
+            let yy = decay * poly
+            let dyy = decay * (b - omega0 * poly)
+            (yy, dyy)
+        }
+    } else {
+        // Vieta's identity (r1 * r2 = k / m) avoids catastrophic cancellation at large zeta.
+        let s = omega0 * (zeta * zeta - 1.0).sqrt()
+        let r2 = -zeta * omega0 - s
+        let r1 = (k / m) / r2
+        let c1 = (v0_d - r2 * y0) / (r1 - r2)
+        let c2 = y0 - c1
+        let e1 = if r1 * t < -700.0 { 0.0 } else { (r1 * t).exp() }
+        let e2 = if r2 * t < -700.0 { 0.0 } else { (r2 * t).exp() }
+        (c1 * e1 + c2 * e2, c1 * r1 * e1 + c2 * r2 * e2)
+    }
+    let out_x = (target_d + y).to_f32()
+    let out_v = dy.to_f32()
+    (if out_x.is_finite() { out_x } else { finite(target) }, if out_v.is_finite() { out_v } else { 0.0 })
+}
+
+/// Energy-envelope settling check: sqrt((x - target)^2 + (m/k)*v^2) <= pos_tol and |v| <= vel_tol.
+pub fn spring_settled(stiffness: f32, damping: f32, mass: f32, x: f32, v: f32, target: f32, pos_tol: f32, vel_tol: f32) -> bool {
+    let dx = x.to_f64() - target.to_f64()
+    let dv = v.to_f64()
+    let k = stiffness.to_f64()
+    let c = damping.to_f64()
+    let m = mass.to_f64()
+    if !k.is_finite() || !c.is_finite() || !m.is_finite() || k <= 0.0 || c <= 0.0 || m <= 0.0
+        || !dx.is_finite() || !dv.is_finite() {
+        return true
+    }
+    let max_excursion = (dx * dx + (m / k) * dv * dv).sqrt()
+    max_excursion <= pos_tol.to_f64() && dv.abs() <= vel_tol.to_f64()
+}
+
+/// Deterministic settling duration in seconds for a unit spring step (0 -> 1, v0 = 0)
+/// to stay within 1e-3 of 1.0, capped at 10 s.
+pub fn spring_settling_secs(stiffness: f32, damping: f32, mass: f32) -> f32 {
+    let tol = 0.001
+    let k = stiffness.to_f64()
+    let c = damping.to_f64()
+    let m = mass.to_f64()
+    if !k.is_finite() || !c.is_finite() || !m.is_finite() || k <= 0.0 || c <= 0.0 || m <= 0.0 {
+        return 0.0
+    }
+    let omega0 = (k / m).sqrt()
+    let zeta = c / (2.0 * (k * m).sqrt())
+    let secs = if zeta < 1.0 - 0.000001 {
+        let amp = 1.0 / (1.0 - zeta * zeta).sqrt()
+        (amp / tol).ln() / (zeta * omega0)
+    } else if zeta <= 1.0 + 0.000001 {
+        let u = 10.0
+        for _ in 0..8 {
+            let f = (1.0 + u) * (-u).exp() - tol
+            let df = -u * (-u).exp()
+            if df.abs() < 1e-18 { break }
+            u -= f / df
+        }
+        u / omega0
+    } else {
+        let s = omega0 * (zeta * zeta - 1.0).sqrt()
+        let r2 = -zeta * omega0 - s
+        let r1 = (k / m) / r2
+        let c1 = (-r2 / (r1 - r2)).abs().max(1.0)
+        (c1 / tol).ln() / (-r1)
+    }
+    if !secs.is_finite() { return 0.0 }
+    secs.clamp(0.001, MAX_SPRING_SECS).to_f32()
+}
+
+/// Normalized easing over [0, 1]. Named curves use cubic formulas; cubic Bezier
+/// and underdamped springs may overshoot 0 and 1.
 pub fn Easing.sample(e: Easing, progress: f32) -> f32 {
     let t = unit(progress)
-    if t == 0.0 || t == 1.0 { return t }
     match e {
-        .Linear => t, .EaseIn => t * t, .EaseOut => t * (2.0 - t),
-        .EaseInOut => if t < 0.5 { 2.0 * t * t } else { 1.0 - 2.0 * (1.0 - t) * (1.0 - t) },
-        .CubicBezier(a, b, c, d) => bezier(t, a, b, c, d),
-        .Spring { stiffness, damping, mass } => spring(t, stiffness, damping, mass)
+        .Linear => t,
+        .EaseIn => t * t * t,
+        .EaseOut => { let v = 1.0 - t; 1.0 - v * v * v },
+        .EaseInOut => if t < 0.5 { 4.0 * t * t * t } else { let u = -2.0 * t + 2.0; 1.0 - u * u * u / 2.0 },
+        .CubicBezier(a, b, c, d) => if t == 0.0 || t == 1.0 { t } else { bezier(t, a, b, c, d) },
+        .Steps { count, position } => stepped(count, position, t),
+        .Spring { stiffness, damping, mass } => {
+            if t <= 0.0 {
+                0.0
+            } else if t >= 1.0 {
+                1.0
+            } else {
+                let duration = spring_settling_secs(stiffness, damping, mass)
+                finite(spring_eval(stiffness, damping, mass, t * duration, 0.0, 0.0, 1.0).0)
+            }
+        }
     }
 }
+
+/// Instantaneous rate d(sample(t))/dt over normalized time t in [0, 1].
+pub fn Easing.derivative(e: Easing, progress: f32) -> f32 {
+    let t = unit(progress)
+    match e {
+        .Linear => 1.0,
+        .EaseIn => 3.0 * t * t,
+        .EaseOut => 3.0 * (1.0 - t) * (1.0 - t),
+        .EaseInOut => if t < 0.5 { 12.0 * t * t } else { 12.0 * (1.0 - t) * (1.0 - t) },
+        .CubicBezier(a, b, c, d) => bezier_slope(t, a, b, c, d),
+        .Steps { .. } => 0.0,
+        .Spring { stiffness, damping, mass } => {
+            let duration = spring_settling_secs(stiffness, damping, mass)
+            let (_, v) = spring_eval(stiffness, damping, mass, t * duration, 0.0, 0.0, 1.0)
+            finite(v * duration)
+        }
+    }
+}
+
 @derive(Copy, Eq) pub struct Pose {
     pub rect: Rect = Rect {}, pub opacity: f32 = 1.0, pub rotation_rad: f32 = 0.0,
     pub corner_radius: f32 = 0.0, pub scale_x: f32 = 1.0, pub scale_y: f32 = 1.0
@@ -191,24 +358,97 @@ pub fn eval_transition(from_items: [Item], to_items: [Item], kind: Transition, p
     out
 }
 
-test "time inversion, flat tangents, spring regimes and unsorted keyframes" {
-    let ease = Easing.CubicBezier(0.25, 0.1, 0.25, 1.0)
-    assert (ease.sample(0.5) - 0.802403).abs() < 0.00001
-    assert (Easing.CubicBezier(1.0, 0.0, 0.0, 1.0).sample(0.5) - 0.5).abs() < 0.00001
-    for d in [8.0f32, 20.0, 30.0] {
-        let e = Easing.Spring { stiffness: 100.0, damping: d, mass: 1.0 }
-        let expected = if d == 8.0 { 1.218883f32 } else if d == 20.0 { 0.908422f32 } else { 0.745938f32 }
-        assert (e.sample(0.4) - expected).abs() < 0.001
-        assert e.sample(0.0) == 0.0 && e.sample(1.0) == 1.0
+test "named cubic curves, cubic bezier, steps and unsorted keyframes match protocol formulas" {
+    // Matches crates/isocast-protocol/src/transition.rs: the_four_names_keep_their_cubic_formulas
+    for i in 0..=100 {
+        let t = i.to_f32() / 100.0
+        assert Easing.Linear.sample(t) == t
+        assert Easing.EaseIn.sample(t) == t * t * t
+        let v = 1.0 - t
+        assert Easing.EaseOut.sample(t) == 1.0 - v * v * v
+        let u = -2.0 * t + 2.0
+        let in_out = if t < 0.5 { 4.0 * t * t * t } else { 1.0 - u * u * u / 2.0 }
+        assert Easing.EaseInOut.sample(t) == in_out
     }
+    // Matches crates/isocast-protocol/src/transition.rs: cubic_beziers_and_steps_are_csss
+    let ease = Easing.CubicBezier(0.25, 0.1, 0.25, 1.0)
+    assert (ease.sample(0.5) - 0.8024034).abs() < 0.00001
+    let straight = Easing.CubicBezier(0.25, 0.25, 0.75, 0.75)
+    for i in 0..=20 {
+        let t = i.to_f32() / 20.0
+        assert (straight.sample(t) - t).abs() < 0.000001
+    }
+    let back = Easing.CubicBezier(0.68, -0.55, 0.27, 1.55)
+    assert back.sample(0.1) < 0.0 && back.sample(0.9) > 1.0
+    assert (Easing.CubicBezier(1.0, 0.0, 0.0, 1.0).sample(0.5) - 0.5).abs() < 0.00001
+    assert Easing.Steps { count: 4, position: .End }.sample(0.0) == 0.0
+    assert Easing.Steps { count: 4, position: .End }.sample(0.24) == 0.0
+    assert Easing.Steps { count: 4, position: .End }.sample(0.25) == 0.25
+    assert Easing.Steps { count: 4, position: .End }.sample(1.0) == 1.0
+    assert Easing.Steps { count: 4, position: .Start }.sample(0.0) == 0.25
+    assert Easing.Steps { count: 4, position: .Start }.sample(0.8) == 1.0
+    assert Easing.Steps { count: 4, position: .Both }.sample(0.0) == 0.2
+    assert Easing.Steps { count: 4, position: .Both }.sample(1.0) == 1.0
+    assert Easing.Steps { count: 4, position: .None }.sample(0.0) == 0.0
+    assert (Easing.Steps { count: 4, position: .None }.sample(0.5) - 2.0f32 / 3.0f32).abs() < 0.000001
+    assert Easing.Steps { count: 4, position: .None }.sample(1.0) == 1.0
+    assert Easing.Steps { count: 0, position: .End }.sample(0.5) == 0.0
+
+    // Unsorted keyframes with cubic EaseIn at x = 0.5 (0.5^3 = 0.125).
     let a = Pose { opacity: 0.0 }
     let z = Pose { rect: rect(40.0, 80.0, 10.0, 10.0), rotation_rad: 2.0, corner_radius: 8.0, scale_x: 3.0 }
     let ks = [Keyframe { t: 3.0, pose: z }, Keyframe { t: 1.0, pose: a, easing: .EaseIn }]
     let p = sample_keyframes(ks, 2.0)
-    assert p.rect.x == 10.0 && p.opacity == 0.25 && p.scale_x == 1.5 && p.rotation_rad == 0.5
-    assert p.corner_radius == 2.0 && sample_keyframes(ks, -1.0) == a && sample_keyframes(ks, 8.0) == z
+    assert p.rect.x == 5.0 && p.opacity == 0.125 && p.scale_x == 1.25 && p.rotation_rad == 0.25
+    assert p.corner_radius == 1.0 && sample_keyframes(ks, -1.0) == a && sample_keyframes(ks, 8.0) == z
     assert sample_keyframes([], 0.0) == Pose {}
 }
+
+test "spring analytic regimes, settling duration and envelope match protocol formulas" {
+    // Matches crates/isocast-protocol/src/transition.rs: spring_analytic_accuracy_across_all_regimes_and_validation
+    // Underdamped: k=100, c=4, m=1 => omega0=10, zeta=0.2, wd=sqrt(96)
+    let (x0, v0) = spring_eval(100.0, 4.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+    assert x0 == 0.0 && v0 == 0.0
+    let wd = 10.0f64 * (1.0f64 - 0.04f64).sqrt()
+    let t_peak = (3.141592653589793f64 / wd).to_f32()
+    let (x_peak, v_peak) = spring_eval(100.0, 4.0, 1.0, t_peak, 0.0, 0.0, 1.0)
+    let want_peak = (1.0f64 + (-2.0f64 * t_peak.to_f64()).exp()).to_f32()
+    assert (x_peak - want_peak).abs() < 0.0001 && x_peak > 1.5 && v_peak.abs() < 0.001
+    let t_cross = (0.5f64 * 3.141592653589793f64 / wd).to_f32()
+    let (x_cross, v_cross) = spring_eval(100.0, 4.0, 1.0, t_cross, 0.0, 0.0, 1.0)
+    assert !spring_settled(100.0, 4.0, 1.0, x_cross, v_cross, 1.0, 0.001, 0.01)
+    let settle = spring_settling_secs(100.0, 4.0, 1.0)
+    let (x_end, v_end) = spring_eval(100.0, 4.0, 1.0, settle, 0.0, 0.0, 1.0)
+    assert (x_end - 1.0).abs() <= 0.002 && v_end.abs() <= 0.02
+
+    // Critically damped: k=100, c=20, m=1 => x(0.1)=1-2*e^-1, v(0.1)=10*e^-1
+    let (xc, vc) = spring_eval(100.0, 20.0, 1.0, 0.1, 0.0, 0.0, 1.0)
+    let want_xc = (1.0f64 - 2.0f64 * (-1.0f64).exp()).to_f32()
+    let want_vc = (10.0f64 * (-1.0f64).exp()).to_f32()
+    assert (xc - want_xc).abs() < 0.00001 && (vc - want_vc).abs() < 0.0001
+    for i in 0..=100 {
+        let (x, _) = spring_eval(100.0, 20.0, 1.0, i.to_f32() * 0.01, 0.0, 0.0, 1.0)
+        assert x <= 1.000001
+    }
+
+    // Overdamped: k=100, c=25, m=1 => r1=-5, r2=-20
+    let (xo, vo) = spring_eval(100.0, 25.0, 1.0, 0.2, 0.0, 0.0, 1.0)
+    let want_xo = (1.0f64 - (4.0f64 / 3.0f64) * (-1.0f64).exp() + (1.0f64 / 3.0f64) * (-4.0f64).exp()).to_f32()
+    let want_vo = ((20.0f64 / 3.0f64) * ((-1.0f64).exp() - (-4.0f64).exp())).to_f32()
+    assert (xo - want_xo).abs() < 0.00001 && (vo - want_vo).abs() < 0.0001
+
+    // Extreme overdamping stays finite and monotonic without root cancellation.
+    let (x_ext, v_ext) = spring_eval(1.0, 1000000.0, 1.0, 1.0, 0.0, 0.0, 100.0)
+    assert x_ext.is_finite() && v_ext.is_finite() && x_ext >= 0.0 && x_ext <= 100.0
+    assert spring_settling_secs(1.0, 1000000.0, 1.0).is_finite()
+
+    // Default spring (170, 26, 1) endpoints and normalized sampling.
+    let def = Easing.Spring { stiffness: DEFAULT_SPRING_STIFFNESS, damping: DEFAULT_SPRING_DAMPING, mass: DEFAULT_SPRING_MASS }
+    assert def.sample(0.0) == 0.0 && def.sample(1.0) == 1.0
+    let mid = def.sample(0.5)
+    assert mid > 0.5 && mid < 1.05 && def.derivative(0.5).is_finite()
+}
+
 test "cut, fade, slide, push, directional clip and center zoom" {
     let b = rect(0.0, 0.0, 200.0, 100.0)
     let old = [Item { item_id: "old", pose: Pose { rect: b } }]
@@ -242,7 +482,10 @@ test "nonfinite keyframes, easing controls and transforms cannot escape" {
     let inf = std.f32.INFINITY
     let p = Pose { rect: Rect { x: inf, y: nan, w: -1.0, h: inf }, scale_x: nan, corner_radius: inf, opacity: nan }
     let e = Easing.Spring { stiffness: inf, damping: nan, mass: 0.0 }
-    assert e.sample(0.5) == 0.5 && Easing.CubicBezier(nan, inf, nan, inf).sample(0.5).is_finite()
+    assert e.sample(0.5).is_finite() && e.derivative(0.5).is_finite()
+    assert spring_settling_secs(inf, nan, 0.0) == 0.0
+    assert spring_settled(inf, nan, 0.0, 0.0, 0.0, 1.0, 0.001, 0.01)
+    assert Easing.CubicBezier(nan, inf, nan, inf).sample(0.5).is_finite()
     let sampled = sample_keyframes([Keyframe { t: nan, pose: Pose {} }, Keyframe { t: 0.0, pose: p }], nan)
     assert sampled.rect == Rect {} && sampled.opacity == 0.0 && sampled.scale_x == 0.0 && sampled.corner_radius == 0.0
     let items = eval_transition([], [Item { pose: p }], .Wipe(.Up), 0.5, e, p.rect)
@@ -266,7 +509,9 @@ test "fuzz finite layout and motion" (seed: u64, mut t: std.Tape) {
         assert r.w >= 0.0 && r.h >= 0.0
     }
     let e = Easing.Spring { stiffness: x, damping: y, mass: z }
-    assert e.sample(0.5).is_finite() && Easing.CubicBezier(x, y, z, x).sample(0.3).is_finite()
+    assert e.sample(0.5).is_finite() && e.derivative(0.5).is_finite()
+    assert Easing.CubicBezier(x, y, z, x).sample(0.3).is_finite()
+    assert Easing.Steps { count: t.pick_any().to_u32(), position: .Both }.sample(x).is_finite()
     let items = [Item { item_id: "$seed", pose: Pose { rect: b, opacity: z, scale_x: y } }]
     let got = eval_transition(items, items, .Flip, 0.5, e, b)
     assert got[0].pose.opacity.is_finite() && got[0].pose.scale_x.is_finite()

@@ -66,6 +66,7 @@ struct Slot {
     WCHAR pipe[256];
     char path[256];
     ULONGLONG retry, deadline;
+    DWORD backoff;
     Options opts;
 
     /* AcceptEx and ConnectEx borrow the input operation only until completion.
@@ -267,6 +268,16 @@ static SOCKET new_socket(int family, BOOL udp) {
                       NULL, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
 }
 
+/* These are independent hints. In particular, an older Winsock may
+ * accept SO_KEEPALIVE but decline an individual TCP tuning option. */
+static void keepalive(SOCKET fd) {
+    const DWORD on = 1, idle = 10, interval = 1, probes = 3;
+    (void)setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, (const char *)&on, sizeof(on));
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, (const char *)&idle, sizeof(idle));
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, (const char *)&interval, sizeof(interval));
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, (const char *)&probes, sizeof(probes));
+}
+
 static int configure(Slot *s) {
     if (s->opts.rcv > INT_MAX || s->opts.snd > INT_MAX) return BAD;
     SOCKET fd = socket_of(s);
@@ -346,14 +357,31 @@ static int activate(Slot *s, int hello) {
     return 0;
 }
 
-static int accept_tcp(Slot *s) {
-    s->incoming = new_socket(s->family, FALSE);
-    if (s->incoming == INVALID_SOCKET) return socket_error();
-    DWORD bytes;
-    s->input.ov = (OVERLAPPED){0};
-    DWORD space = sizeof(s->addresses) / 2;
-    BOOL ok = AcceptEx(socket_of(s), s->incoming, s->addresses, 0, space, space, &bytes, &s->input.ov);
-    return submitted(s, ok ? 0 : (DWORD)WSAGetLastError());
+static ULONGLONG now_ms(void);
+
+static void defer_accept(Slot *s) {
+    if (s->backoff < 200) s->backoff = s->backoff ? 2 * s->backoff : 50;
+    s->retry = now_ms() + s->backoff;
+}
+
+/* Keep exactly one outstanding AcceptEx or one retry timer. A synchronous
+ * error owns no completion packet, so close that socket before trying the
+ * next queued connection. Bound the work even under continuous resets. */
+static void accept_tcp(Slot *s) {
+    s->retry = 0;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        s->incoming = new_socket(s->family, FALSE);
+        if (s->incoming == INVALID_SOCKET) break;
+        DWORD bytes, space = sizeof(s->addresses) / 2;
+        s->input.ov = (OVERLAPPED){0};
+        BOOL ok = AcceptEx(socket_of(s), s->incoming, s->addresses, 0, space, space, &bytes, &s->input.ov);
+        int rc = submitted(s, ok ? 0 : (DWORD)WSAGetLastError());
+        if (!rc) return;
+        closesocket(s->incoming);
+        s->incoming = INVALID_SOCKET;
+        if (rc != RESET) break;
+    }
+    defer_accept(s);
 }
 
 static int dial_tcp(Slot *s) {
@@ -383,7 +411,8 @@ static int start_socket(Slot *s) {
         bind(fd, &s->to.sa, s->to_len)) return socket_error();
     if (s->kind == UDP) return activate(s, 0);
     if (listen(fd, SOMAXCONN)) return socket_error();
-    return accept_tcp(s);
+    accept_tcp(s);
+    return 0;
 }
 
 static int normalize(Slot *s, const char *path, size_t n) {
@@ -420,8 +449,6 @@ static int accept_pipe(Slot *s, BOOL first) {
     return submitted(s, e);
 }
 
-static ULONGLONG now_ms(void);
-
 static int dial_pipe(Slot *s) {
     s->h = blood_winipc_connect_pipe(s->pipe, &s->pin);
     if (s->h == INVALID_HANDLE_VALUE) {
@@ -447,7 +474,12 @@ static void accepted(Slot *s, int result) {
     if (s->family) {
         h = (HANDLE)(uintptr_t)s->incoming;
         s->incoming = INVALID_SOCKET;
-        rc = accept_tcp(s);
+        if (result) {
+            closesocket((SOCKET)(uintptr_t)h);
+            if (result == RESET) accept_tcp(s);
+            else defer_accept(s);
+            return;
+        }
     } else {
         if (s->abandoned) result = RESET;
         h = s->h;
@@ -455,18 +487,13 @@ static void accepted(Slot *s, int result) {
         /* Keep the old instance open until the next is created, so no other
          * process can seize the name between accepts. */
         rc = accept_pipe(s, FALSE);
-    }
-    if (rc) finish(s, rc);
-    if (result) {
-        if (s->family) closesocket((SOCKET)(uintptr_t)h);
-        else CloseHandle(h);
-        return;
+        if (rc) finish(s, rc);
+        if (result) { CloseHandle(h); return; }
     }
     Slot *c = reserve(q, STREAM, s->family);
     if (!c) {
-        if (s->family) closesocket((SOCKET)(uintptr_t)h);
-        else CloseHandle(h);
-        q->error = FULL;
+        if (s->family) { closesocket((SOCKET)(uintptr_t)h); defer_accept(s); }
+        else { CloseHandle(h); q->error = FULL; }
         return;
     }
     c->listener = s->id;
@@ -477,6 +504,7 @@ static void accepted(Slot *s, int result) {
         rc = setsockopt(socket_of(c), SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT,
                         (char *)&listener, sizeof(listener)) ? socket_error() : 0;
         if (!rc) rc = configure(c);
+        if (!rc) keepalive(socket_of(c));
         if (!rc) rc = associate(c);
     } else {
         /* Already associated when the listener submitted ConnectNamedPipe. */
@@ -484,9 +512,16 @@ static void accepted(Slot *s, int result) {
         rc = blood_winipc_verify_client(h, &c->pid, &c->pin) ? 0 : DENIED;
     }
     if (!rc) rc = activate(c, ACCEPTED);
+    /* A failed first WSARecv is also a child setup error. */
+    if (s->family && c->ended) rc = c->error;
     if (rc) {
         retire(c);
-        if (rc != DENIED && rc != RESET) q->error = rc;
+        if (!s->family && rc != DENIED && rc != RESET) q->error = rc;
+    }
+    if (s->family) {
+        if (!rc) s->backoff = 0;
+        if (rc && rc != RESET) defer_accept(s);
+        else accept_tcp(s);
     }
 }
 
@@ -582,6 +617,16 @@ int blood_iocp_add(uint64_t key, int kind, const Address *a, const char *path, s
     }
     if (rc) { retire(s); return rc; }
     *id = s->id;
+    return 0;
+}
+
+int blood_iocp_peer(uint64_t key, uint64_t id, Address *a) {
+    Slot *s = lookup_slot(lookup(key), id);
+    if (!s || !s->family || s->kind != STREAM) return STALE;
+    Name n = {0};
+    int len = sizeof(n);
+    if (getpeername(socket_of(s), &n.sa, &len)) return socket_error();
+    decode(&n, a);
     return 0;
 }
 
@@ -731,8 +776,11 @@ int blood_iocp_wait(uint64_t key, int ms, Event *out, size_t cap, uint64_t *coun
             q->next = (q->next + 1) % q->cap;
             if (!s) continue;
             if (s->retry && s->retry <= now) {
-                rc = dial_pipe(s);
-                if (rc) { s->retry = 0; finish(s, rc); }
+                if (s->kind == LISTENER && s->family) accept_tcp(s);
+                else {
+                    rc = dial_pipe(s);
+                    if (rc) { s->retry = 0; finish(s, rc); }
+                }
             }
             if (s->retry && s->retry < until) until = s->retry;
             if (event(s, &out[*count])) ++*count;

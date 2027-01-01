@@ -806,6 +806,113 @@ priv fn command_tick(mut s: Server, method: str) -> i64 needs { Host } {
     tick
 }
 
+priv enum DispatchResult { Handled { replied: bool }, Deferred, Failed(isocast.proto.RpcError) }
+
+priv fn authorize_client_method(s: Server, peer: u64, scope: u64, caller: isocast.proto.Caller, req: isocast.proto.Request)
+    -> Option<isocast.proto.RpcError> {
+    if s.clients[peer].remote {
+        let .Some(access) = s.clients[peer].access else { return .Some(isocast.proto.denied("remote: method not permitted")) }
+        let policy = if req.method == "vst3_list" { isocast.remote.Policy.Vst3List(isocast.proto.flag(req.params, "rescan", false)) } else { isocast.remote.Policy.MethodOnly }
+        if !access.may_call(s.remote.db, req.method, policy) ||
+            isocast.proto.authorize(caller, req.method, req.params).is_err() {
+            return .Some(isocast.proto.denied("remote: method not permitted"))
+        }
+        return .None
+    }
+    if scope != 0 {
+        let .Some(k) = (s.extensions.find_index { ext => ext.listener == scope && ext.enabled }) else {
+            return .Some(isocast.proto.denied("${req.method}: plugin not enabled"))
+        }
+        let grants = s.extensions[k].manifest.permissions.methods
+        if !isocast.library.may_call(grants, req.method) || (req.method == "start" &&
+            !isocast.proto.get(req.params, "setup").is_null() && !isocast.library.may_call(grants, "apply")) {
+            return .Some(isocast.proto.denied("${req.method}: plugin needs a grant for this method"))
+        }
+    }
+    if isocast.proto.authorize(caller, req.method, req.params) is .Err(e) { return .Some(e) }
+    .None
+}
+
+priv fn dispatch_hotkeys_input(
+    mut s: Server, mut io: reactor.Loop, id: u64, peer: u64, scope: u64,
+    caller: isocast.proto.Caller, req: isocast.proto.Request, line: str,
+) needs { srt.Associations, Worker, secrets.Secrets, reactor.Reactor, Host, std.sys.Fs,
+    mediaio.Storage } fails { Fault } {
+    if (try isocast.proto.check_params(.HotkeysInput, req.params)) is .Err(e) {
+        if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, e)) }
+        return
+    }
+    let keys = isocast.library.normalize_chord(isocast.proto.text(req.params, "keys", "")) catch { err => {
+        if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, library_error(err))) }
+        return
+    } }
+    let phase = isocast.proto.text(req.params, "phase", "")
+    if phase != "press" && phase != "release" {
+        if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, isocast.proto.invalid("phase: expected press or release"))) }
+        return
+    }
+    let parsed = isocast.library.parse_configured_hotkeys(isocast.proto.get(s.ctl.setup.raw, "hotkeys"))
+    if phase == "release" {
+        // Always release the held chord first so a profile switch cannot leave it stuck.
+        s.held.retain { chord => chord != keys }
+        let .Some(hit) = find_hotkey_binding(parsed.bindings, keys) else {
+            if !req.notification { queue(mut s, id, isocast.proto.success(req.id, isocast.proto.object([("queued", isocast.proto.value(false))]))) }
+            return
+        }
+        if isocast.library.is_hold_action(hit.0) {
+            if !req.notification {
+                queue(mut s, id, isocast.proto.failure(req.id, unavailable("action: ${hit.0} binding is preserved; hold/release mute override requires daemon held_sources state")))
+            }
+            return
+        }
+        if !req.notification { queue(mut s, id, isocast.proto.success(req.id, isocast.proto.object([("queued", isocast.proto.value(true))]))) }
+        return
+    }
+    let .Some(hit) = find_hotkey_binding(parsed.bindings, keys) else {
+        if !req.notification { queue(mut s, id, isocast.proto.success(req.id, isocast.proto.object([("queued", isocast.proto.value(false))]))) }
+        return
+    }
+    if s.held.contains(keys) {
+        if !req.notification { queue(mut s, id, isocast.proto.success(req.id, isocast.proto.object([("queued", isocast.proto.value(true))]))) }
+        return
+    }
+    let steps = resolve_hotkey_requests(s, hit.0, hit.1) catch { err => {
+        if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, isocast.proto.RpcError { code: err.code, message: scrub(s, err.message) })) }
+        return
+    } }
+    for step in steps {
+        let check_req = isocast.proto.Request { id: req.id.clone(), method: step.0.clone(), params: step.1.clone(),
+            by: req.by.clone(), notification: req.notification, client_id: id }
+        if authorize_client_method(s, peer, scope, caller, check_req) is .Some(err) {
+            if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, isocast.proto.RpcError { code: err.code, message: scrub(s, err.message) })) }
+            return
+        }
+    }
+    for i in 0..steps.len() {
+        let is_last = i + 1 == steps.len()
+        let sub = isocast.proto.Request { id: req.id.clone(), method: steps[i].0.clone(), params: steps[i].1.clone(),
+            by: req.by.clone(), notification: req.notification, client_id: id }
+        let queued_json = if is_last && !req.notification {
+            isocast.proto.success(req.id, isocast.proto.object([("queued", isocast.proto.value(true))]))
+        } else { "" }
+        match dispatch_request(mut s, mut io, id, peer, scope, caller, sub, line, true, queued_json)? {
+            .Deferred => return,
+            .Failed(err) => {
+                if !req.notification {
+                    queue(mut s, id, isocast.proto.failure(req.id, isocast.proto.RpcError { code: err.code, message: scrub(s, err.message) }))
+                }
+                return
+            },
+            .Handled { replied } => {
+                if is_last {
+                    if !s.held.contains(keys) { s.held.push(keys.clone()) }
+                    if !replied && !queued_json.is_empty() { queue(mut s, id, queued_json) }
+                }
+            },
+        }
+    }
+}
+
 priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
     needs { srt.Associations, Worker, secrets.Secrets, reactor.Reactor, Host, std.sys.Fs,
         mediaio.Storage } fails { Fault } {
@@ -815,11 +922,6 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
         queue(mut s, id, isocast.proto.failure(.Null, isocast.proto.RpcError { code: err.code, message: scrub(s, err.message) }))
         return
     } }
-    let direct = req.method == "apply" || req.method == "apply_checked"
-    let supplied_setup = (direct || req.method == "start") && isocast.proto.get(req.params, "setup").is_object()
-    let source_edits = if direct && !supplied_setup {
-        isocast.proto.items(isocast.proto.get(isocast.proto.get(req.params, "patch"), "sources"))
-    } else { [] }
     req.client_id = id
     let caller = isocast.proto.attributed(.LocalPerson { by: "local" }, req.by)
     if s.clients[peer].remote {
@@ -827,10 +929,8 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
         let pin = isocast.remote.Fingerprint.parse(s.clients[peer].remote_id) ?? { s.clients[peer].drop = true; return }
         let .Some(device) = s.remote.db.get(pin) else { s.clients[peer].drop = true; return }
         caller = .RemotePeer { id: pin.hex(), name: device.label.clone(), can_apply: access.may_call(s.remote.db, "apply", .MethodOnly) }
-        let policy = if req.method == "vst3_list" { isocast.remote.Policy.Vst3List(isocast.proto.flag(req.params, "rescan", false)) } else { isocast.remote.Policy.MethodOnly }
-        if !access.may_call(s.remote.db, req.method, policy) ||
-            isocast.proto.authorize(caller, req.method, req.params).is_err() {
-            if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, isocast.proto.denied("remote: method not permitted"))) }
+        if authorize_client_method(s, peer, 0, caller, req) is .Some(err) {
+            if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, err)) }
             return
         }
     }
@@ -839,12 +939,11 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
         let .Some(k) = (s.extensions.find_index { ext => ext.listener == scope && ext.enabled }) else { s.clients[peer].drop = true; return }
         let ext = s.extensions[k]
         let grants = ext.manifest.permissions.methods
-        if !isocast.library.may_call(grants, req.method) || (req.method == "start" &&
-            !isocast.proto.get(req.params, "setup").is_null() && !isocast.library.may_call(grants, "apply")) {
-            queue(mut s, id, isocast.proto.failure(req.id, isocast.proto.denied("${req.method}: plugin needs a grant for this method")))
+        caller = .Plugin { id: ext.manifest.id.clone(), scopes: grants.clone() }
+        if authorize_client_method(s, peer, scope, caller, req) is .Some(err) {
+            queue(mut s, id, isocast.proto.failure(req.id, err))
             return
         }
-        caller = .Plugin { id: ext.manifest.id.clone(), scopes: grants.clone() }
         if req.method == "list_projects" {
             let rows: Vec<std.json.Value> = []
             if !ext.recordings.is_empty() && !s.project_path.is_empty() &&
@@ -864,56 +963,108 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
             return
         }
     }
-    if req.method == "shared_frames" || req.method.starts_with("projector_") {
-        if req.notification { return }
-        if scope != 0 || !(caller is .LocalPerson { .. }) {
-            queue(mut s, id, isocast.proto.failure(req.id, isocast.proto.denied("projectors: local viewer required")))
+    if req.method == "hotkeys_input" {
+        if authorize_client_method(s, peer, scope, caller, req) is .Some(err) {
+            if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, err)) }
             return
+        }
+        dispatch_hotkeys_input(mut s, mut io, id, peer, scope, caller, req, line)?
+        return
+    }
+    let _ = dispatch_request(mut s, mut io, id, peer, scope, caller, req, line, false, "")?
+}
+
+priv fn dispatch_request(
+    mut s: Server, mut io: reactor.Loop, id: u64, peer: u64, scope: u64,
+    caller_in: isocast.proto.Caller, req_in: isocast.proto.Request, line: str,
+    hotkey: bool, queued_json: str,
+) -> DispatchResult needs { srt.Associations, Worker, secrets.Secrets, reactor.Reactor, Host,
+    std.sys.Fs, mediaio.Storage } fails { Fault } {
+    let caller = caller_in.clone()
+    let req = req_in.clone()
+    let direct = req.method == "apply" || req.method == "apply_checked"
+    let supplied_setup = (direct || req.method == "start") && isocast.proto.get(req.params, "setup").is_object()
+    let source_edits = if direct && !supplied_setup {
+        isocast.proto.items(isocast.proto.get(isocast.proto.get(req.params, "patch"), "sources"))
+    } else { [] }
+    if req.method == "shared_frames" || req.method.starts_with("projector_") {
+        if req.notification { return .Handled { replied: true } }
+        if scope != 0 || !(caller is .LocalPerson { .. }) {
+            let err = isocast.proto.denied("projectors: local viewer required")
+            if hotkey { return .Failed(err) }
+            queue(mut s, id, isocast.proto.failure(req.id, err))
+            return .Handled { replied: true }
         }
         let result = if req.method == "shared_frames" { try share(mut s, peer, req.params) } else { try projectors(mut s, req.method, req.params) }
         match result {
-            .Ok(v) => queue(mut s, id, isocast.proto.success(req.id, v)),
-            .Err(e) => queue(mut s, id, isocast.proto.failure(req.id, e)),
+            .Ok(v) => { if !hotkey { queue(mut s, id, isocast.proto.success(req.id, v)) }; return .Handled { replied: !hotkey } },
+            .Err(e) => { if hotkey { return .Failed(e) }; queue(mut s, id, isocast.proto.failure(req.id, e)); return .Handled { replied: true } },
         }
-        return
     }
     if req.method == "remote_pair_cancel" {
         if (try check_cancel(s, caller, req.params)) is .Err(e) {
+            if hotkey { return .Failed(e) }
             if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, e)) }
-            return
+            return .Handled { replied: true }
         }
         req.params = .Null
     }
-    if account_dispatch(mut s, mut io, caller, req) { return }
+    if !hotkey && account_dispatch(mut s, mut io, caller, req) { return .Handled { replied: true } }
     let privacy_notes: Vec<str> = []
     caller = prepare_install(s, caller, mut req, mut privacy_notes) catch { e => {
+        if hotkey { return .Failed(e) }
         if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, e)) }
-        return
+        return .Handled { replied: true }
     } }
     if (try validate_browser(mut s, req, caller, supplied_setup)) is .Err(error) {
-        if !defer_browser(mut s, req, line) && !req.notification {
-            queue(mut s, id, isocast.proto.failure(req.id, isocast.proto.RpcError { code: error.code, message: scrub(s, error.message) }))
-        }
-        return
+        if defer_browser(mut s, req, line) { return .Deferred }
+        let scrubbed = isocast.proto.RpcError { code: error.code, message: scrub(s, error.message) }
+        if hotkey { return .Failed(scrubbed) }
+        if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, scrubbed)) }
+        return .Handled { replied: true }
     }
-    if protocol_dispatch(mut s, mut io, caller, scope, req)? { return }
+    if hotkey && (req.method == "stream_start" || (req.method == "stream_stop" && !s.net.routes.is_empty())) {
+        let was_empty = s.net.routes.is_empty()
+        let pub_req = req.clone()
+        pub_req.notification = true
+        match try publish_rpc(mut s, caller, pub_req) {
+            .Ok(out) => {
+                if req.method == "stream_start" && was_empty && s.net.routes.is_empty() {
+                    return .Failed(wrong_state("stream: cannot start"))
+                }
+                out.reply = .Immediate(queued_json.clone())
+                handle(mut s, id, out)?
+                return .Handled { replied: !queued_json.is_empty() }
+            },
+            .Err(e) => return .Failed(e),
+        }
+    }
+    if !hotkey && protocol_dispatch(mut s, mut io, caller, scope, req)? { return .Handled { replied: true } }
     if req.method == "mouse_zoom" {
         match try zoom_rpc(mut s, req.params) {
-            .Ok(value) => { if !req.notification { queue(mut s, id, isocast.proto.success(req.id, value)) } },
-            .Err(e) => { if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, e)) } },
+            .Ok(value) => {
+                if !hotkey && !req.notification { queue(mut s, id, isocast.proto.success(req.id, value)) }
+                return .Handled { replied: !hotkey }
+            },
+            .Err(e) => {
+                if hotkey { return .Failed(e) }
+                if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, e)) }
+                return .Handled { replied: true }
+            },
         }
-        return
     }
     if req.method == "whep_offer" || req.method == "whep_close" {
-        if req.notification { return }
-        if scope != 0 { queue(mut s, id, isocast.proto.failure(req.id, isocast.proto.denied("whep: local viewer required"))); return }
-        if s.offers.len() >= 16 { queue(mut s, id, isocast.proto.failure(req.id, isocast.proto.invalid("whep: too many pending requests"))); return }
+        if req.notification { return .Handled { replied: true } }
+        if scope != 0 { queue(mut s, id, isocast.proto.failure(req.id, isocast.proto.denied("whep: local viewer required"))); return .Handled { replied: true } }
+        if s.offers.len() >= 16 { queue(mut s, id, isocast.proto.failure(req.id, isocast.proto.invalid("whep: too many pending requests"))); return .Handled { replied: true } }
         s.offers.push(req.clone())
-        return
+        return .Handled { replied: true }
     }
     if req.method == "pause" && s.starting.is_some() {
-        if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, wrong_state("pause: wait for the recording to commit its first fragment"))) }
-        return
+        let err = wrong_state("pause: wait for the recording to commit its first fragment")
+        if hotkey { return .Failed(err) }
+        if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, err)) }
+        return .Handled { replied: true }
     }
     if req.method.starts_with("plugin_") || req.method == "rpc.discover" {
         let result = try dispatch_extension(mut s, mut io, req, caller)
@@ -923,11 +1074,13 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
                 .Err(e) => queue(mut s, id, isocast.proto.failure(req.id, e)),
             }
         }
-        return
+        return .Handled { replied: true }
     }
     if (try validate_start(mut s, req, caller)) is .Err(err) {
-        queue(mut s, id, isocast.proto.failure(req.id, isocast.proto.invalid(scrub(s, err.message))))
-        return
+        let e = isocast.proto.invalid(scrub(s, err.message))
+        if hotkey { return .Failed(e) }
+        queue(mut s, id, isocast.proto.failure(req.id, e))
+        return .Handled { replied: true }
     }
     if s.book.settle != 0 && !isocast.proto.flag(req.params, "live", false) &&
         (req.method == "apply" || req.method == "shutdown" || req.method == "history_checkpoint" || req.method == "history_restore" ||
@@ -942,14 +1095,20 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
     defer wipe_srt(mut imported)
     if (req.method == "apply" || req.method == "apply_checked" || req.method == "plan") && srt_options(req.params) {
         if scope != 0 || !(caller is .LocalPerson { .. }) {
-            queue(mut s, id, isocast.proto.failure(req.id, isocast.proto.denied("SRT credentials require a local person")))
-            return
+            let err = isocast.proto.denied("SRT credentials require a local person")
+            if hotkey { return .Failed(err) }
+            queue(mut s, id, isocast.proto.failure(req.id, err))
+            return .Handled { replied: true }
         }
         let patch = isocast.proto.get(req.params, "patch")
         let full = isocast.proto.get(req.params, "setup")
         if patch.is_null() != full.is_null() {
             let doc = if patch.is_null() { full.clone() } else { isocast.proto.setup_patch(s.ctl.setup.raw, patch) }
-            let clean = import_srt(doc, mut imported) catch { e => { queue(mut s, id, isocast.proto.failure(req.id, e)); return } }
+            let clean = import_srt(doc, mut imported) catch { e => {
+                if hotkey { return .Failed(e) }
+                queue(mut s, id, isocast.proto.failure(req.id, e))
+                return .Handled { replied: true }
+            } }
             let params = isocast.proto.merge_patch(req.params, isocast.proto.object([("patch", .Null), ("setup", .Null)]))
             req.params = assigned(params, "setup", clean)
         }
@@ -965,8 +1124,10 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
     if req.method == "take" && canvas == "vertical" {
         let scene = isocast.proto.get(s.staged, canvas)
         if scene.is_null() {
-            if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, wrong_state("take: stage a scene on vertical first"))) }
-            return
+            let err = wrong_state("take: stage a scene on vertical first")
+            if hotkey { return .Failed(err) }
+            if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, err)) }
+            return .Handled { replied: true }
         }
         let old = canvas_scene(s, canvas)
         let change = req.clone()
@@ -984,28 +1145,48 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
                 }
                 if !req.notification { out.reply = .Immediate(isocast.proto.success(req.id, v)) }
             },
-            .Err(e) => { if !defer_browser(mut s, req, line) && !req.notification { queue(mut s, id, isocast.proto.failure(req.id, e)) }; return },
+            .Err(e) => {
+                if defer_browser(mut s, req, line) { return .Deferred }
+                if hotkey { return .Failed(e) }
+                if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, e)) }
+                return .Handled { replied: true }
+            },
         }
     } else if OS_METHODS.split(", ").contains(req.method) {
         match try os_rpc(mut s, mut out, caller, mut req) {
             .Ok(v) => {
-                if req.method == "screen_pick" { s.pick = .Some(req); return }
+                if req.method == "screen_pick" { s.pick = .Some(req); return .Handled { replied: true } }
                 if !req.notification { out.reply = .Immediate(isocast.proto.success(req.id, v)) }
             },
-            .Err(e) => { if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, e)) }; return },
+            .Err(e) => {
+                if hotkey { return .Failed(e) }
+                if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, e)) }
+                return .Handled { replied: true }
+            },
         }
     } else if req.method == "hide_app" || req.method == "unhide_app" {
         match try visibility(mut s, mut out, caller, req) {
             .Ok(v) => { if !req.notification { out.reply = .Immediate(isocast.proto.success(req.id, v)) } },
-            .Err(e) => { if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, e)) }; return },
+            .Err(e) => {
+                if hotkey { return .Failed(e) }
+                if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, e)) }
+                return .Handled { replied: true }
+            },
         }
+    } else if hotkey && req.method == "stream_stop" {
+        if s.ctl.shutdown_requested { return .Failed(wrong_state("shutdown: engine is stopping")) }
+        let stop_req = req.clone()
+        stop_req.notification = true
+        out = isocast.control.handle_rpc(mut s.ctl, caller, stop_req, tick, Host.wall())
     } else { out = isocast.control.handle_rpc(mut s.ctl, caller, req, tick, Host.wall()) }
     if prior_srt is .Some(before) && (out.effects.any { e => e is .SaveSetupAtomic { .. } }) {
         for entry in imported {
             if !persist_secret(s, entry.account, entry.key, false) {
                 s.ctl = before.clone()
-                queue(mut s, id, isocast.proto.failure(req.id, wrong_state("srt: cannot save passphrase")))
-                return
+                let err = wrong_state("srt: cannot save passphrase")
+                if hotkey { return .Failed(err) }
+                queue(mut s, id, isocast.proto.failure(req.id, err))
+                return .Handled { replied: true }
             }
         }
         s.account = ""
@@ -1017,8 +1198,10 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
         defer secret.wipe()
         if !persist_secret(s, account, secret, clear) {
             s.ctl.keys = old_keys
-            queue(mut s, id, isocast.proto.failure(req.id, isocast.proto.invalid(key_save_error(s, req.params))))
-            return
+            let err = isocast.proto.invalid(key_save_error(s, req.params))
+            if hotkey { return .Failed(err) }
+            queue(mut s, id, isocast.proto.failure(req.id, err))
+            return .Handled { replied: true }
         }
     }
     if req.method == "engine" && isocast.proto.flag(req.params, "running", false) && !(out.reply is .Immediate(text) && text.contains("\"error\"")) {
@@ -1026,8 +1209,13 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
         s.idle_until = 0
         if s.ctl.engine_state is .Stopping { s.ctl.engine_state = .Starting }
     }
-    book_rpc(mut s, mut out, caller, req)
-    if defer_browser(mut s, req, line) { return }
+    let book_req = if hotkey && req.method == "replay_save" && s.demand.running && s.buffer.is_some() {
+        let nreq = req.clone()
+        nreq.notification = true
+        nreq
+    } else { req.clone() }
+    book_rpc(mut s, mut out, caller, book_req)
+    if defer_browser(mut s, req, line) { return .Deferred }
     if !privacy_notes.is_empty() && out.reply is .Immediate(text) {
         let result = isocast.proto.get(std.json.Value.parse(text) ?? .Null, "result")
         let notes = isocast.proto.items(isocast.proto.get(result, "notes"))
@@ -1113,11 +1301,14 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
         let msg = std.json.Value.parse(text) ?? .Null
         let error = isocast.proto.get(msg, "error")
         if isocast.proto.get(error, "code").as_i64() is .Some(code) {
-            out.reply = .Immediate(isocast.proto.failure(req.id, isocast.proto.RpcError { code, message: scrub(s, isocast.proto.text(error, "message", "request failed")) }))
+            let scrubbed = isocast.proto.RpcError { code, message: scrub(s, isocast.proto.text(error, "message", "request failed")) }
+            if hotkey { return .Failed(scrubbed) }
+            out.reply = .Immediate(isocast.proto.failure(req.id, scrubbed))
         }
     }
+    if hotkey { out.reply = .Immediate(queued_json.clone()) }
     let person = caller is .LocalPerson { .. }
-    if !person && out.reply is .Immediate(raw) && raw.contains("@") && raw.contains("://") {
+    if !hotkey && !person && out.reply is .Immediate(raw) && raw.contains("@") && raw.contains("://") {
         let msg = std.json.Value.parse(raw) ?? .Null
         let result = isocast.proto.get(msg, "result")
         if !result.is_null() { out.reply = .Immediate(isocast.proto.success(req.id, shared_browser_data(result))) }
@@ -1129,13 +1320,16 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
     if (try handle(mut s, id, out)) is .Err(e) {
         let .Some(before) = checkpoint else { fail e.clone() }
         s.ctl = before
+        let err = isocast.proto.invalid(scrub(s, e.message))
+        if hotkey { return .Failed(err) }
         if !req.notification {
-            queue(mut s, id, isocast.proto.failure(req.id, isocast.proto.invalid(scrub(s, e.message))))
+            queue(mut s, id, isocast.proto.failure(req.id, err))
         }
-        return
+        return .Handled { replied: true }
     }
     sync_key(mut s)
     s.scene_tick = 0
+    .Handled { replied: !hotkey || !queued_json.is_empty() }
 }
 
 test "reopen_method, output_spec, retry backoff and session count cover preview reopen and limits" {

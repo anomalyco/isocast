@@ -1,0 +1,62 @@
+namespace isocast_vst3
+
+pub fn main() -> u8 {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Threads.Live, Host, Audio } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "--version" {
+            let _ = std.sys.Stdio.write_out_or_broken_pipe("isocast-vst3 0.0.19\n") ?? return 1
+            return 0
+        }
+        let .Some(init) = first_line() else { return 1 }
+        if !Host.connect(1, init.ctrl_endpoint, hello(1, init.token)) { return 1 }
+        defer { Host.close() }
+        if !Host.watch() { return 1 }
+        match init.mode {
+            .Probe { bundle_path } => {
+                if !send(probe(bundle_path)) { return 1 }
+            },
+            .Host { bundle_path, class_id, sample_rate, max_block_size, sidechain_enabled, state, controller_state, title } => {
+                let snapshot = Snapshot { state: state.clone(), controller_state: controller_state.clone() }
+                let result = try start(init, bundle_path, class_id, sample_rate, max_block_size, sidechain_enabled, snapshot, title)
+                if result is .Err(e) {
+                    let _ = send("{\"kind\":\"init_failed\",\"message\":${std.json.encode(e.message)}}")
+                    return 1
+                }
+            },
+        }
+        0
+    }
+}
+
+priv fn start(init: Init, path: str, cid: Option<str>, rate: u32, frames: u32, side: bool, snapshot: Snapshot, title: str)
+    needs { Host, Audio, std.sys.Threads } fails { Problem } {
+    let .Some(endpoint) = init.audio_endpoint else { fail error("missing VST3 audio_endpoint") }
+    if !Host.connect(2, endpoint, hello(2, init.token)) { fail error("VST3 audio connection failed") }
+    if rate != RATE || frames != FRAMES { fail error("VST3 requires $RATE Hz and $FRAMES frames per block") }
+    let component = decode_chunk(snapshot.state)?
+    let controller = decode_chunk(snapshot.controller_state)?
+    if !Host.load(path) { fail error(field(0)) }
+    let effect = select_effect(cid)?
+    let kind = Host.controller()
+    if kind < 0 { fail error(field(0)) }
+    let session = Session {
+        layout: effect.layout.clone(), split: kind == 2, side,
+        title: if title.is_empty() { effect.info.name.clone() } else { title.clone() },
+        last: snapshot.clone(),
+    }
+    configure(session.layout, side)?
+    restore(session.split, component, controller, true)?
+    activate()?
+    let worker = match std.sys.Thread.spawn(0u8, std.sys.Thread.Options { name: .Some("vst3-audio") }, { move _arg =>
+        audio_loop()
+    }) {
+        .Ok(thread) => thread,
+        .Err(_) => fail error("starting VST3 audio worker failed"),
+    }
+    let info = std.json.encode(effect.info)
+    if send("{\"kind\":\"ready\",\"class\":$info,\"latency_samples\":${Audio.latency()}}") {
+        serve(mut session)
+    }
+    Host.stop()
+    std.sys.Thread.join(move worker)
+}

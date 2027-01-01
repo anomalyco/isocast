@@ -18,7 +18,7 @@ test "remote Hello matches the stamped daemon and refuses unversioned releases" 
 }
 
 priv fn remote_open(s: Server, anchor: Vec<u8>) -> tlsx.Conn
-    needs { Host, secrets.Secrets, tlsx.Tls, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    needs { Host, tlsx.Tls } fails { Fault } {
     let anchors: Vec<Vec<u8>> = []
     let pin: Option<[u8; 32]> = .None
     if !anchor.is_empty() {
@@ -33,7 +33,7 @@ priv fn remote_open(s: Server, anchor: Vec<u8>) -> tlsx.Conn
         }
         if anchors.is_empty() { fail fault("remote: no paired clients") }
     }
-    let identity = remote_identity(s, false) ?? fail fault("remote identity unavailable")
+    let identity = listener_identity(s.remote)?
     let server = cert_pin(identity.cert_chain_der[0]) ?? { identity.wipe(); fail fault("invalid server certificate") }
     if server.hex() != isocast.proto.text(s.remote.identity, "id", "") { identity.wipe(); fail fault("server identity mismatch") }
     let config = tlsx.ServerConfig { identity: move identity, min_version: .Tls13, alpn: [isocast.remote.ALPN],
@@ -45,20 +45,21 @@ priv fn remote_open(s: Server, anchor: Vec<u8>) -> tlsx.Conn
 priv fn accept_ticket(mut s: Server, i: u64, anchor: Vec<u8>, line: str)
     needs { Host, mediaio.Storage } fails { Fault } {
     let now = micros()/1000000
-    if now >= s.remote.until || now < s.remote.retry { fail fault("pairing window closed") }
+    if now >= s.remote.until || micros()/1000 < s.remote.retry { fail fault("pairing window closed") }
     let pin = cert_pin(anchor) ?? fail fault("pair certificate")
     let observed = isocast.remote.Fingerprint.parse(s.clients[i].remote_id) ?? fail fault("peer pin")
-    let msg = std.json.Value.parse(line) ?? fail fault("pairing frame")
+    let (name, raw) = isocast.remote.pair_fields(line) ?? fail fault("pairing frame")
+    defer std.text.zeroize(mut raw)
     let pairing = isocast.remote.Pairing.new()
     defer pairing.close()
-    pairing.begin(s.remote.ticket, pin, isocast.proto.text(msg, "name", "Controller"), .Operator, now, s.remote.until-now) ?? fail fault("pairing window")
-    let code = std.enc.hex_decode_vec(isocast.proto.text(msg, "code", "")) ?? []
+    pairing.begin(s.remote.ticket, pin, name, .Operator, now, s.remote.until-now) ?? fail fault("pairing window")
+    let code = std.enc.hex_decode_vec(raw) ?? []
     defer code.zeroize()
     let db = s.remote.db.clone()
     if (try db.pair(mut pairing, observed, code, now)).is_err() {
         if !(pairing.state() is .Active) { cancel_window(mut s.remote); fail fault("pairing refused") }
         s.remote.attempts += 1
-        s.remote.retry = now+1
+        s.remote.retry = micros()/1000 + (1000u64 << (s.remote.attempts-1))
         if s.remote.attempts >= isocast.remote.MAX_FAILURES { cancel_window(mut s.remote) }
         fail fault("pairing refused")
     }
@@ -77,16 +78,21 @@ priv fn remote_data(mut s: Server, mut io: reactor.Loop, mut slot: RemoteSlot, i
         if !complete { continue }
         let line = std.text.from_utf8_slice(s.clients[i].line.value()) ?? fail fault("remote frame: invalid UTF-8")
         if s.clients[i].access.is_none() {
+            // TLS processing shares the deadline with the wire reads.
+            remote_input(mut s.remote, mut slot, [], micros()/1000)?
             let hello = remote_hello(s.cfg.stamp)?
             if !slot.anchor.is_empty() && !slot.paired {
                 accept_ticket(mut s, i, slot.anchor, line)?
                 slot.paired = true
+                // Only a verified, persisted ticket earns a fresh Hello deadline.
+                slot.start = micros()/1000
                 s.clients[i].out.try_push(hello.to_frame()) ?? fail fault("hello")
                 continue
             }
             let pin = isocast.remote.Fingerprint.parse(s.clients[i].remote_id) ?? fail fault("peer")
             let access = s.remote.db.accept(pin, hello, isocast.remote.ALPN, "$line\n") ?? fail fault("remote Hello rejected")
             s.clients[i].access = .Some(access)
+            slot.source = .None
             s.clients[i].line = ipc.LineCodec.new(1048576) ?? fail fault("remote line")
             let seen = assigned(isocast.proto.get(s.remote.certs, pin.hex()), "seen", isocast.proto.value(Host.wall()/1000))
             s.remote.certs = assigned(s.remote.certs, pin.hex(), seen)
@@ -103,7 +109,6 @@ priv fn remote_step(mut s: Server, mut io: reactor.Loop, mut slot: RemoteSlot, i
     needs { srt.Associations, Worker, secrets.Secrets, Host, std.sys.Fs, mediaio.Storage,
         reactor.Reactor, tlsx.Tls } fails { Fault } {
     let fd = slot.fd
-    if s.clients[i].access.is_none() && micros()/1000 >= slot.start+10000 { fail fault("remote handshake timeout") }
     let buf = [0u8; 16384]
     let n = 0u64
     if read {
@@ -111,13 +116,14 @@ priv fn remote_step(mut s: Server, mut io: reactor.Loop, mut slot: RemoteSlot, i
             .Eof => fail fault("remote closed"), .Bytes(count) => n = count, _ => {},
         }
     }
+    if slot.source.is_some() { remote_input(mut s.remote, mut slot, buf[0..n], micros()/1000)? }
     let pos = 0u64
     if slot.tls.is_none() {
         if n == 0 { return }
         if !slot.preface.is_empty() || buf[0] != 22 {
             if micros()/1000000 >= s.remote.until { fail fault("pairing disabled") }
             while pos < n && buf[pos] != '\n' {
-                if slot.preface.len() >= 8192 { fail fault("pairing preface limit") }
+                if !isocast.remote.pair_byte(slot.preface.len(), buf[pos]) { fail fault("invalid pairing preface") }
                 slot.preface.push(buf[pos])
                 pos += 1
             }
@@ -153,6 +159,7 @@ priv fn remote_step(mut s: Server, mut io: reactor.Loop, mut slot: RemoteSlot, i
             let info = tlsx.Tls.peer_info(c) ?? fail fault("missing TLS peer")
             if info.version != .Tls13 || info.alpn != .Some(isocast.remote.ALPN) { fail fault("expected isocast/2") }
             let pin = isocast.remote.Fingerprint.from_bytes(info.spki_sha256 ?? fail fault("missing peer pin"))
+            check_remote_leaf(s, slot, pin, info)?
             s.clients[i].remote_id = pin.hex()
             if slot.anchor.is_empty() {
                 if s.remote.db.get(pin).is_none() { fail fault("untrusted remote") }
@@ -185,7 +192,8 @@ priv fn remote_step(mut s: Server, mut io: reactor.Loop, mut slot: RemoteSlot, i
     if std.mem.replace(mut slot.tls, .Some(move c)) is .Some(old) { tlsx.Tls.close(move old) }
 }
 
-priv fn remote_accept(mut s: Server, mut slots: Vec<RemoteSlot>, fd: u64) -> bool needs { Host } {
+priv fn remote_accept(mut s: Server, io: reactor.Loop, mut slots: Vec<RemoteSlot>, fd: u64) -> bool needs { Host, reactor.Reactor } {
+    let .Some(source) = remote_candidate(mut s.remote, io, slots, fd) else { return false }
     for slot in mut slots {
         if slot.fd != 0 { continue }
         let line = ipc.LineCodec.new(1023) ?? return false
@@ -193,6 +201,8 @@ priv fn remote_accept(mut s: Server, mut slots: Vec<RemoteSlot>, fd: u64) -> boo
         slot.encrypted = .Some(ipc.Outbox.new(65536) ?? return false)
         slot.fd = fd
         slot.start = micros()/1000
+        slot.source = .Some(source)
+        slot.window = if s.remote.until != 0 { s.remote.expires_at } else { 0u64 }
         s.clients.push(Client { fd, line, out, remote: true })
         return true
     }

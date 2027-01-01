@@ -1,0 +1,1676 @@
+namespace layout
+
+// CSS Grid Level 1 layout algorithm ported from MIT-licensed Taffy 0.10.1 (compute/grid/).
+
+priv const MAX_OCC_CELLS: u64 = 2000000
+priv const MAX_GRID_AXIS_TRACKS: u64 = 16384
+
+@derive(Copy, Eq) priv enum GAxis { Inline, Block }
+@derive(Copy, Eq) priv enum GTrackKind { Track, Gutter }
+@derive(Copy, Eq) priv enum OzPlace { Auto, Line(i64), Span(u64) }
+
+@derive(Copy) priv struct TrackCounts {
+    neg: u64 = 0,
+    exp: u64 = 0,
+    pos: u64 = 0
+}
+priv fn tc_len(tc: TrackCounts) -> u64 { tc.neg.saturating_add(tc.exp).saturating_add(tc.pos) }
+priv fn tc_start_line(tc: TrackCounts) -> i64 { -(tc.neg.to_i64()) }
+priv fn tc_end_line(tc: TrackCounts) -> i64 { tc.exp.saturating_add(tc.pos).to_i64() }
+priv fn tc_oz_to_track(tc: TrackCounts, oz: i64) -> i64 { oz + tc.neg.to_i64() }
+priv fn tc_track_to_oz(tc: TrackCounts, idx: u64) -> i64 { idx.to_i64() - tc.neg.to_i64() }
+priv fn tc_oz_to_vec_idx(tc: TrackCounts, oz: i64) -> Option<u64> {
+    let lo = tc_start_line(tc)
+    let hi = tc_end_line(tc)
+    if oz < lo || oz > hi { return .None }
+    .Some(((oz - lo) * 2).to_u64())
+}
+
+// Track sizing function helpers
+priv fn tmin_def(m: TrackMin, p: Option<f32>) -> Option<f32> {
+    match m { .Px(v) => .Some(v), .Pct(x) => match p { .Some(c) => .Some(c * (x / 100.0)), .None => .None }, _ => .None }
+}
+priv fn tmax_def(m: TrackMax, p: Option<f32>) -> Option<f32> {
+    match m { .Px(v) => .Some(v), .Pct(x) => match p { .Some(c) => .Some(c * (x / 100.0)), .None => .None }, _ => .None }
+}
+priv fn tmin_pct(m: TrackMin, p: f32) -> Option<f32> {
+    match m { .Pct(x) => .Some(p * (x / 100.0)), _ => .None }
+}
+priv fn tmax_pct(m: TrackMax, p: f32) -> Option<f32> {
+    match m { .Pct(x) => .Some(p * (x / 100.0)), _ => .None }
+}
+priv fn tmin_is_intr(m: TrackMin) -> bool { m is .Auto | .MinContent | .MaxContent }
+priv fn tmax_is_intr(m: TrackMax) -> bool { m is .Auto | .MinContent | .MaxContent }
+priv fn tmax_is_max_alike(m: TrackMax) -> bool { m is .Auto | .MaxContent }
+priv fn tmin_uses_pct(m: TrackMin) -> bool { m is .Pct(_) }
+priv fn tmax_uses_pct(m: TrackMax) -> bool { m is .Pct(_) }
+priv fn tmax_fr(m: TrackMax) -> f32 { match m { .Fr(v) => v, _ => 0.0 } }
+priv fn ts_min(ts: TrackSize) -> TrackMin {
+    match ts {
+        .Px(v) => .Px(v), .Pct(v) => .Pct(v), .Fr(_) | .Auto => .Auto,
+        .MinContent => .MinContent, .MaxContent => .MaxContent, .MinMax(lo, _) => lo
+    }
+}
+priv fn ts_max(ts: TrackSize) -> TrackMax {
+    match ts {
+        .Px(v) => .Px(v), .Pct(v) => .Pct(v), .Fr(v) => .Fr(v), .Auto => .Auto,
+        .MinContent => .MinContent, .MaxContent => .MaxContent, .MinMax(_, hi) => hi
+    }
+}
+priv fn ts_def_val(ts: TrackSize, p: Option<f32>) -> f32 {
+    let hi = tmax_def(ts_max(ts), p)
+    let lo = tmin_def(ts_min(ts), p)
+    match hi { .Some(m) => f_max_opt(m, lo), .None => lo ?? 0.0 }
+}
+
+@derive(Copy) priv struct GTrack {
+    kind: GTrackKind = .Track,
+    collapsed: bool = false,
+    tmin: TrackMin = .Auto,
+    tmax: TrackMax = .Auto,
+    offset: f32 = 0.0,
+    base_size: f32 = 0.0,
+    growth_limit: f32 = 0.0,
+    align_adj: f32 = 0.0,
+    incurred: f32 = 0.0,
+    plan_base: f32 = 0.0,
+    plan_lim: f32 = 0.0,
+    inf_grow: bool = false
+}
+
+priv fn gtrack_new(tmin: TrackMin, tmax: TrackMax) -> GTrack { GTrack { kind: .Track, tmin, tmax } }
+priv fn gtrack_gutter(gap: Length) -> GTrack {
+    match gap {
+        .Px(v) => GTrack { kind: .Gutter, tmin: .Px(v), tmax: .Px(v) },
+        .Pct(p) => GTrack { kind: .Gutter, tmin: .Pct(p), tmax: .Pct(p) },
+        _ => GTrack { kind: .Gutter, tmin: .Px(0.0), tmax: .Px(0.0) }
+    }
+}
+priv fn gtrack_collapse(mut t: GTrack) { t.collapsed = true; t.tmin = .Px(0.0); t.tmax = .Px(0.0) }
+
+// --- CellOccupancyMatrix (Taffy types/cell_occupancy.rs) ---
+
+priv struct OccMatrix {
+    cells: Vec<u8>,
+    row_used: Vec<bool>,
+    col_used: Vec<bool>,
+    cols: TrackCounts,
+    rows: TrackCounts
+}
+
+priv fn occ_new(mut sv: Solver, cols: TrackCounts, rows: TrackCounts) -> OccMatrix {
+    let r = tc_len(rows)
+    let c = tc_len(cols)
+    if r > MAX_GRID_AXIS_TRACKS || c > MAX_GRID_AXIS_TRACKS || r.saturating_mul(c) > MAX_OCC_CELLS {
+        sv_abort(mut sv, .GridLimit)
+        return OccMatrix { cells: [], row_used: [], col_used: [], cols: TrackCounts {}, rows: TrackCounts {} }
+    }
+    let cap = r * c
+    if !sv_charge(mut sv, cap.saturating_add(1)) {
+        return OccMatrix { cells: [], row_used: [], col_used: [], cols: TrackCounts {}, rows: TrackCounts {} }
+    }
+    OccMatrix { cells: Vec.filled(cap, 0u8), row_used: Vec.filled(r, false), col_used: Vec.filled(c, false), cols, rows }
+}
+
+priv fn occ_expand(mut sv: Solver, mut m: OccMatrix, rs: i64, re: i64, cs: i64, ce: i64) -> bool {
+    let old_r = tc_len(m.rows)
+    let old_c = tc_len(m.cols)
+    let req_nr = if rs < 0 { (-rs).to_u64() } else { 0u64 }
+    let req_pr = if re > old_r.to_i64() { (re - old_r.to_i64()).to_u64() } else { 0u64 }
+    let req_nc = if cs < 0 { (-cs).to_u64() } else { 0u64 }
+    let req_pc = if ce > old_c.to_i64() { (ce - old_c.to_i64()).to_u64() } else { 0u64 }
+    let new_r = old_r.saturating_add(req_nr).saturating_add(req_pr)
+    let new_c = old_c.saturating_add(req_nc).saturating_add(req_pc)
+    if new_r > MAX_GRID_AXIS_TRACKS || new_c > MAX_GRID_AXIS_TRACKS || new_r.saturating_mul(new_c) > MAX_OCC_CELLS {
+        sv_abort(mut sv, .GridLimit)
+        return false
+    }
+    let total = new_r * new_c
+    if !sv_charge(mut sv, total.saturating_add(1)) { return false }
+    if m.cells.len() != old_r.saturating_mul(old_c) {
+        sv_abort(mut sv, .GridLimit)
+        return false
+    }
+    let data = Vec.filled(total, 0u8)
+    for r in 0..old_r {
+        for c in 0..old_c {
+            data[(r + req_nr) * new_c + (c + req_nc)] = m.cells[r * old_c + c]
+        }
+    }
+    let ru = Vec.filled(new_r, false)
+    for r in 0..old_r { ru[r + req_nr] = m.row_used[r] }
+    let cu = Vec.filled(new_c, false)
+    for c in 0..old_c { cu[c + req_nc] = m.col_used[c] }
+    m.cells = data
+    m.row_used = ru
+    m.col_used = cu
+    m.rows.neg += req_nr
+    m.rows.pos += req_pr
+    m.cols.neg += req_nc
+    m.cols.pos += req_pc
+    true
+}
+
+priv fn occ_mark(mut sv: Solver, mut m: OccMatrix, col_s: i64, col_e: i64, row_s: i64, row_e: i64, val: u8) -> bool {
+    if sv_aborted(sv) { return false }
+    if col_e < col_s || row_e < row_s {
+        sv_abort(mut sv, .GridLimit)
+        return false
+    }
+    let cs = tc_oz_to_track(m.cols, col_s)
+    let ce = tc_oz_to_track(m.cols, col_e)
+    let rs = tc_oz_to_track(m.rows, row_s)
+    let re = tc_oz_to_track(m.rows, row_e)
+    let rc = tc_len(m.rows).to_i64()
+    let cc = tc_len(m.cols).to_i64()
+    if rs < 0 || re > rc || cs < 0 || ce > cc {
+        if !occ_expand(mut sv, mut m, rs, re, cs, ce) { return false }
+        cs = tc_oz_to_track(m.cols, col_s)
+        ce = tc_oz_to_track(m.cols, col_e)
+        rs = tc_oz_to_track(m.rows, row_s)
+        re = tc_oz_to_track(m.rows, row_e)
+    }
+    let nr = tc_len(m.rows).to_i64()
+    let nc = tc_len(m.cols).to_i64()
+    if rs < 0 || re > nr || cs < 0 || ce > nc || m.cells.len() != nr.to_u64().saturating_mul(nc.to_u64()) {
+        sv_abort(mut sv, .GridLimit)
+        return false
+    }
+    let area = (re - rs).to_u64().saturating_mul((ce - cs).to_u64())
+    if !sv_charge(mut sv, area.saturating_add(1)) { return false }
+    let r = rs
+    while r < re {
+        if val != 0 { m.row_used[r.to_u64()] = true }
+        let c = cs
+        while c < ce {
+            m.cells[r.to_u64() * nc.to_u64() + c.to_u64()] = val
+            if val != 0 { m.col_used[c.to_u64()] = true }
+            c += 1
+        }
+        r += 1
+    }
+    true
+}
+
+priv fn occ_is_unoccupied(mut sv: Solver, m: OccMatrix, col_s: i64, col_e: i64, row_s: i64, row_e: i64) -> bool {
+    if !sv_charge(mut sv, 1) { return false }
+    let cs = tc_oz_to_track(m.cols, col_s)
+    let ce = tc_oz_to_track(m.cols, col_e)
+    let rs = tc_oz_to_track(m.rows, row_s)
+    let re = tc_oz_to_track(m.rows, row_e)
+    let nr = tc_len(m.rows).to_i64()
+    let nc = tc_len(m.cols).to_i64()
+    if m.cells.len() != nr.to_u64().saturating_mul(nc.to_u64()) {
+        sv_abort(mut sv, .GridLimit)
+        return false
+    }
+    let r_lo = if rs > 0 { rs } else { 0i64 }
+    let r_hi = if re < nr { re } else { nr }
+    let c_lo = if cs > 0 { cs } else { 0i64 }
+    let c_hi = if ce < nc { ce } else { nc }
+    if r_lo >= r_hi || c_lo >= c_hi { return true }
+    let steps = 0u64
+    let r = r_lo
+    while r < r_hi {
+        let row_base = r.to_u64() * nc.to_u64()
+        let c = c_lo
+        while c < c_hi {
+            steps += 1
+            if steps >= 64 {
+                if !sv_charge(mut sv, steps) { return false }
+                steps = 0
+            }
+            if m.cells[row_base + c.to_u64()] != 0 {
+                let _ = sv_charge(mut sv, steps)
+                return false
+            }
+            c += 1
+        }
+        r += 1
+    }
+    sv_charge(mut sv, steps)
+}
+
+priv fn occ_row_used(m: OccMatrix, row_idx: u64) -> bool {
+    if row_idx >= m.row_used.len() { return false }
+    m.row_used[row_idx]
+}
+priv fn occ_col_used(m: OccMatrix, col_idx: u64) -> bool {
+    if col_idx >= m.col_used.len() { return false }
+    m.col_used[col_idx]
+}
+
+priv fn occ_last_of_type(mut sv: Solver, m: OccMatrix, primary_is_col: bool, sec_oz: i64, kind: u8) -> Option<i64> {
+    let nr = tc_len(m.rows)
+    let nc = tc_len(m.cols)
+    if m.cells.len() != nr.saturating_mul(nc) { return .None }
+    if primary_is_col {
+        let r = tc_oz_to_track(m.rows, sec_oz)
+        if r < 0 || r >= nr.to_i64() { return .None }
+        if !sv_charge(mut sv, nc.saturating_add(1)) { return .None }
+        let c = nc
+        while c > 0 {
+            c -= 1
+            if m.cells[r.to_u64() * nc + c] == kind { return .Some(tc_track_to_oz(m.rows, c)) }
+        }
+        .None
+    } else {
+        let c = tc_oz_to_track(m.cols, sec_oz)
+        if c < 0 || c >= nc.to_i64() { return .None }
+        if !sv_charge(mut sv, nr.saturating_add(1)) { return .None }
+        let r = nr
+        while r > 0 {
+            r -= 1
+            if m.cells[r * nc + c.to_u64()] == kind { return .Some(tc_track_to_oz(m.cols, r)) }
+        }
+        .None
+    }
+}
+
+// --- Grid placement coordinate helpers (Taffy style/grid.rs) ---
+
+priv fn to_oz_place(p: GridPlace, exp: u64) -> OzPlace {
+    match p {
+        .Auto => .Auto,
+        .Span(s) => .Span(s.to_u64()),
+        .Line(n) => {
+            if n == 0 { .Auto }
+            else if n > 0 { .Line(n.to_i64() - 1) }
+            else { .Line(n.to_i64() + exp.to_i64() + 1) }
+        }
+    }
+}
+priv fn oz_is_definite(s: OzPlace, e: OzPlace) -> bool { (s is .Line(_)) || (e is .Line(_)) }
+priv fn oz_indef_span(s: OzPlace, e: OzPlace) -> u64 {
+    match (s, e) {
+        (.Span(sp), _) => if sp > 0 { sp } else { 1 },
+        (_, .Span(sp)) => if sp > 0 { sp } else { 1 },
+        _ => 1
+    }
+}
+priv fn oz_resolve_definite(s: OzPlace, e: OzPlace) -> (i64, i64) {
+    match (s, e) {
+        (.Line(a), .Line(b)) => if a == b { (a, a + 1) } else if a < b { (a, b) } else { (b, a) },
+        (.Line(a), .Span(sp)) => (a, a + sp.to_i64()),
+        (.Line(a), .Auto) => (a, a + 1),
+        (.Span(sp), .Line(b)) => (b - sp.to_i64(), b),
+        (.Auto, .Line(b)) => (b - 1, b),
+        _ => (0, 1)
+    }
+}
+priv fn oz_min_max_span(s: OzPlace, e: OzPlace) -> (i64, i64, u64) {
+    match (s, e) {
+        (.Line(a), .Line(b)) => if a == b { (a, a + 1, 1) } else if a < b { (a, b, 1) } else { (b, a, 1) },
+        (.Line(a), .Auto) => (a, a + 1, 1),
+        (.Line(a), .Span(sp)) => (a, a + sp.to_i64(), 1),
+        (.Auto, .Line(b)) => (b, b, 1),
+        (.Span(sp), .Line(b)) => (b - sp.to_i64(), b, 1),
+        _ => (0, 0, oz_indef_span(s, e))
+    }
+}
+priv fn oz_resolve_abs(s: OzPlace, e: OzPlace) -> (Option<i64>, Option<i64>) {
+    match (s, e) {
+        (.Line(a), .Line(b)) => if a == b { (.Some(a), .Some(a + 1)) }
+            else if a < b { (.Some(a), .Some(b)) } else { (.Some(b), .Some(a)) },
+        (.Line(a), .Span(sp)) => (.Some(a), .Some(a + sp.to_i64())),
+        (.Line(a), .Auto) => (.Some(a), .None),
+        (.Span(sp), .Line(b)) => (.Some(b - sp.to_i64()), .Some(b)),
+        (.Auto, .Line(b)) => (.None, .Some(b)),
+        _ => (.None, .None)
+    }
+}
+
+// --- Explicit grid track counts & initialization (Taffy explicit_grid.rs) ---
+
+priv fn compute_explicit_size(tpl: [GridTrack], gap: Length, cont_sz: Option<f32>, max_strat: bool) -> (u64, u64) {
+    if tpl.is_empty() { return (0, 0) }
+    let non_auto = 0u64
+    let auto_cnt = 0u64
+    let all_fixed = true
+    let auto_idx = 0u64
+    for i in 0..tpl.len() {
+        match tpl[i] {
+            .Size(ts) => { non_auto = non_auto.saturating_add(1); all_fixed = all_fixed && track_has_fixed(ts) },
+            .Repeat(.Count(n), list) => {
+                if list.is_empty() { return (0, 0) }
+                non_auto = non_auto.saturating_add(n.to_u64().saturating_mul(list.len()))
+                for ts in list { all_fixed = all_fixed && track_has_fixed(ts) }
+            },
+            .Repeat(.AutoFill | .AutoFit, list) => {
+                if list.is_empty() { return (0, 0) }
+                auto_cnt += 1
+                auto_idx = i
+                for ts in list { all_fixed = all_fixed && track_has_fixed(ts) }
+            }
+        }
+    }
+    if auto_cnt > 1 || (auto_cnt == 1 && !all_fixed) { return (0, 0) }
+    let max_t = MAX_GRID_TRACKS.to_u64()
+    if auto_cnt == 0 { return (0, std.num.min(non_auto, max_t)) }
+
+    let rep_len = match tpl[auto_idx] { .Repeat(_, list) => list.len(), _ => 0u64 }
+    if rep_len == 0 { return (0, 0) }
+    let num_reps = match cont_sz {
+        .None => 1u64,
+        .Some(inner) => {
+            let p = Option.Some(inner)
+            let non_rep_sp = 0.0f32
+            for entry in tpl {
+                match entry {
+                    .Size(ts) => { non_rep_sp += ts_def_val(ts, p) },
+                    .Repeat(.Count(n), list) => {
+                        let sum = 0.0f32
+                        for ts in list { sum += ts_def_val(ts, p) }
+                        non_rep_sp += sum * n.to_f32()
+                    },
+                    _ => ()
+                }
+            }
+            let gap_px = len_resolve_or_zero(gap, p)
+            let rep_sp = 0.0f32
+            if tpl[auto_idx] is .Repeat(_, list) {
+                for ts in list { rep_sp += ts_def_val(ts, p) }
+            }
+            let first = non_rep_sp + rep_sp + non_auto.saturating_add(rep_len).saturating_sub(1).to_f32() * gap_px
+            if !first.is_finite() || first > inner {
+                1u64
+            } else {
+                let per_rep = rep_sp + rep_len.to_f32() * gap_px
+                if per_rep <= 0.0 || !per_rep.is_finite() {
+                    1u64
+                } else {
+                    let raw = (inner - first) / per_rep
+                    let extra = if max_strat { raw.floor() } else { raw.ceil() }
+                    let budget = max_t.saturating_sub(non_auto) / rep_len
+                    let cap = std.num.max(budget, 1)
+                    if extra.is_finite() && extra >= 0.0 {
+                        if extra >= cap.to_f32() { cap } else { std.num.min(extra.to_u64().saturating_add(1), cap) }
+                    } else { 1u64 }
+                }
+            }
+        }
+    }
+    let total = std.num.min(non_auto.saturating_add(rep_len.saturating_mul(num_reps)), max_t)
+    (num_reps, total)
+}
+
+priv fn init_tracks(mut sv: Solver, counts: TrackCounts, tpl: [GridTrack], gap: Length, occ: OccMatrix, is_col: bool) -> Vec<GTrack> {
+    let expected = tc_len(counts)
+    if expected > MAX_GRID_AXIS_TRACKS {
+        sv_abort(mut sv, .GridLimit)
+        return [gtrack_gutter(gap)]
+    }
+    if !sv_charge(mut sv, expected.saturating_mul(2).saturating_add(1)) {
+        return [gtrack_gutter(gap)]
+    }
+    let tracks: Vec<GTrack> = []
+    tracks.push(gtrack_gutter(gap))
+    let non_auto = 0u64
+    for entry in tpl {
+        match entry {
+            .Size(_) => { non_auto = non_auto.saturating_add(1) },
+            .Repeat(.Count(n), list) => { non_auto = non_auto.saturating_add(n.to_u64().saturating_mul(list.len())) },
+            _ => ()
+        }
+    }
+    for _ in 0..counts.neg {
+        tracks.push(gtrack_new(.Auto, .Auto))
+        tracks.push(gtrack_gutter(gap))
+    }
+    let cur = counts.neg
+    let exp_end = counts.neg.saturating_add(counts.exp)
+    if counts.exp > 0 {
+        for entry in tpl {
+            if sv_aborted(sv) || cur >= exp_end { break }
+            match entry {
+                .Size(ts) => {
+                    tracks.push(gtrack_new(ts_min(ts), ts_max(ts)))
+                    tracks.push(gtrack_gutter(gap))
+                    cur += 1
+                },
+                .Repeat(.Count(n), list) => {
+                    if list.is_empty() { continue }
+                    let total = std.num.min(n.to_u64().saturating_mul(list.len()), exp_end.saturating_sub(cur))
+                    for k in 0..total {
+                        let ts = list[k % list.len()]
+                        tracks.push(gtrack_new(ts_min(ts), ts_max(ts)))
+                        tracks.push(gtrack_gutter(gap))
+                        cur += 1
+                    }
+                },
+                .Repeat(rep, list) => {
+                    if list.is_empty() { continue }
+                    let auto_n = std.num.min(counts.exp.saturating_sub(non_auto), exp_end.saturating_sub(cur))
+                    let is_fit = rep is .AutoFit
+                    for k in 0..auto_n {
+                        if sv_aborted(sv) { break }
+                        let ts = list[k % list.len()]
+                        let tr = gtrack_new(ts_min(ts), ts_max(ts))
+                        let gu = gtrack_gutter(gap)
+                        if is_fit {
+                            let used = if is_col { occ_col_used(occ, cur) } else { occ_row_used(occ, cur) }
+                            if !used { gtrack_collapse(mut tr); gtrack_collapse(mut gu) }
+                        }
+                        tracks.push(tr)
+                        tracks.push(gu)
+                        cur += 1
+                    }
+                    if is_fit && cur == tc_len(counts) {
+                        let j = tracks.len()
+                        while j > 0 {
+                            j -= 1
+                            if tracks[j].kind is .Track && !tracks[j].collapsed { break }
+                            gtrack_collapse(mut tracks[j])
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let rem_exp = exp_end.saturating_sub(cur)
+    for _ in 0..counts.pos.saturating_add(rem_exp) {
+        tracks.push(gtrack_new(.Auto, .Auto))
+        tracks.push(gtrack_gutter(gap))
+    }
+    gtrack_collapse(mut tracks[0])
+    let last = tracks.len() - 1
+    gtrack_collapse(mut tracks[last])
+    tracks
+}
+
+// --- GridItem & intrinsic sizing (Taffy types/grid_item.rs & track_sizing.rs) ---
+
+priv struct GItem {
+    node: u64,
+    source_order: u64,
+    col_s: i64, col_e: i64,
+    row_s: i64, row_e: i64,
+    col_idx_s: u64 = 0, col_idx_e: u64 = 0,
+    row_idx_s: u64 = 0, row_idx_e: u64 = 0,
+    align_self: Align,
+    justify_self: Align,
+    baseline: Option<f32> = .None,
+    baseline_shim: f32 = 0.0,
+    crosses_flex_col: bool = false,
+    crosses_intr_col: bool = false,
+    crosses_flex_row: bool = false,
+    crosses_intr_row: bool = false,
+    av_cached: bool = false,
+    av_w: Option<f32> = .None, av_h: Option<f32> = .None,
+    minc_w: Option<f32> = .None, minc_h: Option<f32> = .None,
+    maxc_w: Option<f32> = .None, maxc_h: Option<f32> = .None,
+    minm_w: Option<f32> = .None, minm_h: Option<f32> = .None,
+    y_pos: f32 = 0.0,
+    final_h: f32 = 0.0
+}
+
+priv fn gi_span(it: GItem, ax: GAxis) -> u64 {
+    let d = if ax is .Inline { it.col_e - it.col_s } else { it.row_e - it.row_s }
+    if d > 0 { d.to_u64() } else { 0u64 }
+}
+priv fn gi_start(it: GItem, ax: GAxis) -> i64 { if ax is .Inline { it.col_s } else { it.row_s } }
+priv fn gi_range(it: GItem, ax: GAxis) -> (u64, u64) {
+    if ax is .Inline { (it.col_idx_s + 1, it.col_idx_e) } else { (it.row_idx_s + 1, it.row_idx_e) }
+}
+priv fn gi_crosses_flex(it: GItem, ax: GAxis) -> bool { if ax is .Inline { it.crosses_flex_col } else { it.crosses_flex_row } }
+priv fn gi_crosses_intr(it: GItem, ax: GAxis) -> bool { if ax is .Inline { it.crosses_intr_col } else { it.crosses_intr_row } }
+
+priv fn gi_margins_sum(s: CssStyle, shim: f32, inner_w: Option<f32>) -> (f32, f32) {
+    let ml = len_resolve_or_zero(s.margin.left, .Some(0.0))
+    let mr = len_resolve_or_zero(s.margin.right, .Some(0.0))
+    let mt = len_resolve_or_zero(s.margin.top, inner_w) + shim
+    let mb = len_resolve_or_zero(s.margin.bottom, inner_w)
+    (ml + mr, mt + mb)
+}
+
+priv fn gi_spanned_fixed_limit(it: GItem, ax: GAxis, tracks: [GTrack], parent_sz: Option<f32>) -> Option<f32> {
+    let (a, b) = gi_range(it, ax)
+    let sum = 0.0f32
+    for i in a..b {
+        let d = tmax_def(tracks[i].tmax, parent_sz) ?? return .None
+        sum += d
+    }
+    .Some(sum)
+}
+
+priv fn gi_avail_space(it: GItem, ax: GAxis, other_tracks: [GTrack], other_p: Option<f32>, use_base: bool) -> (Option<f32>, Option<f32>) {
+    let (a, b) = gi_range(it, if ax is .Inline { GAxis.Block } else { GAxis.Inline })
+    let sum = 0.0f32
+    let ok = for i in a..b {
+        let est = if use_base { Option.Some(other_tracks[i].base_size) } else { tmax_def(other_tracks[i].tmax, other_p) }
+        match est {
+            .Some(v) => { sum += v + other_tracks[i].align_adj },
+            .None => { break false }
+        }
+    } else { true }
+    let val: Option<f32> = if ok { .Some(sum) } else { .None }
+    if ax is .Inline { (.None, val) } else { (val, .None) }
+}
+
+priv fn gi_known_dims(s: CssStyle, it: GItem, inner_w: Option<f32>, aw: Option<f32>, ah: Option<f32>) -> (Option<f32>, Option<f32>) {
+    let (mw, mh) = gi_margins_sum(s, it.baseline_shim, inner_w)
+    let (sw, sh) = apply_ratio(len_resolve(s.size_w, aw), len_resolve(s.size_h, ah), s.aspect_ratio)
+    let (mnw, mnh) = apply_ratio(len_resolve(s.min_w, aw), len_resolve(s.min_h, ah), s.aspect_ratio)
+    let (mxw, mxh) = apply_ratio(len_resolve(s.max_w, aw), len_resolve(s.max_h, ah), s.aspect_ratio)
+    let area_w = opt_sub_f(aw, mw)
+    let area_h = opt_sub_f(ah, mh)
+    let w0: Option<f32> = match sw {
+        .Some(v) => .Some(v),
+        .None => if !(s.margin.left is .Auto) && !(s.margin.right is .Auto) && (it.justify_self is .Stretch) { area_w } else { .None }
+    }
+    let (w1, h1) = apply_ratio(w0, sh, s.aspect_ratio)
+    let h2: Option<f32> = match h1 {
+        .Some(v) => .Some(v),
+        .None => if !(s.margin.top is .Auto) && !(s.margin.bottom is .Auto) && (it.align_self is .Stretch) { area_h } else { .None }
+    }
+    let (w3, h3) = apply_ratio(w1, h2, s.aspect_ratio)
+    (opt_clamp(w3, mnw, mxw), opt_clamp(h3, mnh, mxh))
+}
+
+priv fn gi_min_content(mut sv: Solver, mut it: GItem, ax: GAxis, other_tracks: [GTrack],
+    inner_w: Option<f32>, inner_h: Option<f32>, use_base: bool) -> f32 {
+    if !it.av_cached {
+        let (oa, ob) = gi_range(it, if ax is .Inline { GAxis.Block } else { GAxis.Inline })
+        if !sv_charge(mut sv, ob.saturating_sub(oa).saturating_add(1)) { return 0.0 }
+        let other_p = if ax is .Inline { inner_h } else { inner_w }
+        let (aw, ah) = gi_avail_space(it, ax, other_tracks, other_p, use_base)
+        it.av_w = aw; it.av_h = ah; it.av_cached = true
+    }
+    let cached = if ax is .Inline { it.minc_w } else { it.minc_h }
+    let s = sv.nodes[it.node].style
+    let (mw, mh) = gi_margins_sum(s, it.baseline_shim, inner_w)
+    let m_ax = if ax is .Inline { mw } else { mh }
+    if cached is .Some(v) { return v + m_ax }
+    let (kw, kh) = gi_known_dims(s, it, inner_w, it.av_w, it.av_h)
+    let aw = match it.av_w { .Some(v) => Avail.Definite(v), .None => Avail.MinContent }
+    let ah = match it.av_h { .Some(v) => Avail.Definite(v), .None => Avail.MinContent }
+    let req = if ax is .Inline { ReqAxis.Horizontal } else { ReqAxis.Vertical }
+    let c = measure_child_axis(mut sv, it.node, kw, kh, inner_w, inner_h, aw, ah, .InherentSize, req)
+    if ax is .Inline { it.minc_w = .Some(c) } else { it.minc_h = .Some(c) }
+    c + m_ax
+}
+
+priv fn gi_max_content(mut sv: Solver, mut it: GItem, ax: GAxis, other_tracks: [GTrack],
+    inner_w: Option<f32>, inner_h: Option<f32>, use_base: bool) -> f32 {
+    if !it.av_cached {
+        let (oa, ob) = gi_range(it, if ax is .Inline { GAxis.Block } else { GAxis.Inline })
+        if !sv_charge(mut sv, ob.saturating_sub(oa).saturating_add(1)) { return 0.0 }
+        let other_p = if ax is .Inline { inner_h } else { inner_w }
+        let (aw, ah) = gi_avail_space(it, ax, other_tracks, other_p, use_base)
+        it.av_w = aw; it.av_h = ah; it.av_cached = true
+    }
+    let cached = if ax is .Inline { it.maxc_w } else { it.maxc_h }
+    let s = sv.nodes[it.node].style
+    let (mw, mh) = gi_margins_sum(s, it.baseline_shim, inner_w)
+    let m_ax = if ax is .Inline { mw } else { mh }
+    if cached is .Some(v) { return v + m_ax }
+    let (kw, kh) = gi_known_dims(s, it, inner_w, it.av_w, it.av_h)
+    let aw = match it.av_w { .Some(v) => Avail.Definite(v), .None => Avail.MaxContent }
+    let ah = match it.av_h { .Some(v) => Avail.Definite(v), .None => Avail.MaxContent }
+    let req = if ax is .Inline { ReqAxis.Horizontal } else { ReqAxis.Vertical }
+    let c = measure_child_axis(mut sv, it.node, kw, kh, inner_w, inner_h, aw, ah, .InherentSize, req)
+    if ax is .Inline { it.maxc_w = .Some(c) } else { it.maxc_h = .Some(c) }
+    c + m_ax
+}
+
+priv fn gi_minimum(mut sv: Solver, mut it: GItem, ax: GAxis, axis_tracks: [GTrack], other_tracks: [GTrack],
+    inner_w: Option<f32>, inner_h: Option<f32>, use_base: bool, any_auto_min: bool, any_flex_max: bool) -> f32 {
+    if !it.av_cached {
+        let (oa, ob) = gi_range(it, if ax is .Inline { GAxis.Block } else { GAxis.Inline })
+        if !sv_charge(mut sv, ob.saturating_sub(oa).saturating_add(1)) { return 0.0 }
+        let other_p = if ax is .Inline { inner_h } else { inner_w }
+        let (aw, ah) = gi_avail_space(it, ax, other_tracks, other_p, use_base)
+        it.av_w = aw; it.av_h = ah; it.av_cached = true
+    }
+    let s = sv.nodes[it.node].style
+    let (mw, mh) = gi_margins_sum(s, it.baseline_shim, inner_w)
+    let m_ax = if ax is .Inline { mw } else { mh }
+    let cached = if ax is .Inline { it.minm_w } else { it.minm_h }
+    if cached is .Some(v) { return v + m_ax }
+
+    let (sw, sh) = apply_ratio(len_resolve(s.size_w, inner_w), len_resolve(s.size_h, inner_h), s.aspect_ratio)
+    let (mnw, mnh) = apply_ratio(len_resolve(s.min_w, inner_w), len_resolve(s.min_h, inner_h), s.aspect_ratio)
+    let s_ax = if ax is .Inline { sw } else { sh }
+    let mn_ax = if ax is .Inline { mnw } else { mnh }
+    let ov_ax: Option<f32> = if s.overflow_hidden { .Some(0.0f32) } else { .None }
+    let sz = match opt_or(opt_or(s_ax, mn_ax), ov_ax) {
+        .Some(v) => v,
+        .None => {
+            let (a, b) = gi_range(it, ax)
+            let use_cb = any_auto_min && ((b - a) == 1 || !any_flex_max)
+            if use_cb {
+                let mc = gi_min_content(mut sv, mut it, ax, other_tracks, inner_w, inner_h, use_base) - m_ax
+                if s.item_is_replaced {
+                    let s0 = len_resolve(if ax is .Inline { s.size_w } else { s.size_h }, .Some(0.0))
+                    let mx0 = len_resolve(if ax is .Inline { s.max_w } else { s.max_h }, .Some(0.0))
+                    mc = f_min_opt(f_min_opt(mc, s0), mx0)
+                }
+                mc
+            } else { 0.0f32 }
+        }
+    }
+    let ax_in = if ax is .Inline { inner_w } else { inner_h }
+    let (sa_r, sb_r) = gi_range(it, ax)
+    if !sv_charge(mut sv, sb_r.saturating_sub(sa_r).saturating_add(1)) { return 0.0 }
+    let lim = gi_spanned_fixed_limit(it, ax, axis_tracks, ax_in)
+    let res = f_min_opt(sz, lim)
+    if ax is .Inline { it.minm_w = .Some(res) } else { it.minm_h = .Some(res) }
+    res + m_ax
+}
+
+// --- Track sizing helpers (Taffy grid/track_sizing.rs) ---
+
+priv fn flush_base(mut tracks: Vec<GTrack>) {
+    for tr in mut tracks { tr.base_size += tr.plan_base; tr.plan_base = 0.0 }
+}
+priv fn flush_lim(mut tracks: Vec<GTrack>, set_inf: bool) {
+    for tr in mut tracks {
+        if tr.plan_lim > 0.0 {
+            tr.growth_limit = if tr.growth_limit.is_infinite() { tr.base_size + tr.plan_lim }
+                else { tr.growth_limit + tr.plan_lim }
+            tr.inf_grow = set_inf
+        } else {
+            tr.inf_grow = false
+        }
+        tr.plan_lim = 0.0
+    }
+}
+
+priv fn gutter_adj(align: Justify, inner_sz: Option<f32>, tracks: [GTrack], use_base: bool) -> f32 {
+    if tracks.len() < 3 { return 0.0 }
+    let (ow, iw) = match align {
+        .SpaceBetween => (0u64, 1u64),
+        .SpaceAround => (1u64, 2u64),
+        .SpaceEvenly => (1u64, 1u64),
+        _ => (0u64, 0u64)
+    }
+    if iw == 0 { return 0.0 }
+    let .Some(sz) = inner_sz else { return 0.0 }
+    let sum = 0.0f32
+    for tr in tracks {
+        let v = if use_base { tr.base_size } else { tmax_def(tr.tmax, .Some(sz)) ?? return 0.0 }
+        sum += v
+    }
+    let fs = fmax(0.0, sz - sum)
+    let wt = (((tracks.len() - 3) / 2) * iw) + 2 * ow
+    if wt == 0 { 0.0 } else { (fs / wt.to_f32()) * iw.to_f32() }
+}
+
+// Track filter kinds for distribute_space_up_to_limits (avoids capturing closures)
+@derive(Copy, Eq) priv enum TFilter {
+    All, IntrMin, MinMaxMin, MaxContentMin, AutoMinNotMinMax, IntrMax, MaxContentMax,
+    FlexIntrMin, FlexMinMaxMin, FlexMaxContentMin, FlexAutoMinNotMinMax,
+    BeyondMin, BeyondMax
+}
+
+priv fn match_filter(tr: GTrack, f: TFilter, inner_sz: Option<f32>) -> bool {
+    match f {
+        .All => true,
+        .IntrMin => tmin_def(tr.tmin, inner_sz).is_none(),
+        .MinMaxMin => tr.tmin is .MinContent | .MaxContent,
+        .MaxContentMin => tr.tmin is .MaxContent,
+        .AutoMinNotMinMax => (tr.tmin is .Auto) && !(tr.tmax is .MinContent),
+        .IntrMax => tmax_def(tr.tmax, inner_sz).is_none(),
+        .MaxContentMax => tmax_is_max_alike(tr.tmax) || (tmax_uses_pct(tr.tmax) && inner_sz.is_none()),
+        .FlexIntrMin => (tr.tmax is .Fr(_)) && tmin_def(tr.tmin, inner_sz).is_none(),
+        .FlexMinMaxMin => (tr.tmax is .Fr(_)) && (tr.tmin is .MinContent | .MaxContent),
+        .FlexMaxContentMin => (tr.tmax is .Fr(_)) && (tr.tmin is .MaxContent),
+        .FlexAutoMinNotMinMax => (tr.tmax is .Fr(_)) && (tr.tmin is .Auto) && !(tr.tmax is .MinContent),
+        .BeyondMin => tmax_is_intr(tr.tmax),
+        .BeyondMax => (tr.tmin is .MaxContent) || (tr.tmax is .MaxContent)
+    }
+}
+
+priv fn dist_up_to_limits(mut sv: Solver, space_in: f32, mut tracks: Vec<GTrack>, a: u64, b: u64,
+    f: TFilter, inner_sz: Option<f32>, use_fr: bool, use_lim_prop: bool, inf_lim: bool) -> f32 {
+    if b <= a || b > tracks.len() { return 0.0 }
+    let sp = space_in
+    let thr = 0.01f32
+    let span = b - a
+    let cap = span + 16
+    for _ in 0..cap {
+        if !(sp > thr) { break }
+        if !sv_charge(mut sv, span.saturating_mul(2).saturating_add(1)) { return 0.0 }
+        let psum = 0.0f32
+        let min_inc = std.f32.INFINITY
+        for i in a..b {
+            let tr = tracks[i]
+            if !match_filter(tr, f, inner_sz) { continue }
+            let prop = if use_lim_prop { if tr.growth_limit.is_infinite() { tr.base_size } else { tr.growth_limit } } else { tr.base_size }
+            let lim = if inf_lim { std.f32.INFINITY } else { tr.growth_limit }
+            if prop + tr.incurred < lim {
+                let w = if use_fr { tmax_fr(tr.tmax) } else { 1.0f32 }
+                if w > 0.0 {
+                    psum += w
+                    min_inc = fmin(min_inc, (lim - prop) / w)
+                }
+            }
+        }
+        if psum == 0.0 { break }
+        let iter_inc = fmin(min_inc, sp / psum)
+        if !(iter_inc > 0.0) || !iter_inc.is_finite() { break }
+        let any_inc = false
+        for i in a..b {
+            if !match_filter(tracks[i], f, inner_sz) { continue }
+            let prop = if use_lim_prop { if tracks[i].growth_limit.is_infinite() { tracks[i].base_size } else { tracks[i].growth_limit } } else { tracks[i].base_size }
+            let lim = if inf_lim { std.f32.INFINITY } else { tracks[i].growth_limit }
+            let w = if use_fr { tmax_fr(tracks[i].tmax) } else { 1.0f32 }
+            let inc = iter_inc * w
+            if inc > 0.0 && prop + inc <= lim + thr {
+                tracks[i].incurred += inc
+                sp -= inc
+                any_inc = true
+            }
+        }
+        if !any_inc { break }
+    }
+    sp
+}
+
+priv fn dist_to_base(mut sv: Solver, is_flex: bool, use_fr: bool, space: f32, mut tracks: Vec<GTrack>, a: u64, b: u64,
+    base_f: TFilter, inner_sz: Option<f32>, is_max_contrib: bool, inf_lim: bool) {
+    if sv_aborted(sv) || b <= a || b > tracks.len() { return }
+    let f = if is_flex {
+        match base_f {
+            .IntrMin => TFilter.FlexIntrMin,
+            .MinMaxMin => TFilter.FlexMinMaxMin,
+            .MaxContentMin => TFilter.FlexMaxContentMin,
+            .AutoMinNotMinMax => TFilter.FlexAutoMinNotMinMax,
+            _ => base_f
+        }
+    } else { base_f }
+    let any = for i in a..b { if match_filter(tracks[i], f, inner_sz) { break true } } else { false }
+    if space == 0.0 || !any { return }
+    let sum = 0.0f32
+    for i in a..b { sum += tracks[i].base_size }
+    let extra = fmax(0.0, space - sum)
+    let rem = dist_up_to_limits(mut sv, extra, mut tracks, a, b, f, inner_sz, is_flex && use_fr, false, inf_lim)
+    if !sv_aborted(sv) && rem > 0.000001 {
+        let bf = if is_max_contrib { TFilter.BeyondMax } else { TFilter.BeyondMin }
+        let cnt = 0u64
+        for i in a..b { if match_filter(tracks[i], f, inner_sz) && match_filter(tracks[i], bf, inner_sz) { cnt += 1 } }
+        let f2 = if cnt > 0 { bf } else { TFilter.All }
+        let _ = dist_up_to_limits(mut sv, rem, mut tracks, a, b, f2, inner_sz, is_flex && use_fr, false, inf_lim)
+    }
+    for i in a..b {
+        if tracks[i].incurred > tracks[i].plan_base { tracks[i].plan_base = tracks[i].incurred }
+        tracks[i].incurred = 0.0
+    }
+}
+
+priv fn dist_to_lim(mut sv: Solver, space: f32, mut tracks: Vec<GTrack>, a: u64, b: u64, f: TFilter, inner_sz: Option<f32>) {
+    if sv_aborted(sv) || b <= a || b > tracks.len() { return }
+    let any = for i in a..b { if match_filter(tracks[i], f, inner_sz) { break true } } else { false }
+    if space == 0.0 || !any { return }
+    let sum = 0.0f32
+    for i in a..b {
+        sum += if tracks[i].growth_limit.is_infinite() { tracks[i].base_size } else { tracks[i].growth_limit }
+    }
+    let extra = fmax(0.0, space - sum)
+    let grow_n = 0u64
+    for i in a..b {
+        if match_filter(tracks[i], f, inner_sz) && (tracks[i].inf_grow || tracks[i].growth_limit.is_infinite()) {
+            grow_n += 1
+        }
+    }
+    if grow_n > 0 {
+        let inc = extra / grow_n.to_f32()
+        for i in a..b {
+            if match_filter(tracks[i], f, inner_sz) && (tracks[i].inf_grow || tracks[i].growth_limit.is_infinite()) {
+                tracks[i].incurred = inc
+            }
+        }
+    } else {
+        let _ = dist_up_to_limits(mut sv, extra, mut tracks, a, b, f, inner_sz, false, true, true)
+    }
+    for i in a..b {
+        if tracks[i].incurred > tracks[i].plan_lim { tracks[i].plan_lim = tracks[i].incurred }
+        tracks[i].incurred = 0.0
+    }
+}
+
+priv fn find_fr_size(mut sv: Solver, tracks: [GTrack], a: u64, b: u64, space_to_fill: f32) -> f32 {
+    if space_to_fill == 0.0 || b <= a || b > tracks.len() { return 0.0 }
+    let hyp = std.f32.INFINITY
+    let span = b - a
+    let cap = span + 16
+    for _ in 0..cap {
+        if !sv_charge(mut sv, span.saturating_mul(2).saturating_add(1)) { return 0.0 }
+        let used = 0.0f32
+        let fsum = 0.0f32
+        for i in a..b {
+            let fr = tmax_fr(tracks[i].tmax)
+            if (tracks[i].tmax is .Fr(_)) && fr * hyp >= tracks[i].base_size {
+                fsum += fr
+            } else {
+                used += tracks[i].base_size
+            }
+        }
+        let prev = hyp
+        hyp = (space_to_fill - used) / fmax(fsum, 1.0)
+        let valid = for i in a..b {
+            if tracks[i].tmax is .Fr(_) {
+                let fr = tmax_fr(tracks[i].tmax)
+                if !(fr * hyp >= tracks[i].base_size || fr * prev < tracks[i].base_size) { break false }
+            }
+        } else { true }
+        if valid { break }
+    }
+    hyp
+}
+
+priv fn track_sizing(mut sv: Solver, ax: GAxis, ax_min: Option<f32>, ax_max: Option<f32>,
+    ax_align: Justify, other_align: Justify, avail_w: Avail, avail_h: Avail,
+    inner_w: Option<f32>, inner_h: Option<f32>, mut ax_tracks: Vec<GTrack>, mut other_tracks: Vec<GTrack>,
+    mut items: Vec<GItem>, use_base: bool, has_bl: bool) {
+    let ax_in = if ax is .Inline { inner_w } else { inner_h }
+    let ax_av = if ax is .Inline { avail_w } else { avail_h }
+    if !sv_charge(mut sv, ax_tracks.len().saturating_add(1)) { return }
+    // 11.4 Initialize track sizes (Taffy track_sizing.rs:287 uses inner_node_size.or(axis_min_size))
+    let p_basis = opt_or(ax_in, ax_min)
+    for tr in mut ax_tracks {
+        tr.base_size = tmin_def(tr.tmin, p_basis) ?? 0.0
+        tr.growth_limit = tmax_def(tr.tmax, p_basis) ?? std.f32.INFINITY
+        if tr.growth_limit < tr.base_size { tr.growth_limit = tr.base_size }
+    }
+
+    // 11.5.1 Shim item baselines
+    if has_bl {
+        let other_ax = if ax is .Inline { GAxis.Block } else { GAxis.Inline }
+        items.sort_by { a, b => gi_start(a, other_ax).cmp(gi_start(b, other_ax)) }
+        let start = 0u64
+        while start < items.len() {
+            let cur_r = gi_start(items[start], other_ax)
+            let end = start + 1
+            while end < items.len() && gi_start(items[end], other_ax) == cur_r { end += 1 }
+            let bl_n = 0u64
+            for j in start..end { if items[j].align_self is .Baseline { bl_n += 1 } }
+            if bl_n > 1 {
+                let max_bl = 0.0f32
+                for j in start..end {
+                    let s = sv.nodes[items[j].node].style
+                    let out = perform_child(mut sv, items[j].node, .None, .None, inner_w, inner_h,
+                        .MinContent, .MinContent, .InherentSize, false, false)
+                    if sv_aborted(sv) { return }
+                    let bl = (out.baseline_y ?? out.h) + len_resolve_or_zero(s.margin.top, inner_w)
+                    items[j].baseline = .Some(bl)
+                    max_bl = fmax(max_bl, bl)
+                }
+                for j in start..end {
+                    items[j].baseline_shim = max_bl - (items[j].baseline ?? 0.0)
+                }
+            }
+            start = end
+        }
+    }
+
+    let all_eq = for tr in ax_tracks { if tr.base_size != tr.growth_limit { break false } } else { true }
+    if all_eq { return }
+
+    // Pre-computation: gutter alignment adjustment on other axis
+    let other_in = if ax is .Inline { inner_h } else { inner_w }
+    let g_adj = gutter_adj(other_align, other_in, other_tracks, use_base)
+    if other_tracks.len() > 3 {
+        let j = 2u64
+        while j < other_tracks.len() {
+            other_tracks[j].align_adj = g_adj
+            j += 2
+        }
+    }
+
+    // 11.5 Resolve intrinsic track sizes
+    items.sort_by { a, b =>
+        let fa = gi_crosses_flex(a, ax)
+        let fb = gi_crosses_flex(b, ax)
+        if fa != fb { if !fa { Ordering.Less } else { Ordering.Greater } }
+        else {
+            let sa = gi_span(a, ax)
+            let sb = gi_span(b, ax)
+            if sa != sb { sa.cmp(sb) } else { gi_start(a, ax).cmp(gi_start(b, ax)) }
+        }
+    }
+    let fr_sum = 0.0f32
+    let any_auto_min = false
+    let any_flex_max = false
+    for tr in ax_tracks {
+        fr_sum += tmax_fr(tr.tmax)
+        if tr.tmin is .Auto { any_auto_min = true }
+        if tr.tmax is .Fr(_) { any_flex_max = true }
+    }
+
+    let off = 0u64
+    let done_flex = false
+    while !done_flex && off < items.len() {
+        let cur_span = gi_span(items[off], ax)
+        let is_flex = gi_crosses_flex(items[off], ax)
+        done_flex = is_flex
+        let next_off = if is_flex {
+            items.len()
+        } else {
+            let p = off
+            while p < items.len() && !gi_crosses_flex(items[p], ax) && gi_span(items[p], ax) == cur_span { p += 1 }
+            p
+        }
+        let axis_mul = if !is_flex && cur_span == 1 { 1u64 } else { 7u64 }
+        if !sv_charge(mut sv, ax_tracks.len().saturating_mul(axis_mul).saturating_add(1)) { return }
+        if !is_flex && cur_span == 1 {
+            for j in off..next_off {
+                if !sv_charge(mut sv, 2) { return }
+                let ti = (if ax is .Inline { items[j].col_idx_s } else { items[j].row_idx_s }) + 1
+                if ti >= ax_tracks.len() { sv_abort(mut sv, .GridLimit); return }
+                let tr = ax_tracks[ti]
+                let cs = sv.nodes[items[j].node].style
+                let new_base = match tr.tmin {
+                    .MinContent => fmax(tr.base_size, gi_min_content(mut sv, mut items[j], ax, other_tracks, inner_w, inner_h, use_base)),
+                    .Pct(_) => if ax_in.is_none() {
+                        fmax(tr.base_size, gi_min_content(mut sv, mut items[j], ax, other_tracks, inner_w, inner_h, use_base))
+                    } else { tr.base_size },
+                    .MaxContent => fmax(tr.base_size, gi_max_content(mut sv, mut items[j], ax, other_tracks, inner_w, inner_h, use_base)),
+                    .Auto => {
+                        let sp = if (ax_av is .MinContent | .MaxContent) && !cs.overflow_hidden {
+                            let mn = gi_minimum(mut sv, mut items[j], ax, ax_tracks, other_tracks, inner_w, inner_h, use_base, any_auto_min, any_flex_max)
+                            let mc = gi_min_content(mut sv, mut items[j], ax, other_tracks, inner_w, inner_h, use_base)
+                            fmax(f_min_opt(mc, tmax_def(tr.tmax, ax_in)), mn)
+                        } else {
+                            gi_minimum(mut sv, mut items[j], ax, ax_tracks, other_tracks, inner_w, inner_h, use_base, any_auto_min, any_flex_max)
+                        }
+                        fmax(tr.base_size, sp)
+                    },
+                    .Px(_) => tr.base_size
+                }
+                ax_tracks[ti].base_size = new_base
+                if tmax_is_max_alike(ax_tracks[ti].tmax) || (tmax_uses_pct(ax_tracks[ti].tmax) && ax_in.is_none()) {
+                    let mc = gi_max_content(mut sv, mut items[j], ax, other_tracks, inner_w, inner_h, use_base)
+                    ax_tracks[ti].plan_lim = fmax(ax_tracks[ti].plan_lim, mc)
+                } else if tmax_is_intr(ax_tracks[ti].tmax) {
+                    let mc = gi_min_content(mut sv, mut items[j], ax, other_tracks, inner_w, inner_h, use_base)
+                    ax_tracks[ti].plan_lim = fmax(ax_tracks[ti].plan_lim, mc)
+                }
+            }
+            for tr in mut ax_tracks {
+                if tr.plan_lim > 0.0 {
+                    tr.growth_limit = if tr.growth_limit.is_infinite() { tr.plan_lim } else { fmax(tr.growth_limit, tr.plan_lim) }
+                }
+                tr.inf_grow = false
+                tr.plan_lim = 0.0
+                if tr.growth_limit < tr.base_size { tr.growth_limit = tr.base_size }
+            }
+        } else {
+            let use_fr = is_flex && fr_sum != 0.0
+            // 1. Intrinsic minimums
+            for j in off..next_off {
+                if !gi_crosses_intr(items[j], ax) { continue }
+                let cs = sv.nodes[items[j].node].style
+                let sp = if (ax_av is .MinContent | .MaxContent) && !cs.overflow_hidden {
+                    let mn = gi_minimum(mut sv, mut items[j], ax, ax_tracks, other_tracks, inner_w, inner_h, use_base, any_auto_min, any_flex_max)
+                    let mc = gi_min_content(mut sv, mut items[j], ax, other_tracks, inner_w, inner_h, use_base)
+                    let lim = gi_spanned_fixed_limit(items[j], ax, ax_tracks, ax_in)
+                    fmax(f_min_opt(mc, lim), mn)
+                } else {
+                    gi_minimum(mut sv, mut items[j], ax, ax_tracks, other_tracks, inner_w, inner_h, use_base, any_auto_min, any_flex_max)
+                }
+                if sv_aborted(sv) { return }
+                if sp > 0.0 {
+                    let (ra, rb) = gi_range(items[j], ax)
+                    dist_to_base(mut sv, is_flex, use_fr, sp, mut ax_tracks, ra, rb, .IntrMin, ax_in, false, false)
+                }
+            }
+            if sv_aborted(sv) { return }
+            flush_base(mut ax_tracks)
+            // 2. Content-based minimums
+            for j in off..next_off {
+                if !sv_charge(mut sv, 2) { return }
+                let sp = gi_min_content(mut sv, mut items[j], ax, other_tracks, inner_w, inner_h, use_base)
+                if sv_aborted(sv) { return }
+                if sp > 0.0 {
+                    let (ra, rb) = gi_range(items[j], ax)
+                    dist_to_base(mut sv, is_flex, use_fr, sp, mut ax_tracks, ra, rb, .MinMaxMin, ax_in, false, false)
+                }
+            }
+            if sv_aborted(sv) { return }
+            flush_base(mut ax_tracks)
+            // 3. Max-content minimums (under MaxContent constraint)
+            if ax_av is .MaxContent {
+                for j in off..next_off {
+                    if !sv_charge(mut sv, 2) { return }
+                    let mc = gi_max_content(mut sv, mut items[j], ax, other_tracks, inner_w, inner_h, use_base)
+                    if sv_aborted(sv) { return }
+                    let lim = gi_spanned_fixed_limit(items[j], ax, ax_tracks, ax_in)
+                    let sp = f_min_opt(mc, lim)
+                    if sp > 0.0 {
+                        let (ra, rb) = gi_range(items[j], ax)
+                        let has_mc = for k in ra..rb { if ax_tracks[k].tmin is .MaxContent { break true } } else { false }
+                        if has_mc {
+                            dist_to_base(mut sv, is_flex, use_fr, sp, mut ax_tracks, ra, rb, .MaxContentMin, ax_in, true, true)
+                        } else {
+                            dist_to_base(mut sv, is_flex, use_fr, sp, mut ax_tracks, ra, rb, .AutoMinNotMinMax, ax_in, true, false)
+                        }
+                    }
+                }
+                if sv_aborted(sv) { return }
+                flush_base(mut ax_tracks)
+            }
+            // In all cases: max-content min tracks
+            for j in off..next_off {
+                if !sv_charge(mut sv, 2) { return }
+                let sp = gi_max_content(mut sv, mut items[j], ax, other_tracks, inner_w, inner_h, use_base)
+                if sv_aborted(sv) { return }
+                if sp > 0.0 {
+                    let (ra, rb) = gi_range(items[j], ax)
+                    dist_to_base(mut sv, is_flex, use_fr, sp, mut ax_tracks, ra, rb, .MaxContentMin, ax_in, true, false)
+                }
+            }
+            if sv_aborted(sv) { return }
+            flush_base(mut ax_tracks)
+            // 4. Floor growth_limit >= base_size
+            for tr in mut ax_tracks { if tr.growth_limit < tr.base_size { tr.growth_limit = tr.base_size } }
+            if !is_flex {
+                // 5. Intrinsic maximums
+                for j in off..next_off {
+                    if !sv_charge(mut sv, 2) { return }
+                    let sp = gi_min_content(mut sv, mut items[j], ax, other_tracks, inner_w, inner_h, use_base)
+                    if sv_aborted(sv) { return }
+                    if sp > 0.0 {
+                        let (ra, rb) = gi_range(items[j], ax)
+                        dist_to_lim(mut sv, sp, mut ax_tracks, ra, rb, .IntrMax, ax_in)
+                    }
+                }
+                if sv_aborted(sv) { return }
+                flush_lim(mut ax_tracks, true)
+                // 6. Max-content maximums
+                for j in off..next_off {
+                    if !sv_charge(mut sv, 2) { return }
+                    let sp = gi_max_content(mut sv, mut items[j], ax, other_tracks, inner_w, inner_h, use_base)
+                    if sv_aborted(sv) { return }
+                    if sp > 0.0 {
+                        let (ra, rb) = gi_range(items[j], ax)
+                        dist_to_lim(mut sv, sp, mut ax_tracks, ra, rb, .MaxContentMax, ax_in)
+                    }
+                }
+                flush_lim(mut ax_tracks, false)
+            }
+        }
+        off = next_off
+    }
+    // Step 5: clamp remaining infinite growth limits to base_size
+    if !sv_charge(mut sv, ax_tracks.len().saturating_mul(2).saturating_add(1)) { return }
+    for tr in mut ax_tracks {
+        if tr.growth_limit.is_infinite() { tr.growth_limit = tr.base_size }
+    }
+
+    // 11.6 Maximise tracks
+    let used0 = 0.0f32
+    for tr in ax_tracks { used0 += tr.base_size }
+    let free0 = avail_free_space(ax_av, used0)
+    if free0.is_infinite() {
+        for tr in mut ax_tracks { tr.base_size = tr.growth_limit }
+    } else if free0 > 0.0 {
+        let _ = dist_up_to_limits(mut sv, free0, mut ax_tracks, 0, ax_tracks.len(), .All, ax_in, false, false, false)
+        if sv_aborted(sv) { return }
+        for tr in mut ax_tracks { tr.base_size += tr.incurred; tr.incurred = 0.0 }
+    }
+
+    // 11.7 Expand flexible tracks
+    let exp_av = match ax_in {
+        .Some(v) => Avail.Definite(v),
+        .None => if ax_av is .MinContent { Avail.MinContent } else { Avail.MaxContent }
+    }
+    let fr_val = match exp_av {
+        .Definite(av_s) => {
+            let u = 0.0f32
+            for tr in ax_tracks { u += tr.base_size }
+            if av_s - u <= 0.0 { 0.0f32 } else { find_fr_size(mut sv, ax_tracks, 0, ax_tracks.len(), av_s) }
+        },
+        .MinContent => 0.0f32,
+        .MaxContent => {
+            let ff = 0.0f32
+            for tr in ax_tracks {
+                if tr.tmax is .Fr(f) {
+                    let cand = if f > 1.0 { tr.base_size / f } else { tr.base_size }
+                    ff = fmax(ff, cand)
+                }
+            }
+            for j in 0..items.len() {
+                if sv_aborted(sv) { return }
+                if !gi_crosses_flex(items[j], ax) { continue }
+                let (ra, rb) = gi_range(items[j], ax)
+                // Match Taffy track_sizing.rs:1226 (passes Size::NONE for available_space)
+                let saved_c = items[j].av_cached
+                let saved_w = items[j].av_w
+                let saved_h = items[j].av_h
+                items[j].av_cached = true; items[j].av_w = .None; items[j].av_h = .None
+                let mc = gi_max_content(mut sv, mut items[j], ax, other_tracks, inner_w, inner_h, use_base)
+                items[j].av_cached = saved_c; items[j].av_w = saved_w; items[j].av_h = saved_h
+                if sv_aborted(sv) { return }
+                let s = sv.nodes[items[j].node].style
+                let (mw, mh) = gi_margins_sum(s, items[j].baseline_shim, inner_w)
+                let raw_mc = mc - (if ax is .Inline { mw } else { mh })
+                ff = fmax(ff, find_fr_size(mut sv, ax_tracks, ra, rb, raw_mc))
+            }
+            let hyp_grid = 0.0f32
+            for tr in ax_tracks {
+                if tr.tmax is .Fr(f) { hyp_grid += fmax(tr.base_size, f * ff) } else { hyp_grid += tr.base_size }
+            }
+            let lo_s = ax_min ?? 0.0
+            let hi_s = ax_max ?? std.f32.INFINITY
+            if hyp_grid < lo_s { find_fr_size(mut sv, ax_tracks, 0, ax_tracks.len(), lo_s) }
+            else if hyp_grid > hi_s { find_fr_size(mut sv, ax_tracks, 0, ax_tracks.len(), hi_s) }
+            else { ff }
+        }
+    }
+    if sv_aborted(sv) { return }
+    for tr in mut ax_tracks {
+        if tr.tmax is .Fr(f) { tr.base_size = fmax(tr.base_size, f * fr_val) }
+    }
+
+    // 11.8 Stretch auto tracks
+    if ax_align is .Stretch {
+        let auto_n = 0u64
+        let u = 0.0f32
+        for tr in ax_tracks {
+            u += tr.base_size
+            if tr.tmax is .Auto { auto_n += 1 }
+        }
+        if auto_n > 0 {
+            let fs = match exp_av {
+                .Definite(v) => v - u,
+                _ => match ax_min { .Some(v) => v - u, .None => 0.0f32 }
+            }
+            if fs > 0.0 {
+                let add = fs / auto_n.to_f32()
+                for tr in mut ax_tracks { if tr.tmax is .Auto { tr.base_size += add } }
+            }
+        }
+    }
+}
+
+// --- Track alignment & item positioning (Taffy grid/alignment.rs) ---
+
+priv fn align_grid_tracks(content_sz: f32, pad_start: f32, mut tracks: Vec<GTrack>, align: Justify) {
+    let used = 0.0f32
+    let n_tr = 0u64
+    for i in 0..tracks.len() {
+        used += tracks[i].base_size
+        if i % 2 == 1 && !tracks[i].collapsed { n_tr += 1 }
+    }
+    let fs = content_sz - used
+    let mode = apply_alignment_fallback(fs, n_tr, align, false)
+    let tot = pad_start
+    let seen = false
+    for i in 0..tracks.len() {
+        let non_col = i % 2 == 1 && !tracks[i].collapsed
+        let first = non_col && !seen
+        let off = if non_col { compute_alignment_offset(fs, n_tr, 0.0, mode, false, first) } else { 0.0f32 }
+        tracks[i].offset = tot + off
+        tot = tot + off + tracks[i].base_size
+        if non_col { seen = true }
+    }
+}
+
+priv fn align_in_grid_axis(a_start: f32, a_end: f32, align: Align, res_sz: f32, pos: Position,
+    ins_s: Option<f32>, ins_e: Option<f32>, m_s: Option<f32>, m_e: Option<f32>, shim: f32) -> f32 {
+    let nms = (m_s ?? 0.0) + shim
+    let nme = m_e ?? 0.0
+    let a_sz = fmax(a_end - a_start, 0.0)
+    let fs = fmax(a_sz - res_sz - (nms + nme), 0.0)
+    let ac = (if m_s.is_none() { 1u64 } else { 0u64 }) + (if m_e.is_none() { 1u64 } else { 0u64 })
+    let am = if ac > 0 { fs / ac.to_f32() } else { 0.0f32 }
+    let rms = (m_s ?? am) + shim
+    let rme = m_e ?? am
+    let align_off = match align {
+        .Start | .FlexStart | .Baseline | .Stretch => rms,
+        .End | .FlexEnd => a_sz - res_sz - rme,
+        .Center => (a_sz - res_sz + rms - rme) / 2.0
+    }
+    let off = if pos is .Absolute {
+        match (ins_s, ins_e) {
+            (.Some(st), _) => st + nms,
+            (.None, .Some(en)) => a_sz - en - res_sz - nme,
+            (.None, .None) => align_off
+        }
+    } else { align_off }
+    let res = a_start + off
+    if pos is .Relative {
+        let rel = ins_s ?? (match ins_e { .Some(v) => -v, .None => 0.0f32 })
+        res += rel
+    }
+    res
+}
+
+priv fn position_grid_item(mut sv: Solver, cid: u64, ax_l: f32, ax_r: f32, ax_t: f32, ax_b: f32,
+    cont_ji: Option<Align>, cont_ai: Option<Align>, shim: f32) -> (f32, f32) {
+    let gw = ax_r - ax_l
+    let gh = ax_b - ax_t
+    let s = sv.nodes[cid].style
+    let cpad = padding_resolve(s.padding, .Some(gw))
+    let cpad_w = cpad.left + cpad.right
+    let cpad_h = cpad.top + cpad.bottom
+    let il = len_resolve(s.inset.left, .Some(gw))
+    let ir = len_resolve(s.inset.right, .Some(gw))
+    let it = len_resolve(s.inset.top, .Some(gh))
+    let ib = len_resolve(s.inset.bottom, .Some(gh))
+    let (inh_w, inh_h) = apply_ratio(len_resolve(s.size_w, .Some(gw)), len_resolve(s.size_h, .Some(gh)), s.aspect_ratio)
+    let mnw0 = opt_max_f(opt_or(len_resolve(s.min_w, .Some(gw)), .Some(cpad_w)), cpad_w)
+    let mnh0 = opt_max_f(opt_or(len_resolve(s.min_h, .Some(gh)), .Some(cpad_h)), cpad_h)
+    let (mnw, mnh) = apply_ratio(mnw0, mnh0, s.aspect_ratio)
+    let (mxw, mxh) = apply_ratio(len_resolve(s.max_w, .Some(gw)), len_resolve(s.max_h, .Some(gh)), s.aspect_ratio)
+
+    let ah_align = opt_or_align(s.justify_self, cont_ji) ?? (if inh_w.is_some() { Align.Start } else { Align.Stretch })
+    let av_align = opt_or_align(s.align_self, cont_ai) ?? (if inh_h.is_some() || s.aspect_ratio.is_some() { Align.Start } else { Align.Stretch })
+
+    let ml = len_resolve(s.margin.left, .Some(gw))
+    let mr = len_resolve(s.margin.right, .Some(gw))
+    let mt = len_resolve(s.margin.top, .Some(gw))
+    let mb = len_resolve(s.margin.bottom, .Some(gw))
+    let aw_m = f_sub_opt(f_sub_opt(gw, ml), mr)
+    let ah_m = f_sub_opt(f_sub_opt(gh, mt), mb) - shim
+
+    let w0: Option<f32> = match inh_w {
+        .Some(v) => .Some(v),
+        .None => if s.position is .Absolute && il is .Some(l) && ir is .Some(r) {
+            .Some(fmax(aw_m - l - r, 0.0))
+        } else if ml.is_some() && mr.is_some() && (ah_align is .Stretch) && !(s.position is .Absolute) {
+            .Some(aw_m)
+        } else { .None }
+    }
+    let (w1, h1) = apply_ratio(w0, inh_h, s.aspect_ratio)
+    let h2: Option<f32> = match h1 {
+        .Some(v) => .Some(v),
+        .None => if s.position is .Absolute && it is .Some(t) && ib is .Some(b) {
+            .Some(fmax(ah_m - t - b, 0.0))
+        } else if mt.is_some() && mb.is_some() && (av_align is .Stretch) && !(s.position is .Absolute) {
+            .Some(ah_m)
+        } else { .None }
+    }
+    let (w3, h3) = apply_ratio(w1, h2, s.aspect_ratio)
+    let kw = opt_clamp(w3, mnw, mxw)
+    let kh = opt_clamp(h3, mnh, mxh)
+
+    let (sz_w, sz_h): (Option<f32>, Option<f32>) = if s.position is .Absolute && (kw.is_none() || kh.is_none()) {
+        let (mw, mh) = measure_child_both(mut sv, cid, kw, kh, .Some(gw), .Some(gh), .Definite(aw_m), .Definite(ah_m), .InherentSize)
+        (.Some(mw), .Some(mh))
+    } else { (kw, kh) }
+    let out = perform_child(mut sv, cid, sz_w, sz_h, .Some(gw), .Some(gh), .Definite(aw_m), .Definite(ah_m), .InherentSize, false, false)
+    let fw = f_clamp(sz_w ?? out.w, mnw, mxw)
+    let fh = f_clamp(sz_h ?? out.h, mnh, mxh)
+    let x = align_in_grid_axis(ax_l, ax_r, s.justify_self ?? ah_align, fw, s.position, il, ir, ml, mr, 0.0)
+    let y = align_in_grid_axis(ax_t, ax_b, s.align_self ?? av_align, fh, s.position, it, ib, mt, mb, shim)
+    sv.unrounded[cid] = CssLayout { x, y, w: fw, h: fh }
+    (y, fh)
+}
+
+priv fn opt_or_align(a: Option<Align>, b: Option<Align>) -> Option<Align> { if a.is_some() { a } else { b } }
+
+// --- Main CSS Grid entry point (Taffy grid/mod.rs) ---
+
+priv fn compute_grid(mut sv: Solver, node: u64, inp: LayoutInput) -> LayoutOutput {
+    if !sv_charge(mut sv, 128) { return LayoutOutput {} }
+    let s = sv.nodes[node].style
+    let pad = padding_resolve(s.padding, inp.parent_w)
+    let pad_w = pad.left + pad.right
+    let pad_h = pad.top + pad.bottom
+    let (mnw, mnh) = apply_ratio(len_resolve(s.min_w, inp.parent_w), len_resolve(s.min_h, inp.parent_h), s.aspect_ratio)
+    let (mxw, mxh) = apply_ratio(len_resolve(s.max_w, inp.parent_w), len_resolve(s.max_h, inp.parent_h), s.aspect_ratio)
+    let (pref_w, pref_h): (Option<f32>, Option<f32>) = if inp.sizing_mode is .InherentSize {
+        apply_ratio(len_resolve(s.size_w, inp.parent_w), len_resolve(s.size_h, inp.parent_h), s.aspect_ratio)
+    } else { (.None, .None) }
+
+    let align_content = s.align_content ?? Justify.Stretch
+    let justify_content = s.justify_content ?? Justify.Stretch
+    let align_items = s.align_items
+    let justify_items = s.justify_items
+
+    let c_av_w = avail_max_f(avail_clamp(match opt_or(inp.known_w, pref_w) { .Some(v) => Avail.Definite(v), .None => inp.avail_w }, mnw, mxw), pad_w)
+    let c_av_h = avail_max_f(avail_clamp(match opt_or(inp.known_h, pref_h) { .Some(v) => Avail.Definite(v), .None => inp.avail_h }, mnh, mxh), pad_h)
+    let av_gw = avail_sub(c_av_w, pad_w)
+    let av_gh = avail_sub(c_av_h, pad_h)
+
+    let out_w = opt_max_f(opt_clamp(opt_or(inp.known_w, pref_w), mnw, mxw), pad_w)
+    let out_h = opt_max_f(opt_clamp(opt_or(inp.known_h, pref_h), mnh, mxh), pad_h)
+    let in_w = opt_sub_f(out_w, pad_w)
+    let in_h = opt_sub_f(out_h, pad_h)
+
+    if inp.run_mode is .ComputeSize {
+        if out_w is .Some(w) && out_h is .Some(h) { return out_size(w, h) }
+    }
+
+    // 2. Explicit grid size
+    let af_w = opt_sub_f(opt_max_f(opt_clamp(opt_or(opt_or(out_w, mxw), mnw), mnw, mxw), pad_w), pad_w)
+    let af_h = opt_sub_f(opt_max_f(opt_clamp(opt_or(opt_or(out_h, mxh), mnh), mnh, mxh), pad_h), pad_h)
+    let (_, exp_cols) = compute_explicit_size(s.grid_template_columns, s.gap_w, af_w, opt_or(out_w, mxw).is_some())
+    let (_, exp_rows) = compute_explicit_size(s.grid_template_rows, s.gap_h, af_h, opt_or(out_h, mxh).is_some())
+
+    // 3. Implicit grid size estimate (Taffy implicit_grid.rs: includes all children)
+    let c_min = 0i64; let c_max = 0i64; let c_mspan = 0u64
+    let r_min = 0i64; let r_max = 0i64; let r_mspan = 0u64
+    let n_ch = sv.nodes[node].children.len()
+    for i in 0..n_ch {
+        if !sv_charge(mut sv, 2) { return LayoutOutput {} }
+        let cs = sv.nodes[sv.nodes[node].children[i]].style
+        let cs_s = to_oz_place(cs.grid_column.start, exp_cols)
+        let cs_e = to_oz_place(cs.grid_column.end, exp_cols)
+        let rs_s = to_oz_place(cs.grid_row.start, exp_rows)
+        let rs_e = to_oz_place(cs.grid_row.end, exp_rows)
+        let (c_lo, c_hi, c_sp) = oz_min_max_span(cs_s, cs_e)
+        if c_lo < c_min { c_min = c_lo }; if c_hi > c_max { c_max = c_hi }; if c_sp > c_mspan { c_mspan = c_sp }
+        let (r_lo, r_hi, r_sp) = oz_min_max_span(rs_s, rs_e)
+        if r_lo < r_min { r_min = r_lo }; if r_hi > r_max { r_max = r_hi }; if r_sp > r_mspan { r_mspan = r_sp }
+    }
+    let neg_c = if c_min < 0 { (-c_min).to_u64() } else { 0u64 }
+    let pos_c = if c_max > exp_cols.to_i64() { (c_max - exp_cols.to_i64()).to_u64() } else { 0u64 }
+    let tot_c = neg_c.saturating_add(exp_cols).saturating_add(pos_c)
+    if tot_c < c_mspan { pos_c = c_mspan - exp_cols - neg_c }
+    let neg_r = if r_min < 0 { (-r_min).to_u64() } else { 0u64 }
+    let pos_r = if r_max > exp_rows.to_i64() { (r_max - exp_rows.to_i64()).to_u64() } else { 0u64 }
+    let tot_r = neg_r.saturating_add(exp_rows).saturating_add(pos_r)
+    if tot_r < r_mspan { pos_r = r_mspan - exp_rows - neg_r }
+
+    // 4. Grid item placement (Taffy placement.rs)
+    let occ = occ_new(mut sv, TrackCounts { neg: neg_c, exp: exp_cols, pos: pos_c }, TrackCounts { neg: neg_r, exp: exp_rows, pos: pos_r })
+    if sv_aborted(sv) { return LayoutOutput {} }
+    let items: Vec<GItem> = []
+    let pri_col = s.grid_auto_flow is .Row | .RowDense
+    let dense = s.grid_auto_flow is .RowDense | .ColumnDense
+    let def_ai = align_items ?? Align.Stretch
+    let def_ji = justify_items ?? Align.Stretch
+
+    // Pass 1: definite both axes
+    for i in 0..n_ch {
+        if !sv_charge(mut sv, 2) { return LayoutOutput {} }
+        let cid = sv.nodes[node].children[i]
+        let cs = sv.nodes[cid].style
+        if cs.display is .None || (cs.position is .Absolute) { continue }
+        let cs_s = to_oz_place(cs.grid_column.start, exp_cols)
+        let cs_e = to_oz_place(cs.grid_column.end, exp_cols)
+        let rs_s = to_oz_place(cs.grid_row.start, exp_rows)
+        let rs_e = to_oz_place(cs.grid_row.end, exp_rows)
+        if oz_is_definite(cs_s, cs_e) && oz_is_definite(rs_s, rs_e) {
+            let (ca, cb) = oz_resolve_definite(cs_s, cs_e)
+            let (ra, rb) = oz_resolve_definite(rs_s, rs_e)
+            if !occ_mark(mut sv, mut occ, ca, cb, ra, rb, 1) { return LayoutOutput {} }
+            items.push(GItem { node: cid, source_order: i, col_s: ca, col_e: cb, row_s: ra, row_e: rb,
+                align_self: cs.align_self ?? def_ai, justify_self: cs.justify_self ?? def_ji })
+        }
+    }
+    // Pass 2: definite secondary axis only
+    for i in 0..n_ch {
+        if !sv_charge(mut sv, 2) { return LayoutOutput {} }
+        let cid = sv.nodes[node].children[i]
+        let cs = sv.nodes[cid].style
+        if cs.display is .None || (cs.position is .Absolute) { continue }
+        let cs_s = to_oz_place(cs.grid_column.start, exp_cols)
+        let cs_e = to_oz_place(cs.grid_column.end, exp_cols)
+        let rs_s = to_oz_place(cs.grid_row.start, exp_rows)
+        let rs_e = to_oz_place(cs.grid_row.end, exp_rows)
+        let pri_def = if pri_col { oz_is_definite(cs_s, cs_e) } else { oz_is_definite(rs_s, rs_e) }
+        let sec_def = if pri_col { oz_is_definite(rs_s, rs_e) } else { oz_is_definite(cs_s, cs_e) }
+        if sec_def && !pri_def {
+            let (sa, sb) = if pri_col { oz_resolve_definite(rs_s, rs_e) } else { oz_resolve_definite(cs_s, cs_e) }
+            let p_span = if pri_col { oz_indef_span(cs_s, cs_e).to_i64() } else { oz_indef_span(rs_s, rs_e).to_i64() }
+            let p_start = if pri_col { tc_start_line(occ.cols) } else { tc_start_line(occ.rows) }
+            let pos = if dense { p_start } else { occ_last_of_type(mut sv, occ, pri_col, sa, 2) ?? p_start }
+            if sv_aborted(sv) { return LayoutOutput {} }
+            let guard = 0u64
+            loop {
+                let fits = if pri_col { occ_is_unoccupied(mut sv, occ, pos, pos + p_span, sa, sb) }
+                    else { occ_is_unoccupied(mut sv, occ, sa, sb, pos, pos + p_span) }
+                if sv_aborted(sv) { return LayoutOutput {} }
+                if fits { break }
+                if guard >= MAX_GRID_AXIS_TRACKS { sv_abort(mut sv, .GridLimit); return LayoutOutput {} }
+                pos += 1
+                guard += 1
+            }
+            let (ca, cb, ra, rb) = if pri_col { (pos, pos + p_span, sa, sb) } else { (sa, sb, pos, pos + p_span) }
+            if !occ_mark(mut sv, mut occ, ca, cb, ra, rb, 2) { return LayoutOutput {} }
+            items.push(GItem { node: cid, source_order: i, col_s: ca, col_e: cb, row_s: ra, row_e: rb,
+                align_self: cs.align_self ?? def_ai, justify_self: cs.justify_self ?? def_ji })
+        }
+    }
+    // Pass 4: remaining items (auto secondary axis)
+    let pri_g_s = if pri_col { tc_start_line(occ.cols) } else { tc_start_line(occ.rows) }
+    let pri_g_e = if pri_col { tc_end_line(occ.cols) } else { tc_end_line(occ.rows) }
+    let sec_g_s = if pri_col { tc_start_line(occ.rows) } else { tc_start_line(occ.cols) }
+    let cur_p = pri_g_s
+    let cur_s = sec_g_s
+    for i in 0..n_ch {
+        if !sv_charge(mut sv, 2) { return LayoutOutput {} }
+        let cid = sv.nodes[node].children[i]
+        let cs = sv.nodes[cid].style
+        if cs.display is .None || (cs.position is .Absolute) { continue }
+        let cs_s = to_oz_place(cs.grid_column.start, exp_cols)
+        let cs_e = to_oz_place(cs.grid_column.end, exp_cols)
+        let rs_s = to_oz_place(cs.grid_row.start, exp_rows)
+        let rs_e = to_oz_place(cs.grid_row.end, exp_rows)
+        let sec_def = if pri_col { oz_is_definite(rs_s, rs_e) } else { oz_is_definite(cs_s, cs_e) }
+        if sec_def { continue }
+        let pri_def = if pri_col { oz_is_definite(cs_s, cs_e) } else { oz_is_definite(rs_s, rs_e) }
+        let s_span = if pri_col { oz_indef_span(rs_s, rs_e).to_i64() } else { oz_indef_span(cs_s, cs_e).to_i64() }
+        let p_a = 0i64; let p_b = 1i64; let s_a = 0i64; let s_b = 1i64
+        if pri_def {
+            let (pa, pb) = if pri_col { oz_resolve_definite(cs_s, cs_e) } else { oz_resolve_definite(rs_s, rs_e) }
+            let si = if dense { sec_g_s } else if pa < cur_p { cur_s + 1 } else { cur_s }
+            let guard = 0u64
+            loop {
+                let fits = if pri_col { occ_is_unoccupied(mut sv, occ, pa, pb, si, si + s_span) }
+                    else { occ_is_unoccupied(mut sv, occ, si, si + s_span, pa, pb) }
+                if sv_aborted(sv) { return LayoutOutput {} }
+                if fits { break }
+                if guard >= MAX_GRID_AXIS_TRACKS { sv_abort(mut sv, .GridLimit); return LayoutOutput {} }
+                si += 1
+                guard += 1
+            }
+            p_a = pa; p_b = pb; s_a = si; s_b = si + s_span
+        } else {
+            let p_span = if pri_col { oz_indef_span(cs_s, cs_e).to_i64() } else { oz_indef_span(rs_s, rs_e).to_i64() }
+            let pi = cur_p
+            let si = cur_s
+            loop {
+                if pi + p_span > pri_g_e {
+                    si += 1
+                    pi = pri_g_s
+                    if pi + p_span > pri_g_e { break }
+                }
+                let fits = if pri_col { occ_is_unoccupied(mut sv, occ, pi, pi + p_span, si, si + s_span) }
+                    else { occ_is_unoccupied(mut sv, occ, si, si + s_span, pi, pi + p_span) }
+                if sv_aborted(sv) { return LayoutOutput {} }
+                if fits { break }
+                pi += 1
+            }
+            p_a = pi; p_b = pi + p_span; s_a = si; s_b = si + s_span
+        }
+        let (ca, cb, ra, rb) = if pri_col { (p_a, p_b, s_a, s_b) } else { (s_a, s_b, p_a, p_b) }
+        if !occ_mark(mut sv, mut occ, ca, cb, ra, rb, 2) { return LayoutOutput {} }
+        items.push(GItem { node: cid, source_order: i, col_s: ca, col_e: cb, row_s: ra, row_e: rb,
+            align_self: cs.align_self ?? def_ai, justify_self: cs.justify_self ?? def_ji })
+        if dense { cur_p = pri_g_s; cur_s = sec_g_s } else { cur_p = p_b; cur_s = s_a }
+    }
+
+    // 5. Initialize tracks
+    let final_cols = occ.cols
+    let final_rows = occ.rows
+    let columns = init_tracks(mut sv, final_cols, s.grid_template_columns, s.gap_w, occ, true)
+    if sv_aborted(sv) { return LayoutOutput {} }
+    let rows = init_tracks(mut sv, final_rows, s.grid_template_rows, s.gap_h, occ, false)
+    if sv_aborted(sv) { return LayoutOutput {} }
+
+    // 6. Track sizing
+    let has_bl = false
+    for it in mut items {
+        let .Some(cs_i) = tc_oz_to_vec_idx(final_cols, it.col_s) else { sv_abort(mut sv, .GridLimit); return LayoutOutput {} }
+        let .Some(ce_i) = tc_oz_to_vec_idx(final_cols, it.col_e) else { sv_abort(mut sv, .GridLimit); return LayoutOutput {} }
+        let .Some(rs_i) = tc_oz_to_vec_idx(final_rows, it.row_s) else { sv_abort(mut sv, .GridLimit); return LayoutOutput {} }
+        let .Some(re_i) = tc_oz_to_vec_idx(final_rows, it.row_e) else { sv_abort(mut sv, .GridLimit); return LayoutOutput {} }
+        if cs_i + 1 > ce_i || ce_i >= columns.len() || rs_i + 1 > re_i || re_i >= rows.len() {
+            sv_abort(mut sv, .GridLimit)
+            return LayoutOutput {}
+        }
+        it.col_idx_s = cs_i
+        it.col_idx_e = ce_i
+        it.row_idx_s = rs_i
+        it.row_idx_e = re_i
+        let span_cost = (ce_i - cs_i).saturating_add(re_i - rs_i)
+        if !sv_charge(mut sv, span_cost) { return LayoutOutput {} }
+        for k in cs_i + 1..ce_i {
+            if columns[k].tmax is .Fr(_) { it.crosses_flex_col = true }
+            if tmin_is_intr(columns[k].tmin) || tmax_is_intr(columns[k].tmax) { it.crosses_intr_col = true }
+        }
+        for k in rs_i + 1..re_i {
+            if rows[k].tmax is .Fr(_) { it.crosses_flex_row = true }
+            if tmin_is_intr(rows[k].tmin) || tmax_is_intr(rows[k].tmax) { it.crosses_intr_row = true }
+        }
+        if it.align_self is .Baseline { has_bl = true }
+    }
+
+    track_sizing(mut sv, .Inline, mnw, mxw, justify_content, align_content, av_gw, av_gh,
+        in_w, in_h, mut columns, mut rows, mut items, false, has_bl)
+    if sv_aborted(sv) { return LayoutOutput {} }
+    let init_col_sum = 0.0f32
+    for tr in columns { init_col_sum += tr.base_size }
+    in_w = opt_or(in_w, .Some(init_col_sum))
+    for it in mut items { it.av_cached = false }
+
+    track_sizing(mut sv, .Block, mnh, mxh, align_content, justify_content, av_gw, av_gh,
+        in_w, in_h, mut rows, mut columns, mut items, true, false)
+    if sv_aborted(sv) { return LayoutOutput {} }
+    let init_row_sum = 0.0f32
+    for tr in rows { init_row_sum += tr.base_size }
+    in_h = opt_or(in_h, .Some(init_row_sum))
+
+    // Container border box
+    let rsw = opt_or(inp.known_w, pref_w)
+    let rsh = opt_or(inp.known_h, pref_h)
+    let box_w = fmax(f_clamp(rsw ?? (init_col_sum + pad_w), mnw, mxw), pad_w)
+    let box_h = fmax(f_clamp(rsh ?? (init_row_sum + pad_h), mnh, mxh), pad_h)
+    let cbox_w = fmax(0.0, box_w - pad_w)
+    let cbox_h = fmax(0.0, box_h - pad_h)
+
+    if inp.run_mode is .ComputeSize { return out_size(box_w, box_h) }
+
+    // 7. Re-resolve percentage tracks & rerun if needed
+    if !(av_gw is .Definite(_)) {
+        for tr in mut columns {
+            tr.base_size = f_clamp(tr.base_size, tmin_pct(tr.tmin, cbox_w), tmax_pct(tr.tmax, cbox_w))
+        }
+    }
+    if !(av_gh is .Definite(_)) {
+        for tr in mut rows {
+            tr.base_size = f_clamp(tr.base_size, tmin_pct(tr.tmin, cbox_h), tmax_pct(tr.tmax, cbox_h))
+        }
+    }
+
+    let has_pct_col = for tr in columns { if tmin_uses_pct(tr.tmin) || tmax_uses_pct(tr.tmax) { break true } } else { false }
+    let rerun_col = !(inp.avail_w is .Definite(_)) && has_pct_col
+    if !rerun_col {
+        for j in 0..items.len() {
+            if !sv_charge(mut sv, 2) { return LayoutOutput {} }
+            if !items[j].crosses_intr_col { continue }
+            let (aw, ah) = gi_avail_space(items[j], .Inline, rows, in_h, true)
+            items[j].av_w = aw; items[j].av_h = ah; items[j].av_cached = true
+            let prev = items[j].minc_w
+            items[j].minc_w = .None
+            let s_j = sv.nodes[items[j].node].style
+            let (mw, _) = gi_margins_sum(s_j, items[j].baseline_shim, in_w)
+            let new_c = gi_min_content(mut sv, mut items[j], .Inline, rows, in_w, in_h, true) - mw
+            if sv_aborted(sv) { return LayoutOutput {} }
+            items[j].maxc_w = .None
+            items[j].minm_w = .None
+            if !opt_f_eq(.Some(new_c), prev) { rerun_col = true; break }
+        }
+    } else {
+        for it in mut items { it.av_cached = false; it.minc_w = .None; it.maxc_w = .None; it.minm_w = .None }
+    }
+    if sv_aborted(sv) { return LayoutOutput {} }
+    if rerun_col {
+        track_sizing(mut sv, .Inline, mnw, mxw, justify_content, align_content, av_gw, av_gh,
+            in_w, in_h, mut columns, mut rows, mut items, true, has_bl)
+        if sv_aborted(sv) { return LayoutOutput {} }
+        let has_pct_row = for tr in rows { if tmin_uses_pct(tr.tmin) || tmax_uses_pct(tr.tmax) { break true } } else { false }
+        let rerun_row = !(inp.avail_h is .Definite(_)) && has_pct_row
+        if !rerun_row {
+            for j in 0..items.len() {
+                if !sv_charge(mut sv, 2) { return LayoutOutput {} }
+                if !items[j].crosses_intr_col { continue }
+                let (aw, ah) = gi_avail_space(items[j], .Block, columns, in_w, true)
+                items[j].av_w = aw; items[j].av_h = ah; items[j].av_cached = true
+                let prev = items[j].minc_h
+                items[j].minc_h = .None
+                let s_j = sv.nodes[items[j].node].style
+                let (_, mh) = gi_margins_sum(s_j, items[j].baseline_shim, in_w)
+                let new_c = gi_min_content(mut sv, mut items[j], .Block, columns, in_w, in_h, true) - mh
+                if sv_aborted(sv) { return LayoutOutput {} }
+                items[j].maxc_h = .None
+                items[j].minm_h = .None
+                if !opt_f_eq(.Some(new_c), prev) { rerun_row = true; break }
+            }
+        } else {
+            for it in mut items { it.av_cached = false; it.minc_h = .None; it.maxc_h = .None; it.minm_h = .None }
+        }
+        if rerun_row {
+            track_sizing(mut sv, .Block, mnh, mxh, align_content, justify_content, av_gw, av_gh,
+                in_w, in_h, mut rows, mut columns, mut items, true, false)
+            if sv_aborted(sv) { return LayoutOutput {} }
+        }
+    }
+
+    // 8. Align tracks
+    align_grid_tracks(cbox_w, pad.left, mut columns, justify_content)
+    align_grid_tracks(cbox_h, pad.top, mut rows, align_content)
+
+    // 9. Position in-flow items
+    items.sort_by { a, b => a.source_order.cmp(b.source_order) }
+    for j in 0..items.len() {
+        if !sv_charge(mut sv, 2) { return LayoutOutput {} }
+        let it = items[j]
+        if it.row_idx_s + 1 >= rows.len() || it.row_idx_e >= rows.len()
+            || it.col_idx_s + 1 >= columns.len() || it.col_idx_e >= columns.len() {
+            sv_abort(mut sv, .GridLimit)
+            return LayoutOutput {}
+        }
+        let gt = rows[it.row_idx_s + 1].offset
+        let gb = rows[it.row_idx_e].offset
+        let gl = columns[it.col_idx_s + 1].offset
+        let gr = columns[it.col_idx_e].offset
+        let (yp, hp) = position_grid_item(mut sv, it.node, gl, gr, gt, gb, justify_items, align_items, it.baseline_shim)
+        if sv_aborted(sv) { return LayoutOutput {} }
+        items[j].y_pos = yp
+        items[j].final_h = hp
+    }
+
+    // 9b. Hidden and absolutely positioned children (Taffy grid/mod.rs:560-649)
+    for i in 0..n_ch {
+        if !sv_charge(mut sv, 2) { return LayoutOutput {} }
+        let cid = sv.nodes[node].children[i]
+        let cs = sv.nodes[cid].style
+        if cs.display is .None {
+            sv.unrounded[cid] = CssLayout {}
+            let _ = perform_child(mut sv, cid, .None, .None, .None, .None, .MaxContent, .MaxContent, .InherentSize, false, false)
+            if sv_aborted(sv) { return LayoutOutput {} }
+            continue
+        }
+        if cs.position is .Absolute {
+            let (cs_a, cs_b) = oz_resolve_abs(to_oz_place(cs.grid_column.start, final_cols.exp),
+                to_oz_place(cs.grid_column.end, final_cols.exp))
+            let (rs_a, rs_b) = oz_resolve_abs(to_oz_place(cs.grid_row.start, final_rows.exp),
+                to_oz_place(cs.grid_row.end, final_rows.exp))
+            let gl = match cs_a { .Some(l) => match tc_oz_to_vec_idx(final_cols, l) { .Some(k) => if k < columns.len() { columns[k].offset } else { 0.0f32 }, .None => 0.0f32 }, .None => 0.0f32 }
+            let gr = match cs_b { .Some(l) => match tc_oz_to_vec_idx(final_cols, l) { .Some(k) => if k < columns.len() { columns[k].offset } else { box_w }, .None => box_w }, .None => box_w }
+            let gt = match rs_a { .Some(l) => match tc_oz_to_vec_idx(final_rows, l) { .Some(k) => if k < rows.len() { rows[k].offset } else { 0.0f32 }, .None => 0.0f32 }, .None => 0.0f32 }
+            let gb = match rs_b { .Some(l) => match tc_oz_to_vec_idx(final_rows, l) { .Some(k) => if k < rows.len() { rows[k].offset } else { box_h }, .None => box_h }, .None => box_h }
+            let _ = position_grid_item(mut sv, cid, gl, gr, gt, gb, justify_items, align_items, 0.0)
+            if sv_aborted(sv) { return LayoutOutput {} }
+        }
+    }
+
+    if items.is_empty() { return out_size(box_w, box_h) }
+
+    // Container first baseline
+    items.sort_by { a, b => a.row_idx_s.cmp(b.row_idx_s) }
+    let first_r = items[0].row_idx_s
+    let pick = 0u64
+    for j in 0..items.len() {
+        if items[j].row_idx_s != first_r { break }
+        if items[j].align_self is .Baseline { pick = j; break }
+    }
+    let bl = items[pick].y_pos + (items[pick].baseline ?? items[pick].final_h)
+    LayoutOutput { w: box_w, h: box_h, baseline_y: .Some(bl) }
+}

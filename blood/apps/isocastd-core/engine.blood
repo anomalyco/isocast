@@ -390,6 +390,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
     let governor = mediagraph.Governor.new()
     let missed = 0u64
     let iso_late = 0u64
+    let split_wait_us = 0u64
     let current = Rates {}
     let pins = governor_pins(setup)
     let rings = [Ring {}, Ring {}, Ring {}, Ring {}]
@@ -583,7 +584,9 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         }
         returns(b, mut route)
         dispatch(b, mut route)?
+        let split_start = if split { ticks() } else { 0i64 }
         drain_video(b, mut route, mut encs, split || done || arm || (active && (d.epoch != previous.epoch || (d.paused && !previous.paused))))?
+        if split { split_wait_us = elapsed_us(ticks(), split_start) }
         Host.span(7, draining)
         if audio && previous.live && !d.live && previous.epoch == d.epoch {
             // The stream and replay share an AAC encoder. Finish its last
@@ -662,7 +665,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             // Commit pre-pause audio and flush open fragments so pause kills stay bounded.
             if audio {
                 route.disk = true
-                audio_to(b, mut route, mut mix, mut aac, mut shm, ports, previous, PROGRAM, samples(frame_no, fps), false)?
+                audio_flush(b, mut route, mut mix, mut aac, mut shm, ports, previous, PROGRAM, samples(frame_no, fps))?
                 route.disk = false
             }
             if !enqueue_write(b, .Flush) { fail fault("pause flush queue") }
@@ -670,7 +673,9 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         if audio && !ports.is_empty() {
             pull_audio(b, mut ports, mut mix.isos, cfg.os, due.to_u64(), clock.origin, d, d.epoch != previous.epoch || d.paused != previous.paused)
         }
-        let latency = if setup.cover.is_object() { 11200u64 } else if !external.pages.is_empty() || !external.inputs.is_empty() { 9600u64 } else if !ports.is_empty() { 4096u64 } else { 0u64 }
+        let live_extra = live_lead(mix, d)
+        let base_latency = if setup.cover.is_object() { 11200u64 } else if !external.pages.is_empty() || !external.inputs.is_empty() { 9600u64 } else if !ports.is_empty() { 4096u64 } else { 0u64 }
+        let latency = live_hold(base_latency, live_extra, fps)
         // After Stop a pinned preview can still need a privacy or cover-media draw.
         let cover_refresh = d.covered && (d.epoch != previous.epoch || d.version != previous.version)
         let idle = !route.disk && !cover_refresh && (d.paused || (ended && d.epoch == previous.epoch && d.version == previous.version))
@@ -730,23 +735,26 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             }
             if watch.revision != previous.monitors[i].revision { route.hub.drop_slow(MONITOR+i) ?? (); dispatch(b, mut route)? }
         }
-        let monitor_end = samples(slot.to_u64()+1, fps).saturating_sub(if !external.pages.is_empty() || !external.inputs.is_empty() { 9600 } else if ports.is_empty() { 0 } else { 3072 })
+        let base_monitor = if !external.pages.is_empty() || !external.inputs.is_empty() { 9600u64 } else if ports.is_empty() { 0u64 } else { 3072u64 }
+        let monitor_end = samples(slot.to_u64()+1, fps).saturating_sub(live_hold(base_monitor, live_extra, fps))
         let listening = false
         for p in ports { if p.spec.kind == "output" && p.stream.is_some() { listening = true } }
         if listening {
-            if local.cursor+8192 < monitor_end || d.epoch != previous.epoch || d.paused != previous.paused {
-                local.cursor = monitor_end.saturating_sub(samples(1, fps))
+            let local_end = capture_ready_end(local, d, ports, monitor_end, false, true, false)
+            if local.cursor+8192 < local_end || d.epoch != previous.epoch || d.paused != previous.paused {
+                local.cursor = local_end.saturating_sub(samples(1, fps))
             }
-            monitor_sound(b, mut local, d, clock.origin, monitor_end, mut ports, true)?
+            monitor_sound(b, mut local, d, clock.origin, local_end, mut ports, true)?
         }
         if previous.remote > 0 && d.remote == 0 { Host.vst_close(4) }
         if d.remote > 0 {
+            let voices_end = capture_ready_end(voices, d, ports, monitor_end, false, false, false)
             if previous.remote == 0 || d.epoch != previous.epoch {
                 Host.opus_close()
-                voices.cursor = monitor_end.saturating_sub(samples(1, fps))
+                voices.cursor = voices_end.saturating_sub(samples(1, fps))
                 voices.opus_cursor = voices.cursor
             }
-            monitor_sound(b, mut voices, d, clock.origin, monitor_end, mut ports, false)?
+            monitor_sound(b, mut voices, d, clock.origin, voices_end, mut ports, false)?
         }
         let view_ids: Vec<u64> = []
         let lateness = elapsed_us(ticks(), due)
@@ -773,10 +781,12 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         let index = if route.disk { frame_no } else { slot.to_u64() }
         let force = start || split || cut || arm || (was_held && !holding) || (previous.debug && !d.debug && !cfg.stalled.is_empty())
         let protect = force || d.idr != previous.idr || route.forced != 0 || (route.disk && frame_no == 0) || slot == 0
-        let prog_stride = if lateness > budget*90 { 16u64 } else if lateness > budget*60 { 8u64 }
-            else if lateness > budget*30 { 4u64 } else if lateness > budget*15 { 2u64 } else { 1u64 }
-        let skip_program = !protect && prog_stride > 1 && index%prog_stride != 0
-        if start || split || cut || lateness <= budget*8 { iso_late = 0 } else { iso_late += 1 }
+        // Only program needs to recover the forced wait. Restart ISO
+        // admission at the split as usual so it can refill its own queue.
+        let reset_pressure = start || cut || lateness <= budget*8
+        if reset_pressure || !route.disk { split_wait_us = 0 }
+        let skip_program = !protect && shed_program(index, lateness, budget, split_wait_us)
+        if reset_pressure || split { iso_late = 0 } else { iso_late += 1 }
         let preview_fps = preview_limit(current, pins.preview)
         let next_view = 0u64
         let retire_index = 0u64
@@ -938,7 +948,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         }
         // Both stream tracks need the same privacy window. Reserve the
         // 200 ms mix window, a frame deadline and AAC priming/overlap.
-        let hold = if setup.cover.is_object() { 14400u64 } else { latency }
+        let hold = if setup.cover.is_object() { 14400u64 + live_extra } else { latency }
         if audio && d.live && d.vod {
             clean.tone_base = samples(if setup.cover.is_object() { slot.to_u64() } else { index }, fps).to_i64()-samples(vod_frames, fps).to_i64()
             audio_floor(mut clean, d, due, vod_frames, fps)

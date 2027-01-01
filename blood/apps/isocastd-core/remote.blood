@@ -7,19 +7,27 @@ namespace isocastd_core
 // Require the corresponding private key in mTLS, then a single-use ticket
 // inside that authenticated connection. Normal reconnects start with TLS.
 priv struct RemoteServer {
-    listener: u64 = 0, port: u16 = 47470, pair_cert: str = "", db: isocast.remote.TrustStore = isocast.remote.TrustStore.new(),
-    identity: std.json.Value = .Null, certs: std.json.Value = .Null, ticket: [u8; 16] = [0; 16],
+    // A zero port means no local choice has been saved yet. It is never
+    // accepted in an RPC or passed to the operating system.
+    listener: u64 = 0, port: u16 = 0, pair_cert: str = "", db: isocast.remote.TrustStore = isocast.remote.TrustStore.new(),
+    refresh_at: u64 = 0, networks: Vec<(std.sys.IpAddr, u8)> = [], admission: isocast.remote.Admission = isocast.remote.Admission.new(),
+    certificate: Vec<u8> = [], key: secrets.Secret = secrets.Secret.new([]),
+    name: str = "Isocast", identity: std.json.Value = .Null, certs: std.json.Value = .Null, ticket: [u8; 16] = [0; 16],
     until: u64 = 0, expires_at: u64 = 0, attempts: u32 = 0, retry: u64 = 0, error: str = "",
 }
 
 priv linear struct RemoteSlot {
     fd: u64 = 0, tls: Option<tlsx.Conn> = .None, encrypted: Option<ipc.Outbox> = .None,
+    source: Option<std.sys.IpAddr> = .None, window: u64 = 0, received: u64 = 0,
     start: u64 = 0, preface: Vec<u8> = [], anchor: Vec<u8> = [], ready: bool = false, paired: bool = false,
 }
 
 priv fn close_slot(mut slot: RemoteSlot) needs { tlsx.Tls } {
     if slot.tls.take() is .Some(c) { tlsx.Tls.close(move c) }
     slot.fd = 0
+    slot.source = .None
+    slot.window = 0
+    slot.received = 0
     slot.preface.clear()
     slot.anchor.clear()
     slot.ready = false
@@ -96,16 +104,121 @@ priv fn cert_pin(der: Vec<u8>) -> isocast.remote.Fingerprint fails { isocast.pro
 
 priv fn persist_trust(s: Server, db: isocast.remote.TrustStore, certs: std.json.Value, port: u16, identity: std.json.Value)
     needs { mediaio.Storage } fails { isocast.proto.RpcError } {
-    let doc = isocast.proto.object([("trust", isocast.proto.parse_json(db.to_json())?), ("peers", certs.clone()), ("identity", identity.clone()), ("port", isocast.proto.value(port))])
+    let trust = isocast.proto.parse_json(db.to_json())?
+    // Older engines require a disabled schema-1 record to be loopback.
+    // Remember the selection outside that record, where they ignore it.
+    if !db.is_enabled() {
+        trust = assigned(trust, "bind", isocast.proto.string("127.0.0.1"))
+        trust = assigned(trust, "allow_lan", isocast.proto.value(false))
+    }
+    let doc = isocast.proto.object([("trust", trust), ("peers", certs.clone()), ("identity", identity.clone()), ("port", isocast.proto.value(port))])
+    if !db.is_enabled() { doc = assigned(doc, "disabled_bind", isocast.proto.string(db.bind_address())) }
     atomic("${s.book.dir}/remote.json", doc.encode()) ?? fail wrong_state("remote: cannot persist trust")
 }
 
-priv fn restore_remote(mut s: Server, mut io: reactor.Loop) needs { reactor.Reactor, std.sys.Fs } fails { Fault } {
+priv const REMOTE_PORT: u16 = 47470
+
+priv fn remote_port(p: std.json.Value, fallback: u16) -> u16 fails { isocast.proto.RpcError } {
+    let field = isocast.proto.get(p, "port")
+    if field.is_null() { return fallback }
+    let port = field.as_u64() ?? 0
+    if port == 0 || port > 65535 { fail isocast.proto.invalid("port: expected 1..65535") }
+    port.to_u16()
+}
+
+priv fn remote_endpoint(r: RemoteServer, p: std.json.Value) -> std.sys.SocketAddr fails { isocast.proto.RpcError } {
+    let field = isocast.proto.get(p, "bind")
+    let address = if field.is_null() {
+        if r.port == 0 { "0.0.0.0" } else { r.db.bind_address() }
+    } else { field.as_str() ?? "" }
+    if address.len() > 45 { fail isocast.proto.invalid("bind: expected a numeric IPv4 or IPv6 address") }
+    let ip = std.sys.IpAddr.parse(address) ?? fail isocast.proto.invalid("bind: expected a numeric IPv4 or IPv6 address")
+    std.sys.SocketAddr.from_ip(ip, remote_port(p, r.port)?)
+}
+
+// Only a first enable without an explicit port may try the following 100
+// ports. Never broaden the bind or move a previously advertised endpoint.
+priv fn listen_remote(mut io: reactor.Loop, requested: std.sys.SocketAddr)
+    -> (u64, std.sys.SocketAddr) needs { reactor.Reactor } fails { isocast.proto.RpcError } {
+    let host = requested.ip().text()
+    let port = if requested.port() == 0 { REMOTE_PORT } else { requested.port() }
+    loop {
+        match try reactor.Reactor.listen_tcp(mut io, host, port) {
+            .Ok(fd) => {
+                errdefer { reactor.Reactor.close_handle(mut io, fd) ?? () }
+                let addr = reactor.Reactor.local_addr(io, fd) ?? fail wrong_state("remote: listener address unavailable")
+                let .Ip(bound) = addr else { fail wrong_state("remote: expected a TCP listener") }
+                return (fd, bound)
+            },
+            .Err(e) => {
+                if e != .InUse || requested.port() != 0 || port == REMOTE_PORT+100 {
+                    fail wrong_state("bind: cannot listen on ${requested.with_port(port).text()}")
+                }
+                port += 1
+            },
+        }
+    }
+}
+
+priv fn stop_remote(mut s: Server, mut io: reactor.Loop) needs { reactor.Reactor } {
+    if s.remote.listener != 0 { reactor.Reactor.close_handle(mut io, s.remote.listener) ?? () }
+    s.remote.listener = 0
+    for c in mut s.clients { if c.remote { c.drop = true } }
+    cancel_window(mut s.remote)
+    s.remote.key.wipe()
+    s.remote.certificate.clear()
+    s.remote.admission = isocast.remote.Admission.new()
+    s.remote.networks.clear()
+    s.remote.refresh_at = 0
+}
+
+// Fetch and validate the identity once on local enable or restore. An
+// incoming TCP connection must never trigger key storage or filesystem I/O.
+priv fn start_remote(mut s: Server, mut io: reactor.Loop, p: std.json.Value, restoring: bool)
+    needs { Host, secrets.Secrets, std.sys.Fs, mediaio.Storage, reactor.Reactor } fails { isocast.proto.RpcError } {
+    let requested = remote_endpoint(s.remote, p)?
+    if s.remote.listener != 0 && requested.port() == s.remote.port && requested.ip().text() == s.remote.db.bind_address() {
+        snapshot_networks(mut s.remote)
+        return
+    }
+    let id = remote_identity(s, !restoring)?
+    defer id.wipe()
+    let pin = cert_pin(id.cert_chain_der[0])?
+    if !s.remote.identity.is_null() && isocast.proto.text(s.remote.identity, "id", "") != pin.hex() { fail wrong_state("remote: identity mismatch") }
+    let identity = isocast.proto.object([("name", isocast.proto.string(s.remote.name)), ("id", isocast.proto.string(pin.hex())), ("spki", isocast.proto.string(pin.format()))])
+    // A wildcard and a specific address can overlap on the same port.
+    // Release the old listener and its grants before changing interfaces.
+    stop_remote(mut s, mut io)
+    let (fd, bound) = listen_remote(mut io, requested)?
+    errdefer { reactor.Reactor.close_handle(mut io, fd) ?? () }
+    let db = s.remote.db.clone()
+    db.enable_bound(bound.ip())
+    if !restoring { persist_trust(s, db, s.remote.certs, bound.port(), identity)? }
+    s.remote.db = db
+    s.remote.identity = identity
+    s.remote.key = secrets.Secret.new(id.key_pkcs8_der.expose_bytes())
+    s.remote.certificate = id.cert_chain_der[0].clone()
+    snapshot_networks(mut s.remote)
+    s.remote.port = bound.port()
+    s.remote.listener = fd
+    s.remote.error = ""
+}
+
+priv fn restore_remote(mut s: Server, mut io: reactor.Loop)
+    needs { reactor.Reactor, std.sys.Env, std.sys.Fs, Host, secrets.Secrets, mediaio.Storage } fails { Fault } {
+    let label = isocast.remote.machine_label(std.sys.Env.hostname() ?? "")
+    if !label.is_empty() { s.remote.name = label }
     let path = "${s.book.dir}/remote.json"
     if !(std.sys.Fs.exists(path) ?? false) { return }
-    let doc = std.json.Value.parse(std.sys.Fs.read_text(path) ?? "") ?? fail fault("remote: invalid trust settings")
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 1048576) ?? fail fault("remote: cannot read trust settings")
+    let doc = std.json.Value.parse_bytes(bytes.view_of()) ?? fail fault("remote: invalid trust settings")
     let db = isocast.remote.TrustStore.from_json(isocast.proto.get(doc, "trust").encode()) ?? fail fault("remote: invalid trust store")
-    s.remote.port = loopback_port(doc, 47470) ?? fail fault("remote: invalid port")
+    if !db.is_enabled() && (try doc.get("disabled_bind")) is .Ok(saved) {
+        let bind = saved.as_str() ?? fail fault("remote: invalid saved bind")
+        if bind.len() > 45 { fail fault("remote: invalid saved bind") }
+        db.remember_bind(std.sys.IpAddr.parse(bind) ?? fail fault("remote: invalid saved bind"))
+    }
+    s.remote.port = remote_port(doc, REMOTE_PORT) ?? fail fault("remote: invalid port")
     s.remote.identity = isocast.proto.get(doc, "identity")
     s.remote.certs = isocast.proto.get(doc, "peers")
     for peer in db.list() {
@@ -115,10 +228,10 @@ priv fn restore_remote(mut s: Server, mut io: reactor.Loop) needs { reactor.Reac
         if !peer.pin.ct_eq(pin) { fail fault("remote: peer pin mismatch") }
     }
     if db.is_enabled() && !s.remote.identity.is_object() { fail fault("remote: missing identity") }
-    if db.is_enabled() {
-        s.remote.listener = listen_local(mut io, s.remote.port) ?? { s.remote.error = "remote: port unavailable"; 0u64 }
-    }
     s.remote.db = db
+    if s.remote.db.is_enabled() && (try start_remote(mut s, mut io, .Null, true)) is .Err(e) {
+        s.remote.error = e.message.clone()
+    }
 }
 
 priv fn cancel_window(mut r: RemoteServer) {
@@ -126,6 +239,7 @@ priv fn cancel_window(mut r: RemoteServer) {
     r.retry = 0
     r.attempts = 0
     r.ticket = [0; 16]
+    r.pair_cert = ""
 }
 
 priv fn remote_clients(s: Server) -> std.json.Value {
@@ -165,49 +279,40 @@ priv fn remote_rpc(mut s: Server, mut io: reactor.Loop, method: str, p: std.json
     let now = micros()/1000000
     if now >= s.remote.until { cancel_window(mut s.remote) }
     if method == "remote_pair_finish" { fail isocast.proto.denied("remote_pair_finish requires the dedicated TLS-bound isocast/2 pairing exchange") }
-    if method == "remote_enable" || method == "remote_disable" {
-        let db = s.remote.db.clone()
-        let port = loopback_port(p, s.remote.port)?
-        let identity = s.remote.identity.clone()
-        let fd = 0u64
-        if method == "remote_enable" {
-            db.enable("127.0.0.1", false) ?? fail isocast.proto.invalid("bind: invalid address")
-            let id = remote_identity(s, true)?
-            defer id.wipe()
-            let pin = cert_pin(id.cert_chain_der[0])?
-            if !identity.is_null() && isocast.proto.text(identity, "id", "") != pin.hex() { fail wrong_state("remote: identity mismatch") }
-            identity = isocast.proto.object([("name", isocast.proto.string("Isocast")), ("id", isocast.proto.string(pin.hex())), ("spki", isocast.proto.string(pin.format()))])
-            fd = if port == s.remote.port && s.remote.listener != 0 { s.remote.listener } else { listen_local(mut io, port)? }
-        } else {
-            let pairing = isocast.remote.Pairing.new()
-            db.disable(mut pairing)
-            pairing.close()
+    if method == "remote_enable" {
+        if (try start_remote(mut s, mut io, p, false)) is .Err(e) {
+            if s.remote.listener == 0 { s.remote.error = e.message.clone() }
+            fail e
         }
-        errdefer { if fd != 0 && fd != s.remote.listener { reactor.Reactor.close_handle(mut io, fd) ?? () } }
-        persist_trust(s, db, s.remote.certs, port, identity)?
-        if s.remote.listener != fd {
-            if s.remote.listener != 0 { reactor.Reactor.close_handle(mut io, s.remote.listener) ?? () }
-            for peer in mut s.clients { if peer.remote { peer.drop = true } }
-            cancel_window(mut s.remote)
+    }
+    if method == "remote_disable" {
+        stop_remote(mut s, mut io)
+        let pairing = isocast.remote.Pairing.new()
+        s.remote.db.disable(mut pairing)
+        pairing.close()
+        if s.remote.port != 0 && (try persist_trust(s, s.remote.db, s.remote.certs, s.remote.port, s.remote.identity)).is_err() {
+            s.remote.error = "remote: disabled for this session only; cannot save settings"
+            fail wrong_state(s.remote.error)
         }
-        s.remote.listener = fd
-        s.remote.port = port
-        s.remote.db = db
-        s.remote.identity = identity
         s.remote.error = ""
     }
-    let address = "127.0.0.1:${s.remote.port}"
     if method == "remote_pair_begin" {
         if s.remote.listener == 0 { fail wrong_state("remote: enable the listener before pairing") }
+        snapshot_networks(mut s.remote)
+    }
+    let bound = std.sys.SocketAddr.parse_ip(s.remote.db.bind_address(), s.remote.port) ?? fail wrong_state("remote: invalid listener address")
+    let address = bound.text()
+    let addresses = if s.remote.listener == 0 { isocast.proto.array([]) }
+        else { isocast.proto.value(isocast.remote.endpoints(bound, s.remote.networks)) }
+    if method == "remote_pair_begin" {
         cancel_window(mut s.remote)
-        let id = remote_identity(s, false)?; defer id.wipe()
-        s.remote.pair_cert = std.enc.base64_str(id.cert_chain_der[0], .Standard)
+        s.remote.pair_cert = std.enc.base64_str(s.remote.certificate, .Standard)
         Host.random(mut s.remote.ticket)
         if s.remote.ticket == [0u8; 16] { fail wrong_state("remote: secure random unavailable") }
         s.remote.until = now+isocast.remote.MAX_TTL_SECONDS
         let expiry = Host.wall()+isocast.remote.MAX_TTL_SECONDS*1000
         s.remote.expires_at = std.num.max(expiry, s.remote.expires_at+1)
-        return isocast.proto.object([("address", isocast.proto.string(address)), ("identity", s.remote.identity.clone()), ("code", isocast.proto.string("${std.enc.hex_str(s.remote.ticket)}:${s.remote.pair_cert}")),
+        return isocast.proto.object([("address", isocast.proto.string(address)), ("addresses", addresses), ("identity", s.remote.identity.clone()), ("code", isocast.proto.string("${std.enc.hex_str(s.remote.ticket)}:${s.remote.pair_cert}")),
             ("expires_at", isocast.proto.value(s.remote.expires_at)), ("expires_in_seconds", isocast.proto.value(isocast.remote.MAX_TTL_SECONDS))])
     }
     if method == "remote_pair_cancel" { cancel_window(mut s.remote) }
@@ -234,6 +339,39 @@ priv fn remote_rpc(mut s: Server, mut io: reactor.Loop, method: str, p: std.json
     }
     if method == "remote_clients" || method == "remote_revoke" { return remote_clients(s) }
     isocast.proto.object([("enabled", isocast.proto.value(s.remote.db.is_enabled())), ("running", isocast.proto.value(s.remote.listener != 0)),
-        ("address", if s.remote.listener == 0 { .Null } else { isocast.proto.string(address) }), ("identity", s.remote.identity.clone()),
+        ("address", if s.remote.listener == 0 { .Null } else { isocast.proto.string(address) }), ("addresses", addresses), ("identity", s.remote.identity.clone()),
         ("error", if s.remote.error.is_empty() { .Null } else { isocast.proto.string(s.remote.error) }), ("pairing_open", isocast.proto.value(now < s.remote.until))])
+}
+
+test "remote enable requires numeric endpoints and retains omitted settings" {
+    let r = RemoteServer {}
+    assert !r.db.is_enabled() && r.listener == 0
+    assert remote_endpoint(r, .Null)? == std.sys.SocketAddr.unspecified(0)
+    assert remote_endpoint(r, std.json.Value.parse(r#"{"bind":"::1","port":65535}"#)?)?.text() == "[::1]:65535"
+    r.db.enable_bound(std.sys.IpAddr.parse("127.0.0.1")?)
+    r.port = 49000
+    assert remote_endpoint(r, std.json.Value.parse(r#"{"bind":null,"port":null}"#)?)?.text() == "127.0.0.1:49000"
+    assert remote_endpoint(r, std.json.Value.parse(r#"{"bind":"10.0.0.1"}"#)?)?.text() == "10.0.0.1:49000"
+    assert remote_endpoint(r, std.json.Value.parse(r#"{"port":1}"#)?)?.text() == "127.0.0.1:1"
+    for bad in [r#"{"port":0}"#, r#"{"port":65536}"#, r#"{"port":1.5}"#, r#"{"port":"12"}"#,
+                r#"{"bind":42}"#, r#"{"bind":"localhost"}"#, r#"{"bind":"127.0.0.1:23"}"#,
+                r#"{"bind":"[::1]"}"#, r#"{"bind":"fe80::1%4"}"#, r#"{"bind":"127.0.0.1\u0000"}"#] {
+        assert (try remote_endpoint(r, std.json.Value.parse(bad)?)).is_err()
+    }
+}
+
+test "only an unconfigured port may move, through 47570 inclusive" {
+    provide { reactor.Reactor.Sim(reactor.Faults {}) } {
+        let io = reactor.Reactor.open(reactor.Config {})?
+        defer reactor.Reactor.close(move io)
+        let wildcard = std.sys.SocketAddr.unspecified(0)
+        for n in 0..101 {
+            let (_, actual) = listen_remote(mut io, wildcard)?
+            assert actual.port() == REMOTE_PORT+n.to_u16()
+            assert (try listen_remote(mut io, actual)).is_err()
+        }
+        assert (try listen_remote(mut io, wildcard)).is_err()
+        let (_, actual) = listen_remote(mut io, std.sys.SocketAddr.parse_ip("::1", 39001)?)?
+        assert actual.text() == "[::1]:39001"
+    }
 }

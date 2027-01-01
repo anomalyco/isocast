@@ -4,15 +4,25 @@ priv fn current_account(s: Server) -> str {
     isocast.control.key_account(s.ctl.setup.stream.service, s.ctl.setup.stream.server)
 }
 
-priv fn file_for(s: Server, account: str) -> str {
-    let service: [u8] = s.cfg.service
-    let bytes: [u8] = account
+priv fn credential_name(service: str, account: str) -> str {
     let name: Vec<u8> = []
     name.push_u64_be(service.len())
-    for ch in service { name.push(ch) }
-    for ch in bytes { name.push(ch) }
-    let suffix = std.enc.hex_32(std.crypto.sha256(name))
-    "${s.book.dir}/keys/$suffix"
+    name.push_bytes(service)
+    name.push_bytes(account)
+    std.enc.hex_32(std.crypto.sha256(name))
+}
+
+priv fn file_for(s: Server, account: str) -> str {
+    "${s.book.dir}/keys/${credential_name(s.cfg.service, account)}"
+}
+
+priv fn store_key(s: Server, account: str) -> secrets.Key fails { secrets.Error } {
+    // On the Mac, the old login Keychain items already have precisely
+    // Blood's stream names. Keep a separate copy to preserve downgrades.
+    let service = if s.cfg.os == "macos" && account != "obs-websocket" && !migration_account(account).is_empty() { "${s.cfg.service}.blood.v1" }
+        else { s.cfg.service.clone() }
+    let name = if account.len() > 256 { "long.v1.${credential_name(s.cfg.service, account)}" } else { account.clone() }
+    secrets.Key.new(service, name)?
 }
 
 priv fn stored(s: Server, account: str) -> Option<secrets.Secret>
@@ -20,13 +30,13 @@ priv fn stored(s: Server, account: str) -> Option<secrets.Secret>
     if account.is_empty() { return .None }
     if s.cfg.file_keys {
         let path = file_for(s, account)
-        if !(std.sys.Fs.exists(path) ?? fail fault("cannot check credentials")) { return .None }
-        let data = std.sys.Fs.read(path) ?? fail fault("cannot read credentials")
+        if !exists(path)? { return .None }
+        let data = std.sys.Fs.read_regular_bounded_nofollow(path, 65536) ?? fail fault("cannot read credentials")
         defer data.zeroize()
-        if data.is_empty() || data.len() > 4096 { fail fault("invalid credential") }
+        if data.is_empty() || (data.len() > 4096 && account != "obs-websocket") { fail fault("invalid credential") }
         return .Some(secrets.Secret.new(data))
     }
-    let key = secrets.Key.new(s.cfg.service, account) ?? fail fault("invalid account")
+    let key = store_key(s, account) ?? fail fault("invalid account")
     secrets.Secrets.get(key) ?? fail fault("cannot read credentials")
 }
 
@@ -34,31 +44,65 @@ priv fn saved_secret(s: Server, account: str) -> Option<secrets.Secret> needs { 
     stored(s, account) ?? .None
 }
 
-priv fn persist_secret(s: Server, account: str, value: secrets.Secret, clear: bool) -> bool
-    needs { std.sys.Fs, mediaio.Storage, secrets.Secrets } {
-    if account.is_empty() { return false }
+priv fn write_secret(s: Server, account: str, value: secrets.Secret, clear: bool) -> bool
+    needs { std.sys.Fs, secrets.Secrets } {
     if s.cfg.file_keys {
         let path = file_for(s, account)
         if clear {
             if !(std.sys.Fs.exists(path) ?? true) { return true }
             return (try std.sys.Fs.remove(path)).is_ok()
         }
-        let dir = "${s.book.dir}/keys"
-        if !(std.sys.Fs.exists(dir) ?? true) { std.sys.Fs.create_dir_mode(dir, 0o700) ?? return false }
-        return (try mediaio.Storage.write_atomic(path, value.expose(), 0o600)).is_ok()
+        if !private_dir(s.book, "${s.book.dir}/keys") { return false }
+        // SystemFs.write stages a private sibling, syncs and renames it.
+        let bytes = value.expose().to_vec()
+        defer bytes.zeroize()
+        return (try std.sys.Fs.write(path, bytes)).is_ok()
     }
-    let key = secrets.Key.new(s.cfg.service, account) ?? return false
+    let key = store_key(s, account) ?? return false
     if clear { (try secrets.Secrets.delete(key)).is_ok() }
     else { (try secrets.Secrets.set(key, value)).is_ok() }
+}
+
+priv fn persist_secret(s: Server, account: str, value: secrets.Secret, clear: bool) -> bool
+    needs { std.sys.Fs, mediaio.Storage, secrets.Secrets } {
+    if account.is_empty() { return false }
+    let old = if s.cfg.service.ends_with(".stream") { migration_account(account) } else { "" }
+    let track = !old.is_empty()
+    // On Secret Service a failed delete can mean a locked keyring, even
+    // for a key never copied. Leave all receipts untouched on that error.
+    // A clear succeeds only once its receipt is durable too.
+    if track && clear && s.cfg.os == "linux" && !s.cfg.file_keys {
+        return write_secret(s, account, value, true) && record_store(s, account, old)
+    }
+    // Fence old copies before a delete, even if there is no new item yet.
+    if track && clear && !record_store(s, account, old) { return false }
+    // An explicit write replaces any existing file with mode 0600, even
+    // if it was created by an earlier build with different permissions.
+    if s.cfg.file_keys && !clear {
+        if !private_dir(s.book, "${s.book.dir}/keys") { return false }
+        mediaio.Storage.write_atomic(file_for(s, account), value.expose(), 0o600) ?? return false
+    } else if !write_secret(s, account, value, clear) { return false }
+    !track || clear || record_store(s, account, old)
+}
+
+priv fn stream_secret(s: Server, canvas: str, id: str, st: isocast.proto.Stream) -> Option<secrets.Secret>
+    needs { std.sys.Fs, secrets.Secrets } fails { Fault } {
+    let account = isocast.control.canvas_account(canvas, id, isocast.control.key_account(st.service, st.server))
+    let base = previous_stream(st.service, st.server)
+    let old = if base.is_empty() { "" } else { isocast.control.canvas_account(canvas, id, base) }
+    upgraded(s, account, old)?
 }
 
 priv fn sync_key(mut s: Server) needs { std.sys.Fs, secrets.Secrets } {
     let account = current_account(s)
     if s.env_key || s.account == account { return }
     s.key.wipe()
-    s.account = account
-    s.key = saved_secret(s, s.account) ?? secrets.Secret.new([])
     s.ctl.keys = [k.clone() for k in s.ctl.keys if k != "main"]
+    // Never cache a failed read as a miss. A later control request can
+    // refresh status after unlock; publishing always reads independently.
+    let saved = stream_secret(s, "main", "main", s.ctl.setup.stream) ?? { s.account = ""; return }
+    s.account = account
+    s.key = saved ?? secrets.Secret.new([])
     if !s.key.expose().is_empty() { s.ctl.keys.push("main") }
 }
 
@@ -67,14 +111,17 @@ priv fn sync_key(mut s: Server) needs { std.sys.Fs, secrets.Secrets } {
 priv fn publishing_key(s: Server, canvas: str, id: str, st: isocast.proto.Stream) -> secrets.Secret
     needs { secrets.Secrets, std.sys.Fs } fails { isocast.proto.RpcError } {
     if s.env_key { return secrets.Secret.new(s.key.expose()) }
-    let account = isocast.control.canvas_account(canvas, id, isocast.control.key_account(st.service, st.server))
-    let saved = stored(s, account) ?? fail wrong_state("${isocast.control.key_hint(canvas, id, st.service)}; ${store_hint(s)}")
+    let saved = stream_secret(s, canvas, id, st) ?? {
+        if s.cfg.os == "linux" && !s.cfg.file_keys { fail wrong_state("$canvas canvas, destination $id: cannot read stream key; ${store_hint(s)}") }
+        fail wrong_state("${isocast.control.key_hint(canvas, id, st.service)}; ${store_hint(s)}")
+    }
     saved ?? secrets.Secret.new([])
 }
 
 priv fn key_save_error(s: Server, p: std.json.Value) -> str {
     let canvas = isocast.proto.text(p, "canvas", "main")
     let id = isocast.proto.text(p, "destination", "main")
+    if s.cfg.os == "linux" && !s.cfg.file_keys { return "$canvas canvas, destination $id: cannot update stream key; ${store_hint(s)}" }
     let st = if canvas == "main" { isocast.proto.get(s.ctl.setup.raw, "stream") }
         else { isocast.proto.get(extra_canvas(s.ctl.setup.raw, canvas), "stream") }
     let service = isocast.proto.text(st, "service", "custom")
@@ -93,6 +140,6 @@ priv fn store_hint(s: Server) -> str {
     match s.cfg.os {
         "macos" => "unlock the login keychain and allow Isocast access",
         "windows" => "check Windows Credential Manager access for this user",
-        _ => "unlock the Secret Service collection for this user",
+        _ => "check Secret Service and unlock the default keyring",
     }
 }

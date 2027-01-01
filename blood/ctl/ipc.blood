@@ -5,7 +5,6 @@ priv const EXIT_OK: u8 = 0
 priv const EXIT_ERR: u8 = 1
 priv const EXIT_USAGE: u8 = 2
 priv const EXIT_UNREACHABLE: u8 = 3
-priv const EXIT_NO_CLI: u8 = 127
 
 priv const MAX_MSG_BYTES: u64 = 32 * 1024 * 1024
 priv const READ_STEP: u64 = 16384
@@ -180,7 +179,7 @@ priv fn conn_write(mut c: Conn) needs { CtlHost, std.os.Libc, std.sys.Clock } fa
 priv fn conn_close(mut c: Conn) needs { CtlHost, std.os.Libc } {
     if c.tunnel.take() is .Some(t) { retire(move t) }
     if c.fd >= 0 {
-        if std.os.target() is .Windows { Native.close() }
+        if std.os.target() is .Windows { Native.close(c.fd) }
         else { std.os.close_quiet(std.os.from_raw(c.fd)) }
         c.fd = -1
     }
@@ -408,17 +407,23 @@ priv fn conn_call(
         let window = root.get("result")
         if !invitation_path.is_empty() {
             let .Some(w) = window else { return reply_err(-32000, "missing pairing window", false, false) }
-            export_invitation(invitation_path, w) catch {
-                e => return reply_err(-32000, e.message, false, false),
+            let exp: Option<u64> = if w.get("expires_at") is .Some(v) { v.as_u64() } else { .None }
+            let exported = try export_invitation(invitation_path, w)
+            if exported is .Err(e) {
+                line.zeroize()
+                c.scratch.zeroize()
+                c.rx.zeroize()
+                let cancel_params = if exp is .Some(ts) {
+                    std.bytes.of_str("{\"expires_at\":$ts}")
+                } else {
+                    std.bytes.of_str("{}")
+                }
+                let _ = conn_call(mut c, "remote_pair_cancel", cancel_params.view_of(), by, false, "")
+                return reply_err(-32000, e.message, false, false)
             }
         }
-        let fields = std.json.object()
-        if window is .Some(w) {
-            for key in ["address", "identity", "expires_at", "expires_in_seconds"] {
-                if w.get(key) is .Some(v) { fields.push(key, v.to_value()) }
-            }
-        }
-        out.push_str(std.json.encode(fields.finish()))
+        let shown = if window is .Some(w) { pairing_metadata(w) } else { object([]) }
+        out.push_str(std.json.encode(shown))
     } else if root.get("result") is .Some(rv) {
         let rb = rv.raw_bytes()
         out.reserve(rb.len())
@@ -427,6 +432,34 @@ priv fn conn_call(
         out.push_str("null")
     }
     RpcReply { ok: true, not_running: false, unreachable: false, code: 0, err: "", result: move out }
+}
+
+/// Copy only public pairing metadata. Neither --show nor an explicit
+/// invitation file export may echo the ticket to the terminal.
+priv fn pairing_metadata(w: std.json.DocNode) -> std.json.Value {
+    let fields = std.json.object()
+    let address = if w.get("address") is .Some(v) { v.as_str() ?? "" } else { "" }
+    let name = if w.get("identity") is .Some(id) && id.get("name") is .Some(v) { v.as_str() ?? "" } else { "" }
+    let candidates: Vec<str> = []
+    if w.get("addresses") is .Some(list) && list.is_array() {
+        let it = list.elems()
+        while it.next(list) is .Some(a) { if a.as_str() is .Some(ip) { candidates.push(ip) } }
+    }
+    let (target, numbers) = isocast.remote.pairing_targets(address, name, candidates)
+    if !target.is_empty() { fields.push("address", js(target)) }
+    fields.push("addresses", array([js(ip) for ip in numbers]))
+    for key in ["identity", "expires_at", "expires_in_seconds"] {
+        if w.get(key) is .Some(v) { fields.push(key, v.to_value()) }
+    }
+    fields.finish()
+}
+
+test "pairing output gives dial targets without the invitation" {
+    let doc = std.json.Doc.parse(r#"{"address":"0.0.0.0:48123","addresses":["10.0.0.2:48123"],"identity":{"name":"Desk"},"code":"omitted","expires_at":42}"#)?
+    let shown = pairing_metadata(doc.root())
+    assert text(shown, "address") == "Desk.local:48123"
+    assert field(shown, "addresses").at(0)?.as_str() == .Some("10.0.0.2:48123")
+    assert field(shown, "expires_at").as_u64() == .Some(42) && !shown.encode().contains("omitted")
 }
 
 /// Match the protocol: existing runtime dir, legacy data, then XDG data.

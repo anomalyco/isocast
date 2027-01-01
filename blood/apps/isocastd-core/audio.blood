@@ -129,13 +129,186 @@ priv fn open_filters(setup: isocast.proto.Setup, cfg: Settings) needs { Host, st
     }
 }
 
-priv enum Insert { Gain(f32), Builtin { index: u64, key: Option<u64> }, Vst { slot: u32, config: str, key: Option<u64>, side: bool } }
+priv const DENOISE_FRAME: u64 = denoise.FRAME_SIZE
+priv const DENOISE_LATENCY: u64 = denoise.LATENCY
+priv const DENOISE_SCALE: f32 = 32768.0f32
+priv const MAX_FILTERED_SAMPLE: f32 = 63.095734f32
+priv const DENOISE_RING_CAP: u64 = 1024
+priv const DENOISE_RING_MASK: u64 = DENOISE_RING_CAP - 1
+
+@inline
+priv fn clean_filtered_sample(sample: f32) -> f32 {
+    if sample.is_finite() { sample.clamp(-MAX_FILTERED_SAMPLE, MAX_FILTERED_SAMPLE) } else { 0.0f32 }
+}
+
+priv struct DenoiseChannel {
+    state: denoise.DenoiseState,
+    in_buf: Vec<f32>,
+    in_len: u64 = 0,
+    out_ring: Vec<f32>,
+    out_head: u64 = 0,
+    out_len: u64 = DENOISE_FRAME,
+}
+
+priv fn denoise_channel_new() -> DenoiseChannel {
+    DenoiseChannel {
+        state: denoise.DenoiseState.new(),
+        in_buf: Vec.filled(DENOISE_FRAME, 0.0f32),
+        in_len: 0,
+        out_ring: Vec.filled(DENOISE_RING_CAP, 0.0f32),
+        out_head: 0,
+        out_len: DENOISE_FRAME,
+    }
+}
+
+priv fn denoise_channel_reset(mut ch: DenoiseChannel) {
+    ch.state.reset()
+    for v in mut ch.in_buf { v = 0.0f32 }
+    ch.in_len = 0
+    for v in mut ch.out_ring { v = 0.0f32 }
+    ch.out_head = 0
+    ch.out_len = DENOISE_FRAME
+}
+
+@budget(max_heap_allocs: 0)
+priv fn denoise_channel_process(mut ch: DenoiseChannel, mut scratch: [f32], mut samples: [f32]) {
+    for i in 0u64..samples.len {
+        let s = samples[i]
+        let clamped = if s.is_finite() { s.clamp(-1.0f32, 1.0f32) } else { 0.0f32 }
+        ch.in_buf[ch.in_len] = clamped * DENOISE_SCALE
+        ch.in_len += 1
+        if ch.in_len == DENOISE_FRAME {
+            let _ = ch.state.process_frame(mut scratch, ch.in_buf)
+            let tail = (ch.out_head + ch.out_len) & DENOISE_RING_MASK
+            for k in 0u64..DENOISE_FRAME {
+                ch.out_ring[(tail + k) & DENOISE_RING_MASK] = clean_filtered_sample(scratch[k] / DENOISE_SCALE)
+            }
+            ch.out_len += DENOISE_FRAME
+            ch.in_len = 0
+        }
+        let out = if ch.out_len > 0 {
+            let v = ch.out_ring[ch.out_head]
+            ch.out_head = (ch.out_head + 1) & DENOISE_RING_MASK
+            ch.out_len -= 1
+            v
+        } else { 0.0f32 }
+        samples[i] = out
+    }
+}
+
+// RNNoise on each stereo channel. Its output trails input by one 10 ms frame
+// and input gathers into 480-sample frames, so output is delayed by exactly
+// DENOISE_LATENCY (960 frames) regardless of chunk size.
+priv struct Suppressor {
+    left: DenoiseChannel,
+    right: DenoiseChannel,
+    scratch: Vec<f32>,
+    epoch: u64 = 0,
+}
+
+priv fn suppressor_new() -> Suppressor {
+    Suppressor {
+        left: denoise_channel_new(),
+        right: denoise_channel_new(),
+        scratch: Vec.filled(DENOISE_FRAME, 0.0f32),
+        epoch: 0,
+    }
+}
+
+priv fn suppressor_reset(mut sup: Suppressor) {
+    denoise_channel_reset(mut sup.left)
+    denoise_channel_reset(mut sup.right)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn suppressor_process_slices(mut sup: Suppressor, epoch: u64, mut left: [f32], mut right: [f32]) {
+    if sup.epoch != epoch {
+        suppressor_reset(mut sup)
+        sup.epoch = epoch
+    }
+    denoise_channel_process(mut sup.left, mut sup.scratch, mut left)
+    denoise_channel_process(mut sup.right, mut sup.scratch, mut right)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn suppressor_process(mut sup: Suppressor, epoch: u64, mut block: audiograph.Block) {
+    if sup.epoch != epoch {
+        suppressor_reset(mut sup)
+        sup.epoch = epoch
+    }
+    denoise_channel_process(mut sup.left, mut sup.scratch, mut block.samples[0..128])
+    denoise_channel_process(mut sup.right, mut sup.scratch, mut block.samples[128..256])
+}
+
+// Cap live capture read-ahead compensation at 10 stacked suppressors (9600 frames = 200 ms,
+// an exact multiple of both 960 and 128) so Cover hold (14400) + stall allowance (4096) +
+// read-ahead (9600) + 24 fps frame/capture margin stays inside InputPcm.history's 32768 ring.
+priv const MAX_LIVE_COMP: u64 = 9600
+priv const CAPTURE_STALL_LIMIT: u64 = 4096
+
+@inline
+priv fn lead_frames(latency: u64) -> u64 {
+    if latency == 0 { 0 } else { ((latency + 127) / 128) * 128 }
+}
+
+priv fn live_lead(m: Mixer, d: Demand) -> u64 {
+    let best = 0u64
+    for j in 0..m.voices.len() {
+        let v = m.voices[j]
+        if !v.live || v.comp_latency == 0 { continue }
+        let ctl = d.sounds[j]
+        if ctl.active || ctl.monitor || ctl.isolated || ctl.key {
+            best = std.num.max(best, lead_frames(v.comp_latency))
+        }
+    }
+    best
+}
+
+// Keep setups without live noise_suppression (or without live ports/externals)
+// untouched; when present, ensure at least one video frame + 40 ms capture slack
+// (2048 frames) before adding the read-ahead so 24-60 fps monitor and recording
+// never outrun capture.
+priv fn live_hold(base: u64, lead: u64, fps: u32) -> u64 {
+    if base == 0 || lead == 0 { return base }
+    std.num.max(base, samples(1, fps) + 2048) + lead
+}
+
+priv struct LatencyAlign {
+    tail: audiograph.Block = audiograph.Block { samples: [0.0; 256] },
+    prime: Vec<audiograph.Block> = [],
+    next_abs: Option<i64> = .None,
+    reset: bool = false,
+    compensated: bool = false,
+}
+
+// Small FIFO of raw 128-sample blocks for non-live (tone/media) voices with
+// read-ahead compensation so each clip is read at most once, strictly forward,
+// even when unfiltered ISO, filtered ISO, mute/unmute or Cover overlap.
+priv struct RawDelay {
+    blocks: Vec<audiograph.Block> = [],
+    head: u64 = 0,
+    len: u64 = 0,
+    front_abs: Option<i64> = .None,
+    offset: i64 = 0,
+}
+
+priv fn raw_delay_clear(mut rd: RawDelay) {
+    rd.head = 0
+    rd.len = 0
+    rd.front_abs = .None
+}
+
+priv enum Insert { Gain(f32), Builtin { index: u64, key: Option<u64> }, Suppress(u64), Vst { slot: u32, config: str, key: Option<u64>, side: bool } }
 
 priv struct Voice {
     iso_raw: audiograph.Block = audiograph.Block { samples: [0.0; 256] },
     inserts: Vec<Insert> = [], raw: audiograph.Block = audiograph.Block { samples: [0.0; 256] },
     audible: bool = false, processed: bool = false, keys: Vec<u64> = [],
     effects: Vec<audiograph.Processor> = [], private_fx: Vec<audiograph.Processor> = [],
+    suppressors: Vec<Suppressor> = [], private_suppressors: Vec<Suppressor> = [],
+    latency: u64 = 0, comp_latency: u64 = 0, sup_sig: str = "", source_sig: str = "",
+    pub_align: LatencyAlign = LatencyAlign {}, iso_align: LatencyAlign = LatencyAlign {},
+    raw_delay: RawDelay = RawDelay {},
     name: str = "", live: bool = false, last: f32 = 0.0, attack: bool = false,
     clip: Option<u32> = .None, began: u64 = 0, active: bool = false, restart: bool = false,
     external: u32 = 33,
@@ -244,9 +417,17 @@ priv fn mixer(setup: isocast.proto.Setup, clips: Vec<Clip>, delay: u32) -> Mixer
     for row in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
         let name = isocast.proto.text(row, "id", "")
         let .Some(i) = (voices.find_index { v => v.name == name }) else { continue }
+        let skind = isocast.proto.text(row, "kind", "")
+        let sfiles = isocast.proto.get(row, "files").encode()
+        let sspeed = isocast.proto.get(row, "speed").encode()
+        let sloop = isocast.proto.get(row, "loop").encode()
+        voices[i].source_sig = "$skind|$sfiles|$sspeed|$sloop"
+        let sig = ""
         for f in isocast.proto.items(isocast.proto.get(row, "audio_filters")) {
             if !isocast.proto.flag(f, "enabled", true) { continue }
             let kind = isocast.proto.text(f, "kind", "")
+            let fid = isocast.proto.text(f, "id", "")
+            sig.push("$kind:$fid|")
             let id = isocast.proto.text(f, "sidechain_source", "")
             // A missing or self key is silent, never a self compressor.
             let key: Option<u64> = if (kind == "compressor" || vst_filter(f)) && !id.is_empty() {
@@ -258,6 +439,13 @@ priv fn mixer(setup: isocast.proto.Setup, clips: Vec<Clip>, delay: u32) -> Mixer
                 voices[i].inserts.push(.Gain(std.f32.pow(10.0, db/20.0)))
             } else if kind == "invert_polarity" {
                 voices[i].inserts.push(.Gain(-1.0))
+            } else if kind == "noise_suppression" {
+                let index = voices[i].suppressors.len()
+                voices[i].inserts.push(.Suppress(index))
+                let sup = suppressor_new()
+                if filtered { voices[i].private_suppressors.push(sup.clone()) }
+                voices[i].suppressors.push(sup)
+                voices[i].latency += DENOISE_LATENCY
             } else if vst_filter(f) {
                 voices[i].inserts.push(.Vst { slot, config: f.encode(), key, side: !id.is_empty() })
                 slot += 1
@@ -274,6 +462,21 @@ priv fn mixer(setup: isocast.proto.Setup, clips: Vec<Clip>, delay: u32) -> Mixer
             }
             depth = std.num.max(depth, voices[i].inserts.len())
             if depth > 64 { fail fault("audio_filters: at most 64 inserts per input") }
+        }
+        voices[i].sup_sig = sig
+        if voices[i].latency > 0 {
+            let comp = if voices[i].live { std.num.min(voices[i].latency, MAX_LIVE_COMP) } else { voices[i].latency }
+            voices[i].comp_latency = comp
+            let n = lead_frames(comp) / 128
+            voices[i].pub_align.prime = Vec.filled(n, audiograph.Block.silence())
+            voices[i].pub_align.prime.clear()
+            if filtered {
+                voices[i].iso_align.prime = Vec.filled(n, audiograph.Block.silence())
+                voices[i].iso_align.prime.clear()
+            }
+            if !voices[i].live {
+                voices[i].raw_delay.blocks = Vec.filled(n, audiograph.Block.silence())
+            }
         }
     }
     let config = audiograph.Config { max_inputs: voices.len().to_u16(), max_buses: 1, max_inserts: 0, filters_per_strip: depth.to_u16(), delay_frames: 4096 }
@@ -294,17 +497,16 @@ priv fn audio_floor(mut m: Mixer, d: Demand, due: i64, index: u64, fps: u32) {
     if m.epoch != 0 && m.epoch != d.epoch { m.public_from = at+2048 }
 }
 
-priv fn raw_block(mut v: Voice, ctl: Sound, start: u64, running: bool, ports: Vec<Endpoint>) -> audiograph.Block needs { Host } fails { Fault } {
+priv fn sample_block(live: bool, external: u32, clip: Option<u32>, began: u64, name: str, ctl: Sound,
+    start: u64, running: bool, ports: Vec<Endpoint>) -> audiograph.Block needs { Host } fails { Fault } {
     let block = audiograph.Block.silence()
-    if !running { v.active = false; return block }
-    if !v.active && v.restart { v.began = start }
-    v.active = true
-    let pos = start.saturating_sub(v.began).to_i64()-ctl.offset
-    if v.external <= 32 {
-        Host.browser_pcm(v.external, pos, mut block.samples)
-    } else if v.live {
-        block = captured(ports, v.name, pos, false)
-    } else if v.clip is .Some(id) {
+    if !running { return block }
+    let pos = start.saturating_sub(began).to_i64()-ctl.offset
+    if external <= 32 {
+        Host.browser_pcm(external, pos, mut block.samples)
+    } else if live {
+        block = captured(ports, name, pos, false)
+    } else if clip is .Some(id) {
         if pos < 0 { return block }
         // The Windows reader supplies both planes. Other readers deliver mono.
         if std.os.windows() {
@@ -320,7 +522,153 @@ priv fn raw_block(mut v: Voice, ctl: Sound, start: u64, running: bool, ports: Ve
             }
         }
     }
-    if !v.live { for i in 0u64..128 { block.samples[i+128] = block.samples[i] } }
+    if !live { for i in 0u64..128 { block.samples[i+128] = block.samples[i] } }
+    block
+}
+
+priv fn raw_block(mut v: Voice, ctl: Sound, start: u64, running: bool, ports: Vec<Endpoint>) -> audiograph.Block needs { Host } fails { Fault } {
+    if !running { v.active = false; return audiograph.Block.silence() }
+    if !v.active && v.restart { v.began = start }
+    v.active = true
+    sample_block(v.live, v.external, v.clip, v.began, v.name, ctl, start, true, ports)?
+}
+
+priv fn cursor_start(v: Voice, origin: u64, tone_base: i64, cursor: u64) -> u64 {
+    if !v.live && v.clip.is_none() {
+        (tone_base + cursor.to_i64() + 48000000).to_u64() % 48000
+    } else { origin + cursor }
+}
+
+priv fn mask_tail(mut block: audiograph.Block, cursor: u64, end_limit: Option<u64>) {
+    let .Some(lim) = end_limit else { return }
+    if cursor >= lim {
+        block = audiograph.Block.silence()
+    } else if cursor + 128 > lim {
+        let keep = lim - cursor
+        for i in keep..128 {
+            block.samples[i] = 0.0f32
+            block.samples[i + 128] = 0.0f32
+        }
+    }
+}
+
+priv fn abs_cursor(v: Voice, m: Mixer) -> i64 {
+    if !v.live && v.clip.is_none() {
+        m.tone_base + m.cursor.to_i64()
+    } else {
+        m.origin.to_i64() + m.cursor.to_i64()
+    }
+}
+
+@inline
+priv fn continuous(expected: Option<i64>, actual: i64) -> bool {
+    let .Some(exp) = expected else { return false }
+    let diff = actual - exp
+    diff >= -1 && diff <= 1
+}
+
+// True when voice j is needed as a direct or transitive sidechain key by any
+// voice mixed on this bus. Bounded by the 32-voice limit and cycle-safe.
+priv fn key_used(m: Mixer, d: Demand, j: u64, local: bool, vod_only: bool) -> bool {
+    if d.covered || j >= 32 || !d.sounds[j].key { return false }
+    let n = std.num.min(m.voices.len(), 32u64)
+    let target = 1u32 << j.to_u32()
+    let active_mask = 0u32
+    for u in 0u64..n {
+        let ctl = d.sounds[u]
+        let act = if local { ctl.monitor } else { ctl.active }
+        if act && ctl.gain != 0.0 && (!vod_only || ctl.vod) {
+            active_mask |= 1u32 << u.to_u32()
+        }
+    }
+    let frontier = active_mask
+    let visited = active_mask
+    for _ in 0u64..n {
+        if frontier == 0u32 { break }
+        let next = 0u32
+        for u in 0u64..n {
+            if (frontier & (1u32 << u.to_u32())) == 0u32 { continue }
+            for k in m.voices[u].keys {
+                if k < n && d.sounds[k].key {
+                    let bit = 1u32 << k.to_u32()
+                    if bit == target { return true }
+                    if (visited & bit) == 0u32 {
+                        visited |= bit
+                        next |= bit
+                    }
+                }
+            }
+        }
+        frontier = next
+    }
+    false
+}
+
+// Clamp target_end so a live capture port with noise_suppression is never
+// read ahead of what has arrived in InputPcm.history, bounded by
+// CAPTURE_STALL_LIMIT so a stalled device never freezes recording or monitor.
+priv fn capture_ready_end(m: Mixer, d: Demand, ports: Vec<Endpoint>, target_end: u64,
+    disk: bool, local: bool, vod_only: bool) -> u64 {
+    if target_end <= m.cursor { return target_end }
+    let limit = target_end
+    let floor_limit = target_end.saturating_sub(CAPTURE_STALL_LIMIT)
+    for j in 0..m.voices.len() {
+        let v = m.voices[j]
+        if !v.live || v.external <= 32 || v.comp_latency == 0 { continue }
+        let ctl = d.sounds[j]
+        if ctl.offset < 0 { continue }
+        let active = if local { ctl.monitor } else { ctl.active }
+        let mixed = active && ctl.gain != 0.0 && (!vod_only || ctl.vod)
+        let want_pub = !d.covered && (mixed || key_used(m, d, j, local, vod_only))
+        let want_iso = disk && ctl.isolated && m.filtered
+        if !want_pub && !want_iso { continue }
+        let lead = lead_frames(v.comp_latency)
+        let need_base = m.origin + lead
+        for p in ports {
+            if p.spec.id != v.name || (p.state != 1 && p.state != 6) { continue }
+            if p.pcm is .Some(pair) {
+                if want_pub {
+                    let avail = if pair.program.end > 0 { pair.program.end.to_u64() + ctl.offset.to_u64() } else { 0u64 }
+                    let max_end = avail.saturating_sub(need_base)
+                    let safe = if max_end <= m.cursor + 127 { m.cursor } else { m.cursor + ((max_end - m.cursor) / 128) * 128 }
+                    let clamped = std.num.max(safe, floor_limit)
+                    if clamped < limit { limit = clamped }
+                }
+                if want_iso && pair.isolated is .Some(iso_pcm) {
+                    let avail = if iso_pcm.end > 0 { iso_pcm.end.to_u64() + ctl.offset.to_u64() } else { 0u64 }
+                    let max_end = avail.saturating_sub(need_base)
+                    let safe = if max_end <= m.cursor + 127 { m.cursor } else { m.cursor + ((max_end - m.cursor) / 128) * 128 }
+                    let clamped = std.num.max(safe, floor_limit)
+                    if clamped < limit { limit = clamped }
+                }
+            }
+            break
+        }
+    }
+    std.num.max(m.cursor, limit)
+}
+
+priv fn read_nonlive_at(v: Voice, ctl: Sound, origin: u64, tone_base: i64, cursor: u64, running: bool,
+    ports: Vec<Endpoint>, end_limit: Option<u64>) -> audiograph.Block needs { Host } fails { Fault } {
+    let active = running && (if end_limit is .Some(lim) { cursor < lim } else { true })
+    if !active { return audiograph.Block.silence() }
+    let start = cursor_start(v, origin, tone_base, cursor)
+    let block = sample_block(false, v.external, v.clip, v.began, v.name, ctl, start, true, ports)?
+    mask_tail(mut block, cursor, end_limit)
+    block
+}
+
+priv fn read_live_at(v: Voice, ctl: Sound, origin: u64, tone_base: i64, cursor: u64, running: bool,
+    device: bool, isolated: bool, ports: Vec<Endpoint>, end_limit: Option<u64>) -> audiograph.Block needs { Host } fails { Fault } {
+    let active = running && (if end_limit is .Some(lim) { cursor < lim } else { true })
+    if !active { return audiograph.Block.silence() }
+    let start = cursor_start(v, origin, tone_base, cursor)
+    let block = if isolated && device {
+        captured(ports, v.name, start.to_i64() - ctl.offset, true)
+    } else {
+        sample_block(true, v.external, v.clip, v.began, v.name, ctl, start, true, ports)?
+    }
+    mask_tail(mut block, cursor, end_limit)
     block
 }
 
@@ -328,33 +676,223 @@ priv fn raw_block(mut v: Voice, ctl: Sound, start: u64, running: bool, ports: Ve
 // public privacy floor. Source sync offsets stay on both taps.
 priv fn source_blocks(mut m: Mixer, d: Demand, ports: Vec<Endpoint>, running: bool, disk: bool, local: bool)
     needs { Host } fails { Fault } {
+    source_blocks_until(mut m, d, ports, running, disk, local, false, .None)?
+}
+
+priv fn source_blocks_until(mut m: Mixer, d: Demand, ports: Vec<Endpoint>, running: bool, disk: bool, local: bool,
+    vod_only: bool, end_limit: Option<u64>) needs { Host } fails { Fault } {
     for j in 0..m.voices.len() {
         let ctl = d.sounds[j]
-        let start = if !m.voices[j].live && m.voices[j].clip.is_none() {
-            (m.tone_base+m.cursor.to_i64()+48000000).to_u64()%48000
-        } else { m.origin+m.cursor }
         let device = m.voices[j].live && m.voices[j].external > 32
         let at = m.cursor.to_i64()
         let past = at >= m.floor && at-ctl.offset >= m.floor
         let public = running && (ctl.cover_safe || past)
         if m.voices[j].live { public = public && !d.covered && m.cursor >= m.public_from }
         let active = if local { ctl.monitor } else { ctl.active }
-        let read = (!device && running && disk && ctl.isolated) || (public && (active || ctl.key))
-        let raw = raw_block(mut m.voices[j], ctl, start, read, ports)?
-        if disk && ctl.isolated {
-            m.voices[j].iso_raw = if device && running {
-                captured(ports, m.voices[j].name, start.to_i64()-ctl.offset, true)
-            } else { raw.clone() }
+        if m.voices[j].comp_latency == 0 {
+            let start = cursor_start(m.voices[j], m.origin, m.tone_base, m.cursor)
+            let read = (!device && running && disk && ctl.isolated) || (public && (active || ctl.key))
+            let raw = raw_block(mut m.voices[j], ctl, start, read, ports)?
+            if disk && ctl.isolated {
+                m.voices[j].iso_raw = if device && running {
+                    captured(ports, m.voices[j].name, start.to_i64()-ctl.offset, true)
+                } else { raw.clone() }
+            }
+            m.voices[j].processed = false
+            m.voices[j].raw = raw
+            m.voices[j].audible = public
+            continue
         }
+
+        // Latency-bearing filter chain: read ahead by lead = align_up_128(comp_latency)
+        // so filtered outputs land at m.cursor (in sync with video and zero-latency tracks).
+        let lead = lead_frames(m.voices[j].comp_latency)
+        let q_lead = lead / 128
+        let cur_abs = abs_cursor(m.voices[j], m)
+        let mixed_active = active && ctl.gain != 0.0 && (!vod_only || ctl.vod)
+        let want_pub = public && (mixed_active || key_used(m, d, j, local, vod_only))
+        let want_iso = disk && ctl.isolated
+
+        if !m.voices[j].live {
+            let clocked = (running && want_iso) || (public && (active || ctl.key))
+            if clocked {
+                if !m.voices[j].active && m.voices[j].restart {
+                    m.voices[j].began = cursor_start(m.voices[j], m.origin, m.tone_base, m.cursor)
+                }
+                m.voices[j].active = true
+            } else {
+                m.voices[j].active = false
+            }
+
+            let need_filter_pub = want_pub
+            let need_filter_iso = want_iso && m.filtered
+            let need_raw_iso = want_iso && !m.filtered
+            let any_filtered = need_filter_pub || need_filter_iso
+
+            if !any_filtered {
+                m.voices[j].raw = audiograph.Block.silence()
+                m.voices[j].pub_align.prime.clear()
+                m.voices[j].pub_align.next_abs = .None
+                m.voices[j].pub_align.compensated = false
+                m.voices[j].iso_align.prime.clear()
+                m.voices[j].iso_align.next_abs = .None
+                m.voices[j].iso_align.compensated = false
+                if need_raw_iso {
+                    let iso_active = running && (if end_limit is .Some(lim) { m.cursor < lim } else { true })
+                    if !iso_active {
+                        m.voices[j].iso_raw = audiograph.Block.silence()
+                        raw_delay_clear(mut m.voices[j].raw_delay)
+                    } else if m.voices[j].raw_delay.len > 0 && m.voices[j].raw_delay.offset == ctl.offset &&
+                        continuous(m.voices[j].raw_delay.front_abs, cur_abs) {
+                        let cap = m.voices[j].raw_delay.blocks.len()
+                        let blk = m.voices[j].raw_delay.blocks[m.voices[j].raw_delay.head].clone()
+                        mask_tail(mut blk, m.cursor, end_limit)
+                        m.voices[j].iso_raw = blk
+                        m.voices[j].raw_delay.head = (m.voices[j].raw_delay.head + 1) % cap
+                        m.voices[j].raw_delay.len -= 1
+                        m.voices[j].raw_delay.front_abs = if m.voices[j].raw_delay.len > 0 { .Some(cur_abs + 128) } else { .None }
+                    } else {
+                        raw_delay_clear(mut m.voices[j].raw_delay)
+                        m.voices[j].iso_raw = read_nonlive_at(m.voices[j], ctl, m.origin, m.tone_base, m.cursor, true, ports, end_limit)?
+                    }
+                } else {
+                    raw_delay_clear(mut m.voices[j].raw_delay)
+                }
+            } else {
+                // Keep raw_delay populated with [m.cursor .. m.cursor + lead) via strictly
+                // forward single reads so clips never seek backward or restart decoders.
+                let cap = m.voices[j].raw_delay.blocks.len()
+                if m.voices[j].raw_delay.offset != ctl.offset || !continuous(m.voices[j].raw_delay.front_abs, cur_abs) {
+                    raw_delay_clear(mut m.voices[j].raw_delay)
+                    m.voices[j].raw_delay.offset = ctl.offset
+                    m.voices[j].raw_delay.front_abs = .Some(cur_abs)
+                }
+                while m.voices[j].raw_delay.len < q_lead {
+                    let q = m.voices[j].raw_delay.len
+                    let pb = read_nonlive_at(m.voices[j], ctl, m.origin, m.tone_base, m.cursor + q * 128, running || want_pub, ports, end_limit)?
+                    let slot_idx = (m.voices[j].raw_delay.head + q) % cap
+                    m.voices[j].raw_delay.blocks[slot_idx] = pb
+                    m.voices[j].raw_delay.len += 1
+                }
+
+                let ahead = read_nonlive_at(m.voices[j], ctl, m.origin, m.tone_base, m.cursor + lead, running || want_pub, ports, end_limit)?
+
+                if need_filter_iso {
+                    let need_prime = !continuous(m.voices[j].iso_align.next_abs, cur_abs)
+                    m.voices[j].iso_align.prime.clear()
+                    m.voices[j].iso_align.reset = need_prime
+                    if need_prime {
+                        for q in 0u64..q_lead {
+                            let idx = (m.voices[j].raw_delay.head + q) % cap
+                            m.voices[j].iso_align.prime.push(m.voices[j].raw_delay.blocks[idx].clone())
+                        }
+                    }
+                    m.voices[j].iso_raw = ahead.clone()
+                    m.voices[j].iso_align.compensated = true
+                } else if need_raw_iso {
+                    m.voices[j].iso_align.prime.clear()
+                    m.voices[j].iso_align.next_abs = .None
+                    m.voices[j].iso_align.reset = false
+                    m.voices[j].iso_align.compensated = false
+                    let blk = if running { m.voices[j].raw_delay.blocks[m.voices[j].raw_delay.head].clone() } else { audiograph.Block.silence() }
+                    mask_tail(mut blk, m.cursor, end_limit)
+                    m.voices[j].iso_raw = blk
+                } else {
+                    m.voices[j].iso_align.prime.clear()
+                    m.voices[j].iso_align.next_abs = .None
+                    m.voices[j].iso_align.compensated = false
+                }
+
+                if need_filter_pub {
+                    let epoch_changed = !m.voices[j].suppressors.is_empty() && m.voices[j].suppressors[0].epoch != d.epoch
+                    let need_prime = !continuous(m.voices[j].pub_align.next_abs, cur_abs) || epoch_changed
+                    m.voices[j].pub_align.prime.clear()
+                    m.voices[j].pub_align.reset = need_prime
+                    if need_prime {
+                        for q in 0u64..q_lead {
+                            let idx = (m.voices[j].raw_delay.head + q) % cap
+                            m.voices[j].pub_align.prime.push(m.voices[j].raw_delay.blocks[idx].clone())
+                        }
+                    }
+                    m.voices[j].raw = ahead.clone()
+                    m.voices[j].pub_align.compensated = true
+                } else {
+                    m.voices[j].raw = audiograph.Block.silence()
+                    m.voices[j].pub_align.prime.clear()
+                    m.voices[j].pub_align.next_abs = .None
+                    m.voices[j].pub_align.compensated = false
+                }
+
+                // Advance raw_delay: drop [m.cursor], append [m.cursor + lead].
+                m.voices[j].raw_delay.blocks[m.voices[j].raw_delay.head] = ahead
+                m.voices[j].raw_delay.head = (m.voices[j].raw_delay.head + 1) % cap
+                m.voices[j].raw_delay.front_abs = .Some(cur_abs + 128)
+            }
+
+            m.voices[j].processed = false
+            m.voices[j].audible = public
+            continue
+        }
+
+        // Live voices (mic, system audio, app audio, browser, SRT) keep public and private
+        // capture histories completely separate for Cover isolation.
+        if want_iso {
+            if !m.filtered {
+                m.voices[j].iso_align.prime.clear()
+                m.voices[j].iso_align.next_abs = .None
+                m.voices[j].iso_align.reset = false
+                m.voices[j].iso_align.compensated = false
+                m.voices[j].iso_raw = read_live_at(m.voices[j], ctl, m.origin, m.tone_base, m.cursor, running, device, true, ports, end_limit)?
+            } else {
+                let need_prime = !continuous(m.voices[j].iso_align.next_abs, cur_abs)
+                m.voices[j].iso_align.prime.clear()
+                m.voices[j].iso_align.reset = need_prime
+                if need_prime {
+                    for q in 0u64..q_lead {
+                        let c = m.cursor + q * 128
+                        let pb = read_live_at(m.voices[j], ctl, m.origin, m.tone_base, c, running, device, true, ports, end_limit)?
+                        m.voices[j].iso_align.prime.push(pb)
+                    }
+                }
+                m.voices[j].iso_raw = read_live_at(m.voices[j], ctl, m.origin, m.tone_base, m.cursor + lead, running, device, true, ports, end_limit)?
+                m.voices[j].iso_align.compensated = true
+            }
+        } else {
+            m.voices[j].iso_align.prime.clear()
+            m.voices[j].iso_align.next_abs = .None
+            m.voices[j].iso_align.compensated = false
+        }
+
+        if want_pub {
+            m.voices[j].active = true
+            let epoch_changed = !m.voices[j].suppressors.is_empty() && m.voices[j].suppressors[0].epoch != d.epoch
+            let need_prime = !continuous(m.voices[j].pub_align.next_abs, cur_abs) || epoch_changed
+            m.voices[j].pub_align.prime.clear()
+            m.voices[j].pub_align.reset = need_prime
+            if need_prime {
+                for q in 0u64..q_lead {
+                    let c = m.cursor + q * 128
+                    let pb = read_live_at(m.voices[j], ctl, m.origin, m.tone_base, c, true, device, false, ports, end_limit)?
+                    m.voices[j].pub_align.prime.push(pb)
+                }
+            }
+            m.voices[j].raw = read_live_at(m.voices[j], ctl, m.origin, m.tone_base, m.cursor + lead, true, device, false, ports, end_limit)?
+            m.voices[j].pub_align.compensated = true
+        } else {
+            m.voices[j].raw = audiograph.Block.silence()
+            m.voices[j].pub_align.prime.clear()
+            m.voices[j].pub_align.next_abs = .None
+            m.voices[j].pub_align.compensated = false
+            m.voices[j].active = false
+        }
+
         m.voices[j].processed = false
-        m.voices[j].raw = raw
         m.voices[j].audible = public
     }
 }
 
-priv fn inserts(b: Bridge, mut m: Mixer, j: u64, d: Demand, bus: u32) -> audiograph.Block
+priv fn run_chain(b: Bridge, mut m: Mixer, j: u64, d: Demand, bus: u32, at: u64, mut block: audiograph.Block)
     needs { Host, reactor.Reactor } {
-    let block = if bus == 5 { m.voices[j].iso_raw.clone() } else { m.voices[j].raw.clone() }
     let ctl = d.sounds[j]
     if ctl.filter < 32 {
         Host.filter_pcm(if bus == 5 { ctl.filter+32 } else { ctl.filter }, mut block.samples[0..128])
@@ -379,13 +917,20 @@ priv fn inserts(b: Bridge, mut m: Mixer, j: u64, d: Demand, bus: u32) -> audiogr
                     m.voices[j].effects[index].process(d.epoch, mut block, detector)
                 }
             },
+            .Suppress(index) => {
+                if bus == 5 {
+                    suppressor_process(mut m.voices[j].private_suppressors[index], 0, mut block)
+                } else {
+                    suppressor_process(mut m.voices[j].suppressors[index], d.epoch, mut block)
+                }
+            },
             .Vst { slot, config, key, side } => {
                 let key_block = audiograph.Block.silence()
                 if bus != 5 && side && key is .Some(k) && public_key(m, d, k) {
                     key_block = m.voices[k].raw.clone()
                 }
                 let count = if bus != 5 && side { 256u64 } else { 0u64 }
-                if !Host.vst_pcm(slot, bus, if bus == 5 { 0u64 } else { d.epoch }, m.cursor, config,
+                if !Host.vst_pcm(slot, bus, if bus == 5 { 0u64 } else { d.epoch }, at, config,
                     mut block.samples, key_block.samples[0..count]) && !m.vst_warned {
                     m.vst_warned = true
                     notice(b, .VstBypass)
@@ -393,7 +938,89 @@ priv fn inserts(b: Bridge, mut m: Mixer, j: u64, d: Demand, bus: u32) -> audiogr
             },
         }
     }
-    block
+}
+
+priv fn shift_align(mut tail: audiograph.Block, pad: u64, wet: audiograph.Block) -> audiograph.Block {
+    if pad == 0 { return wet }
+    let keep = 128 - pad
+    let out = audiograph.Block.silence()
+    for i in 0u64..pad {
+        out.samples[i] = tail.samples[i]
+        out.samples[128 + i] = tail.samples[128 + i]
+    }
+    for i in 0u64..keep {
+        out.samples[pad + i] = wet.samples[i]
+        out.samples[128 + pad + i] = wet.samples[128 + i]
+    }
+    for i in 0u64..pad {
+        tail.samples[i] = wet.samples[keep + i]
+        tail.samples[128 + i] = wet.samples[128 + keep + i]
+    }
+    out
+}
+
+priv fn inserts(b: Bridge, mut m: Mixer, j: u64, d: Demand, bus: u32) -> audiograph.Block
+    needs { Host, reactor.Reactor } {
+    let block = if bus == 5 { m.voices[j].iso_raw.clone() } else { m.voices[j].raw.clone() }
+    let comp = m.voices[j].comp_latency
+    let compensated = if bus == 5 { m.voices[j].iso_align.compensated } else { m.voices[j].pub_align.compensated }
+    if comp == 0 || !compensated {
+        run_chain(b, mut m, j, d, bus, m.cursor, mut block)
+        return block
+    }
+    let lead = lead_frames(comp)
+    let pad = lead - comp
+    let cur_abs = abs_cursor(m.voices[j], m)
+    let reset = if bus == 5 { m.voices[j].iso_align.reset } else { m.voices[j].pub_align.reset }
+    if reset {
+        if bus == 5 {
+            for sup in mut m.voices[j].private_suppressors {
+                suppressor_reset(mut sup)
+                sup.epoch = 0
+            }
+            m.voices[j].iso_align.tail = audiograph.Block.silence()
+            m.voices[j].iso_align.reset = false
+        } else {
+            for sup in mut m.voices[j].suppressors {
+                suppressor_reset(mut sup)
+                sup.epoch = d.epoch
+            }
+            m.voices[j].pub_align.tail = audiograph.Block.silence()
+            m.voices[j].pub_align.reset = false
+        }
+    }
+    let prime_len = if bus == 5 { m.voices[j].iso_align.prime.len() } else { m.voices[j].pub_align.prime.len() }
+    if prime_len > 0 {
+        let keep = 128 - pad
+        for k in 0u64..prime_len {
+            let pblock = if bus == 5 { m.voices[j].iso_align.prime[k].clone() } else { m.voices[j].pub_align.prime[k].clone() }
+            run_chain(b, mut m, j, d, bus, m.cursor + k * 128, mut pblock)
+            if k + 1 == prime_len && pad > 0 {
+                for i in 0u64..pad {
+                    if bus == 5 {
+                        m.voices[j].iso_align.tail.samples[i] = pblock.samples[keep + i]
+                        m.voices[j].iso_align.tail.samples[128 + i] = pblock.samples[128 + keep + i]
+                    } else {
+                        m.voices[j].pub_align.tail.samples[i] = pblock.samples[keep + i]
+                        m.voices[j].pub_align.tail.samples[128 + i] = pblock.samples[128 + keep + i]
+                    }
+                }
+            }
+        }
+        if bus == 5 { m.voices[j].iso_align.prime.clear() } else { m.voices[j].pub_align.prime.clear() }
+    }
+    run_chain(b, mut m, j, d, bus, m.cursor + lead, mut block)
+    if bus == 5 {
+        let out = shift_align(mut m.voices[j].iso_align.tail, pad, block)
+        m.voices[j].iso_align.next_abs = .Some(cur_abs + 128)
+        m.voices[j].iso_align.compensated = false
+        out
+    } else {
+        let out = shift_align(mut m.voices[j].pub_align.tail, pad, block)
+        m.voices[j].pub_align.next_abs = .Some(cur_abs + 128)
+        m.voices[j].pub_align.compensated = false
+        out
+    }
 }
 
 priv fn public_key(m: Mixer, d: Demand, k: u64) -> bool {
@@ -488,8 +1115,36 @@ priv fn submit_audio(b: Bridge, mut route: Router, mut a: codec.AudioSession, mu
     }
 }
 
+priv fn audio_target(m: Mixer, d: Demand, ports: Vec<Endpoint>, dest: u64, end: u64, drain: bool, final: bool) -> u64 {
+    if final { ((end+1023)/1024)*1024 }
+    else if drain { end }
+    else { capture_ready_end(m, d, ports, end, dest == PROGRAM, false, dest == ARCHIVE) }
+}
+
+priv fn clear_align(mut m: Mixer) {
+    for v in mut m.voices {
+        v.pub_align.next_abs = .None
+        v.pub_align.prime.clear()
+        v.iso_align.next_abs = .None
+        v.iso_align.prime.clear()
+        raw_delay_clear(mut v.raw_delay)
+    }
+}
+
+priv fn audio_flush(b: Bridge, mut route: Router, mut m: Mixer, mut aac: Vec<codec.AudioSession>, mut shm: ipc.Region, ports: Vec<Endpoint>,
+    d: Demand, dest: u64, end: u64)
+    needs { Host, codec.AudioEncoder, Codecs, reactor.Reactor, ipc.Shm } fails { Fault } {
+    audio_to_mode(b, mut route, mut m, mut aac, mut shm, ports, d, dest, end, true, false)?
+}
+
 priv fn audio_to(b: Bridge, mut route: Router, mut m: Mixer, mut aac: Vec<codec.AudioSession>, mut shm: ipc.Region, ports: Vec<Endpoint>,
     d: Demand, dest: u64, end: u64, final: bool)
+    needs { Host, codec.AudioEncoder, Codecs, reactor.Reactor, ipc.Shm } fails { Fault } {
+    audio_to_mode(b, mut route, mut m, mut aac, mut shm, ports, d, dest, end, final, final)?
+}
+
+priv fn audio_to_mode(b: Bridge, mut route: Router, mut m: Mixer, mut aac: Vec<codec.AudioSession>, mut shm: ipc.Region, ports: Vec<Endpoint>,
+    d: Demand, dest: u64, end: u64, drain: bool, final: bool)
     needs { Host, codec.AudioEncoder, Codecs, reactor.Reactor, ipc.Shm } fails { Fault } {
     let session = if dest == PROGRAM { 0u64 } else if dest == STREAM { 1u64 } else { 2u64 }
     if m.epoch != d.epoch {
@@ -500,10 +1155,11 @@ priv fn audio_to(b: Bridge, mut route: Router, mut m: Mixer, mut aac: Vec<codec.
         m.tail = 0.0
         m.epoch = d.epoch
     }
-    let target = if final { ((end+1023)/1024)*1024 } else { end }
+    let target = audio_target(m, d, ports, dest, end, drain, final)
+    let end_limit: Option<u64> = if final || drain { .Some(end) } else { .None }
     while m.cursor < target {
         for tr in mut m.isos { tr.block = audiograph.Block.silence() }
-        source_blocks(mut m, d, ports, m.cursor < end, dest == PROGRAM, false)?
+        source_blocks_until(mut m, d, ports, m.cursor < end, dest == PROGRAM, false, dest == ARCHIVE, end_limit)?
         for j in 0..m.voices.len() {
             if dest == PROGRAM && d.sounds[j].isolated {
                 let raw = if m.filtered { inserts(b, mut m, j, d, 5) } else { m.voices[j].iso_raw.clone() }
@@ -537,6 +1193,7 @@ priv fn audio_to(b: Bridge, mut route: Router, mut m: Mixer, mut aac: Vec<codec.
         }
         m.cursor += 128
     }
+    if drain && !final { clear_align(mut m) }
     let n = audiograph.encode_shm_frame(m.graph.snapshot(), mut m.bytes) ?? fail fault("meter encoding")
     ipc.Shm.publish(mut shm, d.epoch, m.bytes[0..n]) ?? fail fault("meter publish")
     if final {
@@ -550,6 +1207,7 @@ priv fn audio_to(b: Bridge, mut route: Router, mut m: Mixer, mut aac: Vec<codec.
         m.generation += 1
         m.public_from = 0
         m.cursor = 0
+        clear_align(mut m)
         m.frame.reset(0, m.generation) ?? fail fault("reset audio clock")
     }
 }
@@ -681,4 +1339,685 @@ test "Cover edges preserve a filtered ISO gate and reset the public gate" {
             assert inserts(b, mut m, 0, d, 0).samples[127] == 0.0
         }
     }
+}
+test "noise_suppression keeps the same 960-frame delay across arbitrary chunk sizes" {
+    let sup = suppressor_new()
+    let sizes: [u64; 5] = [100, 480, 7, 960, 333]
+    let total = 0u64
+    for step in 0u64..40 {
+        let sz = sizes[step % 5]
+        let left = Vec.filled(sz, 0.0f32)
+        let right = Vec.filled(sz, 0.0f32)
+        suppressor_process_slices(mut sup, 0, mut left, mut right)
+        total += sz
+        assert sup.left.in_len + sup.left.out_len == DENOISE_LATENCY - DENOISE_FRAME
+        assert sup.right.in_len + sup.right.out_len == DENOISE_LATENCY - DENOISE_FRAME
+        assert sup.left.out_len > 0 && sup.right.out_len > 0
+    }
+    assert total > 0
+}
+
+test "noise_suppression attenuates steady room noise and sanitizes non-finite input" {
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"kind":"tone","id":"mic","audio_filters":[{"kind":"noise_suppression"}]}]}"#)?
+    provide { Host.Disabled, reactor.Reactor.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+        let m = mixer(setup, [], 0)?
+        assert m.voices[0].latency == DENOISE_LATENCY
+        let d = Demand {}
+        let seed = 0x123456789abcdef1u64
+        let lp = 0.0f64
+        let in_energy = 0.0f64
+        let out_energy = 0.0f64
+        for q in 0u64..320 {
+            let blk = audiograph.Block.silence()
+            for i in 0u64..128 {
+                seed = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+                let u = ((seed >> 40).to_f64() / 16777216.0) * 2.0 - 1.0
+                lp = 0.85 * lp + 0.15 * u
+                let s = (lp * 0.05).to_f32()
+                blk.samples[i] = s
+                blk.samples[128 + i] = s
+            }
+            if q == 5 { blk.samples[0] = std.f32.NAN; blk.samples[128] = std.f32.INFINITY }
+            m.voices[0].raw = blk.clone()
+            let wet = inserts(b, mut m, 0, d, 0)
+            for s in wet.samples { assert s.is_finite() && s.abs() <= MAX_FILTERED_SAMPLE }
+            if q >= 120 {
+                for i in 0u64..128 {
+                    in_energy += blk.samples[i].to_f64() * blk.samples[i].to_f64()
+                    out_energy += wet.samples[i].to_f64() * wet.samples[i].to_f64()
+                }
+            }
+        }
+        assert out_energy * 200.0 < in_energy
+    }
+}
+
+test "noise_suppression latency compensation aligns program, filtered ISO and unfiltered ISO" {
+    let raw_filtered = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"kind":"test_pattern","id":"cam","iso":true},{"kind":"tone","id":"ref","frequency":1000},{"kind":"tone","id":"ns","frequency":1000,"audio_filters":[{"kind":"noise_suppression"}]}],"recording":{"program":{"audio":["ref","ns"]},"iso":{"filtered":true,"audio":["ns"]}}}"#
+    let setup = isocast.proto.parse_setup(raw_filtered)?
+    provide { Host.Disabled, reactor.Reactor.Disabled, audiograph.AudioIo.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+        let ports = Vec.new_linear<Endpoint>()
+        defer close_audio(move ports)
+        let m = mixer(setup, [], 0)?
+        let d = Demand {}
+        sound_controls(mut d, isocast.control.Controller.new(setup), [])
+        assert d.sounds[1].active && d.sounds[1].isolated
+        let early_ns = 0.0f64
+        let early_iso = 0.0f64
+        let late_ns = 0.0f64
+        let late_iso = 0.0f64
+        let iso_diff = 0.0f64
+        // Tone emits 1 kHz on samples 0..4800 and silence on 4800..48000.
+        for q in 0u64..56 {
+            m.cursor = q * 128
+            source_blocks(mut m, d, ports, true, true, false)?
+            let iso = inserts(b, mut m, 1, d, 5)
+            let prog = mix_block(b, mut m, 1, d, 0)
+            for i in 0u64..128 {
+                let t = m.cursor + i
+                iso_diff += (prog.samples[i] - iso.samples[i]).abs().to_f64()
+                if t >= 128 && t < 768 {
+                    // Well before 960 frames: uncompensated output would still be zero here.
+                    early_ns += prog.samples[i].abs().to_f64()
+                    early_iso += iso.samples[i].abs().to_f64()
+                }
+                if t >= 5120 && t < 5760 {
+                    // Past 4800 + synthesis tail: uncompensated output would still carry the beep.
+                    late_ns += prog.samples[i].abs().to_f64()
+                    late_iso += iso.samples[i].abs().to_f64()
+                }
+            }
+        }
+        assert early_ns > 50.0 && early_iso > 50.0
+        assert late_ns < 1.0 && late_iso < 1.0
+        assert iso_diff < 1e-4
+
+        // With filtered=false, unfiltered ISO stays raw at m.cursor (not shifted ahead).
+        let setup_raw = isocast.proto.parse_setup(raw_filtered.replace(r#""filtered":true"#, r#""filtered":false"#))?
+        let m_raw = mixer(setup_raw, [], 0)?
+        let d_raw = Demand {}
+        sound_controls(mut d_raw, isocast.control.Controller.new(setup_raw), [])
+        assert d_raw.sounds[1].isolated
+        for q in 0u64..16 {
+            m_raw.cursor = q * 128
+            source_blocks(mut m_raw, d_raw, ports, true, true, false)?
+            for i in 0u64..256 {
+                assert m_raw.voices[1].iso_raw.samples[i] == m_raw.voices[0].raw.samples[i]
+            }
+        }
+
+        // Two stacked noise_suppression filters (1920-frame latency, pad = 0) stay aligned too.
+        let stacked = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"kind":"tone","id":"ns2","frequency":1000,"audio_filters":[{"kind":"noise_suppression"},{"kind":"noise_suppression"}]}],"recording":{"program":{"audio":["ns2"]}}}"#)?
+        let m2 = mixer(stacked, [], 0)?
+        assert m2.voices[0].latency == 2 * DENOISE_LATENCY
+        let d2 = Demand {}
+        sound_controls(mut d2, isocast.control.Controller.new(stacked), [])
+        let early2 = 0.0f64
+        let late2 = 0.0f64
+        for q in 0u64..56 {
+            m2.cursor = q * 128
+            source_blocks(mut m2, d2, ports, true, false, false)?
+            let prog = mix_block(b, mut m2, 0, d2, 0)
+            for i in 0u64..128 {
+                let t = m2.cursor + i
+                if t >= 128 && t < 768 { early2 += prog.samples[i].abs().to_f64() }
+                if t >= 5440 && t < 6144 { late2 += prog.samples[i].abs().to_f64() }
+            }
+        }
+        assert early2 > 40.0 && late2 < 1.0
+    }
+}
+
+test "Cover edges preserve filtered ISO noise_suppression and reset public state" {
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"kind":"tone","id":"bed","iso":true,"audio_filters":[{"kind":"noise_suppression"}]}],"recording":{"program":{"audio":["bed"]},"iso":{"filtered":true,"audio":["bed"]}}}"#)?
+    provide { Host.Disabled, reactor.Reactor.Disabled, audiograph.AudioIo.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+        let m = mixer(setup, [], 0)?
+        let d = Demand { epoch: 1 }
+        // Feed identical 440 Hz tone blocks to both paths to warm up state.
+        for q in 0u64..16 {
+            let blk = audiograph.Block.silence()
+            for i in 0u64..128 {
+                let s = (0.35 * std.f64.sin((q * 128 + i).to_f64() * 2.0 * std.f64.PI * 440.0 / 48000.0)).to_f32()
+                blk.samples[i] = s
+                blk.samples[128 + i] = s
+            }
+            m.voices[0].iso_raw = blk.clone()
+            m.voices[0].raw = blk
+            let _ = inserts(b, mut m, 0, d, 5)
+            let _ = inserts(b, mut m, 0, d, 0)
+        }
+        // Bump epoch (Cover edge) and feed silence: public resets to zero immediately while
+        // private ISO continues draining its buffered tail.
+        d.epoch = 2
+        m.voices[0].iso_raw = audiograph.Block.silence()
+        m.voices[0].raw = audiograph.Block.silence()
+        let iso_energy = 0.0f64
+        let pub_energy = 0.0f64
+        for _ in 0u64..4 {
+            let iso = inserts(b, mut m, 0, d, 5)
+            let pub_blk = inserts(b, mut m, 0, d, 0)
+            for s in iso.samples { iso_energy += s.abs().to_f64() }
+            for s in pub_blk.samples { pub_energy += s.abs().to_f64() }
+        }
+        assert pub_energy == 0.0 && iso_energy > 0.01
+    }
+}
+
+@derive(Copy)
+priv struct ClipSpyState {
+    reads: u64 = 0,
+    restarts: u64 = 0,
+    last_end: u64 = 0,
+    has_read: bool = false,
+    length: u64 = 48000,
+    marker_len: u64 = 4800,
+}
+
+priv layer ClipSpy(state: std.sync.Shared<std.sync.Mutex<ClipSpyState>>): Host needs { Host } {
+    fn clip_pcm(_i: u32, start: u64, mut dst: [f32]) -> bool {
+        let count = std.num.min(128u64, dst.len)
+        let len = 0u64
+        let mark = 0u64
+        state.with_mutex { mut st =>
+            if st.has_read && start < st.last_end {
+                st.restarts += 1
+            }
+            st.reads += 1
+            st.last_end = start + count
+            st.has_read = true
+            len = st.length
+            mark = st.marker_len
+        }
+        for k in 0u64..count {
+            let pos = start + k
+            let v = if pos < mark && pos < len {
+                (0.35 * std.f64.sin(pos.to_f64() * 2.0 * std.f64.PI * 1000.0 / 48000.0)).to_f32()
+            } else if pos < len {
+                (0.02 * std.f64.sin(pos.to_f64() * 2.0 * std.f64.PI * 250.0 / 48000.0)).to_f32()
+            } else { 0.0f32 }
+            dst[k] = v
+            if dst.len >= 256 { dst[128 + k] = v }
+        }
+        true
+    }
+    ..
+}
+
+test "live capture with 30 ms delay never loses samples at 24 or 30 fps with 1 or 3 suppressors" {
+    provide { Host.Disabled, reactor.Reactor.Disabled, audiograph.AudioIo.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+
+        // Pre-generate 1.25 s (60000 samples) of voiced speech-like + noise test PCM.
+        let total_samples = 60000u64
+        let pcm_in = Vec.filled(total_samples, 0.0f32)
+        let seed = 17u64
+        for i in 0u64..total_samples {
+            seed = seed.wrapping_mul(1664525u64).wrapping_add(1013904223u64)
+            let noise = (((seed >> 8) & 0xffffffu64).to_f64() / 16777216.0 - 0.5) * 0.1
+            let t = i.to_f64() / 48000.0
+            let voice = 0.25 * std.f64.sin(2.0 * std.f64.PI * 220.0 * t) + 0.12 * std.f64.sin(2.0 * std.f64.PI * 660.0 * t)
+            pcm_in[i] = (voice + noise).to_f32()
+        }
+
+        for fps in [24u32, 30u32] {
+            for count in [1u64, 3u64] {
+                let filters = if count == 1 {
+                    r#"[{"kind":"noise_suppression"}]"#
+                } else {
+                    r#"[{"kind":"noise_suppression"},{"kind":"noise_suppression"},{"kind":"noise_suppression"}]"#
+                }
+                let raw = "{\"version\":1,\"canvas\":{\"width\":320,\"height\":180,\"fps\":$fps},\"sources\":[{\"id\":\"mic\",\"kind\":\"mic\",\"audio\":{\"monitor\":\"monitor_and_output\"},\"audio_filters\":$filters}],\"recording\":{\"program\":{\"audio\":[\"mic\"]}}}"
+                let setup = isocast.proto.parse_setup(raw)?
+                let d = Demand { epoch: 1 }
+                sound_controls(mut d, isocast.control.Controller.new(setup), [])
+
+                // Reference port with all input pushed up front.
+                let ref_ports = Vec.new_linear<Endpoint>()
+                defer close_audio(move ref_ports)
+                let ref_pair = input_pair(48000, 1, 32768, false)?
+                // Real-time port fed with 512-sample callbacks delayed by 30 ms (1440 frames).
+                let rt_ports = Vec.new_linear<Endpoint>()
+                defer close_audio(move rt_ports)
+                let rt_pair = input_pair(48000, 1, 32768, false)?
+
+                // Push up to 10000 samples initially into ref; ref advances ahead of rt inside the loop
+                // so ref stays inside the 32768 history ring while always holding full lookahead.
+                let ref_pushed = 0u64
+                let rt_pushed = 0u64
+                let ref_ep = Endpoint { spec: SoundPort { id: "mic", kind: "mic", query: "" }, pcm: .Some(ref_pair), state: 1 }
+                ref_ports.push_linear(move ref_ep)
+                let rt_ep = Endpoint { spec: SoundPort { id: "mic", kind: "mic", query: "" }, pcm: .Some(rt_pair), state: 1 }
+                rt_ports.push_linear(move rt_ep)
+
+                let rt_mon = mixer(setup, [], 0)?
+                let ref_mon = mixer(setup, [], 0)?
+                let rt_rec = mixer(setup, [], 0)?
+                let ref_rec = mixer(setup, [], 0)?
+                let extra = live_lead(rt_mon, d)
+                assert extra == lead_frames(count * DENOISE_LATENCY)
+
+                let mon_hold = live_hold(3072, extra, fps)
+                let rec_hold = live_hold(4096, extra, fps)
+                let mon_blocks = 0u64
+                let rec_blocks = 0u64
+                let audible = false
+
+                let slots = fps.to_u64()
+                for slot in 0u64..slots {
+                    let due_samples = samples(slot, fps)
+                    // Feed real-time port in 512-sample (4 x 128) callbacks arriving 30 ms (1440 samples) late.
+                    while rt_pushed + 512 + 1440 <= due_samples && rt_pushed + 512 <= total_samples {
+                        if rt_ports[0].pcm.take() is .Some(pair) {
+                            for b_idx in 0u64..4 {
+                                let at = rt_pushed + b_idx * 128
+                                let blk = audiograph.Block.silence()
+                                for k in 0u64..128 { blk.samples[k] = pcm_in[at + k]; blk.samples[128 + k] = pcm_in[at + k] }
+                                capture_block(mut pair, audiograph.TimedBlock { pts: at.to_i64() * 2940, audio: blk }, 0, 0, false)?
+                            }
+                            rt_ports[0].pcm = .Some(pair)
+                        }
+                        rt_pushed += 512
+                    }
+                    // Keep reference port well ahead (+12000 samples ahead of slot) so it always has full lookahead.
+                    while ref_pushed + 128 <= due_samples + 12000 && ref_pushed + 128 <= total_samples {
+                        if ref_ports[0].pcm.take() is .Some(pair) {
+                            let blk = audiograph.Block.silence()
+                            for k in 0u64..128 { blk.samples[k] = pcm_in[ref_pushed + k]; blk.samples[128 + k] = pcm_in[ref_pushed + k] }
+                            capture_block(mut pair, audiograph.TimedBlock { pts: ref_pushed.to_i64() * 2940, audio: blk }, 0, 0, false)?
+                            ref_ports[0].pcm = .Some(pair)
+                        }
+                        ref_pushed += 128
+                    }
+
+                    // Monitor path
+                    let mon_end = capture_ready_end(rt_mon, d, rt_ports, samples(slot + 1, fps).saturating_sub(mon_hold), false, true, false)
+                    while rt_mon.cursor < mon_end {
+                        source_blocks(mut rt_mon, d, rt_ports, true, false, true)?
+                        let got = mix_block(b, mut rt_mon, 0, d, 3)
+                        ref_mon.cursor = rt_mon.cursor
+                        source_blocks(mut ref_mon, d, ref_ports, true, false, true)?
+                        let exp = mix_block(b, mut ref_mon, 0, d, 3)
+                        for k in 0u64..256 {
+                            assert got.samples[k].to_bits() == exp.samples[k].to_bits()
+                            if got.samples[k].abs() > 0.01f32 { audible = true }
+                        }
+                        rt_mon.cursor += 128
+                        mon_blocks += 1
+                    }
+
+                    // Recording path
+                    let rec_end = capture_ready_end(rt_rec, d, rt_ports, samples(slot + 1, fps).saturating_sub(rec_hold), true, false, false)
+                    while rt_rec.cursor < rec_end {
+                        source_blocks(mut rt_rec, d, rt_ports, true, true, false)?
+                        let got = mix_block(b, mut rt_rec, 0, d, 0)
+                        ref_rec.cursor = rt_rec.cursor
+                        source_blocks(mut ref_rec, d, ref_ports, true, true, false)?
+                        let exp = mix_block(b, mut ref_rec, 0, d, 0)
+                        for k in 0u64..256 {
+                            assert got.samples[k].to_bits() == exp.samples[k].to_bits()
+                        }
+                        rt_rec.cursor += 128
+                        rec_blocks += 1
+                    }
+                }
+                assert mon_blocks >= 200 && rec_blocks >= 200 && audible
+            }
+        }
+
+        // Stacking 20 suppressors (19200 > MAX_LIVE_COMP) caps live compensation to 9600 so
+        // Cover hold + stall allowance + 24 fps frame + 30 ms capture slack stays inside 32768.
+        let many = "["
+        for idx in 0u64..20 {
+            if idx > 0 { many.push(",") }
+            many.push(r#"{"kind":"noise_suppression"}"#)
+        }
+        many.push("]")
+        let heavy_setup = isocast.proto.parse_setup("{\"version\":1,\"canvas\":{\"width\":320,\"height\":180,\"fps\":30},\"sources\":[{\"id\":\"mic\",\"kind\":\"mic\",\"audio_filters\":$many}],\"recording\":{\"program\":{\"audio\":[\"mic\"]}}}")?
+        let hm = mixer(heavy_setup, [], 0)?
+        let hd = Demand {}
+        sound_controls(mut hd, isocast.control.Controller.new(heavy_setup), [])
+        assert hm.voices[0].latency == 20 * DENOISE_LATENCY
+        assert hm.voices[0].comp_latency == MAX_LIVE_COMP
+        assert live_lead(hm, hd) == MAX_LIVE_COMP
+        assert 14400 + CAPTURE_STALL_LIMIT + live_lead(hm, hd) + samples(1, 24) + 1440 < 32768
+    }
+}
+
+test "suppressed media clip reads strictly forward without restarts across unfiltered ISO, mute and VOD" {
+    let spy = std.sync.Shared.new_mutex(ClipSpyState { length: 192000, marker_len: 4800 })
+    defer std.sync.Shared.release_mutex(move spy)
+    provide { Host.Disabled, ClipSpy(spy), reactor.Reactor.Disabled, audiograph.AudioIo.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+        let ports = Vec.new_linear<Endpoint>()
+        defer close_audio(move ports)
+
+        let raw = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"cam","kind":"test_pattern","iso":true},{"id":"clip","kind":"media","audio":{"vod":false},"audio_filters":[{"kind":"noise_suppression"}]}],"recording":{"program":{"audio":["clip"]},"iso":{"filtered":false,"audio":["clip"]}}}"#
+        let setup = isocast.proto.parse_setup(raw)?
+        let clips: Vec<Clip> = [Clip { id: "clip", restart: false, audio: true, sound_only: false }]
+        let m = mixer(setup, clips, 0)?
+        let c = isocast.control.Controller.new(setup)
+        let d = Demand {}
+        sound_controls(mut d, c, [])
+        assert d.sounds[0].active && d.sounds[0].isolated && !d.sounds[0].vod
+
+        // Phase 1: 120 quanta (~320 ms, spanning multiple decoded buffers) with Program + Unfiltered ISO.
+        for q in 0u64..120 {
+            m.cursor = q * 128
+            source_blocks(mut m, d, ports, true, true, false)?
+            let _ = mix_block(b, mut m, 0, d, 0)
+            // Unfiltered ISO stays aligned to sample 0 (marker on 0..4800).
+            if q == 0 { assert m.voices[0].iso_raw.samples[10] != 0.0f32 }
+        }
+        let reads_after_p1 = 0u64
+        spy.with_mutex { st =>
+            assert st.restarts == 0
+            // 8 prime reads + 120 steady reads = 128 reads total (1 per step after prime).
+            assert st.reads == 128
+            reads_after_p1 = st.reads
+        }
+
+        // Phase 2: Mute the clip while Unfiltered ISO stays on (20 quanta).
+        // Must drain raw_delay cleanly and continue strictly forward with 0 restarts.
+        c.setup.sources[1].muted = true
+        sound_controls(mut d, c, [])
+        assert d.sounds[0].gain == 0.0f32
+        for q in 120u64..140 {
+            m.cursor = q * 128
+            source_blocks(mut m, d, ports, true, true, false)?
+            let out = mix_block(b, mut m, 0, d, 0)
+            for s in out.samples { assert s == 0.0f32 }
+        }
+        spy.with_mutex { st =>
+            assert st.restarts == 0
+            // 8 quanta drained from raw_delay (0 reads) + 12 direct reads = 12 reads.
+            assert st.reads == reads_after_p1 + 12
+            reads_after_p1 = st.reads
+        }
+
+        // Phase 3: Muted and NOT ISO (disk = false) -> 0 reads!
+        for q in 140u64..155 {
+            m.cursor = q * 128
+            source_blocks(mut m, d, ports, true, false, false)?
+        }
+        spy.with_mutex { st =>
+            assert st.restarts == 0 && st.reads == reads_after_p1
+        }
+
+        // Phase 4: Unmuted on ARCHIVE bus (vod_only = true) with vod = false -> 0 reads!
+        c.setup.sources[1].muted = false
+        sound_controls(mut d, c, [])
+        for q in 155u64..170 {
+            m.cursor = q * 128
+            source_blocks_until(mut m, d, ports, true, false, false, true, .None)?
+        }
+        spy.with_mutex { st =>
+            assert st.restarts == 0 && st.reads == reads_after_p1
+        }
+
+        // Phase 5: Unmute again with Unfiltered ISO on -> primes forward, 0 restarts!
+        for q in 170u64..190 {
+            m.cursor = q * 128
+            source_blocks(mut m, d, ports, true, true, false)?
+            let _ = mix_block(b, mut m, 0, d, 0)
+        }
+        spy.with_mutex { st =>
+            assert st.restarts == 0
+        }
+    }
+}
+
+test "ISO-only WAV with noise_suppression starts its clock at take start even after long uptime" {
+    let spy = std.sync.Shared.new_mutex(ClipSpyState { length: 24000, marker_len: 4800 })
+    defer std.sync.Shared.release_mutex(move spy)
+    provide { Host.Disabled, ClipSpy(spy), reactor.Reactor.Disabled, audiograph.AudioIo.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+        let ports = Vec.new_linear<Endpoint>()
+        defer close_audio(move ports)
+
+        // WAV is placed in a hidden scene item (not active in Program), ISO enabled.
+        for filt in ["false", "true"] {
+            let raw = "{\"version\":1,\"canvas\":{\"width\":320,\"height\":180,\"fps\":30},\"sources\":[{\"id\":\"cam\",\"kind\":\"test_pattern\",\"iso\":true},{\"id\":\"wav\",\"kind\":\"media\",\"audio_filters\":[{\"kind\":\"noise_suppression\"}]}],\"scenes\":[{\"id\":\"main\",\"items\":[{\"source\":\"cam\"},{\"source\":\"wav\",\"visible\":false}]}],\"active_scene\":\"main\",\"recording\":{\"program\":{\"audio\":[\"wav\"]},\"iso\":{\"filtered\":$filt,\"audio\":[\"wav\"]}}}"
+            let setup = isocast.proto.parse_setup(raw)?
+            let clips: Vec<Clip> = [Clip { id: "wav", restart: false, audio: true, sound_only: true }]
+            let m = mixer(setup, clips, 0)?
+            // Engine already running for 10 seconds (480000 samples >> 24000-sample WAV).
+            m.origin = 480000
+            let c = isocast.control.Controller.new(setup)
+            let d = Demand {}
+            sound_controls(mut d, c, [])
+            assert !d.sounds[0].active && d.sounds[0].isolated
+
+            let energy = 0.0f64
+            for q in 0u64..8 {
+                m.cursor = q * 128
+                source_blocks(mut m, d, ports, true, true, false)?
+                assert m.voices[0].began == 480000
+                let blk = if m.filtered { inserts(b, mut m, 0, d, 5) } else { m.voices[0].iso_raw.clone() }
+                for k in 0u64..128 { energy += blk.samples[k].abs().to_f64() }
+            }
+            assert energy > 50.0
+
+            // Becoming public later must NOT reset began back to a new start.
+            d.sounds[0].active = true
+            m.cursor = 8 * 128
+            source_blocks(mut m, d, ports, true, true, false)?
+            assert m.voices[0].began == 480000
+        }
+    }
+}
+
+test "remix preserves suppressor state across unrelated edits and pause resets stale lookahead" {
+    let base_raw = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"mic","kind":"tone","audio_filters":[{"kind":"gain","gain_db":0},{"kind":"noise_suppression"}]},{"id":"other","kind":"tone","audio":{"gain_db":0}}],"recording":{"program":{"audio":["mic","other"]}}}"#
+    let edited_raw = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"mic","kind":"tone","audio_filters":[{"kind":"gain","gain_db":0},{"kind":"noise_suppression"}]},{"id":"other","kind":"tone","audio":{"gain_db":-12,"muted":true}}],"recording":{"program":{"audio":["mic","other"]}}}"#
+    let setup = isocast.proto.parse_setup(base_raw)?
+    let edited = isocast.proto.parse_setup(edited_raw)?
+    provide { Host.Disabled, reactor.Reactor.Disabled, audiograph.AudioIo.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+
+        let m_keep = mixer(setup, [], 0)?
+        let m_edit = mixer(setup, [], 0)?
+        let d = Demand {}
+        let seed = 0x123456789abcdef1u64
+        let lp = 0.0f64
+        for _ in 0u64..200 {
+            let blk = audiograph.Block.silence()
+            for i in 0u64..128 {
+                seed = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+                let u = ((seed >> 40).to_f64() / 16777216.0) * 2.0 - 1.0
+                lp = 0.85 * lp + 0.15 * u
+                let s = (lp * 0.05).to_f32()
+                blk.samples[i] = s
+                blk.samples[128 + i] = s
+            }
+            m_keep.voices[0].raw = blk.clone()
+            m_edit.voices[0].raw = blk
+            let _ = inserts(b, mut m_keep, 0, d, 0)
+            let _ = inserts(b, mut m_edit, 0, d, 0)
+        }
+
+        // Unrelated edit on "other" via remix must keep "mic"'s converged RNNoise state identical.
+        remix(mut m_edit, edited, [])?
+        for _ in 0u64..16 {
+            let blk = audiograph.Block.silence()
+            for i in 0u64..128 {
+                seed = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+                let u = ((seed >> 40).to_f64() / 16777216.0) * 2.0 - 1.0
+                lp = 0.85 * lp + 0.15 * u
+                let s = (lp * 0.05).to_f32()
+                blk.samples[i] = s
+                blk.samples[128 + i] = s
+            }
+            m_keep.voices[0].raw = blk.clone()
+            m_edit.voices[0].raw = blk
+            let a = inserts(b, mut m_keep, 0, d, 0)
+            let c = inserts(b, mut m_edit, 0, d, 0)
+            for k in 0u64..256 { assert a.samples[k].to_bits() == c.samples[k].to_bits() }
+        }
+
+        // Pause/resume moves origin while cursor stays the same: continuous() must detect the jump.
+        let p_setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"mic","kind":"mic","audio_filters":[{"kind":"noise_suppression"}]}],"recording":{"program":{"audio":["mic"]}}}"#)?
+        let pm = mixer(p_setup, [], 0)?
+        pm.origin = 0
+        pm.cursor = 512
+        let cur0 = abs_cursor(pm.voices[0], pm)
+        assert continuous(.Some(cur0), cur0) && continuous(.Some(cur0), cur0 + 1)
+        pm.origin = 24000
+        assert !continuous(.Some(cur0 + 128), abs_cursor(pm.voices[0], pm))
+    }
+}
+
+test "pause flush advances past arrival gate up to pause point, preserves Cover isolation and resets lookahead" {
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"cam","kind":"test_pattern","iso":true},{"id":"mic","kind":"mic","audio_filters":[{"kind":"noise_suppression"}]}],"recording":{"program":{"audio":["mic"]},"iso":{"filtered":true,"audio":["mic"]}}}"#)?
+    provide { Host.Disabled, reactor.Reactor.Disabled, audiograph.AudioIo.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+        let ports = Vec.new_linear<Endpoint>()
+        defer close_audio(move ports)
+        let pair = input_pair(48000, 1, 32768, true)?
+        // Capture has arrived up to 4096 (leaving 4096..4800 uncaptured at pause).
+        for q in 0u64..32 {
+            let blk = audiograph.Block.silence()
+            for k in 0u64..128 {
+                let s = (0.35 * std.f64.sin((q * 128 + k).to_f64() * 2.0 * std.f64.PI * 440.0 / 48000.0)).to_f32()
+                blk.samples[k] = s
+                blk.samples[128 + k] = s
+            }
+            capture_block(mut pair, audiograph.TimedBlock { pts: (q * 128).to_i64() * 2940, audio: blk }, 0, 0, false)?
+        }
+        let ep = Endpoint { spec: SoundPort { id: "mic", kind: "mic", query: "", isolated: true }, pcm: .Some(pair), state: 1 }
+        ports.push_linear(move ep)
+
+        let m = mixer(setup, [], 0)?
+        let d = Demand { epoch: 2, covered: true }
+        sound_controls(mut d, isocast.control.Controller.new(setup), [])
+        m.cursor = 2048
+        let pause_at = 4800u64
+
+        // Normal (non-drain) target is gated by arrived capture (4096 - 1024 = 3072 < 4800).
+        assert audio_target(m, d, ports, PROGRAM, pause_at, false, false) < pause_at
+        // Pause flush target is ungated and reaches the exact pause point.
+        let flush_target = audio_target(m, d, ports, PROGRAM, pause_at, true, false)
+        assert flush_target == pause_at
+
+        // Drain up to pause_at while covered: private ISO drains cleanly, public stays strictly 0.
+        let iso_energy = 0.0f64
+        while m.cursor < flush_target {
+            source_blocks_until(mut m, d, ports, m.cursor < pause_at, true, false, false, .Some(pause_at))?
+            let iso = inserts(b, mut m, 0, d, 5)
+            let pub_blk = mix_block(b, mut m, 0, d, 0)
+            for s in iso.samples { iso_energy += s.abs().to_f64() }
+            for s in pub_blk.samples { assert s == 0.0f32 }
+            m.cursor += 128
+        }
+        clear_align(mut m)
+        assert m.cursor >= pause_at && iso_energy > 20.0
+        assert m.voices[0].pub_align.next_abs.is_none() && m.voices[0].iso_align.next_abs.is_none()
+    }
+}
+
+test "remix resets suppressor and raw delay when source kind or media file changes under same id" {
+    let spy = std.sync.Shared.new_mutex(ClipSpyState { length: 96000, marker_len: 4800 })
+    defer std.sync.Shared.release_mutex(move spy)
+    provide { Host.Disabled, ClipSpy(spy), reactor.Reactor.Disabled, audiograph.AudioIo.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+        let ports = Vec.new_linear<Endpoint>()
+        defer close_audio(move ports)
+
+        let raw_a = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"src","kind":"media","files":["/tmp/a.mp4"],"audio_filters":[{"kind":"noise_suppression"}]}],"recording":{"program":{"audio":["src"]}}}"#
+        let raw_b = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"src","kind":"media","files":["/tmp/b.mp4"],"audio_filters":[{"kind":"noise_suppression"}]}],"recording":{"program":{"audio":["src"]}}}"#
+        let raw_tone = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"src","kind":"tone","audio_filters":[{"kind":"noise_suppression"}]}],"recording":{"program":{"audio":["src"]}}}"#
+        let clips: Vec<Clip> = [Clip { id: "src", restart: false, audio: true, sound_only: false }]
+
+        let s_a = isocast.proto.parse_setup(raw_a)?
+        let m = mixer(s_a, clips, 0)?
+        let d = Demand {}
+        sound_controls(mut d, isocast.control.Controller.new(s_a), [])
+        for q in 0u64..12 {
+            m.cursor = q * 128
+            source_blocks(mut m, d, ports, true, false, false)?
+            let _ = mix_block(b, mut m, 0, d, 0)
+        }
+        assert m.voices[0].raw_delay.len == 8 && m.voices[0].pub_align.next_abs.is_some()
+
+        // Same id, different media file: must NOT carry old raw_delay or suppressor state.
+        let s_b = isocast.proto.parse_setup(raw_b)?
+        remix(mut m, s_b, clips)?
+        assert m.voices[0].raw_delay.len == 0 && m.voices[0].pub_align.next_abs.is_none()
+
+        // Repopulate state on media, then swap kind to tone under the same id: must reset too.
+        sound_controls(mut d, isocast.control.Controller.new(s_b), [])
+        for q in 12u64..20 {
+            m.cursor = q * 128
+            source_blocks(mut m, d, ports, true, false, false)?
+            let _ = mix_block(b, mut m, 0, d, 0)
+        }
+        assert m.voices[0].raw_delay.len == 8 && m.voices[0].pub_align.next_abs.is_some()
+        let s_tone = isocast.proto.parse_setup(raw_tone)?
+        remix(mut m, s_tone, [])?
+        assert m.voices[0].raw_delay.len == 0 && m.voices[0].pub_align.next_abs.is_none()
+    }
+}
+
+test "key_used follows multi-hop sidechain chains and terminates cleanly on cycles" {
+    let raw = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"main","kind":"tone","audio_filters":[{"kind":"compressor","sidechain_source":"mid"}]},{"id":"mid","kind":"tone","audio_filters":[{"kind":"compressor","sidechain_source":"leaf"}]},{"id":"leaf","kind":"tone","audio_filters":[{"kind":"noise_suppression"}]},{"id":"c1","kind":"tone","audio_filters":[{"kind":"compressor","sidechain_source":"c2"}]},{"id":"c2","kind":"tone","audio_filters":[{"kind":"compressor","sidechain_source":"c1"}]}],"recording":{"program":{"audio":["main"]}}}"#
+    let setup = isocast.proto.parse_setup(raw)?
+    let m = mixer(setup, [], 0)?
+    let c = isocast.control.Controller.new(setup)
+    let d = Demand {}
+    sound_controls(mut d, c, [])
+    // main (0) -> mid (1) -> leaf (2): both mid and leaf are reachable from active main.
+    assert key_used(m, d, 1, false, false) && key_used(m, d, 2, false, false)
+    // Unreachable cycle c1 (3) <-> c2 (4): terminates cleanly and returns false.
+    assert !key_used(m, d, 3, false, false) && !key_used(m, d, 4, false, false)
+    // Muting mid (1) breaks the transitive chain so leaf (2) is no longer needed.
+    c.setup.sources[1].muted = true
+    sound_controls(mut d, c, [])
+    assert !key_used(m, d, 1, false, false) && !key_used(m, d, 2, false, false)
 }

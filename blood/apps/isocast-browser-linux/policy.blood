@@ -1,0 +1,405 @@
+namespace isocast_browser_linux
+
+// Only the daemon knows whether the caller is restricted. Its resolver checks
+// all addresses before launch; a local operator can also use a loopback page.
+// Like the Linux host, keep paths as bytes all the way to openat(2).
+priv const LOCAL: str = "isocast-file://localhost/"
+priv const UNSUPPORTED: str = "unsupported page URL scheme (expected http, https, or file)"
+
+priv struct Target {
+    uri: str
+    root: Vec<u8> = []
+    entry: Vec<u8> = []
+    dir: i32 = -1
+    single: bool = false
+}
+
+priv fn prefix_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if std.text.ascii_lower(s.byte(i)) != prefix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn http(s: str) -> bool { prefix_ci(s, "http:") || prefix_ci(s, "https:") }
+
+priv fn suffix_at(s: str) -> u64 {
+    let q = std.bytes.find_byte(s, 0, s.len(), '?')
+    std.bytes.find_byte(s, 0, q, '#')
+}
+
+priv fn digit(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    let folded = std.text.ascii_lower(c)
+    if folded >= 'a' && folded <= 'f' { return .Some(folded - 'a' + 10) }
+    .None
+}
+
+priv fn unescape(raw: [u8], segment: bool) -> Option<Vec<u8>> {
+    let bytes = Vec.with_capacity<u8>(raw.len())
+    let at = 0u64
+    while at < raw.len() {
+        let c = raw[at]
+        at += 1
+        if c == '%' {
+            if raw.len() - at < 2 { return .None }
+            c = digit(raw[at])? * 16 + digit(raw[at+1])?
+            at += 2
+        }
+        if segment && (c == 0 || c == '/' || c == '\\') { return .None }
+        bytes.push(c)
+    }
+    if segment && (bytes.is_empty() || bytes.view_of() == b"." || bytes.view_of() == b"..") { return .None }
+    .Some(bytes)
+}
+
+priv fn escape(name: [u8]) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    for c in name {
+        if std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) || c is '-' | '_' | '.' | '~' {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((c >> 4).to_u64()))
+            out.push_byte(hex.byte((c & 15).to_u64()))
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn file_url(uri: str) -> (Vec<u8>, str) fails { Problem } {
+    if !prefix_ci(uri, "file://") { fail invalid("browser source file URL must start with file://") }
+    let end = suffix_at(uri)
+    let slash = std.bytes.find_byte(uri, 7, end, '/')
+    if slash == end { fail invalid("browser source file URL has no path") }
+    if slash != 7 && std.text.ascii_lower_str(uri[7..slash].clone()) != "localhost" {
+        fail invalid("browser source file URL host is not supported (expected empty or localhost)")
+    }
+    let bytes = unescape(uri[slash..end], false) ?? fail invalid("browser source file URL has invalid percent-encoding")
+    if bytes.contains(0) { fail invalid("browser source file URL contains a NUL byte") }
+    (bytes, uri[end..].clone())
+}
+
+// Validate components before joining: decoding a slash must never create a
+// new component. The actual read also checks the canonical relative name.
+priv fn local_path(t: Target, uri: str) -> Option<Vec<u8>> {
+    if t.dir < 0 || !prefix_ci(uri, LOCAL) { return .None }
+    let end = suffix_at(uri)
+    let start = LOCAL.len()
+    let path: Vec<u8> = []
+    loop {
+        let next = std.bytes.find_byte(uri, start, end, '/')
+        let part = unescape(uri[start..next], true)?
+        if !path.is_empty() { path.push('/') }
+        path.push_bytes(part)
+        if next == end { break }
+        start = next + 1
+    }
+    if t.single && path != t.entry { return .None }
+    .Some(path)
+}
+
+priv fn allows(t: Target, uri: str) -> bool {
+    if uri.len() == 11 && prefix_ci(uri, "about:blank") { return true }
+    if !t.single && (http(uri) || (uri.len() == 12 && prefix_ci(uri, "about:srcdoc"))) { return true }
+    local_path(t, uri).is_some()
+}
+
+priv fn canonical(path: [u8]) -> Vec<u8> needs { Host } fails { Problem } {
+    let buf = [0u8; 4096]
+    let n = Host.realpath(path, mut buf)
+    if n < 0 { fail Problem { code: 2, message: io_error(n), os_error: n } }
+    let result: Vec<u8> = []
+    result.push_bytes(buf[..n.to_u64()])
+    result
+}
+
+priv fn io_error(code: i32) -> str needs { Host } {
+    let msg = [0u8; 256]
+    let n = Host.error(code, mut msg)
+    if n <= 0 { return "I/O error" }
+    "${std.text.from_utf8_lossy(msg[..n.to_u64()])} (os error ${-code})"
+}
+
+priv fn join(root: [u8], name: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(root.len() + name.len() + 1)
+    out.push_bytes(root)
+    if root != b"/" { out.push('/') }
+    out.push_bytes(name)
+    out
+}
+
+priv fn last_slash(path: [u8]) -> u64 {
+    let n = path.len()
+    while n > 0 {
+        n -= 1
+        if path[n] == '/' { return n }
+    }
+    0
+}
+
+// Fallback for a HOME containing a missing component followed by "..".
+priv fn normalize(path: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = b"/"
+    let start = 0u64
+    while start < path.len() {
+        let end = path.find_byte(start, path.len(), '/')
+        let part = path[start..end]
+        if part == b".." {
+            let cut = last_slash(out)
+            out.truncate(if cut == 0 { 1 } else { cut })
+        } else if !part.is_empty() && part != b"." {
+            if out.len() > 1 { out.push('/') }
+            out.push_bytes(part)
+        }
+        start = end + 1
+    }
+    out
+}
+
+priv fn check_folder(root: [u8], path: str, home: [u8]) -> Option<str> needs { Host } fails { Problem } {
+    let move_page = "put the page in its own folder so sibling files stay unreadable"
+    if root == b"/" { fail invalid("browser source cannot load $path directly from /; $move_page") }
+    if home.is_empty() { return .None }
+    if root == home {
+        fail invalid("browser source cannot load $path directly from your home folder; $move_page")
+    }
+    for name in ["Downloads", "Desktop", "Documents"] {
+        let folder = join(home, name)
+        let resolved = canonical(folder) ?? folder
+        if root == resolved.view_of() { return .Some(name.clone()) }
+    }
+    .None
+}
+
+priv fn user_home() -> Vec<u8> needs { Host } fails { Problem } {
+    let buf = [0u8; 4096]
+    let n = Host.get("HOME", mut buf)
+    if n == -2 || n == 0 { return [] }
+    if n < 0 { fail invalid("browser source cannot determine the home folder") }
+    let raw = buf[..n.to_u64()]
+    canonical(raw) ?? {
+        if raw[0] == '/' { normalize(raw) } else { normalize(join(canonical(".")?, raw)) }
+    }
+}
+
+priv fn regular_at(dir: i32, rel: [u8]) -> i32 needs { Host } {
+    // Walk from the pinned directory. Each open is nonblocking, close-on-exec
+    // and refuses symlinks, including a concurrent swap after realpath.
+    let parent = dir
+    let start = 0u64
+    loop {
+        let end = rel.find_byte(start, rel.len(), '/')
+        let part = rel[start..end]
+        let more = end < rel.len()
+        let next = if part.is_empty() || part == b"." || part == b".." { -13 } else { Host.open(parent, part, more) }
+        if parent != dir { Host.close(parent) }
+        if next < 0 || !more { return next }
+        parent = next
+        start = end + 1
+    }
+}
+
+priv fn resolve(p: Page, own: bool) -> Target needs { Host, std.sys.Stdio } fails { Problem } {
+    let (path, suffix) = if p.file {
+        (p.location.clone(), "")
+    } else {
+        let url = std.bytes.to_str(p.location) ?? fail invalid(UNSUPPORTED)
+        if http(url) { return Target { uri: url } }
+        if !prefix_ci(url, "file:") { fail invalid(UNSUPPORTED) }
+        file_url(url)?
+    }
+    let name = std.text.from_utf8_lossy(path)
+    let resolved = canonical(path) catch { e => fail invalid("browser source file $name: ${e.message}") }
+    if resolved.len() <= 1 { fail invalid("browser source file $name has no parent folder") }
+    let cut = last_slash(resolved)
+    let root = resolved.slice(0, if cut == 0 { 1 } else { cut })
+    let entry = resolved.slice(cut+1, resolved.len())
+    if !own && check_folder(root, std.text.from_utf8_lossy(resolved), user_home()?)? is .Some(folder) {
+        std.sys.Stdio.eprintln("warning: browser source loads from ~/$folder; the page can read sibling files there (move the overlay into its own subfolder to isolate it)")
+    }
+    let dir = Host.open(-1, root, true)
+    if dir < 0 { fail invalid("browser source folder ${std.text.from_utf8_lossy(root)}: ${io_error(dir)}") }
+    let fd = regular_at(dir, entry)
+    if fd < 0 {
+        Host.close(dir)
+        let why = if fd is -21 | -20 | -6 { "not a regular file" } else { io_error(fd) }
+        fail invalid("browser source file $name: $why")
+    }
+    Host.close(fd)
+    Target { uri: "$LOCAL${escape(entry)}$suffix", root, entry, dir, single: own }
+}
+
+priv fn relative_at(t: Target, absolute: [u8]) -> Option<Vec<u8>> {
+    let n = t.root.len()
+    if n == 0 || absolute.len() <= n || absolute[..n] != t.root.view_of() { return .None }
+    if n != 1 && absolute[n] != '/' { return .None }
+    let start = if n == 1 { 1 } else { n+1 }
+    if absolute.len() <= start || (t.single && absolute[start..] != t.entry.view_of()) { return .None }
+    let rel: Vec<u8> = []
+    rel.push_bytes(absolute[start..])
+    .Some(rel)
+}
+
+priv struct Resource {
+    fd: i32
+    head: bool = false
+    mime: str = ""
+}
+
+priv fn open_resource(t: Target, uri: str, method: str) -> Resource needs { Host } {
+    if !(method is "" | "get" | "head") { return Resource { fd: -95 } }
+    let .Some(path) = local_path(t, uri) else { return Resource { fd: -13 } }
+    let absolute = canonical(join(t.root, path)) catch { e => return Resource { fd: e.os_error } }
+    let .Some(rel) = relative_at(t, absolute) else { return Resource { fd: -13 } }
+    Resource { fd: regular_at(t.dir, rel), head: method == "head", mime: mime_type(rel) }
+}
+
+priv fn request(t: Target, uri: str) needs { Host } {
+    let buf = [0u8; 8]
+    let n = Host.method(mut buf)
+    if n < 0 { Host.reply(-95, false, ""); return }
+    let method = std.text.ascii_lower_str(std.bytes.to_str(buf[..n.to_u64()]) ?? "invalid")
+    let resource = open_resource(t, uri, method)
+    // WebKit takes the already-checked descriptor. Never reopen it by name.
+    Host.reply(resource.fd, resource.head, resource.mime)
+}
+
+priv fn mime_type(path: [u8]) -> str {
+    let fallback = "application/octet-stream"
+    let at = path.len()
+    while at > 0 && path[at-1] != '.' && path[at-1] != '/' { at -= 1 }
+    if at <= 1 || path[at-1] != '.' || path[at-2] == '/' { return fallback }
+    match std.text.ascii_lower_str(std.bytes.to_str(path[at..]) ?? "") {
+        "html" | "htm" => "text/html; charset=utf-8"
+        "xhtml" => "application/xhtml+xml; charset=utf-8"
+        "css" => "text/css; charset=utf-8"
+        "js" | "mjs" => "text/javascript; charset=utf-8"
+        "json" | "map" => "application/json; charset=utf-8"
+        "xml" => "application/xml; charset=utf-8"
+        "txt" => "text/plain; charset=utf-8"
+        "csv" => "text/csv; charset=utf-8"
+        "vtt" => "text/vtt; charset=utf-8"
+        "svg" => "image/svg+xml"
+        "png" => "image/png"
+        "apng" => "image/apng"
+        "jpg" | "jpeg" => "image/jpeg"
+        "gif" => "image/gif"
+        "webp" => "image/webp"
+        "avif" => "image/avif"
+        "ico" => "image/x-icon"
+        "bmp" => "image/bmp"
+        "woff" => "font/woff"
+        "woff2" => "font/woff2"
+        "ttf" => "font/ttf"
+        "otf" => "font/otf"
+        "wasm" => "application/wasm"
+        "wav" => "audio/wav"
+        "mp3" => "audio/mpeg"
+        "ogg" | "oga" => "audio/ogg"
+        "opus" => "audio/opus"
+        "flac" => "audio/flac"
+        "m4a" => "audio/mp4"
+        "aac" => "audio/aac"
+        "weba" => "audio/webm"
+        "mp4" | "m4v" => "video/mp4"
+        "webm" => "video/webm"
+        "ogv" => "video/ogg"
+        "mov" => "video/quicktime"
+        _ => fallback
+    }
+}
+
+test "file URI host, byte escapes, query and fragment" {
+    let (path, suffix) = file_url("FiLe://LOCALhost/ov/a%20b%23%FF.html?x=1#y")?
+    assert path.view_of() == b"/ov/a b#\xff.html" && suffix == "?x=1#y"
+    assert escape("a b #1?.html") == "a%20b%20%231%3F.html"
+    for bad in ["file:/a", "file://", "file://remote/a", "file:///a%00", "file:///bad%2", "file://localhost:80/x"] {
+        assert (try file_url(bad)).is_err()
+    }
+    assert normalize("/tmp/../x/./a/..//ov").view_of() == b"/x/ov"
+    assert mime_type("nested/app.MJS") == "text/javascript; charset=utf-8"
+    assert mime_type("img.svg") == "image/svg+xml" && mime_type(".html") == "application/octet-stream"
+}
+
+test "navigation is scoped separately for network, local and trusted pages" {
+    let remote = Target { uri: "" }
+    let local = Target { uri: "", dir: 3, root: b"/ov", entry: b"a.html" }
+    for uri in ["http://127.0.0.1/", "HTTPS://a/", "about:srcdoc", "about:blank"] {
+        assert allows(remote, uri) && allows(local, uri)
+    }
+    for uri in ["data:text/html,hello", "blob:x", "javascript:alert(1)", "file:///a", "about:blank#x"] {
+        assert !allows(remote, uri) && !allows(local, uri)
+    }
+    assert !allows(remote, "${LOCAL}a.html") && allows(local, "${LOCAL}sub/asset")
+    for s in ["", "../x", "./a", "%2E%2e/escape", "//x", "a/", "a//b", "a%2fb", "%5c", "%00", "%0"] {
+        assert !allows(local, "$LOCAL$s")
+    }
+    assert !allows(local, "isocast-file://localhost:80/a")
+    assert relative_at(local, "/ov/b").is_some() && relative_at(local, "/ov-other/b").is_none()
+    local.single = true
+    assert allows(local, "${LOCAL}%61.html?v=1") && allows(local, "ABOUT:BLANK")
+    assert relative_at(local, "/ov/a.html").is_some() && relative_at(local, "/ov/b").is_none()
+    for uri in ["https://a/", "about:srcdoc", "${LOCAL}b.html", "${LOCAL}sub/a.html"] {
+        assert !allows(local, uri)
+    }
+}
+
+@target(os: "linux")
+test "canonical scope pins its root, follows only in-folder aliases and refuses FIFOs" {
+    provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let d = std.r#test.TempDir.with_prefix("isocast-web")?
+        defer d.close()?
+        let home = std.sys.Fs.resolve(d.path())?
+        let root = "$home/ov"
+        let path = "$root/page #1.html"
+        std.sys.Fs.make_dir_all("$root/sub")?
+        std.sys.write_text(path, "hello")?
+        std.sys.write_text("$root/sub/app.mjs", "ok")?
+        std.sys.write_text("$home/outside.js", "outside")?
+        std.sys.Fs.symlink("$root/sub/app.mjs", "$root/in.mjs")?
+        std.sys.Fs.symlink("$home/outside.js", "$root/out.js")?
+        std.sys.Fs.symlink(home, "$root/out-dir")?
+        let cmd = std.sys.command("mkfifo")
+        std.sys.arg(mut cmd, "$root/pipe")
+        let _ = std.sys.Process.run(cmd)?
+        assert std.sys.Fs.exists("$root/pipe")?
+        assert (try check_folder("/", "/page", home)).is_err()
+        assert (try check_folder(home, "$home/page", home)).is_err()
+        assert check_folder(root, path, home)?.is_none()
+        for folder in ["Downloads", "Desktop", "Documents"] {
+            assert check_folder("$home/$folder", "page", home)? == .Some(folder.clone())
+        }
+        std.sys.Fs.symlink(root, "$home/Downloads")?
+        assert check_folder(root, path, home)? == .Some("Downloads")
+        let spec = Page { file: true, location: std.bytes.of_str(path), css: "" }
+        let t = resolve(spec, false)?
+        defer Host.close(t.dir)
+        assert t.uri == "${LOCAL}page%20%231.html"
+        for s in ["sub/app.mjs", "in.mjs?version=1"] {
+            let ok = open_resource(t, "$LOCAL$s", "head")
+            assert ok.fd >= 0 && ok.head && ok.mime == "text/javascript; charset=utf-8"
+            Host.close(ok.fd)
+        }
+        for s in ["out.js", "out-dir/outside.js", "%2e%2e/outside.js", "sub", "pipe", "missing"] {
+            assert open_resource(t, "$LOCAL$s", "get").fd < 0
+        }
+        assert open_resource(t, t.uri, "post").fd < 0
+        let own = resolve(spec, true)?
+        defer Host.close(own.dir)
+        assert open_resource(own, "${LOCAL}sub/app.mjs", "get").fd < 0
+        let only = open_resource(own, own.uri, "get")
+        assert only.fd >= 0 && !only.head
+        Host.close(only.fd)
+        // A symlink swap after canonicalization is refused by the fd walk.
+        std.sys.Fs.remove("$root/sub/app.mjs")?
+        std.sys.Fs.symlink("$home/outside.js", "$root/sub/app.mjs")?
+        assert regular_at(t.dir, "sub/app.mjs") < 0
+        std.sys.Fs.rename(root, "$home/old")?
+        std.sys.Fs.create_dir(root)?
+        std.sys.write_text("$root/replacement", "not visible")?
+        assert open_resource(t, "${LOCAL}replacement", "get").fd < 0
+    }
+}

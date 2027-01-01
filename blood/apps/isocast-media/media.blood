@@ -1,0 +1,256 @@
+namespace isocast_media
+
+priv const PREROLL_NS: u64 = 5000000000
+priv const DURATION_WAIT_NS: u64 = 1000000000
+priv const SCAN_NS: u64 = 2000000000
+priv const ALIGNMENT_NS: u64 = 5000000
+
+priv const MODE_INFO: u32 = 0
+priv const MODE_VIDEO: u32 = 1
+priv const MODE_AUDIO: u32 = 2
+priv const MODE_SCAN: u32 = 3
+
+priv struct PkgHint {
+    debian: str
+    fedora: str
+    arch: str
+}
+
+priv fn caps_head(caps: str) -> str {
+    let raw = std.bytes.of_str(caps)
+    let end = raw.len()
+    for i in 0..raw.len() {
+        if raw[i] == 44u8 || raw[i] == 32u8 {
+            end = i
+            break
+        }
+    }
+    caps[0..end].clone()
+}
+
+priv fn package_for(caps: str) -> PkgHint {
+    let name = caps_head(caps)
+    match name {
+        "video/x-vp8" | "video/x-vp9" | "audio/x-flac" | "video/quicktime"
+        | "video/x-matroska" | "video/webm" | "audio/x-wav"
+        | "video/x-msvideo" | "application/x-id3" => PkgHint {
+            debian: "gstreamer1.0-plugins-good",
+            fedora: "gstreamer1-plugins-good",
+            arch: "gst-plugins-good",
+        }
+        "audio/x-opus" | "audio/x-vorbis" | "video/x-theora" | "application/ogg"
+        | "audio/x-raw" | "video/x-raw" => PkgHint {
+            debian: "gstreamer1.0-plugins-base",
+            fedora: "gstreamer1-plugins-base",
+            arch: "gst-plugins-base",
+        }
+        "video/x-av1" | "video/mpegts" => PkgHint {
+            debian: "gstreamer1.0-plugins-bad",
+            fedora: "gstreamer1-plugins-bad-free",
+            arch: "gst-plugins-bad",
+        }
+        _ => PkgHint {
+            debian: "gstreamer1.0-libav",
+            fedora: "gstreamer1-plugin-libav",
+            arch: "gst-libav",
+        }
+    }
+}
+
+priv fn element_package_debian(name: str) -> str {
+    let caps = match name {
+        "videoconvert" | "audioconvert" | "audioresample" | "decodebin" | "appsink" => "video/x-raw"
+        _ => ""
+    }
+    package_for(caps).debian
+}
+
+priv fn missing_explain_with(path: str, description: str, caps: str, decodable: bool) -> str {
+    let name = caps_head(caps)
+    if decodable {
+        let p = package_for("video/x-av1")
+        return "$path: GStreamer can't prepare this $name stream for its decoder (no parser); install ${p.debian} (Debian/Ubuntu), ${p.fedora} (Fedora) or ${p.arch} (Arch), or use an MP4, MOV, MKV or WebM file"
+    }
+    let p = package_for(name)
+    "$path: no GStreamer decoder for $description ($name); install ${p.debian} (Debian/Ubuntu), ${p.fedora} (Fedora) or ${p.arch} (Arch), then reopen the source"
+}
+
+priv fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0 }
+}
+
+priv fn abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn ns_to_frames(ns: u64) -> u64 {
+    let secs = ns / 1000000000
+    let rem = ns % 1000000000
+    let from_rem = (rem * SAMPLE_RATE + 500000000) / 1000000000
+    sat_add_u64(secs * SAMPLE_RATE, from_rem)
+}
+
+priv fn frames_duration_ns(frames: u64) -> u64 {
+    let secs = frames / SAMPLE_RATE
+    let rem = frames % SAMPLE_RATE
+    let from_rem = (rem * 1000000000 + 24000) / SAMPLE_RATE
+    sat_add_u64(secs * 1000000000, from_rem)
+}
+
+@derive(Copy, Eq)
+priv struct ByteSpan {
+    start: u64
+    end: u64
+}
+
+/// Keep whole 8-byte interleaved stereo f32 frames and trim any portion
+/// that straddled a segment boundary at 48 kHz.
+priv fn trim_pcm_span(raw_len: u64, trim_start_ns: u64, trim_end_ns: u64) -> ByteSpan {
+    let total = raw_len / 8
+    let s = ns_to_frames(trim_start_ns)
+    let start = if s > total { total } else { s }
+    let left = total - start
+    let e = ns_to_frames(trim_end_ns)
+    let drop_end = if e > left { left } else { e }
+    ByteSpan { start: start * 8, end: (total - drop_end) * 8 }
+}
+
+/// Align audio timestamp within 5 ms to the expected continuation time;
+/// preserve real jumps outside the alignment window.
+priv fn align_audio_ns(has_pts: bool, pts_ns: u64, started: bool, next_ns: u64) -> u64 {
+    if !has_pts { return next_ns }
+    if started && abs_diff_u64(pts_ns, next_ns) < ALIGNMENT_NS {
+        return next_ns
+    }
+    pts_ns
+}
+
+priv fn join_strs(items: [str], sep: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    for i in 0..items.len() {
+        if i > 0 { out.push_str(sep) }
+        out.push_str(items[i])
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn sort_dedup_strs(xs: [str]) -> Vec<str> {
+    // Selection sort + dedup (at most 11 codec package names).
+    let n = xs.len()
+    let used = Vec.with_capacity<bool>(n)
+    for _ in 0..n { used.push(false) }
+    let out = Vec.with_capacity<str>(n)
+    for _ in 0..n {
+        let best = n
+        for i in 0..n {
+            if used[i] { continue }
+            if best == n || std.bytes.cmp(xs[i], xs[best]) == .Less {
+                best = i
+            }
+        }
+        if best == n { break }
+        used[best] = true
+        if out.is_empty() || out[out.len() - 1] != xs[best] {
+            out.push(xs[best].clone())
+        }
+    }
+    out
+}
+
+priv fn decoders_check_json() -> Vec<u8> needs { Host } {
+    let codecs: [(str, str); 11] = [
+        ("H.264", "video/x-h264"),
+        ("HEVC", "video/x-h265"),
+        ("VP8", "video/x-vp8"),
+        ("VP9", "video/x-vp9"),
+        ("AV1", "video/x-av1"),
+        ("ProRes", "video/x-prores"),
+        ("AAC", "audio/mpeg, mpegversion=(int)4"),
+        ("MP3", "audio/mpeg, mpegversion=(int)1, layer=(int)3"),
+        ("Opus", "audio/x-opus"),
+        ("Vorbis", "audio/x-vorbis"),
+        ("FLAC", "audio/x-flac"),
+    ]
+    let found = Vec.with_capacity<str>(11)
+    let missing_labels = Vec.with_capacity<str>(11)
+    let missing_pkgs = Vec.with_capacity<str>(11)
+    let has_h264 = true
+    let has_aac = true
+    let buf = [0u8; 2048]
+    for entry in codecs {
+        let label = entry.0
+        let caps = entry.1
+        let n = Host.gst_decoders_for(std.bytes.of_str(caps), mut buf)
+        if n <= 0 {
+            let pkg = package_for(caps).debian
+            missing_labels.push(label.clone())
+            missing_pkgs.push(pkg)
+            if label == "H.264" { has_h264 = false }
+            if label == "AAC" { has_aac = false }
+        } else {
+            let names = std.text.from_utf8_lossy(buf[0..n.to_u64()])
+            found.push("$label: $names")
+        }
+    }
+    let maj: u32 = 0
+    let min: u32 = 0
+    let mic: u32 = 0
+    Host.gst_version(mut maj, mut min, mut mic)
+    let detail = std.bytes.Bytes.with_capacity(512)
+    detail.push_str("GStreamer ")
+    detail.push_u64(maj.to_u64())
+    detail.push_byte('.')
+    detail.push_u64(min.to_u64())
+    detail.push_byte('.')
+    detail.push_u64(mic.to_u64())
+    detail.push_str("; ")
+    detail.push_str(join_strs(found, "; "))
+    let fix: Option<str> = if missing_labels.is_empty() {
+        .None
+    } else {
+        detail.push_str("; missing: ")
+        detail.push_str(join_strs(missing_labels, ", "))
+        let uniq = sort_dedup_strs(missing_pkgs)
+        let joined = join_strs(uniq, " ")
+        .Some("install $joined for the missing decoders")
+    }
+    let detail_str = std.bytes.Bytes.into_str(move detail) ?? ""
+    encode_check_json("media decoders (GStreamer)", has_h264 && has_aac, detail_str, fix)
+}
+
+test "missing codec names codec and package" {
+    let t1 = missing_explain_with("/tmp/clip.mp4", "H.264 (High Profile) decoder", "video/x-h264, profile=(string)high", false)
+    assert t1.contains("H.264 (High Profile) decoder")
+    assert t1.contains("video/x-h264")
+    assert t1.contains("gstreamer1.0-libav")
+
+    let t2 = missing_explain_with("/tmp/clip.h264", "H.264 (High Profile) decoder", "video/x-h264, profile=(string)high", true)
+    assert t2.contains("no parser")
+    assert t2.contains("gstreamer1.0-plugins-bad")
+
+    assert package_for("video/x-vp9").debian == "gstreamer1.0-plugins-good"
+    assert package_for("audio/x-opus").debian == "gstreamer1.0-plugins-base"
+    assert package_for("video/x-av1").debian == "gstreamer1.0-plugins-bad"
+}
+
+test "pcm trim drops partial frames and segment edges" {
+    let raw_len: u64 = 480 * 8 + 4
+    assert trim_pcm_span(raw_len, 0, 0) == ByteSpan { start: 0, end: 480 * 8 }
+    assert trim_pcm_span(raw_len, 1000000, 2000000) == ByteSpan { start: 48 * 8, end: (480 - 96) * 8 }
+    let empty1 = trim_pcm_span(raw_len, 6000000, 6000000)
+    assert empty1.start == empty1.end
+    let empty2 = trim_pcm_span(4, 0, 0)
+    assert empty2.start == empty2.end
+}
+
+test "audio alignment and duration math" {
+    // Within 5 ms continues expected time; 30 ms jump is kept.
+    assert align_audio_ns(true, 102000000, true, 100000000) == 100000000
+    assert align_audio_ns(true, 96000000, true, 100000000) == 100000000
+    assert align_audio_ns(true, 130000000, true, 100000000) == 130000000
+    assert align_audio_ns(true, 102000000, false, 0) == 102000000
+    assert align_audio_ns(false, 0, true, 100000000) == 100000000
+    assert frames_duration_ns(48000) == 1000000000
+    assert frames_duration_ns(960) == 20000000
+    assert frames_duration_ns(1024) == 21333333
+}

@@ -1,0 +1,233 @@
+// One approved, fixed-stereo Linux effect per process. Only the kernel and
+// native plugin ABIs cross this boundary; no scheduler or helper threads.
+namespace isocast_vst2
+
+priv const MAX_IMAGE: u64 = 32 * 1024 * 1024
+priv const RATE: i32 = 48000
+priv const FRAMES: u64 = 480
+priv const SAMPLES: u64 = FRAMES * 2
+priv const PACKET: u64 = 8 + SAMPLES * 4
+
+priv extern service Native {
+    fn startup(parent: i32) -> i32 = "isov2_startup"
+    fn source(path: [u8], mut size: u64) -> i32 = "isov2_source"
+    fn close(fd: i32) = "isov2_close"
+    fn read(fd: i32, mut data: [u8], retry: bool) -> i32 = "isov2_read"
+    fn write(fd: i32, data: [u8]) -> bool = "isov2_write"
+    fn seal(data: [u8]) -> i32 = "isov2_seal"
+    fn load(image: i32, rate: i32, frames: i32) -> bool = "isov2_load"
+    fn attach() -> bool = "isov2_attach"
+    fn dispatch(op: i32, value: i32, opt: f32) = "isov2_dispatch"
+    fn flags() -> u32 = "isov2_flags"
+    fn bind() -> bool = "isov2_bind"
+    fn layout(mut inputs: i32, mut outputs: i32, mut delay: i32) = "isov2_layout"
+    fn process(mut input: [f32], mut output: [f32]) -> bool = "isov2_process"
+}
+
+// Match Path::ends_with by component, ignoring final separators and dots
+// for this check only. Always open the original, possibly non-UTF-8 bytes.
+priv fn effect_path(path: [u8]) -> bool {
+    if path.is_empty() || path[0] != '/' { return false }
+    let n = path.len()
+    while n > 1 && (path[n - 1] == '/' || (path[n - 1] == '.' && path[n - 2] == '/')) {
+        n -= 1
+    }
+    std.bytes.ends_with(path[0..n], "/effect.so")
+}
+
+priv fn snapshot(path: [u8]) -> Option<std.bytes.Bytes> needs { Native } {
+    let size = 0u64
+    let fd = Native.source(path, mut size)
+    if fd < 0 { return .None }
+    defer { Native.close(fd) }
+    if size > MAX_IMAGE { return .None }
+    let data = std.bytes.Bytes.with_capacity(size)
+    let chunk = [0u8; 32768]
+    // A regular file can grow after fstat. Stop at the first excess byte.
+    loop {
+        let left = MAX_IMAGE + 1 - data.len()
+        let cap = if left < chunk.len() { left } else { chunk.len() }
+        let n = Native.read(fd, mut chunk[0..cap], true)
+        if n < 0 || n.to_u64() >= left { return .None }
+        if n == 0 { return .Some(data) }
+        data.push_bytes(chunk[0..n.to_u64()])
+    }
+}
+
+priv fn approved(data: [u8], digest: str) -> bool {
+    std.enc.hex_str(std.crypto.sha256(data)) == digest
+}
+
+priv fn layout_ok() -> bool needs { Native } {
+    let inputs = 0i32
+    let outputs = 0i32
+    let delay = 0i32
+    Native.layout(mut inputs, mut outputs, mut delay)
+    inputs == 2 && outputs == 2 && delay == 0
+}
+
+priv fn stop() needs { Native } {
+    Native.dispatch(72, 0, 0.0) // stop processing
+    Native.dispatch(12, 0, 0.0) // suspend
+    Native.dispatch(1, 0, 0.0)  // close
+}
+
+priv fn replacing(flags: u32) -> bool {
+    flags & (16 | 256) == 16 // processReplacing, not a synth
+}
+
+priv fn start() -> bool needs { Native } {
+    if !Native.attach() { return false }
+    Native.dispatch(0, 0, 0.0)
+    Native.dispatch(10, 0, RATE.to_f32())
+    Native.dispatch(11, FRAMES.to_i32(), 0.0)
+    if !replacing(Native.flags()) || !Native.bind() { return false }
+    if layout_ok() {
+        Native.dispatch(12, 1, 0.0) // resume
+        Native.dispatch(71, 0, 0.0)
+        if layout_ok() { return true }
+    }
+    stop()
+    false
+}
+
+// Leave the sequence word untouched. The wire is interleaved little-endian
+// binary32; the plugin receives independent planar input and output buffers.
+priv fn unpack(packet: [u8], mut input: [f32]) {
+    for i in 0..FRAMES {
+        input[i] = std.f32.from_bits(std.bytes.load_u32_le(packet, 8 + i * 8))
+        input[i + FRAMES] = std.f32.from_bits(std.bytes.load_u32_le(packet, 12 + i * 8))
+    }
+}
+
+priv fn pack(mut packet: [u8], output: [f32]) {
+    for i in 0..FRAMES {
+        std.bytes.store_u32_le_slice(mut packet, 8 + i * 8, output[i].to_bits())
+        std.bytes.store_u32_le_slice(mut packet, 12 + i * 8, output[i + FRAMES].to_bits())
+    }
+}
+
+priv fn process(mut packet: [u8]) -> bool needs { Native } {
+    let input = [0.0f32; 960]
+    let output = [0.0f32; 960]
+    unpack(packet, mut input)
+    if !Native.process(mut input, mut output) || !layout_ok() { return false }
+    pack(mut packet, output)
+    true
+}
+
+// There is no expected successor before the first block or after u64::MAX.
+priv fn gap(previous: u64, number: u64) -> bool {
+    previous != std.u64.MAX && number != previous + 1
+}
+
+priv fn serve(channel: i32, image: i32) -> bool needs { Native } {
+    if !Native.load(image, RATE, FRAMES.to_i32()) || !start() { return false }
+    let ok = Native.write(channel, "ISOCAST-VST2/1")
+    let packet = [0u8; 3849]
+    let previous = std.u64.MAX
+    while ok {
+        // The extra byte distinguishes a truncated oversized datagram.
+        let n = Native.read(channel, mut packet, false)
+        if n != PACKET.to_i32() { ok = n >= 0; break }
+        let number = std.bytes.load_u64_le(packet, 0)
+        if gap(previous, number) {
+            stop()
+            if !start() { return false }
+        }
+        previous = number
+        ok = process(mut packet) && Native.write(channel, packet[0..PACKET])
+    }
+    stop()
+    ok
+}
+
+priv fn image(path: [u8], digest: str) -> Result<i32, str> needs { Native } {
+    let .Some(data) = snapshot(path) else {
+        return .Err("Error: expected a readable regular file of at most 32 MiB\n")
+    }
+    if !approved(data, digest) { return .Err("Error: file does not match permissions.vst2_sha256\n") }
+    let fd = Native.seal(data)
+    if fd < 0 { return .Err("Error: could not seal effect.so\n") }
+    .Ok(fd)
+}
+
+priv fn diagnostic(message: str) -> u8 needs { Native } {
+    let _ = Native.write(2, message)
+    1
+}
+
+pub fn main() -> u8 needs { std.sys.Env } {
+    provide { Native } {
+        let parent = std.num.parse_i32(std.sys.Env.arg(0) ?? "") ?? return diagnostic("Error: expected daemon PID\n")
+        let channel = Native.startup(parent)
+        if channel < 0 { return diagnostic("Error: daemon PID or sandbox startup check failed\n") }
+        defer { Native.close(channel) }
+        let digest = std.sys.Env.arg(1) ?? ""
+        let path = std.sys.Env.arg_bytes(2) ?? std.bytes.Bytes.new()
+        if !effect_path(path) || std.sys.Env.arg(3).is_some() {
+            return diagnostic("Error: expected PID, SHA-256 and an absolute path to effect.so\n")
+        }
+
+        // CLI and startup errors exit silently on the wire. Image, sandbox,
+        // effect and I/O errors report FAIL even after the greeting.
+        let error = match image(path, digest) {
+            .Err(reason) => reason
+            .Ok(fd) => {
+                let ok = serve(channel, fd)
+                Native.close(fd)
+                if ok { return 0 }
+                "Error: VST2 sandbox, effect or channel failed\n"
+            }
+        }
+        let _ = Native.write(channel, "FAIL")
+        diagnostic(error)
+    }
+}
+
+test "absolute effect component and original path bytes" {
+    for path in ["/effect.so", "//a//effect.so", "/b/effect.so/", "/b/effect.so/./"] {
+        assert effect_path(path)
+    }
+    assert effect_path(['/', 255u8, '/', 'e', 'f', 'f', 'e', 'c', 't', '.', 's', 'o'])
+    for path in ["", "effect.so", "a/effect.so", "/bad-effect.so", "/effect.so.old", "/effect.so/.."] {
+        assert !effect_path(path)
+    }
+}
+
+test "approval requires the exact lowercase SHA-256 of the loaded bytes" {
+    let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert approved("abc", hash)
+    assert !approved("abcd", hash) && !approved("abc", std.text.ascii_upper_str(hash))
+    assert !approved("abc", "sha256:$hash") && !approved("abc", hash[0..63])
+}
+
+test "replacing effects only, with unrelated flags allowed" {
+    assert replacing(16) && replacing(0x80000011)
+    assert !replacing(0) && !replacing(256) && !replacing(16 | 256)
+}
+
+test "only discontinuities with a defined successor reset the effect" {
+    assert !gap(std.u64.MAX, 7) && !gap(std.u64.MAX, 0)
+    assert !gap(7, 8) && !gap(std.u64.MAX - 1, std.u64.MAX)
+    assert gap(7, 7) && gap(8, 7) && gap(7, 9)
+}
+
+test "stereo planes preserve raw sample bits, block number and packet boundary" {
+    let bytes = [0u8; 3849]
+    let samples = [0.0f32; 960]
+    assert PACKET == 3848 && bytes.len() == PACKET + 1 && samples.len() == SAMPLES
+    std.bytes.store_u64_le_slice(mut bytes, 0, 0x123456789abcdef0)
+    std.bytes.store_u32_le_slice(mut bytes, 8, 0x80000000)
+    std.bytes.store_u32_le_slice(mut bytes, 12, 0x7fc12345)
+    std.bytes.store_u32_le_slice(mut bytes, PACKET - 4, 0x3f800000)
+    bytes[PACKET] = 55
+    unpack(bytes, mut samples)
+    assert samples[0].to_bits() == 0x80000000 && samples[FRAMES].to_bits() == 0x7fc12345
+    assert samples[SAMPLES - 1] == 1.0
+    samples[FRAMES - 1] = -2.0
+    pack(mut bytes, samples)
+    assert std.bytes.load_u64_le(bytes, 0) == 0x123456789abcdef0
+    assert std.bytes.load_u32_le(bytes, 12) == 0x7fc12345
+    assert std.bytes.load_u32_le(bytes, PACKET - 8) == 0xc0000000 && bytes[PACKET] == 55
+}

@@ -1,0 +1,312 @@
+namespace wasm
+
+priv fn byte(mut r: std.bytes.Reader) -> u8 fails { Error } {
+    r.u8() ?? fail .Truncated
+}
+
+/// Lengths, counts and indices use u32 LEBs. A padded encoding is legal;
+/// bits beyond the field width and a sixth byte are not.
+pub fn u32_leb(mut r: std.bytes.Reader) -> u64 fails { Error } {
+    let x = 0u64
+    for i in 0u64..5 {
+        let b = byte(mut r)?
+        if i == 4 && b >= 16 { fail .BadLeb }
+        x |= (b & 127).to_u64() << (7 * i)
+        if b < 128 { return x }
+    }
+    fail .BadLeb
+}
+
+priv fn signed(mut r: std.bytes.Reader, width: u64) -> u64 fails { Error } {
+    let x = 0u64
+    let shift = 0u64
+    while shift < width {
+        let b = byte(mut r)?.to_u64()
+        let left = width - shift
+        if left <= 7 {
+            let sign = 1u64 << (left - 1)
+            if b >= 128 || (b >= sign && b < 128 - sign) { fail .BadLeb }
+        }
+        x |= (b & 127) << shift
+        shift += 7
+        if b < 128 {
+            if b >= 64 && shift < 64 { x |= std.u64.MAX << shift }
+            return x
+        }
+    }
+    fail .BadLeb
+}
+
+priv fn count(mut r: std.bytes.Reader, limit: u64) -> u64 fails { Error } {
+    let n = u32_leb(mut r)?
+    if n > limit { fail .Limit }
+    n
+}
+
+priv fn index_of(mut r: std.bytes.Reader, n: u64) -> u64 fails { Error } {
+    let i = u32_leb(mut r)?
+    if i >= n { fail .BadIndex }
+    i
+}
+
+priv fn read_name(mut r: std.bytes.Reader) -> str fails { Error } {
+    let n = count(mut r, 512)?
+    let raw = r.take(n) ?? fail .Truncated
+    std.bytes.to_str(raw) ?? fail .BadUtf8
+}
+
+priv fn value_type(mut r: std.bytes.Reader) -> u8 fails { Error } {
+    let t = byte(mut r)?
+    if t < V128 || t > I32 { fail .BadType }
+    t
+}
+
+priv fn read_types(mut r: std.bytes.Reader) -> Types fails { Error } {
+    let n = count(mut r, 32)?
+    let types = Types {}
+    for _ in 0..n { append_kind(mut types, value_type(mut r)?) }
+    types
+}
+
+priv fn literal(mut r: std.bytes.Reader, t: u8) -> u64 fails { Error } {
+    match t {
+        0x7f => signed(mut r, 32)? & 0xffffffff,
+        0x7e => signed(mut r, 64)?,
+        0x7d => (r.u32_le() ?? fail .Truncated).to_u64(),
+        _ => r.u64_le() ?? fail .Truncated,
+    }
+}
+
+/// There are no implicit conversions in a numeric constant expression:
+/// every leaf and operator must have the required type. Restrict global.get
+/// to already defined immutable globals. Evaluate iteratively, including
+/// in active data and element offsets.
+@overflow(wrap)
+priv fn init_value(v: Instance, mut r: std.bytes.Reader, t: u8) -> Vector fails { Error } {
+    let stack: Vec<u64> = []
+    let hi = 0u64
+    for _ in 0..MAX_CODE {
+        let k = byte(mut r)?
+        if k == 0x0b {
+            if stack.len() != 1 { fail .BadInitializer }
+            return Vector { lo: stack[0], hi }
+        }
+        if k == 0x23 {
+            let g = v.globals[index_of(mut r, v.globals.len())?]
+            if g.writable || g.kind != t { fail .BadInitializer }
+            stack.push(g.bits)
+            hi = g.hi
+        } else if k == 0xfd && t == V128 {
+            if u32_leb(mut r)? != 12 { fail .BadInitializer }
+            stack.push(r.u64_le() ?? fail .Truncated)
+            hi = r.u64_le() ?? fail .Truncated
+        } else if t != V128 && k == 0xc0 - t {
+            stack.push(literal(mut r, t)?)
+        } else if (t == I32 && k >= 0x6a && k <= 0x6c) || (t == I64 && k >= 0x7c && k <= 0x7e) {
+            let b = stack.pop() ?? fail .BadInitializer
+            let a = stack.pop() ?? fail .BadInitializer
+            let x = match k { 0x6a | 0x7c => a + b, 0x6b | 0x7d => a - b, _ => a * b }
+            stack.push(canonical(x, t))
+        } else { fail .BadInitializer }
+        if stack.len() > SLOTS { fail .StackLimit }
+    }
+    fail .Limit
+}
+
+priv fn limits(mut r: std.bytes.Reader, max: u64, err: Error) -> (u64, u64) fails { Error } {
+    let flags = byte(mut r)?
+    if flags > 1 { fail err }
+    let lo = u32_leb(mut r)?
+    let hi = if flags == 1 { u32_leb(mut r)? } else { max }
+    if lo > hi || hi > max { fail err }
+    (lo, hi)
+}
+
+priv fn read_exports(mut v: Instance, mut r: std.bytes.Reader) fails { Error } {
+    for _ in 0..count(mut r, 512)? {
+        let name = read_name(mut r)?
+        for e in v.exports { if e.name == name { fail .DuplicateExport } }
+        let kind = byte(mut r)?
+        let index = u32_leb(mut r)?
+        let ok = match kind {
+            0 => index < v.funcs.len(),
+            1 => v.has_table && index == 0,
+            2 => v.has_mem && index == 0,
+            3 => index < v.globals.len(),
+            _ => false,
+        }
+        if !ok { fail .BadIndex }
+        v.exports.push(Export { name, kind, index })
+    }
+}
+
+priv fn read_elements(mut v: Instance, mut r: std.bytes.Reader) fails { Error } {
+    let total = 0u64
+    for _ in 0..count(mut r, 4096)? {
+        let flags = u32_leb(mut r)?
+        if flags > 3 { fail .BadInitializer }
+        let active = flags == 0 || flags == 2
+        if active && !v.has_table { fail .BadIndex }
+        if flags == 2 && u32_leb(mut r)? != 0 { fail .BadIndex }
+        let at = if active { init_value(v, mut r, I32)?.lo } else { 0u64 }
+        if flags != 0 && byte(mut r)? != 0 { fail .BadType }
+        let n = count(mut r, 4096)?
+        total += n
+        if total > 65536 { fail .Limit }
+        if active && at + n > v.table.len() { fail .TableBounds }
+        let segment: Vec<u64> = []
+        for j in 0..n {
+            let f = index_of(mut r, v.funcs.len())?
+            if active { v.table[at + j] = f } else if flags == 1 { segment.push(f) }
+        }
+        v.elements.push(move segment)
+    }
+}
+
+priv fn read_data(mut v: Instance, mut r: std.bytes.Reader) fails { Error } {
+    let total = 0u64
+    for _ in 0..count(mut r, 4096)? {
+        let flags = u32_leb(mut r)?
+        if flags > 2 { fail .BadInitializer }
+        if flags != 1 && !v.has_mem { fail .BadIndex }
+        if flags == 2 && u32_leb(mut r)? != 0 { fail .BadIndex }
+        let at = if flags == 1 { 0u64 } else { init_value(v, mut r, I32)?.lo }
+        let n = u32_leb(mut r)?
+        let bytes = r.take(n) ?? fail .Truncated
+        if flags == 1 {
+            total += n
+            if total > 8 * 1024 * 1024 { fail .Limit }
+            v.data.push(bytes.to_vec())
+        } else {
+            if at + n > v.mem.len() { fail .MemoryBounds }
+            v.mem.copy_from_slice(at, bytes, 0, n)
+            v.data.push([])
+        }
+    }
+}
+
+priv fn section<H: Host>(mut v: Instance, host: H, id: u8, mut r: std.bytes.Reader) fails { Error } {
+    match id {
+        0 => {
+            let _ = read_name(mut r)?
+            let _ = r.skip(r.remaining())
+        },
+        1 => {
+            for _ in 0..count(mut r, 4096)? {
+                if byte(mut r)? != 0x60 { fail .BadType }
+                let args = read_types(mut r)?
+                let results = read_types(mut r)?
+                v.types.push(Signature { args, results })
+            }
+        },
+        2 => {
+            v.imports = count(mut r, 128)?
+            for _ in 0..v.imports {
+                let module_name = read_name(mut r)?
+                let name = read_name(mut r)?
+                if byte(mut r)? != 0 { fail .ImportDenied }
+                let sig = v.types[index_of(mut r, v.types.len())?]
+                let entry = Host.bind(host, module_name, name, sig) ?? fail .ImportDenied
+                v.funcs.push(Function { sig, entry, extent: std.num.max(word_count(sig.args), word_count(sig.results)) })
+            }
+        },
+        3 => {
+            for _ in 0..count(mut r, 8192)? {
+                let sig = v.types[index_of(mut r, v.types.len())?]
+                v.funcs.push(Function { sig })
+            }
+        },
+        4 => {
+            let n = u32_leb(mut r)?
+            if n > 1 { fail .TableLimit }
+            if n == 1 {
+                if byte(mut r)? != 0x70 { fail .BadType }
+                let (lo, _) = limits(mut r, 4096, .TableLimit)?
+                v.has_table = true
+                v.table = Vec.filled(lo, NONE)
+            }
+        },
+        5 => {
+            let n = u32_leb(mut r)?
+            if n > 1 { fail .MemoryLimit }
+            if n == 1 {
+                // A wasm32 declaration may allow all 4 GiB. Reserve only
+                // the effective limit and still enforce smaller guest caps.
+                let (lo, hi) = limits(mut r, 65536, .MemoryLimit)?
+                if lo > MAX_BYTES / PAGE { fail .MemoryLimit }
+                v.has_mem = true
+                v.pages = std.num.min(hi, MAX_BYTES / PAGE)
+                v.mem.reserve_u8(v.pages * PAGE)
+                v.mem.resize_u8(lo * PAGE, 0)
+            }
+        },
+        6 => {
+            for _ in 0..count(mut r, 4096)? {
+                let kind = value_type(mut r)?
+                let flag = byte(mut r)?
+                if flag > 1 { fail .BadType }
+                let x = init_value(v, mut r, kind)?
+                v.globals.push(Global { kind, writable: flag == 1, bits: x.lo, hi: x.hi })
+            }
+        },
+        7 => read_exports(mut v, mut r)?,
+        8 => {
+            let id_start = index_of(mut r, v.funcs.len())?
+            let sig = v.funcs[id_start].sig
+            if sig.args.n != 0 || sig.results.n != 0 { fail .BadType }
+            v.start = id_start
+        },
+        9 => read_elements(mut v, mut r)?,
+        10 => bodies(mut v, mut r)?,
+        11 => read_data(mut v, mut r)?,
+        12 => { v.data_count = count(mut r, 4096)? },
+        _ => fail .BadSection,
+    }
+}
+
+/// Validate and link in isolation. The caller may check exports before
+/// starting the guest. No start function can run during validation.
+pub fn prepare<H: Host>(bytes: [u8], host: H) -> Instance fails { Error } {
+    if bytes.len() > MAX_BYTES { fail .Limit }
+    let r = std.bytes.Reader.new(bytes)
+    if (r.u64_le() ?? fail .Truncated) != 0x000000016d736100 { fail .BadHeader }
+    let v = Instance {}
+    let last = 0u8
+    let sections = 0u64
+    while !r.is_empty() {
+        sections += 1
+        if sections > 4096 { fail .Limit }
+        let id = byte(mut r)?
+        if id != 0 {
+            let order = match id { 12 => 10u8, 10 => 11, 11 => 12, _ => id }
+            if order <= last || order > 12 { fail .BadSection }
+            last = order
+        }
+        let n = u32_leb(mut r)?
+        let raw = r.take(n) ?? fail .Truncated
+        let s = std.bytes.Reader.new(raw)
+        section(mut v, host, id, mut s)?
+        if !s.is_empty() { fail .BadSection }
+    }
+    if v.funcs.len() > v.imports && v.code.is_empty() { fail .BadCount }
+    if v.data_count != NONE && v.data_count != v.data.len() { fail .BadCount }
+    v.slots = Vec.filled(SLOTS, 0u64)
+    v.frames = Vec.filled(FRAMES, Frame { pc: 0, base: 0 })
+    move v
+}
+
+/// Share a single budget with any further initialization required by the host.
+pub fn start<H: Host>(mut v: Instance, mut host: H, mut fuel: u64) fails { Error } {
+    if v.start != NONE {
+        let f = v.start
+        v.start = NONE
+        call(mut v, mut host, f, [], mut fuel)?
+    }
+}
+
+pub fn instantiate<H: Host>(bytes: [u8], mut host: H) -> Instance fails { Error } {
+    let v = prepare(bytes, host)?
+    let fuel = CALL_FUEL
+    start(mut v, mut host, mut fuel)?
+    move v
+}

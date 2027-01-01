@@ -1,0 +1,461 @@
+namespace isocast_media
+
+priv extern service Host {
+    fn harden_parent(parent_pid: i32, mut err: [u8]) -> i32 = "isom_harden_parent"
+    fn setup_records() -> i32 = "isom_setup_records"
+    fn read_in(mut buf: [u8]) -> i32 = "isom_read_in"
+    fn write_rec(head: [u8], body: [u8]) -> i32 = "isom_write_rec"
+    fn read_file_prefix(path: [u8], mut out: [u8]) -> i32 = "isom_read_file_prefix"
+    fn path_exists(path: [u8]) -> bool = "isom_path_exists"
+    fn now_ns() -> u64 = "isom_now_ns"
+    fn sleep_ms(ms: u32) = "isom_sleep_ms"
+    fn gst_init(mut err: [u8]) -> i32 = "isom_gst_init"
+    fn gst_version(mut maj: u32, mut min: u32, mut mic: u32) = "isom_gst_version"
+    fn gst_print_probe() = "isom_gst_print_probe"
+    fn gst_has_decoder(caps: [u8]) -> bool = "isom_gst_has_decoder"
+    fn gst_decoders_for(caps: [u8], mut out: [u8]) -> i32 = "isom_gst_decoders_for"
+    fn gst_open(path: [u8], mode: u32, deadline_ns: u64, mut out_info: [u64], mut out_text: [u8], mut out_text_len: u32) -> i32 = "isom_gst_open"
+    fn gst_query_duration(handle: u64) -> u64 = "isom_gst_query_duration"
+    fn gst_set_playing(handle: u64) -> bool = "isom_gst_set_playing"
+    fn gst_set_null(handle: u64) = "isom_gst_set_null"
+    fn gst_contains_factory(handle: u64, name: [u8]) -> bool = "isom_gst_contains_factory"
+    fn gst_close(handle: u64) = "isom_gst_close"
+    fn gst_pull_video(handle: u64, mut meta: [u64], mut err: [u8], mut err_len: u32) -> i32 = "isom_gst_pull_video"
+    fn gst_write_video_frame(handle: u64, head: [u8]) -> i32 = "isom_gst_write_video_frame"
+    fn gst_pull_audio(handle: u64, mut meta: [u64], mut err: [u8], mut err_len: u32) -> i32 = "isom_gst_pull_audio"
+    fn gst_write_audio_slice(handle: u64, head: [u8], offset: u64, len: u64) -> i32 = "isom_gst_write_audio_slice"
+    fn gst_release_sample(handle: u64) = "isom_gst_release_sample"
+}
+
+@derive(Copy, Eq)
+priv enum Op {
+    Check
+    Info
+    Video
+    Audio
+}
+
+@derive(Copy, Eq)
+priv struct StartArgs {
+    op: Op
+    parent_pid: i32
+}
+
+priv enum ParseArgsResult {
+    Ok(StartArgs)
+    Err(str)
+}
+
+priv fn parse_pid(s: str) -> Option<i32> {
+    if s.is_empty() { return .None }
+    let n = std.num.parse_u64(s) ?? return .None
+    if n > 2147483647u64 { return .None }
+    .Some(n.to_i32())
+}
+
+priv fn parse_args(args: [str]) -> ParseArgsResult {
+    if args.len() < 1 { return .Err("missing media protocol version") }
+    if args[0] != VERSION {
+        return .Err("expected $VERSION, got ${args[0]}")
+    }
+    if args.len() < 2 { return .Err("missing or invalid media operation") }
+    let op = match args[1] {
+        "check" => Op.Check
+        "info" => Op.Info
+        "video" => Op.Video
+        "audio" => Op.Audio
+        _ => return .Err("expected check, info, video or audio; got ${args[1]}")
+    }
+    if args.len() < 3 { return .Err("missing or invalid daemon PID") }
+    let .Some(parent_pid) = parse_pid(args[2]) else {
+        return .Err("invalid daemon PID")
+    }
+    if args.len() > 3 {
+        return .Err("unexpected arguments after daemon PID")
+    }
+    .Ok(StartArgs { op, parent_pid })
+}
+
+priv enum RunErr {
+    Msg(str)
+}
+
+priv fn send_simple(tag: [u8; 4], body: [u8]) needs { Host } fails { RunErr } {
+    let head = build_record_head(tag, body.len().to_u32())
+    if Host.write_rec(head, body) != 0 {
+        fail .Msg("failed to write media record")
+    }
+}
+
+priv fn send_fail(reason: str) needs { Host } {
+    let msg = truncate_utf8(reason, MAX_TEXT)
+    let body = if msg.is_empty() { std.bytes.of_str("unknown error") } else { move msg }
+    let head = build_record_head(b"FAIL", body.len().to_u32())
+    let _ = Host.write_rec(head, body)
+}
+
+priv fn read_in_header() -> Header needs { Host } fails { RunErr } {
+    let h = [0u8; 8]
+    let rc = Host.read_in(mut h)
+    if rc == 0 { fail .Msg("unexpected end of input") }
+    if rc < 0 { fail .Msg("failed to read media request") }
+    match parse_header_base(h) {
+        .Ok { header, .. } => header
+        _ => fail .Msg("invalid media record")
+    }
+}
+
+priv fn read_path_bytes() -> Vec<u8> needs { Host } fails { RunErr } {
+    let hdr = read_in_header()?
+    let .Path(n) = hdr else { fail .Msg("expected media path") }
+    let out = std.bytes.Bytes.zeroed(n.to_u64())
+    if n > 0u32 {
+        let rc = Host.read_in(mut out.slice_mut(0, n.to_u64()))
+        if rc == 0 { fail .Msg("unexpected end of input") }
+        if rc < 0 { fail .Msg("failed to read media path") }
+    }
+    out.into_vec()
+}
+
+@derive(Copy)
+priv struct OpenResult {
+    handle: u64
+    has_video: bool
+    video_w: u32
+    video_h: u32
+    has_audio: bool
+    has_sink: bool
+    duration_changed: bool
+}
+
+priv fn open_pipeline(path: [u8], shown: str, mode: u32, deadline_ns: u64) -> OpenResult needs { Host } fails { RunErr } {
+    if !Host.path_exists(path) {
+        fail .Msg("$shown does not exist")
+    }
+    let info = [0u64; 8]
+    let text = [0u8; 1024]
+    let text_len: u32 = 0
+    let rc = Host.gst_open(path, mode, deadline_ns, mut info, mut text, mut text_len)
+    if rc != 0 {
+        let kind = info[7]
+        let tlen = text_len.to_u64()
+        if kind == 1 {
+            // "description\0caps"
+            let nul = std.bytes.find_byte(text, 0, tlen, 0u8)
+            let desc = std.text.from_utf8_lossy(text[0..nul])
+            let caps = if nul + 1 < tlen {
+                std.text.from_utf8_lossy(text[nul + 1..tlen])
+            } else {
+                ""
+            }
+            let head = caps_head(caps)
+            let decodable = !head.is_empty() && Host.gst_has_decoder(std.bytes.of_str(head))
+            fail .Msg(missing_explain_with(shown, desc, caps, decodable))
+        }
+        if kind == 2 {
+            let elem = std.text.from_utf8_lossy(text[0..tlen])
+            let deb = element_package_debian(elem)
+            fail .Msg("GStreamer element $elem is missing; install $deb")
+        }
+        let reason = std.text.from_utf8_lossy(text[0..tlen])
+        fail .Msg("could not read $shown: $reason")
+    }
+    OpenResult {
+        handle: info[0],
+        has_video: info[1] != 0,
+        video_w: info[2].to_u32(),
+        video_h: info[3].to_u32(),
+        has_audio: info[4] != 0,
+        has_sink: info[5] != 0,
+        duration_changed: info[6] != 0,
+    }
+}
+
+priv fn matroska_has_duration(path: [u8]) -> bool needs { Host } {
+    let buf = std.bytes.Bytes.zeroed(262144)
+    let n = Host.read_file_prefix(path, mut buf.slice_mut(0, 262144))
+    if n <= 0 { return false }
+    ebml_info_has_duration(buf.view_range(0, n.to_u64())) == .Some(true)
+}
+
+priv fn resolve_matroska_duration(path: [u8], shown: str, opened: OpenResult) -> u64 needs { Host } fails { RunErr } {
+    let raw = Host.gst_query_duration(opened.handle)
+    let has_stored = raw > 0 && matroska_has_duration(path)
+    if has_stored && !opened.duration_changed {
+        return raw
+    }
+    let deadline = sat_add_u64(Host.now_ns(), SCAN_NS)
+    Host.gst_set_null(opened.handle)
+    let scan_res = try {
+        let sc = open_pipeline(path, shown, MODE_SCAN, deadline)?
+        let dur = Host.gst_query_duration(sc.handle)
+        Host.gst_close(sc.handle)
+        if dur == 0 { fail .Msg("duration unknown at end of file") }
+        dur
+    }
+    match scan_res {
+        .Ok(scanned) => {
+            if has_stored && raw > scanned { raw } else { scanned }
+        }
+        .Err(err) => {
+            if has_stored { return raw }
+            let .Msg(m) = err
+            fail .Msg("$shown: no reliable stored duration; remux it to store the length, e.g. `ffmpeg -i IN -c copy OUT.mkv`: $m")
+        }
+    }
+}
+
+priv fn handle_info(path: [u8], shown: str) needs { Host } fails { RunErr } {
+    let deadline = sat_add_u64(Host.now_ns(), PREROLL_NS)
+    let opened = open_pipeline(path, shown, MODE_INFO, deadline)?
+    defer Host.gst_close(opened.handle)
+    if !opened.has_video && !opened.has_audio {
+        fail .Msg("$shown has no video or audio GStreamer can play")
+    }
+    let duration_ns = if Host.gst_contains_factory(opened.handle, std.bytes.of_str("matroskademux")) {
+        resolve_matroska_duration(path, shown, opened)?
+    } else {
+        let dur = Host.gst_query_duration(opened.handle)
+        if dur == 0 && Host.gst_set_playing(opened.handle) {
+            let wait_end = sat_add_u64(Host.now_ns(), DURATION_WAIT_NS)
+            while dur == 0 && Host.now_ns() < wait_end {
+                Host.sleep_ms(20u32)
+                dur = Host.gst_query_duration(opened.handle)
+            }
+        }
+        if dur == 0 {
+            fail .Msg("$shown: duration unknown; media sources need a seekable file with a known length")
+        }
+        dur
+    }
+    if opened.has_video && (opened.video_w < 1u32 || opened.video_w.to_u64() > MAX_SIDE || opened.video_h < 1u32 || opened.video_h.to_u64() > MAX_SIDE) {
+        fail .Msg("media dimensions exceed frame limits")
+    }
+    let json = encode_info_json(opened.has_video, opened.video_w, opened.video_h, opened.has_audio, duration_ns)
+    send_simple(b"INFO", json)?
+}
+
+priv fn handle_video(path: [u8], shown: str, test_stdout: bool) needs { Host } fails { RunErr } {
+    let deadline = sat_add_u64(Host.now_ns(), PREROLL_NS)
+    let opened = open_pipeline(path, shown, MODE_VIDEO, deadline)?
+    defer Host.gst_close(opened.handle)
+    if !opened.has_sink {
+        fail .Msg("$shown has no video")
+    }
+    if !Host.gst_set_playing(opened.handle) {
+        fail .Msg("could not play $shown")
+    }
+    send_simple(b"REDY", Vec.new<u8>())?
+    let next_ns: u64 = 0
+    let probe = test_stdout
+    let meta = [0u64; 8]
+    let err_buf = [0u8; 512]
+    let err_len: u32 = 0
+    while true {
+        let hdr = read_in_header()?
+        if hdr != .Next { fail .Msg("expected NEXT") }
+        let rc = Host.gst_pull_video(opened.handle, mut meta, mut err_buf, mut err_len)
+        if rc < 0 {
+            let reason = std.text.from_utf8_lossy(err_buf[0..err_len.to_u64()])
+            fail .Msg("could not read $shown: $reason")
+        }
+        if rc == 0 {
+            send_simple(b"END!", Vec.new<u8>())?
+            return
+        }
+        let has_pts = meta[0] != 0
+        let at = if has_pts { meta[1] } else { next_ns }
+        let buf_dur = meta[2]
+        let trim_start = meta[3]
+        let trim_end = meta[4]
+        let w = meta[5].to_u32()
+        let hh = meta[6].to_u32()
+        if w < 1u32 || w.to_u64() > MAX_SIDE || hh < 1u32 || hh.to_u64() > MAX_SIDE {
+            Host.gst_release_sample(opened.handle)
+            fail .Msg("media dimensions exceed frame limits")
+        }
+        let pixel_bytes = (w.to_u64() * hh.to_u64() * 4u64).to_u32()
+        let head = build_video_head(at, w, hh, pixel_bytes)
+        if probe {
+            probe = false
+            Host.gst_print_probe()
+        }
+        if Host.gst_write_video_frame(opened.handle, head) != 0 {
+            fail .Msg("failed to write video record")
+        }
+        let trimmed = sat_add_u64(trim_start, trim_end)
+        let length = sat_sub_u64(buf_dur, trimmed)
+        next_ns = sat_add_u64(at, length)
+    }
+}
+
+priv fn handle_audio(path: [u8], shown: str) needs { Host } fails { RunErr } {
+    let deadline = sat_add_u64(Host.now_ns(), PREROLL_NS)
+    let opened = open_pipeline(path, shown, MODE_AUDIO, deadline)?
+    defer Host.gst_close(opened.handle)
+    if !opened.has_sink {
+        fail .Msg("$shown has no audio")
+    }
+    if !Host.gst_set_playing(opened.handle) {
+        fail .Msg("could not play $shown")
+    }
+    send_simple(b"REDY", Vec.new<u8>())?
+    let next_ns: u64 = 0
+    let started = false
+    let pend_off: u64 = 0
+    let pend_end: u64 = 0
+    let pend_at: u64 = 0
+    let meta = [0u64; 5]
+    let err_buf = [0u8; 512]
+    let err_len: u32 = 0
+    while true {
+        let hdr = read_in_header()?
+        if hdr != .Next { fail .Msg("expected NEXT") }
+        if pend_off < pend_end {
+            let rem = pend_end - pend_off
+            let take = if rem > MAX_AUDIO { MAX_AUDIO } else { rem }
+            let head = build_audio_head(pend_at, take.to_u32())
+            if Host.gst_write_audio_slice(opened.handle, head, pend_off, take) != 0 {
+                Host.gst_release_sample(opened.handle)
+                fail .Msg("failed to write audio record")
+            }
+            pend_off += take
+            let step_ns = frames_duration_ns(take / 8)
+            pend_at = sat_add_u64(pend_at, step_ns)
+            next_ns = pend_at
+            if pend_off >= pend_end {
+                Host.gst_release_sample(opened.handle)
+                pend_off = 0
+                pend_end = 0
+            }
+            continue
+        }
+        let sent = false
+        while !sent {
+            let rc = Host.gst_pull_audio(opened.handle, mut meta, mut err_buf, mut err_len)
+            if rc < 0 {
+                let reason = std.text.from_utf8_lossy(err_buf[0..err_len.to_u64()])
+                fail .Msg("could not read $shown: $reason")
+            }
+            if rc == 0 {
+                send_simple(b"END!", Vec.new<u8>())?
+                return
+            }
+            let has_pts = meta[0] != 0
+            let pts_ns = meta[1]
+            let trim_start = meta[2]
+            let trim_end = meta[3]
+            let raw_len = meta[4]
+            let span = trim_pcm_span(raw_len, trim_start, trim_end)
+            if span.start >= span.end {
+                Host.gst_release_sample(opened.handle)
+                continue
+            }
+            let at = align_audio_ns(has_pts, pts_ns, started, next_ns)
+            started = true
+            let total = span.end - span.start
+            let take = if total > MAX_AUDIO { MAX_AUDIO } else { total }
+            let head = build_audio_head(at, take.to_u32())
+            if Host.gst_write_audio_slice(opened.handle, head, span.start, take) != 0 {
+                Host.gst_release_sample(opened.handle)
+                fail .Msg("failed to write audio record")
+            }
+            let step_ns = frames_duration_ns(take / 8)
+            next_ns = sat_add_u64(at, step_ns)
+            if take < total {
+                pend_off = span.start + take
+                pend_end = span.end
+                pend_at = next_ns
+            } else {
+                Host.gst_release_sample(opened.handle)
+            }
+            sent = true
+        }
+    }
+}
+
+priv fn serve(op: Op, test_stdout: bool) needs { Host } fails { RunErr } {
+    let init_err = [0u8; 512]
+    let init_rc = Host.gst_init(mut init_err)
+    if init_rc != 0 {
+        let msg = if init_rc > 0 {
+            std.text.from_utf8_lossy(init_err[0..init_rc.to_u64()])
+        } else {
+            "unknown error"
+        }
+        fail .Msg("GStreamer could not start ($msg); install libgstreamer1.0-0 and gstreamer1.0-plugins-base (Debian/Ubuntu), gstreamer1 (Fedora) or gstreamer (Arch)")
+    }
+    send_simple(b"INIT", Vec.new<u8>())?
+    if op == .Check {
+        let json = decoders_check_json()
+        send_simple(b"CHCK", json)?
+        return
+    }
+    let path = read_path_bytes()?
+    let shown = std.text.from_utf8_lossy(path)
+    match op {
+        .Info => handle_info(path, shown)?
+        .Video => handle_video(path, shown, test_stdout)?
+        .Audio => handle_audio(path, shown)?
+        .Check => {}
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.os.Libc, std.sys.SystemEnv, Host } {
+        let args = std.os.args()
+        let startup_err: Option<str> = .None
+        let op: Op = .Check
+        match parse_args(args) {
+            .Err(msg) => { startup_err = .Some(msg) }
+            .Ok(parsed) => {
+                op = parsed.op
+                let err_buf = [0u8; 256]
+                let hrc = Host.harden_parent(parsed.parent_pid, mut err_buf)
+                if hrc != 0 {
+                    let msg = if hrc > 0 {
+                        std.text.from_utf8_lossy(err_buf[0..hrc.to_u64()])
+                    } else {
+                        "parent hardening failed"
+                    }
+                    startup_err = .Some(msg)
+                }
+            }
+        }
+        // Duplicate the private record fd and redirect stdout -> stderr only
+        // after startup's fd sweep, still reporting startup failures over it.
+        if Host.setup_records() != 0 {
+            return 1
+        }
+        if startup_err is .Some(msg) {
+            send_fail(msg)
+            return 1
+        }
+        let test_stdout = std.sys.Env.var("ISOCAST_TEST_MEDIA_STDOUT").is_some()
+        let res = try { serve(op, test_stdout)? }
+        if res is .Err(e) {
+            let .Msg(reason) = e
+            send_fail(reason)
+            return 1
+        }
+        0
+    }
+}
+
+test "startup argument parsing matches rust helper" {
+    assert parse_args([]) is .Err(_)
+    assert parse_args(["media-v2", "check", "10"]) is .Err(_)
+    assert parse_args(["media-v3", "bogus", "10"]) is .Err(_)
+    assert parse_args(["media-v3", "check"]) is .Err(_)
+    assert parse_args(["media-v3", "check", "abc"]) is .Err(_)
+    assert parse_args(["media-v3", "check", "-1"]) is .Err(_)
+    assert parse_args(["media-v3", "check", "10", "extra"]) is .Err(_)
+    match parse_args(["media-v3", "video", "42"]) {
+        .Ok(s) => { assert s.op == .Video && s.parent_pid == 42 }
+        .Err(_) => { assert false }
+    }
+    match parse_args(["media-v3", "audio", "99"]) {
+        .Ok(s) => { assert s.op == .Audio && s.parent_pid == 99 }
+        .Err(_) => { assert false }
+    }
+}

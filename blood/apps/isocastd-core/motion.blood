@@ -1,32 +1,131 @@
 namespace isocastd_core
 
-// Capture start poses, including an in-flight pose at the moment of a new
-// edit. Do all text measurement and flex solving once per layout revision.
+priv const MAX_LAYOUT_DEPTH: u64 = 128
+priv const MAX_LAYOUT_NODES: u64 = 4096
+priv const MAX_SPRING_TICKS: i64 = 10 * 141120000
+priv const MIN_STAGGER_DUR_TICKS: i64 = 17 * 141120
+priv const FAILED_RETRY_TICKS: i64 = 141120000
+priv const EXPENSIVE_SOLVE_UNITS: u64 = 100000
+priv const MIN_DATA_THROTTLE_MS: i64 = 50
+priv const MAX_DATA_THROTTLE_MS: i64 = 500
+
+@derive(Copy)
+priv struct PoseVel {
+    x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, h: f32 = 0.0, opacity: f32 = 0.0,
+}
+
+// Capture start poses, including an in-flight pose and velocity at the moment
+// of a new edit. Do all text measurement and layout solving once per revision.
 priv struct Tween {
     change: Option<ItemChange> = .None,
     id: str, item: isocast.proto.Item, from: layout.Pose, to: layout.Pose, current: layout.Pose,
-    delay: i64 = 0, duration: i64 = 0, ease: layout.Easing = .Linear,
+    vel: PoseVel = PoseVel {}, cur_vel: PoseVel = PoseVel {},
+    delay: i64 = 0, duration: i64 = 0, move_deadline: i64 = 0,
+    is_move: bool = false, ease: layout.Easing = .EaseInOut,
 }
+
+priv struct LastRect { path: str, rect: layout.Rect }
 
 priv struct Motion {
     scene: str = "", version: u64 = 0, revision: u64 = 0, started: i64 = 0, epoch: u64 = 0,
     active: bool = false, items: Vec<Tween> = [], text: Option<frame.SurfaceDesc> = .None,
+    last_rects: Vec<LastRect> = [],
+    failed_scene: str = "", failed_version: u64 = 0, failed_revision: u64 = 0, failed_at: i64 = 0,
+    warned_scene: str = "", warned_version: u64 = 0, last_warning: str = "",
+    last_solve_at: i64 = 0, next_data_solve_at: i64 = 0,
+}
+
+priv fn spring_param(v: std.json.Value, fallback: f32) -> f32 {
+    if v.is_null() { return fallback }
+    let n = v.as_f64() ?? return fallback
+    let f = n.to_f32()
+    if !f.is_finite() { return 0.0 }
+    f
 }
 
 priv fn easing(spec: std.json.Value) -> layout.Easing {
-    let spring = isocast.proto.get(spec, "spring")
-    if spring.is_object() {
-        return .Spring { stiffness: (isocast.proto.get(spring, "stiffness").as_f64() ?? 100.0).to_f32(),
-            damping: (isocast.proto.get(spring, "damping").as_f64() ?? 10.0).to_f32(),
-            mass: (isocast.proto.get(spring, "mass").as_f64() ?? 1.0).to_f32() }
+    if spec.is_object() {
+        let spring = isocast.proto.get(spec, "spring")
+        if spring.is_object() {
+            return .Spring {
+                stiffness: spring_param(isocast.proto.get(spring, "stiffness"), layout.DEFAULT_SPRING_STIFFNESS),
+                damping: spring_param(isocast.proto.get(spring, "damping"), layout.DEFAULT_SPRING_DAMPING),
+                mass: spring_param(isocast.proto.get(spring, "mass"), layout.DEFAULT_SPRING_MASS),
+            }
+        }
+        let bez = isocast.proto.get(spec, "cubic_bezier")
+        if bez.is_array() {
+            let pts = isocast.proto.items(bez)
+            if pts.len() == 4 {
+                let x1 = pts[0].as_f64() ?? std.f64.NAN
+                let y1 = pts[1].as_f64() ?? std.f64.NAN
+                let x2 = pts[2].as_f64() ?? std.f64.NAN
+                let y2 = pts[3].as_f64() ?? std.f64.NAN
+                if x1.is_finite() && y1.is_finite() && x2.is_finite() && y2.is_finite() &&
+                   x1 >= 0.0 && x1 <= 1.0 && x2 >= 0.0 && x2 <= 1.0 {
+                    let fx1 = x1.to_f32(); let fy1 = y1.to_f32()
+                    let fx2 = x2.to_f32(); let fy2 = y2.to_f32()
+                    if fx1.is_finite() && fy1.is_finite() && fx2.is_finite() && fy2.is_finite() {
+                        return .CubicBezier(fx1, fy1, fx2, fy2)
+                    }
+                }
+            }
+            return .EaseInOut
+        }
+        let steps_v = isocast.proto.get(spec, "steps")
+        if !steps_v.is_null() {
+            let n = steps_v.as_u64() ?? 0u64
+            let pos = match isocast.proto.text(spec, "position", "end") {
+                "start" => layout.StepPosition.Start,
+                "both" => layout.StepPosition.Both,
+                "none" => layout.StepPosition.None,
+                _ => layout.StepPosition.End,
+            }
+            let min_n = if pos is .None { 2u64 } else { 1u64 }
+            if n >= min_n {
+                return .Steps { count: std.num.min(n, 1000000u64).to_u32(), position: pos }
+            }
+            return .EaseInOut
+        }
+        return .EaseInOut
     }
     match spec.as_str() ?? "" {
-        "ease-in" => .EaseIn, "ease-out" => .EaseOut, "ease-in-out" => .EaseInOut, _ => .Linear,
+        "linear" => .Linear,
+        "ease_in" => .EaseIn,
+        "ease_out" => .EaseOut,
+        "ease_in_out" => .EaseInOut,
+        _ => .EaseInOut,
     }
 }
 
 priv fn animation_time(spec: std.json.Value) -> i64 {
     (std.num.min(60000u64, isocast.proto.number(spec, "duration_ms", 0))*141120).to_i64()
+}
+
+priv fn animation_includes(spec: std.json.Value, prop: str) -> bool {
+    let props = isocast.proto.get(spec, "properties")
+    if !props.is_array() { return true }
+    let list = isocast.proto.strings(props)
+    if list.is_empty() { return true }
+    list.contains(prop)
+}
+
+// Matches crates/isocast-engine/src/transition.rs:stagger_window.
+priv fn stagger_window(index: u64, count: u64, duration: i64, stagger: i64) -> (i64, i64) {
+    let dur = std.num.max(0i64, duration)
+    if stagger <= 0 || count <= 1 || dur == 0 { return (0, dur) }
+    let idx = std.num.min(index, count - 1).to_i64()
+    let last = (count - 1).to_i64()
+    let min_dur = std.num.clamp(dur, 1i64, MIN_STAGGER_DUR_TICKS)
+    let max_span = std.num.max(0i64, dur - min_dur)
+    let raw_span = last.saturating_mul(stagger)
+    if raw_span <= max_span {
+        (idx.saturating_mul(stagger), std.num.max(1i64, dur - raw_span))
+    } else {
+        // Compute (idx * max_span) / last in f64 to avoid i64 overflow on large counts.
+        let delay = ((idx.to_f64() * max_span.to_f64()) / last.to_f64()).floor().to_i64()
+        (std.num.clamp(delay, 0i64, max_span), min_dur)
+    }
 }
 
 @derive(Copy)
@@ -40,12 +139,7 @@ priv fn item_change(raw: std.json.Value, showing: bool, start: i64) -> Option<It
     if kind != "slide" && kind != "fade" { return .None }
     let ms = std.num.min(10000u64, isocast.proto.number(spec, "duration_ms", 300))
     if ms == 0 { return .None }
-    let curve = isocast.proto.get(spec, "easing")
-    let ease = match curve.as_str() ?? "" {
-        "ease_in" => layout.Easing.EaseIn, "ease_out" => layout.Easing.EaseOut,
-        "ease_in_out" | "" => if curve.is_object() { easing(curve) } else { layout.Easing.EaseInOut },
-        _ => easing(curve),
-    }
+    let ease = easing(isocast.proto.get(spec, "easing"))
     let change = ItemChange { start, duration: (ms*(mediatime.TICKS_PER_SEC/1000)).to_i64(), ease }
     if kind == "slide" {
         change.slide = match isocast.proto.text(spec, "direction", "left") {
@@ -55,17 +149,54 @@ priv fn item_change(raw: std.json.Value, showing: bool, start: i64) -> Option<It
     .Some(change)
 }
 
-// ItemTransition uses cubic named curves, sampled in reverse for hides.
+// ItemTransition uses cubic named curves (or bezier/steps/spring), sampled in reverse for hides.
 priv fn shown_fraction(change: ItemChange, showing: bool, due: i64) -> f32 {
     let elapsed = std.num.clamp((due-change.start).to_f64()/change.duration.to_f64(), 0.0, 1.0).to_f32()
     let t = if showing { elapsed } else { 1.0f32-elapsed }
-    let v = 1.0f32-t
-    match change.ease {
-        .EaseIn => t*t*t,
-        .EaseOut => 1.0-v*v*v,
-        .EaseInOut => if t < 0.5 { 4.0*t*t*t } else { 1.0-4.0*v*v*v },
-        _ => std.num.clamp(change.ease.sample(t), 0.0, 1.0),
+    std.num.clamp(change.ease.sample(t), 0.0, 1.0)
+}
+
+priv fn eval_scalar(from: f32, vel0: f32, to: f32, ease: layout.Easing, total_elapsed: i64,
+    local_elapsed: i64, duration: i64, move_deadline: i64, is_move: bool,
+    pos_tol: f32, vel_tol: f32) -> (f32, f32) {
+    let fallback = if to.is_finite() { to } else { 0.0f32 }
+    let safe_from = if from.is_finite() { from } else { fallback }
+    if duration <= 0 { return (fallback, 0.0) }
+    if is_move && total_elapsed >= move_deadline { return (fallback, 0.0) }
+    let (val, vel) = match ease {
+        .Spring { stiffness, damping, mass } => {
+            if is_move {
+                let local = std.num.max(0i64, local_elapsed)
+                let t_sec = (local.to_f64() / mediatime.TICKS_PER_SEC.to_f64()).to_f32()
+                layout.spring_eval(stiffness, damping, mass, t_sec, safe_from, vel0, to)
+            } else if local_elapsed < 0 {
+                (safe_from, 0.0f32)
+            } else if local_elapsed >= MAX_SPRING_TICKS {
+                (fallback, 0.0f32)
+            } else {
+                let t_sec = (local_elapsed.to_f64() / mediatime.TICKS_PER_SEC.to_f64()).to_f32()
+                let (x, v) = layout.spring_eval(stiffness, damping, mass, t_sec, safe_from, vel0, to)
+                if layout.spring_settled(stiffness, damping, mass, x, v, to, pos_tol, vel_tol) {
+                    (fallback, 0.0f32)
+                } else { (x, v) }
+            }
+        },
+        _ => {
+            if local_elapsed >= duration {
+                (fallback, 0.0f32)
+            } else if local_elapsed < 0 || (is_move && local_elapsed <= 0) {
+                (safe_from, 0.0f32)
+            } else {
+                let dur_sec = (duration.to_f64() / mediatime.TICKS_PER_SEC.to_f64()).to_f32()
+                let p = std.num.clamp(local_elapsed.to_f64() / duration.to_f64(), 0.0, 1.0).to_f32()
+                let u = ease.sample(p)
+                let delta = to - safe_from
+                let d = if dur_sec > 0.0 { delta * ease.derivative(p) / dur_sec } else { 0.0f32 }
+                (safe_from + delta * u, d)
+            }
+        },
     }
+    (if val.is_finite() { val } else { fallback }, if vel.is_finite() { vel } else { 0.0f32 })
 }
 
 priv fn track_item(mut m: Motion, before: Motion, moving: bool, d: Demand, raw: std.json.Value, item: isocast.proto.Item) {
@@ -75,13 +206,17 @@ priv fn track_item(mut m: Motion, before: Motion, moving: bool, d: Demand, raw: 
     let row = Tween { id: id.clone(), item: item.clone(), from: to, to, current: to }
     if !id.is_empty() && (before.items.find_index { x => x.id == id }) is .Some(i) {
         let old = before.items[i]
+        let anim_layout = true
+        let anim_opacity = true
+        let vis_edge = item.visible != old.item.visible
         if moving {
             row.duration = d.duration_ticks
-            row.delay = m.items.len().to_i64()*d.stagger
+            row.move_deadline = d.duration_ticks
+            row.is_move = true
             row.ease = d.ease
         } else if m.scene == before.scene {
             if before.epoch == m.epoch {
-                if item.visible != old.item.visible {
+                if vis_edge {
                     row.change = item_change(raw, item.visible, m.started)
                 } else if old.change is .Some(change) && m.started < change.start+change.duration {
                     // Re-projecting data or an unrelated edit must not restart a transition.
@@ -91,74 +226,689 @@ priv fn track_item(mut m: Motion, before: Motion, moving: bool, d: Demand, raw: 
             if row.change.is_some() {
                 m.active = true
             } else {
-                let key = if item.visible == old.item.visible { "animate_changes" } else if item.visible { "enter" } else { "exit" }
+                let key = if !vis_edge { "animate_changes" } else if item.visible { "enter" } else { "exit" }
                 let options = isocast.proto.get(raw, key)
                 row.duration = animation_time(options)
                 row.ease = easing(isocast.proto.get(options, "easing"))
+                if key == "animate_changes" {
+                    anim_layout = animation_includes(options, "layout")
+                    anim_opacity = animation_includes(options, "opacity")
+                }
             }
         }
-        if row.duration > 0 && old.current != to {
-            row.from = old.current
-            row.current = row.from
-            m.active = true
+        if row.duration > 0 {
+            let from_rect = if !anim_layout { to.rect }
+                else if !moving && vis_edge && item.visible && old.current.rect.w == 0.0 && old.current.rect.h == 0.0 { to.rect }
+                else { old.current.rect }
+            let from_op = if anim_opacity { old.current.opacity } else { to.opacity }
+            let to_rect = if !moving && vis_edge && !item.visible && to.rect.w == 0.0 && to.rect.h == 0.0 { old.current.rect }
+                else { to.rect }
+            let from_pose = layout.Pose { rect: from_rect, opacity: from_op }
+            let to_pose = layout.Pose { rect: to_rect, opacity: to.opacity }
+            if from_pose != to_pose {
+                row.from = from_pose
+                row.to = to_pose
+                row.current = from_pose
+                row.vel = old.cur_vel
+                m.active = true
+            }
         }
     }
     m.items.push(row)
 }
 
-priv fn flex_row(mut m: Motion, before: Motion, d: Demand, raw: std.json.Value, parent: isocast.proto.Item,
-    values: std.json.Value, mut doc: typeset.Document) needs { typeset.Typeset } {
-    let container = isocast.proto.get(raw, "layout")
-    let children = isocast.proto.items(isocast.proto.get(raw, "children"))
-    let tree = layout.Tree.new()
-    let nodes: Vec<u64> = []
-    let labels: Vec<typeset.Span> = []
-    for node in children {
-        let spec = isocast.proto.get(node, "layout")
-        let content = isocast.proto.get(node, "content")
-        let text = isocast.proto.text(content, "text", "")
-        let key = isocast.proto.text(content, "data", "")
-        if !key.is_empty() { text = isocast.proto.text(values, key, text) }
-        let size = isocast.proto.dimension(content, "size", 32)
-        let color = chat.parse_hex_color(isocast.proto.text(content, "color", "#ffffff")) ?? 0xffffff
-        let span = typeset.Span { text, size, color: (color<<8)|255 }
-        let w = isocast.proto.dimension(spec, "width", 0)
-        let h = isocast.proto.dimension(spec, "height", size)
-        if w == 0 && !span.text.is_empty() {
-            let measured = typeset.Typeset.measure(typeset.Document.single(doc.width, doc.height, typeset.Paragraph { spans: [span.clone()] })) ?? typeset.Layout {}
-            if !measured.boxes.is_empty() { w = measured.boxes[0].width; h = measured.boxes[0].height }
+priv fn apply_move_stagger(mut m: Motion, d: Demand) {
+    let count = m.items.len()
+    if count <= 1 || d.stagger <= 0 || d.duration_ticks <= 0 { return }
+    for i in 0..count {
+        if m.items[i].is_move {
+            let (delay, item_dur) = stagger_window(i, count, d.duration_ticks, d.stagger)
+            m.items[i].delay = delay
+            m.items[i].duration = item_dur
+            m.items[i].move_deadline = d.duration_ticks
         }
-        labels.push(span)
-        nodes.push(tree.add(layout.Node { style: layout.Style { w: .Px(w.to_f32()), h: .Px(h.to_f32()) } }))
     }
-    let flow = layout.Flex { direction: if isocast.proto.text(container, "direction", "row") == "column" { .Column } else { .Row },
-        align: if isocast.proto.text(container, "align_items", "") == "center" { .Center } else { .Start },
-        gap: isocast.proto.number(container, "gap", 0).to_f32() }
-    let root = tree.add(layout.Node { layout: .Flex(flow), children: nodes })
-    let frames = tree.solve(root, parent.w.to_f32(), parent.h.to_f32()) ?? return
-    for i in 0..children.len() {
-        let r = frames[i]
-        let item = parent.clone()
-        item.x += r.x.to_f64()
-        item.y += r.y.to_f64()
-        item.w = r.w.to_f64()
-        item.h = r.h.to_f64()
-        if item.w <= 0.0 || item.h <= 0.0 { continue }
-        item.source = isocast.proto.text(children[i], "source", "")
-        item.style = isocast.proto.get(children[i], "style")
-        item.background = isocast.proto.text(item.style, "background", "")
-        item.blend = isocast.proto.text(children[i], "blend", "normal")
-        item.crop = isocast.proto.get(children[i], "crop")
-        item.fit = isocast.proto.text(children[i], "fit", "stretch")
-        item.corner_radius = isocast.proto.get(item.style, "radius").as_f64() ?? isocast.proto.get(item.style, "corner_radius").as_f64() ?? 0.0
-        item.opacity *= isocast.proto.get(item.style, "opacity").as_f64() ?? 1.0
-        item.visible = item.visible && isocast.proto.flag(children[i], "visible", true)
-        if !labels[i].text.is_empty() && item.x >= 0.0 && item.y >= 0.0 {
-            doc.boxes.push(typeset.Paragraph { x: item.x.to_u32(), y: item.y.to_u32(), spans: [labels[i].clone()] })
+}
+
+// --- JSON -> layout.CssTree conversion matching crates/isocast-engine/src/layout.rs ---
+
+priv fn parse_json_length(v: std.json.Value, allow_auto: bool, allow_neg: bool, flush_micro: bool) -> Option<layout.Length> {
+    if v.is_null() { return .None }
+    if v.as_f64() is .Some(n) {
+        if !n.is_finite() || (!allow_neg && n < 0.0) { return .None }
+        let f = n.to_f32()
+        if !f.is_finite() { return .None }
+        if flush_micro && f.abs() < 0.000001 { f = 0.0 }
+        return .Some(.Px(f))
+    }
+    if v.as_str() is .Some(s) {
+        let l = layout.parse_length(s) ?? return .None
+        match l {
+            .Auto => if !allow_auto { return .None },
+            .Px(x) => {
+                if !x.is_finite() || (!allow_neg && x < 0.0) { return .None }
+                if flush_micro && x.abs() < 0.000001 { return .Some(.Px(0.0)) }
+            },
+            .Pct(x) => {
+                if !x.is_finite() || (!allow_neg && x < 0.0) { return .None }
+                if flush_micro && x.abs() < 0.000001 { return .Some(.Pct(0.0)) }
+            },
+            .Fr(_) => return .None,
         }
-        track_item(mut m, before, false, d, children[i], item)
+        return .Some(l)
     }
-    m.active = true
+    .None
+}
+
+priv fn parse_json_sides(v: std.json.Value, allow_auto: bool, allow_neg: bool) -> Option<layout.Sides> {
+    if v.is_null() { return .None }
+    if v.is_array() {
+        let xs = isocast.proto.items(v)
+        if xs.len() == 2 {
+            let vert = parse_json_length(xs[0], allow_auto, allow_neg, false) ?? return .None
+            let horiz = parse_json_length(xs[1], allow_auto, allow_neg, false) ?? return .None
+            return .Some(layout.Sides { top: vert, right: horiz, bottom: vert, left: horiz })
+        }
+        if xs.len() == 4 {
+            let t = parse_json_length(xs[0], allow_auto, allow_neg, false) ?? return .None
+            let r = parse_json_length(xs[1], allow_auto, allow_neg, false) ?? return .None
+            let b = parse_json_length(xs[2], allow_auto, allow_neg, false) ?? return .None
+            let l = parse_json_length(xs[3], allow_auto, allow_neg, false) ?? return .None
+            return .Some(layout.Sides { top: t, right: r, bottom: b, left: l })
+        }
+        return .None
+    }
+    let all = parse_json_length(v, allow_auto, allow_neg, false) ?? return .None
+    .Some(layout.Sides { top: all, right: all, bottom: all, left: all })
+}
+
+priv fn parse_json_gap(v: std.json.Value) -> (layout.Length, layout.Length) {
+    if v.is_array() {
+        let xs = isocast.proto.items(v)
+        if xs.len() == 2 {
+            let r = parse_json_length(xs[0], false, false, false) ?? layout.Length.Px(0.0)
+            let c = parse_json_length(xs[1], false, false, false) ?? layout.Length.Px(0.0)
+            return (r, c)
+        }
+        return (.Px(0.0), .Px(0.0))
+    }
+    let g = parse_json_length(v, false, false, false) ?? layout.Length.Px(0.0)
+    (g, g)
+}
+
+priv fn parse_justify_opt(v: std.json.Value) -> Option<layout.Justify> {
+    match v.as_str() ?? "" {
+        "start" => .Some(.Start), "end" => .Some(.End),
+        "flex_start" => .Some(.FlexStart), "flex_end" => .Some(.FlexEnd),
+        "center" => .Some(.Center), "stretch" => .Some(.Stretch),
+        "space_between" => .Some(.SpaceBetween), "space_around" => .Some(.SpaceAround),
+        "space_evenly" => .Some(.SpaceEvenly), _ => .None,
+    }
+}
+
+priv fn parse_align_opt(v: std.json.Value) -> Option<layout.Align> {
+    match v.as_str() ?? "" {
+        "start" => .Some(.Start), "end" => .Some(.End),
+        "flex_start" => .Some(.FlexStart), "flex_end" => .Some(.FlexEnd),
+        "center" => .Some(.Center), "baseline" => .Some(.Baseline),
+        "stretch" => .Some(.Stretch), _ => .None,
+    }
+}
+
+priv fn parse_json_grid_line(v: std.json.Value) -> layout.GridLine {
+    if v.is_null() { return layout.GridLine {} }
+    if v.as_str() is .Some(s) { return layout.parse_grid_line(s) ?? layout.GridLine {} }
+    if v.as_i64() is .Some(n) { return layout.grid_line_from_int(n) ?? layout.GridLine {} }
+    layout.GridLine {}
+}
+
+priv fn resolve_bound_len(v: std.json.Value, basis: f32) -> Option<f32> {
+    match parse_json_length(v, true, false, false) {
+        .Some(.Px(x)) => .Some(x.max(0.0)),
+        .Some(.Pct(p)) => .Some((basis * (p / 100.0)).max(0.0)),
+        _ => .None,
+    }
+}
+
+priv fn neg_extra_len(l: layout.Length, basis: f32) -> f32 {
+    match l {
+        .Px(x) => if x < 0.0 { -x } else { 0.0f32 },
+        .Pct(p) => if p < 0.0 { basis * (-p / 100.0) } else { 0.0f32 },
+        _ => 0.0f32,
+    }
+}
+
+// Conservative upper bound on an item's (w, h) for flooring auto-repeat grid tracks,
+// matching crates/isocast-engine/src/layout.rs:item_bounds.
+priv fn item_bounds(raw: std.json.Value, parent_w: f32, parent_h: f32) -> (f32, f32) {
+    let spec = isocast.proto.get(raw, "layout")
+    if !spec.is_object() {
+        let rv = isocast.proto.get(raw, "rect")
+        if rv.is_object() {
+            let rw = (isocast.proto.get(rv, "width").as_f64() ?? 0.0).to_f32()
+            let rh = (isocast.proto.get(rv, "height").as_f64() ?? 0.0).to_f32()
+            return (if rw.is_finite() && rw >= 0.0 { rw } else { 0.0 },
+                    if rh.is_finite() && rh >= 0.0 { rh } else { 0.0 })
+        }
+        return (parent_w, parent_h)
+    }
+    let ins = parse_json_sides(isocast.proto.get(spec, "inset"), true, true) ?? layout.Sides {}
+    if parse_json_length(isocast.proto.get(spec, "top"), true, true, false) is .Some(v) { ins.top = v }
+    if parse_json_length(isocast.proto.get(spec, "right"), true, true, false) is .Some(v) { ins.right = v }
+    if parse_json_length(isocast.proto.get(spec, "bottom"), true, true, false) is .Some(v) { ins.bottom = v }
+    if parse_json_length(isocast.proto.get(spec, "left"), true, true, false) is .Some(v) { ins.left = v }
+    let mg = parse_json_sides(isocast.proto.get(spec, "margin"), true, true) ?? layout.Sides {}
+    let max_p = parent_w.max(parent_h)
+    let span_w = parent_w + neg_extra_len(ins.left, parent_w) + neg_extra_len(ins.right, parent_w)
+        + neg_extra_len(mg.left, max_p) + neg_extra_len(mg.right, max_p)
+    let span_h = parent_h + neg_extra_len(ins.top, parent_h) + neg_extra_len(ins.bottom, parent_h)
+        + neg_extra_len(mg.top, max_p) + neg_extra_len(mg.bottom, max_p)
+    let own_w = resolve_bound_len(isocast.proto.get(spec, "width"), parent_w)
+    let own_h = resolve_bound_len(isocast.proto.get(spec, "height"), parent_h)
+    let w = own_w ?? span_w
+    let h = own_h ?? span_h
+    if isocast.proto.get(spec, "flex_grow").as_f64() is .Some(fg) {
+        if fg.is_finite() && fg > 0.0 { w = w.max(span_w); h = h.max(span_h) }
+    }
+    if resolve_bound_len(isocast.proto.get(spec, "flex_basis"), max_p) is .Some(b) {
+        w = w.max(b); h = h.max(b)
+    }
+    if resolve_bound_len(isocast.proto.get(spec, "min_width"), parent_w) is .Some(v) { w = w.max(v) }
+    if resolve_bound_len(isocast.proto.get(spec, "min_height"), parent_h) is .Some(v) { h = h.max(v) }
+    if own_w.is_none() {
+        if resolve_bound_len(isocast.proto.get(spec, "max_width"), parent_w) is .Some(v) { w = w.max(v) }
+    }
+    if own_h.is_none() {
+        if resolve_bound_len(isocast.proto.get(spec, "max_height"), parent_h) is .Some(v) { h = h.max(v) }
+    }
+    if isocast.proto.get(spec, "aspect_ratio").as_f64() is .Some(ar) {
+        let f = ar.to_f32()
+        if f.is_finite() && f > 0.0 {
+            let w0 = w; let h0 = h
+            w = w0.max(h0 * f)
+            h = h0.max(w0 / f)
+        }
+    }
+    (if w.is_finite() { w } else { parent_w }, if h.is_finite() { h } else { parent_h })
+}
+
+priv fn apply_container_style(spec: std.json.Value, mut style: layout.CssStyle, bound_w: f32, bound_h: f32) {
+    style.display = .Block
+    if !spec.is_object() { return }
+    style.display = match isocast.proto.text(spec, "display", "block") {
+        "flex" => .Flex,
+        "grid" => .Grid,
+        _ => .Block,
+    }
+    style.flex_direction = match isocast.proto.text(spec, "direction", "row") {
+        "column" => .Column,
+        "row_reverse" => .RowReverse,
+        "column_reverse" => .ColumnReverse,
+        _ => .Row,
+    }
+    let wrap_s = isocast.proto.text(spec, "wrap", "nowrap")
+    style.flex_wrap = wrap_s == "wrap"
+    style.flex_wrap_reverse = wrap_s == "wrap_reverse"
+    let (rg, cg) = parse_json_gap(isocast.proto.get(spec, "gap"))
+    style.gap_w = cg
+    style.gap_h = rg
+    if parse_json_sides(isocast.proto.get(spec, "padding"), false, false) is .Some(p) {
+        style.padding = layout.Margin { top: p.top, right: p.right, bottom: p.bottom, left: p.left }
+    }
+    style.justify_content = parse_justify_opt(isocast.proto.get(spec, "justify_content"))
+    style.align_content = parse_justify_opt(isocast.proto.get(spec, "align_content"))
+    style.align_items = parse_align_opt(isocast.proto.get(spec, "align_items"))
+    if isocast.proto.get(spec, "grid_template_columns").as_str() is .Some(s) {
+        let parsed = layout.parse_grid_tracks(s) ?? []
+        style.grid_template_columns = layout.clamp_grid_template(parsed, bound_w)
+    }
+    if isocast.proto.get(spec, "grid_template_rows").as_str() is .Some(s) {
+        let parsed = layout.parse_grid_tracks(s) ?? []
+        style.grid_template_rows = layout.clamp_grid_template(parsed, bound_h)
+    }
+    style.grid_auto_flow = match isocast.proto.text(spec, "grid_auto_flow", "row") {
+        "column" => .Column,
+        "row_dense" => .RowDense,
+        "column_dense" => .ColumnDense,
+        _ => .Row,
+    }
+    style.overflow_hidden = isocast.proto.text(spec, "overflow", "visible") == "hidden"
+}
+
+priv fn items_use_layout(rows: [std.json.Value], depth: u64, mut seen: u64) -> bool {
+    if depth >= MAX_LAYOUT_DEPTH || seen > MAX_LAYOUT_NODES { return false }
+    for row in rows {
+        seen += 1
+        if seen > MAX_LAYOUT_NODES { return false }
+        if isocast.proto.get(row, "layout").is_object() { return true }
+        let ch = isocast.proto.get(row, "children")
+        if ch.is_array() {
+            let sub = isocast.proto.items(ch)
+            if !sub.is_empty() { return true }
+            if items_use_layout(sub, depth + 1, mut seen) { return true }
+        }
+    }
+    false
+}
+
+priv fn scene_uses_layout(raw_scene: std.json.Value) -> bool {
+    if isocast.proto.get(raw_scene, "layout").is_object() { return true }
+    let seen = 0u64
+    items_use_layout(isocast.proto.items(isocast.proto.get(raw_scene, "items")), 0, mut seen)
+}
+
+priv fn is_audio_only_source(src: std.json.Value) -> bool {
+    let kind = isocast.proto.text(src, "kind", "")
+    if kind == "microphone" || kind == "audio_output" || kind == "tone" || kind == "application_audio" {
+        return true
+    }
+    if kind == "media" {
+        let files = isocast.proto.strings(isocast.proto.get(src, "files"))
+        if files.len() == 1 && files[0].ascii_lower_str().ends_with(".wav") { return true }
+    }
+    false
+}
+
+// Returns (is_replaced_picture, known_natural_size).
+// Matches crates/isocast-engine/src/layout.rs:settings_size and source.rs defaults.
+priv fn source_picture_size(sources: [std.json.Value], source_id: str, canvas: isocast.proto.Canvas) -> (bool, Option<(f32, f32)>) {
+    if source_id.is_empty() { return (false, .None) }
+    for src in sources {
+        if isocast.proto.text(src, "id", "") != source_id { continue }
+        if is_audio_only_source(src) { return (false, .None) }
+        let kind = isocast.proto.text(src, "kind", "")
+        let w = isocast.proto.dimension(src, "width", 0)
+        let h = isocast.proto.dimension(src, "height", 0)
+        let pair: Option<(f32, f32)> = if w > 0 && h > 0 { .Some((w.to_f32(), h.to_f32())) } else { .None }
+        let cw = canvas.width.to_f32()
+        let ch = canvas.height.to_f32()
+        return match kind {
+            "test_pattern" => (true, .Some((isocast.proto.dimension(src, "width", 1920).to_f32(),
+                isocast.proto.dimension(src, "height", 1080).to_f32()))),
+            "browser" => (true, .Some((isocast.proto.dimension(src, "width", 800).to_f32(),
+                isocast.proto.dimension(src, "height", 600).to_f32()))),
+            "chat" => (true, .Some((isocast.proto.dimension(src, "width", 480).to_f32(),
+                isocast.proto.dimension(src, "height", 720).to_f32()))),
+            "color" | "solid" => (true, .Some(pair ?? (cw, ch))),
+            "camera" | "image" | "slideshow" => (true, pair),
+            "text" => (false, pair),
+            _ => (true, .None),
+        }
+    }
+    (false, .None)
+}
+
+priv fn resolve_text_span(content: std.json.Value, values: std.json.Value) -> Option<typeset.Span> {
+    if !content.is_object() { return .None }
+    if isocast.proto.text(content, "kind", "") != "text" { return .None }
+    let label = isocast.proto.text(content, "text", "")
+    if isocast.proto.get(content, "data").as_str() is .Some(key) {
+        let value = isocast.proto.get(values, key)
+        if !value.is_null() {
+            label = value.as_str() ?? value.encode()
+        } else if label.is_empty() {
+            label = ""
+        }
+    }
+    let sz = isocast.proto.dimension(content, "size", isocast.proto.dimension(content, "text_size", 32))
+    let color = chat.parse_hex_color(isocast.proto.text(content, "color", "#ffffff")) ?? 0xffffff
+    .Some(typeset.Span { text: label, size: sz, color: (color << 8) | 255 })
+}
+
+priv fn item_corner_radius(raw: std.json.Value, style: std.json.Value) -> f64 {
+    let rv = isocast.proto.get(style, "radius")
+    let r = if rv.is_array() {
+        let xs = isocast.proto.items(rv)
+        if !xs.is_empty() { xs[0].as_f64() ?? 0.0 } else { 0.0 }
+    } else {
+        rv.as_f64() ?? isocast.proto.get(style, "corner_radius").as_f64() ?? isocast.proto.get(raw, "corner_radius").as_f64() ?? 0.0
+    }
+    if r.is_finite() && r >= 0.0 { r } else { 0.0 }
+}
+
+priv struct PlannedNode {
+    node_id: u64,
+    parent_idx: Option<u64>,
+    raw: std.json.Value,
+    path: str,
+    shown: bool,
+    has_box: bool,
+    has_layout: bool,
+    has_children: bool,
+    opacity: f64,
+    span: Option<typeset.Span>,
+}
+
+priv fn find_last_rect(rects: [LastRect], path: str) -> Option<layout.Rect> {
+    let i = rects.len()
+    while i > 0 {
+        i -= 1
+        if rects[i].path == path { return .Some(rects[i].rect) }
+    }
+    .None
+}
+
+priv fn store_last_rect(mut rects: Vec<LastRect>, path: str, r: layout.Rect) {
+    if rects.len() < MAX_LAYOUT_NODES { rects.push(LastRect { path: path.clone(), rect: r }) }
+}
+
+priv fn build_layout_items(mut tree: layout.CssTree, mut planned: Vec<PlannedNode>, mut overflow_reason: str,
+    rows: [std.json.Value], sources: [std.json.Value], canvas: isocast.proto.Canvas, values: std.json.Value,
+    doc: typeset.Document, parent_path: str, parent_plan: Option<u64>, parent_shown: bool,
+    parent_opacity: f64, bound_w: f32, bound_h: f32, depth: u64) -> Vec<u64> needs { typeset.Typeset } {
+    let child_ids: Vec<u64> = []
+    if depth >= MAX_LAYOUT_DEPTH {
+        if overflow_reason.is_empty() { overflow_reason = "depth limit (${MAX_LAYOUT_DEPTH})" }
+        return child_ids
+    }
+    for idx in 0..rows.len() {
+        if planned.len() >= MAX_LAYOUT_NODES {
+            if overflow_reason.is_empty() { overflow_reason = "node limit (${MAX_LAYOUT_NODES})" }
+            break
+        }
+        let raw = rows[idx]
+        // Exact item path matching crates/isocast-engine/src/scene.rs:push_item_path.
+        let key = isocast.proto.text(raw, "id", isocast.proto.text(raw, "source", ""))
+        let path = if !key.is_empty() { "${parent_path}/${key}" } else { "${parent_path}/#${idx}" }
+        let own_visible = isocast.proto.flag(raw, "visible", true)
+        let shown = parent_shown && own_visible
+        let raw_style = isocast.proto.get(raw, "style")
+        let own_op = isocast.proto.get(raw_style, "opacity").as_f64() ?? isocast.proto.get(raw, "opacity").as_f64() ?? 1.0
+        let op = if own_op.is_finite() { std.num.clamp(parent_opacity * own_op, 0.0, 1.0) } else { parent_opacity }
+
+        let spec = isocast.proto.get(raw, "layout")
+        let rect_v = isocast.proto.get(raw, "rect")
+        let has_layout = spec.is_object()
+        let has_rect = rect_v.is_object()
+        let has_box = has_layout || has_rect
+
+        let children_v = isocast.proto.get(raw, "children")
+        let sub_rows = if children_v.is_array() { isocast.proto.items(children_v) } else { [] }
+        let has_children = !sub_rows.is_empty()
+
+        let src_id = isocast.proto.text(raw, "source", "")
+        let scene_id = isocast.proto.text(raw, "scene", "")
+        let content_v = text_source(sources, raw)
+        let span = resolve_text_span(content_v, values)
+
+        let (bw, bh) = item_bounds(raw, bound_w, bound_h)
+        let style = layout.CssStyle {}
+        apply_container_style(spec, mut style, bw, bh)
+
+        if has_layout {
+            if isocast.proto.text(spec, "position", "relative") == "absolute" {
+                style.position = .Absolute
+            }
+            let ins = parse_json_sides(isocast.proto.get(spec, "inset"), true, true) ?? layout.Sides {}
+            if parse_json_length(isocast.proto.get(spec, "top"), true, true, false) is .Some(v) { ins.top = v }
+            if parse_json_length(isocast.proto.get(spec, "right"), true, true, false) is .Some(v) { ins.right = v }
+            if parse_json_length(isocast.proto.get(spec, "bottom"), true, true, false) is .Some(v) { ins.bottom = v }
+            if parse_json_length(isocast.proto.get(spec, "left"), true, true, false) is .Some(v) { ins.left = v }
+            style.inset = ins
+            style.size_w = parse_json_length(isocast.proto.get(spec, "width"), true, false, true) ?? .Auto
+            style.size_h = parse_json_length(isocast.proto.get(spec, "height"), true, false, true) ?? .Auto
+            style.min_w = parse_json_length(isocast.proto.get(spec, "min_width"), true, false, true) ?? .Auto
+            style.min_h = parse_json_length(isocast.proto.get(spec, "min_height"), true, false, true) ?? .Auto
+            style.max_w = parse_json_length(isocast.proto.get(spec, "max_width"), true, false, true) ?? .Auto
+            style.max_h = parse_json_length(isocast.proto.get(spec, "max_height"), true, false, true) ?? .Auto
+            if isocast.proto.get(spec, "aspect_ratio").as_f64() is .Some(ar) {
+                let f = ar.to_f32()
+                if f.is_finite() && f > 0.0 { style.aspect_ratio = .Some(f) }
+            }
+            if parse_json_sides(isocast.proto.get(spec, "margin"), true, true) is .Some(mg) {
+                style.margin = layout.Margin { top: mg.top, right: mg.right, bottom: mg.bottom, left: mg.left }
+            }
+            if isocast.proto.get(spec, "flex_grow").as_f64() is .Some(fg) {
+                let f = fg.to_f32()
+                if f.is_finite() && f >= 0.0 { style.flex_grow = f }
+            }
+            if isocast.proto.get(spec, "flex_shrink").as_f64() is .Some(fs) {
+                let f = fs.to_f32()
+                if f.is_finite() && f >= 0.0 { style.flex_shrink = f }
+            }
+            style.flex_basis = parse_json_length(isocast.proto.get(spec, "flex_basis"), true, false, true) ?? .Auto
+            style.align_self = parse_align_opt(isocast.proto.get(spec, "align_self"))
+            style.justify_self = parse_align_opt(isocast.proto.get(spec, "justify_self"))
+            style.grid_row = parse_json_grid_line(isocast.proto.get(spec, "grid_row"))
+            style.grid_column = parse_json_grid_line(isocast.proto.get(spec, "grid_column"))
+        } else if has_rect {
+            let rx = (isocast.proto.get(rect_v, "x").as_f64() ?? 0.0).to_f32()
+            let ry = (isocast.proto.get(rect_v, "y").as_f64() ?? 0.0).to_f32()
+            let rw = (isocast.proto.get(rect_v, "width").as_f64() ?? 0.0).to_f32()
+            let rh = (isocast.proto.get(rect_v, "height").as_f64() ?? 0.0).to_f32()
+            style.position = .Absolute
+            style.inset = layout.Sides {
+                left: .Px(if rx.is_finite() { rx } else { 0.0 }),
+                top: .Px(if ry.is_finite() { ry } else { 0.0 }),
+            }
+            style.size_w = .Px(if rw.is_finite() && rw >= 0.0 { rw } else { 0.0 })
+            style.size_h = .Px(if rh.is_finite() && rh >= 0.0 { rh } else { 0.0 })
+        }
+
+        // Leaf & replaced picture sizing (crates/isocast-engine/src/layout.rs:205-245,629-646).
+        let (is_pic, nat_opt): (bool, Option<(f32, f32)>) = if !src_id.is_empty() {
+            source_picture_size(sources, src_id, canvas)
+        } else if !scene_id.is_empty() {
+            (true, .Some((canvas.width.to_f32(), canvas.height.to_f32())))
+        } else if isocast.proto.text(isocast.proto.get(raw, "content"), "kind", "") == "image" {
+            (true, .None)
+        } else {
+            (false, .None)
+        }
+        let leaf = layout.CssLeaf.None
+        if is_pic {
+            style.item_is_replaced = true
+            if !has_layout || isocast.proto.get(spec, "min_width").is_null() { style.min_w = .Px(0.0) }
+            if !has_layout || isocast.proto.get(spec, "min_height").is_null() { style.min_h = .Px(0.0) }
+            if nat_opt is .Some((nw, nh)) && nw > 0.0 && nh > 0.0 {
+                leaf = .Picture { has_natural: true, w: nw, h: nh }
+                if has_children && style.aspect_ratio.is_none() {
+                    style.aspect_ratio = .Some(nw / nh)
+                    if style.size_w is .Auto && style.size_h is .Auto {
+                        style.size_w = .Px(nw)
+                        style.size_h = .Px(nh)
+                    }
+                }
+            } else {
+                leaf = .Picture { has_natural: false }
+            }
+        } else if span is .Some(sp) {
+            let tw = 0.0f32
+            let th = 0.0f32
+            if !sp.text.is_empty() {
+                let measured = typeset.Typeset.measure(typeset.Document.single(doc.width, doc.height,
+                    typeset.Paragraph { spans: [sp.clone()] })) ?? typeset.Layout {}
+                if !measured.boxes.is_empty() {
+                    tw = measured.boxes[0].width.to_f32()
+                    th = measured.boxes[0].height.to_f32()
+                }
+            }
+            if has_children && tw > 0.0 && th > 0.0 {
+                style.item_is_replaced = true
+                if !has_layout || isocast.proto.get(spec, "min_width").is_null() { style.min_w = .Px(0.0) }
+                if !has_layout || isocast.proto.get(spec, "min_height").is_null() { style.min_h = .Px(0.0) }
+                if style.aspect_ratio.is_none() {
+                    style.aspect_ratio = .Some(tw / th)
+                    if style.size_w is .Auto && style.size_h is .Auto {
+                        style.size_w = .Px(tw)
+                        style.size_h = .Px(th)
+                    }
+                }
+            } else {
+                leaf = .Text { w: tw, h: th }
+            }
+        }
+
+        if !own_visible || !has_box { style.display = .None }
+
+        let node_id = tree.add(layout.CssNode { style, leaf })
+        let plan_idx = planned.len()
+        planned.push(PlannedNode {
+            node_id, parent_idx: parent_plan, raw: raw.clone(), path: path.clone(),
+            shown, has_box, has_layout, has_children, opacity: op, span
+        })
+        if has_children {
+            let sub_ids = build_layout_items(mut tree, mut planned, mut overflow_reason, sub_rows, sources, canvas, values,
+                doc, path, .Some(plan_idx), shown, op, bw, bh, depth + 1)
+            tree.nodes[node_id].children = sub_ids
+        }
+        child_ids.push(node_id)
+    }
+    child_ids
+}
+
+priv fn layout_error_label(err: layout.Error) -> str {
+    match err {
+        .GridLimit => "grid limit",
+        .BudgetExceeded => "work budget",
+        .TooDeep => "depth limit",
+        .InvalidNode => "node limit",
+        .RepeatedNode => "repeated node",
+        .InvalidViewport => "invalid viewport",
+    }
+}
+
+priv fn report_layout_rejection(mut m: Motion, scene: str, version: u64, limit: str) {
+    if m.warned_scene == scene && m.warned_version == version { return }
+    m.warned_scene = scene.clone()
+    m.warned_version = version
+    m.last_warning = "isocastd: layout rejected for scene \"${scene}\" (version ${version}): ${limit}"
+}
+
+priv fn record_layout_failure(mut m: Motion, scene: str, version: u64, due: i64, limit: str) {
+    m.active = false
+    m.failed_scene = scene.clone()
+    m.failed_version = version
+    m.failed_revision = m.revision
+    m.failed_at = due
+    m.next_data_solve_at = 0
+    report_layout_rejection(mut m, scene, version, limit)
+}
+
+priv fn project_layout_scene(mut m: Motion, before: Motion, moving: bool, d: Demand, due: i64, raw_scene: std.json.Value,
+    canvas: isocast.proto.Canvas, sources: [std.json.Value], values: std.json.Value, mut doc: typeset.Document)
+    -> Vec<isocast.proto.Item> needs { typeset.Typeset } {
+    let cw = canvas.width.to_f32()
+    let ch = canvas.height.to_f32()
+    let tree = layout.CssTree.new()
+    let root_style = layout.CssStyle {}
+    apply_container_style(isocast.proto.get(raw_scene, "layout"), mut root_style, cw, ch)
+    root_style.size_w = .Px(cw)
+    root_style.size_h = .Px(ch)
+    let root = tree.add(layout.CssNode { style: root_style })
+    let planned: Vec<PlannedNode> = []
+    let overflow_reason = ""
+    let rows = isocast.proto.items(isocast.proto.get(raw_scene, "items"))
+    let scene_id = isocast.proto.text(raw_scene, "id", "")
+    let top_ids = build_layout_items(mut tree, mut planned, mut overflow_reason, rows, sources, canvas, values,
+        doc, scene_id, .None, true, 1.0, cw, ch, 0)
+    tree.nodes[root].children = top_ids
+    if !overflow_reason.is_empty() {
+        record_layout_failure(mut m, scene_id, d.version, due, overflow_reason)
+        return []
+    }
+    let (boxes, solve_cost) = match try tree.solve_with_cost(root, cw, ch) {
+        .Ok(pair) => pair,
+        .Err(err) => {
+            record_layout_failure(mut m, scene_id, d.version, due, layout_error_label(err))
+            return []
+        },
+    }
+    m.failed_scene = ""
+    m.failed_version = 0
+    m.last_solve_at = due
+    if solve_cost >= EXPENSIVE_SOLVE_UNITS {
+        let cd_ms = std.num.clamp((solve_cost / 4000).to_i64(), MIN_DATA_THROTTLE_MS, MAX_DATA_THROTTLE_MS)
+        m.next_data_solve_at = due.saturating_add(cd_ms * (mediatime.TICKS_PER_SEC / 1000).to_i64())
+    } else {
+        m.next_data_solve_at = 0
+    }
+
+    // Planned nodes are in pre-order (parents strictly before children).
+    // Accumulate rounded parent origins to match Rust's Layouter + compile/visit.
+    let abs_x = Vec.filled(planned.len(), 0.0f32)
+    let abs_y = Vec.filled(planned.len(), 0.0f32)
+    let settled: Vec<isocast.proto.Item> = []
+    for i in 0..planned.len() {
+        let p = planned[i]
+        let (px, py) = match p.parent_idx { .Some(pi) => (abs_x[pi], abs_y[pi]), .None => (0.0f32, 0.0f32) }
+        if !p.has_box {
+            abs_x[i] = px
+            abs_y[i] = py
+            continue
+        }
+        let rel = if p.has_layout {
+            if p.shown {
+                let rr = boxes[p.node_id]
+                store_last_rect(mut m.last_rects, p.path, rr)
+                rr
+            } else {
+                let prev = find_last_rect(before.last_rects, p.path) ?? layout.Rect {}
+                if prev.w > 0.0 || prev.h > 0.0 { store_last_rect(mut m.last_rects, p.path, prev) }
+                prev
+            }
+        } else {
+            let rv = isocast.proto.get(p.raw, "rect")
+            let rx = (isocast.proto.get(rv, "x").as_f64() ?? 0.0).to_f32()
+            let ry = (isocast.proto.get(rv, "y").as_f64() ?? 0.0).to_f32()
+            let rw = (isocast.proto.get(rv, "width").as_f64() ?? 0.0).to_f32()
+            let rh = (isocast.proto.get(rv, "height").as_f64() ?? 0.0).to_f32()
+            layout.Rect {
+                x: if rx.is_finite() { rx } else { 0.0 },
+                y: if ry.is_finite() { ry } else { 0.0 },
+                w: if rw.is_finite() && rw >= 0.0 { rw } else { 0.0 },
+                h: if rh.is_finite() && rh >= 0.0 { rh } else { 0.0 },
+            }
+        }
+        let cx = px + rel.x
+        let cy = py + rel.y
+        abs_x[i] = cx
+        abs_y[i] = cy
+
+        let style = isocast.proto.get(p.raw, "style")
+        let source = isocast.proto.text(p.raw, "source", "")
+        let nested_scene = isocast.proto.text(p.raw, "scene", "")
+        let background = isocast.proto.text(style, "background", "")
+        let has_border = isocast.proto.get(style, "border").is_object()
+
+        if p.shown && p.opacity > 0.0 && p.span is .Some(sp) && !sp.text.is_empty() && cx.is_finite() && cy.is_finite() && rel.w.is_finite() && rel.h.is_finite() && cx >= 0.0 && cy >= 0.0 {
+            let tx = cx.to_u32()
+            let ty = cy.to_u32()
+            if tx < doc.width && ty < doc.height {
+                let tw = if rel.w > 0.0 { std.num.min(doc.width - tx, rel.w.to_u32()) } else { 0u32 }
+                let th = if rel.h > 0.0 { std.num.min(doc.height - ty, rel.h.to_u32()) } else { 0u32 }
+                doc.boxes.push(typeset.Paragraph { x: tx, y: ty, width: tw, height: th, spans: [sp.clone()] })
+            }
+        }
+
+        // Pure layout-only wrapper containers without visual styling don't emit a dummy draw item.
+        if p.has_children && source.is_empty() && nested_scene.is_empty() && background.is_empty() && !has_border && p.span is .None {
+            continue
+        }
+
+        let item = isocast.proto.Item {
+            style: style.clone(),
+            blend: isocast.proto.text(p.raw, "blend", "normal"),
+            animations: isocast.proto.get(p.raw, "animations"),
+            source,
+            scene: nested_scene,
+            x: cx.to_f64(),
+            y: cy.to_f64(),
+            w: rel.w.to_f64(),
+            h: rel.h.to_f64(),
+            background,
+            crop: isocast.proto.get(p.raw, "crop"),
+            fit: isocast.proto.text(p.raw, "fit", "stretch"),
+            corner_radius: item_corner_radius(p.raw, style),
+            opacity: p.opacity,
+            visible: p.shown,
+            z: m.items.len().to_f64(),
+        }
+        settled.push(item.clone())
+        track_item(mut m, before, moving, d, p.raw, item)
+    }
+    if moving { apply_move_stagger(mut m, d) }
+    settled
 }
 
 priv fn free_text(mut m: Motion) needs { Surfaces } {
@@ -184,37 +934,61 @@ priv fn scene_motion(mut m: Motion, mut setup: isocast.proto.Setup, d: Demand, d
         m = Motion {}
         return
     }
-    let switched = m.epoch != d.epoch || m.scene != setup.scenes[d.scene].id
-    if switched || m.version != d.version || m.revision != d.data_version {
+    let target_scene = setup.scenes[d.scene].id.clone()
+    let switched = m.epoch != d.epoch || m.scene != target_scene
+    let data_only = !switched && m.version == d.version && m.revision != d.data_version
+    let failed_same = m.failed_scene == target_scene && m.failed_version == d.version
+    let failed_fresh = failed_same && due >= m.failed_at && due - m.failed_at < FAILED_RETRY_TICKS
+    // The solver is deterministic: retry only once the data has changed.
+    let retry_failed = failed_same && !failed_fresh && m.failed_revision != d.data_version
+    let throttle_data = data_only && !failed_same && m.next_data_solve_at > 0 && due >= m.last_solve_at && due < m.next_data_solve_at
+    if (switched || m.version != d.version || m.revision != d.data_version || retry_failed) && !throttle_data {
+        if failed_fresh {
+            if switched { settle(m, d, mut setup) }
+            free_text(mut m)
+            m.scene = target_scene
+            m.version = d.version
+            m.revision = d.data_version
+            m.epoch = d.epoch
+            m.active = false
+            m.items.clear()
+            setup.scenes[d.scene].items = []
+            return
+        }
         if switched { settle(m, d, mut setup) }
         free_text(mut m)
-        let before = std.mem.replace(mut m, Motion { scene: setup.scenes[d.scene].id.clone(), version: d.version,
-            revision: d.data_version, epoch: d.epoch, started: due })
+        let keep_fail = m.failed_version == d.version
+        let keep_warn = m.warned_version == d.version
+        let next_m = Motion {
+            scene: target_scene.clone(), version: d.version,
+            revision: d.data_version, epoch: d.epoch, started: due,
+            failed_scene: if keep_fail { m.failed_scene.clone() } else { "" },
+            failed_version: if keep_fail { m.failed_version } else { 0 },
+            failed_revision: if keep_fail { m.failed_revision } else { 0 },
+            failed_at: if keep_fail { m.failed_at } else { 0 },
+            warned_scene: if keep_warn { m.warned_scene.clone() } else { "" },
+            warned_version: if keep_warn { m.warned_version } else { 0 },
+            last_warning: if keep_warn { m.last_warning.clone() } else { "" },
+        }
+        let before = std.mem.replace(mut m, move next_m)
         // Cover may have gone on and off between two media ticks.
         if before.epoch != d.epoch { before = Motion {} }
         let moving = d.moving && before.scene != m.scene && before.epoch == d.epoch
         if moving { m.started = d.changed }
         let raw = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
         if d.scene >= raw.len() { return }
-        let scene = isocast.proto.scene(raw[d.scene], setup.canvas)
-        let rows = isocast.proto.items(isocast.proto.get(raw[d.scene], "items"))
+        let raw_scene = raw[d.scene]
         let doc = typeset.Document { width: setup.canvas.width, height: setup.canvas.height, boxes: [] }
         let values = std.json.Value.parse(std.text.from_utf8_slice(d.values[0..d.data_len]) ?? "{}") ?? .Null
         let sources = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
-        for i in 0..scene.items.len() {
-            let row = rows[i]
-            let style = isocast.proto.get(row, "layout")
-            let item = scene.items[i].clone()
-            if style.is_object() {
-                item.x = isocast.proto.get(style, "left").as_f64() ?? item.x
-                item.y = isocast.proto.get(style, "top").as_f64() ?? item.y
-                item.w = isocast.proto.get(style, "width").as_f64() ?? item.w
-                item.h = isocast.proto.get(style, "height").as_f64() ?? item.h
-                m.active = true
-            }
-            if isocast.proto.text(style, "display", "") == "flex" && isocast.proto.get(row, "children").is_array() {
-                flex_row(mut m, before, d, row, item, values, mut doc)
-            } else {
+        if scene_uses_layout(raw_scene) {
+            setup.scenes[d.scene].items = project_layout_scene(mut m, before, moving, d, due, raw_scene, setup.canvas, sources, values, mut doc)
+        } else {
+            let scene = isocast.proto.scene(raw_scene, setup.canvas)
+            let rows = isocast.proto.items(isocast.proto.get(raw_scene, "items"))
+            for i in 0..scene.items.len() {
+                let row = rows[i]
+                let item = scene.items[i].clone()
                 if item.visible && item.opacity > 0.0 {
                     let content = text_source(sources, row)
                     if isocast.proto.text(content, "kind", "") == "text" {
@@ -228,8 +1002,9 @@ priv fn scene_motion(mut m: Motion, mut setup: isocast.proto.Setup, d: Demand, d
                 }
                 track_item(mut m, before, moving, d, row, item)
             }
+            if moving { apply_move_stagger(mut m, d) }
+            setup.scenes[d.scene].items = scene.items.clone()
         }
-        setup.scenes[d.scene].items = scene.items.clone()
         if !doc.boxes.is_empty() && doc.width.to_u64()*doc.height.to_u64() <= 16777216 {
             let bitmap = typeset.Typeset.rasterize(doc) ?? return
             let color = frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() }
@@ -244,12 +1019,15 @@ priv fn scene_motion(mut m: Motion, mut setup: isocast.proto.Setup, d: Demand, d
     if !m.active { return }
     let items: Vec<isocast.proto.Item> = []
     for t in mut m.items {
-        let p = if t.duration == 0 { 1.0f32 } else { ((due-m.started-t.delay).to_f64()/t.duration.to_f64()).to_f32() }
-        let u = t.ease.sample(p)
-        let a = t.from.rect
-        let b = t.to.rect
-        let r = layout.Rect { x: a.x+u*(b.x-a.x), y: a.y+u*(b.y-a.y), w: a.w+u*(b.w-a.w), h: a.h+u*(b.h-a.h) }
-        let opacity = std.num.clamp(t.from.opacity+u*(t.to.opacity-t.from.opacity), 0.0, 1.0)
+        let total_elapsed = due - m.started
+        let local_elapsed = total_elapsed - t.delay
+        let (rx, vx) = eval_scalar(t.from.rect.x, t.vel.x, t.to.rect.x, t.ease, total_elapsed, local_elapsed, t.duration, t.move_deadline, t.is_move, 0.25, 1.0)
+        let (ry, vy) = eval_scalar(t.from.rect.y, t.vel.y, t.to.rect.y, t.ease, total_elapsed, local_elapsed, t.duration, t.move_deadline, t.is_move, 0.25, 1.0)
+        let (rw, vw) = eval_scalar(t.from.rect.w, t.vel.w, t.to.rect.w, t.ease, total_elapsed, local_elapsed, t.duration, t.move_deadline, t.is_move, 0.25, 1.0)
+        let (rh, vh) = eval_scalar(t.from.rect.h, t.vel.h, t.to.rect.h, t.ease, total_elapsed, local_elapsed, t.duration, t.move_deadline, t.is_move, 0.25, 1.0)
+        let (op_raw, vop) = eval_scalar(t.from.opacity, t.vel.opacity, t.to.opacity, t.ease, total_elapsed, local_elapsed, t.duration, t.move_deadline, t.is_move, 0.002, 0.01)
+        let r = layout.Rect { x: rx, y: ry, w: rw.max(0.0), h: rh.max(0.0) }
+        let opacity = std.num.clamp(op_raw, 0.0, 1.0)
         let item = t.item.clone()
         if t.change is .Some(change) {
             let shown = shown_fraction(change, t.item.visible, due)
@@ -262,6 +1040,7 @@ priv fn scene_motion(mut m: Motion, mut setup: isocast.proto.Setup, d: Demand, d
             if due >= change.start+change.duration { t.change = .None }
         }
         t.current = layout.Pose { rect: r, opacity }
+        t.cur_vel = PoseVel { x: vx, y: vy, w: vw, h: vh, opacity: vop }
         item.x = r.x.to_f64()
         item.y = r.y.to_f64()
         item.w = r.w.to_f64()
@@ -375,5 +1154,378 @@ test "Cover and scene switches settle a hidden item before another scene nests i
         d.epoch += 2
         scene_motion(mut m, mut setup, d, 1)
         assert compose(setup, d, 1, view, [], []).layers.is_empty()
+    }
+}
+
+test "easing parses protocol names, defaults to ease_in_out, bezier, steps and spring 170/26/1" {
+    assert easing(.Null) is .EaseInOut
+    assert easing(isocast.proto.parse_json(r#""linear""#)?) is .Linear
+    assert easing(isocast.proto.parse_json(r#""ease_in""#)?) is .EaseIn
+    assert easing(isocast.proto.parse_json(r#""ease_out""#)?) is .EaseOut
+    assert easing(isocast.proto.parse_json(r#""ease_in_out""#)?) is .EaseInOut
+    let cb = easing(isocast.proto.parse_json(r#"{"cubic_bezier":[0.25,0.1,0.25,1.0]}"#)?)
+    assert (cb.sample(0.5) - 0.8024034).abs() < 0.00001
+    assert easing(isocast.proto.parse_json(r#"{"cubic_bezier":[1.5,0.0,0.5,1.0]}"#)?) is .EaseInOut
+    let st_end = easing(isocast.proto.parse_json(r#"{"steps":4}"#)?)
+    assert st_end.sample(0.24) == 0.0 && st_end.sample(0.25) == 0.25
+    let st_start = easing(isocast.proto.parse_json(r#"{"steps":4,"position":"start"}"#)?)
+    assert st_start.sample(0.0) == 0.25 && st_start.sample(0.8) == 1.0
+    let st_both = easing(isocast.proto.parse_json(r#"{"steps":4,"position":"both"}"#)?)
+    assert st_both.sample(0.0) == 0.2
+    let st_none = easing(isocast.proto.parse_json(r#"{"steps":4,"position":"none"}"#)?)
+    assert (st_none.sample(0.5) - 2.0f32 / 3.0f32).abs() < 0.000001
+    assert easing(isocast.proto.parse_json(r#"{"steps":1,"position":"none"}"#)?) is .EaseInOut
+    let sp = easing(isocast.proto.parse_json(r#"{"spring":{}}"#)?)
+    if sp is .Spring { stiffness, damping, mass } {
+        assert stiffness == 170.0 && damping == 26.0 && mass == 1.0
+    } else { assert false }
+    let sp2 = easing(isocast.proto.parse_json(r#"{"spring":{"stiffness":140,"damping":18}}"#)?)
+    if sp2 is .Spring { stiffness, damping, mass } {
+        assert stiffness == 140.0 && damping == 18.0 && mass == 1.0
+    } else { assert false }
+}
+
+test "scene layout matches engine tests: flex pictures, grow, grid, insets, panel, audio-only and hidden" {
+    provide { typeset.Typeset.Disabled, Surfaces.Disabled } {
+        let doc = isocast.proto.parse_json(r##"{
+            "canvas":{"width":1920,"height":1080,"fps":60},
+            "sources":[
+                {"id":"p","kind":"test_pattern","width":320,"height":180},
+                {"id":"cam","kind":"camera","device":"x"},
+                {"id":"left","kind":"color","color":"#111111"},
+                {"id":"right","kind":"color","color":"#222222"},
+                {"id":"mic","kind":"microphone"},
+                {"id":"music","kind":"media","files":["music.wav"]}
+            ],
+            "scenes":[
+                {"id":"row","layout":{"display":"flex","padding":40,"gap":20,"align_items":"start"},
+                 "items":[{"id":"a","source":"p","layout":{}},{"id":"b","source":"p","layout":{}},{"id":"c","source":"p","layout":{}}]},
+                {"id":"centred","layout":{"display":"flex","justify_content":"center","align_items":"center"},
+                 "items":[{"source":"p","layout":{"width":640}}]},
+                {"id":"column","layout":{"display":"flex","direction":"column"},
+                 "items":[{"id":"one","layout":{"flex_grow":1,"flex_basis":0},"style":{"background":"#f00"}},
+                          {"id":"two","source":"p","layout":{"flex_grow":2,"flex_basis":0}}]},
+                {"id":"grid","layout":{"display":"grid","grid_template_columns":"1fr 2fr"},
+                 "items":[{"id":"g0","layout":{"height":"100%"},"style":{"background":"#f00"}},
+                          {"id":"g1","layout":{"height":"100%"},"style":{"background":"#0f0"}}]},
+                {"id":"inset","layout":{"display":"flex"},
+                 "items":[{"source":"cam","layout":{"position":"absolute","right":0,"bottom":0,"width":431,"height":242}},
+                          {"id":"box","rect":{"x":10,"y":20,"width":30,"height":40},"style":{"background":"#fff"}},
+                          {"id":"pct","layout":{"position":"absolute","inset":["10%","auto","auto","25%"],"width":"50%","aspect_ratio":2}}]},
+                {"id":"panel","layout":{"display":"flex","direction":"row","gap":24,"padding":48,"align_items":"center"},
+                 "items":[{"id":"facecam","source":"cam","fit":"cover","layout":{"flex_grow":1,"flex_basis":0,"aspect_ratio":1.7778}},
+                          {"id":"sidebar","layout":{"width":"30%","height":"100%","display":"flex","direction":"column","gap":12},"style":{"background":"#000000aa","radius":16}}]},
+                {"id":"unknown","layout":{"display":"flex","direction":"column"},
+                 "items":[{"id":"first","layout":{"height":100},"style":{"background":"#fff"}},
+                          {"source":"cam","layout":{"width":960}},
+                          {"id":"last","layout":{"height":100},"style":{"background":"#fff"}}]},
+                {"id":"huge","items":[{"id":"box","layout":{"display":"grid","width":100000,"height":100000,
+                    "grid_template_columns":"repeat(auto-fill, 1px)","grid_template_rows":"repeat(auto-fill, 1px)"},
+                    "children":[{"id":"cell","layout":{},"style":{"background":"#f00"}}]}]},
+                {"id":"normal","layout":{"display":"grid","grid_template_columns":"repeat(auto-fill, 100px)"},
+                 "items":[{"id":"cell","layout":{"height":50},"style":{"background":"#0f0"}}]}
+            ]
+        }"##)?
+        let setup = isocast.proto.from_setup(doc)?
+        let m = Motion {}
+        scene_motion(mut m, mut setup, Demand { version: 1, scene: 0 }, 0)
+        assert setup.scenes[0].items.len() == 3
+        assert setup.scenes[0].items[0].x == 40.0 && setup.scenes[0].items[0].y == 40.0 && setup.scenes[0].items[0].w == 320.0 && setup.scenes[0].items[0].h == 180.0
+        assert setup.scenes[0].items[1].x == 380.0 && setup.scenes[0].items[2].x == 720.0
+        scene_motion(mut m, mut setup, Demand { version: 1, scene: 1 }, 0)
+        assert setup.scenes[1].items[0].x == 640.0 && setup.scenes[1].items[0].y == 360.0 && setup.scenes[1].items[0].w == 640.0 && setup.scenes[1].items[0].h == 360.0
+        scene_motion(mut m, mut setup, Demand { version: 1, scene: 2 }, 0)
+        assert setup.scenes[2].items[0].w == 1920.0 && setup.scenes[2].items[0].h == 360.0
+        assert setup.scenes[2].items[1].y == 360.0 && setup.scenes[2].items[1].w == 1920.0 && setup.scenes[2].items[1].h == 720.0
+        scene_motion(mut m, mut setup, Demand { version: 1, scene: 3 }, 0)
+        assert setup.scenes[3].items[0].x == 0.0 && setup.scenes[3].items[0].w == 640.0 && setup.scenes[3].items[0].h == 1080.0
+        assert setup.scenes[3].items[1].x == 640.0 && setup.scenes[3].items[1].w == 1280.0 && setup.scenes[3].items[1].h == 1080.0
+        scene_motion(mut m, mut setup, Demand { version: 1, scene: 4 }, 0)
+        assert setup.scenes[4].items[0].x == 1489.0 && setup.scenes[4].items[0].y == 838.0 && setup.scenes[4].items[0].w == 431.0 && setup.scenes[4].items[0].h == 242.0
+        assert setup.scenes[4].items[1].x == 10.0 && setup.scenes[4].items[1].y == 20.0 && setup.scenes[4].items[1].w == 30.0 && setup.scenes[4].items[1].h == 40.0
+        assert setup.scenes[4].items[2].x == 480.0 && setup.scenes[4].items[2].y == 108.0 && setup.scenes[4].items[2].w == 960.0 && setup.scenes[4].items[2].h == 480.0
+        scene_motion(mut m, mut setup, Demand { version: 1, scene: 5 }, 0)
+        assert setup.scenes[5].items[0].x == 48.0 && setup.scenes[5].items[0].y == 188.0 && setup.scenes[5].items[0].w == 1253.0 && setup.scenes[5].items[0].h == 704.0
+        assert setup.scenes[5].items[1].x == 1325.0 && setup.scenes[5].items[1].y == 48.0 && setup.scenes[5].items[1].w == 547.0 && setup.scenes[5].items[1].h == 984.0
+        scene_motion(mut m, mut setup, Demand { version: 1, scene: 6 }, 0)
+        assert setup.scenes[6].items[1].y == 100.0 && setup.scenes[6].items[1].w == 960.0 && setup.scenes[6].items[1].h == 540.0 && setup.scenes[6].items[2].y == 640.0
+        let hide_cam = isocast.proto.parse_json(r#"{"scenes":[{"id":"unknown","items":[{"source":"cam","visible":false}]}]}"#)?
+        setup = isocast.proto.from_setup(isocast.proto.setup_patch(doc, hide_cam))?
+        scene_motion(mut m, mut setup, Demand { version: 2, scene: 6 }, 1)
+        assert !setup.scenes[6].items[1].visible && setup.scenes[6].items[1].y == 100.0 && setup.scenes[6].items[1].w == 960.0 && setup.scenes[6].items[1].h == 540.0
+        assert setup.scenes[6].items[2].y == 100.0
+        setup = isocast.proto.from_setup(doc)?
+        scene_motion(mut m, mut setup, Demand { version: 3, scene: 7 }, 0)
+        assert setup.scenes[7].items[0].w == 100.0 && setup.scenes[7].items[0].h == 100.0
+        scene_motion(mut m, mut setup, Demand { version: 3, scene: 8 }, 0)
+        assert setup.scenes[8].items[0].w == 100.0 && setup.scenes[8].items[0].h == 50.0
+
+        let adoc = isocast.proto.parse_json(r##"{
+            "canvas":{"width":1000,"height":500,"fps":30},
+            "sources":[{"id":"left","kind":"color","color":"#111111"},{"id":"right","kind":"color","color":"#222222"},
+                       {"id":"mic","kind":"microphone"},{"id":"music","kind":"media","files":["music.wav"]}],
+            "scenes":[{"id":"flex","layout":{"display":"flex","direction":"row","gap":100},
+                "items":[{"source":"left","layout":{"flex_grow":1,"height":"100%"}},{"source":"mic"},{"source":"music"},
+                         {"source":"right","layout":{"flex_grow":1,"height":"100%"}}]}]
+        }"##)?
+        let asetup = isocast.proto.from_setup(adoc)?
+        let am = Motion {}
+        scene_motion(mut am, mut asetup, Demand { version: 1, scene: 0 }, 0)
+        assert asetup.scenes[0].items.len() == 2
+        assert asetup.scenes[0].items[0].x == 0.0 && asetup.scenes[0].items[0].w == 450.0
+        assert asetup.scenes[0].items[1].x == 550.0 && asetup.scenes[0].items[1].w == 450.0
+    }
+}
+
+test "move spring deadline, stagger window, steps t=0, hidden parent move and bounds fail-safe" {
+    provide { typeset.Typeset.Disabled, Surfaces.Disabled } {
+        let ms = (mediatime.TICKS_PER_SEC / 1000).to_i64()
+        // Move spring ends cleanly at duration_ms (300 ms), matching crates/isocast-engine/src/record/mod.rs:1097-1101.
+        let mv = isocast.proto.parse_json(r##"{
+            "canvas":{"width":640,"height":360,"fps":60},
+            "sources":[{"id":"s","kind":"color","color":"#ffffff"}],
+            "scenes":[
+                {"id":"A","items":[{"id":"b","source":"s","rect":{"x":0,"y":24,"width":40,"height":40}}]},
+                {"id":"B","items":[{"id":"b","source":"s","rect":{"x":400,"y":24,"width":40,"height":40}}]}
+            ]
+        }"##)?
+        let s = isocast.proto.from_setup(mv)?
+        let m = Motion {}
+        let sp = easing(isocast.proto.parse_json(r#"{"spring":{"stiffness":100,"damping":8,"mass":1}}"#)?)
+        scene_motion(mut m, mut s, Demand { version: 1, scene: 0 }, 0)
+        let d_mv = Demand { version: 1, scene: 1, moving: true, changed: 1, duration_ticks: 300 * ms, ease: sp }
+        scene_motion(mut m, mut s, d_mv, 1 + 290 * ms)
+        assert (s.scenes[1].items[0].x - 485.56).abs() < 0.05
+        scene_motion(mut m, mut s, d_mv, 1 + 300 * ms)
+        assert s.scenes[1].items[0].x == 400.0
+        scene_motion(mut m, mut s, d_mv, 1 + 400 * ms)
+        assert s.scenes[1].items[0].x == 400.0
+
+        // Move steps(4, start) holds x=0 at t=0 (crates/isocast-engine/src/transition.rs:1214).
+        let s_st = isocast.proto.from_setup(mv)?
+        let m_st = Motion {}
+        let st = easing(isocast.proto.parse_json(r#"{"steps":4,"position":"start"}"#)?)
+        scene_motion(mut m_st, mut s_st, Demand { version: 1, scene: 0 }, 0)
+        let d_st = Demand { version: 1, scene: 1, moving: true, changed: 1, duration_ticks: 400 * ms, ease: st }
+        scene_motion(mut m_st, mut s_st, d_st, 1)
+        assert s_st.scenes[1].items[0].x == 0.0
+        scene_motion(mut m_st, mut s_st, d_st, 1 + 50 * ms)
+        assert s_st.scenes[1].items[0].x == 100.0
+
+        // Move stagger_window: 3 items, 600ms, 100ms stagger -> all finish at 600ms.
+        let mv3 = isocast.proto.parse_json(r##"{
+            "canvas":{"width":640,"height":360,"fps":60},
+            "sources":[{"id":"s","kind":"color","color":"#ffffff"}],
+            "scenes":[
+                {"id":"A","items":[{"id":"n0","source":"s","rect":{"x":0,"y":20,"width":40,"height":40}},
+                                   {"id":"n1","source":"s","rect":{"x":0,"y":80,"width":40,"height":40}},
+                                   {"id":"n2","source":"s","rect":{"x":0,"y":140,"width":40,"height":40}}]},
+                {"id":"B","items":[{"id":"n0","source":"s","rect":{"x":400,"y":20,"width":40,"height":40}},
+                                   {"id":"n1","source":"s","rect":{"x":400,"y":80,"width":40,"height":40}},
+                                   {"id":"n2","source":"s","rect":{"x":400,"y":140,"width":40,"height":40}}]}
+            ]
+        }"##)?
+        let s3 = isocast.proto.from_setup(mv3)?
+        let m3 = Motion {}
+        scene_motion(mut m3, mut s3, Demand { version: 1, scene: 0 }, 0)
+        let d3 = Demand { version: 1, scene: 1, moving: true, changed: 1, duration_ticks: 600 * ms, stagger: 100 * ms, ease: .Linear }
+        scene_motion(mut m3, mut s3, d3, 1 + 600 * ms)
+        assert s3.scenes[1].items[0].x == 400.0 && s3.scenes[1].items[1].x == 400.0 && s3.scenes[1].items[2].x == 400.0
+
+        // Hidden item keeps parent-relative rect across reorder and parent move.
+        let e1 = isocast.proto.parse_json(r##"{"canvas":{"width":640,"height":360,"fps":60},"sources":[],
+            "scenes":[{"id":"s","items":[{"id":"g","layout":{"display":"flex","position":"absolute","left":40,"top":30,"width":300,"height":80},
+                "children":[{"id":"a","layout":{"width":120,"height":60},"style":{"background":"#f00"}},
+                            {"id":"b","layout":{"width":64,"height":40},"style":{"background":"#0f0"}}]}]}]}"##)?
+        let e2 = isocast.proto.parse_json(r##"{"canvas":{"width":640,"height":360,"fps":60},"sources":[],
+            "scenes":[{"id":"s","items":[{"id":"g","layout":{"display":"flex","position":"absolute","left":140,"top":100,"width":300,"height":80},
+                "children":[{"id":"b","visible":false,"layout":{"width":64,"height":40},"style":{"background":"#0f0"}},
+                            {"id":"a","layout":{"width":120,"height":60},"style":{"background":"#f00"}}]}]}]}"##)?
+        let es = isocast.proto.from_setup(e1)?
+        let em = Motion {}
+        scene_motion(mut em, mut es, Demand { version: 1 }, 0)
+        assert es.scenes[0].items[1].x == 160.0 && es.scenes[0].items[1].y == 30.0
+        es = isocast.proto.from_setup(e2)?
+        scene_motion(mut em, mut es, Demand { version: 2 }, 1)
+        assert es.scenes[0].items[0].x == 260.0 && es.scenes[0].items[0].y == 100.0 && es.scenes[0].items[0].w == 64.0
+
+        // Exceeding depth limit fails safe (empty draw items, never full-canvas fallback).
+        let deep = isocast.proto.parse_json(r##"{"id":"leaf","layout":{"width":10,"height":10},"style":{"background":"#fff"}}"##)?
+        for _ in 0..135 {
+            deep = isocast.proto.object([
+                ("layout", isocast.proto.object([("display", isocast.proto.string("block"))])),
+                ("children", isocast.proto.array([deep])),
+            ])
+        }
+        let hdoc = isocast.proto.object([
+            ("canvas", isocast.proto.object([("width", isocast.proto.value(640u32)), ("height", isocast.proto.value(360u32)), ("fps", isocast.proto.value(30u32))])),
+            ("sources", isocast.proto.array([])),
+            ("scenes", isocast.proto.array([isocast.proto.object([("id", isocast.proto.string("h")), ("items", isocast.proto.array([deep]))])])),
+        ])
+        let hs = isocast.proto.from_setup(hdoc)?
+        let hm = Motion {}
+        scene_motion(mut hm, mut hs, Demand { version: 1 }, 0)
+        assert hs.scenes[0].items.is_empty()
+    }
+}
+test "hostile grid and nested layouts fail safe with empty draw list and inactive motion" {
+    provide { typeset.Typeset.Disabled, Surfaces.Disabled } {
+        // 1. Three 1000x1000 spanning items fail safe instead of trapping or emitting full-canvas boxes
+        let d1 = isocast.proto.parse_json(r##"{"canvas":{"width":640,"height":360,"fps":60},"sources":[],
+            "scenes":[{"id":"s","layout":{"display":"grid"},"items":[
+                {"id":"a","layout":{"grid_column":"span 1000","grid_row":"span 1000"},"style":{"background":"#f00"}},
+                {"id":"b","layout":{"grid_column":"span 1000","grid_row":"span 1000"},"style":{"background":"#0f0"}},
+                {"id":"c","layout":{"grid_column":"span 1000","grid_row":"span 1000"},"style":{"background":"#00f"}}
+            ]}]}"##)?
+        let s1 = isocast.proto.from_setup(d1)?
+        let m1 = Motion {}
+        scene_motion(mut m1, mut s1, Demand { version: 1 }, 0)
+        assert s1.scenes[0].items.is_empty() && !m1.active
+
+        // 2. 66 items with grid_row: span 1000 fail safe without u16 track overflow
+        let items2: Vec<std.json.Value> = []
+        for _ in 0..66u64 {
+            items2.push(isocast.proto.object([
+                ("layout", isocast.proto.object([("grid_row", isocast.proto.string("span 1000"))])),
+                ("style", isocast.proto.object([("background", isocast.proto.string("#fff"))])),
+            ]))
+        }
+        let d2 = isocast.proto.object([
+            ("canvas", isocast.proto.object([("width", isocast.proto.value(640u32)), ("height", isocast.proto.value(360u32)), ("fps", isocast.proto.value(60u32))])),
+            ("sources", isocast.proto.array([])),
+            ("scenes", isocast.proto.array([isocast.proto.object([
+                ("id", isocast.proto.string("s")),
+                ("layout", isocast.proto.object([("display", isocast.proto.string("grid"))])),
+                ("items", isocast.proto.array(items2)),
+            ])])),
+        ])
+        let s2 = isocast.proto.from_setup(d2)?
+        let m2 = Motion {}
+        scene_motion(mut m2, mut s2, Demand { version: 1 }, 0)
+        assert s2.scenes[0].items.is_empty() && !m2.active
+
+        // 3. 1e23px track holding auto-fill grid solves cleanly with finite box
+        let d3 = isocast.proto.parse_json(r##"{"canvas":{"width":640,"height":360,"fps":60},"sources":[],
+            "scenes":[{"id":"s","layout":{"display":"grid","grid_template_columns":"100000000000000000000000px"},
+                "items":[{"id":"g","layout":{"display":"grid","grid_template_columns":"repeat(auto-fill, 100px)"},
+                    "children":[{"id":"c","layout":{"width":20,"height":20},"style":{"background":"#fff"}}]}]}]}"##)?
+        let s3 = isocast.proto.from_setup(d3)?
+        let m3 = Motion {}
+        scene_motion(mut m3, mut s3, Demand { version: 1 }, 0)
+        assert s3.scenes[0].items.len() == 1 && s3.scenes[0].items[0].w.is_finite() && s3.scenes[0].items[0].w >= 0.0
+
+        // 4. Exponential 16-level nested grid hits budget and empties scene
+        let n4 = isocast.proto.parse_json(r##"{"id":"leaf","layout":{"width":20,"height":20},"style":{"background":"#fff"}}"##)?
+        for _ in 0..16u64 {
+            n4 = isocast.proto.object([
+                ("layout", isocast.proto.object([
+                    ("display", isocast.proto.string("grid")),
+                    ("align_self", isocast.proto.string("start")),
+                    ("justify_self", isocast.proto.string("start")),
+                ])),
+                ("children", isocast.proto.array([n4])),
+            ])
+        }
+        let d4 = isocast.proto.object([
+            ("canvas", isocast.proto.object([("width", isocast.proto.value(640u32)), ("height", isocast.proto.value(360u32)), ("fps", isocast.proto.value(60u32))])),
+            ("sources", isocast.proto.array([])),
+            ("scenes", isocast.proto.array([isocast.proto.object([
+                ("id", isocast.proto.string("s")),
+                ("layout", isocast.proto.object([("display", isocast.proto.string("grid"))])),
+                ("items", isocast.proto.array([n4])),
+            ])])),
+        ])
+        let s4 = isocast.proto.from_setup(d4)?
+        let m4 = Motion {}
+        scene_motion(mut m4, mut s4, Demand { version: 1 }, 0)
+        assert s4.scenes[0].items.is_empty() && !m4.active
+    }
+}
+test "failed layout caches for 1s, warns once per version, throttles expensive data solves and caps at 4096" {
+    provide { typeset.Typeset.Disabled, Surfaces.Disabled } {
+        let sec = mediatime.TICKS_PER_SEC.to_i64()
+        let ms = (mediatime.TICKS_PER_SEC / 1000).to_i64()
+        let bad = isocast.proto.parse_json(r##"{"canvas":{"width":640,"height":360,"fps":60},"sources":[],
+            "scenes":[{"id":"bad-grid","layout":{"display":"grid"},"items":[
+                {"id":"a","layout":{"grid_column":"span 1000","grid_row":"span 1000"},"style":{"background":"#f00"}},
+                {"id":"b","layout":{"grid_column":"span 1000","grid_row":"span 1000"},"style":{"background":"#0f0"}},
+                {"id":"c","layout":{"grid_column":"span 1000","grid_row":"span 1000"},"style":{"background":"#00f"}}
+            ]}]}"##)?
+        let s = isocast.proto.from_setup(bad)?
+        let m = Motion {}
+        let d = Demand { version: 1, data_version: 1 }
+        scene_motion(mut m, mut s, d, 100 * ms)
+        assert s.scenes[0].items.is_empty() && !m.active
+        assert m.failed_scene == "bad-grid" && m.failed_version == 1 && m.failed_at == 100 * ms
+        assert m.last_warning.contains("bad-grid") && m.last_warning.contains("budget")
+        scene_motion(mut m, mut s, d, 100 * ms + 2 * sec)
+        assert m.failed_at == 100 * ms
+        d.data_version = 2
+        scene_motion(mut m, mut s, d, 500 * ms)
+        assert s.scenes[0].items.is_empty() && m.failed_at == 100 * ms && m.revision == 2
+        d.data_version = 3
+        scene_motion(mut m, mut s, d, 100 * ms + sec)
+        assert s.scenes[0].items.is_empty() && m.failed_at == 100 * ms + sec
+        let good = isocast.proto.parse_json(r##"{"canvas":{"width":640,"height":360,"fps":60},"sources":[],
+            "scenes":[{"id":"bad-grid","layout":{"display":"flex"},"items":[
+                {"id":"ok","layout":{"width":40,"height":20},"style":{"background":"#0f0"}}
+            ]}]}"##)?
+        s = isocast.proto.from_setup(good)?
+        d.version = 2
+        scene_motion(mut m, mut s, d, 150 * ms + sec)
+        assert s.scenes[0].items.len() == 1 && m.failed_scene.is_empty()
+
+        let dense_items: Vec<std.json.Value> = []
+        for _ in 0..500u64 {
+            dense_items.push(isocast.proto.object([
+                ("layout", isocast.proto.object([])),
+                ("style", isocast.proto.object([("background", isocast.proto.string("#fff"))])),
+            ]))
+        }
+        let ddoc = isocast.proto.object([
+            ("canvas", isocast.proto.object([("width", isocast.proto.value(640u32)), ("height", isocast.proto.value(360u32)), ("fps", isocast.proto.value(60u32))])),
+            ("sources", isocast.proto.array([])),
+            ("scenes", isocast.proto.array([isocast.proto.object([
+                ("id", isocast.proto.string("dense")),
+                ("layout", isocast.proto.object([
+                    ("display", isocast.proto.string("grid")),
+                    ("grid_template_columns", isocast.proto.string("repeat(20, 1fr)")),
+                    ("grid_auto_flow", isocast.proto.string("row_dense")),
+                ])),
+                ("items", isocast.proto.array(dense_items)),
+            ])])),
+        ])
+        let ds = isocast.proto.from_setup(ddoc)?
+        let dm = Motion {}
+        let dd = Demand { version: 1, data_version: 1 }
+        scene_motion(mut dm, mut ds, dd, 10 * ms)
+        assert ds.scenes[0].items.len() == 500 && dm.next_data_solve_at > 10 * ms
+        let next_at = dm.next_data_solve_at
+        dd.data_version = 2
+        scene_motion(mut dm, mut ds, dd, 20 * ms)
+        assert dm.revision == 1 && ds.scenes[0].items.len() == 500
+        scene_motion(mut dm, mut ds, dd, next_at)
+        assert dm.revision == 2 && ds.scenes[0].items.len() == 500
+
+        let over: Vec<std.json.Value> = []
+        for _ in 0..4097u64 {
+            over.push(isocast.proto.object([
+                ("layout", isocast.proto.object([("width", isocast.proto.value(10u32)), ("height", isocast.proto.value(10u32))])),
+                ("style", isocast.proto.object([("background", isocast.proto.string("#fff"))])),
+            ]))
+        }
+        let odoc = isocast.proto.object([
+            ("canvas", isocast.proto.object([("width", isocast.proto.value(640u32)), ("height", isocast.proto.value(360u32)), ("fps", isocast.proto.value(60u32))])),
+            ("sources", isocast.proto.array([])),
+            ("scenes", isocast.proto.array([isocast.proto.object([
+                ("id", isocast.proto.string("over")),
+                ("layout", isocast.proto.object([("display", isocast.proto.string("flex"))])),
+                ("items", isocast.proto.array(over)),
+            ])])),
+        ])
+        let os = isocast.proto.from_setup(odoc)?
+        let om = Motion {}
+        scene_motion(mut om, mut os, Demand { version: 1 }, 0)
+        assert os.scenes[0].items.is_empty() && om.last_warning.contains("over") && om.last_warning.contains("node limit")
     }
 }

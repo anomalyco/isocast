@@ -1,0 +1,174 @@
+namespace isocastd_core
+
+// Use the kernel's peer, never a client-supplied name or address. Only
+// pending handshakes carry a source; authenticated sockets keep their slot
+// without competing with new clients for handshake credit.
+priv fn remote_candidate(mut r: RemoteServer, io: reactor.Loop, slots: Vec<RemoteSlot>, fd: u64)
+    -> Option<std.sys.IpAddr> needs { Host, reactor.Reactor } {
+    if r.listener == 0 || !r.db.is_enabled() { return .None }
+    let addr = reactor.Reactor.peer_addr(io, fd) ?? return .None
+    let .Ip(socket) = addr else { return .None }
+    let peer = isocast.remote.lan_peer(socket.ip(), r.networks)?
+    let active = 0u64
+    let same = 0u64
+    let free = false
+    for slot in slots {
+        if slot.fd == 0 { free = true }
+        if slot.source is .Some(ip) {
+            active += 1
+            if ip == peer { same += 1 }
+        }
+    }
+    if !free || !r.admission.handshake(peer, active, same, micros()/1000) { return .None }
+    .Some(peer)
+}
+
+// Refresh active prefixes off the reactor thread. A remote peer never
+// triggers enumeration. Bound both queues, and ignore a late answer from
+// an older listener or a scan superseded by a fresh local pairing window.
+priv const REFRESH_MS: u64 = 10000
+priv struct RemoteNetworks {
+    jobs: std.sync.Channel<(u64, u64)> = std.sync.Channel.new<(u64, u64)>(1),
+    done: std.sync.Channel<(u64, u64, Vec<(std.sys.IpAddr, u8)>)> = std.sync.Channel.new<(u64, u64, Vec<(std.sys.IpAddr, u8)>)>(1),
+}
+
+priv fn release_networks(move q: RemoteNetworks) {
+    let RemoteNetworks { jobs, done } = move q
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move done)
+}
+
+priv fn remote_network_worker(q: RemoteNetworks, wake: reactor.Waker) needs { reactor.Reactor } {
+    while (try q.jobs.recv()) is .Ok(job) {
+        let _ = q.done.try_send((job.0, job.1, reactor.Reactor.interfaces()))
+        reactor.Reactor.signal(wake) ?? ()
+    }
+}
+
+// Only explicit local actions and startup need an immediate answer.
+priv fn snapshot_networks(mut r: RemoteServer) needs { Host, reactor.Reactor } {
+    r.networks = reactor.Reactor.interfaces()
+    r.refresh_at = micros()/1000 + REFRESH_MS
+}
+
+priv fn refresh_networks(mut r: RemoteServer, q: RemoteNetworks, now: u64) -> u64 {
+    while q.done.try_recv() is .Ok(reply) {
+        if r.listener == reply.0 && r.refresh_at == reply.1 { r.networks = reply.2 }
+    }
+    if r.listener == 0 { return std.u64.MAX }
+    if now >= r.refresh_at {
+        r.refresh_at = now+REFRESH_MS
+        let _ = q.jobs.try_send((r.listener, r.refresh_at))
+    }
+    r.refresh_at
+}
+
+priv fn remote_timeout(mut r: RemoteServer, q: RemoteNetworks, slots: Vec<RemoteSlot>, timeout: i32) -> i32 needs { Host } {
+    let now = micros()/1000
+    let due = refresh_networks(mut r, q, now)
+    for slot in slots {
+        if slot.source.is_some() { due = std.num.min(due, slot.start+isocast.remote.HANDSHAKE_MS) }
+    }
+    if due == std.u64.MAX { return timeout }
+    let left = std.num.min(REFRESH_MS, due.saturating_sub(now)).to_i32()
+    if timeout < 0 { left } else { std.num.min(left, timeout) }
+}
+
+// Only a successful ticket restarts the deadline for Hello. The wire
+// budget never resets. A partial preface or an in-flight ticket cannot
+// carry over to a replacement window, even in the same clock tick.
+priv fn remote_input(mut r: RemoteServer, mut slot: RemoteSlot, data: [u8], now: u64) fails { Fault } {
+    let .Some(peer) = slot.source else { return }
+    if now.saturating_sub(slot.start) >= isocast.remote.HANDSHAKE_MS { fail fault("remote handshake timeout") }
+    if data.len() > 65536-slot.received { fail fault("remote handshake byte limit") }
+    slot.received += data.len()
+    if slot.paired { return }
+    let first = slot.preface.is_empty()
+    if first && (slot.tls.is_some() || data.is_empty() || data[0] == 22) { return }
+    if slot.window == 0 || slot.window != r.expires_at || now/1000 >= r.until || now < r.retry {
+        fail fault("pairing window closed")
+    }
+    if first && (data[0] != 'P' || !r.admission.pair(peer, now)) { fail fault("pairing refused") }
+}
+
+priv fn listener_identity(r: RemoteServer) -> tlsx.Identity fails { Fault } {
+    if r.listener == 0 || r.key.expose().is_empty() { fail fault("remote identity unavailable") }
+    tlsx.Identity { cert_chain_der: [r.certificate.clone()], key_pkcs8_der: std.crypto.Secret.new(r.key.expose().to_vec()) }
+}
+
+priv const REMOTE_CONNECTIONS: u64 = 64
+priv fn client_room(clients: [Client], id: str) -> bool {
+    let count = 0u64
+    for c in clients {
+        if !c.drop && c.remote_id == id { count += 1 }
+        if count >= 16 { return false }
+    }
+    true
+}
+
+// In addition to the verified TLS path and SPKI pin, require the exact
+// leaf supplied in this window or retained at the last successful pairing.
+priv fn check_remote_leaf(s: Server, slot: RemoteSlot, pin: isocast.remote.Fingerprint, info: tlsx.PeerInfo) fails { Fault } {
+    let expected = if slot.anchor.is_empty() {
+        let record = isocast.proto.get(s.remote.certs, pin.hex())
+        let der = std.enc.hex_decode_vec(isocast.proto.text(record, "der", "")) ?? fail fault("remote: invalid anchor")
+        std.crypto.sha256(der)
+    } else { std.crypto.sha256(slot.anchor) }
+    if info.cert_sha256 != .Some(expected) { fail fault("remote: certificate mismatch") }
+    if !client_room(s.clients, pin.hex()) { fail fault("remote: connection limit for this client") }
+}
+
+test "network snapshots follow the enabled listener and discard stale replies" {
+    let r = RemoteServer {}
+    let q = RemoteNetworks {}
+    defer release_networks(move q)
+    assert refresh_networks(mut r, q, 100) == std.u64.MAX && q.jobs.try_recv().is_err()
+    r.listener = 123
+    let next = refresh_networks(mut r, q, 1000)
+    assert next == 11000 && q.jobs.try_recv() is .Ok((123, 11000))
+    let v4 = std.sys.IpAddr.parse("192.0.2.2")?
+    assert q.done.try_send((123, next, [(v4, 24)])).is_ok()
+    r.listener = 124
+    assert refresh_networks(mut r, q, 1500) == next
+    assert r.networks.is_empty() && q.jobs.try_recv().is_err()
+    assert q.done.try_send((124, next, [(v4, 24)])).is_ok()
+    assert refresh_networks(mut r, q, next) == 21000 && r.networks.len() == 1
+}
+
+test "sixteen simultaneous connections per certificate pin" {
+    let clients: Vec<Client> = []
+    for i in 0..16 {
+        assert client_room(clients, "first")
+        clients.push(Client { fd: i+1, line: ipc.LineCodec.new(1023)?, out: ipc.Outbox.new(8)?, remote: true, remote_id: "first" })
+    }
+    assert !client_room(clients, "first") && client_room(clients, "second")
+    clients[0].drop = true
+    assert client_room(clients, "first")
+}
+
+test "pairing stays in one window and a trickle cannot extend handshake credit" {
+    provide { tlsx.Disabled } {
+        let r = RemoteServer {}
+        let peer = std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST)
+        let slot = RemoteSlot { source: .Some(peer), start: 1000 }
+        defer dispose_slot(move slot)
+        assert r.admission.handshake(peer, 0, 0, 1000)
+        assert (try remote_input(mut r, mut slot, b"PAIR ", 1001)).is_err()
+        r.until = 121
+        r.expires_at = 123
+        assert (try remote_input(mut r, mut slot, b"P", 1002)).is_err()
+        slot.window = r.expires_at
+        remote_input(mut r, mut slot, b"P", 1003)?
+        slot.preface.push('P')
+        remote_input(mut r, mut slot, b"AIR ", 1004)?
+        r.expires_at += 1
+        assert (try remote_input(mut r, mut slot, b"a0", 1005)).is_err()
+        close_slot(mut slot)
+        slot.source = .Some(peer)
+        slot.start = 2000
+        remote_input(mut r, mut slot, [22u8], 3999)?
+        assert (try remote_input(mut r, mut slot, [], 4000)).is_err()
+        slot.received = 65536
+        assert (try remote_input(mut r, mut slot, [22u8], 2001)).is_err()
+    }
+}

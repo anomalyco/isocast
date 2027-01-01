@@ -1,0 +1,150 @@
+namespace isocast.remote
+
+// A v4-mapped IPv6 source and its IPv4 spelling share one admission budget.
+priv fn unmap(ip: std.sys.IpAddr) -> std.sys.IpAddr {
+    let .V6(v) = ip else { return ip }
+    let b = v.octets()
+    for i in 0..10 { if b[i] != 0 { return ip } }
+    if b[10] != 255 || b[11] != 255 { return ip }
+    .V4(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(b, 12)))
+}
+
+priv fn loopback(ip: std.sys.IpAddr) -> bool {
+    match unmap(ip) {
+        .V4(v) => v.octets()[0] == 127,
+        .V6(v) => v == std.sys.Ipv6Addr.LOCALHOST,
+    }
+}
+
+priv fn wildcard(ip: std.sys.IpAddr) -> bool {
+    ip == .V4(std.sys.Ipv4Addr.UNSPECIFIED) || ip == .V6(std.sys.Ipv6Addr.UNSPECIFIED)
+}
+
+priv fn prefix_matches(a: [u8], b: [u8], bits: u8) -> bool {
+    if bits == 0 || bits.to_u64() > a.len()*8 || a.len() != b.len() { return false }
+    let left = bits
+    for i in 0..a.len() {
+        if left == 0 { return true }
+        if left < 8 { return a[i] >> (8-left) == b[i] >> (8-left) }
+        if a[i] != b[i] { return false }
+        left -= 8
+    }
+    true
+}
+
+/// Before allocating TLS state: local networks, shared address space and
+/// actual interface prefixes (including global IPv6 on the same link).
+pub fn lan_peer(source: std.sys.IpAddr, networks: [(std.sys.IpAddr, u8)]) -> Option<std.sys.IpAddr> {
+    let ip = unmap(source)
+    if wildcard(ip) { return .None }
+    match ip {
+        .V4(v) => {
+            if ipv4_allowed(v.octets(), true) { return .Some(ip) }
+            for (net, bits) in networks {
+                if net is .V4(other) && prefix_matches(v.octets(), other.octets(), bits) { return .Some(ip) }
+            }
+        },
+        .V6(v) => {
+            if ipv6_allowed(v.octets(), true) { return .Some(ip) }
+            for (net, bits) in networks {
+                if net is .V6(other) && prefix_matches(v.octets(), other.octets(), bits) { return .Some(ip) }
+            }
+        },
+    }
+    .None
+}
+
+/// Keep the listener's own address separately. A wildcard isn't a dial
+/// target; list concrete addresses of its family, LAN before loopback.
+pub fn endpoints(bound: std.sys.SocketAddr, networks: [(std.sys.IpAddr, u8)]) -> Vec<str> {
+    if !wildcard(bound.ip()) { return [bound.text()] }
+    let out: Vec<str> = []
+    for local in [false, true] {
+        for (ip, _) in networks {
+            if ip.family() != bound.ip().family() || wildcard(ip) || loopback(ip) != local { continue }
+            // A remote computer cannot use this computer's interface index.
+            if ip is .V6(v) && v.octets()[0] == 254 && (v.octets()[1] & 192) == 128 { continue }
+            let address = std.sys.SocketAddr.from_ip(ip, bound.port()).text()
+            if !out.contains(address) { out.push(address) }
+        }
+    }
+    out
+}
+
+/// The machine name is a single DNS label. Do not advertise a domain,
+/// a loopback alias or the legacy placeholder as an mDNS host.
+pub fn machine_label(host: str) -> str {
+    if host.is_empty() || host.len() > 255 { return "" }
+    let label = host.split(".")[0]
+    if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return "" }
+    for i in 0..label.len() {
+        let b = label.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' { return "" }
+    }
+    if label.ascii_lower_str() == "localhost" { return "" }
+    label.clone()
+}
+
+/// Both pairing surfaces use the local hostname for a wildcard, plus
+/// numeric alternatives for networks without multicast DNS. Keep the
+/// listener's actual address in the status RPC.
+pub fn pairing_targets(address: str, name: str, candidates: [str]) -> (str, Vec<str>) {
+    let bound = std.sys.SocketAddr.parse(address) ?? return ("", [])
+    if bound.port() == 0 { return ("", []) }
+    if !wildcard(bound.ip()) { return (bound.text(), [bound.text()]) }
+    let numbers: Vec<str> = []
+    for raw in candidates {
+        let a = std.sys.SocketAddr.parse(raw) ?? continue
+        if a.port() != bound.port() || a.ip().family() != bound.ip().family() { continue }
+        if !wildcard(unmap(a.ip())) && !loopback(a.ip()) { numbers.push(a.text()) }
+    }
+    let label = machine_label(name)
+    if label.is_empty() || label == "Isocast" {
+        let first = if numbers.is_empty() { "" } else { numbers[0].clone() }
+        return (first, numbers)
+    }
+    let host = if bound.port() == 47470 { "$label.local" } else { "$label.local:${bound.port()}" }
+    (host, numbers)
+}
+
+test "pairing offers local DNS plus usable addresses of the bound family and port" {
+    let (host, ips) = pairing_targets("0.0.0.0:47470", "Camera.local", [
+        "127.0.0.1:47470", "0.0.0.0:47470", "10.0.0.2:47471", "[fd12::2]:47470", "10.0.0.2:47470"])
+    assert host == "Camera.local" && ips.len() == 1 && ips[0] == "10.0.0.2:47470"
+    let (v6, other) = pairing_targets("[::]:49001", "Camera", ["[fd12::2]:49001"])
+    assert v6 == "Camera.local:49001" && other[0] == "[fd12::2]:49001"
+    for name in ["", "Isocast", "localhost", "Bad Name", "host:12"] {
+        let (fallback, _) = pairing_targets("[::]:49001", name, ["[::1]:49001", "[fd12::2]:49001"])
+        assert fallback == "[fd12::2]:49001"
+    }
+    let (specific, _) = pairing_targets("[::1]:49001", "Camera", [])
+    assert specific == "[::1]:49001"
+}
+
+test "only local and on-link peers are candidates, with one spelling per IP" {
+    let v4 = std.sys.IpAddr.parse("192.0.2.33")?
+    let v6 = std.sys.IpAddr.parse("2001:db8:9::1")?
+    let networks: Vec<(std.sys.IpAddr, u8)> = [(v4, 27), (v6, 65)]
+    for name in ["127.0.0.1", "::1", "10.0.1.1", "172.31.0.1", "192.168.1.1", "169.254.0.1",
+                 "100.64.0.1", "100.127.255.254", "fe80::2", "fd12::3", "192.0.2.62", "2001:db8:9::2"] {
+        let ip = std.sys.IpAddr.parse(name)?
+        assert lan_peer(ip, networks) == .Some(ip)
+    }
+    for name in ["0.0.0.0", "::", "100.128.0.1", "172.32.0.1", "192.0.2.64", "::ffff:192.0.2.31", "2001:db8:9:0:8000::2"] {
+        assert lan_peer(std.sys.IpAddr.parse(name)?, networks).is_none()
+    }
+    assert lan_peer(std.sys.IpAddr.parse("::ffff:192.0.2.33")?, networks) == .Some(v4)
+    assert lan_peer(v4, [(v4, 0), (v4, 33)]).is_none()
+}
+
+test "wildcard endpoints are concrete, distinct, and scoped to the bound family" {
+    let v4 = std.sys.IpAddr.parse("192.168.1.22")?
+    let v6 = std.sys.IpAddr.parse("fd12::2")?
+    let networks: Vec<(std.sys.IpAddr, u8)> = [(.V4(std.sys.Ipv4Addr.LOCALHOST), 8), (v4, 24), (v6, 64), (v4, 24)]
+    let names = endpoints(std.sys.SocketAddr.unspecified(47471), networks)
+    assert names.len() == 2 && names[0] == "192.168.1.22:47471" && names[1] == "127.0.0.1:47471"
+    let ipv6 = endpoints(std.sys.SocketAddr.parse_ip("::", 47470)?, networks)
+    assert ipv6.len() == 1 && ipv6[0] == "[fd12::2]:47470"
+    let exact = endpoints(std.sys.SocketAddr.parse_ip("::1", 123)?, networks)
+    assert exact.len() == 1 && exact[0] == "[::1]:123"
+}

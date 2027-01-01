@@ -1,4 +1,4 @@
-/// Global flag parsing, validation helpers, and sibling `isocast` delegation.
+/// Global flag parsing, validation helpers, and sibling helper exec.
 namespace isocast_ctl
 
 priv const CTL_VERSION: str = "0.0.19"
@@ -123,91 +123,14 @@ priv fn is_exec_not_self(path: str, has_self: bool, sdev: u64, sino: u64) -> boo
     true
 }
 
-priv fn find_isocast_cli() -> Option<str>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
-{
-    let has_self = false
-    let sdev: u64 = 0
-    let sino: u64 = 0
-    let self_dir = ""
-    if (try std.sys.Process.self_path()) is .Ok(sp) {
-        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(sp))) is .Ok(sst) {
-            has_self = true
-            sdev = sst.dev
-            sino = sst.inode
-        }
-        if (try std.path.parent_in(std.path.host_flavor(), sp)) is .Ok(d) {
-            self_dir = d.clone()
-        }
-    }
-    if std.sys.Env.var_non_empty("ISOCAST_CLI") is .Some(p) {
-        if is_exec_not_self(p, has_self, sdev, sino) { return .Some(p.clone()) }
-        return .None
-    }
-    if !self_dir.is_empty() {
-        let sib = std.path.join_in(std.path.host_flavor(), self_dir, if std.os.windows() { "isocast.exe" } else { "isocast" })
-        if is_exec_not_self(sib, has_self, sdev, sino) { return .Some(move sib) }
-    }
-    if std.sys.Env.var_non_empty("PATH") is .Some(pe) {
-        for entry in pe.split(if std.os.windows() { ";" } else { ":" }) {
-            if entry.is_empty() { continue }
-            let cand = std.path.join_in(std.path.host_flavor(), entry, if std.os.windows() { "isocast.exe" } else { "isocast" })
-            if is_exec_not_self(cand, has_self, sdev, sino) { return .Some(move cand) }
-        }
-    }
-    .None
-}
-
-/// A Rust JSON switch belongs to the leaf command, never to the root. Move it
-/// there even for `--json cmd ...`, before a possible literal `--` separator.
-priv fn build_delegate_argv(cli: str, g: GlobalOpts) -> Vec<str> {
-    let argv: Vec<str> = [cli.clone()]
-    if !g.engine.is_empty() {
-        argv.push("--engine")
-        argv.push(g.engine.clone())
-    }
-    let cmd = g.rest[0]
-    let rec_alias = cmd == "record" && g.rest.len() > 1 && is_record_verb(g.rest[1])
-    let start: u64 = if rec_alias { 1 } else { 0 }
-    let end = g.rest.find_index { a => a == "--" } ?? g.rest.len()
-    let isolated = false
-    for i in start..end {
-        if g.rest[i] == "--isolated" { isolated = true }
-    }
-    for i in start..end {
-        let a = g.rest[i]
-        if (g.rest[start] == "record" || g.rest[start] == "start") && a == "--isolated" { continue }
-        // An explicitly isolated start is the foreground Rust `record`.
-        if i == start && a == "start" && isolated { argv.push("record") }
-        else { argv.push(a.clone()) }
-    }
-    if g.help { argv.push("--help") }
-    if g.explicit_json || (g.pretty && !g.help && rust_accepts_json(g.rest.view_of())) {
-        argv.push("--json")
-    }
-    for i in end..g.rest.len() { argv.push(g.rest[i].clone()) }
-    argv
-}
-
-/// Delegate through execve on Unix or an inherited-stdio child on Windows.
-priv fn delegate_exec(g: GlobalOpts) -> u8
-    needs { std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Process }
-{
-    let .Some(cli) = find_isocast_cli() else {
-        stderr_line("error: cannot find `isocast` CLI to delegate to (set ISOCAST_CLI or place `isocast` beside isocast-ctl)")
-        return EXIT_NO_CLI
-    }
-    exec_client(cli, build_delegate_argv(cli, g), g)
-}
-
+/// Replace this process with the sibling `isocast-mcp` helper on Unix, or
+/// run it with inherited stdio on Windows.
 priv fn exec_client(cli: str, argv: Vec<str>, g: GlobalOpts) -> u8
     needs { std.os.Libc, std.sys.ProcSys, std.sys.Env, std.sys.Process }
 {
-    // Both the sibling MCP server and the full client may be packaged under
-    // another name. A process that arrived by either route is the last hop.
     if std.sys.Env.var_bytes("ISOCAST_CTL_DELEGATED").is_some() || std.sys.Env.var_bytes("ISOCAST_MCP_DELEGATED").is_some() {
-        stderr_line("error: refusing recursive delegation; set ISOCAST_CLI to a distinct full isocast executable")
-        return EXIT_NO_CLI
+        stderr_line("error: refusing recursive delegation; isocast-mcp cannot delegate back to isocast")
+        return EXIT_ERR
     }
     if std.os.target() is .Windows {
         let cmd = std.sys.command(cli)
@@ -223,14 +146,14 @@ priv fn exec_client(cli: str, argv: Vec<str>, g: GlobalOpts) -> u8
             own_group: false, reset_sigpipe: false,
         }
         let child = std.sys.spawn_io(cmd, opts) catch {
-            e => { stderr_line("error: failed to start $cli: ${e.kind.message()}"); return EXIT_NO_CLI },
+            e => { stderr_line("error: failed to start $cli: ${e.kind.message()}"); return EXIT_ERR },
         }
         let status = child.close_exit() ?? return EXIT_ERR
         if status is .Code(code) { return code }
         return EXIT_ERR
     }
     let env = std.sys.Env.snapshot().set("ISOCAST_CTL_DELEGATED", "1") catch {
-        std.Malformed { .. } => { stderr_line("error: cannot mark CLI delegation"); return EXIT_NO_CLI },
+        std.Malformed { .. } => { stderr_line("error: cannot mark MCP hand-off"); return EXIT_ERR },
     }
     if !g.socket.is_empty() {
         env = env.set("ISOCAST_SOCKET", g.socket) catch {
@@ -244,8 +167,8 @@ priv fn exec_client(cli: str, argv: Vec<str>, g: GlobalOpts) -> u8
     std.sys.exec_replace(cli, argv, env) catch {
         e => {
             stderr_line("error: failed to exec $cli: ${e.message()}")
-            return EXIT_NO_CLI
+            return EXIT_ERR
         },
     }
-    EXIT_NO_CLI
+    EXIT_ERR
 }

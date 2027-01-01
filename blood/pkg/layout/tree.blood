@@ -1,8 +1,28 @@
 namespace layout
 
-@derive(Copy) pub enum Direction { Row, Column }
-@derive(Copy) pub enum Justify { Start, Center, End, SpaceBetween, SpaceAround, SpaceEvenly }
-@derive(Copy) pub enum Align { Start, Center, End, Stretch }
+pub const MAX_GRID_TRACKS: u16 = 1000
+pub const MIN_AUTO_REPEAT_PX: f32 = 1.0
+pub const MIN_AUTO_REPEAT_PERCENT: f32 = 0.1
+priv const MAX_GRID_TOKENS: u64 = 4096
+priv const MAX_GRID_TEMPLATE_BYTES: u64 = 65536
+
+@derive(Copy, Eq) pub enum Direction { Row, Column, RowReverse, ColumnReverse }
+@derive(Copy, Eq) pub enum Justify { Start, Center, End, SpaceBetween, SpaceAround, SpaceEvenly, FlexStart, FlexEnd, Stretch }
+@derive(Copy, Eq) pub enum Align { Start, Center, End, Stretch, FlexStart, FlexEnd, Baseline }
+@derive(Copy, Eq) pub enum Position { Relative, Absolute }
+@derive(Copy, Eq) pub enum GridAutoFlow { Row, Column, RowDense, ColumnDense }
+
+@derive(Copy, Eq) pub enum TrackMin { Px(f32), Pct(f32), Auto, MinContent, MaxContent }
+@derive(Copy, Eq) pub enum TrackMax { Px(f32), Pct(f32), Fr(f32), Auto, MinContent, MaxContent }
+@derive(Copy, Eq) pub enum TrackSize {
+    Px(f32), Pct(f32), Fr(f32), Auto, MinContent, MaxContent, MinMax(TrackMin, TrackMax)
+}
+@derive(Copy, Eq) pub enum GridRepeat { Count(u16), AutoFill, AutoFit }
+pub enum GridTrack { Size(TrackSize), Repeat(GridRepeat, Vec<TrackSize>) }
+
+@derive(Copy, Eq) pub enum GridPlace { Auto, Line(i16), Span(u16) }
+@derive(Copy, Eq) pub struct GridLine { pub start: GridPlace = .Auto, pub end: GridPlace = .Auto }
+
 @derive(Copy) pub struct Flex {
     pub direction: Direction = .Row, pub gap: f32 = 0.0, pub padding: Insets = Insets {},
     pub justify: Justify = .Start, pub align: Align = .Stretch, pub wrap: bool = false
@@ -25,13 +45,386 @@ pub struct Node {
     pub style: Style = Style {}, pub layout: Layout = .Absolute, pub children: Vec<u64> = []
 }
 pub struct Tree { pub nodes: Vec<Node> = [] }
-@derive(Copy, Show) pub enum Error { InvalidNode, RepeatedNode, TooDeep, InvalidViewport, GridLimit }
+@derive(Copy, Show) pub enum Error { InvalidNode, RepeatedNode, TooDeep, InvalidViewport, GridLimit, BudgetExceeded }
 pub fn Tree.new() -> Tree { Tree {} }
 pub fn Tree.add(mut tree: Tree, move node: Node) -> u64 {
     let id = tree.nodes.len()
     tree.nodes.push(move node)
     id
 }
+
+// --- CSS string parsers matching crates/isocast-protocol/src/layout.rs ---
+
+priv fn str_slice(s: str, a: u64, b: u64) -> str {
+    let sb: [u8] = s
+    if a >= b || b > sb.len() { return "" }
+    std.text.from_utf8_slice(sb[a..b]) ?? ""
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 12
+}
+
+priv fn parse_plain_number(text: str) -> Option<f32> {
+    if text.len() == 0 || text.len() > 64 { return .None }
+    let digits = text.strip_prefix("-") ?? text.clone()
+    let bs: [u8] = digits
+    if bs.len() == 0 || digits == "." { return .None }
+    let dots = 0u64
+    for b in bs {
+        if b == 46 {
+            dots += 1
+            if dots > 1 { return .None }
+        } else if b < 48 || b > 57 {
+            return .None
+        }
+    }
+    let v = std.num.parse_f32(text) ?? return .None
+    if !v.is_finite() { return .None }
+    .Some(v)
+}
+
+/// Parse a CSS length: "12", "12px", "50%", "-4.5px", or "auto".
+pub fn parse_length(text: str) -> Option<Length> {
+    if text.len() > 128 { return .None }
+    let t = text.trim()
+    if t == "auto" { return .Some(.Auto) }
+    if (try t.strip_suffix("%")) is .Ok(num) {
+        let v = parse_plain_number(num) ?? return .None
+        return .Some(.Pct(v))
+    }
+    let num = t.strip_suffix("px") ?? t.clone()
+    let v = parse_plain_number(num) ?? return .None
+    .Some(.Px(v))
+}
+
+priv fn skip_ws(bs: [u8], pos: u64, end: u64) -> u64 {
+    let i = pos
+    while i < end && is_ascii_ws(bs[i]) { i += 1 }
+    i
+}
+
+priv fn next_word_span(bs: [u8], start: u64, end: u64) -> Option<(u64, u64)> {
+    let s = skip_ws(bs, start, end)
+    if s >= end { return .None }
+    let depth = 0u64
+    for i in s..end {
+        let b = bs[i]
+        if b == 40 {
+            depth += 1
+            if depth > 8 { return .None }
+        } else if b == 41 {
+            if depth == 0 { return .None }
+            depth -= 1
+        } else if is_ascii_ws(b) && depth == 0 {
+            return .Some((s, i))
+        }
+    }
+    if depth == 0 { .Some((s, end)) } else { .None }
+}
+
+priv fn parse_simple_track(word: str) -> Option<TrackSize> {
+    let ts = match word {
+        "auto" => TrackSize.Auto,
+        "min-content" => TrackSize.MinContent,
+        "max-content" => TrackSize.MaxContent,
+        _ => {
+            if (try word.strip_suffix("fr")) is .Ok(fr) {
+                let v = parse_plain_number(fr) ?? return .None
+                TrackSize.Fr(v)
+            } else {
+                match parse_length(word) {
+                    .Some(.Px(v)) => TrackSize.Px(v),
+                    .Some(.Pct(v)) => TrackSize.Pct(v),
+                    _ => return .None
+                }
+            }
+        }
+    }
+    match ts {
+        .Px(v) | .Pct(v) | .Fr(v) => if v < 0.0 || !v.is_finite() { return .None },
+        _ => ()
+    }
+    .Some(ts)
+}
+
+priv fn parse_track(word: str) -> Option<TrackSize> {
+    if (try word.strip_prefix("minmax(")) is .Ok(body) {
+        let inner = body.strip_suffix(")") ?? return .None
+        let comma = inner.find(",") ?? return .None
+        let min_s = str_slice(inner, 0, comma).trim()
+        let max_s = str_slice(inner, comma + 1, inner.len()).trim()
+        if min_s.starts_with("minmax(") || max_s.starts_with("minmax(") { return .None }
+        let tmin = match parse_simple_track(min_s) ?? return .None {
+            .Px(v) => TrackMin.Px(v),
+            .Pct(v) => TrackMin.Pct(v),
+            .Auto => TrackMin.Auto,
+            .MinContent => TrackMin.MinContent,
+            .MaxContent => TrackMin.MaxContent,
+            _ => return .None
+        }
+        let tmax = match parse_simple_track(max_s) ?? return .None {
+            .Px(v) => TrackMax.Px(v),
+            .Pct(v) => TrackMax.Pct(v),
+            .Fr(v) => TrackMax.Fr(v),
+            .Auto => TrackMax.Auto,
+            .MinContent => TrackMax.MinContent,
+            .MaxContent => TrackMax.MaxContent,
+            _ => return .None
+        }
+        return .Some(.MinMax(tmin, tmax))
+    }
+    parse_simple_track(word)
+}
+
+priv fn track_has_fixed(ts: TrackSize) -> bool {
+    match ts {
+        .Px(_) | .Pct(_) => true,
+        .MinMax(lo, hi) => (lo is .Px(_) | .Pct(_)) || (hi is .Px(_) | .Pct(_)),
+        _ => false
+    }
+}
+
+priv fn valid_auto_repeat_size(ts: TrackSize) -> bool {
+    match ts {
+        .Px(v) => v.is_finite() && v >= MIN_AUTO_REPEAT_PX,
+        .Pct(v) => v.is_finite() && v >= MIN_AUTO_REPEAT_PERCENT,
+        .MinMax(lo, hi) => {
+            let min_ok = match lo {
+                .Px(v) => v.is_finite() && v >= MIN_AUTO_REPEAT_PX,
+                .Pct(v) => v.is_finite() && v >= MIN_AUTO_REPEAT_PERCENT,
+                _ => false
+            }
+            let max_ok = match hi {
+                .Px(v) => v.is_finite() && v >= MIN_AUTO_REPEAT_PX,
+                .Pct(v) => v.is_finite() && v >= MIN_AUTO_REPEAT_PERCENT,
+                _ => false
+            }
+            min_ok || max_ok
+        },
+        _ => false
+    }
+}
+
+/// Parse a CSS grid track list ("1fr 2fr 200px", "repeat(3, 1fr)", "minmax(200px, 1fr) auto").
+pub fn parse_grid_tracks(text: str) -> Option<Vec<GridTrack>> {
+    if text.len() > MAX_GRID_TEMPLATE_BYTES { return .None }
+    let max_t = MAX_GRID_TRACKS.to_u64()
+    let bs: [u8] = text
+    let end = bs.len()
+    let pos = skip_ws(bs, 0, end)
+    if pos >= end { return .None }
+    let out: Vec<GridTrack> = []
+    let total = 0u64
+    let has_auto = false
+    let tokens = 0u64
+    while pos < end {
+        tokens += 1
+        if tokens > MAX_GRID_TOKENS { return .None }
+        let (ws, we) = next_word_span(bs, pos, end) ?? return .None
+        let word = str_slice(text, ws, we)
+        pos = skip_ws(bs, we, end)
+        if (try word.strip_prefix("repeat(")) is .Ok(body) {
+            let inner = body.strip_suffix(")") ?? return .None
+            let comma = inner.find(",") ?? return .None
+            let count_s = str_slice(inner, 0, comma).trim()
+            let sizes_s = str_slice(inner, comma + 1, inner.len()).trim()
+            if sizes_s.is_empty() { return .None }
+            let rep = match count_s {
+                "auto-fill" => GridRepeat.AutoFill,
+                "auto-fit" => GridRepeat.AutoFit,
+                _ => {
+                    let n = std.num.parse_u64(count_s) ?? return .None
+                    if n < 1 || n > max_t { return .None }
+                    GridRepeat.Count(n.to_u16())
+                }
+            }
+            let list: Vec<TrackSize> = []
+            let sbs: [u8] = sizes_s
+            let send = sbs.len()
+            let spos = skip_ws(sbs, 0, send)
+            while spos < send {
+                if list.len() >= max_t { return .None }
+                let (sws, swe) = next_word_span(sbs, spos, send) ?? return .None
+                list.push(parse_track(str_slice(sizes_s, sws, swe)) ?? return .None)
+                spos = skip_ws(sbs, swe, send)
+            }
+            let added = match rep {
+                .Count(n) => n.to_u64().saturating_mul(list.len()),
+                .AutoFill | .AutoFit => {
+                    if has_auto { return .None }
+                    has_auto = true
+                    list.len()
+                }
+            }
+            total = total.saturating_add(added)
+            if total > max_t { return .None }
+            out.push(.Repeat(rep, list))
+        } else {
+            total = total.saturating_add(1)
+            if total > max_t { return .None }
+            out.push(.Size(parse_track(word) ?? return .None))
+        }
+    }
+    if has_auto {
+        for entry in out {
+            match entry {
+                .Size(ts) => { if !track_has_fixed(ts) { return .None } },
+                .Repeat(.Count(_), list) => {
+                    for ts in list { if !track_has_fixed(ts) { return .None } }
+                },
+                .Repeat(.AutoFill | .AutoFit, list) => {
+                    for ts in list {
+                        if !track_has_fixed(ts) || !valid_auto_repeat_size(ts) { return .None }
+                    }
+                }
+            }
+        }
+    }
+    .Some(out)
+}
+
+priv fn pos_finite(v: f32) -> f32 { if v.is_finite() && v > 0.0 { v } else { 0.0f32 } }
+priv fn floor_finite(v: f32, floor: f32) -> f32 { if v.is_finite() { v.max(floor) } else { floor } }
+
+priv fn definite_bounds(ts: TrackSize) -> (f32, f32) {
+    match ts {
+        .Px(v) => (pos_finite(v), 0.0),
+        .Pct(v) => (0.0, pos_finite(v)),
+        .MinMax(lo, hi) => {
+            let px = 0.0f32
+            let pct = 0.0f32
+            match lo { .Px(v) => px = px.max(pos_finite(v)), .Pct(v) => pct = pct.max(pos_finite(v)), _ => () }
+            match hi { .Px(v) => px = px.max(pos_finite(v)), .Pct(v) => pct = pct.max(pos_finite(v)), _ => () }
+            (px, pct)
+        },
+        _ => (0.0, 0.0)
+    }
+}
+
+priv fn clamp_auto_track(ts: TrackSize, min_px: f32, min_pct: f32) -> TrackSize {
+    match ts {
+        .Px(v) => .Px(floor_finite(v, min_px)),
+        .Pct(v) => .Pct(floor_finite(v, min_pct)),
+        .MinMax(lo, hi) => {
+            let (dpx, dpct) = definite_bounds(ts)
+            if dpx >= min_px || dpct >= min_pct { return ts }
+            let nlo = match lo { .Px(v) => TrackMin.Px(floor_finite(v, min_px)), .Pct(v) => TrackMin.Pct(floor_finite(v, min_pct)), _ => lo }
+            let nhi = match hi { .Px(v) => TrackMax.Px(floor_finite(v, min_px)), .Pct(v) => TrackMax.Pct(floor_finite(v, min_pct)), _ => hi }
+            .MinMax(nlo, nhi)
+        },
+        _ => ts
+    }
+}
+
+/// Defensively clamp grid templates and floor auto-repeat sizes against axis_bound,
+/// matching crates/isocast-engine/src/layout.rs:template.
+pub fn clamp_grid_template(specs: [GridTrack], axis_bound: f32) -> Vec<GridTrack> {
+    let max_t = MAX_GRID_TRACKS.to_u64()
+    let auto_repeats = 0u64
+    let non_auto = 0u64
+    let all_fixed = true
+    for entry in specs {
+        match entry {
+            .Size(ts) => { non_auto = non_auto.saturating_add(1); all_fixed = all_fixed && track_has_fixed(ts) },
+            .Repeat(.Count(n), list) => {
+                non_auto = non_auto.saturating_add(n.to_u64().saturating_mul(list.len()))
+                for ts in list { all_fixed = all_fixed && track_has_fixed(ts) }
+            },
+            .Repeat(.AutoFill | .AutoFit, list) => {
+                auto_repeats += 1
+                for ts in list { all_fixed = all_fixed && track_has_fixed(ts) }
+            }
+        }
+    }
+    if auto_repeats > 1 || (auto_repeats == 1 && !all_fixed) { return [] }
+    let auto_budget = max_t.saturating_sub(non_auto)
+    let rem_fixed = max_t
+    let out: Vec<GridTrack> = []
+    for entry in specs {
+        match entry {
+            .Size(ts) => {
+                if rem_fixed == 0 { continue }
+                rem_fixed -= 1
+                out.push(.Size(ts))
+            },
+            .Repeat(.Count(n), list) => {
+                if n == 0 || list.is_empty() || rem_fixed == 0 { continue }
+                let take = std.num.min(list.len(), rem_fixed)
+                let count = std.num.min(n.to_u64(), rem_fixed / take)
+                rem_fixed -= count * take
+                let sub: Vec<TrackSize> = []
+                for i in 0..take { sub.push(list[i]) }
+                out.push(.Repeat(.Count(count.to_u16()), sub))
+            },
+            .Repeat(rep, list) => {
+                if list.is_empty() || auto_budget == 0 { continue }
+                let take = std.num.min(list.len(), auto_budget)
+                let max_reps = std.num.max(auto_budget / take, 1).to_f32()
+                let sum_px = 0.0f32
+                let sum_pct = 0.0f32
+                for i in 0..take {
+                    let (px, pct) = definite_bounds(list[i])
+                    sum_px += px; sum_pct += pct
+                }
+                let min_rep_px = if axis_bound.is_finite() && axis_bound > 0.0 {
+                    (axis_bound / max_reps).max(MIN_AUTO_REPEAT_PX)
+                } else { MIN_AUTO_REPEAT_PX }
+                let min_rep_pct = (100.0 / max_reps).max(MIN_AUTO_REPEAT_PERCENT)
+                let (fl_px, fl_pct) = if sum_px >= min_rep_px || sum_pct >= min_rep_pct {
+                    (MIN_AUTO_REPEAT_PX, MIN_AUTO_REPEAT_PERCENT)
+                } else {
+                    ((min_rep_px / take.to_f32()).max(MIN_AUTO_REPEAT_PX),
+                     (min_rep_pct / take.to_f32()).max(MIN_AUTO_REPEAT_PERCENT))
+                }
+                let clamped: Vec<TrackSize> = []
+                for i in 0..take { clamped.push(clamp_auto_track(list[i], fl_px, fl_pct)) }
+                let out_rep = if !axis_bound.is_finite() || (axis_bound < 1.0 && sum_px < MIN_AUTO_REPEAT_PX) {
+                    GridRepeat.Count(1)
+                } else { rep }
+                out.push(.Repeat(out_rep, clamped))
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_grid_place(text: str) -> Option<GridPlace> {
+    let max_l = MAX_GRID_TRACKS.to_i64()
+    let t = text.trim()
+    if t == "auto" { return .Some(.Auto) }
+    if (try t.strip_prefix("span ")) is .Ok(sp) {
+        let n = std.num.parse_u64(sp.trim()) ?? return .None
+        if n < 1 || n > MAX_GRID_TRACKS.to_u64() { return .None }
+        return .Some(.Span(n.to_u16()))
+    }
+    let n = std.num.parse_i64(t) ?? return .None
+    if n == 0 || n < -max_l || n > max_l { return .None }
+    .Some(.Line(n.to_i16()))
+}
+
+/// Parse a CSS grid line placement ("2", "-1", "1 / 3", "span 2", "2 / span 3").
+pub fn parse_grid_line(text: str) -> Option<GridLine> {
+    if text.len() > 128 { return .None }
+    if (try text.find("/")) is .Ok(slash) {
+        let left = str_slice(text, 0, slash)
+        let right = str_slice(text, slash + 1, text.len())
+        if (try right.find("/")).is_ok() { return .None }
+        let s = parse_grid_place(left) ?? return .None
+        let e = parse_grid_place(right) ?? return .None
+        return .Some(GridLine { start: s, end: e })
+    }
+    let s = parse_grid_place(text) ?? return .None
+    .Some(GridLine { start: s, end: .Auto })
+}
+
+pub fn grid_line_from_int(line: i64) -> Option<GridLine> {
+    let max_l = MAX_GRID_TRACKS.to_i64()
+    if line == 0 || line < -max_l || line > max_l { return .None }
+    .Some(GridLine { start: .Line(line.to_i16()), end: .Auto })
+}
+
+// --- Legacy Tree solver (unchanged public API) ---
 
 priv fn resolve(l: Length, available: f32, auto: f32) -> f32 {
     match l {
@@ -97,7 +490,6 @@ pub fn Tree.solve(tree: Tree, root: u64, viewport_w: f32, viewport_h: f32) -> Ve
 priv fn weight(l: Length) -> f32 {
     match l { .Fr(x) => size(x), .Auto => 1.0, .Px(_) | .Pct(_) => 0.0 }
 }
-// Track starts include one trailing gap, subtracted once from a spanned extent.
 priv fn tracks(spec: [Length], n: u64, total: f32, gap: f32) -> Vec<f32> {
     let free = total - gap * n.saturating_sub(1).to_f32()
     let units = (n - spec.len()).to_f32()
@@ -116,8 +508,6 @@ priv fn tracks(spec: [Length], n: u64, total: f32, gap: f32) -> Vec<f32> {
     starts
 }
 
-/// Sparse row-major placement: once a row is passed, only the bottom of each
-/// occupied column matters. Missing rows are implicit, equal-weight tracks.
 priv fn grid(tree: Tree, ids: [u64], g: Grid, b: Rect, mut boxes: Vec<Rect>) fails { Error } {
     let cols = std.num.max(g.columns.len(), 1)
     let rows = g.rows.len()
@@ -160,7 +550,7 @@ priv fn grid(tree: Tree, ids: [u64], g: Grid, b: Rect, mut boxes: Vec<Rect>) fai
     cross: Length, low: f32, high: f32, ratio: f32, align: Align, frozen: bool = false
 }
 priv fn measure(id: u64, s: Style, b: Rect, f: Flex) -> ItemSize {
-    let col = f.direction is .Column
+    let col = f.direction is .Column | .ColumnReverse
     let main = if col { s.h } else { s.w }
     let cross = if col { s.w } else { s.h }
     let lo = if col { s.min_h } else { s.min_w }
@@ -180,7 +570,6 @@ priv fn cross_size(m: ItemSize, available: f32, line: f32) -> f32 {
     let auto = if m.ratio > 0.0 { m.main / m.ratio } else if m.align is .Stretch { line } else { 0.0f32 }
     constrain(resolve(m.cross, available, auto), m.low, m.high)
 }
-// Redistribute after a bound freezes an item. Each non-final pass freezes at least one.
 priv fn distribute(mut items: Vec<ItemSize>, space: f32) -> f32 {
     let free = space
     for m in items { free -= m.main }
@@ -207,7 +596,7 @@ priv fn distribute(mut items: Vec<ItemSize>, space: f32) -> f32 {
 }
 priv fn spacing(j: Justify, free: f32, count: f32) -> (f32, f32) {
     match j {
-        .Start => (0.0, 0.0), .Center => (free * 0.5, 0.0), .End => (free, 0.0),
+        .Start | .FlexStart | .Stretch => (0.0, 0.0), .Center => (free * 0.5, 0.0), .End | .FlexEnd => (free, 0.0),
         .SpaceBetween => (0.0, free / (count - 1.0).max(1.0)),
         .SpaceAround => (free * 0.5 / count, free / count),
         .SpaceEvenly => (free / (count + 1.0), free / (count + 1.0))
@@ -215,7 +604,7 @@ priv fn spacing(j: Justify, free: f32, count: f32) -> (f32, f32) {
 }
 priv struct Line { items: Vec<ItemSize>, height: f32, stretch: bool, free: f32 }
 priv fn flex(tree: Tree, ids: [u64], f: Flex, bounds: Rect, mut boxes: Vec<Rect>) {
-    let swap = f.direction is .Column
+    let swap = f.direction is .Column | .ColumnReverse
     let b = oriented(bounds, swap)
     let gap = size(f.gap)
     let i = 0u64
@@ -247,7 +636,6 @@ priv fn flex(tree: Tree, ids: [u64], f: Flex, bounds: Rect, mut boxes: Vec<Rect>
         if lines.len() > 0 { remaining -= gap }
         lines.push(Line { items, height, stretch, free })
     }
-    // Auto cross sizes share leftover space even when every line lacks an intrinsic size.
     let share = if flexible > 0 { remaining.max(0.0) / flexible.to_f32() } else { 0.0f32 }
     let y = b.y
     for line in lines {
@@ -257,7 +645,7 @@ priv fn flex(tree: Tree, ids: [u64], f: Flex, bounds: Rect, mut boxes: Vec<Rect>
         for m in line.items {
             let cross = cross_size(m, b.h, h)
             let offset = match m.align {
-                .Start | .Stretch => 0.0f32, .Center => (h - cross) * 0.5, .End => h - cross
+                .Start | .FlexStart | .Stretch | .Baseline => 0.0f32, .Center => (h - cross) * 0.5, .End | .FlexEnd => h - cross
             }
             boxes[m.id] = oriented(rect(x, y + offset, m.main, cross), swap)
             x += m.main + gap + extra
@@ -265,6 +653,8 @@ priv fn flex(tree: Tree, ids: [u64], f: Flex, bounds: Rect, mut boxes: Vec<Rect>
         y += h + gap
     }
 }
+
+// --- Tests ---
 
 test "wrapped stretch, space-around and nested absolute placement" {
     let t = Tree { nodes: [
@@ -357,4 +747,120 @@ test "invalid arenas and hostile dimensions fail closed" {
     t.nodes[1].layout = .Grid(Grid {})
     t.nodes[0].style.col_span = std.u64.MAX
     assert (try t.solve(1, 1.0, 1.0)) is .Err(.GridLimit)
+}
+
+test "css length, track list and grid line parsers match protocol tests" {
+    assert parse_length("50%") == .Some(.Pct(50.0))
+    assert parse_length("12px") == .Some(.Px(12.0))
+    assert parse_length(" auto ") == .Some(.Auto)
+    assert parse_length("-4.5px") == .Some(.Px(-4.5))
+    assert parse_length("50 %") is .None
+    for bad in ["", "px", "1e3", "inf", "NaN", "12em", "1.2.3", "."] {
+        assert parse_length(bad) is .None
+    }
+    assert parse_length("99999999999999999999999999999999999999999999999999px") is .None
+    assert parse_grid_tracks("1fr 2fr 200px") is .Some(_)
+    assert parse_grid_tracks("repeat(3, 1fr)") is .Some(_)
+    assert parse_grid_tracks("minmax(200px, 1fr) auto 25%") is .Some(_)
+    assert parse_grid_tracks("repeat(auto-fill, minmax(100px, 1fr) 10px)") is .Some(_)
+    assert parse_grid_tracks("repeat(1000, 1px)") is .Some(_)
+    assert parse_grid_tracks("repeat(500, 1px 1px)") is .Some(_)
+    for bad in [
+        "", "1fr 2xx", "repeat(0, 1fr)", "repeat(3)", "minmax(1fr, 2fr)", "(1fr", "1fr)", "-1fr",
+        "repeat(2, 1fr), 1fr", "repeat(2, 1fr)100px", "minmax(0, minmax(0, 1fr))",
+        "repeat(1001, 1fr)", "repeat(40000, 1px 1px)", "repeat(auto-fill, 0px)",
+        "repeat(auto-fill, 0.99px)", "repeat(auto-fill, 0.01%)", "repeat(auto-fill, 1fr)"
+    ] {
+        assert parse_grid_tracks(bad) is .None
+    }
+    assert parse_grid_line("1 / 3") == .Some(GridLine { start: .Line(1), end: .Line(3) })
+    assert parse_grid_line("span 2") == .Some(GridLine { start: .Span(2), end: .Auto })
+    assert parse_grid_line("2 / span 3") == .Some(GridLine { start: .Line(2), end: .Span(3) })
+    assert parse_grid_line("-1") == .Some(GridLine { start: .Line(-1), end: .Auto })
+    assert grid_line_from_int(0) is .None && grid_line_from_int(1001) is .None
+    for bad in ["0", "span 0", "a / b", "1 / 2 / 3", "span", "1001", "-1001", "span 1001"] {
+        assert parse_grid_line(bad) is .None
+    }
+}
+
+test "css engine regression tests: grid minmax/percent/abs-cell, wrap-height, picture-flex, baseline, partial flex" {
+    // grid-minmax: minmax(48px, 150px) 1fr -> 150 + 490 on 640x360
+    let gm = CssTree { nodes: [
+        CssNode { style: CssStyle { display: .Grid, size_w: .Px(640.0), size_h: .Px(360.0),
+            grid_template_columns: parse_grid_tracks("minmax(48px,150px) 1fr") ?? [],
+            grid_template_rows: parse_grid_tracks("1fr") ?? [] }, children: [1, 2] },
+        CssNode {}, CssNode {}
+    ] }
+    let gmb = gm.solve(0, 640.0, 360.0)?
+    assert gmb[1] == rect(0.0, 0.0, 150.0, 360.0) && gmb[2] == rect(150.0, 0.0, 490.0, 360.0)
+
+    // grid-percent: auto 1fr, first child width 80% -> 410 width, second starts at 512
+    let gp = CssTree { nodes: [
+        CssNode { style: CssStyle { display: .Grid, size_w: .Px(640.0), size_h: .Px(360.0),
+            grid_template_columns: parse_grid_tracks("auto 1fr") ?? [],
+            grid_template_rows: parse_grid_tracks("1fr") ?? [] }, children: [1, 2] },
+        CssNode { style: CssStyle { size_w: .Pct(80.0) } },
+        CssNode {}
+    ] }
+    let gpb = gp.solve(0, 640.0, 360.0)?
+    assert gpb[1] == rect(0.0, 0.0, 410.0, 360.0) && gpb[2] == rect(512.0, 0.0, 128.0, 360.0)
+
+    // absolute-cell: 2x2 grid, absolute child at 2/3, 2/3, inset 0 -> (320, 180, 320, 180)
+    let ac = CssTree { nodes: [
+        CssNode { style: CssStyle { display: .Grid, size_w: .Px(640.0), size_h: .Px(360.0),
+            grid_template_columns: parse_grid_tracks("1fr 1fr") ?? [],
+            grid_template_rows: parse_grid_tracks("1fr 1fr") ?? [] }, children: [1] },
+        CssNode { style: CssStyle { position: .Absolute,
+            grid_column: parse_grid_line("2 / 3") ?? GridLine {},
+            grid_row: parse_grid_line("2 / 3") ?? GridLine {},
+            inset: Sides { top: .Px(0.0), right: .Px(0.0), bottom: .Px(0.0), left: .Px(0.0) } } }
+    ] }
+    let acb = ac.solve(0, 640.0, 360.0)?
+    assert acb[1] == rect(320.0, 180.0, 320.0, 180.0)
+
+    // wrap-height: two 100x32 children in width 150 wrapping flex gap 8 -> height 72, block sibling at y=72
+    let wh = CssTree { nodes: [
+        CssNode { style: CssStyle { display: .Block, size_w: .Px(640.0), size_h: .Px(360.0) }, children: [1, 4] },
+        CssNode { style: CssStyle { display: .Flex, flex_wrap: true, size_w: .Px(150.0), gap_w: .Px(8.0), gap_h: .Px(8.0) }, children: [2, 3] },
+        CssNode { style: CssStyle { size_w: .Px(100.0), size_h: .Px(32.0) } },
+        CssNode { style: CssStyle { size_w: .Px(100.0), size_h: .Px(32.0) } },
+        CssNode { style: CssStyle { size_w: .Px(40.0), size_h: .Px(40.0) } }
+    ] }
+    let whb = wh.solve(0, 640.0, 360.0)?
+    assert whb[1].h == 72.0 && whb[4].y == 72.0
+
+    // picture-flex: 160x90 replaced picture beside 64x42 box in 640x360 flex row -> 582 and 58
+    let pf = CssTree { nodes: [
+        CssNode { style: CssStyle { display: .Flex, size_w: .Px(640.0), size_h: .Px(360.0) }, children: [1, 2] },
+        CssNode { style: CssStyle { item_is_replaced: true, min_w: .Px(0.0), min_h: .Px(0.0) },
+            leaf: .Picture { has_natural: true, w: 160.0, h: 90.0 } },
+        CssNode { style: CssStyle { size_w: .Px(64.0), size_h: .Px(42.0) } }
+    ] }
+    let pfb = pf.solve(0, 640.0, 360.0)?
+    assert pfb[1] == rect(0.0, 0.0, 582.0, 360.0) && pfb[2] == rect(582.0, 0.0, 58.0, 42.0)
+
+    // flex-baseline, partial-grow, adjacent-margins
+    let fb = CssTree { nodes: [
+        CssNode { style: CssStyle { display: .Flex, size_w: .Px(640.0), size_h: .Px(360.0), align_items: .Some(.Baseline) }, children: [1, 2] },
+        CssNode { style: CssStyle { size_w: .Px(80.0), size_h: .Px(48.0) } },
+        CssNode { style: CssStyle { size_w: .Px(52.0), size_h: .Px(76.0) } }
+    ] }
+    let fbb = fb.solve(0, 640.0, 360.0)?
+    assert fbb[1].y == 28.0 && fbb[2].y == 0.0
+
+    let pg = CssTree { nodes: [
+        CssNode { style: CssStyle { display: .Flex, size_w: .Px(640.0), size_h: .Px(360.0), gap_w: .Px(24.0), gap_h: .Px(24.0) }, children: [1, 2] },
+        CssNode { style: CssStyle { flex_basis: .Px(0.0), flex_grow: 0.5, size_h: .Px(40.0) } },
+        CssNode { style: CssStyle { size_w: .Px(80.0), size_h: .Px(40.0) } }
+    ] }
+    let pgb = pg.solve(0, 640.0, 360.0)?
+    assert pgb[1].w == 244.0
+
+    let am = CssTree { nodes: [
+        CssNode { style: CssStyle { display: .Block, size_w: .Px(640.0), size_h: .Px(360.0) }, children: [1, 2] },
+        CssNode { style: CssStyle { size_h: .Px(40.0), margin: Margin { top: .Px(10.0), right: .Px(10.0), bottom: .Px(10.0), left: .Px(10.0) } } },
+        CssNode { style: CssStyle { size_h: .Px(40.0), margin: Margin { top: .Px(10.0), right: .Px(10.0), bottom: .Px(10.0), left: .Px(10.0) } } }
+    ] }
+    let amb = am.solve(0, 640.0, 360.0)?
+    assert amb[1].y == 10.0 && amb[2].y == 60.0
 }

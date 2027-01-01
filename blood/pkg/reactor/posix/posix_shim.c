@@ -42,7 +42,8 @@ typedef struct {
 } Event;
 
 typedef struct {
-    int fd, kind, local, armed, want, turn;
+    int fd, kind, local, armed, want, turn, backoff;
+    int64_t retry;
     uint64_t id;
     struct sockaddr_un path;
     struct stat node;
@@ -50,6 +51,7 @@ typedef struct {
 typedef struct {
     _Atomic uint64_t state, owner;
     int queue, waker, pending_error;
+    int64_t retry;
     uint32_t cap, next;
     Slot *slots;
 } Loop;
@@ -125,6 +127,7 @@ int blood_reactor_open(uint64_t owner, uint32_t cap, uint64_t *key) {
         q->slots = calloc(cap, sizeof(Slot));
         if (!q->slots) goto failed;
         q->pending_error = 0;
+        q->retry = 0;
         q->next = 0;
         q->cap = cap;
 #ifdef __APPLE__
@@ -206,7 +209,7 @@ int blood_reactor_interest(uint64_t key, uint64_t id, int mask) {
     Slot *s = slot(q, id);
     if (!s) return INVALID;
     if (!s->kind || (mask & ~3) || (s->kind == LISTEN && (mask & WRITE))) return BAD;
-    int rc = arm(q, s, s->kind == DIAL ? WRITE : mask);
+    int rc = s->retry ? 0 : arm(q, s, s->kind == DIAL ? WRITE : mask);
     if (!rc) s->want = mask;
     return rc;
 }
@@ -222,6 +225,20 @@ static Slot *reserve(Loop *q) {
         return &q->slots[i];
     }
     return NULL;
+}
+
+/* A peer can vanish without a FIN. Keepalive is best effort; a kernel
+ * declining a tuning option must not reject an otherwise usable socket. */
+static void keepalive(int fd) {
+    const int on = 1, idle = 10, interval = 1, probes = 3;
+    (void)setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
+#ifdef __APPLE__
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, sizeof(idle));
+#else
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+#endif
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval));
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &probes, sizeof(probes));
 }
 
 static int configure(int fd, int tcp, const Options *o) {
@@ -304,6 +321,16 @@ int blood_reactor_add(uint64_t key, int kind, const Address *a, const char *path
     return 0;
 }
 
+int blood_reactor_peer(uint64_t key, uint64_t id, Address *a) {
+    Slot *s = slot(lookup(key), id);
+    if (!s || s->local || s->kind != STREAM) return INVALID;
+    Name x = {0};
+    socklen_t len = sizeof(x);
+    if (getpeername(s->fd, &x.sa, &len)) return status(errno);
+    decode(&x, a);
+    return 0;
+}
+
 int blood_reactor_info(uint64_t key, uint64_t id, Address *a, Options *o, char *path, size_t cap) {
     Slot *s = slot(lookup(key), id);
     if (!s) return INVALID;
@@ -381,6 +408,30 @@ int blood_reactor_recv(uint64_t key, uint64_t id, int udp, Address *addr, void *
     return 0;
 }
 
+static int64_t now_ns(void);
+
+/* A level-triggered listener can stay readable throughout resource
+ * exhaustion. Suspend only that filter; existing streams still run. */
+static void defer_accept(Loop *q, Slot *s) {
+    if (s->backoff < 200) s->backoff = s->backoff ? 2 * s->backoff : 50;
+    (void)arm(q, s, 0);
+    s->retry = now_ns() + (int64_t)s->backoff * 1000000;
+    if (!q->retry || s->retry < q->retry) q->retry = s->retry;
+}
+
+static void resume_accepts(Loop *q, int64_t now) {
+    if (!q->retry || now < q->retry) return;
+    q->retry = 0;
+    for (uint32_t i = 0; i < q->cap; ++i) {
+        Slot *s = &q->slots[i];
+        if (!s->id || !s->retry) continue;
+        if (s->retry <= now) {
+            s->retry = 0;
+            if (arm(q, s, s->want)) defer_accept(q, s);
+        } else if (!q->retry || s->retry < q->retry) q->retry = s->retry;
+    }
+}
+
 /* At most one event per kernel record, including on Linux when both directions
  * are ready. Alternate level-triggered directions so a one-entry batch is fair. */
 static int ready(Loop *q, uint64_t id, int mask, int hup, int error, Event *ev) {
@@ -394,7 +445,7 @@ static int ready(Loop *q, uint64_t id, int mask, int hup, int error, Event *ev) 
         return 0;
     }
     Slot *s = slot(q, id);
-    if (!s || !s->armed) return BLOCK;
+    if (!s || !s->armed || s->retry) return BLOCK;
     if (s->kind == LISTEN) {
 #ifdef __APPLE__
         int fd = accept(s->fd, NULL, NULL);
@@ -402,12 +453,10 @@ static int ready(Loop *q, uint64_t id, int mask, int hup, int error, Event *ev) 
         int fd = accept4(s->fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
 #endif
         if (fd < 0) {
-            if (errno != EMFILE && errno != ENFILE)
-                return errno == ECONNABORTED ? BLOCK : status(errno);
-            /* A level-triggered listener remains readable until an fd opens.
-             * Back off on process/system-wide exhaustion; keep serving peers. */
-            const struct timespec delay = {0, 10000000};
-            nanosleep(&delay, NULL);
+            /* One accept per readiness record. The next record retries
+             * an interrupted accept or a connection lost in the backlog. */
+            if (status(errno) != BLOCK && errno != ECONNRESET && errno != ECONNABORTED)
+                defer_accept(q, s);
             return BLOCK;
         }
         /* accept returns the lowest free descriptor. Leave headroom for
@@ -416,22 +465,26 @@ static int ready(Loop *q, uint64_t id, int mask, int hup, int error, Event *ev) 
         if (s->local && !getrlimit(RLIMIT_NOFILE, &limit) &&
             limit.rlim_cur != RLIM_INFINITY && (rlim_t)fd + 8 >= limit.rlim_cur) {
             close(fd);
+            defer_accept(q, s);
             return BLOCK;
         }
         Options options = {.nodelay = 1};
         int rc = configure(fd, !s->local, &options);
-#ifdef __APPLE__
-        /* A stale-path probe may have disconnected before accept. Darwin
-         * rejects SO_NOSIGPIPE on that socket; retire just that peer. */
-        if (s->local && rc == EINVAL) { close(fd); return BLOCK; }
-#endif
         if (!rc && s->local) rc = blood_ipc_peer(fd, &ev->uid, &ev->gid, &ev->pid);
-        if (rc) { close(fd); return rc == EACCES ? BLOCK : rc; }
+        /* A reset can race any step from accept through registration.
+         * Reject only that child, including an unverified local peer. */
+        if (rc) {
+            close(fd);
+            if (rc == ENOMEM || rc == ENOBUFS || rc == EMFILE || rc == ENFILE) defer_accept(q, s);
+            return BLOCK;
+        }
+        if (!s->local) keepalive(fd);
         Slot *client = reserve(q);
-        if (!client) { close(fd); return FULL; }
+        if (!client) { close(fd); defer_accept(q, s); return BLOCK; }
         client->fd = fd; client->kind = STREAM; client->local = s->local;
         rc = arm(q, client, READ);
-        if (rc) { retire(client); return rc; }
+        if (rc) { retire(client); defer_accept(q, s); return BLOCK; }
+        s->backoff = 0;
         ev->tag = ACCEPTED; ev->listener = id; ev->conn = client->id; ev->local = s->local;
         return 0;
     }
@@ -477,18 +530,20 @@ int blood_reactor_wait(uint64_t key, int ms, Event *out, size_t cap, uint64_t *c
     if (!cap) return BAD;
     if (q->pending_error) { int error = q->pending_error; q->pending_error = 0; return error; }
     int limit = cap > BATCH ? BATCH : (int)cap;
-    int64_t deadline = ms > 0 ? now_ns() + (int64_t)ms * 1000000 : 0;
+    int64_t deadline = ms < 0 ? INT64_MAX : now_ns() + (int64_t)ms * 1000000;
     *count = 0;
     for (;;) {
-        int64_t left = ms > 0 ? deadline - now_ns() : 0;
-        if (left < 0) left = 0;
+        int64_t now = now_ns();
+        resume_accepts(q, now);
+        int64_t until = q->retry && q->retry < deadline ? q->retry : deadline;
+        int64_t left = until > now ? until - now : 0;
 #ifdef __APPLE__
         struct kevent batch[BATCH];
         struct timespec ts = {left / 1000000000, left % 1000000000};
-        int n = kevent(q->queue, NULL, 0, batch, limit, ms < 0 ? NULL : &ts);
+        int n = kevent(q->queue, NULL, 0, batch, limit, until == INT64_MAX ? NULL : &ts);
 #else
         struct epoll_event batch[BATCH];
-        int n = epoll_wait(q->queue, batch, limit, ms < 0 ? -1 : (int)((left + 999999) / 1000000));
+        int n = epoll_wait(q->queue, batch, limit, until == INT64_MAX ? -1 : (int)((left + 999999) / 1000000));
 #endif
         if (n < 0 && errno != EINTR) return errno;
         for (int i = 0; i < n; ++i) {
@@ -508,7 +563,7 @@ int blood_reactor_wait(uint64_t key, int ms, Event *out, size_t cap, uint64_t *c
         }
         if (*count) return 0;
         if (q->pending_error) { int e = q->pending_error; q->pending_error = 0; return e; }
-        if (!n || ms == 0 || (ms > 0 && now_ns() >= deadline)) {
+        if (ms == 0 || (ms > 0 && now_ns() >= deadline)) {
             out[0] = (Event){.tag = TIMEOUT};
             *count = 1;
             return 0;
