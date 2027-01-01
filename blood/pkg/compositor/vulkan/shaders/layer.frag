@@ -302,6 +302,90 @@ vec4 scale_canvas(FilterPass op, vec2 st) {
     return vec4(clamp(sum.rgb, 0.0, alpha), alpha);
 }
 
+float gradient_ramp(float t, FilterPass op) {
+    int count = int(op.b.w + 0.5);
+    vec2 stops[8];
+    stops[0] = op.c.xy; stops[1] = op.c.zw;
+    stops[2] = op.d.xy; stops[3] = op.d.zw;
+    stops[4] = op.e.xy; stops[5] = op.e.zw;
+    stops[6] = op.f.xy; stops[7] = op.f.zw;
+    vec2 last = stops[0];
+    float out_val = last.y;
+    bool done = (t <= last.x);
+    for (int k = 1; k < 8; ++k) {
+        if (!done && k < count) {
+            vec2 stop = stops[k];
+            if (t <= stop.x) {
+                float span = stop.x - last.x;
+                out_val = (span <= 0.0) ? stop.y : mix(last.y, stop.y, (t - last.x) / span);
+                done = true;
+            } else {
+                last = stop;
+                out_val = last.y;
+            }
+        }
+    }
+    return out_val;
+}
+
+float gradient_coverage(FilterPass op, vec2 pos) {
+    vec2 px = pos - op.a.xy;
+    int si = int(op.b.z + 0.5);
+    bool radial = (si == 1 || si == 3);
+    bool inv = (si >= 2);
+    float t = radial ? (length(px) / op.b.x) : (dot(px, op.a.zw) / op.b.x + 0.5);
+    float m = gradient_ramp(t, op);
+    if (op.b.y > 0.0) {
+        float spread = op.b.y / op.b.x;
+        float sum = 0.0;
+        for (int k = 0; k < 5; ++k) {
+            sum += gradient_ramp(t + (float(k) / 4.0 - 0.5) * spread, op);
+        }
+        m = sum / 5.0;
+    }
+    return inv ? 1.0 - m : m;
+}
+
+vec4 aux_linear(vec2 at, vec2 dims) {
+    ivec2 sz = ivec2(dims);
+    vec2 low = floor(at - 0.5);
+    vec2 high = low + 1.0;
+    vec2 f = at - 0.5 - low;
+    vec4 a = mix(fetchPixel(ivec2(low), sz, false), fetchPixel(ivec2(high.x, low.y), sz, false), f.x);
+    vec4 b = mix(fetchPixel(ivec2(low.x, high.y), sz, false), fetchPixel(ivec2(high), sz, false), f.x);
+    return mix(a, b, f.y);
+}
+
+vec3 lut_texel(int r, int g, int b, int n, int cols) {
+    int ty = b / cols;
+    int tx = b - ty * cols;
+    return fetchPixel(ivec2(tx * n + r, ty * n + g), ivec2(l.width, l.height), false).rgb;
+}
+
+float luma_wipe_level(int kind, vec2 uv0, vec2 size) {
+    vec2 d = abs(uv0 - 0.5);
+    float level = uv0.x;
+    if (kind == 1) level = uv0.y;
+    else if (kind == 2) level = (uv0.x + uv0.y) * 0.5;
+    else if (kind == 3) level = d.x * 2.0;
+    else if (kind == 4) level = d.y * 2.0;
+    else if (kind == 5) level = max(d.x, d.y) * 2.0;
+    else if (kind == 6) level = length((uv0 - 0.5) * size) / max(length(size * 0.5), 1e-6);
+    else if (kind == 7) level = d.x + d.y;
+    else if (kind == 8) {
+        vec2 p = (uv0 - 0.5) * size;
+        level = dot(p, p) == 0.0 ? 0.0 : fract(atan(p.x, -p.y) / 6.28318530718 + 1.0);
+    } else if (kind == 9) level = fract(uv0.y * 8.0);
+    else if (kind == 10) level = fract(uv0.x * 8.0);
+    else if (kind >= 11) {
+        vec2 cells = vec2(8.0, max(roundEven(8.0 * size.y / max(size.x, 1.0)), 1.0));
+        vec2 cell = floor(uv0 * cells);
+        int odd = (int(cell.x) + int(cell.y)) & 1;
+        level = (fract(uv0.x * cells.x) + float(odd)) * 0.5;
+    }
+    return level;
+}
+
 // Each invocation reads only already materialized premultiplied pixels.
 // Colour operators alone need straight RGB.
 vec4 filter_stage(FilterPass op, vec2 pos) {
@@ -321,14 +405,112 @@ vec4 filter_stage(FilterPass op, vec2 pos) {
             return vec4(0.0, 0.0, 0.0, 0.0);
         return canvas_load(at, dims);
     }
-    vec4 c = canvas_load(floor(pos), dims);
-    if (code == 5.0) {
-        float m = shape_coverage(op, pos / dims);
+    vec2 at = floor(pos);
+    vec4 c = canvas_load(at, dims);
+    if (code == 13.0) return c;
+    if (code == 14.0) {
+        int ch = int(op.a.x + 0.5);
+        float v = ch == 0 ? dot(c.rgb, vec3(0.2126, 0.7152, 0.0722))
+                : ch == 1 ? c.a
+                : ch == 2 ? c.r
+                : ch == 3 ? c.g
+                : c.b;
+        float m = v >= op.a.y ? 1.0 : 0.0;
+        if (op.a.z > 0.0) m = clamp((v - (op.a.y - op.a.z * 0.5)) / op.a.z, 0.0, 1.0);
+        if (op.a.w > 0.5) m = 1.0 - m;
+        float out_a = clamp(op.b.a * m, 0.0, 1.0);
+        return vec4(op.b.rgb * out_a, out_a);
+    }
+    if (code == 9.0) {
+        vec4 around = canvas_load(at + vec2(1.0, 0.0), dims)
+                    + canvas_load(at - vec2(1.0, 0.0), dims)
+                    + canvas_load(at + vec2(0.0, 1.0), dims)
+                    + canvas_load(at - vec2(0.0, 1.0), dims);
+        vec3 sharp = c.rgb + (c.rgb * around.a - around.rgb * c.a) * op.a.x;
+        return vec4(clamp(sharp, vec3(0.0), vec3(c.a)), c.a);
+    }
+    if (code == 5.0 || code == 10.0) {
+        float m = code == 5.0 ? shape_coverage(op, pos / dims) : gradient_coverage(op, pos);
         if (op.head.w == 0.0) return c * m;
-        ivec2 p = ivec2(clamp(floor(pos), vec2(0.0, 0.0), dims - 1.0));
+        ivec2 p = ivec2(clamp(at, vec2(0.0, 0.0), dims - 1.0));
         vec4 b = texelFetch(maskBase, p, 0);
         float before = b.a > 0.0 ? clamp(c.a / max(b.a, 1e-8), 0.0, 1.0) : 0.0;
         return b * clamp(before + (op.head.w == 1.0 ? m : -m), 0.0, 1.0);
+    }
+    if (code == 11.0) {
+        vec4 sc = c.a > 0.0 ? vec4(c.rgb / c.a, c.a) : vec4(0.0, 0.0, 0.0, 0.0);
+        vec2 uv_m = (pos / dims - 0.5) * op.a.yz + 0.5;
+        vec4 m = aux_linear(uv_m * op.c.xy, op.c.xy);
+        int mode = int(op.head.w + 0.5);
+        float strength = op.a.x;
+        vec3 rgb = sc.rgb;
+        float a = sc.a;
+        if (mode == 0) {
+            vec3 weights = op.b.rgb / max(dot(op.b.rgb, vec3(1.0, 1.0, 1.0)), 1e-6);
+            a = a * (1.0 - strength * (1.0 - dot(m.rgb, weights)));
+        } else if (mode == 1) {
+            a = a * (1.0 - strength * (1.0 - m.a));
+        } else {
+            vec3 tint = m.rgb * op.b.rgb;
+            if (mode == 2) {
+                rgb = rgb * (vec3(1.0 - strength * m.a) + tint * strength);
+            } else if (mode == 3) {
+                rgb = rgb + tint * strength;
+            } else {
+                rgb = rgb - tint * strength;
+            }
+        }
+        vec4 clamped = clamp(vec4(rgb, a), 0.0, 1.0);
+        return vec4(clamped.rgb * clamped.a, clamped.a);
+    }
+    if (code == 12.0) {
+        vec4 sc = c.a > 0.0 ? vec4(c.rgb / c.a, c.a) : vec4(0.0, 0.0, 0.0, 0.0);
+        int n = int(op.a.y + 0.5);
+        int cols = int(op.a.z + 0.5);
+        vec3 span = max(op.c.xyz - op.b.xyz, vec3(1e-6, 1e-6, 1e-6));
+        vec3 t = clamp((sc.rgb - op.b.xyz) / span, 0.0, 1.0);
+        vec3 coord = t * float(n - 1);
+        ivec3 i0 = ivec3(floor(coord));
+        ivec3 i1 = min(i0 + ivec3(1, 1, 1), ivec3(n - 1, n - 1, n - 1));
+        vec3 f = coord - vec3(i0);
+        vec3 c000 = lut_texel(i0.x, i0.y, i0.z, n, cols);
+        vec3 c100 = lut_texel(i1.x, i0.y, i0.z, n, cols);
+        vec3 c010 = lut_texel(i0.x, i1.y, i0.z, n, cols);
+        vec3 c110 = lut_texel(i1.x, i1.y, i0.z, n, cols);
+        vec3 c001 = lut_texel(i0.x, i0.y, i1.z, n, cols);
+        vec3 c101 = lut_texel(i1.x, i0.y, i1.z, n, cols);
+        vec3 c011 = lut_texel(i0.x, i1.y, i1.z, n, cols);
+        vec3 c111 = lut_texel(i1.x, i1.y, i1.z, n, cols);
+        vec3 c00 = mix(c000, c100, f.x);
+        vec3 c10 = mix(c010, c110, f.x);
+        vec3 c01 = mix(c001, c101, f.x);
+        vec3 c11 = mix(c011, c111, f.x);
+        vec3 c0 = mix(c00, c10, f.y);
+        vec3 c1 = mix(c01, c11, f.y);
+        vec3 graded = mix(c0, c1, f.z);
+        vec4 clamped = clamp(vec4(mix(sc.rgb, graded, op.a.x), sc.a), 0.0, 1.0);
+        return vec4(clamped.rgb * clamped.a, clamped.a);
+    }
+    if (code == 20.0) {
+        float mode = op.head.w;
+        float level;
+        if (mode < 0.5) {
+            level = luma_wipe_level(int(op.a.w), pos / dims, dims);
+        } else {
+            ivec2 p = ivec2(clamp(floor(pos), vec2(0.0, 0.0), dims - 1.0));
+            vec4 m = texelFetch(maskBase, p, 0);
+            vec3 mrgb = mode < 1.5 ? (m.rgb / max(m.a, 1e-6)) : m.rgb;
+            level = luma709(mrgb);
+        }
+        level = clamp(op.a.z > 0.5 ? 1.0 - level : level, 0.0, 1.0);
+        float shown;
+        if (mode > 1.5) {
+            shown = level;
+        } else {
+            float t = op.a.x * (1.0 + op.a.y);
+            shown = op.a.y > 0.0 ? clamp((t - level) / op.a.y, 0.0, 1.0) : (level < t ? 1.0 : 0.0);
+        }
+        return c * shown;
     }
     c.rgb /= max(c.a, 1e-6);
     if (code == 4.0) c = correct_color(c, op.a, op.b, op.c, op.d);

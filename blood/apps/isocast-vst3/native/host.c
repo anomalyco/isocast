@@ -249,7 +249,11 @@ static Result supports(void *p, const UID id) {
     (void)p;
     if (!id) return INVALID;
     const uint8_t *ids[] = { IComponent, IAudioProcessor, IEditController, IConnectionPoint, IPluginBase,
-                             IPluginFactory, IPluginFactory2, IPluginFactory3, IPlugView };
+                             IPluginFactory, IPluginFactory2, IPluginFactory3, IPlugView
+#ifdef _WIN32
+                             , IPlugViewContentScaleSupport
+#endif
+    };
     for (size_t i = 0; i < sizeof ids / sizeof *ids; ++i) if (same(id, ids[i])) return OK;
     return REFUSED;
 }
