@@ -1,0 +1,2343 @@
+namespace isocastd_core
+
+// Each mixer owns its dry delay lines. When a filter is off or faults, the
+// consumer keeps the exact latency-aligned dry audio.
+priv struct WasmDelay {
+    pcm: Vec<f32> = [], head: u64 = 0, epoch: u64 = 0, next_abs: Option<i64> = .None,
+}
+
+priv struct WasmTap {
+    order: u64,
+    key: Option<u64> = .None,
+    side: bool = false,
+    pub_id: u64 = 0,
+    pub_off: bool = true,
+    iso_id: u64 = 0,
+    iso_off: bool = true,
+    latency: u64 = 0,
+    prev_pipe: u64 = 0,
+    public: WasmDelay = WasmDelay {},
+    private: WasmDelay = WasmDelay {},
+    pub_wet_id: u64 = 0,
+    pub_wet_epoch: u64 = 0,
+    pub_fade: bool = false,
+    iso_wet_id: u64 = 0,
+    iso_fade: bool = false,
+}
+
+// Combine Cover generation and per-voice monitor->public privacy generation.
+@inline
+priv fn wasm_eff_epoch(cover_epoch: u64, priv_gen: u64) -> u64 {
+    (cover_epoch << 20) | (priv_gen & 0xfffffu64)
+}
+
+// One video frame plus sub-block consumer alignment slack (up to 127 samples
+// when outputs start on different slots), rounded to 128-sample blocks.
+priv fn wasm_pipe_frames(fps: u32) -> u64 {
+    let rate = if fps == 0 { 60u64 } else { fps.to_u64() }
+    let frame = (48000u64 + rate - 1) / rate
+    std.num.min(lead_frames(frame + 128), 4096u64)
+}
+
+priv fn wasm_hold_frames(bus: WasmBus, fps: u32) -> u64 {
+    if bus.has_specs.load(.Acquire) { wasm_pipe_frames(fps) } else { 0u64 }
+}
+
+// Non-live recording/stream/VOD buffer two frames behind pub_feed so a slow
+// encoder drain does not starve the next step. Live inputs grow by one frame
+// via wasm_live_lead so capture headroom stays intact at 24-60 fps.
+priv fn wasm_output_hold(bus: WasmBus, fps: u32, has_live: bool) -> u64 {
+    if !bus.has_specs.load(.Acquire) { return 0u64 }
+    if has_live { return wasm_pipe_frames(fps) }
+    let rate = if fps == 0 { 60u64 } else { fps.to_u64() }
+    let two = (96000u64 + rate - 1) / rate
+    std.num.min(lead_frames(two + 128), 6144u64)
+}
+
+priv fn wasm_live_lead(m: Mixer, d: Demand, fps: u32) -> u64 {
+    let pipe = wasm_pipe_frames(fps)
+    let best = 0u64
+    for j in 0..m.voices.len() {
+        let v = m.voices[j]
+        if !v.live || v.guests.is_empty() { continue }
+        let ctl = d.sounds[j]
+        if !(ctl.active || ctl.monitor || ctl.isolated || ctl.key) { continue }
+        let active = ctl.filter < 32 || v.guests.any { t => (!t.pub_off && t.pub_id != 0) || (!t.iso_off && t.iso_id != 0) }
+        if !active { continue }
+        let lead = std.num.min(MAX_LIVE_COMP, lead_frames(v.comp_latency) + pipe)
+        best = std.num.max(best, lead)
+    }
+    best
+}
+
+priv fn set_latency(mut v: Voice, filtered: bool) {
+    let comp = if v.live { std.num.min(v.latency, MAX_LIVE_COMP) } else { v.latency }
+    v.comp_latency = comp
+    let n = lead_frames(comp) / 128
+    v.pub_align = LatencyAlign {}
+    v.iso_align = LatencyAlign {}
+    v.raw_delay = RawDelay {}
+    if n == 0 { return }
+    v.pub_align.prime = Vec.filled(n, audiograph.Block.silence())
+    v.pub_align.prime.clear()
+    if filtered {
+        v.iso_align.prime = Vec.filled(n, audiograph.Block.silence())
+        v.iso_align.prime.clear()
+    }
+    if !v.live { v.raw_delay.blocks = Vec.filled(n, audiograph.Block.silence()) }
+}
+
+priv fn clear_voice_align(mut v: Voice, iso: bool) {
+    if iso {
+        for tap in mut v.guests { tap.private.next_abs = .None }
+        v.iso_align.next_abs = .None
+        v.iso_align.prime.clear()
+    } else {
+        for tap in mut v.guests { tap.public.next_abs = .None }
+        v.pub_align.next_abs = .None
+        v.pub_align.prime.clear()
+    }
+    raw_delay_clear(mut v.raw_delay)
+}
+
+priv fn wasm_epoch_changed(v: Voice, epoch: u64) -> bool {
+    !v.guests.is_empty() && (v.guests[0].public.epoch >> 20) != epoch
+}
+
+priv fn cache_delay(caches: Vec<WasmCache>, id: u64, fallback: u64) -> u64 {
+    if id == 0 { return 0 }
+    if (caches.find_index { c => c.id == id && c.valid_end > c.valid_start }) is .Some(i) {
+        return caches[i].delay
+    }
+    fallback
+}
+
+priv fn wasm_attach(mut m: Mixer, layout: WasmLayout, caches: Vec<WasmCache>, pipe: u64) {
+    let n = m.voices.len()
+    let producer = m.wasm_role != 0
+    for v in mut m.voices {
+        if v.guests.is_empty() { continue }
+        let changed = false
+        let prev_active = false
+        for tap in mut v.guests {
+            let pub_id = 0u64
+            let pub_off = true
+            let pub_delay = 0u64
+            let iso_id = 0u64
+            let iso_off = true
+            let iso_delay = 0u64
+            let side = false
+            if (layout.routes.find_index { r => r.source == v.name && r.order == tap.order }) is .Some(slot) {
+                let r = layout.routes[slot]
+                side = r.side
+                pub_id = r.pub_id
+                pub_off = r.pub_off
+                pub_delay = if producer { r.pub_delay } else { cache_delay(caches, r.pub_id, r.pub_delay) }
+                iso_id = r.iso_id
+                iso_off = r.iso_off
+                iso_delay = if producer { r.iso_delay } else { cache_delay(caches, r.iso_id, r.iso_delay) }
+                if side && tap.key is .Some(k) && k < n && !v.keys.contains(k) { v.keys.push(k) }
+            }
+            tap.pub_id = pub_id
+            tap.pub_off = pub_off
+            tap.iso_id = iso_id
+            tap.iso_off = iso_off
+            tap.side = side
+            let active = if m.wasm_role == 2 { !iso_off && iso_id != 0 }
+                else if m.wasm_role == 1 || !m.filtered { !pub_off && pub_id != 0 }
+                else { (!pub_off && pub_id != 0) || (!iso_off && iso_id != 0) }
+            let prev_pipe = if active && prev_active { pipe } else { 0u64 }
+            if active { prev_active = true }
+            let guest_delay = if m.wasm_role == 2 {
+                if !iso_off && iso_id != 0 { iso_delay } else { 0u64 }
+            } else if m.wasm_role == 1 || !m.filtered {
+                if !pub_off && pub_id != 0 { pub_delay } else { 0u64 }
+            } else {
+                std.num.max(if !pub_off && pub_id != 0 { pub_delay } else { 0u64 },
+                    if !iso_off && iso_id != 0 { iso_delay } else { 0u64 })
+            }
+            let total = guest_delay + prev_pipe
+            tap.prev_pipe = prev_pipe
+            if total != tap.latency {
+                changed = true
+                v.latency = v.latency - tap.latency + total
+                tap.latency = total
+                tap.public = WasmDelay { pcm: Vec.filled(2 * total, 0.0f32) }
+                tap.private = WasmDelay {}
+                if m.filtered { tap.private.pcm = Vec.filled(2 * total, 0.0f32) }
+            }
+        }
+        if changed { set_latency(mut v, m.filtered) }
+    }
+    m.wasm_serial = layout.serial
+}
+
+priv fn layout_has_id(layout: WasmLayout, id: u64) -> bool {
+    layout.routes.any { r => r.pub_id == id || r.iso_id == id }
+}
+
+priv fn ingest_wasm_result(mut ms: WasmMediaState, res: WasmBatchResult) -> bool {
+    if !layout_has_id(ms.layout, res.id) && ms.layout.serial != 0 { return false }
+    let delay_changed = false
+    let idx = ms.caches.find_index { c => c.id == res.id } ?? {
+        if res.delay != 0 { delay_changed = true; ms.cache_delay_dirty = true }
+        ms.caches.push(WasmCache {
+            id: res.id,
+            epoch: res.epoch,
+            delay: res.delay,
+            pcm: Vec.filled(2 * WASM_RING_FRAMES, 0.0f32),
+            state: Vec.filled(WASM_RING_FRAMES, 0u8),
+        })
+        ms.caches.len() - 1
+    }
+    if ms.caches[idx].epoch != res.epoch || ms.caches[idx].delay != res.delay {
+        if ms.caches[idx].delay != res.delay { delay_changed = true; ms.cache_delay_dirty = true }
+        ms.caches[idx].epoch = res.epoch
+        ms.caches[idx].delay = res.delay
+        ms.caches[idx].valid_start = 0
+        ms.caches[idx].valid_end = 0
+    }
+    for blk in res.blocks {
+        let start = blk.at
+        let end = blk.at + 128
+        if ms.caches[idx].valid_start == ms.caches[idx].valid_end {
+            ms.caches[idx].valid_start = start
+            ms.caches[idx].valid_end = end
+        } else if start > ms.caches[idx].valid_end {
+            if start - ms.caches[idx].valid_end < WASM_RING_FRAMES.to_i64() {
+                let p = ms.caches[idx].valid_end
+                while p < start {
+                    ms.caches[idx].state[p.to_u64() & WASM_RING_MASK] = 0
+                    p += 1
+                }
+                ms.caches[idx].valid_end = end
+            } else {
+                ms.caches[idx].valid_start = start
+                ms.caches[idx].valid_end = end
+            }
+        } else if end > ms.caches[idx].valid_end {
+            ms.caches[idx].valid_end = end
+        } else if start < ms.caches[idx].valid_start {
+            if ms.caches[idx].valid_end - start > WASM_RING_FRAMES.to_i64() { continue }
+            ms.caches[idx].valid_start = start
+        }
+        if ms.caches[idx].valid_end - ms.caches[idx].valid_start > WASM_RING_FRAMES.to_i64() {
+            ms.caches[idx].valid_start = ms.caches[idx].valid_end - WASM_RING_FRAMES.to_i64()
+        }
+        for i in 0u64..128 {
+            let s = (start + i.to_i64()).to_u64() & WASM_RING_MASK
+            ms.caches[idx].pcm[2 * s] = blk.samples[2 * i]
+            ms.caches[idx].pcm[2 * s + 1] = blk.samples[2 * i + 1]
+            ms.caches[idx].state[s] = if !blk.wet || i < blk.dry_prefix { 2u8 } else { 1u8 }
+        }
+    }
+    delay_changed
+}
+
+// Collect all completed batches from the workers without blocking.
+priv fn wasm_collect(bus: WasmBus) -> bool {
+    let delay_changed = false
+    bus.media.with { mut ms =>
+        while bus.results.try_recv() is .Ok(res) {
+            if ingest_wasm_result(mut ms, res) { delay_changed = true }
+        }
+    }
+    delay_changed
+}
+
+priv fn wasm_refresh(bus: WasmBus, fps: u32, retained: bool, force: bool,
+    mut pub_feed: Mixer, mut iso_feed: Mixer, mut program: Mixer, mut air: Mixer,
+    mut clean: Mixer, mut local: Mixer, mut voices: Mixer) {
+    let pipe = wasm_pipe_frames(fps)
+    let dirty = force
+    let ready = bus.ready.load(.Acquire)
+    bus.media.with { mut ms =>
+        ms.pipe_frames = pipe
+        if !retained && ms.layout.serial != ready {
+            if (bus.layout.try_with { mut current => current.clone() }) is .Some(next) {
+                ms.layout = next
+                let k = 0u64
+                while k < ms.caches.len() {
+                    if layout_has_id(ms.layout, ms.caches[k].id) { k += 1 }
+                    else { let _ = ms.caches.try_remove(k) }
+                }
+                let s = 0u64
+                while s < ms.submitted.len() {
+                    if layout_has_id(ms.layout, ms.submitted[s].id) { s += 1 }
+                    else { let _ = ms.submitted.try_remove(s) }
+                }
+                dirty = true
+            }
+        }
+        if !retained && (dirty || ms.cache_delay_dirty || program.wasm_serial != ms.layout.serial) {
+            ms.cache_delay_dirty = false
+            wasm_attach(mut pub_feed, ms.layout, ms.caches, pipe)
+            wasm_attach(mut iso_feed, ms.layout, ms.caches, pipe)
+            wasm_attach(mut program, ms.layout, ms.caches, pipe)
+            wasm_attach(mut air, ms.layout, ms.caches, pipe)
+            wasm_attach(mut clean, ms.layout, ms.caches, pipe)
+            wasm_attach(mut local, ms.layout, ms.caches, pipe)
+            wasm_attach(mut voices, ms.layout, ms.caches, pipe)
+        }
+    }
+}
+
+// Keep instances warm across mutes, scene cuts, pauses and Cover while an
+// output runs; release them as soon as the output that needs them stops.
+priv fn wasm_demand(m: Mixer, setup: isocast.proto.Setup, d: Demand, active: bool, live: bool, listening: bool,
+    sides: Vec<str>, fps: u32) -> WasmDemand {
+    let pub_sources: Vec<str> = []
+    let iso_sources: Vec<str> = []
+    let has_out = active || live || d.remote > 0
+    let program = isocast.proto.strings(isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "program").get("audio") ?? .Null)
+    let iso = isocast.control.iso_inputs(setup)
+    let rows = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    let keys = sidechains(rows, sides)
+    for row in rows {
+        if !sound_kind(isocast.proto.text(row, "kind", "")) || !isocast.proto.flag(row, "enabled", true) { continue }
+        let name = isocast.proto.text(row, "id", "")
+        if !(m.voices.any { v => v.name == name && !v.guests.is_empty() }) { continue }
+        let mode = isocast.proto.text(isocast.proto.get(row, "audio"), "monitor", "off")
+        let pub_routed = (mode != "monitor_only" && program.contains(name)) || keys.contains(name)
+        let mon_routed = mode == "monitor_only" || mode == "monitor_and_output"
+        if (has_out && pub_routed) || (listening && mon_routed) {
+            if !pub_sources.contains(name) { pub_sources.push(name.clone()) }
+        }
+        if active && m.filtered && iso.contains(name) {
+            if !iso_sources.contains(name) { iso_sources.push(name.clone()) }
+        }
+    }
+    WasmDemand { pub_sources, iso_sources, any_output: has_out || listening, fps }
+}
+
+priv fn flush_wasm_misses(bus: WasmBus) needs { Host } {
+    let pending: Vec<(u64, u64, bool)> = []
+    bus.media.with { mut ms => std.mem.swap(mut pending, mut ms.pending_misses) }
+    if pending.is_empty() { return }
+    let now = Host.now_ticks()
+    for item in pending {
+        let _ = bus.inbox.try_send(.Miss { id: item.0, count: item.1, dry: item.2, at_tick: now })
+    }
+}
+
+@overflow(wrap)
+priv fn wasm_name_hash(s: str) -> u64 {
+    let h = 14695981039346656037u64
+    for i in 0u64..s.len() { h = (h ^ s.byte(i).to_u64()) * 1099511628211u64 }
+    if h == 0 { 1u64 } else { h }
+}
+
+priv fn update_monitor_privacy(bus: WasmBus, m: Mixer, d: Demand, disk: bool, live: bool, listening: bool) {
+    let has_out = disk || live || d.remote > 0
+    bus.media.with { mut ms =>
+        for j in 0..std.num.min(m.voices.len(), 32u64) {
+            if m.voices[j].guests.is_empty() { continue }
+            let nh = wasm_name_hash(m.voices[j].name)
+            if ms.voices[j].name_hash != 0 && ms.voices[j].name_hash != nh {
+                ms.voices[j].was_mon_only = false
+                ms.voices[j].pub_primed = false
+                ms.voices[j].iso_primed = false
+                ms.voices[j].priv_gen += 1
+            }
+            ms.voices[j].name_hash = nh
+            let ctl = d.sounds[j]
+            let is_public = has_out && (ctl.active || ctl.key)
+            let is_mon_only = listening && ctl.monitor && !is_public
+            if is_mon_only {
+                ms.voices[j].was_mon_only = true
+            } else if is_public && ms.voices[j].was_mon_only {
+                // Transition from private monitor-only to public mix: bump
+                // priv_gen so the worker destroys the VM and linear memory
+                // and outputs reject every pre-switch sample.
+                ms.voices[j].was_mon_only = false
+                ms.voices[j].priv_gen += 1
+            }
+        }
+    }
+}
+
+priv fn wasm_step(bus: WasmBus, setup: isocast.proto.Setup, d: Demand, fps: u32, retained: bool,
+    active: bool, disk: bool, live: bool, listening: bool, sides: Vec<str>,
+    mut pub_feed: Mixer, mut iso_feed: Mixer, mut program: Mixer, mut air: Mixer,
+    mut clean: Mixer, mut local: Mixer, mut voices: Mixer) needs { Host } {
+    if !bus.has_specs.load(.Acquire) && bus.ready.load(.Acquire) == 0 { return }
+    flush_wasm_misses(bus)
+    let delay_changed = wasm_collect(bus)
+    update_monitor_privacy(bus, program, d, disk, live, listening)
+    let demand = wasm_demand(program, setup, d, active, live, listening, sides, fps)
+    let send = bus.media.with { mut ms =>
+        if ms.demand != demand {
+            ms.demand = demand.clone()
+            true
+        } else { false }
+    }
+    if send { let _ = bus.inbox.try_send(.Demand(move demand)) }
+    wasm_refresh(bus, fps, retained, delay_changed, mut pub_feed, mut iso_feed, mut program, mut air, mut clean, mut local, mut voices)
+}
+
+priv fn wasm_remix(mut pub_feed: Mixer, mut iso_feed: Mixer, setup: isocast.proto.Setup, clips: Vec<Clip>) fails { Fault } {
+    wasm_remix_with(mut pub_feed, mut iso_feed, setup, clips, [])?
+}
+
+priv fn wasm_remix_with(mut pub_feed: Mixer, mut iso_feed: Mixer, setup: isocast.proto.Setup, clips: Vec<Clip>, vst2: Vec<Vst2Spec>) fails { Fault } {
+    remix_with(mut pub_feed, setup, clips, vst2)?
+    remix_with(mut iso_feed, setup, clips, vst2)?
+    pub_feed.wasm_role = 1
+    pub_feed.filtered = false
+    iso_feed.wasm_role = 2
+    iso_feed.filtered = isocast.proto.flag(setup.recording.iso, "filtered", false)
+}
+
+priv fn wasm_dry(mut line: WasmDelay, at: i64, epoch: u64, mut block: audiograph.Block) -> bool {
+    let reset = line.epoch != epoch || !continuous(line.next_abs, at)
+    if reset {
+        line.epoch = epoch
+        line.head = 0
+        for x in mut line.pcm { x = 0.0f32 }
+    }
+    line.next_abs = .Some(at + 128)
+    if !line.pcm.is_empty() {
+        for i in 0u64..128 {
+            std.mem.swap(mut block.samples[i], mut line.pcm[line.head])
+            std.mem.swap(mut block.samples[i+128], mut line.pcm[line.head+1])
+            line.head += 2
+            if line.head == line.pcm.len() { line.head = 0 }
+        }
+    }
+    reset
+}
+
+priv fn record_wasm_miss(bus: WasmBus, id: u64, dry: bool) {
+    let _ = bus.misses.fetch_add(1, .AcqRel)
+    bus.media.with { mut ms =>
+        if (ms.pending_misses.find_index { item => item.0 == id }) is .Some(i) {
+            ms.pending_misses[i].1 += 1
+            if dry { ms.pending_misses[i].2 = true }
+        } else {
+            ms.pending_misses.push((id, 1, dry))
+        }
+    }
+}
+
+priv fn read_cache(caches: Vec<WasmCache>, id: u64, epoch: u64, pos: i64, mut block: audiograph.Block) -> u8 {
+    // 0 = absent, 1 = hit (wet or completed dry), 2 = hole inside window (miss)
+    let .Some(idx) = (caches.find_index { c => c.id == id }) else { return 0u8 }
+    let c = caches[idx]
+    if c.epoch != epoch || c.valid_start == c.valid_end || pos < c.valid_start || pos + 128 > c.valid_end {
+        return 0u8
+    }
+    let saw_hole = false
+    for i in 0u64..128 {
+        let s = (pos + i.to_i64()).to_u64() & WASM_RING_MASK
+        let st = c.state[s]
+        if st == 1u8 {
+            block.samples[i] = c.pcm[2 * s]
+            block.samples[i + 128] = c.pcm[2 * s + 1]
+        } else if st == 0u8 {
+            saw_hole = true
+        }
+    }
+    if saw_hole { 2u8 } else { 1u8 }
+}
+
+priv fn was_submitted(submitted: Vec<WasmSubmitted>, id: u64, epoch: u64, pos: i64) -> bool {
+    let .Some(i) = (submitted.find_index { s => s.id == id }) else { return false }
+    let s = submitted[i]
+    s.epoch == epoch && pos >= s.start && pos + 128 <= s.end
+}
+
+priv fn note_submitted(mut submitted: Vec<WasmSubmitted>, id: u64, epoch: u64, pos: i64) {
+    let idx = submitted.find_index { s => s.id == id } ?? {
+        submitted.push(WasmSubmitted { id, epoch, start: pos, end: pos + 128 })
+        return
+    }
+    if submitted[idx].epoch != epoch || pos + 128 < submitted[idx].start || pos > submitted[idx].end + WASM_RING_FRAMES.to_i64() {
+        submitted[idx].epoch = epoch
+        submitted[idx].start = pos
+        submitted[idx].end = pos + 128
+        return
+    }
+    if pos < submitted[idx].start { submitted[idx].start = pos }
+    if pos + 128 > submitted[idx].end { submitted[idx].end = pos + 128 }
+    if submitted[idx].end - submitted[idx].start > WASM_RING_FRAMES.to_i64() {
+        submitted[idx].start = submitted[idx].end - WASM_RING_FRAMES.to_i64()
+    }
+}
+
+priv fn wasm_insert(bus: WasmBus, mut m: Mixer, j: u64, index: u64, d: Demand, route: u32, at: u64, mut block: audiograph.Block) {
+    let pos = abs_cursor(m.voices[j], m) + at.to_i64() - m.cursor.to_i64()
+    let iso = route == 5 || m.wasm_role == 2
+    let priv_gen = if !iso && j < 32 { bus.media.with { mut ms => ms.voices[j].priv_gen } } else { 0u64 }
+    let epoch = if iso { 0u64 } else { wasm_eff_epoch(d.epoch, priv_gen) }
+    let input = block.clone()
+    let reset = if iso {
+        wasm_dry(mut m.voices[j].guests[index].private, pos, epoch, mut block)
+    } else {
+        wasm_dry(mut m.voices[j].guests[index].public, pos, epoch, mut block)
+    }
+    let id = if iso { m.voices[j].guests[index].iso_id } else { m.voices[j].guests[index].pub_id }
+    let off = if iso { m.voices[j].guests[index].iso_off } else { m.voices[j].guests[index].pub_off }
+    let side = m.voices[j].guests[index].side
+    let key_opt = m.voices[j].guests[index].key
+    if id == 0 || off || d.sounds[j].filter >= 32 { return }
+    if m.wasm_role != 0 {
+        let pipe = bus.media.with { mut ms => ms.pipe_frames }
+        let data = WasmInBlock { at: pos, epoch, reset, samples: [0.0; 256], key: [0.0; 256], has_key: false }
+        for i in 0u64..128 {
+            data.samples[2 * i] = input.samples[i]
+            data.samples[2 * i + 1] = input.samples[i + 128]
+        }
+        if !iso && side && key_opt is .Some(k) && public_key(m, d, k) && d.sounds[k].gain != 0.0 {
+            data.has_key = true
+            for i in 0u64..128 {
+                data.key[2 * i] = clean_filtered_sample(m.voices[k].raw.samples[i])
+                data.key[2 * i + 1] = clean_filtered_sample(m.voices[k].raw.samples[i + 128])
+            }
+        }
+        let has_next = index + 1 < m.voices[j].guests.len()
+        bus.media.with { mut ms =>
+            note_submitted(mut ms.submitted, id, epoch, pos)
+            if (ms.staged.find_index { b => b.id == id && b.epoch == epoch }) is .Some(bi) {
+                ms.staged[bi].blocks.push(move data)
+            } else {
+                ms.staged.push(WasmBatch { id, epoch, blocks: [move data] })
+            }
+            if has_next {
+                let hit = read_cache(ms.caches, id, epoch, pos - pipe.to_i64(), mut block)
+                if hit != 1u8 { block = audiograph.Block.silence() }
+            }
+        }
+        return
+    }
+    if reset {
+        if iso { m.voices[j].guests[index].iso_wet_id = 0 }
+        else { m.voices[j].guests[index].pub_wet_id = 0 }
+    }
+    let (hit, submitted) = bus.media.with { mut ms =>
+        let h = read_cache(ms.caches, id, epoch, pos, mut block)
+        (h, if h == 1u8 { true } else { was_submitted(ms.submitted, id, epoch, pos) })
+    }
+    if hit == 1u8 {
+        let fade = if iso { m.voices[j].guests[index].iso_fade } else { m.voices[j].guests[index].pub_fade }
+        if fade {
+            for i in 0u64..128 {
+                let t = (i + 1).to_f32() / 128.0f32
+                block.samples[i] *= t
+                block.samples[i + 128] *= t
+            }
+        }
+        if iso {
+            m.voices[j].guests[index].iso_wet_id = id
+            m.voices[j].guests[index].iso_fade = false
+        } else {
+            m.voices[j].guests[index].pub_wet_id = id
+            m.voices[j].guests[index].pub_wet_epoch = epoch
+            m.voices[j].guests[index].pub_fade = false
+        }
+        return
+    }
+    // Count every cache miss while a filter is on, including never-submitted
+    // edge blocks. Keep the source silent and fade in on unprimed edges so
+    // unfiltered voice never leaks on unmute, scene cut, Cover or monitor switch,
+    // and only emit the "passed dry audio" warning on genuine steady-state misses.
+    let steady = if iso {
+        m.voices[j].guests[index].iso_wet_id == id && submitted
+    } else {
+        m.voices[j].guests[index].pub_wet_id == id && m.voices[j].guests[index].pub_wet_epoch == epoch && submitted
+    }
+    record_wasm_miss(bus, id, steady)
+    if !steady {
+        block = audiograph.Block.silence()
+        if iso { m.voices[j].guests[index].iso_fade = true }
+        else { m.voices[j].guests[index].pub_fade = true }
+    }
+}
+
+priv fn flush_staged_wasm(bus: WasmBus) {
+    let batches: Vec<WasmBatch> = []
+    bus.media.with { mut ms => std.mem.swap(mut batches, mut ms.staged) }
+    for batch in move batches {
+        if !batch.blocks.is_empty() {
+            let _ = bus.inbox.try_send(.Submit(move batch))
+        }
+    }
+}
+
+priv fn has_active_taps(m: Mixer, iso: bool) -> bool {
+    for v in m.voices {
+        for tap in v.guests {
+            if iso { if !tap.iso_off && tap.iso_id != 0 { return true } }
+            else { if !tap.pub_off && tap.pub_id != 0 { return true } }
+        }
+    }
+    false
+}
+
+priv fn has_live_capture(m: Mixer, ports: Vec<Endpoint>) -> bool {
+    for p in ports { if p.spec.kind != "output" { return true } }
+    for v in m.voices { if v.live { return true } }
+    false
+}
+
+// Clamp feed advance strictly to arrived capture samples for EVERY live voice
+// in `mask` (including zero-latency filters and sidechain keys) so the feed
+// never reads future zeros into a filter cache.
+priv fn wasm_capture_ready_end(m: Mixer, d: Demand, ports: Vec<Endpoint>, target_end: u64,
+    iso_only: bool, mask: u32) -> u64 {
+    if target_end <= m.cursor { return target_end }
+    let limit = target_end
+    let n = std.num.min(m.voices.len(), 32u64)
+    for j in 0u64..n {
+        if (mask & (1u32 << j.to_u32())) == 0u32 { continue }
+        let v = m.voices[j]
+        if !v.live || v.external <= 32 { continue }
+        let ctl = d.sounds[j]
+        let lead = lead_frames(v.comp_latency)
+        let need_base = m.origin + lead
+        for p in ports {
+            if p.spec.id != v.name || (p.state != 1 && p.state != 6) { continue }
+            if p.pcm is .Some(pair) {
+                let end_i = if iso_only {
+                    if pair.isolated is .Some(iso_pcm) { iso_pcm.end + ctl.offset } else { 0i64 }
+                } else { pair.program.end + ctl.offset }
+                let avail = if end_i > 0 { end_i.to_u64() } else { 0u64 }
+                let max_end = avail.saturating_sub(need_base)
+                let safe = if max_end <= m.cursor + 127 { m.cursor } else { m.cursor + ((max_end - m.cursor) / 128) * 128 }
+                if safe < limit { limit = safe }
+            }
+            break
+        }
+    }
+    std.num.max(m.cursor, limit)
+}
+
+priv fn voice_dep_mask(m: Mixer, start: u64) -> u32 {
+    let n = std.num.min(m.voices.len(), 32u64)
+    if start >= n { return 0u32 }
+    let mask = 1u32 << start.to_u32()
+    let frontier = mask
+    for _ in 0u64..n {
+        if frontier == 0u32 { break }
+        let next = 0u32
+        for u in 0u64..n {
+            if (frontier & (1u32 << u.to_u32())) == 0u32 { continue }
+            for k in m.voices[u].keys {
+                if k < n {
+                    let bit = 1u32 << k.to_u32()
+                    if (mask & bit) == 0u32 {
+                        mask |= bit
+                        next |= bit
+                    }
+                }
+            }
+        }
+        frontier = next
+    }
+    mask
+}
+
+@overflow(wrap)
+priv fn wasm_tap_sig(v: Voice, iso: bool) -> u64 {
+    let h = 14695981039346656037u64
+    for tap in v.guests {
+        let id = if iso { tap.iso_id } else { tap.pub_id }
+        let off = if iso { tap.iso_off } else { tap.pub_off }
+        if !off && id != 0 {
+            h = (h ^ id) * 1099511628211u64
+        }
+    }
+    h
+}
+
+priv fn step_pub_voice(b: Bridge, mut pub_feed: Mixer, j: u64, d: Demand, ports: Vec<Endpoint>,
+    min_cur: u64, max_next: u64, clamp_mask: u32) -> u64 needs { Host, reactor.Reactor } fails { Fault } {
+    if j >= 32 || j >= pub_feed.voices.len() { return 0u64 }
+    let eff_epoch = b.wasm.media.with { mut ms => wasm_eff_epoch(d.epoch, ms.voices[j].priv_gen) }
+    let sig = wasm_tap_sig(pub_feed.voices[j], false)
+    let reprime = pub_feed.voices[j].comp_latency > 0 && pub_feed.voices[j].pub_align.next_abs.is_none()
+    let behind = if !pub_feed.voices[j].live && pub_feed.voices[j].clip.is_none() { 128u64 } else { 4096u64 }
+    let (start_cur, reset_voice) = b.wasm.media.with { mut ms =>
+        let became = !ms.voices[j].pub_audible
+        let ep_chg = ms.voices[j].pub_epoch != eff_epoch
+        let sig_chg = ms.voices[j].pub_sig != sig
+        let stale = !ms.voices[j].pub_primed || ms.voices[j].pub_cursor + behind < min_cur || ms.voices[j].pub_cursor > min_cur + 24576
+        if became || ep_chg || sig_chg || reprime || stale {
+            let snapped = (min_cur / 128) * 128
+            ms.voices[j].pub_cursor = snapped
+            ms.voices[j].pub_primed = true
+            ms.voices[j].pub_audible = true
+            ms.voices[j].pub_epoch = eff_epoch
+            ms.voices[j].pub_sig = sig
+            (snapped, true)
+        } else {
+            (ms.voices[j].pub_cursor, false)
+        }
+    }
+    if reset_voice { clear_voice_align(mut pub_feed.voices[j], false) }
+    let deps = voice_dep_mask(pub_feed, j)
+    let n = std.num.min(pub_feed.voices.len(), 32u64)
+    pub_feed.cursor = start_cur
+    let target = if clamp_mask != 0u32 { wasm_capture_ready_end(pub_feed, d, ports, max_next, false, clamp_mask) } else { max_next }
+    while pub_feed.cursor < target {
+        for k in 0u64..n {
+            if (deps & (1u32 << k.to_u32())) == 0u32 { continue }
+            if k == j {
+                source_voice_block(mut pub_feed, k, d, ports, true, false, false, false, .None)?
+            } else {
+                // Known limitation: inside a feed, keyed filters hear the key
+                // before its Wasm filters without touching the key voice's own
+                // filter, suppressor, or latency-alignment state.
+                let at = pub_feed.cursor.to_i64()
+                let ctl = d.sounds[k]
+                let past = at >= pub_feed.floor && at - ctl.offset >= pub_feed.floor
+                let pub_ok = ctl.cover_safe || past
+                if pub_feed.voices[k].live { pub_ok = pub_ok && !d.covered && pub_feed.cursor >= pub_feed.public_from }
+                let key_blk = if pub_ok && ctl.key && ctl.gain != 0.0 {
+                    let start = cursor_start(pub_feed.voices[k], pub_feed.origin, pub_feed.tone_base, pub_feed.cursor)
+                    let blk = sample_block(pub_feed.voices[k].live, pub_feed.voices[k].external,
+                        pub_feed.voices[k].clip, pub_feed.voices[k].began, pub_feed.voices[k].name, ctl, start, true, ports)?
+                    for ins in pub_feed.voices[k].inserts {
+                        match ins {
+                            .Wasm(_) => break,
+                            .Gain(g) => { for i in 0u64..256 { blk.samples[i] *= g } },
+                            _ => (),
+                        }
+                    }
+                    blk
+                } else { audiograph.Block.silence() }
+                pub_feed.voices[k].audible = pub_ok
+                pub_feed.voices[k].processed = true
+                pub_feed.voices[k].raw = key_blk
+            }
+        }
+        if pub_feed.voices[j].audible { filter_voice(b, mut pub_feed, j, d, 0) }
+        pub_feed.cursor += 128
+    }
+    b.wasm.media.with { mut ms => ms.voices[j].pub_cursor = pub_feed.cursor }
+    pub_feed.cursor
+}
+
+priv fn step_iso_voice(b: Bridge, mut iso_feed: Mixer, j: u64, d: Demand, ports: Vec<Endpoint>,
+    min_cur: u64, max_next: u64, clamp_capture: bool) -> u64 needs { Host, reactor.Reactor } fails { Fault } {
+    if j >= 32 || j >= iso_feed.voices.len() { return 0u64 }
+    let sig = wasm_tap_sig(iso_feed.voices[j], true)
+    let reprime = iso_feed.voices[j].comp_latency > 0 && iso_feed.voices[j].iso_align.next_abs.is_none()
+    let behind = if !iso_feed.voices[j].live && iso_feed.voices[j].clip.is_none() { 128u64 } else { 4096u64 }
+    let (start_cur, reset_voice) = b.wasm.media.with { mut ms =>
+        let sig_chg = ms.voices[j].iso_sig != sig
+        let stale = !ms.voices[j].iso_primed || ms.voices[j].iso_cursor + behind < min_cur || ms.voices[j].iso_cursor > min_cur + 24576
+        if sig_chg || reprime || stale {
+            let snapped = (min_cur / 128) * 128
+            ms.voices[j].iso_cursor = snapped
+            ms.voices[j].iso_primed = true
+            ms.voices[j].iso_sig = sig
+            (snapped, true)
+        } else {
+            (ms.voices[j].iso_cursor, false)
+        }
+    }
+    if reset_voice { clear_voice_align(mut iso_feed.voices[j], true) }
+    iso_feed.cursor = start_cur
+    let mask = 1u32 << j.to_u32()
+    let target = if clamp_capture { wasm_capture_ready_end(iso_feed, d, ports, max_next, true, mask) } else { max_next }
+    while iso_feed.cursor < target {
+        source_voice_block(mut iso_feed, j, d, ports, true, true, false, false, .None)?
+        let _ = inserts(b, mut iso_feed, j, d, 5)
+        iso_feed.cursor += 128
+    }
+    b.wasm.media.with { mut ms => ms.voices[j].iso_cursor = iso_feed.cursor }
+    iso_feed.cursor
+}
+
+// Advance each active source's feed per voice by one video step ahead of the
+// consumers (two only for non-live 2-frame hold) and submit one batch per filter.
+priv fn wasm_prepare(b: Bridge, setup: isocast.proto.Setup, d: Demand, ports: Vec<Endpoint>,
+    slot: i64, due: i64, fps: u32, retained: bool, disk: bool, live: bool, listening: bool,
+    frame_no: u64, total: u64, vod_frames: u64, broadcast_frames: u64,
+    latency: u64, hold: u64, monitor_hold: u64,
+    mut pub_feed: Mixer, mut iso_feed: Mixer, mut mix: Mixer, mut air: Mixer,
+    mut clean: Mixer, mut local: Mixer, mut voices: Mixer) needs { Host, reactor.Reactor } fails { Fault } {
+    if !b.wasm.has_specs.load(.Acquire) { return }
+    let delay_changed = wasm_collect(b.wasm)
+    wasm_refresh(b.wasm, fps, retained, delay_changed, mut pub_feed, mut iso_feed, mut mix, mut air, mut clean, mut local, mut voices)
+    let has_live = has_live_capture(mix, ports)
+    let pipe = wasm_pipe_frames(fps)
+    let out_hold = wasm_output_hold(b.wasm, fps, has_live)
+    let ahead_frames = if !has_live && out_hold > pipe && latency >= out_hold { 2u64 } else { 1u64 }
+    let pub_on = disk || live || listening || d.remote > 0
+    if pub_on && has_active_taps(pub_feed, false) {
+        pub_feed.origin = 0
+        pub_feed.tone_base = if setup.cover.is_object() { 0i64 }
+            else if disk { -mix.origin.to_i64() }
+            else if live { air.tone_base - air.origin.to_i64() }
+            else { 0i64 }
+        pub_feed.floor = if d.edge == 0 { -480000i64 } else { samples(slot.to_u64(), fps).to_i64() + (d.edge - due) / 2940 }
+        if pub_feed.epoch != 0 && pub_feed.epoch != d.epoch {
+            pub_feed.public_from = samples(slot.to_u64(), fps) + 2048
+        }
+        pub_feed.epoch = d.epoch
+        let has_out = disk || live || d.remote > 0
+        let feed_d = d.clone()
+        for j in 0..pub_feed.voices.len() {
+            if disk && j < mix.voices.len() {
+                pub_feed.voices[j].began = mix.voices[j].began
+                pub_feed.voices[j].active = mix.voices[j].active
+            } else if live && j < air.voices.len() {
+                pub_feed.voices[j].began = air.voices[j].began
+                pub_feed.voices[j].active = air.voices[j].active
+            }
+            let ctl = d.sounds[j]
+            feed_d.sounds[j].active = (has_out && (ctl.active || ctl.key)) || (listening && (ctl.monitor || ctl.key))
+        }
+        for j in 0..std.num.min(pub_feed.voices.len(), 32u64) {
+            if !(pub_feed.voices[j].guests.any { t => !t.pub_off && t.pub_id != 0 }) { continue }
+            let ctl = d.sounds[j]
+            let prog_on = disk && ctl.active && ctl.gain != 0.0
+            let vod_on = d.live && d.vod && ctl.active && ctl.vod && ctl.gain != 0.0
+            let air_on = live && ctl.active && ctl.gain != 0.0
+            let mon_on = listening && ctl.monitor && ctl.gain != 0.0
+            let rem_on = d.remote > 0 && ctl.active && ctl.gain != 0.0
+            let key_on = (has_out || listening) && ctl.key && ctl.gain != 0.0
+            if !(prog_on || vod_on || air_on || mon_on || rem_on || key_on) {
+                b.wasm.media.with { mut ms => ms.voices[j].pub_audible = false }
+                continue
+            }
+            let min_cur = std.u64.MAX
+            let max_next = 0u64
+            if prog_on || (disk && key_on) {
+                let end_next = if !has_live && d.limit != 0 && total + ahead_frames > d.limit {
+                    samples(frame_no + d.limit.saturating_sub(total), fps)
+                } else { samples(frame_no + ahead_frames, fps).saturating_sub(latency) }
+                if end_next > 0 {
+                    min_cur = std.num.min(min_cur, mix.origin + mix.cursor)
+                    max_next = std.num.max(max_next, mix.origin + end_next + 128)
+                }
+            }
+            if vod_on || (d.live && d.vod && key_on) {
+                let end_next = samples(vod_frames + ahead_frames, fps).saturating_sub(hold)
+                if end_next > 0 {
+                    min_cur = std.num.min(min_cur, clean.origin + clean.cursor)
+                    max_next = std.num.max(max_next, clean.origin + end_next + 128)
+                }
+            }
+            if air_on || (live && key_on) {
+                let end_next = samples(broadcast_frames + ahead_frames, fps).saturating_sub(hold)
+                if end_next > 0 {
+                    min_cur = std.num.min(min_cur, air.origin + air.cursor)
+                    max_next = std.num.max(max_next, air.origin + end_next + 128)
+                }
+            }
+            if mon_on || (listening && key_on) {
+                let end_next = samples(slot.to_u64() + 2, fps).saturating_sub(monitor_hold)
+                if end_next > 0 {
+                    min_cur = std.num.min(min_cur, local.cursor)
+                    max_next = std.num.max(max_next, end_next + 128)
+                }
+            }
+            if rem_on || (d.remote > 0 && key_on) {
+                let end_next = samples(slot.to_u64() + 2, fps).saturating_sub(monitor_hold)
+                if end_next > 0 {
+                    min_cur = std.num.min(min_cur, voices.cursor)
+                    max_next = std.num.max(max_next, end_next + 128)
+                }
+            }
+            if max_next > 0 && min_cur != std.u64.MAX {
+                let _ = step_pub_voice(b, mut pub_feed, j, feed_d, ports, min_cur, max_next, voice_dep_mask(pub_feed, j))?
+            }
+        }
+    } else if !pub_on {
+        b.wasm.media.with { mut ms =>
+            for j in 0u64..32 {
+                ms.voices[j].pub_primed = false
+                ms.voices[j].pub_audible = false
+            }
+        }
+    }
+    let iso_on = disk && mix.filtered
+    if iso_on && has_active_taps(iso_feed, true) {
+        iso_feed.origin = mix.origin
+        iso_feed.tone_base = mix.tone_base
+        iso_feed.filtered = true
+        let fin = !has_live && d.limit != 0 && total + ahead_frames > d.limit
+        let next_iso = if fin { samples(frame_no + d.limit.saturating_sub(total), fps) }
+            else { samples(frame_no + ahead_frames, fps).saturating_sub(latency) + 128 }
+        if next_iso > 0 {
+            let iso_d = d.clone()
+            for j in 0..iso_feed.voices.len() {
+                if j < mix.voices.len() {
+                    iso_feed.voices[j].began = mix.voices[j].began
+                    iso_feed.voices[j].active = mix.voices[j].active
+                }
+                let want = iso_feed.voices[j].guests.any { t => !t.iso_off && t.iso_id != 0 }
+                iso_d.sounds[j].active = false
+                iso_d.sounds[j].key = false
+                iso_d.sounds[j].isolated = want && d.sounds[j].isolated
+            }
+            for j in 0..iso_feed.voices.len() {
+                if iso_d.sounds[j].isolated {
+                    let _ = step_iso_voice(b, mut iso_feed, j, iso_d, ports, mix.cursor, next_iso, !fin)?
+                }
+            }
+        }
+    } else if !iso_on {
+        b.wasm.media.with { mut ms =>
+            for j in 0u64..32 { ms.voices[j].iso_primed = false }
+        }
+        iso_feed.cursor = 0
+    }
+    flush_staged_wasm(b.wasm)
+}
+
+priv fn wait_wasm_flush(bus: WasmBus, wanted: Vec<(u64, u64, i64)>, deadline: u64) needs { Host } {
+    if wanted.is_empty() { return }
+    let _ = wasm_collect(bus)
+    let waited_ns = 0u64
+    loop {
+        let done = bus.media.with { mut ms =>
+            for req in wanted {
+                let (id, epoch, need_end) = req
+                if !layout_has_id(ms.layout, id) { continue }
+                let ready = if (ms.caches.find_index { c => c.id == id }) is .Some(ci) {
+                    ms.caches[ci].epoch == epoch && ms.caches[ci].valid_end >= need_end
+                } else { false }
+                if !ready { break false }
+            } else { true }
+        }
+        if done { return }
+        let now = Host.now_ticks()
+        if now >= deadline || waited_ns >= 60_000_000u64 { return }
+        let step_ns = std.num.min((deadline - now) * 1000000000 / mediatime.TICKS_PER_SEC, 2_000_000u64)
+        match bus.results.recv_timeout(step_ns) {
+            .Ok(res) => {
+                bus.media.with { mut ms => let _ = ingest_wasm_result(mut ms, res) }
+                let _ = wasm_collect(bus)
+            },
+            .Err(_) => {
+                waited_ns += step_ns
+                let _ = wasm_collect(bus)
+            },
+        }
+    }
+}
+
+// Before Stop, split, pause or stream_stop flushes an output to its last
+// sample, submit the remaining captured tail and wait (bounded) for it so
+// the end of a take or stream is never written unfiltered.
+priv fn wasm_flush_stage(b: Bridge, setup: isocast.proto.Setup, d: Demand, ports: Vec<Endpoint>,
+    slot: i64, due: i64, fps: u32, from_disk: bool, pub_min: u64, pub_end: u64, iso_min: u64, iso_end: u64,
+    flush_iso: bool, wait_chunks: bool, deadline: u64, mut pub_feed: Mixer, mut iso_feed: Mixer, mix: Mixer, air: Mixer)
+    -> Vec<(u64, u64, i64)> needs { Host, reactor.Reactor } fails { Fault } {
+    let wanted: Vec<(u64, u64, i64)> = []
+    if !b.wasm.has_specs.load(.Acquire) { return wanted }
+    let _ = wasm_collect(b.wasm)
+    let pipe = wasm_pipe_frames(fps)
+    if pub_end > 0 && has_active_taps(pub_feed, false) {
+        pub_feed.origin = 0
+        pub_feed.tone_base = if setup.cover.is_object() { 0i64 }
+            else if from_disk { -mix.origin.to_i64() }
+            else { air.tone_base - air.origin.to_i64() }
+        pub_feed.floor = if d.edge == 0 { -480000i64 } else { samples(slot.to_u64(), fps).to_i64() + (d.edge - due) / 2940 }
+        pub_feed.epoch = d.epoch
+        let feed_d = d.clone()
+        for j in 0..pub_feed.voices.len() {
+            if from_disk && j < mix.voices.len() {
+                pub_feed.voices[j].began = mix.voices[j].began
+                pub_feed.voices[j].active = mix.voices[j].active
+            } else if !from_disk && j < air.voices.len() {
+                pub_feed.voices[j].began = air.voices[j].began
+                pub_feed.voices[j].active = air.voices[j].active
+            }
+            feed_d.sounds[j].active = d.sounds[j].active || d.sounds[j].key
+        }
+        for j in 0..std.num.min(pub_feed.voices.len(), 32u64) {
+            if !(pub_feed.voices[j].guests.any { t => !t.pub_off && t.pub_id != 0 }) { continue }
+            let ctl = d.sounds[j]
+            if !((ctl.active || ctl.key) && ctl.gain != 0.0) { continue }
+            let lead = lead_frames(pub_feed.voices[j].comp_latency)
+            let base_off = if !pub_feed.voices[j].live && pub_feed.voices[j].clip.is_none() { pub_feed.tone_base } else { 0i64 }
+            let end_pos = ((pub_end + 127) / 128) * 128
+            let ep = b.wasm.media.with { mut ms => wasm_eff_epoch(d.epoch, ms.voices[j].priv_gen) }
+            // Clamp only if voice j itself is live: never write un-arrived zeros
+            // into the shared cache, while non-live ducked music still flushes
+            // to end_pos even when keyed by a live mic.
+            let self_mask = 1u32 << j.to_u32()
+            let active_n = 0u64
+            for tap in pub_feed.voices[j].guests { if !tap.pub_off && tap.pub_id != 0 { active_n += 1 } }
+            let reached = 0u64
+            if wait_chunks && active_n > 1 && pipe > 0 {
+                let cur = b.wasm.media.with { mut ms => ms.voices[j].pub_cursor }
+                let step_to = std.num.max(cur, (pub_min / 128) * 128)
+                reached = cur
+                while step_to < end_pos && Host.now_ticks() < deadline {
+                    step_to = std.num.min(end_pos, step_to + pipe)
+                    reached = step_pub_voice(b, mut pub_feed, j, feed_d, ports, pub_min, step_to, self_mask)?
+                    flush_staged_wasm(b.wasm)
+                    if reached > 0 {
+                        let chunk_w: Vec<(u64, u64, i64)> = []
+                        for tap in pub_feed.voices[j].guests {
+                            if !tap.pub_off && tap.pub_id != 0 {
+                                chunk_w.push((tap.pub_id, ep, base_off + (reached + lead).to_i64()))
+                            }
+                        }
+                        wait_wasm_flush(b.wasm, chunk_w, deadline)
+                    }
+                    if reached < step_to { break }
+                }
+            } else {
+                reached = step_pub_voice(b, mut pub_feed, j, feed_d, ports, pub_min, end_pos, self_mask)?
+            }
+            if reached > 0 {
+                for tap in pub_feed.voices[j].guests {
+                    if !tap.pub_off && tap.pub_id != 0 {
+                        wanted.push((tap.pub_id, ep, base_off + (reached + lead).to_i64()))
+                    }
+                }
+            }
+        }
+    }
+    if flush_iso && iso_end > 0 && has_active_taps(iso_feed, true) {
+        iso_feed.origin = mix.origin
+        iso_feed.tone_base = mix.tone_base
+        iso_feed.filtered = true
+        let iso_d = d.clone()
+        for j in 0..iso_feed.voices.len() {
+            if j < mix.voices.len() {
+                iso_feed.voices[j].began = mix.voices[j].began
+                iso_feed.voices[j].active = mix.voices[j].active
+            }
+            let want = iso_feed.voices[j].guests.any { t => !t.iso_off && t.iso_id != 0 }
+            iso_d.sounds[j].active = false
+            iso_d.sounds[j].key = false
+            iso_d.sounds[j].isolated = want && d.sounds[j].isolated
+        }
+        let end_iso = ((iso_end + 127) / 128) * 128
+        for j in 0..iso_feed.voices.len() {
+            if !iso_d.sounds[j].isolated { continue }
+            let lead = lead_frames(iso_feed.voices[j].comp_latency)
+            let base_off = if !iso_feed.voices[j].live && iso_feed.voices[j].clip.is_none() { iso_feed.tone_base } else { iso_feed.origin.to_i64() }
+            let reached = step_iso_voice(b, mut iso_feed, j, iso_d, ports, iso_min, end_iso, true)?
+            if reached > 0 {
+                for tap in iso_feed.voices[j].guests {
+                    if !tap.iso_off && tap.iso_id != 0 {
+                        wanted.push((tap.iso_id, 0u64, base_off + (reached + lead).to_i64()))
+                    }
+                }
+            }
+        }
+    }
+    flush_staged_wasm(b.wasm)
+    wanted
+}
+
+// Before Stop, split, pause or stream_stop flushes an output to its last
+// sample, submit the remaining captured tail and wait (bounded to 60 ms total).
+priv fn wasm_flush_to(b: Bridge, setup: isocast.proto.Setup, d: Demand, ports: Vec<Endpoint>,
+    slot: i64, due: i64, fps: u32, from_disk: bool, pub_min: u64, pub_end: u64, iso_min: u64, iso_end: u64,
+    flush_iso: bool, mut pub_feed: Mixer, mut iso_feed: Mixer, mix: Mixer, air: Mixer)
+    needs { Host, reactor.Reactor } fails { Fault } {
+    if !b.wasm.has_specs.load(.Acquire) { return }
+    let deadline = Host.now_ticks() + mediatime.TICKS_PER_SEC * 60 / 1000
+    let wanted = wasm_flush_stage(b, setup, d, ports, slot, due, fps, from_disk, pub_min, pub_end,
+        iso_min, iso_end, flush_iso, true, deadline, mut pub_feed, mut iso_feed, mix, air)?
+    wait_wasm_flush(b.wasm, wanted, deadline)
+}
+
+priv fn reset_wasm_iso_feed(bus: WasmBus, mut iso_feed: Mixer) {
+    bus.media.with { mut ms =>
+        for j in 0u64..32 {
+            ms.voices[j].iso_primed = false
+            ms.voices[j].iso_cursor = 0
+        }
+    }
+    iso_feed.cursor = 0
+    clear_align(mut iso_feed)
+}
+
+// An unrelated fader edit must not restart a lookahead filter or advance
+// its decoder twice. Re-resolve slots and keys against the new order.
+priv fn carry_wasm(mut v: Voice, old: Voice, filtered: bool, was_filtered: bool) {
+    if v.guests.is_empty() || v.guests.len() != old.guests.len() || v.source_sig != old.source_sig ||
+        v.clip.is_some() != old.clip.is_some() || v.sup_sig != old.sup_sig { return }
+    for i in 0..v.guests.len() {
+        v.guests[i].latency = old.guests[i].latency
+        v.guests[i].prev_pipe = old.guests[i].prev_pipe
+        v.guests[i].pub_id = old.guests[i].pub_id
+        v.guests[i].pub_off = old.guests[i].pub_off
+        v.guests[i].iso_id = old.guests[i].iso_id
+        v.guests[i].iso_off = old.guests[i].iso_off
+        v.guests[i].pub_wet_id = old.guests[i].pub_wet_id
+        v.guests[i].pub_wet_epoch = old.guests[i].pub_wet_epoch
+        v.guests[i].pub_fade = old.guests[i].pub_fade
+        v.guests[i].iso_wet_id = old.guests[i].iso_wet_id
+        v.guests[i].iso_fade = old.guests[i].iso_fade
+        v.guests[i].public = old.guests[i].public.clone()
+        if filtered && was_filtered { v.guests[i].private = old.guests[i].private.clone() }
+        else if filtered { v.guests[i].private.pcm = Vec.filled(2 * v.guests[i].latency, 0.0f32) }
+    }
+    v.latency = old.latency
+    v.comp_latency = old.comp_latency
+}
+
+test "Wasm dry paths respect stereo sample delay, private history and both Cover edges" {
+    let pub_line = WasmDelay { pcm: Vec.filled(2 * 131, 0.0f32) }
+    let iso_line = WasmDelay { pcm: Vec.filled(2 * 131, 0.0f32) }
+    for n in 0u64..5 {
+        let pub_pcm = audiograph.Block.silence()
+        let iso_pcm = audiograph.Block.silence()
+        pub_pcm.samples[0] = 0.5
+        pub_pcm.samples[128] = -0.25
+        iso_pcm.samples[0] = 0.125
+        let at = (n * 128).to_i64()
+        assert wasm_dry(mut iso_line, at, 0, mut iso_pcm) == (n == 0)
+        assert wasm_dry(mut pub_line, at, n / 2, mut pub_pcm) == (n % 2 == 0)
+        assert iso_pcm.samples[3] == (if n > 0 { 0.125f32 } else { 0.0f32 })
+        if n % 2 == 0 { for x in pub_pcm.samples { assert x == 0.0 } }
+        else { assert pub_pcm.samples[3] == 0.5 && pub_pcm.samples[131] == -0.25 }
+    }
+}
+
+test "Wasm inserts share one public cache across shifted outputs and isolate ISO and Cover" {
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":60},"sources":[{"kind":"tone","id":"a","audio_filters":[{"kind":"fx/f","sidechain_source":"b"},{"kind":"fx/f","sidechain_source":"b"}]},{"kind":"mic","id":"b"}],"recording":{"program":{"audio":["a"]},"iso":{"filtered":true}}}"#)?
+    let bus = wasm_bus()
+    defer free_wasm(move bus)
+    let pub_feed = mixer(setup, [], 0)?
+    pub_feed.wasm_role = 1
+    pub_feed.filtered = false
+    let prog = mixer(setup, [], 0)?
+    let stream = mixer(setup, [], 0)?
+    stream.filtered = false
+    let layout = WasmLayout { revision: 1, serial: 1, has_active: true, routes: [
+        WasmRoute { source: "a", order: 0, side: false, pub_id: 1, pub_delay: 0, pub_off: false, iso_id: 2, iso_delay: 0, iso_off: false },
+        WasmRoute { source: "a", order: 1, side: true, pub_id: 3, pub_delay: 5, pub_off: false, iso_id: 4, iso_delay: 5, iso_off: false }] }
+    bus.media.with { mut ms => ms.layout = layout.clone() }
+    wasm_attach(mut pub_feed, layout, [], 1024)
+    wasm_attach(mut prog, layout, [], 1024)
+    wasm_attach(mut stream, layout, [], 1024)
+    assert prog.voices[0].guests[0].pub_id == 1 && prog.voices[0].guests[1].pub_id == 3
+    assert prog.voices[0].comp_latency == 1029 && prog.voices[0].keys.contains(1)
+    let d = Demand { wasm: 1, epoch: 1 }
+    d.sounds[0].filter = 0
+    d.sounds[1].key = true
+    d.sounds[1].gain = 1.0
+    pub_feed.voices[1].audible = true
+    pub_feed.voices[1].raw.samples[128] = -0.5
+    let ep1 = wasm_eff_epoch(1, 0)
+    for b_i in 0u64..2 {
+        let pcm = audiograph.Block.silence()
+        pcm.samples[0] = 0.25
+        pcm.samples[128] = -0.125
+        pub_feed.cursor = b_i * 128
+        wasm_insert(bus, mut pub_feed, 0, 0, d, 0, b_i * 128, mut pcm)
+    }
+    let staged: Vec<WasmBatch> = []
+    bus.media.with { mut ms => std.mem.swap(mut staged, mut ms.staged) }
+    assert staged.len() == 1 && staged[0].id == 1 && staged[0].blocks.len() == 2
+    assert staged[0].blocks[0].samples[0] == 0.25 && staged[0].blocks[0].samples[1] == -0.125
+    let out_blocks: Vec<WasmOutBlock> = []
+    for b_i in 0u64..2 {
+        let s = [0.0f32; 256]
+        for k in 0u64..128 {
+            let v = (b_i * 128 + k).to_f32() / 256.0f32
+            s[2 * k] = v
+            s[2 * k + 1] = -v
+        }
+        out_blocks.push(WasmOutBlock { at: (b_i * 128).to_i64(), wet: true, samples: s })
+    }
+    assert bus.results.try_send(WasmBatchResult { id: 1, epoch: ep1, delay: 0, blocks: move out_blocks }).is_ok()
+    let _ = wasm_collect(bus)
+    let p_out = audiograph.Block.silence()
+    wasm_insert(bus, mut prog, 0, 0, d, 0, 0, mut p_out)
+    assert p_out.samples[32] == 32.0f32 / 256.0f32 && p_out.samples[160] == -32.0f32 / 256.0f32
+    stream.origin = 32
+    stream.tone_base = 32
+    let s_out = audiograph.Block.silence()
+    wasm_insert(bus, mut stream, 0, 0, d, 1, 0, mut s_out)
+    assert s_out.samples[0] == 32.0f32 / 256.0f32 && s_out.samples[128] == -32.0f32 / 256.0f32
+    assert s_out.samples[127] == 159.0f32 / 256.0f32
+    // Cover epoch change refuses epoch-1 cache, silences until epoch-2 arrives,
+    // counts the miss, and marks dry=false so no misleading "passed dry audio" warning fires.
+    d.epoch = 2
+    let cov = audiograph.Block { samples: [0.5f32; 256] }
+    wasm_insert(bus, mut prog, 0, 0, d, 0, 0, mut cov)
+    assert cov.samples[0] == 0.0f32 && bus.misses.load(.Acquire) == 1
+    provide { Host.Disabled } {
+        flush_wasm_misses(bus)
+        let .Ok(.Miss { id, count, dry, .. }) = bus.inbox.try_recv() else { assert false; return }
+        assert id == 1 && count == 1 && !dry
+    }
+}
+
+// A minimal valid WIT audio-filter Wasm module (1 page, bump realloc, stereo):
+// global 0=bump, global 1=calls, global 2=reset_flag; process() scales each
+// sample by 0.5 if reset_flag == 0 else 0.25 so a spurious reset changes gain.
+priv fn stateful_test_wasm() -> Vec<u8> {
+    concat_test_hex([
+        "0061736d01000000011d0560047f7f7f7f017f60017f006000017f60057f7f7f7f7f017f60000003",
+        "08070000010203010405030100010611037f014180040b7f0141000b7f0141000b076b08066d656d",
+        "6f727902000c636162695f7265616c6c6f63000009636f6e666967757265000113636162695f706f",
+        "73745f636f6e6669677572650002076c6174656e637900030770726f63657373000411636162695f",
+        "706f73745f70726f63657373000505726573657400060a92010711002300230020036a41076a4178",
+        "7124000b0b004100410036020041000b070041800424000b040041000b5601017f230141016a2401",
+        "02400340200520014f0d01200020054102746a200020054102746a2a0200430000003f430000803e",
+        "2302451b94380200200541016a21050c000b0b411020003602004114200136020041100b07004180",
+        "0424000b0600410124020b",
+    ])
+}
+
+priv fn concat_test_hex(parts: [str]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts {
+        if (try std.enc.hex_decode_vec(p)) is .Ok(bytes) { out.push_bytes(bytes) }
+    }
+    out
+}
+
+test "Wasm held worker misses one step without resetting guest and emits one warning" {
+    let bus = wasm_bus()
+    defer free_wasm(move bus)
+    let work = std.sync.Channel.new<WorkerTask>(8)
+    defer std.sync.Channel.release(move work)
+    let spec = WasmSpec { source: "a", source_sig: "s", path: "sources[0].audio_filters[0]", kind: "t/fx",
+        id: "0", order: 0, owner: "t", generation: 1, grant: isocast.proto.object([]),
+        definition: isocast.proto.object([]), given: isocast.proto.object([]), iso: false }
+    let inst = WasmInstance { id: 1, runs_in: "mix", spec: spec.clone(), loaded: true, bytes: stateful_test_wasm() }
+    let ep1 = wasm_eff_epoch(1, 0)
+    provide { Host.Disabled } {
+        prepare_guest(bus, mut inst)
+        assert !inst.off && !inst.vm.is_empty()
+        let bank = WasmBank { revision: 1, specs: [spec.clone()] }
+        let slot = WasmSlot { id: 1, runs_in: "mix", spec: spec.clone() }
+        slot.inst.push(move inst)
+        bank.slots.push(move slot)
+        update_layout(bus, bank)
+        bus.media.with { mut ms => ms.layout = bus.layout.with { mut l => l.clone() } }
+        let setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":60},"sources":[{"kind":"tone","id":"a","audio_filters":[{"kind":"t/fx"}]}],"recording":{"program":{"audio":["a"]}}}"#)?
+        let m = mixer(setup, [], 0)?
+        bus.media.with { mut ms => wasm_attach(mut m, ms.layout, ms.caches, 1024) }
+        let d = Demand { wasm: 1, epoch: 1 }
+        d.sounds[0].filter = 0
+        // Establish steady state on block 0, then hold the worker during block 1 (at=128).
+        let b0 = WasmBatch { id: 1, epoch: ep1, blocks: [WasmInBlock { at: 0, epoch: ep1, reset: true, samples: [1.0; 256], key: [0.0; 256], has_key: false }] }
+        let b1 = WasmBatch { id: 1, epoch: ep1, blocks: [WasmInBlock { at: 128, epoch: ep1, reset: false, samples: [1.0; 256], key: [0.0; 256], has_key: false }] }
+        let b2 = WasmBatch { id: 1, epoch: ep1, blocks: [WasmInBlock { at: 256, epoch: ep1, reset: false, samples: [1.0; 256], key: [0.0; 256], has_key: false }] }
+        bus.media.with { mut ms =>
+            note_submitted(mut ms.submitted, 1, ep1, 0)
+            note_submitted(mut ms.submitted, 1, ep1, 128)
+            note_submitted(mut ms.submitted, 1, ep1, 256)
+        }
+        let .Ok(live_inst) = (try bank.slots[0].inst.pop()) else { assert false; return }
+        let r0 = run_batch(bus, mut live_inst, b0)
+        assert bus.results.try_send(move r0).is_ok()
+        let _ = wasm_collect(bus)
+        let step0_pcm = audiograph.Block { samples: [1.0; 256] }
+        wasm_insert(bus, mut m, 0, 0, d, 0, 0, mut step0_pcm)
+        assert step0_pcm.samples[0] == 0.5f32 && bus.misses.load(.Acquire) == 0
+        // Worker is held during at=128 -> steady-state dry pass-through + 1 miss + 1 warning.
+        let step1_pcm = audiograph.Block { samples: [1.0; 256] }
+        wasm_insert(bus, mut m, 0, 0, d, 0, 128, mut step1_pcm)
+        assert step1_pcm.samples[0] == 1.0f32 && bus.misses.load(.Acquire) == 1
+        flush_wasm_misses(bus)
+        let .Ok(.Miss { id, count, dry, at_tick }) = bus.inbox.try_recv() else { assert false; return }
+        bank.slots[0].misses += count
+        assert dry
+        let _ = bus.events.try_send(.Warning("${bank.slots[0].spec.path} (${bank.slots[0].spec.kind}, mix) missed deadline; passed dry audio through"))
+        assert id == 1 && bank.slots[0].misses == 1 && at_tick == 0
+        let .Ok(.Warning(warn)) = bus.events.try_recv() else { assert false; return }
+        assert warn.contains("sources[0].audio_filters[0]") && warn.contains("t/fx")
+        // Worker unblocks and runs b1 then b2 continuously without resetting the guest!
+        let r1 = run_batch(bus, mut live_inst, b1)
+        let r2 = run_batch(bus, mut live_inst, b2)
+        assert bus.results.try_send(move r1).is_ok()
+        assert bus.results.try_send(move r2).is_ok()
+        let _ = wasm_collect(bus)
+        let step2_pcm = audiograph.Block { samples: [1.0; 256] }
+        wasm_insert(bus, mut m, 0, 0, d, 0, 256, mut step2_pcm)
+        assert step2_pcm.samples[0] == 0.5f32 && step2_pcm.samples[128] == 0.5f32 && bus.misses.load(.Acquire) == 1
+    }
+}
+
+test "Wasm instance limit warns with off status rows and releases stopped outputs" {
+    let bus = wasm_bus()
+    defer free_wasm(move bus)
+    let work = std.sync.Channel.new<WorkerTask>(32)
+    defer std.sync.Channel.release(move work)
+    let specs: Vec<WasmSpec> = []
+    for i in 0u64..9 {
+        specs.push(WasmSpec { source: "s$i", source_sig: "s", path: "sources[$i].audio_filters[0]",
+            kind: "p/fx", id: "0", order: 0, owner: "p", generation: 1, grant: isocast.proto.object([]),
+            definition: isocast.proto.object([]), given: isocast.proto.object([]), iso: true })
+    }
+    let bank = WasmBank { revision: 1, specs: specs.clone(),
+        demand: WasmDemand { pub_sources: ["s$i" for i in 0u64..9], iso_sources: ["s$i" for i in 0u64..9], any_output: true, fps: 60 },
+        ever_active: true }
+    provide { Host.Disabled } {
+        reconcile_bank(bus, work, mut bank, false)
+        assert bank.slots.len() == 16 && bank.overflow.len() == 2
+        let warns = 0u64
+        while bus.events.try_recv() is .Ok(ev) {
+            match ev {
+                .Warning(msg) => { assert msg.contains("filtered ISO") && msg.contains("16 Wasm instances"); warns += 1 },
+            }
+        }
+        let status_rows = bus.status.with { mut snap => snap.rows.clone() }
+        assert warns == 2 && status_rows.len() == 18
+        assert isocast.proto.text(status_rows[16], "state", "") == "off"
+        assert isocast.proto.text(status_rows[16], "runs_in", "") == "iso"
+        while work.try_recv() is .Ok(task) {
+            handle_done(bus, work, mut bank, WorkerDone { id: task.id, inst: move task.inst }, false)
+        }
+        bank.demand = WasmDemand { pub_sources: ["s$i" for i in 0u64..9], iso_sources: [], any_output: true, fps: 60 }
+        reconcile_bank(bus, work, mut bank, false)
+        assert bank.slots.len() == 9 && bank.overflow.is_empty()
+    }
+}
+
+test "Wasm P32 time limit counts as a failure and disables after three in a minute" {
+    let bus = wasm_bus()
+    defer free_wasm(move bus)
+    let spin = concat_test_hex([
+        "0061736d01000000011d0560047f7f7f7f017f60017f006000017f60057f7f7f7f7f017f60000003",
+        "08070000010203010405030100010607017f014180040b076b08066d656d6f727902000c63616269",
+        "5f7265616c6c6f63000009636f6e666967757265000113636162695f706f73745f636f6e66696775",
+        "72650002076c6174656e637900030770726f63657373000411636162695f706f73745f70726f6365",
+        "7373000505726573657400060a410711002300230020036a41076a41787124000b0b004100410036",
+        "020041000b070041800424000b040041000b090003400c000b41100b070041800424000b02000b",
+    ])
+    let spec = WasmSpec { source: "a", source_sig: "s", path: "sources[0].audio_filters[0]", kind: "t/spin",
+        id: "0", order: 0, owner: "t", generation: 1, grant: isocast.proto.object([]),
+        definition: isocast.proto.object([]), given: isocast.proto.object([]), iso: false }
+    let inst = WasmInstance { id: 1, runs_in: "mix", spec, loaded: true, bytes: spin, time_limit_ns: 1_000_000 }
+    provide { Host.Disabled } {
+        prepare_guest(bus, mut inst)
+        assert !inst.off && !inst.vm.is_empty()
+        let batch = WasmBatch { id: 1, epoch: 1, blocks: [
+            WasmInBlock { at: 0, epoch: 1, reset: true, samples: [0.5; 256], key: [0.0; 256], has_key: false },
+            WasmInBlock { at: 128, epoch: 1, reset: false, samples: [0.5; 256], key: [0.0; 256], has_key: false },
+            WasmInBlock { at: 256, epoch: 1, reset: false, samples: [0.5; 256], key: [0.0; 256], has_key: false },
+        ] }
+        let res = run_batch(bus, mut inst, batch)
+        assert inst.off && inst.cost.errors == 3 && inst.reason.contains("time limit exceeded")
+        for blk in res.blocks { assert !blk.wet }
+    }
+}
+
+test "Wasm settings edit keeps unchanged filter bindings and caches intact and wakes an off slot" {
+    let bus = wasm_bus()
+    defer free_wasm(move bus)
+    let work = std.sync.Channel.new<WorkerTask>(8)
+    defer std.sync.Channel.release(move work)
+    let a0 = WasmSpec { source: "a", source_sig: "s", path: "sources[0].audio_filters[0]", kind: "p/gain",
+        id: "0", order: 0, owner: "p", generation: 1, grant: isocast.proto.object([]),
+        definition: isocast.proto.object([("params", isocast.proto.object([("gain_db", isocast.proto.object([("type", isocast.proto.string("f32"))]))]))]),
+        given: isocast.proto.object([("gain_db", isocast.proto.value(-6.0f64))]), iso: false }
+    let b0 = WasmSpec { source: "b", source_sig: "s", path: "sources[1].audio_filters[0]", kind: "p/gain",
+        id: "0", order: 0, owner: "p", generation: 1, grant: isocast.proto.object([]),
+        definition: a0.definition.clone(), given: isocast.proto.object([("gain_db", isocast.proto.value(-3.0f64))]), iso: false }
+    let bank = WasmBank { revision: 1, specs: [a0.clone(), b0.clone()] }
+    provide { Host.Disabled } {
+        reconcile_bank(bus, work, mut bank, false)
+        while work.try_recv() is .Ok(task) {
+            handle_done(bus, work, mut bank, WorkerDone { id: task.id, inst: move task.inst }, false)
+        }
+        let id_a = bank.slots[0].id
+        let id_b = bank.slots[1].id
+        let a1 = a0.clone()
+        a1.given = isocast.proto.object([("gain_db", isocast.proto.value(-12.0f64))])
+        bank.revision = 2
+        bank.specs = [a1.clone(), b0.clone()]
+        reconcile_bank(bus, work, mut bank, false)
+        assert bank.slots.len() == 2 && bank.slots[0].id == id_a && bank.slots[1].id == id_b
+        assert bank.slots[0].in_flight && !bank.slots[1].in_flight
+        // Note 7: if a filter turns off while another settings edit is queued,
+        // handle_done must still dispatch the pending edit instead of staying off.
+        let a2 = a1.clone()
+        a2.given = isocast.proto.object([("gain_db", isocast.proto.value(-9.0f64))])
+        bank.revision = 3
+        bank.specs = [a2, b0]
+        reconcile_bank(bus, work, mut bank, false)
+        assert !bank.slots[0].pending_config.is_empty()
+        let .Ok(task) = work.try_recv() else { assert false; return }
+        let failed_inst = task.inst
+        failed_inst.off = true
+        handle_done(bus, work, mut bank, WorkerDone { id: task.id, inst: move failed_inst }, false)
+        assert bank.slots[0].in_flight && !bank.slots[0].off
+        let .Ok(re_task) = work.try_recv() else { assert false; return }
+        assert re_task.id == id_a && re_task.reconfigure.is_some()
+        handle_done(bus, work, mut bank, WorkerDone { id: re_task.id, inst: move re_task.inst }, false)
+    }
+}
+
+test "Wasm monitoring hold adds one frame only when a Wasm filter is enabled" {
+    let raw = r#"{"version":1,"canvas":{"width":640,"height":360,"fps":60},"sources":[{"id":"mic","kind":"microphone","audio":{"monitor":"monitor_and_output"},"audio_filters":[{"kind":"gain/gain"}]}],"recording":{"program":{"audio":["mic"]}}}"#
+    let setup = isocast.proto.parse_setup(raw)?
+    let m = mixer(setup, [], 0)?
+    let d = Demand {}
+    sound_controls(mut d, isocast.control.Controller.new(setup), [])
+    assert wasm_live_lead(m, d, 60) == 0 && wasm_live_lead(m, d, 30) == 0
+    d.sounds[0].filter = 0
+    assert wasm_live_lead(m, d, 60) == 1024 && live_hold(3072, 1024, 60) - 3072 == 1024
+    assert wasm_live_lead(m, d, 30) == 1792 && live_hold(3072, 1792, 30) - 3072 == 2368
+    assert wasm_live_lead(m, d, 24) == 2176 && live_hold(3072, 2176, 24) - 3072 == 3152
+}
+
+priv fn test_gain_wasm(quarter: bool) -> Vec<u8> {
+    if quarter {
+        // 0.25x (-12 dB) stereo gain
+        concat_test_hex([
+            "0061736d01000000011d0560047f7f7f7f017f60017f006000017f60057f7f7f7f7f017f60000003",
+            "08070000010203010405030100010607017f014180040b076b08066d656d6f727902000c63616269",
+            "5f7265616c6c6f63000009636f6e666967757265000113636162695f706f73745f636f6e66696775",
+            "72650002076c6174656e637900030770726f63657373000411636162695f706f73745f70726f6365",
+            "7373000505726573657400060a7e0711002300230020036a41076a41787124000b0b004100410036",
+            "020041000b070041800424000b040041000b4601017f02400340200520014f0d0120002005410274",
+            "6a200020054102746a2a0200430000803e94380200200541016a21050c000b0b4110200036020041",
+            "14200136020041100b070041800424000b02000b",
+        ])
+    } else {
+        // 0.5x (-6 dB) stereo gain
+        concat_test_hex([
+            "0061736d01000000011d0560047f7f7f7f017f60017f006000017f60057f7f7f7f7f017f60000003",
+            "08070000010203010405030100010607017f014180040b076b08066d656d6f727902000c63616269",
+            "5f7265616c6c6f63000009636f6e666967757265000113636162695f706f73745f636f6e66696775",
+            "72650002076c6174656e637900030770726f63657373000411636162695f706f73745f70726f6365",
+            "7373000505726573657400060a7e0711002300230020036a41076a41787124000b0b004100410036",
+            "020041000b070041800424000b040041000b4601017f02400340200520014f0d0120002005410274",
+            "6a200020054102746a2a0200430000003f94380200200541016a21050c000b0b4110200036020041",
+            "14200136020041100b070041800424000b02000b",
+        ])
+    }
+}
+
+priv fn test_ducker_wasm() -> Vec<u8> {
+    concat_test_hex([
+        "0061736d01000000011d0560047f7f7f7f017f60017f006000017f60057f7f7f7f7f017f60000003",
+        "08070000010203010405030100010607017f014180040b076b08066d656d6f727902000c63616269",
+        "5f7265616c6c6f63000009636f6e666967757265000113636162695f706f73745f636f6e66696775",
+        "72650002076c6174656e637900030770726f63657373000411636162695f706f73745f70726f6365",
+        "7373000505726573657400060ac3010711002300230020036a41076a41787124000b0b0041004100",
+        "36020041000b070041800424000b040041000b8a0102017f027d2002044002400340200520044f0d",
+        "01200320054102746a2a02008b2006972106200541016a21050c000b0b0b430000803e430000803f",
+        "200643cdcccc3d5e1b21074100210502400340200520014f0d01200020054102746a200020054102",
+        "746a2a0200200794380200200541016a21050c000b0b411020003602004114200136020041100b07",
+        "0041800424000b02000b",
+    ])
+}
+
+priv fn test_echo500_wasm() -> Vec<u8> {
+    concat_test_hex([
+        "0061736d01000000011d0560047f7f7f7f017f60017f006000017f60057f7f7f7f7f017f60000003",
+        "0807000001020301040503010004060d027f0141c09a0c0b7f0141000b076b08066d656d6f727902",
+        "000c636162695f7265616c6c6f63000009636f6e666967757265000113636162695f706f73745f63",
+        "6f6e6669677572650002076c6174656e637900030770726f63657373000411636162695f706f7374",
+        "5f70726f63657373000505726573657400060ab6010711002300230020036a41076a41787124000b",
+        "0b004100410036020041000b080041c09a0c24000b040041000b7c03017f027d017f024003402005",
+        "20014f0d0141800823014102746a2108200020054102746a2a0200210620082a0200210720082006",
+        "380200200020054102746a2006430000003f942007430000003f9492380200230141016a4180f702",
+        "702401200541016a21050c000b0b411020003602004114200136020041100b080041c09a0c24000b",
+        "02000b",
+    ])
+}
+
+priv fn drain_test_worker(bus: WasmBus, mut insts: Vec<WasmInstance>) needs { Host } {
+    while bus.inbox.try_recv() is .Ok(msg) {
+        if msg is .Submit(batch) {
+            if (insts.find_index { ins => ins.id == batch.id }) is .Some(i) {
+                let res = run_batch(bus, mut insts[i], batch)
+                let _ = bus.results.try_send(move res)
+            }
+        }
+    }
+    let _ = wasm_collect(bus)
+}
+
+priv fn make_sim_mic_port(id: str) -> Endpoint fails { audiograph.Error } {
+    let pair = input_pair(48000, 1, 32768, false)?
+    Endpoint { spec: SoundPort { id: id.clone(), kind: "mic", query: "" }, pcm: .Some(pair), state: 1 }
+}
+
+priv fn push_sim_tone(mut ports: Vec<Endpoint>, port_idx: u64, start: u64, count: u64, amp: f32) fails { audiograph.Error } {
+    if ports[port_idx].pcm.take() is .Some(pair) {
+        let off = 0u64
+        while off < count {
+            let at = start + off
+            let blk = audiograph.Block.silence()
+            for k in 0u64..128 {
+                let s = amp * std.f64.sin((at + k).to_f64() * 2.0 * std.f64.PI * 400.0 / 48000.0).to_f32()
+                blk.samples[k] = s
+                blk.samples[128 + k] = s
+            }
+            capture_block(mut pair, audiograph.TimedBlock { pts: at.to_i64() * 2940, audio: blk }, 0, 0, false)?
+            off += 128
+        }
+        ports[port_idx].pcm = .Some(pair)
+    }
+}
+
+// Blocker 1 test: -12 dB gain on a simulated live input with Cover configured
+// and monitoring on, across Stop, split, pause, unmute, scene cut and Cover edges.
+test "Wasm live -12 dB gain never plays unfiltered across Stop, split, pause, unmute, scene cut and Cover" {
+    let raw = r##"{"version":1,"canvas":{"width":640,"height":360,"fps":60},"sources":[{"id":"mic","kind":"microphone","audio":{"monitor":"monitor_and_output","follow_scene":true},"audio_filters":[{"kind":"t/gain"}]},{"id":"safe","kind":"color","color":"#2040a0"}],"scenes":[{"id":"main","items":[{"source":"mic"}]},{"id":"away","items":[{"source":"safe"}]},{"id":"brb","items":[{"source":"safe"}]}],"cover":{"scene":"brb"},"recording":{"program":{"audio":["mic"]}}}"##
+    let setup = isocast.proto.parse_setup(raw)?
+    let spec = WasmSpec { source: "mic", source_sig: "mic", path: "sources[0].audio_filters[0]", kind: "t/gain",
+        id: "0", order: 0, owner: "t", generation: 1, grant: isocast.proto.object([]),
+        definition: isocast.proto.object([]), given: isocast.proto.object([]), iso: false }
+    let inst = WasmInstance { id: 1, runs_in: "mix", spec: spec.clone(), loaded: true, bytes: test_gain_wasm(true), time_limit_ns: 0 }
+    provide { Host.Disabled, reactor.Reactor.Disabled, audiograph.AudioIo.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let cf = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move cf)
+        let b = bridge(io.waker(), cf)?
+        defer release_bridge(move b)
+        prepare_guest(b.wasm, mut inst)
+        let insts: Vec<WasmInstance> = [move inst]
+        b.wasm.has_specs.store(true, .Release)
+        let layout = WasmLayout { revision: 1, serial: 1, has_active: true, routes: [
+            WasmRoute { source: "mic", order: 0, side: false, pub_id: 1, pub_delay: 0, pub_off: false }] }
+        b.wasm.layout.with { mut cur => cur = layout.clone() }
+        b.wasm.ready.store(1, .Release)
+        let pub_feed = mixer(setup, [], 0)?; pub_feed.wasm_role = 1; pub_feed.filtered = false
+        let iso_feed = mixer(setup, [], 0)?; iso_feed.wasm_role = 2
+        let mix = mixer(setup, [], 0)?
+        let air = mixer(setup, [], 0)?
+        let clean = mixer(setup, [], 0)?
+        let local = mixer(setup, [], 0)?
+        let voices = mixer(setup, [], 0)?
+        let ports = Vec.new_linear<Endpoint>()
+        defer close_audio(move ports)
+        ports.push_linear(make_sim_mic_port("mic")?)
+        let c = isocast.control.Controller.new(setup)
+        let d = Demand { wasm: 1, epoch: 1, running: true, record: true }
+        sound_controls(mut d, c, [spec.clone()])
+        let fps = 60u32
+        let pushed = 0u64
+        let frame_no = 0u64
+        let recorded: Vec<f32> = []
+
+        // Step through 240 frames (4 s) exercising:
+        // - normal play (0..45), mute >0.7s (45..95) + unmute (95),
+        // - scene cut away (115..135) + cut back (135) keeping instance warm in wasm_demand,
+        // - Cover ON (155) + Cover OFF (180),
+        // - pause flush (200), split flush (220), open-ended Stop flush (239).
+        for slot in 0u64..240 {
+            let due_s = samples(slot + 1, fps)
+            while pushed + 512 <= due_s {
+                push_sim_tone(mut ports, 0, pushed, 512, 0.8f32)?
+                pushed += 512
+            }
+            if slot == 45 { c.setup.sources[0].muted = true; sound_controls(mut d, c, [spec.clone()]) }
+            if slot == 95 { c.setup.sources[0].muted = false; sound_controls(mut d, c, [spec.clone()]) }
+            if slot == 115 { c.scene = "away"; sound_controls(mut d, c, [spec.clone()]) }
+            if slot == 135 { c.scene = "main"; sound_controls(mut d, c, [spec.clone()]) }
+            if slot == 155 {
+                c.cover.on = true; d.covered = true; d.epoch += 1; d.edge = (samples(slot, fps) * 2940).to_i64()
+                sound_controls(mut d, c, [spec.clone()])
+            }
+            if slot == 180 {
+                c.cover.on = false; d.covered = false; d.epoch += 1; d.edge = (samples(slot, fps) * 2940).to_i64()
+                sound_controls(mut d, c, [spec.clone()])
+            }
+            // Verify wasm_demand keeps "mic" warm during mute, scene cut and Cover!
+            let dm = wasm_demand(mix, setup, d, true, false, true, [], fps)
+            assert dm.pub_sources.contains("mic")
+            let due = (samples(slot, fps) * 2940).to_i64()
+            wasm_step(b.wasm, setup, d, fps, false, true, true, false, true, [],
+                mut pub_feed, mut iso_feed, mut mix, mut air, mut clean, mut local, mut voices)
+            let live_extra = std.num.min(MAX_LIVE_COMP, std.num.max(live_lead(mix, d), wasm_live_lead(mix, d, fps)))
+            let latency = live_hold(11200u64, live_extra, fps)
+            let mon_hold = live_hold(3072u64, live_extra, fps)
+            // Monitor consumption
+            let mon_end = capture_ready_end(local, d, ports, samples(slot + 1, fps).saturating_sub(mon_hold), false, true, false)
+            while local.cursor < mon_end {
+                source_blocks_until(mut local, d, ports, true, false, true, false, .None)?
+                let _ = mix_block(b, mut local, 0, d, 3)
+                local.cursor += 128
+            }
+            mix.origin = samples(slot, fps).saturating_sub(samples(frame_no, fps))
+            wasm_prepare(b, setup, d, ports, slot.to_i64(), due, fps, false, true, false, true,
+                frame_no + 1, frame_no + 1, 0, 0, latency, 14400u64 + live_extra, mon_hold,
+                mut pub_feed, mut iso_feed, mut mix, mut air, mut clean, mut local, mut voices)?
+            drain_test_worker(b.wasm, mut insts)
+            audio_floor(mut mix, d, due, frame_no, fps)
+            frame_no += 1
+            let end = samples(frame_no, fps).saturating_sub(latency)
+            let target = capture_ready_end(mix, d, ports, end, true, false, false)
+            while mix.cursor < target {
+                source_blocks_until(mut mix, d, ports, true, true, false, false, .None)?
+                let blk = mix_block(b, mut mix, 0, d, 0)
+                for k in 0u64..128 { recorded.push(blk.samples[k]) }
+                mix.cursor += 128
+            }
+            // Pause flush at 200, split flush at 220, open-ended Stop flush at 239:
+            if slot == 200 || slot == 220 || slot == 239 {
+                let tail_end = samples(frame_no, fps)
+                // Submit remaining tail, drain worker, and consume up to tail_end!
+                let pub_target = mix.origin + tail_end
+                if pub_target > 0 {
+                    pub_feed.origin = 0
+                    pub_feed.floor = if d.edge == 0 { -480000i64 } else { samples(slot, fps).to_i64() + (d.edge - due) / 2940 }
+                    pub_feed.epoch = d.epoch
+                    let feed_d = d.clone()
+                    feed_d.sounds[0].active = true
+                    let _ = step_pub_voice(b, mut pub_feed, 0, feed_d, ports, mix.origin + mix.cursor, ((pub_target + 127) / 128) * 128, 0u32)?
+                    flush_staged_wasm(b.wasm)
+                    drain_test_worker(b.wasm, mut insts)
+                }
+                while mix.cursor < tail_end {
+                    source_blocks_until(mut mix, d, ports, true, true, false, false, .Some(tail_end))?
+                    let blk = mix_block(b, mut mix, 0, d, 0)
+                    for k in 0u64..128 { recorded.push(blk.samples[k]) }
+                    mix.cursor += 128
+                }
+                if slot == 220 {
+                    // Split starts Take 2 at cursor=0 while origin advances.
+                    mix.cursor = 0
+                    frame_no = 0
+                    clear_align(mut mix)
+                }
+            }
+        }
+        assert recorded.len() >= 140000
+        // Every 10 ms window across the entire timeline (including first/last 300 ms
+        // of every edge: Stop, split, pause, unmute, scene cut, Cover) is <= -12 dB (0.24),
+        // never unfiltered 0.8, and audible windows reach ~0.20!
+        let wins = recorded.len() / 480
+        for w in 0u64..wins {
+            let peak = 0.0f32
+            for k in 0u64..480 { peak = std.num.max(peak, recorded[w * 480 + k].abs()) }
+            assert peak <= 0.24f32
+        }
+        let active_peak = 0.0f32
+        for x in recorded { active_peak = std.num.max(active_peak, x.abs()) }
+        assert active_peak > 0.18f32 && active_peak <= 0.24f32
+    }
+}
+
+priv struct VstSpyState {
+    next_at: [i64; 64] = [-1; 64],
+    mute_left: [u64; 64] = [0; 64],
+}
+
+priv layer VstSpy(state: std.sync.Shared<std.sync.Mutex<VstSpyState>>): Host needs { Host } {
+    fn vst_pcm(id: u32, bus: u32, _epoch: u64, at: u64, _config: [u8], mut block: [f32], _side: [f32]) -> bool {
+        let idx = (id.to_u64() * 8 + bus.to_u64()) % 64
+        let silenced = state.with_mutex { mut st =>
+            let exp = st.next_at[idx]
+            if exp >= 0 && exp != at.to_i64() { st.mute_left[idx] = 1920 }
+            st.next_at[idx] = at.to_i64() + 128
+            if st.mute_left[idx] > 0 {
+                st.mute_left[idx] = st.mute_left[idx].saturating_sub(128)
+                true
+            } else { false }
+        }
+        if silenced { for i in 0u64..block.len { block[i] = 0.0f32 } }
+        true
+    }
+    ..
+}
+
+// Blocker 2 test: Wasm + VST3 combinations (Wasm->VST3, VST3->Wasm, and Mic+VST3 keying Music+Wasm)
+// are refused with a clear warning and off status row, AND every source keeps full non-silent
+// level even when another source runs an active Wasm feed alongside VST3.
+test "Wasm refuses VST3 combinations on same source or sidechain key so VST3 never goes silent" {
+    let ext = Extension {
+        manifest: isocast.library.PluginManifest.parse(r#"{"id":"g","name":"G","version":"1.0.0","api":1}"#)?,
+        recordings: "",
+        filters: [std.json.Value.parse(r#"{"id":"fx","component":"g.wasm","sidechain":true}"#)?],
+        enabled: true, grant_gen: 1,
+    }
+    let cases = [
+        r#"{"version":1,"canvas":{"width":320,"height":180,"fps":60},"sources":[{"id":"a","kind":"tone","audio_filters":[{"kind":"g/fx"},{"kind":"vst3","plugin":"eq.vst3"}]},{"id":"other","kind":"tone","audio_filters":[{"kind":"g/fx"}]}],"recording":{"program":{"audio":["a","other"]}}}"#,
+        r#"{"version":1,"canvas":{"width":320,"height":180,"fps":60},"sources":[{"id":"a","kind":"tone","audio_filters":[{"kind":"vst3","plugin":"eq.vst3"},{"kind":"g/fx"}]},{"id":"other","kind":"tone","audio_filters":[{"kind":"g/fx"}]}],"recording":{"program":{"audio":["a","other"]}}}"#,
+        r#"{"version":1,"canvas":{"width":320,"height":180,"fps":60},"sources":[{"id":"mic","kind":"tone","audio_filters":[{"kind":"vst3","plugin":"comp.vst3"}]},{"id":"music","kind":"tone","audio_filters":[{"kind":"g/fx","sidechain_source":"mic"}]},{"id":"other","kind":"tone","audio_filters":[{"kind":"g/fx"}]}],"recording":{"program":{"audio":["mic","music","other"]}}}"#,
+    ]
+    let vst_state = std.sync.Shared.new_mutex(VstSpyState {})
+    defer std.sync.Shared.release_mutex(move vst_state)
+    provide { Host.Disabled, reactor.Reactor.Disabled, audiograph.AudioIo.Disabled } {
+        provide { VstSpy(vst_state) } {
+            let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+            defer reactor.Loop.abandon(move io)
+            let cf = std.sync.Shared.new_mutex(CoverFrames {})
+            defer std.sync.Shared.release_mutex(move cf)
+            for ci in 0..cases.len() {
+                vst_state.with_mutex { mut st =>
+                    for i in 0u64..64 { st.next_at[i] = -1; st.mute_left[i] = 0 }
+                }
+                let setup = isocast.proto.parse_setup(cases[ci])?
+                let specs = wasm_specs(setup, [ext.clone()])
+                assert specs.len() == 2 && specs[0].conflict.contains("VST3") && specs[1].conflict.is_empty()
+                let b = bridge(io.waker(), cf)?
+                defer release_bridge(move b)
+                let work = std.sync.Channel.new<WorkerTask>(8)
+                defer std.sync.Channel.release(move work)
+                let bank = WasmBank { revision: 1, specs: specs.clone() }
+                reconcile_bank(b.wasm, work, mut bank, false)
+                assert bank.slots.len() == 1 && bank.overflow.len() == 1
+                let .Ok(.Warning(msg)) = b.wasm.events.try_recv() else { assert false; return }
+                assert msg.contains("VST3") && msg.contains("g/fx")
+                let rows = b.wasm.status.with { mut snap => snap.rows.clone() }
+                assert rows.len() == 2
+                let saw_off = false
+                for r in rows {
+                    if isocast.proto.text(r, "state", "") == "off" && isocast.proto.text(r, "reason", "").contains("VST3") {
+                        saw_off = true
+                    }
+                }
+                assert saw_off
+                // Now run BOTH pub_feed (for "other") and mix for 30 frames and verify EVERY
+                // source (including the VST3 source and the refused ducker's source) stays audible!
+                let other_inst = WasmInstance { id: 1, runs_in: "mix", spec: specs[1].clone(),
+                    loaded: true, bytes: test_gain_wasm(false), time_limit_ns: 0 }
+                prepare_guest(b.wasm, mut other_inst)
+                let insts: Vec<WasmInstance> = [move other_inst]
+                b.wasm.has_specs.store(true, .Release)
+                let layout = WasmLayout { revision: 1, serial: 1, has_active: true, routes: [
+                    WasmRoute { source: "other", order: 0, side: false, pub_id: 1, pub_delay: 0, pub_off: false }] }
+                b.wasm.layout.with { mut cur => cur = layout.clone() }
+                b.wasm.ready.store(1, .Release)
+                let pub_feed = mixer(setup, [], 0)?; pub_feed.wasm_role = 1; pub_feed.filtered = false
+                let iso_feed = mixer(setup, [], 0)?; iso_feed.wasm_role = 2
+                let mix = mixer(setup, [], 0)?
+                let air = mixer(setup, [], 0)?
+                let clean = mixer(setup, [], 0)?
+                let local = mixer(setup, [], 0)?
+                let voices = mixer(setup, [], 0)?
+                let ports = Vec.new_linear<Endpoint>()
+                defer close_audio(move ports)
+                let d = Demand { wasm: 1, epoch: 1, running: true, record: true }
+                sound_controls(mut d, isocast.control.Controller.new(setup), specs)
+                let peaks = Vec.filled(mix.voices.len(), 0.0f32)
+                let frame_no = 0u64
+                for slot in 0u64..30 {
+                    let due = (samples(slot, 60) * 2940).to_i64()
+                    wasm_step(b.wasm, setup, d, 60, false, true, true, false, false, [],
+                        mut pub_feed, mut iso_feed, mut mix, mut air, mut clean, mut local, mut voices)
+                    let hold = wasm_output_hold(b.wasm, 60, false)
+                    wasm_prepare(b, setup, d, ports, slot.to_i64(), due, 60, false, true, false, false,
+                        frame_no + 1, frame_no + 1, 0, 0, hold, hold, 0,
+                        mut pub_feed, mut iso_feed, mut mix, mut air, mut clean, mut local, mut voices)?
+                    drain_test_worker(b.wasm, mut insts)
+                    frame_no += 1
+                    let end = samples(frame_no, 60).saturating_sub(hold)
+                    while mix.cursor < end {
+                        source_blocks_until(mut mix, d, ports, true, true, false, false, .None)?
+                        for j in 0..mix.voices.len() {
+                            let blk = mix_block(b, mut mix, j, d, 0)
+                            for k in 0u64..128 { peaks[j] = std.num.max(peaks[j], blk.samples[k].abs()) }
+                        }
+                        mix.cursor += 128
+                    }
+                }
+                for j in 0..peaks.len() { assert peaks[j] > 0.05f32 }
+            }
+        }
+    }
+}
+
+// Blocker 3 test: continuous tone into a simulated live input with 10 ms and 20 ms
+// delivery at 24, 25, 30 and 60 fps, with and without a time limit -> zero silent runs.
+test "Wasm live feed never reads ahead of 10 ms or 20 ms capture at 24, 25, 30 and 60 fps" {
+    provide { Host.Disabled, reactor.Reactor.Disabled, audiograph.AudioIo.Disabled } {
+    let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+    defer reactor.Loop.abandon(move io)
+    let cf = std.sync.Shared.new_mutex(CoverFrames {})
+    defer std.sync.Shared.release_mutex(move cf)
+    for fps in [24u32, 25u32, 30u32, 60u32] {
+        for delivery_ms in [10u64, 20u64] {
+            for timed in [false, true] {
+                let raw = "{\"version\":1,\"canvas\":{\"width\":320,\"height\":180,\"fps\":$fps},\"sources\":[{\"id\":\"mic\",\"kind\":\"microphone\",\"audio_filters\":[{\"kind\":\"t/g\"}]}],\"recording\":{\"program\":{\"audio\":[\"mic\"]}}}"
+                let setup = isocast.proto.parse_setup(raw)?
+                let b = bridge(io.waker(), cf)?
+                defer release_bridge(move b)
+                let spec = WasmSpec { source: "mic", source_sig: "mic", path: "sources[0].audio_filters[0]", kind: "t/g",
+                    id: "0", order: 0, owner: "t", generation: 1, grant: isocast.proto.object([]),
+                    definition: isocast.proto.object([]), given: isocast.proto.object([]), iso: false }
+                let inst = WasmInstance { id: 1, runs_in: "mix", spec: spec.clone(), loaded: true, bytes: test_gain_wasm(false), time_limit_ns: 0 }
+                {
+                    prepare_guest(b.wasm, mut inst)
+                    let insts: Vec<WasmInstance> = [move inst]
+                    b.wasm.has_specs.store(true, .Release)
+                    let layout = WasmLayout { revision: 1, serial: 1, has_active: true, routes: [
+                        WasmRoute { source: "mic", order: 0, side: false, pub_id: 1, pub_delay: 0, pub_off: false }] }
+                    b.wasm.layout.with { mut cur => cur = layout.clone() }
+                    b.wasm.ready.store(1, .Release)
+                    let pub_feed = mixer(setup, [], 0)?; pub_feed.wasm_role = 1; pub_feed.filtered = false
+                    let iso_feed = mixer(setup, [], 0)?; iso_feed.wasm_role = 2
+                    let mix = mixer(setup, [], 0)?
+                    let air = mixer(setup, [], 0)?
+                    let clean = mixer(setup, [], 0)?
+                    let local = mixer(setup, [], 0)?
+                    let voices = mixer(setup, [], 0)?
+                    let ports = Vec.new_linear<Endpoint>()
+                    defer close_audio(move ports)
+                    ports.push_linear(make_sim_mic_port("mic")?)
+                    let c = isocast.control.Controller.new(setup)
+                    let total_slots = fps.to_u64()
+                    let d = Demand { wasm: 1, epoch: 1, running: true, record: true, limit: if timed { total_slots } else { 0u64 } }
+                    sound_controls(mut d, c, [spec.clone()])
+                    let burst = (delivery_ms * 48 / 128) * 128
+                    if burst == 0 { burst = 128 }
+                    let pushed = 0u64
+                    let frame_no = 0u64
+                    let out: Vec<f32> = []
+                    for slot in 0u64..total_slots {
+                        // Deliver capture in 10 ms or 20 ms bursts lagging by one burst (worst-case arrival).
+                        let avail_at = samples(slot, fps).saturating_sub(delivery_ms * 48)
+                        while pushed + burst <= avail_at {
+                            push_sim_tone(mut ports, 0, pushed, burst, 0.8f32)?
+                            pushed += burst
+                        }
+                        let due = (samples(slot, fps) * 2940).to_i64()
+                        wasm_step(b.wasm, setup, d, fps, false, true, true, false, false, [],
+                            mut pub_feed, mut iso_feed, mut mix, mut air, mut clean, mut local, mut voices)
+                        let live_extra = std.num.min(MAX_LIVE_COMP, std.num.max(live_lead(mix, d), wasm_live_lead(mix, d, fps)))
+                        let latency = std.num.max(live_hold(4096u64, live_extra, fps), wasm_output_hold(b.wasm, fps, true))
+                        mix.origin = samples(slot, fps).saturating_sub(samples(frame_no, fps))
+                        wasm_prepare(b, setup, d, ports, slot.to_i64(), due, fps, false, true, false, false,
+                            frame_no + 1, frame_no + 1, 0, 0, latency, latency, latency,
+                            mut pub_feed, mut iso_feed, mut mix, mut air, mut clean, mut local, mut voices)?
+                        drain_test_worker(b.wasm, mut insts)
+                        frame_no += 1
+                        let end = samples(frame_no, fps).saturating_sub(latency)
+                        let target = capture_ready_end(mix, d, ports, end, true, false, false)
+                        while mix.cursor < target {
+                            source_blocks_until(mut mix, d, ports, true, true, false, false, .None)?
+                            let blk = mix_block(b, mut mix, 0, d, 0)
+                            for k in 0u64..128 { out.push(blk.samples[k]) }
+                            mix.cursor += 128
+                        }
+                    }
+                    // Verify continuous filtered tone (~0.4 peak) with zero silent runs (>= 16 zeros)!
+                    assert out.len() >= 32000 && b.wasm.misses.load(.Acquire) == 0
+                    // Check after the initial 128-sample capture startup ramp for any zero run.
+                    let zero_run = 0u64
+                    let max_zero = 0u64
+                    let peak = 0.0f32
+                    for idx in 128u64..out.len() {
+                        let s = out[idx]
+                        if s.abs() < 1e-4f32 { zero_run += 1; max_zero = std.num.max(max_zero, zero_run) }
+                        else { zero_run = 0; peak = std.num.max(peak, s.abs()) }
+                    }
+                    assert max_zero < 16 && peak > 0.35f32 && peak < 0.45f32
+                }
+            }
+        }
+    }
+    }
+}
+
+priv fn test_lat1024_wasm() -> Vec<u8> {
+    // 1,024-sample stereo lookahead filter: latency() = 1024, outputs -0.5 * delayed sample.
+    concat_test_hex([
+        "0061736d01000000011d0560047f7f7f7f017f60017f006000017f60057f7f7f7f7f017f60000003",
+        "0807000001020301040503010001060d027f01418080010b7f0141000b076b08066d656d6f727902",
+        "000c636162695f7265616c6c6f63000009636f6e666967757265000113636162695f706f73745f63",
+        "6f6e6669677572650002076c6174656e637900030770726f63657373000411636162695f706f7374",
+        "5f70726f63657373000505726573657400060adb010711002300230020036a41076a41787124000b",
+        "0b004100410036020041000b08004180800124000b05004180080b7203017f027d017f0240034020",
+        "0520014f0d0141800823014102746a2108200020054102746a2a0200210620082a02002107200820",
+        "06380200200020054102746a200743000000bf94380200230141016a41ff0f712401200541016a21",
+        "050c000b0b411020003602004114200136020041100b08004180800124000b3001017f0240034020",
+        "004180104f0d0141800820004102746a4300000000380200200041016a21000c000b0b410024010b",
+    ])
+}
+
+// Round 3 Blocker 1 test: a key source with (a) a 500 ms echo, (b) a 1,024-sample
+// latency inverting/scaling filter, and (c) noise_suppression then a Wasm gain must
+// record identically with and without a Wasm ducker on another source.
+test "Wasm ducker leaves key source identical for 500 ms echo, 1024-sample latency and noise_suppression" {
+    provide { Host.Disabled, reactor.Reactor.Disabled, audiograph.AudioIo.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let cf = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move cf)
+        // mode 0 = 500 ms echo, mode 1 = 1024-sample latency (-0.5x), mode 2 = noise_suppression + 0.5x gain
+        for mode in 0u64..3 {
+            let key_filters = if mode == 2 {
+                r#"[{"kind":"noise_suppression"},{"kind":"t/key"}]"#
+            } else {
+                r#"[{"kind":"t/key"}]"#
+            }
+            let key_bytes = if mode == 0 { test_echo500_wasm() }
+                else if mode == 1 { test_lat1024_wasm() }
+                else { test_gain_wasm(false) }
+            let key_delay = if mode == 1 { 1024u64 } else { 0u64 }
+            let runs: Vec<Vec<f32>> = []
+            for with_ducker in [false, true] {
+                let raw = if with_ducker {
+                    "{\"version\":1,\"canvas\":{\"width\":320,\"height\":180,\"fps\":60},\"sources\":[{\"id\":\"mic\",\"kind\":\"microphone\",\"audio_filters\":$key_filters},{\"id\":\"music\",\"kind\":\"microphone\",\"audio_filters\":[{\"kind\":\"t/duck\",\"sidechain_source\":\"mic\"}]}],\"recording\":{\"program\":{\"audio\":[\"mic\",\"music\"]}}}"
+                } else {
+                    "{\"version\":1,\"canvas\":{\"width\":320,\"height\":180,\"fps\":60},\"sources\":[{\"id\":\"mic\",\"kind\":\"microphone\",\"audio_filters\":$key_filters},{\"id\":\"music\",\"kind\":\"microphone\"}],\"recording\":{\"program\":{\"audio\":[\"mic\",\"music\"]}}}"
+                }
+                let setup = isocast.proto.parse_setup(raw)?
+                let b = bridge(io.waker(), cf)?
+                defer release_bridge(move b)
+                let sp_k = WasmSpec { source: "mic", source_sig: "k", path: "sources[0].audio_filters[0]", kind: "t/key",
+                    id: "0", order: 0, owner: "t", generation: 1, grant: isocast.proto.object([]),
+                    definition: isocast.proto.object([]), given: isocast.proto.object([]), iso: false }
+                let sp_m = WasmSpec { source: "music", source_sig: "m", path: "sources[1].audio_filters[0]", kind: "t/duck",
+                    id: "0", order: 0, key: "mic", owner: "t", generation: 1, grant: isocast.proto.object([]),
+                    definition: isocast.proto.object([("sidechain", isocast.proto.value(true))]), given: isocast.proto.object([]), iso: false }
+                let i_k = WasmInstance { id: 1, runs_in: "mix", spec: sp_k.clone(), loaded: true, bytes: key_bytes.clone(), time_limit_ns: 0 }
+                prepare_guest(b.wasm, mut i_k)
+                assert i_k.delay == key_delay
+                let insts: Vec<WasmInstance> = [move i_k]
+                let routes: Vec<WasmRoute> = [
+                    WasmRoute { source: "mic", order: 0, side: false, pub_id: 1, pub_delay: key_delay, pub_off: false },
+                ]
+                let specs: Vec<WasmSpec> = [sp_k]
+                if with_ducker {
+                    let i_m = WasmInstance { id: 2, runs_in: "mix", spec: sp_m.clone(), loaded: true, bytes: test_ducker_wasm(), time_limit_ns: 0 }
+                    prepare_guest(b.wasm, mut i_m)
+                    insts.push(move i_m)
+                    routes.push(WasmRoute { source: "music", order: 0, side: true, pub_id: 2, pub_delay: 0, pub_off: false })
+                    specs.push(sp_m)
+                }
+                b.wasm.has_specs.store(true, .Release)
+                let layout = WasmLayout { revision: 1, serial: 1, has_active: true, routes }
+                b.wasm.layout.with { mut cur => cur = layout.clone() }
+                b.wasm.ready.store(1, .Release)
+                let pub_feed = mixer(setup, [], 0)?; pub_feed.wasm_role = 1; pub_feed.filtered = false
+                let iso_feed = mixer(setup, [], 0)?; iso_feed.wasm_role = 2
+                let mix = mixer(setup, [], 0)?
+                let air = mixer(setup, [], 0)?
+                let clean = mixer(setup, [], 0)?
+                let local = mixer(setup, [], 0)?
+                let voices = mixer(setup, [], 0)?
+                let ports = Vec.new_linear<Endpoint>()
+                defer close_audio(move ports)
+                ports.push_linear(make_sim_mic_port("mic")?)
+                ports.push_linear(make_sim_mic_port("music")?)
+                let d = Demand { wasm: 1, epoch: 1, running: true, record: true }
+                sound_controls(mut d, isocast.control.Controller.new(setup), specs)
+                let pushed = 0u64
+                let frame_no = 0u64
+                let key_out: Vec<f32> = []
+                let music_late_peak = 0.0f32
+                for slot in 0u64..55 {
+                    while pushed + 512 <= samples(slot + 1, 60) {
+                        // Tone burst for first 0.55 s then quiet so 500 ms echo tail is also checked.
+                        let k_amp = if slot < 33 { 0.6f32 } else { 0.0f32 }
+                        push_sim_tone(mut ports, 0, pushed, 512, k_amp)?
+                        push_sim_tone(mut ports, 1, pushed, 512, 0.8f32)?
+                        pushed += 512
+                    }
+                    let due = (samples(slot, 60) * 2940).to_i64()
+                    wasm_step(b.wasm, setup, d, 60, false, true, true, false, false, if with_ducker { ["mic"] } else { [] },
+                        mut pub_feed, mut iso_feed, mut mix, mut air, mut clean, mut local, mut voices)
+                    let live_extra = std.num.min(MAX_LIVE_COMP, std.num.max(live_lead(mix, d), wasm_live_lead(mix, d, 60)))
+                    let latency = live_hold(4096u64, live_extra, 60)
+                    mix.origin = samples(slot, 60).saturating_sub(samples(frame_no, 60))
+                    wasm_prepare(b, setup, d, ports, slot.to_i64(), due, 60, false, true, false, false,
+                        frame_no + 1, frame_no + 1, 0, 0, latency, latency, latency,
+                        mut pub_feed, mut iso_feed, mut mix, mut air, mut clean, mut local, mut voices)?
+                    drain_test_worker(b.wasm, mut insts)
+                    frame_no += 1
+                    let end = samples(frame_no, 60).saturating_sub(latency)
+                    let target = capture_ready_end(mix, d, ports, end, true, false, false)
+                    while mix.cursor < target {
+                        source_blocks_until(mut mix, d, ports, true, true, false, false, .None)?
+                        let kblk = mix_block(b, mut mix, 0, d, 0)
+                        let mblk = mix_block(b, mut mix, 1, d, 0)
+                        for k in 0u64..128 { key_out.push(kblk.samples[k]) }
+                        if slot >= 15 && slot < 30 {
+                            for k in 0u64..128 { music_late_peak = std.num.max(music_late_peak, mblk.samples[k].abs()) }
+                        }
+                        mix.cursor += 128
+                    }
+                }
+                assert key_out.len() >= 30000 && b.wasm.misses.load(.Acquire) == 0
+                if with_ducker { assert music_late_peak > 0.16f32 && music_late_peak < 0.25f32 }
+                // Confirm mode 1 actually applied -0.5x (not dry 0.6x) and mode 0 produced the echo tail.
+                let kpeak = 0.0f32
+                for s in key_out { kpeak = std.num.max(kpeak, s.abs()) }
+                assert kpeak > 0.15f32
+                if mode == 1 { assert kpeak < 0.34f32 }
+                runs.push(key_out)
+            }
+            assert runs[0].len() == runs[1].len()
+            for i in 0..runs[0].len() {
+                assert runs[0][i] == runs[1][i]
+            }
+        }
+    }
+}
+
+priv layer ToneClip: Host needs { Host } {
+    fn clip_pcm(_i: u32, start: u64, mut dst: [f32]) -> bool {
+        let count = std.num.min(128u64, dst.len)
+        for k in 0u64..count {
+            let v = (0.6 * std.f64.sin((start + k).to_f64() * 2.0 * std.f64.PI * 500.0 / 48000.0)).to_f32()
+            dst[k] = v
+            if dst.len >= 256 { dst[128 + k] = v }
+        }
+        true
+    }
+    ..
+}
+
+// Round 3 Blocker 2 test: continuous live tone with 10 ms delivery, recording and
+// streaming together. Split, stop recording while streaming continues, and stop stream
+// while recording continues: no silent run in any continuing output or Take 2 start.
+// Also confirms non-live ducked music with a live mic key still flushes to the end.
+test "Wasm live flush never leaves a gap in a continuing stream, continuing recording or new take after split" {
+    provide { Host.Disabled, reactor.Reactor.Disabled, audiograph.AudioIo.Disabled } {
+    provide { ToneClip } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let cf = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move cf)
+        // Scenario A: split at slot 60, stop recording at slot 100 while stream runs to slot 140.
+        // Scenario B: stop stream at slot 60 while recording runs to slot 120.
+        for stop_stream_first in [false, true] {
+            let raw = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":60},"sources":[{"id":"mic","kind":"microphone","audio_filters":[{"kind":"t/g"}]},{"id":"music","kind":"media","files":["music.wav"],"audio_filters":[{"kind":"t/duck","sidechain_source":"mic"}]}],"recording":{"program":{"audio":["mic","music"]}}}"#
+            let setup = isocast.proto.parse_setup(raw)?
+            let clips: Vec<Clip> = [Clip { id: "music", restart: false, audio: true, sound_only: false }]
+            let b = bridge(io.waker(), cf)?
+            defer release_bridge(move b)
+            let sp_k = WasmSpec { source: "mic", source_sig: "mic", path: "sources[0].audio_filters[0]", kind: "t/g",
+                id: "0", order: 0, owner: "t", generation: 1, grant: isocast.proto.object([]),
+                definition: isocast.proto.object([]), given: isocast.proto.object([]), iso: false }
+            let sp_m = WasmSpec { source: "music", source_sig: "m", path: "sources[1].audio_filters[0]", kind: "t/duck",
+                id: "0", order: 0, key: "mic", owner: "t", generation: 1, grant: isocast.proto.object([]),
+                definition: isocast.proto.object([("sidechain", isocast.proto.value(true))]), given: isocast.proto.object([]), iso: false }
+            let i_k = WasmInstance { id: 1, runs_in: "mix", spec: sp_k.clone(), loaded: true, bytes: test_gain_wasm(false), time_limit_ns: 0 }
+            let i_m = WasmInstance { id: 2, runs_in: "mix", spec: sp_m.clone(), loaded: true, bytes: test_ducker_wasm(), time_limit_ns: 0 }
+            prepare_guest(b.wasm, mut i_k)
+            prepare_guest(b.wasm, mut i_m)
+            let insts: Vec<WasmInstance> = [move i_k, move i_m]
+            b.wasm.has_specs.store(true, .Release)
+            let layout = WasmLayout { revision: 1, serial: 1, has_active: true, routes: [
+                WasmRoute { source: "mic", order: 0, side: false, pub_id: 1, pub_delay: 0, pub_off: false },
+                WasmRoute { source: "music", order: 0, side: true, pub_id: 2, pub_delay: 0, pub_off: false },
+            ] }
+            b.wasm.layout.with { mut cur => cur = layout.clone() }
+            b.wasm.ready.store(1, .Release)
+            let pub_feed = mixer(setup, clips, 0)?; pub_feed.wasm_role = 1; pub_feed.filtered = false
+            let iso_feed = mixer(setup, clips, 0)?; iso_feed.wasm_role = 2
+            let mix = mixer(setup, clips, 0)?
+            let air = mixer(setup, clips, 0)?
+            let clean = mixer(setup, clips, 0)?
+            let local = mixer(setup, clips, 0)?
+            let voices = mixer(setup, clips, 0)?
+            let ports = Vec.new_linear<Endpoint>()
+            defer close_audio(move ports)
+            ports.push_linear(make_sim_mic_port("mic")?)
+            let d = Demand { wasm: 1, epoch: 1, running: true, record: true, live: true }
+            sound_controls(mut d, isocast.control.Controller.new(setup), [sp_k, sp_m])
+            let pushed = 0u64
+            let frame_no = 0u64
+            let air_frames = 0u64
+            let disk = true
+            let live = true
+            let rec_take1_music_tail: Vec<f32> = []
+            let rec_take2_mic: Vec<f32> = []
+            let rec_cont_mic: Vec<f32> = []
+            let air_cont_mic: Vec<f32> = []
+            let total_slots = if stop_stream_first { 120u64 } else { 140u64 }
+            for slot in 0u64..total_slots {
+                // Simulate 10 ms device delivery (480 samples, 384-aligned bursts lagging by 10 ms).
+                let avail_at = samples(slot, 60).saturating_sub(480)
+                while pushed + 384 <= avail_at {
+                    push_sim_tone(mut ports, 0, pushed, 384, 0.8f32)?
+                    pushed += 384
+                }
+                let due = (samples(slot, 60) * 2940).to_i64()
+                // Simulate real engine flush events (after pull_audio has pushed avail_at):
+                if !stop_stream_first && (slot == 60 || slot == 100) {
+                    let tail_end = ((samples(frame_no, 60) + 1023) / 1024) * 1024
+                    // Submit clamped flush (live mic clamped to arrived, non-live music flushed to tail_end).
+                    let w = wasm_flush_stage(b, setup, d, ports, slot.to_i64(), due, 60, true,
+                        mix.origin + mix.cursor, mix.origin + tail_end, 0, 0, false, false, 0,
+                        mut pub_feed, mut iso_feed, mix, air)?
+                    drain_test_worker(b.wasm, mut insts)
+                    wait_wasm_flush(b.wasm, w, 1)
+                    // Finishing recording drains to tail_end.
+                    while mix.cursor < tail_end {
+                        source_blocks_until(mut mix, d, ports, mix.cursor < samples(frame_no, 60), true, false, false, .Some(samples(frame_no, 60)))?
+                        let _ = mix_block(b, mut mix, 0, d, 0)
+                        let mblk = mix_block(b, mut mix, 1, d, 0)
+                        if slot == 60 && mix.cursor < samples(frame_no, 60) {
+                            for k in 0u64..128 { rec_take1_music_tail.push(mblk.samples[k]) }
+                        }
+                        mix.cursor += 128
+                    }
+                    mix.cursor = 0
+                    clear_align(mut mix)
+                    frame_no = 0
+                    if slot == 100 { disk = false; d.record = false }
+                }
+                if stop_stream_first && slot == 60 {
+                    let air_end = ((samples(air_frames, 60) + 1023) / 1024) * 1024
+                    let w = wasm_flush_stage(b, setup, d, ports, slot.to_i64(), due, 60, false,
+                        air.origin + air.cursor, air.origin + air_end, 0, 0, false, false, 0,
+                        mut pub_feed, mut iso_feed, mix, air)?
+                    drain_test_worker(b.wasm, mut insts)
+                    wait_wasm_flush(b.wasm, w, 1)
+                    while air.cursor < air_end {
+                        source_blocks_until(mut air, d, ports, air.cursor < samples(air_frames, 60), false, false, false, .Some(samples(air_frames, 60)))?
+                        let _ = mix_block(b, mut air, 0, d, 1)
+                        let _ = mix_block(b, mut air, 1, d, 1)
+                        air.cursor += 128
+                    }
+                    air.cursor = 0
+                    clear_align(mut air)
+                    air_frames = 0
+                    live = false
+                    d.live = false
+                }
+                wasm_step(b.wasm, setup, d, 60, false, disk, disk, live, false, ["mic"],
+                    mut pub_feed, mut iso_feed, mut mix, mut air, mut clean, mut local, mut voices)
+                let live_extra = std.num.min(MAX_LIVE_COMP, std.num.max(live_lead(mix, d), wasm_live_lead(mix, d, 60)))
+                let latency = std.num.max(live_hold(4096u64, live_extra, 60), wasm_output_hold(b.wasm, 60, true))
+                if disk { mix.origin = samples(slot, 60).saturating_sub(samples(frame_no, 60)) }
+                if live { air.origin = samples(slot, 60).saturating_sub(samples(air_frames, 60)) }
+                let nf = if disk { frame_no + 1 } else { frame_no }
+                let na = if live { air_frames + 1 } else { air_frames }
+                wasm_prepare(b, setup, d, ports, slot.to_i64(), due, 60, false, disk, live, false,
+                    nf, nf, 0, na, latency, latency, latency,
+                    mut pub_feed, mut iso_feed, mut mix, mut air, mut clean, mut local, mut voices)?
+                drain_test_worker(b.wasm, mut insts)
+                if disk {
+                    frame_no += 1
+                    let end = samples(frame_no, 60).saturating_sub(latency)
+                    let target = capture_ready_end(mix, d, ports, end, true, false, false)
+                    while mix.cursor < target {
+                        source_blocks_until(mut mix, d, ports, true, true, false, false, .None)?
+                        let kblk = mix_block(b, mut mix, 0, d, 0)
+                        let _ = mix_block(b, mut mix, 1, d, 0)
+                        for k in 0u64..128 {
+                            if stop_stream_first { rec_cont_mic.push(kblk.samples[k]) }
+                            else if slot >= 60 { rec_take2_mic.push(kblk.samples[k]) }
+                        }
+                        mix.cursor += 128
+                    }
+                }
+                if live {
+                    air_frames += 1
+                    let end = samples(air_frames, 60).saturating_sub(latency)
+                    let target = capture_ready_end(air, d, ports, end, false, false, false)
+                    while air.cursor < target {
+                        source_blocks_until(mut air, d, ports, true, false, false, false, .None)?
+                        let kblk = mix_block(b, mut air, 0, d, 1)
+                        let _ = mix_block(b, mut air, 1, d, 1)
+                        for k in 0u64..128 { air_cont_mic.push(kblk.samples[k]) }
+                        air.cursor += 128
+                    }
+                }
+            }
+            if !stop_stream_first {
+                // Continuing stream across split (slot 60) and recording Stop (slot 100): zero silent runs!
+                assert air_cont_mic.len() >= 96000
+                let zr = 0u64; let mz = 0u64; let pk = 0.0f32
+                for idx in 128u64..air_cont_mic.len() {
+                    let s = air_cont_mic[idx]
+                    if s.abs() < 1e-4f32 { zr += 1; mz = std.num.max(mz, zr) }
+                    else { zr = 0; pk = std.num.max(pk, s.abs()) }
+                }
+                assert mz < 16 && pk > 0.35f32 && pk < 0.45f32
+                // Start of Take 2 after split: zero silent runs from sample 0!
+                assert rec_take2_mic.len() >= 20000
+                let zr2 = 0u64; let mz2 = 0u64
+                for s in rec_take2_mic {
+                    if s.abs() < 1e-4f32 { zr2 += 1; mz2 = std.num.max(mz2, zr2) } else { zr2 = 0 }
+                }
+                assert mz2 < 16
+                // Non-live ducked music flushed cleanly to the end of Take 1 (not silent!).
+                assert rec_take1_music_tail.len() >= 4000
+                let mp = 0.0f32
+                for idx in (rec_take1_music_tail.len() - 512)..rec_take1_music_tail.len() {
+                    mp = std.num.max(mp, rec_take1_music_tail[idx].abs())
+                }
+                assert mp > 0.04f32
+            } else {
+                // Continuing recording across stream Stop (slot 60): zero silent runs!
+                assert rec_cont_mic.len() >= 80000
+                let zr = 0u64; let mz = 0u64; let pk = 0.0f32
+                for idx in 128u64..rec_cont_mic.len() {
+                    let s = rec_cont_mic[idx]
+                    if s.abs() < 1e-4f32 { zr += 1; mz = std.num.max(mz, zr) }
+                    else { zr = 0; pk = std.num.max(pk, s.abs()) }
+                }
+                assert mz < 16 && pk > 0.35f32 && pk < 0.45f32
+            }
+        }
+    }
+    }
+}
+
+// Round 3 Blocker 3 test: a mic with a Wasm filter keying a built-in compressor
+// followed by a Wasm filter on music must still duck the music cleanly.
+test "Wasm-filtered music with built-in compressor keyed to Wasm-filtered mic still ducks" {
+    let raw = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":60},"sources":[{"id":"mic","kind":"microphone","audio_filters":[{"kind":"t/key"}]},{"id":"music","kind":"microphone","audio_filters":[{"kind":"compressor","threshold_db":-24,"ratio":8,"attack_ms":1,"release_ms":20,"sidechain_source":"mic"},{"kind":"t/music"}]}],"recording":{"program":{"audio":["mic","music"]}}}"#
+    let setup = isocast.proto.parse_setup(raw)?
+    provide { Host.Disabled, reactor.Reactor.Disabled, audiograph.AudioIo.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let cf = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move cf)
+        let b = bridge(io.waker(), cf)?
+        defer release_bridge(move b)
+        let sp_k = WasmSpec { source: "mic", source_sig: "k", path: "sources[0].audio_filters[0]", kind: "t/key",
+            id: "0", order: 0, owner: "t", generation: 1, grant: isocast.proto.object([]),
+            definition: isocast.proto.object([]), given: isocast.proto.object([]), iso: false }
+        let sp_m = WasmSpec { source: "music", source_sig: "m", path: "sources[1].audio_filters[1]", kind: "t/music",
+            id: "0", order: 0, owner: "t", generation: 1, grant: isocast.proto.object([]),
+            definition: isocast.proto.object([]), given: isocast.proto.object([]), iso: false }
+        let i_k = WasmInstance { id: 1, runs_in: "mix", spec: sp_k.clone(), loaded: true, bytes: test_gain_wasm(false), time_limit_ns: 0 }
+        let i_m = WasmInstance { id: 2, runs_in: "mix", spec: sp_m.clone(), loaded: true, bytes: test_gain_wasm(false), time_limit_ns: 0 }
+        prepare_guest(b.wasm, mut i_k)
+        prepare_guest(b.wasm, mut i_m)
+        let insts: Vec<WasmInstance> = [move i_k, move i_m]
+        b.wasm.has_specs.store(true, .Release)
+        let layout = WasmLayout { revision: 1, serial: 1, has_active: true, routes: [
+            WasmRoute { source: "mic", order: 0, side: false, pub_id: 1, pub_delay: 0, pub_off: false },
+            WasmRoute { source: "music", order: 0, side: false, pub_id: 2, pub_delay: 0, pub_off: false },
+        ] }
+        b.wasm.layout.with { mut cur => cur = layout.clone() }
+        b.wasm.ready.store(1, .Release)
+        let pub_feed = mixer(setup, [], 0)?; pub_feed.wasm_role = 1; pub_feed.filtered = false
+        let iso_feed = mixer(setup, [], 0)?; iso_feed.wasm_role = 2
+        let mix = mixer(setup, [], 0)?
+        let air = mixer(setup, [], 0)?
+        let clean = mixer(setup, [], 0)?
+        let local = mixer(setup, [], 0)?
+        let voices = mixer(setup, [], 0)?
+        let ports = Vec.new_linear<Endpoint>()
+        defer close_audio(move ports)
+        ports.push_linear(make_sim_mic_port("mic")?)
+        ports.push_linear(make_sim_mic_port("music")?)
+        let d = Demand { wasm: 1, epoch: 1, running: true, record: true }
+        sound_controls(mut d, isocast.control.Controller.new(setup), [sp_k, sp_m])
+        let pushed = 0u64
+        let frame_no = 0u64
+        let ducked_peak = 0.0f32
+        let mic_peak = 0.0f32
+        for slot in 0u64..45 {
+            while pushed + 512 <= samples(slot + 1, 60) {
+                push_sim_tone(mut ports, 0, pushed, 512, 0.7f32)?
+                push_sim_tone(mut ports, 1, pushed, 512, 0.8f32)?
+                pushed += 512
+            }
+            let due = (samples(slot, 60) * 2940).to_i64()
+            wasm_step(b.wasm, setup, d, 60, false, true, true, false, false, [],
+                mut pub_feed, mut iso_feed, mut mix, mut air, mut clean, mut local, mut voices)
+            let live_extra = std.num.min(MAX_LIVE_COMP, std.num.max(live_lead(mix, d), wasm_live_lead(mix, d, 60)))
+            let latency = live_hold(4096u64, live_extra, 60)
+            mix.origin = samples(slot, 60).saturating_sub(samples(frame_no, 60))
+            wasm_prepare(b, setup, d, ports, slot.to_i64(), due, 60, false, true, false, false,
+                frame_no + 1, frame_no + 1, 0, 0, latency, latency, latency,
+                mut pub_feed, mut iso_feed, mut mix, mut air, mut clean, mut local, mut voices)?
+            drain_test_worker(b.wasm, mut insts)
+            frame_no += 1
+            let end = samples(frame_no, 60).saturating_sub(latency)
+            let target = capture_ready_end(mix, d, ports, end, true, false, false)
+            while mix.cursor < target {
+                source_blocks_until(mut mix, d, ports, true, true, false, false, .None)?
+                let kblk = mix_block(b, mut mix, 0, d, 0)
+                let mblk = mix_block(b, mut mix, 1, d, 0)
+                if slot >= 30 {
+                    for k in 0u64..128 {
+                        mic_peak = std.num.max(mic_peak, kblk.samples[k].abs())
+                        ducked_peak = std.num.max(ducked_peak, mblk.samples[k].abs())
+                    }
+                }
+                mix.cursor += 128
+            }
+        }
+        // Without ducking, 0.8 music * 0.5 Wasm gain = 0.40; with built-in compressor ducking
+        // from the 0.7 mic key (threshold -24 dB, ratio 8:1), music drops well below 0.15!
+        assert b.wasm.misses.load(.Acquire) == 0
+        assert mic_peak > 0.31f32 && mic_peak < 0.39f32
+        assert ducked_peak > 0.02f32 && ducked_peak < 0.16f32
+    }
+}
+
+// Blocker 5 test: 500 ms echo on a monitor_only source switched to monitor_and_output
+// destroys the shared VM and linear memory so zero pre-switch audio leaks into the mix.
+test "Wasm monitor_only 500 ms echo leaks zero pre-switch audio when switched to monitor_and_output" {
+    let raw_mon = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":60},"sources":[{"id":"mic","kind":"microphone","audio":{"monitor":"monitor_only"},"audio_filters":[{"kind":"t/echo"}]}],"recording":{"program":{"audio":["mic"]}}}"#
+    let raw_pub = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":60},"sources":[{"id":"mic","kind":"microphone","audio":{"monitor":"monitor_and_output"},"audio_filters":[{"kind":"t/echo"}]}],"recording":{"program":{"audio":["mic"]}}}"#
+    let setup_mon = isocast.proto.parse_setup(raw_mon)?
+    let setup_pub = isocast.proto.parse_setup(raw_pub)?
+    let spec = WasmSpec { source: "mic", source_sig: "mic", path: "sources[0].audio_filters[0]", kind: "t/echo",
+        id: "0", order: 0, owner: "t", generation: 1, grant: isocast.proto.object([]),
+        definition: isocast.proto.object([]), given: isocast.proto.object([]), iso: false }
+    let inst = WasmInstance { id: 1, runs_in: "mix", spec: spec.clone(), loaded: true, bytes: test_echo500_wasm(), time_limit_ns: 0 }
+    provide { Host.Disabled, reactor.Reactor.Disabled, audiograph.AudioIo.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let cf = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move cf)
+        let b = bridge(io.waker(), cf)?
+        defer release_bridge(move b)
+        prepare_guest(b.wasm, mut inst)
+        let insts: Vec<WasmInstance> = [move inst]
+        b.wasm.has_specs.store(true, .Release)
+        let layout = WasmLayout { revision: 1, serial: 1, has_active: true, routes: [
+            WasmRoute { source: "mic", order: 0, side: false, pub_id: 1, pub_delay: 0, pub_off: false }] }
+        b.wasm.layout.with { mut cur => cur = layout.clone() }
+        b.wasm.ready.store(1, .Release)
+        let pub_feed = mixer(setup_mon, [], 0)?; pub_feed.wasm_role = 1; pub_feed.filtered = false
+        let iso_feed = mixer(setup_mon, [], 0)?; iso_feed.wasm_role = 2
+        let mix = mixer(setup_mon, [], 0)?
+        let air = mixer(setup_mon, [], 0)?
+        let clean = mixer(setup_mon, [], 0)?
+        let local = mixer(setup_mon, [], 0)?
+        let voices = mixer(setup_mon, [], 0)?
+        let ports = Vec.new_linear<Endpoint>()
+        defer close_audio(move ports)
+        ports.push_linear(make_sim_mic_port("mic")?)
+        let d = Demand { wasm: 1, epoch: 1, running: true, record: true }
+        sound_controls(mut d, isocast.control.Controller.new(setup_mon), [spec.clone()])
+        let cur_setup = setup_mon
+        let pushed = 0u64
+        let frame_no = 0u64
+        let mon_peak = 0.0f32
+        let pub_leak_peak = 0.0f32
+        // Frames 0..30 (0.5 s): monitor_only with 0.8 tone fills the 500 ms echo buffer.
+        // Frames 30..40: silence input (0.0) while still monitor_only so the monitor hears the
+        // 0.4 echo tail and mix's live holdback window is already silent.
+        // Frame 40: switch to monitor_and_output; the echo VM must be destroyed so zero tail leaks.
+        for slot in 0u64..85 {
+            if slot == 40 {
+                cur_setup = setup_pub.clone()
+                sound_controls(mut d, isocast.control.Controller.new(cur_setup), [spec.clone()])
+            }
+            while pushed + 512 <= samples(slot + 1, 60) {
+                let amp = if slot < 30 { 0.8f32 } else { 0.0f32 }
+                push_sim_tone(mut ports, 0, pushed, 512, amp)?
+                pushed += 512
+            }
+            let due = (samples(slot, 60) * 2940).to_i64()
+            wasm_step(b.wasm, cur_setup, d, 60, false, true, true, false, true, [],
+                mut pub_feed, mut iso_feed, mut mix, mut air, mut clean, mut local, mut voices)
+            let live_extra = std.num.min(MAX_LIVE_COMP, std.num.max(live_lead(mix, d), wasm_live_lead(mix, d, 60)))
+            let latency = live_hold(4096u64, live_extra, 60)
+            let mon_hold = live_hold(3072u64, live_extra, 60)
+            let mon_end = capture_ready_end(local, d, ports, samples(slot + 1, 60).saturating_sub(mon_hold), false, true, false)
+            while local.cursor < mon_end {
+                source_blocks_until(mut local, d, ports, true, false, true, false, .None)?
+                let blk = mix_block(b, mut local, 0, d, 3)
+                if slot >= 34 && slot < 40 { for k in 0u64..128 { mon_peak = std.num.max(mon_peak, blk.samples[k].abs()) } }
+                local.cursor += 128
+            }
+            mix.origin = samples(slot, 60).saturating_sub(samples(frame_no, 60))
+            wasm_prepare(b, cur_setup, d, ports, slot.to_i64(), due, 60, false, true, false, true,
+                frame_no + 1, frame_no + 1, 0, 0, latency, latency, mon_hold,
+                mut pub_feed, mut iso_feed, mut mix, mut air, mut clean, mut local, mut voices)?
+            drain_test_worker(b.wasm, mut insts)
+            frame_no += 1
+            let end = samples(frame_no, 60).saturating_sub(latency)
+            let target = capture_ready_end(mix, d, ports, end, true, false, false)
+            while mix.cursor < target {
+                source_blocks_until(mut mix, d, ports, true, true, false, false, .None)?
+                let blk = mix_block(b, mut mix, 0, d, 0)
+                for k in 0u64..128 { pub_leak_peak = std.num.max(pub_leak_peak, blk.samples[k].abs()) }
+                mix.cursor += 128
+            }
+        }
+        // Monitor heard the loud private audio; public mix heard ZERO pre-switch echo!
+        assert mon_peak > 0.35f32 && pub_leak_peak == 0.0f32
+    }
+}

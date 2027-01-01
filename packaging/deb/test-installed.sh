@@ -78,6 +78,36 @@ if [ -n "$profile" ] && apparmor; then
   echo "AppArmor: isocast-browser still loaded"
 fi
 
+if [ "${ISOCAST_RELEASE_PAYLOAD:-}" = blood ]; then
+  step "Blood desktop and runtime libraries"
+  scripts/package-linux.sh --verify-blood /usr/bin
+  python3 -c 'import ctypes; ctypes.CDLL("libvo-aacenc.so.0").voGetAACEncAPI'
+  test -x /usr/bin/isocastd-blood
+  test -s /usr/share/isocast/fonts/MonaSans-Regular.ttf
+  # Separate from the regular engine and the later first-run check.
+  # shellcheck disable=SC2030,SC2031
+  (
+    work=$(mktemp -d)
+    export ISOCAST_SOCKET="$work/engine.sock" ISOCAST_SETUP="$work/setup.toml" ISOCAST_CALIBRATION=off
+    trap 'isocast engine shutdown >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
+    # Blood does not implement the Rune accessibility tree or codec doctor.
+    # Exercise the actual missing-codec refusal before installing Cisco's file.
+    export ISOCAST_VIDEO_ENCODER=openh264 BLOOD_OPENH264_PATH=/nonexistent
+    isocast apply --revision 0 "$setup"
+    if isocast start --json >"$work/start" 2>&1; then
+      isocast stop --wait
+      echo 'recording started without an encoder' >&2
+      exit 1
+    fi
+    grep -i openh264 "$work/start"
+    isocast-ui --snapshot "$work/screens"
+    test -s "$work/screens/studio-1280x800.png"
+    test -s "$work/screens/settings-output-1440x900.png"
+  )
+  isocast-openh264-install
+  # shellcheck disable=SC2031 # The encoder must also be set for the new engine.
+  export ISOCAST_VIDEO_ENCODER=openh264
+else
 step "doctor without OpenH264"
 rm -f "$HOME"/.local/lib/isocast/libopenh264-*.so
 doctor=$(isocast doctor 2>&1 || true)
@@ -90,6 +120,7 @@ step "first run and per-user OpenH264 installation"
 # only an installed .deb puts the approved installer beside /usr/bin/isocastd.
 (
   work=$(mktemp -d)
+  # shellcheck disable=SC2031 # This is the independent Rune branch.
   export ISOCAST_SOCKET="$work/engine.sock" ISOCAST_SETUP="$work/setup.toml" ISOCAST_CALIBRATION=off
   trap 'isocast engine shutdown >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
   isocast-ui --tree "$work/before.json" --size 1280x800 --scale 1 --wait-ms 3000
@@ -119,6 +150,7 @@ PY
 )
 doctor=$(isocast doctor 2>&1 || true)
 printf '%s\n' "$doctor" | grep -F "Cisco's OpenH264 2.6.0 (" || { echo "doctor didn't select the installed Cisco binary" >&2; exit 1; }
+fi
 
 step "apply the test setup"
 isocast apply --revision 0 "$setup"
@@ -160,6 +192,7 @@ test -d "${XDG_DATA_HOME:-$HOME/.local/share}/isocast" || { echo "purge removed 
 ls "$HOME"/.local/lib/isocast/libopenh264-*.so >/dev/null || { echo "purge removed the user's OpenH264" >&2; exit 1; }
 test ! -e /usr/bin/isocast-browser || { echo "purge left isocast-browser" >&2; exit 1; }
 test ! -e /usr/bin/isocast-vst3 || { echo "purge left isocast-vst3" >&2; exit 1; }
+test ! -e /usr/bin/isocastd-blood || { echo "purge left the Blood launcher" >&2; exit 1; }
 test ! -e /usr/bin/isocast-mcp || { echo "purge left isocast-mcp" >&2; exit 1; }
 test ! -e /usr/bin/isocast-run || { echo "purge left isocast-run" >&2; exit 1; }
 if [ -n "$profile" ]; then

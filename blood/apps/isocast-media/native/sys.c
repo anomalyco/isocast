@@ -10,12 +10,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
 static int g_rec_fd = -1;
+static int g_media_fd = -1;
 
 static int32_t copy_err(uint8_t *err, size_t cap, const char *msg) {
     if (!err || cap == 0 || !msg) return -1;
@@ -101,17 +104,104 @@ int32_t isom_setup_records(void) {
     return 0;
 }
 
+static int open_regular_nofollow(const uint8_t *path, size_t len) {
+    if (!path || len <= 1 || len >= PATH_MAX || path[0] != '/' || path[len - 1] == '/') return -1;
+    if (memchr(path, 0, len) != NULL) return -1;
+    int dir = open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (dir < 0) return -1;
+    const uint8_t *p = path + 1;
+    const uint8_t *end = path + len;
+    while (p < end) {
+        const uint8_t *slash = memchr(p, '/', (size_t)(end - p));
+        size_t seg = slash ? (size_t)(slash - p) : (size_t)(end - p);
+        if (seg == 0 || seg > NAME_MAX) { close(dir); return -1; }
+        char comp[NAME_MAX + 1];
+        memcpy(comp, p, seg);
+        comp[seg] = '\0';
+        if (strcmp(comp, ".") == 0 || strcmp(comp, "..") == 0) { close(dir); return -1; }
+        bool more = (slash != NULL);
+        int flags = (more ? (O_PATH | O_DIRECTORY) : (O_RDONLY | O_NONBLOCK)) | O_NOFOLLOW | O_CLOEXEC;
+        int next = openat(dir, comp, flags);
+        close(dir);
+        if (next < 0) return -1;
+        dir = next;
+        p = more ? (slash + 1) : end;
+    }
+    struct stat st;
+    if (fstat(dir, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(dir);
+        return -1;
+    }
+    int fl = fcntl(dir, F_GETFL);
+    if (fl >= 0) (void)fcntl(dir, F_SETFL, fl & ~O_NONBLOCK);
+    return dir;
+}
+
+int isom_media_fd(void) {
+    return g_media_fd;
+}
+
+int isom_open_media_fd(const uint8_t *path, size_t path_len) {
+    if (g_media_fd >= 0) return g_media_fd;
+    int fd = open_regular_nofollow(path, path_len);
+    if (fd >= 0) g_media_fd = fd;
+    return g_media_fd;
+}
+
 int32_t isom_read_in(uint8_t *buf, size_t len) {
     size_t got = 0;
     while (got < len) {
-        ssize_t n = read(STDIN_FILENO, buf + got, len - got);
-        if (n > 0) {
-            got += (size_t)n;
-            continue;
+        struct iovec iov = { .iov_base = buf + got, .iov_len = len - got };
+        union {
+            char buf[CMSG_SPACE(sizeof(int) * 4)];
+            struct cmsghdr align;
+        } ctrl;
+        memset(&ctrl, 0, sizeof ctrl);
+        struct msghdr msg;
+        memset(&msg, 0, sizeof msg);
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = ctrl.buf;
+        msg.msg_controllen = sizeof ctrl.buf;
+        ssize_t n = recvmsg(STDIN_FILENO, &msg, MSG_CMSG_CLOEXEC);
+        if (n < 0 && errno == ENOTSOCK) {
+            n = read(STDIN_FILENO, buf + got, len - got);
+            if (n > 0) {
+                got += (size_t)n;
+                continue;
+            }
+            if (n == 0) return 0;
+            if (errno == EINTR) continue;
+            return -1;
         }
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        bool bad = (msg.msg_flags & MSG_CTRUNC) != 0;
+        for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+            if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS) continue;
+            if (cmsg->cmsg_len < CMSG_LEN(0)) { bad = true; continue; }
+            size_t count = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+            const unsigned char *data = CMSG_DATA(cmsg);
+            for (size_t i = 0; i < count; ++i) {
+                int fd = -1;
+                memcpy(&fd, data + i * sizeof(int), sizeof(int));
+                if (fd < 0) { bad = true; continue; }
+                struct stat st;
+                if (bad || g_media_fd >= 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+                    close(fd);
+                    bad = true;
+                    continue;
+                }
+                int fl = fcntl(fd, F_GETFL);
+                if (fl >= 0) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+                g_media_fd = fd;
+            }
+        }
+        if (bad) return -1;
         if (n == 0) return 0;
-        if (errno == EINTR) continue;
-        return -1;
+        got += (size_t)n;
     }
     return 1;
 }
@@ -156,36 +246,25 @@ int32_t isom_write_rec(const uint8_t *head, size_t head_len,
 
 int32_t isom_read_file_prefix(const uint8_t *path, size_t path_len,
                               uint8_t *out, size_t cap) {
-    if (!path || path_len == 0 || path_len >= PATH_MAX || !out) return -1;
-    if (memchr(path, 0, path_len) != NULL) return -1;
-    char cpath[PATH_MAX];
-    memcpy(cpath, path, path_len);
-    cpath[path_len] = '\0';
-    int fd = open(cpath, O_RDONLY | O_CLOEXEC);
+    if (!out) return -1;
+    int fd = isom_open_media_fd(path, path_len);
     if (fd < 0) return -1;
     size_t total = 0;
     while (total < cap) {
-        ssize_t n = read(fd, out + total, cap - total);
+        ssize_t n = pread(fd, out + total, cap - total, (off_t)total);
         if (n > 0) {
             total += (size_t)n;
             continue;
         }
         if (n == 0) break;
         if (errno == EINTR) continue;
-        close(fd);
         return -1;
     }
-    close(fd);
     return (int32_t)total;
 }
 
 bool isom_path_exists(const uint8_t *path, size_t path_len) {
-    if (!path || path_len == 0 || path_len >= PATH_MAX) return false;
-    if (memchr(path, 0, path_len) != NULL) return false;
-    char cpath[PATH_MAX];
-    memcpy(cpath, path, path_len);
-    cpath[path_len] = '\0';
-    return access(cpath, F_OK) == 0;
+    return isom_open_media_fd(path, path_len) >= 0;
 }
 
 uint32_t isom_cpu_count(void) {

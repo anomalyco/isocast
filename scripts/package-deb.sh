@@ -33,8 +33,10 @@ rm -rf "$work" "dist/$name.deb"
 mkdir -p "$root/DEBIAN" "$root/usr/bin" "$root/usr/share/doc/isocast" \
   "$root/usr/share/applications" "$root/usr/share/icons"
 
+if [ "${ISOCAST_RELEASE_PAYLOAD:-}" = blood ]; then export ISOCAST_BLOOD_DIR="${ISOCAST_BLOOD_DIR:-$bin}"; fi
 # All helpers must come from the same distribution build as isocastd.
-scripts/package-linux.sh --stage-blood "$work/blood" "$root/usr/share/isocast/fonts"
+scripts/package-linux.sh --stage-blood "$work/blood" "$root/usr/share/isocast/fonts" deb
+if [ -f "$work/blood/isocastd-blood" ]; then install -m 755 "$work/blood/isocastd-blood" "$root/usr/bin/"; fi
 exes="isocast isocastd isocast-ui isocast-media isocast-browser isocast-vst2 isocast-vst3"
 if [ "${ISOCAST_BLOOD_BUNDLE-0}" = 1 ]; then exes="$exes isocast-log-relay isocast-mcp isocast-run"; fi
 for exe in $exes; do
@@ -155,10 +157,13 @@ case $shlibs in
 *) echo "package-deb: isocast-browser is packaged but Depends lacks libwebkitgtk-6.0-4: $shlibs" >&2; exit 1 ;;
 esac
 size=$(du -sk --exclude=DEBIAN "$root" | cut -f1)
-# Loaded on demand: visual-only setups can run without AAC, and Opus is
-# used for streaming. Neither library is visible to dpkg-shlibdeps.
-audio=
-if [ "${ISOCAST_ENGINE_TARGET:-isocastd}" = isocastd-blood ]; then audio=", libvo-aacenc0, libopus0"; fi
+# dlopen dependencies do not appear in shlibs. The two supported distributions
+# differ on time64 library package names. NVIDIA's driver is hardware-specific.
+if [ "${ISOCAST_ENGINE_TARGET:-isocastd}" = isocastd-blood ]; then
+  glib=libglib2.0-0
+  [ "$distro" != ubuntu24.04 ] || glib=libglib2.0-0t64
+  runtime="$runtime, $pw, libdbus-1-3, libsecret-1-0, $glib, libgdk-pixbuf-2.0-0, libpango-1.0-0, libpangocairo-1.0-0, libpangoft2-1.0-0, libcairo2, libfontconfig1, libva2, libva-drm2, libvo-aacenc0, libopus0"
+fi
 cat >"$root/DEBIAN/control" <<CONTROL
 Package: isocast
 Version: $debversion
@@ -166,7 +171,7 @@ Architecture: $arch
 Maintainer: $maintainer
 Installed-Size: $size
 Depends: $shlibs, $runtime
-Recommends: $pw (>= 1.0.5), pipewire, wireplumber, xdg-desktop-portal, xdg-utils, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-libav$audio
+Recommends: $pw (>= 1.0.5), pipewire, wireplumber, xdg-desktop-portal, xdg-utils, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-libav
 Section: video
 Priority: optional
 Homepage: https://isocast.com

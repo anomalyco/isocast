@@ -1,19 +1,7 @@
 namespace isocastd_core
 
-priv fn hotkeys_reply(s: Server, configured: std.json.Value, parsed: isocast.library.ParsedHotkeys) -> std.json.Value {
-    let prof = current(s.book.lib, .Profile)
-    let warnings = isocast.proto.array([isocast.proto.string(w) for w in parsed.warnings])
-    isocast.proto.object([
-        ("profile", if prof.is_empty() { std.json.Value.Null } else { isocast.proto.string(prof) }),
-        ("revision", isocast.proto.value(s.ctl.revision)),
-        ("bindings", parsed.bindings.clone()),
-        ("configured", configured.clone()),
-        ("warnings", warnings),
-        ("pending", isocast.proto.value(false)),
-        ("registrations", isocast.proto.array([])),
-        ("held_sources", isocast.proto.object([])),
-        ("studio_mode", isocast.proto.value(!s.ctl.preview.is_empty())),
-    ])
+priv fn hotkeys_reply(s: Server) -> std.json.Value {
+    hotkeys_reply_json(s)
 }
 
 priv fn collect_item_ids(items: std.json.Value, mut ids: Vec<str>) {
@@ -286,32 +274,22 @@ priv fn resolve_hotkey_requests(s: Server, action: str, args: std.json.Value) ->
     }
 }
 
-priv fn find_hotkey_binding(bindings: std.json.Value, keys: str) -> Option<(str, std.json.Value)> {
-    if bindings is .Object { keys: ids, values } {
-        for i in 0..ids.len() {
-            let row = values.get(i)
-            if (isocast.library.normalize_chord(isocast.proto.text(row, "keys", "")) ?? "") == keys {
-                return .Some((isocast.proto.text(row, "action", ""), isocast.proto.get(row, "args")))
-            }
-        }
-    }
-    .None
-}
-
-priv fn hotkeys(mut s: Server, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, method: str, p: std.json.Value) -> std.json.Value
-    fails { isocast.proto.RpcError } {
+priv fn hotkeys(mut s: Server, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, req: isocast.proto.Request) -> std.json.Value
+    needs { Host, std.sys.Fs } fails { isocast.proto.RpcError } {
+    let method = req.method
+    let p = req.params
     if method == "hotkeys_actions" {
         return isocast.library.hotkey_catalogue()
     }
     let configured = isocast.proto.get(s.ctl.setup.raw, "hotkeys")
-    let parsed = isocast.library.parse_configured_hotkeys(configured)
     if method == "hotkeys_set" {
         let patch = isocast.proto.get(p, "patch")
         let full = isocast.proto.get(p, "bindings")
         let edited = isocast.library.apply_hotkeys_edit(configured, full, patch) catch { err => fail library_error(err) }
         let base = isocast.proto.merge_patch(s.ctl.setup.raw, isocast.proto.object([("hotkeys", .Null)]))
         let doc = isocast.proto.merge_patch(base, isocast.proto.object([("hotkeys", edited.configured.clone())]))
-        let _ = isocast.control.apply_document(mut s.ctl, mut out, caller, doc, false)?
+        let checked = target_caller(s, caller, doc)?
+        let _ = isocast.control.apply_document(mut s.ctl, mut out, checked, doc, false)?
         if !edited.dropped_retired.is_empty() {
             let names = std.text.join(edited.dropped_retired, ", ")
             isocast.control.emit(s.ctl, mut out, "warning", isocast.proto.object([
@@ -319,16 +297,25 @@ priv fn hotkeys(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
             ]))
         }
         s.held.clear()
-        return hotkeys_reply(s, edited.configured, isocast.library.ParsedHotkeys { bindings: edited.bindings, warnings: edited.warnings })
+        refresh_hotkeys(mut s, true)
+        if s.hotkeys.pending && !req.notification && req.client_id != 0 {
+            s.hotkeys.waiters.push(HotkeysWaiter {
+                client: req.client_id,
+                req_id_json: req.id.encode(),
+                generation: s.hotkeys.generation,
+            })
+            return .Null
+        }
+        return hotkeys_reply(s)
     }
     if method == "hotkeys_input" {
         fail unavailable("hotkeys_input: must be dispatched through rpc()")
     }
-    hotkeys_reply(s, configured, parsed)
+    hotkeys_reply(s)
 }
 
 priv fn workspace(mut s: Server, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, req: isocast.proto.Request) -> std.json.Value
-    needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    needs { Host, std.sys.Fs, mediaio.Storage, secrets.Secrets } fails { isocast.proto.RpcError } {
     let p = req.params
     let name = req.method
     let rev = isocast.proto.number(p, "revision", s.ctl.revision)
@@ -354,7 +341,7 @@ priv fn workspace(mut s: Server, mut out: isocast.control.Outcome, caller: isoca
     if name == "snapshot" || name == "frame" { return queue_picture(mut s, caller, req, name == "frame")? }
     if name == "take_export_nle" { return export_take(s, caller, p)? }
     if name.starts_with("history_") { return history(mut s, mut out, caller, name, p)? }
-    if name.starts_with("hotkeys_") { return hotkeys(mut s, mut out, caller, name, p)? }
+    if name.starts_with("hotkeys_") { return hotkeys(mut s, mut out, caller, req)? }
     if name.starts_with("library") {
         let old_prof = current(s.book.lib, .Profile)
         let res = library(mut s, mut out, caller, name, p)?
@@ -377,7 +364,7 @@ priv fn workspace(mut s: Server, mut out: isocast.control.Outcome, caller: isoca
 }
 
 priv fn book_rpc(mut s: Server, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, req: isocast.proto.Request)
-    needs { Host, std.sys.Fs, mediaio.Storage } {
+    needs { Host, std.sys.Fs, mediaio.Storage, secrets.Secrets } {
     if !out.effects.is_empty() && out.effects[0] is .Workspace {
         out.effects.clear()
         let answer = try workspace(mut s, mut out, isocast.proto.attributed(caller, req.by), req)
@@ -388,7 +375,7 @@ priv fn book_rpc(mut s: Server, mut out: isocast.control.Outcome, caller: isocas
             return
         }
         if !req.notification && answer is .Ok(value) {
-            if (req.method == "bug_report" || req.method == "chat_read" || req.method == "replay_save" || req.method == "snapshot" || req.method == "frame") && value.is_null() { out.reply = .Immediate("") }
+            if (req.method == "bug_report" || req.method == "chat_read" || req.method == "replay_save" || req.method == "snapshot" || req.method == "frame" || req.method == "hotkeys_set") && value.is_null() { out.reply = .Immediate("") }
             else { out.reply = .Immediate(isocast.proto.success(req.id, value)) }
         }
     }
@@ -396,10 +383,14 @@ priv fn book_rpc(mut s: Server, mut out: isocast.control.Outcome, caller: isocas
     if req.method == "history_restore" || req.method == "history_undo" { return }
     if isocast.proto.flag(req.params, "live", false) {
         s.book.pending = req.params.clone()
+        s.book.pending_caller = caller.clone()
         s.book.settle = Host.wall()+250
         return
     }
-    let version = record_edit(mut s, mut out, req.params)
+    let version = record_edit(mut s, mut out, caller, req.params)
+    if req.method == "hotkeys_set" && out.reply is .Immediate(raw) && raw.is_empty() {
+        attach_hotkeys_waiter_version(mut s, req.client_id, req.id, version, s.book.error)
+    }
     if out.reply is .Immediate(raw) && !raw.is_empty() {
         let result = isocast.proto.get(std.json.Value.parse(raw) ?? .Null, "result")
         let notes = isocast.proto.items(isocast.proto.get(result, "notes"))
@@ -763,13 +754,18 @@ test "central rpc dispatches scenes, items, audio, cover, zoom_to_mouse, legacy 
         let z2 = rpc_call(mut s, mut io, 10, "hotkeys_input", isocast.proto.parse_json(r#"{"keys":"ctrl+alt+z","phase":"press"}"#)?)?
         assert isocast.proto.flag(isocast.proto.get(z2, "result"), "queued", false) && zoomed(s).is_empty()
 
-        // Preserved-only actions return UNSUPPORTED cleanly.
-        for key in ["ctrl+alt+s", "ctrl+alt+p", "ctrl+alt+m"] {
-            let r = rpc_call(mut s, mut io, 10, "hotkeys_input", isocast.proto.object([
-                ("keys", isocast.proto.string(key)), ("phase", isocast.proto.string("press")),
-            ]))?
-            assert isocast.proto.get(isocast.proto.get(r, "error"), "code").as_i64() == .Some(isocast.proto.UNSUPPORTED)
-        }
+        // push_to_talk and push_to_mute overlay transient held_sources; screenshot validates destination.
+        let ptt_r = rpc_call(mut s, mut io, 10, "hotkeys_input", isocast.proto.parse_json(r#"{"keys":"ctrl+alt+p","phase":"press"}"#)?)?
+        assert isocast.proto.flag(isocast.proto.get(ptt_r, "result"), "queued", false)
+        assert !isocast.proto.flag(isocast.proto.get(hotkeys_reply(s), "held_sources"), "mic", true)
+        let _ = rpc_call(mut s, mut io, 10, "hotkeys_input", isocast.proto.parse_json(r#"{"keys":"ctrl+alt+p","phase":"release"}"#)?)?
+        assert isocast.proto.get(hotkeys_reply(s), "held_sources").encode() == "{}"
+        let ptm_r = rpc_call(mut s, mut io, 10, "hotkeys_input", isocast.proto.parse_json(r#"{"keys":"ctrl+alt+m","phase":"press"}"#)?)?
+        assert isocast.proto.flag(isocast.proto.get(ptm_r, "result"), "queued", false)
+        assert isocast.proto.flag(isocast.proto.get(hotkeys_reply(s), "held_sources"), "mic", false)
+        let _ = rpc_call(mut s, mut io, 10, "hotkeys_input", isocast.proto.parse_json(r#"{"keys":"ctrl+alt+m","phase":"release"}"#)?)?
+        let shot_r = rpc_call(mut s, mut io, 10, "hotkeys_input", isocast.proto.parse_json(r#"{"keys":"ctrl+alt+s","phase":"press"}"#)?)?
+        assert isocast.proto.get(isocast.proto.get(shot_r, "error"), "code").as_i64() == .Some(isocast.proto.INVALID_PARAMS)
 
         // Plugin with hotkeys_input grant cannot fire actions whose inner method it lacks.
         s.held.clear()

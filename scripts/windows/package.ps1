@@ -40,6 +40,7 @@ function Assert-Signature([string]$Path) {
 }
 $BinDir = (Resolve-Path $BinDir).Path
 $CrtDir = (Resolve-Path $CrtDir).Path
+if ($env:ISOCAST_RELEASE_PAYLOAD -eq 'blood' -and -not $BloodDir) { $BloodDir = $BinDir }
 if (-not $EngineTarget) { $EngineTarget = 'isocastd' }
 if (-not $AppTarget) { $AppTarget = 'isocast-rune' }
 if (-not $CliTarget) { $CliTarget = 'isocast' }
@@ -47,7 +48,11 @@ if (-not $BloodBundle) { $BloodBundle = '0' }
 if ($EngineTarget -cnotin 'isocastd', 'isocastd-blood') { throw 'ISOCAST_ENGINE_TARGET must be isocastd or isocastd-blood' }
 if ($AppTarget -cnotin 'isocast-rune', 'isocast-ui-blood') { throw 'ISOCAST_APP_TARGET must be isocast-rune or isocast-ui-blood' }
 if ($CliTarget -cnotin 'isocast', 'isocast-ctl') { throw 'ISOCAST_CLI_TARGET must be isocast or isocast-ctl' }
+if ($CliTarget -eq 'isocast-ctl' -and $BloodBundle -ne '1') { throw 'isocast-ctl requires ISOCAST_BLOOD_BUNDLE=1 (isocast-mcp and isocast-run)' }
 if ($BloodBundle -cnotin '0', '1') { throw 'ISOCAST_BLOOD_BUNDLE must be 0 or 1' }
+if ($env:ISOCAST_RELEASE_PAYLOAD -eq 'blood' -and
+    ($EngineTarget -cne 'isocastd-blood' -or $AppTarget -cne 'isocast-ui-blood' -or
+     $CliTarget -cne 'isocast-ctl' -or $BloodBundle -cne '1')) { throw 'Incomplete Blood release selectors' }
 if ($EngineTarget -eq 'isocastd-blood' -or $AppTarget -eq 'isocast-ui-blood' -or $CliTarget -eq 'isocast-ctl' -or $BloodBundle -eq '1') {
     if (-not $BloodDir) { throw 'Set ISOCAST_BLOOD_DIR or -BloodDir to the Blood build output' }
     $BloodDir = (Resolve-Path -LiteralPath $BloodDir).Path
@@ -64,6 +69,13 @@ $executables = [ordered]@{
     'isocast-vst3.exe' = "$BinDir\isocast-vst3.exe"
 }
 if ($EngineTarget -eq 'isocastd-blood') { $executables['isocastd.exe'] = "$BloodDir\$EngineTarget.exe" }
+if ($env:ISOCAST_RELEASE_PAYLOAD -eq 'blood') {
+    # Capture is in-process. Resolve the two out-of-process helpers only
+    # from this build; never fall back to a stale Cargo executable.
+    $executables.Remove('isocast-capture.exe')
+    $executables['isocast-browser.exe'] = "$BloodDir\isocast-browser.exe"
+    $executables['isocast-vst3.exe'] = "$BloodDir\isocast-vst3.exe"
+}
 if ($CliTarget -eq 'isocast-ctl') { $executables['isocast.exe'] = "$BloodDir\$CliTarget.exe" }
 if ($BloodBundle -eq '1') {
     $executables['isocast-mcp.exe'] = "$BloodDir\isocast-mcp.exe"

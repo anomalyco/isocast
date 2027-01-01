@@ -1,0 +1,628 @@
+/// What can be done to a source's picture: what each filter is set to, within what the
+/// engine takes, and the rows of the inspector that set it.
+namespace isocast_ui
+
+/// The engine's own picture filters, by what the setup calls them. They're done in the order they're listed in.
+priv const PICTURE_FILTERS: [(str, str); 13] = [("Color correction", "color_correction"), ("Chroma key", "chroma_key"), ("Color key", "color_key"), ("Luma key", "luma_key"),
+    ("Crop or pad", "crop_pad"), ("Scaling", "scaling"), ("Scroll", "scroll"), ("Sharpen", "sharpen"), ("LUT", "lut"),
+    ("Shape mask", "shape_mask"), ("Gradient mask", "gradient_mask"), ("Image mask", "image_mask"), ("Render delay", "render_delay")]
+priv const KEY_COLORS: [(str, str); 4] = [("Green", "green"), ("Blue", "blue"), ("Magenta", "magenta"), ("Custom", "custom")]
+priv const SCALERS: [(str, str); 5] = [("Nearest pixel", "point"), ("Bilinear", "bilinear"), ("Bicubic", "bicubic"), ("Lanczos", "lanczos"), ("Area", "area")]
+priv const MASK_MODES: [(str, str); 5] = [("Mask by color", "alpha_mask_color"), ("Mask by opacity", "alpha_mask_alpha"), ("Multiply", "blend_multiply"), ("Add", "blend_add"), ("Subtract", "blend_subtract")]
+priv const MASK_SHAPES: [(str, str); 6] = [("Rectangle", "rectangle"), ("Circle", "circle"), ("Ellipse", "ellipse"), ("Polygon", "polygon"), ("Star", "star"), ("Heart", "heart")]
+priv const COMBINES: [(str, str); 3] = [("Intersect", "intersect"), ("Add", "add"), ("Subtract", "subtract")]
+
+/// The longest side of a picture either engine draws, and the most stops a gradient has.
+priv const SIDE_MOST: f64 = 8192.0
+priv const STOPS_MOST: u64 = 8
+
+/// What an engine takes and doesn't draw yet, by what it's part of. A line goes from here when the engine learns to.
+priv const UNDRAWN: [str; 8] = ["filter/sharpen", "filter/lut", "filter/render_delay", "filter/shader", "change/swipe", "change/fade_to_color", "change/stinger", "change/shader"]
+pub fn Model.draws(m: Model, what: str) -> bool { !m.can("remote_pair_cancel") || !(UNDRAWN.any { x => x == what }) }
+/// The filters that engine can't draw a picture through at all, so one of them takes the source off the program.
+priv const HIDING: [str; 2] = ["gradient_mask", "image_mask"]
+pub fn Model.hides(m: Model, kind: str) -> bool { m.can("remote_pair_cancel") && HIDING.any { x => x == kind } }
+
+/// The filters there are to add: the ones that leave something to see.
+priv fn filters_offered(m: Model) -> Vec<(str, str)> { [(label.clone(), id.clone()) for (label, id) in PICTURE_FILTERS if !m.hides(id)] }
+
+/// A filter that's nothing without a file, so it waits for one.
+priv fn needs_file(kind: str) -> bool { kind is "lut" | "image_mask" }
+
+/// What a picture filter's color is until it's set; nothing for what isn't one.
+priv fn first_tint(field: str) -> str { match field { "key_color" => "#00ff00", "color_multiply" | "color" => "#ffffff", "color_add" => "#000000", _ => "" } }
+priv fn keys_color(kind: str) -> bool { kind is "chroma_key" | "color_key" }
+
+/// A number whose slider covers only the part of what it can be that's of use.
+priv fn swept(field: str, label: str, start: f64, low: f64, high: f64, from: f64, to: f64) -> Knob { Knob { sweep: .Some((from, to)), ..knob(field, label, "", start, low, high) } }
+
+/// The numbers of the filters that change the picture's shape.
+priv fn shape_knobs(kind: str) -> Vec<Knob> {
+    let place = [swept("x", "Center x", 0.5, -10.0, 10.0, 0.0, 1.0), swept("y", "Center y", 0.5, -10.0, 10.0, 0.0, 1.0)]
+    let out: Vec<Knob> = []
+    match kind {
+        "scroll" => { for (field, label) in [("horizontal_speed", "Right"), ("vertical_speed", "Up")] { out.push(swept(field, label, 0.0, -10000.0, 10000.0, -500.0, 500.0)) } }
+        "sharpen" => out.push(knob("sharpness", "Sharpness", "", 0.08, 0.0, 1.0))
+        "lut" => out.push(knob("amount", "Amount", "", 1.0, 0.0, 1.0))
+        "image_mask" => out.push(knob("opacity", "Opacity", "", 1.0, 0.0, 1.0))
+        "render_delay" => out.push(Knob { whole: true, ..knob("delay_ms", "Delay (ms)", "", 0.0, 0.0, 500.0) })
+        "shape_mask" => {
+            for k in place { out.push(k.clone()) }
+            for k in [swept("width", "Width", 0.8, 0.0, 10.0, 0.0, 1.0), swept("height", "Height", 0.8, 0.0, 10.0, 0.0, 1.0), swept("rotation", "Rotation", 0.0, -3600.0, 3600.0, -180.0, 180.0),
+                Knob { whole: true, ..swept("sides", "Sides", 6.0, 3.0, 32.0, 3.0, 12.0) }, Knob { whole: true, ..swept("points", "Points", 5.0, 3.0, 32.0, 3.0, 12.0) },
+                knob("inner_radius", "Notches", "", 0.5, 0.05, 1.0), swept("feather", "Feather", 0.0, 0.0, 1000.0, 0.0, 200.0)] { out.push(k.clone()) }
+        }
+        "gradient_mask" => {
+            for k in place { out.push(k.clone()) }
+            for k in [swept("angle", "Angle", 0.0, -3600.0, 3600.0, -180.0, 180.0), swept("length", "Length", 1.0, 0.001, 10.0, 0.001, 2.0), swept("feather", "Feather", 0.0, 0.0, 1000.0, 0.0, 200.0)] { out.push(k.clone()) }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Whether a filter set like this has any use for one of its numbers.
+priv fn in_use(f: std.json.Value, field: str) -> bool {
+    match isocast.proto.text(f, "kind", "") {
+        "shape_mask" => {
+            let shape = isocast.proto.text(f, "shape", "rectangle")
+            match field { "sides" => shape == "polygon", "points" | "inner_radius" => shape == "star", "radius" => shape is "rectangle" | "polygon" | "star", _ => true }
+        }
+        "gradient_mask" => field != "angle" || isocast.proto.text(f, "gradient", "linear") == "linear"
+        _ => true
+    }
+}
+
+/// What a filter's list offers, and which of them it is until it's set.
+priv fn filter_words(field: str) -> (Vec<(str, str)>, str) {
+    match field {
+        "key_color_type" => (KEY_COLORS.to_vec(), "green"), "scale_filter" => (SCALERS.to_vec(), "bicubic"), "mode" => (MASK_MODES.to_vec(), "alpha_mask_color")
+        "shape" => (MASK_SHAPES.to_vec(), "rectangle"), "combine" => (COMBINES.to_vec(), "intersect"), _ => ([], "")
+    }
+}
+
+/// How wide a shape like "16:9" is for its height, when it's one the engine takes.
+priv fn shape_ratio(text: str) -> Option<f64> {
+    let .Ok(p) = (try std.text.split_once(text, ":")) else { return .None }
+    let (w, h) = (std.num.parse_f64(p.before.trim()) ?? return .None, std.num.parse_f64(p.after.trim()) ?? return .None)
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 { return .None }
+    let r = w / h
+    if r >= 0.01 && r <= 100.0 { .Some(r) } else { .None }
+}
+
+/// Whether what's typed can be the start of a shape or a file's name and isn't one yet, or is half a size
+/// that's been emptied. Return sends a file by any name, and takes the whole size away.
+priv fn half_filter(t: Typed) -> bool {
+    let text = std.text.ascii_lower_str(t.text.trim())
+    if t.number { return text.is_empty() && one_of_two(t.to) }
+    if text.is_empty() { return false }
+    if split_to(t.to).0 == "vfx" && t.to.ends_with("/aspect") { return shape_ratio(text).is_none() }
+    let ends = file_ends(t.to)
+    !ends.is_empty() && !(ends.any { x => text.ends_with(".$x") })
+}
+
+/// Whether a field is one side of a size the engine takes both sides of or neither.
+priv fn one_of_two(to: str) -> bool { (split_to(to).0 is "vfx" | "slides") && to.contains("/size/") }
+
+/// How the files that go to `to` end, which is how to tell that a name has been typed to the end of it.
+priv fn file_ends(to: str) -> Vec<str> {
+    let (kind, rest) = split_to(to)
+    if kind == "change" && rest == "file" { return ["mov", "mp4", "m4v", "webm", "mkv"] }
+    if kind == "change" && rest == "image" || kind == "vfx" && rest.ends_with("/path") { return ["png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "svg", "cube"] }
+    []
+}
+
+/// A whole number within limits; nothing typed counts as `none`.
+priv fn points(value: std.json.Value, none: f64, low: f64, high: f64) -> std.json.Value { whole(std.num.clamp(value.as_f64() ?? none, low, high)) }
+
+/// How much shows along a gradient, from its start to its end.
+priv fn stops_of(f: std.json.Value) -> Vec<std.json.Value> {
+    let rows = rows_of(f, "stops")
+    if rows.is_empty() { [jo([("at", jn(0i64)), ("opacity", jn(1i64))]), jo([("at", jn(1i64)), ("opacity", jn(0i64))])] } else { rows }
+}
+priv fn stop_number(s: std.json.Value, field: str) -> f64 { isocast.proto.get(s, field).as_f64() ?? 0.0 }
+priv fn hundredth(n: f64) -> std.json.Value { brief((n * 100.0).round() / 100.0) }
+
+/// Changes a gradient's stops: they stay in order, and there are always two.
+priv fn turn_stops(f: std.json.Value, steps: Vec<str>, value: std.json.Value) -> std.json.Value {
+    let rows = stops_of(f)
+    let last = rows.len() - 1
+    if steps.len() == 2 && steps[1] == "add" {
+        if rows.len() >= STOPS_MOST { return f.clone() }
+        let half = [(field.clone(), hundredth((stop_number(rows[last - 1], field) + stop_number(rows[last], field)) / 2.0)) for field in ["at", "opacity"]]
+        rows.insert(last, jo(half)) ?? return f.clone()
+        return merge(f, jo([("stops", ja(rows))]))
+    }
+    if steps.len() < 3 { return f.clone() }
+    let i = std.num.parse_u64(steps[1]) ?? return f.clone()
+    if i > last { return f.clone() }
+    if steps[2] == "remove" { if rows.len() < 3 { return f.clone() }; let _ = rows.remove(i) ?? return f.clone() } else {
+        let now = stop_number(rows[i], steps[2])
+        let (low, high): (f64, f64) = (0.0, 1.0)
+        if steps[2] == "at" && i > 0 { low = stop_number(rows[i - 1], "at") }
+        if steps[2] == "at" && i < last { high = stop_number(rows[i + 1], "at") }
+        rows[i] = merge(rows[i], jo([(steps[2].clone(), brief(std.num.clamp(value.as_f64() ?? now, low, high)))]))
+    }
+    merge(f, jo([("stops", ja(rows))]))
+}
+
+/// The filter with one thing about it changed, and what's wrong when it can't be that. Two
+/// things the engine won't have together take each other's place.
+priv fn turn_filter(m: Model, f: std.json.Value, field: str, value: std.json.Value) -> (std.json.Value, str) {
+    let kind = isocast.proto.text(f, "kind", "")
+    let gone = std.json.Value.Null
+    if (knobs(kind).find { k => k.field == field }) is .Some(k) {
+        let next = merge(f, jo([(field.clone(), k.settle(value))]))
+        // With its floor above its ceiling a luma key would take everything, so the other goes along.
+        let (low, high) = (isocast.proto.get(next, "luma_min").as_f64() ?? 0.0, isocast.proto.get(next, "luma_max").as_f64() ?? 1.0)
+        if kind == "luma_key" && low > high { next = merge(next, jo([if field == "luma_min" { ("luma_max", brief(low)) } else { ("luma_min", brief(high)) }])) }
+        return (next, "")
+    }
+    let steps = field.split("/")
+    let side = if steps.len() > 1 { steps[1].clone() } else { "" }
+    let change = match kind {
+        "crop_pad" => match steps[0] {
+            "left" | "right" | "top" | "bottom" => jo([(field.clone(), points(value, 0.0, 0.0 - SIDE_MOST, SIDE_MOST))])
+            "area" => jo([("area", jo([(side.clone(), points(value, 0.0, if side is "x" | "y" { 0.0 - SIDE_MOST } else { 0.0 }, SIDE_MOST))]))])
+            "by" => {
+                // Its corner stays where it was.
+                let area = isocast.proto.get(f, "area")
+                if (value == js("area")) == area.is_object() { return (f.clone(), "") }
+                if area.is_object() { jo([("area", gone), ("left", isocast.proto.get(area, "x")), ("top", isocast.proto.get(area, "y"))]) }
+                else { jo([("area", jo([("x", points(isocast.proto.get(f, "left"), 0.0, 0.0 - SIDE_MOST, SIDE_MOST)), ("y", points(isocast.proto.get(f, "top"), 0.0, 0.0 - SIDE_MOST, SIDE_MOST)), ("width", jn(0i64)), ("height", jn(0i64))])), ("left", gone.clone()), ("top", gone.clone()), ("right", gone.clone()), ("bottom", gone)]) }
+            }
+            _ => jo([(field.clone(), value.clone())])
+        }
+        "scaling" => match field {
+            "size/width" | "size/height" => if value.is_null() { jo([("width", gone.clone()), ("height", gone)]) } else {
+                let other = if side == "width" { "height" } else { "width" }
+                let (w, h) = canvas_size(m)
+                let n = std.num.clamp(value.as_f64() ?? 1.0, 1.0, SIDE_MOST)
+                let had = isocast.proto.get(f, other)
+                jo([(side.clone(), whole(n)), (other.clone(), if had.is_null() { points(gone, if side == "width" { n * h / w } else { n * w / h }, 1.0, SIDE_MOST) } else { had }), ("aspect", gone)])
+            }
+            "aspect" => {
+                let text = plain(value).trim().clone()
+                if text.is_empty() { jo([("aspect", gone)]) } else if shape_ratio(text).is_none() { return (f.clone(), "A shape looks like 16:9") } else { jo([("aspect", js(text)), ("width", gone.clone()), ("height", gone)]) }
+            }
+            _ => jo([(field.clone(), value.clone())])
+        }
+        "scroll" => jo([(field.clone(), if (field is "width" | "height") && !value.is_null() { points(value, 1.0, 1.0, SIDE_MOST) } else { value.clone() })])
+        "shape_mask" => jo([(field.clone(), if field == "radius" { brief(std.num.clamp(value.as_f64() ?? 0.0, 0.0, 10000.0)) } else { value.clone() })])
+        "gradient_mask" => { if steps[0] == "stops" { return (turn_stops(f, steps, value), "") }; jo([(field.clone(), value.clone())]) }
+        "lut" | "image_mask" => {
+            if field == "path" {
+                let path = plain(value).trim().clone()
+                let end = std.text.ascii_lower_str(path)
+                if path.is_empty() { return (f.clone(), if kind == "lut" { "Pick a LUT" } else { "Pick a picture" }) }
+                if kind == "lut" && !end.ends_with(".cube") && !end.ends_with(".png") { return (f.clone(), "A LUT is a .cube or .png file") }
+                jo([("path", js(path))])
+            } else { jo([(field.clone(), value.clone())]) }
+        }
+        _ => jo([(field.clone(), value.clone())])
+    }
+    (merge(f, change), "")
+}
+
+/// Every filter of the source, with one thing about picture filter `i` changed.
+priv fn tune_effect(m: Model, rows: Vec<std.json.Value>, i: u64, field: str, value: std.json.Value) -> (std.json.Value, str) {
+    let (row, why) = turn_filter(m, rows[i], field, value)
+    (ja([if n == i { row.clone() } else { rows[n].clone() } for n in 0..rows.len()]), why)
+}
+
+/// What's been typed for `to` has gone where it goes.
+priv fn drop_typed(mut m: Model, to: str) { m.typing = [t.clone() for t in m.typing if t.to != to] }
+
+/// Adds a filter, or asks for the file it needs first.
+priv fn add_effect(mut m: Model, mut out: Vec<Cmd>, id: str, kind: str) {
+    if !(filters_offered(m).any { f => f.1 == kind }) { return }
+    if needs_file(kind) { want_file(mut m, mut out, "$id/$kind"); return }
+    let rows = effects_of(m, id)
+    rows.push(new_filter(rows, kind))
+    m.ed.plugin = "$id/v${rows.len() - 1}"
+    edit_show(mut m, mut out, "sources@$id/filters", ja(rows))
+}
+
+/// Puts what can't be added without a file in the list, and asks for one.
+priv fn want_file(mut m: Model, mut out: Vec<Cmd>, what: str) {
+    drop_typed(mut m, "want:")
+    m.ed.want = what.clone()
+    m.ed.plugin = ""
+    // A file picked here is no use to an engine that's somewhere else.
+    if !m.remote_engine { out.push(.Choose { to: "want:", folder: false }) }
+}
+
+/// Adds what was waiting for a file, or lets go of it.
+priv fn take_wanted(mut m: Model, mut out: Vec<Cmd>, rest: str, value: std.json.Value) {
+    let what = m.ed.want.clone()
+    let path = plain(value).trim().clone()
+    if rest == "drop" { m.ed.want = ""; drop_typed(mut m, "want:"); return }
+    if what.is_empty() || path.is_empty() { return }
+    if what.starts_with(CHANGE) { drop_typed(mut m, "want:"); m.ed.want = ""; change_put(mut m, mut out, "file", js(path)); return }
+    let (id, kind) = if (try std.text.split_once(what, "/")) is .Ok(p) { (p.before.clone(), p.after.clone()) } else { return }
+    let rows = effects_of(m, id)
+    let (row, why) = turn_filter(m, new_filter(rows, kind), "path", js(path))
+    if !why.is_empty() { m.note = why; return }
+    drop_typed(mut m, "want:")
+    m.ed.want = ""
+    rows.push(row)
+    m.ed.plugin = "$id/v${rows.len() - 1}"
+    edit_show(mut m, mut out, "sources@$id/filters", ja(rows))
+}
+
+// The rows.
+
+/// A file: what it's called, and what its field says while there's none.
+priv fn file_row(m: Model, mut v: ui.View<Msg>, p: Pal, key: str, words: (str, str), now: str, to: str) {
+    side_row(mut v, p, key, words.0) { mut v =>
+        entry(m, mut v, p, "field", words.1, now, .Fill, to)
+        symbol(mut v, p, "choose", .Folder, p.dim, .Set(.File(to.clone())))
+        v.describe_label("Choose a file")
+    }
+}
+
+/// What's waiting for its file: its name, a way out and where the file goes.
+priv fn wanted_rows(m: Model, mut v: ui.View<Msg>, p: Pal, name: str, words: (str, str)) {
+    v.row("want", ui.Box { h: .Fixed { pt: SIDE_ROW }, align: .Center, gap: GAP }) { mut v =>
+        one_line(mut v, "name", name, 296.0 - 22.0 - GAP, body(), p.dim)
+        symbol(mut v, p, "remove", .Trash, p.dim, put_msg("want:drop", .Null))
+        v.describe_label("Remove")
+    }
+    file_row(m, mut v, p, "want-file", words, "", "want:")
+}
+
+/// What's done to the source's picture wherever it's shown.
+priv fn effect_rows(m: Model, mut v: ui.View<Msg>, p: Pal, id: str) {
+    side_name(mut v, p, "effects", "Effect filters")
+    let rows = effects_of(m, id)
+    for i in 0..rows.len() {
+        let f = rows[i]
+        let kind = isocast.proto.text(f, "kind", "")
+        let own = PICTURE_FILTERS.any { x => x.1 == kind }
+        let open = m.ed.plugin == "$id/v$i"
+        let on = isocast.proto.flag(f, "enabled", true)
+        let idle = on && !m.draws("filter/$kind")
+        v.row_at("effect", i, ui.Box { h: .Fixed { pt: SIDE_ROW }, align: .Center, gap: GAP }) { mut v =>
+            one_line(mut v, "name", name_in(PICTURE_FILTERS, kind, title_case(kind)), 296.0 - 22.0 - 34.0 - (if own { 44.0 + GAP } else { 0.0 }) - (if idle { 54.0 + GAP } else { 0.0 }) - 2.0 * GAP, body(), if on { p.ink } else { p.dim })
+            if idle { aside(mut v, "idle", "Not used", 54.0, small(), p.amber_ink) }
+            if own { button(mut v, p, "dials", if open { "Hide" } else { "Tune" }, .Quiet, .Hug, FIELD_H, true, .Ed(.Plugin("$id/v$i"))) }
+            toggle_to(mut v, p, "on", on, "vfx:$id/$i/enabled")
+            symbol(mut v, p, "remove", .Trash, p.dim, put_msg("vfx:$id/$i/remove", .Null))
+            v.describe_label("Remove")
+        }
+        // Said whether it's on or off, so nobody finds out by switching it on.
+        if m.hides(kind) { v.row_at("hides", i, ui.Box { pad: ui.Insets { bottom: 6.0 } }) { mut v => fill_text(mut v, "t", "This engine can't draw it yet, and hides the whole source while it's on", small(), p.amber_ink) } }
+        if open && own { v.col_at("tune", i, ui.Box {}) { mut v => effect_dials(m, mut v, p, "vfx:$id/$i", f, kind, i, rows.len()) } }
+    }
+    if m.ed.want == "$id/lut" { wanted_rows(m, mut v, p, "LUT", ("File", ".cube or .png")) }
+    if m.ed.want == "$id/image_mask" { wanted_rows(m, mut v, p, "Image mask", ("Picture", "Path")) }
+    v.row("effect-add", ui.Box { h: .Fixed { pt: SIDE_ROW }, align: .Center }) { mut v => pop(mut v, p, "pick", "Add a filter", 116.0, "vfxadd:$id") }
+}
+
+priv fn word_row(mut v: ui.View<Msg>, p: Pal, to: str, f: std.json.Value, field: str, label: str) {
+    let (list, first) = filter_words(field)
+    side_row(mut v, p, field, label) { mut v => pop(mut v, p, "pick", name_in(list, isocast.proto.text(f, field, first), first), SIDE_PICK, "$to/$field") }
+}
+
+priv fn flag_row(mut v: ui.View<Msg>, p: Pal, to: str, f: std.json.Value, field: str, label: str, first: bool, about: str) {
+    side_row(mut v, p, field, label) { mut v =>
+        toggle_to(mut v, p, "on", isocast.proto.flag(f, field, first), to)
+        if !about.is_empty() { say(mut v, "about", about, body(), p.dim) }
+    }
+}
+
+/// Two whole numbers on a row, each of which can be empty.
+priv fn pair_row(m: Model, mut v: ui.View<Msg>, p: Pal, key: str, label: str, to: str, f: std.json.Value, sides: [(str, str)]) {
+    side_row(mut v, p, key, label) { mut v => for (field, unit) in sides { pair(m, mut v, p, field, isocast.proto.get(f, field), unit, "$to/$field") } }
+}
+
+priv fn side_hint(mut v: ui.View<Msg>, p: Pal, key: str, text: str) {
+    v.row(key, ui.Box { pad: ui.Insets { left: SIDE_LABEL + GAP, bottom: 6.0 } }) { mut v => fill_text(mut v, "t", text, small(), p.dim) }
+}
+
+priv fn effect_dials(m: Model, mut v: ui.View<Msg>, p: Pal, to: str, f: std.json.Value, kind: str, i: u64, n: u64) {
+    match kind {
+        "crop_pad" => {
+            let area = isocast.proto.get(f, "area")
+            side_row(mut v, p, "by", "Keep by") { mut v => segments(mut v, p, "pick", .Fixed { pt: 140.0 }, [("Edges", js("edges")), ("Area", js("area"))], js(if area.is_object() { "area" } else { "edges" }), "$to/by") }
+            if area.is_object() {
+                pair_row(m, mut v, p, "corner", "Corner", "$to/area", area, [("x", "x"), ("y", "y")])
+                pair_row(m, mut v, p, "size", "Size", "$to/area", area, [("width", "w"), ("height", "h")])
+                side_hint(mut v, p, "hint", "A size of 0 goes to the far edge")
+            } else {
+                let now = merge(jo([("left", jn(0i64)), ("right", jn(0i64)), ("top", jn(0i64)), ("bottom", jn(0i64))]), f)
+                pair_row(m, mut v, p, "across", "Crop", to, now, [("left", "left"), ("right", "right")])
+                pair_row(m, mut v, p, "down", "", to, now, [("top", "top"), ("bottom", "bottom")])
+                side_hint(mut v, p, "hint", "Below 0 adds clear space")
+            }
+        }
+        "scaling" => {
+            pair_row(m, mut v, p, "size", "Size", "$to/size", f, [("width", "w"), ("height", "h")])
+            side_row(mut v, p, "aspect", "Or shape") { mut v => entry(m, mut v, p, "field", "16:9", isocast.proto.text(f, "aspect", ""), .Fixed { pt: 72.0 }, "$to/aspect") }
+            word_row(mut v, p, to, f, "scale_filter", "Method")
+            flag_row(mut v, p, "$to/undistort", f, "undistort", "Undistort", false, "Squeeze the sides more")
+        }
+        "image_mask" => {
+            file_row(m, mut v, p, "path", ("Picture", "Path"), isocast.proto.text(f, "path", ""), "$to/path")
+            word_row(mut v, p, to, f, "mode", "Use as")
+            side_row(mut v, p, "color", "Color") { mut v => tint(m, mut v, p, first_tint("color"), isocast.proto.text(f, "color", first_tint("color")), "$to/color") }
+        }
+        "lut" => file_row(m, mut v, p, "path", ("File", ".cube or .png"), isocast.proto.text(f, "path", ""), "$to/path")
+        "shape_mask" => word_row(mut v, p, to, f, "shape", "Shape")
+        "gradient_mask" => side_row(mut v, p, "gradient", "Gradient") { mut v => segments(mut v, p, "pick", .Fixed { pt: 140.0 }, [("Linear", js("linear")), ("Radial", js("radial"))], js(isocast.proto.text(f, "gradient", "linear")), "$to/gradient") }
+        _ => {}
+    }
+    if keys_color(kind) {
+        word_row(mut v, p, to, f, "key_color_type", "Key color")
+        if isocast.proto.text(f, "key_color_type", "green") == "custom" { side_row(mut v, p, "custom", "") { mut v => tint(m, mut v, p, first_tint("key_color"), isocast.proto.text(f, "key_color", first_tint("key_color")), "$to/key_color") } }
+    }
+    for k in knobs(kind) {
+        if !in_use(f, k.field) { continue }
+        side_row(mut v, p, k.field, k.label) { mut v =>
+            let now = isocast.proto.get(f, k.field).as_f64() ?? k.start
+            let goes = "$to/${k.field}"
+            track(mut v, p, "slider", SIDE_CONTROL - 52.0 - GAP, k.along(now), true)
+            v.on_drag { e => .Some(Msg.Ed(.Slide { to: goes.clone(), at: drag_t(e, 6.0), commit: e.kind is .End || e.kind is .Cancel })) }
+            number(m, mut v, p, "n", brief(now), 52.0, "", "$to/${k.field}")
+        }
+    }
+    match kind {
+        "color_correction" => {
+            for (label, field) in [("Multiply", "color_multiply"), ("Add", "color_add")] {
+                side_row(mut v, p, field, label) { mut v => tint(m, mut v, p, first_tint(field), isocast.proto.text(f, field, first_tint(field)), "$to/$field") }
+            }
+        }
+        "scroll" => {
+            side_hint(mut v, p, "hint", "Pixels a second")
+            pair_row(m, mut v, p, "window", "Show only", to, f, [("width", "w"), ("height", "h")])
+            flag_row(mut v, p, "$to/loop", f, "loop", "Repeat", true, "")
+        }
+        "image_mask" => flag_row(mut v, p, "$to/stretch", f, "stretch", "Stretch", false, "Over the whole picture")
+        "shape_mask" => {
+            if in_use(f, "radius") {
+                let now = isocast.proto.get(f, "radius")
+                side_row(mut v, p, "radius", "Corners") { mut v => number_or(m, mut v, p, "n", if now.is_array() { "Mixed" } else { "" }, if now.is_array() { .Null } else { brief(now.as_f64() ?? 0.0) }, 52.0, "px round", "$to/radius") }
+            }
+        }
+        "gradient_mask" => {
+            let stops = stops_of(f)
+            for k in 0..stops.len() {
+                v.row_at("stop", k, ui.Box { h: .Fixed { pt: SIDE_ROW }, align: .Center, gap: 6.0 }) { mut v =>
+                    let st = v.style(ui.Style { font: body(), color: .Some(p.dim) })
+                    v.text_box("label", if k == 0 { "Stops" } else { "" }, .Fixed { pt: SIDE_LABEL + 2.0 }, .Hug, st)
+                    for (field, unit) in [("at", "along"), ("opacity", "shown")] {
+                        number(m, mut v, p, field, isocast.proto.get(stops[k], field), 42.0, "", "$to/stops/$k/$field")
+                        v.text_box("$field-unit", unit, .Fixed { pt: 40.0 }, .Hug, st)
+                    }
+                    if stops.len() > 2 { symbol(mut v, p, "remove", .Close, p.dim, put_msg("$to/stops/$k/remove", .Null)); v.describe_label("Remove this stop") }
+                }
+            }
+            side_row(mut v, p, "stop-add", "") { mut v => button(mut v, p, "add", "Add a stop", .Plain, .Hug, FIELD_H, stops.len() < STOPS_MOST, put_msg("$to/stops/add", .Null)) }
+        }
+        _ => {}
+    }
+    if kind is "shape_mask" | "gradient_mask" {
+        flag_row(mut v, p, "$to/invert", f, "invert", "Invert", false, "")
+        word_row(mut v, p, to, f, "combine", "Combine")
+    }
+    if n > 1 {
+        side_row(mut v, p, "order", "Order") { mut v =>
+            for (key, sign, by, label, can) in [("up", Icon.ArrowUp, -1i64, "Do this sooner", i > 0), ("down", Icon.ArrowDown, 1i64, "Do this later", i + 1 < n)] {
+                if can { symbol(mut v, p, key, sign, p.dim, put_msg("$to/move", jn(by))); v.describe_label(label) } else { v.spacer(key, .Fixed { pt: 22.0 }, .Fixed { pt: 22.0 }) }
+            }
+        }
+    }
+}
+
+priv fn starts(kind: str) -> Vec<str> { [plain(brief(k.start)) for k in knobs(kind)] }
+priv fn effect(kind: str, on: bool) -> std.json.Value { jo([("kind", js(kind)), ("enabled", jn(on))]) }
+
+/// Adds a filter to the sample's camera, with the file it needs.
+priv fn with_effect(mut m: Model, kind: str) {
+    let _ = update(mut m, .Form(.Put { to: "vfxadd:camera", value: js(kind) }))
+    if needs_file(kind) { let _ = update(mut m, .Form(.Put { to: "want:", value: js(if kind == "lut" { "/tmp/warm.cube" } else { "/tmp/mask.png" }) })) }
+}
+priv fn put_effect(mut m: Model, field: str, value: std.json.Value) -> std.json.Value {
+    let _ = update(mut m, .Form(.Put { to: "vfx:camera/0/$field", value: value.clone() }))
+    effects_of(m, "camera")[0].clone()
+}
+
+test "every picture filter adds with what the engine starts it at, and its numbers keep to their limits" {
+    assert [c.label.clone() for c in choices(live_model(), "vfxadd:camera")] == [label.clone() for (label, _) in PICTURE_FILTERS]
+    for (_, kind) in PICTURE_FILTERS {
+        let m = live_model()
+        let was = m.raw.clone()
+        with_effect(mut m, kind)
+        let row = effects_of(m, "camera")[0]
+        assert filter_key(row) == kind && m.ed.plugin == "camera/v0" && sound_show(m, was) && look_up(m.raw, "sources@camera/audio_filters").is_null()
+        assert (isocast.proto.text(row, "key_color_type", "") == "green") == keys_color(kind) && m.ed.want.is_empty()
+        for k in knobs(kind) {
+            let (from, to) = k.reach()
+            assert isocast.proto.get(row, k.field).as_f64() == .Some(k.start) && k.at(k.along(k.start)) == k.start && k.at(0.0) == from && k.at(1.0) == to
+            for (n, kept) in [(k.low, k.low), (k.high, k.high), (k.low - 1.0, k.low), (k.high + 5.0, k.high)] {
+                typed(mut m, "vfx:camera/0/${k.field}", "$n", true)
+                assert isocast.proto.get(effects_of(m, "camera")[0], k.field).as_f64() == .Some(kept) && sound_show(m, was)
+            }
+            typed(mut m, "vfx:camera/0/${k.field}", "", true)
+            assert isocast.proto.get(effects_of(m, "camera")[0], k.field).as_f64() == .Some(k.start)
+        }
+    }
+    assert starts("chroma_key") == ["400", "80", "100", "1", "0", "0", "0"] && starts("color_key") == ["80", "50", "1", "0", "0", "0"] && starts("luma_key") == ["0", "0", "1", "0"]
+    assert starts("shape_mask") == ["0.5", "0.5", "0.8", "0.8", "0", "6", "5", "0.5", "0"] && starts("gradient_mask") == ["0.5", "0.5", "0", "1", "0"] && starts("sharpen") == ["0.08"]
+    let k = knobs("chroma_key")[0]
+    assert k.settle(jn(412.6f64)) == jn(413i64) && k.settle(jn(0u64)) == jn(1i64)
+}
+
+test "a picture takes any number of filters, in the order they're put in" {
+    let m = demo()
+    let was = m.raw.clone()
+    for kind in ["luma_key", "shape_mask", "shape_mask"] { let _ = update(mut m, .Form(.Put { to: "vfxadd:camera", value: js(kind) })) }
+    assert [filter_key(f) for f in effects_of(m, "camera")] == ["luma_key", "shape_mask", "shape-mask-2"] && sound_show(m, was)
+    let _ = update(mut m, .Form(.Put { to: "vfx:camera/2/move", value: jn(-1i64) }))
+    assert [filter_key(f) for f in effects_of(m, "camera")] == ["luma_key", "shape-mask-2", "shape_mask"] && m.ed.plugin == "camera/v1"
+    // There's nowhere past either end.
+    let _ = update(mut m, .Form(.Put { to: "vfx:camera/0/move", value: jn(-1i64) }))
+    assert filter_key(effects_of(m, "camera")[0]) == "luma_key"
+    // A luma key's floor stays under its ceiling.
+    typed(mut m, "vfx:camera/0/luma_max", "0.4", true)
+    typed(mut m, "vfx:camera/0/luma_min", "0.7", true)
+    assert plain(isocast.proto.get(effects_of(m, "camera")[0], "luma_max")) == "0.7"
+    typed(mut m, "vfx:camera/0/luma_max", "0.2", true)
+    assert plain(isocast.proto.get(effects_of(m, "camera")[0], "luma_min")) == "0.2"
+    // The colors: a key's own four, and one of any kind.
+    for _i in 0u64..3 { let _ = update(mut m, .Form(.Put { to: "vfx:camera/0/remove", value: .Null })) }
+    for kind in ["color_correction", "chroma_key"] { let _ = update(mut m, .Form(.Put { to: "vfxadd:camera", value: js(kind) })) }
+    assert m.ed.plugin == "camera/v1" && [plain(c.value) for c in choices(m, "vfx:camera/1/key_color_type")] == ["green", "blue", "magenta", "custom"]
+    let _ = update(mut m, .Form(.Put { to: "vfx:camera/1/key_color_type", value: js("custom") }))
+    typed(mut m, "vfx:camera/1/key_color", "8010FF", false)
+    typed(mut m, "vfx:camera/0/color_multiply", "#fc8", false)
+    typed(mut m, "vfx:camera/0/color_add", "blue", false)
+    let rows = effects_of(m, "camera")
+    assert isocast.proto.text(rows[1], "key_color_type", "") == "custom" && isocast.proto.text(rows[1], "key_color", "") == "#8010ff"
+    assert isocast.proto.text(rows[0], "color_multiply", "") == "#fc8" && isocast.proto.get(rows[0], "color_add").is_null() && m.note == NOT_A_COLOR
+}
+
+test "what the engine won't have together takes each other's place: edges and an area, a size and a shape" {
+    let m = demo()
+    with_effect(mut m, "crop_pad")
+    let _ = put_effect(mut m, "left", jn(40i64))
+    assert put_effect(mut m, "top", jn(-12.4f64)).encode() == "{\"kind\":\"crop_pad\",\"left\":40,\"top\":-12}"
+    assert put_effect(mut m, "by", js("area")).encode() == "{\"kind\":\"crop_pad\",\"area\":{\"x\":40,\"y\":-12,\"width\":0,\"height\":0}}"
+    let _ = put_effect(mut m, "area/width", jn(-5i64))
+    let _ = put_effect(mut m, "area/x", jn(-99999i64))
+    assert put_effect(mut m, "area/height", jn(99999i64)).encode() == "{\"kind\":\"crop_pad\",\"area\":{\"y\":-12,\"width\":0,\"x\":-8192,\"height\":8192}}"
+    assert put_effect(mut m, "by", js("edges")).encode() == "{\"kind\":\"crop_pad\",\"left\":-8192,\"top\":-12}"
+    let s = demo()
+    with_effect(mut s, "scaling")
+    // One side alone brings the other, in the canvas's shape.
+    let sized = put_effect(mut s, "size/width", jn(1280i64))
+    assert isocast.proto.number(sized, "width", 0) == 1280 && isocast.proto.number(sized, "height", 0) == 720
+    let shaped = put_effect(mut s, "aspect", js(" 4:3 "))
+    assert isocast.proto.text(shaped, "aspect", "") == "4:3" && isocast.proto.get(shaped, "width").is_null() && isocast.proto.get(shaped, "height").is_null()
+    for bad in ["4", "0:3", "1:200", "wide"] { s.note = ""; assert put_effect(mut s, "aspect", js(bad)) == shaped && s.note.contains("16:9") }
+    let again = put_effect(mut s, "size/height", jn(9000i64))
+    assert isocast.proto.number(again, "height", 0) == 8192 && isocast.proto.number(again, "width", 0) == 8192 && isocast.proto.get(again, "aspect").is_null()
+    // One side emptied waits for its new number, and the other stays what it was. Return takes both away.
+    let _ = put_effect(mut s, "size/height", jn(600i64))
+    typed(mut s, "vfx:camera/0/size/width", "", true)
+    assert isocast.proto.number(effects_of(s, "camera")[0], "width", 0) == 8192 && s.typing.len() == 1 && !s.typing_soon()
+    typed(mut s, "vfx:camera/0/size/width", "800", true)
+    assert isocast.proto.number(effects_of(s, "camera")[0], "width", 0) == 800 && isocast.proto.number(effects_of(s, "camera")[0], "height", 0) == 600
+    assert put_effect(mut s, "size/width", .Null).encode() == "{\"kind\":\"scaling\"}"
+    // Half a shape waits for the rest of it.
+    typed(mut s, "vfx:camera/0/aspect", "16:", false)
+    assert s.typing.len() == 1 && !s.typing_soon() && effects_of(s, "camera")[0].encode() == "{\"kind\":\"scaling\"}"
+    typed(mut s, "vfx:camera/0/aspect", "16:10", false)
+    assert s.typing.is_empty() && isocast.proto.text(effects_of(s, "camera")[0], "aspect", "") == "16:10"
+}
+
+test "a filter that needs a file waits for one the engine takes" {
+    let m = live_model()
+    let asks = update(mut m, .Form(.Put { to: "vfxadd:camera", value: js("lut") }))
+    assert (asks.any { c => c is .Choose { to, folder } && to == "want:" && !folder }) && !call_of(asks, "apply") && effects_of(m, "camera").is_empty() && m.ed.want == "camera/lut"
+    for (text, why) in [("  ", ""), ("/tmp/warm.txt", ".cube or .png")] {
+        m.note = ""
+        assert !call_of(update(mut m, .Form(.Put { to: "want:", value: js(text) })), "apply") && m.note.contains(why) && m.ed.want == "camera/lut"
+    }
+    // What's typed stays until it's sent.
+    let _ = update(mut m, .Form(.Typed { to: "want:", text: "/tmp/warm.CUBE" }))
+    assert !m.typing_soon() && update(mut m, .Form(.Commit)).is_empty() && m.typing.len() == 1
+    let sent = params_of(update(mut m, .Form(.Put { to: "want:", value: js("/tmp/warm.CUBE") })), "apply")
+    assert look_up(sent, "patch/sources@camera/filters").encode() == "[{\"kind\":\"lut\",\"amount\":1,\"path\":\"/tmp/warm.CUBE\"}]" && m.ed.want.is_empty() && m.typing.is_empty()
+    m.pending.clear()
+    let _ = update(mut m, .Form(.Put { to: "vfx:camera/0/path", value: js("/tmp/cold.mov") }))
+    assert isocast.proto.text(effects_of(m, "camera")[0], "path", "") == "/tmp/warm.CUBE" && m.note.contains(".png")
+    // One that's let go of leaves nothing, and a file here is no use to an engine elsewhere.
+    m.remote_engine = true
+    assert update(mut m, .Form(.Put { to: "vfxadd:camera", value: js("image_mask") })).is_empty() && m.ed.want == "camera/image_mask"
+    let _ = update(mut m, .Form(.Put { to: "want:drop", value: .Null }))
+    assert m.ed.want.is_empty() && effects_of(m, "camera").len() == 1
+}
+
+test "a gradient keeps its stops in order, two at the least and eight at the most" {
+    let m = live_model()
+    let was = m.raw.clone()
+    with_effect(mut m, "gradient_mask")
+    assert isocast.proto.get(put_effect(mut m, "stops/add", .Null), "stops").encode() == "[{\"at\":0,\"opacity\":1},{\"at\":0.5,\"opacity\":0.5},{\"at\":1,\"opacity\":0}]"
+    let _ = put_effect(mut m, "stops/2/at", jn(0.2f64))
+    let _ = put_effect(mut m, "stops/0/at", jn(0.9f64))
+    let _ = put_effect(mut m, "stops/1/opacity", jn(7i64))
+    assert ["${plain(brief(stop_number(s, "at")))} ${plain(brief(stop_number(s, "opacity")))}" for s in stops_of(effects_of(m, "camera")[0])] == ["0.5 1", "0.5 1", "0.5 0"]
+    let _ = put_effect(mut m, "stops/0/remove", .Null)
+    assert stops_of(put_effect(mut m, "stops/0/remove", .Null)).len() == 2
+    for _i in 0u64..9 { let _ = put_effect(mut m, "stops/add", .Null) }
+    assert stops_of(effects_of(m, "camera")[0]).len() == STOPS_MOST && sound_show(m, was)
+}
+
+test "the inspector shows what each filter is set to, and only what its shape has a use for" {
+    provide { std.sys.Host } {
+        for (w0, h0) in [(1280.0f32, 800.0f32), (1440.0f32, 900.0f32)] {
+            for (_, kind) in PICTURE_FILTERS {
+                let m = live_model()
+                let _ = update(mut m, .Select("starting"))
+                let _ = update(mut m, .Ed(.Open("camera")))
+                with_effect(mut m, kind)
+                if kind == "crop_pad" { let _ = put_effect(mut m, "by", js("area")) }
+                if kind == "gradient_mask" { let _ = put_effect(mut m, "stops/add", .Null) }
+                let sh = ui.FakeShell {}
+                let w = ui.Scene.open<Msg>(8192, w0, h0)
+                settle(mut w, m, mut sh)
+                let dials = at(["app", "side", "box", "in", "col", "rows"]).child("tune").index(0)
+                assert w.rect_of(dials).is_some() && findings(w) == 0
+                for k in knobs(kind) { assert w.rect_of(dials.child(k.field)).is_some() == in_use(effects_of(m, "camera")[0], k.field) }
+                assert w.rect_of(dials.child("order")).is_none()
+                if kind != "shape_mask" { continue }
+                for (shape, shown) in [("star", "points"), ("polygon", "sides"), ("circle", "feather")] {
+                    let _ = put_effect(mut m, "shape", js(shape))
+                    redraw(mut w, m, mut sh)
+                    assert w.rect_of(dials.child(shown)).is_some() && w.rect_of(dials.child("radius")).is_some() == (shape != "circle") && findings(w) == 0
+                }
+            }
+        }
+        // A sound has no picture to change, and a filter this engine doesn't draw says so.
+        let m = demo()
+        let all: Vec<std.json.Value> = [effect("sharpen", true), effect("sharpen", false), effect("shape_mask", true), effect("source_mask", true), effect("shader", true), effect("gradient_mask", false)]
+        m.raw = isocast.proto.setup_patch(m.raw, nest("sources@camera/filters", ja(all)))
+        let _ = update(mut m, .Ed(.Open("camera")))
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(8192, 1440.0, 900.0)
+        settle(mut w, m, mut sh)
+        let list = at(["app", "side", "box", "in", "col", "rows"])
+        assert [w.rect_of(list.child("effect").index(i).child("idle")).is_some() for i in 0..all.len()] == [true, false, false, false, true, false]
+        assert w.rect_of(list.child("effect").index(3).child("dials")).is_none() && findings(w) == 0
+        // One that would take the picture away says so before it's switched on.
+        assert [w.rect_of(list.child("hides").index(i)).is_some() for i in 0..all.len()] == [false, false, false, false, false, true]
+        let _ = update(mut m, .Ed(.Open("mic")))
+        redraw(mut w, m, mut sh)
+        assert w.rect_of(list.child("effect-add")).is_none() && w.rect_of(list.child("add")).is_some()
+    }
+}
+
+test "a mask that would take the source off the program isn't there to add until the engine can draw it" {
+    for (_, kind) in PICTURE_FILTERS {
+        for blood in [true, false] {
+            let m = live_model()
+            if blood { m.caps = ["remote_pair_cancel"] }
+            let sent = update(mut m, .Form(.Put { to: "vfxadd:camera", value: js(kind) }))
+            if needs_file(kind) { for c in update(mut m, .Form(.Put { to: "want:", value: js(if kind == "lut" { "/tmp/warm.cube" } else { "/tmp/mask.png" }) })) { sent.push(c.clone()) } }
+            let adds = !(blood && kind is "gradient_mask" | "image_mask")
+            assert call_of(sent, "apply") == adds && effects_of(m, "camera").len() == (if adds { 1 } else { 0 }) && (choices(m, "vfxadd:camera").any { c => plain(c.value) == kind }) == adds && m.ed.want.is_empty()
+        }
+    }
+}
+
+test "a file's name goes out once it's been typed to the end, and Return sends it as it is" {
+    let m = live_model()
+    m.raw = isocast.proto.setup_patch(m.raw, nest("transition", jo([("kind", js("stinger")), ("file", js("/tmp/old.mov"))])))
+    for text in ["/tmp/whoosh", "/tmp/whoosh.m", "/tmp/whoosh.mo"] { typed(mut m, "change:file", text, false); assert isocast.proto.text(look_up(m.raw, "transition"), "file", "") == "/tmp/old.mov" && !m.typing_soon() }
+    typed(mut m, "change:file", "/tmp/whoosh.MOV", false)
+    assert isocast.proto.text(look_up(m.raw, "transition"), "file", "") == "/tmp/whoosh.MOV" && m.typing.is_empty()
+    let _ = update(mut m, .Form(.Put { to: "change:file", value: js("/tmp/whoosh.avi") }))
+    assert isocast.proto.text(look_up(m.raw, "transition"), "file", "") == "/tmp/whoosh.avi"
+    let d = demo()
+    let _ = update(mut d, .Form(.Put { to: "change:kind", value: js("luma_wipe") }))
+    typed(mut d, "change:image", "/tmp/ramp.p", false)
+    assert isocast.proto.get(look_up(d.raw, "transition"), "image").is_null()
+    typed(mut d, "change:image", "/tmp/ramp.png", false)
+    assert isocast.proto.text(look_up(d.raw, "transition"), "image", "") == "/tmp/ramp.png"
+}

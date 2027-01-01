@@ -209,7 +209,23 @@ jobs:
             xcrun --find "$tool"
           done
           scripts/sparkle/sparkle.sh public-key >/dev/null
+      - &select-payload
+        name: Select the release payload from the checked-out commit
+        shell: bash
+        run: tr -d '\r' < scripts/release-payload.sh | env -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN sh >> "$GITHUB_ENV"
+      - name: Check the Metal toolchain for the Blood engine
+        if: env.ISOCAST_RELEASE_PAYLOAD == 'blood'
+        run: |
+          # Xcode 26 can resolve the tool name before the compiler is installed.
+          check_metal() {
+            xcrun -sdk macosx metal --version && xcrun -sdk macosx -f metallib
+          }
+          if ! check_metal; then
+            xcodebuild -downloadComponent MetalToolchain
+            check_metal
+          fi
       - name: Rust toolchain
+        if: env.ISOCAST_RELEASE_PAYLOAD != 'blood'
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
@@ -223,13 +239,14 @@ jobs:
         run: |
           set -euo pipefail
           BLOOD_BIN=$(scripts/blood-toolchain.sh --dir "$RUNNER_TEMP/blood" --print-bin)
-          export BLOOD_BIN
+          export BLOOD_BIN BLOOD_TIMEOUT_SEC=2400
           scripts/release.sh --build-only --output "$RELEASE_OUTPUT"
       # Crash-symbolication bundles for the stripped macOS binaries; never a
       # release file (attach-packages downloads only Linux and Windows packages
       # by name). Uploaded before signing and runtime verification so a crash
       # there stays symbolicatable.
       - name: Upload macOS dSYM bundles
+        if: env.ISOCAST_RELEASE_PAYLOAD != 'blood'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: isocast-macos-arm64-dsyms
@@ -359,7 +376,9 @@ jobs:
         with:
           name: isocast-macos-arm64-unsigned
           path: ${{ runner.temp }}/unsigned-artifact
+      - *select-payload
       - name: Download macOS dSYM bundles
+        if: env.ISOCAST_RELEASE_PAYLOAD != 'blood'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: isocast-macos-arm64-dsyms
@@ -399,7 +418,7 @@ jobs:
                   elif not (m.isfile() or m.isdir()):
                       sys.exit(f'unsupported tar member type in unsigned archive: {m.name!r}')
           PY
-          mkdir -p "$RELEASE_OUTPUT"
+          mkdir -p "$RELEASE_OUTPUT/dSYMs"
           tar -C "$RELEASE_OUTPUT" -xf "$archive"
           rm -rf "$RUNNER_TEMP/unsigned-artifact"
       # The release credentials are in AWS Secrets Manager as
@@ -802,6 +821,7 @@ jobs:
           ref: ${{ needs.preflight.outputs.commit }}
           persist-credentials: false
 
+      - *select-payload
       - name: Check release source, version and clean updater environment
         run: |
           test "$(git rev-parse HEAD)" = "${{ needs.preflight.outputs.commit }}"
@@ -819,16 +839,28 @@ jobs:
           PY
 
       - name: Rust toolchain
+        if: env.ISOCAST_RELEASE_PAYLOAD != 'blood'
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
           rustc --version --verbose
           cargo --version
 
+      - name: Build the Blood release payload
+        if: env.ISOCAST_RELEASE_PAYLOAD == 'blood'
+        shell: pwsh
+        env:
+          ISOCAST_BUILD_COMMIT: ${{ needs.preflight.outputs.commit }}
+          BLOOD_TOOLCHAIN: local
+        run: |
+          $exe = ./scripts/windows/blood-toolchain.ps1
+          ./blood/build-windows.ps1 -Blood $exe -Only isocastd,ctl,isocast-ui,isocast-browser,isocast-vst3,mcp,isocast-run -Check -OutDir target/release
+
       # One command, as the Mac and Linux releases build: two of them compiled
       # 133 crates twice. No job cap: if the 16 GB runner ever runs
       # out of memory (the step prints its peak), add `-j 3`.
       - name: Build release app, engine, CLI, capture, browser and VST3 helpers
+        if: env.ISOCAST_RELEASE_PAYLOAD != 'blood'
         shell: pwsh
         run: |
           $peak = [hashtable]::Synchronized(@{ Used = 0.0; Commit = 0.0; Limit = 0.0; Rustc = 0.0 })
@@ -855,7 +887,7 @@ jobs:
       # Diagnostics, never a release file: attach-packages downloads only
       # isocast-windows-x64 and the Linux packages, by name.
       - name: Keep the build timing report
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.ISOCAST_RELEASE_PAYLOAD != 'blood' }}
         continue-on-error: true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -932,7 +964,12 @@ jobs:
           $install = "$env:LOCALAPPDATA\Programs\Isocast"
           $process = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
           if ($process.ExitCode -ne 0) { throw "Install failed: $($process.ExitCode)" }
-          foreach ($name in 'dxcompiler.dll', 'dxil.dll', 'isocast-vst3.exe') {
+          $required = @('dxcompiler.dll', 'dxil.dll', 'isocast-browser.exe', 'isocast-vst3.exe')
+          if ($env:ISOCAST_RELEASE_PAYLOAD -eq 'blood') {
+            $required += 'isocast-mcp.exe', 'isocast-run.exe'
+            if (Test-Path "$install\isocast-capture.exe") { throw 'Unexpected legacy capture helper' }
+          }
+          foreach ($name in $required) {
             if (-not (Test-Path -LiteralPath (Join-Path $install $name) -PathType Leaf)) {
               throw "Installer did not place $name beside isocastd.exe"
             }
@@ -962,7 +999,9 @@ jobs:
           if (-not $daemon.WaitForExit(5000)) { throw 'Uninstall did not stop the installed daemon' }
           $daemon.Dispose()
           if (Test-Path "$install\isocast.exe") { throw 'Executable remains after uninstall' }
-          if (Test-Path "$install\isocast-vst3.exe") { throw 'VST3 helper remains after uninstall' }
+          foreach ($name in $required) {
+            if (Test-Path "$install\$name") { throw "$name remains after uninstall" }
+          }
           if ((Get-Content "$install\recordings\keep.mp4") -ne 'keep recording') { throw 'Recording removed or changed' }
           if ((Get-Content "$env:LOCALAPPDATA\Isocast\packaging-sentinel") -ne 'keep settings') { throw 'Settings removed or changed' }
 

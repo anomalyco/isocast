@@ -1,0 +1,137 @@
+/// The slide show source: its pictures and how they follow each other.
+namespace isocast_ui
+
+/// How long a picture shows and how long the next one takes to fade in, until they're set.
+priv const SLIDE_MS: u64 = 8000
+priv const SLIDE_FADE_MS: u64 = 700
+/// The most pictures the inspector lists.
+priv const SLIDES_LISTED: u64 = 40
+
+/// How one picture changes to the next: a fade, unless the setup says otherwise.
+priv fn slide_change(row: std.json.Value) -> std.json.Value {
+    let now = isocast.proto.get(row, "transition")
+    if now.is_object() { now } else { jo([("kind", js("fade")), ("duration_ms", jn(SLIDE_FADE_MS))]) }
+}
+
+/// Changes one thing about a slide show: `SOURCE/FIELD`, and which picture when it's about one.
+priv fn slides_put(mut m: Model, mut out: Vec<Cmd>, rest: str, value: std.json.Value) {
+    let parts = rest.split("/")
+    if parts.len() < 2 { return }
+    let at = "sources@${parts[0]}"
+    let row = look_up(m.raw, at)
+    let files = isocast.proto.strings(isocast.proto.get(row, "files"))
+    let i = if parts.len() > 2 { std.num.parse_u64(parts[2]) ?? files.len() } else { 0 }
+    let ms = isocast.proto.number(row, "slide_ms", SLIDE_MS)
+    let change = slide_change(row)
+    let fade = isocast.proto.number(change, "duration_ms", 300)
+    let gone = std.json.Value.Null
+    let set = match parts[1] {
+        "add" => {
+            let path = plain(value).trim().clone()
+            if path.is_empty() { return }
+            drop_typed(mut m, "slides:$rest")
+            files.push(path)
+            jo([("files", ja([js(f) for f in files]))])
+        }
+        "remove" => {
+            if files.len() < 2 || i >= files.len() { return }
+            let _ = files.remove(i) ?? return
+            jo([("files", ja([js(f) for f in files]))])
+        }
+        "up" => {
+            if i == 0 || i >= files.len() { return }
+            let moved = files.remove(i) ?? return
+            files.insert(i - 1, moved) ?? return
+            jo([("files", ja([js(f) for f in files]))])
+        }
+        "seconds" => {
+            let n = std.num.clamp(((value.as_f64() ?? 8.0) * 1000.0).round(), 100.0, 86400000.0).to_u64()
+            // A fade has to be over before the next picture's turn.
+            if isocast.proto.text(change, "kind", "fade") == "fade" && fade >= n { jo([("slide_ms", jn(n)), ("transition", merge(change, jo([("duration_ms", jn(n / 2))])))]) } else { jo([("slide_ms", jn(n))]) }
+        }
+        "kind" => if value == js("cut") { jo([("transition", jo([("kind", js("cut"))]))]) } else { jo([("transition", jo([("kind", js("fade")), ("duration_ms", jn(std.num.min(SLIDE_FADE_MS, ms / 2)))]))]) }
+        "fade" => jo([("transition", jo([("kind", js("fade")), ("duration_ms", points(value, SLIDE_FADE_MS.to_f64(), 1.0, std.num.min(CHANGE_MOST, ms.to_f64() - 1.0)))]))])
+        "size" => if parts.len() < 3 || !(parts[2] is "width" | "height") { return } else if value.is_null() { jo([("width", gone.clone()), ("height", gone)]) } else {
+            // The engine wants both or neither, so one alone brings the other in the canvas's shape.
+            let other = if parts[2] == "width" { "height" } else { "width" }
+            let (w, h) = canvas_size(m)
+            let n = std.num.clamp(value.as_f64() ?? 1.0, 1.0, SIDE_MOST)
+            let had = isocast.proto.get(row, other)
+            jo([(parts[2].clone(), whole(n)), (other.clone(), if had.is_null() { points(gone, if other == "height" { n * h / w } else { n * w / h }, 1.0, SIDE_MOST) } else { had })])
+        }
+        _ => return
+    }
+    edit_show(mut m, mut out, at, set)
+}
+
+priv fn slideshow_rows(m: Model, mut v: ui.View<Msg>, p: Pal, id: str, row: std.json.Value) {
+    let files = isocast.proto.strings(isocast.proto.get(row, "files"))
+    let change = slide_change(row)
+    let fades = isocast.proto.text(change, "kind", "fade") == "fade"
+    for i in 0..std.num.min(files.len(), SLIDES_LISTED) {
+        v.row_at("slide", i, ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, gap: GAP }) { mut v =>
+            aside(mut v, "n", "${i + 1}", 18.0, small(), p.faint)
+            one_line(mut v, "name", file_name(files[i]), 296.0 - 18.0 - 22.0 * 2.0 - 3.0 * GAP, body(), p.ink)
+            if i > 0 { symbol(mut v, p, "up", .ArrowUp, p.dim, put_msg("slides:$id/up/$i", .Null)); v.describe_label("Show this one sooner") } else { v.spacer("first", .Fixed { pt: 22.0 }, .Fixed { pt: 22.0 }) }
+            if files.len() > 1 { symbol(mut v, p, "remove", .Trash, p.dim, put_msg("slides:$id/remove/$i", .Null)); v.describe_label("Remove") } else { v.spacer("only", .Fixed { pt: 22.0 }, .Fixed { pt: 22.0 }) }
+        }
+    }
+    if files.len() > SLIDES_LISTED { v.row("rest", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center }) { mut v => fill_text(mut v, "t", "And ${files.len() - SLIDES_LISTED} more", body(), p.dim) } }
+    file_row(m, mut v, p, "add", ("Add", "Path"), "", "slides:$id/add")
+    side_row(mut v, p, "seconds", "Each for") { mut v => number(m, mut v, p, "n", brief(isocast.proto.number(row, "slide_ms", SLIDE_MS).to_f64() / 1000.0), 60.0, "s", "slides:$id/seconds") }
+    side_row(mut v, p, "kind", "Change by") { mut v =>
+        pop(mut v, p, "pick", if fades { "Fade" } else { "Cut" }, 90.0, "slides:$id/kind")
+        if fades { number(m, mut v, p, "ms", jn(isocast.proto.number(change, "duration_ms", 300)), 48.0, "ms", "slides:$id/fade") }
+    }
+    side_row(mut v, p, "loop", "Loop") { mut v => toggle_to(mut v, p, "on", isocast.proto.flag(row, "loop", true), "edit:sources@$id/loop") }
+    side_row(mut v, p, "shuffle", "Shuffle") { mut v => toggle_to(mut v, p, "on", isocast.proto.flag(row, "shuffle", false), "edit:sources@$id/shuffle") }
+    side_row(mut v, p, "pixels", "Size") { mut v => for (field, unit) in [("width", "w"), ("height", "h")] { pair(m, mut v, p, field, isocast.proto.get(row, field), unit, "slides:$id/size/$field") } }
+}
+
+test "a slide show keeps a picture, takes more, and its fade is over before the next one's turn" {
+    let m = demo()
+    let was = m.raw.clone()
+    let _ = update(mut m, .Ed(.Kind("slideshow")))
+    let _ = update(mut m, .Form(.Typed { to: "add:text", text: "/tmp/one.png" }))
+    let _ = update(mut m, .Ed(.Typed))
+    let id = m.source_sel.clone()
+    let at = "sources@$id"
+    assert look_up(m.raw, at).encode() == "{\"id\":\"slideshow\",\"kind\":\"slideshow\",\"name\":\"one\",\"files\":[\"/tmp/one.png\"]}" && m.sources.len() == 6
+    set_slides(mut m, id, "remove/0", .Null)
+    set_slides(mut m, id, "add", js(" "))
+    assert isocast.proto.strings(look_up(m.raw, "$at/files")).len() == 1
+    for f in ["two", "three"] { set_slides(mut m, id, "add", js("/tmp/$f.png")) }
+    set_slides(mut m, id, "up/2", .Null)
+    set_slides(mut m, id, "remove/0", .Null)
+    assert isocast.proto.strings(look_up(m.raw, "$at/files")) == ["/tmp/three.png", "/tmp/two.png"]
+    set_slides(mut m, id, "seconds", jn(0.5f64))
+    assert look_up(m.raw, "$at/slide_ms") == jn(500u64) && look_up(m.raw, "$at/transition").encode() == "{\"kind\":\"fade\",\"duration_ms\":250}"
+    set_slides(mut m, id, "fade", jn(9000i64))
+    assert look_up(m.raw, "$at/transition/duration_ms").as_u64() == .Some(499)
+    set_slides(mut m, id, "kind", js("cut"))
+    assert choices(m, "slides:$id/kind")[0].on
+    set_slides(mut m, id, "seconds", jn(0i64))
+    assert look_up(m.raw, "$at/slide_ms") == jn(100u64)
+    set_slides(mut m, id, "kind", js("fade"))
+    assert look_up(m.raw, "$at/transition/duration_ms").as_u64() == .Some(50)
+    set_slides(mut m, id, "size/width", jn(1920i64))
+    assert look_up(m.raw, "$at/height").as_u64() == .Some(1080) && sound_show(m, was)
+    // One side emptied waits for its new number beside the other; only Return takes both away.
+    typed(mut m, "slides:$id/size/width", "", true)
+    assert look_up(m.raw, "$at/width").as_u64() == .Some(1920) && m.typing.len() == 1 && !m.typing_soon()
+    typed(mut m, "slides:$id/size/width", "1000", true)
+    assert look_up(m.raw, "$at/width").as_u64() == .Some(1000) && look_up(m.raw, "$at/height").as_u64() == .Some(1080) && m.typing.is_empty()
+    set_slides(mut m, id, "size/height", .Null)
+    assert look_up(m.raw, "$at/width").is_null()
+    provide { std.sys.Host } {
+        let _ = update(mut m, .Ed(.Open(id.clone())))
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(8192, 1280.0, 800.0)
+        settle(mut w, m, mut sh)
+        let list = at_rows()
+        assert w.rect_of(list.child("slide").index(1)).is_some() && w.rect_of(list.child("slide").index(0).child("up")).is_none() && findings(w) == 0
+    }
+}
+
+priv fn set_slides(mut m: Model, id: str, field: str, value: std.json.Value) { let _ = update(mut m, .Form(.Put { to: "slides:$id/$field", value: value.clone() })) }
+priv fn at_rows() -> ui.Id { at(["app", "side", "box", "in", "col", "rows"]) }

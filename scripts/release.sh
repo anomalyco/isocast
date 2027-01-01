@@ -179,6 +179,13 @@ if [ "$notarize:$draft:$runtime" != 0:0:0 ]; then
 fi
 [ "${#extra[@]}" = 0 ] || die 'finalization options need --notarize, --draft-release or --verify-runtime'
 
+if [ "${ISOCAST_RELEASE_PAYLOAD:-}" = blood ] &&
+    [ "$engine_target:$app_target:$cli_target:$blood_bundle" != isocastd-blood:isocast-ui-blood:isocast-ctl:1 ]; then
+    die 'incomplete Blood release selectors'
+fi
+if [ "$cli_target" = isocast-ctl ] && [ "$blood_bundle" != 1 ]; then
+    die 'isocast-ctl requires ISOCAST_BLOOD_BUNDLE=1 (isocast-mcp and isocast-run)'
+fi
 case "$blood_bundle" in
     0|1) ;;
     *) die 'ISOCAST_BLOOD_BUNDLE must be 0 or 1' ;;
@@ -494,6 +501,13 @@ if [ "$engine_target" = isocastd ]; then
 fi
 stage_target "$engine_target" "$engine/Contents/MacOS/$engine_executable"
 if [ "$engine_target" = isocastd-blood ]; then
+    if [ "${ISOCAST_RELEASE_PAYLOAD:-}" = blood ] && [ "$dry_run" != 1 ]; then
+        "$engine/Contents/MacOS/$engine_executable" --build-identity | "$py" -c '
+import json, sys
+identity = json.load(sys.stdin)
+if identity["commit"] != sys.argv[1] or identity["provenance"] != "release":
+    sys.exit(f"Incorrect macOS build identity: {identity}")' "$(git rev-parse HEAD)"
+    fi
     run mkdir -p "$engine/Contents/Helpers"
     run mv "$output/work/blood/isocast-browser" "$browser"
     run mv "$output/work/blood/isocast-vst3" "$app/Contents/MacOS/isocast-vst3"

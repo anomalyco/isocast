@@ -85,12 +85,12 @@ priv fn put_clip(mut clips: Vec<Clip>, i: u64, move clip: Clip) {
 
 // On a ducking edit the native open replaces just its own slot. Match by
 // id: a failed, unused media source might never have acquired a slot.
-priv fn open_media(mut clips: Vec<Clip>, setup: isocast.proto.Setup, update: bool, mut pending: ImageNotices) needs { Host, std.sys.Fs } fails { Fault } {
+priv fn open_media(mut clips: Vec<Clip>, setup: isocast.proto.Setup, update: bool, mut pending: ImageNotices, sides: Vec<str>) needs { Host, std.sys.Fs } fails { Fault } {
     let program = isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "program")
     let audio = isocast.proto.strings(isocast.proto.get(program, "audio"))
     let iso = isocast.control.iso_inputs(setup)
     let rows = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
-    let keys = sidechains(rows)
+    let keys = sidechains(rows, sides)
     for s in rows {
         if isocast.proto.text(s, "kind", "") != "media" { continue }
         let id = isocast.proto.text(s, "id", "")
@@ -296,12 +296,12 @@ priv fn sync_images(mut clips: Vec<Clip>, setup: isocast.proto.Setup, cfg: Setti
     }
 }
 
-priv fn open_clips(setup: isocast.proto.Setup, cfg: Settings, mut pending: ImageNotices)
+priv fn open_clips(setup: isocast.proto.Setup, cfg: Settings, mut pending: ImageNotices, sides: Vec<str>)
     -> Vec<Clip> needs { Host, std.sys.Fs } fails { Fault } {
     let clips: Vec<Clip> = []
     // Reserve media slots first, regardless of source order.
     let _ = cfg.os.len()
-    open_media(mut clips, setup, false, mut pending)?
+    open_media(mut clips, setup, false, mut pending, sides)?
     sync_chat_clip(mut clips, setup)
     clips
 }
@@ -881,7 +881,7 @@ priv fn parent_clip(mut layer: compositor.Layer, box: compositor.Rect, window: c
 
 priv fn draw_items(mut scene: compositor.Scene, setup: isocast.proto.Setup, items: Vec<isocast.proto.Item>,
     canvas: isocast.proto.Canvas, index: u64, live: Vec<LivePicture>, clips: Vec<Clip>,
-    selected: u64, layout_name: str, view: View) {
+    selected: u64, layout_name: str, view: View, limit: u64) {
     if canvas.width == 0 || canvas.height == 0 { return }
     let scale = std.num.min(scene.logical_width.to_f64()/canvas.width.to_f64(), scene.logical_height.to_f64()/canvas.height.to_f64())
     let dx = (scene.logical_width.to_f64()-scale*canvas.width.to_f64())/2.0
@@ -889,6 +889,10 @@ priv fn draw_items(mut scene: compositor.Scene, setup: isocast.proto.Setup, item
     for row in 0..items.len() {
         let item = items[row]
         if !item.visible || item.opacity <= 0.0 || item.w <= 0.0 || item.h <= 0.0 { continue }
+        if scene.layers.len() >= limit {
+            scene.truncated_layers = scene.truncated_layers.saturating_add(1)
+            break
+        }
         let base = compositor.Rect.new((dx+scale*item.x).to_f32(), (dy+scale*item.y).to_f32(),
             (scale*item.w).to_f32(), (scale*item.h).to_f32())
         let spec = item_placement(setup, selected, layout_name, row, items.len(), item)
@@ -911,14 +915,18 @@ priv fn draw_items(mut scene: compositor.Scene, setup: isocast.proto.Setup, item
             }
             let corners = item_corners(parent, box)
             if item_color(item.background) is .Some(color) {
-                let id = scene.layers.len()+1
-                let layer = compositor.Layer.solid(id, color, box, id.to_i32())
-                layer.opacity = opacity
-                layer.corner_radius = radius
-                layer.corners = corners
-                place_part(mut layer, box, angle, flip_x, flip_y)
-                layer.blend = blend
-                scene.layers.push(layer)
+                if scene.layers.len() < limit {
+                    let id = scene.layers.len()+1
+                    let layer = compositor.Layer.solid(id, color, box, id.to_i32())
+                    layer.opacity = opacity
+                    layer.corner_radius = radius
+                    layer.corners = corners
+                    place_part(mut layer, box, angle, flip_x, flip_y)
+                    layer.blend = blend
+                    scene.layers.push(layer)
+                } else {
+                    scene.truncated_layers = scene.truncated_layers.saturating_add(1)
+                }
             }
             if fitted(parent, size, box, spec.align) is .Some((window, uv)) {
                 let w = window.width/uv.width
@@ -926,7 +934,7 @@ priv fn draw_items(mut scene: compositor.Scene, setup: isocast.proto.Setup, item
                 let full = compositor.Rect.new(window.x-uv.x*w, window.y-uv.y*h, w, h)
                 if full.is_finite() && w > 0.0 && h > 0.0 {
                     let start = scene.layers.len()
-                    nested(mut scene, setup, item.scene, full, index, opacity, live, clips, view)
+                    nested(mut scene, setup, item.scene, full, index, opacity, live, clips, view, limit)
                     for i in start..scene.layers.len() {
                         parent_clip(mut scene.layers[i], box, window, corners, radius, flip_x, flip_y)
                         scene.layers[i].blend = blend
@@ -936,7 +944,7 @@ priv fn draw_items(mut scene: compositor.Scene, setup: isocast.proto.Setup, item
             }
             // The group is flattened. Paint its edge last without repeating
             // the background or casting a shadow over its own children.
-            if scene.layers.len() < 240 && isocast.proto.get(item.style, "border").is_object() {
+            if scene.layers.len() < limit && isocast.proto.get(item.style, "border").is_object() {
                 let id = scene.layers.len()+1
                 let edge = compositor.Layer.solid(id, compositor.Rgba.transparent(), box, id.to_i32())
                 edge.opacity = opacity
@@ -953,11 +961,11 @@ priv fn draw_items(mut scene: compositor.Scene, setup: isocast.proto.Setup, item
             let start = scene.layers.len()
             if (setup.sources.find_index { s => s.id == item.source }) is .Some(at) {
                 let src = setup.sources[at]
-                add_layer(mut scene, setup, src, box, index, opacity, radius, live, clips)
+                add_layer(mut scene, setup, src, box, index, opacity, radius, live, clips, limit)
                 place_picture(mut scene, start, item, src, base, box, transform, blend, spec, view_time(setup, src.id, index, view, live))
             }
             // A missing picture or a fill-only item can still have style.
-            if scene.layers.len() == start && (!item.background.is_empty() || isocast.proto.get(item.style, "border").is_object()) {
+            if scene.layers.len() == start && scene.layers.len() < limit && (!item.background.is_empty() || isocast.proto.get(item.style, "border").is_object()) {
                 let layer = compositor.Layer.solid(start+1, compositor.Rgba.transparent(), box, (start+1).to_i32())
                 layer.opacity = opacity
                 layer.corner_radius = radius
@@ -989,6 +997,11 @@ priv fn view_time(setup: isocast.proto.Setup, id: str, index: u64, view: View, l
 }
 
 priv fn compose(setup: isocast.proto.Setup, d: Demand, index: u64, view: View, live: Vec<LivePicture>, clips: Vec<Clip>) -> compositor.Scene {
+    compose_bounded(setup, d, index, view, live, clips, compositor.MAX_LAYERS.to_u64())
+}
+
+priv fn compose_bounded(setup: isocast.proto.Setup, d: Demand, index: u64, view: View, live: Vec<LivePicture>,
+    clips: Vec<Clip>, limit: u64) -> compositor.Scene {
     if d.covered {
         let black = compositor.Scene.new(view.width, view.height, d.epoch)
         let media = isocast.proto.cover_media(setup) ?? return black
@@ -999,12 +1012,13 @@ priv fn compose(setup: isocast.proto.Setup, d: Demand, index: u64, view: View, l
             if !(clips[i].frame is .Some(surface) && surface.epoch == d.epoch) { return black }
             safe.push(clips[i].clone())
         }
-        return layout_scene(setup, d, index, view, [], safe)
+        return layout_scene(setup, d, index, view, [], safe, limit)
     }
-    layout_scene(setup, d, index, view, live, clips)
+    layout_scene(setup, d, index, view, live, clips, limit)
 }
 
-priv fn layout_scene(setup: isocast.proto.Setup, d: Demand, index: u64, view: View, live: Vec<LivePicture>, clips: Vec<Clip>) -> compositor.Scene {
+priv fn layout_scene(setup: isocast.proto.Setup, d: Demand, index: u64, view: View, live: Vec<LivePicture>,
+    clips: Vec<Clip>, limit: u64) -> compositor.Scene {
     let selected = if view.canvas == "vertical" { d.vertical } else { d.scene }
     let iso = view.source
     let scene = compositor.Scene.new(view.width, view.height, d.epoch)
@@ -1023,7 +1037,7 @@ priv fn layout_scene(setup: isocast.proto.Setup, d: Demand, index: u64, view: Vi
                 let still = view.filtered.is_none() && !d.running && !d.record && index == 0
                 let iso_filtered = isocast.proto.flag(setup.recording.iso, "filtered", false)
                 if still || (view.filtered ?? iso_filtered) {
-                    add_layer(mut scene, setup, src, rect, index, 1.0, 0.0, live, clips)
+                    add_layer(mut scene, setup, src, rect, index, 1.0, 0.0, live, clips, limit)
                     let time = view_time(setup, src.id, index, view, live)
                     for layer in mut scene.layers { source_filters(mut layer, src, time) }
                 } else {
@@ -1039,12 +1053,14 @@ priv fn layout_scene(setup: isocast.proto.Setup, d: Demand, index: u64, view: Vi
             canvas.height = view.height
             for c in setup.canvases { if c.id == view.canvas { canvas = c.clone(); break } }
             if extra_scene(setup, selected, canvas) is .Some(extra) {
-                draw_items(mut scene, setup, extra.items, canvas, index, live, clips, selected, view.canvas, view)
+                draw_items(mut scene, setup, extra.items, canvas, index, live, clips, selected, view.canvas, view, limit)
+                if scene.truncated_layers > 0 { scene.layers.clear() }
                 return scene
             }
         }
-        draw_items(mut scene, setup, setup.scenes[selected].items, setup.canvas, index, live, clips, selected, "", view)
+        draw_items(mut scene, setup, setup.scenes[selected].items, setup.canvas, index, live, clips, selected, "", view, limit)
     }
+    if scene.truncated_layers > 0 { scene.layers.clear() }
     scene
 }
 
@@ -1077,14 +1093,61 @@ priv fn finish_pictures(mut gpu: compositor.Engine, mut encs: Vec<Encoder>, drai
     }
 }
 
-priv fn render(mut gpu: compositor.Engine, caps: compositor.BackendCaps, scene: compositor.Scene, outputs: [compositor.OutputSpec],
-    mut encs: Vec<Encoder>, duration: i64, force: bool, forced: u64)
-    needs { Host, compositor.Compositor, Surfaces, codec.VideoEncoder, Codecs } fails { Fault } {
-    if outputs.is_empty() { return }
+priv fn render_submit(b: Bridge, mut warnings: RenderWarnings, mut gpu: compositor.Engine, caps: compositor.BackendCaps,
+    scene: compositor.Scene, outputs: [compositor.OutputSpec])
+    -> (compositor.FramePlan, compositor.FrameResult)
+    needs { Host, compositor.Compositor, reactor.Reactor } fails { Fault } {
+    let plan_opt: Option<compositor.FramePlan> = match try compositor.plan(scene, outputs, scene.epoch, .None, caps) {
+        .Ok(p) => .Some(p),
+        .Err(_) => {
+            if scene.layers.is_empty() { fail fault("invalid render plan") }
+            .None
+        },
+    }
+    if plan_opt is .Some(plan) {
+        match try compositor.Compositor.execute(mut gpu, plan) {
+            .Ok(result) => {
+                if scene.truncated_layers > 0 || plan.truncated_layers > 0 {
+                    sync_render_warning(b, mut warnings,
+                        "Scene exceeded the ${caps.max_layers}-layer compositor limit; drew background only")
+                } else if scene.transition_cut {
+                    sync_render_warning(b, mut warnings,
+                        "Transition exceeded the ${caps.max_layers}-layer compositor limit; cut directly to destination scene")
+                }
+                return (plan, result)
+            },
+            .Err(err) => {
+                if scene.layers.is_empty() || !(err is .InvalidScene | .InvalidConfig | .UnsupportedFormat) {
+                    fail fault("${Host.label(.Gpu)} submit")
+                }
+            },
+        }
+    }
+    // Non-fatal backstop: render a blank frame so a rejected scene never ends an active take.
+    let safe = compositor.Scene.new(scene.logical_width, scene.logical_height, scene.epoch)
+    safe.background = if scene.background.is_finite() { scene.background } else { compositor.Rgba.black() }
+    let safe_plan = compositor.plan(safe, outputs, safe.epoch, .None, caps) ?? fail fault("invalid render plan")
+    let safe_result = compositor.Compositor.execute(mut gpu, safe_plan) ?? fail fault("${Host.label(.Gpu)} submit")
+    sync_render_warning(b, mut warnings,
+        "Scene could not be rendered on ${Host.label(.Gpu)}; kept the take running with a blank frame")
+    (safe_plan, safe_result)
+}
+
+priv fn render(b: Bridge, mut warnings: RenderWarnings, mut gpu: compositor.Engine, caps: compositor.BackendCaps,
+    scene: compositor.Scene, outputs: [compositor.OutputSpec], mut encs: Vec<Encoder>, duration: i64, force: bool, forced: u64)
+    needs { Host, compositor.Compositor, Surfaces, codec.VideoEncoder, Codecs, reactor.Reactor } fails { Fault } {
+    if outputs.is_empty() {
+        if scene.truncated_layers > 0 {
+            sync_render_warning(b, mut warnings,
+                "Scene exceeded the ${caps.max_layers}-layer compositor limit; drew background only")
+        } else if scene.transition_cut {
+            sync_render_warning(b, mut warnings,
+                "Transition exceeded the ${caps.max_layers}-layer compositor limit; cut directly to destination scene")
+        }
+        return
+    }
     let rendering = Host.mark()
-    let plan = compositor.plan(scene, outputs, scene.epoch, .None, caps)
-        ?? fail fault("invalid render plan")
-    let result = compositor.Compositor.execute(mut gpu, plan) ?? fail fault("${Host.label(.Gpu)} submit")
+    let (plan, result) = render_submit(b, mut warnings, mut gpu, caps, scene, outputs)?
     if result.fence != 0 && force {
         let fence = Host.mark()
         compositor.Compositor.wait_fence(mut gpu, result.fence) ?? fail fault("${Host.label(.Gpu)} fence")
@@ -1306,6 +1369,11 @@ priv fn start_filters(mut mix: Dissolve, setup: isocast.proto.Setup, d: Demand, 
 
 priv fn program(mut mix: Dissolve, setup: isocast.proto.Setup, d: Demand, due: i64, index: u64,
     live: Vec<LivePicture>, clips: Vec<Clip>, pinned: Vec<Clip>) -> compositor.Scene {
+    program_bounded(mut mix, setup, d, due, index, live, clips, pinned, compositor.MAX_LAYERS.to_u64())
+}
+
+priv fn program_bounded(mut mix: Dissolve, setup: isocast.proto.Setup, d: Demand, due: i64, index: u64,
+    live: Vec<LivePicture>, clips: Vec<Clip>, pinned: Vec<Clip>, limit: u64) -> compositor.Scene {
     let slot = filter_slot(mut mix, setup.canvas.fps, due, index)
     start_filters(mut mix, setup, d, slot, live, clips)
     let view = View { width: setup.canvas.width, height: setup.canvas.height, slot: .Some(slot), starts: mix.starts.clone() }
@@ -1318,7 +1386,7 @@ priv fn program(mut mix: Dissolve, setup: isocast.proto.Setup, d: Demand, due: i
         mix.steps[0] = BlendStep { scene: d.scene }
         mix.start = d.changed
         mix.epoch = d.epoch
-        return compose(setup, d, index, view, live, clips)
+        return compose_bounded(setup, d, index, view, live, clips, limit)
     }
     if mix.start != d.changed {
         // Bound rapid switch bursts. Discard the least visible intermediate
@@ -1335,13 +1403,29 @@ priv fn program(mut mix: Dissolve, setup: isocast.proto.Setup, d: Demand, due: i
     mix.steps[mix.count-1] = BlendStep { scene: d.scene, amount: amount.to_f32(), slide: d.slide }
     let current = d.clone()
     current.scene = mix.steps[0].scene
-    let scene = if !pinned.is_empty() { compose(setup, current, index, view, live, pinned) }
-        else { compose(setup, current, index, view, live, clips) }
+    let scene = if !pinned.is_empty() { compose_bounded(setup, current, index, view, live, pinned, limit) }
+        else { compose_bounded(setup, current, index, view, live, clips, limit) }
+    if scene.truncated_layers > 0 {
+        mix.count = 1
+        mix.steps[0] = BlendStep { scene: d.scene }
+        mix.start = d.changed
+        let dest = compose_bounded(setup, d, index, view, live, clips, limit)
+        dest.transition_cut = true
+        return dest
+    }
     for i in 1..mix.count {
         let step = mix.steps[i]
         if step.amount <= 0.0 { continue }
         current.scene = step.scene
-        let next = compose(setup, current, index, view, live, clips)
+        let next = compose_bounded(setup, current, index, view, live, clips, limit)
+        if next.truncated_layers > 0 {
+            mix.count = 1
+            mix.steps[0] = BlendStep { scene: d.scene }
+            mix.start = d.changed
+            let dest = compose_bounded(setup, d, index, view, live, clips, limit)
+            dest.transition_cut = true
+            return dest
+        }
         if d.wipe {
             let boundary = step.amount*view.width.to_f32()
             let layers: Vec<compositor.Layer> = []
@@ -1354,16 +1438,30 @@ priv fn program(mut mix: Dissolve, setup: isocast.proto.Setup, d: Demand, due: i
         if step.slide {
             for item in mut scene.layers { item.dst_rect.x -= step.amount*view.width.to_f32() }
         }
+        let incoming: Vec<compositor.Layer> = []
         for item in next.layers {
             let layer = item.clone()
             if d.wipe {
                 let boundary = step.amount*view.width.to_f32()
                 if !cut_x(mut layer, -std.f32.INFINITY, boundary) { continue }
             }
-            layer.id = scene.layers.len()+1
-            layer.z = layer.id.to_i32()
             if step.slide { layer.dst_rect.x += (1.0-step.amount)*view.width.to_f32() }
             else if !d.wipe { layer.opacity *= step.amount }
+            incoming.push(layer)
+        }
+        if scene.layers.len() + incoming.len() > limit {
+            // Never draw a partial scene during a transition: cut cleanly to the destination scene.
+            mix.count = 1
+            mix.steps[0] = BlendStep { scene: d.scene }
+            mix.start = d.changed
+            let dest = compose_bounded(setup, d, index, view, live, clips, limit)
+            dest.transition_cut = true
+            return dest
+        }
+        for item in incoming {
+            let layer = item.clone()
+            layer.id = scene.layers.len()+1
+            layer.z = layer.id.to_i32()
             scene.layers.push(layer)
         }
     }
@@ -1650,12 +1748,15 @@ test "nested scenes draw one border above the children without repeating the fil
     let d = Demand { scene: 2, changed: 1, duration_ticks: 2 }
     let frame = program(mut mix, setup, d, 2, 1, [], [], [])
     assert frame.layers.len() == 264
-    let crowded = compositor.plan(frame, [], 1, .None, compositor.BackendCaps.apple_metal())?
+    let tight = compositor.BackendCaps { max_layers: 256, ..compositor.BackendCaps.apple_metal() }
+    let crowded = compositor.plan(frame, [], 1, .None, tight)?
     let pictures = 0u64
     for row in crowded.layers {
         if row.content is .TestPattern { .. } { pictures += 1 }
     }
     assert crowded.layers.len() == 240 && pictures == 132
+    let full = compositor.plan(frame, [], 1, .None, compositor.BackendCaps.apple_metal())?
+    assert full.layers.len() == 264 && full.truncated_layers == 0
 }
 
 test "an overflowing contain rectangle cannot reject the remaining scene" {
@@ -1825,4 +1926,110 @@ test "a scene item fits its canvas, clips overscan after a flip and includes its
     s.layers[1].clip = .None
     let without = compositor.plan(s, [], 1, .None, compositor.BackendCaps.apple_metal())?
     assert p.digest != without.digest
+}
+
+test "over-limit scenes fail closed, over-limit dissolves cut cleanly and BackendFault propagates" {
+    let child_items: Vec<std.json.Value> = []
+    let parent_items: Vec<std.json.Value> = []
+    for i in 0..30u64 {
+        child_items.push(isocast.proto.object([("id", isocast.proto.string("c-$i")), ("source", isocast.proto.string("red")),
+            ("rect", isocast.proto.object([("x", isocast.proto.value(0u64)), ("y", isocast.proto.value(0u64)),
+                ("width", isocast.proto.value(64u64)), ("height", isocast.proto.value(64u64))]))]))
+        parent_items.push(isocast.proto.object([("id", isocast.proto.string("p-$i")), ("scene", isocast.proto.string("child")),
+            ("rect", isocast.proto.object([("x", isocast.proto.value(0u64)), ("y", isocast.proto.value(0u64)),
+                ("width", isocast.proto.value(64u64)), ("height", isocast.proto.value(64u64))]))]))
+    }
+    let s2_items: Vec<std.json.Value> = []
+    for i in 0..59u64 {
+        s2_items.push(isocast.proto.object([("id", isocast.proto.string("r-$i")), ("source", isocast.proto.string("red")),
+            ("rect", isocast.proto.object([("x", isocast.proto.value(0u64)), ("y", isocast.proto.value(0u64)),
+                ("width", isocast.proto.value(64u64)), ("height", isocast.proto.value(64u64))]))]))
+    }
+    s2_items.push(isocast.proto.object([("id", isocast.proto.string("cover")), ("source", isocast.proto.string("green")),
+        ("rect", isocast.proto.object([("x", isocast.proto.value(0u64)), ("y", isocast.proto.value(0u64)),
+            ("width", isocast.proto.value(64u64)), ("height", isocast.proto.value(64u64))]))]))
+    let doc = isocast.proto.object([
+        ("canvas", isocast.proto.object([("width", isocast.proto.value(64u32)), ("height", isocast.proto.value(64u32)), ("fps", isocast.proto.value(30u32))])),
+        ("sources", isocast.proto.array([
+            isocast.proto.object([("id", isocast.proto.string("red")), ("kind", isocast.proto.string("color")), ("color", isocast.proto.string("#ff0000"))]),
+            isocast.proto.object([("id", isocast.proto.string("green")), ("kind", isocast.proto.string("color")), ("color", isocast.proto.string("#00ff00"))]),
+        ])),
+        ("scenes", isocast.proto.array([
+            isocast.proto.object([("id", isocast.proto.string("child")), ("items", isocast.proto.array(child_items))]),
+            isocast.proto.object([("id", isocast.proto.string("big")), ("items", isocast.proto.array(parent_items))]),
+            isocast.proto.object([("id", isocast.proto.string("s1")), ("items", isocast.proto.array(s2_items.clone()))]),
+            isocast.proto.object([("id", isocast.proto.string("s2")), ("items", isocast.proto.array(s2_items.clone()))]),
+            isocast.proto.object([("id", isocast.proto.string("s3")), ("items", isocast.proto.array(s2_items))]),
+        ])),
+    ])
+    let setup = isocast.proto.from_setup(doc)?
+    let view = View { width: 64, height: 64 }
+
+    // Single scene over limit fails closed to background only (no partial layer stack).
+    let failed_closed = compose_bounded(setup, Demand { scene: 1 }, 0, view, [], [], 120)
+    assert failed_closed.layers.is_empty() && failed_closed.truncated_layers > 0
+
+    // Dissolve exceeding limit cuts cleanly to the destination scene with its top cover intact.
+    let mix = Dissolve {}
+    let _ = program_bounded(mut mix, setup, Demand { scene: 2 }, 0, 0, [], [], [], 150)
+    let _ = program_bounded(mut mix, setup, Demand { scene: 3, changed: 1, duration_ticks: 10 }, 2, 1, [], [], [], 150)
+    let cut = program_bounded(mut mix, setup, Demand { scene: 4, changed: 3, duration_ticks: 10 }, 4, 2, [], [], [], 150)
+    assert cut.transition_cut && cut.truncated_layers == 0 && cut.layers.len() == 60
+    assert cut.layers[59].content is .Solid(top) && top.g == 1.0 && top.r == 0.0
+
+    provide { Host.Disabled, reactor.Reactor.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+        let rgb = frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() }
+        let out = compositor.OutputSpec.new(1, 64, 64, .Bgra8, rgb, frame.Token.new(1, 0, 1))
+
+        // Fail-closed scene succeeds with background only and emits one warning.
+        let opts = compositor.SimOptions { caps: compositor.BackendCaps { max_layers: 120, ..compositor.BackendCaps.apple_metal() }, ..compositor.SimOptions.default() }
+        provide { compositor.Compositor.Sim(opts) } {
+            let gpu = compositor.Compositor.open(compositor.Config.default())?
+            defer compositor.Compositor.close(move gpu)
+            let w = RenderWarnings {}
+            let (p, _) = render_submit(b, mut w, mut gpu, opts.caps, failed_closed, [out.clone()])?
+            assert p.layers.is_empty() && b.notes.try_recv() is .Ok(.Warning { .. })
+        }
+
+        // Transition cut renders the intact destination scene and emits one warning.
+        let cut_opts = compositor.SimOptions { caps: compositor.BackendCaps { max_layers: 128, ..compositor.BackendCaps.apple_metal() }, ..compositor.SimOptions.default() }
+        provide { compositor.Compositor.Sim(cut_opts) } {
+            let gpu = compositor.Compositor.open(compositor.Config.default())?
+            defer compositor.Compositor.close(move gpu)
+            let w = RenderWarnings {}
+            let (p, _) = render_submit(b, mut w, mut gpu, cut_opts.caps, cut, [out.clone()])?
+            assert p.layers.len() == 1 && b.notes.try_recv() is .Ok(.Warning { .. })
+        }
+
+        // Backend scene rejection (InvalidScene) falls back to a blank frame and warns.
+        let small = compositor.Scene.new(64, 64, 1)
+        for i in 0..32u64 {
+            small.layers.push(compositor.Layer.solid(i + 1, compositor.Rgba.new(1.0, 0.0, 0.0, 1.0), compositor.Rect.new(0.0, 0.0, 8.0, 8.0), i.to_i32()))
+        }
+        let strict_caps = compositor.BackendCaps { max_layers: 16, ..compositor.BackendCaps.apple_metal() }
+        let wide_caps = compositor.BackendCaps { max_layers: 128, ..compositor.BackendCaps.apple_metal() }
+        let strict_opts = compositor.SimOptions { caps: strict_caps, ..compositor.SimOptions.default() }
+        provide { compositor.Compositor.Sim(strict_opts) } {
+            let gpu = compositor.Compositor.open(compositor.Config.default())?
+            defer compositor.Compositor.close(move gpu)
+            let w = RenderWarnings {}
+            let (p, _) = render_submit(b, mut w, mut gpu, wide_caps, small, [out.clone()])?
+            assert p.layers.is_empty() && b.notes.try_recv() is .Ok(.Warning { .. })
+        }
+
+        // Real GPU faults (BackendFault) are not hidden behind a blank frame.
+        let fault_opts = compositor.SimOptions { fault_at: .Some(0), ..compositor.SimOptions.default() }
+        provide { compositor.Compositor.Sim(fault_opts) } {
+            let gpu = compositor.Compositor.open(compositor.Config.default())?
+            defer compositor.Compositor.close(move gpu)
+            let w = RenderWarnings {}
+            assert (try render_submit(b, mut w, mut gpu, wide_caps, cut, [out])).is_err()
+        }
+    }
 }

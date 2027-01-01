@@ -19,6 +19,70 @@ case $engine in isocastd|isocastd-blood) ;; *) die 'ISOCAST_ENGINE_TARGET must b
 case $ui in isocast-rune|isocast-ui-blood) ;; *) die 'ISOCAST_APP_TARGET must be isocast-rune or isocast-ui-blood' ;; esac
 case $cli in isocast|isocast-ctl) ;; *) die 'ISOCAST_CLI_TARGET must be isocast or isocast-ctl' ;; esac
 case $bundle in 0|1) ;; *) die 'ISOCAST_BLOOD_BUNDLE must be 0 or 1' ;; esac
+if [ "$cli" = isocast-ctl ] && [ "$bundle" != 1 ]; then die 'isocast-ctl requires ISOCAST_BLOOD_BUNDLE=1 (isocast-mcp and isocast-run)'; fi
+if [ "${ISOCAST_RELEASE_PAYLOAD:-}" = blood ]; then
+  [ "$engine:$ui:$cli:$bundle" = isocastd-blood:isocast-ui-blood:isocast-ctl:1 ] ||
+    die 'incomplete Blood release selectors'
+  ISOCAST_BLOOD_DIR=${ISOCAST_BLOOD_DIR:-target/release}
+  export ISOCAST_BLOOD_DIR
+fi
+
+if [ "${1:-}" = --build-blood ]; then
+  [ "${ISOCAST_RELEASE_PAYLOAD:-}" = blood ] || die 'select the Blood release payload before building'
+  commit=${ISOCAST_BUILD_COMMIT:-$(git rev-parse HEAD)}
+  case $commit in *[!0-9a-f]*) die 'invalid ISOCAST_BUILD_COMMIT' ;; esac
+  [ "${#commit}" = 40 ] || die 'expected the full release commit'
+  if [ -d .git ]; then [ "$(git rev-parse HEAD)" = "$commit" ] || die 'checkout differs from ISOCAST_BUILD_COMMIT'; fi
+  export ISOCAST_BUILD_COMMIT="$commit" BLOOD_MIN_FREE_GB="${BLOOD_MIN_FREE_GB:-3}" BLOOD_TIMEOUT_SEC=2400
+  # Use matching LLVM and LLD for whole-program LTO (including on bookworm).
+  if [ -x /usr/lib/llvm-19/bin/clang ]; then
+    export BLOOD_CC=/usr/lib/llvm-19/bin/clang BLOOD_LLVM_BIN=/usr/lib/llvm-19/bin
+    export PATH="$BLOOD_LLVM_BIN:$PATH"
+  fi
+  export BLOOD_REQUIRE_VK=1 BLOOD_TOOLCHAIN=local
+  BLOOD_BIN=$(scripts/blood-toolchain.sh --print-bin)
+  export BLOOD_BIN
+  blood/build-all.sh --only isocastd --only ctl --only isocast-ui --only isocast-media \
+    --only isocast-browser-linux --only isocast-vst2 --only isocast-vst3 --only log-relay \
+    --only mcp --only isocast-run --check --out "$ISOCAST_BLOOD_DIR"
+  grep -aFq "$commit" "$ISOCAST_BLOOD_DIR/isocast-ctl" || die 'CLI is missing the release commit'
+  # Preserve the SDK's MIT notice alongside the app and its fonts.
+  notice="$ISOCAST_BLOOD_DIR/LICENSE-wgpu-native"
+  curl --proto '=https' -fsSL --retry 3 --max-time 120 -o "$notice" \
+    https://raw.githubusercontent.com/gfx-rs/wgpu-native/v29.0.1.1/LICENSE.MIT
+  echo "c7fea58d1cfe49634cd92e54fc10a9d871f4b275321a4cd8c09e449122caaeb4  $notice" | sha256sum -c -
+  LD_BIND_NOW=1 "$ISOCAST_BLOOD_DIR/isocast-browser" --sandbox-status
+  LD_BIND_NOW=1 "$ISOCAST_BLOOD_DIR/isocast-ui-blood" --version | grep -F '(blood)'
+  "$ISOCAST_BLOOD_DIR/isocastd-blood" --build-identity | python3 -c '
+import json, os, sys
+identity = json.load(sys.stdin)
+if identity["commit"] != os.environ["ISOCAST_BUILD_COMMIT"] or (os.getenv("ISOCAST_RELEASE_BUILD") and identity["provenance"] != "release"):
+    sys.exit(f"Incorrect build identity: {identity}")
+print("Verified build identity:", identity)'
+  exit 0
+fi
+
+# Run after installation in a clean distro, before adding any build tools.
+if [ "${1:-}" = --verify-blood ]; then
+  [ "${ISOCAST_RELEASE_PAYLOAD:-}" = blood ] || die 'expected the Blood release payload'
+  dir=${2:?missing installed binary directory}
+  for name in isocast isocastd isocast-ui isocast-media isocast-browser isocast-vst2 isocast-vst3 isocast-log-relay isocast-mcp isocast-run; do
+    test -x "$dir/$name" || die "missing installed executable: $name"
+    libs=$(ldd -r "$dir/$name" 2>&1) || die "$name: $libs"
+    if echo "$libs" | grep -Eq 'not found|undefined symbol|libwgpu_native'; then die "$name: $libs"; fi
+  done
+  LD_BIND_NOW=1 "$dir/isocast-ui" --version | grep -F '(blood)'
+  python3 - <<'PY'
+from ctypes import CDLL
+for name in ("libpipewire-0.3.so.0", "libdbus-1.so.3", "libsecret-1.so.0",
+             "libglib-2.0.so.0", "libgobject-2.0.so.0", "libgdk_pixbuf-2.0.so.0",
+             "libpango-1.0.so.0", "libpangocairo-1.0.so.0", "libpangoft2-1.0.so.0",
+             "libcairo.so.2", "libfontconfig.so.1", "libwayland-client.so.0",
+             "libvulkan.so.1", "libva.so.2", "libva-drm.so.2", "libopus.so.0"):
+    CDLL(name)
+PY
+  exit 0
+fi
 
 stage_exe() {
   src=${ISOCAST_BLOOD_DIR:?set ISOCAST_BLOOD_DIR to the Blood build output}/$1
@@ -39,6 +103,12 @@ stage_blood() {
     stage_exe "$ui" "$1" isocast-ui
     fonts=$ISOCAST_BLOOD_DIR/fonts
     if [ ! -d "$fonts" ]; then fonts=assets/fonts; fi
+    if [ "${ISOCAST_RELEASE_PAYLOAD:-}" = blood ]; then
+      set -- "$1" "$2" "$fonts"/*.ttf
+      [ -s "$3" ] || die "missing Blood app fonts in $fonts"
+      mkdir -p "$2"
+      install -m 644 "$ISOCAST_BLOOD_DIR/LICENSE-wgpu-native" "$2/"
+    fi
     if [ -d "$fonts" ]; then
       for font in "$fonts"/*.ttf "$fonts"/LICENSE-*; do
         if [ -f "$font" ]; then mkdir -p "$2"; install -m 644 "$font" "$2/"; fi
@@ -51,8 +121,55 @@ stage_blood() {
     stage_exe isocast-run "$1" isocast-run
   fi
 }
+# CLI and desktop prefer this adjacent launcher. The native engine loads a
+# SONAME or BLOOD_OPENH264_PATH; the per-user installer downloads a differently
+# named file. Reuse its exact pins, without putting a home directory on the
+# library search path. The real isocastd remains an ordinary sibling ELF.
+codec_launcher() {
+  {
+    echo '#!/bin/sh'
+    echo 'set -eu'
+    sed -n '/^openh264_version=/,/^esac$/p' packaging/linux/install.sh
+    cat <<'LAUNCH'
+if [ -z "${BLOOD_OPENH264_PATH:-}" ] && [ -n "${HOME:-}" ] && [ -n "$openh264_file" ]; then
+  codec="$HOME/.local/lib/isocast/$openh264_file"
+  if [ -f "$codec" ] && [ "$(sha256sum < "$codec" | cut -d' ' -f1)" = "$openh264_sha256" ]; then
+    export BLOOD_OPENH264_PATH="$codec"
+  fi
+fi
+exec "$(dirname "$(readlink -f "$0")")/isocastd" "$@"
+LAUNCH
+  } > "$1/isocastd-blood"
+  grep -q 'openh264_sha256=' "$1/isocastd-blood" || die 'missing OpenH264 pins'
+  chmod 755 "$1/isocastd-blood"
+}
+# Fedora and portable installs cannot rely on a distro vo-aacenc package.
+# Extract only Debian's Apache-2.0 shared object and attribution (never run
+# maintainer scripts). Make it a loader dependency so missing AAC is fatal.
+bundle_aac() (
+  case $(uname -m) in
+    x86_64) cpu=amd64; digest=58677862f52f5246ed2f77c0329552b5a2ee714989044a1e1790cb373d0fa90b ;;
+    aarch64) cpu=arm64; digest=b86d13dae80e35813d01492f4056aa924b08b41698468ab1d17425860f3d0151 ;;
+    *) die 'unsupported AAC architecture' ;;
+  esac
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  curl --proto '=https' -fsSL --retry 3 --max-time 120 -o "$tmp/vo.deb" \
+    "https://deb.debian.org/debian/pool/main/v/vo-aacenc/libvo-aacenc0_0.1.3-2_$cpu.deb"
+  echo "$digest  $tmp/vo.deb" | sha256sum -c -
+  ar p "$tmp/vo.deb" data.tar.xz | tar -xJf - -C "$tmp" \
+    "./usr/lib/$(uname -m)-linux-gnu/libvo-aacenc.so.0.0.4" ./usr/share/doc/libvo-aacenc0/copyright
+  mkdir -p "$2"
+  install -m 755 "$tmp"/usr/lib/*/libvo-aacenc.so.0.0.4 "$2/libvo-aacenc.so.0"
+  install -m 644 "$tmp/usr/share/doc/libvo-aacenc0/copyright" "$2/NOTICE-vo-aacenc"
+  patchelf --set-rpath "$3" --add-needed libvo-aacenc.so.0 "$1"
+)
 if [ "${1:-}" = --stage-blood ]; then
   stage_blood "${2:?missing binary destination}" "${3:?missing font destination}"
+  if [ "$engine" = isocastd-blood ] && [ "${4:-}" = deb ]; then codec_launcher "$2"; fi
+  if [ "$engine" = isocastd-blood ] && [ "${4:-}" = rpm ]; then
+    bundle_aac "$2/isocastd" "$2/../lib64/isocast" /usr/lib64/isocast
+  fi
   exit 0
 fi
 bin=${1:-target/release}
@@ -107,22 +224,15 @@ for exe in $exes; do
     exit 1
   fi
 done
+if [ "$engine" = isocastd-blood ]; then
+  codec_launcher "$out"
+  # shellcheck disable=SC2016 # The ELF loader expands ORIGIN at runtime.
+  bundle_aac "$out/isocastd" "$out/lib" '$ORIGIN/lib'
+fi
 cp -R packaging/linux/icons "$out/"
 cp packaging/linux/dev.isocast.Isocast.desktop \
   packaging/linux/install.sh packaging/linux/README.txt packaging/linux/CISCO_H264_LICENSE.txt "$out/"
 cp LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES "$out/"
-# The portable installer uses an explicit file list. Extend only the copy
-# shipped with this payload, including the engine-only helper set.
-if [ "$bundle" = 1 ] || [ -d "$out/fonts" ]; then
-  extra=
-  if [ "$bundle" = 1 ]; then extra="isocast-log-relay isocast-mcp isocast-run "; fi
-  sed -e "s/^exes='/exes='$extra/" -e '/^  for name in \$exes install.sh; do/i\
-  if [ "$engine_only" = 0 ] && [ -d "$here/fonts" ]; then\
-    mkdir -p "$lib/fonts"\
-    install -m 644 "$here"/fonts/* "$lib/fonts/"\
-  fi
-' packaging/linux/install.sh > "$out/install.sh"
-fi
 chmod 755 "$out/install.sh"
 if find "$out" -iname '*openh264*' | grep -q .; then
   echo "package-linux: the package must not contain OpenH264" >&2

@@ -17,7 +17,7 @@
 
 /* Flat C ABI. No pointers into a Blood call survive submission. */
 enum { INVALID = -1, DISABLED = -2, SHADER = -3, STALE = -4, FAULT = -5, FORMAT = -6 };
-enum { ENGINES = 16, DEPTH = 16, LAYERS = 256, OUTPUTS = 32, CACHE_LIMIT = 64 << 20 };
+enum { ENGINES = 16, DEPTH = 16, PAGE_DRAWS = 256, LAYERS = 2048, OUTPUTS = 32, CACHE_LIMIT = 64 << 20 };
 enum { STILLS = 16, STILL_LIMIT = 512 << 20 };
 enum { BGRA = 0, HALF = 2, NV12 = 3, P010 = 4 };
 /* Blood schedules all dependencies and lifetimes. A pass owns exactly
@@ -199,7 +199,8 @@ typedef struct {
     VkQueryPool queries;
     DrawPage *pages, *page;
     Canvas main;
-    Surface surfaces[LAYERS + OUTPUTS];
+    Surface *surfaces;
+    unsigned surfaces_cap;
     unsigned count;
 } Frame;
 
@@ -849,6 +850,10 @@ static int acquire(Engine *e, Frame *f, uint64_t token, uint32_t w, uint32_t h, 
         *out = &f->surfaces[i];
         return 0;
     }
+    if (f->count >= f->surfaces_cap) {
+        blood_dmabuf_release(v);
+        return FAULT;
+    }
     Surface *s = &f->surfaces[f->count++];
     s->output = output;
     s->lease = v;
@@ -1025,14 +1030,14 @@ static void free_pages(Engine *e, DrawPage **head) {
 static int open_page(Engine *e, Frame *f, DrawPage **link) {
     if (!*link) {
         VkDescriptorPoolSize sizes[] = {
-            { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, LAYERS * 3 + OUTPUTS * 2 },
-            { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, LAYERS * 2 + OUTPUTS }
+            { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, PAGE_DRAWS * 3 + OUTPUTS * 2 },
+            { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, PAGE_DRAWS * 2 + OUTPUTS }
         };
         VkDescriptorPoolCreateInfo info = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-            .maxSets = LAYERS + OUTPUTS, .poolSizeCount = 2, .pPoolSizes = sizes };
+            .maxSets = PAGE_DRAWS + OUTPUTS, .poolSizeCount = 2, .pPoolSizes = sizes };
         *link = calloc(1, sizeof(DrawPage));
         if (!*link) return FAULT;
-        if (buffer_make(e, &(*link)->effects, LAYERS * sizeof(LayerEffects), 0, -1, true) ||
+        if (buffer_make(e, &(*link)->effects, PAGE_DRAWS * sizeof(LayerEffects), 0, -1, true) ||
             vkCreateDescriptorPool(e->device, &info, NULL, &(*link)->pool)) {
             free_pages(e, link);
             return FAULT;
@@ -1135,7 +1140,7 @@ static void end_canvas(Frame *f, Canvas *target, VkPipelineStageFlags reader) {
 
 static int draw(Engine *e, Frame *f, Draw *d, const LayerEffects *fx, unsigned blend,
                 Surface *src, Canvas *input, Canvas *base) {
-    if (f->page->used == LAYERS && open_page(e, f, &f->page->next)) return FAULT;
+    if (f->page->used == PAGE_DRAWS && open_page(e, f, &f->page->next)) return FAULT;
     d->fx_index = f->page->used++;
     d->flags = fx->flags;
     if (d->flags & (63u | 128u | 512u | 1024u | 2048u | 4096u))
@@ -1213,48 +1218,73 @@ static int compose(Engine *e, Frame *f, const Header *h, const Layer *layers, si
     return 0;
 }
 
+static int ensure_surfaces(Frame *f, size_t need) {
+    if (need <= f->surfaces_cap) return 0;
+    if (need > LAYERS + OUTPUTS) return INVALID;
+    Surface *next = realloc(f->surfaces, need * sizeof(Surface));
+    if (!next) return FAULT;
+    memset(next + f->surfaces_cap, 0, (need - f->surfaces_cap) * sizeof(Surface));
+    f->surfaces = next;
+    f->surfaces_cap = (unsigned)need;
+    return 0;
+}
+
 static int record(Engine *e, Frame *f, const Header *h, const Layer *layers, size_t nl,
                   const CanvasPass *stages, size_t stage_count, const Output *outputs, size_t no) {
     if (vkResetCommandBuffer(f->cmd, 0) || open_page(e, f, &f->pages) ||
         resize_canvas(e, &f->main, h->width, h->height)) return FAULT;
-    Surface *src[LAYERS] = {0}, *dst[OUTPUTS];
+    size_t surface_need = no;
     for (size_t i = 0; i < nl; ++i) {
         const Layer *l = &layers[i];
         if (l->blend >= 7 || l->kind > 6) return INVALID;
+        if (l->kind && l->kind != 4 && l->kind != 5) ++surface_need;
+    }
+    int rc = ensure_surfaces(f, surface_need);
+    if (rc) return rc;
+    Surface *local_src[PAGE_DRAWS];
+    Surface **src = nl <= PAGE_DRAWS ? local_src : calloc(nl, sizeof(Surface *));
+    if (!src) return FAULT;
+    if (src == local_src && nl) memset(local_src, 0, nl * sizeof(Surface *));
+    Surface *dst[OUTPUTS];
+    for (size_t i = 0; i < nl; ++i) {
+        const Layer *l = &layers[i];
         if (!l->kind || l->kind == 4 || l->kind == 5) continue;
         uint32_t fmt = l->kind == 1 ? BGRA : l->kind == 2 ? NV12 : l->kind == 3 ? P010 : HALF;
-        int rc = acquire(e, f, l->token, l->width, l->height, fmt, false, &src[i]);
-        if (rc) return rc;
+        rc = acquire(e, f, l->token, l->width, l->height, fmt, false, &src[i]);
+        if (rc) goto done;
     }
     for (size_t i = 0; i < no; ++i) {
         const Output *o = &outputs[i];
-        int rc = acquire(e, f, o->token, o->width, o->height, o->format, true, &dst[i]);
-        if (rc) return rc;
+        rc = acquire(e, f, o->token, o->width, o->height, o->format, true, &dst[i]);
+        if (rc) goto done;
     }
     VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
-    if (vkBeginCommandBuffer(f->cmd, &begin)) return FAULT;
+    if (vkBeginCommandBuffer(f->cmd, &begin)) { rc = FAULT; goto done; }
     if (f->queries) {
         vkCmdResetQueryPool(f->cmd, f->queries, 0, 2);
         vkCmdWriteTimestamp(f->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, f->queries, 0);
     }
     ownership(e, f, false);
-    int rc = compose(e, f, h, layers, nl, src, stages, stage_count);
+    rc = compose(e, f, h, layers, nl, src, stages, stage_count);
     free_pages(e, &f->page->next);
-    if (rc) return rc;
+    if (rc) goto done;
     vkCmdBindPipeline(f->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, e->pack);
     for (size_t i = 0; i < no; ++i) {
         const Output *o = &outputs[i];
         Pack p = { o->width, o->height, o->format, o->matrix, o->range, o->site, o->transfer,
                    o->filter, o->key, surface_layout(dst[i]) };
-        if (bind_set(e, f, dst[i], 1, &f->main, &e->blank)) return FAULT;
+        if (bind_set(e, f, dst[i], 1, &f->main, &e->blank)) { rc = FAULT; goto done; }
         vkCmdPushConstants(f->cmd, e->layouts[1], VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(p), &p);
         unsigned block = o->format >= NV12 ? 2 : 1;
         vkCmdDispatch(f->cmd, (o->width / block + 15) / 16, (o->height / block + 7) / 8, 1);
     }
     ownership(e, f, true);
     if (f->queries) vkCmdWriteTimestamp(f->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, f->queries, 1);
-    return vkEndCommandBuffer(f->cmd) ? FAULT : 0;
+    if (vkEndCommandBuffer(f->cmd)) rc = FAULT;
+done:
+    if (src != local_src) free(src);
+    return rc;
 }
 
 /* Retire in queue order, including host writeback. Fence 0 represents a
@@ -1370,6 +1400,9 @@ static void destroy(Engine *e) {
             vkDestroyQueryPool(e->device, f->queries, NULL);
             vkDestroyFence(e->device, f->fence, NULL);
             release_surfaces(e, f, false);
+            free(f->surfaces);
+            f->surfaces = NULL;
+            f->surfaces_cap = 0;
             drop_canvas(e, &f->main);
         }
         drop_canvas(e, &e->blank);

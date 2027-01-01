@@ -4,8 +4,10 @@ namespace isocast.proto
 // filesystem, and nested installers must not acquire authority from JSON.
 pub struct InstallLimits {
     pub files: Vec<str> = [], pub pages: Vec<std.json.Value> = [],
-    pub hidden: Vec<str> = [], pub no_exclusions: bool = false,
+    pub hidden: Vec<str> = [], pub hidden_apps: Vec<HiddenApp> = [], pub no_exclusions: bool = false,
     pub profile_outputs: Vec<Canvas> = [], pub collection_only: bool = false,
+    pub data_read: Vec<str> = [], pub stored_collection: bool = false,
+    pub hotkeys: Vec<str> = [], pub saved_profile_hotkeys: bool = false,
 }
 
 /// Only the transport constructs authority. An envelope may narrow a local
@@ -17,8 +19,12 @@ pub enum Caller {
 }
 
 pub fn attributed(caller: Caller, by: str) -> Caller {
-    if caller is .LocalPerson { by: actor, .. } && (by == "mcp" || by.starts_with("mcp:") || actor == "mcp" || actor.starts_with("mcp:")) {
-        return .LocalMcp { client: by.clone() }
+    if caller is .LocalPerson { by: actor, limits } {
+        if by == "mcp" || by.starts_with("mcp:") || actor == "mcp" || actor.starts_with("mcp:") {
+            let client = if by.is_empty() { actor.clone() } else { by.clone() }
+            return .LocalMcp { client, limits: limits.clone() }
+        }
+        if !by.is_empty() { return .LocalPerson { by: by.clone(), limits: limits.clone() } }
     }
     caller.clone()
 }
@@ -225,16 +231,8 @@ priv fn check_inputs(caller: Caller, before: Setup, after: Setup) fails { RpcErr
             !(before.sources.any { src => src.kind == "display" && src.id == id && src.hidden_apps == get(row, "hidden_apps") }) {
             fail invalid("sources.$id.hidden_apps: available on a Mac only")
         }
-        for name in limits.hidden {
-            if kind == "display" && !(hidden.any { app =>
-                std.text.eq_ignore_ascii_case(text(app, "id", ""), name) && !flag(app, "remove", false)
-            }) { fail denied("sources.$id.hidden_apps: $name stays hidden; use unhide_app") }
-            if (kind == "window" || kind == "application") && (std.text.eq_ignore_ascii_case(text(row, "app", ""), name) ||
-                std.text.eq_ignore_ascii_case(text(row, "device", ""), name)) {
-                fail denied("sources.$id.app: Show the app first with unhide_app")
-            }
-        }
     }
+    check_hidden_sources(caller, before, after)?
 }
 
 /// Compare effective targets after merging. Clearing a field or replacing an
@@ -242,6 +240,7 @@ priv fn check_inputs(caller: Caller, before: Setup, after: Setup) fails { RpcErr
 pub fn authorize_change(caller: Caller, before: Setup, after: Setup) fails { RpcError } {
     check_inputs(caller, before, after)?
     if caller is .LocalPerson { .. } { return }
+    authorize_data_bindings(caller, before.raw, after.raw)?
     // A restricted caller can adjust a configured parameter via the helper,
     // but cannot arrange for native code or opaque bytes to be loaded later.
     let old_sources = items(get(before.raw, "sources"))
@@ -272,7 +271,227 @@ pub fn authorize_change(caller: Caller, before: Setup, after: Setup) fails { Rpc
     if before.recording.folder != after.recording.folder {
         fail denied("recording.folder: use the configured recording folder")
     }
+    authorize_hotkeys(caller, get(before.raw, "hotkeys"), get(after.raw, "hotkeys"))?
     authorize_streams(caller, before, after, false)?
+}
+
+priv fn strict_chord(raw: str) -> Option<str> {
+    match try isocast.library.normalize_chord(raw) {
+        .Ok(c) => .Some(c),
+        .Err(_) => .None,
+    }
+}
+
+pub fn canonical_hotkey_action(row: std.json.Value) -> str {
+    match text(row, "action", "") {
+        "stream.start" => "streaming.start",
+        "stream.stop" => "streaming.stop",
+        "stream.toggle" => "streaming.toggle",
+        "scene.take" => "transition.take",
+        "audio.ptt" => "audio.push_to_talk",
+        "zoom.toggle" => "source.zoom_to_mouse",
+        other => other,
+    }
+}
+
+priv fn canonical_hotkey_json(v: std.json.Value) -> std.json.Value {
+    if v is .Object { keys, .. } {
+        let names: Vec<str> = [keys.get(i).clone() for i in 0..keys.len()]
+        names.sort()
+        let out = std.json.object()
+        for k in names {
+            if v.get_view(k) is .Some(val) { out.push(k, canonical_hotkey_json(val)) }
+        }
+        return out.finish()
+    }
+    if v is .List { items: xs } {
+        let out: Vec<std.json.Value> = [canonical_hotkey_json(xs.get(i)) for i in 0..xs.len()]
+        return array(out)
+    }
+    v.clone()
+}
+
+pub fn json_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    if a is .Object { keys: ak, values: av } && b is .Object { keys: bk, .. } {
+        if ak.len() != bk.len() { return false }
+        for i in 0..ak.len() {
+            let .Some(bv) = b.get_view(ak.get(i)) else { return false }
+            if !json_equal(av.get(i), bv) { return false }
+        }
+        return true
+    }
+    if a is .List { items: ax } && b is .List { items: bx } {
+        if ax.len() != bx.len() { return false }
+        for i in 0..ax.len() {
+            if !json_equal(ax.get(i), bx.get(i)) { return false }
+        }
+        return true
+    }
+    a == b
+}
+
+priv fn has_extra_hotkey_keys(row: std.json.Value) -> bool {
+    if row is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            if k != "keys" && k != "action" && k != "args" { return true }
+        }
+    }
+    false
+}
+
+/// Compare two hotkey binding rows semantically: strict normalized chord,
+/// canonical action, and order-independent args by name (treating omitted
+/// `args` as `{}`, while keeping explicit `"args": null` distinct).
+pub fn same_hotkey_row(old_row: std.json.Value, new_row: std.json.Value) -> bool {
+    if !old_row.is_object() || !new_row.is_object() { return old_row == new_row }
+    if has_extra_hotkey_keys(old_row) || has_extra_hotkey_keys(new_row) {
+        return json_equal(old_row, new_row)
+    }
+    let old_k = get(old_row, "keys")
+    let new_k = get(new_row, "keys")
+    if old_k.as_str() is .Some(ok) && new_k.as_str() is .Some(nk) {
+        match (strict_chord(ok), strict_chord(nk)) {
+            (.Some(c1), .Some(c2)) => if c1 != c2 { return false },
+            _ => if ok != nk { return false },
+        }
+    } else if old_k != new_k {
+        return false
+    }
+    let old_a = get(old_row, "action")
+    let new_a = get(new_row, "action")
+    if old_a.is_str() && new_a.is_str() {
+        if canonical_hotkey_action(old_row) != canonical_hotkey_action(new_row) { return false }
+    } else if old_a != new_a {
+        return false
+    }
+    let old_args = if old_row.get_view("args").is_some() { get(old_row, "args") } else { object([]) }
+    let new_args = if new_row.get_view("args").is_some() { get(new_row, "args") } else { object([]) }
+    json_equal(old_args, new_args)
+}
+
+pub fn canonical_hotkey_value(row: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = row else { return canonical_hotkey_json(row) }
+    let out = std.json.object()
+    let has_args = false
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        let v = values.get(i)
+        if k == "keys" && v.as_str() is .Some(s) {
+            out.push(k, string(strict_chord(s) ?? s.clone()))
+        } else if k == "action" && v.is_str() {
+            out.push(k, string(canonical_hotkey_action(row)))
+        } else {
+            if k == "args" { has_args = true }
+            out.push(k, v)
+        }
+    }
+    if !has_args { out.push("args", object([])) }
+    canonical_hotkey_json(out.finish())
+}
+
+pub fn hotkey_limit_token(id: str, row: std.json.Value) -> str {
+    "$id=${canonical_hotkey_value(row).encode()}"
+}
+
+priv fn active_chords_for(active: std.json.Value, action: str) -> Vec<str> {
+    let chords: Vec<str> = []
+    if active is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let row = values.get(i)
+            if text(row, "action", "") == action {
+                let chord = text(row, "keys", "")
+                if !chord.is_empty() && !chords.contains(chord) { chords.push(chord) }
+            }
+        }
+    }
+    chords
+}
+
+/// Require every chord that actively runs `cover.on` in `before_hk` to still
+/// actively run `cover.on` in `after_hk` according to `parse_configured_hotkeys`.
+pub fn check_cover_on_preserved(before_hk: std.json.Value, after_hk: std.json.Value) fails { RpcError } {
+    let before_active = isocast.library.parse_configured_hotkeys(before_hk).bindings
+    let after_active = isocast.library.parse_configured_hotkeys(after_hk).bindings
+    let before_on = active_chords_for(before_active, "cover.on")
+    let after_on = active_chords_for(after_active, "cover.on")
+    for chord in before_on {
+        if !after_on.contains(chord) {
+            fail denied("hotkeys: only a local person can disable or change a cover.on binding ($chord)")
+        }
+    }
+}
+
+/// Compare what will actually run via `parse_configured_hotkeys`:
+/// - Every chord that ran `cover.on` before still runs `cover.on` after.
+/// - Every chord that runs `cover.off` or `cover.toggle` after ran the same
+///   action before.
+pub fn check_cover_hotkeys(before_hk: std.json.Value, after_hk: std.json.Value) fails { RpcError } {
+    let before_active = isocast.library.parse_configured_hotkeys(before_hk).bindings
+    let after_active = isocast.library.parse_configured_hotkeys(after_hk).bindings
+    let before_on = active_chords_for(before_active, "cover.on")
+    let after_on = active_chords_for(after_active, "cover.on")
+    for chord in before_on {
+        if !after_on.contains(chord) {
+            fail denied("hotkeys: only a local person can disable or change a cover.on binding ($chord)")
+        }
+    }
+    for act in ["cover.off", "cover.toggle"] {
+        let before_chords = active_chords_for(before_active, act)
+        let after_chords = active_chords_for(after_active, act)
+        for chord in after_chords {
+            if !before_chords.contains(chord) {
+                fail denied("hotkeys: only a local person can bind $act ($chord)")
+            }
+        }
+    }
+}
+
+/// Central hotkey authorization on every setup commit. Compares active parsed
+/// bindings for Cover safety (skipped for saved-profile switches/copies by
+/// non-plugin callers), and checks plugin grants and program.screenshot roots
+/// on every changed or newly activated binding.
+pub fn authorize_hotkeys(caller: Caller, before_hk: std.json.Value, after_hk: std.json.Value) fails { RpcError } {
+    if caller is .LocalPerson { .. } { return }
+    let limits = install_limits(caller)
+    if limits.saved_profile_hotkeys && !(caller is .Plugin { .. }) { return }
+    check_cover_hotkeys(before_hk, after_hk)?
+    let before_active = isocast.library.parse_configured_hotkeys(before_hk).bindings
+    let after_active = isocast.library.parse_configured_hotkeys(after_hk).bindings
+    if after_hk is .Object { keys: new_keys, values: new_vals } {
+        for i in 0..new_keys.len() {
+            let id = new_keys.get(i)
+            let row = new_vals.get(i)
+            let unchanged = before_hk.is_object() && before_hk.get_view(id).is_some() &&
+                same_hotkey_row(get(before_hk, id), row)
+            if unchanged { continue }
+            let action = canonical_hotkey_action(row)
+            if (caller is .Plugin { .. }) || action == "program.screenshot" {
+                let tok = hotkey_limit_token(id, row)
+                if !limits.hotkeys.contains(tok) {
+                    fail denied("hotkeys.$id: binding requires host permission checks before installing")
+                }
+            }
+        }
+    }
+    if after_active is .Object { keys: act_keys, values: act_vals } {
+        for i in 0..act_keys.len() {
+            let id = act_keys.get(i)
+            let row = act_vals.get(i)
+            let was_active = before_active.is_object() && before_active.get_view(id).is_some() &&
+                same_hotkey_row(get(before_active, id), row)
+            if was_active { continue }
+            let action = text(row, "action", "")
+            if (caller is .Plugin { .. }) || action == "program.screenshot" {
+                let raw_row = if after_hk.is_object() && after_hk.get_view(id).is_some() { get(after_hk, id) } else { row }
+                let tok = hotkey_limit_token(id, raw_row)
+                let act_tok = hotkey_limit_token(id, row)
+                if !limits.hotkeys.contains(tok) && !limits.hotkeys.contains(act_tok) {
+                    fail denied("hotkeys.$id: binding requires host permission checks before installing")
+                }
+            }
+        }
+    }
 }
 
 // Check each saved part as well as the merged setup. An omitted field in a
@@ -367,6 +586,23 @@ test "existing files and browser rows survive a restricted mixer edit" {
     let caller = Caller.Plugin { id: "midi", scopes: ["apply"] }
     let mute = parse_json(r#"{"sources":[{"id":"clip","audio":{"muted":true}},{"id":"page","audio":{"muted":true,"gain_db":-6}}]}"#)?
     authorize_change(caller, before, from_setup(setup_patch(before.raw, mute))?)?
+    let with_hk = parse_setup(r#"{"hotkeys":{"panic":{"keys":"f17","action":"cover.on"},"uncov":{"keys":"f18","action":"cover.off"},"shot":{"keys":"f19","action":"program.screenshot","args":{"path":"/private/a.png"}}}}"#)?
+    let keep_hk = from_setup(setup_patch(with_hk.raw, parse_json(r#"{"name":"Renamed"}"#)?))?
+    let rm_panic = from_setup(merge_patch(with_hk.raw, parse_json(r#"{"hotkeys":{"panic":null}}"#)?))?
+    let swap_panic = from_setup(merge_patch(with_hk.raw, parse_json(r#"{"hotkeys":{"panic":{"keys":"f17","action":"cover.off"}}}"#)?))?
+    let add_off = from_setup(merge_patch(with_hk.raw, parse_json(r#"{"hotkeys":{"new-off":{"keys":"f14","action":"cover.off"}}}"#)?))?
+    let add_tog = from_setup(merge_patch(with_hk.raw, parse_json(r#"{"hotkeys":{"new-tog":{"keys":"f15","action":"cover.toggle"}}}"#)?))?
+    let add_shot = from_setup(merge_patch(with_hk.raw, parse_json(r#"{"hotkeys":{"s2":{"keys":"f16","action":"program.screenshot","args":{"path":"/outside/b.png"}}}}"#)?))?
+    let person = Caller.LocalPerson { by: "cli" }
+    for bad in [rm_panic.clone(), swap_panic.clone(), add_off.clone(), add_tog.clone(), add_shot.clone()] {
+        authorize_change(person, with_hk, bad)?
+    }
+    for actor in [Caller.LocalMcp { client: "mcp" }, Caller.RemotePeer { id: "1", name: "adm", can_apply: true }, Caller.ObsWebsocket { id: "2" }, Caller.Plugin { id: "p", scopes: ["apply", "cover"] }] {
+        authorize_change(actor, with_hk, keep_hk)?
+        for bad in [rm_panic.clone(), swap_panic.clone(), add_off.clone(), add_tog.clone(), add_shot.clone()] {
+            assert (try authorize_change(actor, with_hk, bad)) is .Err(e) && e.code == NOT_PERMITTED
+        }
+    }
     for patch in [r#"{"sources":[{"id":"clip","files":["/other.mov"]}]}"#,
                   r#"{"sources":[{"id":"page","url":"file:///other"}]}"#,
                   r#"{"sources":[{"id":"page","css":"body{}"}]}"#,
@@ -376,4 +612,46 @@ test "existing files and browser rows survive a restricted mixer edit" {
         let after = from_setup(setup_patch(before.raw, parse_json(patch)?))?
         assert (try authorize_change(caller, before, after)).is_err()
     }
+}
+
+test "hotkey authorization checks active parsed Cover bindings, order-independent args, and saved profile switches" {
+    let base_hk = parse_setup(r#"{"hotkeys":{"panic":{"keys":"f17","action":"cover.on"},"panic2":{"keys":"ctrl+alt+c","action":"cover.on"},"tog":{"keys":"f18","action":"cover.toggle"},"mk":{"keys":"f14","action":"recording.marker","args":{"label":"a","back_seconds":5}}}}"#)?
+    // Order-independent args and omitted args == {} match; explicit null or malformed chord does not.
+    assert same_hotkey_row(parse_json(r#"{"keys":"f17","action":"cover.on"}"#)?, parse_json(r#"{"action":"cover.on","args":{},"keys":"F17"}"#)?)
+    assert same_hotkey_row(parse_json(r#"{"keys":"f14","action":"recording.marker","args":{"label":"a","back_seconds":5}}"#)?, parse_json(r#"{"keys":"f14","action":"recording.marker","args":{"back_seconds":5,"label":"a"}}"#)?)
+    assert !same_hotkey_row(parse_json(r#"{"keys":"f17","action":"cover.on"}"#)?, parse_json(r#"{"keys":"f17","action":"cover.on","args":null}"#)?)
+    assert !same_hotkey_row(parse_json(r#"{"keys":"f17","action":"cover.on"}"#)?, parse_json(r#"{"keys":" f17","action":"cover.on"}"#)?)
+    assert !same_hotkey_row(parse_json(r#"{"keys":"ctrl+alt+c","action":"cover.on"}"#)?, parse_json(r#"{"keys":"ctrl+ctrl+alt+c","action":"cover.on"}"#)?)
+
+    // All four R2-1 bypass patterns are refused by authorize_change for every restricted caller.
+    let dup_chord = from_setup(merge_patch(base_hk.raw, parse_json(r#"{"hotkeys":{"x":{"keys":"f17","action":"recording.marker","args":{"label":"x"}}}}"#)?))?
+    let space_chord = from_setup(merge_patch(base_hk.raw, parse_json(r#"{"hotkeys":{"panic":{"keys":" f17","action":"cover.on"}}}"#)?))?
+    let dup_mod = from_setup(merge_patch(base_hk.raw, parse_json(r#"{"hotkeys":{"panic2":{"keys":"ctrl+ctrl+alt+c","action":"cover.on"}}}"#)?))?
+    let null_args = parse_setup(r#"{"hotkeys":{"panic":{"keys":"f17","action":"cover.on","args":null},"panic2":{"keys":"ctrl+alt+c","action":"cover.on"}}}"#)?
+    let flood_obj = std.json.object()
+    flood_obj.push("panic", parse_json(r#"{"keys":"f17","action":"cover.on"}"#)?)
+    flood_obj.push("panic2", parse_json(r#"{"keys":"ctrl+alt+c","action":"cover.on"}"#)?)
+    for i in 0u64..256u64 {
+        flood_obj.push("row-$i", parse_json(r#"{"keys":"f13","action":"recording.marker","args":{"label":"x"}}"#)?)
+    }
+    let over_cap = from_setup(object([("hotkeys", flood_obj.finish())]))?
+    let with_args = parse_setup(r#"{"hotkeys":{"panic":{"keys":"f17","action":"cover.on","args":{}},"panic2":{"keys":"ctrl+alt+c","action":"cover.on","args":{}},"tog":{"keys":"f18","action":"cover.toggle","args":{}},"mk":{"keys":"f14","action":"recording.marker","args":{"back_seconds":5,"label":"a"}}}}"#)?
+    let empty_prof = parse_setup("{}")?
+
+    for actor in [Caller.LocalMcp { client: "mcp" }, Caller.RemotePeer { id: "1", name: "adm", can_apply: true }, Caller.ObsWebsocket { id: "2" }, Caller.Plugin { id: "p", scopes: ["apply", "marker"] }] {
+        authorize_change(actor, base_hk, with_args)?
+        for bad in [dup_chord.clone(), space_chord.clone(), dup_mod.clone(), null_args.clone(), over_cap.clone()] {
+            assert (try authorize_change(actor, base_hk, bad)) is .Err(e) && e.code == NOT_PERMITTED
+        }
+    }
+
+    // Saved-profile switch flag allows non-plugin callers to switch away from and back to Cover profiles,
+    // while plugins remain refused even if the flag were set.
+    let saved_limits = InstallLimits { saved_profile_hotkeys: true }
+    authorize_change(.LocalMcp { client: "mcp", limits: saved_limits.clone() }, base_hk, empty_prof)?
+    authorize_change(.LocalMcp { client: "mcp", limits: saved_limits.clone() }, empty_prof, base_hk)?
+    authorize_change(.RemotePeer { id: "1", name: "adm", can_apply: true, limits: saved_limits.clone() }, base_hk, empty_prof)?
+    authorize_change(.RemotePeer { id: "1", name: "adm", can_apply: true, limits: saved_limits.clone() }, empty_prof, base_hk)?
+    assert (try authorize_change(.Plugin { id: "p", scopes: ["library_switch"], limits: saved_limits.clone() }, base_hk, empty_prof)) is .Err(e) && e.code == NOT_PERMITTED
+    assert (try authorize_change(.Plugin { id: "p", scopes: ["library_switch"], limits: saved_limits }, empty_prof, base_hk)) is .Err(e) && e.code == NOT_PERMITTED
 }

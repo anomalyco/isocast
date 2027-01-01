@@ -1,7 +1,7 @@
 namespace isocastd_core
 
-priv const MAX_LAYOUT_DEPTH: u64 = 128
-priv const MAX_LAYOUT_NODES: u64 = 4096
+priv const MAX_LAYOUT_DEPTH: u64 = isocast.proto.MAX_LAYOUT_DEPTH
+priv const MAX_LAYOUT_NODES: u64 = isocast.proto.MAX_LAYOUT_NODES
 priv const MAX_SPRING_TICKS: i64 = 10 * 141120000
 priv const MIN_STAGGER_DUR_TICKS: i64 = 17 * 141120
 priv const FAILED_RETRY_TICKS: i64 = 141120000
@@ -33,6 +33,25 @@ priv struct Motion {
     failed_scene: str = "", failed_version: u64 = 0, failed_revision: u64 = 0, failed_at: i64 = 0,
     warned_scene: str = "", warned_version: u64 = 0, last_warning: str = "",
     last_solve_at: i64 = 0, next_data_solve_at: i64 = 0,
+}
+
+priv struct RenderWarnings {
+    motion: str = "",
+    render: str = "",
+    tick_warned: bool = false,
+}
+
+priv fn sync_motion_warning(b: Bridge, mut w: RenderWarnings, current: str) needs { reactor.Reactor } {
+    if current == w.motion { return }
+    w.motion = current.clone()
+    if !current.is_empty() { warning_notice(b, current) }
+}
+
+priv fn sync_render_warning(b: Bridge, mut w: RenderWarnings, current: str) needs { reactor.Reactor } {
+    w.tick_warned = true
+    if current == w.render { return }
+    w.render = current.clone()
+    if !current.is_empty() { warning_notice(b, current) }
 }
 
 priv fn spring_param(v: std.json.Value, fallback: f32) -> f32 {
@@ -201,6 +220,7 @@ priv fn eval_scalar(from: f32, vel0: f32, to: f32, ease: layout.Easing, total_el
 
 priv fn track_item(mut m: Motion, before: Motion, moving: bool, d: Demand, raw: std.json.Value, item: isocast.proto.Item) {
     let id = isocast.proto.text(raw, "id", item.source)
+    if id.len() > isocast.proto.MAX_ID_BYTES { id = "" }
     let to = layout.Pose { rect: layout.Rect { x: item.x.to_f32(), y: item.y.to_f32(), w: item.w.to_f32(), h: item.h.to_f32() },
         opacity: if item.visible { item.opacity.to_f32() } else { 0.0 } }
     let row = Tween { id: id.clone(), item: item.clone(), from: to, to, current: to }
@@ -593,8 +613,8 @@ priv fn store_last_rect(mut rects: Vec<LastRect>, path: str, r: layout.Rect) {
 }
 
 priv fn build_layout_items(mut tree: layout.CssTree, mut planned: Vec<PlannedNode>, mut overflow_reason: str,
-    rows: [std.json.Value], sources: [std.json.Value], canvas: isocast.proto.Canvas, values: std.json.Value,
-    doc: typeset.Document, parent_path: str, parent_plan: Option<u64>, parent_shown: bool,
+    mut path_bytes: u64, rows: [std.json.Value], sources: [std.json.Value], canvas: isocast.proto.Canvas,
+    values: std.json.Value, doc: typeset.Document, parent_path: str, parent_plan: Option<u64>, parent_shown: bool,
     parent_opacity: f64, bound_w: f32, bound_h: f32, depth: u64) -> Vec<u64> needs { typeset.Typeset } {
     let child_ids: Vec<u64> = []
     if depth >= MAX_LAYOUT_DEPTH {
@@ -602,13 +622,32 @@ priv fn build_layout_items(mut tree: layout.CssTree, mut planned: Vec<PlannedNod
         return child_ids
     }
     for idx in 0..rows.len() {
+        if !overflow_reason.is_empty() { break }
         if planned.len() >= MAX_LAYOUT_NODES {
-            if overflow_reason.is_empty() { overflow_reason = "node limit (${MAX_LAYOUT_NODES})" }
+            overflow_reason = "node limit (${MAX_LAYOUT_NODES})"
             break
         }
         let raw = rows[idx]
+        // Bound id and cumulative path storage before materializing the item path.
+        let raw_id = isocast.proto.text(raw, "id", "")
+        let raw_src = isocast.proto.text(raw, "source", "")
+        if raw_id.len() > isocast.proto.MAX_ID_BYTES || raw_src.len() > isocast.proto.MAX_ID_BYTES {
+            overflow_reason = "item id limit (${isocast.proto.MAX_ID_BYTES} bytes)"
+            break
+        }
+        let key = if !raw_id.is_empty() { raw_id } else { raw_src }
+        let seg_len = if !key.is_empty() { key.len() } else { 1 + isocast.proto.decimal_len(idx) }
+        let next_len = parent_path.len().saturating_add(1).saturating_add(seg_len)
+        if next_len > isocast.proto.MAX_ITEM_PATH_BYTES {
+            overflow_reason = "item path limit (${isocast.proto.MAX_ITEM_PATH_BYTES} bytes)"
+            break
+        }
+        if path_bytes.saturating_add(next_len) > isocast.proto.MAX_LAYOUT_PATH_BYTES {
+            overflow_reason = "path storage limit (${isocast.proto.MAX_LAYOUT_PATH_BYTES} bytes)"
+            break
+        }
+        path_bytes += next_len
         // Exact item path matching crates/isocast-engine/src/scene.rs:push_item_path.
-        let key = isocast.proto.text(raw, "id", isocast.proto.text(raw, "source", ""))
         let path = if !key.is_empty() { "${parent_path}/${key}" } else { "${parent_path}/#${idx}" }
         let own_visible = isocast.proto.flag(raw, "visible", true)
         let shown = parent_shown && own_visible
@@ -743,14 +782,16 @@ priv fn build_layout_items(mut tree: layout.CssTree, mut planned: Vec<PlannedNod
 
         let node_id = tree.add(layout.CssNode { style, leaf })
         let plan_idx = planned.len()
+        let kept_path = if has_layout { path.clone() } else { "" }
         planned.push(PlannedNode {
-            node_id, parent_idx: parent_plan, raw: raw.clone(), path: path.clone(),
+            node_id, parent_idx: parent_plan, raw: raw.clone(), path: kept_path,
             shown, has_box, has_layout, has_children, opacity: op, span
         })
         if has_children {
-            let sub_ids = build_layout_items(mut tree, mut planned, mut overflow_reason, sub_rows, sources, canvas, values,
-                doc, path, .Some(plan_idx), shown, op, bw, bh, depth + 1)
+            let sub_ids = build_layout_items(mut tree, mut planned, mut overflow_reason, mut path_bytes,
+                sub_rows, sources, canvas, values, doc, path, .Some(plan_idx), shown, op, bw, bh, depth + 1)
             tree.nodes[node_id].children = sub_ids
+            if !overflow_reason.is_empty() { break }
         }
         child_ids.push(node_id)
     }
@@ -772,7 +813,14 @@ priv fn report_layout_rejection(mut m: Motion, scene: str, version: u64, limit: 
     if m.warned_scene == scene && m.warned_version == version { return }
     m.warned_scene = scene.clone()
     m.warned_version = version
-    m.last_warning = "isocastd: layout rejected for scene \"${scene}\" (version ${version}): ${limit}"
+    let label = if scene.len() <= isocast.proto.MAX_ID_BYTES {
+        scene
+    } else {
+        let end = isocast.proto.MAX_ID_BYTES
+        while end > 0 && !scene.is_char_boundary(end) { end -= 1 }
+        scene[0..end].clone()
+    }
+    m.last_warning = "isocastd: layout rejected for scene \"${label}\" (version ${version}): ${limit}"
 }
 
 priv fn record_layout_failure(mut m: Motion, scene: str, version: u64, due: i64, limit: str) {
@@ -800,8 +848,14 @@ priv fn project_layout_scene(mut m: Motion, before: Motion, moving: bool, d: Dem
     let overflow_reason = ""
     let rows = isocast.proto.items(isocast.proto.get(raw_scene, "items"))
     let scene_id = isocast.proto.text(raw_scene, "id", "")
-    let top_ids = build_layout_items(mut tree, mut planned, mut overflow_reason, rows, sources, canvas, values,
-        doc, scene_id, .None, true, 1.0, cw, ch, 0)
+    if scene_id.len() > isocast.proto.MAX_ID_BYTES {
+        record_layout_failure(mut m, scene_id, d.version, due,
+            "scene id limit (${isocast.proto.MAX_ID_BYTES} bytes)")
+        return []
+    }
+    let path_bytes = scene_id.len()
+    let top_ids = build_layout_items(mut tree, mut planned, mut overflow_reason, mut path_bytes,
+        rows, sources, canvas, values, doc, scene_id, .None, true, 1.0, cw, ch, 0)
     tree.nodes[root].children = top_ids
     if !overflow_reason.is_empty() {
         record_layout_failure(mut m, scene_id, d.version, due, overflow_reason)
@@ -1583,5 +1637,84 @@ test "failed layout caches for 1s, warns once per version, throttles expensive d
         let om = Motion {}
         scene_motion(mut om, mut os, Demand { version: 1 }, 0)
         assert os.scenes[0].items.is_empty() && om.last_warning.contains("over") && om.last_warning.contains("node limit")
+    }
+}
+
+test "layout rejects oversized ids and path amplification and surfaces warning changes" {
+    provide { typeset.Typeset.Disabled, Surfaces.Disabled, reactor.Reactor.Disabled } {
+        // Oversized ancestor id with thousands of hidden children is rejected before materializing paths.
+        let children: Vec<std.json.Value> = []
+        for i in 0..4000u64 {
+            children.push(isocast.proto.object([
+                ("id", isocast.proto.string("child-$i")),
+                ("source", isocast.proto.string("bars")),
+                ("visible", isocast.proto.value(false)),
+                ("rect", isocast.proto.object([("x", isocast.proto.value(0u64)), ("y", isocast.proto.value(0u64)),
+                    ("width", isocast.proto.value(8u64)), ("height", isocast.proto.value(8u64))])),
+            ]))
+        }
+        let doc = isocast.proto.object([
+            ("canvas", isocast.proto.object([("width", isocast.proto.value(320u32)), ("height", isocast.proto.value(180u32)), ("fps", isocast.proto.value(30u32))])),
+            ("sources", isocast.proto.array([isocast.proto.object([("id", isocast.proto.string("bars")), ("kind", isocast.proto.string("test_pattern"))])])),
+            ("scenes", isocast.proto.array([isocast.proto.object([
+                ("id", isocast.proto.string("expanded")),
+                ("items", isocast.proto.array([isocast.proto.object([
+                    ("id", isocast.proto.string("a".repeat(262144))),
+                    ("rect", isocast.proto.object([("x", isocast.proto.value(0u64)), ("y", isocast.proto.value(0u64)),
+                        ("width", isocast.proto.value(320u64)), ("height", isocast.proto.value(180u64))])),
+                    ("children", isocast.proto.array(children)),
+                ])])),
+            ])])),
+        ])
+        let s = isocast.proto.from_setup(doc)?
+        let m = Motion {}
+        scene_motion(mut m, mut s, Demand { version: 1 }, 0)
+        assert s.scenes[0].items.is_empty() && m.last_warning.contains("item id limit")
+
+        // Deep short-id path amplification is also rejected by the cumulative path byte budget.
+        let seg = "p".repeat(120)
+        let leaves: Vec<std.json.Value> = []
+        for i in 0..200u64 {
+            leaves.push(isocast.proto.object([
+                ("id", isocast.proto.string("leaf-$i")),
+                ("source", isocast.proto.string("bars")),
+                ("visible", isocast.proto.value(false)),
+            ]))
+        }
+        let node = isocast.proto.object([("id", isocast.proto.string(seg)), ("children", isocast.proto.array(leaves))])
+        for _ in 0..25u64 {
+            node = isocast.proto.object([("id", isocast.proto.string(seg)), ("children", isocast.proto.array([node]))])
+        }
+        let deep_doc = isocast.proto.object([
+            ("canvas", isocast.proto.object([("width", isocast.proto.value(320u32)), ("height", isocast.proto.value(180u32)), ("fps", isocast.proto.value(30u32))])),
+            ("sources", isocast.proto.array([isocast.proto.object([("id", isocast.proto.string("bars")), ("kind", isocast.proto.string("test_pattern"))])])),
+            ("scenes", isocast.proto.array([isocast.proto.object([
+                ("id", isocast.proto.string("deep")),
+                ("items", isocast.proto.array([node])),
+            ])])),
+        ])
+        let ds = isocast.proto.from_setup(deep_doc)?
+        let dm = Motion {}
+        scene_motion(mut dm, mut ds, Demand { version: 1 }, 0)
+        assert ds.scenes[0].items.is_empty() && dm.last_warning.contains("path storage limit")
+
+        // sync_motion_warning emits a bridge warning only when Motion.last_warning changes.
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+        let w = RenderWarnings {}
+        sync_motion_warning(b, mut w, m.last_warning)
+        sync_motion_warning(b, mut w, m.last_warning)
+        let first = b.notes.try_recv()
+        assert first is .Ok(.Warning { .. })
+        assert b.notes.try_recv().is_err()
+        sync_motion_warning(b, mut w, dm.last_warning)
+        let second = b.notes.try_recv()
+        assert second is .Ok(.Warning { .. })
+        sync_motion_warning(b, mut w, "")
+        assert b.notes.try_recv().is_err()
     }
 }

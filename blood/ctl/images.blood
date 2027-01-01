@@ -1,5 +1,6 @@
 /// Single-frame output. Never print the base64 payload; the CLI returns the
-/// saved absolute path and image metadata. Restrict derived names to one stem.
+/// saved absolute path and image metadata. Default filenames come strictly
+/// from the user request and never clobber existing files or follow symlinks.
 namespace isocast_ctl
 
 priv fn image_stem(raw: str) -> str {
@@ -23,24 +24,109 @@ priv fn image_stem(raw: str) -> str {
     s
 }
 
-priv fn write_picture(path: str, encoded: str)
-    needs { std.sys.Fs } fails { CommandError }
-{
+priv fn decode_picture(encoded: str, png: bool) -> Vec<u8> fails { CommandError } {
     let bytes = std.enc.base64_decode_vec(encoded, .Standard) ?? fail failed("invalid base64 image in engine response")
     if bytes.is_empty() { fail failed("empty image in engine response") }
-    std.sys.Fs.write(path, bytes) catch { e => fail failed("cannot write $path: ${e.kind.message()}") }
+    if (png && !std.bytes.starts_with(bytes, [137, 80, 78, 71, 13, 10, 26, 10]))
+        || (!png && !std.bytes.starts_with(bytes, [255, 216, 255])) {
+        fail failed("unexpected image format in engine response")
+    }
+    bytes
 }
 
-priv fn save_image(mut ctx: Ctx, path: str, node: std.json.DocNode, output: std.json.Value) -> u8
-    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Random } fails { CommandError }
+priv fn write_picture_bytes(path: str, bytes: [u8], create_new: bool) -> bool
+    needs { Native } fails { CommandError }
+{
+    let rc = Native.file_write(std.bytes.of_str(path).view_of(), bytes, if create_new { 1 } else { 0 })
+    if rc == 0 { return true }
+    if rc == -2 && create_new { return false }
+    if rc == -3 { fail failed("refusing to write through a symlink or non-regular file: $path") }
+    fail failed("cannot write $path")
+}
+
+priv fn write_picture(path: str, encoded: str, png: bool)
+    needs { Native } fails { CommandError }
+{
+    let bytes = decode_picture(encoded, png)?
+    let _ = write_picture_bytes(path, bytes.view_of(), false)?
+}
+
+priv fn request_image_stem(path: str, req: Params) -> str {
+    let canvas = arg_strval(req, "canvas")
+    if path == "frame" {
+        let base = if !canvas.is_empty() && canvas != "main" { "$canvas-program" } else { "program" }
+        return image_stem(base)
+    }
+    let src = arg_strval(req, "source")
+    if !src.is_empty() { return image_stem(src) }
+    let sc = arg_strval(req, "scene")
+    if !sc.is_empty() { return image_stem(sc) }
+    if arg_get(req, "preview").as_bool() == .Some(true) {
+        return image_stem(if !canvas.is_empty() && canvas != "main" { "$canvas-preview" } else { "preview" })
+    }
+    image_stem(if !canvas.is_empty() && canvas != "main" { "$canvas-program" } else { "program" })
+}
+
+priv fn validate_image_identity(path: str, req: Params, node: std.json.DocNode, remote: bool) fails { CommandError } {
+    if path == "frame" {
+        if !j_str(node, "source").is_empty() {
+            fail failed("frame reply unexpectedly named a source")
+        }
+        let reply_target = j_str(node, "target")
+        let want_target = arg_strval(req, "target")
+        if want_target.is_empty() { want_target = "program" }
+        let canvas = arg_strval(req, "canvas")
+        let alt_target = if !canvas.is_empty() && canvas != "main" { "$canvas-$want_target" } else { want_target.clone() }
+        if !reply_target.is_empty() && reply_target != want_target && reply_target != alt_target {
+            fail failed("frame reply target does not match requested target")
+        }
+        return
+    }
+    let want_source = arg_strval(req, "source")
+    let want_scene = arg_strval(req, "scene")
+    let reply_source = j_str(node, "source")
+    let reply_scene = j_str(node, "scene")
+    if !want_source.is_empty() {
+        if reply_source != want_source || !reply_scene.is_empty() {
+            fail failed("snapshot reply does not match requested source")
+        }
+        return
+    }
+    if !reply_source.is_empty() {
+        fail failed("snapshot reply unexpectedly named a source")
+    }
+    if !want_scene.is_empty() && remote && reply_scene != want_scene {
+        fail failed("snapshot reply scene does not match requested scene")
+    }
+}
+
+priv fn save_unique_picture(stem: str, suffix: str, bytes: [u8]) -> str
+    needs { Native, std.sys.Env, std.sys.Fs, std.sys.FsSys } fails { CommandError }
+{
+    for n in 1u64..1001u64 {
+        let candidate = if n == 1 { "$stem.$suffix" } else { "$stem-$n.$suffix" }
+        let absolute = local_path(candidate, false)?
+        if write_picture_bytes(absolute, bytes, true)? { return absolute }
+    }
+    fail failed("cannot pick an unused output file for $stem.$suffix; pass --output")
+}
+
+priv fn save_image(mut ctx: Ctx, path: str, req: Params, node: std.json.DocNode, output: std.json.Value) -> u8
+    needs { Native, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Random } fails { CommandError }
 {
     let png = path == "snapshot"
+    let remote = ctx.conn.target.is_some() || ctx.conn.tunnel.is_some()
+    validate_image_identity(path, req, node, remote)?
     let encoded = j_str(node, if png { "png_base64" } else { "jpeg_base64" })
-    let label = if !png { j_str(node, "target") } else if !j_str(node, "source").is_empty() { j_str(node, "source") } else { j_str(node, "scene") }
+    let bytes = decode_picture(encoded, png)?
     let suffix = if png { "png" } else { "jpg" }
-    let dest = output.as_str() ?? "${image_stem(label)}.$suffix"
-    let absolute = local_path(dest, false)?
-    write_picture(absolute, encoded)?
+    let absolute = if output.as_str() is .Some(explicit) {
+        let dest = local_path(explicit, false)?
+        let _ = write_picture_bytes(dest, bytes.view_of(), false)?
+        dest
+    } else {
+        save_unique_picture(request_image_stem(path, req), suffix, bytes.view_of())?
+    }
     let meta = std.json.object()
     meta.push("path", js(absolute))
     for key in ["width", "height", "source", "scene", "target", "seq", "notes"] {
@@ -54,8 +140,74 @@ priv fn save_image(mut ctx: Ctx, path: str, node: std.json.DocNode, output: std.
     emit_value(mut ctx, path, meta.finish(), false)
 }
 
-test "image names cannot escape the output folder" {
+test "image names derive from the request, reject mismatched replies and require valid magic" {
     assert image_stem("../../scene:Live A") == "scene-Live-A"
     assert image_stem("...") == "program"
     assert image_stem("COM1") == "COM1_"
+
+    let fr = Params {}
+    arg_put(mut fr, "target", js("program"))
+    assert request_image_stem("frame", fr) == "program"
+    let fr_vert = Params {}
+    arg_put(mut fr_vert, "target", js("program"))
+    arg_put(mut fr_vert, "canvas", js("vertical"))
+    assert request_image_stem("frame", fr_vert) == "vertical-program"
+
+    let sn_cam = Params {}
+    arg_put(mut sn_cam, "source", js("camera"))
+    assert request_image_stem("snapshot", sn_cam) == "camera"
+    let sn_def = Params {}
+    assert request_image_stem("snapshot", sn_def) == "program"
+
+    let ok_frame = std.json.Doc.parse("{\"target\":\"program\"}")?
+    validate_image_identity("frame", fr, ok_frame.root(), true)?
+    let bad_frame = std.json.Doc.parse("{\"target\":\"valuable\"}")?
+    assert (try validate_image_identity("frame", fr, bad_frame.root(), true)).is_err()
+    let trav_frame = std.json.Doc.parse("{\"target\":\"../../other/file\"}")?
+    assert (try validate_image_identity("frame", fr, trav_frame.root(), true)).is_err()
+
+    let ok_snap = std.json.Doc.parse("{\"source\":\"camera\"}")?
+    validate_image_identity("snapshot", sn_cam, ok_snap.root(), true)?
+    let bad_snap = std.json.Doc.parse("{\"source\":\"precious\"}")?
+    assert (try validate_image_identity("snapshot", sn_cam, bad_snap.root(), true)).is_err()
+
+    let png_b64 = std.enc.base64_str([137u8, 80, 78, 71, 13, 10, 26, 10, 0], .Standard)
+    let jpg_b64 = std.enc.base64_str([255u8, 216, 255, 224], .Standard)
+    let txt_b64 = std.enc.base64_str("not-an-image", .Standard)
+    assert (try decode_picture(png_b64, true)).is_ok()
+    assert (try decode_picture(jpg_b64, false)).is_ok()
+    assert (try decode_picture(txt_b64, true)).is_err()
+    assert (try decode_picture(txt_b64, false)).is_err()
+    assert (try decode_picture(png_b64, false)).is_err()
+}
+
+test "default image saves pick fresh unique names and explicit output rejects symlinks" {
+    provide { Native, std.sys.Host } {
+        let (_, seed) = std.sys.Fs.temp_seed("img")
+        let flavor = std.path.host_flavor()
+        let dir = std.path.join_in(flavor, std.sys.temp_dir(), "iso-img-${std.text.fmt_hex_u64(seed, 16)}")
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let jpg: [u8; 4] = [255, 216, 255, 224]
+        let p1 = std.path.join_in(flavor, dir, "program.jpg")
+        let p2 = std.path.join_in(flavor, dir, "program-2.jpg")
+        assert write_picture_bytes(p1, jpg, true)?
+        assert !write_picture_bytes(p1, jpg, true)?
+        assert write_picture_bytes(p2, jpg, true)?
+        assert write_picture_bytes(p1, [255u8, 216, 255, 225], false)?
+        if !std.os.windows() {
+            let priv_img = std.path.join_in(flavor, dir, "private.jpg")
+            let pfd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(priv_img), .CreateNew, 384)?
+            std.sys.Fs.close(move pfd)?
+            assert write_picture_bytes(priv_img, jpg, false)?
+            assert (std.sys.Fs.stat(priv_img)?.mode & 511u16) == 384u16
+            let outside = std.path.join_in(flavor, dir, "outside.txt")
+            std.sys.Fs.write(outside, std.bytes.of_str("keep").view_of().to_vec())?
+            let link = std.path.join_in(flavor, dir, "link.jpg")
+            std.sys.Fs.symlink(outside, link)?
+            assert (try write_picture_bytes(link, jpg, false)).is_err()
+            assert !write_picture_bytes(link, jpg, true)?
+            assert std.sys.Fs.read_text(outside)? == "keep"
+        }
+    }
 }

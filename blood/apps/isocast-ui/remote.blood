@@ -29,6 +29,8 @@ pub enum RemoteMsg { Toggle, Pair, CancelPair, CopyInvite, Revoke(str), Role { i
 pub struct Remote {
     pub enabled: bool = false
     pub address: str = ""
+    /// Where else it answers, past the address that's offered first.
+    pub others: Vec<str> = []
     pub identity: str = ""
     pub devices: Vec<RemoteDevice> = []
     pub pair: Option<PairWindow> = .None
@@ -215,16 +217,25 @@ priv fn pairing_address(v: std.json.Value) -> str {
     let name = isocast.proto.text(isocast.proto.get(v, "identity"), "name", "")
     let (target, numbers) = isocast.remote.pairing_targets(isocast.proto.text(v, "address", ""), name,
         isocast.proto.strings(isocast.proto.get(v, "addresses")))
-    let host = target.strip_suffix(":$REMOTE_PORT") ?? target.clone()
+    let host = short_address(target)
     if numbers.is_empty() || numbers[0] == target { return host }
-    let ip = numbers[0].strip_suffix(":$REMOTE_PORT") ?? numbers[0].clone()
-    "$host or $ip"
+    "$host or ${short_address(numbers[0])}"
+}
+
+/// An address without the port every engine uses.
+priv fn short_address(address: str) -> str { address.strip_suffix(":$REMOTE_PORT") ?? address.clone() }
+
+/// The addresses the engine listed past the ones `pairing_address` says.
+priv fn other_addresses(v: std.json.Value) -> Vec<str> {
+    let (_, numbers) = isocast.remote.pairing_targets(isocast.proto.text(v, "address", ""), isocast.proto.text(isocast.proto.get(v, "identity"), "name", ""), isocast.proto.strings(isocast.proto.get(v, "addresses")))
+    [short_address(numbers[i]) for i in 0..numbers.len() if i > 0]
 }
 
 /// `remote_status`, `remote_enable` and `remote_disable` all answer with the status.
 pub fn apply_remote_status(mut m: Model, v: std.json.Value) {
     m.remote.enabled = isocast.proto.flag(v, "enabled", m.remote.enabled)
     m.remote.address = pairing_address(v)
+    m.remote.others = other_addresses(v)
     m.remote.identity = short_pin(isocast.proto.text(isocast.proto.get(v, "identity"), "id", ""))
     m.remote.problem = isocast.proto.text(v, "error", "")
     if m.remote.pair is .Some(w) && w.closing > 0 { return }
@@ -250,7 +261,7 @@ pub fn apply_remote_clients(mut m: Model, v: std.json.Value) {
 pub fn apply_pair_window(mut m: Model, v: std.json.Value) {
     let code = isocast.proto.text(v, "code", "")
     if code.is_empty() { return }
-    if !isocast.proto.get(v, "address").is_null() { m.remote.address = pairing_address(v) }
+    if !isocast.proto.get(v, "address").is_null() { m.remote.address = pairing_address(v); m.remote.others = other_addresses(v) }
     let secs = std.num.min(isocast.proto.number(v, "expires_in_seconds", PAIR_SECONDS), PAIR_SECONDS)
     m.remote.status_from = m.next_id
     m.remote.pair = .Some(PairWindow { code, until_ms: m.now_ms + secs * 1000, expires_at: isocast.proto.number(v, "expires_at", 0) })
@@ -382,4 +393,24 @@ test "a cancel names its window when the engine does, and only a replaced one go
     assert m.remote.pair is .Some(w) && w.code == "00ff11" && !w.stuck
     let refresh = update(mut m, .Reply("{\"method\":\"event\",\"params\":{\"type\":\"remote_paired\"}}"))
     assert call_of(refresh, "remote_status") && m.remote.pair is .Some(w) && w.code == "00ff11"
+}
+
+test "the Remote tab lists every other address the engine answers at, and none it can't be reached at" {
+    let m = live_model()
+    let told = isocast.proto.parse_json("{\"enabled\":true,\"identity\":{\"id\":\"01\",\"name\":\"Camera\"},\"address\":\"0.0.0.0:47470\",\"addresses\":[\"192.168.1.20:47470\",\"10.0.0.4:47470\",\"100.64.0.9:47470\",\"172.16.0.3:47470\",\"172.17.0.1:47470\",\"127.0.0.1:47470\"]}")?
+    apply_remote_status(mut m, told)
+    assert m.remote.address == "Camera.local or 192.168.1.20" && m.remote.others == ["10.0.0.4", "100.64.0.9", "172.16.0.3", "172.17.0.1"]
+    m.sheet = .Connect
+    m.connect_tab = .Remote
+    provide { std.sys.Host } {
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(8192, 1280.0, 800.0)
+        settle(mut w, m, mut sh)
+        let also = at(["app", "layer", "scrim", "center", "sheet", "remote", "rows", "also"])
+        assert w.rect_of(also).is_some() && findings(w) == 0
+        // One that listens at one address is only there.
+        apply_remote_status(mut m, isocast.proto.parse_json("{\"enabled\":true,\"address\":\"192.168.1.20:47470\",\"addresses\":[\"192.168.1.20:47470\",\"10.0.0.4:47470\"]}")?)
+        redraw(mut w, m, mut sh)
+        assert m.remote.others.is_empty() && w.rect_of(also).is_none() && findings(w) == 0
+    }
 }

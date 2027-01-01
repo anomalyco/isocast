@@ -49,16 +49,23 @@ items = [{{ source = "bars", rect = {{ x = 0, y = 0, width = 320, height = 180 }
     assert all(c['status'] in ('ok', 'warning', 'problem') and c['detail'] for c in checks), checks
     assert doctor.returncode == int(any(c['status'] == 'problem' for c in checks)), doctor.returncode
     assert report['machine']['hardware_encoders'] == [], report['machine']
-    codec, = (c for c in checks if c['name'] == 'codec: OpenH264')
-    if distro in ('archlinux', 'fedora-cisco'):
-        assert codec['status'] == 'ok', codec
-        provider = re.fullmatch(r"your system's OpenH264 [\d.]+ \((/[^)]+)\)", codec['detail'])
-        assert provider, codec
-        query = ['pacman', '-Qoq'] if distro == 'archlinux' else ['rpm', '-qf', '--qf', '%{NAME}']
-        owner = subprocess.check_output([*query, Path(provider[1]).resolve()], text=True).strip()
-        assert owner == 'openh264', owner
+    if os.environ.get('ISOCAST_RELEASE_PAYLOAD') == 'blood':
+        # The Blood doctor has no codec entry. Check the actual provider,
+        # then prove refusal with the stub and H.264 + AAC with Cisco below.
+        package = 'noopenh264' if distro == 'fedora' else 'openh264'
+        subprocess.run(['rpm', '-q', package], check=True)
+        os.environ['ISOCAST_VIDEO_ENCODER'] = 'openh264'
     else:
-        assert distro == 'fedora' and codec['status'] == 'problem' and 'noopenh264' in codec['detail'], codec
+        codec, = (c for c in checks if c['name'] == 'codec: OpenH264')
+        if distro in ('archlinux', 'fedora-cisco'):
+            assert codec['status'] == 'ok', codec
+            provider = re.fullmatch(r"your system's OpenH264 [\d.]+ \((/[^)]+)\)", codec['detail'])
+            assert provider, codec
+            query = ['pacman', '-Qoq'] if distro == 'archlinux' else ['rpm', '-qf', '--qf', '%{NAME}']
+            owner = subprocess.check_output([*query, Path(provider[1]).resolve()], text=True).strip()
+            assert owner == 'openh264', owner
+        else:
+            assert distro == 'fedora' and codec['status'] == 'problem' and 'noopenh264' in codec['detail'], codec
 
     start = cli('start', setup, '--json', check=False)
     if distro == 'fedora':

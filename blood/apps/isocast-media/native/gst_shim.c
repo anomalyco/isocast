@@ -675,10 +675,17 @@ int32_t isom_gst_open(const uint8_t *path, size_t path_len, uint32_t mode,
     }
     pthread_once(&g_harden_once, harden_registry_for_file_ops);
 
-    char *cpath = dup_cstr(path, path_len);
-    if (!cpath) {
+    int media_fd = isom_open_media_fd(path, path_len);
+    if (media_fd < 0) {
         out_info[7] = 3;
-        write_text(out_text, out_text_cap, out_text_len, "invalid media file path");
+        write_text(out_text, out_text_cap, out_text_len, "cannot open regular media file");
+        return -1;
+    }
+    char fd_path[64];
+    int fd_n = snprintf(fd_path, sizeof fd_path, "/proc/self/fd/%d", media_fd);
+    if (fd_n <= 0 || (size_t)fd_n >= sizeof fd_path) {
+        out_info[7] = 3;
+        write_text(out_text, out_text_cap, out_text_len, "invalid media descriptor");
         return -1;
     }
 
@@ -687,7 +694,6 @@ int32_t isom_gst_open(const uint8_t *path, size_t path_len, uint32_t mode,
         if (!g_handles[i]) { slot = i; break; }
     }
     if (slot == MAX_HANDLES) {
-        free(cpath);
         out_info[7] = 3;
         write_text(out_text, out_text_cap, out_text_len, "too many open GStreamer pipelines");
         return -1;
@@ -695,7 +701,6 @@ int32_t isom_gst_open(const uint8_t *path, size_t path_len, uint32_t mode,
 
     GstHandle *h = calloc(1, sizeof *h);
     if (!h) {
-        free(cpath);
         out_info[7] = 3;
         write_text(out_text, out_text_cap, out_text_len, "out of memory");
         return -1;
@@ -706,7 +711,6 @@ int32_t isom_gst_open(const uint8_t *path, size_t path_len, uint32_t mode,
 
     h->pipeline = gst_pipeline_new(NULL);
     if (!h->pipeline) {
-        free(cpath);
         destroy_handle(h);
         out_info[7] = 3;
         write_text(out_text, out_text_cap, out_text_len, "failed to create GStreamer pipeline");
@@ -716,14 +720,12 @@ int32_t isom_gst_open(const uint8_t *path, size_t path_len, uint32_t mode,
 
     GstElement *source = gst_element_factory_make("filesrc", NULL);
     if (!source) {
-        free(cpath);
         destroy_handle(h);
         out_info[7] = 2;
         write_text(out_text, out_text_cap, out_text_len, "filesrc");
         return -1;
     }
-    g_object_set(source, "location", cpath, (void *)NULL);
-    free(cpath);
+    g_object_set(source, "location", fd_path, (void *)NULL);
 
     const char *dec_name = (mode == MODE_SCAN) ? "matroskademux" : "decodebin";
     GstElement *decode = gst_element_factory_make(dec_name, NULL);
