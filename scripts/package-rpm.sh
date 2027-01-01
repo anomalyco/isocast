@@ -56,7 +56,6 @@ if [ -d "$work/blood" ]; then
         print "Requires:       pipewire-libs dbus-libs libsecret glib2 gdk-pixbuf2 pango cairo fontconfig libva opus"
         print "Provides:       bundled(vo-aacenc) = 0.1.3"
         print "%global __provides_exclude_from ^%{_libdir}/isocast/.*$"
-        print "%global __requires_exclude ^libvo-aacenc[.]so[.]0.*$"
       }
       next
     }

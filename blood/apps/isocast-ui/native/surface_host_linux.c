@@ -116,22 +116,10 @@ static float g_rows[AGM_ROWS][4];
 static uint64_t g_clips[AGM_ROWS];
 static double g_clip_until[AGM_ROWS];
 
-static bool g_timer_running = false;
-static uint32_t g_timer_day = 0;
-static uint64_t g_timer_base_ms = 0;
-static uint64_t g_timer_since_ms = 0;
-static uint64_t g_timer_shown = UINT64_MAX;
-
 static double ish_now(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0.0;
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
-}
-
-static uint64_t ish_wall_ms(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return 0;
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 }
 
 static IshSlot *slot_get_locked(uint32_t slot, uint32_t kind) {
@@ -746,15 +734,11 @@ void ish_meter(uint32_t slot, uint32_t row, uint32_t look) {
 }
 
 void ish_timer(uint32_t slot, uint32_t look, uint64_t base_ms, uint64_t since_ms) {
+    (void)base_ms;
+    (void)since_ms;
     pthread_mutex_lock(&g_mu);
     IshSlot *s = slot_get_locked(slot, KIND_TIMER);
     if (s) s->day = (look >> 1) & 1u;
-    g_timer_running = (look & 1u) != 0;
-    g_timer_day = (look >> 1) & 1u;
-    g_timer_base_ms = base_ms;
-    g_timer_since_ms = since_ms;
-    g_timer_shown = UINT64_MAX;
-    (void)ish_wall_ms();
     pthread_mutex_unlock(&g_mu);
 }
 
