@@ -249,10 +249,10 @@ enum {
     MODE_SCAN = 3,
     MAX_HANDLES = 8,
     CONVERT_THREADS = 4,
-    STALL_NS = 10000000000ULL,
-    PULL_STEP_NS = 100000000ULL,
     MAX_SIDE = 8192,
 };
+static const uint64_t STALL_NS = 10000000000ULL;
+static const uint64_t PULL_STEP_NS = 100000000ULL;
 
 typedef struct {
     bool in_use;

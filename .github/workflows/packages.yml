@@ -9,6 +9,8 @@ on:
   schedule:
     - cron: '41 7 * * *'
   workflow_dispatch:
+  push:
+    branches: ['ci/pkg71']
   workflow_call:
     inputs:
       commit:
@@ -51,22 +53,18 @@ jobs:
       - id: targets
         run: sh scripts/release-payload.sh >> "$GITHUB_OUTPUT"
 
-  linux-distro:
-    name: Linux distro (${{ matrix.distro }}, ${{ matrix.runner }})
+  linux-arch:
+    name: Linux distro (archlinux, ubuntu-24.04)
     needs: native-targets
-    if: ${{ !inputs.commit }}
-    runs-on: ${{ matrix.runner }}
+    if: ${{ !inputs.commit && needs.native-targets.outputs.payload != 'blood' }}
+    runs-on: ubuntu-24.04
     container:
-      image: ${{ matrix.distro }}:latest
+      image: archlinux:latest
       volumes:
         - /usr/local/lib/android/sdk:/runner-android-sdk
     # Allow a cold toolchain/dependency cache and a slow package mirror;
     # warm builds target 20 minutes.
     timeout-minutes: 150
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.native-targets.outputs.payload == 'blood' && '[{"distro":"fedora","runner":"ubuntu-24.04"},{"distro":"fedora","runner":"ubuntu-24.04-arm"}]' || '[{"distro":"archlinux","runner":"ubuntu-24.04"},{"distro":"fedora","runner":"ubuntu-24.04"}]') }}
     defaults:
       run:
         shell: bash
@@ -84,13 +82,95 @@ jobs:
           df -h .
 
       - name: Arch packaging tools and test dependencies
-        if: matrix.distro == 'archlinux'
         run: |
           pacman -Syu --noconfirm --needed base-devel rust git vulkan-swrast ffmpeg python zstd
           df -h .
 
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+          persist-credentials: false
+
+      - name: Resolve build dependencies from the package recipe
+        run: |
+          mkdir -m 700 "$XDG_RUNTIME_DIR"
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          useradd -m builder
+          cd /home/builder
+          cp "$GITHUB_WORKSPACE/packaging/arch/PKGBUILD" .
+          # Seed makepkg's source cache from the exact candidate, not upstream HEAD.
+          git clone --mirror "$GITHUB_WORKSPACE" isocast
+          git -C isocast remote set-url origin https://github.com/anomalyco/isocast.git
+          chown -R builder:builder /home/builder
+          runuser -u builder -- makepkg --printsrcinfo > .SRCINFO
+          mapfile -t deps < <(awk '$1 == "depends" || $1 == "makedepends" {print $3}' .SRCINFO)
+          pacman -S --needed --noconfirm "${deps[@]}"
+          rustc -Vv
+          df -h .
+
+      - name: Build native package
+        id: build
+        run: |
+          export CARGO_TARGET_DIR="$PWD/target"
+          df -h "$GITHUB_WORKSPACE"
+          mkdir -p dist "$CARGO_TARGET_DIR"
+          chown -R builder:builder "$CARGO_TARGET_DIR"
+          cd /home/builder
+          runuser -u builder -- makepkg --holdver --noconfirm
+          cp isocast-git-*.pkg.tar.zst "$GITHUB_WORKSPACE/dist/"
+          df -h "$GITHUB_WORKSPACE"
+
+      # Container actions run in fresh sibling containers. Only the workspace
+      # is shared; neither build packages nor Cargo are on the runtime PATH.
+      - name: Install and record on clean Arch
+        uses: docker://archlinux:latest
+        with:
+          entrypoint: bash
+          args: scripts/linux-distro-installed.sh archlinux
+
+      - name: Linux platform unit tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          df -h .
+          cargo test --release --locked -p isocast-platform-linux -p isocast-media -p isocast-vst3 -p isocast-vst3-protocol
+
+      - name: Final runner disk space
+        if: always()
+        run: df -h .
+
+  linux-fedora:
+    name: Linux distro (fedora, ${{ matrix.runner }})
+    needs: native-targets
+    if: ${{ !inputs.commit }}
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: fedora:latest
+      volumes:
+        - /usr/local/lib/android/sdk:/runner-android-sdk
+    # Allow a cold toolchain/dependency cache and a slow package mirror;
+    # warm builds target 20 minutes.
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(needs.native-targets.outputs.payload == 'blood' && '["ubuntu-24.04","ubuntu-24.04-arm"]' || '["ubuntu-24.04"]') }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      LP_NUM_THREADS: 2
+      XDG_RUNTIME_DIR: /tmp/isocast-runtime
+    steps:
+      - name: Reclaim unused hosted runner Android SDK
+        run: |
+          df -h .
+          # The build shares the host disk. Remove only the mounted SDK's contents.
+          find /runner-android-sdk -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+          df -h .
+
       - name: Fedora packaging tools and test dependencies
-        if: matrix.distro == 'fedora'
         run: |
           dnf --disablerepo='*cisco*' install -y rpm-build dnf5-plugins git python3 tar gzip zstd patch \
             gstreamer1-plugins-good gstreamer1-plugin-libav mesa-vulkan-drivers noopenh264 ffmpeg-free
@@ -109,32 +189,19 @@ jobs:
         run: |
           mkdir -m 700 "$XDG_RUNTIME_DIR"
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          if [[ '${{ matrix.distro }}' == archlinux ]]; then
-            useradd -m builder
-            cd /home/builder
-            cp "$GITHUB_WORKSPACE/packaging/arch/PKGBUILD" .
-            # Seed makepkg's source cache from the exact candidate, not upstream HEAD.
-            git clone --mirror "$GITHUB_WORKSPACE" isocast
-            git -C isocast remote set-url origin https://github.com/anomalyco/isocast.git
-            chown -R builder:builder /home/builder
-            runuser -u builder -- makepkg --printsrcinfo > .SRCINFO
-            mapfile -t deps < <(awk '$1 == "depends" || $1 == "makedepends" {print $3}' .SRCINFO)
-            pacman -S --needed --noconfirm "${deps[@]}"
-          else
-            dnf --disablerepo='*cisco*' builddep -y packaging/rpm/isocast.spec
-          fi
+          dnf --disablerepo='*cisco*' builddep -y packaging/rpm/isocast.spec
           rustc -Vv
           df -h .
 
       - name: Build Blood for the native RPM
-        if: matrix.distro == 'fedora' && env.ISOCAST_RELEASE_PAYLOAD == 'blood'
+        if: env.ISOCAST_RELEASE_PAYLOAD == 'blood'
         env:
           ISOCAST_BUILD_COMMIT: ${{ inputs.commit || github.sha }}
           ISOCAST_RELEASE_BUILD: ${{ inputs.commit && '1' || '' }}
         run: |
           dnf --disablerepo='*cisco*' install -y clang lld glslang vulkan-headers libva-devel libxcb-devel \
-            harfbuzz-devel patchelf unzip xz binutils
-          scripts/package-linux.sh --build-blood
+            harfbuzz-devel unzip xz binutils
+          sh scripts/diagwrap.sh scripts/package-linux.sh --build-blood
 
       - name: Build native package
         id: build
@@ -142,35 +209,20 @@ jobs:
           export CARGO_TARGET_DIR="$PWD/target"
           df -h "$GITHUB_WORKSPACE"
           mkdir -p dist "$CARGO_TARGET_DIR"
-          if [[ '${{ matrix.distro }}' == archlinux ]]; then
-            chown -R builder:builder "$CARGO_TARGET_DIR"
-            cd /home/builder
-            runuser -u builder -- makepkg --holdver --noconfirm
-            cp isocast-git-*.pkg.tar.zst "$GITHUB_WORKSPACE/dist/"
-          else
-            scripts/package-rpm.sh
-          fi
+          sh scripts/diagwrap.sh scripts/package-rpm.sh
           df -h "$GITHUB_WORKSPACE"
 
       # Container actions run in fresh sibling containers. Only the workspace
       # is shared; neither build packages nor Cargo are on the runtime PATH.
-      - name: Install and record on clean Arch
-        if: matrix.distro == 'archlinux'
-        uses: docker://archlinux:latest
-        with:
-          entrypoint: bash
-          args: scripts/linux-distro-installed.sh archlinux
-
       - name: Install and record on clean Fedora
-        if: matrix.distro == 'fedora'
         uses: docker://fedora:latest
         with:
           entrypoint: bash
-          args: scripts/release-payload.sh bash scripts/linux-distro-installed.sh fedora
+          args: scripts/diagwrap.sh sh scripts/release-payload.sh bash scripts/linux-distro-installed.sh fedora
 
       - name: Fedora Workstation codecs and fixture tools
         id: codecs
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.distro == 'fedora' && env.ISOCAST_RELEASE_PAYLOAD != 'blood' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && env.ISOCAST_RELEASE_PAYLOAD != 'blood' }}
         run: |
           # The smoke above intentionally uses the stock stub. Test real encodes below.
           df -h .
@@ -183,7 +235,7 @@ jobs:
           rpm -q openh264 gstreamer1-plugin-openh264 gstreamer1-plugin-libav ffmpeg
 
       - name: Linux platform unit tests
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && (matrix.distro == 'archlinux' || steps.codecs.outcome == 'success') }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.codecs.outcome == 'success' }}
         run: |
           df -h .
           cargo test --release --locked -p isocast-platform-linux -p isocast-media -p isocast-vst3 -p isocast-vst3-protocol
@@ -237,14 +289,14 @@ jobs:
           dpkg-deb --contents dist/isocast_*.deb
 
       - name: lintian
-        run: lintian --fail-on error --display-info dist/isocast_*.deb
+        run: sh scripts/diagwrap.sh lintian --fail-on error --display-info dist/isocast_*.deb
 
       - name: Upload .deb
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: isocast-deb-ubuntu24.04-${{ matrix.arch }}
           path: dist/isocast_*.deb
-          retention-days: 30
+          retention-days: 1
 
   deb-debian:
     # Debian 12 .debs and portable tarballs share one build. PipeWire comes from
@@ -306,8 +358,8 @@ jobs:
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           apt-get -o Acquire::Retries=3 install -y --no-install-recommends clang-19 lld-19 glslang-tools \
-            libva-dev libvulkan-dev libxcb-randr0-dev libharfbuzz-dev patchelf unzip
-          scripts/package-linux.sh --build-blood
+            libva-dev libvulkan-dev libxcb-randr0-dev libharfbuzz-dev unzip
+          sh scripts/diagwrap.sh scripts/package-linux.sh --build-blood
 
       - name: Build desktop, engine, CLI and helpers on Debian 12
         if: env.ISOCAST_RELEASE_PAYLOAD != 'blood'
@@ -325,31 +377,31 @@ jobs:
           fi
 
       - name: Package tarball and check every executable against glibc 2.36
-        run: scripts/package-linux.sh target/release
+        run: sh scripts/diagwrap.sh scripts/package-linux.sh target/release
 
       - name: Upload portable tarball
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: isocast-linux-${{ matrix.arch }}
           path: dist/isocast-linux-${{ matrix.arch }}.tar.gz
-          retention-days: 30
+          retention-days: 1
 
       - name: Package
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          scripts/package-deb.sh target/release debian12
+          sh scripts/diagwrap.sh scripts/package-deb.sh target/release debian12
           dpkg-deb --info dist/isocast_*.deb
           dpkg-deb --contents dist/isocast_*.deb
 
       - name: lintian
-        run: lintian --fail-on error --display-info dist/isocast_*.deb
+        run: sh scripts/diagwrap.sh lintian --fail-on error --display-info dist/isocast_*.deb
 
       - name: Upload .deb
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: isocast-deb-debian12-${{ matrix.arch }}
           path: dist/isocast_*.deb
-          retention-days: 30
+          retention-days: 1
 
   engine-only-test:
     name: Engine-only Debian slim (${{ matrix.arch }})
@@ -384,6 +436,7 @@ jobs:
           ISOCAST_SETUP: /tmp/browser-check/setup.toml
           XDG_RUNTIME_DIR: /tmp/browser-check
         run: |
+          cat > /tmp/step.sh <<'DIAGSTEP'
           .github/scripts/apt-install.sh libwebkitgtk-6.0-4 libgtk-4-bin dbus libvulkan1 mesa-vulkan-drivers
           tar xzf "isocast-linux-$(uname -m).tar.gz"
           "isocast-linux-$(uname -m)/install.sh" --engine-only
@@ -432,6 +485,8 @@ jobs:
           assert green >= 2, 'the recorded program did not show the browser page'
           PY
 
+          DIAGSTEP
+          sh scripts/diagwrap.sh bash -eo pipefail /tmp/step.sh
   tarball-test:
     name: Portable tarball (${{ matrix.distro }}, ${{ matrix.arch }})
     needs: deb-debian
@@ -465,6 +520,7 @@ jobs:
         env:
           ISOCAST_CALIBRATION: 'off'
         run: |
+          cat > /tmp/step.sh <<'DIAGSTEP'
           tar xzf "isocast-linux-$(uname -m).tar.gz"
           "isocast-linux-$(uname -m)/install.sh"
           test -x "$HOME/.local/lib/isocast/isocast-vst3"
@@ -489,6 +545,8 @@ jobs:
               assert counts['h264'] > 0 and counts['aac'] > 0, counts
           PY
 
+          DIAGSTEP
+          sh scripts/diagwrap.sh bash -eo pipefail /tmp/step.sh
       - name: Debian desktop and doctor without WebKit and with stock PipeWire
         if: matrix.distro == 'debian:12'
         env:
@@ -497,6 +555,7 @@ jobs:
           ISOCAST_SETUP: /tmp/browser-check/setup.toml
           XDG_RUNTIME_DIR: /tmp/browser-check
         run: |
+          cat > /tmp/step.sh <<'DIAGSTEP'
           export PATH="$HOME/.local/bin:$PATH"
           mkdir -m 700 "$XDG_RUNTIME_DIR"
           trap 'isocast engine shutdown || true' EXIT
@@ -523,6 +582,8 @@ jobs:
           isocast-ui --snapshot /tmp/desktop.png --size 640x400
           test -s /tmp/desktop.png
 
+          DIAGSTEP
+          sh scripts/diagwrap.sh bash -eo pipefail /tmp/step.sh
       - name: Check the optional browser helper against Arch's WebKit and GTK
         if: matrix.distro == 'archlinux:latest'
         run: LD_BIND_NOW=1 "$HOME/.local/lib/isocast/isocast-browser" --sandbox-status
@@ -556,10 +617,13 @@ jobs:
       - name: Install
         timeout-minutes: 20
         run: |
+          cat > /tmp/step.sh <<'DIAGSTEP'
           # Depends only (no Recommends): the app snapshot and the take must
           # work from what the package requires.
           .github/scripts/apt-install.sh ./deb/isocast_*.deb
 
+          DIAGSTEP
+          sh scripts/diagwrap.sh bash -eo pipefail /tmp/step.sh
       - name: Doctor, OpenH264, record 5 s, purge
         run: sh scripts/release-payload.sh packaging/deb/test-installed.sh packaging/linux/test-setup.toml deb/isocast_*.deb
 
@@ -609,7 +673,7 @@ jobs:
           chmod 440 /etc/sudoers.d/isocast-test
 
       - name: Doctor, OpenH264, record 5 s, purge
-        run: runuser -u packager -- sh scripts/release-payload.sh packaging/deb/test-installed.sh packaging/linux/test-setup.toml deb/isocast_*.deb
+        run: sh scripts/diagwrap.sh runuser -u packager -- sh scripts/release-payload.sh packaging/deb/test-installed.sh packaging/linux/test-setup.toml deb/isocast_*.deb
 
   win-installer-build:
     name: Windows installer build (windows-latest)
@@ -825,7 +889,7 @@ jobs:
           path: |
             ${{ runner.temp }}/isocast-uninstall.log
             ${{ runner.temp }}/installed-isocastd.err
-          retention-days: 14
+          retention-days: 1
 
       - name: Keep unsigned installer and exact payload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -833,7 +897,7 @@ jobs:
           name: windows-x64-unsigned
           path: ${{ runner.temp }}/windows-package
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 1
 
       - name: Package second update candidate
         shell: pwsh
@@ -847,7 +911,7 @@ jobs:
           name: windows-x64-unsigned-next
           path: ${{ runner.temp }}/windows-package-next
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 1
 
       - name: Upgrade over a running idle daemon without losing user files
         id: upgrade
@@ -890,7 +954,7 @@ jobs:
           path: |
             ${{ runner.temp }}/isocast-upgrade.log
             ${{ runner.temp }}/upgrade-isocastd.err
-          retention-days: 14
+          retention-days: 1
 
       - name: Retain successful builds even if packaging fails
         if: ${{ !cancelled() }}
@@ -909,4 +973,4 @@ jobs:
           name: windows-x64-unpackaged-diagnostics
           path: ${{ runner.temp }}/windows-build-diagnostics
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 1

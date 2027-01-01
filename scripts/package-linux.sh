@@ -132,6 +132,17 @@ codec_launcher() {
     echo '#!/bin/sh'
     echo 'set -eu'
     sed -n '/^openh264_version=/,/^esac$/p' packaging/linux/install.sh
+    cat <<'DIR'
+dir=$(dirname "$(readlink -f "$0")")
+DIR
+    if [ "${2:-}" = bundled ]; then
+      cat <<'AAC'
+if [ ! -s "$dir/lib/libvo-aacenc.so.0" ]; then
+  echo "isocastd-blood: missing bundled AAC library: $dir/lib/libvo-aacenc.so.0" >&2
+  exit 1
+fi
+AAC
+    fi
     cat <<'LAUNCH'
 if [ -z "${BLOOD_OPENH264_PATH:-}" ] && [ -n "${HOME:-}" ] && [ -n "$openh264_file" ]; then
   codec="$HOME/.local/lib/isocast/$openh264_file"
@@ -139,7 +150,7 @@ if [ -z "${BLOOD_OPENH264_PATH:-}" ] && [ -n "${HOME:-}" ] && [ -n "$openh264_fi
     export BLOOD_OPENH264_PATH="$codec"
   fi
 fi
-exec "$(dirname "$(readlink -f "$0")")/isocastd" "$@"
+exec "$dir/isocastd" "$@"
 LAUNCH
   } > "$1/isocastd-blood"
   grep -q 'openh264_sha256=' "$1/isocastd-blood" || die 'missing OpenH264 pins'
@@ -147,7 +158,8 @@ LAUNCH
 }
 # Fedora and portable installs cannot rely on a distro vo-aacenc package.
 # Extract only Debian's Apache-2.0 shared object and attribution (never run
-# maintainer scripts). Make it a loader dependency so missing AAC is fatal.
+# maintainer scripts). isocastd loads it from its sibling lib dir without
+# rewriting the ELF binary, and fails startup if AAC is missing.
 bundle_aac() (
   case $(uname -m) in
     x86_64) cpu=amd64; digest=58677862f52f5246ed2f77c0329552b5a2ee714989044a1e1790cb373d0fa90b ;;
@@ -161,16 +173,15 @@ bundle_aac() (
   echo "$digest  $tmp/vo.deb" | sha256sum -c -
   ar p "$tmp/vo.deb" data.tar.xz | tar -xJf - -C "$tmp" \
     "./usr/lib/$(uname -m)-linux-gnu/libvo-aacenc.so.0.0.4" ./usr/share/doc/libvo-aacenc0/copyright
-  mkdir -p "$2"
-  install -m 755 "$tmp"/usr/lib/*/libvo-aacenc.so.0.0.4 "$2/libvo-aacenc.so.0"
-  install -m 644 "$tmp/usr/share/doc/libvo-aacenc0/copyright" "$2/NOTICE-vo-aacenc"
-  patchelf --set-rpath "$3" --add-needed libvo-aacenc.so.0 "$1"
+  mkdir -p "$1"
+  install -m 755 "$tmp"/usr/lib/*/libvo-aacenc.so.0.0.4 "$1/libvo-aacenc.so.0"
+  install -m 644 "$tmp/usr/share/doc/libvo-aacenc0/copyright" "$1/NOTICE-vo-aacenc"
 )
 if [ "${1:-}" = --stage-blood ]; then
   stage_blood "${2:?missing binary destination}" "${3:?missing font destination}"
   if [ "$engine" = isocastd-blood ] && [ "${4:-}" = deb ]; then codec_launcher "$2"; fi
   if [ "$engine" = isocastd-blood ] && [ "${4:-}" = rpm ]; then
-    bundle_aac "$2/isocastd" "$2/../lib64/isocast" /usr/lib64/isocast
+    bundle_aac "$2/../lib64/isocast"
   fi
   exit 0
 fi
@@ -227,9 +238,8 @@ for exe in $exes; do
   fi
 done
 if [ "$engine" = isocastd-blood ]; then
-  codec_launcher "$out"
-  # shellcheck disable=SC2016 # The ELF loader expands ORIGIN at runtime.
-  bundle_aac "$out/isocastd" "$out/lib" '$ORIGIN/lib'
+  codec_launcher "$out" bundled
+  bundle_aac "$out/lib"
 fi
 cp -R packaging/linux/icons "$out/"
 cp packaging/linux/dev.isocast.Isocast.desktop \

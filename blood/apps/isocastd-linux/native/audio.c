@@ -1,10 +1,14 @@
+#define _GNU_SOURCE
 #include <dlfcn.h>
 #include <limits.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 // VisualOn libvo-aacenc.so.0 public ABI. VO_U32 and VO_S32 are unsigned
 // long and long (including on LP64). No codec implementation is linked here.
@@ -38,9 +42,8 @@ static Api api;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static bool available;
 
-static void load(void) {
-    void *lib = dlopen("libvo-aacenc.so.0", RTLD_NOW | RTLD_LOCAL);
-    if (!lib) return;
+static bool bind_aac(void *lib) {
+    if (!lib) return false;
     long (*get_api)(Api *) = dlsym(lib, "voGetAACEncAPI");
     mem.alloc = dlsym(lib, "cmnMemAlloc");
     mem.free = dlsym(lib, "cmnMemFree");
@@ -49,10 +52,48 @@ static void load(void) {
     mem.check = dlsym(lib, "cmnMemCheck");
     mem.compare = dlsym(lib, "cmnMemCompare");
     mem.move = dlsym(lib, "cmnMemMove");
-    available = get_api && mem.alloc && mem.free && mem.set && mem.copy && mem.check &&
-                mem.compare && mem.move && !get_api(&api) && api.init && api.input &&
-                api.output && api.set && api.destroy;
-    if (!available) dlclose(lib);
+    bool ok = get_api && mem.alloc && mem.free && mem.set && mem.copy && mem.check &&
+              mem.compare && mem.move && !get_api(&api) && api.init && api.input &&
+              api.output && api.set && api.destroy;
+    if (!ok) dlclose(lib);
+    return ok;
+}
+
+static void load(void) {
+    char self[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+    if (n > 0 && (size_t)n < sizeof self - 1) {
+        self[n] = '\0';
+        char *slash = strrchr(self, '/');
+        if (slash) {
+            *slash = '\0';
+            // Prefer a packaged sibling copy (tarball lib/ or RPM ../lib64/isocast)
+            // without rewriting ELF headers.
+            static const char *const dirs[] = { "lib", "../lib64/isocast", "../lib/isocast" };
+            for (size_t i = 0; i < sizeof dirs / sizeof *dirs; i++) {
+                char lib_path[PATH_MAX], notice_path[PATH_MAX];
+                int wl = snprintf(lib_path, sizeof lib_path, "%s/%s/libvo-aacenc.so.0", self, dirs[i]);
+                int wn = snprintf(notice_path, sizeof notice_path, "%s/%s/NOTICE-vo-aacenc", self, dirs[i]);
+                if (wl <= 0 || (size_t)wl >= sizeof lib_path) continue;
+                void *lib = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
+                if (lib) {
+                    available = bind_aac(lib);
+                    return;
+                }
+                struct stat st;
+                if (lstat(lib_path, &st) == 0 ||
+                    (wn > 0 && (size_t)wn < sizeof notice_path && lstat(notice_path, &st) == 0)) {
+                    return;
+                }
+            }
+        }
+    }
+    available = bind_aac(dlopen("libvo-aacenc.so.0", RTLD_NOW | RTLD_LOCAL));
+}
+
+bool iso_aac_ready(void) {
+    pthread_once(&once, load);
+    return available;
 }
 
 typedef struct { uint64_t token, length; int64_t pts; uint64_t epoch; } Packet;

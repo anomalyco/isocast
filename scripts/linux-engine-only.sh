@@ -44,8 +44,18 @@ if [[ ${ISOCAST_RELEASE_PAYLOAD:-} == blood ]]; then
   server sh -es <<'BLOOD'
 dir=$HOME/.local/lib/isocast
 for bin in isocastd-blood isocast-run isocast-mcp isocast-log-relay; do test -x "$dir/$bin"; done
+test -s "$dir/lib/libvo-aacenc.so.0"
+test -s "$dir/lib/NOTICE-vo-aacenc"
+if /sbin/ldconfig -p | grep -F libvo-aacenc; then exit 1; fi
+libs=$(ldd -r "$dir/lib/libvo-aacenc.so.0" 2>&1)
+if echo "$libs" | grep -Eq 'not found|undefined symbol'; then echo "$libs" >&2; exit 1; fi
 LD_BIND_NOW=1 isocastd --build-identity
-ldd "$dir/isocastd" | grep -F "$dir/lib/libvo-aacenc.so.0"
+# A missing bundled AAC library must remain fatal on startup.
+tmp=$(mktemp -d)
+cp "$dir/isocastd" "$tmp/isocastd"
+if "$tmp/isocastd" >"$tmp/out" 2>&1; then rm -rf "$tmp"; exit 1; fi
+grep -F 'libvo-aacenc.so.0' "$tmp/out"
+rm -rf "$tmp"
 BLOOD
 else
 server isocast doctor --json > "$work/doctor.json"
