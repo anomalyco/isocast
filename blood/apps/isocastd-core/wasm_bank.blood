@@ -1,0 +1,413 @@
+namespace isocastd_core
+
+priv const WASM_BATCH_QUEUE: u64 = 4
+
+priv struct WasmSlot {
+    id: u64,
+    runs_in: str,
+    spec: WasmSpec,
+    in_flight: bool = false,
+    retiring: bool = false,
+    delay: u64 = 0,
+    off: bool = false,
+    ready: bool = true,
+    misses: u64 = 0,
+    last_misses: u64 = 0,
+    warned_miss: u64 = 0,
+    inst: Vec<WasmInstance> = [],
+    pending_config: Vec<(WasmSpec, Vec<isocast.wasmfilter.Param>)> = [],
+    pending_batches: Vec<WasmBatch> = [],
+    status: std.json.Value = .Null,
+}
+
+priv struct WasmOverflow {
+    spec: WasmSpec,
+    runs_in: str,
+    reason: str,
+}
+
+priv struct WasmBank {
+    revision: u64 = 0,
+    specs: Vec<WasmSpec> = [],
+    demand: WasmDemand = WasmDemand {},
+    ever_active: bool = false,
+    next_id: u64 = 1,
+    slots: Vec<WasmSlot> = [],
+    overflow: Vec<WasmOverflow> = [],
+    warned_overflow: Vec<str> = [],
+    reported: u64 = 0,
+}
+
+priv fn same_wasm(a: WasmSpec, b: WasmSpec) -> bool {
+    a.source == b.source && a.source_sig == b.source_sig && a.kind == b.kind && a.id == b.id &&
+        a.generation == b.generation && a.definition == b.definition && a.grant == b.grant
+}
+
+priv fn wasm_rt_period(fps: u32) -> u32 {
+    let rate = if fps == 0 { 60u32 } else { fps }
+    1000000000u32 / rate
+}
+
+priv fn set_wasm_rt(fps: u32) -> bool needs { Host } {
+    let period = wasm_rt_period(fps)
+    Host.set_realtime_thread(period, std.num.max(2000000u32, period / 2), period)
+}
+
+priv fn in_flight_count(bank: WasmBank) -> u64 {
+    let n = 0u64
+    for slot in bank.slots { if slot.in_flight { n += 1 } }
+    n
+}
+
+priv fn dispatch_slot(work: std.sync.Channel<WorkerTask>, mut slot: WasmSlot) -> bool {
+    if slot.in_flight || slot.retiring || slot.inst.is_empty() { return false }
+    if slot.pending_config.is_empty() && slot.pending_batches.is_empty() { return false }
+    let config: Option<(WasmSpec, Vec<isocast.wasmfilter.Param>)> =
+        if (try slot.pending_config.pop()) is .Ok(c) { .Some(move c) } else { .None }
+    if config.is_some() { slot.off = false }
+    let batch: Option<WasmBatch> = slot.pending_batches.try_remove(0)
+    let .Ok(inst) = (try slot.inst.pop()) else { return false }
+    slot.in_flight = true
+    let task = WorkerTask { id: slot.id, inst: move inst, reconfigure: move config, batch: move batch }
+    match work.try_send(move task) {
+        .Ok(_) => true,
+        .Err(.Full { item }) | .Err(.Closed { item }) => {
+            slot.in_flight = false
+            slot.inst.push(move item.inst)
+            false
+        },
+    }
+}
+
+priv fn update_layout(bus: WasmBus, bank: WasmBank) {
+    let routes: Vec<WasmRoute> = []
+    let has_active = false
+    for spec in bank.specs {
+        let route = WasmRoute { source: spec.source.clone(), order: spec.order, side: !spec.key.is_empty() }
+        for slot in bank.slots {
+            if slot.retiring || slot.spec.source != spec.source || slot.spec.order != spec.order { continue }
+            let off = slot.off || !slot.ready
+            if slot.runs_in == "iso" {
+                route.iso_id = slot.id
+                route.iso_delay = slot.delay
+                route.iso_off = off
+                if !off { has_active = true }
+            } else {
+                route.pub_id = slot.id
+                route.pub_delay = slot.delay
+                route.pub_off = off
+                if !off { has_active = true }
+            }
+        }
+        routes.push(move route)
+    }
+    bus.layout.with { mut current =>
+        if current.revision != bank.revision || current.has_active != has_active || current.routes != routes {
+            current.revision = bank.revision
+            current.has_active = has_active
+            current.routes = routes.clone()
+            current.serial += 1
+            bus.ready.store(current.serial, .Release)
+        }
+    }
+}
+
+priv fn report_bank(bus: WasmBus, mut bank: WasmBank, now: u64) {
+    let rows: Vec<std.json.Value> = []
+    for slot in bank.slots {
+        if slot.retiring { continue }
+        let row = if !slot.inst.is_empty() { wasm_info(slot.inst[0], slot.misses) }
+            else if slot.status.is_object() {
+                isocast.proto.merge_patch(slot.status,
+                    isocast.proto.object([("misses", isocast.proto.value(slot.last_misses + slot.misses))]))
+            } else {
+                wasm_info_row(slot.spec, slot.runs_in, if slot.off { "off" } else { "restarting" },
+                    slot.delay, "", WasmCost {}, slot.misses)
+            }
+        rows.push(move row)
+    }
+    for over in bank.overflow {
+        rows.push(wasm_overflow_info(over.spec, over.runs_in, over.reason))
+    }
+    bus.status.with { mut snap =>
+        snap.revision = bank.revision
+        snap.rows = rows.clone()
+    }
+    bank.reported = now
+}
+
+priv fn wanted_instances(bank: WasmBank) -> Vec<(WasmSpec, str)> {
+    let out: Vec<(WasmSpec, str)> = []
+    if bank.demand.any_output {
+        for spec in bank.specs {
+            if bank.demand.pub_sources.contains(spec.source) { out.push((spec.clone(), "mix")) }
+        }
+        for spec in bank.specs {
+            if spec.iso && bank.demand.iso_sources.contains(spec.source) { out.push((spec.clone(), "iso")) }
+        }
+    } else if !bank.ever_active {
+        // Pre-warm during engine startup before the first take/stream begins.
+        // Once outputs have run and stopped, release unused instances until needed again.
+        for spec in bank.specs { out.push((spec.clone(), "mix")) }
+        for spec in bank.specs { if spec.iso { out.push((spec.clone(), "iso")) } }
+    }
+    out
+}
+
+priv fn reconcile_bank(bus: WasmBus, work: std.sync.Channel<WorkerTask>, mut bank: WasmBank, shutting_down: bool)
+    needs { Host } {
+    if shutting_down { return }
+    let wanted = wanted_instances(bank)
+    let matched: Vec<bool> = Vec.filled(wanted.len(), false)
+    let i = 0u64
+    while i < bank.slots.len() {
+        if bank.slots[i].retiring { i += 1; continue }
+        let found: Option<u64> = .None
+        for w in 0..wanted.len() {
+            if matched[w] || !wanted[w].0.conflict.is_empty() { continue }
+            if bank.slots[i].runs_in == wanted[w].1 && same_wasm(bank.slots[i].spec, wanted[w].0) {
+                found = .Some(w)
+                break
+            }
+        }
+        if found is .Some(w) {
+            matched[w] = true
+            let next_spec = wanted[w].0
+            let changed = bank.slots[i].spec.given != next_spec.given
+            bank.slots[i].spec = next_spec.clone()
+            if changed {
+                let params = wit_params(isocast.proto.get(next_spec.definition, "params"), next_spec.given)
+                bank.slots[i].pending_config.clear()
+                bank.slots[i].pending_config.push((next_spec.clone(), params))
+                bank.slots[i].off = false
+                let _ = dispatch_slot(work, mut bank.slots[i])
+            } else if !bank.slots[i].inst.is_empty() {
+                bank.slots[i].inst[0].spec = next_spec.clone()
+            }
+            i += 1
+        } else {
+            bank.slots[i].retiring = true
+            bank.slots[i].pending_config.clear()
+            bank.slots[i].pending_batches.clear()
+            if !bank.slots[i].in_flight {
+                let _ = bank.slots.try_remove(i)
+            } else {
+                i += 1
+            }
+        }
+    }
+    bank.overflow.clear()
+    for w in 0..wanted.len() {
+        if matched[w] { continue }
+        let spec = wanted[w].0
+        let runs_in = wanted[w].1
+        if !spec.conflict.is_empty() {
+            let reason = spec.conflict.clone()
+            bank.overflow.push(WasmOverflow { spec: spec.clone(), runs_in: runs_in.clone(), reason: reason.clone() })
+            let key = "${spec.path}|${spec.kind}|$runs_in|conflict"
+            if !bank.warned_overflow.contains(key) {
+                bank.warned_overflow.push(key)
+                let which = if runs_in == "iso" { "filtered ISO" } else { "mix" }
+                let _ = bus.events.try_send(.Warning("${spec.path} (${spec.kind}, $which) turned off: $reason"))
+            }
+            continue
+        }
+        if bank.slots.len() < WASM_INSTANCES {
+            let id = bank.next_id
+            bank.next_id += 1
+            let params = wit_params(isocast.proto.get(spec.definition, "params"), spec.given)
+            let inst = WasmInstance { id, runs_in: runs_in.clone(), spec: spec.clone(), params: params.clone() }
+            let slot = WasmSlot { id, runs_in: runs_in.clone(), spec: spec.clone(), ready: false,
+                status: wasm_info_row(spec, runs_in, "restarting", 0, "", WasmCost {}, 0) }
+            slot.inst.push(move inst)
+            slot.pending_config.push((spec.clone(), params))
+            let _ = dispatch_slot(work, mut slot)
+            bank.slots.push(move slot)
+        } else {
+            let reason = "16 Wasm instances in use; passing audio through"
+            bank.overflow.push(WasmOverflow { spec: spec.clone(), runs_in: runs_in.clone(), reason: reason.clone() })
+            let key = "${spec.path}|${spec.kind}|$runs_in"
+            if !bank.warned_overflow.contains(key) {
+                bank.warned_overflow.push(key)
+                let which = if runs_in == "iso" { "filtered ISO" } else { "mix" }
+                let _ = bus.events.try_send(.Warning("${spec.path} (${spec.kind}, $which) turned off: $reason"))
+            }
+        }
+    }
+    update_layout(bus, bank)
+    report_bank(bus, mut bank, Host.now_ticks())
+}
+
+priv fn apply_plan(bus: WasmBus, work: std.sync.Channel<WorkerTask>, mut bank: WasmBank, shutting_down: bool)
+    needs { Host } {
+    let plan = bus.plan.with { mut p => p.clone() }
+    if plan.revision == bank.revision { return }
+    bank.revision = plan.revision
+    bank.specs = plan.specs.clone()
+    bank.warned_overflow.clear()
+    reconcile_bank(bus, work, mut bank, shutting_down)
+}
+
+priv fn handle_done(bus: WasmBus, work: std.sync.Channel<WorkerTask>, mut bank: WasmBank,
+    move done: WorkerDone, shutting_down: bool) needs { Host } {
+    let .Some(i) = (bank.slots.find_index { s => s.id == done.id }) else { return }
+    let inst = done.inst
+    bank.slots[i].in_flight = false
+    if bank.slots[i].retiring || shutting_down {
+        let _ = bank.slots.try_remove(i)
+        if !shutting_down { reconcile_bank(bus, work, mut bank, false) }
+        return
+    }
+    let was_ready = bank.slots[i].ready
+    let changed = bank.slots[i].delay != inst.delay || bank.slots[i].off != inst.off || !was_ready
+    bank.slots[i].ready = true
+    bank.slots[i].delay = inst.delay
+    bank.slots[i].off = inst.off
+    if bank.slots[i].misses > 0 {
+        inst.cost.misses += bank.slots[i].misses
+        bank.slots[i].misses = 0
+    }
+    bank.slots[i].last_misses = inst.cost.misses
+    bank.slots[i].status = wasm_info(inst, 0)
+    bank.slots[i].inst.push(move inst)
+    if !bank.slots[i].off || !bank.slots[i].pending_config.is_empty() {
+        let _ = dispatch_slot(work, mut bank.slots[i])
+    } else {
+        bank.slots[i].pending_batches.clear()
+    }
+    if changed { update_layout(bus, bank) }
+    let now = Host.now_ticks()
+    if changed || now.saturating_sub(bank.reported) >= mediatime.TICKS_PER_SEC {
+        report_bank(bus, mut bank, now)
+    }
+}
+
+priv fn wasm_pool_worker(bus: WasmBus, work: std.sync.Channel<WorkerTask>, base: str, initial_fps: u32)
+    needs { Host, std.sys.Fs } {
+    let rt = set_wasm_rt(initial_fps)
+    let steps = 0u64
+    while (try work.recv()) is .Ok(task) {
+        steps += 1
+        if rt && steps % 64 == 0 && Host.policy_default() {
+            let _ = set_wasm_rt(bus.fps.load(.Acquire))
+        }
+        let inst = task.inst
+        if !inst.loaded {
+            inst.bytes = wasm_code(base, inst.spec) ?? []
+            inst.loaded = true
+        }
+        if task.reconfigure is .Some(cfg) {
+            inst.spec = cfg.0
+            inst.params = cfg.1
+            if inst.off {
+                inst.off = false
+                inst.cost.recent.clear()
+            }
+            prepare_guest(bus, mut inst)
+        }
+        if task.batch is .Some(batch) {
+            let result = run_batch(bus, mut inst, batch)
+            let _ = bus.results.try_send(move result)
+        }
+        let _ = bus.inbox.send(.Done(WorkerDone { id: task.id, inst: move inst }))
+    }
+}
+
+priv fn run_supervisor_loop(bus: WasmBus, work: std.sync.Channel<WorkerTask>, mut bank: WasmBank)
+    needs { Host } {
+    let rt = set_wasm_rt(bus.fps.load(.Acquire))
+    let steps = 0u64
+    let shutting_down = false
+    apply_plan(bus, work, mut bank, false)
+    while !shutting_down || in_flight_count(bank) > 0 {
+        let .Ok(msg) = (try bus.inbox.recv()) else { break }
+        steps += 1
+        if rt && steps % 128 == 0 && Host.policy_default() {
+            let _ = set_wasm_rt(bus.fps.load(.Acquire))
+        }
+        match msg {
+            .Shutdown => {
+                shutting_down = true
+                for slot in mut bank.slots {
+                    slot.pending_config.clear()
+                    slot.pending_batches.clear()
+                }
+                work.close()
+            },
+            .Install => {
+                if !shutting_down { apply_plan(bus, work, mut bank, false) }
+            },
+            .Demand(demand) => {
+                if !shutting_down && demand != bank.demand {
+                    if demand.any_output { bank.ever_active = true }
+                    bank.demand = move demand
+                    bank.warned_overflow.clear()
+                    reconcile_bank(bus, work, mut bank, false)
+                }
+            },
+            .Submit(batch) => {
+                if shutting_down { continue }
+                if (bank.slots.find_index { s => !s.retiring && s.id == batch.id }) is .Some(i) {
+                    if bank.slots[i].off { continue }
+                    if bank.slots[i].pending_batches.len() >= WASM_BATCH_QUEUE {
+                        let _ = bank.slots[i].pending_batches.try_remove(0)
+                    }
+                    bank.slots[i].pending_batches.push(move batch)
+                    let _ = dispatch_slot(work, mut bank.slots[i])
+                }
+            },
+            .Miss { id, count, dry, at_tick } => {
+                if shutting_down { continue }
+                if (bank.slots.find_index { s => !s.retiring && s.id == id }) is .Some(i) {
+                    bank.slots[i].misses += count
+                    if dry && (bank.slots[i].warned_miss == 0 ||
+                        at_tick.saturating_sub(bank.slots[i].warned_miss) >= 5 * mediatime.TICKS_PER_SEC) {
+                        bank.slots[i].warned_miss = at_tick
+                        let which = if bank.slots[i].runs_in == "iso" { "filtered ISO" } else { "mix" }
+                        let _ = bus.events.try_send(.Warning(
+                            "${bank.slots[i].spec.path} (${bank.slots[i].spec.kind}, $which) missed deadline; passed dry audio through"))
+                    }
+                    report_bank(bus, mut bank, at_tick)
+                }
+            },
+            .Done(done) => handle_done(bus, work, mut bank, move done, shutting_down),
+        }
+    }
+    work.close()
+}
+
+priv fn wasm_supervisor(bus: WasmBus, cfg: Settings) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    let bank = WasmBank {}
+    // Stay parked with zero pool threads until a setup actually uses a Wasm filter.
+    let started = false
+    while !started {
+        let .Ok(msg) = (try bus.inbox.recv()) else { return }
+        match msg {
+            .Shutdown => return,
+            .Install => {
+                let empty = bus.plan.with { mut p => p.specs.is_empty() }
+                if !empty { started = true }
+            },
+            .Demand(d) => {
+                if d.any_output { bank.ever_active = true }
+                bank.demand = move d
+            },
+            _ => (),
+        }
+    }
+    let work = std.sync.Channel.new<WorkerTask>(32)
+    defer std.sync.Channel.release(move work)
+    let fps = bus.fps.load(.Acquire)
+    let base = cfg.plugins.clone()
+    scope {
+        let w0 = fork { wasm_pool_worker(bus, work, base.clone(), fps) }
+        let w1 = fork { wasm_pool_worker(bus, work, base.clone(), fps) }
+        let w2 = fork { wasm_pool_worker(bus, work, base.clone(), fps) }
+        let w3 = fork { wasm_pool_worker(bus, work, base, fps) }
+        run_supervisor_loop(bus, work, mut bank)
+        w0.join_ok()
+        w1.join_ok()
+        w2.join_ok()
+        w3.join_ok()
+    }
+}

@@ -18,12 +18,19 @@ for exe in /usr/bin/isocast{,d,-ui,-browser,-media,-vst2,-vst3}; do
   libs=$(ldd "$exe")
   if grep -F 'not found' <<< "$libs"; then exit 1; fi
 done
-/usr/bin/isocast-ui --version | grep -F '(Rune)'
 grep -Fx 'Exec=isocast-ui' /usr/share/applications/dev.isocast.Isocast.desktop
 test -s /usr/share/icons/hicolor/scalable/apps/dev.isocast.Isocast.svg
 command -v gtk4-broadwayd
 export XDG_RUNTIME_DIR=/tmp/isocast-runtime LP_NUM_THREADS=2
 mkdir -m 700 "$XDG_RUNTIME_DIR"
+if [[ ${ISOCAST_RELEASE_PAYLOAD:-} == blood ]]; then
+  dnf --disablerepo='*cisco*' install -y python3
+  scripts/package-linux.sh --verify-blood /usr/bin
+  test -s /usr/share/isocast/fonts/MonaSans-Regular.ttf
+  ldd /usr/bin/isocastd | grep -F '/usr/lib64/isocast/libvo-aacenc.so.0'
+else
+  /usr/bin/isocast-ui --version | grep -F '(Rune)'
+fi
 if [[ $1 == archlinux ]]; then
   pacman -S --needed --noconfirm python ffmpeg
 else

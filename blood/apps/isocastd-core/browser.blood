@@ -62,7 +62,7 @@ priv fn browser_page(row: std.json.Value, roots: isocast.library.Roots, cfg: Set
         location = std.sys.Fs.resolve(path) ?? fail fault("sources.$id.file: cannot resolve browser page")
         outside_roots = !roots.allows(location)
         if restricted && outside_roots { fail fault("sources.$id.file: outside shared folders; use folder_roots_set") }
-        if !((std.sys.Fs.stat(location) ?? fail fault("sources.$id.file: missing page")).kind is .File) {
+        if !((std.sys.Fs.lstat(location) ?? fail fault("sources.$id.file: missing page")).kind is .File) {
             fail fault("sources.$id.file: expected a regular file")
         }
         if isocast.proto.flag(row, "own", false) {
@@ -101,25 +101,11 @@ priv fn check_sources(mut s: Server, caller: isocast.proto.Caller, doc: std.json
                 let w = isocast.proto.dimension(row, "width", 800)
                 let h = isocast.proto.dimension(row, "height", 600)
                 let fps = isocast.proto.dimension(row, "fps", 30)
-                if w == 0 || h == 0 || w > 8192 || h > 8192 || fps == 0 || fps > 60 {
-                    fail isocast.proto.invalid("browser: invalid dimensions")
-                }
+                if w == 0 || h == 0 || w > 8192 || h > 8192 || fps == 0 || fps > 60 { fail isocast.proto.invalid("browser: invalid dimensions") }
                 pixels += w.to_u64()*h.to_u64()
             }
             if pages > 32 || pixels > 67108864 { fail isocast.proto.invalid("browser: limit of 32 sources or 64 megapixels") }
-            if !before.is_empty() {
-                // Match existing browser pages by id so removing or reordering an
-                // earlier page does not force re-checking an unchanged later one.
-                let omit = isocast.proto.object([
-                    ("audio", .Null), ("id", .Null), ("name", .Null),
-                    ("width", .Null), ("height", .Null), ("fps", .Null),
-                    ("filters", .Null), ("audio_filters", .Null),
-                    ("shutdown_when_hidden", .Null), ("refresh_when_shown", .Null),
-                ])
-                let row_id = isocast.proto.get(row, "id")
-                let row_page = isocast.proto.merge_patch(row, omit)
-                if (before.any { old => isocast.proto.get(old, "id") == row_id && isocast.proto.merge_patch(old, omit) == row_page }) { continue }
-            }
+            if !before.is_empty() && (before.any { old => same_browser_target(old, row) }) { continue }
             if isocast.proto.flag(row, "own", false) && !(caller is .LocalPerson { .. }) {
                 fail isocast.proto.denied("browser: trusted pages require a local person")
             }
@@ -197,7 +183,7 @@ priv fn validate_browser(mut s: Server, req: isocast.proto.Request, caller: isoc
     let raw = if !full.is_null() && (change || req.method == "start") { full.clone() }
         else if change { isocast.proto.setup_patch(s.ctl.setup.raw, patch) } else { s.ctl.setup.raw.clone() }
     if change || req.method == "start" { let _ = isocast.proto.from_setup(raw)? }
-    check_sources(mut s, caller, raw, full.is_null() || (change && !supplied_setup))?
+    check_sources(mut s, caller, raw, full.is_null() || change)?
 }
 
 // A single admission slot bounds retained client text and outstanding work.
@@ -394,33 +380,21 @@ priv fn load_browser_files(mut s: Server) needs { std.sys.Fs, std.sys.Stdio, med
     atomic(path, std.json.encode(s.page_files))?
 }
 
-// A personal overlay can contain HTTP userinfo. Never echo it to another
-// caller, including through plan differences or a library document.
-priv fn shared_browser_data(v: std.json.Value) -> std.json.Value {
-    if v is .Object { keys, values } {
-        let result = std.json.object()
-        for i in 0..keys.len() { result.push(keys.get(i), shared_browser_data(values.get(i))) }
-        return result.finish()
-    }
-    if v.is_array() { return isocast.proto.array([shared_browser_data(x) for x in isocast.proto.items(v)]) }
-    if v.as_str() is .Some(text) && text.contains("@") &&
-        (text.trim().starts_with("https://") || text.trim().starts_with("http://")) {
-        let url = std.url.parse(text.trim()) ?? return isocast.proto.string("[private]")
-        if !url.userinfo.is_empty() { return isocast.proto.string("[private]") }
-    }
-    v.clone()
-}
+// Shared view redacts userinfo and credential-like query/fragment parameters.
+priv fn shared_browser_data(v: std.json.Value) -> std.json.Value { redact_shared_value(v) }
 
 // Publish the normalized page commands and their setup together. In
 // particular, a revoked file has no command on the very next roots edit.
 // The media worker never resolves a path against an old root snapshot.
 priv struct Publication {
     version: u64 = 0, roots_rev: u64 = 0, json: str = "", pages: Vec<PageSpec> = [],
+    hidden: Vec<isocast.proto.HiddenApp> = [], vst2_filters: Vec<Vst2Spec> = [],
 }
 
 priv fn publish_setup(b: Bridge, s: Server) needs { std.sys.Fs, std.sys.Stdio } {
     let update = Publication { version: s.demand.version, roots_rev: s.demand.roots_rev,
-        json: isocast.proto.setup_json(s.ctl.setup) }
+        json: render_setup_raw(s, .LocalPerson { by: "local" }).encode(), hidden: all_hidden_apps(s),
+        vst2_filters: enabled_vst2_specs(s) }
     for row in isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "sources")) {
         if isocast.proto.text(row, "kind", "") != "browser" || !isocast.proto.flag(row, "enabled", true) { continue }
         let key = browser_file_key(s.book.collection, row)
@@ -610,7 +584,7 @@ priv fn page_message(mut s: Server, id: str, epoch: u64, data: [u8]) {
     isocast.control.emit(s.ctl, mut out, "browser_page", isocast.proto.object([("source", isocast.proto.string(id)), ("message", isocast.proto.string(text))]))
     for ev in out.events {
         for client in ev.clients {
-            if (s.clients.any { p => p.fd == client && !p.remote && p.scope == 0 }) { queue(mut s, client, ev.json) }
+            if (s.clients.any { p => p.fd == client && !p.remote && p.scope == 0 && !p.restricted }) { queue(mut s, client, ev.json) }
         }
     }
 }

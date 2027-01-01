@@ -224,6 +224,43 @@ select_embed_cc() {
   fi
 }
 
+# The pinned pkg/ui uses __has_include, ELF .deplibs and /usr/local.
+# For release builds give only this track the exact SDK, replace its search
+# paths and drop the development rpath. Never install headers on the host.
+linux_release_gpu() {
+  local digest sdk="$SCRATCH/wgpu" zip="$SCRATCH/wgpu.zip"
+  case "$ARCH" in
+    x86_64) digest=95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a ;;
+    aarch64) digest=015fcdf1dbae82e614a783cc38017e5399ae0927a889fe9b69c9b664bc61b47a ;;
+    *) die "wgpu-native: unsupported Linux architecture: $ARCH" ;;
+  esac
+  pkg-config --exists wayland-client xcb xcb-randr xkbcommon harfbuzz fontconfig freetype2 ||
+    die "Linux desktop requires Wayland, XCB/RandR, xkbcommon, HarfBuzz, Fontconfig and FreeType headers"
+  curl --proto '=https' -fsSL --retry 3 --max-time 300 -o "$zip" \
+    "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-$ARCH-release.zip"
+  echo "$digest  $zip" | sha256sum -c -
+  unzip -q "$zip" include/webgpu/webgpu.h include/webgpu/wgpu.h lib/libwgpu_native.a -d "$sdk"
+  export WGPU_SDK="$sdk" WGPU_CC="${BLOOD_CC:-clang}" BLOOD_DIRECT_LD=0
+  # Blood accepts SDK headers under the selected compiler's prefix.
+  mkdir "$sdk/bin"
+  cat > "$sdk/bin/clang" <<'WRAPPER'
+#!/usr/bin/env bash
+set -eu
+args=()
+for arg in "$@"; do
+  case "$arg" in
+    -I/usr/local/include) arg="-I$WGPU_SDK/include" ;;
+    -L/usr/local/lib) arg="-L$WGPU_SDK/lib"; args+=("-Wl,-Map,$WGPU_SDK/link.map") ;;
+    -Wl,-rpath,/usr/local/lib) continue ;;
+  esac
+  args+=("$arg")
+done
+exec "$WGPU_CC" "${args[@]}"
+WRAPPER
+  chmod 755 "$sdk/bin/clang"
+  export BLOOD_CC="$sdk/bin/clang"
+}
+
 # Remove platform-specific pkg/ leaves that cannot link on the current host.
 prune_pkg_leaves() {
   local root="$1"
@@ -420,7 +457,9 @@ run_track() {
       note_ran isocastd
       ;;
     isocast-ui)
-      if [ "$OS" = "Linux" ]; then
+      if [ "$OS" = Linux ] && [ "${ISOCAST_APP_TARGET:-}" = isocast-ui-blood ]; then
+        : # Set up the pinned SDK below, after selecting Clang.
+      elif [ "$OS" = "Linux" ]; then
         # The UI needs both WebGPU headers and the matching native library.
         # wgpuGetVersion packs the major version into the high byte.
         if [ ! -f /usr/include/wayland-client.h ] || [ ! -f /usr/include/harfbuzz/hb.h ] ||
@@ -482,7 +521,18 @@ run_track() {
         if [ -f package.lock ]; then
           "$BLOOD" pkg fetch
         fi
+        if [ "$OS" = Linux ] && [ "${ISOCAST_APP_TARGET:-}" = isocast-ui-blood ]; then
+          linux_release_gpu
+        fi
         BLOOD="$BLOOD" OUT_DIR="$stage" "$dir/apps/isocast-ui/build.sh"
+        if [ "$OS" = Linux ] && [ "${ISOCAST_APP_TARGET:-}" = isocast-ui-blood ]; then
+          grep -Fq "$WGPU_SDK/lib/libwgpu_native.a(" "$WGPU_SDK/link.map" ||
+            die "Linux desktop did not link the pinned static wgpu-native"
+          dynamic=$(readelf -d "$stage/isocast-ui-blood")
+          if printf '%s\n' "$dynamic" | grep -Eq 'libwgpu_native|RPATH|RUNPATH'; then
+            die "Linux desktop has a non-portable wgpu dependency or rpath"
+          fi
+        fi
         if [ "$DO_CHECK" -eq 1 ]; then
           "$BLOOD" --all-errors check isocast-ui
           "$BLOOD" lint isocast-ui

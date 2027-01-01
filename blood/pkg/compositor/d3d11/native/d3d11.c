@@ -7,7 +7,7 @@
 #include <string.h>
 
 enum { INVALID = -1, DISABLED = -2, LIBRARY = -3, ENGINE = -4, GPU = -5, FORMAT = -6 };
-enum { MAX_ENGINES = 16, MAX_FRAMES = 16 };
+enum { MAX_ENGINES = 16, MAX_FRAMES = 16, MAX_LAYERS = 2048, MAX_OUTPUTS = 32 };
 enum { PS_LAYER, PS_SCALE, PS_Y, PS_UV, PS_RGB, PS_COUNT };
 
 /* Borrowed Blood slices and repr(C) records. */
@@ -690,6 +690,7 @@ int32_t blood_d3d11_execute(uint32_t slot, uint32_t gen, const Plan *plan,
                             uint64_t *fence, uint64_t *gpu_ns) {
     if (!pool || (stage_count && !stages)) return INVALID;
     if (!plan || !fence || !gpu_ns || (nl && !layers) || (no && !specs) ||
+        nl > MAX_LAYERS || no > MAX_OUTPUTS ||
         nl > SIZE_MAX / sizeof(Views) || no > SIZE_MAX / sizeof(Views) - nl) return INVALID;
     Views local[32] = {0};
     Views *views = nl + no <= ARRAYSIZE(local) ? local : calloc(nl + no, sizeof(Views));

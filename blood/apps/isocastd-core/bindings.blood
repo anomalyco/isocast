@@ -1,0 +1,479 @@
+namespace isocastd_core
+
+@derive(std.Json)
+priv struct BindingGrant {
+    collection: str,
+    slot: str,
+    key: str,
+    plugin: str,
+}
+
+priv fn same_binding_grants(a: [BindingGrant], b: [BindingGrant]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].collection != b[i].collection || a[i].slot != b[i].slot ||
+            a[i].key != b[i].key || a[i].plugin != b[i].plugin { return false }
+    }
+    true
+}
+
+priv fn with_plugin_data_read(s: Server, caller: isocast.proto.Caller) -> isocast.proto.Caller {
+    if caller is .Plugin { .. } {
+        let limits = isocast.proto.install_limits(caller)
+        limits.data_read = if live_plugin(s, caller) is .Some(ext) {
+            ext.manifest.permissions.data_read.clone()
+        } else { [] }
+        return with_limits(caller, move limits)
+    }
+    caller.clone()
+}
+
+priv fn preserve_damaged_file(path: str) needs { std.sys.Fs } {
+    loop (n: u64 = 1) {
+        if n > 1000 { break }
+        match try std.sys.Fs.copy_file_with(path, "$path.damaged-$n", std.sys.CopyOptions { overwrite: .FailIfExists }) {
+            .Ok(_) => break,
+            .Err(e) => if e.kind is .Exists { continue(n + 1) } else { break },
+        }
+    }
+}
+
+priv fn load_binding_grants(mut s: Server) needs { std.sys.Fs, std.sys.Stdio } {
+    let path = "${s.book.dir}/data-bindings.json"
+    if !(std.sys.Fs.exists(path) ?? false) { return }
+    let bytes = match try std.sys.Fs.read(path) {
+        .Ok(data) => data,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("warning: cannot read data-bindings.json")
+            preserve_damaged_file(path)
+            return
+        },
+    }
+    let text = std.text.from_utf8_slice(bytes) ?? ""
+    if (try std.json.decode<Vec<BindingGrant>>(text)) is .Ok(list) {
+        s.binding_grants = list
+        return
+    }
+    std.sys.Stdio.eprintln("warning: invalid data-bindings.json; preserving damaged copy")
+    preserve_damaged_file(path)
+    s.binding_grants = []
+}
+
+priv fn save_binding_grants(mut s: Server) needs { mediaio.Storage } {
+    s.binding_grants_dirty = (try atomic("${s.book.dir}/data-bindings.json", std.json.encode(s.binding_grants))).is_err()
+}
+
+priv fn remember_binding_grants(
+    mut grants: Vec<BindingGrant>, collection: str,
+    before: std.json.Value, after: std.json.Value, caller: isocast.proto.Caller,
+) -> bool {
+    let other: Vec<BindingGrant> = []
+    let prior_grants: Vec<BindingGrant> = []
+    for g in grants {
+        if g.collection == collection { prior_grants.push(g.clone()) }
+        else { other.push(g.clone()) }
+    }
+    let prior_bindings = isocast.proto.data_bindings(before) ?? []
+    let next_bindings = isocast.proto.data_bindings(after) ?? []
+    let matched = isocast.proto.match_bindings(prior_bindings.view_of(), next_bindings.view_of())
+    let grant_used = Vec.filled(prior_grants.len(), false)
+    let next_grants: Vec<BindingGrant> = []
+    for ni in 0..next_bindings.len() {
+        let b = next_bindings[ni]
+        if matched[ni] is .Some(pi) {
+            let old = prior_bindings[pi]
+            for j in 0..prior_grants.len() {
+                if !grant_used[j] && prior_grants[j].slot == old.slot && prior_grants[j].key == old.key {
+                    grant_used[j] = true
+                    next_grants.push(BindingGrant {
+                        collection: collection.clone(), slot: b.slot.clone(),
+                        key: b.key.clone(), plugin: prior_grants[j].plugin.clone(),
+                    })
+                    break
+                }
+            }
+        } else if caller is .Plugin { id, .. } {
+            next_grants.push(BindingGrant {
+                collection: collection.clone(), slot: b.slot.clone(),
+                key: b.key.clone(), plugin: id.clone(),
+            })
+        }
+    }
+    for g in next_grants { other.push(g.clone()) }
+    if same_binding_grants(grants.view_of(), other.view_of()) { return false }
+    grants = other
+    true
+}
+
+priv fn copy_binding_grants(mut grants: Vec<BindingGrant>, from_col: str, to_col: str) -> bool {
+    let added = false
+    let copies: Vec<BindingGrant> = []
+    for g in grants {
+        if g.collection == from_col {
+            copies.push(BindingGrant {
+                collection: to_col.clone(), slot: g.slot.clone(),
+                key: g.key.clone(), plugin: g.plugin.clone(),
+            })
+            added = true
+        }
+    }
+    for c in copies { grants.push(c.clone()) }
+    added
+}
+
+priv fn delete_binding_grants(mut grants: Vec<BindingGrant>, col: str) -> bool {
+    let keep = [g.clone() for g in grants if g.collection != col]
+    if keep.len() == grants.len() { return false }
+    grants = keep
+    true
+}
+
+priv fn plugin_binding_authorized(s: Server, plugin_id: str, key: str) -> bool {
+    for ext in s.extensions {
+        if ext.manifest.id == plugin_id && ext.enabled {
+            return isocast.library.data_prefix_allows(ext.manifest.permissions.data_read.view_of(), key)
+        }
+    }
+    false
+}
+
+priv fn caller_may_read_data_key(s: Server, caller: isocast.proto.Caller, key: str) -> bool {
+    if caller is .Plugin { .. } {
+        let .Some(ext) = live_plugin(s, caller) else { return false }
+        return isocast.library.data_prefix_allows(ext.manifest.permissions.data_read.view_of(), key)
+    }
+    true
+}
+
+priv fn binding_revoked(s: Server, slot: str, key: str) -> bool {
+    for g in s.binding_grants {
+        if g.collection == s.book.collection && g.slot == slot && g.key == key {
+            if !plugin_binding_authorized(s, g.plugin, g.key) { return true }
+        }
+    }
+    false
+}
+
+priv fn has_revoked_bindings(s: Server) -> bool {
+    for g in s.binding_grants {
+        if g.collection == s.book.collection && !plugin_binding_authorized(s, g.plugin, g.key) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn strip_text_binding(obj: std.json.Value) -> std.json.Value {
+    let cleared = assigned(obj, "data", .Null)
+    assigned(cleared, "text", isocast.proto.string(""))
+}
+
+priv fn strip_item_bindings(
+    s: Server, caller: isocast.proto.Caller,
+    rows: [std.json.Value], sources: [std.json.Value],
+    parent_path: str, depth: u64,
+) -> (Vec<std.json.Value>, bool) {
+    if depth > 64 { return ([r.clone() for r in rows], false) }
+    let out: Vec<std.json.Value> = []
+    let changed = false
+    let seen_labels: Vec<(str, u64)> = []
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        let base_label = isocast.proto.text(row, "id", isocast.proto.text(row, "source", ""))
+        let seg = if !base_label.is_empty() { isocast.proto.next_sibling_segment(mut seen_labels, base_label) } else { "#$i" }
+        let item_path = "$parent_path/$seg"
+        let (key, from_source) = isocast.proto.effective_item_binding(sources, row)
+        if !key.is_empty() && (!caller_may_read_data_key(s, caller, key) || binding_revoked(s, item_path, key)) {
+            if from_source {
+                let blank = isocast.proto.object([("kind", isocast.proto.string("text")), ("text", isocast.proto.string(""))])
+                row = assigned(assigned(row, "source", .Null), "content", blank)
+            } else {
+                let content = isocast.proto.get(row, "content")
+                row = assigned(row, "content", strip_text_binding(content))
+            }
+            changed = true
+        }
+        let children = isocast.proto.get(row, "children")
+        if children.is_array() {
+            let (next_children, sub_changed) = strip_item_bindings(s, caller, isocast.proto.items(children).view_of(), sources, item_path, depth + 1)
+            if sub_changed {
+                row = assigned(row, "children", isocast.proto.array(next_children))
+                changed = true
+            }
+        }
+        out.push(row)
+    }
+    (out, changed)
+}
+
+/// Produce a render-safe copy of `s.ctl.setup.raw` with revoked plugin bindings
+/// (and for a plugin caller, any data key outside its `data_read` prefixes)
+/// cleared to blank text. Used for both live engine publication and snapshots
+/// so block metadata never touches the 4 KiB live data values buffer.
+priv fn render_setup_raw(s: Server, caller: isocast.proto.Caller) -> std.json.Value {
+    let plugin_viewer = caller is .Plugin { .. }
+    if !plugin_viewer && !has_revoked_bindings(s) {
+        return s.ctl.setup.raw.clone()
+    }
+    let raw = s.ctl.setup.raw.clone()
+    let orig_sources = isocast.proto.items(isocast.proto.get(raw, "sources"))
+    let next_sources: Vec<std.json.Value> = []
+    let sources_changed = false
+    let seen_sources: Vec<(str, u64)> = []
+    for i in 0..orig_sources.len() {
+        let row = orig_sources[i].clone()
+        let id = isocast.proto.text(row, "id", "")
+        let seg = if !id.is_empty() { isocast.proto.next_sibling_segment(mut seen_sources, id) } else { "#$i" }
+        if isocast.proto.text(row, "kind", "") == "text" {
+            if isocast.proto.get(row, "data").as_str() is .Some(key) && !key.is_empty() {
+                if !caller_may_read_data_key(s, caller, key) || binding_revoked(s, "source:$seg", key) {
+                    row = strip_text_binding(row)
+                    sources_changed = true
+                }
+            }
+        }
+        next_sources.push(row)
+    }
+    if sources_changed {
+        raw = assigned(raw, "sources", isocast.proto.array(next_sources))
+    }
+    let scenes = isocast.proto.items(isocast.proto.get(raw, "scenes"))
+    let next_scenes: Vec<std.json.Value> = []
+    let scenes_changed = false
+    for i in 0..scenes.len() {
+        let sc = scenes[i].clone()
+        let sid = isocast.proto.text(sc, "id", "")
+        let main_items = isocast.proto.get(sc, "items")
+        if main_items.is_array() {
+            let (stripped, ch) = strip_item_bindings(s, caller, isocast.proto.items(main_items).view_of(), orig_sources.view_of(), "$sid/main", 0)
+            if ch { sc = assigned(sc, "items", isocast.proto.array(stripped)); scenes_changed = true }
+        }
+        let vert = isocast.proto.get(sc, "vertical")
+        if vert.is_object() && isocast.proto.get(vert, "items").is_array() {
+            let (stripped, ch) = strip_item_bindings(s, caller, isocast.proto.items(isocast.proto.get(vert, "items")).view_of(), orig_sources.view_of(), "$sid/vertical", 0)
+            if ch { sc = assigned(sc, "vertical", assigned(vert, "items", isocast.proto.array(stripped))); scenes_changed = true }
+        }
+        let canvases = isocast.proto.get(sc, "canvases")
+        if canvases is .Object { keys, values } {
+            let next_canvases = canvases.clone()
+            let c_changed = false
+            for j in 0..keys.len() {
+                let cid = keys.get(j)
+                let cobj = values.get(j)
+                if cobj.is_object() && isocast.proto.get(cobj, "items").is_array() {
+                    let (stripped, ch) = strip_item_bindings(s, caller, isocast.proto.items(isocast.proto.get(cobj, "items")).view_of(), orig_sources.view_of(), "$sid/canvases/$cid", 0)
+                    if ch {
+                        next_canvases = assigned(next_canvases, cid, assigned(cobj, "items", isocast.proto.array(stripped)))
+                        c_changed = true
+                    }
+                }
+            }
+            if c_changed { sc = assigned(sc, "canvases", next_canvases); scenes_changed = true }
+        }
+        let sc_orig = sc.clone()
+        if sc_orig is .Object { keys, values } {
+            for j in 0..keys.len() {
+                let k = keys.get(j)
+                if k == "id" || k == "name" || k == "items" || k == "vertical" || k == "canvases" ||
+                    k == "layout" || k == "style" || k == "filters" || k == "transition" || k == "animations" { continue }
+                let v = values.get(j)
+                if v.is_object() && isocast.proto.get(v, "items").is_array() {
+                    let (stripped, ch) = strip_item_bindings(s, caller, isocast.proto.items(isocast.proto.get(v, "items")).view_of(), orig_sources.view_of(), "$sid/$k", 0)
+                    if ch { sc = assigned(sc, k, assigned(v, "items", isocast.proto.array(stripped))); scenes_changed = true }
+                }
+            }
+        }
+        next_scenes.push(sc)
+    }
+    if scenes_changed {
+        raw = assigned(raw, "scenes", isocast.proto.array(next_scenes))
+    }
+    raw
+}
+
+priv fn published_setup(s: Server) -> isocast.proto.Setup {
+    let raw = render_setup_raw(s, .LocalPerson { by: "local" })
+    isocast.proto.from_setup(raw) ?? s.ctl.setup.clone()
+}
+
+priv fn refresh_binding_views(mut s: Server) {
+    if (s.binding_grants.any { g => g.collection == s.book.collection }) {
+        s.demand.version += 1
+    }
+}
+
+test "plugin binding grants enforce data_read across install, published setup, snapshot and revocation" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, mediaio.Sim, Host.Disabled, secrets.Secrets.Disabled } {
+        let cfg = Settings { os: "macos", home: "", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "/plugins", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        let book = Book { dir: "/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+        let base_doc = r##"{"version":1,"name":"Desk","canvas":{"width":320,"height":180,"fps":20},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"bg","kind":"color","color":"#112233"}],"scenes":[{"id":"live","items":[{"source":"bg"},{"id":"user_lbl","content":{"kind":"text","data":"other.title","size":24},"rect":{"x":0,"y":0,"width":280,"height":40}}]}]}"##
+        let setup = isocast.proto.parse_setup(base_doc)?
+        let s = Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+        let out = isocast.control.Outcome { reply: .Immediate("") }
+        let person = isocast.proto.Caller.LocalPerson { by: "local" }
+        std.sys.Fs.make_dir_all("/book/collections")?
+        std.sys.Fs.make_dir_all("/book/profiles")?
+        let _ = data_rpc(mut s, person, "data_set", isocast.proto.parse_json(r#"{"values":{"other.title":"PRIVATE_VAL","score.home":"SCORE_42"}}"#)?)?
+
+        let m = isocast.library.PluginManifest.parse(r#"{"id":"board","name":"Board","version":"1.0.0","api":1,"permissions":{"methods":["apply","apply_checked","snapshot","library_import","library_create","library_switch"],"data_read":["score"]}}"#)?
+        s.extensions.push(Extension { manifest: m, recordings: "", filters: [], enabled: true })
+        let raw_plugin = isocast.proto.Caller.Plugin { id: "board", scopes: ["apply", "apply_checked", "snapshot", "library_import", "library_create", "library_switch"] }
+
+        // Ungranted key via apply_checked is refused.
+        let notes: Vec<str> = []
+        let bad_req = isocast.proto.Request { method: "apply_checked", params: isocast.proto.parse_json(r#"{"patch":{"scenes":[{"id":"probe","items":[{"id":"p","content":{"kind":"text","data":"other.title","size":24},"rect":{"x":0,"y":0,"width":200,"height":40}}]}]}}"#)? }
+        let checked_bad = prepare_install(s, raw_plugin, mut bad_req, mut notes)?
+        assert (try cue_rpc(mut s, mut out, checked_bad, "apply_checked", bad_req.params)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+
+        // Allowed prefix alongside unchanged user-authored binding succeeds.
+        let before_raw = s.ctl.setup.raw.clone()
+        let ok_req = isocast.proto.Request { method: "apply_checked", params: isocast.proto.parse_json(r#"{"patch":{"scenes":[{"id":"live","items":[{"source":"bg"},{"id":"user_lbl","content":{"kind":"text","data":"other.title","size":24},"rect":{"x":0,"y":0,"width":280,"height":40}},{"id":"score_lbl","content":{"kind":"text","data":"score.home","size":24},"rect":{"x":0,"y":50,"width":280,"height":40}}]}]}}"#)? }
+        let checked_ok = prepare_install(s, raw_plugin, mut ok_req, mut notes)?
+        let _ = cue_rpc(mut s, mut out, checked_ok, "apply_checked", ok_req.params)?
+        assert remember_binding_grants(mut s.binding_grants, s.book.collection, before_raw, s.ctl.setup.raw, checked_ok)
+        assert s.binding_grants.len() == 1 && s.binding_grants[0].key == "score.home" && s.binding_grants[0].plugin == "board"
+
+        // Local person sees both user-authored and granted plugin binding.
+        let local_doc = build_text_doc(s, person, "live", "")
+        assert local_doc.boxes.len() == 2
+        assert local_doc.boxes[0].spans[0].text == "PRIVATE_VAL"
+        assert local_doc.boxes[1].spans[0].text == "SCORE_42"
+
+        // Plugin snapshot sees only its granted prefix, never the user-authored ungranted key.
+        let plugin_doc = build_text_doc(s, checked_ok, "live", "")
+        assert plugin_doc.boxes.len() == 2
+        assert plugin_doc.boxes[0].spans[0].text == ""
+        assert plugin_doc.boxes[1].spans[0].text == "SCORE_42"
+
+        // Revoking the plugin strips its binding from the published setup and snapshots,
+        // without touching the live data buffer or blanking the user's binding.
+        let ver_before = s.demand.version
+        s.extensions[0].enabled = false
+        refresh_binding_views(mut s)
+        assert s.demand.version > ver_before
+        let after_revoke = build_text_doc(s, person, "live", "")
+        assert after_revoke.boxes[0].spans[0].text == "PRIVATE_VAL"
+        assert after_revoke.boxes[1].spans[0].text == ""
+        let pub_setup = published_setup(s)
+        let pub_items = isocast.proto.items(isocast.proto.get(isocast.proto.items(isocast.proto.get(pub_setup.raw, "scenes"))[0], "items"))
+        assert isocast.proto.text(isocast.proto.get(pub_items[1], "content"), "data", "") == "other.title"
+        assert isocast.proto.get(isocast.proto.get(pub_items[2], "content"), "data").is_null()
+
+        // Removing the plugin keeps the grant entry so the binding remains stripped.
+        s.extensions.clear()
+        refresh_binding_views(mut s)
+        let after_remove = build_text_doc(s, person, "live", "")
+        assert after_remove.boxes[0].spans[0].text == "PRIVATE_VAL"
+        assert after_remove.boxes[1].spans[0].text == ""
+    }
+}
+
+test "revocation never overflows data buffer and preserves user bindings across extra fields, duplicate ids and ordering" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, mediaio.Sim, Host.Disabled, secrets.Secrets.Disabled } {
+        let cfg = Settings { os: "linux", home: "/home/u", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "/plugins", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        let book = Book { dir: "/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+        let base_doc = r##"{"version":1,"name":"Desk","canvas":{"width":320,"height":180,"fps":20},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"bg","kind":"color","color":"#112233"}],"scenes":[{"id":"live","items":[{"id":"user_lbl","content":{"kind":"text","data":"other.title","size":24},"rect":{"x":0,"y":0,"width":280,"height":40}},{"content":{"kind":"text","data":"score.home","size":32},"rect":{"x":0,"y":40,"width":200,"height":40}}]}]}"##
+        let setup = isocast.proto.parse_setup(base_doc)?
+        let s = Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+        let person = isocast.proto.Caller.LocalPerson { by: "local" }
+        std.sys.Fs.make_dir_all("/book")?
+        let _ = data_rpc(mut s, person, "data_set", isocast.proto.parse_json(r#"{"values":{"other.title":"USER_TITLE","score.home":"SCORE_99"}}"#)?)?
+        let m = isocast.library.PluginManifest.parse(r#"{"id":"board","name":"Board","version":"1.0.0","api":1,"permissions":{"methods":["apply"],"data_read":["score"]}}"#)?
+        s.extensions.push(Extension { manifest: m, recordings: "", filters: [], enabled: true })
+        let plugin = isocast.proto.Caller.Plugin { id: "board", scopes: ["apply"], limits: isocast.proto.InstallLimits { data_read: ["score"] } }
+
+        // Build an edit where the plugin:
+        // 1) adds an inert row-level "data":"score.home" onto the user's user_lbl,
+        // 2) inserts a plugin unnamed item for score.home BEFORE the user's unnamed score.home item,
+        // 3) adds a duplicate id "user_lbl" bound to score.home,
+        // 4) adds a 5,000-char id item bound to score.home (far larger than the 4 KiB values buffer).
+        let huge_id = ""
+        for _ in 0..250 { huge_id.push("long-plugin-item-id-") }
+        assert huge_id.len() == 5000
+        let plugin_unnamed = isocast.proto.parse_json(r#"{"content":{"kind":"text","data":"score.home","size":18},"rect":{"x":0,"y":90,"width":180,"height":30}}"#)?
+        let user_lbl_extra = isocast.proto.parse_json(r#"{"id":"user_lbl","data":"score.home","content":{"kind":"text","data":"other.title","size":24},"rect":{"x":0,"y":0,"width":280,"height":40}}"#)?
+        let dup_lbl = isocast.proto.parse_json(r#"{"id":"user_lbl","content":{"kind":"text","data":"score.home","size":20},"rect":{"x":0,"y":120,"width":200,"height":30}}"#)?
+        let user_unnamed = isocast.proto.parse_json(r#"{"content":{"kind":"text","data":"score.home","size":32},"rect":{"x":0,"y":40,"width":200,"height":40}}"#)?
+        let huge_item = isocast.proto.object([
+            ("id", isocast.proto.string(huge_id)),
+            ("content", isocast.proto.parse_json(r#"{"kind":"text","data":"score.home","size":16}"#)?),
+            ("rect", isocast.proto.parse_json(r#"{"x":0,"y":150,"width":100,"height":20}"#)?),
+        ])
+        let after_scene = isocast.proto.object([("id", isocast.proto.string("live")),
+            ("items", isocast.proto.array([plugin_unnamed, user_lbl_extra, dup_lbl, user_unnamed, huge_item]))])
+        let after_raw = assigned(s.ctl.setup.raw, "scenes", isocast.proto.array([after_scene]))
+        let after_setup = isocast.proto.from_setup(after_raw)?
+        isocast.proto.authorize_change(plugin, s.ctl.setup, after_setup)?
+        let before_raw = s.ctl.setup.raw.clone()
+        s.ctl.setup = after_setup
+        assert remember_binding_grants(mut s.binding_grants, s.book.collection, before_raw, s.ctl.setup.raw, plugin)
+        // Exactly 3 plugin bindings recorded (plugin_unnamed, dup_lbl, huge_item); neither user item is tagged.
+        assert s.binding_grants.len() == 3
+
+        // Disable plugin: values buffer stays valid and non-empty; ONLY the 3 plugin items are blanked;
+        // both the user's user_lbl (with extra row-level data) AND the user's unnamed score.home stay intact!
+        s.extensions[0].enabled = false
+        refresh_binding_views(mut s)
+        assert s.demand.data_len > 0 && s.demand.data_len < 4096
+        let doc = build_text_doc(s, person, "live", "")
+        assert doc.boxes.len() == 5
+        assert doc.boxes[0].spans[0].text == ""
+        assert doc.boxes[1].spans[0].text == "USER_TITLE"
+        assert doc.boxes[2].spans[0].text == ""
+        assert doc.boxes[3].spans[0].text == "SCORE_99"
+        assert doc.boxes[4].spans[0].text == ""
+
+        // Corrupt data-bindings.json is preserved aside rather than silently overwritten on reload.
+        std.sys.write_text("/book/data-bindings.json", "{corrupt")?
+        load_binding_grants(mut s)
+        assert std.sys.Fs.read_text("/book/data-bindings.json.damaged-1")? == "{corrupt"
+    }
+}
+
+test "library_create rejects foreign profiles and library_switch allows stored user collections" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, mediaio.Sim, Host.Disabled, secrets.Secrets.Disabled } {
+        let cfg = Settings { os: "linux", home: "/home/u", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "/plugins", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        let book = Book { dir: "/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+        let base_doc = r##"{"version":1,"name":"Desk","canvas":{"width":320,"height":180,"fps":20},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"bg","kind":"color","color":"#112233"}],"scenes":[{"id":"live","items":[{"source":"bg"}]}]}"##
+        let setup = isocast.proto.parse_setup(base_doc)?
+        let s = Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+        let out = isocast.control.Outcome { reply: .Immediate("") }
+        for d in ["/book/collections", "/book/profiles", "/takes", "/private"] { std.sys.Fs.make_dir_all(d)? }
+        let mcp = isocast.proto.Caller.LocalMcp { client: "lane" }
+        let m = isocast.library.PluginManifest.parse(r#"{"id":"board","name":"Board","version":"1.0.0","api":1,"permissions":{"methods":["apply","library_create","library_switch","library_import"],"data_read":["score"]}}"#)?
+        s.extensions.push(Extension { manifest: m, recordings: "", filters: [], enabled: true })
+        let plugin = isocast.proto.Caller.Plugin { id: "board", scopes: ["apply", "library_create", "library_switch", "library_import"] }
+
+        // Local person creates an inactive profile pointing to /private and an inactive collection with other.title.
+        let p_id = s.book.lib.create(isocast.library.Create { kind: .Profile, name: "PrivProf" })?
+        std.sys.write_text("/book/profiles/$p_id.json", r#"{"name":"PrivProf","recording":{"folder":"/private","program":{"encoder":{"codec":"h264"}}}}"#)?
+        let c_id = s.book.lib.create(isocast.library.Create { kind: .Collection, name: "PrivCol" })?
+        std.sys.write_text("/book/collections/$c_id.toml", collection_text(isocast.proto.parse_json(r##"{"version":1,"name":"PrivCol","canvas":{"width":320,"height":180,"fps":20},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"bg","kind":"color","color":"#112233"}],"scenes":[{"id":"live","items":[{"id":"secret","content":{"kind":"text","data":"other.title","size":24},"rect":{"x":0,"y":0,"width":200,"height":40}}]}]}"##)?))?
+
+        // Restricted callers cannot copy the inactive profile with a foreign recording folder.
+        let copy_prof = isocast.proto.object([("kind", isocast.proto.string("profile")), ("name", isocast.proto.string("CopiedProf")), ("copy_of", isocast.proto.string(p_id))])
+        assert (try library(mut s, mut out, mcp, "library_create", copy_prof.clone())) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+        assert (try library(mut s, mut out, plugin, "library_create", copy_prof)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+        assert (try mediaio.SimControl.crash_snapshot("/book/profiles/copiedprof.json", [])).is_err()
+
+        // Plugin cannot copy a collection with an ungranted binding, but may switch to a stored user collection
+        // while snapshots still withhold ungranted keys.
+        let copy_col = isocast.proto.object([("kind", isocast.proto.string("collection")), ("name", isocast.proto.string("CopiedCol")), ("copy_of", isocast.proto.string(c_id))])
+        assert (try library(mut s, mut out, plugin, "library_create", copy_col)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+        assert (try mediaio.SimControl.crash_snapshot("/book/collections/copiedcol.toml", [])).is_err()
+        let sw_col = isocast.proto.object([("collection", isocast.proto.string(c_id))])
+        let _ = library(mut s, mut out, plugin, "library_switch", sw_col)?
+        let _ = data_rpc(mut s, .LocalPerson { by: "local" }, "data_set", isocast.proto.parse_json(r#"{"values":{"other.title":"HIDDEN"}}"#)?)?
+        assert build_text_doc(s, plugin, "live", "").boxes[0].spans[0].text == ""
+        assert build_text_doc(s, .LocalPerson { by: "local" }, "live", "").boxes[0].spans[0].text == "HIDDEN"
+    }
+}

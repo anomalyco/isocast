@@ -34,11 +34,28 @@ jobs:
     with:
       commit: ${{ inputs.commit }}
 
-  linux-distro:
-    name: Linux distro (${{ matrix.distro }}, x86_64)
-    # Not part of a release: nothing attaches these packages.
+  native-targets:
+    # Nightly and manual runs only. Release jobs never consume RPMs.
     if: ${{ !inputs.commit }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      payload: ${{ steps.targets.outputs.ISOCAST_RELEASE_PAYLOAD }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/release-payload.sh
+          sparse-checkout-cone-mode: false
+      - id: targets
+        run: sh scripts/release-payload.sh >> "$GITHUB_OUTPUT"
+
+  linux-distro:
+    name: Linux distro (${{ matrix.distro }}, ${{ matrix.runner }})
+    needs: native-targets
+    if: ${{ !inputs.commit }}
+    runs-on: ${{ matrix.runner }}
     container:
       image: ${{ matrix.distro }}:latest
       volumes:
@@ -49,7 +66,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        distro: [archlinux, fedora]
+        include: ${{ fromJSON(needs.native-targets.outputs.payload == 'blood' && '[{"distro":"fedora","runner":"ubuntu-24.04"},{"distro":"fedora","runner":"ubuntu-24.04-arm"}]' || '[{"distro":"archlinux","runner":"ubuntu-24.04"},{"distro":"fedora","runner":"ubuntu-24.04"}]') }}
     defaults:
       run:
         shell: bash
@@ -81,8 +98,13 @@ jobs:
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ inputs.commit || github.sha }}
           persist-credentials: false
 
+      - &select-payload
+        name: Select the release payload from the checked-out commit
+        shell: bash
+        run: tr -d '\r' < scripts/release-payload.sh | sh >> "$GITHUB_ENV"
       - name: Resolve build dependencies from the package recipe
         run: |
           mkdir -m 700 "$XDG_RUNTIME_DIR"
@@ -103,6 +125,16 @@ jobs:
           fi
           rustc -Vv
           df -h .
+
+      - name: Build Blood for the native RPM
+        if: matrix.distro == 'fedora' && env.ISOCAST_RELEASE_PAYLOAD == 'blood'
+        env:
+          ISOCAST_BUILD_COMMIT: ${{ inputs.commit || github.sha }}
+          ISOCAST_RELEASE_BUILD: ${{ inputs.commit && '1' || '' }}
+        run: |
+          dnf --disablerepo='*cisco*' install -y clang lld glslang vulkan-headers libva-devel libxcb-devel \
+            harfbuzz-devel patchelf unzip xz binutils
+          scripts/package-linux.sh --build-blood
 
       - name: Build native package
         id: build
@@ -134,11 +166,11 @@ jobs:
         uses: docker://fedora:latest
         with:
           entrypoint: bash
-          args: scripts/linux-distro-installed.sh fedora
+          args: scripts/release-payload.sh bash scripts/linux-distro-installed.sh fedora
 
       - name: Fedora Workstation codecs and fixture tools
         id: codecs
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.distro == 'fedora' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.distro == 'fedora' && env.ISOCAST_RELEASE_PAYLOAD != 'blood' }}
         run: |
           # The smoke above intentionally uses the stock stub. Test real encodes below.
           df -h .
@@ -183,6 +215,7 @@ jobs:
           ref: ${{ inputs.commit || github.sha }}
           persist-credentials: false
 
+      - *select-payload
       - name: Packaging tools
         timeout-minutes: 20
         run: |
@@ -245,6 +278,15 @@ jobs:
           echo 'deb https://deb.debian.org/debian bookworm-backports main' > /etc/apt/sources.list.d/backports.list
           apt-get -o Acquire::Retries=3 update
           apt-get -o Acquire::Retries=3 install -y --no-install-recommends -t bookworm-backports libpipewire-0.3-dev
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+          persist-credentials: false
+      - *select-payload
+      - name: Rust toolchain
+        if: env.ISOCAST_RELEASE_PAYLOAD != 'blood'
+        run: |
           # rustup-init pinned by version and SHA-256 (not a piped script).
           case "$(uname -m)" in
           x86_64) target=x86_64-unknown-linux-gnu sum=5be191e8c70a5007074254cb74d78dbfdd25cd5a61c27de7b8e5410122ec24f4 ;;
@@ -256,12 +298,19 @@ jobs:
           /tmp/rustup-init -y --profile minimal --default-toolchain stable
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          ref: ${{ inputs.commit || github.sha }}
-          persist-credentials: false
+      - name: Build desktop, engine, CLI and helpers in Blood on Debian 12
+        if: env.ISOCAST_RELEASE_PAYLOAD == 'blood'
+        env:
+          ISOCAST_RELEASE_BUILD: ${{ inputs.commit && '1' || '' }}
+          ISOCAST_BUILD_COMMIT: ${{ inputs.commit || github.sha }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          apt-get -o Acquire::Retries=3 install -y --no-install-recommends clang-19 lld-19 glslang-tools \
+            libva-dev libvulkan-dev libxcb-randr0-dev libharfbuzz-dev patchelf unzip
+          scripts/package-linux.sh --build-blood
 
       - name: Build desktop, engine, CLI and helpers on Debian 12
+        if: env.ISOCAST_RELEASE_PAYLOAD != 'blood'
         env:
           ISOCAST_RELEASE_BUILD: ${{ inputs.commit && '1' || '' }}
           EXPECTED_COMMIT: ${{ inputs.commit }}
@@ -324,7 +373,7 @@ jobs:
       - name: Install, record and publish to the runner's RTMP receiver
         run: |
           .github/scripts/apt-install.sh ffmpeg
-          bash scripts/linux-engine-only.sh isocast-linux-${{ matrix.arch }}.tar.gz
+          sh scripts/release-payload.sh bash scripts/linux-engine-only.sh isocast-linux-${{ matrix.arch }}.tar.gz
 
       # Run the page on the native host: the container cannot provide
       # user namespaces for WebKit's nested sandbox.
@@ -400,7 +449,7 @@ jobs:
         if: matrix.distro == 'debian:12'
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl bzip2 libgstreamer-plugins-base1.0-0 mesa-vulkan-drivers libvulkan1 libxkbcommon-x11-0 libpipewire-0.3-0 ffmpeg python3
+          apt-get install -y --no-install-recommends ca-certificates curl bzip2 libgstreamer-plugins-base1.0-0 mesa-vulkan-drivers libvulkan1 libxkbcommon-x11-0 libpipewire-0.3-0 ffmpeg python3 libwayland-client0 libxkbcommon0 libxcb-randr0 libharfbuzz0b libfontconfig1 libfreetype6
       - name: Arch runtime and recording probe
         if: matrix.distro == 'archlinux:latest'
         run: pacman -Syu --needed --noconfirm libpipewire gst-plugins-base-libs vulkan-swrast vulkan-icd-loader ffmpeg python curl bzip2 webkitgtk-6.0 gtk4 dbus
@@ -411,6 +460,7 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: isocast-linux-${{ matrix.arch }}
+      - *select-payload
       - name: Install tarball and decode a synthetic take
         env:
           ISOCAST_CALIBRATION: 'off'
@@ -418,6 +468,10 @@ jobs:
           tar xzf "isocast-linux-$(uname -m).tar.gz"
           "isocast-linux-$(uname -m)/install.sh"
           test -x "$HOME/.local/lib/isocast/isocast-vst3"
+          if [ "$ISOCAST_RELEASE_PAYLOAD" = blood ]; then
+            for bin in isocast-mcp isocast-run isocast-log-relay isocastd-blood; do test -x "$HOME/.local/lib/isocast/$bin"; done
+            LD_BIND_NOW=1 "$HOME/.local/lib/isocast/isocast-ui" --version | grep -F '(blood)'
+          fi
           export PATH="$HOME/.local/bin:$PATH"
           trap 'isocast engine shutdown || true' EXIT
           isocast start packaging/linux/test-setup.toml --json > /tmp/take.json
@@ -447,6 +501,13 @@ jobs:
           mkdir -m 700 "$XDG_RUNTIME_DIR"
           trap 'isocast engine shutdown || true' EXIT
           test -x "$HOME/.local/lib/isocast/isocast-browser"
+          if [ "$ISOCAST_RELEASE_PAYLOAD" = blood ]; then
+            LD_BIND_NOW=1 isocast-ui --version | grep -F '(blood)'
+            isocast-ui --snapshot /tmp/desktop
+            test -s /tmp/desktop/studio-1280x800.png
+            test -s /tmp/desktop/settings-output-1440x900.png
+            exit 0
+          fi
           isocast doctor --json > /tmp/doctor.json
           python3 - <<'PY'
           import json
@@ -500,7 +561,7 @@ jobs:
           .github/scripts/apt-install.sh ./deb/isocast_*.deb
 
       - name: Doctor, OpenH264, record 5 s, purge
-        run: packaging/deb/test-installed.sh packaging/linux/test-setup.toml deb/isocast_*.deb
+        run: sh scripts/release-payload.sh packaging/deb/test-installed.sh packaging/linux/test-setup.toml deb/isocast_*.deb
 
   deb-debian-test:
     # The Debian 12 .deb in stock bookworm; backports are optional at runtime.
@@ -548,7 +609,7 @@ jobs:
           chmod 440 /etc/sudoers.d/isocast-test
 
       - name: Doctor, OpenH264, record 5 s, purge
-        run: runuser -u packager -- packaging/deb/test-installed.sh packaging/linux/test-setup.toml deb/isocast_*.deb
+        run: runuser -u packager -- sh scripts/release-payload.sh packaging/deb/test-installed.sh packaging/linux/test-setup.toml deb/isocast_*.deb
 
   win-installer-build:
     name: Windows installer build (windows-latest)
@@ -570,7 +631,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - *select-payload
       - name: Rust toolchain
+        if: env.ISOCAST_RELEASE_PAYLOAD != 'blood'
         run: |
           rustup toolchain install stable --profile minimal --component clippy
           rustup default stable
@@ -578,6 +641,7 @@ jobs:
           cargo --version
 
       - name: Cargo cache
+        if: env.ISOCAST_RELEASE_PAYLOAD != 'blood'
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           # The Windows workflow's, read only.
@@ -591,7 +655,21 @@ jobs:
           echo "ISOCAST_WINDOWS_BASE_VERSION=$version" >> "$GITHUB_ENV"
           echo "ISOCAST_WINDOWS_BUILD_VERSION=$ISOCAST_WINDOWS_BUILD_VERSION" >> "$GITHUB_ENV"
 
+      - name: Build both Blood updater candidates
+        if: env.ISOCAST_RELEASE_PAYLOAD == 'blood'
+        shell: pwsh
+        env:
+          ISOCAST_BUILD_COMMIT: ${{ github.sha }}
+          BLOOD_TOOLCHAIN: local
+        run: |
+          $exe = ./scripts/windows/blood-toolchain.ps1
+          foreach ($candidate in 'first', 'next') {
+            if ($candidate -eq 'next') { $env:ISOCAST_WINDOWS_BUILD_VERSION = "$env:ISOCAST_WINDOWS_BASE_VERSION.2" }
+            ./blood/build-windows.ps1 -Blood $exe -Only isocastd,ctl,isocast-ui,isocast-browser,isocast-vst3,mcp,isocast-run -Check -OutDir "$env:RUNNER_TEMP/bins/$candidate"
+          }
+
       - name: Build the native services and the app
+        if: env.ISOCAST_RELEASE_PAYLOAD != 'blood'
         run: cargo build --locked --bins -p isocast-daemon -p isocast-platform-windows -p isocast-browser -p isocast-vst3 -p isocast-client -p isocast-cli -p isocast-rune
 
       - &cache-dxc
@@ -605,12 +683,15 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/bins/first" | Out-Null
-          foreach ($exe in @('isocast.exe', 'isocastd.exe', 'isocast-rune.exe', 'isocast-capture.exe', 'isocast-browser.exe', 'isocast-vst3.exe')) { Copy-Item "target/debug/$exe" "$env:RUNNER_TEMP/bins/first/" }
+          if ($env:ISOCAST_RELEASE_PAYLOAD -ne 'blood') {
+            foreach ($exe in @('isocast.exe', 'isocastd.exe', 'isocast-rune.exe', 'isocast-capture.exe', 'isocast-browser.exe', 'isocast-vst3.exe')) { Copy-Item "target/debug/$exe" "$env:RUNNER_TEMP/bins/first/" }
+          }
           ./scripts/windows/stage-dxc.ps1 -Destination "$env:RUNNER_TEMP/bins/first" -ToolsDir "$env:RUNNER_TEMP/package-tools"
 
       # A distinct compiled build, with the same qualification key, lets the
       # clean VM prove update and authenticated rollback without release keys.
       - name: Build second update candidate
+        if: env.ISOCAST_RELEASE_PAYLOAD != 'blood'
         run: |
           export ISOCAST_WINDOWS_BUILD_VERSION="$ISOCAST_WINDOWS_BASE_VERSION.2"
           # The version change reruns isocast-client's build script, so it and
@@ -621,7 +702,9 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/bins/next" | Out-Null
-          foreach ($exe in @('isocast.exe', 'isocastd.exe', 'isocast-rune.exe', 'isocast-capture.exe', 'isocast-browser.exe', 'isocast-vst3.exe')) { Copy-Item "target/debug/$exe" "$env:RUNNER_TEMP/bins/next/" }
+          if ($env:ISOCAST_RELEASE_PAYLOAD -ne 'blood') {
+            foreach ($exe in @('isocast.exe', 'isocastd.exe', 'isocast-rune.exe', 'isocast-capture.exe', 'isocast-browser.exe', 'isocast-vst3.exe')) { Copy-Item "target/debug/$exe" "$env:RUNNER_TEMP/bins/next/" }
+          }
           ./scripts/windows/stage-dxc.ps1 -Destination "$env:RUNNER_TEMP/bins/next" -ToolsDir "$env:RUNNER_TEMP/package-tools"
 
       - name: Hand both builds to the packaging job
@@ -649,6 +732,7 @@ jobs:
         with:
           persist-credentials: false
 
+      - *select-payload
       - name: The build's binaries
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -659,7 +743,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force target/debug | Out-Null
-          Copy-Item "$env:RUNNER_TEMP/bins/first/*" target/debug/
+          Copy-Item "$env:RUNNER_TEMP/bins/first/*" target/debug/ -Recurse
 
       - *cache-dxc
 
@@ -686,7 +770,12 @@ jobs:
           $install = "$env:LOCALAPPDATA\Programs\Isocast"
           $process = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
           if ($process.ExitCode -ne 0) { throw "Install failed: $($process.ExitCode)" }
-          foreach ($name in 'dxcompiler.dll', 'dxil.dll', 'isocast-vst3.exe') {
+          $required = @('dxcompiler.dll', 'dxil.dll', 'isocast-browser.exe', 'isocast-vst3.exe')
+          if ($env:ISOCAST_RELEASE_PAYLOAD -eq 'blood') {
+            $required += 'isocast-mcp.exe', 'isocast-run.exe'
+            if (Test-Path "$install\isocast-capture.exe") { throw 'Unexpected legacy capture helper' }
+          }
+          foreach ($name in $required) {
             if (-not (Test-Path -LiteralPath (Join-Path $install $name) -PathType Leaf)) {
               throw "Installer did not place $name beside isocastd.exe"
             }
@@ -716,7 +805,9 @@ jobs:
           if (-not $daemon.WaitForExit(5000)) { throw 'Uninstall did not stop the installed daemon' }
           $daemon.Dispose()
           if (Test-Path "$install\isocast.exe") { throw 'Executable remains after uninstall' }
-          if (Test-Path "$install\isocast-vst3.exe") { throw 'VST3 helper remains after uninstall' }
+          foreach ($name in $required) {
+            if (Test-Path "$install\$name") { throw "$name remains after uninstall" }
+          }
           if ((Get-Content "$install\recordings\keep.mp4") -ne 'keep recording') { throw 'Recording removed or changed' }
           if ((Get-Content "$env:LOCALAPPDATA\Isocast\packaging-sentinel") -ne 'keep settings') { throw 'Settings removed or changed' }
 

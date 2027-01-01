@@ -339,6 +339,21 @@ foreach ($raw in $Only) {
 }
 $tracks = if ($selected.Count -gt 0) { $selected.ToArray() } else { $DefaultTracks }
 
+$helpers = @{
+    'isocast-browser' = 'apps\isocast-browser-win\build.ps1'
+    'isocast-vst3' = 'apps\isocast-vst3\build.ps1'
+}
+$missing = @($helpers.Keys | Where-Object {
+    $selected.Contains($_) -and -not (Test-Path -LiteralPath (Join-Path $BloodDir $helpers[$_]) -PathType Leaf)
+})
+if ($missing.Count) { throw "Missing required Windows Blood helper builds: $($missing -join ', ')" }
+if ($env:ISOCAST_RELEASE_PAYLOAD -eq 'blood') {
+    if ($env:ISOCAST_BUILD_COMMIT -cnotmatch '^[0-9a-f]{40}$' -or
+        $env:ISOCAST_BUILD_COMMIT -cne (git -C $BloodDir rev-parse HEAD)) {
+        throw 'ISOCAST_BUILD_COMMIT must match the checkout'
+    }
+}
+
 if (-not $BloodSrc -and $env:BLOOD_SRC) { $BloodSrc = $env:BLOOD_SRC }
 if ($BloodSrc) {
     $BloodSrc = if ([IO.Path]::IsPathRooted($BloodSrc)) { [IO.Path]::GetFullPath($BloodSrc) } else { Resolve-FullPath $BloodSrc }
@@ -435,11 +450,21 @@ try {
         switch ($track) {
             'chat-hud' { Note-Skip 'chat-hud' 'macOS-only'; continue }
             'projector' { Note-Skip 'projector' 'macOS-only'; continue }
-            'isocast-browser' { Note-Skip 'isocast-browser' 'macOS-only (Windows uses crates/isocast-browser)'; continue }
+            { $_ -in 'isocast-browser', 'isocast-vst3' } {
+                $script = Join-Path $BloodDir $helpers[$track]
+                $dir = Split-Path -Parent $script
+                if (-not (Test-Path -LiteralPath $script -PathType Leaf)) {
+                    Note-Skip $track 'No Windows backend in this checkout'
+                    continue
+                }
+                $stage = if ($OutDir) { Join-Path $scratch $track } else { Join-Path $dir 'out' }
+                & $script -Blood $bloodExe -OutDir $stage -Check:$Check -Test:$Test
+                if ($OutDir) { Install-Artifact -Src (Join-Path $stage "$track.exe") -DstDir $OutDir }
+                $ran.Add($track)
+            }
             'isocast-browser-linux' { Note-Skip 'isocast-browser-linux' 'Linux-only (Windows uses crates/isocast-browser)'; continue }
             'isocast-media' { Note-Skip 'isocast-media' 'Linux-only'; continue }
             'isocast-vst2' { Note-Skip 'isocast-vst2' 'Linux-only'; continue }
-            'isocast-vst3' { Note-Skip 'isocast-vst3' 'macOS and Linux only (Windows uses crates/isocast-vst3)'; continue }
             'log-relay' { Note-Skip 'log-relay' 'Unix-only (POSIX signal/fcntl/poll; Rust hook is cfg(unix))'; continue }
             'deck' { Note-Skip 'deck' 'Unix-only (getppid/Unix socket; process plugins unsupported on Windows)'; continue }
 
@@ -524,6 +549,12 @@ try {
                 }
                 if ($OutDir) {
                     Install-Artifact -Src (Join-Path $stage 'isocastd-blood.exe') -DstDir $OutDir
+                }
+                if ($env:ISOCAST_RELEASE_PAYLOAD -eq 'blood') {
+                    $identity = & (Join-Path $stage 'isocastd-blood.exe') --build-identity | ConvertFrom-Json
+                    if ($LASTEXITCODE -ne 0 -or $identity.commit -cne $env:ISOCAST_BUILD_COMMIT -or $identity.provenance -cne 'release') {
+                        throw 'Incorrect Windows release build identity'
+                    }
                 }
                 $ran.Add('isocastd')
             }

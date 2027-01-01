@@ -14,6 +14,7 @@ cleanup() {
 }
 "$docker" run -d --name "$engine" --network host -v "$tarball:/package.tar.gz:ro" debian:12-slim sleep infinity >/dev/null
 trap cleanup EXIT
+# shellcheck disable=SC2016 # Expand in the clean container.
 "$docker" exec "$engine" sh -ec '
   apt-get -qq update
   apt-get -qy install --no-install-recommends libssl3 libgcc-s1 libvulkan1 mesa-vulkan-drivers curl ca-certificates bzip2 >/dev/null
@@ -39,6 +40,14 @@ test ! -L "$HOME/.local/bin/isocast-ui"
 test ! -e "$HOME/.local/share/applications/dev.isocast.Isocast.desktop"
 test ! -d "$HOME/.local/share/icons"
 INSTALL
+if [[ ${ISOCAST_RELEASE_PAYLOAD:-} == blood ]]; then
+  server sh -es <<'BLOOD'
+dir=$HOME/.local/lib/isocast
+for bin in isocastd-blood isocast-run isocast-mcp isocast-log-relay; do test -x "$dir/$bin"; done
+LD_BIND_NOW=1 isocastd --build-identity
+ldd "$dir/isocastd" | grep -F "$dir/lib/libvo-aacenc.so.0"
+BLOOD
+else
 server isocast doctor --json > "$work/doctor.json"
 python3 - "$work/doctor.json" <<'PY'
 import json, sys
@@ -49,6 +58,7 @@ for name, hint in [('media decoders (GStreamer)', 'GStreamer'), ('PipeWire captu
     print(f"{name}: {c['detail']}")
     assert c['status'] == 'warning' and hint in c['detail'] and c.get('fix'), c
 PY
+fi
 
 port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
 server sh -c 'cat > take.toml && isocast apply --revision 0 take.toml && isocast start --json' <<TOML

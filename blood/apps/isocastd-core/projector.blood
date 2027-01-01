@@ -416,7 +416,7 @@ priv fn projectors(mut s: Server, method: str, p: std.json.Value) -> std.json.Va
         isocast.control.emit(s.ctl, mut out, "projectors", isocast.proto.object([
             ("projectors", isocast.proto.array(s.projectors.entries)),
         ]))
-        for event in out.events { for client in event.clients { queue(mut s, client, event.json) } }
+        queue_events(mut s, out.events)
     }
     for i in 0..s.shared.len() {
         let .Ok(key) = (try s.shared[i].strip_prefix("projector:")) else { continue }
@@ -633,8 +633,8 @@ priv fn prepare_ring(mut r: Ring, i: u64, f: Feed, b: Bridge)
     if !send_shared(b, f, 0, 8, isocast.proto.object([("ring", info)]).encode()) { fail fault("shared_frames: ring queue full") }
 }
 
-priv const ATLAS_MAX_LAYERS: u64 = 240
-priv const ATLAS_MAX_SURFACES: u64 = 56
+priv const ATLAS_MAX_LAYERS: u64 = 2048
+priv const ATLAS_MAX_SURFACES: u64 = 1024
 
 // Vertical counterpart of scene.blood:cut_x: clips dst_rect along Y and
 // recalculates both src_crop and any letterbox picture inset for the clipped box.
@@ -697,19 +697,26 @@ priv fn blit_tile(mut atlas: compositor.Scene, mut surfaces: u64, pic: composito
     if cw <= 0.0f32 || ch <= 0.0f32 || atlas.layers.len() >= ATLAS_MAX_LAYERS { return }
     let bg_id = atlas.layers.len() + 1
     atlas.layers.push(compositor.Layer.solid(bg_id, pic.background, compositor.Rect.new(cx, cy, cw, ch), bg_id.to_i32()))
+    if pic.truncated_layers > 0 { return }
     let sw = if pic.logical_width == 0 { 1.0f32 } else { pic.logical_width.to_f32() }
     let sh = if pic.logical_height == 0 { 1.0f32 } else { pic.logical_height.to_f32() }
     let sx = cw / sw
     let sy = ch / sh
     let smin = std.num.min(sx, sy)
+    let tile_layers: Vec<compositor.Layer> = []
+    let tile_surfaces = 0u64
     for item in pic.layers {
-        if !item.visible || atlas.layers.len() >= ATLAS_MAX_LAYERS { continue }
+        if !item.visible { continue }
         let is_surf = item.content is .Surface(_)
-        if is_surf && surfaces >= ATLAS_MAX_SURFACES { continue }
         let layer = item.clone()
         // Drop drop-shadows so blur halos never spill into adjacent tiles; keep rotation intact.
         layer.shadow = .None
         if !clip_atlas_layer(mut layer, sw, sh) { continue }
+        if atlas.layers.len() + tile_layers.len() + 1 > ATLAS_MAX_LAYERS ||
+           (is_surf && surfaces + tile_surfaces + 1 > ATLAS_MAX_SURFACES) {
+            // Fail closed per tile: keep the tile background rather than omitting top overlays.
+            return
+        }
         layer.dst_rect = compositor.Rect.new(
             cx + layer.dst_rect.x * sx,
             cy + layer.dst_rect.y * sy,
@@ -718,12 +725,17 @@ priv fn blit_tile(mut atlas: compositor.Scene, mut surfaces: u64, pic: composito
         )
         layer.corner_radius *= smin
         if layer.border is .Some(b) { layer.border = .Some(compositor.Border { color: b.color, width: b.width * smin }) }
+        tile_layers.push(layer)
+        if is_surf { tile_surfaces += 1 }
+    }
+    for item in tile_layers {
+        let layer = item.clone()
         let lid = atlas.layers.len() + 1
         layer.id = lid
         layer.z = lid.to_i32()
         atlas.layers.push(layer)
-        if is_surf { surfaces += 1 }
     }
+    surfaces += tile_surfaces
 }
 
 priv fn compose_multiview(setup: isocast.proto.Setup, program_scene: compositor.Scene, d: Demand, f: Feed,

@@ -12,7 +12,7 @@ mkdir "$work/SOURCES"
 git show HEAD:packaging/rpm/isocast.spec | sed "s/^Version:.*/Version:        $version/" > "$work/isocast.spec"
 # Keep the source RPM self-contained: only the selected prebuilt files go
 # into Source1. The stock spec and source tarball stay unchanged by default.
-scripts/package-linux.sh --stage-blood "$work/blood/bin" "$work/blood/share/isocast/fonts"
+scripts/package-linux.sh --stage-blood "$work/blood/bin" "$work/blood/share/isocast/fonts" rpm
 if [ -d "$work/blood" ]; then
   tar -C "$work/blood" -czf "$work/SOURCES/blood.tar.gz" .
   # Build and install only the Rust binaries not supplied in Source1.
@@ -44,13 +44,20 @@ if [ -d "$work/blood" ]; then
   if [ ! -f "$work/blood/bin/isocast-ui" ]; then pkgs="$pkgs -p \"\$app_target\""; fi
   pkgs=${pkgs# }
   bins=${bins# }
-  # RPM resolves the dlopen libraries by their 64-bit SONAME provides.
+  # Require the dlopen runtimes, keeping the bundled AAC codec private.
   awk -v pkgs="$pkgs" -v bins="$bins" -v engine="${ISOCAST_ENGINE_TARGET:-isocastd}" \
       -v ui="${ISOCAST_APP_TARGET:-isocast-rune}" '
     /^Source0:/ {
       print
       print "Source1:        blood.tar.gz"
-      if (engine == "isocastd-blood") print "Recommends:     libvo-aacenc.so.0()(64bit) libopus.so.0()(64bit)"
+      # With only stripped Source1 binaries, Fedora has no debug sources to package.
+      if (pkgs == "") print "%global debug_package %{nil}"
+      if (engine == "isocastd-blood") {
+        print "Requires:       pipewire-libs dbus-libs libsecret glib2 gdk-pixbuf2 pango cairo fontconfig libva opus"
+        print "Provides:       bundled(vo-aacenc) = 0.1.3"
+        print "%global __provides_exclude_from ^%{_libdir}/isocast/.*$"
+        print "%global __requires_exclude ^libvo-aacenc[.]so[.]0.*$"
+      }
       next
     }
     /^cargo build / {
@@ -71,6 +78,7 @@ if [ -d "$work/blood" ]; then
     /^install -Dm755 .*app_target/ && ui == "isocast-ui-blood" { next }
     { print }
   ' "$work/isocast.spec" > "$work/blood.spec"
+  if [ -d "$work/blood/lib64/isocast" ]; then echo '%{_libdir}/isocast' >> "$work/blood.spec"; fi
   if [ -d "$work/blood/share/isocast" ]; then echo '%{_datadir}/isocast' >> "$work/blood.spec"; fi
   if [ "${ISOCAST_BLOOD_BUNDLE-0}" = 1 ]; then
     printf '%s\n' '%{_bindir}/isocast-log-relay' '%{_bindir}/isocast-mcp' '%{_bindir}/isocast-run' >> "$work/blood.spec"

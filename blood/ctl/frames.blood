@@ -2,7 +2,11 @@
 /// and AVCC payloads. The first record often shares a read with the reply.
 namespace isocast_ctl
 
-priv const MAX_RECORD: u64 = 64 * 1024 * 1024
+priv const MAX_RECORD: u64 = 8 * 1024 * 1024
+priv const MAX_AVCC_BYTES: u64 = 4096
+priv const MAX_PARAM_SETS: u64 = 16
+priv const MAX_CAPTURE_BYTES_PER_SEC: u64 = 8 * 1024 * 1024
+priv const CAPTURE_BYTES_BURST: u64 = 4 * 1024 * 1024
 priv const FRAME_START_TIMEOUT_NS: u64 = 10000000000
 
 priv fn fill_frames(mut c: Conn, n: u64, until: u64) -> bool
@@ -19,21 +23,35 @@ priv fn fill_frames(mut c: Conn, n: u64, until: u64) -> bool
 
 priv fn parameter_sets(data: [u8], mut out: std.bytes.Bytes) fails { CommandError } {
     out.clear()
+    if data.len() < 7 { fail failed("short avcC record") }
+    if data.len() > MAX_AVCC_BYTES { fail failed("avcC parameter sets exceed 4 KiB limit") }
+    if data[0] != 1 || (data[4] & 3) != 3 { fail failed("unsupported avcC header") }
     let at = 5u64
+    let total_sets = 0u64
+    let sps_count = 0u64
+    let stage = 0u64
     for mask in [31u8, 255u8] {
         if at >= data.len() { fail failed("short avcC record") }
         let n = (data[at] & mask).to_u64()
         at += 1
+        if total_sets + n > MAX_PARAM_SETS { fail failed("too many avcC parameter sets") }
+        total_sets += n
+        if stage == 0 { sps_count = n }
+        let want_nal: u8 = if stage == 0 { 7u8 } else { 8u8 }
         for _ in 0..n {
             if at + 2 > data.len() { fail failed("short avcC length") }
             let size = std.bytes.load_u16_be(data, at).to_u64()
             at += 2
             if size == 0 || at + size > data.len() { fail failed("invalid avcC parameter set") }
+            if (data[at] & 31) != want_nal { fail failed("unexpected NAL type in avcC parameter set") }
+            if out.len() + 4 + size > MAX_AVCC_BYTES { fail failed("avcC parameter sets exceed 4 KiB limit") }
             out.push_u32_be(1)
             out.push_bytes(data[at..(at + size)])
             at += size
         }
+        stage += 1
     }
+    if sps_count == 0 { fail failed("missing SPS in avcC record") }
 }
 
 /// Replace lengths in place. Validate the entire frame before writing it.
@@ -59,12 +77,139 @@ priv struct Capture {
     pub seconds: f64 = 0.0,
 }
 
-priv fn read_frames(mut c: Conn, fd: std.os.Fd, host: u64, duration: u64, mut stats: Capture)
+@derive(Copy)
+priv struct CaptureBudget {
+    pub fps: u64,
+    pub max_frames: u64,
+    pub max_bytes: u64,
+    pub max_configs: u64,
+    pub max_records: u64,
+}
+
+priv fn capture_budget(seconds: f64, fps: u64) -> CaptureBudget {
+    let rate = std.num.max(1u64, std.num.min(60u64, fps))
+    let max_frames = std.f64.ceil(seconds * rate.to_f64() * 2.0).to_u64().saturating_add(30)
+    let max_bytes = std.f64.ceil(seconds * MAX_CAPTURE_BYTES_PER_SEC.to_f64()).to_u64().saturating_add(CAPTURE_BYTES_BURST)
+    let max_configs = std.f64.ceil(seconds).to_u64().saturating_mul(2).saturating_add(16)
+    let max_records = max_frames.saturating_mul(2).saturating_add(64)
+    CaptureBudget { fps: rate, max_frames, max_bytes, max_configs, max_records }
+}
+
+priv fn is_stdout_path(path: str) -> bool {
+    !std.os.windows() && (path == "/dev/stdout" || path == "/dev/fd/1" || path == "/proc/self/fd/1")
+}
+
+priv fn is_std_stream_path(path: str) -> bool {
+    if std.os.windows() {
+        let lower = std.text.ascii_lower_str(path)
+        return lower == "nul" || lower == "\\\\.\\nul"
+    }
+    is_stdout_path(path) || path == "/dev/stderr" || path == "/dev/fd/2" || path == "/proc/self/fd/2"
+}
+
+priv fn is_fd_link_path(path: str) -> bool {
+    if std.os.windows() { return false }
+    let tail = path.strip_prefix("/dev/fd/") ?? path.strip_prefix("/proc/self/fd/") ?? return false
+    if tail.is_empty() || tail.len() > 10 { return false }
+    for i in 0..tail.len() {
+        if !is_digit_b(tail.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn is_fifo_stat(st: std.sys.Stat) -> bool {
+    !std.os.windows() && (st.mode & 61440u16) == 4096u16
+}
+
+priv fn is_stream_device(st: std.sys.Stat) -> bool {
+    if std.os.windows() { return st.kind is .Other }
+    let ftype = st.mode & 61440u16
+    ftype == 8192u16 || ftype == 4096u16
+}
+
+/// Open an explicit capture path. Allows regular files, character devices,
+/// FIFOs, standard stream links, and numeric fd links backed by pipes while
+/// refusing other symlinks. Returns `(fd, removable)` where non-regular
+/// targets are never truncated or unlinked.
+priv fn open_capture_explicit(path: str) -> (std.os.Fd, bool) needs { std.sys.Fs } fails { CommandError } {
+    if is_std_stream_path(path) {
+        let fd = std.sys.Fs.open(path, .WriteOnly) catch { e => fail failed("cannot open $path: ${e.kind.message()}") }
+        return (move fd, false)
+    }
+    if is_fd_link_path(path) {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+            e => fail failed("cannot open $path: ${e.kind.message()}"),
+        }
+        if !is_fifo_stat(st) { fail failed("refusing non-pipe fd target: $path") }
+        let fd = std.sys.Fs.open(path, .WriteOnly) catch { e => fail failed("cannot open $path: ${e.kind.message()}") }
+        let st2 = std.sys.Fs.stat_fd(fd) catch {
+            e => { std.sys.Fs.close(move fd) ?? (); fail failed("cannot inspect $path: ${e.kind.message()}") },
+        }
+        if !is_fifo_stat(st2) {
+            std.sys.Fs.close(move fd) ?? ()
+            fail failed("refusing non-pipe fd target: $path")
+        }
+        return (move fd, false)
+    }
+    if (try std.sys.Fs.stat(path)) is .Ok(st) {
+        if st.kind is .Symlink { fail failed("refusing to write through a symlink: $path") }
+        if !(st.kind is .File) && !is_stream_device(st) {
+            fail failed("cannot open non-stream target $path")
+        }
+    }
+    match try std.sys.Fs.open(path, .CreateNew) {
+        .Ok(f) => (move f, true),
+        .Err(e) => {
+            if !(e.kind is .Exists) { fail failed("cannot open $path: ${e.kind.message()}") }
+            let f2 = std.sys.Fs.open(path, .WriteOnlyNoFollow) catch {
+                e2 => fail failed("refusing to write through symlink or unwritable file $path: ${e2.kind.message()}"),
+            }
+            let st = std.sys.Fs.stat_fd(f2) catch {
+                e3 => {
+                    std.sys.Fs.close(move f2) ?? ()
+                    fail failed("cannot inspect $path: ${e3.kind.message()}")
+                },
+            }
+            if st.kind is .File {
+                std.sys.Fs.truncate(f2, 0) catch {
+                    e3 => {
+                        std.sys.Fs.close(move f2) ?? ()
+                        fail failed("cannot truncate $path: ${e3.kind.message()}")
+                    },
+                }
+                return (move f2, true)
+            }
+            if is_stream_device(st) { return (move f2, false) }
+            std.sys.Fs.close(move f2) ?? ()
+            fail failed("cannot open non-stream target $path")
+        },
+    }
+}
+
+priv fn open_capture_unique(stem: str) -> (str, std.os.Fd)
+    needs { std.sys.Env, std.sys.Fs, std.sys.FsSys } fails { CommandError }
+{
+    for n in 1u64..1001u64 {
+        let name = if n == 1 { "$stem.h264" } else { "$stem-$n.h264" }
+        let path = local_path(name, false)?
+        match try std.sys.Fs.open(path, .CreateNew) {
+            .Ok(fd) => return (path, move fd),
+            .Err(e) => if !(e.kind is .Exists) { fail failed("cannot open $path: ${e.kind.message()}") },
+        }
+    }
+    fail failed("cannot pick an unused output file for $stem.h264; pass --output")
+}
+
+priv fn read_frames(mut c: Conn, fd: std.os.Fd, host: u64, duration: u64, budget: CaptureBudget, mut stats: Capture)
     needs { CtlHost, std.os.Libc, std.sys.Fs, std.sys.Clock } fails { CommandError }
 {
     let connected = std.sys.Clock.now()
     let first_frame = 0u64
     let sets = std.bytes.Bytes.new()
+    let next_sets = std.bytes.Bytes.new()
+    let sets_written = false
+    let configs = 0u64
+    let records = 0u64
     loop {
         let until = frame_deadline(connected, first_frame, duration, FRAME_START_TIMEOUT_NS)
         if std.sys.Clock.now() >= until { break }
@@ -73,26 +218,49 @@ priv fn read_frames(mut c: Conn, fd: std.os.Fd, host: u64, duration: u64, mut st
         if size < 20 || size > MAX_RECORD { fail failed("invalid $size-byte frame record") }
         let end = size + 4
         if !fill_frames(mut c, end, until)? { break }
+        records += 1
+        if records > budget.max_records { fail failed("H.264 stream exceeded record budget") }
         let kind = c.rx.view_of()[4]
         if kind == 1 {
-            parameter_sets(c.rx.view_range(24, end), mut sets)?
+            configs += 1
+            if configs > budget.max_configs { fail failed("H.264 stream exceeded configuration update limit") }
+            parameter_sets(c.rx.view_range(24, end), mut next_sets)?
+            if !std.bytes.eq(next_sets.view_of(), sets.view_of()) {
+                sets.clear()
+                sets.push_bytes(next_sets.view_of())
+                sets_written = false
+            }
         } else if kind == 2 || kind == 3 {
             let arrived = std.sys.Clock.now()
             if first_frame == 0 { first_frame = arrived }
+            let elapsed_s = (arrived.saturating_sub(first_frame)).to_f64() / 1000000000.0
+            let pace_limit = std.f64.ceil(elapsed_s * budget.fps.to_f64() * 2.0).to_u64().saturating_add(60)
+            if stats.written >= budget.max_frames || stats.written >= pace_limit {
+                fail failed("H.264 stream exceeded expected frame rate")
+            }
             let seq = std.bytes.load_u64_be(c.rx.view_of(), 8)
             let now = host.saturating_add(arrived - connected)
             stats.lag.push(now.saturating_sub(seq))
             stats.width = std.bytes.load_u32_be(c.rx.view_of(), 16).to_u64()
             stats.height = std.bytes.load_u32_be(c.rx.view_of(), 20).to_u64()
             if end == 24 { fail failed("empty video frame") }
+            let frame_len = end - 24
+            let prefix_len = if kind == 2 && !sets.is_empty() && !sets_written { sets.len() } else { 0u64 }
+            if stats.bytes.saturating_add(prefix_len).saturating_add(frame_len) > budget.max_bytes {
+                fail failed("H.264 stream exceeded output size budget")
+            }
             annex_b(mut c.rx.slice_mut(24, end))?
             if kind == 2 {
                 stats.keys += 1
-                std.sys.Fs.write_all(fd, sets.view_of()) catch { e => fail failed("write parameter sets: ${e.kind.message()}") }
+                if prefix_len > 0 {
+                    std.sys.Fs.write_all(fd, sets.view_of()) catch { e => fail failed("write parameter sets: ${e.kind.message()}") }
+                    sets_written = true
+                    stats.bytes += prefix_len
+                }
             }
             std.sys.Fs.write_all(fd, c.rx.view_range(24, end)) catch { e => fail failed("write frame: ${e.kind.message()}") }
             stats.written += 1
-            stats.bytes += end - 24
+            stats.bytes += frame_len
         } else if kind == 4 {
             stats.ended = js(std.text.from_utf8_lossy(c.rx.view_range(24, end)))
             break
@@ -135,7 +303,15 @@ priv fn capture_result(mut ctx: Ctx, stats: Capture, target: str, path: str) -> 
             out.push("Frames arrived ${fmt_f1(m)} ms after their time (median; 90% within ${fmt_f1(n)} ms)\n")
         }
         if stats.ended.as_str() is .Some(why) { out.push("The stream ended: $why\n") }
-        emit_text(mut ctx, out)
+        if is_stdout_path(path) {
+            scrubber_seed_env(mut ctx.scrub)
+            for line in out.split("\n") {
+                if !line.is_empty() { stderr_line(scrub_text(ctx.scrub, line)) }
+            }
+            EXIT_OK
+        } else {
+            emit_text(mut ctx, out)
+        }
     }
     if !stats.ended.is_null() { EXIT_ERR } else { result }
 }
@@ -239,32 +415,43 @@ priv fn frames_command(mut ctx: Ctx, mut p: Params) -> u8
         return image_feed(mut ctx, mut p, format, std.sys.Clock.now() + duration, count)?
     }
     if arg_has(p, "count") { fail invalid_arg("--count is for image feeds; use --seconds for h264") }
+    let requested_fps = arg_get(p, "fps").as_u64()
     frame_target(mut p)?
     let target = arg_strval(p, "target")
-    let dest = arg_take(mut p, "output").as_str() ?? "${image_stem(target)}.h264"
-    let path = local_path(dest, false)?
+    let explicit_output = arg_take(mut p, "output")
     let args = std.bytes.of_str(std.json.encode(object(p.fields.view_of())))
     ctx.conn.timeout_ms = 10000
     let r = call_params(mut ctx, "frames", args.view_of(), false)
     if !r.ok { return emit_rpc_err(mut ctx, r) }
     let .Ok(doc) = parse_doc(r.result.view_of()) else { fail failed("invalid frames reply") }
     if j_str(doc.root(), "codec") != "h264" { fail failed("expected an H.264 stream") }
+    let reply_fps = j_u64(doc.root(), "fps", 0)
+    if reply_fps == 0 || reply_fps > 60 { fail failed("frames: invalid engine fps") }
+    if requested_fps is .Some(max_fps) && reply_fps > max_fps { fail failed("frames: engine fps exceeded request") }
     let host = j_u64(doc.root(), "host_time", 0)
-    let fd = std.sys.Fs.open(path, .Truncate) catch { e => fail failed("cannot open $path: ${e.kind.message()}") }
+    let (path, fd, removable) = if explicit_output.as_str() is .Some(dest) {
+        let abs = if is_std_stream_path(dest) { dest.clone() } else { local_path(dest, false)? }
+        let (opened, can_remove) = open_capture_explicit(abs)?
+        (abs, move opened, can_remove)
+    } else {
+        let (abs, opened) = open_capture_unique(image_stem(target))?
+        (abs, move opened, true)
+    }
+    let budget = capture_budget(seconds, reply_fps)
     let stats = Capture {}
-    let result = try read_frames(mut ctx.conn, fd, host, duration, mut stats)
+    let result = try read_frames(mut ctx.conn, fd, host, duration, budget, mut stats)
     std.sys.Fs.close(move fd) catch { e => fail failed("closing $path: ${e.kind.message()}") }
     match result {
         .Ok(_) => {
             if should_remove_capture(stats.written) && stats.ended.is_null() {
-                std.sys.Fs.remove(path) ?? ()
+                if removable { std.sys.Fs.remove(path) ?? () }
                 fail failed("no H.264 frames arrived within 10 s")
             }
             capture_result(mut ctx, stats, target, path)
         },
         .Err(e) => {
             if should_remove_capture(stats.written) {
-                std.sys.Fs.remove(path) ?? ()
+                if removable { std.sys.Fs.remove(path) ?? () }
                 fail e
             }
             fail failed("${e.message} (kept partial capture at $path)")
@@ -314,4 +501,30 @@ test "image feed params honour engine schemas and reject unsupported targets" {
     arg_put(mut bad_png, "target", js("preview"))
     arg_put(mut bad_png, "canvas", js("vertical"))
     assert (try prepare_image_feed_params(mut bad_png, true)).is_err()
+}
+
+test "AVCC parameter sets and capture budgets bound configuration and frame volume" {
+    let buf = std.bytes.Bytes.new()
+    let huge = std.bytes.Bytes.with_capacity(5000)
+    huge.push_bytes([1, 66, 0, 31, 255, 225, 16, 1])
+    for _ in 0..4097 { huge.push_byte(103) }
+    huge.push_byte(0)
+    assert (try parameter_sets(huge.view_of(), mut buf)).is_err()
+    assert (try parameter_sets([1, 66, 0, 30, 255, 224, 0], mut buf)).is_err()
+    assert (try parameter_sets([1, 66, 0, 30, 255, 225, 0, 2, 101, 2, 0], mut buf)).is_err()
+    let b = capture_budget(1.0, 30)
+    assert b.max_frames == 90 && b.max_bytes == 12 * 1024 * 1024 && b.max_configs == 18
+    let long_b = capture_budget(7200.0, 30)
+    assert long_b.max_bytes > 2 * 1024 * 1024 * 1024
+    if !std.os.windows() {
+        assert is_stdout_path("/dev/stdout") && is_stdout_path("/dev/fd/1") && is_stdout_path("/proc/self/fd/1")
+        assert !is_stdout_path("/dev/stderr") && is_std_stream_path("/dev/stderr")
+        assert is_fd_link_path("/dev/fd/63") && is_fd_link_path("/proc/self/fd/63")
+        assert !is_fd_link_path("/dev/fd/") && !is_fd_link_path("/dev/fd/63/x") && !is_fd_link_path("/dev/fd/abc")
+        provide { std.sys.Host } {
+            let (fd, rem) = open_capture_explicit("/dev/null")?
+            assert !rem
+            std.sys.Fs.close(move fd)?
+        }
+    }
 }

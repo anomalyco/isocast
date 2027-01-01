@@ -1,0 +1,98 @@
+namespace isocastd_core
+
+// One rolling sample per completed process call, measured on the worker.
+// Keep counts, misses and the log quota across replacement instances.
+priv struct WasmCost {
+    calls: u64 = 0, errors: u64 = 0, misses: u64 = 0, last: str = "",
+    times: Vec<u64> = [], fuel: Vec<u64> = [], recent: Vec<u64> = [],
+    second: u64 = 0, read: u64 = 0, written: u64 = 0,
+}
+
+priv fn wasm_charge(mut cost: WasmCost, elapsed: u64, fuel: u64) {
+    let i = cost.calls % 1000
+    if cost.times.len() < 1000 {
+        cost.times.push(elapsed)
+        cost.fuel.push(fuel)
+    } else {
+        cost.times[i] = elapsed
+        cost.fuel[i] = fuel
+    }
+    cost.calls += 1
+}
+
+priv fn wasm_failed(mut cost: WasmCost, tick: u64, reason: str) -> bool {
+    cost.errors += 1
+    cost.last = reason.clone()
+    while !cost.recent.is_empty() && tick.saturating_sub(cost.recent[0]) > 60 * mediatime.TICKS_PER_SEC {
+        let _ = cost.recent.try_remove(0)
+    }
+    cost.recent.push(tick)
+    cost.recent.len() >= 3
+}
+
+priv fn wasm_percentiles(samples: Vec<u64>, scale: f64) -> std.json.Value {
+    let sorted = samples.clone()
+    sorted.sort()
+    let n = sorted.len()
+    let half = if n == 0 { 0.0 } else { sorted[(n-1)/2].to_f64() * scale }
+    let high = if n == 0 { 0.0 } else { sorted[(99*n-1)/100].to_f64() * scale }
+    isocast.proto.object([("p50", isocast.proto.value(half)), ("p99", isocast.proto.value(high))])
+}
+
+priv fn wasm_info_row(spec: WasmSpec, runs_in: str, state: str, delay: u64, reason: str,
+    cost: WasmCost, extra_misses: u64) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [
+        ("path", isocast.proto.string(spec.path)), ("kind", isocast.proto.string(spec.kind)),
+        ("runs_in", isocast.proto.string(runs_in)), ("state", isocast.proto.string(state)),
+        ("calls", isocast.proto.value(cost.calls)), ("latency_frames", isocast.proto.value(delay)),
+        ("call_us", wasm_percentiles(cost.times, 1000000.0 / mediatime.TICKS_PER_SEC.to_f64())),
+        ("fuel", wasm_percentiles(cost.fuel, 1.0)),
+        ("fuel_budget", isocast.proto.value(wasm.CALL_FUEL)),
+        ("failures", isocast.proto.value(cost.errors)),
+        ("misses", isocast.proto.value(cost.misses + extra_misses))]
+    if !reason.is_empty() { fields.push(("reason", isocast.proto.string(reason))) }
+    if !cost.last.is_empty() { fields.push(("last_failure", isocast.proto.string(cost.last))) }
+    isocast.proto.object(fields)
+}
+
+priv fn wasm_info(inst: WasmInstance, extra_misses: u64) -> std.json.Value {
+    let state = if inst.off { "off" } else if inst.vm.is_empty() { "restarting" } else { "running" }
+    wasm_info_row(inst.spec, inst.runs_in, state, inst.delay, inst.reason, inst.cost, extra_misses)
+}
+
+priv fn wasm_overflow_info(spec: WasmSpec, runs_in: str, reason: str) -> std.json.Value {
+    wasm_info_row(spec, runs_in, "off", 0, reason, WasmCost {}, 0)
+}
+
+priv fn wasm_logs(bus: WasmBus, mut inst: WasmInstance, now: u64) {
+    if inst.vm.is_empty() { return }
+    let second = now / mediatime.TICKS_PER_SEC
+    if second > inst.cost.second { inst.cost.written = 0 }
+    while inst.vm[0].log_line(inst.cost.read) is .Some(line) {
+        inst.cost.read += 1
+        if inst.cost.written >= 20 { continue }
+        inst.cost.written += 1
+        let msg = std.text.from_utf8_slice(line.message) ?? continue
+        let level = match line.level { 0 => "error", 1 => "warning", 2 => "info", _ => "debug" }
+        let text = "${inst.spec.kind}: $level: $msg"
+        let _ = bus.lines.try_send(WasmLine { owner: inst.spec.owner.clone(), text })
+    }
+    if second > inst.cost.second {
+        inst.vm[0].advance_log(second)
+        inst.cost.second = second
+        inst.cost.read = 0
+    }
+}
+
+test "Wasm third fault in a rolling minute; percentile window wraps" {
+    let c = WasmCost {}
+    assert !wasm_failed(mut c, 0, "trap")
+    assert !wasm_failed(mut c, mediatime.TICKS_PER_SEC, "fuel")
+    assert !wasm_failed(mut c, 61 * mediatime.TICKS_PER_SEC, "trap")
+    assert wasm_failed(mut c, 61 * mediatime.TICKS_PER_SEC, "fuel")
+    assert c.errors == 4 && c.recent.len() == 3
+    for i in 0u64..1050 { wasm_charge(mut c, i, 2*i) }
+    let stats = wasm_percentiles(c.times, 1.0)
+    assert (stats.get("p50")?.as_f64() ?? 0.0) == 549.0
+    assert (stats.get("p99")?.as_f64() ?? 0.0) == 1039.0
+}

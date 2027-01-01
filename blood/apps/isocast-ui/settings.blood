@@ -37,8 +37,10 @@ pub struct Settings {
     pub server: str = ""
     pub secret: Secret = Secret {}
     pub keys: Vec<KeySet> = []
-    /// The hotkey waiting for its keys.
+    /// The hotkey waiting for its keys, the list of them that's open, and the scene whose sources it lists.
     pub recording: str = ""
+    pub keys_in: str = ""
+    pub keys_scene: str = ""
     /// The collection or profile being named, and what's asking to be deleted.
     pub naming: str = ""
     pub name: str = ""
@@ -64,7 +66,7 @@ pub struct Bug { pub holds: str = "", pub text: str = "", pub path: str = "", pu
 
 pub enum SetMsg {
     Page(Page), Apply, Cancel, Done, Away, Dest(str), Secret(ui.FieldChange), SendSecret, ClearSecret, AddDest,
-    Record(str), Chord { key: ui.KeyIn, mods: ui.Mods }, Unbind(str), Folder(str), File(str), Name { what: str, name: str }, Named, Ask(str), Updates, AutoUpdate,
+    Record(str), Chord { key: ui.KeyIn, mods: ui.Mods }, Unbind(str), Fire(str), Keys(str), Folder(str), File(str), Name { what: str, name: str }, Named, Ask(str), Updates, AutoUpdate,
     Osc, OscMay(u64), Find(str), Accounts, Sync(u64), ShowReport, CopyReport,
 }
 
@@ -118,7 +120,8 @@ priv fn page_calls(mut m: Model, mut out: Vec<Cmd>, g: Page) {
     let none = no_params()
     match g {
         .Output => { for x in ["encoder_options", "replay_status"] { wonder(mut m, mut out, x, none) } }
-        .Video | .Hotkeys => {}
+        .Video => {}
+        .Hotkeys => { for x in ["hotkeys_actions", "hotkeys_get", "library"] { wonder(mut m, mut out, x, none) } }
         .Audio | .Cover => wonder(mut m, mut out, "devices", none)
         .Stream => { wonder(mut m, mut out, "status", none); ask_accounts(mut m, mut out) }
         .General => { for x in ["library", "permissions", "virtual_camera_status"] { wonder(mut m, mut out, x, none) } }
@@ -344,11 +347,13 @@ pub fn settings_update(mut m: Model, mut out: Vec<Cmd>, move msg: SetMsg) {
         .Record(id) => {
             m.set.recording = if m.set.recording == id { "" } else { id }
             m.set.failed = ""
-            let all = hotkey_actions(m)
+            let all = page_actions(m)
             if (all.find_index { a => binding_of(m, a).0 == m.set.recording }) is .Some(i) { m.desk.focus_at = .Some(settings_body(.Hotkeys).child("key").index(i).child("chord")) }
         }
         .Chord { key, mods } => take_chord(mut m, mut out, key, mods)
         .Unbind(id) => bind(mut m, mut out, jo([(id.clone(), std.json.Value.Null)]))
+        .Fire(id) => fire_binding(mut m, mut out, id)
+        .Keys(group) => { m.set.keys_in = group; m.set.recording = "" }
         .Folder(to) => out.push(.Choose { to, folder: true })
         .File(to) => out.push(.Choose { to, folder: false })
         .Name { what, name } => { m.set.naming = what; m.set.name = name; m.set.ask = ""; m.desk.focus_at = .Some(settings_body(.General).child("library").child("name").child("field")) }
@@ -444,6 +449,14 @@ pub fn settings_put(mut m: Model, mut out: Vec<Cmd>, kind: str, rest: str, value
             give(mut m, mut out, "call:library_switch", jo([("kind", js(rest)), ("id", value.clone())]))
         }
         "hide" => give(mut m, mut out, "call:hide_app", jo([("app", value.clone())]))
+        "keys-in" => { m.set.keys_scene = plain(value); m.set.recording = "" }
+        "bind" => {
+            let to = plain(value).trim().clone()
+            if (try std.sys.IpAddr.parse(to)).is_err() { m.set.failed = "An address looks like 127.0.0.1 or ::1"; return }
+            drop_typed(mut m, "bind:$rest")
+            m.set.failed = ""
+            if to != isocast.proto.text(m.told("websocket_status"), "bind", HERE_ONLY) { give(mut m, mut out, "call:$rest", jo([("bind", js(to))])) }
+        }
         "canvas" => {
             // `+` adds one; otherwise it's `ID/FIELD`, and an empty field takes the canvas away.
             if rest == "+" {
@@ -515,7 +528,15 @@ pub fn settings_call(mut m: Model, mut out: Vec<Cmd>, method: str, params: std.j
 pub fn sample_call(mut m: Model, method: str, params: std.json.Value) {
     m.set.ask = ""
     match method {
-        "websocket_enable" | "websocket_disable" => { let v = merge(m.told("websocket_status"), jo([("enabled", jn(method == "websocket_enable")), ("running", jn(method == "websocket_enable"))])); learn(mut m, "websocket_status", v) }
+        "websocket_enable" | "websocket_disable" => {
+            let on = jn(method == "websocket_enable")
+            let v = merge(merge(m.told("websocket_status"), if params.is_object() { params } else { jo([]) }), jo([("enabled", on.clone()), ("running", on), ("password", .Null)]))
+            let bind = isocast.proto.text(v, "bind", HERE_ONLY)
+            let port = isocast.proto.number(v, "port", 4455)
+            let warning = if stays_here(bind) { std.json.Value.Null } else { js("obs-websocket is set to listen on $bind, which reaches other computers: anyone on the network can try its password, and its clients control recording and streaming. Give bind 127.0.0.1 to keep it on this machine") }
+            v = merge(v, jo([("url", js(if bind.contains(":") { "ws://[$bind]:$port" } else { "ws://$bind:$port" })), ("bind_warning", warning)]))
+            learn(mut m, "websocket_status", v)
+        }
         "osc_enable" | "osc_disable" => { let v = merge(m.told("osc_status"), jo([("enabled", jn(method == "osc_enable"))])); learn(mut m, "osc_status", v) }
         "debug_set" => { let v = merge(m.told("debug_status"), params); learn(mut m, "debug_status", v) }
         "virtual_camera_start" | "virtual_camera_stop" => { let v = merge(m.told("virtual_camera_status"), jo([("state", js(if method == "virtual_camera_start" { "running" } else { "ready" }))])); learn(mut m, "virtual_camera_status", v) }
@@ -539,6 +560,7 @@ pub fn settings_reply(mut m: Model, mut out: Vec<Cmd>, method: str, result: std.
         }
         "osc_enable" | "osc_disable" => learn(mut m, "osc_status", result)
         "debug_status" | "debug_set" => learn(mut m, "debug_status", result)
+        "hotkeys_actions" => learn(mut m, method, result)
         "hotkeys_get" | "hotkeys_set" => learn(mut m, "hotkeys_get", result)
         "virtual_camera_start" | "virtual_camera_stop" | "virtual_camera_install" | "virtual_camera_remove" => wonder(mut m, mut out, "virtual_camera_status", no_params())
         "request_permissions" | "open_permission_settings" => wonder(mut m, mut out, "permissions", no_params())
@@ -551,7 +573,7 @@ pub fn settings_reply(mut m: Model, mut out: Vec<Cmd>, method: str, result: std.
             for d in isocast.proto.items(isocast.proto.get(result, "destinations")) { has_key(mut m, isocast.proto.text(d, "id", ""), isocast.proto.flag(d, "key_set", false)) }
             if method == "stream_destination_add" { m.set.dest = isocast.proto.text(result, "id", m.set.dest) }
         }
-        "library_create" | "library_rename" | "library_delete" | "library_switch" | "library_import" => wonder(mut m, mut out, "library", no_params())
+        "library_create" | "library_rename" | "library_delete" | "library_switch" | "library_import" => { if method == "library_switch" { m.change = .Null }; wonder(mut m, mut out, "library", no_params()) }
         "library_import_obs" => {
             wonder(mut m, mut out, "library", no_params())
             let missed = isocast.proto.items(isocast.proto.get(result, "unsupported")).len()
@@ -617,6 +639,7 @@ priv fn settings_choices(m: Model, kind: str, rest: str) -> Vec<Choice> {
             }
         }
         "hide" => { for c in device_choices(m, "audio_apps", none) { out.push(c.clone()) } }
+        "keys-in" => { for s in m.scenes { out.push(Choice { label: s.name.clone(), value: js(s.id), on: s.id == m.keys_scene() }) } }
         "canvas" => {
             if !(isocast.proto.items(look_up(m.raw, "canvases")).any { c => isocast.proto.text(c, "id", "") == "vertical" }) && look_up(m.raw, "vertical").is_null() { out.push(choice("Vertical 9:16", js("vertical"), none)) }
             out.push(choice("Wide 16:9", js("wide"), none))
@@ -661,44 +684,6 @@ priv fn pins_text(m: Model) -> str {
 }
 
 // Hotkeys.
-
-/// What can have a hotkey: its name here, the engine's action, and what it acts on.
-pub struct Action { pub label: str, pub action: str, pub field: str = "", pub target: str = "", pub msg: Msg }
-
-pub fn hotkey_actions(m: Model) -> Vec<Action> {
-    let out: Vec<Action> = [
-        Action { label: "Start or stop recording", action: "recording.toggle", msg: if m.rec is .Idle { .Record } else { .StopRecord } },
-        Action { label: "Pause or resume recording", action: "recording.pause_toggle", msg: .Pause },
-        Action { label: "Split the file", action: "recording.split", msg: .Split },
-        Action { label: "Add a marker", action: "recording.marker", msg: .Marker },
-        Action { label: "Go live or end the stream", action: "streaming.toggle", msg: if m.on_air() { .EndStream } else { .GoLive } },
-        Action { label: "Save a replay", action: "replay.save", msg: .Replay },
-        Action { label: "Cover or uncover", action: "cover.toggle", msg: .Cover },
-        Action { label: "Take the preview", action: "transition.take", msg: .Take },
-    ]
-    for s in m.scenes { out.push(Action { label: "Switch to ${s.name}", action: "scene.switch", field: "scene", target: s.id.clone(), msg: .Select(s.id.clone()) }) }
-    for c in m.channels { if c.id != "program" { out.push(Action { label: "Mute or unmute ${c.name}", action: "audio.toggle", field: "source", target: c.id.clone(), msg: .Mute(c.id.clone()) }) } }
-    out
-}
-
-/// The id and keys an action is bound to; an id to bind it under when it isn't.
-pub fn binding_of(m: Model, a: Action) -> (str, str) {
-    if look_up(m.raw, "hotkeys") is .Object { keys, values } {
-        for i in 0..keys.len() {
-            let b = values.get(i)
-            let act = match isocast.proto.text(b, "action", "") {
-                "stream.toggle" => "streaming.toggle",
-                "scene.take" => "transition.take",
-                other => other,
-            }
-            if act == a.action && (a.field.is_empty() || isocast.proto.text(isocast.proto.get(b, "args"), a.field, "") == a.target) { let id = keys.get(i).clone(); return (id, isocast.proto.text(b, "keys", "")) }
-        }
-    }
-    let id = ""
-    for b in std.bytes.of_str("${a.action}-${a.target}") { if std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) { id.push_byte(b) } else if !id.ends_with("-") { id.push("-") } }
-    id = clip_dashes(id)
-    (if id.len() > 64 { id[0..64].clone() } else { id }, "")
-}
 
 /// The names of the keys that aren't letters or digits, their sign, and where they are on the keyboard.
 priv const NAMED: [(str, str, u32); 26] = [
@@ -781,13 +766,16 @@ pub fn chord_text(keys: str) -> str {
 pub fn global_hotkeys(m: Model) -> Vec<Global> {
     let out: Vec<Global> = []
     let told = m.told("hotkeys_get")
-    if !m.set.recording.is_empty() || told.is_null() { return out }
-    // An engine that listens for some of them itself would answer each press twice.
-    let taken = [isocast.proto.text(r, "binding", "") for r in rows_of(told, "registrations") if isocast.proto.flag(r, "global", false)]
+    if !m.set.recording.is_empty() || told.is_null() || isocast.proto.flag(told, "pending", false) { return out }
+    // The engine owns OS registration for every binding it reports (whether active,
+    // waiting on a desktop portal, or failed/declined) and disables rejected bindings.
+    let owned = [isocast.proto.text(r, "binding", "") for r in rows_of(told, "registrations")]
+    let active = look_up(told, "bindings")
     let all = hotkey_actions(m)
     for i in 0..all.len() {
         let (id, keys) = binding_of(m, all[i])
-        if keys.is_empty() || taken.contains(id) { continue }
+        if keys.is_empty() || owned.contains(id) { continue }
+        if active.is_object() && look_up(active, id).is_null() { continue }
         let (mods, key) = split_chord(keys)
         if !mods.cmd && !mods.ctrl && !mods.opt && !(key.starts_with("f") && key.len() > 1) { continue }
         if key_code(key) is .Some(code) { out.push(Global { id: i.to_u32() + 1u32, code, mods }) }
@@ -795,15 +783,31 @@ pub fn global_hotkeys(m: Model) -> Vec<Global> {
     out
 }
 
-/// What the registered keys send from anywhere, and the bound ones while the window is in front with nothing open over it.
+/// Whether the live engine has a warning-free OS-global grab for binding `id`.
+/// A global binding with a warning (such as Hyprland's unassigned shortcut note)
+/// keeps focused input active in the window so keys never go dead.
+priv fn engine_owns_global(m: Model, id: str) -> bool {
+    if !(m.mode is .Live) || !m.connected { return false }
+    let told = m.told("hotkeys_get")
+    rows_of(told, "registrations").any { r =>
+        isocast.proto.text(r, "binding", "") == id &&
+            isocast.proto.flag(r, "global", false) &&
+            isocast.proto.text(r, "warning", "").is_empty()
+    }
+}
+
+/// What the app's fallback keys send from anywhere, and focused bindings while the window is in front.
+/// Engine-registered global bindings are skipped here so a single key press never fires twice.
 priv fn hotkeys(m: Model, mut v: ui.View<Msg>, front: bool) {
+    let app_globals = if m.mode is .Live && m.connected { global_hotkeys(m) } else { [] }
     let all = hotkey_actions(m)
     for i in 0..all.len() {
-        let (_, keys) = binding_of(m, all[i])
+        let (id, keys) = binding_of(m, all[i])
         if keys.is_empty() { continue }
+        let hid = i.to_u32() + 1u32
         let (mods, key) = split_chord(keys)
-        v.key(.Hotkey { id: i.to_u32() + 1u32 }, ui.Mods {}, all[i].msg.clone())
-        if front && key_in(key) is .Some(k) { v.key(k, mods, all[i].msg.clone()) }
+        if (app_globals.any { g => g.id == hid }) { v.key(.Hotkey { id: hid }, ui.Mods {}, all[i].msg.clone()) }
+        if front && !engine_owns_global(m, id) && key_in(key) is .Some(k) { v.key(k, mods, all[i].msg.clone()) }
     }
 }
 
@@ -813,17 +817,15 @@ priv fn take_chord(mut m: Model, mut out: Vec<Cmd>, key: ui.KeyIn, mods: ui.Mods
     if key is .Escape { m.set.recording = ""; return }
     let .Some(name) = key_name(key) else { return }
     let keys = "${stored_mods(here(), mods)}$name"
-    let all = hotkey_actions(m)
+    let all = page_actions(m)
     let row: Option<Action> = .None
     for a in all {
         let (at, had) = binding_of(m, a)
-        if at == id { row = .Some(a.clone()) } else if had == keys { m.set.failed = "${chord_text(keys)} is already ${a.label}"; m.set.recording = ""; return }
+        if at == id { row = .Some(a.clone()) } else if !had.is_empty() && plain_chord(had) == keys { m.set.failed = "${chord_text(keys)} is already ${a.label}"; m.set.recording = ""; return }
     }
     m.set.recording = ""
     let .Some(a) = row else { return }
-    let b = jo([("keys", js(keys)), ("action", js(a.action))])
-    if !a.field.is_empty() { b = merge(b, jo([("args", jo([(a.field.clone(), js(a.target))]))])) }
-    else if a.action == "recording.marker" { b = merge(b, jo([("args", jo([("label", js("Marker"))]))])) }
+    let b = if a.args.is_object() && a.args.len() > 0 { jo([("keys", js(keys)), ("action", js(a.action)), ("args", a.args.clone())]) } else { jo([("keys", js(keys)), ("action", js(a.action))]) }
     bind(mut m, mut out, jo([(id, b)]))
 }
 
@@ -869,11 +871,11 @@ priv const FINDABLE: [(Page, str, str, str); 70] = [
     (Page.General, "version", "version updates setup guide about", ""), (Page.General, "auto-update", "update by itself automatic updates", ""),
     (Page.Hotkeys, "key", "hotkeys shortcuts keyboard", ""),
 ]
-priv const FINDABLE_MORE: [(Page, str, str, str); 16] = [
+priv const FINDABLE_MORE: [(Page, str, str, str); 17] = [
     (Page.General, "snapping", "snapping snap sources source alignment align edges center guides magnet", ""), (Page.General, "snap-distance", "snap distance snapping source alignment sensitivity magnet guides", ""),
     (Page.General, "preview-rate", "preview frame rate fps 30 battery power", ""), (Page.General, "projector-rate", "projector frame rate fps 30 15 multiview cpu battery power", "projector_list"),
     (Page.General, "preview-width", "preview width resolution maximum blurry sharp 960 1280 1920 2560 1440p 4k scale quality", ""),
-    (Page.Advanced, "ws", "obs websocket stream deck remote", "websocket_status"), (Page.Advanced, "ws-port", "obs websocket port", "websocket_status"), (Page.Advanced, "ws-pass", "obs websocket password", "websocket_status"),
+    (Page.Advanced, "ws", "obs websocket stream deck remote", "websocket_status"), (Page.Advanced, "ws-bind", "obs websocket bind address listen network lan", "websocket_status"), (Page.Advanced, "ws-port", "obs websocket port", "websocket_status"), (Page.Advanced, "ws-pass", "obs websocket password", "websocket_status"),
     (Page.Advanced, "osc", "osc lighting sound desk control", "osc_status"), (Page.Advanced, "plugin", "plugins", "plugin_list"), (Page.Advanced, "chip", "chip memory computer", "doctor"), (Page.Advanced, "check", "checks problems", "doctor"),
     (Page.Advanced, "load", "load capacity", "estimate_capacity"), (Page.Advanced, "measure", "encoders measure benchmark", "machine_calibrate"), (Page.Advanced, "log", "log bug report", "logs"),
     (Page.Advanced, "developer", "developer mode debug logs logging trace", "debug_set"),
@@ -900,7 +902,7 @@ priv fn find_settings(mut m: Model, mut out: Vec<Cmd>, text: str) {
     if !m.set.finding() { return }
     for (g, key, words, needs) in FINDABLE { found(mut m, g, key, words, needs) }
     for (g, key, words, needs) in FINDABLE_MORE { found(mut m, g, key, words, needs) }
-    for a in hotkey_actions(m) { if fits(m.set.find, action_words(a)) { m.set.hit_pages[Page.Hotkeys.ix()] = true } }
+    for a in page_actions(m) { if fits(m.set.find, action_words(a)) { m.set.hit_pages[Page.Hotkeys.ix()] = true } }
     // The rows of every page need what those pages ask for.
     if began { for g in PAGES { page_calls(mut m, mut out, g) } }
 }
@@ -1586,13 +1588,31 @@ priv fn vcam_row(m: Model, mut v: ui.View<Msg>, p: Pal) {
     }
 }
 
+/// The most hotkeys a search lists: a big show has one for every item of every scene, three times over.
+priv const KEYS_FOUND: u64 = 60
+
 priv fn hotkeys_page(m: Model, mut v: ui.View<Msg>, p: Pal) {
-    let all = hotkey_actions(m)
-    let bound = 0u64
+    let all = page_actions(m)
+    let told = m.told("hotkeys_get")
+    let groups = action_groups(m, all)
+    // A list with nothing in it any more goes back to the first.
+    let list = if groups.contains(m.set.keys_in) { m.set.keys_in.clone() } else { EVERYDAY }
+    if !m.set.finding() {
+        if groups.len() > 1 { v.row("lists", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, gap: 2.0 }) { mut v =>
+            for g in groups { chip(mut v, p, g, if g == "Replay Buffer" { "Replay" } else { g }, g == list, .Set(.Keys(g.clone()))); v.describe_radio(g == list) }
+        } }
+        let wrong = keys_warnings(told)
+        for k in 0..wrong.len() { v.row_at("warn", k, ui.Box { pad: ui.Insets { bottom: GAP } }) { mut v => fill_text(mut v, "t", wrong[k], small(), p.amber_ink) } }
+        if isocast.proto.flag(told, "pending", false) { v.row("pending", ui.Box { pad: ui.Insets { bottom: GAP } }) { mut v => fill_text(mut v, "t", "Asking the system for these keys\u{2026}", small(), p.dim) } }
+        if list == "Sources" && m.scenes.len() > 1 { form_row(mut v, p, "keys-in", "Sources in", LABEL_W, LINE) { mut v => pop(mut v, p, "pick", m.scene_name(m.keys_scene()), 220.0, "keys-in:") } }
+    }
+    let n = 0u64
     for i in 0..all.len() {
+        let shown = if m.set.finding() { m.set.shows("key") || fits(m.set.find, action_words(all[i])) } else { all[i].group == list || list == EVERYDAY && all[i].everyday }
+        if !shown { continue }
+        n += 1
+        if m.set.finding() && n > KEYS_FOUND { continue }
         let (id, keys) = binding_of(m, all[i])
-        if !keys.is_empty() { bound += 1 }
-        if !m.set.shows("key") && !fits(m.set.find, action_words(all[i])) { continue }
         let on = m.set.recording == id
         v.row_at("key", i, ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, gap: GAP }) { mut v =>
             one_line(mut v, "label", all[i].label, FORM_W - 156.0 - 22.0 - 2.0 * GAP, body(), p.ink)
@@ -1605,14 +1625,19 @@ priv fn hotkeys_page(m: Model, mut v: ui.View<Msg>, p: Pal) {
             if on { v.on_input_masked(ui.InputMask.keys()) { move e => match e.kind { .Key { key, .. } => ui.Reply.Send(Msg.Set(.Chord { key, mods: e.mods })), _ => .Pass } } }
             if keys.is_empty() { v.spacer("none", .Fixed { pt: 22.0 }, .Fixed { pt: 22.0 }) } else { symbol(mut v, p, "clear", .Close, p.dim, .Set(.Unbind(id.clone()))) }
         }
+        let note = if keys.is_empty() { "" } else { keys_note(told, all[i], id, keys) }
+        if !note.is_empty() { v.row_at("note", i, ui.Box { pad: ui.Insets { right: 156.0 + 22.0 + 2.0 * GAP, bottom: GAP } }) { mut v => fill_text(mut v, "t", note, small(), p.amber_ink) } }
     }
-    if m.set.finding() { return }
+    if m.set.finding() {
+        if n > KEYS_FOUND { v.row("more", ui.Box { h: .Fixed { pt: LINE }, align: .Center }) { mut v => fill_text(mut v, "t", "And ${n - KEYS_FOUND} more. Another word narrows it down", small(), p.dim) } }
+        return
+    }
     v.row("foot", ui.Box { h: .Fixed { pt: LINE }, align: .Center, gap: GAP }) { mut v =>
         fill_text(mut v, "t", if here() is .MacOs { "Use Ctrl+Alt, Ctrl+Cmd, or F13-F20 so shortcuts work from any app." } else { "Use Ctrl+Alt, Ctrl+Super, or F13-F20 so shortcuts work from any app." }, small(), p.dim)
         if m.set.ask == "keys" {
-            button(mut v, p, "yes", "Clear all", .Danger, .Hug, FIELD_H, true, .Form(.Put { to: "keys:none", value: .Null }))
+            button(mut v, p, "yes", "Clear every hotkey", .Danger, .Hug, FIELD_H, true, .Form(.Put { to: "keys:none", value: .Null }))
             button(mut v, p, "no", "Keep", .Quiet, .Hug, FIELD_H, true, .Set(.Ask("")))
-        } else if bound > 0 { button(mut v, p, "reset", "Clear all", .Quiet, .Hug, FIELD_H, true, .Set(.Ask("keys"))) }
+        } else if !bound_keys(m).is_empty() { button(mut v, p, "reset", "Clear every hotkey", .Quiet, .Hug, FIELD_H, true, .Set(.Ask("keys"))) }
     }
 }
 
@@ -1662,6 +1687,24 @@ pub fn follow_osc(mut m: Model, mut out: Vec<Cmd>) {
     send_osc(mut m, mut out)
 }
 
+/// Where OBS WebSocket listens: on this computer alone, on every network, or at one address.
+priv const HERE_ONLY: str = "127.0.0.1"
+priv const ANYWHERE: str = "0.0.0.0"
+priv fn stays_here(bind: str) -> bool { bind.starts_with("127.") || bind == "::1" }
+
+priv fn ws_bind(m: Model, mut v: ui.View<Msg>, p: Pal, s: std.json.Value) {
+    let bind = isocast.proto.text(s, "bind", HERE_ONLY)
+    let to = "bind:websocket_enable"
+    line_of(m, mut v, p, "ws-bind", "Listens on") { mut v =>
+        for (key, label, at) in [("here", "This ${computer(here())} only", HERE_ONLY), ("all", "Every network", ANYWHERE)] { chip(mut v, p, key, label, bind == at, put_msg(to, js(at))); v.describe_radio(bind == at) }
+        entry(m, mut v, p, "field", "Address", bind, .Fixed { pt: 150.0 }, to)
+        if typed_in(m, to) is .Some(i) && m.typing[i].text.trim() != bind { button(mut v, p, "save", "Save", .Solid, .Hug, FIELD_H, true, put_msg(to, js(m.typing[i].text))) }
+    }
+    // The rest of what the engine says is how to put it right from a terminal.
+    let why = isocast.proto.text(s, "bind_warning", "")
+    if !why.is_empty() && m.set.shows("ws-bind") { v.row("ws-warning", ui.Box { pad: ui.Insets { left: LABEL_W + GAP, bottom: GAP } }) { mut v => fill_text(mut v, "t", "${why.split(". ")[0]}.", small(), p.amber_ink) } }
+}
+
 priv fn advanced_page(m: Model, mut v: ui.View<Msg>, p: Pal) {
     if m.can("websocket_status") {
         let s = m.told("websocket_status")
@@ -1673,6 +1716,7 @@ priv fn advanced_page(m: Model, mut v: ui.View<Msg>, p: Pal) {
             one_line(mut v, "t", if on && !wrong.is_empty() { wrong } else if on { isocast.proto.text(s, "url", "ws://127.0.0.1:${isocast.proto.number(s, "port", 4455)}") } else { "Stream Decks and other OBS remotes" }, CONTROL_W - 50.0, body(), if on { p.ink } else { p.dim })
         }
         if on {
+            ws_bind(m, mut v, p, s)
             line_of(m, mut v, p, "ws-port", "Port") { mut v => number(m, mut v, p, "n", jn(isocast.proto.number(s, "port", 4455)), 72.0, "", "port:websocket_enable") }
             line_of(m, mut v, p, "ws-pass", "Password") { mut v =>
                 if !m.set.once.is_empty() { fill_text(mut v, "once", m.set.once, mono(), p.ink); say(mut v, "note", "Shown once", small(), p.dim); return }
@@ -1882,8 +1926,8 @@ test "a hotkey takes the next keys, Escape leaves it alone, and only safe ones w
     let sent = update(mut m, .Set(.Chord { key: .Char { ch: 114u32 }, mods: ui.Mods { ctrl: true, shift: true } }))
     let (keys, label) = match here() {
         .MacOs => ("ctrl+shift+r", "⌃⇧R")
-        .Windows => ("shift+super+r", "Win+Shift+R")
-        _ => ("shift+super+r", "Super+Shift+R")
+        .Windows => ("shift+cmd+r", "Win+Shift+R")
+        _ => ("shift+cmd+r", "Super+Shift+R")
     }
     assert params_of(sent, "hotkeys_set").encode() == "{\"patch\":{\"$record\":{\"keys\":\"$keys\",\"action\":\"recording.toggle\"}}}"
     assert chord_text(binding_of(m, rows[0]).1) == label
@@ -1898,7 +1942,24 @@ test "a hotkey takes the next keys, Escape leaves it alone, and only safe ones w
     learn(mut m, "hotkeys_get", jo([("registrations", ja([]))]))
     let all = global_hotkeys(m)
     assert all.len() == 1 && all[0].id == 1u32 && all[0].code == 15u32 && all[0].mods.ctrl && all[0].mods.shift
-    learn(mut m, "hotkeys_get", jo([("registrations", ja([jo([("binding", js(record)), ("global", jn(true))])]))]))
+    learn(mut m, "hotkeys_get", jo([("registrations", ja([jo([("binding", js(record)), ("global", jn(true)), ("warning", .Null)])]))]))
+    assert global_hotkeys(m).is_empty() && engine_owns_global(m, record)
+    // A global binding with a warning (e.g. Hyprland unassigned note) is not re-registered
+    // by the app, while focused input stays active until the desktop confirms the grab.
+    learn(mut m, "hotkeys_get", jo([("registrations", ja([jo([("binding", js(record)), ("global", jn(true)), ("warning", js("the desktop doesn't say which keys it uses"))])]))]))
+    assert global_hotkeys(m).is_empty() && !engine_owns_global(m, record)
+    // Engine-owned bindings that are waiting/failed/pending are not re-registered by the app,
+    // while focused input stays active when global is false.
+    learn(mut m, "hotkeys_get", jo([("registrations", ja([jo([("binding", js(record)), ("global", jn(false)), ("warning", js("waiting"))])]))]))
+    assert global_hotkeys(m).is_empty() && !engine_owns_global(m, record)
+    // Portal stop warning triggers a hotkeys_get refresh so focused input recovers immediately.
+    m.caps.push("hotkeys_get")
+    learn(mut m, "hotkeys_get", jo([("registrations", ja([jo([("binding", js(record)), ("global", jn(true)), ("warning", .Null)])]))]))
+    let _ = update(mut m, .Reply("{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"warning\",\"message\":\"GlobalShortcuts stopped (portal closed the shortcut session); released held keys, focused input still works until hotkeys are re-registered\"}}"))
+    assert m.pending.any { p => p.method == "hotkeys_get" }
+    learn(mut m, "hotkeys_get", jo([("pending", jn(true)), ("registrations", ja([]))]))
+    assert global_hotkeys(m).is_empty()
+    learn(mut m, "hotkeys_get", jo([("bindings", jo([])), ("registrations", ja([]))]))
     assert global_hotkeys(m).is_empty()
     // Fixed rows emit canonical Rust action names and marker args, and match legacy saved rows.
     let m2 = live_model()
@@ -2282,4 +2343,44 @@ test "the balance law is the engine's own, and the microphone's filters open whe
 test "a report's text is a line for each thing in it" {
     assert neat("{\"describe\":\"\",\"width\":1920,\"metrics\":{\"gpu_p99_ns\":5}}") == "describe            empty\nwidth               1920\nmetrics.gpu_p99_ns  5"
     assert neat("Not JSON").contains("Not JSON") && neat("{}").is_empty() && neat("").is_empty()
+}
+
+test "OBS WebSocket listens where it's told to, says when others can reach it, and keeps what's typed until it's sent" {
+    let m = live_model()
+    m.caps = ["websocket_status"]
+    let _ = update(mut m, .Settings)
+    let _ = update(mut m, .Set(.Page(.Advanced)))
+    m.pending.clear()
+    let to = "bind:websocket_enable"
+    assert update(mut m, .Form(.Put { to: to.clone(), value: js(HERE_ONLY) })).is_empty()
+    let sent = params_of(update(mut m, .Form(.Put { to: to.clone(), value: js(ANYWHERE) })), "websocket_enable")
+    assert sent.encode() == "{\"bind\":\"0.0.0.0\"}"
+    m.pending.clear()
+    for bad in ["localhost", "192.168.1", "", "ws://127.0.0.1"] { m.set.failed = ""; assert update(mut m, .Form(.Put { to: to.clone(), value: js(bad) })).is_empty() && m.set.failed.contains("127.0.0.1") }
+    // Half an address doesn't go out by itself, nor with something else.
+    let _ = update(mut m, .Form(.Typed { to: to.clone(), text: "192.168.1.2" }))
+    assert !m.typing_soon() && !call_of(update(mut m, .Form(.Commit)), "websocket_enable") && m.typing.len() == 1
+    let port = params_of(update(mut m, .Form(.Put { to: "port:websocket_enable", value: jn(4456u64) })), "websocket_enable")
+    assert port.encode() == "{\"port\":4456}" && m.typing.len() == 1
+    m.pending.clear()
+    assert params_of(update(mut m, .Form(.Put { to: to.clone(), value: js(" ::1 ") })), "websocket_enable").encode() == "{\"bind\":\"::1\"}" && m.typing.is_empty()
+    provide { std.sys.Host } {
+        let d = demo()
+        let _ = update(mut d, .Settings)
+        let _ = update(mut d, .Set(.Page(.Advanced)))
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(8192, 1280.0, 800.0)
+        settle(mut w, d, mut sh)
+        let page = settings_body(.Advanced)
+        assert w.rect_of(page.child("ws-bind").child("field")).is_some() && w.rect_of(page.child("ws-warning")).is_none() && w.rect_of(page.child("ws-bind").child("save")).is_none()
+        let _ = update(mut d, .Form(.Typed { to: to.clone(), text: "fd12::2" }))
+        redraw(mut w, d, mut sh)
+        assert w.rect_of(page.child("ws-bind").child("save")).is_some() && findings(w) == 0
+        let _ = update(mut d, .Form(.Put { to: to.clone(), value: js("fd12::2") }))
+        redraw(mut w, d, mut sh)
+        assert isocast.proto.text(d.told("websocket_status"), "url", "") == "ws://[fd12::2]:4455" && w.rect_of(page.child("ws-warning")).is_some() && findings(w) == 0
+        let _ = update(mut d, .Form(.Put { to, value: js(HERE_ONLY) }))
+        redraw(mut w, d, mut sh)
+        assert w.rect_of(page.child("ws-warning")).is_none() && isocast.proto.get(d.told("websocket_status"), "bind_warning").is_null()
+    }
 }

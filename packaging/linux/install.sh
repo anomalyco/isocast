@@ -196,7 +196,9 @@ case "${1:-}" in
 esac
 case "${1:-}" in
 --uninstall)
-  if [ "$(readlink "$bin/isocastd" 2>/dev/null || true)" = "$lib/isocastd" ]; then rm -f "$bin/isocastd"; fi
+  case "$(readlink "$bin/isocastd" 2>/dev/null || true)" in
+    "$lib/isocastd"|"$lib/isocastd-blood") rm -f "$bin/isocastd" ;;
+  esac
   rm -f "$bin/isocast"
   if [ -e "$lib/isocast-ui" ]; then
     rm -f "$bin/isocast-ui" "$apps/dev.isocast.Isocast.desktop"
@@ -233,19 +235,31 @@ if [ "$engine_only" = 1 ] && [ -e "$lib/isocast-ui" ]; then
   echo 'install.sh: desktop tarball already installed; finish any take, shut down the engine and uninstall that copy before switching to --engine-only.' >&2
   exit 1
 fi
-if [ "$engine_only" = 1 ] && { [ -e "$bin/isocastd" ] || [ -L "$bin/isocastd" ]; } && [ "$(readlink "$bin/isocastd" || true)" != "$lib/isocastd" ]; then
-  echo "install.sh: $bin/isocastd already exists and isn't this installation's link" >&2
-  exit 1
+if [ "$engine_only" = 1 ] && { [ -e "$bin/isocastd" ] || [ -L "$bin/isocastd" ]; }; then
+  case "$(readlink "$bin/isocastd" || true)" in
+    "$lib/isocastd"|"$lib/isocastd-blood") ;;
+    *) echo "install.sh: $bin/isocastd already exists and isn't this installation's link" >&2; exit 1 ;;
+  esac
 fi
 
 # The tarball doesn't have a package manager to resolve dependencies. Check
 # linked libraries (including the browser helper), then those the graphics
 # backend opens on demand. Warn rather than blocking a headless installation.
 exes='isocast isocastd isocast-media isocast-browser isocast-vst2 isocast-vst3'
+if [ -f "$here/isocast-mcp" ] || [ -f "$here/isocast-run" ]; then
+  exes="$exes isocast-log-relay isocast-mcp isocast-run"
+fi
+if [ -f "$here/isocastd-blood" ]; then
+  exes="$exes isocastd-blood"
+  test -s "$here/lib/libvo-aacenc.so.0" || { echo "install.sh: missing bundled AAC library" >&2; exit 1; }
+fi
 checks='isocast isocastd'
 graphics='libvulkan.so.1 libpipewire-0.3.so.0'
 if [ "$engine_only" = 0 ]; then
   exes="$exes isocast-ui"
+  if [ -f "$here/isocastd-blood" ]; then
+    graphics="$graphics libdbus-1.so.3 libsecret-1.so.0 libglib-2.0.so.0 libgobject-2.0.so.0 libgdk_pixbuf-2.0.so.0 libpango-1.0.so.0 libpangocairo-1.0.so.0 libpangoft2-1.0.so.0 libcairo.so.2 libfontconfig.so.1 libva.so.2 libva-drm.so.2 libopus.so.0"
+  fi
   checks=$exes
   graphics="$graphics libxkbcommon-x11.so.0 libxkbcommon.so.0 libEGL.so.1 libwayland-client.so.0 libwayland-cursor.so.0 libwayland-egl.so.1 libX11.so.6 libX11-xcb.so.1 libXcursor.so.1 libXrandr.so.2 libXi.so.6"
 fi
@@ -270,6 +284,15 @@ mkdir -p "$lib" "$bin"
 # onto itself fails): it refreshes the links and OpenH264.
 if [ "$here" != "$(cd "$lib" && pwd -P)" ]; then
   # Copy helpers without invoking them: optional runtimes can be absent.
+  if [ -f "$here/isocastd-blood" ]; then
+    mkdir -p "$lib/lib"
+    install -m 755 "$here/lib/libvo-aacenc.so.0" "$lib/lib/"
+    install -m 644 "$here/lib/NOTICE-vo-aacenc" "$lib/lib/"
+  fi
+  if [ "$engine_only" = 0 ] && [ -d "$here/fonts" ]; then
+    mkdir -p "$lib/fonts"
+    install -m 644 "$here"/fonts/* "$lib/fonts/"
+  fi
   for name in $exes install.sh; do
     install -m 755 "$here/$name" "$lib/$name"
   done
@@ -298,7 +321,9 @@ if [ "$engine_only" = 0 ] && [ "$here" != "$(cd "$lib" && pwd -P)" ]; then
 fi
 ln -sf "$lib/isocast" "$bin/isocast"
 if [ "$engine_only" = 1 ]; then
-  ln -sf "$lib/isocastd" "$bin/isocastd"
+  daemon=isocastd
+  if [ -f "$here/isocastd-blood" ]; then daemon=isocastd-blood; fi
+  ln -sf "$lib/$daemon" "$bin/isocastd"
   echo "Isocast engine installed: isocast and isocastd in $bin (no desktop UI)."
   echo 'Optional: GStreamer decodes media files; PipeWire enables desktop capture and sound playback; WebKitGTK 6 and gtk4-broadwayd enable browser sources. Run isocast doctor for details.'
 else

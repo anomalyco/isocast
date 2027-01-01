@@ -1,0 +1,243 @@
+namespace isocastd_core
+
+// The controller publishes immutable grant snapshots. The supervisor owns
+// logical instance bindings and dispatches each instance to at most one
+// real-time worker at a time. The media thread never waits on a worker.
+priv struct WasmPlan { revision: u64 = 0, specs: Vec<WasmSpec> = [] }
+
+@derive(std.Eq)
+priv struct WasmRoute {
+    source: str, order: u64, side: bool,
+    pub_id: u64 = 0, pub_delay: u64 = 0, pub_off: bool = true,
+    iso_id: u64 = 0, iso_delay: u64 = 0, iso_off: bool = true,
+}
+
+priv struct WasmLayout {
+    serial: u64 = 0, revision: u64 = 0, has_active: bool = false,
+    routes: Vec<WasmRoute> = [],
+}
+
+@derive(std.Eq)
+priv struct WasmDemand {
+    pub_sources: Vec<str> = [],
+    iso_sources: Vec<str> = [],
+    any_output: bool = false,
+    fps: u32 = 60,
+}
+
+priv struct WasmInBlock {
+    at: i64, epoch: u64, reset: bool,
+    samples: [f32; 256], key: [f32; 256], has_key: bool,
+}
+
+priv struct WasmBatch {
+    id: u64, epoch: u64,
+    blocks: Vec<WasmInBlock> = [],
+}
+
+priv struct WasmOutBlock {
+    at: i64, wet: bool = false, dry_prefix: u64 = 0,
+    samples: [f32; 256],
+}
+
+priv struct WasmBatchResult {
+    id: u64, epoch: u64, delay: u64,
+    blocks: Vec<WasmOutBlock> = [],
+}
+
+priv struct WorkerTask {
+    id: u64,
+    inst: WasmInstance,
+    reconfigure: Option<(WasmSpec, Vec<isocast.wasmfilter.Param>)> = .None,
+    batch: Option<WasmBatch> = .None,
+}
+
+priv struct WorkerDone {
+    id: u64,
+    inst: WasmInstance,
+}
+
+priv enum SupervisorMsg {
+    Install,
+    Demand(WasmDemand),
+    Submit(WasmBatch),
+    Miss { id: u64, count: u64, dry: bool, at_tick: u64 },
+    Done(WorkerDone),
+    Shutdown,
+}
+
+priv struct WasmLine { owner: str, text: str }
+priv enum WasmEvent { Warning(str) }
+priv struct WasmStatusSnapshot { revision: u64 = 0, rows: Vec<std.json.Value> = [] }
+priv const WASM_RING_FRAMES: u64 = 32768
+priv const WASM_RING_MASK: u64 = WASM_RING_FRAMES - 1
+
+priv struct WasmCache {
+    id: u64,
+    epoch: u64 = 0,
+    delay: u64 = 0,
+    valid_start: i64 = 0,
+    valid_end: i64 = 0,
+    pcm: Vec<f32> = [],
+    // 0 = absent (late miss), 1 = wet sample, 2 = completed dry/prime/fault
+    state: Vec<u8> = [],
+}
+
+@derive(Copy)
+priv struct WasmSubmitted {
+    id: u64,
+    epoch: u64 = 0,
+    start: i64 = 0,
+    end: i64 = 0,
+}
+
+@derive(Copy)
+priv struct WasmVoiceState {
+    name_hash: u64 = 0,
+    pub_cursor: u64 = 0,
+    pub_primed: bool = false,
+    pub_audible: bool = false,
+    pub_epoch: u64 = 0,
+    pub_sig: u64 = 0,
+    priv_gen: u64 = 0,
+    was_mon_only: bool = false,
+    iso_cursor: u64 = 0,
+    iso_primed: bool = false,
+    iso_sig: u64 = 0,
+}
+
+// Touched only by the media thread. Keeping it on WasmBus avoids threading
+// an extra argument through every audio graph call site.
+priv struct WasmMediaState {
+    layout: WasmLayout = WasmLayout {},
+    caches: Vec<WasmCache> = [],
+    staged: Vec<WasmBatch> = [],
+    submitted: Vec<WasmSubmitted> = [],
+    demand: WasmDemand = WasmDemand {},
+    pending_misses: Vec<(u64, u64, bool)> = [],
+    cache_delay_dirty: bool = false,
+    pipe_frames: u64 = 1024,
+    voices: [WasmVoiceState; 32] = [WasmVoiceState {}; 32],
+}
+
+priv struct WasmBus {
+    plan: std.sync.Mutex<WasmPlan>,
+    revision: Atomic<u64>,
+    has_specs: Atomic<bool>,
+    fps: Atomic<u32>,
+    layout: std.sync.Mutex<WasmLayout>,
+    ready: Atomic<u64>,
+    status: std.sync.Mutex<WasmStatusSnapshot>,
+    media: std.sync.Mutex<WasmMediaState>,
+    inbox: std.sync.Channel<SupervisorMsg>,
+    results: std.sync.Channel<WasmBatchResult>,
+    events: std.sync.Channel<WasmEvent>,
+    lines: std.sync.Channel<WasmLine>,
+    misses: Atomic<u64>,
+    shutdown: Atomic<bool>,
+}
+
+priv fn wasm_bus() -> WasmBus {
+    WasmBus {
+        plan: std.sync.Mutex.new(WasmPlan {}),
+        revision: Atomic.new(0u64),
+        has_specs: Atomic.new(false),
+        fps: Atomic.new(60u32),
+        layout: std.sync.Mutex.new(WasmLayout {}),
+        ready: Atomic.new(0u64),
+        status: std.sync.Mutex.new(WasmStatusSnapshot {}),
+        media: std.sync.Mutex.new(WasmMediaState {}),
+        inbox: std.sync.Channel.new<SupervisorMsg>(256),
+        results: std.sync.Channel.new<WasmBatchResult>(128),
+        events: std.sync.Channel.new<WasmEvent>(64),
+        lines: std.sync.Channel.new<WasmLine>(64),
+        misses: Atomic.new(0u64),
+        shutdown: Atomic.new(false),
+    }
+}
+
+priv fn free_wasm(move bus: WasmBus) {
+    let WasmBus { plan, layout, status, media, inbox, results, events, lines, .. } = move bus
+    let _ = std.sync.Mutex.into_inner(move plan)
+    let _ = std.sync.Mutex.into_inner(move layout)
+    let _ = std.sync.Mutex.into_inner(move status)
+    let _ = std.sync.Mutex.into_inner(move media)
+    std.sync.Channel.release(move inbox)
+    std.sync.Channel.release(move results)
+    std.sync.Channel.release(move events)
+    std.sync.Channel.release(move lines)
+}
+
+priv fn publish_wasm(bus: WasmBus, mut s: Server) {
+    let specs = wasm_specs(s.ctl.setup, s.extensions)
+    let fps = s.ctl.setup.canvas.fps
+    bus.fps.store(if fps == 0 { 60u32 } else { fps }, .Release)
+    let previous = bus.revision.load(.Acquire)
+    let revision = bus.plan.with { mut plan =>
+        if plan.specs != specs {
+            plan.revision += 1
+            plan.specs = specs.clone()
+            bus.has_specs.store(specs.any { sp => sp.conflict.is_empty() }, .Release)
+            bus.revision.store(plan.revision, .Release)
+        }
+        plan.revision
+    }
+    s.demand.wasm = revision
+    if previous == revision { return }
+    if specs.is_empty() { s.wasm_status.clear() }
+    sound_controls(mut s.demand, s.ctl, specs)
+    apply_hotkey_holds(mut s)
+    let _ = bus.inbox.try_send(.Install)
+}
+
+priv fn wasm_sides(bus: WasmBus, revision: u64) -> Vec<str> {
+    bus.plan.with { mut plan => if plan.revision == revision { wasm_keys(plan.specs) } else { [] } }
+}
+
+priv fn wasm_events(bus: WasmBus, mut s: Server) {
+    bus.status.with { mut snap =>
+        if snap.revision == s.demand.wasm { s.wasm_status = snap.rows.clone() }
+    }
+    while bus.events.try_recv() is .Ok(event) {
+        match event {
+            .Warning(text) => {
+                let outcome = isocast.control.Outcome { reply: .Immediate("") }
+                isocast.control.emit(s.ctl, mut outcome, "warning", isocast.proto.object([("message", isocast.proto.string(text))]))
+                for ev in outcome.events { for peer in ev.clients { queue(mut s, peer, ev.json) } }
+            },
+        }
+    }
+}
+
+// No guest-controlled path. Rotate at 10 MiB; keep a private file inside
+// the private plugin directory. Do not create an erased plugin's directory.
+priv fn write_wasm_line(base: str, line: WasmLine) needs { std.sys.Fs, mediaio.Storage } {
+    // The configured parent can be reached through a system alias (e.g.
+    // /tmp). Resolve only that parent; the owner and log must be real.
+    let parent = std.sys.Fs.resolve(base) ?? return
+    let dir = "$parent/${line.owner}"
+    if !wasm_dir(dir) { return }
+    let path = "$dir/log"
+    let bytes = std.bytes.of_str("${redact.scrub(line.text)}\n")
+    let info = try std.sys.Fs.lstat(path)
+    let create = info.is_err()
+    if info is .Ok(st) {
+        if !(st.kind is .File) || st.nlink > 1 { return }
+        if st.len > 10485760 - bytes.len() { std.sys.Fs.rename(path, "$path.1") ?? return; create = true }
+    }
+    if create { mediaio.Storage.write_atomic_new(path, bytes, 0o600) ?? (); return }
+    let fd = std.sys.Fs.open(path, .ReadWriteNoFollow) ?? return
+    defer std.sys.Fs.close(move fd) ?? ()
+    let stat = std.sys.Fs.stat_fd(fd) ?? return
+    if !(stat.kind is .File) || stat.nlink > 1 || stat.len > 10485760 - bytes.len() { return }
+    let n = 0u64
+    while n < bytes.len() {
+        let wrote = std.sys.Fs.write_at(fd, stat.len + n, bytes[n..]) ?? return
+        if wrote == 0 { return }
+        n += wrote
+    }
+}
+
+priv fn wasm_log_worker(bus: WasmBus, base: str) needs { std.sys.Fs, mediaio.Storage } {
+    while (try bus.lines.recv()) is .Ok(line) { write_wasm_line(base, line) }
+}

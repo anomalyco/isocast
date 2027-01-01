@@ -1,0 +1,371 @@
+/// How the program gets from one scene to the next: the transition the setup has, and the
+/// panel beside the desk that picks one and sets it.
+namespace isocast_ui
+
+/// What the inspector has open when that's the transition and not a source.
+pub const CHANGE: str = "@transition"
+
+/// The transitions: their name here, a shorter one for a narrow key, and what the setup calls them.
+priv const CHANGES: [(str, str, str); 8] = [("Cut", "Cut", "cut"), ("Fade", "Fade", "fade"), ("Swipe", "Swipe", "swipe"), ("Slide", "Slide", "slide"), ("Fade to color", "Color", "fade_to_color"),
+    ("Luma wipe", "Wipe", "luma_wipe"), ("Stinger", "Stinger", "stinger"), ("Move", "Move", "move")]
+priv const HEADINGS: [(str, str); 4] = [("Left", "left"), ("Right", "right"), ("Up", "up"), ("Down", "down")]
+priv const PATTERNS: [(str, str); 12] = [("Horizontal", "horizontal"), ("Vertical", "vertical"), ("Diagonal", "diagonal"), ("Barn door, sideways", "barn_door_horizontal"), ("Barn door, up and down", "barn_door_vertical"),
+    ("Box", "box"), ("Circle", "circle"), ("Diamond", "diamond"), ("Clock", "clock"), ("Horizontal blinds", "blinds_horizontal"), ("Vertical blinds", "blinds_vertical"), ("Checkerboard", "checkerboard")]
+priv const EASES: [(str, str); 6] = [("Linear", "linear"), ("Ease in", "ease_in"), ("Ease out", "ease_out"), ("Ease in and out", "ease_in_out"), ("Curve", "cubic_bezier"), ("Steps", "steps")]
+priv const JUMPS: [(str, str); 4] = [("Start", "start"), ("End", "end"), ("Both ends", "both"), ("Neither end", "none")]
+priv const LAYOUTS: [(str, str); 2] = [("Side by side", "side_by_side"), ("Stacked", "stacked")]
+/// The longest a transition may take.
+priv const CHANGE_MOST: f64 = 10000.0
+
+pub fn change_name(kind: str) -> str { for (label, _, id) in CHANGES { if id == kind { return label.clone() } }; title_case(kind) }
+
+/// What's in the setup, or what the window goes by while that says nothing.
+pub fn Model.change_now(m: Model) -> std.json.Value {
+    let now = look_up(m.raw, "transition")
+    if now.is_object() { now } else { transition(m, m.fades) }
+}
+
+/// A cut, or the way scenes change when they don't cut: the setup's, or the last one it had.
+priv fn transition(m: Model, moves: bool) -> std.json.Value {
+    if !moves { return jo([("kind", js("cut")), ("duration_ms", jn(0u64))]) }
+    let now = look_up(m.raw, "transition")
+    if now.is_object() && isocast.proto.text(now, "kind", "cut") != "cut" { return now }
+    if m.change.is_object() { m.change.clone() } else { jo([("kind", js("fade")), ("duration_ms", jn(m.fade_len))]) }
+}
+
+/// Learns what a setup says about changing scenes. A cut leaves the last other way where it can be gone back to.
+pub fn know_change(mut m: Model, setup: std.json.Value) {
+    let now = isocast.proto.get(setup, "transition")
+    if !now.is_object() { return }
+    m.fades = isocast.proto.text(now, "kind", "cut") != "cut"
+    if !m.fades { return }
+    m.change = now.clone()
+    // A stinger can say it's longer than any other kind may be.
+    let ms = std.num.min(isocast.proto.number(now, "duration_ms", 300), CHANGE_MOST.to_u64())
+    if ms > 0 { m.fade_len = ms }
+}
+
+/// What the key for it can say, the most first: its name and how long it takes, or less.
+pub fn Model.change_labels(m: Model) -> Vec<str> {
+    let kind = isocast.proto.text(transition(m, true), "kind", "fade")
+    let name = change_name(kind)
+    let out: Vec<str> = []
+    if kind != "stinger" { out.push("$name ${m.fade_len} ms") }
+    out.push(name)
+    for (_, short, id) in CHANGES { if id == kind { out.push(short.clone()) } }
+    out
+}
+
+/// A patch that leaves `to` where `from` was. What `to` hasn't got is taken out by name, because a patch keeps what it doesn't mention.
+priv fn replaced(from: std.json.Value, to: std.json.Value) -> std.json.Value {
+    let .Object { keys: old, .. } = from else { return to.clone() }
+    let .Object { keys, values } = to else { return to.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() { out.push(keys.get(i), replaced(isocast.proto.get(from, keys.get(i)), values.get(i))) }
+    for i in 0..old.len() { if to.get_view(old.get(i)).is_none() { out.push(old.get(i), .Null) } }
+    out.finish()
+}
+
+pub fn change_patch(m: Model, to: std.json.Value) -> std.json.Value { nest("transition", replaced(look_up(m.raw, "transition"), to)) }
+
+/// What moves, and so has a way to speed up and slow down.
+priv fn eases(kind: str) -> bool { kind is "swipe" | "slide" | "move" }
+
+priv fn ease_kind(ease: std.json.Value) -> str {
+    if !ease.is_object() { return ease.as_str() ?? "ease_in_out" }
+    for key in ["steps", "cubic_bezier", "spring"] { if !isocast.proto.get(ease, key).is_null() { return key.clone() } }
+    ""
+}
+
+/// An easing with one thing about it changed.
+priv fn turn_ease(ease: std.json.Value, steps: Vec<str>, value: std.json.Value) -> std.json.Value {
+    if steps.len() < 2 { return match plain(value) { "steps" => jo([("steps", jn(4i64))]), "cubic_bezier" => jo([("cubic_bezier", ja([jn(0.42f64), jn(0i64), jn(0.58f64), jn(1i64)]))]), _ => value.clone() } }
+    match steps[1] {
+        "steps" | "position" => {
+            let n = (if steps[1] == "steps" { value } else { isocast.proto.get(ease, "steps") }).as_f64() ?? 4.0
+            let at = if steps[1] == "position" { plain(value) } else { isocast.proto.text(ease, "position", "end") }
+            jo([("steps", whole(std.num.clamp(n, if at == "none" { 2.0 } else { 1.0 }, 1000.0))), ("position", js(at))])
+        }
+        "curve" => {
+            let points = rows_of(ease, "cubic_bezier")
+            let i = if steps.len() > 2 { std.num.parse_u64(steps[2]) ?? 4 } else { 4 }
+            if points.len() != 4 || i > 3 { return ease.clone() }
+            // Time only goes forward; how far along it is can go past either end.
+            points[i] = brief(std.num.clamp(value.as_f64() ?? 0.0, if i % 2 == 0 { 0.0 } else { -10.0 }, if i % 2 == 0 { 1.0 } else { 10.0 }))
+            jo([("cubic_bezier", ja(points))])
+        }
+        _ => ease.clone()
+    }
+}
+
+/// Changes one thing about the transition.
+priv fn change_put(mut m: Model, mut out: Vec<Cmd>, field: str, value: std.json.Value) {
+    let now = m.change_now()
+    let kind = isocast.proto.text(now, "kind", "cut")
+    let steps = field.split("/")
+    let gone = std.json.Value.Null
+    let to = match steps[0] {
+        "kind" => {
+            let pick = plain(value)
+            m.ed.want = ""
+            if pick == kind { return }
+            if pick == isocast.proto.text(m.change, "kind", "") { m.change.clone() }
+            else if pick == "stinger" { want_file(mut m, mut out, "$CHANGE/stinger"); return }
+            else if pick == "cut" { transition(m, false) } else { jo([("kind", js(pick)), ("duration_ms", jn(m.fade_len))]) }
+        }
+        "duration_ms" => merge(now, jo([(field.clone(), points(value, 300.0, 1.0, CHANGE_MOST))]))
+        // One sort of easing replaces another whole.
+        "easing" => merge(merge(now, jo([("easing", gone)])), jo([("easing", turn_ease(isocast.proto.get(now, "easing"), steps, value))]))
+        "color" => {
+            let .Some(c) = read_color(if plain(value).trim().is_empty() { "#000000" } else { plain(value) }) else { m.note = NOT_A_COLOR; return }
+            // Transitions don't take the short way to write one that can be seen through.
+            merge(now, jo([("color", js(if c.0.len() == 5 { twice(c.0) } else { c.0.clone() }))]))
+        }
+        "switch_point" => merge(now, jo([(field.clone(), brief(std.num.clamp(value.as_f64() ?? 50.0, 0.0, 100.0)))]))
+        "softness" => merge(now, jo([(field.clone(), brief(std.num.clamp(value.as_f64() ?? 0.03, 0.0, 1.0)))]))
+        "image" => { let path = plain(value).trim().clone(); merge(now, jo([("image", if path.is_empty() { gone } else { js(path) })])) }
+        "file" => {
+            let path = plain(value).trim().clone()
+            if path.is_empty() { return }
+            if kind == "stinger" { merge(now, jo([("file", js(path))])) } else { jo([("kind", js("stinger")), ("duration_ms", jn(m.fade_len)), ("file", js(path))]) }
+        }
+        "cut_point_ms" => merge(now, jo([(field.clone(), if value.is_null() { gone } else { points(value, 0.0, 0.0, 600000.0) })]))
+        // With a matte there's no one moment the scenes change.
+        "matte" => if steps.len() > 1 { merge(now, jo([("matte", jo([(steps[1].clone(), value.clone())]))])) } else if value == jn(true) { merge(now, jo([("matte", jo([("layout", js("side_by_side")), ("invert", jn(false))])), ("cut_point_ms", gone)])) } else { merge(now, jo([("matte", gone)])) }
+        _ => merge(now, jo([(field.clone(), value.clone())]))
+    }
+    let p = change_patch(m, to)
+    if news(m.raw, p, "").is_none() { return }
+    let name = change_name(isocast.proto.text(to, "kind", kind))
+    let _ = edit_now(mut m, mut out, p, if steps[0] == "kind" || kind == "cut" { "$name between scenes" } else { "Edit the ${std.text.ascii_lower_str(name)}" })
+}
+
+/// `#1a38` as `#11aa3388`.
+priv fn twice(color: str) -> str {
+    let out = "#"
+    for i in 1..color.len() { let c = color[i..i + 1].clone(); out.push("$c$c") }
+    out
+}
+
+priv fn change_choices(m: Model, field: str) -> Vec<Choice> {
+    let now = m.change_now()
+    let kind = isocast.proto.text(now, "kind", "cut")
+    if field == "kind" { return [Choice { label: label.clone(), value: js(id), on: id == if m.ed.want.starts_with(CHANGE) { "stinger" } else { kind } } for (label, _, id) in CHANGES] }
+    let (list, at): (Vec<(str, str)>, str) = match field {
+        "direction" => (HEADINGS.to_vec(), isocast.proto.text(now, "direction", "left")), "pattern" => (PATTERNS.to_vec(), isocast.proto.text(now, "pattern", "horizontal"))
+        "easing" => (EASES.to_vec(), ease_kind(isocast.proto.get(now, "easing"))), "easing/position" => (JUMPS.to_vec(), isocast.proto.text(isocast.proto.get(now, "easing"), "position", "end"))
+        "matte/layout" => (LAYOUTS.to_vec(), isocast.proto.text(isocast.proto.get(now, "matte"), "layout", "side_by_side")), _ => ([], "")
+    }
+    [Choice { label: label.clone(), value: js(id), on: id == at } for (label, id) in list]
+}
+
+priv fn change_pop(m: Model, mut v: ui.View<Msg>, p: Pal, field: str, label: str, other: str) {
+    let now = (change_choices(m, field).find { c => c.on }) ?? Choice { label: other.clone(), value: .Null }
+    side_row(mut v, p, field, label) { mut v => pop(mut v, p, "pick", now.label, SIDE_PICK + 20.0, "change:$field") }
+}
+
+/// The panel: which transition it is, and what there is to set about it.
+priv fn change_rows(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    let now = m.change_now()
+    let wants = m.ed.want.starts_with(CHANGE)
+    let kind = if wants { "stinger" } else { isocast.proto.text(now, "kind", "cut") }
+    change_pop(m, mut v, p, "kind", "Change by", change_name(kind))
+    if wants { file_row(m, mut v, p, "want-file", ("Video", "Path"), "", "want:"); return }
+    if !m.draws("change/$kind") { v.row("undrawn", ui.Box { pad: ui.Insets { left: SIDE_LABEL + GAP, bottom: 6.0 } }) { mut v => fill_text(mut v, "t", "This engine can't draw it yet, and cuts instead", small(), p.amber_ink) } }
+    if !(kind is "cut" | "stinger") { side_row(mut v, p, "duration_ms", "Takes") { mut v => number(m, mut v, p, "n", jn(isocast.proto.number(now, "duration_ms", 300)), 60.0, "ms", "change:duration_ms") } }
+    if kind is "swipe" | "slide" { change_pop(m, mut v, p, "direction", "Goes", "Left") }
+    if kind == "swipe" { side_row(mut v, p, "swipe_in", "Moves") { mut v => segments(mut v, p, "pick", .Fixed { pt: 180.0 }, [("Next scene", jn(true)), ("This scene", jn(false))], jn(isocast.proto.flag(now, "swipe_in", true)), "change:swipe_in") } }
+    if eases(kind) {
+        let ease = isocast.proto.get(now, "easing")
+        change_pop(m, mut v, p, "easing", "Easing", "Spring")
+        match ease_kind(ease) {
+            "steps" => {
+                side_row(mut v, p, "steps", "Steps") { mut v => number(m, mut v, p, "n", jn(isocast.proto.number(ease, "steps", 4)), 52.0, "", "change:easing/steps") }
+                change_pop(m, mut v, p, "easing/position", "Jumps at", "End")
+            }
+            "cubic_bezier" => {
+                let points = rows_of(ease, "cubic_bezier")
+                if points.len() == 4 { for k in [0u64, 2u64] { side_row(mut v, p, "curve$k", if k == 0 { "First point" } else { "Second" }) { mut v => for i in [k, k + 1] { pair(m, mut v, p, "n$i", points[i], if i == k { "time" } else { "done" }, "change:easing/curve/$i") } } } }
+            }
+            _ => {}
+        }
+    }
+    match kind {
+        "fade_to_color" => {
+            side_row(mut v, p, "color", "Color") { mut v => tint(m, mut v, p, "#000000", isocast.proto.text(now, "color", "#000000"), "change:color") }
+            side_row(mut v, p, "switch_point", "Switch at") { mut v => number(m, mut v, p, "n", brief(isocast.proto.get(now, "switch_point").as_f64() ?? 50.0), 52.0, "%", "change:switch_point") }
+        }
+        "luma_wipe" => {
+            change_pop(m, mut v, p, "pattern", "Pattern", "Horizontal")
+            file_row(m, mut v, p, "image", ("Or picture", "The pattern"), isocast.proto.text(now, "image", ""), "change:image")
+            side_row(mut v, p, "softness", "Softness") { mut v => number(m, mut v, p, "n", brief(isocast.proto.get(now, "softness").as_f64() ?? 0.03), 52.0, "0 to 1", "change:softness") }
+            flag_row(mut v, p, "change:invert", now, "invert", "Invert", false, "Bright parts first")
+        }
+        "stinger" => {
+            let matte = isocast.proto.get(now, "matte")
+            file_row(m, mut v, p, "file", ("Video", "Path"), isocast.proto.text(now, "file", ""), "change:file")
+            side_row(mut v, p, "matte", "Track matte") { mut v => toggle_to(mut v, p, "on", matte.is_object(), "change:matte") }
+            if matte.is_object() {
+                change_pop(m, mut v, p, "matte/layout", "Laid out", "Side by side")
+                flag_row(mut v, p, "change:matte/invert", matte, "invert", "Invert", false, "")
+            } else { side_row(mut v, p, "cut_point_ms", "Cut at") { mut v => number_or(m, mut v, p, "n", "Half", isocast.proto.get(now, "cut_point_ms"), 60.0, "ms", "change:cut_point_ms") } }
+        }
+        _ => {}
+    }
+}
+
+priv fn set_change(mut m: Model, field: str, value: std.json.Value) -> std.json.Value {
+    let _ = update(mut m, .Form(.Put { to: "change:$field", value: value.clone() }))
+    look_up(m.raw, "transition")
+}
+
+test "a transition is one kind at a time, and what the last one was set to goes with it" {
+    let m = live_model()
+    let sent = params_of(update(mut m, .Form(.Put { to: "change:kind", value: js("luma_wipe") })), "apply")
+    assert isocast.proto.get(sent, "patch").encode() == "{\"transition\":{\"kind\":\"luma_wipe\",\"duration_ms\":300}}" && m.fades
+    m.pending.clear()
+    let d = demo()
+    let was = d.raw.clone()
+    let _ = set_change(mut d, "kind", js("luma_wipe"))
+    for (field, value) in [("pattern", js("clock")), ("softness", jn(4i64)), ("invert", jn(true)), ("image", js(" /tmp/ramp.png "))] { let _ = set_change(mut d, field, value) }
+    assert look_up(d.raw, "transition").encode() == "{\"kind\":\"luma_wipe\",\"duration_ms\":300,\"pattern\":\"clock\",\"softness\":1,\"invert\":true,\"image\":\"/tmp/ramp.png\"}"
+    assert isocast.proto.get(set_change(mut d, "image", js("")), "image").is_null()
+    let _ = set_change(mut d, "duration_ms", jn(99999i64))
+    // Each of them is taken out by name, so an engine that keeps what a patch leaves out drops them too.
+    assert change_patch(d, jo([("kind", js("fade"))])).encode() == "{\"transition\":{\"kind\":\"fade\",\"pattern\":null,\"softness\":null,\"invert\":null,\"duration_ms\":null}}"
+    assert set_change(mut d, "kind", js("swipe")).encode() == "{\"kind\":\"swipe\",\"duration_ms\":10000}" && sound_show(d, was)
+    for (field, value) in [("direction", js("up")), ("swipe_in", jn(false))] { let _ = set_change(mut d, field, value) }
+    // A cut and back is where it was.
+    let _ = update(mut d, .Fades(false))
+    assert look_up(d.raw, "transition").encode() == "{\"kind\":\"cut\",\"duration_ms\":0}" && !d.fades
+    let _ = update(mut d, .Fades(true))
+    assert look_up(d.raw, "transition") == jo([("kind", js("swipe")), ("duration_ms", jn(10000u64)), ("direction", js("up")), ("swipe_in", jn(false))]) && d.fades
+    assert choices(d, "change:direction")[2].on && choices(d, "change:kind")[2].on && choices(d, "change:kind").len() == 8
+}
+
+test "an easing is a name, a curve or steps, and never two of them" {
+    let m = demo()
+    let _ = set_change(mut m, "kind", js("slide"))
+    assert isocast.proto.get(set_change(mut m, "easing", js("steps")), "easing").encode() == "{\"steps\":4}"
+    assert isocast.proto.get(set_change(mut m, "easing/position", js("none")), "easing").encode() == "{\"steps\":4,\"position\":\"none\"}"
+    assert isocast.proto.number(isocast.proto.get(set_change(mut m, "easing/steps", jn(1i64)), "easing"), "steps", 0) == 2
+    assert isocast.proto.get(set_change(mut m, "easing", js("cubic_bezier")), "easing").encode() == "{\"cubic_bezier\":[0.42,0,0.58,1]}"
+    let _ = set_change(mut m, "easing/curve/0", jn(7i64))
+    assert isocast.proto.get(set_change(mut m, "easing/curve/3", jn(1.4f64)), "easing").encode() == "{\"cubic_bezier\":[1,0,0.58,1.4]}"
+    assert isocast.proto.get(set_change(mut m, "easing", js("ease_out")), "easing") == js("ease_out") && (choices(m, "change:easing").find { c => c.on }) is .Some(c) && c.label == "Ease out"
+}
+
+test "a stinger waits for its video, and a matte and a cut point take each other's place" {
+    let m = live_model()
+    let asks = update(mut m, .Form(.Put { to: "change:kind", value: js("stinger") }))
+    assert !call_of(asks, "apply") && (asks.any { c => c is .Choose { to, .. } && to == "want:" }) && choices(m, "change:kind")[6].on
+    let sent = params_of(update(mut m, .Form(.Put { to: "want:", value: js("/tmp/whoosh.mov") })), "apply")
+    assert isocast.proto.get(sent, "patch").encode() == "{\"transition\":{\"kind\":\"stinger\",\"duration_ms\":300,\"file\":\"/tmp/whoosh.mov\"}}" && m.ed.want.is_empty()
+    let d = demo()
+    let _ = update(mut d, .Form(.Put { to: "change:kind", value: js("stinger") }))
+    let _ = update(mut d, .Form(.Put { to: "want:", value: js("/tmp/whoosh.mov") }))
+    assert isocast.proto.number(set_change(mut d, "cut_point_ms", jn(450i64)), "cut_point_ms", 0) == 450
+    let both = set_change(mut d, "matte", jn(true))
+    assert isocast.proto.get(both, "cut_point_ms").is_null() && isocast.proto.get(both, "matte").encode() == "{\"layout\":\"side_by_side\",\"invert\":false}"
+    assert isocast.proto.text(isocast.proto.get(set_change(mut d, "matte/layout", js("stacked")), "matte"), "layout", "") == "stacked"
+    assert isocast.proto.get(set_change(mut d, "matte", jn(false)), "matte").is_null()
+    // Another kind and back again keeps the video.
+    let _ = update(mut d, .Fades(false))
+    assert isocast.proto.text(set_change(mut d, "kind", js("stinger")), "file", "") == "/tmp/whoosh.mov" && d.ed.want.is_empty()
+}
+
+test "a fade to a color takes any color there is" {
+    let m = demo()
+    let _ = set_change(mut m, "kind", js("fade_to_color"))
+    for (text, kept) in [("#1D4ED8", "#1d4ed8"), ("f80", "#f80"), ("#1a38", "#11aa3388"), ("", "#000000")] { assert isocast.proto.text(set_change(mut m, "color", js(text)), "color", "") == kept }
+    m.note = ""
+    assert isocast.proto.text(set_change(mut m, "color", js("nonsense")), "color", "") == "#000000" && m.note == NOT_A_COLOR
+    assert plain(isocast.proto.get(set_change(mut m, "switch_point", jn(140i64)), "switch_point")) == "100"
+}
+
+test "Take goes the way the show says to that scene, and Cut always cuts" {
+    let fade = jo([("kind", js("fade")), ("duration_ms", jn(300u64))])
+    let slide = jo([("kind", js("slide")), ("duration_ms", jn(900u64))])
+    let cut = "{\"kind\":\"cut\",\"duration_ms\":0}"
+    for show in [std.json.Value.Null, fade.clone(), jo([("kind", js("cut")), ("duration_ms", jn(0u64))])] {
+        // Its own way in, one from the scene on program, one from another scene, and none.
+        for (own, settled) in [(jo([("transition", slide.clone())]), true), (jo([("transition_from", jo([("live", slide.clone())]))]), true), (jo([("transition_from", jo([("ending", slide.clone())]))]), false), (jo([]), false)] {
+            let m = live_model()
+            m.raw = isocast.proto.setup_patch(m.raw, compose(nest("transition", show), nest("scenes@brb", own), ""))
+            know_change(mut m, m.raw.clone())
+            m.studio = true
+            m.preview = "brb"
+            assert m.program == "live"
+            let sent = params_of(update(mut m, .Take), "take")
+            // The engine knows the order of these, so it's told only when the setup says nothing at all.
+            if settled || !show.is_null() { assert sent.encode() == "{}" } else { assert isocast.proto.get(sent, "transition") == fade }
+            assert m.program == "brb" && m.preview == "live"
+            m.pending.clear()
+            m.program = "live"
+            m.preview = "brb"
+            assert isocast.proto.get(params_of(update(mut m, .Cut), "take"), "transition").encode() == cut
+        }
+    }
+}
+
+test "a long stinger doesn't leave the next transition longer than it may be, and another show's isn't gone back to" {
+    let m = demo()
+    let long = jo([("kind", js("stinger")), ("duration_ms", jn(20000u64)), ("file", js("/tmp/whoosh.mov"))])
+    m.raw = isocast.proto.setup_patch(m.raw, nest("transition", long))
+    know_change(mut m, m.raw.clone())
+    assert look_up(m.raw, "transition") == long && set_change(mut m, "kind", js("fade")).encode() == "{\"kind\":\"fade\",\"duration_ms\":10000}"
+    // Undone, the key says what it was.
+    assert isocast.proto.text(set_change(mut m, "kind", js("cut")), "kind", "") == "cut" && !m.fades
+    let _ = update(mut m, .Undo)
+    assert m.fades && look_up(m.raw, "transition/kind") == js("fade")
+    let _ = set_change(mut m, "kind", js("stinger"))
+    let _ = update(mut m, .Form(.Put { to: "want:", value: js("/tmp/whoosh.mov") }))
+    let _ = update(mut m, .Fades(false))
+    assert isocast.proto.text(m.change, "kind", "") == "stinger"
+    let other = merge(m.raw, jo([("name", js("Another show"))]))
+    apply_show(mut m, other)
+    let _ = update(mut m, .Fades(true))
+    assert isocast.proto.text(look_up(m.raw, "transition"), "kind", "") == "fade"
+    // Two shows can have one name, so switching says so too.
+    let l = live_model()
+    l.change = long
+    let _ = update(mut l, .Form(.Put { to: "library:collection", value: js("workshop") }))
+    let _ = update(mut l, .Reply("{\"id\":${l.pending[0].id},\"result\":{}}"))
+    assert l.change.is_null()
+}
+
+test "a transition this engine can't draw says so, a shader's too" {
+    provide { std.sys.Host } {
+        for (kind, says) in [("shader", true), ("swipe", true), ("slide", false), ("keyframes", false)] {
+            let m = live_model()
+            m.caps = ["remote_pair_cancel"]
+            m.raw = isocast.proto.setup_patch(m.raw, nest("transition", jo([("kind", js(kind)), ("duration_ms", jn(300u64))])))
+            let _ = update(mut m, .Ed(.Open(CHANGE)))
+            let sh = ui.FakeShell {}
+            let w = ui.Scene.open<Msg>(8192, 1280.0, 800.0)
+            settle(mut w, m, mut sh)
+            assert w.rect_of(at(["app", "side", "box", "in", "col", "rows"]).child("undrawn")).is_some() == says && findings(w) == 0
+        }
+    }
+}
+
+test "the transition's panel fits beside the desk, whatever it's set to, and its key says what it is" {
+    provide { std.sys.Host } {
+        for (w0, h0) in [(1280.0f32, 800.0f32), (1440.0f32, 900.0f32)] {
+            for (label, _, kind) in CHANGES {
+                let m = demo()
+                let _ = update(mut m, .Ed(.Open(CHANGE)))
+                if kind == "stinger" { let _ = set_change(mut m, "kind", js(kind)); let _ = update(mut m, .Form(.Put { to: "want:", value: js("/tmp/whoosh.mov") })) } else { let _ = set_change(mut m, "kind", js(kind)) }
+                if eases(kind) { let _ = set_change(mut m, "easing", js("cubic_bezier")) }
+                assert m.ed.open == CHANGE && m.side() == SIDE_W
+                let sh = ui.FakeShell {}
+                let w = ui.Scene.open<Msg>(8192, w0, h0)
+                settle(mut w, m, mut sh)
+                let list = at(["app", "side", "box", "in", "col", "rows"])
+                assert w.rect_of(list.child("kind")).is_some() && findings(w) == 0
+                assert w.rect_of(list.child("duration_ms")).is_some() == !(kind is "cut" | "stinger")
+                if kind != "cut" { let says = m.change_labels(); assert says[0].starts_with(label) && says[says.len() - 1].len() < 9 }
+            }
+        }
+    }
+}

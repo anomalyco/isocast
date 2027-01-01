@@ -79,16 +79,18 @@ priv fn snapshot_request(b: Bridge, d: Demand, setup: isocast.proto.Setup) -> Op
 
 priv fn snapshot_mask_refs(setup: isocast.proto.Setup, filters: std.json.Value, mut ids: std.BTreeSet<str>) {
     let raw_scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
+    let seen = std.BTreeSet.new<str>()
+    let visits = 0u64
     for f in isocast.proto.items(filters) {
         if !isocast.proto.flag(f, "enabled", true) { continue }
         if isocast.proto.text(f, "kind", "") != "source_mask" { continue }
         let m = isocast.proto.text(f, "mask_source", "")
         if !m.is_empty() { let _ = ids.insert(m) }
         let ms = isocast.proto.text(f, "mask_scene", "")
-        if !ms.is_empty() {
+        if !ms.is_empty() && seen.insert(ms.clone()) {
             for sc in raw_scenes {
                 if isocast.proto.text(sc, "id", "") == ms {
-                    snapshot_item_refs(setup, isocast.proto.get(sc, "items"), mut ids, 0)
+                    snapshot_item_refs(setup, isocast.proto.get(sc, "items"), mut ids, mut seen, mut visits, 0)
                     break
                 }
             }
@@ -96,20 +98,23 @@ priv fn snapshot_mask_refs(setup: isocast.proto.Setup, filters: std.json.Value, 
     }
 }
 
-priv fn snapshot_item_refs(setup: isocast.proto.Setup, items: std.json.Value, mut ids: std.BTreeSet<str>, depth: u32) {
-    if depth >= 4 { return }
+priv fn snapshot_item_refs(setup: isocast.proto.Setup, items: std.json.Value, mut ids: std.BTreeSet<str>,
+    mut seen: std.BTreeSet<str>, mut visits: u64, depth: u32) {
+    if depth >= 4 || visits >= isocast.proto.MAX_LAYOUT_NODES { return }
     let raw_scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
     for row in isocast.proto.items(items) {
+        if visits >= isocast.proto.MAX_LAYOUT_NODES { return }
+        visits += 1
         if !isocast.proto.flag(row, "visible", true) { continue }
         let src = isocast.proto.text(row, "source", "")
         if !src.is_empty() { let _ = ids.insert(src) }
         let kids = isocast.proto.get(row, "children")
-        if kids.is_array() { snapshot_item_refs(setup, kids, mut ids, depth+1) }
+        if kids.is_array() { snapshot_item_refs(setup, kids, mut ids, mut seen, mut visits, depth+1) }
         let nested = isocast.proto.text(row, "scene", "")
-        if nested.is_empty() { continue }
+        if nested.is_empty() || !seen.insert(nested.clone()) { continue }
         for sc in raw_scenes {
             if isocast.proto.text(sc, "id", "") == nested {
-                snapshot_item_refs(setup, isocast.proto.get(sc, "items"), mut ids, depth+1)
+                snapshot_item_refs(setup, isocast.proto.get(sc, "items"), mut ids, mut seen, mut visits, depth+1)
             }
         }
     }
@@ -131,7 +136,9 @@ priv fn snapshot_refs(setup: isocast.proto.Setup, r: SnapRequest, d: Demand) -> 
         let layout = snapshot_layout(scenes[i], r.canvas)
         if isocast.proto.get(layout, "items").is_array() { items = isocast.proto.get(layout, "items") }
     }
-    snapshot_item_refs(setup, items, mut ids, 0)
+    let seen = std.BTreeSet.new<str>()
+    let visits = 0u64
+    snapshot_item_refs(setup, items, mut ids, mut seen, mut visits, 0)
     let added = true
     let round = 0u32
     while added && round < 8 {
@@ -324,7 +331,7 @@ priv fn snapshot_fit(w: u32, h: u32, limit: u32, jpeg: bool) -> [u32; 2] fails {
 // whether the recording also has a filtered ISO. A standalone PNG applies
 // the source's filters, with other-source masks disabled as in Rust.
 priv fn snapshot_isolated(r: SnapRequest, setup: isocast.proto.Setup, d: Demand, index: u64, view: View,
-    i: u64, live: Vec<LivePicture>, clips: Vec<Clip>) -> compositor.Scene {
+    i: u64, live: Vec<LivePicture>, clips: Vec<Clip>, max_layers: u64) -> compositor.Scene {
     let src = setup.sources[i]
     if r.jpeg {
         let raw = compositor.Scene.new(view.width, view.height, d.epoch)
@@ -335,13 +342,13 @@ priv fn snapshot_isolated(r: SnapRequest, setup: isocast.proto.Setup, d: Demand,
     if (filters.any { f => isocast.proto.text(f, "kind", "") == "source_mask" }) {
         let inputs = setup.clone()
         inputs.sources[i].filters = isocast.proto.array([f.clone() for f in filters if isocast.proto.text(f, "kind", "") != "source_mask"])
-        return compose(inputs, d, index, view, live, clips)
+        return compose_bounded(inputs, d, index, view, live, clips, max_layers)
     }
-    compose(setup, d, index, view, live, clips)
+    compose_bounded(setup, d, index, view, live, clips, max_layers)
 }
 
 priv fn snapshot_scene(r: SnapRequest, full_mode: bool, setup: isocast.proto.Setup, d: Demand, index: u64,
-    live: Vec<LivePicture>, clips: Vec<Clip>, mut screen: StandIn) -> compositor.Scene fails { Fault } {
+    live: Vec<LivePicture>, clips: Vec<Clip>, mut screen: StandIn, max_layers: u64) -> compositor.Scene fails { Fault } {
     let state = d.clone()
     let view = View { slot: if full_mode { .None } else { .Some(0u64) }, filtered: .Some(!r.jpeg),
         width: setup.canvas.width, height: setup.canvas.height,
@@ -361,9 +368,9 @@ priv fn snapshot_scene(r: SnapRequest, full_mode: bool, setup: isocast.proto.Set
         state.scene = i
         state.vertical = i
     }
-    let scene = if d.covered { compose(setup, state, index, view, [], clips) }
-        else if source is .Some(i) { snapshot_isolated(r, setup, state, index, view, i, live, clips) }
-        else { compose(setup, state, index, view, live, clips) }
+    let scene = if d.covered { compose_bounded(setup, state, index, view, [], clips, max_layers) }
+        else if source is .Some(i) { snapshot_isolated(r, setup, state, index, view, i, live, clips, max_layers) }
+        else { compose_bounded(setup, state, index, view, live, clips, max_layers) }
     if !d.covered && !screen.screens.is_empty() && !r.canvas.is_empty() && source.is_none() {
         // Scripted displays have the same nested named layouts as the
         // compositor. The stand-in normally checks only the vertical key.
@@ -534,10 +541,10 @@ priv fn draw_snapshot(mut tap: SnapTap, mut gpu: compositor.Engine, caps: compos
         setup.scenes[d.scene].id.clone()
     } else { r.scene.clone() }
     let answer = try {
-        if r.canvas.is_empty() && r.program {
+        if r.canvas.is_empty() && r.program && !r.filter_text {
             snapshot_submit(mut gpu, caps, r, scene, label, seq, d.revision, notes)?
         } else {
-            let pic = snapshot_scene(r, full_mode, setup, d, index, live, clips, mut screen)?
+            let pic = snapshot_scene(r, full_mode, setup, d, index, live, clips, mut screen, caps.max_layers.to_u64())?
             snapshot_submit(mut gpu, caps, r, pic, label, seq, d.revision, notes)?
         }
     }
