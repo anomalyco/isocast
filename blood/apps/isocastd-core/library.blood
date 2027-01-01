@@ -72,7 +72,7 @@ priv fn saved_profile(s: Server, repair: bool) -> std.json.Value needs { std.sys
 priv fn profile_outputs(s: Server, saved: std.json.Value) -> Vec<isocast.proto.Canvas> fails { isocast.proto.RpcError } {
     let listed = isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "canvases")).any { row => isocast.proto.text(row, "id", "") == "vertical" }
     let doc = if listed { assigned(saved, "vertical", .Null) } else { saved.clone() }
-    let parsed = isocast.proto.from_setup(doc) ?? fail isocast.proto.invalid("profile invalid: ${current(s.book.lib, .Profile)}.json")
+    let parsed = isocast.proto.from_setup(isocast.proto.saved_setup(doc)) ?? fail isocast.proto.invalid("profile invalid: ${current(s.book.lib, .Profile)}.json")
     if listed || isocast.proto.get(doc, "vertical").is_object() { return parsed.canvases }
     [row.clone() for row in parsed.canvases if row.id != "vertical"]
 }
@@ -116,7 +116,7 @@ priv fn save_collection(s: Server) needs { std.sys.Fs, mediaio.Storage } fails {
 // Keep a legacy collection editable: Cover fails closed at render time,
 // and existing templates are checked again before recording.
 priv fn saved_collection(doc: std.json.Value, context: str) -> isocast.proto.Setup fails { Fault } {
-    let setup = isocast.proto.from_setup(doc) ?? fail fault("$context: invalid setup")
+    let setup = isocast.proto.from_setup(isocast.proto.saved_setup(doc)) ?? fail fault("$context: invalid setup")
     for p in isocast.proto.validate_edit(setup, setup) {
         if p.path != "cover.scene" { fail fault("$context: ${p.message}") }
     }
@@ -159,7 +159,7 @@ priv fn open_book(mut s: Server) needs { std.sys.Fs, mediaio.Storage, Host } fai
     }
     if changed {
         s.ctl.revision += 1
-        let _ = record_edit(mut s, mut out, .Null)
+        let _ = record_edit(mut s, mut out, .LocalPerson { by: "local" }, .Null)
         atomic(s.cfg.setup, isocast.proto.setup_json(s.ctl.setup))?
     }
 }
@@ -228,10 +228,19 @@ priv fn library(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
                 if isocast.proto.flag(p, "switch", false) { check_listener_collection(s, id)? }
                 let doc = if source == old { s.ctl.setup.raw.clone() }
                     else { collection_doc(s, caller, "$dir/collections/$source.toml") ?? fail isocast.proto.invalid("copy_of: unreadable collection") }
-                let (_, copy) = collection_target(s, caller, doc)?
+                let (authority, copy) = collection_target(s, caller, doc)?
                 let next = assigned(copy, "name", isocast.proto.get(p, "name"))
                 check_sources(mut s, caller, next, false)?
+                let activate = isocast.proto.flag(p, "switch", false)
+                let checked = target_caller(s, authority, next)?
+                if activate {
+                    isocast.proto.authorize_change(checked, s.ctl.setup, isocast.proto.from_setup(next)?)?
+                    let _ = isocast.control.apply_saved(mut s.ctl, mut out, checked, isocast.proto.saved_setup(next), true)?
+                } else if !(caller is .LocalPerson { .. }) {
+                    isocast.proto.authorize_change(inactive_caller(checked), s.ctl.setup, isocast.proto.from_setup(next)?)?
+                }
                 atomic("$dir/collections/$id.toml", collection_text(next)) ?? fail isocast.proto.invalid("collection: write failed")
+                if copy_binding_grants(mut s.binding_grants, source, id) { save_binding_grants(mut s) }
                 if caller is .LocalPerson { .. } {
                     let files = s.page_files.clone()
                     for row in isocast.proto.items(isocast.proto.get(next, "sources")) {
@@ -252,7 +261,17 @@ priv fn library(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
                     check_saved_streams(s, caller, copy)?
                     copy
                 }
-                check_sources(mut s, caller, switch_profile(s.ctl.setup.raw, doc), isocast.proto.flag(p, "switch", false))?
+                doc = normalize_import_recording_folder(s, caller, doc)?
+                let preview_doc = switch_profile(s.ctl.setup.raw, doc)
+                check_sources(mut s, caller, preview_doc, isocast.proto.flag(p, "switch", false))?
+                let activate = isocast.proto.flag(p, "switch", false)
+                let checked = target_caller(s, caller, preview_doc)?
+                if activate {
+                    isocast.proto.authorize_change(checked, s.ctl.setup, isocast.proto.from_setup(preview_doc)?)?
+                    let _ = isocast.control.apply_saved(mut s.ctl, mut out, checked, isocast.proto.saved_setup(preview_doc), true)?
+                } else if !(caller is .LocalPerson { .. }) {
+                    isocast.proto.authorize_change(inactive_caller(checked), s.ctl.setup, isocast.proto.from_setup(preview_doc)?)?
+                }
                 atomic("$dir/profiles/$id.json", doc.encode()) ?? fail isocast.proto.invalid("profile: cannot write $id.json")
             }
         },
@@ -268,10 +287,14 @@ priv fn library(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
         let doc = if kind == .Collection {
             let loaded = collection_doc(s, caller, "$dir/collections/$active.toml") ?? fail isocast.proto.invalid("collection unavailable")
             let (checked, target) = collection_target(s, caller, loaded)?
-            authority = checked
+            if method == "library_switch" {
+                let limits = isocast.proto.install_limits(checked)
+                limits.stored_collection = true
+                authority = with_limits(checked, move limits)
+            } else { authority = checked }
             target
         } else {
-            let profile = std.json.Value.parse(std.sys.Fs.read_text("$dir/profiles/$active.json") ?? "") ?? fail isocast.proto.invalid("profile unavailable: $active.json")
+            let profile = isocast.proto.saved_setup(std.json.Value.parse(std.sys.Fs.read_text("$dir/profiles/$active.json") ?? "") ?? fail isocast.proto.invalid("profile unavailable: $active.json"))
             check_saved_streams(s, caller, profile)?
             switch_profile(s.ctl.setup.raw, profile)
         }
@@ -284,6 +307,7 @@ priv fn library(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
     if method == "library_delete" && kind == .Collection {
         let files = [f.clone() for f in s.page_files if f.collection != id]
         if files.len() != s.page_files.len() { save_browser_files(mut s, files)? }
+        if delete_binding_grants(mut s.binding_grants, id) { save_binding_grants(mut s) }
     }
     atomic("$dir/library.json", lib.to_json()) ?? fail isocast.proto.invalid("library: write failed")
     s.book.lib = lib
@@ -586,13 +610,13 @@ priv fn authorize_output_dir(s: Server, raw: str, allowed_roots: Vec<str>, field
     if existing.is_empty() { fail isocast.proto.denied("$field: outside allowed folders") }
     let anc = std.sys.Fs.resolve(existing) ?? fail isocast.proto.denied("$field: outside allowed folders")
     let _ = isocast.library.validate_local_path(anc, s.cfg.os == "windows") catch {
-        _ => fail isocast.proto.denied("$field: resolves outside local paths")
-    }
-    if !((std.sys.Fs.stat(anc) ?? fail isocast.proto.invalid("$field: invalid parent")).kind is .Dir) {
-        fail isocast.proto.invalid("$field: expected a directory")
+        _ => fail isocast.proto.denied("$field: outside allowed folders")
     }
     if !isocast.library.is_within(anc, allowed_roots) {
         fail isocast.proto.denied("$field: outside allowed folders")
+    }
+    if !((std.sys.Fs.stat(anc) ?? fail isocast.proto.invalid("$field: invalid parent")).kind is .Dir) {
+        fail isocast.proto.invalid("$field: expected a directory")
     }
     if !create {
         if existing != checked {
@@ -612,6 +636,58 @@ priv fn authorize_output_dir(s: Server, raw: str, allowed_roots: Vec<str>, field
         fail isocast.proto.denied("$field: outside allowed folders")
     }
     resolved
+}
+
+// Authorize an input path against allowed_roots before inspecting existence,
+// type or directory contents, returning one uniform refusal outside roots.
+priv fn authorize_input_path(s: Server, raw: str, allowed_roots: Vec<str>, field: str, denied_msg: str)
+    -> str needs { std.sys.Fs } fails { isocast.proto.RpcError } {
+    let checked_raw = validate_raw_local_path(s, raw, field)?
+    let win = s.cfg.os == "windows"
+    let checked = isocast.library.validate_local_path(checked_raw, win) catch {
+        _ => fail isocast.proto.invalid("$field: expected an absolute local path without traversal")
+    }
+    let flavor = std.path.host_flavor()
+    let probe = checked.clone()
+    let resolved_target = ""
+    let direct = false
+    let steps = 0u64
+    while steps < 256 {
+        steps += 1
+        if (try std.sys.Fs.resolve(probe)) is .Ok(anc) {
+            if probe == checked {
+                resolved_target = anc
+                direct = true
+            } else {
+                let tail = checked[probe.len()..checked.len()].clone()
+                let sep = anc.ends_with("/") || anc.ends_with("\\")
+                resolved_target = if sep && tail.starts_with("/") {
+                    "$anc${tail[1..tail.len()]}"
+                } else if !sep && !tail.is_empty() && !tail.starts_with("/") {
+                    "$anc/$tail"
+                } else {
+                    "$anc$tail"
+                }
+            }
+            break
+        }
+        let .Ok(parent) = try std.path.parent_in(flavor, probe) else { break }
+        if parent == probe || parent.is_empty() { break }
+        probe = parent
+    }
+    if resolved_target.is_empty() { fail isocast.proto.denied(denied_msg) }
+    if (try isocast.library.validate_local_path(resolved_target, win)).is_err() {
+        fail isocast.proto.denied(denied_msg)
+    }
+    if !isocast.library.is_within(resolved_target, allowed_roots) {
+        fail isocast.proto.denied(denied_msg)
+    }
+    if !direct {
+        if (try std.sys.Fs.lstat(checked)) is .Ok(info) && !(info.kind is .File | .Dir) {
+            fail isocast.proto.denied(denied_msg)
+        }
+    }
+    resolved_target
 }
 
 priv fn files(mut s: Server, caller: isocast.proto.Caller, method: str, p: std.json.Value) -> std.json.Value
@@ -636,13 +712,13 @@ priv fn files(mut s: Server, caller: isocast.proto.Caller, method: str, p: std.j
         let ext = live_plugin(s, caller) ?? fail isocast.proto.denied("$method: plugin not enabled")
         if ext.recordings.is_empty() {
             hide_recordings = true
-            rec_roots = all_recording_roots(s)
+            rec_roots = hidden_recording_roots(s)
         }
     }
     let roots = [path.clone() for path in s.book.roots.get() if !hide_recordings || !path_in_recording_roots(s, path, rec_roots)]
     if method != "files_list" { return isocast.proto.object([("folders", isocast.proto.value(roots)), ("roots", isocast.proto.value(roots))]) }
-    let path = resolve_local_path(s, isocast.proto.text(p, "path", ""), "path")?
-    if !s.book.roots.allows(path) { fail isocast.proto.denied("path: outside shared folders") }
+    let shared = [r.clone() for r in s.book.roots.get()]
+    let path = authorize_input_path(s, isocast.proto.text(p, "path", ""), shared, "path", "path: outside shared folders")?
     if hide_recordings && path_in_recording_roots(s, path, rec_roots) {
         fail isocast.proto.denied("path: plugin needs recordings grant to list recording folders")
     }
@@ -729,14 +805,14 @@ test "collection copies preserve personal overlays, history and profiles recheck
 
         let _ = s.book.lib.create(isocast.library.Create { kind: .Profile, name: "Other" })?
         atomic("/book/history/versions.jsonl", "")?
-        let _ = record_edit(mut s, mut out, .Null)
+        let _ = record_edit(mut s, mut out, person, .Null)
         let profile = isocast.proto.parse_json(r#"{"profile":"other"}"#)?
         std.sys.write_text("/book/profiles/other.json", r#"{"sources":[{"id":"web","kind":"browser","url":"file:///other.html"}]}"#)?
         assert (try library(mut s, mut out, admin, "library_switch", profile)).is_err()
         assert current(s.book.lib, .Profile) == "default" && s.ctl.revision == 0
         std.sys.write_text("/book/profiles/other.json", r#"{"recording":{"keep_free_gb":7}}"#)?
         let _ = library(mut s, mut out, admin, "library_switch", profile)?
-        let second = record_edit(mut s, mut out, .Null)
+        let second = record_edit(mut s, mut out, person, .Null)
         let mcp = isocast.proto.Caller.LocalMcp { client: "mcp" }
         let _ = history(mut s, mut out, mcp, "history_undo", .Null)?
         assert isocast.proto.get(isocast.proto.get(s.ctl.setup.raw, "recording"), "keep_free_gb").is_null()

@@ -107,6 +107,66 @@ priv fn discover_obs(s: Server, p: std.json.Value) -> std.json.Value needs { std
     isocast.proto.object([("folder", isocast.proto.string(folder)), ("found", isocast.proto.value(found)), ("collections", isocast.proto.array(cols)), ("profiles", isocast.proto.array(profiles)), ("errors", isocast.proto.array(errors))])
 }
 
+priv fn scene_references_any(rows: [std.json.Value], targets: [str], depth: u64) -> bool {
+    if depth >= isocast.proto.MAX_LAYOUT_DEPTH { return false }
+    for row in rows {
+        let sc = isocast.proto.text(row, "scene", "")
+        if !sc.is_empty() && (targets.any { t => t == sc }) { return true }
+        let ch = isocast.proto.get(row, "children")
+        if ch.is_array() && scene_references_any(isocast.proto.items(ch), targets, depth + 1) { return true }
+    }
+    false
+}
+
+priv fn skip_overlimit_obs_scenes(collection: std.json.Value, mut notes: Vec<str>, mut skipped: Vec<std.json.Value>) -> std.json.Value {
+    let parsed = isocast.proto.from_setup(collection) ?? return collection.clone()
+    let raw_scenes = isocast.proto.items(isocast.proto.get(collection, "scenes"))
+    if raw_scenes.len() > isocast.proto.MAX_SCENES_CHECKED { return collection.clone() }
+    let bad = isocast.proto.overlimit_scenes(parsed, isocast.proto.MAX_SCENE_LAYERS)
+    if bad.is_empty() { return collection.clone() }
+    let dropped_map = std.BTreeMap.new<str, str>()
+    for pair in bad { let _ = dropped_map.insert(pair.0.clone(), pair.1.clone()) }
+    let kept: Vec<std.json.Value> = []
+    let dropped_ids: Vec<str> = []
+    let dropped_reasons: Vec<str> = []
+    for row in raw_scenes {
+        let sid = isocast.proto.text(row, "id", "")
+        match dropped_map.get_cloned(sid) {
+            .Some(why) => {
+                dropped_ids.push(sid)
+                dropped_reasons.push(why)
+            },
+            .None => kept.push(row.clone()),
+        }
+    }
+    if dropped_ids.is_empty() || kept.is_empty() { return collection.clone() }
+    for row in kept {
+        if scene_references_any(isocast.proto.items(isocast.proto.get(row, "items")), dropped_ids, 0) {
+            return collection.clone()
+        }
+    }
+    for i in 0..dropped_ids.len() {
+        let sid = dropped_ids[i]
+        let why = dropped_reasons[i]
+        notes.push("Scene \"$sid\" skipped: $why")
+        skipped.push(isocast.proto.object([
+            ("kind", isocast.proto.string("scene")),
+            ("obs", isocast.proto.string(sid)),
+            ("reason", isocast.proto.string(why)),
+        ]))
+    }
+    let out = assigned(collection, "scenes", isocast.proto.array(kept.clone()))
+    let active = isocast.proto.text(out, "active_scene", "")
+    if dropped_ids.contains(active) {
+        out = assigned(out, "active_scene", isocast.proto.string(isocast.proto.text(kept[0], "id", "")))
+    }
+    let preview = isocast.proto.text(out, "preview_scene", "")
+    if dropped_ids.contains(preview) {
+        out = assigned(out, "preview_scene", .Null)
+    }
+    out
+}
+
 priv fn library_part(doc: std.json.Value, profile: bool) -> std.json.Value {
     let part = std.json.object()
     let fps = isocast.proto.get(isocast.proto.get(doc, "canvas"), "fps")
@@ -145,6 +205,51 @@ priv fn saved_library(text: str) -> isocast.library.Library fails { Fault } {
     isocast.library.Library.from_json(index.encode()) ?? fail fault("library: invalid index")
 }
 
+priv fn same_recording_folder(s: Server, candidate: str, live: str) -> bool needs { std.sys.Fs } {
+    if candidate == live { return true }
+    let win = s.cfg.os == "windows"
+    let exp_a = expand_home_path(s, candidate)
+    let exp_b = expand_home_path(s, live)
+    if (try isocast.library.validate_local_path(exp_a, win)).is_err() ||
+        (try isocast.library.validate_local_path(exp_b, win)).is_err() {
+        return false
+    }
+    let canon_a = canonical_root_path(exp_a)
+    let canon_b = canonical_root_path(exp_b)
+    let .Ok(norm_a) = try isocast.library.validate_local_path(canon_a, win) else { return false }
+    let .Ok(norm_b) = try isocast.library.validate_local_path(canon_b, win) else { return false }
+    if s.cfg.os == "macos" || win { std.text.eq_ignore_ascii_case(norm_a, norm_b) } else { norm_a == norm_b }
+}
+
+priv fn normalize_import_recording_folder(s: Server, caller: isocast.proto.Caller, doc: std.json.Value)
+    -> std.json.Value needs { std.sys.Fs } fails { isocast.proto.RpcError } {
+    if caller is .LocalPerson { .. } || !doc.is_object() { return doc.clone() }
+    let live = s.ctl.setup.recording.folder
+    let out = doc.clone()
+    for section in ["recording", "record", "output"] {
+        let rec = isocast.proto.get(out, section)
+        if !rec.is_object() { continue }
+        let fv = isocast.proto.get(rec, "folder")
+        if fv.is_null() { continue }
+        let folder = fv.as_str() ?? fail isocast.proto.denied("recording.folder: use the configured recording folder")
+        if !same_recording_folder(s, folder, live) {
+            fail isocast.proto.denied("recording.folder: use the configured recording folder")
+        }
+        if folder != live {
+            out = assigned(out, section, assigned(rec, "folder", isocast.proto.string(live)))
+        }
+    }
+    out
+}
+
+priv fn inactive_caller(caller: isocast.proto.Caller) -> isocast.proto.Caller {
+    let limits = isocast.proto.install_limits(caller)
+    limits.hidden = []
+    limits.hidden_apps = []
+    limits.no_exclusions = false
+    with_limits(caller, move limits)
+}
+
 priv fn import_documents(mut s: Server, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, p: std.json.Value, obs: bool)
     -> std.json.Value needs { secrets.Secrets, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
     let whole = isocast.proto.get(p, "setup")
@@ -172,6 +277,7 @@ priv fn import_documents(mut s: Server, mut out: isocast.control.Outcome, caller
             collection = library_part(doc, false)
             let size = edit_fields(isocast.proto.get(collection, "canvas"), p, ["width", "height"], [])?
             collection = assigned(collection, "canvas", size)
+            collection = skip_overlimit_obs_scenes(collection, mut notes, mut skipped)
         }
         if !prof.is_empty() {
             let recording = isocast.proto.get(doc, "recording")
@@ -201,7 +307,11 @@ priv fn import_documents(mut s: Server, mut out: isocast.control.Outcome, caller
     let dir = s.book.dir
     let entries = std.json.object()
     let merged = s.ctl.setup.raw.clone()
-    let authority = caller.clone()
+    let authority = with_plugin_data_read(s, caller)
+    if !whole.is_null() {
+        whole = normalize_import_recording_folder(s, authority, whole)?
+        isocast.proto.authorize_data_bindings(authority, .Null, whole)?
+    }
     let collection_id = ""
     let writes: Vec<(str, str)> = []
     for kind in [isocast.library.Kind.Collection, isocast.library.Kind.Profile] {
@@ -209,12 +319,14 @@ priv fn import_documents(mut s: Server, mut out: isocast.control.Outcome, caller
         let doc = if scene { collection.clone() } else { profile.clone() }
         if doc.is_null() { continue }
         if !doc.is_object() { fail isocast.proto.invalid("collection and profile: expected documents") }
+        doc = normalize_import_recording_folder(s, authority, doc)?
+        isocast.proto.authorize_data_bindings(authority, .Null, doc)?
         let incoming = isocast.proto.from_setup(doc)?
         if scene && whole.is_null() && !(caller is .LocalPerson { .. }) &&
             (!isocast.proto.get(doc, "stream").is_null() || (incoming.canvases.any { row => !row.stream.is_null() })) {
             fail isocast.proto.denied("collection: stream settings belong to the profile")
         }
-        isocast.proto.authorize_streams(caller, s.ctl.setup, incoming, true)?
+        isocast.proto.authorize_streams(authority, s.ctl.setup, incoming, true)?
         if !name.is_empty() { doc = assigned(doc, "name", isocast.proto.string(name)) }
         let id = lib.import_json(kind, doc.encode(), activate) catch { e => fail library_error(e) }
         if activate && scene { check_listener_collection(s, id)? }
@@ -230,9 +342,17 @@ priv fn import_documents(mut s: Server, mut out: isocast.control.Outcome, caller
             merged = isocast.proto.merge_patch(assigned(merged, "active_scene", .Null), value)
             merged = assigned(merged, "preview_scene", isocast.proto.get(value, "preview_scene"))
             if profile.is_null() {
-                let (checked, target) = collection_target(s, caller, merged)?
+                let (checked, target) = collection_target(s, authority, merged)?
                 authority = checked
                 merged = target
+            } else if !(caller is .LocalPerson { .. }) {
+                if !isocast.proto.get(doc, "developer").is_null() &&
+                    isocast.proto.get(doc, "developer") != isocast.proto.get(s.ctl.setup.raw, "developer") {
+                    fail isocast.proto.denied("developer: change developer settings on the engine computer")
+                }
+                let (col_auth, col_target) = collection_target(s, authority, merged)?
+                let col_check = if activate { col_auth } else { inactive_caller(col_auth) }
+                isocast.proto.authorize_change(col_check, s.ctl.setup, isocast.proto.from_setup(col_target)?)?
             }
         } else {
             if !isocast.proto.get(value, "stream").is_null() || !whole.is_null() { merged = assigned(merged, "stream", .Null) }
@@ -249,7 +369,16 @@ priv fn import_documents(mut s: Server, mut out: isocast.control.Outcome, caller
     let next = isocast.proto.from_setup(merged)?
     let problems = isocast.proto.validate_edit(s.ctl.setup, next)
     if !problems.is_empty() { fail isocast.proto.invalid("import: ${problems[0].path}: ${problems[0].message}") }
-    isocast.proto.authorize_streams(authority, s.ctl.setup, next, false)?
+    if obs && !(caller is .LocalPerson { .. }) {
+        let limits = isocast.proto.install_limits(authority)
+        collect_limits(s, authority, s.ctl.setup.raw, merged, true, mut limits)?
+        authority = with_limits(authority, move limits)
+    }
+    if activate {
+        isocast.proto.authorize_change(authority, s.ctl.setup, next)?
+    } else if !(caller is .LocalPerson { .. }) {
+        isocast.proto.authorize_change(inactive_caller(authority), s.ctl.setup, next)?
+    }
     check_sources(mut s, caller, merged, false)?
     if activate { let _ = isocast.control.apply_document(mut s.ctl, mut out, authority, merged, true)? }
     for pair in writes { atomic(pair.0, pair.1) ?? fail wrong_state("library: document write failed") }
@@ -257,7 +386,9 @@ priv fn import_documents(mut s: Server, mut out: isocast.control.Outcome, caller
         let secret = secrets.Secret.new(key)
         defer secret.wipe()
         let account = isocast.control.key_account(next.stream.service, next.stream.server)
+        if saved_secret(s, account) is .Some(prev) { defer prev.wipe(); pin_credential(mut s.pins, account, prev.expose()) }
         if !persist_secret(s, account, secret, false) { fail wrong_state("profile: secret store unavailable") }
+        pin_credential(mut s.pins, account, secret.expose())
         s.account = ""
         s.keys_sig = ""
     }
@@ -265,6 +396,9 @@ priv fn import_documents(mut s: Server, mut out: isocast.control.Outcome, caller
         let files = s.page_files.clone()
         if remember_browser_files(mut files, collection_id, merged, caller is .LocalPerson { .. }, true, [], []) {
             save_browser_files(mut s, files)?
+        }
+        if remember_binding_grants(mut s.binding_grants, collection_id, .Null, merged, caller) {
+            save_binding_grants(mut s)
         }
     }
     atomic("$dir/library.json", lib.to_json()) ?? fail wrong_state("library: index write failed")
@@ -277,4 +411,108 @@ priv fn import_documents(mut s: Server, mut out: isocast.control.Outcome, caller
     entries.push("unsupported", isocast.proto.array(skipped))
     entries.push("revision", if activate { isocast.proto.value(s.ctl.revision) } else { .Null })
     entries.finish()
+}
+
+test "inactive profile, whole setup and collection imports enforce recording folder and plugin data_read" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, mediaio.Sim, Host.Disabled, secrets.Secrets.Disabled } {
+        let cfg = Settings { os: "linux", home: "/home/u", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "/plugins", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        let book = Book { dir: "/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+        let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"Desk","canvas":{"width":320,"height":180,"fps":20},"recording":{"folder":"/home/u/Videos/Isocast","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"tone","kind":"tone"}],"scenes":[{"id":"live","items":[]}]}"#)?
+        let s = Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+        let out = isocast.control.Outcome { reply: .Immediate("") }
+        for d in ["/book/collections", "/book/profiles", "/home/u/Videos/Isocast", "/private"] { std.sys.Fs.make_dir_all(d)? }
+        s.book.roots.set(["/home/u/Videos/Isocast"])?
+        let person = isocast.proto.Caller.LocalPerson { by: "local" }
+        let m = isocast.library.PluginManifest.parse(r#"{"id":"imp","name":"Imp","version":"1.0.0","api":1,"permissions":{"methods":["library_import"],"data_read":["score"]}}"#)?
+        s.extensions.push(Extension { manifest: m, recordings: "read", filters: [], enabled: true })
+        let plugin = isocast.proto.Caller.Plugin { id: "imp", scopes: ["library_import"] }
+
+        for caller in [isocast.proto.Caller.LocalMcp { client: "c" },
+                       isocast.proto.Caller.RemotePeer { id: "1", name: "p", can_apply: true },
+                       isocast.proto.Caller.ObsWebsocket { id: "2" },
+                       plugin.clone()] {
+            let bad_prof = isocast.proto.parse_json(r#"{"profile":{"version":1,"name":"Alt","canvas":{"fps":20},"recording":{"folder":"/private","program":{"encoder":{"codec":"h264"}}}},"switch":false}"#)?
+            assert (try import_documents(mut s, mut out, caller, bad_prof, false)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+            assert (try s.book.lib.get(.Profile, "alt")).is_err()
+
+            let bad_alias = isocast.proto.parse_json(r#"{"profile":{"version":1,"name":"Alias","canvas":{"fps":20},"record":{"folder":"/private"}},"switch":false}"#)?
+            assert (try import_documents(mut s, mut out, caller, bad_alias, false)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+
+            let bad_whole = isocast.proto.parse_json(r#"{"setup":{"version":1,"name":"Whole","canvas":{"width":320,"height":180,"fps":20},"recording":{"folder":"/private","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"tone","kind":"tone"}],"scenes":[{"id":"live","items":[]}]},"switch":false}"#)?
+            assert (try import_documents(mut s, mut out, caller, bad_whole, false)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+            assert (try s.book.lib.get(.Profile, "whole")).is_err()
+        }
+
+        let tilde_prof = isocast.proto.parse_json(r#"{"profile":{"version":1,"name":"Tilde","canvas":{"fps":20},"recording":{"folder":"~/Videos/Isocast/","program":{"encoder":{"codec":"h264"}}}},"switch":false}"#)?
+        let _ = import_documents(mut s, mut out, .LocalMcp { client: "c" }, tilde_prof, false)?
+        assert (try s.book.lib.get(.Profile, "tilde")).is_ok()
+
+        let local_prof = isocast.proto.parse_json(r#"{"profile":{"version":1,"name":"LocalAlt","canvas":{"fps":20},"recording":{"folder":"/private","program":{"encoder":{"codec":"h264"}}}},"switch":false}"#)?
+        let _ = import_documents(mut s, mut out, person, local_prof, false)?
+        assert !all_recording_roots(s).contains("/private")
+
+        let bad_col = isocast.proto.parse_json(r#"{"collection":{"version":1,"name":"BadCol","canvas":{"width":320,"height":180},"sources":[{"id":"tone","kind":"tone"}],"scenes":[{"id":"live","items":[{"id":"t","content":{"kind":"text","data":"other.title"}}]}]},"switch":false}"#)?
+        assert (try import_documents(mut s, mut out, plugin, bad_col, false)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+        let ok_col = isocast.proto.parse_json(r#"{"collection":{"version":1,"name":"OkCol","canvas":{"width":320,"height":180},"sources":[{"id":"tone","kind":"tone"}],"scenes":[{"id":"live","items":[{"id":"t","content":{"kind":"text","data":"score.home"}}]}]},"switch":false}"#)?
+        let _ = import_documents(mut s, mut out, plugin, ok_col, false)?
+        assert (s.binding_grants.any { g => g.collection == "okcol" && g.key == "score.home" && g.plugin == "imp" })
+    }
+}
+
+test "inactive imports and copies succeed while preview hides an app, while switching stays refused" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, mediaio.Sim, Host.Disabled, secrets.Secrets.Disabled } {
+        let cfg = Settings { os: "macos", home: "/home/u", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "/plugins", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        let book = Book { dir: "/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+        let live_setup = isocast.proto.parse_setup(r#"{"version":1,"name":"Live","canvas":{"width":320,"height":180,"fps":20},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"desk","kind":"display","hidden_apps":[{"id":"com.example.secret"}]}],"scenes":[{"id":"main","items":[{"source":"desk"}]}]}"#)?
+        let s = Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(live_setup) }
+        let out = isocast.control.Outcome { reply: .Immediate("") }
+        for d in ["/book/collections", "/book/profiles", "/takes"] { std.sys.Fs.make_dir_all(d)? }
+        s.demand.watching = 1
+        remember_hidden(mut s)
+        assert live_output(s) && s.hidden.len() == 1
+
+        let person = isocast.proto.Caller.LocalPerson { by: "local" }
+        let mcp = isocast.proto.Caller.LocalMcp { client: "c" }
+        let notes: Vec<str> = []
+
+        // Inactive local import of a collection without the hidden app succeeds while preview is open.
+        let col_params = isocast.proto.parse_json(r#"{"collection":{"version":1,"name":"Alt","canvas":{"width":320,"height":180},"sources":[{"id":"desk","kind":"display"}],"scenes":[{"id":"main","items":[{"source":"desk"}]}]},"switch":false}"#)?
+        let imp_req = isocast.proto.Request { method: "library_import", params: col_params.clone() }
+        let local_imp = prepare_install(s, person, mut imp_req, mut notes)?
+        let _ = import_documents(mut s, mut out, local_imp, imp_req.params, false)?
+        let saved_alt = mediaio.SimControl.crash_snapshot("/book/collections/alt.toml", [])?
+        std.sys.Fs.write("/book/collections/alt.toml", saved_alt)?
+
+        // Inactive restricted import also succeeds while preview is open (hidden/no_exclusions cleared).
+        let mcp_params = isocast.proto.parse_json(r#"{"collection":{"version":1,"name":"McpAlt","canvas":{"width":320,"height":180},"sources":[{"id":"desk","kind":"display"}],"scenes":[{"id":"main","items":[{"source":"desk"}]}]},"switch":false}"#)?
+        let mcp_req = isocast.proto.Request { method: "library_import", params: mcp_params }
+        let mcp_imp = prepare_install(s, mcp, mut mcp_req, mut notes)?
+        let _ = import_documents(mut s, mut out, mcp_imp, mcp_req.params, false)?
+
+        // Inactive local copy of the stored collection also succeeds while preview is open.
+        let copy_req = isocast.proto.Request { method: "library_create", params: isocast.proto.parse_json(r#"{"kind":"collection","name":"AltCopy","copy_of":"alt","switch":false}"#)? }
+        let local_copy = prepare_install(s, person, mut copy_req, mut notes)?
+        let _ = library(mut s, mut out, local_copy, "library_create", copy_req.params)?
+
+        // Switching to the imported collection while preview is open is still refused for both callers.
+        for actor in [person.clone(), mcp.clone()] {
+            let sw_req = isocast.proto.Request { method: "library_switch", params: isocast.proto.parse_json(r#"{"collection":"alt"}"#)? }
+            let sw_caller = prepare_install(s, actor, mut sw_req, mut notes)?
+            assert (try library(mut s, mut out, sw_caller, "library_switch", sw_req.params)) is .Err(e) &&
+                e.code == isocast.proto.NOT_PERMITTED && e.message.contains("stays hidden")
+        }
+
+        // On Linux with preview open, an inactive local import containing hidden_apps also succeeds.
+        s.cfg.os = "linux"
+        let lin_params = isocast.proto.parse_json(r#"{"collection":{"version":1,"name":"MacCol","canvas":{"width":320,"height":180},"sources":[{"id":"desk","kind":"display","hidden_apps":[{"id":"com.example.other"}]}],"scenes":[{"id":"main","items":[{"source":"desk"}]}]},"switch":false}"#)?
+        let lin_req = isocast.proto.Request { method: "library_import", params: lin_params }
+        let lin_caller = prepare_install(s, person, mut lin_req, mut notes)?
+        let _ = import_documents(mut s, mut out, lin_caller, lin_req.params, false)?
+    }
 }

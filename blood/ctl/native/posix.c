@@ -4,16 +4,23 @@
 #ifdef __linux__
 #define _GNU_SOURCE
 #else
+#define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <limits.h>
+#include <net/if.h>
+#include <netinet/in.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -90,6 +97,191 @@ int32_t ctl_key_create(const char *src, size_t n, const uint8_t *data, size_t le
     }
     if (ok) ok = !fsync(fd);
     return close(fd) == 0 && ok ? 0 : -1;
+}
+
+static int write_fd_bytes(int fd, const uint8_t *data, size_t len) {
+    while (len) {
+        ssize_t written = write(fd, data, len);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) return -1;
+        data += written;
+        len -= (size_t)written;
+    }
+    return 0;
+}
+
+static size_t fmt_u64_hex(uint64_t v, char *out) {
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 15; i >= 0; --i) { out[i] = hex[v & 15u]; v >>= 4; }
+    return 16u;
+}
+
+/* Write a regular output file without following symlinks. Explicit replacement
+ * writes to a sibling temporary file and renames atomically so a failed write
+ * preserves the previous file. Returns 0 on success, -2 when create_new is set
+ * and the entry exists, -3 for symlinks/non-regular files, or -1 on I/O error. */
+int32_t ctl_file_write(const char *src, size_t n, const uint8_t *data, size_t len, int32_t create_new) {
+    char path[PATH_MAX];
+    if (copy_path(path, src, n)) return -1;
+    if (create_new) {
+        int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0666);
+        if (fd < 0) {
+            if (errno == EEXIST || errno == ELOOP) return -2;
+            if (errno == EISDIR) return -3;
+            return -1;
+        }
+        struct stat st;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            close(fd);
+            unlink(path);
+            return -3;
+        }
+        int ok = write_fd_bytes(fd, data, len) == 0;
+        if (close(fd) != 0) ok = 0;
+        if (!ok) { unlink(path); return -1; }
+        return 0;
+    }
+    struct stat st;
+    int has_mode = 0;
+    mode_t old_mode = 0;
+    if (lstat(path, &st) == 0) {
+        if (S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode)) return -3;
+        has_mode = 1;
+        old_mode = st.st_mode & 0777;
+    } else if (errno != ENOENT) {
+        return -1;
+    }
+    const char *slash = strrchr(path, '/');
+    size_t dir_len = slash ? (size_t)(slash - path + 1) : 0u;
+    static uint64_t seq = 0;
+    char tmp[PATH_MAX];
+    int fd = -1;
+    mode_t open_mode = has_mode ? 0600 : 0666;
+    for (uint64_t attempt = 0; attempt < 32 && dir_len + 36u < sizeof(tmp); ++attempt) {
+        uint64_t tag = ((uint64_t)(uint32_t)getpid() << 32) ^ (++seq) ^ (attempt << 16);
+        memcpy(tmp, path, dir_len);
+        memcpy(tmp + dir_len, ".iso-", 5u);
+        size_t pos = dir_len + 5u + fmt_u64_hex(tag, tmp + dir_len + 5u);
+        memcpy(tmp + pos, ".tmp", 5u);
+        fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, open_mode);
+        if (fd >= 0) break;
+        if (errno != EEXIST) break;
+    }
+    if (fd < 0) return -1;
+    int ok = (!has_mode || fchmod(fd, old_mode) == 0) && write_fd_bytes(fd, data, len) == 0;
+    if (close(fd) != 0) ok = 0;
+    if (!ok) { unlink(tmp); return -1; }
+    if (lstat(path, &st) == 0 && (S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode))) {
+        unlink(tmp);
+        return -3;
+    }
+    if (rename(tmp, path) != 0) {
+        unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
+
+static uint8_t ipv4_prefix_bits(const uint8_t *mask, size_t len) {
+    uint8_t bits = 0;
+    for (size_t i = 0; i < len * 8u; ++i) {
+        if (!(mask[i / 8u] & (0x80u >> (i % 8u)))) continue;
+        if (i != bits) return 0;
+        ++bits;
+    }
+    return bits;
+}
+
+/* Return active IPv4 interface prefixes as 5-byte records: [ip0..3, prefix_bits]. */
+int32_t ctl_local_v4_nets(uint8_t *out, size_t cap) {
+    if (!out || cap < 5) return 0;
+    struct ifaddrs *head = NULL;
+    if (getifaddrs(&head) != 0) return 0;
+    size_t max_rows = cap / 5u;
+    size_t count = 0;
+    for (const struct ifaddrs *p = head; p && count < max_rows; p = p->ifa_next) {
+        const struct sockaddr *a = p->ifa_addr;
+        const struct sockaddr *m = p->ifa_netmask;
+        if (!(p->ifa_flags & IFF_UP) || !a || !m) continue;
+#ifdef __APPLE__
+        if (a->sa_len < 2 || m->sa_len < 2) continue;
+#endif
+        if (a->sa_family != AF_INET) continue;
+        if (m->sa_family && m->sa_family != AF_INET) continue;
+        size_t off = offsetof(struct sockaddr_in, sin_addr);
+        size_t mask_len = 4u;
+#ifdef __APPLE__
+        if (a->sa_len < off + 4u || m->sa_len <= off) continue;
+        if (m->sa_len < off + 4u) mask_len = (size_t)m->sa_len - off;
+#endif
+        uint8_t bits = ipv4_prefix_bits((const uint8_t *)m + off, mask_len);
+        if (!bits) continue;
+        memcpy(out + count * 5u, (const uint8_t *)a + off, 4u);
+        out[count * 5u + 4u] = bits;
+        ++count;
+    }
+    freeifaddrs(head);
+    return (int32_t)count;
+}
+
+int32_t ctl_mdns_enable_ttl(int32_t fd) {
+    int one = 1;
+    return setsockopt(fd, IPPROTO_IP, IP_RECVTTL, &one, sizeof(one)) == 0 ? 0 : -1;
+}
+
+/* Receive one IPv4 mDNS datagram along with source IP, port and IP TTL in meta[8]. */
+int64_t ctl_mdns_recv(int32_t fd, uint8_t *buf, size_t cap, uint8_t *meta, size_t meta_cap) {
+    if (!buf || !cap || !meta || meta_cap < 8u) return -2;
+    struct sockaddr_in src;
+    memset(&src, 0, sizeof(src));
+    struct iovec iov;
+    iov.iov_base = buf;
+    iov.iov_len = cap;
+    union {
+        struct cmsghdr align;
+        uint8_t bytes[128];
+    } ctrl;
+    memset(&ctrl, 0, sizeof(ctrl));
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_name = &src;
+    msg.msg_namelen = sizeof(src);
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = ctrl.bytes;
+    msg.msg_controllen = sizeof(ctrl.bytes);
+    ssize_t got = recvmsg(fd, &msg, 0);
+    if (got < 0) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) return -1;
+        return -2;
+    }
+    if (msg.msg_flags & MSG_TRUNC) return -1;
+    memset(meta, 0, 8u);
+    if ((size_t)msg.msg_namelen >= sizeof(struct sockaddr_in) && src.sin_family == AF_INET) {
+        memcpy(meta, &src.sin_addr, 4u);
+        uint16_t port = ntohs(src.sin_port);
+        meta[4] = (uint8_t)(port >> 8);
+        meta[5] = (uint8_t)(port & 0xffu);
+    }
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c != NULL; c = CMSG_NXTHDR(&msg, c)) {
+        if (c->cmsg_level != IPPROTO_IP) continue;
+#ifdef __APPLE__
+        if (c->cmsg_type != IP_RECVTTL && c->cmsg_type != IP_TTL) continue;
+#else
+        if (c->cmsg_type != IP_TTL) continue;
+#endif
+        if ((size_t)c->cmsg_len >= (size_t)CMSG_LEN(sizeof(int))) {
+            int v = 0;
+            memcpy(&v, CMSG_DATA(c), sizeof(v));
+            if (v >= 0 && v <= 255) { meta[6] = 1; meta[7] = (uint8_t)v; }
+        } else if ((size_t)c->cmsg_len >= (size_t)CMSG_LEN(1)) {
+            uint8_t v = 0;
+            memcpy(&v, CMSG_DATA(c), 1u);
+            meta[6] = 1;
+            meta[7] = v;
+        }
+    }
+    return (int64_t)got;
 }
 
 #ifdef __APPLE__

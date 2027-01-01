@@ -1,0 +1,895 @@
+namespace isocastd_core
+
+@derive(std.Eq)
+priv struct ResolvedWindow {
+    device: str,
+    owner: str,
+    app_name: str,
+    pid: u32,
+}
+
+priv fn merge_hidden(mut dst: Vec<isocast.proto.HiddenApp>, extra: Vec<isocast.proto.HiddenApp>) {
+    for app in extra {
+        let id = app.id.trim()
+        let name = app.name.trim()
+        if id.is_empty() && name.is_empty() { continue }
+        if (dst.any { prev => std.text.eq_ignore_ascii_case(prev.id, id) &&
+            std.text.eq_ignore_ascii_case(prev.name, name) }) { continue }
+        if !name.is_empty() && (dst.find_index { prev => std.text.eq_ignore_ascii_case(prev.id, id) && prev.name.is_empty() }) is .Some(i) {
+            dst[i].name = name
+            continue
+        }
+        dst.push(isocast.proto.HiddenApp { id, name })
+    }
+}
+
+priv fn all_hidden_apps(s: Server) -> Vec<isocast.proto.HiddenApp> {
+    let out = isocast.proto.parse_hidden_apps(isocast.proto.array(s.hidden))
+    for src in s.ctl.setup.sources {
+        if src.kind == "display" {
+            merge_hidden(mut out, isocast.proto.parse_hidden_apps(src.hidden_apps))
+        }
+    }
+    out
+}
+
+priv fn setup_hidden_apps(setup: isocast.proto.Setup, floor: Vec<isocast.proto.HiddenApp>) -> Vec<isocast.proto.HiddenApp> {
+    let out: Vec<isocast.proto.HiddenApp> = []
+    merge_hidden(mut out, floor)
+    for src in setup.sources {
+        if src.kind == "display" {
+            merge_hidden(mut out, isocast.proto.parse_hidden_apps(src.hidden_apps))
+        }
+    }
+    out
+}
+
+priv fn hidden_json_value(app: isocast.proto.HiddenApp) -> std.json.Value {
+    if app.name.is_empty() {
+        isocast.proto.object([("id", isocast.proto.string(app.id))])
+    } else {
+        isocast.proto.object([("id", isocast.proto.string(app.id)), ("name", isocast.proto.string(app.name))])
+    }
+}
+
+priv fn is_dotted_bundle(id: str) -> bool {
+    let t = id.trim()
+    !t.is_empty() && t.contains(".") && !t.contains(" ") && !t.contains("/") && !t.contains("\\")
+}
+
+/// Match a window row against a selector using the platform rules:
+/// - macOS: exact bundle id, exact app name, or substring of app name (never substring of a dotted bundle id).
+/// - Windows: exact/substring app name, exact full executable path, or exact executable file name.
+/// Raw handles, blank selectors and windows without an owner never match.
+priv fn window_matches_selector(row: std.json.Value, query: str, title_filter: str, os: str) -> bool {
+    let q = query.trim()
+    if q.is_empty() || q.contains("\u{0}") || isocast.proto.is_raw_window_handle(q) { return false }
+    let app = isocast.proto.text(row, "app", "").trim()
+    let bundle = isocast.proto.text(row, "bundle_id", "").trim()
+    let title = isocast.proto.text(row, "title", "")
+    if app.is_empty() && bundle.is_empty() { return false }
+    if !title_filter.is_empty() && !std.text.lower(title).contains(std.text.lower(title_filter)) { return false }
+    let q_low = std.text.lower(q)
+    if os == "windows" {
+        let name = std.text.lower(app)
+        let path = std.text.lower(bundle.replace("\\", "/"))
+        let q_path = std.text.lower(q.replace("\\", "/"))
+        let fname = isocast.proto.executable_file_name(bundle)
+        let fname_low = std.text.lower(fname)
+        let stem_low = std.text.lower(isocast.proto.executable_stem(fname))
+        return (!name.is_empty() && (name == q_low || name.contains(q_low))) ||
+            (!path.is_empty() && path == q_path) ||
+            (!fname_low.is_empty() && fname_low == q_path) ||
+            (!stem_low.is_empty() && (stem_low == q_low || stem_low.contains(q_low)))
+    }
+    let bundle_low = std.text.lower(bundle)
+    if !bundle_low.is_empty() && bundle_low == q_low { return true }
+    let has_name = !app.is_empty() && !(std.text.eq_ignore_ascii_case(app, bundle) && is_dotted_bundle(bundle))
+    if has_name {
+        let name_low = std.text.lower(app)
+        if name_low == q_low || name_low.contains(q_low) { return true }
+    }
+    false
+}
+
+/// Whether `query` is an exact app-name or bundle/executable match for `row`
+/// (rather than a partial substring of the app name).
+priv fn window_match_exact(row: std.json.Value, query: str, os: str) -> bool {
+    let q = query.trim()
+    let q_low = std.text.lower(q)
+    let app = isocast.proto.text(row, "app", "").trim()
+    let bundle = isocast.proto.text(row, "bundle_id", "").trim()
+    if os == "windows" {
+        let path = std.text.lower(bundle.replace("\\", "/"))
+        let q_path = std.text.lower(q.replace("\\", "/"))
+        let fname = isocast.proto.executable_file_name(bundle)
+        let fname_low = std.text.lower(fname)
+        let stem_low = std.text.lower(isocast.proto.executable_stem(fname))
+        return (!app.is_empty() && std.text.lower(app) == q_low) ||
+            (!path.is_empty() && path == q_path) ||
+            (!fname_low.is_empty() && fname_low == q_path) ||
+            (!stem_low.is_empty() && stem_low == q_low)
+    }
+    if !bundle.is_empty() && std.text.lower(bundle) == q_low { return true }
+    let has_name = !app.is_empty() && !(std.text.eq_ignore_ascii_case(app, bundle) && is_dotted_bundle(bundle))
+    has_name && std.text.lower(app) == q_low
+}
+
+/// Whether a window owner `(owner, app_name)` belongs to hidden entry `h`.
+priv fn owner_matches_hidden_entry(owner: str, app_name: str, h: isocast.proto.HiddenApp, os: str) -> bool {
+    let bundle = owner.trim()
+    let app = app_name.trim()
+    if !bundle.is_empty() {
+        if isocast.proto.bundle_belongs(h.id, bundle) { return true }
+        if os == "windows" {
+            let path = std.text.lower(bundle.replace("\\", "/"))
+            let hid = std.text.lower(h.id.trim().replace("\\", "/"))
+            let fname = isocast.proto.executable_file_name(bundle)
+            let fname_low = std.text.lower(fname)
+            let stem_low = std.text.lower(isocast.proto.executable_stem(fname))
+            if !hid.is_empty() && (path == hid || fname_low == hid || stem_low == hid) { return true }
+            if !h.name.is_empty() && !stem_low.is_empty() && std.text.eq_ignore_ascii_case(stem_low, h.name.trim()) {
+                return true
+            }
+        }
+        return false
+    }
+    if !h.name.is_empty() && std.text.eq_ignore_ascii_case(app, h.name.trim()) { return true }
+    isocast.proto.bundle_belongs(h.id, app)
+}
+
+/// Whether a discovered window belongs to any hidden app.
+/// Fails closed on windows lacking owner identity when any app is hidden.
+priv fn window_is_hidden(row: std.json.Value, hidden: Vec<isocast.proto.HiddenApp>, os: str) -> bool {
+    if hidden.is_empty() { return false }
+    let app = isocast.proto.text(row, "app", "").trim()
+    let bundle = isocast.proto.text(row, "bundle_id", "").trim()
+    if app.is_empty() && bundle.is_empty() { return true }
+    hidden.any { h => owner_matches_hidden_entry(bundle, app, h, os) }
+}
+
+/// Whether a window source's own selector `query` explicitly names hidden app `h`
+/// (exact bundle/family id, exact app name, or exact executable path/file/stem).
+/// Partial substrings like "Code" for "Xcode" or "Notion" for "Notion Calendar"
+/// do not name the hidden app.
+priv fn selector_names_hidden_app(query: str, h: isocast.proto.HiddenApp, os: str) -> bool {
+    let q = query.trim()
+    if q.is_empty() { return false }
+    if isocast.proto.bundle_belongs(h.id, q) { return true }
+    let q_low = std.text.lower(q)
+    if !h.name.is_empty() && std.text.lower(h.name.trim()) == q_low { return true }
+    if os == "windows" || isocast.proto.is_path_id(h.id) {
+        let h_norm = std.text.lower(h.id.trim().replace("\\", "/"))
+        let q_norm = std.text.lower(q.replace("\\", "/"))
+        if !h_norm.is_empty() && h_norm == q_norm { return true }
+        let fname = isocast.proto.executable_file_name(h.id)
+        let fname_low = std.text.lower(fname)
+        let stem_low = std.text.lower(isocast.proto.executable_stem(fname))
+        if !fname_low.is_empty() && fname_low == q_norm { return true }
+        if !stem_low.is_empty() && stem_low == q_low { return true }
+    }
+    false
+}
+
+/// Treat multiple entries sharing the same bundle id as one app.
+priv fn selector_names_hidden_id(query: str, id: str, hidden: Vec<isocast.proto.HiddenApp>, os: str) -> bool {
+    hidden.any { entry =>
+        isocast.proto.hidden_app_is(entry, id) && selector_names_hidden_app(query, entry, os)
+    }
+}
+
+/// At capture time, refuse a window only when its resolved owner is hidden and
+/// the source's own selector does not name that app. Entries without a stored
+/// name cannot be matched by app display name at capture time.
+priv fn window_owner_disallowed(query: str, owner: str, app_name: str,
+    hidden: Vec<isocast.proto.HiddenApp>, os: str) -> bool {
+    if hidden.is_empty() { return false }
+    if owner.trim().is_empty() && app_name.trim().is_empty() { return true }
+    for h in hidden {
+        if owner_matches_hidden_entry(owner, app_name, h, os) &&
+            !selector_names_hidden_id(query, h.id, hidden, os) {
+            return true
+        }
+    }
+    false
+}
+
+/// Live hidden ids to enforce natively for a window source: every hidden app
+/// not explicitly named by the source's own selector.
+priv fn excluded_for_window(query: str, hidden: Vec<isocast.proto.HiddenApp>, os: str) -> Vec<str> {
+    let ids: Vec<str> = []
+    for h in hidden {
+        let id = h.id.trim()
+        if id.is_empty() || selector_names_hidden_id(query, id, hidden, os) { continue }
+        if !(ids.any { prev => std.text.eq_ignore_ascii_case(prev, id) }) {
+            ids.push(id)
+        }
+    }
+    ids
+}
+
+priv fn handle_ambiguous(windows: Vec<std.json.Value>, device: str) -> bool {
+    let count = 0u64
+    for row in windows {
+        if isocast.proto.text(row, "device", "").trim() == device {
+            count += 1
+            if count > 1 { return true }
+        }
+    }
+    false
+}
+
+/// Deterministically resolve a window selector against live inventory:
+/// skip disallowed hidden rows instead of failing the lookup, prefer exact app
+/// matches over partial ones, then largest area, exact title, and lowest handle,
+/// and fail closed on ambiguous or unowned handles.
+priv fn resolve_window_from_list(windows: Vec<std.json.Value>, query: str, title_filter: str,
+    hidden: Vec<isocast.proto.HiddenApp>, os: str) -> Option<ResolvedWindow> {
+    let q = query.trim()
+    if q.is_empty() || q.contains("\u{0}") || isocast.proto.is_raw_window_handle(q) { return .None }
+    let have_best = false
+    let best_exact_app = false
+    let best_area = 0u64
+    let best_exact_title = false
+    let best_handle = std.u64.MAX
+    let best = ResolvedWindow { device: "", owner: "", app_name: "", pid: 0 }
+    let title_low = std.text.lower(title_filter)
+    for row in windows {
+        if !window_matches_selector(row, q, title_filter, os) { continue }
+        let dev = isocast.proto.text(row, "device", "").trim()
+        let handle = isocast.proto.number(row, "id", 0)
+        if dev.is_empty() || handle == 0 { continue }
+        let owner = isocast.proto.text(row, "bundle_id", "").trim()
+        let app_name = isocast.proto.text(row, "app", "").trim()
+        if owner.is_empty() && app_name.is_empty() { continue }
+        if window_owner_disallowed(q, owner, app_name, hidden, os) { continue }
+        let exact_app = window_match_exact(row, q, os)
+        let area = isocast.proto.number(row, "width", 0) * isocast.proto.number(row, "height", 0)
+        let exact_title = !title_low.is_empty() && std.text.lower(isocast.proto.text(row, "title", "")) == title_low
+        let better = !have_best ||
+            (exact_app && !best_exact_app) ||
+            (exact_app == best_exact_app && (area > best_area ||
+                (area == best_area && ((exact_title && !best_exact_title) ||
+                    (exact_title == best_exact_title && handle < best_handle)))))
+        if better {
+            have_best = true
+            best_exact_app = exact_app
+            best_area = area
+            best_exact_title = exact_title
+            best_handle = handle
+            let pid_n = isocast.proto.number(row, "pid", 0)
+            best = ResolvedWindow { device: dev, owner, app_name,
+                pid: if pid_n <= std.u32.MAX.to_u64() { pid_n.to_u32() } else { 0u32 } }
+        }
+    }
+    if !have_best || handle_ambiguous(windows, best.device) { return .None }
+    .Some(best)
+}
+
+priv fn enrich_hidden_apps(os: str, base: Vec<isocast.proto.HiddenApp>, windows: Vec<std.json.Value>)
+    -> Vec<isocast.proto.HiddenApp> needs { Host } {
+    let enriched: Vec<isocast.proto.HiddenApp> = []
+    merge_hidden(mut enriched, base)
+    if os == "macos" {
+        for app in base {
+            if app.id.is_empty() { continue }
+            let raw = Host.os_rpc("find_app", isocast.proto.object([("query", isocast.proto.string(app.id))]).encode())
+            if raw.is_empty() { continue }
+            let obj = std.json.Value.parse(raw) ?? continue
+            if !obj.is_object() { continue }
+            let found_id = isocast.proto.text(obj, "id", app.id).trim()
+            let found_name = isocast.proto.text(obj, "name", "").trim()
+            if !found_name.is_empty() {
+                merge_hidden(mut enriched, [isocast.proto.HiddenApp { id: found_id, name: found_name }])
+            }
+        }
+    }
+    for row in windows {
+        if !window_is_hidden(row, enriched, os) { continue }
+        let wb = isocast.proto.text(row, "bundle_id", "").trim()
+        let wa = isocast.proto.text(row, "app", "").trim()
+        if wb.is_empty() && wa.is_empty() { continue }
+        merge_hidden(mut enriched, [isocast.proto.HiddenApp {
+            id: if !wb.is_empty() { wb } else { wa.clone() }, name: wa }])
+    }
+    enriched
+}
+
+priv fn prior_source_row(before: std.json.Value, id: str) -> Option<std.json.Value> {
+    for row in isocast.proto.items(isocast.proto.get(before, "sources")) {
+        if isocast.proto.text(row, "id", "") == id { return .Some(row.clone()) }
+    }
+    .None
+}
+
+priv fn window_row_changed(was: Option<std.json.Value>, row: std.json.Value) -> bool {
+    let .Some(prev) = was else { return true }
+    isocast.proto.text(prev, "kind", "") != isocast.proto.text(row, "kind", "") ||
+        isocast.proto.text(prev, "app", "") != isocast.proto.text(row, "app", "") ||
+        isocast.proto.text(prev, "title", "") != isocast.proto.text(row, "title", "") ||
+        isocast.proto.text(prev, "display", "") != isocast.proto.text(row, "display", "") ||
+        isocast.proto.text(prev, "device", "") != isocast.proto.text(row, "device", "")
+}
+
+priv fn adds_or_retargets_window_or_app(before: std.json.Value, next: std.json.Value) -> bool {
+    for row in isocast.proto.items(isocast.proto.get(next, "sources")) {
+        let kind = isocast.proto.text(row, "kind", "")
+        if kind != "window" && kind != "application" { continue }
+        let id = isocast.proto.text(row, "id", "")
+        if window_row_changed(prior_source_row(before, id), row) { return true }
+    }
+    false
+}
+
+priv fn request_needs_window_resolution(s: Server, req: isocast.proto.Request) -> bool {
+    match req.method {
+        "apply" | "apply_checked" => {
+            let full = isocast.proto.get(req.params, "setup")
+            let patch = isocast.proto.get(req.params, "patch")
+            let candidate = if !full.is_null() { full }
+                else if !patch.is_null() { isocast.proto.setup_patch(s.ctl.setup.raw, patch) }
+                else { std.json.Value.Null }
+            candidate.is_object() && adds_or_retargets_window_or_app(s.ctl.setup.raw, candidate)
+        },
+        "start" | "optimize" | "tune" => {
+            let full = isocast.proto.get(req.params, "setup")
+            full.is_object() && adds_or_retargets_window_or_app(s.ctl.setup.raw, full)
+        },
+        "library_import" => {
+            for part in ["setup", "collection"] {
+                let candidate = isocast.proto.get(req.params, part)
+                if candidate.is_object() && adds_or_retargets_window_or_app(s.ctl.setup.raw, candidate) {
+                    return true
+                }
+            }
+            false
+        },
+        // Known install methods that cannot add or retarget a window or application source.
+        "hide_app" | "unhide_app" | "hotkeys_set" | "hotkeys_input" |
+        "canvas_add" | "canvas_set" | "canvas_remove" |
+        "stream_destination_add" | "stream_destination_set" | "stream_destination_remove" |
+        "template_apply" | "init_setup" => false,
+        // All other install methods (including library_create, library_delete, library_rename,
+        // library_switch, history_undo, history_restore, library_import_obs, import_obs) may
+        // activate a saved collection's sources and must resolve.
+        _ => true,
+    }
+}
+
+priv fn resolve_hide_app_name(os: str, id: str) -> str needs { Host, std.sys.Fs } {
+    if os != "macos" { return "" }
+    let trimmed = id.trim()
+    if trimmed.is_empty() { return "" }
+    let devices = discover(os, false, false, true)
+    for row in isocast.proto.items(isocast.proto.get(devices, "windows")) {
+        let bundle = isocast.proto.text(row, "bundle_id", "").trim()
+        let app = isocast.proto.text(row, "app", "").trim()
+        if !app.is_empty() && !bundle.is_empty() && std.text.eq_ignore_ascii_case(bundle, trimmed) &&
+            !(std.text.eq_ignore_ascii_case(app, bundle) && is_dotted_bundle(bundle)) {
+            return app
+        }
+    }
+    let raw = Host.os_rpc("find_app", isocast.proto.object([("query", isocast.proto.string(trimmed))]).encode())
+    if raw.is_empty() { return "" }
+    let obj = std.json.Value.parse(raw) ?? return ""
+    if !obj.is_object() { return "" }
+    isocast.proto.text(obj, "name", "").trim()
+}
+
+priv fn resolve_hidden_context(s: Server, caller: isocast.proto.Caller, req: isocast.proto.Request)
+    -> (Vec<isocast.proto.HiddenApp>, Vec<std.json.Value>) needs { Host, std.sys.Fs } {
+    if !live_output(s) || req.method == "unhide_app" { return ([], []) }
+    let base = all_hidden_apps(s)
+    if base.is_empty() || isocast.proto.by_person(caller) { return (base, []) }
+    if !request_needs_window_resolution(s, req) { return (base, []) }
+    let devices = discover(s.cfg.os, false, false, true)
+    let windows = isocast.proto.items(isocast.proto.get(devices, "windows"))
+    let enriched = enrich_hidden_apps(s.cfg.os, base, windows)
+    (enriched, windows)
+}
+
+priv fn prior_captures_id(prev: std.json.Value, id: str, hidden: Vec<isocast.proto.HiddenApp>) -> bool {
+    let kind = isocast.proto.text(prev, "kind", "")
+    if kind != "window" && kind != "application" { return false }
+    let app_q = isocast.proto.text(prev, "app", "")
+    hidden.any { entry => isocast.proto.hidden_app_is(entry, id) && isocast.proto.selector_captures_hidden(app_q, entry) }
+}
+
+priv fn check_live_window_selectors(os: str, caller: isocast.proto.Caller, before: std.json.Value, next: std.json.Value,
+    hidden: Vec<isocast.proto.HiddenApp>, windows: Vec<std.json.Value>) fails { isocast.proto.RpcError } {
+    let person = isocast.proto.by_person(caller)
+    for row in isocast.proto.items(isocast.proto.get(next, "sources")) {
+        let kind = isocast.proto.text(row, "kind", "")
+        if kind != "window" && kind != "application" { continue }
+        let id = isocast.proto.text(row, "id", "")
+        if !isocast.proto.get(row, "device").is_null() {
+            fail isocast.proto.denied("sources.$id.device: select a window or application by app, not device")
+        }
+        let app_q = isocast.proto.text(row, "app", "")
+        if isocast.proto.is_raw_window_handle(app_q) {
+            fail isocast.proto.denied("sources.$id.app: give the app name or bundle id, not a window handle")
+        }
+        if person || hidden.is_empty() { continue }
+        let was = prior_source_row(before, id)
+        if !window_row_changed(was, row) { continue }
+        for entry in hidden {
+            if !isocast.proto.selector_captures_hidden(app_q, entry) { continue }
+            if was is .Some(prev) && prior_captures_id(prev, entry.id, hidden) { continue }
+            let label = isocast.proto.hidden_label(entry)
+            fail isocast.proto.denied("sources.$id.app: it would show $label, which is hidden; Show the app first with unhide_app")
+        }
+        let title_q = if kind == "window" { isocast.proto.text(row, "title", "") } else { "" }
+        for w in windows {
+            if !window_matches_selector(w, app_q, title_q, os) || !window_is_hidden(w, hidden, os) { continue }
+            let owner = isocast.proto.text(w, "bundle_id", isocast.proto.text(w, "app", ""))
+            if was is .Some(prev) && !owner.is_empty() && prior_captures_id(prev, owner, hidden) { continue }
+            let label = isocast.proto.text(w, "app", owner)
+            fail isocast.proto.denied("sources.$id.app: it would show $label, which is hidden; Show the app first with unhide_app")
+        }
+    }
+}
+
+priv fn resolve_window_feed(spec: VideoInput, live_hidden: Vec<isocast.proto.HiddenApp>, os: str)
+    -> Option<ResolvedWindow> needs { Host, std.sys.Fs } {
+    if spec.device.is_empty() { return .None }
+    let devices = discover(os, false, false, true)
+    let windows = isocast.proto.items(isocast.proto.get(devices, "windows"))
+    resolve_window_from_list(windows, spec.device, spec.title, live_hidden, os)
+}
+
+@derive(Copy)
+priv struct HostCounts { inventory: u64 = 0, find_app: u64 = 0 }
+
+priv layer MockWindowHost(inv: std.sync.Shared<std.sync.Mutex<std.json.Value>>,
+    counts: std.sync.Shared<std.sync.Mutex<HostCounts>>, app_json: str): Host needs { Host } {
+    fn browser_open(i: u32, w: u32, h: u32, fps: u32, flags: u32, page: [u8], origin: i64, now: i64) -> bool {
+        Host.browser_open(i, w, h, fps, flags, page, origin, now)
+    }
+    fn browser_frame(i: u32, op: u32, mut pixels: [u8]) -> i64 { Host.browser_frame(i, op, mut pixels) }
+    fn browser_pcm(i: u32, pos: i64, mut dst: [f32]) { Host.browser_pcm(i, pos, mut dst) }
+    fn browser_public(host: [u8]) -> bool { Host.browser_public(host) }
+    fn decode(kind: u32, stream: u32, stamp: i64, data: [u8], token: u64) -> u64 { Host.decode(kind, stream, stamp, data, token) }
+    fn inventory(_cameras: bool, _sound: bool, _screens: bool) -> std.json.Value {
+        counts.with_mutex { mut c => c.inventory += 1 }
+        inv.with_mutex { v => v.clone() }
+    }
+    fn os_rpc(method: str, _params: str) -> str {
+        if method == "find_app" {
+            counts.with_mutex { mut c => c.find_app += 1 }
+            app_json.clone()
+        } else { "" }
+    }
+    fn camera_frame(generation: u64, token: u64, pts: i64) -> bool { Host.camera_frame(generation, token, pts) }
+    fn ring_open(name: [u8]) -> bool { Host.ring_open(name) }
+    fn ring_close() { Host.ring_close() }
+    fn ring_receive() { Host.ring_receive() }
+    fn screen_bind(token: u64, config: [u8], mut width: u32, mut height: u32) -> bool { Host.screen_bind(token, config, mut width, mut height) }
+    fn opus(samples: [f32], mut data: [u8]) -> u32 { Host.opus(samples, mut data) }
+    fn opus_close() { Host.opus_close() }
+    fn filter_open(i: u32, data: [u8], params: [u8]) -> bool { Host.filter_open(i, data, params) }
+    fn filter_guest() -> u8 { Host.filter_guest() }
+    fn filter_pcm(i: u32, mut block: [f32]) { Host.filter_pcm(i, mut block) }
+    fn vst_pcm(id: u32, bus: u32, epoch: u64, at: u64, config: [u8], mut block: [f32], side: [f32]) -> bool {
+        Host.vst_pcm(id, bus, epoch, at, config, mut block, side)
+    }
+    fn vst_close(bus: u32) { Host.vst_close(bus) }
+    fn filters_close() { Host.filters_close() }
+    fn plugin_copy(src: [u8], dest: [u8]) -> bool { Host.plugin_copy(src, dest) }
+    fn plugin_erase(path: [u8]) { Host.plugin_erase(path) }
+    fn plugin_alive(child: u32) -> bool { Host.plugin_alive(child) }
+    fn plugin_launch(json: [u8]) -> u32 { Host.plugin_launch(json) }
+    fn plugin_stop(pid: u32) { Host.plugin_stop(pid) }
+    fn publish(source: [u8], dest: [u8]) -> bool { Host.publish(source, dest) }
+    fn save_png(path: [u8], data: [u8]) -> bool { Host.save_png(path, data) }
+    fn png(pixels: [u8], w: u32, h: u32, jpeg: bool, mut output: [u8]) -> u64 { Host.png(pixels, w, h, jpeg, mut output) }
+    fn send_report(endpoint: [u8], data: [u8]) -> bool { Host.send_report(endpoint, data) }
+    fn inode(path: [u8]) -> u64 { Host.inode(path) }
+    fn chat_stop() { Host.chat_stop() }
+    fn chat_begin(endpoint: [u8]) -> bool { Host.chat_begin(endpoint) }
+    fn chat_send(data: [u8]) { Host.chat_send(data) }
+    fn chat_read(mut data: [u8]) -> i32 { Host.chat_read(mut data) }
+    fn chat_paint(pixels: [u8], width: u32, height: u32) { Host.chat_paint(pixels, width, height) }
+    fn chat_frame(token: u64) -> bool { Host.chat_frame(token) }
+    fn clip_open(i: u32, path: [u8], speed: f64, looping: bool, audio: bool) -> bool { Host.clip_open(i, path, speed, looping, audio) }
+    fn clip_frame(i: u32, token: u64, slot: u64, fps: u32, mut width: u32, mut height: u32) -> bool {
+        Host.clip_frame(i, token, slot, fps, mut width, mut height)
+    }
+    fn clip_pcm(i: u32, start: u64, mut dst: [f32]) -> bool { Host.clip_pcm(i, start, mut dst) }
+    fn clips_close() { Host.clips_close() }
+    fn picture_open(path: [u8], max_bytes: u64, mut size: u64) -> i64 { Host.picture_open(path, max_bytes, mut size) }
+    fn picture_read(handle: i64, mut dst: [u8]) -> i64 { Host.picture_read(handle, mut dst) }
+    fn picture_close(handle: i64) { Host.picture_close(handle) }
+    fn still_stage(pixels: [u8], width: u32, height: u32, cacheable: bool) -> u64 { Host.still_stage(pixels, width, height, cacheable) }
+    fn still_bind(slot: u32, still_id: u64, token: u64, mut width: u32, mut height: u32) -> bool { Host.still_bind(slot, still_id, token, mut width, mut height) }
+    fn still_drop(still_id: u64) { Host.still_drop(still_id) }
+    fn svg_spawn(exe: [u8], req_w: u32, req_h: u32, data: [u8]) -> i64 { Host.svg_spawn(exe, req_w, req_h, data) }
+    fn svg_poll(handle: i64, mut dst: [u8]) -> i64 { Host.svg_poll(handle, mut dst) }
+    fn svg_close(handle: i64) { Host.svg_close(handle) }
+    fn timer() -> i32 { Host.timer() }
+    fn timer_close(fd: i32) { Host.timer_close(fd) }
+    fn wait(fd: i32, due: u64) -> bool { Host.wait(fd, due) }
+    fn begin_times() { Host.begin_times() }
+    fn mark() -> u64 { Host.mark() }
+    fn span(stage: u32, start: u64) { Host.span(stage, start) }
+    fn wake(slot: u64, us: u64, slept: bool, wait_us: u64, media_us: u64) { Host.wake(slot, us, slept, wait_us, media_us) }
+    fn policy_default() -> bool { Host.policy_default() }
+    fn activity(start: bool) { Host.activity(start) }
+    fn gpu(ns: u64) { Host.gpu(ns) }
+    fn quantile(stage: u32, percentile: u32) -> u64 { Host.quantile(stage, percentile) }
+    fn unlink(path: [u8]) { Host.unlink(path) }
+    fn wall() -> u64 { Host.wall() }
+    fn pid() -> u64 { Host.pid() }
+    fn random(mut dst: [u8]) { Host.random(mut dst) }
+    fn relay_read(mut dst: [u8]) -> i32 { Host.relay_read(mut dst) }
+    fn signals(path: [u8]) -> bool { Host.signals(path) }
+    fn now_ticks() -> u64 { Host.now_ticks() }
+    fn sleep_until(ticks: u64) -> bool { Host.sleep_until(ticks) }
+    fn set_realtime_thread(period: u32, budget: u32, limit: u32) -> bool { Host.set_realtime_thread(period, budget, limit) }
+    fn read_video_packet(token: frame.Token, mut dst: [u8]) -> u64 { Host.read_video_packet(token, mut dst) }
+    fn read_audio_packet(token: frame.Token, mut dst: [u8]) -> u64 { Host.read_audio_packet(token, mut dst) }
+    fn label(part: Backend) -> str { Host.label(part) }
+}
+
+priv layer AllowScreenCodecs: Codecs needs { Codecs } {
+    fn open_video(config: codec.VideoConfig, software: bool, limit: u32) -> codec.VideoSession fails { codec.Error } {
+        Codecs.open_video(config, software, limit)?
+    }
+    fn released_surface(s: codec.VideoSession) -> Option<frame.Token> { Codecs.released_surface(s) }
+    fn wait_surface(s: codec.VideoSession, ms: u32) -> bool { Codecs.wait_surface(s, ms) }
+    fn last_status(s: codec.VideoSession) -> i32 { Codecs.last_status(s) }
+    fn needs_restart(status: i32) -> bool { Codecs.needs_restart(status) }
+    fn invalid_session_status() -> i32 { Codecs.invalid_session_status() }
+    fn release_video_packet(token: frame.Token) { Codecs.release_video_packet(token) }
+    fn open_audio(config: codec.AudioConfig) -> codec.AudioSession fails { codec.Error } { Codecs.open_audio(config)? }
+    fn priming_frames(s: codec.AudioSession) -> u32 { Codecs.priming_frames(s) }
+    fn submit_pcm(mut s: codec.AudioSession, samples: [f32], frames: u32, channels: u8, pts: i64, epoch: u64) fails { codec.Error } {
+        Codecs.submit_pcm(mut s, samples, frames, channels, pts, epoch)?
+    }
+    fn release_audio_packet(token: frame.Token) { Codecs.release_audio_packet(token) }
+    fn camera_allowed() -> bool { true }
+    fn screen_allowed(_window: bool) -> bool { true }
+}
+
+priv struct OpenRecord { device_id: str, owner: str, pid: u32, excluded: Vec<str> }
+
+priv layer CaptureSpy(log: std.sync.Shared<std.sync.Mutex<Vec<OpenRecord>>>): capture.Capture needs { capture.Capture } {
+    fn list_devices() -> Vec<capture.DeviceInfo> fails { capture.Error } { capture.Capture.list_devices()? }
+    fn open(config: capture.Config) -> capture.Source fails { capture.Error } {
+        log.with_mutex { mut rows =>
+            rows.push(OpenRecord { device_id: config.device_id.clone(), owner: config.expected_owner.clone(),
+                pid: config.expected_pid, excluded: config.excluded_app_ids.clone() })
+        }
+        capture.Capture.open(config)?
+    }
+    fn poll(mut s: capture.Source) -> Option<capture.Item> fails { capture.Error } { capture.Capture.poll(mut s)? }
+    fn release(mut s: capture.Source, token: frame.Token) fails { capture.Error } { capture.Capture.release(mut s, token)? }
+    fn health(s: capture.Source) -> capture.Health fails { capture.Error } { capture.Capture.health(s)? }
+    fn set_epoch(mut s: capture.Source, epoch: u64) fails { capture.Error } { capture.Capture.set_epoch(mut s, epoch)? }
+    fn set_paused(mut s: capture.Source, paused: bool) fails { capture.Error } { capture.Capture.set_paused(mut s, paused)? }
+    fn close(move s: capture.Source) { capture.Capture.close(move s) }
+}
+
+test "window resolution skips hidden rows unless named, prefers exact matches and enforces handles" {
+    let mac_windows = isocast.proto.items(isocast.proto.parse_json(r#"[
+        {"id":101,"device":"window:101","app":"Secret","bundle_id":"com.example.secret","title":"Vault","width":1200,"height":800,"pid":501},
+        {"id":102,"device":"window:102","app":"Helper","bundle_id":"com.example.secret.helper","title":"Popup","width":400,"height":300,"pid":502},
+        {"id":103,"device":"window:103","app":"Notes","bundle_id":"com.apple.Notes","title":"Draft","width":800,"height":600,"pid":601},
+        {"id":104,"device":"window:104","app":"Notes","bundle_id":"com.apple.Notes","title":"Draft","width":1000,"height":700,"pid":601},
+        {"id":105,"device":"window:105","app":"","bundle_id":"","title":"Ghost","width":900,"height":900,"pid":701}
+    ]"#)?)
+    let hidden_mac: Vec<isocast.proto.HiddenApp> = [isocast.proto.HiddenApp { id: "com.example.secret", name: "Secret" }]
+
+    // Largest matching non-hidden window wins with pinned owner and pid.
+    let picked = resolve_window_from_list(mac_windows, "Notes", "Draft", hidden_mac, "macos")
+    assert picked == .Some(ResolvedWindow { device: "window:104", owner: "com.apple.Notes", app_name: "Notes", pid: 601 })
+    assert resolve_window_from_list(mac_windows, "com.apple.Notes", "", hidden_mac, "macos") == picked
+
+    // A window source that explicitly names the hidden app still resolves beside a display hiding it.
+    let own_by_name = resolve_window_from_list(mac_windows, "Secret", "", hidden_mac, "macos")
+    let own_by_id = resolve_window_from_list(mac_windows, "com.example.secret", "", hidden_mac, "macos")
+    let expected_secret = ResolvedWindow { device: "window:101", owner: "com.example.secret", app_name: "Secret", pid: 501 }
+    assert own_by_name == .Some(expected_secret.clone()) && own_by_id == .Some(expected_secret.clone())
+
+    // An entry with no stored name is refused at capture by app name (only its bundle id names it).
+    let nameless: Vec<isocast.proto.HiddenApp> = [isocast.proto.HiddenApp { id: "com.example.secret", name: "" }]
+    assert resolve_window_from_list(mac_windows, "Secret", "", nameless, "macos").is_none()
+    assert resolve_window_from_list(mac_windows, "com.example.secret", "", nameless, "macos") == .Some(expected_secret)
+
+    // Partial names, disguised helper names, dotted-bundle substrings, raw handles, blank queries and unowned windows fail closed.
+    for q in ["sec", "Helper", "apple", "window:101", "hwnd:65", "   ", "Ghost"] {
+        assert resolve_window_from_list(mac_windows, q, "", hidden_mac, "macos").is_none()
+    }
+    assert resolve_window_from_list(mac_windows, "sec", "", nameless, "macos").is_none()
+    assert resolve_window_from_list(mac_windows, "Helper", "", nameless, "macos").is_none()
+
+    // Exact match beats larger partial match, and hiding "Xcode" or "Notion Calendar" skips only the hidden app.
+    let similar = isocast.proto.items(isocast.proto.parse_json(r#"[
+        {"id":201,"device":"window:201","app":"Xcode","bundle_id":"com.apple.dt.Xcode","title":"Proj","width":1600,"height":1000,"pid":801},
+        {"id":202,"device":"window:202","app":"Code","bundle_id":"com.microsoft.VSCode","title":"main.rs","width":1200,"height":800,"pid":802},
+        {"id":203,"device":"window:203","app":"Notion Calendar","bundle_id":"com.cron.electron","title":"Week","width":1400,"height":900,"pid":803},
+        {"id":204,"device":"window:204","app":"Notion","bundle_id":"notion.id","title":"Docs","width":1000,"height":700,"pid":804}
+    ]"#)?)
+    let hide_similar: Vec<isocast.proto.HiddenApp> = [
+        isocast.proto.HiddenApp { id: "com.apple.dt.Xcode", name: "Xcode" },
+        isocast.proto.HiddenApp { id: "com.cron.electron", name: "Notion Calendar" },
+    ]
+    let code_win = ResolvedWindow { device: "window:202", owner: "com.microsoft.VSCode", app_name: "Code", pid: 802 }
+    let notion_win = ResolvedWindow { device: "window:204", owner: "notion.id", app_name: "Notion", pid: 804 }
+    assert resolve_window_from_list(similar, "Code", "", [], "macos") == .Some(code_win.clone())
+    assert resolve_window_from_list(similar, "Code", "", hide_similar, "macos") == .Some(code_win)
+    assert resolve_window_from_list(similar, "Notion", "", hide_similar, "macos") == .Some(notion_win)
+    // When Code is closed and only hidden Xcode remains, "Code" must not fall through to Xcode.
+    let only_xcode = isocast.proto.items(isocast.proto.parse_json(r#"[
+        {"id":201,"device":"window:201","app":"Xcode","bundle_id":"com.apple.dt.Xcode","title":"Proj","width":1600,"height":1000,"pid":801}
+    ]"#)?)
+    assert resolve_window_from_list(only_xcode, "Code", "", hide_similar, "macos").is_none()
+
+    // Duplicate window handles fail closed as ambiguous.
+    let dup = isocast.proto.items(isocast.proto.parse_json(r#"[
+        {"id":104,"device":"window:104","app":"Notes","bundle_id":"com.apple.Notes","title":"Draft","width":1000,"height":700,"pid":601},
+        {"id":104,"device":"window:104","app":"Other","bundle_id":"com.example.other","title":"Other","width":500,"height":500,"pid":602}
+    ]"#)?)
+    assert resolve_window_from_list(dup, "Notes", "", [], "macos").is_none()
+
+    // Windows resolution: full path, executable file name, stem and largest/exact-title/lowest-handle tie-break.
+    let win_windows = isocast.proto.items(isocast.proto.parse_json(r#"[
+        {"id":4096,"device":"hwnd:1000","app":"python","bundle_id":"C:\\Python312\\python.exe","title":"Fixture Window","width":640,"height":360,"pid":2001},
+        {"id":8192,"device":"hwnd:2000","app":"python","bundle_id":"C:\\Python312\\python.exe","title":"Fixture Window Extra","width":640,"height":360,"pid":2002},
+        {"id":12288,"device":"hwnd:3000","app":"Secret","bundle_id":"C:\\Apps\\Secret.exe","title":"Inbox","width":1000,"height":700,"pid":2003}
+    ]"#)?)
+    let hidden_win: Vec<isocast.proto.HiddenApp> = [isocast.proto.HiddenApp { id: "C:\\Apps\\Secret.exe", name: "Secret" }]
+    let exact = resolve_window_from_list(win_windows, "python.exe", "Fixture Window", hidden_win, "windows")
+    assert exact == .Some(ResolvedWindow { device: "hwnd:1000", owner: "C:\\Python312\\python.exe", app_name: "python", pid: 2001 })
+    assert resolve_window_from_list(win_windows, "C:\\Python312\\python.exe", "Fixture", hidden_win, "windows") == exact
+    // Explicit selector for Secret still works; partial selector, raw handle and title fallback fail closed.
+    assert resolve_window_from_list(win_windows, "Secret", "", hidden_win, "windows") ==
+        .Some(ResolvedWindow { device: "hwnd:3000", owner: "C:\\Apps\\Secret.exe", app_name: "Secret", pid: 2003 })
+    for q in ["sec", "hwnd:3000", "Inbox"] {
+        assert resolve_window_from_list(win_windows, q, "", hidden_win, "windows").is_none()
+    }
+}
+
+test "status and unrelated edits skip inventory while live window auth and rebind keep unrelated feeds open" {
+    let inv_doc = isocast.proto.parse_json(r#"{"windows":[
+        {"id":101,"device":"window:101","app":"Secret","bundle_id":"com.example.secret","title":"Vault","width":1200,"height":800,"pid":500},
+        {"id":102,"device":"window:102","app":"Popout","bundle_id":"com.example.secret.helper","title":"Key","width":500,"height":400,"pid":501},
+        {"id":104,"device":"window:104","app":"Notes","bundle_id":"com.apple.Notes","title":"Draft","width":1000,"height":700,"pid":601}
+    ]}"#)?
+    let inv = std.sync.Shared.new_mutex(inv_doc)
+    defer std.sync.Shared.release_mutex(move inv)
+    let counts = std.sync.Shared.new_mutex(HostCounts {})
+    defer std.sync.Shared.release_mutex(move counts)
+    let opens = std.sync.Shared.new_mutex<Vec<OpenRecord>>([])
+    defer std.sync.Shared.release_mutex(move opens)
+
+    provide { std.sys.MemFs, Host.Disabled, MockWindowHost(inv, counts, r#"{"id":"com.example.secret","name":"Vault"}"#) } {
+        let cfg = Settings { os: "macos", home: "", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        let book = Book { dir: "/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+        let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"Live","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"tone","kind":"tone"},{"id":"desk","kind":"display","hidden_apps":[{"id":"com.example.secret"}]}],"scenes":[{"id":"main","items":[{"source":"desk"}]}],"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}}}"#)?
+        let s = Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup), pinned: true }
+        remember_hidden(mut s)
+        let mcp = isocast.proto.Caller.LocalMcp { client: "test" }
+        let cli = isocast.proto.attributed(.LocalPerson { by: "local" }, "cli")
+        let notes: Vec<str> = []
+
+        // status, cover, switch_scene, hide_app, start without setup and unrelated edits must make zero inventory or find_app calls.
+        for (method, params_json) in [
+            ("status", "{}"),
+            ("cover", r#"{"on":true}"#),
+            ("switch_scene", r#"{"scene":"main"}"#),
+            ("start", "{}"),
+            ("hide_app", r#"{"app":"com.example.other"}"#),
+            ("apply", r#"{"revision":0,"patch":{"sources":[{"id":"tone","audio":{"muted":true}}]}}"#),
+        ] {
+            let req = isocast.proto.Request { method: method.clone(), params: isocast.proto.parse_json(params_json)? }
+            let _ = prepare_install_live(s, mcp, mut req, mut notes)?
+        }
+        counts.with_mutex { c => assert c.inventory == 0 && c.find_app == 0 }
+
+        // A request signed by the app or CLI is exempt from hidden-app window refusal and makes no inventory call.
+        let cli_req = isocast.proto.Request { method: "apply",
+            params: isocast.proto.parse_json(r#"{"revision":0,"patch":{"sources":[{"id":"own","kind":"window","app":"com.example.secret"}]}}"#)? }
+        let _ = prepare_install_live(s, cli, mut cli_req, mut notes)?
+        counts.with_mutex { c => assert c.inventory == 0 && c.find_app == 0 }
+
+        // An MCP request adding a window source resolves live inventory and find_app and refuses hidden matches.
+        for bad in [
+            r#"{"revision":0,"patch":{"sources":[{"id":"obs","kind":"window","app":"vau"}]}}"#,
+            r#"{"revision":0,"patch":{"sources":[{"id":"obs","kind":"window","app":"Popout"}]}}"#,
+            r#"{"revision":0,"patch":{"sources":[{"id":"obs","kind":"window","app":"com.example.secret.child"}]}}"#,
+            r#"{"revision":0,"patch":{"sources":[{"id":"obs","kind":"window","app":"Notes","device":"window:101"}]}}"#,
+        ] {
+            let req = isocast.proto.Request { method: "apply", params: isocast.proto.parse_json(bad)? }
+            assert (try prepare_install_live(s, mcp, mut req, mut notes)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+        }
+        counts.with_mutex { c => assert c.inventory > 0 && c.find_app > 0 }
+
+        // A non-hidden window source is permitted for MCP.
+        let ok_req = isocast.proto.Request { method: "apply",
+            params: isocast.proto.parse_json(r#"{"revision":0,"patch":{"sources":[{"id":"obs","kind":"window","app":"Notes"}]}}"#)? }
+        let auth = prepare_install_live(s, mcp, mut ok_req, mut notes)?
+        let applied = isocast.control.handle_rpc(mut s.ctl, auth, ok_req, 0, 0)
+        assert applied.reply is .Immediate(msg) && !msg.contains("error")
+
+        // Capture open, live hide_app keeping unrelated & explicitly-named window feeds open, and rebind enforcement.
+        let windows_sim = capture.Simulation.new(31020, [])
+        defer windows_sim.close()
+        let covers = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move covers)
+        provide { reactor.Reactor.Sim(reactor.Faults {}), Codecs.Disabled, AllowScreenCodecs, capture.Capture.Sim(windows_sim), CaptureSpy(opens) } {
+            let io = reactor.Reactor.open(reactor.Config { max_conns: 16 })?
+            defer reactor.Reactor.close(move io)
+            let b = bridge(io.waker(), covers)?
+            defer release_bridge(move b)
+
+            let before_hide = isocast.proto.parse_setup(r#"{"version":1,"name":"Live","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"desk","kind":"display"},{"id":"notes","kind":"window","app":"Notes"},{"id":"secret_win","kind":"window","app":"Secret"},{"id":"helper_win","kind":"window","app":"Popout"}],"scenes":[{"id":"main","items":[{"source":"notes"},{"source":"secret_win"},{"source":"helper_win"}]}],"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}}}"#)?
+            let feeds = Vec.new_linear<VideoFeed>()
+            defer close_feeds(move feeds)
+            reconcile_video(mut feeds, video_inputs(before_hide, false))
+            let d = Demand { epoch: 1 }
+            let empty_hidden: Vec<isocast.proto.HiddenApp> = []
+
+            // Open all three window feeds before Secret is hidden.
+            pull_video(b, mut feeds, "macos", before_hide, d, 0, empty_hidden)
+            assert feeds[0].stream.is_some() && feeds[1].stream.is_some() && feeds[2].stream.is_some()
+            assert windows_sim.live() == 3
+
+            // Hiding Secret on the display keeps the unrelated Notes feed AND the explicit Secret window open,
+            // while closing the Popout helper feed whose resolved owner became disallowed.
+            let after_hide = isocast.proto.parse_setup(r#"{"version":1,"name":"Live","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"desk","kind":"display","hidden_apps":[{"id":"com.example.secret","name":"Secret"}]},{"id":"notes","kind":"window","app":"Notes"},{"id":"secret_win","kind":"window","app":"Secret"},{"id":"helper_win","kind":"window","app":"Popout"}],"scenes":[{"id":"main","items":[{"source":"notes"},{"source":"secret_win"},{"source":"helper_win"}]}],"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}}}"#)?
+            let live_hidden = setup_hidden_apps(after_hide, [])
+            reconcile_video(mut feeds, video_inputs(after_hide, false))
+            enforce_window_hidden(mut feeds, live_hidden, "macos")
+            assert feeds[0].stream.is_some() && feeds[1].stream.is_some() && feeds[2].stream.is_none()
+            assert windows_sim.live() == 2
+
+            // Existing Secret window source reopens with com.example.secret omitted from its own exclusions,
+            // while other hidden apps stay excluded.
+            let with_mail: Vec<isocast.proto.HiddenApp> = [
+                isocast.proto.HiddenApp { id: "com.example.secret", name: "Secret" },
+                isocast.proto.HiddenApp { id: "com.example.mail", name: "Mail" },
+            ]
+            stop_feed(mut feeds[1])
+            feeds[1].retry = 0
+            pull_video(b, mut feeds, "macos", after_hide, d, 3 * mediatime.TICKS_PER_SEC, with_mail)
+            assert feeds[1].stream.is_some()
+            opens.with_mutex { rows =>
+                let last = rows[rows.len() - 1]
+                assert last.device_id == "window:101" && last.owner == "com.example.secret"
+                assert last.pid == 500 && last.excluded == ["com.example.mail"]
+            }
+
+            // Rebind check: Notes disconnects and inventory points "Notes" at a hidden child bundle -> refused.
+            stop_feed(mut feeds[0])
+            feeds[0].retry = 0
+            inv.with_mutex { mut v =>
+                v = isocast.proto.parse_json(r#"{"windows":[{"id":109,"device":"window:109","app":"Notes","bundle_id":"com.example.secret.notes","title":"Draft","width":1000,"height":700,"pid":909}]}"#)?
+            }
+            let open_before = opens.with_mutex { rows => rows.len() }
+            pull_video(b, mut feeds, "macos", after_hide, d, 6 * mediatime.TICKS_PER_SEC, live_hidden)
+            assert feeds[0].stream.is_none() && feeds[0].state == 3
+            opens.with_mutex { rows => assert rows.len() == open_before }
+
+            // Replacement non-hidden Notes window rebinds cleanly with new owner/pid and keeps Secret excluded.
+            feeds[0].retry = 0
+            inv.with_mutex { mut v =>
+                v = isocast.proto.parse_json(r#"{"windows":[{"id":112,"device":"window:112","app":"Notes","bundle_id":"com.apple.Notes","title":"Draft 2","width":1000,"height":700,"pid":777}]}"#)?
+            }
+            pull_video(b, mut feeds, "macos", after_hide, d, 9 * mediatime.TICKS_PER_SEC, live_hidden)
+            assert feeds[0].stream.is_some()
+            opens.with_mutex { rows =>
+                let last = rows[rows.len() - 1]
+                assert last.device_id == "window:112" && last.owner == "com.apple.Notes"
+                assert last.pid == 777 && last.excluded == ["com.example.secret"]
+            }
+
+            // Windows rebind path: non-hidden hwnd opens with exe owner and pins hidden exclusions.
+            let w_setup = isocast.proto.parse_setup(r#"{"version":1,"name":"Win","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"desk","kind":"display","hidden_apps":[{"id":"C:\\Apps\\Secret.exe","name":"Secret"}]},{"id":"py","kind":"window","app":"python.exe","title":"Fixture"}],"scenes":[{"id":"main","items":[{"source":"py"}]}],"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}}}"#)?
+            let w_hidden = setup_hidden_apps(w_setup, [])
+            reconcile_video(mut feeds, video_inputs(w_setup, false))
+            inv.with_mutex { mut v =>
+                v = isocast.proto.parse_json(r#"{"windows":[{"id":4096,"device":"hwnd:1000","app":"python","bundle_id":"C:\\Python312\\python.exe","title":"Fixture","width":640,"height":360,"pid":2001}]}"#)?
+            }
+            pull_video(b, mut feeds, "windows", w_setup, d, 12 * mediatime.TICKS_PER_SEC, w_hidden)
+            assert (feeds.any { f => f.spec.id == "py" && f.stream.is_some() })
+            opens.with_mutex { rows =>
+                let last = rows[rows.len() - 1]
+                assert last.device_id == "hwnd:1000" && last.owner == "C:\\Python312\\python.exe"
+                assert last.pid == 2001 && last.excluded == ["C:\\Apps\\Secret.exe"]
+            }
+        }
+    }
+}
+
+test "ctl exemption, hide_app name storage, library_create switch under virtual camera and person undo" {
+    let inv_doc = isocast.proto.parse_json(r#"{"windows":[
+        {"id":101,"device":"window:101","app":"Secret","bundle_id":"com.example.secret","title":"Vault","width":1200,"height":800,"pid":500}
+    ]}"#)?
+    let inv = std.sync.Shared.new_mutex(inv_doc)
+    defer std.sync.Shared.release_mutex(move inv)
+    let counts = std.sync.Shared.new_mutex(HostCounts {})
+    defer std.sync.Shared.release_mutex(move counts)
+
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled, MockWindowHost(inv, counts, r#"{"id":"com.example.fallback","name":"Fallback"}"#) } {
+        let cfg = Settings { os: "macos", home: "", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        let book = Book { dir: "/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+        std.sys.Fs.create_dir_mode("/book", 0o700)?
+        std.sys.Fs.create_dir_mode("/book/collections", 0o700)?
+        std.sys.Fs.create_dir_mode("/book/profiles", 0o700)?
+        std.sys.Fs.create_dir_mode("/book/history", 0o700)?
+        std.sys.Fs.create_dir_mode("/book/history/objects", 0o700)?
+        atomic("/book/history/versions.jsonl", "")?
+
+        // 1. hide_app stores the app name from its live window first, then find_app.
+        let base_setup = isocast.proto.parse_setup(r#"{"version":1,"name":"Live","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"desk","kind":"display"}],"scenes":[{"id":"main","items":[{"source":"desk"}]}],"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}}}"#)?
+        let s = Server { local: 1, book, cfg: cfg.clone(), key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(base_setup), pinned: true }
+        let out = isocast.control.Outcome { reply: .Immediate("") }
+        let ctl_caller = isocast.proto.attributed(.LocalPerson { by: "local" }, "ctl")
+        let hide_live = isocast.proto.Request { method: "hide_app", params: isocast.proto.parse_json(r#"{"app":"com.example.secret","source":"desk"}"#)? }
+        let _ = visibility(mut s, mut out, ctl_caller, hide_live)?
+        let hide_disk = isocast.proto.Request { method: "hide_app", params: isocast.proto.parse_json(r#"{"app":"com.example.fallback","source":"desk"}"#)? }
+        let _ = visibility(mut s, mut out, ctl_caller, hide_disk)?
+        let stored = isocast.proto.parse_hidden_apps(s.ctl.setup.sources[0].hidden_apps)
+        assert stored == [
+            isocast.proto.HiddenApp { id: "com.example.secret", name: "Secret" },
+            isocast.proto.HiddenApp { id: "com.example.fallback", name: "Fallback" },
+        ]
+        remember_hidden(mut s)
+
+        // 2. A request signed `ctl` (the CLI default) may add a window source of a hidden app on air with no inventory scan.
+        counts.with_mutex { mut c => c = HostCounts {} }
+        let notes: Vec<str> = []
+        let ctl_add = isocast.proto.Request { method: "apply",
+            params: isocast.proto.parse_json(r#"{"revision":2,"patch":{"sources":[{"id":"own","kind":"window","app":"Secret"}]}}"#)? }
+        let ctl_auth = prepare_install_live(s, ctl_caller, mut ctl_add, mut notes)?
+        counts.with_mutex { c => assert c.inventory == 0 && c.find_app == 0 }
+        let ctl_res = isocast.control.handle_rpc(mut s.ctl, ctl_auth, ctl_add, 0, 0)
+        assert ctl_res.reply is .Immediate(msg) && !msg.contains("error")
+
+        // 3. A person's undo (`ctl`) bringing back a removed hidden-app window succeeds while MCP is refused.
+        let with_win = s.ctl.setup.raw.clone()
+        let _ = record_edit(mut s, mut out, ctl_caller, isocast.proto.object([("by", isocast.proto.string("ctl"))]))
+        let remove_win = isocast.proto.setup_patch(with_win, isocast.proto.parse_json(r#"{"sources":[{"id":"own","remove":true}]}"#)?)
+        let _ = isocast.control.apply_document(mut s.ctl, mut out, ctl_caller, remove_win, false)?
+        let _ = record_edit(mut s, mut out, ctl_caller, isocast.proto.object([("by", isocast.proto.string("ctl"))]))
+        assert s.book.error.is_empty() && s.book.log.len() == 2
+        s.demand.running = true
+        let mcp = isocast.proto.Caller.LocalMcp { client: "test" }
+        let undo_mcp = isocast.proto.Request { method: "history_undo", params: isocast.proto.object([]) }
+        let mcp_auth = prepare_install_live(s, mcp, mut undo_mcp, mut notes)?
+        assert (try history(mut s, mut out, mcp_auth, "history_undo", undo_mcp.params)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+        let undo_ctl = isocast.proto.Request { method: "history_undo", params: isocast.proto.object([]) }
+        let ctl_undo_auth = prepare_install_live(s, ctl_caller, mut undo_ctl, mut notes)?
+        let _ = history(mut s, mut out, ctl_undo_auth, "history_undo", undo_ctl.params)?
+        assert (s.ctl.setup.sources.any { src => src.id == "own" && src.kind == "window" })
+
+        // 4. library_create with switch while only the virtual camera is live and the hidden entry has no stored name.
+        let vcam_setup = isocast.proto.parse_setup(r#"{"version":1,"name":"Default","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"desk","kind":"display","hidden_apps":[{"id":"com.example.secret"}]}],"scenes":[{"id":"main","items":[{"source":"desk"}]}],"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}}}"#)?
+        let vbook = Book { dir: "/vbook", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+        std.sys.Fs.make_dir_all("/vbook/collections")?
+        std.sys.Fs.make_dir_all("/vbook/profiles")?
+        let vs = Server { local: 1, book: vbook, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(vcam_setup) }
+        // Only the virtual camera is live (no recording, stream, replay or pinned engine).
+        vs.demand.camera_out = CameraFeed { generation: 1 }
+        vs.demand.watching = 1
+        remember_hidden(mut vs)
+        assert live_output(vs) && vs.ctl.session.is_none() && !vs.demand.broadcast && !vs.demand.replaying && !vs.pinned
+        std.sys.write_text("/vbook/profiles/default.json", current_profile(vs, isocast.proto.object([])).encode())?
+        let staged_id = vs.book.lib.create(isocast.library.Create { kind: .Collection, name: "Staged" })?
+        let staged_doc = isocast.proto.parse_json(r#"{"version":1,"name":"Staged","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"desk","kind":"display","hidden_apps":[{"id":"com.example.secret"}]},{"id":"obs","kind":"window","app":"Secret"}],"scenes":[{"id":"main","items":[{"source":"obs"}]}],"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}}}"#)?
+        std.sys.write_text("/vbook/collections/$staged_id.toml", collection_text(staged_doc))?
+        // mediaio.Sim writes atomically to its own store; mirror the destination in MemFs so collection_doc reads it.
+        std.sys.write_text("/vbook/collections/copy.toml", collection_text(staged_doc))?
+        let create_params = isocast.proto.object([("kind", isocast.proto.string("collection")), ("name", isocast.proto.string("Copy")), ("copy_of", isocast.proto.string(staged_id)), ("switch", isocast.proto.value(true))])
+        let create_req = isocast.proto.Request { method: "library_create", params: create_params.clone() }
+        let checked_mcp = prepare_install_live(vs, mcp, mut create_req, mut notes)?
+        let refused = try library(mut vs, mut out, checked_mcp, "library_create", create_params)
+        assert refused is .Err(e) && e.code == isocast.proto.NOT_PERMITTED && e.message.contains("sources.obs.app")
+    }
+}

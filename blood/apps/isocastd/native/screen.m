@@ -73,7 +73,10 @@ bool iso_screen_bind(uint64_t token, const uint8_t *bytes, size_t len,
                 bool hidden = false;
                 for (id app in array(obj[@"hidden_apps"])) {
                     NSString *key = dict(app)[@"id"];
-                    if ([key isKindOfClass:NSString.class] && [key caseInsensitiveCompare:win[0]] == NSOrderedSame)
+                    NSString *target = win[0];
+                    if ([key isKindOfClass:NSString.class] && key.length && target.length >= key.length &&
+                        [target compare:key options:NSCaseInsensitiveSearch range:NSMakeRange(0, key.length)] == NSOrderedSame &&
+                        (target.length == key.length || [target characterAtIndex:key.length] == '.'))
                         hidden = true;
                 }
                 NSArray *p = array(win[1]);

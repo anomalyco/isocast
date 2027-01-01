@@ -5,18 +5,11 @@ priv struct Book {
     dir: str, log: isocast.history.Journal, lib: isocast.library.Library, roots: isocast.library.Roots,
     collection: str = "default", durable: u64 = 0, offset: u64 = 0,
     partial: bool = false, ready: bool = false, error: str = "", retry: u64 = 0,
-    settle: u64 = 0, pending: std.json.Value = .Null,
+    settle: u64 = 0, pending: std.json.Value = .Null, pending_caller: isocast.proto.Caller = .LocalPerson { by: "local" },
 }
 
 priv fn scrub(s: Server, text: str) -> str {
-    if !s.key.expose().is_empty() && std.bytes.eq(text, s.key.expose()) { return "[redacted]" }
-    let r = redact.Redactor.new()
-    let seed = std.text.from_utf8_slice(s.key.expose()) ?? ""
-    let _ = r.register(seed)
-    std.text.zeroize(mut seed)
-    let result = r.scrub(text)
-    r.clear()
-    result
+    scrub_server(s, text)
 }
 
 // Private values never enter a journal or diff. Restore only an identical
@@ -190,12 +183,12 @@ priv fn summary(s: Server, doc: str) -> str {
     "Edit setup"
 }
 
-priv fn record_edit(mut s: Server, mut out: isocast.control.Outcome, params: std.json.Value) -> std.json.Value
+priv fn record_edit(mut s: Server, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, params: std.json.Value) -> std.json.Value
     needs { std.sys.Fs, mediaio.Storage, Host } {
     s.book.settle = 0
-    if !s.book.ready { s.book.pending = params.clone(); problem(mut s, mut out); return .Null }
+    if !s.book.ready { s.book.pending = params.clone(); s.book.pending_caller = caller.clone(); problem(mut s, mut out); return .Null }
     let doc = projected(s)
-    let author = scrub(s, isocast.proto.text(params, "by", "local"))
+    let author = caller_author(s, caller, params)
     let note = scrub(s, isocast.proto.text(params, "message", ""))
     let meta = isocast.history.Metadata { collection: s.book.collection.clone(), revision: s.ctl.revision, ts_ms: Host.wall(),
         message: if note.is_empty() { summary(s, doc) } else { note.clone() }, by: author }
@@ -210,7 +203,8 @@ priv fn history_timer(mut s: Server, force: bool) needs { Host, std.sys.Fs, medi
         if !s.book.ready {
             if read_history(mut s.book) {
                 let params = s.book.pending.clone()
-                let _ = record_edit(mut s, mut out, params)
+                let actor = s.book.pending_caller.clone()
+                let _ = record_edit(mut s, mut out, actor, params)
             } else { s.book.retry = now+500 }
         } else {
             let at = s.book.durable
@@ -221,9 +215,10 @@ priv fn history_timer(mut s: Server, force: bool) needs { Host, std.sys.Fs, medi
     }
     if s.book.settle > 0 && (force || now >= s.book.settle) {
         let params = s.book.pending.clone()
-        let _ = record_edit(mut s, mut out, params)
+        let actor = s.book.pending_caller.clone()
+        let _ = record_edit(mut s, mut out, actor, params)
     }
-    for ev in out.events { for id in ev.clients { queue(mut s, id, ev.json) } }
+    queue_events(mut s, out.events)
 }
 
 priv fn changes_json(changes: Vec<isocast.history.Change>) -> std.json.Value {
@@ -271,7 +266,7 @@ priv fn history(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
         return isocast.proto.object([("changes", changes_json(changes))])
     }
     if !s.book.error.is_empty() { fail isocast.proto.invalid(s.book.error) }
-    let by = scrub(s, isocast.proto.text(params, "by", "local"))
+    let by = caller_author(s, caller, .Null)
     if method == "history_checkpoint" {
         let name = scrub(s, isocast.proto.text(params, "name", ""))
         let note = scrub(s, isocast.proto.text(params, "note", ""))
@@ -296,7 +291,7 @@ priv fn history(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
             let label = if src.name.is_empty() { src.id.clone() } else { src.name.clone() }
             notes.push(scrub(s, "$label stays muted"))
         }
-        next = preserve_hidden(s, next, false, mut notes)?
+        next = preserve_hidden_for(s, caller, next, false, mut notes)?
         if !notes.is_empty() {
             let kept = project(next, .Null, false)?
             plan.adjust(doc, kept.encode(), notes[0]) catch { err => fail history_error(err) }

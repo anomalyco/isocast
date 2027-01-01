@@ -74,6 +74,7 @@ priv struct Sample { id: u32 = 0, next: u32 = 0, time: u64 = 0, credit: u32 = 0 
 pub struct Session {
     priv cfg: Config, priv phase: State = .Induction, priv counters: Stats = Stats {}
     priv start: u64, priv now: u64, priv read: u64, priv wrote: u64
+    priv handshake_start: Option<u64> = .None
     priv remote: u32 = 0, priv challenge: u32 = 0, priv hello: Vec<u8> = Vec.new<u8>()
     priv sid: str = "", priv membership: Option<GroupMembership> = .None
     priv latency: u64, priv peer_latency: u64, priv origin: u64 = 0, priv stamp: u32 = 0
@@ -147,6 +148,57 @@ pub fn Session.new(config: Config, now: u64) -> Session fails { Error } {
     if config.mode == .Caller { hello(mut s, INDUCTION, Keys {})? }
     s
 }
+/// Construct a listener session ready to validate an incoming HSv5 conclusion
+/// against a statelessly issued cookie, with an absolute handshake deadline.
+pub fn Session.accepting(config: Config, remote: u32, now: u64) -> Session fails { Error } {
+    if config.mode != .Listener { fail .State }
+    if remote == 0 { fail .Handshake }
+    let s = Session.new(config, now)?
+    s.remote = remote
+    s.challenge = config.cookie
+    s.handshake_start = .Some(now)
+    s
+}
+/// Validate a stateless HSv4 induction datagram and return the caller socket ID.
+pub fn induction_caller(datagram: [u8], payload: u64) -> u32 fails { Error } {
+    if payload == 0 || payload > MAX_PAYLOAD { fail .Limit }
+    let p = decode(datagram)?
+    if p.destination != 0 { fail .Destination }
+    let .Handshake(h) = p.body else { fail .Handshake }
+    if h.phase != INDUCTION || h.version != 4 || h.cookie != 0 { fail .Handshake }
+    if h.socket == 0 || h.window == 0 || h.mtu < payload.to_u32() + 44 { fail .Handshake }
+    h.socket
+}
+/// Encode a stateless HSv5 induction reply carrying the host-issued cookie.
+pub fn induction_reply(config: Config, caller: u32, cipher: u16, timestamp: u32) -> Vec<u8> fails { Error } {
+    if config.mode != .Listener { fail .State }
+    if config.cookie == 0 { fail .Cookie }
+    if config.socket == 0 || config.initial > SEQ_MASK { fail .Limit }
+    if caller == 0 { fail .Handshake }
+    let h = Handshake { version: 5, phase: INDUCTION, socket: config.socket, initial: config.initial,
+        address: config.address, cookie: config.cookie, encryption: cipher }
+    Packet { timestamp, destination: caller, body: .Handshake(h) }.encode()?
+}
+/// Validate cheap non-crypto fields of an HSv5 conclusion datagram and return
+/// the caller socket ID and echoed cookie before allocating or deriving keys.
+pub fn conclusion_caller(datagram: [u8], socket: u32, payload: u64, stream_id: str, pbkeylen: u8) -> (u32, u32) fails { Error } {
+    if payload == 0 || payload > MAX_PAYLOAD { fail .Limit }
+    let p = decode(datagram)?
+    if p.destination != 0 && p.destination != socket { fail .Destination }
+    let .Handshake(h) = p.body else { fail .Handshake }
+    if h.version != 5 || h.phase != CONCLUSION || h.socket == 0 { fail .Handshake }
+    if h.window == 0 || h.mtu < payload.to_u32() + 44 { fail .Handshake }
+    if h.cookie == 0 { fail .Cookie }
+    let .Some(hs) = h.negotiation else { fail .Handshake }
+    if hs.response || hs.version < 0x010300 || (hs.flags & 0x7f) != 0x3f { fail .Handshake }
+    if !h.congestion.is_empty() && h.congestion != "live" { fail .Rejected(1013) }
+    if !stream_id.is_empty() && h.stream_id != stream_id { fail .Rejected(1014) }
+    if pbkeylen != 0 {
+        if h.key_response || h.key_material.len() < 40 { fail .EncryptionUnsupported }
+        if h.encryption != 0 && h.encryption != pbkeylen.to_u16() / 8 { fail .EncryptionUnsupported }
+    } else if h.encryption != 0 || !h.key_material.is_empty() { fail .EncryptionUnsupported }
+    (h.socket, h.cookie)
+}
 priv fn handshake(mut s: Session, p: Packet, h: Handshake) needs { Crypto } fails { Error } {
     let listen = s.cfg.mode == .Listener
     let first = listen && s.phase == .Induction && h.phase == INDUCTION
@@ -163,7 +215,9 @@ priv fn handshake(mut s: Session, p: Packet, h: Handshake) needs { Crypto } fail
     if h.socket == 0 || h.window == 0 || h.mtu < s.cfg.payload.to_u32() + 44 { fail .Handshake }
     if first {
         if h.version != 4 || h.cookie != 0 { fail .Handshake }
+        if s.remote != 0 && h.socket != s.remote { fail .Handshake }
         let offer = Crypto.exchange(.Advertise, 0, [])?
+        if s.handshake_start.is_none() { s.handshake_start = .Some(s.now) }
         s.remote = h.socket
         s.challenge = s.cfg.cookie
         hello(mut s, INDUCTION, move offer)?
@@ -202,6 +256,7 @@ priv fn handshake(mut s: Session, p: Packet, h: Handshake) needs { Crypto } fail
     if h.group.is_some() != s.cfg.group.is_some() { fail .Rejected(1015) }
     if h.group is .Some(peer) && s.cfg.group is .Some(local) &&
         (peer.strategy != local.strategy || peer.by_message != local.by_message) { fail .Rejected(1015) }
+    if listen && !s.cfg.stream_id.is_empty() && h.stream_id != s.cfg.stream_id { fail .Rejected(1014) }
     let keys = Crypto.exchange(if listen { Exchange.Respond } else { Exchange.Confirm }, h.encryption, h.key_material)?
     s.latency = std.num.max(s.latency, hs.sender_ms.to_u64() * 1000)
     s.peer_latency = std.num.max(s.peer_latency, hs.receiver_ms.to_u64() * 1000)
@@ -453,6 +508,10 @@ pub fn Session.key_update(mut s: Session, material: [u8]) fails { Error } {
 }
 pub fn Session.input(mut s: Session, now: u64, datagram: [u8]) needs { Crypto } fails { Error } {
     clock(mut s, now)?
+    if s.phase != .Connected && s.handshake_start is .Some(born) && now - born >= s.cfg.idle_us {
+        close(mut s)
+        fail .Timeout
+    }
     if datagram.len() >= 16 && (word(datagram, 0) == 0xffff_0003 || word(datagram, 0) == 0xffff_0004) {
         if word(datagram, 12) != s.cfg.socket { fail .Destination }
         let listen = s.cfg.mode == .Listener
@@ -466,7 +525,7 @@ pub fn Session.input(mut s: Session, now: u64, datagram: [u8]) needs { Crypto } 
     let p = decode(datagram)?
     if p.body is .Handshake(h) {
         handshake(mut s, p, h)?
-        s.read = now
+        if s.phase == .Connected || s.cfg.mode == .Caller { s.read = now }
         return
     }
     if p.destination != s.cfg.socket { fail .Destination }
@@ -490,7 +549,8 @@ pub fn Session.input(mut s: Session, now: u64, datagram: [u8]) needs { Crypto } 
 }
 pub fn Session.deadline(s: Session) -> Option<u64> {
     if s.phase == .Closed { return .None }
-    let due = s.read.saturating_add(s.cfg.idle_us)
+    let base = if s.phase != .Connected { s.handshake_start ?? s.read } else { s.read }
+    let due = base.saturating_add(s.cfg.idle_us)
     if s.phase != .Connected {
         if s.cfg.mode == .Caller { due = std.num.min(due, s.wrote.saturating_add(250000)) }
         return .Some(due)
@@ -505,7 +565,8 @@ pub fn Session.deadline(s: Session) -> Option<u64> {
 }
 pub fn Session.tick(mut s: Session, now: u64) fails { Error } {
     clock(mut s, now)?
-    if now - s.read >= s.cfg.idle_us { close(mut s); fail .Timeout }
+    let base = if s.phase != .Connected { s.handshake_start ?? s.read } else { s.read }
+    if now - base >= s.cfg.idle_us { close(mut s); fail .Timeout }
     if s.phase != .Connected {
         if s.cfg.mode == .Caller && now - s.wrote >= 250000 {
             let bytes = s.hello.clone()
@@ -793,5 +854,60 @@ test "receive fence drops queued and held messages, ignores old repairs and admi
         l.input(120102, c.next_datagram() ?? fail Error.State)?
         l.tick(240102)?
         assert l.next_event() is .Some(.Message(d)) && d.payload[0] == 4 && l.next_event().is_none()
+    }
+}
+
+test "listener inductions do not extend handshake deadline while caller keeps per-stage timer" {
+    provide { Crypto.Plaintext } {
+        let c1 = Session.new(Config { mode: .Caller, socket: 17, initial: 10, idle_us: 5000000 }, 0)?
+        let c2 = Session.new(Config { mode: .Caller, socket: 18, initial: 20, idle_us: 5000000 }, 0)?
+        let l = Session.new(Config { mode: .Listener, socket: 25, initial: 9, cookie: 456, idle_us: 5000000 }, 0)?
+        let ind1 = c1.next_datagram() ?? fail Error.State
+        let ind2 = c2.next_datagram() ?? fail Error.State
+        l.input(1000000, ind1)?
+        let reply1 = l.next_datagram() ?? fail Error.State
+        assert l.deadline() == .Some(6000000)
+        assert (try l.input(1500000, ind2)) is .Err(.Handshake)
+        l.input(2500000, ind1)?
+        let _ = l.next_datagram()
+        l.input(4000000, ind1)?
+        let _ = l.next_datagram()
+        l.input(5500000, ind1)?
+        let _ = l.next_datagram()
+        assert l.deadline() == .Some(6000000)
+        assert (try l.tick(5999999)).is_ok()
+        assert (try l.tick(6000000)) is .Err(.Timeout) && l.state() == .Closed
+
+        // Caller induction reply restarts the caller's handshake idle timer for conclusion.
+        c1.input(4000000, reply1)?
+        let _ = c1.next_datagram()
+        assert (try c1.tick(6000000)).is_ok() && c1.state() == .Conclusion
+        assert (try c1.tick(8999999)).is_ok()
+        assert (try c1.tick(9000000)) is .Err(.Timeout) && c1.state() == .Closed
+    }
+}
+
+test "stateless induction helpers and accepting session enforce cookie, stream_id and key policy" {
+    provide { Crypto.Plaintext } {
+        let c = Session.new(Config { mode: .Caller, socket: 31, initial: 77, stream_id: "cam1" }, 0)?
+        let ind = c.next_datagram() ?? fail Error.State
+        let caller = induction_caller(ind, LIVE_PAYLOAD)?
+        assert caller == 31
+        let cfg = Config { mode: .Listener, socket: 41, initial: 12, cookie: 98765, stream_id: "cam1" }
+        let reply = induction_reply(cfg, caller, 0, 50)?
+        c.input(100, reply)?
+        let req = c.next_datagram() ?? fail Error.State
+        assert (try conclusion_caller(req, 41, LIVE_PAYLOAD, "cam2", 0)) is .Err(.Rejected(1014))
+        assert (try conclusion_caller(req, 41, LIVE_PAYLOAD, "cam1", 16)) is .Err(.EncryptionUnsupported)
+        let (cid, offered) = conclusion_caller(req, 41, LIVE_PAYLOAD, "cam1", 0)?
+        assert cid == 31 && offered == 98765
+        let wrong_sid = Session.accepting(Config { mode: .Listener, socket: 41, initial: 12, cookie: 98765, stream_id: "cam2" }, cid, 200)?
+        assert (try wrong_sid.input(200, req)) is .Err(.Rejected(1014)) && wrong_sid.state() != .Connected
+        let ok = Session.accepting(cfg, cid, 200)?
+        ok.input(200, req)?
+        assert ok.state() == .Connected && ok.stream_id() == "cam1"
+        let rsp = ok.next_datagram() ?? fail Error.State
+        c.input(300, rsp)?
+        assert c.state() == .Connected
     }
 }

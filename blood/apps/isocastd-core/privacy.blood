@@ -40,8 +40,16 @@ priv fn remember_hidden(mut s: Server) {
     for src in s.ctl.setup.sources {
         if src.kind != "display" { continue }
         for app in isocast.proto.items(src.hidden_apps) {
-            let id = isocast.proto.text(app, "id", "")
-            if !id.is_empty() && !hidden_in(s.hidden, id) { s.hidden.push(app.clone()) }
+            let id = isocast.proto.text(app, "id", "").trim()
+            if id.is_empty() { continue }
+            let name = isocast.proto.text(app, "name", "").trim()
+            if (s.hidden.find_index { prev => std.text.eq_ignore_ascii_case(isocast.proto.text(prev, "id", ""), id) }) is .Some(i) {
+                if isocast.proto.text(s.hidden[i], "name", "").is_empty() && !name.is_empty() {
+                    s.hidden[i] = app.clone()
+                }
+            } else {
+                s.hidden.push(app.clone())
+            }
         }
     }
 }
@@ -50,26 +58,29 @@ priv fn remember_hidden(mut s: Server) {
 // Whole-document restore and newly added displays inherit the live floor.
 priv fn preserve_hidden(s: Server, doc: std.json.Value, patch: bool, mut notes: Vec<str>)
     -> std.json.Value fails { isocast.proto.RpcError } {
-    if !live_output(s) || s.hidden.is_empty() { return doc.clone() }
+    preserve_hidden_for(s, .LocalPerson { by: "local" }, doc, patch, mut notes)?
+}
+
+priv fn preserve_hidden_for(s: Server, caller: isocast.proto.Caller, doc: std.json.Value, patch: bool, mut notes: Vec<str>)
+    -> std.json.Value fails { isocast.proto.RpcError } {
+    let live = all_hidden_apps(s)
+    if !live_output(s) || live.is_empty() { return doc.clone() }
+    check_live_window_selectors(s.cfg.os, caller, s.ctl.setup.raw, doc, live, [])?
     let sources = isocast.proto.items(isocast.proto.get(doc, "sources"))
     for row in mut sources {
         let id = isocast.proto.text(row, "id", "")
         let kind = isocast.proto.text(row, "kind", "")
-        if (kind == "window" || kind == "application") && hidden_in(s.hidden, isocast.proto.text(row, "app", "")) {
-            fail isocast.proto.denied("sources.$id.app: Show the app first with unhide_app")
-        }
         if kind != "display" { continue }
         let apps = isocast.proto.items(isocast.proto.get(row, "hidden_apps"))
-        for app in s.hidden {
-            let name = isocast.proto.text(app, "id", "")
-            if hidden_in(apps, name) { continue }
+        for app in live {
+            if hidden_in(apps, app.id) { continue }
             let label = isocast.proto.text(row, "name", id)
-            let note = "$name stays hidden in $label"
+            let note = "${app.id} stays hidden in $label"
             if patch && (s.ctl.setup.sources.any { src => src.id == id && src.kind == "display" }) {
                 fail isocast.proto.denied("sources.$id.hidden_apps: $note; use unhide_app")
             }
             notes.push(note)
-            apps.push(app.clone())
+            apps.push(hidden_json_value(app))
         }
         row = isocast.proto.merge_patch(row, isocast.proto.object([("hidden_apps", isocast.proto.array(apps))]))
     }
@@ -88,8 +99,9 @@ priv fn selected_file(path: str, cfg: Settings, roots: [str], image: bool) -> Op
     if target == path { return .Some(target) }
     if leaves_root(path, target, roots) { return .None }
     // An alias before a shared folder can hide its lexical prefix. Check
-    // the parents too, so another link inside cannot lead an image out.
-    if image && !roots.is_empty() {
+    // the parents too, so another link inside cannot lead a file out.
+    let _ = image
+    if !roots.is_empty() {
         let dir = path.clone()
         while dir != "/" {
             let parent = std.path.parent_in(std.path.host_flavor(), dir) ?? return .None
@@ -103,7 +115,7 @@ priv fn selected_file(path: str, cfg: Settings, roots: [str], image: bool) -> Op
 }
 
 priv fn local_clips(before: std.json.Value, doc: std.json.Value, cfg: Settings, roots: [str]) -> std.json.Value needs { std.sys.Fs } {
-    selected_clips(before, doc, cfg, roots, cfg.os == "macos")
+    selected_clips(before, doc, cfg, roots, cfg.os == "macos" || cfg.os == "linux")
 }
 
 priv fn selected_clips(before: std.json.Value, doc: std.json.Value, cfg: Settings, roots: [str], media: bool)
@@ -173,7 +185,7 @@ priv const RESOLVED_IMAGES: str = "# isocast: resolved image paths\n"
 priv fn stored_clips(s: Server, doc: std.json.Value, path: str) -> (std.json.Value, bool) needs { std.sys.Fs } fails { Fault } {
     let text = std.sys.Fs.read_text(path) ?? fail fault("collection: cannot read clip paths")
     if text.starts_with("$RESOLVED_CLIPS$RESOLVED_IMAGES") { return (doc.clone(), false) }
-    let media = s.cfg.os == "macos" && !text.starts_with(RESOLVED_CLIPS)
+    let media = (s.cfg.os == "macos" || s.cfg.os == "linux") && !text.starts_with(RESOLVED_CLIPS)
     (selected_clips(.Null, doc, s.cfg, s.book.roots.get(), media), true)
 }
 
@@ -186,11 +198,12 @@ priv fn collection_doc(s: Server, caller: isocast.proto.Caller, path: str) -> st
 
 priv fn load_clips(mut s: Server, saved: bool, path: str) needs { std.sys.Fs, mediaio.Storage } fails { Fault } {
     let images = s.ctl.setup.sources.any { row => row.kind == "image" || row.kind == "slideshow" }
-    if s.cfg.os == "windows" || (!images && !(s.cfg.os == "macos" && (s.ctl.setup.sources.any { row => row.kind == "media" }))) { return }
+    let media = (s.cfg.os == "macos" || s.cfg.os == "linux") && (s.ctl.setup.sources.any { row => row.kind == "media" })
+    if s.cfg.os == "windows" || (!images && !media) { return }
     let (doc, upgrade) = if saved { stored_clips(s, s.ctl.setup.raw, path)? }
         else { (local_clips(.Null, s.ctl.setup.raw, s.cfg, s.book.roots.get()), false) }
     s.ctl.setup = isocast.proto.from_setup(doc) ?? fail fault("collection: invalid clip paths")
-    if images && upgrade { atomic(path, collection_text(doc)) ?? () }
+    if (images || media) && upgrade { atomic(path, collection_text(doc)) ?? () }
 }
 
 priv fn allowed_media(s: Server, caller: isocast.proto.Caller, path: str) -> bool needs { std.sys.Fs } {
@@ -244,6 +257,9 @@ priv fn target_caller(s: Server, caller: isocast.proto.Caller, doc: std.json.Val
     -> isocast.proto.Caller needs { std.sys.Fs } fails { isocast.proto.RpcError } {
     if caller is .LocalPerson { .. } { return caller.clone() }
     let limits = isocast.proto.install_limits(caller)
+    if caller is .Plugin { .. } {
+        limits.data_read = if live_plugin(s, caller) is .Some(ext) { ext.manifest.permissions.data_read.clone() } else { [] }
+    }
     if !limits.collection_only && adds_canvas(s, doc) { limits.profile_outputs = profile_outputs(s, saved_profile(s, false)?)? }
     collect_limits(s, caller, s.ctl.setup.raw, doc, true, mut limits)?
     with_limits(caller, move limits)
@@ -259,25 +275,74 @@ priv fn with_limits(caller: isocast.proto.Caller, move limits: isocast.proto.Ins
     }
 }
 
-// Check the merged document before project allocation or saving.
-priv fn prepare_install(s: Server, caller: isocast.proto.Caller, mut req: isocast.proto.Request, mut notes: Vec<str>)
-    -> isocast.proto.Caller needs { std.sys.Fs } fails { isocast.proto.RpcError } {
-    match req.method {
+priv fn is_install_method(method: str) -> bool {
+    match method {
         "apply" | "apply_checked" | "start" | "hide_app" | "unhide_app" | "history_restore" | "history_undo" |
         "library_switch" | "library_create" | "library_delete" | "library_rename" | "library_import" | "library_import_obs" | "import_obs" | "template_apply" |
         "init_setup" | "optimize" | "tune" | "hotkeys_set" | "hotkeys_input" | "canvas_add" | "canvas_set" | "canvas_remove" |
-        "stream_destination_add" | "stream_destination_set" | "stream_destination_remove" => {},
-        _ => return caller.clone(),
+        "stream_destination_add" | "stream_destination_set" | "stream_destination_remove" => true,
+        _ => false,
+    }
+}
+
+priv fn restore_request_redacted(s: Server, mut req: isocast.proto.Request) fails { isocast.proto.RpcError } {
+    let full = isocast.proto.get(req.params, "setup")
+    if full.is_object() {
+        let next = restore_redacted_value(s.ctl.setup.raw, full, "setup", "")?
+        if next != full { req.params = assigned(req.params, "setup", next) }
+    }
+    let patch = isocast.proto.get(req.params, "patch")
+    if patch.is_object() {
+        let next = restore_redacted_value(s.ctl.setup.raw, patch, "patch", "")?
+        if next != patch { req.params = assigned(req.params, "patch", next) }
+    }
+}
+
+// Check the merged document before project allocation or saving.
+priv fn prepare_install(s: Server, caller: isocast.proto.Caller, mut req: isocast.proto.Request, mut notes: Vec<str>)
+    -> isocast.proto.Caller needs { std.sys.Fs } fails { isocast.proto.RpcError } {
+    if (req.method is "plan" | "doctor" | "estimate_capacity") && !(caller is .LocalPerson { .. }) {
+        restore_request_redacted(s, mut req)?
+        return caller.clone()
+    }
+    if !is_install_method(req.method) { return caller.clone() }
+    prepare_install_with(s, caller, mut req, mut notes, all_hidden_apps(s), [])?
+}
+
+priv fn prepare_install_live(s: Server, caller: isocast.proto.Caller, mut req: isocast.proto.Request, mut notes: Vec<str>)
+    -> isocast.proto.Caller needs { Host, std.sys.Fs } fails { isocast.proto.RpcError } {
+    if (req.method is "plan" | "doctor" | "estimate_capacity") && !(caller is .LocalPerson { .. }) {
+        restore_request_redacted(s, mut req)?
+        return caller.clone()
+    }
+    if !is_install_method(req.method) { return caller.clone() }
+    let (enriched, windows) = resolve_hidden_context(s, caller, req)
+    prepare_install_with(s, caller, mut req, mut notes, enriched, windows)?
+}
+
+priv fn prepare_install_with(s: Server, caller: isocast.proto.Caller, mut req: isocast.proto.Request, mut notes: Vec<str>,
+    enriched_hidden: Vec<isocast.proto.HiddenApp>, windows: Vec<std.json.Value>)
+    -> isocast.proto.Caller needs { std.sys.Fs } fails { isocast.proto.RpcError } {
+    if !(caller is .LocalPerson { .. }) && (req.method is "apply" | "apply_checked" | "start" | "optimize" | "tune") {
+        restore_request_redacted(s, mut req)?
     }
     let change = req.method == "apply" || req.method == "apply_checked"
     let full = isocast.proto.get(req.params, "setup")
     let patch = isocast.proto.get(req.params, "patch")
     let replacement = req.method == "start" && !full.is_null()
     let direct = change || replacement
-    let limits = isocast.proto.InstallLimits { no_exclusions: s.cfg.os != "macos" && s.cfg.screen_script.is_empty() &&
-        (live_output(s) || !patch.is_null() || req.method == "hide_app") }
+    let plugin_read = if caller is .Plugin { .. } {
+        if live_plugin(s, caller) is .Some(ext) { ext.manifest.permissions.data_read.clone() } else { [] }
+    } else { [] }
+    let limits = isocast.proto.InstallLimits {
+        no_exclusions: s.cfg.os != "macos" && s.cfg.screen_script.is_empty() &&
+            (live_output(s) || !patch.is_null() || req.method == "hide_app"),
+        data_read: plugin_read,
+    }
     if live_output(s) && req.method != "unhide_app" {
-        limits.hidden = [isocast.proto.text(app, "id", "") for app in s.hidden]
+        let base = all_hidden_apps(s)
+        limits.hidden = [app.id.clone() for app in base]
+        limits.hidden_apps = enriched_hidden.clone()
     }
     let doc = s.ctl.setup.raw.clone()
     if direct {
@@ -293,7 +358,10 @@ priv fn prepare_install(s: Server, caller: isocast.proto.Caller, mut req: isocas
             }
         }
         let next = if caller is .LocalPerson { .. } { local_clips(s.ctl.setup.raw, doc, s.cfg, s.book.roots.get()) } else { doc.clone() }
-        if !limits.hidden.is_empty() { next = preserve_hidden(s, next, !patch.is_null(), mut notes)? }
+        if !limits.hidden.is_empty() || !limits.hidden_apps.is_empty() {
+            check_live_window_selectors(s.cfg.os, caller, s.ctl.setup.raw, next, limits.hidden_apps, windows)?
+            next = preserve_hidden_for(s, caller, next, !patch.is_null(), mut notes)?
+        }
         if next != doc {
             let params = isocast.proto.merge_patch(req.params, isocast.proto.object([("patch", .Null), ("setup", .Null)]))
             req.params = assigned(params, "setup", next)
@@ -322,7 +390,7 @@ priv fn prepare_install(s: Server, caller: isocast.proto.Caller, mut req: isocas
         for part in ["setup", "profile", "collection"] {
             let candidate = isocast.proto.get(req.params, part)
             if candidate.is_null() { continue }
-            if !(caller is .LocalPerson { .. }) { collect_limits(s, caller, .Null, candidate, true, mut limits)? }
+            if !(caller is .LocalPerson { .. }) { let _ = restore_redacted_value(.Null, candidate, part, "")?; collect_limits(s, caller, .Null, candidate, true, mut limits)? }
             else { req.params = assigned(req.params, part, local_clips(.Null, candidate, s.cfg, s.book.roots.get())) }
         }
     }
@@ -333,12 +401,14 @@ priv fn prepare_install(s: Server, caller: isocast.proto.Caller, mut req: isocas
 }
 
 priv fn visibility(mut s: Server, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, req: isocast.proto.Request)
-    -> std.json.Value fails { isocast.proto.RpcError } {
+    -> std.json.Value needs { Host, std.sys.Fs } fails { isocast.proto.RpcError } {
     let hide = req.method == "hide_app"
     let id = isocast.proto.text(req.params, "app", "")
     let key = isocast.proto.text(req.params, "source", "")
     if !hide && !(caller is .LocalPerson { .. }) { fail isocast.proto.denied("unhide_app: requires a local person") }
     if id.is_empty() || id.len() > 255 || id.contains("\u{0}") { fail isocast.proto.invalid("app: expected a bundle identifier") }
+    let resolved_name = if hide { resolve_hide_app_name(s.cfg.os, id) } else { "" }
+    let entry = hidden_json_value(isocast.proto.HiddenApp { id: id.clone(), name: resolved_name.clone() })
     let changed: Vec<std.json.Value> = []
     let rows: Vec<std.json.Value> = []
     for src in s.ctl.setup.sources {
@@ -346,10 +416,22 @@ priv fn visibility(mut s: Server, mut out: isocast.control.Outcome, caller: isoc
         if s.cfg.os != "macos" && s.cfg.screen_script.is_empty() && screen_used(s.ctl.setup, src) && s.demand.running { fail isocast.proto.invalid("source: stop screen capture before changing hidden apps") }
         let apps = isocast.proto.items(src.hidden_apps)
         if hide {
-            if !hidden_in(apps, id) { apps.push(isocast.proto.object([("id", isocast.proto.string(id))])) }
+            if (apps.find_index { app => std.text.eq_ignore_ascii_case(isocast.proto.text(app, "id", ""), id) && !isocast.proto.flag(app, "remove", false) }) is .Some(i) {
+                if !resolved_name.is_empty() && isocast.proto.text(apps[i], "name", "").is_empty() {
+                    apps[i] = entry.clone()
+                }
+            } else {
+                apps.push(entry.clone())
+            }
         } else {
-            if !hidden_in(apps, id) { continue }
-            apps = [app.clone() for app in apps if !std.text.eq_ignore_ascii_case(isocast.proto.text(app, "id", ""), id)]
+            let matched = apps.any { app =>
+                !isocast.proto.flag(app, "remove", false) &&
+                (std.text.eq_ignore_ascii_case(isocast.proto.text(app, "id", ""), id) ||
+                 (!isocast.proto.text(app, "name", "").is_empty() && std.text.eq_ignore_ascii_case(isocast.proto.text(app, "name", ""), id)))
+            }
+            if !matched { continue }
+            apps = [app.clone() for app in apps if !(std.text.eq_ignore_ascii_case(isocast.proto.text(app, "id", ""), id) ||
+                (!isocast.proto.text(app, "name", "").is_empty() && std.text.eq_ignore_ascii_case(isocast.proto.text(app, "name", ""), id)))]
         }
         rows.push(isocast.proto.object([("id", isocast.proto.string(src.id)), ("hidden_apps", isocast.proto.array(apps))]))
         changed.push(isocast.proto.object([("source", isocast.proto.string(src.id)), ("hidden_apps", isocast.proto.array(apps))]))
@@ -357,7 +439,10 @@ priv fn visibility(mut s: Server, mut out: isocast.control.Outcome, caller: isoc
     if rows.is_empty() { fail isocast.proto.invalid(if hide { "source: expected a screen" } else { "app: isn't hidden" }) }
     let doc = isocast.proto.setup_patch(s.ctl.setup.raw, isocast.proto.object([("sources", isocast.proto.array(rows))]))
     let _ = isocast.control.apply_document(mut s.ctl, mut out, caller, doc, false)?
-    if !hide { s.hidden = [app.clone() for app in s.hidden if !std.text.eq_ignore_ascii_case(isocast.proto.text(app, "id", ""), id)] }
+    if !hide {
+        s.hidden = [app.clone() for app in s.hidden if !(std.text.eq_ignore_ascii_case(isocast.proto.text(app, "id", ""), id) ||
+            (!isocast.proto.text(app, "name", "").is_empty() && std.text.eq_ignore_ascii_case(isocast.proto.text(app, "name", ""), id)))]
+    }
     isocast.proto.object([("sources", isocast.proto.array(changed)), ("revision", isocast.proto.value(s.ctl.revision))])
 }
 
@@ -489,4 +574,35 @@ test "camera-only privacy draws need a new frame after the cut, on the same feed
     assert camera_progress(draw, 13, .Some(9), 55) == .Some(false)
     assert camera_progress(draw, 12, .Some(8), 100) == .Some(false)
     assert camera_progress(draw, 12, .None, 99) == .Some(false)
+}
+
+@target(os: "linux")
+test "local media selection resolves symlinks once without leaving approved roots" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let d = std.r#test.TempDir.with_prefix("isocast-priv")?
+        defer d.close()?
+        let base = std.sys.Fs.resolve(d.path())?
+        let shared = "$base/shared"
+        let outside = "$base/outside"
+        std.sys.Fs.make_dir_all(shared)?
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.write_text("$outside/clip.mkv", "x")?
+        std.sys.write_text("$shared/in.mkv", "y")?
+        std.sys.Fs.symlink("$outside/clip.mkv", "$base/local-link.mkv")?
+        std.sys.Fs.symlink("$shared/in.mkv", "$shared/in-link.mkv")?
+        std.sys.Fs.symlink("$outside/clip.mkv", "$shared/escape-link.mkv")?
+        let cfg = Settings { os: "linux", home: base.clone(), obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "$base/plugins", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        let roots: Vec<str> = [shared.clone()]
+        let doc = isocast.proto.parse_json(
+            "{\"sources\":[{\"id\":\"a\",\"kind\":\"media\",\"files\":[\"$base/local-link.mkv\"]},{\"id\":\"b\",\"kind\":\"media\",\"files\":[\"$shared/in-link.mkv\"]},{\"id\":\"c\",\"kind\":\"media\",\"files\":[\"$shared/escape-link.mkv\"]}]}"
+        )?
+        let out = local_clips(.Null, doc, cfg, roots.view_of())
+        let rows = isocast.proto.items(isocast.proto.get(out, "sources"))
+        assert isocast.proto.strings(isocast.proto.get(rows[0], "files")) == ["$outside/clip.mkv"]
+        assert isocast.proto.strings(isocast.proto.get(rows[1], "files")) == ["$shared/in.mkv"]
+        assert isocast.proto.strings(isocast.proto.get(rows[2], "files")) == ["$shared/escape-link.mkv"]
+    }
 }

@@ -55,12 +55,62 @@ priv fn legacy_default_name() -> Option<str> needs { std.sys.Env, std.sys.Fs } f
     .None
 }
 
+priv enum SelectorKind {
+    Pin { hex: str },
+    Address,
+    Alias,
+}
+
+priv fn classify_selector(raw: str) -> SelectorKind {
+    if (try isocast.remote.Fingerprint.parse(raw)) is .Ok(pin) {
+        return .Pin { hex: pin.hex() }
+    }
+    if raw.contains("://") || raw.contains(":") || raw.contains(".") || raw.starts_with("[") || raw.ends_with("]")
+        || (try std.sys.IpAddr.parse(raw)).is_ok() {
+        return .Address
+    }
+    .Alias
+}
+
+/// Names reserved for explicit selectors cannot be claimed as engine aliases.
+priv fn is_deceptive_engine_name(name: str) -> bool {
+    let trimmed = name.trim()
+    if std.text.ascii_lower_str(trimmed) == "local" { return true }
+    !(classify_selector(trimmed) is .Alias)
+}
+
 priv fn find_v2_peer_id(path: str, name: str) -> Option<str> needs { std.sys.Fs } {
     let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, STORE_LIMIT) ?? return .None
     let .Ok(doc) = parse_doc(bytes.view_of()) else { return .None }
     let peers = doc.root().get("peers") ?? return .None
     if !peers.is_array() { return .None }
     let found = ""
+    match classify_selector(name) {
+        .Pin { hex } => {
+            let rows = peers.elems()
+            while rows.next(peers) is .Some(row) {
+                let id = j_str(row, "id")
+                if id == hex {
+                    if !found.is_empty() { return .None }
+                    found = move id
+                }
+            }
+            return if found.is_empty() { .None } else { .Some(move found) }
+        },
+        .Address => {
+            let key = endpoint_key(object([("address", js(name))])) ?? return .None
+            if key.is_empty() { return .None }
+            let rows = peers.elems()
+            while rows.next(peers) is .Some(row) {
+                if (endpoint_key(object([("address", js(j_str(row, "address")))])) ?? "") == key {
+                    if !found.is_empty() { return .None }
+                    found = j_str(row, "id")
+                }
+            }
+            return if found.is_empty() { .None } else { .Some(move found) }
+        },
+        .Alias => {},
+    }
     let rows = peers.elems()
     while rows.next(peers) is .Some(row) {
         let id = j_str(row, "id")
@@ -223,8 +273,32 @@ priv const NO_PEER: str = "no paired engine; use remote pair HOST:PORT --code-st
 priv const LEGACY_PEER: str = "engine paired with the older isocast/1 protocol; pair again with an isocast/2 engine using remote pair HOST:PORT --code-stdin"
 
 priv fn find_peer(config: Trust, name: str, id_only: bool) -> Option<u64> fails { CommandError } {
-    // An engine chooses its own name. It must not be able to shadow a pin.
+    // Treat pins and explicit addresses as typed selectors; never fall back to aliases.
     let found: Option<u64> = .None
+    match classify_selector(name) {
+        .Pin { hex } => {
+            for i in 0..config.peers.len() {
+                if text(config.peers[i], "id") == hex {
+                    if found.is_some() { fail failed("duplicate paired engine id") }
+                    found = .Some(i)
+                }
+            }
+            return found
+        },
+        .Address => {
+            if id_only { return .None }
+            let key = endpoint_key(object([("address", js(name))]))?
+            if key.is_empty() { return .None }
+            for i in 0..config.peers.len() {
+                if endpoint_key(config.peers[i])? == key {
+                    if found.is_some() { fail failed("ambiguous paired address; give the engine id") }
+                    found = .Some(i)
+                }
+            }
+            return found
+        },
+        .Alias => {},
+    }
     for i in 0..config.peers.len() {
         if text(config.peers[i], "id") == name {
             if found.is_some() { fail failed("duplicate paired engine id") }
@@ -261,11 +335,18 @@ priv fn legacy_peer(name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
     let .Ok(doc) = parse_doc(bytes.view_of()) else { return false }
     let peers = doc.root().get("peers") ?? return false
     if !peers.is_array() { return false }
+    let kind = classify_selector(name)
     let key = endpoint_key(object([("address", js(name))])) ?? ""
     let rows = peers.elems()
     while rows.next(peers) is .Some(row) {
-        if j_str(row, "id") == name || j_str(row, "name") == name { return true }
-        if !key.is_empty() && (endpoint_key(object([("address", js(j_str(row, "address")))])) ?? "") == key { return true }
+        match kind {
+            .Pin { hex } => if j_str(row, "id") == hex { return true },
+            .Address => if !key.is_empty() && (endpoint_key(object([("address", js(j_str(row, "address")))])) ?? "") == key { return true },
+            .Alias => {
+                if j_str(row, "id") == name || j_str(row, "name") == name { return true }
+                if !key.is_empty() && (endpoint_key(object([("address", js(j_str(row, "address")))])) ?? "") == key { return true }
+            },
+        }
     }
     false
 }
@@ -330,6 +411,9 @@ priv fn edit_engines(mut ctx: Ctx, path: str, op: str, name: str, imported: std.
         return object([("default", js(selected))])
     }
     let result = if op == "engines add" {
+        if is_deceptive_engine_name(text(imported, "name")) {
+            fail failed("engine name cannot look like local, a pin or an address")
+        }
         let key = endpoint_key(imported)?
         for peer in config.peers {
             if text(peer, "id") == text(imported, "id") { fail failed("engine already paired") }
@@ -357,7 +441,7 @@ priv fn edit_engines(mut ctx: Ctx, path: str, op: str, name: str, imported: std.
 }
 
 priv fn engines_command(mut ctx: Ctx, op: str, p: Params) -> u8
-    needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net }
+    needs { Native, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net }
     fails { CommandError }
 {
     let discover = arg_has(p, "discover")
@@ -371,7 +455,7 @@ priv fn engines_command(mut ctx: Ctx, op: str, p: Params) -> u8
     let name = arg_strval(p, "name")
     if op == "engines default" && name.is_empty() {
         let selected = read_default(path)?
-        if !ctx.g.json { return stdout_str("$selected\n") }
+        if !ctx.g.json { return emit_text(mut ctx, "$selected\n") }
         return emit_value(mut ctx, op, object([("default", js(selected))]), false)
     }
     if op == "engines add" || op == "engines remove" || op == "engines default" || op == "remote forget" {
@@ -407,7 +491,9 @@ priv fn engines_command(mut ctx: Ctx, op: str, p: Params) -> u8
     if !config.peers.is_empty() { msg.push("${counted(config.peers.len(), "paired engine")}, pinned identities:\n") }
     for peer in config.peers {
         let address = field(peer, "address").as_str() ?? "no saved address"
-        msg.push("  ${text(peer, "name")}  ${text(peer, "id")}  $address\n")
+        let peer_name = text(peer, "name")
+        let shown = if is_deceptive_engine_name(peer_name) { "$peer_name (alias)" } else { peer_name }
+        msg.push("  $shown  ${text(peer, "id")}  $address\n")
     }
     if !discover && msg.is_empty() { msg.push("No paired engines. Pass --discover to search the local network.\n") }
     if discover && found.is_empty() { msg.push("No engines found on the local network within $timeout s.\n") }
@@ -473,5 +559,47 @@ test "legacy non-local default fails closed unless matched in v2 or overridden" 
         // Explicit v2 default = local overrides legacy default cleanly.
         std.sys.Fs.write("$v2.default", std.bytes.of_str("local").view_of().to_vec())?
         assert read_default(v2)? == "local"
+    }
+}
+
+test "typed selectors never resolve unmatched pins or explicit addresses by alias" {
+    let other_pin = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let own_pin = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    let deceptive_pin = object([("id", js(own_pin)), ("name", js(other_pin)), ("address", js("tls://127.0.0.1:47471"))])
+    let deceptive_url = object([("id", js("dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd")),
+        ("name", js("tls://localhost:47470")), ("address", js("tls://127.0.0.1:47472"))])
+    let deceptive_host = object([("id", js("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")),
+        ("name", js("desk.local")), ("address", js("tls://127.0.0.1:47473"))])
+    let real_host = object([("id", js("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")),
+        ("name", js("Desk")), ("address", js("tls://real.local:47470"))])
+    let store = Trust { peers: [deceptive_pin, deceptive_url, deceptive_host, real_host] }
+    assert find_peer(store, other_pin, false)?.is_none()
+    assert find_peer(store, "sha256:$other_pin", false)?.is_none()
+    assert find_peer(store, own_pin, false)? == .Some(0)
+    assert find_peer(store, "sha256:$own_pin", false)? == .Some(0)
+    assert find_peer(store, "tls://localhost:47470", false)?.is_none()
+    assert find_peer(store, "desk.local", false)?.is_none()
+    assert find_peer(store, "real.local", false)? == .Some(3)
+    assert find_peer(store, "127.0.0.1:47471", false)? == .Some(0)
+    assert is_deceptive_engine_name(other_pin)
+    assert is_deceptive_engine_name("sha256:$other_pin")
+    assert is_deceptive_engine_name("tls://localhost:47470")
+    assert is_deceptive_engine_name("desk.local")
+    assert is_deceptive_engine_name("127.0.0.1:47470")
+    assert is_deceptive_engine_name("127.0.0.1")
+    assert is_deceptive_engine_name("local")
+    assert !is_deceptive_engine_name("Desk Mac")
+
+    let env = std.sys.EnvMap.from([("HOME", "/home/demo"), ("XDG_DATA_HOME", "/home/demo/.local/share")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        let v2 = store_path()
+        let v1 = default_store("isocast.json")
+        let dir = std.path.parent_in(std.path.host_flavor(), v1) ?? ""
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write("$v1.default", std.bytes.of_str(other_pin).view_of().to_vec())?
+        std.sys.Fs.write(v2, std.bytes.of_str("{\"peers\":[{\"id\":\"$own_pin\",\"name\":\"$other_pin\",\"address\":\"tls://127.0.0.1:47471\"},{\"id\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"name\":\"desk.local\",\"address\":\"tls://127.0.0.1:47473\"}]}").view_of().to_vec())?
+        assert find_v2_peer_id(v2, other_pin).is_none()
+        assert find_v2_peer_id(v2, "desk.local").is_none()
+        assert (try read_default(v2)).is_err()
     }
 }
