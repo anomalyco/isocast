@@ -1,0 +1,841 @@
+namespace layout
+
+// CSS Flexbox layout algorithm ported from MIT-licensed Taffy 0.10.1 (compute/flexbox.rs).
+
+priv struct FlexItem {
+    node: u64,
+    size_w: Option<f32>, size_h: Option<f32>,
+    min_w: Option<f32>, min_h: Option<f32>,
+    max_w: Option<f32>, max_h: Option<f32>,
+    align_self: Align,
+    overflow_hidden: bool,
+    flex_shrink: f32,
+    flex_grow: f32,
+    resolved_min_main: f32 = 0.0,
+    ins_l: Option<f32>, ins_r: Option<f32>, ins_t: Option<f32>, ins_b: Option<f32>,
+    m_l: f32, m_r: f32, m_t: f32, m_b: f32,
+    ma_l: bool, ma_r: bool, ma_t: bool, ma_b: bool,
+    p_l: f32, p_r: f32, p_t: f32, p_b: f32,
+    flex_basis: f32 = 0.0,
+    inner_flex_basis: f32 = 0.0,
+    violation: f32 = 0.0,
+    frozen: bool = false,
+    content_flex_fraction: f32 = 0.0,
+    hyp_in_w: f32 = 0.0, hyp_in_h: f32 = 0.0,
+    hyp_out_w: f32 = 0.0, hyp_out_h: f32 = 0.0,
+    tgt_w: f32 = 0.0, tgt_h: f32 = 0.0,
+    out_tgt_w: f32 = 0.0, out_tgt_h: f32 = 0.0,
+    baseline: f32 = 0.0,
+    off_main: f32 = 0.0,
+    off_cross: f32 = 0.0
+}
+
+@derive(Copy) priv struct FlexLine {
+    start: u64,
+    end: u64,
+    cross_size: f32 = 0.0,
+    offset_cross: f32 = 0.0
+}
+
+priv fn sum_axis_gaps(gap: f32, n: u64) -> f32 {
+    if n <= 1 { 0.0 } else { gap * (n - 1).to_f32() }
+}
+
+priv fn is_normal_f32(x: f32) -> bool {
+    x.is_finite() && x != 0.0
+}
+
+priv fn flex_main(w: f32, h: f32, is_row: bool) -> f32 { if is_row { w } else { h } }
+priv fn flex_cross(w: f32, h: f32, is_row: bool) -> f32 { if is_row { h } else { w } }
+priv fn flex_main_opt(w: Option<f32>, h: Option<f32>, is_row: bool) -> Option<f32> { if is_row { w } else { h } }
+priv fn flex_cross_opt(w: Option<f32>, h: Option<f32>, is_row: bool) -> Option<f32> { if is_row { h } else { w } }
+priv fn flex_main_avail(w: Avail, h: Avail, is_row: bool) -> Avail { if is_row { w } else { h } }
+priv fn flex_cross_avail(w: Avail, h: Avail, is_row: bool) -> Avail { if is_row { h } else { w } }
+priv fn flex_main_sum(l: f32, r: f32, t: f32, b: f32, is_row: bool) -> f32 { if is_row { l + r } else { t + b } }
+priv fn flex_cross_sum(l: f32, r: f32, t: f32, b: f32, is_row: bool) -> f32 { if is_row { t + b } else { l + r } }
+
+priv fn compute_flex(mut sv: Solver, node: u64, inp: LayoutInput) -> LayoutOutput {
+    if !sv_charge(mut sv, 128) { return LayoutOutput {} }
+    let s = sv.nodes[node].style
+    let pad = padding_resolve(s.padding, inp.parent_w)
+    let pad_w = pad.left + pad.right
+    let pad_h = pad.top + pad.bottom
+    let (mnw, mnh) = apply_ratio(len_resolve(s.min_w, inp.parent_w), len_resolve(s.min_h, inp.parent_h), s.aspect_ratio)
+    let (mxw, mxh) = apply_ratio(len_resolve(s.max_w, inp.parent_w), len_resolve(s.max_h, inp.parent_h), s.aspect_ratio)
+    let (csw, csh): (Option<f32>, Option<f32>) = if inp.sizing_mode is .InherentSize {
+        let (sw0, sh0) = apply_ratio(len_resolve(s.size_w, inp.parent_w), len_resolve(s.size_h, inp.parent_h), s.aspect_ratio)
+        (opt_clamp(sw0, mnw, mxw), opt_clamp(sh0, mnh, mxh))
+    } else { (.None, .None) }
+    let mmw: Option<f32> = match (mnw, mxw) { (.Some(a), .Some(b)) => if b <= a { .Some(a) } else { .None }, _ => .None }
+    let mmh: Option<f32> = match (mnh, mxh) { (.Some(a), .Some(b)) => if b <= a { .Some(a) } else { .None }, _ => .None }
+    let kw = opt_or(inp.known_w, opt_max_f(opt_or(mmw, csw), pad_w))
+    let kh = opt_or(inp.known_h, opt_max_f(opt_or(mmh, csh), pad_h))
+    if inp.run_mode is .ComputeSize {
+        if kw is .Some(w) && kh is .Some(h) { return out_size(w, h) }
+    }
+
+    let dir = s.flex_direction
+    let is_row = dir is .Row | .RowReverse
+    let is_rev = dir is .RowReverse | .ColumnReverse
+    let is_wrap = s.flex_wrap || s.flex_wrap_reverse
+    let is_wrap_rev = s.flex_wrap_reverse
+    let margin = margin_resolve_zero(s.margin, inp.parent_w)
+    let align_items = s.align_items ?? Align.Stretch
+    let align_content = s.align_content ?? Justify.Stretch
+    let justify_content = s.justify_content
+
+    let node_out_w = kw
+    let node_out_h = kh
+    let node_in_w = opt_sub_f(kw, pad_w)
+    let node_in_h = opt_sub_f(kh, pad_h)
+    let gap_w = len_resolve_or_zero(s.gap_w, opt_or(node_in_w, .Some(0.0)))
+    let gap_h = len_resolve_or_zero(s.gap_h, opt_or(node_in_h, .Some(0.0)))
+    let cont_w = 0.0f32
+    let cont_h = 0.0f32
+    let icont_w = 0.0f32
+    let icont_h = 0.0f32
+
+    // 1. Generate anonymous flex items
+    let items: Vec<FlexItem> = []
+    let n_ch = sv.nodes[node].children.len()
+    for i in 0..n_ch {
+        if !sv_charge(mut sv, 2) { return LayoutOutput {} }
+        let cid = sv.nodes[node].children[i]
+        let cs = sv.nodes[cid].style
+        if cs.display is .None || (cs.position is .Absolute) { continue }
+        let cpad = padding_resolve(cs.padding, node_in_w)
+        let cm = margin_resolve_zero(cs.margin, node_in_w)
+        let (csw0, csh0) = apply_ratio(len_resolve(cs.size_w, node_in_w), len_resolve(cs.size_h, node_in_h), cs.aspect_ratio)
+        let (cmnw, cmnh) = apply_ratio(len_resolve(cs.min_w, node_in_w), len_resolve(cs.min_h, node_in_h), cs.aspect_ratio)
+        let (cmxw, cmxh) = apply_ratio(len_resolve(cs.max_w, node_in_w), len_resolve(cs.max_h, node_in_h), cs.aspect_ratio)
+        items.push(FlexItem {
+            node: cid,
+            size_w: csw0, size_h: csh0, min_w: cmnw, min_h: cmnh, max_w: cmxw, max_h: cmxh,
+            align_self: cs.align_self ?? align_items,
+            overflow_hidden: cs.overflow_hidden,
+            flex_shrink: cs.flex_shrink, flex_grow: cs.flex_grow,
+            ins_l: len_resolve(cs.inset.left, node_in_w), ins_r: len_resolve(cs.inset.right, node_in_w),
+            ins_t: len_resolve(cs.inset.top, node_in_h), ins_b: len_resolve(cs.inset.bottom, node_in_h),
+            m_l: cm.left, m_r: cm.right, m_t: cm.top, m_b: cm.bottom,
+            ma_l: cs.margin.left is .Auto, ma_r: cs.margin.right is .Auto,
+            ma_t: cs.margin.top is .Auto, ma_b: cs.margin.bottom is .Auto,
+            p_l: cpad.left, p_r: cpad.right, p_t: cpad.top, p_b: cpad.bottom
+        })
+    }
+
+    // 2. Determine available space
+    let aw = match kw {
+        .Some(w) => Avail.Definite(w - pad_w),
+        .None => avail_sub(avail_sub(inp.avail_w, margin.left + margin.right), pad_w)
+    }
+    let ah = match kh {
+        .Some(h) => Avail.Definite(h - pad_h),
+        .None => avail_sub(avail_sub(inp.avail_h, margin.top + margin.bottom), pad_h)
+    }
+
+    // 3. Determine flex base size and hypothetical main size
+    let main_axis = if is_row { ReqAxis.Horizontal } else { ReqAxis.Vertical }
+    let cross_axis = if is_row { ReqAxis.Vertical } else { ReqAxis.Horizontal }
+    let cont_m_sum_cross = flex_cross_sum(margin.left, margin.right, margin.top, margin.bottom, is_row)
+    for idx in 0..items.len() {
+        if !sv_charge(mut sv, 2) { return LayoutOutput {} }
+        let it = items[idx]
+        let cs = sv.nodes[it.node].style
+        let cross_p = flex_cross_opt(node_in_w, node_in_h, is_row)
+        let cpw: Option<f32> = if is_row { .None } else { cross_p }
+        let cph: Option<f32> = if is_row { cross_p } else { .None }
+        let c_min_cross = opt_add_f(flex_cross_opt(it.min_w, it.min_h, is_row), cont_m_sum_cross)
+        let c_max_cross = opt_add_f(flex_cross_opt(it.max_w, it.max_h, is_row), cont_m_sum_cross)
+        let cross_av = match flex_cross_avail(aw, ah, is_row) {
+            .Definite(val) => Avail.Definite(f_clamp(cross_p ?? val, c_min_cross, c_max_cross)),
+            .MinContent => match c_min_cross { .Some(m) => Avail.Definite(m), .None => Avail.MinContent },
+            .MaxContent => match c_max_cross { .Some(m) => Avail.Definite(m), .None => Avail.MaxContent }
+        }
+        let ma_cs = if is_row { it.ma_t } else { it.ma_l }
+        let ma_ce = if is_row { it.ma_b } else { it.ma_r }
+        let m_cross_sum = flex_cross_sum(it.m_l, it.m_r, it.m_t, it.m_b, is_row)
+        let ckd_w: Option<f32> = if is_row { .None } else { it.size_w }
+        let ckd_h: Option<f32> = if is_row { it.size_h } else { .None }
+        if it.align_self is .Stretch && !ma_cs && !ma_ce && flex_cross_opt(ckd_w, ckd_h, is_row).is_none() {
+            let v = opt_sub_f(avail_opt(cross_av), m_cross_sum)
+            if is_row { ckd_h = v } else { ckd_w = v }
+        }
+        let fb_opt = len_resolve(cs.flex_basis, flex_main_opt(node_in_w, node_in_h, is_row))
+        let pref_main = flex_main_opt(it.size_w, it.size_h, is_row)
+        let fb = match opt_or(fb_opt, pref_main) {
+            .Some(v) => v,
+            .None => {
+                let mav = if flex_main_avail(aw, ah, is_row) is .MinContent { Avail.MinContent } else { Avail.MaxContent }
+                let (caw, cah) = if is_row { (mav, cross_av) } else { (cross_av, mav) }
+                measure_child_axis(mut sv, it.node, ckd_w, ckd_h, cpw, cph, caw, cah, .ContentSize, main_axis)
+            }
+        }
+        let c_pad_main = flex_main_sum(it.p_l, it.p_r, it.p_t, it.p_b, is_row)
+        fb = fmax(fb, c_pad_main)
+        let inner_fb = fb - c_pad_main
+        let style_min_main = opt_or(flex_main_opt(it.min_w, it.min_h, is_row),
+            if it.overflow_hidden { .Some(0.0f32) } else { .None })
+        let (mc_aw, mc_ah) = if is_row { (Avail.MinContent, cross_av) } else { (cross_av, Avail.MinContent) }
+        if sv_aborted(sv) { return LayoutOutput {} }
+        let mc_val = measure_child_axis(mut sv, it.node, ckd_w, ckd_h, cpw, cph, mc_aw, mc_ah, .ContentSize, main_axis)
+        if sv_aborted(sv) { return LayoutOutput {} }
+        let res_min_main = match style_min_main {
+            .Some(v) => v,
+            .None => {
+                let cl = f_min_opt(f_min_opt(mc_val, pref_main), flex_main_opt(it.max_w, it.max_h, is_row))
+                fmax(cl, c_pad_main)
+            }
+        }
+        let hyp_min = fmax(res_min_main, c_pad_main)
+        let hyp_in = f_clamp(fb, .Some(hyp_min), flex_main_opt(it.max_w, it.max_h, is_row))
+        let hyp_out = hyp_in + flex_main_sum(it.m_l, it.m_r, it.m_t, it.m_b, is_row)
+        items[idx].flex_basis = fb
+        items[idx].inner_flex_basis = inner_fb
+        items[idx].resolved_min_main = res_min_main
+        if is_row { items[idx].hyp_in_w = hyp_in; items[idx].hyp_out_w = hyp_out }
+        else { items[idx].hyp_in_h = hyp_in; items[idx].hyp_out_h = hyp_out }
+    }
+
+    // 5. Collect flex lines
+    let lines: Vec<FlexLine> = []
+    if !is_wrap {
+        lines.push(FlexLine { start: 0, end: items.len() })
+    } else {
+        let max_m = flex_main_opt(mxw, mxh, is_row)
+        let min_m = flex_main_opt(mnw, mnh, is_row)
+        let main_av = match max_m {
+            .Some(mx) => Avail.Definite(f_max_opt(avail_opt(flex_main_avail(aw, ah, is_row)) ?? mx, min_m)),
+            .None => flex_main_avail(aw, ah, is_row)
+        }
+        match main_av {
+            .MaxContent => { lines.push(FlexLine { start: 0, end: items.len() }) },
+            .MinContent => {
+                for i in 0..items.len() { lines.push(FlexLine { start: i, end: i + 1 }) }
+            },
+            .Definite(lim) => {
+                let mg = flex_main(gap_w, gap_h, is_row)
+                let cur = 0u64
+                while cur < items.len() {
+                    let line_len = 0.0f32
+                    let next = items.len()
+                    for j in cur..items.len() {
+                        let g = if j == cur { 0.0f32 } else { mg }
+                        line_len += flex_main(items[j].hyp_out_w, items[j].hyp_out_h, is_row) + g
+                        if line_len > lim && j != cur { next = j; break }
+                    }
+                    lines.push(FlexLine { start: cur, end: next })
+                    cur = next
+                }
+            }
+        }
+    }
+
+    // 5b. Determine container main size if indefinite
+    let pad_main = if is_row { pad_w } else { pad_h }
+    if flex_main_opt(node_in_w, node_in_h, is_row) is .Some(im) {
+        let om = im + pad_main
+        if is_row { icont_w = im; cont_w = om } else { icont_h = im; cont_h = om }
+    } else {
+        let mg = flex_main(gap_w, gap_h, is_row)
+        let outer_m = match flex_main_opt(node_out_w, node_out_h, is_row) {
+            .Some(v) => v,
+            .None => match flex_main_avail(aw, ah, is_row) {
+                .Definite(av_m) => {
+                    let longest = 0.0f32
+                    for line in lines {
+                        let lg = sum_axis_gaps(mg, line.end - line.start)
+                        let sum = 0.0f32
+                        for j in line.start..line.end {
+                            let it = items[j]
+                            let pm = flex_main_sum(it.p_l, it.p_r, it.p_t, it.p_b, is_row)
+                            let mm = flex_main_sum(it.m_l, it.m_r, it.m_t, it.m_b, is_row)
+                            sum += fmax(f_max_opt(it.flex_basis, flex_main_opt(it.min_w, it.min_h, is_row)) + mm, pm)
+                        }
+                        longest = fmax(longest, sum + lg)
+                    }
+                    let sz = longest + pad_main
+                    if lines.len() > 1 { fmax(sz, av_m) } else { sz }
+                },
+                .MinContent => if is_wrap {
+                    let longest = 0.0f32
+                    for line in lines {
+                        let lg = sum_axis_gaps(mg, line.end - line.start)
+                        let sum = 0.0f32
+                        for j in line.start..line.end {
+                            let it = items[j]
+                            let pm = flex_main_sum(it.p_l, it.p_r, it.p_t, it.p_b, is_row)
+                            let mm = flex_main_sum(it.m_l, it.m_r, it.m_t, it.m_b, is_row)
+                            sum += fmax(f_max_opt(it.flex_basis, flex_main_opt(it.min_w, it.min_h, is_row)) + mm, pm)
+                        }
+                        longest = fmax(longest, sum + lg)
+                    }
+                    longest + pad_main
+                } else {
+                    compute_flex_intrinsic_main(mut sv, mut items, lines, is_row, aw, ah, node_in_w, node_in_h,
+                        margin, mg, pad_main)
+                },
+                .MaxContent => {
+                    compute_flex_intrinsic_main(mut sv, mut items, lines, is_row, aw, ah, node_in_w, node_in_h,
+                        margin, mg, pad_main)
+                }
+            }
+        }
+        let om = fmax(f_clamp(outer_m, flex_main_opt(mnw, mnh, is_row), flex_main_opt(mxw, mxh, is_row)), pad_main)
+        let im = fmax(om - pad_main, 0.0)
+        if is_row {
+            cont_w = om; icont_w = im; node_in_w = .Some(im); node_out_w = .Some(om)
+            gap_w = len_resolve_or_zero(s.gap_w, .Some(im))
+        } else {
+            cont_h = om; icont_h = im; node_in_h = .Some(im); node_out_h = .Some(om)
+            gap_h = len_resolve_or_zero(s.gap_h, .Some(im))
+        }
+    }
+
+    // 6. Resolve flexible lengths (Taffy flexbox.rs:1175-1362)
+    let mg = flex_main(gap_w, gap_h, is_row)
+    let inner_main_opt = flex_main_opt(node_in_w, node_in_h, is_row)
+    for line in lines {
+        let count = line.end - line.start
+        let line_gap = sum_axis_gaps(mg, count)
+        let tot_hyp = 0.0f32
+        for j in line.start..line.end { tot_hyp += flex_main(items[j].hyp_out_w, items[j].hyp_out_h, is_row) }
+        let used_ff = line_gap + tot_hyp
+        let inner_m = inner_main_opt ?? 0.0
+        let growing = used_ff < inner_m
+        let shrinking = used_ff > inner_m
+        let exact = !growing && !shrinking
+
+        for j in line.start..line.end {
+            let hyp_in = flex_main(items[j].hyp_in_w, items[j].hyp_in_h, is_row)
+            if is_row { items[j].tgt_w = hyp_in } else { items[j].tgt_h = hyp_in }
+            let mm = flex_main_sum(items[j].m_l, items[j].m_r, items[j].m_t, items[j].m_b, is_row)
+            if exact || (items[j].flex_grow == 0.0 && items[j].flex_shrink == 0.0) ||
+               (growing && items[j].flex_basis > hyp_in) || (shrinking && items[j].flex_basis < hyp_in) {
+                items[j].frozen = true
+                if is_row { items[j].out_tgt_w = hyp_in + mm } else { items[j].out_tgt_h = hyp_in + mm }
+            }
+        }
+        if exact { continue }
+
+        let used0 = line_gap
+        for j in line.start..line.end {
+            let mm = flex_main_sum(items[j].m_l, items[j].m_r, items[j].m_t, items[j].m_b, is_row)
+            if items[j].frozen { used0 += flex_main(items[j].out_tgt_w, items[j].out_tgt_h, is_row) }
+            else { used0 += items[j].flex_basis + mm }
+        }
+        let init_free = opt_sub_f(inner_main_opt, used0) ?? 0.0
+
+        for _ in 0..count + 4 {
+            if !sv_charge(mut sv, count.saturating_mul(4).saturating_add(1)) { return LayoutOutput {} }
+            let all_f = true
+            let used = line_gap
+            let sum_g = 0.0f32
+            let sum_s = 0.0f32
+            for j in line.start..line.end {
+                let mm = flex_main_sum(items[j].m_l, items[j].m_r, items[j].m_t, items[j].m_b, is_row)
+                if items[j].frozen {
+                    used += flex_main(items[j].out_tgt_w, items[j].out_tgt_h, is_row)
+                } else {
+                    all_f = false
+                    used += items[j].flex_basis + mm
+                    sum_g += items[j].flex_grow
+                    sum_s += items[j].flex_shrink
+                }
+            }
+            if all_f { break }
+
+            let rem_opt = opt_sub_f(inner_main_opt, used)
+            let free_sp = if growing && sum_g < 1.0 {
+                f_min_opt(init_free * sum_g - line_gap, rem_opt)
+            } else if shrinking && sum_s < 1.0 {
+                f_max_opt(init_free * sum_s - line_gap, rem_opt)
+            } else {
+                rem_opt ?? (used_ff - used)
+            }
+
+            if is_normal_f32(free_sp) {
+                if growing && sum_g > 0.0 {
+                    for j in line.start..line.end {
+                        if items[j].frozen { continue }
+                        let v = items[j].flex_basis + free_sp * (items[j].flex_grow / sum_g)
+                        if is_row { items[j].tgt_w = v } else { items[j].tgt_h = v }
+                    }
+                } else if shrinking && sum_s > 0.0 {
+                    let sum_sc = 0.0f32
+                    for j in line.start..line.end {
+                        if !items[j].frozen { sum_sc += items[j].inner_flex_basis * items[j].flex_shrink }
+                    }
+                    if sum_sc > 0.0 {
+                        for j in line.start..line.end {
+                            if items[j].frozen { continue }
+                            let sc = items[j].inner_flex_basis * items[j].flex_shrink
+                            let v = items[j].flex_basis + free_sp * (sc / sum_sc)
+                            if is_row { items[j].tgt_w = v } else { items[j].tgt_h = v }
+                        }
+                    }
+                }
+            }
+
+            let tot_viol = 0.0f32
+            for j in line.start..line.end {
+                if items[j].frozen { continue }
+                let raw = flex_main(items[j].tgt_w, items[j].tgt_h, is_row)
+                let cl = fmax(f_clamp(raw, .Some(items[j].resolved_min_main), flex_main_opt(items[j].max_w, items[j].max_h, is_row)), 0.0)
+                let viol = cl - raw
+                items[j].violation = viol
+                let mm = flex_main_sum(items[j].m_l, items[j].m_r, items[j].m_t, items[j].m_b, is_row)
+                if is_row { items[j].tgt_w = cl; items[j].out_tgt_w = cl + mm }
+                else { items[j].tgt_h = cl; items[j].out_tgt_h = cl + mm }
+                tot_viol += viol
+            }
+            for j in line.start..line.end {
+                if items[j].frozen { continue }
+                if tot_viol > 0.0 { items[j].frozen = items[j].violation > 0.0 }
+                else if tot_viol < 0.0 { items[j].frozen = items[j].violation < 0.0 }
+                else { items[j].frozen = true }
+            }
+        }
+    }
+
+    if sv_aborted(sv) { return LayoutOutput {} }
+    // 7. Determine hypothetical cross size
+    let cont_main = flex_main(cont_w, cont_h, is_row)
+    for line in lines {
+        for j in line.start..line.end {
+            if !sv_charge(mut sv, 2) { return LayoutOutput {} }
+            let it = items[j]
+            let c_pad_cross = flex_cross_sum(it.p_l, it.p_r, it.p_t, it.p_b, is_row)
+            let c_min_c = flex_cross_opt(it.min_w, it.min_h, is_row)
+            let c_max_c = flex_cross_opt(it.max_w, it.max_h, is_row)
+            let c_cross = opt_max_f(opt_clamp(flex_cross_opt(it.size_w, it.size_h, is_row), c_min_c, c_max_c), c_pad_cross)
+            let c_av_c = avail_max_f(avail_clamp(flex_cross_avail(aw, ah, is_row), c_min_c, c_max_c), c_pad_cross)
+            let hyp_in_c = match c_cross {
+                .Some(v) => v,
+                .None => {
+                    let (ckw, ckh): (Option<f32>, Option<f32>) = if is_row { (.Some(it.tgt_w), c_cross) } else { (c_cross, .Some(it.tgt_h)) }
+                    let (caw, cah) = if is_row { (Avail.Definite(cont_main), c_av_c) } else { (c_av_c, Avail.Definite(cont_main)) }
+                    let m = measure_child_axis(mut sv, it.node, ckw, ckh, node_in_w, node_in_h, caw, cah, .ContentSize, cross_axis)
+                    fmax(f_clamp(m, c_min_c, c_max_c), c_pad_cross)
+                }
+            }
+            let hyp_out_c = hyp_in_c + flex_cross_sum(it.m_l, it.m_r, it.m_t, it.m_b, is_row)
+            if is_row { items[j].hyp_in_h = hyp_in_c; items[j].hyp_out_h = hyp_out_c }
+            else { items[j].hyp_in_w = hyp_in_c; items[j].hyp_out_w = hyp_out_c }
+        }
+    }
+
+    // 7b. Calculate child baselines (flex rows with >=2 baseline items)
+    if is_row {
+        for line in lines {
+            let bl_cnt = 0u64
+            for j in line.start..line.end { if items[j].align_self is .Baseline { bl_cnt += 1 } }
+            if bl_cnt <= 1 { continue }
+            for j in line.start..line.end {
+                if !(items[j].align_self is .Baseline) { continue }
+                let it = items[j]
+                let out = perform_child(mut sv, it.node, .Some(it.tgt_w), .Some(it.hyp_in_h),
+                    node_in_w, node_in_h, .Definite(cont_w), avail_set(ah, kh), .ContentSize, false, false)
+                items[j].baseline = (out.baseline_y ?? out.h) + it.m_t
+            }
+        }
+    }
+
+    // 8. Calculate cross size of each flex line
+    let pad_cross = if is_row { pad_h } else { pad_w }
+    let cross_min = flex_cross_opt(mnw, mnh, is_row)
+    let cross_max = flex_cross_opt(mxw, mxh, is_row)
+    let known_cross = flex_cross_opt(kw, kh, is_row)
+    if sv_aborted(sv) { return LayoutOutput {} }
+    if !is_wrap && known_cross.is_some() && !lines.is_empty() {
+        lines[0].cross_size = opt_max_f(opt_sub_f(opt_clamp(known_cross, cross_min, cross_max), pad_cross), 0.0) ?? 0.0
+    } else {
+        for li in 0..lines.len() {
+            let line = lines[li]
+            let max_bl = 0.0f32
+            for j in line.start..line.end { max_bl = fmax(max_bl, items[j].baseline) }
+            let cs = 0.0f32
+            for j in line.start..line.end {
+                let it = items[j]
+                let ma_cs = if is_row { it.ma_t } else { it.ma_l }
+                let ma_ce = if is_row { it.ma_b } else { it.ma_r }
+                let hoc = flex_cross(it.hyp_out_w, it.hyp_out_h, is_row)
+                let v = if it.align_self is .Baseline && !ma_cs && !ma_ce { max_bl - it.baseline + hoc } else { hoc }
+                cs = fmax(cs, v)
+            }
+            lines[li].cross_size = cs
+        }
+        if !is_wrap && !lines.is_empty() {
+            lines[0].cross_size = f_clamp(lines[0].cross_size, opt_sub_f(cross_min, pad_cross), opt_sub_f(cross_max, pad_cross))
+        }
+    }
+
+    // 9. Handle align-content: stretch
+    let cg = flex_cross(gap_w, gap_h, is_row)
+    if align_content is .Stretch && !lines.is_empty() {
+        let min_in_c = opt_max_f(opt_sub_f(opt_clamp(opt_or(known_cross, cross_min), cross_min, cross_max), pad_cross), 0.0) ?? 0.0
+        let tot_cg = sum_axis_gaps(cg, lines.len())
+        let tot_lc = tot_cg
+        for line in lines { tot_lc += line.cross_size }
+        if tot_lc < min_in_c {
+            let add = (min_in_c - tot_lc) / lines.len().to_f32()
+            for li in 0..lines.len() { lines[li].cross_size += add }
+        }
+    }
+
+    // 11. Determine used cross size of each flex item
+    for line in lines {
+        let lc = line.cross_size
+        for j in line.start..line.end {
+            let it = items[j]
+            let cs = sv.nodes[it.node].style
+            let ma_cs = if is_row { it.ma_t } else { it.ma_l }
+            let ma_ce = if is_row { it.ma_b } else { it.ma_r }
+            let cross_auto = if is_row { cs.size_h is .Auto } else { cs.size_w is .Auto }
+            let tgt_c = if it.align_self is .Stretch && !ma_cs && !ma_ce && cross_auto {
+                let max_no_ar = if is_row { len_resolve(cs.max_h, node_in_h) } else { len_resolve(cs.max_w, node_in_w) }
+                let m_csum = flex_cross_sum(it.m_l, it.m_r, it.m_t, it.m_b, is_row)
+                f_clamp(lc - m_csum, flex_cross_opt(it.min_w, it.min_h, is_row), max_no_ar)
+            } else {
+                flex_cross(it.hyp_in_w, it.hyp_in_h, is_row)
+            }
+            let out_c = tgt_c + flex_cross_sum(it.m_l, it.m_r, it.m_t, it.m_b, is_row)
+            if is_row { items[j].tgt_h = tgt_c; items[j].out_tgt_h = out_c }
+            else { items[j].tgt_w = tgt_c; items[j].out_tgt_w = out_c }
+        }
+    }
+
+    // 12. Distribute remaining free space along main axis (Taffy flexbox.rs:1660-1716)
+    let icont_main = flex_main(icont_w, icont_h, is_row)
+    for line in lines {
+        let cnt = line.end - line.start
+        let tot_mg = sum_axis_gaps(mg, cnt)
+        let used = tot_mg
+        let num_auto = 0u64
+        for j in line.start..line.end {
+            used += flex_main(items[j].out_tgt_w, items[j].out_tgt_h, is_row)
+            if is_row {
+                if items[j].ma_l { num_auto += 1 }
+                if items[j].ma_r { num_auto += 1 }
+            } else {
+                if items[j].ma_t { num_auto += 1 }
+                if items[j].ma_b { num_auto += 1 }
+            }
+        }
+        let free_sp = icont_main - used
+        if free_sp > 0.0 && num_auto > 0 {
+            let m = free_sp / num_auto.to_f32()
+            for j in line.start..line.end {
+                if is_row {
+                    if items[j].ma_l { items[j].m_l = m }
+                    if items[j].ma_r { items[j].m_r = m }
+                } else {
+                    if items[j].ma_t { items[j].m_t = m }
+                    if items[j].ma_b { items[j].m_b = m }
+                }
+            }
+        }
+        let raw_jc = justify_content ?? Justify.FlexStart
+        let jc = apply_alignment_fallback(free_sp, cnt, raw_jc, false)
+        if is_rev {
+            let step = 0u64
+            let j = line.end
+            while j > line.start {
+                j -= 1
+                items[j].off_main = compute_alignment_offset(free_sp, cnt, mg, jc, true, step == 0)
+                step += 1
+            }
+        } else {
+            for j in line.start..line.end {
+                items[j].off_main = compute_alignment_offset(free_sp, cnt, mg, jc, false, j == line.start)
+            }
+        }
+    }
+
+    // 13-14. Cross-axis auto margins & alignment
+    for line in lines {
+        let lc = line.cross_size
+        let max_bl = 0.0f32
+        for j in line.start..line.end { max_bl = fmax(max_bl, items[j].baseline) }
+        for j in line.start..line.end {
+            let fs = lc - flex_cross(items[j].out_tgt_w, items[j].out_tgt_h, is_row)
+            let ma_cs = if is_row { items[j].ma_t } else { items[j].ma_l }
+            let ma_ce = if is_row { items[j].ma_b } else { items[j].ma_r }
+            if ma_cs && ma_ce {
+                if is_row { items[j].m_t = fs / 2.0; items[j].m_b = fs / 2.0 }
+                else { items[j].m_l = fs / 2.0; items[j].m_r = fs / 2.0 }
+            } else if ma_cs {
+                if is_row { items[j].m_t = fs } else { items[j].m_l = fs }
+            } else if ma_ce {
+                if is_row { items[j].m_b = fs } else { items[j].m_r = fs }
+            } else {
+                items[j].off_cross = match items[j].align_self {
+                    .Start => 0.0,
+                    .FlexStart => if is_wrap_rev { fs } else { 0.0 },
+                    .End => fs,
+                    .FlexEnd => if is_wrap_rev { 0.0 } else { fs },
+                    .Center => fs / 2.0,
+                    .Baseline => if is_row { max_bl - items[j].baseline } else if is_wrap_rev { fs } else { 0.0 },
+                    .Stretch => if is_wrap_rev { fs } else { 0.0 }
+                }
+            }
+        }
+    }
+
+    // 15. Determine container cross size
+    let tot_cg = sum_axis_gaps(cg, lines.len())
+    let tot_lc = 0.0f32
+    for line in lines { tot_lc += line.cross_size }
+    let outer_c = fmax(f_clamp(known_cross ?? (tot_lc + tot_cg + pad_cross), cross_min, cross_max), pad_cross)
+    let inner_c = fmax(outer_c - pad_cross, 0.0)
+    if is_row { cont_h = outer_c; icont_h = inner_c } else { cont_w = outer_c; icont_w = inner_c }
+
+    if inp.run_mode is .ComputeSize { return out_size(cont_w, cont_h) }
+
+    // 16. Align flex lines per align-content
+    let free_c = inner_c - tot_lc - tot_cg
+    let ac_mode = apply_alignment_fallback(free_c, lines.len(), align_content, false)
+    if is_wrap_rev {
+        let step = 0u64
+        let li = lines.len()
+        while li > 0 {
+            li -= 1
+            lines[li].offset_cross = compute_alignment_offset(free_c, lines.len(), cg, ac_mode, true, step == 0)
+            step += 1
+        }
+    } else {
+        for li in 0..lines.len() {
+            lines[li].offset_cross = compute_alignment_offset(free_c, lines.len(), cg, ac_mode, false, li == 0)
+        }
+    }
+
+    // 17. Final layout pass
+    let tot_off_c = if is_row { pad.top } else { pad.left }
+    let line_idx = 0u64
+    while line_idx < lines.len() {
+        let li = if is_wrap_rev { lines.len() - 1 - line_idx } else { line_idx }
+        let line = lines[li]
+        let tot_off_m = if is_row { pad.left } else { pad.top }
+        let k_step = 0u64
+        let cnt = line.end - line.start
+        while k_step < cnt {
+            if !sv_charge(mut sv, 2) { return LayoutOutput {} }
+            let j = if is_rev { line.end - 1 - k_step } else { line.start + k_step }
+            let it = items[j]
+            let c_out = perform_child(mut sv, it.node, .Some(it.tgt_w), .Some(it.tgt_h),
+                node_in_w, node_in_h, .Definite(cont_w), .Definite(cont_h), .ContentSize, false, false)
+            if sv_aborted(sv) { return LayoutOutput {} }
+            let m_rel = if is_row { it.ins_l ?? (match it.ins_r { .Some(v) => -v, .None => 0.0f32 }) }
+                else { it.ins_t ?? (match it.ins_b { .Some(v) => -v, .None => 0.0f32 }) }
+            let c_rel = if is_row { it.ins_t ?? (match it.ins_b { .Some(v) => -v, .None => 0.0f32 }) }
+                else { it.ins_l ?? (match it.ins_r { .Some(v) => -v, .None => 0.0f32 }) }
+            let ms = if is_row { it.m_l } else { it.m_t }
+            let cs_m = if is_row { it.m_t } else { it.m_l }
+            let off_m = tot_off_m + it.off_main + ms + m_rel
+            let off_c = tot_off_c + it.off_cross + line.offset_cross + cs_m + c_rel
+            let inner_bl = c_out.baseline_y ?? c_out.h
+            if is_row {
+                items[j].baseline = tot_off_c + it.off_cross + line.offset_cross + cs_m + inner_bl
+                sv.unrounded[it.node] = CssLayout { x: off_m, y: off_c, w: c_out.w, h: c_out.h }
+            } else {
+                items[j].baseline = tot_off_m + it.off_main + ms + inner_bl
+                sv.unrounded[it.node] = CssLayout { x: off_c, y: off_m, w: c_out.w, h: c_out.h }
+            }
+            let sz_m = if is_row { c_out.w } else { c_out.h }
+            tot_off_m += it.off_main + flex_main_sum(it.m_l, it.m_r, it.m_t, it.m_b, is_row) + sz_m
+            k_step += 1
+        }
+        tot_off_c += line.offset_cross + line.cross_size
+        line_idx += 1
+    }
+
+    // 18. Absolutely positioned children (Taffy flexbox.rs:2136-2502)
+    for i in 0..n_ch {
+        if !sv_charge(mut sv, 2) { return LayoutOutput {} }
+        let cid = sv.nodes[node].children[i]
+        let cs = sv.nodes[cid].style
+        if cs.display is .None || !(cs.position is .Absolute) { continue }
+        let c_align = cs.align_self ?? align_items
+        let cpad = padding_resolve(cs.padding, .Some(cont_w))
+        let cpad_w = cpad.left + cpad.right
+        let cpad_h = cpad.top + cpad.bottom
+        let ml = len_resolve(cs.margin.left, .Some(cont_w))
+        let mr = len_resolve(cs.margin.right, .Some(cont_w))
+        let mt = len_resolve(cs.margin.top, .Some(cont_w))
+        let mb = len_resolve(cs.margin.bottom, .Some(cont_w))
+        let left = len_resolve(cs.inset.left, .Some(cont_w))
+        let right = len_resolve(cs.inset.right, .Some(cont_w))
+        let top = len_resolve(cs.inset.top, .Some(cont_h))
+        let bottom = len_resolve(cs.inset.bottom, .Some(cont_h))
+
+        let (sw0, sh0) = apply_ratio(len_resolve(cs.size_w, .Some(cont_w)), len_resolve(cs.size_h, .Some(cont_h)), cs.aspect_ratio)
+        let (mnw0, mnh0) = apply_ratio(len_resolve(cs.min_w, .Some(cont_w)), len_resolve(cs.min_h, .Some(cont_h)), cs.aspect_ratio)
+        let cmnw = opt_max_f(opt_or(mnw0, .Some(cpad_w)), cpad_w)
+        let cmnh = opt_max_f(opt_or(mnh0, .Some(cpad_h)), cpad_h)
+        let (cmxw, cmxh) = apply_ratio(len_resolve(cs.max_w, .Some(cont_w)), len_resolve(cs.max_h, .Some(cont_h)), cs.aspect_ratio)
+        let akw = opt_clamp(sw0, cmnw, cmxw)
+        let akh = opt_clamp(sh0, cmnh, cmxh)
+
+        if akw.is_none() && left is .Some(l) && right is .Some(r) {
+            let nw = fmax(f_sub_opt(f_sub_opt(cont_w, ml), mr) - l - r, 0.0)
+            let (w1, h1) = apply_ratio(.Some(nw), akh, cs.aspect_ratio)
+            akw = opt_clamp(w1, cmnw, cmxw)
+            akh = opt_clamp(h1, cmnh, cmxh)
+        }
+        if akh.is_none() && top is .Some(t) && bottom is .Some(bt) {
+            let nh = fmax(f_sub_opt(f_sub_opt(cont_h, mt), mb) - t - bt, 0.0)
+            let (w1, h1) = apply_ratio(akw, .Some(nh), cs.aspect_ratio)
+            akw = opt_clamp(w1, cmnw, cmxw)
+            akh = opt_clamp(h1, cmnh, cmxh)
+        }
+        let aw_c = Avail.Definite(f_clamp(cont_w, cmnw, cmxw))
+        let ah_c = Avail.Definite(f_clamp(cont_h, cmnh, cmxh))
+        let (mw, mh) = measure_child_both(mut sv, cid, akw, akh, node_in_w, node_in_h, aw_c, ah_c, .InherentSize)
+        let fw = f_clamp(akw ?? mw, cmnw, cmxw)
+        let fh = f_clamp(akh ?? mh, cmnh, cmxh)
+        let _ = perform_child(mut sv, cid, .Some(fw), .Some(fh), node_in_w, node_in_h, aw_c, ah_c, .InherentSize, false, false)
+
+        let fx = fmax(cont_w - fw - ((ml ?? 0.0) + (mr ?? 0.0)), 0.0)
+        let fy = fmax(cont_h - fh - ((mt ?? 0.0) + (mb ?? 0.0)), 0.0)
+        let ac_x = (if ml.is_none() { 1u64 } else { 0u64 }) + (if mr.is_none() { 1u64 } else { 0u64 })
+        let ac_y = (if mt.is_none() { 1u64 } else { 0u64 }) + (if mb.is_none() { 1u64 } else { 0u64 })
+        let rml = ml ?? (if ac_x > 0 { fx / ac_x.to_f32() } else { 0.0f32 })
+        let rmr = mr ?? (if ac_x > 0 { fx / ac_x.to_f32() } else { 0.0f32 })
+        let rmt = mt ?? (if ac_y > 0 { fy / ac_y.to_f32() } else { 0.0f32 })
+        let rmb = mb ?? (if ac_y > 0 { fy / ac_y.to_f32() } else { 0.0f32 })
+
+        let (sm, em) = if is_row { (left, right) } else { (top, bottom) }
+        let (sc, ec) = if is_row { (top, bottom) } else { (left, right) }
+        let c_m = if is_row { cont_w } else { cont_h }
+        let c_c = if is_row { cont_h } else { cont_w }
+        let f_m = if is_row { fw } else { fh }
+        let f_c = if is_row { fh } else { fw }
+        let pm_s = if is_row { pad.left } else { pad.top }
+        let pm_e = if is_row { pad.right } else { pad.bottom }
+        let pc_s = if is_row { pad.top } else { pad.left }
+        let pc_e = if is_row { pad.bottom } else { pad.right }
+        let rm_s = if is_row { rml } else { rmt }
+        let rm_e = if is_row { rmr } else { rmb }
+        let rc_s = if is_row { rmt } else { rml }
+        let rc_e = if is_row { rmb } else { rmr }
+
+        let om = if sm is .Some(st) { st + rm_s }
+            else if em is .Some(en) { c_m - f_m - en - rm_e }
+            else {
+                let jc = justify_content ?? Justify.Start
+                match jc {
+                    .SpaceBetween => pm_s + rm_s,
+                    .Stretch | .FlexStart => if is_rev { c_m - pm_e - f_m - rm_e } else { pm_s + rm_s },
+                    .FlexEnd => if is_rev { pm_s + rm_s } else { c_m - pm_e - f_m - rm_e },
+                    .Start => if is_rev { c_m - pm_e - f_m - rm_e } else { pm_s + rm_s },
+                    .End => if is_rev { pm_s + rm_s } else { c_m - pm_e - f_m - rm_e },
+                    .Center | .SpaceAround | .SpaceEvenly => (c_m + pm_s - pm_e - f_m + rm_s - rm_e) / 2.0
+                }
+            }
+        let oc = if sc is .Some(st) { st + rc_s }
+            else if ec is .Some(en) { c_c - f_c - en - rc_e }
+            else {
+                match c_align {
+                    .Start | .Baseline | .Stretch | .FlexStart => if is_wrap_rev { c_c - pc_e - f_c - rc_e } else { pc_s + rc_s },
+                    .End | .FlexEnd => if is_wrap_rev { pc_s + rc_s } else { c_c - pc_e - f_c - rc_e },
+                    .Center => (c_c + pc_s - pc_e - f_c + rc_s - rc_e) / 2.0
+                }
+            }
+        sv.unrounded[cid] = if is_row { CssLayout { x: om, y: oc, w: fw, h: fh } }
+            else { CssLayout { x: oc, y: om, w: fw, h: fh } }
+    }
+
+    // 19. Hidden children
+    for i in 0..n_ch {
+        if !sv_charge(mut sv, 1) { return LayoutOutput {} }
+        let cid = sv.nodes[node].children[i]
+        if sv.nodes[cid].style.display is .None {
+            sv.unrounded[cid] = CssLayout {}
+            let _ = perform_child(mut sv, cid, .None, .None, .None, .None, .MaxContent, .MaxContent, .InherentSize, false, false)
+        }
+    }
+
+    // 20. Flex container first baseline
+    let bl_y: Option<f32> = if lines.is_empty() || lines[0].start == lines[0].end {
+        .None
+    } else {
+        let pick = lines[0].start
+        for j in lines[0].start..lines[0].end {
+            if !is_row || (items[j].align_self is .Baseline) { pick = j; break }
+        }
+        let ch = items[pick]
+        let off_v = if is_row { ch.off_cross } else { ch.off_main }
+        .Some(off_v + ch.baseline)
+    }
+    LayoutOutput { w: cont_w, h: cont_h, baseline_y: bl_y }
+}
+
+priv fn compute_flex_intrinsic_main(mut sv: Solver, mut items: Vec<FlexItem>, lines: [FlexLine],
+    is_row: bool, aw: Avail, ah: Avail, node_in_w: Option<f32>, node_in_h: Option<f32>,
+    margin: Insets, mg: f32, pad_main: f32) -> f32 {
+    let main_axis = if is_row { ReqAxis.Horizontal } else { ReqAxis.Vertical }
+    let cont_m_cross = flex_cross_sum(margin.left, margin.right, margin.top, margin.bottom, is_row)
+    let cross_p = flex_cross_opt(node_in_w, node_in_h, is_row)
+    let main_sz = 0.0f32
+    for line in lines {
+        for j in line.start..line.end {
+            if !sv_charge(mut sv, 2) { return 0.0f32 }
+            let it = items[j]
+            let s_min = flex_main_opt(it.min_w, it.min_h, is_row)
+            let s_pref = flex_main_opt(it.size_w, it.size_h, is_row)
+            let s_max = flex_main_opt(it.max_w, it.max_h, is_row)
+            let cl_b = opt_max(.Some(it.flex_basis), s_pref)
+            let fb_min: Option<f32> = if it.flex_shrink == 0.0 { cl_b } else { .None }
+            let fb_max: Option<f32> = if it.flex_grow == 0.0 { cl_b } else { .None }
+            let min_m = fmax(opt_or(opt_max(s_min, fb_min), fb_min) ?? it.resolved_min_main, it.resolved_min_main)
+            let max_m = opt_or(opt_min(s_max, fb_max), fb_max) ?? std.f32.INFINITY
+            let mm = flex_main_sum(it.m_l, it.m_r, it.m_t, it.m_b, is_row)
+
+            let contrib = if s_pref is .Some(pref) && (max_m <= min_m || max_m <= pref) {
+                fmax(fmin(pref, max_m), min_m) + mm
+            } else if max_m <= min_m {
+                min_m + mm
+            } else if it.overflow_hidden {
+                it.flex_basis + mm
+            } else {
+                let c_min_c = opt_add_f(flex_cross_opt(it.min_w, it.min_h, is_row), cont_m_cross)
+                let c_max_c = opt_add_f(flex_cross_opt(it.max_w, it.max_h, is_row), cont_m_cross)
+                let c_av0 = match flex_cross_avail(aw, ah, is_row) {
+                    .Definite(v) => Avail.Definite(cross_p ?? v),
+                    other => other
+                }
+                let c_av = avail_clamp(c_av0, c_min_c, c_max_c)
+                let (caw, cah) = if is_row { (aw, c_av) } else { (c_av, ah) }
+                let ckd_w: Option<f32> = if is_row { .None } else { it.size_w }
+                let ckd_h: Option<f32> = if is_row { it.size_h } else { .None }
+                let m_cross = flex_cross_sum(it.m_l, it.m_r, it.m_t, it.m_b, is_row)
+                if it.align_self is .Stretch && flex_cross_opt(ckd_w, ckd_h, is_row).is_none() {
+                    let v = opt_sub_f(avail_opt(c_av), m_cross)
+                    if is_row { ckd_h = v } else { ckd_w = v }
+                }
+                let cm = measure_child_axis(mut sv, it.node, ckd_w, ckd_h, node_in_w, node_in_h, caw, cah, .InherentSize, main_axis) + mm
+                if is_row { fmax(f_clamp(cm, s_min, s_max), pad_main) }
+                else { fmax(f_clamp(fmax(cm, it.flex_basis), s_min, s_max), pad_main) }
+            }
+            let diff = contrib - it.flex_basis
+            items[j].content_flex_fraction = if diff > 0.0 {
+                diff / fmax(1.0, it.flex_grow)
+            } else if diff < 0.0 {
+                diff / fmax(1.0, it.flex_shrink * it.inner_flex_basis)
+            } else { 0.0f32 }
+        }
+        let sum = 0.0f32
+        for j in line.start..line.end {
+            let it = items[j]
+            let ff = it.content_flex_fraction
+            let fc = if ff > 0.0 { fmax(1.0, it.flex_grow) * ff }
+                else if ff < 0.0 { fmax(1.0, it.flex_shrink) * it.inner_flex_basis * ff }
+                else { 0.0f32 }
+            let sz = it.flex_basis + fc
+            if is_row { items[j].tgt_w = sz; items[j].out_tgt_w = sz }
+            else { items[j].tgt_h = sz; items[j].out_tgt_h = sz }
+            sum += sz
+        }
+        main_sz = fmax(main_sz, sum + sum_axis_gaps(mg, line.end - line.start))
+    }
+    main_sz + pad_main
+}

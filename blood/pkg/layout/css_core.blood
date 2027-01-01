@@ -1,0 +1,959 @@
+namespace layout
+
+// Core types, caching, leaf measurement, alignment helpers, and pixel rounding
+// ported from MIT-licensed Taffy 0.10.1 (see LICENSE-taffy).
+
+priv const MAX_CSS_NODES: u64 = 4097
+priv const MAX_CSS_DEPTH: u64 = 128
+priv const SOLVE_WORK_BUDGET: u64 = 2000000
+
+@derive(Copy, Eq) pub enum CssDisplay { Block, Flex, Grid, None }
+
+@derive(Copy, Eq) pub enum CssLeaf {
+    None,
+    Picture { has_natural: bool = false, w: f32 = 0.0, h: f32 = 0.0 },
+    Text { w: f32 = 0.0, h: f32 = 0.0 }
+}
+
+pub struct CssStyle {
+    pub display: CssDisplay = .Block,
+    pub item_is_replaced: bool = false,
+    pub overflow_hidden: bool = false,
+    pub position: Position = .Relative,
+    pub inset: Sides = Sides {},
+    pub size_w: Length = .Auto,
+    pub size_h: Length = .Auto,
+    pub min_w: Length = .Auto,
+    pub min_h: Length = .Auto,
+    pub max_w: Length = .Auto,
+    pub max_h: Length = .Auto,
+    pub aspect_ratio: Option<f32> = .None,
+    pub margin: Margin = Margin {},
+    pub padding: Margin = Margin {},
+    pub gap_w: Length = .Px(0.0),
+    pub gap_h: Length = .Px(0.0),
+    pub flex_direction: Direction = .Row,
+    pub flex_wrap: bool = false,
+    pub flex_wrap_reverse: bool = false,
+    pub flex_grow: f32 = 0.0,
+    pub flex_shrink: f32 = 1.0,
+    pub flex_basis: Length = .Auto,
+    pub justify_content: Option<Justify> = .None,
+    pub align_content: Option<Justify> = .None,
+    pub align_items: Option<Align> = .None,
+    pub align_self: Option<Align> = .None,
+    pub justify_items: Option<Align> = .None,
+    pub justify_self: Option<Align> = .None,
+    pub grid_template_columns: Vec<GridTrack> = [],
+    pub grid_template_rows: Vec<GridTrack> = [],
+    pub grid_auto_flow: GridAutoFlow = .Row,
+    pub grid_row: GridLine = GridLine {},
+    pub grid_column: GridLine = GridLine {}
+}
+
+pub struct CssNode {
+    pub style: CssStyle = CssStyle {},
+    pub leaf: CssLeaf = .None,
+    pub children: Vec<u64> = []
+}
+
+@derive(Copy, Eq) priv enum Avail { Definite(f32), MinContent, MaxContent }
+@derive(Copy, Eq) priv enum RunMode { PerformLayout, ComputeSize, PerformHiddenLayout }
+@derive(Copy, Eq) priv enum SizingMode { ContentSize, InherentSize }
+@derive(Copy, Eq) priv enum ReqAxis { Horizontal, Vertical, Both }
+
+@derive(Copy) priv struct CollapsibleMarginSet { positive: f32 = 0.0, negative: f32 = 0.0 }
+
+priv fn margin_set_from(m: f32) -> CollapsibleMarginSet {
+    if m >= 0.0 { CollapsibleMarginSet { positive: m, negative: 0.0 } }
+    else { CollapsibleMarginSet { positive: 0.0, negative: m } }
+}
+priv fn margin_set_with(s: CollapsibleMarginSet, m: f32) -> CollapsibleMarginSet {
+    if m >= 0.0 { CollapsibleMarginSet { positive: fmax(s.positive, m), negative: s.negative } }
+    else { CollapsibleMarginSet { positive: s.positive, negative: fmin(s.negative, m) } }
+}
+priv fn margin_set_merge(a: CollapsibleMarginSet, b: CollapsibleMarginSet) -> CollapsibleMarginSet {
+    CollapsibleMarginSet { positive: fmax(a.positive, b.positive), negative: fmin(a.negative, b.negative) }
+}
+priv fn margin_set_resolve(s: CollapsibleMarginSet) -> f32 { s.positive + s.negative }
+
+@derive(Copy) priv struct LayoutInput {
+    run_mode: RunMode = .PerformLayout,
+    sizing_mode: SizingMode = .InherentSize,
+    axis: ReqAxis = .Both,
+    known_w: Option<f32> = .None,
+    known_h: Option<f32> = .None,
+    parent_w: Option<f32> = .None,
+    parent_h: Option<f32> = .None,
+    avail_w: Avail = .MaxContent,
+    avail_h: Avail = .MaxContent,
+    collapse_top: bool = false,
+    collapse_bottom: bool = false
+}
+
+@derive(Copy) priv struct LayoutOutput {
+    w: f32 = 0.0,
+    h: f32 = 0.0,
+    baseline_y: Option<f32> = .None,
+    top_margin: CollapsibleMarginSet = CollapsibleMarginSet {},
+    bottom_margin: CollapsibleMarginSet = CollapsibleMarginSet {},
+    can_collapse_through: bool = false
+}
+
+priv fn out_size(w: f32, h: f32) -> LayoutOutput { LayoutOutput { w, h } }
+
+@derive(Copy) priv struct CssLayout {
+    x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, h: f32 = 0.0
+}
+
+@derive(Copy) priv struct MeasureEntry {
+    valid: bool = false,
+    known_w: Option<f32> = .None,
+    known_h: Option<f32> = .None,
+    avail_w: Avail = .MaxContent,
+    avail_h: Avail = .MaxContent,
+    w: f32 = 0.0,
+    h: f32 = 0.0
+}
+
+priv struct FinalEntry {
+    valid: bool = false,
+    known_w: Option<f32> = .None,
+    known_h: Option<f32> = .None,
+    avail_w: Avail = .MaxContent,
+    avail_h: Avail = .MaxContent,
+    out: LayoutOutput = LayoutOutput {}
+}
+
+priv struct NodeCache {
+    final_entry: FinalEntry = FinalEntry {},
+    measures: [MeasureEntry; 9] = [MeasureEntry {}; 9],
+    is_empty: bool = true
+}
+
+pub struct CssTree {
+    pub nodes: Vec<CssNode> = []
+}
+
+pub fn CssTree.new() -> CssTree { CssTree {} }
+pub fn CssTree.add(mut tree: CssTree, move node: CssNode) -> u64 {
+    let id = tree.nodes.len()
+    tree.nodes.push(move node)
+    id
+}
+
+priv struct Solver {
+    nodes: Vec<CssNode>,
+    unrounded: Vec<CssLayout>,
+    final_layouts: Vec<CssLayout>,
+    caches: Vec<NodeCache>,
+    budget: u64 = SOLVE_WORK_BUDGET,
+    abort_err: Option<Error> = .None
+}
+
+priv fn sv_aborted(sv: Solver) -> bool { sv.abort_err.is_some() }
+
+priv fn sv_abort(mut sv: Solver, err: Error) {
+    if sv.abort_err.is_none() {
+        sv.abort_err = .Some(err)
+        sv.budget = 0
+    }
+}
+
+priv fn sv_charge(mut sv: Solver, cost: u64) -> bool {
+    if sv.abort_err.is_some() { return false }
+    if cost > sv.budget {
+        sv.budget = 0
+        sv.abort_err = .Some(.BudgetExceeded)
+        return false
+    }
+    sv.budget -= cost
+    true
+}
+
+// --- Taffy math & resolution primitives ---
+
+priv fn fmax(a: f32, b: f32) -> f32 { if a.is_nan() { b } else if b.is_nan() { a } else if a > b { a } else { b } }
+priv fn fmin(a: f32, b: f32) -> f32 { if a.is_nan() { b } else if b.is_nan() { a } else if a < b { a } else { b } }
+
+priv fn opt_min(a: Option<f32>, b: Option<f32>) -> Option<f32> {
+    match (a, b) { (.Some(x), .Some(y)) => .Some(fmin(x, y)), (.Some(x), .None) => .Some(x), _ => .None }
+}
+priv fn opt_max(a: Option<f32>, b: Option<f32>) -> Option<f32> {
+    match (a, b) { (.Some(x), .Some(y)) => .Some(fmax(x, y)), (.Some(x), .None) => .Some(x), _ => .None }
+}
+priv fn opt_max_f(a: Option<f32>, b: f32) -> Option<f32> {
+    match a { .Some(x) => .Some(fmax(x, b)), .None => .None }
+}
+priv fn opt_clamp(a: Option<f32>, lo: Option<f32>, hi: Option<f32>) -> Option<f32> {
+    match a {
+        .Some(v) => .Some(f_clamp(v, lo, hi)),
+        .None => .None
+    }
+}
+priv fn f_clamp(v: f32, lo: Option<f32>, hi: Option<f32>) -> f32 {
+    let x = match hi { .Some(h) => fmin(v, h), .None => v }
+    match lo { .Some(l) => fmax(x, l), .None => x }
+}
+priv fn f_min_opt(v: f32, hi: Option<f32>) -> f32 { match hi { .Some(h) => fmin(v, h), .None => v } }
+priv fn f_max_opt(v: f32, lo: Option<f32>) -> f32 { match lo { .Some(l) => fmax(v, l), .None => v } }
+priv fn f_sub_opt(v: f32, rhs: Option<f32>) -> f32 { match rhs { .Some(r) => v - r, .None => v } }
+priv fn opt_add_f(a: Option<f32>, b: f32) -> Option<f32> { match a { .Some(x) => .Some(x + b), .None => .None } }
+priv fn opt_sub_f(a: Option<f32>, b: f32) -> Option<f32> { match a { .Some(x) => .Some(x - b), .None => .None } }
+priv fn opt_sub_opt(a: Option<f32>, b: Option<f32>) -> Option<f32> {
+    match (a, b) { (.Some(x), .Some(y)) => .Some(x - y), (.Some(x), .None) => .Some(x), _ => .None }
+}
+priv fn opt_or(a: Option<f32>, b: Option<f32>) -> Option<f32> { if a.is_some() { a } else { b } }
+
+priv fn apply_ratio(w: Option<f32>, h: Option<f32>, ratio: Option<f32>) -> (Option<f32>, Option<f32>) {
+    match ratio {
+        .Some(r) => {
+            if !r.is_finite() || r <= 0.0 { return (w, h) }
+            match (w, h) {
+                (.Some(ww), .None) => (.Some(ww), .Some(ww / r)),
+                (.None, .Some(hh)) => (.Some(hh * r), .Some(hh)),
+                _ => (w, h)
+            }
+        },
+        .None => (w, h)
+    }
+}
+
+priv fn avail_opt(a: Avail) -> Option<f32> {
+    match a { .Definite(v) => .Some(v), _ => .None }
+}
+priv fn avail_from_opt(o: Option<f32>) -> Avail {
+    match o { .Some(v) => .Definite(v), .None => .MaxContent }
+}
+priv fn avail_set(a: Avail, o: Option<f32>) -> Avail {
+    match o { .Some(v) => .Definite(v), .None => a }
+}
+priv fn avail_sub(a: Avail, x: f32) -> Avail {
+    match a { .Definite(v) => .Definite(v - x), _ => a }
+}
+priv fn avail_clamp(a: Avail, lo: Option<f32>, hi: Option<f32>) -> Avail {
+    match a { .Definite(v) => .Definite(f_clamp(v, lo, hi)), _ => a }
+}
+priv fn avail_max_f(a: Avail, lo: f32) -> Avail {
+    match a { .Definite(v) => .Definite(fmax(v, lo)), _ => a }
+}
+priv fn avail_free_space(a: Avail, used: f32) -> f32 {
+    match a {
+        .MaxContent => std.f32.INFINITY,
+        .MinContent => 0.0,
+        .Definite(v) => v - used
+    }
+}
+priv fn avail_eq(a: Avail, b: Avail) -> bool {
+    match (a, b) {
+        (.Definite(x), .Definite(y)) => (x - y).abs() < 0.00000011920929f32,
+        (.MinContent, .MinContent) => true,
+        (.MaxContent, .MaxContent) => true,
+        _ => false
+    }
+}
+
+priv fn len_resolve(l: Length, ctx: Option<f32>) -> Option<f32> {
+    match l {
+        .Auto | .Fr(_) => .None,
+        .Px(v) => .Some(v),
+        .Pct(p) => match ctx { .Some(c) => .Some(c * (p / 100.0)), .None => .None }
+    }
+}
+priv fn len_resolve_or_zero(l: Length, ctx: Option<f32>) -> f32 {
+    len_resolve(l, ctx) ?? 0.0
+}
+priv fn padding_resolve(p: Margin, basis_w: Option<f32>) -> Insets {
+    Insets {
+        top: len_resolve_or_zero(p.top, basis_w),
+        right: len_resolve_or_zero(p.right, basis_w),
+        bottom: len_resolve_or_zero(p.bottom, basis_w),
+        left: len_resolve_or_zero(p.left, basis_w)
+    }
+}
+priv fn padding_resolve_size(p: Margin, bw: Option<f32>, bh: Option<f32>) -> Insets {
+    Insets {
+        top: len_resolve_or_zero(p.top, bh),
+        right: len_resolve_or_zero(p.right, bw),
+        bottom: len_resolve_or_zero(p.bottom, bh),
+        left: len_resolve_or_zero(p.left, bw)
+    }
+}
+priv fn margin_resolve_zero(m: Margin, basis_w: Option<f32>) -> Insets {
+    Insets {
+        top: len_resolve_or_zero(m.top, basis_w),
+        right: len_resolve_or_zero(m.right, basis_w),
+        bottom: len_resolve_or_zero(m.bottom, basis_w),
+        left: len_resolve_or_zero(m.left, basis_w)
+    }
+}
+
+// --- Alignment helpers (Taffy compute/common/alignment.rs) ---
+
+priv fn apply_alignment_fallback(free_space: f32, num_items: u64, mode: Justify, safe_in: bool) -> Justify {
+    let m = mode
+    let is_safe = safe_in
+    if num_items <= 1 || free_space <= 0.0 {
+        match m {
+            .Stretch | .SpaceBetween => { m = .FlexStart; is_safe = true },
+            .SpaceAround | .SpaceEvenly => { m = .Center; is_safe = true },
+            _ => ()
+        }
+    }
+    if free_space <= 0.0 && is_safe {
+        m = .Start
+    }
+    m
+}
+
+priv fn compute_alignment_offset(free_space: f32, num_items: u64, gap: f32, mode: Justify,
+    reversed: bool, is_first: bool) -> f32 {
+    if is_first {
+        match mode {
+            .Start => 0.0,
+            .FlexStart => if reversed { free_space } else { 0.0 },
+            .End => free_space,
+            .FlexEnd => if reversed { 0.0 } else { free_space },
+            .Center => free_space / 2.0,
+            .Stretch | .SpaceBetween => 0.0,
+            .SpaceAround => if free_space >= 0.0 { (free_space / num_items.to_f32()) / 2.0 } else { free_space / 2.0 },
+            .SpaceEvenly => if free_space >= 0.0 { free_space / (num_items + 1).to_f32() } else { free_space / 2.0 }
+        }
+    } else {
+        let fs = fmax(free_space, 0.0)
+        gap + match mode {
+            .SpaceBetween => fs / (num_items - 1).to_f32(),
+            .SpaceAround => fs / num_items.to_f32(),
+            .SpaceEvenly => fs / (num_items + 1).to_f32(),
+            _ => 0.0
+        }
+    }
+}
+
+// --- 9-slot Cache (Taffy tree/cache.rs) ---
+
+priv fn cache_slot(kw: Option<f32>, kh: Option<f32>, aw: Avail, ah: Avail) -> u64 {
+    if kw.is_some() && kh.is_some() { return 0 }
+    if kw.is_some() { return if ah is .MinContent { 2 } else { 1 } }
+    if kh.is_some() { return if aw is .MinContent { 4 } else { 3 } }
+    match (aw, ah) {
+        (.MinContent, .MinContent) => 8,
+        (.MinContent, _) => 7,
+        (_, .MinContent) => 6,
+        _ => 5
+    }
+}
+
+priv fn opt_f_eq(a: Option<f32>, b: Option<f32>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x == y,
+        (.None, .None) => true,
+        _ => false
+    }
+}
+
+priv fn cache_get(c: NodeCache, inp: LayoutInput) -> Option<LayoutOutput> {
+    match inp.run_mode {
+        .PerformLayout => {
+            let e = c.final_entry
+            if !e.valid { return .None }
+            let cw = e.out.w
+            let ch = e.out.h
+            if (opt_f_eq(inp.known_w, e.known_w) || opt_f_eq(inp.known_w, .Some(cw))) &&
+               (opt_f_eq(inp.known_h, e.known_h) || opt_f_eq(inp.known_h, .Some(ch))) &&
+               (inp.known_w.is_some() || avail_eq(e.avail_w, inp.avail_w)) &&
+               (inp.known_h.is_some() || avail_eq(e.avail_h, inp.avail_h)) {
+                return .Some(e.out)
+            }
+            .None
+        },
+        .ComputeSize => {
+            for i in 0..9u64 {
+                let e = c.measures[i]
+                if !e.valid { continue }
+                if (opt_f_eq(inp.known_w, e.known_w) || opt_f_eq(inp.known_w, .Some(e.w))) &&
+                   (opt_f_eq(inp.known_h, e.known_h) || opt_f_eq(inp.known_h, .Some(e.h))) &&
+                   (inp.known_w.is_some() || avail_eq(e.avail_w, inp.avail_w)) &&
+                   (inp.known_h.is_some() || avail_eq(e.avail_h, inp.avail_h)) {
+                    return .Some(out_size(e.w, e.h))
+                }
+            }
+            .None
+        },
+        .PerformHiddenLayout => .None
+    }
+}
+
+priv fn cache_store(mut c: NodeCache, inp: LayoutInput, out: LayoutOutput) {
+    match inp.run_mode {
+        .PerformLayout => {
+            c.is_empty = false
+            c.final_entry = FinalEntry { valid: true, known_w: inp.known_w, known_h: inp.known_h,
+                avail_w: inp.avail_w, avail_h: inp.avail_h, out }
+        },
+        .ComputeSize => {
+            c.is_empty = false
+            let slot = cache_slot(inp.known_w, inp.known_h, inp.avail_w, inp.avail_h)
+            c.measures[slot] = MeasureEntry { valid: true, known_w: inp.known_w, known_h: inp.known_h,
+                avail_w: inp.avail_w, avail_h: inp.avail_h, w: out.w, h: out.h }
+        },
+        .PerformHiddenLayout => ()
+    }
+}
+
+priv fn cache_clear(mut c: NodeCache) {
+    if !c.is_empty {
+        c.is_empty = true
+        c.final_entry = FinalEntry {}
+        c.measures = [MeasureEntry {}; 9]
+    }
+}
+
+// --- Leaf measurement (matches crates/isocast-engine/src/layout.rs:568-607 + Taffy leaf.rs) ---
+
+priv fn measure_leaf(leaf: CssLeaf, kw: Option<f32>, kh: Option<f32>, aw: Avail, ah: Avail) -> (f32, f32) {
+    match leaf {
+        .None => (kw ?? 0.0, kh ?? 0.0),
+        .Text { w, h } => (kw ?? w, kh ?? h),
+        .Picture { has_natural, w, h } => {
+            let ratio = if has_natural && h > 0.0 { w / h } else { 16.0f32 / 9.0f32 }
+            match (kw, kh) {
+                (.Some(ww), .Some(hh)) => (ww, hh),
+                (.Some(ww), .None) => (ww, ww / ratio),
+                (.None, .Some(hh)) => (hh * ratio, hh),
+                (.None, .None) => {
+                    let least = (aw is .MinContent) || (ah is .MinContent)
+                    if least { (0.0, 0.0) }
+                    else if has_natural { (w, h) }
+                    else if aw is .Definite(ww) { (ww, ww / ratio) }
+                    else { (0.0, 0.0) }
+                }
+            }
+        }
+    }
+}
+
+priv fn compute_leaf_layout(node: CssNode, inp: LayoutInput) -> LayoutOutput {
+    let s = node.style
+    let margin = margin_resolve_zero(s.margin, inp.parent_w)
+    let pad = padding_resolve(s.padding, inp.parent_w)
+    let pad_w = pad.left + pad.right
+    let pad_h = pad.top + pad.bottom
+    let (nw, nh, min_w, min_h, max_w, max_h, ar) = match inp.sizing_mode {
+        .ContentSize => (inp.known_w, inp.known_h, Option<f32>.None, Option<f32>.None, Option<f32>.None, Option<f32>.None, Option<f32>.None),
+        .InherentSize => {
+            let (sw, sh) = apply_ratio(len_resolve(s.size_w, inp.parent_w), len_resolve(s.size_h, inp.parent_h), s.aspect_ratio)
+            let (mnw, mnh) = apply_ratio(len_resolve(s.min_w, inp.parent_w), len_resolve(s.min_h, inp.parent_h), s.aspect_ratio)
+            let mxw = len_resolve(s.max_w, inp.parent_w)
+            let mxh = len_resolve(s.max_h, inp.parent_h)
+            (opt_or(inp.known_w, sw), opt_or(inp.known_h, sh), mnw, mnh, mxw, mxh, s.aspect_ratio)
+        }
+    }
+    let has_height_gt0 = match nh { .Some(v) => v > 0.0, .None => false }
+    let has_min_h_gt0 = match min_h { .Some(v) => v > 0.0, .None => false }
+    let prevents_collapse = !(s.display is .Block) || s.overflow_hidden || (s.position is .Absolute) ||
+        pad.top > 0.0 || pad.bottom > 0.0 || has_height_gt0 || has_min_h_gt0
+
+    if inp.run_mode is .ComputeSize && prevents_collapse {
+        if nw is .Some(ww) && nh is .Some(hh) {
+            return LayoutOutput {
+                w: fmax(f_clamp(ww, min_w, max_w), pad_w),
+                h: fmax(f_clamp(hh, min_h, max_h), pad_h)
+            }
+        }
+    }
+    let aw0 = match inp.known_w { .Some(v) => Avail.Definite(v), .None => inp.avail_w }
+    let aw1 = avail_set(avail_set(avail_sub(aw0, margin.left + margin.right), inp.known_w), nw)
+    let aw = match aw1 { .Definite(v) => Avail.Definite(f_clamp(v, min_w, max_w) - pad_w), _ => aw1 }
+    let ah0 = match inp.known_h { .Some(v) => Avail.Definite(v), .None => inp.avail_h }
+    let ah1 = avail_set(avail_set(avail_sub(ah0, margin.top + margin.bottom), inp.known_h), nh)
+    let ah = match ah1 { .Definite(v) => Avail.Definite(f_clamp(v, min_h, max_h) - pad_h), _ => ah1 }
+
+    let (mkw, mkh): (Option<f32>, Option<f32>) = if inp.run_mode is .ComputeSize { (inp.known_w, inp.known_h) } else { (.None, .None) }
+    let (mw, mh) = measure_leaf(node.leaf, mkw, mkh, aw, ah)
+    let cw = f_clamp(opt_or(inp.known_w, nw) ?? (mw + pad_w), min_w, max_w)
+    let ch = f_clamp(opt_or(inp.known_h, nh) ?? (mh + pad_h), min_h, max_h)
+    let ar_h = match ar { .Some(r) => if r.is_finite() && r > 0.0 { cw / r } else { 0.0f32 }, .None => 0.0f32 }
+    let fw = fmax(cw, pad_w)
+    let fh = fmax(fmax(ch, ar_h), pad_h)
+    LayoutOutput {
+        w: fw, h: fh,
+        can_collapse_through: !prevents_collapse && fh == 0.0 && mh == 0.0
+    }
+}
+
+// --- Tree dispatch & rounding (Taffy compute/mod.rs & taffy_tree.rs) ---
+
+priv fn compute_hidden(mut sv: Solver, id: u64) -> LayoutOutput {
+    if !sv_charge(mut sv, 1) { return LayoutOutput {} }
+    cache_clear(mut sv.caches[id])
+    sv.unrounded[id] = CssLayout {}
+    let n = sv.nodes[id].children.len()
+    for i in 0..n {
+        if sv_aborted(sv) { return LayoutOutput {} }
+        let ch = sv.nodes[id].children[i]
+        let _ = compute_child(mut sv, ch, LayoutInput { run_mode: .PerformHiddenLayout })
+    }
+    LayoutOutput {}
+}
+
+priv fn compute_child(mut sv: Solver, id: u64, inp: LayoutInput) -> LayoutOutput {
+    if !sv_charge(mut sv, 1) { return LayoutOutput {} }
+    if inp.run_mode is .PerformHiddenLayout { return compute_hidden(mut sv, id) }
+    if cache_get(sv.caches[id], inp) is .Some(cached) { return cached }
+    let has_children = !sv.nodes[id].children.is_empty()
+    let disp = sv.nodes[id].style.display
+    let out = match (disp, has_children) {
+        (.None, _) => compute_hidden(mut sv, id),
+        (.Block, true) => compute_block(mut sv, id, inp, false),
+        (.Flex, true) => compute_flex(mut sv, id, inp),
+        (.Grid, true) => compute_grid(mut sv, id, inp),
+        (_, false) => {
+            if !sv_charge(mut sv, 4) { return LayoutOutput {} }
+            compute_leaf_layout(sv.nodes[id], inp)
+        }
+    }
+    if !sv_aborted(sv) { cache_store(mut sv.caches[id], inp, out) }
+    out
+}
+
+priv fn compute_block_child(mut sv: Solver, id: u64, inp: LayoutInput, same_bfc: bool) -> LayoutOutput {
+    if !sv_charge(mut sv, 1) { return LayoutOutput {} }
+    if inp.run_mode is .PerformHiddenLayout { return compute_hidden(mut sv, id) }
+    if cache_get(sv.caches[id], inp) is .Some(cached) { return cached }
+    let has_children = !sv.nodes[id].children.is_empty()
+    let disp = sv.nodes[id].style.display
+    let out = match (disp, has_children) {
+        (.None, _) => compute_hidden(mut sv, id),
+        (.Block, true) => compute_block(mut sv, id, inp, same_bfc),
+        (.Flex, true) => compute_flex(mut sv, id, inp),
+        (.Grid, true) => compute_grid(mut sv, id, inp),
+        (_, false) => {
+            if !sv_charge(mut sv, 4) { return LayoutOutput {} }
+            compute_leaf_layout(sv.nodes[id], inp)
+        }
+    }
+    if !sv_aborted(sv) { cache_store(mut sv.caches[id], inp, out) }
+    out
+}
+
+priv fn measure_child_axis(mut sv: Solver, id: u64, kw: Option<f32>, kh: Option<f32>,
+    pw: Option<f32>, ph: Option<f32>, aw: Avail, ah: Avail, sm: SizingMode, axis: ReqAxis) -> f32 {
+    let out = compute_child(mut sv, id, LayoutInput {
+        run_mode: .ComputeSize, sizing_mode: sm, axis,
+        known_w: kw, known_h: kh, parent_w: pw, parent_h: ph, avail_w: aw, avail_h: ah
+    })
+    if axis is .Horizontal { out.w } else { out.h }
+}
+
+priv fn measure_child_both(mut sv: Solver, id: u64, kw: Option<f32>, kh: Option<f32>,
+    pw: Option<f32>, ph: Option<f32>, aw: Avail, ah: Avail, sm: SizingMode) -> (f32, f32) {
+    let out = compute_child(mut sv, id, LayoutInput {
+        run_mode: .ComputeSize, sizing_mode: sm, axis: .Both,
+        known_w: kw, known_h: kh, parent_w: pw, parent_h: ph, avail_w: aw, avail_h: ah
+    })
+    (out.w, out.h)
+}
+
+priv fn perform_child(mut sv: Solver, id: u64, kw: Option<f32>, kh: Option<f32>,
+    pw: Option<f32>, ph: Option<f32>, aw: Avail, ah: Avail, sm: SizingMode,
+    collapse_top: bool, collapse_bottom: bool) -> LayoutOutput {
+    compute_child(mut sv, id, LayoutInput {
+        run_mode: .PerformLayout, sizing_mode: sm, axis: .Both,
+        known_w: kw, known_h: kh, parent_w: pw, parent_h: ph, avail_w: aw, avail_h: ah,
+        collapse_top, collapse_bottom
+    })
+}
+
+priv fn round_tree_inner(mut sv: Solver, id: u64, cx: f32, cy: f32) {
+    let u = sv.unrounded[id]
+    let ux = if u.x.is_finite() { u.x } else { 0.0f32 }
+    let uy = if u.y.is_finite() { u.y } else { 0.0f32 }
+    let uw = if u.w.is_finite() { u.w } else { 0.0f32 }
+    let uh = if u.h.is_finite() { u.h } else { 0.0f32 }
+    let cx_ok = if cx.is_finite() { cx } else { 0.0f32 }
+    let cy_ok = if cy.is_finite() { cy } else { 0.0f32 }
+    let cum_x0 = cx_ok + ux
+    let cum_y0 = cy_ok + uy
+    let cum_x = if cum_x0.is_finite() { cum_x0 } else { 0.0f32 }
+    let cum_y = if cum_y0.is_finite() { cum_y0 } else { 0.0f32 }
+    let rx0 = (ux + 0.5f32).floor()
+    let ry0 = (uy + 0.5f32).floor()
+    let rw0 = (cum_x + uw + 0.5f32).floor() - (cum_x + 0.5f32).floor()
+    let rh0 = (cum_y + uh + 0.5f32).floor() - (cum_y + 0.5f32).floor()
+    let rx = if rx0.is_finite() { rx0 } else { 0.0f32 }
+    let ry = if ry0.is_finite() { ry0 } else { 0.0f32 }
+    let rw = if rw0.is_finite() && rw0 > 0.0 { rw0 } else { 0.0f32 }
+    let rh = if rh0.is_finite() && rh0 > 0.0 { rh0 } else { 0.0f32 }
+    sv.final_layouts[id] = CssLayout { x: rx, y: ry, w: rw, h: rh }
+    let n = sv.nodes[id].children.len()
+    for i in 0..n {
+        let ch = sv.nodes[id].children[i]
+        round_tree_inner(mut sv, ch, cum_x, cum_y)
+    }
+}
+
+/// Solves a CSS layout tree using the ported Taffy 0.10.1 engine.
+/// Returns Taffy-rounded parent-relative rectangles by node index.
+pub fn CssTree.solve(tree: CssTree, root: u64, viewport_w: f32, viewport_h: f32) -> Vec<Rect> fails { Error } {
+    CssTree.solve_with_cost(tree, root, viewport_w, viewport_h)?.0
+}
+
+/// Solves a CSS layout tree and also returns the work units consumed.
+pub fn CssTree.solve_with_cost(tree: CssTree, root: u64, viewport_w: f32, viewport_h: f32) -> (Vec<Rect>, u64) fails { Error } {
+    if !viewport_w.is_finite() || !viewport_h.is_finite() || viewport_w < 0.0 || viewport_h < 0.0 {
+        fail .InvalidViewport
+    }
+    let n = tree.nodes.len()
+    if root >= n || n > MAX_CSS_NODES { fail .InvalidNode }
+    let depth = Vec.filled(n, 0u64)
+    depth[root] = 1
+    let order: Vec<u64> = [root]
+    let at = 0u64
+    while at < order.len() {
+        let id = order[at]
+        for k in tree.nodes[id].children {
+            if k >= n { fail .InvalidNode }
+            if depth[k] > 0 { fail .RepeatedNode }
+            if depth[id] == MAX_CSS_DEPTH { fail .TooDeep }
+            depth[k] = depth[id] + 1
+            order.push(k)
+        }
+        at += 1
+    }
+    let sv = Solver {
+        nodes: tree.nodes.clone(),
+        unrounded: Vec.filled(n, CssLayout {}),
+        final_layouts: Vec.filled(n, CssLayout {}),
+        caches: Vec.filled(n, NodeCache {})
+    }
+    // Root known dimensions (Taffy compute/mod.rs:compute_root_layout).
+    let kw: Option<f32> = .None
+    let kh: Option<f32> = .None
+    let rs = sv.nodes[root].style
+    if rs.display is .Block {
+        let margin = margin_resolve_zero(rs.margin, .Some(viewport_w))
+        let pad = padding_resolve(rs.padding, .Some(viewport_w))
+        let pw = pad.left + pad.right
+        let ph = pad.top + pad.bottom
+        let (mnw, mnh) = apply_ratio(len_resolve(rs.min_w, .Some(viewport_w)), len_resolve(rs.min_h, .Some(viewport_h)), rs.aspect_ratio)
+        let (mxw, mxh) = apply_ratio(len_resolve(rs.max_w, .Some(viewport_w)), len_resolve(rs.max_h, .Some(viewport_h)), rs.aspect_ratio)
+        let (sw0, sh0) = apply_ratio(len_resolve(rs.size_w, .Some(viewport_w)), len_resolve(rs.size_h, .Some(viewport_h)), rs.aspect_ratio)
+        let sw = opt_clamp(sw0, mnw, mxw)
+        let sh = opt_clamp(sh0, mnh, mxh)
+        let mmw: Option<f32> = match (mnw, mxw) { (.Some(a), .Some(b)) => if b <= a { .Some(a) } else { .None }, _ => .None }
+        let mmh: Option<f32> = match (mnh, mxh) { (.Some(a), .Some(b)) => if b <= a { .Some(a) } else { .None }, _ => .None }
+        let avail_w: Option<f32> = .Some(viewport_w - (margin.left + margin.right))
+        kw = opt_max_f(opt_or(opt_or(mmw, sw), avail_w), pw)
+        kh = opt_max_f(opt_or(mmh, sh), ph)
+    }
+    let out = perform_child(mut sv, root, kw, kh, .Some(viewport_w), .Some(viewport_h),
+        .Definite(viewport_w), .Definite(viewport_h), .InherentSize, false, false)
+    if sv.abort_err is .Some(err) { fail err }
+    sv.unrounded[root] = CssLayout { x: 0.0, y: 0.0, w: out.w, h: out.h }
+    round_tree_inner(mut sv, root, 0.0, 0.0)
+    let out_rects: Vec<Rect> = []
+    for l in sv.final_layouts {
+        out_rects.push(rect(l.x, l.y, l.w, l.h))
+    }
+    (out_rects, SOLVE_WORK_BUDGET - sv.budget)
+}
+test "css flex parity: reverse stretch/margin, baseline, partial grow/shrink and wrap height" {
+    // reverse-stretch
+    let t = CssTree.new()
+    let a = t.add(CssNode { style: CssStyle { size_w: .Px(80.0), size_h: .Px(48.0) } })
+    let b = t.add(CssNode { style: CssStyle { size_w: .Px(80.0), size_h: .Px(48.0) } })
+    let r = t.add(CssNode {
+        style: CssStyle { display: .Flex, flex_direction: .RowReverse, justify_content: .Some(.Stretch), size_w: .Px(640.0), size_h: .Px(360.0) },
+        children: [a, b]
+    })
+    let bs = t.solve(r, 640.0, 360.0)?
+    assert bs[a] == rect(80.0, 0.0, 80.0, 48.0) && bs[b] == rect(0.0, 0.0, 80.0, 48.0)
+
+    // reverse-margin (auto left/right margins in RowReverse)
+    let t2 = CssTree.new()
+    let m1 = t2.add(CssNode { style: CssStyle { size_w: .Px(80.0), size_h: .Px(48.0), margin: Margin { left: .Auto, right: .Auto } } })
+    let r2 = t2.add(CssNode {
+        style: CssStyle { display: .Flex, flex_direction: .RowReverse, size_w: .Px(640.0), size_h: .Px(360.0) },
+        children: [m1]
+    })
+    let bs2 = t2.solve(r2, 640.0, 360.0)?
+    assert bs2[m1] == rect(840.0, 0.0, 80.0, 48.0)
+
+    // flex-baseline
+    let t3 = CssTree.new()
+    let ba = t3.add(CssNode { style: CssStyle { size_w: .Px(80.0), size_h: .Px(48.0) } })
+    let bb = t3.add(CssNode { style: CssStyle { size_w: .Px(52.0), size_h: .Px(76.0) } })
+    let r3 = t3.add(CssNode {
+        style: CssStyle { display: .Flex, align_items: .Some(.Baseline), size_w: .Px(640.0), size_h: .Px(360.0) },
+        children: [ba, bb]
+    })
+    let bs3 = t3.solve(r3, 640.0, 360.0)?
+    assert bs3[ba] == rect(0.0, 28.0, 80.0, 48.0) && bs3[bb] == rect(80.0, 0.0, 52.0, 76.0)
+
+    // partial-grow & partial-shrink (Taffy flexbox.rs sum < 1.0 formula with gap)
+    let t4 = CssTree.new()
+    let ga = t4.add(CssNode { style: CssStyle { flex_basis: .Px(0.0), size_h: .Px(40.0), flex_grow: 0.5 } })
+    let gb = t4.add(CssNode { style: CssStyle { size_w: .Px(80.0), size_h: .Px(40.0), flex_grow: 0.0 } })
+    let r4 = t4.add(CssNode {
+        style: CssStyle { display: .Flex, gap_w: .Px(24.0), size_w: .Px(640.0), size_h: .Px(360.0) },
+        children: [ga, gb]
+    })
+    let bs4 = t4.solve(r4, 640.0, 360.0)?
+    assert bs4[ga] == rect(0.0, 0.0, 244.0, 40.0) && bs4[gb] == rect(268.0, 0.0, 80.0, 40.0)
+
+    let t5 = CssTree.new()
+    let sa = t5.add(CssNode { style: CssStyle { size_w: .Px(400.0), size_h: .Px(40.0), flex_shrink: 0.25 } })
+    let sb = t5.add(CssNode { style: CssStyle { size_w: .Px(400.0), size_h: .Px(40.0), flex_shrink: 0.25 } })
+    let r5 = t5.add(CssNode {
+        style: CssStyle { display: .Flex, gap_w: .Px(24.0), size_w: .Px(640.0), size_h: .Px(360.0) },
+        children: [sa, sb]
+    })
+    let bs5 = t5.solve(r5, 640.0, 360.0)?
+    assert bs5[sa] == rect(0.0, 0.0, 342.0, 40.0) && bs5[sb] == rect(366.0, 0.0, 342.0, 40.0)
+
+    // wrap-height: auto-height wrapped flex inside block
+    let t6 = CssTree.new()
+    let w1 = t6.add(CssNode { style: CssStyle { size_w: .Px(100.0), size_h: .Px(32.0) } })
+    let w2 = t6.add(CssNode { style: CssStyle { size_w: .Px(100.0), size_h: .Px(32.0) } })
+    let wf = t6.add(CssNode {
+        style: CssStyle { display: .Flex, flex_wrap: true, gap_h: .Px(8.0), size_w: .Px(150.0) },
+        children: [w1, w2]
+    })
+    let w3 = t6.add(CssNode { style: CssStyle { size_w: .Px(40.0), size_h: .Px(40.0) } })
+    let r6 = t6.add(CssNode {
+        style: CssStyle { display: .Block, size_w: .Px(640.0), size_h: .Px(360.0) },
+        children: [wf, w3]
+    })
+    let bs6 = t6.solve(r6, 640.0, 360.0)?
+    assert bs6[wf] == rect(0.0, 0.0, 150.0, 72.0) && bs6[w3] == rect(0.0, 72.0, 40.0, 40.0)
+}
+
+test "css block, absolute, rounding and replaced picture parity" {
+    // adjacent-margins + negative-margin BFC collapse + relative-block vertical % resolves to 0
+    let t = CssTree.new()
+    let b1 = t.add(CssNode { style: CssStyle { size_h: .Px(40.0), margin: Margin { top: .Px(10.0), right: .Px(10.0), bottom: .Px(10.0), left: .Px(10.0) } } })
+    let b2 = t.add(CssNode { style: CssStyle { size_h: .Px(40.0), margin: Margin { top: .Px(10.0), right: .Px(10.0), bottom: .Px(10.0), left: .Px(10.0) } } })
+    let r = t.add(CssNode { style: CssStyle { display: .Block, size_w: .Px(640.0), size_h: .Px(360.0) }, children: [b1, b2] })
+    let bs = t.solve(r, 640.0, 360.0)?
+    assert bs[b1] == rect(10.0, 10.0, 620.0, 40.0) && bs[b2] == rect(10.0, 60.0, 620.0, 40.0)
+
+    // absolute-ratio, absolute-padding, and negative-half rounding (Taffy (x+0.5).floor())
+    let t2 = CssTree.new()
+    let a1 = t2.add(CssNode { style: CssStyle { position: .Absolute, size_w: .Pct(20.0), aspect_ratio: .Some(2.0) } })
+    let a2 = t2.add(CssNode { style: CssStyle { position: .Absolute, inset: Sides { left: .Px(-10.5) }, size_w: .Px(20.0), size_h: .Px(10.0) } })
+    let r2 = t2.add(CssNode { style: CssStyle { display: .Flex, size_w: .Px(640.0), size_h: .Px(360.0) }, children: [a1, a2] })
+    let bs2 = t2.solve(r2, 640.0, 360.0)?
+    assert bs2[a1] == rect(0.0, 0.0, 128.0, 64.0)
+    assert bs2[a2] == rect(-10.0, 0.0, 20.0, 10.0)
+
+    // picture-flex: replaced picture transfers aspect ratio in flex row
+    let t3 = CssTree.new()
+    let pic = t3.add(CssNode {
+        style: CssStyle { item_is_replaced: true, min_w: .Px(0.0), min_h: .Px(0.0) },
+        leaf: .Picture { has_natural: true, w: 320.0, h: 180.0 }
+    })
+    let side = t3.add(CssNode { style: CssStyle { size_w: .Px(64.0), size_h: .Px(42.0) } })
+    let r3 = t3.add(CssNode { style: CssStyle { display: .Flex, size_w: .Px(640.0), size_h: .Px(360.0) }, children: [pic, side] })
+    let bs3 = t3.solve(r3, 640.0, 360.0)?
+    assert bs3[pic] == rect(0.0, 0.0, 582.0, 360.0) && bs3[side] == rect(582.0, 0.0, 58.0, 42.0)
+}
+
+test "css grid parity: minmax, percent, baseline, absolute cell, dense-362 and count-4096" {
+    // grid-minmax + grid-baseline + absolute-cell
+    let t = CssTree.new()
+    let c1 = t.add(CssNode {})
+    let c2 = t.add(CssNode {})
+    let r = t.add(CssNode {
+        style: CssStyle {
+            display: .Grid,
+            grid_template_columns: parse_grid_tracks("minmax(48px, 150px) 1fr") ?? [],
+            grid_template_rows: parse_grid_tracks("1fr") ?? [],
+            size_w: .Px(640.0), size_h: .Px(360.0)
+        },
+        children: [c1, c2]
+    })
+    let bs = t.solve(r, 640.0, 360.0)?
+    assert bs[c1] == rect(0.0, 0.0, 150.0, 360.0) && bs[c2] == rect(150.0, 0.0, 490.0, 360.0)
+
+    let t2 = CssTree.new()
+    let abs = t2.add(CssNode { style: CssStyle {
+        position: .Absolute, inset: Sides { top: .Px(0.0), right: .Px(0.0), bottom: .Px(0.0), left: .Px(0.0) },
+        grid_column: parse_grid_line("2 / 3") ?? GridLine {},
+        grid_row: parse_grid_line("2 / 3") ?? GridLine {}
+    } })
+    let r2 = t2.add(CssNode {
+        style: CssStyle {
+            display: .Grid,
+            grid_template_columns: parse_grid_tracks("1fr 1fr") ?? [],
+            grid_template_rows: parse_grid_tracks("1fr 1fr") ?? [],
+            size_w: .Px(640.0), size_h: .Px(360.0)
+        },
+        children: [abs]
+    })
+    let bs2 = t2.solve(r2, 640.0, 360.0)?
+    assert bs2[abs] == rect(320.0, 180.0, 320.0, 180.0)
+
+    // dense-362: exceeds old 361-item threshold without dropping layout
+    let t3 = CssTree.new()
+    let kids3: Vec<u64> = []
+    for _ in 0..362u64 { kids3.push(t3.add(CssNode {})) }
+    let r3 = t3.add(CssNode {
+        style: CssStyle {
+            display: .Grid, grid_auto_flow: .RowDense,
+            grid_template_columns: parse_grid_tracks("repeat(20, 1fr)") ?? [],
+            grid_template_rows: parse_grid_tracks("repeat(20, 1fr)") ?? [],
+            size_w: .Px(640.0), size_h: .Px(360.0)
+        },
+        children: kids3.clone()
+    })
+    let bs3 = t3.solve(r3, 640.0, 360.0)?
+    assert bs3[kids3[0]] == rect(0.0, 0.0, 32.0, 18.0) && bs3[kids3[361]] == rect(32.0, 324.0, 32.0, 18.0)
+
+    // count-4096: protocol maximum 4096 items in wrapped flex solves cleanly
+    let t4 = CssTree.new()
+    let kids4: Vec<u64> = []
+    for _ in 0..4096u64 { kids4.push(t4.add(CssNode { style: CssStyle { size_w: .Px(20.0), size_h: .Px(30.0) } })) }
+    let r4 = t4.add(CssNode {
+        style: CssStyle { display: .Flex, flex_wrap: true, size_w: .Px(640.0), size_h: .Px(360.0) },
+        children: kids4.clone()
+    })
+    let bs4 = t4.solve(r4, 640.0, 360.0)?
+    assert bs4[kids4[0]] == rect(0.0, 0.0, 20.0, 30.0) && bs4[kids4[4095]] == rect(620.0, 3810.0, 20.0, 30.0)
+}
+test "safety repros: grid bounds, u16 track overflow, auto-repeat overflow, exponential grids, dense scan and long template" {
+    // 1. Three 1000x1000 spanning items exceed cell limit and fail safe (no out-of-bounds index)
+    let t1 = CssTree.new()
+    let s1k = parse_grid_line("span 1000") ?? GridLine {}
+    let k1: Vec<u64> = []
+    for _ in 0..3u64 {
+        k1.push(t1.add(CssNode { style: CssStyle { grid_column: s1k, grid_row: s1k } }))
+    }
+    let r1 = t1.add(CssNode { style: CssStyle { display: .Grid, size_w: .Px(640.0), size_h: .Px(360.0) }, children: k1 })
+    assert (try t1.solve(r1, 640.0, 360.0)) is .Err(.GridLimit | .BudgetExceeded)
+
+    // Direct cell-limit rejection (2000 x 2000 > MAX_OCC_CELLS)
+    let t1b = CssTree.new()
+    let big_line = parse_grid_line("1000 / span 1000") ?? GridLine {}
+    let c1b = t1b.add(CssNode { style: CssStyle { grid_column: big_line, grid_row: big_line } })
+    let r1b = t1b.add(CssNode { style: CssStyle { display: .Grid, size_w: .Px(640.0), size_h: .Px(360.0) }, children: [c1b] })
+    assert (try t1b.solve(r1b, 640.0, 360.0)) is .Err(.GridLimit)
+
+    // 2. 66 items with grid_row: span 1000 exceed per-axis track limit without u16 overflow
+    let t2 = CssTree.new()
+    let k2: Vec<u64> = []
+    for _ in 0..66u64 {
+        k2.push(t2.add(CssNode { style: CssStyle { grid_row: s1k } }))
+    }
+    let r2 = t2.add(CssNode { style: CssStyle { display: .Grid, size_w: .Px(640.0), size_h: .Px(360.0) }, children: k2 })
+    assert (try t2.solve(r2, 640.0, 360.0)) is .Err(.GridLimit | .BudgetExceeded)
+
+    // 3. Huge parent track (1e23px) holding auto-fill grid clamps repetition count without u64 overflow
+    let t3 = CssTree.new()
+    let leaf3 = t3.add(CssNode { style: CssStyle { size_w: .Px(20.0), size_h: .Px(20.0) } })
+    let inner3 = t3.add(CssNode {
+        style: CssStyle { display: .Grid, grid_template_columns: parse_grid_tracks("repeat(auto-fill, 100px)") ?? [] },
+        children: [leaf3]
+    })
+    let r3 = t3.add(CssNode {
+        style: CssStyle {
+            display: .Grid,
+            grid_template_columns: parse_grid_tracks("100000000000000000000000px") ?? [],
+            size_w: .Px(640.0), size_h: .Px(360.0)
+        },
+        children: [inner3]
+    })
+    let bs3 = t3.solve(r3, 640.0, 360.0)?
+    assert bs3[leaf3].x.is_finite() && bs3[leaf3].y.is_finite() && bs3[leaf3].w >= 0.0 && bs3[leaf3].h >= 0.0
+
+    // 4a. Exponentially branching nested grids hit the per-solve work budget
+    let t4a = CssTree.new()
+    let cur4a = t4a.add(CssNode { style: CssStyle { size_w: .Px(20.0), size_h: .Px(20.0) } })
+    for _ in 0..16u64 {
+        cur4a = t4a.add(CssNode {
+            style: CssStyle { display: .Grid, align_self: .Some(.Start), justify_self: .Some(.Start) },
+            children: [cur4a]
+        })
+    }
+    let r4a = t4a.add(CssNode { style: CssStyle { display: .Grid, size_w: .Px(640.0), size_h: .Px(360.0) }, children: [cur4a] })
+    assert (try t4a.solve(r4a, 640.0, 360.0)) is .Err(.BudgetExceeded)
+
+    // 4b. Alternating grid(align_items: end) and padded block with picture siblings hits budget
+    let t4b = CssTree.new()
+    let cur4b = t4b.add(CssNode {
+        style: CssStyle { item_is_replaced: true, min_w: .Px(0.0), min_h: .Px(0.0) },
+        leaf: .Picture { has_natural: true, w: 320.0, h: 180.0 }
+    })
+    for i in 0..18u64 {
+        let sib = t4b.add(CssNode {
+            style: CssStyle { item_is_replaced: true, min_w: .Px(0.0), min_h: .Px(0.0) },
+            leaf: .Picture { has_natural: true, w: 120.0, h: 60.0 }
+        })
+        if i % 2 == 0 {
+            cur4b = t4b.add(CssNode {
+                style: CssStyle { display: .Block, padding: Margin { top: .Px(4.0), right: .Px(4.0), bottom: .Px(4.0), left: .Px(4.0) } },
+                children: [cur4b, sib]
+            })
+        } else {
+            cur4b = t4b.add(CssNode {
+                style: CssStyle { display: .Grid, align_items: .Some(.End) },
+                children: [cur4b, sib]
+            })
+        }
+    }
+    let r4b = t4b.add(CssNode {
+        style: CssStyle { display: .Grid, align_items: .Some(.End), size_w: .Px(640.0), size_h: .Px(360.0) },
+        children: [cur4b]
+    })
+    assert (try t4b.solve(r4b, 640.0, 360.0)) is .Err(.BudgetExceeded)
+
+    // 5. Dense placement 30x30 scan across 300x600 spaced blockers hits the work budget
+    let t5 = CssTree.new()
+    let k5: Vec<u64> = []
+    for r in 0..10i64 {
+        for c in 0..20i64 {
+            k5.push(t5.add(CssNode {
+                style: CssStyle {
+                    grid_row: grid_line_from_int(r * 30 + 1) ?? GridLine {},
+                    grid_column: grid_line_from_int(c * 30 + 1) ?? GridLine {}
+                }
+            }))
+        }
+    }
+    let s30 = parse_grid_line("span 30") ?? GridLine {}
+    for _ in 0..5u64 {
+        k5.push(t5.add(CssNode { style: CssStyle { grid_column: s30, grid_row: s30 } }))
+    }
+    let r5 = t5.add(CssNode {
+        style: CssStyle {
+            display: .Grid, grid_auto_flow: .RowDense,
+            grid_template_columns: parse_grid_tracks("repeat(600, 1px)") ?? [],
+            grid_template_rows: parse_grid_tracks("repeat(300, 1px)") ?? [],
+            size_w: .Px(640.0), size_h: .Px(360.0)
+        },
+        children: k5
+    })
+    assert (try t5.solve(r5, 640.0, 360.0)) is .Err(.BudgetExceeded)
+
+    // Oversized grid template string is rejected in O(1)
+    let big = ""
+    for _ in 0..20000u64 { big.push("1fr ") }
+    assert parse_grid_tracks(big).is_none()
+
+    // Whole-axis track loops across many distinct spans hit the per-solve work budget
+    let t6 = CssTree.new()
+    let k6: Vec<u64> = []
+    let col1 = grid_line_from_int(1) ?? GridLine {}
+    for k in 2..120u64 {
+        let row_sp = parse_grid_line("1 / span ${k}") ?? GridLine {}
+        k6.push(t6.add(CssNode { style: CssStyle { grid_column: col1, grid_row: row_sp } }))
+    }
+    for _ in 0..16u64 {
+        k6.push(t6.add(CssNode { style: CssStyle { grid_row: s1k } }))
+    }
+    let r6 = t6.add(CssNode {
+        style: CssStyle { display: .Grid, size_w: .Px(10.0), size_h: .Px(0.0) },
+        children: k6
+    })
+    assert (try t6.solve(r6, 640.0, 360.0)) is .Err(.BudgetExceeded)
+}

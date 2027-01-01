@@ -1,0 +1,300 @@
+namespace layout
+
+// CSS Block layout algorithm ported from MIT-licensed Taffy 0.10.1 (compute/block.rs).
+
+priv struct BlockItem {
+    node_id: u64,
+    is_in_same_bfc: bool,
+    size_w: Option<f32>, size_h: Option<f32>,
+    min_w: Option<f32>, min_h: Option<f32>,
+    max_w: Option<f32>, max_h: Option<f32>,
+    position: Position,
+    inset: Sides,
+    margin: Margin,
+    pad_w: f32, pad_h: f32,
+    static_x: f32 = 0.0, static_y: f32 = 0.0,
+    can_collapse_through: bool = false
+}
+
+priv fn compute_block(mut sv: Solver, node_id: u64, inp: LayoutInput, inherited_bfc: bool) -> LayoutOutput {
+    if !sv_charge(mut sv, 128) { return LayoutOutput {} }
+    let s = sv.nodes[node_id].style
+    let pad = padding_resolve(s.padding, inp.parent_w)
+    let pad_w = pad.left + pad.right
+    let pad_h = pad.top + pad.bottom
+    let (mnw, mnh) = apply_ratio(len_resolve(s.min_w, inp.parent_w), len_resolve(s.min_h, inp.parent_h), s.aspect_ratio)
+    let (mxw, mxh) = apply_ratio(len_resolve(s.max_w, inp.parent_w), len_resolve(s.max_h, inp.parent_h), s.aspect_ratio)
+    let (csw, csh): (Option<f32>, Option<f32>) = if inp.sizing_mode is .InherentSize {
+        let (sw0, sh0) = apply_ratio(len_resolve(s.size_w, inp.parent_w), len_resolve(s.size_h, inp.parent_h), s.aspect_ratio)
+        (opt_clamp(sw0, mnw, mxw), opt_clamp(sh0, mnh, mxh))
+    } else { (.None, .None) }
+    let mmw: Option<f32> = match (mnw, mxw) { (.Some(a), .Some(b)) => if b <= a { .Some(a) } else { .None }, _ => .None }
+    let mmh: Option<f32> = match (mnh, mxh) { (.Some(a), .Some(b)) => if b <= a { .Some(a) } else { .None }, _ => .None }
+    let kw = opt_max_f(opt_or(inp.known_w, opt_or(mmw, csw)), pad_w)
+    let kh = opt_max_f(opt_or(inp.known_h, opt_or(mmh, csh)), pad_h)
+
+    if inp.run_mode is .ComputeSize {
+        if kw is .Some(w) && kh is .Some(h) { return out_size(w, h) }
+    }
+    let is_bfc_root = !inherited_bfc || s.overflow_hidden
+    let (sz_w, sz_h) = apply_ratio(len_resolve(s.size_w, inp.parent_w), len_resolve(s.size_h, inp.parent_h), s.aspect_ratio)
+    let collapse_start = inp.collapse_top && !s.overflow_hidden && (s.position is .Relative) && pad.top == 0.0
+    let collapse_end = inp.collapse_bottom && !s.overflow_hidden && (s.position is .Relative) && pad.bottom == 0.0 && sz_h.is_none()
+    let has_h_gt0 = match sz_h { .Some(v) => v > 0.0, .None => false }
+    let has_mh_gt0 = match mnh { .Some(v) => v > 0.0, .None => false }
+    let prevents_collapse = !(s.display is .Block) || is_bfc_root || s.overflow_hidden ||
+        (s.position is .Absolute) || pad.top > 0.0 || pad.bottom > 0.0 || has_h_gt0 || has_mh_gt0
+
+    let inner_w_opt = opt_sub_f(kw, pad_w)
+    let inner_h_opt = opt_sub_f(kh, pad_h)
+
+    // 1. Generate item list
+    let items: Vec<BlockItem> = []
+    let n_ch = sv.nodes[node_id].children.len()
+    for i in 0..n_ch {
+        if !sv_charge(mut sv, 2) { return LayoutOutput {} }
+        let cid = sv.nodes[node_id].children[i]
+        let cs = sv.nodes[cid].style
+        if cs.display is .None { continue }
+        let cpad = padding_resolve_size(cs.padding, inner_w_opt, inner_h_opt)
+        let (csw0, csh0) = apply_ratio(len_resolve(cs.size_w, inner_w_opt), len_resolve(cs.size_h, inner_h_opt), cs.aspect_ratio)
+        let (cmnw, cmnh) = apply_ratio(len_resolve(cs.min_w, inner_w_opt), len_resolve(cs.min_h, inner_h_opt), cs.aspect_ratio)
+        let (cmxw, cmxh) = apply_ratio(len_resolve(cs.max_w, inner_w_opt), len_resolve(cs.max_h, inner_h_opt), cs.aspect_ratio)
+        let same_bfc = (cs.display is .Block) && !(cs.position is .Absolute) && !cs.overflow_hidden
+        items.push(BlockItem {
+            node_id: cid, is_in_same_bfc: same_bfc,
+            size_w: csw0, size_h: csh0, min_w: cmnw, min_h: cmnh, max_w: cmxw, max_h: cmxh,
+            position: cs.position, inset: cs.inset, margin: cs.margin,
+            pad_w: cpad.left + cpad.right, pad_h: cpad.top + cpad.bottom
+        })
+    }
+
+    // 2. Compute container outer width
+    let outer_w = match kw {
+        .Some(w) => w,
+        .None => {
+            let aw = avail_sub(inp.avail_w, pad_w)
+            let max_cw = 0.0f32
+            for item in items {
+                if !sv_charge(mut sv, 2) { return LayoutOutput {} }
+                if item.position is .Absolute { continue }
+                let ikw = opt_clamp(item.size_w, item.min_w, item.max_w)
+                let ikh = opt_clamp(item.size_h, item.min_h, item.max_h)
+                let mx = len_resolve_or_zero(item.margin.left, avail_opt(aw)) + len_resolve_or_zero(item.margin.right, avail_opt(aw))
+                let w = match ikw {
+                    .Some(v) => v,
+                    .None => perform_child(mut sv, item.node_id, ikw, ikh, .None, .None,
+                        avail_sub(aw, mx), .MinContent, .InherentSize, true, true).w
+                }
+                max_cw = fmax(max_cw, fmax(w, item.pad_w) + mx)
+            }
+            if sv_aborted(sv) { return LayoutOutput {} }
+            fmax(f_clamp(max_cw + pad_w, mnw, mxw), pad_w)
+        }
+    }
+    if inp.run_mode is .ComputeSize {
+        if kh is .Some(h) { return out_size(outer_w, h) }
+    }
+
+    // 3. Layout in-flow children
+    let pct_h_opt = opt_or(opt_or(kh, opt_max(sz_h, mnh)), mnh)
+    let rpad = padding_resolve(s.padding, .Some(outer_w))
+    let rpad_w = rpad.left + rpad.right
+    let rpad_h = rpad.top + rpad.bottom
+    let c_inner_w = outer_w - rpad_w
+    let c_pct_h = opt_sub_f(pct_h_opt, rpad_h)
+
+    let committed_y = rpad.top
+    let y_for_abs = rpad.top
+    let first_top = CollapsibleMarginSet {}
+    let active_m = CollapsibleMarginSet {}
+    let collapsing_first = true
+
+    for item in mut items {
+        if !sv_charge(mut sv, 2) { return LayoutOutput {} }
+        if item.position is .Absolute {
+            item.static_x = rpad.left
+            item.static_y = y_for_abs
+            continue
+        }
+        let ml = len_resolve(item.margin.left, .Some(outer_w))
+        let mr = len_resolve(item.margin.right, .Some(outer_w))
+        let mt = len_resolve(item.margin.top, .Some(outer_w))
+        let mb = len_resolve(item.margin.bottom, .Some(outer_w))
+        let nml = ml ?? 0.0
+        let nmr = mr ?? 0.0
+        let nmt = mt ?? 0.0
+        let nmb = mb ?? 0.0
+        let stretch_w = c_inner_w - (nml + nmr)
+
+        let y_m_off = 0.0f32
+        if !item.is_in_same_bfc {
+            if !collapsing_first || !collapse_start {
+                y_m_off = margin_set_resolve(margin_set_with(active_m, nmt))
+            }
+        }
+        let child_kw: Option<f32> = .Some(f_clamp(item.size_w ?? stretch_w, item.min_w, item.max_w))
+        let child_kh = opt_clamp(item.size_h, item.min_h, item.max_h)
+        let c_inp = LayoutInput {
+            run_mode: .PerformLayout, sizing_mode: .InherentSize, axis: .Both,
+            known_w: child_kw, known_h: child_kh,
+            parent_w: .Some(c_inner_w), parent_h: c_pct_h,
+            avail_w: .Definite(stretch_w), avail_h: .MinContent,
+            collapse_top: item.is_in_same_bfc, collapse_bottom: item.is_in_same_bfc
+        }
+        let c_out = if item.is_in_same_bfc {
+            compute_block_child(mut sv, item.node_id, c_inp, true)
+        } else {
+            compute_child(mut sv, item.node_id, c_inp)
+        }
+        if sv_aborted(sv) { return LayoutOutput {} }
+        let top_set = margin_set_with(c_out.top_margin, nmt)
+        let bot_set = margin_set_with(c_out.bottom_margin, nmb)
+
+        let free_x = fmax(0.0, stretch_w - c_out.w)
+        let auto_x_n = (if ml.is_none() { 1u64 } else { 0u64 }) + (if mr.is_none() { 1u64 } else { 0u64 })
+        let auto_x = if auto_x_n > 0 { free_x / auto_x_n.to_f32() } else { 0.0f32 }
+        let rml = ml ?? auto_x
+        let rmt = margin_set_resolve(top_set)
+
+        // Note: Taffy 0.10.1 resolves relative vertical inset in block layout against height 0.0.
+        let il = len_resolve(item.inset.left, .Some(c_inner_w))
+        let ir = len_resolve(item.inset.right, .Some(c_inner_w))
+        let it = len_resolve(item.inset.top, .Some(0.0))
+        let ib = len_resolve(item.inset.bottom, .Some(0.0))
+        let ins_x = il ?? (match ir { .Some(v) => -v, .None => 0.0f32 })
+        let ins_y = it ?? (match ib { .Some(v) => -v, .None => 0.0f32 })
+
+        if item.is_in_same_bfc && (!collapsing_first || !collapse_start) {
+            y_m_off = margin_set_resolve(margin_set_with(active_m, rmt))
+        }
+        item.can_collapse_through = c_out.can_collapse_through
+        let lx = rpad.left + rml + ins_x
+        let base_y = if item.is_in_same_bfc { fmax(committed_y, 0.0) } else { committed_y }
+        let ly = base_y + y_m_off + ins_y
+        sv.unrounded[item.node_id] = CssLayout { x: lx, y: ly, w: c_out.w, h: c_out.h }
+
+        if collapsing_first {
+            if item.can_collapse_through {
+                first_top = margin_set_merge(margin_set_merge(first_top, top_set), bot_set)
+            } else {
+                first_top = margin_set_merge(first_top, top_set)
+                collapsing_first = false
+            }
+        }
+        if item.can_collapse_through {
+            active_m = margin_set_merge(margin_set_merge(active_m, top_set), bot_set)
+            y_for_abs = committed_y + c_out.h + y_m_off
+        } else {
+            committed_y = ly - ins_y + c_out.h
+            active_m = bot_set
+            y_for_abs = committed_y + margin_set_resolve(active_m)
+        }
+    }
+
+    let last_bot = active_m
+    let bot_off = if collapse_end { 0.0f32 } else { margin_set_resolve(last_bot) }
+    let intr_h = fmax(0.0, committed_y + rpad.bottom + bot_off)
+    let outer_h = fmax(kh ?? f_clamp(intr_h, mnh, mxh), pad_h)
+
+    if inp.run_mode is .ComputeSize { return out_size(outer_w, outer_h) }
+
+    // 4. Layout absolutely positioned children
+    for item in items {
+        if !sv_charge(mut sv, 2) { return LayoutOutput {} }
+        if !(item.position is .Absolute) { continue }
+        let cs = sv.nodes[item.node_id].style
+        if cs.display is .None || !(cs.position is .Absolute) { continue }
+        let cpad = padding_resolve(cs.padding, .Some(outer_w))
+        let cpad_w = cpad.left + cpad.right
+        let cpad_h = cpad.top + cpad.bottom
+        let ml = len_resolve(cs.margin.left, .Some(outer_w))
+        let mr = len_resolve(cs.margin.right, .Some(outer_w))
+        let mt = len_resolve(cs.margin.top, .Some(outer_w))
+        let mb = len_resolve(cs.margin.bottom, .Some(outer_w))
+        let left = len_resolve(cs.inset.left, .Some(outer_w))
+        let right = len_resolve(cs.inset.right, .Some(outer_w))
+        let top = len_resolve(cs.inset.top, .Some(outer_h))
+        let bottom = len_resolve(cs.inset.bottom, .Some(outer_h))
+
+        let (sw0, sh0) = apply_ratio(len_resolve(cs.size_w, .Some(outer_w)), len_resolve(cs.size_h, .Some(outer_h)), cs.aspect_ratio)
+        let (mnw0, mnh0) = apply_ratio(len_resolve(cs.min_w, .Some(outer_w)), len_resolve(cs.min_h, .Some(outer_h)), cs.aspect_ratio)
+        let mnw = opt_max_f(opt_or(mnw0, .Some(cpad_w)), cpad_w)
+        let mnh = opt_max_f(opt_or(mnh0, .Some(cpad_h)), cpad_h)
+        let (mxw, mxh) = apply_ratio(len_resolve(cs.max_w, .Some(outer_w)), len_resolve(cs.max_h, .Some(outer_h)), cs.aspect_ratio)
+        let akw = opt_clamp(sw0, mnw, mxw)
+        let akh = opt_clamp(sh0, mnh, mxh)
+
+        if akw.is_none() && left is .Some(l) && right is .Some(r) {
+            let nw = fmax(f_sub_opt(f_sub_opt(outer_w, ml), mr) - l - r, 0.0)
+            let (w1, h1) = apply_ratio(.Some(nw), akh, cs.aspect_ratio)
+            akw = opt_clamp(w1, mnw, mxw)
+            akh = opt_clamp(h1, mnh, mxh)
+        }
+        if akh.is_none() && top is .Some(t) && bottom is .Some(bt) {
+            let nh = fmax(f_sub_opt(f_sub_opt(outer_h, mt), mb) - t - bt, 0.0)
+            let (w1, h1) = apply_ratio(akw, .Some(nh), cs.aspect_ratio)
+            akw = opt_clamp(w1, mnw, mxw)
+            akh = opt_clamp(h1, mnh, mxh)
+        }
+        let aw_c = Avail.Definite(f_clamp(outer_w, mnw, mxw))
+        let ah_c = Avail.Definite(f_clamp(outer_h, mnh, mxh))
+        let (mw, mh) = measure_child_both(mut sv, item.node_id, akw, akh, .Some(outer_w), .Some(outer_h), aw_c, ah_c, .ContentSize)
+        let fw = f_clamp(akw ?? mw, mnw, mxw)
+        let fh = f_clamp(akh ?? mh, mnh, mxh)
+        let _ = perform_child(mut sv, item.node_id, .Some(fw), .Some(fh), .Some(outer_w), .Some(outer_h), aw_c, ah_c, .ContentSize, false, false)
+        if sv_aborted(sv) { return LayoutOutput {} }
+
+        let naml = if left.is_some() { ml ?? 0.0 } else { 0.0 }
+        let namr = if right.is_some() { mr ?? 0.0 } else { 0.0 }
+        let namt = if top.is_some() { mt ?? 0.0 } else { 0.0 }
+        let namb = if bottom.is_some() { mb ?? 0.0 } else { 0.0 }
+        let sp_x = match right { .Some(r) => outer_w - r - (left ?? 0.0), .None => fw }
+        let sp_y = match bottom { .Some(bt) => outer_h - bt - (top ?? 0.0), .None => fh }
+        let free_x = sp_x - fw - (naml + namr)
+        let free_y = sp_y - fh - (namt + namb)
+        let ac_x = (if ml.is_none() { 1u64 } else { 0u64 }) + (if mr.is_none() { 1u64 } else { 0u64 })
+        let am_x = if ac_x == 2 && (sw0.is_none() || (sw0 ?? 0.0) >= free_x) { 0.0f32 }
+            else if ac_x > 0 { free_x / ac_x.to_f32() } else { 0.0f32 }
+        let ac_y = (if mt.is_none() { 1u64 } else { 0u64 }) + (if mb.is_none() { 1u64 } else { 0u64 })
+        let am_y = if ac_y == 2 && (sh0.is_none() || (sh0 ?? 0.0) >= free_y) { 0.0f32 }
+            else if ac_y > 0 { free_y / ac_y.to_f32() } else { 0.0f32 }
+        let rml = ml ?? am_x
+        let rmr = mr ?? am_x
+        let rmt = mt ?? am_y
+        let rmb = mb ?? am_y
+
+        let lx = match (left, right) {
+            (.Some(l), _) => l + rml,
+            (.None, .Some(r)) => outer_w - fw - r - rmr,
+            (.None, .None) => item.static_x + rml
+        }
+        let ly = match (top, bottom) {
+            (.Some(t), _) => t + rmt,
+            (.None, .Some(bt)) => outer_h - fh - bt - rmb,
+            (.None, .None) => item.static_y + rmt
+        }
+        sv.unrounded[item.node_id] = CssLayout { x: lx, y: ly, w: fw, h: fh }
+    }
+
+    // 5. Hidden children
+    for i in 0..n_ch {
+        if !sv_charge(mut sv, 1) { return LayoutOutput {} }
+        let cid = sv.nodes[node_id].children[i]
+        if sv.nodes[cid].style.display is .None {
+            sv.unrounded[cid] = CssLayout {}
+            let _ = perform_child(mut sv, cid, .None, .None, .None, .None, .MaxContent, .MaxContent, .InherentSize, false, false)
+        }
+    }
+
+    let all_collapse = for item in items {
+        if !(item.position is .Absolute) && !item.can_collapse_through { break false }
+    } else { true }
+    let top_m = if collapse_start { first_top } else { margin_set_from(len_resolve_or_zero(s.margin.top, inp.parent_w)) }
+    let bot_m = if collapse_end { last_bot } else { margin_set_from(len_resolve_or_zero(s.margin.bottom, inp.parent_w)) }
+    LayoutOutput {
+        w: outer_w, h: outer_h,
+        top_margin: top_m, bottom_margin: bot_m,
+        can_collapse_through: !prevents_collapse && all_collapse
+    }
+}
