@@ -1,0 +1,316 @@
+namespace isocastd_core
+
+priv const CONNECT_LIMIT_US: u64 = 10000000
+priv const WRITE_LIMIT_US: u64 = 10000000
+priv const ACK_DRAIN_US: u64 = 1500000
+priv const CLOSE_LIMIT_US: u64 = 500000
+
+// One finite job at a time. DNS, trust roots, the socket and the entire
+// publish live on this worker, never on the control or media thread.
+priv struct UploadJob {
+    serial: u64, connect_by: u64, seconds: u64, server: rtmp.Endpoint, key: Vec<u8>,
+}
+
+priv enum AdvisorJob {
+    Upload(UploadJob),
+    Optimize { serial: u64, folder: str, setup: str },
+}
+
+priv fn discard_job(move work: AdvisorJob) {
+    let .Upload(job) = move work else { return }
+    job.key.zeroize()
+}
+
+@derive(Copy)
+priv struct Diagnostic { disk: (u64, f64), encoders: Probe }
+
+priv enum AdvisorAnswer {
+    Measured(isocast.advisor.UploadSample), Transport(str),
+    Tested(Diagnostic), Refused(isocast.proto.RpcError),
+}
+
+priv struct UploadReply { serial: u64, answer: AdvisorAnswer }
+
+priv struct UploadBus {
+    jobs: std.sync.Channel<AdvisorJob> = std.sync.Channel.new<AdvisorJob>(1),
+    done: std.sync.Channel<UploadReply> = std.sync.Channel.new<UploadReply>(2),
+    active: Atomic<u64> = Atomic.new(0u64), started: Atomic<u64> = Atomic.new(0u64),
+    probe: Bridge, encoding: Atomic<bool> = Atomic.new(false),
+}
+
+priv fn upload_bus(wake: reactor.Waker) -> UploadBus fails { Fault } {
+    let frames = std.sync.Shared.new_mutex(CoverFrames {})
+    defer std.sync.Shared.release_mutex(move frames)
+    let probe = bridge(wake, frames)?
+    UploadBus { probe }
+}
+
+priv fn release_uploads(move bus: UploadBus) {
+    let UploadBus { jobs, done, probe, .. } = move bus
+    release_bridge(move probe)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move done)
+}
+
+// The normal diagnostic writes and syncs 4 MiB, then opens real encoders.
+// Keep both operations off the reactor. The encoder and live media paths
+// share bank numbers: advertise ownership before rechecking cancellation,
+// and release it only after Worker.media has disposed of every session.
+priv fn test_optimization(bus: UploadBus, cfg: Settings, serial: u64, folder: str, doc: str)
+    -> Diagnostic needs { Host, mediaio.Storage, std.sys.Fs, Worker } fails { isocast.proto.RpcError } {
+    let setup = isocast.proto.parse_setup(doc)?
+    let disk = measure_disk(folder)?
+    bus.probe.halt.store(false, .Release)
+    bus.encoding.store(true, .SeqCst)
+    defer bus.encoding.store(false, .SeqCst)
+    if bus.active.load(.SeqCst) != serial { fail wrong_state("optimize: cancelled") }
+    Worker.media(bus.probe, cfg, setup, 0) catch { e => fail unavailable(e.message) }
+    let .Ok(encoders) = bus.probe.probe.try_recv() else { fail unavailable("tune: no measurements returned") }
+    Diagnostic { disk, encoders }
+}
+
+priv fn upload_worker(bus: UploadBus, settings: Settings, anchor: Option<str>)
+    needs { Host, reactor.Reactor, tlsx.Tls, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs, Worker, mediaio.Storage } {
+    let cfg = settings.clone()
+    cfg.probe = true
+    while (try bus.jobs.recv()) is .Ok(work) {
+        let reply = match move work {
+            .Upload(job) => {
+                defer job.key.zeroize()
+                if bus.active.load(.Acquire) != job.serial { continue }
+                let answer = match try measure_upload(bus, job, anchor) {
+                    .Ok(sample) => AdvisorAnswer.Measured(sample),
+                    .Err(e) => AdvisorAnswer.Transport(e.message.clone()),
+                }
+                UploadReply { serial: job.serial, answer }
+            },
+            .Optimize { serial, folder, setup } => {
+                if bus.active.load(.Acquire) != serial { continue }
+                let answer = match try test_optimization(bus, cfg, serial, folder, setup) {
+                    .Ok(sample) => AdvisorAnswer.Tested(sample),
+                    .Err(e) => AdvisorAnswer.Refused(e),
+                }
+                UploadReply { serial, answer }
+            },
+        }
+        let _ = bus.done.try_send(reply)
+        reactor.Reactor.signal(bus.probe.wake) ?? ()
+    }
+}
+
+priv struct UploadLink {
+    fd: u64, ready: bool, received: u64 = 0, output: ipc.Outbox,
+    buf: Vec<u8> = Vec.zeroed_u8(16384), publisher: rtmp.Publisher,
+}
+
+// Only fixed diagnostics leave this transport. A refusal often includes
+// the complete publish name, or the portion before its first '?'.
+priv fn upload_read(mut io: reactor.Loop, mut link: UploadLink, mut tls: Vec<tlsx.Conn>, mut meter: isocast.advisor.UploadMeter)
+    needs { reactor.Reactor, tlsx.Tls, Host } fails { Fault } {
+    let refused = fault("RTMP handshake failed or the server rejected the test")
+    for _ in 0..8 {
+        let status = reactor.Reactor.read(mut io, link.fd, mut link.buf) ?? fail fault("RTMP read failed")
+        if status is .Eof { fail fault("the server closed the connection") }
+        let .Bytes(n) = status else { break }
+        link.received += n
+        if link.received > 4194304 { fail fault("too much RTMP control data") }
+        if tls.is_empty() {
+            if !link.publisher.on_recv(link.buf[0..n]) { fail refused }
+        } else { tlsx.Tls.feed_rx(mut tls[0], link.buf[0..n]) ?? fail fault("RTMPS input failed") }
+    }
+    if !link.ready {
+        let step = tlsx.Tls.step(mut tls[0]) ?? fail fault("RTMPS handshake failed")
+        if step is .Closed { fail fault("the TLS peer disconnected") }
+        link.ready = step is .Ready
+    }
+    if link.ready && !tls.is_empty() {
+        for _ in 0..8 {
+            let n = tlsx.Tls.read(mut tls[0], mut link.buf) ?? fail fault("RTMPS read failed")
+            if n == 0 { break }
+            if !link.publisher.on_recv(link.buf[0..n]) { fail refused }
+        }
+    }
+    while link.publisher.next_event() is .Some(event) {
+        if event is .Ack(count) { meter.ack(micros(), count) }
+        if event is .Error(_) { fail refused }
+    }
+}
+
+// Count only RTMP bytes accepted by TCP or TLS. Flush all ciphertext
+// before admitting the next frame; a stalled socket cannot grow the queue.
+priv fn upload_flush(mut io: reactor.Loop, mut link: UploadLink, mut tls: Vec<tlsx.Conn>) -> bool
+    needs { reactor.Reactor, tlsx.Tls } fails { Fault } {
+    for _ in 0..32 {
+        if !tls.is_empty() {
+            if !flush_queue(mut io, link.fd, mut link.output)? { return false }
+            let n = tlsx.Tls.take_tx(mut tls[0], mut link.buf) ?? fail fault("RTMPS output failed")
+            if n > 0 {
+                link.output.try_push(link.buf[0..n]) ?? fail fault("RTMPS output limit")
+                continue
+            }
+        }
+        if !link.ready { return true }
+        let .Some(part) = link.publisher.out_slice() else { return true }
+        if part.payload.is_some() || part.header.is_empty() { fail fault("invalid RTMP frame") }
+        let n = if tls.is_empty() {
+            match reactor.Reactor.write(mut io, link.fd, part.header) ?? fail fault("RTMP write failed") {
+                .Bytes(size) => size, .WouldBlock => return false, .Eof => fail fault("the server disconnected"),
+            }
+        } else {
+            let size = std.num.min(16384u64, part.header.len())
+            tlsx.Tls.write(mut tls[0], part.header[0..size]) ?? fail fault("RTMPS write failed")
+        }
+        if n == 0 { return false }
+        if !link.publisher.advance(n) { fail fault("invalid RTMP write count") }
+    }
+    false
+}
+
+priv fn upload_goodbye(mut io: reactor.Loop, mut link: UploadLink, mut tls: Vec<tlsx.Conn>, bus: UploadBus, serial: u64)
+    needs { Host, reactor.Reactor, tlsx.Tls } {
+    link.publisher.close()
+    let until = micros()+CLOSE_LIMIT_US
+    let events = [reactor.Event.Timeout; 4]
+    while bus.active.load(.Acquire) == serial && micros() < until {
+        if upload_flush(mut io, mut link, mut tls) ?? true { return }
+        reactor.Reactor.set_interest(mut io, link.fd, .Write) ?? return
+        let _ = reactor.Reactor.poll(mut io, 20, mut events) ?? return
+    }
+}
+
+// std.sys.Dns returns unique addresses in resolver order. As in the stream
+// transport, alternate families so a broken route costs at most one attempt
+// before the other family gets a turn. Never retry a handshake or publish.
+priv fn upload_addresses(host: str) -> Vec<str> needs { std.sys.Dns } fails { Fault } {
+    if (try std.sys.IpAddr.parse(host)).is_ok() { return [host.clone()] }
+    let ips = std.sys.Dns.resolve(host) ?? fail fault("stream host lookup failed")
+    if ips.is_empty() { fail fault("stream host has no addresses") }
+    let v6 = ips[0].contains(":")
+    let first = [ip.clone() for ip in ips if ip.contains(":") == v6]
+    let second = [ip.clone() for ip in ips if ip.contains(":") != v6]
+    let order: Vec<str> = []
+    for i in 0..std.num.max(first.len(), second.len()) {
+        if i < first.len() { order.push(first[i].clone()) }
+        if i < second.len() { order.push(second[i].clone()) }
+    }
+    order
+}
+
+priv fn upload_connect(mut io: reactor.Loop, bus: UploadBus, job: UploadJob, ips: Vec<str>) -> u64
+    needs { Host, reactor.Reactor } fails { Fault } {
+    let options = reactor.SocketOptions { tcp_nodelay: true, notsent_lowat_bytes: 16384, send_buf: 131072 }
+    let events = [reactor.Event.Timeout; 4]
+    for i in 0..ips.len() {
+        let now = micros()
+        if bus.active.load(.Acquire) != job.serial || now >= job.connect_by { break }
+        let remaining = job.connect_by-now
+        let limit = remaining-std.num.min(remaining/2, 100000u64)
+        let until = now + if i+1 < ips.len() { std.num.min(3000000u64, limit) } else { limit }
+        let fd = reactor.Reactor.connect_tcp(mut io, ips[i], job.server.port, options) ?? continue
+        while bus.active.load(.Acquire) == job.serial && micros() < until {
+            let count = reactor.Reactor.poll(mut io, 20, mut events) ?? break
+            let closed = false
+            for e in events[0..count] {
+                if e is .Connected { conn } && conn == fd { return fd }
+                if e is .Closed { conn, .. } && conn == fd { closed = true }
+            }
+            if closed { break }
+        }
+        reactor.Reactor.close_handle(mut io, fd) ?? ()
+    }
+    fail fault("RTMP connect failed")
+}
+
+priv fn measure_upload(bus: UploadBus, job: UploadJob, anchor: Option<str>) -> isocast.advisor.UploadSample
+    needs { Host, reactor.Reactor, tlsx.Tls, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs } fails { Fault } {
+    let timeout = fault("the upload test timed out connecting to the server")
+    let stopped = fault("the upload test was stopped")
+    let host = job.server.host
+    let ips = upload_addresses(host)?
+    if bus.active.load(.Acquire) != job.serial || micros() >= job.connect_by { fail timeout }
+    let tls = Vec.new_linear<tlsx.Conn>()
+    defer { Vec.drain_with(move tls) { move c => tlsx.Tls.close(move c) } }
+    if job.server.secure {
+        let cfg = client_tls_with_ca(host, anchor)?
+        defer tlsx.ClientConfig.wipe(move cfg)
+        let conn = tlsx.Tls.open_client(cfg) ?? fail fault("RTMPS TLS initialization failed")
+        tls.push_linear(move conn)
+    }
+    if bus.active.load(.Acquire) != job.serial || micros() >= job.connect_by { fail timeout }
+    let io = reactor.Reactor.open(reactor.Config { max_conns: 4 }) ?? fail fault("cannot start the upload test")
+    defer reactor.Reactor.close(move io)
+    let fd = upload_connect(mut io, bus, job, ips)?
+    defer { reactor.Reactor.close_handle(mut io, fd) ?? () }
+    if bus.active.load(.Acquire) != job.serial || micros() >= job.connect_by { fail timeout }
+    let output = ipc.Outbox.new(65536) ?? fail fault("RTMPS output limit")
+    let publisher = rtmp.Publisher.for_upload(job.server.clone()) ?? fail fault("invalid RTMP server")
+    let link = UploadLink { fd, ready: !job.server.secure, publisher, output }
+    defer { link.publisher.on_eof(); link.buf.zeroize() }
+    let random = [0u8; 1528]
+    Host.random(mut random)
+    if !link.publisher.start(micros(), random, job.key) { fail fault("invalid stream key") }
+    let meter = isocast.advisor.UploadMeter.new()
+    let limit = job.seconds * 1000000
+    let budget = job.seconds * isocast.advisor.UPLOAD_CAP_KBPS * 125
+    let began = 0u64
+    let base = 0u64
+    let ended = 0u64
+    let total = 0u64
+    let blocked = 0u64
+    let events = [reactor.Event.Timeout; 8]
+    let wait = 0i32
+    loop {
+        let count = reactor.Reactor.poll(mut io, wait, mut events) ?? fail fault("RTMP poll failed")
+        if bus.active.load(.Acquire) != job.serial { fail stopped }
+        let now = micros()
+        if began == 0 && now >= job.connect_by { fail timeout }
+        if ended != 0 && now-ended >= ACK_DRAIN_US { break }
+        if began != 0 && ended == 0 && (now-began >= limit+WRITE_LIMIT_US ||
+            (blocked != 0 && now-blocked >= WRITE_LIMIT_US)) { fail fault("RTMP write timed out") }
+        let closed = false
+        for e in events[0..count] {
+            if e is .Closed { conn, .. } && conn == fd { closed = true }
+        }
+        if closed {
+            if ended != 0 { break }
+            fail fault("the server closed the connection")
+        }
+        link.publisher.on_tick(now)
+        if link.publisher.state() is .Offline { fail fault("RTMP write timed out") }
+        if (try upload_read(mut io, mut link, mut tls, mut meter)) is .Err(e) {
+            if ended != 0 { break }
+            fail e
+        }
+        if bus.active.load(.Acquire) != job.serial { fail stopped }
+        let drained = upload_flush(mut io, mut link, mut tls)?
+        reactor.Reactor.set_interest(mut io, fd, if drained { .Read } else { .ReadWrite }) ?? fail fault("RTMP poll failed")
+        wait = 20
+        if !drained {
+            if blocked == 0 { blocked = now }
+            continue
+        }
+        blocked = 0
+        if !(link.publisher.state() is .Live) || ended != 0 { continue }
+        let at = micros()
+        let sent = link.publisher.stats().sent
+        if began == 0 {
+            if at >= job.connect_by { fail timeout }
+            began = at
+            base = sent
+            bus.started.store(job.serial, .Release)
+        }
+        let elapsed = at-began
+        let bytes = sent-base
+        if bytes > budget+65536 { fail fault("upload byte limit exceeded") }
+        if elapsed >= limit {
+            ended = at
+            total = bytes
+        } else if meter.can_send(elapsed, limit, bytes) {
+            if !link.publisher.upload_frame((elapsed/1000).to_u32(), bytes == 0) { fail fault("cannot queue RTMP filler") }
+            wait = 0
+        } else { wait = 2 }
+    }
+    let sample = meter.finish(ended-began, total) ?? fail fault("the test ended before it was half done")
+    upload_goodbye(mut io, mut link, mut tls, bus, job.serial)
+    sample
+}

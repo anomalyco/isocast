@@ -331,6 +331,25 @@ int blood_reactor_peer(uint64_t key, uint64_t id, Address *a) {
     return 0;
 }
 
+/* UDP connect selects the outgoing interface without sending a packet. */
+int blood_reactor_route(const Address *peer, Address *src) {
+    if (peer->family != 4 && peer->family != 6) return BAD;
+    Name dest = {0}, local = {0};
+    socklen_t len = address(&dest, peer), size = sizeof(local);
+    int type = SOCK_DGRAM;
+#ifndef __APPLE__
+    type |= SOCK_CLOEXEC | SOCK_NONBLOCK;
+#endif
+    int fd = socket(dest.sa.sa_family, type, 0);
+    if (fd < 0) return status(errno);
+    int rc = configure(fd, 0, NULL);
+    if (rc) rc = status(rc);
+    if (!rc && (connect(fd, &dest.sa, len) || getsockname(fd, &local.sa, &size))) rc = status(errno);
+    close(fd);
+    if (!rc) { *src = (Address){0}; decode(&local, src); }
+    return rc;
+}
+
 int blood_reactor_info(uint64_t key, uint64_t id, Address *a, Options *o, char *path, size_t cap) {
     Slot *s = slot(lookup(key), id);
     if (!s) return INVALID;

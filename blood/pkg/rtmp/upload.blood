@@ -1,0 +1,120 @@
+namespace rtmp
+
+// Upload probes use the ordinary RTMP handshake, parser and publish/close
+// commands. Their only media is one black AVC picture followed by filler NALs.
+// Keep at most one such message outstanding, outside the live encoder queue.
+priv struct UploadFrames { first: Vec<u8>, inter: Vec<u8> }
+
+priv fn upload_avcc() -> Vec<u8> {
+    let sps: Vec<u8> = [
+        0x67, 0x42, 0xc0, 0x0d, 0xd9, 0x01, 0x41, 0x9f, 0x9f, 0x01, 0x10, 0x00, 0x00, 0x03,
+        0x00, 0x10, 0x00, 0x00, 0x03, 0x03, 0xc0, 0xf1, 0x42, 0xa4, 0x80,
+    ]
+    let pps: Vec<u8> = [
+        0x68, 0xcb, 0x83, 0xcb, 0x20,
+    ]
+    let record: Vec<u8> = [1, sps[1], sps[2], sps[3], 0xff, 0xe1]
+    record.push_u16_be(sps.len().to_u16())
+    record.push_bytes(sps)
+    record.push(1)
+    record.push_u16_be(pps.len().to_u16())
+    record.push_bytes(pps)
+    record
+}
+
+priv fn upload_frames() -> UploadFrames {
+    // 320x180 baseline IDR and 32 KiB type-12 filler (stream/speed.rs).
+    let idr: Vec<u8> = [
+        0x65, 0x88, 0x84, 0x09, 0xf2, 0x62, 0x80, 0x00, 0xa1, 0x6c, 0x9c, 0x9c, 0x9c, 0x9c,
+        0x9c, 0x9c, 0x9c, 0x9c, 0x9c, 0x9c, 0x9c, 0x9c, 0x9c, 0x9c, 0x9c, 0x9c, 0x9c, 0x9c,
+        0x9d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75,
+        0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+        0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
+        0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75,
+        0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+        0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
+        0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75,
+        0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+        0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
+        0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75,
+        0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d,
+        0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5e,
+    ]
+    let first = video_tag(.Avc, .Frame, true, 0)
+    first.push_u32_be(idr.len().to_u32())
+    first.push_bytes(idr)
+    let inter = video_tag(.Avc, .Frame, false, 0)
+    let filler = Vec.with_capacity<u8>(32772)
+    filler.push_u32_be(32768)
+    filler.push(0x0c)
+    filler.resize_u8(32771, 0xff)
+    filler.push(0x80)
+    first.push_bytes(filler)
+    inter.push_bytes(filler)
+    UploadFrames { first, inter }
+}
+
+pub fn Publisher.for_upload(move endpoint: Endpoint) -> Option<Publisher> {
+    // The standard AAC descriptor satisfies the publisher's configuration
+    // contract; upload_headers deliberately emits no audio metadata or track.
+    let config = Config { encoder: "Isocast 0.0.19 upload test", video_config: upload_avcc(),
+        width: 320, height: 180, fps: 30.0, kbps: 50000, main: Track { config: [0x11, 0x90] } }
+    let p = Publisher.new(move endpoint, move config, Options {})?
+    p.upload = .Some(upload_frames())
+    .Some(p)
+}
+
+priv fn upload_headers(mut p: Publisher) {
+    p.tx.controls.push_back(control(5, 256*1024))
+    p.window_sent = true
+    let metadata = Vec.new<u8>()
+    text_value(mut metadata, "@setDataFrame")
+    text_value(mut metadata, "onMetaData")
+    metadata.push(8)
+    metadata.push_u32_be(5)
+    number_field(mut metadata, "width", p.media.width)
+    number_field(mut metadata, "height", p.media.height)
+    number_field(mut metadata, "videocodecid", 7)
+    number_field(mut metadata, "framerate", 30)
+    text_field(mut metadata, "encoder", p.media.encoder)
+    object_end(mut metadata)
+    p.tx.controls.push_back(framed(4, p.stream, 18, 0, metadata, OUT_CHUNK))
+    let avc = video_tag(.Avc, .Start, true, 0)
+    avc.push_bytes(p.media.video_config)
+    p.tx.controls.push_back(framed(6, p.stream, 9, 0, avc, OUT_CHUNK))
+}
+
+pub fn Publisher.upload_frame(mut p: Publisher, ms: u32, first: bool) -> bool {
+    if p.state != .Live || busy(p) { return false }
+    let .Some(frames) = p.upload else { return false }
+    let wire = if first { framed(6, p.stream, 9, ms, frames.first, OUT_CHUNK) }
+        else { framed(6, p.stream, 9, ms, frames.inter, OUT_CHUNK) }
+    p.tx.controls.push_back(move wire)
+    p.last_write = p.now
+    true
+}
+
+test "upload requests small ACKs and sends only metadata, AVC, black IDR and filler" {
+    let endpoint = parse_url("rtmp://127.0.0.1/live") ?? { assert false; return }
+    let p = Publisher.for_upload(move endpoint) ?? { assert false; return }
+    p.stream = 7
+    p.state = .AwaitingStart
+    assert p.on_recv(mock_status("NetStream.Publish.Start"))
+    let rx = ChunkRx { size: OUT_CHUNK }
+    for i in 0..5 {
+        if i >= 3 { assert p.upload_frame(10, i == 3); assert !p.upload_frame(20, false) }
+        let .Some(part) = p.out_slice() else { assert false; return }
+        let len = part.len()
+        let reader = std.bytes.Reader.new(part.header)
+        let .Some(msg) = rx.next(mut reader)? else { assert false; return }
+        assert reader.is_empty()
+        if i == 0 { assert msg.header.kind == 5 && msg.body == [0, 4, 0, 0] }
+        if i == 1 { assert msg.header.kind == 18 && command_name(msg.body) == .Some("@setDataFrame") }
+        if i == 2 { assert msg.header.kind == 9 && msg.body[1] == 0 && msg.body[13] == 0x67 }
+        if i == 3 { assert msg.body[0] == 0x17 && msg.body[9] == 0x65 && msg.body.len() == 32975 }
+        if i == 4 { assert msg.body[0] == 0x27 && msg.body[9] == 0x0c && msg.body[32776] == 0x80 }
+        assert p.advance(len)
+    }
+    assert p.out_slice().is_none()
+    p.on_eof()
+}

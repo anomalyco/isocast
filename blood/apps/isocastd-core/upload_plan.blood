@@ -1,0 +1,386 @@
+namespace isocastd_core
+
+// Resolve the URL and its credential account together. Only a Run plan
+// (empty reason) can proceed to the store, and never via the main key cache.
+priv struct SpeedPlan {
+    canvas: str, id: str, service: str, endpoint: rtmp.Endpoint, fps: u32, seconds: u64,
+    account: str = "", reason: str = "",
+}
+
+priv fn speed_failed(message: str) -> isocast.proto.RpcError {
+    isocast.proto.RpcError { code: isocast.proto.FAILED, message: message.clone() }
+}
+
+priv fn speed_service(name: str) -> isocast.advisor.Service {
+    match name {
+        "twitch" => .Twitch, "youtube" => .YouTube, "facebook" => .Facebook, "kick" => .Kick, _ => .Custom,
+    }
+}
+
+priv fn literal_loopback(host: str) -> bool {
+    let ip = std.sys.IpAddr.parse(host) ?? return false
+    match ip {
+        .V4(v4) => v4.octets()[0] == 127,
+        .V6(v6) => v6 == std.sys.Ipv6Addr.LOCALHOST,
+    }
+}
+
+priv fn twitch_ingest(url: rtmp.Endpoint) -> bool {
+    if !url.secure || url.port != 443 || url.app != "app" { return false }
+    let host = url.host.strip_suffix(".") ?? url.host.clone()
+    for label in host.split(".") {
+        if label.is_empty() || label.starts_with("-") || label.ends_with("-") { return false }
+        let bytes: [u8] = label
+        for c in bytes {
+            if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') { return false }
+        }
+    }
+    // Other global-contribute hosts include third-party IVS channels.
+    host == "ingest.global-contribute.live-video.net" || host.ends_with(".contribute.live-video.net") || host.ends_with(".twitch.tv")
+}
+
+// Errors deliberately contain no part of an untrusted URL, including the
+// scheme, authority and port: a pasted key can land in any of those fields.
+priv fn speed_endpoint(service: str, supplied: std.json.Value, secondary: bool) -> rtmp.Endpoint fails { isocast.proto.RpcError } {
+    let bad = speed_failed("stream.server: give an rtmp:// or rtmps:// address without credentials, like rtmp://host/app")
+    let raw = if supplied.is_null() {
+        match service {
+            "twitch" => "rtmps://ingest.global-contribute.live-video.net/app",
+            "youtube" => "rtmps://a.rtmps.youtube.com/live2",
+            "facebook" => "rtmps://rtmp-api.facebook.com/rtmp",
+            _ => fail speed_failed("stream.server: $service needs a server, like rtmps://host/app"),
+        }
+    } else { (supplied.as_str() ?? fail bad).trim() }
+    if raw.len() > 4096 || raw.contains("\\") { fail bad }
+    let parts = raw.split_once("://") ?? fail bad
+    let scheme = parts.before.ascii_lower_str()
+    if scheme != "rtmp" && scheme != "rtmps" { fail bad }
+    for ch in std.text.chars(parts.after) {
+        if std.text.is_whitespace(ch) || std.text.is_term_hazard(ch) { fail bad }
+    }
+    let addr = "$scheme://${parts.after}"
+    if !isocast.proto.valid_server(addr) && !(secondary && isocast.proto.destination_url(addr)) { fail bad }
+    if (try addr.split_once("?")) is .Ok(q) && !(q.before.ends_with("/live2") && q.after == "backup=1") &&
+        !(secondary && isocast.proto.destination_url(addr)) { fail bad }
+    if !parts.after.trim_matches("/").contains("/") {
+        if service != "kick" { fail speed_failed("server: give the application after the host, like rtmp://host/app; set the stream key separately") }
+        addr = "${addr.trim_matches("/")}/app"
+    }
+    let url = rtmp.parse_url(addr) ?? fail bad
+    if url.app.contains("[") || url.app.contains("]") { fail bad }
+    let app = match service { "twitch" | "kick" => "app", "youtube" => "live2", "facebook" => "rtmp", _ => "" }
+    if !app.is_empty() && url.app.starts_with("$app/") {
+        fail speed_failed("server: this looks like it has the stream key after /$app/; give the server alone and use `isocast stream key set`")
+    }
+    if (service == "facebook" || service == "kick") && !url.secure {
+        fail speed_failed("server: $service only accepts RTMPS; use an rtmps:// address")
+    }
+    url.host = url.host.ascii_lower_str()
+    let authority = url.host.clone()
+    if url.host.contains(":") {
+        let ip = std.sys.Ipv6Addr.parse(url.host) ?? fail bad
+        url.host = ip.text()
+        authority = "[${url.host}]"
+    }
+    if url.port != (if url.secure { 443u16 } else { 1935u16 }) { authority = "$authority:${url.port}" }
+    url.tc_url = "$scheme://$authority/${url.app}"
+    url
+}
+
+priv fn check_optimize_caller(caller: isocast.proto.Caller, live: std.json.Value, p: std.json.Value) fails { isocast.proto.RpcError } {
+    if caller is .LocalPerson { .. } { return }
+    for field in ["service", "server"] {
+        let given = isocast.proto.get(p, field)
+        if !given.is_null() && given != isocast.proto.get(live, field) {
+            fail isocast.proto.denied("server: optimize uses the live setup's configured stream destination; leave out service and server")
+        }
+    }
+}
+
+priv fn plan_speed_test(setup: isocast.proto.Setup, p: std.json.Value, caller: isocast.proto.Caller, has_env: bool)
+    -> SpeedPlan fails { isocast.proto.RpcError } {
+    let canvas = isocast.proto.text(p, "canvas", "main")
+    let fps = setup.canvas.fps
+    let live = isocast.proto.get(setup.raw, "stream")
+    if canvas != "main" {
+        let .Some(i) = (setup.canvases.find_index { c => c.id == canvas }) else {
+            let ids = [c.id.clone() for c in setup.canvases]
+            let list = if ids.is_empty() { "main" } else { "main, ${std.text.join(ids, ", ")}" }
+            fail speed_failed("canvas: unknown canvas; canvases: $list")
+        }
+        fps = setup.canvases[i].fps
+        live = setup.canvases[i].stream.clone()
+    }
+    let explicit = !isocast.proto.get(p, "destination").is_null()
+    let id = isocast.proto.text(p, "destination", "main")
+    if explicit && !live.is_object() { fail speed_failed("destination: the live setup has no stream destinations on this canvas") }
+    if id != "main" {
+        let rows = isocast.proto.items(isocast.proto.get(live, "destinations"))
+        let .Some(i) = (rows.find_index { d => isocast.proto.text(d, "id", "") == id }) else {
+            let ids: Vec<str> = ["main"]
+            for row in rows { ids.push(isocast.proto.text(row, "id", "")) }
+            fail speed_failed("destination: unknown destination; destinations: ${std.text.join(ids, ", ")}")
+        }
+        live = stream_row(live, rows[i])
+    }
+    let configured = isocast.proto.text(live, "service", if live.is_object() { "custom" } else { "" })
+    let service = isocast.proto.text(p, "service", configured)
+    let services: Vec<str> = ["twitch", "youtube", "facebook", "kick", "custom"]
+    if !services.contains(service) { fail speed_failed("service: choose twitch, youtube, facebook, kick or custom, or configure a stream") }
+    let allow = isocast.proto.flag(p, "allow_live", false)
+    let local = caller is .LocalPerson { .. }
+    if allow && !local { fail isocast.proto.denied("allow_live: only a local person can publish filler video to a custom server") }
+    let matching = live.is_object() && service == configured
+    let server = isocast.proto.get(p, "server")
+    let saved = isocast.proto.get(live, "server")
+    let override = !server.is_null() && server != saved
+    if !local && (!matching || override) {
+        fail isocast.proto.denied("an upload test goes only to the live setup's configured stream destination; leave out service and server")
+    }
+    if explicit && !matching { fail speed_failed("service: leave out service or choose a matching destination") }
+    if explicit && service == "custom" && override {
+        fail speed_failed("server: this custom destination has its own server and key; leave out server to test it")
+    }
+    let seconds = isocast.proto.number(p, "seconds", 8)
+    if seconds < 3 || seconds > 20 { fail speed_failed("seconds: from 3 to 20") }
+    let selected = if matching && server.is_null() { saved.clone() } else { server.clone() }
+    let endpoint = speed_endpoint(service, selected, id != "main")?
+    let plan = SpeedPlan { canvas, id, fps, seconds, service: service.clone(), endpoint }
+    if service != "custom" && service != "twitch" {
+        let label = match service { "youtube" => "YouTube", "facebook" => "Facebook", _ => "Kick" }
+        plan.reason = "$label has no test mode, so a test would go out live; the stream uses a safe 6 Mbps instead (raise it in Settings > Stream if your connection allows)"
+        return plan
+    }
+    if service == "custom" && !allow {
+        let hint = if local { "pass allow_live (`isocast stream speed-test --allow-live`)" } else { "run it on the engine computer with allow_live (`--allow-live`)" }
+        plan.reason = "a custom server has no test mode, so a test publishes filler video that may go out live (for example on X or a relay); $hint to test it anyway, or use the safe 6 Mbps default"
+        return plan
+    }
+    let same = matching && (!override || ((try speed_endpoint(service, saved, plan.id != "main")) is .Ok(original) && original.tc_url == plan.endpoint.tc_url))
+    let loopback = literal_loopback(plan.endpoint.host)
+    if !same {
+        if service == "twitch" {
+            if !twitch_ingest(plan.endpoint) && !(has_env && loopback) {
+                fail isocast.proto.denied("server: refusing to send a stored twitch stream key to an unconfigured server outside official rtmps:// Twitch ingests on port 443 with path /app")
+            }
+        } else if has_env && !loopback {
+            fail isocast.proto.denied("server: refusing to test an unconfigured server while ISOCAST_STREAM_KEY is set; save the destination in the live setup first")
+        }
+    }
+    if !same && (service == "custom" || !matching) { plan.id = "main" }
+    let account_url = if same { saved.as_str() ?? "" } else { plan.endpoint.tc_url.clone() }
+    plan.account = isocast.control.canvas_account(plan.canvas, plan.id, isocast.control.key_account(service, account_url))
+    plan
+}
+
+priv fn missing_speed_key(plan: SpeedPlan) -> str {
+    let canvas = if plan.canvas == "main" { "" } else { " --canvas ${plan.canvas}" }
+    let dest = if plan.id == "main" { "" } else { " --destination ${plan.id}" }
+    "${plan.service} has no stream key, so the upload couldn't be tested; set it (Settings > Stream, or `isocast stream key set$canvas$dest`) and test again"
+}
+
+// Rebuild this as bytes so intermediate strings containing the publish name
+// do not persist. Preserve other query fields and replace every spelling of
+// bandwidthtest, including a previous false value.
+priv fn bandwidth_key(raw: [u8]) -> Vec<u8> {
+    let q = raw.find_byte(0, raw.len(), '?')
+    let key = Vec.with_capacity<u8>(raw.len()+20)
+    key.push_bytes(raw[0..q])
+    key.push('?')
+    let at = q+1
+    while at < raw.len() {
+        let end = raw.find_byte(at, raw.len(), '&')
+        let eq = raw.find_byte(at, end, '=')
+        if end != at && !std.bytes.eq_ignore_ascii_case(raw, at, eq, "bandwidthtest") {
+            key.push_bytes(raw[at..end])
+            key.push('&')
+        }
+        at = end+1
+    }
+    key.push_bytes("bandwidthtest=true")
+    key
+}
+
+priv fn speed_redact(text: str, published: [u8], raw: [u8]) -> str {
+    let shown = text.clone()
+    let q = raw.find_byte(0, raw.len(), '?')
+    for value in [published, raw, raw[0..q]] {
+        if value.is_empty() { continue }
+        let token = std.text.from_utf8_slice(value) ?? return "<redacted>"
+        defer std.text.zeroize(mut token)
+        shown = shown.replace(token, "<stream key>")
+    }
+    shown
+}
+
+priv fn speed_setup() -> isocast.proto.Setup fails { isocast.proto.RpcError } {
+    isocast.proto.parse_setup(r#"{"version":1,"name":"Upload","canvas":{"width":1920,"height":1080,"fps":60},
+        "recording":{"program":{"encoder":{"codec":"h264","quality":"medium"}},"iso":{"enabled":true}},
+        "sources":[],"scenes":[{"id":"main","items":[]}],
+        "stream":{"service":"custom","server":"rtmps://x.example.invalid/app","destinations":[{"id":"twitch","service":"twitch"}]},
+        "canvases":[{"id":"square","width":1080,"height":1080,"fps":30,"stream":{"service":"twitch"}}]}"#)?
+}
+
+test "upload resolves independent canvas and destination keys, rates and diagnostics" {
+    let setup = speed_setup()?
+    let local = isocast.proto.Caller.LocalPerson { by: "cli" }
+    let dest = isocast.proto.parse_json(r#"{"destination":"twitch"}"#)?
+    let secondary = plan_speed_test(setup, dest, local, false)?
+    assert secondary.account == "twitch [twitch]" && secondary.seconds == 8 && secondary.fps == 60
+    assert secondary.endpoint.tc_url == "rtmps://ingest.global-contribute.live-video.net/app"
+    let square = plan_speed_test(setup, isocast.proto.parse_json(r#"{"canvas":"square","seconds":3}"#)?, local, false)?
+    assert square.account == "canvas:square:main:twitch" && square.fps == 30 && square.seconds == 3
+    let unknown = isocast.proto.parse_json(r#"{"destination":"missing"}"#)?
+    assert (try plan_speed_test(setup, unknown, local, false)) is .Err(d) && d.message.contains("main, twitch")
+    let missing = isocast.proto.parse_json(r#"{"canvas":"missing"}"#)?
+    assert (try plan_speed_test(setup, missing, local, false)) is .Err(c) && c.message.contains("main, square")
+    for n in [0u64, 2u64, 21u64] {
+        let bad = assigned(dest, "seconds", isocast.proto.value(n))
+        assert (try plan_speed_test(setup, bad, local, false)) is .Err(e) && e.message.contains("3 to 20")
+    }
+    let plan = plan_speed_test(setup, assigned(dest, "seconds", isocast.proto.value(20u64)), local, false)?
+    assert plan.seconds == 20
+    plan.canvas = "vertical"
+    plan.id = "backup"
+    let shown = redact.scrub(missing_speed_key(plan))
+    assert shown.contains("has no stream key") && shown.contains("isocast stream key set --canvas vertical --destination backup")
+    let other = isocast.proto.parse_json(r#"{"service":"custom","server":"rtmp://other.example.invalid/app","allow_live":true}"#)?
+    let custom = plan_speed_test(setup, other, local, false)?
+    assert custom.account == "rtmp://other.example.invalid/app"
+    assert (try plan_speed_test(setup, other, local, true)) is .Err(denied) && denied.code == isocast.proto.NOT_PERMITTED
+    for id in ["main", "twitch"] {
+        assert (try plan_speed_test(setup, assigned(other, "destination", isocast.proto.string(id)), local, false)).is_err()
+    }
+    let fallback = plan_speed_test(setup, .Null, local, false)?
+    assert fallback.account.is_empty() && fallback.reason.contains("allow_live")
+}
+
+test "upload and optimize bind every restricted caller to a configured destination" {
+    let setup = speed_setup()?
+    let live = isocast.proto.get(setup.raw, "stream")
+    let person = isocast.proto.Caller.LocalPerson { by: "cli" }
+    let mcp = isocast.proto.attributed(person, "mcp:test")
+    assert mcp is .LocalMcp { .. }
+    let callers: Vec<isocast.proto.Caller> = [mcp, isocast.proto.attributed(person, "mcp"),
+        .RemotePeer { id: "a", name: "remote", can_apply: true }, .ObsWebsocket { id: "local" },
+        .Plugin { id: "plugin", scopes: ["speed_test", "optimize", "apply"] }]
+    let dest = isocast.proto.parse_json(r#"{"destination":"twitch"}"#)?
+    let override = assigned(dest, "server", isocast.proto.string("rtmps://iad05.contribute.live-video.net/app"))
+    let consent = isocast.proto.parse_json(r#"{"allow_live":true}"#)?
+    let changed = isocast.proto.parse_json(r#"{"service":"twitch"}"#)?
+    let known = isocast.proto.parse_json(r#"{"server":"rtmp://other.invalid/app","upload_kbps":8000}"#)?
+    for caller in callers {
+        assert plan_speed_test(setup, dest, caller, false)?.account == "twitch [twitch]"
+        for p in [consent.clone(), override.clone(), changed.clone()] {
+            assert (try plan_speed_test(setup, p, caller, false)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+        }
+        assert isocast.proto.authorize(caller, "speed_test", consent).is_err()
+        assert isocast.proto.authorize(caller, "speed_test", override).is_err()
+        for p in [changed.clone(), known.clone()] {
+            assert (try check_optimize_caller(caller, live, p)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+        }
+        check_optimize_caller(caller, live, .Null)?
+    }
+}
+
+test "upload limits Twitch to secure ingests or a literal test loopback with an environment key" {
+    let setup = speed_setup()?
+    let person = isocast.proto.Caller.LocalPerson { by: "cli" }
+    let twitch = isocast.proto.parse_json(r#"{"service":"twitch"}"#)?
+    for server in ["rtmps://ingest.global-contribute.live-video.net/app", "rtmps://live.twitch.tv/app",
+        "rtmps://IAD05.contribute.live-video.net:443/app/"] {
+        let p = assigned(twitch, "server", isocast.proto.string(server))
+        assert plan_speed_test(setup, p, person, false)?.account == "twitch"
+    }
+    for bad in ["rtmp://iad05.contribute.live-video.net/app", "rtmps://fa723fc1b171.global-contribute.live-video.net/app",
+        "rtmps://evil.invalid/app", "rtmps://live-video.net.evil.invalid/app", "rtmps://notlive-video.net/app",
+        "rtmps://iad05.contribute.live-video.net:8443/app", "rtmps://iad05.contribute.live-video.net/other",
+        "rtmp://127.0.0.1:1935/app"] {
+        let p = assigned(twitch, "server", isocast.proto.string(bad))
+        assert (try plan_speed_test(setup, p, person, false)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+    }
+    for bad in ["rtmp://localhost/app", "rtmp://127.0.0.1.example.invalid/app", "rtmps://x..twitch.tv/app",
+        "rtmps://.twitch.tv/app", "rtmps://evil.invalid\\x.twitch.tv/app", "rtmps://x@live.twitch.tv/app"] {
+        assert (try plan_speed_test(setup, assigned(twitch, "server", isocast.proto.string(bad)), person, true)).is_err()
+    }
+    let dest = isocast.proto.parse_json(r#"{"destination":"twitch","server":"rtmp://127.0.0.1:1935/app"}"#)?
+    assert plan_speed_test(setup, dest, person, true)?.account == "twitch:rtmp://127.0.0.1/app [twitch]"
+    assert literal_loopback("::1") && literal_loopback("127.12.34.56") && !literal_loopback("::ffff:127.0.0.1")
+    let replacement = isocast.proto.parse_json(r#"{"stream":{"destinations":[{"id":"twitch","service":"twitch","server":"rtmp://127.0.0.1:19350/live"}]}}"#)?
+    let relay = isocast.proto.from_setup(isocast.proto.merge_patch(setup.raw, replacement))?
+    let official = assigned(dest, "server", isocast.proto.string("rtmps://iad05.contribute.live-video.net/app"))
+    assert plan_speed_test(relay, official, person, false)?.account == "twitch [twitch]"
+}
+
+test "pasted keys and invalid addresses cannot enter replies; services without test mode stay offline" {
+    let setup = speed_setup()?
+    let local = isocast.proto.Caller.LocalPerson { by: "cli" }
+    for raw in ["rtmps://ingest.global-contribute.live-video.net/app/live_123", "rtmps://host:bad/app/live_123",
+        "live_123", "rtmps://host/app?key=live_123", "rtmp://live_123@host/app", "rtmp://host/app#live_123"] {
+        let p = isocast.proto.object([("service", isocast.proto.string("twitch")), ("server", isocast.proto.string(raw))])
+        assert (try plan_speed_test(setup, p, local, false)) is .Err(e) && !e.message.contains("live_123")
+    }
+    for service in ["youtube", "facebook", "kick"] {
+        let p = isocast.proto.object([("service", isocast.proto.string(service))])
+        if service == "kick" {
+            assert (try plan_speed_test(setup, p, local, false)).is_err()
+            p = assigned(p, "server", isocast.proto.string("rtmp://kick.example.invalid/app"))
+            assert (try plan_speed_test(setup, p, local, false)) is .Err(e) && e.message.contains("rtmps://")
+            p = assigned(p, "server", isocast.proto.string("rtmps://kick.example.invalid"))
+        }
+        let plan = plan_speed_test(setup, p, local, true)?
+        assert !plan.reason.is_empty() && plan.account.is_empty()
+        let result = speed_result(plan.service, plan.endpoint.tc_url, plan.fps, .None, plan.reason)
+        assert !isocast.proto.flag(result, "measured", true) && isocast.proto.number(result, "recommended_kbps", 0) == 6000
+        for k in ["upload_kbps", "method", "capped"] { assert result.get_view(k).is_none() }
+    }
+}
+
+test "a single bandwidth flag replaces earlier flags and the three key forms are redacted" {
+    for raw in ["live_123", "live_123?", "live_123?bandwidthtest=true", "live_123?BANDWIDTHTEST=false&bandwidthtest"] {
+        assert std.bytes.eq(bandwidth_key(raw), "live_123?bandwidthtest=true")
+    }
+    for raw in ["live_123?foo=1", "live_123?bandwidthtest=false&foo=1", "live_123?&foo=1&&BandwidthTest=0"] {
+        let full = bandwidth_key(raw)
+        assert std.bytes.eq(full, "live_123?foo=1&bandwidthtest=true")
+        assert !speed_redact("bad live_123?foo=1&bandwidthtest=true / $raw / live_123", full, raw).contains("live_123")
+    }
+}
+
+test "saved plain-RTMP Twitch servers match Rust while unconfigured overrides stay blocked" {
+    let s = speed_setup()?
+    let local = isocast.proto.Caller.LocalPerson { by: "local" }
+    let remote = isocast.proto.Caller.RemotePeer { id: "r", name: "operator" }
+    for url in ["rtmp://live.twitch.tv/app", "rtmp://iad05.contribute.live-video.net/app", "rtmp://127.0.0.1:19350/live"] {
+        let stream = isocast.proto.object([("service", isocast.proto.string("twitch")), ("server", isocast.proto.string(url))])
+        let saved = isocast.proto.from_setup(assigned(s.raw, "stream", stream))?
+        for caller in [local.clone(), remote.clone()] {
+            let plan = plan_speed_test(saved, .Null, caller, false)?
+            assert plan.endpoint.tc_url == url && plan.account == "twitch:$url"
+        }
+    }
+    let plain = isocast.proto.from_setup(assigned(s.raw, "stream",
+        isocast.proto.parse_json(r#"{"service":"twitch","server":"rtmp://live.twitch.tv/app"}"#)?))?
+    let same_case = isocast.proto.parse_json(r#"{"server":"RTMP://LIVE.TWITCH.TV:1935/app/"}"#)?
+    assert plan_speed_test(plain, same_case, local, false)?.account == "twitch:rtmp://live.twitch.tv/app"
+    let other_plain = isocast.proto.parse_json(r#"{"server":"rtmp://iad05.contribute.live-video.net/app"}"#)?
+    assert (try plan_speed_test(plain, other_plain, local, false)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+    let default_override = isocast.proto.parse_json(r#"{"destination":"twitch","server":"rtmp://live.twitch.tv/app"}"#)?
+    assert (try plan_speed_test(s, default_override, local, false)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+    let custom = isocast.proto.parse_json(r#"{"server":"RTMPS://X.EXAMPLE.INVALID:443/app/","allow_live":true}"#)?
+    let plan = plan_speed_test(s, custom, local, true)?
+    assert plan.endpoint.tc_url == "rtmps://x.example.invalid/app" && plan.account == plan.endpoint.tc_url
+    let other = assigned(custom, "server", isocast.proto.string("rtmps://x.example.invalid/app2"))
+    assert (try plan_speed_test(s, other, local, true)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+    let ipv6 = assigned(custom, "server", isocast.proto.string("rtmp://[::1]:1935/live/"))
+    assert plan_speed_test(s, ipv6, local, true)?.account == "rtmp://[::1]/live"
+    for raw in ["rtmp://bad\u{2003}name/live", "rtmp://[invalid]/live", "rtmp://host:0/live",
+        "rtmp://host/app?private=live_123/live2?backup=1", "rtmp://host/app/[]"] {
+        let p = assigned(custom, "server", isocast.proto.string(raw))
+        assert (try plan_speed_test(s, p, local, false)) is .Err(e) && !e.message.contains("live_123")
+    }
+    for (service, app) in [("twitch", "app"), ("youtube", "live2"), ("facebook", "rtmp"), ("kick", "app")] {
+        let url = isocast.proto.string("rtmps://host/$app/live_123")
+        assert (try speed_endpoint(service, url, false)) is .Err(e) && !e.message.contains("live_123")
+    }
+}

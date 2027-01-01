@@ -121,9 +121,11 @@ priv fn negotiate(offer: str, cfg: Config, send: bool) -> Answer fails { Error }
     if !primary.rtcp_mux { fail .MissingMux }
     let peer = credentials(primary.transport, s.transport)?
     let peer_fingerprint = peer.fingerprint ?? fail .Fingerprint
-    if cfg.expected_peer is .Some(pin) { if pin != peer_fingerprint { fail .Fingerprint } }
+    if cfg.expected_peer is .Some(pin) { if !std.crypto.ct_eq(pin, peer_fingerprint) { fail .Fingerprint } }
     let role: Setup = match (peer.setup ?? fail .Malformed) { .Actpass | .Active => .Passive, .Passive => .Active }
     let local = local_description(cfg, role, true)?
+    // The WHEP answer is complete: the only follow-up call is whep_close.
+    if send { local.trickle = false }
     local.bundle = s.bundle.clone()
     let tracks: Vec<Track> = []
     let stream = ""
@@ -135,12 +137,12 @@ priv fn negotiate(offer: str, cfg: Config, send: bool) -> Answer fails { Error }
         let tr = m.transport
         if m.bundle_only {
             if tr.fingerprint.is_some() && tr.fingerprint != peer.fingerprint { fail .Fingerprint }
-            if (!tr.ufrag.is_empty() && tr.ufrag != peer.ufrag) || (!tr.pwd.is_empty() && tr.pwd != peer.pwd) { fail .Credentials }
+            if (!tr.ufrag.is_empty() && tr.ufrag != peer.ufrag) || (!tr.pwd.is_empty() && !std.crypto.ct_eq(tr.pwd, peer.pwd)) { fail .Credentials }
             if tr.setup.is_some() && tr.setup != peer.setup { fail .Malformed }
         } else {
             let remote = credentials(tr, s.transport)?
             if remote.fingerprint != peer.fingerprint { fail .Fingerprint }
-            if remote.ufrag != peer.ufrag || remote.pwd != peer.pwd { fail .Credentials }
+            if remote.ufrag != peer.ufrag || !std.crypto.ct_eq(remote.pwd, peer.pwd) { fail .Credentials }
             if remote.setup != peer.setup { fail .Malformed }
         }
         if !send && !m.msid.is_empty() {
@@ -157,6 +159,27 @@ priv fn negotiate(offer: str, cfg: Config, send: bool) -> Answer fails { Error }
         tracks.push(Track { mid: m.mid.clone(), kind: m.kind, format: move f })
     }
     Answer { sdp: build_sdp(local)?, peer_fingerprint, peer_ufrag: peer.ufrag.clone(), peer_pwd: peer.pwd.clone(), setup: role, tracks }
+}
+
+/// Validate before parsing: generic SDP parsing skips unsupported candidates,
+/// which still count toward the WHEP limit and may describe a relay.
+pub fn validate_viewer_offer(offer: str) -> Description fails { Error } {
+    if offer.is_empty() || offer.len() > 65536 { fail .Limit }
+    let count = 0u64
+    for line in offer.split_views("\n") {
+        if !line.starts_with("a=candidate:") { continue }
+        count += 1
+        if count > 32 { fail .Limit }
+        let words = std.text.split_whitespace(line)
+        if words.len() < 8 || words[6] != "typ" || words[7] != "host" { fail .Unsupported }
+    }
+    let desc = parse_sdp(offer)?
+    if desc.media.len() != 2 || desc.media[0].kind == desc.media[1].kind { fail .Unsupported }
+    if desc.direction is .Some(d) && d != .RecvOnly { fail .Direction }
+    for m in desc.media {
+        if (m.direction ?? desc.direction ?? Direction.SendRecv) != .RecvOnly { fail .Direction }
+    }
+    desc
 }
 
 pub fn answer_whep_offer(offer: str, local_config: Config) -> Answer fails { Error } { negotiate(offer, local_config, true)? }
@@ -206,8 +229,17 @@ test "Chrome WHEP BUNDLE and Opus, RTX fallback, H264 profile and feedback inter
     offer.push("a=rtpmap:96 VP8/90000\r\na=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96\r\na=rtpmap:102 H264/90000\r\n")
     offer.push("a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\na=rtpmap:103 rtx/90000\r\na=fmtp:103 apt=102\r\n")
     offer.push("a=rtcp-fb:102 nack\r\na=rtcp-fb:102 nack pli\r\na=rtcp-fb:102 ccm fir\r\na=rtcp-fb:102 transport-cc\r\na=rtcp-fb:102 goog-remb\r\n")
+    let _ = validate_viewer_offer(offer)?
+    assert (try validate_viewer_offer(offer.replace("a=recvonly", "a=sendrecv"))).is_err()
+    assert (try validate_viewer_offer("${offer}a=candidate:1 1 UDP 12345 192.0.2.1 5100 typ relay\r\n")).is_err()
+    let full = offer.clone()
+    for _ in 0..32 { full.push("a=candidate:1 1 UDP 12345 192.0.2.1 5100 typ host\r\n") }
+    let _ = validate_viewer_offer(full)?
+    full.push("a=candidate:1 1 UDP 12345 host.local 5100 typ host\r\n")
+    assert (try validate_viewer_offer(full)).is_err()
     let a = answer_whep_offer(offer, cfg)?
     assert a.setup == .Passive && a.peer_ufrag == "abCD" && a.tracks.len() == 2
+    assert !a.sdp.contains("a=ice-options:trickle")
     assert a.tracks[1].format.pt == 102 && a.tracks[1].format.feedback.len() == 4
     assert a.tracks[0].format.fmtp == "minptime=10;useinbandfec=1"
     let s = parse_sdp(a.sdp)?

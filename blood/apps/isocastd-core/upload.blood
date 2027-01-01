@@ -1,0 +1,262 @@
+namespace isocastd_core
+
+priv struct UploadCall {
+    req: isocast.proto.Request, peer: str, pid: u32, scope: u64,
+    revision: u64, version: u64, roots_rev: u64, epoch: u64 = 0, diagnostic: bool = false,
+    connect_by: u64 = 0, finish_by: u64 = 0, job: Option<AdvisorJob> = .None,
+    server: str = "", service: str = "", fps: u32 = 0,
+    speed: std.json.Value = .Null,
+}
+
+priv struct UploadCalls {
+    serial: u64 = 0, pending: Option<UploadCall> = .None, result: std.json.Value = .Null,
+    diagnostic: Option<Diagnostic> = .None, encoding: bool = false, media_active: bool = false,
+}
+
+priv fn optimizer_busy(s: Server) -> bool {
+    s.upload.encoding || (s.upload.pending is .Some(call) && call.req.method == "optimize")
+}
+
+priv fn stream_busy(s: Server) -> bool {
+    s.exit || s.ctl.shutdown_requested || s.demand.broadcast || s.demand.portrait ||
+        s.net.start_wait.is_some() || !(s.ctl.stream_state is .Idle | .Failed) ||
+        (s.net.routes.any { r => !r.done })
+}
+
+priv fn output_busy(s: Server) -> bool {
+    stream_busy(s) || s.ctl.session.is_some() || s.starting.is_some() ||
+        s.demand.replaying || s.demand.camera_out.generation != 0
+}
+
+priv fn optimize_holding_media(s: Server) -> bool {
+    s.upload.pending is .Some(call) && call.diagnostic && !upload_interrupted(s, call)
+}
+
+priv fn speed_result(service: str, server: str, fps: u32, measured: Option<isocast.advisor.UploadSample>, reason: str) -> std.json.Value {
+    let upload: Option<u64> = if measured is .Some(speed) { .Some(speed.kbps) } else { .None }
+    let kbps = isocast.advisor.stream_bitrate(speed_service(service), upload, fps)
+    let value = isocast.proto.object([("service", isocast.proto.string(service)), ("server", isocast.proto.string(server)),
+        ("measured", isocast.proto.value(measured.is_some())), ("recommended_kbps", isocast.proto.value(kbps))])
+    if measured is .Some(sample) {
+        let detail = isocast.proto.object([("method", isocast.proto.string(if sample.acknowledged { "acknowledged" } else { "sent" })),
+            ("upload_kbps", isocast.proto.value(sample.kbps)), ("seconds", isocast.proto.value(sample.seconds)), ("bytes", isocast.proto.value(sample.bytes))])
+        value = isocast.proto.merge_patch(value, detail)
+        if sample.capped { value = assigned(value, "capped", isocast.proto.value(true)) }
+    } else {
+        value = isocast.proto.merge_patch(value, isocast.proto.object([("seconds", isocast.proto.value(0.0f64)),
+            ("bytes", isocast.proto.value(0u64)), ("reason", isocast.proto.string(reason))]))
+    }
+    value
+}
+
+priv fn advisor_call(s: Server, req: isocast.proto.Request) -> UploadCall fails { isocast.proto.RpcError } {
+    if s.upload.pending.is_some() { fail wrong_state("an upload test or optimization is already running") }
+    let .Some(i) = (s.clients.find_index { peer => peer.fd == req.client_id && !peer.drop }) else { fail wrong_state("client disconnected") }
+    UploadCall { req: req.clone(), peer: s.clients[i].remote_id.clone(), pid: s.clients[i].pid, scope: s.clients[i].scope,
+        revision: s.ctl.revision, version: s.demand.version, roots_rev: s.demand.roots_rev, epoch: s.demand.epoch }
+}
+
+priv fn defer_diagnostic(mut s: Server, req: isocast.proto.Request, setup: isocast.proto.Setup, folder: str, speed: std.json.Value)
+    needs { Host } fails { isocast.proto.RpcError } {
+    if output_busy(s) || s.calibration.start != 0 { fail wrong_state("optimize: wait for an idle engine") }
+    let call = advisor_call(s, req)?
+    s.upload.serial += 1
+    call.diagnostic = true
+    call.speed = speed.clone()
+    call.connect_by = micros()+10000000
+    call.finish_by = call.connect_by
+    call.job = .Some(.Optimize { serial: s.upload.serial, folder: folder.clone(), setup: isocast.proto.setup_json(setup) })
+    s.upload.pending = .Some(call)
+}
+
+// The controller serializes planning with stream edits and key provisioning.
+// A worker receives exactly this endpoint and key, never a store handle or
+// a service name that it could resolve again after a change of destination.
+priv fn speed_request(mut s: Server, caller: isocast.proto.Caller, req: isocast.proto.Request)
+    -> std.json.Value needs { Host, secrets.Secrets, std.sys.Fs } fails { isocast.proto.RpcError } {
+    if stream_busy(s) { fail wrong_state("not while streaming: the test would compete with the stream for the upload") }
+    if !s.upload.result.is_null() { return std.mem.replace(mut s.upload.result, .Null) }
+    let env = if s.env_key { std.text.from_utf8_slice(s.key.expose()) ?? "" } else { "" }
+    defer std.text.zeroize(mut env)
+    let has_env = !env.trim_view().is_empty()
+    let plan = plan_speed_test(s.ctl.setup, req.params, caller, has_env)?
+    if !plan.reason.is_empty() {
+        let shown = speed_redact(plan.endpoint.tc_url, [], env.trim_view())
+        return speed_result(plan.service, shown, plan.fps, .None, plan.reason)
+    }
+    let call = advisor_call(s, req)?
+    let secret = if has_env { secrets.Secret.new(env.trim_view()) }
+        else {
+            let saved = stored(s, plan.account) ?? fail speed_failed("cannot read stream credentials; ${store_hint(s)}")
+            saved ?? return speed_result(plan.service, plan.endpoint.tc_url, plan.fps, .None, missing_speed_key(plan))
+        }
+    defer secret.wipe()
+    let raw = secret.expose()
+    if !isocast.control.valid_key(raw) || (try std.bytes.validate_utf8(raw)).is_err() {
+        fail speed_failed("invalid stream key; use `isocast stream key set`")
+    }
+    let key = if plan.service == "twitch" {
+        if raw[0] == '?' || raw.find_byte(0, raw.len(), '#') != raw.len() { fail speed_failed("invalid Twitch stream key") }
+        bandwidth_key(raw)
+    } else { raw.to_vec() }
+    if key.len() > 4096 { key.zeroize(); fail speed_failed("stream key is too long for this test") }
+    let shown = speed_redact(plan.endpoint.tc_url, key, raw)
+    let connect_by = micros()+CONNECT_LIMIT_US
+    s.upload.serial += 1
+    let job = UploadJob { serial: s.upload.serial, connect_by, seconds: plan.seconds, server: plan.endpoint, key }
+    call.job = .Some(.Upload(job))
+    call.server = shown
+    call.service = plan.service
+    call.fps = plan.fps
+    call.connect_by = connect_by
+    call.finish_by = connect_by+plan.seconds*1000000+WRITE_LIMIT_US+ACK_DRAIN_US+CLOSE_LIMIT_US+500000
+    s.upload.pending = .Some(call)
+    .Null
+}
+
+priv fn cancel_upload(bus: UploadBus) {
+    bus.active.store(0, .SeqCst)
+    bus.probe.halt.store(true, .Release)
+}
+
+priv fn stop_uploads(mut calls: UploadCalls, bus: UploadBus) {
+    cancel_upload(bus)
+    bus.jobs.close()
+    if calls.pending.take() is .Some(call) && call.job.take() is .Some(job) { discard_job(move job) }
+}
+
+priv fn upload_client(s: Server, call: UploadCall) -> bool {
+    s.clients.any { c =>
+        c.fd == call.req.client_id && c.scope == call.scope && c.pid == call.pid && c.remote_id == call.peer && !c.drop
+    }
+}
+
+priv fn upload_interrupted(s: Server, call: UploadCall) -> bool {
+    if call.req.method == "optimize" {
+        return output_busy(s) || s.demand.roots_rev != call.roots_rev || s.demand.epoch != call.epoch
+    }
+    stream_busy(s)
+}
+
+// Stop a competing upload in the same control turn as start, before any
+// new encoder or connection is opened. The next pump completes its RPC.
+priv fn interrupt_upload(s: Server, bus: UploadBus) {
+    if s.upload.pending is .Some(call) && (upload_interrupted(s, call) || call.revision != s.ctl.revision ||
+        call.version != s.demand.version || !upload_client(s, call)) {
+        cancel_upload(bus)
+    }
+}
+
+priv fn pump_upload(mut s: Server, mut io: reactor.Loop, bus: UploadBus, timeout: i32) -> i32
+    needs { srt.Associations, Worker, secrets.Secrets, reactor.Reactor, Host, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    let was_encoding = s.upload.encoding
+    s.upload.encoding = bus.encoding.load(.SeqCst)
+    let answer: Option<UploadReply> = .None
+    while bus.done.try_recv() is .Ok(reply) {
+        if reply.serial == s.upload.serial { answer = .Some(reply) }
+    }
+    let .Some(call) = s.upload.pending.take() else {
+        if s.demand.running && !s.upload.media_active {
+            if s.upload.encoding { return if timeout < 0 || timeout > 10 { 10i32 } else { timeout } }
+            if was_encoding { return 0i32 }
+        }
+        return timeout
+    }
+    let connected = upload_client(s, call)
+    let now = micros()
+    let serial = s.upload.serial
+    let error: Option<isocast.proto.RpcError> = .None
+    if !connected || upload_interrupted(s, call) { error = .Some(wrong_state("the upload test was stopped")) }
+    else if call.revision != s.ctl.revision { error = .Some(isocast.proto.conflict(call.revision, s.ctl.revision)) }
+    else if call.version != s.demand.version { error = .Some(wrong_state("the live setup changed; test again")) }
+    else if call.job.is_none() && bus.active.load(.Acquire) != serial { error = .Some(wrong_state("the upload test was stopped")) }
+    else if answer.is_none() {
+        // Also enforce the connect deadline here: the platform resolver may
+        // be blocked. The worker rechecks the generation before connecting.
+        let deadline = if bus.started.load(.Acquire) == serial { call.finish_by } else { call.connect_by }
+        if now >= deadline { error = .Some(speed_failed("the upload test timed out")) }
+        else {
+            // An idle preview holds surface and software-encoder banks. Wait
+            // for active() to exit before starting the encoder diagnostic.
+            if !call.diagnostic || !s.upload.media_active {
+                if call.job.take() is .Some(job) {
+                    bus.active.store(serial, .Release)
+                    if bus.jobs.try_send(move job) is .Err(e) {
+                        match e {
+                            .Closed { item } | .Full { item } => discard_job(move item),
+                        }
+                        error = .Some(wrong_state("speed_test: upload worker busy; retry shortly"))
+                    }
+                }
+            }
+            if error.is_none() {
+                let wait = if call.diagnostic && s.upload.media_active { 5i32 } else { ((deadline-now+999)/1000).to_i32() }
+                s.upload.pending = .Some(call)
+                return if timeout < 0 { wait } else { std.num.min(timeout, wait) }
+            }
+        }
+    }
+    cancel_upload(bus)
+    s.upload.encoding = bus.encoding.load(.SeqCst)
+    if call.job.take() is .Some(unsent) { discard_job(move unsent) }
+    if !connected { return timeout }
+    if error.is_none() && answer is .Some(reply) {
+        match reply.answer {
+            .Measured(sample) => { s.upload.result = speed_result(call.service, call.server, call.fps, .Some(sample), "") },
+            .Transport(message) => { error = .Some(speed_failed("the upload test to ${call.server} failed: $message")) },
+            .Tested(sample) => { s.upload.result = call.speed; s.upload.diagnostic = .Some(sample) },
+            .Refused(e) => { error = .Some(e.clone()) },
+        }
+        if error.is_none() {
+            // Recheck live authority, folder access and apply effects on each
+            // continuation. No client-controlled parameter can inject a result.
+            defer { s.upload.result = .Null; s.upload.diagnostic = .None }
+            rpc(mut s, mut io, call.req.client_id, isocast.proto.request_json(call.req))?
+            return 0
+        }
+    }
+    if !call.req.notification && error is .Some(e) { queue(mut s, call.req.client_id, isocast.proto.failure(call.req.id, e)) }
+    0
+}
+
+test "stream_busy, output_busy and optimize_holding_media ignore previews and separate recording from streaming" {
+    let cfg = Settings { os: "macos", home: "", obs_folder: "", ring_transport: "", ring_service: "",
+        service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+        stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+        cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+    let book = Book { dir: "", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new() }
+    let s = Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(speed_setup()?) }
+    let speed = UploadCall { req: isocast.proto.Request { method: "speed_test" }, peer: "", pid: 1, scope: 0, revision: 0, version: 0, roots_rev: 0, epoch: s.demand.epoch }
+    let opt = UploadCall { req: isocast.proto.Request { method: "optimize" }, peer: "", pid: 1, scope: 0, revision: 0, version: 0, roots_rev: 0, epoch: s.demand.epoch, diagnostic: true }
+    assert !stream_busy(s) && !output_busy(s) && !upload_interrupted(s, speed) && !upload_interrupted(s, opt)
+    // Open preview and pinned engine keep demand running without blocking speed_test or optimize.
+    s.demand.watching = 1
+    s.demand.running = true
+    s.pinned = true
+    assert live_output(s) && !stream_busy(s) && !output_busy(s)
+    assert !upload_interrupted(s, speed) && !upload_interrupted(s, opt)
+    s.upload.pending = .Some(opt.clone())
+    assert optimize_holding_media(s)
+    // Recording blocks optimize (and drops the media hold) while allowing speed_test.
+    s.starting = .Some((1, ""))
+    assert !stream_busy(s) && output_busy(s) && !optimize_holding_media(s)
+    assert !upload_interrupted(s, speed) && upload_interrupted(s, opt)
+    s.starting = .None
+    // Replay buffer and virtual camera block optimize while allowing speed_test.
+    s.demand.replaying = true
+    assert !stream_busy(s) && output_busy(s) && !upload_interrupted(s, speed) && upload_interrupted(s, opt)
+    s.demand.replaying = false
+    s.demand.camera_out = CameraFeed { generation: 1 }
+    assert !stream_busy(s) && output_busy(s) && !upload_interrupted(s, speed) && upload_interrupted(s, opt)
+    s.demand.camera_out = CameraFeed {}
+    // Streaming blocks both speed_test and optimize.
+    s.demand.broadcast = true
+    assert stream_busy(s) && output_busy(s) && upload_interrupted(s, speed) && upload_interrupted(s, opt)
+    s.demand.broadcast = false
+    s.demand.roots_rev = 1
+    assert !upload_interrupted(s, speed) && upload_interrupted(s, opt) && !optimize_holding_media(s)
+    s.demand.roots_rev = 0
+    assert optimize_holding_media(s)
+    s.demand.epoch += 1
+    assert !upload_interrupted(s, speed) && upload_interrupted(s, opt) && !optimize_holding_media(s)
+}

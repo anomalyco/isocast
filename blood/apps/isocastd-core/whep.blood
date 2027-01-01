@@ -1,15 +1,93 @@
 namespace isocastd_core
 
-// One signalling socket owns one ICE transport and its pinned DTLS session.
-// All sockets are local. The UDP sender uses only the nominated, authenticated
-// path; no address from the offered SDP is ever dialled.
+// Signalling chooses the allowed IP. Neither candidate addresses nor HTTP
+// headers participate in admission or route selection.
+@derive(Copy)
+priv struct MediaSocket { fd: u64, allowed: std.sys.IpAddr }
+
+// Enumeration can block. The worker gets at most three kernel-supplied
+// addresses, no credentials, requests, or reactor handles.
+priv struct RouteBus {
+    jobs: std.sync.Channel<(u64, std.sys.IpAddr)> = std.sync.Channel.new<(u64, std.sys.IpAddr)>(3),
+    results: std.sync.Channel<(u64, Option<std.sys.IpAddr>)> = std.sync.Channel.new<(u64, Option<std.sys.IpAddr>)>(6),
+}
+
+priv fn free_routes(move bus: RouteBus) {
+    let RouteBus { jobs, results } = move bus
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move results)
+}
+
+priv fn rtc_source(peer: std.sys.IpAddr) -> Option<std.sys.IpAddr> needs { reactor.Reactor } {
+    let ip = isocast.remote.lan_peer(peer, []) ?? isocast.remote.lan_peer(peer, reactor.Reactor.interfaces())?
+    let src = reactor.Reactor.udp_source(std.sys.SocketAddr.from_ip(ip, 9)) ?? return .None
+    if src.family() != ip.family() || src == .V4(std.sys.Ipv4Addr.UNSPECIFIED) ||
+        src == .V6(std.sys.Ipv6Addr.UNSPECIFIED) { return .None }
+    .Some(src)
+}
+
+priv fn route_worker(bus: RouteBus, wake: reactor.Waker) needs { reactor.Reactor } {
+    while (try bus.jobs.recv()) is .Ok(job) {
+        let _ = bus.results.try_send((job.0, rtc_source(job.1)))
+        reactor.Reactor.signal(wake) ?? ()
+    }
+}
+
+priv struct ViewerLink {
+    fd: u64, peer: std.sys.IpAddr, pending: Option<isocast.proto.Request> = .None,
+    serial: u64 = 0, due: u64 = 0, write_due: u64 = 0,
+    partial: Vec<u8> = [], line_due: u64 = 0, closing: bool = false,
+}
+
+priv fn viewer_authorized(s: Server, i: u64) -> bool {
+    let c = s.clients[i]
+    if s.ctl.shutdown_requested || c.drop || c.scope != 0 { return false }
+    if !c.remote { return true }
+    c.access is .Some(access) && access.may_call(s.remote.db, "whep_offer", .MethodOnly)
+}
+
+// A successful WHEP offer dedicates the connection to its viewer, including
+// over TLS. Do not feed another general RPC through a coalesced read.
+priv fn viewer_input(mut s: Server, i: u64, data: [u8]) -> bool needs { Host } {
+    let fd = s.clients[i].fd
+    let .Some(j) = (s.net.viewers.find_index { link => link.fd == fd }) else {
+        if (s.offers.any { req => req.client_id == fd && req.method == "whep_offer" }) {
+            s.clients[i].drop = true
+            return true
+        }
+        return false
+    }
+    if s.net.viewers[j].closing || s.net.viewers[j].pending.is_some() { s.clients[i].drop = true; return true }
+    let now = micros()
+    for byte in data {
+        if s.net.viewers[j].line_due == 0 { s.net.viewers[j].line_due = now + 2000000 }
+        if now >= s.net.viewers[j].line_due || s.net.viewers[j].partial.len() >= 1024 {
+            s.clients[i].drop = true
+            return true
+        }
+        if byte != '\n' { s.net.viewers[j].partial.push(byte); continue }
+        s.net.viewers[j].line_due = 0
+        let line = std.mem.take(mut s.net.viewers[j].partial).into_str() ?? ""
+        let req = isocast.proto.parse_request(line) ?? { s.clients[i].drop = true; return true }
+        if req.method == "whep_close" {
+            s.net.viewers[j].closing = true
+            queue(mut s, fd, isocast.proto.success(req.id, .Null))
+            return true
+        }
+        queue(mut s, fd, isocast.proto.failure(req.id, wrong_state("only whep_close is accepted on a viewer connection")))
+        if s.clients[i].drop { return true }
+    }
+    true
+}
+
 @derive(Copy)
 priv struct Sender {
     pt: u8 = 0, ssrc: u32 = 0, seq: u16 = 0, packets: u32 = 0, octets: u32 = 0,
 }
 
 priv struct Viewer {
-    ingress: Option<Ingress> = .None, fd: u64, owner: u64, key: u64, pwd: str, ice: webrtc.IceLite, born: u64,
+    ingress: Option<Ingress> = .None, socket: MediaSocket, check_window: u64 = 0, bad_checks: u32 = 0,
+    owner: u64, key: u64, pwd: str, ice: webrtc.IceLite, born: u64,
     video: Sender, audio: Sender, ready: bool = false, synced: bool = false,
     wall_origin: u64, next_report: u64 = 0, last_key: u64 = 0, peer: Option<std.sys.SocketAddr> = .None,
 }
@@ -27,7 +105,7 @@ priv fn dispose_transport(move t: Transport) needs { tlsx.Tls, Rtc } {
 priv fn disconnect(mut s: Server, mut io: reactor.Loop, mut t: Transport)
     needs { Host, reactor.Reactor, tlsx.Tls, Rtc } {
     if t.viewer.take() is .Some(v) {
-        reactor.Reactor.close_handle(mut io, v.fd) ?? ()
+        reactor.Reactor.close_handle(mut io, v.socket.fd) ?? ()
         std.text.zeroize(mut v.pwd)
         if v.ingress is .Some(rx) { if rx.assembly.stream != 0 { let _ = Host.decode(0, rx.assembly.stream, 0, [], 0) }; s.net.whips -= 1 }
         else { s.demand.remote -= 1; leave_monitor(mut s, v.key) }
@@ -36,22 +114,29 @@ priv fn disconnect(mut s: Server, mut io: reactor.Loop, mut t: Transport)
     if t.crypto.take() is .Some(c) { close_association(move c) }
 }
 
-priv fn rtc_offer(mut s: Server, mut io: reactor.Loop, mut t: Transport, req: isocast.proto.Request)
+priv fn rtc_offer(mut s: Server, mut io: reactor.Loop, mut t: Transport, req: isocast.proto.Request,
+    peer: std.sys.IpAddr, src: std.sys.IpAddr)
     -> std.json.Value needs { Host, reactor.Reactor, tlsx.Tls, Rtc }
     fails { isocast.proto.RpcError } {
     let ingest = req.method == "whip_offer"
     let offer = isocast.proto.text(req.params, "sdp", "")
     if offer.is_empty() || offer.len() > 65536 { fail isocast.proto.invalid("sdp: expected 1..65536 bytes") }
-    let desc = webrtc.parse_sdp(offer) catch { e => fail isocast.proto.invalid("sdp: invalid offer ($e)") }
+    let desc = (if ingest { try webrtc.parse_sdp(offer) } else { try webrtc.validate_viewer_offer(offer) })
+    let .Ok(parsed) = desc else {
+        if ingest { fail isocast.proto.invalid("sdp: invalid WHIP offer") }
+        fail isocast.proto.invalid("sdp: expected recvonly H.264 and Opus with at most 32 host candidates")
+    }
     let identity = Rtc.identity() ?? fail isocast.proto.invalid("rtc: DTLS certificate failed")
     let config = tlsx.DtlsConfig { role: .Server, identity: move identity }
     defer config.wipe()
-    let fd = reactor.Reactor.bind_udp(mut io, "127.0.0.1", 0) ?? fail isocast.proto.invalid("rtc: loopback UDP unavailable")
+    let fd = reactor.Reactor.bind_udp(mut io, src.text(), 0) ?? fail isocast.proto.invalid("rtc: UDP route unavailable")
     errdefer { reactor.Reactor.close_handle(mut io, fd) ?? () }
     let .Ip(address) = (reactor.Reactor.local_addr(io, fd) ?? fail isocast.proto.invalid("rtc: missing endpoint"))
         else { fail isocast.proto.invalid("rtc: expected UDP") }
+    if address.ip() != src || address.port() == 0 { fail isocast.proto.invalid("rtc: unexpected local endpoint") }
     let random = [0u8; 32]
     Host.random(mut random)
+    if random == [0u8; 32] { fail wrong_state("rtc: no secure random source") }
     let ufrag = std.enc.hex_str(random[0..6])
     let pwd = std.enc.hex_str(random[6..22])
     let id = std.enc.hex_str(random[22..32])
@@ -74,7 +159,7 @@ priv fn rtc_offer(mut s: Server, mut io: reactor.Loop, mut t: Transport, req: is
     }
     if video.pt == 0 { fail isocast.proto.invalid("sdp: missing H.264 track") }
     let response = answer.sdp.clone()
-    for m in desc.media {
+    for m in parsed.media {
         for f in m.formats {
             if f.pt == video.pt && !std.text.ascii_lower_str(f.fmtp).contains("profile-level-id") {
                 response = response.replace(";profile-level-id=42e01f", "")
@@ -92,29 +177,97 @@ priv fn rtc_offer(mut s: Server, mut io: reactor.Loop, mut t: Transport, req: is
         let binding = if stream == 0 { Binding {} } else { s.ingress.bindings[stream.to_u64()].clone() }
         .Some(Ingress { session: id.clone(), binding, assembly: VideoAssembly { stream, epoch: s.demand.receive[stream.to_u64()] } })
     } else { .None }
-    t.viewer = .Some(Viewer { fd, owner: req.client_id, key, pwd, ice, video, audio, ingress, wall_origin: Host.wall(), born: micros()/1000 })
+    t.viewer = .Some(Viewer { socket: MediaSocket { fd, allowed: peer }, owner: req.client_id, key, pwd, ice, video, audio, ingress, wall_origin: Host.wall(), born: micros()/1000 })
     if ingest { s.net.whips += 1 } else { s.demand.remote += 1 }
     isocast.proto.object([("session", isocast.proto.string(id)), ("sdp", isocast.proto.string(response))])
 }
 
-priv fn rtc_rpc(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>, req: isocast.proto.Request)
-    -> std.json.Value needs { Host, reactor.Reactor, tlsx.Tls, Rtc }
-    fails { isocast.proto.RpcError } {
-    if req.method.starts_with("whip_") { return whip_rpc(mut s, mut io, mut slots, req)? }
+priv fn start_viewer(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>,
+    req: isocast.proto.Request, peer: std.sys.IpAddr, src: std.sys.IpAddr)
+    -> std.json.Value needs { Host, reactor.Reactor, tlsx.Tls, Rtc } fails { isocast.proto.RpcError } {
     for t in mut slots {
-        if t.viewer is .Some(v) && v.ingress is .None && v.owner == req.client_id {
-            if req.method != "whep_close" { fail isocast.proto.invalid("whep: viewer already open") }
-            disconnect(mut s, mut io, mut t)
-            return isocast.proto.object([("closed", isocast.proto.value(true))])
-        }
+        if t.viewer.is_none() { return rtc_offer(mut s, mut io, mut t, req, peer, src)? }
     }
-    if req.method == "whep_close" { fail isocast.proto.invalid("whep: no viewer on this connection") }
-    for t in mut slots { if t.viewer.is_none() { return rtc_offer(mut s, mut io, mut t, req)? } }
-    fail isocast.proto.invalid("whep: at most three viewers")
+    fail wrong_state("whep: at most three viewers")
 }
 
-priv fn outgoing(mut io: reactor.Loop, fd: u64, peer: std.sys.SocketAddr, data: [u8]) needs { reactor.Reactor } {
-    let _ = reactor.Reactor.send_to(mut io, fd, .Ip(peer), data) ?? reactor.IoStatus.WouldBlock
+priv fn rtc_rpc(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>, routes: RouteBus, req: isocast.proto.Request)
+    -> Option<std.json.Value> needs { Host, reactor.Reactor, tlsx.Tls, Rtc } fails { isocast.proto.RpcError } {
+    let fd = req.client_id
+    let .Some(i) = (s.clients.find_index { c => c.fd == fd }) else { fail isocast.proto.denied("rtc: no caller") }
+    if !viewer_authorized(s, i) { fail isocast.proto.denied("rtc: unauthorized caller") }
+    if req.method.starts_with("whip_") {
+        if s.clients[i].remote { fail isocast.proto.denied("whip: local publisher required") }
+        return .Some(whip_rpc(mut s, mut io, mut slots, req)?)
+    }
+    if req.method != "whep_offer" { fail wrong_state("whep: no viewer on this connection") }
+    if (s.net.viewers.any { link => link.fd == fd }) { fail wrong_state("whep: viewer already open") }
+    if s.net.viewers.len() + s.net.whips >= 3 { fail wrong_state("whep: at most three viewers") }
+    if !s.clients[i].remote {
+        let peer = std.sys.SocketAddr.localhost(0).ip()
+        let value = start_viewer(mut s, mut io, mut slots, req, peer, peer)?
+        s.net.viewers.push(ViewerLink { fd, peer })
+        return .Some(value)
+    }
+
+    let .Ip(addr) = (reactor.Reactor.peer_addr(io, fd) ?? fail isocast.proto.denied("whep: missing authenticated IP peer")) else { fail isocast.proto.denied("whep: missing authenticated IP peer") }
+    let peer = peer_ip(addr.ip())
+    let group = address_group(peer)
+    let same = 0u64
+    for link in s.net.viewers { if address_group(link.peer) == group { same += 1 } }
+    if !loopback_ip(peer) && same >= 2 { fail wrong_state("whep: at most two viewers per LAN address") }
+    let sdp = isocast.proto.text(req.params, "sdp", "")
+    if sdp.is_empty() || sdp.len() > 65536 { fail isocast.proto.invalid("sdp: expected 1..65536 bytes") }
+    let serial = std.sync.next_unique_id()
+    if routes.jobs.try_send((serial, peer)).is_err() { fail wrong_state("whep: route lookup busy") }
+    s.net.viewers.push(ViewerLink { fd, peer, pending: .Some(req.clone()), serial, due: micros()+2000000 })
+    .None
+}
+
+priv fn viewer_links(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>, routes: RouteBus)
+    needs { Host, reactor.Reactor, tlsx.Tls, Rtc } {
+    let now = micros()
+    let j = 0u64
+    while j < s.net.viewers.len() {
+        let fd = s.net.viewers[j].fd
+        if (s.clients.find_index { c => c.fd == fd }) is .Some(i) {
+            let writing = s.clients[i].pending || !s.clients[i].out.is_empty()
+            if !writing { s.net.viewers[j].write_due = 0 }
+            else if s.net.viewers[j].write_due == 0 { s.net.viewers[j].write_due = now + 5000000 }
+            let link = s.net.viewers[j]
+            if viewer_authorized(s, i) && !(link.closing && !writing) &&
+                (link.line_due == 0 || now < link.line_due) && (link.write_due == 0 || now < link.write_due) &&
+                (link.pending.is_none() || now < link.due) { j += 1; continue }
+            s.clients[i].drop = true
+        }
+        let _ = s.net.viewers.swap_remove(j) ?? break
+    }
+    while routes.results.try_recv() is .Ok(result) {
+        // The lookup may outlive a client. Match its unique request, then
+        // recheck the live handle, authorization and kernel IP before bind.
+        let .Some(k) = (s.net.viewers.find_index { link => link.serial == result.0 }) else { continue }
+        let .Some(req) = s.net.viewers[k].pending.take() else { continue }
+        let peer = s.net.viewers[k].peer
+        let fd = req.client_id
+        let answer = try {
+            let .Ip(addr) = (reactor.Reactor.peer_addr(io, fd) ?? fail isocast.proto.denied("whep: lost authenticated peer")) else { fail isocast.proto.denied("whep: lost authenticated peer") }
+            if peer_ip(addr.ip()) != peer { fail isocast.proto.denied("whep: peer changed") }
+            let .Some(src) = result.1 else { fail isocast.proto.invalid("whep: a loopback or LAN route is required") }
+            start_viewer(mut s, mut io, mut slots, req, peer, src)?
+        }
+        match answer {
+            .Ok(value) => queue(mut s, fd, isocast.proto.success(req.id, value)),
+            .Err(e) => {
+                let _ = s.net.viewers.swap_remove(k) ?? continue
+                queue(mut s, fd, isocast.proto.failure(req.id, e))
+            },
+        }
+    }
+}
+
+priv fn outgoing(mut io: reactor.Loop, socket: MediaSocket, peer: std.sys.SocketAddr, data: [u8]) needs { reactor.Reactor } {
+    if peer_ip(peer.ip()) != socket.allowed { return }
+    let _ = reactor.Reactor.send_to(mut io, socket.fd, .Ip(peer), data) ?? reactor.IoStatus.WouldBlock
 }
 
 priv fn secure(c: tlsx.Conn) -> Association needs { tlsx.Tls, Rtc } fails { Fault } {
@@ -151,7 +304,7 @@ priv fn rtc_report(session: Association, mut io: reactor.Loop, v: Viewer, peer: 
     for packet in [sender_report(v.video, at, ntp, 90000), sender_report(v.audio, at, ntp, 48000)] {
         let raw = rtp.build_rtcp([packet.clone()]) ?? continue
         let data = Rtc.protect_rtcp(session.slot, raw) ?? continue
-        outgoing(mut io, v.fd, peer, data)
+        outgoing(mut io, v.socket, peer, data)
     }
 }
 
@@ -167,7 +320,7 @@ priv fn handshake(mut io: reactor.Loop, mut t: Transport, mut v: Viewer, peer: s
         loop {
             let n = tlsx.Tls.take_datagram(mut c, mut buf) ?? fail fault("DTLS output")
             if n == 0 { break }
-            outgoing(mut io, v.fd, peer, buf[0..n])
+            outgoing(mut io, v.socket, peer, buf[0..n])
         }
         if step == .Ready && !v.ready {
             let session = secure(c)?
@@ -182,16 +335,30 @@ priv fn handshake(mut io: reactor.Loop, mut t: Transport, mut v: Viewer, peer: s
 priv fn poll_viewer(mut s: Server, mut io: reactor.Loop, mut t: Transport, mut v: Viewer)
     needs { Host, reactor.Reactor, webrtc.Mac, Rtc, tlsx.Tls } fails { Fault } {
     let now = micros()/1000
+    let timeout = if v.ingress.is_none() { 10000u64 } else { 12000u64 }
+    if !v.ready && now.saturating_sub(v.born) >= timeout { fail fault("rtc: handshake timeout") }
     let buf = [0u8; 2048]
     for _ in 0..48 {
-        let (status, src) = reactor.Reactor.recv_from(mut io, v.fd, mut buf) ?? break
+        let (status, src) = reactor.Reactor.recv_from(mut io, v.socket.fd, mut buf) ?? break
         let .Bytes(n) = status else { break }
         let .Some(.Ip(from)) = src else { continue }
+        // Never answer, nominate or feed DTLS from another IP, even with a
+        // valid ICE username and MAC. Only the nominated port may move.
+        if peer_ip(from.ip()) != v.socket.allowed { continue }
         let data = buf[0..n]
         let kind = rtp.classify_datagram(data)
         if kind == .Stun {
-            let response = v.ice.respond(data, from, v.pwd, now) ?? continue
-            outgoing(mut io, v.fd, from, response)
+            let nominated = v.ice.peer(now) == .Some(from)
+            if now >= v.check_window {
+                v.check_window = now + 1000
+                v.bad_checks = 0
+            }
+            if !nominated && v.bad_checks >= 32 { continue }
+            let response = v.ice.respond(data, from, v.pwd, now) ?? {
+                if !nominated { v.bad_checks += 1 }
+                continue
+            }
+            outgoing(mut io, v.socket, from, response)
             v.peer = v.ice.peer(now)
         } else if v.ice.peer(now) == .Some(from) {
             if kind == .Dtls {
@@ -220,14 +387,17 @@ priv fn poll_viewer(mut s: Server, mut io: reactor.Loop, mut t: Transport, mut v
         }
     }
     if v.ingress is .Some(rx) && now.saturating_sub(std.num.max(v.born, rx.last_media)) > 30000 { fail fault("whip: media timeout") }
-    if (!v.ready && now > v.born+12000) || (v.ready && v.peer.is_none()) { fail fault("viewer timed out") }
+    if v.ready && v.peer.is_none() { fail fault("viewer timed out") }
 }
 
-priv fn viewers(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>)
+priv fn viewers(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>, routes: RouteBus)
     needs { Host, reactor.Reactor, webrtc.Mac, Rtc, tlsx.Tls, std.sys.Stdio } {
+    viewer_links(mut s, mut io, mut slots, routes)
     for t in mut slots {
         let .Some(v) = t.viewer.take() else { continue }
         let alive = !s.ctl.shutdown_requested && (s.clients.any { c => c.fd == v.owner && !c.drop })
+        if v.ingress.is_none() && !(s.net.viewers.any { link => link.fd == v.owner && !link.closing }) { alive = false }
+
         if v.ingress.take() is .Some(rx) {
             let i = rx.assembly.stream.to_u64()
             if i != 0 && rx.binding != s.ingress.bindings[i] { alive = false }
@@ -237,6 +407,7 @@ priv fn viewers(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>)
         let failed = false
         if alive && (try poll_viewer(mut s, mut io, mut t, mut v)) is .Err(e) {
             std.sys.Stdio.eprintln("viewer: ${e.message}")
+            if v.ingress.is_none() { for c in mut s.clients { if c.fd == v.owner { c.drop = true } } }
             failed = true
         }
         t.viewer = .Some(v)
@@ -246,20 +417,21 @@ priv fn viewers(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>)
     for req in requests {
         let id = req.client_id
         if !(s.clients.any { c => c.fd == id && !c.drop }) { continue }
-        match try rtc_rpc(mut s, mut io, mut slots, req) {
-            .Ok(value) => queue(mut s, id, isocast.proto.success(req.id, value)),
+        match try rtc_rpc(mut s, mut io, mut slots, routes, req) {
+            .Ok(.None) => {},
+            .Ok(.Some(value)) => queue(mut s, id, isocast.proto.success(req.id, value)),
             .Err(e) => queue(mut s, id, isocast.proto.failure(req.id, e)),
         }
     }
 }
 
-priv fn send_payload(session: Association, mut io: reactor.Loop, fd: u64, peer: std.sys.SocketAddr, mut sender: Sender,
+priv fn send_payload(session: Association, mut io: reactor.Loop, socket: MediaSocket, peer: std.sys.SocketAddr, mut sender: Sender,
     timestamp: u32, marker: bool, payload: [u8]) needs { reactor.Reactor, Rtc } {
     if sender.pt == 0 { return }
     let packet = rtp.Packet { ssrc: sender.ssrc, payload_type: sender.pt, seq: sender.seq, marker, timestamp, payload: payload.to_vec() }
     let raw = packet.serialize() ?? return
     let data = Rtc.protect_rtp(session.slot, raw) ?? return
-    outgoing(mut io, fd, peer, data)
+    outgoing(mut io, socket, peer, data)
     sender.seq = ((sender.seq.to_u32()+1)&65535).to_u16()
     sender.packets = ((sender.packets.to_u64()+1)&0xffffffff).to_u32()
     sender.octets = ((sender.octets.to_u64()+payload.len())&0xffffffff).to_u32()
@@ -272,7 +444,7 @@ priv fn send_voice(mut io: reactor.Loop, mut slots: Vec<Transport>, p: VoicePack
         let .Some(v) = t.viewer.take() else { continue }
         if v.peer is .Some(peer) {
             let marker = v.audio.packets == 0
-            send_payload(session, mut io, v.fd, peer, mut v.audio, clock_rtp(p.pts, 48000), marker, p.data[0..p.n.to_u64()])
+            send_payload(session, mut io, v.socket, peer, mut v.audio, clock_rtp(p.pts, 48000), marker, p.data[0..p.n.to_u64()])
         }
         t.viewer = .Some(v)
     }
@@ -303,9 +475,27 @@ priv fn send_video(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport
         if v.key == p.output && (v.synced || p.key) && v.peer is .Some(peer) {
             v.synced = true
             for i in 0..fragments.len() {
-                send_payload(session, mut io, v.fd, peer, mut v.video, timestamp, i+1 == fragments.len(), fragments[i])
+                send_payload(session, mut io, v.socket, peer, mut v.video, timestamp, i+1 == fragments.len(), fragments[i])
             }
         }
         t.viewer = .Some(v)
     }
+}
+
+test "WHEP route selection reuses LAN policy and refuses off-LAN or unspecified peers" {
+    provide { reactor.Reactor.Sim(reactor.Faults {}) } {
+        for host in ["127.9.1.2", "::1", "10.0.0.1", "172.31.255.1", "192.168.1.99", "169.254.9.9",
+            "100.64.0.1", "100.127.255.254", "fc01::1", "fd12::3", "fe80::1", "::ffff:172.16.0.1"] {
+            assert rtc_source(std.sys.IpAddr.parse(host)?).is_some()
+        }
+        for host in ["0.0.0.0", "::", "192.0.2.1", "172.15.255.254", "172.32.0.0", "100.128.1.1",
+            "100.63.255.255", "2001:db8::1", "fec0::1", "::ffff:192.0.2.1"] {
+            assert rtc_source(std.sys.IpAddr.parse(host)?).is_none()
+        }
+    }
+    let prefixes: Vec<(std.sys.IpAddr, u8)> = [(std.sys.IpAddr.parse("192.0.2.2")?, 25u8), (std.sys.IpAddr.parse("2001:db8:8::1")?, 63u8)]
+    assert isocast.remote.lan_peer(std.sys.IpAddr.parse("::ffff:192.0.2.111")?, prefixes).is_some()
+    assert isocast.remote.lan_peer(std.sys.IpAddr.parse("192.0.2.129")?, prefixes).is_none()
+    assert isocast.remote.lan_peer(std.sys.IpAddr.parse("2001:db8:8:1::42")?, prefixes).is_some()
+    assert isocast.remote.lan_peer(std.sys.IpAddr.parse("2001:db8:8:2::42")?, prefixes).is_none()
 }

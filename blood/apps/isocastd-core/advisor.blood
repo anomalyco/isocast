@@ -84,49 +84,24 @@ priv fn init_setup(mut s: Server, mut out: isocast.control.Outcome, caller: isoc
     isocast.proto.object([("setup", isocast.proto.setup_result(setup)), ("notes", isocast.proto.value(notes)), ("problems", isocast.proto.value(issues)), ("applied", applied)])
 }
 
-priv fn advisor_rpc(mut s: Server, io: reactor.Loop, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, method: str, p: std.json.Value)
-    -> std.json.Value needs { Host, Worker, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+priv fn advisor_rpc(mut s: Server, io: reactor.Loop, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, req: isocast.proto.Request)
+    -> std.json.Value needs { Host, Worker, secrets.Secrets, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    let method = req.method
+    let p = req.params
     match method {
         "encoder_options" => encoder_options(),
         "gpu_adapter" => isocast.proto.get(s.ctl.snapshot.devices, "gpu_adapter"),
         "init_setup" => init_setup(mut s, mut out, caller, p)?,
-        "speed_test" => {
-            if live_output(s) { fail wrong_state("speed_test: stop active outputs first") }
-            let seconds = isocast.proto.number(p, "seconds", 8)
-            if seconds < 3 || seconds > 20 { fail isocast.proto.invalid("seconds: expected 3..20") }
-            let id = isocast.proto.text(p, "canvas", "main")
-            let doc = if id == "main" { s.ctl.setup.raw.clone() } else { extra_canvas(s.ctl.setup.raw, id) }
-            if doc.is_null() { fail isocast.proto.invalid("canvas: unknown canvas") }
-            let stream = isocast.proto.get(doc, "stream")
-            let dest = isocast.proto.text(p, "destination", "main")
-            if dest != "main" {
-                let rows = isocast.proto.items(isocast.proto.get(stream, "destinations"))
-                let i = rows.find_index { d => isocast.proto.text(d, "id", "") == dest } ?? fail isocast.proto.invalid("destination: unknown stream destination")
-                stream = rows[i].clone()
-            }
-            let service = isocast.proto.text(p, "service", isocast.proto.text(stream, "service", ""))
-            if service.is_empty() { fail isocast.proto.invalid("service: give a service or configure a stream") }
-            let server = isocast.proto.text(p, "server", isocast.proto.text(stream, "server", ""))
-            if !server.is_empty() && !isocast.proto.valid_server(server) { fail isocast.proto.invalid("server: expected an RTMP or RTMPS URL without credentials") }
-            if service == "youtube" || service == "facebook" || service == "kick" {
-                return isocast.proto.object([("service", isocast.proto.string(service)), ("measured", isocast.proto.value(false)),
-                    ("seconds", isocast.proto.value(0u64)), ("bytes", isocast.proto.value(0u64)), ("upload_kbps", .Null),
-                    ("recommended_kbps", isocast.proto.value(isocast.proto.number(stream, "video_bitrate_kbps", 6000))),
-                    ("reason", isocast.proto.string("$service does not offer a private bandwidth test"))])
-            }
-            if service == "custom" && !isocast.proto.flag(p, "allow_live", false) { fail isocast.proto.denied("allow_live: custom servers can publish live video") }
-            fail unavailable("speed_test: this engine has no bandwidth-test publisher; provide upload_kbps to optimize")
-        },
+        "speed_test" => speed_request(mut s, caller, req)?,
         "machine_profile" => machine_status(s),
         "machine_calibrate" => {
-            if s.demand.running || live_output(s) || s.calibration.start != 0 { fail wrong_state("machine_calibrate: engine must be idle") }
+            if s.demand.running || live_output(s) || optimizer_busy(s) || s.calibration.start != 0 { fail wrong_state("machine_calibrate: engine must be idle") }
             s.calibration.start = micros()
             s.calibration.error = ""
             machine_status(s)
         },
         "machine_cancel" => { s.calibration.start = 0; machine_status(s) },
-        _ => benchmark(mut s, io, mut out, caller, method, p)?,
-
+        _ => benchmark(mut s, io, mut out, caller, req)?,
     }
 }
 
@@ -220,7 +195,7 @@ priv fn machine_status(s: Server) -> std.json.Value needs { Host } {
 priv fn finish_calibration(mut s: Server, io: reactor.Loop) needs { Host, Worker, mediaio.Storage } {
     if s.calibration.start == 0 || micros()-s.calibration.start < 250000 { return }
     s.calibration.start = 0
-    if s.demand.running { s.calibration.error = "Cancelled: engine busy"; return }
+    if s.demand.running || optimizer_busy(s) { s.calibration.error = "Cancelled: engine busy"; return }
     let sample = isocast.proto.parse_setup(r#"{"version":1,"name":"Calibration","canvas":{"width":1280,"height":720,"fps":30},"sources":[{"id":"bars","kind":"test_pattern"}],"scenes":[{"id":"main","items":[{"source":"bars"}]}],"recording":{"program":{"encoder":{"codec":"h264"}}}}"#) ?? return
     let result = measure(s, io, sample) catch { e => { s.calibration.error = e.message.clone(); return } }
     let seconds = result.elapsed.to_f64()/1000000.0
@@ -246,34 +221,119 @@ priv fn finish_calibration(mut s: Server, io: reactor.Loop) needs { Host, Worker
     s.calibration = Calibration { pixels, profile }
 }
 
-priv fn benchmark(mut s: Server, io: reactor.Loop, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, method: str, p: std.json.Value)
-    -> std.json.Value needs { Worker, Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+priv fn upload_mbps(kbps: u64) -> str {
+    if kbps%1000 == 0 { "${kbps/1000} Mbps" } else { "${kbps/1000}.${(kbps%1000)/100} Mbps" }
+}
+
+priv fn optimized_stream(setup: isocast.proto.Setup, goal: str, service: str, server: std.json.Value,
+    upload: Option<u64>, mut notes: Vec<str>) -> std.json.Value fails { isocast.proto.RpcError } {
+    let live = isocast.proto.get(setup.raw, "stream")
+    let selected = if server.is_null() && service == setup.stream.service { isocast.proto.get(live, "server") } else { server.clone() }
+    // Even a known upload must not put a pasted key into the optimized setup.
+    if service == "custom" && selected.as_str() is .Some(raw) && raw.trim().starts_with("srt://") {
+        let trimmed = raw.trim()
+        if !isocast.proto.valid_server(trimmed) {
+            fail speed_failed("stream.server: expected an RTMP, RTMPS or loopback SRT address without credentials")
+        }
+        selected = isocast.proto.string(trimmed)
+    } else {
+        let _ = speed_endpoint(service, selected, false)?
+    }
+    let doc = setup.raw.clone()
+    let fps = setup.canvas.fps
+    let bitrate = isocast.advisor.stream_bitrate(speed_service(service), upload, fps)
+    if goal == "streaming" && isocast.proto.flag(setup.recording.iso, "enabled", false) {
+        let iso = isocast.proto.object([("enabled", isocast.proto.value(false))])
+        doc = isocast.proto.merge_patch(doc, isocast.proto.object([("recording", isocast.proto.object([("iso", iso)]))]))
+        let extra = if setup.recording.enabled { " (the program is still recorded)" } else { "" }
+        notes.push("ISO files are off, so the encoders serve the stream$extra")
+    }
+    if goal == "streaming" && fps > 30 && bitrate < 4500 {
+        fps = 30
+        bitrate = isocast.advisor.stream_bitrate(speed_service(service), upload, fps)
+        doc = isocast.proto.merge_patch(doc, isocast.proto.object([("canvas", isocast.proto.object([("fps", isocast.proto.value(fps))]))]))
+        notes.push("the canvas runs at 30 fps: the upload is too slow for 60 fps to look good")
+    }
+    let size = isocast.advisor.stream_size(setup.canvas.width, setup.canvas.height, bitrate, fps)
+    let smaller = size.width != setup.canvas.width || size.height != setup.canvas.height
+    let stream = isocast.proto.object([("service", isocast.proto.string(service)), ("server", selected),
+        ("video_bitrate_kbps", isocast.proto.value(bitrate)),
+        ("width", if smaller { isocast.proto.value(size.width) } else { .Null }),
+        ("height", if smaller { isocast.proto.value(size.height) } else { .Null })])
+    if upload.is_none() {
+        notes.push("the upload speed wasn't measured, so the stream uses ${upload_mbps(bitrate)} (raise it in Settings > Stream if your connection allows)")
+    }
+    isocast.proto.merge_patch(doc, isocast.proto.object([("stream", stream)]))
+}
+
+priv fn optimize_summary(setup: isocast.proto.Setup, goal: str) -> str {
+    let parts: Vec<str> = []
+    let fps = setup.canvas.fps
+    let program = setup.recording
+    if program.enabled {
+        parts.push(if program.height > program.width { "${program.width}\u{d7}${program.height} at $fps fps" } else { "${program.height}p$fps" })
+        let codec = match program.codec {
+            "h264" => "H.264", "hevc" => "HEVC", "prores422" => "ProRes 422", "prores422_lt" => "ProRes 422 LT",
+            "prores422_hq" => "ProRes 422 HQ", "prores422_proxy" => "ProRes 422 Proxy", "prores4444" => "ProRes 4444", _ => program.codec.clone(),
+        }
+        if program.codec == "h264" || program.codec == "hevc" {
+            let q = isocast.proto.get(program.encoder, "quality")
+            let label = if q.as_u64() is .Some(n) { "quality $n" } else {
+                match q.as_str() ?? "high" {
+                    "low" => "Low", "medium" => "Medium", "very_high" => "Very High", "incredible" => "Incredible", _ => "High",
+                }
+            }
+            parts.push("$codec $label")
+        } else { parts.push(codec) }
+    } else { parts.push("$fps fps") }
+    let files = isocast.proto.get(program.iso, "sources").len()
+    if files > 0 && isocast.proto.flag(program.iso, "enabled", false) {
+        parts.push(if files == 1 { "1 ISO file" } else { "$files ISO files" })
+    }
+    if goal != "recording" {
+        let st = setup.stream
+        let rate = upload_mbps(st.video_bitrate_kbps)
+        let size = if st.height > st.width { "${st.width}\u{d7}${st.height}" } else { "${st.height}p" }
+        parts.push(if program.enabled && program.width == st.width && program.height == st.height { "$rate stream" } else { "$rate $size stream" })
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn benchmark(mut s: Server, io: reactor.Loop, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, req: isocast.proto.Request)
+    -> std.json.Value needs { Worker, Host, secrets.Secrets, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    let method = req.method
+    let p = req.params
     let data = isocast.proto.get(p, "setup")
-    if method == "tune" && s.calibration.start != 0 { fail wrong_state("tune: wait for machine calibration") }
+    if method == "tune" && (optimizer_busy(s) || s.calibration.start != 0) { fail wrong_state("tune: wait for the encoder diagnostic") }
     let setup = if data.is_null() { s.ctl.setup.clone() } else { isocast.proto.from_setup(data)? }
     let problems = isocast.proto.validate(setup)
     if !problems.is_empty() { fail isocast.proto.invalid(problems[0].message) }
     if method == "estimate_capacity" { return capacity(s, setup, p)? }
-    if s.demand.running || live_output(s) { fail wrong_state("tune: stop active outputs first") }
+    if method == "optimize" {
+        if output_busy(s) { fail wrong_state("not while recording or streaming: the benchmark would compete for the encoders; stop first") }
+        if s.calibration.start != 0 { fail wrong_state("optimize: wait for calibration to finish") }
+    } else if s.demand.running || live_output(s) { fail wrong_state("tune: stop active outputs first") }
     let goal = isocast.proto.text(p, "goal", "")
+    let speed = std.json.Value.Null
+    let changes: Vec<str> = []
     if method == "optimize" {
         if goal != "recording" && goal != "streaming" && goal != "both" { fail isocast.proto.invalid("goal: expected recording, streaming or both") }
+        let live = isocast.proto.get(setup.raw, "stream")
+        check_optimize_caller(caller, live, p)?
         let doc = setup.raw.clone()
         if goal != "recording" {
-            let upload = isocast.proto.number(p, "upload_kbps", 0)
-            if upload == 0 { fail unavailable("upload_kbps: provide a measured upload speed; speed_test unavailable") }
-            let service = isocast.proto.text(p, "service", isocast.proto.text(isocast.proto.get(doc, "stream"), "service", ""))
-            if service.is_empty() { fail isocast.proto.invalid("service: streaming needs a service") }
-            if service != setup.stream.service {
-                doc = assigned(doc, "stream", .Null)
+            let service = isocast.proto.text(p, "service", if live.is_object() { setup.stream.service.clone() } else { "" })
+            if service.is_empty() { fail speed_failed("service: streaming needs a service (twitch, youtube, facebook, kick, custom)") }
+            let upload = isocast.proto.get(p, "upload_kbps").as_u64()
+            if upload.is_none() && service == "custom" {
+                changes.push("a custom server's upload is only tested when asked (`isocast stream speed-test --allow-live`, which publishes filler video to it for a few seconds); give --upload-kbps or test first")
+            } else if upload.is_none() {
+                speed = speed_request(mut s, caller, req)?
+                if speed.is_null() { return .Null }
+                if isocast.proto.get(speed, "reason").as_str() is .Some(reason) { changes.push(reason.clone()) }
+                upload = isocast.proto.get(speed, "upload_kbps").as_u64()
             }
-            if (service == "custom" || service == "kick") && isocast.proto.text(p, "server", isocast.proto.text(isocast.proto.get(doc, "stream"), "server", "")).is_empty() {
-                fail isocast.proto.invalid("server: this service requires an ingest URL")
-            }
-            let bitrate = std.num.min(if service == "twitch" { 6000u64 } else { 50000u64 }, std.num.min(upload, 100000u64)*3/4)
-            let stream = isocast.proto.object([("service", isocast.proto.string(service)), ("video_bitrate_kbps", isocast.proto.value(bitrate)), ("enabled", isocast.proto.value(true))])
-            if !isocast.proto.get(p, "server").is_null() { stream = assigned(stream, "server", isocast.proto.get(p, "server")) }
-            doc = isocast.proto.merge_patch(doc, isocast.proto.object([("stream", stream)]))
+            doc = optimized_stream(setup, goal, service, isocast.proto.get(p, "server"), upload, mut changes)?
         }
         if goal != "streaming" {
             let enc = isocast.proto.object([("quality", isocast.proto.string("high"))])
@@ -293,8 +353,15 @@ priv fn benchmark(mut s: Server, io: reactor.Loop, mut out: isocast.control.Outc
             fail isocast.proto.denied("folder: plugin needs recordings grant")
         }
     }
-    let disk = measure_disk(resolved)?
-    let result = measure(s, io, setup)?
+    let diagnostic = if method == "optimize" {
+        let .Some(done) = s.upload.diagnostic.take() else {
+            defer_diagnostic(mut s, req, setup, resolved, speed)?
+            return .Null
+        }
+        done
+    } else { Diagnostic { disk: measure_disk(resolved)?, encoders: measure(s, io, setup)? } }
+    let disk = diagnostic.disk
+    let result = diagnostic.encoders
     let duration = result.elapsed.to_f64()/1000000.0
     let frames = result.frames.to_f64()/result.sessions.to_f64()
     let factor = frames/duration/setup.canvas.fps.to_f64()
@@ -317,10 +384,24 @@ priv fn benchmark(mut s: Server, io: reactor.Loop, mut out: isocast.control.Outc
         ("recommended", if ok { enc.clone() } else { .Null }), ("recommendation", isocast.proto.string(summary)), ("change", .Null)])
     if method == "tune" { return tuning }
     let diff = isocast.proto.diff(s.ctl.setup, setup)
-    if !ok && isocast.proto.flag(p, "apply", false) { fail wrong_state("optimize: measured throughput below real time") }
-    let applied = if isocast.proto.flag(p, "apply", false) { isocast.control.apply_document(mut s.ctl, mut out, caller, setup.raw, false)? } else { std.json.Value.Null }
-    isocast.proto.object([("applied", applied), ("goal", isocast.proto.string(goal)), ("differences", isocast.proto.value(diff)), ("setup", isocast.proto.setup_result(setup)),
-        ("tuning", tuning), ("notes", isocast.proto.value(notes)), ("summary", isocast.proto.string(summary))])
+    let apply = isocast.proto.flag(p, "apply", false) && !diff.is_empty()
+    if !ok && apply { fail wrong_state("optimize: measured throughput below real time") }
+    let applied = if apply {
+        let scene = s.ctl.scene.clone()
+        let vertical = s.ctl.vertical.clone()
+        let done = isocast.control.apply_document(mut s.ctl, mut out, caller, setup.raw, false)?
+        if s.demand.running {
+            s.ctl.scene = scene
+            s.ctl.vertical = vertical
+        }
+        done
+    } else { std.json.Value.Null }
+    for note in notes { changes.push(note.clone()) }
+    let optimized = isocast.proto.object([("goal", isocast.proto.string(goal)), ("differences", isocast.proto.value(diff)), ("setup", isocast.proto.setup_result(setup)),
+        ("tuning", tuning), ("notes", isocast.proto.value(changes)), ("summary", isocast.proto.string(optimize_summary(setup, goal)))])
+    if !speed.is_null() { optimized = assigned(optimized, "speed", speed) }
+    if !applied.is_null() { optimized = assigned(optimized, "applied", applied) }
+    optimized
 }
 
 test "uncalibrated capacity uses per-engine pixel budget from topology when present" {
@@ -336,4 +417,43 @@ test "uncalibrated capacity uses per-engine pixel budget from topology when pres
     assert capacity_class(px*2.0/(p0*e0.to_f64())) == "cannot_keep_up"
     let (em, pm, okm) = engine_budget(900000000.0, .Null)
     assert em == 1 && pm == 900000000.0 && !okm
+}
+
+test "stream optimization follows measured upload without overwriting secondary destinations" {
+    let setup = speed_setup()?
+    let notes: Vec<str> = []
+    let doc = optimized_stream(setup, "streaming", "twitch", .Null, .Some(4000), mut notes)?
+    let result = isocast.proto.from_setup(doc)?
+    assert result.canvas.fps == 30 && result.stream.video_bitrate_kbps == 3000
+    assert result.stream.server.is_empty() && result.stream.destinations.len() == 1
+    assert result.stream.width == 1280 && result.stream.height == 720
+    assert !isocast.proto.flag(result.recording.iso, "enabled", true)
+    assert optimize_summary(result, "streaming") == "1080p30, H.264 Medium, 3 Mbps 720p stream"
+    let both = isocast.proto.from_setup(optimized_stream(setup, "both", "custom", .Null, .None, mut notes)?)?
+    assert both.stream.server == setup.stream.server && both.canvas.fps == 60 && both.stream.video_bitrate_kbps == 6000
+    assert isocast.proto.flag(both.recording.iso, "enabled", false)
+    let value = speed_result("twitch", "rtmps://live.twitch.tv/app", 60,
+        .Some(isocast.advisor.UploadSample { kbps: 4000, acknowledged: true, capped: false, seconds: 8.0, bytes: 4000000 }), "")
+    assert isocast.proto.flag(value, "measured", false) && isocast.proto.text(value, "method", "") == "acknowledged"
+    assert value.get_view("capped").is_none() && value.get_view("reason").is_none()
+    assert isocast.proto.number(value, "recommended_kbps", 0) == result.stream.video_bitrate_kbps
+}
+
+test "stream optimization preserves valid custom loopback SRT servers and rejects credentials" {
+    let base = isocast.proto.parse_setup(r#"{"version":1,"name":"Srt","canvas":{"width":1920,"height":1080,"fps":60},
+        "recording":{"folder":"/tmp/out","program":{"encoder":{"codec":"h264","quality":"medium"}},"iso":{"enabled":true}},
+        "sources":[],"scenes":[{"id":"main","items":[]}],
+        "stream":{"service":"custom","server":"srt://127.0.0.1:9000?latency=75&pbkeylen=16","codec":"hevc"}}"#)?
+    let notes: Vec<str> = []
+    let known = isocast.proto.from_setup(optimized_stream(base, "streaming", "custom", .Null, .Some(8000), mut notes)?)?
+    assert isocast.proto.validate(known).is_empty()
+    assert known.stream.server == "srt://127.0.0.1:9000?latency=75&pbkeylen=16" && known.stream.video_bitrate_kbps == 6000
+    assert isocast.proto.text(isocast.proto.get(known.raw, "stream"), "codec", "") == "hevc"
+    let manual = isocast.proto.from_setup(optimized_stream(base, "both", "custom", .Null, .None, mut notes)?)?
+    assert isocast.proto.validate(manual).is_empty() && manual.stream.server == base.stream.server
+    for bad in ["srt://127.0.0.1:9000?passphrase=secret-phrase", "srt://relay.example.invalid:9000"] {
+        assert (try optimized_stream(base, "streaming", "custom", isocast.proto.string(bad), .Some(8000), mut notes)) is .Err(e) &&
+            !e.message.contains("secret-phrase")
+    }
+    assert (try optimized_stream(base, "streaming", "twitch", isocast.proto.string("srt://127.0.0.1:9000"), .Some(8000), mut notes)).is_err()
 }
