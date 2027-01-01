@@ -224,7 +224,7 @@ test "report URLs redact capability paths, userinfo and queries; ISSUE.md quotes
 }
 
 priv fn bug_report(mut s: Server, caller: isocast.proto.Caller, req: isocast.proto.Request) -> std.json.Value
-    needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    needs { Host, std.sys.Fs, mediaio.Storage, secrets.Secrets } fails { isocast.proto.RpcError } {
     let p = req.params
     let preview = isocast.proto.flag(p, "preview", false)
     let submit = isocast.proto.flag(p, "submit", false)
@@ -256,25 +256,32 @@ priv fn bug_report(mut s: Server, caller: isocast.proto.Caller, req: isocast.pro
     if desc.len() > 16384 { fail isocast.proto.invalid("describe: limit is 16384 bytes") }
     let canvas = s.ctl.setup.canvas
     let strict = isocast.proto.flag(p, "hash_paths", false)
-    let description = redact_urls(scrub(s, desc))
+    let seeds = collect_report_secrets(s)
+    defer wipe_secrets(mut seeds)
+    let description = redact_urls(scrub_with_secrets(seeds, desc))
     if strict {
         let key = [0u8; 32]
         Host.random(mut key)
         description = strict_description(description, key)
         std.mem.volatile_zero(mut key)
     }
-    let commit = isocast.proto.text(identity(s.cfg.stamp), "commit", "unknown")
+    let raw_commit = isocast.proto.text(identity(s.cfg.stamp), "commit", "unknown")
+    let commit = redact_urls(scrub_with_secrets(seeds, raw_commit))
     let raw_version = if commit == "unknown" { PRODUCT } else { "$PRODUCT ($commit)" }
-    let version = redact_urls(scrub(s, raw_version))
-    let os = redact_urls(scrub(s, s.cfg.os))
+    let version = redact_urls(scrub_with_secrets(seeds, raw_version))
+    let os = redact_urls(scrub_with_secrets(seeds, s.cfg.os))
     let state = if s.ctl.session.is_some() { "recording" } else if s.demand.running { "running" } else { "idle" }
+    let title = report_title_line(description, version)
+    if contains_any_secret(seeds, description) || contains_any_secret(seeds, title) ||
+        contains_any_secret(seeds, version) || contains_any_secret(seeds, os) || contains_any_secret(seeds, commit) {
+        fail isocast.proto.invalid("bug_report: redaction failed")
+    }
     let report = isocast.proto.object([("describe", isocast.proto.string(description)),
         ("version", isocast.proto.string(version)), ("os", isocast.proto.string(os)), ("state", isocast.proto.string(state)),
         ("width", isocast.proto.value(canvas.width)), ("height", isocast.proto.value(canvas.height)),
         ("fps", isocast.proto.value(canvas.fps)), ("source_count", isocast.proto.value(s.ctl.setup.sources.len())),
         ("metrics", isocast.proto.value(s.metrics))])
-    let body = redact_urls(redact.scrub_json_line(scrub(s, report.encode())))
-    let title = report_title_line(description, version)
+    let body = report.encode()
     let triage = isocast.proto.object([("schema", isocast.proto.value(1u64)),
         ("title", isocast.proto.string(title)),
         ("versions", isocast.proto.object([("version", isocast.proto.string(PRODUCT)), ("commit", isocast.proto.string(commit))])),
@@ -283,15 +290,8 @@ priv fn bug_report(mut s: Server, caller: isocast.proto.Caller, req: isocast.pro
             ("height", isocast.proto.value(canvas.height)), ("fps", isocast.proto.value(canvas.fps))])),
         ("source_count", isocast.proto.value(s.ctl.setup.sources.len())),
         ("metrics", isocast.proto.value(s.metrics))])
-    let triage_json = redact_urls(redact.scrub_json_line(scrub(s, triage.encode())))
-    let issue = redact_urls(scrub(s, build_issue_md(IssueDoc { version: version.clone(), os: os.clone(), state: state.clone(), description: description.clone(), triage: triage_json })))
+    let issue = build_issue_md(IssueDoc { version: version.clone(), os: os.clone(), state: state.clone(), description: description.clone(), triage: triage.encode() })
     if std.text.char_count(issue) >= 60000 { fail isocast.proto.invalid("bug_report: issue body exceeds 60000 characters") }
-    if !s.key.expose().is_empty() {
-        let seed = std.text.from_utf8_slice(s.key.expose()) ?? ""
-        let unsafe = seed.len() >= 4 && (body.contains(seed) || issue.contains(seed))
-        std.text.zeroize(mut seed)
-        if unsafe { fail isocast.proto.invalid("bug_report: redaction failed") }
-    }
     if preview {
         if submit { fail isocast.proto.invalid("preview: cannot also submit") }
         let nonce = [0u8; 16]
@@ -314,6 +314,10 @@ priv fn bug_report(mut s: Server, caller: isocast.proto.Caller, req: isocast.pro
         issue = s.report_issue.clone()
         body = s.report_body.clone()
         version = s.report_version.clone()
+        let prev_desc = isocast.proto.text(std.json.Value.parse(body) ?? .Null, "describe", "")
+        if contains_any_secret(seeds, prev_desc) || contains_any_secret(seeds, version) {
+            fail isocast.proto.invalid("bug_report: redaction failed")
+        }
     }
     let bytes = report_archive([("ISSUE.md", issue.clone()), ("report.json", body.clone())])
     if caller is .LocalPerson { .. } || (out_param.is_null() && !(caller is .Plugin { .. })) {

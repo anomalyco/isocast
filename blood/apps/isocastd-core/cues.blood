@@ -33,14 +33,7 @@ priv fn validate_screenshot_dest(s: Server, caller: isocast.proto.Caller, ext: O
     if name.is_empty() || name == "." || name == ".." || has_separator(name) {
         fail isocast.proto.invalid("$field: invalid filename")
     }
-    let resolved_parent = resolve_local_path(s, raw_parent, field)?
-    if !((std.sys.Fs.stat(resolved_parent) ?? fail isocast.proto.invalid("$field: parent folder not found")).kind is .Dir) {
-        fail isocast.proto.invalid("$field: parent must be an existing directory")
-    }
-    if !bound_parent.is_empty() && resolved_parent != bound_parent {
-        fail isocast.proto.denied("$field: destination parent changed")
-    }
-    if caller is .Plugin { .. } {
+    let resolved_parent = if caller is .Plugin { .. } {
         let .Some(e) = ext else { fail isocast.proto.denied("$field: plugin not enabled") }
         let allowed: Vec<str> = []
         let pdata = plugin_data_dir(s, e.manifest.id)
@@ -48,13 +41,18 @@ priv fn validate_screenshot_dest(s: Server, caller: isocast.proto.Caller, ext: O
         if e.recordings == "write" {
             for r in all_recording_roots(s) { allowed.push(r.clone()) }
         }
-        if !isocast.library.is_within(resolved_parent, allowed) {
-            fail isocast.proto.denied("$field: outside allowed plugin folders")
-        }
+        authorize_input_path(s, raw_parent, allowed, field, "$field: outside allowed plugin folders")?
     } else if !(caller is .LocalPerson { .. }) {
-        if !s.book.roots.allows(resolved_parent) {
-            fail isocast.proto.denied("$field: outside shared folders")
-        }
+        let allowed = [r.clone() for r in s.book.roots.get()]
+        authorize_input_path(s, raw_parent, allowed, field, "$field: outside shared folders")?
+    } else {
+        resolve_local_path(s, raw_parent, field)?
+    }
+    if !((std.sys.Fs.stat(resolved_parent) ?? fail isocast.proto.invalid("$field: parent folder not found")).kind is .Dir) {
+        fail isocast.proto.invalid("$field: parent must be an existing directory")
+    }
+    if !bound_parent.is_empty() && resolved_parent != bound_parent {
+        fail isocast.proto.denied("$field: destination parent changed")
     }
     for entry in mediaio.Storage.list_dir(resolved_parent) ?? fail isocast.proto.invalid("$field: parent folder unreadable") {
         if entry.name == name {
@@ -105,7 +103,7 @@ priv fn authorize_cue_action(s: Server, caller: isocast.proto.Caller, grant_gen:
             if !isocast.library.may_call(grants, "cue_set") || !isocast.library.may_call(grants, method) {
                 fail isocast.proto.denied("$field: plugin needs a grant for $method")
             }
-            live_caller = .Plugin { id: e.manifest.id.clone(), scopes: grants.clone() }
+            live_caller = .Plugin { id: e.manifest.id.clone(), scopes: grants.clone(), limits: isocast.proto.InstallLimits { data_read: e.manifest.permissions.data_read.clone() } }
             isocast.proto.authorize(live_caller, method, params)?
             ext_opt = .Some(e.clone())
         },
@@ -346,7 +344,12 @@ priv fn cue_rpc(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
         let patch = isocast.proto.get(p, "patch")
         let full = isocast.proto.get(p, "setup")
         if patch.is_null() == full.is_null() { fail isocast.proto.invalid("expected setup or patch") }
-        let doc = if full.is_null() { isocast.proto.setup_patch(s.ctl.setup.raw, patch) } else { full.clone() }
+        let doc = if full.is_null() {
+            let patched = isocast.proto.setup_patch(s.ctl.setup.raw, patch)
+            if patch.get_view("hotkeys") is .Some(v) && v.is_null() {
+                assigned(patched, "hotkeys", isocast.proto.object([]))
+            } else { patched }
+        } else { full.clone() }
         let dry = isocast.proto.flag(p, "dry_run", false)
         let result = isocast.control.apply_document(mut s.ctl, mut out, caller, doc, dry)?
         let notes = isocast.proto.items(isocast.proto.get(result, "notes"))
@@ -360,10 +363,8 @@ priv fn cue_rpc(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
         return isocast.proto.merge_patch(result, isocast.proto.object([("levels", readings(s, false)), ("applied", isocast.proto.value(!dry)), ("notes", isocast.proto.array(notes)),
             ("problems", isocast.proto.array(cue_problems(plan, isocast.proto.from_setup(doc)?)))]))
     }
-    let label = isocast.proto.text(p, "by", "local")
-    if label.len() > 80 { fail isocast.proto.invalid("by: maximum 80 bytes") }
-    // Very short operator initials are below the redactor's seed threshold.
-    let by = if label.len() < 4 { redact.scrub(label) } else { scrub(s, label) }
+    if isocast.proto.text(p, "by", "").len() > 80 { fail isocast.proto.invalid("by: maximum 80 bytes") }
+    let by = caller_author(s, caller, p)
     if name == "cue_set" {
         let rows = isocast.proto.items(isocast.proto.get(p, "cues"))
         if rows.is_empty() || rows.len() > 64 { fail isocast.proto.invalid("cues: expected 1..64 cues") }
@@ -490,7 +491,7 @@ priv fn fire_cues(mut s: Server) needs { Host, std.sys.Fs, mediaio.Storage } fai
                             let error = isocast.proto.get(std.json.Value.parse(text) ?? .Null, "error")
                             if !error.is_null() { why = scrub(s, isocast.proto.text(error, "message", "action failed")) }
                         }
-                        if (command.effects.any { e => e is .SaveSetupAtomic { .. } }) { let _ = record_edit(mut s, mut command, req.params) }
+                        if (command.effects.any { e => e is .SaveSetupAtomic { .. } }) { let _ = record_edit(mut s, mut command, dispatch_caller, req.params) }
                         handle(mut s, 0, command)?
                         s.scene_tick = 0
                     }
@@ -522,7 +523,7 @@ priv fn process_shots(mut s: Server)
             .Err(err) => why = scrub(s, err.message),
             .Ok(_) => {
                 let params = isocast.proto.object([("scene", isocast.proto.string(shot.scene))])
-                match try picture(s, params, false, true) {
+                match try picture(s, shot.caller, params, false, true) {
                     .Ok(value) => {
                         shot.image = isocast.proto.text(value, "png_base64", "")
                         s.shots.push(shot)

@@ -1,0 +1,742 @@
+namespace isocast.proto
+
+pub const MAX_ID_BYTES: u64 = 128
+pub const MAX_LAYOUT_DEPTH: u64 = 128
+pub const MAX_LAYOUT_NODES: u64 = 4096
+pub const MAX_ITEM_PATH_BYTES: u64 = 4096
+pub const MAX_LAYOUT_PATH_BYTES: u64 = 524288
+pub const MAX_SETUP_PATH_BYTES: u64 = 4194304
+pub const MAX_SCENE_LAYERS: u64 = 1024
+pub const MAX_SCENE_NESTING: u64 = 8
+pub const MAX_SCENES_CHECKED: u64 = 512
+
+pub fn decimal_len(n: u64) -> u64 {
+    let v = n
+    let digits = 1u64
+    while v >= 10 {
+        v /= 10
+        digits += 1
+    }
+    digits
+}
+
+@derive(Copy)
+priv struct PathBudget {
+    nodes: u64 = 0,
+    scene_bytes: u64 = 0,
+    setup_bytes: u64 = 0,
+    id_err: bool = false,
+    depth_err: bool = false,
+    node_err: bool = false,
+    item_path_err: bool = false,
+    scene_path_err: bool = false,
+    setup_path_err: bool = false,
+}
+
+priv fn walk_item_paths(mut out: Vec<Problem>, mut b: PathBudget, rows: [std.json.Value],
+    path_prefix: str, parent_len: u64, depth: u64) {
+    if depth >= MAX_LAYOUT_DEPTH {
+        if !b.depth_err {
+            b.depth_err = true
+            issue(mut out, path_prefix, "layout nesting exceeds ${MAX_LAYOUT_DEPTH} levels")
+        }
+        return
+    }
+    for idx in 0..rows.len() {
+        b.nodes += 1
+        if b.nodes > MAX_LAYOUT_NODES {
+            if !b.node_err {
+                b.node_err = true
+                issue(mut out, path_prefix, "scene exceeds ${MAX_LAYOUT_NODES} items")
+            }
+            return
+        }
+        let raw = rows[idx]
+        let id_val = get(raw, "id")
+        let raw_id = ""
+        if !id_val.is_null() {
+            match id_val.as_str() {
+                .Some(s) => {
+                    raw_id = s.clone()
+                    if raw_id.len() > MAX_ID_BYTES && !b.id_err {
+                        b.id_err = true
+                        issue(mut out, "$path_prefix.id", "expected an item id up to ${MAX_ID_BYTES} bytes")
+                    }
+                },
+                .None => {
+                    if !b.id_err {
+                        b.id_err = true
+                        issue(mut out, "$path_prefix.id", "expected an item id string up to ${MAX_ID_BYTES} bytes")
+                    }
+                },
+            }
+        }
+        let raw_src = text(raw, "source", "")
+        let raw_scene = text(raw, "scene", "")
+        if (raw_src.len() > MAX_ID_BYTES || raw_scene.len() > MAX_ID_BYTES) && !b.id_err {
+            b.id_err = true
+            issue(mut out, path_prefix, "expected source and scene ids up to ${MAX_ID_BYTES} bytes")
+        }
+        let key_len = if !raw_id.is_empty() { raw_id.len() } else { raw_src.len() }
+        let seg_len = if key_len > 0 { key_len } else { 1 + decimal_len(idx) }
+        let next_len = parent_len.saturating_add(1).saturating_add(seg_len)
+        if next_len > MAX_ITEM_PATH_BYTES && !b.item_path_err {
+            b.item_path_err = true
+            issue(mut out, path_prefix, "item path exceeds ${MAX_ITEM_PATH_BYTES} bytes")
+        }
+        b.scene_bytes = b.scene_bytes.saturating_add(next_len)
+        if b.scene_bytes > MAX_LAYOUT_PATH_BYTES {
+            if !b.scene_path_err {
+                b.scene_path_err = true
+                issue(mut out, path_prefix, "layout path storage exceeds ${MAX_LAYOUT_PATH_BYTES} bytes")
+            }
+            return
+        }
+        b.setup_bytes = b.setup_bytes.saturating_add(next_len)
+        if b.setup_bytes > MAX_SETUP_PATH_BYTES {
+            if !b.setup_path_err {
+                b.setup_path_err = true
+                issue(mut out, path_prefix, "setup layout path storage exceeds ${MAX_SETUP_PATH_BYTES} bytes")
+            }
+            return
+        }
+        let children_v = get(raw, "children")
+        if children_v.is_array() {
+            let sub = items(children_v)
+            if !sub.is_empty() {
+                walk_item_paths(mut out, mut b, sub, path_prefix, next_len, depth + 1)
+                if b.node_err || b.scene_path_err || b.setup_path_err { return }
+            }
+        }
+    }
+}
+
+priv struct SceneGraph {
+    scenes: Vec<std.json.Value>,
+    scene_ids: Vec<str>,
+    scene_index: std.BTreeMap<str, u64>,
+    sources: Vec<std.json.Value>,
+    source_ids: std.BTreeSet<str>,
+    mask_scenes: std.BTreeMap<str, str>,
+    text_sources: std.BTreeSet<str>,
+    // Direct visible source-item count per scene, matching single-level nested() draw expansion.
+    direct_sources: Vec<u64>,
+    // Direct scene-reference edges per scene's main layout for cycle and nesting-depth checks.
+    edges: Vec<Vec<u64>>,
+    // 0 = unknown, 1..=9 = max acyclic nesting height + 1, 10 = cycle.
+    height_memo: Vec<u8>,
+}
+
+priv fn is_text_item(text_sources: std.BTreeSet<str>, raw: std.json.Value) -> bool {
+    let content = get(raw, "content")
+    if content.is_object() && text(content, "kind", "") == "text" { return true }
+    let src_id = text(raw, "source", "")
+    !src_id.is_empty() && text_sources.contains(src_id)
+}
+
+priv fn item_opacity_positive(raw: std.json.Value) -> bool {
+    let style = get(raw, "style")
+    let op = get(style, "opacity").as_f64() ?? get(raw, "opacity").as_f64() ?? 1.0
+    op.is_finite() && op > 0.0
+}
+
+priv fn direct_source_count(raw_scene: std.json.Value, source_ids: std.BTreeSet<str>) -> u64 {
+    let count = 0u64
+    for raw in items(get(raw_scene, "items")) {
+        if !flag(raw, "visible", true) { continue }
+        let src_id = text(raw, "source", "")
+        if !src_id.is_empty() && source_ids.contains(src_id) {
+            count = count.saturating_add(1)
+        }
+    }
+    count
+}
+
+priv fn collect_refs(rows: [std.json.Value], scene_index: std.BTreeMap<str, u64>,
+    mask_scenes: std.BTreeMap<str, str>, depth: u64, mut refs: Vec<u64>, mut mask_sources: Vec<str>) {
+    if depth >= MAX_LAYOUT_DEPTH { return }
+    for raw in rows {
+        if !flag(raw, "visible", true) || !item_opacity_positive(raw) { continue }
+        let nested_id = text(raw, "scene", "")
+        let src_id = text(raw, "source", "")
+        if !nested_id.is_empty() {
+            if scene_index.get_cloned(nested_id) is .Some(idx) && !refs.contains(idx) {
+                refs.push(idx)
+            }
+        } else if !src_id.is_empty() {
+            if mask_scenes.get_cloned(src_id) is .Some(matte) {
+                if !mask_sources.contains(src_id) { mask_sources.push(src_id.clone()) }
+                if scene_index.get_cloned(matte) is .Some(idx) && !refs.contains(idx) {
+                    refs.push(idx)
+                }
+            }
+        }
+        let children_v = get(raw, "children")
+        if children_v.is_array() {
+            let sub = items(children_v)
+            if !sub.is_empty() {
+                collect_refs(sub, scene_index, mask_scenes, depth + 1, mut refs, mut mask_sources)
+            }
+        }
+    }
+}
+
+priv fn make_scene_graph(s: Setup) -> SceneGraph { make_scene_graph_raw(s.raw) }
+
+priv fn make_scene_graph_raw(raw: std.json.Value) -> SceneGraph {
+    let scenes = items(get(raw, "scenes"))
+    let sources = items(get(raw, "sources"))
+    let source_ids = std.BTreeSet.new<str>()
+    let mask_scenes = std.BTreeMap.new<str, str>()
+    let text_sources = std.BTreeSet.new<str>()
+    for src in sources {
+        let sid = text(src, "id", "")
+        if sid.is_empty() { continue }
+        let _ = source_ids.insert(sid.clone())
+        if text(src, "kind", "") == "text" { let _ = text_sources.insert(sid.clone()) }
+        if mask_scenes.get_cloned(sid).is_none() {
+            for f in items(get(src, "filters")) {
+                if !flag(f, "enabled", true) { continue }
+                if text(f, "kind", "") != "source_mask" { continue }
+                let matte = text(f, "mask_scene", "")
+                if !matte.is_empty() {
+                    let _ = mask_scenes.insert(sid.clone(), matte)
+                    break
+                }
+            }
+        }
+    }
+    let scene_ids: Vec<str> = []
+    let scene_index = std.BTreeMap.new<str, u64>()
+    let direct_sources: Vec<u64> = []
+    for i in 0..scenes.len() {
+        let sid = text(scenes[i], "id", "")
+        if !sid.is_empty() && scene_index.get_cloned(sid).is_none() {
+            let _ = scene_index.insert(sid.clone(), i)
+        }
+        scene_ids.push(sid)
+        direct_sources.push(direct_source_count(scenes[i], source_ids))
+    }
+    let edges: Vec<Vec<u64>> = []
+    if scenes.len() <= MAX_SCENES_CHECKED {
+        for row in scenes {
+            let refs: Vec<u64> = []
+            let ms: Vec<str> = []
+            collect_refs(items(get(row, "items")), scene_index, mask_scenes, 0, mut refs, mut ms)
+            edges.push(move refs)
+        }
+    }
+    let height_memo = Vec.filled(scenes.len(), 0u8)
+    SceneGraph { scenes, scene_ids, scene_index, sources, source_ids, mask_scenes, text_sources,
+        direct_sources, edges, height_memo }
+}
+
+// Pure scene-graph check: max recursion depth is bounded to MAX_SCENE_NESTING + 1 (9 frames).
+// Returns: 1..=9 (acyclic nesting height + 1), 10 (cycle), 11 (nesting depth > MAX_SCENE_NESTING).
+priv fn scene_nesting_height(mut g: SceneGraph, idx: u64, depth: u64, mut on_stack: Vec<bool>) -> u8 {
+    if idx >= g.edges.len() { return 1 }
+    if on_stack[idx] { return 10 }
+    if g.height_memo[idx] != 0 {
+        let m = g.height_memo[idx]
+        if m == 10 { return 10 }
+        let h = (m - 1).to_u64()
+        return if depth + h > MAX_SCENE_NESTING { 11 } else { m }
+    }
+    if depth > MAX_SCENE_NESTING { return 11 }
+    on_stack[idx] = true
+    let max_h = 0u64
+    for next in g.edges[idx] {
+        let r = scene_nesting_height(mut g, next, depth + 1, mut on_stack)
+        if r == 10 {
+            on_stack[idx] = false
+            g.height_memo[idx] = 10
+            return 10
+        }
+        if r == 11 {
+            on_stack[idx] = false
+            return 11
+        }
+        let ch = (r - 1).to_u64() + 1
+        if ch > max_h { max_h = ch }
+    }
+    on_stack[idx] = false
+    if max_h > MAX_SCENE_NESTING { return 11 }
+    let encoded = (max_h + 1).to_u8()
+    g.height_memo[idx] = encoded
+    encoded
+}
+
+// Returns 0 (ok), 1 (cycle), or 2 (nesting depth > MAX_SCENE_NESTING).
+priv fn check_refs_nesting(mut g: SceneGraph, root_idx: Option<u64>, refs: [u64]) -> u8 {
+    let on_stack = Vec.filled(g.edges.len(), false)
+    if root_idx is .Some(r) && r < g.edges.len() {
+        let code = scene_nesting_height(mut g, r, 0, mut on_stack)
+        if code == 10 { return 1 }
+        if code == 11 { return 2 }
+        return 0
+    }
+    for next in refs {
+        let code = scene_nesting_height(mut g, next, 1, mut on_stack)
+        if code == 10 { return 1 }
+        if code == 11 { return 2 }
+    }
+    0
+}
+
+// Single-scene item walk: matches nested() single-level expansion and never enters another scene.
+priv fn count_layout_layers(g: SceneGraph, rows: [std.json.Value], depth: u64, limit: u64,
+    mut has_text: bool) -> u64 {
+    if depth >= MAX_LAYOUT_DEPTH { return limit + 1 }
+    let total = 0u64
+    let cap = limit + 1
+    for raw in rows {
+        if !flag(raw, "visible", true) || !item_opacity_positive(raw) { continue }
+        if is_text_item(g.text_sources, raw) { has_text = true }
+        let style = get(raw, "style")
+        let bg = !text(style, "background", "").is_empty()
+        let border = get(style, "border").is_object()
+        let nested_id = text(raw, "scene", "")
+        let src_id = text(raw, "source", "")
+        let children_v = get(raw, "children")
+        let sub = if children_v.is_array() { items(children_v) } else { [] }
+        if !nested_id.is_empty() {
+            if bg { total = std.num.min(cap, total.saturating_add(1)) }
+            if g.scene_index.get_cloned(nested_id) is .Some(idx) {
+                total = std.num.min(cap, total.saturating_add(g.direct_sources[idx]))
+            }
+            if border { total = std.num.min(cap, total.saturating_add(1)) }
+        } else if !src_id.is_empty() {
+            if g.mask_scenes.get_cloned(src_id) is .Some(matte) {
+                let m = match g.scene_index.get_cloned(matte) {
+                    .Some(idx) => std.num.max(1u64, g.direct_sources[idx]),
+                    .None => 1u64,
+                }
+                total = std.num.min(cap, total.saturating_add(m))
+            } else {
+                total = std.num.min(cap, total.saturating_add(1))
+            }
+        } else if bg || border || get(raw, "content").is_object() || sub.is_empty() {
+            total = std.num.min(cap, total.saturating_add(1))
+        }
+        if !sub.is_empty() {
+            let c = count_layout_layers(g, sub, depth + 1, limit, mut has_text)
+            total = std.num.min(cap, total.saturating_add(c))
+        }
+        if total > limit { return cap }
+    }
+    total
+}
+
+priv fn raw_by_id(list: [std.json.Value], id: str) -> Option<std.json.Value> {
+    for row in list {
+        if text(row, "id", "") == id { return .Some(row.clone()) }
+    }
+    .None
+}
+
+priv fn layout_changed(g: SceneGraph, before_scenes: [std.json.Value], before_sources: [std.json.Value],
+    raw_scene: std.json.Value, sid: str, refs: [u64], mask_sources: [str]) -> bool {
+    let .Some(prev_scene) = raw_by_id(before_scenes, sid) else { return true }
+    if raw_scene != prev_scene { return true }
+    for ref_idx in refs {
+        let ref_id = g.scene_ids[ref_idx]
+        let .Some(prev_ref) = raw_by_id(before_scenes, ref_id) else { return true }
+        if g.scenes[ref_idx] != prev_ref { return true }
+    }
+    for src_id in mask_sources {
+        let .Some(cur_src) = raw_by_id(g.sources, src_id) else { return true }
+        let .Some(prev_src) = raw_by_id(before_sources, src_id) else { return true }
+        if cur_src != prev_src { return true }
+    }
+    false
+}
+
+priv fn check_layout_entry(mut out: Vec<Problem>, mut g: SceneGraph, mut setup_bytes: u64,
+    scene_id: str, path_prefix: str, rows: [std.json.Value], limit: u64, main_idx: Option<u64>,
+    refs: [u64]) {
+    let b = PathBudget { scene_bytes: scene_id.len(), setup_bytes }
+    walk_item_paths(mut out, mut b, rows, path_prefix, scene_id.len(), 0)
+    setup_bytes = b.setup_bytes
+    if b.depth_err || b.node_err || b.scene_path_err || b.setup_path_err { return }
+    let nesting = check_refs_nesting(mut g, main_idx, refs)
+    if nesting == 1 {
+        issue(mut out, path_prefix, "cyclic scene reference")
+        return
+    }
+    if nesting == 2 {
+        issue(mut out, path_prefix, "scene nesting exceeds ${MAX_SCENE_NESTING} levels")
+        return
+    }
+    let has_text = false
+    let count = count_layout_layers(g, rows, 0, limit, mut has_text)
+    if has_text { count = std.num.min(limit + 1, count.saturating_add(1)) }
+    if count > limit {
+        issue(mut out, path_prefix, "expanded scene exceeds ${limit} layers")
+    }
+}
+
+priv fn validate_scene_limits(mut out: Vec<Problem>, s: Setup, before: Setup, edit: bool) {
+    if edit && s.raw == before.raw { return }
+    let g = make_scene_graph(s)
+    // Skip scene-limit analysis when the scene array already violates the 512-entry cap.
+    if g.scenes.len() > MAX_SCENES_CHECKED { return }
+    let before_kfs = if edit { items(get(before.raw, "keyframes")) } else { [] }
+    let kf_err = false
+    for kf in items(get(s.raw, "keyframes")) {
+        if edit && before_kfs.contains(kf) { continue }
+        let id_val = get(kf, "id")
+        if !id_val.is_null() {
+            let bad = match id_val.as_str() {
+                .Some(name) => name.len() > MAX_ID_BYTES,
+                .None => true,
+            }
+            if bad && !kf_err {
+                kf_err = true
+                issue(mut out, "keyframes.id", "expected a keyframe id up to ${MAX_ID_BYTES} bytes")
+            }
+        }
+    }
+    let before_scenes = if edit { items(get(before.raw, "scenes")) } else { [] }
+    let before_sources = if edit { items(get(before.raw, "sources")) } else { [] }
+    let setup_bytes = 0u64
+    for i in 0..g.scenes.len() {
+        let raw_scene = g.scenes[i]
+        let sid = g.scene_ids[i].clone()
+        let main_rows = items(get(raw_scene, "items"))
+        let main_refs: Vec<u64> = []
+        let main_masks: Vec<str> = []
+        collect_refs(main_rows, g.scene_index, g.mask_scenes, 0, mut main_refs, mut main_masks)
+        let all_refs = main_refs.clone()
+        let all_masks = main_masks.clone()
+        let checked_canvases: Vec<str> = []
+        let extra_entries: Vec<(str, Vec<std.json.Value>, Vec<u64>)> = []
+        let vert = get(raw_scene, "vertical")
+        if vert.is_object() {
+            checked_canvases.push("vertical")
+            let vrows = items(get(vert, "items"))
+            let vrefs: Vec<u64> = []
+            collect_refs(vrows, g.scene_index, g.mask_scenes, 0, mut vrefs, mut all_masks)
+            for r in vrefs { if !all_refs.contains(r) { all_refs.push(r) } }
+            extra_entries.push(("scenes.$sid.vertical.items", vrows, vrefs))
+        }
+        let canv = get(raw_scene, "canvases")
+        if canv is .Object { keys, values } {
+            for j in 0..keys.len() {
+                let cname = keys.get(j)
+                let cval = values.get(j)
+                if !cval.is_object() { continue }
+                if !checked_canvases.contains(cname) { checked_canvases.push(cname.clone()) }
+                let crows = items(get(cval, "items"))
+                let crefs: Vec<u64> = []
+                collect_refs(crows, g.scene_index, g.mask_scenes, 0, mut crefs, mut all_masks)
+                for r in crefs { if !all_refs.contains(r) { all_refs.push(r) } }
+                extra_entries.push(("scenes.$sid.canvases.$cname.items", crows, crefs))
+            }
+        }
+        for c in s.canvases {
+            if checked_canvases.contains(c.id) { continue }
+            let direct = get(raw_scene, c.id)
+            if direct.is_object() {
+                checked_canvases.push(c.id.clone())
+                let drows = items(get(direct, "items"))
+                let drefs: Vec<u64> = []
+                collect_refs(drows, g.scene_index, g.mask_scenes, 0, mut drefs, mut all_masks)
+                for r in drefs { if !all_refs.contains(r) { all_refs.push(r) } }
+                extra_entries.push(("scenes.$sid.${c.id}.items", drows, drefs))
+            }
+        }
+        if edit && !layout_changed(g, before_scenes, before_sources, raw_scene, sid, all_refs, all_masks) {
+            continue
+        }
+        check_layout_entry(mut out, mut g, mut setup_bytes, sid, "scenes.$sid.items",
+            main_rows, MAX_SCENE_LAYERS, .Some(i), main_refs)
+        for entry in extra_entries {
+            check_layout_entry(mut out, mut g, mut setup_bytes, sid, entry.0,
+                entry.1, MAX_SCENE_LAYERS, .None, entry.2)
+        }
+    }
+}
+
+priv fn check_scene_into(mut out: Vec<Problem>, s: Setup, scene_id: str, canvas: str, max_layers: u64) {
+    if scene_id.len() > MAX_ID_BYTES {
+        issue(mut out, "scenes.id", "expected a scene id up to ${MAX_ID_BYTES} bytes")
+        return
+    }
+    let g = make_scene_graph(s)
+    if g.scenes.len() > MAX_SCENES_CHECKED {
+        issue(mut out, "scenes", "expected an array of up to ${MAX_SCENES_CHECKED} entries")
+        return
+    }
+    let .Some(idx) = g.scene_index.get_cloned(scene_id) else { return }
+    let raw_scene = g.scenes[idx]
+    let rows = items(get(raw_scene, "items"))
+    let use_main = true
+    let prefix = "scenes.$scene_id.items"
+    if !canvas.is_empty() && canvas != "main" {
+        let direct = get(raw_scene, canvas)
+        let nested = get(get(raw_scene, "canvases"), canvas)
+        let layout = if direct.is_object() && get(direct, "items").is_array() { direct }
+            else if nested.is_object() && get(nested, "items").is_array() { nested }
+            else { std.json.Value.Null }
+        if layout.is_object() {
+            rows = items(get(layout, "items"))
+            use_main = false
+            prefix = "scenes.$scene_id.$canvas.items"
+        }
+    }
+    let refs: Vec<u64> = []
+    let ms: Vec<str> = []
+    collect_refs(rows, g.scene_index, g.mask_scenes, 0, mut refs, mut ms)
+    let setup_bytes = 0u64
+    let limit = if max_layers == 0 { MAX_SCENE_LAYERS } else { max_layers }
+    check_layout_entry(mut out, mut g, mut setup_bytes, scene_id, prefix, rows, limit,
+        if use_main { .Some(idx) } else { .None }, refs)
+}
+
+/// Validate one target scene (and its canvas layout) before switching to or starting it.
+pub fn check_scene_complexity(s: Setup, scene_id: str, canvas: str, max_layers: u64) fails { RpcError } {
+    let out: Vec<Problem> = []
+    check_scene_into(mut out, s, scene_id, canvas, max_layers)
+    if !out.is_empty() {
+        fail invalid(out[0].message)
+    }
+}
+
+/// Check every main scene in a setup once using a shared scene graph, returning
+/// (scene_id, reason) pairs for scenes that exceed complexity limits.
+pub fn check_scene_graph(scenes: Vec<std.json.Value>) -> Option<(str, str)> {
+    if scenes.len() > MAX_SCENES_CHECKED { return .None }
+    let g = make_scene_graph_raw(object([("scenes", array(scenes))]))
+    let on_stack = Vec.filled(g.edges.len(), false)
+    for i in 0..g.edges.len() {
+        let code = scene_nesting_height(mut g, i, 0, mut on_stack)
+        if code == 10 { return .Some((g.scene_ids[i].clone(), "scene cycle detected")) }
+        if code == 11 { return .Some((g.scene_ids[i].clone(), "scenes nest more than ${MAX_SCENE_NESTING} deep")) }
+    }
+    .None
+}
+
+pub fn overlimit_scenes(s: Setup, max_layers: u64) -> Vec<(str, str)> {
+    let bad: Vec<(str, str)> = []
+    let g = make_scene_graph(s)
+    if g.scenes.len() > MAX_SCENES_CHECKED { return bad }
+    let limit = if max_layers == 0 { MAX_SCENE_LAYERS } else { max_layers }
+    for i in 0..g.scenes.len() {
+        let sid = g.scene_ids[i].clone()
+        if sid.len() > MAX_ID_BYTES {
+            bad.push((sid, "scenes.id: expected a scene id up to ${MAX_ID_BYTES} bytes"))
+            continue
+        }
+        let out: Vec<Problem> = []
+        let rows = items(get(g.scenes[i], "items"))
+        let setup_bytes = 0u64
+        check_layout_entry(mut out, mut g, mut setup_bytes, sid, "scenes.$sid.items",
+            rows, limit, .Some(i), g.edges[i])
+        if !out.is_empty() {
+            bad.push((sid, out[0].message.clone()))
+        }
+    }
+    bad
+}
+
+test "scene limits accept ordinary and 17x17 scenes, bound nesting and preserve unchanged legacy scenes" {
+    // 17x17 = 289 expanded layers is valid.
+    let child_items: Vec<std.json.Value> = []
+    let parent_items: Vec<std.json.Value> = []
+    for i in 0..17u64 {
+        child_items.push(object([("id", string("c-$i")), ("source", string("col")),
+            ("rect", object([("x", value(0u64)), ("y", value(0u64)), ("width", value(8u64)), ("height", value(8u64))]))]))
+        parent_items.push(object([("id", string("p-$i")), ("scene", string("child")),
+            ("rect", object([("x", value(0u64)), ("y", value(0u64)), ("width", value(8u64)), ("height", value(8u64))]))]))
+    }
+    let ok_doc = object([
+        ("version", value(1u64)), ("name", string("ok")),
+        ("canvas", object([("width", value(320u64)), ("height", value(180u64)), ("fps", value(30u64))])),
+        ("recording", object([("folder", string("out")), ("program", object([("encoder", object([("codec", string("h264"))]))]))])),
+        ("sources", array([object([("id", string("col")), ("kind", string("color"))])])),
+        ("scenes", array([
+            object([("id", string("child")), ("items", array(child_items))]),
+            object([("id", string("expanded")), ("items", array(parent_items))]),
+        ])),
+    ])
+    let ok_setup = from_setup(ok_doc)?
+    assert validate(ok_setup).is_empty()
+    check_scene_complexity(ok_setup, "expanded", "main", MAX_SCENE_LAYERS)?
+    assert (try check_scene_complexity(ok_setup, "expanded", "main", 256)).is_err()
+
+    // 40x40 = 1600 expanded layers exceeds MAX_SCENE_LAYERS (1024).
+    let many_child: Vec<std.json.Value> = []
+    let many_parent: Vec<std.json.Value> = []
+    for i in 0..40u64 {
+        many_child.push(object([("id", string("c-$i")), ("source", string("col")),
+            ("rect", object([("x", value(0u64)), ("y", value(0u64)), ("width", value(8u64)), ("height", value(8u64))]))]))
+        many_parent.push(object([("id", string("p-$i")), ("scene", string("child")),
+            ("rect", object([("x", value(0u64)), ("y", value(0u64)), ("width", value(8u64)), ("height", value(8u64))]))]))
+    }
+    let over_doc = object([
+        ("version", value(1u64)), ("name", string("over")),
+        ("canvas", object([("width", value(320u64)), ("height", value(180u64)), ("fps", value(30u64))])),
+        ("recording", object([("folder", string("out")), ("program", object([("encoder", object([("codec", string("h264"))]))]))])),
+        ("sources", array([object([("id", string("col")), ("kind", string("color"))])])),
+        ("scenes", array([
+            object([("id", string("main")), ("items", array([object([("source", string("col"))])]))]),
+            object([("id", string("child")), ("items", array(many_child))]),
+            object([("id", string("expanded")), ("items", array(many_parent))]),
+        ])),
+    ])
+    let over_setup = from_setup(over_doc)?
+    let over_probs = validate(over_setup)
+    assert (over_probs.any { p => p.path == "scenes.expanded.items" && p.message.contains("layers") })
+    assert (try check_scene_complexity(over_setup, "expanded", "main", MAX_SCENE_LAYERS)).is_err()
+
+    // Saved collection load and unrelated edits keep unchanged legacy scenes loadable;
+    // recording start validates only the scenes that will be shown.
+    assert validate_edit(over_setup, over_setup).is_empty()
+    let renamed = from_setup(merge_patch(over_doc, parse_json(r#"{"name":"renamed"}"#)?))?
+    assert validate_edit(over_setup, renamed).is_empty()
+    assert validate_shown(over_setup, [("main", "main")]).is_empty()
+    assert (validate_shown(over_setup, [("expanded", "main")]).any { p => p.path == "scenes.expanded.items" })
+
+    // Editing a referenced child scene re-checks parent scenes that reference it.
+    let small_child_doc = object([
+        ("version", value(1u64)), ("name", string("over")),
+        ("canvas", object([("width", value(320u64)), ("height", value(180u64)), ("fps", value(30u64))])),
+        ("recording", object([("folder", string("out")), ("program", object([("encoder", object([("codec", string("h264"))]))]))])),
+        ("sources", array([object([("id", string("col")), ("kind", string("color"))])])),
+        ("scenes", array([
+            object([("id", string("main")), ("items", array([object([("source", string("col"))])]))]),
+            object([("id", string("child")), ("items", array([object([("id", string("c-0")), ("source", string("col"))])]))]),
+            object([("id", string("expanded")), ("items", array(many_parent))]),
+        ])),
+    ])
+    let small_child = from_setup(small_child_doc)?
+    assert validate(small_child).is_empty()
+    let regrown_probs = validate_edit(small_child, over_setup)
+    assert (regrown_probs.any { p => p.path == "scenes.expanded.items" && p.message.contains("layers") })
+
+    // Oversized item id is rejected before layout materialization.
+    let long_id = "a".repeat(200)
+    let long_doc = parse_json(r#"{"version":1,"name":"id","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"out","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"col","kind":"color"}],"scenes":[{"id":"main","items":[{"id":"LONG","source":"col"}]}]}"#.replace("LONG", long_id))?
+    let id_probs = validate(from_setup(long_doc)?)
+    assert (id_probs.any { p => p.path == "scenes.main.items.id" && p.message.contains("128") })
+
+    // Deep ancestor path amplification with short ids exceeds total path byte limit.
+    let seg = "x".repeat(120)
+    let leaves: Vec<std.json.Value> = []
+    for i in 0..200u64 {
+        leaves.push(object([("id", string("leaf-$i")), ("source", string("col")), ("visible", value(false))]))
+    }
+    let node = object([("id", string(seg)), ("children", array(leaves))])
+    for _ in 0..30u64 {
+        node = object([("id", string(seg)), ("children", array([node]))])
+    }
+    let amp_doc = object([
+        ("version", value(1u64)), ("name", string("amp")),
+        ("canvas", object([("width", value(320u64)), ("height", value(180u64)), ("fps", value(30u64))])),
+        ("recording", object([("folder", string("out")), ("program", object([("encoder", object([("codec", string("h264"))]))]))])),
+        ("sources", array([object([("id", string("col")), ("kind", string("color"))])])),
+        ("scenes", array([object([("id", string("deep")), ("items", array([node]))])])),
+    ])
+    let amp_setup = from_setup(amp_doc)?
+    let amp_probs = validate(amp_setup)
+    assert (amp_probs.any { p => p.path == "scenes.deep.items" && p.message.contains("path") })
+    assert (try check_scene_complexity(amp_setup, "deep", "main", MAX_SCENE_LAYERS)).is_err()
+
+    // Mutual scene cycles are reported on every scene in the cycle.
+    let cyc_doc = parse_json(r#"{"version":1,"name":"cyc","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"out","program":{"encoder":{"codec":"h264"}}},"sources":[],"scenes":[{"id":"a","items":[{"scene":"b"}]},{"id":"b","items":[{"scene":"a"}]}]}"#)?
+    let cyc_setup = from_setup(cyc_doc)?
+    let cyc_probs = validate(cyc_setup)
+    assert (cyc_probs.any { p => p.path == "scenes.a.items" && p.message.contains("cyclic") })
+    assert (cyc_probs.any { p => p.path == "scenes.b.items" && p.message.contains("cyclic") })
+    assert (try check_scene_complexity(cyc_setup, "b", "main", MAX_SCENE_LAYERS)).is_err()
+
+    // Scene nesting up to MAX_SCENE_NESTING (8) is accepted; 9 levels is rejected without deep recursion.
+    let chain8: Vec<std.json.Value> = []
+    for i in 0..9u64 {
+        let items_arr = if i < 8 {
+            array([object([("scene", string("s-${i + 1}"))])])
+        } else {
+            array([object([("source", string("col"))])])
+        }
+        chain8.push(object([("id", string("s-$i")), ("items", items_arr)]))
+    }
+    let ok_nest = from_setup(object([
+        ("version", value(1u64)), ("name", string("n8")),
+        ("canvas", object([("width", value(320u64)), ("height", value(180u64)), ("fps", value(30u64))])),
+        ("recording", object([("folder", string("out")), ("program", object([("encoder", object([("codec", string("h264"))]))]))])),
+        ("sources", array([object([("id", string("col")), ("kind", string("color"))])])),
+        ("scenes", array(chain8.clone())),
+    ]))?
+    assert validate(ok_nest).is_empty()
+
+    let chain9: Vec<std.json.Value> = []
+    for i in 0..10u64 {
+        let items_arr = if i < 9 {
+            array([object([("scene", string("s-${i + 1}"))])])
+        } else {
+            array([object([("source", string("col"))])])
+        }
+        chain9.push(object([("id", string("s-$i")), ("items", items_arr)]))
+    }
+    let deep_nest = from_setup(object([
+        ("version", value(1u64)), ("name", string("n9")),
+        ("canvas", object([("width", value(320u64)), ("height", value(180u64)), ("fps", value(30u64))])),
+        ("recording", object([("folder", string("out")), ("program", object([("encoder", object([("codec", string("h264"))]))]))])),
+        ("sources", array([object([("id", string("col")), ("kind", string("color"))])])),
+        ("scenes", array(chain9)),
+    ]))?
+    let nest_probs = validate(deep_nest)
+    assert (nest_probs.any { p => p.path == "scenes.s-0.items" && p.message.contains("nesting exceeds 8") })
+
+    // More than 512 scenes skips scene-limit traversal cleanly without overflowing the stack.
+    let huge_chain: Vec<std.json.Value> = []
+    for i in 0..600u64 {
+        let items_arr = if i < 599 {
+            array([object([("scene", string("h-${i + 1}"))])])
+        } else {
+            array([object([("source", string("col"))])])
+        }
+        huge_chain.push(object([("id", string("h-$i")), ("items", items_arr)]))
+    }
+    let huge_setup = from_setup(object([
+        ("version", value(1u64)), ("name", string("huge")),
+        ("canvas", object([("width", value(320u64)), ("height", value(180u64)), ("fps", value(30u64))])),
+        ("recording", object([("folder", string("out")), ("program", object([("encoder", object([("codec", string("h264"))]))]))])),
+        ("sources", array([object([("id", string("col")), ("kind", string("color"))])])),
+        ("scenes", array(huge_chain)),
+    ]))?
+    assert (validate(huge_setup).any { p => p.path == "scenes" })
+}
+test "wide layered scene DAG finishes immediately without exponential traversal" {
+    // 10 layers x 10 scenes each (100 scenes, 10^9 paths): layer 0 exceeds 8 levels, layers 1..9 are valid.
+    let scenes: Vec<std.json.Value> = []
+    for layer in 0..10u64 {
+        for slot in 0..10u64 {
+            let rows: Vec<std.json.Value> = []
+            if layer < 9 {
+                for next in 0..10u64 {
+                    rows.push(object([("scene", string("l${layer + 1}-$next"))]))
+                }
+            } else {
+                rows.push(object([("source", string("col"))]))
+            }
+            scenes.push(object([("id", string("l$layer-$slot")), ("items", array(rows))]))
+        }
+    }
+    let doc = object([
+        ("version", value(1u64)), ("name", string("wide-dag")),
+        ("canvas", object([("width", value(320u64)), ("height", value(180u64)), ("fps", value(30u64))])),
+        ("recording", object([("folder", string("out")), ("program", object([("encoder", object([("codec", string("h264"))]))]))])),
+        ("sources", array([object([("id", string("col")), ("kind", string("color"))])])),
+        ("scenes", array(scenes)),
+    ])
+    let setup = from_setup(doc)?
+    let probs = validate(setup)
+    assert (probs.any { p => p.path == "scenes.l0-0.items" && p.message.contains("nesting exceeds 8") })
+    assert !(probs.any { p => p.path == "scenes.l1-0.items" })
+    assert (try check_scene_complexity(setup, "l0-0", "main", MAX_SCENE_LAYERS)).is_err()
+    check_scene_complexity(setup, "l1-0", "main", MAX_SCENE_LAYERS)?
+    let bad = overlimit_scenes(setup, MAX_SCENE_LAYERS)
+    assert bad.len() == 10
+    for row in bad { assert row.0.starts_with("l0-") && row.1.contains("nesting exceeds 8") }
+}

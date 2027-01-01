@@ -1,0 +1,905 @@
+// Linux VST3 protocol, discovery, caching, validation and RPC dispatch.
+namespace isocastd_linux
+
+priv const VST3_MAX_FRAME: u64 = 4194304
+priv const VST3_MAX_CHUNK: u64 = 1048576
+priv const VST3_MAX_B64: u64 = 1398104
+priv const VST3_MAX_ENV: u64 = 65536
+priv const VST3_MAX_HOSTS: u64 = 16
+priv const VST3_MAX_CLASSES: u64 = 4096
+priv const VST3_MAX_PARAMS: u64 = 4096
+priv const VST3_MAX_LATENCY: u64 = 48000
+priv const VST3_MAX_SCAN_DEPTH: u64 = 8
+priv const VST3_MAX_SCAN_BUNDLES: u64 = 1024
+priv const VST3_BUSES: u32 = 6
+priv const MAX_FILTERED_SAMPLE: f32 = 63.095734f32
+
+@inline
+priv fn safe_pcm(x: f32) -> f32 {
+    if x.is_finite() { x.clamp(-MAX_FILTERED_SAMPLE, MAX_FILTERED_SAMPLE) } else { 0.0f32 }
+}
+
+priv enum VstEnvVal { Unset, TooLong, Set(str) }
+
+priv fn vst_env_read(which: u32) -> VstEnvVal needs { Native } {
+    let buf = Vec.zeroed_u8(VST3_MAX_ENV)
+    let n = Native.vst_env(which, mut buf)
+    if n == -1 { return .Unset }
+    if n < 0 { return .TooLong }
+    if n == 0 { return .Set("") }
+    let s: Option<str> = try std.text.from_utf8_slice(buf[0..n.to_u64()])
+    match s {
+        .Some(v) => .Set(v),
+        .None => .TooLong,
+    }
+}
+
+priv fn vst3_failure(code: i64, message: str) -> std.json.Value {
+    isocast.proto.object([("code", isocast.proto.value(code)), ("message", isocast.proto.string(message))])
+}
+
+priv fn vst3_exact_u64(v: std.json.Value) -> Option<u64> {
+    if v is .Number { value } {
+        let s = value.text
+        if s.is_empty() { return .None }
+        for i in 0..s.len() {
+            if !std.text.is_ascii_digit(s.byte(i)) { return .None }
+        }
+        let parsed: Option<u64> = try std.num.parse_u64(s)
+        return parsed
+    }
+    .None
+}
+
+priv fn vst3_valid_u32(v: std.json.Value) -> bool {
+    vst3_exact_u64(v) is .Some(n) && n <= 4294967295
+}
+
+priv fn vst3_exact_i32(v: std.json.Value) -> bool {
+    if v is .Number { value } {
+        let s = value.text
+        if s.is_empty() { return false }
+        let start = if s.byte(0) == '-' { 1u64 } else { 0u64 }
+        if start >= s.len() { return false }
+        for i in start..s.len() {
+            if !std.text.is_ascii_digit(s.byte(i)) { return false }
+        }
+        let parsed: Option<i32> = try std.num.parse_i32(s)
+        return parsed.is_some()
+    }
+    false
+}
+
+priv fn vst3_valid_unit(v: std.json.Value) -> bool {
+    if v is .Number { .. } {
+        if v.as_f64() is .Some(x) { return x.is_finite() && x >= 0.0 && x <= 1.0 }
+    }
+    false
+}
+
+priv fn vst3_valid_id(s: str) -> bool {
+    if s.len() != 32 { return false }
+    for i in 0u64..32 {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'A' && b <= 'F')) { return false }
+    }
+    true
+}
+
+priv fn vst3_valid_class(row: std.json.Value) -> bool {
+    if !row.is_object() { return false }
+    if !vst3_valid_id(isocast.proto.text(row, "class_id", "")) { return false }
+    if !isocast.proto.get(row, "name").is_str() { return false }
+    if !isocast.proto.get(row, "has_sidechain").is_bool() { return false }
+    for k in ["main_inputs", "main_outputs", "sidechain_inputs"] {
+        if !vst3_valid_u32(isocast.proto.get(row, k)) { return false }
+    }
+    for k in ["vendor", "version"] {
+        let v = isocast.proto.get(row, k)
+        if !v.is_null() && !v.is_str() { return false }
+    }
+    let subs = isocast.proto.get(row, "subcategories")
+    if !subs.is_null() {
+        if !subs.is_array() { return false }
+        for item in isocast.proto.items(subs) {
+            if !item.is_str() { return false }
+        }
+    }
+    true
+}
+
+priv fn vst3_valid_param(p: std.json.Value) -> bool {
+    if !p.is_object() { return false }
+    if !vst3_valid_u32(isocast.proto.get(p, "id")) || !vst3_exact_i32(isocast.proto.get(p, "step_count")) {
+        return false
+    }
+    for k in ["title", "display"] {
+        if !isocast.proto.get(p, k).is_str() { return false }
+    }
+    for k in ["short_title", "units"] {
+        let v = isocast.proto.get(p, k)
+        if !v.is_null() && !v.is_str() { return false }
+    }
+    for k in ["value", "default_value"] {
+        if !vst3_valid_unit(isocast.proto.get(p, k)) { return false }
+    }
+    for k in ["automatable", "read_only", "is_bypass", "is_list", "hidden"] {
+        if !isocast.proto.get(p, k).is_bool() { return false }
+    }
+    true
+}
+
+priv fn vst3_extract_snapshot(src: std.json.Value) -> Option<std.json.Value> {
+    if !src.is_object() { return .None }
+    let fields: Vec<(str, std.json.Value)> = []
+    for key in ["state", "controller_state"] {
+        let v = isocast.proto.get(src, key)
+        if v.is_null() { continue }
+        let .Some(s) = v.as_str() else { return .None }
+        if s.len() > VST3_MAX_B64 || s.len() % 4 != 0 { return .None }
+        let bytes = std.enc.base64_decode_vec(s, .Standard) ?? return .None
+        if bytes.len() > VST3_MAX_CHUNK { return .None }
+        fields.push((key.clone(), isocast.proto.string(s)))
+    }
+    .Some(isocast.proto.object(fields))
+}
+
+priv fn vst3_apply_snapshot(filter: std.json.Value, snapshot: std.json.Value) -> std.json.Value {
+    let patch: Vec<(str, std.json.Value)> = []
+    for key in ["state", "controller_state"] {
+        patch.push((key.clone(), isocast.proto.get(snapshot, key)))
+    }
+    isocast.proto.merge_patch(filter, isocast.proto.object(patch))
+}
+
+// Fail closed if ISOCAST_VST3_PATH exceeds VST3_MAX_ENV instead of falling back to defaults.
+priv fn vst3_folders() -> Vec<str> needs { Native } {
+    match vst_env_read(2) {
+        .TooLong => [],
+        .Set(raw) => {
+            let out: Vec<str> = []
+            for part in raw.split(":") {
+                if !part.is_empty() && !out.contains(part) { out.push(part.clone()) }
+            }
+            out
+        },
+        .Unset => {
+            let out: Vec<str> = []
+            if vst_env_read(4) is .Set(home) && !home.is_empty() {
+                out.push("$home/.vst3")
+            }
+            out.push("/usr/lib/vst3")
+            out.push("/usr/local/lib/vst3")
+            out
+        },
+    }
+}
+
+priv fn vst3_helper_exe() -> Option<str> needs { Native } {
+    match vst_env_read(1) {
+        .TooLong => return .None,
+        .Set(override) => {
+            if !override.starts_with("/") || override.contains("\0") { return .None }
+            return if Native.vst_exe_trusted(override, true) { .Some(override) } else { .None }
+        },
+        .Unset => (),
+    }
+    let .Set(self_exe) = vst_env_read(0) else { return .None }
+    if self_exe.is_empty() { return .None }
+    let parent = std.path.parent_in(.Posix, self_exe) ?? return .None
+    let cand = if parent.is_empty() || parent == "/" { "/isocast-vst3" } else { "$parent/isocast-vst3" }
+    if Native.vst_exe_trusted(cand, true) { .Some(cand) } else { .None }
+}
+
+priv fn vst3_path_inside(child: str, root: str) -> bool {
+    if root == "/" { return child.len() > 1 && child.starts_with("/") }
+    child.len() > root.len() + 1 && child.starts_with(root) && child.byte(root.len()) == '/'
+}
+
+priv fn vst3_canonical_roots(folders: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for folder in folders {
+        let canon = std.sys.Fs.resolve(folder) ?? continue
+        let st = std.sys.Fs.stat(canon) ?? continue
+        if st.kind is .Dir && !out.contains(canon) { out.push(canon) }
+    }
+    out
+}
+
+priv fn vst3_pack_roots(roots: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for r in roots {
+        let bs: [u8] = r
+        if out.len() + bs.len() + 1 > VST3_MAX_ENV { break }
+        for b in bs { out.push(b) }
+        out.push(0u8)
+    }
+    out
+}
+
+priv fn vst3_allowed_bundle(raw: str, folders: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    if raw.is_empty() || !raw.starts_with("/") || raw.contains("\0") || !raw.ascii_lower_str().ends_with(".vst3") {
+        return .None
+    }
+    let canon = std.sys.Fs.resolve(raw) ?? return .None
+    if !canon.ascii_lower_str().ends_with(".vst3") { return .None }
+    let st = std.sys.Fs.stat(canon) ?? return .None
+    if !(st.kind is .Dir | .File) { return .None }
+    let roots = vst3_canonical_roots(folders)
+    for root in roots {
+        if vst3_path_inside(canon, root) { return .Some(canon) }
+    }
+    .None
+}
+
+priv fn vst3_walk(dir: str, roots: Vec<str>, depth: u64, mut visited: Vec<str>, mut found: Vec<str>) needs { std.sys.Fs } {
+    if depth > VST3_MAX_SCAN_DEPTH || found.len() >= VST3_MAX_SCAN_BUNDLES { return }
+    if visited.contains(dir) { return }
+    visited.push(dir.clone())
+    let entries = std.sys.Fs.list(dir) ?? return
+    let names = [e.name.clone() for e in entries]
+    names.sort()
+    for name in names {
+        if found.len() >= VST3_MAX_SCAN_BUNDLES { break }
+        let full = if dir == "/" { "/$name" } else { "$dir/$name" }
+        let is_vst3 = name.ascii_lower_str().ends_with(".vst3")
+        let canon = std.sys.Fs.resolve(full) ?? continue
+        let inside = for r in roots {
+            if vst3_path_inside(canon, r) { break true }
+        } else { false }
+        if !inside { continue }
+        let st = std.sys.Fs.stat(canon) ?? continue
+        if is_vst3 {
+            if canon.ascii_lower_str().ends_with(".vst3") && (st.kind is .Dir | .File) && !found.contains(canon) {
+                found.push(canon)
+            }
+        } else if st.kind is .Dir {
+            vst3_walk(canon, roots, depth + 1, mut visited, mut found)
+        }
+    }
+}
+
+priv fn vst3_discover(folders: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let roots = vst3_canonical_roots(folders)
+    let visited: Vec<str> = []
+    let found: Vec<str> = []
+    for root in roots {
+        vst3_walk(root, roots, 0, mut visited, mut found)
+    }
+    found.sort()
+    found
+}
+
+priv fn vst3_bundle_stamp_str(path: str) -> Option<str> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) ?? return .None
+    if st.kind is .File {
+        return .Some("${st.inode}:${st.modified.ns}:${st.modified.ns}:${st.len}")
+    }
+    let best_mtime = 0i64
+    let total_len = 0u64
+    for arch in ["x86_64-linux", "aarch64-linux"] {
+        let bin_dir = "$path/Contents/$arch"
+        let entries = std.sys.Fs.list(bin_dir) ?? continue
+        for e in entries {
+            let est = std.sys.Fs.stat("$bin_dir/${e.name}") ?? continue
+            if est.kind is .File {
+                if est.modified.ns > best_mtime { best_mtime = est.modified.ns }
+                total_len = total_len.saturating_add(est.len)
+            }
+        }
+    }
+    .Some("${st.inode}:${st.modified.ns}:$best_mtime:$total_len")
+}
+
+priv fn vst3_remaining_ms(deadline_ns: u64) -> i64 {
+    let now = std.perf.now_ns()
+    if now >= deadline_ns { return 0 }
+    ((deadline_ns - now + 999999) / 1000000).to_i64()
+}
+
+priv fn vst3_make_init(mode: std.json.Value, hosting: bool) -> Option<(str, str, str)> needs { Native } {
+    let dir_buf = [0u8; 128]
+    let dlen = Native.vst_mkdtemp(mut dir_buf)
+    if dlen == 0 { return .None }
+    let dir = std.text.from_utf8_slice(dir_buf[0..dlen]) ?? {
+        Native.vst_rmdir(dir_buf[0..dlen])
+        return .None
+    }
+    let rnd = [0u8; 16]
+    Native.random(mut rnd)
+    let token = std.enc.hex_str(rnd)
+    let fields: Vec<(str, std.json.Value)> = [
+        ("version", isocast.proto.value(1u64)),
+        ("token", isocast.proto.string(token)),
+        ("ctrl_endpoint", isocast.proto.string("$dir/c")),
+        ("mode", mode.clone()),
+    ]
+    if hosting { fields.push(("audio_endpoint", isocast.proto.string("$dir/a"))) }
+    let line = "${isocast.proto.object(fields).encode()}\n"
+    if line.len() > VST3_MAX_FRAME {
+        Native.vst_rmdir(dir)
+        return .None
+    }
+    .Some((dir, token, line))
+}
+
+priv fn vst3_probe_bundle(exe: str, path: str, timeout_ms: u64) -> (str, Vec<std.json.Value>) needs { Native } {
+    let mode = isocast.proto.object([("kind", isocast.proto.string("probe")), ("bundle_path", isocast.proto.string(path))])
+    let .Some((dir, token, init_line)) = vst3_make_init(mode, false) else {
+        return ("isocast-vst3 probe failed or timed out", [])
+    }
+    let out = Vec.zeroed_u8(VST3_MAX_FRAME)
+    let n = Native.vst3_probe(exe, dir, init_line, token, timeout_ms, mut out)
+    if n == 0 || n > out.len() {
+        return ("isocast-vst3 probe failed or timed out", [])
+    }
+    let reply = std.json.Value.parse_bytes(out[0..n]) ?? return ("Invalid VST3 probe reply", [])
+    if !reply.is_object() { return ("Invalid VST3 probe reply", []) }
+    let status = isocast.proto.text(reply, "status", "")
+    if status == "err" {
+        return (isocast.proto.text(reply, "message", "probe failed"), [])
+    }
+    let classes_val = isocast.proto.get(reply, "classes")
+    if status != "ok" || !classes_val.is_array() {
+        return ("Invalid VST3 probe reply", [])
+    }
+    let classes = isocast.proto.items(classes_val)
+    if classes.len() > VST3_MAX_CLASSES {
+        return ("Invalid VST3 probe reply", [])
+    }
+    for row in classes {
+        if !vst3_valid_class(row) { return ("Invalid VST3 class metadata", []) }
+    }
+    ("", classes)
+}
+
+priv fn vst3_plugin_less(a: std.json.Value, b: std.json.Value) -> bool {
+    for k in ["name", "vendor", "class_id", "path"] {
+        let sa = isocast.proto.text(a, k, "").ascii_lower_str()
+        let sb = isocast.proto.text(b, k, "").ascii_lower_str()
+        if sa != sb { return sa < sb }
+    }
+    false
+}
+
+priv fn vst3_sort_plugins(mut plugins: Vec<std.json.Value>) {
+    for i in 1..plugins.len() {
+        let j = i
+        while j > 0 && vst3_plugin_less(plugins[j], plugins[j - 1]) {
+            let tmp = plugins[j - 1].clone()
+            plugins[j - 1] = plugins[j].clone()
+            plugins[j] = tmp
+            j -= 1
+        }
+    }
+}
+
+priv fn vst3_load_cache() -> Vec<std.json.Value> needs { Native } {
+    let buf = Vec.zeroed_u8(VST3_MAX_FRAME)
+    let n = Native.vst_cache_get(mut buf)
+    if n == 0 || n > buf.len() { return [] }
+    let doc = std.json.Value.parse_bytes(buf[0..n]) ?? return []
+    isocast.proto.items(doc)
+}
+
+priv fn vst3_save_cache(entries: Vec<std.json.Value>) needs { Native } {
+    let encoded = isocast.proto.array(entries).encode()
+    if encoded.len() <= VST3_MAX_FRAME {
+        Native.vst_cache_set(encoded)
+    }
+}
+
+priv fn vst3_list(local: bool, rescan: bool) -> std.json.Value needs { Native, std.sys.Fs } {
+    let exe = vst3_helper_exe()
+    let folders = vst3_folders()
+    let cache: Vec<std.json.Value> = if rescan && local { [] } else { vst3_load_cache() }
+    let paths = vst3_discover(folders)
+    let kept: Vec<std.json.Value> = []
+    for entry in cache {
+        if paths.contains(isocast.proto.text(entry, "path", "")) { kept.push(entry.clone()) }
+    }
+    cache = kept
+    let plugins: Vec<std.json.Value> = []
+    let failed: Vec<std.json.Value> = []
+    let until = std.perf.now_ns() + 30000000000
+    let bytes = 0u64
+    let dirty = rescan && local
+    for path in paths {
+        let .Some(stamp) = vst3_bundle_stamp_str(path) else { continue }
+        let idx = cache.find_index { e => isocast.proto.text(e, "path", "") == path }
+        let fresh = idx is .Some(k) && isocast.proto.text(cache[k], "stamp", "") == stamp
+        if !fresh {
+            if !local { continue }
+            let .Some(bin) = exe else { continue }
+            let rem = vst3_remaining_ms(until)
+            if rem <= 0 {
+                failed.push(isocast.proto.object([
+                    ("path", isocast.proto.string(path)),
+                    ("error", isocast.proto.string("VST3 scan deadline reached; call vst3_list again")),
+                ]))
+                continue
+            }
+            let probe_ms = if rem > 10000 { 10000u64 } else { rem.to_u64() }
+            let (err, classes) = vst3_probe_bundle(bin, path, probe_ms)
+            let entry = isocast.proto.object([
+                ("path", isocast.proto.string(path)),
+                ("stamp", isocast.proto.string(stamp)),
+                ("error", isocast.proto.string(err)),
+                ("classes", isocast.proto.array(classes)),
+            ])
+            if idx is .Some(k) { cache[k] = entry } else { cache.push(entry); idx = .Some(cache.len() - 1) }
+            dirty = true
+        }
+        let .Some(k) = idx else { continue }
+        let entry = cache[k]
+        bytes += entry.encode().len()
+        let classes = isocast.proto.items(isocast.proto.get(entry, "classes"))
+        if bytes > VST3_MAX_FRAME || plugins.len() + classes.len() > VST3_MAX_CLASSES {
+            Native.vst_cache_set([])
+            return vst3_failure(-32000, "VST3 catalog exceeds 4 MiB or 4096 classes; narrow ISOCAST_VST3_PATH")
+        }
+        let err = isocast.proto.text(entry, "error", "")
+        if !err.is_empty() {
+            failed.push(isocast.proto.object([("path", isocast.proto.string(path)), ("error", isocast.proto.string(err))]))
+        }
+        for row in classes {
+            plugins.push(isocast.proto.merge_patch(row, isocast.proto.object([("path", isocast.proto.string(path))])))
+        }
+    }
+    if dirty { vst3_save_cache(cache) }
+    vst3_sort_plugins(mut plugins)
+    isocast.proto.object([
+        ("folders", isocast.proto.value(folders)),
+        ("available", isocast.proto.value(exe.is_some())),
+        ("plugins", isocast.proto.array(plugins)),
+        ("failed", isocast.proto.array(failed)),
+    ])
+}
+
+priv fn vst3_ctl_read_json(slot: i32, ready: bool) -> std.json.Value needs { Native } {
+    let buf = Vec.zeroed_u8(VST3_MAX_FRAME)
+    let n = if ready { Native.vst3_ctl_get_ready(slot, mut buf) } else { Native.vst3_ctl_get_config(slot, mut buf) }
+    if n == 0 || n > buf.len() { return .Null }
+    std.json.Value.parse_bytes(buf[0..n]) ?? .Null
+}
+
+priv fn vst3_reconcile_hosts(setup_json: str) needs { Native } {
+    if Native.vst3_ctl_count() == 0 { return }
+    let doc = std.json.Value.parse(setup_json) ?? return
+    let sources = isocast.proto.items(isocast.proto.get(doc, "sources"))
+    let sbuf = [0u8; 256]
+    let fbuf = [0u8; 256]
+    for slot in 0i32..16 {
+        let slen = 0u64
+        let flen = 0u64
+        if !Native.vst3_ctl_slot_key(slot, mut sbuf, mut fbuf, mut slen, mut flen) { continue }
+        let src_id = std.text.from_utf8_slice(sbuf[0..slen]) ?? ""
+        let flt_key = std.text.from_utf8_slice(fbuf[0..flen]) ?? ""
+        let want_cfg = vst3_ctl_read_json(slot, false)
+        let keep = false
+        for source in sources {
+            if !source.is_object() || isocast.proto.text(source, "id", "") != src_id { continue }
+            for f in isocast.proto.items(isocast.proto.get(source, "audio_filters")) {
+                if !f.is_object() || isocast.proto.text(f, "kind", "") != "vst3" { continue }
+                if isocast.proto.text(f, "id", "vst3") == flt_key && f == want_cfg { keep = true }
+            }
+        }
+        if !keep { Native.vst3_ctl_close(slot) }
+    }
+}
+
+priv fn vst3_stem(path: str) -> str {
+    let base = std.path.file_name_in(.Posix, path) ?? path.clone()
+    let lower = base.ascii_lower_str()
+    if lower.ends_with(".vst3") && base.len() > 5 { base[0..base.len() - 5].clone() } else { base }
+}
+
+priv fn vst3_rpc_call(method: str, args_json: str) -> std.json.Value needs { Native, std.sys.Fs } {
+    let args = std.json.Value.parse(args_json) ?? return vst3_failure(-32000, "invalid VST3 arguments")
+    if !args.is_object() { return vst3_failure(-32000, "invalid VST3 arguments") }
+    let local = isocast.proto.flag(args, "local", false)
+    let p = isocast.proto.get(args, "params")
+    if method == "vst3_list" {
+        return vst3_list(local, isocast.proto.flag(p, "rescan", false))
+    }
+    let filter = isocast.proto.get(args, "config")
+    let source = isocast.proto.text(p, "source", "")
+    let key = isocast.proto.text(p, "filter", "")
+    let is_close = method == "vst3_close_editor"
+    let is_open = method == "vst3_open_editor"
+    let is_change = method == "vst3_set_param"
+
+    let slot = Native.vst3_ctl_find(source, key)
+    if slot >= 0 {
+        if !Native.vst3_ctl_alive(slot) || vst3_ctl_read_json(slot, false) != filter {
+            Native.vst3_ctl_close(slot)
+            slot = -1
+        }
+    }
+    if slot < 0 && is_close {
+        return isocast.proto.object([("result", isocast.proto.object([
+            ("source", isocast.proto.string(source)),
+            ("filter", isocast.proto.string(key)),
+            ("open", isocast.proto.value(false)),
+        ]))])
+    }
+
+    let raw = isocast.proto.text(filter, "plugin", "")
+    let name = isocast.proto.text(filter, "plugin_name", "")
+    if name.is_empty() && !raw.is_empty() { name = vst3_stem(raw) }
+    if name.is_empty() { name = "VST3" }
+    let title = "$name \u{2014} ${isocast.proto.text(args, "label", source)}"
+
+    if slot < 0 {
+        if !local && !is_open && !isocast.proto.flag(filter, "enabled", true) {
+            return vst3_failure(-32001, "VST3 filter is disabled; enable it first to access its parameters")
+        }
+        if raw.is_empty() {
+            return vst3_failure(-32000, "VST3 filter $source/$key has no plugin chosen")
+        }
+        let .Some(exe) = vst3_helper_exe() else {
+            return vst3_failure(-32003, "Install isocast-vst3 beside isocastd or set ISOCAST_VST3_BIN to a trusted executable.")
+        }
+        let folders = vst3_folders()
+        let .Some(path) = vst3_allowed_bundle(raw, folders) else {
+            return vst3_failure(-32000, "VST3 plugin not found in the allowed folders; give an absolute .vst3 bundle path from `isocast vst3 list`")
+        }
+        if Native.vst3_ctl_count().to_u64() >= VST3_MAX_HOSTS {
+            return vst3_failure(-32001, "VST3 helper limit reached")
+        }
+        let mode_fields: Vec<(str, std.json.Value)> = [
+            ("kind", isocast.proto.string("host")),
+            ("bundle_path", isocast.proto.string(path)),
+            ("sample_rate", isocast.proto.value(48000u64)),
+            ("max_block_size", isocast.proto.value(480u64)),
+            ("sidechain_enabled", isocast.proto.value(!isocast.proto.text(filter, "sidechain_source", "").is_empty())),
+            ("title", isocast.proto.string(title)),
+        ]
+        let want_cid = ""
+        if !isocast.proto.get(filter, "class_id").is_null() {
+            let uid = isocast.proto.text(filter, "class_id", "").ascii_upper_str()
+            if !vst3_valid_id(uid) {
+                return vst3_failure(-32602, "audio_filters.class_id: expected 32 hexadecimal digits")
+            }
+            want_cid = uid.clone()
+            mode_fields.push(("class_id", isocast.proto.string(uid)))
+        }
+        let .Some(init_snap) = vst3_extract_snapshot(filter) else {
+            return vst3_failure(-32602, "audio_filters: expected base64 state up to 1 MiB")
+        }
+        for sk in ["state", "controller_state"] {
+            let sv = isocast.proto.get(init_snap, sk)
+            if !sv.is_null() { mode_fields.push((sk.clone(), sv)) }
+        }
+        let .Some((dir, token, init_line)) = vst3_make_init(isocast.proto.object(mode_fields), true) else {
+            return vst3_failure(-32000, "isocast-vst3: helper failed to initialize or timed out")
+        }
+        slot = Native.vst3_ctl_open(source, key, exe, dir, init_line, token, 10000)
+        if slot < 0 {
+            return vst3_failure(-32000, "isocast-vst3: helper failed to initialize or timed out")
+        }
+        let hello = vst3_ctl_read_json(slot, true)
+        let cls = isocast.proto.get(hello, "class")
+        let lat_ok = vst3_exact_u64(isocast.proto.get(hello, "latency_samples")) is .Some(lat) && lat <= VST3_MAX_LATENCY
+        let cid_ok = want_cid.is_empty() || isocast.proto.text(cls, "class_id", "") == want_cid
+        if isocast.proto.text(hello, "kind", "") != "ready" || !vst3_valid_class(cls) || !lat_ok || !cid_ok {
+            let err_msg = isocast.proto.text(hello, "message", "")
+            Native.vst3_ctl_close(slot)
+            return vst3_failure(-32000, if !err_msg.is_empty() { err_msg } else { "isocast-vst3: invalid ready message" })
+        }
+        let _ = Native.vst3_ctl_set_config(slot, filter.encode())
+    }
+
+    let tag = Native.vst3_ctl_next_seq(slot)
+    let cmd_obj = if is_change {
+        isocast.proto.object([
+            ("cmd", isocast.proto.string("set_param")),
+            ("id", isocast.proto.value(tag)),
+            ("param_id", isocast.proto.get(p, "param_id")),
+            ("value", isocast.proto.get(p, "value")),
+        ])
+    } else if is_open {
+        isocast.proto.object([
+            ("cmd", isocast.proto.string("open_editor")),
+            ("id", isocast.proto.value(tag)),
+            ("title", isocast.proto.string(title)),
+        ])
+    } else if is_close {
+        isocast.proto.object([("cmd", isocast.proto.string("close_editor")), ("id", isocast.proto.value(tag))])
+    } else {
+        isocast.proto.object([("cmd", isocast.proto.string("get_params")), ("id", isocast.proto.value(tag))])
+    }
+
+    let rep_buf = Vec.zeroed_u8(VST3_MAX_FRAME)
+    let ed_buf = Vec.zeroed_u8(VST3_MAX_FRAME)
+    let ed_len = 0u64
+    let rlen = Native.vst3_ctl_cmd(slot, tag, cmd_obj.encode(), 10000, mut rep_buf, mut ed_buf, mut ed_len)
+    if rlen <= 0 || rlen.to_u64() > rep_buf.len() {
+        Native.vst3_ctl_close(slot)
+        return vst3_failure(-32000, "isocast-vst3: unexpected, malformed or timed-out control reply")
+    }
+    let reply_msg = std.json.Value.parse_bytes(rep_buf[0..rlen.to_u64()]) ?? {
+        Native.vst3_ctl_close(slot)
+        return vst3_failure(-32000, "isocast-vst3: unexpected, malformed or timed-out control reply")
+    }
+    let body = isocast.proto.get(reply_msg, "result")
+    if !body.is_object() {
+        Native.vst3_ctl_close(slot)
+        return vst3_failure(-32000, "isocast-vst3: unexpected, malformed or timed-out control reply")
+    }
+    let status = isocast.proto.text(body, "status", "")
+    if status == "err" {
+        return vst3_failure(if is_change { -32602 } else { -32000 }, isocast.proto.text(body, "message", "isocast-vst3 error"))
+    }
+
+    let out_snap: Option<std.json.Value> = if ed_len > 0 && ed_len <= ed_buf.len() {
+        let ev = std.json.Value.parse_bytes(ed_buf[0..ed_len]) ?? .Null
+        if ev.is_object() { .Some(ev) } else { .None }
+    } else { .None }
+
+    let out_result: Option<std.json.Value> = .None
+    if is_change {
+        let param = isocast.proto.get(body, "param")
+        let snap = isocast.proto.get(body, "snapshot")
+        let want_id = vst3_exact_u64(isocast.proto.get(p, "param_id"))
+        let got_id = vst3_exact_u64(isocast.proto.get(param, "id"))
+        if status == "param_set" && vst3_valid_param(param) && want_id.is_some() && got_id == want_id && snap.is_object() {
+            out_result = .Some(param)
+            out_snap = .Some(snap)
+        }
+    } else if is_open || is_close {
+        let open_v = isocast.proto.get(body, "open")
+        if status == "editor" && open_v.is_bool() {
+            let fields: Vec<(str, std.json.Value)> = [
+                ("source", isocast.proto.string(source)),
+                ("filter", isocast.proto.string(key)),
+                ("open", open_v),
+            ]
+            let ok = for k in ["width", "height"] {
+                let dim = isocast.proto.get(body, k)
+                if dim.is_null() { continue }
+                if !vst3_valid_u32(dim) { break false }
+                fields.push((k.clone(), dim))
+            } else { true }
+            if ok { out_result = .Some(isocast.proto.object(fields)) }
+        }
+    } else {
+        let hello = vst3_ctl_read_json(slot, true)
+        let cls = isocast.proto.get(hello, "class")
+        let params_v = isocast.proto.get(body, "params")
+        let ed_open = isocast.proto.get(body, "editor_open")
+        let lat_v = isocast.proto.get(body, "latency_samples")
+        let lat_ok = vst3_exact_u64(lat_v) is .Some(lat) && lat <= VST3_MAX_LATENCY
+        if status == "params" && params_v.is_array() && ed_open.is_bool() && lat_ok {
+            let params_list = isocast.proto.items(params_v)
+            let ok = params_list.len() <= VST3_MAX_PARAMS && (for item in params_list {
+                if !vst3_valid_param(item) { break false }
+            } else { true })
+            if ok {
+                out_result = .Some(isocast.proto.object([
+                    ("source", isocast.proto.string(source)),
+                    ("filter", isocast.proto.string(key)),
+                    ("plugin_name", isocast.proto.get(cls, "name")),
+                    ("class_id", isocast.proto.get(cls, "class_id")),
+                    ("running", isocast.proto.value(true)),
+                    ("editor_open", ed_open),
+                    ("has_sidechain", isocast.proto.get(cls, "has_sidechain")),
+                    ("latency_samples", lat_v),
+                    ("params", params_v),
+                ]))
+            }
+        }
+    }
+
+    let .Some(res_obj) = out_result else {
+        Native.vst3_ctl_close(slot)
+        return vst3_failure(-32000, "isocast-vst3: unexpected, malformed or timed-out control reply")
+    }
+    if out_snap is .Some(raw_snap) {
+        let .Some(valid_snap) = vst3_extract_snapshot(raw_snap) else {
+            Native.vst3_ctl_close(slot)
+            return vst3_failure(-32000, "isocast-vst3: unexpected, malformed or timed-out control reply")
+        }
+        let next_cfg = vst3_apply_snapshot(filter, valid_snap)
+        let _ = Native.vst3_ctl_set_config(slot, next_cfg.encode())
+        return isocast.proto.object([("result", res_obj), ("snapshot", valid_snap)])
+    }
+    isocast.proto.object([("result", res_obj)])
+}
+
+// Cold open never parses config JSON on the media thread: hand the raw config,
+// trusted helper path and canonical folder roots to the SCHED_OTHER worker,
+// and cache synchronous failures until vst_close / filters_close.
+priv fn vst3_pcm(id: u32, bus: u32, epoch: u64, at: u64, config: [u8], mut block: [f32], side: [f32]) -> bool
+    needs { Native, std.sys.Fs } {
+    if id.to_u64() >= VST3_MAX_HOSTS || bus >= VST3_BUSES || block.len() != 256 ||
+        (!side.is_empty() && side.len() != 256) || config.len() > VST3_MAX_FRAME {
+        return false
+    }
+    let rc = Native.vst3_audio_step(id, bus, epoch, at, mut block, side)
+    if rc >= 0 { return rc == 1 }
+
+    let .Some(exe) = vst3_helper_exe() else {
+        Native.vst3_audio_fail(id, bus)
+        return false
+    }
+    let roots = vst3_pack_roots(vst3_canonical_roots(vst3_folders()))
+    if roots.is_empty() {
+        Native.vst3_audio_fail(id, bus)
+        return false
+    }
+    if !Native.vst3_audio_open(id, bus, exe, roots, config) { return false }
+    Native.vst3_audio_step(id, bus, epoch, at, mut block, side) == 1
+}
+
+priv fn test_write_frame(fd: i32, text: str) -> bool needs { Native } {
+    let head = [0u8; 4]
+    std.bytes.store_u32_le_slice(mut head, 0, text.len().to_u32())
+    Native.vst_write(fd, head, 2000) == 1 && Native.vst_write(fd, text, 2000) == 1
+}
+
+priv fn test_read_frame(fd: i32) -> bool needs { Native } {
+    let head = [0u8; 4]
+    if Native.vst_read(fd, mut head, 2000) != 1 { return false }
+    let n = std.bytes.load_u32_le(head, 0).to_u64()
+    if n == 0 || n > VST3_MAX_FRAME { return false }
+    let body = Vec.zeroed_u8(n)
+    Native.vst_read(fd, mut body, 2000) == 1
+}
+
+test "vst3 validators enforce exact integers, class ids, base64 limits and safe pcm clamping" {
+    assert safe_pcm(0.5f32) == 0.5f32
+    assert safe_pcm(100.0f32) == MAX_FILTERED_SAMPLE
+    assert safe_pcm(-100.0f32) == -MAX_FILTERED_SAMPLE
+    assert safe_pcm(std.f32.from_bits(0x7fc00001u32)) == 0.0f32
+    assert safe_pcm(std.f32.from_bits(0x7f800000u32)) == 0.0f32
+
+    assert vst3_valid_id("DEADBEEF1234567890ABCDEF01020304")
+    assert !vst3_valid_id("deadbeef1234567890abcdef01020304")
+    assert !vst3_valid_id("DEADBEEF")
+
+    assert vst3_exact_u64(std.json.Value.parse("1")?) == .Some(1u64)
+    assert vst3_exact_u64(std.json.Value.parse("1.0")?).is_none()
+    assert vst3_exact_u64(std.json.Value.parse("true")?).is_none()
+    assert vst3_exact_u64(std.json.Value.parse("\"1\"")?).is_none()
+    assert vst3_exact_u64(std.json.Value.parse("-1")?).is_none()
+
+    let good_snap = std.json.Value.parse("{\"state\":\"MQ==\",\"controller_state\":\"Mg==\"}")?
+    assert vst3_extract_snapshot(good_snap).is_some()
+    let bad_snap = std.json.Value.parse("{\"state\":\"*\"}")?
+    assert vst3_extract_snapshot(bad_snap).is_none()
+    let unpadded = std.json.Value.parse("{\"state\":\"MQ\"}")?
+    assert vst3_extract_snapshot(unpadded).is_none()
+}
+
+test "vst3 discovery accepts Linux bundles and flat files and rejects symlink escapes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.test.TempDir.with_prefix("p48-vst3-disc-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let root = "$base/vst3"
+        let outside = "$base/outside"
+        std.sys.Fs.make_dir_all("$root/Vendor/Good.vst3/Contents/x86_64-linux")?
+        std.sys.write_text("$root/Vendor/Good.vst3/Contents/x86_64-linux/Good.so", "x")?
+        std.sys.write_text("$root/Flat.VST3", "y")?
+        std.sys.Fs.make_dir_all("$outside/Evil.vst3")?
+        std.sys.Fs.symlink("$outside/Evil.vst3", "$root/Link.vst3")?
+        std.sys.Fs.symlink("$outside/Evil.vst3", "$root/SubEscape")?
+
+        let folders: Vec<str> = [root.clone()]
+        let found = vst3_discover(folders)
+        assert found.len() == 2
+        assert vst3_allowed_bundle("$root/Vendor/Good.vst3", folders).is_some()
+        assert vst3_allowed_bundle("$root/Flat.VST3", folders).is_some()
+        assert vst3_allowed_bundle("$root/Link.vst3", folders).is_none()
+        assert vst3_allowed_bundle("$outside/Evil.vst3", folders).is_none()
+        assert vst3_allowed_bundle("relative.vst3", folders).is_none()
+    }
+}
+
+test "vst3 control reader drains idle flood, carries edits across errors and rejects malformed ids and frames" {
+    provide { Native, std.sys.Threads.Live } {
+        let peer = -1i32
+        let slot = Native.vst3_ctl_test_pair(mut peer)
+        assert slot >= 0 && peer >= 0
+
+        let ev1 = "{\"kind\":\"event\",\"event\":\"state_changed\",\"state\":\"MQ==\"}"
+        for _ in 0u64..200 { assert test_write_frame(peer, ev1) }
+
+        let pt = match std.sys.Thread.spawn(peer, std.sys.Thread.Options { name: .Some("vst3-peer") }, { move pfd =>
+            let ok = true
+            for tag in 1u64..4 {
+                if !test_read_frame(pfd) { ok = false; break }
+                if tag == 1 && !test_write_frame(pfd, "{\"kind\":\"event\",\"event\":\"state_changed\",\"state\":\"Mg==\"}") {
+                    ok = false; break
+                }
+                let st = if tag == 2 { "err" } else { "ok" }
+                let msg = "{\"kind\":\"reply\",\"id\":$tag,\"result\":{\"status\":\"$st\",\"n\":$tag}}"
+                let head = [0u8; 4]
+                std.bytes.store_u32_le_slice(mut head, 0, msg.len().to_u32())
+                for i in 0u64..4 { if Native.vst_write(pfd, head[i..i + 1], 2000) != 1 { ok = false } }
+                let raw: [u8] = msg
+                for i in 0u64..raw.len() { if Native.vst_write(pfd, raw[i..i + 1], 2000) != 1 { ok = false } }
+                if tag == 1 && !test_write_frame(pfd, "{\"kind\":\"event\",\"event\":\"state_changed\",\"state\":\"Mw==\"}") {
+                    ok = false; break
+                }
+            }
+            Native.close_fd(pfd)
+            ok
+        }) {
+            .Ok(t) => move t,
+            .Err(_) => { Native.vst3_ctl_close(slot); Native.close_fd(peer); assert false; return },
+        }
+
+        let rep = Vec.zeroed_u8(4096)
+        let ed = Vec.zeroed_u8(4096)
+        for tag in 1u64..4 {
+            let seq = Native.vst3_ctl_next_seq(slot)
+            assert seq == tag
+            let ed_len = 0u64
+            let n = Native.vst3_ctl_cmd(slot, seq, "{\"cmd\":\"get_params\",\"id\":$seq}", 3000, mut rep, mut ed, mut ed_len)
+            assert n > 0
+            let msg = std.json.Value.parse_bytes(rep[0..n.to_u64()]) ?? .Null
+            assert vst3_exact_u64(isocast.proto.get(isocast.proto.get(msg, "result"), "n")) == .Some(tag)
+            if tag == 2 {
+                assert ed_len == 0
+            } else {
+                assert ed_len > 0
+                let ev = std.json.Value.parse_bytes(ed[0..ed_len]) ?? .Null
+                assert isocast.proto.text(ev, "state", "") == (if tag == 1 { "Mg==" } else { "Mw==" })
+            }
+        }
+        assert std.sys.Thread.join(move pt)
+        Native.vst3_ctl_close(slot)
+
+        for bad in ["2", "true", "\"1\"", "1.0", "null", "bad-state", "oversize"] {
+            let pfd = -1i32
+            let hs = Native.vst3_ctl_test_pair(mut pfd)
+            assert hs >= 0 && pfd >= 0
+            let what = bad.clone()
+            let t = match std.sys.Thread.spawn((pfd, what), std.sys.Thread.Options { name: .Some("vst3-bad") }, { move pair =>
+                let (fd, kind_bad) = move pair
+                let _ = test_read_frame(fd)
+                if kind_bad == "oversize" {
+                    let head = [0u8; 4]
+                    std.bytes.store_u32_le_slice(mut head, 0, (VST3_MAX_FRAME + 1).to_u32())
+                    let _ = Native.vst_write(fd, head, 2000)
+                } else if kind_bad == "bad-state" {
+                    let _ = test_write_frame(fd, "{\"kind\":\"event\",\"event\":\"state_changed\",\"state\":\"*\"}")
+                } else {
+                    let _ = test_write_frame(fd, "{\"kind\":\"reply\",\"id\":$kind_bad,\"result\":{}}")
+                }
+                Native.close_fd(fd)
+            }) {
+                .Ok(h) => move h,
+                .Err(_) => { Native.vst3_ctl_close(hs); Native.close_fd(pfd); assert false; return },
+            }
+            let seq = Native.vst3_ctl_next_seq(hs)
+            let ed_len = 0u64
+            let n = Native.vst3_ctl_cmd(hs, seq, "{\"cmd\":\"get_params\",\"id\":$seq}", 2000, mut rep, mut ed, mut ed_len)
+            assert n < 0
+            std.sys.Thread.join(move t)
+            Native.vst3_ctl_close(hs)
+        }
+    }
+}
+
+test "vst3 audio sticky failure stub and immediate retire-before-launch leave stdin intact" {
+    provide { Native } {
+        let blk = [0.0f32; 256]
+        blk[0] = std.f32.from_bits(0x7fc00001u32)
+        blk[1] = 100.0f32
+        assert Native.vst3_audio_step(0, 0, 1, 0, mut blk, []) == -1
+        Native.vst3_audio_fail(0, 0)
+        assert Native.vst3_audio_step(0, 0, 1, 0, mut blk, []) == 0
+        assert blk[0] == 0.0f32 && blk[1] == MAX_FILTERED_SAMPLE
+        Native.vst3_audio_close(0)
+        assert Native.vst3_audio_step(0, 0, 1, 0, mut blk, []) == -1
+
+        for _ in 0u64..20 {
+            let _ = Native.vst3_audio_open(0, 0, "/nonexistent/isocast-vst3", "/tmp\0", "{\"plugin\":\"/tmp/none.vst3\"}")
+            Native.vst3_audio_close(0)
+        }
+        Native.vst3_audio_wait()
+    }
+}

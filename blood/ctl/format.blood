@@ -42,17 +42,78 @@ priv fn emit_json_raw(mut ctx: Ctx, raw: [u8], in_stream: bool, pretty: bool) ->
     write_json_line(if did { scrubbed.view_of() } else { raw }, pretty)
 }
 
-priv fn write_json_line(src: [u8], pretty: bool) -> Result<bool, str> needs { std.os.Libc } {
-    if pretty {
-        let out = std.bytes.Bytes.with_capacity(src.len() + 64)
-        let opts = std.json.PrettyOptions { indent: 2, max_output: MAX_MSG_BYTES }
-        if (try std.json.format_pretty_into(src, opts, mut out)) is .Ok(_) {
-            out.push_byte('\n')
-            return stdout_bytes(out.view_of())
-        }
+priv fn push_json_u_escape(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0xffff {
+        out.push_str("\\u")
+        out.push_str(std.text.fmt_hex_u64(cp.to_u64(), 4))
+    } else {
+        let v = cp - 0x10000
+        let hi = 0xd800u32 + (v >> 10)
+        let lo = 0xdc00u32 + (v & 0x3ff)
+        out.push_str("\\u")
+        out.push_str(std.text.fmt_hex_u64(hi.to_u64(), 4))
+        out.push_str("\\u")
+        out.push_str(std.text.fmt_hex_u64(lo.to_u64(), 4))
     }
-    let out = std.bytes.Bytes.with_capacity(src.len() + 1)
-    out.push_bytes(src)
+}
+
+/// Losslessly escape DEL, C1, bidi and terminal-hazard scalars inside JSON
+/// strings as `\uXXXX` so JSON stays exact for parsers while never emitting
+/// raw terminal controls to stdout.
+priv fn escape_json_term_hazards(src: [u8], mut out: std.bytes.Bytes) -> bool {
+    let has_hi = for i in 0..src.len() {
+        if src[i] >= 127 { break true }
+    } else { false }
+    if !has_hi { return false }
+    let text = std.bytes.to_str(src) ?? return false
+    let changed = false
+    let in_str = false
+    let esc = false
+    out.clear()
+    out.reserve(src.len() + 16)
+    for ch in text.chars() {
+        if in_str {
+            if esc {
+                let _ = out.push_scalar(ch)
+                esc = false
+                continue
+            }
+            if ch == '\\' {
+                out.push_byte('\\')
+                esc = true
+                continue
+            }
+            if ch == '"' {
+                out.push_byte('"')
+                in_str = false
+                continue
+            }
+            if ch >= 127 && is_terminal_control(ch) {
+                push_json_u_escape(mut out, ch)
+                changed = true
+                continue
+            }
+        } else if ch == '"' {
+            in_str = true
+        }
+        let _ = out.push_scalar(ch)
+    }
+    changed
+}
+
+priv fn write_json_line(src: [u8], pretty: bool) -> Result<bool, str> needs { std.os.Libc } {
+    let formatted = std.bytes.Bytes.new()
+    let body = if pretty {
+        formatted.reserve(src.len() + 64)
+        let opts = std.json.PrettyOptions { indent: 2, max_output: MAX_MSG_BYTES }
+        if (try std.json.format_pretty_into(src, opts, mut formatted)) is .Ok(_) {
+            formatted.view_of()
+        } else { src }
+    } else { src }
+    let escaped = std.bytes.Bytes.new()
+    let safe = if escape_json_term_hazards(body, mut escaped) { escaped.view_of() } else { body }
+    let out = std.bytes.Bytes.with_capacity(safe.len() + 1)
+    out.push_bytes(safe)
     out.push_byte('\n')
     stdout_bytes(out.view_of())
 }
@@ -70,11 +131,37 @@ priv fn emit_json(mut ctx: Ctx, raw: [u8], in_stream: bool) -> u8
     }
 }
 
+priv fn is_terminal_control(c: u32) -> bool {
+    c < 32 || (c >= 127 && c <= 159) || std.text.is_term_hazard(c)
+        || c == 0x061c || (c >= 0x200b && c <= 0x200f)
+        || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2060 && c <= 0x206f)
+        || c == 0xfeff
+}
+
+/// Remove terminal escape, C0/C1 control and bidi formatting characters from
+/// human-readable output. JSON output never calls this function.
+priv fn sanitize_terminal_text(raw: str, allow_newlines: bool) -> str {
+    let out = std.text.with_capacity(raw.len())
+    for ch in raw.chars() {
+        if ch == '\n' {
+            if allow_newlines { out.push("\n") } else { out.push(" ") }
+            continue
+        }
+        if ch == '\t' {
+            out.push(" ")
+            continue
+        }
+        if is_terminal_control(ch) { continue }
+        out.push_char(ch)
+    }
+    out
+}
+
 priv fn emit_text(mut ctx: Ctx, text: str) -> u8
     needs { std.os.Libc, std.sys.Env, std.sys.Random }
 {
     scrubber_seed_env(mut ctx.scrub)
-    let clean = scrub_text(ctx.scrub, text)
+    let clean = sanitize_terminal_text(scrub_text(ctx.scrub, text), true)
     stdout_str(clean)
 }
 
@@ -274,4 +361,23 @@ priv fn call_params(mut ctx: Ctx, method: str, params: [u8], sensitive: bool) ->
 {
     let by = ctx.g.by.clone()
     conn_call(mut ctx.conn, method, params, by, sensitive, "")
+}
+
+test "central human output sanitization removes terminal, C1 and bidi controls" {
+    assert sanitize_terminal_text("safe\x1b]2;title\x07\n", true) == "safe]2;title\n"
+    assert sanitize_terminal_text("a\u{009d}2;x\u{009c}b\u{202e}c\u{202c}", true) == "a2;xbc"
+    assert sanitize_terminal_text("line1\r\nline2\tcol", true) == "line1\nline2 col"
+    assert sanitize_terminal_text("line1\nline2", false) == "line1 line2"
+    assert sanitize_terminal_text("Caf\u{00e9} \u{6771}\u{4eac} 16\u{00d7}16", true) == "Caf\u{00e9} \u{6771}\u{4eac} 16\u{00d7}16"
+}
+
+test "JSON output losslessly escapes C1, bidi and DEL as unicode escapes" {
+    let raw = "{\"name\":\"a\u{009d}2;x\u{009c}b\u{202e}c\u{202c}\u{007f}Caf\u{00e9}\"}"
+    let out = std.bytes.Bytes.new()
+    assert escape_json_term_hazards(std.bytes.of_str(raw).view_of(), mut out)
+    let text = out.to_str()?
+    assert text.contains("\\u009d") && text.contains("\\u009c") && text.contains("\\u202e") && text.contains("\\u007f")
+    assert !text.contains("\u{009d}") && !text.contains("\u{202e}")
+    let parsed = std.json.Doc.parse_bytes(out.view_of())?
+    assert j_str(parsed.root(), "name") == "a\u{009d}2;x\u{009c}b\u{202e}c\u{202c}\u{007f}Caf\u{00e9}"
 }

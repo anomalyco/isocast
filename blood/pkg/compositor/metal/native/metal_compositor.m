@@ -20,10 +20,12 @@ extern CVPixelBufferRef blood_iosurf_copy_pixel_buffer(uint64_t token_bits);
 extern uint64_t blood_iosurf_bank_version(void);
 
 enum {
-    MAX_ENGINES     = 8,
-    MAX_INFLIGHT    = 16,
-    TEX_CACHE_CAP   = 128,
-    SCALE_CACHE_CAP = 4,
+    MAX_ENGINES      = 8,
+    MAX_INFLIGHT     = 16,
+    MAX_LAYERS       = 2048,
+    MAX_OUTPUTS      = 32,
+    TEX_CACHE_CAP    = 128,
+    SCALE_CACHE_CAP  = 4,
     MAX_FRAME_SCALES = 4
 };
 
@@ -830,6 +832,7 @@ int32_t blood_metal_comp_execute(uint32_t slot, uint32_t gen,
                                  uint64_t *out_fence, uint64_t *out_gpu_ns) {
     if (!pool || (stage_count && (!stages || !hdr || hdr->path != 3u))) return BLOOD_METAL_ERR_INVALID;
     if (!hdr || !out_fence || !out_gpu_ns || (layer_count && !layers)) return BLOOD_METAL_ERR_INVALID;
+    if (layer_count > MAX_LAYERS || output_count > MAX_OUTPUTS) return BLOOD_METAL_ERR_INVALID;
     for (size_t i = 0; i < layer_count; ++i) {
         if (layers[i].blend >= 7u) return BLOOD_METAL_ERR_INVALID;
     }
@@ -875,7 +878,16 @@ int32_t blood_metal_comp_execute(uint32_t slot, uint32_t gen,
     }
 
     @autoreleasepool {
-        CVPixelBufferRef retained_pbs[64];
+        CVPixelBufferRef local_pbs[64];
+        size_t retained_cap = layer_count + output_count;
+        if (retained_cap < 64) retained_cap = 64;
+        CVPixelBufferRef *retained_pbs = (retained_cap <= 64)
+            ? local_pbs
+            : (CVPixelBufferRef *)malloc(retained_cap * sizeof(CVPixelBufferRef));
+        if (!retained_pbs) {
+            os_unfair_lock_unlock(&e->lock);
+            return BLOOD_METAL_ERR_GPU;
+        }
         size_t retained_count = 0;
         int32_t rc = BLOOD_METAL_OK;
         id<MTLCommandBuffer> old_cmd = nil;
@@ -885,8 +897,8 @@ int32_t blood_metal_comp_execute(uint32_t slot, uint32_t gen,
 
         id<MTLCommandBuffer> cmd = [e->queue commandBuffer];
         if (!cmd) {
-            os_unfair_lock_unlock(&e->lock);
-            return BLOOD_METAL_ERR_GPU;
+            rc = BLOOD_METAL_ERR_GPU;
+            goto done_unlock;
         }
 
         if (hdr->path == 2u) {
@@ -902,7 +914,13 @@ int32_t blood_metal_comp_execute(uint32_t slot, uint32_t gen,
             }
             CVPixelBufferRef dst_pb = blood_iosurf_copy_pixel_buffer(target->target_token);
             if (!dst_pb) { rc = BLOOD_METAL_ERR_SURFACE; goto done_unlock; }
-            retained_pbs[retained_count++] = dst_pb;
+            if (retained_count < retained_cap) {
+                retained_pbs[retained_count++] = dst_pb;
+            } else {
+                CVPixelBufferRelease(dst_pb);
+                rc = BLOOD_METAL_ERR_SURFACE;
+                goto done_unlock;
+            }
             IOSurfaceRef dst_surf = CVPixelBufferGetIOSurface(dst_pb);
             if (!dst_surf) { rc = BLOOD_METAL_ERR_SURFACE; goto done_unlock; }
 
@@ -925,7 +943,7 @@ int32_t blood_metal_comp_execute(uint32_t slot, uint32_t gen,
             /* Leave imageblockSampleLength = 0 for implicit imageblock layout! */
 
             id<MTLRenderCommandEncoder> enc = encode_layers(cmd, rpd, e, inter_idx, hdr, layers, layer_count,
-                stages, stage_count, retained_pbs, &retained_count, 64);
+                stages, stage_count, retained_pbs, &retained_count, retained_cap);
             if (!enc) { rc = BLOOD_METAL_ERR_GPU; goto done_unlock; }
 
             ShaderPackParams pp = {
@@ -945,7 +963,13 @@ int32_t blood_metal_comp_execute(uint32_t slot, uint32_t gen,
                 const BloodMetalOutput *direct_out = &outputs[hdr->direct_output_idx];
                 CVPixelBufferRef dpb = blood_iosurf_copy_pixel_buffer(direct_out->target_token);
                 if (!dpb) { rc = BLOOD_METAL_ERR_SURFACE; goto done_unlock; }
-                retained_pbs[retained_count++] = dpb;
+                if (retained_count < retained_cap) {
+                    retained_pbs[retained_count++] = dpb;
+                } else {
+                    CVPixelBufferRelease(dpb);
+                    rc = BLOOD_METAL_ERR_SURFACE;
+                    goto done_unlock;
+                }
                 IOSurfaceRef dsurf = CVPixelBufferGetIOSurface(dpb);
                 if (!dsurf) { rc = BLOOD_METAL_ERR_SURFACE; goto done_unlock; }
                 canvas = cached_iosurf_texture(e, direct_out->target_token, dsurf, 0, inter_fmt, 3);
@@ -962,7 +986,7 @@ int32_t blood_metal_comp_execute(uint32_t slot, uint32_t gen,
             rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
 
             id<MTLRenderCommandEncoder> enc = encode_layers(cmd, rpd, e, inter_idx, hdr, layers, layer_count,
-                stages, stage_count, retained_pbs, &retained_count, 64);
+                stages, stage_count, retained_pbs, &retained_count, retained_cap);
             if (!enc) { rc = BLOOD_METAL_ERR_GPU; goto done_unlock; }
             [enc endEncoding];
 
@@ -1016,7 +1040,7 @@ int32_t blood_metal_comp_execute(uint32_t slot, uint32_t gen,
 
                 CVPixelBufferRef dst_pb = blood_iosurf_copy_pixel_buffer(out->target_token);
                 if (!dst_pb) { rc = BLOOD_METAL_ERR_SURFACE; goto done_unlock; }
-                if (retained_count < 64) {
+                if (retained_count < retained_cap) {
                     retained_pbs[retained_count++] = dst_pb;
                 } else {
                     CVPixelBufferRelease(dst_pb);
@@ -1111,10 +1135,16 @@ int32_t blood_metal_comp_execute(uint32_t slot, uint32_t gen,
         size_t cap_n = retained_count;
         CVPixelBufferRef *pb_copy = NULL;
         if (cap_n > 0) {
-            pb_copy = (CVPixelBufferRef *)malloc(cap_n * sizeof(CVPixelBufferRef));
-            if (pb_copy) {
-                memcpy(pb_copy, retained_pbs, cap_n * sizeof(CVPixelBufferRef));
+            if (retained_pbs != local_pbs) {
+                pb_copy = retained_pbs;
+                retained_pbs = local_pbs;
                 retained_count = 0; /* ownership transferred */
+            } else {
+                pb_copy = (CVPixelBufferRef *)malloc(cap_n * sizeof(CVPixelBufferRef));
+                if (pb_copy) {
+                    memcpy(pb_copy, retained_pbs, cap_n * sizeof(CVPixelBufferRef));
+                    retained_count = 0; /* ownership transferred */
+                }
             }
         }
 
@@ -1149,6 +1179,7 @@ int32_t blood_metal_comp_execute(uint32_t slot, uint32_t gen,
         for (size_t k = 0; k < retained_count; k++) {
             if (retained_pbs[k]) CVPixelBufferRelease(retained_pbs[k]);
         }
+        if (retained_pbs != local_pbs) free(retained_pbs);
         os_unfair_lock_unlock(&e->lock);
         return rc;
     }

@@ -79,6 +79,7 @@ pub struct FramePlan {
     pub direct_output_id: Option<u32>,
     pub dropped_stale_layers: u32,
     pub culled_layers: u32,
+    pub truncated_layers: u32 = 0,
     pub digest: u64,
     pub estimated_dram_bytes: u64,
 }
@@ -386,7 +387,7 @@ pub fn plan(
     if scene.logical_width == 0 || scene.logical_height == 0 || !scene.background.is_finite() {
         fail .InvalidScene
     }
-    if caps.max_width == 0 || caps.max_height == 0 {
+    if caps.max_width == 0 || caps.max_height == 0 || caps.max_layers == 0 {
         fail .InvalidConfig
     }
     for i in 0..outputs.len() {
@@ -410,8 +411,10 @@ pub fn plan(
 
     // 1. Validate, filter invisible / stale-epoch layers, and resolve fit geometry.
     let dropped_stale = 0u32
-    let shadow_room = 240u64.saturating_sub(scene.layers.len())
-    let excess = scene.layers.len().saturating_sub(240)
+    let max_layers = caps.max_layers.to_u64()
+    let decor_cap = if max_layers > 16 { max_layers - 16 } else { max_layers }
+    let shadow_room = decor_cap.saturating_sub(scene.layers.len())
+    let excess = scene.layers.len().saturating_sub(decor_cap)
     let indexed: Vec<(i32, u64, PlannedLayer)> = []
     for i in 0..scene.layers.len() {
         let l = scene.layers[i]
@@ -480,35 +483,71 @@ pub fn plan(
         indexed.push((l.z, i, move pl))
     }
 
-    // Stable ascending sort by (z, insertion_index) via insertion sort (layer counts are small).
-    for i in 1..indexed.len() {
-        let j = i
-        while j > 0 {
-            let prev = indexed[j - 1]
-            let cur = indexed[j]
-            if prev.0 > cur.0 || (prev.0 == cur.0 && prev.1 > cur.1) {
-                indexed.swap(j - 1, j)
-                j -= 1
-            } else {
-                break
+    // Stable ascending sort by (z, insertion_index) on indices: O(n) fast-path, O(n log n) merge sort.
+    let n = indexed.len()
+    let order: Vec<u64> = []
+    let sorted = true
+    for i in 0..n {
+        order.push(i)
+        if i > 0 {
+            let prev = indexed[i - 1]
+            let cur = indexed[i]
+            if prev.0 > cur.0 || (prev.0 == cur.0 && prev.1 > cur.1) { sorted = false }
+        }
+    }
+    if !sorted && n > 1 {
+        let scratch = Vec.filled(n, 0u64)
+        let width = 1u64
+        while width < n {
+            let lo = 0u64
+            while lo < n {
+                let mid = std.num.min(lo + width, n)
+                let hi = std.num.min(lo + width * 2, n)
+                let a = lo
+                let b = mid
+                let k = lo
+                while a < mid && b < hi {
+                    let la = indexed[order[a]]
+                    let lb = indexed[order[b]]
+                    if la.0 < lb.0 || (la.0 == lb.0 && la.1 <= lb.1) {
+                        scratch[k] = order[a]
+                        a += 1
+                    } else {
+                        scratch[k] = order[b]
+                        b += 1
+                    }
+                    k += 1
+                }
+                while a < mid { scratch[k] = order[a]; a += 1; k += 1 }
+                while b < hi { scratch[k] = order[b]; b += 1; k += 1 }
+                for t in lo..hi { order[t] = scratch[t] }
+                lo += width * 2
             }
+            width *= 2
         }
     }
 
     // 2. Occlusion culling: drop layers strictly behind the highest fullscreen opaque occluder.
     let start_idx = 0u64
-    let idx = indexed.len()
+    let idx = n
     while idx > 0 {
         idx -= 1
-        if is_fullscreen_occluder(indexed[idx].2, scene.logical_width, scene.logical_height) {
+        if is_fullscreen_occluder(indexed[order[idx]].2, scene.logical_width, scene.logical_height) {
             start_idx = idx
             break
         }
     }
     let culled = start_idx.to_u32()
+    let avail = n - start_idx
+    let truncated = 0u32
     let layers: Vec<PlannedLayer> = []
-    for i in start_idx..indexed.len() {
-        layers.push(indexed[i].2.clone())
+    if avail > max_layers {
+        // Fail closed: never draw a partial layer stack that omits top overlays.
+        truncated = (avail - max_layers).to_u32()
+    } else {
+        for i in start_idx..n {
+            layers.push(indexed[order[i]].2.clone())
+        }
     }
 
     // 3. Deterministic content digest & optional static skip.
@@ -532,6 +571,7 @@ pub fn plan(
             direct_output_id: .None,
             dropped_stale_layers: dropped_stale,
             culled_layers: culled,
+            truncated_layers: truncated,
             digest,
             estimated_dram_bytes: 0,
         }
@@ -607,6 +647,7 @@ pub fn plan(
             direct_output_id: .None,
             dropped_stale_layers: dropped_stale,
             culled_layers: culled,
+            truncated_layers: truncated,
             digest,
             estimated_dram_bytes: 0,
         }
@@ -726,6 +767,7 @@ pub fn plan(
         direct_output_id,
         dropped_stale_layers: dropped_stale,
         culled_layers: culled,
+        truncated_layers: truncated,
         digest,
         estimated_dram_bytes: dram,
     }
@@ -756,4 +798,33 @@ test "all stages use their own resolution, keep a mask base and reject broken de
     scene.layers[0].passes[1].head[1] = 48.0
     scene.layers[0].passes[0].a[2] = std.f32.NAN
     assert plan(scene, [], 1, .None, caps)?.layers.is_empty()
+}
+
+test "planner fails closed over max_layers after occlusion culling and stably sorts large scenes" {
+    let scene = Scene.new(64, 64, 1)
+    for i in 0..300u64 {
+        scene.layers.push(Layer.solid(i + 1, Rgba.new(1.0, 0.0, 0.0, 0.5), Rect.new(0.0, 0.0, 8.0, 8.0), i.to_i32()))
+    }
+    let default_plan = plan(scene, [], 1, .None, BackendCaps.apple_metal())?
+    assert default_plan.layers.len() == 300 && default_plan.truncated_layers == 0
+    let tight = BackendCaps { max_layers: 128, ..BackendCaps.apple_metal() }
+    let capped = plan(scene, [], 1, .None, tight)?
+    assert capped.layers.is_empty() && capped.truncated_layers == 172
+    // A top opaque fullscreen layer culls earlier layers before the cap applies.
+    scene.layers.push(Layer.solid(301, Rgba.black(), Rect.full(64, 64), 301))
+    let occluded = plan(scene, [], 1, .None, tight)?
+    assert occluded.layers.len() == 1 && occluded.truncated_layers == 0 && occluded.culled_layers == 300
+
+    // Reverse-z and equal-z layers sort stably in O(n log n).
+    let rev = Scene.new(64, 64, 1)
+    for i in 0..1000u64 {
+        let z = (500i32 - (i / 2).to_i32())
+        rev.layers.push(Layer.solid(i + 1, Rgba.new(0.0, 0.0, 1.0, 0.5), Rect.new(0.0, 0.0, 4.0, 4.0), z))
+    }
+    let sorted_plan = plan(rev, [], 1, .None, BackendCaps.apple_metal())?
+    assert sorted_plan.layers.len() == 1000
+    assert sorted_plan.layers[0].z == 1 && sorted_plan.layers[0].id == 999
+    assert sorted_plan.layers[1].z == 1 && sorted_plan.layers[1].id == 1000
+    assert sorted_plan.layers[998].z == 500 && sorted_plan.layers[998].id == 1
+    assert sorted_plan.layers[999].z == 500 && sorted_plan.layers[999].id == 2
 }

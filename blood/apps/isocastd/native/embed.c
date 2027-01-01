@@ -13,6 +13,20 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include <sys/file.h>
+#include <sys/resource.h>
+
+// Raise the process soft descriptor limit toward the hard limit (capped at
+// macOS OPEN_MAX = 10240) before opening sockets or child helpers.
+void iso_raise_nofile(void) {
+    const rlim_t target = 10240;
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_NOFILE, &limit) != 0) return;
+    rlim_t next = limit.rlim_max == RLIM_INFINITY || limit.rlim_max > target ? target : limit.rlim_max;
+    if (limit.rlim_cur != RLIM_INFINITY && limit.rlim_cur < next) {
+        limit.rlim_cur = next;
+        (void)setrlimit(RLIMIT_NOFILE, &limit);
+    }
+}
 #include <stdio.h>
 #include <limits.h>
 

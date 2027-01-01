@@ -31,6 +31,7 @@ priv fn data_rpc(mut s: Server, caller: isocast.proto.Caller, method: str, p: st
             if store.get(key) != .Some(encoded.clone()) { changed.push(key.clone()) }
             store.set(key, encoded) ?? fail isocast.proto.invalid("values: invalid key, value or capacity")
         }
+        isocast.proto.authorize_cover_data(caller, s.ctl.cover.on, s.ctl.setup, changed)?
         let encoded_store = store.to_json()
         if encoded_store.len() > 245760 { fail isocast.proto.invalid("values: exceeds store limit") }
         s.data = store
@@ -60,6 +61,7 @@ priv fn data_rpc(mut s: Server, caller: isocast.proto.Caller, method: str, p: st
             }
         }
         for key in keys { if store.delete(key) { changed.push(key.clone()) } }
+        isocast.proto.authorize_cover_data(caller, s.ctl.cover.on, s.ctl.setup, changed)?
         let encoded_store = store.to_json()
         s.data = store
         if !changed.is_empty() {
@@ -138,11 +140,13 @@ priv fn add_text(mut doc: typeset.Document, content: std.json.Value, rect: std.j
 priv struct SnapRequest {
     key: u64, epoch: u64, version: u64, covered: bool, cover_sig: str,
     scene: str, source: str, canvas: str, program: bool, jpeg: bool,
-    width: u32, after: u64, until: u64, settle: u64,
+    width: u32, after: u64, until: u64, settle: u64, filter_text: bool = false,
 }
 
 priv struct SnapJob {
-    client: u64, peer: u64, req_id_json: str, cover_epoch: u64, target: str, request: SnapRequest,
+    client: u64, peer: u64, req_id_json: str, remote: bool = false, peer_key: str = "",
+    caller: isocast.proto.Caller = .LocalPerson { by: "local" },
+    cover_epoch: u64, target: str, request: SnapRequest,
 }
 
 priv struct SnapFrame {
@@ -168,6 +172,7 @@ priv struct SnapBus {
     cover_frames: std.sync.Shared<std.sync.Mutex<CoverFrames>> = std.sync.Shared.new_mutex(CoverFrames {}),
     lookups: std.sync.Channel<Lookup> = std.sync.Channel.new<Lookup>(1),
     resolved: std.sync.Channel<(u64, bool)> = std.sync.Channel.new<(u64, bool)>(2),
+    inventory: InventoryBus = InventoryBus {},
     accounts: AccountBus = account_bus(), outbound: Outbound = outbound(),
     upload: UploadBus,
     jobs: std.sync.Channel<SnapWork>,
@@ -179,9 +184,10 @@ priv fn snap_bus(wake: reactor.Waker) -> SnapBus fails { Fault } {
 }
 
 priv fn release_snaps(move bus: SnapBus) needs { Surfaces } {
-    let SnapBus { jobs, done, accounts, outbound, upload, lookups, resolved, cover_frames } = move bus
+    let SnapBus { jobs, done, accounts, outbound, upload, inventory, lookups, resolved, cover_frames } = move bus
     free_outbound(move outbound)
     release_uploads(move upload)
+    release_inventory(move inventory)
     let left = cover_frames.with_mutex { mut slot => slot.ready.take() }
     if left is .Some(image) { release_snapshot(image) }
     std.sync.Shared.release_mutex(move cover_frames)
@@ -192,11 +198,12 @@ priv fn release_snaps(move bus: SnapBus) needs { Surfaces } {
     std.sync.Channel.release(move done)
 }
 
-priv fn build_text_doc(s: Server, scene: str, canvas: str) -> typeset.Document {
+priv fn build_text_doc(s: Server, caller: isocast.proto.Caller, scene: str, canvas: str) -> typeset.Document {
     let setup = s.ctl.setup
+    let raw = render_setup_raw(s, caller)
     let doc = typeset.Document { width: setup.canvas.width, height: setup.canvas.height, boxes: [] }
-    let sources = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
-    for row in isocast.proto.items(isocast.proto.get(setup.raw, "scenes")) {
+    let sources = isocast.proto.items(isocast.proto.get(raw, "sources"))
+    for row in isocast.proto.items(isocast.proto.get(raw, "scenes")) {
         if isocast.proto.text(row, "id", "") != scene { continue }
         let layout = snapshot_layout(row, canvas)
         if isocast.proto.get(layout, "items").is_array() {
@@ -333,9 +340,9 @@ priv fn snapshot_pixels(target: frame.Token, width: u32, height: u32)
     compact
 }
 
-priv fn scene_pixels(s: Server, scene: str, source: str, width: u32, height: u32, vertical: bool)
+priv fn scene_pixels(s: Server, caller: isocast.proto.Caller, scene: str, source: str, width: u32, height: u32, vertical: bool)
     -> Vec<u8> needs { Host, compositor.Compositor, Surfaces, typeset.Typeset } fails { Fault } {
-    let doc = build_text_doc(s, scene, "")
+    let doc = build_text_doc(s, caller, scene, "")
     let ready_browsers = [r.0.clone() for r in s.inputs if r.1 == 1]
     render_scene_pixels(s.ctl.setup, doc, s.cfg.cache, s.cfg.shader, SnapTarget { scene: scene.clone(), source: source.clone(), ready_browsers }, width, height, vertical,
         s.ctl.cover.on, s.demand.epoch, 19600, 19601)?
@@ -356,7 +363,7 @@ priv fn encode_picture(pixels: [u8], scene: str, source: str, width: u32, height
         (label_key, isocast.proto.string(label_val)), ("width", isocast.proto.value(width)), ("height", isocast.proto.value(height))])
 }
 
-priv fn picture(s: Server, p: std.json.Value, jpeg: bool, file: bool) -> std.json.Value
+priv fn picture(s: Server, caller: isocast.proto.Caller, p: std.json.Value, jpeg: bool, file: bool) -> std.json.Value
     needs { typeset.Typeset, Host, compositor.Compositor, Surfaces } fails { isocast.proto.RpcError } {
     let vertical = isocast.proto.text(p, "canvas", "") == "vertical"
     let source = isocast.proto.text(p, "source", "")
@@ -377,7 +384,7 @@ priv fn picture(s: Server, p: std.json.Value, jpeg: bool, file: bool) -> std.jso
     let selected = if isocast.proto.flag(p, "preview", false) && !s.ctl.preview.is_empty() { s.ctl.preview.clone() }
         else if vertical && !s.ctl.vertical.is_empty() { s.ctl.vertical.clone() } else { s.ctl.scene.clone() }
     let scene = if s.ctl.cover.on { on_air(s.ctl) } else { isocast.proto.text(p, "scene", selected) }
-    let pixels = scene_pixels(s, scene, source, width, height.to_u32(), vertical) catch { e => fail isocast.proto.invalid(e.message) }
+    let pixels = scene_pixels(s, caller, scene, source, width, height.to_u32(), vertical) catch { e => fail isocast.proto.invalid(e.message) }
     encode_picture(pixels, scene, source, width, height.to_u32(), jpeg, file)?
 }
 
@@ -396,4 +403,39 @@ test "cover_frames_match preserves identical cover media across collection switc
     assert !cover_frames_match(2, 5, sig_base, 3, 6, sig_renamed)
     assert !cover_frames_match(2, 5, sig_base, 3, 5, sig_changed)
     assert !cover_frames_match(2, 5, sig_base, 3, 5, "")
+}
+
+test "frame notifications skip snapshot work and remote callers cannot fill the full snapshot queue" {
+    provide { Host.Disabled, std.sys.MemFs, mediaio.Sim } {
+        let s = hotkeys_test_server(r##"{"version":1,"name":"Snap","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"bg","kind":"color","color":"#000000"}],"scenes":[{"id":"main","items":[{"source":"bg"}]}],"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}}}"##)?
+        for fd in [10u64, 11u64, 12u64, 13u64, 14u64] {
+            let c = Client { fd, line: ipc.LineCodec.new(1024)?, out: ipc.Outbox.new(4096)? }
+            s.clients.push(move c)
+        }
+        let remote = isocast.proto.Caller.RemotePeer { id: "peer", name: "viewer" }
+        let local = isocast.proto.Caller.LocalPerson { by: "local" }
+        let note = isocast.proto.Request { method: "frame", params: .Null, notification: true, client_id: 10 }
+        assert queue_picture(mut s, remote, note, true)?.is_null()
+        assert s.snap_queue.is_empty()
+        let remote2 = isocast.proto.Caller.RemotePeer { id: "peer2", name: "viewer2" }
+        let remote3 = isocast.proto.Caller.RemotePeer { id: "peer3", name: "viewer3" }
+        let req1 = isocast.proto.Request { id: isocast.proto.value(1u64), method: "frame", params: .Null, client_id: 10 }
+        let req2 = isocast.proto.Request { id: isocast.proto.value(1u64), method: "frame", params: .Null, client_id: 11 }
+        let req3 = isocast.proto.Request { id: isocast.proto.value(1u64), method: "frame", params: .Null, client_id: 12 }
+        let req_mcp = isocast.proto.Request { id: isocast.proto.value(1u64), method: "frame", params: .Null, client_id: 13 }
+        let req_loc = isocast.proto.Request { id: isocast.proto.value(1u64), method: "frame", params: .Null, client_id: 14 }
+        assert queue_picture(mut s, remote, req1, true)?.is_null()
+        // Same remote peer is capped at 1 pending job so another remote peer keeps the second slot.
+        assert (try queue_picture(mut s, remote, req1, true)).is_err()
+        assert queue_picture(mut s, remote2, req2, true)?.is_null()
+        assert s.snap_queue.len() == 2
+        // Total remote pending jobs cap at 2; local callers and local MCP agents queue together.
+        assert (try queue_picture(mut s, remote3, req3, true)).is_err()
+        let mcp = isocast.proto.Caller.LocalMcp { client: "agent" }
+        assert queue_picture(mut s, mcp, req_mcp, true)?.is_null()
+        assert queue_picture(mut s, mcp, req_mcp, true)?.is_null()
+        assert queue_picture(mut s, mcp, req_mcp, true)?.is_null()
+        assert queue_picture(mut s, local, req_loc, true)?.is_null()
+        assert s.snap_queue.len() == 6
+    }
 }

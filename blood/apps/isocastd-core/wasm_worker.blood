@@ -1,0 +1,158 @@
+namespace isocastd_core
+
+// Wall-clock backstop per guest operation (50 ms). Fuel (5,000,000) stays the
+// primary limit for ordinary loops (~12-25 ms); this caps worst-case SIMD
+// loops (~116-250 ms without a limit) while giving >200x margin over healthy
+// blocks (~0.2 ms) so host scheduling jitter does not drop healthy plugins.
+priv const WASM_TIME_LIMIT_NS: u64 = 50_000_000
+
+// Owned by at most one worker at a time. Public outputs share one "mix"
+// instance per filter; filtered ISOs always own an independent "iso" instance.
+priv struct WasmInstance {
+    id: u64,
+    runs_in: str,
+    spec: WasmSpec,
+    loaded: bool = false,
+    bytes: Vec<u8> = [],
+    params: Vec<isocast.wasmfilter.Param> = [],
+    vm: Vec<isocast.wasmfilter.Filter> = [],
+    epoch: u64 = 0,
+    next_abs: Option<i64> = .None,
+    delay: u64 = 0,
+    prime: u64 = 0,
+    off: bool = false,
+    reason: str = "",
+    time_limit_ns: u64 = WASM_TIME_LIMIT_NS,
+    cost: WasmCost = WasmCost {},
+}
+
+priv enum GuestError { Off(str), Failed(str) }
+
+priv fn discard_guest(mut inst: WasmInstance) {
+    inst.vm.clear()
+    inst.cost.read = 0
+    inst.next_abs = .None
+}
+
+priv fn wasm_fault(bus: WasmBus, mut inst: WasmInstance, reason: str, stop: bool, now: u64) {
+    wasm_logs(bus, mut inst, now)
+    discard_guest(mut inst)
+    let failed = !stop && wasm_failed(mut inst.cost, now, reason)
+    inst.off = stop || failed
+    if inst.off { inst.delay = 0 }
+    inst.reason = if failed { "3 failures in 60 s: $reason" } else { reason.clone() }
+    let which = if inst.runs_in == "iso" { "filtered ISO" } else { "mix" }
+    let action = if inst.off { "turned off" } else { "restarting" }
+    let _ = bus.events.try_send(.Warning("${inst.spec.path} (${inst.spec.kind}, $which) $action: ${inst.reason}"))
+}
+
+priv fn open_wasm(bytes: [u8], time_limit_ns: u64) -> isocast.wasmfilter.Filter fails { GuestError } {
+    isocast.wasmfilter.open_with_limit(bytes, time_limit_ns) catch {
+        wasm.Error.OutOfFuel => fail .Failed("out of fuel during startup"),
+        wasm.Error.Deadline => fail .Failed("time limit exceeded during startup"),
+        wasm.Error.MemoryLimit => fail .Off("memory exceeds 64 MiB or multiple memories"),
+        wasm.Error.TableLimit => fail .Off("table exceeds 4096 entries or multiple tables"),
+        wasm.Error.ImportDenied | isocast.wasmfilter.Error.ForbiddenImport => fail .Off("forbidden import"),
+        wasm.Error.MissingExport => fail .Off("missing required audio-filter export"),
+        wasm.Error.Unsupported(_) | wasm.Error.BadType | isocast.wasmfilter.Error.UnsupportedProfile =>
+            fail .Off("unsupported WebAssembly profile"),
+        wasm.Error.Unreachable | wasm.Error.MemoryBounds | wasm.Error.StackLimit | wasm.Error.TableBounds |
+        wasm.Error.IndirectCall | wasm.Error.DivideByZero | wasm.Error.IntegerOverflow |
+        wasm.Error.InvalidConversion | wasm.Error.HostTrap => fail .Failed("trap during startup"),
+        _ => fail .Off("invalid WebAssembly component or ABI"),
+    }
+}
+
+priv fn configure_guest(bus: WasmBus, mut inst: WasmInstance) needs { Host } fails { GuestError } {
+    if inst.bytes.is_empty() { fail .Off("installed component or grant is invalid") }
+    if inst.vm.is_empty() {
+        let vm = open_wasm(inst.bytes, inst.time_limit_ns)?
+        inst.vm.push(move vm)
+        wasm_logs(bus, mut inst, Host.now_ticks())
+    } else {
+        inst.vm[0].set_time_limit_ns(inst.time_limit_ns)
+    }
+    inst.vm[0].configure(2, inst.params) catch {
+        isocast.wasmfilter.Error.Refused(why) => fail .Off("settings refused: ${redact.scrub(why)}"),
+        isocast.wasmfilter.Error.BadParams => fail .Off("invalid settings"),
+        wasm.Error.OutOfFuel => fail .Failed("out of fuel in configure"),
+        wasm.Error.Deadline => fail .Failed("time limit exceeded in configure"),
+        _ => fail .Failed("trap in configure"),
+    }
+    inst.delay = inst.vm[0].latency() catch {
+        wasm.Error.OutOfFuel => fail .Failed("out of fuel in latency"),
+        wasm.Error.Deadline => fail .Failed("time limit exceeded in latency"),
+        _ => fail .Failed("trap in latency"),
+    }
+    inst.reason = ""
+    wasm_logs(bus, mut inst, Host.now_ticks())
+}
+
+priv fn prepare_guest(bus: WasmBus, mut inst: WasmInstance) needs { Host } {
+    configure_guest(bus, mut inst) catch {
+        GuestError.Failed(why) => wasm_fault(bus, mut inst, why, false, Host.now_ticks()),
+        GuestError.Off(why) => wasm_fault(bus, mut inst, why, true, Host.now_ticks()),
+    }
+}
+
+priv fn run_guest_block(bus: WasmBus, mut inst: WasmInstance, blk: WasmInBlock, mut pcm: [f32])
+    needs { Host } fails { GuestError } {
+    if inst.off || inst.vm.is_empty() { return }
+    if inst.next_abs.is_some() && (blk.reset || !continuous(inst.next_abs, blk.at)) {
+        inst.vm[0].reset() catch {
+            wasm.Error.OutOfFuel => fail .Failed("out of fuel in reset"),
+            wasm.Error.Deadline => fail .Failed("time limit exceeded in reset"),
+            _ => fail .Failed("trap in reset"),
+        }
+    }
+    let before = Host.now_ticks()
+    let n = if blk.has_key && inst.runs_in != "iso" && !inst.spec.key.is_empty() { 256u64 } else { 0u64 }
+    inst.vm[0].process(mut pcm, blk.key[0..n]) catch {
+        wasm.Error.OutOfFuel => fail .Failed("out of fuel"),
+        wasm.Error.Deadline => fail .Failed("time limit exceeded"),
+        wasm.Error.MemoryLimit | wasm.Error.MemoryBounds => fail .Failed("memory limit or bounds"),
+        isocast.wasmfilter.Error.NonFinite => fail .Failed("non-finite output"),
+        _ => fail .Failed("WebAssembly trap or invalid output"),
+    }
+    let fuel = inst.vm[0].fuel_used()
+    let now = Host.now_ticks()
+    wasm_charge(mut inst.cost, now.saturating_sub(before), fuel)
+    wasm_logs(bus, mut inst, now)
+    inst.next_abs = .Some(blk.at + 128)
+}
+
+priv fn run_batch(bus: WasmBus, mut inst: WasmInstance, batch: WasmBatch) -> WasmBatchResult needs { Host } {
+    let out_blocks: Vec<WasmOutBlock> = []
+    for blk in batch.blocks {
+        let out = WasmOutBlock { at: blk.at, wet: false, dry_prefix: 0, samples: blk.samples }
+        if !inst.off {
+            // A hostile reset export can keep pre-Cover audio. Destroy all VM
+            // state on a public generation change, including linear memory.
+            let epoch_changed = inst.next_abs.is_some() && inst.epoch != blk.epoch
+            if epoch_changed { discard_guest(mut inst) }
+            inst.epoch = blk.epoch
+            if inst.vm.is_empty() {
+                prepare_guest(bus, mut inst)
+            }
+            if !inst.off && !inst.vm.is_empty() {
+                if blk.reset || !continuous(inst.next_abs, blk.at) {
+                    inst.prime = inst.delay
+                }
+                let ok = try { run_guest_block(bus, mut inst, blk, mut out.samples)?; true } catch {
+                    GuestError.Failed(why) => {
+                        wasm_fault(bus, mut inst, why, false, Host.now_ticks())
+                        false
+                    },
+                    GuestError.Off(_) => false,
+                }
+                if ok {
+                    out.dry_prefix = std.num.min(inst.prime, 128u64)
+                    inst.prime -= out.dry_prefix
+                    out.wet = true
+                }
+            }
+        }
+        out_blocks.push(move out)
+    }
+    WasmBatchResult { id: inst.id, epoch: batch.epoch, delay: inst.delay, blocks: move out_blocks }
+}

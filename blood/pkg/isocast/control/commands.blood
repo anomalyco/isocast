@@ -43,7 +43,8 @@ priv fn fixed_sources(raw: std.json.Value) -> Vec<std.json.Value> {
     rows
 }
 
-priv fn install(mut c: Controller, mut out: Outcome, setup: isocast.proto.Setup) fails { isocast.proto.RpcError } {
+priv fn install(mut c: Controller, mut out: Outcome, caller: isocast.proto.Caller, setup: isocast.proto.Setup) fails { isocast.proto.RpcError } {
+    isocast.proto.authorize_cover_commit(caller, c.cover.on, c.setup, setup)?
     let live = c.session.is_some() || is_streaming(c) || c.engine_state is .Running | .Starting
     let old = c.scene.clone()
     if live {
@@ -101,6 +102,23 @@ priv fn install(mut c: Controller, mut out: Outcome, setup: isocast.proto.Setup)
     emit(c, mut out, "setup_changed", isocast.proto.object([("revision", isocast.proto.value(c.revision))]))
 }
 
+priv fn with_field(obj: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if obj is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) != key { out.push(keys.get(i), values.get(i).clone()) }
+        }
+    }
+    if !value.is_null() { out.push(key, value) }
+    out.finish()
+}
+
+priv fn add_hotkeys_note(reply: std.json.Value) -> std.json.Value {
+    let notes = isocast.proto.items(isocast.proto.get(reply, "notes"))
+    notes.push(isocast.proto.string("hotkeys omitted: kept the current profile's bindings; use hotkeys_set to change or clear them"))
+    with_field(reply, "notes", isocast.proto.array(notes))
+}
+
 priv fn configure(mut c: Controller, mut out: Outcome, caller: isocast.proto.Caller, params: std.json.Value, apply: bool, saved: bool) -> std.json.Value fails { isocast.proto.RpcError } {
     if apply { revision(c, params, true)? }
     let full = isocast.proto.get(params, "setup")
@@ -108,7 +126,19 @@ priv fn configure(mut c: Controller, mut out: Outcome, caller: isocast.proto.Cal
     if full.is_null() == patch.is_null() { fail isocast.proto.invalid("params: supply exactly one of setup or patch") }
     if isocast.proto.text(params, "by", "").len() > 80 { fail isocast.proto.invalid("by: maximum 80 characters") }
     if isocast.proto.text(params, "message", "").len() > 500 { fail isocast.proto.invalid("message: maximum 500 characters") }
-    let doc = if full.is_null() { isocast.proto.setup_patch(c.setup.raw, patch) } else { full.clone() }
+    let kept_hk = false
+    let doc = if full.is_null() {
+        let patched = isocast.proto.setup_patch(c.setup.raw, patch)
+        if patch.get_view("hotkeys") is .Some(v) && v.is_null() {
+            with_field(patched, "hotkeys", isocast.proto.object([]))
+        } else { patched }
+    } else if !saved && full.is_object() && isocast.proto.get(full, "hotkeys").is_null() {
+        let cur_hk = isocast.proto.get(c.setup.raw, "hotkeys")
+        if !cur_hk.is_null() {
+            if cur_hk is .Object { keys, .. } && keys.len() > 0 { kept_hk = true }
+            with_field(full, "hotkeys", cur_hk)
+        } else { full.clone() }
+    } else { full.clone() }
     let edit = if full.is_null() { patch } else { full }
     let select = edit.get_view("active_scene").is_some()
     let channels = isocast.proto.get(isocast.proto.get(doc, "chat"), "channels")
@@ -131,17 +161,21 @@ priv fn configure(mut c: Controller, mut out: Outcome, caller: isocast.proto.Cal
         }
     }
     let changes = isocast.proto.diff(c.setup, next)
-    if !apply { return isocast.proto.plan_result(next, c.revision, changes, problems) }
+    if !apply {
+        let plan = isocast.proto.plan_result(next, c.revision, changes, problems)
+        return if kept_hk { add_hotkeys_note(plan) } else { plan }
+    }
     isocast.proto.authorize_change(caller, c.setup, next)?
     let scene = c.scene.clone()
     let preview = c.preview.clone()
-    install(mut c, mut out, next)?
+    install(mut c, mut out, caller, next)?
     // Preserve runtime choices independently of the saved setup defaults.
     if c.engine_state is .Idle && c.session.is_none() && !is_streaming(c) {
         if !select && (next.scenes.any { row => row.id == scene }) { c.scene = scene }
         if edit.get_view("preview_scene").is_none() && (next.scenes.any { row => row.id == preview }) { c.preview = preview }
     }
-    isocast.proto.applied(c.revision, changes)
+    let done = isocast.proto.applied(c.revision, changes)
+    if kept_hk { add_hotkeys_note(done) } else { done }
 }
 
 priv fn switch_scene(mut c: Controller, mut out: Outcome, method: isocast.proto.Method, params: std.json.Value, tick: i64) -> std.json.Value fails { isocast.proto.RpcError } {
@@ -149,6 +183,7 @@ priv fn switch_scene(mut c: Controller, mut out: Outcome, method: isocast.proto.
     let id = if method is .Take { c.preview.clone() } else { isocast.proto.text(params, "scene", "") }
     if (c.setup.scenes.find_index { scene => scene.id == id }) is .None { fail isocast.proto.invalid("scene: expected a scene id from get") }
     let canvas = isocast.proto.text(params, "canvas", "main")
+    isocast.proto.check_scene_complexity(c.setup, id, canvas, isocast.proto.MAX_SCENE_LAYERS)?
     if canvas == "vertical" {
         if !(c.setup.canvases.any { row => row.id == canvas }) { fail isocast.proto.invalid("canvas: missing vertical output") }
         c.vertical = id.clone()
@@ -202,8 +237,11 @@ priv fn cover(mut c: Controller, mut out: Outcome, params: std.json.Value, tick:
     // The command serial fences concurrent clients. A repeated request
     // must not replace the visible reason or create a second media edge.
     c.cover.epoch += 1
-    if !changed { return isocast.proto.object([("changed", isocast.proto.value(false)), ("cover", cover_status(c))]) }
-    c.cover = CoverState { on, epoch: c.cover.epoch, revision: c.cover.revision+1, since: ms, reason: isocast.proto.text(params, "reason", "") }
+    if !changed {
+        out.effects.push(.PersistCover(c.cover.clone()))
+        return isocast.proto.object([("changed", isocast.proto.value(false)), ("cover", cover_status(c))])
+    }
+    c.cover = CoverState { on, epoch: c.cover.epoch, revision: c.cover.revision+1, since: if on { ms } else { 0 }, reason: if on { isocast.proto.text(params, "reason", "") } else { "" } }
     let updated: Option<isocast.proto.Manifest> = .None
     if c.session.take() is .Some(s) {
         let at = seconds(media_tick(s, tick))
@@ -379,4 +417,83 @@ test "install refuses setups that fail strict read-back or exceed 4 MiB" {
     let ok_max = isocast.proto.parse_json("{\"sources\":[{\"id\":\"x-ok\",\"kind\":\"text\",\"data\":{\"n\":9223372036854775807}}]}")?
     let _ = apply_document(mut c, mut out, local, isocast.proto.setup_patch(c.setup.raw, ok_max), false)?
     assert c.revision == 1
+}
+
+test "switch_scene rejects an over-complex scene already loaded in setup and keeps the active scene" {
+    let child_items: Vec<std.json.Value> = []
+    let parent_items: Vec<std.json.Value> = []
+    for i in 0..40u64 {
+        child_items.push(isocast.proto.object([("id", isocast.proto.string("c-$i")), ("source", isocast.proto.string("bars"))]))
+        parent_items.push(isocast.proto.object([("id", isocast.proto.string("p-$i")), ("scene", isocast.proto.string("child"))]))
+    }
+    let doc = isocast.proto.object([
+        ("version", isocast.proto.value(1u64)), ("name", isocast.proto.string("loaded")),
+        ("canvas", isocast.proto.object([("width", isocast.proto.value(320u64)), ("height", isocast.proto.value(180u64)), ("fps", isocast.proto.value(30u64))])),
+        ("recording", isocast.proto.object([("folder", isocast.proto.string("out")), ("program", isocast.proto.object([("encoder", isocast.proto.object([("codec", isocast.proto.string("h264"))]))]))])),
+        ("sources", isocast.proto.array([isocast.proto.object([("id", isocast.proto.string("bars")), ("kind", isocast.proto.string("test_pattern"))])])),
+        ("scenes", isocast.proto.array([
+            isocast.proto.object([("id", isocast.proto.string("main")), ("items", isocast.proto.array([isocast.proto.object([("source", isocast.proto.string("bars"))])]))]),
+            isocast.proto.object([("id", isocast.proto.string("child")), ("items", isocast.proto.array(child_items))]),
+            isocast.proto.object([("id", isocast.proto.string("expanded")), ("items", isocast.proto.array(parent_items))]),
+        ])),
+    ])
+    let c = Controller.new(isocast.proto.from_setup(doc)?)
+    assert c.scene == "main"
+    // Unrelated edits and starting on the valid active scene still succeed with an inactive legacy scene.
+    let _ = result(call(mut c, "apply", isocast.proto.parse_json(r#"{"revision":0,"patch":{"name":"renamed"}}"#)?, 0))?
+    assert c.setup.name == "renamed"
+    let out = call(mut c, "switch_scene", isocast.proto.parse_json(r#"{"scene":"expanded"}"#)?, 0)
+    assert c.scene == "main" && out.effects.is_empty()
+    assert (try result(out)).is_err()
+    // Starting on a valid active scene succeeds while starting with the over-complex scene active fails.
+    let ok_start = call(mut c, "start", .Null, 0)
+    assert (try result(ok_start)).is_ok()
+    let c2 = Controller.new(isocast.proto.from_setup(isocast.proto.merge_patch(doc, isocast.proto.parse_json(r#"{"active_scene":"expanded"}"#)?))?)
+    assert (try result(call(mut c2, "start", .Null, 0))).is_err()
+}
+
+test "covered setup commits refuse restricted cover changes on every install path" {
+    let c = example()?
+    let local = isocast.proto.Caller.LocalPerson { by: "cli" }
+    let mcp = isocast.proto.Caller.LocalMcp { client: "agent" }
+    let base = isocast.proto.parse_json(r##"{"sources":[{"id":"blue","kind":"color","color":"#2030ee"},{"id":"card","kind":"color","color":"#ee2020"}],"scenes":[{"id":"safe","items":[{"source":"blue"}]}],"cover":{"scene":"safe"}}"##)?
+    let setup_doc = isocast.proto.setup_patch(c.setup.raw, base)
+    let out = outcome()
+    let _ = apply_document(mut c, mut out, local, setup_doc, false)?
+    let _ = result(call(mut c, "cover", isocast.proto.parse_json(r#"{"on":true,"reason":"hold"}"#)?, 1))?
+    let bad = isocast.proto.setup_patch(c.setup.raw, isocast.proto.parse_json(r#"{"scenes":[{"id":"safe","items":[{"source":"card"}]}]}"#)?)
+    let ok_unrelated = isocast.proto.setup_patch(c.setup.raw, isocast.proto.parse_json(r#"{"scenes":[{"id":"main","items":[{"source":"card"}]}]}"#)?)
+    for doc in [bad.clone()] {
+        let scratch = outcome()
+        assert (try apply_document(mut c, mut scratch, mcp, doc, false)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+        assert (try apply_saved(mut c, mut scratch, mcp, doc, false)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+        let req_apply = isocast.proto.Request { method: "apply", params: isocast.proto.object([("revision", isocast.proto.value(c.revision)), ("setup", doc.clone())]), id: isocast.proto.value(1u64) }
+        let res_apply = handle_rpc(mut c, mcp, req_apply, 0, 2000)
+        assert res_apply.effects.is_empty() && res_apply.reply is .Immediate(msg) && msg.contains("-32002")
+        let req_start = isocast.proto.Request { method: "start", params: isocast.proto.object([("setup", doc.clone())]), id: isocast.proto.value(2u64) }
+        let res_start = handle_rpc(mut c, mcp, req_start, 0, 2000)
+        assert res_start.effects.is_empty() && res_start.reply is .Immediate(msg) && msg.contains("-32002")
+    }
+    let o2 = outcome()
+    let _ = apply_document(mut c, mut o2, mcp, ok_unrelated, false)?
+    let o3 = outcome()
+    let _ = apply_document(mut c, mut o3, local, bad, false)?
+    assert c.cover.on
+}
+
+test "repeat cover emits PersistCover without advancing revision, start time or spans" {
+    let c = example()?
+    let _ = begin(mut c)?
+    let first = call(mut c, "cover", isocast.proto.parse_json(r#"{"on":true,"reason":"one"}"#)?, 2)
+    assert first.effects.any { e => e is .SetCover(_) }
+    assert first.events.any { ev => ev.kind == "cover_changed" }
+    let repeat = call(mut c, "cover", isocast.proto.parse_json(r#"{"on":true,"reason":"two"}"#)?, 5)
+    assert repeat.effects.len() == 1 && repeat.effects[0] is .PersistCover(st) && st.on && st.reason == "one" && st.revision == 1 && st.since == 2000
+    assert repeat.events.is_empty()
+    assert c.session is .Some(s) && s.manifest.covers.len() == 1
+    let off = call(mut c, "cover", isocast.proto.parse_json(r#"{"on":false}"#)?, 7)
+    assert off.effects.any { e => e is .SetCover(_) }
+    let off_repeat = call(mut c, "cover", isocast.proto.parse_json(r#"{"on":false}"#)?, 9)
+    assert off_repeat.effects.len() == 1 && off_repeat.effects[0] is .PersistCover(st) && !st.on && st.revision == 2
+    assert off_repeat.events.is_empty()
 }

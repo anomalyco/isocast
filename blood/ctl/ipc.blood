@@ -41,8 +41,9 @@ priv fn stdout_str(s: str) -> u8 needs { std.os.Libc } {
 }
 
 priv fn stderr_line(s: str) needs { std.os.Libc } {
-    let b = std.bytes.Bytes.with_capacity(s.len() + 1)
-    b.push_str(s)
+    let safe = sanitize_terminal_text(s, false)
+    let b = std.bytes.Bytes.with_capacity(safe.len() + 1)
+    b.push_str(safe)
     b.push_byte('\n')
     let _ = write_fd_all(2, b.view_of())
 }
@@ -327,6 +328,19 @@ test "remote reply budgets include long polls, finalization and picture collecti
     assert remote_read_ms("apply_checked", "{\"wait_seconds\":500}") == 105000
 }
 
+priv fn valid_response_id(root: std.json.DocNode, expected: u64, has_error: bool) -> bool {
+    let seen = 0u64
+    let matched = false
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        if f.key_str() != "id" { continue }
+        seen += 1
+        if seen > 1 { return false }
+        matched = if f.value.is_null() { has_error } else { f.value.as_u64() == .Some(expected) }
+    }
+    if seen == 0 { has_error } else { matched }
+}
+
 priv fn conn_wait_hangup(c: Conn, timeout_ms: u64) -> bool
     needs { CtlHost, std.os.Libc, std.sys.Clock }
 {
@@ -394,9 +408,10 @@ priv fn conn_raw_rpc(mut c: Conn, method: str, timeout_ms: u64) -> (isocast.hand
         conn_close(mut c)
         return (isocast.handoff.RpcOutcome { ok: false, code: -32000, message: "isocastd sent a non-object response" }, move empty)
     }
-    if root.get("id") is .Some(rid) && !rid.is_null() && rid.as_u64() != .Some(id) {
+    let has_error = root.get("error") is .Some(ev) && !ev.is_null()
+    if !valid_response_id(root, id, has_error) {
         conn_close(mut c)
-        return (isocast.handoff.RpcOutcome { ok: false, code: -32000, message: "isocastd returned a mismatched response id" }, move empty)
+        return (isocast.handoff.RpcOutcome { ok: false, code: -32000, message: "isocastd returned a missing or mismatched response id" }, move empty)
     }
     if root.get("error") is .Some(ev) && !ev.is_null() {
         let code = if ev.get("code") is .Some(cv) { cv.as_i64() ?? -32000 } else { -32000 }
@@ -422,6 +437,11 @@ priv fn conn_call(
     sensitive: bool,
     invitation_path: str,
 ) -> RpcReply needs { CtlHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if c.target.is_some() || c.tunnel.is_some() {
+        if isocast.remote.remote_call_denied(method, params_raw) is .Some(reason) {
+            return reply_err(-32002, reason, false, false)
+        }
+    }
     if conn_ensure(mut c) is .Err(re) { return re }
     if (method == "start" || method == "stream_start") && !c.warned && c.handoff_warning.is_empty() && c.target.is_none() {
         if isocast.handoff.host.bundled_build() is .Some(expected) {
@@ -487,11 +507,10 @@ priv fn conn_call(
         conn_close(mut c)
         return reply_err(-32000, "isocastd sent a non-object response", false, false)
     }
-    if root.get("id") is .Some(rid) && !rid.is_null() {
-        if rid.as_u64() != .Some(id) {
-            conn_close(mut c)
-            return reply_err(-32000, "isocastd returned a mismatched response id", false, false)
-        }
+    let has_error = root.get("error") is .Some(ev) && !ev.is_null()
+    if !valid_response_id(root, id, has_error) {
+        conn_close(mut c)
+        return reply_err(-32000, "isocastd returned a missing or mismatched response id", false, false)
     }
     if root.get("error") is .Some(ev) && !ev.is_null() {
         let code = if ev.get("code") is .Some(cv) { cv.as_i64() ?? -32000 } else { -32000 }
@@ -598,5 +617,35 @@ test "Linux socket resolution skips empty, relative, missing and non-directory r
             std.sys.Fs.write("/file", [1u8])?
             assert linux_socket("/home") == "/home/.local/share/isocast/isocastd.sock"
         }
+    }
+}
+
+test "successful responses require a matching numeric id; errors may carry null id" {
+    let ok_match = std.json.Doc.parse("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}")?
+    assert valid_response_id(ok_match.root(), 7, false)
+    assert !valid_response_id(ok_match.root(), 8, false)
+    let ok_missing = std.json.Doc.parse("{\"jsonrpc\":\"2.0\",\"result\":{}}")?
+    assert !valid_response_id(ok_missing.root(), 7, false)
+    let ok_null = std.json.Doc.parse("{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":{}}")?
+    assert !valid_response_id(ok_null.root(), 7, false)
+    let err_null = std.json.Doc.parse("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600}}")?
+    assert valid_response_id(err_null.root(), 7, true)
+    let err_wrong = std.json.Doc.parse("{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32600}}")?
+    assert !valid_response_id(err_wrong.root(), 7, true)
+    let dup_id = std.json.Doc.parse("{\"jsonrpc\":\"2.0\",\"id\":7,\"id\":9,\"result\":{}}")?
+    assert !valid_response_id(dup_id.root(), 7, false)
+}
+
+test "remote conn_call enforces local-only policy before opening a transport" {
+    provide { Native, tlsx.awslc.Sys, tlsx.Disabled, secrets.Secrets.Disabled, std.sys.Host, std.os.Libc } {
+        let c = conn_new("")
+        defer { conn_close(mut c); dispose_conn(move c) }
+        c.target = .Some(Target { address: "127.0.0.1:1", der: [], client: "" })
+        let r1 = conn_call(mut c, "stream_key_set", "{\"key\":\"example\"}", "ctl", true, "")
+        assert !r1.ok && r1.code == -32002 && r1.err.contains("local-only")
+        let r2 = conn_call(mut c, "remote_pair_cancel", "{\"code\":\"example\"}", "ctl", true, "")
+        assert !r2.ok && r2.code == -32002 && r2.err.contains("local-only")
+        let r3 = conn_call(mut c, "plan", "{\"patch\":{\"stream\":{\"server\":\"srt://127.0.0.1:15555?passphrase=example\"}}}", "ctl", false, "")
+        assert !r3.ok && r3.code == -32002 && r3.err.contains("local-only")
     }
 }

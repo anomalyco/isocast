@@ -1,0 +1,121 @@
+// Linux VST2 audio filter policy, compact config decoding and engine dispatch.
+namespace isocastd_linux
+
+priv const VST2_FRAMES: u64 = 480
+priv const VST2_SAMPLES: u64 = 960
+priv const VST2_PACKET: u64 = 3848
+priv const VST2_MAX_SLOTS: u32 = 16
+priv const VST2_MAX_SAMPLE: f32 = 16.0f32
+
+priv fn vst2_valid_sha256(s: str) -> bool {
+    s.len() == 64 && std.enc.is_lower_hex(s)
+}
+
+priv fn vst2_parse_approved(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in raw.split(",") {
+        let h = item.trim()
+        if vst2_valid_sha256(h) && !out.contains(h) { out.push(h.clone()) }
+    }
+    out
+}
+
+priv fn vst2_effect_path_ok(path: str) -> bool {
+    !path.is_empty() && path.starts_with("/") && !path.contains("\0") && path.ends_with("/effect.so")
+}
+
+priv fn vst2_sibling_exe(self_exe: str) -> str {
+    if self_exe.is_empty() { return "" }
+    let parent = std.path.parent_in(.Posix, self_exe) ?? return ""
+    if parent.is_empty() || parent == "/" { "/isocast-vst2" } else { "$parent/isocast-vst2" }
+}
+
+priv fn vst2_samples_ok(samples: [f32]) -> bool {
+    for i in 0..samples.len() {
+        let s = samples[i]
+        if !s.is_finite() || s > VST2_MAX_SAMPLE || s < -VST2_MAX_SAMPLE { return false }
+    }
+    true
+}
+
+// Config format from isocastd-core: "\x02<64-char sha256>\n<abs path to effect.so>"
+// or "\x02!" when invalid extra setup parameters were given.
+priv fn vst2_parse_config(raw: [u8]) -> Option<(str, str)> {
+    if raw.len() < 67 || raw[0] != 2u8 || raw[65] != '\n' { return .None }
+    let digest = std.text.from_utf8_slice(raw[1..65]) ?? return .None
+    let path = std.text.from_utf8_slice(raw[66..raw.len()]) ?? return .None
+    if !vst2_valid_sha256(digest) || !vst2_effect_path_ok(path) { return .None }
+    .Some((path, digest))
+}
+
+priv fn vst2_pcm(id: u32, bus: u32, epoch: u64, at: u64, config: [u8], mut block: [f32]) -> bool needs { Native } {
+    if bus != 0 { return true }
+    if id >= VST2_MAX_SLOTS || block.len() != 256 { return false }
+    let rc = Native.vst2_audio_step(id, epoch, at, mut block)
+    if rc >= 0 { return rc == 1 }
+    let .Some((effect, digest)) = vst2_parse_config(config) else {
+        Native.vst2_audio_fail(id)
+        return false
+    }
+    let env_raw = match vst_env_read(3) {
+        .Set(s) => s,
+        .Unset | .TooLong => "",
+    }
+    let approved = vst2_parse_approved(env_raw)
+    if !approved.contains(digest) {
+        Native.vst2_audio_fail(id)
+        return false
+    }
+    let self_exe = match vst_env_read(0) {
+        .Set(s) => s,
+        .Unset | .TooLong => "",
+    }
+    let exe = vst2_sibling_exe(self_exe)
+    if exe.is_empty() {
+        Native.vst2_audio_fail(id)
+        return false
+    }
+    if !Native.vst2_audio_open(id, exe, digest, effect) { return false }
+    Native.vst2_audio_step(id, epoch, at, mut block) == 1
+}
+
+test "vst2 policy validates sha256, compact config, effect path, allowlist and sample bounds" {
+    let h = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert vst2_valid_sha256(h)
+    assert !vst2_valid_sha256(std.text.ascii_upper_str(h))
+    assert !vst2_valid_sha256(h[0..63])
+    assert vst2_parse_approved(" $h , bad , $h ") == [h.clone()]
+    assert vst2_effect_path_ok("/var/lib/isocast/plugins/demo/code/effect.so")
+    assert !vst2_effect_path_ok("relative/effect.so")
+    assert !vst2_effect_path_ok("/tmp/other.so")
+    assert vst2_sibling_exe("/usr/bin/isocastd") == "/usr/bin/isocast-vst2"
+
+    let cfg = "\u{2}$h\n/var/lib/isocast/plugins/demo/code/effect.so"
+    assert vst2_parse_config(cfg) == .Some(("/var/lib/isocast/plugins/demo/code/effect.so", h.clone()))
+    assert vst2_parse_config("\u{2}!").is_none()
+    assert vst2_parse_config("{\"kind\":\"vst3\"}").is_none()
+
+    let good = [0.0f32; 960]
+    good[0] = 16.0f32
+    good[959] = -16.0f32
+    assert vst2_samples_ok(good)
+    good[4] = 16.001f32
+    assert !vst2_samples_ok(good)
+    good[4] = std.f32.from_bits(0x7fc12345u32)
+    assert !vst2_samples_ok(good)
+    good[4] = std.f32.from_bits(0x7f800000u32)
+    assert !vst2_samples_ok(good)
+}
+
+test "vst2 audio sticky failure stub stays latched until close" {
+    provide { Native } {
+        let blk = [0.0f32; 256]
+        blk[0] = std.f32.from_bits(0x7fc00001u32)
+        assert Native.vst2_audio_step(0, 1, 0, mut blk) == -1
+        Native.vst2_audio_fail(0)
+        assert Native.vst2_audio_step(0, 1, 0, mut blk) == 0
+        assert blk[0] == 0.0f32
+        Native.vst2_audio_close()
+        assert Native.vst2_audio_step(0, 1, 0, mut blk) == -1
+    }
+}

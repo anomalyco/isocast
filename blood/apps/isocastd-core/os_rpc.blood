@@ -2,6 +2,15 @@ namespace isocastd_core
 
 priv const OS_METHODS: str = "permissions, request_permissions, open_permission_settings, screen_pick, virtual_camera_install, virtual_camera_remove, virtual_camera_start, virtual_camera_status, virtual_camera_stop, vst3_list, vst3_params, vst3_set_param, vst3_open_editor, vst3_close_editor, refresh_browser"
 
+priv struct OsProbeCache {
+    vcam_at: u64 = 0,
+    vcam_active: bool = false,
+    vcam_native: std.json.Value = .Null,
+    vst3_at: u64 = 0,
+    vst3_local: bool = false,
+    vst3_result: std.json.Value = .Null,
+}
+
 priv fn os_failed(message: str) -> isocast.proto.RpcError {
     isocast.proto.RpcError { code: isocast.proto.FAILED, message: message.clone() }
 }
@@ -202,10 +211,23 @@ priv fn vst_rpc(mut s: Server, mut out: isocast.control.Outcome, local: bool, me
     -> std.json.Value needs { Host } fails { isocast.proto.RpcError } {
     let args = isocast.proto.object([("local", isocast.proto.value(local)), ("params", p.clone())])
     if method == "vst3_list" {
-        if s.cfg.os != "macos" {
+        if s.cfg.os != "macos" && s.cfg.os != "linux" {
             return isocast.proto.object([("folders", isocast.proto.array([])), ("available", isocast.proto.value(false)), ("plugins", isocast.proto.array([]))])
         }
-        return os_call(method, args)?
+        let rescan = isocast.proto.flag(p, "rescan", false)
+        let now = std.num.max(1u64, micros()/1000)
+        let ttl = if local { 2000u64 } else { 5000u64 }
+        if !rescan && (!local || s.os_cache.vst3_local) && s.os_cache.vst3_at != 0 &&
+            now.saturating_sub(s.os_cache.vst3_at) < ttl && s.os_cache.vst3_result.is_object() {
+            return s.os_cache.vst3_result.clone()
+        }
+        let answer = os_call(method, args)?
+        if local || !s.os_cache.vst3_local || now.saturating_sub(s.os_cache.vst3_at) >= 2000 {
+            s.os_cache.vst3_at = now
+            s.os_cache.vst3_local = local
+            s.os_cache.vst3_result = answer.clone()
+        }
+        return answer
     }
     let id = isocast.proto.text(p, "source", "")
     let key = isocast.proto.text(p, "filter", "")
@@ -225,7 +247,10 @@ priv fn vst_rpc(mut s: Server, mut out: isocast.control.Outcome, local: bool, me
     }
     let kind = isocast.proto.text(filters[j], "kind", "")
     if kind != "vst3" { fail isocast.proto.invalid("params.filter: $filter on source $source is kind ${std.json.encode(kind)}, not \"vst3\"") }
-    if s.cfg.os != "macos" {
+    if method == "vst3_set_param" && !local && s.ctl.cover.on && isocast.proto.cover_uses_source(s.ctl.setup, id) {
+        fail isocast.proto.denied("vst3_set_param: cannot change audio filters used by Cover while Cover is on; uncover or make the change locally")
+    }
+    if s.cfg.os != "macos" && s.cfg.os != "linux" {
         if method == "vst3_close_editor" { return assigned(p, "open", isocast.proto.value(false)) }
         fail unavailable("$method: this engine has no VST3 helper transport")
     }
@@ -340,11 +365,12 @@ priv fn camera_reason(os: str, probe: u64) -> str {
 }
 
 priv fn stop_camera(mut s: Server) needs { Host } {
+    s.os_cache.vcam_at = 0
+    s.vcam_cache = .Null
     if s.demand.camera_out.generation != 0 {
         let _ = Host.os_rpc("virtual_camera_stop", "{}")
         s.demand.camera_out = CameraFeed {}
         s.camera_settings = .Null
-        s.vcam_cache = .Null
         s.demand.watching -= 1
     }
 }
@@ -360,6 +386,7 @@ priv fn camera_rpc(mut s: Server, mut out: isocast.control.Outcome, local: bool,
         let value = isocast.proto.get(cfg, field)
         if !value.is_null() { settings = assigned(settings, field, value) }
     }
+    if method != "virtual_camera_status" { s.os_cache.vcam_at = 0; s.vcam_cache = .Null }
     if method == "virtual_camera_remove" {
         if !mac { fail wrong_state("This engine does not manage virtual camera installation.") }
         stop_camera(mut s)
@@ -378,7 +405,20 @@ priv fn camera_rpc(mut s: Server, mut out: isocast.control.Outcome, local: bool,
         if method == "virtual_camera_install" && os == "linux" { fail wrong_state("virtual_camera_install is for the Windows DirectShow camera.") }
         let args = assigned(assigned(info, "local", isocast.proto.value(local)), "generation", isocast.proto.value(s.next_ring))
         let action = if method == "virtual_camera_stop" || (method == "virtual_camera_start" && active) { "virtual_camera_status" } else { method.clone() }
-        let native = os_call(action, args)?
+        let now = std.num.max(1u64, micros()/1000)
+        let ttl = if method != "virtual_camera_status" { 0u64 } else if !active { 2000u64 } else if !local { 250u64 } else { 0u64 }
+        let native = if ttl > 0 && s.os_cache.vcam_at != 0 && s.os_cache.vcam_active == active &&
+            now.saturating_sub(s.os_cache.vcam_at) < ttl && s.os_cache.vcam_native.is_object() {
+            s.os_cache.vcam_native.clone()
+        } else {
+            let fresh = os_call(action, args)?
+            if method == "virtual_camera_status" {
+                s.os_cache.vcam_at = now
+                s.os_cache.vcam_active = active
+                s.os_cache.vcam_native = fresh.clone()
+            }
+            fresh
+        }
         status = isocast.proto.merge_patch(status, native)
         if !active && method == "virtual_camera_start" && isocast.proto.text(native, "state", "") == "running" {
             f.generation = s.next_ring
@@ -468,8 +508,15 @@ priv fn os_rpc(mut s: Server, mut out: isocast.control.Outcome, caller: isocast.
     if caller is .Plugin { .. } && (method == "vst3_open_editor" || method == "vst3_close_editor") {
         fail isocast.proto.denied("$method: only allowed on the engine computer")
     }
+    if req.notification && (method == "virtual_camera_status" ||
+        (method == "vst3_list" && !isocast.proto.flag(p, "rescan", false))) {
+        return .Null
+    }
     match method {
-        "permissions" | "request_permissions" | "open_permission_settings" => permission_report(s.cfg.os, method, p)?,
+        "permissions" | "request_permissions" | "open_permission_settings" => {
+            if method != "permissions" { s.inv.updated_ms = 0 }
+            permission_report(s.cfg.os, method, p)?
+        },
         "refresh_browser" => refresh_browser(mut s, mut out, isocast.proto.text(p, "source", ""))?,
         "screen_pick" => pick_screen(s, isocast.proto.text(p, "source", ""))?,
         "vst3_list" | "vst3_params" | "vst3_set_param" | "vst3_open_editor" | "vst3_close_editor" => {
@@ -479,5 +526,39 @@ priv fn os_rpc(mut s: Server, mut out: isocast.control.Outcome, caller: isocast.
             result
         },
         _ => camera_rpc(mut s, mut out, local, method)?,
+    }
+}
+
+test "read-only OS status notifications skip probes and repeated calls reuse cached answers" {
+    provide { Host.Disabled, std.sys.MemFs, mediaio.Sim } {
+        let s = hotkeys_test_server(r##"{"version":1,"name":"Os","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"bg","kind":"color","color":"#000000"}],"scenes":[{"id":"main","items":[{"source":"bg"}]}],"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}}}"##)?
+        let out = isocast.control.Outcome { reply: .Immediate("") }
+        let caller = isocast.proto.Caller.RemotePeer { id: "peer", name: "viewer" }
+        let vcam_note = isocast.proto.Request { method: "virtual_camera_status", params: .Null, notification: true }
+        assert os_rpc(mut s, mut out, caller, mut vcam_note)?.is_null()
+        let vst_note = isocast.proto.Request { method: "vst3_list", params: .Null, notification: true }
+        assert os_rpc(mut s, mut out, caller, mut vst_note)?.is_null()
+        // Populate remote-originated vst3 cache: remote callers reuse it, local callers bypass it.
+        s.os_cache.vst3_at = 1
+        s.os_cache.vst3_local = false
+        s.os_cache.vst3_result = isocast.proto.object([("folders", isocast.proto.array([])), ("available", isocast.proto.value(true)), ("plugins", isocast.proto.array([]))])
+        let vst_req = isocast.proto.Request { id: isocast.proto.value(2u64), method: "vst3_list", params: .Null }
+        let cached = os_rpc(mut s, mut out, caller, mut vst_req)?
+        assert isocast.proto.flag(cached, "available", false)
+        let local_caller = isocast.proto.Caller.LocalPerson { by: "local" }
+        let local_req = isocast.proto.Request { id: isocast.proto.value(20u64), method: "vst3_list", params: .Null }
+        // With Host.Disabled, bypassing the remote cache reaches Host.os_rpc and fails unavailable.
+        assert (try os_rpc(mut s, mut out, local_caller, mut local_req)).is_err()
+        // A local-originated cache entry serves both local and remote callers.
+        s.os_cache.vst3_local = true
+        let local_cached = os_rpc(mut s, mut out, local_caller, mut local_req)?
+        assert isocast.proto.flag(local_cached, "available", false)
+        // Populate stopped vcam cache and confirm remote status hits cache without calling Host.os_rpc.
+        s.os_cache.vcam_at = 1
+        s.os_cache.vcam_active = false
+        s.os_cache.vcam_native = isocast.proto.object([("state", isocast.proto.string("stopped")), ("removable", isocast.proto.value(false))])
+        let vcam_req = isocast.proto.Request { id: isocast.proto.value(3u64), method: "virtual_camera_status", params: .Null }
+        let vcam = os_rpc(mut s, mut out, caller, mut vcam_req)?
+        assert isocast.proto.text(vcam, "state", "") == "stopped"
     }
 }
