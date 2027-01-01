@@ -1,0 +1,376 @@
+namespace wasm
+
+/// The validation stack is separate from the guest stack. A dead arm may
+/// pop unknown values (0) only at its own floor; concrete values above it
+/// still have to type check, even in a function that is never called.
+@derive(Copy) priv struct Control {
+    sig: Signature, height: u64, label: u64, patch: u64, kind: u8, dead: bool = false,
+}
+priv struct Check {
+    locals: Vec<u8> = [], stack: Vec<u8> = [], controls: Vec<Control> = [],
+    peak: u64 = 0,
+}
+
+priv fn take_type(mut c: Check, want: u8) -> u8 fails { Error } {
+    let ctrl = c.controls[c.controls.len() - 1]
+    if c.stack.len() == ctrl.height {
+        if ctrl.dead { return 0 }
+        fail .TypeMismatch
+    }
+    let t = c.stack.pop() ?? fail .TypeMismatch
+    if t != 0 && want != 0 && t != want { fail .TypeMismatch }
+    t
+}
+
+priv fn need(mut c: Check, t: u8) fails { Error } { let _ = take_type(mut c, t)? }
+
+priv fn consume(mut c: Check, types: Types) fails { Error } {
+    for i in 0..types.n { need(mut c, kind_at(types, types.n - 1 - i))? }
+}
+
+priv fn produce(mut c: Check, types: Types) {
+    for i in 0..types.n { c.stack.push(kind_at(types, i)) }
+}
+
+priv fn dead(mut c: Check) {
+    let i = c.controls.len() - 1
+    c.stack.truncate(c.controls[i].height)
+    c.controls[i].dead = true
+}
+
+priv fn block_signature(v: Instance, mut r: std.bytes.Reader) -> Signature fails { Error } {
+    let b = r.peek_u8() ?? fail .Truncated
+    if b == 0x40 || (b >= F64 && b <= I32) {
+        let _ = r.u8()
+        let results = if b == 0x40 { Types {} } else { Types { n: 1, bits: (b & 3).to_u64() } }
+        return Signature { args: Types {}, results }
+    }
+    let i = signed(mut r, 33)?
+    if i >= v.types.len() { fail .BadIndex }
+    v.types[i]
+}
+
+priv fn begin_block(mut v: Instance, mut c: Check, kind: u64, sig: Signature) fails { Error } {
+    if c.controls.len() >= 2048 { fail .Limit }
+    let height = c.stack.len()
+    let dest = c.locals.len() + height
+    let arity = if kind == 3 { sig.args.n } else { sig.results.n }
+    let label = v.labels.len()
+    let patch = v.code.len()
+    // A loop label points at its first emitted instruction; no loop op.
+    v.labels.push(Label { pc: patch, dest, count: arity })
+    c.controls.push(Control { kind: kind.to_u8(), sig, height, label, patch })
+    produce(mut c, sig.args)
+}
+
+priv fn finish_block(mut v: Instance, mut c: Check, mut op: Op) fails { Error } {
+    let ctrl = c.controls[c.controls.len() - 1]
+    consume(mut c, ctrl.sig.results)?
+    if c.stack.len() != ctrl.height { fail .TypeMismatch }
+    let _ = c.controls.pop() ?? fail .BadControl
+    let pc = v.code.len()
+    if op.code == 5 {
+        if ctrl.kind != 4 { fail .BadControl }
+        v.code[ctrl.patch].arg = pc + 1
+        c.controls.push(Control { kind: 5, sig: ctrl.sig, height: ctrl.height, label: ctrl.label, patch: pc })
+        produce(mut c, ctrl.sig.args)
+        return
+    }
+    if ctrl.kind == 4 && ctrl.sig.args != ctrl.sig.results { fail .TypeMismatch }
+    if ctrl.kind == 4 || ctrl.kind == 5 { v.code[ctrl.patch].arg = pc }
+    if ctrl.kind != 3 { v.labels[ctrl.label].pc = pc }
+    if ctrl.kind == 0 {
+        op.code = 0x0f
+        op.arg = ctrl.sig.results.n
+        // Branches to the outer label join here even if the end of the
+        // function is unreachable by fall-through.
+        op.top = c.locals.len() + op.arg
+    }
+    produce(mut c, ctrl.sig.results)
+}
+
+priv fn target(c: Check, mut r: std.bytes.Reader) -> Control fails { Error } {
+    let depth = index_of(mut r, c.controls.len())?
+    c.controls[c.controls.len() - depth - 1]
+}
+
+priv fn carried(ctrl: Control) -> Types {
+    if ctrl.kind == 3 { ctrl.sig.args } else { ctrl.sig.results }
+}
+
+priv fn branches(mut v: Instance, mut c: Check, mut r: std.bytes.Reader, mut op: Op) fails { Error } {
+    if op.code == 0x0f {
+        let results = c.controls[0].sig.results
+        consume(mut c, results)?
+        op.arg = results.n
+    } else if op.code == 0x0e {
+        need(mut c, I32)?
+        let n = count(mut r, 65536)?
+        if v.arms.len() + n + 1 > MAX_CODE { fail .Limit }
+        op.arg = v.arms.len()
+        op.extra = n
+        let first = target(c, mut r)?
+        let types = carried(first)
+        v.arms.push(first.label)
+        for _ in 0..n {
+            let t = target(c, mut r)?
+            if carried(t) != types { fail .TypeMismatch }
+            v.arms.push(t.label)
+        }
+        consume(mut c, types)?
+    } else {
+        if op.code == 0x0d { need(mut c, I32)? }
+        let ctrl = target(c, mut r)?
+        op.arg = ctrl.label
+        let types = carried(ctrl)
+        consume(mut c, types)?
+        if op.code == 0x0d { produce(mut c, types); return }
+    }
+    dead(mut c)
+}
+
+priv fn access(mut c: Check, v: Instance, mut r: std.bytes.Reader, mut op: Op) fails { Error } {
+    if op.code <= 0x22 {
+        let idx = index_of(mut r, c.locals.len())?
+        op.arg = idx
+        let t = c.locals[idx]
+        if op.code != 0x20 { need(mut c, t)? }
+        if op.code != 0x21 { c.stack.push(t) }
+    } else {
+        let idx = index_of(mut r, v.globals.len())?
+        op.arg = idx
+        let g = v.globals[idx]
+        if op.code == 0x23 { c.stack.push(g.kind) }
+        else {
+            if !g.writable { fail .ImmutableGlobal }
+            need(mut c, g.kind)?
+        }
+    }
+}
+
+priv fn memory_op(mut c: Check, v: Instance, mut r: std.bytes.Reader, mut op: Op) fails { Error } {
+    if !v.has_mem { fail .BadIndex }
+    let k = op.code
+    if k == 0x3f || k == 0x40 {
+        if byte(mut r)? != 0 { fail .BadIndex }
+        if k == 0x40 { need(mut c, I32)? }
+        c.stack.push(I32)
+        return
+    }
+    let natural = match k {
+        0x29 | 0x2b | 0x37 | 0x39 => 3u64,
+        0x28 | 0x2a | 0x34 | 0x35 | 0x36 | 0x38 | 0x3e => 2,
+        0x2e | 0x2f | 0x32 | 0x33 | 0x3b | 0x3d => 1,
+        _ => 0,
+    }
+    if u32_leb(mut r)? > natural { fail .BadAlignment }
+    op.arg = u32_leb(mut r)?
+    op.extra = 1u64 << natural
+    let t = match k {
+        0x28 | 0x2c | 0x2d | 0x2e | 0x2f | 0x36 | 0x3a | 0x3b => I32,
+        0x2a | 0x38 => F32,
+        0x2b | 0x39 => F64,
+        _ => I64,
+    }
+    if k >= 0x36 { need(mut c, t)? }
+    need(mut c, I32)?
+    if k < 0x36 { c.stack.push(t) }
+}
+
+priv fn bulk(mut c: Check, v: Instance, mut r: std.bytes.Reader, mut op: Op) fails { Error } {
+    let k = u32_leb(mut r)?
+    if k > 14 { fail .Unsupported(256 + k) }
+    op.code = 256 + k
+    if k <= 7 {
+        need(mut c, if k & 2 == 0 { F32 } else { F64 })?
+        c.stack.push(if k < 4 { I32 } else { I64 })
+        return
+    }
+    if k == 8 || k == 9 {
+        if v.data_count == NONE { fail .BadCount }
+        op.arg = index_of(mut r, v.data_count)?
+    }
+    if k == 12 || k == 13 { op.arg = index_of(mut r, v.elements.len())? }
+    if k == 9 || k == 13 { return }
+    if k <= 11 {
+        if !v.has_mem || byte(mut r)? != 0 { fail .BadIndex }
+        if k == 10 && byte(mut r)? != 0 { fail .BadIndex }
+    } else {
+        if !v.has_table || u32_leb(mut r)? != 0 { fail .BadIndex }
+        if k == 14 && u32_leb(mut r)? != 0 { fail .BadIndex }
+    }
+    for _ in 0u64..3 { need(mut c, I32)? }
+}
+
+priv fn numeric(mut c: Check, mut op: Op) fails { Error } {
+    let k = op.code
+    let src = I32
+    let dst = I32
+    let binary = false
+    if k < 0x67 {
+        if k >= 0x61 { src = F64 } else if k >= 0x5b { src = F32 } else if k >= 0x50 { src = I64 }
+        binary = k != 0x45 && k != 0x50
+    } else if k < 0xa7 {
+        if k >= 0x99 { src = F64; binary = k >= 0xa0 }
+        else if k >= 0x8b { src = F32; binary = k >= 0x92 }
+        else if k >= 0x79 { src = I64; binary = k >= 0x7c }
+        else { binary = k >= 0x6a }
+        dst = src
+    } else {
+        src = match k {
+            0xa7 | 0xb4 | 0xb5 | 0xb9 | 0xba | 0xbf | 0xc2 | 0xc3 | 0xc4 => I64,
+            0xa8 | 0xa9 | 0xae | 0xaf | 0xbb | 0xbc => F32,
+            0xaa | 0xab | 0xb0 | 0xb1 | 0xb6 | 0xbd => F64,
+            _ => I32,
+        }
+        dst = match k {
+            0xac | 0xad | 0xae | 0xaf | 0xb0 | 0xb1 | 0xbd | 0xc2 | 0xc3 | 0xc4 => I64,
+            0xb2 | 0xb3 | 0xb4 | 0xb5 | 0xb6 | 0xbe => F32,
+            0xb7 | 0xb8 | 0xb9 | 0xba | 0xbb | 0xbf => F64,
+            _ => I32,
+        }
+    }
+    if binary { need(mut c, src)?; op.extra = 1 }
+    need(mut c, src)?
+    c.stack.push(dst)
+}
+
+priv fn instruction(mut v: Instance, mut c: Check, mut r: std.bytes.Reader) fails { Error } {
+    let k = byte(mut r)?.to_u64()
+    let op = Op { code: k, top: c.locals.len() + c.stack.len() }
+    if k >= 0x45 && k <= 0xc4 { numeric(mut c, mut op)? }
+    else if k >= 0x28 && k <= 0x40 { memory_op(mut c, v, mut r, mut op)? }
+    else if k >= 0x20 && k <= 0x24 { access(mut c, v, mut r, mut op)? }
+    else if k >= 0x41 && k <= 0x44 {
+        let t = 0xc0 - k.to_u8()
+        op.arg = literal(mut r, t)?
+        c.stack.push(t)
+    } else {
+        match k {
+            0 => dead(mut c),
+            1 => {},
+            2 | 3 | 4 => {
+                let sig = block_signature(v, mut r)?
+                if k == 4 { need(mut c, I32)? }
+                consume(mut c, sig.args)?
+                begin_block(mut v, mut c, k, sig)?
+            },
+            5 | 0x0b => finish_block(mut v, mut c, mut op)?,
+            0x0c | 0x0d | 0x0e | 0x0f => branches(mut v, mut c, mut r, mut op)?,
+            0x10 | 0x11 => {
+                let sig = if k == 0x10 {
+                    op.arg = index_of(mut r, v.funcs.len())?
+                    v.funcs[op.arg].sig
+                } else {
+                    op.arg = index_of(mut r, v.types.len())?
+                    if !v.has_table || u32_leb(mut r)? != 0 { fail .BadIndex }
+                    need(mut c, I32)?
+                    v.types[op.arg]
+                }
+                consume(mut c, sig.args)?
+                produce(mut c, sig.results)
+            },
+            0x1a => need(mut c, 0)?,
+            0x1b | 0x1c => {
+                need(mut c, I32)?
+                let t = 0u8
+                if k == 0x1c {
+                    if u32_leb(mut r)? != 1 { fail .BadType }
+                    t = value_type(mut r)?
+                }
+                let b = take_type(mut c, t)?
+                let a = take_type(mut c, if t == 0 { b } else { t })?
+                c.stack.push(if t != 0 { t } else if a != 0 { a } else { b })
+            },
+            0xfc => bulk(mut c, v, mut r, mut op)?,
+            _ => fail .Unsupported(k),
+        }
+    }
+    if c.locals.len() + c.stack.len() > SLOTS { fail .StackLimit }
+    c.peak = std.num.max(c.peak, c.locals.len() + c.stack.len())
+    // The next instruction already knows its stack height. Elide every
+    // no-op, including inner ends and drops, so even a long run inside a
+    // loop takes no interpreter work. A function end became a return.
+    match op.code {
+        1 | 2 | 3 | 0x0b | 0x1a => {},
+        _ => v.code.push(op),
+    }
+}
+
+priv fn bodies(mut v: Instance, mut r: std.bytes.Reader) fails { Error } {
+    if u32_leb(mut r)? != v.funcs.len() - v.imports { fail .BadCount }
+    let decoded = 0u64
+    let expanded = 0u64
+    for i in v.imports..v.funcs.len() {
+        let size = u32_leb(mut r)?
+        let raw = r.take(size) ?? fail .Truncated
+        let body = std.bytes.Reader.new(raw)
+        let sig = v.funcs[i].sig
+        let c = Check {}
+        for j in 0..sig.args.n { c.locals.push(kind_at(sig.args, j)) }
+        let groups = count(mut body, 8192)?
+        expanded += groups
+        if expanded > MAX_CODE { fail .Limit }
+        for _ in 0..groups {
+            let n = u32_leb(mut body)?
+            let t = value_type(mut body)?
+            if c.locals.len() + n > SLOTS { fail .StackLimit }
+            expanded += n
+            if expanded > MAX_CODE { fail .Limit }
+            for _ in 0..n { c.locals.push(t) }
+        }
+        let entry = v.code.len()
+        c.peak = c.locals.len()
+        begin_block(mut v, mut c, 0, Signature { args: Types {}, results: sig.results })?
+        while !c.controls.is_empty() {
+            decoded += 1
+            if decoded > MAX_CODE { fail .Limit }
+            instruction(mut v, mut c, mut body)?
+        }
+        if !body.is_empty() { fail .BadControl }
+        v.funcs[i] = Function { sig, entry, locals: c.locals.len(), extent: c.peak }
+    }
+}
+
+test "invalid trailing bodies prevent the start function from running" {
+    let host = Closed {}
+    let raw = std.enc.hex_decode_vec("0061736d0100000001040160000003030200000801000a0a020300000b040041000b")?
+    assert (try instantiate(raw, mut host)) is .Err(.TypeMismatch)
+    let valid = std.enc.hex_decode_vec("0061736d01000000010401600000030201000801000a05010300000b")?
+    assert (try instantiate(valid, mut host)) is .Err(.Unreachable)
+    let duplicate = std.enc.hex_decode_vec("0061736d010000000105016000017f0302010007090201660000016600000a0601040041000b")?
+    assert (try instantiate(duplicate, mut host)) is .Err(.DuplicateExport)
+}
+
+test "typed loops and branch tables transfer to the right label" {
+    let host = Closed {}
+    let raw = std.enc.hex_decode_vec("0061736d01000000010a026000017f60017f017f03020100070501016600000a14011201017f4103030141016b220020000d000b0b")?
+    let v = instantiate(raw, mut host)?
+    let fuel = 100u64
+    call(mut v, mut host, 0, [], mut fuel)?
+    assert v.result(0)? == 0
+    assert evaluate("00027f027f410c417f0e0100010b41016a0b0b", 100)? == 12
+    assert evaluate("00027f027f410c41000e0100010b41016a0b0b", 100)? == 13
+}
+
+test "passive data and elements drop once; table dispatch checks null and signature" {
+    let host = Closed {}
+    let fuel = 1000u64
+    for hex in [
+        "0061736d010000000105016000017f0302010004050170010202070501016600000a0901070041001100000b",
+        "0061736d01000000010a026000017f60017f017f030302000104050170010202070501016600000907010041000b01010a0e02070041001100000b040020000b",
+    ] {
+        let v = instantiate(std.enc.hex_decode_vec(hex)?, mut host)?
+        assert (try call(mut v, mut host, 0, [], mut fuel)) is .Err(.IndirectCall)
+    }
+    let bank = std.enc.hex_decode_vec("0061736d010000000105016000017f03030200000405017001020207050101660000090501010001010a25021e00410041004101fc0c0000fc0d00410141004101fc0e000041011100000b0400412a0b")?
+    let table = instantiate(bank, mut host)?
+    call(mut table, mut host, 0, [], mut fuel)?
+    assert table.result(0)? == 42
+    assert (try call(mut table, mut host, 0, [], mut fuel)) is .Err(.TableBounds)
+    let buffer = std.enc.hex_decode_vec("0061736d010000000105016000017f03020100050401010101070501016600000c01010a16011400410041004101fc080000fc090041002d00000b0b040101012a")?
+    let memory = instantiate(buffer, mut host)?
+    call(mut memory, mut host, 0, [], mut fuel)?
+    assert memory.result(0)? == 42
+    assert (try call(mut memory, mut host, 0, [], mut fuel)) is .Err(.MemoryBounds)
+}

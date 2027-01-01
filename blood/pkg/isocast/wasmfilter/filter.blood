@@ -1,0 +1,395 @@
+namespace isocast.wasmfilter
+
+pub const MAX_FRAMES: u64 = 1024
+priv const MAX_LIFT: u64 = 4096
+priv const RATE: u64 = 48000
+// +36 dBFS, the Rust audio host's finite sample ceiling.
+priv const MAX_FILTERED_SAMPLE: f32 = 63.095734
+
+pub enum Value {
+    Number(f64), Integer(i64), Flag(bool), Text(str), Color([f32; 4]),
+}
+pub struct Param { pub name: str, pub value: Value }
+
+@derive(Copy) pub struct LogLine { pub level: u8, pub message: [u8] }
+priv struct Imports {
+    allowed: u8,
+    second: u64 = 0, count: u64 = 0, remaining: u64 = MAX_LIFT,
+    lines: Vec<u8>,
+}
+
+priv fn sanitize(mut dst: [u8], raw: [u8], limit: u64) -> u64 fails { wasm.Error } {
+    let chars = 0u64
+    let out = 0u64
+    let i = 0u64
+    while i < raw.len() && chars < limit {
+        let n = std.bytes.utf8_step(raw, i) ?? fail .BadUtf8
+        if raw[i] < 32 || raw[i] == 127 || (raw[i] == 194 && raw[i + 1] <= 159) {
+            dst[out] = 32
+            out += 1
+        } else {
+            for j in 0..n { dst[out + j] = raw[i + j] }
+            out += n
+        }
+        chars += 1
+        i += n
+    }
+    out
+}
+
+impl wasm.Host for Imports {
+    fn bind(h: Self, module_name: str, name: str, sig: wasm.Signature) -> Option<u64> {
+        if module_name != HOST || !sig.matches([wasm.I32, wasm.I32, wasm.I32], []) { return .None }
+        if name == "log" && h.allowed & 1 != 0 { return .Some(0) }
+        if name == "data-get" && h.allowed & 2 != 0 { return .Some(1) }
+        .None
+    }
+
+    fn invoke(mut h: Self, id: u64, mut mem: [u8], mut slots: [u64], mut fuel: u64) fails { wasm.Error } {
+        let ptr = if id == 0 { slots[1] } else { slots[0] }
+        let len = if id == 0 { slots[2] } else { slots[1] }
+        wasm.charge(mut fuel, 1000 + len)?
+        if len > h.remaining { fail .HostTrap }
+        h.remaining -= len
+        if ptr + len > mem.len() { fail .MemoryBounds }
+        let raw = mem[ptr..ptr + len]
+        if (try std.bytes.validate_utf8(raw)).is_err() { fail .BadUtf8 }
+        if id == 0 {
+            if h.count < 20 {
+                let pos = h.count * (MAX_LIFT + 3)
+                let line = h.lines.slice_mut(pos + 3, pos + 3 + MAX_LIFT)
+                let n = sanitize(mut line, raw, 1000)?
+                h.lines[pos] = std.num.min(slots[0].to_u8(), 3)
+                h.lines.put_u16_le(pos + 1, n.to_u16())
+                h.count += 1
+            }
+        } else {
+            // data-get returns option<string>. The host has no data store.
+            let at = slots[2]
+            if at & 3 != 0 || at + 12 > mem.len() { fail .MemoryBounds }
+            mem[at] = 0
+        }
+    }
+}
+
+@derive(Copy) priv struct Exports {
+    alloc: u64, config: u64, post_config: u64, latency: u64,
+    process: u64, post_process: u64, reset: u64,
+}
+
+pub struct Filter {
+    priv vm: wasm.Instance, priv host: Imports, priv api: Exports,
+    priv channels: u64 = 0, priv scratch: Vec<f32>, priv fuel: u64 = 0,
+}
+
+/// Instantiate off the mixer thread. A failed call invalidates the current
+/// configuration. Discard a trapping instance and load a fresh one.
+pub fn open(bytes: [u8]) -> Filter fails { Error, wasm.Error } {
+    let envelope = unwrap_component(bytes)?
+    let host = Imports { allowed: envelope.allowed, lines: Vec.filled(20 * (MAX_LIFT + 3), 0u8) }
+    let vm = wasm.prepare(bytes[envelope.start..envelope.end], host)?
+    if !vm.exports_memory("memory") { fail Error.BadAbi }
+    let word = wasm.I32
+    let four: [u8; 4] = [word, word, word, word]
+    let api = Exports {
+        alloc: vm.function("cabi_realloc", four, [word])?,
+        config: vm.function("configure", four, [word])?,
+        post_config: vm.function("cabi_post_configure", [word], [])?,
+        latency: vm.function("latency", [], [word])?,
+        process: vm.function("process", [word, word, word, word, word], [word])?,
+        post_process: vm.function("cabi_post_process", [word], [])?,
+        reset: vm.function("reset", [], [])?,
+    }
+    let init: Option<u64> = if envelope.initialize {
+        .Some(vm.function("_initialize", [], [])?)
+    } else { .None }
+    let fuel = wasm.CALL_FUEL
+    wasm.start(mut vm, mut host, mut fuel)?
+    if init is .Some(id) { wasm.call(mut vm, mut host, id, [], mut fuel)? }
+    Filter { vm, host, api, scratch: Vec.filled(MAX_FRAMES * 2, 0.0f32) }
+}
+
+/// The caller supplies monotonic whole seconds. Read the previous window
+/// before advancing; keeping the clock outside makes logging capability-free.
+pub fn Filter.advance_log(mut f: Filter, second: u64) {
+    if second > f.host.second { f.host.second = second; f.host.count = 0 }
+}
+
+pub fn Filter.log_line(f: Filter, index: u64) -> Option<LogLine> {
+    if index >= f.host.count { return .None }
+    let at = index * (MAX_LIFT + 3)
+    let len = std.bytes.load_u16_le(f.host.lines, at + 1).to_u64()
+    .Some(LogLine { level: f.host.lines[at], message: f.host.lines.view_of()[at + 3..at + 3 + len] })
+}
+
+pub fn Filter.fuel_used(f: Filter) -> u64 { wasm.CALL_FUEL - f.fuel }
+
+priv fn begin(mut f: Filter) {
+    f.host.remaining = MAX_LIFT
+    f.fuel = wasm.CALL_FUEL
+}
+
+priv fn invoke(mut f: Filter, id: u64, args: [u64]) fails { wasm.Error } {
+    wasm.call(mut f.vm, mut f.host, id, args, mut f.fuel)?
+}
+
+priv fn allocate(mut f: Filter, n: u64, alignment: u64) -> u64 fails { wasm.Error } {
+    if n == 0 { return alignment }
+    let id = f.api.alloc
+    invoke(mut f, id, [0, 0, alignment, n])?
+    let p = f.vm.result(0)?
+    if p == 0 || p % alignment != 0 { fail .BadAlignment }
+    if p + n > f.vm.memory().len() { fail .MemoryBounds }
+    p
+}
+
+priv fn lower_string(mut f: Filter, at: u64, text: str) fails { wasm.Error } {
+    let p = allocate(mut f, text.len(), 1)?
+    let dst = f.vm.region(p, text.len())?
+    for i in 0..text.len() { dst[i] = text.byte(i) }
+    let pair = f.vm.region(at, 8)?
+    std.bytes.store_u32_le_slice(mut pair, 0, p.to_u32())
+    std.bytes.store_u32_le_slice(mut pair, 4, text.len().to_u32())
+}
+
+priv fn lower_param(mut f: Filter, at: u64, param: Param) fails { wasm.Error } {
+    lower_string(mut f, at, param.name)?
+    let kind = match param.value {
+        .Number(x) => {
+            let dst = f.vm.region(at + 16, 8)?
+            std.bytes.store_u64_le_slice(mut dst, 0, x.to_bits())
+            0u8
+        },
+        .Integer(x) => {
+            let dst = f.vm.region(at + 16, 8)?
+            std.bytes.store_u64_le_slice(mut dst, 0, x.to_u64())
+            1
+        },
+        .Flag(x) => {
+            let dst = f.vm.region(at + 16, 1)?
+            dst[0] = if x { 1 } else { 0 }
+            2
+        },
+        .Text(text) => { lower_string(mut f, at + 16, text)?; 3 },
+        .Color(rgba) => {
+            let dst = f.vm.region(at + 16, 16)?
+            for i in 0u64..4 { std.bytes.store_u32_le_slice(mut dst, 4 * i, rgba[i].to_bits()) }
+            4
+        },
+    }
+    let tag = f.vm.region(at + 8, 1)?
+    tag[0] = kind
+}
+
+priv fn refusal(v: wasm.Instance, ret: u64) -> str fails { wasm.Error } {
+    let mem = v.memory()
+    let at = std.bytes.load_u32_le(mem, ret + 4).to_u64()
+    let n = std.bytes.load_u32_le(mem, ret + 8).to_u64()
+    if n > MAX_LIFT || at + n > mem.len() { fail .MemoryBounds }
+    let raw = mem[at..at + n]
+    if (try std.bytes.validate_utf8(raw)).is_err() { fail .BadUtf8 }
+    let tmp = Vec.filled(n, 0u8)
+    let out = tmp.slice_mut(0, n)
+    let len = sanitize(mut out, raw, 500)?
+    std.bytes.to_str(tmp.view_of()[..len]) ?? fail .BadUtf8
+}
+
+pub fn Filter.configure(mut f: Filter, channels: u64, params: [Param]) fails { Error, wasm.Error } {
+    if channels < 1 || channels > 2 { fail Error.BadChannels }
+    if params.len() > 1024 { fail Error.BadParams }
+    let total = params.len() * 32
+    for param in params {
+        total += param.name.len()
+        if param.value is .Text(text) { total += text.len() }
+        if total > 65536 { fail Error.BadParams }
+    }
+    f.channels = 0
+    begin(mut f)
+    let base = allocate(mut f, params.len() * 32, 8)?
+    for i in 0..params.len() { lower_param(mut f, base + i * 32, params[i])? }
+    let api = f.api
+    invoke(mut f, api.config, [RATE, channels, base, params.len()])?
+    let ret = f.vm.result(0)?
+    if ret & 3 != 0 || ret + 12 > f.vm.memory().len() { fail Error.BadAbi }
+    let tag = f.vm.memory()[ret]
+    if tag == 1 {
+        let reason = refusal(f.vm, ret)?
+        invoke(mut f, api.post_config, [ret])?
+        fail Error.Refused(reason)
+    }
+    if tag != 0 { fail Error.BadAbi }
+    invoke(mut f, api.post_config, [ret])?
+    f.channels = channels
+}
+
+pub fn Filter.latency(mut f: Filter) -> u64 fails { Error, wasm.Error } {
+    let channels = f.channels
+    if channels == 0 { fail Error.NotConfigured }
+    f.channels = 0
+    begin(mut f)
+    let id = f.api.latency
+    invoke(mut f, id, [])?
+    let frames = f.vm.result(0)?
+    f.channels = channels
+    std.num.min(frames, RATE)
+}
+
+pub fn Filter.reset(mut f: Filter) fails { Error, wasm.Error } {
+    let channels = f.channels
+    if channels == 0 { fail Error.NotConfigured }
+    f.channels = 0
+    begin(mut f)
+    let id = f.api.reset
+    invoke(mut f, id, [])?
+    f.channels = channels
+}
+
+priv fn lower_samples(mut f: Filter, samples: [f32]) -> u64 fails { wasm.Error } {
+    let p = allocate(mut f, 4 * samples.len(), 4)?
+    let dst = f.vm.region(p, 4 * samples.len())?
+    for i in 0..samples.len() { std.bytes.store_u32_le_slice(mut dst, 4 * i, samples[i].to_bits()) }
+    p
+}
+
+priv fn lift(mut f: Filter, ret: u64, n: u64) fails { Error } {
+    let mem = f.vm.memory()
+    if ret & 3 != 0 || ret + 8 > mem.len() { fail .BadAbi }
+    let p = std.bytes.load_u32_le(mem, ret).to_u64()
+    if std.bytes.load_u32_le(mem, ret + 4).to_u64() != n || p & 3 != 0 || p + 4 * n > mem.len() { fail .BadAbi }
+    for i in 0..n {
+        let x = std.f32.from_bits(std.bytes.load_u32_le(mem, p + 4 * i))
+        if !x.is_finite() { fail .NonFinite }
+        f.scratch[i] = x.clamp(-MAX_FILTERED_SAMPLE, MAX_FILTERED_SAMPLE)
+    }
+}
+
+/// One 1..1024-frame slice; an empty key means none, otherwise stereo.
+/// Commit only after the guest's destructor succeeds, so every error
+/// (even a trap in post-return) leaves the caller's dry block untouched.
+@budget(max_heap_allocs: 0)
+pub fn Filter.process(mut f: Filter, mut pcm: [f32], key: [f32]) fails { Error, wasm.Error } {
+    let channels = f.channels
+    if channels == 0 { fail Error.NotConfigured }
+    let n = pcm.len()
+    if n == 0 || n > MAX_FRAMES * channels || n % channels != 0 { fail Error.BadBlock }
+    if key.len() != 0 && key.len() != 2 * (n / channels) { fail Error.BadBlock }
+    f.channels = 0
+    begin(mut f)
+    let samples = lower_samples(mut f, pcm)?
+    let side = if key.len() == 0 { 0u64 } else { lower_samples(mut f, key)? }
+    let tag = if key.len() == 0 { 0u64 } else { 1u64 }
+    let api = f.api
+    invoke(mut f, api.process, [samples, n, tag, side, key.len()])?
+    let ret = f.vm.result(0)?
+    lift(mut f, ret, n)?
+    invoke(mut f, api.post_process, [ret])?
+    for i in 0..n { pcm[i] = f.scratch[i] }
+    f.channels = channels
+}
+
+/// A one-page scalar filter. Bump allocator; configure records its params
+/// at 0, logs "hi\n!", and uses data-get's None as its success tag. Process
+/// returns the key (or dry input), adjusting the length by word 52. Word
+/// 48 forces a trap in post-return, after the samples have been lifted.
+priv fn tiny_filter() -> Vec<u8> fails { Error } {
+    let bytes: Vec<u8> = []
+    for piece in [
+        "0061736d01000000",
+        "01230660047f7f7f7f017f60017f006000017f60057f7f7f7f7f017f60000060037f7f7f00",
+        "0246021969736f636173743a706c7567696e2f686f737440312e302e30036c6f670005",
+        "1969736f636173743a706c7567696e2f686f737440312e302e3008646174612d6765740005",
+        "030807000001020301040504010101010607017f014180040b",
+        "076b08066d656d6f727902000c636162695f7265616c6c6f63000209636f6e6669677572650003",
+        "13636162695f706f73745f636f6e6669677572650004076c6174656e637900050770726f636573730006",
+        "11636162695f706f73745f70726f6365737300070572657365740008",
+        "0a7f0711002300230020036a41076a41787124000b",
+        "2b004100200236020041042003360200410241e400410410004110410136020041e40041044110100141100b",
+        "02000b06004181f7020b2600410241e4004104100041202003200020021b3602004124200141342802006a36020041200b",
+        "0b0041302802000440000b0b02000b0b0b010041e4000b0468690a21",
+    ] {
+        let chunk = std.enc.hex_decode_vec(piece) ?? fail .BadComponent
+        bytes.push_bytes(chunk)
+    }
+    move bytes
+}
+
+test "lower every WIT variant; keep bounded log lines and process keyed blocks without allocation" {
+    let f = open(tiny_filter()?)?
+    let params: Vec<Param> = [
+        Param { name: "a", value: .Number(-6.5) },
+        Param { name: "b", value: .Integer(-3) },
+        Param { name: "c", value: .Flag(true) },
+        Param { name: "d", value: .Text("sound") },
+        Param { name: "e", value: .Color([0.5, 0.25, 0.125, 1.0]) },
+    ]
+    f.configure(2, params)?
+    assert f.latency()? == RATE
+    f.reset()?
+    let mem = f.vm.memory()
+    let base = std.bytes.load_u32_le(mem, 0).to_u64()
+    assert std.bytes.load_u32_le(mem, 4) == 5
+    for i in 0u64..5 { assert mem[base + 32 * i + 8] == i.to_u8() }
+    assert std.f64.from_bits(std.bytes.load_u64_le(mem, base + 16)) == -6.5
+    assert std.bytes.load_u64_le(mem, base + 48).to_i64() == -3
+    assert mem[base + 80] == 1
+    let text = std.bytes.load_u32_le(mem, base + 112).to_u64()
+    assert std.bytes.eq(mem[text..text + 5], b"sound")
+    assert std.f32.from_bits(std.bytes.load_u32_le(mem, base + 152)) == 0.125
+    let pcm: [f32; 2] = [0.25, 0.5]
+    let key: [f32; 2] = [0.75, -0.5]
+    f.process(mut pcm, [])?
+    assert pcm[0] == 0.25 && pcm[1] == 0.5
+    let before = std.perf.heap_allocs()
+    for _ in 0u64..25 { f.process(mut pcm, key)? }
+    assert std.perf.heap_allocs() == before
+    assert pcm[0] == 0.75 && pcm[1] == -0.5
+    let .Some(line) = f.log_line(19) else { assert false; return }
+    assert line.level == 2 && std.bytes.eq(line.message, b"hi !")
+    assert f.log_line(20) is .None
+    f.advance_log(1)
+    assert f.log_line(0) is .None
+}
+
+test "guest failures preserve dry samples even when the destructor traps" {
+    let raw = tiny_filter()?
+    let pcm: [f32; 2] = [0.25, 0.5]
+    for at in [48u64, 52, 56] {
+        let f = open(raw)?
+        f.configure(2, [])?
+        let flag = f.vm.region(at, 1)?
+        flag[0] = 1
+        let key: [f32; 2] = [0.75, if at == 56 { std.f32.from_bits(0x7fc00000) } else { -0.5 }]
+        let reason = try { f.process(mut pcm, key)?; 0u64 } catch {
+            wasm.Error.Unreachable => 48, Error.BadAbi => 52, Error.NonFinite => 56, _ => ?
+        }
+        assert reason == at && pcm[0] == 0.25 && pcm[1] == 0.5
+        assert f.channels == 0
+    }
+}
+
+test "refuse foreign imports and invalid component framing" {
+    let raw = tiny_filter()?
+    raw[49] = 'x'
+    let denied = try { let _ = open(raw)?; false } catch { wasm.Error.ImportDenied => true, _ => ? }
+    assert denied
+    for suffix in ["", "018000", "01080061736d01000000", "040100", "0108ffffffff", "07ffffffff10"] {
+        let bytes = std.enc.hex_decode_vec("0061736d0d000100$suffix")?
+        assert (try unwrap_component(bytes)).is_err()
+    }
+}
+
+test "limit finite output to the host's +36 dBFS ceiling and reject infinities" {
+    let f = open(tiny_filter()?)?
+    f.configure(2, [])?
+    let dry: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let hot = std.f32.from_bits(0x7f7fffff)
+    let key: [f32; 6] = [hot, -hot, 1.25, -0.0, 63.0, -63.0]
+    f.process(mut dry, key)?
+    assert dry[0].to_bits() == 0x427c6208 && dry[1].to_bits() == 0xc27c6208
+    assert dry[2] == 1.25 && dry[3].to_bits() == 0x80000000
+    assert dry[4] == 63.0 && dry[5] == -63.0
+    key[0] = 1.0
+    key[5] = std.f32.from_bits(0x7f800000)
+    let rejected = try { f.process(mut dry, key)?; false } catch { Error.NonFinite => true, _ => ? }
+    assert rejected && dry[0].to_bits() == 0x427c6208 && dry[5] == -63.0
+}
