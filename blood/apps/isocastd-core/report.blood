@@ -1,47 +1,111 @@
 namespace isocastd_core
 
-// Stored ZIP: report.json is deliberately an allowlist. Never collect the
-// raw setup, IPC requests, chat pages, logs, screen pixels or credentials.
-priv fn report_archive(body: [u8]) -> Vec<u8> {
-    let name = "report.json"
-    let crc = 0xffffffffu32
-    for byte in body {
-        crc ^= byte.to_u32()
-        for _ in 0..8 { crc = (crc >> 1) ^ (if (crc&1) != 0 { 0xedb88320u32 } else { 0u32 }) }
-    }
-    let fields: Vec<u8> = []
-    fields.push_u16_le(20)
-    fields.push_u16_le(0x0800)
-    fields.push_u16_le(0)
-    fields.push_u16_le(0)
-    fields.push_u16_le(33)
-    fields.push_u32_le(crc ^ 0xffffffff)
-    fields.push_u32_le(body.len().to_u32())
-    fields.push_u32_le(body.len().to_u32())
-    fields.push_u16_le(name.len().to_u16())
-    fields.push_u16_le(0)
+// Stored ZIP: allowlisted report files only. Never collect raw setup, IPC
+// requests, chat pages, logs, screen pixels or credentials.
+priv fn report_archive(files: [(str, str)]) -> Vec<u8> {
     let zip: Vec<u8> = []
-    zip.push_u32_le(0x04034b50)
-    zip.push_bytes(fields)
-    zip.push_bytes(name)
-    zip.push_bytes(body)
-    let offset = zip.len()
-    zip.push_u32_le(0x02014b50)
-    zip.push_u16_le(20)
-    zip.push_bytes(fields)
-    for _ in 0..3 { zip.push_u16_le(0) }
-    zip.push_u32_le(0)
-    zip.push_u32_le(0)
-    zip.push_bytes(name)
-    let size = zip.len()-offset
+    let cd: Vec<u8> = []
+    for (name, text) in files {
+        let body: [u8] = text
+        let crc = 0xffffffffu32
+        for byte in body {
+            crc ^= byte.to_u32()
+            for _ in 0..8 { crc = (crc >> 1) ^ (if (crc&1) != 0 { 0xedb88320u32 } else { 0u32 }) }
+        }
+        let fields: Vec<u8> = []
+        fields.push_u16_le(20)
+        fields.push_u16_le(0x0800)
+        fields.push_u16_le(0)
+        fields.push_u16_le(0)
+        fields.push_u16_le(33)
+        fields.push_u32_le(crc ^ 0xffffffff)
+        fields.push_u32_le(body.len().to_u32())
+        fields.push_u32_le(body.len().to_u32())
+        fields.push_u16_le(name.len().to_u16())
+        fields.push_u16_le(0)
+        let offset = zip.len().to_u32()
+        zip.push_u32_le(0x04034b50)
+        zip.push_bytes(fields)
+        zip.push_bytes(name)
+        zip.push_bytes(body)
+        cd.push_u32_le(0x02014b50)
+        cd.push_u16_le(0x0314)
+        cd.push_bytes(fields)
+        for _ in 0..3 { cd.push_u16_le(0) }
+        cd.push_u32_le(0o100600u32 << 16)
+        cd.push_u32_le(offset)
+        cd.push_bytes(name)
+    }
+    let cd_offset = zip.len().to_u32()
+    zip.push_bytes(cd)
     zip.push_u32_le(0x06054b50)
     zip.push_u32_le(0)
-    zip.push_u16_le(1)
-    zip.push_u16_le(1)
-    zip.push_u32_le(size.to_u32())
-    zip.push_u32_le(offset.to_u32())
+    zip.push_u16_le(files.len().to_u16())
+    zip.push_u16_le(files.len().to_u16())
+    zip.push_u32_le(cd.len().to_u32())
+    zip.push_u32_le(cd_offset)
     zip.push_u16_le(0)
     zip
+}
+
+// Match Rust's report redactor: strip URL userinfo, query and fragment, and
+// replace capability paths on web and streaming schemes with [redacted].
+priv fn redact_urls(text: str) -> str {
+    if !text.contains("://") { return text.clone() }
+    let out = std.text.with_capacity(text.len())
+    let i = 0u64
+    let copied = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if !std.text.is_ascii_alpha(b) { i += 1; continue }
+        if i > 0 {
+            let prev = text.byte(i-1)
+            if std.text.is_ascii_alnum(prev) || (prev is '+' | '.' | '-') { i += 1; continue }
+        }
+        let s_end = i+1
+        while s_end < text.len() {
+            let c = text.byte(s_end)
+            if !std.text.is_ascii_alnum(c) && !(c is '+' | '.' | '-') { break }
+            s_end += 1
+        }
+        if !text.matches_at(s_end, "://") { i = s_end; continue }
+        let at = s_end+3
+        while at < text.len() {
+            let c = text.byte(at)
+            if c <= 32 || (c is '"' | '\'' | '<' | '>' | '\\') { break }
+            at += 1
+        }
+        if at == s_end+3 { i = at; continue }
+        let scheme = text[i..s_end].clone()
+        let lower = scheme.ascii_lower_str()
+        let rest = text[s_end+3..at].clone()
+        let cut = rest.len()
+        for k in 0..rest.len() {
+            if rest.byte(k) is '?' | '#' { cut = k; break }
+        }
+        let head = rest[0..cut].clone()
+        let slash = head.len()
+        for k in 0..head.len() {
+            if head.byte(k) == '/' { slash = k; break }
+        }
+        let has_slash = slash < head.len()
+        let authority = head[0..slash].clone()
+        let path = if has_slash { head[slash+1..head.len()].clone() } else { "" }
+        let at_pos = authority.len()
+        for k in 0..authority.len() {
+            if authority.byte(k) == '@' { at_pos = k }
+        }
+        if at_pos < authority.len() { authority = authority[at_pos+1..authority.len()].clone() }
+        let private_path = !path.is_empty() && (lower is "http" | "https" | "rtmp" | "rtmps" | "ws" | "wss" | "rtsp" | "rtsps" | "srt")
+        out.push(text[copied..i])
+        out.push("$scheme://$authority")
+        if has_slash { out.push("/") }
+        if private_path { out.push("[redacted]") } else { out.push(path) }
+        copied = at
+        i = at
+    }
+    out.push(text[copied..text.len()])
+    out
 }
 
 // The description is the only free text in this report. Keep quoted paths
@@ -81,9 +145,60 @@ priv fn strict_description(text: str, key: [u8]) -> str {
     out
 }
 
+// Break triple backticks with a zero-width space inside quoted descriptions so
+// pasted fenced blocks cannot be mistaken for the top-level triage block.
+priv fn neutralize_fences(line: str) -> str {
+    if !line.contains("```") { return line.clone() }
+    let out = std.text.with_capacity(line.len()+4)
+    let i = 0u64
+    while i < line.len() {
+        if line.matches_at(i, "```") {
+            out.push("``\u{200b}`")
+            i += 3
+        } else {
+            let d = std.text.decode_char(line, i)
+            out.push(line[i..i+d.len])
+            i += d.len
+        }
+    }
+    out
+}
+
+priv fn quote_description(description: str) -> str {
+    if description.trim().is_empty() { return "> No description supplied." }
+    let out = ""
+    let line = ""
+    let first = true
+    let i = 0u64
+    while i <= description.len() {
+        let eol = i == description.len() || description.byte(i) == '\n' || description.byte(i) == '\r'
+        if eol {
+            if !first { out.push("\n") }
+            first = false
+            out.push("> ${neutralize_fences(line)}")
+            line.clear()
+            if i < description.len() && description.byte(i) == '\r' && i+1 < description.len() && description.byte(i+1) == '\n' {
+                i += 2
+            } else { i += 1 }
+            continue
+        }
+        let d = std.text.decode_char(description, i)
+        line.push(description[i..i+d.len])
+        i += d.len
+    }
+    out
+}
+
+priv struct IssueDoc { version: str, os: str, state: str, description: str, triage: str }
+
+priv fn build_issue_md(doc: IssueDoc) -> str {
+    let quoted = quote_description(doc.description)
+    "# Isocast bug report\n\nVersion: ${doc.version} \u{00b7} ${doc.os} \u{00b7} State: ${doc.state}\n\n## Description\n\n$quoted\n\n## Agent triage\n\n```json\n${doc.triage}\n```\n\nReview report.json in the report's zip. No media is included.\n"
+}
+
 priv fn report_redaction(strict: bool) -> std.json.Value {
-    let policy = if strict { "Credential scrubbing and per-report HMAC-SHA256 for paths in the description" }
-        else { "Credential scrubbing in the description" }
+    let policy = if strict { "Credential and capability-URL scrubbing and per-report HMAC-SHA256 for paths in the description" }
+        else { "Credential and capability-URL scrubbing in the description" }
     isocast.proto.object([("hash_paths", isocast.proto.value(strict)), ("policy", isocast.proto.string(policy))])
 }
 
@@ -98,8 +213,19 @@ test "strict reports hide quoted, home and drive paths, with fresh pseudonyms ac
     assert strict_description("no video", [1u8; 32]) == "no video"
 }
 
-priv fn bug_report(mut s: Server, caller: isocast.proto.Caller, p: std.json.Value) -> std.json.Value
+test "report URLs redact capability paths, userinfo and queries; ISSUE.md quotes descriptions and zips two files" {
+    assert redact_urls("see https://user:pw@example.org/a/b?k=1#x and https://example.org/") ==
+        "see https://example.org/[redacted] and https://example.org/"
+    let fake = "secret_stream_key"; assert redact_urls("rtmps://live.example/app/$fake") == "rtmps://live.example/[redacted]"
+    let md = build_issue_md(IssueDoc { version: "0.0.19 (abc)", os: "linux", state: "idle", description: "line 1\n```json\n{}", triage: "{\"schema\":1}" })
+    assert !md.contains("> ```json") && md.contains("> ``\u{200b}`json") && md.contains("\n```json\n{\"schema\":1}\n```\n")
+    let zip = report_archive([("ISSUE.md", md), ("report.json", "{\"schema\":1}")])
+    assert zip.len() > 100 && std.bytes.load_u16_le(zip, zip.len()-12) == 2u16
+}
+
+priv fn bug_report(mut s: Server, caller: isocast.proto.Caller, req: isocast.proto.Request) -> std.json.Value
     needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    let p = req.params
     let preview = isocast.proto.flag(p, "preview", false)
     let submit = isocast.proto.flag(p, "submit", false)
     if submit && !(caller is .LocalPerson { .. }) {
@@ -130,42 +256,66 @@ priv fn bug_report(mut s: Server, caller: isocast.proto.Caller, p: std.json.Valu
     if desc.len() > 16384 { fail isocast.proto.invalid("describe: limit is 16384 bytes") }
     let canvas = s.ctl.setup.canvas
     let strict = isocast.proto.flag(p, "hash_paths", false)
-    let description = scrub(s, desc)
+    let description = redact_urls(scrub(s, desc))
     if strict {
         let key = [0u8; 32]
         Host.random(mut key)
         description = strict_description(description, key)
         std.mem.volatile_zero(mut key)
     }
+    let commit = isocast.proto.text(identity(s.cfg.stamp), "commit", "unknown")
+    let raw_version = if commit == "unknown" { PRODUCT } else { "$PRODUCT ($commit)" }
+    let version = redact_urls(scrub(s, raw_version))
+    let os = redact_urls(scrub(s, s.cfg.os))
+    let state = if s.ctl.session.is_some() { "recording" } else if s.demand.running { "running" } else { "idle" }
     let report = isocast.proto.object([("describe", isocast.proto.string(description)),
+        ("version", isocast.proto.string(version)), ("os", isocast.proto.string(os)), ("state", isocast.proto.string(state)),
         ("width", isocast.proto.value(canvas.width)), ("height", isocast.proto.value(canvas.height)),
         ("fps", isocast.proto.value(canvas.fps)), ("source_count", isocast.proto.value(s.ctl.setup.sources.len())),
         ("metrics", isocast.proto.value(s.metrics))])
-    let body = redact.scrub_json_line(report.encode())
+    let body = redact_urls(redact.scrub_json_line(scrub(s, report.encode())))
+    let title = report_title_line(description, version)
+    let triage = isocast.proto.object([("schema", isocast.proto.value(1u64)),
+        ("title", isocast.proto.string(title)),
+        ("versions", isocast.proto.object([("version", isocast.proto.string(PRODUCT)), ("commit", isocast.proto.string(commit))])),
+        ("os", isocast.proto.string(os)), ("state", isocast.proto.string(state)),
+        ("canvas", isocast.proto.object([("width", isocast.proto.value(canvas.width)),
+            ("height", isocast.proto.value(canvas.height)), ("fps", isocast.proto.value(canvas.fps))])),
+        ("source_count", isocast.proto.value(s.ctl.setup.sources.len())),
+        ("metrics", isocast.proto.value(s.metrics))])
+    let triage_json = redact_urls(redact.scrub_json_line(scrub(s, triage.encode())))
+    let issue = redact_urls(scrub(s, build_issue_md(IssueDoc { version: version.clone(), os: os.clone(), state: state.clone(), description: description.clone(), triage: triage_json })))
+    if std.text.char_count(issue) >= 60000 { fail isocast.proto.invalid("bug_report: issue body exceeds 60000 characters") }
     if !s.key.expose().is_empty() {
         let seed = std.text.from_utf8_slice(s.key.expose()) ?? ""
-        let unsafe = seed.len() >= 4 && body.contains(seed)
+        let unsafe = seed.len() >= 4 && (body.contains(seed) || issue.contains(seed))
         std.text.zeroize(mut seed)
         if unsafe { fail isocast.proto.invalid("bug_report: redaction failed") }
     }
-    if isocast.proto.flag(p, "preview", false) {
-        if isocast.proto.flag(p, "submit", false) { fail isocast.proto.invalid("preview: cannot also submit") }
+    if preview {
+        if submit { fail isocast.proto.invalid("preview: cannot also submit") }
         let nonce = [0u8; 16]
         Host.random(mut nonce)
         s.preview_id = std.enc.hex_str(nonce)
+        s.report_issue = issue.clone()
         s.report_body = body.clone()
+        s.report_version = version.clone()
         s.report_strict = strict
-        return isocast.proto.object([("preview_id", isocast.proto.string(s.preview_id)), ("files", isocast.proto.array([isocast.proto.string("report.json")])),
-            ("file_sizes", isocast.proto.object([("report.json", isocast.proto.value(body.len()))])), ("archive", .Null),
-            ("issue_body", isocast.proto.string(body)), ("repository_url", .Null), ("redaction", report_redaction(strict))])
+        return isocast.proto.object([("preview_id", isocast.proto.string(s.preview_id)),
+            ("files", isocast.proto.array([isocast.proto.string("ISSUE.md"), isocast.proto.string("report.json")])),
+            ("file_sizes", isocast.proto.object([("ISSUE.md", isocast.proto.value(issue.len())),
+                ("report.json", isocast.proto.value(body.len()))])), ("archive", .Null),
+            ("issue_body", isocast.proto.string(issue)), ("repository_url", .Null), ("redaction", report_redaction(strict))])
     }
     if !isocast.proto.get(p, "preview_id").is_null() {
         if s.preview_id.is_empty() || s.preview_id != isocast.proto.text(p, "preview_id", "") { fail isocast.proto.invalid("preview_id: unknown or expired preview") }
         if strict && !s.report_strict { fail isocast.proto.invalid("hash_paths: request a strict preview first") }
         strict = s.report_strict
+        issue = s.report_issue.clone()
         body = s.report_body.clone()
+        version = s.report_version.clone()
     }
-    let bytes = report_archive(body)
+    let bytes = report_archive([("ISSUE.md", issue.clone()), ("report.json", body.clone())])
     if caller is .LocalPerson { .. } || (out_param.is_null() && !(caller is .Plugin { .. })) {
         std.sys.Fs.make_dir_all(dir) ?? fail isocast.proto.invalid("out: cannot create folder")
         dir = resolve_local_path(s, dir, "out")?
@@ -175,30 +325,39 @@ priv fn bug_report(mut s: Server, caller: isocast.proto.Caller, p: std.json.Valu
     let write = try mediaio.Storage.write_at(mut file, 0, bytes)
     mediaio.Storage.close(move file) ?? fail isocast.proto.invalid("out: archive close failed")
     if write is .Err(_) { fail isocast.proto.invalid("out: archive write failed") }
-    let result = isocast.proto.object([("archive", isocast.proto.string(path)), ("redaction", report_redaction(strict))])
-    if isocast.proto.flag(p, "submit", false) {
-        if Host.send_report(s.cfg.report_to, bytes) {
-            result = isocast.proto.merge_patch(result, isocast.proto.object([("submitted", isocast.proto.value(true))]))
-        } else {
-            result = isocast.proto.merge_patch(result, isocast.proto.object([("submit_error", isocast.proto.string("couldn't reach the local report service"))]))
-        }
+    let result = isocast.proto.object([("archive", isocast.proto.string(path)), ("issue_body", isocast.proto.string(issue)),
+        ("files", isocast.proto.array([isocast.proto.string("ISSUE.md"), isocast.proto.string("report.json")])),
+        ("file_sizes", isocast.proto.object([("ISSUE.md", isocast.proto.value(issue.len())),
+            ("report.json", isocast.proto.value(body.len()))])),
+        ("redaction", report_redaction(strict))])
+    if submit {
+        if s.submission.active { return with_submission(result, ReportReply { error: "report uploader busy" }) }
+        let job = ReportUpload { endpoint: s.cfg.report_to.clone(), issue, report: body, zip: bytes, version, os }
+        s.submission = Submission { active: true, client: if req.notification { 0 } else { req.client_id },
+            id: req.id.clone(), result, pending: .Some(job) }
+        return .Null
     }
     result
 }
 
 priv fn report_file(s: Server, p: std.json.Value) -> std.json.Value fails { isocast.proto.RpcError } {
     if s.preview_id.is_empty() || s.preview_id != isocast.proto.text(p, "preview_id", "") { fail isocast.proto.invalid("preview_id: unknown or expired preview") }
-    if isocast.proto.text(p, "file", "") != "report.json" { fail isocast.proto.invalid("file: choose a name from the preview file index") }
+    let name = isocast.proto.text(p, "file", "")
+    let content = match name {
+        "ISSUE.md" => s.report_issue.clone(),
+        "report.json" => s.report_body.clone(),
+        _ => fail isocast.proto.invalid("file: choose a name from the preview file index"),
+    }
     let offset = isocast.proto.number(p, "offset", 0)
     let limit = isocast.proto.number(p, "limit", 4096)
     if limit < 1 || limit > 16384 { fail isocast.proto.invalid("limit: expected 1..16384 bytes") }
-    let bytes: [u8] = s.report_body
+    let bytes: [u8] = content
     if offset > bytes.len() || (offset < bytes.len() && (bytes[offset]&192) == 128) { fail isocast.proto.invalid("offset: expected a UTF-8 byte boundary within this file") }
     let end = std.num.min(bytes.len(), offset+limit)
     while end > offset && end < bytes.len() && (bytes[end]&192) == 128 { end -= 1 }
     if end == offset && end < bytes.len() { fail isocast.proto.invalid("limit: too small for the next UTF-8 character") }
     let text = std.text.from_utf8_slice(bytes[offset..end]) ?? fail isocast.proto.invalid("file: invalid UTF-8")
-    isocast.proto.object([("file", isocast.proto.string("report.json")), ("content", isocast.proto.string(text)), ("total_bytes", isocast.proto.value(bytes.len())),
+    isocast.proto.object([("file", isocast.proto.string(name)), ("content", isocast.proto.string(text)), ("total_bytes", isocast.proto.value(bytes.len())),
         ("next_offset", if end < bytes.len() { isocast.proto.value(end) } else { .Null })])
 }
 

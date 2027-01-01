@@ -7,7 +7,14 @@
 #import <CoreMediaIO/CMIOSampleBuffer.h>
 #import <Security/Security.h>
 #import <SystemExtensions/SystemExtensions.h>
+#import <VideoToolbox/VideoToolbox.h>
 #include <dlfcn.h>
+#include <libproc.h>
+
+extern bool iso_relay_start(const char *folder, size_t folder_len, const char *exe, size_t exe_len);
+extern void iso_relay_stop(void);
+extern void iso_relay_write_orig(const char *msg, size_t len);
+extern size_t iso_relay_health_json(char *dst, size_t cap);
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <os/lock.h>
@@ -1376,6 +1383,7 @@ uint64_t iso_os_rpc(const uint8_t *name, size_t n, const uint8_t *json, size_t l
     @autoreleasepool {
         NSString *method = [[NSString alloc] initWithBytes:name length:n encoding:NSUTF8StringEncoding];
         if ([method isEqual:@"os_close"]) {
+            iso_relay_stop();
             stopCamera();
             if (vstGroup) dispatch_group_wait(vstGroup, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
             reconcileHosts(@[]);
@@ -1406,11 +1414,72 @@ uint64_t iso_os_rpc(const uint8_t *name, size_t n, const uint8_t *json, size_t l
             return 0;
         }
         NSDictionary *result;
-        if ([method isEqual:@"process_usage"]) {
+        if ([method isEqual:@"relay_start"]) {
+            NSString *folder = text(args[@"folder"]);
+            NSString *exe = text(args[@"exe"]);
+            const char *fp = folder.UTF8String;
+            const char *ep = exe.UTF8String;
+            bool ok = fp && ep && iso_relay_start(fp, strlen(fp), ep, strlen(ep));
+            result = @{@"ok": @(ok)};
+        }
+        else if ([method isEqual:@"stderr_orig"]) {
+            NSString *msg = text(args[@"message"]);
+            const char *mp = msg.UTF8String;
+            if (mp && mp[0]) iso_relay_write_orig(mp, strlen(mp));
+            result = @{@"ok": @YES};
+        }
+        else if ([method isEqual:@"native_relay_status"]) {
+            return (uint64_t)iso_relay_health_json((char *)dst, capacity);
+        }
+        else if ([method isEqual:@"machine_info"]) {
+            char brand[128] = {0};
+            size_t bsize = sizeof(brand) - 1;
+            NSString *chip = sysctlbyname("machdep.cpu.brand_string", brand, &bsize, NULL, 0) == 0 && brand[0]
+                ? [NSString stringWithUTF8String:brand] : @"unknown";
+            uint64_t mem = 0;
+            size_t msize = sizeof(mem);
+            double mem_gb = sysctlbyname("hw.memsize", &mem, &msize, NULL, 0) == 0
+                ? (double)mem / 1073741824.0 : 0.0;
+            uint32_t cores = (uint32_t)NSProcessInfo.processInfo.activeProcessorCount;
+            char osver[64] = {0};
+            size_t osize = sizeof(osver) - 1;
+            NSString *os_str = sysctlbyname("kern.osproductversion", osver, &osize, NULL, 0) == 0 && osver[0]
+                ? [NSString stringWithFormat:@"macOS %s", osver] : @"macOS";
+            NSMutableSet<NSString *> *hwSet = [NSMutableSet set];
+            CFArrayRef encList = NULL;
+            BOOL probed = NO;
+            if (VTCopyVideoEncoderList(NULL, &encList) == noErr && encList) {
+                probed = YES;
+                CFIndex count = CFArrayGetCount(encList);
+                for (CFIndex i = 0; i < count; ++i) {
+                    CFDictionaryRef dict = (CFDictionaryRef)CFArrayGetValueAtIndex(encList, i);
+                    if (!dict) continue;
+                    CFBooleanRef hw = (CFBooleanRef)CFDictionaryGetValue(dict, kVTVideoEncoderList_IsHardwareAccelerated);
+                    if (!hw || !CFBooleanGetValue(hw)) continue;
+                    CFStringRef disp = (CFStringRef)CFDictionaryGetValue(dict, kVTVideoEncoderList_DisplayName);
+                    if (disp && CFGetTypeID(disp) == CFStringGetTypeID()) {
+                        [hwSet addObject:(__bridge NSString *)disp];
+                    }
+                }
+                CFRelease(encList);
+            }
+            NSArray<NSString *> *hw = [hwSet.allObjects sortedArrayUsingSelector:@selector(compare:)];
+            result = @{@"chip": chip, @"memory_gb": @(mem_gb), @"cores": @(cores), @"os": os_str,
+                       @"hardware_encoders": hw, @"encoders_probed": @(probed)};
+        }
+        else if ([method isEqual:@"process_usage"]) {
             struct timespec cpu;
             if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu)) return 0;
-            result = @{@"cpu_us": @((uint64_t)cpu.tv_sec * 1000000 + cpu.tv_nsec / 1000),
-                       @"cores": @(NSProcessInfo.processInfo.activeProcessorCount)};
+            NSMutableDictionary *usage = [NSMutableDictionary dictionaryWithDictionary:@{
+                @"cpu_us": @((uint64_t)cpu.tv_sec * 1000000 + cpu.tv_nsec / 1000),
+                @"cores": @(NSProcessInfo.processInfo.activeProcessorCount),
+            }];
+            struct rusage_info_v4 ri;
+            memset(&ri, 0, sizeof ri);
+            if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&ri) == 0) {
+                usage[@"memory_bytes"] = @(ri.ri_phys_footprint);
+            }
+            result = usage;
         }
         else if ([method hasPrefix:@"virtual_camera_"]) result = cameraCall(method, args);
         else if ([method hasPrefix:@"vst3_"]) result = vstCall(method, args);

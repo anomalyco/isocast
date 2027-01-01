@@ -14,6 +14,7 @@
 #include <string.h>
 #include <wchar.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <math.h>
 #include "../../../pkg/frame/dxgi/include/blood_dxgi.h"
 
@@ -717,4 +718,547 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *out, size_t n) {
         }
     }
     return true;
+}
+
+// --- Atomic no-follow picture file handles & immutable D3D11 still textures ---
+enum { PIC_FILE_SLOTS = 16, STILL_POOL_SLOTS = 64, STILL_BIND_SLOTS = 32 };
+
+static SRWLOCK pic_file_lock = SRWLOCK_INIT;
+static HANDLE pic_handles[PIC_FILE_SLOTS];
+
+int64_t iso_picture_open(const uint8_t *path, size_t n, uint64_t max_bytes, uint64_t *size) {
+    WCHAR wpath[4096];
+    if (!path || n < 4 || n > 16384 || memchr(path, 0, n) || !size) return -1;
+    int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)path, (int)n, wpath, ARRAYSIZE(wpath) - 1);
+    if (len < 4 || wpath[1] != ':' || (wpath[2] != '\\' && wpath[2] != '/')) return -1;
+    wpath[len] = 0;
+    if (wcschr(wpath + 2, ':') || !local_drive(wpath)) return -1;
+    ClipFile *file = open_file(wpath, NULL, NULL);
+    if (!file) return -1;
+    if (file->size < 0 || (uint64_t)file->size > max_bytes) {
+        release_file(file);
+        return -1;
+    }
+    HANDLE h = file->handle;
+    uint64_t fsize = (uint64_t)file->size;
+    free(file);
+    int64_t handle = -1;
+    AcquireSRWLockExclusive(&pic_file_lock);
+    for (unsigned i = 0; i < PIC_FILE_SLOTS; ++i) {
+        if (!pic_handles[i]) {
+            pic_handles[i] = h;
+            handle = (int64_t)(i + 1u);
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&pic_file_lock);
+    if (handle < 0) { CloseHandle(h); return -1; }
+    *size = fsize;
+    return handle;
+}
+
+int64_t iso_picture_read(int64_t handle, uint8_t *dst, size_t n) {
+    if (handle < 1 || handle > PIC_FILE_SLOTS || (!dst && n)) return -1;
+    AcquireSRWLockShared(&pic_file_lock);
+    HANDLE h = pic_handles[handle - 1];
+    ReleaseSRWLockShared(&pic_file_lock);
+    if (!h) return -1;
+    if (!n) return 0;
+    DWORD want = n > (1u << 24) ? (1u << 24) : (DWORD)n;
+    DWORD got = 0;
+    if (!ReadFile(h, dst, want, &got, NULL)) return -1;
+    return (int64_t)got;
+}
+
+void iso_picture_close(int64_t handle) {
+    if (handle < 1 || handle > PIC_FILE_SLOTS) return;
+    AcquireSRWLockExclusive(&pic_file_lock);
+    HANDLE h = pic_handles[handle - 1];
+    pic_handles[handle - 1] = NULL;
+    ReleaseSRWLockExclusive(&pic_file_lock);
+    if (h) CloseHandle(h);
+}
+
+typedef struct {
+    uint64_t id;
+    ID3D11Texture2D *tex;
+    uint32_t w, h;
+} StillSlot;
+
+static SRWLOCK still_lock = SRWLOCK_INIT;
+static StillSlot still_pool[STILL_POOL_SLOTS];
+static uint64_t still_seq = 0;
+static _Thread_local uint64_t still_bound[STILL_BIND_SLOTS];
+
+uint64_t iso_still_stage(const uint8_t *pixels, size_t count, uint32_t w, uint32_t h, bool cacheable) {
+    (void)cacheable;
+    if (!pixels || !w || !h || w > 8192 || h > 8192 || (uint64_t)w * h > 67108864 ||
+        count != (size_t)w * h * 4u) return 0;
+    ID3D11Device *dev = NULL;
+    ID3D11DeviceContext *ctx = NULL;
+    if (blood_dxgi_acquire(0, &dev, &ctx)) return 0;
+    D3D11_TEXTURE2D_DESC desc = {w, h, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0},
+        D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+    D3D11_SUBRESOURCE_DATA data = {pixels, 4u * w, 0};
+    ID3D11Texture2D *tex = NULL;
+    bool ok = SUCCEEDED(ID3D11Device_CreateTexture2D(dev, &desc, &data, &tex)) && tex;
+    blood_dxgi_release();
+    if (!ok) return 0;
+    uint64_t id = 0;
+    AcquireSRWLockExclusive(&still_lock);
+    for (unsigned i = 0; i < STILL_POOL_SLOTS; ++i) {
+        if (!still_pool[i].id) {
+            still_seq += 1u;
+            id = (still_seq << 8) | (uint64_t)(i + 1u);
+            still_pool[i] = (StillSlot){ id, tex, w, h };
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&still_lock);
+    if (!id) ID3D11Texture2D_Release(tex);
+    return id;
+}
+
+bool iso_still_bind(uint32_t slot, uint64_t still_id, uint64_t token, uint32_t *w, uint32_t *h) {
+    if (slot == UINT32_MAX) {
+        for (unsigned i = 0; i < STILL_BIND_SLOTS; ++i) {
+            if (still_bound[i]) {
+                (void)blood_dxgi_unbind(still_bound[i]);
+                still_bound[i] = 0;
+            }
+        }
+        (void)blood_dxgi_free_bank(19200);
+        return true;
+    }
+    if (slot >= STILL_BIND_SLOTS) return false;
+    if (still_bound[slot]) {
+        (void)blood_dxgi_unbind(still_bound[slot]);
+        still_bound[slot] = 0;
+    }
+    if (!still_id) return true;
+    if (!token || !w || !h) return false;
+    unsigned idx = (unsigned)((still_id & 0xffu) - 1u);
+    if (idx >= STILL_POOL_SLOTS) return false;
+    ID3D11Texture2D *tex = NULL;
+    uint32_t sw = 0, sh = 0;
+    AcquireSRWLockShared(&still_lock);
+    if (still_pool[idx].id == still_id && still_pool[idx].tex) {
+        tex = still_pool[idx].tex;
+        ID3D11Texture2D_AddRef(tex);
+        sw = still_pool[idx].w;
+        sh = still_pool[idx].h;
+    }
+    ReleaseSRWLockShared(&still_lock);
+    if (!tex) return false;
+    int32_t rc = blood_dxgi_bind_external(token, tex);
+    ID3D11Texture2D_Release(tex);
+    if (rc != 0) return false;
+    still_bound[slot] = token;
+    *w = sw;
+    *h = sh;
+    return true;
+}
+
+void iso_still_drop(uint64_t still_id) {
+    if (!still_id) return;
+    unsigned idx = (unsigned)((still_id & 0xffu) - 1u);
+    if (idx >= STILL_POOL_SLOTS) return;
+    ID3D11Texture2D *tex = NULL;
+    AcquireSRWLockExclusive(&still_lock);
+    if (still_pool[idx].id == still_id) {
+        tex = still_pool[idx].tex;
+        still_pool[idx] = (StillSlot){0};
+    }
+    ReleaseSRWLockExclusive(&still_lock);
+    if (tex) ID3D11Texture2D_Release(tex);
+}
+
+// --- Out-of-process `--svg-render` child runner (Windows) ---
+// Job Object memory cap (768 MiB) + KILL_ON_JOB_CLOSE, explicit PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+// 1 MiB overlapped named reply pipe (wakes immediately on data; zero 10 ms sleeps per chunk),
+// SystemRoot passed in minimal environment, 5 s wall-clock timeout, instant TerminateJobObject on Stop.
+
+enum {
+    SVG_PROC_SLOTS = 8,
+    SVG_MAX_INPUT = 16u * 1024u * 1024u,
+    SVG_WALL_MS = 5000ULL,
+    SVG_MAX_MEM = 768ULL * 1024ULL * 1024ULL,
+    SVG_REPLY_PIPE_BUF = 1024u * 1024u,
+};
+
+static volatile LONG svg_pipe_seq = 0;
+
+typedef struct {
+    HANDLE wr;
+    uint8_t *buf;
+    size_t len;
+} SvgFeedArgs;
+
+static DWORD WINAPI svg_feed_thread(LPVOID param) {
+    SvgFeedArgs *a = (SvgFeedArgs *)param;
+    size_t off = 0;
+    while (off < a->len) {
+        DWORD chunk = (DWORD)((a->len - off) > 65536u ? 65536u : (a->len - off));
+        DWORD written = 0;
+        if (!WriteFile(a->wr, a->buf + off, chunk, &written, NULL) || written == 0) break;
+        off += (size_t)written;
+    }
+    CloseHandle(a->wr);
+    free(a->buf);
+    free(a);
+    return 0;
+}
+
+typedef struct {
+    bool in_use;
+    HANDLE job;
+    HANDLE proc;
+    HANDLE out_rd;
+    HANDLE ev;
+    HANDLE feeder;
+    OVERLAPPED ov;
+    bool read_pending;
+    uint8_t read_buf[65536];
+    size_t buf_off;
+    size_t buf_len;
+    ULONGLONG deadline_ms;
+} SvgProcSlot;
+
+static SRWLOCK svg_proc_lock = SRWLOCK_INIT;
+static SvgProcSlot svg_procs[SVG_PROC_SLOTS];
+
+static void svg_slot_kill_reap(SvgProcSlot *s) {
+    if (s->read_pending && s->out_rd) {
+        CancelIoEx(s->out_rd, &s->ov);
+        DWORD dummy = 0;
+        (void)GetOverlappedResult(s->out_rd, &s->ov, &dummy, TRUE);
+        s->read_pending = false;
+    }
+    if (s->job) {
+        TerminateJobObject(s->job, 1);
+    } else if (s->proc) {
+        TerminateProcess(s->proc, 1);
+    }
+    if (s->out_rd) { CloseHandle(s->out_rd); s->out_rd = NULL; }
+    if (s->ev) { CloseHandle(s->ev); s->ev = NULL; }
+    if (s->proc) {
+        WaitForSingleObject(s->proc, 5000);
+        CloseHandle(s->proc);
+        s->proc = NULL;
+    }
+    if (s->feeder) {
+        WaitForSingleObject(s->feeder, 5000);
+        CloseHandle(s->feeder);
+        s->feeder = NULL;
+    }
+    if (s->job) { CloseHandle(s->job); s->job = NULL; }
+    s->buf_off = 0;
+    s->buf_len = 0;
+}
+
+static bool svg_create_reply_pipe(HANDLE *out_rd, HANDLE *out_wr, HANDLE *ev_out) {
+    *out_rd = NULL;
+    *out_wr = NULL;
+    *ev_out = NULL;
+    WCHAR pipe_name[96];
+    LONG seq = InterlockedIncrement(&svg_pipe_seq);
+    swprintf(pipe_name, 96, L"\\\\.\\pipe\\isocast-svg-%lu-%ld", (unsigned long)GetCurrentProcessId(), (long)seq);
+    HANDLE rd = CreateNamedPipeW(
+        pipe_name,
+        PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+        1, SVG_REPLY_PIPE_BUF, SVG_REPLY_PIPE_BUF, 0, NULL);
+    if (rd == INVALID_HANDLE_VALUE) return false;
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!ev) { CloseHandle(rd); return false; }
+    OVERLAPPED conn_ov;
+    memset(&conn_ov, 0, sizeof conn_ov);
+    conn_ov.hEvent = ev;
+    BOOL c_ok = ConnectNamedPipe(rd, &conn_ov);
+    DWORD c_err = c_ok ? ERROR_SUCCESS : GetLastError();
+    if (!c_ok && c_err != ERROR_IO_PENDING && c_err != ERROR_PIPE_CONNECTED) {
+        CloseHandle(ev); CloseHandle(rd); return false;
+    }
+    SECURITY_ATTRIBUTES wr_sa = { sizeof wr_sa, NULL, TRUE };
+    HANDLE wr = CreateFileW(pipe_name, GENERIC_WRITE, 0, &wr_sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (wr == INVALID_HANDLE_VALUE) {
+        if (c_err == ERROR_IO_PENDING) {
+            CancelIoEx(rd, &conn_ov);
+            DWORD dummy = 0;
+            (void)GetOverlappedResult(rd, &conn_ov, &dummy, TRUE);
+        }
+        CloseHandle(ev); CloseHandle(rd); return false;
+    }
+    if (c_err == ERROR_IO_PENDING) {
+        DWORD dummy = 0;
+        if (!GetOverlappedResult(rd, &conn_ov, &dummy, TRUE)) {
+            CloseHandle(wr); CloseHandle(ev); CloseHandle(rd); return false;
+        }
+    }
+    ResetEvent(ev);
+    *out_rd = rd;
+    *out_wr = wr;
+    *ev_out = ev;
+    return true;
+}
+
+int64_t iso_svg_spawn(const uint8_t *exe, size_t exe_len, uint32_t req_w, uint32_t req_h,
+                      const uint8_t *data, size_t data_len) {
+    if (!exe || exe_len == 0 || exe_len > 32000 || !data || data_len == 0 || data_len > SVG_MAX_INPUT) {
+        return -1;
+    }
+    if (memchr(exe, '\0', exe_len) != NULL) return -1;
+    int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)exe, (int)exe_len, NULL, 0);
+    if (wlen <= 0 || wlen >= 32000) return -1;
+    WCHAR *wexe = (WCHAR *)malloc(((size_t)wlen + 1u) * sizeof(WCHAR));
+    WCHAR *cmdline = (WCHAR *)malloc(((size_t)wlen + 32u) * sizeof(WCHAR));
+    if (!wexe || !cmdline) { free(wexe); free(cmdline); return -1; }
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)exe, (int)exe_len, wexe, wlen);
+    wexe[wlen] = 0;
+    cmdline[0] = L'"';
+    memcpy(cmdline + 1, wexe, (size_t)wlen * sizeof(WCHAR));
+    static const WCHAR suffix[] = L"\" --svg-render";
+    memcpy(cmdline + 1 + wlen, suffix, sizeof suffix);
+
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    if (!job) { free(wexe); free(cmdline); return -1; }
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION jli;
+    memset(&jli, 0, sizeof jli);
+    jli.BasicLimitInformation.LimitFlags =
+        JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    jli.ProcessMemoryLimit = (SIZE_T)SVG_MAX_MEM;
+    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jli, sizeof jli)) {
+        CloseHandle(job); free(wexe); free(cmdline); return -1;
+    }
+
+    HANDLE in_rd = NULL, in_wr = NULL, out_rd = NULL, out_wr = NULL, ev = NULL, nul_err = INVALID_HANDLE_VALUE;
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, FALSE };
+    if (!CreatePipe(&in_rd, &in_wr, &sa, 65536) || !svg_create_reply_pipe(&out_rd, &out_wr, &ev)) {
+        if (in_rd) CloseHandle(in_rd);
+        if (in_wr) CloseHandle(in_wr);
+        if (out_rd) CloseHandle(out_rd);
+        if (out_wr) CloseHandle(out_wr);
+        if (ev) CloseHandle(ev);
+        CloseHandle(job); free(wexe); free(cmdline); return -1;
+    }
+    SECURITY_ATTRIBUTES nul_sa = { sizeof nul_sa, NULL, TRUE };
+    nul_err = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                          &nul_sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (nul_err == INVALID_HANDLE_VALUE ||
+        !SetHandleInformation(in_rd, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) ||
+        !SetHandleInformation(out_wr, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)) {
+        if (nul_err != INVALID_HANDLE_VALUE) CloseHandle(nul_err);
+        CloseHandle(in_rd); CloseHandle(in_wr); CloseHandle(out_rd); CloseHandle(out_wr); CloseHandle(ev);
+        CloseHandle(job); free(wexe); free(cmdline); return -1;
+    }
+
+    // Minimal environment: forward only SystemRoot so Windows system DLLs load reliably without leaking secrets.
+    WCHAR min_env[4128];
+    WCHAR sysroot[4096];
+    DWORD sr_len = GetEnvironmentVariableW(L"SystemRoot", sysroot, 4096);
+    if (sr_len > 0 && sr_len < 4096) {
+        static const WCHAR sr_key[] = L"SystemRoot=";
+        size_t klen = 11;
+        memcpy(min_env, sr_key, klen * sizeof(WCHAR));
+        memcpy(min_env + klen, sysroot, (size_t)sr_len * sizeof(WCHAR));
+        min_env[klen + sr_len] = 0;
+        min_env[klen + sr_len + 1] = 0;
+    } else {
+        min_env[0] = 0;
+        min_env[1] = 0;
+    }
+
+    HANDLE inherit_list[3] = { in_rd, out_wr, nul_err };
+    SIZE_T attr_size = 0;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &attr_size);
+    LPPROC_THREAD_ATTRIBUTE_LIST attr_list = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(attr_size);
+    STARTUPINFOEXW si;
+    memset(&si, 0, sizeof si);
+    si.StartupInfo.cb = sizeof si;
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = in_rd;
+    si.StartupInfo.hStdOutput = out_wr;
+    si.StartupInfo.hStdError = nul_err;
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof pi);
+
+    bool spawned = false;
+    if (attr_list && InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size)) {
+        if (UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                      inherit_list, sizeof inherit_list, NULL, NULL)) {
+            si.lpAttributeList = attr_list;
+            if (CreateProcessW(wexe, cmdline, NULL, NULL, TRUE,
+                               CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+                               min_env, NULL, &si.StartupInfo, &pi)) {
+                spawned = true;
+            }
+        }
+        DeleteProcThreadAttributeList(attr_list);
+    }
+    free(attr_list);
+    free(wexe);
+    free(cmdline);
+    CloseHandle(in_rd);
+    CloseHandle(out_wr);
+    CloseHandle(nul_err);
+    if (!spawned) {
+        CloseHandle(in_wr); CloseHandle(out_rd); CloseHandle(ev); CloseHandle(job);
+        return -1;
+    }
+    if (!AssignProcessToJobObject(job, pi.hProcess)) {
+        TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        CloseHandle(in_wr); CloseHandle(out_rd); CloseHandle(ev); CloseHandle(job);
+        return -1;
+    }
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
+
+    uint8_t *buf = (uint8_t *)malloc(16 + data_len);
+    SvgFeedArgs *fa = (SvgFeedArgs *)malloc(sizeof *fa);
+    if (!buf || !fa) {
+        free(buf); free(fa);
+        TerminateJobObject(job, 1);
+        WaitForSingleObject(pi.hProcess, 5000);
+        CloseHandle(pi.hProcess); CloseHandle(in_wr); CloseHandle(out_rd); CloseHandle(ev); CloseHandle(job);
+        return -1;
+    }
+    buf[0] = 'I'; buf[1] = 'S'; buf[2] = 'V'; buf[3] = 'G';
+    buf[4] = (uint8_t)(req_w & 0xffu);
+    buf[5] = (uint8_t)((req_w >> 8) & 0xffu);
+    buf[6] = (uint8_t)((req_w >> 16) & 0xffu);
+    buf[7] = (uint8_t)((req_w >> 24) & 0xffu);
+    buf[8] = (uint8_t)(req_h & 0xffu);
+    buf[9] = (uint8_t)((req_h >> 8) & 0xffu);
+    buf[10] = (uint8_t)((req_h >> 16) & 0xffu);
+    buf[11] = (uint8_t)((req_h >> 24) & 0xffu);
+    uint32_t dlen = (uint32_t)data_len;
+    buf[12] = (uint8_t)(dlen & 0xffu);
+    buf[13] = (uint8_t)((dlen >> 8) & 0xffu);
+    buf[14] = (uint8_t)((dlen >> 16) & 0xffu);
+    buf[15] = (uint8_t)((dlen >> 24) & 0xffu);
+    memcpy(buf + 16, data, data_len);
+    fa->wr = in_wr;
+    fa->buf = buf;
+    fa->len = 16 + data_len;
+    HANDLE feeder = CreateThread(NULL, 0, svg_feed_thread, fa, 0, NULL);
+    if (!feeder) {
+        free(buf); free(fa);
+        TerminateJobObject(job, 1);
+        WaitForSingleObject(pi.hProcess, 5000);
+        CloseHandle(pi.hProcess); CloseHandle(in_wr); CloseHandle(out_rd); CloseHandle(ev); CloseHandle(job);
+        return -1;
+    }
+
+    int64_t slot_id = -1;
+    AcquireSRWLockExclusive(&svg_proc_lock);
+    for (int i = 0; i < SVG_PROC_SLOTS; ++i) {
+        if (!svg_procs[i].in_use) {
+            memset(&svg_procs[i], 0, sizeof svg_procs[i]);
+            svg_procs[i].in_use = true;
+            svg_procs[i].job = job;
+            svg_procs[i].proc = pi.hProcess;
+            svg_procs[i].out_rd = out_rd;
+            svg_procs[i].ev = ev;
+            svg_procs[i].feeder = feeder;
+            svg_procs[i].deadline_ms = GetTickCount64() + SVG_WALL_MS;
+            slot_id = i;
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&svg_proc_lock);
+    if (slot_id < 0) {
+        SvgProcSlot tmp;
+        memset(&tmp, 0, sizeof tmp);
+        tmp.in_use = true; tmp.job = job; tmp.proc = pi.hProcess;
+        tmp.out_rd = out_rd; tmp.ev = ev; tmp.feeder = feeder;
+        svg_slot_kill_reap(&tmp);
+    }
+    return slot_id;
+}
+
+static int64_t svg_finish_eof(SvgProcSlot *s) {
+    if (s->out_rd) { CloseHandle(s->out_rd); s->out_rd = NULL; }
+    if (s->ev) { CloseHandle(s->ev); s->ev = NULL; }
+    DWORD code = 1;
+    if (s->proc) {
+        if (WaitForSingleObject(s->proc, 50) != WAIT_OBJECT_0) {
+            if (s->job) TerminateJobObject(s->job, 1);
+            WaitForSingleObject(s->proc, 5000);
+        }
+        GetExitCodeProcess(s->proc, &code);
+        CloseHandle(s->proc); s->proc = NULL;
+    }
+    if (s->feeder) { WaitForSingleObject(s->feeder, 5000); CloseHandle(s->feeder); s->feeder = NULL; }
+    if (s->job) { CloseHandle(s->job); s->job = NULL; }
+    return (code == 0) ? -1 : -2;
+}
+
+int64_t iso_svg_poll(int64_t handle, uint8_t *dst, size_t cap) {
+    if (handle < 0 || handle >= SVG_PROC_SLOTS || !dst || cap == 0) return -2;
+    SvgProcSlot *s = &svg_procs[handle];
+    if (!s->in_use) return -2;
+    if (s->buf_off < s->buf_len) {
+        size_t avail = s->buf_len - s->buf_off;
+        size_t take = avail < cap ? avail : cap;
+        memcpy(dst, s->read_buf + s->buf_off, take);
+        s->buf_off += take;
+        if (s->buf_off >= s->buf_len) { s->buf_off = 0; s->buf_len = 0; }
+        return (int64_t)take;
+    }
+    if (!s->out_rd) return -2;
+    if (GetTickCount64() >= s->deadline_ms) {
+        svg_slot_kill_reap(s);
+        return -2;
+    }
+    if (!s->read_pending) {
+        memset(&s->ov, 0, sizeof s->ov);
+        s->ov.hEvent = s->ev;
+        ResetEvent(s->ev);
+        DWORD want = (DWORD)(cap < sizeof s->read_buf ? cap : sizeof s->read_buf);
+        DWORD got = 0;
+        if (ReadFile(s->out_rd, s->read_buf, want, &got, &s->ov)) {
+            if (got == 0) return svg_finish_eof(s);
+            size_t take = (size_t)got < cap ? (size_t)got : cap;
+            memcpy(dst, s->read_buf, take);
+            if (take < (size_t)got) { s->buf_off = take; s->buf_len = (size_t)got; }
+            return (int64_t)take;
+        }
+        DWORD err = GetLastError();
+        if (err == ERROR_IO_PENDING) {
+            s->read_pending = true;
+        } else if (err == ERROR_BROKEN_PIPE || err == ERROR_HANDLE_EOF || err == ERROR_PIPE_NOT_CONNECTED) {
+            return svg_finish_eof(s);
+        } else {
+            svg_slot_kill_reap(s);
+            return -2;
+        }
+    }
+    DWORD w = WaitForSingleObject(s->ev, 10);
+    if (w == WAIT_TIMEOUT) return 0;
+    s->read_pending = false;
+    DWORD got = 0;
+    if (!GetOverlappedResult(s->out_rd, &s->ov, &got, FALSE)) {
+        DWORD err = GetLastError();
+        if (err == ERROR_BROKEN_PIPE || err == ERROR_HANDLE_EOF || err == ERROR_PIPE_NOT_CONNECTED) {
+            return svg_finish_eof(s);
+        }
+        svg_slot_kill_reap(s);
+        return -2;
+    }
+    if (got == 0) return svg_finish_eof(s);
+    size_t take = (size_t)got < cap ? (size_t)got : cap;
+    memcpy(dst, s->read_buf, take);
+    if (take < (size_t)got) { s->buf_off = take; s->buf_len = (size_t)got; }
+    return (int64_t)take;
+}
+
+void iso_svg_close(int64_t handle) {
+    if (handle < 0 || handle >= SVG_PROC_SLOTS) return;
+    AcquireSRWLockExclusive(&svg_proc_lock);
+    if (svg_procs[handle].in_use) {
+        svg_slot_kill_reap(&svg_procs[handle]);
+        svg_procs[handle].in_use = false;
+    }
+    ReleaseSRWLockExclusive(&svg_proc_lock);
 }

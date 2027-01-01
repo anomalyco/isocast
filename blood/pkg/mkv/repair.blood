@@ -1,0 +1,1059 @@
+/// Seek-based recovery and live finalization for Isocast Matroska recordings.
+/// Reads bounded 64 KiB windows, skips media payloads by length without
+/// scanning for sync bytes, and finalizes interrupted live Segments without
+/// truncating or mutating foreign Matroska files.
+namespace mkv
+
+priv const REPAIR_WINDOW: u64 = 65_536
+priv const HEADER_WINDOW: u64 = 256
+priv const MAX_MKV_OFFSET: u64 = 0x7fff_ffff_ffff_ffff
+priv const MAX_MKV_BLOCKS: u64 = 64_000_000
+priv const MAX_MKV_ELEMENTS: u64 = 128_000_000
+
+@derive(Copy, Eq, Show)
+pub struct ReadReq {
+    pub offset: u64
+    pub len: u64
+    pub ticket: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum RepairPlan.State { Empty, Complete, Finalize }
+
+@derive(Copy, Show)
+pub struct TrackReport {
+    pub number: u64
+    pub video: bool
+    pub samples: u64
+    pub keyframes: u64
+    pub seconds: f64
+}
+
+@derive(Copy, Eq, Show)
+pub struct RepairPlan.Stats {
+    pub clusters: u64
+    pub blocks: u64
+    pub keyframes: u64
+    pub committed_end: u64
+    pub unverified_tail: bool
+}
+
+pub struct RepairPlan {
+    pub ops: Vec<IoOp>
+    pub state: RepairPlan.State
+    pub stats: RepairPlan.Stats
+    pub tracks: Vec<TrackReport> = []
+}
+
+priv fn fmt_mkv_seconds_3(seconds: f64) -> str {
+    let clamped = if !seconds.is_finite() || seconds <= 0.0 { 0.0 }
+        else if seconds > 9_000_000_000_000.0 { 9_000_000_000_000.0 } else { seconds }
+    let ms = (clamped * 1000.0 + 0.5).to_u64()
+    let whole = ms / 1000
+    let frac = ms % 1000
+    let d0 = frac / 100
+    let d1 = (frac / 10) % 10
+    let d2 = frac % 10
+    "$whole.$d0$d1$d2"
+}
+
+pub fn RepairPlan.pictures(p: RepairPlan) -> Option<u64> {
+    if p.tracks.is_empty() { return .None }
+    let total = 0u64
+    for t in p.tracks { if t.video { total = total.saturating_add(t.samples) } }
+    .Some(total)
+}
+
+pub fn RepairPlan.longest(p: RepairPlan) -> Option<f64> {
+    let best: Option<f64> = .None
+    for t in p.tracks {
+        if t.samples == 0 || !t.seconds.is_finite() { continue }
+        best = match best { .Some(cur) => .Some(std.num.max(cur, t.seconds)), .None => .Some(t.seconds) }
+    }
+    best
+}
+
+pub fn RepairPlan.shortest(p: RepairPlan) -> Option<f64> {
+    let best: Option<f64> = .None
+    for t in p.tracks {
+        if t.samples == 0 || !t.seconds.is_finite() { continue }
+        best = match best { .Some(cur) => .Some(std.num.min(cur, t.seconds)), .None => .Some(t.seconds) }
+    }
+    best
+}
+
+pub fn RepairPlan.video_seconds(p: RepairPlan) -> Option<f64> {
+    for t in p.tracks {
+        if t.video && t.samples > 0 && t.seconds.is_finite() { return .Some(t.seconds) }
+    }
+    .None
+}
+
+pub fn RepairPlan.summary(p: RepairPlan) -> str {
+    let parts: Vec<str> = []
+    for t in p.tracks {
+        if t.video && t.samples == 0 { parts.push("left out: video (no picture)") }
+        else if !t.video && t.samples == 0 { parts.push("left out: audio (no packet)") }
+        else if t.video { parts.push("video ${t.samples} pictures (${fmt_mkv_seconds_3(t.seconds)} s)") }
+        else { parts.push("audio ${fmt_mkv_seconds_3(t.seconds)} s") }
+    }
+    if p.stats.unverified_tail { parts.push("left out: unverified tail (may contain media)") }
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push("; ") }
+        out.push(parts[i])
+    }
+    out
+}
+
+/// True when the leading bytes begin with an EBML header ID.
+pub fn is_mkv_header(bytes: [u8]) -> bool {
+    bytes.len() >= 4 && bytes[0] == 0x1a && bytes[1] == 0x45 && bytes[2] == 0xdf && bytes[3] == 0xa3
+}
+
+/// Fast prefix check for orphan scanning: true only when the leading bytes show
+/// an EBML Matroska header followed by an unknown-size Segment.
+pub fn is_live_mkv_prefix(bytes: [u8]) -> bool {
+    if !is_mkv_header(bytes) || bytes.len() < 16 { return false }
+    let ebml_sz = read_vint(bytes[4..bytes.len()], .Size) ?? return false
+    if ebml_sz.unknown { return false }
+    let seg_at = 4 + ebml_sz.width + ebml_sz.value
+    if seg_at > bytes.len() || bytes.len() - seg_at < 12 { return false }
+    let seg_id = read_vint(bytes[seg_at..bytes.len()], .Id) ?? return false
+    if seg_id.value != SEGMENT { return false }
+    let seg_sz = read_vint(bytes[seg_at + seg_id.width..bytes.len()], .Size) ?? return false
+    seg_sz.unknown
+}
+
+/// Fast prefix check: true when EBML is followed by a finite Segment that fits the file.
+pub fn is_finished_mkv_prefix(bytes: [u8], file_len: u64) -> bool {
+    if !is_mkv_header(bytes) || bytes.len() < 16 { return false }
+    let ebml_sz = read_vint(bytes[4..bytes.len()], .Size) ?? return false
+    if ebml_sz.unknown { return false }
+    let seg_at = 4 + ebml_sz.width + ebml_sz.value
+    if seg_at > bytes.len() || bytes.len() - seg_at < 6 { return false }
+    let seg_id = read_vint(bytes[seg_at..bytes.len()], .Id) ?? return false
+    if seg_id.value != SEGMENT { return false }
+    let seg_sz = read_vint(bytes[seg_at + seg_id.width..bytes.len()], .Size) ?? return false
+    if seg_sz.unknown { return false }
+    let body_at = seg_at + seg_id.width + seg_sz.width
+    body_at <= file_len && seg_sz.value <= file_len - body_at
+}
+
+priv struct TrackState {
+    pub number: u64 = 0
+    pub video: bool = false
+    pub codec_id: str = ""
+    pub default_duration_ns: u64 = 0
+    pub codec_delay_ns: u64 = 0
+    pub sample_rate: f64 = 0.0
+    pub samples: u64 = 0
+    pub keyframes: u64 = 0
+    pub has_pts: bool = false
+    pub last_pts_ns: i64 = 0
+    pub last_step_ns: i64 = 0
+    pub max_end_ns: i64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum MkvPhase {
+    EbmlHead, EbmlBody,
+    SegHead,
+    TopElem,
+    InfoBody,
+    TracksBody,
+    ClusterElem,
+    ClusterTs,
+    SimpleHead,
+    GroupElem,
+    GroupBlockHead,
+    GroupScalar,
+    Done, Failed,
+}
+
+@derive(Copy)
+priv struct ElemHead {
+    pub id: u64
+    pub size: Vint
+    pub body_at: u64
+    pub elem_end: u64
+    pub truncated: bool
+}
+
+pub struct RepairReader {
+    priv len: u64
+    priv max_blocks: u64
+    priv max_elements: u64
+    priv req: ReadReq
+    priv phase: MkvPhase
+    priv win_off: u64
+    priv win: Vec<u8>
+    priv pos: u64
+    priv elements: u64
+    priv profile: Option<Profile>
+    priv writing_app: str
+    priv scale_ns: u64
+    priv duration_ticks: Option<f64>
+    priv segment_size_at: u64
+    priv segment_size_width: u64
+    priv segment_unknown: bool
+    priv segment_offset: u64
+    priv segment_end: u64
+    priv segment_past_eof: bool
+    priv truncated: bool
+    priv seek_slot_ok: bool
+    priv info_rel: u64
+    priv tracks_rel: u64
+    priv duration_slot_at: u64
+    priv has_info: bool
+    priv has_tracks: bool
+    priv tracks: Vec<TrackState>
+    priv has_video: bool
+    priv body_target: u64
+    priv body_end: u64
+    priv body_buf: Vec<u8>
+    // Active Cluster state
+    priv cluster_at: u64
+    priv cluster_size_width: u64
+    priv cluster_unknown: bool
+    priv cluster_truncated: bool
+    priv cluster_limit: u64
+    priv cluster_has_ts: bool
+    priv cluster_ts: u64
+    priv cluster_blocks: u64
+    priv cluster_valid_end: u64
+    priv cluster_cued: bool
+    // Active BlockGroup state
+    priv group_end: u64
+    priv group_has_block: bool
+    priv group_track: u64
+    priv group_delta: i64
+    priv group_has_dur: bool
+    priv group_dur_ticks: u64
+    priv group_padding_ns: i64
+    priv group_has_ref: bool
+    priv scalar_id: u64
+    priv scalar_len: u64
+    priv block_end: u64
+    priv block_head_len: u64
+    // Accumulated committed media state
+    priv clusters: u64
+    priv blocks: u64
+    priv keyframes: u64
+    priv valid_end: u64
+    priv last_cluster_at: u64
+    priv last_cluster_unknown: bool
+    priv last_cluster_size_width: u64
+    priv last_cluster_end: u64
+    priv cues: Vec<Cue>
+}
+
+pub fn RepairReader.new(len: u64) -> RepairReader fails { Error } {
+    RepairReader.with_limits(len, MAX_MKV_BLOCKS, MAX_MKV_ELEMENTS)?
+}
+
+pub fn RepairReader.with_limits(len: u64, max_blocks: u64, max_elements: u64) -> RepairReader fails { Error } {
+    if len > MAX_MKV_OFFSET { fail bad("length", "exceeds signed file offsets") }
+    let init_len = std.num.min(len, HEADER_WINDOW)
+    RepairReader {
+        len, max_blocks, max_elements,
+        req: ReadReq { offset: 0, len: init_len, ticket: 1 },
+        phase: if len == 0 { MkvPhase.Done } else { MkvPhase.EbmlHead },
+        win_off: 0, win: [], pos: 0, elements: 0,
+        profile: .None, writing_app: "", scale_ns: 1_000_000, duration_ticks: .None,
+        segment_size_at: 0, segment_size_width: 0, segment_unknown: false,
+        segment_offset: 0, segment_end: 0, segment_past_eof: false, truncated: false,
+        seek_slot_ok: false, info_rel: 0, tracks_rel: 0, duration_slot_at: 0,
+        has_info: false, has_tracks: false, tracks: [], has_video: false,
+        body_target: 0, body_end: 0, body_buf: [],
+        cluster_at: 0, cluster_size_width: 0, cluster_unknown: false, cluster_truncated: false,
+        cluster_limit: 0, cluster_has_ts: false, cluster_ts: 0, cluster_blocks: 0,
+        cluster_valid_end: 0, cluster_cued: false,
+        group_end: 0, group_has_block: false, group_track: 0, group_delta: 0,
+        group_has_dur: false, group_dur_ticks: 0, group_padding_ns: 0, group_has_ref: false,
+        scalar_id: 0, scalar_len: 0, block_end: 0, block_head_len: 0,
+        clusters: 0, blocks: 0, keyframes: 0, valid_end: 0,
+        last_cluster_at: 0, last_cluster_unknown: false, last_cluster_size_width: 0,
+        last_cluster_end: 0, cues: [],
+    }
+}
+
+pub fn RepairReader.next_request(r: RepairReader) -> Option<ReadReq> {
+    if r.phase == .Done || r.phase == .Failed { .None } else { .Some(r.req) }
+}
+
+priv fn mkv_have(r: RepairReader, at: u64, need: u64) -> bool {
+    if need == 0 { return true }
+    let wend = r.win_off + r.win.len()
+    at >= r.win_off && at <= wend && need <= wend - at
+}
+
+priv fn mkv_need_cap(mut r: RepairReader, at: u64, need: u64, cap: u64) -> bool {
+    if mkv_have(r, at, need) { return true }
+    if at >= r.len { return false }
+    let want = std.num.min(REPAIR_WINDOW, std.num.max(need, cap))
+    let n = std.num.min(want, r.len - at)
+    r.req = ReadReq { offset: at, len: n, ticket: r.req.ticket + 1 }
+    false
+}
+
+priv fn mkv_need(mut r: RepairReader, at: u64, need: u64) -> bool {
+    mkv_need_cap(mut r, at, need, HEADER_WINDOW)
+}
+
+priv fn mkv_need_body(mut r: RepairReader, at: u64, need: u64) -> bool {
+    mkv_need_cap(mut r, at, need, REPAIR_WINDOW)
+}
+
+priv fn mkv_slice(r: RepairReader, at: u64, n: u64) -> [u8] from { r } {
+    let start = at - r.win_off
+    r.win.view_of()[start..start + n]
+}
+
+priv fn mkv_parse_head(bytes: [u8], at: u64, limit: u64) -> Option<ElemHead> {
+    if bytes.is_empty() { return .None }
+    let id_w = width(bytes[0]) ?? return .None
+    if id_w > 4 || bytes.len() < id_w + 1 { return .None }
+    let id = read_vint(bytes[0..id_w], .Id) ?? return .None
+    let sz_w = width(bytes[id_w]) ?? return .None
+    if bytes.len() < id_w + sz_w { return .None }
+    let sz = read_vint(bytes[id_w..id_w + sz_w], .Size) ?? return .None
+    let body_at = at + id_w + sz_w
+    if body_at > limit { return .None }
+    if sz.unknown {
+        return .Some(ElemHead { id: id.value, size: sz, body_at, elem_end: limit, truncated: false })
+    }
+    let avail = limit - body_at
+    if sz.value > avail {
+        return .Some(ElemHead { id: id.value, size: sz, body_at, elem_end: limit, truncated: true })
+    }
+    .Some(ElemHead { id: id.value, size: sz, body_at, elem_end: body_at + sz.value, truncated: false })
+}
+
+priv fn mkv_parse_ebml_body(mut r: RepairReader, data: [u8]) fails { Error } {
+    let p = 0u64
+    let count = 0u64
+    while p < data.len() {
+        if count >= 256 { fail bad("EBML", "too many elements") }
+        let .Some(h) = mkv_parse_head(data[p..data.len()], p, data.len()) else { fail bad("EBML", "invalid child") }
+        if h.size.unknown || h.truncated { fail bad("EBML", "truncated child") }
+        if h.id == 0x4282 {
+            if h.size.value > MAX_TEXT { fail bad("DocType", "too long") }
+            let name = read_text(data[h.body_at..h.elem_end])?
+            r.profile = match name {
+                "matroska" => .Some(.Matroska), "webm" => .Some(.WebM),
+                _ => fail bad("DocType", "expected matroska or webm"),
+            }
+        }
+        p = h.elem_end; count += 1
+    }
+    if r.profile.is_none() { fail bad("DocType", "missing") }
+}
+
+priv fn mkv_parse_info_body(mut r: RepairReader, base_at: u64, data: [u8]) fails { Error } {
+    let p = 0u64
+    let count = 0u64
+    while p < data.len() {
+        if count >= 256 { fail bad("Info", "too many elements") }
+        let .Some(h) = mkv_parse_head(data[p..data.len()], p, data.len()) else { fail bad("Info", "invalid child") }
+        if h.size.unknown || h.truncated { fail bad("Info", "truncated child") }
+        let body = data[h.body_at..h.elem_end]
+        if h.id == 0x2ad7b1 {
+            let scale = read_uint(body)?
+            if scale == 0 || scale > 1_000_000_000 { fail bad("TimestampScale", "out of range") }
+            r.scale_ns = scale
+        } else if h.id == 0x4489 {
+            let d = read_float(body)?
+            if d.is_finite() && d > 0.0 { r.duration_ticks = .Some(d) }
+        } else if h.id == 0x5741 {
+            if body.len() > MAX_TEXT { fail bad("WritingApp", "too long") }
+            r.writing_app = read_text(body)?
+        } else if h.id == 0xec && h.elem_end - p == 11 {
+            r.duration_slot_at = base_at + p
+        }
+        p = h.elem_end; count += 1
+    }
+    if r.writing_app != "Isocast" { fail bad("writing_app", "not an Isocast Matroska recording") }
+    r.has_info = true
+}
+
+priv fn mkv_parse_track_entry(data: [u8]) -> TrackState fails { Error } {
+    let t = TrackState {}
+    let p = 0u64
+    let count = 0u64
+    while p < data.len() {
+        if count >= 256 { fail bad("TrackEntry", "too many elements") }
+        let .Some(h) = mkv_parse_head(data[p..data.len()], p, data.len()) else { fail bad("TrackEntry", "invalid child") }
+        if h.size.unknown || h.truncated { fail bad("TrackEntry", "truncated child") }
+        let body = data[h.body_at..h.elem_end]
+        if h.id == 0xd7 { t.number = read_uint(body)? }
+        else if h.id == 0x83 { t.video = read_uint(body)? == 1 }
+        else if h.id == 0x86 {
+            if body.len() > MAX_TEXT { fail bad("CodecID", "too long") }
+            t.codec_id = read_text(body)?
+        } else if h.id == 0x23e383 { t.default_duration_ns = read_uint(body)? }
+        else if h.id == 0x56aa { t.codec_delay_ns = read_uint(body)? }
+        else if h.id == 0xe1 {
+            let ap = 0u64
+            let ac = 0u64
+            while ap < body.len() && ac < 64 {
+                let .Some(ah) = mkv_parse_head(body[ap..body.len()], ap, body.len()) else { fail bad("Audio", "invalid child") }
+                if ah.size.unknown || ah.truncated { fail bad("Audio", "truncated child") }
+                if ah.id == 0xb5 { t.sample_rate = read_float(body[ah.body_at..ah.elem_end])? }
+                ap = ah.elem_end; ac += 1
+            }
+        }
+        p = h.elem_end; count += 1
+    }
+    if t.number == 0 || t.codec_id.is_empty() { fail bad("TrackEntry", "missing number or codec") }
+    t
+}
+
+priv fn mkv_parse_tracks_body(mut r: RepairReader, data: [u8]) fails { Error } {
+    let p = 0u64
+    let count = 0u64
+    while p < data.len() {
+        if count >= 256 { fail bad("Tracks", "too many elements") }
+        let .Some(h) = mkv_parse_head(data[p..data.len()], p, data.len()) else { fail bad("Tracks", "invalid child") }
+        if h.size.unknown || h.truncated { fail bad("Tracks", "truncated child") }
+        if h.id == 0xae {
+            if r.tracks.len() >= MAX_TRACKS { fail bad("Tracks", "more than 64 tracks") }
+            let t = mkv_parse_track_entry(data[h.body_at..h.elem_end])?
+            for old in r.tracks { if old.number == t.number { fail bad("TrackNumber", "duplicate") } }
+            if t.video { r.has_video = true }
+            r.tracks.push(t)
+        }
+        p = h.elem_end; count += 1
+    }
+    r.has_tracks = true
+}
+
+priv fn mkv_nominal_dur_ns(t: TrackState, scale_ns: u64) -> i64 {
+    if t.default_duration_ns > 0 && t.default_duration_ns <= std.i64.MAX.to_u64() {
+        return t.default_duration_ns.to_i64()
+    }
+    if !t.video && t.codec_id == "A_AAC" && t.sample_rate > 0.0 && t.sample_rate.is_finite() {
+        return (1024.0 * 1_000_000_000.0 / t.sample_rate + 0.5).to_i64()
+    }
+    if !t.video && t.codec_id == "A_OPUS" { return 20_000_000i64 }
+    if t.last_step_ns > 0 { return t.last_step_ns }
+    scale_ns.to_i64()
+}
+
+priv fn mkv_commit_block(mut r: RepairReader, track_idx: u64, delta: i64, key: bool,
+                         explicit_dur_ticks: Option<u64>, discard_padding_ns: i64, elem_end: u64) fails { Error } {
+    let scale = r.scale_ns.to_i64()
+    let cluster_i64 = if r.cluster_ts > std.i64.MAX.to_u64() { std.i64.MAX } else { r.cluster_ts.to_i64() }
+    let stored_ticks = cluster_i64.saturating_add(delta)
+    let stored_ns = stored_ticks.saturating_mul(scale)
+    let delay_ns = std.num.min(r.tracks[track_idx].codec_delay_ns, std.i64.MAX.to_u64()).to_i64()
+    let pts_ns = stored_ns.saturating_sub(delay_ns)
+    if r.tracks[track_idx].has_pts && pts_ns > r.tracks[track_idx].last_pts_ns {
+        r.tracks[track_idx].last_step_ns = pts_ns.saturating_sub(r.tracks[track_idx].last_pts_ns)
+    }
+    r.tracks[track_idx].has_pts = true
+    r.tracks[track_idx].last_pts_ns = pts_ns
+    let dur_ns = match explicit_dur_ticks {
+        .Some(ticks) => {
+            let t_i64 = if ticks > std.i64.MAX.to_u64() { std.i64.MAX } else { ticks.to_i64() }
+            t_i64.saturating_mul(scale)
+        },
+        .None => mkv_nominal_dur_ns(r.tracks[track_idx], r.scale_ns),
+    }
+    let trim_ns = if discard_padding_ns > 0 { discard_padding_ns } else { 0i64 }
+    let eff_dur = if dur_ns > trim_ns { dur_ns.saturating_sub(trim_ns) } else { 0i64 }
+    let end_ns = pts_ns.saturating_add(eff_dur)
+    if end_ns > r.tracks[track_idx].max_end_ns { r.tracks[track_idx].max_end_ns = end_ns }
+    r.tracks[track_idx].samples += 1
+    if key {
+        r.tracks[track_idx].keyframes += 1
+        r.keyframes += 1
+        if !r.cluster_cued && (r.tracks[track_idx].video || !r.has_video) {
+            if r.cues.len() >= MAX_CUES { fail bad("limit.cues", "Matroska cue limit exceeded") }
+            r.cues.push(Cue {
+                time: r.cluster_ts, track: r.tracks[track_idx].number.to_u32(),
+                position: r.cluster_at - r.segment_offset,
+            })
+            r.cluster_cued = true
+        }
+    }
+    r.blocks += 1
+    r.cluster_blocks += 1
+    r.cluster_valid_end = elem_end
+    r.valid_end = elem_end
+}
+
+priv fn mkv_leave_cluster(mut r: RepairReader) {
+    if r.cluster_blocks > 0 {
+        r.clusters += 1
+        r.last_cluster_at = r.cluster_at
+        r.last_cluster_unknown = r.cluster_unknown || r.cluster_truncated
+        r.last_cluster_size_width = r.cluster_size_width
+        r.last_cluster_end = r.cluster_valid_end
+    }
+}
+
+priv fn mkv_stop_scan(mut r: RepairReader) {
+    if r.phase is .ClusterElem | .ClusterTs | .SimpleHead | .GroupElem | .GroupBlockHead | .GroupScalar {
+        mkv_leave_cluster(mut r)
+    }
+    r.truncated = true
+    r.phase = .Done
+}
+
+priv fn mkv_find_track(r: RepairReader, number: u64) -> Option<u64> {
+    for i in 0..r.tracks.len() {
+        if r.tracks[i].number == number { return .Some(i) }
+    }
+    .None
+}
+
+priv fn mkv_step(mut r: RepairReader) fails { Error } {
+    loop {
+        match r.phase {
+            .Done | .Failed => return,
+            .EbmlHead => {
+                let need = std.num.min(12u64, r.len - r.pos)
+                if !mkv_need(mut r, r.pos, need) { return }
+                let .Some(h) = mkv_parse_head(mkv_slice(r, r.pos, need), r.pos, r.len) else {
+                    fail bad("EBML", "missing EBML header")
+                }
+                if h.id != EBML || h.size.unknown || h.truncated || h.size.value > 65536 {
+                    fail bad("EBML", "invalid EBML header")
+                }
+                r.body_target = h.body_at; r.body_end = h.elem_end; r.body_buf.clear()
+                r.phase = .EbmlBody
+            },
+            .EbmlBody => {
+                let left = r.body_end - (r.body_target + r.body_buf.len())
+                if left == 0 {
+                    mkv_parse_ebml_body(mut r, r.body_buf.view_of())?
+                    r.body_buf.clear()
+                    r.pos = r.body_end
+                    r.phase = .SegHead
+                    continue
+                }
+                let at = r.body_target + r.body_buf.len()
+                let chunk = std.num.min(left, REPAIR_WINDOW)
+                if !mkv_need_body(mut r, at, chunk) { return }
+                let s = at - r.win_off
+                r.body_buf.push_bytes(r.win.view_of()[s..s + chunk])
+            },
+            .SegHead => {
+                if r.pos >= r.len { fail bad("Segment", "missing Segment") }
+                let need = std.num.min(12u64, r.len - r.pos)
+                if !mkv_need(mut r, r.pos, need) { return }
+                let .Some(h) = mkv_parse_head(mkv_slice(r, r.pos, need), r.pos, r.len) else {
+                    fail bad("Segment", "invalid Segment header")
+                }
+                if h.id != SEGMENT { fail bad("Segment", "expected Segment after EBML") }
+                r.segment_size_at = r.pos + 4
+                r.segment_size_width = h.size.width
+                r.segment_unknown = h.size.unknown
+                r.segment_offset = h.body_at
+                r.segment_end = h.elem_end
+                r.segment_past_eof = !h.size.unknown && h.truncated
+                r.truncated = h.truncated
+                r.pos = h.body_at
+                r.valid_end = h.body_at
+                r.phase = .TopElem
+            },
+            .TopElem => {
+                if r.pos >= r.segment_end {
+                    r.phase = .Done; return
+                }
+                if r.elements >= r.max_elements {
+                    fail bad("elements", "Matroska element limit exceeded")
+                }
+                let need = std.num.min(12u64, r.segment_end - r.pos)
+                if !mkv_need(mut r, r.pos, need) { return }
+                let .Some(h) = mkv_parse_head(mkv_slice(r, r.pos, need), r.pos, r.segment_end) else {
+                    mkv_stop_scan(mut r); return
+                }
+                r.elements += 1
+                if h.size.unknown && h.id != CLUSTER { mkv_stop_scan(mut r); return }
+                if h.id == INFO {
+                    if h.truncated { mkv_stop_scan(mut r); return }
+                    if h.size.value > 65536 { fail bad("limit.info", "Info element exceeds 64 KiB") }
+                    r.info_rel = r.pos - r.segment_offset
+                    r.body_target = h.body_at; r.body_end = h.elem_end; r.body_buf.clear()
+                    r.phase = .InfoBody
+                } else if h.id == TRACKS {
+                    if h.truncated { mkv_stop_scan(mut r); return }
+                    if h.size.value > 8_388_608 { fail bad("limit.tracks", "Tracks element exceeds 8 MiB") }
+                    r.tracks_rel = r.pos - r.segment_offset
+                    r.body_target = h.body_at; r.body_end = h.elem_end; r.body_buf.clear()
+                    r.phase = .TracksBody
+                } else if h.id == CLUSTER {
+                    if !r.has_info || !r.has_tracks || r.writing_app != "Isocast" {
+                        fail bad("segment", "cluster precedes valid Isocast header")
+                    }
+                    r.cluster_at = r.pos
+                    r.cluster_size_width = h.size.width
+                    r.cluster_unknown = h.size.unknown
+                    r.cluster_truncated = h.truncated
+                    r.cluster_limit = h.elem_end
+                    r.cluster_has_ts = false; r.cluster_ts = 0; r.cluster_blocks = 0
+                    r.cluster_valid_end = r.pos; r.cluster_cued = false
+                    r.pos = h.body_at
+                    r.phase = .ClusterElem
+                } else if h.id == 0xec {
+                    if h.truncated { mkv_stop_scan(mut r); return }
+                    if r.pos == r.segment_offset && h.elem_end - r.pos == SEEK_SLOT { r.seek_slot_ok = true }
+                    r.pos = h.elem_end
+                } else if h.id == SEEK_HEAD {
+                    if h.truncated { mkv_stop_scan(mut r); return }
+                    if r.pos == r.segment_offset && h.elem_end - r.pos <= SEEK_SLOT { r.seek_slot_ok = true }
+                    r.pos = h.elem_end
+                } else {
+                    if h.truncated { mkv_stop_scan(mut r); return }
+                    r.pos = h.elem_end
+                }
+            },
+            .InfoBody => {
+                let left = r.body_end - (r.body_target + r.body_buf.len())
+                if left == 0 {
+                    mkv_parse_info_body(mut r, r.body_target, r.body_buf.view_of())?
+                    r.body_buf.clear()
+                    r.pos = r.body_end
+                    if r.valid_end < r.pos { r.valid_end = r.pos }
+                    r.phase = .TopElem
+                    continue
+                }
+                let at = r.body_target + r.body_buf.len()
+                let chunk = std.num.min(left, REPAIR_WINDOW)
+                if !mkv_need_body(mut r, at, chunk) { return }
+                let s = at - r.win_off
+                r.body_buf.push_bytes(r.win.view_of()[s..s + chunk])
+            },
+            .TracksBody => {
+                let left = r.body_end - (r.body_target + r.body_buf.len())
+                if left == 0 {
+                    mkv_parse_tracks_body(mut r, r.body_buf.view_of())?
+                    r.body_buf.clear()
+                    r.pos = r.body_end
+                    if r.valid_end < r.pos { r.valid_end = r.pos }
+                    r.phase = .TopElem
+                    continue
+                }
+                let at = r.body_target + r.body_buf.len()
+                let chunk = std.num.min(left, REPAIR_WINDOW)
+                if !mkv_need_body(mut r, at, chunk) { return }
+                let s = at - r.win_off
+                r.body_buf.push_bytes(r.win.view_of()[s..s + chunk])
+            },
+            .ClusterElem => {
+                if r.pos >= r.cluster_limit {
+                    let was_trunc = r.cluster_truncated
+                    mkv_leave_cluster(mut r)
+                    if was_trunc { r.truncated = true; r.phase = .Done; return }
+                    r.phase = .TopElem
+                    continue
+                }
+                if r.elements >= r.max_elements {
+                    fail bad("elements", "Matroska element limit exceeded")
+                }
+                let need = std.num.min(12u64, r.cluster_limit - r.pos)
+                if !mkv_need(mut r, r.pos, need) { return }
+                let .Some(h) = mkv_parse_head(mkv_slice(r, r.pos, need), r.pos, r.cluster_limit) else {
+                    mkv_stop_scan(mut r); return
+                }
+                // A level-one element terminates an unknown-size Cluster.
+                if r.cluster_unknown && h.id >= 0x1000_0000 {
+                    mkv_leave_cluster(mut r)
+                    r.phase = .TopElem
+                    continue
+                }
+                r.elements += 1
+                if h.size.unknown || h.truncated { mkv_stop_scan(mut r); return }
+                if h.id == 0xe7 {
+                    if r.cluster_has_ts || h.size.value > 8 { mkv_stop_scan(mut r); return }
+                    r.scalar_len = h.size.value
+                    r.pos = h.body_at
+                    r.phase = .ClusterTs
+                } else if h.id == 0xa3 {
+                    if r.blocks >= r.max_blocks { fail bad("blocks", "Matroska block limit exceeded") }
+                    if !r.cluster_has_ts || h.size.value < 4 {
+                        mkv_stop_scan(mut r); return
+                    }
+                    r.block_end = h.elem_end
+                    r.block_head_len = std.num.min(h.size.value, 11u64)
+                    r.pos = h.body_at
+                    r.phase = .SimpleHead
+                } else if h.id == 0xa0 {
+                    if r.blocks >= r.max_blocks { fail bad("blocks", "Matroska block limit exceeded") }
+                    if !r.cluster_has_ts {
+                        mkv_stop_scan(mut r); return
+                    }
+                    r.group_end = h.elem_end
+                    r.group_has_block = false; r.group_track = 0; r.group_delta = 0
+                    r.group_has_dur = false; r.group_dur_ticks = 0
+                    r.group_padding_ns = 0; r.group_has_ref = false
+                    r.pos = h.body_at
+                    r.phase = .GroupElem
+                } else {
+                    r.pos = h.elem_end
+                }
+            },
+            .ClusterTs => {
+                if !mkv_need(mut r, r.pos, r.scalar_len) { return }
+                let ts = read_uint(mkv_slice(r, r.pos, r.scalar_len)) catch { Error { .. } => { mkv_stop_scan(mut r); return } }
+                r.cluster_ts = ts; r.cluster_has_ts = true
+                r.pos += r.scalar_len
+                r.phase = .ClusterElem
+            },
+            .SimpleHead => {
+                if !mkv_need(mut r, r.pos, r.block_head_len) { return }
+                let head = mkv_slice(r, r.pos, r.block_head_len)
+                let num = read_vint(head, .Size) catch { Error { .. } => { mkv_stop_scan(mut r); return } }
+                let n = num.width
+                if num.value == 0 || head.len() < n + 3 { mkv_stop_scan(mut r); return }
+                let flags = head[n + 2]
+                if (flags & 0x70) != 0 { mkv_stop_scan(mut r); return }
+                let delta = read_int(head[n..n + 2]) catch { Error { .. } => { mkv_stop_scan(mut r); return } }
+                let .Some(tidx) = mkv_find_track(r, num.value) else { mkv_stop_scan(mut r); return }
+                mkv_commit_block(mut r, tidx, delta, (flags & 0x80) != 0, .None, 0, r.block_end)?
+                r.pos = r.block_end
+                r.phase = .ClusterElem
+            },
+            .GroupElem => {
+                if r.elements >= r.max_elements { fail bad("elements", "Matroska element limit exceeded") }
+                if r.pos >= r.group_end {
+                    if !r.group_has_block { mkv_stop_scan(mut r); return }
+                    let dur: Option<u64> = if r.group_has_dur { .Some(r.group_dur_ticks) } else { .None }
+                    mkv_commit_block(mut r, r.group_track, r.group_delta, !r.group_has_ref, dur, r.group_padding_ns, r.group_end)?
+                    r.pos = r.group_end
+                    r.phase = .ClusterElem
+                    continue
+                }
+                let need = std.num.min(12u64, r.group_end - r.pos)
+                if !mkv_need(mut r, r.pos, need) { return }
+                let .Some(h) = mkv_parse_head(mkv_slice(r, r.pos, need), r.pos, r.group_end) else {
+                    mkv_stop_scan(mut r); return
+                }
+                r.elements += 1
+                if h.size.unknown || h.truncated { mkv_stop_scan(mut r); return }
+                if h.id == 0xa1 {
+                    if r.group_has_block || h.size.value < 4 { mkv_stop_scan(mut r); return }
+                    r.block_end = h.elem_end
+                    r.block_head_len = std.num.min(h.size.value, 11u64)
+                    r.pos = h.body_at
+                    r.phase = .GroupBlockHead
+                } else if h.id == 0x9b || h.id == 0x75a2 || h.id == 0xfb {
+                    if h.size.value > 8 { mkv_stop_scan(mut r); return }
+                    r.scalar_id = h.id; r.scalar_len = h.size.value
+                    r.pos = h.body_at
+                    r.phase = .GroupScalar
+                } else {
+                    r.pos = h.elem_end
+                }
+            },
+            .GroupBlockHead => {
+                if !mkv_need(mut r, r.pos, r.block_head_len) { return }
+                let head = mkv_slice(r, r.pos, r.block_head_len)
+                let num = read_vint(head, .Size) catch { Error { .. } => { mkv_stop_scan(mut r); return } }
+                let n = num.width
+                if num.value == 0 || head.len() < n + 3 { mkv_stop_scan(mut r); return }
+                let flags = head[n + 2]
+                if (flags & 0xf1) != 0 { mkv_stop_scan(mut r); return }
+                let delta = read_int(head[n..n + 2]) catch { Error { .. } => { mkv_stop_scan(mut r); return } }
+                let .Some(tidx) = mkv_find_track(r, num.value) else { mkv_stop_scan(mut r); return }
+                r.group_has_block = true; r.group_track = tidx; r.group_delta = delta
+                r.pos = r.block_end
+                r.phase = .GroupElem
+            },
+            .GroupScalar => {
+                if !mkv_need(mut r, r.pos, r.scalar_len) { return }
+                let body = mkv_slice(r, r.pos, r.scalar_len)
+                if r.scalar_id == 0x9b {
+                    r.group_dur_ticks = read_uint(body) catch { Error { .. } => { mkv_stop_scan(mut r); return } }
+                    r.group_has_dur = true
+                } else if r.scalar_id == 0x75a2 {
+                    r.group_padding_ns = read_int(body) catch { Error { .. } => { mkv_stop_scan(mut r); return } }
+                } else if r.scalar_id == 0xfb {
+                    let _ = read_int(body) catch { Error { .. } => { mkv_stop_scan(mut r); return } }
+                    r.group_has_ref = true
+                }
+                r.pos += r.scalar_len
+                r.phase = .GroupElem
+            },
+        }
+    }
+}
+
+pub fn RepairReader.feed(mut r: RepairReader, req: ReadReq, bytes: [u8]) fails { Error } {
+    if r.phase == .Done || r.phase == .Failed || req != r.req || bytes.len() != req.len {
+        fail bad("read", "unexpected ticket, offset or reply length")
+    }
+    r.win_off = req.offset
+    r.win = bytes.to_vec()
+    let prev = r.phase
+    r.phase = .Failed
+    r.phase = prev
+    mkv_step(mut r) catch { e => { r.phase = .Failed; fail e } }
+}
+
+priv fn void_header_for_gap(gap: u64) -> (Vec<u8>, u64) {
+    let v: Vec<u8> = []
+    if gap == 1 {
+        v.push(0xec); v.push(0x80)
+        return (move v, 2)
+    }
+    if gap <= 128 {
+        v.push(0xec); v.push((0x80u64 | (gap - 2)).to_u8())
+        return (move v, gap)
+    }
+    v.push(0xec); v.push_u64_be(MARKER8 | (gap - 9))
+    (move v, gap)
+}
+
+pub fn RepairReader.plan_repair(move r: RepairReader) -> RepairPlan fails { Error } {
+    if r.phase != .Done { fail bad("read", "scan incomplete or failed") }
+    if !r.has_info || !r.has_tracks { fail bad("segment", "incomplete Matroska header") }
+    if r.writing_app != "Isocast" { fail bad("writing_app", "not an Isocast Matroska recording") }
+    let report = Vec.with_capacity<TrackReport>(r.tracks.len())
+    let max_ns = 0i64
+    for t in r.tracks {
+        if t.max_end_ns > max_ns { max_ns = t.max_end_ns }
+        let sec = if t.samples > 0 && t.max_end_ns > 0 { t.max_end_ns.to_f64() / 1_000_000_000.0 } else { 0.0 }
+        report.push(TrackReport { number: t.number, video: t.video, samples: t.samples, keyframes: t.keyframes, seconds: sec })
+    }
+    let ops: Vec<IoOp> = []
+    if r.blocks == 0 || r.clusters == 0 {
+        let stats = RepairPlan.Stats {
+            clusters: 0, blocks: 0, keyframes: 0, committed_end: r.valid_end, unverified_tail: r.len > r.valid_end,
+        }
+        return RepairPlan { ops: move ops, state: .Empty, stats, tracks: move report }
+    }
+    if !r.segment_unknown && !r.segment_past_eof {
+        let stats = RepairPlan.Stats {
+            clusters: r.clusters, blocks: r.blocks, keyframes: r.keyframes,
+            committed_end: r.valid_end, unverified_tail: false,
+        }
+        return RepairPlan { ops: move ops, state: .Complete, stats, tracks: move report }
+    }
+    if !r.segment_unknown && r.segment_size_width != 8 {
+        fail bad("segment", "finite Matroska segment is truncated past EOF")
+    }
+    // Finalize interrupted live Isocast Matroska file without truncating.
+    let new_end = r.valid_end
+    let unverified_tail = r.len > r.valid_end
+    if r.len > r.valid_end {
+        let (vhdr, covered) = void_header_for_gap(r.len - r.valid_end)
+        new_end = r.valid_end + covered
+        ops.push(.WriteAt(r.valid_end, move vhdr))
+        ops.push(.FullSync)
+    }
+    if r.last_cluster_unknown && r.last_cluster_size_width == 8 && r.last_cluster_end >= r.last_cluster_at + 12 {
+        let patch: Vec<u8> = []
+        patch.push_u64_be(MARKER8 | (r.last_cluster_end - r.last_cluster_at - 12))
+        ops.push(.WriteAt(r.last_cluster_at + 4, move patch))
+    }
+    let cues = r.cues
+    let tail: Vec<u8> = []
+    let has_cues = !cues.is_empty()
+    if has_cues { write_cues(mut tail, mut cues) }
+    let final_end = new_end + tail.len()
+    if final_end > r.segment_offset && final_end - r.segment_offset >= MARKER8 - 1 {
+        fail bad("segment", "repaired segment exceeds 56-bit size")
+    }
+    if !tail.is_empty() { ops.push(.WriteAt(new_end, move tail)) }
+    let write_seek = r.seek_slot_ok && r.info_rel > 0 && r.tracks_rel > 0
+    if write_seek {
+        let head: Vec<u8> = []
+        let at = master(mut head, SEEK_HEAD)
+        seek(mut head, INFO, r.info_rel)
+        seek(mut head, TRACKS, r.tracks_rel)
+        if has_cues { seek(mut head, CUES, new_end - r.segment_offset) }
+        close(mut head, at, 0)
+        if head.len() <= SEEK_SLOT - 2 {
+            reserve(mut head, SEEK_SLOT - head.len())
+            ops.push(.WriteAt(r.segment_offset + 3, head.slice(3, SEEK_SLOT)))
+        } else {
+            write_seek = false
+        }
+    }
+    let write_dur = r.duration_slot_at > 0 && max_ns > 0 && r.scale_ns > 0
+    if write_dur {
+        let d: Vec<u8> = []
+        float(mut d, 0x4489, max_ns.to_f64() / r.scale_ns.to_f64())
+        ops.push(.WriteAt(r.duration_slot_at + 2, d.slice(2, 11)))
+    }
+    ops.push(.Barrier)
+    if write_dur { ops.push(.WriteAt(r.duration_slot_at, [0x44u8])) }
+    if write_seek { ops.push(.WriteAt(r.segment_offset, [0x11u8])) }
+    if r.segment_size_width == 8 {
+        let seg_patch: Vec<u8> = []
+        seg_patch.push_u64_be(MARKER8 | (final_end - r.segment_offset))
+        ops.push(.WriteAt(r.segment_size_at, move seg_patch))
+    }
+    ops.push(.FullSync)
+    let stats = RepairPlan.Stats {
+        clusters: r.clusters, blocks: r.blocks, keyframes: r.keyframes,
+        committed_end: r.valid_end, unverified_tail,
+    }
+    RepairPlan { ops: move ops, state: .Finalize, stats, tracks: move report }
+}
+
+pub fn scan_and_repair_with_limits(bytes: [u8], max_blocks: u64, max_elements: u64) -> RepairPlan fails { Error } {
+    let r = RepairReader.with_limits(bytes.len(), max_blocks, max_elements)?
+    while r.next_request() is .Some(req) {
+        if req.offset > bytes.len() || req.len > bytes.len() - req.offset { fail bad("read", "outside snapshot") }
+        r.feed(req, bytes[req.offset..req.offset + req.len])?
+    }
+    RepairReader.plan_repair(move r)?
+}
+
+pub fn scan_and_repair(bytes: [u8]) -> RepairPlan fails { Error } {
+    scan_and_repair_with_limits(bytes, MAX_MKV_BLOCKS, MAX_MKV_ELEMENTS)?
+}
+
+priv fn apply_repair_op(mut image: Vec<u8>, op: IoOp) {
+    match op {
+        .WriteAt(offset, bytes) => {
+            let end = offset + bytes.len()
+            if end > image.len() { image.resize_u8(end, 0) }
+            image.copy_from_slice(offset, bytes.view_of(), 0, bytes.len())
+        },
+        .WritePayloadRef(_, _, _) | .Barrier | .FullSync => {},
+    }
+}
+
+test "mkv repair finalizes interrupted Isocast recordings with torn tails and is idempotent" {
+    let ops: Vec<IoOp> = []
+    let video = Track { codec: .H264, codec_private: [1u8, 0x42, 0x00, 0x1e, 0xff, 0xe1, 0, 1, 0x67],
+        width: 640, height: 360, default_duration_ns: 33_333_333 }
+    let audio = Track { codec: .Aac, codec_private: [0x11u8, 0x90u8], channels: 2,
+        sample_rate: 48000, codec_delay_ns: 44_000_000 }
+    let w = begin(Config { writing_app: "Isocast", max_cluster_ms: 500, barrier_per_cluster: true }, [video, audio], mut ops)?
+    for i in 0i64..6i64 {
+        let pts = i * 33_333_333
+        w.push_sample(SampleMeta { track_id: 1, len: 9, payload_id: 37, dts_ns: pts, pts_ns: pts,
+            duration_ns: 33_333_333, sync: i % 3 == 0 }, mut ops)?
+        let apts = i * 21_333_333
+        w.push_sample(SampleMeta { track_id: 2, len: 9, payload_id: 37, dts_ns: apts, pts_ns: apts,
+            duration_ns: 21_333_333, sync: true }, mut ops)?
+    }
+    let image: Vec<u8> = []
+    for op in ops { apply(mut image, op)? }
+    // Append a torn trailing block to simulate a mid-write crash.
+    let truncated = image.clone()
+    truncated.push(0xa3); truncated.push(0x90); truncated.push(0x81)
+    assert is_mkv_header(truncated.view_of()) && is_live_mkv_prefix(truncated.view_of())
+    assert !is_finished_mkv_prefix(truncated.view_of(), truncated.len())
+    let plan = scan_and_repair(truncated.view_of())?
+    assert plan.state == .Finalize && plan.stats.clusters == 2 && plan.stats.blocks == 12
+    assert plan.stats.unverified_tail
+    assert plan.pictures() == .Some(6)
+    assert plan.tracks.len() == 2 && plan.tracks[0].samples == 6 && plan.tracks[1].samples == 6
+    assert plan.longest() is .Some(d) && (d - 0.200).abs() < 0.005
+    assert plan.summary().contains("video 6 pictures") && plan.summary().contains("unverified tail")
+    // Verify crash-during-repair at every op boundary and mid-write.
+    let running = truncated.clone()
+    for op in plan.ops {
+        if op is .WriteAt(off, bytes) && bytes.len() > 1 {
+            let torn = running.clone()
+            let half = bytes.len() / 2
+            apply_repair_op(mut torn, .WriteAt(off, bytes.slice(0, half)))
+            let rec = scan_and_repair(torn.view_of())?
+            assert rec.pictures() == .Some(6)
+            for rop in rec.ops { apply_repair_op(mut torn, rop) }
+            let done = scan_and_repair(torn.view_of())?
+            assert done.state == .Complete && done.ops.is_empty() && done.pictures() == .Some(6)
+        }
+        apply_repair_op(mut running, op)
+        let mid = scan_and_repair(running.view_of())?
+        assert mid.pictures() == .Some(6)
+    }
+    truncated = running
+    assert !is_live_mkv_prefix(truncated.view_of())
+    assert is_finished_mkv_prefix(truncated.view_of(), truncated.len())
+    let verified = inspect(truncated.view_of())?
+    assert verified.complete && !verified.truncated_live && verified.cues == 2 && verified.duration_ticks.is_some()
+    let second = scan_and_repair(truncated.view_of())?
+    assert second.state == .Complete && second.ops.is_empty() && second.pictures() == .Some(6)
+    // Foreign writing_app is rejected immediately after Info before scanning clusters.
+    let foreign_ops: Vec<IoOp> = []
+    let fw = begin(Config { writing_app: "other" }, [test_track()], mut foreign_ops)?
+    fw.push_sample(sample(0, 0, true), mut foreign_ops)?
+    let fimg: Vec<u8> = []
+    for op in foreign_ops { apply(mut fimg, op)? }
+    assert (try scan_and_repair(fimg.view_of())).is_err()
+}
+
+test "mkv repair refuses block and element limits without modifying unfinished or finished files" {
+    let ops: Vec<IoOp> = []
+    let w = begin(Config { writing_app: "Isocast", max_cluster_ms: 500 }, [test_track()], mut ops)?
+    for i in 0i64..5i64 {
+        w.push_sample(sample(i, i * 20_000_000, i == 0), mut ops)?
+    }
+    let live: Vec<u8> = []
+    for op in ops { apply(mut live, op)? }
+    // Hitting block limit on unfinished file must fail (never emit Void/Finalize writes).
+    assert (try scan_and_repair_with_limits(live.view_of(), 3, 1000)).is_err()
+    // Hitting element limit on unfinished file must fail (never emit writes).
+    assert (try scan_and_repair_with_limits(live.view_of(), 1000, 6)).is_err()
+    // Also check an already finished file: hitting either limit must fail with no writes.
+    let fin_ops: Vec<IoOp> = []
+    w.finalize(mut fin_ops)?
+    let finished = live.clone()
+    for op in fin_ops { apply(mut finished, op)? }
+    assert (try scan_and_repair_with_limits(finished.view_of(), 3, 1000)).is_err()
+    assert (try scan_and_repair_with_limits(finished.view_of(), 1000, 6)).is_err()
+    let ok = scan_and_repair_with_limits(finished.view_of(), 10, 1000)?
+    assert ok.state == .Complete && ok.ops.is_empty() && ok.pictures() == .Some(5)
+}
+
+priv fn build_two_clusters(app: str) -> Vec<u8> fails { Error } {
+    let ops: Vec<IoOp> = []
+    let _ = begin(Config { writing_app: app.clone(), max_cluster_ms: 500 }, [test_track()], mut ops)?
+    let img: Vec<u8> = []
+    for op in ops { apply(mut img, op)? }
+    // Cluster 1 at timestamp 0x8000000000000000 (would wrap to i64::MIN if unguarded).
+    let c1 = master(mut img, CLUSTER)
+    uint(mut img, 0xe7, 0x8000_0000_0000_0000u64)
+    header(mut img, 0xa3, 5); img.push(0x81); img.push_u16_be(0); img.push(0x80); img.push(0xaa)
+    close(mut img, c1, 0)
+    // Cluster 2 at timestamp 0.
+    let c2 = master(mut img, CLUSTER)
+    uint(mut img, 0xe7, 0)
+    header(mut img, 0xa3, 5); img.push(0x81); img.push_u16_be(0); img.push(0x80); img.push(0xbb)
+    close(mut img, c2, 0)
+    img
+}
+
+test "mkv repair handles high-bit cluster timestamps without overflow trap and rejects foreign before clusters" {
+    let iso_img = build_two_clusters("Isocast")?
+    let plan = scan_and_repair(iso_img.view_of())?
+    assert plan.state == .Finalize && plan.pictures() == .Some(2)
+    // Foreign WritingApp must fail right after Info, before scanning Cluster 1.
+    let foreign_img = build_two_clusters("foreign")?
+    assert (try scan_and_repair(foreign_img.view_of())).is_err()
+}
+
+test "mkv repair scanner handles arbitrary truncation and hostile bytes safely" (seed: u64, mut tape: std.Tape) {
+    let ops: Vec<IoOp> = []
+    let w = begin(Config { writing_app: "Isocast", max_cluster_ms: 500 }, [test_track()], mut ops)?
+    w.push_sample(sample(0, 0, true), mut ops)?
+    w.push_sample(sample(1, 20_000_000, false), mut ops)?
+    let image: Vec<u8> = []
+    for op in ops { apply(mut image, op)? }
+    let mode = tape.pick(3)
+    if mode == 0 {
+        image = tape.bytes(256)
+    } else if mode == 1 {
+        image.truncate(tape.pick(image.len() + 1))
+    } else {
+        let pos = tape.pick(image.len())
+        if pos < image.len() { image[pos] = image[pos] ^ (1 + tape.pick(255)).to_u8() }
+    }
+    let res = try scan_and_repair(image.view_of())
+    if res is .Ok(plan) {
+        assert plan.stats.blocks <= 2
+        if plan.state == .Finalize {
+            for op in plan.ops { apply_repair_op(mut image, op) }
+            let again = scan_and_repair(image.view_of())?
+            assert again.state == .Complete && again.ops.is_empty()
+        }
+    }
+}

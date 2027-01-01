@@ -10,6 +10,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include <limits.h>
+#include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
 
@@ -230,6 +231,114 @@ void mcp_pipe_close(void) {
 int64_t mcp_pipe_read(void *out, size_t cap) {
     ensure_slots();
     return transfer_slot(&pipe_slots[0], out, cap, 0, false);
+}
+int64_t mcp_pipe_read_ms(void *out, size_t cap, uint32_t ms) {
+    ensure_slots();
+    return transfer_slot(&pipe_slots[0], out, cap, ms, false);
+}
+
+static WCHAR *mcp_build_env_w(const WCHAR *override_sock) {
+    LPWCH raw = GetEnvironmentStringsW();
+    if (!raw) return NULL;
+    size_t extra = override_sock ? (15u + wcslen(override_sock) + 1u) : 0u;
+    size_t total = 1u + extra;
+    for (const WCHAR *p = raw; *p; p += wcslen(p) + 1u) {
+        if (_wcsnicmp(p, L"ISOCAST_BOOTSTRAP_LOG=", 22) == 0) continue;
+        if (override_sock && _wcsnicmp(p, L"ISOCAST_SOCKET=", 15) == 0) continue;
+        total += wcslen(p) + 1u;
+    }
+    WCHAR *block = (WCHAR *)malloc(total * sizeof(WCHAR));
+    if (!block) { FreeEnvironmentStringsW(raw); return NULL; }
+    WCHAR *dst = block;
+    for (const WCHAR *p = raw; *p; p += wcslen(p) + 1u) {
+        size_t len = wcslen(p) + 1u;
+        if (_wcsnicmp(p, L"ISOCAST_BOOTSTRAP_LOG=", 22) == 0) continue;
+        if (override_sock && _wcsnicmp(p, L"ISOCAST_SOCKET=", 15) == 0) continue;
+        memcpy(dst, p, len * sizeof(WCHAR));
+        dst += len;
+    }
+    FreeEnvironmentStringsW(raw);
+    if (override_sock) {
+        memcpy(dst, L"ISOCAST_SOCKET=", 15u * sizeof(WCHAR));
+        dst += 15u;
+        size_t slen = wcslen(override_sock) + 1u;
+        memcpy(dst, override_sock, slen * sizeof(WCHAR));
+        dst += slen;
+    }
+    *dst = 0;
+    return block;
+}
+
+/* Detached daemon launch breaking away from any caller job object and
+ * restricting handle inheritance to NUL so MCP stdio pipes never leak. */
+int32_t mcp_spawn_daemon(const char *exe, size_t exe_len, const char *sock, size_t sock_len, int32_t explicit_socket) {
+    WCHAR program[4096], command[4104], sock_w[4096];
+    if (!wide(exe, exe_len, program, _countof(program)) || wcschr(program, L'"')) return -1;
+    const WCHAR *override_sock = NULL;
+    if (explicit_socket) {
+        if (!wide(sock, sock_len, sock_w, _countof(sock_w))) return -1;
+        override_sock = sock_w;
+    }
+    size_t plen = wcslen(program);
+    if (plen + 3u > _countof(command)) return -1;
+    command[0] = L'"';
+    memcpy(command + 1, program, plen * sizeof(WCHAR));
+    command[plen + 1] = L'"';
+    command[plen + 2] = 0;
+
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (nul == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        return (int32_t)(err ? (err & 0x7fffffffu) : 1u);
+    }
+    HANDLE nul_inh = NULL;
+    BOOL dup_ok = DuplicateHandle(GetCurrentProcess(), nul, GetCurrentProcess(),
+                                  &nul_inh, 0, TRUE, DUPLICATE_SAME_ACCESS);
+    DWORD dup_err = dup_ok ? 0u : GetLastError();
+    CloseHandle(nul);
+    if (!dup_ok || !nul_inh) return (int32_t)(dup_err ? (dup_err & 0x7fffffffu) : 1u);
+
+    SIZE_T attr_size = 0;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &attr_size);
+    LPPROC_THREAD_ATTRIBUTE_LIST attrs = attr_size ? (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(attr_size) : NULL;
+    bool attr_ok = attrs && InitializeProcThreadAttributeList(attrs, 1, 0, &attr_size) &&
+                   UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                             &nul_inh, sizeof nul_inh, NULL, NULL);
+    DWORD err = attr_ok ? 0u : GetLastError();
+    WCHAR *env = attr_ok ? mcp_build_env_w(override_sock) : NULL;
+    if (attr_ok && !env) err = GetLastError();
+    int32_t rc = -1;
+    if (attr_ok && env) {
+        STARTUPINFOEXW si;
+        memset(&si, 0, sizeof si);
+        si.StartupInfo.cb = sizeof si;
+        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        si.StartupInfo.hStdInput = nul_inh;
+        si.StartupInfo.hStdOutput = nul_inh;
+        si.StartupInfo.hStdError = nul_inh;
+        si.lpAttributeList = attrs;
+        PROCESS_INFORMATION pi;
+        memset(&pi, 0, sizeof pi);
+        if (CreateProcessW(program, command, NULL, NULL, TRUE,
+                           CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB |
+                               CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+                           env, NULL, &si.StartupInfo, &pi)) {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            rc = 0;
+        } else {
+            err = GetLastError();
+        }
+    }
+    if (rc != 0) rc = (int32_t)(err ? (err & 0x7fffffffu) : 1u);
+    if (env) free(env);
+    if (attrs) {
+        if (attr_ok) DeleteProcThreadAttributeList(attrs);
+        free(attrs);
+    }
+    CloseHandle(nul_inh);
+    return rc;
 }
 
 int64_t mcp_pipe_write(const void *src, size_t len) {

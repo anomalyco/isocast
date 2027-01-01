@@ -1053,22 +1053,78 @@ priv fn scene_motion(mut m: Motion, mut setup: isocast.proto.Setup, d: Demand, d
 }
 
 priv fn thaw(mut pinned: Vec<Clip>) needs { Surfaces } {
-    for clip in pinned { if clip.frame is .Some(surface) { Surfaces.unbind(surface.token) ?? () } }
+    for clip in pinned {
+        if clip.frame is .Some(surface) { Surfaces.unbind(surface.token) ?? () }
+        if clip.fade_frame is .Some(surface) { Surfaces.unbind(surface.token) ?? () }
+    }
     pinned.clear()
 }
 
-priv fn freeze(mut pinned: Vec<Clip>, clips: Vec<Clip>, bank: u16) needs { Surfaces } fails { Fault } {
+priv fn freeze(mut pinned: Vec<Clip>, clips: Vec<Clip>, bank: u16) -> Vec<str> needs { Surfaces } {
     thaw(mut pinned)
+    let failed: Vec<str> = []
     for i in 0..clips.len() {
         let copy = clips[i].clone()
         if copy.frame.take() is .Some(desc) {
-            let alias = frame.Token.new(bank, i.to_u16(), desc.token.gen())
-            Surfaces.alias_external(alias, desc.token) ?? fail fault("freeze: retain outgoing frame")
-            desc.token = alias
-            copy.frame = .Some(desc)
+            let gen = (std.sync.next_unique_id() % 4294967294u64 + 1u64).to_u32()
+            let alias = frame.Token.new(bank, i.to_u16(), gen)
+            if (try Surfaces.alias_external(alias, desc.token)).is_ok() {
+                desc.token = alias
+                copy.frame = .Some(desc)
+            } else {
+                failed.push(copy.id.clone())
+            }
+        }
+        if copy.fade_frame.take() is .Some(fdesc) {
+            let fgen = (std.sync.next_unique_id() % 4294967294u64 + 1u64).to_u32()
+            let falias = frame.Token.new(bank, (i + 32).to_u16(), fgen)
+            if (try Surfaces.alias_external(falias, fdesc.token)).is_ok() {
+                fdesc.token = falias
+                copy.fade_frame = .Some(fdesc)
+            } else if !failed.contains(copy.id) {
+                failed.push(copy.id.clone())
+            }
         }
         pinned.push(copy)
     }
+    failed
+}
+
+// Non-Cover transitions fall back to a clip's live frame only within the
+// active epoch. Cover callers never call this and fail closed per source.
+priv fn outgoing_clips(pinned: Vec<Clip>, clips: Vec<Clip>, live_fallback: Vec<str>, epoch: u64) -> Vec<Clip> {
+    if live_fallback.is_empty() { return pinned.clone() }
+    let out = pinned.clone()
+    for p in mut out {
+        if !live_fallback.contains(p.id) { continue }
+        if (clips.find_index { c => c.id == p.id }) is .Some(i) {
+            if p.frame.is_none() && clips[i].frame is .Some(f) && f.epoch == epoch { p.frame = .Some(f) }
+            if p.fade_frame.is_none() && clips[i].fade_frame is .Some(ff) && ff.epoch == epoch { p.fade_frame = .Some(ff) }
+        }
+    }
+    out
+}
+
+test "freeze mints rising alias generations, fails closed on error and isolates live fallback" {
+    let color = frame.ColorInfo.bt709()
+    let surface = frame.SurfaceDesc { token: frame.Token.new(19608, 0, 1), width: 320, height: 180,
+        format: .Bgra8, color, pts: 0, duration: 1, epoch: 4,
+        flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } }
+    let clips: Vec<Clip> = [Clip { chat: true, id: "chat", audio: false, sound_only: false, restart: false, frame: .Some(surface) }]
+    let pinned: Vec<Clip> = []
+    provide { Surfaces.Disabled } {
+        let failed = freeze(mut pinned, clips, 19100)
+        assert failed == ["chat"] && pinned.len() == 1 && pinned[0].frame.is_none()
+        let same = outgoing_clips(pinned, clips, failed, 4)
+        assert same[0].frame is .Some(f) && f.token.bank() == 19608
+        let next = outgoing_clips(pinned, clips, failed, 5)
+        assert next[0].frame.is_none()
+        thaw(mut pinned)
+        assert pinned.is_empty()
+    }
+    let a = (std.sync.next_unique_id() % 4294967294u64 + 1u64).to_u32()
+    let b = (std.sync.next_unique_id() % 4294967294u64 + 1u64).to_u32()
+    assert a > 0 && b > a
 }
 
 test "item show and hide use the visibility edge, reverse cubic easing and a clipped slide" {

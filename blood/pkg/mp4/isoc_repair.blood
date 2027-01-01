@@ -1,0 +1,1413 @@
+/// Seek-based recovery for legacy Rust 0.0.19 macOS `isoc`-brand fragmented
+/// MOV/MP4 recordings. Uses the same bounded ReadReq protocol as RepairReader,
+/// never loads media payloads, and seals any unverified tail before appending
+/// a standard final moov.
+namespace mp4
+
+priv const ISOC_PRIMING: u64 = 2112
+priv const ISOC_MAX_SAMPLES: u64 = 16_000_000
+priv const ISOC_MAX_FRAG_SAMPLES: u64 = 262_144
+priv const ISOC_MAX_BOXES: u64 = 500_000
+
+priv fn isoc_ftyp(container: Container) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(36)
+    let p = open_box(mut v, "ftyp")
+    if container == .Mov {
+        v.push_str("qt  "); v.push_u32_be(0); v.push_str("qt  ")
+    } else {
+        v.push_str("mp42"); v.push_u32_be(1); v.push_str("mp42mp41isomiso6")
+    }
+    v.push_str("isoc"); close_box(mut v, p)
+    v
+}
+
+/// True when the leading bytes match an `isw2` container reservation.
+pub fn is_isw2_header(bytes: [u8]) -> bool {
+    for c in [Container.Mov, Container.Mp4] {
+        let brand = ftyp(c)
+        if bytes.len() >= brand.len() && std.bytes.starts_with(bytes, brand.view_of()) {
+            return true
+        }
+    }
+    false
+}
+
+/// True when the leading bytes match a legacy `isoc` container reservation.
+pub fn is_isoc_header(bytes: [u8]) -> bool {
+    for c in [Container.Mov, Container.Mp4] {
+        let brand = isoc_ftyp(c)
+        if bytes.len() >= brand.len() && std.bytes.starts_with(bytes, brand.view_of()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn isoc_video_shift(timescale: u32) -> u64 {
+    ISOC_PRIMING * timescale.to_u64() / MOVIE_TIMESCALE.to_u64()
+}
+
+priv fn isoc_movie_ticks(ticks: u64, timescale: u32) -> u64 {
+    if timescale == 0 { return 0 }
+    let product = std.u64.mul_wide(ticks, MOVIE_TIMESCALE.to_u64())
+    let (q, _) = std.u64.div_rem_wide(product, timescale.to_u64()) ?? return std.u64.MAX
+    q
+}
+
+@derive(Copy)
+priv struct IsocChunk {
+    pub offset: u64
+    pub count: u32
+}
+
+@derive(Copy)
+priv struct IsocSample {
+    pub track: u64
+    pub offset: u64
+    pub size: u32
+    pub time: u64
+    pub duration: u32
+    pub sync: bool
+}
+
+@derive(Default)
+priv struct IsocTrackIndex {
+    pub sizes: Vec<u32> = []
+    pub durations: Vec<Run> = []
+    pub durations_sum: u64 = 0
+    pub chunks: Vec<IsocChunk> = []
+    pub next_offset: Option<u64> = .None
+    pub track_sync: bool = false
+    pub has_non_sync: bool = false
+    pub syncs: Vec<u32> = []
+    pub first_time: u64 = 0
+    pub last_time: u64 = 0
+    pub last_duration: u32 = 0
+}
+
+priv fn isoc_media_duration(s: IsocTrackIndex) -> u64 {
+    if s.sizes.is_empty() { 0 } else { s.durations_sum.saturating_add(s.last_duration.to_u64()) }
+}
+
+priv fn isoc_end_time(s: IsocTrackIndex) -> u64 {
+    if s.sizes.is_empty() { 0 } else { s.first_time.saturating_add(isoc_media_duration(s)) }
+}
+
+priv fn isoc_push_sample(mut idx: IsocTrackIndex, sample: IsocSample) {
+    if idx.sizes.is_empty() {
+        idx.first_time = sample.time
+    } else {
+        let prev = if sample.time > idx.last_time {
+            std.num.min(sample.time - idx.last_time, 0xffff_ffffu64).to_u32()
+        } else {
+            idx.last_duration
+        }
+        let n = idx.durations.len()
+        if n > 0 && idx.durations[n - 1].value == prev && idx.durations[n - 1].count < 0xffff_ffffu32 {
+            idx.durations[n - 1].count += 1
+        } else {
+            idx.durations.push(Run { count: 1, value: prev })
+        }
+        idx.durations_sum = idx.durations_sum.saturating_add(prev.to_u64())
+    }
+    idx.last_time = sample.time
+    idx.last_duration = sample.duration
+
+    let index = idx.sizes.len().to_u32()
+    if idx.track_sync {
+        if !sample.sync {
+            if !idx.has_non_sync {
+                idx.has_non_sync = true
+                for i in 1u32..=index { idx.syncs.push(i) }
+            }
+        } else if idx.has_non_sync {
+            idx.syncs.push(index + 1)
+        }
+    }
+
+    let c_len = idx.chunks.len()
+    if idx.next_offset == .Some(sample.offset) && c_len > 0 && idx.chunks[c_len - 1].count < 0xffff_ffffu32 {
+        idx.chunks[c_len - 1].count += 1
+    } else {
+        idx.chunks.push(IsocChunk { offset: sample.offset, count: 1 })
+    }
+    idx.next_offset = .Some(sample.offset + sample.size.to_u64())
+    idx.sizes.push(sample.size)
+}
+
+priv struct IsocTrack {
+    pub id: u64
+    pub video: bool
+    pub width: u16
+    pub height: u16
+    pub timescale: u32
+    pub entry: Vec<u8>
+    pub skip: u64
+}
+
+@derive(Copy)
+priv struct BoxHead {
+    pub size: u64
+    pub hdr: u64
+    pub kind0: u8
+    pub kind1: u8
+    pub kind2: u8
+    pub kind3: u8
+    pub valid: bool
+}
+
+priv fn parse_box_head(bytes: [u8], avail: u64) -> BoxHead {
+    if bytes.len() < 8 || avail < 8 {
+        return BoxHead { size: 0, hdr: 8, kind0: 0, kind1: 0, kind2: 0, kind3: 0, valid: false }
+    }
+    let raw = std.bytes.load_u32_be(bytes, 0).to_u64()
+    let k0 = bytes[4]; let k1 = bytes[5]; let k2 = bytes[6]; let k3 = bytes[7]
+    if raw == 0 {
+        return BoxHead { size: 0, hdr: 8, kind0: k0, kind1: k1, kind2: k2, kind3: k3, valid: false }
+    }
+    if raw == 1 {
+        if bytes.len() < 16 || avail < 16 {
+            return BoxHead { size: 0, hdr: 16, kind0: k0, kind1: k1, kind2: k2, kind3: k3, valid: false }
+        }
+        let large = std.bytes.load_u64_be(bytes, 8)
+        let ok = large >= 16 && large <= avail
+        return BoxHead { size: large, hdr: 16, kind0: k0, kind1: k1, kind2: k2, kind3: k3, valid: ok }
+    }
+    let ok = raw >= 8 && raw <= avail
+    BoxHead { size: raw, hdr: 8, kind0: k0, kind1: k1, kind2: k2, kind3: k3, valid: ok }
+}
+
+priv fn head_is(h: BoxHead, tag: [u8]) -> bool {
+    tag.len() == 4 && h.kind0 == tag[0] && h.kind1 == tag[1] && h.kind2 == tag[2] && h.kind3 == tag[3]
+}
+
+priv fn slice_child(data: [u8], at: u64, limit: u64) -> Option<(u64, u64, u64)> {
+    if at >= limit || limit - at < 8 { return .None }
+    let raw = std.bytes.load_u32_be(data, at).to_u64()
+    let hdr = 8u64
+    let size = raw
+    if raw == 0 { return .None }
+    if raw == 1 {
+        if limit - at < 16 { return .None }
+        size = std.bytes.load_u64_be(data, at + 8)
+        hdr = 16
+    }
+    if size < hdr || size > limit - at { return .None }
+    .Some((at + hdr, at + size, at))
+}
+
+priv fn slice_find(data: [u8], start: u64, end: u64, tag: [u8]) -> Option<Span> {
+    let p = start
+    let count = 0u64
+    while p < end && count < 256 {
+        let .Some((body_start, next, box_at)) = slice_child(data, p, end) else { return .None }
+        if matches(data, box_at + 4, tag) { return .Some(Span { start: body_start, end: next }) }
+        p = next; count += 1
+    }
+    .None
+}
+
+priv fn parse_isoc_created(data: [u8], body: Span) -> u64 {
+    let .Some(mvhd) = slice_find(data, body.start, body.end, b"mvhd") else { return 0 }
+    if width(mvhd) < 8 { return 0 }
+    if data[mvhd.start] == 1 {
+        if width(mvhd) >= 12 { std.bytes.load_u64_be(data, mvhd.start + 4) } else { 0 }
+    } else {
+        std.bytes.load_u32_be(data, mvhd.start + 4).to_u64()
+    }
+}
+
+priv fn check_init_moov_shape(data: [u8], body: Span) -> bool {
+    let p = body.start
+    let count = 0u64
+    let has_mvhd = false; let has_trak = false; let has_mvex = false
+    while p < body.end {
+        if count >= 256 { return false }
+        let .Some((_, next, box_at)) = slice_child(data, p, body.end) else { return false }
+        if matches(data, box_at + 4, b"mvhd") { has_mvhd = true }
+        else if matches(data, box_at + 4, b"trak") { has_trak = true }
+        else if matches(data, box_at + 4, b"mvex") { has_mvex = true }
+        p = next; count += 1
+    }
+    p == body.end && has_mvhd && has_trak && has_mvex
+}
+
+priv fn parse_isoc_tracks(data: [u8], body: Span) -> Vec<IsocTrack> fails { Error } {
+    let tracks: Vec<IsocTrack> = []
+    let p = body.start
+    let entry_bytes = 0u64
+    let count = 0u64
+    while p < body.end {
+        if count >= 256 { fail bad("moov", "too many children") }
+        let .Some((ch_start, ch_end, box_at)) = slice_child(data, p, body.end) else {
+            fail bad("moov", "invalid child box")
+        }
+        if matches(data, box_at + 4, b"trak") {
+            if tracks.len() >= MAX_TRACKS { fail bad("trak", "too many tracks") }
+            let .Some(tkhd) = slice_find(data, ch_start, ch_end, b"tkhd") else { fail bad("tkhd", "missing") }
+            if width(tkhd) < 16 { fail bad("tkhd", "short") }
+            let ver = data[tkhd.start]
+            if ver != 0 && ver != 1 { fail bad("tkhd", "unsupported version") }
+            let id_at = if ver == 0 { 12u64 } else { 20u64 }
+            let size_at = if ver == 0 { 76u64 } else { 88u64 }
+            if width(tkhd) < size_at + 8 { fail bad("tkhd", "truncated") }
+            let id = std.bytes.load_u32_be(data, tkhd.start + id_at).to_u64()
+            let .Some(mdia) = slice_find(data, ch_start, ch_end, b"mdia") else { fail bad("mdia", "missing") }
+            let .Some(mdhd) = slice_find(data, mdia.start, mdia.end, b"mdhd") else { fail bad("mdhd", "missing") }
+            if width(mdhd) < 16 { fail bad("mdhd", "short") }
+            let mver = data[mdhd.start]
+            let ts_at = if mver == 0 { 12u64 } else if mver == 1 { 20u64 } else { fail bad("mdhd", "unsupported version") }
+            if width(mdhd) < ts_at + 4 { fail bad("mdhd", "truncated") }
+            let timescale = std.bytes.load_u32_be(data, mdhd.start + ts_at)
+            if timescale == 0 { fail bad("mdhd", "zero timescale") }
+            let .Some(hdlr) = slice_find(data, mdia.start, mdia.end, b"hdlr") else { fail bad("hdlr", "missing") }
+            if width(hdlr) < 12 { fail bad("hdlr", "short") }
+            let is_video = matches(data, hdlr.start + 8, b"vide")
+            let is_audio = matches(data, hdlr.start + 8, b"soun")
+            if !is_video && !is_audio { fail bad("hdlr", "unsupported track handler") }
+            let .Some(minf) = slice_find(data, mdia.start, mdia.end, b"minf") else { fail bad("minf", "missing") }
+            let .Some(stbl) = slice_find(data, minf.start, minf.end, b"stbl") else { fail bad("stbl", "missing") }
+            let .Some(stsd) = slice_find(data, stbl.start, stbl.end, b"stsd") else { fail bad("stsd", "missing") }
+            if width(stsd) < 16 { fail bad("stsd", "short") }
+            let entry_len = std.bytes.load_u32_be(data, stsd.start + 8).to_u64()
+            if entry_len < 8 || entry_len > MAX_ENTRY || entry_len > width(stsd) - 8 {
+                fail bad("stsd", "invalid sample entry length")
+            }
+            entry_bytes += entry_len
+            if entry_bytes > MAX_ENTRIES { fail bad("stsd", "sample entries exceed budget") }
+            let entry = data[stsd.start + 8..stsd.start + 8 + entry_len].to_vec()
+            let w = if is_video { (std.bytes.load_u32_be(data, tkhd.start + size_at) >> 16).to_u16() } else { 0u16 }
+            let h = if is_video { (std.bytes.load_u32_be(data, tkhd.start + size_at + 4) >> 16).to_u16() } else { 0u16 }
+            let skip = if !is_video && matches(entry.view_of(), 4, b"mp4a") { ISOC_PRIMING } else { 0u64 }
+            tracks.push(IsocTrack { id, video: is_video, width: w, height: h, timescale, entry, skip })
+        }
+        p = ch_end; count += 1
+    }
+    if tracks.is_empty() { fail bad("moov", "no tracks in fragment index") }
+    tracks.sort_by { a, b => a.id.cmp(b.id) }
+    for i in 0..tracks.len() {
+        if tracks[i].id != i + 1 { fail bad("tkhd", "track ids are not 1..n") }
+    }
+    tracks
+}
+
+priv fn estimate_isoc_moov_bytes(tracks: Vec<IsocTrack>, indexes: Vec<IsocTrackIndex>, extra_samples: u64, extra_chunks: u64) -> u64 {
+    let total = 256u64
+    for i in 0..tracks.len() {
+        let s = indexes[i]
+        total += 1024 + tracks[i].entry.len()
+        total += s.sizes.len() * 4 + s.durations.len() * 8 + s.chunks.len() * 20 + s.syncs.len() * 4
+    }
+    total + extra_samples * 16 + extra_chunks * 20
+}
+
+// Pass 1 validates every traf/trun row without allocating a per-sample vector;
+// pass 2 (when commit is true) appends validated rows directly into compact indexes.
+priv fn process_isoc_moof(data: [u8], moof_offset: u64, tracks: Vec<IsocTrack>,
+                          mut indexes: Vec<IsocTrackIndex>, data_start: u64, data_end: u64,
+                          has_audio: bool, budget: u64, max_frag_samples: u64, commit: bool) -> (u64, u64) fails { Error } {
+    let data_len = data_end - data_start
+    let used_data = 0u64
+    let seen = 0u64
+    let chunks_added = 0u64
+    let p = 0u64
+    let children = 0u64
+    while p < data.len() {
+        if children >= 256 { fail bad("moof", "too many children") }
+        let .Some((traf_start, traf_end, box_at)) = slice_child(data, p, data.len()) else {
+            fail bad("moof", "invalid child box")
+        }
+        p = traf_end; children += 1
+        if !matches(data, box_at + 4, b"traf") { continue }
+        let .Some(tfhd) = slice_find(data, traf_start, traf_end, b"tfhd") else { fail bad("tfhd", "missing") }
+        if width(tfhd) < 8 { fail bad("tfhd", "short") }
+        let tflags = std.bytes.load_u32_be(data, tfhd.start) & 0x00ff_ffff
+        let track_id = std.bytes.load_u32_be(data, tfhd.start + 4).to_u64()
+        if track_id == 0 || track_id > tracks.len() { fail bad("tfhd", "unknown track") }
+        let track = track_id - 1
+        let at = 8u64
+        let base = moof_offset
+        if (tflags & 0x1) != 0 {
+            if width(tfhd) < at + 8 { fail bad("tfhd", "truncated base") }
+            base = std.bytes.load_u64_be(data, tfhd.start + at); at += 8
+        }
+        if (tflags & 0x2) != 0 {
+            if width(tfhd) < at + 4 { fail bad("tfhd", "truncated sample description") }
+            at += 4
+        }
+        let def_dur = 0u32
+        if (tflags & 0x8) != 0 {
+            if width(tfhd) < at + 4 { fail bad("tfhd", "truncated default duration") }
+            def_dur = std.bytes.load_u32_be(data, tfhd.start + at); at += 4
+        }
+        let def_size = 0u32
+        if (tflags & 0x10) != 0 {
+            if width(tfhd) < at + 4 { fail bad("tfhd", "truncated default size") }
+            def_size = std.bytes.load_u32_be(data, tfhd.start + at); at += 4
+        }
+        let def_flags = 0u32
+        if (tflags & 0x20) != 0 {
+            if width(tfhd) < at + 4 { fail bad("tfhd", "truncated default flags") }
+            def_flags = std.bytes.load_u32_be(data, tfhd.start + at)
+        }
+        let .Some(tfdt) = slice_find(data, traf_start, traf_end, b"tfdt") else { fail bad("tfdt", "missing") }
+        if width(tfdt) < 8 { fail bad("tfdt", "short") }
+        let time = match data[tfdt.start] {
+            0 => std.bytes.load_u32_be(data, tfdt.start + 4).to_u64(),
+            1 => {
+                if width(tfdt) < 12 { fail bad("tfdt", "truncated v1") }
+                std.bytes.load_u64_be(data, tfdt.start + 4)
+            },
+            _ => fail bad("tfdt", "unsupported version"),
+        }
+        let shift = if has_audio && tracks[track].video { isoc_video_shift(tracks[track].timescale) } else { 0u64 }
+        let tp = traf_start
+        let tchildren = 0u64
+        while tp < traf_end {
+            if tchildren >= 256 { fail bad("traf", "too many children") }
+            let .Some((trun_start, trun_end, tbox_at)) = slice_child(data, tp, traf_end) else {
+                fail bad("traf", "invalid child box")
+            }
+            tp = trun_end; tchildren += 1
+            if !matches(data, tbox_at + 4, b"trun") { continue }
+            let trun_len = trun_end - trun_start
+            if trun_len < 8 { fail bad("trun", "short") }
+            let rflags = std.bytes.load_u32_be(data, trun_start) & 0x00ff_ffff
+            let count = std.bytes.load_u32_be(data, trun_start + 4).to_u64()
+            let rat = 8u64
+            let offset = base
+            if (rflags & 0x1) != 0 {
+                if trun_len < rat + 4 { fail bad("trun", "truncated data offset") }
+                let delta = std.bytes.load_i32_be(data, trun_start + rat).to_i64()
+                if delta < 0 {
+                    let sub = (-delta).to_u64()
+                    if sub > base { fail bad("trun", "negative offset underflow") }
+                    offset = base - sub
+                } else {
+                    offset = add(base, delta.to_u64())?
+                }
+                rat += 4
+            }
+            let has_first_flags = (rflags & 0x4) != 0
+            let first_flags = 0u32
+            if has_first_flags {
+                if trun_len < rat + 4 { fail bad("trun", "truncated first flags") }
+                first_flags = std.bytes.load_u32_be(data, trun_start + rat); rat += 4
+            }
+            let row_bytes = (if (rflags & 0x100) != 0 { 4u64 } else { 0u64 })
+                + (if (rflags & 0x200) != 0 { 4u64 } else { 0u64 })
+                + (if (rflags & 0x400) != 0 { 4u64 } else { 0u64 })
+                + (if (rflags & 0x800) != 0 { 4u64 } else { 0u64 })
+            let rem = trun_len - rat
+            if row_bytes > 0 {
+                if count > rem / row_bytes { fail bad("trun", "sample table cut short") }
+            } else if count > 0 {
+                if def_size == 0 { fail bad("trun", "zero-sized default samples") }
+                if count > (data_len - used_data) / def_size.to_u64() { fail bad("trun", "default samples exceed mdat") }
+            }
+            if count > budget - seen {
+                fail bad("limit.samples", "sample limit exceeded")
+            }
+            if count > max_frag_samples - seen {
+                fail bad("limit.frag_samples", "per-fragment sample limit exceeded")
+            }
+            if count > 0 { chunks_added += 1 }
+            for i in 0..count {
+                let dur = def_dur
+                let sz = def_size
+                let sflags = def_flags
+                if (rflags & 0x100) != 0 { dur = std.bytes.load_u32_be(data, trun_start + rat); rat += 4 }
+                if (rflags & 0x200) != 0 { sz = std.bytes.load_u32_be(data, trun_start + rat); rat += 4 }
+                if (rflags & 0x400) != 0 { sflags = std.bytes.load_u32_be(data, trun_start + rat); rat += 4 }
+                if (rflags & 0x800) != 0 { rat += 4 }
+                if i == 0 && has_first_flags { sflags = first_flags }
+                if sz.to_u64() > data_len - used_data { fail bad("trun", "samples exceed mdat") }
+                used_data += sz.to_u64()
+                let next_offset = add(offset, sz.to_u64())?
+                if offset < data_start || next_offset > data_end { fail bad("trun", "sample outside mdat") }
+                let unshifted = time.saturating_sub(shift)
+                let _ = add(unshifted, dur.to_u64())?
+                let next_time = add(time, dur.to_u64())?
+                if commit {
+                    isoc_push_sample(mut indexes[track], IsocSample {
+                        track, offset, size: sz, time: unshifted, duration: dur,
+                        sync: (sflags & 0x1_0000) == 0,
+                    })
+                }
+                offset = next_offset
+                time = next_time
+            }
+            seen += count
+        }
+    }
+    if seen == 0 { fail bad("moof", "empty fragment") }
+    (seen, chunks_added)
+}
+@derive(Copy)
+priv struct IsocTiming {
+    pub media_duration: u64
+    pub tkhd_duration: u64
+    pub has_edit: bool
+    pub leading: u64
+    pub active: u64
+    pub skip: u64
+}
+
+priv fn isoc_track_timing(t: IsocTrack, s: IsocTrackIndex, duration: u64) -> IsocTiming {
+    let media_duration = isoc_media_duration(s)
+    let first = s.first_time
+    let end = isoc_end_time(s)
+    let available = isoc_movie_ticks(end.saturating_sub(t.skip), t.timescale)
+    let presented = std.num.min(duration, available)
+    let leading = isoc_movie_ticks(first.saturating_sub(t.skip), t.timescale)
+    let skip = t.skip.saturating_sub(first)
+    let media_active = isoc_movie_ticks(media_duration.saturating_sub(skip), t.timescale)
+    let active = std.num.min(presented.saturating_sub(leading), media_active)
+    if active > 0 && skip < media_duration && skip <= MAX_OFFSET {
+        IsocTiming {
+            media_duration, tkhd_duration: leading.saturating_add(active),
+            has_edit: true, leading, active, skip,
+        }
+    } else {
+        IsocTiming {
+            media_duration, tkhd_duration: isoc_movie_ticks(media_duration, t.timescale),
+            has_edit: false, leading: 0, active: 0, skip: 0,
+        }
+    }
+}
+
+priv fn push_isoc_edit(mut v: Vec<u8>, w: bool, dur: u64, media_time: i64) {
+    time_value(mut v, w, dur)
+    if w { v.push_u64_be(media_time.to_u64()) } else { v.push_u32_be(media_time.to_u32()) }
+    v.push_u32_be(0x10000)
+}
+
+priv fn write_isoc_trak(mut v: Vec<u8>, container: Container, id: u32, t: IsocTrack,
+                        s: IsocTrackIndex, timing: IsocTiming, created: u64) {
+    let qt = container == .Mov
+    let trak = open_box(mut v, "trak")
+    let tw = wide(created, timing.tkhd_duration)
+    let tkhd = timed(mut v, "tkhd", 15, created, tw)
+    v.push_u32_be(id); v.push_u32_be(0); time_value(mut v, tw, timing.tkhd_duration)
+    zeros(mut v, 12); v.push_u16_be(if t.video { 0u16 } else { 256u16 })
+    v.push_u16_be(0); matrix(mut v)
+    if t.video {
+        v.push_u16_be(t.width); v.push_u16_be(0)
+        v.push_u16_be(t.height); v.push_u16_be(0)
+    } else { zeros(mut v, 8) }
+    close_box(mut v, tkhd)
+    if timing.has_edit {
+        let ew = timing.leading > 0xffff_ffff || timing.active > 0xffff_ffff || timing.skip > 0x7fff_ffff
+        let edts = open_box(mut v, "edts")
+        let elst = full(mut v, "elst", if ew { V1 } else { 0u32 })
+        v.push_u32_be(if timing.leading > 0 { 2u32 } else { 1u32 })
+        if timing.leading > 0 { push_isoc_edit(mut v, ew, timing.leading, -1) }
+        push_isoc_edit(mut v, ew, timing.active, timing.skip.to_i64())
+        close_box(mut v, elst); close_box(mut v, edts)
+    }
+    let mdia = open_box(mut v, "mdia")
+    let mw = wide(created, timing.media_duration)
+    let mdhd = timed(mut v, "mdhd", 0, created, mw)
+    v.push_u32_be(t.timescale); time_value(mut v, mw, timing.media_duration)
+    v.push_u32_be(0x55c4_0000); close_box(mut v, mdhd)
+    if t.video { handler(mut v, qt, "vide", "VideoHandler") }
+    else { handler(mut v, qt, "soun", "SoundHandler") }
+    let minf = open_box(mut v, "minf")
+    if t.video {
+        let vmhd = full(mut v, "vmhd", 1); zeros(mut v, 8); close_box(mut v, vmhd)
+    } else {
+        let smhd = full(mut v, "smhd", 0); zeros(mut v, 4); close_box(mut v, smhd)
+    }
+    if qt { handler(mut v, true, "alis", "DataHandler") }
+    data_reference(mut v, qt)
+    let stbl = open_box(mut v, "stbl")
+    let stsd = full(mut v, "stsd", 0)
+    v.push_u32_be(1); v.push_bytes(t.entry.view_of()); close_box(mut v, stsd)
+    let count = s.sizes.len()
+    if t.skip > 0 && count > 0 {
+        let sgpd = full(mut v, "sgpd", V1)
+        v.push_str("roll"); v.push_u32_be(2); v.push_u32_be(1); v.push_u16_be(0xffff)
+        close_box(mut v, sgpd)
+        let sbgp = full(mut v, "sbgp", 0)
+        v.push_str("roll"); v.push_u32_be(1); v.push_u32_be(count.to_u32()); v.push_u32_be(1)
+        close_box(mut v, sbgp)
+    }
+    let stts = full(mut v, "stts", 0)
+    let stts_entries = s.durations.len()
+    let merge_last = stts_entries > 0 && s.durations[stts_entries - 1].value == s.last_duration
+        && s.durations[stts_entries - 1].count < 0xffff_ffffu32
+    let stts_count = if count == 0 { 0u64 } else if merge_last { stts_entries } else { stts_entries + 1 }
+    v.push_u32_be(stts_count.to_u32())
+    if count > 0 {
+        for i in 0..stts_entries {
+            let run = s.durations[i]
+            let c = if merge_last && i + 1 == stts_entries { run.count + 1 } else { run.count }
+            v.push_u32_be(c); v.push_u32_be(run.value)
+        }
+        if !merge_last { v.push_u32_be(1); v.push_u32_be(s.last_duration) }
+    }
+    close_box(mut v, stts)
+    if t.video && s.has_non_sync {
+        let stss = full(mut v, "stss", 0)
+        v.push_u32_be(s.syncs.len().to_u32())
+        for k in s.syncs { v.push_u32_be(k) }
+        close_box(mut v, stss)
+    }
+    let stsc = full(mut v, "stsc", 0)
+    let stsc_count_at = v.len()
+    v.push_u32_be(0)
+    let stsc_entries = 0u32
+    let prev_per: Option<u32> = .None
+    for i in 0..s.chunks.len() {
+        let per = s.chunks[i].count
+        if prev_per != .Some(per) {
+            v.push_u32_be((i + 1).to_u32()); v.push_u32_be(per); v.push_u32_be(1)
+            prev_per = .Some(per); stsc_entries += 1
+        }
+    }
+    v.put_u32_be(stsc_count_at, stsc_entries)
+    close_box(mut v, stsc)
+    let stsz = full(mut v, "stsz", 0)
+    v.push_u32_be(0); v.push_u32_be(count.to_u32())
+    for sz in s.sizes { v.push_u32_be(sz) }
+    close_box(mut v, stsz)
+    let wide_off = for ch in s.chunks { if ch.offset > 0xffff_ffff { break true } } else { false }
+    let co = full(mut v, if wide_off { "co64" } else { "stco" }, 0)
+    v.push_u32_be(s.chunks.len().to_u32())
+    for ch in s.chunks { time_value(mut v, wide_off, ch.offset) }
+    close_box(mut v, co)
+    close_box(mut v, stbl); close_box(mut v, minf); close_box(mut v, mdia); close_box(mut v, trak)
+}
+
+priv fn build_isoc_moov(container: Container, tracks: Vec<IsocTrack>, samples: Vec<IsocTrackIndex>,
+                        created: u64) -> Vec<u8> fails { Error } {
+    let duration = 0u64
+    for i in 0..tracks.len() {
+        if samples[i].sizes.is_empty() { continue }
+        let d = isoc_movie_ticks(isoc_end_time(samples[i]).saturating_sub(tracks[i].skip), tracks[i].timescale)
+        if d > duration { duration = d }
+    }
+    let timings: Vec<Option<IsocTiming>> = []
+    let mvhd_dur = duration
+    for i in 0..tracks.len() {
+        if samples[i].sizes.is_empty() {
+            timings.push(.None)
+        } else {
+            let tm = isoc_track_timing(tracks[i], samples[i], duration)
+            if tm.tkhd_duration > mvhd_dur { mvhd_dur = tm.tkhd_duration }
+            timings.push(.Some(tm))
+        }
+    }
+    let v: Vec<u8> = []
+    let start = open_box(mut v, "moov")
+    movie_header(mut v, created, mvhd_dur, tracks.len().to_u32() + 1)
+    for i in 0..tracks.len() {
+        if timings[i] is .Some(tm) {
+            write_isoc_trak(mut v, container, (i + 1).to_u32(), tracks[i], samples[i], tm, created)
+        }
+    }
+    close_box(mut v, start)
+    if v.len() > MAX_INDEX { fail bad("moov", "final index exceeds 64 MiB") }
+    v
+}
+
+@derive(Copy, Eq)
+priv enum IsocPhase {
+    Header, InitHead, InitBody,
+    FinalHead, FinalChild, FinalMvhd,
+    FinalTrakChild, FinalTkhd, FinalMdiaChild, FinalMdhd, FinalHdlr, FinalMinfChild, FinalStblChild, FinalStsz,
+    WalkMoof, WalkMdat,
+    RebuildMoofHead, RebuildMdatHead, RebuildMoofBody,
+    Done, Failed,
+}
+
+@derive(Copy)
+priv struct BoxRange { pub start: u64, pub end: u64 }
+
+/// Bounded seek-based reader for legacy Rust 0.0.19 macOS `isoc` files.
+pub struct IsocRepairReader {
+    priv len: u64
+    priv max_samples: u64
+    priv max_frag_samples: u64
+    priv max_boxes: u64
+    priv max_index: u64
+    priv req: ReadReq
+    priv phase: IsocPhase
+    priv container: Container
+    priv start: u64
+    priv probe: u64
+    priv slot: Vec<u8>
+    priv created: u64
+    priv init_start: u64
+    priv init_size: u64
+    priv first_fragment: u64
+    priv tracks: Vec<IsocTrack>
+    priv indexes: Vec<IsocTrackIndex>
+    priv has_audio: bool
+    priv buffer: Vec<u8>
+    priv check_moov_at: u64
+    priv from_fast_path: bool
+    priv final_found: bool
+    priv final_moov_at: u64
+    priv child_pos: u64
+    priv child_end: u64
+    priv child_count: u64
+    priv has_mvhd: bool
+    priv has_trak: bool
+    priv has_mvex: bool
+    priv mvhd_range: BoxRange
+    priv trak_ranges: Vec<BoxRange>
+    priv movie_scale: u32
+    priv cur_trak: u64
+    priv cur_tkhd_dur: u64
+    priv cur_mdhd_scale: u32
+    priv cur_video: bool
+    priv cur_has_hdlr: bool
+    priv cur_samples: u64
+    priv cur_has_stsz: bool
+    priv cur_mdia: BoxRange
+    priv cur_minf: BoxRange
+    priv cur_stbl: BoxRange
+    priv pos: u64
+    priv scan_end: u64
+    priv walk_steps: u64
+    priv cur_moof_end: u64
+    priv cur_moof_hdr: u64
+    priv cur_moof_body: u64
+    priv cur_data_start: u64
+    priv cur_data_end: u64
+    priv committed_end: u64
+    priv fragments: u32
+    priv samples: u64
+    priv placeholder: bool
+    priv report: Vec<TrackReport>
+    priv final_moov: Vec<u8>
+}
+
+priv fn isoc_req(mut r: IsocRepairReader, phase: IsocPhase, offset: u64, n: u64) {
+    r.phase = phase
+    r.req = ReadReq { offset, len: std.num.min(n, WINDOW), ticket: r.req.ticket + 1 }
+}
+
+pub fn IsocRepairReader.new(len: u64) -> IsocRepairReader fails { Error } {
+    IsocRepairReader.with_limits(len, ISOC_MAX_SAMPLES, ISOC_MAX_FRAG_SAMPLES, ISOC_MAX_BOXES, MAX_INDEX)?
+}
+
+pub fn IsocRepairReader.with_limits(len: u64, max_samples: u64, max_frag_samples: u64,
+                                    max_boxes: u64, max_index: u64) -> IsocRepairReader fails { Error } {
+    if len > MAX_OFFSET { fail bad("length", "exceeds signed file offsets") }
+    let empty_range = BoxRange { start: 0, end: 0 }
+    IsocRepairReader {
+        len, max_samples, max_frag_samples, max_boxes, max_index,
+        req: ReadReq { offset: 0, len: std.num.min(len, 60u64), ticket: 1 },
+        phase: if len == 0 { IsocPhase.Done } else { IsocPhase.Header },
+        container: .Mp4, start: 0, probe: 0, slot: [], created: 0,
+        init_start: 0, init_size: 0, first_fragment: 0, tracks: [], indexes: [],
+        has_audio: false, buffer: [],
+        check_moov_at: 0, from_fast_path: false, final_found: false, final_moov_at: 0,
+        child_pos: 0, child_end: 0, child_count: 0,
+        has_mvhd: false, has_trak: false, has_mvex: false,
+        mvhd_range: empty_range, trak_ranges: [], movie_scale: MOVIE_TIMESCALE,
+        cur_trak: 0, cur_tkhd_dur: 0, cur_mdhd_scale: 0,
+        cur_video: false, cur_has_hdlr: false, cur_samples: 0, cur_has_stsz: false,
+        cur_mdia: empty_range, cur_minf: empty_range, cur_stbl: empty_range,
+        pos: 0, scan_end: 0, walk_steps: 0, cur_moof_end: 0, cur_moof_hdr: 0,
+        cur_moof_body: 0, cur_data_start: 0, cur_data_end: 0, committed_end: 0,
+        fragments: 0, samples: 0, placeholder: false, report: [], final_moov: [],
+    }
+}
+
+pub fn IsocRepairReader.next_request(r: IsocRepairReader) -> Option<ReadReq> {
+    if r.phase == .Done || r.phase == .Failed { .None } else { .Some(r.req) }
+}
+
+priv fn isoc_start_walk(mut r: IsocRepairReader) fails { Error } {
+    r.pos = r.first_fragment
+    r.scan_end = r.first_fragment
+    r.walk_steps = 0
+    if r.len - r.pos < 8 { isoc_start_rebuild(mut r)?; return }
+    isoc_req(mut r, .WalkMoof, r.pos, std.num.min(16u64, r.len - r.pos))
+}
+
+priv fn isoc_start_rebuild(mut r: IsocRepairReader) fails { Error } {
+    r.indexes = []
+    for t in r.tracks {
+        r.indexes.push(IsocTrackIndex { track_sync: t.video })
+    }
+    r.pos = r.first_fragment
+    r.committed_end = r.first_fragment
+    r.fragments = 0
+    r.samples = 0
+    isoc_next_rebuild(mut r)?
+}
+
+priv fn isoc_next_rebuild(mut r: IsocRepairReader) fails { Error } {
+    if r.pos >= r.scan_end || r.scan_end - r.pos < 8 {
+        isoc_finish_rebuild(mut r)?; return
+    }
+    isoc_req(mut r, .RebuildMoofHead, r.pos, std.num.min(16u64, r.scan_end - r.pos))
+}
+
+priv fn isoc_finish_rebuild(mut r: IsocRepairReader) fails { Error } {
+    let any = for idx in r.indexes { if !idx.sizes.is_empty() { break true } } else { false }
+    if !any {
+        r.report = []
+        r.phase = .Done
+        return
+    }
+    let report = Vec.with_capacity<TrackReport>(r.tracks.len())
+    for i in 0..r.tracks.len() {
+        let t = r.tracks[i]
+        let s = r.indexes[i]
+        let n = s.sizes.len()
+        let end_ticks = if n == 0 { 0u64 } else { isoc_end_time(s).saturating_sub(t.skip) }
+        let seconds = if t.timescale == 0 { 0.0 } else { end_ticks.to_f64() / t.timescale.to_f64() }
+        report.push(TrackReport { video: t.video, samples: n, timescale: t.timescale, end_ticks, seconds })
+    }
+    r.final_moov = build_isoc_moov(r.container, r.tracks, r.indexes, r.created)?
+    r.report = move report
+    r.indexes = []
+    r.phase = .Done
+}
+
+priv fn isoc_final_miss(mut r: IsocRepairReader) fails { Error } {
+    if r.from_fast_path {
+        isoc_start_walk(mut r)?
+    } else {
+        isoc_start_rebuild(mut r)?
+    }
+}
+
+priv fn isoc_begin_final_trak(mut r: IsocRepairReader) {
+    if r.cur_trak >= r.trak_ranges.len() {
+        r.final_found = true
+        r.final_moov_at = r.check_moov_at
+        r.phase = .Done
+        return
+    }
+    let rng = r.trak_ranges[r.cur_trak]
+    r.cur_tkhd_dur = 0; r.cur_mdhd_scale = 0
+    r.cur_video = false; r.cur_has_hdlr = false; r.cur_samples = 0; r.cur_has_stsz = false
+    r.cur_mdia = BoxRange { start: 0, end: 0 }
+    r.cur_minf = BoxRange { start: 0, end: 0 }
+    r.cur_stbl = BoxRange { start: 0, end: 0 }
+    r.child_pos = rng.start; r.child_end = rng.end; r.child_count = 0
+    isoc_step_trak_child(mut r)
+}
+
+priv fn isoc_finish_final_trak(mut r: IsocRepairReader) {
+    if r.cur_has_hdlr && r.cur_has_stsz {
+        let scale = if r.movie_scale > 0 { r.movie_scale } else { MOVIE_TIMESCALE }
+        let seconds = r.cur_tkhd_dur.to_f64() / scale.to_f64()
+        let end_ticks = if r.cur_mdhd_scale > 0 {
+            (seconds * r.cur_mdhd_scale.to_f64() + 0.5).to_u64()
+        } else { r.cur_tkhd_dur }
+        r.report.push(TrackReport {
+            video: r.cur_video, samples: r.cur_samples,
+            timescale: if r.cur_mdhd_scale > 0 { r.cur_mdhd_scale } else { scale },
+            end_ticks, seconds,
+        })
+    }
+    r.cur_trak += 1
+    isoc_begin_final_trak(mut r)
+}
+
+priv fn isoc_step_trak_child(mut r: IsocRepairReader) {
+    if r.child_pos >= r.child_end || r.child_end - r.child_pos < 8 || r.child_count >= 256 {
+        if r.cur_mdia.end > r.cur_mdia.start {
+            r.child_pos = r.cur_mdia.start; r.child_end = r.cur_mdia.end; r.child_count = 0
+            isoc_step_mdia_child(mut r)
+        } else {
+            isoc_finish_final_trak(mut r)
+        }
+        return
+    }
+    isoc_req(mut r, .FinalTrakChild, r.child_pos, std.num.min(16u64, r.child_end - r.child_pos))
+}
+
+priv fn isoc_step_mdia_child(mut r: IsocRepairReader) {
+    if r.child_pos >= r.child_end || r.child_end - r.child_pos < 8 || r.child_count >= 256 {
+        if r.cur_minf.end > r.cur_minf.start {
+            r.child_pos = r.cur_minf.start; r.child_end = r.cur_minf.end; r.child_count = 0
+            isoc_step_minf_child(mut r)
+        } else {
+            isoc_finish_final_trak(mut r)
+        }
+        return
+    }
+    isoc_req(mut r, .FinalMdiaChild, r.child_pos, std.num.min(16u64, r.child_end - r.child_pos))
+}
+
+priv fn isoc_step_minf_child(mut r: IsocRepairReader) {
+    if r.child_pos >= r.child_end || r.child_end - r.child_pos < 8 || r.child_count >= 256 {
+        if r.cur_stbl.end > r.cur_stbl.start {
+            r.child_pos = r.cur_stbl.start; r.child_end = r.cur_stbl.end; r.child_count = 0
+            isoc_step_stbl_child(mut r)
+        } else {
+            isoc_finish_final_trak(mut r)
+        }
+        return
+    }
+    isoc_req(mut r, .FinalMinfChild, r.child_pos, std.num.min(16u64, r.child_end - r.child_pos))
+}
+
+priv fn isoc_step_stbl_child(mut r: IsocRepairReader) {
+    if r.child_pos >= r.child_end || r.child_end - r.child_pos < 8 || r.child_count >= 256 {
+        isoc_finish_final_trak(mut r)
+        return
+    }
+    isoc_req(mut r, .FinalStblChild, r.child_pos, std.num.min(16u64, r.child_end - r.child_pos))
+}
+
+priv fn isoc_feed_header(mut r: IsocRepairReader, bytes: [u8]) fails { Error } {
+    let matched = for c in [Container.Mov, Container.Mp4] {
+        let brand = isoc_ftyp(c)
+        let n = brand.len()
+        if bytes.len() >= n && std.bytes.starts_with(bytes, brand.view_of()) {
+            r.container = c; r.start = n; r.probe = n + 16
+            break true
+        }
+    } else { false }
+    if !matched { fail bad("ftyp", "unrecognized isoc header") }
+    if bytes.len() < r.probe { fail bad("header", "truncated isoc placeholder") }
+    r.slot = bytes[r.start..r.probe].to_vec()
+    if r.len == r.probe {
+        if std.bytes.eq(r.slot.view_of(), placeholder().view_of()) {
+            r.placeholder = true; r.phase = .Done; return
+        }
+        fail bad("header", "truncated isoc file")
+    }
+    if r.len - r.probe < 8 { fail bad("moov", "truncated initial movie header") }
+    isoc_req(mut r, .InitHead, r.probe, std.num.min(16u64, r.len - r.probe))
+}
+
+priv fn isoc_feed_init_head(mut r: IsocRepairReader, bytes: [u8]) fails { Error } {
+    let h = parse_box_head(bytes, r.len - r.probe)
+    if !h.valid || !head_is(h, b"moov") || h.size > MAX_INDEX {
+        fail bad("moov", "invalid initial isoc movie header")
+    }
+    r.init_start = r.probe + h.hdr
+    r.init_size = h.size - h.hdr
+    r.first_fragment = r.probe + h.size
+    r.buffer.clear(); r.buffer.reserve(r.init_size)
+    if r.init_size == 0 { fail bad("moov", "empty initial movie header") }
+    isoc_req(mut r, .InitBody, r.init_start, r.init_size)
+}
+
+priv fn isoc_feed_init_body(mut r: IsocRepairReader, bytes: [u8]) fails { Error } {
+    r.buffer.push_bytes(bytes)
+    let got = r.buffer.len()
+    if got < r.init_size {
+        isoc_req(mut r, .InitBody, r.init_start + got, r.init_size - got)
+        return
+    }
+    let body = Span { start: 0, end: r.buffer.len() }
+    if !check_init_moov_shape(r.buffer.view_of(), body) {
+        fail bad("moov", "initial moov is not a fragmented isoc header")
+    }
+    r.created = parse_isoc_created(r.buffer.view_of(), body)
+    r.tracks = parse_isoc_tracks(r.buffer.view_of(), body)?
+    r.has_audio = r.tracks.any { t => !t.video }
+    r.buffer.clear()
+    let pointed = std.bytes.load_u64_be(r.slot.view_of(), 8)
+    if pointed >= 16 && pointed <= r.len - r.start {
+        let at = r.start + pointed
+        if at >= r.first_fragment && r.len - at >= 8 {
+            r.check_moov_at = at; r.from_fast_path = true
+            isoc_req(mut r, .FinalHead, at, std.num.min(16u64, r.len - at))
+            return
+        }
+    }
+    isoc_start_walk(mut r)?
+}
+
+priv fn isoc_feed_final_head(mut r: IsocRepairReader, bytes: [u8]) fails { Error } {
+    let h = parse_box_head(bytes, r.len - r.check_moov_at)
+    let published = r.from_fast_path && std.bytes.eq(r.slot.view_of(), patch_header(r.check_moov_at - r.start).view_of())
+    let fits = if published { r.check_moov_at + h.size <= r.len } else { r.check_moov_at + h.size == r.len }
+    if !h.valid || !head_is(h, b"moov") || !fits {
+        isoc_final_miss(mut r)?; return
+    }
+    r.child_pos = r.check_moov_at + h.hdr
+    r.child_end = r.check_moov_at + h.size
+    r.child_count = 0
+    r.has_mvhd = false; r.has_trak = false; r.has_mvex = false
+    r.mvhd_range = BoxRange { start: 0, end: 0 }
+    r.trak_ranges.clear()
+    if r.child_pos >= r.child_end { isoc_final_miss(mut r)?; return }
+    isoc_req(mut r, .FinalChild, r.child_pos, std.num.min(16u64, r.child_end - r.child_pos))
+}
+
+priv fn isoc_feed_final_child(mut r: IsocRepairReader, bytes: [u8]) fails { Error } {
+    let h = parse_box_head(bytes, r.child_end - r.child_pos)
+    if !h.valid || r.child_count >= 256 { isoc_final_miss(mut r)?; return }
+    let body_start = r.child_pos + h.hdr
+    let next = r.child_pos + h.size
+    if head_is(h, b"mvhd") {
+        r.has_mvhd = true
+        r.mvhd_range = BoxRange { start: body_start, end: next }
+    } else if head_is(h, b"trak") {
+        r.has_trak = true
+        if r.trak_ranges.len() < MAX_TRACKS {
+            r.trak_ranges.push(BoxRange { start: body_start, end: next })
+        }
+    } else if head_is(h, b"mvex") {
+        r.has_mvex = true
+    }
+    r.child_pos = next; r.child_count += 1
+    if r.child_pos < r.child_end {
+        if r.child_end - r.child_pos < 8 { isoc_final_miss(mut r)?; return }
+        isoc_req(mut r, .FinalChild, r.child_pos, std.num.min(16u64, r.child_end - r.child_pos))
+        return
+    }
+    if !r.has_mvhd || !r.has_trak || r.has_mvex {
+        isoc_final_miss(mut r)?; return
+    }
+    r.report.clear()
+    let mlen = std.num.min(32u64, r.mvhd_range.end - r.mvhd_range.start)
+    if mlen < 20 { isoc_final_miss(mut r)?; return }
+    isoc_req(mut r, .FinalMvhd, r.mvhd_range.start, mlen)
+}
+
+priv fn isoc_feed_final_mvhd(mut r: IsocRepairReader, bytes: [u8]) {
+    let ver = bytes[0]
+    if ver == 0 && bytes.len() >= 20 {
+        r.movie_scale = std.bytes.load_u32_be(bytes, 12)
+    } else if ver == 1 && bytes.len() >= 32 {
+        r.movie_scale = std.bytes.load_u32_be(bytes, 20)
+    } else {
+        r.movie_scale = MOVIE_TIMESCALE
+    }
+    r.cur_trak = 0
+    isoc_begin_final_trak(mut r)
+}
+
+priv fn isoc_feed_trak_child(mut r: IsocRepairReader, bytes: [u8]) {
+    let h = parse_box_head(bytes, r.child_end - r.child_pos)
+    if !h.valid { isoc_finish_final_trak(mut r); return }
+    let body_start = r.child_pos + h.hdr
+    let next = r.child_pos + h.size
+    r.child_pos = next; r.child_count += 1
+    if head_is(h, b"mdia") { r.cur_mdia = BoxRange { start: body_start, end: next } }
+    if head_is(h, b"tkhd") && next - body_start >= 24 {
+        isoc_req(mut r, .FinalTkhd, body_start, std.num.min(36u64, next - body_start))
+        return
+    }
+    isoc_step_trak_child(mut r)
+}
+
+priv fn isoc_feed_tkhd(mut r: IsocRepairReader, bytes: [u8]) {
+    let ver = bytes[0]
+    if ver == 0 && bytes.len() >= 24 {
+        r.cur_tkhd_dur = std.bytes.load_u32_be(bytes, 20).to_u64()
+    } else if ver == 1 && bytes.len() >= 36 {
+        r.cur_tkhd_dur = std.bytes.load_u64_be(bytes, 28)
+    }
+    isoc_step_trak_child(mut r)
+}
+
+priv fn isoc_feed_mdia_child(mut r: IsocRepairReader, bytes: [u8]) {
+    let h = parse_box_head(bytes, r.child_end - r.child_pos)
+    if !h.valid { isoc_finish_final_trak(mut r); return }
+    let body_start = r.child_pos + h.hdr
+    let next = r.child_pos + h.size
+    r.child_pos = next; r.child_count += 1
+    if head_is(h, b"minf") { r.cur_minf = BoxRange { start: body_start, end: next } }
+    if head_is(h, b"mdhd") && next - body_start >= 20 {
+        isoc_req(mut r, .FinalMdhd, body_start, std.num.min(32u64, next - body_start))
+        return
+    }
+    if head_is(h, b"hdlr") && next - body_start >= 12 {
+        isoc_req(mut r, .FinalHdlr, body_start, 12)
+        return
+    }
+    isoc_step_mdia_child(mut r)
+}
+
+priv fn isoc_feed_mdhd(mut r: IsocRepairReader, bytes: [u8]) {
+    let ver = bytes[0]
+    if ver == 0 && bytes.len() >= 20 {
+        r.cur_mdhd_scale = std.bytes.load_u32_be(bytes, 12)
+    } else if ver == 1 && bytes.len() >= 32 {
+        r.cur_mdhd_scale = std.bytes.load_u32_be(bytes, 20)
+    }
+    isoc_step_mdia_child(mut r)
+}
+
+priv fn isoc_feed_hdlr(mut r: IsocRepairReader, bytes: [u8]) {
+    if bytes.len() >= 12 {
+        if matches(bytes, 8, b"vide") { r.cur_video = true; r.cur_has_hdlr = true }
+        else if matches(bytes, 8, b"soun") { r.cur_video = false; r.cur_has_hdlr = true }
+    }
+    isoc_step_mdia_child(mut r)
+}
+
+priv fn isoc_feed_minf_child(mut r: IsocRepairReader, bytes: [u8]) {
+    let h = parse_box_head(bytes, r.child_end - r.child_pos)
+    if !h.valid { isoc_finish_final_trak(mut r); return }
+    let body_start = r.child_pos + h.hdr
+    let next = r.child_pos + h.size
+    r.child_pos = next; r.child_count += 1
+    if head_is(h, b"stbl") { r.cur_stbl = BoxRange { start: body_start, end: next } }
+    isoc_step_minf_child(mut r)
+}
+
+priv fn isoc_feed_stbl_child(mut r: IsocRepairReader, bytes: [u8]) {
+    let h = parse_box_head(bytes, r.child_end - r.child_pos)
+    if !h.valid { isoc_finish_final_trak(mut r); return }
+    let body_start = r.child_pos + h.hdr
+    let next = r.child_pos + h.size
+    r.child_pos = next; r.child_count += 1
+    if head_is(h, b"stsz") && next - body_start >= 12 {
+        isoc_req(mut r, .FinalStsz, body_start, 12)
+        return
+    }
+    isoc_step_stbl_child(mut r)
+}
+
+priv fn isoc_feed_stsz(mut r: IsocRepairReader, bytes: [u8]) {
+    if bytes.len() >= 12 {
+        r.cur_samples = std.bytes.load_u32_be(bytes, 8).to_u64()
+        r.cur_has_stsz = true
+    }
+    isoc_finish_final_trak(mut r)
+}
+
+priv fn isoc_feed_walk_moof(mut r: IsocRepairReader, bytes: [u8]) fails { Error } {
+    if r.walk_steps >= r.max_boxes { fail bad("limit.boxes", "fragment box limit exceeded") }
+    let h = parse_box_head(bytes, r.len - r.pos)
+    if !h.valid || h.kind0 == 33 { isoc_start_rebuild(mut r)?; return }
+    if head_is(h, b"moov") {
+        r.check_moov_at = r.pos; r.from_fast_path = false
+        isoc_req(mut r, .FinalHead, r.pos, std.num.min(16u64, r.len - r.pos))
+        return
+    }
+    if !head_is(h, b"moof") { isoc_start_rebuild(mut r)?; return }
+    r.cur_moof_end = r.pos + h.size
+    if r.len - r.cur_moof_end < 8 { isoc_start_rebuild(mut r)?; return }
+    isoc_req(mut r, .WalkMdat, r.cur_moof_end, std.num.min(16u64, r.len - r.cur_moof_end))
+}
+
+priv fn isoc_feed_walk_mdat(mut r: IsocRepairReader, bytes: [u8]) fails { Error } {
+    let h = parse_box_head(bytes, r.len - r.cur_moof_end)
+    if !h.valid || !head_is(h, b"mdat") { isoc_start_rebuild(mut r)?; return }
+    r.pos = r.cur_moof_end + h.size
+    r.scan_end = r.pos
+    r.walk_steps += 1
+    if r.len - r.pos < 8 { isoc_start_rebuild(mut r)?; return }
+    isoc_req(mut r, .WalkMoof, r.pos, std.num.min(16u64, r.len - r.pos))
+}
+
+priv fn isoc_feed_rebuild_moof_head(mut r: IsocRepairReader, bytes: [u8]) fails { Error } {
+    let h = parse_box_head(bytes, r.scan_end - r.pos)
+    if !h.valid || !head_is(h, b"moof") {
+        isoc_finish_rebuild(mut r)?; return
+    }
+    if h.size - h.hdr > r.max_index {
+        fail bad("limit.index", "fragment index exceeds limit")
+    }
+    r.cur_moof_hdr = h.hdr
+    r.cur_moof_body = h.size - h.hdr
+    r.cur_moof_end = r.pos + h.size
+    if r.scan_end - r.cur_moof_end < 8 { isoc_finish_rebuild(mut r)?; return }
+    isoc_req(mut r, .RebuildMdatHead, r.cur_moof_end, std.num.min(16u64, r.scan_end - r.cur_moof_end))
+}
+
+priv fn isoc_feed_rebuild_mdat_head(mut r: IsocRepairReader, bytes: [u8]) fails { Error } {
+    let h = parse_box_head(bytes, r.scan_end - r.cur_moof_end)
+    if !h.valid || !head_is(h, b"mdat") { isoc_finish_rebuild(mut r)?; return }
+    r.cur_data_start = r.cur_moof_end + h.hdr
+    r.cur_data_end = r.cur_moof_end + h.size
+    r.buffer.clear(); r.buffer.reserve(r.cur_moof_body)
+    if r.cur_moof_body == 0 { isoc_finish_rebuild(mut r)?; return }
+    isoc_req(mut r, .RebuildMoofBody, r.pos + r.cur_moof_hdr, r.cur_moof_body)
+}
+
+priv fn isoc_feed_rebuild_moof_body(mut r: IsocRepairReader, bytes: [u8]) fails { Error } {
+    r.buffer.push_bytes(bytes)
+    let got = r.buffer.len()
+    if got < r.cur_moof_body {
+        isoc_req(mut r, .RebuildMoofBody, r.pos + r.cur_moof_hdr + got, r.cur_moof_body - got)
+        return
+    }
+    let budget = r.max_samples.saturating_sub(r.samples)
+    let (added, chunks) = process_isoc_moof(r.buffer.view_of(), r.pos, r.tracks, mut r.indexes,
+                                            r.cur_data_start, r.cur_data_end, r.has_audio,
+                                            budget, r.max_frag_samples, false) catch {
+        Error { field, reason } => {
+            r.buffer.clear()
+            if field.starts_with("limit.") { fail Error { field, reason } }
+            isoc_finish_rebuild(mut r)?; return
+        },
+    }
+    if estimate_isoc_moov_bytes(r.tracks, r.indexes, added, chunks) > r.max_index {
+        r.buffer.clear()
+        fail bad("limit.index", "final index exceeds limit")
+    }
+    let _ = process_isoc_moof(r.buffer.view_of(), r.pos, r.tracks, mut r.indexes,
+                              r.cur_data_start, r.cur_data_end, r.has_audio,
+                              budget, r.max_frag_samples, true) catch {
+        Error { field, reason } => {
+            r.buffer.clear()
+            if field.starts_with("limit.") { fail Error { field, reason } }
+            isoc_finish_rebuild(mut r)?; return
+        },
+    }
+    r.buffer.clear()
+    r.samples += added
+    r.fragments += 1
+    r.committed_end = r.cur_data_end
+    r.pos = r.cur_data_end
+    isoc_next_rebuild(mut r)?
+}
+
+pub fn IsocRepairReader.feed(mut r: IsocRepairReader, req: ReadReq, bytes: [u8]) fails { Error } {
+    if r.phase == .Done || r.phase == .Failed || req != r.req || bytes.len() != req.len {
+        fail bad("read", "unexpected ticket, offset or reply length")
+    }
+    let step = r.phase
+    r.phase = .Failed
+    match step {
+        .Header => isoc_feed_header(mut r, bytes)?,
+        .InitHead => isoc_feed_init_head(mut r, bytes)?,
+        .InitBody => isoc_feed_init_body(mut r, bytes)?,
+        .FinalHead => isoc_feed_final_head(mut r, bytes)?,
+        .FinalChild => isoc_feed_final_child(mut r, bytes)?,
+        .FinalMvhd => isoc_feed_final_mvhd(mut r, bytes),
+        .FinalTrakChild => isoc_feed_trak_child(mut r, bytes),
+        .FinalTkhd => isoc_feed_tkhd(mut r, bytes),
+        .FinalMdiaChild => isoc_feed_mdia_child(mut r, bytes),
+        .FinalMdhd => isoc_feed_mdhd(mut r, bytes),
+        .FinalHdlr => isoc_feed_hdlr(mut r, bytes),
+        .FinalMinfChild => isoc_feed_minf_child(mut r, bytes),
+        .FinalStblChild => isoc_feed_stbl_child(mut r, bytes),
+        .FinalStsz => isoc_feed_stsz(mut r, bytes),
+        .WalkMoof => isoc_feed_walk_moof(mut r, bytes)?,
+        .WalkMdat => isoc_feed_walk_mdat(mut r, bytes)?,
+        .RebuildMoofHead => isoc_feed_rebuild_moof_head(mut r, bytes)?,
+        .RebuildMdatHead => isoc_feed_rebuild_mdat_head(mut r, bytes)?,
+        .RebuildMoofBody => isoc_feed_rebuild_moof_body(mut r, bytes)?,
+        .Done | .Failed => fail bad("read", "reader closed"),
+    }
+}
+
+pub fn IsocRepairReader.plan_repair(move r: IsocRepairReader) -> RepairPlan fails { Error } {
+    if r.phase != .Done { fail bad("read", "scan incomplete or failed") }
+    let ops = Vec.with_capacity<IoOp>(6)
+    let state = if r.placeholder { RepairPlan.State.Placeholder } else { RepairPlan.State.Empty }
+    let at = r.len
+    let committed = r.committed_end
+    if r.final_found {
+        at = r.final_moov_at
+        committed = r.final_moov_at
+        if std.bytes.eq(r.slot.view_of(), patch_header(at - r.start).view_of()) {
+            state = .Complete
+        } else {
+            state = .PatchHeader
+            publish(mut ops, r.start, at)
+        }
+    } else if r.fragments > 0 && !r.final_moov.is_empty() {
+        state = .Rebuild
+        if at > r.committed_end {
+            let marker = add(r.committed_end, 4)?
+            at = std.num.max(at, add(marker, 1)?)
+            ops.push(.WriteAt(marker, [33u8])); ops.push(.FullSync)
+        }
+        let _ = add(at, r.final_moov.len())?
+        ops.push(.WriteAt(at, std.mem.replace(mut r.final_moov, Vec.new<u8>())))
+        publish(mut ops, r.start, at)
+    }
+    let total = r.samples
+    if total == 0 {
+        for t in r.report { total += t.samples }
+    }
+    let stats = RepairPlan.Stats {
+        fragments: r.fragments, samples: total, committed_end: committed,
+        unverified_tail: at > committed, unpublished: 0,
+    }
+    RepairPlan { ops: move ops, state, stats, tracks: move r.report }
+}
+
+pub fn scan_and_repair_isoc_with_limits(bytes: [u8], max_samples: u64, max_frag_samples: u64,
+                                        max_boxes: u64, max_index: u64) -> RepairPlan fails { Error } {
+    let r = IsocRepairReader.with_limits(bytes.len(), max_samples, max_frag_samples, max_boxes, max_index)?
+    while r.next_request() is .Some(req) {
+        if !in_bounds(bytes, req.offset, req.len) { fail bad("read", "outside snapshot") }
+        r.feed(req, bytes[req.offset..req.offset + req.len])?
+    }
+    IsocRepairReader.plan_repair(move r)?
+}
+
+pub fn scan_and_repair_isoc(bytes: [u8]) -> RepairPlan fails { Error } {
+    scan_and_repair_isoc_with_limits(bytes, ISOC_MAX_SAMPLES, ISOC_MAX_FRAG_SAMPLES, ISOC_MAX_BOXES, MAX_INDEX)?
+}
+
+priv fn make_isoc_fixture(container: Container, frags: u64, with_tail: bool) -> Vec<u8> fails { Error } {
+    let v = isoc_ftyp(container)
+    v.push_bytes(placeholder().view_of())
+    let video_e = video_entry(.H264, 640, 360, [1u8, 0x42, 0x00, 0x1e, 0xff, 0xe1, 0, 1, 0x67], Options.default())?
+    let audio_e = aac_entry(container, 2)?
+    let tracks: Vec<IsocTrack> = [
+        IsocTrack { id: 1, video: true, width: 640, height: 360, timescale: 48000, entry: video_e, skip: 0 },
+        IsocTrack { id: 2, video: false, width: 0, height: 0, timescale: 48000, entry: audio_e, skip: ISOC_PRIMING },
+    ]
+    let init = open_box(mut v, "moov")
+    movie_header(mut v, 3_800_000_000, 0, 3)
+    for i in 0..tracks.len() {
+        let empty = IsocTrackIndex { track_sync: tracks[i].video }
+        let tm = IsocTiming { media_duration: 0, tkhd_duration: 0, has_edit: false, leading: 0, active: 0, skip: 0 }
+        write_isoc_trak(mut v, container, (i + 1).to_u32(), tracks[i], empty, tm, 3_800_000_000)
+    }
+    let mvex = open_box(mut v, "mvex")
+    for i in 0..tracks.len() {
+        let trex = full(mut v, "trex", 0)
+        v.push_u32_be((i + 1).to_u32()); v.push_u32_be(1); zeros(mut v, 12)
+        close_box(mut v, trex)
+    }
+    close_box(mut v, mvex)
+    close_box(mut v, init)
+    let shift = isoc_video_shift(48000)
+    for f in 0..frags {
+        let moof_at = v.len()
+        let moof = open_box(mut v, "moof")
+        let mfhd = full(mut v, "mfhd", 0); v.push_u32_be((f + 1).to_u32()); close_box(mut v, mfhd)
+        let vtraf = open_box(mut v, "traf")
+        let vtfhd = full(mut v, "tfhd", 0x2_0002); v.push_u32_be(1); v.push_u32_be(1); close_box(mut v, vtfhd)
+        let vtfdt = full(mut v, "tfdt", V1); v.push_u64_be(f * 4800 + shift); close_box(mut v, vtfdt)
+        let vtrun = full(mut v, "trun", 0x701); v.push_u32_be(3)
+        let voff_at = v.len(); v.push_u32_be(0)
+        for j in 0u64..3u64 {
+            v.push_u32_be(1600); v.push_u32_be(12)
+            v.push_u32_be(if j == 0 { 0x0200_0000u32 } else { 0x0101_0000u32 })
+        }
+        close_box(mut v, vtrun); close_box(mut v, vtraf)
+        let atraf = open_box(mut v, "traf")
+        let atfhd = full(mut v, "tfhd", 0x2_0002); v.push_u32_be(2); v.push_u32_be(1); close_box(mut v, atfhd)
+        let atfdt = full(mut v, "tfdt", V1); v.push_u64_be(f * 4096); close_box(mut v, atfdt)
+        let atrun = full(mut v, "trun", 0x301); v.push_u32_be(4)
+        let aoff_at = v.len(); v.push_u32_be(0)
+        for _ in 0u64..4u64 { v.push_u32_be(1024); v.push_u32_be(8) }
+        close_box(mut v, atrun); close_box(mut v, atraf)
+        close_box(mut v, moof)
+        let moof_len = v.len() - moof_at
+        v.put_u32_be(voff_at, (moof_len + 8).to_u32())
+        v.put_u32_be(aoff_at, (moof_len + 8 + 36).to_u32())
+        let mdat = open_box(mut v, "mdat")
+        zeros(mut v, 36 + 32)
+        close_box(mut v, mdat)
+    }
+    if with_tail {
+        v.push_u32_be(500); v.push_str("moof"); zeros(mut v, 12)
+    }
+    v
+}
+
+test "legacy isoc recovery finishes fragments, seals torn tails, and is idempotent" {
+    for c in [Container.Mov, Container.Mp4] {
+        let disk = make_isoc_fixture(c, 3, true)?
+        assert is_isoc_header(disk.view_of()) && !is_isw2_header(disk.view_of())
+        let plan = scan_and_repair_isoc(disk.view_of())?
+        assert plan.state == .Rebuild && plan.stats.fragments == 3 && plan.stats.unverified_tail
+        assert plan.pictures() == .Some(9)
+        assert plan.tracks.len() == 2 && plan.tracks[0].samples == 9 && plan.tracks[1].samples == 12
+        let expected_v = 14400.0 / 48000.0
+        assert (plan.tracks[0].seconds - expected_v).abs() < 1e-6
+        assert plan.summary().contains("video 9 pictures (0.300 s)")
+        assert plan.summary().contains("unverified tail")
+        execute_plan(mut disk, plan.ops)?
+        let again = scan_and_repair_isoc(disk.view_of())?
+        assert again.state == .Complete && again.ops.is_empty()
+        assert again.pictures() == .Some(9)
+        assert again.longest() is .Some(d) && (d - expected_v).abs() < 1e-3
+        // Torn first bytes of header with pointed_len intact hits PatchHeader via fast path.
+        let start = isoc_ftyp(c).len()
+        disk.copy_from_slice(start, placeholder().view_of(), 0, 8)
+        let patch = scan_and_repair_isoc(disk.view_of())?
+        assert patch.state == .PatchHeader && patch.pictures() == .Some(9)
+        execute_plan(mut disk, patch.ops)?
+        let final = scan_and_repair_isoc(disk.view_of())?
+        assert final.state == .Complete && final.ops.is_empty()
+        // Without an unverified tail, a full placeholder over an appended moov hits PatchHeader via walk.
+        let clean = make_isoc_fixture(c, 3, false)?
+        let p2 = scan_and_repair_isoc(clean.view_of())?
+        assert p2.state == .Rebuild && !p2.stats.unverified_tail
+        execute_plan(mut clean, p2.ops)?
+        clean.copy_from_slice(start, placeholder().view_of(), 0, 16)
+        let p3 = scan_and_repair_isoc(clean.view_of())?
+        assert p3.state == .PatchHeader && p3.pictures() == .Some(9)
+        execute_plan(mut clean, p3.ops)?
+        let p4 = scan_and_repair_isoc(clean.view_of())?
+        assert p4.state == .Complete && p4.ops.is_empty()
+    }
+    assert (try scan_and_repair_isoc(b"not an mp4")).is_err()
+    let ph = isoc_ftyp(.Mov)
+    ph.push_bytes(placeholder().view_of())
+    let p = scan_and_repair_isoc(ph.view_of())?
+    assert p.state == .Placeholder && p.ops.is_empty() && p.pictures().is_none()
+}
+
+test "finished isoc movies with trailing boxes stay untouched and crash during repair recovers" {
+    for c in [Container.Mov, Container.Mp4] {
+        let disk = make_isoc_fixture(c, 2, true)?
+        let plan = scan_and_repair_isoc(disk.view_of())?
+        assert plan.state == .Rebuild && plan.pictures() == .Some(6)
+        // Cut at every repair write boundary and mid-write.
+        let running = disk.clone()
+        for op in plan.ops {
+            let n = op_size(op)
+            if n > 1 {
+                let torn = running.clone()
+                execute_op(mut torn, op, n / 2)?
+                let rec = scan_and_repair_isoc(torn.view_of())?
+                assert rec.pictures() == .Some(6)
+                execute_plan(mut torn, rec.ops)?
+                let done = scan_and_repair_isoc(torn.view_of())?
+                assert done.state == .Complete && done.ops.is_empty() && done.pictures() == .Some(6)
+            }
+            execute_op(mut running, op, n)?
+        }
+        // Append a trailing free/uuid metadata box after the finalized moov.
+        let with_extra = running.clone()
+        with_extra.push_u32_be(16); with_extra.push_str("free"); zeros(mut with_extra, 8)
+        let check = scan_and_repair_isoc(with_extra.view_of())?
+        assert check.state == .Complete && check.ops.is_empty() && check.pictures() == .Some(6)
+    }
+}
+
+test "isoc scanner rejects hostile headers and survives arbitrary truncation or corruption" (seed: u64, mut tape: std.Tape) {
+    let disk = make_isoc_fixture(.Mov, 2, false)?
+    let mode = tape.pick(4)
+    if mode == 0 {
+        disk = tape.bytes(256)
+    } else if mode == 1 {
+        disk.truncate(tape.pick(disk.len() + 1))
+    } else if mode == 2 {
+        // Corrupt placeholder extended size to near u64::MAX
+        let start = isoc_ftyp(.Mov).len()
+        if disk.len() >= start + 16 {
+            disk.put_u64_be(start + 8, std.u64.MAX - start - 1)
+        }
+    } else {
+        let pos = tape.pick(disk.len())
+        if pos < disk.len() { disk[pos] = disk[pos] ^ (1 + tape.pick(255)).to_u8() }
+    }
+    let result = try scan_and_repair_isoc(disk.view_of())
+    if result is .Ok(plan) {
+        assert plan.stats.fragments <= 2
+        if plan.state is .Rebuild | .PatchHeader {
+            execute_plan(mut disk, plan.ops)?
+            let again = scan_and_repair_isoc(disk.view_of())?
+            assert again.state == .Complete && again.ops.is_empty()
+        }
+    }
+}
+test "isoc repair fails with no writes when any sample, fragment, box or index limit is hit" {
+    let disk = make_isoc_fixture(.Mov, 3, false)?
+    // Total samples = 3 * (3 video + 4 audio) = 21; per fragment = 7; boxes = 3.
+    assert (try scan_and_repair_isoc_with_limits(disk.view_of(), 10, ISOC_MAX_FRAG_SAMPLES, ISOC_MAX_BOXES, MAX_INDEX)).is_err()
+    assert (try scan_and_repair_isoc_with_limits(disk.view_of(), ISOC_MAX_SAMPLES, 5, ISOC_MAX_BOXES, MAX_INDEX)).is_err()
+    assert (try scan_and_repair_isoc_with_limits(disk.view_of(), ISOC_MAX_SAMPLES, ISOC_MAX_FRAG_SAMPLES, 2, MAX_INDEX)).is_err()
+    assert (try scan_and_repair_isoc_with_limits(disk.view_of(), ISOC_MAX_SAMPLES, ISOC_MAX_FRAG_SAMPLES, ISOC_MAX_BOXES, 512)).is_err()
+    let ok = scan_and_repair_isoc_with_limits(disk.view_of(), 21, 7, 3, MAX_INDEX)?
+    assert ok.state == .Rebuild && ok.pictures() == .Some(9)
+}

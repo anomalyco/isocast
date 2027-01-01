@@ -1,0 +1,52 @@
+namespace isocastd_core
+
+// The hub uses dense sequence numbers to index its ring. Public cursors
+// are clock-based and must not be reused on restart. Retain one mapping
+// per slot, including removals; neither names nor text leave the hub.
+@derive(Copy) priv struct Mark { cursor: u64, gap: bool }
+priv struct ChatLog {
+    hub: chat.Hub = chat.Hub.new(10000), marks: Vec<Mark> = [],
+    last: u64 = 0, floor: u64 = 0, dropped: u64 = 0, next: u64 = 0,
+}
+
+priv fn cursor(log: ChatLog, seq: u64) -> u64 {
+    if seq <= log.floor { return log.dropped }
+    log.marks[(seq-1)%10000].cursor
+}
+
+priv fn record_chat(mut log: ChatLog, event: chat.Event, now: u64, gap: bool) {
+    let .Some(seq) = log.hub.push(event) else { return }
+    let (count, _) = log.hub.usage()
+    let floor = seq-count
+    // Save the timestamp of an evicted slot before reusing it.
+    log.dropped = cursor(log, floor)
+    log.floor = floor
+    log.last = seq
+    log.next = std.num.max(log.next+1, now*1000)
+    let mark = Mark { cursor: log.next, gap }
+    if log.marks.len() < 10000 { log.marks.push(mark) } else { log.marks[(seq-1)%10000] = mark }
+}
+
+priv fn chat_position(log: ChatLog, after: u64) -> u64 {
+    let lo = log.floor
+    let hi = log.last
+    if after > log.next { return lo }
+    while lo < hi {
+        let mid = lo+(hi-lo+1)/2
+        if cursor(log, mid) <= after { lo = mid } else { hi = mid-1 }
+    }
+    lo
+}
+
+test "public chat cursors survive moderation, advance within a tick and time a gap" {
+    let log = ChatLog { next: 1000, dropped: 1000 }
+    let event = chat.Event.Clear { seq: 0, site: .Twitch, channel: "room", ts_ms: 0, user_id: .None }
+    record_chat(mut log, event, 2, false)
+    record_chat(mut log, event, 2, false)
+    let before = log.next
+    record_chat(mut log, event, 30002, true)
+    assert before == 2001 && log.next == 30002000 && log.marks[2].gap
+    assert chat_position(log, 1999) == 0 && chat_position(log, 2000) == 1
+    assert chat_position(log, before) == 2 && chat_position(log, log.next) == 3
+    assert chat_position(log, log.next+1) == 0
+}

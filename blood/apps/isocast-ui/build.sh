@@ -13,6 +13,18 @@ if [ "$OS" = Darwin ]; then
     export MACOSX_DEPLOYMENT_TARGET
 fi
 bin="$out/isocast-ui-blood"
+created_stamp=0
+if [ ! -f "$here/build.blood" ]; then
+    commit=${ISOCAST_BUILD_COMMIT:-unknown}
+    case "$commit" in *[!A-Za-z0-9._+-]*) echo 'invalid ISOCAST_BUILD_COMMIT' >&2; exit 1 ;; esac
+    [ "${#commit}" -le 64 ] || { echo 'build commit too long for Hello' >&2; exit 1; }
+    if [ "$commit" = unknown ] && [ -n "${ISOCAST_RELEASE_BUILD:-}${ISOCAST_BUILD_VERSION:-}" ]; then
+        echo 'release requires ISOCAST_BUILD_COMMIT' >&2; exit 1
+    fi
+    printf 'namespace isocast_ui\npub const BUILD_COMMIT: str = "%s"\n' "$commit" > "$here/build.blood"
+    created_stamp=1
+    trap 'if [ "$created_stamp" -eq 1 ]; then rm -f "$here/build.blood"; fi' EXIT
+fi
 cd "$here/../.."
 if [ ! -f package.lock ]; then "$BLOOD" pkg lock; fi
 "$BLOOD" load .

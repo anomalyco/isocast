@@ -25,10 +25,81 @@ pub struct RepairPlan.Stats {
     pub unpublished: u32
 }
 
+@derive(Copy, Show)
+pub struct TrackReport {
+    pub video: bool
+    pub samples: u64
+    pub timescale: u32
+    pub end_ticks: u64
+    pub seconds: f64
+}
+
 pub struct RepairPlan {
     pub ops: Vec<IoOp>
     pub state: RepairPlan.State
     pub stats: RepairPlan.Stats
+    pub tracks: Vec<TrackReport> = []
+}
+
+priv fn fmt_seconds_3(seconds: f64) -> str {
+    let clamped = if !seconds.is_finite() || seconds <= 0.0 { 0.0 }
+        else if seconds > 9_000_000_000_000.0 { 9_000_000_000_000.0 } else { seconds }
+    let ms = (clamped * 1000.0 + 0.5).to_u64()
+    let whole = ms / 1000
+    let frac = ms % 1000
+    let d0 = frac / 100
+    let d1 = (frac / 10) % 10
+    let d2 = frac % 10
+    "$whole.$d0$d1$d2"
+}
+
+pub fn RepairPlan.pictures(p: RepairPlan) -> Option<u64> {
+    if p.tracks.is_empty() { return .None }
+    let total = 0u64
+    for t in p.tracks { if t.video { total = total.saturating_add(t.samples) } }
+    .Some(total)
+}
+
+pub fn RepairPlan.longest(p: RepairPlan) -> Option<f64> {
+    let best: Option<f64> = .None
+    for t in p.tracks {
+        if t.samples == 0 || !t.seconds.is_finite() { continue }
+        best = match best { .Some(cur) => .Some(std.num.max(cur, t.seconds)), .None => .Some(t.seconds) }
+    }
+    best
+}
+
+pub fn RepairPlan.shortest(p: RepairPlan) -> Option<f64> {
+    let best: Option<f64> = .None
+    for t in p.tracks {
+        if t.samples == 0 || !t.seconds.is_finite() { continue }
+        best = match best { .Some(cur) => .Some(std.num.min(cur, t.seconds)), .None => .Some(t.seconds) }
+    }
+    best
+}
+
+pub fn RepairPlan.video_seconds(p: RepairPlan) -> Option<f64> {
+    for t in p.tracks {
+        if t.video && t.samples > 0 && t.seconds.is_finite() { return .Some(t.seconds) }
+    }
+    .None
+}
+
+pub fn RepairPlan.summary(p: RepairPlan) -> str {
+    let parts: Vec<str> = []
+    for t in p.tracks {
+        if t.video && t.samples == 0 { parts.push("left out: video (no picture)") }
+        else if !t.video && t.samples == 0 { parts.push("left out: audio (no packet)") }
+        else if t.video { parts.push("video ${t.samples} pictures (${fmt_seconds_3(t.seconds)} s)") }
+        else { parts.push("audio ${fmt_seconds_3(t.seconds)} s") }
+    }
+    if p.stats.unverified_tail { parts.push("left out: unverified tail (may contain media)") }
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push("; ") }
+        out.push(parts[i])
+    }
+    out
 }
 
 @derive(Copy, Eq)
@@ -36,6 +107,8 @@ priv enum Phase { Header, Init, Fragment, Media, Commit, Index, Footer, Compare,
 
 pub struct RepairReader {
     priv len: u64
+    priv max_samples: u64
+    priv max_index: u64
     priv req: ReadReq
     priv phase: Phase
     priv container: Container
@@ -53,8 +126,11 @@ pub struct RepairReader {
     priv digest: Vec<u8>
     priv buffer: Vec<u8>
     priv compared: u64
+    priv check_at: u64 = 0
+    priv found_at: u64 = 0
     priv found: bool
     priv placeholder: bool
+    priv report: Vec<TrackReport> = []
 }
 
 priv fn request(mut r: RepairReader, phase: Phase, offset: u64, n: u64) {
@@ -63,9 +139,13 @@ priv fn request(mut r: RepairReader, phase: Phase, offset: u64, n: u64) {
 }
 
 pub fn RepairReader.new(len: u64) -> RepairReader fails { Error } {
+    RepairReader.with_limits(len, MAX_SAMPLES, MAX_INDEX)?
+}
+
+pub fn RepairReader.with_limits(len: u64, max_samples: u64, max_index: u64) -> RepairReader fails { Error } {
     if len > MAX_OFFSET { fail bad("length", "exceeds signed file offsets") }
     RepairReader {
-        len, req: ReadReq { offset: 0, len: std.num.min(len, 60u64), ticket: 1 },
+        len, max_samples, max_index, req: ReadReq { offset: 0, len: std.num.min(len, 60u64), ticket: 1 },
         phase: if len == 0 { Phase.Done } else { Phase.Header },
         container: .Mp4, start: 0, slot: [], created: 0, tracks: [], pos: 0,
         seq: 0, samples: 0, unpublished: 0, published: false, size: 0, data_end: 0,
@@ -119,10 +199,34 @@ priv fn end_scan(mut r: RepairReader) fails { Error } {
     }
     // Never trust a footer to bound scanning. Regenerate the complete index
     // from the verified prefix, then compare only the resulting suffix.
+    let report = Vec.with_capacity<TrackReport>(r.tracks.len())
+    for l in r.tracks {
+        let n = l.saved.samples
+        let end_ticks = if n == 0 { 0u64 } else { (l.saved.last + l.saved.tail.to_u64()).saturating_sub(l.track.skip) }
+        let seconds = if l.track.timescale == 0 { 0.0 } else { end_ticks.to_f64() / l.track.timescale.to_f64() }
+        report.push(TrackReport { video: l.track.video, samples: n, timescale: l.track.timescale, end_ticks, seconds })
+    }
+    r.report = move report
     r.buffer = []
     r.buffer = moov(r.container, r.tracks, r.created, r.pos)?
     r.tracks = []
-    if r.len - r.pos < r.buffer.len() { r.phase = .Done; return }
+    let n = r.buffer.len()
+    if r.len - r.pos < n { r.phase = .Done; return }
+    // If the published mdat header points to an earlier final moov (for example,
+    // when another tool appended a trailing box after moov), check there first.
+    if r.slot.len() == 16 && std.bytes.load_u32_be(r.slot.view_of(), 0) == 1
+        && matches(r.slot.view_of(), 4, b"mdat") {
+        let mdat_len = std.bytes.load_u64_be(r.slot.view_of(), 8)
+        if mdat_len >= 16 && mdat_len <= r.len - r.start {
+            let at = r.start + mdat_len
+            if at >= r.pos && n <= r.len - at && at + n < r.len {
+                r.check_at = at
+                request(mut r, .Footer, at + n - 28, 28)
+                return
+            }
+        }
+    }
+    r.check_at = r.len - n
     request(mut r, .Footer, r.len - 28, 28)
 }
 
@@ -183,8 +287,11 @@ priv fn receive_index(mut r: RepairReader, phase: Phase, bytes: [u8]) fails { Er
         hash.update(r.buffer.view_of())
         if !std.crypto.ct_eq(hash.finish(), r.digest.view_of()) { invalid_commit(mut r)?; return }
         let count = apply_fragment(r.buffer.view_of(), mut r.tracks, r.container, r.created,
-                                   r.seq + 1, r.pos, r.data_end, MAX_SAMPLES - r.samples) catch {
-            _ => { invalid_commit(mut r)?; return },
+                                   r.seq + 1, r.pos, r.data_end, r.max_samples.saturating_sub(r.samples), r.max_index) catch {
+            Error { field, reason } => {
+                if field.starts_with("limit.") { fail Error { field, reason } }
+                invalid_commit(mut r)?; return
+            },
         }
         r.samples += count; r.seq += 1; r.pos = r.data_end + 64
         if !r.published { r.unpublished += 1 }
@@ -196,12 +303,19 @@ priv fn receive_index(mut r: RepairReader, phase: Phase, bytes: [u8]) fails { Er
 priv fn compare_suffix(mut r: RepairReader, phase: Phase, bytes: [u8]) {
     let n = r.buffer.len()
     let p = if phase == .Footer { n - 28 } else { r.compared }
-    if !matches(r.buffer.view_of(), p, bytes) { r.phase = .Done; return }
+    if !matches(r.buffer.view_of(), p, bytes) {
+        if r.check_at + n < r.len {
+            r.check_at = r.len - n; r.compared = 0
+            request(mut r, .Footer, r.len - 28, 28)
+            return
+        }
+        r.phase = .Done; return
+    }
     if phase == .Compare { r.compared += bytes.len() }
     if r.compared == n - 28 {
-        r.found = true; r.phase = .Done
+        r.found = true; r.found_at = r.check_at; r.phase = .Done
     } else {
-        request(mut r, .Compare, r.len - n + r.compared, n - 28 - r.compared)
+        request(mut r, .Compare, r.check_at + r.compared, n - 28 - r.compared)
     }
 }
 
@@ -231,11 +345,22 @@ pub fn RepairReader.plan_repair(move r: RepairReader) -> RepairPlan fails { Erro
     let at = r.len
     if r.seq > 0 {
         if r.found {
-            at -= r.buffer.len()
+            at = r.found_at
             if std.bytes.eq(r.slot.view_of(), patch_header(at - r.start).view_of()) {
                 state = .Complete
-            } else {
+            } else if at + r.buffer.len() == r.len {
                 state = .PatchHeader
+                publish(mut ops, r.start, at)
+            } else {
+                state = .Rebuild
+                at = r.len
+                if at > r.pos {
+                    let marker = add(r.pos, 4)?
+                    at = std.num.max(at, add(marker, 1)?)
+                    ops.push(.WriteAt(marker, [33u8])); ops.push(.FullSync)
+                }
+                let _ = add(at, r.buffer.len())?
+                ops.push(.WriteAt(at, std.mem.replace(mut r.buffer, Vec.new<u8>())))
                 publish(mut ops, r.start, at)
             }
         } else {
@@ -254,18 +379,22 @@ pub fn RepairReader.plan_repair(move r: RepairReader) -> RepairPlan fails { Erro
         fragments: r.seq, samples: r.samples, committed_end: r.pos,
         unverified_tail: at > r.pos, unpublished: r.unpublished,
     }
-    RepairPlan { ops: move ops, state, stats }
+    RepairPlan { ops: move ops, state, stats, tracks: move r.report }
 }
 
 /// Convenience adapter for resident bytes. The same reader can instead be
 /// driven by positioned reads on a sparse multi-terabyte file.
-pub fn scan_and_repair(bytes: [u8]) -> RepairPlan fails { Error } {
-    let r = RepairReader.new(bytes.len())?
+pub fn scan_and_repair_with_limits(bytes: [u8], max_samples: u64, max_index: u64) -> RepairPlan fails { Error } {
+    let r = RepairReader.with_limits(bytes.len(), max_samples, max_index)?
     while r.next_request() is .Some(req) {
         if !in_bounds(bytes, req.offset, req.len) { fail bad("read", "outside snapshot") }
         r.feed(req, bytes[req.offset..req.offset + req.len])?
     }
     RepairReader.plan_repair(move r)?
+}
+
+pub fn scan_and_repair(bytes: [u8]) -> RepairPlan fails { Error } {
+    scan_and_repair_with_limits(bytes, MAX_SAMPLES, MAX_INDEX)?
 }
 
 // In-memory positional executor for the mutation and crash oracles below.
@@ -592,4 +721,37 @@ test "valid hash cannot admit a malformed second traf or leak the first track's 
     h.update(image.view_of()[at..at + 200])
     image.copy_from_slice(end - 32, h.finish(), 0, 32)
     let _ = verify_cut(image, expected, 2)?
+}
+
+test "isw2 repair plan exposes exact per-track pictures, durations and summary" {
+    let disk: Vec<u8> = []
+    execute_plan(mut disk, take_ops(.Mp4, 3, false)?)?
+    let plan = scan_and_repair(disk.view_of())?
+    assert plan.state == .Rebuild && plan.stats.fragments == 3
+    assert plan.tracks.len() == 2
+    assert plan.pictures() == .Some(6)
+    assert plan.tracks[0].video && plan.tracks[0].samples == 6
+    assert !plan.tracks[1].video && plan.tracks[1].samples == 6
+    let expected_v = (8000.0 + 1902.0 + 2000.0) / 48000.0
+    assert (plan.tracks[0].seconds - expected_v).abs() < 1e-6
+    assert plan.longest() is .Some(long) && (long - expected_v).abs() < 1e-6
+    assert plan.video_seconds() is .Some(vs) && (vs - expected_v).abs() < 1e-6
+    assert plan.summary().contains("video 6 pictures")
+    execute_plan(mut disk, plan.ops)?
+    let complete = scan_and_repair(disk.view_of())?
+    assert complete.state == .Complete && complete.pictures() == .Some(6)
+    assert complete.longest() == plan.longest() && complete.summary() == plan.summary()
+    // Appending a trailing metadata box after a finished moov must leave the movie untouched.
+    disk.push_u32_be(16); disk.push_str("free"); zeros(mut disk, 8)
+    let trailing = scan_and_repair(disk.view_of())?
+    assert trailing.state == .Complete && trailing.ops.is_empty() && trailing.pictures() == .Some(6)
+}
+
+test "isw2 repair fails with no writes when sample or index limits are exceeded" {
+    let disk: Vec<u8> = []
+    execute_plan(mut disk, take_ops(.Mp4, 3, false)?)?
+    assert (try scan_and_repair_with_limits(disk.view_of(), 8, MAX_INDEX)).is_err()
+    assert (try scan_and_repair_with_limits(disk.view_of(), MAX_SAMPLES, 512)).is_err()
+    let ok = scan_and_repair_with_limits(disk.view_of(), 12, MAX_INDEX)?
+    assert ok.state == .Rebuild && ok.stats.fragments == 3
 }

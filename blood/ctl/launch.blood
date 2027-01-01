@@ -1,5 +1,6 @@
-/// Process discovery and startup are lazy: never launch merely to parse a
-/// command, show help, inspect a stopped service or retry a sent request.
+/// Process discovery, engine startup, and local version handoff.
+/// Never launch merely to parse a command, show help, inspect a stopped
+/// service or retry a sent request; never force-kill a running engine.
 namespace isocast_ctl
 
 priv fn may_start(words: [str]) -> bool {
@@ -23,102 +24,36 @@ priv fn may_start(words: [str]) -> bool {
 }
 
 priv fn find_helper(daemon: bool) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { CommandError } {
-    let own = std.sys.Process.self_path() ?? return .None
-    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(own)) ?? return .None
-    let dir = std.path.parent_in(std.path.host_flavor(), own) ?? return .None
-    let paths: Vec<str> = []
-    if !daemon {
-        paths.push(std.path.join_in(std.path.host_flavor(), dir, if std.os.windows() { "isocast-mcp.exe" } else { "isocast-mcp" }))
-    } else if std.sys.Env.var_non_empty("ISOCAST_DAEMON") is .Some(p) {
-        // An explicit override is authoritative even if it went missing.
-        if !std.path.OsPath.from_str(p).is_absolute() { fail invalid_arg("ISOCAST_DAEMON must be an absolute path") }
-        paths.push(p.clone())
-    } else {
-        if std.os.macos() {
-            paths.push(std.path.join_in(std.path.host_flavor(), dir, "../Helpers/Isocast Engine.app/Contents/MacOS/Isocast Engine"))
+    if daemon {
+        if std.sys.Env.var_non_empty("ISOCAST_DAEMON") is .Some(p) {
+            if !std.path.OsPath.from_str(p).is_absolute() {
+                fail invalid_arg("ISOCAST_DAEMON must be an absolute path")
+            }
         }
-        paths.push(std.path.join_in(std.path.host_flavor(), dir, if std.os.windows() { "isocastd-blood.exe" } else { "isocastd-blood" }))
-        paths.push(std.path.join_in(std.path.host_flavor(), dir, if std.os.windows() { "isocastd.exe" } else { "isocastd" }))
+        return match isocast.handoff.host.find_daemon_path() {
+            .Ok(p) => .Some(p),
+            .Err(_) => .None,
+        }
     }
-    for p in paths {
-        if is_exec_not_self(p, true, st.dev, st.inode) { return .Some(p.clone()) }
-    }
+    let own = std.sys.Process.self_path() ?? return .None
+    let resolved = isocast.handoff.host.resolve_existing_path(own) ?? own.clone()
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(resolved)) ?? return .None
+    let dir = std.path.parent_in(std.path.host_flavor(), resolved) ?? return .None
+    let p = std.path.join_in(std.path.host_flavor(), dir, if std.os.windows() { "isocast-mcp.exe" } else { "isocast-mcp" })
+    if is_exec_not_self(p, true, st.dev, st.inode) { return .Some(p) }
     .None
 }
 
 priv fn start_error(message: str) -> RpcReply { reply_err(-32000, message, false, true) }
 
-/// A default socket must stay implicit: the daemon chooses a different
-/// setup and plugins directory when ISOCAST_SOCKET is explicitly set.
-priv fn launch_command(exe: str, socket: str, explicit: bool) -> std.sys.Command needs { std.sys.Env } {
-    let suffix = "/Contents/MacOS/Isocast Engine"
-    let app = std.os.macos() && exe.starts_with("/") && exe.ends_with(".app$suffix")
-    let paths: Vec<str> = []
-    if explicit {
-        paths.push("ISOCAST_SOCKET=$socket")
-        if !socket.starts_with("/") { app = false }
-    }
-    if app {
-        // LaunchServices starts in /. Forward path overrides only; never
-        // expose credentials or the rest of the environment in open's argv.
-        for key in ["ISOCAST_SETUP", "ISOCAST_LOG_DIR", "ISOCAST_PLUGINS", "ISOCAST_MACHINE_PROFILE",
-            "ISOCAST_STREAM_CA_FILE", "ISOCAST_OBS_FOLDER", "ISOCAST_REMOTE_CLIENT"] {
-            if std.sys.Env.var_non_empty(key) is .Some(value) {
-                if !value.starts_with("/") { app = false; break }
-                paths.push("$key=$value")
-            }
-        }
-    }
-    let cmd = std.sys.command(if app { "/usr/bin/open" } else { exe.clone() })
-    if app {
-        std.sys.arg(mut cmd, "-g")
-        if explicit { std.sys.arg(mut cmd, "-n") }
-        std.sys.arg(mut cmd, "-a")
-        std.sys.arg(mut cmd, exe[0..(exe.len() - suffix.len())].clone())
-        for pair in paths {
-            std.sys.arg(mut cmd, "--env")
-            std.sys.arg(mut cmd, pair)
-        }
-    } else if explicit && std.sys.Env.var_non_empty("ISOCAST_SOCKET") != .Some(socket.clone()) {
-        let vars: Vec<str> = []
-        for (key, value) in std.sys.Env.vars() {
-            if !eq_ci(key, "ISOCAST_SOCKET") { vars.push("$key=$value") }
-        }
-        vars.push("ISOCAST_SOCKET=$socket")
-        cmd.env = .Some(move vars)
-    }
-    cmd
-}
-
-priv fn spawn_daemon(exe: str, socket: str, explicit: bool) -> Result<(), RpcReply>
-    needs { std.sys.Env, std.sys.Process }
-{
-    let cmd = launch_command(exe, socket, explicit)
-    let opts = std.sys.SpawnOptions {
-        stdin: .Null, stdout: .Null, stderr: .Null,
-        own_group: false, reset_sigpipe: true, detached: true,
-    }
-    let child = std.sys.spawn_io(cmd, opts) catch {
-        e => return .Err(start_error("could not launch $exe: ${e.kind.message()}")),
-    }
-    match child.detach() {
-        .Ok(_) => .Ok(()),
-        .Err(e) => {
-            let std.sys.IoDetachError { child: pending, error } = move e
-            pending.abort()
-            .Err(start_error("could not detach $exe: ${error.kind.message()}"))
-        },
-    }
-}
-
 priv fn sibling_lock(socket: str, suffix: str) -> str {
-    std.path.with_extension_in(std.path.host_flavor(), socket, suffix) ?? "$socket.$suffix"
+    isocast.handoff.sibling_lock_path(socket, suffix)
 }
 
-/// Match the Rust client's persistent lock inode. Never unlink it under
-/// concurrent waiters. Lock files are private and not inherited by the child.
+/// Persistent exclusive lock on `path` (never unlinked). Used by trust-store
+/// mutations and launch coordination.
 priv fn acquire_lock(path: str) -> std.os.Fd
-    needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { CommandError }
+    needs { std.sys.Fs, std.sys.Clock } fails { CommandError }
 {
     if (try std.path.parent_in(std.path.host_flavor(), path)) is .Ok(dir) && !dir.is_empty() {
         std.sys.Fs.make_dir_all(dir) catch { e => fail failed("$dir: ${e.kind.message()}") }
@@ -128,12 +63,13 @@ priv fn acquire_lock(path: str) -> std.os.Fd
     }
     let until = std.sys.Clock.now() + 10000000000
     loop {
-        match try std.os.flock(fd, .ExclusiveNonBlocking) {
-            .Ok(_) => return move fd,
+        match try std.sys.Fs.lock(fd, .ExclusiveNonBlocking) {
+            .Ok => return move fd,
             .Err(e) => {
-                if (e.code != std.os.EAGAIN && e.code != std.os.EINTR) || std.sys.Clock.now() >= until {
-                    std.sys.close_quiet(move fd)
-                    fail failed("cannot lock $path: ${e.message()}")
+                let retry = e.kind is .WouldBlock || e.kind.is_interrupted()
+                if !retry || std.sys.Clock.now() >= until {
+                    std.sys.Fs.close_quiet(move fd)
+                    fail failed("cannot lock $path: ${e.kind.message()}")
                 }
             },
         }
@@ -141,46 +77,193 @@ priv fn acquire_lock(path: str) -> std.os.Fd
     }
 }
 
-/// A busy engine can refuse connections while it still owns a recording.
-priv fn engine_busy(path: str) -> bool needs { std.os.Libc, std.sys.Fs } {
-    let fd = std.sys.Fs.open(sibling_lock(path, "lock"), .ReadNonBlockNoFollow) catch {
-        e => return !(e.kind is .NotFound),
+priv fn ctl_spawn(exe: str, socket: str, explicit_socket: bool) -> Result<(), str>
+    needs { CtlHost, std.sys.Env, std.sys.Process }
+{
+    if std.os.target() is .Windows {
+        let rc = Native.spawn_daemon(exe, socket, if explicit_socket { 1i32 } else { 0i32 })
+        if rc != 0 {
+            if rc > 0 {
+                return .Err("could not launch $exe with job breakaway (Windows error $rc); open Isocast directly to start the local engine")
+            }
+            return .Err("could not launch $exe with job breakaway; open Isocast directly to start the local engine")
+        }
+        return .Ok(())
     }
-    let busy = (try std.os.flock(fd, .SharedNonBlocking)).is_err()
-    std.sys.close_quiet(move fd)
-    busy
+    isocast.handoff.host.spawn_daemon(exe, socket, explicit_socket)
 }
 
-priv fn launch_locked(mut c: Conn, exe: str) -> Result<(), RpcReply>
-    needs { CtlHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+/// Connect to a running local daemon, retrying up to BUSY_TIMEOUT_MS while a
+/// daemon holds the instance lock (starting, exiting or overloaded). Returns
+/// `.Ok(true)` when connected, `.Ok(false)` when no daemon is running.
+priv fn connect_local_waiting(mut c: Conn) -> Result<bool, RpcReply>
+    needs { CtlHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock }
 {
-    let until = std.sys.Clock.now() + 5000000000
-    let launched = false
+    let until = std.sys.Clock.now() + isocast.handoff.BUSY_TIMEOUT_MS * 1000000
+    let disk = disk_endpoint(c.path)
     loop {
         match conn_connect(mut c) {
-            .Ok(_) => return .Ok(()),
+            .Ok(_) => return .Ok(true),
+            .Err(e) => {
+                if !e.not_running { return .Err(e) }
+                let .Some(pid) = isocast.handoff.host.running_daemon_lock(disk) else {
+                    return .Ok(false)
+                }
+                if std.sys.Clock.now() >= until {
+                    return .Err(start_error(isocast.handoff.host.busy_timeout_error(c.path, pid)))
+                }
+            },
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+/// Launch at most one daemon under `launch.lock`. Returns `.Ok(true)` if this
+/// call spawned it, `.Ok(false)` if it joined one started concurrently.
+priv fn launch_local(mut c: Conn, exe_override: Option<str>, explicit_socket: bool) -> Result<bool, RpcReply>
+    needs { CtlHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    let disk = disk_endpoint(c.path)
+    let guard = match isocast.handoff.host.acquire_launch_lock(disk, isocast.handoff.LAUNCH_LOCK_TIMEOUT_MS) {
+        .Ok(fd) => move fd,
+        .Err(msg) => return .Err(start_error(msg)),
+    }
+    defer std.sys.Fs.close_quiet(move guard)
+    match connect_local_waiting(mut c) {
+        .Ok(true) => return .Ok(false),
+        .Ok(false) => {},
+        .Err(e) => return .Err(reply_err(e.code, e.err, e.not_running, e.unreachable)),
+    }
+    let exe = if exe_override is .Some(p) {
+        p.clone()
+    } else {
+        match isocast.handoff.host.find_daemon_path() {
+            .Ok(p) => p,
+            .Err(msg) => return .Err(reply_err(-32000, msg, true, true)),
+        }
+    }
+    if ctl_spawn(exe, c.path, explicit_socket) is .Err(msg) {
+        return .Err(start_error(msg))
+    }
+    let until = std.sys.Clock.now() + isocast.handoff.SPAWN_TIMEOUT_MS * 1000000
+    loop {
+        match conn_connect(mut c) {
+            .Ok(_) => return .Ok(true),
             .Err(e) => if !e.not_running { return .Err(e) },
         }
         if std.sys.Clock.now() >= until {
             return .Err(start_error("isocastd did not start listening at ${c.path} within 5 seconds"))
         }
-        if !launched && !engine_busy(disk_endpoint(c.path)) {
-            if spawn_daemon(exe, c.path, c.explicit_socket || std.sys.Env.var_non_empty("ISOCAST_SOCKET").is_some()) is .Err(e) { return .Err(e) }
-            launched = true
-        }
-        std.sys.Clock.sleep(std.time.millis(25))
+        std.sys.Clock.sleep(std.time.millis(50))
     }
 }
 
-priv fn launch(mut c: Conn, exe: str) -> Result<(), RpcReply>
+priv fn record_handoff_warning(mut c: Conn, warning: str) needs { std.os.Libc } {
+    if warning.is_empty() { return }
+    c.handoff_warning = warning.clone()
+    if !c.warned {
+        c.warned = true
+        stderr_line(warning)
+    }
+}
+
+priv fn reconcile_local(mut c: Conn, allow_launch: bool) -> Result<(), RpcReply>
     needs { CtlHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
 {
-    let lock = acquire_lock(sibling_lock(disk_endpoint(c.path), "launch.lock")) catch {
-        e => return .Err(start_error(e.message)),
+    let scope = isocast.handoff.Scope {
+        is_remote: c.target.is_some(),
+        explicit_socket: c.explicit_socket || std.sys.Env.var_non_empty("ISOCAST_SOCKET").is_some(),
+        explicit_daemon: std.sys.Env.var_non_empty("ISOCAST_DAEMON").is_some(),
+        explicit_engine: if allow_launch { false } else { c.explicit_engine },
+        no_start: c.no_start,
     }
-    let result = launch_locked(mut c, exe)
-    std.sys.close_quiet(move lock)
-    result
+    if !isocast.handoff.should_reconcile(scope) { return .Ok(()) }
+
+    let rec = isocast.handoff.Reconciler.new(CTL_VERSION, BUILD_COMMIT, allow_launch)
+    let action = rec.start()
+    loop {
+        match action {
+            .Call { method, timeout_ms } => {
+                let (outcome, body) = conn_raw_rpc(mut c, method, timeout_ms)
+                action = match rec.phase {
+                    .WaitHello => rec.on_hello(outcome, body.view_of()),
+                    .WaitStatus => {
+                        let exec_canon: Option<str> = if outcome.ok && isocast.handoff.parse_status_daemon(body.view_of()) is .Some(d) {
+                            isocast.handoff.host.resolve_existing_path(d.executable)
+                        } else {
+                            .None
+                        }
+                        rec.on_status(outcome, body.view_of(), exec_canon)
+                    },
+                    .WaitShutdown => rec.on_shutdown(outcome),
+                    .WaitReplacementHello => rec.on_replacement_hello(outcome, body.view_of()),
+                    _ => isocast.handoff.Action.Failed { message: "unexpected handoff state" },
+                }
+            },
+            .ProbeInstalled => {
+                let cache = isocast.handoff.host.ProbeCache.new()
+                let probe = isocast.handoff.host.probe_installed_cached(CTL_VERSION, BUILD_COMMIT, mut cache)
+                action = rec.on_probe(probe.installed_canon, probe.bundled_build)
+            },
+            .WaitHangup { timeout_ms } => {
+                let hung = conn_wait_hangup(c, timeout_ms)
+                conn_close(mut c)
+                action = rec.on_hangup(hung)
+            },
+            .ConnectReplacement { allow_launch: can_launch } => {
+                conn_close(mut c)
+                match connect_local_waiting(mut c) {
+                    .Ok(true) => action = rec.on_replacement_connected(true, ""),
+                    .Ok(false) => {
+                        if can_launch {
+                            match launch_local(mut c, .None, false) {
+                                .Ok(_) => action = rec.on_replacement_connected(true, ""),
+                                .Err(e) => action = rec.on_replacement_connected(false, e.err),
+                            }
+                        } else {
+                            action = rec.on_replacement_connected(false, "")
+                        }
+                    },
+                    .Err(e) => action = rec.on_replacement_connected(false, e.err),
+                }
+            },
+            .Done { warning, .. } => {
+                record_handoff_warning(mut c, warning)
+                return .Ok(())
+            },
+            .Failed { message } => {
+                conn_close(mut c)
+                return .Err(start_error(message))
+            },
+        }
+    }
+}
+
+priv fn ensure_local_engine(mut c: Conn) -> Result<(), RpcReply>
+    needs { CtlHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    match connect_local_waiting(mut c) {
+        .Ok(true) => {
+            if c.autostart || c.reconcile_existing {
+                return reconcile_local(mut c, c.autostart)
+            }
+            .Ok(())
+        },
+        .Ok(false) => {
+            if !c.autostart {
+                let msg = "isocastd is not running or unreachable at ${c.path}; start Isocast or run `isocast engine start`"
+                return .Err(reply_err(-32000, msg, true, true))
+            }
+            let explicit_sock = c.explicit_socket || std.sys.Env.var_non_empty("ISOCAST_SOCKET").is_some()
+            let spawned = match launch_local(mut c, .None, explicit_sock) {
+                .Ok(s) => s,
+                .Err(e) => return .Err(reply_err(e.code, e.err, e.not_running, e.unreachable)),
+            }
+            if spawned { return .Ok(()) }
+            reconcile_local(mut c, true)
+        },
+        .Err(e) => .Err(reply_err(e.code, e.err, e.not_running, e.unreachable)),
+    }
 }
 
 priv fn restart(mut ctx: Ctx, force: bool) -> u8
@@ -195,11 +278,10 @@ priv fn restart(mut ctx: Ctx, force: bool) -> u8
         fail CommandError { code: EXIT_UNREACHABLE, message: "cannot find isocastd; set ISOCAST_DAEMON" }
     }
     ctx.conn.path = resolve_socket(ctx.g.socket)
-    let lock = acquire_lock(sibling_lock(disk_endpoint(ctx.conn.path), "launch.lock"))?
-    defer std.sys.close_quiet(move lock)
-    match conn_connect(mut ctx.conn) {
-        .Ok(_) => {
-            ctx.conn.timeout_ms = 45000
+    let disk = disk_endpoint(ctx.conn.path)
+    match connect_local_waiting(mut ctx.conn) {
+        .Ok(true) => {
+            ctx.conn.timeout_ms = isocast.handoff.SHUTDOWN_TIMEOUT_MS
             let r = call_no_params(mut ctx, if force { "shutdown" } else { "shutdown_if_idle" })
             if !r.ok { return emit_rpc_err(mut ctx, r) }
             if (parse_doc(r.result.view_of())) is .Ok(ack) && !j_bool(ack.root(), "stopped", true) {
@@ -207,24 +289,24 @@ priv fn restart(mut ctx: Ctx, force: bool) -> u8
             }
             confirm_exit(ctx.conn.fd)?
             conn_close(mut ctx.conn)
-            // EOF alone can be a closed session. While we hold the launch
-            // lock, wait for the old listener to stop accepting connections.
-            let deadline = std.sys.Clock.now() + 5000000000
+            let deadline = std.sys.Clock.now() + 30000000000
             loop {
                 match conn_connect(mut ctx.conn) {
                     .Ok(_) => conn_close(mut ctx.conn),
                     .Err(e) => {
                         if !e.not_running { return emit_rpc_err(mut ctx, e) }
-                        break
+                        if isocast.handoff.host.running_daemon_lock(disk).is_none() { break }
                     },
                 }
                 if std.sys.Clock.now() >= deadline { fail failed("the old engine is still listening") }
                 std.sys.Clock.sleep(std.time.millis(25))
             }
         },
-        .Err(e) => if !e.not_running { return emit_rpc_err(mut ctx, e) },
+        .Ok(false) => {},
+        .Err(e) => return emit_rpc_err(mut ctx, e),
     }
-    if launch_locked(mut ctx.conn, exe) is .Err(e) { return emit_rpc_err(mut ctx, e) }
+    let explicit_sock = ctx.conn.explicit_socket || std.sys.Env.var_non_empty("ISOCAST_SOCKET").is_some()
+    if launch_local(mut ctx.conn, .Some(exe), explicit_sock) is .Err(e) { return emit_rpc_err(mut ctx, e) }
     ctx.conn.timeout_ms = 5000
     let hello = call_no_params(mut ctx, "hello")
     if !hello.ok { return emit_rpc_err(mut ctx, hello) }
@@ -319,22 +401,22 @@ test "launch policy keeps idle probes and controls offline" {
     assert !may_start(["record", "stop"]) && !may_start(["call", "shutdown"])
     assert !may_start(["call", "pause"]) && !may_start(["call", "replay_save"])
     assert may_start(["hello"]) && may_start(["record", "start"]) && may_start(["canvas", "list"])
-    assert sibling_lock("/tmp/name.sock", "launch.lock") == "/tmp/name.launch.lock"
+    assert isocast.handoff.sibling_lock_path("/tmp/name.sock", "launch.lock") == "/tmp/name.launch.lock"
 }
 
 test "launch keeps defaults implicit and preserves an explicit socket across exec" {
     let env = std.sys.EnvMap.from([("ISOCAST_SETUP", "/scratch/setup.toml")])?
     provide { std.sys.Env.Fixed(move env) } {
         let path = "/scratch/a test.sock"
-        assert launch_command("/bin/isocastd", path, false).env.is_none()
-        let .Some(vars) = launch_command("/bin/isocastd", path, true).env else { assert false; return }
+        assert isocast.handoff.host.launch_command("/bin/isocastd", path, false).env.is_none()
+        let .Some(vars) = isocast.handoff.host.launch_command("/bin/isocastd", path, true).env else { assert false; return }
         assert vars.contains("ISOCAST_SOCKET=$path") && vars.contains("ISOCAST_SETUP=/scratch/setup.toml")
         if std.os.macos() {
             let exe = "/scratch/Isocast Engine.app/Contents/MacOS/Isocast Engine"
-            let app = launch_command(exe, path, true)
+            let app = isocast.handoff.host.launch_command(exe, path, true)
             assert app.program == "/usr/bin/open" && app.args.contains("ISOCAST_SOCKET=$path")
-            assert app.args.contains("/scratch/Isocast Engine.app") && app.args.contains("-g")
-            assert launch_command(exe, "relative.sock", true).program == exe
+            assert app.args.contains("/scratch/Isocast Engine.app") && app.args.contains("-g") && app.args.contains("-n")
+            assert isocast.handoff.host.launch_command(exe, "relative.sock", true).program == exe
         }
     }
 }

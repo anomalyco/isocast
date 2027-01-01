@@ -1,0 +1,366 @@
+namespace isocastd_core
+
+priv const REPORT_ENDPOINT: str = "https://isocast-report-worker.exonenterprise.workers.dev/reports"
+priv const REPORT_ZIP_LIMIT: u64 = 50*1024*1024
+
+// Only bytes the caller has already been able to preview enter this queue.
+// There is no pathname to reopen between writing and sending the archive.
+priv struct ReportUpload { endpoint: str, issue: str, report: str, zip: Vec<u8>, version: str, os: str }
+priv struct ReportReply { error: str = "", issue: str = "", id: str = "", deduplicated: bool = false }
+priv struct Submission {
+    active: bool = false, client: u64 = 0, id: std.json.Value = .Null, result: std.json.Value = .Null,
+    pending: Option<ReportUpload> = .None,
+}
+
+priv fn with_submission(result: std.json.Value, reply: ReportReply) -> std.json.Value {
+    let patch = if !reply.error.is_empty() {
+        isocast.proto.object([("submit_error", isocast.proto.string(reply.error))])
+    } else {
+        let submitted = isocast.proto.object([("issue_url", isocast.proto.string(reply.issue)),
+            ("report_id", isocast.proto.string(reply.id)), ("deduplicated", isocast.proto.value(reply.deduplicated))])
+        isocast.proto.object([("submitted", submitted)])
+    }
+    isocast.proto.merge_patch(result, patch)
+}
+
+priv fn pump_report(mut s: Server, bus: Outbound) {
+    if !s.submission.active { return }
+    if s.submission.pending.take() is .Some(upload) {
+        if bus.uploads.try_send(upload).is_ok() { return }
+        finish_report(mut s, ReportReply { error: "report uploader busy" })
+    } else if bus.replies.try_recv() is .Ok(reply) { finish_report(mut s, reply) }
+}
+
+priv fn finish_report(mut s: Server, reply: ReportReply) {
+    let state = std.mem.replace(mut s.submission, Submission {})
+    if state.client != 0 {
+        queue(mut s, state.client, isocast.proto.success(state.id, with_submission(state.result, reply)))
+    }
+}
+
+priv fn report_id_path(paths: Paths, os: str) -> str needs { std.sys.Env } {
+    if os == "linux" && std.sys.Env.var_non_empty("ISOCAST_SOCKET").is_none() { return "${paths.state}/isocastd.install-id" }
+    sibling(paths.lock, "install-id") ?? ""
+}
+
+priv fn install_id(path: str) -> str needs { Host, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    let bad = fault("cannot persist the report installation ID")
+    if path.is_empty() { fail bad }
+    if (try std.sys.Fs.lstat(path)) is .Ok(stat) {
+        if !(stat.kind is .File) { fail bad }
+        if stat.len >= 32 && stat.len <= 128 {
+            let file = mediaio.Storage.open(path, .{ mode: .ReadOnly, no_follow: true }) ?? fail bad
+            defer mediaio.Storage.close(move file) ?? ()
+            let bytes = Vec.zeroed_u8(stat.len)
+            if (mediaio.Storage.read_at(file, 0, mut bytes) ?? 0) != stat.len { fail bad }
+            let id = (std.text.from_utf8_slice(bytes) ?? "").trim()
+            if id.len() == 32 && (std.bytes.of_str(id).all { b => std.text.is_ascii_hexdigit(b) }) {
+                return id.ascii_lower_str()
+            }
+        }
+    }
+    let bytes = [0u8; 16]
+    Host.random(mut bytes)
+    let id = std.enc.hex_str(bytes)
+    let parent = std.path.parent_in(std.path.host_flavor(), path) ?? fail bad
+    std.sys.Fs.make_dir_all(parent) ?? fail bad
+    mediaio.Storage.write_atomic(path, id, 0o600) ?? fail bad
+    id
+}
+
+priv fn truncate_chars(text: str, max_chars: u64) -> str {
+    if std.text.char_count(text) <= max_chars { return text.clone() }
+    let count = 0u64
+    for i in 0..text.len() {
+        if !text.is_char_boundary(i) { continue }
+        if count == max_chars-1 { return "${text[0..i]}\u{2026}" }
+        count += 1
+    }
+    text.clone()
+}
+
+// If truncating at 80 characters would split a redacted URL (turning
+// https://host/[redacted] into a partial path), cut before that URL instead.
+priv fn cut_before_url(line: str, limit: u64) -> u64 {
+    let i = 0u64
+    while i < line.len() {
+        if line.byte(i) <= 32 { i += 1; continue }
+        let start = i
+        while i < line.len() && line.byte(i) > 32 { i += 1 }
+        if start < limit && i > limit && line[start..i].contains("://") {
+            return start
+        }
+    }
+    limit
+}
+
+priv fn report_title_line(description: str, version: str) -> str {
+    let line = description.split("\n")[0].trim()
+    if line.is_empty() || line == "No description supplied." { return truncate_chars("Bug report from Isocast $version", 200) }
+    if std.text.char_count(line) <= 80 { return line }
+    let limit = 0u64
+    let count = 0u64
+    for i in 0..line.len() {
+        if !line.is_char_boundary(i) { continue }
+        if count == 79 { limit = i; break }
+        count += 1
+    }
+    let cut = cut_before_url(line, limit)
+    let prefix = line[0..cut].trim()
+    if prefix.is_empty() { return truncate_chars("Bug report from Isocast $version", 200) }
+    "${prefix}\u{2026}"
+}
+
+// Match Rust submit.rs: derive the issue title from the first line of the
+// previewed ISSUE.md Description section.
+priv fn report_title(issue: str, version: str) -> str {
+    if (try issue.split_once("## Description\n\n")) is .Ok(parts) {
+        let first = parts.after.split("\n")[0]
+        let start = 0u64
+        while start < first.len() && first.byte(start) == '>' { start += 1 }
+        return report_title_line(first[start..first.len()].trim(), version)
+    }
+    report_title_line(issue, version)
+}
+
+// Pre-upload safety net matching Rust scan.rs and services/report-worker/src/scan.ts.
+// Returns the rule name on a finding, never the offending text.
+priv fn token_run(s: str, start: u64, n: u64) -> bool {
+    if start+n > s.len() { return false }
+    for i in start..start+n {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' { return false }
+    }
+    true
+}
+
+priv fn is_apple_edge(s: str, idx: u64) -> bool {
+    let b = s.byte(idx)
+    (b >= 'a' && b <= 'z') || b == '-'
+}
+
+priv fn has_stream_key_path(link: str) -> bool {
+    let s = link.ascii_lower_str()
+    for seg in ["/live/", "/x/", "/app/"] {
+        let pos = 0u64
+        while (try s.find_from(seg, pos)) is .Ok(at) {
+            if token_run(s, at+seg.len(), 16) { return true }
+            pos = at+1
+        }
+    }
+    false
+}
+
+priv fn is_report_sensitive_key(key: str) -> bool {
+    redact.is_sensitive_key(key) ||
+        (key is "bearer" | "authentication" | "apikey" | "accesstoken" | "refreshtoken" | "clientsecret" | "streamkey")
+}
+
+priv fn report_unsafe(text: str) -> Option<str> {
+    let s = text.ascii_lower_str()
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 'b' && s.matches_at(i, "begin ") {
+            let k = i+6
+            while k < s.len() && ((s.byte(k) >= 'a' && s.byte(k) <= 'z') || s.byte(k) == ' ') { k += 1 }
+            if s[i..k].contains("private key") { return .Some("a private key") }
+        }
+        if b == 'g' && (s.matches_at(i, "github_pat_") && token_run(s, i+11, 30) ||
+            s.matches_at(i, "gh") && i+4 < s.len() && (s.byte(i+2) is 'p' | 'o' | 'u' | 's' | 'r') &&
+            s.byte(i+3) == '_' && token_run(s, i+4, 30)) { return .Some("a GitHub token") }
+        if b == 'a' && (s.matches_at(i, "akia") || s.matches_at(i, "asia")) && token_run(s, i+4, 16) {
+            return .Some("an AWS access key")
+        }
+        if b == 's' && s.matches_at(i, "sk-") && token_run(s, i+3, 30) { return .Some("an API key") }
+        if b == 'x' && (s.matches_at(i, "xoxb-") || s.matches_at(i, "xoxp-")) && token_run(s, i+5, 20) {
+            return .Some("a Slack token")
+        }
+        if b == 'e' && s.matches_at(i, "eyj") && token_run(s, i+3, 10) && s.contains(".eyj") {
+            return .Some("a JSON web token")
+        }
+        if b == 'l' && s.matches_at(i, "live_") && (i == 0 || !std.text.is_ascii_alnum(s.byte(i-1))) {
+            let k = i+5
+            while k < s.len() && std.text.is_ascii_digit(s.byte(k)) { k += 1 }
+            if k > i+5 && k < s.len() && s.byte(k) == '_' && token_run(s, k+1, 16) {
+                return .Some("a Twitch stream key")
+            }
+        }
+        if i+19 <= s.len() && s.byte(i+4) == '-' && s.byte(i+9) == '-' && s.byte(i+14) == '-' &&
+            (i == 0 || !is_apple_edge(s, i-1)) && (i+19 == s.len() || !is_apple_edge(s, i+19)) {
+            let apple = for j in 0..19 {
+                if j%5 != 4 && !(s.byte(i+j) >= 'a' && s.byte(i+j) <= 'z') { break false }
+            } else { true }
+            if apple { return .Some("an Apple app-specific password") }
+        }
+        i += 1
+    }
+    let pos = 0u64
+    while pos < s.len() {
+        let start = pos
+        while pos < s.len() {
+            let c = s.byte(pos)
+            if !std.text.is_ascii_alnum(c) && !(c is '_' | '.' | '-') { break }
+            pos += 1
+        }
+        if pos == start { pos += 1; continue }
+        let key = s[start..pos].clone()
+        if s.matches_at(pos, "://") && (key is "http" | "https" | "rtmp" | "rtmps" | "ws" | "wss" | "rtsp" | "rtsps" | "srt") {
+            let at = pos+3
+            while at < s.len() && s.byte(at) > 32 && !(s.byte(at) is '"' | '\'' | '<' | '>' | '\\') { at += 1 }
+            let link = s[pos+3..at].clone()
+            if (key == "rtmp" || key == "rtmps") && has_stream_key_path(link) {
+                return .Some("a stream URL with a key")
+            }
+            if link.contains("@") || link.contains("?") || link.contains("#") {
+                return .Some("a URL with a user name, query or fragment")
+            }
+            if (try link.split_once("/")) is .Ok(p) && !p.after.is_empty() && p.after != "[redacted]" {
+                return .Some("a URL with a path (capability URLs must be redacted)")
+            }
+            pos = at
+            continue
+        }
+        if !is_report_sensitive_key(key) { continue }
+        let at = pos
+        while at < s.len() && (s.byte(at) <= 32 || s.byte(at) is '"' | '\'' | '\\') { at += 1 }
+        if key == "bearer" && at > pos { }
+        else if at < s.len() && (s.byte(at) is '=' | ':') { at += 1 }
+        else if s.matches_at(at, "is ") { at += 3 }
+        else { continue }
+        while at < s.len() && (s.byte(at) <= 32 || s.byte(at) is '"' | '\'' | '\\') { at += 1 }
+        if at < s.len() {
+            if !s.matches_at(at, "[redacted]") { return .Some("a credential in text") }
+            let end = at+10
+            if end < s.len() && s.byte(end) > 32 && !(s.byte(end) is ',' | ';' | '}' | ']' | '"' | '\'' | '\\') {
+                return .Some("a credential in text")
+            }
+        }
+    }
+    .None
+}
+
+priv fn report_request(target: WebTarget, job: ReportUpload, install: str, boundary: str) -> Vec<u8> fails { Fault } {
+    if job.zip.len() > REPORT_ZIP_LIMIT { fail fault("report zip exceeds 50 MiB") }
+    let title = report_title(job.issue, job.version)
+    let version = truncate_chars(job.version, 64)
+    let mac = truncate_chars(job.os, 200)
+    if std.text.char_count(job.issue) > 60000 { fail fault("fields.issue exceeds 60000 characters") }
+    if report_unsafe(title) is .Some(rule) { fail fault("fields.title contains $rule; nothing was uploaded") }
+    if report_unsafe(job.issue) is .Some(rule) { fail fault("fields.issue contains $rule; nothing was uploaded") }
+    if report_unsafe(version) is .Some(rule) { fail fault("fields.version contains $rule; nothing was uploaded") }
+    if report_unsafe(mac) is .Some(rule) { fail fault("fields.mac contains $rule; nothing was uploaded") }
+    if report_unsafe(job.report) is .Some(rule) { fail fault("report.json contains $rule; nothing was uploaded") }
+    let fields = isocast.proto.object([("schema", isocast.proto.value(1u64)),
+        ("title", isocast.proto.string(title)), ("issue", isocast.proto.string(job.issue)),
+        ("version", isocast.proto.string(version)), ("mac", isocast.proto.string(mac))]).encode()
+    if fields.len() > 131072 { fail fault("report fields exceed 128 KiB") }
+    let start = "--$boundary\r\nContent-Disposition: form-data; name=\"fields\"\r\nContent-Type: application/json\r\n\r\n$fields\r\n--$boundary\r\nContent-Disposition: form-data; name=\"zip\"; filename=\"report.zip\"\r\nContent-Type: application/zip\r\n\r\n"
+    let finish = "\r\n--$boundary--\r\n"
+    let length = start.len()+job.zip.len()+finish.len()
+    let header = "POST ${target.path} HTTP/1.1\r\nHost: ${target.authority}\r\nUser-Agent: isocast/$PRODUCT\r\nIsocast-Install-Id: $install\r\nContent-Type: multipart/form-data; boundary=$boundary\r\nContent-Length: $length\r\nConnection: close\r\n\r\n"
+    let request = Vec.with_capacity_u8(header.len()+length)
+    request.push_bytes(header)
+    request.push_bytes(start)
+    request.push_bytes(job.zip)
+    request.push_bytes(finish)
+    request
+}
+
+priv fn error_reason(body: [u8]) -> str {
+    let raw = std.text.from_utf8_slice(body) ?? return ""
+    let value = std.json.Value.parse(raw) ?? return ""
+    let msg = isocast.proto.get(value, "error").as_str() ?? return ""
+    let scrubbed = redact_urls(redact.scrub(msg))
+    let clean: Vec<u8> = []
+    let space = false
+    for b in std.bytes.of_str(scrubbed) {
+        if b <= 32 || b == 127 {
+            if !clean.is_empty() && !space { clean.push(' '); space = true }
+        } else {
+            clean.push(b)
+            space = false
+        }
+    }
+    let end = if !clean.is_empty() && clean[clean.len()-1] == ' ' { clean.len()-1 } else { clean.len() }
+    let text = std.text.from_utf8_slice(clean[0..end]) ?? return ""
+    truncate_chars(text, 200)
+}
+
+priv fn report_reply(response: WebResponse) -> ReportReply fails { Fault } {
+    if response.status != 201 {
+        let reason = error_reason(response.body)
+        if reason.is_empty() { fail fault("the report service answered ${response.status}") }
+        fail fault("the report service answered ${response.status}: $reason")
+    }
+    let bad = fault("invalid response from the report service")
+    let raw = std.text.from_utf8_slice(response.body) ?? fail bad
+    let value = std.json.Value.parse(raw) ?? fail bad
+    let issue = isocast.proto.text(value, "issue_url", "")
+    let id = isocast.proto.get(value, "report_id").as_str() ?? fail bad
+    let url = std.url.parse_view(issue) ?? fail bad
+    let target = web_target(issue.split("#")[0]) ?? fail bad
+    if url.userinfo.len != 0 || !target.secure || target.websocket || id.is_empty() { fail bad }
+    ReportReply { issue, id, deduplicated: isocast.proto.flag(value, "deduplicated", false) }
+}
+
+priv fn upload_report(job: ReportUpload, path: str, bus: Outbound, wake: reactor.Waker) -> ReportReply
+    needs { Host, std.sys.Fs, mediaio.Storage, reactor.Reactor, tlsx.Tls, std.sys.Dns, std.sys.TlsRoots } fails { Fault } {
+    let endpoint = if job.endpoint.trim().is_empty() { REPORT_ENDPOINT } else { job.endpoint.clone() }
+    let bad = fault("report endpoint must be HTTPS or loopback HTTP without credentials")
+    let target = web_target(endpoint) ?? fail bad
+    if target.websocket { fail bad }
+    let nonce = [0u8; 24]
+    Host.random(mut nonce)
+    let request = report_request(target, job, install_id(path)?, "isocast-${std.enc.hex_str(nonce)}")?
+    defer request.zeroize()
+    let feed = feed_session(FeedJob {})?
+    let response = web_exchange(bus, wake, target, request, mut feed) ?? fail fault("couldn't reach the report service or read its reply")
+    report_reply(response)?
+}
+
+priv fn report_worker(bus: Outbound, wake: reactor.Waker, path: str)
+    needs { Host, std.sys.Fs, mediaio.Storage, reactor.Reactor, tlsx.Tls, std.sys.Dns, std.sys.TlsRoots } {
+    while (try bus.uploads.recv()) is .Ok(job) {
+        defer job.zip.zeroize()
+        if bus.uploads.is_closed() { return }
+        let reply = upload_report(job, path, bus, wake) catch { e => ReportReply { error: e.message.clone() } }
+        let _ = bus.replies.try_send(reply)
+        reactor.Reactor.signal(wake) ?? ()
+    }
+}
+
+test "submission accepts only a created report with a safe HTTPS issue link and scrubs errors" {
+    let response = WebResponse { limit: 65536, status: 201 }
+    for url in ["http://example.org/", "https://user@example.org/", "wss://example.org/", "file:///issue"] {
+        response.body = std.bytes.of_str("{\"issue_url\":\"$url\",\"report_id\":\"1\"}")
+        assert (try report_reply(response)).is_err()
+    }
+    response.body = std.bytes.of_str(r#"{"issue_url":"https://example.org/1#comment","report_id":"2","deduplicated":true}"#)
+    assert report_reply(response)?.deduplicated
+    response.status = 302
+    response.body = []
+    assert (try report_reply(response)).is_err()
+    response.status = 429
+    response.body = std.bytes.of_str("{\"error\":\"rate limited\\r\\nsee https://secret.example/x?k=1 password=hide\"}")
+    assert (try report_reply(response)) is .Err(err) && err.message.contains("429: rate limited see https://secret.example/[redacted] password=[redacted]")
+    response.status = 503
+    response.body = std.bytes.of_str("<html>do-not-reflect</html>")
+    assert (try report_reply(response)) is .Err(html_err) && html_err.message == "the report service answered 503"
+}
+
+test "ISSUE.md supplies the title, redacted links pass, long-line links cut before URL and secrets name the rule" {
+    let md = build_issue_md(IssueDoc { version: "0.0.19 (abc)", os: "linux", state: "idle", description: "Actual title\nsee https://example.org/[redacted]", triage: "{\"schema\":1}" })
+    assert report_title(md, "0.0.19") == "Actual title"
+    assert report_title(build_issue_md(IssueDoc { version: "0.0.19", os: "linux", state: "idle", description: "", triage: "{}" }), "0.0.19") == "Bug report from Isocast 0.0.19"
+    let long_line = "Crash after pressing Stop while checking the documentation page at https://example.org/[redacted]"
+    let cut_title = report_title_line(long_line, "0.0.19")
+    assert !cut_title.contains("://") && cut_title.ends_with("\u{2026}") && report_unsafe(cut_title).is_none()
+    let only_url = "https://a-very-long-subdomain-name-that-crosses-the-eighty-character-limit.example.org/[redacted]"
+    assert report_title_line(only_url, "0.0.19") == "Bug report from Isocast 0.0.19"
+    assert report_unsafe(md).is_none()
+    assert report_unsafe("retry after 30s, token: [redacted]").is_none()
+    assert report_unsafe("a token is still-visible").is_some()
+    assert report_unsafe("https://example.org/link?key=private").is_some()
+    let tail = "ijkl-mnop"; assert report_unsafe("abcd-efgh-$tail") == .Some("an Apple app-specific password")
+}

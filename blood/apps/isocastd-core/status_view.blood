@@ -1,0 +1,1521 @@
+namespace isocastd_core
+
+// Structural status, doctor, overview, engine-info, governor, stream, replay,
+// and debug replies aligned with the wire protocol schemas. Every helper keeps
+// explicit JSON nulls intact (unlike RFC 7396 merge_patch), avoids blocking
+// OS probes on the `status` hot path, and omits unmeasured metrics rather than
+// inventing zero counters.
+
+priv fn put_field(doc: std.json.Value, field: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if doc is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            if k != field { out.push(k, values.get(i)) }
+        }
+    }
+    out.push(field, value)
+    out.finish()
+}
+
+priv fn drop_field(doc: std.json.Value, field: str) -> std.json.Value {
+    let out = std.json.object()
+    if doc is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            if k != field { out.push(k, values.get(i)) }
+        }
+    }
+    out.finish()
+}
+
+priv fn media_source_path(setup: isocast.proto.Setup, id: str) -> str {
+    for row in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
+        if isocast.proto.text(row, "id", "") == id {
+            let files = isocast.proto.strings(isocast.proto.get(row, "files"))
+            if !files.is_empty() { return files[0].clone() }
+        }
+    }
+    ""
+}
+
+priv fn media_error_detail(s: Server, id: str, code: u32) -> str {
+    let path = media_source_path(s.ctl.setup, id)
+    if code == MEDIA_MISSING {
+        return if path.is_empty() { "source \"$id\": file does not exist" } else { "source \"$id\": $path does not exist" }
+    }
+    if code == MEDIA_OPEN_FAILED {
+        let label = if s.cfg.os == "linux" { "isocast-media could not open" } else { "could not open" }
+        return if path.is_empty() { "source \"$id\": $label media file" } else { "source \"$id\": $label $path" }
+    }
+    if code == MEDIA_TIMEOUT { return "isocast-media video decoder timed out" }
+    if code == MEDIA_HELPER_FAILED { return "isocast-media video decoder exited unexpectedly" }
+    if code == MEDIA_DECODE_FAILED { return "source \"$id\": media decode failed" }
+    input_problem(code)
+}
+
+priv fn source_is_video(kind: str) -> bool {
+    kind is "test_pattern" | "color" | "solid" | "ramp10" | "image" | "slideshow" | "text" | "browser" | "media" | "display" | "window" | "camera" | "srt" | "whip" | "chat"
+}
+
+priv fn source_is_audio_only(kind: str) -> bool {
+    kind is "tone" | "mic" | "microphone" | "audio_input" | "system_audio" | "application_audio" | "desktop_audio" | "desktop" | "app_audio"
+}
+
+priv fn build_source_row(s: Server, src: isocast.proto.Source, raw_row: std.json.Value, reported: [std.json.Value]) -> std.json.Value {
+    let enabled = isocast.proto.flag(raw_row, "enabled", true)
+    if src.kind == "camera" && (!enabled || (s.inputs.any { row => row.0 == src.id && row.1 == HIDDEN_CAMERA })) {
+        return camera_off(src.id, enabled)
+    }
+    if !enabled {
+        return isocast.proto.object([("source", isocast.proto.string(src.id)), ("state", isocast.proto.string("off")),
+            ("detail", isocast.proto.string("turned off"))])
+    }
+    if (s.inputs.find_index { r => r.0 == src.id }) is .Some(j) {
+        let code = s.inputs[j].1
+        let out = std.json.object()
+        out.push("source", isocast.proto.string(src.id))
+        if code == 1 || code == 9 {
+            out.push("state", isocast.proto.string("running"))
+            if code == 9 { out.push("warning", isocast.proto.string(input_problem(code))) }
+            if source_is_video(src.kind) && src.width > 0 && src.height > 0 {
+                out.push("width", isocast.proto.value(src.width))
+                out.push("height", isocast.proto.value(src.height))
+                if src.fps > 0 { out.push("fps", isocast.proto.value(src.fps)) }
+            }
+            if source_is_audio_only(src.kind) {
+                out.push("channels", isocast.proto.value(if src.mono { 1u32 } else { 2u32 }))
+            }
+        } else if code == 6 {
+            out.push("state", isocast.proto.string("opening"))
+        } else if code == 2 {
+            out.push("state", isocast.proto.string("waiting_for_permission"))
+            out.push("error", isocast.proto.string(input_problem(code)))
+        } else {
+            let err = if is_media_state(code) { media_error_detail(s, src.id, code) } else { input_problem(code) }
+            out.push("state", isocast.proto.string("failed"))
+            if !err.is_empty() { out.push("error", isocast.proto.string(err)) }
+        }
+        return out.finish()
+    }
+    if (reported.find_index { row => isocast.proto.text(row, "source", "") == src.id }) is .Some(k) {
+        let row = reported[k]
+        let out = std.json.object()
+        out.push("source", isocast.proto.string(src.id))
+        out.push("state", isocast.proto.string(isocast.proto.text(row, "state", "running")))
+        for opt in ["detail", "warning", "error"] {
+            let t = isocast.proto.text(row, opt, "")
+            if !t.is_empty() { out.push(opt, isocast.proto.string(t)) }
+        }
+        return out.finish()
+    }
+    let out = std.json.object()
+    out.push("source", isocast.proto.string(src.id))
+    let live_kind = src.kind == "camera" || src.kind == "window" || live_sound(src.kind) || src.kind == "browser" || src.kind == "srt" || src.kind == "whip"
+    if src.kind == "display" && s.unplugged {
+        out.push("state", isocast.proto.string("failed"))
+        out.push("error", isocast.proto.string("Device unavailable or disconnected. Retrying."))
+        return out.finish()
+    }
+    let state = if live_kind { "opening" } else { "running" }
+    out.push("state", isocast.proto.string(state))
+    if state == "running" {
+        if source_is_video(src.kind) && src.width > 0 && src.height > 0 {
+            out.push("width", isocast.proto.value(src.width))
+            out.push("height", isocast.proto.value(src.height))
+            if src.fps > 0 { out.push("fps", isocast.proto.value(src.fps)) }
+        } else if source_is_audio_only(src.kind) {
+            out.push("channels", isocast.proto.value(if src.mono { 1u32 } else { 2u32 }))
+        }
+    }
+    out.finish()
+}
+
+priv fn build_source_statuses(s: Server, reported: [std.json.Value]) -> Vec<std.json.Value> {
+    let rows: Vec<std.json.Value> = []
+    let raw = isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "sources"))
+    for i in 0..s.ctl.setup.sources.len() {
+        let raw_row = if i < raw.len() { raw[i].clone() } else { std.json.Value.Null }
+        rows.push(build_source_row(s, s.ctl.setup.sources[i], raw_row, reported))
+    }
+    rows
+}
+
+priv fn engine_running(s: Server) -> bool {
+    if (s.demand.watching & SNAP_ONLY) != 0 && !full_engine_wanted(s) { return false }
+    engine_full_running(s) || s.ctl.session.is_some() ||
+        (s.demand.running && !(s.ctl.engine_state is .Idle | .Stopping))
+}
+
+priv fn iso_timestamp(ms: u64) -> str {
+    let t = isocast.proto.timestamp(ms)
+    if t.ends_with("Z") { "${t[0..t.len()-1]}+00:00" } else { t }
+}
+
+priv fn percentiles(p50: f64, p99: f64) -> std.json.Value {
+    isocast.proto.object([("p50", isocast.proto.value(p50)), ("p99", isocast.proto.value(p99))])
+}
+
+priv fn build_engine_info(s: Server, reported: [std.json.Value]) -> std.json.Value needs { Host } {
+    if !engine_running(s) { return .Null }
+    let now = Host.wall()
+    let uptime = if s.engine_started_ms != 0 { now.saturating_sub(s.engine_started_ms).to_f64() / 1000.0 } else { 0.0 }
+    let m = s.metrics
+    let fps_cfg = std.num.max(1u32, s.ctl.setup.canvas.fps)
+    let measured_fps = if uptime >= 1.0 && m.frames > 0 { m.frames.to_f64() / uptime } else { 0.0 }
+    let outputs: Vec<str> = []
+    if s.ctl.session.is_some() { outputs.push("recording") }
+    if s.pinned { outputs.push("held") }
+    let vcam_on = s.demand.camera_out.generation != 0
+    let real_watching = s.demand.watching & REAL_VIEWERS
+    let frame_watchers = if vcam_on { real_watching.saturating_sub(1) } else { real_watching }
+    if frame_watchers > 0 || s.idle_until != 0 { outputs.push("frames") }
+    if s.demand.broadcast || s.demand.live || s.demand.portrait || !s.net.routes.is_empty() { outputs.push("stream") }
+    if vcam_on { outputs.push("virtual_camera") }
+    if s.demand.replaying || s.buffer.is_some() { outputs.push("replay") }
+
+    let wake_pct = percentiles(m.late_p50_us.to_f64(), m.late_p99_us.to_f64())
+    let gpu_pct = percentiles(m.gpu_p50_ns.to_f64() / 1000.0, m.gpu_p99_ns.to_f64() / 1000.0)
+    let draw_pct = percentiles(m.render_p50_us.to_f64(), m.render_p99_us.to_f64())
+    // Omit unmeasured compositor fields (cpu_us, reused, draws, animated) and
+    // unmeasured scenes / per-extra-canvas counters rather than reporting fake 0s.
+    let comp = isocast.proto.object([("wake_lateness_us", wake_pct.clone()), ("draw_wall_us", draw_pct),
+        ("gpu_wait_us", gpu_pct)])
+    let clock = isocast.proto.object([("id", isocast.proto.string("program")),
+        ("period_ms", isocast.proto.value(1000.0 / fps_cfg.to_f64())),
+        ("mode", isocast.proto.string(if m.realtime { "critical" } else { "ordinary" })),
+        ("inherited_critical", isocast.proto.value(false)),
+        ("escalations", isocast.proto.value(m.rt_policy_default)),
+        ("wakes", isocast.proto.value(if m.wakes > 0 { m.wakes } else { m.frames })),
+        ("wake_lateness_us", wake_pct),
+        ("wake_max_us", isocast.proto.value(m.max_late_us.to_f64())),
+        ("late_wakes", isocast.proto.value(m.late_wakes))])
+
+    let out = std.json.object()
+    out.push("canvas", isocast.proto.value_canvas(s.ctl.setup.canvas))
+    out.push("clocks", isocast.proto.array([clock]))
+    out.push("compositor", comp)
+    out.push("fps", isocast.proto.value(measured_fps))
+    out.push("missed_frames", isocast.proto.value(m.shed))
+    out.push("outputs", isocast.proto.value(outputs))
+    out.push("program_frames", isocast.proto.value(m.frames))
+    out.push("sources", isocast.proto.array(build_source_statuses(s, reported)))
+    out.push("uptime_seconds", isocast.proto.value(uptime))
+    if s.ctl.session is .Some(session) && !session.manifest.errors.is_empty() {
+        out.push("worker_errors", isocast.proto.value(session.manifest.errors))
+    }
+    out.finish()
+}
+
+priv fn build_governor_status(s: Server) -> std.json.Value {
+    let raw = s.ctl.setup.raw
+    let enabled = if raw.is_object() { isocast.proto.flag(isocast.proto.get(raw, "governor"), "enabled", true) } else { false }
+    let r = if enabled { s.rates } else { Rates {} }
+    let pins = governor_pins(s.ctl.setup)
+    let active_pressure = r.vertical < 100 || r.iso < 100
+    let bottleneck = if active_pressure { isocast.proto.string("encoder") } else { std.json.Value.Null }
+    let reason = if !enabled { "Governor off" } else if active_pressure { "encoder pressure" } else { "At requested quality" }
+    let cap = preview_limit(r, false)
+    let limited = pins.preview && ((s.demand.monitors.any { m => m.viewers > 0 && m.fps > cap }) ||
+        (s.demand.feeds.any { f => f.owner != 0 && f.fps > cap }))
+    let vertical = 100u32
+    let iso = 100u32
+    let targets = isocast.proto.strings(isocast.proto.get(s.ctl.setup.recording.iso, "sources"))
+    for src in s.ctl.setup.sources {
+        if isocast.control.audio_only(src.kind) || !(src.iso || (isocast.proto.flag(s.ctl.setup.recording.iso, "enabled", false) && targets.contains(src.id))) { continue }
+        let pct = admission(r, pins, src.id, "")
+        if s.demand.record && pct > r.iso { limited = true }
+        iso = std.num.min(iso, pct)
+    }
+    for c in s.ctl.setup.canvases {
+        if !c.recording.is_object() || !isocast.proto.flag(c.recording, "enabled", true) { continue }
+        let pct = admission(r, pins, "", c.id)
+        if s.demand.record && pct > r.vertical { limited = true }
+        vertical = std.num.min(vertical, pct)
+    }
+    let preview_fps = if cap != std.u32.MAX && !pins.preview { isocast.proto.value(cap) } else { std.json.Value.Null }
+    let paused = preview_fps.as_u64() == .Some(0u64)
+    let out = std.json.object()
+    out.push("remote_viewers", isocast.proto.value(s.demand.remote))
+    out.push("enabled", isocast.proto.value(enabled))
+    out.push("bottleneck", bottleneck)
+    out.push("reason", isocast.proto.string(reason))
+    out.push("steps", isocast.proto.value(s.governor_steps))
+    out.push("preview_fps", preview_fps)
+    out.push("previews_paused", isocast.proto.value(paused))
+    out.push("iso_percent", isocast.proto.value(iso))
+    out.push("vertical_percent", isocast.proto.value(vertical))
+    out.push("stream_bitrate_percent", isocast.proto.value(100u32))
+    out.push("native_iso_percent", isocast.proto.value(100u32))
+    out.push("recovery_seconds", .Null)
+    out.push("limited_by_pins", isocast.proto.value(limited))
+    out.finish()
+}
+
+priv fn stream_key_present(s: Server, canvas_id: str, dest_id: str) -> bool {
+    if s.env_key { return true }
+    let key_name = if canvas_id == "main" { dest_id.clone() } else { "$canvas_id:$dest_id" }
+    s.ctl.keys.contains(key_name)
+}
+
+priv fn clean_stream_row(row: std.json.Value, canvas_id: str, key_set: bool) -> std.json.Value {
+    let state = isocast.proto.text(row, "state", "offline")
+    let active = state == "connecting" || state == "live" || state == "reconnecting"
+    let out = std.json.object()
+    out.push("id", isocast.proto.string(isocast.proto.text(row, "id", "main")))
+    if canvas_id != "main" { out.push("canvas", isocast.proto.string(canvas_id)) }
+    out.push("enabled", isocast.proto.value(isocast.proto.flag(row, "enabled", true)))
+    out.push("state", isocast.proto.string(state))
+    out.push("service", isocast.proto.string(isocast.proto.text(row, "service", "custom")))
+    out.push("server", isocast.proto.string(isocast.proto.text(row, "server", "")))
+    out.push("key_set", isocast.proto.value(key_set || isocast.proto.flag(row, "key_set", false)))
+    let since = isocast.proto.text(row, "since", "")
+    if !since.is_empty() { out.push("since", isocast.proto.string(since)) }
+    out.push("elapsed_seconds", isocast.proto.value(isocast.proto.get(row, "elapsed_seconds").as_f64() ?? 0.0))
+    out.push("video_kbps", isocast.proto.value(isocast.proto.get(row, "video_kbps").as_f64() ?? 0.0))
+    out.push("audio_kbps", isocast.proto.value(isocast.proto.get(row, "audio_kbps").as_f64() ?? 0.0))
+    out.push("total_kbps", isocast.proto.value(isocast.proto.get(row, "total_kbps").as_f64() ?? 0.0))
+    out.push("width", isocast.proto.value(if active { isocast.proto.number(row, "width", 0) } else { 0u64 }))
+    out.push("height", isocast.proto.value(if active { isocast.proto.number(row, "height", 0) } else { 0u64 }))
+    out.push("fps", isocast.proto.value(if active { isocast.proto.number(row, "fps", 0) } else { 0u64 }))
+    out.push("target_video_kbps", isocast.proto.value(isocast.proto.number(row, "target_video_kbps", 6000)))
+    out.push("target_audio_kbps", isocast.proto.value(isocast.proto.number(row, "target_audio_kbps", 160)))
+    out.push("frames_sent", isocast.proto.value(isocast.proto.number(row, "frames_sent", 0)))
+    out.push("dropped_frames", isocast.proto.value(isocast.proto.number(row, "dropped_frames", 0)))
+    out.push("outage_frames", isocast.proto.value(isocast.proto.number(row, "outage_frames", 0)))
+    out.push("outage_seconds", isocast.proto.value(isocast.proto.get(row, "outage_seconds").as_f64() ?? 0.0))
+    out.push("audio_dropouts", isocast.proto.value(isocast.proto.number(row, "audio_dropouts", 0)))
+    if isocast.proto.flag(row, "vod_track", false) { out.push("vod_track", isocast.proto.value(true)) }
+    let vod_warn = isocast.proto.text(row, "vod_warning", "")
+    if !vod_warn.is_empty() { out.push("vod_warning", isocast.proto.string(vod_warn)) }
+    out.push("congestion", isocast.proto.value(isocast.proto.get(row, "congestion").as_f64() ?? 0.0))
+    out.push("reconnects", isocast.proto.value(isocast.proto.number(row, "reconnects", 0)))
+    out.push("bytes_sent", isocast.proto.value(isocast.proto.number(row, "bytes_sent", 0)))
+    let err = isocast.proto.text(row, "last_error", "")
+    if !err.is_empty() { out.push("last_error", isocast.proto.string(err)) }
+    out.finish()
+}
+
+priv fn offline_stream_row(s: Server, canvas_id: str, dest_id: str, raw_dest: std.json.Value, parent: std.json.Value) -> std.json.Value {
+    let service = isocast.proto.text(raw_dest, "service", isocast.proto.text(parent, "service", "custom"))
+    let server = isocast.proto.text(raw_dest, "server", isocast.proto.text(parent, "server", ""))
+    let enabled = isocast.proto.flag(raw_dest, "enabled", true)
+    let vkbps = isocast.proto.number(raw_dest, "video_bitrate_kbps", isocast.proto.number(parent, "video_bitrate_kbps", 6000))
+    let akbps = isocast.proto.number(raw_dest, "audio_bitrate_kbps", isocast.proto.number(parent, "audio_bitrate_kbps", 160))
+    let row = isocast.proto.object([("id", isocast.proto.string(dest_id)), ("service", isocast.proto.string(service)),
+        ("server", isocast.proto.string(server)), ("enabled", isocast.proto.value(enabled)), ("state", isocast.proto.string("offline")),
+        ("target_video_kbps", isocast.proto.value(vkbps)), ("target_audio_kbps", isocast.proto.value(akbps))])
+    clean_stream_row(row, canvas_id, stream_key_present(s, canvas_id, dest_id))
+}
+
+priv fn last_stream_row(s: Server, canvas_id: str, dest_id: str, raw_dest: std.json.Value, parent: std.json.Value) -> Option<std.json.Value> {
+    if !s.net.routes.is_empty() { return .None }
+    for r in s.ctl.stream_stats.destinations {
+        if isocast.proto.text(r, "canvas", "main") == canvas_id && isocast.proto.text(r, "id", "") == dest_id {
+            let row = r.clone()
+            let st = isocast.proto.text(row, "state", "offline")
+            if st != "failed" { row = put_field(row, "state", isocast.proto.string("offline")) }
+            let srv = isocast.proto.text(row, "server", "")
+            if srv.is_empty() {
+                let fallback_srv = isocast.proto.text(raw_dest, "server", isocast.proto.text(parent, "server", ""))
+                row = put_field(row, "server", isocast.proto.string(fallback_srv))
+            }
+            return .Some(clean_stream_row(row, canvas_id, stream_key_present(s, canvas_id, dest_id)))
+        }
+    }
+    .None
+}
+
+priv fn build_canvas_streams(s: Server, canvas_id: str) -> Vec<std.json.Value> needs { Host } {
+    let now = Host.wall()
+    let vod_excluded = s.ctl.setup.sources.any { src => !src.vod }
+    let stream_cfg = if canvas_id == "main" {
+        isocast.proto.get(s.ctl.setup.raw, "stream")
+    } else {
+        isocast.proto.get(extra_canvas(s.ctl.setup.raw, canvas_id), "stream")
+    }
+    let live_rows: Vec<std.json.Value> = []
+    for d in s.net.routes {
+        if d.canvas == canvas_id {
+            let r = publish_row(d, s.ctl.setup.canvas.fps, now, vod_excluded)
+            r = put_field(r, "server", isocast.proto.string(d.spec.server))
+            if d.start != 0 && (d.state == "live" || d.state == "connecting" || d.state == "reconnecting") {
+                r = put_field(r, "since", isocast.proto.string(iso_timestamp(d.start)))
+            }
+            live_rows.push(clean_stream_row(r, canvas_id, stream_key_present(s, canvas_id, d.id)))
+        }
+    }
+    let out: Vec<std.json.Value> = []
+    if stream_cfg.is_object() {
+        // Every destination reports strictly its own active route, or its own
+        // final result after all routes stop; otherwise it is offline.
+        if (live_rows.find { r => isocast.proto.text(r, "id", "") == "main" }) is .Some(r) {
+            out.push(r.clone())
+        } else if last_stream_row(s, canvas_id, "main", stream_cfg, stream_cfg) is .Some(r) {
+            out.push(r)
+        } else {
+            out.push(offline_stream_row(s, canvas_id, "main", stream_cfg, stream_cfg))
+        }
+        for d in isocast.proto.items(isocast.proto.get(stream_cfg, "destinations")) {
+            let did = isocast.proto.text(d, "id", "")
+            if did.is_empty() || did == "main" { continue }
+            if (live_rows.find { r => isocast.proto.text(r, "id", "") == did }) is .Some(r) {
+                out.push(r.clone())
+            } else if last_stream_row(s, canvas_id, did, d, stream_cfg) is .Some(r) {
+                out.push(r)
+            } else {
+                out.push(offline_stream_row(s, canvas_id, did, d, stream_cfg))
+            }
+        }
+    }
+    for r in live_rows {
+        let did = isocast.proto.text(r, "id", "")
+        if !(out.any { existing => isocast.proto.text(existing, "id", "") == did }) {
+            out.push(r.clone())
+        }
+    }
+    out
+}
+
+priv fn build_replay_status(s: Server, canvas_id: str) -> std.json.Value {
+    let rec_cfg = if canvas_id == "main" {
+        isocast.proto.get(s.ctl.setup.raw, "recording")
+    } else {
+        isocast.proto.get(extra_canvas(s.ctl.setup.raw, canvas_id), "recording")
+    }
+    let replay_cfg = isocast.proto.get(rec_cfg, "replay")
+    let cfg_seconds = isocast.proto.number(replay_cfg, "seconds", 30)
+    let cfg_mb = isocast.proto.number(replay_cfg, "max_memory_mb", 1024)
+    let cfg_max_bytes = cfg_mb * 1048576u64
+    let on = canvas_id == "main" && s.demand.replaying && s.buffer.is_some()
+    let bytes = 0u64
+    let saves = 0u64
+    let seconds = cfg_seconds
+    let limit = cfg_max_bytes
+    let limited = false
+    let buffered = 0.0
+    let since_ms = 0u64
+    let prog_missed = 0u64
+    let last_saved = std.json.Value.Null
+    if on && s.buffer is .Some(buf) {
+        bytes = buf.ring.bytes_used()
+        saves = buf.saves
+        seconds = buf.seconds
+        limit = buf.max_bytes
+        limited = buf.memory_limited
+        buffered = buf.ring.duration_ticks().to_f64() / mediatime.TICKS_PER_SEC.to_f64()
+        since_ms = buf.since_ms
+        prog_missed = s.metrics.shed.saturating_sub(buf.start_shed)
+        last_saved = buf.last_saved.clone()
+    }
+    let w = if on { if s.ctl.setup.stream.width > 0 { s.ctl.setup.stream.width } else { s.ctl.setup.canvas.width } } else { 0u32 }
+    let h = if on { if s.ctl.setup.stream.height > 0 { s.ctl.setup.stream.height } else { s.ctl.setup.canvas.height } } else { 0u32 }
+    let fps = if on { s.ctl.setup.canvas.fps } else { 0u32 }
+    let vkbps = if on { s.ctl.setup.stream.video_bitrate_kbps } else { 0u64 }
+    let keyint = if on { s.ctl.setup.stream.keyint_sec } else { 0u32 }
+    let out = std.json.object()
+    if canvas_id != "main" { out.push("canvas", isocast.proto.string(canvas_id)) }
+    out.push("state", isocast.proto.string(if on { "running" } else { "off" }))
+    out.push("seconds", isocast.proto.value(seconds))
+    out.push("buffered_seconds", isocast.proto.value(if on { buffered } else { 0.0 }))
+    out.push("memory_bytes", isocast.proto.value(if on { bytes } else { 0u64 }))
+    out.push("max_memory_bytes", isocast.proto.value(limit))
+    out.push("memory_limited", isocast.proto.value(on && limited))
+    out.push("width", isocast.proto.value(w))
+    out.push("height", isocast.proto.value(h))
+    out.push("fps", isocast.proto.value(fps))
+    out.push("video_kbps", isocast.proto.value(vkbps))
+    out.push("keyframe_interval_seconds", isocast.proto.value(keyint))
+    out.push("shared_encoder", isocast.proto.value(on && s.demand.broadcast))
+    out.push("dropped_frames", isocast.proto.value(prog_missed))
+    out.push("program_missed_frames", isocast.proto.value(prog_missed))
+    out.push("saves", isocast.proto.value(saves))
+    if !last_saved.is_null() { out.push("last_saved", last_saved) }
+    if on && since_ms != 0 { out.push("since", isocast.proto.string(iso_timestamp(since_ms))) }
+    out.finish()
+}
+
+priv fn canvas_preview_scene(s: Server, id: str, follow_main: bool) -> str {
+    let staged = isocast.proto.text(s.staged, id, "")
+    if !staged.is_empty() { return staged }
+    if follow_main { return s.ctl.preview.clone() }
+    ""
+}
+
+priv fn build_canvases_status(s: Server) -> Vec<std.json.Value> needs { Host } {
+    let rows: Vec<std.json.Value> = []
+    let main_scene = s.ctl.scene
+    let vert_scene = s.ctl.vertical
+    for c in s.ctl.setup.canvases {
+        let raw_c = extra_canvas(s.ctl.setup.raw, c.id)
+        let follow = isocast.proto.flag(raw_c, "follow_main", true)
+        let name = isocast.proto.text(raw_c, "name", c.id)
+        let scene = if follow { main_scene } else if c.id == "vertical" && !vert_scene.is_empty() { vert_scene } else { main_scene }
+        let preview = canvas_preview_scene(s, c.id, follow)
+        let recorded = c.recording.is_object() && isocast.proto.flag(c.recording, "enabled", true)
+        let streams = build_canvas_streams(s, c.id)
+        let row = std.json.object()
+        row.push("id", isocast.proto.string(c.id))
+        row.push("name", isocast.proto.string(name))
+        row.push("canvas", isocast.proto.value_canvas(c))
+        row.push("follow_main", isocast.proto.value(follow))
+        if !scene.is_empty() { row.push("scene", isocast.proto.string(scene)) }
+        if !preview.is_empty() { row.push("preview", isocast.proto.string(preview)) }
+        row.push("recorded", isocast.proto.value(recorded))
+        if !streams.is_empty() { row.push("streams", isocast.proto.array(streams)) }
+        row.push("replay", build_replay_status(s, c.id))
+        rows.push(row.finish())
+    }
+    rows
+}
+
+priv fn program_rate_bps(setup: isocast.proto.Setup) -> f64 {
+    let r = setup.recording
+    if !r.enabled { return 0.0 }
+    let w = if r.width > 0 { r.width } else { setup.canvas.width }
+    let h = if r.height > 0 { r.height } else { setup.canvas.height }
+    let fps = std.num.max(1u32, setup.canvas.fps)
+    let pixels = w.to_f64() * h.to_f64() * fps.to_f64()
+    if pixels <= 0.0 { return 0.0 }
+    let q = isocast.proto.encoder_quality(r.encoder).to_f64() / 100.0
+    let bits = pixels * (0.02 + 0.3 * q * q * q)
+    if r.codec.starts_with("prores") {
+        let mbps = match r.codec {
+            "prores422_proxy" => 45.0, "prores422_lt" => 102.0,
+            "prores422_hq" => 220.0, "prores4444" => 330.0, _ => 147.0,
+        }
+        bits = pixels * mbps * 1e6 / (1920.0 * 1080.0 * 29.97)
+    } else {
+        if r.codec == "h264" { bits *= 1.5 }
+        match recording_control(r.encoder, w) {
+            .Cbr { kbps } => bits = kbps.to_f64() * 1000.0,
+            .Vbr { max_kbps, .. } | .Qvbr { max_kbps, .. } => bits = max_kbps.to_f64() * 1000.0,
+            _ => {},
+        }
+    }
+    bits / 8.0 + r.audio_bitrate_kbps.to_f64() * 1000.0 / 8.0
+}
+
+priv fn build_cues_status(s: Server) -> std.json.Value needs { Host } {
+    let view = cue_view(s.plan, s.ctl.setup, micros() / 1000)
+    let rows = isocast.proto.items(isocast.proto.get(view, "cues"))
+    let out = std.json.object()
+    out.push("waiting", isocast.proto.value(rows.len()))
+    out.push("held", isocast.proto.value(isocast.proto.flag(view, "held", false)))
+    if !rows.is_empty() { out.push("next", rows[0].clone()) }
+    let following: Vec<str> = []
+    for i in 1u64..std.num.min(3u64, rows.len()) {
+        let w = isocast.proto.text(rows[i], "words", "")
+        if !w.is_empty() { following.push(w) }
+    }
+    if !following.is_empty() { out.push("following", isocast.proto.value(following)) }
+    out.finish()
+}
+
+priv fn build_cover_status(c: isocast.control.Controller) -> std.json.Value {
+    let out = std.json.object()
+    out.push("revision", isocast.proto.value(c.cover.revision))
+    out.push("on", isocast.proto.value(c.cover.on))
+    if c.cover.on && c.cover.since != 0 {
+        out.push("since", isocast.proto.string(iso_timestamp(c.cover.since)))
+    }
+    if c.cover.on && !c.cover.reason.is_empty() {
+        out.push("reason", isocast.proto.string(c.cover.reason))
+    }
+    let scene = isocast.proto.text(c.setup.cover, "scene", "")
+    if !scene.is_empty() { out.push("scene", isocast.proto.string(scene)) }
+    if c.cover.on {
+        let muted = [src.id.clone() for src in c.setup.sources if isocast.control.audio_only(src.kind)]
+        if !muted.is_empty() { out.push("muted", isocast.proto.value(muted)) }
+        if c.cover.restored { out.push("note", isocast.proto.string("Still covered after the engine stopped")) }
+    }
+    out.finish()
+}
+
+priv fn build_vcam_status_fast(s: Server) -> std.json.Value needs { Host } {
+    let active = s.demand.camera_out.generation != 0
+    let cfg = if active { s.camera_settings.clone() } else { isocast.proto.get(s.ctl.setup.raw, "virtual_camera") }
+    let settings = isocast.proto.object([("target", isocast.proto.string(isocast.proto.text(cfg, "target", "program")))])
+    for field in ["width", "height", "source", "scene", "canvas"] {
+        let val = isocast.proto.get(cfg, field)
+        if !val.is_null() { settings = put_field(settings, field, val) }
+    }
+    let mac = s.cfg.os == "macos"
+    let f = if active { s.demand.camera_out.clone() } else {
+        camera_feed(s.ctl.setup, settings, mac) ?? CameraFeed { width: s.ctl.setup.canvas.width, height: s.ctl.setup.canvas.height, fps: s.ctl.setup.canvas.fps }
+    }
+    let transport = if mac { "cmio-iosurface" } else if s.cfg.os == "linux" { "v4l2loopback" } else { "shm-win" }
+    let base = std.json.object()
+    // State always reflects live camera_out so media failures never leave a stale "running".
+    base.push("state", isocast.proto.string(if active { "running" } else { "stopped" }))
+    base.push("settings", settings)
+    base.push("width", isocast.proto.value(f.width))
+    base.push("height", isocast.proto.value(f.height))
+    base.push("fps", isocast.proto.value(f.fps))
+    base.push("transport", isocast.proto.string(transport))
+    base.push("frames_sent", isocast.proto.value(0u64))
+    base.push("frames_dropped", isocast.proto.value(0u64))
+    base.push("enqueue_latency_us", percentiles(0.0, 0.0))
+    base.push("last_error", .Null)
+    base.push("installable", isocast.proto.value(false))
+    base.push("removable", isocast.proto.value(false))
+    let out = base.finish()
+    let live_info: std.json.Value = if active {
+        let raw = Host.os_rpc("virtual_camera_status", "{}")
+        if !raw.is_empty() { std.json.Value.parse(raw) ?? .Null } else { .Null }
+    } else { .Null }
+    let meta = if live_info.is_object() { live_info.clone() } else { s.vcam_cache.clone() }
+    if meta.is_object() {
+        for key in ["installable", "removable", "transport", "unavailable_reason"] {
+            let v = isocast.proto.get(meta, key)
+            if !v.is_null() { out = put_field(out, key, v) }
+        }
+        if active && live_info.is_object() {
+            for key in ["frames_sent", "frames_repeated", "frames_dropped", "enqueue_latency_us"] {
+                let v = isocast.proto.get(live_info, key)
+                if !v.is_null() { out = put_field(out, key, v) }
+            }
+        }
+        let err = isocast.proto.get(meta, "last_error")
+        if err.is_str() { out = put_field(out, "last_error", err) }
+    }
+    out
+}
+
+priv fn build_diagnostics_status(s: Server) -> std.json.Value needs { Host } {
+    let raw = Host.os_rpc("native_relay_status", "{}")
+    let relay: std.json.Value = if !raw.is_empty() { std.json.Value.parse(raw) ?? .Null } else { .Null }
+    let relay_pid = isocast.proto.get(relay, "pid")
+    let launch_val = isocast.proto.get(relay, "launch")
+    let launch = if launch_val.is_str() { launch_val } else { isocast.proto.string("${s.run.started}-${s.run.pid}-isocastd") }
+    let relay_obj = std.json.object()
+    relay_obj.push("unexpected_exits", isocast.proto.value(isocast.proto.number(relay, "unexpected_exits", 0)))
+    relay_obj.push("restarts", isocast.proto.value(isocast.proto.number(relay, "restarts", 0)))
+    relay_obj.push("last_warning", isocast.proto.get(relay, "last_warning"))
+
+    let pinned = s.ctl.keys.len()
+    if s.env_key && pinned == 0 { pinned = 1 }
+
+    // Report only measured diagnostic facts; omit unmeasured counters
+    // (write_errors, developer_write_errors, panics, callback_records_dropped).
+    let out = std.json.object()
+    out.push("previous_abnormal", isocast.proto.array(s.previous_abnormal))
+    out.push("mode", isocast.proto.string(if relay_pid.as_u64().is_some() { "jsonl" } else { "stderr" }))
+    out.push("launch", launch)
+    out.push("developer", isocast.proto.value(s.ctl.debug.enabled))
+    out.push("credential_pinned_count", isocast.proto.value(pinned))
+    out.push("native_relay_pid", if relay_pid.as_u64().is_some() { relay_pid } else { .Null })
+    out.push("native_relay", relay_obj.finish())
+    let of_val = isocast.proto.get(relay, "open_files")
+    if of_val.is_object() { out.push("open_files", of_val) }
+    out.finish()
+}
+
+priv fn build_live_levels(s: Server) -> Vec<std.json.Value> {
+    let rows: Vec<std.json.Value> = []
+    let j = 0u64
+    let prog_peak = 0.0f32
+    let prog_rms = 0.0f32
+    let any_audio = false
+    for src in s.ctl.setup.sources {
+        if !sound_kind(src.kind) { continue }
+        if j >= s.levels.len() { break }
+        let m = s.levels[j]
+        j += 1
+        if !m.present { continue }
+        any_audio = true
+        if !src.muted {
+            prog_peak = std.num.max(prog_peak, m.peak)
+            prog_rms = std.num.max(prog_rms, m.rms)
+        }
+        rows.push(isocast.proto.object([("source", isocast.proto.string(src.id)),
+            ("peak_db", isocast.proto.value(db(m.peak))), ("rms_db", isocast.proto.value(db(m.rms)))]))
+    }
+    if any_audio {
+        let out: Vec<std.json.Value> = [isocast.proto.object([("source", isocast.proto.string("program")),
+            ("peak_db", isocast.proto.value(db(prog_peak))), ("rms_db", isocast.proto.value(db(prog_rms)))])]
+        for r in rows { out.push(r.clone()) }
+        return out
+    }
+    rows
+}
+
+priv fn enrich_live_status(s: Server, live: std.json.Value) -> std.json.Value {
+    if !live.is_object() { return live.clone() }
+    let out = put_field(live, "levels", isocast.proto.array(build_live_levels(s)))
+    if s.ctl.session is .Some(session) {
+        let files: Vec<std.json.Value> = []
+        for row in isocast.proto.items(isocast.proto.get(out, "files")) {
+            let src_id = isocast.proto.text(row, "source", "")
+            let updated = row.clone()
+            for mf in session.manifest.files {
+                if mf.source == src_id && !mf.codec.is_empty() {
+                    updated = put_field(updated, "codec", isocast.proto.string(mf.codec))
+                    break
+                }
+            }
+            files.push(updated)
+        }
+        out = put_field(out, "files", isocast.proto.array(files))
+        let disk = isocast.proto.object([("write_bytes_per_second", isocast.proto.value(s.net.recording_kbps * 1000.0 / 8.0))])
+        out = put_field(out, "disk", disk)
+    }
+    out
+}
+
+priv fn build_machine_profile_compact(s: Server, full: bool) -> std.json.Value needs { Host } {
+    let base = machine_status(s)
+    if !full || s.calibration.profile.is_null() { return drop_field(base, "profile") }
+    base
+}
+
+priv fn cached_machine_info(mut s: Server) -> std.json.Value needs { Host } {
+    if s.machine_cache.is_object() { return s.machine_cache.clone() }
+    let raw = Host.os_rpc("machine_info", "{}")
+    if !raw.is_empty() {
+        let parsed = std.json.Value.parse(raw) ?? .Null
+        if parsed.is_object() {
+            // Do not cache an empty encoder list in case all sessions were briefly busy.
+            if !isocast.proto.strings(isocast.proto.get(parsed, "hardware_encoders")).is_empty() {
+                s.machine_cache = parsed.clone()
+            }
+            return parsed
+        }
+    }
+    isocast.proto.object([("chip", isocast.proto.string("unknown")), ("cores", isocast.proto.value(0u32)),
+        ("hardware_encoders", isocast.proto.array([])), ("encoders_probed", isocast.proto.value(false)),
+        ("memory_gb", isocast.proto.value(0.0f64)), ("os", isocast.proto.string(s.cfg.os))])
+}
+
+priv fn setup_file_info(s: Server) -> std.json.Value {
+    let col_id = s.book.collection
+    let prof_id = current(s.book.lib, .Profile)
+    let out = std.json.object()
+    if !s.book.dir.is_empty() {
+        out.push("path", isocast.proto.string("${s.book.dir}/collections/$col_id.toml"))
+        out.push("profile_path", isocast.proto.string("${s.book.dir}/profiles/$prof_id.json"))
+    } else if !s.cfg.setup.is_empty() {
+        out.push("path", isocast.proto.string(s.cfg.setup))
+    }
+    if s.setup_retry != 0 { out.push("save_error", isocast.proto.string("setup: unsaved changes; retrying")) }
+    if !s.book.error.is_empty() { out.push("history_error", isocast.proto.string(s.book.error)) }
+    out.finish()
+}
+
+priv fn current_ref(s: Server, kind: isocast.library.Kind) -> std.json.Value {
+    let id = if kind == .Collection { s.book.collection.clone() } else { current(s.book.lib, .Profile) }
+    let name = if kind == .Collection && !s.ctl.setup.name.is_empty() { s.ctl.setup.name.clone() }
+        else if (try s.book.lib.get(kind, id)) is .Ok(entry) { entry.name.clone() }
+        else if id == "default" { "Default" } else { id.clone() }
+    isocast.proto.object([("id", isocast.proto.string(id)), ("name", isocast.proto.string(name))])
+}
+
+priv fn daemon_build_info(cfg: Settings) -> std.json.Value needs { Host } {
+    drop_field(daemon_info(cfg), "provenance")
+}
+
+priv fn build_status_reply(s: Server, base: std.json.Value) -> std.json.Value needs { Host } {
+    let out = std.json.object()
+    let state = isocast.proto.text(base, "state", "idle")
+    out.push("state", isocast.proto.string(state))
+    if isocast.proto.flag(base, "finalizing", false) { out.push("finalizing", isocast.proto.value(true)) }
+    out.push("governor", build_governor_status(s))
+    out.push("machine_profile", build_machine_profile_compact(s, false))
+    if !s.ctl.scene.is_empty() { out.push("scene", isocast.proto.string(s.ctl.scene)) }
+    if !s.ctl.preview.is_empty() { out.push("preview", isocast.proto.string(s.ctl.preview)) }
+    let session = isocast.proto.get(base, "session")
+    if session.is_str() { out.push("session", session) }
+    let live = isocast.proto.get(base, "live")
+    if live.is_object() { out.push("live", enrich_live_status(s, live)) }
+    out.push("files", isocast.proto.get(base, "files"))
+    let last = isocast.proto.get(base, "last")
+    if last.is_object() {
+        let cleaned_files: Vec<std.json.Value> = []
+        for f in isocast.proto.items(isocast.proto.get(last, "files")) {
+            let stops = isocast.proto.items(isocast.proto.get(f, "audio_stops"))
+            cleaned_files.push(if stops.is_empty() { drop_field(f, "audio_stops") } else { f.clone() })
+        }
+        out.push("last", put_field(last, "files", isocast.proto.array(cleaned_files)))
+    }
+
+    // Reported per-source status (e.g. chat room state) feeds engine_info.
+    let room_patch = room_status(s, isocast.proto.object([]))
+    let reported = isocast.proto.items(isocast.proto.get(isocast.proto.get(room_patch, "engine"), "sources"))
+    let eng = build_engine_info(s, reported.view_of())
+    if eng.is_object() { out.push("engine", eng) }
+
+    out.push("setup_file", setup_file_info(s))
+    out.push("collection", current_ref(s, .Collection))
+    out.push("profile", current_ref(s, .Profile))
+
+    let main_streams = build_canvas_streams(s, "main")
+    if !main_streams.is_empty() {
+        out.push("stream", main_streams[0].clone())
+        out.push("streams", isocast.proto.array(main_streams))
+    }
+
+    let canvases = build_canvases_status(s)
+    if !canvases.is_empty() {
+        out.push("canvases", isocast.proto.array(canvases.clone()))
+        for row in canvases {
+            if isocast.proto.text(row, "id", "") == "vertical" {
+                let vs = isocast.proto.text(row, "scene", "")
+                if !vs.is_empty() { out.push("vertical_scene", isocast.proto.string(vs)) }
+                let vp = isocast.proto.text(row, "preview", "")
+                if !vp.is_empty() { out.push("vertical_preview", isocast.proto.string(vp)) }
+                let vstreams = isocast.proto.items(isocast.proto.get(row, "streams"))
+                if !vstreams.is_empty() { out.push("vertical_streams", isocast.proto.array(vstreams)) }
+                let vrep = isocast.proto.get(row, "replay")
+                if vrep.is_object() { out.push("vertical_replay", vrep) }
+                break
+            }
+        }
+    }
+
+    if s.net.cpu is .Some(cpu) { out.push("cpu_percent", isocast.proto.value(cpu)) }
+    let chat_val = isocast.proto.get(room_patch, "chat")
+    if chat_val.is_object() { out.push("chat", chat_val) }
+    out.push("diagnostics", build_diagnostics_status(s))
+    if !s.ctl.interrupted.is_empty() { out.push("interrupted", isocast.proto.array(s.ctl.interrupted)) }
+    if !s.interrupted_streams.is_empty() { out.push("interrupted_streams", isocast.proto.array(s.interrupted_streams)) }
+    out.push("virtual_camera", build_vcam_status_fast(s))
+    out.push("replay", build_replay_status(s, "main"))
+    if s.net.free is .Some(free) { out.push("recording_free_bytes", isocast.proto.value(free)) }
+    let bps = program_rate_bps(s.ctl.setup)
+    if bps > 0.0 { out.push("program_bytes_per_second", isocast.proto.value(bps)) }
+    out.push("daemon", daemon_build_info(s.cfg))
+
+    let alerts_val = isocast.proto.get(audio_status(s, isocast.proto.object([])), "audio_alerts")
+    let alerts = isocast.proto.items(alerts_val)
+    if !alerts.is_empty() { out.push("audio_alerts", isocast.proto.array(alerts)) }
+    if !s.plan.info.is_empty() || s.plan.queue.held_since_ms().is_some() {
+        out.push("cues", build_cues_status(s))
+    }
+    out.push("cover", build_cover_status(s.ctl))
+    let z = zoomed(s)
+    if !z.is_empty() { out.push("zoomed", isocast.proto.value(z)) }
+
+    // Keep Blood UI / bench diagnostics without breaking typed clients.
+    out.push("meter_shm", isocast.proto.string(s.cfg.meter))
+    out.push("metrics", isocast.proto.value(s.metrics))
+    out.finish()
+}
+
+priv struct CheckEntry { name: str, status: str, detail: str, fix: str = "" }
+
+priv fn make_check(c: CheckEntry) -> std.json.Value {
+    let out = std.json.object()
+    out.push("name", isocast.proto.string(c.name))
+    out.push("status", isocast.proto.string(c.status))
+    out.push("detail", isocast.proto.string(c.detail))
+    if !c.fix.is_empty() { out.push("fix", isocast.proto.string(c.fix)) }
+    out.finish()
+}
+
+priv fn check_doctor_folder(s: Server, caller: isocast.proto.Caller, raw: str, field: str)
+    needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    if raw.is_empty() { return }
+    let resolved = resolve_local_path(s, raw, field) ?? fail isocast.proto.denied("$field: outside shared folders")
+    if !s.book.roots.allows(resolved) { fail isocast.proto.denied("$field: outside shared folders") }
+    if caller is .Plugin { .. } {
+        let ext = live_plugin(s, caller) ?? fail isocast.proto.denied("$field: plugin not enabled")
+        if ext.recordings.is_empty() && path_in_recording_roots(s, resolved, all_recording_roots(s)) {
+            fail isocast.proto.denied("$field: plugin needs recordings grant")
+        }
+    }
+}
+
+priv fn check_doctor_caller(s: Server, caller: isocast.proto.Caller, params: std.json.Value)
+    needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    if caller is .LocalPerson { .. } { return }
+    let folder_val = isocast.proto.get(params, "folder")
+    if !folder_val.is_null() {
+        let folder = folder_val.as_str() ?? fail isocast.proto.invalid("folder: expected a path string")
+        check_doctor_folder(s, caller, folder, "folder")?
+    }
+    let setup_val = isocast.proto.get(params, "setup")
+    if !setup_val.is_null() {
+        if !setup_val.is_object() { fail isocast.proto.invalid("setup: expected a setup object") }
+        let limits = isocast.proto.InstallLimits {}
+        collect_limits(s, caller, s.ctl.setup.raw, setup_val, true, mut limits)?
+        let rec_folder = isocast.proto.text(isocast.proto.get(setup_val, "recording"), "folder", "")
+        if !rec_folder.is_empty() && rec_folder != s.ctl.setup.recording.folder {
+            check_doctor_folder(s, caller, rec_folder, "recording.folder")?
+        }
+    }
+}
+
+priv fn build_video_recovery_check(which: str, rec: isocast.proto.Recovery) -> std.json.Value {
+    let last: Option<isocast.proto.Incident> = .None
+    let idx = rec.incidents.len()
+    while idx > 0 {
+        idx -= 1
+        let inc = rec.incidents[idx]
+        if inc.fault_kind != "rollover_ack_wait" {
+            last = .Some(inc.clone())
+            break
+        }
+    }
+    let detail = match last {
+        .Some(e) => {
+            let cnt = if rec.incident_count == 1 { "1 incident" } else { "${rec.incident_count} incidents" }
+            "$which take: $cnt; scope=${std.json.encode(e.scope)}, owner_id=${std.json.encode(e.owner_id)}, state=${std.json.encode(e.state)}, fault_kind=${std.json.encode(e.fault_kind)}; slots [${e.first_lost_slot}, ${e.end_slot_exclusive}) at ${e.fps} fps (${e.lost_slots} unavailable): ${e.reason}"
+        },
+        .None => {
+            if !rec.incidents.is_empty() { "$which take: no primary video incident retained for this take" }
+            else if rec.history_limited { "$which take: no detailed incident retained for this take" }
+            else { "$which take: no observed video interruptions" }
+        },
+    }
+    if rec.history_limited {
+        detail.push("; video interruption history limited; further gaps may not be listed")
+    }
+    let fix = match last {
+        .Some(e) => {
+            if e.fault_kind == "compositor_failed" {
+                "Check the program compositor failure in the engine diagnostics."
+            } else if e.scope == "source" {
+                "Check the capture target and permission; see video_recovery in the take manifest."
+            } else if e.scope == "output" {
+                "Check the writer error and destination; see video_recovery in the take manifest."
+            } else {
+                "Inspect the incident in the take manifest with a matching engine version."
+            }
+        },
+        .None => {
+            if rec.history_limited || !rec.incidents.is_empty() {
+                "Inspect the capture and writer errors in the take manifest."
+            } else { "" }
+        },
+    }
+    make_check(CheckEntry {
+        name: "recording video recovery",
+        status: if fix.is_empty() { "ok" } else { "warning" },
+        detail,
+        fix,
+    })
+}
+
+priv fn setup_dest_has_key(s: Server, live: bool, canvas_id: str, dest_id: str, spec: isocast.proto.Stream) -> bool
+    needs { std.sys.Fs, secrets.Secrets } {
+    if s.env_key { return true }
+    if live { return stream_key_present(s, canvas_id, dest_id) }
+    match try stream_secret(s, canvas_id, dest_id, spec) {
+        .Ok(.Some(sec)) => {
+            let ok = !sec.expose().is_empty()
+            sec.wipe()
+            ok
+        },
+        _ => false,
+    }
+}
+
+priv fn build_doctor_reply(mut s: Server, params: std.json.Value, base: std.json.Value) -> std.json.Value
+    needs { Host, std.sys.Fs, mediaio.Storage, secrets.Secrets } {
+    let live = !isocast.proto.get(params, "setup").is_object()
+    let setup = if !live {
+        isocast.proto.from_setup(isocast.proto.get(params, "setup")) ?? s.ctl.setup.clone()
+    } else { s.ctl.setup.clone() }
+    let raw_machine = cached_machine_info(mut s)
+    let probed = isocast.proto.flag(raw_machine, "encoders_probed", false)
+    let hw = isocast.proto.strings(isocast.proto.get(raw_machine, "hardware_encoders"))
+    let sw = isocast.proto.strings(isocast.proto.get(raw_machine, "software_encoders"))
+    let machine = drop_field(drop_field(raw_machine, "encoders_probed"), "software_encoders")
+    let checks: Vec<std.json.Value> = []
+
+    // 1. Permissions
+    let perms = permission_report(s.cfg.os, "permissions", .Null) ?? .Null
+    let need_screen = setup.sources.any { src => src.kind is "display" | "window" | "application" }
+    let need_cam = setup.sources.any { src => src.kind == "camera" }
+    let need_mic = setup.sources.any { src => mic_kind(src.kind) }
+    let need_sys = setup.sources.any { src => src.kind is "system_audio" | "application_audio" }
+    for row in isocast.proto.items(isocast.proto.get(perms, "details")) {
+        let kind = isocast.proto.text(row, "permission", "")
+        let st = isocast.proto.text(row, "state", "unknown")
+        let label = if kind == "system_audio" { "system audio recording" } else { kind.replace("_", " ") }
+        let needed = match kind {
+            "screen_recording" => need_screen, "camera" => need_cam, "microphone" => need_mic,
+            "system_audio" => need_sys, _ => false,
+        }
+        let fix = isocast.proto.text(row, "next_step", "")
+        if st == "granted" {
+            checks.push(make_check(CheckEntry { name: "permission: $label", status: "ok", detail: "granted" }))
+        } else if st == "not_determined" {
+            let det = if needed { "not asked yet and the setup needs it; allow it before recording" }
+                else { "not asked yet; the OS asks the first time it is needed" }
+            checks.push(make_check(CheckEntry { name: "permission: $label", status: if needed { "problem" } else { "warning" }, detail: det, fix: fix }))
+        } else if st == "unknown" {
+            checks.push(make_check(CheckEntry { name: "permission: $label", status: "warning", detail: "unknown; it can't be checked without using it, so recording tries it", fix: fix }))
+        } else {
+            let det = if needed { "$st and the setup needs it" } else { "$st; this setup doesn't need it" }
+            checks.push(make_check(CheckEntry { name: "permission: $label", status: if needed { "problem" } else { "warning" }, detail: det, fix: fix }))
+        }
+    }
+
+    // 2. Hardware encoders (only emitted when actually probed)
+    if probed {
+        let has_hevc = hw.any { e => e.contains("HEVC") || e.contains("hevc") }
+        let det = if hw.is_empty() && sw.is_empty() {
+            "none found; encoding falls back to the CPU"
+        } else if hw.is_empty() {
+            "none found; encoding falls back to the CPU: ${std.text.join(sw, ", ")}"
+        } else {
+            std.text.join(hw, ", ")
+        }
+        checks.push(make_check(CheckEntry { name: "hardware encoders", status: if has_hevc { "ok" } else { "warning" }, detail: det }))
+    }
+
+    // 3. Setup validation
+    let problems = isocast.proto.validate(setup)
+    if problems.is_empty() {
+        checks.push(make_check(CheckEntry { name: "setup", status: "ok", detail: "valid" }))
+    } else {
+        for p in problems {
+            checks.push(make_check(CheckEntry { name: "setup: ${p.path}", status: "problem", detail: p.message.clone(), fix: "fix the setup; `isocast setup check` lists every problem" }))
+        }
+    }
+
+    // 4. Sources (synthetic / files / placeholders)
+    let raw_sources = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    for i in 0..setup.sources.len() {
+        let src = setup.sources[i]
+        let raw_row = if i < raw_sources.len() { raw_sources[i].clone() } else { std.json.Value.Null }
+        if src.kind is "test_pattern" | "tone" | "ramp10" {
+            checks.push(make_check(CheckEntry { name: "source: ${src.id}", status: "ok", detail: "synthetic" }))
+        } else if src.kind is "color" | "solid" {
+            let role = isocast.proto.text(raw_row, "placeholder_for", "")
+            if !role.is_empty() {
+                checks.push(make_check(CheckEntry { name: "placeholder: ${src.id}", status: "warning", detail: "sources.${src.id} is a placeholder: viewers will see grey (replace with a real $role)", fix: "replace sources.${src.id} with a real $role source" }))
+            } else {
+                checks.push(make_check(CheckEntry { name: "source: ${src.id}", status: "ok", detail: "solid colour" }))
+            }
+        } else if src.kind == "media" {
+            let files = isocast.proto.strings(isocast.proto.get(raw_row, "files"))
+            if files.is_empty() {
+                checks.push(make_check(CheckEntry { name: "source: ${src.id}", status: "problem", detail: "no media file configured", fix: "set sources.${src.id}.files" }))
+            } else if !(std.sys.Fs.exists(files[0]) ?? false) {
+                checks.push(make_check(CheckEntry { name: "source: ${src.id}", status: "problem", detail: "${files[0]} does not exist", fix: "verify the media file path" }))
+            } else {
+                checks.push(make_check(CheckEntry { name: "source: ${src.id}", status: "ok", detail: files[0].clone() }))
+            }
+        }
+    }
+
+    // 5. Device checks (only touches classes present in setup)
+    let dev_res = device_checks(s, params, isocast.proto.object([("checks", isocast.proto.array([]))]))
+    for row in isocast.proto.items(isocast.proto.get(dev_res, "checks")) { checks.push(row.clone()) }
+
+    // 6. Live media source errors (matches `doctor`: live media source: <id>)
+    if live && engine_running(s) {
+        let reported: Vec<std.json.Value> = []
+        for src_st in build_source_statuses(s, reported.view_of()) {
+            let sid = isocast.proto.text(src_st, "source", "")
+            let detail = isocast.proto.text(src_st, "error", "")
+            if !detail.is_empty() && (setup.sources.any { v => v.id == sid && v.kind == "media" }) {
+                checks.push(make_check(CheckEntry { name: "live media source: $sid", status: "warning", detail: detail, fix: "Check the file and media decoder, then reopen the source." }))
+            }
+        }
+    }
+
+    // 7. Disk check
+    let folder = isocast.proto.text(params, "folder", setup.recording.folder)
+    if !folder.is_empty() {
+        let probe_dir = folder.clone()
+        if !(std.sys.Fs.exists(probe_dir) ?? false) {
+            probe_dir = std.path.parent_in(std.path.host_flavor(), probe_dir) ?? probe_dir
+        }
+        if (try mediaio.Storage.probe_volume(probe_dir)) is .Ok(vol) {
+            let gb = vol.avail_bytes.to_f64() / 1e9
+            let bps = program_rate_bps(setup)
+            let hours = if bps > 0.0 { vol.avail_bytes.to_f64() / bps / 3600.0 } else { 0.0 }
+            let gb_text = ""
+            std.text.push_f64(mut gb_text, gb, 1)
+            let detail = if hours > 0.0 {
+                let h_text = ""
+                std.text.push_f64(mut h_text, hours, 1)
+                "$gb_text GB free holds about $h_text h"
+            } else { "$gb_text GB free" }
+            let st = if vol.is_read_only { "problem" } else if hours > 0.0 && hours < 1.0 { "warning" } else { "ok" }
+            let fix = if vol.is_read_only { "choose a writable recording folder" } else if st == "warning" { "free disk space or choose another folder" } else { "" }
+            checks.push(make_check(CheckEntry { name: "disk: $folder", status: st, detail: detail, fix: fix }))
+        }
+    }
+
+    // 8. Setup history error
+    if !s.book.error.is_empty() {
+        checks.push(make_check(CheckEntry { name: "setup history", status: "warning", detail: s.book.error.clone(), fix: "Check free space and write access to the history folder. Isocast retries automatically." }))
+    }
+
+    // 9. Stream keys for enabled destinations across every canvas
+    let all_canvases: Vec<str> = ["main"]
+    for c in setup.canvases { all_canvases.push(c.id.clone()) }
+    for cid in all_canvases {
+        for (did, spec) in canvas_dest_specs(setup, cid) {
+            if spec.enabled && !setup_dest_has_key(s, live, cid, did, spec) {
+                let label = if cid == "main" { "stream key: $did" } else { "stream key: $cid.$did" }
+                checks.push(make_check(CheckEntry { name: label, status: "problem", detail: "stream destination \"$did\" (${spec.service}) has no stream key set", fix: isocast.control.key_hint(cid, did, spec.service) }))
+            }
+        }
+    }
+
+    // 10. Advisor checks from base controller doctor (replace any stale video
+    // recovery row with a live-aware row from the current or last finished take).
+    for row in isocast.proto.items(isocast.proto.get(base, "checks")) {
+        let name = isocast.proto.text(row, "name", "")
+        if !name.is_empty() && name != "recording video recovery" { checks.push(row.clone()) }
+    }
+    if s.ctl.session is .Some(session) {
+        checks.push(build_video_recovery_check("current", session.manifest.video_recovery))
+    } else if s.ctl.last.is_object() {
+        checks.push(build_video_recovery_check("last finished", s.ctl.last_recovery))
+    }
+
+    isocast.proto.object([("machine", machine), ("checks", isocast.proto.array(checks))])
+}
+
+priv fn build_debug_status_reply(s: Server, base: std.json.Value) -> std.json.Value needs { Host, std.sys.Fs, mediaio.Storage } {
+    let usage = log_usage(s.cfg.log)
+    let out = std.json.object()
+    out.push("enabled", isocast.proto.value(isocast.proto.flag(base, "enabled", false)))
+    out.push("active", isocast.proto.value(isocast.proto.flag(base, "active", false)))
+    out.push("auto_off_hours", isocast.proto.value(isocast.proto.number(base, "auto_off_hours", 1)))
+    let until = isocast.proto.get(base, "auto_off_at")
+    if until.is_str() { out.push("auto_off_at", until) }
+    let prof_id = current(s.book.lib, .Profile)
+    if !prof_id.is_empty() { out.push("profile", isocast.proto.string(prof_id)) }
+    out.push("logs_folder", isocast.proto.get(usage, "logs_folder"))
+    out.push("log_bytes", isocast.proto.get(usage, "log_bytes"))
+    out.push("log_budget_bytes", isocast.proto.get(usage, "log_budget_bytes"))
+    let proc_raw = Host.os_rpc("process_usage", "{}")
+    if !proc_raw.is_empty() {
+        let proc_info = std.json.Value.parse(proc_raw) ?? .Null
+        if isocast.proto.get(proc_info, "memory_bytes").as_u64() is .Some(mem) {
+            out.push("memory_bytes", isocast.proto.value(mem))
+        }
+    }
+    out.finish()
+}
+
+priv fn source_target_summary(src: isocast.proto.Source, raw_row: std.json.Value) -> str {
+    match src.kind {
+        "test_pattern" => "${src.width}x${src.height}@${src.fps}",
+        "tone" => "${isocast.proto.number(raw_row, "frequency_hz", 1000)}Hz",
+        "color" | "solid" => isocast.proto.text(raw_row, "color", "#000000"),
+        "media" | "slideshow" => {
+            let files = isocast.proto.strings(isocast.proto.get(raw_row, "files"))
+            if !files.is_empty() { files[0].clone() } else { "" }
+        },
+        "image" => isocast.proto.text(raw_row, "path", ""),
+        "browser" => {
+            let u = isocast.proto.text(raw_row, "url", "")
+            if !u.is_empty() { u } else { isocast.proto.text(raw_row, "file", "") }
+        },
+        _ => src.device.clone(),
+    }
+}
+
+priv fn compact_overview_devices(dev: std.json.Value) -> std.json.Value {
+    let displays: Vec<std.json.Value> = []
+    for d in isocast.proto.items(isocast.proto.get(dev, "displays")) {
+        let row = std.json.object()
+        row.push("id", isocast.proto.string(isocast.proto.text(d, "id", "")))
+        row.push("name", isocast.proto.string(isocast.proto.text(d, "name", "")))
+        row.push("width", isocast.proto.value(isocast.proto.number(d, "width", 0)))
+        row.push("height", isocast.proto.value(isocast.proto.number(d, "height", 0)))
+        if isocast.proto.flag(d, "main", false) { row.push("main", isocast.proto.value(true)) }
+        displays.push(row.finish())
+    }
+    let cameras: Vec<std.json.Value> = []
+    for c in isocast.proto.items(isocast.proto.get(dev, "cameras")) {
+        let row = std.json.object()
+        row.push("id", isocast.proto.string(isocast.proto.text(c, "id", "")))
+        row.push("name", isocast.proto.string(isocast.proto.text(c, "name", "")))
+        row.push("kind", isocast.proto.string(isocast.proto.text(c, "kind", "other")))
+        if isocast.proto.flag(c, "suspended", false) { row.push("suspended", isocast.proto.value(true)) }
+        cameras.push(row.finish())
+    }
+    let mics: Vec<std.json.Value> = []
+    for m in isocast.proto.items(isocast.proto.get(dev, "microphones")) {
+        let row = std.json.object()
+        row.push("id", isocast.proto.string(isocast.proto.text(m, "id", "")))
+        row.push("name", isocast.proto.string(isocast.proto.text(m, "name", "")))
+        row.push("channels", isocast.proto.value(isocast.proto.number(m, "channels", 0)))
+        if isocast.proto.flag(m, "default", false) { row.push("default", isocast.proto.value(true)) }
+        mics.push(row.finish())
+    }
+    let outs: Vec<std.json.Value> = []
+    for o in isocast.proto.items(isocast.proto.get(dev, "audio_outputs")) {
+        let row = std.json.object()
+        row.push("id", isocast.proto.string(isocast.proto.text(o, "id", "")))
+        row.push("name", isocast.proto.string(isocast.proto.text(o, "name", "")))
+        if isocast.proto.flag(o, "default", false) { row.push("default", isocast.proto.value(true)) }
+        outs.push(row.finish())
+    }
+    let app_names: Vec<str> = []
+    for a in isocast.proto.items(isocast.proto.get(dev, "audio_apps")) {
+        if app_names.len() >= 16 { break }
+        let aname = isocast.proto.text(a, "name", isocast.proto.text(a, "id", ""))
+        if !aname.is_empty() { app_names.push(aname) }
+    }
+    let dev_obj = std.json.object()
+    dev_obj.push("displays", isocast.proto.array(displays))
+    dev_obj.push("cameras", isocast.proto.array(cameras))
+    dev_obj.push("microphones", isocast.proto.array(mics))
+    dev_obj.push("audio_outputs", isocast.proto.array(outs))
+    if !app_names.is_empty() { dev_obj.push("audio_apps", isocast.proto.value(app_names)) }
+    dev_obj.push("window_count", isocast.proto.value(isocast.proto.items(isocast.proto.get(dev, "windows")).len()))
+    dev_obj.finish()
+}
+
+priv fn build_overview_reply(mut s: Server, caller: isocast.proto.Caller) -> std.json.Value needs { Host, std.sys.Fs } {
+    if !s.ctl.snapshot.devices.is_object() { refresh_inventory(mut s) }
+    let setup = s.ctl.setup
+    let running = engine_running(s)
+    let state = match s.ctl.rec_state { .Idle => "idle", .Starting => "starting", .Recording | .Paused | .Stopping => "recording" }
+    let out = std.json.object()
+    out.push("revision", isocast.proto.value(s.ctl.revision))
+    out.push("state", isocast.proto.string(state))
+    if s.ctl.rec_state is .Stopping { out.push("finalizing", isocast.proto.value(true)) }
+    out.push("engine_running", isocast.proto.value(running))
+    if s.ctl.rec_state is .Paused { out.push("paused", isocast.proto.value(true)) }
+    if !s.ctl.scene.is_empty() { out.push("scene", isocast.proto.string(s.ctl.scene)) }
+    if !s.ctl.preview.is_empty() { out.push("preview", isocast.proto.string(s.ctl.preview)) }
+    out.push("canvas", isocast.proto.value_canvas(setup.canvas))
+    out.push("collection", current_ref(s, .Collection))
+    out.push("profile", current_ref(s, .Profile))
+
+    let canvases = build_canvases_status(s)
+    if !canvases.is_empty() {
+        let ov_canvases: Vec<std.json.Value> = []
+        for c in canvases {
+            let cv = std.json.object()
+            let dim = isocast.proto.get(c, "canvas")
+            let cid = isocast.proto.text(c, "id", "")
+            let cname = isocast.proto.text(c, "name", "")
+            cv.push("id", isocast.proto.string(cid))
+            if !cname.is_empty() && cname != cid { cv.push("name", isocast.proto.string(cname)) }
+            cv.push("width", isocast.proto.get(dim, "width"))
+            cv.push("height", isocast.proto.get(dim, "height"))
+            cv.push("fps", isocast.proto.get(dim, "fps"))
+            cv.push("follow_main", isocast.proto.get(c, "follow_main"))
+            let sc = isocast.proto.get(c, "scene")
+            if sc.is_str() { cv.push("scene", sc) }
+            let pv = isocast.proto.get(c, "preview")
+            if pv.is_str() { cv.push("preview", pv) }
+            if isocast.proto.flag(c, "recorded", false) { cv.push("recorded", isocast.proto.value(true)) }
+            ov_canvases.push(cv.finish())
+        }
+        out.push("canvases", isocast.proto.array(ov_canvases))
+    }
+
+    let scenes_arr: Vec<std.json.Value> = []
+    for sc in setup.scenes {
+        let items_arr: Vec<std.json.Value> = []
+        for it in sc.items {
+            let item_obj = std.json.object()
+            let iid = if !it.source.is_empty() { it.source.clone() } else { it.scene.clone() }
+            item_obj.push("id", isocast.proto.string(iid))
+            if !it.source.is_empty() { item_obj.push("source", isocast.proto.string(it.source)) }
+            if !it.scene.is_empty() { item_obj.push("scene", isocast.proto.string(it.scene)) }
+            if !it.visible { item_obj.push("visible", isocast.proto.value(false)) }
+            items_arr.push(item_obj.finish())
+        }
+        let sc_obj = std.json.object()
+        sc_obj.push("id", isocast.proto.string(sc.id))
+        if !sc.name.is_empty() { sc_obj.push("name", isocast.proto.string(sc.name)) }
+        sc_obj.push("items", isocast.proto.array(items_arr))
+        scenes_arr.push(sc_obj.finish())
+    }
+    out.push("scenes", isocast.proto.array(scenes_arr))
+
+    let reported: Vec<std.json.Value> = []
+    if !s.room.channel.is_empty() && !s.room.source.is_empty() { reported.push(source_state(s.room)) }
+    let live_sources = if running { build_source_statuses(s, reported.view_of()) } else { [] }
+    let raw_sources = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    let live_lvls = build_live_levels(s)
+    let problems: Vec<std.json.Value> = []
+    let sources_arr: Vec<std.json.Value> = []
+    for i in 0..setup.sources.len() {
+        let src = setup.sources[i]
+        let raw_row = if i < raw_sources.len() { raw_sources[i].clone() } else { std.json.Value.Null }
+        let so = std.json.object()
+        so.push("id", isocast.proto.string(src.id))
+        if !src.name.is_empty() { so.push("name", isocast.proto.string(src.name)) }
+        so.push("kind", isocast.proto.string(src.kind))
+        let target = source_target_summary(src, raw_row)
+        if !target.is_empty() { so.push("target", isocast.proto.string(target)) }
+        if src.muted { so.push("muted", isocast.proto.value(true)) }
+        if running && i < live_sources.len() {
+            let ls = live_sources[i]
+            let st = isocast.proto.text(ls, "state", "")
+            if !st.is_empty() { so.push("state", isocast.proto.string(st)) }
+            for opt in ["detail", "warning", "error"] {
+                let t = isocast.proto.text(ls, opt, "")
+                if !t.is_empty() { so.push(opt, isocast.proto.string(t)) }
+            }
+            for num_k in ["width", "height", "fps", "channels"] {
+                let nv = isocast.proto.get(ls, num_k)
+                if !nv.is_null() { so.push(num_k, nv) }
+            }
+            if st == "failed" {
+                let err = isocast.proto.text(ls, "error", "source failed")
+                problems.push(isocast.proto.object([("severity", isocast.proto.string("error")),
+                    ("where", isocast.proto.string("sources.${src.id}")),
+                    ("what", isocast.proto.string(err)),
+                    ("fix", isocast.proto.string(if src.kind == "media" { "verify media file paths exist and codecs are supported" } else { "check the source configuration and device connection" }))]))
+            }
+        }
+        for lv in live_lvls {
+            if isocast.proto.text(lv, "source", "") == src.id {
+                so.push("peak_db", isocast.proto.get(lv, "peak_db"))
+                so.push("rms_db", isocast.proto.get(lv, "rms_db"))
+                break
+            }
+        }
+        sources_arr.push(so.finish())
+    }
+    out.push("sources", isocast.proto.array(sources_arr))
+
+    if running {
+        for lv in live_lvls {
+            if isocast.proto.text(lv, "source", "") == "program" {
+                out.push("program_level", lv)
+                break
+            }
+        }
+    }
+
+    // Outputs summary
+    let rec_obj = std.json.object()
+    if !setup.recording.folder.is_empty() { rec_obj.push("folder", isocast.proto.string(setup.recording.folder)) }
+    rec_obj.push("program_enabled", isocast.proto.value(setup.recording.enabled))
+    let iso_srcs = isocast.control.iso_inputs(setup)
+    if !iso_srcs.is_empty() { rec_obj.push("iso_sources", isocast.proto.value(iso_srcs)) }
+    if s.ctl.session is .Some(_) {
+        rec_obj.push("active", isocast.proto.value(true))
+        let pstat = isocast.control.status(s.ctl, ticks(), Host.wall())
+        let el = isocast.proto.get(isocast.proto.get(pstat, "live"), "elapsed_seconds")
+        if el.as_f64().is_some() { rec_obj.push("elapsed_seconds", el) }
+    }
+    if s.net.free is .Some(free) {
+        rec_obj.push("free_bytes", isocast.proto.value(free))
+        let bps = program_rate_bps(setup)
+        if bps > 0.0 { rec_obj.push("estimated_hours_free", isocast.proto.value(free.to_f64() / bps / 3600.0)) }
+    }
+    let outputs_obj = std.json.object()
+    outputs_obj.push("recording", rec_obj.finish())
+    let ov_streams: Vec<std.json.Value> = []
+    for st in build_canvas_streams(s, "main") {
+        let so = std.json.object()
+        so.push("id", isocast.proto.get(st, "id"))
+        so.push("service", isocast.proto.get(st, "service"))
+        so.push("enabled", isocast.proto.get(st, "enabled"))
+        so.push("key_set", isocast.proto.get(st, "key_set"))
+        so.push("state", isocast.proto.get(st, "state"))
+        let err = isocast.proto.get(st, "last_error")
+        if err.is_str() { so.push("error", err) }
+        ov_streams.push(so.finish())
+    }
+    for c in setup.canvases {
+        for st in build_canvas_streams(s, c.id) {
+            let so = std.json.object()
+            so.push("id", isocast.proto.get(st, "id"))
+            so.push("canvas", isocast.proto.string(c.id))
+            so.push("service", isocast.proto.get(st, "service"))
+            so.push("enabled", isocast.proto.get(st, "enabled"))
+            so.push("key_set", isocast.proto.get(st, "key_set"))
+            so.push("state", isocast.proto.get(st, "state"))
+            let err = isocast.proto.get(st, "last_error")
+            if err.is_str() { so.push("error", err) }
+            ov_streams.push(so.finish())
+        }
+    }
+    if !ov_streams.is_empty() { outputs_obj.push("streams", isocast.proto.array(ov_streams)) }
+    outputs_obj.push("replay", isocast.proto.string(if s.demand.replaying && s.buffer.is_some() { "running" } else { "off" }))
+    outputs_obj.push("virtual_camera", isocast.proto.string(if s.demand.camera_out.generation != 0 { "running" } else { "stopped" }))
+    out.push("outputs", outputs_obj.finish())
+
+    // Compact devices & permissions from cached snapshot (cheap; no blocking OS probe)
+    let dev = s.ctl.snapshot.devices
+    out.push("devices", compact_overview_devices(dev))
+    let perms = isocast.proto.get(dev, "permissions")
+    out.push("permissions", if perms.is_object() { perms } else {
+        isocast.proto.object([("camera", isocast.proto.string("unknown")), ("microphone", isocast.proto.string("unknown")),
+            ("screen_recording", isocast.proto.string("unknown")), ("system_audio", isocast.proto.string("unknown"))])
+    })
+
+    for cp in cue_problems(s.plan, setup) {
+        problems.push(isocast.proto.object([("severity", isocast.proto.string("warning")),
+            ("where", isocast.proto.get(cp, "where")), ("what", isocast.proto.get(cp, "what")),
+            ("fix", isocast.proto.string("review pending cues with cue_list"))]))
+    }
+    if s.ctl.cover.on {
+        out.push("cover", build_cover_status(s.ctl))
+        problems.push(isocast.proto.object([("severity", isocast.proto.string("warning")),
+            ("where", isocast.proto.string("cover")),
+            ("what", isocast.proto.string("the program is covered: viewers don't see the scene on air")),
+            ("fix", isocast.proto.string(if caller is .LocalMcp { .. } { "when the person says it is safe, ask them to turn Cover off in Isocast or with `isocast cover off`" } else { "when the person says it is safe, call `cover` with {\"on\": false}" }))]))
+    }
+    if !s.plan.info.is_empty() || s.plan.queue.held_since_ms().is_some() {
+        out.push("cues", build_cues_status(s))
+    }
+    out.push("problems", isocast.proto.array(problems))
+    let reply = out.finish()
+    if !(caller is .LocalPerson { .. }) { return shared_browser_data(reply) }
+    reply
+}
+
+test "status_view preserves explicit governor nulls, omits unmeasured counters, and honors live recovery & multi-dest isolation" {
+    provide { Host.Disabled, std.sys.MemFs, mediaio.Sim, secrets.Secrets.Memory } {
+        let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"Test","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"bars","kind":"test_pattern","width":320,"height":180,"fps":30},{"id":"tone","kind":"tone"},{"id":"clip","kind":"media","files":["/missing.mp4"]}],"scenes":[{"id":"main","name":"Main","items":[{"source":"bars"},{"source":"clip"}]}],"recording":{"folder":"/recs","program":{"enabled":true,"encoder":{"codec":"h264"}}},"stream":{"enabled":true,"service":"twitch","server":"rtmp://127.0.0.1/live","destinations":[{"id":"backup","service":"youtube","server":"rtmp://127.0.0.1/backup","enabled":true}]},"vertical":{"width":180,"height":320,"fps":30,"follow_main":true,"recording":{"enabled":true}}}"#)?
+        let cfg = Settings { home: "/h", obs_folder: "/o", os: "linux", ring_transport: "memfd-unix", ring_service: "r",
+            service: "s", plugins: "/p", file_keys: false, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "/s.sock", setup: "/s.json",
+            cache: "/c", meter: "/m", shader: "", inject: "", hold: "", log: "/logs", require_hw: false }
+        let book = Book { dir: "/b", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new() }
+        let s = Server { local: 0, book, cfg, ctl: isocast.control.Controller.new(setup), key: secrets.Secret.new([]) }
+        s.demand.running = true
+        s.pinned = true
+        s.ctl.engine_state = .Running
+        s.metrics.frames = 90
+        s.metrics.wakes = 92
+        s.metrics.late_wakes = 2
+        s.metrics.rt_policy_default = 1
+        s.metrics.render_p50_us = 410
+        s.metrics.render_p99_us = 980
+        s.inputs.push(("clip", MEDIA_TIMEOUT))
+
+        // Blocker 4c: backup saved key without main key is discovered by sync_key,
+        // and main's key never bleeds to backup.
+        let backup_acc = isocast.control.canvas_account("main", "backup", isocast.control.key_account("youtube", "rtmp://127.0.0.1/backup"))
+        let bk = secrets.Secret.new(b"backup-key")
+        defer bk.wipe()
+        assert persist_secret(s, backup_acc, bk, false)
+        sync_key(mut s)
+        assert !stream_key_present(s, "main", "main")
+        assert stream_key_present(s, "main", "backup")
+
+        // Blocker 4b: backup route live while main has no route -> main stays offline!
+        let backup_spec = isocast.proto.stream(isocast.proto.parse_json(r#"{"service":"youtube","server":"rtmp://127.0.0.1/backup","enabled":true}"#)?, s.ctl.setup.canvas)
+        s.net.routes.push(Publish { id: "backup", canvas: "main", spec: backup_spec, key: secrets.Secret.new(b"backup-key"), start: 1000, state: "live", live: true, track: 0, vod: false })
+        defer clear_network(mut s.net)
+        s.ctl.stream_state = .Live
+
+        let base = isocast.control.status(s.ctl, 0, 1000)
+        let st = build_status_reply(s, base)
+        let streams = isocast.proto.items(isocast.proto.get(st, "streams"))
+        assert streams.len() == 2
+        assert isocast.proto.text(streams[0], "id", "") == "main" && isocast.proto.text(streams[0], "state", "") == "offline"
+        assert !isocast.proto.flag(streams[0], "key_set", true)
+        assert isocast.proto.text(streams[1], "id", "") == "backup" && isocast.proto.text(streams[1], "state", "") == "live"
+        assert isocast.proto.flag(streams[1], "key_set", false)
+
+        // Blocker 7: real metrics present, unmeasured metrics omitted
+        let eng = isocast.proto.get(st, "engine")
+        assert isocast.proto.get(eng, "vertical").is_null() && isocast.proto.get(eng, "canvases").is_null()
+        assert isocast.proto.get(eng, "scenes").is_null()
+        let comp = isocast.proto.get(eng, "compositor")
+        assert isocast.proto.get(comp, "cpu_us").is_null()
+        assert isocast.proto.get(isocast.proto.get(comp, "draw_wall_us"), "p50").as_f64() == .Some(410.0)
+        let clk = isocast.proto.items(isocast.proto.get(eng, "clocks"))[0]
+        assert isocast.proto.number(clk, "late_wakes", 0) == 2 && isocast.proto.number(clk, "escalations", 0) == 1
+        let diag = isocast.proto.get(st, "diagnostics")
+        assert isocast.proto.get(diag, "write_errors").is_null() && isocast.proto.get(diag, "panics").is_null()
+        assert isocast.proto.get(st, "data").is_null()
+
+        // Blocker 3: live session video_recovery incident is reported by doctor while recording
+        let rec_man = isocast.proto.Manifest {
+            setup: "Test", session: "s1", take_index: 1, folder: "/recs", started_at: "2026-01-01T00:00:00Z", host_time_ns: 0, status: "recording",
+        }
+        rec_man.video_recovery.observe(isocast.proto.Incident {
+            incident_id: 1, scope: "output", owner_id: "program", state: "ended_early",
+            fault_kind: "encoder_failed", attempts_started: 1, reason: "encoder fault",
+            fps: 30, first_lost_slot: 10, end_slot_exclusive: 40, lost_slots: 30,
+        })
+        s.ctl.session = .Some(isocast.control.Session { number: 1, manifest: rec_man, origin: 0, clock: mediatime.PauseMap.new(0) })
+        let doc = build_doctor_reply(mut s, isocast.proto.object([]), isocast.proto.object([("checks", isocast.proto.array([]))]))
+        let checks = isocast.proto.items(isocast.proto.get(doc, "checks"))
+        // Unprobed host skips "hardware encoders" check (Blocker 7a)
+        assert !(checks.any { c => isocast.proto.text(c, "name", "") == "hardware encoders" })
+        // Live video_recovery incident surfaced as warning (Blocker 3)
+        assert checks.any { c => isocast.proto.text(c, "name", "") == "recording video recovery" && isocast.proto.text(c, "status", "") == "warning" && isocast.proto.text(c, "detail", "").contains("encoder fault") }
+        // Live media source timeout check
+        assert checks.any { c => isocast.proto.text(c, "name", "") == "live media source: clip" && isocast.proto.text(c, "detail", "").contains("timed out") }
+        // Main key missing caught by doctor, backup key present not flagged
+        assert checks.any { c => isocast.proto.text(c, "name", "") == "stream key: main" }
+        assert !(checks.any { c => isocast.proto.text(c, "name", "") == "stream key: backup" })
+
+        // Blocker 6: restricted caller rejected on disallowed doctor folder or setup
+        let mcp = isocast.proto.Caller.LocalMcp { client: "test" }
+        assert (try check_doctor_caller(s, mcp, isocast.proto.object([("folder", isocast.proto.string("/etc"))]))).is_err()
+        let probe_setup = isocast.proto.parse_json(r#"{"version":1,"name":"Probe","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"leak","kind":"media","files":["/etc/passwd"]}],"scenes":[{"id":"main","items":[{"source":"leak"}]}],"recording":{"folder":"/etc","program":{"enabled":true,"encoder":{"codec":"h264"}}}}"#)?
+        assert (try check_doctor_caller(s, mcp, isocast.proto.object([("setup", probe_setup)]))).is_err()
+        // Local person is allowed
+        check_doctor_caller(s, .LocalPerson { by: "local" }, isocast.proto.object([("folder", isocast.proto.string("/etc"))]))?
+    }
+}
+test "round 3: key cache refills after destination edit, vcam tracks camera_out, and SNAP_ONLY hides engine" {
+    provide { Host.Disabled, std.sys.MemFs, mediaio.Sim, secrets.Secrets.Memory } {
+        let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"R3","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"bars","kind":"test_pattern","width":320,"height":180,"fps":30}],"scenes":[{"id":"main","items":[{"source":"bars"}]}],"recording":{"folder":"/recs","program":{"enabled":true,"encoder":{"codec":"h264"}}},"stream":{"enabled":true,"service":"twitch","server":"rtmps://live.twitch.tv/app","destinations":[{"id":"backup","service":"youtube","server":"rtmp://127.0.0.1/backup","enabled":true}]},"vertical":{"width":180,"height":320,"fps":30,"follow_main":true,"stream":{"enabled":true,"service":"custom","server":"rtmp://127.0.0.1/vert"}}}"#)?
+        let cfg = Settings { home: "/h", obs_folder: "/o", os: "linux", ring_transport: "memfd-unix", ring_service: "r",
+            service: "s", plugins: "/p", file_keys: false, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "/s.sock", setup: "/s.json",
+            cache: "/c", meter: "/m", shader: "", inject: "", hold: "", log: "/logs", require_hw: false }
+        let book = Book { dir: "/b", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new() }
+        let s = Server { local: 0, book, cfg, ctl: isocast.control.Controller.new(setup), key: secrets.Secret.new([]) }
+
+        // 1. Key cache invalidates when destination enabled/bitrate edits clear s.ctl.keys
+        let b_acc = isocast.control.canvas_account("main", "backup", isocast.control.key_account("youtube", "rtmp://127.0.0.1/backup"))
+        let v_acc = isocast.control.canvas_account("vertical", "main", isocast.control.key_account("custom", "rtmp://127.0.0.1/vert"))
+        let k1 = secrets.Secret.new(b"bk-key")
+        let k2 = secrets.Secret.new(b"vt-key")
+        defer { k1.wipe(); k2.wipe() }
+        assert persist_secret(s, b_acc, k1, false) && persist_secret(s, v_acc, k2, false)
+        sync_key(mut s)
+        assert stream_key_present(s, "main", "backup") && stream_key_present(s, "vertical", "main")
+
+        // Simulate toggling backup enabled=false (which causes install() to clear c.keys)
+        let toggled_off = isocast.proto.parse_setup(r#"{"version":1,"name":"R3","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"bars","kind":"test_pattern","width":320,"height":180,"fps":30}],"scenes":[{"id":"main","items":[{"source":"bars"}]}],"recording":{"folder":"/recs","program":{"enabled":true,"encoder":{"codec":"h264"}}},"stream":{"enabled":true,"service":"twitch","server":"rtmps://live.twitch.tv/app","destinations":[{"id":"backup","service":"youtube","server":"rtmp://127.0.0.1/backup","enabled":false}]},"vertical":{"width":180,"height":320,"fps":30,"follow_main":true,"stream":{"enabled":true,"service":"custom","server":"rtmp://127.0.0.1/vert"}}}"#)?
+        s.ctl.setup = toggled_off
+        s.ctl.keys = []
+        sync_key(mut s)
+        assert stream_key_present(s, "main", "backup") && stream_key_present(s, "vertical", "main")
+
+        // Toggle back on (enabled=true) and check doctor has no bogus missing-key checks for backup or vertical
+        s.ctl.setup = setup
+        s.ctl.keys = []
+        sync_key(mut s)
+        assert stream_key_present(s, "main", "backup") && stream_key_present(s, "vertical", "main")
+        let doc = build_doctor_reply(mut s, isocast.proto.object([]), isocast.proto.object([("checks", isocast.proto.array([]))]))
+        let checks = isocast.proto.items(isocast.proto.get(doc, "checks"))
+        assert !(checks.any { c => isocast.proto.text(c, "name", "") == "stream key: backup" })
+        assert !(checks.any { c => isocast.proto.text(c, "name", "") == "stream key: vertical.main" })
+
+        // 2. Virtual camera reflects camera_out, never stale cached running state/counters after failure
+        s.vcam_cache = isocast.proto.parse_json(r#"{"state":"running","frames_sent":240,"frames_dropped":3,"installable":true,"removable":false}"#)?
+        s.demand.camera_out = CameraFeed {}
+        let st_vcam = build_status_reply(s, isocast.control.status(s.ctl, 0, 1000))
+        let vc = isocast.proto.get(st_vcam, "virtual_camera")
+        assert isocast.proto.text(vc, "state", "") == "stopped"
+        assert isocast.proto.number(vc, "frames_sent", 99) == 0 && isocast.proto.number(vc, "frames_dropped", 99) == 0
+        assert isocast.proto.flag(vc, "installable", false)
+
+        // 3. SNAP_ONLY mode must not appear as a running engine in status or overview
+        s.demand.running = true
+        s.demand.watching = SNAP_VIEWER | SNAP_ONLY
+        s.ctl.engine_state = .Running
+        s.pinned = false
+        assert !engine_running(s)
+        let st_snap = build_status_reply(s, isocast.control.status(s.ctl, 0, 1000))
+        assert isocast.proto.get(st_snap, "engine").is_null()
+        let ov_snap = build_overview_reply(mut s, .LocalPerson { by: "local" })
+        assert !isocast.proto.flag(ov_snap, "engine_running", true)
+
+        // Full engine with a concurrent PNG snapshot shows running, but SNAP_VIEWER does not add "frames" output
+        s.pinned = true
+        s.demand.watching = SNAP_VIEWER
+        assert engine_running(s)
+        let eng_held = build_engine_info(s, [])
+        assert isocast.proto.strings(isocast.proto.get(eng_held, "outputs")) == ["held"]
+    }
+}

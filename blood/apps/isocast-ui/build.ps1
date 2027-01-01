@@ -78,12 +78,18 @@ try {
     $app = Join-Path $work 'apps\isocast-ui'
     $null = New-Item -ItemType Directory -Path "$app\native" -Force
     foreach ($rel in @('audiograph','chat','codec','display','frame','isocast\advisor','isocast\cues',
-            'isocast\proto','isocast\remote','isocast\templates','layout','mediatime','platform','secrets','slides','srt')) {
+            'isocast\handoff','isocast\proto','isocast\remote','isocast\templates','layout','mediatime','platform','secrets','slides','srt')) {
         $dir = Join-Path $work "pkg\$rel"
         $null = New-Item -ItemType Directory -Path $dir -Force
         Copy-Item "$root\pkg\$rel\*.blood" $dir
     }
     Copy-Item "$PSScriptRoot\*.blood" $app
+    $commit = if ($env:ISOCAST_BUILD_COMMIT) { $env:ISOCAST_BUILD_COMMIT } else { 'unknown' }
+    if ($commit -cnotmatch '\A[A-Za-z0-9._+-]{1,64}\z' -or
+        ($commit -eq 'unknown' -and ($env:ISOCAST_RELEASE_BUILD -or $env:ISOCAST_WINDOWS_BUILD_VERSION))) {
+        throw 'Invalid or missing ISOCAST_BUILD_COMMIT for Hello'
+    }
+    [IO.File]::WriteAllText("$app\build.blood", "namespace isocast_ui`npub const BUILD_COMMIT: str = `"$commit`"`n", [Text.Encoding]::ASCII)
     Copy-Item "$PSScriptRoot\native\*_win.c" "$app\native"
     Copy-Item "$PSScriptRoot\native\update_win.h" "$app\native"
     [IO.File]::WriteAllText("$app\native\update_config_win.h", $stamp + "`n", [Text.Encoding]::ASCII)

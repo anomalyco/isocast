@@ -1,0 +1,913 @@
+/// Shared local engine handoff policy, build comparison, warning formatting,
+/// and sans-I/O reconciliation state machine for CLI, MCP and desktop app.
+namespace isocast.handoff
+
+pub const SPAWN_TIMEOUT_MS: u64 = 5000
+pub const BUSY_TIMEOUT_MS: u64 = 25000
+pub const LAUNCH_LOCK_TIMEOUT_MS: u64 = 35000
+pub const SHUTDOWN_TIMEOUT_MS: u64 = 45000
+pub const PROBE_TIMEOUT_MS: u64 = 5000
+
+pub const RPC_METHOD_NOT_FOUND: i64 = -32601
+pub const RPC_WRONG_STATE: i64 = -32001
+
+pub const MISSING_BINARY_REASON: str = "The installed engine binary is missing or unavailable. Reinstall Isocast or use the app or CLI from the engine's installation."
+
+@derive(Eq, Show)
+pub struct BuildIdentity {
+    pub version: str,
+    pub commit: str,
+    pub provenance: str = "",
+}
+
+@derive(Eq, Show)
+pub struct DaemonStatus {
+    pub version: str,
+    pub build: str,
+    pub commit: str,
+    pub executable: str,
+    pub pid: Option<u64>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Order { Less, Equal, Greater }
+
+@derive(Copy, Eq, Show)
+pub struct Scope {
+    pub is_remote: bool = false,
+    pub explicit_socket: bool = false,
+    pub explicit_daemon: bool = false,
+    pub explicit_engine: bool = false,
+    pub no_start: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct RpcOutcome {
+    pub ok: bool = false,
+    pub is_rpc_error: bool = false,
+    pub peer_hung_up: bool = false,
+    pub timed_out: bool = false,
+    pub code: i64 = 0,
+    pub message: str = "",
+}
+
+@derive(Eq, Show)
+pub struct PendingUpdate {
+    pub running: str,
+    pub target: str,
+    pub activity: str,
+    pub automatic_in_app: bool,
+}
+
+@derive(Eq, Show)
+pub struct StaleEngine {
+    pub running: str,
+    pub pid: Option<u64>,
+    pub expected: str,
+}
+
+@derive(Eq, Show)
+pub struct AppNotice {
+    pub title: str,
+    pub message: str,
+}
+
+@derive(Eq, Show)
+pub enum PreCheck {
+    Keep,
+    KeepWarn(str),
+    TryStop { automatic_in_app: bool },
+}
+
+@derive(Eq, Show)
+pub enum StopOutcome {
+    Keep,
+    Busy(str),
+    Replace { stopped_by_us: bool },
+    Fail(str),
+}
+
+@derive(Eq, Show)
+pub enum ReplacementCheck {
+    Match,
+    KeepWarn(str),
+    Fail(str),
+}
+
+pub fn PendingUpdate.when(u: PendingUpdate) -> str {
+    if u.activity == "recording" { "after this take" } else { "after this work finishes" }
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+pub fn short_commit(commit: str) -> str {
+    if commit.len() == 40 {
+        let all_hex = for i in 0..40u64 {
+            if !is_ascii_hex(commit.byte(i)) { break false }
+        } else {
+            true
+        }
+        if all_hex { return commit[0..12].clone() }
+    }
+    commit.clone()
+}
+
+pub fn describe_build(version: str, commit: str) -> str {
+    "$version (${short_commit(commit)})"
+}
+
+pub fn same_local_build(own_version: str, own_commit: str, running: BuildIdentity) -> bool {
+    running.version == own_version && running.commit == own_commit
+}
+
+priv fn parse_u64_strict(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    try std.num.parse_u64(s)
+}
+
+pub fn parse_semver(version: str) -> Option<(u64, u64, u64)> {
+    let parts = version.split(".")
+    if parts.len() != 3 { return .None }
+    let a = parse_u64_strict(parts[0]) ?? return .None
+    let b = parse_u64_strict(parts[1]) ?? return .None
+    let c = parse_u64_strict(parts[2]) ?? return .None
+    .Some((a, b, c))
+}
+
+pub fn compare_u64(a: u64, b: u64) -> Order {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// Semver wins over the macOS numeric CFBundleVersion, which only breaks ties
+/// for equal (or unparseable) versions.
+pub fn compare_builds(own_version: str, running_version: str, mac_order: Option<Order>) -> Option<Order> {
+    let ver_order: Option<Order> = if parse_semver(own_version) is .Some(own)
+        && parse_semver(running_version) is .Some(run)
+    {
+        let o0 = compare_u64(own.0, run.0)
+        if o0 != .Equal { .Some(o0) } else {
+            let o1 = compare_u64(own.1, run.1)
+            if o1 != .Equal { .Some(o1) } else { .Some(compare_u64(own.2, run.2)) }
+        }
+    } else {
+        .None
+    }
+    match ver_order {
+        .Some(.Equal) | .None => if mac_order.is_some() { mac_order } else { ver_order },
+        .Some(order) => .Some(order),
+    }
+}
+
+pub fn should_reconcile(scope: Scope) -> bool {
+    !scope.is_remote
+        && !scope.explicit_socket
+        && !scope.explicit_daemon
+        && !scope.explicit_engine
+        && !scope.no_start
+}
+
+priv fn doc_str(node: std.json.DocNode, key: str) -> Option<str> {
+    if node.get(key) is .Some(v) {
+        if v.as_str() is .Some(s) { return .Some(s.clone()) }
+    }
+    .None
+}
+
+priv fn doc_u64(node: std.json.DocNode, key: str) -> Option<u64> {
+    if node.get(key) is .Some(v) { return v.as_u64() }
+    .None
+}
+
+pub fn parse_build_identity(json_bytes: [u8]) -> Option<BuildIdentity> {
+    let opts = std.json.ParseOptions { max_depth: 16, surrogates: .Reject }
+    let doc = std.json.Doc.parse_bytes_with(json_bytes, opts) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let version = doc_str(root, "version") ?? return .None
+    let commit = doc_str(root, "commit") ?? return .None
+    let provenance = doc_str(root, "provenance") ?? ""
+    .Some(BuildIdentity { version, commit, provenance })
+}
+
+pub fn parse_hello_build(hello_result_bytes: [u8]) -> Option<BuildIdentity> {
+    let opts = std.json.ParseOptions { max_depth: 32, surrogates: .Reject }
+    let doc = std.json.Doc.parse_bytes_with(hello_result_bytes, opts) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let .Some(b) = root.get("build") else { return .None }
+    if !b.is_object() { return .None }
+    let version = doc_str(b, "version") ?? return .None
+    let commit = doc_str(b, "commit") ?? return .None
+    let provenance = doc_str(b, "provenance") ?? ""
+    .Some(BuildIdentity { version, commit, provenance })
+}
+
+pub fn parse_status_daemon(status_result_bytes: [u8]) -> Option<DaemonStatus> {
+    let opts = std.json.ParseOptions { max_depth: 64, surrogates: .Reject }
+    let doc = std.json.Doc.parse_bytes_with(status_result_bytes, opts) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let .Some(d) = root.get("daemon") else { return .None }
+    if !d.is_object() { return .None }
+    let version = doc_str(d, "version") ?? ""
+    let build = doc_str(d, "build") ?? "unknown"
+    let commit = doc_str(d, "commit") ?? ""
+    let executable = doc_str(d, "executable") ?? ""
+    let pid = doc_u64(d, "pid")
+    .Some(DaemonStatus { version, build, commit, executable, pid })
+}
+
+/// Extract a `<string>` value from an XML property list by `<key>`.
+pub fn plist_string(plist: str, key: str) -> Option<str> {
+    let tag = "<key>$key</key>"
+    let split = std.text.split_once(plist, tag) ?? return .None
+    let trimmed = split.after.trim_start()
+    let after_open = std.text.strip_prefix(trimmed, "<string>") ?? return .None
+    let end = std.text.split_once(after_open, "</string>") ?? return .None
+    .Some(end.before.trim().clone())
+}
+
+pub fn older_engine(daemon: Option<DaemonStatus>, expected: str) -> Option<StaleEngine> {
+    let own = parse_u64_strict(expected) ?? return .None
+    let .Some(d) = daemon else {
+        return .Some(StaleEngine {
+            running: "an engine too old to report its version",
+            pid: .None,
+            expected: expected.clone(),
+        })
+    }
+    let older = match parse_u64_strict(d.build) {
+        .Some(b) => b < own,
+        .None => true,
+    }
+    if !older { return .None }
+    .Some(StaleEngine {
+        running: "${d.version} (build ${d.build})",
+        pid: d.pid,
+        expected: expected.clone(),
+    })
+}
+
+pub fn stale_engine_warning(stale: StaleEngine) -> str {
+    let pid = if stale.pid is .Some(p) { ", pid $p" } else { "" }
+    "warning: the running isocastd ${stale.running}$pid is older than this isocast (build ${stale.expected}); run `isocast restart` once nothing is recording or streaming to use this version's engine"
+}
+
+pub fn check_installed_identity(own_version: str, own_commit: str, probed: BuildIdentity) -> Result<(), str> {
+    if probed.version != own_version || probed.commit != own_commit {
+        return .Err("This client (${describe_build(own_version, own_commit)}) is out of date for the installed engine (${describe_build(probed.version, probed.commit)}). Reopen the updated app or CLI.")
+    }
+    .Ok(())
+}
+
+pub fn evaluate_mismatch(
+    own_version: str,
+    own_commit: str,
+    running: BuildIdentity,
+    installed_canon: Result<str, str>,
+    daemon_build: str,
+    daemon_exec_canon: Option<str>,
+    bundled_build: Option<str>,
+) -> PreCheck {
+    if same_local_build(own_version, own_commit, running) {
+        return .Keep
+    }
+    let installed_path = match installed_canon {
+        .Ok(p) => p,
+        .Err(reason) => {
+            return .KeepWarn("Keeping engine ${describe_build(running.version, running.commit)}. $reason")
+        },
+    }
+    let mac_order: Option<Order> = if bundled_build is .Some(own_b)
+        && parse_u64_strict(own_b) is .Some(own_n)
+        && parse_u64_strict(daemon_build) is .Some(run_n)
+    {
+        .Some(compare_u64(own_n, run_n))
+    } else {
+        .None
+    }
+    let automatic_in_app = mac_order == .Some(.Greater)
+    let order = compare_builds(own_version, running.version, mac_order)
+    if order == .Some(.Less) {
+        return .KeepWarn("This client is out of date. Keeping the newer engine ${describe_build(running.version, running.commit)}. Open the updated app or CLI.")
+    }
+    if order != .Some(.Greater)
+        && daemon_exec_canon is .Some(other_path)
+        && !other_path.is_empty()
+        && !installed_path.is_empty()
+        && installed_path != other_path
+    {
+        return .KeepWarn("Keeping engine ${describe_build(running.version, running.commit)} from a different installation. Open its matching app or CLI.")
+    }
+    .TryStop { automatic_in_app }
+}
+
+pub fn is_shutting_down_message(msg: str) -> bool {
+    msg == "the daemon is already shutting down"
+        || msg == "the daemon is shutting down; wait for it to finish"
+        || msg == "shutdown: engine is stopping"
+}
+
+pub fn classify_shutdown_reply(
+    own_version: str,
+    own_commit: str,
+    running: BuildIdentity,
+    outcome: RpcOutcome,
+) -> StopOutcome {
+    if same_local_build(own_version, own_commit, running) {
+        return .Keep
+    }
+    if outcome.ok {
+        return .Replace { stopped_by_us: true }
+    }
+    if outcome.code != RPC_WRONG_STATE {
+        return .Fail(outcome.message.clone())
+    }
+    if is_shutting_down_message(outcome.message) {
+        return .Replace { stopped_by_us: false }
+    }
+    let activity = if (try std.text.strip_prefix(outcome.message, "isocastd keeps running while ")) is .Ok(rest) {
+        let head = if (try std.text.split_once(rest, ";")) is .Ok(p) { p.before.clone() } else { rest }
+        if head.is_empty() { "busy" } else { head }
+    } else {
+        "busy"
+    }
+    .Busy(activity)
+}
+
+pub fn build_pending_update(
+    own_version: str,
+    own_commit: str,
+    running: BuildIdentity,
+    activity: str,
+    automatic_in_app: bool,
+) -> (PendingUpdate, str) {
+    let same_ver = running.version == own_version
+    let run_label = if same_ver { "build ${short_commit(running.commit)}" } else { running.version.clone() }
+    let tgt_label = if same_ver { "build ${short_commit(own_commit)}" } else { own_version.clone() }
+    let pending = PendingUpdate {
+        running: run_label,
+        target: tgt_label,
+        activity: activity.clone(),
+        automatic_in_app,
+    }
+    let warning = "Engine ${describe_build(running.version, running.commit)} is still $activity. Run isocast restart ${pending.when()} to use ${describe_build(own_version, own_commit)}."
+    (pending, warning)
+}
+
+pub fn check_replacement_build(own_version: str, own_commit: str, actual: BuildIdentity) -> ReplacementCheck {
+    if same_local_build(own_version, own_commit, actual) {
+        return .Match
+    }
+    if compare_builds(own_version, actual.version, .None) == .Some(.Less) {
+        return .KeepWarn("This client is out of date. Keeping the newer engine ${describe_build(actual.version, actual.commit)}. Open the updated app or CLI.")
+    }
+    .Fail("the replacement isocastd is ${describe_build(actual.version, actual.commit)}; install the engine matching this client (${describe_build(own_version, own_commit)})")
+}
+
+pub fn format_app_notice(
+    pending: Option<PendingUpdate>,
+    warning: str,
+    developer_enabled: bool,
+) -> Option<AppNotice> {
+    if pending is .Some(u) {
+        let next = if u.automatic_in_app {
+            "Isocast updates it to ${u.target} ${u.when()}."
+        } else {
+            let s = "To update it to ${u.target} ${u.when()}, quit and reopen Isocast."
+            if developer_enabled { s.push(" You can also choose Developer > Restart Engine.") }
+            s
+        }
+        return .Some(AppNotice {
+            title: "Engine update waiting",
+            message: "Isocast's engine (${u.running}) is still ${u.activity}. $next",
+        })
+    }
+    if !warning.is_empty() {
+        return .Some(AppNotice {
+            title: "Engine version differs",
+            message: warning.clone(),
+        })
+    }
+    .None
+}
+
+/// Inject `diagnostics.handoff_warning` into a full `status` JSON object,
+/// matching `isocast_client::Client::call` and MCP `status { detail: true }`.
+pub fn inject_status_warning(status_json: [u8], warning: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if warning.is_empty() {
+        out.push_bytes(status_json)
+        return out
+    }
+    let opts = std.json.ParseOptions { max_depth: 128, surrogates: .Reject }
+    let doc = std.json.Doc.parse_bytes_with(status_json, opts) catch {
+        std.json.Bad { .. } => { out.push_bytes(status_json); return out },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        out.push_bytes(status_json)
+        return out
+    }
+    if root.get("diagnostics") is .Some(dv) && !dv.is_null() && !dv.is_object() {
+        out.push_bytes(status_json)
+        return out
+    }
+    out.reserve(status_json.len() + warning.len() + 64)
+    out.push_byte('{')
+    let first = true
+    let saw_diag = false
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        if !first { out.push_byte(',') }
+        first = false
+        if f.key_eq("diagnostics") {
+            saw_diag = true
+            out.push_str("\"diagnostics\":{")
+            let df = true
+            if f.value.is_object() {
+                let dit = f.value.fields()
+                while dit.next(f.value) is .Some(dfield) {
+                    if dfield.key_eq("handoff_warning") { continue }
+                    if !df { out.push_byte(',') }
+                    df = false
+                    std.json.push_str_bytes(mut out, dfield.key())
+                    out.push_byte(':')
+                    out.push_bytes(dfield.value.raw_bytes())
+                }
+            }
+            if !df { out.push_byte(',') }
+            out.push_str("\"handoff_warning\":")
+            std.json.push_str(mut out, warning)
+            out.push_byte('}')
+        } else {
+            std.json.push_str_bytes(mut out, f.key())
+            out.push_byte(':')
+            out.push_bytes(f.value.raw_bytes())
+        }
+    }
+    if !saw_diag {
+        if !first { out.push_byte(',') }
+        out.push_str("\"diagnostics\":{\"handoff_warning\":")
+        std.json.push_str(mut out, warning)
+        out.push_byte('}')
+    }
+    out.push_byte('}')
+    out
+}
+
+/// Inject top-level `handoff_warning` into a compact MCP `status` JSON object.
+pub fn inject_compact_warning(compact_json: [u8], warning: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if warning.is_empty() {
+        out.push_bytes(compact_json)
+        return out
+    }
+    let opts = std.json.ParseOptions { max_depth: 128, surrogates: .Reject }
+    let doc = std.json.Doc.parse_bytes_with(compact_json, opts) catch {
+        std.json.Bad { .. } => { out.push_bytes(compact_json); return out },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        out.push_bytes(compact_json)
+        return out
+    }
+    out.reserve(compact_json.len() + warning.len() + 32)
+    out.push_byte('{')
+    let first = true
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        if f.key_eq("handoff_warning") { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        std.json.push_str_bytes(mut out, f.key())
+        out.push_byte(':')
+        out.push_bytes(f.value.raw_bytes())
+    }
+    if !first { out.push_byte(',') }
+    out.push_str("\"handoff_warning\":")
+    std.json.push_str(mut out, warning)
+    out.push_byte('}')
+    out
+}
+
+/// Candidate macOS bundled engine paths relative to `exe_canon` (its
+/// `Contents/MacOS/...`). Empty on non-macOS or outside an app bundle.
+pub fn bundled_helper_candidates(exe_canon: str, os: std.os.Os) -> Vec<str> {
+    let out: Vec<str> = []
+    if !(os is .MacOs) { return out }
+    let macos_dir = std.path.parent_in(.Posix, exe_canon) ?? return out
+    let contents = std.path.parent_in(.Posix, macos_dir) ?? return out
+    if (try std.path.file_name_in(.Posix, contents)) != .Ok("Contents") { return out }
+    let helpers = std.path.join_in(.Posix, contents, "Helpers/Isocast Engine.app/Contents/MacOS")
+    out.push(std.path.join_in(.Posix, helpers, "Isocast Engine"))
+    out.push(std.path.join_in(.Posix, helpers, "isocastd"))
+    out
+}
+
+/// Info.plist path for a macOS bundled helper executable.
+pub fn bundled_plist_path(helper_path: str) -> Option<str> {
+    let macos_dir = std.path.parent_in(.Posix, helper_path) ?? return .None
+    let contents = std.path.parent_in(.Posix, macos_dir) ?? return .None
+    .Some(std.path.join_in(.Posix, contents, "Info.plist"))
+}
+
+/// Sibling lock path (`isocastd.sock` -> `isocastd.lock` or `isocastd.launch.lock`).
+pub fn sibling_lock_path(endpoint: str, suffix: str) -> str {
+    std.path.with_extension_in(std.path.host_flavor(), endpoint, suffix) ?? "$endpoint.$suffix"
+}
+
+/// Sans-I/O state machine for local engine handoff reconciliation.
+/// All three clients (ctl, MCP, app) share these exact state transitions.
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    WaitHello,
+    WaitProbe,
+    WaitStatus,
+    WaitShutdown,
+    WaitHangup,
+    WaitReplacementConnect,
+    WaitReplacementHello,
+    Finished,
+}
+
+@derive(Eq, Show)
+pub enum Action {
+    Call { method: str, timeout_ms: u64 },
+    ProbeInstalled,
+    WaitHangup { timeout_ms: u64 },
+    ConnectReplacement { allow_launch: bool },
+    Done { connected: bool, warning: str, pending: Option<PendingUpdate> },
+    Failed { message: str },
+}
+
+pub struct Reconciler {
+    pub own_version: str,
+    pub own_commit: str,
+    pub allow_launch: bool,
+    pub phase: Phase,
+    pub running: Option<BuildIdentity>,
+    pub installed_canon: Result<str, str>,
+    pub bundled_build: Option<str>,
+    pub automatic_in_app: bool,
+    pub stopped_by_us: bool,
+    pub hangup_err: str,
+}
+
+pub fn Reconciler.new(own_version: str, own_commit: str, allow_launch: bool) -> Reconciler {
+    Reconciler {
+        own_version: own_version.clone(),
+        own_commit: own_commit.clone(),
+        allow_launch,
+        phase: .WaitHello,
+        running: .None,
+        installed_canon: .Err(""),
+        bundled_build: .None,
+        automatic_in_app: false,
+        stopped_by_us: false,
+        hangup_err: "",
+    }
+}
+
+pub fn Reconciler.start(r: Reconciler) -> Action {
+    .Call { method: "hello", timeout_ms: BUSY_TIMEOUT_MS }
+}
+
+pub fn Reconciler.on_hello(mut r: Reconciler, outcome: RpcOutcome, result_bytes: [u8]) -> Action {
+    if !outcome.ok {
+        if outcome.is_rpc_error && outcome.code == RPC_METHOD_NOT_FOUND {
+            r.phase = .Finished
+            return .Done { connected: true, warning: "", pending: .None }
+        }
+        if !outcome.is_rpc_error && outcome.peer_hung_up {
+            r.hangup_err = outcome.message.clone()
+            r.phase = .WaitReplacementConnect
+            return .ConnectReplacement { allow_launch: r.allow_launch }
+        }
+        r.phase = .Finished
+        return .Failed { message: outcome.message.clone() }
+    }
+    let .Some(build) = parse_hello_build(result_bytes) else {
+        r.phase = .Finished
+        return .Done { connected: true, warning: "", pending: .None }
+    }
+    if same_local_build(r.own_version, r.own_commit, build) {
+        r.phase = .Finished
+        return .Done { connected: true, warning: "", pending: .None }
+    }
+    r.running = .Some(build)
+    r.phase = .WaitProbe
+    .ProbeInstalled
+}
+
+pub fn Reconciler.on_probe(
+    mut r: Reconciler,
+    installed_canon: Result<str, str>,
+    bundled_build: Option<str>,
+) -> Action {
+    let .Some(running) = r.running else {
+        r.phase = .Finished
+        return .Done { connected: true, warning: "", pending: .None }
+    }
+    if installed_canon is .Err(reason) {
+        r.phase = .Finished
+        return .Done {
+            connected: true,
+            warning: "Keeping engine ${describe_build(running.version, running.commit)}. $reason",
+            pending: .None,
+        }
+    }
+    r.installed_canon = installed_canon.clone()
+    r.bundled_build = bundled_build.clone()
+    r.phase = .WaitStatus
+    .Call { method: "status", timeout_ms: BUSY_TIMEOUT_MS }
+}
+
+pub fn Reconciler.on_status(
+    mut r: Reconciler,
+    outcome: RpcOutcome,
+    result_bytes: [u8],
+    daemon_exec_canon: Option<str>,
+) -> Action {
+    if !outcome.ok {
+        if !outcome.is_rpc_error && outcome.peer_hung_up {
+            r.hangup_err = outcome.message.clone()
+            r.phase = .WaitReplacementConnect
+            return .ConnectReplacement { allow_launch: r.allow_launch }
+        }
+        r.phase = .Finished
+        return .Failed { message: outcome.message.clone() }
+    }
+    let .Some(running) = r.running else {
+        r.phase = .Finished
+        return .Done { connected: true, warning: "", pending: .None }
+    }
+    let daemon_build = if parse_status_daemon(result_bytes) is .Some(d) { d.build } else { "" }
+    match evaluate_mismatch(
+        r.own_version,
+        r.own_commit,
+        running,
+        r.installed_canon,
+        daemon_build,
+        daemon_exec_canon,
+        r.bundled_build,
+    ) {
+        .Keep => {
+            r.phase = .Finished
+            .Done { connected: true, warning: "", pending: .None }
+        },
+        .KeepWarn(msg) => {
+            r.phase = .Finished
+            .Done { connected: true, warning: msg, pending: .None }
+        },
+        .TryStop { automatic_in_app } => {
+            r.automatic_in_app = automatic_in_app
+            r.phase = .WaitShutdown
+            .Call { method: "shutdown_if_idle", timeout_ms: SHUTDOWN_TIMEOUT_MS }
+        },
+    }
+}
+
+pub fn Reconciler.on_shutdown(mut r: Reconciler, outcome: RpcOutcome) -> Action {
+    if !outcome.ok && !outcome.is_rpc_error {
+        if outcome.timed_out {
+            r.phase = .Finished
+            return .Failed { message: "timed out waiting for idle shutdown; no replacement was launched" }
+        }
+        if outcome.peer_hung_up {
+            r.hangup_err = outcome.message.clone()
+            r.phase = .WaitReplacementConnect
+            return .ConnectReplacement { allow_launch: r.allow_launch }
+        }
+        r.phase = .Finished
+        return .Failed { message: outcome.message.clone() }
+    }
+    let .Some(running) = r.running else {
+        r.phase = .Finished
+        return .Done { connected: true, warning: "", pending: .None }
+    }
+    match classify_shutdown_reply(r.own_version, r.own_commit, running, outcome) {
+        .Keep => {
+            r.phase = .Finished
+            .Done { connected: true, warning: "", pending: .None }
+        },
+        .Busy(activity) => {
+            let (pending, warning) = build_pending_update(
+                r.own_version,
+                r.own_commit,
+                running,
+                activity,
+                r.automatic_in_app,
+            )
+            r.phase = .Finished
+            .Done { connected: true, warning, pending: .Some(pending) }
+        },
+        .Replace { stopped_by_us } => {
+            r.stopped_by_us = stopped_by_us
+            r.phase = .WaitHangup
+            .WaitHangup { timeout_ms: SHUTDOWN_TIMEOUT_MS }
+        },
+        .Fail(msg) => {
+            r.phase = .Finished
+            .Failed { message: msg }
+        },
+    }
+}
+
+pub fn Reconciler.on_hangup(mut r: Reconciler, hung_up: bool) -> Action {
+    if !hung_up {
+        r.phase = .Finished
+        return .Failed { message: "isocastd did not exit after accepting idle shutdown; no replacement was launched" }
+    }
+    r.hangup_err = "isocastd closed the connection while shutting down"
+    r.phase = .WaitReplacementConnect
+    .ConnectReplacement { allow_launch: r.allow_launch || r.stopped_by_us }
+}
+
+pub fn Reconciler.on_replacement_connected(mut r: Reconciler, connected: bool, err_msg: str) -> Action {
+    if !err_msg.is_empty() {
+        r.phase = .Finished
+        return .Failed { message: err_msg.clone() }
+    }
+    if !connected {
+        r.phase = .Finished
+        let msg = if r.hangup_err.is_empty() { "isocastd closed the connection while shutting down" } else { r.hangup_err.clone() }
+        return .Failed { message: msg }
+    }
+    r.phase = .WaitReplacementHello
+    .Call { method: "hello", timeout_ms: BUSY_TIMEOUT_MS }
+}
+
+pub fn Reconciler.on_replacement_hello(mut r: Reconciler, outcome: RpcOutcome, result_bytes: [u8]) -> Action {
+    r.phase = .Finished
+    if !outcome.ok {
+        return .Failed { message: outcome.message.clone() }
+    }
+    let .Some(actual) = parse_hello_build(result_bytes) else {
+        return .Failed { message: "replacement isocastd returned an invalid hello response" }
+    }
+    match check_replacement_build(r.own_version, r.own_commit, actual) {
+        .Match => .Done { connected: true, warning: "", pending: .None },
+        .KeepWarn(msg) => .Done { connected: true, warning: msg, pending: .None },
+        .Fail(msg) => .Failed { message: msg },
+    }
+}
+
+test "semver precedes macOS CFBundleVersion and short_commit abbreviates 40-char hex" {
+    assert compare_builds("0.0.17", "0.0.16", .Some(.Less)) == .Some(.Greater)
+    assert compare_builds("0.0.16", "0.0.17", .Some(.Greater)) == .Some(.Less)
+    assert compare_builds("0.0.16", "0.0.16", .Some(.Less)) == .Some(.Less)
+    assert compare_builds("0.0.16", "0.0.16", .Some(.Greater)) == .Some(.Greater)
+    assert compare_builds("0.0.16", "0.0.16", .None) == .Some(.Equal)
+    assert compare_builds("dev", "0.0.16", .Some(.Greater)) == .Some(.Greater)
+    assert compare_builds("dev", "0.0.16", .None) == .None
+    assert short_commit("01451959faf7f3efed304799853f0a6f35bbb7f2") == "01451959faf7"
+    assert short_commit("01451959faf7f3efed304799853f0a6f35bbb7f2-dirty") == "01451959faf7f3efed304799853f0a6f35bbb7f2-dirty"
+    assert short_commit("unknown (source archive)") == "unknown (source archive)"
+}
+
+test "plist_string and older_engine detect stale Mac bundle engines" {
+    let plist = "<?xml version=\"1.0\"?><plist><dict><key>CFBundleVersion</key>\n  <string>1760500000</string></dict></plist>"
+    assert plist_string(plist, "CFBundleVersion") == .Some("1760500000")
+    assert plist_string(plist, "Missing") == .None
+    let old = DaemonStatus { version: "0.0.19", build: "1760400000", commit: "abc", executable: "", pid: .Some(42) }
+    let stale = older_engine(.Some(old), "1760500000")
+    assert stale is .Some(s) && s.pid == .Some(42) && stale_engine_warning(s).contains("pid 42") && stale_engine_warning(s).contains("isocast restart")
+    let newer = DaemonStatus { version: "0.0.19", build: "1760600000", commit: "def", executable: "", pid: .Some(43) }
+    assert older_engine(.Some(newer), "1760500000") == .None
+    assert older_engine(.None, "1760500000") is .Some(s2) && s2.running.contains("too old")
+}
+
+test "classify_shutdown_reply handles busy activities and concurrent shutdown responses" {
+    let old = BuildIdentity { version: "0.0.19", commit: "1111111111111111111111111111111111111111", provenance: "dev" }
+    let same = BuildIdentity { version: "0.0.19", commit: "2222222222222222222222222222222222222222", provenance: "dev" }
+    assert classify_shutdown_reply("0.0.19", same.commit, same, RpcOutcome { ok: false, is_rpc_error: true, code: -32000, message: "err" }) == .Keep
+    assert classify_shutdown_reply("0.0.19", same.commit, old, RpcOutcome { ok: true }) == .Replace { stopped_by_us: true }
+    for msg in [
+        "the daemon is already shutting down",
+        "the daemon is shutting down; wait for it to finish",
+        "shutdown: engine is stopping",
+    ] {
+        let out = RpcOutcome { ok: false, is_rpc_error: true, code: RPC_WRONG_STATE, message: msg.clone() }
+        assert classify_shutdown_reply("0.0.19", same.commit, old, out) == .Replace { stopped_by_us: false }
+    }
+    for act in [
+        "recording",
+        "streaming",
+        "streaming the vertical canvas",
+        "keeping a replay buffer",
+        "feeding the virtual camera (a call may be using it)",
+        "benchmarking the encoders (`tune`)",
+        "testing upload speed (`speed_test`)",
+        "1 cue is waiting to fire",
+    ] {
+        let out = RpcOutcome { ok: false, is_rpc_error: true, code: RPC_WRONG_STATE, message: "isocastd keeps running while $act; stop it first" }
+        assert classify_shutdown_reply("0.0.19", same.commit, old, out) == .Busy(act.clone())
+    }
+    let lost = RpcOutcome { ok: false, is_rpc_error: true, code: -32000, message: "lost connection" }
+    assert classify_shutdown_reply("0.0.19", same.commit, old, lost) == .Fail("lost connection")
+}
+
+test "inject_status_warning and inject_compact_warning preserve fields and set diagnostics.handoff_warning" {
+    let w = "Engine 0.0.19 (old) is still recording."
+    let s1 = inject_status_warning("{\"state\":\"recording\",\"diagnostics\":null}", w).to_str()?
+    assert s1 == "{\"state\":\"recording\",\"diagnostics\":{\"handoff_warning\":\"Engine 0.0.19 (old) is still recording.\"}}"
+    let s2 = inject_status_warning("{\"state\":\"recording\",\"diagnostics\":{\"previous_abnormal\":[]}}", w).to_str()?
+    assert s2 == "{\"state\":\"recording\",\"diagnostics\":{\"previous_abnormal\":[],\"handoff_warning\":\"Engine 0.0.19 (old) is still recording.\"}}"
+    let s3 = inject_status_warning("{\"state\":\"recording\"}", w).to_str()?
+    assert s3 == "{\"state\":\"recording\",\"diagnostics\":{\"handoff_warning\":\"Engine 0.0.19 (old) is still recording.\"}}"
+    let s4 = inject_status_warning("{\"state\":\"recording\",\"diagnostics\":123}", w).to_str()?
+    assert s4 == "{\"state\":\"recording\",\"diagnostics\":123}"
+    let c1 = inject_compact_warning("{\"state\":\"recording\"}", w).to_str()?
+    assert c1 == "{\"state\":\"recording\",\"handoff_warning\":\"Engine 0.0.19 (old) is still recording.\"}"
+}
+
+test "Reconciler drives idle replacement, busy warning, reverse handoff, missing helper, and concurrent race" {
+    let old_c = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let new_c = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let old_hello = "{\"build\":{\"version\":\"0.0.19\",\"commit\":\"$old_c\",\"provenance\":\"dev\"}}"
+    let new_hello = "{\"build\":{\"version\":\"0.0.19\",\"commit\":\"$new_c\",\"provenance\":\"dev\"}}"
+    let idle_st = "{\"state\":\"idle\",\"daemon\":{\"version\":\"0.0.19\",\"build\":\"unknown\",\"commit\":\"$old_c\",\"executable\":\"/bin/isocastd\",\"pid\":10}}"
+    let busy_st = "{\"state\":\"recording\",\"session\":\"s1\",\"daemon\":{\"version\":\"0.0.19\",\"build\":\"unknown\",\"commit\":\"$old_c\",\"executable\":\"/bin/isocastd\",\"pid\":10}}"
+    let ok_rpc = RpcOutcome { ok: true }
+
+    // 1. Matching build stops after hello.
+    let r0 = Reconciler.new("0.0.19", new_c, true)
+    assert r0.start() == .Call { method: "hello", timeout_ms: BUSY_TIMEOUT_MS }
+    assert r0.on_hello(ok_rpc, new_hello) == .Done { connected: true, warning: "", pending: .None }
+
+    // 2. Idle outdated engine shuts down, waits hangup, reconnects and verifies replacement.
+    let r1 = Reconciler.new("0.0.19", new_c, false)
+    assert r1.on_hello(ok_rpc, old_hello) == .ProbeInstalled
+    assert r1.on_probe(.Ok("/bin/isocastd"), .None) == .Call { method: "status", timeout_ms: BUSY_TIMEOUT_MS }
+    assert r1.on_status(ok_rpc, idle_st, .Some("/bin/isocastd")) == .Call { method: "shutdown_if_idle", timeout_ms: SHUTDOWN_TIMEOUT_MS }
+    assert r1.on_shutdown(ok_rpc) == .WaitHangup { timeout_ms: SHUTDOWN_TIMEOUT_MS }
+    assert r1.on_hangup(true) == .ConnectReplacement { allow_launch: true }
+    assert r1.on_replacement_connected(true, "") == .Call { method: "hello", timeout_ms: BUSY_TIMEOUT_MS }
+    assert r1.on_replacement_hello(ok_rpc, new_hello) == .Done { connected: true, warning: "", pending: .None }
+
+    // 3. Busy outdated engine stays running with warning and PendingUpdate.
+    let r2 = Reconciler.new("0.0.19", new_c, false)
+    assert r2.on_hello(ok_rpc, old_hello) == .ProbeInstalled
+    assert r2.on_probe(.Ok("/bin/isocastd"), .None) == .Call { method: "status", timeout_ms: BUSY_TIMEOUT_MS }
+    assert r2.on_status(ok_rpc, busy_st, .Some("/bin/isocastd")) == .Call { method: "shutdown_if_idle", timeout_ms: SHUTDOWN_TIMEOUT_MS }
+    let busy_rpc = RpcOutcome { ok: false, is_rpc_error: true, code: RPC_WRONG_STATE, message: "isocastd keeps running while recording; stop it first" }
+    let busy_act = r2.on_shutdown(busy_rpc)
+    assert busy_act is .Done { connected: true, warning, pending: .Some(p) }
+        && warning.contains("still recording") && warning.contains("isocast restart")
+        && warning.contains("aaaaaaaaaaaa") && warning.contains("bbbbbbbbbbbb")
+        && p.when() == "after this take"
+    if busy_act is .Done { warning, pending, .. } {
+        let notice = format_app_notice(pending, warning, true)
+        assert notice is .Some(n) && n.title == "Engine update waiting" && n.message.contains("after this take") && n.message.contains("Developer > Restart Engine")
+    }
+
+    // 4. Missing helper keeps running engine with warning.
+    let r3 = Reconciler.new("0.0.19", old_c, false)
+    assert r3.on_hello(ok_rpc, new_hello) == .ProbeInstalled
+    let miss = r3.on_probe(.Err(MISSING_BINARY_REASON), .None)
+    assert miss is .Done { connected: true, warning, pending: .None } && warning.contains("missing")
+
+    // 5. Reverse handoff (installed binary is newer than client).
+    let r4 = Reconciler.new("0.0.19", old_c, false)
+    assert r4.on_hello(ok_rpc, new_hello) == .ProbeInstalled
+    let probe_err = check_installed_identity("0.0.19", old_c, BuildIdentity { version: "0.0.19", commit: new_c.clone() })
+    assert probe_err.is_err()
+    if probe_err is .Err(reason) {
+        let rev = r4.on_probe(.Err(reason), .None)
+        assert rev is .Done { connected: true, warning, pending: .None } && warning.contains("client") && warning.contains("out of date")
+    }
+
+    // 6. Different installation at same version keeps running engine.
+    let r5 = Reconciler.new("0.0.19", new_c, false)
+    assert r5.on_hello(ok_rpc, old_hello) == .ProbeInstalled
+    assert r5.on_probe(.Ok("/opt/new/isocastd"), .None) == .Call { method: "status", timeout_ms: BUSY_TIMEOUT_MS }
+    let diff = r5.on_status(ok_rpc, idle_st, .Some("/opt/other/isocastd"))
+    assert diff is .Done { connected: true, warning, pending: .None } && warning.contains("different installation")
+
+    // 7. Peer hangup during hello joins replacement.
+    let r6 = Reconciler.new("0.0.19", new_c, true)
+    assert r6.on_hello(RpcOutcome { ok: false, peer_hung_up: true, code: -32000, message: "closed" }, []) == .ConnectReplacement { allow_launch: true }
+
+    // 8. Timeout on shutdown_if_idle fails without launching replacement.
+    let r7 = Reconciler.new("0.0.19", new_c, true)
+    assert r7.on_hello(RpcOutcome { ok: true }, old_hello) == .ProbeInstalled
+    assert r7.on_probe(.Ok("/bin/isocastd"), .None) == .Call { method: "status", timeout_ms: BUSY_TIMEOUT_MS }
+    assert r7.on_status(RpcOutcome { ok: true }, idle_st, .Some("/bin/isocastd")) == .Call { method: "shutdown_if_idle", timeout_ms: SHUTDOWN_TIMEOUT_MS }
+    let to = r7.on_shutdown(RpcOutcome { ok: false, timed_out: true, code: -32000, message: "timed out" })
+    assert to is .Failed { message } && message.contains("no replacement was launched")
+
+    // 9. Explicit sockets, explicit daemons, explicit engine and remote engines skip reconcile.
+    assert should_reconcile(Scope {})
+    assert !should_reconcile(Scope { is_remote: true })
+    assert !should_reconcile(Scope { explicit_socket: true })
+    assert !should_reconcile(Scope { explicit_daemon: true })
+    assert !should_reconcile(Scope { explicit_engine: true })
+    assert !should_reconcile(Scope { no_start: true })
+}
