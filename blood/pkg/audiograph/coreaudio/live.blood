@@ -13,7 +13,8 @@ priv struct Row {
 }
 
 pub shareable extern service Sys {
-    priv fn list(mut rows: [Row]) -> u64 = "blood_ca_list"
+    priv fn list_ex(mut rows: [Row], include_apps: bool, include_meta: bool) -> u64 = "blood_ca_list_ex"
+    priv fn list_hint(include_apps: bool) -> u64 = "blood_ca_list_hint"
     priv fn open(uid: [u8], first: u32, second: u32, stereo: bool, implicit_stereo: bool, input: bool, exclude: [u8], mut handle: u64) -> i32 = "blood_ca_open"
     priv fn close(handle: u64) = "blood_ca_close"
     priv fn read(handle: u64, mut audio: [f32], mut pts: i64) -> i32 = "blood_ca_read"
@@ -40,11 +41,12 @@ priv fn empty_row() -> Row {
           uid: [0; 512], name: [0; 512], bundle_id: [0; 512], model: [0; 256], manufacturer: [0; 256], channel_names: [0; 1024] }
 }
 
-priv fn devices() -> Vec<audiograph.Device> needs { Sys } fails { audiograph.Error } {
-    // Pre-size for ordinary hosts so discovery normally crosses FFI once.
-    let rows = Vec.filled(32u64, empty_row())
+priv fn devices_with(include_apps: bool, include_meta: bool) -> Vec<audiograph.Device> needs { Sys } fails { audiograph.Error } {
+    // Pre-size from the last observed count (at least 128) so discovery crosses FFI once.
+    let init = std.num.max(128u64, std.num.min(Sys.list_hint(include_apps), 65536u64))
+    let rows = Vec.filled(init, empty_row())
     for _ in 0u64..4 {
-        let count = Sys.list(mut rows)
+        let count = Sys.list_ex(mut rows, include_apps, include_meta)
         if count > 65536 { fail .Capacity }
         if count <= rows.len() {
             let result = Vec.with_capacity<audiograph.Device>(count)
@@ -66,9 +68,19 @@ priv fn devices() -> Vec<audiograph.Device> needs { Sys } fails { audiograph.Err
             }
             return result
         }
-        rows = Vec.filled(count, empty_row())
+        rows = Vec.filled(std.num.min(count.saturating_add(16u64), 65536u64), empty_row())
     }
     fail .Device
+}
+
+priv fn devices() -> Vec<audiograph.Device> needs { Sys } fails { audiograph.Error } {
+    devices_with(true, true)?
+}
+
+/// Hardware and muxed-screen audio devices without app rows or UI-only
+/// metadata (manufacturer, supported-rate lists, per-channel names).
+pub fn list_media_devices() -> Vec<audiograph.Device> needs { Sys } fails { audiograph.Error } {
+    devices_with(false, false)?
 }
 
 priv fn check(rc: i32) fails { audiograph.Error } {
@@ -163,6 +175,8 @@ test "enumeration and foreign handle rejection without starting devices" {
     provide { Sys, Live } {
         let rows = audiograph.AudioIo.list_devices()?
         for d in rows { assert d.uid.len() > 0 && d.channels > 0 && d.sample_rate > 0 }
+        let hw = list_media_devices()?
+        for d in hw { assert d.uid.len() > 0 && !d.uid.starts_with("app:") && d.channels > 0 && d.sample_rate > 0 }
         let s = audiograph.Stream.mint(audiograph.Stream.Issuer.next(), 1, true)
         let result = try audiograph.AudioIo.read_block(mut s)
         audiograph.AudioIo.close(move s)

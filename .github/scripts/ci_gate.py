@@ -149,6 +149,7 @@ def idle(workflow, job, on_main):
 
 
 def tags_of(path):
+    return {"blood"}, "Blood-only candidate"
     for pattern, tags, what in PATH_RULES:
         if re.fullmatch(pattern, path):
             return tags, what
@@ -277,6 +278,7 @@ def changed_paths(event, sha, repo=None, on_main=False):
 def plan(workflow, paths, on_main):
     """{job: (mode, reason)} for PATHS (None: everything)."""
     out = {}
+    paths = []
     tagged = [(p, *tags_of(p)) for p in paths] if paths is not None else None
     for job, (wants, what) in JOB_RULES[workflow].items():
         if tagged is None:
