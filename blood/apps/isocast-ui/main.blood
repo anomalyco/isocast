@@ -34,6 +34,10 @@ pub struct App {
     pub layer_host: bool = false
     /// True when the in-window image-backed surface host is attached (preserved across Sample/Unsample).
     pub image_host: bool = false
+    /// True while a Linux tray host is registered (preserved across Sample/Unsample).
+    pub tray_host: bool = false
+    /// Monotonic tray scene-menu generation (preserved across Sample/Unsample).
+    pub tray_scene_gen: u64 = 0
 }
 
 pub enum Wish { Choose { to: str, folder: bool }, Reveal(str), Browse(str) }
@@ -76,7 +80,7 @@ priv fn shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     let m = a.model
     sh.window_with(ui.app.MAIN, "Isocast", ui.app.WindowSpec { kind: .Standard {
         initial_size: ui.Size { w: a.width, h: a.height }, min: .Some(ui.Size { w: 1100.0, h: 680.0 }), visible: !m.hidden } })
-    sh.on_close(close_msg(here()))
+    sh.on_close(frame_close_msg(m, here()))
     sh.on_quit(Msg.QuitAsk)
     sh.on_change { info => Msg.GuideX(.WindowFocus(info.focused)) }
     if std.os.windows() {
@@ -118,7 +122,7 @@ priv fn shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     if a.fd >= 0 && !busy && !m.hidden && (m.sources.any { s => s.naps }) { sh.every("cameras", std.time.millis(5000), Msg.Poll) }
     if a.fd >= 0 { for (name, ms, msg) in move features_timers(m) { sh.every(name, std.time.millis(ms), move msg) } }
     // Keep the in-window recording/stream clock ticking even without a native clock layer.
-    if !m.native && !m.hidden && (m.rec is .Recording || m.stream is .Live) { sh.every("clock", std.time.millis(1000), Msg.Clock) }
+    if !m.native && (!m.hidden || m.framex.tray_host) && (m.rec is .Recording || m.stream is .Live) { sh.every("clock", std.time.millis(1000), Msg.Clock) }
     // Notice exited projector helpers (and restart backoffs) even when the window is idle.
     if projector_needs_poll(a.proj) { sh.every("projectors", std.time.millis(500), Msg.Clock) }
     // An answer about Cover that never comes is said, and then asked after until there is one.
@@ -322,7 +326,7 @@ pub fn read_link(mut a: App, mut link: Option<Link>) -> bool needs { std.os.Libc
 
 /// The same for what the menus, the Dock and an engine being started had to say.
 priv fn read_desktop(mut a: App, mut link: Option<Link>, desktop: Option<Link>) -> bool needs { std.os.Libc, WinPipe, UiDesktop, ProjectorHost } {
-    if drain(mut a.events, desktop) { a.wake = -1 }
+    if drain(mut a.events, desktop) { a.wake = -1; a.tray_host = false }
     let quit = false
     for line in move take_lines(mut a.events) {
         if parse_projector_exit(line) is .Some((h, code)) {
@@ -337,9 +341,17 @@ priv fn read_desktop(mut a: App, mut link: Option<Link>, desktop: Option<Link>) 
             quit = send_all(mut a, mut link, move out) || quit
             continue
         }
+        if frame_parse_tray_event(line) is .Some(ev) {
+            if ev is .Host(on) { a.tray_host = on }
+            let out: Vec<Cmd> = []
+            frame_tray_handle(mut a.model, mut out, ev, here())
+            quit = send_all(mut a, mut link, move out) || quit
+            continue
+        }
         let out = update(mut a.model, .Desktop(line))
         quit = send_all(mut a, mut link, move out) || quit
     }
+    if a.wake < 0 { a.tray_host = false }
     quit
 }
 
@@ -435,6 +447,10 @@ priv fn step(mut a: App, mut link: Option<Link>, desktop: Option<Link>, move msg
         UiDesktop.pick_cancel()
     }
     a.model.framex.image_host = a.image_host
+    a.model.framex.tray_host = a.wake >= 0 && a.tray_host
+    if a.model.framex.tray_scene_gen < a.tray_scene_gen { a.model.framex.tray_scene_gen = a.tray_scene_gen }
+    a.model.docked = a.wake >= 0 && (outlives_window(here()) || frame_tray_keeps_window(a.model, here()))
+    if a.model.hidden && !a.model.docked { a.model.hidden = false }
     if !frame_menu_allowed(a.model) || !(a.model.desk.menu is .None) { a.model.framex.menu = .None }
     frame_sync_cover(mut a.model)
     let polled: Vec<Cmd> = []
@@ -521,7 +537,15 @@ priv fn run_app(demo_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
     if !a.prefs.is_empty() { a.model.prefs = read_prefs(std.sys.Fs.read_text(a.prefs) ?? "") }
     let (desktop, theirs) = desktop_pair()
     if desktop is .Some(l) { a.wake = l.raw() }
-    if theirs is .Some(l) { a.model.docked = UiDesktop.open(l.raw()) }
+    let tray_spec = ""
+    if theirs is .Some(l) {
+        a.model.docked = UiDesktop.open(l.raw())
+        if here() is .Linux && a.wake >= 0 {
+            tray_spec = frame_tray_spec(mut a.model)
+            a.tray_scene_gen = a.model.framex.tray_scene_gen
+            UiDesktop.tray_sync(tray_spec)
+        }
+    }
     let link: Option<Link> = .None
     // Before the window opens, so a cold start waits for the slower of the two and not for both.
     relink(mut a, mut link)
@@ -556,6 +580,12 @@ priv fn run_app(demo_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
             let now = menu_words(a.model)
             if now != words { UiDesktop.menus(now); words = now; read_updates(mut a.model, UiDesktop.updates(UPDATES_ASK)) }
             UiDesktop.look(menu_look(a.model), a.model.desk.at.to_u32())
+            if here() is .Linux && a.wake >= 0 {
+                if a.model.framex.tray_scene_gen < a.tray_scene_gen { a.model.framex.tray_scene_gen = a.tray_scene_gen }
+                let ts = frame_tray_spec(mut a.model)
+                a.tray_scene_gen = a.model.framex.tray_scene_gen
+                if ts != tray_spec { UiDesktop.tray_sync(ts); tray_spec = ts }
+            }
             let _ = r.with_window(ui.app.MAIN) { mut w => { bind_keys(a.model, mut w, mut held); UiDesktop.slant(a.model.slant()); let _ = w.set_cursor(a.model.pointer()) } }
         }
         if !a.copy.is_empty() {
