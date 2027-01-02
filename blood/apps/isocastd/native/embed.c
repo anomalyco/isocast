@@ -10,6 +10,7 @@
 #include "../../../pkg/reactor/posix/recv_bytes.h"
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <time.h>
 #include <sys/un.h>
 #include <unistd.h>
 #include <sys/file.h>
@@ -119,6 +120,12 @@ uint64_t iso_wall(void) {
     struct timeval tv;
     gettimeofday(&tv, NULL);
     return (uint64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+}
+int32_t iso_tz_offset(int64_t unix_sec) {
+    time_t t = (time_t)unix_sec;
+    struct tm lt;
+    if (!localtime_r(&t, &lt)) return 0;
+    return (int32_t)lt.tm_gmtoff;
 }
 uint64_t iso_pid(void) { return getpid(); }
 void iso_random(void *dst, size_t len) { arc4random_buf(dst, len); }

@@ -62,7 +62,8 @@ static const GUID iid_device = {0xc37ea93a,0xe7aa,0x450d,{0xb1,0x6f,0x97,0x46,0x
 enum { ROWS=192, METERS=20, CLOCK_SLOT=10, LIMIT=METERS+ROWS, MAX_SLOTS=8 };
 typedef struct {
     float x,y,w,h;
-    bool visible;
+    float cx,cy,cw,ch;
+    bool visible, clipped;
     UINT row, look;
 } Place;
 typedef struct {
@@ -92,6 +93,7 @@ typedef struct {
     ID3D11VertexShader *vs;
     ID3D11PixelShader *ps;
     ID3D11SamplerState *linear;
+    ID3D11RasterizerState *scissor;
     UINT width, height;
     uint64_t luid;
 } Graphics;
@@ -156,6 +158,11 @@ static bool graphics(HWND window) {
     sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
     sampler.MaxLOD = D3D11_FLOAT32_MAX;
     sampler.ComparisonFunc = D3D11_COMPARISON_NEVER;
+    D3D11_RASTERIZER_DESC rast = {0};
+    rast.FillMode = D3D11_FILL_SOLID;
+    rast.CullMode = D3D11_CULL_NONE;
+    rast.DepthClipEnable = TRUE;
+    rast.ScissorEnable = TRUE;
     static const char shader[] =
         "struct Out { float4 pos:SV_Position; float2 uv:TEXCOORD; };"
         "Out vertex(uint i:SV_VertexID){Out o; o.uv=float2((i<<1)&2,i&2);"
@@ -178,6 +185,7 @@ static bool graphics(HWND window) {
         SUCCEEDED(ID3D11Device_CreateVertexShader(g.dev,ID3D10Blob_GetBufferPointer(vs),ID3D10Blob_GetBufferSize(vs),NULL,&g.vs)) &&
         SUCCEEDED(ID3D11Device_CreatePixelShader(g.dev,ID3D10Blob_GetBufferPointer(ps),ID3D10Blob_GetBufferSize(ps),NULL,&g.ps)) &&
         SUCCEEDED(ID3D11Device_CreateSamplerState(g.dev,&sampler,&g.linear)) &&
+        SUCCEEDED(ID3D11Device_CreateRasterizerState(g.dev,&rast,&g.scissor)) &&
         resize(max(1,area.right),max(1,area.bottom));
     if (ok) memcpy(&g.luid,&desc.AdapterLuid,8);
     DROP(vs); DROP(ps); DROP(adapter); DROP(dx);
@@ -189,7 +197,7 @@ static void destroy_graphics(void) {
     if (g.target) g.target->v->SetRoot(g.target,NULL);
     if (g.composition) g.composition->v->Commit(g.composition);
     DROP(g.back); DROP(g.chain); DROP(g.visual); DROP(g.target); DROP(g.composition);
-    DROP(g.linear); DROP(g.ps); DROP(g.vs); DROP(g.factory);
+    DROP(g.scissor); DROP(g.linear); DROP(g.ps); DROP(g.vs); DROP(g.factory);
     DROP(g.ctx1); DROP(g.ctx); DROP(g.dev1); DROP(g.dev);
     g=(Graphics){0};
 }
@@ -218,11 +226,21 @@ static bool image(Picture *p,UINT w,UINT h) {
     return true;
 }
 
-static void draw(Picture *p,RECT r) {
+static RECT intersect_rect(RECT a,RECT b) {
+    RECT o={a.left>b.left?a.left:b.left, a.top>b.top?a.top:b.top,
+            a.right<b.right?a.right:b.right, a.bottom<b.bottom?a.bottom:b.bottom};
+    return o;
+}
+
+static void draw(Picture *p,RECT r,RECT clip) {
     if (!p->view) return;
+    RECT bounds={0,0,(LONG)g.width,(LONG)g.height};
+    D3D11_RECT sc=intersect_rect(clip,bounds);
+    if (sc.left>=sc.right || sc.top>=sc.bottom) return;
     float w=(float)(r.right-r.left),h=(float)(r.bottom-r.top);
     float fit=fminf(w/p->w,h/p->h);
     D3D11_VIEWPORT vp={r.left+(w-fit*p->w)*.5f,r.top+(h-fit*p->h)*.5f,fit*p->w,fit*p->h,0,1};
+    ID3D11DeviceContext_RSSetScissorRects(g.ctx,1,&sc);
     ID3D11DeviceContext_RSSetViewports(g.ctx,1,&vp);
     ID3D11DeviceContext_PSSetShaderResources(g.ctx,0,1,&p->view);
     ID3D11DeviceContext_Draw(g.ctx,3,0);
@@ -363,7 +381,7 @@ static int digit(char c) {
     if (c>='A' && c<='F') return c-'A'+10;
     return -1;
 }
-static bool message(Feed *f,const char *line,bool covered) {
+static bool message(Feed *f,const char *line,bool covered,bool hide_covered) {
     if (!f->offered) {
         char check[80];
         snprintf(check,sizeof check,"\"service\":\"isocast-ring-%lu\"",f->pid);
@@ -374,7 +392,9 @@ static bool message(Feed *f,const char *line,bool covered) {
     if (!number(line,"\"generation\":",&gen) || !gen) return false;
     if (!strncmp(line,"{\"frame\":",9)) {
         if (gen!=f->generation || !number(line,"\"slot\":",&i) || i>=f->count || !f->ready) return false;
-        return show(f,(UINT)i,covered);
+        bool frame_cov=hide_covered && strstr(line,"\"covered\":true")!=NULL;
+        if (frame_cov) f->showing=false;
+        return show(f,(UINT)i,covered || frame_cov);
     }
     if (strncmp(line,"{\"ring\":",8) || !number(line,"\"width\":",&w) || !number(line,"\"height\":",&h) ||
         !number(line,"\"slots\":",&i) || i<2 || i>MAX_SLOTS || !w || !h || w>8192 || h>8192 || w*h*i>67108864)
@@ -392,7 +412,7 @@ static bool message(Feed *f,const char *line,bool covered) {
     f->deadline=GetTickCount64()+1500;
     return true;
 }
-static bool pump(Feed *f,const Request *r) {
+static bool pump(Feed *f,const Request *r,bool hide_covered) {
     if (!f->pipe) {
         f->pipe=ish_channel(r->socket,strlen(r->socket),0,&f->pid);
         if (!f->pipe) return false;
@@ -418,14 +438,14 @@ static bool pump(Feed *f,const Request *r) {
             continue;
         }
         *nl=0;
-        if (!message(f,f->buf,r->covered)) return false;
+        if (!message(f,f->buf,r->covered,hide_covered)) return false;
         size_t len=(size_t)(nl+1-f->buf);
         f->used-=len;
         memmove(f->buf,nl+1,f->used);
     }
     return true;
 }
-static void update_feed(Feed *f,const Request *r) {
+static void update_feed(Feed *f,const Request *r,bool hide_covered) {
     if (f->revision!=r->revision) {
         disconnect(f);
         f->revision=r->revision;
@@ -436,7 +456,7 @@ static void update_feed(Feed *f,const Request *r) {
         f->blackout=r->blackout;
     }
     if (!r->socket[0] || GetTickCount64()<f->retry) return;
-    if (!pump(f,r)) {
+    if (!pump(f,r,hide_covered)) {
         disconnect(f);
         f->backoff=f->backoff?min(3000,2*f->backoff):100;
         f->retry=GetTickCount64()+f->backoff;
@@ -583,10 +603,10 @@ static void clock_face(Clock *c,const Scene *s,RECT r,Place p) {
         if (bm) DeleteObject(bm);
         if (dc) DeleteDC(dc);
     }
-    draw(&c->face,r);
+    draw(&c->face,r,r);
 }
 
-static void sample_picture(RECT r,UINT picture) {
+static void sample_picture(RECT r,RECT clip,UINT picture) {
     static const UINT bars[]={0xbfbfbf,0xbfbf00,0x00bfbf,0x00bf00,0xbf00bf,0xbf0000,0x0000bf};
     if (picture!=1 && picture!=2) return;
     int n=picture==1?7:128;
@@ -594,7 +614,7 @@ static void sample_picture(RECT r,UINT picture) {
         RECT b=r;
         b.left+=j*(r.right-r.left)/n;
         b.right=r.left+(j+1)*(r.right-r.left)/n;
-        rect(b,picture==1?bars[j]:j*0x020202u);
+        rect(intersect_rect(b,clip),picture==1?bars[j]:j*0x020202u);
     }
 }
 static DWORD WINAPI paint(void *unused) {
@@ -607,11 +627,12 @@ static DWORD WINAPI paint(void *unused) {
     ID3D11DeviceContext_VSSetShader(g.ctx,g.vs,NULL,0);
     ID3D11DeviceContext_PSSetShader(g.ctx,g.ps,NULL,0);
     ID3D11DeviceContext_PSSetSamplers(g.ctx,0,1,&g.linear);
+    ID3D11DeviceContext_RSSetState(g.ctx,g.scissor);
     do {
         AcquireSRWLockShared(&guard);
         Scene s=pending;
         ReleaseSRWLockShared(&guard);
-        for (unsigned i=0;i<3;i++) update_feed(&feeds[i],&s.request[i]);
+        for (unsigned i=0;i<3;i++) update_feed(&feeds[i],&s.request[i],i!=1);
         RECT win;
         if (!GetClientRect(g.window,&win)) break;
         if (IsIconic(g.window) || win.right<=0 || win.bottom<=0 || !resize(win.right,win.bottom)) continue;
@@ -628,9 +649,19 @@ static DWORD WINAPI paint(void *unused) {
             if (r.left>=r.right || r.top>=r.bottom) continue;
             if (i>=METERS) meter(&meters,r,p,s.demo,now);
             else if (i==CLOCK_SLOT) clock_face(&clock,&s,r,p);
-            else if (i<=3 && !s.request[i-1].covered) {
-                if (feeds[i-1].showing) draw(&feeds[i-1].front,r);
-                else if (!s.request[i-1].socket[0]) sample_picture(r,p.row);
+            else if (i<=3) {
+                RECT bounds={0,0,(LONG)g.width,(LONG)g.height};
+                RECT clip=intersect_rect(r,bounds);
+                if (p.clipped) {
+                    RECT c={lroundf(scale*p.cx),lroundf(scale*p.cy),lroundf(scale*(p.cx+p.cw)),lroundf(scale*(p.cy+p.ch))};
+                    clip=intersect_rect(clip,c);
+                }
+                if (clip.left>=clip.right || clip.top>=clip.bottom) continue;
+                rect(clip,0x000000u);
+                if (!s.request[i-1].covered) {
+                    if (feeds[i-1].showing) draw(&feeds[i-1].front,r,clip);
+                    else if (!s.request[i-1].socket[0]) sample_picture(r,clip,p.row);
+                }
             }
         }
         // An in-flight render must not restore pixels cleared by a Cover cut.
@@ -717,13 +748,20 @@ void ish_timer(UINT i,UINT look,uint64_t base,uint64_t since) {
 }
 void ish_sync_begin(void) {
     AcquireSRWLockExclusive(&guard);
-    for (unsigned i=0;i<LIMIT;i++) pending.slots[i].visible=false;
+    for (unsigned i=0;i<LIMIT;i++) { pending.slots[i].visible=false; pending.slots[i].clipped=false; }
 }
 void ish_place(UINT i,float x,float y,float w,float h,float radius,UINT visible) {
     (void)radius; // The topmost shell cuts the rounded hole.
     if (i>=LIMIT || !visible || !(w>0 && w<=16384 && h>0 && h<=16384 && fabsf(x)<32768 && fabsf(y)<32768)) return;
     Place *p=&pending.slots[i];
-    p->x=x; p->y=y; p->w=w; p->h=h; p->visible=true;
+    p->x=x; p->y=y; p->w=w; p->h=h; p->visible=true; p->clipped=false;
+}
+void ish_clip(UINT i,float x,float y,float w,float h,UINT on) {
+    if (i>=LIMIT) return;
+    Place *p=&pending.slots[i];
+    if (!on) { p->clipped=false; return; }
+    if (!(w>0 && w<=16384 && h>0 && h<=16384 && fabsf(x)<32768 && fabsf(y)<32768)) { p->visible=false; return; }
+    p->cx=x; p->cy=y; p->cw=w; p->ch=h; p->clipped=true;
 }
 void ish_sync_end(void) {
     ReleaseSRWLockExclusive(&guard);

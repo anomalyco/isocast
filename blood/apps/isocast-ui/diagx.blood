@@ -1,0 +1,1211 @@
+/// State and wiring for settings extras, diagnostics, recovery and library.
+namespace isocast_ui
+
+pub struct DiagFilePage {
+    pub file: str = ""
+    pub content: str = ""
+    pub total_bytes: u64 = 0
+    pub offset: u64 = 0
+    pub next_offset: Option<u64> = .None
+    pub previous: Vec<u64> = []
+}
+
+pub struct DiagState {
+    pub note: str = ""
+    /// Active page inside `.DiagX`: "checks", "recovery", "errors", "report" or "library".
+    pub page: str = "checks"
+    pub from_settings: bool = false
+    pub error_arg: str = ""
+    /// Which copy button was most recently pressed ("vcam", "checks", "logs", "once", "setup-file", "report-path").
+    pub copied_tag: str = ""
+    pub copy_note: str = ""
+    /// Stream page canvas selector and in-flight stream_key target tag.
+    pub stream_canvas: str = "main"
+    pub key_target: str = ""
+    /// Cover page manual bundle-id entry and optional display-source scope.
+    pub hide_app: str = ""
+    pub hide_source: str = ""
+    /// OBS discovery/import error and last import's unsupported/notes payload.
+    pub obs_checked: bool = false
+    pub obs_error: str = ""
+    pub obs_report: std.json.Value = std.json.Value.Null
+    /// Virtual camera note and pending status refresh after an output edit.
+    pub vcam_note: str = ""
+    pub vcam_refresh: bool = false
+    /// OSC port and TCP preference (kept while off, sent immediately when on).
+    pub osc_port: u64 = 0
+    pub osc_tcp: bool = false
+    pub osc_tcp_set: bool = false
+    /// Last non-zero developer mode auto-off duration (hours).
+    pub dev_hours: u64 = 0
+    /// Plugin installation inspection state.
+    pub plugin_pending: std.json.Value = std.json.Value.Null
+    pub plugin_error: str = ""
+    /// Doctor checks state.
+    pub doctor_error: str = ""
+    pub expanded: Vec<u64> = []
+    /// Paged engine log state.
+    pub log_level: str = "warn"
+    pub log_limit: u64 = 40
+    pub log_loading: bool = false
+    pub log_loaded: bool = false
+    pub log_paged: bool = false
+    pub log_has_more: bool = false
+    pub log_error: str = ""
+    pub log_rows: Vec<std.json.Value> = []
+    pub log_cursor: std.json.Value = std.json.Value.Null
+    pub log_cur_start: std.json.Value = std.json.Value.Null
+    pub log_prev: Vec<std.json.Value> = []
+    pub log_req: u64 = 0
+    /// Bug report tab state (owned requests tracked by id so Settings' inline row stays independent).
+    pub report_desc: str = ""
+    pub report: std.json.Value = std.json.Value.Null
+    pub report_busy: str = ""
+    pub report_error: str = ""
+    pub report_withheld: bool = false
+    pub report_triage: bool = false
+    pub report_req: u64 = 0
+    pub report_req_preview: bool = true
+    pub report_wait_devices: bool = false
+    pub report_devices_checked: bool = false
+    pub file_page: Option<DiagFilePage> = .None
+    pub file_req: u64 = 0
+    pub file_req_offset: u64 = 0
+    pub file_req_prev: Vec<u64> = []
+    pub file_req_tail: str = ""
+    /// Library manager sheet state.
+    pub lib_error: str = ""
+    pub lib_naming: str = ""
+    pub lib_name: str = ""
+    pub lib_ask: str = ""
+}
+
+pub enum DiagMsg {
+    Open(str),
+    Tab(str),
+    BackToSettings,
+    CopyText { text: str, tag: str },
+    CopyOnce,
+    CopyChecks,
+    CopyLogs,
+    Reveal(str),
+    HideApp,
+    ClearObsReport,
+    ClearInlineReport,
+    PluginInstall,
+    PluginCancel,
+    RefreshChecks,
+    RefreshStatus,
+    ToggleCheck(u64),
+    LogLevel(str),
+    LogLoad,
+    LogMore,
+    LogStart,
+    LogNext,
+    LogPrev,
+    ReportCollect(bool),
+    ReportReset,
+    ToggleTriage,
+    ReportFile(str),
+    ReportFileStep(bool),
+    ReportFileBack,
+    LibRefresh,
+    LibName { what: str, name: str },
+    LibSave,
+    LibCancel,
+    LibAsk(str),
+    LibSwitch { kind: str, id: str },
+    LibDelete { kind: str, id: str },
+    PollCalibrate,
+    PollVcam,
+}
+
+priv fn diag_open_tab(mut m: Model, mut out: Vec<Cmd>, tab: str) {
+    let page = match tab { "recovery" | "errors" | "report" | "library" => tab.clone(), _ => "checks" }
+    m.diagx.page = page.clone()
+    m.diagx.copy_note = ""
+    m.pick = .None
+    match page {
+        "checks" => {
+            if m.told("devices").is_null() { wonder(mut m, mut out, "devices", no_params()) }
+            if !m.told("doctor").is_object() { diag_refresh_checks(mut m, mut out) }
+            else { wonder(mut m, mut out, "status", no_params()) }
+        }
+        "recovery" => {
+            if m.told("devices").is_null() { wonder(mut m, mut out, "devices", no_params()) }
+            wonder(mut m, mut out, "status", no_params())
+        }
+        "errors" => {
+            if m.told("devices").is_null() { wonder(mut m, mut out, "devices", no_params()) }
+            wonder(mut m, mut out, "status", no_params())
+            wonder(mut m, mut out, "debug_status", no_params())
+            if !m.diagx.log_loaded && !m.diagx.log_loading && m.ready() && m.can("logs") {
+                diag_fetch_logs(mut m, mut out, false, std.json.Value.Null, [])
+            }
+        }
+        "report" => {
+            if m.told("devices").is_null() { wonder(mut m, mut out, "devices", no_params()) }
+        }
+        "library" => {
+            m.diagx.lib_error = ""
+            m.diagx.lib_naming = ""
+            m.diagx.lib_ask = ""
+            wonder(mut m, mut out, "library", no_params())
+        }
+        _ => {}
+    }
+}
+
+priv fn diag_refresh_checks(mut m: Model, mut out: Vec<Cmd>) {
+    m.diagx.doctor_error = ""
+    m.diagx.copy_note = ""
+    m.diagx.expanded.clear()
+    if m.diagx.copied_tag == "checks" { m.diagx.copied_tag = "" }
+    if m.mode is .Demo { return }
+    if !m.connected { m.diagx.doctor_error = "The engine is offline"; return }
+    wonder(mut m, mut out, "status", no_params())
+    if m.told("devices").is_null() { wonder(mut m, mut out, "devices", no_params()) }
+    wonder(mut m, mut out, "doctor", no_params())
+}
+
+priv fn diag_fetch_logs(mut m: Model, mut out: Vec<Cmd>, paged: bool, cursor: std.json.Value, prev: Vec<std.json.Value>) {
+    m.diagx.log_error = ""
+    if m.diagx.copied_tag == "logs" { m.diagx.copied_tag = "" }
+    if m.mode is .Demo {
+        let rank: i32 = match m.diagx.log_level { "error" => 3, "warn" => 2, "info" => 1, _ => 0 }
+        let kept: Vec<std.json.Value> = []
+        let all = rows_of(m.told("logs"), "records")
+        for i in 0..all.len() {
+            let r = all[all.len() - 1 - i]
+            let lr: i32 = match std.text.ascii_lower_str(isocast.proto.text(r, "level", "info")) { "error" => 3, "warn" => 2, "info" => 1, _ => 0 }
+            if lr >= rank { kept.push(r.clone()) }
+        }
+        m.diagx.log_rows = kept
+        m.diagx.log_loaded = true
+        m.diagx.log_loading = false
+        m.diagx.log_paged = false
+        m.diagx.log_has_more = false
+        return
+    }
+    if !m.connected { m.diagx.log_error = "The engine is offline"; return }
+    if !m.can("logs") || m.diagx.log_loading { return }
+    let limit = if paged { DIAG_LOG_PAGE } else { m.diagx.log_limit }
+    let pairs: Vec<(str, std.json.Value)> = [("level", js(m.diagx.log_level)), ("limit", jn(limit))]
+    if paged { pairs.push(("cursor", cursor.clone())) }
+    m.diagx.log_loading = true
+    m.diagx.log_paged = paged
+    m.diagx.log_cur_start = cursor.clone()
+    m.diagx.log_prev = prev.clone()
+    m.diagx.log_req = m.next_id
+    call(mut m, mut out, "logs", jo(pairs))
+}
+
+priv fn diag_collect_report(mut m: Model, mut out: Vec<Cmd>, preview: bool) {
+    if !m.diagx.report_busy.is_empty() { return }
+    if m.mode is .Demo { m.diagx.report_error = "The sample show has no engine to collect a report."; return }
+    if !m.connected { m.diagx.report_error = "The engine is offline."; return }
+    if !preview {
+        let pid = isocast.proto.text(m.diagx.report, "preview_id", "")
+        let arch = isocast.proto.text(m.diagx.report, "archive", "")
+        if pid.is_empty() || !arch.is_empty() || m.diagx.file_page.is_some() { return }
+    }
+    let text = m.diagx.report_desc.trim().clone()
+    if text.char_count() > 8000 {
+        m.diagx.report_error = "Shorten the description to 8,000 characters or fewer."
+        return
+    }
+    if !text.is_empty() {
+        if m.told("devices").is_null() && !m.diagx.report_devices_checked && m.can("devices") {
+            m.diagx.report_busy = "Checking description\u{2026}"
+            m.diagx.report_error = ""
+            m.diagx.report_wait_devices = true
+            m.diagx.report_req_preview = preview
+            wonder(mut m, mut out, "devices", no_params())
+            return
+        }
+        if diag_desc_sensitive(m, text) {
+            m.diagx.report_error = "Remove credentials, links, paths and device names from the description."
+            return
+        }
+    }
+    let pairs: Vec<(str, std.json.Value)> = [("preview", jn(preview)), ("hash_paths", jn(true)), ("submit", jn(false))]
+    if !text.is_empty() { pairs.push(("describe", js(text))) }
+    m.diagx.report_error = ""
+    if preview {
+        m.diagx.report = std.json.Value.Null
+        m.diagx.report_withheld = false
+        m.diagx.file_page = .None
+    }
+    m.diagx.report_busy = if preview { "Preparing preview\u{2026}" } else { "Saving ZIP\u{2026}" }
+    m.diagx.report_req_preview = preview
+    m.diagx.report_req = m.next_id
+    call(mut m, mut out, "bug_report", jo(pairs))
+}
+
+priv fn diag_read_report_file(mut m: Model, mut out: Vec<Cmd>, file: str, offset: u64, prev: Vec<u64>) {
+    if !m.diagx.report_busy.is_empty() || m.mode is .Demo || !m.connected { return }
+    let pid = isocast.proto.text(m.diagx.report, "preview_id", "")
+    if pid.is_empty() || pid.starts_with("app-") { return }
+    if isocast.proto.get(isocast.proto.get(m.diagx.report, "file_sizes"), file).is_null() { return }
+    let tail = if m.diagx.file_page is .Some(fp) && fp.file == file && fp.next_offset == .Some(offset) {
+        diag_utf8_tail(fp.content, DIAG_SCAN_OVERLAP)
+    } else { "" }
+    m.diagx.report_busy = "Reading preview\u{2026}"
+    m.diagx.report_error = ""
+    m.diagx.file_req_offset = offset
+    m.diagx.file_req_prev = prev.clone()
+    m.diagx.file_req_tail = tail
+    m.diagx.file_req = m.next_id
+    call(mut m, mut out, "report_file", jo([("preview_id", js(pid)), ("file", js(file)), ("offset", jn(offset)), ("limit", jn(DIAG_FILE_LIMIT))]))
+}
+
+priv fn diag_update(mut m: Model, mut out: Vec<Cmd>, move msg: DiagMsg) {
+    match move msg {
+        .Open(tab) => {
+            if m.sheet is .Settings {
+                if m.set.dirty { m.set.failed = "Apply or cancel your changes first"; return }
+                commit_typing(mut m, mut out)
+                forget_forms(mut m)
+                m.diagx.from_settings = true
+            } else if !(m.sheet is .DiagX) {
+                m.diagx.from_settings = false
+            }
+            m.sheet = .DiagX
+            if tab == "checks" { m.diagx.page = "checks"; diag_refresh_checks(mut m, mut out); return }
+            diag_open_tab(mut m, mut out, tab)
+        }
+        .Tab(tab) => { if m.diagx.page != tab { diag_open_tab(mut m, mut out, tab) } }
+        .BackToSettings => { m.diagx.from_settings = false; open_settings(mut m, mut out) }
+        .CopyText { text, tag } => { m.diagx.copied_tag = tag; out.push(.Copy(text)) }
+        .CopyOnce => {
+            if !m.set.once.is_empty() { m.diagx.copied_tag = "once"; out.push(.Copy(m.set.once.clone())) }
+        }
+        .CopyChecks => {
+            if diag_checks_text(m) is .Some(text) {
+                m.diagx.copied_tag = "checks"
+                m.diagx.copy_note = ""
+                out.push(.Copy(text))
+            } else {
+                m.diagx.copy_note = "Sensitive details blocked the copy."
+            }
+        }
+        .CopyLogs => {
+            let lines: Vec<str> = []
+            for r in m.diagx.log_rows {
+                let (lvl, head, body) = diag_log_entry(r)
+                lines.push("[${std.text.ascii_upper_str(lvl)}] $head: $body")
+            }
+            let text = std.text.join(lines, "\n")
+            if !text.is_empty() {
+                if diag_has_secret_token(text) {
+                    m.diagx.copy_note = "Sensitive details blocked the copy."
+                } else {
+                    m.diagx.copied_tag = "logs"
+                    m.diagx.copy_note = ""
+                    out.push(.Copy(text))
+                }
+            }
+        }
+        .Reveal(path) => { if diag_can_reveal(m, path) { out.push(.Reveal(path)) } }
+        .HideApp => {
+            let app = m.diagx.hide_app.trim().clone()
+            if app.is_empty() { return }
+            m.diagx.hide_app = ""
+            diag_send_hide(mut m, mut out, app)
+        }
+        .ClearObsReport => m.diagx.obs_report = std.json.Value.Null
+        .ClearInlineReport => m.set.bug = Bug {}
+        .PluginInstall => {
+            let pend = m.diagx.plugin_pending.clone()
+            if m.remote_engine || !pend.is_object() || isocast.proto.flag(pend, "already_installed", false) { return }
+            m.diagx.plugin_error = ""
+            give(mut m, mut out, "call:plugin_add", jo([("path", isocast.proto.get(pend, "path")), ("grant", isocast.proto.get(pend, "grant"))]))
+        }
+        .PluginCancel => { m.diagx.plugin_pending = std.json.Value.Null; m.diagx.plugin_error = "" }
+        .RefreshChecks => diag_refresh_checks(mut m, mut out)
+        .RefreshStatus => wonder(mut m, mut out, "status", no_params())
+        .ToggleCheck(ix) => {
+            if (m.diagx.expanded.find_index { x => x == ix }) is .Some(i) { let _ = m.diagx.expanded.remove(i) ?? 0 }
+            else { m.diagx.expanded.push(ix) }
+        }
+        .LogLevel(lvl) => {
+            m.diagx.log_level = lvl
+            m.diagx.log_limit = DIAG_LOG_PAGE
+            diag_fetch_logs(mut m, mut out, false, std.json.Value.Null, [])
+        }
+        .LogLoad => {
+            m.diagx.log_limit = DIAG_LOG_PAGE
+            wonder(mut m, mut out, "status", no_params())
+            diag_fetch_logs(mut m, mut out, false, std.json.Value.Null, [])
+        }
+        .LogMore => {
+            let next = if m.diagx.log_limit < 120 { 120u64 } else if m.diagx.log_limit < 400 { 400u64 } else { 1000u64 }
+            m.diagx.log_limit = next
+            diag_fetch_logs(mut m, mut out, false, std.json.Value.Null, [])
+        }
+        .LogStart => diag_fetch_logs(mut m, mut out, true, jo([]), [])
+        .LogNext => {
+            if !m.diagx.log_paged || !m.diagx.log_has_more || !m.diagx.log_cursor.is_object() { return }
+            let prev = m.diagx.log_prev.clone()
+            prev.push(m.diagx.log_cur_start.clone())
+            let cur = m.diagx.log_cursor.clone()
+            diag_fetch_logs(mut m, mut out, true, cur, prev)
+        }
+        .LogPrev => {
+            if !m.diagx.log_paged || m.diagx.log_prev.is_empty() { return }
+            let prev = m.diagx.log_prev.clone()
+            let cur = prev.pop() ?? jo([])
+            diag_fetch_logs(mut m, mut out, true, cur, prev)
+        }
+        .ReportCollect(preview) => diag_collect_report(mut m, mut out, preview)
+        .ReportReset => {
+            m.diagx.report_desc = ""
+            m.diagx.report = std.json.Value.Null
+            m.diagx.report_error = ""
+            m.diagx.report_withheld = false
+            m.diagx.report_triage = false
+            m.diagx.file_page = .None
+            if m.diagx.copied_tag == "report-path" { m.diagx.copied_tag = "" }
+        }
+        .ToggleTriage => m.diagx.report_triage = !m.diagx.report_triage
+        .ReportFile(file) => diag_read_report_file(mut m, mut out, file, 0, [])
+        .ReportFileStep(forward) => {
+            let .Some(fp) = m.diagx.file_page.clone() else { return }
+            let prev = fp.previous.clone()
+            let next_off: Option<u64> = if forward {
+                prev.push(fp.offset)
+                fp.next_offset
+            } else if (try prev.pop()) is .Ok(x) { .Some(x) } else { .None }
+            if next_off is .Some(off) { diag_read_report_file(mut m, mut out, fp.file, off, prev) }
+        }
+        .ReportFileBack => { m.diagx.file_page = .None; m.diagx.report_error = "" }
+        .LibRefresh => { m.diagx.lib_error = ""; wonder(mut m, mut out, "library", no_params()) }
+        .LibName { what, name } => { m.diagx.lib_naming = what; m.diagx.lib_name = name; m.diagx.lib_ask = ""; m.diagx.lib_error = "" }
+        .LibCancel => { m.diagx.lib_naming = ""; m.diagx.lib_name = "" }
+        .LibAsk(what) => m.diagx.lib_ask = if m.diagx.lib_ask == what { "" } else { what }
+        .LibSave => {
+            let busy = asked(m, "library") || asked(m, "library_create") || asked(m, "library_rename") || asked(m, "library_delete") || asked(m, "library_switch")
+            let what = m.diagx.lib_naming.clone()
+            let name = m.diagx.lib_name.trim().clone()
+            if !m.ready() || busy || what.is_empty() || !diag_lib_valid_name(name) { return }
+            m.diagx.lib_naming = ""
+            m.diagx.lib_name = ""
+            m.diagx.lib_error = ""
+            diag_lib_submit(mut m, mut out, what, name)
+        }
+        .LibSwitch { kind, id } => {
+            m.diagx.lib_error = ""
+            m.diagx.lib_ask = ""
+            give(mut m, mut out, "call:library_switch", jo([("kind", js(kind)), ("id", js(id))]))
+        }
+        .LibDelete { kind, id } => {
+            m.diagx.lib_error = ""
+            m.diagx.lib_ask = ""
+            give(mut m, mut out, "call:library_delete", jo([("kind", js(kind)), ("id", js(id))]))
+        }
+        .PollCalibrate => {
+            if isocast.proto.flag(m.told("machine_profile"), "running", false) {
+                wonder(mut m, mut out, "machine_profile", no_params())
+            }
+        }
+        .PollVcam => {
+            let st = diag_vcam_state(m.told("virtual_camera_status"))
+            if diag_vcam_on(st) || st == "stopping" {
+                wonder(mut m, mut out, "virtual_camera_status", no_params())
+            }
+        }
+    }
+}
+
+priv fn diag_lib_submit(mut m: Model, mut out: Vec<Cmd>, what: str, name: str) {
+    let (kind, rest) = split_to(what)
+    let sw = diag_lib_has_pair(m)
+    if rest == "+" {
+        give(mut m, mut out, "call:library_create", jo([("kind", js(kind)), ("name", js(name)), ("switch", jn(sw))]))
+    } else if (try rest.strip_prefix("=")) is .Ok(src) {
+        give(mut m, mut out, "call:library_create", jo([("kind", js(kind)), ("name", js(name)), ("copy_of", js(src)), ("switch", jn(sw))]))
+    } else {
+        give(mut m, mut out, "call:library_rename", jo([("kind", js(kind)), ("id", js(rest)), ("name", js(name))]))
+    }
+}
+
+priv fn diag_sheet(m: Model, mut v: ui.View<Msg>, p: Pal) { diag_draw_sheet(m, mut v, p) }
+
+/// Sees every reply first. Returns true only for calls this feature owns.
+priv fn diag_reply(mut m: Model, mut out: Vec<Cmd>, id: u64, method: str, v: std.json.Value) -> bool {
+    let err = isocast.proto.get(v, "error")
+    let result = isocast.proto.get(v, "result")
+    // Owned: plugin_inspect, plugin_add, report_file, and our own logs/bug_report calls.
+    if method == "plugin_inspect" {
+        if !err.is_null() {
+            m.diagx.plugin_pending = std.json.Value.Null
+            m.diagx.plugin_error = diag_err_text(method, err)
+        } else {
+            m.diagx.plugin_error = ""
+            m.diagx.plugin_pending = result.clone()
+        }
+        return true
+    }
+    if method == "plugin_add" {
+        if !err.is_null() {
+            let why = diag_err_text(method, err)
+            m.diagx.plugin_error = why.clone()
+            if m.sheet is .Settings { m.set.failed = why }
+        } else {
+            let name = isocast.proto.text(isocast.proto.get(result, "plugin"), "name", "plugin")
+            m.diagx.plugin_pending = std.json.Value.Null
+            m.diagx.plugin_error = ""
+            m.note = "Installed $name"
+            wonder(mut m, mut out, "plugin_list", no_params())
+        }
+        return true
+    }
+    if method == "report_file" {
+        if m.diagx.file_req != 0 && id != m.diagx.file_req { return true }
+        m.diagx.file_req = 0
+        m.diagx.report_busy = ""
+        if !err.is_null() {
+            m.diagx.report_error = diag_err_text(method, err)
+            return true
+        }
+        let content = isocast.proto.text(result, "content", "")
+        let next_off = isocast.proto.get(result, "next_offset").as_u64()
+        let tail = std.mem.take(mut m.diagx.file_req_tail)
+        if diag_page_leaks(tail, content, next_off.is_some()) {
+            m.diagx.file_page = .None
+            m.diagx.report = std.json.Value.Null
+            m.diagx.report_error = "The preview was discarded because a file may contain sensitive information."
+            return true
+        }
+        m.diagx.file_page = .Some(DiagFilePage {
+            file: isocast.proto.text(result, "file", ""),
+            content,
+            total_bytes: isocast.proto.number(result, "total_bytes", 0),
+            offset: m.diagx.file_req_offset,
+            next_offset: next_off,
+            previous: std.mem.take(mut m.diagx.file_req_prev),
+        })
+        return true
+    }
+    if method == "logs" && m.diagx.log_req != 0 && id == m.diagx.log_req {
+        m.diagx.log_req = 0
+        m.diagx.log_loading = false
+        if !err.is_null() {
+            m.diagx.log_error = diag_err_text(method, err)
+            return true
+        }
+        let raw = rows_of(result, "records")
+        let cur = isocast.proto.get(result, "cursor")
+        if m.diagx.log_paged {
+            m.diagx.log_has_more = raw.len() >= DIAG_LOG_PAGE && cur != m.diagx.log_cur_start
+            m.diagx.log_rows = raw
+        } else {
+            let rev: Vec<std.json.Value> = []
+            for i in 0..raw.len() { rev.push(raw[raw.len() - 1 - i].clone()) }
+            m.diagx.log_rows = rev
+            m.diagx.log_has_more = false
+        }
+        m.diagx.log_cursor = cur
+        m.diagx.log_loaded = true
+        return true
+    }
+    if method == "bug_report" && m.diagx.report_req != 0 && id == m.diagx.report_req {
+        let preview = m.diagx.report_req_preview
+        m.diagx.report_req = 0
+        m.diagx.report_busy = ""
+        if !err.is_null() {
+            m.diagx.report_error = diag_err_text(method, err)
+            return true
+        }
+        let pid = isocast.proto.text(result, "preview_id", "")
+        let arch = isocast.proto.text(result, "archive", "")
+        if preview && pid.is_empty() {
+            m.diagx.report_error = "The engine couldn't prepare a preview."
+            return true
+        }
+        if !preview && arch.is_empty() {
+            m.diagx.report_error = "The engine didn't return a saved ZIP location."
+            return true
+        }
+        let hashed = isocast.proto.get(isocast.proto.get(result, "redaction"), "hash_paths").as_bool() == .Some(true)
+        let issue = isocast.proto.text(result, "issue_body", "")
+        if !hashed || diag_has_secret_token(issue) {
+            let msg = if preview { "The report didn't pass the privacy check. Its contents are hidden." }
+                else { "The saved ZIP didn't pass the privacy check. Do not share it; delete or inspect it privately." }
+            m.diagx.report_error = msg.clone()
+            m.diagx.report_withheld = !preview
+            m.diagx.report = if preview { std.json.Value.Null } else { jo([("archive", js(arch))]) }
+            m.diagx.file_page = .None
+            if !preview && !(m.sheet is .DiagX) { m.problem = msg }
+            return true
+        }
+        m.diagx.report_withheld = false
+        m.diagx.report_triage = false
+        m.diagx.file_page = .None
+        m.diagx.report = result.clone()
+        if !preview && !(m.sheet is .DiagX) { m.note = "Diagnostic ZIP saved to $arch" }
+        return true
+    }
+    // Observed shared replies (always return false so normal handling still runs).
+    match method {
+        "status" => { if err.is_null() { diag_sync_extra_keys(mut m, result) } }
+        "devices" => {
+            if m.diagx.report_wait_devices {
+                m.diagx.report_wait_devices = false
+                m.diagx.report_devices_checked = true
+                m.diagx.report_busy = ""
+                if err.is_null() { learn(mut m, "devices", result) }
+                let prev = m.diagx.report_req_preview
+                diag_collect_report(mut m, mut out, prev)
+            }
+        }
+        "obs_discover" => {
+            m.diagx.obs_checked = true
+            m.diagx.obs_error = if err.is_null() { "" } else { diag_err_text(method, err) }
+        }
+        "library_import_obs" => {
+            if !err.is_null() { m.diagx.obs_error = diag_err_text(method, err) }
+            else { m.diagx.obs_error = ""; m.diagx.obs_report = result.clone() }
+        }
+        "doctor" => {
+            m.diagx.doctor_error = if err.is_null() { "" } else { diag_err_text(method, err) }
+        }
+        "machine_profile" => {
+            if err.is_null() && isocast.proto.flag(m.told("machine_profile"), "running", false) && !isocast.proto.flag(result, "running", false) {
+                wonder(mut m, mut out, "estimate_capacity", jo([]))
+            }
+        }
+        "debug_status" | "debug_set" => {
+            if err.is_null() {
+                let h = isocast.proto.number(result, "auto_off_hours", 0)
+                if h > 0 { m.diagx.dev_hours = h }
+            }
+        }
+        "osc_status" | "osc_enable" => {
+            if err.is_null() && isocast.proto.flag(result, "enabled", false) {
+                let port = isocast.proto.number(result, "port", 0)
+                if port > 0 { m.diagx.osc_port = port }
+                m.diagx.osc_tcp = isocast.proto.flag(result, "tcp", false)
+                m.diagx.osc_tcp_set = true
+            }
+        }
+        "stream_key_set" | "stream_key_clear" => {
+            if !err.is_null() { m.diagx.key_target = "" }
+        }
+        "websocket_enable" | "websocket_disable" => {
+            if m.diagx.copied_tag == "once" { m.diagx.copied_tag = "" }
+        }
+        "virtual_camera_remove" => {
+            if err.is_null() {
+                let msg = isocast.proto.text(result, "message", "")
+                let restart = isocast.proto.flag(result, "restart_needed", false)
+                let note = if restart { "Restart to finish removing the virtual camera.${if msg.is_empty() { "" } else { " $msg" }}" }
+                    else if !msg.is_empty() { msg } else { "Virtual camera removed." }
+                m.diagx.vcam_note = note.clone()
+                m.note = note
+            }
+        }
+        "virtual_camera_install" => {
+            if err.is_null() { m.diagx.vcam_note = "Isocast Camera registered." }
+        }
+        "virtual_camera_start" | "virtual_camera_stop" => {
+            if err.is_null() { m.diagx.vcam_note = "" }
+        }
+        "apply" => {
+            if m.diagx.vcam_refresh {
+                m.diagx.vcam_refresh = false
+                if err.is_null() { wonder(mut m, mut out, "virtual_camera_status", no_params()) }
+            }
+        }
+        "library" | "library_create" | "library_rename" | "library_delete" | "library_switch" | "library_import" => {
+            if !err.is_null() && m.sheet is .DiagX && m.diagx.page == "library" {
+                m.diagx.lib_error = diag_err_text(method, err)
+                // Creation can succeed even when the switch was refused.
+                if method == "library_create" { wonder(mut m, mut out, "library", no_params()) }
+            } else if err.is_null() && method != "library" {
+                m.diagx.lib_error = ""
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
+/// Sees every event first. Returns true only for events this feature owns.
+priv fn diag_event(mut m: Model, mut out: Vec<Cmd>, p: std.json.Value) -> bool {
+    let kind = isocast.proto.text(p, "type", "")
+    if kind == "library_changed" {
+        if (m.sheet is .Settings && m.set.page is .General) || (m.sheet is .DiagX && m.diagx.page == "library") {
+            wonder(mut m, mut out, "library", no_params())
+        }
+    }
+    false
+}
+
+priv fn diag_hello(mut m: Model, mut out: Vec<Cmd>) {
+    m.diagx.plugin_pending = std.json.Value.Null
+    m.diagx.plugin_error = ""
+    m.diagx.obs_checked = false
+    m.diagx.obs_error = ""
+    m.diagx.obs_report = std.json.Value.Null
+    m.diagx.doctor_error = ""
+    m.diagx.log_loading = false
+    m.diagx.log_loaded = false
+    m.diagx.log_has_more = false
+    m.diagx.log_error = ""
+    m.diagx.log_rows = []
+    m.diagx.log_cursor = std.json.Value.Null
+    m.diagx.log_cur_start = std.json.Value.Null
+    m.diagx.log_prev = []
+    m.diagx.log_req = 0
+    m.diagx.report = std.json.Value.Null
+    m.diagx.report_busy = ""
+    m.diagx.report_error = ""
+    m.diagx.report_withheld = false
+    m.diagx.report_triage = false
+    m.diagx.report_req = 0
+    m.diagx.report_wait_devices = false
+    m.diagx.report_devices_checked = false
+    m.diagx.file_page = .None
+    m.diagx.file_req = 0
+    m.diagx.file_req_offset = 0
+    m.diagx.file_req_prev = []
+    m.diagx.file_req_tail = ""
+    m.diagx.copied_tag = ""
+    m.diagx.copy_note = ""
+    m.diagx.key_target = ""
+    if m.sheet is .DiagX {
+        let page = m.diagx.page.clone()
+        diag_open_tab(mut m, mut out, page)
+    }
+}
+
+priv fn diag_timers(m: Model, mut out: Vec<(str, i64, Msg)>) {
+    if isocast.proto.flag(m.told("machine_profile"), "running", false) {
+        out.push(("diag-calibrate", 500, Msg.DiagX(.PollCalibrate)))
+    }
+    if m.sheet is .Settings && m.set.page is .General {
+        let st = diag_vcam_state(m.told("virtual_camera_status"))
+        if diag_vcam_on(st) || st == "stopping" {
+            out.push(("diag-vcam", 1000, Msg.DiagX(.PollVcam)))
+        }
+    }
+}
+
+/// Fields and chosen files addressed "diagx:...".
+priv fn diag_put(mut m: Model, mut out: Vec<Cmd>, rest: str, value: std.json.Value) {
+    if rest == "stream-canvas" {
+        let next = plain(value)
+        if next.is_empty() || next == diag_stream_canvas(m) { return }
+        m.set.secret.wipe()
+        m.set.ask = ""
+        m.set.adding = ""
+        m.set.server = ""
+        m.diagx.stream_canvas = next
+        m.set.dest = "main"
+        return
+    }
+    if rest == "hide-app" { m.diagx.hide_app = plain(value); return }
+    if rest == "hide-source" { m.diagx.hide_source = plain(value); return }
+    if rest == "lib-name" { m.diagx.lib_name = plain(value); return }
+    if rest == "report-desc" {
+        let text = plain(value)
+        if m.diagx.report_busy.is_empty() && text != m.diagx.report_desc {
+            m.diagx.report_desc = text
+            m.diagx.report = std.json.Value.Null
+            m.diagx.report_withheld = false
+            m.diagx.report_error = ""
+            m.diagx.file_page = .None
+        }
+        return
+    }
+    if rest == "obs-file" {
+        let path = plain(value).trim().clone()
+        if path.is_empty() { return }
+        if m.set.dirty { m.set.failed = "Apply or cancel your changes first"; return }
+        m.diagx.obs_error = ""
+        m.diagx.obs_report = std.json.Value.Null
+        give(mut m, mut out, "call:library_import_obs", jo([("collection", js(path)), ("stream_key", jn(false)), ("switch", jn(true))]))
+        return
+    }
+    if rest == "plugin-dir" {
+        let path = plain(value).trim().clone()
+        if path.is_empty() { return }
+        m.diagx.plugin_pending = std.json.Value.Null
+        m.diagx.plugin_error = ""
+        give(mut m, mut out, "call:plugin_inspect", jo([("path", js(path))]))
+        return
+    }
+    if rest == "osc-port" {
+        if value.is_null() { return }
+        let n = value.as_u64() ?? 0
+        if n == 0 || n > 65535 { m.set.failed = "OSC port must be between 1 and 65535"; return }
+        m.set.failed = ""
+        m.diagx.osc_port = n
+        if isocast.proto.flag(m.told("osc_status"), "enabled", false) {
+            if !m.set.osc_sent.is_empty() { send_osc(mut m, mut out) }
+            else { m.set.failed = "OSC permissions were set elsewhere. Pick under OSC may to apply the new port." }
+        }
+        return
+    }
+    if rest == "osc-tcp" {
+        m.diagx.osc_tcp = value == jn(true)
+        m.diagx.osc_tcp_set = true
+        if isocast.proto.flag(m.told("osc_status"), "enabled", false) {
+            if !m.set.osc_sent.is_empty() { m.set.failed = ""; send_osc(mut m, mut out) }
+            else { m.set.failed = "OSC permissions were set elsewhere. Pick under OSC may to apply the TCP change." }
+        }
+        return
+    }
+    if rest == "alert-dead" {
+        drop_typed(mut m, "set:audio/alerts/dead_mic_seconds")
+        draft(mut m, "audio/alerts/dead_mic_seconds", jn(if value == jn(true) { DIAG_DEFAULT_DEAD_MIC } else { 0u64 }))
+        return
+    }
+    if rest == "alert-silent" {
+        drop_typed(mut m, "set:audio/alerts/silent_program_seconds")
+        draft(mut m, "audio/alerts/silent_program_seconds", jn(if value == jn(true) { DIAG_DEFAULT_SILENT_PROGRAM } else { 0u64 }))
+        return
+    }
+    if (try rest.strip_prefix("iso-src/")) is .Ok(id) {
+        diag_iso_toggle_source(mut m, id, value == jn(true))
+        return
+    }
+    if (try rest.strip_prefix("iso-audio/")) is .Ok(id) {
+        diag_iso_toggle_audio(mut m, id, value)
+        return
+    }
+    if (try rest.strip_prefix("vcam/")) is .Ok(field) {
+        diag_vcam_put(mut m, mut out, field, value)
+        return
+    }
+    if rest == "stream-remove" {
+        let canvas = diag_stream_canvas(m)
+        let sp = diag_stream_path(m.set.draft, canvas)
+        m.set.ask = ""
+        m.set.secret.wipe()
+        m.set.dest = "main"
+        drop_typed(mut m, "set:$sp/width")
+        drop_typed(mut m, "set:$sp/height")
+        drop_typed(mut m, "set:$sp/video_bitrate_kbps")
+        drop_typed(mut m, "set:$sp/audio_bitrate_kbps")
+        drop_typed(mut m, "set:$sp/keyframe_interval_seconds")
+        draft(mut m, sp, std.json.Value.Null)
+    }
+}
+
+priv fn diag_choices(m: Model, rest: str) -> Vec<Choice> {
+    if rest == "stream-canvas" {
+        let s = if m.set.draft.is_object() { m.set.draft.clone() } else { m.raw.clone() }
+        let now = diag_stream_canvas(m)
+        let out: Vec<Choice> = [Choice { label: "Main", value: js("main"), on: now == "main" }]
+        for (id, _, _) in diag_extra_canvases(s) {
+            out.push(Choice { label: diag_canvas_label(s, id), value: js(id), on: now == id })
+        }
+        return out
+    }
+    if rest == "hide-source" {
+        let now = diag_hide_scope(m)
+        let out: Vec<Choice> = [Choice { label: "All screens", value: js(""), on: now.is_empty() }]
+        for s in diag_display_sources(m.raw) {
+            let id = isocast.proto.text(s, "id", "")
+            out.push(Choice { label: isocast.proto.text(s, "name", id), value: js(id), on: now == id })
+        }
+        return out
+    }
+    if (try rest.strip_prefix("iso-audio/")) is .Ok(id) { return diag_iso_audio_choices(m, id) }
+    if (try rest.strip_prefix("vcam/")) is .Ok(field) { return diag_vcam_choices(m, field) }
+    []
+}
+
+priv fn diag_screens(mut out: Vec<(str, Model)>) {
+    let sample_doctor = isocast.proto.parse_json(r#"{"machine":{"chip":"Apple M5 Max","memory_gb":64.0,"cores":16,"os":"macOS 26.2"},"checks":[{"name":"permission: screen recording","status":"ok","detail":"granted"},{"name":"permission: system audio recording","status":"warning","detail":"not asked yet; the OS asks the first time it is needed","fix":"Open System Settings > Privacy & Security to allow system audio."},{"name":"hardware encoders","status":"ok","detail":"H.264, HEVC, ProRes"},{"name":"setup","status":"ok","detail":"valid"},{"name":"disk: /Volumes/Shows","status":"problem","detail":"Only 0.4 GB free; recording needs at least 20 GB","fix":"Free space on /Volumes/Shows or choose another recording folder in Settings > Output."}]}"#) ?? .Null
+    let sample_status = isocast.proto.parse_json(r#"{"daemon":{"version":"0.0.19"},"cpu_percent":14.2,"recording_free_bytes":412300000000,"engine":{"fps":60.0,"missed_frames":2,"sources":[{"source":"camera","warning":"Frame rate dipped briefly to 54 fps"}]},"setup_file":{"path":"/Users/Shared/Isocast/collections/default.toml"},"diagnostics":{"previous_abnormal":[{"launch":"1798700000-42-isocastd"}]},"interrupted":[{"manifest":"/Users/Shared/Recordings/2026-12-31/take-1.json","newly_detected":true,"recording":{"started_at":"2026-12-31T18:02:11Z","files":[{"source":"program","path":"/Users/Shared/Recordings/2026-12-31/program.mov","duration_seconds":142.5,"frames":8550,"audio_stops":[{"source":"mic","time_seconds":84.2,"resumed_seconds":86.0,"reason":"Device unavailable or disconnected. Retrying."}]},{"source":"camera","path":"/Users/Shared/Recordings/2026-12-31/camera.mov","duration_seconds":0.0,"frames":0,"part":{"finish_error":"Writer closed before first keyframe"}}],"video_recovery":{"incidents":[{"incident_id":1,"scope":"source","owner_id":"camera","state":"ended_early","fps":60,"first_lost_slot":5040,"reason":"Capture stream stopped delivering frames"}]},"errors":["Camera ISO ended early at 84.0 s"]}}],"last":{"duration_seconds":312.4,"manifest":"/Users/Shared/Recordings/2026-12-30/take-1.json","files":[{"take":1,"source":"program","duration_seconds":312.4,"frames":18744,"dropped_frames":0,"audio_dropouts":0}]}}"#) ?? .Null
+
+    let checks = demo()
+    checks.status_raw = sample_status.clone()
+    learn(mut checks, "doctor", sample_doctor)
+    checks.sheet = .DiagX
+    checks.diagx.page = "checks"
+    checks.diagx.from_settings = true
+    checks.diagx.expanded = [4u64]
+    out.push(("diag-checks", move checks))
+
+    let rec = demo()
+    rec.status_raw = sample_status.clone()
+    rec.sheet = .DiagX
+    rec.diagx.page = "recovery"
+    rec.diagx.from_settings = true
+    out.push(("diag-recovery", move rec))
+
+    let errs = demo()
+    errs.status_raw = sample_status.clone()
+    learn(mut errs, "debug_status", jo([("enabled", jn(false)), ("auto_off_hours", jn(24u64)), ("logs_folder", js("/Users/Shared/Isocast/logs"))]))
+    errs.sheet = .DiagX
+    errs.diagx.page = "errors"
+    errs.diagx.from_settings = true
+    errs.diagx.log_loaded = true
+    errs.diagx.log_rows = isocast.proto.items(isocast.proto.parse_json(r#"[{"level":"error","time":"18:04:12","component":"encoder","message":"Failed to reopen camera ISO","fields":{"reason":"Device busy"}},{"level":"warn","time":"18:03:51","component":"capture","message":"Cam Link 4K reconnected after 0.4 s"}]"#) ?? .Null)
+    out.push(("diag-errors", move errs))
+
+    let rep = demo()
+    rep.sheet = .DiagX
+    rep.diagx.page = "report"
+    rep.diagx.from_settings = true
+    rep.diagx.report_desc = "Camera ISO stopped after unplugging the USB hub."
+    rep.diagx.report = isocast.proto.parse_json(r##"{"preview_id":"a1b2c3d4","files":["ISSUE.md","report.json"],"file_sizes":{"ISSUE.md":284,"report.json":192},"archive":null,"issue_body":"# Isocast bug report\n\nVersion: 0.0.19 - macos - State: idle\n\n## Description\n\n> Camera ISO stopped after unplugging the USB hub.\n\n## Agent triage\n\n```json\n{\"schema\":1}\n```","redaction":{"hash_paths":true}}"##) ?? .Null
+    out.push(("diag-report", rep.clone()))
+
+    rep.diagx.file_page = .Some(DiagFilePage { file: "report.json", content: "{\"describe\":\"Camera ISO stopped.\",\"version\":\"0.0.19\",\"os\":\"macos\",\"state\":\"idle\",\"width\":1920,\"height\":1080,\"fps\":60}", total_bytes: 192, offset: 0, next_offset: .Some(117u64), previous: [] })
+    out.push(("diag-report-file", move rep))
+
+    let lib = demo()
+    learn(mut lib, "library", isocast.proto.parse_json(r#"{"collection":"default","profile":"default","collections":[{"id":"default","name":"Weekly Show","current":true,"summary":"6 scenes, 7 sources"},{"id":"workshop","name":"Workshop","current":false,"summary":"3 scenes, 4 sources"},{"id":"broken","name":"Old Backup","current":false,"problem":"Invalid TOML on line 12"}],"profiles":[{"id":"default","name":"Studio","current":true,"summary":"60 fps, HEVC MOV"},{"id":"travel","name":"Travel","current":false,"summary":"30 fps, H.264 MP4"}]}"#) ?? .Null)
+    lib.sheet = .DiagX
+    lib.diagx.page = "library"
+    lib.diagx.from_settings = true
+    lib.diagx.lib_ask = "collection:workshop"
+    out.push(("diag-library", move lib))
+
+    let vcam = after([.Settings, .Set(.Page(.General)), .Form(.Typed { to: "find:", text: "virtual camera" })])
+    vcam.engine_os = "linux"
+    learn(mut vcam, "virtual_camera_status", isocast.proto.parse_json(r#"{"state":"stopped","transport":"v4l2loopback","unavailable_reason":"No v4l2loopback camera device. Install v4l2loopback for your kernel (Debian/Ubuntu: v4l2loopback-dkms and matching kernel headers), then run: sudo modprobe v4l2loopback exclusive_caps=1 card_label=\"Isocast Camera\"","installable":false,"removable":false,"frames_sent":0,"frames_dropped":0,"last_error":null}"#) ?? .Null)
+    out.push(("diag-vcam-linux", move vcam))
+
+    let cov = demo()
+    cov.engine_os = "macos"
+    cov.raw = isocast.proto.setup_patch(cov.raw, isocast.proto.parse_json(r#"{"sources":[{"id":"display","hidden_apps":[{"id":"com.apple.mail","name":"Mail"}]}]}"#) ?? .Null)
+    let _ = update(mut cov, .Settings)
+    let _ = update(mut cov, .Set(.Page(.Cover)))
+    out.push(("diag-cover-mac", move cov))
+
+    let st = demo()
+    st.raw = isocast.proto.setup_patch(st.raw, isocast.proto.parse_json(r#"{"vertical":{"name":"Vertical","width":1080,"height":1920,"fps":60,"stream":{"service":"youtube","rate_control":"average","keyframe_interval_seconds":2,"width":720,"height":1280,"video_bitrate_kbps":4500}}}"#) ?? .Null)
+    let _ = update(mut st, .Settings)
+    let _ = update(mut st, .Set(.Page(.Stream)))
+    let _ = update(mut st, .Form(.Put { to: "diagx:stream-canvas", value: js("vertical") }))
+    out.push(("diag-stream-canvas", move st))
+
+    let adv = after([.Settings, .Set(.Page(.Advanced))])
+    adv.set.once = "k9mP2xQ7vL4nR8wZ"
+    learn(mut adv, "plugin_list", isocast.proto.parse_json(r#"{"plugins":[{"id":"lower-thirds","name":"Lower thirds","version":"1.4","state":"ok"},{"id":"legacy","name":"Legacy Deck","version":"0.8","state":"failed","reason":"linked plugin directory cannot be migrated; reinstall as a private copy with `isocast plugin add FOLDER --allow`"}]}"#) ?? .Null)
+    learn(mut adv, "doctor", sample_doctor)
+    learn(mut adv, "debug_status", jo([("enabled", jn(true)), ("auto_off_hours", jn(24u64))]))
+    out.push(("diag-advanced", move adv))
+
+    let obs = after([.Settings, .Set(.Page(.General)), .Form(.Typed { to: "find:", text: "import from obs" })])
+    learn(mut obs, "obs_discover", isocast.proto.parse_json(r#"{"found":true,"collections":[{"name":"Stream 2025","file":"/obs/basic/scenes/Stream_2025.json","scenes":9,"sources":31,"current":true,"profile":"/obs/basic/profiles/Main"}],"profiles":[{"name":"Main","path":"/obs/basic/profiles/Main","stream":{"service":"twitch","key_in_file":true}}],"errors":[{"file":"/obs/basic/scenes/Old.json","message":"Unreadable or invalid OBS document"}]}"#) ?? .Null)
+    obs.diagx.obs_report = isocast.proto.parse_json(r#"{"unsupported":[{"obs":"Stinger FX","kind":"obs_stinger_transition","reason":"codec not supported"}],"notes":["Matched 2 displays by name"]}"#) ?? .Null
+    out.push(("diag-obs", move obs))
+
+    let iso = after([.Settings, .Form(.Typed { to: "find:", text: "own files" })])
+    let _ = update(mut iso, .Form(.Put { to: "diagx:iso-audio/display", value: js("mic") }))
+    out.push(("diag-output-iso", move iso))
+}
+
+test "C1, C4, T1, T2, T3, T4 and W2 settings and diagnostics behavior" {
+    // C1: hide_app uses apps/windows (not audio_apps), is macOS-only unless saved hidden_apps exist.
+    let m = live_model()
+    m.caps = ["hide_app", "unhide_app", "devices", "obs_discover", "library_import_obs", "library", "library_create", "library_rename", "library_delete", "library_switch", "virtual_camera_status", "virtual_camera_start", "virtual_camera_stop", "virtual_camera_remove", "tune", "optimize", "doctor", "logs", "bug_report", "report_file", "osc_status", "osc_enable", "osc_disable", "websocket_status", "websocket_enable", "debug_status", "debug_set", "plugin_list", "plugin_add", "plugin_inspect", "plugin_remove", "plugin_set_enabled"]
+    m.engine_os = "macos"
+    learn(mut m, "devices", isocast.proto.parse_json(r#"{"windows":[{"id":1,"app":"Terminal","bundle_id":"com.apple.Terminal","title":"zsh"},{"id":2,"app":"Terminal","bundle_id":"COM.APPLE.TERMINAL","title":"top"},{"id":3,"app":"Bare","bundle_id":"","title":"x"}],"apps":[{"id":"com.agilebits.onepassword","name":"1Password"}],"audio_apps":[{"id":"app:9","name":"MusicOnly","bundle_id":"com.example.MusicOnly"}]}"#)?)
+    let hc = choices(m, "hide:")
+    assert hc.len() == 2 && hc[0].value == js("com.agilebits.onepassword") && hc[1].value == js("com.apple.Terminal")
+    assert !(hc.any { c => c.label.contains("MusicOnly") })
+    for os in ["linux", "windows"] {
+        m.engine_os = os.clone()
+        let _ = update(mut m, .Form(.Typed { to: "find:", text: "apps left out" }))
+        assert !m.set.shows("app") && !m.set.hit_pages[Page.Cover.ix()]
+    }
+    m.engine_os = "macos"
+    let _ = update(mut m, .Form(.Typed { to: "find:", text: "" }))
+    let _ = update(mut m, .Form(.Typed { to: "diagx:hide-app", text: " com.apple.Notes " }))
+    let hide_out = update(mut m, .DiagX(.HideApp))
+    assert params_of(hide_out, "hide_app").encode() == r#"{"app":"com.apple.Notes"}"# && m.diagx.hide_app.is_empty()
+
+    // Cover scene picker disables screen- and camera-exposing scenes and skips them on Choose/Step.
+    let _ = update(mut m, .Settings)
+    let _ = update(mut m, .Set(.Page(.Cover)))
+    let sc = choices(m, "set:cover/scene")
+    assert (sc.find { c => c.value == js("live") }) is .Some(lv) && lv.disabled && lv.label.contains("shows a screen")
+    assert (sc.find { c => c.value == js("camera") }) is .Some(cm) && cm.disabled && cm.label.contains("shows a camera")
+    assert (sc.find { c => c.value == js("brb") }) is .Some(br) && !br.disabled
+    let _ = update(mut m, .Form(.Open { to: "set:cover/scene", x: 0.0, y: 0.0, w: 200.0 }))
+    let live_ix = (sc.find_index { c => c.value == js("live") }) ?? 0
+    let _ = update(mut m, .Form(.Choose(live_ix)))
+    assert !m.set.dirty && m.pick.is_some()
+    let _ = update(mut m, .Form(.Shut))
+
+    // Dirty-draft guard: reopening Settings keeps unsaved edits; opening DiagX is refused while dirty.
+    let _ = update(mut m, .Form(.Typed { to: "set:name", text: "Renamed Show" }))
+    assert m.set.dirty
+    let _ = update(mut m, .Settings)
+    assert m.set.dirty && plain(look_up(m.set.draft, "name")) == "Renamed Show"
+    let _ = update(mut m, .DiagX(.Open("checks")))
+    assert m.sheet is .Settings && m.set.failed.contains("Apply or cancel")
+    let _ = update(mut m, .Set(.Cancel))
+
+    // W2: OBS error is surfaced (not swallowed as empty), and import sends c.file + c.profile.
+    let _ = update(mut m, .Settings)
+    let _ = update(mut m, .Set(.Page(.General)))
+    m.pending.clear()
+    let oid = m.next_id
+    let _ = update(mut m, call_msg("obs_discover", jo([])))
+    let _ = update(mut m, .Reply("{\"id\":$oid,\"error\":{\"code\":-32002,\"message\":\"folder: outside shared folders\"}}"))
+    assert m.diagx.obs_error.contains("outside shared folders") && m.diagx.obs_checked
+    let _ = update(mut m, .Form(.Put { to: "obs:key", value: jn(true) }))
+    let imp = params_of(update(mut m, .Form(.Put { to: "obs:import", value: jo([("name", js("My Show!")), ("file", js("/obs/basic/scenes/My_Show.json")), ("profile", js("/obs/basic/profiles/Main"))]) })), "library_import_obs")
+    assert isocast.proto.text(imp, "collection", "") == "/obs/basic/scenes/My_Show.json"
+    assert isocast.proto.text(imp, "profile", "") == "/obs/basic/profiles/Main"
+    assert isocast.proto.flag(imp, "stream_key", false) && isocast.proto.flag(imp, "switch", false)
+
+    // Library: New sends no copy_of + switch: true; Duplicate sends copy_of + switch: true.
+    m.pending.clear()
+    let _ = update(mut m, .Set(.Name { what: "collection:+", name: "Fresh" }))
+    let nc = params_of(update(mut m, .Set(.Named)), "library_create")
+    assert isocast.proto.get(nc, "copy_of").is_null() && isocast.proto.flag(nc, "switch", false)
+    m.pending.clear()
+    let _ = update(mut m, .Set(.Name { what: "collection:=default", name: "Copy" }))
+    let dc = params_of(update(mut m, .Set(.Named)), "library_create")
+    assert isocast.proto.text(dc, "copy_of", "") == "default" && isocast.proto.flag(dc, "switch", false)
+
+    // C4: virtual camera unavailable_reason, v4l2loopback command extraction, and explicit-null target patch.
+    m.engine_os = "windows"
+    assert !diag_vcam_unavailable(m, jo([("state", js("stopped")), ("transport", js("shm-win")), ("removable", jn(false))]), false).is_empty()
+    let cmd = diag_vcam_command("No v4l2loopback camera device. Install it, then run: sudo modprobe v4l2loopback exclusive_caps=1")
+    assert cmd == "sudo modprobe v4l2loopback exclusive_caps=1"
+    m.engine_os = "linux"
+    m.pending.clear()
+    let vp = isocast.proto.get(params_of(update(mut m, .Form(.Put { to: "diagx:vcam/target", value: js("scene") })), "apply"), "patch")
+    assert isocast.proto.text(look_up(vp, "virtual_camera"), "target", "") == "scene"
+    assert !isocast.proto.text(look_up(vp, "virtual_camera"), "scene", "").is_empty()
+    assert look_up(vp, "virtual_camera").encode().contains("\"source\":null")
+
+    // T2: doctor severity colors distinguish ok (green), warning (amber), problem (red).
+    let pal = dark()
+    assert diag_check_severity("ok", pal).1 == pal.green_ink
+    assert diag_check_severity("warning", pal).1 == pal.amber_ink
+    assert diag_check_severity("problem", pal).1 == pal.red_ink
+
+    // T3: bug report blocks sensitive descriptions and discards leaking report_file pages.
+    assert !diag_has_secret_token("live_media and live_audio are fine")
+    assert diag_has_secret_token("key is live\u{5f}123456\u{5f}abcdef")
+    assert diag_desc_sensitive(m, "see https://example.com/secret")
+    assert diag_desc_sensitive(m, "saved in /home/alex/clip.mov")
+    assert !diag_desc_sensitive(m, "Recording stopped after two minutes.")
+    assert diag_page_leaks("prefix live_123", "45_abcdef", false)
+    assert !diag_page_leaks("token=[red", "acted]", false)
+
+    // T4: ISO off clears sources[].iso and preserves ids in recording.iso.sources; vertical is in file_encoders.
+    let d = demo()
+    d.raw = isocast.proto.setup_patch(d.raw, isocast.proto.parse_json(r#"{"vertical":{"width":1080,"height":1920,"recording":{"enabled":true}}}"#)?)
+    let _ = update(mut d, .Settings)
+    assert file_encoders(d.set.draft).contains("vertical/recording/encoder")
+    assert diag_recorded_canvases(d.set.draft).any { x => x.0 == "vertical" && x.1 == "vertical" }
+    assert diag_iso_on(d.set.draft) && own_ids(d.set.draft) == ["display", "camera"]
+    let _ = update(mut d, .Form(.Put { to: "set:recording/iso/enabled", value: jn(false) }))
+    assert !diag_iso_on(d.set.draft) && own_ids(d.set.draft).is_empty()
+    assert !isocast.proto.flag(look_up(d.set.draft, "sources@camera"), "iso", true)
+    assert isocast.proto.strings(look_up(d.set.draft, "recording/iso/sources")).contains("camera")
+
+    // T4: Stream extra canvas key tag, OSC port/TCP, WS one-time password copy.
+    let _ = update(mut m, .Set(.Page(.Advanced)))
+    m.set.once = "once-secret-pw"
+    let cp = update(mut m, .DiagX(.CopyOnce))
+    assert cp.len() == 1 && cp[0] is .Copy(t) && t == "once-secret-pw" && m.diagx.copied_tag == "once"
+    m.pending.clear()
+    learn(mut m, "osc_status", jo([("enabled", jn(false)), ("port", jn(9001u64))]))
+    let _ = update(mut m, .Form(.Put { to: "diagx:osc-port", value: jn(9123u64) }))
+    let _ = update(mut m, .Form(.Put { to: "diagx:osc-tcp", value: jn(true) }))
+    let osc = params_of(update(mut m, .Set(.Osc)), "osc_enable")
+    assert isocast.proto.number(osc, "port", 0) == 9123 && isocast.proto.flag(osc, "tcp", false)
+
+    // T1: Stream Optimize button dispatches Msg.GuideX(.Optimize) without calling optimize RPC.
+    provide { std.sys.Host } {
+        let sm = live_model()
+        sm.caps = ["tune", "optimize"]
+        let _ = update(mut sm, .Settings)
+        let _ = update(mut sm, .Set(.Page(.Stream)))
+        sm.pending.clear()
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(8192, 1100.0, 680.0)
+        settle(mut w, sm, mut sh)
+        let btn = settings_body(.Stream).child("tune").child("apply")
+        assert click(mut w, mut sm, mut sh, btn)
+        assert sm.sheet is .Wizard && sm.guidex.page is .Goal && !(sm.pending.any { x => x.method == "optimize" })
+    }
+}
+
+test "every Settings page and diag screen lays out cleanly at 1100x680" {
+    provide { std.sys.Host } {
+        let sh = ui.FakeShell {}
+        for g in PAGES {
+            let m = demo()
+            m.engine_os = "macos"
+            let _ = update(mut m, .Settings)
+            let _ = update(mut m, .Set(.Page(g)))
+            let w = ui.Scene.open<Msg>(8192, 1100.0, 680.0)
+            settle(mut w, m, mut sh)
+            assert findings(w) == 0
+        }
+        let screens: Vec<(str, Model)> = []
+        diag_screens(mut screens)
+        let total = 0u64
+        for (name, m) in move screens {
+            let w = ui.Scene.open<Msg>(8192, 1100.0, 680.0)
+            settle(mut w, m, mut sh)
+            let bad = findings(w)
+            if bad != 0 { std.sys.Stdio.eprintln("1100x680 failed: $name ($bad)"); total += bad }
+        }
+        assert total == 0
+    }
+}
+
+test "p80 round 2 guards: secrets, osc, plugin review, reconnect, library delete, drop cleanup, wrap" {
+    provide { std.sys.Host } {
+        // Blocker 3: unapplied service/server edits block ClearSecret and SendSecret; clean passes explicit server.
+        let m = demo()
+        m.mode = .Live
+        m.connected = true
+        m.raw = isocast.proto.merge_patch(m.raw, jo([("stream", jo([("service", js("twitch")), ("server", js("rtmps://live.example/app"))]))]))
+        let _ = update(mut m, .Settings)
+        let _ = update(mut m, .Set(.Page(.Stream)))
+        let _ = update(mut m, .Form(.Put { to: "set:stream/service", value: js("youtube") }))
+        m.pending.clear()
+        let _ = update(mut m, .Set(.ClearSecret))
+        assert !(m.pending.any { x => x.method == "stream_key_clear" }) && !m.set.failed.is_empty()
+        type_secret(mut m, "yt-secret-123456")
+        m.set.failed = ""
+        let _ = update(mut m, .Set(.SendSecret))
+        assert !(m.pending.any { x => x.method == "stream_key_set" }) && !m.set.secret.is_empty() && !m.set.failed.is_empty()
+        // Clearing server in draft also counts as dirty.
+        let _ = update(mut m, .Form(.Put { to: "set:stream/service", value: js("twitch") }))
+        let _ = update(mut m, .Form(.Put { to: "set:stream/server", value: .Null }))
+        type_secret(mut m, "tw-secret-123456")
+        m.set.failed = ""
+        let _ = update(mut m, .Set(.SendSecret))
+        assert !(m.pending.any { x => x.method == "stream_key_set" }) && !m.set.failed.is_empty()
+
+        // Blocker 4: OSC port/TCP edits stay local when OSC is enabled with an external allowlist.
+        let om = demo()
+        om.mode = .Live
+        om.connected = true
+        let _ = update(mut om, .Settings)
+        let _ = update(mut om, .Set(.Page(.Advanced)))
+        om.caps = ["osc_status", "osc_enable", "osc_disable"]
+        learn(mut om, "osc_status", jo([("enabled", jn(true)), ("port", jn(9000u64)), ("tcp", jn(false))]))
+        om.set.osc_sent = []
+        om.pending.clear()
+        let _ = update(mut om, .Form(.Put { to: "diagx:osc-port", value: jn(9001u64) }))
+        assert !(om.pending.any { x => x.method == "osc_enable" }) && om.diagx.osc_port == 9001 && !om.set.failed.is_empty()
+        om.set.failed = ""
+        let _ = update(mut om, .Form(.Put { to: "diagx:osc-tcp", value: jn(true) }))
+        assert !(om.pending.any { x => x.method == "osc_enable" }) && om.diagx.osc_tcp && !om.set.failed.is_empty()
+
+        // Blocker 5 + NB4 + NB5: PluginInstall blocked when remote; OBS import forces stream_key=false when remote; diag_hello clears stale state.
+        let pm = demo()
+        pm.mode = .Live
+        pm.connected = true
+        pm.remote_engine = true
+        pm.diagx.plugin_pending = jo([("id", js("p")), ("name", js("P")), ("path", js("/p")), ("grant", jo([("methods", ja([]))])), ("has_process", jn(true)), ("audio_filters", jn(2u64))])
+        pm.pending.clear()
+        let _ = update(mut pm, .DiagX(.PluginInstall))
+        assert !(pm.pending.any { x => x.method == "plugin_add" })
+        pm.set.obs_key = true
+        let ocmds: Vec<Cmd> = []
+        diag_obs_import_collection(mut pm, mut ocmds, jo([("file", js("/obs/a.json")), ("profile", js("Main"))]))
+        assert (ocmds.any { c => c is .Call { method, params, .. } && method == "library_import_obs" && !isocast.proto.flag(params, "stream_key", true) })
+        pm.diagx.obs_error = "old"
+        pm.diagx.obs_report = jo([("ok", jn(true))])
+        pm.diagx.report = jo([("preview_id", js("x"))])
+        let hcmds: Vec<Cmd> = []
+        diag_hello(mut pm, mut hcmds)
+        assert pm.diagx.plugin_pending.is_null() && pm.diagx.obs_report.is_null() && pm.diagx.obs_error.is_empty() && pm.diagx.report.is_null()
+
+        // Blocker 5: plugin-confirm card with has_process + audio_filters lays out cleanly.
+        let pcm = demo()
+        let _ = update(mut pcm, .Settings)
+        let _ = update(mut pcm, .Set(.Page(.Advanced)))
+        pcm.diagx.plugin_pending = jo([("id", js("p")), ("name", js("Helper")), ("version", js("1.0")), ("path", js("/opt/plugins/helper")), ("grant", jo([("methods", ja([]))])), ("has_process", jn(true)), ("audio_filters", jn(2u64))])
+        let sh = ui.FakeShell {}
+        let pw = ui.Scene.open<Msg>(8192, 1100.0, 680.0)
+        settle(mut pw, pcm, mut sh)
+        assert findings(pw) == 0
+
+        // Blocker 6: General library delete is guarded by dirty draft.
+        let lm = demo()
+        lm.mode = .Live
+        lm.connected = true
+        lm.caps = ["library", "library_delete"]
+        learn(mut lm, "library", jo([("collections", ja([
+            jo([("id", js("default")), ("name", js("Default")), ("current", jn(true))]),
+            jo([("id", js("other")), ("name", js("Other")), ("current", jn(false))]),
+        ]))]))
+        let _ = update(mut lm, .Settings)
+        let _ = update(mut lm, .Set(.Page(.General)))
+        let _ = update(mut lm, .Form(.Put { to: "set:name", value: js("Dirty") }))
+        assert lm.set.dirty
+        lm.pending.clear()
+        let lw = ui.Scene.open<Msg>(8192, 1280.0, 800.0)
+        settle(mut lw, lm, mut sh)
+        assert click(mut lw, mut lm, mut sh, settings_body(.General).child("library").child("collection").child("delete"))
+        assert lm.set.ask.is_empty() && lm.set.failed == "Apply or cancel your changes first"
+        assert !(lm.pending.any { x => x.method == "library_delete" })
+
+        // NB2: live extra-destination width edit does not mutate m.raw before reply.
+        let dm = demo()
+        dm.mode = .Live
+        dm.connected = true
+        dm.raw = isocast.proto.merge_patch(dm.raw, jo([("stream", jo([("service", js("twitch")), ("destinations", ja([jo([("id", js("yt")), ("service", js("youtube")), ("width", jn(1280u64)), ("height", jn(720u64))])]))]))]))
+        let _ = update(mut dm, .Settings)
+        let _ = update(mut dm, .Form(.Put { to: "dest:yt/width", value: jn(999u64) }))
+        assert isocast.proto.number(look_up(dm.raw, "stream/destinations@yt"), "width", 0) == 1280
+
+        // NB6: CopyLogs reports when blocked by a secret token.
+        let cm = demo()
+        cm.diagx.log_rows = [jo([("level", js("ghp_example")), ("target", js("net")), ("message", js("ok"))])]
+        let ccmds = update(mut cm, .DiagX(.CopyLogs))
+        assert ccmds.is_empty() && !cm.diagx.copy_note.is_empty()
+
+        // NB8: LibSave ignored when offline.
+        let lsm = demo()
+        lsm.mode = .Live
+        lsm.connected = false
+        lsm.diagx.lib_naming = "collection:+"
+        lsm.diagx.lib_name = "Offline"
+        let _ = update(mut lsm, .DiagX(.LibSave))
+        assert lsm.diagx.lib_naming == "collection:+"
+
+        // NB9: diag_soft_wrap prefers breaking after comma/colon over mid-number.
+        let wrapped = diag_soft_wrap(r#"{"a":"bbbbbbbbbbbb","height":1080,"fps":60}"#, 30)
+        assert !wrapped.contains("1\n080") && wrapped.contains("1080")
+
+        // Blocker 2: drop_scene and drop_source clear virtual_camera and recording.iso.source_audio.
+        let em = demo()
+        let sc_id = em.scenes[1].id.clone()
+        em.raw = isocast.proto.merge_patch(em.raw, jo([("virtual_camera", jo([("target", js("scene")), ("scene", js(sc_id))]))]))
+        let eout: Vec<Cmd> = []
+        drop_scene(mut em, mut eout, sc_id)
+        assert isocast.proto.text(look_up(em.raw, "virtual_camera"), "target", "") == "program"
+        assert look_up(em.raw, "virtual_camera/scene").is_null()
+        let s0 = isocast.proto.text(rows_of(em.raw, "sources")[0], "id", "")
+        let s1 = isocast.proto.text(rows_of(em.raw, "sources")[1], "id", "")
+        em.raw = isocast.proto.merge_patch(em.raw, jo([
+            ("virtual_camera", jo([("target", js("source")), ("source", js(s0))])),
+            ("recording", jo([("iso", jo([("source_audio", jo([(s0.clone(), ja([js(s1)])), (s1.clone(), ja([js(s0)]))]))]))])),
+        ]))
+        // Remove s0 from all scenes except at most one so drop_source deletes the source itself.
+        let scs = rows_of(em.raw, "scenes")
+        let keep_scs: Vec<std.json.Value> = []
+        for sc in scs {
+            let its = [it.clone() for it in rows_of(sc, "items") if isocast.proto.text(it, "source", "") != s0]
+            keep_scs.push(isocast.proto.merge_patch(sc, jo([("items", ja(its))])))
+        }
+        em.raw = isocast.proto.merge_patch(em.raw, jo([("scenes", ja(keep_scs))]))
+        drop_source(mut em, mut eout, s0)
+        assert look_up(em.raw, "sources@$s0").is_null()
+        assert isocast.proto.text(look_up(em.raw, "virtual_camera"), "target", "") == "program"
+        assert look_up(em.raw, "recording/iso/source_audio/$s0").is_null()
+        assert look_up(em.raw, "recording/iso/source_audio/$s1").is_null()
+    }
+}

@@ -1,0 +1,998 @@
+namespace isocastd_core
+
+// Serialization, per-collection persistence (`collections/<id>.slides.json`),
+// Cover-guarded `slides.*` data-store publishing, and person-only file I/O.
+
+priv const DECK_FILE_LIMIT: u64 = 2097152
+priv const DECK_CARD_TEXT_LIMIT: u64 = 512
+priv const DECK_CARDS_TOTAL_LIMIT: u64 = 262144
+priv const DECK_MAX_SERVICE_CUES: u64 = 4096
+priv const DECK_DATA_TEXT_LIMIT: u64 = 16384
+priv const DECK_NAME_LIMIT: u64 = 160
+priv const DECK_COPYRIGHT_LIMIT: u64 = 512
+priv const DECK_MSG_LIMIT: u64 = 512
+priv const DECK_ID_LIMIT: u64 = 64
+
+priv const DECK_KEY_AUDIENCE: str = "slides.audience"
+priv const DECK_KEY_FOOTER: str = "slides.audience.footer"
+priv const DECK_KEY_LOWER: str = "slides.lower_third"
+priv const DECK_KEY_STAGE: str = "slides.stage"
+priv const DECK_KEY_STAGE_CUR: str = "slides.stage.current"
+priv const DECK_KEY_STAGE_NEXT: str = "slides.stage.next"
+priv const DECK_KEY_STAGE_NOTES: str = "slides.stage.notes"
+priv const DECK_KEY_STAGE_MSG: str = "slides.stage.message"
+priv const DECK_KEY_LAYER: str = "slides.layer"
+
+priv fn deck_data_keys() -> [str; 9] {
+    [DECK_KEY_AUDIENCE, DECK_KEY_FOOTER, DECK_KEY_LOWER, DECK_KEY_STAGE, DECK_KEY_STAGE_CUR,
+     DECK_KEY_STAGE_NEXT, DECK_KEY_STAGE_NOTES, DECK_KEY_STAGE_MSG, DECK_KEY_LAYER]
+}
+
+priv fn deck_file_path(dir: str, collection: str) -> str {
+    if dir.is_empty() || collection.is_empty() || collection == "." || collection == ".." { return "" }
+    if collection.contains("/") || collection.contains("\\") || collection.contains("\0") { return "" }
+    "$dir/collections/$collection.slides.json"
+}
+
+priv fn deck_strip_bom(text: str) -> str {
+    if text.len() >= 3 && text.byte(0) == 0xefu8 && text.byte(1) == 0xbbu8 && text.byte(2) == 0xbfu8 {
+        return text[3..].clone()
+    }
+    text.clone()
+}
+
+priv fn deck_valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > DECK_ID_LIMIT { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn deck_next_id(entries: [DeckEntry], mut counter: u64) -> str {
+    loop {
+        if counter == 0 { counter = 1 }
+        let cand = "item-$counter"
+        counter += 1
+        if !(entries.any { e => e.id == cand }) { return cand }
+    }
+}
+
+priv fn deck_slides_err(field: str, e: slides.Error) -> isocast.proto.RpcError {
+    let msg = match e {
+        .TooLarge => "$field: exceeds maximum size of ${slides.MAX_TEXT} bytes",
+        .TooManySlides => "$field: exceeds maximum of ${slides.MAX_SLIDES} slides",
+        .TooManyItems => "$field: exceeds maximum of ${slides.MAX_ITEMS} items",
+        .InvalidText => "$field: contains invalid control characters or exceeds field length",
+        .InvalidDeck => "$field: expected at least one non-empty slide with valid sections and chords",
+        .InvalidPosition => "$field: position is out of range",
+        .InvalidLines => "$field: line count must be at least 1",
+        .InvalidJson => "$field: invalid JSON",
+        .UnknownSection { id, valid } => {
+            if valid.is_empty() {
+                "$field: unknown section '$id'; item has no sections"
+            } else {
+                "$field: unknown section '$id'; valid options: ${std.text.join(valid, ", ")}"
+            }
+        },
+    }
+    isocast.proto.invalid(msg)
+}
+
+priv fn deck_check_line(field: str, raw: str, limit: u64) -> str fails { isocast.proto.RpcError } {
+    let trimmed = raw.trim()
+    if trimmed.len() > limit {
+        fail isocast.proto.invalid("$field: at most $limit bytes")
+    }
+    if trimmed.contains("\n") || trimmed.contains("\r") {
+        fail isocast.proto.invalid("$field: expected a single line")
+    }
+    slides.check_plain_text(trimmed) catch { e => fail deck_slides_err(field, e) }
+    trimmed
+}
+
+priv fn deck_first_line(text: str, fallback: str) -> str {
+    for raw in std.text.split_views(text, "\n") {
+        let t = raw.trim()
+        if !t.is_empty() { return truncate_utf8_bytes(t, 64) }
+    }
+    fallback.clone()
+}
+
+priv fn deck_parse_layer_arg(field: str, raw: str) -> slides.Layer fails { isocast.proto.RpcError } {
+    match raw {
+        "live" => .Live,
+        "clear_text" => .ClearText,
+        "clear_all" => .ClearAll,
+        "blackout" => .Blackout,
+        _ => fail isocast.proto.invalid("$field: expected one of live, clear_text, clear_all, blackout"),
+    }
+}
+
+priv fn deck_parse_footer_arg(field: str, raw: str) -> slides.Footer fails { isocast.proto.RpcError } {
+    slides.parse_footer(raw) ?? fail isocast.proto.invalid("$field: expected one of first, last, all, none")
+}
+
+priv fn deck_check_keys(p: std.json.Value, allowed: [str], prefix: str) fails { isocast.proto.RpcError } {
+    if p.is_null() { return }
+    let .Object { keys, .. } = p else { fail isocast.proto.invalid("$prefix: expected an object") }
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        if !(allowed.any { x => x == k }) {
+            let names = [x.clone() for x in allowed]
+            if names.is_empty() {
+                fail isocast.proto.invalid("$prefix.$k: unexpected field; no parameters accepted")
+            }
+            fail isocast.proto.invalid("$prefix.$k: unknown field; valid options: ${std.text.join(names, ", ")}")
+        }
+    }
+}
+
+priv fn deck_opt_str(p: std.json.Value, key: str, field: str) -> Option<str> fails { isocast.proto.RpcError } {
+    let v = isocast.proto.get(p, key)
+    if v.is_null() { return .None }
+    .Some(v.as_str() ?? fail isocast.proto.invalid("$field: expected a string"))
+}
+
+priv fn deck_opt_bool(p: std.json.Value, key: str, field: str) -> Option<bool> fails { isocast.proto.RpcError } {
+    let v = isocast.proto.get(p, key)
+    if v.is_null() { return .None }
+    .Some(v.as_bool() ?? fail isocast.proto.invalid("$field: expected true or false"))
+}
+
+priv fn deck_opt_u64(p: std.json.Value, key: str, field: str) -> Option<u64> fails { isocast.proto.RpcError } {
+    let v = isocast.proto.get(p, key)
+    if v.is_null() { return .None }
+    .Some(v.as_u64() ?? fail isocast.proto.invalid("$field: expected a nonnegative integer"))
+}
+
+priv fn deck_opt_i64(p: std.json.Value, key: str, field: str) -> Option<i64> fails { isocast.proto.RpcError } {
+    let v = isocast.proto.get(p, key)
+    if v.is_null() { return .None }
+    .Some(v.as_i64() ?? fail isocast.proto.invalid("$field: expected an integer"))
+}
+
+priv fn deck_parse_arrangement(v: std.json.Value, field: str) -> slides.Arrangement fails { isocast.proto.RpcError } {
+    if v.is_null() { return slides.Arrangement {} }
+    if !v.is_array() { fail isocast.proto.invalid("$field: expected an array of section ids") }
+    if v.len() > slides.MAX_SLIDES {
+        fail isocast.proto.invalid("$field: exceeds maximum of ${slides.MAX_SLIDES} entries")
+    }
+    let order: Vec<str> = []
+    for row in isocast.proto.items(v) {
+        let s = row.as_str() ?? fail isocast.proto.invalid("$field: expected section id strings")
+        let t = s.trim()
+        if !t.is_empty() { order.push(t) }
+    }
+    slides.Arrangement { order }
+}
+
+priv fn deck_parse_entry(raw: std.json.Value, at: str, forced_id: str, existing: [DeckEntry], mut counter: u64)
+    -> DeckEntry fails { isocast.proto.RpcError } {
+    if !raw.is_object() { fail isocast.proto.invalid("$at: expected an object") }
+    deck_check_keys(raw, [
+        "id", "kind", "title", "format", "text", "deck", "reference",
+        "artist", "key", "ccli", "copyright", "footer", "arrangement",
+    ], at)?
+    let kind = deck_opt_str(raw, "kind", "$at.kind")? ??
+        fail isocast.proto.invalid("$at.kind: expected one of song, scripture, announcement, blank, header")
+    let id = if !forced_id.is_empty() {
+        forced_id.clone()
+    } else if deck_opt_str(raw, "id", "$at.id")? is .Some(given) && !given.is_empty() {
+        if !deck_valid_id(given) {
+            fail isocast.proto.invalid("$at.id: expected 1..64 ASCII letters, digits, '_' or '-'")
+        }
+        if existing.any({ e => e.id == given }) {
+            fail isocast.proto.invalid("$at.id: duplicate item id '$given'")
+        }
+        given
+    } else {
+        deck_next_id(existing, mut counter)
+    }
+    let title_in = match deck_opt_str(raw, "title", "$at.title")? {
+        .Some(t) => deck_check_line("$at.title", t, DECK_NAME_LIMIT)?,
+        .None => "",
+    }
+    let has_title = !isocast.proto.get(raw, "title").is_null()
+    match kind {
+        "song" => {
+            let deck_val = isocast.proto.get(raw, "deck")
+            let text_opt = deck_opt_str(raw, "text", "$at.text")?
+            let fmt_in = deck_opt_str(raw, "format", "$at.format")? ?? "auto"
+            if !(fmt_in is "auto" | "chordpro" | "plain") {
+                fail isocast.proto.invalid("$at.format: expected one of auto, chordpro, plain")
+            }
+            let (d, fmt) = if !deck_val.is_null() && text_opt.is_some() {
+                fail isocast.proto.invalid("$at: give either deck or text, not both")
+            } else if !deck_val.is_null() {
+                let parsed = slides.from_json(deck_val.encode()) catch { e => fail deck_slides_err("$at.deck", e) }
+                let resolved = if fmt_in == "auto" {
+                    if parsed.has_chords() { "chordpro" } else { "plain" }
+                } else { fmt_in.clone() }
+                (parsed, resolved)
+            } else if text_opt is .Some(body) {
+                if body.len() > slides.MAX_TEXT + 3 { fail deck_slides_err("$at.text", .TooLarge) }
+                let clean = deck_strip_bom(body)
+                if clean.len() > slides.MAX_TEXT { fail deck_slides_err("$at.text", .TooLarge) }
+                let use_cp = match fmt_in {
+                    "chordpro" => true,
+                    "plain" => false,
+                    _ => slides.looks_like_chordpro(clean),
+                }
+                let parsed = match (if use_cp { try slides.parse_chordpro(clean) } else { try slides.parse(clean) }) {
+                    .Ok(v) => v,
+                    .Err(e) => fail deck_slides_err("$at.text", e),
+                }
+                parsed.footer = .First
+                (parsed, if use_cp { "chordpro" } else { "plain" })
+            } else {
+                fail isocast.proto.invalid("$at: song requires text or deck")
+            }
+            if has_title && !title_in.is_empty() { d.meta.title = title_in.clone() }
+            if deck_opt_str(raw, "artist", "$at.artist")? is .Some(v) { d.meta.artist = deck_check_line("$at.artist", v, DECK_NAME_LIMIT)? }
+            if deck_opt_str(raw, "key", "$at.key")? is .Some(v) { d.meta.key = deck_check_line("$at.key", v, 32)? }
+            if deck_opt_str(raw, "ccli", "$at.ccli")? is .Some(v) { d.meta.ccli = deck_check_line("$at.ccli", v, 64)? }
+            if deck_opt_str(raw, "copyright", "$at.copyright")? is .Some(v) { d.meta.copyright = deck_check_line("$at.copyright", v, DECK_COPYRIGHT_LIMIT)? }
+            d.meta.artist = deck_check_line("$at.artist", d.meta.artist, DECK_NAME_LIMIT)?
+            d.meta.key = deck_check_line("$at.key", d.meta.key, 32)?
+            d.meta.ccli = deck_check_line("$at.ccli", d.meta.ccli, 64)?
+            d.meta.copyright = deck_check_line("$at.copyright", d.meta.copyright, DECK_COPYRIGHT_LIMIT)?
+            if deck_opt_str(raw, "footer", "$at.footer")? is .Some(v) { d.footer = deck_parse_footer_arg("$at.footer", v)? }
+            let arr = deck_parse_arrangement(isocast.proto.get(raw, "arrangement"), "$at.arrangement")?
+            let _ = arr.expand(d) catch { e => fail deck_slides_err("$at.arrangement", e) }
+            let title = if !title_in.is_empty() { title_in }
+                else if !d.meta.title.trim().is_empty() { truncate_utf8_bytes(d.meta.title.trim(), DECK_NAME_LIMIT) }
+                else { "Untitled song" }
+            if d.meta.title.is_empty() { d.meta.title = title.clone() }
+            DeckEntry { id, title, format: fmt, item: .Song(move d, move arr) }
+        },
+        "scripture" => {
+            let ref_raw = deck_opt_str(raw, "reference", "$at.reference")? ?? ""
+            let reference = deck_check_line("$at.reference", ref_raw, 64)?
+            if reference.is_empty() { fail isocast.proto.invalid("$at.reference: give a scripture reference (at most 64 bytes)") }
+            let body_raw = deck_opt_str(raw, "text", "$at.text")? ?? fail isocast.proto.invalid("$at.text: give the passage text")
+            if body_raw.len() > slides.MAX_TEXT + 3 { fail deck_slides_err("$at.text", .TooLarge) }
+            let body = deck_strip_bom(body_raw).replace("\r\n", "\n").replace("\r", "\n")
+            if body.trim().is_empty() { fail isocast.proto.invalid("$at.text: give the passage text") }
+            slides.check_plain_text(body) catch { e => fail deck_slides_err("$at.text", e) }
+            let title = if !title_in.is_empty() { title_in } else { reference.clone() }
+            DeckEntry { id, title, format: "plain", item: .Scripture(reference, body) }
+        },
+        "announcement" => {
+            let body_raw = deck_opt_str(raw, "text", "$at.text")? ?? fail isocast.proto.invalid("$at.text: give the announcement text")
+            if body_raw.len() > slides.MAX_TEXT + 3 { fail deck_slides_err("$at.text", .TooLarge) }
+            let body = deck_strip_bom(body_raw).replace("\r\n", "\n").replace("\r", "\n")
+            if body.trim().is_empty() { fail isocast.proto.invalid("$at.text: give the announcement text") }
+            slides.check_plain_text(body) catch { e => fail deck_slides_err("$at.text", e) }
+            let title = if !title_in.is_empty() { title_in } else { deck_first_line(body, "Announcement") }
+            DeckEntry { id, title, format: "plain", item: .Announcement(body) }
+        },
+        "blank" => {
+            let title = if !title_in.is_empty() { title_in } else { "Blank" }
+            DeckEntry { id, title, format: "plain", item: .Blank }
+        },
+        "header" => {
+            let label = if !title_in.is_empty() { title_in }
+                else { deck_check_line("$at.text", deck_opt_str(raw, "text", "$at.text")? ?? "", DECK_NAME_LIMIT)? }
+            if label.is_empty() { fail isocast.proto.invalid("$at.title: give a header title") }
+            DeckEntry { id, title: label.clone(), format: "plain", item: .Header(label) }
+        },
+        _ => fail isocast.proto.invalid("$at.kind: unknown kind '$kind'; expected one of song, scripture, announcement, blank, header"),
+    }
+}
+
+priv fn deck_build_order(entries: [DeckEntry]) -> slides.ServiceOrder fails { isocast.proto.RpcError } {
+    let order = slides.ServiceOrder.new()
+    let total_cues = 0u64
+    for i in 0..entries.len() {
+        order.push(entries[i].item.clone()) catch { e => fail deck_slides_err("items[$i]", e) }
+        total_cues += order.slide_count(i)
+        if total_cues > DECK_MAX_SERVICE_CUES {
+            fail isocast.proto.invalid("service: exceeds maximum of $DECK_MAX_SERVICE_CUES total slides")
+        }
+    }
+    order
+}
+
+priv fn deck_rebuild_presenter(doc: DeckDoc, want_item: u64, want_slide: u64, want_page: u64)
+    -> (slides.ServiceOrder, Option<slides.Presenter>) fails { isocast.proto.RpcError } {
+    let order = deck_build_order(doc.entries.view_of())?
+    if !order.has_playable() { return (order, .None) }
+    let p = slides.Presenter.new(order.clone()) catch { e => fail deck_slides_err("service", e) }
+    if want_item < order.len() && order.slide_count(want_item) > 0 {
+        let sl = std.num.min(want_slide, order.slide_count(want_item) - 1)
+        p.go(want_item, sl) catch { e => fail deck_slides_err("state", e) }
+        if sl == want_slide && want_page > 0 {
+            p.set_lower_page(want_page) ?? ()
+        }
+    } else if order.first_playable_near(want_item) is .Some(ni) {
+        p.go(ni, 0) catch { e => fail deck_slides_err("state", e) }
+    }
+    p.set_layer(doc.layer)
+    p.set_chords(doc.chords, doc.transpose)
+    p.set_stage_message(if doc.message.is_empty() { .None } else { .Some(doc.message.clone()) })
+    (order, .Some(p))
+}
+
+priv fn deck_parse_doc(raw: std.json.Value, field: str) -> (DeckDoc, slides.ServiceOrder, Option<slides.Presenter>)
+    fails { isocast.proto.RpcError } {
+    if !raw.is_object() { fail isocast.proto.invalid("$field: expected a service object") }
+    deck_check_keys(raw, ["version", "name", "items", "state"], field)?
+    let ver = deck_opt_u64(raw, "version", "$field.version")? ?? 1u64
+    if ver != 1 { fail isocast.proto.invalid("$field.version: expected 1") }
+    let name_raw = deck_opt_str(raw, "name", "$field.name")? ?? "Service"
+    let name = deck_check_line("$field.name", name_raw, DECK_NAME_LIMIT)?
+    let items_val = isocast.proto.get(raw, "items")
+    if !items_val.is_null() && !items_val.is_array() {
+        fail isocast.proto.invalid("$field.items: expected an array")
+    }
+    let rows = isocast.proto.items(items_val)
+    if rows.len() > slides.MAX_ITEMS {
+        fail isocast.proto.invalid("$field.items: exceeds maximum of ${slides.MAX_ITEMS} items")
+    }
+    let entries: Vec<DeckEntry> = []
+    let counter = 1u64
+    for i in 0..rows.len() {
+        let entry = deck_parse_entry(rows[i], "$field.items[$i]", "", entries.view_of(), mut counter)?
+        entries.push(move entry)
+    }
+    let st = isocast.proto.get(raw, "state")
+    let want_item = 0u64
+    let want_slide = 0u64
+    let want_page = 0u64
+    let layer = slides.Layer.Live
+    let chords = true
+    let transpose = 0i32
+    let message = ""
+    if !st.is_null() {
+        deck_check_keys(st, ["item", "slide", "page", "layer", "chords", "transpose", "message"], "$field.state")?
+        want_item = deck_opt_u64(st, "item", "$field.state.item")? ?? 0u64
+        want_slide = deck_opt_u64(st, "slide", "$field.state.slide")? ?? 0u64
+        want_page = deck_opt_u64(st, "page", "$field.state.page")? ?? 0u64
+        if deck_opt_str(st, "layer", "$field.state.layer")? is .Some(ls) {
+            layer = if ls == "logo" { .ClearText } else { deck_parse_layer_arg("$field.state.layer", ls)? }
+        }
+        chords = deck_opt_bool(st, "chords", "$field.state.chords")? ?? true
+        if deck_opt_i64(st, "transpose", "$field.state.transpose")? is .Some(tr) {
+            if tr < -11 || tr > 11 { fail isocast.proto.invalid("$field.state.transpose: expected -11 to 11") }
+            transpose = tr.to_i32()
+        }
+        if deck_opt_str(st, "message", "$field.state.message")? is .Some(msg) {
+            message = deck_check_line("$field.state.message", msg, DECK_MSG_LIMIT)?
+        }
+    }
+    let doc = DeckDoc {
+        name: if name.is_empty() { "Service" } else { name },
+        entries,
+        next_id: counter,
+        layer,
+        chords,
+        transpose,
+        message,
+    }
+    let (order, pres) = deck_rebuild_presenter(doc, want_item, want_slide, want_page)?
+    let encoded = deck_encode_doc(doc, pres)
+    if encoded.len() >= DECK_FILE_LIMIT {
+        fail isocast.proto.invalid("$field: service exceeds maximum size of $DECK_FILE_LIMIT bytes")
+    }
+    (doc, order, pres)
+}
+
+priv fn deck_state_json(doc: DeckDoc, pres: Option<slides.Presenter>) -> std.json.Value {
+    let (item, slide, page) = match pres {
+        .Some(p) => { let pos = p.position(); (pos.0, pos.1, p.lower_page()) },
+        .None => (0u64, 0u64, 0u64),
+    }
+    isocast.proto.object([
+        ("item", isocast.proto.value(item)),
+        ("slide", isocast.proto.value(slide)),
+        ("page", isocast.proto.value(page)),
+        ("layer", isocast.proto.string(slides.layer_name(doc.layer))),
+        ("chords", isocast.proto.value(doc.chords)),
+        ("transpose", isocast.proto.value(doc.transpose)),
+        ("message", isocast.proto.string(doc.message)),
+    ])
+}
+
+priv fn deck_encode_entry_saved(e: DeckEntry) -> std.json.Value {
+    let out = std.json.object()
+    out.push("id", isocast.proto.string(e.id))
+    out.push("title", isocast.proto.string(e.title))
+    match e.item {
+        .Song(d, a) => {
+            out.push("kind", isocast.proto.string("song"))
+            out.push("format", isocast.proto.string(e.format))
+            out.push("deck", std.json.Value.parse(slides.to_json(d)) ?? isocast.proto.object([]))
+            out.push("arrangement", isocast.proto.value(a.order))
+        },
+        .Scripture(reference, body) => {
+            out.push("kind", isocast.proto.string("scripture"))
+            out.push("reference", isocast.proto.string(reference))
+            out.push("text", isocast.proto.string(body))
+        },
+        .Announcement(body) => {
+            out.push("kind", isocast.proto.string("announcement"))
+            out.push("text", isocast.proto.string(body))
+        },
+        .Blank => out.push("kind", isocast.proto.string("blank")),
+        .Header(_) => out.push("kind", isocast.proto.string("header")),
+    }
+    out.finish()
+}
+
+priv fn deck_encode_doc(doc: DeckDoc, pres: Option<slides.Presenter>) -> str {
+    let rows = [deck_encode_entry_saved(e) for e in doc.entries]
+    isocast.proto.object([
+        ("version", isocast.proto.value(1u64)),
+        ("name", isocast.proto.string(doc.name)),
+        ("items", isocast.proto.array(rows)),
+        ("state", deck_state_json(doc, pres)),
+    ]).encode()
+}
+
+priv fn deck_encode_entry_view(e: DeckEntry, order: slides.ServiceOrder, idx: u64, mut card_budget: u64) -> std.json.Value {
+    let out = std.json.object()
+    out.push("id", isocast.proto.string(e.id))
+    out.push("title", isocast.proto.string(e.title))
+    let cards: Vec<std.json.Value> = []
+    let count = order.slide_count(idx)
+    for k in 0..count {
+        if order.slide(idx, k) is .Some(sl) {
+            let label = if !sl.section.is_empty() { sl.section.clone() }
+                else if e.item is .Announcement(_) { "Announcement" }
+                else if e.item is .Blank { "Blank" }
+                else { "" }
+            let cap = std.num.min(DECK_CARD_TEXT_LIMIT, card_budget)
+            let preview = if sl.text.len() <= cap {
+                sl.text.clone()
+            } else if cap > 3 {
+                let cut = truncate_utf8_bytes(sl.text, cap - 3)
+                "$cut..."
+            } else {
+                ""
+            }
+            card_budget = card_budget.saturating_sub(preview.len())
+            cards.push(isocast.proto.object([
+                ("section", isocast.proto.string(label)),
+                ("text", isocast.proto.string(preview)),
+            ]))
+        }
+    }
+    match e.item {
+        .Song(d, a) => {
+            out.push("kind", isocast.proto.string("song"))
+            out.push("format", isocast.proto.string(e.format))
+            out.push("key", isocast.proto.string(d.meta.key))
+            out.push("artist", isocast.proto.string(d.meta.artist))
+            out.push("ccli", isocast.proto.string(d.meta.ccli))
+            out.push("copyright", isocast.proto.string(d.meta.copyright))
+            out.push("footer", isocast.proto.string(slides.footer_name(d.footer)))
+            out.push("has_chords", isocast.proto.value(d.has_chords()))
+            out.push("arrangement", isocast.proto.value(a.order))
+            let secs: Vec<std.json.Value> = []
+            for sec in d.sections {
+                secs.push(isocast.proto.object([
+                    ("id", isocast.proto.string(sec.id)),
+                    ("label", isocast.proto.string(sec.label)),
+                    ("count", isocast.proto.value(sec.slides.len())),
+                ]))
+            }
+            out.push("sections", isocast.proto.array(secs))
+            out.push("source", isocast.proto.string(slides.format_body(d, e.format == "chordpro")))
+        },
+        .Scripture(reference, body) => {
+            out.push("kind", isocast.proto.string("scripture"))
+            out.push("reference", isocast.proto.string(reference))
+            out.push("text", isocast.proto.string(body))
+        },
+        .Announcement(body) => {
+            out.push("kind", isocast.proto.string("announcement"))
+            out.push("text", isocast.proto.string(body))
+        },
+        .Blank => out.push("kind", isocast.proto.string("blank")),
+        .Header(_) => out.push("kind", isocast.proto.string("header")),
+    }
+    out.push("cards", isocast.proto.array(cards))
+    out.finish()
+}
+
+priv fn deck_view_json(pres: Option<slides.Presenter>) -> std.json.Value {
+    let .Some(p) = pres else { return .Null }
+    let v = p.snapshot()
+    let a = v.audience
+    let l = v.lower_third
+    let st = v.stage
+    let next_v = match st.next { .Some(t) => isocast.proto.string(t), .None => std.json.Value.Null }
+    let msg_v = match st.message { .Some(t) => isocast.proto.string(t), .None => std.json.Value.Null }
+    isocast.proto.object([
+        ("item", isocast.proto.value(v.item)),
+        ("slide", isocast.proto.value(v.slide)),
+        ("audience", isocast.proto.object([
+            ("layer", isocast.proto.string(slides.layer_name(a.layer))),
+            ("text", isocast.proto.string(a.text)),
+            ("footer", isocast.proto.string(a.footer)),
+        ])),
+        ("lower_third", isocast.proto.object([
+            ("text", isocast.proto.string(l.text)),
+            ("section", isocast.proto.string(l.section)),
+            ("page", isocast.proto.value(l.page)),
+            ("pages", isocast.proto.value(l.pages)),
+        ])),
+        ("stage", isocast.proto.object([
+            ("visible", isocast.proto.value(st.visible)),
+            ("current", isocast.proto.string(st.current)),
+            ("next", next_v),
+            ("section", isocast.proto.string(st.section)),
+            ("progress", isocast.proto.string(st.progress)),
+            ("section_progress", isocast.proto.string(st.section_progress)),
+            ("notes", isocast.proto.string(st.notes)),
+            ("message", msg_v),
+        ])),
+    ])
+}
+
+priv fn deck_reply_json(s: Server, caller: isocast.proto.Caller) -> std.json.Value {
+    let d = s.deck_x
+    let rows: Vec<std.json.Value> = []
+    let card_budget = DECK_CARDS_TOTAL_LIMIT
+    if d.loaded {
+        for i in 0..d.doc.entries.len() {
+            rows.push(deck_encode_entry_view(d.doc.entries[i], d.order, i, mut card_budget))
+        }
+    }
+    let out = std.json.object()
+    out.push("revision", isocast.proto.value(d.revision))
+    out.push("collection", isocast.proto.string(s.book.collection))
+    out.push("loaded", isocast.proto.value(d.loaded))
+    out.push("name", isocast.proto.string(if d.loaded { d.doc.name.clone() } else { "" }))
+    out.push("items", isocast.proto.array(rows))
+    out.push("state", deck_state_json(d.doc, d.presenter))
+    out.push("view", deck_view_json(d.presenter))
+    out.push("data_keys", isocast.proto.object([
+        ("audience", isocast.proto.string(DECK_KEY_AUDIENCE)),
+        ("footer", isocast.proto.string(DECK_KEY_FOOTER)),
+        ("lower_third", isocast.proto.string(DECK_KEY_LOWER)),
+        ("stage", isocast.proto.string(DECK_KEY_STAGE)),
+        ("stage_current", isocast.proto.string(DECK_KEY_STAGE_CUR)),
+        ("stage_next", isocast.proto.string(DECK_KEY_STAGE_NEXT)),
+        ("stage_notes", isocast.proto.string(DECK_KEY_STAGE_NOTES)),
+        ("stage_message", isocast.proto.string(DECK_KEY_STAGE_MSG)),
+        ("layer", isocast.proto.string(DECK_KEY_LAYER)),
+    ]))
+    out.push("load_error", isocast.proto.string(d.load_error))
+    out.push("save_error", isocast.proto.string(d.save_error))
+    out.push("saved_path", isocast.proto.string(if caller is .LocalPerson { .. } { d.saved_path.clone() } else { "" }))
+    out.finish()
+}
+
+priv fn deck_format_stage(st: slides.Stage, cur_above: str, next_clean: str) -> str {
+    if !st.visible { return "" }
+    let out = ""
+    if st.message is .Some(msg) && !msg.is_empty() {
+        out.push("MESSAGE: $msg\n\n")
+    }
+    out.push(cur_above)
+    if !next_clean.is_empty() {
+        if !out.is_empty() { out.push("\n\n") }
+        out.push("NEXT\n$next_clean")
+    }
+    if !st.notes.is_empty() {
+        if !out.is_empty() { out.push("\n\n") }
+        out.push("Notes: ${st.notes}")
+    }
+    out
+}
+
+priv fn deck_desired_data(loaded: bool, pres: Option<slides.Presenter>) -> Vec<(str, str)> {
+    if !loaded { return [] }
+    let .Some(p) = pres else { return [] }
+    let v = p.snapshot()
+    let stage_cur = if v.stage.visible { slides.format_chords_above(v.stage.current) } else { "" }
+    let next_clean = if v.stage.visible { slides.strip_inline_chords(v.stage.next ?? "") } else { "" }
+    let stage_next = if next_clean.is_empty() { "" } else { "NEXT\n$next_clean" }
+    let stage_notes = if v.stage.visible { v.stage.notes.clone() } else { "" }
+    let stage_msg = if v.stage.visible { v.stage.message ?? "" } else { "" }
+    let stage_full = deck_format_stage(v.stage, stage_cur, next_clean)
+    [
+        (DECK_KEY_AUDIENCE, truncate_utf8_bytes(v.audience.text, DECK_DATA_TEXT_LIMIT)),
+        (DECK_KEY_FOOTER, truncate_utf8_bytes(v.audience.footer, 1024)),
+        (DECK_KEY_LOWER, truncate_utf8_bytes(v.lower_third.text, DECK_DATA_TEXT_LIMIT)),
+        (DECK_KEY_STAGE, truncate_utf8_bytes(stage_full, DECK_DATA_TEXT_LIMIT)),
+        (DECK_KEY_STAGE_CUR, truncate_utf8_bytes(stage_cur, DECK_DATA_TEXT_LIMIT)),
+        (DECK_KEY_STAGE_NEXT, truncate_utf8_bytes(stage_next, DECK_DATA_TEXT_LIMIT)),
+        (DECK_KEY_STAGE_NOTES, truncate_utf8_bytes(stage_notes, DECK_DATA_TEXT_LIMIT)),
+        (DECK_KEY_STAGE_MSG, truncate_utf8_bytes(stage_msg, DECK_MSG_LIMIT)),
+        (DECK_KEY_LAYER, slides.layer_name(v.audience.layer)),
+    ]
+}
+
+priv struct DeckDataPlan {
+    store: isocast.cues.DataStore,
+    dp: DataPersist,
+    changed: Vec<str> = [],
+    persisted_changed: bool = false,
+    published: bool = false,
+}
+
+// Compute the candidate `s.data` update and enforce the Cover data guard before
+// any service state or file on disk is modified.
+priv fn deck_plan_data(s: Server, caller: isocast.proto.Caller, desired: [(str, str)])
+    -> DeckDataPlan fails { isocast.proto.RpcError } {
+    let store = s.data.clone()
+    let next_dp = s.data_persist.clone()
+    let changed: Vec<str> = []
+    let persisted_changed = false
+    if desired.is_empty() {
+        if s.deck_x.published {
+            for key in deck_data_keys() {
+                if store.get(key).is_some() && !is_key_persisted(s.data_persist, key) {
+                    let _ = store.delete(key)
+                    let _ = delete_data_meta(mut next_dp, key)
+                    changed.push(key.clone())
+                }
+            }
+        }
+        isocast.proto.authorize_cover_data(caller, s.ctl.cover.on, s.ctl.setup, changed)?
+        return DeckDataPlan { store, dp: next_dp, changed, persisted_changed: false, published: false }
+    }
+    for (key, text) in desired {
+        let encoded = isocast.proto.string(text).encode()
+        let prev = store.get(key)
+        let existed = prev.is_some()
+        let was_kept = existed && is_key_persisted(s.data_persist, key)
+        let val_changed = prev != .Some(encoded.clone())
+        if !val_changed && !was_kept { continue }
+        store.set(key, encoded) ?? fail isocast.proto.invalid("slides: data store is full (256 keys or 64 KiB per value)")
+        let writer = writer_for_caller_key(s, caller, key)
+        let _ = remove_overflow_key(mut next_dp, key)
+        set_data_meta(mut next_dp, key, false, writer)
+        changed.push(key.clone())
+        if was_kept { persisted_changed = true }
+    }
+    if !changed.is_empty() && store.to_json().len() > DATA_STORE_LIMIT {
+        fail isocast.proto.invalid("slides: published text exceeds data store limit")
+    }
+    isocast.proto.authorize_cover_data(caller, s.ctl.cover.on, s.ctl.setup, changed)?
+    DeckDataPlan { store, dp: next_dp, changed, persisted_changed, published: true }
+}
+
+priv fn deck_apply_data(mut s: Server, move plan: DeckDataPlan) {
+    s.deck_x.published = plan.published
+    if plan.changed.is_empty() { return }
+    s.data = plan.store
+    s.data_persist = plan.dp
+    s.data_writes += 1
+    sync_data_demand(mut s)
+    queue_data_event(mut s, plan.changed.view_of())
+    if plan.persisted_changed { mark_data_dirty(mut s) }
+}
+
+priv fn deck_write_encoded(s: Server, collection: str, encoded: str)
+    -> Result<(), str> needs { mediaio.Storage } {
+    if encoded.len() >= DECK_FILE_LIMIT {
+        return .Err("service exceeds maximum size of $DECK_FILE_LIMIT bytes")
+    }
+    let path = deck_file_path(s.book.dir, collection)
+    if path.is_empty() { return .Ok(()) }
+    match try atomic(path, "$encoded\n") {
+        .Ok(_) => .Ok(()),
+        .Err(_) => .Err("cannot write slides file for '$collection'"),
+    }
+}
+
+priv fn deck_write_collection(s: Server, collection: str, doc: DeckDoc, pres: Option<slides.Presenter>)
+    -> Result<(), str> needs { mediaio.Storage } {
+    deck_write_encoded(s, collection, deck_encode_doc(doc, pres))
+}
+
+priv fn deck_backup_collection(s: Server, collection: str) needs { mediaio.Storage } {
+    if !s.deck_x.loaded || s.deck_x.doc.entries.is_empty() { return }
+    let path = deck_file_path(s.book.dir, collection)
+    if path.is_empty() { return }
+    let encoded = deck_encode_doc(s.deck_x.doc, s.deck_x.presenter)
+    if encoded.len() < DECK_FILE_LIMIT {
+        atomic("$path.bak", "$encoded\n") ?? ()
+    }
+}
+
+priv fn deck_read_saved_file(path: str) -> Result<Option<(DeckDoc, slides.ServiceOrder, Option<slides.Presenter>)>, str>
+    needs { std.sys.Fs } {
+    if path.is_empty() { return .Ok(.None) }
+    let info = match try std.sys.Fs.lstat(path) {
+        .Ok(st) => st,
+        .Err(e) => if e.kind is .NotFound { return .Ok(.None) } else { return .Err("cannot inspect saved slides file") },
+    }
+    if !(info.kind is .File) { return .Err("saved slides file is not a regular file") }
+    if info.len > DECK_FILE_LIMIT { return .Err("saved slides file exceeds $DECK_FILE_LIMIT bytes") }
+    let .Some(text) = read_regular_text_bounded(path, DECK_FILE_LIMIT) else {
+        return .Err("cannot read saved slides file")
+    }
+    let clean = deck_strip_bom(text)
+    let raw = match try std.json.Value.parse(clean) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("saved slides file is not valid JSON"),
+    }
+    match try deck_parse_doc(raw, "service") {
+        .Ok(parsed) => .Ok(.Some(parsed)),
+        .Err(e) => .Err(e.message.clone()),
+    }
+}
+
+priv fn deck_apply_loaded_quiet(mut s: Server, collection: str, emit_event: bool) -> Vec<str> needs { std.sys.Fs } {
+    let notes: Vec<str> = []
+    let path = deck_file_path(s.book.dir, collection)
+    let was_published = s.deck_x.published
+    let was_loaded = s.deck_x.loaded
+    let loaded = false
+    let doc = DeckDoc {}
+    let order = slides.ServiceOrder.new()
+    let pres: Option<slides.Presenter> = .None
+    let load_error = ""
+    match deck_read_saved_file(path) {
+        .Ok(.Some(triple)) => {
+            loaded = true
+            doc = triple.0
+            order = triple.1
+            pres = triple.2
+        },
+        .Ok(.None) => {},
+        .Err(why) => {
+            preserve_damaged_data_file(path)
+            load_error = "Saved slides for '$collection' could not be loaded ($why); moved aside."
+            notes.push(load_error.clone())
+        },
+    }
+    let desired = deck_desired_data(loaded, pres)
+    let changed: Vec<str> = []
+    let published = false
+    if desired.is_empty() {
+        if was_published {
+            for key in deck_data_keys() {
+                if s.data.get(key).is_some() && !is_key_persisted(s.data_persist, key) {
+                    let _ = s.data.delete(key)
+                    let _ = delete_data_meta(mut s.data_persist, key)
+                    changed.push(key.clone())
+                }
+            }
+        }
+    } else {
+        let store = s.data.clone()
+        let next_dp = s.data_persist.clone()
+        let ok = true
+        let persisted_changed = false
+        for (key, text) in desired {
+            let encoded = isocast.proto.string(text).encode()
+            let was_kept = store.get(key).is_some() && is_key_persisted(s.data_persist, key)
+            let val_changed = store.get(key) != .Some(encoded.clone())
+            if !val_changed && !was_kept { continue }
+            if (try store.set(key, encoded)).is_err() || store.to_json().len() > DATA_STORE_LIMIT {
+                ok = false
+                break
+            }
+            let _ = remove_overflow_key(mut next_dp, key)
+            set_data_meta(mut next_dp, key, false, DataWriter { kind: "local", id: "slides" })
+            changed.push(key.clone())
+            if was_kept { persisted_changed = true }
+        }
+        if ok {
+            s.data = store
+            s.data_persist = next_dp
+            published = true
+            if persisted_changed { mark_data_dirty(mut s) }
+        } else {
+            changed.clear()
+            notes.push("slides: data store is full; slide text was not published")
+        }
+    }
+    s.deck_x.loaded = loaded
+    s.deck_x.doc = doc
+    s.deck_x.order = order
+    s.deck_x.presenter = pres
+    s.deck_x.published = published
+    s.deck_x.load_error = load_error
+    s.deck_x.save_error = ""
+    s.deck_x.saved_path = ""
+    if loaded || was_loaded || !s.deck_x.load_error.is_empty() {
+        s.deck_x.revision += 1
+    }
+    if !changed.is_empty() {
+        sync_data_demand(mut s)
+        if emit_event { queue_data_event(mut s, changed.view_of()) }
+    }
+    if emit_event && (loaded || was_loaded || !s.deck_x.load_error.is_empty()) {
+        deck_emit_changed(mut s, "switch")
+    }
+    notes
+}
+
+priv fn deck_load_collection(mut s: Server) needs { std.sys.Fs, std.sys.Stdio } {
+    for note in deck_apply_loaded_quiet(mut s, s.book.collection.clone(), false) {
+        std.sys.Stdio.eprintln("isocastd: $note")
+    }
+}
+
+priv fn deck_switch_collection(mut s: Server, prev_col: str, next_col: str) -> Vec<str> needs { std.sys.Fs, mediaio.Storage } {
+    if prev_col == next_col { return [] }
+    let notes: Vec<str> = []
+    if !prev_col.is_empty() && s.deck_x.loaded && !s.deck_x.save_error.is_empty() {
+        if deck_write_collection(s, prev_col, s.deck_x.doc, s.deck_x.presenter) is .Err(why) {
+            notes.push("slides: $why")
+        }
+    }
+    for n in deck_apply_loaded_quiet(mut s, next_col, true) { notes.push(n.clone()) }
+    notes
+}
+
+// Mirror `deck_apply_loaded_quiet` onto the candidate store inside
+// `check_cover_switch_data` so Cover-protected `slides.*` keys cannot change
+// through a restricted collection switch.
+priv fn deck_apply_switch_preview(s: Server, mut next: isocast.cues.DataStore, kept_loaded: [str],
+    target_col: str, fresh_empty: bool) needs { std.sys.Fs } {
+    let desired: Vec<(str, str)> = []
+    if !fresh_empty {
+        let path = deck_file_path(s.book.dir, target_col)
+        if deck_read_saved_file(path) is .Ok(.Some(triple)) {
+            desired = deck_desired_data(true, triple.2)
+        }
+    }
+    if desired.is_empty() {
+        if s.deck_x.published {
+            for key in deck_data_keys() {
+                if !(kept_loaded.any { k => k == key }) {
+                    let _ = next.delete(key)
+                }
+            }
+        }
+        return
+    }
+    let trial = next.clone()
+    for (key, text) in desired {
+        let encoded = isocast.proto.string(text).encode()
+        if (try trial.set(key, encoded)).is_err() || trial.to_json().len() > DATA_STORE_LIMIT {
+            return
+        }
+    }
+    next = trial
+}
+
+priv fn deck_delete_collection(s: Server, col: str) needs { std.sys.Fs } {
+    let path = deck_file_path(s.book.dir, col)
+    if path.is_empty() { return }
+    std.sys.Fs.remove(path) ?? ()
+    std.sys.Fs.remove("$path.bak") ?? ()
+}
+
+priv fn deck_copy_collection(mut s: Server, from_col: str, to_col: str) needs { std.sys.Fs, mediaio.Storage } {
+    let dst = deck_file_path(s.book.dir, to_col)
+    if dst.is_empty() || from_col.is_empty() { return }
+    if from_col == s.book.collection {
+        if s.deck_x.loaded {
+            let encoded = deck_encode_doc(s.deck_x.doc, s.deck_x.presenter)
+            if encoded.len() < DECK_FILE_LIMIT {
+                if (try atomic(dst, "$encoded\n")).is_err() { s.deck_x.save_error = "cannot write slides file for '$to_col'" }
+            }
+        }
+        return
+    }
+    let src = deck_file_path(s.book.dir, from_col)
+    if src.is_empty() { return }
+    if read_regular_text_bounded(src, DECK_FILE_LIMIT) is .Some(text) {
+        if deck_read_saved_file(src) is .Ok(.Some(_)) {
+            if (try atomic(dst, text)).is_err() { s.deck_x.save_error = "cannot write slides file for '$to_col'" }
+        }
+    }
+}
+
+priv fn deck_read_user_file(s: Server, raw: str, limit: u64, field: str) -> (str, str)
+    needs { std.sys.Fs } fails { isocast.proto.RpcError } {
+    if raw.trim().is_empty() { fail isocast.proto.invalid("$field: give a file path") }
+    let resolved = resolve_local_path(s, raw, field)?
+    let info = std.sys.Fs.lstat(resolved) ?? fail isocast.proto.invalid("$field: file not found")
+    if !(info.kind is .File) { fail isocast.proto.invalid("$field: expected a regular file") }
+    if info.len > limit { fail isocast.proto.invalid("$field: file exceeds $limit bytes") }
+    let text = read_regular_text_bounded(resolved, limit) ??
+        fail isocast.proto.invalid("$field: cannot read file as UTF-8 text")
+    (resolved, deck_strip_bom(text))
+}
+
+priv fn deck_basename(path: str) -> str {
+    let slash = std.text.rfind(path, "/") ?? path.len()
+    let back = std.text.rfind(path, "\\") ?? path.len()
+    let at = if slash < path.len() && back < path.len() { std.num.max(slash, back) + 1 }
+        else if slash < path.len() { slash + 1 }
+        else if back < path.len() { back + 1 }
+        else { 0u64 }
+    path[at..].clone()
+}
+
+priv fn deck_stem(path: str) -> str {
+    let base = deck_basename(path)
+    let dot = std.text.rfind(base, ".") ?? 0u64
+    if dot > 0 { base[..dot].clone() } else { base }
+}
+
+priv fn deck_slug(name: str) -> str {
+    let out = ""
+    let dash = false
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            out.push_byte(b)
+            dash = false
+        } else if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+            dash = false
+        } else if !dash && !out.is_empty() {
+            out.push("-")
+            dash = true
+        }
+        if out.len() >= 64 { break }
+    }
+    while out.ends_with("-") { out = out[..out.len() - 1].clone() }
+    if out.is_empty() { "service" } else { out }
+}
+
+priv fn deck_valid_filename(name: str) -> bool {
+    if name.is_empty() || name.len() > 180 || name == "." || name == ".." { return false }
+    if name.ends_with(".") || name.ends_with(" ") { return false }
+    for c in name.chars() {
+        if c < 32 || c == 127 { return false }
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '/' || b == '\\' || b == ':' || b == '*' || b == '?' || b == '"' || b == '<' || b == '>' || b == '|' {
+            return false
+        }
+    }
+    let stem = if (try name.split_once(".")) is .Ok(p) { p.before.trim_end() } else { name.trim_end() }
+    let lower = std.text.ascii_lower_str(stem)
+    if lower is "con" | "prn" | "aux" | "nul" | "conin$$" | "conout$$" { return false }
+    if (lower.starts_with("com") || lower.starts_with("lpt")) && lower.len() > 3 {
+        let suf = lower[3..].clone()
+        if suf.char_count() == 1 && "123456789\u{00b9}\u{00b2}\u{00b3}".contains(suf) { return false }
+    }
+    true
+}
+
+priv fn deck_resolve_save_target(s: Server, path_opt: Option<str>, folder_opt: Option<str>, name_opt: Option<str>, service_name: str)
+    -> str needs { std.sys.Fs } fails { isocast.proto.RpcError } {
+    if path_opt.is_some() && folder_opt.is_some() {
+        fail isocast.proto.invalid("path: give either path or folder, not both")
+    }
+    let (parent_raw, file_raw, field) = if path_opt is .Some(raw) {
+        let checked = validate_raw_local_path(s, raw, "path")?
+        let _ = isocast.library.validate_local_path(checked, s.cfg.os == "windows") catch {
+            _ => fail isocast.proto.invalid("path: expected an absolute local path without traversal")
+        }
+        let parent = std.path.parent_in(std.path.host_flavor(), checked) ??
+            fail isocast.proto.invalid("path: give a file inside an existing folder")
+        let base = deck_basename(checked)
+        (parent, base, "path")
+    } else if folder_opt is .Some(folder) {
+        let given = (name_opt ?? "").trim()
+        let base = if given.is_empty() { "${deck_slug(service_name)}.slides.json" } else { given }
+        (folder.clone(), base, "folder")
+    } else {
+        fail isocast.proto.invalid("path: give path or folder")
+    }
+    let file = file_raw.trim()
+    if !deck_valid_filename(file) {
+        fail isocast.proto.invalid("name: give a plain file name without path separators")
+    }
+    let lower = std.text.ascii_lower_str(file)
+    if !lower.ends_with(".json") {
+        if field == "path" {
+            fail isocast.proto.invalid("path: expected a .json file name")
+        }
+        file = "$file.slides.json"
+        if !deck_valid_filename(file) {
+            fail isocast.proto.invalid("name: file name is too long")
+        }
+    }
+    let parent = resolve_local_path(s, parent_raw, field)?
+    let pinfo = std.sys.Fs.stat(parent) ?? fail isocast.proto.invalid("$field: folder not found")
+    if !(pinfo.kind is .Dir) { fail isocast.proto.invalid("$field: expected an existing folder") }
+    if parent.ends_with("/") || parent.ends_with("\\") { "$parent$file" } else { "$parent/$file" }
+}

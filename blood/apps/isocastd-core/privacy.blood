@@ -290,7 +290,8 @@ priv fn allowed_media(s: Server, caller: isocast.proto.Caller, path: str) -> boo
 
 priv fn collect_limits(s: Server, caller: isocast.proto.Caller, before: std.json.Value, doc: std.json.Value,
     check_pages: bool, mut limits: isocast.proto.InstallLimits) needs { std.sys.Fs } fails { isocast.proto.RpcError } {
-    for (field, path) in isocast.proto.added_media(before, doc)? {
+    limits.approved_hotkey_effects = s.hotkey_effects.clone()
+    for (field, path) in isocast.proto.added_media_with_approved(before, doc, s.hotkey_effects.view_of())? {
         if !allowed_media(s, caller, path) {
             fail isocast.proto.denied("$field: expected a regular file in an approved folder")
         }
@@ -412,6 +413,8 @@ priv fn prepare_install_with(s: Server, caller: isocast.proto.Caller, mut req: i
         no_exclusions: s.cfg.os != "macos" && s.cfg.screen_script.is_empty() &&
             (live_output(s) || !patch.is_null() || req.method == "hide_app"),
         data_read: plugin_read,
+        enforce_cover_guard: isocast.proto.install_limits(caller).enforce_cover_guard,
+        approved_hotkey_effects: s.hotkey_effects.clone(),
     }
     if live_output(s) && req.method != "unhide_app" {
         let base = all_hidden_apps(s)
@@ -434,7 +437,7 @@ priv fn prepare_install_with(s: Server, caller: isocast.proto.Caller, mut req: i
                 if cur_hk is .Object { keys, .. } && keys.len() > 0 {
                     notes.push("hotkeys omitted: kept the current profile's bindings; use hotkeys_set to change or clear them")
                 }
-                assigned(full, "hotkeys", cur_hk)
+                set_field_verbatim(full, "hotkeys", cur_hk)
             } else { full.clone() }
         } else { full.clone() }
         if s.cfg.os != "macos" && s.cfg.screen_script.is_empty() && !limits.no_exclusions {
@@ -446,14 +449,17 @@ priv fn prepare_install_with(s: Server, caller: isocast.proto.Caller, mut req: i
                 }
             }
         }
-        let next = if caller is .LocalPerson { .. } { local_clips(s.ctl.setup.raw, doc, s.cfg, s.book.roots.get()) } else { doc.clone() }
+        if caller is .LocalPerson { .. } {
+            check_stable_hotkeys(isocast.proto.get(s.ctl.setup.raw, "hotkeys"), isocast.proto.get(doc, "hotkeys"))?
+        }
+        let next = if caller is .LocalPerson { .. } { onboard_expand_folder(local_clips(s.ctl.setup.raw, doc, s.cfg, s.book.roots.get()), s.cfg) } else { doc.clone() }
         if !limits.hidden.is_empty() || !limits.hidden_apps.is_empty() {
             check_live_window_selectors(s.cfg.os, caller, s.ctl.setup.raw, next, limits.hidden_apps, windows)?
             next = preserve_hidden_for(s, with_limits(caller, limits.clone()), next, !patch.is_null(), mut notes)?
         }
         if next != doc || kept_hk {
             let params = isocast.proto.merge_patch(req.params, isocast.proto.object([("patch", .Null), ("setup", .Null)]))
-            req.params = assigned(params, "setup", next)
+            req.params = assigned_keeping_hotkeys(params, "setup", next)
         }
         if !(caller is .LocalPerson { .. }) { collect_limits(s, caller, s.ctl.setup.raw, next, false, mut limits)? }
     }
@@ -487,7 +493,10 @@ priv fn prepare_install_with(s: Server, caller: isocast.proto.Caller, mut req: i
                 }
                 collect_limits(s, caller, .Null, candidate, true, mut limits)?
             }
-            else { req.params = assigned(req.params, part, local_clips(.Null, candidate, s.cfg, s.book.roots.get())) }
+            else {
+                check_stable_hotkeys(.Null, isocast.proto.get(candidate, "hotkeys"))?
+                req.params = assigned_keeping_hotkeys(req.params, part, local_clips(.Null, candidate, s.cfg, s.book.roots.get()))
+            }
         }
     }
     if req.method == "library_import_obs" && !(caller is .LocalPerson { .. }) && !isocast.proto.get(req.params, "collection").is_null() {
@@ -569,6 +578,7 @@ priv fn privacy_cut(mut s: Server) needs { Host } {
     s.demand.edge = ticks()
     s.demand.epoch = epoch
     fence_replay(mut s)
+    fence_apply_checked(mut s, epoch)
     undrawn(mut s, true)
 }
 
@@ -580,6 +590,8 @@ priv fn await_draw(mut s: Server, peer: u64, text: str, method: str) needs { Hos
 // A saved edit remains committed when there is no public picture to draw.
 // Only a superseded Cover result needs the new state in place of the old one.
 priv fn undrawn(mut s: Server, superseded: bool) needs { Host } {
+    release_apply_checked_draw(mut s, if superseded { "Superseded before display; the requested change was not confirmed." }
+        else { "Saved, but no output displayed this change." })
     while !s.showing.is_empty() {
         let job = s.showing.try_remove(0) ?? break
         let reply = std.json.Value.parse(job.text) ?? continue
@@ -599,6 +611,7 @@ priv fn undrawn(mut s: Server, superseded: bool) needs { Host } {
 }
 
 priv fn flush_showing(mut s: Server) {
+    release_apply_checked_draw(mut s, "media stopped before the requested privacy change was drawn")
     while !s.showing.is_empty() {
         let job = s.showing.try_remove(0) ?? break
         let reply = std.json.Value.parse(job.text) ?? continue
@@ -655,6 +668,7 @@ priv fn confirm_draw(mut s: Server, epoch: u64, on: bool, drawn: bool) needs { H
         undrawn(mut s, false)
         return
     }
+    confirm_apply_checked_draw(mut s, epoch)
     while !s.showing.is_empty() && s.showing[0].epoch == epoch && s.showing[0].on == on {
         let job = s.showing.try_remove(0) ?? break
         let reply = std.json.Value.parse(job.text) ?? continue

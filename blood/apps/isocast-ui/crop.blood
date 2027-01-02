@@ -7,7 +7,7 @@ namespace isocast_ui
 
 /// A crop being dragged: what it was and as the setup had it, what it is now and what the engine was
 /// last sent, and how big the source is.
-pub struct Cropping { pub was: Cut4, pub had: std.json.Value, pub now: Cut4, pub sent: Option<Cut4> = .None, pub wide: f64, pub tall: f64 }
+pub struct Cropping { pub was: Cut4, pub had: std.json.Value, pub now: Cut4, pub sent: Option<Cut4> = .None, pub wide: f64, pub tall: f64, pub flip_x: bool = false, pub flip_y: bool = false }
 
 pub fn Cut4.json(c: Cut4) -> std.json.Value { jo([("top", whole(c.top)), ("left", whole(c.left)), ("bottom", whole(c.bottom)), ("right", whole(c.right))]) }
 
@@ -16,10 +16,10 @@ priv fn read_crop(v: std.json.Value) -> Cut4 {
 }
 priv fn cut_side(v: std.json.Value, side: str) -> f64 { std.num.max(isocast.proto.get(v, side).as_f64() ?? 0.0, 0.0) }
 
-/// What's cut from the source now, a drag included.
-pub fn crop_of(m: Model, id: str) -> Cut4 {
-    if m.canvas.grip is .Some(g) && g.id == id && g.crop is .Some(c) { return c.now }
-    read_crop(look_up(m.raw, "scenes@${m.edited()}/items@$id/crop"))
+/// What's cut from the item at `path` (or source id) now, a drag included.
+pub fn crop_of(m: Model, path: str) -> Cut4 {
+    if m.canvas.grip is .Some(g) && (g.path == path || g.id == path) && g.crop is .Some(c) { return c.now }
+    read_crop(isocast.proto.get(stage_item_at(m, path), "crop"))
 }
 
 /// How big a source's picture is, when the engine or the setup says.
@@ -30,14 +30,26 @@ priv fn own_size(m: Model, id: str) -> Option<(f64, f64)> {
         let (w, h) = (isocast.proto.get(v, "width").as_f64() ?? 0.0, isocast.proto.get(v, "height").as_f64() ?? 0.0)
         if w > 0.0 && h > 0.0 { return .Some((w, h)) }
     }
-    if isocast.proto.text(row, "kind", "") is "color" | "solid" { .Some(canvas_size(m)) } else { .None }
+    let kind = isocast.proto.text(row, "kind", "")
+    if kind is "display" | "application" {
+        let want = isocast.proto.text(row, "display", "main")
+        let disps = rows_of(m.told("devices"), "displays")
+        if (disps.find { d =>
+            if want.is_empty() || want == "main" { isocast.proto.flag(d, "main", false) || isocast.proto.flag(d, "primary", false) }
+            else { isocast.proto.text(d, "id", "") == want || isocast.proto.text(d, "uuid", "") == want }
+        }) is .Some(d) {
+            let (dw, dh) = (isocast.proto.get(d, "width").as_f64() ?? 0.0, isocast.proto.get(d, "height").as_f64() ?? 0.0)
+            if dw > 0.0 && dh > 0.0 { return .Some((dw, dh)) }
+        }
+    }
+    if kind is "color" | "solid" | "test_pattern" { .Some(canvas_size(m)) } else { .None }
 }
 
-/// Where a source that's fitted inside its box is drawn: the part of the box it fills. Its edges are what a crop takes from.
-priv fn fitted(m: Model, id: str, t: Turned) -> Turned {
-    let item = look_up(m.raw, "scenes@${m.edited()}/items@$id")
+/// Where an item that's fitted inside its box is drawn: the part of the box it fills. Its edges are what a crop takes from.
+priv fn fitted(m: Model, path: str, t: Turned) -> Turned {
+    let item = stage_item_at(m, path)
     if isocast.proto.text(item, "fit", "") != "contain" { return t }
-    let .Some((wide, tall)) = own_size(m, id) else { return t }
+    let .Some((wide, tall)) = stage_natural_size(m, item) else { return t }
     let cut = read_crop(isocast.proto.get(item, "crop"))
     let (seen_w, seen_h) = (wide - cut.left - cut.right, tall - cut.top - cut.bottom)
     if seen_w < 1.0 || seen_h < 1.0 { return t }
@@ -46,18 +58,23 @@ priv fn fitted(m: Model, id: str, t: Turned) -> Turned {
     if t.at.w - w < 1.0 && t.at.h - h < 1.0 { return t }
     // It's in the middle of the room left over, unless it was put to a side.
     let side = isocast.proto.text(item, "align", "center")
+    let tr = look_up(item, "style/transform")
     let (x, y): (f64, f64) = (if side.contains("left") { -0.5 } else if side.contains("right") { 0.5 } else { 0.0 }, if side.contains("top") { -0.5 } else if side.contains("bottom") { 0.5 } else { 0.0 })
+    if isocast.proto.flag(tr, "flip_horizontal", false) { x = 0.0 - x }
+    if isocast.proto.flag(tr, "flip_vertical", false) { y = 0.0 - y }
     let off = t.along((t.at.w - w) * x, (t.at.h - h) * y)
     let mid = t.middle()
     Turned { at: Area { x: (mid.x + off.x - w / 2.0).round(), y: (mid.y + off.y - h / 2.0).round(), w: w.round(), h: h.round() }, ..t }
 }
 
-/// The start of a crop. A source that hasn't said how big it is counts as big as it's shown.
-priv fn begin_crop(m: Model, id: str, at: Area) -> Cropping {
-    let had = look_up(m.raw, "scenes@${m.edited()}/items@$id/crop")
+/// The start of a crop. An item that hasn't said how big it is counts as big as it's shown.
+priv fn begin_crop(m: Model, path: str, at: Area) -> Cropping {
+    let item = stage_item_at(m, path)
+    let had = isocast.proto.get(item, "crop")
     let was = read_crop(had)
-    let (wide, tall) = own_size(m, id) ?? (at.w + was.left + was.right, at.h + was.top + was.bottom)
-    Cropping { was, had, now: was, wide, tall }
+    let tr = look_up(item, "style/transform")
+    let (wide, tall) = stage_filtered_size(m, item) ?? (at.w + was.left + was.right, at.h + was.top + was.bottom)
+    Cropping { was, had, now: was, wide, tall, flip_x: isocast.proto.flag(tr, "flip_horizontal", false), flip_y: isocast.proto.flag(tr, "flip_vertical", false) }
 }
 
 /// The box and what's cut with handle `i` dragged by `by`. The far side stays, and there's always a pixel left.
@@ -72,7 +89,8 @@ pub fn Turned.cropped(t: Turned, by: Spot, i: u64, c: Cropping) -> (Area, Cut4) 
     let cut = [c.was.left, c.was.top, c.was.right, c.was.bottom]
     for n in 0u64..2 {
         if side[n] == 0.0 || was[n] <= 0.0 { continue }
-        let k = if side[n] > 0.0 { n + 2 } else { n }
+        let flipped = if n == 0 { c.flip_x } else { c.flip_y }
+        let k = if (side[n] > 0.0) != flipped { n + 2 } else { n }
         let seen = std.num.max(full[n] - cut[n] - cut[n + 2], 1.0)
         let per = seen / was[n]
         let more = std.num.clamp((0.0 - side[n] * pull[n] * per).round(), 0.0 - cut[k], seen - 1.0)
@@ -84,25 +102,62 @@ pub fn Turned.cropped(t: Turned, by: Spot, i: u64, c: Cropping) -> (Area, Cut4) 
         Cut4 { left: cut[0], top: cut[1], right: cut[2], bottom: cut[3] })
 }
 
-/// What a drag sends for where it's got to, and for putting it back.
-priv fn grip_patch(g: Hold, back: bool) -> std.json.Value {
-    let rect = if back { g.had.clone() } else { g.now.json() }
-    let .Some(c) = g.crop else { return rect_patch(g.scene, g.id, rect) }
-    nest("scenes@${g.scene}/items@${g.id}", jo([("rect", rect), ("crop", if back { c.had.clone() } else { c.now.json() })]))
+/// Converts a dragged on-canvas box back to the item's stored `rect`.
+priv fn stage_grip_rect(g: Hold) -> Area {
+    if g.scale == 1.0 && g.tx == 0.0 && g.ty == 0.0 && !g.unbounded { return g.now }
+    let (cx, cy) = (g.now.x + g.now.w / 2.0, g.now.y + g.now.h / 2.0)
+    if g.unbounded && g.crop.is_none() && g.raw_rect.w > 0.0 && g.raw_rect.h > 0.0 {
+        return Area { x: (cx - g.tx - g.raw_rect.w / 2.0).round(), y: (cy - g.ty - g.raw_rect.h / 2.0).round(), w: g.raw_rect.w, h: g.raw_rect.h }
+    }
+    let sc = if g.scale > 0.0 && g.scale.is_finite() { g.scale } else { 1.0 }
+    let (rw, rh) = (std.num.max((g.now.w / sc).round(), 1.0), std.num.max((g.now.h / sc).round(), 1.0))
+    Area { x: (cx - g.tx - rw / 2.0).round(), y: (cy - g.ty - rh / 2.0).round(), w: rw, h: rh }
 }
 
-/// Whether the source isn't where it was when the drag began, or where the engine was last told it is.
+/// What a drag sends for where it's got to, and for putting it back.
+priv fn grip_edit(m: Model, g: Hold, back: bool) -> Option<std.json.Value> {
+    if g.mask is .Some(md) {
+        if back { return .Some(nest("sources@${md.source}/filters", md.had)) }
+        return stage_mask_patch(m, md.source, md.key, stage_mask_fields(md.kind, md.now))
+    }
+    if back && !g.had_own && g.canvas != "main" {
+        let entry = if g.canvas == "vertical" { jo([("id", js(g.scene)), ("vertical", .Null)]) }
+            else { jo([("id", js(g.scene)), ("canvases", jo([(g.canvas.clone(), .Null)]))]) }
+        return .Some(jo([("scenes", ja([entry]))]))
+    }
+    let rect = if back { g.had.clone() } else { stage_grip_rect(g).json() }
+    let pairs: Vec<(str, std.json.Value)> = [("rect", rect)]
+    if g.crop is .Some(c) {
+        pairs.push(("crop", if back { c.had.clone() } else { c.now.json() }))
+    } else if g.unbounded && g.side.is_some() && g.raw_rect.w > 0.0 {
+        let sc = if back { g.had_scale.clone() } else {
+            let k = std.num.clamp(g.now.w / g.raw_rect.w, 0.0001, 1000.0)
+            stage_tidy4(k)
+        }
+        pairs.push(("style", jo([("transform", jo([("scale", sc)]))])) )
+    }
+    stage_item_edit(m.raw, g.scene, g.canvas, g.path, jo(pairs))
+}
+
+/// Whether the item or mask isn't where it was when the drag began, or where the engine was last told it is.
 priv fn grip_moved(g: Hold, sent: bool) -> bool {
+    if g.mask is .Some(md) {
+        if sent && md.sent is .Some(s) { return md.now != s }
+        return md.now != md.was
+    }
     if sent && g.sent is .Some(s) { return g.now != s || g.crop is .Some(c) && !(c.sent is .Some(k) && k == c.now) }
     g.now != g.was.at || g.crop is .Some(c) && c.now != c.was
 }
 
 /// How a corner's pointer slants: 1 from the top left down, 2 from the bottom left up, and 0 when it doesn't.
 pub fn Model.slant(m: Model) -> u32 {
+    if m.stagex.locked || m.canvas_dock().is_none() { return 0u32 }
     let at = if m.canvas.grip is .Some(g) { g.side } else { m.canvas.over }
     let .Some(i) = at else { return 0u32 }
+    if stage_mask_editing(m) is .Some((_, mk)) { return stage_mask_slant(mk.box, i) }
+    if i >= SIDES.len { return 0u32 }
     let .Some(s) = m.held() else { return 0u32 }
-    if m.canvas_dock().is_none() || s.locked || !(m.pointer() is .Default) { return 0u32 }
+    if s.locked || !(m.pointer() is .Default) { return 0u32 }
     let d = s.on.along(SIDES[i].0, SIDES[i].1)
     if d.x * d.y > 0.0 { 1u32 } else { 2u32 }
 }

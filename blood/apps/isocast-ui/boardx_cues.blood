@@ -1,0 +1,617 @@
+/// Cues (parsing, events, Add Cue sheet, persistent cue strip, Cues dock) and
+/// named recording markers. Matches crates/isocast-rune/src/cues.rs.
+namespace isocast_ui
+
+priv const BOARD_CUE_ROW: f32 = 28.0
+priv const BOARD_CUE_W: f32 = 420.0
+priv const BOARD_MARKER_W: f32 = 360.0
+
+
+/// Whether a recording marker can be added right now.
+pub fn board_can_mark(m: Model) -> bool {
+    m.ready() && m.recording() && !m.boardx.marker_busy
+}
+
+priv fn board_countdowns(m: Model) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for src in rows_of(m.raw, "sources") {
+        if isocast.proto.text(src, "kind", "") != "text" { continue }
+        let secs = isocast.proto.get(src, "countdown_seconds")
+        if secs.is_null() || (secs.as_f64() ?? 0.0) <= 0.0 { continue }
+        let id = isocast.proto.text(src, "id", "")
+        if id.is_empty() { continue }
+        let name = isocast.proto.text(src, "name", id)
+        out.push((id, name))
+    }
+    out
+}
+
+priv fn board_quoted_scene(m: Model, id: str) -> str {
+    let name = if m.find_scene(id) is .Some(i) { m.scenes[i].name.clone() } else { id.clone() }
+    "\u{201c}$name\u{201d}"
+}
+
+priv fn board_quoted_source(m: Model, id: str) -> str {
+    "\u{201c}${board_source_label(m, id)}\u{201d}"
+}
+
+/// Replaces double-quoted ids in an engine message with scene or source names.
+priv fn board_sentence(m: Model, text: str) -> str {
+    let parts = text.split("\"")
+    let out = ""
+    for i in 0..parts.len() {
+        if i % 2 == 1 {
+            let id = parts[i]
+            let name = if m.find_scene(id) is .Some(k) { m.scenes[k].name.clone() }
+                else if look_up(m.raw, "sources@$id").is_object() { board_source_label(m, id) }
+                else { id.clone() }
+            out.push("\u{201c}$name\u{201d}")
+        } else {
+            out.push(parts[i])
+        }
+    }
+    first_up(out.trim().clone())
+}
+
+priv fn board_cue_refusal(m: Model, message: str) -> str {
+    let why = if (try std.text.split_once(message, ": ")) is .Ok(p) && !p.before.contains(" ") {
+        p.after.clone()
+    } else {
+        message.clone()
+    }
+    board_sentence(m, why)
+}
+
+priv fn board_cue_phrase(m: Model, act: std.json.Value, done: bool) -> str {
+    let verb = isocast.proto.text(act, "action", "")
+    let args = isocast.proto.get(act, "args")
+    match verb {
+        "scene.switch" => {
+            let s = board_quoted_scene(m, isocast.proto.text(args, "scene", ""))
+            if done { "Switched to $s" } else { "Switch to $s" }
+        }
+        "scene.preview" => {
+            let s = board_quoted_scene(m, isocast.proto.text(args, "scene", ""))
+            if done { "Put $s in preview" } else { "Preview $s" }
+        }
+        "audio.mute" => {
+            let s = board_quoted_source(m, isocast.proto.text(args, "source", ""))
+            if done { "Muted $s" } else { "Mute $s" }
+        }
+        "audio.unmute" => {
+            let s = board_quoted_source(m, isocast.proto.text(args, "source", ""))
+            if done { "Unmuted $s" } else { "Unmute $s" }
+        }
+        "item.show" => {
+            let s = board_quoted_source(m, isocast.proto.text(args, "item", ""))
+            if done { "Showed $s" } else { "Show $s" }
+        }
+        "item.hide" => {
+            let s = board_quoted_source(m, isocast.proto.text(args, "item", ""))
+            if done { "Hid $s" } else { "Hide $s" }
+        }
+        "recording.marker" => {
+            let l = isocast.proto.text(args, "label", "")
+            if done { "Added the marker \u{201c}$l\u{201d}" } else { "Add the marker \u{201c}$l\u{201d}" }
+        }
+        "transition.take" | "transition.take_with" => "Put the preview on air",
+        "transition.set" => if done { "Changed the transition" } else { "Change the transition" },
+        "recording.start" => if done { "Started recording" } else { "Start recording" },
+        "recording.stop" => if done { "Stopped recording" } else { "Stop recording" },
+        "recording.pause" => if done { "Paused recording" } else { "Pause recording" },
+        "recording.resume" => if done { "Resumed recording" } else { "Resume recording" },
+        "recording.split" => "Split the recording",
+        "streaming.stop" => if done { "Stopped streaming" } else { "Stop streaming" },
+        "replay.start" => if done { "Started the replay buffer" } else { "Start the replay buffer" },
+        "replay.stop" => if done { "Stopped the replay buffer" } else { "Stop the replay buffer" },
+        "replay.save" => if done { "Saved a replay" } else { "Save a replay" },
+        "program.screenshot" => if done { "Took a screenshot" } else { "Take a screenshot" },
+        "cover.on" => if done { "Turned on Cover" } else { "Turn on Cover" },
+        _ => verb,
+    }
+}
+
+priv fn board_words_label(words: str) -> str {
+    if !(words.starts_with("In ") || words.starts_with("When ") || words.starts_with("At ")) { return first_up(words) }
+    let at = std.text.find(words, ", ") catch { NotFound => return first_up(words) }
+    let rest = words[(at + 2)..words.len()].clone()
+    if rest.is_empty() { first_up(words) } else { first_up(rest) }
+}
+
+priv fn board_cue_when_note(m: Model, c: std.json.Value, words: str, by: str) -> str {
+    let when = isocast.proto.get(c, "when")
+    let text = if !isocast.proto.text(when, "countdown_ends", "").is_empty() || words.starts_with("When the countdown") {
+        "when the countdown ends"
+    } else {
+        let fires = isocast.proto.text(c, "fires_at", "")
+        if !fires.is_empty() && (try std.time.parse_rfc3339(fires)) is .Ok(t) {
+            "at ${board_local_hhmm((std.num.max(t.ns, 0) / 1000000).to_u64(), m.boardx.tz_offset_sec)}"
+        } else { "" }
+    }
+    let guard = isocast.proto.text(c, "only_if_scene", "")
+    if !guard.is_empty() {
+        let part = "if ${board_quoted_scene(m, guard)} is on air"
+        text = if text.is_empty() { part } else { "$text $part" }
+    }
+    if !by.is_empty() && by != "app" && by != "isocast-ui" {
+        text = if text.is_empty() { by.clone() } else { "$text \u{00b7} $by" }
+    }
+    text
+}
+
+/// Applies a `cue_list` / `cue_set` / `cue_hold` / `cue_cancel` result from
+/// either the Blood or Rust engine.
+pub fn board_apply_cues(mut m: Model, r: std.json.Value) {
+    m.boardx.saw_live_cues = true
+    m.cues_held = isocast.proto.flag(r, "held", false)
+    for rec in isocast.proto.items(isocast.proto.get(r, "recent")) {
+        let rid = isocast.proto.text(rec, "id", "")
+        if !rid.is_empty() && !m.boardx.cue_used.contains(rid) { m.boardx.cue_used.push(rid) }
+    }
+    if m.boardx.cue_used.len() > 128 {
+        let start = m.boardx.cue_used.len() - 128
+        m.boardx.cue_used = m.boardx.cue_used[start..m.boardx.cue_used.len()].to_vec()
+    }
+    let rows: Vec<CueRow> = []
+    for c in isocast.proto.items(isocast.proto.get(r, "cues")) {
+        let id = isocast.proto.text(c, "id", "")
+        let words = isocast.proto.text(c, "words", "")
+        let act = isocast.proto.get(c, "do")
+        let what = if act.is_object() { board_cue_phrase(m, act, false) }
+            else if !words.is_empty() { board_sentence(m, board_words_label(words)) }
+            else { id.clone() }
+        let own_label = isocast.proto.text(c, "label", "")
+        let label = if own_label.is_empty() { what } else { "$own_label \u{00b7} $what" }
+        let by = isocast.proto.text(c, "by", "")
+        let state = isocast.proto.text(c, "state", "")
+        let waiting = state is "waiting" | "waiting_for_countdown"
+        let has_left = isocast.proto.get(c, "seconds_left").as_f64()
+        let left = if waiting { 0u64 } else { (std.num.max(has_left ?? 0.0, 0.0) * 1000.0).round().to_u64() }
+        let due = if !waiting && has_left.is_some() && !m.cues_held { m.now_ms + left } else { 0u64 }
+        let raw_prob = isocast.proto.text(c, "problem", "")
+        let problem = if raw_prob.is_empty() { "" } else { board_sentence(m, raw_prob) }
+        let cd = isocast.proto.text(isocast.proto.get(c, "when"), "countdown_ends", "")
+        if cd.is_empty() {
+            if (m.boardx.countdown_cues.find { x => x.cue_id == id }) is .Some(link) { cd = link.source.clone() }
+        }
+        let note = board_cue_when_note(m, c, words, by)
+        rows.push(CueRow { id, label, due_ms: due, left_ms: left, note, problem, state, countdown: cd, action: isocast.proto.text(act, "action", ""), by })
+    }
+    m.cues = rows
+    if m.boardx.cue_set_id == 0 {
+        m.boardx.countdown_cues = [x.clone() for x in m.boardx.countdown_cues if (m.cues.any { c => c.id == x.cue_id })]
+    }
+}
+
+priv fn board_sync_cues_from_status(mut m: Model, mut out: Vec<Cmd>, v: std.json.Value) {
+    if asked(m, "cue_list") || asked(m, "cue_set") || asked(m, "cue_hold") || asked(m, "cue_cancel") { return }
+    let sc = isocast.proto.get(v, "cues")
+    if sc.is_object() {
+        let waiting = isocast.proto.number(sc, "waiting", 0)
+        let held = isocast.proto.flag(sc, "held", false)
+        let next_id = isocast.proto.text(isocast.proto.get(sc, "next"), "id", "")
+        let cur_id = if m.cues.is_empty() { "" } else { m.cues[0].id.clone() }
+        if waiting != m.cues.len() || held != m.cues_held || (!next_id.is_empty() && next_id != cur_id) {
+            ask(mut m, mut out, "cue_list")
+        }
+    } else if m.boardx.saw_live_cues && (!m.cues.is_empty() || m.cues_held) && !(m.cues.any { c => c.local }) {
+        ask(mut m, mut out, "cue_list")
+    }
+}
+
+priv fn board_on_cue_fired(mut m: Model, mut out: Vec<Cmd>, p: std.json.Value) {
+    let id = isocast.proto.text(p, "id", "")
+    let err = isocast.proto.text(p, "error", "")
+    let words = isocast.proto.text(p, "words", "")
+    let found = if (m.cues.find_index { c => c.id == id }) is .Some(i) { m.cues[i].label.clone() } else { "" }
+    let what = if !found.is_empty() { found } else if !words.is_empty() { board_sentence(m, board_words_label(words)) } else { id.clone() }
+    if !err.is_empty() {
+        m.problem = "Cue failed: ${first_down(what)}. ${board_sentence(m, err)}"
+    } else {
+        m.note = "Cue: ${first_down(what)}"
+    }
+    if !id.is_empty() && !m.boardx.cue_used.contains(id) { m.boardx.cue_used.push(id.clone()) }
+    m.cues = [c.clone() for c in m.cues if c.id != id]
+    ask(mut m, mut out, "cue_list")
+}
+
+priv fn board_on_cue_skipped(mut m: Model, mut out: Vec<Cmd>, p: std.json.Value) {
+    let id = isocast.proto.text(p, "id", "")
+    let why = isocast.proto.text(p, "why", "")
+    let words = isocast.proto.text(p, "words", "")
+    let found = if (m.cues.find_index { c => c.id == id }) is .Some(i) { m.cues[i].label.clone() } else { "" }
+    let what = if !found.is_empty() { found } else if !words.is_empty() { board_sentence(m, board_words_label(words)) } else { id.clone() }
+    let said = board_sentence(m, why)
+    let clean = said.strip_suffix(".") ?? said
+    m.note = if clean.is_empty() { "Cue skipped: ${first_down(what)}" } else { "Cue skipped: ${first_down(what)}. $clean" }
+    if !id.is_empty() && !why.is_empty() { m.boardx.last_cue_warn = "$id: $why" }
+    m.cues = [c.clone() for c in m.cues if c.id != id]
+    ask(mut m, mut out, "cue_list")
+}
+
+priv fn board_cue_state_text(m: Model, c: CueRow) -> str {
+    if c.state is "waiting" | "waiting_for_countdown" { return "Not started" }
+    let left = countdown(m.cue_left(c))
+    if c.state == "off_air" { "Skipped in $left" } else { left }
+}
+
+priv fn board_open_cue(mut m: Model, scene: str) {
+    if !m.ready() || m.scenes.is_empty() {
+        m.note = if !m.ready() { "The engine is offline" } else { "Open a setup to add a cue." }
+        return
+    }
+    if m.sheet is .Settings && m.set.dirty {
+        m.set.failed = "Apply or cancel your changes first"
+        return
+    }
+    let counts = board_countdowns(m)
+    let cd = if counts.is_empty() { "" } else { counts[0].0.clone() }
+    let target = if !scene.is_empty() && m.find_scene(scene).is_some() { scene.clone() }
+        else if (m.scenes.find { s => s.id != m.program }) is .Some(s) { s.id.clone() }
+        else { m.scenes[0].id.clone() }
+    let when = if !cd.is_empty() { "countdown" } else { "after" }
+    let time = if m.now_ms >= 86400000 { board_local_hhmm(m.now_ms + 600000, m.boardx.tz_offset_sec) } else { "20:00" }
+    m.boardx.cue_draft = BoardCueDraft { when, countdown: cd, minutes: "5", time, scene: target }
+    m.boardx.page = .AddCue
+    m.sheet = .BoardX
+    m.pick = .None
+    if m.boardx.cue_draft.when == "after" {
+        m.desk.focus_at = .Some(at(["app", "layer", "scrim", "center", "sheet", "body", "minutes", "field"]))
+    }
+}
+
+priv fn board_new_cue_id(m: Model, raw: str) -> str {
+    let base = slug(raw, "app-cue")
+    let id = base.clone()
+    let n = 2u64
+    while (m.cues.any { c => c.id == id }) || m.boardx.cue_used.contains(id) {
+        id = "$base-$n"
+        n += 1
+    }
+    id
+}
+
+priv fn board_valid_hhmm(text: str) -> Option<str> {
+    let t = text.trim().clone()
+    let parts = t.split(":")
+    if parts.len() != 2 || parts[0].is_empty() || parts[0].len() > 2 || parts[1].len() != 2 { return .None }
+    if !(std.bytes.of_str(parts[0]).all { b => std.text.is_ascii_digit(b) }) { return .None }
+    if !(std.bytes.of_str(parts[1]).all { b => std.text.is_ascii_digit(b) }) { return .None }
+    let h = std.num.parse_u64(parts[0]) ?? return .None
+    let min = std.num.parse_u64(parts[1]) ?? return .None
+    if h > 23 || min > 59 { return .None }
+    .Some("${pad2(h)}:${pad2(min)}")
+}
+
+priv fn board_parse_cue_when(m: Model, d: BoardCueDraft) -> Result<(std.json.Value, u64), str> {
+    if d.when == "countdown" {
+        if d.countdown.is_empty() { return .Err("Choose a countdown source.") }
+        return .Ok((jo([("countdown_ends", js(d.countdown))]), 0u64))
+    }
+    if d.when == "at" {
+        let .Some(hhmm) = board_valid_hhmm(d.time) else { return .Err("Enter a time like 20:00.") }
+        let parts = hhmm.split(":")
+        let h = std.num.parse_u64(parts[0]) ?? 0u64
+        let min = std.num.parse_u64(parts[1]) ?? 0u64
+        let local_s = (m.now_ms / 1000).to_i64() + m.boardx.tz_offset_sec.to_i64()
+        let rem = local_s % 86400i64
+        let now_tod = (if rem < 0 { rem + 86400i64 } else { rem }).to_u64()
+        let want_tod = h * 3600 + min * 60
+        let wait_s = if want_tod > now_tod { want_tod - now_tod } else { 86400 - now_tod + want_tod }
+        return .Ok((jo([("at", js(hhmm))]), wait_s))
+    }
+    let clean = d.minutes.trim().replace(",", ".")
+    let mins = std.num.parse_f64(clean) catch { _ => return .Err("Enter minutes, up to 1440.") }
+    if !std.f64.is_finite(mins) { return .Err("Enter minutes, up to 1440.") }
+    let secs = (mins * 60.0).round()
+    if secs < 1.0 || secs > 86400.0 { return .Err("Enter minutes, up to 1440.") }
+    let whole = secs.to_u64()
+    .Ok((jo([("after_seconds", jn(whole))]), whole))
+}
+
+priv fn board_submit_cue(mut m: Model, mut out: Vec<Cmd>) {
+    let d = m.boardx.cue_draft.clone()
+    if d.busy || d.scene.is_empty() { return }
+    if !m.ready() { m.boardx.cue_draft.error = "The engine is offline."; return }
+    let (when_json, secs) = match board_parse_cue_when(m, d) {
+        .Ok(v) => v,
+        .Err(why) => { m.boardx.cue_draft.error = why; return }
+    }
+    let is_cd = d.when == "countdown"
+    let existing_id = if is_cd && (m.cues.find { c => c.countdown == d.countdown && (c.action == "scene.switch" || (c.action.is_empty() && (m.boardx.countdown_cues.any { x => x.cue_id == c.id }))) }) is .Some(prev) { prev.id.clone() } else { "" }
+    let replace = !existing_id.is_empty()
+    let id = if replace { existing_id }
+        else { board_new_cue_id(m, if is_cd { "app-${d.countdown}-ends" } else { "app-${d.scene}" }) }
+    if m.mode is .Demo {
+        let trig: isocast.cues.Trigger = if is_cd { .CountdownEnds { source_id: d.countdown.clone() } } else { .AfterMs(secs * 1000) }
+        let cue = isocast.cues.Cue { id: id.clone(), trigger: trig, action: .SwitchScene { scene: d.scene.clone(), canvas: "main" } }
+        let mode: isocast.cues.SetMode = if replace { .Replace } else { .Append }
+        if (try m.cueq.set([cue], mode, false, "app", m.now_ms)).is_err() {
+            m.boardx.cue_draft.error = "Couldn't add the cue."
+            return
+        }
+        if replace { m.cue_book = [r.clone() for r in m.cue_book if r.id != id] }
+        m.cue_book.push(CueRow { id, label: "Switch to ${m.scene_name(d.scene)}", action: "scene.switch" })
+        sync_cues(mut m)
+        m.sheet = .None
+        m.pick = .None
+        return
+    }
+    if is_cd && !replace {
+        m.boardx.countdown_cues.push(BoardCountdownLink { source: d.countdown.clone(), cue_id: id.clone() })
+    }
+    let row = jo([
+        ("id", js(id)),
+        ("when", when_json),
+        ("do", jo([("action", js("scene.switch")), ("args", jo([("scene", js(d.scene))]))])),
+    ])
+    m.boardx.cue_draft.busy = true
+    m.boardx.cue_draft.error = ""
+    m.boardx.cue_set_id = m.next_id
+    call(mut m, mut out, "cue_set", jo([("cues", ja([row])), ("dry_run", jn(false)), ("replace", jn(replace)), ("by", js("app"))]))
+}
+
+priv fn board_cue_set_reply(mut m: Model, err: std.json.Value, result: std.json.Value) {
+    m.boardx.cue_draft.busy = false
+    m.boardx.cue_set_id = 0
+    let open = m.sheet is .BoardX && m.boardx.page is .AddCue
+    if !err.is_null() {
+        m.boardx.countdown_cues = [x.clone() for x in m.boardx.countdown_cues if (m.cues.any { c => c.id == x.cue_id })]
+        let why = board_cue_refusal(m, isocast.proto.text(err, "message", "failed"))
+        if open { m.boardx.cue_draft.error = why } else { m.problem = "Couldn't add the cue: $why" }
+        return
+    }
+    board_apply_cues(mut m, result)
+    if open { m.sheet = .None; m.pick = .None }
+}
+
+priv fn board_form_row(mut v: ui.View<Msg>, p: Pal, key: str, label: str, body_fn: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: GAP }) { mut v =>
+        let st = v.style(ui.Style { font: body(), color: .Some(p.dim) })
+        v.text_box("label", label, .Fixed { pt: 96.0 }, .Hug, st)
+        body_fn(mut v)
+    }
+}
+
+priv fn board_cue_sheet(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    let d = m.boardx.cue_draft
+    let counts = board_countdowns(m)
+    let when_label = match d.when {
+        "countdown" => "When a countdown ends",
+        "at" => "At a time",
+        _ => "In some minutes",
+    }
+    let ctrl_w = BOARD_CUE_W - 2.0 - 32.0 - 96.0 - GAP
+    tray(mut v, p, BOARD_CUE_W, .Hug) { mut v =>
+        sheet_head(mut v, p, "Add cue")
+        hairline(mut v, "top-line", p.line)
+        v.col("body", ui.Box { gap: GAP, pad: ui.Insets.all(16.0) }) { mut v =>
+            board_form_row(mut v, p, "when", "When") { mut v =>
+                pop(mut v, p, "pick", when_label, ctrl_w, "boardx:cue-when")
+            }
+            if d.when == "countdown" && counts.len() > 1 {
+                let cd_name = if (counts.find { c => c.0 == d.countdown }) is .Some(c) { c.1.clone() } else { d.countdown.clone() }
+                board_form_row(mut v, p, "countdown", "Countdown") { mut v =>
+                    pop(mut v, p, "pick", cd_name, ctrl_w, "boardx:cue-countdown")
+                }
+            } else if d.when == "at" {
+                board_form_row(mut v, p, "time", "Time") { mut v =>
+                    let st = field_style(mut v, p, d.time.is_empty())
+                    v.field("field", "20:00", d.time, ui.FieldSpec { w: .Fill, h: .Fixed { pt: FIELD_H }, font: .Some(body()), style: st }) { move s => Msg.BoardX(.CueTime(s)) }
+                    v.on_key(.Enter, ui.Mods {}, .BoardX(.SubmitCue))
+                }
+            } else if d.when != "countdown" {
+                board_form_row(mut v, p, "minutes", "Minutes") { mut v =>
+                    let st = field_style(mut v, p, d.minutes.is_empty())
+                    v.field("field", "5", d.minutes, ui.FieldSpec { w: .Fill, h: .Fixed { pt: FIELD_H }, font: .Some(body()), style: st }) { move s => Msg.BoardX(.CueMinutes(s)) }
+                    v.on_key(.Enter, ui.Mods {}, .BoardX(.SubmitCue))
+                }
+            }
+            board_form_row(mut v, p, "scene", "Switch to") { mut v =>
+                pop(mut v, p, "pick", m.scene_name(d.scene), ctrl_w, "boardx:cue-scene")
+            }
+            if !d.error.is_empty() {
+                fill_text(mut v, "error", d.error, small(), p.red_ink)
+                v.describe_live_polite()
+            }
+        }
+        hairline(mut v, "foot-line", p.line)
+        v.row("foot", ui.Box { h: .Fixed { pt: 46.0 }, align: .Center, justify: .End, gap: GAP, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            button(mut v, p, "cancel", "Cancel", .Quiet, .Hug, 26.0, true, .Close)
+            let ok = !d.busy && !d.scene.is_empty()
+            button(mut v, p, "add", if d.busy { "Adding\u{2026}" } else { "Add cue" }, .Solid, .Hug, 26.0, ok, if ok { .BoardX(.SubmitCue) } else { .Nop })
+        }
+    }
+}
+
+// Persistent cue strip when the Cues dock is hidden.
+
+priv fn board_cue_strip_shown(m: Model) -> bool {
+    !m.desk.layouts[m.desk.at].tree.shows(.Cues) && (!m.cues.is_empty() || m.cues_held)
+}
+
+pub fn board_cue_strip_h(m: Model, tall: f32) -> f32 {
+    if !board_cue_strip_shown(m) { return 0.0 }
+    if m.cues.is_empty() { return BOARD_CUE_ROW + 1.0 }
+    let most = if tall < 700.0 { 2u64 } else { 3u64 }
+    std.num.min(m.cues.len(), most).to_f32() * BOARD_CUE_ROW + 1.0
+}
+
+priv fn board_cue_strip(m: Model, mut v: ui.View<Msg>, p: Pal, wide: f32, tall: f32) {
+    let h = board_cue_strip_h(m, tall)
+    if h <= 0.0 { return }
+    let st = v.style(ui.Style { bg: .Some(p.bar) })
+    v.col("cues", ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: h }, style: st }) { mut v =>
+        hairline(mut v, "rule", p.line)
+        if m.cues.is_empty() {
+            v.row("held", ui.Box { h: .Fixed { pt: BOARD_CUE_ROW }, align: .Center, gap: GAP, pad: ui.Insets { left: PAD, right: GAP } }) { mut v =>
+                icon(mut v, "s", .Timer, 14.0, p.dim)
+                fill_text(mut v, "t", "Cues are held", body(), p.ink)
+                button(mut v, p, "hold", "Release", .Plain, .Fixed { pt: 64.0 }, 20.0, m.ready(), if m.ready() { .CueHold } else { .Nop })
+                v.describe_label("Release the cues")
+            }
+            return
+        }
+        v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+            for i in 0..m.cues.len() {
+                let c = m.cues[i]
+                let first = i == 0
+                let state = board_cue_state_text(m, c)
+                let note = if !c.problem.is_empty() { c.problem.clone() } else { c.note.clone() }
+                let note_c = if !c.problem.is_empty() { p.amber_ink } else { p.dim }
+                let state_w = v.measure_text(state, mono()).ceil() + 2.0
+                let held_w = if m.cues_held && first { v.measure_text("Held", small_strong()).ceil() + GAP } else { 0.0 }
+                let btn_w = 64.0 + GAP
+                let tail = state_w + GAP + held_w + btn_w + 22.0 + GAP
+                let room = std.num.max(wide - PAD - GAP - 14.0 - GAP - tail, 60.0)
+                let title_need = v.measure_text(c.label, strong()).ceil() + 2.0
+                let show_note = !note.is_empty() && room > 220.0
+                let title_w = if show_note { std.num.min(title_need, (room * 0.55).floor()) } else { room }
+                let note_w = if show_note { std.num.max(room - title_w - GAP, 40.0) } else { 0.0 }
+                v.row_ix(i, ui.Box { h: .Fixed { pt: BOARD_CUE_ROW }, align: .Center, gap: GAP, pad: ui.Insets { left: PAD, right: GAP } }) { mut v =>
+                    icon(mut v, "s", .Timer, 14.0, if first { p.blue } else { p.dim })
+                    if show_note {
+                        v.row("title", ui.Box { w: .Fixed { pt: title_w } }) { mut v =>
+                            one_line(mut v, "t", c.label, title_w, strong(), if m.cues_held { p.dim } else { p.ink })
+                        }
+                        one_line(mut v, "note", note, note_w, small(), note_c)
+                    } else {
+                        one_line(mut v, "title", c.label, room, strong(), if m.cues_held { p.dim } else { p.ink })
+                    }
+                    if m.cues_held && first { say(mut v, "held", "Held", small_strong(), p.blue) }
+                    aside(mut v, "left", state, state_w, mono(), if first && !m.cues_held { p.ink } else { p.dim })
+                    if first {
+                        let lbl = if m.cues_held { "Release" } else { "Hold" }
+                        button(mut v, p, "hold", lbl, .Plain, .Fixed { pt: 64.0 }, 20.0, m.ready(), if m.ready() { .CueHold } else { .Nop })
+                        v.describe_label(if m.cues_held { "Release the cues" } else { "Hold the cues" })
+                    } else {
+                        v.spacer("hold-gap", .Fixed { pt: 64.0 }, .Fixed { pt: 1.0 })
+                    }
+                    symbol(mut v, p, "cancel", .Close, p.faint, .CueCancel(c.id.clone()))
+                    v.describe_label("Cancel ${c.label}")
+                }
+            }
+        }
+    }
+}
+
+/// The Cues dock body (called from `docks.blood`).
+pub fn board_cues_dock(m: Model, mut v: ui.View<Msg>, p: Pal, w: f32, h: f32) {
+    let tall = row_height(h - 33.0, m.cues.len(), 32.0)
+    v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+        if m.cues.is_empty() { nothing(mut v, p, if m.cues_held { "Cues are held" } else { "No cues waiting" }) }
+        for i in 0..m.cues.len() {
+            let c = m.cues[i]
+            let left = m.cue_left(c)
+            let waiting = c.state is "waiting" | "waiting_for_countdown"
+            let clock_txt = if waiting { "Waiting" } else { countdown(left) }
+            let clock_w = std.num.max(38.0, v.measure_text(clock_txt, strong()).ceil() + 2.0)
+            let fire_w = if c.local { 42.0 + GAP } else { 0.0 }
+            let st = row_fill(mut v, p, v.scope_id().index(i), "hot$i", false)
+            v.row_ix(i, ui.Box { h: .Fixed { pt: tall }, align: .Center, gap: GAP, pad: ui.Insets { left: PAD, right: GAP }, style: st }) { mut v =>
+                let soon = !waiting && left < 60000 && !m.cues_held
+                let clock = v.style(ui.Style { font: if waiting { small() } else { strong() }, color: .Some(if m.cues_held || waiting { p.faint } else if soon { p.amber_ink } else { p.ink }) })
+                v.text_box("left", clock_txt, .Fixed { pt: clock_w }, .Hug, clock)
+                let room = std.num.max(w - PAD - 3.0 * GAP - clock_w - fire_w - 22.0, 24.0)
+                let text = if !c.problem.is_empty() { "${c.label} \u{00b7} ${c.problem}" } else { c.label.clone() }
+                one_line(mut v, "label", text, room, body(), if !c.problem.is_empty() { p.amber_ink } else { p.dim })
+                if c.local {
+                    button(mut v, p, "fire", "Fire", .Quiet, .Hug, 22.0, true, .CueFire(c.id.clone()))
+                }
+                symbol(mut v, p, "cancel", .Close, p.faint, .CueCancel(c.id.clone()))
+                v.describe_label("Cancel ${c.label}")
+            }
+        }
+    }
+    foot(mut v, p) { mut v =>
+        let can_add = m.ready() && !m.scenes.is_empty()
+        let can_hold = m.ready() && (!m.cues.is_empty() || m.cues_held)
+        let can_mark = board_can_mark(m)
+        let slim = w < 228.0
+        button(mut v, p, "add", if slim { "Add" } else { "Add cue\u{2026}" }, .Quiet, .Hug, 22.0, can_add, if can_add { .BoardX(.OpenCue("")) } else { .Nop })
+        button(mut v, p, "hold", if m.cues_held { "Release" } else if slim { "Hold" } else { "Hold all" }, .Quiet, .Hug, 22.0, can_hold, if can_hold { .CueHold } else { .Nop })
+        button(mut v, p, "chapter", if w >= 290.0 { "Chapter marker" } else { "Marker" }, .Quiet, .Hug, 22.0, can_mark, if can_mark { .BoardX(.OpenMarker) } else { .Nop })
+    }
+}
+
+// Named recording markers.
+
+priv fn board_open_marker(mut m: Model) {
+    if !board_can_mark(m) { return }
+    if m.sheet is .Settings && m.set.dirty {
+        m.set.failed = "Apply or cancel your changes first"
+        return
+    }
+    m.boardx.marker_err = ""
+    m.boardx.page = .Marker
+    m.sheet = .BoardX
+    m.pick = .None
+    m.desk.focus_at = .Some(at(["app", "layer", "scrim", "center", "sheet", "body", "label", "field"]))
+}
+
+pub fn board_send_marker(mut m: Model, mut out: Vec<Cmd>, named: bool) {
+    if !board_can_mark(m) { return }
+    let typed = m.boardx.marker_text.trim().clone()
+    let label = if named && !typed.is_empty() { typed } else { "Marker" }
+    if m.mode is .Demo {
+        m.markers += 1
+        if named { m.boardx.marker_text = "" }
+        m.boardx.marker_err = ""
+        if m.sheet is .BoardX && m.boardx.page is .Marker { m.sheet = .None }
+        m.note = "Marked \u{201c}$label\u{201d}"
+        return
+    }
+    m.boardx.marker_busy = true
+    m.boardx.marker_err = ""
+    call(mut m, mut out, "marker", jo([("label", js(label))]))
+}
+
+priv fn board_marker_reply(mut m: Model, err: std.json.Value, result: std.json.Value) {
+    m.boardx.marker_busy = false
+    let open = m.sheet is .BoardX && m.boardx.page is .Marker
+    if !err.is_null() {
+        let why = isocast.proto.text(err, "message", "failed").replace("marker: ", "")
+        if open { m.boardx.marker_err = why } else { m.problem = "Couldn't add the marker: $why" }
+        return
+    }
+    m.markers += 1
+    m.boardx.marker_text = ""
+    if open { m.sheet = .None; m.pick = .None }
+    let label = isocast.proto.text(result, "label", "Marker")
+    let secs = (isocast.proto.get(result, "time_seconds").as_f64() ?? 0.0).to_f32()
+    let detail = if isocast.proto.get(result, "take").as_u64() is .Some(take) {
+        "Take $take at ${fixed1(secs)} s"
+    } else {
+        "${fixed1(secs)} s"
+    }
+    m.note = "Marked \u{201c}$label\u{201d} \u{00b7} $detail"
+}
+
+priv fn board_marker_sheet(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    let busy = m.boardx.marker_busy
+    let ok = board_can_mark(m)
+    tray(mut v, p, BOARD_MARKER_W, .Hug) { mut v =>
+        sheet_head(mut v, p, "Add marker")
+        hairline(mut v, "top-line", p.line)
+        v.col("body", ui.Box { gap: GAP, pad: ui.Insets.all(16.0) }) { mut v =>
+            v.row("label", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: GAP }) { mut v =>
+                let lst = v.style(ui.Style { font: body(), color: .Some(p.dim) })
+                v.text_box("label", "Label", .Fixed { pt: 52.0 }, .Hug, lst)
+                let st = field_style(mut v, p, m.boardx.marker_text.is_empty())
+                v.field("field", "Marker", m.boardx.marker_text, ui.FieldSpec { w: .Fill, h: .Fixed { pt: FIELD_H }, font: .Some(body()), style: st }) { move s => Msg.BoardX(.MarkerText(s)) }
+                v.on_key(.Enter, ui.Mods {}, .BoardX(.SubmitMarker))
+            }
+            if !m.boardx.marker_err.is_empty() {
+                fill_text(mut v, "error", m.boardx.marker_err, small(), p.red_ink)
+                v.describe_live_polite()
+            } else if !m.recording() {
+                fill_text(mut v, "idle", "Start recording to add a marker.", small(), p.dim)
+            }
+        }
+        hairline(mut v, "foot-line", p.line)
+        v.row("foot", ui.Box { h: .Fixed { pt: 46.0 }, align: .Center, justify: .End, gap: GAP, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            button(mut v, p, "cancel", "Cancel", .Quiet, .Hug, 26.0, true, .Close)
+            button(mut v, p, "add", if busy { "Adding\u{2026}" } else { "Add marker" }, .Solid, .Hug, 26.0, ok, if ok { .BoardX(.SubmitMarker) } else { .Nop })
+        }
+    }
+}

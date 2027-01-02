@@ -1,0 +1,1294 @@
+/// State and wiring for the window shell, menus, extra canvases, idle timers,
+/// and live preview/meter delivery when behind-chrome native layers are absent.
+namespace isocast_ui
+
+priv const FRAME_MAX_PIXELS: u64 = 4194304
+priv const FRAME_MAX_CHUNKS: u64 = 4096
+priv const FRAME_MAX_SIDE: u32 = 4096
+priv const FRAME_MAX_B64: u64 = 8388608
+priv const FRAME_STALE_CAP: u64 = 64
+priv const FRAME_LOCAL_PIC_CAP: u64 = 3
+priv const FRAME_PEAK_HOLD_MS: u64 = 1200
+priv const FRAME_FALL_DB_PER_S: f32 = 40.0
+priv const FRAME_EXTRA_BAR: f32 = 28.0
+
+pub struct FramePixels {
+    pub w: u32 = 0
+    pub h: u32 = 0
+    pub rgba: Vec<u8> = []
+}
+
+/// One monitor slot's in-window image state (Linux memfd host or RPC fallback).
+pub struct FrameSlot {
+    /// Uploaded texture owned by `Window.replace_image` (RPC fallback only).
+    pub img: ui.ImageId = ui.ImageId.none()
+    pub w: u32 = 0
+    pub h: u32 = 0
+    pub target: str = ""
+    pub seq: u64 = 0
+    pub in_flight: u64 = 0
+    pub req_gen: u64 = 0
+    pub req_target: str = ""
+    pub use_png: bool = false
+    pub retry_ms: u64 = 0
+    pub pending: Option<FramePixels> = .None
+    pub release: bool = false
+    /// Linux image-backed surface host state (external slot `UI_IMAGE_EXTERNAL | slot`).
+    pub host_ready: bool = false
+    pub host_failed: bool = false
+    pub host_w: u32 = 0
+    pub host_h: u32 = 0
+    pub host_frames: u32 = 0
+}
+
+pub struct FrameCanvas {
+    pub id: str
+    pub name: str
+    pub w: u32
+    pub h: u32
+}
+
+pub struct FrameState {
+    pub note: str = ""
+    /// True when the Linux image-backed surface host (memfd + AGM1) is attached.
+    pub image_host: bool = false
+    /// True while AGM1 shared-memory meters are actively delivering fresh rows.
+    pub shm_meters: bool = false
+    /// Open top-level in-window menu index (Linux/Windows).
+    pub menu: Option<u64> = .None
+    /// Whether the user hid the bottom status bar from View > Status Bar.
+    pub hide_status: bool = false
+    /// Chosen extra canvas id for the extra-canvas (Vertical) monitor pane.
+    pub canvas: str = ""
+    /// Marks the next `Cmd.Reveal` as File > Show Recordings so a missing folder
+    /// gets the friendly "created when recording starts" note.
+    pub reveal_recordings: bool = false
+    /// Monotonic counter bumped on every Cover edge and link reset.
+    pub cover_gen: u64 = 0
+    pub was_covered: bool = false
+    pub program: FrameSlot = FrameSlot {}
+    pub preview: FrameSlot = FrameSlot {}
+    pub extra: FrameSlot = FrameSlot {}
+    /// Cancelled `frame`/`snapshot`/`overview` RPC ids whose late replies are dropped.
+    pub stale_ids: Vec<u64> = []
+    pub meters_req: u64 = 0
+    pub meters_ms: u64 = 0
+    pub meters_retry_ms: u64 = 0
+    pub meter_tick: bool = false
+    /// Round-robin cursor when only one RPC picture request may be in flight (remote engines).
+    pub next_slot: u64 = 0
+    /// Count of fallback RPC frames uploaded (for diagnostics/tests).
+    pub rpc_frames: u64 = 0
+    /// Last seen permissions payload hash/text to trigger a device reload on change.
+    pub perms_seen: str = ""
+    /// Active non-blocking Linux file dialog, if any (at most one at a time).
+    pub pick: Option<FramePick> = .None
+    /// Active non-blocking Linux external-link open request (latest wins).
+    pub browse: Option<FrameBrowse> = .None
+}
+
+pub enum FrameMsg {
+    Open(str),
+    Menu(u64),
+    CloseMenu,
+    MenuRun(str),
+    Canvas(str),
+    PollVideo,
+    PollMeters,
+    DecayMeters,
+    PollHotkeys,
+    PollProfile,
+    PollPermissions,
+}
+
+priv fn frame_slot_meta(s: FrameSlot) -> (u64, u64, bool, u64, str) {
+    (s.in_flight, s.retry_ms, s.use_png, s.seq, s.target.clone())
+}
+
+priv fn frame_slot_has_rpc(s: FrameSlot) -> bool {
+    !s.img.is_none() || s.pending.is_some() || s.in_flight != 0
+}
+
+priv fn frame_take_stale(mut fs: FrameState, id: u64) -> bool {
+    let .Some(i) = fs.stale_ids.find_index { x => x == id } else { return false }
+    let _ = fs.stale_ids.remove(i) ?? 0
+    true
+}
+
+priv fn frame_push_stale(mut stale: Vec<u64>, id: u64) {
+    if id == 0 { return }
+    if stale.len() >= FRAME_STALE_CAP { let _ = stale.remove(0) ?? 0 }
+    stale.push(id)
+}
+
+priv fn frame_cancel_meters(mut fs: FrameState) {
+    if fs.meters_req == 0 { return }
+    let id = fs.meters_req
+    fs.meters_req = 0
+    frame_push_stale(mut fs.stale_ids, id)
+}
+
+priv fn frame_stale_pics(m: Model) -> u64 {
+    if m.framex.stale_ids.is_empty() { return 0 }
+    let n = 0u64
+    for p in m.pending {
+        if (p.method == "frame" || p.method == "snapshot") && m.framex.stale_ids.contains(p.id) { n += 1 }
+    }
+    n
+}
+
+priv fn frame_clear_slot_data(mut s: FrameSlot, mut stale: Vec<u64>) {
+    if s.in_flight != 0 {
+        frame_push_stale(mut stale, s.in_flight)
+        s.in_flight = 0
+    }
+    s.pending = .None
+    s.seq = 0
+    s.req_target = ""
+    s.w = 0
+    s.h = 0
+    if !s.img.is_none() { s.release = true }
+    s.host_ready = false
+    s.host_w = 0
+    s.host_h = 0
+}
+
+priv fn frame_clear_slot(mut fs: FrameState, slot: u32) {
+    let stale = std.mem.take(mut fs.stale_ids)
+    if slot == SLOT_PROGRAM { frame_clear_slot_data(mut fs.program, mut stale) }
+    else if slot == SLOT_PREVIEW { frame_clear_slot_data(mut fs.preview, mut stale) }
+    else if slot == SLOT_VERTICAL { frame_clear_slot_data(mut fs.extra, mut stale) }
+    fs.stale_ids = move stale
+}
+
+/// Drops all in-flight preview/meter RPCs and schedules fallback textures for release.
+pub fn frame_reset_link(mut m: Model) {
+    m.framex.cover_gen += 1
+    frame_clear_slot(mut m.framex, SLOT_PROGRAM)
+    frame_clear_slot(mut m.framex, SLOT_PREVIEW)
+    frame_clear_slot(mut m.framex, SLOT_VERTICAL)
+    m.framex.program.host_failed = false
+    m.framex.preview.host_failed = false
+    m.framex.extra.host_failed = false
+    m.framex.program.use_png = false
+    m.framex.preview.use_png = false
+    m.framex.extra.use_png = false
+    m.framex.program.retry_ms = 0
+    m.framex.preview.retry_ms = 0
+    m.framex.extra.retry_ms = 0
+    m.framex.program.target = ""
+    m.framex.preview.target = ""
+    m.framex.extra.target = ""
+    m.framex.stale_ids.clear()
+    m.framex.meters_req = 0
+    m.framex.meters_retry_ms = 0
+    m.framex.shm_meters = false
+    m.framex.perms_seen = ""
+}
+
+priv fn frame_zero_meters(mut m: Model) {
+    for i in 0..m.channels.len() {
+        m.channels[i].level_db = -60.0
+        m.channels[i].right_db = -60.0
+        m.channels[i].peak_db = -60.0
+        m.channels[i].peak_ms = 0
+    }
+}
+
+/// Keeps in-window preview slots and peak-hold meters aligned with `m.covered`
+/// so no pre-Cover frame or peak can linger after Cover engages.
+pub fn frame_sync_cover(mut m: Model) {
+    if m.covered == m.framex.was_covered { return }
+    m.framex.was_covered = m.covered
+    m.framex.cover_gen += 1
+    if m.covered {
+        frame_clear_slot(mut m.framex, SLOT_PROGRAM)
+        frame_clear_slot(mut m.framex, SLOT_PREVIEW)
+        frame_clear_slot(mut m.framex, SLOT_VERTICAL)
+        frame_cancel_meters(mut m.framex)
+        if m.mode is .Live { frame_zero_meters(mut m) }
+    } else {
+        // Cancel any covered-epoch in-flight fallback frame so only a fresh one renders.
+        frame_clear_slot(mut m.framex, SLOT_PROGRAM)
+        frame_clear_slot(mut m.framex, SLOT_VERTICAL)
+    }
+}
+
+/// Returns the image and pixel dimensions to draw for `slot` when `!m.native`.
+/// Never returns an image for Program or the extra canvas while `m.covered`.
+priv fn frame_slot_image_of(s: FrameSlot, slot: u32, use_host: bool) -> Option<(ui.ImageId, u32, u32)> {
+    if use_host && s.host_ready && s.host_w > 0u32 && s.host_h > 0u32 {
+        if ui.ExternalSlot.new(slot) is .Some(ext) {
+            return .Some((ui.ImageId.external(ext), s.host_w, s.host_h))
+        }
+    }
+    if !s.release && !s.img.is_none() && s.w > 0u32 && s.h > 0u32 {
+        return .Some((s.img, s.w, s.h))
+    }
+    .None
+}
+
+pub fn frame_slot_image(m: Model, slot: u32) -> Option<(ui.ImageId, u32, u32)> {
+    if !(m.mode is .Live) || !m.connected || m.hidden { return .None }
+    if m.covered && (slot == SLOT_PROGRAM || slot == SLOT_VERTICAL) { return .None }
+    let use_host = m.framex.image_host && !m.remote_engine
+    if slot == SLOT_PREVIEW { frame_slot_image_of(m.framex.preview, slot, use_host) }
+    else if slot == SLOT_VERTICAL { frame_slot_image_of(m.framex.extra, slot, use_host) }
+    else { frame_slot_image_of(m.framex.program, slot, use_host) }
+}
+
+// --- Extra canvases (S6) ---
+
+/// Every extra canvas in the setup (top-level `vertical` plus `canvases[]`), deduplicated by id.
+pub fn frame_extra_canvases(m: Model) -> Vec<FrameCanvas> {
+    let out: Vec<FrameCanvas> = []
+    let v = isocast.proto.get(m.raw, "vertical")
+    if v.is_object() {
+        let w = std.num.max(isocast.proto.number(v, "width", 1080), 1).to_u32()
+        let h = std.num.max(isocast.proto.number(v, "height", 1920), 1).to_u32()
+        out.push(FrameCanvas { id: "vertical", name: isocast.proto.text(v, "name", "Vertical"), w, h })
+    }
+    for c in rows_of(m.raw, "canvases") {
+        let id = isocast.proto.text(c, "id", "")
+        if id.is_empty() || id == "main" || (out.any { x => x.id == id }) { continue }
+        let dw = if id == "vertical" { 1080u64 } else { 1920u64 }
+        let dh = if id == "vertical" { 1920u64 } else { 1080u64 }
+        let w = std.num.max(isocast.proto.number(c, "width", dw), 1).to_u32()
+        let h = std.num.max(isocast.proto.number(c, "height", dh), 1).to_u32()
+        let name = isocast.proto.text(c, "name", "")
+        let label = if name.is_empty() { title_case(id) } else { name }
+        out.push(FrameCanvas { id, name: label, w, h })
+    }
+    out
+}
+
+/// The extra canvas currently viewed in the `Dock.Vertical` monitor pane.
+pub fn frame_active_extra(m: Model) -> Option<FrameCanvas> {
+    let all = frame_extra_canvases(m)
+    if all.is_empty() { return .None }
+    if !m.framex.canvas.is_empty() {
+        for c in all { if c.id == m.framex.canvas { return .Some(c.clone()) } }
+    }
+    if m.has_vertical() {
+        for c in all { if c.id == "vertical" { return .Some(c.clone()) } }
+    }
+    .Some(all[0].clone())
+}
+
+/// Tab label for `Dock.Vertical`: keeps "Vertical 9:16" for a 9:16 vertical canvas
+/// or when none exists, and names whichever other extra canvas is active.
+pub fn frame_extra_tab_label(m: Model) -> str {
+    let .Some(c) = frame_active_extra(m) else { return Dock.Vertical.title() }
+    if c.id == "vertical" && c.w.to_u64() * 16 == c.h.to_u64() * 9 { return Dock.Vertical.title() }
+    c.name
+}
+
+/// Max `(width, height)` for a `shared_frames` request, rotated for portrait or square canvases
+/// so non-16:9 canvases are not artificially downscaled by a landscape cap.
+pub fn frame_feed_cap(cw: u32, ch: u32, long_side: u32, short_side: u32) -> (u32, u32) {
+    if ch > cw { (short_side, long_side) }
+    else if ch == cw && cw > 0u32 { (short_side, short_side) }
+    else { (long_side, short_side) }
+}
+
+/// Measures each visible monitor's pixel width directly from the dock layout when
+/// behind-chrome `View.surface` holes are not emitted (Linux and fallback hosts).
+pub fn frame_measure_layout(mut m: Model, vp: ui.Size, scale: f32) {
+    if vp.w <= 0.0 || vp.h <= 0.0 || scale <= 0.0 { return }
+    let t = m.desk.layouts[m.desk.at].tree
+    let panes = t.place(std.num.max(vp.w - m.side(), 1.0), std.num.max(vp.h - frame_chrome(m), 1.0), 1.0).panes
+    let (mcw, mch) = canvas_size(m)
+    let extras = frame_extra_canvases(m)
+    let bar = if extras.len() > 1 { FRAME_EXTRA_BAR + 1.0 } else { 0.0 }
+    for a in panes {
+        let n = t.nodes[a.node]
+        let d = n.docks[n.active]
+        let bh = std.num.max(a.h - TABS, 0.0)
+        if a.w <= 0.0 || bh <= 0.0 { continue }
+        match d {
+            .Program => {
+                let (pw, _) = snug_for(a.w, bh, mcw.to_f32(), mch.to_f32())
+                m.monitor_px[0] = (pw * scale).ceil().to_u32()
+            }
+            .Preview => {
+                let (pw, _) = snug_for(a.w, bh, mcw.to_f32(), mch.to_f32())
+                m.monitor_px[1] = (pw * scale).ceil().to_u32()
+            }
+            .Vertical => {
+                let (ew, eh) = if frame_active_extra(m) is .Some(c) { (c.w.to_f32(), c.h.to_f32()) } else { (9.0f32, 16.0f32) }
+                let (pw, _) = fit_aspect(a.w, std.num.max(bh - bar, 1.0), ew, eh)
+                m.monitor_px[2] = (pw * scale).ceil().to_u32()
+            }
+            _ => {}
+        }
+    }
+}
+
+// --- RPC preview fallback (when native/image host is unavailable or failed) ---
+
+priv fn frame_slot_needs_rpc(m: Model, slot: u32) -> bool {
+    if m.native { return false }
+    if m.covered && (slot == SLOT_PROGRAM || slot == SLOT_VERTICAL) { return false }
+    let dock = if slot == SLOT_PREVIEW { Dock.Preview } else if slot == SLOT_VERTICAL { Dock.Vertical } else { Dock.Program }
+    if !m.tree().shows(dock) { return false }
+    if !m.framex.image_host || m.remote_engine { return true }
+    if slot == SLOT_PREVIEW { m.framex.preview.host_failed && !m.framex.preview.host_ready }
+    else if slot == SLOT_VERTICAL { m.framex.extra.host_failed && !m.framex.extra.host_ready }
+    else { m.framex.program.host_failed && !m.framex.program.host_ready }
+}
+
+priv fn frame_can_rpc_video(m: Model) -> bool {
+    m.can("frame") || m.can("snapshot")
+}
+
+pub fn frame_wants_rpc_video(m: Model) -> bool {
+    if m.native || !(m.mode is .Live) || !m.connected || m.hidden || !frame_can_rpc_video(m) { return false }
+    let feeds = wanted_feeds(m, here())
+    feeds.any { f => frame_slot_needs_rpc(m, f.slot) }
+}
+
+priv fn frame_rpc_width(m: Model, slot: u32) -> u32 {
+    let idx = (slot - SLOT_PROGRAM).to_u64()
+    let px = if idx < 3 { m.monitor_px[idx] } else { 960u32 }
+    let want = if here() is .Linux { m.prefs.width(px) } else { std.num.max(px, 320u32) }
+    std.num.clamp(want, 64u32, 1280u32)
+}
+
+priv fn frame_snapshot_params(target: str, width: u32) -> std.json.Value {
+    // `snapshot` validates `width` (only `frame` rewrites `max_width` to `width`).
+    if target == "program" { return jo([("width", jn(width))]) }
+    if target == "preview" { return jo([("preview", jn(true)), ("width", jn(width))]) }
+    if (try std.text.strip_suffix(target, "-program")) is .Ok(cid) {
+        return jo([("canvas", js(cid)), ("width", jn(width))])
+    }
+    if (try std.text.strip_suffix(target, "-preview")) is .Ok(cid) {
+        return jo([("canvas", js(cid)), ("preview", jn(true)), ("width", jn(width))])
+    }
+    jo([("width", jn(width))])
+}
+
+priv fn frame_send_slot_rpc(mut m: Model, mut out: Vec<Cmd>, slot: u32, target: str) -> bool {
+    let (in_flight, retry_ms, cur_png, cur_seq, cur_target) = if slot == SLOT_PREVIEW { frame_slot_meta(m.framex.preview) }
+        else if slot == SLOT_VERTICAL { frame_slot_meta(m.framex.extra) }
+        else { frame_slot_meta(m.framex.program) }
+    if in_flight != 0 || m.now_ms < retry_ms { return false }
+    let width = frame_rpc_width(m, slot)
+    let use_png = (cur_png || !m.can("frame")) && m.can("snapshot")
+    if !use_png && !m.can("frame") { return false }
+    let seq = if cur_target == target { cur_seq } else { 0u64 }
+    let id = m.next_id
+    if use_png {
+        call(mut m, mut out, "snapshot", frame_snapshot_params(target, width))
+    } else {
+        let fps = std.num.min(m.prefs.fps(), 15u32)
+        let fields: Vec<(str, std.json.Value)> = [
+            ("target", js(target)),
+            ("max_width", jn(width)),
+            ("timeout_ms", jn(500u32)),
+            ("fps", jn(fps)),
+        ]
+        if seq > 0 { fields.push(("after", jn(seq))) }
+        call(mut m, mut out, "frame", jo(fields))
+    }
+    let gen = m.framex.cover_gen
+    if slot == SLOT_PROGRAM {
+        if m.framex.program.target != target { m.framex.program.seq = 0; m.framex.program.target = target.clone() }
+        m.framex.program.in_flight = id
+        m.framex.program.req_gen = gen
+        m.framex.program.req_target = target.clone()
+    } else if slot == SLOT_PREVIEW {
+        if m.framex.preview.target != target { m.framex.preview.seq = 0; m.framex.preview.target = target.clone() }
+        m.framex.preview.in_flight = id
+        m.framex.preview.req_gen = gen
+        m.framex.preview.req_target = target.clone()
+    } else {
+        if m.framex.extra.target != target { m.framex.extra.seq = 0; m.framex.extra.target = target.clone() }
+        m.framex.extra.in_flight = id
+        m.framex.extra.req_gen = gen
+        m.framex.extra.req_target = target.clone()
+    }
+    true
+}
+
+priv fn frame_poll_video(mut m: Model, mut out: Vec<Cmd>) {
+    frame_sync_cover(mut m)
+    if !frame_wants_rpc_video(m) { return }
+    let feeds = wanted_feeds(m, here())
+    let need = [f.clone() for f in feeds if frame_slot_needs_rpc(m, f.slot)]
+    if need.is_empty() { return }
+    let active = (if m.framex.program.in_flight != 0 { 1u64 } else { 0u64 })
+        + (if m.framex.preview.in_flight != 0 { 1u64 } else { 0u64 })
+        + (if m.framex.extra.in_flight != 0 { 1u64 } else { 0u64 })
+        + frame_stale_pics(m)
+    if m.remote_engine {
+        // The engine permits only one pending snapshot/frame per remote peer,
+        // including cancelled requests whose replies have not yet drained.
+        if active > 0 { return }
+        let n = need.len()
+        for k in 0..n {
+            let idx = (m.framex.next_slot + k) % n
+            if frame_send_slot_rpc(mut m, mut out, need[idx].slot, need[idx].target) {
+                m.framex.next_slot = (idx + 1) % n
+                return
+            }
+        }
+        return
+    }
+    for f in need {
+        if active >= FRAME_LOCAL_PIC_CAP { break }
+        if frame_send_slot_rpc(mut m, mut out, f.slot, f.target) { active += 1 }
+    }
+}
+
+priv fn frame_decode_picture(b64: str) -> Option<FramePixels> {
+    if b64.is_empty() || b64.len() > FRAME_MAX_B64 { return .None }
+    let raw = std.enc.base64_decode_vec(b64, .Standard) ?? return .None
+    let caps = image.Caps { max_pixels: FRAME_MAX_PIXELS, max_chunks: FRAME_MAX_CHUNKS }
+    let hdr = image.inspect(raw, caps) ?? return .None
+    if !(hdr.format is .Jpeg | .Png) { return .None }
+    if hdr.w == 0u32 || hdr.h == 0u32 || hdr.w > FRAME_MAX_SIDE || hdr.h > FRAME_MAX_SIDE { return .None }
+    let img = image.decode(raw, caps) ?? return .None
+    let expect = img.w.to_u64() * img.h.to_u64() * 4u64
+    if img.pixels.len() < expect { return .None }
+    let px = move img.pixels
+    // Force opaque alpha so monitor frames never blend with the well behind them.
+    let i = 3u64
+    while i < expect { px[i] = 255u8; i += 4u64 }
+    .Some(FramePixels { w: img.w, h: img.h, rgba: move px })
+}
+
+priv fn frame_finish_slot(mut s: FrameSlot, method: str, v: std.json.Value, now_ms: u64, cover_gen: u64, covered: bool, can_snap: bool, slot: u32) {
+    let req_gen = s.req_gen
+    let req_target = s.req_target.clone()
+    s.in_flight = 0
+    s.req_target = ""
+    let err = isocast.proto.get(v, "error")
+    if !err.is_null() {
+        let code = isocast.proto.get(err, "code").as_i64() ?? 0
+        let msg = isocast.proto.text(err, "message", "")
+        if method == "frame" && can_snap && (code == isocast.proto.METHOD_NOT_FOUND || msg.contains("reply limit") || msg.contains("jpeg") || msg.contains("JPEG")) {
+            s.use_png = true
+            s.retry_ms = now_ms + 50
+            return
+        }
+        // Timeouts on a still frame or cover/setup transitions retry quickly.
+        let quick = msg.contains("timed out") || msg.contains("ask again") || msg.contains("changed during capture")
+        s.retry_ms = now_ms + (if quick { 80u64 } else { 400u64 })
+        return
+    }
+    if req_gen != cover_gen || req_target != s.target { return }
+    if covered && (slot == SLOT_PROGRAM || slot == SLOT_VERTICAL) { return }
+    let result = isocast.proto.get(v, "result")
+    let b64 = if method == "frame" { isocast.proto.text(result, "jpeg_base64", "") } else { isocast.proto.text(result, "png_base64", "") }
+    if method == "frame" {
+        let got_target = isocast.proto.text(result, "target", "")
+        if !got_target.is_empty() && got_target != req_target { return }
+        let seq = isocast.proto.number(result, "seq", 0)
+        if seq > 0 { s.seq = seq }
+    }
+    if frame_decode_picture(b64) is .Some(pic) {
+        s.pending = .Some(move pic)
+        s.retry_ms = 0
+    } else {
+        if method == "frame" && can_snap { s.use_png = true }
+        s.retry_ms = now_ms + 250
+    }
+}
+
+/// Releases fallback textures for slots that are no longer wanted or are covered.
+pub fn frame_prune_slots(mut m: Model) {
+    let feeds = if m.native { [] } else { wanted_feeds(m, here()) }
+    for slot in [SLOT_PROGRAM, SLOT_PREVIEW, SLOT_VERTICAL] {
+        let want = feeds.find_index { f => f.slot == slot }
+        let covered = m.covered && (slot == SLOT_PROGRAM || slot == SLOT_VERTICAL)
+        let keep = want is .Some(_) && !covered && frame_slot_needs_rpc(m, slot)
+        if !keep {
+            let has = if slot == SLOT_PREVIEW { frame_slot_has_rpc(m.framex.preview) }
+                else if slot == SLOT_VERTICAL { frame_slot_has_rpc(m.framex.extra) }
+                else { frame_slot_has_rpc(m.framex.program) }
+            if has {
+                let stale = std.mem.take(mut m.framex.stale_ids)
+                if slot == SLOT_PROGRAM {
+                    let hr = m.framex.program.host_ready; let hw = m.framex.program.host_w; let hh = m.framex.program.host_h
+                    frame_clear_slot_data(mut m.framex.program, mut stale)
+                    if !covered && want.is_some() { m.framex.program.host_ready = hr; m.framex.program.host_w = hw; m.framex.program.host_h = hh }
+                } else if slot == SLOT_PREVIEW {
+                    let hr = m.framex.preview.host_ready; let hw = m.framex.preview.host_w; let hh = m.framex.preview.host_h
+                    frame_clear_slot_data(mut m.framex.preview, mut stale)
+                    if want.is_some() { m.framex.preview.host_ready = hr; m.framex.preview.host_w = hw; m.framex.preview.host_h = hh }
+                } else {
+                    let hr = m.framex.extra.host_ready; let hw = m.framex.extra.host_w; let hh = m.framex.extra.host_h
+                    frame_clear_slot_data(mut m.framex.extra, mut stale)
+                    if !covered && want.is_some() { m.framex.extra.host_ready = hr; m.framex.extra.host_w = hw; m.framex.extra.host_h = hh }
+                }
+                m.framex.stale_ids = move stale
+            }
+        }
+    }
+}
+
+// --- Meters (AGM1 shm + RPC fallback) ---
+
+priv fn frame_push_channel_db(mut c: Channel, left_in: f32, right_in: f32, peak_in: f32, now_ms: u64, fall: f32) -> bool {
+    let l = std.num.clamp(if std.f32.is_finite(left_in) { left_in } else { -60.0 }, -60.0, 0.0)
+    let r = std.num.clamp(if std.f32.is_finite(right_in) { right_in } else { -60.0 }, -60.0, 0.0)
+    let pk = std.num.clamp(if std.f32.is_finite(peak_in) { peak_in } else { -60.0 }, -60.0, 0.0)
+    let nl = std.num.max(l, std.num.max(c.level_db - fall, -60.0))
+    let nr = std.num.max(r, std.num.max(c.right_db - fall, -60.0))
+    let top = std.num.max(pk, std.num.max(nl, nr))
+    let np = c.peak_db
+    let nms = c.peak_ms
+    if top >= np {
+        np = top
+        nms = now_ms
+    } else if now_ms.saturating_sub(nms) > FRAME_PEAK_HOLD_MS {
+        np = std.num.max(top, std.num.max(np - fall, -60.0))
+    }
+    let moved = (nl - c.level_db).abs() >= 0.1 || (nr - c.right_db).abs() >= 0.1 || (np - c.peak_db).abs() >= 0.1
+    c.level_db = nl
+    c.right_db = nr
+    c.peak_db = np
+    c.peak_ms = nms
+    moved
+}
+
+priv fn frame_meter_fall(mut m: Model) -> f32 {
+    let prev = m.framex.meters_ms
+    m.framex.meters_ms = m.now_ms
+    if prev == 0 { return 60.0 }
+    if m.now_ms <= prev { return 0.0 }
+    let dt = std.num.min(m.now_ms - prev, 2000u64).to_f32() / 1000.0
+    dt * FRAME_FALL_DB_PER_S
+}
+
+/// Applies `status.live.levels` (`[{source, peak_db, rms_db}]`) when `!m.native && !shm_meters`.
+pub fn frame_apply_level_rows(mut m: Model, rows: [std.json.Value]) {
+    if m.native || m.framex.shm_meters || !(m.mode is .Live) { return }
+    let fall = frame_meter_fall(mut m)
+    let now = m.now_ms
+    for i in 0..m.channels.len() {
+        let id = m.channels[i].id.clone()
+        let found = rows.find_index { r => isocast.proto.text(r, "source", "") == id }
+        if found is .Some(k) {
+            let row = rows[k]
+            let pk = (isocast.proto.get(row, "peak_db").as_f64() ?? -60.0).to_f32()
+            let rms = (isocast.proto.get(row, "rms_db").as_f64() ?? pk.to_f64()).to_f32()
+            let lvl = std.num.max(rms, pk - 3.0)
+            let _ = frame_push_channel_db(mut m.channels[i], lvl, lvl, pk, now, fall)
+        } else {
+            let _ = frame_push_channel_db(mut m.channels[i], -60.0, -60.0, -60.0, now, fall)
+        }
+    }
+}
+
+priv fn frame_apply_overview_levels(mut m: Model, result: std.json.Value) {
+    if m.native || m.framex.shm_meters || !(m.mode is .Live) { return }
+    let rows: Vec<std.json.Value> = []
+    for s in isocast.proto.items(isocast.proto.get(result, "sources")) {
+        let pk = isocast.proto.get(s, "peak_db")
+        if pk.is_null() { continue }
+        rows.push(jo([("source", js(isocast.proto.text(s, "id", ""))), ("peak_db", pk), ("rms_db", isocast.proto.get(s, "rms_db"))]))
+    }
+    let prog = isocast.proto.get(result, "program_level")
+    if prog.is_object() { rows.push(prog) }
+    frame_apply_level_rows(mut m, rows)
+}
+
+priv fn frame_wants_rpc_meters(m: Model) -> bool {
+    if m.native || m.framex.shm_meters || !(m.mode is .Live) || !m.connected || m.hidden { return false }
+    if m.covered || m.sheet is .Templates || !m.installing.is_empty() { return false }
+    if !m.tree().shows(.Mixer) || m.channels.is_empty() { return false }
+    if m.channels.len() <= 1 && !m.recording() && !m.on_air() { return false }
+    m.can("overview") || m.recording()
+}
+
+priv fn frame_meters_holding(m: Model) -> bool {
+    if m.native || !(m.mode is .Live) || m.hidden || !m.tree().shows(.Mixer) { return false }
+    m.channels.any { c => c.level_db > -59.9 || c.right_db > -59.9 || c.peak_db > -59.9 }
+}
+
+priv fn frame_poll_meters(mut m: Model, mut out: Vec<Cmd>) {
+    if !frame_wants_rpc_meters(m) { return }
+    if m.framex.meters_req != 0 || m.now_ms < m.framex.meters_retry_ms { return }
+    if m.can("overview") {
+        let id = m.next_id
+        call(mut m, mut out, "overview", no_params())
+        m.framex.meters_req = id
+    } else if m.recording() {
+        ask(mut m, mut out, "status")
+    }
+}
+
+priv fn frame_decay_meters(mut m: Model) {
+    if m.native || !(m.mode is .Live) { return }
+    if m.framex.shm_meters {
+        // Ask pump_image_host to re-read the current AGM1 rows so bars and held
+        // peaks decay smoothly toward silence even after the shm value stops changing.
+        m.framex.meter_tick = true
+        return
+    }
+    let fall = if m.covered { 60.0 } else { frame_meter_fall(mut m) }
+    let now = m.now_ms
+    for i in 0..m.channels.len() {
+        let _ = frame_push_channel_db(mut m.channels[i], -60.0, -60.0, -60.0, now, fall)
+    }
+}
+
+// --- File dialog, path and clipboard helpers (S8) ---
+
+priv fn frame_is_ascii_alpha(b: u8) -> bool { (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) }
+
+/// True for POSIX `/...`, Windows drive `C:\...` / `C:/...`, and UNC `\\...` paths.
+pub fn frame_is_abs_path(path: str) -> bool {
+    let n = path.len()
+    if n == 0 { return false }
+    if path.byte(0) == 47u8 { return true }
+    if n >= 2 && path.byte(0) == 92u8 && path.byte(1) == 92u8 { return true }
+    n >= 3 && frame_is_ascii_alpha(path.byte(0)) && path.byte(1) == 58u8 && (path.byte(2) == 92u8 || path.byte(2) == 47u8)
+}
+
+/// Expands a leading `~` or `~/` (and `~\` on Windows) using `home`.
+pub fn frame_expand_home(path: str, home: str, os: std.os.Os) -> str {
+    if home.is_empty() || !path.starts_with("~") { return path.clone() }
+    if path.len() == 1 { return home.clone() }
+    let sep = path.byte(1)
+    let is_sep = sep == 47u8 || (os is .Windows && sep == 92u8)
+    if !is_sep { return path.clone() }
+    let i = 2u64
+    while i < path.len() && (path.byte(i) == 47u8 || (os is .Windows && path.byte(i) == 92u8)) { i += 1 }
+    let rest = path[i..path.len()].clone()
+    let join = if os is .Windows && home.contains("\\") { "\\" } else { "/" }
+    let base = if home.ends_with("/") || home.ends_with("\\") { home[0..home.len() - 1].clone() } else { home.clone() }
+    if rest.is_empty() { base } else { "$base$join$rest" }
+}
+
+priv fn frame_parent_dir(path: str) -> str {
+    let n = path.len()
+    if n == 0 { return "" }
+    let last = path.byte(n - 1)
+    if last == 47u8 || last == 92u8 { return path.clone() }
+    let i = n
+    while i > 0 {
+        i -= 1
+        let b = path.byte(i)
+        if b == 47u8 || b == 92u8 {
+            if i == 0 { return "/" }
+            if i == 2 && frame_is_ascii_alpha(path.byte(0)) && path.byte(1) == 58u8 { return path[0..3].clone() }
+            return path[0..i].clone()
+        }
+    }
+    ""
+}
+
+/// Starting directory for a `.Choose` request, supporting POSIX, Windows drive and UNC paths.
+pub fn frame_choose_dir(m: Model, to: str, folder: bool, home: str, os: std.os.Os) -> Option<str> {
+    let base_to = if (try std.text.strip_suffix(to, "[]")) is .Ok(s) { s } else { to.clone() }
+    let now = if typed_in(m, base_to) is .Some(i) { m.typing[i].text.clone() }
+        else if base_to is "wiz:folder" | "guidex:folder" { m.wiz.folder.clone() }
+        else if base_to == "guidex:tpl_music" { m.guidex.tpl_music.clone() }
+        else if base_to == "guidex:tpl_video" { m.guidex.tpl_video.clone() }
+        else if base_to == "deckx:import-file" { m.deckx.import_path.clone() }
+        else if base_to == "deckx:save-folder" { m.deckx.save_folder.clone() }
+        else if base_to == "deckx:open-file" { m.deckx.open_path.clone() }
+        else if (try std.text.strip_prefix(base_to, "propsx:txt-file/")) is .Ok(id) { plain(look_up(m.raw, "sources@$id/file")) }
+        else if (try std.text.strip_prefix(base_to, "propsx:itxt-file/")) is .Ok(path) {
+            if props_item_at(m.raw, m.edited(), path) is .Some(it) { isocast.proto.text(isocast.proto.get(it, "content"), "file", "") } else { "" }
+        } else if (try std.text.strip_prefix(base_to, "propsx:iimg/")) is .Ok(rest) {
+            let parts = rest.split("|")
+            if !parts.is_empty() && props_item_at(m.raw, m.edited(), parts[0]) is .Some(it) { isocast.proto.text(isocast.proto.get(it, "content"), "path", "") } else { "" }
+        } else if base_to == "add:text" { m.ed.text.clone() }
+        else if (try std.text.strip_prefix(base_to, "set:")) is .Ok(rest) { plain(look_up(m.set.draft, rest)) }
+        else if (try std.text.strip_prefix(base_to, "edit:")) is .Ok(rest) { plain(look_up(m.raw, rest)) }
+        else if (try std.text.strip_prefix(base_to, "file:")) is .Ok(rest) {
+            let parts = rest.split("/")
+            let sid = if parts.is_empty() { rest.clone() } else { parts[0].clone() }
+            let files = isocast.proto.strings(look_up(m.raw, "sources@$sid/files"))
+            let ix = if parts.len() == 3 && parts[1] == "set" { std.num.parse_u64(parts[2]) ?? 0u64 }
+                else if parts.len() == 2 && parts[1] == "add" && !files.is_empty() { files.len() - 1 }
+                else { 0u64 }
+            if files.is_empty() { "" } else if ix < files.len() { files[ix].clone() } else { files[0].clone() }
+        } else if (try std.text.strip_prefix(base_to, "slides:")) is .Ok(rest) {
+            let parts = rest.split("/")
+            let files = if parts.is_empty() { [] } else { isocast.proto.strings(look_up(m.raw, "sources@${parts[0]}/files")) }
+            if files.is_empty() { "" } else { files[0].clone() }
+        } else { "" }
+    let expanded = frame_expand_home(now.trim(), home, os)
+    if !frame_is_abs_path(expanded) { return .None }
+    if folder { return .Some(expanded) }
+    let dir = frame_parent_dir(expanded)
+    if frame_is_abs_path(dir) { .Some(dir) } else { .None }
+}
+
+priv fn frame_image_exts() -> Vec<str> {
+    ["png", "jpg", "jpeg", "gif", "webp", "bmp", "tga", "svg"]
+}
+
+priv fn frame_media_exts() -> Vec<str> {
+    ["mp4", "mov", "mkv", "webm", "m4v", "avi", "mp3", "wav", "flac", "m4a", "aac", "ogg", "opus"]
+}
+
+/// Bare filename extension filters for a `.Choose` target, matching `isocast-rune`.
+pub fn frame_choose_exts(m: Model, to: str, folder: bool) -> Vec<str> {
+    if folder { return [] }
+    let key = if (try std.text.strip_suffix(to, "[]")) is .Ok(s) { s } else { to.clone() }
+    if key == "add:text" {
+        if m.ed.kind is "image" | "slideshow" { return frame_image_exts() }
+        if m.ed.kind == "media" { return frame_media_exts() }
+        if m.ed.kind == "browser" { return ["html", "htm", "svg"] }
+        return []
+    }
+    if key.starts_with("slides:") { return frame_image_exts() }
+    if key.starts_with("file:") { return frame_media_exts() }
+    if key.starts_with("page:") { return ["html", "htm", "svg"] }
+    if key == "change:file" { return ["mov", "webm", "mp4", "mkv"] }
+    if key == "change:image" { return ["png", "jpg", "jpeg", "webp", "bmp"] }
+    if key == "want:" {
+        if m.ed.want.starts_with(CHANGE) { return ["mov", "webm", "mp4", "mkv"] }
+        if m.ed.want.ends_with("/lut") { return ["cube", "png"] }
+        if m.ed.want.ends_with("/image_mask") { return frame_image_exts() }
+        return []
+    }
+    if (try std.text.strip_prefix(key, "vfx:")) is .Ok(rest) {
+        let parts = rest.split("/")
+        if parts.len() >= 3 && parts[2] == "path" {
+            let idx: Option<u64> = try std.num.parse_u64(parts[1])
+            if idx is .Some(i) {
+                let rows = effects_of(m, parts[0])
+                if i < rows.len() {
+                    let kind = isocast.proto.text(rows[i], "kind", "")
+                    if kind == "lut" { return ["cube", "png"] }
+                    if kind == "image_mask" { return frame_image_exts() }
+                }
+            }
+        }
+        return []
+    }
+    if (try std.text.strip_prefix(key, "edit:sources@")) is .Ok(rest) {
+        if (try std.text.strip_suffix(rest, "/path")) is .Ok(id) {
+            let kind = isocast.proto.text(look_up(m.raw, "sources@$id"), "kind", "")
+            if kind is "image" | "slideshow" { return frame_image_exts() }
+        }
+        return []
+    }
+    if key.starts_with("propsx:iimg/") { return frame_image_exts() }
+    if key.starts_with("propsx:txt-file/") || key.starts_with("propsx:itxt-file/") { return ["txt", "md"] }
+    if key == "guidex:tpl_music" { return ["mp3", "wav", "flac", "m4a", "aac", "ogg", "opus"] }
+    if key == "guidex:tpl_video" { return ["mp4", "mov", "mkv", "webm", "m4v", "avi"] }
+    if key == "deckx:import-file" { return ["txt", "cho", "chordpro", "chopro", "pro", "crd", "md"] }
+    if key == "deckx:open-file" { return ["json"] }
+    if key.starts_with("obs:") || key.contains(":obs") { return ["json"] }
+    if key.contains(":setup") || key.ends_with(":open-setup") || key.ends_with(":open-file") { return ["toml", "json"] }
+    []
+}
+
+/// Encodes chosen paths for `.Form(.Put)`: a JSON array when `to` ends in `[]`, else the first path.
+pub fn frame_choose_value(to: str, all: [str]) -> std.json.Value {
+    if to.ends_with("[]") { ja([js(p) for p in all]) } else { js(all[0]) }
+}
+
+/// Routes a file-dialog failure to the open sheet's own error field when one is shown.
+pub fn frame_choose_error(mut m: Model, to: str, why: str) {
+    if m.sheet is .Wizard || to.starts_with("wiz:") || to.starts_with("guidex:") { m.wiz.failed = why.clone() }
+    else if m.sheet is .Settings || to.starts_with("set:") || to.starts_with("diagx:") { m.set.failed = why.clone() }
+    else if m.sheet is .DeckX || to.starts_with("deckx:") { m.deckx.form_error = why.clone() }
+    else if m.sheet is .AddSource | .History | .Takes { m.ed.failed = why.clone() }
+    else { m.note = why.clone(); m.desk.note_ms = std.num.max(m.now_ms, 1) }
+}
+
+/// Routes a clipboard-write failure to the active surface instead of always blaming a report path.
+pub fn frame_copy_failed(mut m: Model, text: str) {
+    if m.sheet is .Settings {
+        if m.set.bug.copied && text == m.set.bug.path {
+            m.set.bug.copied = false
+            m.set.failed = "Can't copy the path"
+        } else {
+            m.set.failed = "Can't copy to the clipboard"
+        }
+    } else if m.sheet is .Shows {
+        m.past.trouble = "Can't copy to the clipboard"
+        if m.note == "Chapters copied" { m.note = "" }
+    } else if m.sheet is .Wizard {
+        m.wiz.failed = "Can't copy to the clipboard"
+    } else {
+        m.note = "Can't copy to the clipboard"
+        m.desk.note_ms = std.num.max(m.now_ms, 1)
+    }
+}
+
+// --- Feature hooks (wired by features.blood) ---
+
+priv fn frame_update(mut m: Model, mut out: Vec<Cmd>, move msg: FrameMsg) {
+    frame_sync_cover(mut m)
+    match move msg {
+        .Open(x) => m.framex.note = x
+        .Menu(i) => {
+            if !frame_menu_allowed(m) { m.framex.menu = .None; return }
+            m.desk.menu = .None
+            m.framex.menu = if m.framex.menu == .Some(i) { .None } else { .Some(i) }
+        }
+        .CloseMenu => m.framex.menu = .None
+        .MenuRun(id) => frame_run_menu(mut m, mut out, id)
+        .Canvas(id) => {
+            if m.framex.canvas != id {
+                m.stagex.extra = id.clone()
+                m.framex.canvas = id
+                frame_clear_slot(mut m.framex, SLOT_VERTICAL)
+                m.framex.extra.target = ""
+            }
+        }
+        .PollVideo => frame_poll_video(mut m, mut out)
+        .PollMeters => frame_poll_meters(mut m, mut out)
+        .DecayMeters => frame_decay_meters(mut m)
+        .PollHotkeys => {
+            if isocast.proto.flag(m.told("hotkeys_get"), "pending", false) {
+                wonder(mut m, mut out, "hotkeys_get", no_params())
+            }
+        }
+        .PollProfile => {
+            if isocast.proto.flag(m.told("machine_profile"), "running", false) {
+                wonder(mut m, mut out, "machine_profile", no_params())
+            }
+        }
+        .PollPermissions => {
+            if m.sheet is .Wizard || (m.sheet is .Settings && m.set.page is .General) {
+                wonder(mut m, mut out, "permissions", no_params())
+            }
+        }
+    }
+}
+
+priv fn frame_sheet(_m: Model, mut v: ui.View<Msg>, p: Pal) {
+    tray(mut v, p, 480.0, .Hug) { mut v => sheet_head(mut v, p, "") }
+}
+
+/// Sees every reply first. Returns true only for RPC calls this feature issued itself.
+priv fn frame_reply(mut m: Model, mut out: Vec<Cmd>, id: u64, method: str, v: std.json.Value) -> bool {
+    frame_sync_cover(mut m)
+    if frame_take_stale(mut m.framex, id) { return true }
+    if method == "frame" || method == "snapshot" {
+        let now = m.now_ms
+        let gen = m.framex.cover_gen
+        let cov = m.covered
+        let can_snap = m.can("snapshot")
+        if id != 0 && id == m.framex.program.in_flight {
+            frame_finish_slot(mut m.framex.program, method, v, now, gen, cov, can_snap, SLOT_PROGRAM)
+            return true
+        }
+        if id != 0 && id == m.framex.preview.in_flight {
+            frame_finish_slot(mut m.framex.preview, method, v, now, gen, cov, can_snap, SLOT_PREVIEW)
+            return true
+        }
+        if id != 0 && id == m.framex.extra.in_flight {
+            frame_finish_slot(mut m.framex.extra, method, v, now, gen, cov, can_snap, SLOT_VERTICAL)
+            return true
+        }
+        return false
+    }
+    if method == "overview" && id != 0 && id == m.framex.meters_req {
+        m.framex.meters_req = 0
+        let err = isocast.proto.get(v, "error")
+        if !err.is_null() {
+            m.framex.meters_retry_ms = m.now_ms + 1000
+            return true
+        }
+        if !m.covered { frame_apply_overview_levels(mut m, isocast.proto.get(v, "result")) }
+        return true
+    }
+    let err = isocast.proto.get(v, "error")
+    if !err.is_null() { return false }
+    let result = isocast.proto.get(v, "result")
+    if method == "cover" {
+        // Bump generation ahead of any in-flight fallback frame across a confirmed Cover edge.
+        if isocast.proto.flag(isocast.proto.get(result, "cover"), "on", false) || isocast.proto.flag(result, "on", false) {
+            m.framex.cover_gen += 1
+            frame_clear_slot(mut m.framex, SLOT_PROGRAM)
+            frame_clear_slot(mut m.framex, SLOT_PREVIEW)
+            frame_clear_slot(mut m.framex, SLOT_VERTICAL)
+            frame_cancel_meters(mut m.framex)
+            if m.mode is .Live { frame_zero_meters(mut m) }
+        }
+        return false
+    }
+    if method == "status" {
+        let cov_on = isocast.proto.flag(isocast.proto.get(result, "cover"), "on", false)
+        if !m.covered && !cov_on && !m.native && !m.framex.shm_meters {
+            let live = isocast.proto.get(result, "live")
+            if live.is_object() {
+                let lv = isocast.proto.get(live, "levels")
+                if lv.is_array() { frame_apply_level_rows(mut m, isocast.proto.items(lv)) }
+            }
+        }
+        return false
+    }
+    if method == "permissions" {
+        let enc = result.encode()
+        if !m.framex.perms_seen.is_empty() && enc != m.framex.perms_seen {
+            wonder(mut m, mut out, "devices", no_params())
+        }
+        m.framex.perms_seen = enc
+        return false
+    }
+    false
+}
+
+/// Sees every event first. Observes shared events and returns false.
+priv fn frame_event(mut m: Model, mut _out: Vec<Cmd>, _p: std.json.Value) -> bool {
+    frame_sync_cover(mut m)
+    false
+}
+
+priv fn frame_hello(mut m: Model, mut _out: Vec<Cmd>) {
+    m.framex.perms_seen = ""
+    m.framex.program.use_png = false
+    m.framex.preview.use_png = false
+    m.framex.extra.use_png = false
+}
+
+priv fn frame_timers(m: Model, mut out: Vec<(str, i64, Msg)>) {
+    if m.connected && m.can("hotkeys_get") && isocast.proto.flag(m.told("hotkeys_get"), "pending", false) {
+        out.push(("frame-hotkeys", 1000, Msg.FrameX(.PollHotkeys)))
+    }
+    if m.connected && m.can("machine_profile") && isocast.proto.flag(m.told("machine_profile"), "running", false) {
+        out.push(("frame-profile", 500, Msg.FrameX(.PollProfile)))
+    }
+    if m.connected && !m.hidden && m.can("permissions") && (m.sheet is .Wizard || (m.sheet is .Settings && m.set.page is .General)) {
+        out.push(("frame-perms", 1000, Msg.FrameX(.PollPermissions)))
+    }
+    if m.handoff_retry_idle && !m.replacing && !m.handoff_pending && m.connected && !handoff_ui_busy(m) {
+        out.push(("frame-handoff", 1000, Msg.Clock))
+    }
+    if frame_wants_rpc_video(m) {
+        out.push(("frame-video", 100, Msg.FrameX(.PollVideo)))
+    }
+    if frame_wants_rpc_meters(m) {
+        let ms = if m.recording() || m.on_air() || m.replay_running { 150i64 } else { 500i64 }
+        out.push(("frame-meters", ms, Msg.FrameX(.PollMeters)))
+    } else if frame_meters_holding(m) {
+        out.push(("frame-meter-decay", 50, Msg.FrameX(.DecayMeters)))
+    }
+}
+
+priv fn frame_screens(mut out: Vec<(str, Model)>) {
+    let mf = after([.FrameX(.Menu(0))])
+    out.push(("frame-menu-file", move mf))
+    let md = after([.FrameX(.Menu(3))])
+    out.push(("frame-menu-docks", move md))
+    let mv = after([.Desk(.Daylight), .FrameX(.Menu(2))])
+    out.push(("frame-menu-view-daylight", move mv))
+    let ns = after([.FrameX(.MenuRun("status-bar"))])
+    out.push(("frame-no-status", move ns))
+    let ex = after([.Desk(.Add { spot: Target { pane: Dock.Program.ix(), zone: .Right }, hang: .None }), .Desk(.Pick { dock: .Vertical, share: 0.28 })])
+    ex.raw = merge(ex.raw, jo([("canvases", ja([
+        jo([("id", js("vertical")), ("name", js("Vertical")), ("width", jn(1080u32)), ("height", jn(1920u32))]),
+        jo([("id", js("square")), ("name", js("Square")), ("width", jn(1080u32)), ("height", jn(1080u32))]),
+        jo([("id", js("wide")), ("name", js("Ultrawide")), ("width", jn(2560u32)), ("height", jn(1080u32))]),
+    ]))]))
+    ex.framex.canvas = "square"
+    out.push(("frame-extra-canvases", move ex))
+    let pm = after([])
+    pm.raw = merge(pm.raw, jo([("canvas", jo([("width", jn(1080u32)), ("height", jn(1920u32)), ("fps", jn(60u32))]))]))
+    out.push(("frame-portrait-main", move pm))
+}
+
+/// Fields and chosen files addressed "framex:...".
+priv fn frame_put(mut m: Model, mut out: Vec<Cmd>, rest: str, value: std.json.Value) {
+    if rest == "canvas" {
+        frame_update(mut m, mut out, .Canvas(plain(value)))
+    }
+}
+
+priv fn frame_choices(m: Model, rest: str) -> Vec<Choice> {
+    if rest != "canvas" { return [] }
+    let cur = if frame_active_extra(m) is .Some(c) { c.id } else { "" }
+    [Choice { label: c.name.clone(), value: js(c.id), on: c.id == cur } for c in frame_extra_canvases(m)]
+}
+
+test "idle shell timers cover pending hotkeys, calibration, permissions, handoff retry and fallback" {
+    let m = live_model()
+    m.cues.clear()
+    m.caps = ["hotkeys_get", "machine_profile", "permissions", "frame", "overview"]
+    m.native = true
+    let t: Vec<(str, i64, Msg)> = []
+    frame_timers(m, mut t)
+    assert t.is_empty()
+
+    learn(mut m, "hotkeys_get", jo([("pending", jn(true))]))
+    learn(mut m, "machine_profile", jo([("running", jn(true))]))
+    m.sheet = .Settings
+    m.set.page = .General
+    m.handoff_retry_idle = true
+    m.handoff_retry_after_ms = m.now_ms + 15000
+    t.clear()
+    frame_timers(m, mut t)
+    let names = [x.0.clone() for x in t]
+    assert names.contains("frame-hotkeys") && names.contains("frame-profile") && names.contains("frame-perms") && names.contains("frame-handoff")
+    assert call_of(update(mut m, .FrameX(.PollHotkeys)), "hotkeys_get")
+    assert call_of(update(mut m, .FrameX(.PollProfile)), "machine_profile")
+    assert call_of(update(mut m, .FrameX(.PollPermissions)), "permissions")
+
+    // Clearing pending/running and closing the sheet stops polling.
+    learn(mut m, "hotkeys_get", jo([("pending", jn(false))]))
+    learn(mut m, "machine_profile", jo([("running", jn(false))]))
+    m.sheet = .None
+    m.handoff_retry_idle = false
+    t.clear()
+    frame_timers(m, mut t)
+    assert t.is_empty()
+
+    // Permissions also poll in the wizard, and a changed reply refreshes devices.
+    m.caps.push("devices")
+    m.sheet = .Wizard
+    t.clear()
+    frame_timers(m, mut t)
+    assert t.any { x => x.0 == "frame-perms" }
+    let out: Vec<Cmd> = []
+    assert !frame_reply(mut m, mut out, 1, "permissions", jo([("result", jo([("camera", js("denied"))]))]))
+    assert !call_of(out, "devices")
+    assert !frame_reply(mut m, mut out, 2, "permissions", jo([("result", jo([("camera", js("granted"))]))]))
+    assert call_of(out, "devices")
+
+    // Without a native host, fallback video and meter timers activate.
+    m.sheet = .None
+    m.native = false
+    m.socket = "/tmp/fake.sock"
+    t.clear()
+    frame_timers(m, mut t)
+    let fb = [x.0.clone() for x in t]
+    assert fb.contains("frame-video") && fb.contains("frame-meters")
+}
+
+test "fallback RPC preview decodes PNG/JPEG and never lets pre-Cover frames linger" {
+    let m = live_model()
+    m.socket = "/tmp/fake.sock"
+    m.caps = ["frame", "snapshot", "overview"]
+    m.native = false
+    let sent = update(mut m, .FrameX(.PollVideo))
+    assert call_of(sent, "frame") && m.framex.program.in_flight != 0
+    let req1 = m.framex.program.in_flight
+
+    // Encode a real 4x2 JPEG via pkg/image and deliver it.
+    let jpg = image.jpeg_encode(image.Image { w: 4u32, h: 2u32, pixels: Vec.filled<u8>(32, 180u8) }, 85)?
+    let b64 = std.enc.base64_str(jpg, .Standard)
+    let reply1 = jo([("jsonrpc", js("2.0")), ("id", jn(req1)), ("result", jo([("target", js("program")), ("seq", jn(7u64)), ("width", jn(4u32)), ("height", jn(2u32)), ("jpeg_base64", js(b64))]))]).encode()
+    let _ = update(mut m, .Reply(reply1))
+    assert m.framex.program.in_flight == 0 && m.framex.program.seq == 7 && m.framex.program.pending.is_some()
+
+    // Start a second request, then engage Cover and lift it before the stale reply arrives.
+    m.framex.program.img = ui.ImageId { raw: 5u32 }
+    m.framex.program.w = 4u32
+    m.framex.program.h = 2u32
+    assert frame_slot_image(m, SLOT_PROGRAM).is_some()
+    let _ = update(mut m, .FrameX(.PollVideo))
+    let req2 = m.framex.program.in_flight
+    assert req2 != 0
+    cover_is(mut m, true)
+    frame_sync_cover(mut m)
+    assert m.framex.program.pending.is_none() && m.framex.program.release && frame_slot_image(m, SLOT_PROGRAM).is_none()
+    assert m.framex.program.in_flight == 0 && m.framex.stale_ids.contains(req2)
+    // Lift Cover, then deliver the pre-Cover reply: it must be swallowed and ignored.
+    cover_is(mut m, false)
+    frame_sync_cover(mut m)
+    let reply2 = jo([("jsonrpc", js("2.0")), ("id", jn(req2)), ("result", jo([("target", js("program")), ("seq", jn(8u64)), ("width", jn(4u32)), ("height", jn(2u32)), ("jpeg_base64", js(b64))]))]).encode()
+    let after2 = update(mut m, .Reply(reply2))
+    assert after2.is_empty() && m.framex.program.pending.is_none() && !m.framex.stale_ids.contains(req2)
+
+    // Unsupported `frame` falls back to PNG `snapshot`.
+    let _ = update(mut m, .FrameX(.PollVideo))
+    let req3 = m.framex.program.in_flight
+    let err3 = jo([("jsonrpc", js("2.0")), ("id", jn(req3)), ("error", jo([("code", jn(isocast.proto.METHOD_NOT_FOUND)), ("message", js("no frame"))]))]).encode()
+    let _ = update(mut m, .Reply(err3))
+    assert m.framex.program.use_png
+    m.now_ms += 100
+    let snap = update(mut m, .FrameX(.PollVideo))
+    assert call_of(snap, "snapshot")
+    let snap_p = params_of(snap, "snapshot")
+    isocast.proto.check_params(.Snapshot, snap_p)?
+    isocast.proto.check_params(.Snapshot, frame_snapshot_params("preview", 640u32))?
+    isocast.proto.check_params(.Snapshot, frame_snapshot_params("vertical-program", 480u32))?
+    let sq_p = frame_snapshot_params("square-program", 480u32)
+    assert isocast.proto.number(sq_p, "width", 0) == 480 && isocast.proto.get(sq_p, "max_width").is_null()
+    let req4 = m.framex.program.in_flight
+    let png = image.png_encode(image.Image { w: 2u32, h: 2u32, pixels: Vec.filled<u8>(16, 90u8) })?
+    let reply4 = jo([("jsonrpc", js("2.0")), ("id", jn(req4)), ("result", jo([("scene", js("live")), ("width", jn(2u32)), ("height", jn(2u32)), ("png_base64", js(std.enc.base64_str(png, .Standard)))]))]).encode()
+    let _ = update(mut m, .Reply(reply4))
+    assert m.framex.program.pending is .Some(p) && p.w == 2u32 && p.h == 2u32 && p.rgba[3] == 255u8
+
+    // "snapshot: reply limit" also switches `frame` to PNG `snapshot`.
+    m.framex.program.use_png = false
+    let _ = update(mut m, .FrameX(.PollVideo))
+    let req5 = m.framex.program.in_flight
+    let err5 = jo([("jsonrpc", js("2.0")), ("id", jn(req5)), ("error", jo([("code", jn(-32602i64)), ("message", js("snapshot: reply limit"))]))]).encode()
+    let _ = update(mut m, .Reply(err5))
+    assert m.framex.program.use_png
+
+    // Remote engine waits for a cancelled in-flight picture reply before sending another.
+    m.remote_engine = true
+    m.now_ms += 100
+    let _ = update(mut m, .FrameX(.PollVideo))
+    let req6 = m.framex.program.in_flight
+    assert req6 != 0
+    cover_is(mut m, true)
+    frame_sync_cover(mut m)
+    cover_is(mut m, false)
+    frame_sync_cover(mut m)
+    assert update(mut m, .FrameX(.PollVideo)).is_empty()
+    let _ = update(mut m, .Reply(jo([("jsonrpc", js("2.0")), ("id", jn(req6)), ("error", jo([("code", jn(-32602i64)), ("message", js("cancelled"))]))]).encode()))
+    assert !update(mut m, .FrameX(.PollVideo)).is_empty()
+
+    // Hidden Program dock stops RPC video polling.
+    m.remote_engine = false
+    let _ = update(mut m, .Desk(.Toggle(.Program)))
+    if !m.tree().shows(.Program) { assert !frame_wants_rpc_video(m) }
+}
+
+test "fallback meters update from status and overview and clear on Cover" {
+    let m = live_model()
+    m.native = false
+    m.caps = ["overview"]
+    frame_zero_meters(mut m)
+    let id = m.channels[0].id.clone()
+    let sent = update(mut m, .FrameX(.PollMeters))
+    assert call_of(sent, "overview") && m.framex.meters_req != 0
+    let req = m.framex.meters_req
+    let ov = jo([("jsonrpc", js("2.0")), ("id", jn(req)), ("result", jo([
+        ("sources", ja([jo([("id", js(id)), ("peak_db", jn(-6.0f64)), ("rms_db", jn(-12.0f64))])])),
+        ("program_level", jo([("source", js("program")), ("peak_db", jn(-6.0f64)), ("rms_db", jn(-12.0f64))])),
+    ]))]).encode()
+    let _ = update(mut m, .Reply(ov))
+    assert m.channels[0].peak_db == -6.0 && m.channels[0].level_db > -15.0
+    assert m.channels[m.channels.len() - 1].peak_db == -6.0
+    // Same-millisecond update does not snap meters down by 60 dB.
+    let before = m.channels[0].level_db
+    frame_apply_level_rows(mut m, [])
+    assert m.channels[0].level_db == before
+
+    // Idle meter polling is slower (500 ms) than active recording (150 ms), and stops on Cover/Templates.
+    let ts: Vec<(str, i64, Msg)> = []
+    frame_timers(m, mut ts)
+    assert ts.any { x => x.0 == "frame-meters" && x.1 == 500 }
+    m.rec = .Recording
+    ts.clear()
+    frame_timers(m, mut ts)
+    assert ts.any { x => x.0 == "frame-meters" && x.1 == 150 }
+    m.sheet = .Templates
+    assert !frame_wants_rpc_meters(m)
+    m.sheet = .None
+
+    // In-flight pre-Cover overview and status replies cannot restore meters while covered.
+    let _ = update(mut m, .FrameX(.PollMeters))
+    let stale_ov = m.framex.meters_req
+    assert stale_ov != 0
+    cover_is(mut m, true)
+    frame_sync_cover(mut m)
+    assert m.channels[0].peak_db == -60.0 && m.channels[0].level_db == -60.0
+    assert m.framex.meters_req == 0 && !frame_wants_rpc_meters(m)
+    let late_ov = jo([("jsonrpc", js("2.0")), ("id", jn(stale_ov)), ("result", jo([
+        ("sources", ja([jo([("id", js(id)), ("peak_db", jn(-3.0f64)), ("rms_db", jn(-6.0f64))])])),
+    ]))]).encode()
+    assert update(mut m, .Reply(late_ov)).is_empty()
+    assert m.channels[0].peak_db == -60.0 && m.channels[0].level_db == -60.0
+    let out_s: Vec<Cmd> = []
+    let late_st = jo([("result", jo([("cover", jo([("on", jn(false))])), ("live", jo([("levels", ja([jo([("source", js(id)), ("peak_db", jn(-3.0f64)), ("rms_db", jn(-6.0f64))])]))]))]))])
+    assert !frame_reply(mut m, mut out_s, 999, "status", late_st)
+    assert m.channels[0].peak_db == -60.0 && m.channels[0].level_db == -60.0
+}
+
+test "file dialog helpers handle Windows paths, filters, multi-select and sheet-local errors" {
+    let m = demo()
+    assert frame_is_abs_path("/home/u/v") && frame_is_abs_path("C:\\Users\\u") && frame_is_abs_path("d:/work") && frame_is_abs_path("\\\\srv\\share")
+    assert !frame_is_abs_path("relative/path") && !frame_is_abs_path("C:rel") && !frame_is_abs_path("")
+    assert frame_expand_home("~/Videos/Isocast", "/home/u", .Linux) == "/home/u/Videos/Isocast"
+    assert frame_expand_home("~\\Videos", "C:\\Users\\u", .Windows) == "C:\\Users\\u\\Videos"
+    assert frame_expand_home("~other/x", "/home/u", .Linux) == "~other/x"
+    m.wiz.folder = "C:\\Users\\u\\Videos"
+    assert frame_choose_dir(m, "wiz:folder", true, "C:\\Users\\u", .Windows) == .Some("C:\\Users\\u\\Videos")
+    m.typing.push(Typed { to: "edit:sources@logo/path", text: "D:\\art\\logo.png" })
+    assert frame_choose_dir(m, "edit:sources@logo/path", false, "", .Windows) == .Some("D:\\art")
+    m.typing.push(Typed { to: "change:file", text: "C:\\wipe.mov" })
+    assert frame_choose_dir(m, "change:file", false, "", .Windows) == .Some("C:\\")
+
+    m.ed.kind = "image"
+    assert frame_choose_exts(m, "add:text", false).contains("png") && frame_choose_exts(m, "add:text", false).contains("svg")
+    assert frame_choose_exts(m, "add:text", true).is_empty()
+    assert frame_choose_exts(m, "slides:s/add[]", false).contains("webp")
+    assert frame_choose_exts(m, "change:file", false) == ["mov", "webm", "mp4", "mkv"]
+    assert frame_choose_exts(m, "change:image", false) == ["png", "jpg", "jpeg", "webp", "bmp"]
+    m.ed.want = "camera/lut"
+    assert frame_choose_exts(m, "want:", false) == ["cube", "png"]
+    m.ed.want = "camera/image_mask"
+    assert frame_choose_exts(m, "want:", false).contains("png")
+    assert frame_choose_exts(m, "guidex:obs", false) == ["json"]
+    assert frame_choose_exts(m, "guidex:obs-file", false) == ["json"]
+    assert frame_choose_exts(m, "diagx:obs-file", false) == ["json"]
+    assert frame_choose_exts(m, "guidex:setup", false) == ["toml", "json"]
+    assert frame_choose_exts(m, "guidex:open-setup", false) == ["toml", "json"]
+    assert frame_choose_exts(m, "guidex:tpl_music", false).contains("mp3")
+    assert frame_choose_exts(m, "guidex:tpl_video", false).contains("mp4")
+    assert frame_choose_exts(m, "deckx:import-file", false).contains("chordpro")
+    assert frame_choose_exts(m, "deckx:open-file", false) == ["json"]
+    assert frame_choose_exts(m, "propsx:iimg/card|path", false).contains("png")
+    assert frame_choose_exts(m, "propsx:txt-file/t", false).contains("txt")
+    assert frame_choose_exts(m, "propsx:itxt-file/card", false).contains("txt")
+    assert frame_choose_exts(m, "file:bed/add", false).contains("mp4") && frame_choose_exts(m, "file:bed/set/0", false).contains("wav")
+    assert frame_choose_dir(m, "file:bed/add", false, "/home/u", .Linux) == .Some("/Users/Shared/Weekly Show")
+    assert frame_pick_target_alive(m, FramePick { id: 7u64, to: "file:bed/add", kind: FRAME_PICK_OPEN_ONE })
+    assert frame_pick_target_alive(m, FramePick { id: 8u64, to: "file:bed/set/0", kind: FRAME_PICK_OPEN_ONE })
+    assert !frame_pick_target_alive(m, FramePick { id: 9u64, to: "file:bed/set/9", kind: FRAME_PICK_OPEN_ONE })
+    assert frame_choose_dir(m, "guidex:folder", true, "/home/u", .Linux).is_some()
+    m.deckx.save_folder = "/tmp/decks"
+    assert frame_choose_dir(m, "deckx:save-folder", true, "/home/u", .Linux) == .Some("/tmp/decks")
+    m.sheet = .DeckX; m.deckx.page = .Import
+    assert frame_pick_target_alive(m, FramePick { id: 1u64, to: "deckx:import-file", kind: FRAME_PICK_OPEN_ONE })
+    assert !frame_pick_target_alive(m, FramePick { id: 2u64, to: "deckx:open-file", kind: FRAME_PICK_OPEN_ONE })
+    frame_choose_error(mut m, "deckx:import-file", "no picker")
+    assert m.deckx.form_error == "no picker"
+    assert !frame_pick_target_alive(m, FramePick { id: 3u64, to: "guidex:open-setup", kind: FRAME_PICK_OPEN_ONE })
+    assert !frame_pick_target_alive(m, FramePick { id: 4u64, to: "diagx:plugin-dir", kind: FRAME_PICK_FOLDER })
+    assert !frame_pick_target_alive(m, FramePick { id: 5u64, to: "propsx:txt-file/gone", kind: FRAME_PICK_OPEN_ONE })
+    assert !frame_pick_target_alive(m, FramePick { id: 6u64, to: "propsx:iimg/gone|path", kind: FRAME_PICK_OPEN_ONE, scene: m.edited() })
+
+    assert frame_choose_value("propsx:files[]", ["/a.png", "/b.png"]) == ja([js("/a.png"), js("/b.png")])
+    assert frame_choose_value("propsx:file", ["/a.png", "/b.png"]) == js("/a.png")
+
+    m.sheet = .Wizard
+    frame_choose_error(mut m, "wiz:folder", "nope")
+    assert m.wiz.failed == "nope" && m.note.is_empty()
+    m.sheet = .Settings
+    frame_choose_error(mut m, "set:recording/folder", "bad")
+    assert m.set.failed == "bad"
+    m.sheet = .Shows
+    m.set.failed = ""
+    m.note = "Chapters copied"
+    frame_copy_failed(mut m, "00:00 Live")
+    assert m.past.trouble == "Can't copy to the clipboard" && m.set.failed.is_empty() && m.note.is_empty()
+    m.sheet = .Settings
+    m.set.bug = Bug { path: "/l/r.zip", copied: true }
+    frame_copy_failed(mut m, "/l/r.zip")
+    assert !m.set.bug.copied && m.set.failed == "Can't copy the path"
+}
+
+test "extra canvases and aspect-ratio fitting avoid double letterboxing" {
+    assert fit_aspect(400.0, 800.0, 1080.0, 1920.0) == (400.0, 711.0)
+    assert fit_aspect(800.0, 400.0, 1080.0, 1080.0) == (400.0, 400.0)
+    assert fit_aspect(800.0, 400.0, 2560.0, 1080.0) == (800.0, 337.5)
+    assert fit_aspect(800.0, 600.0, 4.0, 3.0) == (800.0, 600.0)
+    assert frame_feed_cap(1080u32, 1920u32, 1920u32, 1080u32) == (1080u32, 1920u32)
+    assert frame_feed_cap(1080u32, 1080u32, 1280u32, 720u32) == (720u32, 720u32)
+
+    let m = Model { mode: .Live, connected: true, socket: "s.sock", templates: isocast.templates.list() }
+    m.raw = isocast.proto.parse_json(r#"{"canvas":{"width":1080,"height":1920,"fps":60},"vertical":{"width":1080,"height":1920},"canvases":[{"id":"square","name":"Square","width":1080,"height":1080},{"id":"wide","width":2560,"height":1080}]}"#)?
+    let all = frame_extra_canvases(m)
+    assert all.len() == 3 && all[0].id == "vertical" && all[1].id == "square" && all[2].id == "wide"
+    assert m.has_vertical()
+    let s = sight(m, 400.0, 800.0)
+    assert (s.zoom * 1080.0 - 400.0).abs() < 1.0 && (s.zoom * 1920.0 - 711.0).abs() < 1.0
+    let _ = update(mut m, .Desk(.Toggle(.Vertical)))
+    assert wanted_feeds(m, .MacOs)[0].max_w == 1080u32 && wanted_feeds(m, .MacOs)[0].max_h == 1920u32
+    assert wanted_feeds(m, .MacOs)[1].target == "vertical-program"
+    let _ = update(mut m, .FrameX(.Canvas("square")))
+    assert frame_extra_tab_label(m) == "Square"
+    let f = wanted_feeds(m, .MacOs)
+    assert f.len() == 2 && f[1].target == "square-program" && f[1].max_w == 720u32 && f[1].max_h == 720u32
+    let _ = update(mut m, .Form(.Put { to: "framex:canvas", value: js("wide") }))
+    assert wanted_feeds(m, .MacOs)[1].target == "wide-program" && frame_extra_tab_label(m) == "Wide"
+}

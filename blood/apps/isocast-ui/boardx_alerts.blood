@@ -1,0 +1,779 @@
+/// Persistent alerts (ended outputs, audio alerts, lost/holding sources,
+/// status notices and warnings), mixer alert marks, and external-edit notices.
+/// Matches crates/isocast-rune/src/alerts.rs and history/notice.rs.
+namespace isocast_ui
+
+pub const BOARD_RECORDING: str = "recording"
+pub const BOARD_STREAMS: str = "streams"
+priv const BOARD_FILE_PREFIX: str = "recording:file:"
+priv const BOARD_ALERT_ROW: f32 = 30.0
+priv const BOARD_ALERT_MOST: u64 = 3
+priv const BOARD_WARN_MS: u64 = 10000
+priv const BOARD_OFFER_MS: u64 = 12000
+priv const BOARD_HEARD_QUIET_MS: u64 = 700
+priv const BOARD_HEARD_LONGEST_MS: u64 = 3000
+priv const BOARD_OWN_MAX: u64 = 128
+
+priv const BOARD_NO_FRAMES: str = "no video frames received for 5 s; check the source or device connection"
+priv const BOARD_SHOWING_BLACK: str = "showing black"
+priv const BOARD_HOLDING_PIC: str = "still holding the last picture"
+priv const BOARD_DISPLAY_ASLEEP: str = "is asleep or the Mac is locked; its picture comes back by itself"
+
+priv struct BoardAlertLine {
+    text: str,
+    unmute: str = "",
+    unmute_name: str = "",
+    dismiss: BoardMsg,
+}
+
+priv fn board_local_hhmm(ms: u64, offset_sec: i32) -> str {
+    let sec = (ms / 1000).to_i64() + offset_sec.to_i64()
+    let rem = sec % 86400i64
+    let s = (if rem < 0 { rem + 86400i64 } else { rem }).to_u64()
+    "${pad2(s / 3600)}:${pad2((s / 60) % 60)}"
+}
+
+priv fn board_source_label(m: Model, id: str) -> str {
+    let row = look_up(m.raw, "sources@$id")
+    let name = isocast.proto.text(row, "name", "")
+    if !name.is_empty() { return name }
+    if (m.channels.find_index { c => c.id == id }) is .Some(i) {
+        if !m.channels[i].name.is_empty() { return m.channels[i].name.clone() }
+    }
+    id.clone()
+}
+
+priv fn board_output_label(m: Model, id: str) -> str {
+    if id == "program" { return "Program file" }
+    "${board_source_label(m, id)} file"
+}
+
+priv fn board_canvas_label(m: Model, canvas: str) -> str {
+    if canvas == "main" { return "Main" }
+    if canvas == "vertical" { return "Vertical" }
+    for c in rows_of(m.raw, "canvases") {
+        if isocast.proto.text(c, "id", "") == canvas {
+            let name = isocast.proto.text(c, "name", "")
+            if !name.is_empty() { return name }
+        }
+    }
+    title_case(canvas)
+}
+
+pub fn board_ended(mut m: Model, output: str, what: str, why: str) {
+    let text = if m.now_ms >= 86400000 { "$what ended at ${board_local_hhmm(m.now_ms, m.boardx.tz_offset_sec)}" } else { "$what ended" }
+    let clean = why.replace("\n", " ").trim().clone()
+    if !clean.is_empty() { text = "$text: $clean" }
+    m.boardx.ended = [r.clone() for r in m.boardx.ended if r.id != output]
+    m.boardx.ended.push(BoardEnded { id: output.clone(), text })
+}
+
+pub fn board_began(mut m: Model, output: str) {
+    let idle = !isocast.proto.get(m.status_raw, "live").is_object()
+    m.boardx.ended = [r.clone() for r in m.boardx.ended if r.id != output && !(output == BOARD_RECORDING && r.id.starts_with(BOARD_FILE_PREFIX))]
+    if output == BOARD_RECORDING && idle {
+        m.boardx.ended_session = ""
+        m.boardx.ended_seen.clear()
+    }
+}
+
+priv fn board_sync_outputs(mut m: Model, live: std.json.Value, session: str) {
+    if !live.is_object() && session.is_empty() {
+        m.boardx.ended_session = ""
+        m.boardx.ended_seen.clear()
+        return
+    }
+    if !session.is_empty() && m.boardx.ended_session != session {
+        let had = !m.boardx.ended_session.is_empty()
+        m.boardx.ended_session = session.clone()
+        if had || m.boardx.ended_seen.is_empty() {
+            m.boardx.ended_seen.clear()
+            m.boardx.ended = [r.clone() for r in m.boardx.ended if !r.id.starts_with(BOARD_FILE_PREFIX)]
+        }
+    }
+    let rec = isocast.proto.get(live, "video_recovery")
+    if !rec.is_object() { return }
+    for inc in isocast.proto.items(isocast.proto.get(rec, "incidents")) {
+        if isocast.proto.text(inc, "scope", "") != "output" { continue }
+        let state = isocast.proto.text(inc, "state", "")
+        if !(state is "ended_early" | "stopped") { continue }
+        let iid = isocast.proto.number(inc, "incident_id", 0)
+        if m.boardx.ended_seen.contains(iid) { continue }
+        m.boardx.ended_seen.push(iid)
+        let owner = isocast.proto.text(inc, "owner_id", "program")
+        let what = board_output_label(m, owner)
+        let reason = isocast.proto.text(inc, "reason", "")
+        let why = if !reason.is_empty() { reason } else if state == "ended_early" { "stopped early" } else { "stopped during recovery" }
+        board_ended(mut m, "$BOARD_FILE_PREFIX$owner", what, why)
+    }
+}
+
+priv fn board_alert_key(a: BoardAudioAlert) -> str { "${a.kind}|${a.source}|${a.since}" }
+
+priv fn board_next_since(mut m: Model) -> str {
+    m.boardx.alert_seq += 1
+    "s${m.boardx.alert_seq}"
+}
+
+priv fn board_on_audio_alert(mut m: Model, p: std.json.Value) {
+    let kind = isocast.proto.text(p, "kind", "")
+    let source = isocast.proto.text(p, "source", "")
+    if kind.is_empty() { return }
+    let state = isocast.proto.text(p, "state", "raised")
+    // Any status call already in flight was asked before this event arrived.
+    m.boardx.alert_from = m.next_id
+    m.boardx.audio_alerts = [a.clone() for a in m.boardx.audio_alerts if a.kind != kind || a.source != source]
+    if state == "raised" {
+        let since = isocast.proto.text(p, "since", isocast.proto.text(p, "at", ""))
+        if since.is_empty() { since = board_next_since(mut m) }
+        m.boardx.audio_alerts.push(BoardAudioAlert { kind, source, since })
+    }
+    board_tidy(mut m)
+}
+
+priv fn board_on_source_changed(mut m: Model, st: std.json.Value) {
+    let id = isocast.proto.text(st, "source", "")
+    if id.is_empty() { return }
+    if (m.boardx.running.find_index { r => isocast.proto.text(r, "source", "") == id }) is .Some(i) {
+        m.boardx.running[i] = st.clone()
+    } else {
+        m.boardx.running.push(st.clone())
+    }
+    board_tidy(mut m)
+}
+
+priv fn board_on_stopped(mut m: Model, p: std.json.Value) {
+    let asked = m.boardx.asked_stop
+    m.boardx.asked_stop = false
+    m.boardx.was_rec = false
+    let err = isocast.proto.text(p, "error", "")
+    let report = isocast.proto.get(p, "report")
+    let has_flag = !isocast.proto.get(p, "by_itself").is_null()
+    let by_itself = isocast.proto.flag(p, "by_itself", false)
+    let report_errs = if report.is_object() { isocast.proto.strings(isocast.proto.get(report, "errors")) } else { [] }
+    let was_running = m.recording() || m.rec is .Stopping
+    // The Blood engine's stopped event does not yet set `by_itself`; treat an
+    // unrequested stop of a running take that carries an error as unexpected.
+    if by_itself || (!has_flag && !asked && was_running && (!err.is_empty() || !report_errs.is_empty())) {
+        let why = if !err.is_empty() { err.clone() } else { std.text.join(report_errs, "; ") }
+        board_ended(mut m, BOARD_RECORDING, "Your recording", why)
+    }
+    if report.is_object() {
+        board_recording_finished(mut m, report)
+    } else if !err.is_empty() && was_running {
+        m.problem = err
+    }
+}
+
+priv fn board_recording_finished(mut m: Model, report: std.json.Value) {
+    let issues = isocast.proto.strings(isocast.proto.get(report, "errors"))
+    for f in isocast.proto.items(isocast.proto.get(report, "files")) {
+        let take = isocast.proto.number(f, "take", 1)
+        for stop in isocast.proto.items(isocast.proto.get(f, "audio_stops")) {
+            let reason = isocast.proto.text(stop, "reason", "")
+            if reason.starts_with("it stopped before this take began") { continue }
+            let src = isocast.proto.text(stop, "source", "")
+            let name = board_source_label(m, src)
+            let secs = (isocast.proto.get(stop, "time_seconds").as_f64() ?? 0.0).to_f32()
+            let msg = "$name audio stopped in take $take at ${fixed1(secs)} s: $reason"
+            if !issues.contains(msg) { issues.push(msg) }
+        }
+    }
+    if issues.is_empty() { return }
+    let folder = isocast.proto.text(report, "folder", "")
+    let joined = std.text.join(issues, "; ")
+    m.problem = if folder.is_empty() { "Recording finished with errors: $joined" } else { "Recording in $folder: $joined" }
+}
+
+priv fn board_stream_active(state: str) -> bool {
+    state is "live" | "connecting" | "reconnecting"
+}
+
+priv fn board_observe_stream(mut m: Model, canvas: str, row: std.json.Value, several: bool) {
+    let id = isocast.proto.text(row, "id", "main")
+    let state = isocast.proto.text(row, "state", "offline")
+    let key = "stream:$canvas:$id"
+    let before = ""
+    if (m.boardx.streams.find_index { s => s.canvas == canvas && s.id == id }) is .Some(i) {
+        before = m.boardx.streams[i].state.clone()
+        m.boardx.streams[i].state = state.clone()
+    } else {
+        m.boardx.streams.push(BoardStreamSeen { canvas: canvas.clone(), id: id.clone(), state: state.clone() })
+    }
+    if board_stream_active(state) {
+        board_began(mut m, key)
+        board_began(mut m, BOARD_STREAMS)
+    }
+    if before == state { return }
+    let base = if canvas == "main" { "Stream" } else { "${board_canvas_label(m, canvas)} stream" }
+    let name = if several { "$base to $id" } else { base }
+    if state == "failed" {
+        let why = isocast.proto.text(row, "last_error", isocast.proto.text(row, "error", ""))
+        let said = if why.is_empty() { "The connection dropped." } else { why }
+        if before is "live" | "reconnecting" {
+            let what = if canvas == "main" { first_down(name) } else { name.clone() }
+            board_ended(mut m, key, "Your $what", said)
+        }
+        if !before.is_empty() { m.problem = "$name stopped: $said" }
+    } else if state == "reconnecting" && before == "live" {
+        m.note = "$name is reconnecting"
+    } else if state == "live" && before == "reconnecting" {
+        m.note = "$name is live again"
+    }
+}
+
+priv fn board_on_stream_event(mut m: Model, p: std.json.Value) {
+    let row = isocast.proto.get(p, "stream")
+    if !row.is_object() { return }
+    let dests = isocast.proto.items(isocast.proto.get(row, "destinations"))
+    if !dests.is_empty() {
+        let several = dests.len() > 1
+        for d in dests {
+            let c = isocast.proto.text(d, "canvas", "main")
+            board_observe_stream(mut m, c, d, several)
+        }
+    } else {
+        let c = isocast.proto.text(row, "canvas", "main")
+        let count = 0u64
+        for s in m.boardx.streams { if s.canvas == c { count += 1 } }
+        board_observe_stream(mut m, c, row, count > 1)
+    }
+    m.boardx.was_stream = m.boardx.streams.any { s => board_stream_active(s.state) }
+}
+
+priv fn board_on_warning(mut m: Model, msg: str) {
+    let clean = msg.replace("\n", " ").trim().clone()
+    if clean.is_empty() { return }
+    if !m.boardx.last_cue_warn.is_empty() && clean == m.boardx.last_cue_warn {
+        m.boardx.last_cue_warn = ""
+        return
+    }
+    m.boardx.warn_text = clean
+    m.boardx.warn_until = m.now_ms + BOARD_WARN_MS
+}
+
+priv fn board_text_list(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in isocast.proto.items(v) {
+        let s = if item.is_str() { item.as_str() ?? "" } else { isocast.proto.text(item, "message", isocast.proto.text(item, "detail", "")) }
+        let clean = s.replace("\n", " ").trim().clone()
+        if !clean.is_empty() && !out.contains(clean) { out.push(clean) }
+    }
+    out
+}
+
+/// Called from `board_reply` on a `status` reply (with its request `id`).
+priv fn board_status_reply(mut m: Model, mut out: Vec<Cmd>, id: u64, v: std.json.Value) {
+    if id >= m.boardx.alert_from { board_read_audio_alerts(mut m, v) }
+    board_sync_cues_from_status(mut m, mut out, v)
+}
+
+priv fn board_read_audio_alerts(mut m: Model, v: std.json.Value) {
+    let old = m.boardx.audio_alerts.clone()
+    let next: Vec<BoardAudioAlert> = []
+    for row in isocast.proto.items(isocast.proto.get(v, "audio_alerts")) {
+        let kind = isocast.proto.text(row, "kind", "")
+        let source = isocast.proto.text(row, "source", "")
+        if kind.is_empty() { continue }
+        let since = isocast.proto.text(row, "since", isocast.proto.text(row, "at", ""))
+        if since.is_empty() {
+            if (old.find_index { a => a.kind == kind && a.source == source }) is .Some(i) {
+                since = old[i].since.clone()
+            } else {
+                since = board_next_since(mut m)
+            }
+        }
+        next.push(BoardAudioAlert { kind, source, since })
+    }
+    m.boardx.audio_alerts = next
+}
+
+/// Called from `apply_status` so both live replies and direct `apply_status`
+/// callers keep stream canvases, alerts, notices and recovery state in sync.
+pub fn board_read_status(mut m: Model, v: std.json.Value) {
+    let pairs = board_stream_pairs(v)
+    let next_streams: Vec<BoardStreamSeen> = []
+    for (canvas, row) in pairs {
+        let count = 0u64
+        for (c2, _) in pairs { if c2 == canvas { count += 1 } }
+        board_observe_stream(mut m, canvas, row, count > 1)
+        let id = isocast.proto.text(row, "id", "main")
+        let state = isocast.proto.text(row, "state", "offline")
+        if !(next_streams.any { s => s.canvas == canvas && s.id == id }) {
+            next_streams.push(BoardStreamSeen { canvas: canvas.clone(), id, state })
+        }
+    }
+    m.boardx.streams = next_streams
+    let stream_now = m.boardx.streams.any { s => board_stream_active(s.state) }
+    let rec_state = isocast.proto.text(v, "state", "idle")
+    let rec_now = rec_state is "recording" | "starting"
+    if m.boardx.check_lost {
+        m.boardx.check_lost = false
+        let why = "the engine stopped or couldn't be reached."
+        if m.boardx.was_stream && !stream_now { board_ended(mut m, BOARD_STREAMS, "Your stream", why) }
+        if m.boardx.was_rec && rec_state == "idle" { board_ended(mut m, BOARD_RECORDING, "Your recording", why) }
+    }
+    let had_rec = m.boardx.was_rec
+    m.boardx.was_rec = rec_now
+    m.boardx.was_stream = stream_now
+    if rec_now && !had_rec { board_began(mut m, BOARD_RECORDING) }
+    if m.boardx.alert_from == 0 { board_read_audio_alerts(mut m, v) }
+    let eng = isocast.proto.get(v, "engine")
+    m.boardx.running = if eng.is_object() { isocast.proto.items(isocast.proto.get(eng, "sources")) } else { [] }
+    m.boardx.notices = board_text_list(isocast.proto.get(v, "notices"))
+    let warns = board_text_list(isocast.proto.get(v, "warnings"))
+    for run in m.boardx.running {
+        if isocast.proto.text(run, "state", "") != "running" { continue }
+        let w = isocast.proto.text(run, "warning", "").trim().clone()
+        if w.is_empty() || board_stop_kind(run).is_some() { continue }
+        let name = board_source_label(m, isocast.proto.text(run, "source", ""))
+        let line = "$name: $w"
+        if !warns.contains(line) { warns.push(line) }
+    }
+    m.boardx.warnings = warns
+    board_sync_outputs(mut m, isocast.proto.get(v, "live"), isocast.proto.text(v, "session", ""))
+    board_tidy(mut m)
+}
+
+priv fn board_tidy(mut m: Model) {
+    let keys = [board_alert_key(a) for a in m.boardx.audio_alerts]
+    m.boardx.dismissed_alerts = [k.clone() for k in m.boardx.dismissed_alerts if keys.contains(k)]
+    let kept: Vec<BoardLetGo> = []
+    for item in m.boardx.let_go {
+        if (m.boardx.running.find { r => isocast.proto.text(r, "source", "") == item.source }) is .Some(run) {
+            if board_stop_kind(run) == .Some(item.kind) { kept.push(item.clone()) }
+        }
+    }
+    m.boardx.let_go = kept
+    m.boardx.dismissed_notes = [n.clone() for n in m.boardx.dismissed_notes if m.boardx.notices.contains(n) || m.boardx.warnings.contains(n)]
+}
+
+priv fn board_stop_kind(run: std.json.Value) -> Option<BoardStopKind> {
+    match isocast.proto.text(run, "state", "") {
+        "failed" => .Some(.Failed),
+        "waiting_for_permission" => .Some(.Permission),
+        "running" => {
+            let w = isocast.proto.text(run, "warning", "")
+            if w == BOARD_NO_FRAMES { .Some(.NoFrames) }
+            else if w.starts_with(BOARD_SHOWING_BLACK) { .Some(.Black) }
+            else if w.starts_with(BOARD_HOLDING_PIC) { .Some(.Frozen) }
+            else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn board_holding(run: std.json.Value) -> str {
+    if isocast.proto.text(run, "state", "") != "running" { return "" }
+    let w = isocast.proto.text(run, "warning", "")
+    if w.starts_with(BOARD_SHOWING_BLACK) { "is black until a hidden app can be left out" }
+    else if w.starts_with(BOARD_HOLDING_PIC) { "is frozen until a hidden app can be left out" }
+    else { "" }
+}
+
+priv fn board_collect_items(m: Model, items: Vec<std.json.Value>, canvas: str, depth: u64, mut out: Vec<str>) {
+    if depth > 8 { return }
+    for it in items {
+        if !isocast.proto.flag(it, "visible", true) { continue }
+        let src = isocast.proto.text(it, "source", "")
+        if !src.is_empty() && !out.contains(src) { out.push(src) }
+        let sc = isocast.proto.text(it, "scene", "")
+        if !sc.is_empty() { board_collect_scene(m, sc, canvas, depth + 1, mut out) }
+        let kids = rows_of(it, "children")
+        if !kids.is_empty() { board_collect_items(m, kids, canvas, depth + 1, mut out) }
+    }
+}
+
+priv fn board_collect_scene(m: Model, scene_id: str, canvas: str, depth: u64, mut out: Vec<str>) {
+    if depth > 8 || scene_id.is_empty() { return }
+    let sc = look_up(m.raw, "scenes@$scene_id")
+    if !sc.is_object() { return }
+    let items = if canvas == "vertical" && isocast.proto.get(sc, "vertical").is_object() {
+        rows_of(isocast.proto.get(sc, "vertical"), "items")
+    } else if canvas != "main" && isocast.proto.get(isocast.proto.get(sc, "canvases"), canvas).is_object() {
+        rows_of(isocast.proto.get(isocast.proto.get(sc, "canvases"), canvas), "items")
+    } else {
+        rows_of(sc, "items")
+    }
+    board_collect_items(m, items, canvas, depth, mut out)
+}
+
+priv fn board_scene_on(m: Model, canvas: str) -> str {
+    if m.covered { return isocast.proto.text(look_up(m.raw, "cover"), "scene", "") }
+    if canvas == "main" {
+        return if !m.program.is_empty() { m.program.clone() } else if !m.scenes.is_empty() { m.scenes[0].id.clone() } else { "" }
+    }
+    for c in isocast.proto.items(isocast.proto.get(m.status_raw, "canvases")) {
+        if isocast.proto.text(c, "id", "") == canvas {
+            let s = isocast.proto.text(c, "scene", "")
+            if !s.is_empty() { return s }
+        }
+    }
+    if canvas == "vertical" {
+        let s = isocast.proto.text(m.status_raw, "vertical_scene", "")
+        if !s.is_empty() { return s }
+    }
+    m.program.clone()
+}
+
+priv fn board_program_canvases(m: Model) -> Vec<str> {
+    let out = board_active_canvases_known(m)
+    let live = isocast.proto.get(m.status_raw, "live")
+    let files = isocast.proto.items(isocast.proto.get(live, "files"))
+    let all: Vec<str> = ["main"]
+    if look_up(m.raw, "vertical").is_object() { all.push("vertical") }
+    for c in rows_of(m.raw, "canvases") {
+        let id = isocast.proto.text(c, "id", "")
+        if !id.is_empty() && !all.contains(id) { all.push(id) }
+    }
+    for c in all {
+        let prog = if c == "main" { "program" } else { "$c-program" }
+        let rec = files.any { f => isocast.proto.text(f, "source", "") == prog }
+        if rec && !out.contains(c) { out.push(c.clone()) }
+    }
+    if out.is_empty() && m.recording() && files.is_empty() && isocast.proto.flag(look_up(m.raw, "recording/program"), "enabled", true) {
+        out.push("main")
+    }
+    out
+}
+
+priv fn board_lost_sources(m: Model) -> Vec<BoardAlertLine> {
+    let out: Vec<BoardAlertLine> = []
+    if !m.raw.is_object() || m.boardx.running.is_empty() || !(m.boardx.running.any { r => board_stop_kind(r).is_some() }) { return out }
+    let seen: Vec<str> = []
+    let heard: Vec<str> = []
+    let sound = false
+    for canvas in board_program_canvases(m) {
+        sound = true
+        let sc = board_scene_on(m, canvas)
+        board_collect_scene(m, sc, canvas, 0, mut seen)
+        board_collect_scene(m, sc, canvas, 0, mut heard)
+    }
+    let vcam = m.told("virtual_camera_status")
+    if isocast.proto.text(vcam, "state", "") is "running" | "on" | "started" | "active" {
+        let cfg = isocast.proto.get(vcam, "settings")
+        let target = isocast.proto.text(cfg, "target", "program")
+        let canvas = isocast.proto.text(cfg, "canvas", "main")
+        if target == "source" && !m.covered {
+            let sid = isocast.proto.text(cfg, "source", "")
+            if !sid.is_empty() && !seen.contains(sid) { seen.push(sid) }
+        } else if target == "scene" && !m.covered {
+            board_collect_scene(m, isocast.proto.text(cfg, "scene", ""), canvas, 0, mut seen)
+        } else if target == "preview" && !m.covered {
+            board_collect_scene(m, m.preview, canvas, 0, mut seen)
+        } else {
+            board_collect_scene(m, board_scene_on(m, canvas), canvas, 0, mut seen)
+        }
+    }
+    if !sound {
+        for f in isocast.proto.items(isocast.proto.get(isocast.proto.get(m.status_raw, "live"), "files")) {
+            let sid = isocast.proto.text(f, "source", "")
+            if !sid.is_empty() && !seen.contains(sid) { seen.push(sid) }
+        }
+    }
+    let mix = isocast.proto.strings(look_up(m.raw, "recording/program/audio"))
+    for src in rows_of(m.raw, "sources") {
+        let id = isocast.proto.text(src, "id", "")
+        let kind = isocast.proto.text(src, "kind", "")
+        let audio = isocast.proto.get(src, "audio")
+        let (wanted, stopped_what) = if kind is "camera" | "display" | "window" | "application" | "media" | "browser" | "chat" | "test_pattern" | "srt" | "whip" {
+            (seen.contains(id), "stopped sending pictures")
+        } else if kind is "mic" | "microphone" | "system_audio" | "application_audio" {
+            let monitor = isocast.proto.text(audio, "monitor", "off")
+            let in_prog = monitor != "monitor_only"
+            let muted = isocast.proto.flag(audio, "muted", false)
+            let follow = isocast.proto.flag(audio, "follow_scene", false)
+            let ok = sound && mix.contains(id) && in_prog && !muted && !m.covered && (!follow || heard.contains(id)) && board_mixer_mark(m, id).is_none()
+            (ok, "stopped sending sound")
+        } else {
+            continue
+        }
+        if !wanted { continue }
+        let .Some(run) = (m.boardx.running.find { r => isocast.proto.text(r, "source", "") == id }) else { continue }
+        let .Some(sk) = board_stop_kind(run) else { continue }
+        if m.boardx.let_go.contains(BoardLetGo { source: id.clone(), kind: sk }) { continue }
+        let state = isocast.proto.text(run, "state", "")
+        let why = isocast.proto.text(run, "error", "")
+        let low = std.text.ascii_lower_str(why)
+        let gone = (low.contains("disconnected") || low.contains("no camera matches") || low.contains("no microphone matches")) && !low.contains("already used")
+        let asleep = why.contains(BOARD_DISPLAY_ASLEEP)
+        let hold = board_holding(run)
+        let what = if state == "waiting_for_permission" {
+            if isocast.proto.flag(run, "needs_pick", false) { "is waiting for you to choose a screen or window" } else { "is waiting for permission" }
+        } else if gone { "is disconnected" }
+        else if asleep { "is asleep" }
+        else if !hold.is_empty() { hold }
+        else { stopped_what }
+        let screen = kind is "display" | "window" | "application"
+        let retried = state == "failed" && !(screen && m.recording())
+        let more = if !retried { "" } else if asleep { ". It comes back by itself." } else { ". Trying again." }
+        let name = board_source_label(m, id)
+        out.push(BoardAlertLine { text: "$name $what$more", dismiss: .DismissLost { source: id, kind: sk } })
+    }
+    out
+}
+
+/// The words shown on a source's mixer strip (full and short), matching alerts.rs.
+pub fn board_mixer_mark(m: Model, id: str) -> Option<(str, str)> {
+    if m.mode is .Live && !m.connected { return .None }
+    for a in m.boardx.audio_alerts {
+        if a.source != id { continue }
+        if a.kind == "talking_while_muted" { return .Some(("You're talking", "Talking")) }
+        if a.kind == "dead_mic" { return .Some(("No sound", "No sound")) }
+    }
+    .None
+}
+
+priv fn board_source_muted(m: Model, id: str) -> bool {
+    if (m.channels.find_index { c => c.id == id }) is .Some(i) { return m.channels[i].muted }
+    isocast.proto.flag(look_up(m.raw, "sources@$id/audio"), "muted", false)
+}
+
+priv fn board_unmute(mut m: Model, mut out: Vec<Cmd>, id: str) {
+    if !m.ready() || !board_source_muted(m, id) { return }
+    if (m.channels.find_index { c => c.id == id }).is_some() {
+        set_channel(mut m, mut out, id, .None, true, true)
+        return
+    }
+    let name = board_source_label(m, id)
+    patch(mut m, mut out, jo([("sources", ja([jo([("id", js(id)), ("audio", jo([("muted", jn(false))]))])]))]), "Unmute $name")
+}
+
+priv fn board_alert_lines(m: Model) -> Vec<BoardAlertLine> {
+    let out: Vec<BoardAlertLine> = []
+    // Ended outputs: recording first, then newest first.
+    let n = m.boardx.ended.len()
+    for back in 0..n {
+        let r = m.boardx.ended[n - 1 - back]
+        if r.id == BOARD_RECORDING && out.len() < BOARD_ALERT_MOST {
+            out.push(BoardAlertLine { text: r.text.clone(), dismiss: .DismissEnded(r.id.clone()) })
+        }
+    }
+    for back in 0..n {
+        let r = m.boardx.ended[n - 1 - back]
+        if r.id != BOARD_RECORDING && out.len() < BOARD_ALERT_MOST {
+            out.push(BoardAlertLine { text: r.text.clone(), dismiss: .DismissEnded(r.id.clone()) })
+        }
+    }
+    if m.mode is .Live && !m.connected { return out }
+    for a in m.boardx.audio_alerts {
+        if out.len() >= BOARD_ALERT_MOST { return out }
+        let key = board_alert_key(a)
+        if m.boardx.dismissed_alerts.contains(key) { continue }
+        let name = board_source_label(m, a.source)
+        let text = match a.kind {
+            "talking_while_muted" => "You're talking, but $name is muted",
+            "dead_mic" => "No sound from $name",
+            "silent_program" => if m.on_air() { "Viewers hear nothing" } else { "The recording has no sound" },
+            "vst3_bypassed" => "A VST3 audio plugin was bypassed",
+            _ => "Audio alert: ${a.kind.replace("_", " ")}",
+        }
+        let can_unmute = a.kind == "talking_while_muted" && board_source_muted(m, a.source)
+        out.push(BoardAlertLine {
+            text,
+            unmute: if can_unmute { a.source.clone() } else { "" },
+            unmute_name: if can_unmute { name } else { "" },
+            dismiss: .DismissAlert(key),
+        })
+    }
+    for line in board_lost_sources(m) {
+        if out.len() >= BOARD_ALERT_MOST { return out }
+        out.push(line.clone())
+    }
+    for text in m.boardx.warnings {
+        if out.len() >= BOARD_ALERT_MOST { return out }
+        if m.boardx.dismissed_notes.contains(text) { continue }
+        out.push(BoardAlertLine { text: text.clone(), dismiss: .DismissNote(text.clone()) })
+    }
+    for text in m.boardx.notices {
+        if out.len() >= BOARD_ALERT_MOST { return out }
+        if m.boardx.dismissed_notes.contains(text) { continue }
+        out.push(BoardAlertLine { text: text.clone(), dismiss: .DismissNote(text.clone()) })
+    }
+    out
+}
+
+pub fn board_alerts_h(m: Model) -> f32 {
+    board_alert_lines(m).len().to_f32() * BOARD_ALERT_ROW
+}
+
+priv fn board_alert_strip(m: Model, mut v: ui.View<Msg>, p: Pal, wide: f32) {
+    let lines = board_alert_lines(m)
+    if lines.is_empty() { return }
+    let bg = ui.Color.mix_srgb(p.pane, p.amber, 0.14)
+    v.col("alerts", ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: lines.len().to_f32() * BOARD_ALERT_ROW } }) { mut v =>
+        for i in 0..lines.len() {
+            let line = lines[i]
+            let st = v.style(ui.Style { bg: .Some(bg) })
+            v.col_ix(i, ui.Box { h: .Fixed { pt: BOARD_ALERT_ROW }, style: st }) { mut v =>
+                hairline(mut v, "rule", p.line)
+                v.row("in", ui.Box { h: .Fill, align: .Center, gap: GAP, pad: ui.Insets { left: PAD, right: GAP } }) { mut v =>
+                    dot(mut v, "mark", p.amber)
+                    let has_btn = !line.unmute.is_empty()
+                    let btn_w = if has_btn { 68.0 + GAP } else { 0.0 }
+                    let room = std.num.max(wide - PAD - GAP - 6.0 - GAP - btn_w - 22.0 - GAP, 40.0)
+                    one_line(mut v, "text", line.text, room, strong(), p.ink)
+                    if has_btn {
+                        button(mut v, p, "unmute", "Unmute", .Plain, .Fixed { pt: 68.0 }, 22.0, true, .BoardX(.Unmute(line.unmute.clone())))
+                        v.describe_label("Unmute ${line.unmute_name}")
+                    }
+                    symbol(mut v, p, "dismiss", .Close, p.dim, .BoardX(line.dismiss.clone()))
+                    v.describe_label("Dismiss")
+                }
+            }
+            v.describe_live_polite()
+            v.describe_label(line.text)
+        }
+    }
+}
+
+// External-edit notices (matching crates/isocast-rune/src/history/notice.rs).
+
+priv fn board_note_own(mut m: Model, version: str) {
+    if m.boardx.own_versions.contains(version) { return }
+    if m.boardx.own_versions.len() >= BOARD_OWN_MAX { let _ = m.boardx.own_versions.remove(0) ?? "" }
+    m.boardx.own_versions.push(version.clone())
+}
+
+priv fn board_heard_change(mut m: Model, version: str, by: str) {
+    let own = m.boardx.own_versions.contains(version)
+    if own && !by.is_empty() { m.boardx.own_name = by.clone() }
+    if m.sheet is .History || !m.history_api {
+        m.boardx.heard_ids.clear()
+        m.boardx.heard_due = 0
+        m.boardx.heard_first = 0
+        return
+    }
+    if own {
+        // Our own edit supersedes an older external-edit Undo offer.
+        m.boardx.offer = .None
+        return
+    }
+    if m.boardx.offer.is_none() && m.boardx.heard_due == 0 && !m.boardx.heard_asking {
+        m.boardx.heard_ids.clear()
+    }
+    if m.boardx.heard_due == 0 { m.boardx.heard_first = m.now_ms }
+    if !m.boardx.heard_ids.contains(version) { m.boardx.heard_ids.push(version.clone()) }
+    m.boardx.heard_due = std.num.min(m.now_ms + BOARD_HEARD_QUIET_MS, m.boardx.heard_first + BOARD_HEARD_LONGEST_MS)
+}
+
+pub fn board_poll_heard(mut m: Model, mut out: Vec<Cmd>) {
+    let due = m.boardx.heard_due
+    if due == 0 || m.boardx.heard_asking || !(m.mode is .Live) || !m.connected || !m.history_api { return }
+    if !(m.sheet is .None) || !(m.leaving_app is .None) { return }
+    if m.desk.note_ms > 0 && !m.note.is_empty() { return }
+    if m.now_ms < due { return }
+    m.boardx.heard_due = 0
+    m.boardx.heard_asking = true
+    let limit = std.num.min(m.boardx.heard_ids.len() * 2 + 10, PAST_PAGE)
+    let fields: Vec<(str, std.json.Value)> = [("limit", jn(limit))]
+    let col = collection_now(m)
+    if !col.is_empty() { fields.push(("collection", js(col))) }
+    call_as(mut m, mut out, "board_history", "history_list", jo(fields))
+}
+
+priv fn board_elsewhere(m: Model, v: std.json.Value) -> bool {
+    let id = isocast.proto.text(v, "id", "")
+    if !m.boardx.heard_ids.contains(id) { return false }
+    if !isocast.proto.text(v, "name", "").is_empty() { return false }
+    if m.boardx.own_versions.contains(id) { return false }
+    let by = isocast.proto.text(v, "by", "")
+    let origin = isocast.proto.text(v, "origin", "local")
+    let restored = isocast.proto.text(v, "restored_from", "")
+    let nameless = by == "engine" && origin == "local" && restored.is_empty()
+    let this_app = (by is "app" | "isocast-ui") && origin == "local" && !m.remote_engine
+    if nameless || this_app { return false }
+    if !m.boardx.own_name.is_empty() && m.boardx.own_name == by { return false }
+    true
+}
+
+priv fn board_inside(who: str) -> str {
+    if who.starts_with("Command line") || who.starts_with("An agent") || who.starts_with("A paired") || who.starts_with("This ") {
+        first_down(who)
+    } else {
+        who.clone()
+    }
+}
+
+priv fn board_short(text: str, most: u64) -> str {
+    let chars = [c for c in text.chars()]
+    if chars.len() <= most { return text.clone() }
+    "${front(chars, most.saturating_sub(1))}\u{2026}"
+}
+
+priv fn board_announce(mut m: Model, versions: Vec<std.json.Value>) {
+    let all = [v.clone() for v in versions if board_elsewhere(m, v)]
+    if all.is_empty() { return }
+    let newest = all[0]
+    let edits = [v.clone() for v in versions if isocast.proto.text(v, "name", "").is_empty()]
+    let run = 0u64
+    while run < edits.len() && board_elsewhere(m, edits[run]) { run += 1 }
+    let before = if run == all.len() && run < edits.len() { isocast.proto.text(edits[run], "id", "") } else { "" }
+    let people: Vec<str> = []
+    for back in 0..all.len() {
+        let v = all[all.len() - 1 - back]
+        if isocast.proto.text(v, "by", "") == "engine" { continue }
+        let who = version_by(m, v)
+        if !people.contains(who) { people.push(who) }
+    }
+    let who = if people.is_empty() { "" }
+        else if people.len() == 1 { people[0].clone() }
+        else if people.len() == 2 { "${people[0]} and ${board_inside(people[1])}" }
+        else { "${people[0]} and ${people.len() - 1} others" }
+    let text = if all.len() == 1 {
+        let title = board_short(version_title(m, newest), 90)
+        if who.is_empty() { title } else { "$who \u{00b7} $title" }
+    } else {
+        let actor = if who.is_empty() { "Something else" } else { who }
+        "$actor made ${all.len()} changes"
+    }
+    let said = if all.len() == 1 { "Change undone" } else { "Changes undone" }
+    m.boardx.offer = .Some(BoardOffer {
+        text,
+        before,
+        expected: isocast.proto.text(newest, "id", ""),
+        revision: isocast.proto.number(newest, "revision", 0),
+        said,
+        until_ms: m.now_ms + BOARD_OFFER_MS,
+    })
+}
+
+priv fn board_offer_undo(mut m: Model, mut out: Vec<Cmd>) {
+    let .Some(o) = m.boardx.offer.clone() else { return }
+    m.boardx.offer = .None
+    m.boardx.heard_ids.clear()
+    m.boardx.heard_due = 0
+    if o.before.is_empty() {
+        open_history(mut m, mut out)
+        return
+    }
+    if !(m.mode is .Live) || !m.connected { return }
+    let fields: Vec<(str, std.json.Value)> = [("version", js(o.before))]
+    if !o.expected.is_empty() { fields.push(("expected", js(o.expected))) }
+    m.redo_ids.clear()
+    m.undid = false
+    m.boardx.undo_said = o.said
+    call(mut m, mut out, "history_restore", jo(fields))
+}
+
+/// Draws a status-bar warning event or external-edit notice; true when one was drawn.
+pub fn board_status_note(m: Model, mut v: ui.View<Msg>, p: Pal, space: f32) -> bool {
+    if !m.boardx.warn_text.is_empty() && space >= 100.0 {
+        v.spacer("in", .Fixed { pt: PAD - 4.0 }, .Fixed { pt: 1.0 })
+        note_text(mut v, "warn", m.boardx.warn_text, space - PAD - 30.0, p.amber_ink)
+        symbol(mut v, p, "seen", .Close, p.amber_ink, .BoardX(.DismissWarn))
+        v.describe_label("Dismiss warning")
+        return true
+    }
+    if m.boardx.offer is .Some(o) && space >= 150.0 {
+        let label = if o.before.is_empty() { "History\u{2026}" } else { "Undo" }
+        let btn_w = v.measure_text(label, small_strong()).ceil() + 20.0
+        v.spacer("in", .Fixed { pt: PAD - 4.0 }, .Fixed { pt: 1.0 })
+        note_text(mut v, "offer", o.text, space - PAD - btn_w - 30.0, p.ink)
+        button(mut v, p, "act", label, .Quiet, .Hug, 18.0, true, .BoardX(.OfferUndo))
+        symbol(mut v, p, "seen", .Close, p.dim, .BoardX(.OfferDismiss))
+        v.describe_label("Dismiss")
+        return true
+    }
+    false
+}

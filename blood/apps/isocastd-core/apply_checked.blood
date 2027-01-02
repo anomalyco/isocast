@@ -1,0 +1,2020 @@
+namespace isocastd_core
+
+// Non-blocking `apply_checked`: applies a change atomically, waits event-driven
+// on the control loop for touched sources to settle (and audio levels to land),
+// captures changed scenes via the existing snapshot pipeline under the same
+// caller/Cover/redaction restrictions as `snapshot`, composes a labelled PNG
+// contact sheet off the reactor thread, and returns Rust's full `ApplyChecked`
+// payload (`crates/isocast-protocol/src/agent.rs`).
+
+priv const MAX_CHECKED_MESSAGE_CHARS: u64 = 500
+priv const MAX_CHECKED_BY_CHARS: u64 = 80
+priv const DEFAULT_CHECKED_WAIT_SEC: f64 = 8.0
+priv const MAX_CHECKED_WAIT_SEC: f64 = 60.0
+priv const MAX_CONTACT_SHEET_SCENES: u64 = 16
+priv const MAX_CONTACT_SHEET_TILE_W: u32 = 960
+priv const MAX_CONTACT_SHEET_TILE_H: u32 = 540
+priv const MAX_CONTACT_SHEET_PIXELS: u64 = 16000000
+priv const SHEET_PAD: u32 = 12
+priv const SHEET_GAP: u32 = 12
+priv const SHEET_BORDER: u32 = 1
+priv const SHEET_LABEL_H: u32 = 34
+priv const MAX_LOOK_NOTES: u64 = 3
+priv const CHECKED_MAX_JOBS: u64 = 8
+priv const CHECKED_CLIENT_MAX: u64 = 4
+priv const CHECKED_LEVELS_WAIT_US: u64 = 250000
+priv const CHECKED_LEVELS_MAX_WAIT_US: u64 = 1500000
+
+/// Bounded wait for one post-edit `.Levels` publication: normally wakes after
+/// a single frame (the engine sets `levels_pending` on `setup_applied`), with
+/// headroom for low frame rates (e.g. 10 fps) and hosted-runner jitter.
+priv fn checked_levels_wait_us(fps: u64) -> u64 {
+    let frame_us = 1000000u64 / std.num.max(1u64, fps)
+    std.num.clamp(frame_us.saturating_mul(4).saturating_add(CHECKED_LEVELS_WAIT_US),
+        CHECKED_LEVELS_WAIT_US, CHECKED_LEVELS_MAX_WAIT_US)
+}
+priv const CHECKED_TILE_MAX_US: u64 = 8000000
+priv const CHECKED_RENDER_BUDGET_US: u64 = 20000000
+priv const CHECKED_DRAW_WAIT_US: u64 = 5000000
+priv const CHECKED_MAX_REQ_ID_BYTES: u64 = 4096
+priv const CHECKED_SHEET_HEADROOM: u64 = 65536
+priv const CHECKED_SNAP_TOTAL_CAP: u64 = 67108864
+
+@derive(Copy, Eq)
+priv enum CheckedPhase {
+    WaitingSources,
+    WaitingLevels,
+    RenderingTiles,
+    ComposingSheet,
+    ReadyToReply,
+}
+
+priv struct CheckedTile {
+    canvas: str,
+    scene: str,
+    pictured_id: str,
+    label: str,
+    on_air: bool,
+    req_width: u32,
+    width: u32 = 0,
+    height: u32 = 0,
+    pixels: Vec<u8> = [],
+    captured: bool = false,
+}
+
+priv struct SheetTile {
+    label: str,
+    on_air: bool,
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+}
+
+priv struct SheetWork {
+    key: u64,
+    epoch: u64,
+    max_b64: u64 = 0,
+    tiles: Vec<SheetTile>,
+}
+
+priv struct ApplyCheckedJob {
+    id: u64,
+    client: u64,
+    peer: u64,
+    req_id_json: str,
+    remote: bool = false,
+    peer_key: str = "",
+    caller: isocast.proto.Caller = .LocalPerson { by: "local" },
+    revision: u64,
+    version: std.json.Value = .Null,
+    changes: Vec<std.json.Value> = [],
+    notes: Vec<str> = [],
+    before_setup: isocast.proto.Setup,
+    new_setup: isocast.proto.Setup,
+    before_problems: Vec<std.json.Value> = [],
+    touched: Vec<str> = [],
+    wait_ids: Vec<str> = [],
+    cover_epoch: u64 = 0,
+    demand_epoch: u64 = 0,
+    await_draw_epoch: u64 = 0,
+    await_draw_deadline_us: u64 = 0,
+    min_settle_us: u64 = 0,
+    deadline_us: u64 = 0,
+    levels_until_us: u64 = 0,
+    levels_seq_before: u64 = 0,
+    want_levels: bool = false,
+    render_deadline_us: u64 = 0,
+    timed_out: bool = false,
+    want_pictures: bool = true,
+    phase: CheckedPhase = .WaitingSources,
+    tiles: Vec<CheckedTile> = [],
+    tile_index: u64 = 0,
+    active_snap_key: u64 = 0,
+    sheet_notes: Vec<str> = [],
+    snapshot_captured: bool = false,
+    snapshot_sources: Vec<std.json.Value> = [],
+    snapshot_levels: Vec<std.json.Value> = [],
+    snapshot_problems: Vec<std.json.Value> = [],
+    snapshot_resolved: Vec<std.json.Value> = [],
+    snapshot_other_count: u64 = 0,
+    pending_sheet: Option<std.json.Value> = .None,
+    pending_superseded: bool = false,
+}
+
+priv fn checked_source_has_audio(kind: str) -> bool {
+    sound_kind(kind) || kind == "media" || kind == "browser" || kind == "srt" || kind == "whip"
+}
+
+priv fn checked_needed_sources(setup: isocast.proto.Setup) -> std.BTreeSet<str> {
+    let ids = used_video_sources(setup)
+    for id in isocast.proto.strings(isocast.proto.get(isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "program"), "audio")) {
+        let _ = ids.insert(id.clone())
+    }
+    for id in isocast.control.iso_inputs(setup) {
+        let _ = ids.insert(id.clone())
+    }
+    for src in setup.sources {
+        let row = source_row(setup, src.id)
+        if !isocast.proto.flag(row, "enabled", true) { continue }
+        if source_is_audio_only(src.kind) && !src.muted {
+            let _ = ids.insert(src.id.clone())
+        }
+    }
+    ids
+}
+
+priv fn checked_touched_sources(before: isocast.proto.Setup, after: isocast.proto.Setup) -> Vec<str> {
+    let old_needed = checked_needed_sources(before)
+    let new_needed = checked_needed_sources(after)
+    let fps_changed = before.canvas.fps != after.canvas.fps
+    let out: Vec<str> = []
+    for src in after.sources {
+        let prev_row = source_row(before, src.id)
+        let next_row = source_row(after, src.id)
+        let changed = prev_row.is_null() || !isocast.proto.json_equal(prev_row, next_row)
+        let newly_needed = new_needed.contains(src.id) && !old_needed.contains(src.id)
+        let reopened_by_fps = fps_changed && source_has_video(src, next_row) && src.kind != "test_pattern"
+        if changed || newly_needed || reopened_by_fps {
+            out.push(src.id.clone())
+        }
+    }
+    out
+}
+
+priv fn scene_own_raw(row: std.json.Value) -> std.json.Value {
+    isocast.proto.merge_patch(row, isocast.proto.object([("vertical", .Null), ("canvases", .Null)]))
+}
+
+priv fn scene_raw_by_id(setup: isocast.proto.Setup, id: str) -> std.json.Value {
+    for row in isocast.proto.items(isocast.proto.get(setup.raw, "scenes")) {
+        if isocast.proto.text(row, "id", "") == id { return row.clone() }
+    }
+    .Null
+}
+
+priv fn scene_video_refs(setup: isocast.proto.Setup, scene_id: str, canvas: str) -> std.BTreeSet<str> {
+    let ids = std.BTreeSet.new<str>()
+    let row = scene_raw_by_id(setup, scene_id)
+    if row.is_null() { return ids }
+    let items = isocast.proto.get(row, "items")
+    if !canvas.is_empty() {
+        let lay = snapshot_layout(row, canvas)
+        if isocast.proto.get(lay, "items").is_array() { items = isocast.proto.get(lay, "items") }
+    }
+    let seen = std.BTreeSet.new<str>()
+    let visits = 0u64
+    snapshot_item_refs(setup, items, mut ids, mut seen, mut visits, 0)
+    let added = true
+    let round = 0u32
+    while added && round < 8 {
+        added = false
+        round += 1
+        for src in setup.sources {
+            if !ids.contains(src.id) { continue }
+            let before = ids.len()
+            snapshot_mask_refs(setup, src.filters, mut ids)
+            if ids.len() > before { added = true }
+        }
+    }
+    ids
+}
+
+priv fn raw_items_nest_any(rows: [std.json.Value], targets: std.BTreeSet<str>, depth: u32) -> bool {
+    if depth >= 8 { return false }
+    for row in rows {
+        let nested = isocast.proto.text(row, "scene", "")
+        if !nested.is_empty() && targets.contains(nested) { return true }
+        let kids = isocast.proto.get(row, "children")
+        if kids.is_array() && raw_items_nest_any(isocast.proto.items(kids), targets, depth + 1) { return true }
+    }
+    false
+}
+
+priv fn checked_changed_main_scenes(before: isocast.proto.Setup, after: isocast.proto.Setup, touched: [str]) -> Vec<str> {
+    let canvas_changed = before.canvas.width != after.canvas.width ||
+        before.canvas.height != after.canvas.height ||
+        before.canvas.fps != after.canvas.fps ||
+        !isocast.proto.json_equal(before.canvas.background, after.canvas.background)
+    let kf_changed = !isocast.proto.json_equal(isocast.proto.get(before.raw, "keyframes"), isocast.proto.get(after.raw, "keyframes"))
+    if canvas_changed || kf_changed {
+        return [sc.id.clone() for sc in after.scenes]
+    }
+    let changed = std.BTreeSet.new<str>()
+    for sc in after.scenes {
+        let prev = scene_raw_by_id(before, sc.id)
+        let curr = scene_raw_by_id(after, sc.id)
+        let direct = prev.is_null() || !isocast.proto.json_equal(scene_own_raw(prev), scene_own_raw(curr))
+        let uses_touched = false
+        if !direct && !touched.is_empty() {
+            let refs = scene_video_refs(after, sc.id, "")
+            for tid in touched {
+                if refs.contains(tid) { uses_touched = true; break }
+            }
+        }
+        if direct || uses_touched { let _ = changed.insert(sc.id.clone()) }
+    }
+    loop {
+        let before_n = changed.len()
+        for sc in after.scenes {
+            if changed.contains(sc.id) { continue }
+            let row = scene_raw_by_id(after, sc.id)
+            if raw_items_nest_any(isocast.proto.items(isocast.proto.get(row, "items")), changed, 0) {
+                let _ = changed.insert(sc.id.clone())
+            }
+        }
+        if changed.len() == before_n { break }
+    }
+    [sc.id.clone() for sc in after.scenes if changed.contains(sc.id)]
+}
+
+priv fn checked_changed_pictures(before: isocast.proto.Setup, after: isocast.proto.Setup, touched: [str]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for sid in checked_changed_main_scenes(before, after, touched) {
+        out.push(("", sid.clone()))
+    }
+    for c in after.canvases {
+        let old_c = extra_canvas(before.raw, c.id)
+        let new_c = extra_canvas(after.raw, c.id)
+        let c_changed = old_c.is_null() || !isocast.proto.json_equal(old_c, new_c)
+        for sc in after.scenes {
+            let curr = scene_raw_by_id(after, sc.id)
+            let new_lay = snapshot_layout(curr, c.id)
+            if !new_lay.is_object() { continue }
+            let prev = scene_raw_by_id(before, sc.id)
+            let old_lay = if prev.is_null() { std.json.Value.Null } else { snapshot_layout(prev, c.id) }
+            let direct = c_changed || old_lay.is_null() || !isocast.proto.json_equal(old_lay, new_lay)
+            let uses_touched = false
+            if !direct && !touched.is_empty() {
+                let refs = scene_video_refs(after, sc.id, c.id)
+                for tid in touched {
+                    if refs.contains(tid) { uses_touched = true; break }
+                }
+            }
+            if direct || uses_touched { out.push((c.id.clone(), sc.id.clone())) }
+        }
+    }
+    out
+}
+
+priv fn pictured_scene_id(canvas: str, scene: str) -> str {
+    if canvas.is_empty() { scene.clone() } else { "$canvas-scene:$scene" }
+}
+
+priv fn sheet_grid(count: u64) -> (u32, u32) {
+    let cols: u32 = if count <= 1 { 1 } else if count <= 4 { 2 } else if count <= 9 { 3 } else { 4 }
+    let n = std.num.max(1u64, count).to_u32()
+    let rows = (n + cols - 1) / cols
+    (cols, rows)
+}
+
+priv fn sheet_dimensions(cols: u32, rows: u32, tile_w: u32, tile_h: u32) -> (u32, u32) {
+    let cell_w = tile_w.saturating_add(2 * SHEET_BORDER)
+    let cell_h = SHEET_LABEL_H.saturating_add(tile_h).saturating_add(2 * SHEET_BORDER)
+    let sheet_w = SHEET_PAD * 2 + cols.saturating_mul(cell_w) + cols.saturating_sub(1).saturating_mul(SHEET_GAP)
+    let sheet_h = SHEET_PAD * 2 + rows.saturating_mul(cell_h) + rows.saturating_sub(1).saturating_mul(SHEET_GAP)
+    (sheet_w, sheet_h)
+}
+
+priv fn fit_size(cw: u32, ch: u32, max_w: u32) -> (u32, u32) {
+    let w = std.num.max(1u32, cw)
+    let h = std.num.max(1u32, ch)
+    if w <= max_w { return (w, h) }
+    let nw = std.num.max(1u32, max_w)
+    let nh = std.num.max(1u32, ((nw.to_u64() * h.to_u64() + w.to_u64() / 2) / w.to_u64()).to_u32())
+    (nw, nh)
+}
+
+priv fn contact_sheet_tile_max_width(canvas_w: u32, canvas_h: u32, tile_count: u64) -> u32 {
+    let cw = std.num.max(1u32, canvas_w)
+    let ch = std.num.max(1u32, canvas_h)
+    let base_w: u32 = if tile_count <= 1 { MAX_CONTACT_SHEET_TILE_W }
+        else if tile_count <= 4 { 640 }
+        else if tile_count <= 9 { 480 }
+        else { 360 }
+    let w_for_h = std.num.max(1u64, (cw.to_u64() * MAX_CONTACT_SHEET_TILE_H.to_u64()) / ch.to_u64()).to_u32()
+    let max_w = std.num.max(1u32, std.num.min(std.num.min(base_w, cw), w_for_h))
+    let (cols, rows) = sheet_grid(tile_count)
+    loop {
+        let (tw, th) = fit_size(cw, ch, max_w)
+        let (sw, sh) = sheet_dimensions(cols, rows, tw, th)
+        let pixels = sw.to_u64().saturating_mul(sh.to_u64())
+        if pixels <= MAX_CONTACT_SHEET_PIXELS || max_w <= 16 { return max_w }
+        let scale = (MAX_CONTACT_SHEET_PIXELS.to_f64() / pixels.to_f64()).sqrt() * 0.95
+        let next = std.num.max(16u32, (max_w.to_f64() * scale).floor().to_u32())
+        max_w = if next >= max_w { max_w - 1 } else { next }
+    }
+}
+
+priv fn put_bgra(mut buf: Vec<u8>, stride: u64, x: u32, y: u32, r: u8, g: u8, b: u8, a: u8) {
+    let off = y.to_u64() * stride + x.to_u64() * 4
+    if off + 3 < buf.len() {
+        buf[off] = b
+        buf[off + 1] = g
+        buf[off + 2] = r
+        buf[off + 3] = a
+    }
+}
+
+priv fn scale_bgra_nearest(src: [u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    if sw == dw && sh == dh { return src.to_vec() }
+    let out = Vec.zeroed_u8(dw.to_u64() * dh.to_u64() * 4)
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 { return out }
+    let ss = sw.to_u64() * 4
+    let ds = dw.to_u64() * 4
+    for y in 0u64..dh.to_u64() {
+        let sy = std.num.min(sh.to_u64() - 1, (y * sh.to_u64()) / dh.to_u64())
+        for x in 0u64..dw.to_u64() {
+            let sx = std.num.min(sw.to_u64() - 1, (x * sw.to_u64()) / dw.to_u64())
+            let si = sy * ss + sx * 4
+            let di = y * ds + x * 4
+            if si + 3 < src.len() && di + 3 < out.len() {
+                out[di] = src[si]
+                out[di + 1] = src[si + 1]
+                out[di + 2] = src[si + 2]
+                out[di + 3] = src[si + 3]
+            }
+        }
+    }
+    out
+}
+
+/// Compose labelled BGRA8 scene tiles into one contact sheet BGRA8 image
+/// matching Rust's `compose_contact_sheet` layout and pixel budget.
+priv fn compose_contact_sheet_bgra(tiles_in: [SheetTile]) -> (Vec<u8>, u32, u32) needs { typeset.Typeset } fails { isocast.proto.RpcError } {
+    if tiles_in.is_empty() { fail isocast.proto.invalid("contact sheet needs at least one scene tile") }
+    let tiles: Vec<SheetTile> = []
+    for t in tiles_in {
+        let cur = t.clone()
+        if cur.width > MAX_CONTACT_SHEET_TILE_W || cur.height > MAX_CONTACT_SHEET_TILE_H {
+            let sx = MAX_CONTACT_SHEET_TILE_W.to_f64() / std.num.max(1u32, cur.width).to_f64()
+            let sy = MAX_CONTACT_SHEET_TILE_H.to_f64() / std.num.max(1u32, cur.height).to_f64()
+            let s = std.num.min(1.0, std.num.min(sx, sy))
+            let nw = std.num.max(1u32, (cur.width.to_f64() * s).round().to_u32())
+            let nh = std.num.max(1u32, (cur.height.to_f64() * s).round().to_u32())
+            cur.pixels = scale_bgra_nearest(cur.pixels, cur.width, cur.height, nw, nh)
+            cur.width = nw
+            cur.height = nh
+        }
+        tiles.push(cur)
+    }
+    let (cols, rows) = sheet_grid(tiles.len())
+    let tile_w = 1u32
+    let tile_h = 1u32
+    for t in tiles {
+        tile_w = std.num.max(tile_w, t.width)
+        tile_h = std.num.max(tile_h, t.height)
+    }
+    let (sheet_w, sheet_h) = sheet_dimensions(cols, rows, tile_w, tile_h)
+    let total_px = sheet_w.to_u64().saturating_mul(sheet_h.to_u64())
+    if total_px > MAX_CONTACT_SHEET_PIXELS {
+        let scale = (MAX_CONTACT_SHEET_PIXELS.to_f64() / total_px.to_f64()).sqrt() * 0.92
+        tile_w = 1
+        tile_h = 1
+        for t in mut tiles {
+            let nw = std.num.max(1u32, (t.width.to_f64() * scale).floor().to_u32())
+            let nh = std.num.max(1u32, (t.height.to_f64() * scale).floor().to_u32())
+            t.pixels = scale_bgra_nearest(t.pixels, t.width, t.height, nw, nh)
+            t.width = nw
+            t.height = nh
+            tile_w = std.num.max(tile_w, nw)
+            tile_h = std.num.max(tile_h, nh)
+        }
+        let dims = sheet_dimensions(cols, rows, tile_w, tile_h)
+        sheet_w = dims.0
+        sheet_h = dims.1
+    }
+    let cell_w = tile_w + 2 * SHEET_BORDER
+    let cell_h = SHEET_LABEL_H + tile_h + 2 * SHEET_BORDER
+    let stride = sheet_w.to_u64() * 4
+    let sheet = Vec.zeroed_u8(stride * sheet_h.to_u64())
+    for y in 0u32..sheet_h {
+        for x in 0u32..sheet_w {
+            put_bgra(mut sheet, stride, x, y, 20, 22, 26, 255)
+        }
+    }
+    let labels = typeset.Document { width: sheet_w, height: sheet_h, boxes: [] }
+    for idx in 0u64..tiles.len() {
+        let t = tiles[idx]
+        let col = idx.to_u32() % cols
+        let row = idx.to_u32() / cols
+        let cx = SHEET_PAD + col * (cell_w + SHEET_GAP)
+        let cy = SHEET_PAD + row * (cell_h + SHEET_GAP)
+        let (br, bg, bb) = if t.on_air { (72u8, 152u8, 232u8) } else { (56u8, 62u8, 74u8) }
+        for x in cx..(cx + cell_w) {
+            put_bgra(mut sheet, stride, x, cy, br, bg, bb, 255)
+            put_bgra(mut sheet, stride, x, cy + cell_h - 1, br, bg, bb, 255)
+        }
+        for y in cy..(cy + cell_h) {
+            put_bgra(mut sheet, stride, cx, y, br, bg, bb, 255)
+            put_bgra(mut sheet, stride, cx + cell_w - 1, y, br, bg, bb, 255)
+        }
+        let (hr, hg, hb) = if t.on_air { (28u8, 46u8, 68u8) } else { (30u8, 34u8, 43u8) }
+        for y in (cy + SHEET_BORDER)..(cy + SHEET_BORDER + SHEET_LABEL_H) {
+            for x in (cx + SHEET_BORDER)..(cx + SHEET_BORDER + tile_w) {
+                put_bgra(mut sheet, stride, x, y, hr, hg, hb, 255)
+            }
+        }
+        let max_tw = tile_w.saturating_sub(16)
+        if max_tw >= 8 && !t.label.is_empty() {
+            labels.boxes.push(typeset.Paragraph {
+                x: cx + SHEET_BORDER + 10,
+                y: cy + SHEET_BORDER + 7,
+                width: max_tw,
+                height: SHEET_LABEL_H.saturating_sub(8),
+                line_height: 0,
+                horizontal: .Left,
+                spans: [typeset.Span { text: t.label.clone(), color: 0xf3f5f8ffu32, weight: 600, size: 16 }],
+            })
+        }
+        let ox = cx + SHEET_BORDER + (tile_w.saturating_sub(t.width)) / 2
+        let oy = cy + SHEET_BORDER + SHEET_LABEL_H + (tile_h.saturating_sub(t.height)) / 2
+        let src_stride = t.width.to_u64() * 4
+        for y in 0u64..t.height.to_u64() {
+            let so = y * src_stride
+            let doff = (oy.to_u64() + y) * stride + ox.to_u64() * 4
+            if so + src_stride <= t.pixels.len() && doff + src_stride <= sheet.len() {
+                let dst = sheet.slice_mut(doff, doff + src_stride)
+                let _ = std.slice.copy_bytes(mut dst, t.pixels[so..(so + src_stride)])
+            }
+        }
+    }
+    if !labels.boxes.is_empty() {
+        if (try typeset.Typeset.rasterize(labels)) is .Ok(bm) {
+            let bstride = bm.stride.to_u64()
+            let lim_h = std.num.min(sheet_h, bm.height)
+            let lim_w = std.num.min(sheet_w, bm.width)
+            for y in 0u32..lim_h {
+                for x in 0u32..lim_w {
+                    let si = y.to_u64() * bstride + x.to_u64() * 4
+                    if si + 3 >= bm.pixels.len() { continue }
+                    let sa = bm.pixels[si + 3].to_u32()
+                    if sa == 0 { continue }
+                    let di = y.to_u64() * stride + x.to_u64() * 4
+                    if di + 3 >= sheet.len() { continue }
+                    let inv = 255u32 - sa
+                    // typeset outputs premultiplied BGRA8; composite over opaque header bar.
+                    sheet[di] = std.num.min(255u32, bm.pixels[si].to_u32() + (sheet[di].to_u32() * inv) / 255).to_u8()
+                    sheet[di + 1] = std.num.min(255u32, bm.pixels[si + 1].to_u32() + (sheet[di + 1].to_u32() * inv) / 255).to_u8()
+                    sheet[di + 2] = std.num.min(255u32, bm.pixels[si + 2].to_u32() + (sheet[di + 2].to_u32() * inv) / 255).to_u8()
+                    sheet[di + 3] = 255
+                }
+            }
+        }
+    }
+    (sheet, sheet_w, sheet_h)
+}
+
+priv fn compose_contact_sheet_work(work: SheetWork) -> (str, u32, u32) needs { Host, typeset.Typeset } fails { isocast.proto.RpcError } {
+    let (pixels, w, h) = compose_contact_sheet_bgra(work.tiles)?
+    let hard = MAX_CLIENT_OUTBOX.saturating_sub(CHECKED_SHEET_HEADROOM)
+    let bound = if work.max_b64 > 0 { std.num.min(work.max_b64, hard) } else { hard }
+    let cap = std.num.min(bound, 65536u64 + 6 * w.to_u64() * h.to_u64())
+    let bytes = Vec.zeroed_u8(cap)
+    let n = Host.png(pixels, w, h, false, mut bytes)
+    if n == 0 { fail isocast.proto.invalid("apply_checked: contact sheet exceeds reply limit") }
+    let b64 = std.text.from_utf8_slice(bytes[0..n]) ?? fail isocast.proto.invalid("apply_checked: invalid contact sheet PNG")
+    (b64, w, h)
+}
+
+priv fn problem_key(p: std.json.Value) -> (str, str) {
+    (isocast.proto.text(p, "where", ""), isocast.proto.text(p, "what", ""))
+}
+
+priv fn sort_problems_list(mut list: Vec<std.json.Value>) {
+    list.sort_by { a, b =>
+        let sa = if isocast.proto.text(a, "severity", "") == "error" { 0u8 } else { 1u8 }
+        let sb = if isocast.proto.text(b, "severity", "") == "error" { 0u8 } else { 1u8 }
+        if sa != sb { sa.cmp(sb) }
+        else { isocast.proto.text(a, "where", "").cmp(isocast.proto.text(b, "where", "")) }
+    }
+}
+
+priv fn partition_apply_problems(
+    before: [std.json.Value], after: [std.json.Value], touched: [str],
+) -> (Vec<std.json.Value>, Vec<std.json.Value>, u64) {
+    let resolved: Vec<std.json.Value> = []
+    for bp in before {
+        let bk = problem_key(bp)
+        if !(after.any { ap => problem_key(ap) == bk }) {
+            resolved.push(bp.clone())
+        }
+    }
+    let shown: Vec<std.json.Value> = []
+    let other_count = 0u64
+    for ap in after {
+        let ak = problem_key(ap)
+        let is_new = !(before.any { bp => problem_key(bp) == ak })
+        let loc = ak.0
+        let touches = touched.any { id => loc == "sources.$id" || loc.starts_with("sources.$id.") }
+        if is_new || touches {
+            shown.push(ap.clone())
+        } else {
+            other_count += 1
+        }
+    }
+    sort_problems_list(mut shown)
+    sort_problems_list(mut resolved)
+    (shown, resolved, other_count)
+}
+
+priv fn collect_overview_problems(mut s: Server, caller: isocast.proto.Caller) -> Vec<std.json.Value> needs { Host, std.sys.Fs } {
+    let ov = build_overview_reply(mut s, caller)
+    let problems = isocast.proto.items(isocast.proto.get(ov, "problems"))
+    for cp in cue_problems(s.plan, s.ctl.setup) {
+        let row = isocast.proto.object([
+            ("severity", isocast.proto.string("warning")),
+            ("where", isocast.proto.get(cp, "where")),
+            ("what", isocast.proto.get(cp, "what")),
+            ("fix", isocast.proto.string("review pending cues with cue_list")),
+        ])
+        let key = problem_key(row)
+        if !(problems.any { existing => problem_key(existing) == key }) { problems.push(row) }
+    }
+    problems
+}
+
+priv fn item_label_key(row: std.json.Value, index: u64) -> str {
+    let id = isocast.proto.text(row, "id", "")
+    if !id.is_empty() { return id }
+    let src = isocast.proto.text(row, "source", "")
+    if !src.is_empty() { return src }
+    let sc = isocast.proto.text(row, "scene", "")
+    if !sc.is_empty() { return sc }
+    "#$index"
+}
+
+priv fn canvas_dims_for(setup: isocast.proto.Setup, canvas: str) -> (u32, u32) {
+    if canvas.is_empty() { return (setup.canvas.width, setup.canvas.height) }
+    for c in setup.canvases {
+        if c.id == canvas { return (c.width, c.height) }
+    }
+    (setup.canvas.width, setup.canvas.height)
+}
+
+/// Inspect changed scenes for layout-level viewer issues (small text, off-canvas
+/// items, stretched pictures, vertical phone safe zones), capped at 3 notes.
+priv fn compute_look_notes(
+    before: isocast.proto.Setup, after: isocast.proto.Setup, touched: [str], pics: [(str, str)],
+) -> Vec<std.json.Value> {
+    let found: Vec<(u8, std.json.Value)> = []
+    for (canvas, sid) in pics {
+        let row = scene_raw_by_id(after, sid)
+        if row.is_null() { continue }
+        let items = if canvas.is_empty() {
+            isocast.proto.items(isocast.proto.get(row, "items"))
+        } else {
+            let lay = snapshot_layout(row, canvas)
+            isocast.proto.items(isocast.proto.get(lay, "items"))
+        }
+        let prev_row = scene_raw_by_id(before, sid)
+        let prev_items = if prev_row.is_null() { [] } else if canvas.is_empty() {
+            isocast.proto.items(isocast.proto.get(prev_row, "items"))
+        } else {
+            isocast.proto.items(isocast.proto.get(snapshot_layout(prev_row, canvas), "items"))
+        }
+        let (cw, ch) = canvas_dims_for(after, canvas)
+        let cwf = std.num.max(1u32, cw).to_f64()
+        let chf = std.num.max(1u32, ch).to_f64()
+        let short_side = std.num.min(cwf, chf)
+        let min_text_px = 28.0 * short_side / 1080.0
+        let prefix = if canvas.is_empty() { "scenes.$sid.items" }
+            else if canvas == "vertical" { "scenes.$sid.vertical.items" }
+            else { "scenes.$sid.canvases.$canvas.items" }
+        for i in 0u64..items.len() {
+            let it = items[i]
+            if !isocast.proto.flag(it, "visible", true) { continue }
+            let key = item_label_key(it, i)
+            let src_id = isocast.proto.text(it, "source", "")
+            let changed_item = !(prev_items.any { old => isocast.proto.json_equal(old, it) }) ||
+                (!src_id.is_empty() && (touched.any { t => t == src_id }))
+            if !changed_item { continue }
+            let loc = "$prefix.$key"
+            let rect = isocast.proto.get(it, "rect")
+            if rect.is_object() {
+                let x = isocast.proto.get(rect, "x").as_f64() ?? 0.0
+                let y = isocast.proto.get(rect, "y").as_f64() ?? 0.0
+                let w = isocast.proto.get(rect, "width").as_f64() ?? cwf
+                let h = isocast.proto.get(rect, "height").as_f64() ?? chf
+                if x + w <= 0.0 || y + h <= 0.0 || x >= cwf || y >= chf {
+                    found.push((1u8, isocast.proto.object([
+                        ("where", isocast.proto.string(loc)),
+                        ("what", isocast.proto.string("item lies completely outside the ${cw}x${ch} canvas")),
+                        ("fix", isocast.proto.string("move rect inside 0..$cw by 0..$ch")),
+                    ])))
+                }
+                if ch > cw && (y < chf * 0.11 || y + h > chf * 0.68) {
+                    let is_txt = isocast.proto.text(isocast.proto.get(it, "content"), "kind", "") == "text" ||
+                        (!src_id.is_empty() && isocast.proto.text(source_row(after, src_id), "kind", "") == "text")
+                    if is_txt {
+                        found.push((4u8, isocast.proto.object([
+                            ("where", isocast.proto.string(loc)),
+                            ("what", isocast.proto.string("text sits in the top/bottom area covered by phone overlays")),
+                            ("fix", isocast.proto.string("keep vertical text between 11% and 68% of canvas height")),
+                        ])))
+                    }
+                }
+            }
+            let content = isocast.proto.get(it, "content")
+            let text_row = if content.is_object() && isocast.proto.text(content, "kind", "") == "text" { content.clone() }
+                else if !src_id.is_empty() && isocast.proto.text(source_row(after, src_id), "kind", "") == "text" { source_row(after, src_id) }
+                else { std.json.Value.Null }
+            if text_row.is_object() {
+                let sz = isocast.proto.get(text_row, "size").as_f64() ?? 36.0
+                if sz > 0.0 && sz < min_text_px {
+                    let min_i = min_text_px.round().to_u64()
+                    found.push((2u8, isocast.proto.object([
+                        ("where", isocast.proto.string(loc)),
+                        ("what", isocast.proto.string("text size is too small to read comfortably on a phone")),
+                        ("fix", isocast.proto.string("raise text size to at least $min_i px")),
+                    ])))
+                }
+            }
+        }
+    }
+    found.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<std.json.Value> = []
+    for entry in found {
+        if out.len() >= MAX_LOOK_NOTES { break }
+        out.push(entry.1.clone())
+    }
+    out
+}
+
+priv fn checked_caller_picture_refusal(s: Server, caller: isocast.proto.Caller, client: u64) -> Option<str> {
+    if caller is .Plugin { scopes, .. } && !isocast.library.may_call(scopes, "snapshot") {
+        return .Some("contact sheet omitted: the plugin isn't granted `snapshot`")
+    }
+    if caller is .RemotePeer { .. } {
+        if (s.clients.find_index { c => c.fd == client && !c.drop }) is .Some(i) && remote_viewer(s, i) {
+            return .Some("contact sheet omitted: view-only callers aren't granted `snapshot`")
+        }
+    }
+    if s.ctl.cover.on {
+        return .Some("contact sheet omitted while Cover is on")
+    }
+    .None
+}
+
+priv fn build_apply_checked_json(
+    applied: bool, revision: u64, version: std.json.Value, changes: [std.json.Value],
+    notes: [str], sources: [std.json.Value], levels: [std.json.Value],
+    problems: [std.json.Value], look: [std.json.Value], resolved: [std.json.Value],
+    other_count: u64, timed_out: bool, sheet: Option<std.json.Value>,
+) -> std.json.Value {
+    let out = std.json.object()
+    out.push("applied", isocast.proto.value(applied))
+    out.push("revision", isocast.proto.value(revision))
+    if version.is_str() { out.push("version", version) }
+    out.push("changes", isocast.proto.array(changes.to_vec()))
+    if !notes.is_empty() { out.push("notes", isocast.proto.value(notes.to_vec())) }
+    out.push("sources", isocast.proto.array(sources.to_vec()))
+    out.push("levels", isocast.proto.array(levels.to_vec()))
+    out.push("problems", isocast.proto.array(problems.to_vec()))
+    if !look.is_empty() { out.push("look", isocast.proto.array(look.to_vec())) }
+    if !resolved.is_empty() { out.push("resolved_problems", isocast.proto.array(resolved.to_vec())) }
+    if other_count > 0 { out.push("other_problems_count", isocast.proto.value(other_count)) }
+    if timed_out { out.push("timed_out", isocast.proto.value(true)) }
+    if sheet is .Some(cs) { out.push("contact_sheet", cs) }
+    out.finish()
+}
+
+priv fn latest_history_author(s: Server) -> str {
+    if s.book.log.len() == 0 { return "another caller" }
+    let head = s.book.log.at(s.book.log.len() - 1)
+    if head.by.is_empty() { "another caller" } else { head.by.clone() }
+}
+
+priv fn prepare_checked_tiles(
+    s: Server, before: isocast.proto.Setup, after: isocast.proto.Setup,
+    touched: [str], mut sheet_notes: Vec<str>,
+) -> Vec<CheckedTile> {
+    let pics = checked_changed_pictures(before, after, touched)
+    if pics.is_empty() { return [] }
+    let on_air_scene = s.ctl.scene.clone()
+    let selected: Vec<(str, str)> = []
+    let omitted: Vec<str> = []
+    if pics.len() > MAX_CONTACT_SHEET_SCENES {
+        // Prioritize the on-air main scene first.
+        for pair in pics {
+            if pair.0.is_empty() && pair.1 == on_air_scene { selected.push(pair.clone()) }
+        }
+        for pair in pics {
+            if pair.0.is_empty() && pair.1 == on_air_scene { continue }
+            if selected.len() < MAX_CONTACT_SHEET_SCENES { selected.push(pair.clone()) }
+            else { omitted.push(pictured_scene_id(pair.0, pair.1)) }
+        }
+        if !omitted.is_empty() {
+            sheet_notes.push("contact sheet shows ${selected.len()} of ${pics.len()} changed scenes; omitted scenes: ${std.text.join(omitted, ", ")}")
+        }
+    } else {
+        selected = pics
+    }
+    let out: Vec<CheckedTile> = []
+    for (canvas, sid) in selected {
+        let (cw, ch) = canvas_dims_for(after, canvas)
+        let req_w = contact_sheet_tile_max_width(cw, ch, selected.len())
+        let is_air = canvas.is_empty() && sid == on_air_scene
+        let sname = isocast.proto.text(scene_raw_by_id(after, sid), "name", "")
+        let label = if !sname.is_empty() && sname != sid { "$sname ($sid)" } else { sid.clone() }
+        if !canvas.is_empty() { label.push(", $canvas") }
+        if is_air { label.push(if s.ctl.cover.on { "  [COVERED]" } else { "  [ON AIR]" }) }
+        out.push(CheckedTile {
+            canvas: canvas.clone(),
+            scene: sid.clone(),
+            pictured_id: pictured_scene_id(canvas, sid),
+            label,
+            on_air: is_air,
+            req_width: req_w,
+        })
+    }
+    out
+}
+
+priv fn checked_sources_settled(s: Server, wait_ids: [str]) -> bool {
+    if wait_ids.is_empty() { return true }
+    if s.reopen || !engine_running(s) || !(s.ctl.engine_state is .Running) { return false }
+    let reported: Vec<std.json.Value> = []
+    if !s.room.channel.is_empty() && !s.room.source.is_empty() { reported.push(source_state(s.room)) }
+    let statuses = build_source_statuses(s, reported.view_of())
+    for id in wait_ids {
+        let .Some(row) = (statuses.find { r => isocast.proto.text(r, "source", "") == id }) else { return false }
+        if isocast.proto.text(row, "state", "") == "opening" { return false }
+    }
+    true
+}
+
+priv fn checked_has_running_audio(s: Server, setup: isocast.proto.Setup, wait_ids: [str]) -> bool {
+    let reported: Vec<std.json.Value> = []
+    let statuses = build_source_statuses(s, reported.view_of())
+    for id in wait_ids {
+        let Some_src = setup.sources.find { src => src.id == id }
+        let .Some(src) = Some_src else { continue }
+        if !checked_source_has_audio(src.kind) { continue }
+        if (statuses.any { r => isocast.proto.text(r, "source", "") == id && isocast.proto.text(r, "state", "") == "running" }) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn start_apply_checked(
+    mut s: Server, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, req: isocast.proto.Request,
+) -> std.json.Value needs { std.sys.Fs, Host } fails { isocast.proto.RpcError } {
+    let req_id_json = req.id.encode()
+    if req_id_json.len() > CHECKED_MAX_REQ_ID_BYTES {
+        fail isocast.proto.invalid("apply_checked: request id too long")
+    }
+    let p = req.params
+    if !(caller is .LocalPerson { .. }) {
+        let _ = restore_redacted_value(.Null, isocast.proto.get(p, "message"), "message", "")?
+    }
+    let msg = isocast.proto.text(p, "message", "")
+    if msg.char_count() > MAX_CHECKED_MESSAGE_CHARS {
+        fail isocast.proto.invalid("message: at most $MAX_CHECKED_MESSAGE_CHARS characters (got ${msg.char_count()})")
+    }
+    let by = isocast.proto.text(p, "by", "")
+    if by.char_count() > MAX_CHECKED_BY_CHARS {
+        fail isocast.proto.invalid("by: at most $MAX_CHECKED_BY_CHARS characters (got ${by.char_count()})")
+    }
+    let wait_val = isocast.proto.get(p, "wait_seconds")
+    let wait_seconds = if wait_val.is_null() { DEFAULT_CHECKED_WAIT_SEC } else {
+        let w = wait_val.as_f64() ?? fail isocast.proto.invalid("wait_seconds: expected a finite number")
+        if !w.is_finite() || w < 0.0 || w > MAX_CHECKED_WAIT_SEC {
+            fail isocast.proto.invalid("wait_seconds: must be between 0 and 60")
+        }
+        w
+    }
+    let patch = isocast.proto.get(p, "patch")
+    let full = isocast.proto.get(p, "setup")
+    if patch.is_null() == full.is_null() {
+        fail isocast.proto.invalid("give either `setup` (a whole setup) or `patch` (a JSON merge patch), not both or neither")
+    }
+    let doc = if full.is_null() {
+        let patched = isocast.proto.setup_patch(s.ctl.setup.raw, patch)
+        if patch.get_view("hotkeys") is .Some(v) && v.is_null() {
+            assigned(patched, "hotkeys", isocast.proto.object([]))
+        } else { patched }
+    } else { full.clone() }
+    let rev_val = isocast.proto.get(p, "revision")
+    if !rev_val.is_null() {
+        let expected = rev_val.as_u64() ?? fail isocast.proto.invalid("revision: expected a nonnegative integer from get")
+        if expected != s.ctl.revision { fail isocast.proto.conflict(expected, s.ctl.revision) }
+    }
+    let dry = isocast.proto.flag(p, "dry_run", false)
+    let want_pictures = isocast.proto.flag(p, "pictures", true)
+
+    if dry {
+        let planned = isocast.control.apply_document(mut s.ctl, mut out, caller, doc, true)?
+        let notes = isocast.proto.strings(isocast.proto.get(planned, "notes"))
+        let changes = isocast.proto.items(isocast.proto.get(planned, "changes"))
+        let reported: Vec<std.json.Value> = []
+        if !s.room.channel.is_empty() && !s.room.source.is_empty() { reported.push(source_state(s.room)) }
+        let sources = if engine_running(s) { build_source_statuses(s, reported.view_of()) } else { [] }
+        let levels = build_live_levels(s)
+        let problems = collect_overview_problems(mut s, caller)
+        let cand = isocast.proto.from_setup(doc)?
+        for cp in cue_problems(s.plan, cand) {
+            let row = isocast.proto.object([
+                ("severity", isocast.proto.string("warning")),
+                ("where", isocast.proto.get(cp, "where")),
+                ("what", isocast.proto.get(cp, "what")),
+                ("fix", isocast.proto.string("review pending cues with cue_list")),
+            ])
+            let key = problem_key(row)
+            if !(problems.any { existing => problem_key(existing) == key }) { problems.push(row) }
+        }
+        sort_problems_list(mut problems)
+        return build_apply_checked_json(false, s.ctl.revision, .Null, changes, notes, sources, levels, problems, [], [], 0, false, .None)
+    }
+
+    let before_setup = s.ctl.setup.clone()
+    let before_problems = collect_overview_problems(mut s, caller)
+    let had_levels = !s.ctl.cover.on && (s.levels.any { m => m.present })
+    let levels_seq_before = s.levels_seq
+
+    let result = isocast.control.apply_document(mut s.ctl, mut out, caller, doc, false)?
+    let new_setup = s.ctl.setup.clone()
+    let applied_rev = s.ctl.revision
+    let changes = isocast.proto.items(isocast.proto.get(result, "changes"))
+    let notes = isocast.proto.strings(isocast.proto.get(result, "notes"))
+    if !s.room.source.is_empty() && s.ctl.session.is_some() {
+        for row in isocast.proto.items(isocast.proto.get(doc, "sources")) {
+            if isocast.proto.text(row, "id", "") == s.room.source && isocast.proto.text(row, "channel", "").ascii_lower_str() != s.room.channel {
+                notes.push("The chat channel is pinned until recording stops.")
+            }
+        }
+    }
+    let touched = checked_touched_sources(before_setup, new_setup)
+    let needed = checked_needed_sources(new_setup)
+    let wait_ids: Vec<str> = []
+    for id in touched {
+        if !needed.contains(id) { continue }
+        let had_before = before_setup.sources.any { src => src.id == id }
+        let pinned_iso = had_before && s.ctl.session is .Some(sess) &&
+            (sess.manifest.files.any { f => f.source == id || (f.audio.any { a => a.source == id }) })
+        if pinned_iso {
+            notes.push("source \"$id\" is pinned by the active recording; change saved and takes effect when the recording stops")
+        } else {
+            wait_ids.push(id.clone())
+        }
+    }
+    let sheet_notes: Vec<str> = []
+    let pics = checked_changed_pictures(before_setup, new_setup, touched)
+    let tiles = if want_pictures && !pics.is_empty() {
+        if checked_caller_picture_refusal(s, caller, req.client_id) is .Some(why) {
+            want_pictures = false
+            notes.push(why)
+            []
+        } else {
+            prepare_checked_tiles(s, before_setup, new_setup, touched, mut sheet_notes)
+        }
+    } else { [] }
+
+    // Synchronous path for direct unit tests or notifications or no-wait no-picture edits.
+    // When levels were present before the edit, wait for the engine's prompt
+    // post-save `.Levels` publication (SaveSetupAtomic clears `s.levels`).
+    let can_defer = req.client_id != 0 && !req.notification && s.inv.worker_active
+    let want_levels = !s.ctl.cover.on && engine_running(s) && wait_seconds > 0.0 &&
+        had_levels && !isocast.proto.audio_slot_indices(new_setup).is_empty()
+    let priv_cut = s.ctl.cover.on || excluded_apps(new_setup) != s.exclusions
+    let needs_async = can_defer && ((!wait_ids.is_empty() && wait_seconds > 0.0) || want_levels || (want_pictures && !tiles.is_empty()))
+    if !needs_async {
+        let reported: Vec<std.json.Value> = []
+        if !s.room.channel.is_empty() && !s.room.source.is_empty() { reported.push(source_state(s.room)) }
+        let sources = if engine_running(s) { build_source_statuses(s, reported.view_of()) } else { [] }
+        let levels: Vec<std.json.Value> = if priv_cut { [] } else { build_live_levels(s) }
+        let after_problems = collect_overview_problems(mut s, caller)
+        let (problems, resolved, other_count) = partition_apply_problems(before_problems, after_problems, touched)
+        let look = compute_look_notes(before_setup, new_setup, touched, pics)
+        let timed_out = !wait_ids.is_empty() && !checked_sources_settled(s, wait_ids)
+        return build_apply_checked_json(true, applied_rev, .Null, changes, notes, sources, levels, problems, look, resolved, other_count, timed_out, .None)
+    }
+
+    // Enforce bounded concurrency per remote/local client matching snapshot queue limits.
+    let is_remote = !(caller is .LocalPerson { .. } | .LocalMcp { .. })
+    let peer_key = match caller {
+        .RemotePeer { id, .. } => "remote:$id",
+        .Plugin { id, .. } => "plugin:$id",
+        .ObsWebsocket { id, .. } => "ws:$id",
+        _ => "",
+    }
+    let peer_id = 0u64
+    let is_ws = (req.client_id & WS_RPC_BIT) != 0
+    if !is_ws {
+        if (s.clients.find_index { c => c.fd == req.client_id && !c.drop }) is .Some(k) {
+            if s.clients[k].snap_peer == 0 {
+                s.snap_next += 1
+                s.clients[k].snap_peer = s.snap_next
+            }
+            peer_id = s.clients[k].snap_peer
+        }
+    }
+    let over_cap = s.checked_jobs.len() >= CHECKED_MAX_JOBS || (if is_remote {
+        let r_all = 0u64
+        let r_peer = 0u64
+        for j in s.checked_jobs {
+            if j.remote {
+                r_all += 1
+                if j.peer_key == peer_key { r_peer += 1 }
+            }
+        }
+        r_peer >= 1 || r_all >= 2
+    } else {
+        let mine = 0u64
+        for j in s.checked_jobs { if j.client == req.client_id && j.peer == peer_id { mine += 1 } }
+        mine >= CHECKED_CLIENT_MAX
+    })
+    if over_cap {
+        notes.push("apply_checked verification skipped: too many concurrent checked applies")
+        let reported: Vec<std.json.Value> = []
+        let sources = if engine_running(s) { build_source_statuses(s, reported.view_of()) } else { [] }
+        let levels: Vec<std.json.Value> = if priv_cut { [] } else { build_live_levels(s) }
+        let after_problems = collect_overview_problems(mut s, caller)
+        let (problems, resolved, other_count) = partition_apply_problems(before_problems, after_problems, touched)
+        let look = compute_look_notes(before_setup, new_setup, touched, pics)
+        return build_apply_checked_json(true, applied_rev, .Null, changes, notes, sources, levels, problems, look, resolved, other_count, false, .None)
+    }
+
+    s.snap_next += 1
+    let now = micros()
+    let fps = std.num.max(1u32, new_setup.canvas.fps).to_u64()
+    let frame_us = 1000000u64 / fps + 10000u64
+    let wait_us = (wait_seconds * 1000000.0).round().to_u64()
+    let start_phase = if !wait_ids.is_empty() && wait_us > 0 {
+        CheckedPhase.WaitingSources
+    } else if want_levels {
+        CheckedPhase.WaitingLevels
+    } else {
+        CheckedPhase.RenderingTiles
+    }
+    let levels_until = if start_phase is .WaitingLevels { now.saturating_add(checked_levels_wait_us(fps)) } else { 0u64 }
+    let render_deadline = if start_phase is .RenderingTiles { now.saturating_add(CHECKED_RENDER_BUDGET_US) } else { 0u64 }
+    let has_wait = !wait_ids.is_empty() || want_levels
+    s.checked_jobs.push(ApplyCheckedJob {
+        id: s.snap_next,
+        client: req.client_id,
+        peer: peer_id,
+        req_id_json,
+        remote: is_remote,
+        peer_key,
+        caller: caller.clone(),
+        revision: applied_rev,
+        changes,
+        notes,
+        before_setup,
+        new_setup,
+        before_problems,
+        touched,
+        wait_ids,
+        cover_epoch: s.ctl.cover.epoch,
+        demand_epoch: s.demand.epoch,
+        min_settle_us: now.saturating_add(frame_us),
+        deadline_us: now.saturating_add(wait_us),
+        levels_until_us: levels_until,
+        levels_seq_before,
+        want_levels,
+        render_deadline_us: render_deadline,
+        want_pictures: want_pictures && !tiles.is_empty(),
+        phase: start_phase,
+        tiles,
+        sheet_notes,
+    })
+    // Keep the engine warm while touched needed sources settle (or for tile capture).
+    if has_wait && !s.ctl.shutdown_requested {
+        s.idle_until = std.num.max(s.idle_until, Host.wall().saturating_add(FRAME_IDLE_MS))
+    }
+    sync_snap_demand(mut s)
+    .Null
+}
+
+priv fn attach_apply_checked_version(mut s: Server, client: u64, req_id: std.json.Value, version: std.json.Value, book_err: str) {
+    let encoded = req_id.encode()
+    let i = s.checked_jobs.len()
+    while i > 0 {
+        i -= 1
+        if s.checked_jobs[i].client == client && s.checked_jobs[i].req_id_json == encoded {
+            if version.is_str() { s.checked_jobs[i].version = version.clone() }
+            if !book_err.is_empty() { s.checked_jobs[i].notes.push(book_err.clone()) }
+            return
+        }
+    }
+}
+
+priv fn attach_apply_checked_notes(mut s: Server, client: u64, req_id: std.json.Value, extra: [str]) {
+    if extra.is_empty() { return }
+    let encoded = req_id.encode()
+    let i = s.checked_jobs.len()
+    while i > 0 {
+        i -= 1
+        if s.checked_jobs[i].client == client && s.checked_jobs[i].req_id_json == encoded {
+            for note in extra { s.checked_jobs[i].notes.push(note.clone()) }
+            return
+        }
+    }
+}
+
+priv fn clear_checked_job_pixels(mut job: ApplyCheckedJob) {
+    for t in mut job.tiles { t.pixels.clear() }
+}
+
+priv fn checked_privacy_changed(s: Server, job: ApplyCheckedJob) -> bool {
+    s.ctl.cover.on || s.ctl.cover.epoch != job.cover_epoch || s.demand.epoch != job.demand_epoch
+}
+
+priv fn checked_needs_engine(s: Server) -> bool {
+    !s.ctl.shutdown_requested && (s.checked_jobs.any { j =>
+        j.phase is .WaitingSources | .WaitingLevels || j.await_draw_epoch != 0
+    })
+}
+
+priv fn keep_checked_engine_warm(mut s: Server) needs { Host } {
+    if !checked_needs_engine(s) { return }
+    let want_until = Host.wall().saturating_add(FRAME_IDLE_MS)
+    if s.idle_until < want_until { s.idle_until = want_until }
+}
+
+/// Discard captured pre-cut tile pixels, pending sheets and audio levels when
+/// `privacy_cut` advances the privacy epoch.
+priv fn fence_apply_checked(mut s: Server, epoch: u64) {
+    for j in mut s.checked_jobs {
+        if j.demand_epoch == epoch { continue }
+        for t in mut j.tiles {
+            t.pixels.clear()
+            t.captured = false
+        }
+        j.pending_sheet = .None
+        j.snapshot_levels.clear()
+    }
+}
+
+/// When a deferred `apply_checked` itself triggered `privacy_cut` (for example
+/// by editing `hidden_apps`), advance its expected epoch so its own contact
+/// sheet is not dropped as a Cover change, and hold its reply until the new
+/// exclusion frame is drawn.
+priv fn note_apply_checked_privacy_cut(mut s: Server, client: u64, revision: u64, epoch: u64, hold_draw: bool) needs { Host } {
+    let i = s.checked_jobs.len()
+    while i > 0 {
+        i -= 1
+        if s.checked_jobs[i].client == client && s.checked_jobs[i].revision == revision &&
+            s.checked_jobs[i].active_snap_key == 0 && !s.checked_jobs[i].snapshot_captured {
+            s.checked_jobs[i].demand_epoch = epoch
+            if hold_draw {
+                s.checked_jobs[i].await_draw_epoch = epoch
+                s.checked_jobs[i].await_draw_deadline_us = micros().saturating_add(CHECKED_DRAW_WAIT_US)
+            }
+            return
+        }
+    }
+}
+
+priv fn confirm_apply_checked_draw(mut s: Server, epoch: u64) {
+    for j in mut s.checked_jobs {
+        if j.await_draw_epoch == epoch {
+            j.await_draw_epoch = 0
+            j.await_draw_deadline_us = 0
+        }
+    }
+}
+
+priv fn release_apply_checked_draw(mut s: Server, note: str) {
+    for j in mut s.checked_jobs {
+        if j.await_draw_epoch != 0 {
+            j.await_draw_epoch = 0
+            j.await_draw_deadline_us = 0
+            if !note.is_empty() && !j.notes.contains(note) { j.notes.push(note.clone()) }
+        }
+    }
+}
+
+priv fn cancel_checked_snap_tiles(mut s: Server, job_id: u64) {
+    if s.snap_sheet_job == job_id { s.snap_sheet_job = 0 }
+    let before = s.snap_queue.len()
+    if before == 0 { return }
+    s.snap_queue = [j.clone() for j in s.snap_queue if j.checked_job != job_id]
+    if s.snap_queue.len() != before { sync_snap_demand(mut s) }
+}
+
+/// Mirror `handle_for`'s `setup_failed` error for a deferred `apply_checked`
+/// whose `persist_setup` failed right after committing in memory.
+priv fn fail_apply_checked_save(mut s: Server, client: u64, revision: u64) {
+    let i = s.checked_jobs.len()
+    while i > 0 {
+        i -= 1
+        if s.checked_jobs[i].client == client && s.checked_jobs[i].revision == revision {
+            let .Some(job) = s.checked_jobs.try_remove(i) else { return }
+            cancel_checked_snap_tiles(mut s, job.id)
+            sync_snap_demand(mut s)
+            if checked_client_alive(s, job) {
+                let req_id = std.json.Value.parse(job.req_id_json) ?? .Null
+                let err = isocast.proto.invalid("setup: applied in memory but not fully saved; retrying, check file permissions and free space")
+                queue(mut s, job.client, finalize_reply_error(s, is_client_restricted(s, job.client), req_id, err))
+            }
+            return
+        }
+    }
+}
+
+priv fn drop_apply_checked_client(mut s: Server, fd: u64) {
+    let i = 0u64
+    while i < s.checked_jobs.len() {
+        if s.checked_jobs[i].client == fd {
+            let jid = s.checked_jobs[i].id
+            if s.snap_sheet_job == jid { s.snap_sheet_job = 0 }
+            let _ = s.checked_jobs.try_remove(i)
+        } else { i += 1 }
+    }
+}
+
+priv fn checked_client_alive(s: Server, job: ApplyCheckedJob) -> bool {
+    if (job.client & WS_RPC_BIT) != 0 { return ws_target_alive(s, job.client) }
+    s.clients.any { c => c.fd == job.client && c.snap_peer == job.peer && !c.drop }
+}
+
+priv fn checked_snap_slot_open(s: Server, client: u64, peer: u64, remote: bool, peer_key: str) -> bool {
+    if s.snap_queue.len() >= 8 { return false }
+    if remote {
+        let remote_pending = 0u64
+        let peer_pending = 0u64
+        for j in s.snap_queue {
+            if j.remote {
+                remote_pending += 1
+                if j.peer_key == peer_key { peer_pending += 1 }
+            }
+        }
+        return peer_pending < 1 && remote_pending < 2
+    }
+    if (client & WS_RPC_BIT) == 0 && peer != 0 {
+        let mine = 0u64
+        for j in s.snap_queue {
+            if j.client == client && j.peer == peer { mine += 1 }
+        }
+        return mine < SNAP_CLIENT_MAX
+    }
+    true
+}
+
+priv fn queue_checked_tile(mut s: Server, idx: u64, now: u64) -> bool {
+    let ti = s.checked_jobs[idx].tile_index
+    if ti >= s.checked_jobs[idx].tiles.len() { return false }
+    let render_deadline = s.checked_jobs[idx].render_deadline_us
+    if render_deadline != 0 && now >= render_deadline { return false }
+    let client = s.checked_jobs[idx].client
+    let peer = s.checked_jobs[idx].peer
+    let remote = s.checked_jobs[idx].remote
+    let peer_key = s.checked_jobs[idx].peer_key.clone()
+    if !checked_snap_slot_open(s, client, peer, remote, peer_key) { return false }
+    let caller = s.checked_jobs[idx].caller.clone()
+    let req_id_json = s.checked_jobs[idx].req_id_json.clone()
+    let cover_epoch = s.checked_jobs[idx].cover_epoch
+    let job_id = s.checked_jobs[idx].id
+    let scene = s.checked_jobs[idx].tiles[ti].scene.clone()
+    let canvas = s.checked_jobs[idx].tiles[ti].canvas.clone()
+    let pictured_id = s.checked_jobs[idx].tiles[ti].pictured_id.clone()
+    let req_width = s.checked_jobs[idx].tiles[ti].req_width
+    s.snap_next += 1
+    let key = s.snap_next
+    let raw_until = now.saturating_add(CHECKED_TILE_MAX_US)
+    let until = if render_deadline != 0 { std.num.min(raw_until, render_deadline) } else { raw_until }
+    let settle = std.num.max(now, until.saturating_sub(500000))
+    let blocked_text = collect_blocked_text(s, caller)
+    let filter_text = !blocked_text.is_empty() || ((caller is .Plugin { .. }) && !s.ctl.cover.on &&
+        render_setup_raw(s, caller) != render_setup_raw(s, .LocalPerson { by: "local" }))
+    let restricted_caller = caller is .Plugin { .. }
+    let request = SnapRequest {
+        key,
+        epoch: s.demand.epoch,
+        covered: false,
+        version: s.demand.version,
+        cover_sig: "",
+        scene,
+        source: "",
+        canvas,
+        program: false,
+        jpeg: false,
+        width: req_width,
+        after: 0,
+        until,
+        settle,
+        filter_text,
+        blocked_text,
+        restricted_caller,
+        data_read: plugin_data_read(s, caller),
+    }
+    s.snap_queue.push(SnapJob {
+        client,
+        peer,
+        req_id_json,
+        remote,
+        peer_key,
+        caller,
+        cover_epoch,
+        target: pictured_id,
+        request,
+        checked_job: job_id,
+    })
+    s.checked_jobs[idx].active_snap_key = key
+    sync_snap_demand(mut s)
+    true
+}
+
+/// Check whether a contact-sheet reply of `need` bytes (including trailing LF)
+/// fits in the client's outbox without exceeding `queue_large` limits or the
+/// 64 MiB shared snapshot budget (counting fenced remote peers too).
+priv fn checked_sheet_fits_outbox(s: Server, ci: u64, need: u64) -> bool {
+    let existing = s.clients[ci].out.len()
+    let total = existing.saturating_add(need)
+    let sb = s.clients[ci].snap_bytes
+    if need < 262144 {
+        if sb == 0 && total <= 262144 { return true }
+        if sb != 0 { return total <= sb.saturating_add(262144) && total <= MAX_CLIENT_OUTBOX }
+    } else if sb != 0 && total <= sb {
+        return true
+    }
+    if existing > 65536 || total > MAX_CLIENT_OUTBOX { return false }
+    let all_held = total
+    for k in 0..s.clients.len() {
+        if k != ci { all_held = all_held.saturating_add(s.clients[k].snap_bytes) }
+    }
+    if all_held > CHECKED_SNAP_TOTAL_CAP { return false }
+    if s.clients[ci].remote {
+        let rid = s.clients[ci].remote_id
+        let remote_total = total
+        let peer_total = total
+        for k in 0..s.clients.len() {
+            if k == ci || !s.clients[k].remote { continue }
+            let ksb = s.clients[k].snap_bytes
+            remote_total = remote_total.saturating_add(ksb)
+            if s.clients[k].remote_id == rid { peer_total = peer_total.saturating_add(ksb) }
+        }
+        return remote_total <= MAX_REMOTE_TOTAL_LARGE_OUTBOX && peer_total <= MAX_REMOTE_PEER_LARGE_OUTBOX
+    }
+    queue_large_allowed(s, ci, total)
+}
+
+priv fn annotate_checked_payload(s: Server, job: ApplyCheckedJob, payload: std.json.Value, superseded: bool) -> std.json.Value {
+    let params = if superseded {
+        isocast.proto.object([("dry_run", isocast.proto.value(true)), ("setup", job.new_setup.raw.clone())])
+    } else { std.json.Value.Null }
+    let annotated = annotate_plugin_filter_reply(s, "apply_checked", params, payload)
+    let raw_probs = isocast.proto.items(isocast.proto.get(annotated, "problems"))
+    let dedup: Vec<std.json.Value> = []
+    for p in raw_probs {
+        let pk = problem_key(p)
+        if !(dedup.any { existing => problem_key(existing) == pk }) { dedup.push(p.clone()) }
+    }
+    if dedup.len() == raw_probs.len() { return annotated }
+    assigned(annotated, "problems", isocast.proto.array(dedup))
+}
+
+priv fn finalize_checked_job(mut s: Server, job: ApplyCheckedJob, sheet: Option<std.json.Value>, superseded: bool)
+    needs { Host, std.sys.Fs } {
+    if !checked_client_alive(s, job) { return }
+    let req_id = std.json.Value.parse(job.req_id_json) ?? .Null
+    let restricted = match deferred_authorize(s, job.client, "apply_checked", .Null, false) {
+        .Dead => return,
+        .Denied(err) => {
+            queue(mut s, job.client, finalize_reply_error(s, true, req_id, err))
+            return
+        },
+        .Allowed { restricted } => restricted,
+    }
+    let notes = job.notes.clone()
+    let privacy_changed = checked_privacy_changed(s, job)
+    let final_sheet = sheet.clone()
+    if final_sheet.is_some() {
+        // Re-check snapshot permission right before delivering pictures.
+        match deferred_authorize(s, job.client, "snapshot", .Null, false) {
+            .Allowed { .. } => {},
+            _ => {
+                final_sheet = .None
+                notes.push("contact sheet omitted: caller is no longer granted `snapshot`")
+            },
+        }
+        if final_sheet.is_some() && privacy_changed {
+            final_sheet = .None
+            notes.push("contact sheet omitted because Cover changed while rendering pictures")
+        }
+    }
+    let pics = checked_changed_pictures(job.before_setup, job.new_setup, job.touched)
+    let look = if superseded { [] } else { compute_look_notes(job.before_setup, job.new_setup, job.touched, pics) }
+    let (sources, raw_levels, problems, resolved, other_count) = if superseded {
+        let cur_rev = s.ctl.revision
+        let who = latest_history_author(s)
+        notes.push("setup moved to revision $cur_rev (by $who) while verifying revision ${job.revision}; live sources and pictures belong to revision $cur_rev (call overview for the current live state)")
+        let (p, r, o) = if job.snapshot_captured {
+            (job.snapshot_problems.clone(), job.snapshot_resolved.clone(), job.snapshot_other_count)
+        } else {
+            let after_p = collect_overview_problems(mut s, job.caller)
+            partition_apply_problems(job.before_problems, after_p, job.touched)
+        }
+        let empty_s: Vec<std.json.Value> = []
+        let empty_l: Vec<std.json.Value> = []
+        (empty_s, empty_l, p, r, o)
+    } else if job.snapshot_captured {
+        (job.snapshot_sources.clone(), job.snapshot_levels.clone(), job.snapshot_problems.clone(), job.snapshot_resolved.clone(), job.snapshot_other_count)
+    } else {
+        let reported: Vec<std.json.Value> = []
+        if !s.room.channel.is_empty() && !s.room.source.is_empty() { reported.push(source_state(s.room)) }
+        let srcs = if engine_running(s) { build_source_statuses(s, reported.view_of()) } else { [] }
+        let lvls = build_live_levels(s)
+        let after_p = collect_overview_problems(mut s, job.caller)
+        let (p, r, o) = partition_apply_problems(job.before_problems, after_p, job.touched)
+        (srcs, lvls, p, r, o)
+    }
+    // Never return pre-Cover audio levels after Cover turned on or the privacy epoch moved.
+    let levels: Vec<std.json.Value> = if privacy_changed { [] } else { raw_levels }
+    let sent_sheet = final_sheet.is_some()
+    let payload = build_apply_checked_json(
+        true, job.revision, job.version, job.changes, notes, sources, levels,
+        problems, look, resolved, other_count, job.timed_out, final_sheet,
+    )
+    payload = annotate_checked_payload(s, job, payload, superseded)
+    let encoded = finalize_reply_result(restricted, req_id, payload)
+    let is_ws = (job.client & WS_RPC_BIT) != 0
+    if sent_sheet {
+        let need = encoded.len().saturating_add(1)
+        let fits = if is_ws {
+            need <= MAX_REMOTE_PEER_LARGE_OUTBOX
+        } else if (s.clients.find_index { c => c.fd == job.client && c.snap_peer == job.peer && !c.drop }) is .Some(ci) {
+            checked_sheet_fits_outbox(s, ci, need)
+        } else { false }
+        if !fits {
+            sent_sheet = false
+            let trimmed = drop_field(payload, "contact_sheet")
+            let pnotes = isocast.proto.items(isocast.proto.get(trimmed, "notes"))
+            pnotes.push(isocast.proto.string("contact sheet omitted: reply exceeds output queue limit"))
+            trimmed = assigned(trimmed, "notes", isocast.proto.array(pnotes))
+            encoded = finalize_reply_result(restricted, req_id, trimmed)
+        }
+    }
+    queue(mut s, job.client, encoded)
+    if sent_sheet && !is_ws {
+        if (s.clients.find_index { c => c.fd == job.client && c.snap_peer == job.peer }) is .Some(ci) {
+            if !s.clients[ci].drop && !s.clients[ci].out.is_empty() {
+                // Fence the queued/draining contact sheet so a later Cover cut retires it.
+                s.clients[ci].frame_epoch = job.demand_epoch
+                s.clients[ci].frame_started = true
+            }
+        }
+    }
+}
+
+priv fn on_checked_snap_reply(mut s: Server, job_id: u64, move reply: SnapReply) {
+    let .Some(idx) = (s.checked_jobs.find_index { j => j.id == job_id }) else { return }
+    let SnapReply { key, pixels, width, height, notes, sheet_png_b64, sheet_w, sheet_h, .. } = move reply
+    if s.checked_jobs[idx].active_snap_key != key { return }
+    s.checked_jobs[idx].active_snap_key = 0
+    if s.ctl.revision > s.checked_jobs[idx].revision {
+        clear_checked_job_pixels(mut s.checked_jobs[idx])
+        s.checked_jobs[idx].pending_sheet = .None
+        s.checked_jobs[idx].pending_superseded = true
+        s.checked_jobs[idx].phase = .ReadyToReply
+        return
+    }
+    if checked_privacy_changed(s, s.checked_jobs[idx]) {
+        clear_checked_job_pixels(mut s.checked_jobs[idx])
+        s.checked_jobs[idx].snapshot_levels.clear()
+        s.checked_jobs[idx].notes.push("contact sheet omitted because Cover changed while rendering pictures")
+        s.checked_jobs[idx].pending_sheet = .None
+        s.checked_jobs[idx].phase = .ReadyToReply
+        return
+    }
+    if s.checked_jobs[idx].phase is .RenderingTiles {
+        let ti = s.checked_jobs[idx].tile_index
+        if ti < s.checked_jobs[idx].tiles.len() {
+            for n in notes {
+                if !s.checked_jobs[idx].sheet_notes.contains(n) { s.checked_jobs[idx].sheet_notes.push(n.clone()) }
+            }
+            if !pixels.is_empty() && width > 0 && height > 0 {
+                s.checked_jobs[idx].tiles[ti].pixels = move pixels
+                s.checked_jobs[idx].tiles[ti].width = width
+                s.checked_jobs[idx].tiles[ti].height = height
+                s.checked_jobs[idx].tiles[ti].captured = true
+            }
+            s.checked_jobs[idx].tile_index = ti + 1
+        }
+    } else if s.checked_jobs[idx].phase is .ComposingSheet {
+        let sheet_val: Option<std.json.Value> = if !sheet_png_b64.is_empty() && sheet_w > 0 && sheet_h > 0 {
+            let scenes = [isocast.proto.string(t.pictured_id) for t in s.checked_jobs[idx].tiles if t.captured]
+            let cs = std.json.object()
+            cs.push("scenes", isocast.proto.array(scenes))
+            cs.push("width", isocast.proto.value(sheet_w))
+            cs.push("height", isocast.proto.value(sheet_h))
+            cs.push("png_base64", isocast.proto.string(sheet_png_b64))
+            if !s.checked_jobs[idx].sheet_notes.is_empty() {
+                cs.push("notes", isocast.proto.value(s.checked_jobs[idx].sheet_notes.clone()))
+            }
+            .Some(cs.finish())
+        } else { .None }
+        clear_checked_job_pixels(mut s.checked_jobs[idx])
+        s.checked_jobs[idx].pending_sheet = sheet_val
+        s.checked_jobs[idx].phase = .ReadyToReply
+    }
+}
+
+priv fn on_checked_snap_error(mut s: Server, job_id: u64, key: u64, reason: str, denied: bool) {
+    let .Some(idx) = (s.checked_jobs.find_index { j => j.id == job_id }) else { return }
+    if s.checked_jobs[idx].active_snap_key != key { return }
+    s.checked_jobs[idx].active_snap_key = 0
+    if s.ctl.revision > s.checked_jobs[idx].revision {
+        clear_checked_job_pixels(mut s.checked_jobs[idx])
+        s.checked_jobs[idx].pending_sheet = .None
+        s.checked_jobs[idx].pending_superseded = true
+        s.checked_jobs[idx].phase = .ReadyToReply
+        return
+    }
+    if checked_privacy_changed(s, s.checked_jobs[idx]) {
+        clear_checked_job_pixels(mut s.checked_jobs[idx])
+        s.checked_jobs[idx].snapshot_levels.clear()
+        s.checked_jobs[idx].notes.push("contact sheet omitted because Cover changed while rendering pictures")
+        s.checked_jobs[idx].pending_sheet = .None
+        s.checked_jobs[idx].phase = .ReadyToReply
+        return
+    }
+    if denied {
+        clear_checked_job_pixels(mut s.checked_jobs[idx])
+        s.checked_jobs[idx].notes.push("contact sheet omitted: caller is no longer granted `snapshot`")
+        s.checked_jobs[idx].pending_sheet = .None
+        s.checked_jobs[idx].phase = .ReadyToReply
+        return
+    }
+    let clean = if reason.is_empty() { "" } else { scrub(s, reason) }
+    if s.checked_jobs[idx].phase is .RenderingTiles {
+        if !clean.is_empty() { s.checked_jobs[idx].sheet_notes.push(clean) }
+        s.checked_jobs[idx].tile_index += 1
+    } else {
+        clear_checked_job_pixels(mut s.checked_jobs[idx])
+        if !clean.is_empty() { s.checked_jobs[idx].notes.push("contact sheet omitted: $clean") }
+        s.checked_jobs[idx].pending_sheet = .None
+        s.checked_jobs[idx].phase = .ReadyToReply
+    }
+}
+
+priv fn capture_checked_snapshot_at(mut s: Server, idx: u64) needs { Host, std.sys.Fs } {
+    if s.checked_jobs[idx].snapshot_captured { return }
+    let caller = s.checked_jobs[idx].caller.clone()
+    let before_p = s.checked_jobs[idx].before_problems.clone()
+    let touched = s.checked_jobs[idx].touched.clone()
+    let priv_changed = checked_privacy_changed(s, s.checked_jobs[idx])
+    let reported: Vec<std.json.Value> = []
+    if !s.room.channel.is_empty() && !s.room.source.is_empty() { reported.push(source_state(s.room)) }
+    let srcs = if engine_running(s) { build_source_statuses(s, reported.view_of()) } else { [] }
+    let lvls: Vec<std.json.Value> = if priv_changed { [] } else { build_live_levels(s) }
+    let after_p = collect_overview_problems(mut s, caller)
+    let (p, r, o) = partition_apply_problems(before_p, after_p, touched)
+    s.checked_jobs[idx].snapshot_sources = srcs
+    s.checked_jobs[idx].snapshot_levels = lvls
+    s.checked_jobs[idx].snapshot_problems = p
+    s.checked_jobs[idx].snapshot_resolved = r
+    s.checked_jobs[idx].snapshot_other_count = o
+    s.checked_jobs[idx].snapshot_captured = true
+}
+
+priv fn enter_checked_rendering(mut s: Server, idx: u64, now: u64) {
+    if !s.checked_jobs[idx].want_pictures || s.checked_jobs[idx].tiles.is_empty() {
+        s.checked_jobs[idx].pending_sheet = .None
+        s.checked_jobs[idx].phase = .ReadyToReply
+        return
+    }
+    let caller = s.checked_jobs[idx].caller.clone()
+    let client = s.checked_jobs[idx].client
+    if checked_caller_picture_refusal(s, caller, client) is .Some(why) {
+        s.checked_jobs[idx].notes.push(why)
+        s.checked_jobs[idx].pending_sheet = .None
+        s.checked_jobs[idx].phase = .ReadyToReply
+        return
+    }
+    s.checked_jobs[idx].phase = .RenderingTiles
+    s.checked_jobs[idx].render_deadline_us = now.saturating_add(CHECKED_RENDER_BUDGET_US)
+    sync_snap_demand(mut s)
+}
+
+priv fn expire_checked_render(mut s: Server, idx: u64) {
+    let jid = s.checked_jobs[idx].id
+    cancel_checked_snap_tiles(mut s, jid)
+    clear_checked_job_pixels(mut s.checked_jobs[idx])
+    s.checked_jobs[idx].active_snap_key = 0
+    s.checked_jobs[idx].notes.push("contact sheet omitted: timed out waiting for pictures")
+    s.checked_jobs[idx].pending_sheet = .None
+    s.checked_jobs[idx].phase = .ReadyToReply
+    sync_snap_demand(mut s)
+}
+
+priv fn pump_apply_checked(mut s: Server, bus: SnapBus) needs { Host, std.sys.Fs } {
+    if s.checked_jobs.is_empty() { return }
+    pump_apply_checked_at(mut s, bus, micros())
+}
+
+priv fn pump_apply_checked_at(mut s: Server, bus: SnapBus, now: u64) needs { Host, std.sys.Fs } {
+    if s.checked_jobs.is_empty() { return }
+    keep_checked_engine_warm(mut s)
+    if checked_needs_engine(s) && !s.demand.running { sync_snap_demand(mut s) }
+    let i = 0u64
+    while i < s.checked_jobs.len() {
+        let jid = s.checked_jobs[i].id
+        if !checked_client_alive(s, s.checked_jobs[i]) {
+            let _ = s.checked_jobs.try_remove(i)
+            cancel_checked_snap_tiles(mut s, jid)
+            continue
+        }
+        if s.ctl.shutdown_requested || s.exit {
+            let .Some(job) = s.checked_jobs.try_remove(i) else { break }
+            cancel_checked_snap_tiles(mut s, jid)
+            finalize_checked_job(mut s, job, .None, false)
+            continue
+        }
+        let phase = s.checked_jobs[i].phase
+        if s.ctl.revision > s.checked_jobs[i].revision && !(phase is .ReadyToReply) {
+            cancel_checked_snap_tiles(mut s, jid)
+            clear_checked_job_pixels(mut s.checked_jobs[i])
+            s.checked_jobs[i].active_snap_key = 0
+            s.checked_jobs[i].pending_sheet = .None
+            s.checked_jobs[i].pending_superseded = true
+            s.checked_jobs[i].phase = .ReadyToReply
+            continue
+        }
+        match phase {
+            .WaitingSources => {
+                let settled = now >= s.checked_jobs[i].min_settle_us && checked_sources_settled(s, s.checked_jobs[i].wait_ids)
+                let expired = now >= s.checked_jobs[i].deadline_us
+                if !settled && !expired {
+                    i += 1
+                    continue
+                }
+                if !settled { s.checked_jobs[i].timed_out = true }
+                let touched_audio = checked_has_running_audio(s, s.checked_jobs[i].new_setup, s.checked_jobs[i].wait_ids)
+                let no_fresh = s.levels_seq == s.checked_jobs[i].levels_seq_before
+                let need_levels = !checked_privacy_changed(s, s.checked_jobs[i]) &&
+                    ((s.checked_jobs[i].want_levels && no_fresh) ||
+                     (touched_audio && (no_fresh || build_live_levels(s).is_empty())))
+                if need_levels {
+                    let fps = std.num.max(1u32, s.checked_jobs[i].new_setup.canvas.fps).to_u64()
+                    s.checked_jobs[i].levels_seq_before = s.levels_seq
+                    s.checked_jobs[i].phase = .WaitingLevels
+                    s.checked_jobs[i].levels_until_us = now.saturating_add(checked_levels_wait_us(fps))
+                    i += 1
+                    continue
+                }
+                capture_checked_snapshot_at(mut s, i)
+                enter_checked_rendering(mut s, i, now)
+            },
+            .WaitingLevels => {
+                let got_levels = s.levels_seq != s.checked_jobs[i].levels_seq_before
+                if !got_levels && !checked_privacy_changed(s, s.checked_jobs[i]) && now < s.checked_jobs[i].levels_until_us {
+                    i += 1
+                    continue
+                }
+                capture_checked_snapshot_at(mut s, i)
+                enter_checked_rendering(mut s, i, now)
+            },
+            .RenderingTiles => {
+                if !s.checked_jobs[i].snapshot_captured {
+                    capture_checked_snapshot_at(mut s, i)
+                }
+                if s.checked_jobs[i].render_deadline_us == 0 {
+                    s.checked_jobs[i].render_deadline_us = now.saturating_add(CHECKED_RENDER_BUDGET_US)
+                }
+                if now >= s.checked_jobs[i].render_deadline_us {
+                    expire_checked_render(mut s, i)
+                    continue
+                }
+                if checked_privacy_changed(s, s.checked_jobs[i]) {
+                    cancel_checked_snap_tiles(mut s, jid)
+                    clear_checked_job_pixels(mut s.checked_jobs[i])
+                    s.checked_jobs[i].snapshot_levels.clear()
+                    s.checked_jobs[i].active_snap_key = 0
+                    s.checked_jobs[i].notes.push("contact sheet omitted because Cover changed while rendering pictures")
+                    s.checked_jobs[i].pending_sheet = .None
+                    s.checked_jobs[i].phase = .ReadyToReply
+                    continue
+                }
+                if s.checked_jobs[i].active_snap_key != 0 {
+                    i += 1
+                    continue
+                }
+                if s.checked_jobs[i].tile_index < s.checked_jobs[i].tiles.len() {
+                    let _ = queue_checked_tile(mut s, i, now)
+                    i += 1
+                    continue
+                }
+                if !(s.checked_jobs[i].tiles.any { t => t.captured && !t.pixels.is_empty() }) {
+                    clear_checked_job_pixels(mut s.checked_jobs[i])
+                    s.checked_jobs[i].pending_sheet = .None
+                    s.checked_jobs[i].phase = .ReadyToReply
+                    continue
+                }
+                if s.snap_inflight != 0 {
+                    i += 1
+                    continue
+                }
+                let ready_tiles: Vec<SheetTile> = []
+                for t in s.checked_jobs[i].tiles {
+                    if t.captured && !t.pixels.is_empty() {
+                        ready_tiles.push(SheetTile {
+                            label: t.label.clone(),
+                            on_air: t.on_air,
+                            width: t.width,
+                            height: t.height,
+                            pixels: t.pixels.clone(),
+                        })
+                    }
+                }
+                let client = s.checked_jobs[i].client
+                let peer = s.checked_jobs[i].peer
+                let req_id_json = s.checked_jobs[i].req_id_json.clone()
+                let cover_epoch = s.checked_jobs[i].cover_epoch
+                let demand_epoch = s.checked_jobs[i].demand_epoch
+                let max_b64 = if s.checked_jobs[i].remote {
+                    MAX_REMOTE_PEER_LARGE_OUTBOX.saturating_sub(CHECKED_SHEET_HEADROOM)
+                } else {
+                    MAX_CLIENT_OUTBOX.saturating_sub(CHECKED_SHEET_HEADROOM)
+                }
+                s.snap_next += 1
+                let skey = s.snap_next
+                let dummy_req = SnapRequest { key: skey, epoch: demand_epoch, covered: false, version: s.demand.version, cover_sig: "", scene: "", source: "", canvas: "", program: false, jpeg: false, width: 1, after: 0, until: 0, settle: 0 }
+                let dummy_job = SnapJob { client, peer, req_id_json, cover_epoch, target: "", request: dummy_req, checked_job: jid }
+                let work = SnapWork {
+                    job: dummy_job,
+                    image: SnapFrame { key: skey, epoch: demand_epoch },
+                    doc: .None,
+                    cache: s.cfg.cache.clone(),
+                    shader: s.cfg.shader.clone(),
+                    checked_tile: false,
+                    sheet: .Some(SheetWork { key: skey, epoch: demand_epoch, max_b64, tiles: ready_tiles }),
+                }
+                if bus.jobs.try_send(work).is_ok() {
+                    clear_checked_job_pixels(mut s.checked_jobs[i])
+                    s.snap_inflight = skey
+                    s.snap_sheet_job = jid
+                    s.checked_jobs[i].active_snap_key = skey
+                    s.checked_jobs[i].phase = .ComposingSheet
+                }
+                i += 1
+            },
+            .ComposingSheet => {
+                if s.checked_jobs[i].render_deadline_us != 0 && now >= s.checked_jobs[i].render_deadline_us {
+                    expire_checked_render(mut s, i)
+                    continue
+                }
+                if checked_privacy_changed(s, s.checked_jobs[i]) {
+                    if s.snap_sheet_job == jid { s.snap_sheet_job = 0 }
+                    s.checked_jobs[i].snapshot_levels.clear()
+                    s.checked_jobs[i].active_snap_key = 0
+                    s.checked_jobs[i].notes.push("contact sheet omitted because Cover changed while rendering pictures")
+                    s.checked_jobs[i].pending_sheet = .None
+                    s.checked_jobs[i].phase = .ReadyToReply
+                    continue
+                }
+                i += 1
+            },
+            .ReadyToReply => {
+                if s.checked_jobs[i].await_draw_epoch != 0 {
+                    if !s.demand.running {
+                        s.checked_jobs[i].await_draw_epoch = 0
+                        s.checked_jobs[i].await_draw_deadline_us = 0
+                        s.checked_jobs[i].notes.push("Saved, but no output displayed this change.")
+                    } else if s.checked_jobs[i].await_draw_deadline_us != 0 && now >= s.checked_jobs[i].await_draw_deadline_us {
+                        s.checked_jobs[i].await_draw_epoch = 0
+                        s.checked_jobs[i].await_draw_deadline_us = 0
+                        s.checked_jobs[i].notes.push("Saved, but timed out waiting for the privacy change to be drawn.")
+                    } else {
+                        i += 1
+                        continue
+                    }
+                }
+                let .Some(job) = s.checked_jobs.try_remove(i) else { break }
+                let sheet = job.pending_sheet.take()
+                let sup = job.pending_superseded
+                finalize_checked_job(mut s, job, sheet, sup)
+                continue
+            },
+        }
+    }
+}
+
+priv fn apply_checked_timeout(s: Server, timeout: i32) -> i32 {
+    if s.checked_jobs.is_empty() { return timeout }
+    if timeout < 0 || timeout > 20 { 20i32 } else { timeout }
+}
+
+test "apply_checked helpers partition problems, pick changed scenes and bound contact sheet tiles" {
+    let before = isocast.proto.parse_setup(r##"{"version":1,"name":"S","canvas":{"width":1920,"height":1080,"fps":30},"sources":[{"id":"bg","kind":"color","color":"#112233"},{"id":"cam","kind":"test_pattern"}],"scenes":[{"id":"live","items":[{"source":"bg"}]},{"id":"other","items":[{"source":"cam"}]}]}"##)?
+    let after = isocast.proto.parse_setup(r##"{"version":1,"name":"S","canvas":{"width":1920,"height":1080,"fps":30},"sources":[{"id":"bg","kind":"color","color":"#334455"},{"id":"cam","kind":"test_pattern"}],"scenes":[{"id":"live","items":[{"source":"bg"}]},{"id":"other","items":[{"source":"cam"}]}]}"##)?
+    let touched = checked_touched_sources(before, after)
+    assert touched == ["bg"]
+    let pics = checked_changed_pictures(before, after, touched)
+    assert pics.len() == 1 && pics[0].0.is_empty() && pics[0].1 == "live"
+
+    let p_old = isocast.proto.object([("severity", isocast.proto.string("warning")), ("where", isocast.proto.string("sources.cam")), ("what", isocast.proto.string("old")), ("fix", isocast.proto.string("f"))])
+    let p_fixed = isocast.proto.object([("severity", isocast.proto.string("error")), ("where", isocast.proto.string("sources.bg")), ("what", isocast.proto.string("fixed")), ("fix", isocast.proto.string("f"))])
+    let p_new = isocast.proto.object([("severity", isocast.proto.string("error")), ("where", isocast.proto.string("sources.bg")), ("what", isocast.proto.string("new")), ("fix", isocast.proto.string("f"))])
+    let (shown, resolved, other) = partition_apply_problems([p_old.clone(), p_fixed.clone()], [p_old.clone(), p_new.clone()], touched)
+    assert shown.len() == 1 && isocast.proto.text(shown[0], "what", "") == "new"
+    assert resolved.len() == 1 && isocast.proto.text(resolved[0], "what", "") == "fixed"
+    assert other == 1
+
+    let mw = contact_sheet_tile_max_width(360, 8192, 16)
+    let (tw, th) = fit_size(360, 8192, mw)
+    assert tw <= MAX_CONTACT_SHEET_TILE_W && th <= MAX_CONTACT_SHEET_TILE_H
+}
+test "apply_checked respects snapshot caller restrictions, Cover and look notes" {
+    let setup = isocast.proto.parse_setup(r##"{"version":1,"name":"S","canvas":{"width":1080,"height":1920,"fps":30},"sources":[{"id":"bg","kind":"color","color":"#112233"},{"id":"t1","kind":"text","text":"Tiny","size":12}],"scenes":[{"id":"main","items":[{"source":"bg"},{"source":"t1","rect":{"x":10,"y":10,"width":200,"height":40}}]}]}"##)?
+    let cfg = Settings { os: "macos", home: "", obs_folder: "", ring_transport: "", ring_service: "",
+        service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+        stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+        cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+    let book = Book { dir: "/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+    let s = Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+    defer s.key.wipe()
+    let plug_no_snap = isocast.proto.Caller.Plugin { id: "p", scopes: ["apply_checked"] }
+    let plug_with_snap = isocast.proto.Caller.Plugin { id: "p", scopes: ["apply_checked", "snapshot"] }
+    assert checked_caller_picture_refusal(s, plug_no_snap, 0).is_some()
+    assert checked_caller_picture_refusal(s, plug_with_snap, 0).is_none()
+    s.ctl.cover.on = true
+    assert checked_caller_picture_refusal(s, .LocalPerson { by: "local" }, 0).is_some()
+    s.ctl.cover.on = false
+
+    let empty_before = isocast.proto.parse_setup(r##"{"version":1,"name":"S","canvas":{"width":1080,"height":1920,"fps":30},"sources":[{"id":"bg","kind":"color","color":"#112233"}],"scenes":[{"id":"main","items":[{"source":"bg"}]}]}"##)?
+    let look = compute_look_notes(empty_before, setup, ["t1"], [("", "main")])
+    assert look.len() >= 1 && look.len() <= MAX_LOOK_NOTES
+    assert isocast.proto.text(look[0], "where", "") == "scenes.main.items.t1"
+}
+
+test "apply_checked fences contact sheets, drops pre-Cover levels, holds hidden_apps draw and annotates missing filters" {
+    let sim = std.sync.Shared.new_mutex(SimHostState { now_ms: 10000 })
+    defer std.sync.Shared.release_mutex(move sim)
+    provide { std.sys.MemFs, mediaio.Sim, SimHost(move sim.share()), Surfaces.Disabled, reactor.Reactor.Sim(reactor.Faults { capacity: 65536, max_write: 65536 }) } {
+        let io = reactor.Reactor.open(reactor.Config {})?
+        defer reactor.Reactor.close(move io)
+        let bus = snap_bus(io.waker())?
+        defer release_snaps(move bus)
+        let setup_json = r##"{"version":1,"name":"S","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"bg","kind":"color","color":"#112233"},{"id":"tone","kind":"tone","audio_filters":[{"kind":"missing/gain","gain_db":-3}]}],"scenes":[{"id":"main","items":[{"source":"bg"}]}]}"##
+        let setup = isocast.proto.parse_setup(setup_json)?
+        let s = hotkeys_test_server(setup_json)?
+        defer s.key.wipe()
+        s.clients[0].out = ipc.Outbox.new(262144)?
+        s.clients[0].snap_peer = 1
+        s.demand.epoch = 3
+        s.ctl.cover.epoch = 2
+
+        // B1.1: contact-sheet reply sets frame_epoch/frame_started so privacy_cut drops it.
+        let sheet = isocast.proto.object([
+            ("scenes", isocast.proto.array([isocast.proto.string("main")])),
+            ("width", isocast.proto.value(64u32)),
+            ("height", isocast.proto.value(64u32)),
+            ("png_base64", isocast.proto.string("iVBORw0KGgo=")),
+        ])
+        let job1 = ApplyCheckedJob {
+            id: 1, client: 10, peer: 1, req_id_json: "1", revision: 0,
+            before_setup: setup.clone(), new_setup: setup.clone(),
+            cover_epoch: 2, demand_epoch: 3, snapshot_captured: true,
+        }
+        finalize_checked_job(mut s, job1, .Some(sheet.clone()), false)
+        assert s.clients[0].frame_epoch == 3 && s.clients[0].frame_started
+        let raw1 = std.text.from_utf8_slice(s.clients[0].out.peek()) ?? ""
+        // Deferred apply_checked receives annotate_plugin_filter_reply notes and problems.
+        assert raw1.contains("missing/gain")
+        let doc1 = std.json.Value.parse(raw1.trim())?
+        let res1 = isocast.proto.get(doc1, "result")
+        assert isocast.proto.get(res1, "contact_sheet").is_object()
+        assert !isocast.proto.items(isocast.proto.get(res1, "problems")).is_empty()
+        privacy_cut(mut s)
+        assert s.clients[0].drop && s.clients[0].out.is_empty()
+
+        // B1.2: pre-Cover snapshot_levels are dropped when Cover turns on before delivery.
+        s.clients[0] = Client { fd: 10, snap_peer: 2, line: ipc.LineCodec.new(65536)?, out: ipc.Outbox.new(262144)? }
+        let lvl = isocast.proto.object([("source", isocast.proto.string("tone")), ("peak_db", isocast.proto.value(-6.0f64)), ("rms_db", isocast.proto.value(-9.0f64))])
+        let job2 = ApplyCheckedJob {
+            id: 2, client: 10, peer: 2, req_id_json: "2", revision: 0,
+            before_setup: setup.clone(), new_setup: setup.clone(),
+            cover_epoch: 2, demand_epoch: s.demand.epoch, snapshot_captured: true,
+            snapshot_levels: [lvl],
+        }
+        s.ctl.cover.on = true
+        finalize_checked_job(mut s, job2, .Some(sheet.clone()), false)
+        let res2 = isocast.proto.get(std.json.Value.parse((std.text.from_utf8_slice(s.clients[0].out.peek()) ?? "").trim())?, "result")
+        assert isocast.proto.get(res2, "contact_sheet").is_null()
+        assert isocast.proto.items(isocast.proto.get(res2, "levels")).is_empty()
+        assert s.clients[0].frame_epoch == 0
+        s.clients[0].out.consume(s.clients[0].out.len()) ?? ()
+        s.ctl.cover.on = false
+
+        // B1.1 / NB2: oversized contact sheet is omitted with a note instead of returning an RPC error.
+        let huge_sheet = isocast.proto.object([
+            ("scenes", isocast.proto.array([isocast.proto.string("main")])),
+            ("width", isocast.proto.value(64u32)),
+            ("height", isocast.proto.value(64u32)),
+            ("png_base64", isocast.proto.string("A".repeat(MAX_CLIENT_OUTBOX))),
+        ])
+        let job_big = ApplyCheckedJob {
+            id: 3, client: 10, peer: 2, req_id_json: "3", revision: 0,
+            before_setup: setup.clone(), new_setup: setup.clone(),
+            cover_epoch: s.ctl.cover.epoch, demand_epoch: s.demand.epoch, snapshot_captured: true,
+        }
+        finalize_checked_job(mut s, job_big, .Some(huge_sheet), false)
+        let doc_big = std.json.Value.parse((std.text.from_utf8_slice(s.clients[0].out.peek()) ?? "").trim())?
+        assert isocast.proto.get(doc_big, "error").is_null()
+        let res_big = isocast.proto.get(doc_big, "result")
+        assert isocast.proto.flag(res_big, "applied", false) && isocast.proto.get(res_big, "contact_sheet").is_null()
+        assert (isocast.proto.strings(isocast.proto.get(res_big, "notes")).any { n => n.contains("output queue limit") })
+        assert s.clients[0].frame_epoch == 0
+        s.clients[0].out.consume(s.clients[0].out.len()) ?? ()
+
+        // B1.3: own privacy_cut advances demand_epoch and holds reply until confirm_draw.
+        s.demand.running = true
+        let job_draw = ApplyCheckedJob {
+            id: 4, client: 10, peer: 2, req_id_json: "4", revision: 0,
+            before_setup: setup.clone(), new_setup: setup.clone(),
+            cover_epoch: s.ctl.cover.epoch, demand_epoch: s.demand.epoch,
+            want_pictures: false, phase: .ReadyToReply,
+        }
+        s.checked_jobs.push(job_draw)
+        privacy_cut(mut s)
+        let cut_epoch = s.demand.epoch
+        note_apply_checked_privacy_cut(mut s, 10, 0, cut_epoch, true)
+        assert s.checked_jobs[0].demand_epoch == cut_epoch && s.checked_jobs[0].await_draw_epoch == cut_epoch
+        s.checked_jobs[0].snapshot_captured = true
+        s.checked_jobs[0].pending_sheet = .Some(sheet)
+        pump_apply_checked_at(mut s, bus, 1000)
+        assert s.checked_jobs.len() == 1 && s.clients[0].out.is_empty()
+        confirm_draw(mut s, cut_epoch, false, true)
+        pump_apply_checked_at(mut s, bus, 2000)
+        assert s.checked_jobs.is_empty() && !s.clients[0].out.is_empty()
+        let res_draw = isocast.proto.get(std.json.Value.parse((std.text.from_utf8_slice(s.clients[0].out.peek()) ?? "").trim())?, "result")
+        assert isocast.proto.get(res_draw, "contact_sheet").is_object()
+        assert s.clients[0].frame_epoch == cut_epoch
+        s.clients[0].out.consume(s.clients[0].out.len()) ?? ()
+        s.clients[0].frame_epoch = 0
+        s.clients[0].frame_started = false
+
+        // NB3.4: superseded job with snapshot_captured does not double-partition untouched problems.
+        let p_old = isocast.proto.object([("severity", isocast.proto.string("warning")), ("where", isocast.proto.string("sources.other")), ("what", isocast.proto.string("old")), ("fix", isocast.proto.string("f"))])
+        s.ctl.revision = 5
+        let job_sup = ApplyCheckedJob {
+            id: 5, client: 10, peer: 2, req_id_json: "5", revision: 4,
+            before_setup: setup.clone(), new_setup: setup,
+            before_problems: [p_old], touched: ["bg"],
+            cover_epoch: s.ctl.cover.epoch, demand_epoch: s.demand.epoch,
+            snapshot_captured: true, snapshot_problems: [], snapshot_resolved: [], snapshot_other_count: 1,
+        }
+        finalize_checked_job(mut s, job_sup, .None, true)
+        let res_sup = isocast.proto.get(std.json.Value.parse((std.text.from_utf8_slice(s.clients[0].out.peek()) ?? "").trim())?, "result")
+        assert isocast.proto.items(isocast.proto.get(res_sup, "resolved_problems")).is_empty()
+        assert isocast.proto.number(res_sup, "other_problems_count", 0) == 1
+    }
+}
+
+test "apply_checked bounds render and compose waits, enforces snap caps, and keeps engine warm across reopen" {
+    let sim = std.sync.Shared.new_mutex(SimHostState { now_ms: 50000 })
+    defer std.sync.Shared.release_mutex(move sim)
+    provide { std.sys.MemFs, mediaio.Sim, SimHost(move sim.share()), Surfaces.Disabled, reactor.Reactor.Sim(reactor.Faults { capacity: 65536, max_write: 65536 }) } {
+        let io = reactor.Reactor.open(reactor.Config {})?
+        defer reactor.Reactor.close(move io)
+        let bus = snap_bus(io.waker())?
+        defer release_snaps(move bus)
+        let setup_json = r##"{"version":1,"name":"S","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"bg","kind":"color","color":"#112233"}],"scenes":[{"id":"main","items":[{"source":"bg"}]}]}"##
+        let setup = isocast.proto.parse_setup(setup_json)?
+        let s = hotkeys_test_server(setup_json)?
+        defer s.key.wipe()
+        s.clients[0].out = ipc.Outbox.new(262144)?
+        s.clients[0].snap_peer = 1
+
+        // B2.1: RenderingTiles clamps tile `until` to render_deadline_us and expires when queue is full.
+        let tile = CheckedTile { canvas: "", scene: "main", pictured_id: "main", label: "main", on_air: true, req_width: 320 }
+        s.checked_jobs.push(ApplyCheckedJob {
+            id: 10, client: 10, peer: 1, req_id_json: "10", revision: 0,
+            before_setup: setup.clone(), new_setup: setup.clone(),
+            cover_epoch: s.ctl.cover.epoch, demand_epoch: s.demand.epoch,
+            phase: .RenderingTiles, render_deadline_us: 2000000, snapshot_captured: true,
+            tiles: [tile.clone()],
+        })
+        assert queue_checked_tile(mut s, 0, 1000000)
+        assert s.snap_queue.len() == 1 && s.snap_queue[0].request.until == 2000000
+        // Expire while tile is still queued -> cancels tile, omits sheet with note, replies.
+        pump_apply_checked_at(mut s, bus, 2000000)
+        assert s.checked_jobs.is_empty() && s.snap_queue.is_empty()
+        let r1 = isocast.proto.get(std.json.Value.parse((std.text.from_utf8_slice(s.clients[0].out.peek()) ?? "").trim())?, "result")
+        assert isocast.proto.get(r1, "contact_sheet").is_null()
+        assert (isocast.proto.strings(isocast.proto.get(r1, "notes")).any { n => n.contains("timed out waiting for pictures") })
+        s.clients[0].out.consume(s.clients[0].out.len()) ?? ()
+
+        // B2.1: ComposingSheet also expires at render_deadline_us, and SheetWork send clears tile pixels.
+        let cap_tile = CheckedTile { canvas: "", scene: "main", pictured_id: "main", label: "main", on_air: true, req_width: 2, width: 2, height: 2, pixels: [1u8; 16].to_vec(), captured: true }
+        s.checked_jobs.push(ApplyCheckedJob {
+            id: 11, client: 10, peer: 1, req_id_json: "11", revision: 0,
+            before_setup: setup.clone(), new_setup: setup.clone(),
+            cover_epoch: s.ctl.cover.epoch, demand_epoch: s.demand.epoch,
+            phase: .RenderingTiles, render_deadline_us: 5000000, snapshot_captured: true,
+            tiles: [cap_tile], tile_index: 1,
+        })
+        pump_apply_checked_at(mut s, bus, 1000000)
+        assert s.checked_jobs.len() == 1 && s.checked_jobs[0].phase is .ComposingSheet
+        assert s.checked_jobs[0].tiles[0].pixels.is_empty() && s.checked_jobs[0].tiles[0].captured
+        let _ = bus.jobs.try_recv()
+        pump_apply_checked_at(mut s, bus, 5000000)
+        assert s.checked_jobs.is_empty() && s.snap_sheet_job == 0
+        s.snap_inflight = 0
+        s.clients[0].out.consume(s.clients[0].out.len()) ?? ()
+
+        // NB3.2: remote per-peer snap_queue cap applies to checked tiles; NB3.5: denied stops remaining tiles.
+        let dummy_req = SnapRequest { key: 99, epoch: s.demand.epoch, covered: false, version: 0, cover_sig: "", scene: "main", source: "", canvas: "", program: false, jpeg: false, width: 16, after: 0, until: 999999, settle: 999999 }
+        s.snap_queue.push(SnapJob { client: 50, peer: 5, req_id_json: "1", remote: true, peer_key: "remote:p1", cover_epoch: 0, target: "main", request: dummy_req })
+        assert !checked_snap_slot_open(s, 50, 5, true, "remote:p1")
+        assert checked_snap_slot_open(s, 51, 6, true, "remote:p2")
+        s.snap_queue.clear()
+
+        s.checked_jobs.push(ApplyCheckedJob {
+            id: 12, client: 10, peer: 1, req_id_json: "12", revision: 0,
+            before_setup: setup.clone(), new_setup: setup.clone(),
+            cover_epoch: s.ctl.cover.epoch, demand_epoch: s.demand.epoch,
+            phase: .RenderingTiles, render_deadline_us: 9000000, snapshot_captured: true,
+            tiles: [tile.clone(), tile], tile_index: 0, active_snap_key: 77,
+        })
+        on_checked_snap_error(mut s, 12, 77, "denied", true)
+        assert s.checked_jobs[0].phase is .ReadyToReply && s.checked_jobs[0].tile_index == 0
+        s.checked_jobs.clear()
+
+        // B2.2: WaitingSources keeps idle_until extended (including after reopen clears it and past 15 s).
+        s.checked_jobs.push(ApplyCheckedJob {
+            id: 13, client: 10, peer: 1, req_id_json: "13", revision: 0,
+            before_setup: setup.clone(), new_setup: setup,
+            wait_ids: ["bg"], cover_epoch: s.ctl.cover.epoch, demand_epoch: s.demand.epoch,
+            phase: .WaitingSources, min_settle_us: 100, deadline_us: 60000000, want_pictures: false,
+        })
+        s.reopen = true
+        s.idle_until = 0
+        s.demand.running = false
+        keep_checked_engine_warm(mut s)
+        assert s.idle_until == 50000 + FRAME_IDLE_MS
+        assert !checked_sources_settled(s, ["bg"])
+        sim.with_mutex { mut st => st.now_ms = 80000 }
+        pump_apply_checked_at(mut s, bus, 30000000)
+        assert s.idle_until == 80000 + FRAME_IDLE_MS && s.demand.running && s.checked_jobs.len() == 1
+        // NB3.1: fail_apply_checked_save removes deferred job and delivers save error.
+        fail_apply_checked_save(mut s, 10, 0)
+        assert s.checked_jobs.is_empty()
+        let err_raw = std.text.from_utf8_slice(s.clients[0].out.peek()) ?? ""
+        assert err_raw.contains("not fully saved")
+        s.clients[0].out.consume(s.clients[0].out.len()) ?? ()
+
+        // WaitingLevels holds until one post-edit levels_seq bump (even with empty wait_ids),
+        // exits immediately on Cover/privacy change with empty levels, and scales with fps.
+        assert checked_levels_wait_us(10) > checked_levels_wait_us(60)
+        assert checked_levels_wait_us(1) <= CHECKED_LEVELS_MAX_WAIT_US
+        let asetup = isocast.proto.parse_setup(r##"{"version":1,"name":"A","canvas":{"width":320,"height":180,"fps":10},"sources":[{"id":"zero","kind":"tone"}],"scenes":[{"id":"main","items":[]}]}"##)?
+        s.ctl.setup = asetup.clone()
+        s.reopen = false
+        s.levels = [Level {}; 32]
+        s.levels_seq = 7
+        s.checked_jobs.push(ApplyCheckedJob {
+            id: 14, client: 10, peer: 1, req_id_json: "14", revision: s.ctl.revision,
+            before_setup: asetup.clone(), new_setup: asetup.clone(),
+            cover_epoch: s.ctl.cover.epoch, demand_epoch: s.demand.epoch,
+            phase: .WaitingLevels, want_levels: true, levels_seq_before: 7,
+            levels_until_us: 1000 + checked_levels_wait_us(10), want_pictures: false,
+        })
+        pump_apply_checked_at(mut s, bus, 2000)
+        assert s.checked_jobs.len() == 1 && s.checked_jobs[0].phase is .WaitingLevels
+        s.levels[0] = Level { present: true, peak: 0.0, rms: 0.0 }
+        s.levels_seq = 8
+        pump_apply_checked_at(mut s, bus, 3000)
+        assert s.checked_jobs.is_empty()
+        let ok_raw = std.text.from_utf8_slice(s.clients[0].out.peek()) ?? ""
+        assert ok_raw.contains("\"zero\"") && ok_raw.contains("-120")
+        s.clients[0].out.consume(s.clients[0].out.len()) ?? ()
+
+        // Privacy/Cover change during WaitingLevels finishes at once without leaking levels.
+        s.checked_jobs.push(ApplyCheckedJob {
+            id: 15, client: 10, peer: 1, req_id_json: "15", revision: s.ctl.revision,
+            before_setup: asetup.clone(), new_setup: asetup,
+            cover_epoch: s.ctl.cover.epoch, demand_epoch: s.demand.epoch,
+            phase: .WaitingLevels, want_levels: true, levels_seq_before: 8,
+            levels_until_us: 9000000, want_pictures: false,
+        })
+        s.ctl.cover.on = true
+        pump_apply_checked_at(mut s, bus, 4000)
+        assert s.checked_jobs.is_empty()
+        let cov_raw = std.text.from_utf8_slice(s.clients[0].out.peek()) ?? ""
+        assert cov_raw.contains("\"levels\":[]")
+    }
+}
