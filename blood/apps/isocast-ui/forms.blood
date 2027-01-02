@@ -558,7 +558,7 @@ priv fn pick_list(m: Model, mut v: ui.View<Msg>, p: Pal, wide: f32, tall: f32) {
 /// A sheet with its own footer: `body` in `w` by `h`.
 priv fn tray(mut v: ui.View<Msg>, p: Pal, w: f32, h: ui.Sizing, body: |mut ui.View<Msg>| -> ()) {
     v.col("center", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(GAP) }) { mut v =>
-        let st = v.style(ui.Style { bg: .Some(p.pane), border_w: 1.0, border: .Some(p.edge), radius: 7.0, clip_children: true, blocks_input: true })
+        let st = v.style(ui.Style { bg: .Some(p.pane), border_w: 1.0, border: .Some(p.edge), radius: 7.0, clip_children: true, overlay: true, blocks_input: true })
         v.col("sheet", ui.Box { w: .Fixed { pt: w }, h, pad: ui.Insets.all(1.0), style: st }) { mut v => body(mut v) }
     }
 }
@@ -581,4 +581,214 @@ test "patches compose, and only what changes is left of them" {
     let two = compose(nest("sources@m/iso", jn(true)), nest("sources@n/iso", jn(true)), "")
     assert isocast.proto.items(isocast.proto.get(two, "sources")).len() == 2
     assert read_number("60") == .Some(jn(60i64)) && read_number("").is_some() && read_number("6o").is_none()
+}
+
+test "modal tray blocks backdrop clicks and walkthrough UI state stays in sync" {
+    // 1. Clicking blank space inside a tray() modal (Settings) does not close it.
+    provide { std.sys.Host } {
+        let m = demo()
+        let _ = update(mut m, .Settings)
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(8192, 1280.0, 800.0)
+        settle(mut w, m, mut sh)
+        assert m.sheet is .Settings
+        press(mut w, mut m, mut sh, [ui.Input.Move { x: 640.0, y: 120.0 }, ui.Input.Down { x: 640.0, y: 120.0 }, ui.Input.Up { x: 640.0, y: 120.0 }])
+        assert m.sheet is .Settings
+        // Clicking outside the sheet on the scrim still closes it.
+        press(mut w, mut m, mut sh, [ui.Input.Move { x: 20.0, y: 200.0 }, ui.Input.Down { x: 20.0, y: 200.0 }, ui.Input.Up { x: 20.0, y: 200.0 }])
+        assert m.sheet is .None
+
+        // Slides New service focuses Name and submits on Return.
+        let _ = update(mut m, .DeckX(.NewService))
+        assert m.sheet is .DeckX && m.deckx.page is .NewService
+        let want_focus = at(["app", "layer", "scrim", "center", "sheet", "body", "name", "f"])
+        assert m.desk.focus_at == .Some(want_focus)
+        redraw(mut w, m, mut sh)
+        let .Some(fid) = take_focus(mut m, ui.key("app")) else { assert false; return }
+        press(mut w, mut m, mut sh, [ui.Input.Focus { id: fid }])
+        assert w.focused() == want_focus
+        press(mut w, mut m, mut sh, [ui.Input.Key { key: .Enter, mods: ui.Mods {} }])
+        assert m.sheet is .Slides && m.service.loaded && m.service.name == "Sunday Morning"
+    }
+
+    // 2. status.replay syncs m.replay_running, and a stale status/replay_status cannot flip it back.
+    let lv = live_model()
+    lv.replay_running = true
+    apply_status(mut lv, jo([("state", js("idle")), ("replay", jo([("state", js("off"))]))]))
+    assert !lv.replay_running
+    let stale_st = lv.next_id
+    let out_r: Vec<Cmd> = []
+    call(mut lv, mut out_r, "status", no_params())
+    let stale_rs = lv.next_id
+    call(mut lv, mut out_r, "replay_status", no_params())
+    let start_id = lv.next_id
+    let _ = update(mut lv, .ReplayToggle)
+    let _ = update(mut lv, .Reply("{\"id\":$start_id,\"result\":{\"state\":\"running\"}}"))
+    assert lv.replay_running
+    // Both replies requested before replay_start are ignored for replay_running.
+    let _ = update(mut lv, .Reply("{\"id\":$stale_st,\"result\":{\"state\":\"idle\",\"replay\":{\"state\":\"off\"}}}"))
+    assert lv.replay_running
+    let _ = update(mut lv, .Reply("{\"id\":$stale_rs,\"result\":{\"state\":\"off\"}}"))
+    assert lv.replay_running
+    // A status requested after replay_start finished updates replay_running.
+    let fresh_st = lv.next_id
+    call(mut lv, mut out_r, "status", no_params())
+    let _ = update(mut lv, .Reply("{\"id\":$fresh_st,\"result\":{\"state\":\"idle\",\"replay\":{\"state\":\"off\"}}}"))
+    assert !lv.replay_running
+    // Out-of-order status (#a) and replay_status (#b): #b sets running and advances replay_id, so #a cannot flip it back or clobber status_raw.replay.
+    let ooo_st = lv.next_id
+    call(mut lv, mut out_r, "status", no_params())
+    let ooo_rs = lv.next_id
+    call(mut lv, mut out_r, "replay_status", no_params())
+    let _ = update(mut lv, .Reply("{\"id\":$ooo_rs,\"result\":{\"state\":\"running\"}}"))
+    assert lv.replay_running
+    let _ = update(mut lv, .Reply("{\"id\":$ooo_st,\"result\":{\"state\":\"idle\",\"replay\":{\"state\":\"off\"}}}"))
+    assert lv.replay_running && isocast.proto.text(isocast.proto.get(lv.status_raw, "replay"), "state", "") == "running"
+    // A replay event while only a stale status is in flight still issues a fresh status request.
+    let old_st = lv.next_id
+    call(mut lv, mut out_r, "status", no_params())
+    let stop_id = lv.next_id
+    let _ = update(mut lv, .ReplayToggle)
+    let _ = update(mut lv, .Reply("{\"id\":$stop_id,\"result\":{\"state\":\"off\"}}"))
+    assert !lv.replay_running && old_st < lv.replay_id
+    let ev_cmds = update(mut lv, .Reply("{\"method\":\"event\",\"params\":{\"type\":\"replay\"}}"))
+    assert call_of(ev_cmds, "status")
+    // frame_sync_cover triggers meter_tick on both Cover-on and Cover-off edges.
+    lv.framex.meter_tick = false
+    lv.covered = true
+    frame_sync_cover(mut lv)
+    assert lv.framex.meter_tick
+    lv.framex.meter_tick = false
+    lv.covered = false
+    frame_sync_cover(mut lv)
+    assert lv.framex.meter_tick
+
+    // 3. Undoable notes (including live replies, boardx.undo_said, Restored, and patch without remember) set note_undo; errors/replay do not.
+    let d = demo()
+    let _ = update(mut d, .Ed(.Kind("color")))
+    let _ = update(mut d, .Ed(.Typed))
+    assert d.note.starts_with("Added ") && d.desk.note_undo
+    let _ = update(mut d, .Undo)
+    assert d.note == "Undone" && !d.desk.note_undo
+    let _ = update(mut d, .Redo)
+    assert d.note == "Redone" && d.desk.note_undo
+    let _ = update(mut d, .Replay)
+    assert d.note.starts_with("Replay saved") && !d.desk.note_undo
+
+    let ul = live_model()
+    ul.history_api = true
+    ul.have_previous = true
+    ul.pending.push(Pending { id: 90, method: "history_restore" })
+    ul.boardx.undo_said = "Changes undone"
+    let _ = update(mut ul, .Reply("{\"id\":90,\"result\":{}}"))
+    assert ul.note == "Changes undone" && ul.desk.note_undo
+    ul.pending.push(Pending { id: 91, method: "history_restore" })
+    let _ = update(mut ul, .Reply("{\"id\":91,\"result\":{}}"))
+    assert ul.note == "Restored" && ul.desk.note_undo
+    ul.redo_ids.push("v2")
+    ul.pending.push(Pending { id: 92, method: "history_restore" })
+    let _ = update(mut ul, .Reply("{\"id\":92,\"result\":{}}"))
+    assert ul.note == "Redone" && ul.desk.note_undo
+    ul.pending.push(Pending { id: 93, method: "template_apply" })
+    let _ = update(mut ul, .Reply("{\"id\":93,\"result\":{\"collection\":\"Podcast\"}}"))
+    assert ul.note == "Using the Podcast template" && !ul.desk.note_undo
+    ul.pending.push(Pending { id: 94, method: "apply" })
+    let _ = update(mut ul, .Reply("{\"id\":94,\"error\":{\"code\":-32000,\"message\":\"apply: bad\"}}"))
+    assert !ul.desk.note_undo
+    let uout: Vec<Cmd> = []
+    ul.desk.note_undo = false
+    patch(mut ul, mut uout, jo([("name", js("Show 2"))]), "Rename show")
+    assert ul.desk.note_undo
+
+    // 4. Replacing a generated RTMP key with a typed key wipes gen_key and refreshes status.
+    let nm = live_model()
+    nm.caps = ["netsrc_status"]
+    nm.linkx.net.gen_source = "rtmp"
+    nm.linkx.net.gen_key = "old-generated-key"
+    let nout: Vec<Cmd> = []
+    assert link_net_reply(mut nm, mut nout, "source_credential_set", .Null, jo([("source", js("rtmp")), ("has_credential", jn(true))]))
+    assert nm.linkx.net.gen_key.is_empty() && nm.linkx.net.gen_source.is_empty()
+    assert call_of(nout, "status")
+
+    // 5. trouble() suppresses raw source_credential_set RPC text.
+    learn(mut nm, "engine", jo([("sources", ja([jo([("source", js("rtmp")), ("state", js("failed")), ("error", js("stream key required; call source_credential_set"))])]))]))
+    assert trouble(nm, "rtmp").is_empty()
+
+    // 6. send_draft clears stale m.set.failed.
+    let sm = demo()
+    let _ = update(mut sm, .Settings)
+    let _ = update(mut sm, .Form(.Put { to: "set:name", value: js("Renamed") }))
+    sm.set.failed = "Apply or cancel your changes first"
+    let _ = update(mut sm, .Set(.Apply))
+    assert sm.set.failed.is_empty() && !sm.set.dirty
+
+    // 7. File > Profiles and Scene Collections opens the dedicated library sheet.
+    let lm = demo()
+    let _ = update(mut lm, .FrameX(.MenuRun("library")))
+    assert lm.sheet is .DiagX && lm.diagx.page == "library"
+
+    // 8. RPC program meters read stereo channels[0]/[1] and keep program peak up to +36 dBFS.
+    let mm = live_model()
+    mm.channels = [Channel { id: "program", name: "Program", meter_row: 1 }]
+    mm.now_ms = 1000
+    frame_apply_level_rows(mut mm, [isocast.proto.parse_json(r#"{"source":"program","peak_db":6.5,"rms_db":-10.0,"channels":[{"peak_db":-12.0,"rms_db":-15.0},{"peak_db":-24.0,"rms_db":-27.0}]}"#)?])
+    assert (mm.channels[0].level_db - -15.0).abs() < 0.05
+    assert (mm.channels[0].right_db - -27.0).abs() < 0.05
+    assert (mm.channels[0].peak_db - 6.5).abs() < 0.05
+    props_read_levels(mut mm, isocast.proto.parse_json(r#"{"levels":[{"source":"program","peak_db":40.0}]}"#)?)
+    assert mm.propsx.program_db == .Some(36.0f32)
+
+    // 9. apply_sources maps meter_row via audio_slot_indices when >32 audio sources exist.
+    let srcs: Vec<std.json.Value> = []
+    for k in 0u64..33 {
+        srcs.push(jo([("id", js("m$k")), ("kind", js("media")), ("files", ja([js("/a.mp4")]))]))
+    }
+    srcs.push(jo([("id", js("mic")), ("kind", js("microphone"))]))
+    let big = jo([("version", jn(1u64)), ("name", js("Big")),
+        ("canvas", jo([("width", jn(640u64)), ("height", jn(360u64)), ("fps", jn(30u64))])),
+        ("sources", ja(srcs)),
+        ("scenes", ja([jo([("id", js("main")), ("items", ja([]))])])),
+        ("recording", jo([("folder", js("/takes")), ("program", jo([("audio", ja([js("mic")])), ("encoder", jo([("codec", js("h264"))]))]))]))])
+    apply_sources(mut mm, big)
+    let mic_ch = mm.channels.find { c => c.id == "mic" } ?? Channel { id: "", name: "" }
+    let m32_ch = mm.channels.find { c => c.id == "m32" } ?? Channel { id: "", name: "" }
+    let prog_ch = mm.channels.find { c => c.id == "program" } ?? Channel { id: "", name: "" }
+    assert mic_ch.meter_row == 31u32 && m32_ch.meter_row == std.u32.MAX && prog_ch.meter_row == 32u32
+
+    // 10. follow_scene off-scene check, Optimize summary defaults/note filter, first-run backdrop, and diagnostics formatting.
+    let fm = fresh()
+    assert fm.sheet is .Wizard && guide_shows_empty(fm)
+    fm.raw = isocast.proto.parse_json(r#"{"version":1,"name":"S","canvas":{"width":1280,"height":720,"fps":30},"sources":[{"id":"mic","kind":"microphone","audio":{"follow_scene":true}},{"id":"bg","kind":"color"}],"scenes":[{"id":"main","items":[{"source":"bg"}]},{"id":"talk","items":[{"source":"mic"}]}],"recording":{"folder":"/r","program":{"encoder":{"codec":"h264"}}}}"#)?
+    fm.program = "main"
+    assert mixer_off_scene(fm, "mic")
+    fm.program = "talk"
+    assert !mixer_off_scene(fm, "mic")
+    // Delegated ingest audio keeps an off-scene follow_scene mic active in the mixer.
+    fm.raw = isocast.proto.parse_json(r#"{"version":1,"name":"S","canvas":{"width":3840,"height":2160,"fps":30},"sources":[{"id":"mic","kind":"microphone","audio":{"follow_scene":true}},{"id":"phone","kind":"srt","audio_source":"mic"}],"scenes":[{"id":"main","items":[]}],"recording":{"folder":"/r","program":{"audio":["phone"],"encoder":{"codec":"h264","quality":"low"}}}}"#)?
+    fm.program = "main"
+    assert !mixer_off_scene(fm, "mic")
+    // Optimize defaults: macOS omitted ISO codec is HEVC, ISO quality does not inherit program quality,
+    // 4K unset stream size uses stream_output_size (1920x1080), recording.iso without enabled is Off, and no-op rows are hidden.
+    fm.engine_os = "macos"
+    assert guide_diff_from(fm, "recording.iso.encoder.codec", .Null) == js("hevc")
+    assert guide_diff_from(fm, "recording.iso.encoder.quality", .Null) == js("high")
+    assert guide_diff_value(fm, "recording.iso", jo([])) == "Off"
+    fm.engine_os = "linux"
+    assert guide_diff_from(fm, "recording.iso.encoder.codec", .Null) == js("h264")
+    fm.guidex.opt_result = isocast.proto.parse_json(r#"{"summary":"4K30, H.264 High","differences":[{"path":"recording.iso.encoder.quality","from":null,"to":"high"},{"path":"recording.iso","from":null,"to":{}},{"path":"stream.width","from":null,"to":1280},{"path":"stream.height","from":null,"to":720}],"notes":["Short diagnostic using blank surfaces and the configured encoder; no capture or sustained-load test."]}"#)?
+    assert guide_summary_reason(fm).is_empty()
+    let srows = guide_summary_rows(fm, rows_of(fm.guidex.opt_result, "differences"))
+    assert srows.len() == 1 && srows[0] == ("Stream size", "1920\u{00d7}1080", "1280\u{00d7}720")
+    assert guide_summary_height(fm) < 260.0
+    // CBR rate_control without bitrate_kbps does not invent a "high" quality default.
+    fm.raw = isocast.proto.parse_json(r#"{"version":1,"name":"S","canvas":{"width":1280,"height":720,"fps":30},"sources":[],"scenes":[{"id":"main","items":[]}],"recording":{"folder":"/r","program":{"encoder":{"codec":"h264","rate_control":"cbr"}}}}"#)?
+    assert guide_diff_from(fm, "recording.program.encoder.quality", .Null).is_null()
+    // Lossy-formatted real changes stay visible while true recording.iso off-only no-ops are hidden.
+    let lossy = isocast.proto.items(isocast.proto.parse_json(r#"[{"path":"stream.server","from":"rtmp://a.example/live","to":"rtmp://b.example/live"},{"path":"stream.video_bitrate_kbps","from":5960,"to":6000},{"path":"recording.iso","from":null,"to":{"enabled":false,"encoder":{"codec":"hevc"}}},{"path":"recording.iso","from":null,"to":{"enabled":false}},{"path":"recording.iso.sources","from":["cam1"],"to":["cam2"]}]"#)?)
+    let lrows = guide_summary_rows(fm, lossy)
+    assert lrows.len() == 4 && lrows[0] == ("Server", "Configured", "Configured") && lrows[1].0 == "Stream bitrate" && lrows[2].0 == "ISO files" && lrows[3].0 == "ISO sources"
+    assert diag_check_title(fm, "hardware encoders") == "Hardware encoders"
+    assert diag_check_title(fm, "codec: OpenH264") == "Codec: OpenH264"
+    assert diag_check_neutral("ok", "X11 session detected; ScreenCast portal unavailable")
+    assert !diag_check_neutral("ok", "OpenH264 available (software H.264)")
 }

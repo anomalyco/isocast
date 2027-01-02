@@ -157,7 +157,7 @@ typedef struct Endpoint Endpoint;
 typedef struct {
     uint32_t id, client_id, pid, proxy_id, n_input_ports;
     bool is_sink, is_virtual, informed, has_instance, own_instance, n_input_known, listening;
-    char name[256], serial[64], link_group[128], group[128];
+    char name[512], serial[64], link_group[128], group[128];
     struct pw_proxy *proxy;
     struct spa_hook hook;
     Endpoint *owner;
@@ -244,8 +244,10 @@ struct Endpoint {
     size_t port_len, port_cap;
     size_t count, cap;
     char target[512];
+    char target_serial[64];
     const char *kind;
     uint32_t target_id;
+    uint8_t target_rank;
     bool input, stereo;
     uint32_t first, second, channels, target_channels;
     bool have_target_pos;
@@ -1626,12 +1628,28 @@ static const struct pw_metadata_events metadata_events = {
 static void describe(Endpoint *e, uint32_t id, const struct spa_dict *props, const char *kind) {
     const char *name = spa_dict_lookup(props, PW_KEY_NODE_NAME);
     const char *serial = spa_dict_lookup(props, PW_KEY_OBJECT_SERIAL);
-    const char *key = serial && *serial ? serial : name;
-    if (!key || !*key || strlen(key) + strlen(kind) >= sizeof(e->target)) return;
+    /* Match Rust pipewire_audio: sources, sinks and monitors use the stable
+     * node.name across restarts; app streams keep object.serial to stay unique.
+     * Fall back to object.serial when name plus the longest routing prefix
+     * (desktop-exclude-own: for monitor:) would not fit in Endpoint.target. */
+    bool is_app = !strcmp(kind, "app:");
+    size_t prefix_len = !strcmp(kind, "monitor:") ? (sizeof("desktop-exclude-own:") - 1) : strlen(kind);
+    bool name_fits = name && *name && strlen(name) + prefix_len < sizeof(e->target);
+    const char *key = (!is_app && name_fits) ? name : (serial && *serial ? serial : name);
+    if (!key || !*key || strlen(key) + prefix_len >= sizeof(e->target)) return;
     if (e->kind) {
-        if (!strcmp(e->kind, kind) && (!strcmp(e->target, key) || (name && !strcmp(e->target, name)))) {
-            e->target_id = id;
-            e->target_channels = number(spa_dict_lookup(props, PW_KEY_AUDIO_CHANNELS), 0, SPA_AUDIO_MAX_CHANNELS);
+        if (!strcmp(e->kind, kind)) {
+            uint8_t rank = 0;
+            if (!strcmp(e->target, key)) rank = 2;
+            else if ((name && !strcmp(e->target, name)) || (serial && !strcmp(e->target, serial))) rank = 1;
+            if (rank > e->target_rank) {
+                e->target_rank = rank;
+                e->target_id = id;
+                e->target_channels = number(spa_dict_lookup(props, PW_KEY_AUDIO_CHANNELS), 0, SPA_AUDIO_MAX_CHANNELS);
+                e->target_serial[0] = '\0';
+                if (serial && *serial && strlen(serial) < sizeof(e->target_serial))
+                    memcpy(e->target_serial, serial, strlen(serial) + 1);
+            }
         }
         return;
     }
@@ -1896,7 +1914,7 @@ static bool link_stream(Endpoint *e) {
             pw.properties_free(props);
             return false;
         }
-    } else if (e->kind && (pw.properties_set(props, PW_KEY_TARGET_OBJECT, e->target) < 0 ||
+    } else if (e->kind && (pw.properties_set(props, PW_KEY_TARGET_OBJECT, e->target_serial[0] ? e->target_serial : e->target) < 0 ||
                     pw.properties_set(props, "node.dont-fallback", "true") < 0 ||
                     (dont_remix && pw.properties_set(props, "stream.dont-remix", "true") < 0) ||
                     (!strcmp(e->kind, "monitor:") &&
@@ -2144,6 +2162,40 @@ static bool check_port_policy(void) {
         rows[1].channels != 4 || rows[1].preferred != 1 ||
         rows[2].channels != 6 || rows[2].preferred != 1 ||
         rows[3].channels != 6 || rows[3].preferred != 1) return false;
+    /* Long monitor: node.name (492+ B) falls back to object.serial so
+     * desktop-exclude-own:<key> fits Endpoint.target; 300 B stays as node.name. */
+    {
+        char long_name[500], mid_name[301];
+        memset(long_name, 'a', 495); long_name[495] = '\0';
+        memset(mid_name, 'b', 300); mid_name[300] = '\0';
+        Device out_rows[2] = {0};
+        Endpoint le = { .rows = out_rows, .cap = 2 };
+        struct spa_dict_item it_long[2] = { { PW_KEY_NODE_NAME, long_name }, { PW_KEY_OBJECT_SERIAL, "77" } };
+        struct spa_dict_item it_mid[2] = { { PW_KEY_NODE_NAME, mid_name }, { PW_KEY_OBJECT_SERIAL, "78" } };
+        struct spa_dict d_long = { 0, 2, it_long }, d_mid = { 0, 2, it_mid };
+        describe(&le, 10, &d_long, "monitor:");
+        describe(&le, 11, &d_mid, "monitor:");
+        if (le.count != 2 || strcmp(out_rows[0].uid, "monitor:77") != 0) return false;
+        if (strncmp(out_rows[1].uid, "monitor:", 8) != 0 || strcmp(out_rows[1].uid + 8, mid_name) != 0) return false;
+        if (sizeof(((DgNode *)0)->name) < 512) return false;
+    }
+    /* Match precedence: exact key (node.name) beats object.serial fallback,
+     * first match wins on ties, and matched object.serial is recorded. */
+    {
+        Endpoint me = { .input = true, .kind = "source:", .target_id = PW_ID_ANY };
+        strcpy(me.target, "42");
+        struct spa_dict_item i1[2] = { { PW_KEY_NODE_NAME, "other" }, { PW_KEY_OBJECT_SERIAL, "42" } };
+        struct spa_dict_item i2[2] = { { PW_KEY_NODE_NAME, "42" }, { PW_KEY_OBJECT_SERIAL, "101" } };
+        struct spa_dict_item i3[2] = { { PW_KEY_NODE_NAME, "42" }, { PW_KEY_OBJECT_SERIAL, "102" } };
+        struct spa_dict_item i4[2] = { { PW_KEY_NODE_NAME, "later" }, { PW_KEY_OBJECT_SERIAL, "42" } };
+        struct spa_dict d1 = { 0, 2, i1 }, d2 = { 0, 2, i2 }, d3 = { 0, 2, i3 }, d4 = { 0, 2, i4 };
+        describe(&me, 1, &d1, "source:");
+        if (me.target_id != 1 || me.target_rank != 1) return false;
+        describe(&me, 2, &d2, "source:");
+        describe(&me, 3, &d3, "source:");
+        describe(&me, 4, &d4, "source:");
+        if (me.target_id != 2 || me.target_rank != 2 || strcmp(me.target_serial, "101") != 0) return false;
+    }
     return true;
 }
 

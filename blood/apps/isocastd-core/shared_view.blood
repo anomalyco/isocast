@@ -704,13 +704,44 @@ priv const REDACT_MAX_SINGLE_URL_BYTES: u64 = 4096
 priv const REDACT_STRING_SPANS: u64 = 64
 priv const REDACT_STRING_COMPLEX_URLS: u64 = 16
 priv const REDACT_STRING_URL_BYTES: u64 = 4096
+// Matches the 32-browser-source setup limit so every real browser source in a
+// reply gets a fresh per-field CSS budget and round-trips unchanged, while CSS
+// keys outside browser sources (data_get, chat, cues, diffs, or excess rows)
+// share a strict reply-wide allowance.
+priv const REDACT_BUDGET_BROWSER_CSS: u32 = 32
+priv const REDACT_BUDGET_EXTRA_CSS_FIELDS: u32 = 64
+priv const REDACT_BUDGET_EXTRA_CSS_BYTES: u32 = 65536
 
 @derive(Copy)
 priv struct RedactBudget {
     complex_left: u64 = REDACT_BUDGET_COMPLEX_URLS,
     spans_left: u64 = REDACT_BUDGET_SPANS,
     bytes_left: u64 = REDACT_BUDGET_URL_BYTES,
+    browser_css_left: u32 = REDACT_BUDGET_BROWSER_CSS,
+    extra_css_left: u32 = REDACT_BUDGET_EXTRA_CSS_FIELDS,
+    extra_css_bytes_left: u32 = REDACT_BUDGET_EXTRA_CSS_BYTES,
     exhausted: bool = false,
+}
+
+priv fn RedactBudget.take_browser_css(mut b: RedactBudget) -> bool {
+    if b.browser_css_left == 0 { return false }
+    b.browser_css_left -= 1
+    true
+}
+
+priv fn RedactBudget.extra_css_exhausted(b: RedactBudget) -> bool {
+    b.extra_css_left == 0 || b.extra_css_bytes_left == 0
+}
+
+priv fn RedactBudget.take_extra_css(mut b: RedactBudget, len: u64) -> bool {
+    if b.extra_css_left == 0 || len > b.extra_css_bytes_left.to_u64() {
+        b.extra_css_left = 0
+        b.extra_css_bytes_left = 0
+        return false
+    }
+    b.extra_css_left -= 1
+    b.extra_css_bytes_left -= len.to_u32()
+    true
 }
 
 priv fn RedactBudget.take_span(mut b: RedactBudget) -> bool {
@@ -1045,7 +1076,144 @@ priv fn redact_text_urls(text: str) -> str {
     redact_text_urls_depth(text, 0)
 }
 
-priv fn redact_field_str_budget(text: str, field: str, mut budget: RedactBudget) -> str {
+priv fn is_css_field(field: str) -> bool {
+    isocast.remote.is_css_field_name(field)
+}
+
+priv fn is_css_diff_path(path: str) -> bool {
+    path == "css" || path.ends_with(".css")
+}
+
+priv fn value_has_css_diff_path(keys: buf<str>, values: buf<std.json.Value>) -> bool {
+    for i in 0..keys.len() {
+        if keys.get(i) == "path" {
+            return values.get(i).as_str() is .Some(p) && is_css_diff_path(p)
+        }
+    }
+    false
+}
+
+priv fn doc_has_css_diff_path(node: std.json.DocNode) -> bool {
+    node.get("path") is .Some(p) && p.as_str() is .Some(s) && is_css_diff_path(s)
+}
+
+priv fn is_css_diff_value_field(k: str, css_diff: bool) -> bool {
+    css_diff && (k is "from" | "to" | "before" | "after")
+}
+
+priv fn field_may_have_url(text: str, field: str) -> bool {
+    text.contains("://") || (is_css_field(field) && isocast.remote.css_may_have_url(text))
+}
+
+@derive(Copy, Eq)
+priv enum CssCtx {
+    Normal
+    SourcesArray
+    SourceItem
+    BrowserCss
+    Untrusted
+}
+
+priv fn value_is_browser_source(keys: buf<str>, values: buf<std.json.Value>) -> bool {
+    for i in 0..keys.len() {
+        if keys.get(i) == "kind" {
+            return values.get(i).as_str() == .Some("browser")
+        }
+    }
+    false
+}
+
+priv fn doc_is_browser_source(node: std.json.DocNode) -> bool {
+    node.get("kind") is .Some(k) && k.as_str() == .Some("browser")
+}
+
+priv fn child_css_ctx(ctx: CssCtx, k: str, is_browser: bool) -> CssCtx {
+    if ctx == .Untrusted { return .Untrusted }
+    if k is "values" | "messages" | "cues" | "markers" | "changes" | "data" { return .Untrusted }
+    if ctx == .SourceItem && is_browser && is_css_field(k) { return .BrowserCss }
+    if k == "sources" { return .SourcesArray }
+    .Normal
+}
+
+priv fn elem_css_ctx(ctx: CssCtx) -> CssCtx {
+    match ctx {
+        .SourcesArray => .SourceItem,
+        .Untrusted => .Untrusted,
+        _ => .Normal,
+    }
+}
+
+priv fn apply_css_mask_spans(text: str, spans: [isocast.remote.CssMaskSpan]) -> str {
+    if spans.is_empty() { return text.clone() }
+    let out = std.text.with_capacity(text.len() + 16)
+    let copied = 0u64
+    for span in spans {
+        if span.start > copied { out.push(text[copied..span.start]) }
+        out.push("\"[redacted]\"")
+        copied = span.end
+    }
+    if copied < text.len() { out.push(text[copied..text.len()]) }
+    out
+}
+
+// Use fresh per-field CSS and prose budgets for browser-source stylesheets
+// (matching restore_redacted_value and client-side preflight) so an unchanged
+// stylesheet always round-trips regardless of sibling fields in the same reply.
+// Per-string prose caps still apply inside redact_text_urls_budget.
+priv fn redact_css_field(text: str) -> str {
+    let has_css_url = isocast.remote.css_may_have_url(text)
+    if !has_css_url {
+        if !text.contains("://") { return text.clone() }
+        let prose_budget = RedactBudget {}
+        return redact_text_urls_budget(text, 0, mut prose_budget)
+    }
+    let css_budget = isocast.remote.CssScanBudget.new()
+    let res = isocast.remote.scan_css_urls_budget(text, true, mut css_budget)
+    if res.unresolved { return "[private]" }
+    let masked = apply_css_mask_spans(text, res.spans)
+    if masked.contains("://") {
+        let prose_budget = RedactBudget {}
+        let after = redact_text_urls_budget(masked, 0, mut prose_budget)
+        if after != masked && isocast.remote.css_has_url_credentials(after, true) {
+            return "[private]"
+        }
+        return after
+    }
+    masked
+}
+
+// CSS keys outside browser sources (and any row beyond the 32-source cap) are
+// still masked for credentials, but share the reply-wide CSS and prose budgets
+// so arbitrary repeated `css` keys cannot multiply redaction work.
+priv fn redact_css_shared(text: str, mut budget: RedactBudget) -> str {
+    let has_css_url = isocast.remote.css_may_have_url(text)
+    if !has_css_url {
+        if !text.contains("://") { return text.clone() }
+        if budget.exhausted { return "[private]" }
+        return redact_text_urls_budget(text, 0, mut budget)
+    }
+    if budget.exhausted || !budget.take_extra_css(text.len()) { return "[private]" }
+    let css_budget = isocast.remote.CssScanBudget.new()
+    let res = isocast.remote.scan_css_urls_budget(text, true, mut css_budget)
+    if res.unresolved { return "[private]" }
+    let masked = apply_css_mask_spans(text, res.spans)
+    if masked.contains("://") {
+        let after = redact_text_urls_budget(masked, 0, mut budget)
+        if after != masked && isocast.remote.css_has_url_credentials(after, true) {
+            return "[private]"
+        }
+        return after
+    }
+    masked
+}
+
+priv fn redact_field_str_ctx(text: str, field: str, ctx: CssCtx, mut budget: RedactBudget) -> str {
+    if is_css_field(field) {
+        if ctx == .BrowserCss && budget.take_browser_css() {
+            return redact_css_field(text)
+        }
+        return redact_css_shared(text, mut budget)
+    }
     if !text.contains("://") { return text.clone() }
     if budget.exhausted { return "[private]" }
     if is_structured_url_field(field) {
@@ -1055,28 +1223,33 @@ priv fn redact_field_str_budget(text: str, field: str, mut budget: RedactBudget)
 }
 
 priv fn redact_field_str(text: str, field: str) -> str {
+    if is_css_field(field) { return redact_css_field(text) }
     let budget = RedactBudget {}
-    redact_field_str_budget(text, field, mut budget)
+    redact_field_str_ctx(text, field, .Normal, mut budget)
 }
 
-priv fn redact_shared_value_budget(v: std.json.Value, field: str, mut budget: RedactBudget) -> std.json.Value {
+priv fn redact_shared_value_in(v: std.json.Value, field: str, ctx: CssCtx, mut budget: RedactBudget) -> std.json.Value {
     if v is .Object { keys, values } {
+        let css_diff = value_has_css_diff_path(keys, values)
+        let is_browser = ctx == .SourceItem && value_is_browser_source(keys, values)
         let result = std.json.object()
         for i in 0..keys.len() {
             let k = keys.get(i)
-            result.push(k, redact_shared_value_budget(values.get(i), k, mut budget))
+            let cf = if is_css_diff_value_field(k, css_diff) { "css" } else { k }
+            result.push(k, redact_shared_value_in(values.get(i), cf, child_css_ctx(ctx, k, is_browser), mut budget))
         }
         return result.finish()
     }
     if v.is_array() {
+        let ectx = elem_css_ctx(ctx)
         let rows: Vec<std.json.Value> = []
         for x in isocast.proto.items(v) {
-            rows.push(redact_shared_value_budget(x, "", mut budget))
+            rows.push(redact_shared_value_in(x, "", ectx, mut budget))
         }
         return isocast.proto.array(rows)
     }
-    if v.as_str() is .Some(text) && text.contains("://") {
-        let red = redact_field_str_budget(text, field, mut budget)
+    if v.as_str() is .Some(text) && field_may_have_url(text, field) {
+        let red = redact_field_str_ctx(text, field, ctx, mut budget)
         if red != text { return isocast.proto.string(red) }
     }
     v.clone()
@@ -1084,13 +1257,14 @@ priv fn redact_shared_value_budget(v: std.json.Value, field: str, mut budget: Re
 
 priv fn redact_shared_value(v: std.json.Value) -> std.json.Value {
     let budget = RedactBudget {}
-    redact_shared_value_budget(v, "", mut budget)
+    redact_shared_value_in(v, "", .Normal, mut budget)
 }
 
 priv fn bytes_may_have_scheme(bytes: [u8]) -> bool {
     let n = bytes.len()
     if n < 3 { return false }
     if std.bytes.find(bytes, 0, n, b"://") < n { return true }
+    if n >= 4 && std.bytes.find(bytes, 0, n, b"css\"") < n { return true }
     if std.bytes.find_byte(bytes, 0, n, '\\') < n {
         if std.bytes.find(bytes, 0, n, b":\\/") < n || std.bytes.find(bytes, 0, n, b"\\u") < n {
             return true
@@ -1099,48 +1273,59 @@ priv fn bytes_may_have_scheme(bytes: [u8]) -> bool {
     false
 }
 
-priv fn write_redacted_value(v: std.json.Value, field: str, mut budget: RedactBudget, mut out: std.bytes.Bytes) {
+priv fn write_redacted_value_in(v: std.json.Value, field: str, ctx: CssCtx, mut budget: RedactBudget, mut out: std.bytes.Bytes) {
     match v {
         .Null => out.push_str("null"),
         .Bool { value } => out.push_str(if value { "true" } else { "false" }),
         .Number { value } => out.push_str(value.text),
         .Str { value } => {
-            if value.contains("://") {
-                let red = redact_field_str_budget(value, field, mut budget)
+            if field_may_have_url(value, field) {
+                let red = redact_field_str_ctx(value, field, ctx, mut budget)
                 std.json.push_str(mut out, red)
             } else {
                 std.json.push_str(mut out, value)
             }
         },
         .List { items } => {
+            let ectx = elem_css_ctx(ctx)
             out.push_byte('[')
             for i in 0..items.len() {
                 if i > 0 { out.push_byte(',') }
-                write_redacted_value(items.get(i), "", mut budget, mut out)
+                write_redacted_value_in(items.get(i), "", ectx, mut budget, mut out)
             }
             out.push_byte(']')
         },
         .Object { keys, values } => {
+            let css_diff = value_has_css_diff_path(keys, values)
+            let is_browser = ctx == .SourceItem && value_is_browser_source(keys, values)
             out.push_byte('{')
             for i in 0..keys.len() {
                 if i > 0 { out.push_byte(',') }
                 let k = keys.get(i)
                 std.json.push_str(mut out, k)
                 out.push_byte(':')
-                write_redacted_value(values.get(i), k, mut budget, mut out)
+                let cf = if is_css_diff_value_field(k, css_diff) { "css" } else { k }
+                write_redacted_value_in(values.get(i), cf, child_css_ctx(ctx, k, is_browser), mut budget, mut out)
             }
             out.push_byte('}')
         },
     }
 }
 
-priv fn write_redacted_doc(node: std.json.DocNode, field: str, mut budget: RedactBudget, mut out: std.bytes.Bytes) {
+priv fn write_redacted_value(v: std.json.Value, field: str, mut budget: RedactBudget, mut out: std.bytes.Bytes) {
+    write_redacted_value_in(v, field, .Normal, mut budget, mut out)
+}
+
+priv fn write_redacted_doc_in(node: std.json.DocNode, field: str, ctx: CssCtx, mut budget: RedactBudget, mut out: std.bytes.Bytes) {
     let rb = node.raw_bytes()
-    if !bytes_may_have_scheme(rb) {
+    let css_field = is_css_field(field)
+    if !css_field && !bytes_may_have_scheme(rb) {
         out.push_bytes(rb)
         return
     }
     if node.is_object() {
+        let css_diff = doc_has_css_diff_path(node)
+        let is_browser = ctx == .SourceItem && doc_is_browser_source(node)
         out.push_byte('{')
         let first = true
         let it = node.fields()
@@ -1150,27 +1335,37 @@ priv fn write_redacted_doc(node: std.json.DocNode, field: str, mut budget: Redac
             let k = f.key_str()
             std.json.push_str(mut out, k)
             out.push_byte(':')
-            write_redacted_doc(f.value, k, mut budget, mut out)
+            let cf = if is_css_diff_value_field(k, css_diff) { "css" } else { k }
+            write_redacted_doc_in(f.value, cf, child_css_ctx(ctx, k, is_browser), mut budget, mut out)
         }
         out.push_byte('}')
     } else if node.is_array() {
+        let ectx = elem_css_ctx(ctx)
         out.push_byte('[')
         let first = true
         let it = node.elems()
         while it.next(node) is .Some(el) {
             if !first { out.push_byte(',') }
             first = false
-            write_redacted_doc(el, "", mut budget, mut out)
+            write_redacted_doc_in(el, "", ectx, mut budget, mut out)
         }
         out.push_byte(']')
     } else if node.is_str() {
-        if budget.exhausted && std.bytes.find(rb, 0, rb.len(), b"://") < rb.len() {
+        let fresh_css = css_field && ctx == .BrowserCss && budget.browser_css_left > 0
+        if !fresh_css && budget.exhausted && std.bytes.find(rb, 0, rb.len(), b"://") < rb.len() {
+            out.push_str("\"[private]\"")
+            return
+        }
+        if css_field && !fresh_css && (budget.exhausted || budget.extra_css_exhausted())
+            && (std.bytes.find_byte(rb, 0, rb.len(), '(') < rb.len()
+                || std.bytes.find_byte(rb, 0, rb.len(), '@') < rb.len()
+                || std.bytes.find(rb, 0, rb.len(), b"\\u") < rb.len()) {
             out.push_str("\"[private]\"")
             return
         }
         if node.as_str() is .Some(text) {
-            if text.contains("://") {
-                let red = redact_field_str_budget(text, field, mut budget)
+            if field_may_have_url(text, field) {
+                let red = redact_field_str_ctx(text, field, ctx, mut budget)
                 std.json.push_str(mut out, red)
             } else {
                 out.push_bytes(rb)
@@ -1181,6 +1376,10 @@ priv fn write_redacted_doc(node: std.json.DocNode, field: str, mut budget: Redac
     } else {
         out.push_bytes(rb)
     }
+}
+
+priv fn write_redacted_doc(node: std.json.DocNode, field: str, mut budget: RedactBudget, mut out: std.bytes.Bytes) {
+    write_redacted_doc_in(node, field, .Normal, mut budget, mut out)
 }
 
 priv fn redact_json_str(raw: str) -> str {
@@ -1200,6 +1399,7 @@ priv fn holds_redacted_placeholder(text: str, field: str) -> bool {
     if text.contains("[private]") { return true }
     let normalized = normalize_redacted_placeholders(text)
     if is_structured_url_field(field) && normalized.trim() == "[redacted]" { return true }
+    if is_css_field(field) && normalized.contains("[redacted]") { return true }
     text.contains("://") && normalized.contains("[redacted]")
 }
 
@@ -1439,6 +1639,34 @@ priv fn same_browser_target(old: std.json.Value, row: std.json.Value) -> bool {
         && isocast.proto.flag(old, "enabled", true) == isocast.proto.flag(row, "enabled", true)
         && isocast.proto.flag(old, "control_audio", false) == isocast.proto.flag(row, "control_audio", false)
         && isocast.proto.flag(old, "iso", false) == isocast.proto.flag(row, "iso", false)
+}
+
+// A restricted caller must not redirect an existing browser source to a
+// different page target (url or file) while keeping a stored stylesheet that
+// is masked in shared views, whether restored from a placeholder or inherited
+// by a patch that omits `css`.
+priv fn check_browser_css_target(live: std.json.Value, next: std.json.Value) fails { isocast.proto.RpcError } {
+    let live_rows = isocast.proto.items(isocast.proto.get(live, "sources"))
+    if live_rows.is_empty() { return }
+    for row in isocast.proto.items(isocast.proto.get(next, "sources")) {
+        if isocast.proto.text(row, "kind", "") != "browser" { continue }
+        let id = isocast.proto.text(row, "id", "")
+        if id.is_empty() { continue }
+        let new_css = isocast.proto.text(row, "css", "")
+        if new_css.is_empty() { continue }
+        for old in live_rows {
+            if isocast.proto.text(old, "id", "") != id { continue }
+            let old_css = isocast.proto.text(old, "css", "")
+            if old_css.is_empty() || old_css != new_css { break }
+            let same_target = isocast.proto.text(old, "kind", "") == "browser"
+                && isocast.proto.text(old, "url", "") == isocast.proto.text(row, "url", "")
+                && isocast.proto.text(old, "file", "") == isocast.proto.text(row, "file", "")
+            if !same_target && redact_field_str(old_css, "css") != old_css {
+                fail isocast.proto.denied("sources.$id.css: clear or replace redacted CSS before changing the browser page target")
+            }
+            break
+        }
+    }
 }
 
 // Event delivery redacts URLs for restricted watchers without affecting local
@@ -1942,4 +2170,208 @@ test "shared URL redaction covers fragments, nested queries, encoded values, aut
     ] {
         assert redact_url(ok_url) == ok_url
     }
+}
+
+test "shared view masks relative, scheme-relative, and escaped CSS URL credentials and restores unchanged" {
+    let secret_css = [
+        r#"body { background-image: url("http://127.0.0.1:9/image?access_token=NETCANARY"); }"#,
+        r#"body { background-image: url("//127.0.0.1:9/image?access_token=NETCANARY"); }"#,
+        r#"body { background-image: url("/image?access_token=NETCANARY"); }"#,
+        r#"body { background-image: url(/image?access_token=NETCANARY); }"#,
+        r#"body { background-image: url("../img.png?token=NETCANARY"); }"#,
+        r#"body { background-image: url("?access_token=NETCANARY"); }"#,
+        "body { background-image: url(\"#access_token=NETCANARY\"); }",
+        r#"body { background-image: \75 rl("\2f image\3f access_token\3d NETCANARY"); }"#,
+        r#"body { background-image: image-set("/ok.png" 1x, "/sec.png?access_token=NETCANARY" 2x); }"#,
+        r#"body { background-image: -webkit-image-set('/sec.png?token=NETCANARY' 1x); }"#,
+        r#"@import "/theme.css?access_token=NETCANARY";"#,
+        r#"@\69 mport /* c */ "//127.0.0.1:9/theme.css?token=NETCANARY";"#,
+        r#"body { background-image: src("/sec.png?token=NETCANARY"); }"#,
+        r#"body { background-image: url("/image?access_token=NETCANARY"#,
+        "body { background-image: url(\"/image?access_token=NETCANARY\n\"); }",
+        r#"/* https://127.0.0.1/a?token=NETCANARY */ body { background: url("/ok.png"); }"#,
+        "a::before{content:\"\\41\n\"}body{background:url(/image?access_token=NETCANARY)}",
+        "a::before{content:\"\\41\r\n\"}body{background:url(/image?access_token=NETCANARY)}",
+        "a::before{content:\"\\41\u{000c}\"}body{background:url(/image?access_token=NETCANARY)}",
+        r#"body { background: url("//127.0.0.1/a?access_token=NETCANARY&next=https://127.0.0.1/x"); }"#,
+        r#"body { background: url("//user:NETCANARY@127.0.0.1/a?next=https://127.0.0.1/x"); }"#,
+        r#"body { background: url("//127.0.0.1/p?next=//user:NETCANARY@127.0.0.1/a?return=https://127.0.0.1/x"); }"#,
+        r#"body { background: url("//127.0.0.1/p?next=http:user:NETCANARY@127.0.0.1/a?return=https://127.0.0.1/x"); }"#,
+        r#"body { background: url("https://127.0.0.1/My Font.woff2?access_token=NETCANARY"); }"#,
+        r#"body { background: url("data:image/svg+xml;utf8,<svg><image href='https://127.0.0.1/a?access_token=NETCANARY'/></svg>"); }"#,
+    ]
+    for raw in secret_css {
+        let once = redact_field_str(raw, "css")
+        assert !once.contains("NETCANARY")
+        assert redact_field_str(once, "css") == once
+        let enc_raw = std.json.encode(raw)
+        let enc_once = std.json.encode(once)
+        let patch = "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"css\":$enc_once}]}}"
+        assert isocast.remote.remote_call_denied("plan", patch).is_none()
+        let live_json = "{\"sources\":[{\"id\":\"web\",\"kind\":\"browser\",\"css\":$enc_raw}]}"
+        let live_doc = isocast.proto.parse_json(live_json)?
+        let shared_doc = redact_shared_value(live_doc)
+        assert !shared_doc.encode().contains("NETCANARY")
+        assert !redact_event_json(live_json).contains("NETCANARY")
+        let reply = finalize_reply_result(true, isocast.proto.value(1u64), live_doc)
+        assert !reply.contains("NETCANARY")
+        // Diff rows keyed by path ending in .css are also masked.
+        let diff_json = "{\"changes\":[{\"path\":\"sources[web].css\",\"before\":$enc_raw,\"after\":\"body{}\"}]}"
+        assert !redact_event_json(diff_json).contains("NETCANARY")
+        let diff_doc = isocast.proto.parse_json(diff_json)?
+        assert !redact_shared_value(diff_doc).encode().contains("NETCANARY")
+        // Unchanged masked CSS restores to the live value; mutated masked CSS is refused.
+        assert restore_redacted_value(live_doc, shared_doc, "setup", "")? == live_doc
+        let mutated_enc = std.json.encode("$once /* edit */")
+        let mutated = isocast.proto.parse_json("{\"sources\":[{\"id\":\"web\",\"kind\":\"browser\",\"css\":$mutated_enc}]}")?
+        assert (try restore_redacted_value(live_doc, mutated, "patch", "")).is_err()
+    }
+    // Percent-encoded placeholder and JSON-escaped key also work as expected.
+    let live_rel = isocast.proto.parse_json(r#"{"sources":[{"id":"web","kind":"browser","css":"body{background:url(\"/i?access_token=NETCANARY\")}"}]}"#)?
+    let pct_rel = isocast.proto.parse_json(r#"{"sources":[{"id":"web","kind":"browser","css":"body{background:url(\"%5Bredacted%5D\")}"}]}"#)?
+    assert restore_redacted_value(live_rel, pct_rel, "patch", "")? == live_rel
+    let esc_key = r#"{"sources":[{"id":"web","c\u0073s":"body{background:url(\"/i?access_token=NETCANARY\")}"}]}"#
+    assert !redact_event_json(esc_key).contains("NETCANARY")
+    // Benign relative assets and sibling image-set entries stay visible.
+    let mixed = r#"body { background-image: image-set("/ok.png" 1x, "/sec.png?access_token=NETCANARY" 2x); }"#
+    assert redact_field_str(mixed, "css") == r#"body { background-image: image-set("/ok.png" 1x, "[redacted]" 2x); }"#
+    for ok_css in [
+        r#"body { background-image: url("/assets/bg.png"); }"#,
+        r#"body { background-image: url("../img/logo@2x.png?v=3"); }"#,
+        r#"body { background-image: url("//cdn.example/bg.png?title=PUBLIC"); }"#,
+        r#"body { background-image: url("http://127.0.0.1:9/image?title=PUBLIC"); }"#,
+        r#"@import "./base.css";"#,
+        r#"body { clip-path: url(#mask); }"#,
+        r#"body { background: url("https://127.0.0.1/My Font.woff2?v=1"); }"#,
+        r#"body { background: url("//127.0.0.1/My Font.woff2?v=1"); }"#,
+    ] {
+        assert redact_field_str(ok_css, "css") == ok_css
+    }
+    // Large inline data: URLs stay visible without size-based masking.
+    let big_font = "@font-face{src:url(\"data:font/woff2;charset=utf-8;base64,${"AAAA".repeat(3200)}\")}"
+    assert redact_field_str(big_font, "css") == big_font
+    let big_svg = "body{background:url(\"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg'><desc>${"x".repeat(6000)}</desc></svg>\")}"
+    assert redact_field_str(big_svg, "css") == big_svg
+
+    // Per-field CSS limits match on read and restore across multiple browser sources.
+    let sheet300 = std.text.with_capacity(12_000)
+    for idx in 0u64..300 {
+        sheet300.push(".i$idx{background:url(/i$idx.png?v=1)}")
+    }
+    let sheet600 = ".x{background:url(/x.png?v=1)}".repeat(600)
+    let def_css = "body { background-color: rgba(0, 0, 0, 0); margin: 0px auto; overflow: hidden; }"
+    let e300 = std.json.encode(sheet300)
+    let e600 = std.json.encode(sheet600)
+    let edef = std.json.encode(def_css)
+    let multi_live = isocast.proto.parse_json(
+        "{\"sources\":[{\"id\":\"a\",\"kind\":\"browser\",\"url\":\"https://a.example/\",\"css\":$e300},{\"id\":\"b\",\"kind\":\"browser\",\"url\":\"https://b.example/\",\"css\":$e300},{\"id\":\"c\",\"kind\":\"browser\",\"url\":\"https://c.example/\",\"css\":$e600},{\"id\":\"d\",\"kind\":\"browser\",\"url\":\"https://d.example/\",\"css\":$edef}]}"
+    )?
+    let multi_shared = redact_shared_value(multi_live)
+    let multi_rows = isocast.proto.items(isocast.proto.get(multi_shared, "sources"))
+    assert isocast.proto.text(multi_rows[0], "css", "") == sheet300
+    assert isocast.proto.text(multi_rows[1], "css", "") == sheet300
+    assert isocast.proto.text(multi_rows[2], "css", "") == "[private]"
+    assert isocast.proto.text(multi_rows[3], "css", "") == def_css
+    assert restore_redacted_value(multi_live, multi_shared, "setup", "")? == multi_live
+
+    // Twenty public stylesheets, each below the per-string prose limit (15 x 225-byte
+    // absolute `?v=1` URLs = 3,375 bytes; 67,500 bytes total > 65,536 reply pool),
+    // stay intact and restore unchanged across both Value and DocNode redactors.
+    let pad = "a".repeat(194)
+    let abs_sheet = std.text.with_capacity(4096)
+    for idx in 0u64..15 {
+        let tag = if idx < 10 { "0$idx" } else { "$idx" }
+        abs_sheet.push(".a$tag{background:url(\"https://cdn.example/$pad/$tag.png?v=1\")} ")
+    }
+    let abs_rows: Vec<std.json.Value> = []
+    for sidx in 0u64..20 {
+        abs_rows.push(isocast.proto.object([
+            ("id", isocast.proto.string("s$sidx")),
+            ("kind", isocast.proto.string("browser")),
+            ("url", isocast.proto.string("https://a.example/")),
+            ("css", isocast.proto.string(abs_sheet)),
+        ]))
+    }
+    let abs_live = isocast.proto.object([("sources", isocast.proto.array(abs_rows))])
+    let abs_shared = redact_shared_value(abs_live)
+    assert abs_shared == abs_live
+    assert restore_redacted_value(abs_live, abs_shared, "setup", "")? == abs_live
+    let abs_ev = isocast.proto.parse_json(redact_event_json(abs_live.encode()))?
+    assert abs_ev == abs_live
+    // An already-exhausted reply-wide prose budget does not mask a CSS field in write_redacted_doc.
+    let css_only_doc = std.json.Doc.parse(abs_live.encode()) ?? fail isocast.proto.invalid("bad json")
+    let spent = RedactBudget { exhausted: true }
+    let spent_out = std.bytes.Bytes.with_capacity(4096)
+    write_redacted_doc(css_only_doc.root(), "", mut spent, mut spent_out)
+    let spent_str = spent_out.into_str() ?? ""
+    let spent_val = isocast.proto.parse_json(spent_str)?
+    let spent_rows = isocast.proto.items(isocast.proto.get(spent_val, "sources"))
+    assert isocast.proto.text(spent_rows[19], "css", "") == abs_sheet
+
+    // CSS keys outside browser sources (including spoofed `sources` inside `values`)
+    // share a bounded reply-wide budget and cannot multiply redaction work, while
+    // still masking credentials within the allowance and failing closed past it.
+    let extra_rows: Vec<std.json.Value> = []
+    for i in 0u64..80 {
+        let val = if i == 0 { "body{background:url(\"/i?access_token=NETCANARY\")}" } else { "body{background:url(\"/ok.png?v=1\")}" }
+        extra_rows.push(isocast.proto.object([
+            ("kind", isocast.proto.string("browser")),
+            ("css", isocast.proto.string(val)),
+        ]))
+    }
+    let spoofed = isocast.proto.object([("values", isocast.proto.object([("sources", isocast.proto.array(extra_rows))]))])
+    let spoofed_red = redact_shared_value(spoofed)
+    let spoofed_items = isocast.proto.items(isocast.proto.get(isocast.proto.get(spoofed_red, "values"), "sources"))
+    assert !isocast.proto.text(spoofed_items[0], "css", "").contains("NETCANARY")
+    assert isocast.proto.text(spoofed_items[63], "css", "") == "body{background:url(\"/ok.png?v=1\")}"
+    assert isocast.proto.text(spoofed_items[64], "css", "") == "[private]"
+    assert isocast.proto.text(spoofed_items[79], "css", "") == "[private]"
+    let spoofed_ev = isocast.proto.parse_json(redact_event_json(spoofed.encode()))?
+    let spoofed_ev_items = isocast.proto.items(isocast.proto.get(isocast.proto.get(spoofed_ev, "values"), "sources"))
+    assert isocast.proto.text(spoofed_ev_items[64], "css", "") == "[private]"
+    // Non-browser CSS byte allowance (64 KiB) also caps large repeated fields.
+    let big_extra = "body{background:url(/ok.png)}${" ".repeat(10_000)}"
+    let big_rows: Vec<std.json.Value> = []
+    for _ in 0u64..8 {
+        big_rows.push(isocast.proto.object([("css", isocast.proto.string(big_extra))]))
+    }
+    let big_doc = isocast.proto.object([("items", isocast.proto.array(big_rows))])
+    let big_red = isocast.proto.items(isocast.proto.get(redact_shared_value(big_doc), "items"))
+    assert isocast.proto.text(big_red[5], "css", "") == big_extra
+    assert isocast.proto.text(big_red[6], "css", "") == "[private]"
+    // Non-browser CSS respects an exhausted reply-wide prose budget.
+    let nb_doc = std.json.Doc.parse(r#"{"values":{"css":"/* https://cdn.example/a?v=1 */"}}"#) ?? fail isocast.proto.invalid("bad json")
+    let nb_spent = RedactBudget { exhausted: true }
+    let nb_out = std.bytes.Bytes.with_capacity(128)
+    write_redacted_doc(nb_doc.root(), "", mut nb_spent, mut nb_out)
+    assert (nb_out.into_str() ?? "").contains("\"[private]\"")
+    // Even top-level `sources` caps fresh per-field CSS budgets at 32 browser rows.
+    let many_b: Vec<std.json.Value> = []
+    for i in 0u64..100 {
+        many_b.push(isocast.proto.object([
+            ("id", isocast.proto.string("b$i")),
+            ("kind", isocast.proto.string("browser")),
+            ("css", isocast.proto.string("body{background:url(/ok.png?v=1)}")),
+        ]))
+    }
+    let many_b_red = isocast.proto.items(isocast.proto.get(redact_shared_value(isocast.proto.object([("sources", isocast.proto.array(many_b))])), "sources"))
+    assert isocast.proto.text(many_b_red[95], "css", "") == "body{background:url(/ok.png?v=1)}"
+    assert isocast.proto.text(many_b_red[96], "css", "") == "[private]"
+
+    // Changing a browser page target while keeping masked CSS is refused (full or omitted-css patch).
+    let live_b = isocast.proto.parse_json(r#"{"sources":[{"id":"web","kind":"browser","url":"https://a.example/","css":"body{background:url(\"/i?access_token=NETCANARY\")}"}]}"#)?
+    let same_url = isocast.proto.parse_json(r#"{"sources":[{"id":"web","kind":"browser","url":"https://a.example/","width":640,"css":"body{background:url(\"/i?access_token=NETCANARY\")}"}]}"#)?
+    check_browser_css_target(live_b, same_url)?
+    let new_url_keep = isocast.proto.parse_json(r#"{"sources":[{"id":"web","kind":"browser","url":"https://b.example/","css":"body{background:url(\"/i?access_token=NETCANARY\")}"}]}"#)?
+    assert (try check_browser_css_target(live_b, new_url_keep)) is .Err(e1) && e1.code == isocast.proto.NOT_PERMITTED
+    let omit_patch = isocast.proto.parse_json(r#"{"sources":[{"id":"web","url":"https://b.example/"}]}"#)?
+    let merged_omit = isocast.proto.setup_patch(live_b, omit_patch)
+    assert (try check_browser_css_target(live_b, merged_omit)) is .Err(e2) && e2.code == isocast.proto.NOT_PERMITTED
+    let to_file = isocast.proto.parse_json(r#"{"sources":[{"id":"web","kind":"browser","file":"/tmp/p.html","css":"body{background:url(\"/i?access_token=NETCANARY\")}"}]}"#)?
+    assert (try check_browser_css_target(live_b, to_file)) is .Err(e3) && e3.code == isocast.proto.NOT_PERMITTED
+    let new_url_clear = isocast.proto.parse_json(r#"{"sources":[{"id":"web","kind":"browser","url":"https://b.example/","css":"body{}"}]}"#)?
+    check_browser_css_target(live_b, new_url_clear)?
+    let live_ok = isocast.proto.parse_json(r#"{"sources":[{"id":"web","kind":"browser","url":"https://a.example/","css":"body{background:url(\"/ok.png\")}"}]}"#)?
+    let new_url_ok = isocast.proto.parse_json(r#"{"sources":[{"id":"web","kind":"browser","url":"https://b.example/","css":"body{background:url(\"/ok.png\")}"}]}"#)?
+    check_browser_css_target(live_ok, new_url_ok)?
 }
