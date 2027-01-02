@@ -1584,7 +1584,7 @@ priv fn sum_owned_canvas_block(m: Mixer, d: Demand, pans: [VoicePan], wet: [audi
             for j in 0..n {
                 let lo = m.voices[j].id_lo
                 let hi = m.voices[j].id_hi
-                if !canvas_voice_allowed(m, d, ci, j, archive, at) {
+                if !canvas_voice_allowed(m, d, ci, j, archive, at) || !canvas_capture_floor_ok(m, ci, j, voice_control(m, d, j).offset) {
                     set_voice_last(mut out.last, lo, hi, 0.0f32)
                     continue
                 }
@@ -1627,7 +1627,7 @@ priv fn block_is_audible(blk: audiograph.Block) -> bool {
 /// Process each source's filters once for a single 128-sample quantum of `m`,
 /// returning the post-fader blocks and applying main's gated mix to `m.graph`.
 priv fn filter_quantum_once(b: Bridge, mut m: Mixer, bus_d: Demand, d: Demand,
-    ports: Vec<Endpoint>, bus: u32, disk: bool, archive: bool, running: bool,
+    ports: Vec<Endpoint>, bus: u32, disk: bool, archive: bool, shared_mask: u16, running: bool,
     end_limit: Option<u64>) -> (Vec<audiograph.Block>, audiograph.Block, bool, audiograph.Block)
     needs { Host, reactor.Reactor } fails { Fault } {
     if disk { for tr in mut m.isos { tr.block = audiograph.Block.silence() } }
@@ -1649,7 +1649,7 @@ priv fn filter_quantum_once(b: Bridge, mut m: Mixer, bus_d: Demand, d: Demand,
             }
             m.voices[j].attack = false
         }
-        let main_blk = if canvas_voice_allowed(m, d, 0, j, archive, at) { blk.clone() } else { audiograph.Block.silence() }
+        let main_blk = if canvas_voice_allowed(m, d, 0, j, archive, at) && shared_capture_floor_ok(m, shared_mask, j, voice_control(m, d, j).offset) { blk.clone() } else { audiograph.Block.silence() }
         if running && !archive { meter_record_voice(mut m, d, j, main_blk) }
         if j == 0 && m.tail != 0.0 {
             for i in 0u64..128 {
@@ -1796,7 +1796,8 @@ priv fn reconcile_rec_membership(b: Bridge, mut route: Router, mut bank: CanvasA
             continue
         }
         let was_shared = (bank.rec_shared_mask & bit) != 0u16
-        if ca.assigned && ca.shares_main {
+        let carried_owned = !was_shared && (bank.rec_outs.any { o => o.canvas_idx.to_u64() == ci })
+        if ca.assigned && ca.shares_main && !carried_owned {
             bank.rec_shared_mask |= bit
             continue
         }
@@ -1888,7 +1889,7 @@ priv fn encode_rec_bus(b: Bridge, mut route: Router, mut m: Mixer,
     while m.cursor < target {
         let at = m.cursor.to_i64()
         let (wet, main_mixed, has_stinger, stinger) = filter_quantum_once(
-            b, mut m, bus_d, d, ports, 0u32, true, false, m.cursor < end, end_limit)?
+            b, mut m, bus_d, d, ports, 0u32, true, false, bank.rec_shared_mask, m.cursor < end, end_limit)?
         if bank.rec_shared_mask != 0u16 {
             if m.cursor < end { meter_record_program(mut m, d, main_mixed) }
             if !m.audible && block_is_audible(main_mixed) { m.audible = true }
@@ -1980,11 +1981,15 @@ priv fn encode_rec_bus(b: Bridge, mut route: Router, mut m: Mixer,
             let old_outs = std.mem.replace(mut bank.rec_outs, [])
             let kept: Vec<CanvasMixOut> = []
             let nlimit = std.num.min(next_d.canvas_count.to_u64(), MAX_CANVASES)
+            let merge_mask = bank.rec_shared_mask & (0xffffu16 ^ failed)
+            let split_abs = m.origin + end
             for out in move old_outs {
                 let ci = out.canvas_idx.to_u64()
-                let still_owned = !out.rec_failed && out.rec_session.is_some() && ci < nlimit &&
-                    next_d.canvas_audio[ci].assigned && !next_d.canvas_audio[ci].shares_main &&
+                let same_id = !out.rec_failed && out.rec_session.is_some() && ci < nlimit &&
+                    next_d.canvas_audio[ci].assigned &&
                     next_d.canvas_audio[ci].id_lo == out.id_lo && next_d.canvas_audio[ci].id_hi == out.id_hi
+                let still_owned = same_id && (!next_d.canvas_audio[ci].shares_main ||
+                    canvas_floor_blocks_share(m, next_d, ci, split_abs, merge_mask))
                 if still_owned {
                     out.frame_gen += 1
                     out.rec_gen += 1
@@ -1992,8 +1997,9 @@ priv fn encode_rec_bus(b: Bridge, mut route: Router, mut m: Mixer,
                     out.rec_skip_le_pts = 0
                     out.frame.reset(0, out.frame_gen) ?? fail fault("reset canvas audio clock")
                     kept.push(move out)
-                } else if out.rec_session is .Some(sess) {
-                    close_extra_aac(mut extra_aac, sess)
+                } else {
+                    if same_id && next_d.canvas_audio[ci].shares_main { merge_mask |= canvas_bit(ci) }
+                    if out.rec_session is .Some(sess) { close_extra_aac(mut extra_aac, sess) }
                 }
             }
             bank.rec_outs = kept
@@ -2181,7 +2187,7 @@ priv fn encode_stream_bus(b: Bridge, mut route: Router, mut m: Mixer,
     while m.cursor < target {
         let at = m.cursor.to_i64()
         let (wet, main_mixed, has_stinger, stinger) = filter_quantum_once(
-            b, mut m, bus_d, d, ports, bus, false, archive, m.cursor < end, end_limit)?
+            b, mut m, bus_d, d, ports, bus, false, archive, st.shared_mask, m.cursor < end, end_limit)?
         if st.shared_mask != 0u16 && !shared_rates.is_empty() {
             if !archive && m.cursor < end { meter_record_program(mut m, d, main_mixed) }
             if !archive && block_is_audible(main_mixed) { m.audible = true; any_audible = true }
