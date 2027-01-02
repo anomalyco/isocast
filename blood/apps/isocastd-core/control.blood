@@ -45,7 +45,7 @@ priv struct Server {
     net: Network = Network {},
     ws: WebSocketServer = WebSocketServer {}, ws_bridge: WsBridge = WsBridge {}, remote: RemoteServer = RemoteServer {},
     submission: Submission = Submission {},
-    preview_id: str = "", report_issue: str = "", report_body: str = "", report_version: str = "", report_strict: bool = false, calibration: Calibration = Calibration {},
+    previews: Vec<ReportPreview> = [], report_job: ReportCollectState = ReportCollectState {}, report_worker_active: bool = false, diag: DiagState = DiagState {}, calibration: Calibration = Calibration {},
     projectors: Projectors = Projectors {}, shared: Vec<str> = ["", "", "", ""], next_ring: u64 = 1,
     parameter_sets: Vec<Vec<u8>> = [[], [], [], [], [], []],
     unplugged: bool = false, zoomed_ids: Vec<str> = [], hidden: Vec<std.json.Value> = [], rates: Rates = Rates {}, frames_peer: u64 = 0, frames_id: u64 = 0, offers: Vec<isocast.proto.Request> = [], replay_saves: Vec<isocast.proto.Request> = [],
@@ -53,7 +53,7 @@ priv struct Server {
     levels: [Level; 32] = [Level {}; 32], program_level: Level = Level {}, project_json: str = "", room: Room = Room {},
     reopen: bool = false, engine_retry_at: i64 = 0, engine_retry_step: u32 = 0, engine_warned: str = "", showing: Vec<Showing> = [], scene_tick: i64 = 0, portrait_offset: f64 = 0.0,
     portrait: Option<Uplink> = .None, portrait_header: Vec<u8> = [], portrait_at: u64 = 0,
-    buffer: Option<Buffer> = .None, retry_at: u64 = 0, shots: Vec<Shot> = [], plan: Plan = Plan {}, last_show: str = "", show_saved_ms: u64 = 0, show_dirty: bool = false,
+    buffer: Option<Buffer> = .None, extra_buffers: Vec<Buffer> = [], retry_at: u64 = 0, shots: Vec<Shot> = [], plan: Plan = Plan {}, last_show: str = "", show_saved_ms: u64 = 0, show_dirty: bool = false,
     data: isocast.cues.DataStore = isocast.cues.DataStore.new(),
     held: Vec<str> = [], hotkeys: GlobalHotkeysState = GlobalHotkeysState {}, book: Book, cfg: Settings, ctl: isocast.control.Controller, clients: Vec<Client> = [], demand: Demand = Demand {},
     splitting: Option<(u64, str)> = .None,
@@ -70,6 +70,7 @@ priv struct Server {
 priv fn queue(mut s: Server, client: u64, text: str) {
     if text.is_empty() { return }
     if ws_capture_reply(mut s, client, text) { return }
+    diag_observe_reply(mut s, client, text)
     let .Some(i) = (s.clients.find_index { peer => peer.fd == client }) else { return }
     if s.clients[i].drop { return }
     if s.clients[i].frame_epoch != 0 { s.clients[i].frame_started = true }
@@ -159,6 +160,7 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
                 let _ = Host.os_rpc("sync_vst3", json)
                 sync_zoom_bits(mut s)
                 s.demand.version += 1
+                invalidate_stale_stream_headers(mut s)
                 sync_data_demand_for_setup(mut s)
                 s.engine_retry_at = 0
                 s.engine_retry_step = 0
@@ -373,6 +375,7 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
         }
     }
     queue_events(mut s, delivery.events)
+    diag_observe_events(mut s, delivery.events)
     ws_observe_events(mut s, delivery.events)
     fence_inputs(mut s)
     s.demand.revision = s.ctl.revision
@@ -537,6 +540,7 @@ priv struct Showing { peer: u64, epoch: u64, on: bool, when: u64, text: str, cam
 
 priv fn message(mut s: Server, msg: Notice)
     needs { Host, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    diag_observe_notice(mut s, msg)
     match msg {
         .DiskLow => {
             if s.demand.record {
@@ -845,7 +849,7 @@ priv fn validate_start(mut s: Server, req: isocast.proto.Request, caller: isocas
             if named_extra_canvas_count(preview.setup) > isocast.proto.MAX_EXTRA_CANVASES {
                 fail fault("canvases: at most ${isocast.proto.MAX_EXTRA_CANVASES} canvases besides main")
             }
-            let (vsess, asess) = count_encoder_sessions(preview.setup, s.cfg.os, active_monitors, true, s.demand.broadcast, s.demand.replaying, s.net.owned_canvases, 0u16, 0u16, true, has_explicit_vertical_scene(preview), s.net.routes.view_of(), [], s.portrait.is_some())
+            let (vsess, asess) = count_encoder_sessions_for(preview.setup, s.cfg.os, active_monitors, true, s.demand.broadcast, s.demand.replaying, s.net.owned_canvases, 0u16, 0u16, true, has_explicit_vertical_scene(preview), s.net.routes.view_of(), [], s.portrait.is_some(), s.buffer, s.extra_buffers.view_of(), "", 0u16)
             let sessions = vsess + asess
             if s.cfg.os == "windows" && sessions > MAX_ENCODER_SESSIONS {
                 fail fault("recording: requires $sessions encoder sessions (maximum $MAX_ENCODER_SESSIONS); reduce ISO files, canvas streams, monitors or ISO audio tracks")
@@ -1011,10 +1015,13 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
     let .Some(peer) = (s.clients.find_index { c => c.fd == id }) else { return }
     if !s.clients[peer].remote && ring_control(mut s, id, line) { return }
     let req = isocast.proto.parse_request(line) catch { err => {
+        diag_log_parse_error(mut s, id, line.len(), err.code)
         queue(mut s, id, isocast.proto.failure(.Null, isocast.proto.RpcError { code: err.code, message: scrub(s, err.message) }))
         return
     } }
     req.client_id = id
+    diag_begin_rpc(mut s, id, req)
+    defer diag_finish_rpc(mut s)
     let caller = isocast.proto.attributed(.LocalPerson { by: "local" }, req.by)
     if !(caller is .LocalPerson { .. }) { s.clients[peer].restricted = true }
     if s.clients[peer].remote {
@@ -1102,8 +1109,8 @@ priv fn shutdown_busy(s: Server) -> Option<str> {
     if s.demand.camera_out.generation != 0 {
         return .Some("feeding the virtual camera (a call may be using it); stop it first (`isocast vcam stop`, or MCP's virtual_camera_stop)")
     }
-    if s.demand.replaying || s.buffer.is_some() || !s.replay_saves.is_empty() {
-        return .Some("keeping a replay buffer; save it if needed, then stop it (`isocast replay stop`, or call `replay_stop`)")
+    if replay_active(s) || !s.replay_saves.is_empty() {
+        return .Some("keeping a replay buffer; save it if needed, then stop it (${replay_stop_hint(s)})")
     }
     if s.upload.encoding || s.upload.pending.is_some() {
         if s.upload.pending is .Some(call) && call.req.method == "speed_test" {
@@ -1280,6 +1287,7 @@ priv fn dispatch_request(
     if req.method == "init_setup" { refresh_inventory_if_stale(mut s) }
     let tick = command_tick(mut s, req.method)
     let imported: Vec<SrtSecret> = []
+    let plan_patch_problems: Vec<isocast.proto.Problem> = []
     defer wipe_srt(mut imported)
     if (req.method == "apply" || req.method == "apply_checked" || req.method == "plan") && srt_options(req.params) {
         if scope != 0 || !(caller is .LocalPerson { .. }) {
@@ -1292,6 +1300,11 @@ priv fn dispatch_request(
         let full = isocast.proto.get(req.params, "setup")
         if patch.is_null() != full.is_null() {
             let doc = if patch.is_null() { full.clone() } else { isocast.proto.setup_patch(s.ctl.setup.raw, patch) }
+            if req.method == "plan" && !patch.is_null() {
+                plan_patch_problems = isocast.proto.check_unique_keys_doc(doc)
+                let cap = isocast.proto.MAX_MISSING_REMOVALS.saturating_sub(plan_patch_problems.len())
+                for mp in isocast.proto.missing_removals_limit(s.ctl.setup.raw, patch, cap) { plan_patch_problems.push(mp.clone()) }
+            }
             let clean = import_srt(doc, mut imported) catch { e => {
                 if hotkey { return .Failed(e) }
                 queue(mut s, id, isocast.proto.failure(req.id, e))
@@ -1463,7 +1476,7 @@ priv fn dispatch_request(
         s.idle_until = 0
         if s.ctl.engine_state is .Stopping { s.ctl.engine_state = .Starting }
     }
-    let book_req = if hotkey && req.method == "replay_save" && s.demand.running && s.buffer.is_some() {
+    let book_req = if hotkey && req.method == "replay_save" && s.demand.running && replay_active_on(s, isocast.proto.text(req.params, "canvas", "main")) {
         let nreq = req.clone()
         nreq.notification = true
         nreq
@@ -1563,6 +1576,16 @@ priv fn dispatch_request(
         if result.is_object() {
             let annotated = annotate_monitor_refusal(s, req.method, req.params,
                 annotate_plugin_filter_reply(s, req.method, req.params, result))
+            if req.method == "plan" && !plan_patch_problems.is_empty() {
+                let probs = isocast.proto.items(isocast.proto.get(annotated, "problems"))
+                for mp in plan_patch_problems {
+                    if probs.len() >= isocast.proto.MAX_MISSING_REMOVALS { break }
+                    if !(probs.any { ex => isocast.proto.text(ex, "path", "") == mp.path && isocast.proto.text(ex, "message", "") == mp.message }) {
+                        probs.push(isocast.proto.object([("path", isocast.proto.string(mp.path)), ("message", isocast.proto.string(mp.message))]))
+                    }
+                }
+                annotated = assigned(annotated, "problems", isocast.proto.array(probs))
+            }
             out.reply = .Immediate(isocast.proto.success(req.id, annotated))
         }
     }

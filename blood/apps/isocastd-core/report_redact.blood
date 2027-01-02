@@ -2,6 +2,10 @@ namespace isocastd_core
 
 priv const MAX_SECRET_BYTES: u64 = 65536
 priv const MAX_PIN_ACCOUNTS: u64 = 256
+priv const MAX_LEARNED_SECRETS: u64 = 512
+priv const MIN_LEARNED_BYTES: u64 = 8
+priv const MAX_LEARNED_BYTES: u64 = 4096
+priv const MAX_LEARN_NODES: u64 = 1024
 
 // Bounded in-memory credential pins for redaction. Each account keeps its
 // current value and up to two recently replaced values in wiped buffers.
@@ -20,6 +24,8 @@ priv struct LiveSecret {
 priv struct CredentialPins {
     accounts: Vec<PinnedAccount> = [],
     live_rtc: Vec<LiveSecret> = [],
+    learned: Vec<secrets.Secret> = [],
+    learned_evictions: u64 = 0,
     overflow: bool = false,
 }
 
@@ -86,7 +92,136 @@ priv fn wipe_pins(mut pins: CredentialPins) {
     pins.accounts.clear()
     for entry in mut pins.live_rtc { entry.value.wipe() }
     pins.live_rtc.clear()
+    for v in mut pins.learned { v.wipe() }
+    pins.learned.clear()
     pins.overflow = false
+}
+
+// Lowercase fixed report entry names, suffixes, JSON keys, and template prose.
+// Learned values matching any substring here are ignored so they can never
+// disable bug-report generation or cached-preview reuse.
+priv const REPORT_FIXED_TEXT_LOWER: str = "issue.md redaction.json environment.json doctor.json build.json status.json diagnostics.json setup.json profile.json library.json devices.json permissions.json plugins.json metrics.jsonl bootstrap.log logs/ manifests/ 00.session.json 01.session.json 02.session.json 03.session.json 04.session.json 05.session.json 06.session.json 07.session.json 08.session.json 09.session.json macos-crashes/ user-00.ips system-00.ips .crash .txt linux-crashes/ plugins/ -previous.log .run .jsonl .crash.json -developer- -native- 0000.jsonl 000000000z isocastd isocast-ui isocast-rune isocast-app isocast-vst3 isocast-vst2 isocast-media isocast-browser 0.0.19 # isocast bug report version: state: prior abnormal launch(es); recent warning/error entries. ## description no description supplied. ## agent triage review metrics.jsonl, logs/, status.json, manifests/ and crash reports in the report's zip. no media is included. no clean-exit marker; sigkill, power loss or a native crash are possible. see macos-crashes or linux-crashes and final log records. schema title versions hardware machine_summary crash_signature retained_rust_crashes native_crashes abnormal_cause last_error last_warning_or_error timeline previous_abnormal what_was_running observed_at report time scene stream outputs last_recording interrupted_recordings last_logged_metrics last_recording_metrics policy hash_paths pseudonyms counts omitted credentials urls paths home devices serials images chat hmac-sha256 with independent random per-report salt credential fields and text, multiline pem blocks, base64 image payloads, chat payloads, window titles, hidden app entries, and http/rtmp/ws/rtsp/srt capability paths removed; serial fields and window lists omitted; home abbreviated; no environment dump or media. strict mode pseudonymizes known device names, ids, models, paths and titles with a fresh per-report hmac-sha256 digest, never exported. linux core dump records keep only process, signal, time, command line, executable, size, package and message lines, without the user id. version commit profile provenance build arch platform gpu backend software_renderer backends video encoder audio machine checks scope machine-only permission: video encoders recording running idle unknown release debug aarch64 x86_64 linux macos windows collection collections profiles folder revision setup restricted for plugin caller [redacted] [image omitted] [chat omitted] [omitted] [nested value omitted] [native text withheld] see status.json see environment.json see metrics.jsonl see diagnostics.json see logs in archive"
+
+priv fn is_learnable_secret(value: str) -> bool {
+    if value.len() < MIN_LEARNED_BYTES || value.len() > MAX_LEARNED_BYTES { return false }
+    let low = std.text.ascii_lower_str(value)
+    defer std.text.zeroize(mut low)
+    if REPORT_FIXED_TEXT_LOWER.contains(low) { return false }
+    true
+}
+
+priv fn needs_json_escape(value: str) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == '"' || b == '\\' || b < 32 { return true }
+    }
+    false
+}
+
+priv fn json_escaped_secret(value: str) -> str {
+    if !needs_json_escape(value) { return "" }
+    let enc = isocast.proto.string(value).encode()
+    defer std.text.zeroize(mut enc)
+    if enc.len() > 2 && enc.byte(0) == '"' && enc.byte(enc.len() - 1) == '"' {
+        return enc[1..(enc.len() - 1)].clone()
+    }
+    ""
+}
+
+priv fn text_contains_seed(text: str, value: str) -> bool {
+    if "[redacted]".contains(value) {
+        count_outside_mask(text, value) > 0
+    } else {
+        text.contains(value)
+    }
+}
+
+// Bounded 512-entry LRU cache of API-learned credential strings (8..=4096 B),
+// kept strictly separate from pinned credentials so API traffic can never
+// evict a pin or trip pins.overflow.
+priv fn learn_credential(mut pins: CredentialPins, value: str) {
+    if !is_learnable_secret(value) { return }
+    for entry in pins.accounts {
+        for v in entry.values { if std.bytes.eq(v.expose(), value) { return } }
+    }
+    for entry in pins.live_rtc {
+        if std.bytes.eq(entry.value.expose(), value) { return }
+    }
+    for i in 0..pins.learned.len() {
+        if std.bytes.eq(pins.learned[i].expose(), value) {
+            if i + 1 < pins.learned.len() {
+                if pins.learned.try_remove(i) is .Some(kept) { pins.learned.push(kept) }
+            }
+            return
+        }
+    }
+    if pins.learned.len() >= MAX_LEARNED_SECRETS {
+        if pins.learned.try_remove(0) is .Some(old) { old.wipe() }
+        pins.learned_evictions = pins.learned_evictions.saturating_add(1)
+    }
+    pins.learned.push(secrets.Secret.new(value))
+}
+
+priv fn learn_from_json(mut pins: CredentialPins, v: std.json.Value, depth: u64, mut budget: u64, skip_top_key: bool) {
+    if depth > 16 || budget == 0 { return }
+    budget -= 1
+    if v is .Object { keys, values } {
+        if skip_top_key {
+            let dkey = isocast.proto.text(v, "key", "")
+            if !dkey.is_empty() && is_report_sensitive_key(std.text.ascii_lower_str(dkey)) {
+                if isocast.proto.get(v, "value").as_str() is .Some(dv) {
+                    learn_credential(mut pins, dv)
+                }
+            }
+        }
+        for i in 0..keys.len() {
+            if budget == 0 { return }
+            let k = keys.get(i)
+            let low = std.text.ascii_lower_str(k)
+            let child = values.get(i)
+            if low.ends_with("_base64") { continue }
+            if skip_top_key && low == "key" { continue }
+            if is_report_sensitive_key(low) {
+                if child.as_str() is .Some(sv) { learn_credential(mut pins, sv) }
+            } else if child.is_object() || child.is_array() {
+                learn_from_json(mut pins, child, depth + 1, mut budget, false)
+            }
+        }
+    } else if v.is_array() {
+        for item in isocast.proto.items(v) {
+            if budget == 0 { return }
+            if item.is_object() || item.is_array() {
+                learn_from_json(mut pins, item, depth + 1, mut budget, false)
+            }
+        }
+    }
+}
+
+priv fn learn_from_request(mut pins: CredentialPins, method: str, params: std.json.Value) {
+    let budget = MAX_LEARN_NODES
+    let skip_top_key = method is "data_set" | "data_get" | "data_delete"
+    learn_from_json(mut pins, params, 0, mut budget, skip_top_key)
+    if method is "apply" | "apply_checked" | "plan" {
+        for pk in isocast.proto.collect_pasted_keys(isocast.proto.get(params, "setup")) {
+            learn_credential(mut pins, pk)
+        }
+        for pk in isocast.proto.collect_pasted_keys(isocast.proto.get(params, "patch")) {
+            learn_credential(mut pins, pk)
+        }
+    } else if method == "stream_key_set" && params.is_object() {
+        for pk in isocast.proto.collect_pasted_keys(isocast.proto.object([("stream", params.clone())])) {
+            learn_credential(mut pins, pk)
+        }
+    }
+}
+
+priv fn has_multiline_seed(rs: ReportSecrets) -> bool {
+    for seed in rs.seeds {
+        let raw = seed.expose()
+        if raw.len() < 4 { continue }
+        for b in raw { if b == '\n' || b == '\r' { return true } }
+    }
+    false
 }
 
 priv struct ReportSecrets {
@@ -213,8 +348,15 @@ priv fn collect_live_secrets(s: Server, mut rs: ReportSecrets) {
     for entry in s.pins.live_rtc {
         push_report_seed(mut rs, entry.value.expose())
     }
+    for v in s.pins.learned {
+        push_report_seed(mut rs, v.expose())
+    }
     push_report_seed(mut rs, s.key.expose())
     push_report_seed(mut rs, s.ws.password.expose())
+    push_report_seed(mut rs, s.ingest_x.http.token.expose())
+    if !s.ingest_x.http.key.expose().is_empty() {
+        push_binary_key_seeds(mut rs, s.ingest_x.http.key.expose())
+    }
     if s.remote.ticket != [0u8; 16] {
         let hex = std.enc.hex_str(s.remote.ticket)
         defer std.text.zeroize(mut hex)
@@ -253,9 +395,15 @@ priv fn collect_live_secrets(s: Server, mut rs: ReportSecrets) {
     }
     for route in s.net.routes {
         push_report_seed(mut rs, route.key.expose())
+        if isocast.proto.pasted_stream_key(route.spec.service, route.spec.server) is .Some(pk) {
+            push_report_seed(mut rs, pk)
+        }
         if route.srt_out is .Some(o) {
             push_report_seed(mut rs, o.pipe.url.passphrase())
         }
+    }
+    for pk in isocast.proto.collect_pasted_keys(s.ctl.setup.raw) {
+        push_report_seed(mut rs, pk)
     }
     if s.upload.pending is .Some(call) && call.job is .Some(.Upload(job)) {
         push_report_seed(mut rs, job.key)
@@ -352,7 +500,10 @@ priv fn collect_report_secrets(s: Server) -> ReportSecrets needs { std.sys.Fs, s
             if loaded is .Some(text) {
                 if !text.is_empty() {
                     match try std.json.Value.parse(text) {
-                        .Ok(doc) => collect_stream_accounts(doc, mut accounts),
+                        .Ok(doc) => {
+                            collect_stream_accounts(doc, mut accounts)
+                            for pk in isocast.proto.collect_pasted_keys(doc) { push_report_seed(mut rs, pk) }
+                        },
                         .Err(_) => mark_incomplete(mut rs, "saved profile '$label' could not be parsed"),
                     }
                 }
@@ -420,12 +571,20 @@ priv fn scrub_with_report_secrets(rs: ReportSecrets, text: str) -> str {
     for seed in rs.seeds {
         let raw = seed.expose()
         if raw.len() < 4 { continue }
-        if (try std.text.from_utf8_slice(raw)) is .Ok(val) { plain_seeds.push(val) }
+        if (try std.text.from_utf8_slice(raw)) is .Ok(val) {
+            let esc = json_escaped_secret(val)
+            if esc.len() >= 4 && esc != val { plain_seeds.push(esc) }
+            plain_seeds.push(val)
+        }
     }
     for seed in rs.ci_seeds {
         let raw = seed.expose()
         if raw.len() < 4 { continue }
-        if (try std.text.from_utf8_slice(raw)) is .Ok(val) { ci_seeds.push(val) }
+        if (try std.text.from_utf8_slice(raw)) is .Ok(val) {
+            let esc = json_escaped_secret(val)
+            if esc.len() >= 4 && esc != val { ci_seeds.push(esc) }
+            ci_seeds.push(val)
+        }
     }
     let out = redact.scrub_with_seeds(text, plain_seeds, ci_seeds)
     // If the description is valid JSON (including unicode-escaped sensitive keys),
@@ -474,12 +633,10 @@ priv fn contains_any_report_secret(rs: ReportSecrets, text: str) -> bool {
         }
         let value = std.text.from_utf8_slice(raw) ?? continue
         defer std.text.zeroize(mut value)
-        let matched = if "[redacted]".contains(value) {
-            count_outside_mask(text, value) > 0
-        } else {
-            text.contains(value)
-        }
-        if matched { return true }
+        if text_contains_seed(text, value) { return true }
+        let esc = json_escaped_secret(value)
+        defer std.text.zeroize(mut esc)
+        if esc.len() >= 4 && esc != value && text_contains_seed(text, esc) { return true }
     }
     if !rs.ci_seeds.is_empty() {
         let lower = std.text.ascii_lower_str(text)
@@ -491,12 +648,10 @@ priv fn contains_any_report_secret(rs: ReportSecrets, text: str) -> bool {
             }
             let value = std.text.from_utf8_slice(raw) ?? continue
             defer std.text.zeroize(mut value)
-            let matched = if "[redacted]".contains(value) {
-                count_outside_mask(lower, value) > 0
-            } else {
-                lower.contains(value)
-            }
-            if matched { return true }
+            if text_contains_seed(lower, value) { return true }
+            let esc = json_escaped_secret(value)
+            defer std.text.zeroize(mut esc)
+            if esc.len() >= 4 && esc != value && text_contains_seed(lower, esc) { return true }
         }
     }
     false
@@ -662,4 +817,45 @@ test "device-code activation user_code is redacted while active and after cancel
         let after = scrub_with_report_secrets(rs2, "cancelled WXYZ-1234 and wxyz-1234")
         assert !after.contains("WXYZ-1234") && !after.contains("wxyz-1234")
     }
+}
+
+test "API-learned credential cache is bounded at 512 LRU, ignores <8 and >4096, and never evicts pins" {
+    let pins = CredentialPins {}
+    defer wipe_pins(mut pins)
+    pin_credential(mut pins, "main", "pinned-stream-secret-0001")
+    learn_credential(mut pins, "short7")
+    learn_credential(mut pins, "X".repeat(4097))
+    learn_credential(mut pins, "[redacted]")
+    assert pins.learned.is_empty() && pins.learned_evictions == 0
+    for i in 0u64..515 {
+        learn_credential(mut pins, "learned-opaque-secret-$i")
+    }
+    assert pins.learned.len() == 512 && pins.learned_evictions == 3 && !pins.overflow
+    assert pins.accounts.len() == 1 && std.bytes.eq(pins.accounts[0].values[0].expose(), "pinned-stream-secret-0001")
+    let ds = std.json.Value.parse(r#"{"values":{"api_key":"opaque-from-data-set-42","note":"opaque-from-data-set-42"}}"#)?
+    learn_from_request(mut pins, "data_set", ds)
+    let pasted_tok = "pasted-preset-tok-7788"
+    let ap = std.json.Value.parse("{\"patch\":{\"stream\":{\"service\":\"twitch\",\"server\":\"rtmps://live.twitch.tv/app/$pasted_tok\"}}}")?
+    learn_from_request(mut pins, "apply", ap)
+    let rs = ReportSecrets {}
+    defer wipe_report_secrets(mut rs)
+    for v in pins.learned { push_report_seed(mut rs, v.expose()) }
+    assert scrub_with_report_secrets(rs, "echo opaque-from-data-set-42") == "echo [redacted]"
+    assert scrub_with_report_secrets(rs, "echo $pasted_tok") == "echo [redacted]"
+    assert scrub_with_report_secrets(rs, "echo learned-opaque-secret-0") == "echo learned-opaque-secret-0"
+    assert scrub_with_report_secrets(rs, "echo learned-opaque-secret-514") == "echo [redacted]"
+    // Fixed entry names and template literals are never learned.
+    for fixed in ["ISSUE.md", "REDACTION.json", "diagnostics.json", "Isocast bug report", "isocastd", "No media is included."] {
+        assert !is_learnable_secret(fixed)
+    }
+    // JSON-escaped secrets are matched during both scrubbing and verification.
+    let esc_rs = ReportSecrets {}
+    defer wipe_report_secrets(mut esc_rs)
+    push_report_seed(mut esc_rs, "violet\"ridge84")
+    push_report_seed(mut esc_rs, "slash\\secret99")
+    let serialized = "{\"note\":\"violet\\\"ridge84 and slash\\\\secret99\"}"
+    assert contains_any_report_secret(esc_rs, serialized)
+    let cleaned_ser = scrub_with_report_secrets(esc_rs, serialized)
+    assert !contains_any_report_secret(esc_rs, cleaned_ser)
+    assert (try std.json.Value.parse(cleaned_ser)).is_ok()
 }

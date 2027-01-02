@@ -1,0 +1,190 @@
+namespace isocast.proto
+
+/// The fixed RTMP application name for a preset streaming service, or `""`
+/// for `custom` and unknown services. Matches Rust `StreamService::app`.
+pub fn preset_stream_app(service: str) -> str {
+    match service {
+        "twitch" | "kick" => "app",
+        "youtube" => "live2",
+        "facebook" => "rtmp",
+        _ => "",
+    }
+}
+
+/// What follows a preset service's application in `server` (for example
+/// `.../app/<key>`): most likely a stream key pasted with the server URL.
+/// Returns `.None` for `custom` servers or URLs without a trailing segment.
+pub fn pasted_stream_key(service: str, server: str) -> Option<str> {
+    let app = preset_stream_app(service)
+    if app.is_empty() || server.is_empty() { return .None }
+    let trimmed = server.trim()
+    let scheme = trimmed.split_once("://") ?? return .None
+    let proto = scheme.before.ascii_lower_str()
+    if proto != "rtmp" && proto != "rtmps" { return .None }
+    // Match Rust ServerUrl::parse + pasted_key_in: require '/' before any '?'
+    // or '#', and keep query/fragment inside the returned tail so keys with
+    // query tokens (e.g. Facebook Live or `.../app/?key=...`) are scrubbed.
+    let parts = scheme.after.split_once("/") ?? return .None
+    if parts.before.is_empty() || parts.before.contains("?") || parts.before.contains("#") { return .None }
+    let clean = parts.after.trim_matches("/")
+    let prefix = "$app/"
+    let tail = clean.strip_prefix(prefix) ?? return .None
+    if tail.is_empty() { return .None }
+    .Some(tail.clone())
+}
+
+/// Return `server` with any pasted preset stream key (and trailing query or
+/// fragment) removed, leaving `scheme://host/app`.
+pub fn strip_pasted_stream_key(service: str, server: str) -> str {
+    let app = preset_stream_app(service)
+    if app.is_empty() || pasted_stream_key(service, server).is_none() { return server.clone() }
+    let trimmed = server.trim()
+    let scheme = trimmed.split_once("://") ?? return server.clone()
+    let parts = scheme.after.split_once("/") ?? return server.clone()
+    "${scheme.before}://${parts.before}/$app"
+}
+
+/// Validation message for a pasted preset stream key. Never echoes the key
+/// or any `user:pass@` authority component.
+pub fn pasted_key_message(service: str, server: str) -> str {
+    let app = preset_stream_app(service)
+    let alone = strip_pasted_stream_key(service, server)
+    let has_userinfo = if (try server.trim().split_once("://")) is .Ok(sc) {
+        let auth = if (try sc.after.split_once("/")) is .Ok(p) { p.before } else { sc.after }
+        auth.contains("@")
+    } else { alone.contains("@") }
+    if has_userinfo || alone.contains("@") {
+        return "this looks like it has the stream key after /$app/; give the server alone (without credentials or stream key) and keep the key in the credential store with `isocast stream key set`"
+    }
+    "this looks like it has the stream key after /$app/; give the server alone ($alone) and keep the key in the credential store with `isocast stream key set`"
+}
+
+priv fn is_known_stream_service(svc: str) -> bool {
+    svc == "twitch" || svc == "kick" || svc == "youtube" || svc == "facebook" || svc == "custom"
+}
+
+priv fn push_pasted_for_entry(svc: str, srv: str, mut out: Vec<str>) {
+    if srv.is_empty() { return }
+    if is_known_stream_service(svc) {
+        if pasted_stream_key(svc, srv) is .Some(k) && !out.contains(k) { out.push(k) }
+        return
+    }
+    // Match Rust collect_raw_stream_secrets: when `service` is absent or
+    // invalid in a proposed setup, probe every preset service.
+    for cand in ["twitch", "kick", "youtube", "facebook"] {
+        if pasted_stream_key(cand, srv) is .Some(k) && !out.contains(k) { out.push(k) }
+    }
+}
+
+priv fn push_pasted_from_stream(v: std.json.Value, mut out: Vec<str>) {
+    if !v.is_object() { return }
+    push_pasted_for_entry(text(v, "service", ""), text(v, "server", ""), mut out)
+    for d in items(get(v, "destinations")) {
+        push_pasted_for_entry(text(d, "service", ""), text(d, "server", ""), mut out)
+    }
+}
+
+/// Collect every pasted preset stream key across `stream`, `vertical.stream`
+/// and `canvases[].stream`, sorted longest-first for safe replacement.
+pub fn collect_pasted_keys(doc: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if !doc.is_object() { return out }
+    push_pasted_from_stream(get(doc, "stream"), mut out)
+    let vert = get(doc, "vertical")
+    if vert.is_object() { push_pasted_from_stream(get(vert, "stream"), mut out) }
+    for c in items(get(doc, "canvases")) {
+        push_pasted_from_stream(get(c, "stream"), mut out)
+    }
+    out.sort_by_key { k => 0i64 - k.len().to_i64() }
+    out
+}
+
+pub fn redact_pasted_text(s: str, keys: [str]) -> str {
+    if keys.is_empty() || s.is_empty() { return s.clone() }
+    let out = s.clone()
+    for k in keys {
+        if !k.is_empty() && out.contains(k) {
+            out = out.replace(k, "<stream key>")
+        }
+    }
+    out
+}
+
+pub fn redact_pasted_value(v: std.json.Value, keys: [str]) -> std.json.Value {
+    if keys.is_empty() { return v.clone() }
+    match v {
+        .Str { value } => string(redact_pasted_text(value, keys)),
+        .List { items: xs } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..xs.len() { out.push(redact_pasted_value(xs.get(i), keys)) }
+            array(out)
+        },
+        .Object { keys: ks, values: vs } => {
+            let out = std.json.object()
+            for i in 0..ks.len() { out.push(ks.get(i), redact_pasted_value(vs.get(i), keys)) }
+            out.finish()
+        },
+        _ => v.clone(),
+    }
+}
+
+test "pasted preset stream keys are detected, refused without echoing, and stripped from saved setups" {
+    let secret = "sk_canary_secret_value"
+    assert pasted_stream_key("twitch", "rtmps://live.twitch.tv/app/$secret") == .Some(secret.clone())
+    assert pasted_stream_key("kick", "rtmps://fa.global-contribute.live-video.net/app/$secret") == .Some(secret.clone())
+    assert pasted_stream_key("youtube", "rtmps://a.rtmps.youtube.com/live2/$secret") == .Some(secret.clone())
+    assert pasted_stream_key("facebook", "rtmps://rtmp-api.facebook.com/rtmp/$secret") == .Some(secret.clone())
+    assert pasted_stream_key("twitch", "rtmps://live.twitch.tv/app").is_none()
+    assert pasted_stream_key("twitch", "rtmps://live.twitch.tv/app/").is_none()
+    assert pasted_stream_key("youtube", "rtmps://a.rtmps.youtube.com/live2?backup=1").is_none()
+    assert pasted_stream_key("custom", "rtmp://host/live/sub").is_none()
+    assert strip_pasted_stream_key("twitch", "rtmps://live.twitch.tv/app/$secret") == "rtmps://live.twitch.tv/app"
+    let msg = pasted_key_message("twitch", "rtmps://live.twitch.tv/app/$secret")
+    assert !msg.contains(secret) && msg.contains("rtmps://live.twitch.tv/app")
+
+    // Validation refuses pasted keys on main, inherited-service destinations, and extra canvases.
+    let doc = parse_json("{\"version\":1,\"name\":\"P\",\"canvas\":{\"width\":640,\"height\":360,\"fps\":30},\"recording\":{\"folder\":\"/r\",\"program\":{\"encoder\":{\"codec\":\"h264\"}}},\"sources\":[],\"scenes\":[{\"id\":\"main\",\"items\":[]}],\"stream\":{\"service\":\"twitch\",\"server\":\"rtmps://live.twitch.tv/app/$secret\",\"destinations\":[{\"id\":\"d2\",\"server\":\"rtmps://live.twitch.tv/app/dest_secret_tok\"}]},\"vertical\":{\"width\":360,\"height\":640,\"stream\":{\"service\":\"youtube\",\"server\":\"rtmps://a.rtmps.youtube.com/live2/vert_secret_tok\"}}}")?
+    let setup = from_setup(doc)?
+    let probs = validate(setup)
+    assert probs.any { p => p.path == "stream.server" && !p.message.contains(secret) && p.message.contains("/app/") }
+    assert probs.any { p => p.path == "stream.destinations.server" && !p.message.contains("dest_secret_tok") }
+    assert probs.any { p => p.path == "canvases.vertical.stream.server" && !p.message.contains("vert_secret_tok") }
+
+    // Saved setups strip pasted keys so they load cleanly without leaking.
+    let loaded = from_setup(saved_setup(doc))?
+    let loaded_probs = validate_edit(loaded, loaded)
+    assert loaded_probs.is_empty()
+    let encoded = setup_result(loaded).encode()
+    assert !encoded.contains(secret) && !encoded.contains("dest_secret_tok") && !encoded.contains("vert_secret_tok")
+    assert loaded.stream.server == "rtmps://live.twitch.tv/app"
+
+    // plan_result_with_notes scrubs pasted keys from setup, changes, and problems.
+    let base = from_setup(parse_json("{\"version\":1,\"name\":\"P\",\"canvas\":{\"width\":640,\"height\":360,\"fps\":30},\"recording\":{\"folder\":\"/r\",\"program\":{\"encoder\":{\"codec\":\"h264\"}}},\"sources\":[],\"scenes\":[{\"id\":\"main\",\"items\":[]}]}")?)?
+    let changes = diff(base, setup)
+    let plan = plan_result_with_notes(setup, 0, changes, probs, []).encode()
+    assert !plan.contains(secret) && !plan.contains("dest_secret_tok") && !plan.contains("vert_secret_tok")
+}
+
+test "pasted stream keys keep query/fragment, probe missing service, and hide userinfo" {
+    assert pasted_stream_key("facebook", "rtmps://rtmp-api.facebook.com/rtmp/FB-12345?s_bl=1&a=TOK_SECRET") == .Some("FB-12345?s_bl=1&a=TOK_SECRET")
+    assert pasted_stream_key("twitch", "rtmps://live.twitch.tv/app/?key=Q_SECRET") == .Some("?key=Q_SECRET")
+    assert pasted_stream_key("twitch", "rtmps://live.twitch.tv/app/K#FRAG_SECRET") == .Some("K#FRAG_SECRET")
+    assert pasted_stream_key("twitch", "rtmps://live.twitch.tv?x=1/app/K").is_none()
+    assert pasted_stream_key("twitch", "rtmps://live.twitch.tv#x/app/K").is_none()
+    assert pasted_stream_key("youtube", "rtmps://a.rtmps.youtube.com/live2?backup=1").is_none()
+    assert strip_pasted_stream_key("facebook", "rtmps://rtmp-api.facebook.com/rtmp/FB-12345?s_bl=1&a=TOK_SECRET") == "rtmps://rtmp-api.facebook.com/rtmp"
+    assert strip_pasted_stream_key("twitch", "rtmps://live.twitch.tv/app/?key=Q_SECRET") == "rtmps://live.twitch.tv/app"
+
+    // Userinfo guard in pasted_key_message.
+    let umsg = pasted_key_message("twitch", "rtmps://alice:pw_secret@live.twitch.tv/app/k_secret")
+    assert !umsg.contains("alice") && !umsg.contains("pw_secret") && !umsg.contains("k_secret") && !umsg.contains("@")
+
+    // Missing or invalid service probes all preset services during plan scrubbing.
+    let doc = parse_json(r#"{"version":1,"name":"P","canvas":{"width":640,"height":360,"fps":30},"recording":{"folder":"/r","program":{"encoder":{"codec":"h264"}}},"sources":[],"scenes":[{"id":"main","items":[]}],"stream":{"server":"rtmps://live.twitch.tv/app/NOSVC_SECRET","destinations":[{"id":"fb","service":"bogus","server":"rtmps://rtmp-api.facebook.com/rtmp/FB-9?a=BADSVC_TOK"}]}}"#)?
+    let keys = collect_pasted_keys(doc)
+    assert keys.contains("NOSVC_SECRET") && keys.contains("FB-9?a=BADSVC_TOK")
+    let base = from_setup(parse_json(r#"{"version":1,"name":"P","canvas":{"width":640,"height":360,"fps":30},"recording":{"folder":"/r","program":{"encoder":{"codec":"h264"}}},"sources":[],"scenes":[{"id":"main","items":[]}]}"#)?)?
+    let setup = from_setup(doc)?
+    let plan = plan_result_with_notes(setup, 0, diff(base, setup), validate(setup), []).encode()
+    assert !plan.contains("NOSVC_SECRET") && !plan.contains("BADSVC_TOK")
+}
