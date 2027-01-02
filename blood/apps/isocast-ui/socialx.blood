@@ -20,6 +20,9 @@ pub struct SocialState {
     pub accounts_error: str = "",
     pub hydrated: Vec<str> = [],
     pub sync_quiet: bool = false,
+    pub pick_provider: str = "",
+    pub pick_prev_bid: str = "",
+    pub pick_resync: str = "",
     pub poll_cursor: u64 = 0,
     pub setting_up: str = "",
     pub ingest_pick: str = "",
@@ -613,33 +616,77 @@ priv fn social_reply(mut m: Model, mut out: Vec<Cmd>, _id: u64, method: str, v: 
             }
             m.socialx.accounts_error = ""
             apply_accounts(mut m, result)
+            if !m.socialx.pick_resync.is_empty() {
+                let rs = std.mem.take(mut m.socialx.pick_resync)
+                if (m.accounts.find_index { a => site_key(a.provider) == rs }) is .Some(k) && m.accounts[k].connected {
+                    m.accounts[k].place = ""
+                    if m.accounts[k].title.is_empty() {
+                        m.accounts[k].title = m.accounts[k].info.title.clone()
+                    }
+                    let bid = m.accounts[k].broadcast_id.clone()
+                    if !bid.is_empty() && (m.accounts[k].broadcasts.find_index { b => b.id == bid }) is .Some(bi) {
+                        if m.accounts[k].title.is_empty() { m.accounts[k].title = m.accounts[k].broadcasts[bi].title.clone() }
+                        if m.accounts[k].chat_channel.is_empty() { m.accounts[k].chat_channel = m.accounts[k].broadcasts[bi].live_chat_id.clone() }
+                    }
+                }
+            }
             social_sync_account_chat(mut m)
             social_hydrate_next(mut m, mut out)
             true
         }
         "account_sync" => {
             let quiet = m.socialx.sync_quiet
+            let pick_site = std.mem.take(mut m.socialx.pick_provider)
+            let was_pick = !pick_site.is_empty()
+            let prev_bid = std.mem.take(mut m.socialx.pick_prev_bid)
             m.socialx.sync_quiet = false
+            let target_ix = if was_pick {
+                (m.accounts.find_index { a => site_key(a.provider) == pick_site }) ?? m.accounts.len()
+            } else { m.account_at }
             if !err.is_null() {
                 let msg = isocast.proto.text(err, "message", "")
-                if quiet && msg.contains("finish or cancel") {
-                    if m.account_at < m.accounts.len() { m.accounts[m.account_at].state = "" }
+                if quiet && !was_pick && msg.contains("finish or cancel") {
+                    if target_ix < m.accounts.len() { m.accounts[target_ix].state = "" }
                     return true
                 }
-                account_failed(mut m, social_clean_err(method, err))
+                let why = social_clean_err(method, err)
+                if was_pick {
+                    if target_ix < m.accounts.len() {
+                        m.accounts[target_ix].broadcast_id = prev_bid
+                        m.accounts[target_ix].place = ""
+                        m.accounts[target_ix].title = ""
+                        m.accounts[target_ix].chat_channel = ""
+                        m.accounts[target_ix].stream_ready = false
+                        m.accounts[target_ix].state = ""
+                        m.accounts[target_ix].failed = social_cap_first(why)
+                    }
+                    m.socialx.pick_resync = pick_site
+                } else {
+                    account_failed(mut m, why)
+                }
+                if m.mode is .Live {
+                    ask_accounts(mut m, mut out)
+                    ask(mut m, mut out, "status")
+                }
                 return true
             }
-            if m.account_at < m.accounts.len() {
-                m.accounts[m.account_at].state = ""
-                m.accounts[m.account_at].failed = ""
-                if !quiet {
-                    m.note = "Updated ${provider_name(m.accounts[m.account_at].provider)}"
+            let was_ready = if target_ix < m.accounts.len() { m.accounts[target_ix].stream_ready } else { false }
+            let was_bid = if target_ix < m.accounts.len() { m.accounts[target_ix].broadcast_id.clone() } else { "" }
+            if target_ix < m.accounts.len() {
+                m.accounts[target_ix].state = ""
+                m.accounts[target_ix].failed = ""
+                if !quiet && !was_pick {
+                    m.note = "Updated ${provider_name(m.accounts[target_ix].provider)}"
                 }
             }
             let row = isocast.proto.get(result, "account")
             if row.is_object() {
                 apply_accounts(mut m, row)
                 social_sync_account_chat(mut m)
+                if m.mode is .Live && target_ix < m.accounts.len() &&
+                    (was_pick || m.accounts[target_ix].stream_ready != was_ready || m.accounts[target_ix].broadcast_id != was_bid) {
+                    ask(mut m, mut out, "status")
+                }
                 social_hydrate_next(mut m, mut out)
             } else {
                 ask_accounts(mut m, mut out)
@@ -650,12 +697,16 @@ priv fn social_reply(mut m: Model, mut out: Vec<Cmd>, _id: u64, method: str, v: 
             m.socialx.setting_up = ""
             if !err.is_null() {
                 account_failed(mut m, social_clean_err(method, err))
+                if m.mode is .Live {
+                    ask_accounts(mut m, mut out)
+                    ask(mut m, mut out, "status")
+                }
                 return true
             }
             if m.account_at < m.accounts.len() {
                 m.accounts[m.account_at].state = ""
                 m.accounts[m.account_at].failed = ""
-                m.accounts[m.account_at].stream_ready = true
+                m.accounts[m.account_at].stream_ready = isocast.proto.flag(result, "configured", false)
                 m.accounts[m.account_at].ingests = social_parse_ingests(isocast.proto.get(result, "ingests"))
                 m.note = "Streaming set up for ${provider_name(m.accounts[m.account_at].provider)}"
             }
@@ -808,16 +859,32 @@ priv fn social_put(mut m: Model, mut out: Vec<Cmd>, rest: str, value: std.json.V
         let i = std.num.parse_u64(rest[10..rest.len()]) ?? return
         if i >= m.accounts.len() { return }
         let bid = plain(value)
-        m.accounts[i].place = bid.clone()
+        if m.mode is .Live {
+            if !m.ready() || !m.can("account_sync") || !m.accounts[i].connected { return }
+            if social_account_busy(m) {
+                m.note = "Wait for the current account update to finish"
+                return
+            }
+        }
+        let prev = m.accounts[i].broadcast_id.clone()
+        // Keep `place` for unsent typed broadcast IDs; committed picker
+        // selections follow the engine's authoritative `broadcast_id`.
+        m.accounts[i].place = ""
         m.accounts[i].broadcast_id = bid.clone()
+        if bid != prev { m.accounts[i].stream_ready = false }
         for b in m.accounts[i].broadcasts {
             if b.id == bid {
                 m.accounts[i].title = b.title.clone()
-                if !b.live_chat_id.is_empty() { m.accounts[i].chat_channel = b.live_chat_id.clone() }
+                m.accounts[i].chat_channel = b.live_chat_id.clone()
                 break
             }
         }
-        social_sync_quiet(mut m, mut out, i, bid)
+        if m.mode is .Live {
+            m.socialx.pick_provider = site_key(m.accounts[i].provider)
+            m.socialx.pick_prev_bid = prev
+            m.socialx.pick_resync = ""
+            social_sync_quiet(mut m, mut out, i, bid)
+        }
     }
 }
 
@@ -1041,13 +1108,51 @@ test "social screens lay out cleanly at 1100x680 and channel/overlay/pin actions
     assert m.accounts[yi].broadcast_id == "b1" && m.accounts[yi].place.is_empty()
     let _ = update(mut m, .SocialX(.OpenAccount(yi)))
     assert m.accounts[yi].place.is_empty()
-    let _ = update(mut m, .Form(.Put { to: "socialx:broadcast/$yi", value: js("b2") }))
-    assert m.accounts[yi].place == "b2"
-    apply_accounts(mut m, isocast.proto.parse_json(r#"{"provider":"youtube","configured":true,"connected":true,"status":"connected","broadcast_id":"b2","broadcasts":[{"id":"b2","title":"Two","status":"ready"}]}"#)?)
-    assert m.accounts[yi].place == "b2"
+    let pick1 = update(mut m, .Form(.Put { to: "socialx:broadcast/$yi", value: js("b2") }))
+    assert call_of(pick1, "account_sync") && m.accounts[yi].broadcast_id == "b2" && m.accounts[yi].place.is_empty()
+    // A second picker change while account_sync is in flight is rejected without changing selection.
+    let busy_pick = update(mut m, .Form(.Put { to: "socialx:broadcast/$yi", value: js("b1") }))
+    assert !call_of(busy_pick, "account_sync") && m.accounts[yi].broadcast_id == "b2" && m.accounts[yi].place.is_empty()
+    let s1 = m.pending[m.pending.len() - 1].id
+    let _ = update(mut m, .Reply("{\"id\":$s1,\"result\":{\"synced\":true,\"provider\":\"youtube\",\"account\":{\"provider\":\"youtube\",\"configured\":true,\"connected\":true,\"status\":\"connected\",\"broadcast_id\":\"b2\",\"stream_configured\":false,\"broadcasts\":[{\"id\":\"b2\",\"title\":\"Two\",\"status\":\"ready\"}]}}}"))
+    assert m.accounts[yi].broadcast_id == "b2" && m.accounts[yi].place.is_empty() && !m.accounts[yi].stream_ready_for_pick()
+    // A typed place draft is cleared when it disappears from the broadcast list.
+    let _ = update(mut m, .Form(.Typed { to: "account:$yi/place", text: "b2" }))
     apply_accounts(mut m, isocast.proto.parse_json(r#"{"provider":"youtube","configured":true,"connected":true,"status":"connected","broadcast_id":"b3","broadcasts":[{"id":"b3","title":"Three","status":"ready"}]}"#)?)
-    assert m.accounts[yi].place.is_empty()
-    let _ = update(mut m, .Form(.Put { to: "socialx:broadcast/$yi", value: js("b3") }))
+    assert m.accounts[yi].place.is_empty() && m.accounts[yi].broadcast_id == "b3"
+    let _ = update(mut m, .Form(.Typed { to: "account:$yi/place", text: "b3" }))
     apply_accounts(mut m, isocast.proto.parse_json(r#"{"provider":"youtube","configured":true,"connected":true,"status":"connected","broadcast_id":"","broadcasts":[]}"#)?)
     assert m.accounts[yi].place.is_empty()
+    // Stream readiness drops when switching broadcasts, typing another broadcast ID, switching accounts, or signing out;
+    // a failed picker sync reverts the displayed selection and refreshes account_status.
+    apply_accounts(mut m, isocast.proto.parse_json(r#"{"provider":"youtube","configured":true,"connected":true,"status":"connected","id":"ch1","broadcast_id":"b1","stream_configured":true,"broadcasts":[{"id":"b1","title":"One","status":"ready"},{"id":"b2","title":"Two","status":"ready"}]}"#)?)
+    assert m.accounts[yi].stream_ready_for_pick()
+    let _ = update(mut m, .Form(.Typed { to: "account:$yi/place", text: "b2" }))
+    assert !m.accounts[yi].stream_ready_for_pick()
+    let _ = update(mut m, .Form(.Typed { to: "account:$yi/place", text: "" }))
+    assert m.accounts[yi].stream_ready_for_pick()
+    let pick3 = update(mut m, .Form(.Put { to: "socialx:broadcast/$yi", value: js("b2") }))
+    assert call_of(pick3, "account_sync") && !m.accounts[yi].stream_ready && !m.accounts[yi].stream_ready_for_pick()
+    let s3 = m.pending[m.pending.len() - 1].id
+    // Even if account_at shifts to another provider while the pick is in flight,
+    // failure targets YouTube, clears optimistic state, and resyncs to the engine's
+    // committed broadcast (e.g. when a later video-metadata stage failed).
+    let ti = (m.accounts.find_index { a => a.provider is .Twitch }) ?? 0
+    m.account_at = ti
+    m.accounts[ti].failed = ""
+    let fail_cmds = update(mut m, .Reply("{\"id\":$s3,\"error\":{\"code\":-32000,\"message\":\"account: provider request failed\"}}"))
+    assert m.accounts[ti].failed.is_empty()
+    assert m.accounts[yi].broadcast_id == "b1" && m.accounts[yi].place.is_empty() && !m.accounts[yi].stream_ready
+    assert m.accounts[yi].said().1 && call_of(fail_cmds, "account_status")
+    let st_ix = (m.pending.find_index { p => p.method == "account_status" }) ?? 0
+    let st_id = m.pending[st_ix].id
+    let _ = update(mut m, .Reply("{\"id\":$st_id,\"result\":{\"accounts\":[{\"provider\":\"youtube\",\"configured\":true,\"connected\":true,\"status\":\"failed\",\"error\":\"provider request failed\",\"id\":\"ch1\",\"broadcast_id\":\"b2\",\"title\":\"Two\",\"chat_channel\":\"lc-2\",\"stream_configured\":false,\"broadcasts\":[{\"id\":\"b1\",\"title\":\"One\",\"status\":\"ready\"},{\"id\":\"b2\",\"title\":\"Two\",\"status\":\"ready\",\"live_chat_id\":\"lc-2\"}]}]}}"))
+    assert m.accounts[yi].broadcast_id == "b2" && m.accounts[yi].place.is_empty()
+    assert m.accounts[yi].title == "Two" && m.accounts[yi].chat_channel == "lc-2" && !m.accounts[yi].stream_ready_for_pick()
+    apply_accounts(mut m, isocast.proto.parse_json(r#"{"provider":"youtube","configured":true,"connected":true,"status":"connected","id":"ch1","broadcast_id":"b2","stream_configured":true}"#)?)
+    assert m.accounts[yi].stream_ready_for_pick()
+    apply_accounts(mut m, isocast.proto.parse_json(r#"{"provider":"youtube","configured":true,"connected":true,"status":"connected","id":"ch2","broadcast_id":"b2"}"#)?)
+    assert !m.accounts[yi].stream_ready && !m.accounts[yi].stream_ready_for_pick()
+    apply_accounts(mut m, isocast.proto.parse_json(r#"{"provider":"youtube","configured":true,"connected":false,"status":"disconnected","stream_configured":false}"#)?)
+    assert !m.accounts[yi].stream_ready && !m.accounts[yi].stream_ready_for_pick()
 }

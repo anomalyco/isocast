@@ -594,6 +594,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
     let delay = completion_delay(cfg.gpu_fault)
     let born = Host.wall()
     let holding = false
+    let mon_pub = MonitorPub {}
     // A control edit may land during warm-up. Compare
     // even slot zero against the revision captured alongside the setup.
     let retained: Vec<Option<u64>> = []
@@ -1075,9 +1076,9 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         wasm_d.live = has_live_bus
         wasm_d.vod = has_vod_bus
         let floor_frame = if slot == 0 { 0i64 } else { std.num.max(0i64, (std.num.max(due, ticks()) - clock.origin) / 2940) }
-        sync_mixer_capture_floors(mut mix, rec_d, route.disk, floor_frame)
-        sync_mixer_capture_floors(mut air, live_d, has_live_bus, floor_frame)
-        sync_mixer_capture_floors(mut clean, vod_d, has_vod_bus, floor_frame)
+        sync_bus_capture_floors(mut mix, rec_d, if route.disk { rec_canvases } else { 0u16 }, false, floor_frame)
+        sync_bus_capture_floors(mut air, live_d, live_canvases, false, floor_frame)
+        sync_bus_capture_floors(mut clean, vod_d, vod_canvases, true, floor_frame)
         sync_mixer_capture_floors(mut voices, d, d.remote > 0, floor_frame)
         sync_mixer_capture_floors(mut pub_feed, wasm_d, route.disk || has_live_bus || has_vod_bus || d.remote > 0, floor_frame)
         publish_vst_demand(mix, rec_d, air, live_d, clean, vod_d, local, voices, d,
@@ -1085,6 +1086,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         wasm_step(b.wasm, setup, wasm_d, fps, !retained.is_empty(), active, route.disk, has_live_bus, listening, sides,
             mut pub_feed, mut iso_feed, mut mix, mut air, mut clean, mut local, mut voices)
         fence_wasm_canvas_privacy_at(b.wasm, mix, d, pub_canvases, listening, mut bank, floor_frame)
+        fence_wasm_vod_privacy_at(b.wasm, mut clean, mix, d, pub_canvases, vod_canvases, listening, mut bank, floor_frame)
         let live_extra = std.num.min(MAX_LIVE_COMP, std.num.max(live_lead(mix, wasm_d), wasm_live_lead(mix, wasm_d, fps)))
         let wasm_hold = wasm_hold_frames(b.wasm, fps)
         let wasm_out_hold = wasm_output_hold(b.wasm, fps, has_live_capture(mix, ports))
@@ -1189,15 +1191,17 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         let monitor_hold = std.num.max(live_hold(base_monitor, live_extra, fps), wasm_hold)
         let monitor_end = samples(slot.to_u64()+1, fps).saturating_sub(monitor_hold)
         reconcile_clip_anchors(mut clip_anchors, clips, setup, fps)
+        if d.version != previous.version { clear_output_meters(mut ports) }
         if listening {
             let local_end = capture_ready_end(local, d, ports, monitor_end, false, true, false)
             if local.cursor+8192 < local_end || d.epoch != previous.epoch || d.paused != previous.paused {
                 local.cursor = local_end.saturating_sub(samples(1, fps))
             }
             apply_clip_anchors(mut local, clip_anchors)
-            monitor_sound(b, mut local, d, clock.origin, local_end, mut ports, true)?
+            monitor_sound(b, mut local, d, clock.origin, local_end, mut ports, true, cfg.monitor_silent)?
             observe_clip_anchors(local, mut clip_anchors)
         }
+        if audio { publish_monitor_parity(b, mut ports, d, monitor_hold, cfg.monitor_silent, due.to_u64(), mut mon_pub) }
         if previous.remote > 0 && d.remote == 0 { Host.vst_close(4); clear_vst_privacy_bus(mut voices) }
         if d.remote > 0 {
             let voices_end = capture_ready_end(voices, d, ports, monitor_end, false, false, false)
@@ -1207,7 +1211,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                 voices.opus_cursor = voices.cursor
             }
             apply_clip_anchors(mut voices, clip_anchors)
-            monitor_sound(b, mut voices, d, clock.origin, voices_end, mut ports, false)?
+            monitor_sound(b, mut voices, d, clock.origin, voices_end, mut ports, false, false)?
             observe_clip_anchors(voices, mut clip_anchors)
         }
         let hold = if setup.cover.is_object() { 14400u64 + live_extra } else { latency }

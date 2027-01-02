@@ -54,13 +54,13 @@ typedef struct {
 } Backend;
 
 typedef struct IsoAacDec IsoAacDec;
-typedef void (*IsoPcmSink)(void *, int64_t, const float *, size_t, uint64_t);
+typedef void (*IsoPcmSink)(void *, int64_t, const float *, size_t, int64_t, int64_t, uint64_t);
 extern bool iso_aac_dec_available(void);
 extern IsoAacDec *iso_aac_dec_new(void);
 extern void iso_aac_dec_reset(IsoAacDec *);
 extern void iso_aac_dec_free(IsoAacDec *);
 extern void iso_aac_dec_pump(IsoAacDec *, int64_t, uint64_t, IsoPcmSink, void *);
-extern void iso_aac_dec_push(IsoAacDec *, const uint8_t *, size_t, int64_t, int64_t, uint64_t, IsoPcmSink, void *);
+extern void iso_aac_dec_push(IsoAacDec *, const uint8_t *, size_t, int64_t, int64_t, int64_t, int64_t, uint64_t, IsoPcmSink, void *);
 
 static bool bind_backend(void *ctx, void *lib) {
     if (!lib) return false;
@@ -129,7 +129,7 @@ typedef struct { float l, r; int64_t stamp, arrived_lo, arrived_hi; } Pair;
 typedef struct {
     uint8_t *data;
     size_t len;
-    int64_t pts, arrived;
+    int64_t pts, arrived, rx_lo, rx_hi;
     unsigned kind;
 } Unit;
 
@@ -167,7 +167,7 @@ static void wake(Channel *c) { pthread_cond_signal(&c->wake); }
 typedef struct { uint8_t *p; size_t n; } Set;
 typedef struct {
     Set sets[2];
-    int64_t base, source, abase, audio_next, prev_audio_arrived;
+    int64_t base, source, abase, audio_next, prev_audio_lo, prev_audio_hi;
     uint32_t asource;
     unsigned kind, width, height;
     bool started, has_prev_audio;
@@ -451,13 +451,24 @@ static float clean_sample(float x) {
     return (x == x && x >= -16.0f && x <= 16.0f) ? x : 0.0f;
 }
 
-static void audio_arrival_span(Video *v, int64_t arrived, bool advance, int64_t *lo, int64_t *hi) {
-    *lo = v->has_prev_audio && v->prev_audio_arrived < arrived ? v->prev_audio_arrived : arrived;
-    *hi = v->has_prev_audio && v->prev_audio_arrived > arrived ? v->prev_audio_arrived : arrived;
-    if (advance) {
-        v->prev_audio_arrived = arrived;
-        v->has_prev_audio = true;
+static uint64_t load_u64_be(const uint8_t *p) {
+    uint64_t v = 0;
+    for (unsigned k = 0; k < 8; ++k) v = (v << 8) | (uint64_t)p[k];
+    return v;
+}
+
+static void audio_arrival_span(Video *v, int64_t rx_lo, int64_t rx_hi, int64_t *lo, int64_t *hi) {
+    if (rx_lo <= 0 || rx_hi < rx_lo ||
+        (v->has_prev_audio && (v->prev_audio_lo <= 0 || v->prev_audio_hi < v->prev_audio_lo))) {
+        *lo = -1;
+        *hi = -1;
+    } else {
+        *lo = v->has_prev_audio && v->prev_audio_lo < rx_lo ? v->prev_audio_lo : rx_lo;
+        *hi = v->has_prev_audio && v->prev_audio_hi > rx_hi ? v->prev_audio_hi : rx_hi;
     }
+    v->prev_audio_lo = rx_lo;
+    v->prev_audio_hi = rx_hi;
+    v->has_prev_audio = true;
 }
 
 // Opus RTP uses an independent 48 kHz 32-bit clock (2940 media ticks/sample).
@@ -484,7 +495,7 @@ static void decode_opus(Channel *c, Video *v, Unit u, uint64_t epoch) {
         at = cand;
     }
     int64_t a_lo, a_hi;
-    audio_arrival_span(v, u.arrived, true, &a_lo, &a_hi);
+    audio_arrival_span(v, u.rx_lo, u.rx_hi, &a_lo, &a_hi);
     lock(c);
     if (c->enabled && c->generation == epoch) {
         if (!c->sound) c->sound = calloc(SAMPLES, sizeof(Pair));
@@ -505,10 +516,10 @@ static void decode_opus(Channel *c, Video *v, Unit u, uint64_t epoch) {
     unlock(c);
 }
 
-typedef struct { Channel *c; int64_t *next_pos; int64_t a_lo, a_hi; } PcmCtx;
+typedef struct { Channel *c; int64_t *next_pos; } PcmCtx;
 
 static void publish_pcm_f32(void *raw_ctx, int64_t sample_at, const float *lr,
-                            size_t frames, uint64_t epoch) {
+                            size_t frames, int64_t a_lo, int64_t a_hi, uint64_t epoch) {
     if (!frames) return;
     PcmCtx *ctx = raw_ctx;
     Channel *c = ctx->c;
@@ -522,7 +533,7 @@ static void publish_pcm_f32(void *raw_ctx, int64_t sample_at, const float *lr,
             for (size_t j = 0; j < frames; ++j, ++pos) {
                 if (pos >= 0) {
                     float l = lr[2u * j], r = lr[2u * j + 1u];
-                    c->sound[pos % SAMPLES] = (Pair){isfinite(l) ? l : 0.0f, isfinite(r) ? r : 0.0f, pos + 1, ctx->a_lo, ctx->a_hi};
+                    c->sound[pos % SAMPLES] = (Pair){isfinite(l) ? l : 0.0f, isfinite(r) ? r : 0.0f, pos + 1, a_lo, a_hi};
                 }
             }
             *ctx->next_pos = pos;
@@ -560,7 +571,7 @@ void iso_decode_pcm(uint32_t stream, int64_t pos, float *dst, size_t n) {
     if (stream >= STREAMS || n != 256 || !dst) return;
     Channel *c = &channels[stream];
     lock(c);
-    bool valid = false;
+    bool valid = false, missing = false;
     int64_t lo = INT64_MAX, hi = INT64_MIN;
     if (c->enabled && c->sound) {
         for (int j = 0; j < 128; ++j, ++pos) {
@@ -568,16 +579,21 @@ void iso_decode_pcm(uint32_t stream, int64_t pos, float *dst, size_t n) {
                 Pair f = c->sound[pos % SAMPLES];
                 if (f.stamp == pos + 1) {
                     dst[j] = f.l; dst[j + 128] = f.r;
-                    if (f.arrived_lo < lo) lo = f.arrived_lo;
-                    if (f.arrived_hi > hi) hi = f.arrived_hi;
+                    if (f.arrived_lo <= 0 || f.arrived_hi < f.arrived_lo) {
+                        missing = true;
+                    } else {
+                        if (f.arrived_lo < lo) lo = f.arrived_lo;
+                        if (f.arrived_hi > hi) hi = f.arrived_hi;
+                    }
                     valid = true;
                 }
             }
         }
     }
-    c->pcm_arrived_valid = valid;
-    c->pcm_arrived_lo = valid ? lo : 0;
-    c->pcm_arrived_hi = valid ? hi : 0;
+    bool ok = valid && !missing;
+    c->pcm_arrived_valid = ok;
+    c->pcm_arrived_lo = ok ? lo : 0;
+    c->pcm_arrived_hi = ok ? hi : 0;
     unlock(c);
 }
 
@@ -600,23 +616,19 @@ static void decode_unit(Channel *c, Video *v, Unit u, uint64_t epoch) {
     if (u.kind == 8) { decode_opus(c, v, u, epoch); return; }
     int64_t at = presentation(v, u, c == &channels[0]);
     if (u.kind == 3) {
-        int64_t a_lo, a_hi;
-        audio_arrival_span(v, u.arrived, true, &a_lo, &a_hi);
-        PcmCtx pctx = { c, &v->audio_next, a_lo, a_hi };
+        PcmCtx pctx = { c, &v->audio_next };
         if (!v->aac) v->aac = iso_aac_dec_new();
-        iso_aac_dec_push(v->aac, u.data, u.len, at, u.arrived, epoch, publish_pcm_f32, &pctx);
+        iso_aac_dec_push(v->aac, u.data, u.len, at, u.arrived, u.rx_lo, u.rx_hi, epoch, publish_pcm_f32, &pctx);
         return;
     }
     if (u.kind == 11) {
         int64_t a_lo, a_hi;
-        audio_arrival_span(v, u.arrived, true, &a_lo, &a_hi);
+        audio_arrival_span(v, u.rx_lo, u.rx_hi, &a_lo, &a_hi);
         publish_pcm_s16(c, &v->audio_next, at, u.data, u.len, a_lo, a_hi, epoch);
         return;
     }
     if (v->aac) {
-        int64_t a_lo, a_hi;
-        audio_arrival_span(v, u.arrived, false, &a_lo, &a_hi);
-        PcmCtx pctx = { c, &v->audio_next, a_lo, a_hi };
+        PcmCtx pctx = { c, &v->audio_next };
         iso_aac_dec_pump(v->aac, u.arrived, epoch, publish_pcm_f32, &pctx);
     }
     if (v->kind != u.kind) {
@@ -705,7 +717,8 @@ static void *worker(void *arg) {
                 v.base = 0;
                 v.abase = 0;
                 v.asource = 0;
-                v.prev_audio_arrived = 0;
+                v.prev_audio_lo = 0;
+                v.prev_audio_hi = 0;
                 v.has_prev_audio = false;
                 lock(c);
                 continue;
@@ -783,7 +796,10 @@ static void fence(Channel *c, unsigned op, int64_t stamp, uint64_t token) {
 // The receive token fences both sides of the copy. Only acquire takes a surface token.
 uint64_t iso_decode(uint32_t op, uint32_t stream, int64_t stamp, const uint8_t *data,
                     size_t n, uint64_t token) {
+    bool has_rx = (op & 0x100u) != 0u;
+    if (has_rx) op &= ~0x100u;
     if (stream >= STREAMS || op > 11) return 0;
+    if (has_rx && op != 3 && op != 8 && op != 11) return 0;
     Channel *c = &channels[stream];
     if (op == 0 || op == 5 || op == 7) {
         fence(c, op, stamp, token);
@@ -802,6 +818,21 @@ uint64_t iso_decode(uint32_t op, uint32_t stream, int64_t stamp, const uint8_t *
         if (token >> 48 != BANK || (uint16_t)(token >> 32) != stream || !(uint32_t)token) return 0;
         return acquire(c, stamp, token);
     }
+    int64_t rx_lo = 0, rx_hi = 0;
+    if (has_rx) {
+        if (!data || n < 16u) return 0;
+        uint64_t raw_lo = load_u64_be(data);
+        uint64_t raw_hi = load_u64_be(data + 8u);
+        data += 16u;
+        n -= 16u;
+        if (raw_lo > 0 && raw_hi >= raw_lo && raw_hi <= (uint64_t)(INT64_MAX / 2)) {
+            rx_lo = (int64_t)raw_lo;
+            rx_hi = (int64_t)raw_hi;
+        } else {
+            rx_lo = -1;
+            rx_hi = -1;
+        }
+    }
     bool is_aac = op == 3 && (stream == 0 || stream >= 4);
     bool is_opus = op == 8 && n <= MAX_OPUS;
     bool is_pcm = op == 11 && stream >= 4 && n <= MAX_PCM && (n & 3u) == 0u;
@@ -813,6 +844,7 @@ uint64_t iso_decode(uint32_t op, uint32_t stream, int64_t stamp, const uint8_t *
     if (!epoch) return 0;
     uint64_t now = blood_pw_now();
     if (!now || now > INT64_MAX / 2) return 0;
+    if (!has_rx) { rx_lo = (int64_t)now; rx_hi = (int64_t)now; }
     uint8_t *copy = malloc(n);
     if (!copy) return 0;
     memcpy(copy, data, n);
@@ -822,7 +854,7 @@ uint64_t iso_decode(uint32_t op, uint32_t stream, int64_t stamp, const uint8_t *
         free(copy);
         return 0;
     }
-    c->queue[(c->head + c->count) % QUEUE] = (Unit){copy, n, stamp, (int64_t)now, op};
+    c->queue[(c->head + c->count) % QUEUE] = (Unit){copy, n, stamp, (int64_t)now, rx_lo, rx_hi, op};
     ++c->count;
     c->bytes += n;
     wake(c);

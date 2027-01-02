@@ -717,7 +717,7 @@ priv fn align_canvas_flush_demand(previous: Demand, current: Demand, m: Mixer, r
         out.canvas_audio[ci].on_air_mask = next_on_air
         out.canvas_audio[ci].graph_gen = m.graph_gen
     }
-    if cover_tightened(previous, current) {
+    if current.covered {
         apply_flush_cover_gate(mut out, current, m)
     }
     out
@@ -733,46 +733,99 @@ priv fn cover_tightened(previous: Demand, current: Demand) -> bool {
 /// so blocks captured after Cover cannot reach program or extra-canvas outputs,
 /// while leaving private ISO routing (`isolated`) intact.
 priv fn apply_flush_cover_gate(mut out: Demand, current: Demand, m: Mixer) {
+    let was_covered = out.covered
     out.covered = true
-    out.cover_mute = current.cover_mute
+    out.cover_mute = if was_covered { out.cover_mute || current.cover_mute } else { current.cover_mute }
     out.epoch = current.epoch
     if current.edge > out.edge { out.edge = current.edge }
     let vlimit = std.num.min(m.voices.len(), 32u64)
+    let cur_bound = 0u32
     for i in 0..vlimit {
         let v = m.voices[i]
         if v.name.is_empty() { continue }
-        let cur_safe = if sound_matches(current.sounds[i], v.name) && current.sounds[i].graph_gen == m.graph_gen {
-            current.sounds[i].cover_safe
-        } else { false }
-        let safe = out.sounds[i].cover_safe && cur_safe
+        let cur_ok = sound_matches(current.sounds[i], v.name) && current.sounds[i].graph_gen == m.graph_gen
+        if cur_ok { cur_bound |= 1u32 << i.to_u32() }
+        let cur = if cur_ok { current.sounds[i] } else { Sound {} }
+        let safe = out.sounds[i].cover_safe && cur.cover_safe
         out.sounds[i].cover_safe = safe
         out.sounds[i].monitor = false
-        let allowed = if v.media { safe } else { !cover_blocks_voice(out, v) }
-        if !allowed {
-            out.sounds[i].active = false
-            out.sounds[i].key = false
-        }
+        let allowed = cur_ok && (if v.media { safe } else { !cover_blocks_voice(out, v) })
+        out.sounds[i].active = allowed && out.sounds[i].active && cur.active
+        out.sounds[i].key = allowed && out.sounds[i].key && cur.key
+        out.sounds[i].vod = cur_ok && out.sounds[i].vod && cur.vod
+        if !cur_ok || cur.gain == 0.0 { out.sounds[i].gain = 0.0 }
     }
     let climit = std.num.min(out.canvas_count.to_u64(), MAX_CANVASES)
     let cur_climit = std.num.min(current.canvas_count.to_u64(), MAX_CANVASES)
     for ci in 0..climit {
         if !out.canvas_audio[ci].assigned { continue }
-        let cur_cov_mask = if ci < cur_climit && current.canvas_audio[ci].assigned && current.canvas_audio[ci].graph_gen == m.graph_gen {
-            current.canvas_audio[ci].cover_safe_mask
-        } else { 0u32 }
-        let cov_mask = out.canvas_audio[ci].cover_safe_mask & cur_cov_mask
+        let out_ca = out.canvas_audio[ci]
+        let cur_ca = if ci < cur_climit && current.canvas_audio[ci].assigned &&
+            current.canvas_audio[ci].graph_gen == m.graph_gen &&
+            current.canvas_audio[ci].id_lo == out_ca.id_lo &&
+            current.canvas_audio[ci].id_hi == out_ca.id_hi {
+            current.canvas_audio[ci]
+        } else { CanvasAudio {} }
+        let cov_mask = out_ca.cover_safe_mask & cur_ca.cover_safe_mask
         let keep = 0u32
         for i in 0..vlimit {
             let v = m.voices[i]
             if v.name.is_empty() { continue }
             let bit = 1u32 << i.to_u32()
+            if (cur_bound & bit) == 0u32 { continue }
             let allowed = if v.media { (cov_mask & bit) != 0u32 } else { !cover_blocks_voice(out, v) }
             if allowed { keep |= bit }
         }
         out.canvas_audio[ci].cover_safe_mask = cov_mask
-        out.canvas_audio[ci].active_mask &= keep
-        out.canvas_audio[ci].on_air_mask &= keep
+        out.canvas_audio[ci].active_mask &= keep & cur_ca.active_mask
+        out.canvas_audio[ci].on_air_mask &= keep & cur_ca.on_air_mask
+        out.canvas_audio[ci].shares_main = cur_ca.assigned && out_ca.shares_main && cur_ca.shares_main
     }
+}
+
+/// While covered, restrict the shared main mix (canvas 0) to voices eligible on
+/// every canvas in `shared_mask` that will receive it, leaving owned canvases
+/// outside `shared_mask` untouched.
+priv fn restrict_shared_cover_demand(d: Demand, shared_mask: u16) -> Demand {
+    let extra = shared_mask & 0xfffeu16
+    if !d.covered || extra == 0u16 { return d.clone() }
+    let out = d.clone()
+    let climit = std.num.min(out.canvas_count.to_u64(), MAX_CANVASES)
+    if climit == 0 || !out.canvas_audio[0].assigned { return out }
+    let gen = out.canvas_audio[0].graph_gen
+    let active = out.canvas_audio[0].active_mask
+    let cover_safe = out.canvas_audio[0].cover_safe_mask
+    let on_air = out.canvas_audio[0].on_air_mask
+    for ci in 1..MAX_CANVASES {
+        if (extra & canvas_bit(ci)) == 0u16 { continue }
+        if ci >= climit || !out.canvas_audio[ci].assigned || out.canvas_audio[ci].graph_gen != gen {
+            active = 0u32
+            cover_safe = 0u32
+            on_air = 0u32
+            break
+        }
+        let ca = out.canvas_audio[ci]
+        active &= ca.active_mask
+        cover_safe &= ca.cover_safe_mask
+        on_air &= ca.on_air_mask
+    }
+    out.canvas_audio[0].active_mask = active
+    out.canvas_audio[0].cover_safe_mask = cover_safe
+    out.canvas_audio[0].on_air_mask = on_air
+    for ci in 1..climit {
+        if (extra & canvas_bit(ci)) == 0u16 || !out.canvas_audio[ci].assigned { continue }
+        out.canvas_audio[ci].active_mask = active
+        out.canvas_audio[ci].cover_safe_mask = cover_safe
+        out.canvas_audio[ci].on_air_mask = on_air
+    }
+    for j in 0u64..32 {
+        if out.sounds[j].assigned && out.sounds[j].graph_gen == gen {
+            let bit = 1u32 << j.to_u32()
+            out.sounds[j].active = out.sounds[j].active && (active & bit) != 0u32
+            out.sounds[j].cover_safe = out.sounds[j].cover_safe && (cover_safe & bit) != 0u32
+        }
+    }
+    out
 }
 
 /// Update an active take's manifest if a live edit causes a previously shared
@@ -1584,7 +1637,7 @@ priv fn sum_owned_canvas_block(m: Mixer, d: Demand, pans: [VoicePan], wet: [audi
             for j in 0..n {
                 let lo = m.voices[j].id_lo
                 let hi = m.voices[j].id_hi
-                if !canvas_voice_allowed(m, d, ci, j, archive, at) {
+                if !canvas_voice_allowed(m, d, ci, j, archive, at) || !canvas_capture_floor_ok(m, ci, j, voice_control(m, d, j).offset) {
                     set_voice_last(mut out.last, lo, hi, 0.0f32)
                     continue
                 }
@@ -1627,7 +1680,7 @@ priv fn block_is_audible(blk: audiograph.Block) -> bool {
 /// Process each source's filters once for a single 128-sample quantum of `m`,
 /// returning the post-fader blocks and applying main's gated mix to `m.graph`.
 priv fn filter_quantum_once(b: Bridge, mut m: Mixer, bus_d: Demand, d: Demand,
-    ports: Vec<Endpoint>, bus: u32, disk: bool, archive: bool, running: bool,
+    ports: Vec<Endpoint>, bus: u32, disk: bool, archive: bool, shared_mask: u16, running: bool,
     end_limit: Option<u64>) -> (Vec<audiograph.Block>, audiograph.Block, bool, audiograph.Block)
     needs { Host, reactor.Reactor } fails { Fault } {
     if disk { for tr in mut m.isos { tr.block = audiograph.Block.silence() } }
@@ -1649,7 +1702,7 @@ priv fn filter_quantum_once(b: Bridge, mut m: Mixer, bus_d: Demand, d: Demand,
             }
             m.voices[j].attack = false
         }
-        let main_blk = if canvas_voice_allowed(m, d, 0, j, archive, at) { blk.clone() } else { audiograph.Block.silence() }
+        let main_blk = if canvas_voice_allowed(m, d, 0, j, archive, at) && shared_capture_floor_ok(m, shared_mask, j, voice_control(m, d, j).offset) { blk.clone() } else { audiograph.Block.silence() }
         if running && !archive { meter_record_voice(mut m, d, j, main_blk) }
         if j == 0 && m.tail != 0.0 {
             for i in 0u64..128 {
@@ -1796,7 +1849,8 @@ priv fn reconcile_rec_membership(b: Bridge, mut route: Router, mut bank: CanvasA
             continue
         }
         let was_shared = (bank.rec_shared_mask & bit) != 0u16
-        if ca.assigned && ca.shares_main {
+        let carried_owned = !was_shared && (bank.rec_outs.any { o => o.canvas_idx.to_u64() == ci })
+        if ca.assigned && ca.shares_main && !carried_owned {
             bank.rec_shared_mask |= bit
             continue
         }
@@ -1844,10 +1898,11 @@ priv fn reconcile_rec_membership(b: Bridge, mut route: Router, mut bank: CanvasA
 priv fn encode_rec_bus(b: Bridge, mut route: Router, mut m: Mixer,
     mut aac: Vec<codec.AudioSession>, mut extra_aac: Vec<Option<codec.AudioSession>>,
     mut bank: CanvasAudioBank, mut shm: ipc.Region, ports: Vec<Endpoint>,
-    d: Demand, end: u64, drain: bool, final: bool, keep_for_split: bool, next_d: Demand)
+    raw_d: Demand, end: u64, drain: bool, final: bool, keep_for_split: bool, next_d: Demand)
     needs { Host, codec.AudioEncoder, Codecs, reactor.Reactor, ipc.Shm } fails { Fault } {
     sync_failed_rec_mask(mut bank)
     let active_mask = realized_rec_mask(bank)
+    let d = if raw_d.covered && (drain || final) { restrict_shared_cover_demand(raw_d, bank.rec_shared_mask) } else { raw_d.clone() }
     if m.epoch != d.epoch { reset_bus_public_state(mut m, mut bank.rec_aud, d.epoch) }
     let (bus_d, auds) = compute_bus_routing(m, d, active_mask, false, false)
     fence_bus_filter_privacy(b.wasm, mut m, mut bank.rec_aud, auds, 0u32, d.epoch)
@@ -1888,7 +1943,7 @@ priv fn encode_rec_bus(b: Bridge, mut route: Router, mut m: Mixer,
     while m.cursor < target {
         let at = m.cursor.to_i64()
         let (wet, main_mixed, has_stinger, stinger) = filter_quantum_once(
-            b, mut m, bus_d, d, ports, 0u32, true, false, m.cursor < end, end_limit)?
+            b, mut m, bus_d, d, ports, 0u32, true, false, bank.rec_shared_mask, m.cursor < end, end_limit)?
         if bank.rec_shared_mask != 0u16 {
             if m.cursor < end { meter_record_program(mut m, d, main_mixed) }
             if !m.audible && block_is_audible(main_mixed) { m.audible = true }
@@ -1980,11 +2035,15 @@ priv fn encode_rec_bus(b: Bridge, mut route: Router, mut m: Mixer,
             let old_outs = std.mem.replace(mut bank.rec_outs, [])
             let kept: Vec<CanvasMixOut> = []
             let nlimit = std.num.min(next_d.canvas_count.to_u64(), MAX_CANVASES)
+            let merge_mask = bank.rec_shared_mask & (0xffffu16 ^ failed)
+            let split_abs = m.origin + end
             for out in move old_outs {
                 let ci = out.canvas_idx.to_u64()
-                let still_owned = !out.rec_failed && out.rec_session.is_some() && ci < nlimit &&
-                    next_d.canvas_audio[ci].assigned && !next_d.canvas_audio[ci].shares_main &&
+                let same_id = !out.rec_failed && out.rec_session.is_some() && ci < nlimit &&
+                    next_d.canvas_audio[ci].assigned &&
                     next_d.canvas_audio[ci].id_lo == out.id_lo && next_d.canvas_audio[ci].id_hi == out.id_hi
+                let still_owned = same_id && (!next_d.canvas_audio[ci].shares_main ||
+                    canvas_floor_blocks_share(m, next_d, ci, split_abs, merge_mask))
                 if still_owned {
                     out.frame_gen += 1
                     out.rec_gen += 1
@@ -1992,8 +2051,9 @@ priv fn encode_rec_bus(b: Bridge, mut route: Router, mut m: Mixer,
                     out.rec_skip_le_pts = 0
                     out.frame.reset(0, out.frame_gen) ?? fail fault("reset canvas audio clock")
                     kept.push(move out)
-                } else if out.rec_session is .Some(sess) {
-                    close_extra_aac(mut extra_aac, sess)
+                } else {
+                    if same_id && next_d.canvas_audio[ci].shares_main { merge_mask |= canvas_bit(ci) }
+                    if out.rec_session is .Some(sess) { close_extra_aac(mut extra_aac, sess) }
                 }
             }
             bank.rec_outs = kept
@@ -2122,10 +2182,11 @@ priv fn encode_stream_bus(b: Bridge, mut route: Router, mut m: Mixer,
     mut st: StreamBusState, mut stream_encs: Vec<StreamAacSlot>, mut failed: Vec<FailedStreamAac>,
     pans: [VoicePan], main_kbps: u16, mut aac: Vec<codec.AudioSession>,
     mut extra_aac: Vec<Option<codec.AudioSession>>, mut shm: ipc.Region,
-    ports: Vec<Endpoint>, d: Demand, archive: bool, end: u64, drain: bool, final: bool) -> bool
+    ports: Vec<Endpoint>, raw_d: Demand, archive: bool, end: u64, drain: bool, final: bool) -> bool
     needs { Host, codec.AudioEncoder, Codecs, reactor.Reactor, ipc.Shm } fails { Fault } {
     let active_mask = st.shared_mask | st.owned_mask
     if active_mask == 0u16 { return false }
+    let d = if raw_d.covered && (drain || final) { restrict_shared_cover_demand(raw_d, st.shared_mask) } else { raw_d.clone() }
     let bus = if archive { 2u32 } else { 1u32 }
     let dest = if archive { ARCHIVE } else { STREAM }
     let aac_idx = if archive { 2u64 } else { 1u64 }
@@ -2181,7 +2242,7 @@ priv fn encode_stream_bus(b: Bridge, mut route: Router, mut m: Mixer,
     while m.cursor < target {
         let at = m.cursor.to_i64()
         let (wet, main_mixed, has_stinger, stinger) = filter_quantum_once(
-            b, mut m, bus_d, d, ports, bus, false, archive, m.cursor < end, end_limit)?
+            b, mut m, bus_d, d, ports, bus, false, archive, st.shared_mask, m.cursor < end, end_limit)?
         if st.shared_mask != 0u16 && !shared_rates.is_empty() {
             if !archive && m.cursor < end { meter_record_program(mut m, d, main_mixed) }
             if !archive && block_is_audible(main_mixed) { m.audible = true; any_audible = true }
@@ -3322,6 +3383,62 @@ test "align_canvas_flush_demand applies tightening Cover gate while keeping ISO 
     up_cur.epoch = 3
     let uf = align_canvas_flush_demand(open_cur, up_cur, m, false, [], [])
     assert uf.covered && uf.cover_mute && uf.epoch == 3 && !uf.sounds[0].active && uf.sounds[0].isolated
+
+    // Open-mic cover intersects old and new voice, key, VOD, mute, and per-canvas eligibility.
+    let drop_main = open_cur.clone()
+    drop_main.sounds[0].active = false
+    drop_main.sounds[0].key = false
+    drop_main.sounds[0].vod = false
+    drop_main.canvas_audio[0].active_mask = 0b100
+    drop_main.canvas_audio[0].on_air_mask = 0b100
+    drop_main.canvas_audio[1].active_mask = 0b001
+    drop_main.canvas_audio[1].on_air_mask = 0b001
+    let df = align_canvas_flush_demand(prev, drop_main, m, false, [], [])
+    assert !df.sounds[0].active && !df.sounds[0].key && !df.sounds[0].vod && df.sounds[0].isolated && df.sounds[0].gain == 1.0
+    assert df.canvas_audio[0].active_mask == 0b100 && df.canvas_audio[0].on_air_mask == 0b100
+    assert df.canvas_audio[1].active_mask == 0b001 && df.canvas_audio[1].on_air_mask == 0b001
+    assert demand_routes_public_source(df, "mic") && !demand_routes_public_source(df, "desk")
+
+    // Dropping a mic from every canvas (including same-epoch covered edits) clears public routing while keeping ISO.
+    let drop_all = drop_main.clone()
+    drop_all.canvas_audio[1].active_mask = 0b000
+    drop_all.canvas_audio[1].on_air_mask = 0b000
+    drop_all.sounds[0].gain = 0.0
+    let af = align_canvas_flush_demand(open_cur, drop_all, m, false, [], [])
+    assert !af.sounds[0].active && af.sounds[0].gain == 0.0 && af.sounds[0].isolated
+    assert af.canvas_audio[0].active_mask == 0b100 && af.canvas_audio[1].active_mask == 0b000
+    assert !demand_routes_public_source(af, "mic")
+
+    // A voice ineligible before Cover is not admitted during the flush; mismatched canvas id fails closed.
+    let prev_off = prev.clone()
+    prev_off.sounds[0].active = false
+    prev_off.canvas_audio[0].active_mask = 0b110
+    prev_off.canvas_audio[1].id_lo = 11
+    let id_cur = open_cur.clone()
+    id_cur.canvas_audio[1].id_lo = 22
+    let pf = align_canvas_flush_demand(prev_off, id_cur, m, false, [], [])
+    assert !pf.sounds[0].active && pf.canvas_audio[0].active_mask == 0b100 && pf.canvas_audio[1].active_mask == 0b000 && !pf.canvas_audio[1].shares_main
+
+    // While covered, a shared-mix flush keeps only voices eligible on every receiving shared canvas,
+    // leaving owned canvases and uncovered flushes untouched and failing closed on missing receivers.
+    let sh = open_cur.clone()
+    sh.canvas_count = 3
+    sh.canvas_audio[0] = CanvasAudio { assigned: true, graph_gen: 7, active_mask: 0b101, cover_safe_mask: 0b100, on_air_mask: 0b101 }
+    sh.canvas_audio[1] = CanvasAudio { assigned: true, graph_gen: 7, active_mask: 0b100, cover_safe_mask: 0b100, on_air_mask: 0b100, shares_main: false }
+    sh.canvas_audio[2] = CanvasAudio { assigned: true, graph_gen: 7, active_mask: 0b001, cover_safe_mask: 0b000, on_air_mask: 0b001, shares_main: false }
+    let rs = restrict_shared_cover_demand(sh, 0b011u16)
+    assert rs.canvas_audio[0].active_mask == 0b100 && rs.canvas_audio[0].on_air_mask == 0b100
+    assert rs.canvas_audio[1].active_mask == 0b100 && rs.canvas_audio[2].active_mask == 0b001
+    assert !rs.sounds[0].active && rs.sounds[2].active && rs.sounds[0].isolated
+    let rs_extra_only = restrict_shared_cover_demand(sh, 0b010u16)
+    assert rs_extra_only.canvas_audio[0].active_mask == 0b100 && !rs_extra_only.sounds[0].active
+    let rs_main_only = restrict_shared_cover_demand(sh, 0b001u16)
+    assert rs_main_only.canvas_audio[0].active_mask == 0b101 && rs_main_only.sounds[0].active
+    let rs_missing = restrict_shared_cover_demand(sh, 0b1001u16)
+    assert rs_missing.canvas_audio[0].active_mask == 0b000 && rs_missing.canvas_audio[0].cover_safe_mask == 0b000 && !rs_missing.sounds[2].active
+    let sh_open = sh.clone()
+    sh_open.covered = false
+    assert restrict_shared_cover_demand(sh_open, 0b011u16).canvas_audio[0].active_mask == 0b101
 }
 
 test "audio.limiter_db clamps owned extra-canvas mixes independently and resets on epoch change" {

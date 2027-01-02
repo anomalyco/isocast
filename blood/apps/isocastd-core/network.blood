@@ -1,6 +1,6 @@
 namespace isocastd_core
 
-priv struct Payload { id: u64, audio: bool, key: bool, bytes: Vec<u8> }
+priv struct Payload { id: u64, audio: bool, archive: bool = false, key: bool, stamp: i64 = -1, ms: i64 = -1, bytes: Vec<u8> }
 priv struct Uplink {
     tls_pending: bool = false,
     tls_slot: u64 = std.u64.MAX, prior_bytes: u64 = 0, fd: u64, publisher: rtmp.Publisher, queue: ipc.Outbox, ready: bool = false, connected: bool = false,
@@ -12,6 +12,9 @@ priv struct Uplink {
     first: Option<i64> = .None, pending: Vec<Waiting> = [],
     audio_origin: Option<i64> = .None, audio_gen: u64 = 0, archive_gen: u64 = 0, audio_ended: bool = false,
     pad_main: AacPadding = AacPadding {}, pad_archive: AacPadding = AacPadding {},
+    fenced_audio: bool = false, fence_aud: i64 = -1, fill_next: i64 = -1, silence_used: u32 = 0,
+    sent_aud: i64 = -1, sent_vid: i64 = -1, fill_vid: i64 = -1, fill_need_key: bool = false,
+    sent_ms: i64 = -1, sent_aud_ms: i64 = -1, wire_ms: i64 = -1, wire_aud_ms: i64 = -1, last_fill_stamp: i64 = -1,
     aud: i64 = -1, vid: i64 = -1, last_ms: i64 = -1, last_vid_ms: i64 = -1, idr: u64 = 0, tls_version: str = "", failed: bool = false,
     refused: bool = false, live_seen: bool = false, peer_closed: bool = false, first_write_ms: u64 = 0, last_write_ms: u64 = 0, error: str = "",
 }
@@ -41,21 +44,15 @@ priv fn client_tls_with_ca(host: str, anchor: Option<str>) -> tlsx.ClientConfig
     move cfg
 }
 
-priv fn dial(mut loop_io: reactor.Loop, mut tls: Vec<tlsx.Conn>, setup: isocast.proto.Setup, header: [u8], key: secrets.Secret, vod: bool)
-    -> Uplink needs { Host, reactor.Reactor, std.sys.Env, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, tlsx.Tls } fails { Fault } {
-    connect_publish(mut loop_io, mut tls, setup.stream, setup.canvas.fps, header, key, vod)?
+priv fn dial(mut loop_io: reactor.Loop, mut tls: Vec<tlsx.Conn>, setup: isocast.proto.Setup, header: [u8], key: secrets.Secret, vod: bool, address: str)
+    -> Uplink needs { Host, reactor.Reactor, std.sys.Env, std.sys.Fs, std.sys.TlsRoots, tlsx.Tls } fails { Fault } {
+    connect_publish(mut loop_io, mut tls, setup.stream, setup.canvas.fps, header, key, vod, address)?
 }
 
-priv fn connect_publish(mut loop_io: reactor.Loop, mut tls: Vec<tlsx.Conn>, st: isocast.proto.Stream, fps: u32, header: [u8], key: secrets.Secret, vod: bool)
-    -> Uplink needs { Host, reactor.Reactor, std.sys.Env, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, tlsx.Tls } fails { Fault } {
+priv fn connect_publish(mut loop_io: reactor.Loop, mut tls: Vec<tlsx.Conn>, st: isocast.proto.Stream, fps: u32, header: [u8], key: secrets.Secret, vod: bool, address: str)
+    -> Uplink needs { Host, reactor.Reactor, std.sys.Env, std.sys.Fs, std.sys.TlsRoots, tlsx.Tls } fails { Fault } {
     let .Some(endpoint) = rtmp.parse_url(st.server) else { fail fault("invalid RTMP server") }
     let host = endpoint.host.clone()
-    let address = host.clone()
-    if (try reactor.Addr.ip(host, endpoint.port)).is_err() {
-        let ips = std.sys.Dns.resolve(host) ?? fail fault("stream host lookup failed")
-        if ips.is_empty() { fail fault("stream host has no addresses") }
-        address = ips[0].clone()
-    }
     let options = reactor.SocketOptions { tcp_nodelay: true, notsent_lowat_bytes: 16384, send_buf: 131072 }
     let fd = reactor.Reactor.connect_tcp(mut loop_io, address, endpoint.port, options) ?? fail fault("stream connect")
     errdefer { reactor.Reactor.close_handle(mut loop_io, fd) ?? () }
@@ -85,23 +82,43 @@ priv fn connect_publish(mut loop_io: reactor.Loop, mut tls: Vec<tlsx.Conn>, st: 
     Uplink { fd, publisher, queue, vod, ready: !secure, tls_slot: if secure { tls.len()-1 } else { std.u64.MAX } }
 }
 
-priv struct Waiting { stamp: i64, item: Sample, data: Vec<u8> }
+priv struct Waiting { stamp: i64, item: Sample, data: Vec<u8>, fill: bool = false }
+
+priv fn stamp_ms(stamp: i64) -> Option<i64> {
+    let t = mediatime.rescale(stamp, 1000000, mediatime.TICKS_PER_SEC, .HalfUp, 0) ?? return .None
+    .Some((t + 500) / 1000)
+}
 
 // The two hardware codecs complete out of order. Keep one lookahead sample
 // from each clock so the RTMP timeline never has to clamp a late AU.
 priv fn release_ready(mut u: Uplink, flush: bool, frame_ticks: i64) {
     while !u.pending.is_empty() {
-        let earliest = u.pending[u.pending.len()-1].stamp
-        // Keep sending AAC through a stalled video fence. Bound interleave
-        // lookahead so the audio path cannot accrue a multi-second backlog.
-        if !flush && u.pending.len() < 96 && earliest > std.num.min(u.aud, u.vid) && earliest > u.aud-70560000 { break }
+        let top = u.pending.len() - 1
+        let earliest = u.pending[top].stamp
+        if !flush {
+            // Never release synthetic fill ahead of the last surviving video
+            // frame (keeping the half-AAC-frame stop bound at every fps).
+            if u.pending[top].fill && earliest.saturating_add(AAC_FRAME_TICKS / 2) > u.fill_vid {
+                let real_due = earliest <= u.aud - 70560000 && (u.pending.any { r => !r.fill && r.item.audio })
+                if u.pending.len() <= 96 && !real_due { break }
+                while !u.pending.is_empty() && u.pending[u.pending.len()-1].fill && u.pending[u.pending.len()-1].stamp == earliest {
+                    let _ = u.pending.pop() ?? break
+                }
+                continue
+            }
+            // Keep sending AAC through a stalled video fence. Bound interleave
+            // lookahead so the audio path cannot accrue a multi-second backlog.
+            if u.pending.len() < 96 && earliest > std.num.min(u.aud, u.vid) && earliest > u.aud-70560000 { break }
+        }
         let row = u.pending.pop() ?? break
+        if flush && row.fill { continue }
         // On clean stop, bound trailing AAC end time within half an AAC frame
         // (10.67 ms = 1,505,280 ticks) of the final video frame's end.
         if flush && row.item.audio && u.vid >= 0 && frame_ticks > 0 && row.stamp + 1505280 > u.vid + frame_ticks { continue }
         let p = row.item
         let t = mediatime.rescale(row.stamp, 1000000, mediatime.TICKS_PER_SEC, .HalfUp, 0) ?? continue
         let ms = (t+500)/1000
+        if row.fill && (ms < u.wire_ms || (ms <= u.wire_aud_ms && row.stamp != u.last_fill_stamp)) { continue }
         let eff = std.num.max(u.last_ms, ms)
         if !p.audio && eff <= u.last_vid_ms {
             eff = u.last_vid_ms + 1
@@ -114,7 +131,11 @@ priv fn release_ready(mut u: Uplink, flush: bool, frame_ticks: i64) {
         if ok {
             u.last_ms = std.num.max(u.last_ms, eff)
             if !p.audio { u.last_vid_ms = eff }
-            u.payloads.push(Payload { id: u.serial, audio: p.audio, key: p.key && !p.audio, bytes: row.data })
+            let wire_eff = if p.audio { std.num.max(u.wire_ms, ms) } else { std.num.max(u.wire_ms, (t+500)/1000) }
+            u.wire_ms = wire_eff
+            if p.audio { u.wire_aud_ms = wire_eff }
+            if row.fill { u.last_fill_stamp = row.stamp }
+            u.payloads.push(Payload { id: u.serial, audio: p.audio, archive: p.archive, key: p.key && !p.audio, stamp: row.stamp, ms: wire_eff, bytes: row.data })
         }
         else if p.audio { u.stats.audio_dropouts += 1 }
         else { u.stats.dropped_frames += 1 }
@@ -157,11 +178,75 @@ priv fn accept_audio_gen(mut u: Uplink, p: Sample) -> bool {
     true
 }
 
+// ISO/IEC 14496-3 raw_data_block for 1024-sample stereo AAC-LC silence:
+// ID_CPE(tag=0, common_window=1), ONLY_LONG_SEQUENCE, max_sfb=0, ms_mask=0,
+// two zero-gain empty channels, ID_END, byte-aligned.
+priv const SILENT_AAC_STEREO: [u8; 6] = [0x21u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x1cu8]
+// Bound silence substitution after a privacy cut to ~1.024 s (48 * 1024 / 48000).
+// Longer stalls leave the gap unfilled as before.
+priv const MAX_SILENCE_FILL_FRAMES: u32 = 48u32
+priv const AAC_FRAME_TICKS: i64 = 3010560i64
+priv const MAX_SILENCE_SPAN_TICKS: i64 = 48i64 * 3010560i64
+
+// Replace one discarded stale-epoch non-archive AAC packet with a constant
+// silent frame on an already-streaming uplink. Never reads stale payload bytes
+// or length, and bypasses VOD pairing queues by emitting both tracks together.
+priv fn enqueue_silence(mut u: Uplink, p: Sample, epoch: u64) -> bool {
+    if !p.audio || p.config || p.archive || p.epoch >= epoch { return false }
+    if !u.fenced_audio || u.failed || u.audio_ended || u.drain_by != 0 || u.close_by != 0 { return false }
+    if u.first.is_none() || !(u.publisher.state() is .Live) { return false }
+    let .Some(origin) = u.audio_origin else { return false }
+    if !u.main_audio.is_empty() || !u.clean_audio.is_empty() { u.fenced_audio = false; return false }
+    if p.slot != 0 && u.audio_gen != 0 && p.slot != u.audio_gen { return false }
+    if u.silence_used >= MAX_SILENCE_FILL_FRAMES { u.fenced_audio = false; return false }
+    let target = p.pts.saturating_sub(origin)
+    if target < u.fill_next { return false }
+    if target.saturating_sub(u.fence_aud) > MAX_SILENCE_SPAN_TICKS {
+        u.silence_used = MAX_SILENCE_FILL_FRAMES
+        u.fenced_audio = false
+        return false
+    }
+    let added = false
+    while u.fill_next <= target {
+        if u.silence_used >= MAX_SILENCE_FILL_FRAMES { u.fenced_audio = false; break }
+        let cur = u.fill_next
+        u.fill_next = cur.saturating_add(AAC_FRAME_TICKS)
+        if cur.saturating_sub(u.fence_aud) > MAX_SILENCE_SPAN_TICKS {
+            u.silence_used = MAX_SILENCE_FILL_FRAMES
+            u.fenced_audio = false
+            break
+        }
+        let .Some(ms) = stamp_ms(cur) else { continue }
+        if ms < u.wire_ms || ms <= u.wire_aud_ms { continue }
+        u.silence_used += 1
+        let silent = Sample {
+            slot: 0, token: frame.Token.new(0, 0, 0),
+            len: SILENT_AAC_STEREO.len(), pts: origin.saturating_add(cur), epoch,
+            output: 0, key: true, config: false, audio: true, archive: false,
+        }
+        enqueue_one_kind(mut u, silent, SILENT_AAC_STEREO.to_vec(), true)
+        if u.vod {
+            let archive = silent
+            archive.archive = true
+            enqueue_one_kind(mut u, archive, SILENT_AAC_STEREO.to_vec(), true)
+        }
+        added = true
+    }
+    added
+}
+
 priv fn enqueue(mut u: Uplink, p: Sample, move bytes: Vec<u8>) {
     if u.failed { return }
-    if !p.audio || !u.vod { enqueue_one(mut u, p, move bytes); return }
+    if !p.audio || !u.vod {
+        let is_audio = p.audio
+        let prev_aud = u.aud
+        enqueue_one(mut u, p, move bytes)
+        if is_audio && u.aud > prev_aud { u.fenced_audio = false; u.silence_used = 0 }
+        return
+    }
     if u.first.is_none() || !(u.publisher.state() is .Live) { return }
     if u.audio_ended || !accept_audio_gen(mut u, p) { return }
+    u.fenced_audio = false
     let row = Waiting { stamp: p.pts, item: p, data: bytes }
     if p.archive { u.clean_audio.push(row) } else { u.main_audio.push(row) }
     if u.clean_audio.len() > 32 || u.main_audio.len() > 32 { u.failed = true; return }
@@ -169,11 +254,17 @@ priv fn enqueue(mut u: Uplink, p: Sample, move bytes: Vec<u8>) {
     let live = u.main_audio.try_remove(0) ?? return
     let clean = u.clean_audio.try_remove(0) ?? return
     clean.item.pts = live.item.pts
+    let prev_aud = u.aud
     enqueue_one(mut u, live.item, move live.data)
     enqueue_one(mut u, clean.item, move clean.data)
+    if u.aud > prev_aud { u.silence_used = 0 }
 }
 
 priv fn enqueue_one(mut u: Uplink, p: Sample, move bytes: Vec<u8>) {
+    enqueue_one_kind(mut u, p, move bytes, false)
+}
+
+priv fn enqueue_one_kind(mut u: Uplink, p: Sample, move bytes: Vec<u8>, fill: bool) {
     if !(u.publisher.state() is .Live) { return }
     if u.first.is_none() {
         if p.audio || !p.key || bytes.is_empty() { return }
@@ -201,8 +292,16 @@ priv fn enqueue_one(mut u: Uplink, p: Sample, move bytes: Vec<u8>) {
         item.len = padded.len()
         move padded
     } else { move bytes }
-    if p.audio { u.aud = stamp } else { u.vid = stamp }
-    u.pending.push(Waiting { stamp, item, data })
+    if p.audio {
+        if !fill || stamp > u.aud { u.aud = stamp }
+    } else {
+        u.vid = stamp
+        if !u.fill_need_key || p.key {
+            u.fill_need_key = false
+            u.fill_vid = std.num.max(u.fill_vid, stamp)
+        }
+    }
+    u.pending.push(Waiting { stamp, item, data, fill })
     // Pop the video keyframe first when it shares time zero with AAC.
     u.pending.sort_by_key { row => -2*row.stamp - (if row.item.audio { 1i64 } else { 0i64 }) }
     release_ready(mut u, false, 0)
@@ -215,8 +314,16 @@ priv fn events(mut u: Uplink) needs { Host } {
                 if (u.payloads.find_index { row => row.id == id }) is .Some(i) {
                     if u.payloads[i].key { u.need_key = false; u.key_at = micros() }
                     let bytes = u.payloads[i].bytes.len()
-                    if u.payloads[i].audio { u.audio_bytes += bytes }
-                    else { u.stats.frames_sent += 1; u.video_bytes += bytes }
+                    let pms = u.payloads[i].ms
+                    if pms > u.sent_ms { u.sent_ms = pms }
+                    if u.payloads[i].audio {
+                        u.audio_bytes += bytes
+                        if !u.payloads[i].archive && u.payloads[i].stamp > u.sent_aud { u.sent_aud = u.payloads[i].stamp }
+                        if pms > u.sent_aud_ms { u.sent_aud_ms = pms }
+                    } else {
+                        u.stats.frames_sent += 1; u.video_bytes += bytes
+                        if u.payloads[i].stamp > u.sent_vid { u.sent_vid = u.payloads[i].stamp }
+                    }
                     let wms = micros() / 1000
                     if u.first_write_ms == 0 { u.first_write_ms = wms }
                     u.last_write_ms = wms
@@ -373,6 +480,7 @@ priv struct Publish {
     refusals: u64 = 0, short_lived: u64 = 0, outage_started: u64 = 0, live_at: u64 = 0, last_error: str = "",
     stop: bool = false, done: bool = false, audio_failed: bool = false, idr: u64 = 0,
     abort: bool = false, reason_code: str = "", stop_id: str = "",
+    dns: PublishDnsWait = PublishDnsWait {},
 }
 priv struct StreamWait {
     client: u64, req_id_json: str, canvas: str, ids: Vec<str>, deadline: u64,
@@ -384,6 +492,8 @@ priv struct Network {
     sampled: u64 = 0, cpu_time: Option<u64> = .None, cpu: Option<f64> = .None, volume: str = "",
     viewers: Vec<ViewerLink> = [],
     whips: u64 = 0, free: Option<u64> = .None, recording_kbps: f64 = 0.0, pipeline_failed: bool = false,
+    dns_seq: u64 = 0, dns_inflight: u64 = 0,
+    main_dns: PublishDnsWait = PublishDnsWait {}, portrait_dns: PublishDnsWait = PublishDnsWait {},
 }
 
 priv fn clear_network(mut n: Network) {
@@ -615,7 +725,7 @@ priv fn publish_rpc(mut s: Server, caller: isocast.proto.Caller, req: isocast.pr
     let start = req.method == "stream_start"
     isocast.proto.authorize(caller, req.method, req.params)?
     isocast.proto.check_params(if start { isocast.proto.Method.StreamStart } else { isocast.proto.Method.StreamStop }, req.params)?
-    if s.ctl.shutdown_requested || s.ctl.stream_state is .Stopping { fail wrong_state("stream: stopping") }
+    if start && (s.ctl.shutdown_requested || s.ctl.stream_state is .Stopping) { fail wrong_state("stream: stopping") }
     let requested = isocast.proto.get(req.params, "only")
     let only = isocast.proto.strings(requested)
     if !requested.is_null() && (!requested.is_array() || requested.len() != only.len()) {
@@ -630,6 +740,12 @@ priv fn publish_rpc(mut s: Server, caller: isocast.proto.Caller, req: isocast.pr
     let canvas = isocast.proto.text(req.params, "canvas", "main")
     check_id(canvas, "canvas")?
     let out = isocast.control.Outcome { reply: .Immediate("") }
+    if !start && s.ctl.stream_state is .Stopping {
+        if !req.notification {
+            out.reply = .Immediate(isocast.proto.success(req.id, publish_result(s)))
+        }
+        return out
+    }
     let control = req.clone()
     control.params = .Null
     if start {
@@ -689,6 +805,8 @@ priv fn publish_rpc(mut s: Server, caller: isocast.proto.Caller, req: isocast.pr
         if d.canvas == canvas && (only.is_empty() || only.contains(d.id)) {
             d.stop = true
             d.state = "stopping"
+            d.dns = PublishDnsWait {}
+            d.connected_by = 0
             stopping_ids.push(d.id.clone())
         }
     }
@@ -762,7 +880,7 @@ priv fn finish_start_wait(mut s: Server, force: bool) needs { Host } {
 
 priv fn protocol_timeout(s: Server, old: i32) -> i32 {
     let limit = if s.net.listener.is_some() || (s.net.routes.any { d => d.srt_out.is_some() }) { 2i32 }
-        else if !s.net.routes.is_empty() || s.net.whips > 0 { 10i32 } else { return old }
+        else if !s.net.routes.is_empty() || s.net.whips > 0 || s.net.main_dns.serial != 0 || s.net.portrait_dns.serial != 0 { 10i32 } else { return old }
     if old < 0 { limit } else { std.num.min(old, limit) }
 }
 
@@ -804,6 +922,19 @@ priv fn fence_uplink(mut u: Uplink, epoch: u64) needs { Host } {
         u.payloads.clear()
         u.queue.consume(u.queue.len()) ?? ()
     }
+    u.fill_vid = u.sent_vid
+    u.fill_need_key = true
+    u.wire_ms = u.sent_ms
+    u.wire_aud_ms = u.sent_aud_ms
+    u.last_fill_stamp = -1
+    if !u.failed && !u.audio_ended && u.drain_by == 0 && u.close_by == 0 &&
+        u.audio_origin.is_some() && u.sent_aud >= 0 && u.silence_used < MAX_SILENCE_FILL_FRAMES {
+        if u.silence_used == 0 { u.fence_aud = u.sent_aud }
+        u.fill_next = u.sent_aud.saturating_add(AAC_FRAME_TICKS)
+        u.fenced_audio = true
+    } else {
+        u.fenced_audio = false
+    }
 }
 
 priv fn fence_routes(mut net: Network, epoch: u64) needs { Host } {
@@ -823,23 +954,26 @@ priv fn fence_routes(mut net: Network, epoch: u64) needs { Host } {
     net.epoch = epoch
 }
 
-priv fn fanout(mut s: Server, p: Sample, bytes: [u8]) needs { Host } {
+priv fn fanout(mut s: Server, p: Sample, bytes: [u8]) -> bool needs { Host } {
     let track = if p.portrait { p.output } else { 0u64 }
     if p.config {
-        if p.audio { return }
+        if p.audio { return false }
         if track >= s.net.headers.len() {
             s.net.headers.reserve(track+1-s.net.headers.len())
             while s.net.headers.len() <= track { s.net.headers.push([]) }
         }
         s.net.headers[track] = bytes.to_vec()
         record_stream_header_sig(mut s, track)
-        return
+        return false
     }
-    if p.epoch != s.demand.epoch || s.net.routes.is_empty() { return }
+    if s.net.routes.is_empty() { return false }
+    let stale_audio = p.audio && !p.archive && p.epoch < s.demand.epoch
+    if p.epoch != s.demand.epoch && !stale_audio { return false }
     fence_routes(mut s.net, s.demand.epoch)
     let now = micros()
+    let filled = false
     for d in mut s.net.routes {
-        if d.done || d.audio_failed || (d.stop && (!p.audio || d.up.is_none())) || (!p.audio && d.track != track) || (p.archive && !d.vod) { continue }
+        if d.done || d.audio_failed || (d.stop && (stale_audio || !p.audio || d.up.is_none())) || (!p.audio && d.track != track) || (p.archive && !d.vod) { continue }
         if p.audio && ((p.audio_canvas_mask & d.canvas_bit) == 0u16 || p.audio_bitrate_kbps.to_u64() != effective_aac_kbps(s.cfg.os, d.spec.audio_bitrate_kbps)) { continue }
         if !d.live {
             if !p.audio && d.since != 0 { d.stats.outage_frames += 1 }
@@ -847,16 +981,22 @@ priv fn fanout(mut s: Server, p: Sample, bytes: [u8]) needs { Host } {
         }
         if d.up.take() is .Some(u) {
             if u.close_by == 0 {
-                if d.stop && u.drain_by == 0 { u.drain_by = now + 400000 }
-                u.publisher.on_tick(now)
-                enqueue(mut u, p, bytes.to_vec())
+                if stale_audio {
+                    u.publisher.on_tick(now)
+                    if enqueue_silence(mut u, p, s.demand.epoch) { filled = true }
+                } else {
+                    if d.stop && u.drain_by == 0 { u.drain_by = now + 400000 }
+                    u.publisher.on_tick(now)
+                    enqueue(mut u, p, bytes.to_vec())
+                }
             }
             d.up = .Some(u)
-        } else if d.srt_out.take() is .Some(o) {
+        } else if !stale_audio && d.srt_out.take() is .Some(o) {
             if !o.reset { srt_sample(mut o, p, bytes) }
             d.srt_out = .Some(o)
         }
     }
+    filled
 }
 
 // TLS connections are linear. Keep them dense, moving the last connection
@@ -923,20 +1063,62 @@ priv fn finish_publish(mut io: reactor.Loop, mut u: Uplink, mut tls: Vec<tlsx.Co
     true
 }
 
-priv fn pump_publish(mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut d: Publish, header: [u8], fps: u32, windows: bool, peer_active: bool)
-    -> u64 needs { srt.Associations, Host, reactor.Reactor, tlsx.Tls, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Fs } {
-    let now = Host.wall()
+priv fn pump_publish(mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut d: Publish, header: [u8], fps: u32, windows: bool, peer_active: bool,
+    mut dns_seq: u64, mut dns_inflight: u64, pub_dns: PublishDnsBus)
+    -> u64 needs { srt.Associations, Host, reactor.Reactor, tlsx.Tls, std.sys.TlsRoots, std.sys.Env, std.sys.Fs } {
+    pump_publish_at(mut io, mut tls, mut d, header, fps, windows, peer_active, mut dns_seq, mut dns_inflight, pub_dns, Host.wall(), micros())
+}
+
+priv fn pump_publish_at(mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut d: Publish, header: [u8], fps: u32, windows: bool, peer_active: bool,
+    mut dns_seq: u64, mut dns_inflight: u64, pub_dns: PublishDnsBus, now: u64, now_us: u64)
+    -> u64 needs { srt.Associations, Host, reactor.Reactor, tlsx.Tls, std.sys.TlsRoots, std.sys.Env, std.sys.Fs } {
     if d.done { return std.u64.MAX }
     if d.srt_out.is_some() || d.spec.server.starts_with("srt://") {
+        publish_dns_cancel_wait(mut d.dns, pub_dns)
         pump_srt_output(mut io, mut d, header, now)
         return std.u64.MAX
     }
     if d.up.is_none() {
-        if d.stop { retry_route(mut d, now); return std.u64.MAX }
-        if now < d.retry || header.is_empty() { return std.u64.MAX }
+        if d.stop {
+            publish_dns_cancel_wait(mut d.dns, pub_dns)
+            retry_route(mut d, now)
+            return std.u64.MAX
+        }
+        if now < d.retry || header.is_empty() {
+            publish_dns_cancel_wait(mut d.dns, pub_dns)
+            d.connected_by = 0
+            return std.u64.MAX
+        }
         d.retry = 0
         d.retry_at_us = 0
-        let u = match try connect_publish(mut io, mut tls, d.spec, fps, header, d.key, d.vod) {
+        let server = d.spec.server.clone()
+        // Measure the 10s connect budget from when the attempt starts so DNS
+        // and TCP/RTMP setup share one deadline.
+        if d.connected_by == 0 || (d.dns.serial != 0 && d.dns.server != server) {
+            d.connected_by = now.saturating_add(PUBLISH_CONNECT_TIMEOUT_MS)
+        }
+        let address = match publish_dns_step(mut d.dns, mut dns_seq, mut dns_inflight, pub_dns, server, now_us) {
+            .Pending => {
+                if now >= d.connected_by {
+                    publish_dns_cancel_wait(mut d.dns, pub_dns)
+                    d.reason_code = if d.stats.frames_sent > 0 { "disconnected" } else { "connect_failed" }
+                    retry_route_with(mut d, now, false, false, "stream host lookup timed out", peer_active)
+                }
+                return std.u64.MAX
+            },
+            .Ready(ip) => ip,
+            .Failed(msg) => {
+                d.reason_code = if d.stats.frames_sent > 0 { "disconnected" } else { "connect_failed" }
+                retry_route_with(mut d, now, false, false, msg, peer_active)
+                return std.u64.MAX
+            },
+        }
+        if now >= d.connected_by {
+            d.reason_code = if d.stats.frames_sent > 0 { "disconnected" } else { "timeout" }
+            retry_route_with(mut d, now, false, false, "timed out connecting to the server", peer_active)
+            return std.u64.MAX
+        }
+        let u = match try connect_publish(mut io, mut tls, d.spec, fps, header, d.key, d.vod, address) {
             .Ok(link) => link,
             .Err(e) => {
                 d.reason_code = if d.stats.frames_sent > 0 { "disconnected" } else { "connect_failed" }
@@ -944,7 +1126,6 @@ priv fn pump_publish(mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut d: Publi
                 return std.u64.MAX
             },
         }
-        d.connected_by = now+10000
         u.stats = d.stats.clone()
         u.prior_bytes = d.stats.bytes_sent
         d.up = .Some(u)
@@ -1003,8 +1184,8 @@ priv fn pump_publish(mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut d: Publi
     std.u64.MAX
 }
 
-priv fn multistream(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>)
-    needs { srt.Associations, Host, reactor.Reactor, tlsx.Tls, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, mediaio.Storage } fails { Fault } {
+priv fn multistream(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, pub_dns: PublishDnsBus)
+    needs { srt.Associations, Host, reactor.Reactor, tlsx.Tls, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, mediaio.Storage } fails { Fault } {
     fence_routes(mut s.net, s.demand.epoch)
     let fps = s.ctl.setup.canvas.fps
     let complete = true
@@ -1019,11 +1200,17 @@ priv fn multistream(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>
         let was_live = s.net.routes[i].live
         let was_state = s.net.routes[i].state.clone()
         let was_done = s.net.routes[i].done
+        let was_dns_serial = s.net.routes[i].dns.serial
+        let was_err = s.net.routes[i].last_error.clone()
         let track = s.net.routes[i].track
         let peer_active = route_peer_active(s.net.routes.view_of(), i)
+        let dns_seq = s.net.dns_seq
+        let dns_inflight = s.net.dns_inflight
         let slot = if track < s.net.headers.len() {
-            pump_publish(mut io, mut tls, mut s.net.routes[i], s.net.headers[track], fps, s.cfg.os == "windows", peer_active)
-        } else { pump_publish(mut io, mut tls, mut s.net.routes[i], [], fps, s.cfg.os == "windows", peer_active) }
+            pump_publish(mut io, mut tls, mut s.net.routes[i], s.net.headers[track], fps, s.cfg.os == "windows", peer_active, mut dns_seq, mut dns_inflight, pub_dns)
+        } else { pump_publish(mut io, mut tls, mut s.net.routes[i], [], fps, s.cfg.os == "windows", peer_active, mut dns_seq, mut dns_inflight, pub_dns) }
+        s.net.dns_seq = dns_seq
+        s.net.dns_inflight = dns_inflight
         if slot != std.u64.MAX { remove_tls(mut s.net, mut tls, slot) }
         if s.net.routes[i].rate.changed {
             rate_changed = true
@@ -1033,6 +1220,10 @@ priv fn multistream(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>
             s.net.routes[i].stop_id = next_stop_id(mut s, "stream")
         }
         let d = s.net.routes[i]
+        let dns_err = d.last_error.starts_with("stream host ") || d.last_error == "invalid RTMP server"
+        if dns_err && ((was_dns_serial != 0 && d.dns.serial == 0 && d.up.is_none()) || (d.last_error == "invalid RTMP server" && was_err != d.last_error)) {
+            publish_dns_log_failure(mut s, d.canvas, d.id, d.last_error)
+        }
         if !was_live && d.live { show_route_live(mut s, d, now_wall) }
         if was_state != "reconnecting" && d.state == "reconnecting" { show_route_reconnecting(mut s, d, now_wall) }
         if !was_done && d.done { show_route_ended(mut s, d, now_wall) }
@@ -1056,6 +1247,7 @@ priv fn multistream(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>
     s.demand.portrait_live = portrait && live
     s.demand.stream_tracks = active_stream_tracks(s.net.routes.view_of())
     finish_start_wait(mut s, complete)
+    publish_dns_sync_active(s.net, pub_dns)
     let (r_complete, r_active, r_live, r_reconn) = sync_multistream_demand(mut s)
     complete = r_complete
     active = r_active
@@ -1303,5 +1495,221 @@ test "wire audio drops are charged only to routes actively accepting audio" {
         sd.stop = true
         record_route_audio_drops(mut sd, 2, 0)
         assert sd.stats.audio_dropouts == 2
+    }
+}
+
+priv fn make_live_test_uplink(vod: bool) -> Uplink fails { Fault } {
+    let cfg = rtmp.Config { video_config: [1], width: 320, height: 180, fps: 30.0, kbps: 600,
+        main: rtmp.Track { config: [17, 144] } }
+    if vod { cfg.extra.push(rtmp.Track { id: 1, config: [17, 144] }) }
+    let .Some(endpoint) = rtmp.parse_url("rtmp://127.0.0.1/live") else { fail fault("url") }
+    let .Some(publisher) = rtmp.Publisher.new(move endpoint, move cfg, rtmp.Options {}) else { fail fault("pub") }
+    let u = Uplink { fd: 1, publisher, queue: ipc.Outbox.new(128) ?? fail fault("outbox"), vod }
+    assert u.publisher.start(1000, [0u8; 1528], b"e2e")
+    let c01: Vec<u8> = [3u8]
+    for _ in 0u64..1536 { c01.push(0u8) }
+    assert u.publisher.on_recv(c01)
+    assert u.publisher.on_recv([0u8; 1536])
+    let conn_body: Vec<u8> = []
+    conn_body.push(2); conn_body.push_u16_be(7); conn_body.push_bytes(b"_result")
+    conn_body.push(0); conn_body.push_u64_be(0x3ff0000000000000u64)
+    conn_body.push(5); conn_body.push(5)
+    let conn_msg: Vec<u8> = [3u8, 0, 0, 0, 0, 0, conn_body.len().to_u8(), 20, 0, 0, 0, 0]
+    conn_msg.push_bytes(conn_body)
+    assert u.publisher.on_recv(conn_msg)
+    let cs_body: Vec<u8> = []
+    cs_body.push(2); cs_body.push_u16_be(7); cs_body.push_bytes(b"_result")
+    cs_body.push(0); cs_body.push_u64_be(0x4010000000000000u64)
+    cs_body.push(5); cs_body.push(0); cs_body.push_u64_be(0x3ff0000000000000u64)
+    let cs_msg: Vec<u8> = [3u8, 0, 0, 0, 0, 0, cs_body.len().to_u8(), 20, 0, 0, 0, 0]
+    cs_msg.push_bytes(cs_body)
+    assert u.publisher.on_recv(cs_msg)
+    let st_body: Vec<u8> = []
+    st_body.push(2); st_body.push_u16_be(8); st_body.push_bytes(b"onStatus")
+    st_body.push(0); st_body.push_u64_be(0u64); st_body.push(5); st_body.push(3)
+    st_body.push_u16_be(4); st_body.push_bytes(b"code")
+    st_body.push(2); st_body.push_u16_be(23); st_body.push_bytes(b"NetStream.Publish.Start")
+    st_body.push(0); st_body.push(0); st_body.push(9)
+    let st_msg: Vec<u8> = [4u8, 0, 0, 0, 0, 0, st_body.len().to_u8(), 20, 1, 0, 0, 0]
+    st_msg.push_bytes(st_body)
+    assert u.publisher.on_recv(st_msg) && u.publisher.state() is .Live
+    u
+}
+
+priv fn drain_test_uplink(mut u: Uplink) needs { Host } {
+    let buf: Vec<u8> = []
+    for _ in 0u64..512 {
+        let .Some(part) = u.publisher.out_slice() else { break }
+        buf.clear()
+        if part.payload is .Some(ref) {
+            let .Some(i) = (u.payloads.find_index { row => row.id == ref.packet_id }) else { break }
+            let _ = part.copy_into(u.payloads[i].bytes, mut buf)
+        } else { let _ = part.copy_into([], mut buf) }
+        if buf.is_empty() || !u.publisher.advance(buf.len()) { break }
+    }
+    events(mut u)
+}
+
+test "enqueue_silence replaces stale audio with constant AAC, keeps VOD paired, and caps span" {
+    provide { Host.Disabled } {
+        let tok = frame.Token.new(2, 0, 1)
+        // Late-joining VOD uplink with no audio_origin ignores stale packets.
+        let late = make_live_test_uplink(true)?
+        let v0 = Sample { token: tok, len: 3, pts: 0, epoch: 1, key: true, config: false, audio: false, output: 0 }
+        enqueue(mut late, v0, [1, 2, 3])
+        drain_test_uplink(mut late)
+        fence_uplink(mut late, 2)
+        assert !late.fenced_audio
+        let s1 = Sample { slot: 1, token: tok, len: 999, pts: AAC_FRAME_TICKS, epoch: 1, key: true, config: false, audio: true, output: 0 }
+        assert !enqueue_silence(mut late, s1, 2) && late.main_audio.is_empty() && late.clean_audio.is_empty()
+
+        // Active VOD uplink: stale live emits paired constant 6-byte silence without touching pair queues.
+        let u = make_live_test_uplink(true)?
+        let v_ahead = Sample { token: tok, len: 3, pts: 200 * AAC_FRAME_TICKS, epoch: 1, key: false, config: false, audio: false, output: 0 }
+        enqueue(mut u, v0, [1, 2, 3])
+        enqueue(mut u, v_ahead, [1, 2, 3])
+        let a0 = Sample { slot: 7, token: tok, len: 4, pts: 0, epoch: 1, key: true, config: false, audio: true, output: 0 }
+        let c0 = Sample { slot: 9, token: tok, len: 4, pts: 0, epoch: 1, key: true, config: false, audio: true, archive: true, output: 0 }
+        enqueue(mut u, a0, [9, 9, 9, 9])
+        enqueue(mut u, c0, [8, 8, 8, 8])
+        drain_test_uplink(mut u)
+        // Leave an unpaired archive packet queued before the cut; fence clears it.
+        let c_orphan = Sample { slot: 9, token: tok, len: 4, pts: AAC_FRAME_TICKS, epoch: 1, key: true, config: false, audio: true, archive: true, output: 0 }
+        enqueue(mut u, c_orphan, [8, 8, 8, 8])
+        fence_uplink(mut u, 2)
+        assert !u.failed && u.fenced_audio && u.main_audio.is_empty() && u.clean_audio.is_empty()
+        let before_bytes = u.audio_bytes
+        // Stale archive, wrong gen, backwards, config, and video are ignored.
+        assert !enqueue_silence(mut u, c_orphan, 2)
+        let wrong_gen = Sample { slot: 8, token: tok, len: 500, pts: AAC_FRAME_TICKS, epoch: 1, key: true, config: false, audio: true, output: 0 }
+        assert !enqueue_silence(mut u, wrong_gen, 2)
+        assert !enqueue_silence(mut u, a0, 2)
+        assert !enqueue_silence(mut u, v0, 2)
+        let stale1 = Sample { slot: 7, token: tok, len: 500, pts: AAC_FRAME_TICKS, epoch: 1, key: true, config: false, audio: true, output: 0 }
+        assert enqueue_silence(mut u, stale1, 2)
+        assert u.main_audio.is_empty() && u.clean_audio.is_empty()
+        // Held behind the last surviving video frame (0) until a fresh keyframe arrives.
+        assert u.payloads.is_empty() && u.pending.len() == 2
+        let v2_ref = Sample { token: tok, len: 3, pts: 200 * AAC_FRAME_TICKS, epoch: 2, key: false, config: false, audio: false, output: 0 }
+        enqueue(mut u, v2_ref, [1, 2, 3])
+        assert u.payloads.is_empty()
+        let v2_key = Sample { token: tok, len: 3, pts: 201 * AAC_FRAME_TICKS, epoch: 2, key: true, config: false, audio: false, output: 0 }
+        enqueue(mut u, v2_key, [1, 2, 3])
+        assert u.payloads.len() == 2
+        assert u.payloads[0].bytes == SILENT_AAC_STEREO.to_vec() && u.payloads[1].bytes == SILENT_AAC_STEREO.to_vec()
+        drain_test_uplink(mut u)
+        assert u.audio_bytes - before_bytes == 12u64 && u.stats.audio_dropouts == 0
+        // Fresh unpaired archive stops further silence fill; matching fresh live resets the cap.
+        let c_fresh = Sample { slot: 9, token: tok, len: 2, pts: 3 * AAC_FRAME_TICKS, epoch: 2, key: true, config: false, audio: true, archive: true, output: 0 }
+        enqueue(mut u, c_fresh, [5, 5])
+        assert !u.fenced_audio && u.silence_used == 1
+        let stale2 = Sample { slot: 7, token: tok, len: 500, pts: 2 * AAC_FRAME_TICKS, epoch: 1, key: true, config: false, audio: true, output: 0 }
+        assert !enqueue_silence(mut u, stale2, 2)
+        let a_fresh = Sample { slot: 7, token: tok, len: 2, pts: 3 * AAC_FRAME_TICKS, epoch: 2, key: true, config: false, audio: true, output: 0 }
+        enqueue(mut u, a_fresh, [4, 4])
+        assert u.silence_used == 0 && u.main_audio.is_empty() && u.clean_audio.is_empty()
+        drain_test_uplink(mut u)
+
+        // Cap holds across repeated cuts without real audio, and a huge jump leaves the gap.
+        let s = make_live_test_uplink(false)?
+        enqueue(mut s, v0, [1, 2, 3])
+        enqueue(mut s, v_ahead, [1, 2, 3])
+        enqueue(mut s, a0, [9, 9, 9, 9])
+        drain_test_uplink(mut s)
+        fence_uplink(mut s, 2)
+        for i in 1u32..=MAX_SILENCE_FILL_FRAMES {
+            let sp = Sample { slot: 7, token: tok, len: 100, pts: i.to_i64() * AAC_FRAME_TICKS, epoch: 1, key: true, config: false, audio: true, output: 0 }
+            assert enqueue_silence(mut s, sp, 2)
+            drain_test_uplink(mut s)
+        }
+        let over = Sample { slot: 7, token: tok, len: 100, pts: (MAX_SILENCE_FILL_FRAMES + 1).to_i64() * AAC_FRAME_TICKS, epoch: 1, key: true, config: false, audio: true, output: 0 }
+        assert !enqueue_silence(mut s, over, 2)
+        fence_uplink(mut s, 3)
+        assert !s.fenced_audio && !enqueue_silence(mut s, over, 3)
+        // Real audio re-arms the budget; an oversized jump stops fill immediately.
+        let resume = Sample { slot: 7, token: tok, len: 2, pts: 60 * AAC_FRAME_TICKS, epoch: 3, key: true, config: false, audio: true, output: 0 }
+        enqueue(mut s, resume, [1, 1])
+        assert s.silence_used == 0
+        drain_test_uplink(mut s)
+        fence_uplink(mut s, 4)
+        let jump = Sample { slot: 7, token: tok, len: 100, pts: 60 * AAC_FRAME_TICKS + MAX_SILENCE_SPAN_TICKS + AAC_FRAME_TICKS, epoch: 3, key: true, config: false, audio: true, output: 0 }
+        assert !enqueue_silence(mut s, jump, 4) && !s.fenced_audio
+        fence_uplink(mut s, 5)
+        assert !s.fenced_audio
+        // Draining uplink never inserts silence.
+        let resume2 = Sample { slot: 7, token: tok, len: 2, pts: 120 * AAC_FRAME_TICKS, epoch: 5, key: true, config: false, audio: true, output: 0 }
+        enqueue(mut s, resume2, [1, 1])
+        drain_test_uplink(mut s)
+        fence_uplink(mut s, 6)
+        s.drain_by = 1
+        let after_drain = Sample { slot: 7, token: tok, len: 100, pts: 121 * AAC_FRAME_TICKS, epoch: 5, key: true, config: false, audio: true, output: 0 }
+        assert !enqueue_silence(mut s, after_drain, 6)
+
+        // Fix 1: fill starts at sent_aud + A, covering packets purged from pending and publisher.
+        let pg = make_live_test_uplink(false)?
+        enqueue(mut pg, v0, [1, 2, 3])
+        enqueue(mut pg, a0, [9, 9, 9, 9])
+        drain_test_uplink(mut pg)
+        assert pg.sent_aud == 0
+        // Put 1A in publisher (undrained) and 2A..3A in pending (ahead of video 1A).
+        let v1 = Sample { token: tok, len: 3, pts: AAC_FRAME_TICKS, epoch: 1, key: false, config: false, audio: false, output: 0 }
+        enqueue(mut pg, v1, [1, 2, 3])
+        for k in 1i64..=3 {
+            let ak = Sample { slot: 7, token: tok, len: 4, pts: k * AAC_FRAME_TICKS, epoch: 1, key: true, config: false, audio: true, output: 0 }
+            enqueue(mut pg, ak, [9, 9, 9, 9])
+        }
+        assert pg.sent_aud == 0 && pg.aud == 3 * AAC_FRAME_TICKS
+        fence_uplink(mut pg, 2)
+        assert !pg.failed && pg.fill_next == AAC_FRAME_TICKS && pg.wire_aud_ms == 0
+        let stale4 = Sample { slot: 7, token: tok, len: 100, pts: 4 * AAC_FRAME_TICKS, epoch: 1, key: true, config: false, audio: true, output: 0 }
+        assert enqueue_silence(mut pg, stale4, 2) && pg.silence_used == 4
+        enqueue(mut pg, v2_key, [1, 2, 3])
+        assert pg.payloads.len() == 4
+        let stamps = [row.stamp for row in pg.payloads]
+        assert stamps == [AAC_FRAME_TICKS, 2 * AAC_FRAME_TICKS, 3 * AAC_FRAME_TICKS, 4 * AAC_FRAME_TICKS]
+        drain_test_uplink(mut pg)
+        assert !pg.failed && pg.sent_aud == 4 * AAC_FRAME_TICKS
+
+        // Fix 2: skip fill frames whose timestamp the transport would clamp, keeping VOD mates.
+        let cl = make_live_test_uplink(true)?
+        enqueue(mut cl, v0, [1, 2, 3])
+        // Push 120 video frames at 240 fps (588,000 ticks/frame) so >96 forces video past 100 ms.
+        for k in 1i64..=120 {
+            let vk = Sample { token: tok, len: 3, pts: k * 588000, epoch: 1, key: false, config: false, audio: false, output: 0 }
+            enqueue(mut cl, vk, [1, 2, 3])
+        }
+        enqueue(mut cl, a0, [9, 9, 9, 9])
+        enqueue(mut cl, c0, [8, 8, 8, 8])
+        drain_test_uplink(mut cl)
+        assert cl.sent_ms >= 100 && cl.sent_aud_ms == cl.sent_ms
+        let floor_ms = cl.sent_aud_ms
+        fence_uplink(mut cl, 2)
+        for k in 1i64..=4 {
+            let sk = Sample { slot: 7, token: tok, len: 100, pts: k * AAC_FRAME_TICKS, epoch: 1, key: true, config: false, audio: true, output: 0 }
+            assert !enqueue_silence(mut cl, sk, 2)
+        }
+        assert cl.silence_used == 0
+        let s5 = Sample { slot: 7, token: tok, len: 100, pts: 5 * AAC_FRAME_TICKS, epoch: 1, key: true, config: false, audio: true, output: 0 }
+        assert enqueue_silence(mut cl, s5, 2) && cl.silence_used == 1
+        enqueue(mut cl, v2_key, [1, 2, 3])
+        assert cl.payloads.len() == 2 && cl.payloads[0].ms > floor_ms && cl.payloads[1].ms == cl.payloads[0].ms
+        drain_test_uplink(mut cl)
+
+        // Fix 4: 48 fill frames never escape ahead of surviving video, and stop drops them all.
+        let st = make_live_test_uplink(false)?
+        enqueue(mut st, v0, [1, 2, 3])
+        enqueue(mut st, v_ahead, [1, 2, 3])
+        enqueue(mut st, a0, [9, 9, 9, 9])
+        drain_test_uplink(mut st)
+        let sent_before = st.audio_bytes
+        fence_uplink(mut st, 2)
+        for k in 1u32..=MAX_SILENCE_FILL_FRAMES {
+            let sk = Sample { slot: 7, token: tok, len: 100, pts: k.to_i64() * AAC_FRAME_TICKS, epoch: 1, key: true, config: false, audio: true, output: 0 }
+            assert enqueue_silence(mut st, sk, 2)
+        }
+        assert st.payloads.is_empty() && st.pending.len() == MAX_SILENCE_FILL_FRAMES.to_u64()
+        release_ready(mut st, true, 4704000)
+        drain_test_uplink(mut st)
+        assert st.pending.is_empty() && st.payloads.is_empty() && st.audio_bytes == sent_before
     }
 }

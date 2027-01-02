@@ -55,6 +55,7 @@ priv struct Server {
     reopen: bool = false, engine_retry_at: i64 = 0, engine_retry_step: u32 = 0, engine_warned: str = "", showing: Vec<Showing> = [], scene_tick: i64 = 0, portrait_offset: f64 = 0.0,
     portrait: Option<Uplink> = .None, portrait_header: Vec<u8> = [], portrait_at: u64 = 0,
     buffer: Option<Buffer> = .None, extra_buffers: Vec<Buffer> = [], retry_at: u64 = 0, shots: Vec<Shot> = [], plan: Plan = Plan {}, last_show: str = "", show_saved_ms: u64 = 0, show_dirty: bool = false,
+    show_worker_active: bool = false, show_save_busy: bool = false, show_waiters: Vec<ShowGetWaiter> = [],
     data: isocast.cues.DataStore = isocast.cues.DataStore.new(),
     held: Vec<str> = [], hotkeys: GlobalHotkeysState = GlobalHotkeysState {}, book: Book, cfg: Settings, ctl: isocast.control.Controller, clients: Vec<Client> = [], demand: Demand = Demand {},
     splitting: Option<(u64, str)> = .None,
@@ -177,6 +178,7 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
                 clear_vst_bypass(mut s)
                 s.levels = [Level {}; 32]
                 s.program_level = Level {}
+                clear_monitor_levels(mut s.parity.media.monitor)
                 let filters = excluded_apps(s.ctl.setup)
                 if filters != s.exclusions {
                     privacy_cut(mut s)
@@ -210,7 +212,7 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
                 if s.ctl.session.take() is .Some(current) {
                     for (id, state) in s.inputs {
                         let reason = input_problem(state)
-                        if state == 6 || reason.is_empty() || state == 9 { continue }
+                        if state == 6 || reason.is_empty() || state == 9 || is_win_app_exit(s, id, state) { continue }
                         track_manifest_losses(mut current.manifest, id, state, 0.0)
                         let _ = isocast.proto.push_manifest_warning(mut current.manifest, "$id: $reason")
                     }
@@ -308,8 +310,8 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
             .PauseRecording(_) => s.demand.paused = true,
             .ResumeRecording(_) => { s.demand.paused = false; s.progress_at = Host.wall() },
             .StopRecording => s.demand.record = false,
-            .StartStream { .. } => { s.interrupted_streams.clear(); s.retry_at = 0; s.demand.vod = s.ctl.vod; s.demand.broadcast = true },
-            .StopStream => { s.demand.broadcast = false; s.demand.live = false },
+            .StartStream { .. } => { s.interrupted_streams.clear(); s.retry_at = 0; s.net.main_dns = PublishDnsWait {}; s.demand.vod = s.ctl.vod; s.demand.broadcast = true },
+            .StopStream => { s.net.main_dns = PublishDnsWait {}; s.demand.broadcast = false; s.demand.live = false },
             .SwitchScene { canvas, preview, transition, .. } => {
                 if !preview {
                     if canvas.is_empty() || canvas == "main" {
@@ -344,6 +346,7 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
                 }
                 s.levels = [Level {}; 32]
                 s.program_level = Level {}
+                clear_monitor_levels(mut s.parity.media.monitor)
             },
             .PersistCover(c) => apply_cover_persist(mut s, mut delivery, c),
             .SetDebug(debug) => apply_set_debug(mut s, debug),
@@ -1289,7 +1292,7 @@ priv fn dispatch_request(
     if s.book.settle != 0 && !isocast.proto.flag(req.params, "live", false) &&
         (req.method == "apply" || req.method == "apply_checked" || req.method == "shutdown" || req.method == "history_checkpoint" || req.method == "history_restore" ||
          req.method == "history_undo" || req.method == "hotkeys_set" || req.method.starts_with("library_")) { history_timer(mut s, true) }
-    let idle_preview = s.demand.running && s.ctl.session.is_none() && !s.demand.broadcast && !s.demand.replaying && !s.demand.portrait
+    let idle_preview = s.demand.running && s.ctl.session.is_none() && !s.demand.broadcast && !replay_active(s) && !s.demand.portrait
     let prior = if idle_preview && (reopen_method(req.method) || (req.method == "start" && supplied_setup)) {
         output_spec_with(s.ctl.setup, s.ctl.snapshot.devices)
     } else { std.json.Value.Null }
@@ -1393,7 +1396,6 @@ priv fn dispatch_request(
             },
         }
     } else if hotkey && req.method == "stream_stop" {
-        if s.ctl.shutdown_requested { return .Failed(wrong_state("shutdown: engine is stopping")) }
         let stop_req = req.clone()
         stop_req.notification = true
         out = isocast.control.handle_rpc(mut s.ctl, caller, stop_req, tick, Host.wall())
@@ -1474,7 +1476,7 @@ priv fn dispatch_request(
         let secret = if effect is .StoreSecret { key, .. } { secrets.Secret.new(key) } else { secrets.Secret.new([]) }
         defer secret.wipe()
         if saved_secret(s, account) is .Some(prev) { defer prev.wipe(); pin_credential(mut s.pins, account, prev.expose()) }
-        if !persist_secret(s, account, secret, clear) {
+        if !persist_secret(s, account, secret, clear) || !clear_key_binding(mut s, account) {
             s.ctl.keys = old_keys
             let err = isocast.proto.invalid(key_save_error(s, req.params))
             if hotkey { return .Failed(err) }
@@ -1575,6 +1577,7 @@ priv fn dispatch_request(
         }
     }
     if !hotkey && req.method == "get" { let _ = maybe_defer_resolved_get(mut s, id, caller, req, mut out) }
+    if !hotkey && req.method == "show_get" { maybe_defer_show_get(mut s, id, caller, req, mut out) }
     if out.reply is .Immediate(raw) && req.method == "apply" &&
         (!s.plan.info.is_empty() || s.plan.queue.held_since_ms().is_some()) {
         let result = isocast.proto.get(std.json.Value.parse(raw) ?? .Null, "result")

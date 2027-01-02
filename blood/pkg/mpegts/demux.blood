@@ -19,6 +19,7 @@ priv struct Transport {
 pub struct Demuxer {
     priv ts: Transport
     priv buffer: Vec<u8> = []
+    priv buf_rx: Option<(u64, u64)> = .None
     priv synced: bool = true
     priv overloaded: bool = false
 }
@@ -124,7 +125,7 @@ priv fn update_table(mut ts: Transport, pid: u16, section: [u8]) fails { Error }
     ts.output.events.push_back(.Program(move info))
 }
 
-priv fn receive(mut ts: Transport, packet: [u8]) {
+priv fn receive(mut ts: Transport, packet: [u8], rx: Option<(u64, u64)>) {
     ts.output.counts.packets = ts.output.counts.packets.saturating_add(1)
     let pid = std.bytes.load_u16_be(packet, 1) & 0x1fff
     if pid == 0x1fff { return }
@@ -153,7 +154,7 @@ priv fn receive(mut ts: Transport, packet: [u8]) {
     }
     for pes in mut ts.streams {
         if pes.pid == pid {
-            append_pes(mut pes, h, bytes, mut ts.output) catch { reason => {
+            append_pes(mut pes, h, bytes, rx, mut ts.output) catch { reason => {
                 corrupt(mut ts.output, reason)
                 discard(mut pes, mut ts.output)
             } }
@@ -171,6 +172,7 @@ priv fn overload(mut d: Demuxer) -> bool {
     corrupt(mut d.ts.output, .QueueFull)
     d.overloaded = true
     d.buffer.clear()
+    d.buf_rx = .None
     d.synced = false
     clear_program(mut d.ts)
     d.ts.association = .None
@@ -186,11 +188,22 @@ priv fn overload(mut d: Demuxer) -> bool {
 /// be discarded with QueueFull until the queue drains. One packet of
 /// lookahead prevents a byte deletion splicing the next sync into a PES.
 pub fn Demuxer.feed(mut d: Demuxer, bytes: [u8]) {
+    feed_with(mut d, bytes, .None)
+}
+
+/// Like feed, tagging every byte in this chunk with its local receipt time.
+pub fn Demuxer.feed_at(mut d: Demuxer, bytes: [u8], received_us: u64) {
+    feed_with(mut d, bytes, .Some((received_us, received_us)))
+}
+
+priv fn feed_with(mut d: Demuxer, bytes: [u8], cur_rx: Option<(u64, u64)>) {
     d.ts.output.counts.bytes = d.ts.output.counts.bytes.saturating_add(bytes.len())
     let pos = 0u64
     while pos < bytes.len() {
         if overload(mut d) { return }
         let next = pos + std.num.min(1316u64, bytes.len() - pos)
+        let old_len = d.buffer.len()
+        let old_rx = d.buf_rx
         d.buffer.push_bytes(bytes[pos..next])
         pos = next
         let at = 0u64
@@ -201,9 +214,16 @@ pub fn Demuxer.feed(mut d: Demuxer, bytes: [u8]) {
                 continue
             }
             d.synced = true
-            receive(mut d.ts, d.buffer.view_of()[at..at + PACKET_SIZE])
+            let pkt_rx = if at + PACKET_SIZE <= old_len { old_rx }
+                else if at < old_len { merge_rx(old_rx, cur_rx) }
+                else { cur_rx }
+            receive(mut d.ts, d.buffer.view_of()[at..at + PACKET_SIZE], pkt_rx)
             at += PACKET_SIZE
         }
+        d.buf_rx = if at >= d.buffer.len() { .None }
+            else if at < old_len {
+                if d.buffer.len() > old_len { merge_rx(old_rx, cur_rx) } else { old_rx }
+            } else { cur_rx }
         d.buffer.consume(at)
     }
 }
@@ -211,9 +231,10 @@ pub fn Demuxer.feed(mut d: Demuxer, bytes: [u8]) {
 /// End of input. A lone sync candidate after a loss is never trusted.
 pub fn Demuxer.flush(mut d: Demuxer) {
     if d.synced && d.buffer.len() == PACKET_SIZE && d.buffer[0] == 0x47 {
-        receive(mut d.ts, d.buffer)
+        receive(mut d.ts, d.buffer, d.buf_rx)
     } else if !d.buffer.is_empty() { sync_loss(mut d) }
     d.buffer.clear()
+    d.buf_rx = .None
     for pes in mut d.ts.streams { finish_pes(mut pes, mut d.ts.output) }
     if !d.ts.pat.is_empty() || !d.ts.pmt.is_empty() {
         corrupt(mut d.ts.output, .Section)
@@ -366,4 +387,40 @@ test "an undrained queue reports one overload and reacquires a fresh program" {
     d.feed(wire)
     d.flush()
     assert d.stats().pes_emitted == 1 && d.stats().pes_dropped == 0
+}
+
+test "feed_at preserves receipt-time range across lookahead, split PES and missing stamps" {
+    let m = Muxer.new(.{ pcr_pid: 256, streams: [.{ pid: 256, codec: .Aac }] })?
+    let wire: Vec<u8> = []
+    let body = Vec.filled(400, 0x2au8)
+    m.push(256, 9000, .None, false, body, mut wire)?
+    m.push(256, 10920, .None, false, b"tail", mut wire)?
+    assert wire.len() == 6 * 188
+    let d = Demuxer.new(.{})
+    // PAT + PMT + first two audio TS packets at t=100, third (held in lookahead) at t=250,
+    // second PES at t=500 (flushes the held packet without widening its range to 500).
+    d.feed_at(wire.view_of()[..4 * 188], 100)
+    d.feed_at(wire.view_of()[4 * 188..5 * 188], 250)
+    d.feed_at(wire.view_of()[5 * 188..], 500)
+    d.flush()
+    let seen = 0u64
+    while d.poll() is .Some(ev) {
+        if ev is .Packet(u) {
+            if u.pts_90k == .Some(9000) { assert u.rx_us == .Some((100u64, 250u64)); seen += 1 }
+            if u.pts_90k == .Some(10920) { assert u.rx_us == .Some((500u64, 500u64)); seen += 1 }
+        }
+    }
+    assert seen == 2
+    // Any unstamped contributing chunk clears provenance for that PES.
+    let d2 = Demuxer.new(.{})
+    d2.feed_at(wire.view_of()[..3 * 188], 100)
+    d2.feed(wire.view_of()[3 * 188..5 * 188])
+    d2.feed_at(wire.view_of()[5 * 188..], 700)
+    d2.flush()
+    while d2.poll() is .Some(ev) {
+        if ev is .Packet(u) {
+            if u.pts_90k == .Some(9000) { assert u.rx_us.is_none() }
+            if u.pts_90k == .Some(10920) { assert u.rx_us == .Some((700u64, 700u64)) }
+        }
+    }
 }
