@@ -137,7 +137,9 @@ try {
             Invoke-Native -Exe $Blood -Arguments @('pkg', 'fetch') -Label 'isocastd pkg fetch'
         }
         Invoke-Native -Exe $Blood -Arguments @('--all-errors', 'load', '.') -Label 'isocastd load'
-        Invoke-Native -Exe $Blood -Arguments @('build', '--release', '--opt', 'z', '--lto', 'full', 'isocastd_win.main', '-o', $exe) -Label 'isocastd build'
+        $opt = if ($env:BLOOD_OPT) { $env:BLOOD_OPT } else { '2' }
+        $lto = if ($env:BLOOD_LTO) { $env:BLOOD_LTO } else { 'full' }
+        Invoke-Native -Exe $Blood -Arguments @('build', '--release', '--opt', $opt, '--lto', $lto, 'isocastd_win.main', '-o', $exe) -Label 'isocastd build'
         Write-Host "Unstripped bytes: $((Get-Item -LiteralPath $exe).Length)"
         $strip = Get-Command llvm-strip.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($strip) { Invoke-Native -Exe $strip.Source -Arguments @($exe) -Label 'isocastd strip' }

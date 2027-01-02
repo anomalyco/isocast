@@ -277,8 +277,9 @@ priv fn history(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
     let doc = projected(s)
     if method == "history_diff" {
         let target = if isocast.proto.get(params, "to").as_str() is .Some(id) { isocast.history.Target.Version(id.clone()) } else { isocast.history.Target.Live(doc.clone()) }
-        let changes = s.book.log.diff(isocast.proto.text(params, "from", ""), target) ?? fail isocast.proto.invalid("history: version unavailable")
+        let (changes, truncated) = s.book.log.diff_bounded(isocast.proto.text(params, "from", ""), target) ?? fail isocast.proto.invalid("history: version unavailable")
         let summary = [isocast.proto.string(x.path) for x in changes]
+        if truncated { summary.push(isocast.proto.string(isocast.history.DIFF_SUMMARY_NOTE)) }
         return isocast.proto.object([("changes", changes_json(changes)), ("summary", isocast.proto.array(summary))])
     }
     if !s.book.error.is_empty() { fail isocast.proto.invalid(s.book.error) }
@@ -335,6 +336,29 @@ priv fn history(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
         let row = s.book.log.commit(plan, s.ctl.revision, by, Host.wall()) catch { e => fail history_error(e) }
         version = publish(mut s, mut out, row)
     }
+    if plan.truncated { notes.push(isocast.history.DIFF_SUMMARY_NOTE.clone()) }
     isocast.proto.object([("changes", changes_json(plan.changes)), ("applied", isocast.proto.value(!dry)), ("version", version),
               ("revision", isocast.proto.value(s.ctl.revision)), ("notes", isocast.proto.value(notes))])
+}
+
+test "restricted history_diff summary omits URL-shaped and long top-level keys" {
+    let s = hotkeys_test_server("{}")?
+    let url_key = "https://privateusername:${"P".repeat(256)}@origin"
+    let z_row = isocast.proto.array([std.json.Value.Bool { value: false } for _ in 0..4001])
+    let o_row = isocast.proto.array([std.json.Value.Bool { value: true } for _ in 0..4001])
+    let bulk_a = isocast.proto.array([z_row.clone() for _ in 0..25])
+    let bulk_b = isocast.proto.array([o_row.clone() for _ in 0..25])
+    let doc_a = isocast.proto.object([(url_key, .Bool { value: true }), ("bulk", bulk_a)]).encode()
+    let doc_b = isocast.proto.object([("bulk", bulk_b)]).encode()
+    let v1 = s.book.log.record(.{ collection: "default", revision: 1, ts_ms: 1 }, doc_a)?
+    let v2 = s.book.log.record(.{ collection: "default", revision: 2, ts_ms: 2 }, doc_b)?
+    let (changes, truncated) = s.book.log.diff_bounded(v1.id, .Version(v2.id.clone()))?
+    assert truncated
+    let summary = [isocast.proto.string(x.path) for x in changes]
+    summary.push(isocast.proto.string(isocast.history.DIFF_SUMMARY_NOTE))
+    let reply = isocast.proto.success(isocast.proto.value(1u64),
+        isocast.proto.object([("changes", changes_json(changes)), ("summary", isocast.proto.array(summary))]))
+    let masked = finalize_reply_json(s, true, reply)
+    assert !masked.contains("privateusername") && !masked.contains("PPPP") && !masked.contains("https://")
+    assert masked.contains("\"setup\"") && masked.contains("\"bulk\"")
 }

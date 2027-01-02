@@ -12,6 +12,7 @@ priv struct WasmTap {
     side: bool = false,
     pub_id: u64 = 0,
     pub_off: bool = true,
+    pub_pending: bool = false,
     iso_id: u64 = 0,
     iso_off: bool = true,
     latency: u64 = 0,
@@ -113,8 +114,14 @@ priv fn cache_delay(caches: Vec<WasmCache>, id: u64, fallback: u64) -> u64 {
 }
 
 priv fn wasm_attach(mut m: Mixer, layout: WasmLayout, caches: Vec<WasmCache>, pipe: u64) {
+    wasm_attach_plan(mut m, layout, [], 0, true, caches, pipe)
+}
+
+priv fn wasm_attach_plan(mut m: Mixer, layout: WasmLayout, expected: Vec<WasmExpect>, plan_rev: u64,
+    overflow_current: bool, caches: Vec<WasmCache>, pipe: u64) {
     let n = m.voices.len()
     let producer = m.wasm_role != 0
+    let has_plan = plan_rev != 0
     for v in mut m.voices {
         if v.guests.is_empty() { continue }
         let changed = false
@@ -122,24 +129,39 @@ priv fn wasm_attach(mut m: Mixer, layout: WasmLayout, caches: Vec<WasmCache>, pi
         for tap in mut v.guests {
             let pub_id = 0u64
             let pub_off = true
+            let pub_pending = false
             let pub_delay = 0u64
             let iso_id = 0u64
             let iso_off = true
             let iso_delay = 0u64
             let side = false
-            if (layout.routes.find_index { r => r.source == v.name && r.order == tap.order }) is .Some(slot) {
-                let r = layout.routes[slot]
-                side = r.side
-                pub_id = r.pub_id
-                pub_off = r.pub_off
-                pub_delay = if producer { r.pub_delay } else { cache_delay(caches, r.pub_id, r.pub_delay) }
-                iso_id = r.iso_id
-                iso_off = r.iso_off
-                iso_delay = if producer { r.iso_delay } else { cache_delay(caches, r.iso_id, r.iso_delay) }
-                if side && tap.key is .Some(k) && k < n && !v.keys.contains(k) { v.keys.push(k) }
+            let want_tag: Option<u64> = if has_plan {
+                if (expected.find_index { e => e.source == v.name && e.order == tap.order }) is .Some(ei) {
+                    .Some(expected[ei].tag)
+                } else { .None }
+            } else { .Some(0u64) }
+            if want_tag is .Some(tag) {
+                let matched = false
+                if (layout.routes.find_index { r => r.source == v.name && r.order == tap.order }) is .Some(slot) {
+                    let r = layout.routes[slot]
+                    if !has_plan || r.tag == tag {
+                        matched = true
+                        side = r.side
+                        pub_id = r.pub_id
+                        pub_off = r.pub_off
+                        pub_pending = r.pub_pending || (has_plan && r.pub_overflow && !overflow_current)
+                        pub_delay = if producer { r.pub_delay } else { cache_delay(caches, r.pub_id, r.pub_delay) }
+                        iso_id = r.iso_id
+                        iso_off = r.iso_off
+                        iso_delay = if producer { r.iso_delay } else { cache_delay(caches, r.iso_id, r.iso_delay) }
+                        if side && tap.key is .Some(k) && k < n && !v.keys.contains(k) { v.keys.push(k) }
+                    }
+                }
+                if !matched && has_plan { pub_pending = true }
             }
             tap.pub_id = pub_id
             tap.pub_off = pub_off
+            tap.pub_pending = pub_pending
             tap.iso_id = iso_id
             tap.iso_off = iso_off
             tap.side = side
@@ -170,6 +192,7 @@ priv fn wasm_attach(mut m: Mixer, layout: WasmLayout, caches: Vec<WasmCache>, pi
         if changed { set_latency(mut v, m.filtered) }
     }
     m.wasm_serial = layout.serial
+    m.wasm_plan_rev = plan_rev
 }
 
 priv fn layout_has_id(layout: WasmLayout, id: u64) -> bool {
@@ -245,14 +268,43 @@ priv fn wasm_collect(bus: WasmBus) -> bool {
     delay_changed
 }
 
+@overflow(wrap)
+priv fn wasm_chain_sig(expected: Vec<WasmExpect>, source: str) -> u64 {
+    let h = 14695981039346656037u64
+    for e in expected {
+        if e.source != source { continue }
+        h = (h ^ (e.order + 1)) * 1099511628211u64
+        h = (h ^ e.tag) * 1099511628211u64
+    }
+    if h == 0 { 1u64 } else { h }
+}
+
 priv fn wasm_refresh(bus: WasmBus, fps: u32, retained: bool, force: bool,
     mut pub_feed: Mixer, mut iso_feed: Mixer, mut program: Mixer, mut air: Mixer,
     mut clean: Mixer, mut local: Mixer, mut voices: Mixer) {
     let pipe = wasm_pipe_frames(fps)
     let dirty = force
     let ready = bus.ready.load(.Acquire)
+    let want_rev = bus.revision.load(.Acquire)
+    let have_rev = bus.media.with { mut ms => ms.plan_rev }
+    let plan_snap: Option<(u64, Vec<WasmExpect>)> = if want_rev != have_rev {
+        .Some(bus.plan.with { mut p =>
+            let exp: Vec<WasmExpect> = []
+            for sp in p.specs {
+                if sp.conflict.is_empty() {
+                    exp.push(WasmExpect { source: sp.source.clone(), order: sp.order, tag: wasm_spec_tag(sp) })
+                }
+            }
+            (p.revision, exp)
+        })
+    } else { .None }
     bus.media.with { mut ms =>
         ms.pipe_frames = pipe
+        if plan_snap is .Some(snap) && snap.0 != ms.plan_rev {
+            ms.plan_rev = snap.0
+            ms.expected = snap.1.clone()
+            dirty = true
+        }
         if !retained && ms.layout.serial != ready {
             if (bus.layout.try_with { mut current => current.clone() }) is .Some(next) {
                 ms.layout = next
@@ -269,15 +321,72 @@ priv fn wasm_refresh(bus: WasmBus, fps: u32, retained: bool, force: bool,
                 dirty = true
             }
         }
-        if !retained && (dirty || ms.cache_delay_dirty || program.wasm_serial != ms.layout.serial) {
+        if !retained && (dirty || ms.cache_delay_dirty || program.wasm_serial != ms.layout.serial || program.wasm_plan_rev != ms.plan_rev) {
             ms.cache_delay_dirty = false
-            wasm_attach(mut pub_feed, ms.layout, ms.caches, pipe)
-            wasm_attach(mut iso_feed, ms.layout, ms.caches, pipe)
-            wasm_attach(mut program, ms.layout, ms.caches, pipe)
-            wasm_attach(mut air, ms.layout, ms.caches, pipe)
-            wasm_attach(mut clean, ms.layout, ms.caches, pipe)
-            wasm_attach(mut local, ms.layout, ms.caches, pipe)
-            wasm_attach(mut voices, ms.layout, ms.caches, pipe)
+            let bumped = 0u32
+            if ms.plan_rev != 0 {
+                remap_wasm_voices_locked(mut ms, program)
+                let vn = std.num.min(program.voices.len(), 32u64)
+                for j in 0u64..vn {
+                    if program.voices[j].guests.is_empty() || program.voices[j].name.is_empty() { continue }
+                    let vname = program.voices[j].name
+                    let csig = wasm_chain_sig(ms.expected, vname)
+                    if (ms.chain_sigs.find_index { p => p.0 == vname }) is .Some(ci) {
+                        if ms.chain_sigs[ci].1 != csig {
+                            // A changed chain invalidates retained downstream guest
+                            // caches and forces a fresh VM on the next batch.
+                            ms.voices[j].priv_gen = next_wasm_priv_gen(mut ms)
+                            ms.voices[j].pub_primed = false
+                            ms.voices[j].pub_audible = false
+                            invalidate_wasm_voice_caches(mut ms, program.voices[j])
+                            bumped |= 1u32 << j.to_u32()
+                            ms.chain_sigs[ci] = (vname.clone(), csig)
+                            if (ms.pending.find_index { ep => ep.source == vname }) is .Some(pi) {
+                                let _ = ms.pending.try_remove(pi)
+                            }
+                        }
+                    } else {
+                        ms.chain_sigs.push((vname.clone(), csig))
+                    }
+                }
+            }
+            let overflow_ok = ms.layout.demand.any_output &&
+                ms.layout.demand == ms.want_demand && ms.layout.revision == ms.plan_rev
+            wasm_attach_plan(mut pub_feed, ms.layout, ms.expected, ms.plan_rev, overflow_ok, ms.caches, pipe)
+            wasm_attach_plan(mut iso_feed, ms.layout, ms.expected, ms.plan_rev, overflow_ok, ms.caches, pipe)
+            wasm_attach_plan(mut program, ms.layout, ms.expected, ms.plan_rev, overflow_ok, ms.caches, pipe)
+            wasm_attach_plan(mut air, ms.layout, ms.expected, ms.plan_rev, overflow_ok, ms.caches, pipe)
+            wasm_attach_plan(mut clean, ms.layout, ms.expected, ms.plan_rev, overflow_ok, ms.caches, pipe)
+            wasm_attach_plan(mut local, ms.layout, ms.expected, ms.plan_rev, overflow_ok, ms.caches, pipe)
+            wasm_attach_plan(mut voices, ms.layout, ms.expected, ms.plan_rev, overflow_ok, ms.caches, pipe)
+            if !ms.pending.is_empty() {
+                remap_wasm_voices_locked(mut ms, program)
+                let vn = std.num.min(program.voices.len(), 32u64)
+                for j in 0u64..vn {
+                    if (program.voices[j].guests.any { t => t.pub_pending }) { continue }
+                    let vname = program.voices[j].name
+                    if (ms.pending.find_index { ep => ep.source == vname }) is .Some(pi) {
+                        let was_bypassed = ms.pending[pi].bypassed
+                        let _ = ms.pending.try_remove(pi)
+                        if was_bypassed && (program.voices[j].guests.any { t => !t.pub_off && t.pub_id != 0 }) {
+                            // Protection resumed after a timeout bypass; drop
+                            // any unfiltered downstream cache and VM state.
+                            ms.voices[j].priv_gen = next_wasm_priv_gen(mut ms)
+                            ms.voices[j].pub_primed = false
+                            ms.voices[j].pub_audible = false
+                            bumped |= 1u32 << j.to_u32()
+                        }
+                    }
+                }
+            }
+            if bumped != 0u32 {
+                let vn = std.num.min(program.voices.len(), 32u64)
+                for j in 0u64..vn {
+                    if (bumped & (1u32 << j.to_u32())) != 0u32 {
+                        invalidate_wasm_voice_caches(mut ms, program.voices[j])
+                    }
+                }
+            }
         }
     }
 }
@@ -313,24 +422,28 @@ priv fn wasm_step(bus: WasmBus, setup: isocast.proto.Setup, d: Demand, fps: u32,
     active: bool, disk: bool, live: bool, listening: bool, sides: Vec<str>,
     mut pub_feed: Mixer, mut iso_feed: Mixer, mut program: Mixer, mut air: Mixer,
     mut clean: Mixer, mut local: Mixer, mut voices: Mixer) needs { Host } {
-    if !bus.has_specs.load(.Acquire) && bus.ready.load(.Acquire) == 0 { return }
+    if !bus.has_specs.load(.Acquire) && bus.ready.load(.Acquire) == 0 && bus.revision.load(.Acquire) == 0 { return }
     flush_wasm_misses(bus)
     let delay_changed = wasm_collect(bus)
     update_monitor_privacy(bus, program, d, disk, live, listening)
-    let send_demand: Option<WasmDemand> = bus.media.with { mut ms =>
+    let (send_demand, want_changed): (Option<WasmDemand>, bool) = bus.media.with { mut ms =>
         let demand = if ms.demand_index.pinned && ms.demand_index.version == d.version {
             wasm_demand_from_index(ms.demand_index, program, d, active, live, listening, sides, fps)
         } else {
             let idx = build_wasm_demand_index(setup, d.version, false)
             wasm_demand_from_index(idx, program, d, active, live, listening, sides, fps)
         }
-        if ms.demand != demand {
-            ms.demand = demand.clone()
-            .Some(move demand)
-        } else { .None }
+        let wc = ms.want_demand != demand
+        if wc { ms.want_demand = demand.clone() }
+        let sd: Option<WasmDemand> = if ms.demand != demand { .Some(move demand) } else { .None }
+        (sd, wc)
     }
-    if send_demand is .Some(demand) { let _ = bus.inbox.try_send(.Demand(move demand)) }
-    wasm_refresh(bus, fps, retained, delay_changed, mut pub_feed, mut iso_feed, mut program, mut air, mut clean, mut local, mut voices)
+    if send_demand is .Some(demand) {
+        if bus.inbox.try_send(.Demand(demand.clone())).is_ok() {
+            bus.media.with { mut ms => ms.demand = demand }
+        }
+    }
+    wasm_refresh(bus, fps, retained, delay_changed || want_changed, mut pub_feed, mut iso_feed, mut program, mut air, mut clean, mut local, mut voices)
 }
 
 priv fn wasm_remix(mut pub_feed: Mixer, mut iso_feed: Mixer, setup: isocast.proto.Setup, clips: Vec<Clip>) fails { Fault } {
@@ -424,6 +537,96 @@ priv fn note_submitted(mut submitted: Vec<WasmSubmitted>, id: u64, epoch: u64, p
     if submitted[idx].end - submitted[idx].start > WASM_RING_FRAMES.to_i64() {
         submitted[idx].start = submitted[idx].end - WASM_RING_FRAMES.to_i64()
     }
+}
+
+// Bound pending silence to 2 s on one shared monotonic clock per source so a
+// stuck instance or bookkeeping gap falls back to the previous dry behaviour
+// with a warning instead of muting a source indefinitely.
+priv const WASM_PENDING_LIMIT_TICKS: u64 = 2 * mediatime.TICKS_PER_SEC
+
+priv fn reset_public_voice_state(mut v: Voice) {
+    // Clear only public alignment and effects; leave raw_delay and ISO state intact.
+    for tap in mut v.guests { tap.public.next_abs = .None }
+    v.pub_align.next_abs = .None
+    v.pub_align.prime.clear()
+    v.pub_align.tail = audiograph.Block.silence()
+    for fx in mut v.effects { fx.reset() }
+}
+
+// Gate the final public output (and public feeder input) of a voice while any
+// expected Wasm tap in its chain is waiting for a ready instance. Private ISOs
+// (route 5 / wasm_role 2) and local monitoring (route 3) stay independent.
+priv fn wasm_pending_gate(bus: WasmBus, mut m: Mixer, j: u64, d: Demand, route: u32) -> bool needs { Host } {
+    if m.wasm_role == 2 || route == 3 || route == 5 || m.voices[j].guests.is_empty() { return false }
+    let ctl = voice_control(m, d, j)
+    let pending = ctl.filter < 32 && (m.voices[j].guests.any { t => t.pub_pending })
+    let now = if pending { Host.now_ticks() } else { 0u64 }
+    wasm_pending_gate_at(bus, mut m, j, d, route, now)
+}
+
+priv fn wasm_pending_gate_at(bus: WasmBus, mut m: Mixer, j: u64, d: Demand, route: u32, now: u64) -> bool {
+    if m.wasm_role == 2 || route == 3 || route == 5 || m.voices[j].guests.is_empty() { return false }
+    let ctl = voice_control(m, d, j)
+    let pending = ctl.filter < 32 && (m.voices[j].guests.any { t => t.pub_pending })
+    let name = m.voices[j].name
+    if !pending {
+        if m.voices[j].wasm_pending_state != 0 {
+            if m.voices[j].wasm_pending_state == 2 {
+                reset_public_voice_state(mut m.voices[j])
+            }
+            m.voices[j].wasm_pending_state = 0
+            if j < 32 {
+                let has_ready = m.voices[j].guests.any { t => !t.pub_off && t.pub_id != 0 }
+                bus.media.with { mut ms =>
+                    if (ms.pending.find_index { ep => ep.source == name }) is .Some(pi) {
+                        let was_bypassed = ms.pending[pi].bypassed
+                        let _ = ms.pending.try_remove(pi)
+                        if was_bypassed && has_ready {
+                            ms.voices[j].priv_gen = next_wasm_priv_gen(mut ms)
+                            ms.voices[j].pub_primed = false
+                            ms.voices[j].pub_audible = false
+                            invalidate_wasm_voice_caches(mut ms, m.voices[j])
+                        }
+                    }
+                }
+            }
+        }
+        return false
+    }
+    let (expired, warn) = bus.media.with { mut ms =>
+        if (ms.pending.find_index { ep => ep.source == name }) is .Some(pi) {
+            if ms.pending[pi].bypassed {
+                (true, false)
+            } else if now.saturating_sub(ms.pending[pi].since_tick) >= WASM_PENDING_LIMIT_TICKS {
+                ms.pending[pi].bypassed = true
+                (true, true)
+            } else {
+                (false, false)
+            }
+        } else {
+            ms.pending.push(WasmPending { source: name.clone(), since_tick: now, bypassed: false })
+            (false, false)
+        }
+    }
+    if expired {
+        m.voices[j].wasm_pending_state = 2
+        if warn {
+            let _ = bus.events.try_send(.Warning(
+                "source $name Wasm audio filter stayed pending for 2 s; passing audio through"))
+        }
+        return false
+    }
+    if m.voices[j].wasm_pending_state != 1 {
+        reset_public_voice_state(mut m.voices[j])
+        m.voices[j].wasm_pending_state = 1
+    }
+    if m.wasm_role == 0 {
+        for tap in mut m.voices[j].guests {
+            tap.pub_wet_id = 0
+            tap.pub_fade = true
+        }
+    }
+    true
 }
 
 priv fn wasm_insert(bus: WasmBus, mut m: Mixer, j: u64, index: u64, d: Demand, route: u32, at: u64, mut block: audiograph.Block) {
@@ -616,7 +819,10 @@ priv fn wasm_tap_sig(v: Voice, iso: bool) -> u64 {
         let id = if iso { tap.iso_id } else { tap.pub_id }
         let off = if iso { tap.iso_off } else { tap.pub_off }
         if !off && id != 0 {
+            h = (h ^ (tap.order + 1)) * 1099511628211u64
             h = (h ^ id) * 1099511628211u64
+        } else if !iso && tap.pub_pending {
+            h = (h ^ (tap.order + 0x10001u64)) * 1099511628211u64
         }
     }
     h
@@ -1064,6 +1270,7 @@ priv fn carry_wasm(mut v: Voice, old: Voice, filtered: bool, was_filtered: bool)
         v.guests[i].prev_pipe = old.guests[i].prev_pipe
         v.guests[i].pub_id = old.guests[i].pub_id
         v.guests[i].pub_off = old.guests[i].pub_off
+        v.guests[i].pub_pending = old.guests[i].pub_pending
         v.guests[i].iso_id = old.guests[i].iso_id
         v.guests[i].iso_off = old.guests[i].iso_off
         v.guests[i].pub_wet_id = old.guests[i].pub_wet_id
@@ -1075,6 +1282,7 @@ priv fn carry_wasm(mut v: Voice, old: Voice, filtered: bool, was_filtered: bool)
         if filtered && was_filtered { v.guests[i].private = old.guests[i].private.clone() }
         else if filtered { v.guests[i].private.pcm = Vec.filled(2 * v.guests[i].latency, 0.0f32) }
     }
+    v.wasm_pending_state = old.wasm_pending_state
     v.latency = old.latency
     v.comp_latency = old.comp_latency
 }
@@ -1293,6 +1501,204 @@ test "Wasm instance limit warns with off status rows and releases stopped output
         bank.demand = WasmDemand { pub_sources: ["s$i" for i in 0u64..9], iso_sources: [], any_output: true, fps: 60 }
         reconcile_bank(bus, work, mut bank, false)
         assert bank.slots.len() == 9 && bank.overflow.is_empty()
+    }
+}
+
+test "pending public Wasm gate tracks current plan, chains, retiring slots, timeout and install retry" {
+    provide { Host.Disabled, reactor.Reactor.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let cf = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move cf)
+        let b = bridge(io.waker(), cf)?
+        defer release_bridge(move b)
+        let work = std.sync.Channel.new<WorkerTask>(32)
+        defer std.sync.Channel.release(move work)
+
+        // 1. Plan-bound pending state: replacing a failed/active filter at (mic, 0)
+        // rejects the stale layout route; an unchanged sibling stays bound; a
+        // missing/disabled second plugin on the sibling stays non-pending across
+        // unrelated layout serial changes.
+        let raw = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"mic","kind":"microphone","audio_filters":[{"kind":"p/mask"}]},{"id":"sib","kind":"microphone","audio_filters":[{"kind":"p/ok"},{"kind":"missing/off"}]}],"recording":{"program":{"audio":["mic","sib"]}}}"#
+        let setup = isocast.proto.parse_setup(raw)?
+        let old_mic = WasmSpec { source: "mic", source_sig: "s", path: "sources[0].audio_filters[0]",
+            kind: "p/old", id: "0", order: 0, owner: "p", generation: 1, grant: isocast.proto.object([]),
+            definition: isocast.proto.object([]), given: isocast.proto.object([]), iso: false }
+        let new_mic = WasmSpec { source: "mic", source_sig: "s", path: "sources[0].audio_filters[0]",
+            kind: "p/mask", id: "0", order: 0, owner: "p", generation: 1, grant: isocast.proto.object([]),
+            definition: isocast.proto.object([]), given: isocast.proto.object([]), iso: false }
+        let sib_ok = WasmSpec { source: "sib", source_sig: "s", path: "sources[1].audio_filters[0]",
+            kind: "p/ok", id: "0", order: 0, owner: "p", generation: 1, grant: isocast.proto.object([]),
+            definition: isocast.proto.object([]), given: isocast.proto.object([]), iso: false }
+        let stale_layout = WasmLayout { serial: 1, revision: 1, has_active: true, routes: [
+            WasmRoute { source: "mic", order: 0, side: false, tag: wasm_spec_tag(old_mic), pub_id: 1, pub_off: true, pub_pending: false },
+            WasmRoute { source: "sib", order: 0, side: false, tag: wasm_spec_tag(sib_ok), pub_id: 2, pub_off: false, pub_pending: false },
+        ] }
+        let exp2: Vec<WasmExpect> = [
+            WasmExpect { source: "mic", order: 0, tag: wasm_spec_tag(new_mic) },
+            WasmExpect { source: "sib", order: 0, tag: wasm_spec_tag(sib_ok) },
+        ]
+        let m = mixer(setup, [], 0)?
+        wasm_attach_plan(mut m, stale_layout, exp2, 2, true, [], 1024)
+        assert m.voices[0].guests[0].pub_id == 0 && m.voices[0].guests[0].pub_pending
+        assert m.voices[1].guests[0].pub_id == 2 && !m.voices[1].guests[0].pub_off && !m.voices[1].guests[0].pub_pending
+        assert m.voices[1].guests[1].pub_id == 0 && !m.voices[1].guests[1].pub_pending
+        // A previously conflicted route (tag 0) cannot satisfy the same spec once eligible,
+        // and a stale overflow decision stays pending until reconciled for current demand.
+        let conf_mic = new_mic.clone()
+        conf_mic.conflict = "cannot combine Wasm audio filter with VST3 on the same source or sidechain key"
+        let conf_bank = WasmBank { revision: 1, specs: [conf_mic] }
+        update_layout(b.wasm, conf_bank)
+        let conf_layout = b.wasm.layout.with { mut cur => cur.clone() }
+        assert conf_layout.routes[0].tag == 0
+        wasm_attach_plan(mut m, conf_layout, exp2, 2, true, [], 1024)
+        assert m.voices[0].guests[0].pub_pending
+        let over_layout = WasmLayout { serial: 3, revision: 2, has_active: false, routes: [
+            WasmRoute { source: "mic", order: 0, side: false, tag: wasm_spec_tag(new_mic), pub_id: 0, pub_off: true, pub_pending: false, pub_overflow: true },
+            WasmRoute { source: "sib", order: 0, side: false, tag: wasm_spec_tag(sib_ok), pub_id: 2, pub_off: false, pub_pending: false },
+        ] }
+        wasm_attach_plan(mut m, over_layout, exp2, 2, false, [], 1024)
+        assert m.voices[0].guests[0].pub_pending && !m.voices[1].guests[0].pub_pending
+        wasm_attach_plan(mut m, over_layout, exp2, 2, true, [], 1024)
+        assert !m.voices[0].guests[0].pub_pending
+        wasm_attach_plan(mut m, stale_layout, exp2, 2, true, [], 1024)
+        b.wasm.ready.store(9, .Release)
+        let d = Demand { wasm: 2, epoch: 1, running: true, record: true }
+        sound_controls(mut d, isocast.control.Controller.new(setup), [new_mic.clone(), sib_ok.clone()])
+        assert !wasm_pending_gate_at(b.wasm, mut m, 1, d, 0, 1000)
+
+        // 2. Final voice gate & chain invalidation: a pending upstream tap silences
+        // the whole voice even when a downstream tap has a cached wet block, and
+        // changing the expected chain bumps priv_gen to invalidate old VM/cache state.
+        let raw_ch = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"mic","kind":"microphone","audio_filters":[{"kind":"p/mask"},{"kind":"p/delay"}]}],"recording":{"program":{"audio":["mic"]}}}"#
+        let setup_ch = isocast.proto.parse_setup(raw_ch)?
+        let delay0 = WasmSpec { source: "mic", source_sig: "s", path: "sources[0].audio_filters[0]",
+            kind: "p/delay", id: "d", order: 0, owner: "p", generation: 1, grant: isocast.proto.object([]),
+            definition: isocast.proto.object([]), given: isocast.proto.object([]), iso: false }
+        let delay1 = WasmSpec { source: "mic", source_sig: "s", path: "sources[0].audio_filters[1]",
+            kind: "p/delay", id: "d", order: 1, owner: "p", generation: 1, grant: isocast.proto.object([]),
+            definition: isocast.proto.object([]), given: isocast.proto.object([]), iso: false }
+        let pf = mixer(setup_ch, [], 0)?; pf.wasm_role = 1
+        let isof = mixer(setup_ch, [], 0)?; isof.wasm_role = 2
+        let prog = mixer(setup_ch, [], 0)?
+        let air = mixer(setup_ch, [], 0)?
+        let clean = mixer(setup_ch, [], 0)?
+        let local = mixer(setup_ch, [], 0)?
+        let rem = mixer(setup_ch, [], 0)?
+        b.wasm.plan.with { mut p => p.revision = 1; p.specs = [delay0.clone()] }
+        b.wasm.has_specs.store(true, .Release)
+        b.wasm.revision.store(1, .Release)
+        b.wasm.ready.store(0, .Release)
+        wasm_refresh(b.wasm, 30, false, true, mut pf, mut isof, mut prog, mut air, mut clean, mut local, mut rem)
+        let gen1 = b.wasm.media.with { mut ms => ms.voices[0].priv_gen }
+        let ch_layout = WasmLayout { serial: 2, revision: 2, has_active: true, routes: [
+            WasmRoute { source: "mic", order: 0, side: false, tag: wasm_spec_tag(new_mic), pub_id: 10, pub_off: true, pub_pending: true },
+            WasmRoute { source: "mic", order: 1, side: false, tag: wasm_spec_tag(delay1), pub_id: 11, pub_off: false, pub_pending: false },
+        ] }
+        b.wasm.layout.with { mut cur => cur = ch_layout.clone() }
+        b.wasm.ready.store(2, .Release)
+        b.wasm.plan.with { mut p => p.revision = 2; p.specs = [new_mic.clone(), delay1.clone()] }
+        b.wasm.revision.store(2, .Release)
+        wasm_refresh(b.wasm, 30, false, false, mut pf, mut isof, mut prog, mut air, mut clean, mut local, mut rem)
+        let gen2 = b.wasm.media.with { mut ms => ms.voices[0].priv_gen }
+        assert gen2 != gen1
+        let ep2 = wasm_eff_epoch(1, gen2)
+        assert b.wasm.results.try_send(WasmBatchResult { id: 11, epoch: ep2, delay: 0,
+            blocks: [WasmOutBlock { at: 0, wet: true, samples: [0.8f32; 256] }] }).is_ok()
+        let _ = wasm_collect(b.wasm)
+        let d_ch = Demand { wasm: 2, epoch: 1, running: true, record: true }
+        sound_controls(mut d_ch, isocast.control.Controller.new(setup_ch), [new_mic.clone(), delay1.clone()])
+        for route in [0u32, 1u32, 2u32, 4u32] {
+            prog.voices[0].processed = false
+            prog.voices[0].raw = audiograph.Block { samples: [0.5f32; 256] }
+            filter_voice(b, mut prog, 0, d_ch, route)
+            assert prog.voices[0].raw.samples[0] == 0.0f32
+        }
+        // Private ISO remains independent and passes dry audio.
+        prog.voices[0].iso_raw = audiograph.Block { samples: [0.5f32; 256] }
+        let iso_out = inserts(b, mut prog, 0, d_ch, 5)
+        assert iso_out.samples[0] == 0.5f32
+
+        // 3. Shared 2 s clock across feeder and mixers: repeated feeder calls do
+        // not shorten the window; after 2 s all mixers bypass with one warning;
+        // becoming ready after bypass bumps priv_gen and clears downstream cache.
+        b.wasm.media.with { mut ms => ms.pending.clear() }
+        let t_start = 1000u64
+        assert wasm_pending_gate_at(b.wasm, mut pf, 0, d_ch, 0, t_start)
+        for _ in 0u64..2000 {
+            assert wasm_pending_gate_at(b.wasm, mut pf, 0, d_ch, 0, t_start + mediatime.TICKS_PER_SEC)
+        }
+        assert wasm_pending_gate_at(b.wasm, mut prog, 0, d_ch, 0, t_start + WASM_PENDING_LIMIT_TICKS - 1)
+        assert !wasm_pending_gate_at(b.wasm, mut prog, 0, d_ch, 0, t_start + WASM_PENDING_LIMIT_TICKS)
+        // A second mixer starting later shares the already-bypassed episode without re-warning.
+        assert !wasm_pending_gate_at(b.wasm, mut air, 0, d_ch, 1, t_start + WASM_PENDING_LIMIT_TICKS + 10)
+        let .Ok(.Warning(wmsg)) = b.wasm.events.try_recv() else { assert false; return }
+        assert wmsg.contains("mic") && wmsg.contains("2 s")
+        assert b.wasm.events.try_recv().is_err()
+        // When the upstream filter becomes ready after bypass, priv_gen advances.
+        let ready_layout = WasmLayout { serial: 3, revision: 2, has_active: true, routes: [
+            WasmRoute { source: "mic", order: 0, side: false, tag: wasm_spec_tag(new_mic), pub_id: 10, pub_off: false, pub_pending: false },
+            WasmRoute { source: "mic", order: 1, side: false, tag: wasm_spec_tag(delay1), pub_id: 11, pub_off: false, pub_pending: false },
+        ] }
+        b.wasm.layout.with { mut cur => cur = ready_layout.clone() }
+        b.wasm.ready.store(3, .Release)
+        wasm_refresh(b.wasm, 30, false, false, mut pf, mut isof, mut prog, mut air, mut clean, mut local, mut rem)
+        let gen3 = b.wasm.media.with { mut ms => ms.voices[0].priv_gen }
+        assert gen3 != gen2
+        assert !wasm_pending_gate_at(b.wasm, mut prog, 0, d_ch, 0, t_start + WASM_PENDING_LIMIT_TICKS + 20)
+        assert prog.voices[0].wasm_pending_state == 0
+
+        // 4. Retiring in-flight slot counts as pending, not overflow; a 17th spec
+        // is real overflow; failed guest clears pub_pending for dry fallback.
+        let specs16: Vec<WasmSpec> = []
+        for i in 0u64..16 {
+            specs16.push(WasmSpec { source: "s$i", source_sig: "s", path: "sources[$i].audio_filters[0]",
+                kind: "p/fx", id: "0", order: 0, owner: "p", generation: 1, grant: isocast.proto.object([]),
+                definition: isocast.proto.object([]), given: isocast.proto.object([]), iso: false })
+        }
+        let bank = WasmBank { revision: 1, specs: specs16.clone(),
+            demand: WasmDemand { pub_sources: ["s$i" for i in 0u64..17], iso_sources: [], any_output: true, fps: 30 },
+            ever_active: true }
+        reconcile_bank(b.wasm, work, mut bank, false)
+        assert bank.slots.len() == 16 && bank.overflow.is_empty()
+        let first_task = work.try_recv()
+        let .Ok(t0) = first_task else { assert false; return }
+        let specs17 = specs16.clone()
+        specs17[0].kind = "p/rep"
+        specs17.push(WasmSpec { source: "s16", source_sig: "s", path: "sources[16].audio_filters[0]",
+            kind: "p/extra", id: "0", order: 0, owner: "p", generation: 1, grant: isocast.proto.object([]),
+            definition: isocast.proto.object([]), given: isocast.proto.object([]), iso: false })
+        bank.revision = 2
+        bank.specs = specs17
+        reconcile_bank(b.wasm, work, mut bank, false)
+        assert bank.overflow.len() == 1 && bank.overflow[0].spec.source == "s16"
+        let lr = b.wasm.layout.with { mut cur => cur.clone() }
+        assert lr.routes[0].pub_id == 0 && lr.routes[0].pub_pending
+        assert lr.routes[16].pub_id == 0 && !lr.routes[16].pub_pending
+        // Finishing the retiring worker creates the replacement slot (still !ready -> pending).
+        handle_done(b.wasm, work, mut bank, WorkerDone { id: t0.id, inst: move t0.inst }, false)
+        let lr2 = b.wasm.layout.with { mut cur => cur.clone() }
+        assert lr2.routes[0].pub_id != 0 && lr2.routes[0].pub_off && lr2.routes[0].pub_pending
+        // Drain remaining tasks; mark the replacement failed (off=true) -> dry fallback.
+        while work.try_recv() is .Ok(tk) {
+            let inst = tk.inst
+            if tk.id == lr2.routes[0].pub_id { inst.off = true }
+            handle_done(b.wasm, work, mut bank, WorkerDone { id: tk.id, inst: move inst }, false)
+        }
+        let lr3 = b.wasm.layout.with { mut cur => cur.clone() }
+        assert lr3.routes[0].pub_off && !lr3.routes[0].pub_pending
+
+        // 5. Full inbox retries a deferred .Install once space opens.
+        for _ in 0u64..256 {
+            assert b.wasm.inbox.try_send(.Demand(WasmDemand {})).is_ok()
+        }
+        assert b.wasm.inbox.try_send(.Install).is_err()
+        b.wasm.install_pending.store(true, .Release)
+        retry_wasm_install(b.wasm)
+        assert b.wasm.install_pending.load(.Acquire)
+        assert b.wasm.inbox.try_recv().is_ok()
+        retry_wasm_install(b.wasm)
+        assert !b.wasm.install_pending.load(.Acquire)
     }
 }
 

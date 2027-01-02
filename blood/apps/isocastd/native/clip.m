@@ -354,12 +354,15 @@ typedef struct {
     BOOL restartAudio;
     BOOL wantAudio;
     BOOL countedRestart;
+    BOOL useNv12;
     int64_t knownLength;
     size_t heldImageBytes;
     IsoClipFile *jobFile;
     // Outputs transferred to IsoClip on media thread once done && ok && !cancelled
     int64_t length;
     BOOL fileHasAudio;
+    BOOL videoNv12;
+    BOOL videoBt601;
     BOOL oom;
     BOOL busy;
     size_t videoBytes;
@@ -787,7 +790,7 @@ static IsoClipFile *openClipFile(NSString *name) {
 
 @interface IsoClip : NSObject {
 @public
-    BOOL open, opening, openFailed, openOom, wantAudio, fileHasAudio;
+    BOOL open, opening, openFailed, openOom, wantAudio, fileHasAudio, videoNv12, videoBt601;
     size_t videoBytes;
     int clipFd;
     off_t clipSize;
@@ -933,9 +936,109 @@ static AVURLAsset *makeClipAsset(IsoClipFile *f) {
     return asset;
 }
 
-static NSDictionary *videoOutputSettings(void) {
+static int64_t fmtDescInt(CMFormatDescriptionRef desc, CFStringRef key, int64_t fallback) {
+    CFPropertyListRef val = CMFormatDescriptionGetExtension(desc, key);
+    if (!val) return fallback;
+    CFTypeID tid = CFGetTypeID(val);
+    if (tid == CFBooleanGetTypeID()) return CFBooleanGetValue((CFBooleanRef)val) ? 1 : 0;
+    if (tid == CFNumberGetTypeID()) {
+        int64_t out = fallback;
+        if (CFNumberGetValue((CFNumberRef)val, kCFNumberSInt64Type, &out)) return out;
+    }
+    return fallback;
+}
+
+static BOOL cfStrEq(CFPropertyListRef val, CFStringRef want) {
+    return val && CFGetTypeID(val) == CFStringGetTypeID() && CFEqual(val, want);
+}
+
+// Decode opaque, even-sized, 8-bit limited-range SDR 4:2:0 tracks directly as
+// NV12 (420v) to avoid 2.67x larger 32BGRA IOSurfaces and decode-time YUV->BGRA
+// conversion. Keep 32BGRA for alpha, >8-bit, non-4:2:0, full-range, HDR/wide
+// gamut, odd dimensions, or multi-description tracks so colours stay exact.
+static BOOL trackCanUseNv12(AVAssetTrack *track, BOOL *outBt601) {
+    *outBt601 = NO;
+    // Keep rotated, flipped, or scaled tracks on 32BGRA so
+    // AVAssetReaderVideoCompositionOutput rotation handling never mixes with NV12.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    CGAffineTransform pref = track.preferredTransform;
+    NSArray *descs = track.formatDescriptions;
+#pragma clang diagnostic pop
+    if (!isfinite(pref.a) || !isfinite(pref.b) || !isfinite(pref.c) || !isfinite(pref.d) ||
+        fabs(pref.a - 1.0) >= 1e-6 || fabs(pref.b) >= 1e-6 ||
+        fabs(pref.c) >= 1e-6 || fabs(pref.d - 1.0) >= 1e-6) {
+        return NO;
+    }
+    if (descs.count != 1) return NO;
+    CMFormatDescriptionRef desc = (__bridge CMFormatDescriptionRef)descs.firstObject;
+    CMVideoCodecType sub = CMFormatDescriptionGetMediaSubType(desc);
+    if (sub != kCMVideoCodecType_H264 && sub != 'avc3' &&
+        sub != kCMVideoCodecType_HEVC && sub != 'hev1' &&
+        sub != kCMVideoCodecType_AV1) {
+        return NO;
+    }
+    CMVideoDimensions dim = CMVideoFormatDescriptionGetDimensions(desc);
+    if (dim.width <= 0 || dim.height <= 0 || (dim.width & 1) || (dim.height & 1)) return NO;
+    if (fmtDescInt(desc, kCMFormatDescriptionExtension_ContainsAlphaChannel, 0) != 0) return NO;
+    int64_t depth = fmtDescInt(desc, kCMFormatDescriptionExtension_Depth, 24);
+    if (depth > 24) return NO;
+    if (fmtDescInt(desc, kCMFormatDescriptionExtension_BitsPerComponent, 8) > 8) return NO;
+    if (fmtDescInt(desc, kCMFormatDescriptionExtension_FullRangeVideo, 0) != 0) return NO;
+
+    // Fail closed when the codec configuration atom is missing or truncated
+    // (e.g. in-band hev1/avc3/av01) so untagged 10-bit or 4:2:2 stays 32BGRA.
+    CFPropertyListRef atomsRef = CMFormatDescriptionGetExtension(
+        desc, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms);
+    if (!atomsRef || CFGetTypeID(atomsRef) != CFDictionaryGetTypeID()) return NO;
+    NSDictionary *atoms = (__bridge NSDictionary *)atomsRef;
+    if (sub == kCMVideoCodecType_HEVC || sub == 'hev1') {
+        NSData *hvcC = [atoms[@"hvcC"] isKindOfClass:[NSData class]] ? atoms[@"hvcC"] : nil;
+        if (!hvcC || hvcC.length < 19) return NO;
+        const uint8_t *b = (const uint8_t *)hvcC.bytes;
+        if ((b[16] & 0x03u) != 1u || (b[17] & 0x07u) != 0u || (b[18] & 0x07u) != 0u) return NO;
+    } else if (sub == kCMVideoCodecType_H264 || sub == 'avc3') {
+        NSData *avcC = [atoms[@"avcC"] isKindOfClass:[NSData class]] ? atoms[@"avcC"] : nil;
+        if (!avcC || avcC.length < 2) return NO;
+        uint8_t prof = ((const uint8_t *)avcC.bytes)[1];
+        if (prof != 66u && prof != 77u && prof != 88u && prof != 100u) return NO;
+    } else {
+        NSData *av1C = [atoms[@"av1C"] isKindOfClass:[NSData class]] ? atoms[@"av1C"] : nil;
+        if (!av1C || av1C.length < 3) return NO;
+        uint8_t b2 = ((const uint8_t *)av1C.bytes)[2];
+        if ((b2 & 0x7Cu) != 0x0Cu) return NO; /* 8-bit, non-mono, 4:2:0 */
+    }
+
+    CFPropertyListRef tr = CMFormatDescriptionGetExtension(desc, kCMFormatDescriptionExtension_TransferFunction);
+    if (tr && !cfStrEq(tr, kCMFormatDescriptionTransferFunction_ITU_R_709_2) &&
+        !cfStrEq(tr, kCMFormatDescriptionTransferFunction_sRGB)) {
+        return NO;
+    }
+    CFPropertyListRef pr = CMFormatDescriptionGetExtension(desc, kCMFormatDescriptionExtension_ColorPrimaries);
+    if (pr && !cfStrEq(pr, kCMFormatDescriptionColorPrimaries_ITU_R_709_2) &&
+        !cfStrEq(pr, kCMFormatDescriptionColorPrimaries_SMPTE_C) &&
+        !cfStrEq(pr, kCMFormatDescriptionColorPrimaries_EBU_3213)) {
+        return NO;
+    }
+    CFPropertyListRef mx = CMFormatDescriptionGetExtension(desc, kCMFormatDescriptionExtension_YCbCrMatrix);
+    if (mx) {
+        if (cfStrEq(mx, kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2)) {
+            *outBt601 = NO;
+        } else if (cfStrEq(mx, kCMFormatDescriptionYCbCrMatrix_ITU_R_601_4)) {
+            *outBt601 = YES;
+        } else {
+            return NO;
+        }
+    } else {
+        *outBt601 = (dim.width < 1280 && dim.height < 720);
+    }
+    return YES;
+}
+
+static NSDictionary *videoOutputSettings(BOOL nv12) {
+    OSType fmt = nv12 ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA;
     return @{
-        (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+        (id)kCVPixelBufferPixelFormatTypeKey: @(fmt),
         (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
         (id)kCVPixelBufferMetalCompatibilityKey: @YES
     };
@@ -1048,7 +1151,10 @@ static void clipRunJob(IsoClipJob *j) {
                                 resH = (double)rh;
                             }
                             if (fw > 0.0 && fh > 0.0 && fw <= 8192.0 && fh <= 8192.0) {
-                                size_t need = (size_t)ceil(resW) * (size_t)ceil(resH) * 4u * 2u;
+                                BOOL bt601 = NO;
+                                BOOL nv12 = trackCanUseNv12(vTrack, &bt601);
+                                size_t px = (size_t)ceil(resW) * (size_t)ceil(resH);
+                                size_t need = nv12 ? (px * 3u) : (px * 4u * 2u);
                                 if (!clipVideoReserve(need)) {
                                     j->oom = YES;
                                     vok = NO;
@@ -1058,8 +1164,70 @@ static void clipRunJob(IsoClipJob *j) {
                                     v->asset = asset;
                                     v->file = f;
                                     v->track = vTrack;
-                                    v->settings = videoOutputSettings();
+                                    v->settings = videoOutputSettings(nv12);
                                     vok = trackStartWithJob(v, j);
+                                    if (vok && nv12 && v->next) {
+                                        CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(v->next);
+                                        OSType pfmt = pb ? CVPixelBufferGetPixelFormatType(pb) : 0;
+                                        BOOL needBgra = NO;
+                                        BOOL reopenBgra = NO;
+                                        if (pb && pfmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
+                                            CFTypeRef mx = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, NULL);
+                                            if (mx) {
+                                                if (cfStrEq(mx, kCVImageBufferYCbCrMatrix_ITU_R_601_4)) bt601 = YES;
+                                                else if (cfStrEq(mx, kCVImageBufferYCbCrMatrix_ITU_R_709_2)) bt601 = NO;
+                                                else { needBgra = YES; reopenBgra = YES; }
+                                                CFRelease(mx);
+                                            }
+                                            CFTypeRef tr = CVBufferCopyAttachment(pb, kCVImageBufferTransferFunctionKey, NULL);
+                                            if (tr) {
+                                                if (!cfStrEq(tr, kCVImageBufferTransferFunction_ITU_R_709_2) &&
+                                                    !cfStrEq(tr, kCVImageBufferTransferFunction_sRGB)) {
+                                                    needBgra = YES; reopenBgra = YES;
+                                                }
+                                                CFRelease(tr);
+                                            }
+                                            CFTypeRef pr = CVBufferCopyAttachment(pb, kCVImageBufferColorPrimariesKey, NULL);
+                                            if (pr) {
+                                                if (!cfStrEq(pr, kCVImageBufferColorPrimaries_ITU_R_709_2) &&
+                                                    !cfStrEq(pr, kCVImageBufferColorPrimaries_SMPTE_C) &&
+                                                    !cfStrEq(pr, kCVImageBufferColorPrimaries_EBU_3213)) {
+                                                    needBgra = YES; reopenBgra = YES;
+                                                }
+                                                CFRelease(pr);
+                                            }
+                                        } else if (pb && pfmt == kCVPixelFormatType_32BGRA) {
+                                            needBgra = YES;
+                                        } else if (pb) {
+                                            needBgra = YES;
+                                            reopenBgra = YES;
+                                        }
+                                        if (needBgra) {
+                                            nv12 = NO;
+                                            bt601 = NO;
+                                            size_t bgraNeed = px * 4u * 2u;
+                                            size_t extra = bgraNeed > need ? (bgraNeed - need) : 0u;
+                                            if (!clipVideoReserve(extra)) {
+                                                [v stop];
+                                                v = nil;
+                                                j->oom = YES;
+                                                vok = NO;
+                                            } else {
+                                                j->videoBytes += extra;
+                                                if (reopenBgra) {
+                                                    [v stop];
+                                                    v = [IsoTrack new];
+                                                    v->asset = asset;
+                                                    v->file = f;
+                                                    v->track = vTrack;
+                                                    v->settings = videoOutputSettings(NO);
+                                                    vok = trackStartWithJob(v, j);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    j->videoNv12 = nv12;
+                                    j->videoBt601 = nv12 && bt601;
                                 }
                             } else {
                                 vok = NO;
@@ -1089,7 +1257,7 @@ static void clipRunJob(IsoClipJob *j) {
                 t->asset = asset;
                 t->file = f;
                 t->track = [asset tracksWithMediaType:(j->restartAudio ? AVMediaTypeAudio : AVMediaTypeVideo)].firstObject;
-                t->settings = j->restartAudio ? audioOutputSettings() : videoOutputSettings();
+                t->settings = j->restartAudio ? audioOutputSettings() : videoOutputSettings(j->useNv12);
                 if (t->track && trackStartWithJob(t, j)) {
                     if (j->restartAudio) j->audio = t;
                     else j->video = t;
@@ -1142,6 +1310,7 @@ static IsoClipJob *clipSubmitRestart(IsoClip *c, BOOL restartAudio) {
     j->isOpen = NO;
     j->restartAudio = restartAudio;
     j->countedRestart = YES;
+    j->useNv12 = c->videoNv12;
     j->knownLength = c->length;
     j->heldImageBytes = restartAudio ? 0u : c->videoBytes;
     j->jobFile = f;
@@ -1182,6 +1351,8 @@ static int clipPollOpen(IsoClip *c) {
     }
     c->length = j->length;
     c->fileHasAudio = j->fileHasAudio;
+    c->videoNv12 = j->videoNv12;
+    c->videoBt601 = j->videoBt601;
     c->videoBytes = j->videoBytes;
     j->videoBytes = 0;
     c->video = j->video;
@@ -1296,6 +1467,10 @@ int32_t iso_clip_info(uint32_t i, uint32_t *flags, uint64_t *length) {
         if (c->video || c->vRestartDropped || c->vSingleFrame || c->vloopReady) fl |= 1u;
         if (c->audio || c->aRestartDropped || c->loopReady) fl |= 2u;
         if (c->fileHasAudio || c->audio || c->aRestartDropped || c->loopReady) fl |= 4u;
+        if ((fl & 1u) && c->videoNv12) {
+            fl |= 8u;
+            if (c->videoBt601) fl |= 16u;
+        }
         *flags = fl;
         *length = (c->length > 0) ? (uint64_t)c->length : 0u;
         return 1;
@@ -1620,7 +1795,12 @@ bool iso_clip_frame(uint32_t i, uint64_t token, uint64_t slot, uint32_t fps, uin
             }
             CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(v->next);
             if (!pb) return false;
-            size_t frameBytes = CVPixelBufferGetBytesPerRow(pb) * CVPixelBufferGetHeight(pb);
+            size_t frameBytes = CVPixelBufferIsPlanar(pb)
+                ? (CVPixelBufferGetBytesPerRowOfPlane(pb, 0) * CVPixelBufferGetHeightOfPlane(pb, 0) +
+                   (CVPixelBufferGetPlaneCount(pb) > 1
+                       ? CVPixelBufferGetBytesPerRowOfPlane(pb, 1) * CVPixelBufferGetHeightOfPlane(pb, 1)
+                       : 0u))
+                : (CVPixelBufferGetBytesPerRow(pb) * CVPixelBufferGetHeight(pb));
             if (c->isMkv && frameBytes > c->videoBytes) {
                 size_t took = isoWebmTakeImageBytes(v->custom, frameBytes - c->videoBytes);
                 c->videoBytes += took;

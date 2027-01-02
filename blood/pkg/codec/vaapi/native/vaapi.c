@@ -5,7 +5,9 @@
 
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <time.h>
 #include <unistd.h>
 #include <va/va.h>
@@ -28,6 +30,9 @@ static struct {
     VA_FUNCTIONS(DECLARE)
 #undef DECLARE
     __typeof__(&vaQueryVendorString) QueryVendorString;
+#if VA_CHECK_VERSION(1, 1, 0)
+    __typeof__(&vaSetDriverName) SetDriverName;
+#endif
 #if VA_CHECK_VERSION(1, 10, 0)
     __typeof__(&vaGetDisplayAttributes) GetDisplayAttributes;
     __typeof__(&vaExportSurfaceHandle) ExportSurfaceHandle;
@@ -46,6 +51,9 @@ static void load(void) {
     VA_FUNCTIONS(LOAD)
 #undef LOAD
     va.QueryVendorString = dlsym(lib, "vaQueryVendorString");
+#if VA_CHECK_VERSION(1, 1, 0)
+    va.SetDriverName = dlsym(lib, "vaSetDriverName");
+#endif
 #if VA_CHECK_VERSION(1, 10, 0)
     va.GetDisplayAttributes = dlsym(lib, "vaGetDisplayAttributes");
     va.ExportSurfaceHandle = dlsym(lib, "vaExportSurfaceHandle");
@@ -57,6 +65,7 @@ static void load(void) {
 
 enum { RING = 4, RECON = RING + 1, PARAMS = 20 };
 enum { AVC_BRC = 64, HEVC_BRC = 128 };
+enum { SKIP_NONE = 0, SKIP_GEN8_IHD = 1 };
 enum {
     STEP_NONE, STEP_IMPORT, STEP_UPLOAD, STEP_PARAMS, STEP_BEGIN, STEP_RENDER,
     STEP_END, STEP_QUERY, STEP_SYNC, STEP_MAP, STEP_CODED, STEP_ENQUEUE, STEP_UNMAP
@@ -134,13 +143,164 @@ static uint32_t rc_mode(const Settings *c) {
     return c->mode == CQP ? VA_RC_CQP : c->mode == VBR ? VA_RC_VBR : VA_RC_CBR;
 }
 
+static pthread_mutex_t info_lock = PTHREAD_MUTEX_INITIALIZER;
+static char last_vendor[256];
+static uint32_t last_skip_reason;
+
+static void copy_cstr(char *dst, size_t cap, const char *src) {
+    if (!cap) return;
+    if (!src) { dst[0] = '\0'; return; }
+    size_t n = 0;
+    while (n + 1 < cap && src[n]) { dst[n] = src[n]; ++n; }
+    dst[n] = '\0';
+}
+
+static void set_last_info(const char *vendor, uint32_t reason) {
+    pthread_mutex_lock(&info_lock);
+    copy_cstr(last_vendor, sizeof(last_vendor), vendor);
+    last_skip_reason = reason;
+    pthread_mutex_unlock(&info_lock);
+}
+
+static bool parse_pci_hex(const char *buf, size_t len, uint16_t *out) {
+    size_t i = 0;
+    while (i < len && (buf[i] == ' ' || buf[i] == '\t')) ++i;
+    if (i + 2 <= len && buf[i] == '0' && (buf[i + 1] == 'x' || buf[i + 1] == 'X')) i += 2;
+    uint32_t v = 0, digits = 0;
+    while (i < len) {
+        char ch = buf[i];
+        if (ch == '\n' || ch == '\r' || ch == ' ' || ch == '\t' || ch == '\0') break;
+        uint32_t d;
+        if (ch >= '0' && ch <= '9') d = (uint32_t)(ch - '0');
+        else if (ch >= 'a' && ch <= 'f') d = (uint32_t)(ch - 'a' + 10);
+        else if (ch >= 'A' && ch <= 'F') d = (uint32_t)(ch - 'A' + 10);
+        else return false;
+        if (++digits > 4) return false;
+        v = (v << 4) | d;
+        ++i;
+    }
+    if (!digits) return false;
+    *out = (uint16_t)v;
+    return true;
+}
+
+static bool read_sysfs_hex(unsigned maj, unsigned min, const char *leaf, uint16_t *out) {
+    char p[96];
+    int n = snprintf(p, sizeof(p), "/sys/dev/char/%u:%u/device/%s", maj, min, leaf);
+    if (n <= 0 || (size_t)n >= sizeof(p)) return false;
+    int sfd = open(p, O_RDONLY | O_CLOEXEC);
+    if (sfd < 0) return false;
+    char buf[32];
+    ssize_t r = read(sfd, buf, sizeof(buf));
+    close(sfd);
+    return r > 0 && parse_pci_hex(buf, (size_t)r, out);
+}
+
+static bool read_pci_id(int fd, uint16_t *vendor, uint16_t *device) {
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISCHR(st.st_mode)) return false;
+    unsigned maj = (unsigned)major(st.st_rdev), min = (unsigned)minor(st.st_rdev);
+    return read_sysfs_hex(maj, min, "vendor", vendor) && read_sysfs_hex(maj, min, "device", device);
+}
+
+/* Intel Gen8: Broadwell (0x1600..0x163f) and Cherryview/Braswell (0x22b0..0x22b3). */
+static bool intel_is_gen8(uint16_t dev) {
+    return (dev & 0xffc0u) == 0x1600u || (dev >= 0x22b0u && dev <= 0x22b3u);
+}
+
+/* Intel GPUs older than Gen12 (Gen5..Gen11): disjoint from all Gen12+ PCI ID
+ * prefixes (0x02, 0x0b, 0x46, 0x49, 0x4c, 0x4f, 0x56, 0x64, 0x67, 0x7d, 0x9a,
+ * 0xa7, 0xb0, 0xd7, 0xe2, 0xf2, 0xfd). Skip the vaCopy tiling probe and staging
+ * path so older drivers keep the original upload call sequence. */
+static bool intel_is_pre_gen12(uint16_t dev) {
+    if (intel_is_gen8(dev)) return true;
+    uint8_t hi = (uint8_t)(dev >> 8);
+    switch (hi) {
+        case 0x00: /* ILK (Gen5) */
+        case 0x01: /* SNB/IVB (Gen6/7) */
+        case 0x04: case 0x0a: case 0x0c: case 0x0d: /* HSW (Gen7.5), BXT 0x0a84 */
+        case 0x0f: /* VLV/BYT (Gen7) */
+        case 0x19: /* SKL (Gen9) */
+        case 0x3e: /* CFL/WHL (Gen9.5) */
+        case 0x59: /* KBL (Gen9.5) */
+        case 0x5a: /* APL (Gen9), CNL (Gen10) */
+        case 0x9b: /* CML (Gen9.5) */
+        case 0x45: case 0x4e: case 0x8a: /* EHL/JSL/ICL (Gen11) */
+            return true;
+        default:
+            return dev == 0x1a84u || dev == 0x1a85u || /* BXT/APL */
+                   dev == 0x3184u || dev == 0x3185u || /* GLK */
+                   dev == 0x87c0u || dev == 0x87cau || /* AML */
+                   dev == 0xff05u;                     /* ICL */
+    }
+}
+
+static bool parse_uint_dec(const char **pp, uint32_t *out) {
+    const char *p = *pp;
+    if (*p < '0' || *p > '9') return false;
+    uint32_t v = 0;
+    while (*p >= '0' && *p <= '9') {
+        if (v > 100000u) return false;
+        v = v * 10u + (uint32_t)(*p - '0');
+        ++p;
+    }
+    *pp = p;
+    *out = v;
+    return true;
+}
+
+/* intel/media-driver #2128 (open PR #2129): CodechalEncoderState::FreeResources
+ * frees pHEVCTileinfo read from GPU-mapped status memory, aborting Gen8 H.264
+ * teardown with SIGABRT. Absent in 19.4.1; present in 20.1.pre1 / 20.1.0
+ * through 26.4.6 and master with no fixed release yet. Add an upper bound once
+ * a fixed release ships. Unparseable iHD versions fail closed on Gen8. */
+static bool ihd_gen8_affected(const char *vendor) {
+    if (!vendor || strncmp(vendor, "Intel iHD", 9)) return false;
+    const char *sep = strstr(vendor, " - ");
+    if (!sep) return true;
+    const char *p = sep + 3;
+    uint32_t maj = 0, min = 0;
+    if (!parse_uint_dec(&p, &maj) || *p != '.') return true;
+    ++p;
+    if (!parse_uint_dec(&p, &min)) return true;
+    return maj > 20u || (maj == 20u && min >= 1u);
+}
+
+/* Open a VADisplay, optionally selecting a driver per-display via
+ * vaSetDriverName instead of mutating the process environment. */
+static VADisplay open_display(int fd, const char *driver_name) {
+    VADisplay display = va.GetDisplayDRM(fd);
+    if (!display) return NULL;
+    va.SetErrorCallback(display, NULL, NULL);
+    va.SetInfoCallback(display, NULL, NULL);
+    if (driver_name) {
+#if VA_CHECK_VERSION(1, 1, 0)
+        char name[16];
+        size_t n = strlen(driver_name);
+        if (!va.SetDriverName || n >= sizeof(name)) { va.Terminate(display); return NULL; }
+        memcpy(name, driver_name, n + 1);
+        if (va.SetDriverName(display, name)) { va.Terminate(display); return NULL; }
+#else
+        va.Terminate(display);
+        return NULL;
+#endif
+    }
+    int major = 0, minor = 0;
+    if (va.Initialize(display, &major, &minor)) { va.Terminate(display); return NULL; }
+    return display;
+}
+
 /* Choose the first node that can actually encode, then prefer the regular
  * entrypoint. A device override is exclusive; do not silently switch GPUs. */
 static unsigned discover(Driver *d, const Settings *c, uint32_t *w, uint32_t *h) {
     pthread_once(&once, load);
-    if (!available) return 0;
+    if (!available) { if (!c) set_last_info("", SKIP_NONE); return 0; }
     const char *override = getenv("BLOOD_VAAPI_DEVICE");
+    const char *env_drv = getenv("LIBVA_DRIVER_NAME");
+    bool user_drv = env_drv && env_drv[0] != '\0';
     char path[] = "/dev/dri/renderD128";
+    char seen_vendor[256] = {0}, blocked_vendor[256] = {0};
+    uint32_t blocked_reason = SKIP_NONE;
     const VAProfile profiles[] = { VAProfileH264High, VAProfileH264Main, VAProfileH264ConstrainedBaseline,
                                    VAProfileHEVCMain, VAProfileHEVCMain10 };
     for (unsigned i = 0; i < (override ? 1u : 8u); ++i) {
@@ -148,12 +308,24 @@ static unsigned discover(Driver *d, const Settings *c, uint32_t *w, uint32_t *h)
         path[sizeof(path)-2] = '0' + (128 + i) % 10;
         int fd = open(override ? override : path, O_RDWR | O_CLOEXEC | O_NONBLOCK);
         if (fd < 0) continue;
-        VADisplay display = va.GetDisplayDRM(fd);
+        uint16_t pci_vendor = 0, pci_device = 0;
+        bool is_intel = read_pci_id(fd, &pci_vendor, &pci_device) && pci_vendor == 0x8086u;
+        bool gen8 = is_intel && intel_is_gen8(pci_device);
+        bool pre_gen12 = is_intel && intel_is_pre_gen12(pci_device);
+        VADisplay display = NULL;
+        if (gen8 && !user_drv) display = open_display(fd, "i965");
+        if (!display) display = open_display(fd, NULL);
         if (!display) { close(fd); continue; }
-        va.SetErrorCallback(display, NULL, NULL);
-        va.SetInfoCallback(display, NULL, NULL);
-        int major, minor;
-        if (va.Initialize(display, &major, &minor)) { va.Terminate(display); close(fd); continue; }
+        /* vaQueryVendorString reads libva's cached str_vendor without calling the driver. */
+        const char *vendor = va.QueryVendorString ? va.QueryVendorString(display) : NULL;
+        if (gen8 && ihd_gen8_affected(vendor)) {
+            copy_cstr(blocked_vendor, sizeof(blocked_vendor), vendor);
+            blocked_reason = SKIP_GEN8_IHD;
+            va.Terminate(display);
+            close(fd);
+            continue;
+        }
+        if (!seen_vendor[0] && vendor) copy_cstr(seen_vendor, sizeof(seen_vendor), vendor);
         int limit = va.MaxNumEntrypoints(display);
         VAEntrypoint *entries = limit > 0 && limit <= 4096 ? calloc(limit, sizeof(*entries)) : NULL;
         unsigned mask = 0;
@@ -186,11 +358,18 @@ static unsigned discover(Driver *d, const Settings *c, uint32_t *w, uint32_t *h)
             }
         }
         free(entries);
-        if (mask) { d->fd = fd; return mask; }
+        if (mask) {
+            d->fd = fd;
+            d->no_copy = pre_gen12;
+            set_last_info(vendor, SKIP_NONE);
+            return mask;
+        }
         va.Terminate(display);
         d->display = NULL;
         close(fd);
     }
+    if (blocked_reason != SKIP_NONE) set_last_info(blocked_vendor, blocked_reason);
+    else if (!c) set_last_info(seen_vendor, SKIP_NONE);
     return 0;
 }
 
@@ -200,6 +379,16 @@ uint32_t blood_vaapi_probe(uint32_t *width, uint32_t *height) {
     unsigned mask = discover(&d, NULL, width, height);
     if (mask) { va.Terminate(d.display); close(d.fd); }
     return mask;
+}
+
+uint32_t blood_vaapi_info(uint8_t *vendor, size_t cap, uint32_t *reason) {
+    pthread_mutex_lock(&info_lock);
+    if (reason) *reason = last_skip_reason;
+    size_t n = strlen(last_vendor);
+    if (n > cap) n = cap;
+    if (n && vendor) memcpy(vendor, last_vendor, n);
+    pthread_mutex_unlock(&info_lock);
+    return (uint32_t)n;
 }
 
 static bool hevc_feature(unsigned value) {
@@ -289,19 +478,21 @@ static int start(Session *s) {
     VAConfigAttrib attrs[] = { {VAConfigAttribRTFormat, d->format}, {VAConfigAttribRateControl, rc_mode(c)},
                                {VAConfigAttribEncPackedHeaders, d->packed} };
     if (va.CreateConfig(d->display, d->profile, d->entry, attrs, packed == VA_ATTRIB_NOT_SUPPORTED ? 2 : 3,
-                        &d->config)) return DISABLED;
+                        &d->config)) { d->config = VA_INVALID_ID; return DISABLED; }
     VASurfaceAttrib pixel = { .type = VASurfaceAttribPixelFormat, .flags = VA_SURFACE_ATTRIB_SETTABLE,
         .value = { .type = VAGenericValueTypeInteger, .value.i = (int)c->format } };
     if (va.CreateSurfaces(d->display, d->format, d->width, d->height, d->surfaces, RING + RECON, &pixel, 1))
         return FAULT;
     d->allocated = true;
     if (va.CreateContext(d->display, d->config, d->width, d->height, VA_PROGRESSIVE,
-                         d->surfaces, RING + RECON, &d->context)) return FAULT;
+                         d->surfaces, RING + RECON, &d->context)) { d->context = VA_INVALID_ID; return FAULT; }
     size_t bytes = (size_t)d->width * d->height * 3 + 65536;
     if (bytes > MAX_SAMPLE) bytes = MAX_SAMPLE;
     for (unsigned i = 0; i < RING; ++i) {
-        if (va.CreateBuffer(d->display, d->context, VAEncCodedBufferType, bytes, 1, NULL, &d->jobs[i].coded))
+        if (va.CreateBuffer(d->display, d->context, VAEncCodedBufferType, bytes, 1, NULL, &d->jobs[i].coded)) {
+            d->jobs[i].coded = VA_INVALID_ID;
             return FAULT;
+        }
     }
     d->diag.entry = (uint32_t)d->entry;
     d->diag.packed = d->packed;
@@ -321,15 +512,33 @@ static void recycle(Driver *d, Job *j) {
     if (j->external) { va.DestroySurfaces(d->display, &j->target, 1); j->external = false; }
 }
 
+/* Destroy context-owned buffers before vaDestroyContext (iHD's
+ * DdiMedia_DestroyBuffer reads the buffer's owning encoder context), then
+ * release any imported external surfaces only after the context is gone. */
+static void destroy_context(Driver *d) {
+    for (unsigned i = 0; i < RING; ++i) {
+        Job *j = &d->jobs[i];
+        while (j->count) va.DestroyBuffer(d->display, j->buffers[--j->count]);
+        if (j->coded != VA_INVALID_ID) {
+            va.DestroyBuffer(d->display, j->coded);
+            j->coded = VA_INVALID_ID;
+        }
+    }
+    if (d->context != VA_INVALID_ID) {
+        va.DestroyContext(d->display, d->context);
+        d->context = VA_INVALID_ID;
+    }
+    for (unsigned i = 0; i < RING; ++i) {
+        Job *j = &d->jobs[i];
+        if (j->external) { va.DestroySurfaces(d->display, &j->target, 1); j->external = false; }
+    }
+}
+
 static void stop(Session *s) {
     Driver *d = s->driver;
     if (!d) return;
     if (d->display) {
-        for (unsigned i = 0; i < RING; ++i) {
-            recycle(d, &d->jobs[i]);
-            if (d->jobs[i].coded != VA_INVALID_ID) va.DestroyBuffer(d->display, d->jobs[i].coded);
-        }
-        if (d->context != VA_INVALID_ID) va.DestroyContext(d->display, d->context);
+        destroy_context(d);
         if (d->staging != VA_INVALID_ID) va.DestroySurfaces(d->display, &d->staging, 1);
         if (d->allocated) va.DestroySurfaces(d->display, d->surfaces, RING + RECON);
         if (d->config != VA_INVALID_ID) va.DestroyConfig(d->display, d->config);
@@ -1096,10 +1305,7 @@ static int failed(Session *s, VAStatus status, uint32_t step, uint32_t frame) {
     s->failed = true;
     d->diag.step = step;
     d->diag.frame = frame;
-    if (d->context != VA_INVALID_ID) {
-        va.DestroyContext(d->display, d->context);
-        d->context = VA_INVALID_ID;
-    }
+    if (d->display) destroy_context(d);
     while (s->pending) {
         Job *j = &d->jobs[d->head++ % RING];
         complete(s, j->in.surface);

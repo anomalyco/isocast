@@ -21,12 +21,42 @@ priv struct LiveSecret {
     value: secrets.Secret,
 }
 
+priv fn secret_tag(value: [u8]) -> u64 {
+    let d: [u8; 32] = std.crypto.sha256(value)
+    let out = 0u64
+    for i in 0..8 { out |= d[i].to_u64() << (i * 8) }
+    out
+}
+
 priv struct CredentialPins {
     accounts: Vec<PinnedAccount> = [],
     live_rtc: Vec<LiveSecret> = [],
     learned: Vec<secrets.Secret> = [],
+    learned_tags: Vec<u64> = [],
     learned_evictions: u64 = 0,
     overflow: bool = false,
+    gen: u64 = 1,
+    matcher_valid: bool = false,
+    matcher_gen: u64 = 0,
+    matcher_literal_mask: bool = false,
+    matcher_builds: u64 = 0,
+    matcher: redact.SeedMatcher = redact.SeedMatcher.new(),
+}
+
+priv fn bump_pins_gen(mut pins: CredentialPins) {
+    let next = pins.gen.wrapping_add(1)
+    pins.gen = if next == 0 { 1u64 } else { next }
+}
+
+// Immediately erase the cached compiled matcher when any credential is retired
+// (rotated, replaced, dropped, or evicted) so retired bytes do not stay resident.
+priv fn retire_pins_matcher(mut pins: CredentialPins) {
+    if pins.matcher_valid {
+        pins.matcher.wipe()
+        pins.matcher_valid = false
+        pins.matcher_literal_mask = false
+    }
+    bump_pins_gen(mut pins)
 }
 
 priv fn pin_credential(mut pins: CredentialPins, account: str, value: [u8]) {
@@ -45,9 +75,11 @@ priv fn pin_credential(mut pins: CredentialPins, account: str, value: [u8]) {
             }
         }
         entry.values.push(secrets.Secret.new(value))
+        let retired = false
         while entry.values.len() > 3 {
-            if entry.values.try_remove(0) is .Some(old) { old.wipe() }
+            if entry.values.try_remove(0) is .Some(old) { old.wipe(); retired = true }
         }
+        if retired { retire_pins_matcher(mut pins) } else { bump_pins_gen(mut pins) }
         return
     }
     if pins.accounts.len() >= MAX_PIN_ACCOUNTS {
@@ -55,6 +87,7 @@ priv fn pin_credential(mut pins: CredentialPins, account: str, value: [u8]) {
         return
     }
     pins.accounts.push(PinnedAccount { account: account.clone(), values: [secrets.Secret.new(value)] })
+    bump_pins_gen(mut pins)
 }
 
 priv fn track_rtc_password(mut pins: CredentialPins, fd: u64, pwd: [u8]) {
@@ -65,12 +98,15 @@ priv fn track_rtc_password(mut pins: CredentialPins, fd: u64, pwd: [u8]) {
     }
     for entry in mut pins.live_rtc {
         if entry.id == fd {
+            if std.bytes.eq(entry.value.expose(), pwd) { return }
             entry.value.wipe()
             entry.value = secrets.Secret.new(pwd)
+            retire_pins_matcher(mut pins)
             return
         }
     }
     pins.live_rtc.push(LiveSecret { id: fd, value: secrets.Secret.new(pwd) })
+    bump_pins_gen(mut pins)
 }
 
 priv fn drop_rtc_password(mut pins: CredentialPins, fd: u64) {
@@ -78,6 +114,7 @@ priv fn drop_rtc_password(mut pins: CredentialPins, fd: u64) {
     while i < pins.live_rtc.len() {
         if pins.live_rtc[i].id == fd {
             if pins.live_rtc.try_remove(i) is .Some(old) { old.value.wipe() }
+            retire_pins_matcher(mut pins)
             return
         }
         i += 1
@@ -94,6 +131,11 @@ priv fn wipe_pins(mut pins: CredentialPins) {
     pins.live_rtc.clear()
     for v in mut pins.learned { v.wipe() }
     pins.learned.clear()
+    pins.learned_tags.clear()
+    pins.matcher.wipe()
+    pins.matcher_valid = false
+    pins.matcher_literal_mask = false
+    bump_pins_gen(mut pins)
     pins.overflow = false
 }
 
@@ -128,14 +170,6 @@ priv fn json_escaped_secret(value: str) -> str {
     ""
 }
 
-priv fn text_contains_seed(text: str, value: str) -> bool {
-    if "[redacted]".contains(value) {
-        count_outside_mask(text, value) > 0
-    } else {
-        text.contains(value)
-    }
-}
-
 // Bounded 512-entry LRU cache of API-learned credential strings (8..=4096 B),
 // kept strictly separate from pinned credentials so API traffic can never
 // evict a pin or trip pins.overflow.
@@ -147,19 +181,26 @@ priv fn learn_credential(mut pins: CredentialPins, value: str) {
     for entry in pins.live_rtc {
         if std.bytes.eq(entry.value.expose(), value) { return }
     }
+    let tag = secret_tag(value)
     for i in 0..pins.learned.len() {
-        if std.bytes.eq(pins.learned[i].expose(), value) {
+        if pins.learned_tags[i] == tag && std.bytes.eq(pins.learned[i].expose(), value) {
             if i + 1 < pins.learned.len() {
                 if pins.learned.try_remove(i) is .Some(kept) { pins.learned.push(kept) }
+                if pins.learned_tags.try_remove(i) is .Some(kt) { pins.learned_tags.push(kt) }
             }
             return
         }
     }
+    let retired = false
     if pins.learned.len() >= MAX_LEARNED_SECRETS {
         if pins.learned.try_remove(0) is .Some(old) { old.wipe() }
+        let _ = pins.learned_tags.try_remove(0)
         pins.learned_evictions = pins.learned_evictions.saturating_add(1)
+        retired = true
     }
     pins.learned.push(secrets.Secret.new(value))
+    pins.learned_tags.push(tag)
+    if retired { retire_pins_matcher(mut pins) } else { bump_pins_gen(mut pins) }
 }
 
 priv fn learn_from_json(mut pins: CredentialPins, v: std.json.Value, depth: u64, mut budget: u64, skip_top_key: bool) {
@@ -188,8 +229,9 @@ priv fn learn_from_json(mut pins: CredentialPins, v: std.json.Value, depth: u64,
             }
         }
     } else if v.is_array() {
-        for item in isocast.proto.items(v) {
+        for i in 0..v.len() {
             if budget == 0 { return }
+            let item = v.at_view(i) ?? continue
             if item.is_object() || item.is_array() {
                 learn_from_json(mut pins, item, depth + 1, mut budget, false)
             }
@@ -210,10 +252,11 @@ priv fn netsrc_kind_for_url(kind: str, url: str) -> str {
 // pins.overflow (learn_credential keeps the separate 512-entry LRU cache).
 priv fn learn_netsrc_doc(mut pins: CredentialPins, doc: std.json.Value) {
     if !doc.is_object() { return }
-    let rows = isocast.proto.items(isocast.proto.get(doc, "sources"))
+    let .Some(rows) = doc.get_view("sources") else { return }
+    if !rows.is_array() { return }
     let limit = std.num.min(rows.len(), 64u64)
     for i in 0..limit {
-        let row = rows[i]
+        let row = rows.at_view(i) ?? continue
         let url = isocast.proto.text(row, "url", "")
         if url.is_empty() { continue }
         let nk = netsrc_kind_for_url(isocast.proto.text(row, "kind", ""), url)
@@ -229,16 +272,18 @@ priv fn learn_from_request(mut pins: CredentialPins, method: str, params: std.js
     let skip_top_key = method is "data_set" | "data_get" | "data_delete"
     learn_from_json(mut pins, params, 0, mut budget, skip_top_key)
     if method is "apply" | "apply_checked" | "plan" | "start" | "estimate_capacity" | "tune" {
-        let setup = isocast.proto.get(params, "setup")
-        let patch = isocast.proto.get(params, "patch")
-        for pk in isocast.proto.collect_pasted_keys(setup) {
-            learn_credential(mut pins, pk)
+        if params.get_view("setup") is .Some(setup) {
+            for pk in isocast.proto.collect_pasted_keys(setup) {
+                learn_credential(mut pins, pk)
+            }
+            learn_netsrc_doc(mut pins, setup)
         }
-        for pk in isocast.proto.collect_pasted_keys(patch) {
-            learn_credential(mut pins, pk)
+        if params.get_view("patch") is .Some(patch) {
+            for pk in isocast.proto.collect_pasted_keys(patch) {
+                learn_credential(mut pins, pk)
+            }
+            learn_netsrc_doc(mut pins, patch)
         }
-        learn_netsrc_doc(mut pins, setup)
-        learn_netsrc_doc(mut pins, patch)
     } else if (method is "stream_key_set" | "optimize" | "speed_test") && params.is_object() {
         for pk in isocast.proto.collect_pasted_keys(isocast.proto.object([("stream", params.clone())])) {
             learn_credential(mut pins, pk)
@@ -257,17 +302,29 @@ priv fn has_multiline_seed(rs: ReportSecrets) -> bool {
 
 priv struct ReportSecrets {
     seeds: Vec<secrets.Secret> = [],
+    seed_tags: Vec<u64> = [],
     ci_seeds: Vec<secrets.Secret> = [],
+    ci_tags: Vec<u64> = [],
     literal_mask: bool = false,
     incomplete: bool = false,
     reason: str = "",
+    matcher_ready: bool = false,
+    matcher_seeds_len: u64 = 0,
+    matcher_ci_len: u64 = 0,
+    matcher: redact.SeedMatcher = redact.SeedMatcher.new(),
 }
 
 priv fn wipe_report_secrets(mut rs: ReportSecrets) {
     for v in mut rs.seeds { v.wipe() }
     rs.seeds.clear()
+    rs.seed_tags.clear()
     for v in mut rs.ci_seeds { v.wipe() }
     rs.ci_seeds.clear()
+    rs.ci_tags.clear()
+    rs.matcher.wipe()
+    rs.matcher_ready = false
+    rs.matcher_seeds_len = 0
+    rs.matcher_ci_len = 0
 }
 
 priv fn mark_incomplete(mut rs: ReportSecrets, reason: str) {
@@ -285,10 +342,12 @@ priv fn push_report_seed(mut rs: ReportSecrets, value: [u8]) {
         mark_incomplete(mut rs, "a live credential exceeds the redaction size limit")
         return
     }
-    for existing in rs.seeds {
-        if std.bytes.eq(existing.expose(), value) { return }
+    let tag = secret_tag(value)
+    for i in 0..rs.seeds.len() {
+        if rs.seed_tags[i] == tag && std.bytes.eq(rs.seeds[i].expose(), value) { return }
     }
     rs.seeds.push(secrets.Secret.new(value))
+    rs.seed_tags.push(tag)
 }
 
 priv fn push_ci_seed(mut rs: ReportSecrets, value: str) {
@@ -303,10 +362,12 @@ priv fn push_ci_seed(mut rs: ReportSecrets, value: str) {
         rs.literal_mask = true
         return
     }
-    for existing in rs.ci_seeds {
-        if std.bytes.eq(existing.expose(), low) { return }
+    let tag = secret_tag(low)
+    for i in 0..rs.ci_seeds.len() {
+        if rs.ci_tags[i] == tag && std.bytes.eq(rs.ci_seeds[i].expose(), low) { return }
     }
     rs.ci_seeds.push(secrets.Secret.new(low))
+    rs.ci_tags.push(tag)
 }
 
 priv fn push_binary_key_seeds(mut rs: ReportSecrets, raw: [u8]) {
@@ -362,11 +423,11 @@ priv fn collect_request_secrets(raw: [u8], mut rs: ReportSecrets) {
     }
 }
 
-priv fn collect_live_secrets(s: Server, mut rs: ReportSecrets) {
-    if s.pins.overflow {
+priv fn collect_pin_secrets(pins: CredentialPins, mut rs: ReportSecrets) {
+    if pins.overflow {
         mark_incomplete(mut rs, "credential pin capacity was exceeded")
     }
-    for entry in s.pins.accounts {
+    for entry in pins.accounts {
         let is_code = entry.account.ends_with(":user_code")
         for v in entry.values {
             push_report_seed(mut rs, v.expose())
@@ -376,12 +437,15 @@ priv fn collect_live_secrets(s: Server, mut rs: ReportSecrets) {
             }
         }
     }
-    for entry in s.pins.live_rtc {
+    for entry in pins.live_rtc {
         push_report_seed(mut rs, entry.value.expose())
     }
-    for v in s.pins.learned {
+    for v in pins.learned {
         push_report_seed(mut rs, v.expose())
     }
+}
+
+priv fn collect_non_pin_live_secrets(s: Server, mut rs: ReportSecrets) {
     push_report_seed(mut rs, s.key.expose())
     push_report_seed(mut rs, s.ws.password.expose())
     push_report_seed(mut rs, s.ingest_x.http.token.expose())
@@ -458,6 +522,12 @@ priv fn collect_live_secrets(s: Server, mut rs: ReportSecrets) {
     }
 }
 
+priv fn collect_live_secrets(s: Server, mut rs: ReportSecrets) {
+    collect_pin_secrets(s.pins, mut rs)
+    collect_non_pin_live_secrets(s, mut rs)
+    prepare_report_secrets(mut rs)
+}
+
 priv fn collect_stream_accounts(doc: std.json.Value, mut accounts: Vec<(str, str)>) {
     for t in isocast.control.stream_targets(doc) {
         let current = isocast.control.destination_account(t)
@@ -519,7 +589,8 @@ priv fn collect_account_secrets(s: Server, account: str, old: str, mut rs: Repor
 priv fn collect_report_secrets(s: Server) -> ReportSecrets needs { std.sys.Fs, secrets.Secrets } {
     let rs = ReportSecrets {}
     let hint = store_hint(s)
-    collect_live_secrets(s, mut rs)
+    collect_pin_secrets(s.pins, mut rs)
+    collect_non_pin_live_secrets(s, mut rs)
 
     let accounts: Vec<(str, str)> = []
     collect_stream_accounts(s.ctl.setup.raw, mut accounts)
@@ -577,6 +648,7 @@ priv fn collect_report_secrets(s: Server) -> ReportSecrets needs { std.sys.Fs, s
             .Err(_) => mark_incomplete(mut rs, "account grant could not be read; $hint"),
         }
     }
+    prepare_report_secrets(mut rs)
     rs
 }
 
@@ -585,52 +657,316 @@ priv fn wipe_str_vec(mut items: Vec<str>) {
     items.clear()
 }
 
-priv fn scrub_with_report_secrets(rs: ReportSecrets, text: str) -> str {
-    for seed in rs.seeds {
-        if !seed.expose().is_empty() && std.bytes.eq(text, seed.expose()) { return "[redacted]" }
+priv fn push_matcher_seed(raw: [u8], mut out: Vec<str>, mut literal_mask: bool) {
+    if raw.is_empty() { return }
+    if std.bytes.eq(raw, "[redacted]") {
+        literal_mask = true
+        return
     }
-    if !rs.ci_seeds.is_empty() {
-        let lower_full = std.text.ascii_lower_str(text)
-        for seed in rs.ci_seeds {
-            if !seed.expose().is_empty() && std.bytes.eq(lower_full, seed.expose()) { return "[redacted]" }
-        }
-    }
-    let plain_seeds: Vec<str> = []
-    let ci_seeds: Vec<str> = []
-    defer wipe_str_vec(mut plain_seeds)
-    defer wipe_str_vec(mut ci_seeds)
-    for seed in rs.seeds {
-        let raw = seed.expose()
-        if raw.len() < 4 { continue }
-        if (try std.text.from_utf8_slice(raw)) is .Ok(val) {
+    if (try std.text.from_utf8_slice(raw)) is .Ok(val) {
+        if val.len() >= 4 {
             let esc = json_escaped_secret(val)
-            if esc.len() >= 4 && esc != val { plain_seeds.push(esc) }
-            plain_seeds.push(val)
+            if esc.len() >= 4 && esc != val { out.push(esc) }
+        }
+        out.push(val)
+    }
+}
+
+priv fn build_matcher_from_range(seeds: Vec<secrets.Secret>, s_from: u64,
+    ci_seeds: Vec<secrets.Secret>, c_from: u64) -> redact.SeedMatcher {
+    let plain: Vec<str> = []
+    let ci: Vec<str> = []
+    defer wipe_str_vec(mut plain)
+    defer wipe_str_vec(mut ci)
+    let lit = false
+    for i in s_from..seeds.len() { push_matcher_seed(seeds[i].expose(), mut plain, mut lit) }
+    for i in c_from..ci_seeds.len() { push_matcher_seed(ci_seeds[i].expose(), mut ci, mut lit) }
+    redact.SeedMatcher.build(plain, ci)
+}
+
+priv fn prepare_report_secrets(mut rs: ReportSecrets) {
+    if rs.matcher_ready && rs.matcher_seeds_len == rs.seeds.len() && rs.matcher_ci_len == rs.ci_seeds.len() {
+        return
+    }
+    rs.matcher.wipe()
+    rs.matcher = build_matcher_from_range(rs.seeds, 0, rs.ci_seeds, 0)
+    rs.matcher_seeds_len = rs.seeds.len()
+    rs.matcher_ci_len = rs.ci_seeds.len()
+    rs.matcher_ready = true
+}
+
+// Build and retain the compiled matcher for pinned, live-RTC, and learned
+// credentials once per generation of `pins`.
+priv fn ensure_pins_matcher(mut pins: CredentialPins) {
+    if pins.matcher_valid && pins.matcher_gen == pins.gen { return }
+    pins.matcher.wipe()
+    let plain: Vec<str> = []
+    let ci: Vec<str> = []
+    defer wipe_str_vec(mut plain)
+    defer wipe_str_vec(mut ci)
+    let lit = false
+    for entry in pins.accounts {
+        let is_code = entry.account.ends_with(":user_code")
+        for v in entry.values {
+            let raw = v.expose()
+            push_matcher_seed(raw, mut plain, mut lit)
+            if is_code {
+                if (try std.text.from_utf8_slice(raw)) is .Ok(code) {
+                    defer std.text.zeroize(mut code)
+                    let low = std.text.ascii_lower_str(code)
+                    defer std.text.zeroize(mut low)
+                    push_matcher_seed(low, mut ci, mut lit)
+                }
+            }
         }
     }
-    for seed in rs.ci_seeds {
-        let raw = seed.expose()
-        if raw.len() < 4 { continue }
-        if (try std.text.from_utf8_slice(raw)) is .Ok(val) {
-            let esc = json_escaped_secret(val)
-            if esc.len() >= 4 && esc != val { ci_seeds.push(esc) }
-            ci_seeds.push(val)
-        }
+    for entry in pins.live_rtc { push_matcher_seed(entry.value.expose(), mut plain, mut lit) }
+    for v in pins.learned { push_matcher_seed(v.expose(), mut plain, mut lit) }
+    pins.matcher = redact.SeedMatcher.build(plain, ci)
+    pins.matcher_gen = pins.gen
+    pins.matcher_literal_mask = lit
+    pins.matcher_valid = true
+    pins.matcher_builds = pins.matcher_builds.saturating_add(1)
+}
+
+priv fn scrub_with_pair_quota(a: redact.SeedMatcher, b: redact.SeedMatcher, text: str, mut quota: redact.VerifyQuota) -> str {
+    if quota.exhausted() { return "[redacted]" }
+    if !text.is_empty() && text.len() < 4 && (a.matches_short_exact(text) || b.matches_short_exact(text)) {
+        return "[redacted]"
     }
-    let out = redact.scrub_with_seeds(text, plain_seeds, ci_seeds)
-    // If the description is valid JSON (including unicode-escaped sensitive keys),
+    let out = redact.scrub_with_matchers_quota(text, a, b, mut quota)
+    if quota.exhausted() { return "[redacted]" }
+    // If the text is valid JSON (including unicode-escaped sensitive keys),
     // also run the unbounded JSON-aware pass against all seeds.
-    if redact.scrub_json_with_seeds(out, plain_seeds, ci_seeds) is .Some(jout) {
-        return redact.scrub_with_seeds(jout, plain_seeds, ci_seeds)
+    if redact.scrub_json_with_matchers_quota(out, a, b, mut quota) is .Some(jout) {
+        if quota.exhausted() { return "[redacted]" }
+        return redact.scrub_with_matchers_quota(jout, a, b, mut quota)
     }
     out
 }
 
+// Exact, unbounded scrub used by off-control-loop report collection and
+// non-`logs` callers; control-loop `logs` and log emission pass a bounded quota.
+priv fn scrub_with_pair(a: redact.SeedMatcher, b: redact.SeedMatcher, text: str) -> str {
+    let q = redact.VerifyQuota.unlimited()
+    scrub_with_pair_quota(a, b, text, mut q)
+}
+
+priv fn contains_any_pair_quota(a: redact.SeedMatcher, b: redact.SeedMatcher, literal_mask: bool, text: str, mut quota: redact.VerifyQuota) -> bool {
+    if quota.exhausted() { return true }
+    if literal_mask && text.contains("[redacted]") { return true }
+    a.contains_any_quota(text, mut quota) || b.contains_any_quota(text, mut quota)
+}
+
+priv fn scrub_with_report_secrets(rs: ReportSecrets, text: str) -> str {
+    if rs.matcher_ready {
+        if rs.matcher_seeds_len == rs.seeds.len() && rs.matcher_ci_len == rs.ci_seeds.len() {
+            return scrub_with_pair(rs.matcher, redact.SeedMatcher.new(), text)
+        }
+        let delta = build_matcher_from_range(rs.seeds, rs.matcher_seeds_len, rs.ci_seeds, rs.matcher_ci_len)
+        defer delta.wipe()
+        return scrub_with_pair(rs.matcher, delta, text)
+    }
+    let tmp = build_matcher_from_range(rs.seeds, 0, rs.ci_seeds, 0)
+    defer tmp.wipe()
+    scrub_with_pair(tmp, redact.SeedMatcher.new(), text)
+}
+
 priv fn scrub_server(s: Server, text: str) -> str {
+    if s.pins.matcher_valid && s.pins.matcher_gen == s.pins.gen {
+        let extra = ReportSecrets {}
+        defer wipe_report_secrets(mut extra)
+        collect_non_pin_live_secrets(s, mut extra)
+        prepare_report_secrets(mut extra)
+        return scrub_with_pair(s.pins.matcher, extra.matcher, text)
+    }
     let rs = ReportSecrets {}
     defer wipe_report_secrets(mut rs)
     collect_live_secrets(s, mut rs)
     scrub_with_report_secrets(rs, text)
+}
+
+priv struct LogCandidate {
+    file_idx: u64 = 0,
+    offset: u64 = 0,
+    time: str,
+    raw: str,
+    done: Option<(std.json.Value, u64)> = .None,
+}
+
+priv struct FileLogCands {
+    name: str,
+    cands: Vec<LogCandidate> = [],
+    non_monotonic: bool = false,
+}
+
+// Conservative pre-check matching `project_log_row_for_plugin`; the full
+// projection still runs on the scrubbed row before anything is returned.
+priv fn plugin_may_see_log_row(quick: std.json.Value, comp: str, plugin_id: str) -> bool {
+    if comp.is_empty() || comp.starts_with("chat") || comp == "native" || comp == "panic" {
+        return false
+    }
+    if comp == "api" {
+        let owner = if quick.get_view("fields") is .Some(f) && f.get_view("client") is .Some(cl) {
+            isocast.proto.text(cl, "plugin", "")
+        } else { "" }
+        return !owner.is_empty() && (owner == plugin_id || plugin_id == "[redacted]")
+    }
+    comp is "lifecycle" | "engine" | "recording" | "stream" | "capture" | "writer" | "encoder" | "metrics" | "trace" | "developer" | "compositor"
+}
+
+priv fn prefilter_log_row(raw: [u8], rank: i32, component: str, plugin_id: str) -> Option<LogCandidate> {
+    let text = std.text.from_utf8_slice(raw) ?? return .None
+    if !component.is_empty() && !text.contains(component) { return .None }
+    let quick = std.json.Value.parse(text) ?? return .None
+    let qcomp = isocast.proto.text(quick, "component", "")
+    if qcomp.starts_with("chat") || severity(isocast.proto.text(quick, "level", "info")) < rank || !qcomp.contains(component) {
+        return .None
+    }
+    if !plugin_id.is_empty() && !plugin_may_see_log_row(quick, qcomp, plugin_id) {
+        return .None
+    }
+    let qtime = isocast.proto.text(quick, "time", "")
+    .Some(LogCandidate { time: qtime, raw: text })
+}
+
+priv fn finish_log_row(
+    text: str, a: redact.SeedMatcher, b: redact.SeedMatcher,
+    mut quota: redact.VerifyQuota, plugin_id: str,
+) -> Option<(std.json.Value, u64)> {
+    let scrubbed = scrub_with_pair_quota(a, b, text, mut quota)
+    if quota.exhausted() { return .None }
+    let row = std.json.Value.parse(scrubbed) ?? return .None
+    if !plugin_id.is_empty() {
+        row = project_log_row_for_plugin(row, plugin_id) ?? return .None
+    }
+    let raw_len = text.len()
+    let cost = if !plugin_id.is_empty() { row.encode().len() } else { raw_len }
+    if raw_len > 4096 {
+        let req = isocast.proto.get(isocast.proto.get(row, "fields"), "request")
+        row = isocast.proto.object([
+            ("time", isocast.proto.get(row, "time")),
+            ("level", isocast.proto.get(row, "level")),
+            ("process", isocast.proto.get(row, "process")),
+            ("component", isocast.proto.get(row, "component")),
+            ("message", isocast.proto.string(take_chars(isocast.proto.text(row, "message", ""), 300))),
+            ("fields", isocast.proto.object([
+                ("method", isocast.proto.get(req, "method")),
+                ("original_bytes", isocast.proto.value(raw_len)),
+                ("detail", isocast.proto.string("large record; read the report file for full contents")),
+            ])),
+        ])
+        cost = row.encode().len()
+    }
+    .Some((row, cost))
+}
+
+priv fn rewind_log_cursor(mut cursor_map: std.BTreeMap<str, u64>, name: str, offset: u64) {
+    if cursor_map.get_cloned(name) is .Some(cur) {
+        if offset < cur { let _ = cursor_map.insert(name.clone(), offset) }
+    }
+}
+
+// Preserve per-file last-`limit` selection by physical offset (counting only
+// rows that survive final scrubbing and plugin projection) before sorting across
+// files by timestamp, while scrubbing only the rows needed for the returned
+// page on monotonic files. On quota exhaustion, rewind cursors for files that
+// still hold unreturned candidates so callers do not see EOF.
+priv fn select_and_scrub_tail_logs(
+    per_file: Vec<FileLogCands>, a: redact.SeedMatcher, b: redact.SeedMatcher,
+    mut quota: redact.VerifyQuota, plugin_id: str, limit: u64,
+    mut cursor_map: std.BTreeMap<str, u64>,
+) -> Vec<std.json.Value> {
+    let pool: Vec<LogCandidate> = []
+    let next_idx = Vec.filled<u64>(per_file.len(), 0u64)
+    for fi in 0..per_file.len() {
+        let fc = per_file[fi]
+        if fc.non_monotonic && fc.cands.len() > limit {
+            let hits = 0u64
+            let j = 0u64
+            while j < fc.cands.len() && hits < limit && !quota.exhausted() {
+                let c = fc.cands[j]
+                let res = finish_log_row(c.raw, a, b, mut quota, plugin_id)
+                if quota.exhausted() {
+                    let earliest = fc.cands[fc.cands.len() - 1].offset
+                    rewind_log_cursor(mut cursor_map, fc.name, earliest)
+                    break
+                }
+                if res is .Some(pair) {
+                    let ready = c.clone()
+                    ready.done = .Some(pair)
+                    pool.push(ready)
+                    hits += 1
+                }
+                j += 1
+            }
+            if quota.exhausted() && j < fc.cands.len() {
+                rewind_log_cursor(mut cursor_map, fc.name, fc.cands[fc.cands.len() - 1].offset)
+            }
+            next_idx[fi] = fc.cands.len()
+        } else {
+            let take = std.num.min(limit, fc.cands.len())
+            for j in 0..take { pool.push(fc.cands[j].clone()) }
+            next_idx[fi] = take
+        }
+    }
+    pool.sort_by { x, y => x.time.cmp(y.time) }
+    let rev: Vec<std.json.Value> = []
+    let kept_bytes = 0u64
+    while !pool.is_empty() && rev.len() < limit && !quota.exhausted() {
+        let cand = pool.pop() ?? break
+        let res = if cand.done is .Some(pair) {
+            Option<(std.json.Value, u64)>.Some(pair)
+        } else {
+            finish_log_row(cand.raw, a, b, mut quota, plugin_id)
+        }
+        if quota.exhausted() {
+            rewind_log_cursor(mut cursor_map, per_file[cand.file_idx].name, cand.offset)
+            break
+        }
+        if res is .Some((row, cost)) {
+            if !rev.is_empty() && kept_bytes.saturating_add(cost) > REPORT_LOGS_MAX_BYTES {
+                break
+            }
+            kept_bytes = kept_bytes.saturating_add(cost)
+            rev.push(row)
+        } else {
+            // Rejected after scrubbing/projection: pull the next physically
+            // older candidate from the same monotonic file so it does not
+            // consume that file's `limit` slot.
+            let fi = cand.file_idx
+            let ni = next_idx[fi]
+            if ni < per_file[fi].cands.len() {
+                next_idx[fi] = ni + 1
+                pool.push(per_file[fi].cands[ni].clone())
+                let p = pool.len() - 1
+                while p > 0 && pool[p - 1].time > pool[p].time {
+                    let tmp = pool[p - 1].clone()
+                    pool[p - 1] = pool[p].clone()
+                    pool[p] = tmp
+                    p -= 1
+                }
+            }
+        }
+    }
+    if quota.exhausted() {
+        for rem in pool {
+            rewind_log_cursor(mut cursor_map, per_file[rem.file_idx].name, rem.offset)
+        }
+        for fi in 0..per_file.len() {
+            let fc = per_file[fi]
+            if next_idx[fi] < fc.cands.len() {
+                rewind_log_cursor(mut cursor_map, fc.name, fc.cands[fc.cands.len() - 1].offset)
+            }
+        }
+    }
+    let out: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(rev.len())
+    let k = rev.len()
+    while k > 0 {
+        k -= 1
+        out.push(rev[k].clone())
+    }
+    out
 }
 
 priv fn count_non_overlapping(haystack: str, needle: str) -> u64 {
@@ -655,37 +991,19 @@ priv fn count_outside_mask(text: str, needle: str) -> u64 {
 
 priv fn contains_any_report_secret(rs: ReportSecrets, text: str) -> bool {
     if rs.literal_mask && text.contains("[redacted]") { return true }
-    for seed in rs.seeds {
-        let raw = seed.expose()
-        if raw.is_empty() { continue }
-        if raw.len() < 4 {
-            if std.bytes.eq(text, raw) { return true }
-            continue
+    if rs.matcher_ready {
+        let q = redact.VerifyQuota.unlimited()
+        if rs.matcher.contains_any_quota(text, mut q) { return true }
+        if rs.matcher_seeds_len == rs.seeds.len() && rs.matcher_ci_len == rs.ci_seeds.len() {
+            return false
         }
-        let value = std.text.from_utf8_slice(raw) ?? continue
-        defer std.text.zeroize(mut value)
-        if text_contains_seed(text, value) { return true }
-        let esc = json_escaped_secret(value)
-        defer std.text.zeroize(mut esc)
-        if esc.len() >= 4 && esc != value && text_contains_seed(text, esc) { return true }
+        let delta = build_matcher_from_range(rs.seeds, rs.matcher_seeds_len, rs.ci_seeds, rs.matcher_ci_len)
+        defer delta.wipe()
+        return delta.contains_any_quota(text, mut q)
     }
-    if !rs.ci_seeds.is_empty() {
-        let lower = std.text.ascii_lower_str(text)
-        for seed in rs.ci_seeds {
-            let raw = seed.expose()
-            if raw.len() < 4 {
-                if !raw.is_empty() && std.bytes.eq(lower, raw) { return true }
-                continue
-            }
-            let value = std.text.from_utf8_slice(raw) ?? continue
-            defer std.text.zeroize(mut value)
-            if text_contains_seed(lower, value) { return true }
-            let esc = json_escaped_secret(value)
-            defer std.text.zeroize(mut esc)
-            if esc.len() >= 4 && esc != value && text_contains_seed(lower, esc) { return true }
-        }
-    }
-    false
+    let tmp = build_matcher_from_range(rs.seeds, 0, rs.ci_seeds, 0)
+    defer tmp.wipe()
+    tmp.contains_any(text)
 }
 
 // Verify an assembled report artifact (ISSUE.md or report.json) independently
@@ -897,4 +1215,79 @@ test "API-learned credential cache is bounded at 512 LRU, ignores <8 and >4096, 
     let cleaned_ser = scrub_with_report_secrets(esc_rs, serialized)
     assert !contains_any_report_secret(esc_rs, cleaned_ser)
     assert (try std.json.Value.parse(cleaned_ser)).is_ok()
+}
+
+test "pins matcher rebuilds once per generation, wipes on retirement, and keeps 512-entry retention" {
+    let pins = CredentialPins {}
+    defer wipe_pins(mut pins)
+    learn_credential(mut pins, "learned-gen-secret-1111")
+    learn_credential(mut pins, "learned-gen-secret-2222")
+    ensure_pins_matcher(mut pins)
+    assert pins.matcher_builds == 1
+    // Repeated ensure and LRU refresh of an existing entry keep the same generation.
+    ensure_pins_matcher(mut pins)
+    learn_credential(mut pins, "learned-gen-secret-1111")
+    ensure_pins_matcher(mut pins)
+    assert pins.matcher_builds == 1
+    assert scrub_with_pair(pins.matcher, redact.SeedMatcher.new(), "x learned-gen-secret-2222 y") == "x [redacted] y"
+
+    // Adding a new learned/pinned/RTC credential or dropping an RTC credential bumps generation.
+    learn_credential(mut pins, "learned-gen-secret-3333")
+    ensure_pins_matcher(mut pins)
+    assert pins.matcher_builds == 2
+    assert scrub_with_pair(pins.matcher, redact.SeedMatcher.new(), "x learned-gen-secret-3333 y") == "x [redacted] y"
+    track_rtc_password(mut pins, 7, "rtc-gen-secret-7777")
+    ensure_pins_matcher(mut pins)
+    assert pins.matcher_builds == 3
+    // Replacing or dropping an RTC password immediately wipes the stale matcher.
+    track_rtc_password(mut pins, 7, "rtc-gen-secret-8888")
+    assert !pins.matcher_valid && pins.matcher.is_empty()
+    ensure_pins_matcher(mut pins)
+    assert pins.matcher_builds == 4
+    drop_rtc_password(mut pins, 7)
+    assert !pins.matcher_valid && pins.matcher.is_empty()
+    ensure_pins_matcher(mut pins)
+    assert pins.matcher_builds == 5
+    assert scrub_with_pair(pins.matcher, redact.SeedMatcher.new(), "x rtc-gen-secret-7777 rtc-gen-secret-8888 y") == "x rtc-gen-secret-7777 rtc-gen-secret-8888 y"
+
+    // Rotating a pinned account past 3 values immediately wipes the stale matcher.
+    pin_credential(mut pins, "acct", "pin-rot-secret-1111")
+    pin_credential(mut pins, "acct", "pin-rot-secret-2222")
+    pin_credential(mut pins, "acct", "pin-rot-secret-3333")
+    ensure_pins_matcher(mut pins)
+    assert pins.matcher_valid
+    pin_credential(mut pins, "acct", "pin-rot-secret-4444")
+    assert !pins.matcher_valid && pins.matcher.is_empty()
+
+    // Learned retention keeps the full 512-entry LRU (117 SDP-sized values do not
+    // evict an earlier 32-byte capability), and eviction at 513 wipes the matcher.
+    let bp = CredentialPins {}
+    defer wipe_pins(mut bp)
+    let cap = "OpaquePlayCap_0123456789abcdef01"
+    learn_credential(mut bp, cap)
+    let sdp_pad = "S".repeat(1125)
+    for i in 0u64..117 {
+        let tag = if i < 10 { "000$i" } else if i < 100 { "00$i" } else { "0$i" }
+        learn_credential(mut bp, "$sdp_pad$tag")
+    }
+    assert bp.learned.len() == 118 && bp.learned_evictions == 0
+    ensure_pins_matcher(mut bp)
+    assert scrub_with_pair(bp.matcher, redact.SeedMatcher.new(), "source $cap missing") == "source [redacted] missing"
+    for i in 117u64..511 {
+        learn_credential(mut bp, "fill-learned-entry-$i")
+    }
+    assert bp.learned.len() == 512 && bp.learned_evictions == 0
+    ensure_pins_matcher(mut bp)
+    assert bp.matcher_valid
+    learn_credential(mut bp, "fill-learned-entry-512")
+    assert !bp.matcher_valid && bp.matcher.is_empty() && bp.learned.len() == 512 && bp.learned_evictions == 1
+
+    // ReportSecrets prepared once still scrubs seeds appended afterwards.
+    let rs = ReportSecrets {}
+    defer wipe_report_secrets(mut rs)
+    push_report_seed(mut rs, "initial-prepared-9999")
+    prepare_report_secrets(mut rs)
+    push_report_seed(mut rs, "appended-after-8888")
+    assert contains_any_report_secret(rs, "saw appended-after-8888")
+    assert scrub_with_report_secrets(rs, "initial-prepared-9999 appended-after-8888") == "[redacted] [redacted]"
 }
