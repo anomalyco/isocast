@@ -208,14 +208,109 @@ priv fn srt_pending_link_data(mut io: reactor.Loop, mut p: SrtPipe, from: reacto
     }
     for gi in 0..p.pending_groups.len() {
         let .Some(pi) = (p.pending_groups[gi].paths.find_index { path => path.peer == from }) else { continue }
+        if packet is .Keepalive(_) {
+            p.pending_groups[gi].paths[pi].last = now
+            p.pending_groups[gi].paths[pi].last_ms = now_ms
+            link_reply(mut io, p.fd, from, packet)
+            return false
+        }
+        // Only SRT control packets participate in pre-auth handshakes.
+        if !(packet is .Srt(_)) || raw[0] < 128 { return false }
         p.pending_groups[gi].paths[pi].last = now
         p.pending_groups[gi].paths[pi].last_ms = now_ms
-        if packet is .Keepalive(_) { link_reply(mut io, p.fd, from, packet); return false }
-        if !(packet is .Srt(_)) { return false }
-        // Only SRT control packets participate in pre-auth handshakes.
-        return raw[0] >= 128
+        return true
     }
     false
+}
+
+// Derive a stateless, per-candidate listener socket ID for unbonded SRT ingest.
+// Domain-separated from srt_cookie and rotated with cookie_key on reconnect.
+priv fn srt_candidate_socket(key: [u8], peer: reactor.Addr, caller: u32, bucket: u64) -> u32 {
+    let msg = Vec.new<u8>()
+    msg.push_bytes("srt-listener-socket-v1")
+    let label = match peer { .Ip(ip) => ip.text(), .Unix(path) => path.clone() }
+    msg.push_u32_be(label.len().to_u32())
+    msg.push_bytes(label)
+    msg.push_u32_be(caller)
+    msg.push_u64_be(bucket)
+    let tag = std.crypto.hmac_sha256(key, msg.view_of())
+    let sock = std.bytes.load_u32_be(tag, 0) | 1u32
+    if sock == caller { sock ^ 2u32 } else { sock }
+}
+
+priv fn srt_link_record_path(mut io: reactor.Loop, mut p: SrtPipe, i: u64,
+    from: reactor.Addr, len: u64, data_seq: Option<u32>, dup: bool, now: u64, now_us: u64)
+    needs { reactor.Reactor } {
+    let slot = p.paths[i].slot
+    p.paths[i].last = now
+    p.paths[i].last_ms = now_us / 1000
+    srt_observe_path(mut p, slot, now_us)
+    p.paths[i].packets = p.paths[i].packets.saturating_add(1)
+    p.paths[i].bytes = p.paths[i].bytes.saturating_add(len)
+    if data_seq is .Some(seq) {
+        // SRTLA2 counts repeated accepted data packets in per-path ACK batches.
+        if (p.paths[i].acks.count(seq) ?? .None) is .Some(ack) {
+            link_reply(mut io, p.fd, from, ack)
+        }
+    }
+    if dup {
+        p.paths[i].duplicates = p.paths[i].duplicates.saturating_add(1)
+    }
+}
+
+// Read-only check for an already-accepted or retired SRT data packet on the
+// established bonded session. Records the receiving path's health, counters,
+// and SRTLA2 ACK batch without mutating the shared duplicate window, calling
+// session.input (which would refresh the idle deadline), or changing p.peer.
+priv fn srt_link_drop_duplicate(mut io: reactor.Loop, mut p: SrtPipe, i: u64,
+    from: reactor.Addr, raw: [u8], now: u64, now_us: u64) -> bool needs { reactor.Reactor } {
+    if p.session.state() != .Connected { return false }
+    if raw.len() <= 16 || raw.len() - 16 > srt.LIVE_PAYLOAD || raw[0] >= 128 { return false }
+    if std.bytes.load_u32_be(raw, 12) != p.session.socket_id() { return false }
+    let info = std.bytes.load_u32_be(raw, 4)
+    let pos = (info >> 30).to_u8()
+    let key = ((info >> 27) & 3).to_u8()
+    if pos != 3 { return false }
+    if p.cipher.is_some() {
+        if key != 1 && key != 2 { return false }
+    } else if key != 0 { return false }
+    let seq = std.bytes.load_u32_be(raw, 0) & srt.SEQ_MASK
+    let msg = info & srt.MSG_MASK
+    let head = p.session.recv_head()
+    let already = if srt.before(seq, head) {
+        // Keep a far-behind guard, while letting an unseen recently retired
+        // gap-fill reach session.input once (matching the bond replay window).
+        srt.distance(seq, head) >= 2048 || (p.bond is .Some(b) && b.is_duplicate(seq, msg))
+    } else if srt.distance(head, seq) < 2048 && p.bond is .Some(b) {
+        b.is_duplicate(seq, msg)
+    } else { false }
+    if !already { return false }
+    srt_link_record_path(mut io, mut p, i, from, raw.len(), .Some(seq), true, now, now_us)
+    true
+}
+
+// Commit per-path SRTLA2 bookkeeping and shared bond state only after the
+// established SRT session accepts the datagram.
+priv fn srt_link_commit(mut io: reactor.Loop, mut p: SrtPipe, from: reactor.Addr,
+    raw: [u8], now: u64, now_us: u64) needs { reactor.Reactor } {
+    let .Some(i) = (p.paths.find_index { path => path.peer == from }) else { return }
+    if raw.len() < 16 || raw[0] >= 128 {
+        srt_link_record_path(mut io, mut p, i, from, raw.len(), .None, false, now, now_us)
+        return
+    }
+    let seq = std.bytes.load_u32_be(raw, 0) & srt.SEQ_MASK
+    let msg = std.bytes.load_u32_be(raw, 4) & srt.MSG_MASK
+    let head = p.session.recv_head()
+    let dup = if p.session.state() != .Connected {
+        false
+    } else if srt.before(seq, head) && srt.distance(seq, head) >= 2048 {
+        true
+    } else if p.bond.take() is .Some(b) {
+        let fresh = b.accept(seq, msg)
+        p.bond = .Some(b)
+        !fresh
+    } else { false }
+    srt_link_record_path(mut io, mut p, i, from, raw.len(), .Some(seq), dup, now, now_us)
 }
 
 priv fn srt_wait_counts(waiting: Vec<SrtWaiting>, group: std.sys.IpAddr) -> (u64, u64) {
@@ -649,5 +744,546 @@ test "SRTLA2 pending groups get distinct listener socket IDs and keep observed p
             pipe.session.input(2400200, shut_own)?
             assert pipe.session.state() == .Closed
         }
+    }
+}
+
+test "SRTLA2 commits bond duplicate window and path bookkeeping only after session acceptance" {
+    provide { Host.Disabled, reactor.Reactor.Sim(reactor.Faults { capacity: 65536, max_write: 65536 }), srt.Associations.Disabled } {
+        let io = reactor.Reactor.open(reactor.Config { max_conns: 16 })?
+        defer reactor.Reactor.close(move io)
+        let url = validated_srt("srt://127.0.0.1:9800?mode=listener&latency=120")?
+        let pipe = srt_open_bonded(mut io, url, .Some(.Backup), false)?
+        let r = SrtInput { binding: Binding { source_id: "cam" }, pipe }
+        defer dispose_srt(mut io, mut r.pipe)
+
+        let fd_a = reactor.Reactor.bind_udp(mut io, "127.0.0.1", 9801)?
+        let fd_b = reactor.Reactor.bind_udp(mut io, "127.0.0.1", 9802)?
+        let target = reactor.Addr.ip("127.0.0.1", 9800)?
+        let pa = reactor.Addr.ip("127.0.0.1", 9801)?
+        let pb = reactor.Addr.ip("127.0.0.1", 9802)?
+        let buf = [0u8; 2048]
+
+        let reg = srt.Registration.new(0, Vec.filled(256, 31u8))?
+        defer reg.wipe()
+        assert !link_data(mut io, mut r.pipe, pa, reg.create()?.encode()?, 10, 0)
+        let (.Bytes(n1), _) = reactor.Reactor.recv_from(mut io, fd_a, mut buf)? else { assert false; return }
+        reg.accept(0, srt.decode_link(buf[0..n1])?)?
+        let join = reg.join()?.encode()?
+        assert !link_data(mut io, mut r.pipe, pa, join, 10, 0)
+        assert !link_data(mut io, mut r.pipe, pb, join, 10, 0)
+        let _ = reactor.Reactor.recv_from(mut io, fd_a, mut buf)?
+        let _ = reactor.Reactor.recv_from(mut io, fd_b, mut buf)?
+
+        // Pre-auth data and unexpected link packets do not refresh a pending path.
+        let refused = srt.LinkPacket.Refused.encode()?
+        let bogus = Vec.filled(17, 0u8)
+        bogus.put_u32_be(4, 0xc0000001u32)
+        assert !link_data(mut io, mut r.pipe, pa, refused, 50, 50000)
+        assert !link_data(mut io, mut r.pipe, pa, bogus, 50, 50000)
+        assert r.pipe.pending_groups[0].paths[0].last == 10 && r.pipe.pending_groups[0].paths[0].last_ms == 0
+
+        let caller = srt.Session.new(srt.Config { mode: .Caller, socket: 801, initial: 10 }, 0)?
+        assert reactor.Reactor.send_to(mut io, fd_a, target, caller.next_datagram() ?? fail srt.Error.State)? is .Bytes(_)
+        assert srt_pump(mut io, mut r.pipe, 10)
+        let (.Bytes(nh1), _) = reactor.Reactor.recv_from(mut io, fd_a, mut buf)? else { assert false; return }
+        provide { srt.Crypto.Plaintext } { caller.input(100, buf[0..nh1])? }
+        assert reactor.Reactor.send_to(mut io, fd_a, target, caller.next_datagram() ?? fail srt.Error.State)? is .Bytes(_)
+        assert srt_pump(mut io, mut r.pipe, 10) && r.pipe.session.state() == .Connected
+        let (.Bytes(nh2), _) = reactor.Reactor.recv_from(mut io, fd_a, mut buf)? else { assert false; return }
+        provide { srt.Crypto.Plaintext } { caller.input(200, buf[0..nh2])? }
+        assert caller.state() == .Connected
+
+        // Wrong-destination data packets (enough to trigger a 10-packet SRTLA2 ACK
+        // batch if counted) and unexpected link packets must not alter path or bond state.
+        assert reactor.Reactor.send_to(mut io, fd_a, target, refused)? is .Bytes(_)
+        for k in 0u32..12 {
+            let bad = Vec.filled(17, 0u8)
+            bad.put_u32_be(0, if k % 2 == 0 { 0u32 } else { 0x40000000u32 })
+            bad.put_u32_be(4, 0xc0000001u32)
+            bad.put_u32_be(12, 0u32)
+            bad[16] = 0x78u8
+            assert reactor.Reactor.send_to(mut io, fd_a, target, bad)? is .Bytes(_)
+        }
+        assert srt_pump(mut io, mut r.pipe, 100)
+        assert r.pipe.rejected == 12
+        assert r.pipe.paths[0].last == 10 && r.pipe.paths[0].packets == 0 && r.pipe.paths[0].bytes == 0
+        assert r.pipe.paths[0].duplicates == 0
+        let (ack_st, _) = reactor.Reactor.recv_from(mut io, fd_a, mut buf)?
+        assert ack_st is .WouldBlock
+
+        // Valid seq 10 on path A and its duplicate on path B are counted after acceptance.
+        provide { srt.Crypto.Plaintext } {
+            caller.send(300, b"m10")?
+            caller.send(400, b"m11")?
+            caller.send(500, b"m12")?
+            caller.send(600, b"m13")?
+            caller.send(700, b"m14")?
+            caller.send(800, b"m15")?
+        }
+        let p10 = caller.next_datagram() ?? fail srt.Error.State
+        let p11 = caller.next_datagram() ?? fail srt.Error.State
+        let p12 = caller.next_datagram() ?? fail srt.Error.State
+        let p13 = caller.next_datagram() ?? fail srt.Error.State
+        let p14 = caller.next_datagram() ?? fail srt.Error.State
+        let p15 = caller.next_datagram() ?? fail srt.Error.State
+
+        assert reactor.Reactor.send_to(mut io, fd_a, target, p10)? is .Bytes(_)
+        assert reactor.Reactor.send_to(mut io, fd_b, target, p10)? is .Bytes(_)
+        assert srt_pump(mut io, mut r.pipe, 200)
+        assert r.pipe.session.stats().received == 1 && r.pipe.session.stats().buffered == 1
+        assert r.pipe.paths[0].last == 200 && r.pipe.paths[0].packets == 1 && r.pipe.paths[0].duplicates == 0
+        assert r.pipe.paths[1].last == 200 && r.pipe.paths[1].packets == 1 && r.pipe.paths[1].duplicates == 1
+
+        // A .Clock-rejected packet with the right destination does not mark seq 11 seen.
+        let p11_early = p11.clone()
+        p11_early.put_u32_be(8, 3_000_000u32)
+        assert reactor.Reactor.send_to(mut io, fd_a, target, p11_early)? is .Bytes(_)
+        assert srt_pump(mut io, mut r.pipe, 210)
+        assert r.pipe.paths[0].packets == 1 && r.pipe.paths[0].duplicates == 0
+        assert reactor.Reactor.send_to(mut io, fd_a, target, p11)? is .Bytes(_)
+        assert srt_pump(mut io, mut r.pipe, 220)
+        assert r.pipe.session.stats().buffered == 2 && r.pipe.paths[0].packets == 2 && r.pipe.paths[0].duplicates == 0
+
+        // Cover cut with wrong-destination data, duplicate seq 12, and gapped seq 14
+        // retires everything through seq 14 and keeps the session.
+        let bad_hi = Vec.filled(17, 0u8)
+        bad_hi.put_u32_be(0, 0x40000000u32)
+        bad_hi.put_u32_be(4, 0xc0000001u32)
+        bad_hi[16] = 0x78u8
+        assert reactor.Reactor.send_to(mut io, fd_a, target, bad_hi)? is .Bytes(_)
+        assert reactor.Reactor.send_to(mut io, fd_a, target, p12)? is .Bytes(_)
+        assert reactor.Reactor.send_to(mut io, fd_b, target, p12)? is .Bytes(_)
+        assert reactor.Reactor.send_to(mut io, fd_b, target, p14)? is .Bytes(_)
+        r.cut_pending = true
+        assert srt_apply_cut(mut io, mut r, 230, "linux") == .Kept
+        assert r.pipe.session.recv_head() == 15u32 && r.pipe.session.stats().buffered == 0
+        assert r.pipe.paths[1].duplicates == 2
+
+        // Late copies of 12/14 are dropped as duplicates; first late arrival of
+        // skipped 13 is not buffered and is recorded so its repeat is dropped.
+        assert reactor.Reactor.send_to(mut io, fd_a, target, p12)? is .Bytes(_)
+        assert reactor.Reactor.send_to(mut io, fd_a, target, p13)? is .Bytes(_)
+        assert reactor.Reactor.send_to(mut io, fd_a, target, p14)? is .Bytes(_)
+        assert srt_pump(mut io, mut r.pipe, 240)
+        assert r.pipe.session.stats().buffered == 0 && r.pipe.paths[0].duplicates == 2
+        assert reactor.Reactor.send_to(mut io, fd_a, target, p13)? is .Bytes(_)
+        assert srt_pump(mut io, mut r.pipe, 245)
+        assert r.pipe.session.stats().buffered == 0 && r.pipe.paths[0].duplicates == 3
+        assert reactor.Reactor.send_to(mut io, fd_a, target, p15)? is .Bytes(_)
+        assert srt_pump(mut io, mut r.pipe, 250)
+        assert r.pipe.session.stats().buffered == 1 && r.pipe.paths[0].duplicates == 3
+    }
+}
+
+test "unbonded SRT listener derives distinct stateless socket IDs per candidate and across reconnect" {
+    let calls = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move calls)
+    let rng = std.sync.Shared.new_mutex(50u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let good_km = Vec.filled(40, 0x67u8)
+    provide { Host.Disabled, SeqRandomHost(rng), reactor.Reactor.Sim(reactor.Faults { capacity: 65536, max_write: 65536 }), MockSrtAssociations(calls) } {
+        let io = reactor.Reactor.open(reactor.Config { max_conns: 16 })?
+        defer reactor.Reactor.close(move io)
+        let url = validated_srt_ingest("srt://0.0.0.0:9810?mode=listener&passphrase=abcdefghij&pbkeylen=16")?
+        let pipe = srt_open(mut io, url, false, false)?
+        defer dispose_srt(mut io, mut pipe)
+        let base_sock = if pipe.listen is .Some(l) { l.socket } else { 0u32 }
+        let buf = [0u8; 2048]
+
+        let fd1 = reactor.Reactor.bind_udp(mut io, "10.77.0.3", 9811)?
+        let fd2 = reactor.Reactor.bind_udp(mut io, "10.77.0.2", 9812)?
+        let p1 = reactor.Addr.ip("10.77.0.3", 9811)?
+        let p2 = reactor.Addr.ip("10.77.0.2", 9812)?
+
+        let c1 = srt.Session.new(srt.Config { mode: .Caller, socket: 901, initial: 1 }, 0)?
+        let c2_same = srt.Session.new(srt.Config { mode: .Caller, socket: 901, initial: 2 }, 0)?
+        let c2 = srt.Session.new(srt.Config { mode: .Caller, socket: 902, initial: 3 }, 0)?
+        let c2_next = srt.Session.new(srt.Config { mode: .Caller, socket: 902, initial: 4 }, 0)?
+
+        assert !srt_listen_datagram(mut io, mut pipe, p1, c1.next_datagram() ?? fail srt.Error.State, 0, 1000)
+        let (.Bytes(n1), _) = reactor.Reactor.recv_from(mut io, fd1, mut buf)? else { assert false; return }
+        let .Handshake(h1) = srt.decode(buf[0..n1])?.body else { assert false; return }
+
+        assert !srt_listen_datagram(mut io, mut pipe, p2, c2_same.next_datagram() ?? fail srt.Error.State, 0, 1000)
+        let (.Bytes(n2s), _) = reactor.Reactor.recv_from(mut io, fd2, mut buf)? else { assert false; return }
+        let .Handshake(h2s) = srt.decode(buf[0..n2s])?.body else { assert false; return }
+
+        let ind2 = c2.next_datagram() ?? fail srt.Error.State
+        assert !srt_listen_datagram(mut io, mut pipe, p2, ind2, 0, 1000)
+        let (.Bytes(n2), _) = reactor.Reactor.recv_from(mut io, fd2, mut buf)? else { assert false; return }
+        let rep2 = buf[0..n2].to_vec()
+        let .Handshake(h2) = srt.decode(rep2)?.body else { assert false; return }
+
+        // Same (peer, caller, bucket) retry is deterministic with no per-induction state.
+        assert !srt_listen_datagram(mut io, mut pipe, p2, ind2, 0, 2000)
+        let (.Bytes(n2r), _) = reactor.Reactor.recv_from(mut io, fd2, mut buf)? else { assert false; return }
+        let .Handshake(h2r) = srt.decode(buf[0..n2r])?.body else { assert false; return }
+        assert h2r.socket == h2.socket && h2r.cookie == h2.cookie && pipe.peer.is_none()
+
+        // Next cookie bucket yields a distinct socket ID for the same (peer, caller).
+        let t_next = SRT_COOKIE_BUCKET_US + 1000
+        assert !srt_listen_datagram(mut io, mut pipe, p2, c2_next.next_datagram() ?? fail srt.Error.State, 2501, t_next)
+        let (.Bytes(n2n), _) = reactor.Reactor.recv_from(mut io, fd2, mut buf)? else { assert false; return }
+        let .Handshake(h2n) = srt.decode(buf[0..n2n])?.body else { assert false; return }
+
+        assert h1.socket != 0 && h2s.socket != 0 && h2.socket != 0 && h2n.socket != 0
+        assert h1.socket != h2s.socket && h1.socket != h2.socket && h2s.socket != h2.socket && h2.socket != h2n.socket
+        assert h1.socket != base_sock && h2.socket != base_sock && h2.socket != h2.cookie
+
+        // Conclusion from bucket 0 completed in bucket 1: wrong destinations fail before crypto.
+        provide { MockTokenCrypto(good_km.view_of()) } { c2.input(100, rep2)? }
+        let concl2 = c2.next_datagram() ?? fail srt.Error.State
+        let before = calls.with { m => m.with { n => n } }
+        for wrong in [h1.socket, base_sock, h2n.socket] {
+            let bad = concl2.clone()
+            bad.put_u32_be(12, wrong)
+            assert !srt_listen_datagram(mut io, mut pipe, p2, bad, 2501, t_next)
+        }
+        assert !srt_drain_waiting(mut io, mut pipe, 2501, t_next)
+        assert calls.with { m => m.with { n => n } } == before
+
+        assert !srt_listen_datagram(mut io, mut pipe, p2, concl2, 2501, t_next)
+        assert srt_drain_waiting(mut io, mut pipe, 2501, t_next)
+        assert pipe.session.state() == .Connected && pipe.session.socket_id() == h2.socket
+        let (.Bytes(n_rsp), _) = reactor.Reactor.recv_from(mut io, fd2, mut buf)? else { assert false; return }
+        provide { MockTokenCrypto(good_km.view_of()) } { c2.input(200, buf[0..n_rsp])? }
+        assert c2.state() == .Connected
+
+        // Shutdown using an earlier candidate's or base socket ID is rejected.
+        let shut1 = srt.Packet { timestamp: 0, destination: h1.socket, body: .Shutdown }.encode()?
+        let shut_base = srt.Packet { timestamp: 0, destination: base_sock, body: .Shutdown }.encode()?
+        let shut2 = srt.Packet { timestamp: 0, destination: h2.socket, body: .Shutdown }.encode()?
+        provide { MockTokenCrypto(good_km.view_of()) } {
+            assert (try pipe.session.input(t_next + 10, shut1)).is_err()
+            assert (try pipe.session.input(t_next + 10, shut_base)).is_err()
+            assert pipe.session.state() == .Connected
+            pipe.session.input(t_next + 20, shut2)?
+            assert pipe.session.state() == .Closed
+        }
+
+        // A rotated listener (reconnect) derives a fresh socket ID, and destination-0
+        // conclusions still bind that candidate's derived socket ID.
+        let url2 = validated_srt_ingest("srt://0.0.0.0:9820?mode=listener")?
+        let pipe2 = srt_open(mut io, url2, false, false)?
+        defer dispose_srt(mut io, mut pipe2)
+        let c3 = srt.Session.new(srt.Config { mode: .Caller, socket: 902, initial: 5 }, 0)?
+        assert !srt_listen_datagram(mut io, mut pipe2, p2, c3.next_datagram() ?? fail srt.Error.State, 0, 1000)
+        let (.Bytes(n3), _) = reactor.Reactor.recv_from(mut io, fd2, mut buf)? else { assert false; return }
+        let .Handshake(h3) = srt.decode(buf[0..n3])?.body else { assert false; return }
+        assert h3.socket != h2.socket
+        provide { srt.Crypto.Plaintext } { c3.input(100, buf[0..n3])? }
+        let concl3 = c3.next_datagram() ?? fail srt.Error.State
+        concl3.put_u32_be(12, 0u32)
+        assert srt_listen_datagram(mut io, mut pipe2, p2, concl3, 0, 1000)
+        assert pipe2.session.state() == .Connected && pipe2.session.socket_id() == h3.socket
+    }
+}
+
+priv layer StepClockHost(ms: std.sync.Shared<std.sync.Mutex<u64>>): Host needs { Host } {
+    fn wall() -> u64 { ms.with_mutex { t => t } }
+    fn now_ticks() -> u64 { ms.with_mutex { t => t.saturating_mul(141_120u64) } }
+    ..
+}
+
+test "SRTLA2 delayed duplicate does not extend idle timeout or block replacement registration" {
+    let clock = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move clock)
+    provide { Host.Disabled, StepClockHost(clock), reactor.Reactor.Sim(reactor.Faults { capacity: 65536, max_write: 65536 }), srt.Associations.Disabled } {
+        let io = reactor.Reactor.open(reactor.Config { max_conns: 16 })?
+        defer reactor.Reactor.close(move io)
+        let url = validated_srt("srt://127.0.0.1:9830?mode=listener&latency=120")?
+        let pipe = srt_open_bonded(mut io, url, .Some(.Backup), false)?
+        let binding = Binding { source_id: "cam" }
+        let net = Network { listener: .Some(SrtInput { binding: binding.clone(), pipe }) }
+        defer close_srt(mut io, mut net)
+
+        let fd_a = reactor.Reactor.bind_udp(mut io, "127.0.0.1", 9831)?
+        let fd_b = reactor.Reactor.bind_udp(mut io, "127.0.0.1", 9832)?
+        let fd_c = reactor.Reactor.bind_udp(mut io, "127.0.0.1", 9833)?
+        let target = reactor.Addr.ip("127.0.0.1", 9830)?
+        let buf = [0u8; 2048]
+
+        let reg = srt.Registration.new(0, Vec.filled(256, 41u8))?
+        defer reg.wipe()
+        assert reactor.Reactor.send_to(mut io, fd_a, target, reg.create()?.encode()?)? is .Bytes(_)
+        poll_srt_input(mut net, mut io, binding, 0, false, "linux")
+        let (.Bytes(n1), _) = reactor.Reactor.recv_from(mut io, fd_a, mut buf)? else { assert false; return }
+        reg.accept(0, srt.decode_link(buf[0..n1])?)?
+        let join = reg.join()?.encode()?
+        assert reactor.Reactor.send_to(mut io, fd_a, target, join)? is .Bytes(_)
+        assert reactor.Reactor.send_to(mut io, fd_b, target, join)? is .Bytes(_)
+        poll_srt_input(mut net, mut io, binding, 0, false, "linux")
+        let _ = reactor.Reactor.recv_from(mut io, fd_a, mut buf)?
+        let _ = reactor.Reactor.recv_from(mut io, fd_b, mut buf)?
+
+        let caller = srt.Session.new(srt.Config { mode: .Caller, socket: 931, initial: 10 }, 0)?
+        assert reactor.Reactor.send_to(mut io, fd_a, target, caller.next_datagram() ?? fail srt.Error.State)? is .Bytes(_)
+        poll_srt_input(mut net, mut io, binding, 0, false, "linux")
+        let (.Bytes(nh1), _) = reactor.Reactor.recv_from(mut io, fd_a, mut buf)? else { assert false; return }
+        provide { srt.Crypto.Plaintext } { caller.input(0, buf[0..nh1])? }
+        assert reactor.Reactor.send_to(mut io, fd_a, target, caller.next_datagram() ?? fail srt.Error.State)? is .Bytes(_)
+        poll_srt_input(mut net, mut io, binding, 0, false, "linux")
+        let (.Bytes(nh2), _) = reactor.Reactor.recv_from(mut io, fd_a, mut buf)? else { assert false; return }
+        provide { srt.Crypto.Plaintext } { caller.input(0, buf[0..nh2])? }
+
+        // Deliver fresh seq 10 on path A at t = 0.
+        provide { srt.Crypto.Plaintext } { caller.send(0, b"m10")? }
+        let p10 = caller.next_datagram() ?? fail srt.Error.State
+        assert reactor.Reactor.send_to(mut io, fd_a, target, p10)? is .Bytes(_)
+        poll_srt_input(mut net, mut io, binding, 0, false, "linux")
+
+        // At +3.5 s, path B delivers a delayed duplicate of seq 10.
+        clock.with_mutex { mut t => t = 3500 }
+        assert reactor.Reactor.send_to(mut io, fd_b, target, p10)? is .Bytes(_)
+        poll_srt_input(mut net, mut io, binding, 0, false, "linux")
+        if net.listener is .Some(r) {
+            assert r.pipe.session.state() == .Connected
+            assert r.pipe.paths[1].duplicates == 1 && r.pipe.paths[1].last_ms == 3500
+            assert r.pipe.peer == .Some(reactor.Addr.ip("127.0.0.1", 9831)?)
+        } else { assert false }
+
+        // At +5.1 s, the original 5 s idle deadline expires and resets the listener.
+        clock.with_mutex { mut t => t = 5100 }
+        poll_srt_input(mut net, mut io, binding, 0, false, "linux")
+        if net.listener is .Some(r) {
+            assert r.pipe.group.is_none() && r.pipe.peer.is_none()
+        } else { assert false }
+
+        // A replacement publisher registers immediately at +5.1 s.
+        let reg2 = srt.Registration.new(0, Vec.filled(256, 42u8))?
+        defer reg2.wipe()
+        assert reactor.Reactor.send_to(mut io, fd_c, target, reg2.create()?.encode()?)? is .Bytes(_)
+        poll_srt_input(mut net, mut io, binding, 0, false, "linux")
+        let (.Bytes(nc), _) = reactor.Reactor.recv_from(mut io, fd_c, mut buf)? else { assert false; return }
+        assert srt.decode_link(buf[0..nc])? is .Reg2(_)
+    }
+}
+
+test "SRTLA2 duplicate does not overwrite peer or redirect Shutdown away from primary path" {
+    provide { Host.Disabled, reactor.Reactor.Sim(reactor.Faults { capacity: 65536, max_write: 65536 }), srt.Associations.Disabled } {
+        let io = reactor.Reactor.open(reactor.Config { max_conns: 16 })?
+        defer reactor.Reactor.close(move io)
+        let url = validated_srt("srt://127.0.0.1:9840?mode=listener&latency=120")?
+        let pipe = srt_open_bonded(mut io, url, .Some(.Backup), false)?
+        let r = SrtInput { binding: Binding { source_id: "cam" }, pipe }
+
+        let fd_a = reactor.Reactor.bind_udp(mut io, "127.0.0.1", 9841)?
+        let fd_b = reactor.Reactor.bind_udp(mut io, "127.0.0.1", 9842)?
+        let target = reactor.Addr.ip("127.0.0.1", 9840)?
+        let pa = reactor.Addr.ip("127.0.0.1", 9841)?
+        let pb = reactor.Addr.ip("127.0.0.1", 9842)?
+        let buf = [0u8; 2048]
+
+        let reg = srt.Registration.new(0, Vec.filled(256, 51u8))?
+        defer reg.wipe()
+        assert !link_data(mut io, mut r.pipe, pa, reg.create()?.encode()?, 10, 0)
+        let (.Bytes(n1), _) = reactor.Reactor.recv_from(mut io, fd_a, mut buf)? else { dispose_srt(mut io, mut r.pipe); assert false; return }
+        reg.accept(0, srt.decode_link(buf[0..n1])?)?
+        let join = reg.join()?.encode()?
+        assert !link_data(mut io, mut r.pipe, pa, join, 10, 0)
+        assert !link_data(mut io, mut r.pipe, pb, join, 10, 0)
+        let _ = reactor.Reactor.recv_from(mut io, fd_a, mut buf)?
+        let _ = reactor.Reactor.recv_from(mut io, fd_b, mut buf)?
+
+        let caller = srt.Session.new(srt.Config { mode: .Caller, socket: 941, initial: 20 }, 0)?
+        assert reactor.Reactor.send_to(mut io, fd_a, target, caller.next_datagram() ?? fail srt.Error.State)? is .Bytes(_)
+        assert srt_pump(mut io, mut r.pipe, 10)
+        let (.Bytes(nh1), _) = reactor.Reactor.recv_from(mut io, fd_a, mut buf)? else { dispose_srt(mut io, mut r.pipe); assert false; return }
+        provide { srt.Crypto.Plaintext } { caller.input(100, buf[0..nh1])? }
+        assert reactor.Reactor.send_to(mut io, fd_a, target, caller.next_datagram() ?? fail srt.Error.State)? is .Bytes(_)
+        assert srt_pump(mut io, mut r.pipe, 10) && r.pipe.session.state() == .Connected
+        let (.Bytes(nh2), _) = reactor.Reactor.recv_from(mut io, fd_a, mut buf)? else { dispose_srt(mut io, mut r.pipe); assert false; return }
+        provide { srt.Crypto.Plaintext } { caller.input(200, buf[0..nh2])? }
+
+        provide { srt.Crypto.Plaintext } {
+            caller.send(300, b"m20")?
+            caller.send(400, b"m21")?
+        }
+        let p20 = caller.next_datagram() ?? fail srt.Error.State
+        let p21 = caller.next_datagram() ?? fail srt.Error.State
+
+        // Original on A then duplicate on B in srt_pump keeps peer == A.
+        assert reactor.Reactor.send_to(mut io, fd_a, target, p20)? is .Bytes(_)
+        assert reactor.Reactor.send_to(mut io, fd_b, target, p20)? is .Bytes(_)
+        assert srt_pump(mut io, mut r.pipe, 20)
+        assert r.pipe.peer == .Some(pa.clone()) && r.pipe.paths[1].duplicates == 1
+
+        // Original on A then duplicate on B in srt_apply_cut also keeps peer == A.
+        assert reactor.Reactor.send_to(mut io, fd_a, target, p21)? is .Bytes(_)
+        assert reactor.Reactor.send_to(mut io, fd_b, target, p21)? is .Bytes(_)
+        r.cut_pending = true
+        assert srt_apply_cut(mut io, mut r, 30, "linux") == .Kept
+        assert r.pipe.peer == .Some(pa) && r.pipe.paths[1].duplicates == 2
+
+        // Drain any prior packets on A and B, then close; Shutdown must arrive on A, not B.
+        while (reactor.Reactor.recv_from(mut io, fd_a, mut buf)?).0 is .Bytes(_) {}
+        while (reactor.Reactor.recv_from(mut io, fd_b, mut buf)?).0 is .Bytes(_) {}
+        srt_close(mut io, mut r.pipe)
+        let saw_shutdown_a = false
+        while (reactor.Reactor.recv_from(mut io, fd_a, mut buf)?).0 is .Bytes(na) {
+            if (try srt.decode(buf[0..na])) is .Ok(pkt) && pkt.body is .Shutdown { saw_shutdown_a = true }
+        }
+        let (st_b, _) = reactor.Reactor.recv_from(mut io, fd_b, mut buf)?
+        assert saw_shutdown_a && st_b is .WouldBlock
+    }
+}
+
+test "SRTLA2 first late gap-fill on secondary path refreshes idle and peer while repeat is dropped" {
+    let clock = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move clock)
+    provide { Host.Disabled, StepClockHost(clock), reactor.Reactor.Sim(reactor.Faults { capacity: 65536, max_write: 65536 }), srt.Associations.Disabled } {
+        let io = reactor.Reactor.open(reactor.Config { max_conns: 16 })?
+        defer reactor.Reactor.close(move io)
+        let buf = [0u8; 2048]
+
+        // 1. Idle schedule: A delivers 11 (10 missing), playout retires 10, then
+        // B delivers unseen 10 at +3.5 s (extends idle to +8.5 s); a repeat of 10
+        // at +7.0 s does not extend it further.
+        let url1 = validated_srt("srt://127.0.0.1:9850?mode=listener&latency=120")?
+        let pipe1 = srt_open_bonded(mut io, url1, .Some(.Backup), false)?
+        let binding = Binding { source_id: "cam" }
+        let net = Network { listener: .Some(SrtInput { binding: binding.clone(), pipe: pipe1 }) }
+        defer close_srt(mut io, mut net)
+
+        let fd_a1 = reactor.Reactor.bind_udp(mut io, "127.0.0.1", 9851)?
+        let fd_b1 = reactor.Reactor.bind_udp(mut io, "127.0.0.1", 9852)?
+        let t1 = reactor.Addr.ip("127.0.0.1", 9850)?
+        let pb1 = reactor.Addr.ip("127.0.0.1", 9852)?
+
+        let reg1 = srt.Registration.new(0, Vec.filled(256, 61u8))?
+        defer reg1.wipe()
+        assert reactor.Reactor.send_to(mut io, fd_a1, t1, reg1.create()?.encode()?)? is .Bytes(_)
+        poll_srt_input(mut net, mut io, binding, 0, false, "linux")
+        let (.Bytes(nr1), _) = reactor.Reactor.recv_from(mut io, fd_a1, mut buf)? else { assert false; return }
+        reg1.accept(0, srt.decode_link(buf[0..nr1])?)?
+        let j1 = reg1.join()?.encode()?
+        assert reactor.Reactor.send_to(mut io, fd_a1, t1, j1)? is .Bytes(_)
+        assert reactor.Reactor.send_to(mut io, fd_b1, t1, j1)? is .Bytes(_)
+        poll_srt_input(mut net, mut io, binding, 0, false, "linux")
+        let _ = reactor.Reactor.recv_from(mut io, fd_a1, mut buf)?
+        let _ = reactor.Reactor.recv_from(mut io, fd_b1, mut buf)?
+
+        let c1 = srt.Session.new(srt.Config { mode: .Caller, socket: 951, initial: 10 }, 0)?
+        assert reactor.Reactor.send_to(mut io, fd_a1, t1, c1.next_datagram() ?? fail srt.Error.State)? is .Bytes(_)
+        poll_srt_input(mut net, mut io, binding, 0, false, "linux")
+        let (.Bytes(nh1), _) = reactor.Reactor.recv_from(mut io, fd_a1, mut buf)? else { assert false; return }
+        provide { srt.Crypto.Plaintext } { c1.input(0, buf[0..nh1])? }
+        assert reactor.Reactor.send_to(mut io, fd_a1, t1, c1.next_datagram() ?? fail srt.Error.State)? is .Bytes(_)
+        poll_srt_input(mut net, mut io, binding, 0, false, "linux")
+        let (.Bytes(nh2), _) = reactor.Reactor.recv_from(mut io, fd_a1, mut buf)? else { assert false; return }
+        provide { srt.Crypto.Plaintext } { c1.input(0, buf[0..nh2])? }
+
+        provide { srt.Crypto.Plaintext } {
+            c1.send(0, b"m10")?
+            c1.send(100, b"m11")?
+        }
+        let p10 = c1.next_datagram() ?? fail srt.Error.State
+        let p11 = c1.next_datagram() ?? fail srt.Error.State
+        assert reactor.Reactor.send_to(mut io, fd_a1, t1, p11)? is .Bytes(_)
+        poll_srt_input(mut net, mut io, binding, 0, false, "linux")
+
+        clock.with_mutex { mut t => t = 200 }
+        poll_srt_input(mut net, mut io, binding, 0, false, "linux")
+        if net.listener is .Some(r) {
+            assert r.pipe.session.recv_head() == 12u32
+        } else { assert false }
+
+        clock.with_mutex { mut t => t = 3500 }
+        assert reactor.Reactor.send_to(mut io, fd_b1, t1, p10)? is .Bytes(_)
+        poll_srt_input(mut net, mut io, binding, 0, false, "linux")
+        if net.listener is .Some(r) {
+            assert r.pipe.session.state() == .Connected && r.pipe.session.stats().buffered == 0
+            assert r.pipe.paths[1].duplicates == 0 && r.pipe.peer == .Some(pb1.clone())
+        } else { assert false }
+
+        // Still alive at +5.1 s because unseen 10 refreshed the idle deadline at +3.5 s.
+        clock.with_mutex { mut t => t = 5100 }
+        poll_srt_input(mut net, mut io, binding, 0, false, "linux")
+        if net.listener is .Some(r) {
+            assert r.pipe.session.state() == .Connected
+            assert r.pipe.paths.len() == 1 && r.pipe.paths[0].peer == pb1
+        } else { assert false }
+
+        // Repeat of 10 at +7.0 s is now dropped early and does not extend past +8.5 s.
+        clock.with_mutex { mut t => t = 7000 }
+        assert reactor.Reactor.send_to(mut io, fd_b1, t1, p10)? is .Bytes(_)
+        poll_srt_input(mut net, mut io, binding, 0, false, "linux")
+        if net.listener is .Some(r) {
+            assert r.pipe.session.state() == .Connected && r.pipe.paths[0].duplicates == 1
+        } else { assert false }
+
+        clock.with_mutex { mut t => t = 8600 }
+        poll_srt_input(mut net, mut io, binding, 0, false, "linux")
+        if net.listener is .Some(r) {
+            assert r.pipe.group.is_none() && r.pipe.peer.is_none()
+        } else { assert false }
+
+        // 2. Teardown schedule + far-behind guard: unseen late 20 on B moves peer
+        // to B; a repeat of 20 and a far-behind retired packet on A leave peer on
+        // B so Shutdown is delivered to B only.
+        clock.with_mutex { mut t => t = 10000 }
+        let url2 = validated_srt("srt://127.0.0.1:9860?mode=listener&latency=120")?
+        let pipe2 = srt_open_bonded(mut io, url2, .Some(.Backup), false)?
+        let r2 = SrtInput { binding: Binding { source_id: "cam" }, pipe: pipe2 }
+        let fd_a2 = reactor.Reactor.bind_udp(mut io, "127.0.0.1", 9861)?
+        let fd_b2 = reactor.Reactor.bind_udp(mut io, "127.0.0.1", 9862)?
+        let t2 = reactor.Addr.ip("127.0.0.1", 9860)?
+        let pa2 = reactor.Addr.ip("127.0.0.1", 9861)?
+        let pb2 = reactor.Addr.ip("127.0.0.1", 9862)?
+
+        let reg2 = srt.Registration.new(0, Vec.filled(256, 62u8))?
+        defer reg2.wipe()
+        assert !link_data(mut io, mut r2.pipe, pa2, reg2.create()?.encode()?, 10000, 10_000_000)
+        let (.Bytes(nr2), _) = reactor.Reactor.recv_from(mut io, fd_a2, mut buf)? else { dispose_srt(mut io, mut r2.pipe); assert false; return }
+        reg2.accept(0, srt.decode_link(buf[0..nr2])?)?
+        let j2 = reg2.join()?.encode()?
+        assert !link_data(mut io, mut r2.pipe, pa2, j2, 10000, 10_000_000)
+        assert !link_data(mut io, mut r2.pipe, pb2, j2, 10000, 10_000_000)
+        let _ = reactor.Reactor.recv_from(mut io, fd_a2, mut buf)?
+        let _ = reactor.Reactor.recv_from(mut io, fd_b2, mut buf)?
+
+        let c2 = srt.Session.new(srt.Config { mode: .Caller, socket: 961, initial: 20 }, 10_000_000)?
+        assert reactor.Reactor.send_to(mut io, fd_a2, t2, c2.next_datagram() ?? fail srt.Error.State)? is .Bytes(_)
+        assert srt_pump(mut io, mut r2.pipe, 10000)
+        let (.Bytes(n2h1), _) = reactor.Reactor.recv_from(mut io, fd_a2, mut buf)? else { dispose_srt(mut io, mut r2.pipe); assert false; return }
+        provide { srt.Crypto.Plaintext } { c2.input(10_000_000, buf[0..n2h1])? }
+        assert reactor.Reactor.send_to(mut io, fd_a2, t2, c2.next_datagram() ?? fail srt.Error.State)? is .Bytes(_)
+        assert srt_pump(mut io, mut r2.pipe, 10000) && r2.pipe.session.state() == .Connected
+        let (.Bytes(n2h2), _) = reactor.Reactor.recv_from(mut io, fd_a2, mut buf)? else { dispose_srt(mut io, mut r2.pipe); assert false; return }
+        provide { srt.Crypto.Plaintext } { c2.input(10_000_000, buf[0..n2h2])? }
+
+        provide { srt.Crypto.Plaintext } {
+            c2.send(10_000_000, b"m20")?
+            c2.send(10_000_100, b"m21")?
+        }
+        let p20 = c2.next_datagram() ?? fail srt.Error.State
+        let p21 = c2.next_datagram() ?? fail srt.Error.State
+        assert reactor.Reactor.send_to(mut io, fd_a2, t2, p21)? is .Bytes(_)
+        assert srt_pump(mut io, mut r2.pipe, 10000)
+
+        clock.with_mutex { mut t => t = 10200 }
+        assert srt_pump(mut io, mut r2.pipe, 10200)
+        assert r2.pipe.session.recv_head() == 22u32 && r2.pipe.peer == .Some(pa2)
+
+        assert reactor.Reactor.send_to(mut io, fd_b2, t2, p20)? is .Bytes(_)
+        assert srt_pump(mut io, mut r2.pipe, 10200)
+        assert r2.pipe.peer == .Some(pb2.clone()) && r2.pipe.paths[1].duplicates == 0
+
+        let far_old = p20.clone()
+        far_old.put_u32_be(0, (22u32.wrapping_sub(3000u32)) & srt.SEQ_MASK)
+        assert reactor.Reactor.send_to(mut io, fd_a2, t2, p20)? is .Bytes(_)
+        assert reactor.Reactor.send_to(mut io, fd_a2, t2, far_old)? is .Bytes(_)
+        assert srt_pump(mut io, mut r2.pipe, 10200)
+        assert r2.pipe.peer == .Some(pb2) && r2.pipe.paths[0].duplicates == 2
+
+        while (reactor.Reactor.recv_from(mut io, fd_a2, mut buf)?).0 is .Bytes(_) {}
+        while (reactor.Reactor.recv_from(mut io, fd_b2, mut buf)?).0 is .Bytes(_) {}
+        srt_close(mut io, mut r2.pipe)
+        let saw_shutdown_b = false
+        while (reactor.Reactor.recv_from(mut io, fd_b2, mut buf)?).0 is .Bytes(nb) {
+            if (try srt.decode(buf[0..nb])) is .Ok(pkt) && pkt.body is .Shutdown { saw_shutdown_b = true }
+        }
+        let (st_a, _) = reactor.Reactor.recv_from(mut io, fd_a2, mut buf)?
+        assert saw_shutdown_b && st_a is .WouldBlock
     }
 }
