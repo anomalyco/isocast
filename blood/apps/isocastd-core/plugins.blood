@@ -258,13 +258,18 @@ priv fn hidden_recording_roots(s: Server) -> Vec<str> needs { std.sys.Fs, mediai
     list
 }
 
-priv fn save_recording_roots_state(s: Server) needs { mediaio.Storage } {
-    atomic("${s.book.dir}/recording_roots.json", std.json.encode(s.recording_roots)) ?? ()
+priv fn try_save_recording_roots_state(s: Server) -> bool needs { mediaio.Storage } {
+    let ok_roots = (try atomic("${s.book.dir}/recording_roots.json", std.json.encode(s.recording_roots))).is_ok()
     let rows: Vec<std.json.Value> = [
         isocast.proto.object([("chosen", isocast.proto.string(b.chosen)), ("target", isocast.proto.string(b.target))])
         for b in s.root_bindings
     ]
-    atomic("${s.book.dir}/recording_root_bindings.json", isocast.proto.array(rows).encode()) ?? ()
+    let ok_bindings = (try atomic("${s.book.dir}/recording_root_bindings.json", isocast.proto.array(rows).encode())).is_ok()
+    ok_roots && ok_bindings
+}
+
+priv fn save_recording_roots_state(s: Server) needs { mediaio.Storage } {
+    let _ = try_save_recording_roots_state(s)
 }
 
 priv fn upsert_root_binding(mut s: Server, chosen: str, target: str) -> bool {
@@ -282,18 +287,19 @@ priv fn upsert_root_binding(mut s: Server, chosen: str, target: str) -> bool {
 // Resolve once (including a final symlink) when a local person sets a recording
 // folder or starts a recording in it, storing the (chosen -> target) pair.
 // Persist an already-validated (chosen -> target) pair without re-resolving.
-priv fn approve_recording_root_target(mut s: Server, raw_chosen: str, validated_target: str) needs { std.sys.Fs, mediaio.Storage } {
-    let .Some(chosen) = normalize_chosen_root(s.cfg.home, s.cfg.os, raw_chosen) else { return }
+priv fn try_approve_recording_root_target(mut s: Server, raw_chosen: str, validated_target: str, persist_always: bool) -> bool
+    needs { std.sys.Fs, mediaio.Storage } {
+    let .Some(chosen) = normalize_chosen_root(s.cfg.home, s.cfg.os, raw_chosen) else { return false }
     let win = s.cfg.os == "windows"
     let canon = strip_win_verbatim(s.cfg.os, validated_target)
-    let .Ok(norm) = try isocast.library.validate_local_path(canon, win) else { return }
-    if is_bare_root(norm, win) { return }
+    let .Ok(norm) = try isocast.library.validate_local_path(canon, win) else { return false }
+    if is_bare_root(norm, win) { return false }
     // Refuse regular files or unresolved dangling links.
-    if (try std.sys.Fs.lstat(canon)) is .Ok(st) && !(st.kind is .Dir) { return }
+    if (try std.sys.Fs.lstat(canon)) is .Ok(st) && !(st.kind is .Dir) { return false }
     let changed = upsert_root_binding(mut s, chosen, canon)
     if (s.recording_roots.find_index { prev => same_exact_canonical(prev, canon, s.cfg.os) }) is .Some(i) {
         if i + 1 < s.recording_roots.len() {
-            let item = s.recording_roots.try_remove(i) ?? return
+            let item = s.recording_roots.try_remove(i) ?? return false
             s.recording_roots.push(item)
             changed = true
         }
@@ -303,10 +309,20 @@ priv fn approve_recording_root_target(mut s: Server, raw_chosen: str, validated_
         changed = true
     }
     clear_skipped_root(mut s, chosen)
-    if changed {
-        s.plan.roots_dirty = true
-        save_recording_roots_state(s)
-    }
+    if changed { s.plan.roots_dirty = true }
+    if changed || persist_always { return try_save_recording_roots_state(s) }
+    true
+}
+
+priv fn approve_recording_root_target(mut s: Server, raw_chosen: str, validated_target: str) needs { std.sys.Fs, mediaio.Storage } {
+    let _ = try_approve_recording_root_target(mut s, raw_chosen, validated_target, false)
+}
+
+priv fn try_approve_recording_root(mut s: Server, raw: str) -> bool needs { std.sys.Fs, mediaio.Storage } {
+    if normalize_chosen_root(s.cfg.home, s.cfg.os, raw).is_none() { return false }
+    let expanded = expand_home_path(s, raw)
+    let canon = strip_win_verbatim(s.cfg.os, canonical_root_path(expanded))
+    try_approve_recording_root_target(mut s, raw, canon, true)
 }
 
 priv fn approve_recording_root(mut s: Server, raw: str) needs { std.sys.Fs, mediaio.Storage } {
@@ -371,6 +387,9 @@ priv fn load_recording_roots(mut s: Server) needs { std.sys.Fs, mediaio.Storage 
             // Already bound: reuse the stored pair and never resolve again on restart.
         } else if find_stored_root(s.recording_roots, chosen, s.cfg.os) is .Some(stored) {
             let _ = upsert_root_binding(mut s, chosen, stored)
+        } else if s.cfg.exit_on_stdin_close && !loaded_file && !loaded_bindings {
+            // An isolated daemon records only roots actually used for a take,
+            // so its disposable registry never pins a nonexistent default folder.
         } else if !loaded_file && !loaded_bindings && s.roots_state.skipped.is_empty() {
             approve_recording_root(mut s, s.ctl.setup.recording.folder)
         } else {
@@ -882,7 +901,7 @@ priv fn restore_plugins(mut s: Server, mut io: reactor.Loop) needs { Host, react
         let dir = "$base/$id"
         let has_install = (try std.sys.Fs.lstat("$dir/install.toml")).is_ok()
         if (try std.sys.Fs.lstat("$dir/record.json")).is_ok() {
-            let raw = wasm_file("$dir/record.json", PLUGIN_RECORD_LIMIT) catch { Fault { message } => {
+            let raw = wasm_file("$dir/record.json", PLUGIN_RECORD_LIMIT) catch { Fault { message, .. } => {
                 s.plugin_issues.push(rust_issue(id, id, "", 0, "$dir/code", false, isocast.proto.object([]),
                     "plugin record.json: $message"))
                 continue

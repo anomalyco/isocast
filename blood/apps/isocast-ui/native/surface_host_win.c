@@ -29,6 +29,30 @@ extern HWND blood_win_hwnd_for_host(uint64_t);
 extern HANDLE ish_channel(const char *, size_t, DWORD, DWORD *);
 extern bool ish_owned_map(HANDLE);
 extern void ish_desktop_window(HWND);
+extern uint64_t blood_ui_now_ns(void);
+
+enum { ISH_TRACE_CAP = 8192, ISH_TRACE_VIDEO = 1, ISH_TRACE_METER = 2, ISH_TRACE_DROPPED = 3 };
+typedef struct { uint64_t tag, t_ns; } IshTraceEv;
+static _Atomic uint32_t trace_on = 0;
+static SRWLOCK trace_guard = SRWLOCK_INIT;
+static IshTraceEv *trace_buf = NULL;
+static uint32_t trace_head = 0, trace_len = 0, trace_dropped = 0;
+
+static void ish_trace_push(uint32_t kind, uint32_t slot) {
+    if (!atomic_load_explicit(&trace_on, memory_order_relaxed)) return;
+    uint64_t t_ns = blood_ui_now_ns();
+    AcquireSRWLockExclusive(&trace_guard);
+    if (trace_buf) {
+        if (trace_len >= ISH_TRACE_CAP) trace_dropped++;
+        else {
+            uint32_t at = (trace_head + trace_len) % ISH_TRACE_CAP;
+            trace_buf[at].tag = (uint64_t)(kind & 0xffu) | ((uint64_t)slot << 8);
+            trace_buf[at].t_ns = t_ns;
+            trace_len++;
+        }
+    }
+    ReleaseSRWLockExclusive(&trace_guard);
+}
 
 // The SDK declares the composition interfaces only in C++. These are the
 // leading COM slots through the last method we call on each interface.
@@ -266,7 +290,7 @@ typedef struct {
     unsigned backoff;
     char buf[65536];
     size_t used;
-    bool offered, ready, showing;
+    bool offered, ready, showing, fresh;
     BYTE ticket[24];
     UINT count, w, h;
     Slot slots[MAX_SLOTS];
@@ -291,6 +315,7 @@ static void disconnect(Feed *f) {
     if (f->pipe) CloseHandle(f->pipe);
     f->pipe=NULL;
     f->offered=false;
+    f->fresh=false;
     f->used=0;
 }
 
@@ -350,6 +375,7 @@ static bool show(Feed *f,UINT i,bool covered) {
             else return false;
         }
         f->showing=true;
+        f->fresh=true;
     }
 release:;
     char line[112];
@@ -393,7 +419,7 @@ static bool message(Feed *f,const char *line,bool covered,bool hide_covered) {
     if (!strncmp(line,"{\"frame\":",9)) {
         if (gen!=f->generation || !number(line,"\"slot\":",&i) || i>=f->count || !f->ready) return false;
         bool frame_cov=hide_covered && strstr(line,"\"covered\":true")!=NULL;
-        if (frame_cov) f->showing=false;
+        if (frame_cov) { f->showing=false; f->fresh=false; }
         return show(f,(UINT)i,covered || frame_cov);
     }
     if (strncmp(line,"{\"ring\":",8) || !number(line,"\"width\":",&w) || !number(line,"\"height\":",&h) ||
@@ -453,6 +479,7 @@ static void update_feed(Feed *f,const Request *r,bool hide_covered) {
     }
     if (f->blackout!=r->blackout || r->covered) {
         f->showing=false;
+        f->fresh=false;
         f->blackout=r->blackout;
     }
     if (!r->socket[0] || GetTickCount64()<f->retry) return;
@@ -638,7 +665,9 @@ static DWORD WINAPI paint(void *unused) {
         if (IsIconic(g.window) || win.right<=0 || win.bottom<=0 || !resize(win.right,win.bottom)) continue;
         float scale=GetDpiForWindow(g.window)/96.f;
         uint64_t now=GetTickCount64();
+        uint64_t prev_meter_seq=meters.seq;
         sample(&meters,&s,now);
+        bool drew_meter=false, drew_video[3]={false,false,false}, blacked_out=false;
         const float black[]={0,0,0,1};
         ID3D11DeviceContext_OMSetRenderTargets(g.ctx,1,&g.back,NULL);
         ID3D11DeviceContext_ClearRenderTargetView(g.ctx,g.back,black);
@@ -647,7 +676,7 @@ static DWORD WINAPI paint(void *unused) {
             if (!p.visible) continue;
             RECT r={lroundf(scale*p.x),lroundf(scale*p.y),lroundf(scale*(p.x+p.w)),lroundf(scale*(p.y+p.h))};
             if (r.left>=r.right || r.top>=r.bottom) continue;
-            if (i>=METERS) meter(&meters,r,p,s.demo,now);
+            if (i>=METERS) { meter(&meters,r,p,s.demo,now); drew_meter=true; }
             else if (i==CLOCK_SLOT) clock_face(&clock,&s,r,p);
             else if (i<=3) {
                 RECT bounds={0,0,(LONG)g.width,(LONG)g.height};
@@ -659,7 +688,7 @@ static DWORD WINAPI paint(void *unused) {
                 if (clip.left>=clip.right || clip.top>=clip.bottom) continue;
                 rect(clip,0x000000u);
                 if (!s.request[i-1].covered) {
-                    if (feeds[i-1].showing) draw(&feeds[i-1].front,r,clip);
+                    if (feeds[i-1].showing) { draw(&feeds[i-1].front,r,clip); drew_video[i-1]=true; }
                     else if (!s.request[i-1].socket[0]) sample_picture(r,clip,p.row);
                 }
             }
@@ -667,11 +696,25 @@ static DWORD WINAPI paint(void *unused) {
         // An in-flight render must not restore pixels cleared by a Cover cut.
         AcquireSRWLockShared(&guard);
         for (unsigned i=0;i<3;i++)
-            if (pending.request[i].blackout!=s.request[i].blackout || pending.request[i].revision!=s.request[i].revision)
+            if (pending.request[i].blackout!=s.request[i].blackout || pending.request[i].revision!=s.request[i].revision) {
                 ID3D11DeviceContext_ClearRenderTargetView(g.ctx,g.back,black);
+                blacked_out=true;
+            }
         HRESULT hr=IDXGISwapChain1_Present(g.chain,0,DXGI_PRESENT_DO_NOT_WAIT);
         ReleaseSRWLockShared(&guard);
-        if (SUCCEEDED(hr)) atomic_fetch_add(&ticks,1);
+        if (SUCCEEDED(hr)) {
+            atomic_fetch_add(&ticks,1);
+            for (unsigned i=0;i<3;i++) {
+                if (blacked_out) {
+                    feeds[i].fresh=false;
+                } else if (feeds[i].fresh && drew_video[i]) {
+                    feeds[i].fresh=false;
+                    ish_trace_push(ISH_TRACE_VIDEO,i+1u);
+                }
+            }
+            if (!blacked_out && drew_meter && ((meters.seq!=0 && meters.seq!=prev_meter_seq) || s.demo))
+                ish_trace_push(ISH_TRACE_METER,0u);
+        }
         else if (hr!=DXGI_ERROR_WAS_STILL_DRAWING) break;
     } while (WaitForMultipleObjects(2,events,FALSE,15)!=WAIT_OBJECT_0);
     for (unsigned i=0;i<3;i++) disconnect(&feeds[i]);
@@ -689,6 +732,10 @@ void ish_detach(void) {
     *font_file=0;
     destroy_graphics();
     memset(&pending,0,sizeof pending);
+    atomic_store_explicit(&trace_on,0u,memory_order_release);
+    AcquireSRWLockExclusive(&trace_guard);
+    free(trace_buf); trace_buf=NULL; trace_head=trace_len=trace_dropped=0;
+    ReleaseSRWLockExclusive(&trace_guard);
 }
 
 uint32_t ish_attach(uint64_t host,const char *fonts,size_t n) {
@@ -714,6 +761,48 @@ uint32_t ish_attach(uint64_t host,const char *fonts,size_t n) {
 }
 
 uint64_t ish_ticks(void) { return atomic_load(&ticks); }
+void ish_trace_enable(uint32_t on) {
+    AcquireSRWLockExclusive(&trace_guard);
+    if (on) {
+        if (!trace_buf) trace_buf=calloc(ISH_TRACE_CAP,sizeof(IshTraceEv));
+        trace_head=trace_len=trace_dropped=0;
+        atomic_store_explicit(&trace_on,trace_buf?1u:0u,memory_order_release);
+    } else {
+        atomic_store_explicit(&trace_on,0u,memory_order_release);
+        free(trace_buf); trace_buf=NULL; trace_head=trace_len=trace_dropped=0;
+    }
+    ReleaseSRWLockExclusive(&trace_guard);
+}
+uint32_t ish_trace_drain(uint64_t *out,size_t out_len) {
+    if (!out || out_len<2u) return 0u;
+    size_t cap=out_len/2u;
+    uint32_t n=0u;
+    AcquireSRWLockExclusive(&trace_guard);
+    if (trace_buf) {
+        while (n<cap && trace_len>0u) {
+            IshTraceEv ev=trace_buf[trace_head];
+            trace_head=(trace_head+1u)%ISH_TRACE_CAP;
+            trace_len--;
+            out[n*2u]=ev.tag; out[n*2u+1u]=ev.t_ns; n++;
+        }
+        if (n<cap && trace_dropped>0u) {
+            out[n*2u]=(uint64_t)ISH_TRACE_DROPPED|((uint64_t)trace_dropped<<8);
+            out[n*2u+1u]=blood_ui_now_ns();
+            trace_dropped=0u; n++;
+        }
+    }
+    ReleaseSRWLockExclusive(&trace_guard);
+    return n;
+}
+uint32_t ish_display_hz(void) {
+    HMONITOR mon=g.window?MonitorFromWindow(g.window,MONITOR_DEFAULTTOPRIMARY):NULL;
+    MONITORINFOEXW mi; memset(&mi,0,sizeof mi); mi.cbSize=sizeof mi;
+    DEVMODEW dm; memset(&dm,0,sizeof dm); dm.dmSize=sizeof dm;
+    if (mon && GetMonitorInfoW(mon,(MONITORINFO *)&mi) &&
+        EnumDisplaySettingsW(mi.szDevice,ENUM_CURRENT_SETTINGS,&dm) && dm.dmDisplayFrequency>1)
+        return (uint32_t)dm.dmDisplayFrequency;
+    return 60u;
+}
 uint32_t ish_meter_source(const char *s,size_t n) {
     WCHAR path[40]=L"Local\\";
     if (n && (n<2 || n>31 || s[0]!='/' || memchr(s,0,n) || memchr(s+1,'/',n-1) || memchr(s,'\\',n) ||

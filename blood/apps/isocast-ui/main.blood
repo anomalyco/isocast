@@ -44,13 +44,17 @@ pub struct App {
 
 pub enum Wish { Choose { to: str, folder: bool }, Reveal(str), Browse(str) }
 
-priv const USAGE: str = "Usage: isocast-ui [--engine TARGET] [--demo] [--snapshot DIR] [--version] [--help]
+priv const USAGE: str = "Usage: isocast-ui [--engine TARGET] [--demo] [--size WxH] [--trace FILE] [--window-script FILE] [--snapshot DIR] [--version] [--help]
 
 Opens the Isocast window on the engine listening at ISOCAST_SOCKET, starting
 one when none is. With --demo it shows a sample show you can click through.
 
   --engine TARGET  Control a paired remote engine (name, id or address), or local.
   --demo           Sample show, no engine.
+  --size WxH       Initial window size in logical points (default 1280x800).
+  --trace FILE     Write JSONL frame and native-layer handoff timings to FILE.
+  --window-script FILE
+                   Replay a JSON input script inside the window (no OS pointer moves).
   --snapshot DIR   Render the main screens in both themes at 1280x800 and 1440x900 to DIR as PNG,
                    check their layout, list native layer holes in .surfaces
                    files, then exit (1 if any check fails).
@@ -84,7 +88,7 @@ priv fn wall_ms() -> u64 needs { std.sys.Clock } { std.time.wall_ns().to_u64() /
 priv fn shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     let m = a.model
     sh.window_with(ui.app.MAIN, "Isocast", ui.app.WindowSpec { kind: .Standard {
-        initial_size: ui.Size { w: a.width, h: a.height }, min: .Some(ui.Size { w: 1100.0, h: 680.0 }), visible: !m.hidden } })
+        initial_size: ui.Size { w: a.width, h: a.height }, min: .Some(ui.Size { w: std.num.min(1100.0, a.width), h: std.num.min(680.0, a.height) }), visible: !m.hidden } })
     sh.on_close(frame_close_msg(m, here()))
     sh.on_quit(Msg.QuitAsk)
     sh.on_change { info => Msg.GuideX(.WindowFocus(info.focused)) }
@@ -546,11 +550,17 @@ priv fn copy_invite(mut a: App, put: |str| -> bool) {
     std.text.zeroize(mut code)
 }
 
-priv fn run_app(demo_only: bool, engine_arg: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, WinPipe, ui.WindowHost, UiSurfaceHost, UiDesktop, ui.desktop.Host, ProjectorHost, FarCli } {
+priv fn run_app(demo_only: bool, engine_arg: Option<str>, opts: MotionOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, WinPipe, ui.WindowHost, UiSurfaceHost, UiDesktop, ui.desktop.Host, ProjectorHost, FarCli } {
+    let motion = match motion_open(opts) {
+        .Ok(m) => m
+        .Err(why) => { std.sys.Stdio.eprintln("isocast-ui: $why"); return 2u8 }
+    }
     let font_dir = fonts_folder(std.sys.Env.var("ISOCAST_FONTS") ?? "", UiDesktop.resources(), UiDesktop.program_folder())
     let target = if demo_only { "" } else { far_initial_target(engine_arg, std.sys.Env.var("ISOCAST_ENGINE")) }
     let is_remote = !target.is_empty()
     let a = App { model: if demo_only { demo_at(wall_ms()) } else { Model { mode: .Live, socket: default_file_path(std.sys.Env.var("ISOCAST_SOCKET"), "isocastd.sock"), explicit_endpoint: std.sys.Env.var_non_empty("ISOCAST_SOCKET").is_some() || std.sys.Env.var_non_empty("ISOCAST_DAEMON").is_some(), engine: .Starting, remote_engine: is_remote, farx: FarState { target }, templates: isocast.templates.list(), now_ms: wall_ms() } } }
+    a.width = opts.width
+    a.height = opts.height
     a.model.boardx.tz_at_min = a.model.now_ms / 60000
     a.model.boardx.tz_offset_sec = UiDesktop.tz_offset((a.model.now_ms / 1000).to_i64())
     if demo_only { prime(mut a.model) }
@@ -588,7 +598,11 @@ priv fn run_app(demo_only: bool, engine_arg: Option<str>) -> u8 needs { std.sys.
     let placed: Vec<Placement> = []
     let clock: Option<Clock> = .None
     let held: Vec<Global> = []
-    while r.next(mut a, shell, draw, { s, move msg, cmds => step(mut s, mut link, desktop, move msg, mut cmds) }) {
+    while (if motion.active {
+        motion_next(mut r, mut a, mut motion, shell, draw, { s, move msg, cmds => step(mut s, mut link, desktop, move msg, mut cmds) })
+    } else {
+        r.next(mut a, shell, draw, { s, move msg, cmds => step(mut s, mut link, desktop, move msg, mut cmds) })
+    }) {
         if !attached && r.is_open(ui.app.MAIN) {
             attached = true
             clock = .None
@@ -600,8 +614,10 @@ priv fn run_app(demo_only: bool, engine_arg: Option<str>) -> u8 needs { std.sys.
             if kind is .None { std.sys.Stdio.eprintln("isocast-ui: no native layer host here; using RPC preview fallback") }
             if a.model.native && a.model.mode is .Demo { let _ = UiSurfaceHost.meter_source("") }
             let _ = r.with_window(ui.app.MAIN) { w => tabular(mut w) }
+            if motion.active { motion_start(mut motion, a.layer_host, UiSurfaceHost.display_hz(), ui.WindowHost.now_ns()) }
             r.invalidate(ui.app.MAIN)
         }
+        if motion.active { motion_drain_native(mut motion) }
         if attached {
             let now = menu_words(a.model)
             if now != words { UiDesktop.menus(now); words = now; read_updates(mut a.model, UiDesktop.updates(UPDATES_ASK)) }
@@ -704,6 +720,7 @@ priv fn run_app(demo_only: bool, engine_arg: Option<str>) -> u8 needs { std.sys.
     keep_layouts(mut a)
     frame_reset_link(mut a.model)
     let _ = flush_fallback_images(mut a.model, mut r)
+    motion_close(move motion)
     UiDesktop.close()
     if a.layer_host || a.image_host { UiSurfaceHost.detach() }
     close_link(move desktop)
@@ -1189,6 +1206,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
     let snapshot = ""
     let demo_only = false
     let engine_arg: Option<str> = .None
+    let motion_opts = MotionOpts {}
     {
         let i = 0u64
         while i < args.len() {
@@ -1201,6 +1219,22 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
                     engine_arg = .Some(args[i + 1].clone())
                     i += 1
                 }
+                "--size" => {
+                    if i + 1 >= args.len() { std.sys.Stdio.eprintln("isocast-ui: --size needs WxH (for example 1280x800)"); return 2u8 }
+                    let .Some((w, h)) = parse_window_size(args[i + 1]) else { std.sys.Stdio.eprintln("isocast-ui: --size needs WxH with 1..=16384 (got '${args[i + 1]}')"); return 2u8 }
+                    motion_opts.width = w; motion_opts.height = h
+                    i += 1
+                }
+                "--trace" => {
+                    if i + 1 >= args.len() || args[i + 1].is_empty() { std.sys.Stdio.eprintln("isocast-ui: --trace needs a file path"); return 2u8 }
+                    motion_opts.trace = args[i + 1].clone()
+                    i += 1
+                }
+                "--window-script" => {
+                    if i + 1 >= args.len() || args[i + 1].is_empty() { std.sys.Stdio.eprintln("isocast-ui: --window-script needs a file path"); return 2u8 }
+                    motion_opts.script = args[i + 1].clone()
+                    i += 1
+                }
                 "--snapshot" => {
                     if i + 1 >= args.len() { std.sys.Stdio.eprintln("isocast-ui: --snapshot needs a folder"); return 2u8 }
                     snapshot = args[i + 1].clone()
@@ -1210,8 +1244,17 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
                     if (try other.strip_prefix("--engine=")) is .Ok(val) {
                         if !far_valid_selector(val) { std.sys.Stdio.eprintln("isocast-ui: --engine needs a paired engine name, id, address, or local"); return 2u8 }
                         engine_arg = .Some(val.clone())
+                    } else if (try other.strip_prefix("--size=")) is .Ok(val) {
+                        let .Some((w, h)) = parse_window_size(val) else { std.sys.Stdio.eprintln("isocast-ui: --size needs WxH with 1..=16384 (got '$val')"); return 2u8 }
+                        motion_opts.width = w; motion_opts.height = h
+                    } else if (try other.strip_prefix("--trace=")) is .Ok(val) {
+                        if val.is_empty() { std.sys.Stdio.eprintln("isocast-ui: --trace needs a file path"); return 2u8 }
+                        motion_opts.trace = val.clone()
+                    } else if (try other.strip_prefix("--window-script=")) is .Ok(val) {
+                        if val.is_empty() { std.sys.Stdio.eprintln("isocast-ui: --window-script needs a file path"); return 2u8 }
+                        motion_opts.script = val.clone()
                     } else {
-                        std.sys.Stdio.eprintln("isocast-ui: unknown option '$other'. Options: --engine TARGET, --demo, --snapshot DIR, -V/--version, -h/--help")
+                        std.sys.Stdio.eprintln("isocast-ui: unknown option '$other'. Options: --engine TARGET, --demo, --size WxH, --trace FILE, --window-script FILE, --snapshot DIR, -V/--version, -h/--help")
                         return 2u8
                     }
                 }
@@ -1222,7 +1265,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
     if !snapshot.is_empty() {
         return provide { ui.WindowHost, MacDesktop, UiDesktop.Mac } { snapshots(snapshot) }
     }
-    provide { std.os.Libc, WinPipe, ui.WindowHost, MacSurfaces, UiSurfaceHost.Mac, MacDesktop, UiDesktop.Mac, ProjectorHost.Native, CliSys, FarCli.Native, ui.desktop.DesktopSys, ui.desktop.Host.Live } { run_app(demo_only, engine_arg) }
+    provide { std.os.Libc, WinPipe, ui.WindowHost, MacSurfaces, UiSurfaceHost.Mac, MacDesktop, UiDesktop.Mac, ProjectorHost.Native, CliSys, FarCli.Native, ui.desktop.DesktopSys, ui.desktop.Host.Live } { run_app(demo_only, engine_arg, motion_opts) }
 }
 
 test "request lines are JSON-RPC 2.0 with an id and one newline" {

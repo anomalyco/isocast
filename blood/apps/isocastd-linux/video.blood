@@ -165,11 +165,26 @@ priv layer Encoders(kind: Driver, audio: codec.AudioSession.Issuer): isocastd_co
         if limit == 0 || config.b_frames != 0 { fail .InvalidConfig }
         codec.VideoEncoder.open(config)?
     }
-    fn reopen_video(prev: codec.VideoSession, config: codec.VideoConfig, _software: bool, limit: u32) -> codec.VideoSession fails { codec.Error } {
+    fn video_tag(s: codec.VideoSession) -> u32 {
+        let entry = Sessions.borrow(s) ?? return 0
+        let tag = match entry.driver { .Nv => 1u32, .Va => 2u32, .Soft => 3u32 }
+        Sessions.restore(s, move entry)
+        tag
+    }
+    fn abort_video(move s: codec.VideoSession) {
+        if (try Sessions.borrow(s)) is .Ok(entry) {
+            match entry.driver {
+                .Nv => codec.nvenc.mark_aborted(entry.session),
+                .Va => codec.vaapi.mark_aborted(entry.session),
+                .Soft => {},
+            }
+            Sessions.restore(s, move entry)
+        }
+        codec.VideoEncoder.close(move s)
+    }
+    fn reopen_video(tag: u32, config: codec.VideoConfig, _software: bool, limit: u32) -> codec.VideoSession fails { codec.Error } {
         if limit == 0 || config.b_frames != 0 { fail .InvalidConfig }
-        let entry = Sessions.borrow(prev)?
-        let driver = entry.driver
-        Sessions.restore(prev, move entry)
+        let driver = match tag { 1 => Driver.Nv, 2 => Driver.Va, 3 => Driver.Soft, _ => kind }
         open_exact(driver, config)?
     }
     fn released_surface(s: codec.VideoSession) -> Option<frame.Token> {
@@ -186,7 +201,11 @@ priv layer Encoders(kind: Driver, audio: codec.AudioSession.Issuer): isocastd_co
         defer Sessions.restore(s, move entry)
         .Some(match entry.driver { .Nv | .Va => true, .Soft => false })
     }
-    fn encoder_provider(_s: codec.VideoSession) -> str { "" }
+    fn encoder_provider(s: codec.VideoSession) -> str {
+        let entry = Sessions.borrow(s) ?? return ""
+        defer Sessions.restore(s, move entry)
+        match entry.driver { .Nv => "NVENC", .Va => "VA-API", .Soft => "OpenH264 software encoder" }
+    }
     fn set_load_protected(_s: codec.VideoSession, _protected: bool) {}
     fn wait_surface(_s: codec.VideoSession, ms: u32) -> bool {
         isocastd_core.Host.sleep_until(isocastd_core.Host.now_ticks()+141120*std.num.min(ms, 1u32).to_u64())
@@ -204,6 +223,7 @@ priv layer Encoders(kind: Driver, audio: codec.AudioSession.Issuer): isocastd_co
         }
     }
     fn needs_restart(status: i32) -> bool {
+        if status == -2 || status == -4 { return true }
         match kind { .Nv => codec.nvenc.needs_restart(status), .Va => codec.vaapi.needs_restart(status), .Soft => false }
     }
     fn invalid_session_status() -> i32 { match kind { .Nv => 4, .Va => 3, .Soft => -2 } }
@@ -409,8 +429,11 @@ priv layer Video(kind: Driver, origin: codec.VideoSession.Issuer): codec.VideoEn
                     // no-ownership-transfer contract.
                     codec.vaapi.drain(mut entry.session) catch {
                         err => {
-                            while codec.vaapi.released_surface(entry.session).is_some() {}
-                            fail err
+                            // On Backpressure VA-API still owns frame 0; let poll/flush retire it.
+                            if !(err is .Backpressure) {
+                                while codec.vaapi.released_surface(entry.session).is_some() {}
+                                fail err
+                            }
                         },
                     }
                     entry.warmed = true

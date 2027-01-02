@@ -151,7 +151,9 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, l
         }
     }
     timeout = ws_bridge_timeout(s, timeout)
+    let had_st = !s.calibration.self_test.waiters.is_empty()
     pump_calibration(mut s)
+    if had_st && s.calibration.self_test.waiters.is_empty() { timeout = 0 }
     timeout = calibration_timeout(s, timeout)
     if s.idle_until != 0 && (timeout < 0 || timeout > 100) { timeout = 100 }
     if s.demand.running && s.engine_retry_at > 0 && !optimize_holding_media(s) && !snaps.upload.encoding.load(.SeqCst) {
@@ -186,6 +188,7 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, l
     if s.exit { return }
     pump_diag_log(mut s, snaps.logs)
     timeout = diag_timeout(s, timeout)
+    timeout = emergency_timeout(s, timeout)
     publish_mutes_to(mutes, mut s)
     let batch = [reactor.Event.Timeout; 64]
     // A probe or an overloaded peer can vanish between accept and registration.
@@ -206,6 +209,7 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, l
     }
     if s.book.settle > 0 || s.book.retry > 0 { history_timer(mut s, false) }
     if s.ctl.debug.enabled && s.ctl.debug.until_ms > 0 && Host.wall() >= s.ctl.debug.until_ms { notify(mut s, .Tick)? }
+    let _ = pump_emergency(mut s)
     keep_checked_engine_warm(mut s)
     if s.idle_until != 0 && Host.wall() >= s.idle_until {
         s.idle_until = 0
@@ -369,9 +373,11 @@ priv fn network(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, pu
             }
         }
         if !s.demand.broadcast || u.failed || state is .Offline {
-            let failed = s.demand.broadcast
+            let video_failed = s.recovery.main_stream_failed
+            s.recovery.main_stream_failed = false
+            let failed = s.demand.broadcast || video_failed
             let retry = isocast.proto.number(s.ctl.setup.stream.reconnect, "delay_seconds", 0)
-            s.demand.broadcast = failed && retry > 0 && !s.ctl.shutdown_requested
+            s.demand.broadcast = failed && !video_failed && retry > 0 && !s.ctl.shutdown_requested
             if s.demand.broadcast { s.retry_at = Host.wall()+std.num.min(retry, 60u64)*1000 }
             s.demand.live = false
             close_tls(mut tls)
@@ -590,6 +596,7 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
     let video = program_codec(setup.recording.codec)
     publish_mutes_to(b.mutes, mut s)
     sync_stream_audio_demand(mut s)
+    sync_stream_video_demand(mut s)
     b.desired.with { mut v => v = s.demand.clone() }
     let error: Option<Fault> = .None
     scope {
@@ -659,18 +666,27 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
                 }
                 publish_mutes_to(b.mutes, mut s)
                 sync_stream_audio_demand(mut s)
+                sync_stream_video_demand(mut s)
+                if pump_emergency(mut s) { write_emergency_file(mut s); b.halt.store(true, .Release) }
                 if s.reopen || optimize_holding_media(s) { b.desired.with { mut v => v.running = false } }
                 else { b.desired.with { mut v => v = s.demand.clone() } }
                 flush_clients(mut s, mut io)
                 publish_mutes_to(b.mutes, mut s)
             }
             if result is .Err(e) {
-                error = .Some(e)
-                b.halt.store(true, .Release)
+                if !s.recovery.emergency {
+                    begin_emergency_stop(mut s, e.message)
+                    b.desired.with { mut v => v = s.demand.clone() }
+                    error = .Some(e)
+                } else {
+                    write_emergency_file(mut s)
+                    b.halt.store(true, .Release)
+                }
             }
         }
         }
         s.mutes.live_publish = false
+        if s.recovery.emergency && (s.ctl.session.is_none() || b.halt.load(.Acquire)) { write_emergency_file(mut s) }
         media.join_ok()
         b.wasm.shutdown.store(true, .Release)
         let _ = b.wasm.inbox.send(.Shutdown)
@@ -727,7 +743,7 @@ priv fn stop_plugins(s: Server) needs { Host } {
     for ext in s.extensions { Host.plugin_stop(ext.pid) }
 }
 
-priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
+priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform) -> u8
     needs { srt.Associations, Worker, Host, Surfaces, Rtc, secrets.Secrets, typeset.Typeset, compositor.Compositor, reactor.Reactor,
         tlsx.Tls, webrtc.Mac, mediaio.Storage, std.tasks.Tasks, std.sys.Dns, std.sys.TlsRoots,
         std.sys.Env, std.sys.Fs, std.sys.Stdio }
@@ -831,8 +847,10 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
     sync_key(mut s)
     if env_key { s.ctl.keys.push("main") }
     startup_recover_and_probe(mut s)
+    if s.cfg.os == "windows" && !s.cfg.exit_on_stdin_close { sweep_isolated_workspaces(mut s) }
     begin_run(mut s)
     diag_init(mut s)
+    arm_debug_panic(mut s)
     s.hotkeys.parent_owned = cfg.exit_on_stdin_close || (std.sys.Env.var("ISOCAST_PARENT_OWNED") ?? "") == "1"
     let snap_wake = io.waker()
     let links = RemoteNetworks {}
@@ -890,8 +908,12 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
         refresh_hotkeys(mut s, false)
         let run = try {
             while !s.exit {
-                let can_start = s.demand.running && (s.engine_retry_at == 0 || s.ctl.session.is_some() || s.demand.broadcast || ticks() >= s.engine_retry_at)
-                if can_start { preempt_calibration_for_media(mut s) }
+                let can_start = !s.recovery.emergency && s.demand.running && (s.engine_retry_at == 0 || s.ctl.session.is_some() || s.demand.broadcast || ticks() >= s.engine_retry_at)
+                if can_start {
+                    let had_st = !s.calibration.self_test.waiters.is_empty()
+                    preempt_calibration_for_media(mut s)
+                    if had_st && s.calibration.self_test.waiters.is_empty() { flush_clients(mut s, mut io) }
+                }
                 if can_start && !snaps.upload.encoding.load(.SeqCst) && !optimize_holding_media(s) {
                     s.engine_retry_at = 0
                     let b = bridge(io.waker(), snaps.cover_frames)?
@@ -929,13 +951,21 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
         pump_persist(mut s, snaps.persist)
         snaps.jobs.close()
         snap.join_ok()
-        diag_shutdown(mut s, snaps.logs, loop_err.is_none())
+        if loop_err is .Some(e) && !s.recovery.emergency { begin_emergency_stop(mut s, e.message) }
+        diag_shutdown(mut s, snaps.logs, loop_err.is_none() && !s.recovery.emergency)
         snaps.logs.jobs.close()
         log_w.join_ok()
     }
     retry_final_manifests(mut s)
     std.sys.Fs.remove("${s.book.dir}/cues.json") ?? ()
-    if loop_err is .Some(e) { fail e }
+    if loop_err is .Some(e) && !s.recovery.emergency { begin_emergency_stop(mut s, e.message) }
+    if s.recovery.emergency {
+        write_emergency_file(mut s)
+        stop_on_air(mut s)
+        if cfg.os != "windows" { std.sys.Fs.remove(cfg.socket) ?? () }
+        return EMERGENCY_EXIT_CODE
+    }
     stop_on_air(mut s)
     std.sys.Fs.remove(s.run_path) ?? ()
+    0u8
 }

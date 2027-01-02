@@ -158,6 +158,7 @@ priv struct RecoveryBudget {
     deep_scans: u64 = 0
     meta_bytes: u64 = 0
     work_units: u64 = 0
+    incomplete: bool = false
     notes: Vec<str> = []
 }
 
@@ -677,7 +678,20 @@ priv fn sidecar_matches(original: std.json.Value, saved: std.json.Value) -> bool
     if !(status is "complete" | "failed" | "interrupted") { return false }
     if isocast.proto.text(saved, "setup", "") != isocast.proto.text(original, "setup", "") { return false }
     if isocast.proto.text(saved, "started_at", "") != isocast.proto.text(original, "started_at", "") { return false }
-    if isocast.proto.get(saved, "host_time_ns").as_i64() != isocast.proto.get(original, "host_time_ns").as_i64() { return false }
+    let orig_ns = isocast.proto.get(original, "host_time_ns").as_i64()
+    let saved_ns = isocast.proto.get(saved, "host_time_ns").as_i64()
+    if saved_ns != orig_ns {
+        // A reader that locked the initial manifest before the engine's first
+        // frame anchored host_time_ns leaves the earlier timestamp on disk;
+        // accept the same session and take_index with a non-decreasing origin.
+        let orig_sess = isocast.proto.text(original, "session", "")
+        let orig_take = isocast.proto.get(original, "take_index").as_u64()
+        let saved_take = isocast.proto.get(saved, "take_index").as_u64()
+        let same_take = !orig_sess.is_empty() && orig_sess == isocast.proto.text(saved, "session", "")
+            && orig_take is .Some(t) && t > 0 && saved_take == .Some(t)
+            && orig_ns is .Some(a) && saved_ns is .Some(b) && b >= a
+        if !same_take { return false }
+    }
     let orig_files = isocast.proto.items(isocast.proto.get(original, "files"))
     let saved_files = isocast.proto.items(isocast.proto.get(saved, "files"))
     if saved_files.len() > orig_files.len() { return false }
@@ -1135,7 +1149,8 @@ priv fn upsert_interrupted(mut ctl: isocast.control.Controller, path: str, newly
         ("recording", move view),
     ])
     if (ctl.interrupted.find_index { row => isocast.proto.text(row, "manifest", "") == path }) is .Some(i) {
-        ctl.interrupted[i] = entry
+        let keep_new = newly_detected || isocast.proto.flag(ctl.interrupted[i], "newly_detected", false)
+        ctl.interrupted[i] = if keep_new == newly_detected { entry } else { obj_set(entry, "newly_detected", isocast.proto.value(true)) }
     } else {
         ctl.interrupted.push(entry)
     }
@@ -1162,10 +1177,11 @@ priv fn recover_manifest_file(
     let text = match read_manifest_at_cap(dir, name, MAX_MANIFEST_BYTES, 0, mut raw_bytes) {
         .Ok(t) => t,
         .Oversized(over) => {
+            budget.incomplete = true
             handle_oversized_manifest(mut ctl, dir, label_dir, entries, name, path, recording_only, over, mut budget)
             return
         },
-        .HitCap | .Skip => return,
+        .HitCap | .Skip => { budget.incomplete = true; return },
     }
     let doc = std.json.Value.parse(text) ?? {
         record_recovery_note(mut budget, "$path: skipped unreadable manifest JSON; left untouched")
@@ -1180,7 +1196,7 @@ priv fn recover_manifest_file(
         mark_files_seen(doc, entries, mut seen)
         return
     }
-    if status == "recording" && take_media_is_live_at(dir, entries, isocast.proto.items(isocast.proto.get(doc, "files"))) { return }
+    if status == "recording" && take_media_is_live_at(dir, entries, isocast.proto.items(isocast.proto.get(doc, "files"))) { budget.incomplete = true; return }
     // Adopt a validated `.session.json.final` sidecar before downgrading a take.
     let sidecar_error = ""
     if status == "recording" {
@@ -1203,6 +1219,7 @@ priv fn recover_manifest_file(
                             record_recovery_note(mut budget, "$path.final: $sidecar_error")
                         } else if sidecar_matches(doc, saved) {
                             let published = (try atomic_at(dir, name, side_text)).is_ok()
+                            if !published { budget.incomplete = true }
                             let saved_status = isocast.proto.text(saved, "status", "")
                             if saved_status == "complete" { mark_files_seen(saved, entries, mut seen) }
                             if saved_status == "complete" || recording_only || !published { return }
@@ -1460,7 +1477,7 @@ priv fn recover_manifest_file(
                     dirty = true
                 }
             },
-            .InUse => return,
+            .InUse => { budget.incomplete = true; return },
             .Unrecognized(why) | .Failed(why) => {
                 all_verified = false
                 verified_ends.push(.None)
@@ -1579,6 +1596,7 @@ priv fn recover_manifest_file(
         }
     }
 
+    if !all_verified || !persisted { budget.incomplete = true }
     if isocast.proto.text(doc, "status", "") == "interrupted" || repaired {
         let was_newly = newly_detected || repaired || dirty || !persisted
         upsert_interrupted(mut ctl, path, was_newly, doc)
@@ -1589,7 +1607,7 @@ priv fn recover_dir_at(
     mut ctl: isocast.control.Controller, dir: mediaio.Dir, label_dir: str,
     nested: bool, recording_only: bool, mut budget: RecoveryBudget,
 ) needs { mediaio.Storage, Host } {
-    let lease = if !nested { acquire_recovery_lease(dir, label_dir, mut budget) ?? return } else { mediaio.Lease.none() }
+    let lease = if !nested { acquire_recovery_lease(dir, label_dir, mut budget) ?? { budget.incomplete = true; return } } else { mediaio.Lease.none() }
     defer release_lease_if_active(lease)
     recover_dir_entries_at(mut ctl, dir, label_dir, nested, recording_only, mut budget)
 }
@@ -1598,7 +1616,7 @@ priv fn recover_dir_entries_at(
     mut ctl: isocast.control.Controller, dir: mediaio.Dir, label_dir: str,
     nested: bool, recording_only: bool, mut budget: RecoveryBudget,
 ) needs { mediaio.Storage, Host } {
-    let entries = mediaio.Storage.list_dir_at(dir) ?? return
+    let entries = mediaio.Storage.list_dir_at(dir) ?? { budget.incomplete = true; return }
     entries.sort_by { a, b => b.name.cmp(a.name) }
     let seen: Vec<bool> = Vec.filled(entries.len(), false)
     let cache: Vec<Option<RepairOutcome>> = Vec.filled(entries.len(), .None)
@@ -1628,16 +1646,24 @@ priv fn recover_dir_entries_at(
     // A crash or a moved file can leave a movie without its manifest. Only
     // inspect regular files returned by the directory, never links.
     for i in 0..entries.len() {
-        if seen[i] || budget.orphan_checks >= MAX_ORPHAN_SCAN || budget.deep_scans >= MAX_DEEP_SCANS { continue }
+        if seen[i] { continue }
         let e = entries[i]
         if !(e.kind is .File) || !is_plain_leaf(e.name) { continue }
         let part = e.name.rsplit_once(".") ?? continue
         let ext = std.text.ascii_lower_str(part.after)
         if !(ext is "mov" | "mp4" | "mkv") { continue }
+        if budget.orphan_checks >= MAX_ORPHAN_SCAN || budget.deep_scans >= MAX_DEEP_SCANS {
+            budget.incomplete = true
+            continue
+        }
         budget.orphan_checks += 1
-        if unpublished_media_at(dir, e.name, ext) {
-            budget.deep_scans += 1
-            let _ = repair_media_at(dir, e.name)
+        match probe_unpublished_media_at(dir, e.name, ext) {
+            .Some(true) => {
+                budget.deep_scans += 1
+                if !(repair_media_at(dir, e.name) is .Verified(_)) { budget.incomplete = true }
+            },
+            .Some(false) => {},
+            .None => budget.incomplete = true,
         }
     }
 }
@@ -1671,18 +1697,22 @@ priv fn recover_startup(mut ctl: isocast.control.Controller, roots: Vec<str>, ac
     sort_interrupted(mut ctl)
 }
 
-priv fn unpublished_media_at(dir: mediaio.Dir, leaf: str, ext: str) -> bool needs { mediaio.Storage } {
-    let fd = mediaio.Storage.open_at(dir, leaf, mediaio.OpenOptions { mode: .ReadOnly, no_follow: true }) ?? return false
+priv fn probe_unpublished_media_at(dir: mediaio.Dir, leaf: str, ext: str) -> Option<bool> needs { mediaio.Storage } {
+    let fd = mediaio.Storage.open_at(dir, leaf, mediaio.OpenOptions { mode: .ReadOnly, no_follow: true }) ?? return .None
     defer { mediaio.Storage.close(move fd) ?? () }
     let header = [0u8; 64]
-    let got = mediaio.Storage.read_at(fd, 0, mut header) ?? 0
+    let got = mediaio.Storage.read_at(fd, 0, mut header) ?? return .None
     if ext == "mkv" {
-        return got >= 16 && mkv.is_live_mkv_prefix(header[0..got])
+        return .Some(got >= 16 && mkv.is_live_mkv_prefix(header[0..got]))
     }
-    if got < 60 { return false }
-    if !mp4.is_isw2_header(header[0..got]) && !mp4.is_isoc_header(header[0..got]) { return false }
-    let n = mediaio.Storage.size(fd) ?? return false
-    !mp4_has_published_moov(fd, n, header[0..got])
+    if got < 60 { return .Some(false) }
+    if !mp4.is_isw2_header(header[0..got]) && !mp4.is_isoc_header(header[0..got]) { return .Some(false) }
+    let n = mediaio.Storage.size(fd) ?? return .None
+    .Some(!mp4_has_published_moov(fd, n, header[0..got]))
+}
+
+priv fn unpublished_media_at(dir: mediaio.Dir, leaf: str, ext: str) -> bool needs { mediaio.Storage } {
+    probe_unpublished_media_at(dir, leaf, ext) ?? false
 }
 
 priv fn make_isw2_bytes(container: mp4.Container, frags: u64) -> Vec<u8> fails { mp4.Error } {
@@ -2006,7 +2036,7 @@ test "recovery skips manifests over 1000 file rows and does not starve newly cra
 }
 
 priv const FINAL_MANIFEST_RETRY_MS: u64 = 250
-priv const FINAL_MANIFEST_MAX_BACKOFF_MS: u64 = 30000
+priv const FINAL_MANIFEST_MAX_BACKOFF_MS: u64 = 5000
 priv const FINAL_MANIFEST_LIMIT: u64 = 64
 
 priv struct PendingManifest {
@@ -2015,10 +2045,15 @@ priv struct PendingManifest {
     session: str,
     take: u64,
     abandoned: bool = false,
+    expired: bool = false,
+    sidecar_saved: bool = false,
+    created_ms: u64 = 0,
+    finished_event: Option<isocast.control.WatchEvent> = .None,
 }
 
 priv struct PendingManifests {
     items: Vec<PendingManifest> = [],
+    deferred_stops: Vec<DeferredStop> = [],
     retry_at: u64 = 0,
     backoff_ms: u64 = FINAL_MANIFEST_RETRY_MS,
     cursor: u64 = 0,
@@ -2036,7 +2071,9 @@ priv fn manifest_error_prefix(take: u64) -> str {
 }
 
 priv fn manifest_error_text(item: PendingManifest) -> str {
-    if item.abandoned {
+    if item.abandoned && item.expired {
+        "${manifest_error_prefix(item.take)} retry limit reached (close readers holding the manifest; durable .final sidecar is kept for recovery when saved)"
+    } else if item.abandoned {
         "${manifest_error_prefix(item.take)} recording folder is unavailable"
     } else {
         "${manifest_error_prefix(item.take)} retrying (check free space and folder permissions)"
@@ -2070,9 +2107,12 @@ priv fn schedule_manifest_retry(mut pending: PendingManifests, now_ms: u64) {
     }
 }
 
-priv fn remember_final_manifest(mut pending: PendingManifests, path: str, json: str, session: str, take: u64, now_ms: u64, abandoned: bool) {
-    let entry = PendingManifest { path: path.clone(), json: json.clone(), session: session.clone(), take, abandoned }
+priv fn remember_final_manifest(mut pending: PendingManifests, path: str, json: str, session: str, take: u64, now_ms: u64, abandoned: bool, sidecar_saved: bool) {
+    let entry = PendingManifest { path: path.clone(), json: json.clone(), session: session.clone(), take, abandoned, sidecar_saved, created_ms: now_ms }
     if (pending.items.find_index { row => row.path == path }) is .Some(i) {
+        entry.created_ms = pending.items[i].created_ms
+        entry.sidecar_saved = sidecar_saved || (pending.items[i].sidecar_saved && pending.items[i].json == json)
+        entry.finished_event = pending.items[i].finished_event.clone()
         pending.items[i] = entry
     } else {
         if pending.items.len() >= FINAL_MANIFEST_LIMIT { let _ = pending.items.try_remove(0) }
@@ -2085,34 +2125,49 @@ priv fn remember_final_manifest(mut pending: PendingManifests, path: str, json: 
 priv fn save_final_manifest(mut s: Server, m: isocast.proto.Manifest) -> bool needs { Host, std.sys.Fs, mediaio.Storage } {
     let path = manifest_disk_path(s, m)
     let .Some(json) = isocast.proto.encode_manifest_bounded(m) else {
-        remember_final_manifest(mut s.pending_manifests, path, "", m.session, m.take_index, Host.wall(), true)
+        remember_final_manifest(mut s.pending_manifests, path, "", m.session, m.take_index, Host.wall(), true, false)
+        flush_ready_deferred_stops(mut s)
         return false
     }
     if !pending_parent_available(s, m.session, path) {
-        remember_final_manifest(mut s.pending_manifests, path, json, m.session, m.take_index, Host.wall(), true)
+        remember_final_manifest(mut s.pending_manifests, path, json, m.session, m.take_index, Host.wall(), true, false)
         retain_pending_pin(mut s, m.session, path)
+        flush_ready_deferred_stops(mut s)
         return false
     }
     if write_final_manifest_at(s, m.session, path, json) {
+        let released: Vec<isocast.control.WatchEvent> = []
+        if (s.pending_manifests.items.find_index { row => row.path == path }) is .Some(i) {
+            if s.pending_manifests.items[i].finished_event is .Some(ev) { released.push(ev.clone()) }
+        }
         s.pending_manifests.items.retain { row => row.path != path }
         prune_pending_pins(mut s)
         clear_resolved_manifest_error(mut s, m.take_index)
         schedule_manifest_retry(mut s.pending_manifests, Host.wall())
+        emit_deferred_manifest_events(mut s, released)
+        flush_ready_deferred_stops(mut s)
         return true
     }
-    remember_final_manifest(mut s.pending_manifests, path, json, m.session, m.take_index, Host.wall(), false)
+    // Persist the durable `.final` sidecar before exposing metadata_pending so
+    // an abrupt kill or graceful shutdown while the primary is held preserves
+    // the exact terminal outcome for startup recovery.
+    let sidecar_saved = write_final_sidecar_at(s, m.session, path, json)
+    remember_final_manifest(mut s.pending_manifests, path, json, m.session, m.take_index, Host.wall(), false, sidecar_saved)
     retain_pending_pin(mut s, m.session, path)
+    flush_ready_deferred_stops(mut s)
     false
 }
 
 // Timer-driven retries process at most one pending manifest per tick with
-// exponential backoff per pass, and stop retrying if the parent folder is gone.
+// exponential backoff per pass, and stop retrying if the parent folder is gone
+// or the five-minute deadline expires.
 priv fn retry_one_final_manifest(mut s: Server) needs { Host, std.sys.Fs, mediaio.Storage } {
     let n = s.pending_manifests.items.len()
     if n == 0 {
         s.pending_manifests.retry_at = 0
         s.pending_manifests.backoff_ms = FINAL_MANIFEST_RETRY_MS
         s.pending_manifests.cursor = 0
+        flush_ready_deferred_stops(mut s)
         return
     }
     let start = s.pending_manifests.cursor % n
@@ -2127,18 +2182,29 @@ priv fn retry_one_final_manifest(mut s: Server) needs { Host, std.sys.Fs, mediai
     }
     if chosen == n {
         schedule_manifest_retry(mut s.pending_manifests, Host.wall())
+        flush_ready_deferred_stops(mut s)
         return
     }
+    let now_ms = Host.wall()
     let item = s.pending_manifests.items[chosen].clone()
+    let released: Vec<isocast.control.WatchEvent> = []
     if item.json.is_empty() || item.json.len() > MAX_MANIFEST_BYTES || !pending_parent_available(s, item.session, item.path) {
         s.pending_manifests.items[chosen].abandoned = true
     } else if write_final_manifest_at(s, item.session, item.path, item.json) {
+        if item.finished_event is .Some(ev) { released.push(ev.clone()) }
         let _ = s.pending_manifests.items.try_remove(chosen)
         clear_resolved_manifest_error(mut s, item.take)
         s.pending_manifests.backoff_ms = FINAL_MANIFEST_RETRY_MS
         if s.pending_manifests.items.is_empty() { s.pending_manifests.cursor = 0 }
         else { s.pending_manifests.cursor = chosen % s.pending_manifests.items.len() }
     } else {
+        if !item.sidecar_saved && write_final_sidecar_at(s, item.session, item.path, item.json) {
+            s.pending_manifests.items[chosen].sidecar_saved = true
+        }
+        if manifest_retry_expired(item, now_ms) {
+            s.pending_manifests.items[chosen].abandoned = true
+            s.pending_manifests.items[chosen].expired = true
+        }
         let next = chosen + 1
         let pass_done = wrapped || next >= n || !(s.pending_manifests.items[next..n].any { row => !row.abandoned })
         s.pending_manifests.cursor = if next >= n { 0u64 } else { next }
@@ -2149,6 +2215,8 @@ priv fn retry_one_final_manifest(mut s: Server) needs { Host, std.sys.Fs, mediai
     }
     prune_pending_pins(mut s)
     schedule_manifest_retry(mut s.pending_manifests, Host.wall())
+    emit_deferred_manifest_events(mut s, released)
+    flush_ready_deferred_stops(mut s)
 }
 
 // Explicit full-pass retry on split, stop and orderly daemon shutdown.
@@ -2157,9 +2225,12 @@ priv fn retry_final_manifests(mut s: Server) needs { Host, std.sys.Fs, mediaio.S
         s.pending_manifests.retry_at = 0
         s.pending_manifests.backoff_ms = FINAL_MANIFEST_RETRY_MS
         s.pending_manifests.cursor = 0
+        flush_ready_deferred_stops(mut s)
         return
     }
+    let now_ms = Host.wall()
     let kept: Vec<PendingManifest> = []
+    let released: Vec<isocast.control.WatchEvent> = []
     let saved_any = false
     for item in s.pending_manifests.items {
         if item.json.is_empty() || item.json.len() > MAX_MANIFEST_BYTES || !pending_parent_available(s, item.session, item.path) {
@@ -2169,11 +2240,16 @@ priv fn retry_final_manifests(mut s: Server) needs { Host, std.sys.Fs, mediaio.S
             continue
         }
         if write_final_manifest_at(s, item.session, item.path, item.json) {
+            if item.finished_event is .Some(ev) { released.push(ev.clone()) }
             clear_resolved_manifest_error(mut s, item.take)
             saved_any = true
         } else {
             let retry = item.clone()
-            retry.abandoned = false
+            if !retry.sidecar_saved && write_final_sidecar_at(s, item.session, item.path, item.json) {
+                retry.sidecar_saved = true
+            }
+            retry.expired = manifest_retry_expired(retry, now_ms)
+            retry.abandoned = retry.expired
             kept.push(retry)
         }
     }
@@ -2181,6 +2257,8 @@ priv fn retry_final_manifests(mut s: Server) needs { Host, std.sys.Fs, mediaio.S
     prune_pending_pins(mut s)
     if saved_any { s.pending_manifests.backoff_ms = FINAL_MANIFEST_RETRY_MS }
     schedule_manifest_retry(mut s.pending_manifests, Host.wall())
+    emit_deferred_manifest_events(mut s, released)
+    flush_ready_deferred_stops(mut s)
 }
 
 priv fn unresolved_manifest_errors(pending: PendingManifests, session: str) -> Vec<str> {

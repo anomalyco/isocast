@@ -142,15 +142,17 @@ test "split drain lets program refill while sustained overload still sheds slots
 }
 
 @derive(Copy)
-priv struct Picture { token: frame.Token, pts: i64 = 0, duration: i64, epoch: u64, fence: u64, force: bool, destinations: u32 = 0 }
+priv struct Picture { token: frame.Token, pts: i64 = 0, duration: i64, epoch: u64, fence: u64, force: bool, destinations: u32 = 0, rec_gen: u32 = 0 }
 
 priv linear struct Encoder {
     pending: std.VecDeque<Picture> = std.VecDeque.new<Picture>(), destinations: u32 = 0,
-    video: codec.VideoSession, config: codec.VideoConfig, session: u64, bank: u16, pool: frame.SlotPool,
+    video: Option<codec.VideoSession>, config: codec.VideoConfig, session: u64, bank: u16, pool: frame.SlotPool,
     next_pts: i64 = 0, last_pts: i64 = -1, software: bool, iso: bool, retried: bool = false, inject: i32 = 0, restarted: i32 = 0, synthetic: bool = false,
     quality_step_qp: i32 = 0, quality_warned: bool = false, force_next: bool = false,
     hw_dirty: bool = false, hw_unknown: bool = false, hw_retried: bool = false,
     bp: Backpressure = Backpressure {},
+    inflight: Vec<frame.Token> = [], rec: EncRecovery = EncRecovery {},
+    applied_preset: u32 = 0, fallbacks: Vec<str> = [],
 }
 
 priv fn program_codec(name: str) -> codec.VideoCodec {
@@ -251,7 +253,10 @@ priv fn encoder_at(config: codec.VideoConfig, id: u64, bank: u16, iso: bool, sof
         codec.VideoEncoder.close(move video)
         fail fault("${Host.label(.Surface)} bank")
     }
-    Encoder { video, config: config.clone(), session: id, bank, pool, iso, software }
+    let tag = Codecs.video_tag(video)
+    let backend = if std.os.target() is .Windows { Codecs.encoder_provider(video) } else { "" }
+    let (applied_preset, fallbacks) = take_windows_encoder_meta()
+    Encoder { video: .Some(move video), config: config.clone(), session: id, bank, pool, iso, software, rec: EncRecovery { reopen_tag: tag, backend }, applied_preset, fallbacks }
 }
 
 priv fn encoder(config: codec.VideoConfig, id: u64, iso: bool, software: bool) -> Encoder
@@ -261,7 +266,7 @@ priv fn encoder(config: codec.VideoConfig, id: u64, iso: bool, software: bool) -
 
 priv fn dispose(move enc: Encoder) needs { codec.VideoEncoder, Surfaces } {
     let Encoder { video, bank, .. } = move enc
-    codec.VideoEncoder.close(move video)
+    if move video is .Some(v) { codec.VideoEncoder.close(move v) }
     Surfaces.free_bank(bank) ?? ()
     if bank >= 17000 && bank < 17100 {
         Surfaces.free_bank(bank + 100) ?? ()
@@ -272,96 +277,22 @@ priv fn dispose(move enc: Encoder) needs { codec.VideoEncoder, Surfaces } {
 priv fn collect(b: Bridge, mut r: Router, mut e: Encoder, flush: bool)
     needs { Host, codec.VideoEncoder, Surfaces, Codecs, reactor.Reactor }
     fails { Fault } {
-    r.lost += take_bp_drops(mut e)
-    if flush {
-        let at = Host.mark()
-        codec.VideoEncoder.flush(mut e.video) ?? fail fault("${Host.label(.Video)} flush")
-        Host.span(11, at)
-        note_bp_flush(mut e)
-    }
-    reclaim_inputs(mut e)?
-    loop {
-        let next = codec.VideoEncoder.poll(mut e.video) catch { err => fail fault("${Host.label(.Video)} poll: $err") }
-        let .Some(packet) = next else { break }
-        if e.hw_unknown && !e.hw_retried { e.hw_dirty = true; e.hw_retried = true }
-        r.hub.packet(e.session, packet) ?? fail fault("${Host.label(.Video)} packet ownership")
-        dispatch(b, mut r)?
-    }
-    // Poll-driven encoders (VA-API) enqueue returned surfaces inside poll().
-    reclaim_inputs(mut e)?
+    collect_encoder(b, mut r, mut e, flush)?
 }
 
 priv fn target(mut e: Encoder) -> compositor.OutputSpec needs { Host, Surfaces } fails { Fault } {
     let c = e.config
     let token = e.pool.acquire() ?? fail fault("${Host.label(.Video)} backpressure: all surfaces in flight")
     Surfaces.activate(token) ?? fail fault("activate ${Host.label(.Surface)}")
+    note_encoder_target(mut e)
     compositor.OutputSpec.new(e.session.to_u32(), c.width, c.height, c.format, c.color, token)
 }
 
+// Returns false only on transient Backpressure (caller retains token ownership
+// for bounded retry/defer/drop in backpressure.blood or probe.blood).
 priv fn submit_once(mut e: Encoder, token: frame.Token, pts: i64, duration: i64, epoch: u64, force: bool) -> bool
-    needs { Host, codec.VideoEncoder, Codecs } fails { Fault } {
-    let c = e.config
-    let desc = frame.SurfaceDesc { width: c.width, height: c.height, format: c.format, color: c.color,
-        token, pts, duration, epoch, flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } }
-    let want_key = force || e.bp.force_next
-    let code = e.inject
-    let synthetic = code != 0
-    e.inject = 0
-    if !synthetic {
-        let result = try codec.VideoEncoder.submit(mut e.video, desc, codec.SubmitOptions { force_keyframe: want_key, track: e.destinations })
-        if result is .Ok(_) {
-            if !e.quality_warned {
-                let st = Codecs.last_status(e.video)
-                if st > 0x4f480000 && st <= 0x4f480033 { e.quality_step_qp = st - 0x4f480000 }
-            }
-            bp_accepted(mut e.bp, epoch)
-            return true
-        }
-        if result is .Err(.Backpressure) { return false }
-        code = Codecs.last_status(e.video)
-        if code > 0x4f480000 && code <= 0x4f480033 { code = 0 }
-        if code == 0 && result is .Err(err) { fail fault("${Host.label(.Video)} submit: $err") }
-    }
-    // Retry a rejected input once, never an input already accepted by the encoder.
-    // Replacing the session with older surfaces outstanding would lose the
-    // ownership callbacks for those surfaces. Fail the take in that case.
-    if !Codecs.needs_restart(code) || e.pool.live() != 1 || e.retried || e.session != 1 {
-        fail fault("${Host.label(.Video)} submit: ${Host.label(.Status)} $code")
-    }
-    e.retried = true
-    let next = Codecs.reopen_video(e.video, e.config, e.software, SURFACES.to_u32()) catch {
-        err => fail fault("${Host.label(.Video)} restart: $err (initial ${Host.label(.Status)} $code)"),
-    }
-    codec.VideoEncoder.close(std.mem.replace(mut e.video, move next))
-    e.hw_dirty = true
-    e.hw_unknown = false
-    e.hw_retried = false
-    e.restarted = code
-    e.synthetic = synthetic
-    let again = try codec.VideoEncoder.submit(mut e.video, desc, codec.SubmitOptions { force_keyframe: true, track: e.destinations })
-    if again is .Err(.Backpressure) { note_bp_flush(mut e); e.bp.force_next = true; return false }
-    if again is .Err(err) {
-        let retry_code = Codecs.last_status(e.video)
-        if retry_code > 0x4f480000 && retry_code <= 0x4f480033 { retry_code = 0 }
-        fail fault(retry_fault(Host.label(.Video), Host.label(.Status), code, retry_code, err))
-    }
-    bp_accepted(mut e.bp, epoch)
-    true
-}
-
-priv fn retry_fault(video: str, status: str, initial: i32, retry: i32, err: codec.Error) -> str {
-    if retry != 0 && retry != initial { return "$video retry: $status $retry (initial $status $initial)" }
-    if retry != 0 { return "$video retry: $status $retry" }
-    "$video retry: $err (initial $status $initial)"
-}
-
-test "encoder retry fault keeps underlying driver status" {
-    assert retry_fault("Linux video encoder", "driver status", 24, 24, .Fault) ==
-        "Linux video encoder retry: driver status 24"
-    assert retry_fault("Linux video encoder", "driver status", 24, 18, .Fault) ==
-        "Linux video encoder retry: driver status 18 (initial driver status 24)"
-    assert retry_fault("Linux video encoder", "driver status", 24, 0, .Fault) ==
-        "Linux video encoder retry: Error.Fault (initial driver status 24)"
+    needs { Host, codec.VideoEncoder, Codecs, Surfaces } fails { Fault } {
+    submit_encoder_once(mut e, token, pts, duration, epoch, force)?
 }
 
 test "stream rate_control selects CBR or VBR without padding recordings or streamless replay" {

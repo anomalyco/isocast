@@ -33,6 +33,20 @@ using ClosedEvent = ABI::Windows::Foundation::ITypedEventHandler<GraphicsCapture
 
 enum { INVALID = -1, CONFIG = -2, FULL = -3, DISABLED = -4, TICKS = 141120000, DEPTH = 4 };
 
+// Fixed numeric step + HRESULT for the last open failure (no names or paths).
+enum {
+    WGC_STEP_RESOLVE = 1, WGC_STEP_PIN = 2, WGC_STEP_ITEM_FACTORY = 3,
+    WGC_STEP_CREATE_ITEM = 4, WGC_STEP_ITEM_SIZE = 5, WGC_STEP_BRIDGE = 6,
+    WGC_STEP_POOL_FACTORY = 7, WGC_STEP_CREATE_POOL = 8, WGC_STEP_CREATE_SESSION = 9,
+    WGC_STEP_CURSOR = 10, WGC_STEP_EVENTS = 11, WGC_STEP_START = 12,
+};
+static volatile LONGLONG g_last_err = 0;
+static HRESULT note_err(uint32_t step, HRESULT hr) {
+    LONGLONG packed = (LONGLONG)(((uint64_t)step << 32) | (uint32_t)hr);
+    InterlockedExchange64(&g_last_err, packed);
+    return hr;
+}
+
 typedef struct {
     uint32_t width, height, num, den, flags, pid, id_len, name_len, bundle_len, app_len;
     uint8_t uid[512], name[512], bundle[512], app[256];
@@ -261,6 +275,10 @@ static bool target_device_info(const DISPLAYCONFIG_PATH_INFO &path, DISPLAYCONFI
 }
 
 static HMONITOR resolve_monitor(const BYTE *id, size_t len) {
+    if (ascii_ieq((const char *)id, len, "main", 4)) {
+        POINT origin = {0, 0};
+        return MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
+    }
     if (has_prefix(id, len, "monitor:")) {
         HMONITOR mon = (HMONITOR)parse_id(id, len, false);
         MONITORINFO info = {};
@@ -845,44 +863,48 @@ static HRESULT create_bridge(Source *s) {
 
 static HRESULT start(Source *s, uintptr_t id, bool window, bool cursor) {
     HRESULT hr = api.pin(&s->apartment);
-    if (FAILED(hr)) return hr;
+    if (FAILED(hr)) return note_err(WGC_STEP_PIN, hr);
     ComPtr<IGraphicsCaptureItemInterop> interop;
     hr = factory(L"Windows.Graphics.Capture.GraphicsCaptureItem", interop.GetAddressOf());
-    if (FAILED(hr)) return hr;
+    if (FAILED(hr)) return note_err(WGC_STEP_ITEM_FACTORY, hr);
     hr = window ? interop->CreateForWindow((HWND)id, IID_PPV_ARGS(&s->item))
                 : interop->CreateForMonitor((HMONITOR)id, IID_PPV_ARGS(&s->item));
-    if (FAILED(hr)) return hr;
+    if (FAILED(hr)) return note_err(WGC_STEP_CREATE_ITEM, hr);
     SizeInt32 size{};
     hr = s->item->get_Size(&size);
-    if (FAILED(hr)) return hr;
-    if (size.Width <= 0 || size.Height <= 0 || size.Width > 16384 || size.Height > 16384) return E_INVALIDARG;
+    if (FAILED(hr)) return note_err(WGC_STEP_ITEM_SIZE, hr);
+    if (size.Width <= 0 || size.Height <= 0 || size.Width > 16384 || size.Height > 16384)
+        return note_err(WGC_STEP_ITEM_SIZE, E_INVALIDARG);
     s->width = (UINT)size.Width;
     s->height = (UINT)size.Height;
     hr = create_bridge(s);
-    if (FAILED(hr)) return hr;
+    if (FAILED(hr)) return note_err(WGC_STEP_BRIDGE, hr);
     ComPtr<IDirect3D11CaptureFramePoolStatics2> pools;
     hr = factory(L"Windows.Graphics.Capture.Direct3D11CaptureFramePool", pools.GetAddressOf());
-    if (SUCCEEDED(hr)) hr = pools->CreateFreeThreaded(s->bridge.Get(), (DirectXPixelFormat)s->format,
-                                                       DEPTH, size, &s->pool);
-    if (SUCCEEDED(hr)) hr = s->pool->CreateCaptureSession(s->item.Get(), &s->session);
-    if (FAILED(hr)) return hr;
+    if (FAILED(hr)) return note_err(WGC_STEP_POOL_FACTORY, hr);
+    hr = pools->CreateFreeThreaded(s->bridge.Get(), (DirectXPixelFormat)s->format,
+                                   DEPTH, size, &s->pool);
+    if (FAILED(hr)) return note_err(WGC_STEP_CREATE_POOL, hr);
+    hr = s->pool->CreateCaptureSession(s->item.Get(), &s->session);
+    if (FAILED(hr)) return note_err(WGC_STEP_CREATE_SESSION, hr);
 
     ComPtr<IGraphicsCaptureSession2> options;
     if (SUCCEEDED(s->session.As(&options))) {
         hr = options->put_IsCursorCaptureEnabled(cursor ? TRUE : FALSE);
-        if (FAILED(hr)) return hr;
-    } else if (!cursor) return E_NOINTERFACE; // Older sessions always draw the pointer.
+        if (FAILED(hr)) return note_err(WGC_STEP_CURSOR, hr);
+    } else if (!cursor) return note_err(WGC_STEP_CURSOR, E_NOINTERFACE); // Older sessions always draw the pointer.
     ComPtr<IGraphicsCaptureSession3> border;
     if (SUCCEEDED(s->session.As(&border))) border->put_IsBorderRequired(false);
 
     s->start = now_ticks();
     hr = s->item->add_Closed(s, &s->closed);
-    if (FAILED(hr)) return hr;
+    if (FAILED(hr)) return note_err(WGC_STEP_EVENTS, hr);
     s->closed_added = true;
     hr = s->pool->add_FrameArrived(s, &s->arrived);
-    if (FAILED(hr)) return hr;
+    if (FAILED(hr)) return note_err(WGC_STEP_EVENTS, hr);
     s->frame_added = true;
-    return s->session->StartCapture();
+    hr = s->session->StartCapture();
+    return FAILED(hr) ? note_err(WGC_STEP_START, hr) : hr;
 }
 
 static void dispose(Source *s) {
@@ -909,6 +931,7 @@ extern "C" int32_t blood_wgc_open(const BYTE *id, size_t len, UINT w, UINT h, UI
                                    UINT cursor, const BYTE *excluded, size_t excluded_len,
                                    const BYTE *expected_owner, size_t expected_owner_len,
                                    UINT expected_pid, uint64_t *key) {
+    note_err(0, 0);
     if (!key || !w || !h || w > 16384 || h > 16384 || !num || !den || (uint64_t)den * TICKS < num ||
         !capacity || capacity > DEPTH || window > 1 || cursor > 1 ||
         (!window && excluded_len) || (excluded_len && !excluded) || (expected_owner_len && !expected_owner) ||
@@ -925,7 +948,10 @@ extern "C" int32_t blood_wgc_open(const BYTE *id, size_t len, UINT w, UINT h, UI
     if (!apartment.valid() || !supported() || !interactive()) return DISABLED;
     if (!window) {
         target = (uintptr_t)resolve_monitor(id, len);
-        if (!target) return CONFIG;
+        if (!target) {
+            note_err(WGC_STEP_RESOLVE, HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
+            return ascii_ieq((const char *)id, len, "main", 4) ? DISABLED : CONFIG;
+        }
     }
     RECT rect;
     DWORD pid = 0;
@@ -965,6 +991,10 @@ extern "C" int32_t blood_wgc_open(const BYTE *id, size_t len, UINT w, UINT h, UI
     }
     if (rc) dispose(s);
     return rc;
+}
+
+extern "C" uint64_t blood_wgc_last_error() {
+    return (uint64_t)InterlockedExchange64(&g_last_err, 0);
 }
 
 extern "C" void blood_wgc_close(uint64_t key) {

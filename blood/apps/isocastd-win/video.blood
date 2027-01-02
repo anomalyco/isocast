@@ -22,11 +22,14 @@ priv service Returns {
     fn note_quality_qp(slot: u32, qp: i32)
     fn take_quality_qp(s: codec.VideoSession) -> i32
     fn clear_quality_qp(slot: u32)
+    fn request_soft()
+    fn take_force_soft() -> bool
 }
 
 priv layer Completed(issuer: codec.VideoSession.Issuer): Returns {
     let queue: Mutex<Vec<(u32, u32, frame.Token)>> = Mutex.new([])
     let stepped: Mutex<Vec<(u32, i32)>> = Mutex.new([])
+    let force_soft: Mutex<bool> = Mutex.new(false)
     fn owns(s: codec.VideoSession) -> bool { s.parts(issuer).is_some() }
     fn push(slot: u32, gen: u32, token: frame.Token) { queue.with { mut q => q.push((slot, gen, token)) } }
     fn pop(s: codec.VideoSession) -> Option<frame.Token> {
@@ -58,6 +61,8 @@ priv layer Completed(issuer: codec.VideoSession.Issuer): Returns {
     fn drop_session(slot: u32, gen: u32) {
         queue.with { mut q => q.retain { item => !(item.0 == slot && item.1 == gen) } }
     }
+    fn request_soft() { force_soft.with { mut f => f = true } }
+    fn take_force_soft() -> bool { force_soft.with { mut f => let v = f; f = false; v } }
 }
 
 priv fn bank(slot: u32) -> u16 { (0x7000u32+slot).to_u16() }
@@ -161,18 +166,34 @@ priv layer Video(issuer: codec.VideoSession.Issuer): codec.VideoEncoder
     }
     fn open(config: codec.VideoConfig) -> codec.VideoSession fails { codec.Error } {
         let iso = NvencState.take_iso_role()
+        let only_soft = Returns.take_force_soft()
         NvencState.set_error("")
+        NvencState.set_open_meta(0, [])
+        if only_soft { return open_soft(issuer, sessions, next_gen, config, .Disabled)? }
         if !codec.nvencwin.has_driver() || NvencState.is_known_non_nvidia() {
             let result = try codec.VideoEncoder.open(config)
-            let reason = match move result { .Ok(session) => return move session, .Err(err) => err }
-            return open_soft(issuer, sessions, next_gen, config, reason)?
+            let mf_rej = codec.mf.last_hw_rejected()
+            let reason = match move result {
+                .Ok(session) => {
+                    if !mf_rej.is_empty() { NvencState.set_open_meta(0, ["Media Foundation hardware failed: $mf_rej"]) }
+                    return move session
+                },
+                .Err(err) => err,
+            }
+            let soft = open_soft(issuer, sessions, next_gen, config, reason)?
+            let fb: Vec<str> = []
+            if !mf_rej.is_empty() { fb.push("Media Foundation hardware failed: $mf_rej") }
+            fb.push("Media Foundation failed: $reason")
+            NvencState.set_open_meta(0, fb)
+            return move soft
         }
+        let preset = requested_preset(iso)
         let nv_reason = ""
         if NvencState.begin_open() {
-            let nv_res = codec.nvencwin.open_detailed(config, requested_preset(iso))
+            let nv_res = codec.nvencwin.open_detailed(config, preset)
             NvencState.end_open()
             match move nv_res {
-                .Ok(session) => return move session,
+                .Ok(session) => { NvencState.set_open_meta(preset, []); return move session },
                 .Err(e) => {
                     if e.device_removed { NvencState.invalidate_probe() }
                     nv_reason = e.detail.clone()
@@ -182,12 +203,28 @@ priv layer Video(issuer: codec.VideoSession.Issuer): codec.VideoEncoder
             nv_reason = "encoder.nvenc: probe or open busy"
         }
         let mf_result = try codec.VideoEncoder.open(config)
-        let mf_reason = match move mf_result { .Ok(session) => return move session, .Err(err) => err }
+        let mf_rej = codec.mf.last_hw_rejected()
+        let mf_reason = match move mf_result {
+            .Ok(session) => {
+                let fb: Vec<str> = ["NVENC failed: $nv_reason"]
+                if !mf_rej.is_empty() { fb.push("Media Foundation hardware failed: $mf_rej") }
+                NvencState.set_open_meta(0, fb)
+                return move session
+            },
+            .Err(err) => err,
+        }
         if config.codec == .H264 && config.format == .Nv12 {
             let soft_res = try open_soft(issuer, sessions, next_gen, config, mf_reason)
-            if move soft_res is .Ok(soft) { return move soft }
+            if move soft_res is .Ok(soft) {
+                let fb: Vec<str> = ["NVENC failed: $nv_reason"]
+                if !mf_rej.is_empty() { fb.push("Media Foundation hardware failed: $mf_rej") }
+                fb.push("Media Foundation failed: $mf_reason")
+                NvencState.set_open_meta(0, fb)
+                return move soft
+            }
         }
-        NvencState.set_error("no usable video encoder: NVENC failed: $nv_reason; Media Foundation failed: $mf_reason")
+        let extra = if mf_rej.is_empty() { "" } else { " ($mf_rej)" }
+        NvencState.set_error("no usable video encoder: NVENC failed: $nv_reason; Media Foundation failed: $mf_reason$extra")
         fail mf_reason
     }
     fn submit(mut s: codec.VideoSession, surface: frame.SurfaceDesc, options: codec.SubmitOptions) fails { codec.Error } {

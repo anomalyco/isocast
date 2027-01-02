@@ -46,7 +46,15 @@ priv shareable extern service Native {
     fn embed_shader_path(mut dir: [u8]) -> u64 = "embed_shader_path"
     fn remove_shaders(dir: [u8]) = "iso_remove_shaders"
     fn private_dir(path: [u8]) -> bool = "iso_private"
+    fn process_started(pid: u32, mut created: u64) -> i32 = "iso_process_started"
+    fn owner_register(path: [u8], data: [u8]) -> bool = "iso_owner_register"
+    fn owner_try_lock(path: [u8], mut out: [u8], mut len: u64) -> i32 = "iso_owner_try_lock"
+    fn owner_unlock() = "iso_owner_unlock"
+    fn is_plain(path: [u8]) -> i32 = "iso_is_plain"
+    fn same_dir(a: [u8], b: [u8]) -> bool = "iso_same_dir"
+    fn temp_dir(mut out: [u8]) -> u64 = "iso_temp_dir"
     fn finish() = "iso_finish"
+    fn emergency_watchdog(ms: u32) = "iso_emergency_watchdog"
     fn media_budget(pixels: u64) -> bool = "iso_media_budget"
     fn delay(ms: u32) = "iso_delay"
     fn opus(samples: [f32], mut data: [u8]) -> u32 = "iso_opus"
@@ -101,7 +109,9 @@ priv shareable extern service Native {
     fn vst3_ctl_test_pair(mut peer: i32) -> i32 = "iso_vst3_ctl_test_pair"
     fn vst3_audio_step(id: u32, bus: u32, epoch: u64, at: u64, cfg: [u8], mut block: [f32], side: [f32]) -> i32 = "iso_vst3_audio_step"
     fn vst3_audio_retire(id: u32, bus: u32) = "iso_vst3_audio_retire"
+    fn vst3_audio_restart(id: u32, bus: u32, known_wet: bool) = "iso_vst3_audio_restart"
     fn vst3_audio_latched(id: u32, bus: u32) -> bool = "iso_vst3_audio_latched"
+    fn vst3_audio_was_wet(id: u32, bus: u32) -> bool = "iso_vst3_audio_was_wet"
     fn vst3_audio_demand(bus: u32, mask: u32) = "iso_vst3_audio_demand"
     fn vst3_audio_close(bus: u32) = "iso_vst3_audio_close"
     fn vst3_audio_wait() = "iso_vst3_audio_wait"
@@ -352,9 +362,65 @@ priv layer Live: isocastd_core.Host needs { Native, std.sys.Fs, frame.dxgi.Sys, 
         if method == "stdin_closed" {
             return if Native.stdin_closed() { "1" } else { "0" }
         }
+        if method == "private_dir" {
+            return if Native.private_dir(params) { "1" } else { "0" }
+        }
+        if method == "process_started" {
+            let pid = std.num.parse_u64(params) ?? return "err"
+            if pid == 0 || pid > 0xffff_ffff { return "err" }
+            let created = 0u64
+            let rc = Native.process_started(pid.to_u32(), mut created)
+            if rc == 0 { return "dead" }
+            if rc == 1 { return "alive:$created" }
+            return "err"
+        }
+        if method == "owner_register" {
+            let doc = std.json.Value.parse(params) ?? return "0"
+            let path = isocast.proto.text(doc, "path", "")
+            let body = isocast.proto.text(doc, "body", "")
+            if path.is_empty() || body.is_empty() { return "0" }
+            return if Native.owner_register(path, body) { "1" } else { "0" }
+        }
+        if method == "owner_try_lock" {
+            let buf = [0u8; 4096]
+            let n = 0u64
+            let rc = Native.owner_try_lock(params, mut buf, mut n)
+            if rc == 0 { return "busy" }
+            if rc != 1 || n > buf.len() { return "err" }
+            let text = std.text.from_utf8_slice(buf[0..n]) ?? { Native.owner_unlock(); return "err" }
+            return "ok:$text"
+        }
+        if method == "owner_unlock" {
+            Native.owner_unlock()
+            return ""
+        }
+        if method == "is_plain" {
+            let k = Native.is_plain(params)
+            return if k == 1 { "file" } else if k == 2 { "dir" } else { "none" }
+        }
+        if method == "same_dir" {
+            let doc = std.json.Value.parse(params) ?? return "0"
+            let a = isocast.proto.text(doc, "a", "")
+            let b = isocast.proto.text(doc, "b", "")
+            if a.is_empty() || b.is_empty() { return "0" }
+            return if Native.same_dir(a, b) { "1" } else { "0" }
+        }
+        if method == "temp_dir" {
+            let buf = [0u8; 4096]
+            let n = Native.temp_dir(mut buf)
+            return if n > 0 && n <= buf.len() { std.text.from_utf8_slice(buf[0..n]) ?? "" } else { "" }
+        }
+        if method == "wasapi_check_exclude" {
+            let r = audiograph.wasapi.check_exclude_tree(params)
+            return "${r.code}:${r.pid}:${r.os_major}:${r.os_build}"
+        }
         if method == "tz_offset" {
             let sec = std.num.parse_i64(params) ?? 0i64
             return "${Native.tz_offset(sec)}"
+        }
+        if method == "emergency_watchdog" {
+            Native.emergency_watchdog(if params == "arm" { 10000u32 } else { 0u32 })
+            return "ok"
         }
         if method.starts_with("hotkeys_") {
             if method == "hotkeys_poll" {
@@ -429,6 +495,7 @@ priv layer Live: isocastd_core.Host needs { Native, std.sys.Fs, frame.dxgi.Sys, 
         if method == "encoder_check" { return check_encoder(params, hevc10_cache) }
         if method == "encoder_role" { NvencState.set_iso_role(params == "iso"); return "" }
         if method == "encoder_error" { return NvencState.take_error() }
+        if method == "encoder_meta" { return NvencState.take_open_meta() }
         if method == "process_usage" || method == "power_state" || method == "keep_awake" ||
             method == "gpu_adapter" || method == "windows_gpu" || method == "windows_gpu_inventory" {
             let key = if method == "keep_awake" {
@@ -468,7 +535,9 @@ priv layer Live: isocastd_core.Host needs { Native, std.sys.Fs, frame.dxgi.Sys, 
         vst3_pcm(id, bus, epoch, at, config, mut block, side)
     }
     fn vst_retire(id: u32, bus: u32) { Native.vst3_audio_retire(id, bus) }
+    fn vst_restart(id: u32, bus: u32, known_wet: bool) { Native.vst3_audio_restart(id, bus, known_wet) }
     fn vst_latched(id: u32, bus: u32) -> bool { Native.vst3_audio_latched(id, bus) }
+    fn vst_was_wet(id: u32, bus: u32) -> bool { Native.vst3_audio_was_wet(id, bus) }
     fn vst_demand(bus: u32, mask: u32) { Native.vst3_audio_demand(bus, mask) }
     fn vst_close(bus: u32) { Native.vst3_audio_close(bus) }
     fn filters_close() { Native.vst3_audio_close(VST3_BUSES) }

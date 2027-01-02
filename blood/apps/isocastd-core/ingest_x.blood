@@ -255,13 +255,147 @@ priv fn ingest_source_own_audio(setup: isocast.proto.Setup, id: str) -> bool {
     true
 }
 
-/// Whether an active network input source in `program.audio` delegates its audio
-/// to `target_id` while `scene_id` is on air. Cover is enforced by the caller.
-priv fn ingest_audio_delegated(setup: isocast.proto.Setup, program_audio: Vec<str>, scene_id: str, target_id: str) -> bool {
+/// Effective mute state of every identity- and generation-bound network input
+/// in `d`, including transient push-to-talk and push-to-mute holds.
+priv fn demand_ingest_mutes(d: Demand, setup: isocast.proto.Setup, graph_gen: u64) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    let slots = isocast.proto.audio_slot_indices(setup)
+    for k in 0..slots.len() {
+        if k >= d.sounds.len() { break }
+        let src = setup.sources[slots[k]]
+        if !(src.kind is "srt" | "whip" | "rtmp" | "rtsp") { continue }
+        if sound_matches(d.sounds[k], src.id) && d.sounds[k].graph_gen == graph_gen {
+            out.push((src.id.clone(), d.sounds[k].gain == 0.0f32))
+        }
+    }
+    out
+}
+
+/// Recompute per-canvas audio masks after a transient mute hold changes a
+/// network input's gain, keeping stale or mismatched slots untouched.
+priv fn refresh_canvas_delegation(mut d: Demand, setup: isocast.proto.Setup) {
+    if d.covered { return }
+    let graph_gen = sound_graph_gen(setup)
+    let raw_sources = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    let placed = isocast.proto.placed_sources_anywhere(setup)
+    let cover_scene = isocast.proto.text(setup.cover, "scene", "")
+    let names = program_audio_list(setup)
+    let mutes = demand_ingest_mutes(d, setup, graph_gen)
+    let ids = logical_canvas_ids(setup)
+    let limit = std.num.min(ids.len(), std.num.min(d.canvas_count.to_u64(), MAX_CANVASES))
+    let slots = isocast.proto.audio_slot_indices(setup)
+    for ci in 0..limit {
+        let ca = d.canvas_audio[ci]
+        if !ca.assigned || ca.graph_gen != graph_gen { continue }
+        let sid = if ca.scene < setup.scenes.len() { setup.scenes[ca.scene].id } else { "" }
+        let (active_mask, vod_mask, _, on_air_mask) = compute_canvas_masks(setup, raw_sources.view_of(),
+            placed.view_of(), names.view_of(), sid, cover_scene, ids[ci], false, true, mutes.view_of())
+        d.canvas_audio[ci].active_mask = active_mask
+        d.canvas_audio[ci].vod_mask = vod_mask
+        d.canvas_audio[ci].on_air_mask = on_air_mask
+        if ci == 0 {
+            for k in 0..slots.len() {
+                if k >= d.sounds.len() { break }
+                let src = setup.sources[slots[k]]
+                if sound_matches(d.sounds[k], src.id) && d.sounds[k].graph_gen == graph_gen {
+                    d.sounds[k].active = (active_mask & (1u32 << k.to_u32())) != 0u32
+                }
+            }
+        }
+    }
+    split_divergent_canvas_shares(mut d)
+}
+
+/// Fail closed on any actual per-canvas mask or generation divergence from
+/// `main` before recording and stream buses reconcile shared ownership.
+priv fn split_divergent_canvas_shares(mut d: Demand) {
+    let limit = std.num.min(d.canvas_count.to_u64(), MAX_CANVASES)
+    if limit <= 1 { return }
+    let main = d.canvas_audio[0]
+    for ci in 1..limit {
+        let ca = d.canvas_audio[ci]
+        if !ca.assigned { continue }
+        if !main.assigned || main.graph_gen != ca.graph_gen ||
+            ca.active_mask != main.active_mask || ca.vod_mask != main.vod_mask ||
+            ca.on_air_mask != main.on_air_mask {
+            d.canvas_audio[ci].shares_main = false
+        }
+    }
+}
+
+/// Sidechain key ids referenced by enabled filters (including plugin filters).
+priv fn ingest_sidechain_ids(raw: [std.json.Value]) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in raw {
+        if !isocast.proto.flag(row, "enabled", true) { continue }
+        let rid = isocast.proto.text(row, "id", "")
+        for f in isocast.proto.items(isocast.proto.get(row, "audio_filters")) {
+            if !isocast.proto.flag(f, "enabled", true) { continue }
+            let fk = isocast.proto.text(f, "kind", "")
+            let takes = fk == "compressor" || (fk == "vst3" && !isocast.proto.text(f, "plugin", "").is_empty()) || fk.contains("/")
+            if !takes { continue }
+            let key = isocast.proto.text(f, "sidechain_source", "")
+            if !key.is_empty() && key != rid && !out.contains(key) { out.push(key) }
+        }
+    }
+    out
+}
+
+/// Decide inherited mute from configuration and active holds alone (never
+/// scene visibility or live output sets, so an inherited mute cannot stay
+/// stuck across scene or output transitions). When `target_id` has no
+/// configured direct program route and no configured sidechain use, and at
+/// least one enabled, non-`monitor_only` network input in `program_audio`
+/// points at it, return `(inherits, all_delegators_muted, edge_hits_delegator)`.
+priv fn ingest_delegated_only_mute(raw: [std.json.Value], program_audio: [str],
+    sides: [str], holds: [(str, bool)], target_id: str, edge_source: str) -> (bool, bool, bool) {
+    if target_id.is_empty() { return (false, false, false) }
+    if (program_audio.any { x => x == target_id }) || (sides.any { x => x == target_id }) {
+        return (false, false, false)
+    }
+    let has_deleg = false
+    let any_open = false
+    let edge_hit = false
+    for row in raw {
+        let kind = isocast.proto.text(row, "kind", "")
+        if !(kind is "srt" | "whip" | "rtmp" | "rtsp") { continue }
+        if !isocast.proto.flag(row, "enabled", true) { continue }
+        if isocast.proto.text(row, "audio_source", "own") != target_id { continue }
+        let id = isocast.proto.text(row, "id", "")
+        if id.is_empty() || id == target_id || !(program_audio.any { x => x == id }) { continue }
+        let routing = isocast.proto.get(row, "audio")
+        if isocast.proto.text(routing, "monitor", "off") == "monitor_only" { continue }
+        has_deleg = true
+        if !edge_source.is_empty() && id == edge_source { edge_hit = true }
+        let found_ov = false
+        let ov_mute = false
+        for h in holds {
+            if h.0 == id {
+                found_ov = true
+                if h.1 { ov_mute = true }
+            }
+        }
+        let d_muted = if found_ov { ov_mute } else {
+            isocast.proto.flag(routing, "muted", isocast.proto.flag(routing, "mute", false))
+        }
+        if !d_muted { any_open = true }
+    }
+    (has_deleg, has_deleg && !any_open, has_deleg && edge_hit)
+}
+
+/// Whether an active, unmuted network input source in `program.audio` delegates
+/// its audio to `target_id` on `main` while `scene_id` is on air. Cover and
+/// the target's own visibility and VOD rules are enforced by the caller.
+priv fn ingest_audio_delegated_with(setup: isocast.proto.Setup, program_audio: Vec<str>,
+    scene_id: str, target_id: str, mute_overrides: [(str, bool)]) -> bool {
     if target_id.is_empty() { return false }
     let raw = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
     let shown = isocast.proto.visible_sources_on(setup, scene_id, "main")
-    isocast.proto.ingest_audio_delegated_on(raw.view_of(), program_audio.view_of(), shown.view_of(), target_id)
+    isocast.proto.ingest_audio_delegation(raw.view_of(), program_audio.view_of(), shown.view_of(), target_id, mute_overrides, false).0
+}
+
+priv fn ingest_audio_delegated(setup: isocast.proto.Setup, program_audio: Vec<str>, scene_id: str, target_id: str) -> bool {
+    ingest_audio_delegated_with(setup, program_audio, scene_id, target_id, [])
 }
 
 priv fn ingest_has_source(setup: isocast.proto.Setup) -> bool {
@@ -794,4 +928,349 @@ test "srt_key_set requires an existing SRT source and report redaction covers in
         defer wipe_report_secrets(mut rs_toml)
         assert rs_toml.incomplete
     }
+}
+
+test "delegated audio obeys delegator and target visibility, mute, holds and VOD per canvas and bus" {
+    // p_main (VOD-included) is on main; p_vert (VOD-excluded) is on vertical;
+    // both delegate to lav (follow_scene=false). p_hidden delegates to shy (follow_scene=true, not shown).
+    let setup = isocast.proto.parse_setup(r#"{
+        "version":1,"name":"Deleg","canvas":{"width":320,"height":180,"fps":20},
+        "vertical":{"width":180,"height":320,"fps":20,"follow_main":true,"recording":{}},
+        "sources":[
+            {"id":"p_main","kind":"whip","audio_source":"lav","audio":{"follow_scene":true}},
+            {"id":"p_vert","kind":"whip","audio_source":"lav","audio":{"follow_scene":true,"leave_out_of_vod":true}},
+            {"id":"p_shy","kind":"srt","audio_source":"shy","audio":{"follow_scene":true}},
+            {"id":"lav","kind":"mic"},
+            {"id":"shy","kind":"mic","audio":{"follow_scene":true}},
+            {"id":"both","kind":"mic"},
+            {"id":"p_both","kind":"rtmp","audio_source":"both","audio":{"muted":true,"leave_out_of_vod":true}}
+        ],
+        "scenes":[
+            {"id":"live","items":[{"source":"p_main"},{"source":"p_shy"}],"vertical":{"items":[{"source":"p_vert"}]}},
+            {"id":"away","items":[]}
+        ],
+        "recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"},"audio":["p_main","p_vert","p_shy","both","p_both"]}}
+    }"#)?
+    let c = isocast.control.Controller.new(setup)
+    c.scene = "live"
+    let d = Demand {}
+    canvas_sound_controls(mut d, c, [])
+    let m = mixer(setup, [], 0)?
+    for j in 0..m.voices.len() { m.voices[j].audible = true }
+    // Slots: 0=p_main, 1=p_vert, 2=p_shy, 3=lav, 4=shy, 5=both, 6=p_both.
+    // lav is live on main and vertical, VOD on main only; global Sound.vod remains target's own flag.
+    assert d.sounds[3].vod
+    assert !d.canvas_audio[1].shares_main
+    assert canvas_voice_allowed(m, d, 0, 3, false, 0)
+    assert canvas_voice_allowed(m, d, 0, 3, true, 0)
+    assert canvas_voice_allowed(m, d, 1, 3, false, 0)
+    assert !canvas_voice_allowed(m, d, 1, 3, true, 0)
+    assert canvas_demand(d, 0).sounds[3].vod && !canvas_demand(d, 1).sounds[3].vod
+    let (vod_vert, aud_vert) = compute_bus_routing(m, d, 0b10u16, true, false)
+    assert !vod_vert.sounds[3].vod && aud_vert[3] == 0u16
+    let (vod_both, aud_both) = compute_bus_routing(m, d, 0b11u16, true, false)
+    assert vod_both.sounds[3].vod && aud_both[3] == 0b01u16
+    // shy has follow_scene=true and no visible item, so delegation cannot activate it.
+    assert !canvas_voice_allowed(m, d, 0, 4, false, 0) && !canvas_voice_allowed(m, d, 1, 4, false, 0)
+    // Direct route for `both` stays active and VOD-included despite muted, VOD-excluded p_both.
+    assert canvas_voice_allowed(m, d, 0, 5, false, 0) && canvas_voice_allowed(m, d, 0, 5, true, 0)
+    assert canvas_voice_allowed(m, d, 1, 5, false, 0) && canvas_voice_allowed(m, d, 1, 5, true, 0)
+
+    // Flush alignment and retained remap preserve per-canvas vod_mask.
+    let fl = align_canvas_flush_demand(d, d, m, false, [], [])
+    assert (fl.canvas_audio[0].vod_mask & (1u32 << 3)) != 0u32
+    assert (fl.canvas_audio[1].vod_mask & (1u32 << 3)) == 0u32
+    let rd = d.clone()
+    let id_slots: Vec<Option<u64>> = [.Some(i) for i in 0..m.voices.len()]
+    retained_canvas_controls(m, id_slots, mut rd, d)
+    assert (rd.canvas_audio[0].vod_mask & (1u32 << 3)) != 0u32
+    assert (rd.canvas_audio[1].vod_mask & (1u32 << 3)) == 0u32
+
+    // Push-to-mute on p_main silences lav on main only and survives a delayed cut retarget.
+    let s = ingest_test_server(isocast.proto.setup_json(setup), true)?
+    s.ctl.scene = "live"
+    canvas_sound_controls(mut s.demand, s.ctl, [])
+    s.hotkeys.holds.push(HotkeyHold { id: "h1", source: "p_main", mute: true, local: true })
+    apply_hotkey_holds(mut s)
+    assert !s.demand.sounds[3].active
+    assert (s.demand.canvas_audio[0].active_mask & (1u32 << 3)) == 0u32
+    assert (s.demand.canvas_audio[0].vod_mask & (1u32 << 3)) == 0u32
+    assert (s.demand.canvas_audio[1].active_mask & (1u32 << 3)) != 0u32
+    assert (s.demand.canvas_audio[1].vod_mask & (1u32 << 3)) == 0u32
+    let held_d = s.demand.clone()
+    retarget_canvas_sounds(mut held_d, setup, "live", 0)
+    assert (held_d.canvas_audio[0].active_mask & (1u32 << 3)) == 0u32
+    assert (held_d.canvas_audio[1].active_mask & (1u32 << 3)) != 0u32
+    // Configured delegation targets include lav, shy, and both regardless of holds or visibility.
+    let raw_s = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    let prog_s = program_audio_list(setup)
+    let cfg_targets = isocast.proto.ingest_audio_delegation_targets(raw_s.view_of(), prog_s.view_of())
+    assert cfg_targets.contains("lav") && cfg_targets.contains("shy") && cfg_targets.contains("both")
+
+    // Distinct delegators (a on main, b on vertical) are kept unshared structurally,
+    // and a deferred cut A -> B with PTT on a also fails closed on shares_main.
+    let ptt_raw = r#"{
+        "version":1,"name":"Ptt","canvas":{"width":320,"height":180,"fps":20},
+        "vertical":{"width":180,"height":320,"fps":20,"follow_main":true,"recording":{}},
+        "sources":[
+            {"id":"p1","kind":"whip","audio_source":"m1","audio":{"follow_scene":true,"muted":true,"leave_out_of_vod":true}},
+            {"id":"m1","kind":"mic"},
+            {"id":"a","kind":"whip","audio_source":"m2","audio":{"follow_scene":true}},
+            {"id":"b","kind":"whip","audio_source":"m2","audio":{"follow_scene":true}},
+            {"id":"m2","kind":"mic"}
+        ],
+        "scenes":[
+            {"id":"live","items":[{"source":"p1"},{"source":"a"}],"vertical":{"items":[{"source":"p1"},{"source":"b"}]}},
+            {"id":"empty","items":[]}
+        ],
+        "recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"},"audio":["p1","a","b"]}}
+    }"#
+    let sp = ingest_test_server(ptt_raw, true)?
+    sp.ctl.scene = "live"
+    canvas_sound_controls(mut sp.demand, sp.ctl, [])
+    assert !sp.demand.canvas_audio[1].shares_main
+    assert (sp.demand.canvas_audio[0].active_mask & (1u32 << 1)) == 0u32
+    sp.hotkeys.holds.push(HotkeyHold { id: "ptt", source: "p1", mute: false, local: true })
+    sp.hotkeys.holds.push(HotkeyHold { id: "ptm", source: "a", mute: true, local: true })
+    apply_hotkey_holds(mut sp)
+    assert (sp.demand.canvas_audio[0].active_mask & (1u32 << 1)) != 0u32
+    assert (sp.demand.canvas_audio[0].vod_mask & (1u32 << 1)) == 0u32
+    assert (sp.demand.canvas_audio[0].active_mask & (1u32 << 4)) == 0u32
+    assert (sp.demand.canvas_audio[1].active_mask & (1u32 << 4)) != 0u32
+    assert !sp.demand.canvas_audio[1].shares_main
+}
+
+test "delegated audio: deferred cut hold split, sub-frame mute timeline, capture demand, and advisor scoping" {
+    // 1. Deferred cut A -> B with muted distinct delegators a (main) and b (vertical) and PTT on a.
+    let cut_raw = r#"{
+        "version":1,"name":"Cut","canvas":{"width":320,"height":180,"fps":10},
+        "vertical":{"width":180,"height":320,"fps":10,"follow_main":true,"recording":{}},
+        "sources":[
+            {"id":"a","kind":"whip","audio_source":"tone","audio":{"follow_scene":true,"muted":true}},
+            {"id":"b","kind":"whip","audio_source":"tone","audio":{"follow_scene":true,"muted":true}},
+            {"id":"tone","kind":"tone"}
+        ],
+        "scenes":[
+            {"id":"A","items":[{"source":"a"}],"vertical":{"items":[{"source":"b"}]}},
+            {"id":"B","items":[]}
+        ],
+        "recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"},"audio":["a","b"]}}
+    }"#
+    let sc = ingest_test_server(cut_raw, true)?
+    sc.ctl.scene = "B"
+    canvas_sound_controls(mut sc.demand, sc.ctl, [])
+    assert !sc.demand.canvas_audio[1].shares_main
+    // Even if a snapshot entered retargeting marked shared on scene B, holding A with PTT on a splits it.
+    sc.hotkeys.holds.push(HotkeyHold { id: "ptt-a", source: "a", mute: false, local: true })
+    apply_hotkey_holds(mut sc)
+    let rd = sc.demand.clone()
+    rd.canvas_audio[1].shares_main = true
+    retarget_canvas_sounds(mut rd, sc.ctl.setup, "A", 0)
+    assert (rd.canvas_audio[0].active_mask & (1u32 << 2)) != 0u32
+    assert (rd.canvas_audio[1].active_mask & (1u32 << 2)) == 0u32
+    assert !rd.canvas_audio[1].shares_main
+
+    // 2. Sub-frame push-to-mute on a sole delegator records a capture-time mute span on the target
+    //    and gates +1 s offset reads, while a second open visible delegator keeps the target open.
+    let mt_setup = isocast.proto.parse_setup(r#"{
+        "version":1,"name":"MT","canvas":{"width":320,"height":180,"fps":10},
+        "sources":[
+            {"id":"phone","kind":"whip","audio_source":"mic","audio":{"follow_scene":true}},
+            {"id":"mic","kind":"microphone","audio":{"offset_ms":1000}},
+            {"id":"p_a","kind":"whip","audio_source":"shared","audio":{"follow_scene":true}},
+            {"id":"p_b","kind":"whip","audio_source":"shared","audio":{"follow_scene":true}},
+            {"id":"shared","kind":"microphone"},
+            {"id":"direct","kind":"microphone"},
+            {"id":"p_d","kind":"whip","audio_source":"direct","audio":{"muted":true}}
+        ],
+        "scenes":[{"id":"live","items":[{"source":"phone"},{"source":"p_a"},{"source":"p_b"}]}],
+        "recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"},"audio":["phone","p_a","p_b","p_d","direct"]}}
+    }"#)?
+    let sec = mediatime.TICKS_PER_SEC.to_i64()
+    let ms = sec / 1000
+    let origin = 10 * sec
+    let tl = MuteTimeline { origin, has_origin: true }
+    record_mute_timeline_at(mut tl, mt_setup, [], origin, 0, "", false)
+    // 50 ms hold on phone (and p_a) between two 100 ms snapshots at t=10.20s..10.25s, handled at 10.30s.
+    // The closing edge backdates to 10.20s; the opening on the inheriting target stays at now (10.30s).
+    record_mute_timeline_at(mut tl, mt_setup, [("phone", true), ("p_a", true)], origin + 300 * ms,
+        origin + 200 * ms, "phone", true)
+    record_mute_timeline_at(mut tl, mt_setup, [], origin + 300 * ms,
+        origin + 250 * ms, "phone", false)
+    let mic_row = mute_source_by_id(tl, "mic") ?? fail fault("missing mic timeline")
+    assert mute_gain_at_tick(mic_row.spans, origin + 225 * ms) == 0.0f32
+    assert mute_gain_at_tick(mic_row.spans, origin + 275 * ms) == 0.0f32
+    assert mute_gain_at_tick(mic_row.spans, origin + 100 * ms) == 1.0f32
+    assert mute_gain_at_tick(mic_row.spans, origin + 350 * ms) == 1.0f32
+    // shared has p_b still open; direct has a direct program route.
+    let shared_row = mute_source_by_id(tl, "shared") ?? fail fault("missing shared timeline")
+    assert mute_gain_at_tick(shared_row.spans, origin + 225 * ms) == 1.0f32
+    let direct_row = mute_source_by_id(tl, "direct") ?? fail fault("missing direct timeline")
+    assert mute_gain_at_tick(direct_row.spans, origin + 225 * ms) == 1.0f32
+    // Read-time gate silences the +1 s delayed block whose capture time falls inside [200ms, 250ms).
+    provide { Host.Disabled } {
+        let g = MuteGate { timeline: tl }
+        let (lo, hi) = sound_id_digest("mic")
+        let v = Voice { name: "mic", id_lo: lo, id_hi: hi, live: true, external: EXT_NONE }
+        let ctl = Sound { assigned: true, offset: 48000 }
+        let blk = audiograph.Block { samples: [0.5f32; 256] }
+        mute_gate_public_block(g, v, ctl, 0, 0, 48000 + 10560, mut blk)
+        for sample in blk.samples { assert sample == 0.0f32 }
+        let ok_blk = audiograph.Block { samples: [0.5f32; 256] }
+        mute_gate_public_block(g, v, ctl, 0, 0, 48000 + 24000, mut ok_blk)
+        assert ok_blk.samples[0] == 0.5f32
+    }
+
+    // 3. Delegated-only live mic opens a capture port even while delegator is muted (no ISO/monitor/sidechain).
+    let cap_setup = isocast.proto.parse_setup(r#"{
+        "version":1,"name":"Cap","canvas":{"width":320,"height":180,"fps":20},
+        "sources":[
+            {"id":"phone","kind":"whip","audio_source":"lav","audio":{"muted":true,"follow_scene":true}},
+            {"id":"lav","kind":"microphone","device":"default"},
+            {"id":"mon_phone","kind":"whip","audio_source":"unused","audio":{"monitor":"monitor_only"}},
+            {"id":"unused","kind":"microphone","device":"default"}
+        ],
+        "scenes":[{"id":"live","items":[]}],
+        "recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"},"audio":["phone","mon_phone"]}}
+    }"#)?
+    let ports = audio_ports(cap_setup, [])
+    assert ports.any { p => p.id == "lav" }
+    assert !(ports.any { p => p.id == "unused" })
+
+    // 4 & 5. Advisor: layout-only canvas excluded, PTT on muted mic clears muted flag,
+    //        per-canvas desktop VOD targets match SplitVodTrack and plan_sig invalidates on scene/hold changes.
+    let adv_raw = r#"{
+        "version":1,"name":"Adv","canvas":{"width":320,"height":180,"fps":20},
+        "vertical":{"width":180,"height":320,"fps":20,"follow_main":true},
+        "canvases":[{"id":"sq","width":200,"height":200,"fps":20,"follow_main":true,"stream":{"service":"twitch","video_bitrate_kbps":1200}}],
+        "stream":{"service":"twitch","video_bitrate_kbps":1200},
+        "sources":[
+            {"id":"p_noout","kind":"whip","audio_source":"mic_noout","audio":{"follow_scene":true}},
+            {"id":"mic_noout","kind":"mic"},
+            {"id":"p_desk","kind":"whip","audio_source":"desk","audio":{"follow_scene":true}},
+            {"id":"desk","kind":"system_audio"}
+        ],
+        "scenes":[
+            {"id":"live","items":[],"vertical":{"items":[{"source":"p_noout"}]},"canvases":{"sq":{"items":[{"source":"p_desk"}]}}},
+            {"id":"away","items":[]}
+        ],
+        "recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"},"audio":["p_noout","p_desk"]}}
+    }"#
+    let sa = ingest_test_server(adv_raw, true)?
+    sa.ctl.scene = "live"
+    assert advice_desktop_vod_targets(sa, sa.ctl.setup, true, "main").is_empty()
+    assert advice_desktop_vod_targets(sa, sa.ctl.setup, true, "sq") == ["desk"]
+    let person = isocast.proto.Caller.LocalPerson { by: "local" }
+    let sig0 = advice_plan_sig(sa, person)
+    sa.hotkeys.holds.push(HotkeyHold { id: "h", source: "p_desk", mute: true, local: true })
+    let sig1 = advice_plan_sig(sa, person)
+    assert sig1 != sig0
+    assert advice_desktop_vod_targets(sa, sa.ctl.setup, true, "sq").is_empty()
+    sa.hotkeys.holds.clear()
+    sa.ctl.scene = "away"
+    let sig2 = advice_plan_sig(sa, person)
+    assert sig2 != sig0 && sig2 != sig1
+    assert advice_desktop_vod_targets(sa, sa.ctl.setup, true, "sq").is_empty()
+}
+
+test "delegated audio: paired stroke both orders, no backdated inherited open, and live output scoping" {
+    let sec = mediatime.TICKS_PER_SEC.to_i64()
+    let ms = sec / 1000
+    // 1. Paired native PTM reconciles every matching source in both source orders, including already-released strokes.
+    let order_a = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":10},"sources":[{"id":"phone","kind":"whip","audio_source":"mic"},{"id":"mic","kind":"microphone"}],"recording":{"program":{"audio":["phone"]}}}"#
+    let order_b = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":10},"sources":[{"id":"mic","kind":"microphone"},{"id":"phone","kind":"whip","audio_source":"mic"}],"recording":{"program":{"audio":["phone"]}}}"#
+    let args = isocast.proto.object([("source", isocast.proto.string("phone"))])
+    for raw in [order_a.clone(), order_b] {
+        let st = isocast.proto.parse_setup(raw)?
+        let tl = MuteTimeline {}
+        record_mute_timeline(mut tl, st, [], 100 * ms)
+        let sv1 = mute_begin_stroke(mut tl, "audio.push_to_mute", args, "press", 7, true)
+        record_mute_timeline_at(mut tl, st, [("phone", true)], 1060 * ms, 0, tl.edge_source.clone(), tl.edge_is_mute)
+        mute_end_stroke(mut tl, sv1)
+        let sv2 = mute_begin_stroke(mut tl, "audio.push_to_mute", args, "release", 7, false)
+        record_mute_timeline_at(mut tl, st, [], 1080 * ms, 0, tl.edge_source.clone(), tl.edge_is_mute)
+        mute_end_stroke(mut tl, sv2)
+        let rev_before = tl.rev
+        reconcile_paired_mute_timeline(mut tl, 7, true, 1000 * ms, 1081 * ms)
+        assert tl.rev == rev_before + 1
+        reconcile_paired_mute_timeline(mut tl, 7, false, 1050 * ms, 1082 * ms)
+        assert tl.strokes.is_empty()
+        let ph = mute_source_by_id(tl, "phone") ?? fail fault("missing phone")
+        let mc = mute_source_by_id(tl, "mic") ?? fail fault("missing mic")
+        assert mute_gain_at_tick(ph.spans, 990 * ms) == 1.0f32 && mute_gain_at_tick(ph.spans, 1030 * ms) == 0.0f32 && mute_gain_at_tick(ph.spans, 1065 * ms) == 1.0f32
+        // mic inherits the backdated press (1000 ms) and refuses to backdate the opening (stays muted through 1080 ms).
+        assert mute_gain_at_tick(mc.spans, 990 * ms) == 1.0f32 && mute_gain_at_tick(mc.spans, 1030 * ms) == 0.0f32
+        assert mute_gain_at_tick(mc.spans, 1065 * ms) == 0.0f32 && mute_gain_at_tick(mc.spans, 1090 * ms) == 1.0f32
+    }
+
+    // 2. Interleaved saved mic mute/unmute during phone PTM cannot be erased by a delayed native phone release,
+    //    nor can removing delegation mid-span allow a delayed native mic release to erase the inherited span.
+    let open_st = isocast.proto.parse_setup(order_a)?
+    let muted_st = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":10},"sources":[{"id":"phone","kind":"whip","audio_source":"mic"},{"id":"mic","kind":"microphone","audio":{"muted":true}}],"recording":{"program":{"audio":["phone"]}}}"#)?
+    let tli = MuteTimeline {}
+    record_mute_timeline(mut tli, open_st, [], 100 * ms)
+    record_mute_timeline_at(mut tli, open_st, [("phone", true)], 1005 * ms, 1005 * ms, "phone", true)
+    record_mute_timeline(mut tli, muted_st, [("phone", true)], 1010 * ms)
+    record_mute_timeline(mut tli, open_st, [("phone", true)], 1050 * ms)
+    record_mute_timeline_at(mut tli, open_st, [], 1060 * ms, 1020 * ms, "phone", false)
+    let mci = mute_source_by_id(tli, "mic") ?? fail fault("missing mic interleaved")
+    assert mute_gain_at_tick(mci.spans, 1035 * ms) == 0.0f32
+    assert mute_gain_at_tick(mci.spans, 1070 * ms) == 1.0f32
+
+    let nodel_st = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":10},"sources":[{"id":"phone","kind":"whip","audio_source":"none"},{"id":"mic","kind":"microphone"}],"recording":{"program":{"audio":["mic"]}}}"#)?
+    let tlr = MuteTimeline {}
+    record_mute_timeline(mut tlr, open_st, [], 100 * ms)
+    record_mute_timeline_at(mut tlr, open_st, [("phone", true)], 1005 * ms, 1005 * ms, "phone", true)
+    record_mute_timeline(mut tlr, open_st, [("phone", true), ("mic", true)], 1010 * ms)
+    record_mute_timeline(mut tlr, nodel_st, [("mic", true)], 1050 * ms)
+    record_mute_timeline_at(mut tlr, nodel_st, [], 1060 * ms, 1020 * ms, "mic", false)
+    let mcr = mute_source_by_id(tlr, "mic") ?? fail fault("missing mic removed-deleg")
+    assert mute_gain_at_tick(mcr.spans, 1035 * ms) == 0.0f32
+    assert mute_gain_at_tick(mcr.spans, 1070 * ms) == 1.0f32
+
+    // 3. Config-only inherited mute does not mute an unmuted delegator hidden on the current scene.
+    let hidden_st = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":10},"sources":[{"id":"phone","kind":"whip","audio_source":"mic","audio":{"follow_scene":true}},{"id":"mic","kind":"microphone"}],"scenes":[{"id":"away","items":[]}],"recording":{"program":{"enabled":false,"audio":["phone"]}}}"#)?
+    let tlh = MuteTimeline {}
+    record_mute_timeline(mut tlh, hidden_st, [], 100 * ms)
+    let mch = mute_source_by_id(tlh, "mic") ?? fail fault("missing mic hidden")
+    assert !mch.muted
+
+    // 4. A monitored (monitor_and_output) target does not inherit a delegator's mute on the shared timeline.
+    let mon_st = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":10},"sources":[{"id":"phone","kind":"whip","audio_source":"mic","audio":{"muted":true}},{"id":"mic","kind":"microphone","audio":{"monitor":"monitor_and_output"}}],"recording":{"program":{"audio":["phone"]}}}"#)?
+    let tlm = MuteTimeline {}
+    record_mute_timeline(mut tlm, mon_st, [], 100 * ms)
+    let mcm = mute_source_by_id(tlm, "mic") ?? fail fault("missing monitored mic")
+    assert !mcm.muted && !mcm.inherited
+
+    // 5. Archive capture floors honour per-canvas vod_mask when a delegator toggles leave_out_of_vod.
+    let vf_setup = isocast.proto.parse_setup(r#"{
+        "version":1,"name":"VF","canvas":{"width":320,"height":180,"fps":20},
+        "vertical":{"width":180,"height":320,"fps":20,"follow_main":true},
+        "sources":[
+            {"id":"p_main","kind":"whip","audio_source":"mic","audio":{"follow_scene":true}},
+            {"id":"p_vert","kind":"whip","audio_source":"mic","audio":{"follow_scene":true,"leave_out_of_vod":true}},
+            {"id":"mic","kind":"microphone"}
+        ],
+        "scenes":[{"id":"live","items":[{"source":"p_main"}],"vertical":{"items":[{"source":"p_vert"}]}}],
+        "recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"},"audio":["p_main","p_vert"]}}
+    }"#)?
+    let vc = isocast.control.Controller.new(vf_setup)
+    vc.scene = "live"
+    let vd = Demand {}
+    canvas_sound_controls(mut vd, vc, [])
+    let clean = mixer(vf_setup, [], 0)?
+    let vod_d1 = active_output_demand(clean, vd, 0b11u16, true, false)
+    sync_bus_capture_floors(mut clean, vod_d1, 0b11u16, true, 1000)
+    assert clean.privacy.canvas_capture_floor[2 * MAX_CANVASES + 0] == 1000
+    assert (clean.privacy.canvas_was_direct[2] & 0b10u16) == 0u16
+    // Admitting vertical's delegator to VOD at frame 5000 arms vertical's floor at 5000 while keeping main at 1000.
+    let vf_open = isocast.proto.parse_setup(isocast.proto.setup_json(vf_setup).replace(r#""leave_out_of_vod":true"#, r#""leave_out_of_vod":false"#))?
+    let vc2 = isocast.control.Controller.new(vf_open)
+    vc2.scene = "live"
+    let vd2 = Demand {}
+    canvas_sound_controls(mut vd2, vc2, [])
+    let vod_d2 = active_output_demand(clean, vd2, 0b11u16, true, false)
+    sync_bus_capture_floors(mut clean, vod_d2, 0b11u16, true, 5000)
+    assert clean.privacy.canvas_capture_floor[2 * MAX_CANVASES + 0] == 1000
+    assert clean.privacy.canvas_capture_floor[2 * MAX_CANVASES + 1] == 5000
 }

@@ -1,0 +1,2925 @@
+namespace isocastd_core
+
+// Per-encoder recovery (consumer-independent retry state matching Rust's
+// VideoRecoveryLedger limits), recording-scoped manifest incident ledger, and
+// daemon emergency-stop persistence (emergency.json, interrupted manifests,
+// and 10 s hard-exit watchdog).
+
+priv const REC_MAX_ATTEMPTS: u64 = 3
+priv const REC_MAX_PRIOR_PER_TAKE: u64 = 3
+priv const REC_MAX_INCIDENTS: u64 = 256
+// Cover the 10 s ISO no-picture watchdog plus the 15 s recovery window plus margin.
+priv const REC_MAX_SLOT_GAP_SECS: u64 = 30
+priv const REC_AAC_QUEUE_LIMIT: u64 = 1536
+priv const REC_FLUSH_RETRY_LIMIT: u32 = 32
+priv const REC_STREAM_TRACKS: u64 = 60
+priv const RETIRE_ENCODER_FAILED: u32 = 5
+priv const RETIRE_CONFIG_CHANGED: u32 = 6
+priv const RETIRE_GAP_OVERFLOW: u32 = 7
+priv const EMERGENCY_DEADLINE_MS: u64 = 9000
+priv const EMERGENCY_EXIT_CODE: u8 = 70
+
+priv fn rec_backoff_ticks(completed_attempts: u64) -> i64 {
+    if completed_attempts == 1 { (mediatime.TICKS_PER_SEC / 4).to_i64() }
+    else { mediatime.TICKS_PER_SEC.to_i64() }
+}
+
+priv fn rec_attempt_ticks() -> i64 { (mediatime.TICKS_PER_SEC * 5).to_i64() }
+priv fn rec_window_ticks() -> i64 { (mediatime.TICKS_PER_SEC * 15).to_i64() }
+
+@derive(Copy, Eq)
+priv enum RecoveryFault {
+    EncoderFailed,
+    StorageFailed,
+    DeviceLost,
+    CaptureStopped,
+    CompositorFailed,
+    WriterFailed,
+}
+
+priv fn fault_code(k: RecoveryFault) -> u8 {
+    match k {
+        .EncoderFailed => 0,
+        .StorageFailed => 1,
+        .DeviceLost => 2,
+        .CaptureStopped => 3,
+        .CompositorFailed => 4,
+        .WriterFailed => 5,
+    }
+}
+
+priv fn fault_name(code: u8) -> str {
+    match code {
+        1 => "storage_failed",
+        2 => "device_lost",
+        3 => "capture_stopped",
+        4 => "compositor_failed",
+        5 => "writer_failed",
+        _ => "encoder_failed",
+    }
+}
+
+@derive(Copy, Eq)
+priv enum RecState {
+    Interrupted,
+    Recovering,
+    Resumed,
+    EndedEarly,
+    Stopped,
+}
+
+priv fn rec_state_code(s: RecState) -> u8 {
+    match s {
+        .Interrupted => 0,
+        .Recovering => 1,
+        .Resumed => 2,
+        .EndedEarly => 3,
+        .Stopped => 4,
+    }
+}
+
+priv fn rec_state_name(code: u8) -> str {
+    match code {
+        0 => "interrupted",
+        1 => "recovering",
+        2 => "resumed",
+        3 => "ended_early",
+        _ => "stopped",
+    }
+}
+
+@derive(Copy, Eq)
+priv enum RetryRefused {
+    WaitUntil(i64),
+    BudgetExhausted,
+    StorageFailed,
+    Ended,
+}
+
+// --- Consumer-independent per-encoder retry policy ---
+// Uncut host-clock deadlines: a user pause cannot extend retry budgets.
+
+@derive(Copy, Eq)
+priv struct RetryBudget {
+    active: bool = false,
+    kind: RecoveryFault = .EncoderFailed,
+    detected: i64 = 0,
+    attempts: u64 = 0,
+    attempt_started: i64 = 0,
+    attempt_deadline: i64 = 0,
+    attempt_failed: Option<i64> = .None,
+    prior_in_period: u64 = 0,
+}
+
+priv fn retry_open(mut r: RetryBudget, now: i64, kind: RecoveryFault) {
+    if r.active {
+        if kind == .DeviceLost && r.kind != .StorageFailed { r.kind = .DeviceLost }
+        return
+    }
+    r.active = true
+    r.kind = kind
+    r.detected = now
+    r.attempts = 0
+    r.attempt_started = 0
+    r.attempt_deadline = 0
+    r.attempt_failed = .None
+}
+
+priv fn retry_begin(mut r: RetryBudget, now: i64, admitted: bool) -> Result<Option<u8>, RetryRefused> {
+    if !r.active { return .Err(.Ended) }
+    if r.kind == .StorageFailed { return .Err(.StorageFailed) }
+    let end = r.detected.saturating_add(rec_window_ticks())
+    if now >= end || r.prior_in_period >= REC_MAX_PRIOR_PER_TAKE {
+        return .Err(.BudgetExhausted)
+    }
+    if r.attempts > 0 {
+        let finished = r.attempt_failed ?? r.attempt_deadline
+        if now < finished { return .Err(.WaitUntil(std.num.min(finished, end))) }
+        if r.attempts >= REC_MAX_ATTEMPTS { return .Err(.BudgetExhausted) }
+        let next = finished.saturating_add(rec_backoff_ticks(r.attempts))
+        if now < next { return .Err(.WaitUntil(std.num.min(next, end))) }
+    } else if now < r.detected {
+        return .Err(.WaitUntil(r.detected))
+    }
+    if !admitted { return .Ok(.None) }
+    r.attempts += 1
+    r.attempt_started = now
+    r.attempt_deadline = std.num.min(end, now.saturating_add(rec_attempt_ticks()))
+    r.attempt_failed = .None
+    .Ok(.Some(r.attempts.to_u8()))
+}
+
+priv fn retry_fail_attempt(mut r: RetryBudget, now: i64) {
+    if !r.active || r.attempts == 0 || r.attempt_failed.is_some() { return }
+    let clamped = std.num.max(r.attempt_started, std.num.min(now, r.attempt_deadline))
+    r.attempt_failed = .Some(clamped)
+}
+
+priv fn retry_finish_ok(mut r: RetryBudget, now: i64) -> bool {
+    if !r.active { return true }
+    if r.attempts > 0 && (r.attempt_failed.is_some() || now >= r.attempt_deadline) { return false }
+    if r.attempts > 0 { r.prior_in_period = r.prior_in_period.saturating_add(1) }
+    r.active = false
+    r.attempts = 0
+    r.attempt_started = 0
+    r.attempt_deadline = 0
+    r.attempt_failed = .None
+    true
+}
+
+priv fn retry_close_failed(mut r: RetryBudget) {
+    if r.active && r.attempts > 0 { r.prior_in_period = r.prior_in_period.saturating_add(1) }
+    r.active = false
+    r.attempts = 0
+    r.attempt_started = 0
+    r.attempt_deadline = 0
+    r.attempt_failed = .None
+}
+
+// --- Recording-scoped incident ledger (records history only; never gates retries) ---
+
+priv fn cap_text_bytes(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let n = limit
+    while n > 0 && !text.is_char_boundary(n) { n -= 1 }
+    text[0..n].clone()
+}
+
+priv struct LedgerEntry {
+    take_seq: u64,
+    scope_output: bool,
+    owner: str,
+    fps: u32,
+    first_slot: u64,
+    end_slot: u64,
+    kind: RecoveryFault,
+    state: RecState = .Interrupted,
+    attempts: u64 = 0,
+    reason: str,
+}
+
+priv struct RecoveryLedger {
+    entries: Vec<LedgerEntry> = [],
+    take_seq: u64 = 1,
+    history_limited: bool = false,
+}
+
+priv fn ledger_reset(mut l: RecoveryLedger, take_seq: u64) {
+    l.entries.clear()
+    l.take_seq = std.num.max(1u64, take_seq)
+    l.history_limited = false
+}
+
+// Close any still-open incident from the previous take so it can never be
+// merged into a later take, even when the split happens on the same tick.
+priv fn ledger_begin_take(mut l: RecoveryLedger, take_seq: u64) {
+    for i in 0..l.entries.len() {
+        if l.entries[i].state is .Interrupted | .Recovering {
+            l.entries[i].state = .Stopped
+        }
+    }
+    l.take_seq = std.num.max(l.take_seq.saturating_add(1), take_seq)
+}
+
+priv fn ledger_open(
+    mut l: RecoveryLedger, scope_output: bool, owner: str, fps: u32,
+    first_slot: u64, kind: RecoveryFault, reason: str,
+) -> Option<u64> {
+    let idx = l.entries.len()
+    while idx > 0 {
+        idx -= 1
+        if l.entries[idx].take_seq != l.take_seq { break }
+        if l.entries[idx].scope_output == scope_output && l.entries[idx].owner == owner {
+            if l.entries[idx].state is .Resumed | .Stopped { break }
+            if l.entries[idx].state is .EndedEarly { return .Some(idx + 1) }
+            if kind == .DeviceLost && l.entries[idx].kind != .DeviceLost && l.entries[idx].kind != .StorageFailed {
+                l.entries[idx].kind = .DeviceLost
+                l.entries[idx].reason = cap_text_bytes("$reason; ${l.entries[idx].reason}", 512)
+            }
+            return .Some(idx + 1)
+        }
+    }
+    if l.entries.len() >= REC_MAX_INCIDENTS {
+        l.history_limited = true
+        return .None
+    }
+    l.entries.push(LedgerEntry {
+        take_seq: l.take_seq,
+        scope_output,
+        owner: owner.clone(),
+        fps: std.num.max(1u32, fps),
+        first_slot,
+        end_slot: first_slot.saturating_add(1),
+        kind,
+        state: .Interrupted,
+        attempts: 0,
+        reason: cap_text_bytes(reason, 512),
+    })
+    .Some(l.entries.len())
+}
+
+priv fn ledger_set_attempts(mut l: RecoveryLedger, id: u64, attempts: u64, end_slot: u64) {
+    if id == 0 || id > l.entries.len() { return }
+    let i = id - 1
+    if !(l.entries[i].state is .Interrupted | .Recovering) { return }
+    if attempts > l.entries[i].attempts { l.entries[i].attempts = attempts }
+    if l.entries[i].attempts > 0 { l.entries[i].state = .Recovering }
+    if end_slot > l.entries[i].end_slot { l.entries[i].end_slot = end_slot }
+}
+
+priv fn ledger_resume(mut l: RecoveryLedger, id: u64, attempts: u64, end_slot: u64) {
+    if id == 0 || id > l.entries.len() { return }
+    let i = id - 1
+    if !(l.entries[i].state is .Interrupted | .Recovering) { return }
+    if attempts > l.entries[i].attempts { l.entries[i].attempts = attempts }
+    l.entries[i].state = .Resumed
+    l.entries[i].end_slot = std.num.max(l.entries[i].first_slot.saturating_add(1), end_slot)
+}
+
+priv fn ledger_end_early(mut l: RecoveryLedger, id: u64, attempts: u64, end_slot: u64, reason: str) {
+    if id == 0 || id > l.entries.len() { return }
+    let i = id - 1
+    if !(l.entries[i].state is .Interrupted | .Recovering) { return }
+    if attempts > l.entries[i].attempts { l.entries[i].attempts = attempts }
+    l.entries[i].state = .EndedEarly
+    if end_slot > l.entries[i].end_slot { l.entries[i].end_slot = end_slot }
+    if !reason.is_empty() && !l.entries[i].reason.contains(reason) {
+        l.entries[i].reason = cap_text_bytes("${l.entries[i].reason}; $reason", 512)
+    }
+}
+
+priv fn ledger_stop_open(mut l: RecoveryLedger, id: u64, end_slot: u64) {
+    if id == 0 || id > l.entries.len() { return }
+    let i = id - 1
+    if !(l.entries[i].state is .Interrupted | .Recovering) { return }
+    l.entries[i].state = .Stopped
+    if end_slot > l.entries[i].end_slot { l.entries[i].end_slot = end_slot }
+}
+
+// MAX_ID_BYTES is 128; extra-canvas recording IDs add "-program" (136 bytes).
+priv fn copy_bounded_160(text: str) -> ([u8; 160], u64) {
+    let buf = [0u8; 160]
+    let n = std.num.min(text.len(), buf.len())
+    while n > 0 && !text.is_char_boundary(n) { n -= 1 }
+    let len = std.slice.copy_bytes(mut buf, text[0..n])
+    (buf, len)
+}
+
+priv fn copy_bounded_256(text: str) -> ([u8; 256], u64) {
+    let buf = [0u8; 256]
+    let n = std.num.min(text.len(), buf.len())
+    while n > 0 && !text.is_char_boundary(n) { n -= 1 }
+    let len = std.slice.copy_bytes(mut buf, text[0..n])
+    (buf, len)
+}
+
+priv struct RecoveryNote {
+    take: u64 = 0,
+    raw_id: u64 = 0,
+    scope_output: bool = true,
+    fault: u8 = 0,
+    state: u8 = 0,
+    fps: u32 = 30,
+    first_slot: u64 = 0,
+    end_slot: u64 = 0,
+    attempts: u64 = 0,
+    history_limited: bool = false,
+    owner: [u8; 160] = [0; 160],
+    owner_len: u64 = 0,
+    reason: [u8; 256] = [0; 256],
+    reason_len: u64 = 0,
+}
+
+priv fn ledger_note(l: RecoveryLedger, id: u64, take: u64, end_slot: u64) -> Option<RecoveryNote> {
+    if id == 0 || id > l.entries.len() { return .None }
+    let e = l.entries[id - 1]
+    let (owner, owner_len) = copy_bounded_160(e.owner)
+    let (reason, reason_len) = copy_bounded_256(e.reason)
+    let end = std.num.max(e.first_slot.saturating_add(1), std.num.max(e.end_slot, end_slot))
+    .Some(RecoveryNote {
+        take, raw_id: id, scope_output: e.scope_output,
+        fault: fault_code(e.kind), state: rec_state_code(e.state),
+        fps: e.fps, first_slot: e.first_slot, end_slot: end,
+        attempts: e.attempts, history_limited: l.history_limited,
+        owner, owner_len, reason, reason_len,
+    })
+}
+
+// --- Isolated fault-injection rules (ISOCAST_TEST_ENCODER_FAILURE) ---
+
+@derive(Copy, Eq)
+priv enum FaultOp {
+    Input,
+    Output,
+    BusyInput,
+    Open,
+    RepeatInput,
+    ConfigChange,
+}
+
+priv struct FaultRule {
+    owner: str,
+    op: FaultOp,
+    left: u32,
+    started: bool = false,
+    hold_admission: bool = false,
+}
+
+priv fn parse_encoder_faults(spec: str) -> Vec<FaultRule> {
+    let out: Vec<FaultRule> = []
+    if spec.is_empty() || spec.len() > 1024 { return out }
+    for raw in spec.split(",") {
+        let item = raw.trim()
+        if item.is_empty() { continue }
+        let first = item.split_once(":") ?? continue
+        let second = first.after.split_once(":") ?? continue
+        if second.after.contains(":") { continue }
+        let owner = first.before.trim()
+        let op_name = second.before.trim()
+        let count = std.num.parse_u64(second.after.trim()) ?? continue
+        if owner.is_empty() || count == 0 || count > 16 { continue }
+        let op: FaultOp = match op_name {
+            "input" => .Input,
+            "output" => .Output,
+            "busy_input" => .BusyInput,
+            "open" => .Open,
+            "repeat_input" => .RepeatInput,
+            "config_change" => .ConfigChange,
+            _ => continue,
+        }
+        out.push(FaultRule {
+            owner: owner.clone(), op, left: count.to_u32(),
+            hold_admission: op == .BusyInput,
+        })
+    }
+    out
+}
+
+priv struct RecoveryState {
+    rec: RecoveryLedger = RecoveryLedger {},
+    faults: Vec<FaultRule> = [],
+    gpu_lost: bool = false,
+}
+
+priv fn recovery_state_new(fault_spec: str) -> RecoveryState {
+    RecoveryState { faults: parse_encoder_faults(fault_spec) }
+}
+
+// --- Per-encoder recovery state ---
+
+@derive(Copy, Eq)
+priv enum RecPhase {
+    Healthy,
+    Faulted,
+    Waiting,
+    AwaitingKey,
+    Dead,
+}
+
+priv struct PendingFault {
+    kind: RecoveryFault = .EncoderFailed,
+    retryable: bool = false,
+    poll_fault: bool = false,
+    config_mismatch: bool = false,
+    slot: u64 = 0,
+    at: i64 = 0,
+    reason: str = "",
+}
+
+priv struct EncRecovery {
+    managed: bool = false,
+    reopen_tag: u32 = 0,
+    backend: str = "",
+    owner_id: str = "",
+    inject_key: str = "",
+    inject_alt: str = "",
+    file_index: Option<u64> = .None,
+    stream_track: Option<u64> = .None,
+    replay_bit: u16 = 0,
+    is_source_iso: bool = false,
+    is_monitor: bool = false,
+    monitor_watch: u64 = 0,
+    // Single consumer-independent encoder lifecycle.
+    phase: RecPhase = .Healthy,
+    retry: RetryBudget = RetryBudget {},
+    gen: u32 = 0,
+    current_epoch: u64 = 1,
+    resume_min_epoch: u64 = 0,
+    need_session_idr: bool = false,
+    revive_deadline: i64 = 0,
+    session_recovered_at: i64 = 0,
+    pending_fault: Option<PendingFault> = .None,
+    last_error: str = "",
+    config_mismatch: bool = false,
+    session_submitted: u64 = 0,
+    session_emitted: u64 = 0,
+    ever_emitted: bool = false,
+    last_header: Vec<u8> = [],
+    pinned_header: Vec<u8> = [],
+    // Attached recording-take observation (never gates encoder recovery).
+    rec_incident_id: u64 = 0,
+    rec_incident_take: u64 = 0,
+    rec_incident_attempts: u64 = 0,
+    rec_needs_resume_pkt: bool = false,
+    rec_resumed_slot: Option<u64> = .None,
+    last_frame_no: u64 = 0,
+    last_emitted_slot: Option<u64> = .None,
+    first_attempt_slot: Option<u64> = .None,
+    first_attempt_epoch: u64 = 0,
+    reported_end_slot: u64 = 0,
+    sink_retired: bool = false,
+    retired_sent: bool = false,
+    retire_pending: u32 = 0,
+    // Attached stream-consumer notification.
+    stream_failed_sent: bool = false,
+    // Isolated fault-injection hooks.
+    fault_armed_this_gen: bool = false,
+    inject_poll: i32 = 0,
+    inject_config_change: bool = false,
+    hold_admission: bool = false,
+}
+
+priv fn rule_matches(rule: FaultRule, r: EncRecovery) -> bool {
+    !r.inject_key.is_empty() && (rule.owner == r.inject_key || (!r.inject_alt.is_empty() && rule.owner == r.inject_alt))
+}
+
+priv fn track_wanted(d: Demand, track: u64) -> bool {
+    if track < 64 && (d.live_tracks & (1u64 << track)) != 0u64 { return true }
+    if track < 64 && (d.stream_tracks & (1u64 << track)) != 0u64 { return true }
+    if track == 0 && (main_replaying(d) || (d.live_tracks == 0u64 && main_streaming(d))) { return true }
+    if track == 1 && d.live_tracks == 0u64 && d.stream_tracks == 0u64 && d.portrait { return true }
+    false
+}
+
+priv fn encoder_has_live_consumer(e: Encoder, d: Demand) -> bool {
+    if e.rec.stream_track is .Some(track) && track_wanted(d, track) { return true }
+    if e.rec.replay_bit != 0u16 && (d.replay_mask & e.rec.replay_bit) != 0u16 { return true }
+    if e.rec.is_monitor && e.rec.monitor_watch < d.monitors.len() && d.monitors[e.rec.monitor_watch].viewers > 0 {
+        return true
+    }
+    false
+}
+
+priv fn encoder_has_rec_consumer(e: Encoder, active: bool) -> bool {
+    active && e.rec.file_index.is_some() && !e.rec.sink_retired
+}
+
+priv fn encoder_has_consumer(e: Encoder, active: bool, d: Demand) -> bool {
+    encoder_has_rec_consumer(e, active) || encoder_has_live_consumer(e, d)
+}
+
+priv fn encoder_accepts_target(e: Encoder) -> bool {
+    (e.rec.phase is .Healthy | .AwaitingKey) && e.video.is_some()
+}
+
+priv fn encoder_is_live(e: Encoder) -> bool {
+    (e.rec.phase is .Healthy | .AwaitingKey) && e.video.is_some()
+}
+
+priv fn encoder_should_drop_picture(e: Encoder, p: Picture) -> bool {
+    !encoder_is_live(e) || p.rec_gen != e.rec.gen || p.epoch < e.rec.resume_min_epoch
+}
+
+priv fn encoder_recovering_mask(encs: Vec<Encoder>) -> u32 {
+    let mask = 0u32
+    for enc in encs {
+        if enc.rec.file_index is .Some(idx) && idx < 32 &&
+            ((enc.rec.phase is .Faulted | .Waiting | .AwaitingKey) || enc.rec.rec_needs_resume_pkt) {
+            mask |= 1u32 << idx.to_u32()
+        }
+    }
+    mask
+}
+
+priv fn encoder_fps(e: Encoder) -> u32 {
+    std.num.max(1u64, e.config.rate.num() / std.num.max(1u64, e.config.rate.den())).to_u32()
+}
+
+priv fn enc_slot_count(e: Encoder, frame_no: u64, main_fps: u32) -> u64 {
+    let efps = encoder_fps(e)
+    if main_fps == 0 || efps == 0 || efps >= main_fps { return frame_no }
+    output_slots_for(frame_no, efps, main_fps)
+}
+
+// Restore a 29-bit recording slot carried in packet.track >> 3 near hint.
+priv fn unwrap_rec_slot(raw: u64, hint: u64) -> u64 {
+    let mask = 0x1fffffffu64
+    let span = 0x20000000u64
+    let base = hint & (std.u64.MAX ^ mask)
+    let cand = base | (raw & mask)
+    if cand > hint + (span / 2) && cand >= span { return cand - span }
+    if hint > cand + (span / 2) { return cand + span }
+    cand
+}
+
+priv fn note_encoder_target(mut e: Encoder) {
+    if ((e.rec.phase is .AwaitingKey) || e.rec.rec_needs_resume_pkt) &&
+        e.rec.first_attempt_slot.is_none() && (e.destinations & 1) != 0 {
+        let slot = unwrap_rec_slot((e.destinations >> 3).to_u64(), e.rec.last_frame_no)
+        e.rec.first_attempt_slot = .Some(slot)
+        e.rec.first_attempt_epoch = e.rec.current_epoch
+    }
+}
+
+// Verify the actual first AU (4-byte BE length-prefixed NALs), not only a
+// driver clean-point flag. Mixed IDR/inter slices, 1-byte HEVC NALs, empty
+// payloads, and HEVC CRA are rejected.
+priv fn closed_idr(kind: codec.VideoCodec, au: [u8]) -> bool {
+    if au.is_empty() { return false }
+    if !(kind is .H264 | .Hevc) { return true }
+    let pos = 0u64
+    let found = false
+    while pos < au.len() {
+        if au.len() - pos < 4 { return false }
+        let n = std.bytes.load_u32_be(au, pos).to_u64()
+        pos += 4
+        if n == 0 || n > au.len() - pos { return false }
+        if (kind is .Hevc) && n < 2 { return false }
+        let first = au[pos]
+        pos += n
+        let (vcl, idr) = if kind is .H264 {
+            let t = first & 31u8
+            (t >= 1 && t <= 5, t == 5)
+        } else {
+            let t = (first >> 1) & 63u8
+            (t <= 31, t == 19 || t == 20)
+        }
+        if vcl && !idr { return false }
+        if idr { found = true }
+    }
+    found
+}
+
+priv fn read_video_bytes(token: frame.Token, len: u64) -> Vec<u8> needs { Host } {
+    if len == 0 { return [] }
+    let buf = Vec.zeroed_u8(len)
+    let n = Host.read_video_packet(token, mut buf)
+    if n != len { return [] }
+    buf
+}
+
+priv fn release_encoder_surface(mut e: Encoder, token: frame.Token) needs { Surfaces } {
+    if (e.inflight.find_index { t => t == token }) is .Some(i) {
+        let _ = e.inflight.try_remove(i)
+    }
+    if token.bank() == e.bank { Surfaces.deactivate(token) ?? () }
+    else { Surfaces.unbind(token) ?? () }
+    let _ = e.pool.release(frame.Token.new(e.bank, token.slot(), token.gen())) ?? false
+}
+
+priv fn reclaim_from_session(mut e: Encoder, v: codec.VideoSession) needs { Host, Surfaces, Codecs } fails { Fault } {
+    while Codecs.released_surface(v) is .Some(token) {
+        if (e.inflight.find_index { t => t == token }) is .Some(i) {
+            let _ = e.inflight.try_remove(i)
+        }
+        if token.bank() == e.bank { Surfaces.deactivate(token) ?? fail fault("release ${Host.label(.Surface)}") }
+        else { Surfaces.unbind(token) ?? fail fault("unbind capture") }
+        let _ = e.pool.release(frame.Token.new(e.bank, token.slot(), token.gen())) ?? fail fault("release generation")
+    }
+}
+
+priv fn put_video_session(mut e: Encoder, move v: codec.VideoSession) needs { codec.VideoEncoder } {
+    if std.mem.replace(mut e.video, .Some(move v)) is .Some(old) {
+        codec.VideoEncoder.close(move old)
+    }
+}
+
+// Close (and on fault, abort without draining) the encoder session and release
+// every still-tracked input surface lease before reopening or parking as Dead.
+priv fn close_encoder_session(mut e: Encoder, abort: bool)
+    needs { codec.VideoEncoder, Codecs, Surfaces } {
+    if e.video.take() is .Some(old) {
+        while Codecs.released_surface(old) is .Some(token) {
+            release_encoder_surface(mut e, token)
+        }
+        if abort { Codecs.abort_video(move old) }
+        else { codec.VideoEncoder.close(move old) }
+    }
+    let left = std.mem.replace(mut e.inflight, [])
+    for token in left { release_encoder_surface(mut e, token) }
+    note_bp_flush(mut e)
+}
+
+priv fn abort_faulted_encoders(mut encs: Vec<Encoder>)
+    needs { codec.VideoEncoder, Codecs, Surfaces } {
+    for enc in mut encs {
+        if enc.rec.phase is .Faulted | .Waiting | .Dead {
+            close_encoder_session(mut enc, true)
+        }
+    }
+}
+
+priv fn open_replacement_session(mut e: Encoder, fail_open: bool) -> Result<(), str>
+    needs { Host, codec.VideoEncoder, Codecs, Surfaces } {
+    // Always close and release surfaces before opening so hardware/table
+    // session limits are never exceeded by the dying session.
+    close_encoder_session(mut e, true)
+    if fail_open {
+        return .Err("injected ${encoder_label(e)} reopen failure")
+    }
+    set_windows_encoder_role(e.rec.is_source_iso)
+    let opened = try Codecs.reopen_video(e.rec.reopen_tag, e.config, e.software, SURFACES.to_u32())
+    let next = match move opened {
+        .Ok(s) => move s,
+        .Err(err) => {
+            let detail = take_windows_encoder_error()
+            if !detail.is_empty() { return .Err("${encoder_label(e)} restart: $detail") }
+            return .Err("${encoder_label(e)} restart: $err")
+        },
+    }
+    e.rec.reopen_tag = Codecs.video_tag(next)
+    e.rec.backend = if std.os.target() is .Windows { Codecs.encoder_provider(next) } else { "" }
+    let (ap, fb) = take_windows_encoder_meta()
+    e.applied_preset = ap
+    e.fallbacks = fb
+    if e.rec.is_monitor { Codecs.set_load_protected(next, false) }
+    put_video_session(mut e, move next)
+    e.hw_dirty = true
+    e.hw_unknown = false
+    e.hw_retried = false
+    note_bp_flush(mut e)
+    e.rec.gen = e.rec.gen.wrapping_add(1)
+    e.rec.session_submitted = 0
+    e.rec.session_emitted = 0
+    e.rec.fault_armed_this_gen = false
+    e.rec.inject_poll = 0
+    e.inject = 0
+    e.bp.force_next = true
+    e.rec.need_session_idr = true
+    e.rec.revive_deadline = 0
+    e.rec.first_attempt_slot = .None
+    e.rec.first_attempt_epoch = 0
+    .Ok(())
+}
+
+priv fn encoder_label(e: Encoder) -> str needs { Host } {
+    if !e.rec.backend.is_empty() { return e.rec.backend.clone() }
+    Host.label(.Video)
+}
+
+priv fn status_label(e: Encoder, code: i32) -> str needs { Host } {
+    if e.rec.backend == "NVENC" && code > 0 { return "NVENCSTATUS" }
+    Host.label(.Status)
+}
+
+priv fn sanitize_codec_status(raw: i32) -> i32 {
+    if raw > 0x4f480000 && raw <= 0x4f480033 { 0 } else { raw }
+}
+
+priv fn is_retryable_codec_error(code: i32, err: Option<codec.Error>) -> bool needs { Codecs } {
+    if code != 0 { return Codecs.needs_restart(code) }
+    match err {
+        .Some(e) => e is .Fault | .InvalidSession,
+        .None => false,
+    }
+}
+
+priv fn record_encoder_fault(
+    mut e: Encoder, retryable: bool, poll_fault: bool, config_mismatch: bool,
+    slot: u64, reason: str,
+) needs { Host } {
+    record_encoder_fault_kind(mut e, .EncoderFailed, retryable, poll_fault, config_mismatch, slot, reason)
+}
+
+priv fn record_encoder_fault_kind(
+    mut e: Encoder, kind: RecoveryFault, retryable: bool, poll_fault: bool, config_mismatch: bool,
+    slot: u64, reason: str,
+) needs { Host } {
+    if e.rec.phase is .Faulted | .Waiting | .Dead {
+        if kind == .DeviceLost && e.rec.retry.active { retry_open(mut e.rec.retry, ticks(), .DeviceLost) }
+        return
+    }
+    e.rec.phase = .Faulted
+    e.rec.gen = e.rec.gen.wrapping_add(1)
+    e.rec.revive_deadline = 0
+    if e.rec.current_epoch > e.rec.resume_min_epoch {
+        e.rec.resume_min_epoch = e.rec.current_epoch
+    }
+    e.rec.pending_fault = .Some(PendingFault {
+        kind, retryable, poll_fault, config_mismatch, slot, at: ticks(), reason: reason.clone(),
+    })
+}
+
+priv fn note_dropped_rec_slot(mut e: Encoder, dest: u32) {
+    if (dest & 1) == 0 { return }
+    let dropped = unwrap_rec_slot((dest >> 3).to_u64(), e.rec.last_frame_no)
+    if e.rec.first_attempt_slot == .Some(dropped) {
+        e.rec.first_attempt_slot = .None
+        e.rec.first_attempt_epoch = 0
+    }
+}
+
+priv fn note_bp_stall_fault(mut e: Encoder, force: bool) needs { Host } {
+    if force { e.bp.force_next = true }
+    let dest = if e.rec.sink_retired { e.destinations & 0xfffffffeu32 } else { e.destinations }
+    note_dropped_rec_slot(mut e, dest)
+    let slot = if (dest & 1) != 0 {
+        unwrap_rec_slot((dest >> 3).to_u64(), e.rec.last_frame_no)
+    } else { e.rec.last_frame_no }
+    record_encoder_fault(mut e, true, false, false, slot, "${encoder_label(e)} submit: encoder stalled")
+}
+
+// Single submission path called by backpressure.blood (submit_live).
+// Returns false ONLY on transient .Backpressure (leaving token owned by the caller
+// and never recording a fault); returns true once token is accepted or released.
+priv fn submit_encoder_once(mut e: Encoder, token: frame.Token, pts: i64, duration: i64, epoch: u64, force: bool) -> bool
+    needs { Host, codec.VideoEncoder, Codecs, Surfaces } fails { Fault } {
+    if epoch > e.rec.current_epoch { e.rec.current_epoch = epoch }
+    if e.rec.managed && (!encoder_is_live(e) || epoch < e.rec.resume_min_epoch) {
+        release_encoder_surface(mut e, token)
+        return true
+    }
+    let .Some(v) = e.video.take() else {
+        release_encoder_surface(mut e, token)
+        if !e.rec.managed { fail fault("${Host.label(.Video)} submit: closed") }
+        return true
+    }
+    let c = e.config
+    let desc = frame.SurfaceDesc { width: c.width, height: c.height, format: c.format, color: c.color,
+        token, pts, duration, epoch, flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } }
+    let dest = if e.rec.sink_retired { e.destinations & 0xfffffffeu32 } else { e.destinations }
+    let want_key = force || e.bp.force_next
+    let code = e.inject
+    let synthetic = code != 0
+    e.inject = 0
+    let err_opt: Option<codec.Error> = .None
+    if !synthetic {
+        let result = try codec.VideoEncoder.submit(mut v, desc, codec.SubmitOptions { force_keyframe: want_key, track: dest })
+        if result is .Ok(_) {
+            if !e.quality_warned {
+                let st = Codecs.last_status(v)
+                if st > 0x4f480000 && st <= 0x4f480033 { e.quality_step_qp = st - 0x4f480000 }
+            }
+            put_video_session(mut e, move v)
+            e.inflight.push(token)
+            e.rec.session_submitted += 1
+            bp_accepted(mut e.bp, epoch)
+            if (e.rec.phase is .AwaitingKey) && !e.rec.retry.active && e.rec.revive_deadline == 0 {
+                e.rec.revive_deadline = ticks().saturating_add(rec_attempt_ticks())
+            }
+            if ((e.rec.phase is .AwaitingKey) || e.rec.rec_needs_resume_pkt) &&
+                e.rec.first_attempt_slot.is_none() && (dest & 1) != 0 {
+                e.rec.first_attempt_slot = .Some(unwrap_rec_slot((dest >> 3).to_u64(), e.rec.last_frame_no))
+                e.rec.first_attempt_epoch = epoch
+            }
+            return true
+        }
+        if result is .Err(err) {
+            if err is .Backpressure {
+                put_video_session(mut e, move v)
+                // Ordinary backpressure never faults; keep token for the caller's
+                // retry/defer/drop policy and never lose a forced keyframe.
+                if want_key { e.bp.force_next = true }
+                return false
+            }
+            if e.rec.managed && (err is .StaleEpoch) {
+                put_video_session(mut e, move v)
+                note_dropped_rec_slot(mut e, dest)
+                release_encoder_surface(mut e, token)
+                return true
+            }
+            err_opt = .Some(err)
+        }
+        code = sanitize_codec_status(Codecs.last_status(v))
+    }
+    put_video_session(mut e, move v)
+    release_encoder_surface(mut e, token)
+    let lbl = encoder_label(e)
+    let detail = if synthetic {
+        "injected $lbl submit failure (${status_label(e, code)} $code)"
+    } else if code != 0 {
+        "$lbl submit: ${status_label(e, code)} $code"
+    } else if err_opt is .Some(err) {
+        "$lbl submit: $err"
+    } else {
+        "$lbl submit failed"
+    }
+    if !e.rec.managed { fail fault(detail) }
+    let slot = if (dest & 1) != 0 {
+        unwrap_rec_slot((dest >> 3).to_u64(), e.rec.last_frame_no)
+    } else { e.rec.last_frame_no }
+    let retryable = is_retryable_codec_error(code, err_opt)
+    record_encoder_fault(mut e, retryable, false, false, slot, detail)
+    true
+}
+
+priv fn note_emitted_packet(mut e: Encoder, packet: frame.PacketDesc) {
+    if packet.kind is .Config | .Eos { return }
+    e.rec.session_emitted += 1
+    if packet.track != 0 || e.rec.is_monitor {
+        e.rec.ever_emitted = true
+        if e.rec.pinned_header.is_empty() && !e.rec.last_header.is_empty() {
+            e.rec.pinned_header = e.rec.last_header.clone()
+        }
+    }
+    if (packet.track & 1) != 0 && e.rec.file_index.is_some() && !e.rec.sink_retired {
+        let slot = unwrap_rec_slot((packet.track >> 3).to_u64(), e.rec.last_frame_no)
+        e.rec.last_emitted_slot = .Some(slot)
+    }
+}
+
+priv fn accept_config_packet(mut e: Encoder, packet: frame.PacketDesc) -> bool needs { Host, Codecs } {
+    let cfg_bytes = read_video_bytes(packet.token, packet.len)
+    if e.rec.managed {
+        let forced_diff = (e.rec.phase is .AwaitingKey) && e.rec.inject_config_change
+        if forced_diff { e.rec.inject_config_change = false }
+        let unreadable = packet.len > 0 && cfg_bytes.is_empty()
+        // Any changed (or unreadable) decoder config on an encoder that has
+        // already emitted to a consumer fails closed: open MP4/MKV files,
+        // live RTMP/SRT publishers, and replay rings cannot switch SPS/PPS.
+        if !e.rec.pinned_header.is_empty() &&
+            (forced_diff || unreadable || !std.bytes.eq(cfg_bytes, e.rec.pinned_header)) {
+            Codecs.release_video_packet(packet.token)
+            record_encoder_fault(mut e, false, true, true, e.rec.last_frame_no,
+                "replacement encoder changed decoder configuration; prefix retained")
+            return false
+        }
+    }
+    if !cfg_bytes.is_empty() { e.rec.last_header = cfg_bytes }
+    true
+}
+
+priv fn poll_ready_packets(b: Bridge, mut r: Router, mut e: Encoder, mut v: codec.VideoSession) -> u64
+    needs { Host, codec.VideoEncoder, Codecs, reactor.Reactor } fails { Fault } {
+    let count = 0u64
+    loop {
+        if e.rec.managed && e.rec.inject_poll != 0 && e.rec.session_submitted > e.rec.session_emitted {
+            let code = e.rec.inject_poll
+            e.rec.inject_poll = 0
+            let detail = "injected ${encoder_label(e)} output failure (${status_label(e, code)} $code)"
+            record_encoder_fault(mut e, is_retryable_codec_error(code, .None), true, false, e.rec.last_frame_no, detail)
+            return count
+        }
+        let polled = try codec.VideoEncoder.poll(mut v)
+        let next = match polled {
+            .Ok(val) => val,
+            .Err(err) => {
+                // Transient backpressure (e.g. packet-bank full) never kills an encoder.
+                if e.rec.managed && (err is .Backpressure) { break }
+                let code = sanitize_codec_status(Codecs.last_status(v))
+                let detail = if code != 0 { "${encoder_label(e)} poll: ${status_label(e, code)} $code" }
+                    else { "${encoder_label(e)} poll: $err" }
+                if !e.rec.managed { fail fault(detail) }
+                let retryable = is_retryable_codec_error(code, .Some(err))
+                record_encoder_fault(mut e, retryable, true, false, e.rec.last_frame_no, detail)
+                return count
+            },
+        }
+        let .Some(raw_pkt) = next else { break }
+        if e.hw_unknown && !e.hw_retried { e.hw_dirty = true; e.hw_retried = true }
+        let packet = raw_pkt
+        count += 1
+        if e.rec.managed && packet.epoch < e.rec.resume_min_epoch {
+            if !(packet.kind is .Config | .Eos) { e.rec.session_emitted += 1 }
+            Codecs.release_video_packet(packet.token)
+            continue
+        }
+        if packet.kind is .Config {
+            if !accept_config_packet(mut e, packet) { return count }
+            r.hub.packet(e.session, packet) ?? fail fault("${Host.label(.Video)} packet ownership")
+            dispatch(b, mut r)?
+            continue
+        }
+        if e.rec.managed && !(packet.kind is .Eos) {
+            if e.rec.sink_retired && (packet.track & 1) != 0 {
+                packet = frame.PacketDesc { track: packet.track & 0xfffffffeu32, ..packet }
+            }
+            let is_rec_pkt = (packet.track & 1) != 0 && e.rec.file_index.is_some() && !e.rec.sink_retired
+            let need_idr = e.rec.need_session_idr || (e.rec.phase is .AwaitingKey)
+            let need_rec_idr = is_rec_pkt && e.rec.rec_needs_resume_pkt
+            if need_idr {
+                let now = ticks()
+                let deadline = if e.rec.retry.active && e.rec.retry.attempts > 0 { e.rec.retry.attempt_deadline }
+                    else { e.rec.revive_deadline }
+                if deadline > 0 && now >= deadline {
+                    Codecs.release_video_packet(packet.token)
+                    record_encoder_fault(mut e, true, true, false, e.rec.last_frame_no,
+                        "recovery expired before the first picture")
+                    return count
+                }
+                let au = read_video_bytes(packet.token, packet.len)
+                if !(packet.kind is .Key) || !closed_idr(e.config.codec, au) {
+                    Codecs.release_video_packet(packet.token)
+                    record_encoder_fault(mut e, true, true, false, e.rec.last_frame_no,
+                        "replacement's first real picture is not a closed IDR; prefix retained")
+                    return count
+                }
+                // Closed IDR verified once for this replacement session.
+                e.rec.need_session_idr = false
+                e.rec.revive_deadline = 0
+                e.rec.phase = .Healthy
+                if e.rec.retry.active {
+                    e.rec.session_recovered_at = std.num.max(1i64, now)
+                }
+                if need_rec_idr {
+                    e.rec.rec_needs_resume_pkt = false
+                    e.rec.rec_resumed_slot = .Some(unwrap_rec_slot((packet.track >> 3).to_u64(), e.rec.last_frame_no))
+                }
+            } else if need_rec_idr {
+                // Session already recovered (e.g. while recording was paused);
+                // require a closed IDR before resuming the recording file.
+                let au = read_video_bytes(packet.token, packet.len)
+                if (packet.kind is .Key) && closed_idr(e.config.codec, au) {
+                    e.rec.rec_needs_resume_pkt = false
+                    e.rec.rec_resumed_slot = .Some(unwrap_rec_slot((packet.track >> 3).to_u64(), e.rec.last_frame_no))
+                } else {
+                    e.bp.force_next = true
+                    let dropped = unwrap_rec_slot((packet.track >> 3).to_u64(), e.rec.last_frame_no)
+                    if e.rec.first_attempt_slot == .Some(dropped) {
+                        e.rec.first_attempt_slot = .None
+                        e.rec.first_attempt_epoch = 0
+                    }
+                    if (packet.track & 6) == 0 && !e.rec.is_monitor {
+                        e.rec.session_emitted += 1
+                        Codecs.release_video_packet(packet.token)
+                        continue
+                    }
+                    packet = frame.PacketDesc { track: packet.track & 0xfffffffeu32, ..packet }
+                }
+            }
+        }
+        note_emitted_packet(mut e, packet)
+        r.hub.packet(e.session, packet) ?? fail fault("${Host.label(.Video)} packet ownership")
+        dispatch(b, mut r)?
+    }
+    count
+}
+
+priv fn collect_encoder(b: Bridge, mut r: Router, mut e: Encoder, flush: bool)
+    needs { Host, codec.VideoEncoder, Surfaces, Codecs, reactor.Reactor }
+    fails { Fault } {
+    r.lost += take_bp_drops(mut e)
+    if e.rec.managed && !encoder_is_live(e) { return }
+    let .Some(v) = e.video.take() else { return }
+    let need_flush = flush
+    let rounds = 0u32
+    let outcome: Result<(), Fault> = try {
+        loop {
+            if need_flush {
+                let at = Host.mark()
+                let flushed = try codec.VideoEncoder.flush(mut v)
+                Host.span(11, at)
+                match flushed {
+                    .Ok(_) => { need_flush = false; note_bp_flush(mut e) },
+                    .Err(err) => {
+                        if !(err is .Backpressure) {
+                            let code = sanitize_codec_status(Codecs.last_status(v))
+                            let detail = if code != 0 { "${encoder_label(e)} flush: ${status_label(e, code)} $code" }
+                                else { "${encoder_label(e)} flush: $err" }
+                            if !e.rec.managed { fail fault(detail) }
+                            reclaim_from_session(mut e, v)?
+                            let retryable = is_retryable_codec_error(code, .Some(err))
+                            record_encoder_fault(mut e, retryable, true, false, e.rec.last_frame_no, detail)
+                            break
+                        }
+                    },
+                }
+            }
+            reclaim_from_session(mut e, v)?
+            let got = poll_ready_packets(b, mut r, mut e, mut v)?
+            // Poll-driven encoders (VA-API) enqueue returned surfaces inside poll().
+            reclaim_from_session(mut e, v)?
+            if !(e.rec.phase is .Healthy | .AwaitingKey) { break }
+            if !need_flush { break }
+            rounds += 1
+            if got == 0 || rounds >= REC_FLUSH_RETRY_LIMIT {
+                if !e.rec.managed { fail fault("${Host.label(.Video)} flush: backpressure") }
+                break
+            }
+            returns(b, mut r)
+            dispatch(b, mut r)?
+        }
+    }
+    put_video_session(mut e, move v)
+    outcome?
+}
+
+// Non-blocking drain of already-completed packets after a submit fault (never
+// flushes or sends EOS to a broken session).
+priv fn drain_ready_prefix(b: Bridge, mut r: Router, mut e: Encoder)
+    needs { Host, codec.VideoEncoder, Surfaces, Codecs, reactor.Reactor } fails { Fault } {
+    let .Some(v) = e.video.take() else { return }
+    let outcome: Result<(), Fault> = try {
+        reclaim_from_session(mut e, v)?
+        for _ in 0..SURFACES {
+            let polled = try codec.VideoEncoder.poll(mut v)
+            let .Ok(opt) = polled else { break }
+            let .Some(packet) = opt else { break }
+            if packet.epoch < e.rec.resume_min_epoch {
+                Codecs.release_video_packet(packet.token)
+                continue
+            }
+            if packet.kind is .Config {
+                if !accept_config_packet(mut e, packet) { break }
+            }
+            note_emitted_packet(mut e, packet)
+            r.hub.packet(e.session, packet) ?? fail fault("${Host.label(.Video)} packet ownership")
+            dispatch(b, mut r)?
+        }
+        reclaim_from_session(mut e, v)?
+    }
+    put_video_session(mut e, move v)
+    outcome?
+}
+
+priv fn label_encoders(mut encs: Vec<Encoder>, views: [View], setup: isocast.proto.Setup, route: Router) {
+    let v_idx = 0u64
+    let file_base = if route.program { 1u64 } else { 0u64 }
+    for enc in mut encs {
+        enc.rec.managed = true
+        if !enc.iso {
+            if enc.session == 1 {
+                enc.rec.owner_id = "program"
+                enc.rec.inject_key = "program/program"
+                enc.rec.inject_alt = if route.stream == 1 { "stream/main" } else { "" }
+                enc.rec.file_index = if route.program { .Some(0u64) } else { .None }
+                enc.rec.stream_track = if route.stream == 1 { .Some(0u64) } else { .None }
+                enc.rec.replay_bit = if route.stream == 1 { 1u16 } else { 0u16 }
+            } else {
+                enc.rec.owner_id = "stream"
+                enc.rec.inject_key = "stream/main"
+                enc.rec.inject_alt = ""
+                enc.rec.file_index = .None
+                enc.rec.stream_track = .Some(0u64)
+                enc.rec.replay_bit = 1u16
+            }
+            enc.rec.is_source_iso = false
+            enc.rec.is_monitor = false
+            enc.rec.monitor_watch = 0
+        } else if v_idx < views.len() {
+            let v = views[v_idx]
+            if v.monitor {
+                enc.rec.owner_id = "monitor-${v.watch}"
+                enc.rec.inject_key = "monitor/${v.watch}"
+                enc.rec.inject_alt = ""
+                enc.rec.file_index = .None
+                enc.rec.stream_track = .None
+                enc.rec.replay_bit = 0u16
+                enc.rec.is_source_iso = false
+                enc.rec.is_monitor = true
+                enc.rec.monitor_watch = v.watch
+            } else if v.stream {
+                let track = bank_stream_track(enc.bank) ?? {
+                    let ci = setup.canvases.find_index { c => c.id == v.canvas } ?? 0u64
+                    if v.canvas == "vertical" { 1u64 } else { 2u64 + ci }
+                }
+                let is_base = !v.canvas.is_empty() && canvas_base_track(setup, v.canvas) == .Some(track)
+                let label = if v.canvas.is_empty() { "main-track-$track" }
+                    else if is_base { v.canvas.clone() }
+                    else { "${v.canvas}-track-$track" }
+                enc.rec.owner_id = "$label-stream"
+                enc.rec.inject_key = "stream/$label"
+                enc.rec.inject_alt = "stream/track-$track"
+                enc.rec.file_index = .None
+                enc.rec.stream_track = .Some(track)
+                enc.rec.replay_bit = if is_base { canvas_bit_for(setup, v.canvas) } else { 0u16 }
+                enc.rec.is_source_iso = false
+                enc.rec.is_monitor = false
+                enc.rec.monitor_watch = 0
+            } else if !v.source.is_empty() {
+                enc.rec.owner_id = v.source.clone()
+                enc.rec.inject_key = "iso/${v.source}"
+                enc.rec.inject_alt = ""
+                enc.rec.file_index = .Some(file_base + v_idx)
+                enc.rec.stream_track = .None
+                enc.rec.replay_bit = 0u16
+                enc.rec.is_source_iso = true
+                enc.rec.is_monitor = false
+                enc.rec.monitor_watch = 0
+            } else {
+                enc.rec.owner_id = "${v.canvas}-program"
+                enc.rec.inject_key = "program/${v.canvas}-program"
+                enc.rec.inject_alt = "canvas/${v.canvas}"
+                enc.rec.file_index = .Some(file_base + v_idx)
+                enc.rec.stream_track = .None
+                enc.rec.replay_bit = 0u16
+                enc.rec.is_source_iso = false
+                enc.rec.is_monitor = false
+                enc.rec.monitor_watch = 0
+            }
+            v_idx += 1
+        }
+    }
+}
+
+// Advance the privacy-epoch floor for any encoder currently recovering (or
+// awaiting its first post-recovery IDR) so no pre-Cover frame can ever be
+// submitted to or emitted by a replacement.
+priv fn advance_recovery_epoch(mut encs: Vec<Encoder>, epoch: u64) {
+    for enc in mut encs {
+        if epoch > enc.rec.current_epoch { enc.rec.current_epoch = epoch }
+        if (!(enc.rec.phase is .Healthy) || enc.rec.need_session_idr || enc.rec.rec_needs_resume_pkt) &&
+            epoch > enc.rec.resume_min_epoch {
+            enc.rec.resume_min_epoch = epoch
+            enc.bp.force_next = true
+            if !(enc.rec.phase is .Healthy) { enc.rec.need_session_idr = true }
+            if enc.rec.first_attempt_slot.is_some() && enc.rec.first_attempt_epoch < epoch {
+                enc.rec.first_attempt_slot = .None
+                enc.rec.first_attempt_epoch = 0
+            }
+        }
+    }
+}
+
+priv fn note_recording_resumed(mut encs: Vec<Encoder>) {
+    for enc in mut encs {
+        if enc.rec.rec_needs_resume_pkt { enc.bp.force_next = true }
+    }
+}
+
+priv fn emit_rec_note(b: Bridge, ledger: RecoveryLedger, mut e: Encoder, take: u64, end_slot: u64)
+    needs { reactor.Reactor } {
+    if e.rec.rec_incident_take == 0 || e.rec.rec_incident_take != take || e.rec.rec_incident_id == 0 { return }
+    let capped = std.num.max(e.rec.reported_end_slot, end_slot)
+    if ledger_note(ledger, e.rec.rec_incident_id, take, capped) is .Some(n) {
+        e.rec.reported_end_slot = n.end_slot
+        notice(b, .Recovery(n))
+    }
+}
+
+priv fn live_end_slot(e: Encoder, frame_no: u64) -> u64 {
+    if ((e.rec.phase is .AwaitingKey) || e.rec.rec_needs_resume_pkt) &&
+        e.rec.first_attempt_slot is .Some(first_try) {
+        return std.num.max(e.rec.reported_end_slot, first_try)
+    }
+    std.num.max(e.rec.reported_end_slot, frame_no)
+}
+
+priv fn queue_retire_output(b: Bridge, mut e: Encoder, reason: u32) needs { Host } {
+    let .Some(fidx) = e.rec.file_index else { return }
+    e.rec.sink_retired = true
+    if e.rec.retired_sent { return }
+    e.rec.retire_pending = reason
+    if enqueue_write(b, .RetireOutput { index: fidx, reason }) {
+        e.rec.retired_sent = true
+        e.rec.retire_pending = 0
+    }
+}
+
+priv fn emit_stream_video_failed(b: Bridge, track: u64, reason: str) needs { reactor.Reactor } {
+    let (bytes, len) = copy_bounded_256(reason)
+    notice(b, .StreamVideoFailed { track, bytes, len })
+}
+
+priv fn open_rec_incident(
+    b: Bridge, mut ledger: RecoveryLedger, mut e: Encoder,
+    take: u64, first_slot: u64, reason: str,
+) needs { reactor.Reactor } {
+    open_rec_incident_kind(b, mut ledger, mut e, take, first_slot, .EncoderFailed, reason)
+}
+
+priv fn open_rec_incident_kind(
+    b: Bridge, mut ledger: RecoveryLedger, mut e: Encoder,
+    take: u64, first_slot: u64, kind: RecoveryFault, reason: str,
+) needs { reactor.Reactor } {
+    if e.rec.sink_retired || e.rec.file_index.is_none() { return }
+    let fps = encoder_fps(e)
+    if e.rec.rec_incident_id != 0 {
+        if kind == .DeviceLost && e.rec.rec_incident_take == take {
+            let _ = ledger_open(mut ledger, true, e.rec.owner_id, fps, first_slot, .DeviceLost, reason)
+            e.rec.rec_needs_resume_pkt = true
+            emit_rec_note(b, ledger, mut e, take, std.num.max(e.rec.reported_end_slot, first_slot.saturating_add(1)))
+        }
+        return
+    }
+    if ledger_open(mut ledger, true, e.rec.owner_id, fps, first_slot, kind, reason) is .Some(id) {
+        e.rec.rec_incident_id = id
+        e.rec.rec_incident_take = take
+        e.rec.rec_incident_attempts = 0
+        e.rec.rec_needs_resume_pkt = true
+        e.rec.reported_end_slot = 0
+        emit_rec_note(b, ledger, mut e, take, first_slot.saturating_add(1))
+    } else if ledger.history_limited {
+        e.rec.rec_needs_resume_pkt = true
+    }
+}
+
+priv fn clear_rec_incident(mut e: Encoder) {
+    e.rec.rec_incident_id = 0
+    e.rec.rec_incident_take = 0
+    e.rec.rec_incident_attempts = 0
+    e.rec.rec_needs_resume_pkt = false
+    e.rec.rec_resumed_slot = .None
+    e.rec.first_attempt_slot = .None
+    e.rec.first_attempt_epoch = 0
+    e.rec.reported_end_slot = 0
+}
+
+// Detach recording-take incident tracking at stop or split without touching
+// the encoder's own recovery state so shared encoders keep recovering for
+// their remaining consumers.
+priv fn end_take_recovery(
+    b: Bridge, mut st: RecoveryState, mut encs: Vec<Encoder>, take: u64, frame_no: u64, main_fps: u32,
+) needs { Host, reactor.Reactor } {
+    for enc in mut encs {
+        if enc.rec.file_index.is_none() { continue }
+        if enc.rec.retire_pending != 0 {
+            queue_retire_output(b, mut enc, enc.rec.retire_pending)
+        } else if enc.rec.last_emitted_slot.is_none() && !enc.rec.retired_sent && !(enc.rec.phase is .Healthy) {
+            queue_retire_output(b, mut enc, RETIRE_ENCODER_FAILED)
+        }
+        if enc.rec.rec_incident_id != 0 && enc.rec.rec_incident_take == take {
+            let end = live_end_slot(enc, enc_slot_count(enc, frame_no, main_fps))
+            ledger_stop_open(mut st.rec, enc.rec.rec_incident_id, end)
+            emit_rec_note(b, st.rec, mut enc, take, end)
+        }
+        clear_rec_incident(mut enc)
+        enc.rec.last_emitted_slot = .None
+        enc.rec.sink_retired = false
+        enc.rec.retired_sent = false
+        enc.rec.retire_pending = 0
+    }
+}
+
+priv fn consume_open_fault(mut st: RecoveryState, r: EncRecovery, debug: bool) -> bool {
+    if !debug { return false }
+    for i in 0..st.faults.len() {
+        if st.faults[i].op == .Open && st.faults[i].started && st.faults[i].left > 0 && rule_matches(st.faults[i], r) {
+            st.faults[i].left -= 1
+            return true
+        }
+    }
+    false
+}
+
+// Revive a Dead (or parked, consumerless) encoder for a newly started consumer.
+// Always enters .AwaitingKey so the replacement must pass closed_idr and config
+// checks before becoming .Healthy.
+priv fn revive_encoder(mut e: Encoder, epoch: u64, clear_pinned: bool, fail_open: bool) -> Result<(), str>
+    needs { Host, codec.VideoEncoder, Codecs, Surfaces } {
+    e.rec.resume_min_epoch = std.num.max(e.rec.resume_min_epoch, epoch)
+    e.rec.pending_fault = .None
+    e.rec.session_recovered_at = 0
+    e.rec.config_mismatch = false
+    e.rec.retry = RetryBudget {}
+    if clear_pinned {
+        e.rec.pinned_header.clear()
+        e.rec.ever_emitted = false
+    }
+    match open_replacement_session(mut e, fail_open) {
+        .Ok(_) => {
+            e.rec.phase = .AwaitingKey
+            e.rec.last_error = ""
+            e.rec.stream_failed_sent = false
+            .Ok(())
+        },
+        .Err(why) => {
+            e.rec.phase = .Dead
+            e.rec.last_error = why.clone()
+            .Err(why)
+        },
+    }
+}
+
+priv fn begin_take_recovery(
+    b: Bridge, mut st: RecoveryState, mut encs: Vec<Encoder>,
+    views: [View], setup: isocast.proto.Setup, route: Router,
+    take: u64, split: bool, d: Demand,
+) needs { Host, codec.VideoEncoder, Codecs, Surfaces, reactor.Reactor } {
+    if split { ledger_begin_take(mut st.rec, take) } else { ledger_reset(mut st.rec, take) }
+    label_encoders(mut encs, views, setup, route)
+    for enc in mut encs {
+        enc.rec.current_epoch = std.num.max(enc.rec.current_epoch, d.epoch)
+        enc.rec.last_frame_no = 0
+        if enc.rec.file_index.is_none() { continue }
+        clear_rec_incident(mut enc)
+        enc.rec.last_emitted_slot = .None
+        enc.rec.sink_retired = false
+        enc.rec.retired_sent = false
+        enc.rec.retire_pending = 0
+        enc.rec.config_mismatch = false
+        enc.rec.retry.prior_in_period = 0
+        let live_attached = encoder_has_live_consumer(enc, d)
+        if !live_attached { enc.rec.pinned_header.clear() }
+        let parked = !split && !live_attached && (enc.rec.phase is .Faulted | .Waiting)
+        if (enc.rec.phase is .Dead) || parked {
+            let fail_open = consume_open_fault(mut st, enc.rec, d.debug)
+            let clear_pinned = (enc.rec.phase is .Dead) || !live_attached
+            if revive_encoder(mut enc, d.epoch, clear_pinned, fail_open) is .Err(why) {
+                open_rec_incident(b, mut st.rec, mut enc, take, 0, why)
+                if enc.rec.rec_incident_id != 0 {
+                    ledger_end_early(mut st.rec, enc.rec.rec_incident_id, 0, 1, "")
+                    emit_rec_note(b, st.rec, mut enc, take, 1)
+                }
+                enc.rec.rec_needs_resume_pkt = false
+                queue_retire_output(b, mut enc, RETIRE_ENCODER_FAILED)
+                if !enc.rec.stream_failed_sent && enc.rec.stream_track is .Some(track) {
+                    enc.rec.stream_failed_sent = true
+                    emit_stream_video_failed(b, track, why)
+                }
+            }
+        } else if enc.rec.phase is .Waiting | .Faulted {
+            // Ongoing recovery (e.g. split raced an active fault, or shared
+            // encoder is mid-backoff for a live stream): keep recovering and
+            // record the new take's missing leading slots.
+            let why = if enc.rec.last_error.is_empty() { "encoder recovering at take start" } else { enc.rec.last_error.clone() }
+            open_rec_incident(b, mut st.rec, mut enc, take, 0, why)
+        } else if enc.rec.phase is .AwaitingKey {
+            enc.bp.force_next = true
+        } else if st.gpu_lost {
+            open_rec_incident_kind(b, mut st.rec, mut enc, take, 0, .DeviceLost, "GPU device recovering at take start")
+        }
+    }
+}
+
+priv fn revive_stream_encoders(
+    b: Bridge, mut st: RecoveryState, mut encs: Vec<Encoder>,
+    d: Demand, previous: Demand, active: bool,
+) needs { Host, codec.VideoEncoder, Codecs, Surfaces, reactor.Reactor } {
+    for enc in mut encs {
+        let .Some(track) = enc.rec.stream_track else { continue }
+        let started = if track < REC_STREAM_TRACKS {
+            d.stream_starts[track] != previous.stream_starts[track]
+        } else { false }
+        if !started { continue }
+        enc.rec.stream_failed_sent = false
+        if enc.rec.phase is .Dead {
+            // A shared encoder whose recording sink is already retired can be
+            // revived for the new stream/replay while keeping sink_retired set.
+            let fail_open = consume_open_fault(mut st, enc.rec, d.debug)
+            if revive_encoder(mut enc, d.epoch, true, fail_open) is .Err(why) {
+                enc.rec.stream_failed_sent = true
+                emit_stream_video_failed(b, track, why)
+            }
+        } else {
+            if !encoder_has_rec_consumer(enc, active) {
+                enc.rec.retry.prior_in_period = 0
+            }
+            if enc.rec.phase is .Healthy { enc.bp.force_next = true }
+        }
+    }
+}
+
+priv fn revive_monitor_encoder(
+    b: Bridge, mut st: RecoveryState, mut encs: Vec<Encoder>,
+    session_id: u64, epoch: u64, debug: bool,
+) needs { Host, codec.VideoEncoder, Codecs, Surfaces, reactor.Reactor } {
+    for enc in mut encs {
+        if enc.session != session_id || !enc.rec.is_monitor { continue }
+        if enc.rec.phase is .Dead {
+            let fail_open = consume_open_fault(mut st, enc.rec, debug)
+            if revive_encoder(mut enc, epoch, true, fail_open) is .Err(why) {
+                warning_notice(b, "${enc.rec.owner_id}: preview video encoder could not restart: $why")
+            }
+        } else {
+            enc.rec.retry.prior_in_period = 0
+        }
+        return
+    }
+}
+
+priv fn arm_encoder_faults(
+    mut st: RecoveryState, mut encs: Vec<Encoder>, debug: bool, active: bool, paused: bool,
+) needs { Codecs } {
+    if st.faults.is_empty() { return }
+    let status = Codecs.invalid_session_status()
+    let code = if status != 0 { status } else { -2 }
+    for enc in mut encs {
+        if !enc.rec.managed { continue }
+        let hold = false
+        for i in 0..st.faults.len() {
+            if !rule_matches(st.faults[i], enc.rec) { continue }
+            if st.faults[i].hold_admission && st.faults[i].started && debug { hold = true }
+            if !debug || st.faults[i].left == 0 || enc.rec.fault_armed_this_gen { continue }
+            let op = st.faults[i].op
+            if op == .Open && st.faults[i].started { continue }
+            let is_rec_only = enc.rec.file_index.is_some() && !enc.rec.sink_retired && enc.rec.stream_track.is_none()
+            if is_rec_only && (!active || paused) { continue }
+            if enc.rec.file_index.is_some() && !enc.rec.sink_retired && st.faults[i].owner == "program/program" && (!active || paused) {
+                continue
+            }
+            let has_prefix = if enc.rec.file_index.is_some() && !enc.rec.sink_retired && active {
+                enc.rec.last_emitted_slot.is_some()
+            } else { enc.rec.ever_emitted }
+            let eligible = match op {
+                .RepeatInput => (enc.rec.phase is .Healthy) && has_prefix && enc.rec.session_emitted >= 2,
+                _ => ((enc.rec.phase is .Healthy) && has_prefix) || (enc.rec.phase is .AwaitingKey),
+            }
+            if !eligible { continue }
+            st.faults[i].left -= 1
+            st.faults[i].started = true
+            enc.rec.fault_armed_this_gen = true
+            if op == .Output { enc.rec.inject_poll = code }
+            else {
+                enc.inject = code
+                if op == .BusyInput { hold = true }
+                if op == .ConfigChange { enc.rec.inject_config_change = true }
+            }
+        }
+        enc.rec.hold_admission = hold
+    }
+}
+
+priv fn finish_encoder_dead(
+    b: Bridge, mut ledger: RecoveryLedger, mut e: Encoder,
+    active: bool, take: u64, frame_no: u64, why: str,
+) needs { Host, codec.VideoEncoder, Codecs, Surfaces, reactor.Reactor } {
+    close_encoder_session(mut e, true)
+    let attempts = std.num.max(e.rec.rec_incident_attempts, e.rec.retry.attempts)
+    retry_close_failed(mut e.rec.retry)
+    e.rec.phase = .Dead
+    e.rec.need_session_idr = false
+    e.rec.revive_deadline = 0
+    e.rec.first_attempt_slot = .None
+    e.rec.rec_needs_resume_pkt = false
+    let end_slot = std.num.max(e.rec.reported_end_slot, frame_no)
+    if e.rec.rec_incident_id != 0 && e.rec.rec_incident_take == take && active {
+        ledger_end_early(mut ledger, e.rec.rec_incident_id, attempts, end_slot, why)
+        emit_rec_note(b, ledger, mut e, take, end_slot)
+    }
+    if active && e.rec.file_index.is_some() && !e.rec.sink_retired {
+        let reason = if e.rec.config_mismatch { RETIRE_CONFIG_CHANGED } else { RETIRE_ENCODER_FAILED }
+        queue_retire_output(b, mut e, reason)
+    }
+    if !e.rec.stream_failed_sent && e.rec.stream_track is .Some(track) {
+        e.rec.stream_failed_sent = true
+        let msg = if e.rec.last_error.is_empty() { why.clone() } else { e.rec.last_error.clone() }
+        emit_stream_video_failed(b, track, msg)
+    } else if e.rec.is_monitor {
+        warning_notice(b, "${e.rec.owner_id}: preview video encoder stopped: $why")
+    }
+}
+
+priv fn step_one_encoder(
+    b: Bridge, mut route: Router, mut st: RecoveryState, mut e: Encoder,
+    active: bool, take: u64, frame_no: u64, d: Demand,
+    take_ending: bool, engine_stopping: bool, pulse: bool,
+) needs { Host, codec.VideoEncoder, Surfaces, Codecs, reactor.Reactor } fails { Fault } {
+    // Always retry a previously dropped RetireOutput before skipping Dead encoders.
+    if active && e.rec.retire_pending != 0 {
+        queue_retire_output(b, mut e, e.rec.retire_pending)
+    }
+    // 1. Complete encoder-level recovery when a replacement emits its first closed IDR.
+    if e.rec.session_recovered_at != 0 {
+        let at = e.rec.session_recovered_at
+        e.rec.session_recovered_at = 0
+        if e.rec.retry.attempts > e.rec.rec_incident_attempts {
+            e.rec.rec_incident_attempts = e.rec.retry.attempts
+        }
+        let _ = retry_finish_ok(mut e.rec.retry, at)
+        if e.rec.stream_track.is_some() && e.rec.rec_incident_id == 0 {
+            warning_notice(b, "${e.rec.owner_id}: stream video encoder recovered")
+        }
+        if !e.rec.rec_needs_resume_pkt {
+            e.rec.last_error = ""
+            e.rec.config_mismatch = false
+        }
+    }
+    // 2. Publish a completed recording-take incident once a recording closed IDR arrived.
+    if st.gpu_lost && e.rec.rec_resumed_slot.is_some() {
+        e.rec.rec_resumed_slot = .None
+        e.rec.rec_needs_resume_pkt = true
+    }
+    if e.rec.rec_resumed_slot.take() is .Some(slot) {
+        if active && e.rec.rec_incident_id != 0 && e.rec.rec_incident_take == take {
+            let attempts = std.num.max(e.rec.rec_incident_attempts, e.rec.retry.attempts)
+            ledger_resume(mut st.rec, e.rec.rec_incident_id, attempts, slot)
+            emit_rec_note(b, st.rec, mut e, take, slot)
+        }
+        clear_rec_incident(mut e)
+        if e.rec.phase is .Healthy {
+            e.rec.last_error = ""
+            e.rec.config_mismatch = false
+        }
+    }
+    if (e.rec.phase is .Healthy) || (e.rec.phase is .Dead) { return }
+
+    // Sample the clock per encoder so a slow reopen cannot eat a sibling's deadline.
+    let now = ticks()
+    let has_rec = encoder_has_rec_consumer(e, active)
+    let has_live = encoder_has_live_consumer(e, d)
+
+    // 3. Process a newly recorded fault: raise epoch floor FIRST, drain ready
+    // prefix on submit faults, then abort/close and release all surfaces.
+    if e.rec.phase is .Faulted {
+        let pf = e.rec.pending_fault.take() ?? PendingFault { at: now, slot: frame_no, reason: "encoder failed" }
+        if d.epoch > e.rec.resume_min_epoch { e.rec.resume_min_epoch = d.epoch }
+        let fresh_outage = !e.rec.retry.active
+        if fresh_outage && !pf.poll_fault && !e.rec.need_session_idr && !e.rec.rec_needs_resume_pkt {
+            drain_ready_prefix(b, mut route, mut e)?
+        }
+        close_encoder_session(mut e, true)
+        e.rec.last_error = pf.reason.clone()
+        if pf.config_mismatch { e.rec.config_mismatch = true }
+        if has_rec && e.rec.rec_incident_id == 0 {
+            let first = match e.rec.last_emitted_slot {
+                .Some(last) => last.saturating_add(1),
+                .None => if pf.poll_fault { 0u64 } else { pf.slot },
+            }
+            open_rec_incident_kind(b, mut st.rec, mut e, take, first, pf.kind, pf.reason)
+        }
+        if e.rec.retry.active {
+            retry_fail_attempt(mut e.rec.retry, std.num.max(now, pf.at))
+        } else {
+            retry_open(mut e.rec.retry, pf.at, pf.kind)
+        }
+        e.rec.first_attempt_slot = .None
+        e.rec.first_attempt_epoch = 0
+        if !pf.retryable {
+            finish_encoder_dead(b, mut st.rec, mut e, active, take, frame_no, pf.reason)
+            return
+        }
+        e.rec.phase = .Waiting
+    }
+
+    // 4. Expire a replacement session that produced no closed IDR within 5 s.
+    if !st.gpu_lost && (e.rec.phase is .AwaitingKey) {
+        let deadline = if e.rec.retry.active && e.rec.retry.attempts > 0 { e.rec.retry.attempt_deadline }
+            else { e.rec.revive_deadline }
+        if deadline > 0 && now >= deadline {
+            close_encoder_session(mut e, true)
+            let why = "recovery attempt timed out before the first keyframe"
+            e.rec.last_error = why.clone()
+            e.rec.revive_deadline = 0
+            e.rec.first_attempt_slot = .None
+            e.rec.first_attempt_epoch = 0
+            e.rec.gen = e.rec.gen.wrapping_add(1)
+            if has_rec && e.rec.rec_incident_id == 0 {
+                let first = match e.rec.last_emitted_slot {
+                    .Some(last) => last.saturating_add(1),
+                    .None => 0u64,
+                }
+                open_rec_incident(b, mut st.rec, mut e, take, first, why)
+            }
+            if e.rec.retry.active { retry_fail_attempt(mut e.rec.retry, now) }
+            else { retry_open(mut e.rec.retry, now, .EncoderFailed) }
+            e.rec.phase = .Waiting
+        }
+    }
+
+    // 5. Advance backoff / admission / reopen while Waiting.
+    if e.rec.phase is .Waiting {
+        if !encoder_has_consumer(e, active, d) {
+            e.rec.retry = RetryBudget {}
+            e.rec.phase = .Dead
+            e.rec.need_session_idr = false
+            e.rec.revive_deadline = 0
+            if !e.rec.stream_failed_sent && e.rec.stream_track is .Some(track) {
+                e.rec.stream_failed_sent = true
+                emit_stream_video_failed(b, track, e.rec.last_error)
+            }
+            return
+        }
+        if engine_stopping || (take_ending && !has_live) {
+            if has_rec && take_ending {
+                emit_rec_note(b, st.rec, mut e, take, live_end_slot(e, frame_no))
+                if e.rec.last_emitted_slot.is_none() && !e.rec.retired_sent {
+                    queue_retire_output(b, mut e, RETIRE_ENCODER_FAILED)
+                }
+            }
+            return
+        }
+        let admitted = !e.rec.hold_admission && !st.gpu_lost
+        match retry_begin(mut e.rec.retry, now, admitted) {
+            .Ok(.Some(num)) => {
+                let fail_open = consume_open_fault(mut st, e.rec, d.debug)
+                if d.epoch > e.rec.resume_min_epoch { e.rec.resume_min_epoch = d.epoch }
+                if e.rec.retry.attempts > e.rec.rec_incident_attempts {
+                    e.rec.rec_incident_attempts = e.rec.retry.attempts
+                }
+                if has_rec && e.rec.rec_incident_id != 0 {
+                    let end = live_end_slot(e, frame_no)
+                    ledger_set_attempts(mut st.rec, e.rec.rec_incident_id, e.rec.rec_incident_attempts, end)
+                    emit_rec_note(b, st.rec, mut e, take, end)
+                } else if e.rec.stream_track.is_some() {
+                    warning_notice(b, "${e.rec.owner_id}: stream video encoder failed; restarting (attempt $num/3)")
+                }
+                match open_replacement_session(mut e, fail_open) {
+                    .Ok(_) => { e.rec.phase = .AwaitingKey },
+                    .Err(why) => {
+                        retry_fail_attempt(mut e.rec.retry, ticks())
+                        e.rec.last_error = why.clone()
+                        if num.to_u64() >= REC_MAX_ATTEMPTS {
+                            finish_encoder_dead(b, mut st.rec, mut e, active, take, frame_no,
+                                "encoder recovery ended (BudgetExhausted): $why")
+                        }
+                    },
+                }
+            },
+            .Ok(.None) | .Err(.WaitUntil(_)) => {
+                if pulse && has_rec && e.rec.rec_incident_id != 0 {
+                    let end = live_end_slot(e, frame_no)
+                    if end > e.rec.reported_end_slot {
+                        ledger_set_attempts(mut st.rec, e.rec.rec_incident_id, e.rec.rec_incident_attempts, end)
+                        emit_rec_note(b, st.rec, mut e, take, end)
+                    }
+                }
+            },
+            .Err(refused) => {
+                let tag = match refused {
+                    .BudgetExhausted => "BudgetExhausted",
+                    .StorageFailed => "StorageFailed",
+                    _ => "Ended",
+                }
+                finish_encoder_dead(b, mut st.rec, mut e, active, take, frame_no,
+                    "encoder recovery ended ($tag): ${e.rec.last_error}")
+            },
+        }
+    } else if (e.rec.phase is .AwaitingKey) && take_ending && has_rec {
+        if e.rec.last_emitted_slot.is_none() && !e.rec.retired_sent {
+            queue_retire_output(b, mut e, RETIRE_ENCODER_FAILED)
+        }
+    }
+}
+
+priv fn step_recovery(
+    b: Bridge, mut route: Router, mut st: RecoveryState, mut encs: Vec<Encoder>,
+    active: bool, take: u64, frame_no: u64, main_fps: u32, d: Demand,
+    take_ending: bool, engine_stopping: bool, pulse: bool,
+) needs { Host, codec.VideoEncoder, Surfaces, Codecs, reactor.Reactor } fails { Fault } {
+    for enc in mut encs {
+        if !enc.rec.managed { continue }
+        let out_frames = enc_slot_count(enc, frame_no, main_fps)
+        enc.rec.last_frame_no = out_frames
+        if d.epoch > enc.rec.current_epoch { enc.rec.current_epoch = d.epoch }
+        if !d.debug && enc.rec.hold_admission { enc.rec.hold_admission = false }
+        step_one_encoder(b, mut route, mut st, mut enc, active, take, out_frames, d, take_ending, engine_stopping, pulse)?
+    }
+}
+
+// --- Writer helpers ---
+
+// Include leading skipped audio when video_queued starts at slot > 0 before the
+// container has opened (matching commit_video's skip of samples(first.slot)).
+priv fn sink_audio_covers(s: Sink, seen: u64) -> bool {
+    if seen == 0 || s.mux.tracks == 0 { return true }
+    let lead = if s.mux.movie.is_none() && s.mux.matroska.is_none() {
+        if s.mux.video_queued.front() is .Some(first) { samples(first.slot, s.format.fps) } else { 0u64 }
+    } else { 0u64 }
+    let ready = s.mux.samples + available(s.mux) * 1024
+    ready >= lead + samples(seen, s.format.fps) + s.mux.delay
+}
+
+priv fn sink_audio_full(s: Sink) -> bool {
+    s.mux.queued.any { q => q.len() >= REC_AAC_QUEUE_LIMIT }
+}
+
+priv fn try_retire_sink(b: Bridge, mut s: Sink, take: u64, index: u64)
+    needs { Host, mediaio.Storage, reactor.Reactor } fails { Fault } {
+    if s.sealed || s.reason == 0 { return }
+    let seen = pending_frames(s)
+    if sink_audio_covers(s, seen) {
+        retire(b, mut s, take, index, s.reason)?
+        return
+    }
+    if s.reason == RETIRE_GAP_OVERFLOW && sink_audio_full(s) {
+        // One track hit the cap while another lagged; seal only this sink so
+        // healthy sibling outputs keep recording.
+        if (try drain_video_queued(mut s, false)).is_err() {
+            s.mux.video_queued = std.VecDeque.new<PendingVideo>()
+        }
+        s.mux.video_queued = std.VecDeque.new<PendingVideo>()
+        if s.mux.frames > 0 && sink_audio_covers(s, s.mux.frames) {
+            if (try finalize_sink(mut s)).is_err() { s.mux.ops.clear(); s.mux.payload.clear() }
+        }
+        if s.file.take() is .Some(fd) { mediaio.Storage.close(move fd) ?? () }
+        s.sealed = true
+        for q in mut s.mux.queued { q = std.VecDeque.new<Vec<u8>>() }
+        notice(b, .Retired { take, index, row: counts(s), reason: s.reason })
+    }
+}
+
+// If the media worker exits unexpectedly while a take is open, finalize any
+// sink whose queued AAC already covers its committed video; otherwise leave
+// its durable crash-safe fragments untouched for startup recovery.
+priv fn salvage_open_sinks(mut sinks: Vec<Sink>) needs { Host, mediaio.Storage } {
+    for s in mut sinks {
+        if s.sealed { continue }
+        if (try drain_video_queued(mut s, false)).is_err() {
+            s.mux.video_queued = std.VecDeque.new<PendingVideo>()
+        }
+        s.mux.video_queued = std.VecDeque.new<PendingVideo>()
+        if s.mux.frames > 0 && sink_audio_covers(s, s.mux.frames) {
+            if (try finalize_sink(mut s)).is_ok() { s.sealed = true }
+            else { s.mux.ops.clear(); s.mux.payload.clear() }
+        }
+    }
+}
+
+// --- Server-side incident coordination, stream-track demand, and emergency stop ---
+
+priv struct ServerRecovery {
+    next_id: u64 = 1,
+    id_map: Vec<(u8, u64, u64)> = [],
+    main_stream_failed: bool = false,
+    prev_track_counts: [u32; 60] = [0; 60],
+    prev_replay_gen: [u32; 9] = [0; 9],
+    last_take: u64 = 0,
+    last_frames: u64 = 0,
+    last_counts: [Counts; 18] = [Counts {}; 18],
+    emergency: bool = false,
+    emergency_reason: str = "",
+    emergency_deadline_ms: u64 = 0,
+    emergency_written: bool = false,
+    emergency_session: str = "",
+    emergency_report: std.json.Value = .Null,
+    panic_at_ms: u64 = 0,
+    panic_fired: bool = false,
+}
+
+priv fn reset_server_recovery(mut r: ServerRecovery) {
+    r.next_id = 1
+    r.id_map.clear()
+    r.last_take = 0
+    r.last_frames = 0
+    r.last_counts = [Counts {}; 18]
+}
+
+// Track per-track consumer starts across single-stream, multistream, vertical,
+// and replay without modifying network.blood, buffer.blood, or portrait.blood.
+priv fn sync_stream_video_demand(mut s: Server) {
+    let counts = [0u32; 60]
+    if !s.net.routes.is_empty() {
+        for d in s.net.routes {
+            if d.done || d.stop || d.audio_failed { continue }
+            if d.track < REC_STREAM_TRACKS { counts[d.track] = counts[d.track].saturating_add(1) }
+        }
+    } else {
+        if s.demand.broadcast { counts[0] = counts[0].saturating_add(1) }
+        if s.demand.portrait { counts[1] = counts[1].saturating_add(1) }
+    }
+    let gen_bumped = [false; 60]
+    if main_replaying(s.demand) || s.buffer.is_some() {
+        counts[0] = counts[0].saturating_add(1)
+        if s.demand.replay_gen[0] != s.recovery.prev_replay_gen[0] { gen_bumped[0] = true }
+    }
+    for buf in s.extra_buffers {
+        if buf.track < REC_STREAM_TRACKS {
+            counts[buf.track] = counts[buf.track].saturating_add(1)
+            let ci = buf.canvas_idx.to_u64()
+            if ci < 9 && s.demand.replay_gen[ci] != s.recovery.prev_replay_gen[ci] {
+                gen_bumped[buf.track] = true
+            }
+        }
+    }
+    s.recovery.prev_replay_gen = s.demand.replay_gen
+    let mask = 0u64
+    for t in 0..REC_STREAM_TRACKS {
+        if counts[t] > 0 { mask |= 1u64 << t }
+        if counts[t] > s.recovery.prev_track_counts[t] || gen_bumped[t] {
+            s.demand.stream_starts[t] = s.demand.stream_starts[t].wrapping_add(1)
+        }
+        s.recovery.prev_track_counts[t] = counts[t]
+    }
+    s.demand.live_tracks = mask
+}
+
+priv fn alloc_incident_id(mut r: ServerRecovery, domain: u8, raw_id: u64) -> u64 {
+    for entry in r.id_map {
+        if entry.0 == domain && entry.1 == raw_id { return entry.2 }
+    }
+    let id = r.next_id
+    r.next_id = r.next_id.saturating_add(1)
+    if r.id_map.len() < 1024 { r.id_map.push((domain, raw_id, id)) }
+    id
+}
+
+priv fn apply_recovery_notice(mut s: Server, note: RecoveryNote)
+    needs { Host, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    let .Some(session) = s.ctl.session else { return }
+    let m = session.manifest
+    if m.take_index != note.take { return }
+    let session_id = m.session.clone()
+    let owner = std.text.from_utf8_slice(note.owner[0..note.owner_len]) ?? ""
+    let raw_reason = std.text.from_utf8_slice(note.reason[0..note.reason_len]) ?? ""
+    let id = alloc_incident_id(mut s.recovery, 1, note.raw_id)
+    let row = isocast.proto.Incident {
+        incident_id: id,
+        scope: if note.scope_output { "output" } else { "source" },
+        owner_id: owner,
+        fault_kind: fault_name(note.fault),
+        state: rec_state_name(note.state),
+        reason: scrub(s, raw_reason),
+        fps: note.fps,
+        first_lost_slot: note.first_slot,
+        end_slot_exclusive: note.end_slot,
+        attempts_started: note.attempts,
+    }
+    let transition = !(m.video_recovery.incidents.any { prev =>
+        prev.incident_id == id && prev.state == row.state && prev.attempts_started == row.attempts_started
+    })
+    let (lvl, msg) = if !transition { ("debug", "video encoder recovery progress") }
+        else if row.state == "resumed" { ("info", "video encoder recovered") }
+        else if row.state == "ended_early" { ("error", "video encoder recovery exhausted") }
+        else if row.state == "stopped" { ("warn", "video encoder recovery stopped") }
+        else { ("warn", "video encoder recovering") }
+    diag_emit(mut s, lvl, "encoder", msg, isocast.proto.object([
+        ("take", isocast.proto.value(note.take)),
+        ("incident_id", isocast.proto.value(id)),
+        ("scope", isocast.proto.string(row.scope)),
+        ("owner", isocast.proto.string(take_chars(row.owner_id, 160))),
+        ("fault_kind", isocast.proto.string(row.fault_kind)),
+        ("state", isocast.proto.string(row.state)),
+        ("attempts", isocast.proto.value(row.attempts_started)),
+        ("first_lost_slot", isocast.proto.value(row.first_lost_slot)),
+        ("end_slot_exclusive", isocast.proto.value(row.end_slot_exclusive)),
+        ("fps", isocast.proto.value(row.fps)),
+        ("reason", isocast.proto.string(take_chars(row.reason, LOG_MAX_ERR_CHARS))),
+    ]))
+    if note.history_limited && s.ctl.session.take() is .Some(cur) {
+        cur.manifest.video_recovery.history_limited = true
+        s.ctl.session = .Some(cur)
+    }
+    notify(mut s, .EncoderIncident { session: session_id, take: note.take, incident: row })?
+}
+
+priv fn finalize_recovery_incidents(rec: isocast.proto.Recovery, frames: u64, main_fps: u32, mut out: Vec<isocast.proto.Incident>) {
+    for inc in rec.incidents {
+        let total = if main_fps > 0 && inc.fps > 0 && inc.fps < main_fps {
+            output_slots_for(frames, inc.fps, main_fps)
+        } else { frames }
+        if inc.state == "ended_early" {
+            let row = inc.clone()
+            row.end_slot_exclusive = std.num.max(inc.end_slot_exclusive, std.num.max(inc.first_lost_slot.saturating_add(1), total))
+            out.push(row)
+        } else if inc.state == "interrupted" || inc.state == "recovering" || inc.state == "stopped" {
+            let row = inc.clone()
+            row.state = "stopped"
+            row.end_slot_exclusive = std.num.max(inc.end_slot_exclusive, std.num.max(inc.first_lost_slot.saturating_add(1), total))
+            out.push(row)
+        }
+    }
+}
+
+priv fn recording_encoder_recovering(s: Server) -> bool {
+    let .Some(session) = s.ctl.session else { return false }
+    session.manifest.video_recovery.incidents.any { inc =>
+        inc.scope == "output" && (inc.state == "interrupted" || inc.state == "recovering")
+    }
+}
+
+priv fn check_all_outputs_retired_on_start(mut s: Server) {
+    if s.starting.is_none() || !s.demand.record { return }
+    let .Some(session) = s.ctl.session else { return }
+    let m = session.manifest
+    if m.files.is_empty() { return }
+    let all_dead = for f in m.files {
+        let dead = m.video_recovery.incidents.any { inc =>
+            inc.scope == "output" && inc.owner_id == f.source && inc.state == "ended_early"
+        }
+        if !dead { break false }
+    } else { true }
+    if all_dead { s.demand.record = false }
+}
+
+priv fn handle_stream_video_failed(mut s: Server, track: u64, raw_reason: str)
+    needs { Host, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    let had_main_replay = track == 0 && (main_replaying(s.demand) || s.buffer.is_some())
+    let had_extra_replay = s.extra_buffers.any { b => b.track == track }
+    let had_consumer = had_main_replay || had_extra_replay ||
+        (if !s.net.routes.is_empty() {
+            s.net.routes.any { d => !d.done && !d.stop && !d.audio_failed && d.track == track }
+        } else {
+            (track == 0 && (s.demand.broadcast || s.link.is_some())) ||
+            (track == 1 && (s.demand.portrait || s.portrait.is_some()))
+        })
+    let msg = ""
+    if had_consumer {
+        let why = scrub(s, raw_reason)
+        msg = if why.is_empty() { "Stream video encoder failed; affected destination stopped" }
+            else { "Stream video encoder failed ($why); affected destination stopped" }
+        diag_emit(mut s, "error", "stream", "stream video encoder failed", isocast.proto.object([
+            ("track", isocast.proto.value(track)),
+            ("reason", isocast.proto.string(take_chars(why, LOG_MAX_ERR_CHARS))),
+        ]))
+        let out = isocast.control.Outcome { reply: .Immediate("") }
+        isocast.control.emit(s.ctl, mut out, "warning", isocast.proto.object([("message", isocast.proto.string(msg))]))
+        queue_events(mut s, out.events)
+    } else {
+        diag_emit(mut s, "debug", "encoder", "cleared cached stream video header", isocast.proto.object([
+            ("track", isocast.proto.value(track)),
+        ]))
+    }
+    // Drop cached decoder headers so a later restart waits for the revived
+    // encoder's fresh parameter sets instead of dialing with stale SPS/PPS.
+    if track == 0 { s.header.clear() }
+    if track == 1 { s.portrait_header.clear() }
+    if track < s.net.headers.len() { s.net.headers[track].clear() }
+    if track < s.net.header_sigs.len() { s.net.header_sigs[track] = 0u64 }
+    let dropped_replay: Vec<str> = []
+    if had_main_replay {
+        s.buffer = .None
+        dropped_replay.push("main")
+    }
+    if had_extra_replay {
+        s.extra_buffers.retain { buf =>
+            if buf.track == track { dropped_replay.push(buf.canvas.clone()); false } else { true }
+        }
+    }
+    if !dropped_replay.is_empty() {
+        sync_replay_flags(mut s)
+        for cid in dropped_replay {
+            emit_replay_status(mut s, build_canvas_replay_status(s, cid))
+        }
+    }
+    if !s.net.routes.is_empty() {
+        let route_err = if msg.is_empty() { "Stream video encoder failed; affected destination stopped" } else { msg.clone() }
+        for d in mut s.net.routes {
+            if d.done || d.track != track { continue }
+            d.audio_failed = true
+            d.abort = true
+            d.stop = true
+            d.state = "failed"
+            d.dns = PublishDnsWait {}
+            d.connected_by = 0
+            if d.reason_code.is_empty() { d.reason_code = "encoder_failed" }
+            d.last_error = route_err.clone()
+            if d.up.take() is .Some(u) {
+                u.failed = true
+                u.error = route_err.clone()
+                d.up = .Some(u)
+            }
+        }
+        if track < 64 { s.demand.stream_tracks &= 0xffff_ffff_ffff_ffffu64 ^ (1u64 << track) }
+        if track != 0 && !(s.net.routes.any { d => !d.done && !d.stop && !d.audio_failed && d.track != 0 }) {
+            s.demand.portrait = false
+            s.demand.portrait_live = false
+        }
+    } else {
+        if track == 0 && (s.demand.broadcast || s.link.is_some()) {
+            s.recovery.main_stream_failed = true
+            s.net.main_dns = PublishDnsWait {}
+            s.demand.broadcast = false
+            s.demand.live = false
+            if s.link.take() is .Some(u) {
+                u.failed = true
+                s.link = .Some(u)
+            } else {
+                s.recovery.main_stream_failed = false
+                notify(mut s, .StreamStateChanged { state: .Failed, stats: s.ctl.stream_stats.clone() })?
+            }
+        }
+        if track == 1 && (s.demand.portrait || s.portrait.is_some()) {
+            s.net.portrait_dns = PublishDnsWait {}
+            s.demand.portrait = false
+            s.demand.portrait_live = false
+            if s.portrait.take() is .Some(u) {
+                u.failed = true
+                s.portrait = .Some(u)
+            }
+        }
+    }
+    sync_stream_audio_demand(mut s)
+    sync_stream_video_demand(mut s)
+    if !s.pinned && s.idle_until == 0 && !retained(s) && s.demand.watching == 0 &&
+        !s.demand.portrait && s.ctl.session.is_none() && !s.demand.broadcast &&
+        !s.demand.replaying && s.demand.replay_mask == 0u16 && s.demand.stream_tracks == 0u64 {
+        s.demand.running = false
+    }
+}
+
+priv fn emergency_path(cfg: Settings) -> str {
+    if !cfg.emergency.is_empty() { return cfg.emergency.clone() }
+    if !cfg.setup.is_empty() { return sidecar_for(cfg.os, cfg.setup, "emergency.json") ?? "" }
+    ""
+}
+
+priv fn emergency_allows(req: isocast.proto.Request) -> bool {
+    req.method == "cover" && isocast.proto.flag(req.params, "on", false)
+}
+
+priv fn emergency_streams_done(s: Server) -> bool {
+    s.link.is_none() && s.portrait.is_none() && !(s.net.routes.any { d => !d.done })
+}
+
+priv fn write_emergency_file(mut s: Server) needs { Host, std.sys.Fs, mediaio.Storage } {
+    if s.recovery.emergency_written { return }
+    s.recovery.emergency_written = true
+    let path = emergency_path(s.cfg)
+    if path.is_empty() { return }
+    let parent = std.path.parent_in(path_flavor(s.cfg.os), path) ?? ""
+    if !parent.is_empty() { std.sys.Fs.make_dir_all(parent) ?? () }
+    let at_ns = mediatime.rescale(ticks(), 1000000000, mediatime.TICKS_PER_SEC, .HalfUp, 0) ?? 0
+    let body = isocast.proto.object([
+        ("reason", isocast.proto.string(s.recovery.emergency_reason)),
+        ("recording", s.recovery.emergency_report.clone()),
+        ("at", isocast.proto.value(at_ns)),
+    ]).encode()
+    let safe = scrub_server(s, body)
+    let wrote = (try atomic(path, safe)).is_ok()
+    diag_emit(mut s, if wrote { "info" } else { "error" }, "lifecycle",
+        if wrote { "emergency report written" } else { "emergency report write failed" },
+        isocast.proto.object([("has_recording", isocast.proto.value(s.recovery.emergency_report.is_object()))]))
+}
+
+priv fn read_take_manifest_bounded(s: Server, session_id: str, path: str) -> Option<str>
+    needs { std.sys.Fs, mediaio.Storage } {
+    let flavor = path_flavor(s.cfg.os)
+    let leaf = std.path.file_name_in(flavor, path) ?? ""
+    for item in s.pending_manifests.items {
+        if item.session == session_id && !item.json.is_empty() &&
+            (item.path == path || (!leaf.is_empty() && (std.path.file_name_in(flavor, item.path) ?? "") == leaf)) {
+            return .Some(item.json.clone())
+        }
+    }
+    if !leaf.is_empty() && !has_separator(leaf) && !session_id.is_empty() &&
+        s.roots_state.project_session == session_id && s.roots_state.project_dir_pin.is_active() {
+        if (try mediaio.Storage.open_pinned_dir(s.roots_state.project_dir_pin)) is .Ok(pd) {
+            defer { mediaio.Storage.close_dir(move pd) ?? () }
+            let used = 0u64
+            let hit = false
+            return read_bounded_at_cap(pd, leaf, MAX_MANIFEST_BYTES, 0, mut used, mut hit)
+        }
+        return .None
+    }
+    let info = std.sys.Fs.stat(path) ?? return .None
+    if info.len > isocast.proto.MAX_MANIFEST_BYTES { return .None }
+    let raw = std.sys.Fs.read_text(path) ?? return .None
+    if raw.len() > isocast.proto.MAX_MANIFEST_BYTES { return .None }
+    .Some(raw)
+}
+
+priv fn mark_takes_interrupted(mut s: Server, session_id: str, report: std.json.Value, why: str)
+    needs { Host, std.sys.Fs, mediaio.Storage } {
+    for path in isocast.proto.strings(isocast.proto.get(report, "takes")) {
+        let .Some(raw) = read_take_manifest_bounded(s, session_id, path) else { continue }
+        let m = std.json.decode<isocast.proto.Manifest>(raw) ?? continue
+        m.status = "interrupted"
+        if !why.is_empty() && !m.errors.contains(why) {
+            let _ = isocast.proto.push_manifest_error(mut m, why)
+        }
+        let _ = save_final_manifest(mut s, m)
+    }
+}
+
+priv fn begin_emergency_stop(mut s: Server, raw_why: str)
+    needs { Host, std.sys.Fs, mediaio.Storage, std.sys.Stdio } {
+    if s.recovery.emergency { return }
+    let why = scrub(s, raw_why)
+    s.recovery.emergency = true
+    s.recovery.emergency_reason = why.clone()
+    s.recovery.emergency_deadline_ms = Host.wall().saturating_add(EMERGENCY_DEADLINE_MS)
+    s.recovery.emergency_report = .Null
+    s.recovery.emergency_session = if s.ctl.session is .Some(cur) { cur.manifest.session.clone() } else { "" }
+    s.ctl.shutdown_requested = true
+    // Arm the 10 s detached OS hard-exit watchdog in case a native driver stalls
+    // past the 9 s graceful finalization deadline or inside thread join.
+    let _ = Host.os_rpc("emergency_watchdog", "arm")
+    diag_emit(mut s, "error", "lifecycle", "emergency stop started", isocast.proto.object([
+        ("reason", isocast.proto.string(take_chars(why, LOG_MAX_ERR_CHARS))),
+        ("recording", isocast.proto.value(s.ctl.session.is_some())),
+    ]))
+    std.sys.Stdio.eprintln("isocastd: emergency stop: finalizing recording and stream: $why")
+    stop_camera(mut s)
+    s.pinned = false
+    s.idle_until = 0
+    s.demand.watching = 0
+    s.buffer = .None
+    s.extra_buffers.clear()
+    s.ctl.replay_canvases.clear()
+    s.demand.replay_mask = 0u16
+    s.demand.replaying = false
+    s.demand.stream_tracks = 0u64
+    s.demand.live_tracks = 0u64
+    s.demand.broadcast = false
+    s.demand.live = false
+    s.demand.portrait = false
+    s.demand.portrait_live = false
+    for d in mut s.net.routes { d.stop = true }
+    if s.ctl.session.is_some() {
+        s.demand.record = false
+    } else if emergency_streams_done(s) {
+        write_emergency_file(mut s)
+        s.demand.running = false
+        s.exit = true
+    }
+}
+
+priv fn note_emergency_recording_stopped(mut s: Server, session_id: str, ok: bool)
+    needs { Host, std.sys.Fs, mediaio.Storage } {
+    if !s.recovery.emergency || s.recovery.emergency_session.is_empty() || s.recovery.emergency_session != session_id {
+        return
+    }
+    s.recovery.emergency_session = ""
+    if ok && s.ctl.last.is_object() {
+        let report = s.ctl.last.clone()
+        mark_takes_interrupted(mut s, session_id, report, s.recovery.emergency_reason)
+        s.recovery.emergency_report = report
+    }
+    // Persist unconditionally as soon as the recording outcome is known,
+    // before engine teardown or thread join, even if a stream is still draining.
+    write_emergency_file(mut s)
+    if emergency_streams_done(s) {
+        s.demand.running = false
+        s.exit = true
+    }
+}
+
+priv fn arm_debug_panic(mut s: Server) needs { Host } {
+    if s.cfg.panic_after.is_empty() { return }
+    let secs = std.num.parse_u64(s.cfg.panic_after.trim()) ?? return
+    if secs > 86400 { return }
+    s.recovery.panic_at_ms = Host.wall().saturating_add(secs.saturating_mul(1000))
+}
+
+priv fn emergency_timeout(s: Server, timeout: i32) -> i32 needs { Host } {
+    let out = timeout
+    let now = Host.wall()
+    if s.recovery.panic_at_ms > 0 && !s.recovery.panic_fired {
+        let left = std.num.min(2147483647u64, s.recovery.panic_at_ms.saturating_sub(now)).to_i32()
+        if out < 0 || left < out { out = left }
+    }
+    if s.recovery.emergency {
+        let left = std.num.min(100u64, s.recovery.emergency_deadline_ms.saturating_sub(now)).to_i32()
+        if out < 0 || left < out { out = left }
+    }
+    out
+}
+
+// Returns true when the emergency finalization deadline expired and the media
+// worker must be halted immediately (emergency.json is already written).
+priv fn pump_emergency(mut s: Server) -> bool
+    needs { Host, std.sys.Fs, mediaio.Storage, std.sys.Stdio } {
+    let now = Host.wall()
+    if s.recovery.panic_at_ms > 0 && !s.recovery.panic_fired && now >= s.recovery.panic_at_ms {
+        s.recovery.panic_fired = true
+        if s.cfg.panic_mode == "state" {
+            begin_emergency_stop(mut s, "debug broken control state: requested shared-state break")
+        } else {
+            let msg = if s.cfg.panic_mode == "state_read" {
+                "debug control-state reader: requested panic while reading shared state"
+            } else {
+                "ISOCAST_DEBUG_PANIC_AFTER: requested diagnostic worker panic"
+            }
+            let out = isocast.control.Outcome { reply: .Immediate("") }
+            isocast.control.emit(s.ctl, mut out, "warning", isocast.proto.object([("message", isocast.proto.string(msg))]))
+            queue_events(mut s, out.events)
+        }
+    }
+    if !s.recovery.emergency { return false }
+    let done = s.ctl.session.is_none() && emergency_streams_done(s)
+    let expired = now >= s.recovery.emergency_deadline_ms
+    if done || expired {
+        if expired && !done {
+            diag_emit(mut s, "error", "lifecycle", "emergency finalization timed out", .Null)
+            std.sys.Stdio.eprintln("isocastd: emergency finalization timed out; durable fragments retained")
+        }
+        write_emergency_file(mut s)
+        s.demand.running = false
+        s.exit = true
+        return expired && !done
+    }
+    false
+}
+
+// --- Inline tests ---
+
+test "retry budget enforces 3 attempts, 0/250/1000 ms backoff, 5 s deadline, 15 s window and 3 prior/period" {
+    let sec = mediatime.TICKS_PER_SEC.to_i64()
+    let ms = sec / 1000
+    let r = RetryBudget {}
+    retry_open(mut r, 0, .EncoderFailed)
+    // Admission contention does not consume an attempt.
+    assert retry_begin(mut r, 0, false) is .Ok(.None)
+    assert retry_begin(mut r, 0, true) is .Ok(.Some(1))
+    assert r.attempt_deadline == 5 * sec
+    // In-flight attempt blocks a second attempt until failure or deadline.
+    assert retry_begin(mut r, 100 * ms, true) is .Err(.WaitUntil(_))
+    retry_fail_attempt(mut r, 100 * ms)
+    // 250 ms backoff after attempt 1.
+    assert retry_begin(mut r, 349 * ms, true) is .Err(.WaitUntil(_))
+    assert retry_begin(mut r, 350 * ms, true) is .Ok(.Some(2))
+    assert r.attempt_deadline == 350 * ms + 5 * sec
+    retry_fail_attempt(mut r, 400 * ms)
+    // 1000 ms backoff after attempt 2.
+    assert retry_begin(mut r, 1399 * ms, true) is .Err(.WaitUntil(_))
+    assert retry_begin(mut r, 1400 * ms, true) is .Ok(.Some(3))
+    // Resume past deadline is rejected.
+    assert !retry_finish_ok(mut r, r.attempt_deadline)
+    retry_fail_attempt(mut r, 1500 * ms)
+    assert retry_begin(mut r, 5 * sec, true) is .Err(.BudgetExhausted)
+
+    // 15 s incident window caps retries and attempt deadlines.
+    let w = RetryBudget {}
+    retry_open(mut w, 10 * sec, .EncoderFailed)
+    assert retry_begin(mut w, 23 * sec, true) is .Ok(.Some(1))
+    assert w.attempt_deadline == 25 * sec
+    retry_fail_attempt(mut w, 24 * sec)
+    assert retry_begin(mut w, 25 * sec, true) is .Err(.BudgetExhausted)
+
+    // StorageFailed never retries, and DeviceLost does not overwrite it.
+    let sf = RetryBudget {}
+    retry_open(mut sf, 0, .StorageFailed)
+    retry_open(mut sf, 10, .DeviceLost)
+    assert sf.kind == .StorageFailed
+    assert retry_begin(mut sf, 10, true) is .Err(.StorageFailed)
+
+    // Per-period budget: 3 prior attempted outages allowed, 4th refused; period reset restores it.
+    let b = RetryBudget {}
+    for k in 0u64..3 {
+        let t = (k.to_i64() + 1) * 10 * sec
+        retry_open(mut b, t, .EncoderFailed)
+        assert retry_begin(mut b, t, true) is .Ok(.Some(1))
+        assert retry_finish_ok(mut b, t + 10 * ms)
+    }
+    retry_open(mut b, 40 * sec, .EncoderFailed)
+    assert retry_begin(mut b, 40 * sec, true) is .Err(.BudgetExhausted)
+    retry_close_failed(mut b)
+    b.prior_in_period = 0
+    retry_open(mut b, 50 * sec, .EncoderFailed)
+    assert retry_begin(mut b, 50 * sec, true) is .Ok(.Some(1))
+}
+
+test "recovery ledger closes open entries across split, merges DeviceLost, and keeps 136-byte owner IDs and 256 cap" {
+    let l = RecoveryLedger {}
+    let sf = ledger_open(mut l, true, "disk", 30, 1, .StorageFailed, "enospc") ?? { assert false; return }
+    assert ledger_open(mut l, true, "disk", 30, 2, .DeviceLost, "removed") == .Some(sf)
+    assert l.entries[sf - 1].kind == .StorageFailed
+
+    let ef = ledger_open(mut l, true, "program", 30, 1, .EncoderFailed, "mft") ?? { assert false; return }
+    assert ledger_open(mut l, true, "program", 30, 2, .DeviceLost, "gpu removed") == .Some(ef)
+    assert l.entries[ef - 1].kind == .DeviceLost
+    assert l.entries[ef - 1].reason.contains("gpu removed") && l.entries[ef - 1].reason.contains("mft")
+
+    // Split closes open entries so the next take never reuses them (even on the same tick).
+    ledger_begin_take(mut l, 2)
+    assert l.entries[ef - 1].state == .Stopped
+    let next = ledger_open(mut l, true, "program", 30, 0, .EncoderFailed, "take2") ?? { assert false; return }
+    assert next == 3 && l.entries[next - 1].first_slot == 0
+
+    // 136-byte owner ID (128-byte canvas id + "-program") is not truncated.
+    let long_owner = "${"a".repeat(128)}-program"
+    assert long_owner.len() == 136
+    let lid = ledger_open(mut l, true, long_owner, 30, 4, .EncoderFailed, "e") ?? { assert false; return }
+    let note = ledger_note(l, lid, 2, 5) ?? { assert false; return }
+    assert note.owner_len == 136
+    assert (std.text.from_utf8_slice(note.owner[0..note.owner_len]) ?? "") == long_owner
+
+    // 256-entry cap sets history_limited in both ledger and proto Recovery.
+    let full = RecoveryLedger {}
+    let proto_rec = isocast.proto.Recovery {}
+    for i in 0u64..256 {
+        assert ledger_open(mut full, true, "o$i", 30, 0, .EncoderFailed, "e") == .Some(i + 1)
+        proto_rec.observe(isocast.proto.Incident {
+            incident_id: i + 1, scope: "output", owner_id: "o$i", fault_kind: "encoder_failed",
+            state: "resumed", reason: "e", fps: 30, first_lost_slot: 0, end_slot_exclusive: 1,
+        })
+    }
+    assert !full.history_limited && !proto_rec.history_limited && proto_rec.incidents.len() == 256
+    assert ledger_open(mut full, true, "overflow", 30, 0, .EncoderFailed, "e").is_none()
+    assert full.history_limited
+    proto_rec.observe(isocast.proto.Incident {
+        incident_id: 257, scope: "output", owner_id: "overflow", fault_kind: "encoder_failed",
+        state: "resumed", reason: "e", fps: 30, first_lost_slot: 0, end_slot_exclusive: 1,
+    })
+    assert proto_rec.history_limited && proto_rec.incidents.len() == 256
+}
+
+test "closed_idr validates H.264, HEVC (2-byte header), and non-empty AV1" {
+    let h264_ok: [u8; 15] = [0, 0, 0, 1, 0x67, 0, 0, 0, 1, 0x68, 0, 0, 0, 1, 0x65]
+    let h264_p: [u8; 5] = [0, 0, 0, 1, 0x41]
+    let h264_mix: [u8; 10] = [0, 0, 0, 1, 0x65, 0, 0, 0, 1, 0x41]
+    let h264_trunc: [u8; 5] = [0, 0, 0, 4, 0x65]
+    let empty: Vec<u8> = []
+    let av1_ok: [u8; 2] = [0x12, 0x00]
+    assert closed_idr(.H264, h264_ok)
+    assert !closed_idr(.H264, h264_p)
+    assert !closed_idr(.H264, h264_mix)
+    assert !closed_idr(.H264, h264_trunc)
+    assert !closed_idr(.H264, empty)
+    let hevc_19: [u8; 6] = [0, 0, 0, 2, 0x26, 0x01]
+    let hevc_20: [u8; 6] = [0, 0, 0, 2, 0x28, 0x01]
+    let hevc_short: [u8; 5] = [0, 0, 0, 1, 0x26]
+    let hevc_cra: [u8; 6] = [0, 0, 0, 2, 0x2a, 0x01]
+    assert closed_idr(.Hevc, hevc_19)
+    assert closed_idr(.Hevc, hevc_20)
+    assert !closed_idr(.Hevc, hevc_short)
+    assert !closed_idr(.Hevc, hevc_cra)
+    assert !closed_idr(.Av1, empty)
+    assert closed_idr(.Av1, av1_ok)
+}
+
+test "sink_audio_covers counts skipped leading slots before movie opens" {
+    provide { mediaio.Sim } {
+        let fmt = isocast.proto.ManifestFile {
+            path: "bars.mp4", source: "bars", kind: "iso", width: 320, height: 180, fps: 30,
+            audio: [isocast.proto.Audio { source: "tone", channels: 2 }],
+        }
+        let s = sink("/tmp", fmt, 1024, [], .H264)
+        defer close_sink(move s)
+        s.mux.video_queued.push_back(PendingVideo { slot: 5, key: true, data: [1u8] })
+        s.mux.video_queued.push_back(PendingVideo { slot: 6, key: false, data: [1u8] })
+        let seen = pending_frames(s)
+        assert seen == 2
+        // 5 AAC packets = 5120 < 8000 (lead) + 3200 (2 frames) + 1024 (delay) = 12224.
+        for _ in 0..5 { s.mux.queued[0].push_back([0u8]) }
+        assert !sink_audio_covers(s, seen)
+        for _ in 0..6 { s.mux.queued[0].push_back([0u8]) }
+        assert !sink_audio_covers(s, seen) // 11 * 1024 = 11264 < 12224
+        s.mux.queued[0].push_back([0u8])
+        assert sink_audio_covers(s, seen)  // 12 * 1024 = 12288 >= 12224
+    }
+}
+
+test "parse_encoder_faults, incident IDs, finalization, stream track starts and emergency.json redaction" {
+    let rules = parse_encoder_faults("iso/bars:input:3, stream/main:output:1, bad, x:input:0, y:input:17, z:nope:1, program/vertical-program:busy_input:1")
+    assert rules.len() == 3
+    assert rules[0].owner == "iso/bars" && rules[0].op == .Input && rules[0].left == 3
+    assert rules[1].owner == "stream/main" && rules[1].op == .Output && rules[1].left == 1
+    assert rules[2].owner == "program/vertical-program" && rules[2].hold_admission
+
+    let sr = ServerRecovery {}
+    assert alloc_incident_id(mut sr, 1, 1) == 1
+    assert alloc_incident_id(mut sr, 2, 1) == 2
+    assert alloc_incident_id(mut sr, 3, 1) == 3
+    assert alloc_incident_id(mut sr, 1, 1) == 1
+
+    let rec = isocast.proto.Recovery {}
+    rec.observe(isocast.proto.Incident { incident_id: 1, scope: "output", owner_id: "bars", fault_kind: "encoder_failed", state: "recovering", reason: "r", fps: 30, first_lost_slot: 10, end_slot_exclusive: 12, attempts_started: 1 })
+    rec.observe(isocast.proto.Incident { incident_id: 2, scope: "output", owner_id: "cam", fault_kind: "encoder_failed", state: "ended_early", reason: "r", fps: 30, first_lost_slot: 5, end_slot_exclusive: 6, attempts_started: 3 })
+    let out: Vec<isocast.proto.Incident> = []
+    finalize_recovery_incidents(rec, 100, 30, mut out)
+    assert out.len() == 2
+    assert out[0].state == "stopped" && out[0].end_slot_exclusive == 100
+    assert out[1].state == "ended_early" && out[1].end_slot_exclusive == 100
+    // Mixed frame rate (30 fps output on a 60 fps canvas) scales end_slot_exclusive.
+    let scaled: Vec<isocast.proto.Incident> = []
+    finalize_recovery_incidents(rec, 100, 60, mut scaled)
+    assert scaled.len() == 2 && scaled[0].end_slot_exclusive == 50 && scaled[1].end_slot_exclusive == 50
+
+    let cover_on = isocast.proto.Request { id: isocast.proto.value(1u64), method: "cover", params: isocast.proto.object([("on", isocast.proto.value(true))]), by: "", notification: false }
+    let cover_off = isocast.proto.Request { id: isocast.proto.value(2u64), method: "cover", params: isocast.proto.object([("on", isocast.proto.value(false))]), by: "", notification: false }
+    let status_req = isocast.proto.Request { id: isocast.proto.value(3u64), method: "status", params: .Null, by: "", notification: false }
+    assert emergency_allows(cover_on) && !emergency_allows(cover_off) && !emergency_allows(status_req)
+
+    provide { Host.Disabled, std.sys.MemFs, mediaio.Sim, std.sys.Stdio.Null } {
+        let cfg = Settings {
+            os: "linux", home: "/h", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "dev.isocast", plugins: "", file_keys: true, report_to: "", twitch: "",
+            youtube: "", kick: "", stalled: "", no_picture: false, gpu_fault: "", screen_script: "",
+            socket: "/tmp/d.sock", setup: "/state/setup/live.json", emergency: "/state/setup.emergency.json",
+            cache: "/tmp/c", meter: "", shader: "", inject: "", hold: "", log: "/tmp/l", require_hw: false,
+        }
+        let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"T","canvas":{"width":320,"height":180,"fps":30},"vertical":{"width":180,"height":320,"fps":30},"sources":[{"id":"b","kind":"test_pattern"}],"scenes":[{"id":"m","items":[{"source":"b"}]}]}"#)?
+        let book = Book { dir: "/state/setup", private_dirs: [], log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new() }
+        let secret = "super\"secret\\key999"
+        let s = Server { local: 0, book, cfg, ctl: isocast.control.Controller.new(setup), key: secrets.Secret.new(secret) }
+        defer { s.key.wipe(); clear_network(mut s.net) }
+
+        // Per-track start counter tracks multistream restart of track 0 while track 1 stays live.
+        s.demand.broadcast = true
+        s.net.routes.push(Publish { id: "m", canvas: "main", track: 0, spec: s.ctl.setup.stream.clone(), key: secrets.Secret.new([]), vod: false, start: 1, live: true })
+        s.net.routes.push(Publish { id: "v", canvas: "vertical", track: 1, spec: s.ctl.setup.stream.clone(), key: secrets.Secret.new([]), vod: false, start: 1, live: true })
+        s.net.routes.push(Publish { id: "d12", canvas: "main", track: 12, spec: s.ctl.setup.stream.clone(), key: secrets.Secret.new([]), vod: false, start: 1, live: true })
+        s.demand.stream_tracks = active_stream_tracks(s.net.routes.view_of())
+        s.demand.replaying = true
+        s.header = [1u8, 2u8]
+        sync_stream_video_demand(mut s)
+        let want12 = 3u64 | (1u64 << 12)
+        assert s.demand.stream_starts[0] == 1 && s.demand.stream_starts[1] == 1 && s.demand.stream_starts[12] == 1
+        assert s.demand.live_tracks == want12 && s.demand.stream_tracks == want12
+        handle_stream_video_failed(mut s, 0, "dead")?
+        assert !s.demand.replaying && s.header.is_empty()
+        assert s.demand.live_tracks == (2u64 | (1u64 << 12)) && s.demand.stream_tracks == (2u64 | (1u64 << 12))
+        assert s.net.routes[0].state == "failed" && s.net.routes[0].abort && s.net.routes[0].reason_code == "encoder_failed"
+        assert !s.net.routes[0].last_error.is_empty() && !s.net.routes[1].stop && !s.net.routes[2].stop
+        // Restarting track 0 while tracks 1 and 12 remain live bumps only track 0.
+        s.net.routes.push(Publish { id: "m2", canvas: "main", track: 0, spec: s.ctl.setup.stream.clone(), key: secrets.Secret.new([]), vod: false, start: 2, live: false })
+        sync_stream_video_demand(mut s)
+        assert s.demand.stream_starts[0] == 2 && s.demand.stream_starts[1] == 1 && s.demand.stream_starts[12] == 1
+        assert s.demand.live_tracks == want12
+        clear_network(mut s.net)
+        s.demand.stream_tracks = 0u64
+        s.demand.broadcast = false
+
+        // R2-2: handle_stream_video_failed always clears cached headers and sigs, emitting a warning only with a consumer.
+        s.clients.push(Client { fd: 10, line: ipc.LineCodec.new(1024)?, out: ipc.Outbox.new(262144)? })
+        s.ctl.watchers.push(isocast.control.Watcher { client: 10, kinds: ["warning"], except: [] })
+        s.header = [1u8, 2u8]
+        s.portrait_header = [3u8]
+        s.net.headers = [[4u8], [5u8]]
+        s.net.header_sigs = [11u64, 22u64]
+        handle_stream_video_failed(mut s, 0, "rec-only")?
+        handle_stream_video_failed(mut s, 1, "rec-only")?
+        assert s.header.is_empty() && s.portrait_header.is_empty()
+        assert s.net.headers[0].is_empty() && s.net.headers[1].is_empty()
+        assert s.net.header_sigs[0] == 0u64 && s.net.header_sigs[1] == 0u64
+        assert s.clients[0].out.len() == 0
+        // Multistream route only on track 1 stays quiet when track 0 clears its header.
+        s.net.routes.push(Publish { id: "v2", canvas: "vertical", track: 1, spec: s.ctl.setup.stream.clone(), key: secrets.Secret.new([]), vod: false, start: 1, live: true })
+        s.header = [6u8]
+        handle_stream_video_failed(mut s, 0, "rec-only")?
+        assert s.header.is_empty() && s.clients[0].out.len() == 0
+        // Active track 1 route emits a warning and clears its header.
+        s.portrait_header = [7u8]
+        handle_stream_video_failed(mut s, 1, "live-v")?
+        assert s.portrait_header.is_empty() && s.clients[0].out.len() > 0
+        let warned_len = s.clients[0].out.len()
+        clear_network(mut s.net)
+        // Single-stream broadcast emits a warning and clears its header.
+        s.demand.broadcast = true
+        s.header = [8u8]
+        handle_stream_video_failed(mut s, 0, "live-m")?
+        assert s.header.is_empty() && !s.demand.broadcast && s.clients[0].out.len() > warned_len
+        // Per-canvas replay: failing vertical (track 1) stops only vertical and keeps main replay alive,
+        // without setting stream_tracks.
+        let arate = mediatime.Rate.new(48000, 1)?
+        let rcfg = replay.Config { max_duration_ticks: 10*mediatime.TICKS_PER_SEC.to_i64(), max_bytes: 1024, max_packets: 16, max_gops: 8, spill_threshold_bytes: .None }
+        s.buffer = .Some(Buffer { ring: replay.Ring.with_priming(rcfg, 4096, arate)?, seconds: 5, max_bytes: 1024, payload: Map.new<u64, Vec<u8>>() })
+        s.extra_buffers.push(Buffer { canvas: "vertical", canvas_idx: 1u8, canvas_bit: 2u16, track: 1u64, ring: replay.Ring.with_priming(rcfg, 4096, arate)?, seconds: 5, max_bytes: 1024, payload: Map.new<u64, Vec<u8>>() })
+        sync_replay_flags(mut s)
+        sync_stream_video_demand(mut s)
+        assert s.demand.live_tracks == 3u64 && s.demand.stream_tracks == 0u64
+        let v_starts = s.demand.stream_starts[1]
+        handle_stream_video_failed(mut s, 1, "vert-dead")?
+        assert s.extra_buffers.is_empty() && s.buffer.is_some() && s.demand.replaying && s.demand.replay_mask == 1u16
+        assert s.demand.live_tracks == 1u64 && s.demand.stream_tracks == 0u64
+        // Restarting vertical replay bumps track 1's start counter.
+        s.demand.replay_gen[1] = 2u32
+        s.extra_buffers.push(Buffer { canvas: "vertical", canvas_idx: 1u8, canvas_bit: 2u16, track: 1u64, ring: replay.Ring.with_priming(rcfg, 4096, arate)?, seconds: 5, max_bytes: 1024, payload: Map.new<u64, Vec<u8>>() })
+        sync_replay_flags(mut s)
+        sync_stream_video_demand(mut s)
+        assert s.demand.stream_starts[1] == v_starts + 1u32 && s.demand.live_tracks == 3u64
+        s.buffer = .None
+        s.extra_buffers.clear()
+        sync_replay_flags(mut s)
+
+        // A prior clean take in s.ctl.last must not be attached to an idle emergency stop,
+        // and secrets containing quotes/backslashes must be redacted.
+        s.ctl.last = isocast.proto.object([("folder", isocast.proto.string("/prior"))])
+        begin_emergency_stop(mut s, "broken state with $secret")
+        assert s.recovery.emergency && s.recovery.emergency_written && s.exit
+        let fd = mediaio.Storage.open("/state/setup.emergency.json", .{ mode: .ReadOnly })?
+        defer { mediaio.Storage.close(move fd) ?? () }
+        let sz = mediaio.Storage.size(fd)?
+        let buf = Vec.zeroed_u8(sz)
+        let _ = mediaio.Storage.read_at(fd, 0, mut buf)?
+        let text = std.text.from_utf8_slice(buf)?
+        assert !text.contains("secret")
+        let doc = std.json.Value.parse(text)?
+        assert isocast.proto.get(doc, "recording").is_null()
+        assert isocast.proto.text(doc, "reason", "").contains("broken state")
+        assert !isocast.proto.get(doc, "at").is_null()
+    }
+}
+
+priv struct RecSpyState {
+    next_slot: u32 = 1,
+    open_now: u32 = 0,
+    max_open: u32 = 0,
+    aborts: u32 = 0,
+    closes: u32 = 0,
+    reopens: u32 = 0,
+    last_tag: u32 = 0,
+    submit_bp: bool = false,
+    submit_bp_left: u32 = 0,
+    poll_bp: bool = false,
+    flush_bp_left: u32 = 0,
+    flush_calls: u32 = 0,
+    saw_force: Vec<bool> = [],
+    queued: Vec<frame.PacketDesc> = [],
+    released: Vec<frame.Token> = [],
+    release_on_poll: Option<frame.Token> = .None,
+    active_surfaces: u32 = 0,
+    active_at_reopen: u32 = 999,
+    open_at_reopen: u32 = 999,
+    now_ticks: u64 = 0,
+    reopen_fail: bool = false,
+    poll_calls: u32 = 0,
+    pkt_bytes: Vec<u8> = [],
+    released_pkts: Vec<frame.Token> = [],
+    watch_pkt: Option<frame.Token> = .None,
+    watch_released_at_flush: Vec<bool> = [],
+}
+
+priv layer RecSpyHost(st: std.sync.Shared<std.sync.Mutex<RecSpyState>>): Host needs { Host } {
+    fn now_ticks() -> u64 { st.with_mutex { s => s.now_ticks } }
+    fn read_video_packet(_token: frame.Token, mut dst: [u8]) -> u64 {
+        let src = st.with_mutex { s => s.pkt_bytes.clone() }
+        if src.is_empty() || src.len() > dst.len() { return 0 }
+        for i in 0..src.len() { dst[i] = src[i] }
+        src.len()
+    }
+    ..
+}
+
+priv layer RecSpySurfaces(st: std.sync.Shared<std.sync.Mutex<RecSpyState>>): Surfaces {
+    fn alloc_bank(_bank: u16, _slots: u16, _w: u32, _h: u32, _f: frame.PixelFormat, _c: frame.ColorInfo) fails { SurfaceError } {}
+    fn free_bank(_bank: u16) fails { SurfaceError } {}
+    fn activate(_t: frame.Token) fails { SurfaceError } { st.with_mutex { mut s => s.active_surfaces += 1 } }
+    fn deactivate(_t: frame.Token) fails { SurfaceError } { st.with_mutex { mut s => s.active_surfaces = s.active_surfaces.saturating_sub(1) } }
+    fn unbind(_t: frame.Token) fails { SurfaceError } { st.with_mutex { mut s => s.active_surfaces = s.active_surfaces.saturating_sub(1) } }
+    fn alias_external(_d: frame.Token, _s: frame.Token) fails { SurfaceError } {}
+    fn stride(_t: frame.Token, _p: u32) -> u32 fails { SurfaceError } { 0 }
+    fn read_plane(_t: frame.Token, _p: u32, mut _px: [u8]) fails { SurfaceError } {}
+    fn write_plane(_t: frame.Token, _p: u32, _px: [u8], _pitch: u32) fails { SurfaceError } {}
+    fn ring_offer(_i: u32, _pid: u64, _tk: [u8], _b: u16, _sl: u16) fails { Fault } {}
+    fn open_gpu(_c: str, _s: str) -> compositor.Engine fails { Fault } { fail fault("unused") }
+    fn stats(_g: compositor.Engine) -> GpuStats fails { compositor.Error } { fail .Disabled }
+    fn reset_device() -> bool { false }
+}
+
+priv layer RecSpyVideo(st: std.sync.Shared<std.sync.Mutex<RecSpyState>>, issuer: codec.VideoSession.Issuer): codec.VideoEncoder {
+    fn capabilities() -> codec.Capabilities fails { codec.Error } { fail .Disabled }
+    fn open(_c: codec.VideoConfig) -> codec.VideoSession fails { codec.Error } {
+        let slot = st.with_mutex { mut s =>
+            s.open_now += 1
+            if s.open_now > s.max_open { s.max_open = s.open_now }
+            let id = s.next_slot
+            s.next_slot += 1
+            id
+        }
+        codec.VideoSession.mint(issuer, slot, 1)
+    }
+    fn submit(mut _s: codec.VideoSession, _surf: frame.SurfaceDesc, opts: codec.SubmitOptions) fails { codec.Error } {
+        let bp = st.with_mutex { mut s =>
+            s.saw_force.push(opts.force_keyframe)
+            if s.submit_bp { s.submit_bp = false; true }
+            else if s.submit_bp_left > 0 { s.submit_bp_left -= 1; true }
+            else { false }
+        }
+        if bp { fail .Backpressure }
+    }
+    fn poll(mut _s: codec.VideoSession) -> Option<frame.PacketDesc> fails { codec.Error } {
+        let none: Option<frame.PacketDesc> = .None
+        let (bp, pkt) = st.with_mutex { mut s =>
+            s.poll_calls += 1
+            if s.release_on_poll.take() is .Some(rt) { s.released.push(rt) }
+            if s.poll_bp { s.poll_bp = false; (true, none) }
+            else if !s.queued.is_empty() { (false, s.queued.try_remove(0)) }
+            else { (false, none) }
+        }
+        if bp { fail .Backpressure }
+        pkt
+    }
+    fn release_packet(_t: frame.Token) {}
+    fn request_keyframe(mut _s: codec.VideoSession) fails { codec.Error } {}
+    fn set_bitrate(mut _s: codec.VideoSession, _k: u32) fails { codec.Error } {}
+    fn set_gpu_load_hint(mut _s: codec.VideoSession, _h: codec.GpuLoadHint) fails { codec.Error } {}
+    fn flush(mut _s: codec.VideoSession) fails { codec.Error } {
+        let bp = st.with_mutex { mut s =>
+            s.flush_calls += 1
+            if s.watch_pkt is .Some(w) {
+                s.watch_released_at_flush.push(s.released_pkts.contains(w))
+            }
+            if s.flush_bp_left > 0 { s.flush_bp_left -= 1; true } else { false }
+        }
+        if bp { fail .Backpressure }
+    }
+    fn close(move s: codec.VideoSession) {
+        st.with_mutex { mut x => x.closes += 1; x.open_now = x.open_now.saturating_sub(1) }
+        s.abandon()
+    }
+}
+
+priv layer RecSpyCodecs(st: std.sync.Shared<std.sync.Mutex<RecSpyState>>): Codecs needs { codec.VideoEncoder } {
+    fn open_video(c: codec.VideoConfig, _sw: bool, _lim: u32) -> codec.VideoSession fails { codec.Error } {
+        codec.VideoEncoder.open(c)?
+    }
+    fn video_tag(_s: codec.VideoSession) -> u32 { 2u32 }
+    fn abort_video(move s: codec.VideoSession) {
+        st.with_mutex { mut x => x.aborts += 1; x.open_now = x.open_now.saturating_sub(1) }
+        s.abandon()
+    }
+    fn reopen_video(tag: u32, c: codec.VideoConfig, _sw: bool, _lim: u32) -> codec.VideoSession fails { codec.Error } {
+        let should_fail = st.with_mutex { mut x =>
+            x.reopens += 1
+            x.last_tag = tag
+            x.open_at_reopen = x.open_now
+            x.active_at_reopen = x.active_surfaces
+            if x.reopen_fail { x.reopen_fail = false; true } else { false }
+        }
+        if should_fail { fail .Fault }
+        codec.VideoEncoder.open(c)?
+    }
+    fn released_surface(_s: codec.VideoSession) -> Option<frame.Token> {
+        st.with_mutex { mut x => if x.released.is_empty() { .None } else { x.released.try_remove(0) } }
+    }
+    fn wait_surface(_s: codec.VideoSession, _ms: u32) -> bool { false }
+    fn last_status(_s: codec.VideoSession) -> i32 { 0 }
+    fn hardware_accelerated(_s: codec.VideoSession) -> Option<bool> { .None }
+    fn encoder_provider(_s: codec.VideoSession) -> str { "" }
+    fn set_load_protected(_s: codec.VideoSession, _protected: bool) {}
+    fn needs_restart(status: i32) -> bool { status == -2 }
+    fn invalid_session_status() -> i32 { -2 }
+    fn release_video_packet(t: frame.Token) {
+        st.with_mutex { mut x => x.released_pkts.push(t) }
+    }
+    fn open_audio(_c: codec.AudioConfig) -> codec.AudioSession fails { codec.Error } { fail .Disabled }
+    fn priming_frames(_s: codec.AudioSession) -> u32 { 0 }
+    fn submit_pcm(mut _s: codec.AudioSession, _x: [f32], _f: u32, _ch: u8, _p: i64, _e: u64) fails { codec.Error } { fail .Disabled }
+    fn release_audio_packet(_t: frame.Token) {}
+    fn camera_allowed() -> bool { false }
+    fn screen_allowed(_w: bool) -> bool { false }
+}
+
+test "close-before-open aborts and frees inflight surfaces; backpressure preserves forced keyframe and retries flush" {
+    let st = std.sync.Shared.new_mutex(RecSpyState {})
+    defer std.sync.Shared.release_mutex(move st)
+    let issuer = codec.VideoSession.Issuer.next()
+    provide { Host.Disabled, RecSpySurfaces(st), RecSpyVideo(st, issuer), RecSpyCodecs(st), reactor.Reactor.Sim(reactor.Faults {}) } {
+        let io = reactor.Reactor.open(reactor.Config {})?
+        defer reactor.Reactor.close(move io)
+        let cf = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move cf)
+        let b = bridge(io.waker(), cf)?
+        defer release_bridge(move b)
+        let route = Router { hub: codec.hub.Hub.new(), audio: Set.new() }
+        let rate = mediatime.Rate.new(30, 1)?
+        let cfg = codec.VideoConfig.h264(320, 180, rate)
+        let sid = subscribe(mut route, cfg, PROGRAM)?
+        let e = encoder_at(cfg, sid, sink_bank(PROGRAM), false, true)?
+        defer dispose(move e)
+        e.rec.managed = true
+        e.rec.owner_id = "program"
+        assert e.rec.reopen_tag == 2u32
+
+        // 1. Steady-state submit Backpressure keeps a managed encoder Healthy, drops via
+        //    submit_live (releasing the surface), and preserves the single bp.force_next latch.
+        bp_accepted(mut e.bp, 1)
+        let wait_us = 0u64
+        st.with_mutex { mut x => x.submit_bp = true }
+        let t1 = target(mut e)?
+        assert submit_live(mut e, t1.target_token, 0, 100, 1, true, false, mut wait_us)? == .Dropped
+        assert (e.rec.phase is .Healthy) && e.bp.force_next && e.pool.live() == 0 && take_bp_drops(mut e) == 1
+        let t2 = target(mut e)?
+        assert submit_live(mut e, t2.target_token, 100, 100, 1, false, false, mut wait_us)? == .Accepted
+        let t3 = target(mut e)?
+        assert submit_live(mut e, t3.target_token, 200, 100, 1, false, false, mut wait_us)? == .Accepted
+        assert !e.bp.force_next && e.pool.live() == 2 && e.inflight.len() == 2
+        let forces = st.with_mutex { x => x.saw_force.clone() }
+        assert forces.len() == 3 && forces[0] && forces[1] && !forces[2]
+
+        // 2. Poll Backpressure does not fault the encoder.
+        st.with_mutex { mut x => x.poll_bp = true }
+        collect(b, mut route, mut e, false)?
+        assert e.rec.phase is .Healthy
+
+        // 3. Flush Backpressure drains ready packets and retries flush until Ok.
+        let pkt = frame.PacketDesc { token: frame.Token.new(9, 1, 1), len: 4, pts: 100, dts: 100, duration: 100, epoch: 1, kind: .Key, track: 0 }
+        st.with_mutex { mut x => x.flush_bp_left = 1; x.queued.push(pkt) }
+        collect(b, mut route, mut e, true)?
+        assert (e.rec.phase is .Healthy) && (st.with_mutex { x => x.flush_calls }) == 2
+
+        // 4. open_replacement_session aborts old session and releases all 2 inflight surfaces BEFORE reopen_video.
+        assert open_replacement_session(mut e, false) is .Ok(_)
+        let (max_open, open_at, active_at, aborts, tag) = st.with_mutex { x =>
+            (x.max_open, x.open_at_reopen, x.active_at_reopen, x.aborts, x.last_tag)
+        }
+        assert max_open == 1 && open_at == 0 && active_at == 0 && aborts == 1 && tag == 2u32
+        assert e.pool.live() == 0 && e.inflight.is_empty() && e.rec.need_session_idr && e.bp.force_next && !e.bp.started && e.hw_dirty
+
+        // 5. finish_encoder_dead aborts the session and releases inflight surfaces.
+        let t4 = target(mut e)?
+        assert submit_live(mut e, t4.target_token, 300, 100, 1, true, false, mut wait_us)? == .Accepted
+        assert e.pool.live() == 1
+        let ledger = RecoveryLedger {}
+        finish_encoder_dead(b, mut ledger, mut e, false, 1, 0, "done")
+        assert (e.rec.phase is .Dead) && e.video.is_none() && e.pool.live() == 0 && e.inflight.is_empty()
+        assert (st.with_mutex { x => x.aborts == 2 && x.open_now == 0 && x.active_surfaces == 0 })
+    }
+}
+
+test "consumerless waiting encoder parks dead and revives past 15 s; stream header clear fires without active stream" {
+    let st = std.sync.Shared.new_mutex(RecSpyState {})
+    defer std.sync.Shared.release_mutex(move st)
+    let issuer = codec.VideoSession.Issuer.next()
+    let sec = mediatime.TICKS_PER_SEC
+    provide { Host.Disabled, RecSpySurfaces(st), RecSpyVideo(st, issuer), RecSpyCodecs(st), reactor.Reactor.Sim(reactor.Faults {}) } {
+        provide { RecSpyHost(st) } {
+            let io = reactor.Reactor.open(reactor.Config {})?
+            defer reactor.Reactor.close(move io)
+            let cf = std.sync.Shared.new_mutex(CoverFrames {})
+            defer std.sync.Shared.release_mutex(move cf)
+            let b = bridge(io.waker(), cf)?
+            defer release_bridge(move b)
+            let route = Router { hub: codec.hub.Hub.new(), audio: Set.new(), stream: 1 }
+            let rate = mediatime.Rate.new(30, 1)?
+            let cfg = codec.VideoConfig.h264(320, 180, rate)
+            let sid = subscribe(mut route, cfg, PROGRAM)?
+            assert sid == 1
+            let e = encoder_at(cfg, sid, sink_bank(PROGRAM), false, true)?
+            e.rec.managed = true
+            e.rec.owner_id = "stream"
+            e.rec.stream_track = .Some(0u64)
+            let encs: Vec<Encoder> = [move e]
+            defer Vec.drain_with(move encs) { move enc => dispose(move enc) }
+            let rs = RecoveryState {}
+
+            // R2-1: fault at t=1 s while streaming fails attempt 1 and enters .Waiting backoff (attempts=1).
+            st.with_mutex { mut x => x.now_ticks = sec; x.reopen_fail = true }
+            let d_on = Demand { running: true, live_tracks: 1u64 }
+            d_on.stream_starts[0] = 1
+            record_encoder_fault(mut encs[0], true, true, false, 0, "boom")
+            step_recovery(b, mut route, mut rs, mut encs, false, 0, 0, 30, d_on, false, false, false)?
+            assert (encs[0].rec.phase is .Waiting) && encs[0].rec.retry.active && encs[0].rec.retry.attempts == 1 && encs[0].video.is_none()
+            assert b.notes.try_recv() is .Ok(.Warning { .. })
+            assert b.notes.try_recv().is_err()
+
+            // Stream stops at t=2 s: consumerless .Waiting parks .Dead, clears RetryBudget, and emits StreamVideoFailed.
+            st.with_mutex { mut x => x.now_ticks = 2 * sec }
+            let d_off = Demand { running: true }
+            d_off.stream_starts[0] = 1
+            step_recovery(b, mut route, mut rs, mut encs, false, 0, 0, 30, d_off, false, false, false)?
+            assert (encs[0].rec.phase is .Dead) && !encs[0].rec.retry.active && encs[0].rec.retry.attempts == 0
+            assert !encs[0].rec.need_session_idr && encs[0].rec.revive_deadline == 0 && encs[0].rec.stream_failed_sent
+            assert b.notes.try_recv() is .Ok(.StreamVideoFailed { track: 0, .. })
+            assert b.notes.try_recv().is_err()
+
+            // Restart at t=25 s (> 15 s window): step_recovery must NOT kill the new stream; revive_stream_encoders revives it.
+            st.with_mutex { mut x => x.now_ticks = 25 * sec }
+            let d_restart = Demand { running: true, live_tracks: 1u64 }
+            d_restart.stream_starts[0] = 2
+            step_recovery(b, mut route, mut rs, mut encs, false, 0, 0, 30, d_restart, false, false, false)?
+            assert b.notes.try_recv().is_err()
+            revive_stream_encoders(b, mut rs, mut encs, d_restart, d_off, false)
+            assert (encs[0].rec.phase is .AwaitingKey) && encs[0].video.is_some()
+            assert !encs[0].rec.stream_failed_sent && encs[0].rec.need_session_idr && encs[0].bp.force_next
+            assert b.notes.try_recv().is_err()
+
+            // R2-2: shared encoder dying with no stream active still emits StreamVideoFailed;
+            // revive_encoder resets stream_failed_sent so a second death emits it again.
+            encs[0].rec.file_index = .Some(0u64)
+            encs[0].rec.owner_id = "program"
+            finish_encoder_dead(b, mut rs.rec, mut encs[0], false, 1, 0, "rec-die-1")
+            assert encs[0].rec.stream_failed_sent
+            assert b.notes.try_recv() is .Ok(.StreamVideoFailed { track: 0, .. })
+            assert revive_encoder(mut encs[0], 2, true, false) is .Ok(_)
+            assert !encs[0].rec.stream_failed_sent
+            finish_encoder_dead(b, mut rs.rec, mut encs[0], false, 1, 0, "rec-die-2")
+            assert encs[0].rec.stream_failed_sent
+            assert b.notes.try_recv() is .Ok(.StreamVideoFailed { track: 0, .. })
+
+            // During split (active=true, take_ending=true), a .Waiting recording encoder stays .Waiting.
+            assert revive_encoder(mut encs[0], 2, true, false) is .Ok(_)
+            record_encoder_fault(mut encs[0], true, true, false, 3, "split-fault")
+            step_recovery(b, mut route, mut rs, mut encs, true, 1, 3, 30, d_off, true, false, false)?
+            assert (encs[0].rec.phase is .Waiting) && encs[0].rec.retry.active && !encs[0].rec.stream_failed_sent
+            while b.notes.try_recv().is_ok() {}
+
+            // R2-2: begin_take_recovery failing to reopen a parked shared encoder without a live stream still emits StreamVideoFailed.
+            let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"T","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"b","kind":"test_pattern"}],"scenes":[{"id":"m","items":[{"source":"b"}]}]}"#)?
+            st.with_mutex { mut x => x.reopen_fail = true }
+            begin_take_recovery(b, mut rs, mut encs, [], setup, route, 2, false, d_off)
+            assert (encs[0].rec.phase is .Dead) && encs[0].rec.stream_failed_sent
+            let saw_svf = false
+            while b.notes.try_recv() is .Ok(msg) {
+                if msg is .StreamVideoFailed { track: 0, .. } { saw_svf = true }
+            }
+            assert saw_svf
+
+            // Dynamic per-destination stream profile on vertical gets its bank's track (not track 1)
+            // and replay_bit=0, while the base vertical encoder gets track 1 and replay_bit!=0.
+            let vsetup = isocast.proto.parse_setup(r#"{"version":1,"name":"T","canvas":{"width":320,"height":180,"fps":30},"vertical":{"width":180,"height":320,"fps":30},"sources":[{"id":"b","kind":"test_pattern"}],"scenes":[{"id":"m","items":[{"source":"b"}]}]}"#)?
+            let lencs = Vec.new_linear<Encoder>()
+            defer Vec.drain_with(move lencs) { move enc => dispose(move enc) }
+            lencs.push_linear(encoder_at(cfg, 4, sink_bank(EXTRA), true, true)?)
+            lencs.push_linear(encoder_at(cfg, 2, sink_bank(PORTRAIT), true, true)?)
+            lencs.push_linear(encoder_at(cfg, 3, sink_bank(WARM + 6), true, true)?)
+            let lviews = [
+                View { width: 320, height: 180, source: "b" },
+                View { width: 180, height: 320, canvas: "vertical", stream: true },
+                View { width: 180, height: 320, canvas: "vertical", stream: true },
+            ]
+            label_encoders(mut lencs, lviews, vsetup, route)
+            assert lencs[0].rec.is_source_iso && lencs[0].rec.file_index == .Some(1u64)
+            assert lencs[1].rec.stream_track == .Some(1u64) && lencs[1].rec.replay_bit == canvas_bit_for(vsetup, "vertical") && !lencs[1].rec.is_source_iso
+            assert lencs[2].rec.stream_track == .Some(5u64) && lencs[2].rec.replay_bit == 0u16 && lencs[2].rec.owner_id == "vertical-track-5-stream"
+            let d_vrep = Demand { running: true, replaying: true, replay_mask: canvas_bit_for(vsetup, "vertical") }
+            assert encoder_has_live_consumer(lencs[1], d_vrep) && !encoder_has_live_consumer(lencs[2], d_vrep)
+        }
+    }
+}
+
+test "poll keeps latched forced keyframe, drain_ready_prefix skips rec_needs_resume_pkt, and flush retry dispatches acks" {
+    let st = std.sync.Shared.new_mutex(RecSpyState {})
+    defer std.sync.Shared.release_mutex(move st)
+    let issuer = codec.VideoSession.Issuer.next()
+    provide { Host.Disabled, RecSpySurfaces(st), RecSpyVideo(st, issuer), RecSpyCodecs(st), reactor.Reactor.Sim(reactor.Faults {}) } {
+        provide { RecSpyHost(st) } {
+            let io = reactor.Reactor.open(reactor.Config {})?
+            defer reactor.Reactor.close(move io)
+            let cf = std.sync.Shared.new_mutex(CoverFrames {})
+            defer std.sync.Shared.release_mutex(move cf)
+            let b = bridge(io.waker(), cf)?
+            defer release_bridge(move b)
+            let route = Router { hub: codec.hub.Hub.new(), audio: Set.new() }
+            let rate = mediatime.Rate.new(30, 1)?
+            let cfg = codec.VideoConfig.h264(320, 180, rate)
+            let sid = subscribe(mut route, cfg, PROGRAM)?
+            let e = encoder_at(cfg, sid, sink_bank(PROGRAM), false, true)?
+            defer dispose(move e)
+            e.rec.managed = true
+            e.rec.owner_id = "program"
+            e.rec.file_index = .Some(0u64)
+
+            // R2-3: non-recording closed IDR completing .AwaitingKey must not wipe a backpressure-latched bp.force_next.
+            bp_accepted(mut e.bp, 1)
+            let wait_us = 0u64
+            e.rec.phase = .AwaitingKey
+            e.rec.need_session_idr = true
+            e.bp.force_next = false
+            st.with_mutex { mut x =>
+                x.now_ticks = 100
+                x.submit_bp = true
+                x.pkt_bytes = [0u8, 0u8, 0u8, 1u8, 0x65u8]
+            }
+            let t0 = target(mut e)?
+            assert submit_live(mut e, t0.target_token, 0, 100, 1, true, false, mut wait_us)? == .Dropped
+            assert e.bp.force_next && (e.rec.phase is .AwaitingKey)
+            let idr_a = frame.PacketDesc { token: frame.Token.new(9, 1, 1), len: 5, pts: 0, dts: 0, duration: 100, epoch: 1, kind: .Key, track: 2 }
+            st.with_mutex { mut x => x.queued.push(idr_a) }
+            collect(b, mut route, mut e, false)?
+            assert (e.rec.phase is .Healthy) && !e.rec.need_session_idr && e.bp.force_next
+            let t1 = target(mut e)?
+            assert submit_live(mut e, t1.target_token, 100, 100, 1, false, false, mut wait_us)? == .Accepted
+            assert !e.bp.force_next
+            let forces = st.with_mutex { x => x.saw_force.clone() }
+            assert forces.len() == 2 && forces[0] && forces[1]
+
+            // NB-2: flush retry runs dispatch after returns so newly acked packets are released before retrying flush.
+            let old_tok = frame.Token.new(9, 10, 1)
+            let pkt_old = frame.PacketDesc { token: old_tok, len: 5, pts: 100, dts: 100, duration: 100, epoch: 1, kind: .Key, track: 1 }
+            st.with_mutex { mut x => x.queued.push(pkt_old) }
+            collect(b, mut route, mut e, false)?
+            assert b.disk.try_recv().is_ok()
+            assert !(st.with_mutex { x => x.released_pkts.contains(old_tok) })
+            assert b.written.try_push(old_tok)
+            let pkt_new = frame.PacketDesc { token: frame.Token.new(9, 11, 1), len: 5, pts: 200, dts: 200, duration: 100, epoch: 1, kind: .Inter, track: 0 }
+            st.with_mutex { mut x =>
+                x.watch_pkt = .Some(old_tok)
+                x.flush_bp_left = 1
+                x.queued.push(pkt_new)
+            }
+            collect(b, mut route, mut e, true)?
+            let seen = st.with_mutex { x => x.watch_released_at_flush.clone() }
+            assert seen.len() == 2 && !seen[0] && seen[1]
+
+            // NB-1: submit fault while rec_needs_resume_pkt is set skips drain_ready_prefix so a non-IDR is not sent to disk.
+            let rs = RecoveryState {}
+            e.rec.rec_needs_resume_pkt = true
+            e.rec.hold_admission = true
+            let non_idr = frame.PacketDesc { token: frame.Token.new(9, 12, 1), len: 5, pts: 300, dts: 300, duration: 100, epoch: 1, kind: .Inter, track: 1 }
+            let polls_before = st.with_mutex { mut x => x.queued.push(non_idr); x.poll_calls }
+            record_encoder_fault(mut e, true, false, false, 5, "submit-fault")
+            step_one_encoder(b, mut route, mut rs, mut e, true, 1, 5, Demand { running: true }, false, false, false)?
+            let polls_after = st.with_mutex { x => x.poll_calls }
+            assert polls_after == polls_before && b.disk.try_recv().is_err()
+            assert (e.rec.phase is .Waiting) && e.video.is_none()
+
+            // Permanent first-frame backpressure stall on a managed encoder records a retryable
+            // fault (preserving sibling outputs) and releases the surface instead of failing run_media.
+            assert open_replacement_session(mut e, false) is .Ok(_)
+            e.rec.phase = .AwaitingKey
+            st.with_mutex { mut x => x.submit_bp_left = 200 }
+            let ts = target(mut e)?
+            assert submit_live(mut e, ts.target_token, 400, 100, 1, true, false, mut wait_us)? == .Dropped
+            assert (e.rec.phase is .Faulted) && e.pool.live() == 0 && e.bp.force_next
+            assert e.rec.pending_fault is .Some(pf) && pf.retryable && pf.reason.contains("encoder stalled")
+
+            // Post-poll reclaim (p146): a surface enqueued during poll() is reclaimed in the same collect().
+            assert open_replacement_session(mut e, false) is .Ok(_)
+            e.rec.phase = .Healthy
+            e.rec.need_session_idr = false
+            e.rec.backend = "NVENC"
+            assert encoder_label(e) == "NVENC" && status_label(e, 4) == "NVENCSTATUS" && status_label(e, -2) == Host.label(.Status)
+            st.with_mutex { mut x => x.submit_bp_left = 0; x.queued.clear() }
+            let tp = target(mut e)?
+            assert submit_live(mut e, tp.target_token, 500, 100, 1, true, false, mut wait_us)? == .Accepted
+            assert e.pool.live() == 1 && e.inflight.len() == 1
+            st.with_mutex { mut x => x.release_on_poll = .Some(tp.target_token) }
+            collect(b, mut route, mut e, false)?
+            assert e.pool.live() == 0 && e.inflight.is_empty()
+        }
+    }
+}

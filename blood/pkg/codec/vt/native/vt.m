@@ -54,7 +54,7 @@ typedef struct {
 typedef struct {
     VTCompressionSessionRef encoder;
     Settings settings;
-    bool force, constant, has_epoch, has_dts;
+    bool force, constant, has_epoch, has_dts, aborted;
     int64_t decode_lead, last_dts;
     uint64_t epoch, config_epoch;
     OSStatus status;
@@ -705,6 +705,11 @@ int32_t blood_vt_control(uint64_t id, uint32_t op, uint32_t value) {
                 if (!value) atomic_store_explicit(&h->peak_ns, 0, memory_order_relaxed);
                 break;
             }
+            case 5:
+                os_unfair_lock_lock(&bank_lock);
+                s->aborted = true;
+                os_unfair_lock_unlock(&bank_lock);
+                break;
             default: pthread_mutex_unlock(&e->owner); return INVALID;
         }
         os_unfair_lock_lock(&bank_lock);
@@ -722,7 +727,10 @@ void blood_vt_close(uint64_t id) {
         if (!e) return;
         Session *s = e->session;
         atomic_store_explicit(&vt_health[s->slot_idx].id, 0, memory_order_release);
-        VTCompressionSessionCompleteFrames(s->encoder, kCMTimeInvalid);
+        os_unfair_lock_lock(&bank_lock);
+        bool skip_drain = s->aborted || s->status != 0;
+        os_unfair_lock_unlock(&bank_lock);
+        if (!skip_drain) VTCompressionSessionCompleteFrames(s->encoder, kCMTimeInvalid);
         VTCompressionSessionInvalidate(s->encoder);
         CFRelease(s->encoder);
         os_unfair_lock_lock(&bank_lock);

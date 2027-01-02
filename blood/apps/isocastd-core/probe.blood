@@ -49,6 +49,7 @@ priv struct ProbeLoad {
     codec: str, bit_depth: u32, quality: u32,
     rate_mode: str = "quality", bitrate_kbps: u32 = 0, max_kbps: u32 = 0,
     keyint_sec: u32 = 2,
+    iso: bool = false,
 }
 
 priv struct CalibrateOut {
@@ -61,11 +62,13 @@ priv struct CalibrateOut {
 priv enum ProbeCmd {
     Tune { loads: Vec<ProbeLoad>, deadline_us: u64 },
     Calibrate { os: str, deadline_us: u64 },
+    SelfTest { load: ProbeLoad },
 }
 
 priv enum ProbeOut {
     Tune(Probe),
     Calibrate(CalibrateOut),
+    SelfTest(str),
 }
 
 priv fn probe_sleep_us(b: Bridge, us: u64) needs { Host } fails { Fault } {
@@ -289,6 +292,8 @@ priv linear struct ProbeSession {
     timed_end: u64 = 0,
     last_progress: u64 = 0,
     hw: Option<bool> = .None,
+    provider: str = "",
+    has_key: bool = false,
     filled: bool = true,
 }
 
@@ -303,9 +308,11 @@ priv fn close_probe_sessions(move list: Vec<ProbeSession>) needs { codec.VideoEn
 priv fn open_probe_session(b: Bridge, cfg: codec.VideoConfig, fps: u32, bank: u16,
     allow_sw: bool, hw_known: Option<bool>, mut tex_cache: Vec<SynthTex>)
     -> ProbeSession needs { Host, codec.VideoEncoder, Codecs, Surfaces } fails { Fault } {
-    let video = Codecs.open_video(cfg, allow_sw, PROBE_SLOTS.to_u32()) catch {
-        e => fail fault("${Host.label(.Video)} open: $e")
-    }
+    let video = Codecs.open_video(cfg, allow_sw, PROBE_SLOTS.to_u32()) catch { e => {
+        let detail = take_windows_encoder_error()
+        if !detail.is_empty() { fail fault(detail) }
+        fail fault("${Host.label(.Video)} open: $e")
+    } }
     if (try Surfaces.alloc_bank(bank, PROBE_SLOTS.to_u16(), cfg.width, cfg.height, cfg.format, cfg.color)).is_err() {
         codec.VideoEncoder.close(move video)
         fail fault("${Host.label(.Surface)} bank")
@@ -323,8 +330,9 @@ priv fn open_probe_session(b: Bridge, cfg: codec.VideoConfig, fps: u32, bank: u1
     for k in 0..PROBE_SLOTS { free.push_back(k.to_u16()) }
     let duration = std.num.max(1i64, mediatime.TICKS_PER_SEC.to_i64() / std.num.max(1u32, fps).to_i64())
     let hw: Option<bool> = match Codecs.hardware_accelerated(video) { .Some(v) => .Some(v), .None => hw_known }
+    let provider = Codecs.encoder_provider(video)
     ProbeSession { video, config: cfg.clone(), bank, fps: std.num.max(1u32, fps), duration, free, gens,
-        last_progress: micros(), hw, filled }
+        last_progress: micros(), hw, provider, filled }
 }
 
 priv fn drain_probe_session(mut ps: ProbeSession, now: u64) -> bool
@@ -341,6 +349,7 @@ priv fn drain_probe_session(mut ps: ProbeSession, now: u64) -> bool
         let got = try codec.VideoEncoder.poll(mut ps.video)
         match got {
             .Ok(.Some(pkt)) => {
+                if ps.completed == 0 && (pkt.kind is .Key) { ps.has_key = true }
                 if !(pkt.kind is .Config | .Eos) { ps.completed += 1 }
                 ps.bytes += pkt.len
                 Codecs.release_video_packet(pkt.token)
@@ -407,7 +416,12 @@ priv fn try_submit_probe(mut ps: ProbeSession, now: u64) -> bool
 
 priv fn flush_probe_session(b: Bridge, mut ps: ProbeSession)
     needs { Host, codec.VideoEncoder, Codecs, Surfaces } fails { Fault } {
-    let until = micros() + 2000000
+    flush_probe_session_for(b, mut ps, 2000000)?
+}
+
+priv fn flush_probe_session_for(b: Bridge, mut ps: ProbeSession, timeout_us: u64)
+    needs { Host, codec.VideoEncoder, Codecs, Surfaces } fails { Fault } {
+    let until = micros() + timeout_us
     loop {
         if b.halt.load(.Acquire) { fail fault("benchmark: cancelled") }
         let _ = drain_probe_session(mut ps, micros())?
@@ -494,6 +508,7 @@ priv fn run_tune_probe(b: Bridge, loads: [ProbeLoad], deadline_us: u64, require_
         let cfg = configs[i]
         let sw = (caps.video.is_empty() || (cfg.codec is .ProRes && !caps.video.contains(cfg.codec))) && !require_hw
         if sw || !caps.video.contains(cfg.codec) { all_hw = false }
+        set_windows_encoder_role(loads[i].iso)
         let ps = open_probe_session(b, cfg, loads[i].fps, sink_bank(i + 1), sw, .None, mut tex_cache)?
         if ps.hw == .Some(false) { all_hw = false }
         if !ps.filled { all_filled = false }
@@ -712,8 +727,15 @@ priv fn cal_cells(os: str) -> Vec<CalCell> {
     out
 }
 
-priv fn cal_backend_name(os: str) -> str {
-    match os { "macos" => "videotoolbox", "windows" => "mediafoundation", _ => "linux" }
+priv fn cal_backend_name(os: str, provider: str) -> str {
+    if os == "macos" { return "videotoolbox" }
+    match provider {
+        "NVENC" => "nvenc",
+        "VA-API" => "vaapi",
+        "OpenH264 software encoder" => "openh264",
+        "Media Foundation hardware encoder" | "Media Foundation software encoder" => "mediafoundation",
+        _ => if os == "windows" { "mediafoundation" } else { "linux" },
+    }
 }
 
 priv enum CellOutcome {
@@ -750,6 +772,7 @@ priv fn run_cal_cell(b: Bridge, cell: CalCell, os: str, caps: codec.Capabilities
     defer close_probe_sessions(move sessions)
     let hw_flag: Option<bool> = .None
     let hw_mixed = false
+    let cell_backend = ""
     for i in 0..cell.sessions.to_u64() {
         if b.halt.load(.Acquire) { fail fault("benchmark: cancelled") }
         if i > 0 { probe_sleep_us(b, CAL_SESSION_GAP_US)? }
@@ -767,7 +790,11 @@ priv fn run_cal_cell(b: Bridge, cell: CalCell, os: str, caps: codec.Capabilities
         let opened = try open_probe_session(b, cfg, cell.fps, sink_bank(i + 1), allow_sw, known_hw, mut tex_cache)
         match move opened {
             .Ok(ps) => {
-                if i == 0 { hw_flag = ps.hw } else if hw_flag != ps.hw { hw_mixed = true }
+                let sb = cal_backend_name(os, ps.provider)
+                if i == 0 { hw_flag = ps.hw; cell_backend = sb } else {
+                    if hw_flag != ps.hw { hw_mixed = true }
+                    if cell_backend != sb { cell_backend = "mixed" }
+                }
                 sessions.push_linear(move ps)
             },
             .Err(e) => {
@@ -776,7 +803,11 @@ priv fn run_cal_cell(b: Bridge, cell: CalCell, os: str, caps: codec.Capabilities
                     // EnableHardwareAcceleratedVideoEncoder may still pick hardware; leave selection unknown.
                     let retry = try open_probe_session(b, cfg, cell.fps, sink_bank(i + 1), true, .None, mut tex_cache)
                     if move retry is .Ok(ps) {
-                        if i == 0 { hw_flag = ps.hw } else if hw_flag != ps.hw { hw_mixed = true }
+                        let sb = cal_backend_name(os, ps.provider)
+                        if i == 0 { hw_flag = ps.hw; cell_backend = sb } else {
+                            if hw_flag != ps.hw { hw_mixed = true }
+                            if cell_backend != sb { cell_backend = "mixed" }
+                        }
                         sessions.push_linear(move ps)
                         continue
                     }
@@ -870,7 +901,7 @@ priv fn run_cal_cell(b: Bridge, cell: CalCell, os: str, caps: codec.Capabilities
     }
     let row = isocast.proto.object([
         ("resource", isocast.proto.string(if cell.live { "live_encoder" } else { "recording_writer" })),
-        ("backend", isocast.proto.string(cal_backend_name(os))),
+        ("backend", isocast.proto.string(if cell_backend.is_empty() { cal_backend_name(os, "") } else { cell_backend })),
         ("evidence", isocast.proto.string(evidence)),
         ("rate_control", isocast.proto.string(if cell.live { "constant_bitrate" } else { "constant_quality" })),
         ("quality", if cell.live { .Null } else { isocast.proto.value(70u32) }),
@@ -925,8 +956,7 @@ priv fn run_calibrate_probe(b: Bridge, os: str, deadline_us: u64, require_hw: bo
     needs { Host, codec.VideoEncoder, Codecs, Surfaces } fails { Fault } {
     let caps = codec.VideoEncoder.capabilities() ?? fail fault("calibration: encoder discovery unavailable")
     let out = CalibrateOut {}
-    let backend = cal_backend_name(os)
-    out.notes.push("encoders ($backend): synthetic camera-like frames; completed-picture counter deltas over a steady interval after a 0.25 s warm-up. Recording cells use constant quality 70; the live cell uses H.264 at $CAL_LIVE_KBPS kb/s constant bitrate. Only fit cells on videotoolbox may back capacity")
+    out.notes.push("")
     out.notes.push("graphics: offscreen compositor timing is not measured by this build")
     let cells = cal_cells(os)
     let tex_cache: Vec<SynthTex> = []
@@ -972,6 +1002,13 @@ priv fn run_calibrate_probe(b: Bridge, os: str, deadline_us: u64, require_hw: bo
             },
         }
     }
+    let seen_backends: Vec<str> = []
+    for row in out.encoders {
+        let rb = isocast.proto.text(row, "backend", "")
+        if !rb.is_empty() && !seen_backends.contains(rb) { seen_backends.push(rb) }
+    }
+    let note_backend = if seen_backends.is_empty() { cal_backend_name(os, "") } else { std.text.join(seen_backends, ", ") }
+    out.notes[0] = "encoders ($note_backend): synthetic camera-like frames; completed-picture counter deltas over a steady interval after a 0.25 s warm-up. Recording cells use constant quality 70; the live cell uses H.264 at $CAL_LIVE_KBPS kb/s constant bitrate. Only fit cells on videotoolbox may back capacity"
     // Take the session cap solely from the dedicated open-only probe, never
     // from a cell failure (which may be VRAM/surface allocation or 4K-only),
     // and never below a concurrent count that already succeeded.
@@ -986,6 +1023,55 @@ priv fn run_calibrate_probe(b: Bridge, os: str, deadline_us: u64, require_hw: bo
     out
 }
 
+priv fn run_self_test_probe(b: Bridge, load: ProbeLoad) -> str
+    needs { Host, codec.VideoEncoder, Codecs, Surfaces } fails { Fault } {
+    if is_prores_codec(load.codec) {
+        fail fault("ProRes encoding is only supported on macOS")
+    }
+    let cfg = config_for_probe_load(load)?
+    let bytes = probe_frame_bytes(cfg.width, cfg.height, cfg.format) * PROBE_SLOTS
+    if bytes > PROBE_MAX_SURFACE_BYTES {
+        fail fault("surface budget exceeded for ${load.width}x${load.height}")
+    }
+    let tex_cache: Vec<SynthTex> = []
+    set_windows_encoder_role(false)
+    let ps = open_probe_session(b, cfg, load.fps, sink_bank(1), false, .None, mut tex_cache)?
+    let (_, fallbacks) = take_windows_encoder_meta()
+    let prov = if !ps.provider.is_empty() { ps.provider.clone() } else { Host.label(.Encoder) }
+    let sessions = Vec.new_linear<ProbeSession>()
+    sessions.push_linear(move ps)
+    defer close_probe_sessions(move sessions)
+    let target = 3u64
+    let start = micros()
+    sessions[0].last_progress = start
+    while sessions[0].submitted < target {
+        if b.halt.load(.Acquire) { fail fault("self-test cancelled") }
+        let now = micros()
+        let moved = drain_probe_session(mut sessions[0], now)?
+        let sent = try_submit_probe(mut sessions[0], now)?
+        if !moved && !sent {
+            let stall = if sessions[0].submitted == 0 { BP_FIRST_WAIT_US } else { CAL_ACCEPT_STALL_US }
+            if micros().saturating_sub(sessions[0].last_progress) >= stall {
+                fail fault("encoder accepted no frame during self-test")
+            }
+            let _ = Codecs.wait_surface(sessions[0].video, 1)
+        }
+    }
+    flush_probe_session_for(b, mut sessions[0], 6000000)?
+    if sessions[0].completed < target || sessions[0].bytes == 0 {
+        fail fault("encoder produced ${sessions[0].completed} of $target pictures during self-test")
+    }
+    if !sessions[0].has_key {
+        fail fault("encoder produced no keyframe during self-test")
+    }
+    let why = if fallbacks.is_empty() { "" } else { "; ${std.text.join(fallbacks, "; ")}" }
+    let detail = "${load.width}x${load.height} at ${load.fps} fps: $target encoded ${load.codec} pictures, first IDR present, using $prov$why"
+    isocast.proto.object([
+        ("status", isocast.proto.string("ok")),
+        ("detail", isocast.proto.string(detail)),
+    ]).encode()
+}
+
 priv fn measure_encoders(b: Bridge, setup: isocast.proto.Setup, require_hw: bool)
     needs { Host, codec.VideoEncoder, Codecs, Surfaces } fails { Fault } {
     let cmd = b.probe_cmd.with { mut slot => slot.take() }
@@ -998,6 +1084,10 @@ priv fn measure_encoders(b: Bridge, setup: isocast.proto.Setup, require_hw: bool
         .Some(.Calibrate { os, deadline_us }) => {
             let res = run_calibrate_probe(b, os, deadline_us, require_hw)?
             b.probe_out.with { mut slot => slot = .Some(.Calibrate(res)) }
+        },
+        .Some(.SelfTest { load }) => {
+            let res = run_self_test_probe(b, load)?
+            b.probe_out.with { mut slot => slot = .Some(.SelfTest(res)) }
         },
         .None => {
             // Fallback for direct callers without a ProbeCmd.

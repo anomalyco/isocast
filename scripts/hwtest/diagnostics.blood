@@ -31,7 +31,41 @@ priv fn sensitive(word: str, seeds: [str]) -> bool {
 
 // Only one short line of plain ASCII can enter a cell or an indented
 // diagnostic. Discard whole tokens before stripping Markdown punctuation.
+priv fn is_hresult_token(word: str, seeds: [str]) -> bool {
+    let lower = std.text.ascii_lower_str(word)
+    for seed in seeds {
+        if seed.is_empty() { continue }
+        let id = std.text.ascii_lower_str(seed)
+        if lower == id || (id.len() >= 3 && lower.contains(id)) { return false }
+    }
+    let bytes: [u8] = word
+    let lo = 0u64
+    let hi = bytes.len()
+    while lo < hi && bytes[lo] == '(' { lo += 1 }
+    while hi > lo && (bytes[hi - 1] is ')' | ';' | ',' | '.') { hi -= 1 }
+    if hi - lo != 10 || bytes[lo] != '0' || bytes[lo + 1] != 'x' { return false }
+    for i in (lo + 2)..hi {
+        let b = bytes[i]
+        if !(std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { return false }
+    }
+    true
+}
+
 priv fn clean(raw: str, seeds: [str], cap: u64) -> str {
+    clean_with(raw, seeds, cap, false)
+}
+
+// Strip the engine's `program/<codec>: ` prefix and redundant trailing phrase,
+// keeping exact `0x` + 8-hex-digit HRESULT codes visible in this field only.
+priv fn clean_fallback_reason(why: str, seeds: [str], cap: u64) -> str {
+    let body = if (try std.text.split_once(why, ": ")) is .Ok(p) && p.before.starts_with("program/") {
+        p.after.clone()
+    } else { why.clone() }
+    let trimmed = body.strip_suffix("; recording with Media Foundation software encoder") ?? body
+    clean_with(trimmed, seeds, cap, true)
+}
+
+priv fn clean_with(raw: str, seeds: [str], cap: u64, keep_hresult: bool) -> str {
     if raw.len() > 16384 { return "oversize diagnostic omitted" }
     let line = raw.replace("\r", " ").replace("\n", " ").replace("\t", " ")
     let lower = std.text.ascii_lower_str(line)
@@ -47,7 +81,7 @@ priv fn clean(raw: str, seeds: [str], cap: u64) -> str {
             continue
         }
         let item = ""
-        if sensitive(word, seeds) {
+        if sensitive(word, seeds) && !(keep_hresult && is_hresult_token(word, seeds)) {
             item = "redacted"
             // Paths can contain spaces. Drop unquoted suffixes conservatively.
             if word.contains("/") || word.contains("\\") {
@@ -276,6 +310,134 @@ priv fn vaapi_log(r: Run) -> str needs { std.sys.Fs } {
     let raw = std.sys.Fs.read_text(filename) ?? return ""
     let v = std.json.Value.parse(raw) ?? return ""
     format_vaapi_errors(v, r.seeds)
+}
+// Strictly allowlisted device-check diagnostics: never emits free-form text,
+// device names, identifiers, or filesystem paths.
+priv fn device_source_state(state: str) -> str {
+    match state {
+        "opening" | "running" | "paused" | "off" | "failed" | "waiting_for_permission" => state.clone(),
+        _ => "",
+    }
+}
+
+priv fn device_source_code(code: str) -> str {
+    match code {
+        "permission_required" | "disconnected" | "privacy_blocked" | "unsupported_format" |
+        "source_limit" | "monitor_blocked" | "channel_layout_changed" | "needs_pick" |
+        "app_unsupported" | "app_not_running" => code.clone(),
+        _ => "",
+    }
+}
+
+priv fn signed_digits(s: str) -> bool {
+    let body = s.strip_prefix("-") ?? s
+    !body.is_empty() && body.len() <= 11 && digits(body)
+}
+
+priv fn extract_status_code(raw: str, allow_bare: bool) -> str {
+    let words = raw.split(" ")
+    for i in 0..words.len() {
+        let w = words[i]
+        let tagged = w == "HRESULT" || w == "OSStatus" || w == "va_status" || (allow_bare && w == "status")
+        if tagged && i + 1 < words.len() {
+            let next = words[i + 1].replace(")", "").replace(",", "")
+            if signed_digits(next) { return "status $next" }
+        }
+    }
+    ""
+}
+
+priv fn device_media_reason(raw: str) -> str {
+    let head = ""
+    for phrase in [
+        "MF input surface timeout", "MF backpressure", "MF submit", "MF open", "MF poll",
+        "MF flush", "MF restart", "MF retry", "MF discovery", "MF AAC",
+        "Linux video encoder open", "Linux video encoder submit", "Linux video encoder retry",
+        "Linux video encoder poll", "Linux video encoder flush",
+        "VT open", "VT submit", "VT poll", "VT flush", "VT restart",
+        "D3D11 initialization", "D3D11 unavailable", "D3D11 submit", "D3D11 fence", "D3D11 stats",
+        "embedded D3D11 shaders", "Vulkan unavailable", "Vulkan submit", "Vulkan fence",
+        "Metal unavailable", "Metal submit", "Metal fence",
+        "capture passthrough", "bypass target", "unbind capture", "release generation",
+        "surface pool", "DXGI bank", "activate DXGI", "release DXGI",
+        "invalid render plan", "media deadline queue exhausted", "deadline clock unavailable",
+        "job memory limit", "ISOCAST_METER_SHM", "recording writer queue full",
+        "no compatible encoder", "AAC encoder unavailable", "invalid output frame rate", "invalid frame rate",
+    ] {
+        if raw.contains(phrase) { head = phrase.clone(); break }
+    }
+    let tail = ""
+    for detail in [
+        "Error.Backpressure", "Error.Disabled", "Error.InvalidConfig", "Error.InvalidSession",
+        "Error.InvalidSource", "Error.InvalidToken", "Error.Unsupported", "Error.Overflow",
+        "Error.Fault", "Error.Closed", "Error.TimedOut",
+        "encoder stalled", "all surfaces in flight", "no compatible encoder",
+    ] {
+        if raw.contains(detail) && detail != head { tail = detail.clone(); break }
+    }
+    if tail.is_empty() { tail = extract_status_code(raw, !head.is_empty()) }
+    if !head.is_empty() && !tail.is_empty() { return "$head: $tail" }
+    if !head.is_empty() { return head }
+    if !tail.is_empty() { return tail }
+    diagnostic(raw)
+}
+
+priv fn device_capture_reason(raw: str) -> str {
+    let parts = raw.trim().split(" ")
+    if parts.len() != 3 { return "" }
+    let backend = parts[0]
+    let step = parts[1]
+    let ok_step = if backend == "wgc" {
+        step is "resolve" | "pin" | "item_factory" | "create_item" | "item_size" | "bridge" |
+            "pool_factory" | "create_pool" | "create_session" | "cursor" | "events" | "start"
+    } else if backend == "mf" {
+        step is "activate" | "dxgi" | "reader" | "configure" | "alloc" |
+            "read_req" | "read_cb" | "type_change" | "transfer" | "event"
+    } else { false }
+    if !ok_step { return "" }
+    let hex = parts[2].strip_prefix("0x") ?? return ""
+    if hex.len() != 8 || !is_hex_digits(hex, 8) { return "" }
+    "$backend $step 0x${std.text.ascii_lower_str(hex)}"
+}
+
+priv fn device_stderr_reasons(r: Run) -> (str, str) needs { std.sys.Fs } {
+    let filename = path(r.dir, "stderr.log")
+    let stat = std.sys.Fs.lstat(filename) ?? return ("", "")
+    if !(stat.kind is .File) || stat.len > 8388608 { return ("", "") }
+    let raw = std.sys.Fs.read_text(filename) ?? return ("", "")
+    let lines = raw.split("\n")
+    let media_why = ""
+    let cap_why = ""
+    for i in lines.len().saturating_sub(80)..lines.len() {
+        let line = lines[i].trim()
+        let m = (line.strip_prefix("media: ") ?? "").trim()
+        if !m.is_empty() { media_why = device_media_reason(m) }
+        let c = (line.strip_prefix("capture: ") ?? "").trim()
+        if !c.is_empty() {
+            let parsed = device_capture_reason(c)
+            if !parsed.is_empty() { cap_why = parsed }
+        }
+    }
+    (media_why, cap_why)
+}
+
+priv struct DeviceFailure {
+    saw_running: bool = false,
+    media: str = "",
+    state: str = "",
+    code: str = "",
+    capture: str = "",
+}
+
+priv fn format_device_engine_failure(f: DeviceFailure) -> str {
+    let msg = if f.saw_running { "engine stopped" } else { "engine did not start" }
+    if !f.media.is_empty() { msg.push(": ${f.media}") }
+    let ctx: Vec<str> = []
+    if !f.code.is_empty() { ctx.push("source ${f.code}") }
+    else if !f.state.is_empty() { ctx.push("source ${f.state}") }
+    if !f.capture.is_empty() { ctx.push(f.capture.clone()) }
+    if !ctx.is_empty() { msg.push(" (${std.text.join(ctx, "; ")})") }
+    msg
 }
 priv fn notes(r: Run, problem: str) -> str needs { std.sys.Fs } {
     let out = "    hwprobe: $problem\n"

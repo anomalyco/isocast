@@ -19,7 +19,7 @@
 #include <unistd.h>
 
 /* Flat C ABI. No pointers into a Blood call survive submission. */
-enum { INVALID = -1, DISABLED = -2, SHADER = -3, STALE = -4, FAULT = -5, FORMAT = -6 };
+enum { INVALID = -1, DISABLED = -2, SHADER = -3, STALE = -4, FAULT = -5, FORMAT = -6, DEVICE_LOST = -7 };
 enum { ENGINES = 16, DEPTH = 16, PAGE_DRAWS = 256, LAYERS = 2048, OUTPUTS = 32, MAX_AUX_SURFACES = 512, MAX_DELAY_SLOTS = 1280, CACHE_LIMIT = 64 << 20 };
 enum { STILLS = 128, STILL_LIMIT = 512 << 20, POOLED = 32, POOL_LIMIT = 256 << 20 };
 enum { BGRA = 0, HALF = 2, NV12 = 3, P010 = 4 };
@@ -237,7 +237,7 @@ typedef struct {
     VkPipelineLayout layouts[2];
     VkShaderModule vert, frag, comp;
     VkPipelineCache cache;
-    bool cache_dirty, soft_spec;
+    bool cache_dirty, soft_spec, lost;
     char cache_path[PATH_MAX];
     VkPipeline blends[BLEND_VARIANTS][7], pack[PACK_VARIANTS];
     VkSampler sampler;
@@ -847,8 +847,9 @@ static int export_surface(Engine *e, uint64_t token, uint32_t w, uint32_t h, uin
         VkMemoryGetFdInfoKHR query = { .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
             .memory = b.memory, .handleType = type };
         int fd;
-        rc = FAULT;
-        if (!e->get_fd(e->device, &query, &fd)) {
+        VkResult fr = e->get_fd(e->device, &query, &fd);
+        rc = fr == VK_ERROR_DEVICE_LOST ? (e->lost = true, DEVICE_LOST) : FAULT;
+        if (!fr) {
             BloodDmaImport im = { .width = w, .height = h, .fourcc = fourcc(format), .count = planes, .sync_fd = -1 };
             for (uint32_t i = 0; i < planes; ++i)
                 im.planes[i] = (BloodDmaPlane){ fd, i * pitch * h, pitch, 0, prime ? 0 : b.size };
@@ -866,6 +867,7 @@ int32_t blood_vk_export(uint32_t id, uint32_t gen, uint64_t token, uint32_t w, u
                         uint32_t format, uint32_t prime) {
     Engine *e = lock_engine(id, gen);
     if (!e) return STALE;
+    if (e->lost) return unlock(id, DEVICE_LOST);
     return unlock(id, export_surface(e, token, w, h, format, prime != 0));
 }
 
@@ -1213,7 +1215,7 @@ static void delay_blit(Frame *f, VkImage src, VkImageLayout src_before, VkImageL
                        VkAccessFlags src_out_access, VkPipelineStageFlags src_out_stage,
                        VkImage dst, VkImageLayout dst_before, VkImageLayout dst_after,
                        VkAccessFlags dst_out_access, VkPipelineStageFlags dst_out_stage,
-                       uint32_t w, uint32_t h) {
+                       uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh) {
     if (src_before != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
         image_barrier(f, src, src_before, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                       src_in_access, VK_ACCESS_TRANSFER_READ_BIT, src_in_stage, VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -1227,12 +1229,13 @@ static void delay_blit(Frame *f, VkImage src, VkImageLayout src_before, VkImageL
                   VK_PIPELINE_STAGE_TRANSFER_BIT);
     VkImageBlit region = {
         .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-        .srcOffsets = { {0, 0, 0}, {(int32_t)w, (int32_t)h, 1} },
+        .srcOffsets = { {0, 0, 0}, {(int32_t)sw, (int32_t)sh, 1} },
         .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-        .dstOffsets = { {0, 0, 0}, {(int32_t)w, (int32_t)h, 1} },
+        .dstOffsets = { {0, 0, 0}, {(int32_t)dw, (int32_t)dh, 1} },
     };
+    VkFilter flt = (sw == dw && sh == dh) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
     vkCmdBlitImage(f->cmd, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                   dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_NEAREST);
+                   dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, flt);
     if (src_after != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
         image_barrier(f, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, src_after,
                       VK_ACCESS_TRANSFER_READ_BIT, src_out_access, VK_PIPELINE_STAGE_TRANSFER_BIT, src_out_stage);
@@ -1462,18 +1465,20 @@ static int compose(Engine *e, Frame *f, const Header *h, const Layer *layers, si
                                VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                                VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                                wtex->canvas, prev_l, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                               VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, p->width, p->height);
+                               VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                               p->width, p->height, p->width, p->height);
                     e->delay_ready[p->delay_write - 1] = true;
                 }
                 if (p->delay_read > 0u) {
                     if (p->delay_read > MAX_DELAY_SLOTS) return INVALID;
                     Canvas *rtex = &e->delays[p->delay_read - 1];
-                    if (!rtex->canvas || !e->delay_ready[p->delay_read - 1] || p->width > rtex->width || p->height > rtex->height) return INVALID;
+                    if (!rtex->canvas || !e->delay_ready[p->delay_read - 1] || !rtex->width || !rtex->height) return INVALID;
                     delay_blit(f, rtex->canvas, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                target->canvas, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                               VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, p->width, p->height);
+                               VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                               rtex->width, rtex->height, p->width, p->height);
                 } else if (p->op[0][3] == 1.0f && p->op[1][3] != 2.0f) {
                     /* Active temporal item with no buffered frame: clear transparent, never leak live. */
                     begin_canvas(f, target, p->width, p->height, NULL, false);
@@ -1483,7 +1488,8 @@ static int compose(Engine *e, Frame *f, const Header *h, const Layer *layers, si
                                VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                                VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                                target->canvas, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                               VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, p->width, p->height);
+                               VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                               p->width, p->height, p->width, p->height);
                 }
                 input = target;
                 continue;
@@ -1640,22 +1646,44 @@ done:
     return rc;
 }
 
+static int vk_err(Engine *e, VkResult r) {
+    if (r == VK_ERROR_DEVICE_LOST) { e->lost = true; return DEVICE_LOST; }
+    return FAULT;
+}
+
+/* Slice fence waits instead of passing UINT64_MAX, looping on VK_TIMEOUT
+ * while healthy. Only VK_ERROR_DEVICE_LOST latches device loss so destroy()
+ * never frees resources while a slow command buffer is still executing. */
+static uint64_t fence_timeout_ns(const Engine *e) {
+    return e->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ?
+        UINT64_C(10000000000) : UINT64_C(2000000000);
+}
+
 /* Retire in queue order, including host writeback. Fence 0 represents a
  * plan that did not submit. A slot cannot be reset while it is in flight. */
 static int retire(Engine *e, uint64_t target, bool wait) {
     if (target > e->stats.submitted) return INVALID;
+    if (e->lost) return DEVICE_LOST;
     while (e->stats.completed < target) {
         Frame *f = &e->frames[e->stats.completed % e->depth];
-        VkResult r = wait ? vkWaitForFences(e->device, 1, &f->fence, VK_TRUE, UINT64_MAX) :
-                            vkGetFenceStatus(e->device, f->fence);
-        if (!wait && r == VK_NOT_READY) return 0;
-        if (r) { ++e->stats.errors; return FAULT; }
+        VkResult r;
+        if (wait) {
+            do {
+                r = vkWaitForFences(e->device, 1, &f->fence, VK_TRUE, fence_timeout_ns(e));
+            } while (r == VK_TIMEOUT && !e->lost);
+            if (e->lost) return DEVICE_LOST;
+        } else {
+            r = vkGetFenceStatus(e->device, f->fence);
+            if (r == VK_NOT_READY) return 0;
+        }
+        if (r) { ++e->stats.errors; return vk_err(e, r); }
         if (f->queries) {
             uint64_t ticks[2];
-            if (vkGetQueryPoolResults(e->device, f->queries, 0, 2, sizeof(ticks), ticks,
-                                      sizeof(uint64_t), VK_QUERY_RESULT_64_BIT)) {
+            VkResult qr = vkGetQueryPoolResults(e->device, f->queries, 0, 2, sizeof(ticks), ticks,
+                                                sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+            if (qr) {
                 ++e->stats.errors;
-                return FAULT;
+                return vk_err(e, qr);
             }
             uint64_t delta = (ticks[1] - ticks[0]) & (UINT64_MAX >> (64 - e->bits));
             e->stats.gpu_ns = (uint64_t)((double)delta * e->props.limits.timestampPeriod);
@@ -1675,7 +1703,7 @@ static int prepare_filters(Engine *e, const CanvasPool *pool) {
         uint32_t w = pool->width[i], h = pool->height[i];
         if (w == c->width && h == c->height) continue;
         if (w > e->limit || h > e->limit) return FORMAT;
-        if (c->view && retire(e, e->stats.submitted, true)) return FAULT;
+        if (c->view) { int rrc = retire(e, e->stats.submitted, true); if (rrc) return rrc; }
         if (!w || !h) drop_canvas(e, c);
         else if (resize_canvas(e, c, w, h)) return FAULT;
     }
@@ -1692,7 +1720,8 @@ static int prepare_delays(Engine *e, const DelaySpec *delays, size_t delay_count
         if (w == c->width && h == c->height) continue;
         if (w > e->limit || h > e->limit) return FORMAT;
         if (c->canvas && !drained) {
-            if (retire(e, e->stats.submitted, true)) return FAULT;
+            int rrc = retire(e, e->stats.submitted, true);
+            if (rrc) return rrc;
             drained = true;
         }
         e->delay_ready[s - 1] = false;
@@ -1709,6 +1738,7 @@ int32_t blood_vk_execute(uint32_t id, uint32_t gen, const Header *h, const Layer
     if (!pool || (stage_count && !stages) || (delay_count && !delays)) return INVALID;
     Engine *e = lock_engine(id, gen);
     if (!e) return STALE;
+    if (e->lost) return unlock(id, DEVICE_LOST);
     /* Idle passthrough/skip plans can retire the pool and delays without a submission. */
     if (!no && !nl && !stage_count) {
         int prc = prepare_filters(e, pool);
@@ -1728,10 +1758,12 @@ int32_t blood_vk_execute(uint32_t id, uint32_t gen, const Header *h, const Layer
     if (!rc) {
         VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
             .commandBufferCount = 1, .pCommandBuffers = &f->cmd };
-        if (vkResetFences(e->device, 1, &f->fence) || vkQueueSubmit(e->queue, 1, &submit, f->fence)) rc = FAULT;
+        VkResult sr = vkResetFences(e->device, 1, &f->fence);
+        if (!sr) sr = vkQueueSubmit(e->queue, 1, &submit, f->fence);
+        if (sr) rc = vk_err(e, sr);
     }
     if (rc) {
-        if (rc == FAULT) ++e->stats.errors;
+        if (rc == FAULT || rc == DEVICE_LOST) ++e->stats.errors;
         release_surfaces(e, f, false);
         return unlock(id, rc);
     }
@@ -1766,12 +1798,12 @@ int32_t blood_vk_stats(uint32_t id, uint32_t gen, Stats *stats) {
     Engine *e = lock_engine(id, gen);
     if (!e) return STALE;
     *stats = e->stats;
-    return unlock(id, 0);
+    return unlock(id, e->lost ? DEVICE_LOST : 0);
 }
 
 static void destroy(Engine *e) {
     if (e->device) {
-        if (retire(e, e->stats.submitted, true)) (void)vkDeviceWaitIdle(e->device);
+        if (!e->lost && retire(e, e->stats.submitted, true) && !e->lost) (void)vkDeviceWaitIdle(e->device);
         vkDestroyCommandPool(e->device, e->commands, NULL);
         for (unsigned i = 0; i < e->depth; ++i) {
             Frame *f = &e->frames[i];
@@ -1793,7 +1825,7 @@ static void destroy(Engine *e) {
         buffer_drop(e, &e->dummy);
         vkDestroySampler(e->device, e->sampler, NULL);
         for (unsigned p = 0; p < PACK_VARIANTS; ++p) vkDestroyPipeline(e->device, e->pack[p], NULL);
-        if (e->cache && e->cache_dirty) cache_save(e, e->cache_path, e->cache);
+        if (e->cache && e->cache_dirty && !e->lost) cache_save(e, e->cache_path, e->cache);
         for (unsigned r = 0; r < BLEND_VARIANTS; ++r)
             for (unsigned i = 0; i < 7; ++i) vkDestroyPipeline(e->device, e->blends[r][i], NULL);
         vkDestroyShaderModule(e->device, e->vert, NULL);
