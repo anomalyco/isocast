@@ -1,7 +1,7 @@
 // macOS global hotkeys: Carbon RegisterEventHotKey (press + release edges,
 // exclusive grabs, zero TCC prompts) plus passive CGEventTap for media_* keys
 // only when Input Monitoring is already granted. Links Carbon/CoreGraphics/
-// CoreFoundation only (never links AppKit; lazy dlopen only for media_*).
+// CoreFoundation only (AppKit is loaded dynamically when needed).
 
 #import <Foundation/Foundation.h>
 #include <Carbon/Carbon.h>
@@ -9,6 +9,7 @@
 #include <CoreGraphics/CoreGraphics.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <pthread.h>
@@ -20,6 +21,8 @@
 #include <time.h>
 
 extern uint64_t blood_ca_now(void);
+extern bool iso_app_active(void);
+extern void iso_app_pump(void);
 
 enum {
     ISO_HK_MAX_KEYS = 256,
@@ -287,7 +290,7 @@ static CGEventRef media_event(CGEventTapProxy proxy, CGEventType type, CGEventRe
 
 static void mac_pump_carbon_on_main(void) {
     if (!pthread_main_np()) return;
-    if (g_entry_count == 0 && !g_tap) return;
+    if (g_entry_count == 0 && !g_tap && !iso_app_active()) return;
     // Drain CFRunLoop sources first (pulls WindowServer Mach messages & CGEventTap).
     for (int i = 0; i < 64; ++i) {
         if (CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, true) != kCFRunLoopRunHandledSource) break;
@@ -303,6 +306,7 @@ static void mac_pump_carbon_on_main(void) {
             ReleaseEvent(ev);
         }
     }
+    if (iso_app_active()) iso_app_pump();
 }
 
 static void mac_clear_on_main(void) {
@@ -491,7 +495,14 @@ static size_t handle_replace(const uint8_t *json, size_t len, uint8_t *dst, size
 static size_t handle_wait(uint8_t *dst, size_t cap) {
     pthread_mutex_lock(&g_mu);
     while (!g_dirty && !g_shutdown) {
-        pthread_cond_wait(&g_cv, &g_mu);
+        // An idle reactor with no bindings can sleep indefinitely. Let it
+        // service application events even when no socket is active.
+        if (iso_app_active()) {
+            struct timespec interval = { .tv_nsec = 250000000 };
+            if (pthread_cond_timedwait_relative_np(&g_cv, &g_mu, &interval) == ETIMEDOUT) break;
+        } else {
+            pthread_cond_wait(&g_cv, &g_mu);
+        }
     }
     bool stop = g_shutdown && !g_dirty;
     if (g_dirty) g_dirty = false;

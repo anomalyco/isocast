@@ -68,39 +68,59 @@ priv fn account_exchange(job: AccountJob) -> AccountReply
     let ready = !secure
     let connected = false
     let eof = false
+    let tls_eof = false
     let sent = 0u64
     let events = [reactor.Event.Timeout; 8]
     let buf = Vec.zeroed_u8(16384)
     defer buf.zeroize()
-    while micros() < due && !eof {
+    while micros() < due && !eof && !tls_eof {
         let count = reactor.Reactor.poll(mut io, 100, mut events) ?? fail bad
         for e in events[0..count] {
             if e is .Connected { .. } { connected = true }
             if e is .Closed { .. } { eof = true }
         }
         if !connected { continue }
-        for _ in 0..8 {
+        let tls_err = false
+        for _ in 0..32 {
+            if tls_eof || tls_err { break }
             let status = reactor.Reactor.read(mut io, fd, mut buf) ?? reactor.IoStatus.Eof
             if status is .Eof { eof = true }
             let .Bytes(n) = status else { break }
-            if secure { tlsx.Tls.feed_rx(mut connections[0], buf[0..n]) ?? fail bad }
-            else { response.push_bytes(buf[0..n]) }
-            if response.len() > 262144 { fail bad }
+            if secure {
+                tlsx.Tls.feed_rx(mut connections[0], buf[0..n]) ?? fail bad
+                // Drain after every feed so multi-record replies cannot fill the
+                // TLS BIO pair or stop early when close_notify arrives together.
+                if ready && !drain_tls_response(mut connections[0], mut buf, mut response, mut tls_eof) {
+                    tls_err = true
+                    break
+                }
+            } else {
+                response.push_bytes(buf[0..n])
+                if response.len() > 262144 { fail bad }
+            }
         }
         if !ready {
             let step = tlsx.Tls.step(mut connections[0]) ?? fail bad
             if step is .Closed { fail bad }
             ready = step is .Ready
         }
-        if secure && ready {
-            for _ in 0..8 {
-                let n = tlsx.Tls.read(mut connections[0], mut buf) ?? fail bad
-                if n == 0 { break }
-                response.push_bytes(buf[0..n])
-                if response.len() > 262144 { fail bad }
+        if secure && ready && !tls_eof && !tls_err {
+            if !drain_tls_response(mut connections[0], mut buf, mut response, mut tls_eof) {
+                tls_err = true
             }
         }
-        if !response.is_empty() && account_response(job.serial, response, eof) is .Some(reply) { return reply }
+        if tls_err {
+            // Keep a complete framed response (Content-Length / chunked / 204)
+            // already received before a trailing TLS teardown error.
+            if response.len() <= 262144 && !response.is_empty() &&
+                account_response(job.serial, response, false) is .Some(reply) {
+                return reply
+            }
+            fail bad
+        }
+        let clean_eof = if secure { tls_eof } else { eof }
+        if !response.is_empty() && account_response(job.serial, response, clean_eof) is .Some(reply) { return reply }
+        if eof || tls_eof { break }
         for _ in 0..32 {
             if !flush_queue(mut io, fd, mut output)? { break }
             if secure {
@@ -120,6 +140,36 @@ priv fn account_exchange(job: AccountJob) -> AccountReply
         reactor.Reactor.set_interest(mut io, fd, if output.is_empty() { .Read } else { .ReadWrite }) ?? fail bad
     }
     fail bad
+}
+
+// Returns .Ok(true) to keep reading, .Ok(false) on WANT_READ or clean TLS
+// close_notify (setting `tls_eof`), and .Err(()) on protocol error or overflow.
+priv fn step_tls_read(res: Result<u64, tlsx.Error>, buf: [u8], mut response: Vec<u8>, mut tls_eof: bool) -> Result<bool, ()> {
+    match res {
+        .Ok(0) => .Ok(false),
+        .Ok(n) => {
+            if n > buf.len() || response.len() + n > 262144 {
+                // Mark overflow so the caller never treats a partial body as complete.
+                return .Err(())
+            }
+            response.push_bytes(buf[0..n])
+            .Ok(true)
+        },
+        .Err(.Closed) => { tls_eof = true; .Ok(false) },
+        .Err(_) => .Err(()),
+    }
+}
+
+priv fn drain_tls_response(mut c: tlsx.Conn, mut buf: [u8], mut response: Vec<u8>, mut tls_eof: bool) -> bool
+    needs { tlsx.Tls } {
+    loop {
+        let res = try tlsx.Tls.read(mut c, mut buf)
+        match step_tls_read(res, buf, mut response, mut tls_eof) {
+            .Ok(true) => {},
+            .Ok(false) => return true,
+            .Err(_) => return false,
+        }
+    }
 }
 
 priv fn http_break(data: [u8], start: u64) -> Option<u64> {
@@ -170,7 +220,8 @@ priv fn account_response(serial: u64, data: [u8], eof: bool) -> Option<AccountRe
         loop {
             let end = http_break(data, at) ?? return if inspect_err && eof { .Some(reply) } else { .None }
             let digits = std.text.from_utf8_slice(data[at..end]) ?? return if inspect_err { .Some(reply) } else { .None }
-            let n = std.num.parse_u64_radix(digits, 16) ?? return if inspect_err { .Some(reply) } else { .None }
+            let raw_hex = if (try digits.split_once(";")) is .Ok(p) { p.before } else { digits }
+            let n = std.num.parse_u64_radix(raw_hex.trim(), 16) ?? return if inspect_err { .Some(reply) } else { .None }
             at = end+2
             if n > cap || body.len() + n > cap { return if inspect_err { .Some(reply) } else { .None } }
             if at+n+2 > data.len() { return if inspect_err && eof { .Some(reply) } else { .None } }
@@ -214,4 +265,32 @@ test "HTTP response waits for whole bodies and withholds provider errors" {
     assert pending.status == 400 && pending.body.is_empty() && pending.oauth_error == "authorization_pending"
     let .Some(other) = account_response(8, "HTTP/1.1 400 Bad Request\r\n\r\n{\"error\":\"secret\"}", true) else { assert false; return }
     assert other.status == 400 && other.body.is_empty() && other.oauth_error.is_empty()
+    // Chunk extensions and trailing newline on Twitch's real 400 authorization_pending body.
+    let .Some(ext) = account_response(9, "${headers}2;ext=1\r\n42\r\n0\r\n\r\n", false) else { assert false; return }
+    assert ext.status == 200 && std.bytes.eq(ext.body, b"42")
+    let tw_body = "{\"status\":400,\"message\":\"authorization_pending\"}\n"
+    let tw_raw = "HTTP/1.1 400 Bad Request\r\nContent-Length: ${tw_body.len()}\r\nConnection: close\r\n\r\n$tw_body"
+    let tw_bytes = std.bytes.of_str(tw_raw)
+    // Simulate > 8 small TLS records followed immediately by TLS close_notify (.Err(.Closed)).
+    let acc: Vec<u8> = []
+    let tls_eof = false
+    let pos = 0u64
+    let records = 0u64
+    while pos < tw_bytes.len() {
+        let end = std.num.min(pos + 10, tw_bytes.len())
+        let chunk = tw_bytes[pos..end]
+        assert step_tls_read(.Ok(chunk.len()), chunk, mut acc, mut tls_eof) is .Ok(true)
+        pos = end
+        records += 1
+    }
+    assert records > 8 && !tls_eof
+    assert step_tls_read(.Err(.Closed), [], mut acc, mut tls_eof) is .Ok(false)
+    assert tls_eof
+    let .Some(tw_reply) = account_response(10, acc, tls_eof) else { assert false; return }
+    assert tw_reply.status == 400 && tw_reply.oauth_error == "authorization_pending"
+    // Protocol error returns .Err(()) without setting tls_eof; overflow is rejected.
+    let bad_eof = false
+    assert step_tls_read(.Err(.Protocol), [], mut acc, mut bad_eof) is .Err(_) && !bad_eof
+    let big = Vec.zeroed_u8(262144)
+    assert step_tls_read(.Ok(1), b"x", mut big, mut bad_eof) is .Err(_)
 }
