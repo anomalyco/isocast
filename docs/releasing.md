@@ -541,9 +541,18 @@ an Apple ID app-specific password. Rotate it once the hosted run works:
    commit and run it on a test Mac with a desktop session, on a real monitor
    if there is one:
 
+   When `scripts/release-payload.sh` is `rust`:
+
    ```sh
    scripts/remote-build.sh build --to DIR isocastd isocast isocast-rune
    scripts/motion.sh --live --bin DIR --out DIR/live
+   ```
+
+   When `scripts/release-payload.sh` is `blood` (or pass `--payload blood`):
+
+   ```sh
+   blood/build-all.sh --only isocastd --only ctl --only isocast-ui --out DIR
+   scripts/motion.sh --live --bin DIR --out DIR/live --allow-untimed
    ```
 
    It opens the app for about 40 seconds with an engine of its own and exits 3
