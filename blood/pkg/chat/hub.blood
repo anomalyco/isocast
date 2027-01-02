@@ -10,25 +10,34 @@ pub struct Page {
 }
 
 priv struct Slot { priv event: Option<Event>, priv size: u64 }
-priv struct Recent { priv site: Site, priv id: str }
-
 /// Share one producer. Cursors belong to readers, so idle readers hold no memory here.
 pub struct Hub {
     priv capacity: u64, priv slots: Vec<Slot>, priv last: u64, priv floor: u64, priv bytes: u64,
-    priv recent: Vec<Recent>, priv next_id: u64, priv pin: Option<Message>,
+    priv recent: Vec<str>, priv recent_set: std.BTreeSet<str>, priv next_id: u64, priv pin: Option<Message>,
 }
 
 pub fn Hub.new(capacity: u64) -> Hub {
     Hub { capacity: std.num.clamp(capacity, 1, 10000), slots: [], last: 0, floor: 0, bytes: 0,
-          recent: [], next_id: 0, pin: .None }
+          recent: [], recent_set: std.BTreeSet.new<str>(), next_id: 0, pin: .None }
+}
+
+priv fn recent_key(site: Site, id: str) -> str {
+    match site {
+        .Twitch => "t:$id",
+        .YouTube => "y:$id",
+        .Kick => "k:$id",
+        .X => "x:$id",
+        .Custom(name) => "c:${name.len()}:$name:$id",
+    }
 }
 
 priv fn remember(mut h: Hub, site: Site, id: str) -> bool {
     if id.is_empty() { return true }
-    for r in h.recent { if r.site == site && r.id == id { return false } }
-    let key = Recent { site: site.clone(), id: id.clone() }
+    let key = recent_key(site, id)
+    if !h.recent_set.insert(key.clone()) { return false }
     if h.recent.len() < h.capacity { h.recent.push(key) } else {
-        h.recent[h.next_id] = key
+        let evicted = std.mem.replace(mut h.recent[h.next_id], key)
+        let _ = h.recent_set.remove(evicted)
         h.next_id = (h.next_id + 1) % h.capacity
     }
     true
@@ -146,29 +155,67 @@ pub fn Hub.unpin(mut h: Hub) -> bool {
     h.push(.Unpin { seq: 0, site: m.site, channel: m.channel, message_id: m.id, ts_ms: m.ts_ms }).is_some()
 }
 
-priv fn matches_site(q: Query, site: Site) -> bool {
-    if q.sites.is_empty() { return true }
-    for s in q.sites { if s == site { return true } }
-    false
+priv const SITE_TWITCH: u8 = 1
+priv const SITE_YOUTUBE: u8 = 2
+priv const SITE_KICK: u8 = 4
+priv const SITE_X: u8 = 8
+
+priv struct SiteFilter {
+    any: bool = true,
+    mask: u8 = 0,
+    custom: std.BTreeSet<str> = std.BTreeSet.new<str>(),
+}
+
+priv fn SiteFilter.from_sites(sites: [Site]) -> SiteFilter {
+    if sites.is_empty() { return SiteFilter { any: true } }
+    let f = SiteFilter { any: false }
+    for s in sites {
+        match s {
+            .Twitch => f.mask |= SITE_TWITCH,
+            .YouTube => f.mask |= SITE_YOUTUBE,
+            .Kick => f.mask |= SITE_KICK,
+            .X => f.mask |= SITE_X,
+            .Custom(name) => { let _ = f.custom.insert(name.clone()) },
+        }
+    }
+    f
+}
+
+priv fn SiteFilter.matches(f: SiteFilter, site: Site) -> bool {
+    if f.any { return true }
+    match site {
+        .Twitch => (f.mask & SITE_TWITCH) != 0,
+        .YouTube => (f.mask & SITE_YOUTUBE) != 0,
+        .Kick => (f.mask & SITE_KICK) != 0,
+        .X => (f.mask & SITE_X) != 0,
+        .Custom(name) => f.custom.contains(name),
+    }
+}
+
+priv fn entry_for_query(e: Event, include_parts: bool) -> Event {
+    if !include_parts && e is .Chat(m) {
+        .Chat(Message { parts: [], ..m.clone() })
+    } else {
+        e.clone()
+    }
 }
 
 pub fn Hub.read(h: Hub, q: Query) -> Page {
     let limit = std.num.clamp(q.limit, 1, 1000)
+    let filter = SiteFilter.from_sites(q.sites.view_of())
     let page = Page { last_seq: std.num.clamp(q.after, h.floor, h.last) }
     if q.after < h.floor { page.missed = h.floor - q.after }
     if q.after > h.last { page.missed = q.after - h.last }
     let bytes = 0u64
     while page.last_seq < h.last {
         let slot = h.slots[page.last_seq % h.capacity]
-        if slot.event is .Some(e) && (q.include_events || e is .Chat(_)) && matches_site(q, e.header().site) {
+        if slot.event is .Some(e) && (q.include_events || e is .Chat(_)) && filter.matches(e.header().site) {
             if page.entries.len() == limit || bytes + slot.size > 1048576 {
                 page.has_more = true
                 break
             }
             bytes += slot.size
-            if !q.include_parts && e is .Chat(m) {
-                page.entries.push(.Chat(Message { parts: [], ..m.clone() }))
-            } else { page.entries.push(e.clone()) }
+            page.entries.push(entry_for_query(e, q.include_parts))
         }
         page.last_seq += 1
     }
@@ -237,19 +284,20 @@ test "late quotes, evicted pins and same ids on different sites" {
 /// cursor skips older entries; the returned cursor resumes at the live end.
 pub fn Hub.newest(h: Hub, q: Query) -> Page {
     let limit = std.num.clamp(q.limit, 1, 1000)
-    let count = 0u64
+    let filter = SiteFilter.from_sites(q.sites.view_of())
+    let page = Page { last_seq: h.last }
     let bytes = 0u64
     let start = h.last
     while start > h.floor {
         let slot = h.slots[(start-1)%h.capacity]
-        if slot.event is .Some(e) && (q.include_events || e is .Chat(_)) && matches_site(q, e.header().site) {
-            if count == limit || bytes+slot.size > 1048576 { break }
-            count += 1
+        if slot.event is .Some(e) && (q.include_events || e is .Chat(_)) && filter.matches(e.header().site) {
+            if page.entries.len() == limit || bytes + slot.size > 1048576 { break }
             bytes += slot.size
+            page.entries.push(entry_for_query(e, q.include_parts))
         }
         start -= 1
     }
-    let page = h.read(Query { after: start, ..q.clone() })
+    page.entries.reverse()
     page.has_more = start > h.floor
     page
 }
@@ -263,4 +311,18 @@ test "a cursorless read keeps the latest matching messages and resumes at the he
     assert page.entries[0] is .Chat(a) && a.id == "b"
     assert page.entries[1] is .Chat(b) && b.id == "c"
     assert h.read(Query { after: page.last_seq }).entries.is_empty()
+    // Repeated site filters collapse to constant-cost bitmask checks and single-pass misses.
+    let dup: Vec<Site> = []
+    for _ in 0..4096 { dup.push(.Kick) }
+    let miss = h.newest(Query { sites: dup.clone() })
+    assert miss.entries.is_empty() && !miss.has_more && miss.last_seq == 4
+    let miss_read = h.read(Query { after: 0, sites: dup })
+    assert miss_read.entries.is_empty() && !miss_read.has_more && miss_read.last_seq == 4
+    // Deduplication ring evicts old keys once capacity wraps.
+    let ring = Hub.new(2)
+    assert ring.push(sample("k1")) == .Some(1)
+    assert ring.push(sample("k2")) == .Some(2)
+    assert ring.push(sample("k1")).is_none()
+    assert ring.push(sample("k3")) == .Some(3)
+    assert ring.push(sample("k1")) == .Some(4)
 }

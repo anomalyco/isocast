@@ -1,12 +1,10 @@
-// Local clips are pulled by the media worker. Separate readers let the
-// picture and the mixer advance independently, with one picture of lookahead
-// and a short PCM history shared by the program and stream mixers.
+// Local clips are pulled by the media worker. Blocking Media Foundation opens
+// and loop restarts run on detached MTA worker threads with event cancellation
+// so neither the recording loop nor Stop waits on decoder preroll.
 #define WIN32_LEAN_AND_MEAN
 #define COBJMACROS
 #include <windows.h>
 #include <objidl.h>
-#include <wincodec.h>
-#include "../../isocastd-core/native/still.h"
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
@@ -31,7 +29,20 @@ enum {
     CLIP_AUDIO_WIN_MAX_US = 12000,
     CLIP_AUDIO_WIN_MAX_STEPS = 64,
     CLIP_AUDIO_WIN_MAX_BYTES = 4 * 1024 * 1024,
+    CLIP_AUDIO_LOOP_MAX = 96000,
+    CLIP_VLOOP_MAX_SAMPLES = 96000,
+    CLIP_VLOOP_MAX_FRAMES = 32,
+    CLIP_VLOOP_MAX_BYTES = 8 * 1024 * 1024,
+    CLIP_PREFETCH_LEAD_SAMPLES = 24000,
+    CLIP_BG_MAX_RESTARTS = 2,
+    CLIP_SLOW_RESTART_US = 150000,
+    CLIP_MAX_COOLDOWN_US = 4000000,
+    CLIP_OPEN_WAIT_US = 5000000,
     CLIP_HARD_WAIT_US = 1000000,
+    MP4_MAX_TOP_BOXES = 1024,
+    MP4_MAX_CHILD_BOXES = 4096,
+    MP4_MAX_LEAF_BOX = 65536,
+    MP4_ALIGNMENT_HNS = 50000,
 };
 
 static uint64_t clip_now_us(void) {
@@ -40,20 +51,21 @@ static uint64_t clip_now_us(void) {
     return (uint64_t)(n.QuadPart / f.QuadPart) * 1000000u +
            (uint64_t)(n.QuadPart % f.QuadPart) * 1000000u / (uint64_t)f.QuadPart;
 }
+
 // The clip and each MF cursor own a share of one validated disk handle.
 // A delayed MF release must never reach back into the worker's TLS.
 typedef struct {
     HANDLE handle;
-    LONG refs;
+    volatile LONG refs;
+    volatile LONG cancelled;
     int64_t size;
     const WCHAR *name, *mime;
 } ClipFile;
 
 static void release_file(ClipFile *file) {
-    if (!InterlockedDecrement(&file->refs)) {
-        CloseHandle(file->handle);
-        free(file);
-    }
+    if (!file || InterlockedDecrement(&file->refs)) return;
+    CloseHandle(file->handle);
+    free(file);
 }
 
 static bool local_drive(const WCHAR *path) {
@@ -74,8 +86,6 @@ static ClipFile *open_file(const WCHAR *path, const WCHAR *name, const WCHAR *mi
     if (GetFileType(h) != FILE_TYPE_DISK || !GetFileInformationByHandle(h, &info) ||
         (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)) ||
         info.nFileSizeHigh > INT32_MAX) goto fail;
-    // Compare the opened target with the lexical DOS path. A redirected
-    // parent (including a junction to a share) must not change the target.
     DWORD n = GetFinalPathNameByHandleW(h, final, ARRAYSIZE(final), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
     if (!n || n >= ARRAYSIZE(final)) goto fail;
     const WCHAR *disk = !wcsncmp(final, L"\\\\?\\", 4) ? final + 4 : final;
@@ -89,7 +99,7 @@ static ClipFile *open_file(const WCHAR *path, const WCHAR *name, const WCHAR *mi
     ClipFile *file = malloc(sizeof(*file));
     if (!file) goto fail;
     int64_t size = ((int64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow;
-    *file = (ClipFile){h, 1, size, name, mime};
+    *file = (ClipFile){h, 1, 0, size, name, mime};
     return file;
 fail:
     CloseHandle(h);
@@ -133,14 +143,13 @@ static HRESULT STDMETHODCALLTYPE stream_query(IStream *self, REFIID iid, void **
 static HRESULT STDMETHODCALLTYPE stream_read(IStream *self, void *buf, ULONG len, ULONG *read) {
     ClipStream *s = (ClipStream *)self;
     if (read) *read = 0;
+    if (InterlockedCompareExchange(&s->file->cancelled, 0, 0) != 0) return E_ABORT;
     if (!len) return S_OK;
     if (!buf) return STG_E_INVALIDPOINTER;
     AcquireSRWLockExclusive(&s->lock);
     DWORD got = 0;
     HRESULT hr = S_FALSE;
     if (s->pos < s->file->size) {
-        // This synchronous handle waits for completion. Always supply the
-        // offset; neither reader depends on the kernel's file pointer.
         OVERLAPPED at = {0};
         at.Offset = (DWORD)s->pos;
         at.OffsetHigh = (DWORD)(s->pos >> 32);
@@ -211,7 +220,7 @@ static HRESULT STDMETHODCALLTYPE stream_resize(IStream *self, ULARGE_INTEGER siz
 }
 
 static HRESULT STDMETHODCALLTYPE stream_copy(IStream *self, IStream *dst, ULARGE_INTEGER n,
-                                              ULARGE_INTEGER *read, ULARGE_INTEGER *written) {
+                                             ULARGE_INTEGER *read, ULARGE_INTEGER *written) {
     (void)self; (void)dst; (void)n; (void)read; (void)written;
     return E_NOTIMPL;
 }
@@ -231,20 +240,21 @@ static HRESULT STDMETHODCALLTYPE stream_region(IStream *self, ULARGE_INTEGER off
     return E_NOTIMPL;
 }
 
+static IStreamVtbl stream_vtbl = {
+    stream_query, stream_add, stream_release, stream_read, stream_write, stream_seek,
+    stream_resize, stream_copy, stream_commit, stream_revert, stream_region, stream_region,
+    stream_stat, stream_clone
+};
+
 static IStream *new_stream(ClipFile *file, int64_t pos) {
-    static IStreamVtbl methods = {
-        stream_query, stream_add, stream_release, stream_read, stream_write, stream_seek,
-        stream_resize, stream_copy, stream_commit, stream_revert, stream_region, stream_region,
-        stream_stat, stream_clone
-    };
     ClipStream *s = calloc(1, sizeof(*s));
     if (!s) return NULL;
-    s->iface.lpVtbl = &methods;
+    s->iface.lpVtbl = &stream_vtbl;
     s->refs = 1;
-    InitializeSRWLock(&s->lock);
-    InterlockedIncrement(&file->refs);
     s->file = file;
     s->pos = pos;
+    InterlockedIncrement(&file->refs);
+    InitializeSRWLock(&s->lock);
     return &s->iface;
 }
 
@@ -254,18 +264,16 @@ static bool open_reader(ClipFile *file, IMFAttributes *attrs, IMFSourceReader **
     IMFByteStream *bytes = NULL;
     IMFAttributes *meta = NULL;
     bool ok = SUCCEEDED(MFCreateMFByteStreamOnStream(stream, &bytes)) &&
-              SUCCEEDED(IMFByteStream_QueryInterface(bytes, &IID_IMFAttributes, (void **)&meta)) &&
-              SUCCEEDED(IMFAttributes_SetString(meta, &MF_BYTESTREAM_ORIGIN_NAME, file->name)) &&
-              SUCCEEDED(IMFAttributes_SetString(meta, &MF_BYTESTREAM_CONTENT_TYPE, file->mime)) &&
-              SUCCEEDED(MFCreateSourceReaderFromByteStream(bytes, attrs, reader));
+        SUCCEEDED(IMFByteStream_QueryInterface(bytes, &IID_IMFAttributes, (void **)&meta)) &&
+        SUCCEEDED(IMFAttributes_SetString(meta, &MF_BYTESTREAM_ORIGIN_NAME, file->name)) &&
+        SUCCEEDED(IMFAttributes_SetString(meta, &MF_BYTESTREAM_CONTENT_TYPE, file->mime)) &&
+        SUCCEEDED(MFCreateSourceReaderFromByteStream(bytes, attrs, reader));
     if (meta) IMFAttributes_Release(meta);
     if (bytes) IMFByteStream_Release(bytes);
     IStream_Release(stream);
     return ok;
 }
 
-// One outstanding read per track. MF owns a callback reference while the
-// read is pending; a late completion never touches a released clip or TLS.
 typedef struct {
     IMFSourceReaderCallback iface;
     LONG refs;
@@ -281,12 +289,12 @@ static ULONG STDMETHODCALLTYPE retain(IMFSourceReaderCallback *self) {
 }
 
 static ULONG STDMETHODCALLTYPE drop(IMFSourceReaderCallback *self) {
-    Completion *r = (Completion *)self;
-    ULONG n = (ULONG)InterlockedDecrement(&r->refs);
+    Completion *c = (Completion *)self;
+    ULONG n = (ULONG)InterlockedDecrement(&c->refs);
     if (!n) {
-        if (r->sample) IMFSample_Release(r->sample);
-        if (r->ready) CloseHandle(r->ready);
-        free(r);
+        if (c->sample) IMFSample_Release(c->sample);
+        if (c->ready) CloseHandle(c->ready);
+        free(c);
     }
     return n;
 }
@@ -302,31 +310,39 @@ static HRESULT STDMETHODCALLTYPE query(IMFSourceReaderCallback *self, REFIID iid
 
 static HRESULT STDMETHODCALLTYPE complete(IMFSourceReaderCallback *self, HRESULT hr, DWORD stream,
                                           DWORD flags, LONGLONG pts, IMFSample *sample) {
+    Completion *c = (Completion *)self;
     (void)stream;
-    Completion *r = (Completion *)self;
+    c->status = hr;
+    c->flags = flags;
+    c->pts = pts;
+    if (c->sample) IMFSample_Release(c->sample);
+    c->sample = sample;
     if (sample) IMFSample_AddRef(sample);
-    r->status = hr;
-    r->flags = flags;
-    r->pts = pts;
-    r->sample = sample;
-    SetEvent(r->ready);
+    SetEvent(c->ready);
     return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE flushed(IMFSourceReaderCallback *self, DWORD stream) {
-    (void)self;
-    (void)stream;
+    (void)self; (void)stream;
     return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE event(IMFSourceReaderCallback *self, DWORD stream, IMFMediaEvent *e) {
-    (void)self;
-    (void)stream;
-    (void)e;
+    (void)self; (void)stream; (void)e;
     return S_OK;
 }
 
 static IMFSourceReaderCallbackVtbl callbacks = {query, retain, drop, complete, flushed, event};
+
+typedef struct {
+    int64_t delay_hns;
+    int64_t skip_hns;
+} Mp4Edit;
+
+typedef struct {
+    Mp4Edit video;
+    Mp4Edit audio;
+} Mp4Edits;
 
 typedef struct {
     IMFSourceReader *reader;
@@ -334,15 +350,53 @@ typedef struct {
     IMFSample *next;
     int64_t at, last;
     bool eof;
+    bool has_edit;
+    Mp4Edit edit;
+    bool has_rebase;
+    int64_t rebase_hns;
 } Track;
+
 typedef struct {
     UINT w, h, x, y, rows;
     LONG stride;
 } Layout;
 
 typedef struct {
+    int64_t pts;
+    ID3D11Texture2D *tex;
+    UINT w, h;
+    size_t bytes;
+} VLoopFrame;
+
+typedef struct ClipJob {
+    SRWLOCK lock;
+    volatile LONG refs;
+    HANDLE cancel_event;
+    ClipFile *file;
+    bool is_open;
+    bool restart_audio;
+    bool want_audio;
+    bool wav;
+    bool counted_restart;
+    bool cancelled;
+    bool done;
+    bool ok;
+    // Edit list input for restarts, or output for opens
+    bool has_edits;
+    Mp4Edits edits;
+    // Output fields transferred to Clip on media thread once done && ok && !cancelled
+    int64_t length;
+    Layout layout;
+    Track video, audio;
+    uint64_t elapsed_us;
+} ClipJob;
+
+typedef struct {
+    bool open, opening, open_failed, want_audio, wav, has_edits;
+    Mp4Edits edits;
     ClipFile *file;
     Track video, audio;
+    ClipJob *open_job, *v_job, *a_job;
     int64_t length, from, until;
     double speed;
     bool loop, com, mf;
@@ -355,35 +409,96 @@ typedef struct {
     uint64_t audio_win_start, audio_win_us;
     unsigned audio_win_steps;
     size_t audio_win_bytes;
+    bool v_single_frame, v_pass_from_zero, v_pass_incomplete, v_wrap_waiting;
+    uint32_t v_pass_frames;
+    bool vloop_ok, vloop_ready;
+    VLoopFrame *vloop_frames;
+    size_t vloop_count, vloop_cap, vloop_bytes;
+    int vloop_cur_idx;
+    uint64_t v_restart_not_before_us;
+    float *loop_pcm;
+    int64_t loop_filled;
+    bool loop_ready, loop_dirty, audio_started, audio_failed;
+    bool a_reset_pending;
+    int64_t a_reset_pos, a_reset_epoch;
+    uint64_t a_restart_not_before_us;
 } Clip;
+
 static _Thread_local Clip clips[LIMIT];
+static SRWLOCK g_bg_lock = SRWLOCK_INIT;
+static int g_bg_restarts = 0;
 
 static void close_track(Track *t) {
     if (t->next) IMFSample_Release(t->next);
     if (t->reader) IMFSourceReader_Release(t->reader);
     if (t->read) drop(&t->read->iface);
+    *t = (Track){0};
+}
+
+static void job_destroy(ClipJob *j) {
+    close_track(&j->audio);
+    close_track(&j->video);
+    if (j->file) release_file(j->file);
+    if (j->cancel_event) CloseHandle(j->cancel_event);
+    free(j);
+}
+
+static void job_release(ClipJob *j) {
+    if (!j) return;
+    if (InterlockedDecrement(&j->refs) == 0) job_destroy(j);
+}
+
+static void job_cancel_and_release(ClipJob **slot) {
+    ClipJob *j = *slot;
+    if (!j) return;
+    *slot = NULL;
+    AcquireSRWLockExclusive(&j->lock);
+    j->cancelled = true;
+    ReleaseSRWLockExclusive(&j->lock);
+    if (j->cancel_event) SetEvent(j->cancel_event);
+    job_release(j);
+}
+
+static void vloop_free(Clip *c) {
+    for (size_t k = 0; k < c->vloop_count; k++) {
+        if (c->vloop_frames[k].tex) ID3D11Texture2D_Release(c->vloop_frames[k].tex);
+    }
+    free(c->vloop_frames);
+    c->vloop_frames = NULL;
+    c->vloop_count = 0;
+    c->vloop_cap = 0;
+    c->vloop_bytes = 0;
+    c->vloop_cur_idx = -1;
+    c->vloop_ready = false;
+    c->vloop_ok = false;
 }
 
 static void close_clip(Clip *c) {
+    if (c->file) InterlockedExchange(&c->file->cancelled, 1);
+    job_cancel_and_release(&c->open_job);
+    job_cancel_and_release(&c->v_job);
+    job_cancel_and_release(&c->a_job);
+    vloop_free(c);
     if (c->token) blood_dxgi_unbind(c->token);
     if (c->image) ID3D11Texture2D_Release(c->image);
     close_track(&c->audio);
     close_track(&c->video);
     if (c->file) release_file(c->file);
     free(c->pcm);
+    free(c->loop_pcm);
     if (c->mf) MFShutdown();
     if (c->com) CoUninitialize();
     *c = (Clip){0};
+    c->vloop_cur_idx = -1;
 }
 
 void iso_clips_close(void) {
-    for (unsigned i=0; i<LIMIT; i++) close_clip(&clips[i]);
+    for (unsigned i = 0; i < LIMIT; i++) close_clip(&clips[i]);
     blood_dxgi_free_bank(19000);
 }
 
-static bool checked_format(Clip *c, bool video) {
+static bool checked_format_track(Track *t, bool video, Layout *layout_out) {
     IMFMediaType *actual = NULL;
-    Track *t = video ? &c->video : &c->audio;
     DWORD stream = video ? MF_SOURCE_READER_FIRST_VIDEO_STREAM : MF_SOURCE_READER_FIRST_AUDIO_STREAM;
     if (FAILED(IMFSourceReader_GetCurrentMediaType(t->reader, stream, &actual))) return false;
     bool ok = false;
@@ -395,9 +510,9 @@ static bool checked_format(Clip *c, bool video) {
         if (!IsEqualGUID(&sub, &MFVideoFormat_RGB32) || FAILED(IMFMediaType_GetUINT64(actual, &MF_MT_FRAME_SIZE, &size))) goto done;
         // The first decode can report a padded coded size (e.g. 180 to
         // 192 lines). Honor the visible aperture instead of scaling padding.
-        UINT w = (UINT)(size>>32), h = (UINT)size;
-        if (!w || !h || w > 8192 || h > 8192 || (uint64_t)w*h > 16777216) goto done;
-        Layout layout = {w, h, 0, 0, h, -(LONG)(4*w)};
+        UINT w = (UINT)(size >> 32), h = (UINT)size;
+        if (!w || !h || w > 8192 || h > 8192 || (uint64_t)w * h > 16777216) goto done;
+        Layout layout = {w, h, 0, 0, h, -(LONG)(4 * w)};
         if (SUCCEEDED(IMFMediaType_GetUINT32(actual, &MF_MT_DEFAULT_STRIDE, &pitch))) layout.stride = (LONG)pitch;
         MFVideoArea area;
         UINT32 bytes;
@@ -409,9 +524,9 @@ static bool checked_format(Clip *c, bool video) {
             layout.y = (UINT)area.OffsetY.value;
             layout.w = (UINT)area.Area.cx;
             layout.h = (UINT)area.Area.cy;
-            if (layout.x+layout.w > w || layout.y+layout.h > h) goto done;
+            if (layout.x + layout.w > w || layout.y + layout.h > h) goto done;
         }
-        c->layout = layout;
+        if (layout_out) *layout_out = layout;
     } else {
         UINT32 rate, channels;
         if (!IsEqualGUID(&sub, &MFAudioFormat_Float) ||
@@ -424,14 +539,305 @@ done:
     return ok;
 }
 
-static bool open_track(Clip *c, bool video) {
-    Track *t = video ? &c->video : &c->audio;
+// Bounded MP4/QuickTime edit-list reader matching crates/isocast-protocol/src/mp4_edits.rs.
+// Reads only mvhd/mdhd/hdlr/elst headers from the pinned regular file handle,
+// seeking past minf/stbl and capping top-level and child box counts.
+static uint32_t mp4_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static uint64_t mp4_be64(const uint8_t *p) {
+    return ((uint64_t)mp4_be32(p) << 32) | (uint64_t)mp4_be32(p + 4);
+}
+
+static bool mp4_read_exact(ClipFile *file, uint64_t off, uint8_t *dst, size_t n) {
+    if (!file || file->size <= 0 || off > (uint64_t)file->size || n > (uint64_t)file->size - off) return false;
+    size_t pos = 0;
+    while (pos < n) {
+        if (InterlockedCompareExchange(&file->cancelled, 0, 0) != 0) return false;
+        OVERLAPPED at = {0};
+        uint64_t cur = off + pos;
+        at.Offset = (DWORD)cur;
+        at.OffsetHigh = (DWORD)(cur >> 32);
+        DWORD want = (DWORD)min((size_t)65536u, n - pos);
+        DWORD got = 0;
+        if (!ReadFile(file->handle, dst + pos, want, &got, &at) || got == 0) return false;
+        pos += got;
+    }
+    return true;
+}
+
+static bool mp4_read_box_hdr(ClipFile *file, uint64_t at, uint64_t end,
+                             uint8_t kind[4], uint64_t *body_start, uint64_t *box_end) {
+    if (at > end || end - at < 8u) return false;
+    uint8_t hdr[16];
+    if (!mp4_read_exact(file, at, hdr, 8u)) return false;
+    memcpy(kind, hdr + 4, 4);
+    uint32_t sz32 = mp4_be32(hdr);
+    uint64_t size = 0;
+    uint64_t hlen = 8u;
+    if (sz32 == 0u) {
+        size = end - at;
+    } else if (sz32 == 1u) {
+        if (end - at < 16u || !mp4_read_exact(file, at + 8u, hdr + 8, 8u)) return false;
+        size = mp4_be64(hdr + 8);
+        hlen = 16u;
+    } else {
+        size = sz32;
+    }
+    if (size < hlen || size > end - at) return false;
+    *body_start = at + hlen;
+    *box_end = at + size;
+    return true;
+}
+
+static bool mp4_find_moov(ClipFile *file, uint64_t *moov_start, uint64_t *moov_end) {
+    if (!file || file->size < 8) return false;
+    uint64_t len = (uint64_t)file->size;
+    uint64_t at = 0;
+    for (unsigned idx = 0; idx < MP4_MAX_TOP_BOXES && at < len; idx++) {
+        uint8_t kind[4];
+        uint64_t bs = 0, be = 0;
+        if (!mp4_read_box_hdr(file, at, len, kind, &bs, &be)) return false;
+        if (idx == 0 &&
+            memcmp(kind, "ftyp", 4) != 0 && memcmp(kind, "moov", 4) != 0 &&
+            memcmp(kind, "mdat", 4) != 0 && memcmp(kind, "free", 4) != 0 &&
+            memcmp(kind, "skip", 4) != 0 && memcmp(kind, "wide", 4) != 0 &&
+            memcmp(kind, "pnot", 4) != 0) {
+            return false;
+        }
+        if (memcmp(kind, "moov", 4) == 0) {
+            *moov_start = bs;
+            *moov_end = be;
+            return true;
+        }
+        at = be;
+    }
+    return false;
+}
+
+// Returns 1 if found, 0 if missing, -1 on invalid box or budget exhaustion.
+static int mp4_find_child(ClipFile *file, uint64_t at, uint64_t end, const char target[4],
+                          unsigned *budget, uint64_t *out_start, uint64_t *out_end) {
+    while (at < end) {
+        if (*budget == 0) return -1;
+        (*budget)--;
+        uint8_t kind[4];
+        uint64_t bs = 0, be = 0;
+        if (!mp4_read_box_hdr(file, at, end, kind, &bs, &be)) return -1;
+        if (memcmp(kind, target, 4) == 0) {
+            *out_start = bs;
+            *out_end = be;
+            return 1;
+        }
+        at = be;
+    }
+    return 0;
+}
+
+static bool mp4_timescale(const uint8_t *buf, size_t len, uint32_t *out) {
+    if (len < 16u) return false;
+    uint32_t scale = 0;
+    if (buf[0] == 0u) {
+        scale = mp4_be32(buf + 12);
+    } else if (buf[0] == 1u) {
+        if (len < 24u) return false;
+        scale = mp4_be32(buf + 20);
+    } else {
+        return false;
+    }
+    if (scale == 0u) return false;
+    *out = scale;
+    return true;
+}
+
+static bool mp4_ticks_to_hns(uint64_t ticks, uint32_t scale, int64_t *out) {
+    if (scale == 0u) return false;
+    uint64_t q = ticks / (uint64_t)scale;
+    uint64_t r = ticks % (uint64_t)scale;
+    if (q > (uint64_t)(INT64_MAX / 2) / 10000000ULL) return false;
+    uint64_t hns = q * 10000000ULL + (r * 10000000ULL) / (uint64_t)scale;
+    if (hns > (uint64_t)(INT64_MAX / 2)) return false;
+    *out = (int64_t)hns;
+    return true;
+}
+
+static bool mp4_parse_elst(const uint8_t *buf, size_t len, uint32_t movie_scale,
+                           uint32_t media_scale, Mp4Edit *out) {
+    if (len < 8u) return false;
+    uint8_t ver = buf[0];
+    size_t entry_sz = ver == 0u ? 12u : ver == 1u ? 20u : 0u;
+    if (!entry_sz) return false;
+    uint32_t count = mp4_be32(buf + 4);
+    if (count > 64u) count = 64u;
+    Mp4Edit res = {0, 0};
+    for (uint32_t idx = 0; idx < count; idx++) {
+        size_t at = 8u + (size_t)idx * entry_sz;
+        if (at + entry_sz > len) return false;
+        uint64_t dur = 0;
+        int64_t media_time = 0;
+        if (ver == 0u) {
+            dur = (uint64_t)mp4_be32(buf + at);
+            media_time = (int64_t)(int32_t)mp4_be32(buf + at + 4);
+        } else {
+            dur = mp4_be64(buf + at);
+            media_time = (int64_t)mp4_be64(buf + at + 8);
+        }
+        if (media_time == -1) {
+            int64_t add_hns = 0;
+            if (!mp4_ticks_to_hns(dur, movie_scale, &add_hns)) return false;
+            if (res.delay_hns > (INT64_MAX / 2) - add_hns) return false;
+            res.delay_hns += add_hns;
+            continue;
+        }
+        if (media_time < 0) return false;
+        if (!mp4_ticks_to_hns((uint64_t)media_time, media_scale, &res.skip_hns)) return false;
+        break;
+    }
+    *out = res;
+    return true;
+}
+
+static bool mp4_read_edits(ClipFile *file, Mp4Edits *out) {
+    uint64_t moov_s = 0, moov_e = 0;
+    if (!mp4_find_moov(file, &moov_s, &moov_e)) return false;
+    unsigned budget = MP4_MAX_CHILD_BOXES;
+    uint64_t mvhd_s = 0, mvhd_e = 0;
+    if (mp4_find_child(file, moov_s, moov_e, "mvhd", &budget, &mvhd_s, &mvhd_e) != 1) return false;
+    uint8_t mvhd_buf[32];
+    size_t mvhd_len = (size_t)min((uint64_t)sizeof(mvhd_buf), mvhd_e - mvhd_s);
+    uint32_t movie_scale = 0;
+    if (!mp4_read_exact(file, mvhd_s, mvhd_buf, mvhd_len) ||
+        !mp4_timescale(mvhd_buf, mvhd_len, &movie_scale)) return false;
+
+    Mp4Edits res = {{0, 0}, {0, 0}};
+    bool has_v = false, has_a = false;
+    uint64_t at = moov_s;
+    while (at < moov_e) {
+        if (budget == 0) return false;
+        budget--;
+        uint8_t kind[4];
+        uint64_t bs = 0, be = 0;
+        if (!mp4_read_box_hdr(file, at, moov_e, kind, &bs, &be)) return false;
+        at = be;
+        if (memcmp(kind, "trak", 4) != 0) continue;
+
+        uint64_t mdia_s = 0, mdia_e = 0;
+        if (mp4_find_child(file, bs, be, "mdia", &budget, &mdia_s, &mdia_e) != 1) return false;
+        uint64_t hdlr_s = 0, hdlr_e = 0;
+        if (mp4_find_child(file, mdia_s, mdia_e, "hdlr", &budget, &hdlr_s, &hdlr_e) != 1) return false;
+        if (hdlr_e - hdlr_s < 12u) return false;
+        uint8_t hdlr_buf[12];
+        if (!mp4_read_exact(file, hdlr_s, hdlr_buf, 12u)) return false;
+        Mp4Edit *slot = NULL;
+        bool *seen = NULL;
+        if (memcmp(hdlr_buf + 8, "vide", 4) == 0 && !has_v) { slot = &res.video; seen = &has_v; }
+        else if (memcmp(hdlr_buf + 8, "soun", 4) == 0 && !has_a) { slot = &res.audio; seen = &has_a; }
+        else continue;
+
+        uint64_t mdhd_s = 0, mdhd_e = 0;
+        if (mp4_find_child(file, mdia_s, mdia_e, "mdhd", &budget, &mdhd_s, &mdhd_e) != 1) return false;
+        uint8_t mdhd_buf[24];
+        size_t mdhd_len = (size_t)min((uint64_t)sizeof(mdhd_buf), mdhd_e - mdhd_s);
+        uint32_t media_scale = 0;
+        if (!mp4_read_exact(file, mdhd_s, mdhd_buf, mdhd_len) ||
+            !mp4_timescale(mdhd_buf, mdhd_len, &media_scale)) return false;
+
+        uint64_t edts_s = 0, edts_e = 0;
+        int ef = mp4_find_child(file, bs, be, "edts", &budget, &edts_s, &edts_e);
+        if (ef < 0) return false;
+        Mp4Edit te = {0, 0};
+        if (ef == 1) {
+            uint64_t elst_s = 0, elst_e = 0;
+            if (mp4_find_child(file, edts_s, edts_e, "elst", &budget, &elst_s, &elst_e) != 1) return false;
+            size_t elst_len = (size_t)min((uint64_t)MP4_MAX_LEAF_BOX, elst_e - elst_s);
+            uint8_t *elst_buf = malloc(elst_len ? elst_len : 1u);
+            if (!elst_buf) return false;
+            bool ok = elst_len >= 8u && mp4_read_exact(file, elst_s, elst_buf, elst_len) &&
+                      mp4_parse_elst(elst_buf, elst_len, movie_scale, media_scale, &te);
+            free(elst_buf);
+            if (!ok) return false;
+        }
+        *slot = te;
+        *seen = true;
+    }
+    *out = res;
+    return true;
+}
+
+static int64_t hns_to_samples(int64_t hns) {
+    return hns >= 0 ? (hns * 48000 + 5000000) / 10000000
+                    : (hns * 48000 - 5000000) / 10000000;
+}
+
+// Rebase raw Media Foundation timestamps using the MP4 edit list when MF
+// ignored it (Windows 10 / Server 2022), matching crates/isocast-platform-windows/src/media.rs.
+static int64_t track_presentation_hns(Track *t, bool video, int64_t raw_hns) {
+    if (!t->has_edit) return raw_hns;
+    if (!t->has_rebase) {
+        int64_t delay = t->edit.delay_hns;
+        int64_t skip = t->edit.skip_hns;
+        bool applied = false;
+        int64_t eff_skip = 0;
+        if (video) {
+            int64_t diff = raw_hns >= delay ? (raw_hns - delay) : (delay - raw_hns);
+            applied = (diff <= MP4_ALIGNMENT_HNS);
+            eff_skip = 0;
+        } else {
+            int64_t lo = delay - skip - MP4_ALIGNMENT_HNS;
+            int64_t hi = delay + MP4_ALIGNMENT_HNS;
+            applied = (raw_hns >= lo && raw_hns <= hi);
+            eff_skip = skip;
+        }
+        t->rebase_hns = applied ? 0 : (raw_hns + eff_skip - delay);
+        t->has_rebase = true;
+    }
+    return raw_hns - t->rebase_hns;
+}
+
+static bool pull_cancel(Track *t, bool video, Layout *layout_out, uint64_t deadline_us, HANDLE cancel_ev) {
+    DWORD stream = video ? MF_SOURCE_READER_FIRST_VIDEO_STREAM : MF_SOURCE_READER_FIRST_AUDIO_STREAM;
+    for (int k = 0; k < 16 && !t->eof && !t->next; k++) {
+        if (cancel_ev && WaitForSingleObject(cancel_ev, 0) == WAIT_OBJECT_0) return false;
+        uint64_t now = clip_now_us();
+        if (now >= deadline_us) return false;
+        uint64_t rem_ms = (deadline_us - now + 999u) / 1000u;
+        uint64_t cap_ms = cancel_ev ? (uint64_t)(INFINITE - 1u) : 1000u;
+        DWORD wait_ms = rem_ms > cap_ms ? (DWORD)cap_ms : (DWORD)rem_ms;
+        Completion *r = t->read;
+        if (FAILED(IMFSourceReader_ReadSample(t->reader, stream, 0, NULL, NULL, NULL, NULL))) return false;
+        if (cancel_ev) {
+            HANDLE hs[2] = { r->ready, cancel_ev };
+            DWORD wr = WaitForMultipleObjects(2, hs, FALSE, wait_ms);
+            if (wr != WAIT_OBJECT_0) return false;
+        } else {
+            if (WaitForSingleObject(r->ready, wait_ms) != WAIT_OBJECT_0) return false;
+        }
+        if (FAILED(r->status)) return false;
+        DWORD flags = r->flags;
+        LONGLONG pts = r->pts;
+        t->next = r->sample;
+        r->sample = NULL;
+        if ((flags & MF_SOURCE_READERF_ERROR) ||
+            ((flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) && !checked_format_track(t, video, layout_out)) ||
+            pts < -100000000 || pts > (INT64_MAX - 5000000) / 48000) return false;
+        t->eof = (flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0;
+        int64_t pres_hns = track_presentation_hns(t, video, (int64_t)pts);
+        t->at = hns_to_samples(pres_hns);
+    }
+    return t->next || t->eof;
+}
+
+static bool open_track_into(ClipFile *file, Track *t, bool video, int64_t *length_out,
+                            Layout *layout_out, HANDLE cancel_ev) {
     DWORD stream = video ? MF_SOURCE_READER_FIRST_VIDEO_STREAM : MF_SOURCE_READER_FIRST_AUDIO_STREAM;
     IMFAttributes *attrs = NULL;
     IMFMediaType *type = NULL;
     PROPVARIANT length = {0};
     bool ok = false;
+    *t = (Track){0};
     t->last = -1;
+    if (cancel_ev && WaitForSingleObject(cancel_ev, 0) == WAIT_OBJECT_0) return false;
     t->read = calloc(1, sizeof(*t->read));
     if (!t->read) return false;
     t->read->iface.lpVtbl = &callbacks;
@@ -441,14 +847,15 @@ static bool open_track(Clip *c, bool video) {
         FAILED(IMFAttributes_SetUnknown(attrs, &MF_SOURCE_READER_ASYNC_CALLBACK, (IUnknown *)&t->read->iface)) ||
         FAILED(IMFAttributes_SetUINT32(attrs, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE)) ||
         (video && FAILED(IMFAttributes_SetUINT32(attrs, &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE))) ||
-        !open_reader(c->file, attrs, &t->reader) ||
+        !open_reader(file, attrs, &t->reader) ||
         FAILED(IMFSourceReader_SetStreamSelection(t->reader, MF_SOURCE_READER_ALL_STREAMS, FALSE)) ||
         FAILED(IMFSourceReader_SetStreamSelection(t->reader, stream, TRUE)) ||
         FAILED(IMFSourceReader_GetPresentationAttribute(t->reader, MF_SOURCE_READER_MEDIASOURCE, &MF_PD_DURATION, &length)) ||
-        length.vt != VT_UI8 || !length.uhVal.QuadPart || length.uhVal.QuadPart > (INT64_MAX-5000000)/48000 ||
+        length.vt != VT_UI8 || !length.uhVal.QuadPart || length.uhVal.QuadPart > (INT64_MAX - 5000000) / 48000 ||
         FAILED(MFCreateMediaType(&type))) goto done;
-    c->length = (int64_t)((length.uhVal.QuadPart*48000+5000000)/10000000);
-    if (!c->length || FAILED(IMFMediaType_SetGUID(type, &MF_MT_MAJOR_TYPE, video ? &MFMediaType_Video : &MFMediaType_Audio)) ||
+    int64_t len_samples = (int64_t)((length.uhVal.QuadPart * 48000 + 5000000) / 10000000);
+    if (len_samples <= 0 || len_samples > INT64_MAX / 2 ||
+        FAILED(IMFMediaType_SetGUID(type, &MF_MT_MAJOR_TYPE, video ? &MFMediaType_Video : &MFMediaType_Audio)) ||
         FAILED(IMFMediaType_SetGUID(type, &MF_MT_SUBTYPE, video ? &MFVideoFormat_RGB32 : &MFAudioFormat_Float))) goto done;
     if (!video) {
         if (FAILED(IMFMediaType_SetUINT32(type, &MF_MT_AUDIO_NUM_CHANNELS, 2)) ||
@@ -457,14 +864,142 @@ static bool open_track(Clip *c, bool video) {
             FAILED(IMFMediaType_SetUINT32(type, &MF_MT_AUDIO_BLOCK_ALIGNMENT, 8)) ||
             FAILED(IMFMediaType_SetUINT32(type, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 384000))) goto done;
     }
-    if (FAILED(IMFSourceReader_SetCurrentMediaType(t->reader, stream, NULL, type)) || !checked_format(c, video)) goto done;
-    if (!video && !(c->pcm = calloc(CACHE, 2*sizeof(float)))) goto done;
+    if (FAILED(IMFSourceReader_SetCurrentMediaType(t->reader, stream, NULL, type)) ||
+        !checked_format_track(t, video, layout_out)) goto done;
+    if (length_out) *length_out = len_samples;
     ok = true;
 done:
     PropVariantClear(&length);
     if (attrs) IMFAttributes_Release(attrs);
     if (type) IMFMediaType_Release(type);
+    if (!ok) close_track(t);
     return ok;
+}
+
+static DWORD WINAPI clip_job_thread(LPVOID param) {
+    ClipJob *j = (ClipJob *)param;
+    uint64_t t0 = clip_now_us();
+    bool ok = false;
+    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    bool com = SUCCEEDED(hr);
+    bool mf = (com || hr == RPC_E_CHANGED_MODE) && SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_FULL));
+
+    AcquireSRWLockShared(&j->lock);
+    bool cancelled = j->cancelled;
+    ReleaseSRWLockShared(&j->lock);
+
+    if (mf && !cancelled) {
+        uint64_t deadline = clip_now_us() + CLIP_OPEN_WAIT_US;
+        if (j->is_open) {
+            if (!j->wav) {
+                j->has_edits = mp4_read_edits(j->file, &j->edits);
+            }
+            int64_t len = 0;
+            bool vok = true, aok = true;
+            if (!j->wav) {
+                vok = open_track_into(j->file, &j->video, true, &len, &j->layout, j->cancel_event);
+                if (vok) {
+                    j->video.has_edit = j->has_edits;
+                    j->video.edit = j->edits.video;
+                    vok = pull_cancel(&j->video, true, &j->layout, deadline, j->cancel_event);
+                }
+            }
+            if (vok && j->want_audio) {
+                int64_t alen = 0;
+                aok = open_track_into(j->file, &j->audio, false, &alen, NULL, j->cancel_event);
+                if (aok) {
+                    j->audio.has_edit = j->has_edits;
+                    j->audio.edit = j->edits.audio;
+                    aok = pull_cancel(&j->audio, false, NULL, deadline, j->cancel_event);
+                }
+                if (len == 0) len = alen;
+            }
+            ok = vok && aok && len > 0;
+            if (ok) j->length = len;
+        } else if (!j->restart_audio) {
+            ok = open_track_into(j->file, &j->video, true, NULL, &j->layout, j->cancel_event);
+            if (ok) {
+                j->video.has_edit = j->has_edits;
+                j->video.edit = j->edits.video;
+                ok = pull_cancel(&j->video, true, &j->layout, deadline, j->cancel_event);
+            }
+        } else {
+            ok = open_track_into(j->file, &j->audio, false, NULL, NULL, j->cancel_event);
+            if (ok) {
+                j->audio.has_edit = j->has_edits;
+                j->audio.edit = j->edits.audio;
+                ok = pull_cancel(&j->audio, false, NULL, deadline, j->cancel_event);
+            }
+        }
+    }
+
+    uint64_t t1 = clip_now_us();
+    AcquireSRWLockShared(&j->lock);
+    bool dead = j->cancelled || !ok;
+    ReleaseSRWLockShared(&j->lock);
+    if (dead) {
+        ok = false;
+        close_track(&j->video);
+        close_track(&j->audio);
+    }
+    AcquireSRWLockExclusive(&j->lock);
+    j->ok = ok && !j->cancelled;
+    j->elapsed_us = (t1 > t0) ? (t1 - t0) : 0u;
+    j->done = true;
+    ReleaseSRWLockExclusive(&j->lock);
+
+    if (j->counted_restart) {
+        AcquireSRWLockExclusive(&g_bg_lock);
+        if (g_bg_restarts > 0) g_bg_restarts--;
+        ReleaseSRWLockExclusive(&g_bg_lock);
+    }
+    job_release(j);
+    if (mf) MFShutdown();
+    if (com) CoUninitialize();
+    return 0;
+}
+
+static ClipJob *win_bg_submit(const Clip *c, bool is_open, bool restart_audio) {
+    if (!c->file) return NULL;
+    if (!is_open) {
+        AcquireSRWLockExclusive(&g_bg_lock);
+        if (g_bg_restarts >= CLIP_BG_MAX_RESTARTS) {
+            ReleaseSRWLockExclusive(&g_bg_lock);
+            return NULL;
+        }
+        g_bg_restarts++;
+        ReleaseSRWLockExclusive(&g_bg_lock);
+    }
+    ClipJob *j = calloc(1, sizeof(*j));
+    if (!j) goto fail_count;
+    InitializeSRWLock(&j->lock);
+    j->refs = 2; // 1 for media thread, 1 for worker thread
+    j->cancel_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!j->cancel_event) { free(j); goto fail_count; }
+    j->file = c->file;
+    InterlockedIncrement(&j->file->refs);
+    j->is_open = is_open;
+    j->restart_audio = restart_audio;
+    j->want_audio = c->want_audio;
+    j->wav = c->wav;
+    j->has_edits = c->has_edits;
+    j->edits = c->edits;
+    j->counted_restart = !is_open;
+    HANDLE th = CreateThread(NULL, 0, clip_job_thread, j, 0, NULL);
+    if (!th) {
+        j->refs = 0;
+        job_destroy(j);
+        goto fail_count;
+    }
+    CloseHandle(th);
+    return j;
+fail_count:
+    if (!is_open) {
+        AcquireSRWLockExclusive(&g_bg_lock);
+        if (g_bg_restarts > 0) g_bg_restarts--;
+        ReleaseSRWLockExclusive(&g_bg_lock);
+    }
+    return NULL;
 }
 
 static bool upload_bgra(Clip *c, const BYTE *pixels, UINT w, UINT h) {
@@ -486,132 +1021,198 @@ static bool upload_bgra(Clip *c, const BYTE *pixels, UINT w, UINT h) {
     return ok;
 }
 
-extern bool iso_still_valid(const uint8_t *, size_t, bool, uint32_t, uint32_t);
+static uint32_t clip_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
 
-static bool open_still(Clip *c, bool png) {
-    if (c->file->size <= 0 || c->file->size > STILL_MAX_BYTES) return false;
-    DWORD size = (DWORD)c->file->size, got = 0;
-    BYTE *bytes = malloc(size), *pixels = NULL;
-    IWICImagingFactory *factory = NULL;
-    IWICStream *stream = NULL;
-    IWICBitmapDecoder *decoder = NULL;
-    IWICBitmapFrameDecode *frame = NULL;
-    IWICFormatConverter *converter = NULL;
-    GUID format;
-    UINT w, h;
-    uint32_t width, height;
-    bool ok = false;
-    if (!bytes || !ReadFile(c->file->handle, bytes, size, &got, NULL) || got != size ||
-        !still_dimensions(bytes, size, png, &width, &height) ||
-        !iso_still_valid(bytes, size, png, width, height) ||
-        FAILED(CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
-                                &IID_IWICImagingFactory, (void **)&factory)) ||
-        FAILED(IWICImagingFactory_CreateStream(factory, &stream)) ||
-        FAILED(IWICStream_InitializeFromMemory(stream, bytes, size)) ||
-        FAILED(IWICImagingFactory_CreateDecoderFromStream(factory, (IStream *)stream, NULL,
-                                                          WICDecodeMetadataCacheOnDemand, &decoder)) ||
-        FAILED(IWICBitmapDecoder_GetContainerFormat(decoder, &format)) ||
-        !IsEqualGUID(&format, (png ? &GUID_ContainerFormatPng : &GUID_ContainerFormatJpeg)) ||
-        FAILED(IWICBitmapDecoder_GetFrame(decoder, 0, &frame)) ||
-        FAILED(IWICBitmapFrameDecode_GetSize(frame, &w, &h)) || w != width || h != height ||
-        FAILED(IWICImagingFactory_CreateFormatConverter(factory, &converter)) ||
-        FAILED(IWICFormatConverter_Initialize(converter, (IWICBitmapSource *)frame, &GUID_WICPixelFormat32bppBGRA,
-                                              WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom))) goto done;
-    pixels = malloc((size_t)w * h * 4);
-    if (pixels && SUCCEEDED(IWICFormatConverter_CopyPixels(converter, NULL, 4*w, 4*w*h, pixels)))
-        ok = upload_bgra(c, pixels, w, h);
-done:
-    if (converter) IWICFormatConverter_Release(converter);
-    if (frame) IWICBitmapFrameDecode_Release(frame);
-    if (decoder) IWICBitmapDecoder_Release(decoder);
-    if (stream) IWICStream_Release(stream);
-    if (factory) IWICImagingFactory_Release(factory);
-    free(pixels);
-    free(bytes);
-    return ok;
+static bool clip_ascii_prefix_ci(const uint8_t *p, size_t n, const char *lit) {
+    size_t m = strlen(lit);
+    if (n < m) return false;
+    for (size_t i = 0; i < m; ++i) {
+        unsigned char a = p[i];
+        unsigned char b = (unsigned char)lit[i];
+        if (a >= 'A' && a <= 'Z') a = (unsigned char)(a - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return true;
+}
+
+static bool is_still_magic(const uint8_t *p, size_t n, int64_t file_size) {
+    if (n >= 3 && p[0] == 0xFF && p[1] == 0xD8 && p[2] == 0xFF) return true;
+    if (n >= 8 && memcmp(p, "\x89PNG\r\n\x1a\n", 8) == 0) return true;
+    if (n >= 6 && (memcmp(p, "GIF87a", 6) == 0 || memcmp(p, "GIF89a", 6) == 0)) return true;
+    if (n >= 12 && memcmp(p, "RIFF", 4) == 0 && memcmp(p + 8, "WEBP", 4) == 0) return true;
+    if (n >= 26 && p[0] == 'B' && p[1] == 'M' &&
+        p[6] == 0 && p[7] == 0 && p[8] == 0 && p[9] == 0) {
+        uint32_t dib = clip_u32_le(p + 14);
+        if (dib == 12u || dib == 40u || dib == 52u || dib == 56u || dib == 108u || dib == 124u) return true;
+    }
+    if (n >= 4 && ((p[0] == 'I' && p[1] == 'I' && (p[2] == 42 || p[2] == 43) && p[3] == 0) ||
+                   (p[0] == 'M' && p[1] == 'M' && p[2] == 0 && (p[3] == 42 || p[3] == 43)))) return true;
+    if (n >= 4 && memcmp(p, "qoif", 4) == 0) return true;
+    if (n >= 6 && memcmp(p, "8BPS\x00", 5) == 0 && (p[5] == 1 || p[5] == 2)) return true;
+    if (n >= 4 && p[0] == 0x76 && p[1] == 0x2F && p[2] == 0x31 && p[3] == 0x01) return true;
+    if ((n >= 12 && memcmp(p, "\x00\x00\x00\x0cjP  \r\n\x87\n", 12) == 0) ||
+        (n >= 4 && p[0] == 0xFF && p[1] == 0x4F && p[2] == 0xFF && p[3] == 0x51)) return true;
+    if ((n >= 2 && p[0] == 0xFF && p[1] == 0x0A) ||
+        (n >= 12 && memcmp(p, "\x00\x00\x00\x0cJXL \r\n\x87\n", 12) == 0)) return true;
+    if (n >= 3 && p[0] == 'P' && p[1] >= '1' && p[1] <= '7' &&
+        (p[2] == ' ' || p[2] == '\t' || p[2] == '\r' || p[2] == '\n' || p[2] == '#')) return true;
+    if (n >= 8 && memcmp(p, "DDS \x7c\x00\x00\x00", 8) == 0) return true;
+    if ((n >= 10 && memcmp(p, "#?RADIANCE", 10) == 0) ||
+        (n >= 6 && memcmp(p, "#?RGBE", 6) == 0)) return true;
+    if (n >= 12 && memcmp(p + 4, "ftyp", 4) == 0) {
+        static const char *const img_brands[] = {
+            "mif1", "msf1", "heic", "heix", "heim", "heis",
+            "avif", "avis", "jxl ", "jp2 ", "jpx ", "jpm ", NULL
+        };
+        for (size_t k = 0; img_brands[k]; ++k) {
+            if (memcmp(p + 8, img_brands[k], 4) == 0) return true;
+        }
+    }
+    if (n >= 22 && p[0] == 0 && p[1] == 0 && (p[2] == 1 || p[2] == 2) && p[3] == 0) {
+        uint16_t cnt = (uint16_t)((uint16_t)p[4] | ((uint16_t)p[5] << 8));
+        uint32_t img_sz = clip_u32_le(p + 14);
+        uint32_t img_off = clip_u32_le(p + 18);
+        if (cnt >= 1u && cnt <= 64u && p[9] == 0 && img_sz > 0 &&
+            img_off >= 6u + (uint32_t)cnt * 16u &&
+            (int64_t)img_off + (int64_t)img_sz <= file_size) {
+            return true;
+        }
+    }
+    if (n >= 3 && p[0] == 0x1F && p[1] == 0x8B && p[2] == 0x08) return true;
+    size_t off = 0;
+    if (n >= 3 && p[0] == 0xEF && p[1] == 0xBB && p[2] == 0xBF) off = 3;
+    while (off < n && (p[off] == ' ' || p[off] == '\t' || p[off] == '\r' || p[off] == '\n')) ++off;
+    if (clip_ascii_prefix_ci(p + off, n - off, "<svg") ||
+        clip_ascii_prefix_ci(p + off, n - off, "<?xml") ||
+        clip_ascii_prefix_ci(p + off, n - off, "<!doctype") ||
+        clip_ascii_prefix_ci(p + off, n - off, "/* xpm */")) {
+        return true;
+    }
+    return false;
+}
+
+static int clip_poll_open(Clip *c) {
+    if (c->open) return 1;
+    if (c->open_failed || !c->opening || !c->open_job) return -1;
+    ClipJob *j = c->open_job;
+    AcquireSRWLockShared(&j->lock);
+    bool done = j->done;
+    bool ok = j->ok;
+    ReleaseSRWLockShared(&j->lock);
+    if (!done) return 0;
+
+    c->open_job = NULL;
+    c->opening = false;
+    if (!ok) {
+        c->open_failed = true;
+        job_release(j);
+        return -1;
+    }
+    c->has_edits = j->has_edits;
+    c->edits = j->edits;
+    c->length = j->length;
+    c->layout = j->layout;
+    c->video = j->video;
+    j->video = (Track){0};
+    c->audio = j->audio;
+    j->audio = (Track){0};
+    job_release(j);
+
+    if (c->video.reader) {
+        c->v_pass_from_zero = true;
+        if (c->loop && c->length <= CLIP_VLOOP_MAX_SAMPLES) c->vloop_ok = true;
+    }
+    if (c->audio.reader) {
+        c->pcm = calloc(CACHE, 2 * sizeof(float));
+        if (!c->pcm) { c->open_failed = true; return -1; }
+        if (c->loop && c->length <= CLIP_AUDIO_LOOP_MAX) {
+            c->loop_pcm = calloc((size_t)c->length, 2 * sizeof(float));
+            if (!c->loop_pcm) { c->open_failed = true; return -1; }
+        }
+    }
+    c->open = true;
+    return 1;
 }
 
 bool iso_clip_open(uint32_t i, const char *src, size_t n, double speed, bool loop, bool audio) {
     WCHAR path[4096];
     if (i >= LIMIT) return false;
-    if (n == 0) { close_clip(&clips[i]); return false; }
-    if (!src || n < 4 || n > 16384 || memchr(src, 0, n) ||
-        !(speed > 0 && speed <= 8)) return false;
-    int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, src, (int)n, path, ARRAYSIZE(path)-1);
+    Clip *c = &clips[i];
+    // Empty path explicitly closes one slot while leaving all other slots open.
+    if (!src || n == 0) {
+        close_clip(c);
+        return false;
+    }
+    if (n < 4 || n > 16384 || memchr(src, 0, n) || !(speed > 0 && speed <= 8)) return false;
+    int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, src, (int)n, path, ARRAYSIZE(path) - 1);
     if (len < 4 || path[1] != ':' || (path[2] != '\\' && path[2] != '/')) return false;
     path[len] = 0;
     const WCHAR *ext = wcsrchr(path, '.');
-    if (!ext || wcschr(path+2, ':') || !local_drive(path)) return false;
+    if (!ext || wcschr(path + 2, ':') || !local_drive(path)) return false;
     bool wav = !_wcsicmp(ext, L".wav");
-    bool png = !_wcsicmp(ext, L".png");
-    bool still = png || !_wcsicmp(ext, L".jpg") || !_wcsicmp(ext, L".jpeg");
     const WCHAR *name, *mime;
-    if (still && !audio) { name = NULL; mime = NULL; }
-    else if (wav && audio) { name = L"clip.wav"; mime = L"audio/wav"; }
+    if (wav && audio) { name = L"clip.wav"; mime = L"audio/wav"; }
     else if (!_wcsicmp(ext, L".mp4")) { name = L"clip.mp4"; mime = L"video/mp4"; }
     else if (!_wcsicmp(ext, L".mov")) { name = L"clip.mov"; mime = L"video/quicktime"; }
     else if (!_wcsicmp(ext, L".m4v")) { name = L"clip.m4v"; mime = L"video/mp4"; }
     else return false;
-    Clip *c = &clips[i];
+
     close_clip(c);
     c->file = open_file(path, name, mime);
-    if (!c->file) return false;
+    if (!c->file || c->file->size <= 0) {
+        close_clip(c);
+        return false;
+    }
+    uint8_t head[512];
+    DWORD got = 0;
+    DWORD want = (DWORD)min(c->file->size, (int64_t)sizeof(head));
+    OVERLAPPED at = {0};
+    if (!ReadFile(c->file->handle, head, want, &got, &at) || got == 0 ||
+        is_still_magic(head, got, c->file->size)) {
+        close_clip(c);
+        return false;
+    }
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) {
         close_clip(c);
         return false;
     }
     c->com = SUCCEEDED(hr);
-    if (still) {
-        bool ok = open_still(c, png);
-        release_file(c->file);
-        c->file = NULL;
-        if (!ok) close_clip(c);
-        return ok;
-    }
     c->mf = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_FULL));
-    c->speed = speed;
-    c->loop = loop;
-    c->audio_max = -1;
-    if (!c->mf || (!wav && !open_track(c, true)) || (audio && !open_track(c, false))) {
+    if (!c->mf) {
         close_clip(c);
         return false;
     }
+    c->speed = speed;
+    c->loop = loop;
+    c->want_audio = audio;
+    c->wav = wav;
+    c->audio_max = -1;
+    c->vloop_cur_idx = -1;
+    c->open_job = win_bg_submit(c, true, false);
+    if (!c->open_job) {
+        close_clip(c);
+        return false;
+    }
+    c->opening = true;
     return true;
 }
 
 static bool seek(Track *t, int64_t pos) {
     PROPVARIANT v = {0};
     v.vt = VT_I8;
-    v.hVal.QuadPart = pos*10000000/48000;
+    int64_t target_hns = pos * 10000000 / 48000;
+    if (t->has_rebase && pos > 0) {
+        target_hns += t->rebase_hns;
+        if (target_hns < 0) target_hns = 0;
+    }
+    v.hVal.QuadPart = target_hns;
     if (t->next) IMFSample_Release(t->next);
     t->next = NULL;
     t->eof = false;
     return SUCCEEDED(IMFSourceReader_SetCurrentPosition(t->reader, &GUID_NULL, &v));
-}
-
-static bool pull(Clip *c, Track *t, DWORD stream, uint64_t deadline_us) {
-    for (int k=0; k<16 && !t->eof && !t->next; k++) {
-        // Synchronous ReadSample can wait forever on the media thread.
-        // A missed completion must unwind the take so stop can finish.
-        uint64_t now = clip_now_us();
-        if (now >= deadline_us) return false;
-        uint64_t rem_ms = (deadline_us - now + 999u) / 1000u;
-        DWORD wait_ms = rem_ms > 1000u ? 1000u : (DWORD)rem_ms;
-        Completion *r = t->read;
-        if (FAILED(IMFSourceReader_ReadSample(t->reader, stream, 0, NULL, NULL, NULL, NULL)) ||
-            WaitForSingleObject(r->ready, wait_ms) != WAIT_OBJECT_0 || FAILED(r->status)) return false;
-        DWORD flags = r->flags;
-        LONGLONG pts = r->pts;
-        t->next = r->sample;
-        r->sample = NULL;
-        if ((flags & MF_SOURCE_READERF_ERROR) ||
-            ((flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) && !checked_format(c, t == &c->video)) ||
-            pts < -100000000 || pts > (INT64_MAX-5000000)/48000) return false;
-        t->eof = (flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0;
-        t->at = (pts*48000+5000000)/10000000;
-    }
-    return t->next || t->eof;
 }
 
 static void advance(Track *t) {
@@ -635,21 +1236,21 @@ static bool upload(Clip *c, IMFSample *sample, Layout src) {
     } else {
         if (FAILED(IMFMediaBuffer_Lock(buf, &base, NULL, &len))) goto done;
         locked = true;
-        if (llabs((long long)stride)*src.rows > len) goto done;
-        top = stride < 0 ? base-(ptrdiff_t)(src.rows-1)*stride : base;
+        if (llabs((long long)stride) * src.rows > len) goto done;
+        top = stride < 0 ? base - (ptrdiff_t)(src.rows - 1) * stride : base;
     }
     if (!base || !top || (uintptr_t)top < (uintptr_t)base ||
-        (uintptr_t)top-(uintptr_t)base >= len || llabs((long long)stride) < 4*(src.x+src.w) ||
+        (uintptr_t)top - (uintptr_t)base >= len || llabs((long long)stride) < 4 * (src.x + src.w) ||
         llabs((long long)stride) > 65536) goto done;
-    int64_t first = (int64_t)((uintptr_t)top-(uintptr_t)base)+(int64_t)src.y*stride+src.x*4;
-    int64_t last = first+(int64_t)(src.h-1)*stride;
-    if (min(first,last) < 0 || max(first,last)+4*src.w > len) goto done;
-    pixels = malloc((size_t)src.w*src.h*4);
+    int64_t first = (int64_t)((uintptr_t)top - (uintptr_t)base) + (int64_t)src.y * stride + src.x * 4;
+    int64_t last = first + (int64_t)(src.h - 1) * stride;
+    if (min(first, last) < 0 || max(first, last) + 4 * src.w > len) goto done;
+    pixels = malloc((size_t)src.w * src.h * 4);
     if (!pixels) goto done;
-    for (UINT y=0; y<src.h; y++) {
-        BYTE *row = pixels+(size_t)y*src.w*4;
-        memcpy(row, base+first+(ptrdiff_t)y*stride, (size_t)src.w*4);
-        for (UINT x=0; x<src.w; x++) row[x*4+3] = 255;
+    for (UINT y = 0; y < src.h; y++) {
+        BYTE *row = pixels + (size_t)y * src.w * 4;
+        memcpy(row, base + first + (ptrdiff_t)y * stride, (size_t)src.w * 4);
+        for (UINT x = 0; x < src.w; x++) row[x * 4 + 3] = 255;
     }
     ok = upload_bgra(c, pixels, src.w, src.h);
 done:
@@ -672,22 +1273,162 @@ static bool bind_image(Clip *c, uint64_t token, UINT *w, UINT *h) {
     return true;
 }
 
-bool iso_clip_frame(uint32_t i, uint64_t token, uint64_t slot, UINT fps, UINT *w, UINT *h) {
-    if (i >= LIMIT || !fps || !w || !h || slot > UINT32_MAX) return false;
-    Clip *c = &clips[i];
+static void vloop_append(Clip *c, int64_t pts, ID3D11Texture2D *tex, UINT w, UINT h) {
+    if (!c->vloop_ok || c->vloop_ready || !c->v_pass_from_zero || !tex) return;
+    size_t bytes = (size_t)w * (size_t)h * 4u;
+    if (c->vloop_count >= CLIP_VLOOP_MAX_FRAMES ||
+        bytes > CLIP_VLOOP_MAX_BYTES ||
+        c->vloop_bytes + bytes > CLIP_VLOOP_MAX_BYTES) {
+        vloop_free(c);
+        return;
+    }
+    if (c->vloop_count == c->vloop_cap) {
+        size_t ncap = c->vloop_cap ? c->vloop_cap * 2u : 8u;
+        if (ncap > CLIP_VLOOP_MAX_FRAMES) ncap = CLIP_VLOOP_MAX_FRAMES;
+        VLoopFrame *nf = realloc(c->vloop_frames, ncap * sizeof(VLoopFrame));
+        if (!nf) { vloop_free(c); return; }
+        c->vloop_frames = nf;
+        c->vloop_cap = ncap;
+    }
+    ID3D11Texture2D_AddRef(tex);
+    c->vloop_frames[c->vloop_count++] = (VLoopFrame){ pts, tex, w, h, bytes };
+    c->vloop_bytes += bytes;
+}
+
+static void vloop_maybe_seal(Clip *c) {
     Track *t = &c->video;
-    if (!t->reader) return bind_image(c, token, w, h);
-    int64_t pos = (int64_t)((slot+0.5)*48000*c->speed/fps);
-    pos = c->loop ? pos%c->length : min(pos,c->length-1);
-    if (pos < t->last || pos - t->last > 48000) {
-        if (!seek(t, pos)) return false;
-        // Do not hold the last frame of a prior loop during decoder preroll.
-        if (c->image) ID3D11Texture2D_Release(c->image);
-        c->image = NULL;
+    if (!c->loop || !t->eof || !c->image || !c->v_pass_from_zero || c->v_pass_incomplete) return;
+    if (c->v_pass_frames == 1u) {
+        c->v_single_frame = true;
+        vloop_free(c);
+        job_cancel_and_release(&c->v_job);
+        close_track(&c->video);
+        return;
+    }
+    if (c->vloop_ok && c->vloop_count >= 2u) {
+        c->vloop_ready = true;
+        c->vloop_cur_idx = -1;
+        job_cancel_and_release(&c->v_job);
+        close_track(&c->video);
+    }
+}
+
+static void video_maybe_prefetch(Clip *c, int64_t pos, bool sub_frame_loop) {
+    if (!c->loop || sub_frame_loop || c->v_single_frame || c->vloop_ready || c->vloop_ok) return;
+    if (c->v_job || !c->video.reader) return;
+    if (clip_now_us() < c->v_restart_not_before_us) return;
+    int64_t lead = c->length / 2;
+    if (lead > CLIP_PREFETCH_LEAD_SAMPLES) lead = CLIP_PREFETCH_LEAD_SAMPLES;
+    if (!c->video.eof && pos + lead < c->length) return;
+    c->v_job = win_bg_submit(c, false, false);
+}
+
+static int video_try_swap_restart(Clip *c) {
+    if (!c->v_job) {
+        if (clip_now_us() >= c->v_restart_not_before_us) {
+            c->v_job = win_bg_submit(c, false, false);
+        }
+        return 0;
+    }
+    ClipJob *j = c->v_job;
+    AcquireSRWLockShared(&j->lock);
+    bool done = j->done;
+    bool ok = j->ok;
+    uint64_t elapsed = j->elapsed_us;
+    ReleaseSRWLockShared(&j->lock);
+    if (!done) return 0;
+
+    c->v_job = NULL;
+    if (elapsed > CLIP_SLOW_RESTART_US) {
+        uint64_t cd = elapsed > CLIP_MAX_COOLDOWN_US ? CLIP_MAX_COOLDOWN_US : elapsed;
+        c->v_restart_not_before_us = clip_now_us() + cd;
+    }
+    if (!ok) {
+        c->v_restart_not_before_us = clip_now_us() + 2000000u;
+        job_release(j);
+        return -1;
+    }
+    close_track(&c->video);
+    c->video = j->video;
+    j->video = (Track){0};
+    c->layout = j->layout;
+    job_release(j);
+
+    c->v_wrap_waiting = false;
+    c->v_pass_from_zero = true;
+    c->v_pass_frames = 0;
+    c->v_pass_incomplete = false;
+    return 1;
+}
+
+bool iso_clip_frame(uint32_t i, uint64_t token, uint64_t slot, UINT fps, UINT *w, UINT *h) {
+    if (i >= LIMIT || !w || !h || slot > UINT32_MAX) return false;
+    Clip *c = &clips[i];
+    int open_state = clip_poll_open(c);
+    if (token == 0 && fps == 0) {
+        if (open_state == 0) { *w = 3u; return false; }
+        if (open_state < 0) { *w = 4u; return false; }
+        *w = (c->video.reader || c->v_single_frame || c->vloop_ready) ? 0u : 5u;
+        *h = 0u;
+        return true;
+    }
+    if (!fps) return false;
+    if (open_state == 0) { *w = 3u; return false; }
+    if (open_state < 0) { *w = 4u; return false; }
+    if (c->v_single_frame) return bind_image(c, token, w, h);
+
+    double step_samples = 48000.0 * c->speed / (double)fps;
+    int64_t raw_pos = (int64_t)(((double)slot + 0.5) * step_samples);
+    bool sub_frame_loop = c->loop && (double)c->length < step_samples;
+    int64_t pos = (c->loop && !sub_frame_loop) ? (raw_pos % c->length) : min(raw_pos, c->length - 1);
+
+    if (c->vloop_ready) {
+        size_t pick = 0;
+        for (size_t k = 0; k < c->vloop_count; k++) {
+            if (c->vloop_frames[k].pts <= pos) pick = k;
+            else break;
+        }
+        VLoopFrame *vf = &c->vloop_frames[pick];
+        if ((int)pick != c->vloop_cur_idx || !c->image) {
+            if (c->image) ID3D11Texture2D_Release(c->image);
+            ID3D11Texture2D_AddRef(vf->tex);
+            c->image = vf->tex;
+            c->w = vf->w;
+            c->h = vf->h;
+            c->vloop_cur_idx = (int)pick;
+        }
+        return bind_image(c, token, w, h);
+    }
+
+    Track *t = &c->video;
+    if (!t->reader) { *w = 5u; return false; }
+
+    if (c->v_wrap_waiting || pos < t->last) {
+        c->v_wrap_waiting = true;
+        int sr = video_try_swap_restart(c);
+        if (sr <= 0) {
+            if (c->image) return bind_image(c, token, w, h);
+            *w = 3u;
+            return false;
+        }
+    } else if (t->last >= 0 && pos - t->last > 48000) {
+        if (clip_now_us() >= c->v_restart_not_before_us) {
+            uint64_t s0 = clip_now_us();
+            bool sok = seek(t, pos);
+            uint64_t s1 = clip_now_us();
+            if (s1 > s0 && s1 - s0 > CLIP_SLOW_RESTART_US) {
+                uint64_t cd = (s1 - s0) > CLIP_MAX_COOLDOWN_US ? CLIP_MAX_COOLDOWN_US : (s1 - s0);
+                c->v_restart_not_before_us = s1 + cd;
+            }
+            if (!sok) return false;
+            c->v_pass_from_zero = (pos == 0);
+            c->v_pass_frames = 0;
+            c->v_pass_incomplete = false;
+            if (!c->v_pass_from_zero) vloop_free(c);
+        }
     }
     t->last = pos;
-    // Let ordinary advancing catch-up behave as in base; cap only non-advancing
-    // or overly dense pictures and hold the current picture when hit.
+
     uint64_t hard_deadline = clip_now_us() + CLIP_HARD_WAIT_US;
     unsigned excess_steps = 0;
     size_t excess_bytes = 0;
@@ -696,10 +1437,11 @@ bool iso_clip_frame(uint32_t i, uint64_t token, uint64_t slot, UINT fps, UINT *w
     int64_t max_pts = 0;
     IMFSample *best = NULL;
     Layout layout = {0};
+    int64_t best_pts = 0;
     bool ok = true;
     for (int k = 0; k < 256; k++) {
         uint64_t t0 = clip_now_us();
-        if (!pull(c, t, MF_SOURCE_READER_FIRST_VIDEO_STREAM, hard_deadline)) { ok = false; break; }
+        if (!pull_cancel(t, true, &c->layout, hard_deadline, NULL)) { ok = false; break; }
         uint64_t t1 = clip_now_us();
         if (!t->next || (t->at > pos && (best || c->image))) break;
         bool advancing = !has_max_pts || t->at >= max_pts + CLIP_VIDEO_MIN_STEP;
@@ -707,13 +1449,17 @@ bool iso_clip_frame(uint32_t i, uint64_t token, uint64_t slot, UINT fps, UINT *w
             (excess_steps >= CLIP_VIDEO_EXCESS_STEPS ||
              excess_bytes >= CLIP_VIDEO_EXCESS_BYTES ||
              excess_us >= CLIP_VIDEO_EXCESS_US)) {
+            c->v_pass_incomplete = true;
+            vloop_free(c);
             break;
         }
         int64_t accepted_pts = t->at;
         if (best) IMFSample_Release(best);
         best = t->next;
         layout = c->layout;
+        best_pts = accepted_pts;
         t->next = NULL;
+        if (c->v_pass_frames < 2u) c->v_pass_frames++;
         size_t frame_bytes = (size_t)layout.w * (size_t)layout.h * 4u;
         if (advancing) {
             max_pts = accepted_pts;
@@ -724,8 +1470,15 @@ bool iso_clip_frame(uint32_t i, uint64_t token, uint64_t slot, UINT fps, UINT *w
             if (t1 > t0) excess_us += t1 - t0;
         }
     }
-    if (ok && best) ok = upload(c, best, layout);
+    if (ok && best) {
+        ok = upload(c, best, layout);
+        if (ok && c->vloop_ok) vloop_append(c, best_pts, c->image, c->w, c->h);
+    }
     if (best) IMFSample_Release(best);
+    if (ok) {
+        vloop_maybe_seal(c);
+        video_maybe_prefetch(c, pos, sub_frame_loop);
+    }
     return ok && bind_image(c, token, w, h);
 }
 
@@ -773,45 +1526,184 @@ static void pcm_append_stereo(Clip *c, int64_t u_base, const BYTE *src, int64_t 
     }
 }
 
-static bool fill(Clip *c, int64_t raw_pos, uint64_t hard_deadline, bool *discard_exhausted) {
-    Track *t = &c->audio;
-    int64_t target_epoch = c->loop ? (raw_pos / c->length) : 0;
-    int64_t file_pos = c->loop ? (raw_pos % c->length) : raw_pos;
+static void loop_seal(Clip *c) {
+    c->loop_filled = c->length;
+    c->loop_ready = true;
+    job_cancel_and_release(&c->a_job);
+    close_track(&c->audio);
+}
 
-    if (target_epoch > c->audio_epoch) {
-        if (c->until > c->from && target_epoch == c->audio_epoch + 1) {
-            int64_t boundary = target_epoch * c->length;
+static void loop_record_stereo_buf(Clip *c, int64_t file_base, const BYTE *src, int64_t count) {
+    if (!c->loop_pcm || c->loop_ready || c->loop_dirty || !src || count <= 0) return;
+    int64_t f0 = file_base;
+    int64_t f1 = file_base + count;
+    if (f1 <= 0 || f0 >= c->length) return;
+    int64_t copy_from = f0 < 0 ? 0 : f0;
+    int64_t copy_to = f1 > c->length ? c->length : f1;
+    if (copy_to <= c->loop_filled) return;
+    if (copy_from < c->loop_filled) copy_from = c->loop_filled;
+    for (int64_t p = copy_from; p < copy_to; p++) {
+        float lr[2];
+        memcpy(lr, src + (p - f0) * 8, 8);
+        c->loop_pcm[2 * p] = isfinite(lr[0]) ? lr[0] : 0.0f;
+        c->loop_pcm[2 * p + 1] = isfinite(lr[1]) ? lr[1] : 0.0f;
+    }
+    c->loop_filled = copy_to;
+}
+
+static void audio_maybe_prefetch(Clip *c, int64_t raw_pos) {
+    if (!c->loop || c->loop_ready || c->audio_failed || c->a_job || !c->audio.reader) return;
+    if (c->loop_pcm && !c->loop_dirty) return;
+    if (clip_now_us() < c->a_restart_not_before_us) return;
+    int64_t file_pos = raw_pos % c->length;
+    int64_t lead = c->length / 2;
+    if (lead > CLIP_PREFETCH_LEAD_SAMPLES) lead = CLIP_PREFETCH_LEAD_SAMPLES;
+    if (!c->audio.eof && file_pos + lead < c->length) return;
+    c->a_job = win_bg_submit(c, false, true);
+}
+
+static int audio_try_swap_restart(Clip *c, bool keep_cache, int64_t new_epoch, int64_t reset_pos) {
+    if (!c->a_job) {
+        if (clip_now_us() >= c->a_restart_not_before_us) {
+            c->a_job = win_bg_submit(c, false, true);
+        }
+        return 0;
+    }
+    ClipJob *j = c->a_job;
+    AcquireSRWLockShared(&j->lock);
+    bool done = j->done;
+    bool ok = j->ok;
+    uint64_t elapsed = j->elapsed_us;
+    ReleaseSRWLockShared(&j->lock);
+    if (!done) return 0;
+
+    c->a_job = NULL;
+    if (elapsed > CLIP_SLOW_RESTART_US) {
+        uint64_t cd = elapsed > CLIP_MAX_COOLDOWN_US ? CLIP_MAX_COOLDOWN_US : elapsed;
+        c->a_restart_not_before_us = clip_now_us() + cd;
+    }
+    if (!ok) {
+        c->audio_failed = true;
+        close_track(&c->audio);
+        job_release(j);
+        return -1;
+    }
+    if (keep_cache) {
+        if (c->until > c->from && new_epoch == c->audio_epoch + 1) {
+            int64_t boundary = new_epoch * c->length;
             if (boundary > c->until && boundary - c->until <= CACHE / 2) {
                 pcm_zero_range(c, c->until, boundary);
             }
         }
+    } else {
+        c->from = reset_pos;
+        c->until = reset_pos;
+        c->audio_max = reset_pos;
+    }
+    c->audio_epoch = new_epoch;
+    if (c->loop_pcm && !c->loop_ready) {
+        memset(c->loop_pcm, 0, (size_t)c->length * 2u * sizeof(float));
+        c->loop_filled = 0;
+        c->loop_dirty = false;
+    }
+    close_track(&c->audio);
+    c->audio = j->audio;
+    j->audio = (Track){0};
+    job_release(j);
+    c->a_reset_pending = false;
+    return 1;
+}
+
+static bool fill(Clip *c, int64_t raw_pos, uint64_t hard_deadline, bool *discard_exhausted) {
+    Track *t = &c->audio;
+    int64_t target_epoch = c->loop ? (raw_pos / c->length) : 0;
+
+    if (!c->audio_started) {
+        c->audio_started = true;
         c->audio_epoch = target_epoch;
-        if (!seek(t, file_pos)) return false;
+    }
+
+    if (target_epoch > c->audio_epoch) {
+        if (c->loop_pcm && !c->loop_ready && !c->loop_dirty) {
+            while (!c->loop_ready && !*discard_exhausted) {
+                uint64_t t0 = clip_now_us();
+                if (!pull_cancel(t, false, NULL, hard_deadline, NULL)) return false;
+                uint64_t t1 = clip_now_us();
+                if (!t->next || t->at >= c->length) {
+                    loop_seal(c);
+                    return true;
+                }
+                IMFMediaBuffer *buf = NULL;
+                if (FAILED(IMFSample_ConvertToContiguousBuffer(t->next, &buf))) return false;
+                BYTE *p = NULL;
+                DWORD len = 0;
+                HRESULT hr = IMFMediaBuffer_Lock(buf, &p, NULL, &len);
+                bool ok = SUCCEEDED(hr) && len && len % 8 == 0 && len <= 16 * 1024 * 1024;
+                if (ok) loop_record_stereo_buf(c, t->at, p, (int64_t)(len / 8));
+                if (SUCCEEDED(hr)) IMFMediaBuffer_Unlock(buf);
+                IMFMediaBuffer_Release(buf);
+                if (!ok) return false;
+                if (c->loop_filled >= c->length) {
+                    loop_seal(c);
+                    return true;
+                }
+                advance(t);
+                if (t1 > t0) c->audio_win_us += t1 - t0;
+                c->audio_win_steps++;
+                c->audio_win_bytes += len;
+                if (c->audio_win_steps >= CLIP_AUDIO_WIN_MAX_STEPS ||
+                    c->audio_win_bytes >= CLIP_AUDIO_WIN_MAX_BYTES ||
+                    c->audio_win_us >= CLIP_AUDIO_WIN_MAX_US) {
+                    *discard_exhausted = true;
+                    break;
+                }
+            }
+            if (c->loop_ready) return true;
+        }
+        if (*discard_exhausted) return true;
+        int sr = audio_try_swap_restart(c, true, target_epoch, raw_pos);
+        if (sr < 0) return false;
+        if (sr == 0) return true;
     }
 
     for (;;) {
         uint64_t t0 = clip_now_us();
-        if (!pull(c, t, MF_SOURCE_READER_FIRST_AUDIO_STREAM, hard_deadline)) return false;
+        if (!pull_cancel(t, false, NULL, hard_deadline, NULL)) return false;
         uint64_t t1 = clip_now_us();
-        if (!t->next) return true;
+        if (!t->next) {
+            if (c->loop_pcm && !c->loop_ready && !c->loop_dirty) loop_seal(c);
+            return true;
+        }
+        if (c->loop_pcm && !c->loop_ready && !c->loop_dirty && t->at >= c->length) {
+            loop_seal(c);
+            return true;
+        }
+        int64_t delay_samp = t->has_edit ? hns_to_samples(t->edit.delay_hns) : 0;
         int64_t u_base = c->audio_epoch * c->length + t->at;
+        int64_t u_min = c->audio_epoch * c->length + delay_samp;
         if (c->loop && u_base >= (c->audio_epoch + 1) * c->length) {
             advance(t);
             return true;
         }
-        if (raw_pos < u_base) return true;
+        if (raw_pos < (u_base > u_min ? u_base : u_min)) return true;
 
         IMFMediaBuffer *buf = NULL;
         if (FAILED(IMFSample_ConvertToContiguousBuffer(t->next, &buf))) return false;
         BYTE *p = NULL;
         DWORD len = 0;
         HRESULT hr = IMFMediaBuffer_Lock(buf, &p, NULL, &len);
-        bool ok = SUCCEEDED(hr) && len && len%8 == 0 && len <= 16*1024*1024;
+        bool ok = SUCCEEDED(hr) && len && len % 8 == 0 && len <= 16 * 1024 * 1024;
         int64_t u_end = u_base + (int64_t)(len / 8);
         if (c->loop && u_end > (c->audio_epoch + 1) * c->length) u_end = (c->audio_epoch + 1) * c->length;
         if (ok) {
-            if (raw_pos < u_end) {
-                int64_t fill_from = (c->until > c->from && c->until > u_base && c->until <= raw_pos) ? c->until : u_base;
+            if (c->loop_pcm && !c->loop_ready && !c->loop_dirty) {
+                int64_t rec_skip = (t->at < delay_samp) ? (delay_samp - t->at) : 0;
+                int64_t rec_cnt = (int64_t)(len / 8) - rec_skip;
+                if (rec_cnt > 0) loop_record_stereo_buf(c, t->at + rec_skip, p + rec_skip * 8, rec_cnt);
+            }
+            if (raw_pos < u_end && u_end > u_min) {
+                int64_t eff_base = u_base < u_min ? u_min : u_base;
+                int64_t fill_from = (c->until > c->from && c->until > eff_base && c->until <= raw_pos) ? c->until : eff_base;
                 int64_t fill_to = u_end;
                 if (fill_to - fill_from > CACHE / 2) {
                     fill_to = raw_pos + 16384;
@@ -819,8 +1711,9 @@ static bool fill(Clip *c, int64_t raw_pos, uint64_t hard_deadline, bool *discard
                     if (fill_to - fill_from > CACHE / 2) fill_from = fill_to - CACHE / 2;
                 }
                 pcm_append_stereo(c, fill_from, p, fill_from - u_base, fill_to - fill_from);
-            } else if (u_end > c->until && raw_pos - u_end < CACHE) {
-                int64_t slice_from = (c->until > u_base && c->until < u_end) ? c->until : u_base;
+            } else if (u_end > c->until && u_end > u_min && raw_pos - u_end < CACHE) {
+                int64_t eff_base = u_base < u_min ? u_min : u_base;
+                int64_t slice_from = (c->until > eff_base && c->until < u_end) ? c->until : eff_base;
                 if (u_end - slice_from > CACHE / 2) slice_from = u_end - CACHE / 2;
                 pcm_append_stereo(c, slice_from, p, slice_from - u_base, u_end - slice_from);
             }
@@ -828,9 +1721,12 @@ static bool fill(Clip *c, int64_t raw_pos, uint64_t hard_deadline, bool *discard
         if (SUCCEEDED(hr)) IMFMediaBuffer_Unlock(buf);
         IMFMediaBuffer_Release(buf);
         if (!ok) return false;
+        if (c->loop_pcm && !c->loop_ready && !c->loop_dirty && c->loop_filled >= c->length) {
+            loop_seal(c);
+            return true;
+        }
         if (raw_pos >= u_end || c->until >= u_end) advance(t);
         if (raw_pos < u_end) return true;
-        // Charge the discard budget only for packets wholly before raw_pos.
         if (t1 > t0) c->audio_win_us += t1 - t0;
         c->audio_win_steps++;
         c->audio_win_bytes += len;
@@ -846,9 +1742,24 @@ static bool fill(Clip *c, int64_t raw_pos, uint64_t hard_deadline, bool *discard
 
 // The graph uses two planes, the decoder produces interleaved stereo.
 bool iso_clip_pcm(uint32_t i, uint64_t start, float *out, size_t n) {
-    if (i >= LIMIT || !out || n != 256 || !clips[i].audio.reader || start > UINT64_C(1000000000000)) return false;
+    if (i >= LIMIT || !out || n != 256 || start > UINT64_C(1000000000000)) return false;
     Clip *c = &clips[i];
-    // Charge the discard budget only for packets wholly before the requested sample.
+    int open_state = clip_poll_open(c);
+    if (open_state == 0) {
+        memset(out, 0, n * sizeof(float));
+        return true;
+    }
+    if (open_state < 0 || c->audio_failed || (!c->audio.reader && !c->loop_ready)) return false;
+    if (c->loop_ready) {
+        for (size_t j = 0; j < 128; j++) {
+            int64_t raw_pos = (int64_t)(((double)(start + j)) * c->speed);
+            if (raw_pos < 0) raw_pos = 0;
+            size_t idx = (size_t)((uint64_t)raw_pos % (uint64_t)c->length) * 2u;
+            out[j] = c->loop_pcm[idx];
+            out[128 + j] = c->loop_pcm[idx + 1u];
+        }
+        return true;
+    }
     uint64_t call_start = clip_now_us();
     if (c->audio_win_start == 0 || call_start < c->audio_win_start ||
         call_start - c->audio_win_start >= CLIP_AUDIO_WIN_US) {
@@ -861,12 +1772,31 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *out, size_t n) {
     bool discard_exhausted = (c->audio_win_steps >= CLIP_AUDIO_WIN_MAX_STEPS ||
                               c->audio_win_bytes >= CLIP_AUDIO_WIN_MAX_BYTES ||
                               c->audio_win_us >= CLIP_AUDIO_WIN_MAX_US);
-    for (size_t j=0; j<128; j++) {
-        int64_t raw_pos = (int64_t)((start+j)*c->speed);
+    int64_t last_raw_pos = 0;
+
+    for (size_t j = 0; j < 128; j++) {
+        int64_t raw_pos = (int64_t)(((double)(start + j)) * c->speed);
+        if (raw_pos < 0) raw_pos = 0;
+        last_raw_pos = raw_pos;
         if (!c->loop && raw_pos >= c->length) {
             out[j] = 0;
             out[128 + j] = 0;
             continue;
+        }
+        if (c->loop_ready) {
+            size_t idx = (size_t)((uint64_t)raw_pos % (uint64_t)c->length) * 2u;
+            out[j] = c->loop_pcm[idx];
+            out[128 + j] = c->loop_pcm[idx + 1u];
+            continue;
+        }
+        if (c->a_reset_pending) {
+            int sr = audio_try_swap_restart(c, false, c->a_reset_epoch, c->a_reset_pos);
+            if (sr < 0) return false;
+            if (sr == 0) {
+                out[j] = 0;
+                out[128 + j] = 0;
+                continue;
+            }
         }
         if (raw_pos < c->from || raw_pos >= c->until) {
             if (c->audio_max >= 0 && raw_pos < c->audio_max) {
@@ -875,26 +1805,47 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *out, size_t n) {
                     out[128 + j] = 0;
                     continue;
                 }
+                if (discard_exhausted) {
+                    out[j] = 0;
+                    out[128 + j] = 0;
+                    continue;
+                }
                 int64_t target_epoch = c->loop ? (raw_pos / c->length) : 0;
-                int64_t file_pos = c->loop ? (raw_pos % c->length) : raw_pos;
-                c->from = c->until = raw_pos;
-                c->audio_epoch = target_epoch;
-                c->audio_max = raw_pos;
-                if (!seek(&c->audio, file_pos)) return false;
+                c->a_reset_pending = true;
+                c->a_reset_pos = raw_pos;
+                c->a_reset_epoch = target_epoch;
+                int sr = audio_try_swap_restart(c, false, target_epoch, raw_pos);
+                if (sr < 0) return false;
+                if (sr == 0) {
+                    out[j] = 0;
+                    out[128 + j] = 0;
+                    continue;
+                }
             }
             if (raw_pos > c->audio_max) c->audio_max = raw_pos;
-            if (!discard_exhausted && !fill(c, raw_pos, hard_deadline, &discard_exhausted)) return false;
+            if (!discard_exhausted && !fill(c, raw_pos, hard_deadline, &discard_exhausted)) {
+                c->audio_failed = true;
+                close_track(&c->audio);
+                return false;
+            }
+            if (c->loop_ready) {
+                size_t idx = (size_t)((uint64_t)raw_pos % (uint64_t)c->length) * 2u;
+                out[j] = c->loop_pcm[idx];
+                out[128 + j] = c->loop_pcm[idx + 1u];
+                continue;
+            }
         }
-        for (unsigned ch=0; ch<2; ch++) {
-            float value = raw_pos >= c->from && raw_pos < c->until ? c->pcm[2*((uint64_t)raw_pos%CACHE)+ch] : 0;
-            out[ch*128+j] = isfinite(value) ? value : 0;
+        for (unsigned ch = 0; ch < 2; ch++) {
+            float value = raw_pos >= c->from && raw_pos < c->until ? c->pcm[2 * ((uint64_t)raw_pos % CACHE) + ch] : 0;
+            out[ch * 128 + j] = isfinite(value) ? value : 0;
         }
     }
+    audio_maybe_prefetch(c, last_raw_pos);
     return true;
 }
 
 // --- Atomic no-follow picture file handles & immutable D3D11 still textures ---
-enum { PIC_FILE_SLOTS = 16, STILL_POOL_SLOTS = 136, STILL_BIND_SLOTS = 72 };
+enum { PIC_FILE_SLOTS = 16, STILL_POOL_SLOTS = 384, STILL_BIND_SLOTS = 256 };
 
 static SRWLOCK pic_file_lock = SRWLOCK_INIT;
 static HANDLE pic_handles[PIC_FILE_SLOTS];
@@ -1000,7 +1951,9 @@ bool iso_still_bind(uint32_t slot, uint64_t still_id, uint64_t token, uint32_t *
                 still_bound[i] = 0;
             }
         }
+        (void)blood_dxgi_free_bank(19170);
         (void)blood_dxgi_free_bank(19200);
+        (void)blood_dxgi_free_bank(19201);
         return true;
     }
     if (slot >= STILL_BIND_SLOTS) return false;
