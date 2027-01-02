@@ -1,0 +1,129 @@
+namespace isocastd_linux
+
+// Local X11 capture fallback (RandR monitors + XComposite windows, MIT-SHM
+// with automatic GetImage fallback, XFixes cursor compositing). Reserve
+// dmabuf banks 0xd600..0xd60f.
+
+@repr(C)
+priv struct X11DisplayRow {
+    width: u32 = 0, height: u32 = 0, flags: u32 = 0, id_len: u32 = 0, name_len: u32 = 0,
+    uid: [u8; 128] = [0u8; 128], name: [u8; 192] = [0u8; 192],
+}
+
+@repr(C)
+@derive(Copy)
+priv struct X11Sample {
+    token: u64 = 0, epoch: u64 = 0, pts: i64 = 0, duration: i64 = 0,
+    width: u32 = 0, height: u32 = 0, discontinuity: u32 = 0,
+}
+
+@repr(C)
+@derive(Copy)
+priv struct X11Health {
+    captured: u64 = 0, dropped: u64 = 0, last: i64 = 0,
+    stale: u32 = 0, offline: u32 = 0,
+}
+
+priv fn x11_checked(rc: i32) fails { capture.Error } {
+    match rc {
+        0 => (), -1 => fail .InvalidSource, -2 => fail .InvalidConfig,
+        -3 => fail .Overflow, _ => fail .Disabled,
+    }
+}
+
+priv fn x11_displays() -> Vec<capture.DeviceInfo> needs { Native } {
+    if Native.x11_session() == 0 { return [] }
+    let rows = Vec.filled(32, X11DisplayRow {})
+    let n = Native.x11_list_displays(mut rows)
+    if n <= 0 { return [] }
+    let out: Vec<capture.DeviceInfo> = []
+    let count = std.num.min(n.to_u64(), rows.len())
+    for i in 0..count {
+        let r = rows[i]
+        let id = std.text.from_utf8_lossy(r.uid[0..std.num.min(r.id_len.to_u64(), 128u64)])
+        let name = std.text.from_utf8_lossy(r.name[0..std.num.min(r.name_len.to_u64(), 192u64)])
+        let rate = mediatime.Rate.new(60, 1) ?? continue
+        out.push(capture.DeviceInfo {
+            id, name, kind: .Display, width: r.width, height: r.height, rate,
+            formats: [.Bgra8], is_default: (r.flags & 1) != 0,
+            is_network: false, is_hdr: false, is_bluetooth_hfp: false,
+            channels: 0, sample_rate: 0,
+        })
+    }
+    out
+}
+
+priv fn x11_poll_sample(key: u64) -> Option<capture.Item> needs { Native } fails { capture.Error } {
+    let raw = X11Sample {}
+    match Native.x11_poll(key, mut raw) {
+        0 => .None,
+        1 => .Some(.Video(frame.SurfaceDesc {
+            width: raw.width, height: raw.height, format: .Bgra8, color: frame.ColorInfo.bt709(),
+            token: frame.Token.from_bits(raw.token), pts: raw.pts, duration: raw.duration, epoch: raw.epoch,
+            flags: frame.SurfaceDesc.Flags { key_fill_alpha: false, discontinuity: raw.discontinuity != 0 },
+        })),
+        2 => .Some(.Disconnected("X11 capture stopped")),
+        _ => fail .InvalidSource,
+    }
+}
+
+priv fn x11_health(key: u64) -> capture.Health needs { Native } fails { capture.Error } {
+    let raw = X11Health {}
+    x11_checked(Native.x11_health(key, mut raw))?
+    capture.Health {
+        state: if raw.offline != 0 { .Offline } else { .Healthy },
+        captured_frames: raw.captured, dropped_frames: raw.dropped,
+        last_frame_tick: raw.last, stale_ms: raw.stale,
+    }
+}
+
+test "X11 capture delivers real pixels from an opt-in Xvfb display and cleans up" {
+    provide { std.sys.SystemEnv, Native, frame.dmabuf.Sys, frame.dmabuf.Live } {
+        if !(std.sys.Env.var("BLOOD_REQUIRE_X11_CAP") is .Some("1")) {
+            let s = X11Sample {}
+            assert Native.x11_poll(0, mut s) == -1
+            assert Native.x11_release(0, 1) == -1
+            return
+        }
+        assert Native.x11_session() == 1
+        let displays = x11_displays()
+        assert !displays.is_empty() && displays[0].width > 0 && displays[0].height > 0
+        let bad_key = 0u64
+        assert Native.x11_open_target(0, 0x8000_00ffu32, 0, 30, 1, 4, 1, mut bad_key) == -1
+        let key = 0u64
+        x11_checked(Native.x11_open_target(0, 0, 1, 30, 1, 4, 5, mut key))?
+        defer Native.x11_close(key)
+        x11_checked(Native.x11_set_paused(key, 1))?
+        x11_checked(Native.x11_set_epoch(key, 6))?
+        x11_checked(Native.x11_set_paused(key, 0))?
+        let start = std.perf.now_ns()
+        while std.perf.now_ns() - start < 4_000_000_000 {
+            if x11_poll_sample(key)? is .Some(.Video(v)) {
+                assert v.epoch == 6 && v.width == displays[0].width && v.height == displays[0].height
+                assert v.pts > 0 && v.duration > 0
+                let px = Vec.zeroed_u8(v.width.to_u64() * v.height.to_u64() * 4)
+                let _ = frame.dmabuf.Registry.read_plane(v.token, 0, mut px)?
+                assert px[3] == 255u8
+                x11_checked(Native.x11_release(key, v.token.bits()))?
+                assert Native.x11_release(key, v.token.bits()) == -2
+                let h = x11_health(key)?
+                assert h.state == .Healthy && h.captured_frames >= 1
+                // Let at least 2 frames queue and confirm FIFO (monotonic PTS) delivery (S7).
+                let wait_t = std.perf.now_ns()
+                while std.perf.now_ns() - wait_t < 150_000_000 {}
+                let prev_pts = v.pts
+                let seen = 0u32
+                while seen < 2 {
+                    let .Some(.Video(next)) = x11_poll_sample(key)? else { break }
+                    assert next.pts > prev_pts && next.epoch == 6
+                    prev_pts = next.pts
+                    x11_checked(Native.x11_release(key, next.token.bits()))?
+                    seen += 1
+                }
+                assert seen >= 2
+                return
+            }
+        }
+        assert false
+    }
+}

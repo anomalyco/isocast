@@ -21,46 +21,308 @@ priv fn alternate(name: str, number: u64) -> str {
     "$name ($number)"
 }
 
-priv fn restore_file(b: Bridge, mut s: Sink, dir: str, take: u64, index: u64)
-    needs { mediaio.Storage, std.sys.Fs, Host, reactor.Reactor } fails { Fault } {
-    if s.file.is_none() { return }
-    let id = Host.inode(s.path)
-    if id != 0 && id == s.inode { return }
-    std.sys.Fs.make_dir_all(dir) ?? fail fault("recover: restore take folder")
-    for i in 1u64..1001 {
-        let name = alternate(s.format.path, i)
-        let path = "$dir/$name"
-        let result = try mediaio.Storage.open(path, mediaio.OpenOptions { mode: .CreateNew, cache_hint: s.hint })
-        if move result is .Ok(next) {
-            let .Some(old) = s.file.take() else { mediaio.Storage.close(move next) ?? (); fail fault("recover: no file") }
-            let copied = try copy_extent(old, mut next)
-            if copied is .Err(e) {
-                mediaio.Storage.close(move next) ?? ()
-                if std.mem.replace(mut s.file, .Some(move old)) is .Some(other) { mediaio.Storage.close(move other) ?? () }
-                fail e.clone()
-            }
-            if std.mem.replace(mut s.file, .Some(move next)) is .Some(other) { mediaio.Storage.close(move other) ?? () }
-            mediaio.Storage.close(move old) ?? ()
-            s.path = path.clone()
-            s.inode = Host.inode(s.path)
-            notice(b, .Restored { take, index, number: i })
-            return
-        }
-        if Host.inode(path) == 0 { fail fault("recover: create replacement") }
-    }
-    fail fault("recover: no unused file name")
+priv struct WriterDirs {
+    proj_pin: mediaio.DirPin = mediaio.DirPin.none(),
+    root_pin: mediaio.DirPin = mediaio.DirPin.none(),
+    dir: str = "",
+    os: str = "",
+    cache: str = "",
+    session: str = "",
+    local_record: bool = false,
+    pin_dirty: bool = false,
 }
 
-priv fn restored(mut s: Server, take: u64, index: u64, number: u64)
+priv fn open_writer_dirs(d: Demand, dir: str, cfg: Settings) -> WriterDirs
+    needs { mediaio.Storage } fails { Fault } {
+    let proj_dir = if d.proj_pin.is_active() {
+        match try mediaio.Storage.open_pinned_dir(d.proj_pin) {
+            .Ok(h) => move h,
+            .Err(_) => mediaio.Storage.open_dir_strict(dir) ?? fail fault("open take folder"),
+        }
+    } else {
+        match try mediaio.Storage.open_dir_strict(dir) {
+            .Ok(h) => move h,
+            .Err(_) => {
+                if !d.local_record { fail fault("open take folder") }
+                mediaio.Storage.open_dir(dir, false) ?? fail fault("open take folder")
+            },
+        }
+    }
+    defer { mediaio.Storage.close_dir(move proj_dir) ?? () }
+    let proj_pin = mediaio.Storage.pin_dir(proj_dir) ?? fail fault("pin take folder")
+    let root_pin = dup_dir_pin(d.root_pin)
+    WriterDirs {
+        proj_pin, root_pin, dir: dir.clone(), os: cfg.os.clone(),
+        cache: cfg.cache.clone(), local_record: d.local_record,
+    }
+}
+
+priv fn release_writer_dirs(mut w: WriterDirs) needs { mediaio.Storage } {
+    let pp = w.proj_pin
+    let rp = w.root_pin
+    w.proj_pin = mediaio.DirPin.none()
+    w.root_pin = mediaio.DirPin.none()
+    unpin_if_active(pp)
+    unpin_if_active(rp)
+}
+
+priv fn writer_probe_volume(w: WriterDirs) -> Option<mediaio.VolumeInfo> needs { mediaio.Storage } {
+    if !w.proj_pin.is_active() { return .None }
+    let d = mediaio.Storage.open_pinned_dir(w.proj_pin) ?? return .None
+    defer { mediaio.Storage.close_dir(move d) ?? () }
+    match try mediaio.Storage.probe_volume_at(d, w.dir) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn writer_warn(b: Bridge, text: str) needs { reactor.Reactor } {
+    let bytes = [0u8; 256]
+    let len = std.slice.copy_bytes(mut bytes, text)
+    notice(b, .Warn { bytes, len })
+}
+
+priv fn sink_file_linked(pin: mediaio.DirPin, leaf: str, f: mediaio.File) -> bool needs { mediaio.Storage } {
+    if !pin.is_active() { return false }
+    let d = mediaio.Storage.open_pinned_dir(pin) ?? return false
+    defer { mediaio.Storage.close_dir(move d) ?? () }
+    match try mediaio.Storage.file_matches_at(d, leaf, f) {
+        .Ok(false) => return false,
+        .Ok(true) => {},
+        // file_matches_at checks the open file's link count and delete-pending
+        // state before looking up the leaf, returning Ok(false) when unlinked.
+        // Do not force a full copy or fail stop on a mere lookup error while
+        // the open file is still linked.
+        .Err(_) => {},
+    }
+    mediaio.Storage.dir_is_linked(d) ?? true
+}
+
+priv fn recreate_writer_project_dir(mut w: WriterDirs) -> bool needs { std.sys.Fs, mediaio.Storage } {
+    let flavor = path_flavor(w.os)
+    if w.root_pin.is_active() {
+        if (try std.path.file_name_in(flavor, w.dir)) is .Ok(leaf) && !leaf.is_empty() && leaf != "." && leaf != ".." {
+            if (try mediaio.Storage.open_pinned_dir(w.root_pin)) is .Ok(rd) {
+                defer { mediaio.Storage.close_dir(move rd) ?? () }
+                if mediaio.Storage.dir_is_linked(rd) ?? false {
+                    let created: Option<mediaio.Dir> = match try mediaio.Storage.create_sub_dir_at(rd, leaf, 0o700) {
+                        .Ok(nd) => .Some(move nd),
+                        .Err(.AlreadyExists) => match try mediaio.Storage.open_sub_dir(rd, leaf) {
+                            .Ok(nd) => .Some(move nd),
+                            .Err(_) => .None,
+                        },
+                        .Err(_) => .None,
+                    }
+                    if move created is .Some(nd) {
+                        defer { mediaio.Storage.close_dir(move nd) ?? () }
+                        if (try mediaio.Storage.pin_dir(nd)) is .Ok(np) {
+                            let old = w.proj_pin
+                            w.proj_pin = np
+                            w.pin_dirty = true
+                            unpin_if_active(old)
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (try ensure_dir_strict(w.dir, w.os)) is .Ok(nd) {
+        defer { mediaio.Storage.close_dir(move nd) ?? () }
+        if (try mediaio.Storage.pin_dir(nd)) is .Ok(np) {
+            let old = w.proj_pin
+            w.proj_pin = np
+            w.pin_dirty = true
+            unpin_if_active(old)
+            return true
+        }
+    }
+    if w.local_record && !has_any_symlink_component(w.dir, w.os) {
+        if (try std.sys.Fs.make_dir_all(w.dir)).is_ok() {
+            if (try mediaio.Storage.open_dir(w.dir, true)) is .Ok(nd) {
+                defer { mediaio.Storage.close_dir(move nd) ?? () }
+                if (try mediaio.Storage.pin_dir(nd)) is .Ok(np) {
+                    let old = w.proj_pin
+                    w.proj_pin = np
+                    w.pin_dirty = true
+                    unpin_if_active(old)
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn salvage_sink_to_cache(b: Bridge, w: WriterDirs, mut s: Sink, take: u64)
+    needs { mediaio.Storage, std.sys.Fs, reactor.Reactor } {
+    if s.salvaged || w.cache.is_empty() || s.file.is_none() { return }
+    let base = strip_win_verbatim(w.os, std.sys.Fs.resolve(w.cache) ?? w.cache.clone())
+    let salvage_path = "$base/recovered"
+    let sdir = match try ensure_dir_strict(salvage_path, w.os) {
+        .Ok(d) => move d,
+        .Err(_) => {
+            if (try std.sys.Fs.make_dir_all(salvage_path)).is_err() { return }
+            mediaio.Storage.open_dir(salvage_path, true) ?? return
+        },
+    }
+    defer { mediaio.Storage.close_dir(move sdir) ?? () }
+    let prefix = if w.session.is_empty() || has_separator(w.session) { "take-$take" } else { "${w.session}-take-$take" }
+    let stem = "$prefix-${s.format.path}"
+    for i in 1u64..1001 {
+        let name = alternate(stem, i)
+        match try mediaio.Storage.open_at(sdir, name, mediaio.OpenOptions { mode: .CreateNew, no_follow: true, cache_hint: s.hint }) {
+            .Ok(next) => {
+                let .Some(old) = s.file.take() else { mediaio.Storage.discard_file_at(sdir, move next, name) ?? (); return }
+                let copied = (try copy_extent(old, mut next)).is_ok() && (try mediaio.Storage.sync(mut next, .Full)).is_ok()
+                if copied {
+                    mediaio.Storage.close(move next) ?? ()
+                    if std.mem.replace(mut s.file, .Some(move old)) is .Some(other) { mediaio.Storage.close(move other) ?? () }
+                    s.salvaged = true
+                    let msg = "${s.leaf} could not be restored to the recording folder; preserved a copy at $salvage_path/$name."
+                    let bytes = [0u8; 1024]
+                    let len = std.slice.copy_bytes(mut bytes, msg)
+                    notice(b, .Salvaged { take, bytes, len })
+                    return
+                }
+                mediaio.Storage.discard_file_at(sdir, move next, name) ?? ()
+                if std.mem.replace(mut s.file, .Some(move old)) is .Some(other) { mediaio.Storage.close(move other) ?? () }
+                return
+            },
+            .Err(.AlreadyExists) | .Err(.IsSymlink) | .Err(.NotRegularFile) => continue,
+            .Err(_) => return,
+        }
+    }
+}
+
+// Restore an unlinked or replaced live media file relative to the held project
+// directory handle. Never closes the only open copy on a destination error;
+// on the final pass, preserves an otherwise unrecoverable copy in the cache dir.
+priv fn restore_file(b: Bridge, mut w: WriterDirs, mut s: Sink, take: u64, index: u64, final_pass: bool) -> bool
+    needs { mediaio.Storage, std.sys.Fs, reactor.Reactor } {
+    if s.file is .Some(f) {
+        if sink_file_linked(w.proj_pin, s.leaf, f) {
+            s.restore_warned = false
+            return false
+        }
+    } else {
+        return false
+    }
+    let linked = false
+    if w.proj_pin.is_active() {
+        if (try mediaio.Storage.open_pinned_dir(w.proj_pin)) is .Ok(d) {
+            linked = mediaio.Storage.dir_is_linked(d) ?? false
+            mediaio.Storage.close_dir(move d) ?? ()
+        }
+    }
+    let replaced_dir = false
+    if !linked {
+        replaced_dir = recreate_writer_project_dir(mut w)
+        linked = replaced_dir
+    }
+    if linked && (try mediaio.Storage.open_pinned_dir(w.proj_pin)) is .Ok(proj_dir) {
+        defer { mediaio.Storage.close_dir(move proj_dir) ?? () }
+        for i in 1u64..1001 {
+            let name = alternate(s.format.path, i)
+            match try mediaio.Storage.open_at(proj_dir, name, mediaio.OpenOptions { mode: .CreateNew, no_follow: true, cache_hint: s.hint }) {
+                .Ok(next) => {
+                    let .Some(old) = s.file.take() else { mediaio.Storage.discard_file_at(proj_dir, move next, name) ?? (); break }
+                    let copied = try copy_extent(old, mut next)
+                    if copied is .Err(_) {
+                        mediaio.Storage.discard_file_at(proj_dir, move next, name) ?? ()
+                        if std.mem.replace(mut s.file, .Some(move old)) is .Some(other) { mediaio.Storage.close(move other) ?? () }
+                        break
+                    }
+                    if std.mem.replace(mut s.file, .Some(move next)) is .Some(other) { mediaio.Storage.close(move other) ?? () }
+                    mediaio.Storage.close(move old) ?? ()
+                    s.leaf = name.clone()
+                    s.path = "${w.dir}/$name"
+                    s.dir_pin = w.proj_pin
+                    s.restore_warned = false
+                    let notify_pin = if w.pin_dirty {
+                        let p = mediaio.Storage.pin_dir(proj_dir) ?? mediaio.DirPin.none()
+                        if p.is_active() { w.pin_dirty = false }
+                        p
+                    } else { mediaio.DirPin.none() }
+                    notice(b, .Restored { take, index, number: i, dir_pin: notify_pin })
+                    return replaced_dir
+                },
+                .Err(e) => {
+                    if e is .AlreadyExists | .IsSymlink | .NotRegularFile { continue }
+                    if std.os.target() is .Windows && (e is .Io { code: 303 } || (i == 1 && e is .PermissionDenied)) { continue }
+                    break
+                },
+            }
+        }
+    }
+    if final_pass {
+        salvage_sink_to_cache(b, w, mut s, take)
+        if !s.salvaged {
+            s.salvage_failed = true
+            writer_warn(b, "${s.leaf} was deleted while recording and could not be restored or saved to the recovery cache; check disk space and folder permissions.")
+        }
+    } else if !s.restore_warned {
+        s.restore_warned = true
+        writer_warn(b, "${s.leaf} was deleted and could not be restored to the recording folder yet; keeping the open recording and retrying.")
+    }
+    replaced_dir
+}
+
+priv fn restore_sinks(b: Bridge, mut w: WriterDirs, mut sinks: Vec<Sink>, take: u64, final_pass: bool) -> str
+    needs { mediaio.Storage, std.sys.Fs, reactor.Reactor } {
+    let lost = ""
+    for i in 0..sinks.len() {
+        if restore_file(b, mut w, mut sinks[i], take, i, final_pass) {
+            for k in 0..sinks.len() { sinks[k].dir_pin = w.proj_pin }
+        }
+        if final_pass && sinks[i].salvage_failed && lost.is_empty() {
+            lost = "${sinks[i].leaf} was deleted while recording and could not be restored or saved to the recovery cache"
+        }
+    }
+    lost
+}
+
+priv fn close_sink_preserving(b: Bridge, w: WriterDirs, move s: Sink, take: u64, index: u64)
+    needs { mediaio.Storage, std.sys.Fs, reactor.Reactor } {
+    if !s.salvaged && !s.salvage_failed && s.file is .Some(f) && !sink_file_linked(w.proj_pin, s.leaf, f) {
+        let local_w = WriterDirs {
+            proj_pin: dup_dir_pin(w.proj_pin), root_pin: dup_dir_pin(w.root_pin),
+            dir: w.dir.clone(), os: w.os.clone(), cache: w.cache.clone(),
+            session: w.session.clone(), local_record: w.local_record,
+        }
+        defer release_writer_dirs(mut local_w)
+        let _ = restore_file(b, mut local_w, mut s, take, index, true)
+    }
+    close_sink(move s)
+}
+
+priv fn salvaged(mut s: Server, take: u64, raw: str) {
+    let text = scrub(s, raw)
+    if text.is_empty() { return }
+    if s.ctl.session.take() is .Some(session) {
+        if session.manifest.take_index == take && !session.manifest.warnings.contains(text) {
+            let _ = isocast.proto.push_manifest_warning(mut session.manifest, text)
+            s.dirty = true
+        }
+        s.ctl.session = .Some(session)
+    }
+    let out = isocast.control.Outcome { reply: .Immediate("") }
+    isocast.control.emit(s.ctl, mut out, "warning", isocast.proto.object([("message", isocast.proto.string(text))]))
+    queue_events(mut s, out.events)
+}
+
+priv fn restored(mut s: Server, take: u64, index: u64, number: u64, dir_pin: mediaio.DirPin)
     needs { std.sys.Fs, mediaio.Storage } {
-    let .Some(session) = s.ctl.session.take() else { return }
+    let .Some(session) = s.ctl.session.take() else {
+        unpin_if_active(dir_pin)
+        return
+    }
     if session.manifest.take_index == take && index < session.manifest.files.len() {
+        if dir_pin.is_active() { adopt_restored_project_dir(mut s, dir_pin) }
         let name = session.manifest.files[index].path.clone()
         let next = alternate(name, number)
         session.manifest.files[index].path = next.clone()
-        let dir = session.manifest.folder
-        let project = "$dir/.isocast-project.json"
-        if !(std.sys.Fs.exists(project) ?? true) && (try atomic(project, s.project_json)).is_err() {
+        if !restore_project_metadata(s, session.manifest.folder) {
             let _ = isocast.proto.push_manifest_warning(mut session.manifest, "Could not restore the project metadata")
         }
         s.dirty = true
@@ -68,6 +330,8 @@ priv fn restored(mut s: Server, take: u64, index: u64, number: u64)
         let message = "$name was deleted while recording. It is back as $next."
         isocast.control.emit(s.ctl, mut out, "warning", isocast.proto.object([("message", isocast.proto.string(message))]))
         queue_events(mut s, out.events)
+    } else {
+        unpin_if_active(dir_pin)
     }
     s.ctl.session = .Some(session)
 }

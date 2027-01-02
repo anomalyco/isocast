@@ -14,7 +14,7 @@ priv extern service Host {
     fn gst_print_probe() = "isom_gst_print_probe"
     fn gst_has_decoder(caps: [u8]) -> bool = "isom_gst_has_decoder"
     fn gst_decoders_for(caps: [u8], mut out: [u8]) -> i32 = "isom_gst_decoders_for"
-    fn gst_open(path: [u8], mode: u32, deadline_ns: u64, mut out_info: [u64], mut out_text: [u8], mut out_text_len: u32) -> i32 = "isom_gst_open"
+    fn gst_open(path: [u8], mode: u32, sink_caps: [u8], deadline_ns: u64, mut out_info: [u64], mut out_text: [u8], mut out_text_len: u32) -> i32 = "isom_gst_open"
     fn gst_query_duration(handle: u64) -> u64 = "isom_gst_query_duration"
     fn gst_set_playing(handle: u64) -> bool = "isom_gst_set_playing"
     fn gst_set_null(handle: u64) = "isom_gst_set_null"
@@ -22,8 +22,9 @@ priv extern service Host {
     fn gst_close(handle: u64) = "isom_gst_close"
     fn gst_pull_video(handle: u64, mut meta: [u64], mut err: [u8], mut err_len: u32) -> i32 = "isom_gst_pull_video"
     fn gst_write_video_frame(handle: u64, head: [u8]) -> i32 = "isom_gst_write_video_frame"
-    fn gst_pull_audio(handle: u64, mut meta: [u64], mut err: [u8], mut err_len: u32) -> i32 = "isom_gst_pull_audio"
+    fn gst_pull_audio(handle: u64, max_wait_ns: u64, mut meta: [u64], mut err: [u8], mut err_len: u32) -> i32 = "isom_gst_pull_audio"
     fn gst_write_audio_slice(handle: u64, head: [u8], offset: u64, len: u64) -> i32 = "isom_gst_write_audio_slice"
+    fn gst_copy_audio_slice(handle: u64, offset: u64, mut dst: [u8]) -> i32 = "isom_gst_copy_audio_slice"
     fn gst_release_sample(handle: u64) = "isom_gst_release_sample"
 }
 
@@ -132,10 +133,17 @@ priv fn open_pipeline(path: [u8], shown: str, mode: u32, deadline_ns: u64) -> Op
     if !Host.path_exists(path) {
         fail .Msg("$shown does not exist")
     }
+    let sink_caps = if mode != MODE_SCAN {
+        let head = [0u8; 4096]
+        let n = Host.read_file_prefix(path, mut head)
+        if n > 0 { iso_media_caps(head[0..n.to_u64()]) } else { "" }
+    } else {
+        ""
+    }
     let info = [0u64; 8]
     let text = [0u8; 1024]
     let text_len: u32 = 0
-    let rc = Host.gst_open(path, mode, deadline_ns, mut info, mut text, mut text_len)
+    let rc = Host.gst_open(path, mode, std.bytes.of_str(sink_caps), deadline_ns, mut info, mut text, mut text_len)
     if rc != 0 {
         let kind = info[7]
         let tlen = text_len.to_u64()
@@ -305,34 +313,56 @@ priv fn handle_audio(path: [u8], shown: str) needs { Host } fails { RunErr } {
     let pend_off: u64 = 0
     let pend_end: u64 = 0
     let pend_at: u64 = 0
+    let pend_eof = false
+    let cbuf = std.bytes.Bytes.zeroed(AUDIO_COALESCE_MAX)
     let meta = [0u64; 5]
     let err_buf = [0u8; 512]
     let err_len: u32 = 0
     while true {
         let hdr = read_in_header()?
         if hdr != .Next { fail .Msg("expected NEXT") }
+        if pend_eof {
+            send_simple(b"END!", Vec.new<u8>())?
+            return
+        }
+        let cbuf_len: u64 = 0
+        let cbuf_at: u64 = 0
+        let fast_sent = false
         if pend_off < pend_end {
             let rem = pend_end - pend_off
-            let take = if rem > MAX_AUDIO { MAX_AUDIO } else { rem }
-            let head = build_audio_head(pend_at, take.to_u32())
-            if Host.gst_write_audio_slice(opened.handle, head, pend_off, take) != 0 {
+            if rem >= AUDIO_COALESCE_TARGET {
+                let take = audio_record_take(rem)
+                let head = build_audio_head(pend_at, take.to_u32())
+                if Host.gst_write_audio_slice(opened.handle, head, pend_off, take) != 0 {
+                    Host.gst_release_sample(opened.handle)
+                    fail .Msg("failed to write audio record")
+                }
+                pend_off += take
+                let step_ns = frames_duration_ns(take / 8)
+                pend_at = sat_add_u64(pend_at, step_ns)
+                next_ns = pend_at
+                if pend_off >= pend_end {
+                    Host.gst_release_sample(opened.handle)
+                    pend_off = 0
+                    pend_end = 0
+                }
+                fast_sent = true
+            } else {
+                if Host.gst_copy_audio_slice(opened.handle, pend_off, mut cbuf.slice_mut(0, rem)) != 0 {
+                    Host.gst_release_sample(opened.handle)
+                    fail .Msg("failed to copy audio record")
+                }
                 Host.gst_release_sample(opened.handle)
-                fail .Msg("failed to write audio record")
-            }
-            pend_off += take
-            let step_ns = frames_duration_ns(take / 8)
-            pend_at = sat_add_u64(pend_at, step_ns)
-            next_ns = pend_at
-            if pend_off >= pend_end {
-                Host.gst_release_sample(opened.handle)
+                cbuf_at = pend_at
+                cbuf_len = rem
+                next_ns = sat_add_u64(cbuf_at, frames_duration_ns(cbuf_len / 8))
                 pend_off = 0
                 pend_end = 0
             }
-            continue
         }
-        let sent = false
-        while !sent {
-            let rc = Host.gst_pull_audio(opened.handle, mut meta, mut err_buf, mut err_len)
+        if fast_sent { continue }
+        while cbuf_len == 0 {
+            let rc = Host.gst_pull_audio(opened.handle, 0u64, mut meta, mut err_buf, mut err_len)
             if rc < 0 {
                 let reason = std.text.from_utf8_lossy(err_buf[0..err_len.to_u64()])
                 fail .Msg("could not read $shown: $reason")
@@ -354,22 +384,81 @@ priv fn handle_audio(path: [u8], shown: str) needs { Host } fails { RunErr } {
             let at = align_audio_ns(has_pts, pts_ns, started, next_ns)
             started = true
             let total = span.end - span.start
-            let take = if total > MAX_AUDIO { MAX_AUDIO } else { total }
-            let head = build_audio_head(at, take.to_u32())
-            if Host.gst_write_audio_slice(opened.handle, head, span.start, take) != 0 {
-                Host.gst_release_sample(opened.handle)
-                fail .Msg("failed to write audio record")
+            if total >= AUDIO_COALESCE_TARGET {
+                let take = audio_record_take(total)
+                let head = build_audio_head(at, take.to_u32())
+                if Host.gst_write_audio_slice(opened.handle, head, span.start, take) != 0 {
+                    Host.gst_release_sample(opened.handle)
+                    fail .Msg("failed to write audio record")
+                }
+                next_ns = sat_add_u64(at, frames_duration_ns(take / 8))
+                if take < total {
+                    pend_off = span.start + take
+                    pend_end = span.end
+                    pend_at = next_ns
+                } else {
+                    Host.gst_release_sample(opened.handle)
+                }
+                fast_sent = true
+                break
             }
-            let step_ns = frames_duration_ns(take / 8)
-            next_ns = sat_add_u64(at, step_ns)
-            if take < total {
-                pend_off = span.start + take
-                pend_end = span.end
-                pend_at = next_ns
+            if Host.gst_copy_audio_slice(opened.handle, span.start, mut cbuf.slice_mut(0, total)) != 0 {
+                Host.gst_release_sample(opened.handle)
+                fail .Msg("failed to copy audio record")
+            }
+            Host.gst_release_sample(opened.handle)
+            cbuf_at = at
+            cbuf_len = total
+            next_ns = sat_add_u64(cbuf_at, frames_duration_ns(cbuf_len / 8))
+        }
+        if fast_sent { continue }
+        let c_deadline = sat_add_u64(Host.now_ns(), AUDIO_COALESCE_MAX_NS)
+        let pulls: u32 = 1
+        while cbuf_len < AUDIO_COALESCE_TARGET && pulls < AUDIO_COALESCE_MAX_PULLS {
+            let now = Host.now_ns()
+            if now >= c_deadline { break }
+            let rem_ns = c_deadline - now
+            let rc = Host.gst_pull_audio(opened.handle, rem_ns, mut meta, mut err_buf, mut err_len)
+            pulls += 1
+            if rc < 0 {
+                let reason = std.text.from_utf8_lossy(err_buf[0..err_len.to_u64()])
+                fail .Msg("could not read $shown: $reason")
+            }
+            if rc == 0 {
+                pend_eof = true
+                break
+            }
+            if rc == 2 { break }
+            let has_pts = meta[0] != 0
+            let pts_ns = meta[1]
+            let trim_start = meta[2]
+            let trim_end = meta[3]
+            let raw_len = meta[4]
+            let span = trim_pcm_span(raw_len, trim_start, trim_end)
+            if span.start >= span.end {
+                Host.gst_release_sample(opened.handle)
+                continue
+            }
+            let at = align_audio_ns(has_pts, pts_ns, started, next_ns)
+            let total = span.end - span.start
+            if can_coalesce_audio(cbuf_len, cbuf_at, at, total) {
+                if Host.gst_copy_audio_slice(opened.handle, span.start, mut cbuf.slice_mut(cbuf_len, cbuf_len + total)) != 0 {
+                    Host.gst_release_sample(opened.handle)
+                    fail .Msg("failed to copy audio record")
+                }
+                Host.gst_release_sample(opened.handle)
+                cbuf_len += total
+                next_ns = sat_add_u64(cbuf_at, frames_duration_ns(cbuf_len / 8))
             } else {
-                Host.gst_release_sample(opened.handle)
+                pend_off = span.start
+                pend_end = span.end
+                pend_at = at
+                break
             }
-            sent = true
+        }
+        let head = build_audio_head(cbuf_at, cbuf_len.to_u32())
+        if Host.write_rec(head, cbuf.view_range(0, cbuf_len)) != 0 {
+            fail .Msg("failed to write audio record")
         }
     }
 }

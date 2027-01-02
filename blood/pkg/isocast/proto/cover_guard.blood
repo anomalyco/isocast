@@ -1079,7 +1079,156 @@ priv fn total_filter_file_slots_checked(setup: Setup, mut work: u64, mut truncat
             let _ = unique.insert("$prefix$p")
         }
     }
+    for sc in setup.scenes {
+        work += 1
+        if work > MAX_COVER_JSON_WORK { truncated = true; return 0 }
+        for f in items(sc.filters) {
+            work += 1
+            if work > MAX_COVER_JSON_WORK { truncated = true; return 0 }
+            if !flag(f, "enabled", true) { continue }
+            let fk = text(f, "kind", "")
+            if fk != "image_mask" && fk != "lut" { continue }
+            let p = text(f, "path", "").trim()
+            if p.is_empty() { continue }
+            let prefix = if fk == "lut" { "L:" } else { "M:" }
+            let _ = unique.insert("$prefix$p")
+        }
+    }
     unique.len()
+}
+
+pub const MAX_AUDIO_SLOTS: u64 = 32
+
+pub fn is_audio_kind(kind: str) -> bool {
+    is_cover_audio_kind(kind)
+}
+
+/// Media source IDs whose audio is routed to program, an ISO track, a
+/// sidechain key, or local monitoring. Matches `isocast.control.iso_inputs`
+/// and `isocastd_core.sidechains` (treating enabled plugin filters with a
+/// `sidechain_source` conservatively as routed).
+pub fn audio_routed_media_ids(setup: Setup) -> std.BTreeSet<str> {
+    let routed = std.BTreeSet.new<str>()
+    let raw = items(get(setup.raw, "sources"))
+    let program = get(get(setup.raw, "recording"), "program")
+    for id in strings(get(program, "audio")) { let _ = routed.insert(id.clone()) }
+    let iso = setup.recording.iso
+    let iso_on = flag(iso, "enabled", false)
+    let iso_videos = strings(get(iso, "sources"))
+    let iso_audio = get(iso, "audio")
+    let iso_audio_null = iso_audio.is_null()
+    let iso_audio_ids = strings(iso_audio)
+    let iso_per = get(iso, "source_audio")
+    for i in 0..setup.sources.len() {
+        let src = setup.sources[i]
+        if is_audio_only_kind(src.kind) || !(src.iso || (iso_on && iso_videos.contains(src.id))) { continue }
+        let per_file = get(iso_per, src.id)
+        let use_default = per_file.is_null()
+        let own = if i < raw.len() { get(get(raw[i], "audio"), "iso") } else { std.json.Value.Null }
+        let own_off = own.as_bool() == .Some(false)
+        if use_default {
+            for id in iso_audio_ids {
+                if id == src.id && own_off { continue }
+                let _ = routed.insert(id.clone())
+            }
+        } else {
+            for id in strings(per_file) {
+                if id == src.id && own_off { continue }
+                let _ = routed.insert(id.clone())
+            }
+        }
+        if src.kind == "media" && (own.as_bool() ?? (use_default && iso_audio_null)) {
+            let _ = routed.insert(src.id.clone())
+        }
+    }
+    for row in raw {
+        let rid = text(row, "id", "")
+        if text(row, "kind", "") == "media" {
+            let mode = text(get(row, "audio"), "monitor", "off")
+            if mode == "monitor_only" || mode == "monitor_and_output" {
+                let _ = routed.insert(rid.clone())
+            }
+        }
+        if !flag(row, "enabled", true) { continue }
+        for f in items(get(row, "audio_filters")) {
+            if !flag(f, "enabled", true) { continue }
+            let fk = text(f, "kind", "")
+            let takes = fk == "compressor" || (fk == "vst3" && !text(f, "plugin", "").is_empty()) || fk.contains("/")
+            if !takes { continue }
+            let key = text(f, "sidechain_source", "")
+            if !key.is_empty() && key != rid { let _ = routed.insert(key) }
+        }
+    }
+    routed
+}
+
+pub fn non_media_audio_slots(setup: Setup) -> u64 {
+    let count = 0u64
+    for src in setup.sources {
+        if is_cover_audio_kind(src.kind) && src.kind != "media" { count += 1 }
+    }
+    count
+}
+
+/// Count of audio inputs that must receive a mixer slot: all non-media audio
+/// sources plus every audio-routed media source.
+pub fn required_audio_slots(setup: Setup) -> u64 {
+    let total = total_audio_slots(setup)
+    if total <= MAX_AUDIO_SLOTS { return total }
+    let routed = audio_routed_media_ids(setup)
+    let count = 0u64
+    for src in setup.sources {
+        if !is_cover_audio_kind(src.kind) { continue }
+        if src.kind != "media" || routed.contains(src.id) { count += 1 }
+    }
+    count
+}
+
+/// Canonical indices into `setup.sources` for the fixed 32-slot audio table.
+/// Prioritizes non-media audio sources, then audio-routed media, then
+/// remaining unrouted media, returning chosen indices in `setup.sources` order.
+pub fn audio_slot_indices(setup: Setup) -> Vec<u64> {
+    let all: Vec<u64> = []
+    for i in 0..setup.sources.len() {
+        if is_cover_audio_kind(setup.sources[i].kind) { all.push(i) }
+    }
+    if all.len() <= MAX_AUDIO_SLOTS { return all }
+    let routed = audio_routed_media_ids(setup)
+    let picked = Vec.filled<bool>(setup.sources.len(), false)
+    let used = 0u64
+    for pass in 0u32..3 {
+        for i in all {
+            if used >= MAX_AUDIO_SLOTS { break }
+            if picked[i] { continue }
+            let src = setup.sources[i]
+            let take = match pass {
+                0 => src.kind != "media",
+                1 => src.kind == "media" && routed.contains(src.id),
+                _ => src.kind == "media",
+            }
+            if take { picked[i] = true; used += 1 }
+        }
+    }
+    let out: Vec<u64> = []
+    for i in all {
+        if picked[i] { out.push(i) }
+    }
+    out
+}
+
+/// Audio-routed media source IDs that could not fit in `MAX_AUDIO_SLOTS`.
+pub fn dropped_routed_media(setup: Setup) -> std.BTreeSet<str> {
+    let dropped = std.BTreeSet.new<str>()
+    if total_audio_slots(setup) <= MAX_AUDIO_SLOTS { return dropped }
+    let routed = audio_routed_media_ids(setup)
+    let chosen = audio_slot_indices(setup)
+    for i in 0..setup.sources.len() {
+        let src = setup.sources[i]
+        if src.kind == "media" && routed.contains(src.id) && !chosen.contains(i) {
+            let _ = dropped.insert(src.id.clone())
+        }
+    }
+    dropped
 }
 
 priv fn total_audio_slots(setup: Setup) -> u64 {
@@ -1092,13 +1241,13 @@ priv fn total_audio_slots(setup: Setup) -> u64 {
 
 priv fn cover_sound_slots_ok(setup: Setup, cover_sources: [str]) -> Vec<std.json.Value> {
     let rows: Vec<std.json.Value> = []
-    let k = 0u64
-    for src in setup.sources {
+    let chosen = audio_slot_indices(setup)
+    for i in 0..setup.sources.len() {
+        let src = setup.sources[i]
         if !is_cover_audio_kind(src.kind) { continue }
         if (cover_sources.any { s => s == src.id }) {
-            rows.push(object([("id", string(src.id)), ("in_range", value(k < 32))]))
+            rows.push(object([("id", string(src.id)), ("in_range", value(chosen.contains(i)))]))
         }
-        k += 1
     }
     rows
 }
@@ -1217,12 +1366,12 @@ priv fn cover_projection(setup: Setup) -> Option<std.json.Value> {
     if truncated { return .None }
     if deps.has_picture && !picture_refs_within_limits(setup, mut json_work) { return .None }
     let audio_ok = if deps.has_audio {
-        value(total_audio_slots(setup) <= 32)
+        array([value(total_audio_slots(setup) <= MAX_AUDIO_SLOTS), value(required_audio_slots(setup) <= MAX_AUDIO_SLOTS)])
     } else {
         std.json.Value.Null
     }
     let media_ok = if deps.has_media {
-        value(total_media_slots(setup) <= 8)
+        value(total_media_slots(setup) <= 32)
     } else {
         std.json.Value.Null
     }
@@ -1307,7 +1456,7 @@ pub fn cover_data_keys(setup: Setup) -> Option<Vec<str>> {
 /// what the Cover output shows or plays. Fails closed if either setup exceeds
 /// traversal or JSON limits.
 pub fn authorize_cover_commit(caller: Caller, covered: bool, before: Setup, after: Setup) fails { RpcError } {
-    if !covered || caller is .LocalPerson { .. } { return }
+    if !covered || (caller is .LocalPerson { .. } && !install_limits(caller).enforce_cover_guard) { return }
     let .Some(prior) = cover_projection(before) else {
         fail denied("cover: cannot verify Cover dependencies while Cover is on; uncover or make the change locally")
     }
@@ -1836,9 +1985,9 @@ test "cover commit guard blocks restricted changes to cover output while allowin
         assert (try authorize_cover_data(caller, true, cv_before, ["cover.canvases"])) is .Err(e) && e.code == NOT_PERMITTED
     }
 
-    // Exhausting the eight media clip slots when Cover uses media is refused for restricted callers.
+    // Exhausting the thirty-two media clip slots when Cover uses media is refused for restricted callers.
     let flood_sources: Vec<std.json.Value> = []
-    for i in 0..8 {
+    for i in 0..32 {
         flood_sources.push(object([("id", string("pad-$i")), ("kind", string("media")), ("files", array([string("/assets/p.wav")]))]))
     }
     let flooded = from_setup(setup_patch(base, object([("sources", array(flood_sources))])))?
@@ -2101,4 +2250,43 @@ test "slideshow display policy matches nested canvas, children, filter, ISO, mas
     assert validate(guide_setup).is_empty()
     assert slideshow_display_policy(guide_setup, "slides") == (240u32, 135u32, true)
     let _ = collect_cover_deps(guide_setup)
+}
+
+test "cover guard protects scene filter edits and counts scene filter asset slots" {
+    let base = parse_setup(r##"{
+        "version": 1, "name": "cov-sf",
+        "canvas": {"width": 320, "height": 180, "fps": 30},
+        "recording": {"folder": "out", "program": {"encoder": {"codec": "h264"}}},
+        "sources": [{"id": "blue", "kind": "color", "color": "#2030ee"}],
+        "scenes": [
+            {"id": "live", "items": [{"source": "blue"}]},
+            {"id": "safe", "items": [{"source": "blue"}], "filters": [{"kind": "image_mask", "path": "/tmp/m0.png"}]}
+        ],
+        "cover": {"scene": "safe"}
+    }"##)?
+    let edited_cov_sf = parse_setup(r##"{
+        "version": 1, "name": "cov-sf",
+        "canvas": {"width": 320, "height": 180, "fps": 30},
+        "recording": {"folder": "out", "program": {"encoder": {"codec": "h264"}}},
+        "sources": [{"id": "blue", "kind": "color", "color": "#2030ee"}],
+        "scenes": [
+            {"id": "live", "items": [{"source": "blue"}]},
+            {"id": "safe", "items": [{"source": "blue"}], "filters": [{"kind": "color_correction", "brightness": 0.2}]}
+        ],
+        "cover": {"scene": "safe"}
+    }"##)?
+    let mcp = Caller.LocalMcp { client: "agent" }
+    assert (try authorize_cover_commit(mcp, true, base, edited_cov_sf)).is_err()
+
+    // Adding 32 image_mask paths onto an unrelated scene's filters overflows the 32-slot shared filter pool.
+    let extra_f = "["
+    for k in 1u32..33u32 {
+        if k > 1 { extra_f.push(",") }
+        extra_f.push("{\"kind\":\"image_mask\",\"id\":\"m$k\",\"path\":\"/tmp/other_$k.png\"}")
+    }
+    extra_f.push("]")
+    let head = r##"{"version":1,"name":"cov-sf","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"out","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"blue","kind":"color","color":"#2030ee"}],"scenes":[{"id":"live","items":[{"source":"blue"}],"filters":"##
+    let tail = r##"},{"id":"safe","items":[{"source":"blue"}],"filters":[{"kind":"image_mask","path":"/tmp/m0.png"}]}],"cover":{"scene":"safe"}}"##
+    let flooded = parse_setup("${head}${extra_f}${tail}")?
+    assert (try authorize_cover_commit(mcp, true, base, flooded)).is_err()
 }

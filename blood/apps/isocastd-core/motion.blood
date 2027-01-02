@@ -527,7 +527,7 @@ priv fn is_audio_only_source(src: std.json.Value) -> bool {
     }
     if kind == "media" {
         let files = isocast.proto.strings(isocast.proto.get(src, "files"))
-        if files.len() == 1 && files[0].ascii_lower_str().ends_with(".wav") { return true }
+        if !files.is_empty() && (files.all { f => is_audio_only_media_path(f) }) { return true }
     }
     false
 }
@@ -941,10 +941,13 @@ priv fn project_layout_scene(mut m: Motion, before: Motion, moving: bool, d: Dem
             continue
         }
 
+        let fit = isocast.proto.text(p.raw, "fit", "stretch")
         let item = isocast.proto.Item {
             style: style.clone(),
             blend: isocast.proto.text(p.raw, "blend", "normal"),
             animations: isocast.proto.get(p.raw, "animations"),
+            align: isocast.proto.text(p.raw, "align", "center"),
+            native_fit: fit == "none" && !p.has_layout && isocast.proto.get(p.raw, "rect").is_object(),
             text_key,
             source,
             scene: nested_scene,
@@ -954,7 +957,7 @@ priv fn project_layout_scene(mut m: Motion, before: Motion, moving: bool, d: Dem
             h: rel.h.to_f64(),
             background,
             crop: isocast.proto.get(p.raw, "crop"),
-            fit: isocast.proto.text(p.raw, "fit", "stretch"),
+            fit,
             corner_radius: item_corner_radius(p.raw, style),
             opacity: p.opacity,
             visible: p.shown,
@@ -1149,10 +1152,13 @@ priv fn solve_static_layout_files(raw_layout: std.json.Value, scene_id: str, can
             continue
         }
 
+        let fit = isocast.proto.text(p.raw, "fit", "stretch")
         let item = isocast.proto.Item {
             style: style.clone(),
             blend: isocast.proto.text(p.raw, "blend", "normal"),
             animations: isocast.proto.get(p.raw, "animations"),
+            align: isocast.proto.text(p.raw, "align", "center"),
+            native_fit: fit == "none" && !p.has_layout && isocast.proto.get(p.raw, "rect").is_object(),
             text_key,
             source,
             scene: nested_scene,
@@ -1162,7 +1168,7 @@ priv fn solve_static_layout_files(raw_layout: std.json.Value, scene_id: str, can
             h: rel.h.to_f64(),
             background,
             crop: isocast.proto.get(p.raw, "crop"),
-            fit: isocast.proto.text(p.raw, "fit", "stretch"),
+            fit,
             corner_radius: item_corner_radius(p.raw, style),
             opacity: p.opacity,
             visible: p.shown,
@@ -1378,6 +1384,20 @@ priv fn solve_scene_layout_setup_files(setup: isocast.proto.Setup, root_scene: s
     let overflow = false
     collect_layout_scene_deps(out, raw_scenes.view_of(), root_idx, canvas_filter, 0,
         mut scene_indices, mut seen_sources, mut item_visits, mut overflow)
+    // Also follow extra-canvas overrides on nested scenes (including scenes first reached via mask_scene).
+    let extra_targets = target_extra_canvases(out, canvas_filter)
+    let ei = 1u64
+    while !overflow && !extra_targets.is_empty() && ei < scene_indices.len() {
+        let sidx = scene_indices[ei]
+        ei += 1
+        if sidx >= raw_scenes.len() { overflow = true; break }
+        for c in extra_targets {
+            if resolve_extra_canvas_slot(raw_scenes[sidx], c.id) is .Some((layout_obj, _)) {
+                collect_layout_item_deps(out, raw_scenes.view_of(), isocast.proto.items(isocast.proto.get(layout_obj, "items")).view_of(),
+                    1, 0, mut scene_indices, mut seen_sources, mut item_visits, mut overflow)
+            }
+        }
+    }
     if overflow {
         return (out, false, "scene dependency limit")
     }
@@ -1618,31 +1638,46 @@ priv fn thaw(mut pinned: Vec<Clip>) needs { Surfaces } {
     pinned.clear()
 }
 
+// Reserve banks [bank, bank + 48) (strictly below TRANSITION_CANVAS_BANK = 19150).
+priv const FREEZE_MAX_SLOTS: u64 = 48 * 64
+
 priv fn freeze(mut pinned: Vec<Clip>, clips: Vec<Clip>, bank: u16) -> Vec<str> needs { Surfaces } {
     thaw(mut pinned)
     let failed: Vec<str> = []
+    let next_slot = 0u64
     for i in 0..clips.len() {
         let copy = clips[i].clone()
         if copy.filter_asset.is_some() { continue }
-        let idx = pinned.len().to_u16()
-        let frame_bank = bank + idx / 64u16
-        let frame_slot = idx % 64u16
         if copy.frame.take() is .Some(desc) {
-            let gen = (std.sync.next_unique_id() % 4294967294u64 + 1u64).to_u32()
-            let alias = frame.Token.new(frame_bank, frame_slot, gen)
-            if (try Surfaces.alias_external(alias, desc.token)).is_ok() {
-                desc.token = alias
-                copy.frame = .Some(desc)
+            if next_slot < FREEZE_MAX_SLOTS {
+                let frame_bank = bank + (next_slot / 64u64).to_u16()
+                let frame_slot = (next_slot % 64u64).to_u16()
+                next_slot += 1
+                let gen = (std.sync.next_unique_id() % 4294967294u64 + 1u64).to_u32()
+                let alias = frame.Token.new(frame_bank, frame_slot, gen)
+                if (try Surfaces.alias_external(alias, desc.token)).is_ok() {
+                    desc.token = alias
+                    copy.frame = .Some(desc)
+                } else {
+                    failed.push(copy.id.clone())
+                }
             } else {
                 failed.push(copy.id.clone())
             }
         }
         if copy.fade_frame.take() is .Some(fdesc) {
-            let fgen = (std.sync.next_unique_id() % 4294967294u64 + 1u64).to_u32()
-            let falias = frame.Token.new(bank + 2u16 + idx / 64u16, frame_slot, fgen)
-            if (try Surfaces.alias_external(falias, fdesc.token)).is_ok() {
-                fdesc.token = falias
-                copy.fade_frame = .Some(fdesc)
+            if next_slot < FREEZE_MAX_SLOTS {
+                let fade_bank = bank + (next_slot / 64u64).to_u16()
+                let fade_slot = (next_slot % 64u64).to_u16()
+                next_slot += 1
+                let fgen = (std.sync.next_unique_id() % 4294967294u64 + 1u64).to_u32()
+                let falias = frame.Token.new(fade_bank, fade_slot, fgen)
+                if (try Surfaces.alias_external(falias, fdesc.token)).is_ok() {
+                    fdesc.token = falias
+                    copy.fade_frame = .Some(fdesc)
+                } else if !failed.contains(copy.id) {
+                    failed.push(copy.id.clone())
+                }
             } else if !failed.contains(copy.id) {
                 failed.push(copy.id.clone())
             }

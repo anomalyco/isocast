@@ -1,0 +1,281 @@
+namespace svg
+
+/// Parses a standalone path with no document-level transforms.
+priv fn path_data(d: [u8]) -> PathBuf {
+    let p = path_buf_new(16)
+    parse_path_d(d, whole(d), mut p)
+    p
+}
+
+/// Requires a nonempty finite box, allowing round-off in curve extrema.
+priv fn check_box(b: BBox, x0: f64, y0: f64, x1: f64, y1: f64) needs { std.test.Asserts } {
+    assert b.valid
+    near(b.min_x, x0)
+    near(b.min_y, y0)
+    near(b.max_x, x1)
+    near(b.max_y, y1)
+}
+
+test "moveto repeats as lineto and close resets the relative origin" {
+    let expected = path_buf_new(8)
+    expected.move_to(1.0, 2.0)
+    expected.line_to(3.0, 4.0)
+    expected.line_to(5.0, 4.0)
+    expected.line_to(5.0, 7.0)
+    expected.close()
+    expected.move_to(1.0, 2.0)
+    expected.line_to(0.0, 1.0)
+    let p = path_buf_new(0)
+    for d in ["M1,2 3,4H5V7ZZL0 1", "m1 2 2 2h2v3zzl-1-1", "M1 2L3 4 5 4 5 7zl-1-1"] {
+        parse_path_d(d, whole(d), mut p)
+        assert p.cmds == expected.cmds
+    }
+    p.clear()
+    assert p.is_empty()
+    let many = std.text.repeat("z", MAX_PATH_COMMANDS + 1)
+    assert path_data("M0 0${many}").cmds == path_data("M0 0Z").cmds
+}
+
+test "smooth commands reflect the preceding control only within the same curve family" {
+    let expected = path_buf_new(6)
+    expected.move_to(0.0, 0.0)
+    expected.cubic_to(1.0, 2.0, 3.0, 4.0, 5.0, 6.0)
+    expected.cubic_to(7.0, 8.0, 9.0, 2.0, 11.0, 3.0)
+    expected.quad_to(11.0, 3.0, 13.0, 5.0)
+    expected.quad_to(15.0, 7.0, 17.0, 8.0)
+    expected.cubic_to(17.0, 8.0, 20.0, 8.0, 21.0, 0.0)
+    for d in [
+        "M0 0C1 2 3 4 5 6S9 2 11 3T13 5 17 8S20 8 21 0",
+        "m0 0c1 2 3 4 5 6s4-4 6-3q0 0 2 2t4 3s3 0 4-8",
+        "M0 0C1 2 3 4 5 6 7 8 9 2 11 3Q11 3 13 5 15 7 17 8S20 8 21 0",
+    ] {
+        assert path_data(d).cmds == expected.cmds
+    }
+}
+
+test "malformed paths retain only complete commands before the first error" {
+    let p = path_data("M0 0")
+    for suffix in [
+        "L1", "Q1 2 3", "C0 1 2 3 4", "S1 2 3", "T4", "A2 3 0 2 1 5 6", "A2 3 0 0 3 5 6",
+        "a1 1 0 01", "H1e400", "Vnan", "X2 3L4 5", "l1e308 0", "m1e308 1",
+    ] {
+        let text = "M1e308 2${suffix}"
+        parse_path_d(text, whole(text), mut p)
+        assert p.cmds.len() == 1
+        assert p.cmds[0] == .Move { x: 1e308, y: 2.0 }
+    }
+    for invalid in ["1 2", "", "M", "M2", "M. .", "MNaN 5"] {
+        parse_path_d(invalid, whole(invalid), mut p)
+        assert p.is_empty()
+    }
+}
+
+test "packed numbers keep decimal points, signs and exponents on the correct coordinates" {
+    let p = path_data("M.5.25l+1e1-2E-1h.5.5")
+    assert p.cmds.len() == 4
+    assert p.cmds[0] == .Move { x: 0.5, y: 0.25 }
+    let assert .Line { x, y } = p.cmds[3]
+    near(x, 11.5)
+    near(y, 0.05)
+}
+
+test "arc radii expand to span the chord and the sweep flag selects the semicircle" {
+    for d in ["M0 0A1 1 0 0110 0", "M0 0a-5 -5 0 0 1 10 0", "M0 0A5 5 0 1 1 10 0"] {
+        let p = path_data(d)
+        assert p.cmds.len() == 3
+        assert p.cmds[1] is .Cubic
+        let assert .Cubic { x, y, .. } = p.cmds[2]
+        assert x == 10.0
+        assert y == 0.0
+        check_box(path_bbox(p), 0.0, -5.0, 10.0, 0.0)
+    }
+    let other = path_data("M0 0A5 5 0 0010 0")
+    check_box(path_bbox(other), 0.0, 0.0, 10.0, 5.0)
+}
+
+test "large arcs traverse three quadrants and rotated ellipses swap their axes" {
+    let small = path_data("M1 0A1 1 0 0 1 0 1")
+    let large = path_data("M1 0A1 1 0 1 1 0 1")
+    check_box(path_bbox(small), 0.0, 0.0, 1.0, 1.0)
+    check_box(path_bbox(large), 0.0, 0.0, 2.0, 2.0)
+    assert large.cmds.len() == 4
+    let rotated = path_data("M0 0a3 5 90 0 1 10 0")
+    check_box(path_bbox(rotated), 0.0, -3.0, 10.0, 0.0)
+}
+
+test "coincident arcs disappear and zero or unrepresentable radii fall back to a line" {
+    let p = path_data("M1 2A3 4 0 1 1 1 2")
+    assert p.cmds.len() == 1
+    for d in ["M1 2A0 5 0 0 1 3 4", "M1 2a9 0 0 0 0 2 2", "M1 2A1e300 1e300 0 0 1 3 4"] {
+        let line = path_data(d)
+        assert line.cmds.len() == 2
+        assert line.cmds[1] == .Line { x: 3.0, y: 4.0 }
+    }
+}
+
+/// Checks every segment, including both control points and the exact final endpoint.
+priv fn check_arc(p: PathBuf, n: u64, ex: f64, ey: f64) needs { std.test.Asserts } {
+    assert p.cmds.len() == n + 1
+    for i in 1..p.cmds.len() {
+        let assert .Cubic { c1x, c1y, c2x, c2y, x, y } = p.cmds[i]
+        assert c1x.is_finite()
+        assert c1y.is_finite()
+        assert c2x.is_finite()
+        assert c2y.is_finite()
+        assert x.is_finite()
+        assert y.is_finite()
+        assert c1x != c2x || c1y != c2y
+        if i == n {
+            assert x == ex
+            assert y == ey
+        }
+    }
+}
+
+test "small and huge circular arcs preserve the subtended angle" {
+    let radii: [f64; 2] = [1e-5, 1e80]
+    for r in radii {
+        let p = path_data("M0 0")
+        arc_to_cubics(mut p, 0.0, 0.0, r, r, 0.0, false, true, r, 0.0)
+        check_arc(p, 1, r, 0.0)
+        p.cmds.truncate(1)
+        arc_to_cubics(mut p, 0.0, 0.0, r, r, 0.0, true, true, r, 0.0)
+        check_arc(p, 4, r, 0.0)
+        let assert .Cubic { x, y, .. } = p.cmds[2]
+        near(x / r, 0.5)
+        near(y / r, -1.0 - std.f64.sqrt(0.75))
+    }
+}
+
+test "a vanishing angle distinguishes a chord from a full turn in either direction" {
+    for flag in ["0", "1"] {
+        for radii in ["1e40 1e40 0", "1e80 1e80 0", "1e80 1e80 45"] {
+            let line = path_data("M0 0A${radii} 0 ${flag} 10 0")
+            assert line.cmds == path_data("M0 0H10").cmds
+        }
+        let cases: [(str, f64, f64, f64); 4] = [
+            ("100 100 0", 1e-6, 0.0, 100.0), ("1e80 1e80 0", 10.0, 0.0, 1e80),
+            ("1e80 1e80 45", 10.0, 0.0, 1e80), ("1e305 1 0", 0.0, 1e-9, 1e305),
+        ]
+        for (radii, dx, dy, r) in cases {
+            let p = path_data("M0 0A${radii} 1 ${flag} ${dx} ${dy}")
+            check_arc(p, 4, dx, dy)
+            let assert .Cubic { x, y, .. } = p.cmds[2]
+            near((if dx == 0.0 { x } else { -y }) / r, if flag == "1" { 2.0 } else { -2.0 })
+        }
+    }
+}
+
+test "unrepresentable arc centers and controls roll back to one line" {
+    // The tall major arc completes one quadrant before the second exceeds binary64.
+    for (arc, line) in [
+        ("M0 0A1e155 1e155 0 0 1 1 0", "M0 0H1"),
+        ("M0 0A1 1e308 0 1 1 .2 0", "M0 0H.2"),
+        ("M0-8.8e307A1 1.79e308 0 0 1 2-8.8e307", "M0-8.8e307H2"),
+    ] {
+        assert path_data(arc).cmds == path_data(line).cmds
+    }
+}
+
+test "extreme ellipses preserve control points under a quarter turn" {
+    let chords: [(f64, f64); 2] = [(2e301, 0.0), (0.0, 0.0002)]
+    for (dx, dy) in chords {
+        let a = path_data("M0 0")
+        let b = path_data("M0 0")
+        arc_to_cubics(mut a, 0.0, 0.0, 1e305, 1.0, 0.0, true, true, dx, dy)
+        arc_to_cubics(mut b, 0.0, 0.0, 1.0, 1e305, 0.0, true, true, -dy, dx)
+        check_arc(a, 4, dx, dy)
+        check_arc(b, 4, -dy, dx)
+        for i in 1..5 {
+            let assert .Cubic { c1x, c1y, c2x, c2y, .. } = a.cmds[i]
+            let assert .Cubic { c1x: u, c1y: v, c2x: s, c2y: t, .. } = b.cmds[i]
+            near(c1x / 1e305, v / 1e305)
+            near(c2x / 1e305, t / 1e305)
+            near(c1y, -u)
+            near(c2y, -s)
+        }
+    }
+}
+
+test "near diameters retain their center offset and rotated ellipses keep both radii" {
+    let p = path_data("M0 0A1 1 0 0 1 1.9999999999999996 2.1073424255447e-8")
+    let assert .Cubic { y, .. } = p.cmds[1]
+    // lambda is three ulps below one; the center rises by sqrt(3 * 2^-53).
+    assert (y + 1.0 - 1.05367121277235e-8 - 1.82501207499443e-8).abs() < 1e-13
+    check_box(path_bbox(path_data("M0 0A1 2 0 0 1 10 0")), 0.0, -10.0, 10.0, 0.0)
+    let q = path_data("M0 0A2 4 30 0 1 1.7320508075688772 1")
+    let assert .Cubic { c1x, c1y, c2x, c2y, x, y } = q.cmds[1]
+    let h = 4.0 * (1.0 - std.f64.sqrt(0.75))
+    near((3.0 * (c1x + c2x) + x) / 8.0, x * 0.5 + h * 0.5)
+    near((3.0 * (c1y + c2y) + y) / 8.0, 0.5 - h * std.f64.sqrt(0.75))
+}
+
+test "path bounds include interior extrema and ignore nonfinite points" {
+    let b = bbox_empty()
+    bbox_include(mut b, std.f64.NAN, 9.0)
+    assert !b.valid
+    bbox_include(mut b, 1.0, 3.0)
+    bbox_include(mut b, -2.0, 4.0)
+    check_box(b, -2.0, 3.0, 1.0, 4.0)
+    check_box(path_bbox(path_data("M0 0Q4 8 8 0")), 0.0, 0.0, 8.0, 4.0)
+    check_box(path_bbox(path_data("M0 0C0 8 8 8 8 0")), 0.0, 0.0, 8.0, 6.0)
+    let s = path_bbox(path_data("M0 0C1 6 2-6 3 0"))
+    let peak = std.f64.sqrt(3.0)
+    check_box(s, 0.0, -peak, 3.0, peak)
+    let huge = path_bbox(path_data("M0 0Q1e308 0 0 0"))
+    assert huge.max_x == 5e307
+    check_box(path_bbox(path_data("M1e308 0Q-1e308 0 1e308 0")), 0.0, 0.0, 1e308, 0.0)
+}
+
+test "rectangles clamp corner radii independently and reset invalid geometry" {
+    let p = path_buf_new(0)
+    build_rect_path(mut p, 1.0, 2.0, 6.0, 4.0, 99.0, 99.0)
+    assert p.cmds.len() == 10
+    assert p.cmds[0] == .Move { x: 4.0, y: 2.0 }
+    let assert .Cubic { x, y, .. } = p.cmds[2]
+    assert x == 7.0
+    assert y == 4.0
+    check_box(path_bbox(p), 1.0, 2.0, 7.0, 6.0)
+    build_rect_path(mut p, 1.0, 2.0, 6.0, 4.0, -1.0, 1.0)
+    assert p.cmds == path_data("M1 2H7V6H1Z").cmds
+    build_rect_path(mut p, 1e308, 0.0, 1e308, 1.0, 0.0, 0.0)
+    assert p.is_empty()
+}
+
+test "ellipses close exactly and clear invalid or overflowing bounds" {
+    let p = path_buf_new(6)
+    build_ellipse_path(mut p, 2.0, 3.0, 4.0, 1.0)
+    check_box(path_bbox(p), -2.0, 2.0, 6.0, 4.0)
+    assert p.cmds[5] is .Close
+    build_ellipse_path(mut p, 1e308, 0.0, 1e308, 1.0)
+    assert p.is_empty()
+    p.move_to(0.0, 0.0)
+    build_ellipse_path(mut p, 1.0, 2.0, 0.0, 3.0)
+    assert p.is_empty()
+}
+
+test "polylines keep complete pairs and only polygons close explicitly" {
+    let text = "1,2 3-4 5,6 7"
+    let p = path_buf_new(3)
+    build_points_path(text, whole(text), false, mut p)
+    assert p.cmds == path_data("M1 2L3-4 5 6").cmds
+    build_points_path(text, whole(text), true, mut p)
+    assert p.cmds == path_data("M1 2L3-4 5 6Z").cmds
+}
+
+prop "relative path coordinates round trip through signed decimal deltas" {
+    let x = std.Gen.range_i64(-1000, 1000)
+    let y = std.Gen.range_i64(-1000, 1000)
+    let dx = std.Gen.range_i64(-1000, 1000)
+    let dy = std.Gen.range_i64(-1000, 1000)
+    let d = "M${x} ${y}l${dx},${dy}h.5v-.5q.5.5 1-2"
+    let expected = path_buf_new(2)
+    expected.move_to(x.to_f64(), y.to_f64())
+    expected.line_to((x + dx).to_f64(), (y + dy).to_f64())
+    let a = (x + dx).to_f64() + 0.5
+    let b = (y + dy).to_f64() - 0.5
+    expected.line_to(a, b + 0.5)
+    expected.line_to(a, b)
+    expected.quad_to(a + 0.5, b + 0.5, a + 1.0, b - 2.0)
+    assert path_data(d).cmds == expected.cmds
+}

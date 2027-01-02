@@ -25,7 +25,7 @@ priv fn project_row_paths(folder: str, id: str, name: str, takes: Vec<str>, file
 }
 
 priv fn plugin_project_row(dir: str) -> Option<std.json.Value> needs { mediaio.Storage } {
-    let handle = mediaio.Storage.open_dir(dir, false) ?? return .None
+    let handle = mediaio.Storage.open_dir_strict(dir) ?? return .None
     defer { mediaio.Storage.close_dir(move handle) ?? () }
     let info = project_info_at(handle)
     let project = isocast.proto.text(info, "id", "")
@@ -74,10 +74,10 @@ priv fn plugin_project_row(dir: str) -> Option<std.json.Value> needs { mediaio.S
 
 // Sort folders newest-first before applying caller limit or metadata budget.
 // Rename searches all projects without the listing budget so old projects stay renameable.
-priv fn projects_with_budget(
-    ctl: isocast.control.Controller, mut out: isocast.control.Outcome, method: str, p: std.json.Value, meta_cap: u64,
-) -> std.json.Value needs { std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
-    let root = ctl.setup.recording.folder
+priv fn projects_in_dir(
+    ctl: isocast.control.Controller, root_dir: mediaio.Dir, root: str, person: bool,
+    mut out: isocast.control.Outcome, method: str, p: std.json.Value, meta_cap: u64,
+) -> std.json.Value needs { mediaio.Storage } fails { isocast.proto.RpcError } {
     let rows: Vec<std.json.Value> = []
     let list_warnings: Vec<str> = []
     let rename = method == "rename_project"
@@ -88,8 +88,7 @@ priv fn projects_with_budget(
     if rename && ctl.session is .Some(session) && session.manifest.session == target {
         fail isocast.proto.RpcError { code: isocast.proto.WRONG_STATE, message: "project: stop recording before renaming" }
     }
-    if (try mediaio.Storage.open_dir(root, false)) is .Ok(root_dir) {
-        defer { mediaio.Storage.close_dir(move root_dir) ?? () }
+    {
         let all = mediaio.Storage.list_dir_at(root_dir) ?? []
         all.sort_by { a, b => b.name.cmp(a.name) }
         let used = 0u64
@@ -198,14 +197,8 @@ priv fn projects_with_budget(
                 }
                 let new_name = isocast.proto.text(p, "name", "")
                 index.rename_project(id, new_name) catch { err => fail library_error(err) }
-                if has_separator(prefix) || prefix.contains("..") { fail isocast.proto.invalid("project: invalid folder prefix") }
-                let dest = "$root/$prefix$new_name"
-                let suffix = 1u64
-                while dest != dir && (std.sys.Fs.exists(dest) ?? fail isocast.proto.invalid("project: cannot inspect destination")) {
-                    suffix += 1
-                    dest = "$root/$prefix$new_name $suffix"
-                }
-                if dest != dir { std.sys.Fs.rename(dir, dest) ?? fail isocast.proto.invalid("project: cannot rename directory") }
+                let dest_leaf = rename_project_dir_at(root_dir, proj_dir, ProjectRename { old_leaf: folder.name.clone(), project_id: id.clone(), prefix: prefix.clone(), new_name: new_name.clone(), allow_fallback: person }, takes)?
+                let dest = "$root/$dest_leaf"
                 let tpaths = ["$dest/${t.0}" for t in takes]
                 let fpaths: Vec<str> = []
                 for t in takes { for fp in t.3 { fpaths.push("$dest/$fp") } }
@@ -224,9 +217,21 @@ priv fn projects_with_budget(
     res.finish()
 }
 
-priv fn projects(s: Server, mut out: isocast.control.Outcome, method: str, p: std.json.Value) -> std.json.Value
+priv fn projects_with_budget(
+    ctl: isocast.control.Controller, mut out: isocast.control.Outcome, method: str, p: std.json.Value, meta_cap: u64,
+) -> std.json.Value needs { mediaio.Storage } fails { isocast.proto.RpcError } {
+    let root = ctl.setup.recording.folder
+    if (try mediaio.Storage.open_dir(root, false)) is .Ok(root_dir) {
+        defer { mediaio.Storage.close_dir(move root_dir) ?? () }
+        return projects_in_dir(ctl, root_dir, root, false, mut out, method, p, meta_cap)?
+    }
+    if method == "rename_project" { fail isocast.proto.invalid("project: unknown id") }
+    isocast.proto.object([("projects", isocast.proto.array([]))])
+}
+
+priv fn projects(mut s: Server, caller: isocast.proto.Caller, mut out: isocast.control.Outcome, method: str, p: std.json.Value) -> std.json.Value
     needs { std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
-    projects_with_budget(s.ctl, mut out, method, p, MAX_TOTAL_METADATA_BYTES)?
+    projects_checked(mut s, caller, mut out, method, p)?
 }
 
 test "project listing sorts newest first, marks truncation, and rename reaches the oldest project" {

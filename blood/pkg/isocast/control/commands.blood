@@ -134,27 +134,41 @@ priv fn revision(c: Controller, params: std.json.Value, required: bool) fails { 
     if expected != c.revision { fail isocast.proto.conflict(expected, c.revision) }
 }
 
-priv fn fixed_sources(raw: std.json.Value) -> Vec<std.json.Value> {
+priv fn fixed_sources(setup: isocast.proto.Setup, raw: std.json.Value) -> Vec<std.json.Value> {
     let rows: Vec<std.json.Value> = []
+    let iso = isocast.proto.get(isocast.proto.get(raw, "recording"), "iso")
+    let iso_on = isocast.proto.flag(iso, "enabled", false)
+    let iso_ids = isocast.proto.strings(isocast.proto.get(iso, "sources"))
     for row in isocast.proto.items(isocast.proto.get(raw, "sources")) {
         let kind = isocast.proto.text(row, "kind", "")
-        if kind == "display" || kind == "camera" || kind == "window" {
-            // Capture selectors may change in flight. ISO geometry and
-            // ordering still belong to the already-open encoder and writer.
-            let iso = isocast.proto.get(isocast.proto.get(raw, "recording"), "iso")
-            let id = isocast.proto.text(row, "id", "")
-            if isocast.proto.flag(row, "iso", false) || (isocast.proto.flag(iso, "enabled", false) &&
-                isocast.proto.strings(isocast.proto.get(iso, "sources")).contains(id)) {
+        let id = isocast.proto.text(row, "id", "")
+        let has_iso = isocast.proto.flag(row, "iso", false) || (iso_on && iso_ids.contains(id))
+        if kind == "display" || kind == "camera" || kind == "window" || kind == "application" {
+            // Capture selectors may change in flight. ISO geometry, bit depth
+            // and ordering still belong to the already-open encoder and writer.
+            if has_iso {
                 rows.push(isocast.proto.object([("id", isocast.proto.string(id)), ("width", isocast.proto.get(row, "width")),
-                    ("height", isocast.proto.get(row, "height")), ("fps", isocast.proto.get(row, "fps"))]))
+                    ("height", isocast.proto.get(row, "height")), ("fps", isocast.proto.get(row, "fps")),
+                    ("bit_depth", isocast.proto.value(isocast.proto.iso_source_bit_depth(setup, id)))]))
             }
             continue
         }
         if audio_only(kind) { continue }
-        if kind == "solid" || kind == "color" || kind == "chat" { continue }
-        if kind == "media" {
+        if kind == "solid" || kind == "color" || kind == "chat" {
+            if has_iso {
+                rows.push(isocast.proto.object([("id", isocast.proto.string(id)),
+                    ("bit_depth", isocast.proto.value(isocast.proto.iso_source_bit_depth(setup, id)))]))
+            }
+            continue
+        }
+        if kind == "media" && !has_iso {
             let files = isocast.proto.strings(isocast.proto.get(row, "files"))
-            if files.len() == 1 && files[0].ends_with(".wav") { continue }
+            if !files.is_empty() && (files.all { f =>
+                let lo = f.trim().ascii_lower_str()
+                lo.ends_with(".wav") || lo.ends_with(".mp3") || lo.ends_with(".m4a") || lo.ends_with(".aac") ||
+                    lo.ends_with(".aif") || lo.ends_with(".aiff") || lo.ends_with(".aifc") || lo.ends_with(".caf") ||
+                    lo.ends_with(".ogg") || lo.ends_with(".flac") || lo.ends_with(".opus")
+            }) { continue }
         }
         // Keyed patches move id to the end of the row. Compare it in a
         // stable position so a mixer or label edit cannot look like a new input.
@@ -183,13 +197,13 @@ priv fn install(mut c: Controller, mut out: Outcome, caller: isocast.proto.Calle
         // Layer composition and mix controls can change without replacing
         // the running video devices, writer, clock or encoder configuration.
         let allowed = c.setup.raw.clone()
-        let mask = isocast.proto.object([("sources", .Null), ("scenes", .Null), ("cover", .Null), ("chat", .Null), ("audio", isocast.proto.object([("alerts", .Null), ("monitoring_device", .Null), ("pan_law", .Null)])), ("governor", .Null),
+        let mask = isocast.proto.object([("sources", .Null), ("scenes", .Null), ("cover", .Null), ("chat", .Null), ("developer", .Null), ("audio", isocast.proto.object([("alerts", .Null), ("monitoring_device", .Null), ("pan_law", .Null)])), ("governor", .Null),
             ("recording", isocast.proto.object([("program", isocast.proto.object([("audio", .Null)]))]))])
         let prior = isocast.proto.setup_result(c.setup)
         let next = isocast.proto.setup_result(setup)
         if isocast.proto.merge_patch(prior, mask) == isocast.proto.merge_patch(next, mask) {
-            let before = fixed_sources(prior)
-            let after = fixed_sources(next)
+            let before = fixed_sources(c.setup, prior)
+            let after = fixed_sources(setup, next)
             if before == after && iso_inputs(c.setup) == iso_inputs(setup) { allowed = setup.raw.clone() }
         }
         // A pinned preview can retain its renderer across a destination
@@ -221,6 +235,14 @@ priv fn install(mut c: Controller, mut out: Outcome, caller: isocast.proto.Calle
     }
     c.preview = setup.preview_scene.clone()
     c.failovers = source_failovers(setup)
+    let next_dev = debug_from_setup(setup)
+    if next_dev.enabled != c.debug.enabled || next_dev.auto_off_hours != c.debug.auto_off_hours {
+        let since = if next_dev.enabled { c.debug.since_ms } else { 0u64 }
+        let until = if !next_dev.enabled || next_dev.auto_off_hours == 0 || since == 0 { 0u64 }
+            else { since.saturating_add(next_dev.auto_off_hours.saturating_mul(3600000)) }
+        c.debug = Debug { enabled: next_dev.enabled, auto_off_hours: next_dev.auto_off_hours, since_ms: since, until_ms: until }
+        out.effects.push(.SetDebug(c.debug))
+    }
     c.setup = setup.clone()
     if is_streaming(c) && !c.vod && c.setup.stream.service == "twitch" && (c.setup.sources.any { src => !src.vod }) {
         emit(c, mut out, "warning", isocast.proto.object([("message", isocast.proto.string("Excluded audio IS going into the VOD until the next stream start"))]))
@@ -423,12 +445,30 @@ priv fn watch(mut c: Controller, req: isocast.proto.Request) -> std.json.Value f
 
 priv fn debug_set(mut c: Controller, mut out: Outcome, params: std.json.Value, ms: u64) -> std.json.Value fails { isocast.proto.RpcError } {
     let enabled = isocast.proto.get(params, "enabled")
+    let raw_hours = isocast.proto.get(params, "auto_off_hours")
+    if enabled.is_null() && raw_hours.is_null() {
+        fail isocast.proto.invalid("params: give enabled (true or false), auto_off_hours (0 for never), or both")
+    }
     if !enabled.is_null() && !enabled.is_bool() { fail isocast.proto.invalid("enabled: expected true or false") }
     let hours = isocast.proto.number(params, "auto_off_hours", c.debug.auto_off_hours)
+    if hours > MAX_AUTO_OFF_HOURS {
+        fail isocast.proto.invalid("auto_off_hours: $hours is over the maximum $MAX_AUTO_OFF_HOURS (use 0 to keep developer mode on until turned off)")
+    }
     let on = enabled.as_bool() ?? c.debug.enabled
-    c.debug = Debug { enabled: on, auto_off_hours: hours,
-        until_ms: if hours == 0 || !on { 0 } else { ms.saturating_add(hours.saturating_mul(3600000)) } }
-    c.setup.raw = isocast.proto.merge_patch(c.setup.raw, isocast.proto.object([("developer", isocast.proto.object([("enabled", isocast.proto.value(on))]))]))
+    let prev_dev = isocast.proto.get(c.setup.raw, "developer")
+    let since = if !on { 0u64 } else if enabled.as_bool() == .Some(true) || c.debug.since_ms == 0 { ms } else { c.debug.since_ms }
+    let until = if hours == 0 || !on || since == 0 { 0u64 } else { since.saturating_add(hours.saturating_mul(3600000)) }
+    c.debug = Debug { enabled: on, auto_off_hours: hours, since_ms: since, until_ms: until }
+    let next_dev = isocast.proto.object([
+        ("enabled", isocast.proto.value(on)),
+        ("auto_off_hours", isocast.proto.value(hours)),
+    ])
+    c.setup.raw = isocast.proto.merge_patch(c.setup.raw, isocast.proto.object([("developer", next_dev.clone())]))
+    if prev_dev != next_dev {
+        if c.revision < std.u64.MAX { c.revision += 1 }
+        out.effects.push(.SaveSetupAtomic { revision: c.revision, json: isocast.proto.setup_json(c.setup) })
+        emit(c, mut out, "setup_changed", isocast.proto.object([("revision", isocast.proto.value(c.revision))]))
+    }
     out.effects.push(.SetDebug(c.debug))
     debug_status(c)
 }
@@ -742,4 +782,34 @@ test "unsupported setting warnings emit only when new and scale_filter stays out
     let ok_full = call(mut c, "apply", isocast.proto.object([("revision", isocast.proto.value(c.revision)), ("setup", full_doc)]), 5)
     let rf = result(ok_full)?
     assert isocast.proto.items(isocast.proto.get(rf, "notes")).any { n => (n.as_str() ?? "").contains("rtmp") }
+}
+
+test "live edits block ISO bit_depth changes across all video kinds and allow non-ISO application edits" {
+    let raw = r##"{"version":1,"name":"LiveIso","canvas":{"width":640,"height":360,"fps":30},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}},"iso":{"enabled":true,"sources":["screen","app","bg","chat"],"encoder":{"codec":"hevc","bit_depth":8}}},"sources":[{"id":"screen","kind":"display"},{"id":"app","kind":"application","app":"Safari","display":"main","cursor":true},{"id":"bg","kind":"color","color":"#112233"},{"id":"chat","kind":"chat","channel":"demo"},{"id":"free","kind":"application","app":"Notes"}],"scenes":[{"id":"main","items":[{"source":"screen"},{"source":"app"},{"source":"bg"},{"source":"free"}]}]}"##
+    for mode in ["record", "stream"] {
+        let c = Controller.new(isocast.proto.parse_setup(raw)?)
+        if mode == "record" {
+            let _ = begin(mut c)?
+        } else {
+            c.stream_state = .Live
+            c.engine_state = .Running
+        }
+        // Changing effective ISO bit_depth on display, application, color, or chat is refused.
+        for id in ["screen", "app", "bg", "chat"] {
+            let req = isocast.proto.parse_json("{\"revision\":${c.revision},\"patch\":{\"sources\":[{\"id\":\"$id\",\"encoder\":{\"bit_depth\":10}}]}}")?
+            let res = call(mut c, "apply", req, 0)
+            assert res.reply is .Immediate(msg) && msg.contains("stop outputs before changing setup")
+        }
+        // Editing selector/cursor/name on an ISO application source and color on an ISO color source succeeds.
+        let edit_app = isocast.proto.parse_json("{\"revision\":${c.revision},\"patch\":{\"sources\":[{\"id\":\"app\",\"app\":\"Terminal\",\"display\":\"2\",\"cursor\":false,\"name\":\"Term\"},{\"id\":\"bg\",\"color\":\"#445566\"}]}}")?
+        let ok1 = call(mut c, "apply", edit_app, 0)
+        assert ok1.reply is .Immediate(m1) && !m1.contains("error")
+        // Adding, editing, and removing a non-ISO application source succeeds while live.
+        let add_app = isocast.proto.parse_json("{\"revision\":${c.revision},\"patch\":{\"sources\":[{\"id\":\"extra\",\"kind\":\"application\",\"app\":\"Mail\"}]}}")?
+        let ok2 = call(mut c, "apply", add_app, 0)
+        assert ok2.reply is .Immediate(m2) && !m2.contains("error")
+        let rm_app = isocast.proto.parse_json("{\"revision\":${c.revision},\"patch\":{\"sources\":[{\"id\":\"extra\",\"remove\":true}]}}")?
+        let ok3 = call(mut c, "apply", rm_app, 0)
+        assert ok3.reply is .Immediate(m3) && !m3.contains("error")
+    }
 }

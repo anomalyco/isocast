@@ -1,0 +1,1087 @@
+/// Bounded CSS stylesheet parser and selector matcher for SVG `<style>` elements.
+/// Supports type (`rect`), class (`.a`, `.a.b`), ID (`#x`), universal (`*`),
+/// attribute (`[k]`, `[k=v]`, `[k~=v]`), `:root`, `:first-child`, compound selectors,
+/// combinators (` `, `>`, `+`, `~`), comma selector lists, specificity + source order,
+/// and `!important` - with strict byte, rule, selector-part, declaration, class-token,
+/// and match-step caps plus memoized descendant/sibling matching and key-hashed buckets.
+namespace svg
+
+priv const MAX_CSS_BYTES: u64 = 262_144
+priv const MAX_CSS_BLOCKS: u64 = 256
+priv const MAX_CSS_RULES: u64 = 2048
+priv const MAX_CSS_PARTS: u64 = 16_384
+priv const MAX_CSS_DECLS: u64 = 16_384
+priv const MAX_CSS_DECLS_PER_RULE: u64 = 256
+priv const MAX_CSS_COMPOUNDS_PER_SEL: u64 = 16
+priv const MAX_CSS_SIMPLE_PER_COMPOUND: u64 = 16
+priv const MAX_ELEM_CLASS_TOKENS: u64 = 64
+priv const MAX_CLASS_ATTR_SCAN_BYTES: u64 = 4096
+priv const MAX_CSS_KEY_BYTES: u64 = 4096
+priv const MAX_CSS_SIBS: u64 = 16_384
+priv const MAX_CSS_GEN_SIB_HOPS: u64 = 64
+priv const MAX_CSS_MATCH_STEPS_PER_RULE: u64 = 4096
+priv const MAX_CSS_MATCH_STEPS_PER_ELEM: u64 = 65_536
+priv const CSS_NO_RULE: u64 = std.u64.MAX
+
+@derive(Copy, Eq)
+priv enum CssCombinator {
+    None,
+    Descendant,
+    Child,
+    AdjSibling,
+    GenSibling,
+}
+
+@derive(Copy, Eq)
+priv enum CssAttrOp {
+    Exists,
+    Exact,
+    Word,
+}
+
+@derive(Copy, Eq)
+priv enum CssSimpleKind {
+    Universal,
+    Type,
+    Class,
+    Id,
+    Attr,
+    PseudoRoot,
+    PseudoFirstChild,
+    NeverMatch,
+}
+
+@derive(Copy)
+priv struct CssSimple {
+    priv kind: CssSimpleKind,
+    priv name: Span,
+    priv val: Span,
+    priv attr_op: CssAttrOp,
+}
+
+@derive(Copy)
+priv struct CssCompound {
+    priv simple_start: u64,
+    priv simple_len: u64,
+    priv combinator: CssCombinator,
+}
+
+priv struct CssRule {
+    priv comp_start: u64,
+    priv comp_len: u64,
+    priv decl_start: u64,
+    priv decl_len: u64,
+    priv specificity: u64,
+    priv order: u64,
+    priv has_normal: bool,
+    priv has_important: bool,
+    // Rightmost filter key (indexes `sheet.buf`) and intrusive hash-bucket link.
+    priv key_kind: CssSimpleKind,
+    priv key_span: Span,
+    priv next_in_bucket: u64,
+}
+
+priv struct CssElemInfo {
+    priv tag: Span,
+    priv id: Span,
+    priv class_attr: Span,
+    priv attr_start: u64,
+    priv attr_len: u64,
+    priv child_index: u64,
+    priv has_prev_sib: bool,
+    priv prev_sib_idx: u64,
+}
+
+priv struct CssSheet {
+    priv buf: Vec<u8>,
+    priv blocks: Vec<Span>,
+    priv simples: Vec<CssSimple>,
+    priv compounds: Vec<CssCompound>,
+    priv decls: Vec<StyleDecl>,
+    priv rules: Vec<CssRule>,
+    priv truncated: bool,
+    priv has_unsupported: bool,
+    priv has_sibling_comb: bool,
+    // Key-hashed intrusive buckets (values are rule index + 0, linked via `CssRule.next_in_bucket`).
+    priv any_rules: Vec<u64>,
+    priv class_map: Map<u64, u64>,
+    priv id_map: Map<u64, u64>,
+    priv tag_map: Map<u64, u64>,
+}
+
+priv fn css_sheet_new() -> CssSheet {
+    CssSheet {
+        buf: Vec.with_capacity<u8>(0),
+        blocks: Vec.with_capacity<Span>(0),
+        simples: Vec.with_capacity<CssSimple>(0),
+        compounds: Vec.with_capacity<CssCompound>(0),
+        decls: Vec.with_capacity<StyleDecl>(0),
+        rules: Vec.with_capacity<CssRule>(0),
+        truncated: false,
+        has_unsupported: false,
+        has_sibling_comb: false,
+        any_rules: Vec.with_capacity<u64>(0),
+        class_map: Map.new<u64, u64>(),
+        id_map: Map.new<u64, u64>(),
+        tag_map: Map.new<u64, u64>(),
+    }
+}
+
+priv fn css_sheet_clear(mut sheet: CssSheet) {
+    sheet.buf.clear()
+    sheet.blocks.clear()
+    sheet.simples.clear()
+    sheet.compounds.clear()
+    sheet.decls.clear()
+    sheet.rules.clear()
+    sheet.truncated = false
+    sheet.has_unsupported = false
+    sheet.has_sibling_comb = false
+    sheet.any_rules.clear()
+    sheet.class_map.clear()
+    sheet.id_map.clear()
+    sheet.tag_map.clear()
+}
+
+@overflow(wrap)
+priv fn bytes_hash_ascii_lower(b: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    for i in 0..b.len {
+        let c = b[i]
+        let lc = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        h ^= lc.to_u64()
+        h *= 0x100000001b3u64
+    }
+    h ^= h >> 30u64
+    h *= 0xbf58476d1ce4e5b9u64
+    h ^ (h >> 27u64)
+}
+
+@inline
+priv fn is_css_ident_ch(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+    (b >= '0' && b <= '9') || b == '-' || b == '_' || b >= 0x80u8
+}
+
+priv fn scan_css_ident(data: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end && is_css_ident_ch(data[i]) { i += 1 }
+    i
+}
+
+/// Advances past ASCII whitespace and CSS comments, returning `(next_pos, saw_whitespace)`.
+/// Comments alone do NOT set `saw_whitespace` (so `.a/*c*/.b` stays one compound selector).
+priv fn skip_css_ws_comments_flag(data: [u8], pos: u64, end: u64) -> (u64, bool) {
+    let i = pos
+    let saw_ws = false
+    while i < end {
+        if is_xml_ws(data[i]) {
+            saw_ws = true
+            i += 1
+        } else if data[i] == '/' && i + 1 < end && data[i + 1] == '*' {
+            i = skip_css_comment(data, i, end)
+        } else {
+            break
+        }
+    }
+    (i, saw_ws)
+}
+
+/// Skips balanced `{ ... }` block starting at the `{` at `pos`. Returns index after `}`.
+priv fn skip_css_block(data: [u8], pos: u64, end: u64) -> u64 {
+    if pos >= end || data[pos] != '{' { return pos }
+    let i = pos + 1
+    let depth: u64 = 1
+    while i < end && depth > 0 {
+        let b = data[i]
+        if b == '/' && i + 1 < end && data[i + 1] == '*' {
+            i = skip_css_comment(data, i, end)
+        } else if b == '"' || b == CSS_SQUOTE {
+            i = skip_css_string(data, i, end)
+        } else if b == '{' {
+            depth += 1
+            i += 1
+        } else if b == '}' {
+            depth -= 1
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    i
+}
+
+/// Finds the matching `}` for a declaration block starting after `{`.
+priv fn find_css_block_end(data: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    let depth: u64 = 1
+    while i < end && depth > 0 {
+        let b = data[i]
+        if b == '/' && i + 1 < end && data[i + 1] == '*' {
+            i = skip_css_comment(data, i, end)
+        } else if b == '"' || b == CSS_SQUOTE {
+            i = skip_css_string(data, i, end)
+        } else if b == '{' {
+            depth += 1
+            i += 1
+        } else if b == '}' {
+            depth -= 1
+            if depth == 0 { return i }
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    end
+}
+
+priv fn is_inactive_dynamic_pseudo(buf: [u8], pname: Span) -> bool {
+    span_eq_ascii_lower(buf, pname, "hover") ||
+    span_eq_ascii_lower(buf, pname, "focus") ||
+    span_eq_ascii_lower(buf, pname, "active") ||
+    span_eq_ascii_lower(buf, pname, "visited") ||
+    span_eq_ascii_lower(buf, pname, "focus-visible") ||
+    span_eq_ascii_lower(buf, pname, "focus-within")
+}
+
+/// Parses one selector from `buf[start..end]` into `sheet.compounds` / `sheet.simples`.
+/// Returns `.Some((comp_start, comp_len, specificity, key_kind, key_span))` or `.None` if invalid.
+priv fn parse_css_selector(
+    buf: [u8], start: u64, end: u64, mut sheet: CssSheet,
+) -> Option<(u64, u64, u64, CssSimpleKind, Span)> {
+    let i = skip_css_ws_comments(buf, start, end)
+    if i >= end { return .None }
+    let comp_start = sheet.compounds.len()
+    let simple_mark = sheet.simples.len()
+    let id_cnt: u64 = 0
+    let cls_cnt: u64 = 0
+    let tag_cnt: u64 = 0
+    let pending_comb = CssCombinator.None
+    let saw_sib = false
+    let valid = true
+    let unsupported = false
+
+    while i < end && valid {
+        if sheet.compounds.len() - comp_start >= MAX_CSS_COMPOUNDS_PER_SEL {
+            valid = false
+            unsupported = true
+            break
+        }
+        let s_start = sheet.simples.len()
+        let simple_count: u64 = 0
+        while i < end && simple_count < MAX_CSS_SIMPLE_PER_COMPOUND {
+            let b = buf[i]
+            if is_xml_ws(b) || b == '>' || b == '+' || b == '~' { break }
+            if b == '/' && i + 1 < end && buf[i + 1] == '*' {
+                // Comments without whitespace stay inside the same compound selector (e.g. `.a/*c*/.b`).
+                i = skip_css_comment(buf, i, end)
+                continue
+            }
+            if sheet.simples.len() >= MAX_CSS_PARTS {
+                sheet.truncated = true
+                valid = false
+                break
+            }
+            if b == '*' {
+                sheet.simples.push(CssSimple {
+                    kind: .Universal, name: span_empty(), val: span_empty(), attr_op: .Exists,
+                })
+                i += 1
+                simple_count += 1
+            } else if b == '.' {
+                let ns = i + 1
+                let ne = scan_css_ident(buf, ns, end)
+                if ne <= ns { valid = false; unsupported = true; break }
+                sheet.simples.push(CssSimple {
+                    kind: .Class, name: Span { start: ns, end: ne }, val: span_empty(), attr_op: .Exists,
+                })
+                cls_cnt += 1
+                i = ne
+                simple_count += 1
+            } else if b == '#' {
+                let ns = i + 1
+                let ne = scan_css_ident(buf, ns, end)
+                if ne <= ns { valid = false; unsupported = true; break }
+                sheet.simples.push(CssSimple {
+                    kind: .Id, name: Span { start: ns, end: ne }, val: span_empty(), attr_op: .Exists,
+                })
+                id_cnt += 1
+                i = ne
+                simple_count += 1
+            } else if b == '[' {
+                let p = skip_css_ws_comments(buf, i + 1, end)
+                let ns = p
+                let ne = scan_css_ident(buf, ns, end)
+                if ne <= ns { valid = false; unsupported = true; break }
+                p = skip_css_ws_comments(buf, ne, end)
+                let op = CssAttrOp.Exists
+                let val_sp = span_empty()
+                if p < end && buf[p] == ']' {
+                    p += 1
+                } else {
+                    if p + 1 < end && buf[p] == '~' && buf[p + 1] == '=' {
+                        op = .Word
+                        p += 2
+                    } else if p < end && buf[p] == '=' {
+                        op = .Exact
+                        p += 1
+                    } else {
+                        valid = false
+                        unsupported = true
+                        break
+                    }
+                    p = skip_css_ws_comments(buf, p, end)
+                    if p >= end { valid = false; unsupported = true; break }
+                    if buf[p] == '"' || buf[p] == CSS_SQUOTE {
+                        let q = buf[p]
+                        let vs = p + 1
+                        let q_end = skip_css_string(buf, p, end)
+                        if q_end <= vs || buf[q_end - 1] != q { valid = false; unsupported = true; break }
+                        val_sp = Span { start: vs, end: q_end - 1 }
+                        p = q_end
+                    } else {
+                        let vs = p
+                        while p < end && !is_xml_ws(buf[p]) && buf[p] != ']' { p += 1 }
+                        val_sp = Span { start: vs, end: p }
+                    }
+                    p = skip_css_ws_comments(buf, p, end)
+                    if p >= end || buf[p] != ']' { valid = false; unsupported = true; break }
+                    p += 1
+                }
+                sheet.simples.push(CssSimple {
+                    kind: .Attr, name: Span { start: ns, end: ne }, val: val_sp, attr_op: op,
+                })
+                cls_cnt += 1
+                i = p
+                simple_count += 1
+            } else if b == ':' {
+                let p = i + 1
+                let double_colon = false
+                if p < end && buf[p] == ':' { double_colon = true; p += 1 }
+                let ns = p
+                let ne = scan_css_ident(buf, ns, end)
+                if ne <= ns { valid = false; unsupported = true; break }
+                let pname = Span { start: ns, end: ne }
+                p = ne
+                if p < end && buf[p] == '(' {
+                    let pd: u64 = 1
+                    p += 1
+                    while p < end && pd > 0 {
+                        if buf[p] == '(' { pd += 1 } else if buf[p] == ')' { pd -= 1 }
+                        p += 1
+                    }
+                    unsupported = true
+                    sheet.simples.push(CssSimple {
+                        kind: .NeverMatch, name: span_empty(), val: span_empty(), attr_op: .Exists,
+                    })
+                } else if !double_colon && span_eq_ascii_lower(buf, pname, "root") {
+                    sheet.simples.push(CssSimple {
+                        kind: .PseudoRoot, name: span_empty(), val: span_empty(), attr_op: .Exists,
+                    })
+                } else if !double_colon && span_eq_ascii_lower(buf, pname, "first-child") {
+                    sheet.simples.push(CssSimple {
+                        kind: .PseudoFirstChild, name: span_empty(), val: span_empty(), attr_op: .Exists,
+                    })
+                } else {
+                    if double_colon || !is_inactive_dynamic_pseudo(buf, pname) {
+                        unsupported = true
+                    }
+                    sheet.simples.push(CssSimple {
+                        kind: .NeverMatch, name: span_empty(), val: span_empty(), attr_op: .Exists,
+                    })
+                }
+                cls_cnt += 1
+                i = p
+                simple_count += 1
+            } else if is_css_ident_ch(b) {
+                let ns = i
+                let ne = scan_css_ident(buf, ns, end)
+                // Skip optional namespace prefix `svg|rect`
+                if ne < end && buf[ne] == '|' {
+                    ns = ne + 1
+                    if ns < end && buf[ns] == '*' {
+                        sheet.simples.push(CssSimple {
+                            kind: .Universal, name: span_empty(), val: span_empty(), attr_op: .Exists,
+                        })
+                        i = ns + 1
+                        simple_count += 1
+                        continue
+                    }
+                    ne = scan_css_ident(buf, ns, end)
+                    if ne <= ns { valid = false; unsupported = true; break }
+                }
+                sheet.simples.push(CssSimple {
+                    kind: .Type, name: Span { start: ns, end: ne }, val: span_empty(), attr_op: .Exists,
+                })
+                tag_cnt += 1
+                i = ne
+                simple_count += 1
+            } else {
+                valid = false
+                unsupported = true
+                break
+            }
+        }
+        if !valid || simple_count == 0 {
+            valid = false
+            break
+        }
+        sheet.compounds.push(CssCompound {
+            simple_start: s_start,
+            simple_len: sheet.simples.len() - s_start,
+            combinator: pending_comb,
+        })
+        let (after_ws, saw_ws) = skip_css_ws_comments_flag(buf, i, end)
+        i = after_ws
+        if i >= end { break }
+        let cb = buf[i]
+        if cb == '>' {
+            pending_comb = .Child
+            i = skip_css_ws_comments(buf, i + 1, end)
+            if i >= end { valid = false; unsupported = true; break }
+        } else if cb == '+' {
+            pending_comb = .AdjSibling
+            saw_sib = true
+            i = skip_css_ws_comments(buf, i + 1, end)
+            if i >= end { valid = false; unsupported = true; break }
+        } else if cb == '~' {
+            pending_comb = .GenSibling
+            saw_sib = true
+            i = skip_css_ws_comments(buf, i + 1, end)
+            if i >= end { valid = false; unsupported = true; break }
+        } else if saw_ws {
+            pending_comb = .Descendant
+        } else {
+            // Exceeded MAX_CSS_SIMPLE_PER_COMPOUND or unexpected adjacent token.
+            valid = false
+            unsupported = true
+            break
+        }
+    }
+    if unsupported { sheet.has_unsupported = true }
+    let comp_len = sheet.compounds.len() - comp_start
+    if !valid || comp_len == 0 {
+        sheet.compounds.truncate(comp_start)
+        sheet.simples.truncate(simple_mark)
+        return .None
+    }
+    // Drop selectors containing any NeverMatch compound anywhere in the chain.
+    for ci in 0..comp_len {
+        let cc = sheet.compounds[comp_start + ci]
+        for k in 0..cc.simple_len {
+            if sheet.simples[cc.simple_start + k].kind is .NeverMatch {
+                sheet.compounds.truncate(comp_start)
+                sheet.simples.truncate(simple_mark)
+                return .None
+            }
+        }
+    }
+    // Pick best rightmost key hint (prefer Id > Class > Type > Universal) for hash bucketing.
+    let last_c = sheet.compounds[comp_start + comp_len - 1]
+    let key_kind = CssSimpleKind.Universal
+    let key_span = span_empty()
+    for k in 0..last_c.simple_len {
+        let sm = sheet.simples[last_c.simple_start + k]
+        if sm.kind is .Id && sm.name.len() <= MAX_CSS_KEY_BYTES {
+            key_kind = .Id; key_span = sm.name; break
+        } else if sm.kind is .Class && !(key_kind is .Id) && sm.name.len() <= MAX_CSS_KEY_BYTES {
+            key_kind = .Class; key_span = sm.name
+        } else if sm.kind is .Type && key_kind is .Universal && sm.name.len() <= MAX_CSS_KEY_BYTES {
+            key_kind = .Type; key_span = sm.name
+        }
+    }
+    if saw_sib { sheet.has_sibling_comb = true }
+    let spec = (std.num.min(id_cnt, 1023u64) << 20u64) |
+        (std.num.min(cls_cnt, 1023u64) << 10u64) |
+        std.num.min(tag_cnt, 1023u64)
+    .Some((comp_start, comp_len, spec, key_kind, key_span))
+}
+
+priv fn insert_css_bucket(mut map: Map<u64, u64>, hash: u64, ridx: u64) -> u64 {
+    let prev = map.get(hash) ?? CSS_NO_RULE
+    let _: u64 = map.put(hash, ridx)
+    prev
+}
+
+/// Parses one isolated `<style>` block `bv[range_start..range_end]` so an unclosed
+/// comment or brace in one `<style>` element cannot swallow a later `<style>` element.
+priv fn parse_css_range(bv: [u8], range_start: u64, range_end: u64, mut sheet: CssSheet) {
+    let i = range_start
+    while i < range_end {
+        i = skip_css_ws_comments(bv, i, range_end)
+        if i >= range_end { break }
+        if bv[i] == '@' {
+            let at_ns = i + 1
+            let at_ne = scan_css_ident(bv, at_ns, range_end)
+            let at_name = Span { start: at_ns, end: at_ne }
+            if !span_eq_ascii_lower(bv, at_name, "charset") &&
+               !span_eq_ascii_lower(bv, at_name, "namespace") {
+                sheet.has_unsupported = true
+            }
+            // Skip at-rules (@media, @import, @charset, @keyframes, etc.) safely without network/fs access.
+            while i < range_end && bv[i] != ';' && bv[i] != '{' {
+                if bv[i] == '/' && i + 1 < range_end && bv[i + 1] == '*' {
+                    i = skip_css_comment(bv, i, range_end)
+                } else if bv[i] == '"' || bv[i] == CSS_SQUOTE {
+                    i = skip_css_string(bv, i, range_end)
+                } else {
+                    i += 1
+                }
+            }
+            if i < range_end && bv[i] == '{' {
+                i = skip_css_block(bv, i, range_end)
+            } else if i < range_end {
+                i += 1
+            }
+            continue
+        }
+        let sel_start = i
+        while i < range_end && bv[i] != '{' && bv[i] != '}' {
+            if bv[i] == '/' && i + 1 < range_end && bv[i + 1] == '*' {
+                i = skip_css_comment(bv, i, range_end)
+            } else if bv[i] == '"' || bv[i] == CSS_SQUOTE {
+                i = skip_css_string(bv, i, range_end)
+            } else {
+                i += 1
+            }
+        }
+        if i >= range_end || bv[i] != '{' {
+            if i < range_end { i += 1 }
+            continue
+        }
+        let sel_end = i
+        let body_start = i + 1
+        let body_end = find_css_block_end(bv, body_start, range_end)
+        i = if body_end < range_end { body_end + 1 } else { range_end }
+
+        if sheet.rules.len() >= MAX_CSS_RULES || sheet.decls.len() >= MAX_CSS_DECLS {
+            sheet.truncated = true
+            break
+        }
+        // Parse declarations once for all comma-separated selectors in this rule.
+        let decl_start = sheet.decls.len()
+        let has_normal = false
+        let has_important = false
+        let dp = body_start
+        while dp < body_end {
+            let semi = find_style_semi(bv, dp, body_end)
+            if parse_style_decl(bv, dp, semi) is .Some(d) {
+                if sheet.decls.len() >= MAX_CSS_DECLS ||
+                   sheet.decls.len() - decl_start >= MAX_CSS_DECLS_PER_RULE {
+                    sheet.truncated = true
+                    break
+                }
+                match d.priority {
+                    .Normal => has_normal = true
+                    .Important => has_important = true
+                }
+                sheet.decls.push(d)
+            }
+            dp = if semi < body_end { semi + 1 } else { body_end }
+        }
+        let decl_len = sheet.decls.len() - decl_start
+        if decl_len == 0 { continue }
+
+        // Split selector list on top-level commas (outside quotes, parens, brackets, comments).
+        let sp = sel_start
+        while sp < sel_end {
+            let part_start = sp
+            let pdepth: u64 = 0
+            let bdepth: u64 = 0
+            while sp < sel_end {
+                let c = bv[sp]
+                if c == ',' && pdepth == 0 && bdepth == 0 { break }
+                if c == '/' && sp + 1 < sel_end && bv[sp + 1] == '*' {
+                    sp = skip_css_comment(bv, sp, sel_end)
+                } else if c == '"' || c == CSS_SQUOTE {
+                    sp = skip_css_string(bv, sp, sel_end)
+                } else if c == '(' { pdepth += 1; sp += 1 }
+                else if c == ')' { if pdepth > 0 { pdepth -= 1 }; sp += 1 }
+                else if c == '[' { bdepth += 1; sp += 1 }
+                else if c == ']' { if bdepth > 0 { bdepth -= 1 }; sp += 1 }
+                else { sp += 1 }
+            }
+            let part_end = sp
+            if sp < sel_end && bv[sp] == ',' { sp += 1 }
+            if sheet.rules.len() >= MAX_CSS_RULES {
+                sheet.truncated = true
+                break
+            }
+            if parse_css_selector(bv, part_start, part_end, mut sheet) is .Some((cs, cl, spec, kk, ks)) {
+                let ridx = sheet.rules.len()
+                let next_in_bucket = match kk {
+                    .Id => insert_css_bucket(mut sheet.id_map, bytes_hash(bv[ks.start..ks.end]), ridx)
+                    .Class => insert_css_bucket(mut sheet.class_map, bytes_hash(bv[ks.start..ks.end]), ridx)
+                    .Type => insert_css_bucket(mut sheet.tag_map, bytes_hash_ascii_lower(bv[ks.start..ks.end]), ridx)
+                    _ => {
+                        sheet.any_rules.push(ridx)
+                        CSS_NO_RULE
+                    }
+                }
+                sheet.rules.push(CssRule {
+                    comp_start: cs,
+                    comp_len: cl,
+                    decl_start,
+                    decl_len,
+                    specificity: spec,
+                    order: ridx,
+                    has_normal,
+                    has_important,
+                    key_kind: kk,
+                    key_span: ks,
+                    next_in_bucket,
+                })
+            }
+        }
+    }
+}
+
+/// Parses CSS text in `sheet.buf` (per `<style>` block when `sheet.blocks` is populated)
+/// into `sheet.rules`, `sheet.decls`, and key-hashed lookup buckets.
+priv fn parse_css_sheet(mut sheet: CssSheet) {
+    let buf_len = sheet.buf.len()
+    if buf_len == 0 { return }
+    let buf = sheet.buf.clone()
+    let bv = buf.view_of()
+    if sheet.blocks.is_empty() {
+        parse_css_range(bv, 0, buf_len, mut sheet)
+    } else {
+        let blocks = sheet.blocks.clone()
+        for blk in blocks {
+            let s = std.num.min(blk.start, buf_len)
+            let e = std.num.min(blk.end, buf_len)
+            if s < e {
+                parse_css_range(bv, s, e, mut sheet)
+            }
+        }
+    }
+}
+
+/// Checks if whitespace-separated token list `doc[class_attr]` contains `css[target]`,
+/// scanning at most `MAX_ELEM_CLASS_TOKENS` tokens and `MAX_CLASS_ATTR_SCAN_BYTES` bytes.
+priv fn elem_has_class(doc: [u8], class_attr: Span, css: [u8], target: Span) -> bool {
+    if class_attr.is_empty() || target.is_empty() || target.len() > MAX_CLASS_ATTR_SCAN_BYTES {
+        return false
+    }
+    let t_slice = css[target.start..target.end]
+    let scan_end = std.num.min(class_attr.end, class_attr.start.saturating_add(MAX_CLASS_ATTR_SCAN_BYTES))
+    let i = class_attr.start
+    let tokens: u64 = 0
+    while i < scan_end && tokens < MAX_ELEM_CLASS_TOKENS {
+        while i < scan_end && is_xml_ws(doc[i]) { i += 1 }
+        if i >= scan_end { break }
+        let ts = i
+        while i < scan_end && !is_xml_ws(doc[i]) { i += 1 }
+        // If we stopped at the byte cap mid-token, do not match a truncated prefix.
+        if i == scan_end && scan_end < class_attr.end && !is_xml_ws(doc[scan_end]) {
+            return false
+        }
+        tokens += 1
+        if i - ts == t_slice.len && std.bytes.eq(doc[ts..i], t_slice) {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks if `doc[a]` equals `css[b]` ASCII case-insensitively.
+priv fn span_cross_eq_ci(doc: [u8], a: Span, css: [u8], b: Span) -> bool {
+    let n = a.len()
+    if n != b.len() { return false }
+    for i in 0..n {
+        let ca = doc[a.start + i]
+        let cb = css[b.start + i]
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+priv fn match_css_compound(
+    doc: [u8], event_attrs: [XmlAttr], sheet: CssSheet, comp: CssCompound,
+    elem: CssElemInfo, is_root: bool,
+) -> bool {
+    let css = sheet.buf.view_of()
+    for k in 0..comp.simple_len {
+        let sm = sheet.simples[comp.simple_start + k]
+        match sm.kind {
+            .Universal => {}
+            .NeverMatch => return false
+            .PseudoRoot => if !is_root { return false }
+            .PseudoFirstChild => if elem.child_index != 1 { return false }
+            .Type => {
+                if !span_cross_eq_ci(doc, elem.tag, css, sm.name) { return false }
+            }
+            .Id => {
+                if elem.id.is_empty() || elem.id.len() != sm.name.len() { return false }
+                if !std.bytes.eq(doc[elem.id.start..elem.id.end], css[sm.name.start..sm.name.end]) { return false }
+            }
+            .Class => {
+                if !elem_has_class(doc, elem.class_attr, css, sm.name) { return false }
+            }
+            .Attr => {
+                let attrs = event_attrs[elem.attr_start..elem.attr_start + elem.attr_len]
+                let found = for a in attrs {
+                    let ln = local_name(doc, a.name)
+                    if span_cross_eq_ci(doc, ln, css, sm.name) {
+                        match sm.attr_op {
+                            .Exists => { break true }
+                            .Exact => {
+                                if a.val.len() == sm.val.len() &&
+                                   std.bytes.eq(doc[a.val.start..a.val.end], css[sm.val.start..sm.val.end]) {
+                                    break true
+                                }
+                            }
+                            .Word => {
+                                if elem_has_class(doc, a.val, css, sm.val) {
+                                    break true
+                                }
+                            }
+                        }
+                    }
+                } else { false }
+                if !found { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Per-rule memoization and step budget preventing exponential backtracking on ` ` and `~`.
+priv struct CssMatchMemo {
+    // For `.Descendant` at `comp_pos`: `anc_len + 1` of the largest ancestor prefix already proven to fail.
+    priv desc_fail_hi: [u64; 16],
+    // For `.GenSibling` at `comp_pos`: `(anc_len, prev_sib_idx + 1)` of the largest sibling prefix proven to fail.
+    priv sib_fail_anc: [u64; 16],
+    priv sib_fail_hi: [u64; 16],
+    priv steps_left: u64,
+}
+
+/// Matches compound sequence `compounds[comp_start..=comp_start + comp_pos]` against `cur_elem`,
+/// `ancestors[0..anc_len]`, and `siblings`. Memoizes failed `.Descendant` and `.GenSibling`
+/// prefixes and enforces `memo.steps_left` so worst-case work is strictly bounded.
+priv fn match_css_chain(
+    doc: [u8], event_attrs: [XmlAttr], sheet: CssSheet,
+    comp_start: u64, comp_pos: u64,
+    ancestors: [CssElemInfo], siblings: [CssElemInfo],
+    cur_elem: CssElemInfo, anc_len: u64, is_root: bool, root_in_anc: bool,
+    mut memo: CssMatchMemo,
+) -> bool {
+    if memo.steps_left == 0 { return false }
+    memo.steps_left -= 1
+    let comp = sheet.compounds[comp_start + comp_pos]
+    if !match_css_compound(doc, event_attrs, sheet, comp, cur_elem, is_root) { return false }
+    if comp_pos == 0 { return true }
+    match comp.combinator {
+        .None => true
+        .Child => {
+            if anc_len == 0 { return false }
+            let p_idx = anc_len - 1
+            match_css_chain(
+                doc, event_attrs, sheet, comp_start, comp_pos - 1,
+                ancestors, siblings, ancestors[p_idx], p_idx, root_in_anc && p_idx == 0, root_in_anc,
+                mut memo,
+            )
+        }
+        .Descendant => {
+            let known_fail = memo.desc_fail_hi[comp_pos]
+            if anc_len + 1 <= known_fail { return false }
+            // Any index `< floor_a` was already tested (and failed) in an earlier call.
+            let floor_a = if known_fail > 0 { known_fail - 1 } else { 0u64 }
+            let a = anc_len
+            while a > floor_a && memo.steps_left > 0 {
+                a -= 1
+                if match_css_chain(
+                    doc, event_attrs, sheet, comp_start, comp_pos - 1,
+                    ancestors, siblings, ancestors[a], a, root_in_anc && a == 0, root_in_anc,
+                    mut memo,
+                ) {
+                    return true
+                }
+            }
+            if anc_len + 1 > memo.desc_fail_hi[comp_pos] {
+                memo.desc_fail_hi[comp_pos] = anc_len + 1
+            }
+            false
+        }
+        .AdjSibling => {
+            if !cur_elem.has_prev_sib || cur_elem.prev_sib_idx >= siblings.len { return false }
+            let prev = siblings[cur_elem.prev_sib_idx]
+            match_css_chain(
+                doc, event_attrs, sheet, comp_start, comp_pos - 1,
+                ancestors, siblings, prev, anc_len, false, root_in_anc,
+                mut memo,
+            )
+        }
+        .GenSibling => {
+            if !cur_elem.has_prev_sib || cur_elem.prev_sib_idx >= siblings.len { return false }
+            let start_sib = cur_elem.prev_sib_idx
+            let same_anc = memo.sib_fail_anc[comp_pos] == anc_len && memo.sib_fail_hi[comp_pos] > 0
+            let floor_sib = if same_anc { memo.sib_fail_hi[comp_pos] } else { 0u64 }
+            if start_sib + 1 <= floor_sib { return false }
+            let has_s = true
+            let s_idx = start_sib
+            let hops: u64 = 0
+            let hit_hop_cap = false
+            while has_s && s_idx < siblings.len && memo.steps_left > 0 {
+                if s_idx + 1 <= floor_sib { break }
+                if hops >= MAX_CSS_GEN_SIB_HOPS { hit_hop_cap = true; break }
+                hops += 1
+                let prev = siblings[s_idx]
+                if match_css_chain(
+                    doc, event_attrs, sheet, comp_start, comp_pos - 1,
+                    ancestors, siblings, prev, anc_len, false, root_in_anc,
+                    mut memo,
+                ) {
+                    return true
+                }
+                has_s = prev.has_prev_sib
+                s_idx = prev.prev_sib_idx
+            }
+            if !hit_hop_cap && (!same_anc || start_sib + 1 > memo.sib_fail_hi[comp_pos]) {
+                memo.sib_fail_anc[comp_pos] = anc_len
+                memo.sib_fail_hi[comp_pos] = start_sib + 1
+            }
+            false
+        }
+    }
+}
+
+priv fn try_match_css_rule(
+    doc: [u8], event_attrs: [XmlAttr], sheet: CssSheet, ridx: u64,
+    ancestors: [CssElemInfo], siblings: [CssElemInfo], cur_elem: CssElemInfo,
+    is_root: bool, root_in_anc: bool, mut elem_steps_left: u64,
+) -> bool {
+    if elem_steps_left == 0 { return false }
+    let rule = sheet.rules[ridx]
+    let budget = std.num.min(elem_steps_left, MAX_CSS_MATCH_STEPS_PER_RULE)
+    let memo = CssMatchMemo {
+        desc_fail_hi: [0u64; 16],
+        sib_fail_anc: [0u64; 16],
+        sib_fail_hi: [0u64; 16],
+        steps_left: budget,
+    }
+    let ok = match_css_chain(
+        doc, event_attrs, sheet, rule.comp_start, rule.comp_len - 1,
+        ancestors, siblings, cur_elem, ancestors.len, is_root, root_in_anc, mut memo,
+    )
+    let spent = budget - memo.steps_left
+    elem_steps_left = if spent <= elem_steps_left { elem_steps_left - spent } else { 0u64 }
+    ok
+}
+
+priv fn match_css_bucket_chain(
+    doc: [u8], event_attrs: [XmlAttr], sheet: CssSheet, head: u64,
+    key_bytes: [u8], key_ci: bool,
+    ancestors: [CssElemInfo], siblings: [CssElemInfo], cur_elem: CssElemInfo,
+    is_root: bool, root_in_anc: bool, mut elem_steps_left: u64, mut out: Vec<u64>,
+) {
+    let css = sheet.buf.view_of()
+    let cur = head
+    let guard: u64 = 0
+    while cur != CSS_NO_RULE && cur < sheet.rules.len() && guard < MAX_CSS_RULES && elem_steps_left > 0 {
+        guard += 1
+        let rule = sheet.rules[cur]
+        let ks = rule.key_span
+        let key_ok = if ks.len() != key_bytes.len {
+            false
+        } else if key_ci {
+            for i in 0..key_bytes.len {
+                let ca = key_bytes[i]
+                let cb = css[ks.start + i]
+                let la = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+                let lb = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+                if la != lb { break false }
+            } else { true }
+        } else {
+            std.bytes.eq(key_bytes, css[ks.start..ks.end])
+        }
+        if key_ok && try_match_css_rule(
+            doc, event_attrs, sheet, cur, ancestors, siblings, cur_elem,
+            is_root, root_in_anc, mut elem_steps_left,
+        ) {
+            out.push(cur)
+        }
+        cur = rule.next_in_bucket
+    }
+}
+
+/// Finds all rules in `sheet` matching `cur_elem`, sorted in ascending `(specificity, order)` order.
+/// `allow_root` is `true` only for the document root `<svg>`; `root_in_anc` is `true` iff
+/// `ancestors[0]` is the document root `<svg>`.
+priv fn collect_matching_css_rules(
+    doc: [u8], event_attrs: [XmlAttr], sheet: CssSheet,
+    ancestors: [CssElemInfo], siblings: [CssElemInfo], cur_elem: CssElemInfo,
+    allow_root: bool, root_in_anc: bool,
+    mut out: Vec<u64>,
+) {
+    out.clear()
+    if sheet.rules.is_empty() { return }
+    let is_root = allow_root && ancestors.len == 0
+    let elem_steps_left: u64 = MAX_CSS_MATCH_STEPS_PER_ELEM
+
+    if !sheet.any_rules.is_empty() {
+        for ridx in sheet.any_rules {
+            if elem_steps_left == 0 { break }
+            if try_match_css_rule(
+                doc, event_attrs, sheet, ridx, ancestors, siblings, cur_elem,
+                is_root, root_in_anc, mut elem_steps_left,
+            ) {
+                out.push(ridx)
+            }
+        }
+    }
+    if !sheet.tag_map.is_empty() && !cur_elem.tag.is_empty() && cur_elem.tag.len() <= MAX_CSS_KEY_BYTES {
+        let tb = doc[cur_elem.tag.start..cur_elem.tag.end]
+        let head = sheet.tag_map.get(bytes_hash_ascii_lower(tb)) ?? CSS_NO_RULE
+        if head != CSS_NO_RULE {
+            match_css_bucket_chain(
+                doc, event_attrs, sheet, head, tb, true,
+                ancestors, siblings, cur_elem, is_root, root_in_anc, mut elem_steps_left, mut out,
+            )
+        }
+    }
+    if !cur_elem.class_attr.is_empty() && !sheet.class_map.is_empty() {
+        let ca = cur_elem.class_attr
+        let scan_end = std.num.min(ca.end, ca.start.saturating_add(MAX_CLASS_ATTR_SCAN_BYTES))
+        let i = ca.start
+        let tokens: u64 = 0
+        let seen_spans = [span_empty(); 64]
+        let seen_len: u64 = 0
+        while i < scan_end && tokens < MAX_ELEM_CLASS_TOKENS && elem_steps_left > 0 {
+            while i < scan_end && is_xml_ws(doc[i]) { i += 1 }
+            if i >= scan_end { break }
+            let ts = i
+            while i < scan_end && !is_xml_ws(doc[i]) { i += 1 }
+            if i == scan_end && scan_end < ca.end && !is_xml_ws(doc[scan_end]) { break }
+            tokens += 1
+            let tlen = i - ts
+            if tlen == 0 || tlen > MAX_CSS_KEY_BYTES { continue }
+            let tok = Span { start: ts, end: i }
+            let dup = for si in 0..seen_len {
+                if spans_eq(doc, seen_spans[si], tok) { break true }
+            } else { false }
+            if dup { continue }
+            if seen_len < 64 {
+                seen_spans[seen_len] = tok
+                seen_len += 1
+            }
+            let tb = doc[ts..i]
+            let head = sheet.class_map.get(bytes_hash(tb)) ?? CSS_NO_RULE
+            if head != CSS_NO_RULE {
+                match_css_bucket_chain(
+                    doc, event_attrs, sheet, head, tb, false,
+                    ancestors, siblings, cur_elem, is_root, root_in_anc, mut elem_steps_left, mut out,
+                )
+            }
+        }
+    }
+    if !cur_elem.id.is_empty() && !sheet.id_map.is_empty() && cur_elem.id.len() <= MAX_CSS_KEY_BYTES {
+        let ib = doc[cur_elem.id.start..cur_elem.id.end]
+        let head = sheet.id_map.get(bytes_hash(ib)) ?? CSS_NO_RULE
+        if head != CSS_NO_RULE {
+            match_css_bucket_chain(
+                doc, event_attrs, sheet, head, ib, false,
+                ancestors, siblings, cur_elem, is_root, root_in_anc, mut elem_steps_left, mut out,
+            )
+        }
+    }
+    // Insertion sort by `(specificity, order)` - matched rule count per element is tiny.
+    let n = out.len()
+    for i in 1..n {
+        let key = out[i]
+        let ks = sheet.rules[key].specificity
+        let ko = sheet.rules[key].order
+        let j = i
+        while j > 0 {
+            let prev = out[j - 1]
+            let ps = sheet.rules[prev].specificity
+            let po = sheet.rules[prev].order
+            if ps > ks || (ps == ks && po > ko) {
+                out[j] = prev
+                j -= 1
+            } else {
+                break
+            }
+        }
+        out[j] = key
+    }
+}
+
+/// Builds a `CssElemInfo` for an XML open tag.
+priv fn make_css_elem(
+    doc: [u8], tag: Span, attrs: [XmlAttr], attr_start: u64, attr_len: u64,
+    child_index: u64, has_prev_sib: bool, prev_sib_idx: u64,
+) -> CssElemInfo {
+    let id = span_empty()
+    let class_attr = span_empty()
+    for a in attrs {
+        let k = local_name(doc, a.name)
+        if span_eq(doc, k, "id") {
+            id = a.val
+        } else if span_eq(doc, k, "class") {
+            class_attr = a.val
+        }
+    }
+    CssElemInfo { tag, id, class_attr, attr_start, attr_len, child_index, has_prev_sib, prev_sib_idx }
+}
+
+test "CSS selector parsing, specificity, comments, blocks, and backtracking bound" {
+    let sheet = css_sheet_new()
+    let css: [u8] = "* { fill: #111; } rect { fill: #222; } .a { fill: #333; } rect.a/*c*/.b { fill: #444; } #hero { fill: #555; } g > rect.a { stroke: #666; } g .b { opacity: 0.5; } rect[data-k=\"v\"] { fill: #777; } @media screen { rect { fill: #999; } } .bad:hover { fill: #000; }"
+    sheet.buf.push_bytes(css)
+    parse_css_sheet(mut sheet)
+    assert sheet.rules.len() == 8
+    assert sheet.has_unsupported // @media skipped
+    // `.a/*c*/.b` stays a single compound selector (comp_len == 1)
+    assert sheet.rules[3].comp_len == 1
+    // Specificity ordering: #hero > rect.a.b > .a > rect > *
+    assert sheet.rules[4].specificity > sheet.rules[3].specificity
+    assert sheet.rules[3].specificity > sheet.rules[2].specificity
+    assert sheet.rules[2].specificity > sheet.rules[1].specificity
+    assert sheet.rules[1].specificity > sheet.rules[0].specificity
+
+    // Separate <style> blocks: unclosed comment in block 1 does not swallow block 2.
+    let s2 = css_sheet_new()
+    let b1: [u8] = "/* unclosed"
+    let b2: [u8] = "rect { fill: #0f0; }"
+    s2.buf.push_bytes(b1)
+    s2.blocks.push(Span { start: 0, end: b1.len })
+    s2.buf.push_bytes(b2)
+    s2.blocks.push(Span { start: b1.len, end: b1.len + b2.len })
+    parse_css_sheet(mut s2)
+    assert s2.rules.len() == 1
+
+    // B4: 16-compound descendant selector on 100 nested <g> completes without backtracking blowup.
+    let s3 = css_sheet_new()
+    let evil: [u8] = "#nope g g g g g g g g g g g g g g rect { fill: red; } #nope ~ g ~ g ~ g ~ g ~ g ~ g ~ g ~ g ~ g ~ g ~ g ~ g ~ g ~ g ~ rect { fill: blue; }"
+    s3.buf.push_bytes(evil)
+    parse_css_sheet(mut s3)
+    assert s3.rules.len() == 2
+    let doc: [u8] = "grect"
+    let g_sp = Span { start: 0, end: 1 }
+    let r_sp = Span { start: 1, end: 5 }
+    let ancs: Vec<CssElemInfo> = []
+    for _ in 0..100u64 {
+        ancs.push(CssElemInfo {
+            tag: g_sp, id: span_empty(), class_attr: span_empty(),
+            attr_start: 0, attr_len: 0, child_index: 1, has_prev_sib: false, prev_sib_idx: 0,
+        })
+    }
+    let sibs: Vec<CssElemInfo> = []
+    for k in 0..64u64 {
+        sibs.push(CssElemInfo {
+            tag: g_sp, id: span_empty(), class_attr: span_empty(),
+            attr_start: 0, attr_len: 0, child_index: k + 1, has_prev_sib: k > 0, prev_sib_idx: if k > 0 { k - 1 } else { 0 },
+        })
+    }
+    let cur = CssElemInfo {
+        tag: r_sp, id: span_empty(), class_attr: span_empty(),
+        attr_start: 0, attr_len: 0, child_index: 65, has_prev_sib: true, prev_sib_idx: 63,
+    }
+    let empty_attrs: [XmlAttr] = []
+    let matched: Vec<u64> = []
+    collect_matching_css_rules(doc, empty_attrs, s3, ancs.view_of(), sibs.view_of(), cur, false, true, mut matched)
+    assert matched.is_empty()
+}

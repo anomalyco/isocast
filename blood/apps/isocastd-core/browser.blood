@@ -5,7 +5,7 @@ namespace isocastd_core
 priv const WEB_CSS: str = "body { background-color: rgba(0, 0, 0, 0); margin: 0px auto; overflow: hidden; }"
 priv struct PageSpec {
     id: str, width: u32, height: u32, fps: u32, flags: u32, line: str, host: str = "",
-    unload: bool, refresh: bool, iso: bool, outside_roots: bool = false,
+    unload: bool, refresh: bool, iso: bool, outside_roots: bool = false, incarnation: u64 = 0, resolved: str = "",
 }
 priv struct WebPage {
     spec: PageSpec, slot: u32, pixels: Vec<u8>, token: frame.Token,
@@ -73,7 +73,7 @@ priv fn browser_page(row: std.json.Value, roots: isocast.library.Roots, cfg: Set
     if location.len()+css.len() > 1048560 { fail fault("sources.$id: browser page command too long") }
     let kind = if file { "file" } else { "url" }
     let line = "page $kind ${std.enc.hex_str(location)} ${std.enc.hex_str(css.trim())}\n"
-    PageSpec { id, host, outside_roots, width: w, height: h, fps, flags, line, iso: isocast.proto.flag(row, "iso", false),
+    PageSpec { id, host, outside_roots, resolved: if file { location } else { "" }, width: w, height: h, fps, flags, line, iso: isocast.proto.flag(row, "iso", false),
         unload: isocast.proto.flag(row, "shutdown_when_hidden", false), refresh: isocast.proto.flag(row, "refresh_when_shown", false) }
 }
 
@@ -293,7 +293,7 @@ priv fn close_external(mut x: External) needs { Host, Surfaces } {
 // local access. Reopening the daemon must not turn a shared file into a
 // local one. Unrecognized files fall back to the current shared roots.
 @derive(std.Json, Eq)
-priv struct BrowserFile { collection: str, key: str, local: bool }
+priv struct BrowserFile { collection: str, key: str, local: bool, inferred: bool = false, target: str = "" }
 
 priv fn browser_file_key(collection: str, row: std.json.Value) -> str {
     let path = isocast.proto.text(row, "file", "")
@@ -311,15 +311,49 @@ priv fn browser_file_keys(collection: str, doc: std.json.Value) -> Vec<str> {
         if isocast.proto.text(row, "kind", "") == "browser"]
 }
 
-priv fn set_browser_file(mut files: Vec<BrowserFile>, collection: str, key: str, local: bool) -> bool {
+priv fn set_browser_file_grant(mut files: Vec<BrowserFile>, collection: str, key: str, local: bool, inferred: bool, target: str) -> bool {
+    let bind_inferred = local && inferred
+    let bind_target = if bind_inferred { target.clone() } else { "" }
     for f in mut files {
         if f.collection != collection || f.key != key { continue }
-        if f.local == local { return false }
+        if f.local == local && f.inferred == bind_inferred && f.target == bind_target { return false }
         f.local = local
+        f.inferred = bind_inferred
+        f.target = bind_target
         return true
     }
-    files.push(BrowserFile { collection: collection.clone(), key: key.clone(), local })
+    files.push(BrowserFile { collection: collection.clone(), key: key.clone(), local, inferred: bind_inferred, target: bind_target })
     true
+}
+
+priv fn set_browser_file(mut files: Vec<BrowserFile>, collection: str, key: str, local: bool) -> bool {
+    set_browser_file_grant(mut files, collection, key, local, false, "")
+}
+
+// Explicit local grants allow the chosen row; grants inferred at migration
+// stay bound to the canonical file target observed at migration time.
+priv fn browser_file_allows(files: Vec<BrowserFile>, collection: str, key: str, resolved: str) -> bool {
+    for f in files {
+        if f.collection != collection || f.key != key { continue }
+        if !f.local { return false }
+        if f.inferred || !f.target.is_empty() {
+            return !f.target.is_empty() && !resolved.is_empty() && resolved == f.target
+        }
+        return true
+    }
+    false
+}
+
+priv fn publish_browser_page(s: Server, row: std.json.Value) -> PageSpec needs { std.sys.Fs } fails { Fault } {
+    let key = browser_file_key(s.book.collection, row)
+    if key.is_empty() {
+        return browser_page(row, s.book.roots, s.cfg, false, false)?
+    }
+    let probe = browser_page(row, s.book.roots, s.cfg, false, false)?
+    if browser_file_allows(s.page_files, s.book.collection, key, probe.resolved) {
+        return probe
+    }
+    browser_page(row, s.book.roots, s.cfg, true, false)?
 }
 
 // Determine access from the original request, before hidden-app expansion.
@@ -374,7 +408,8 @@ priv fn load_browser_files(mut s: Server) needs { std.sys.Fs, std.sys.Stdio, med
             if key.is_empty() { continue }
             let page = try browser_page(row, s.book.roots, s.cfg, false, false)
             let local = page is .Ok(spec) && (spec.outside_roots || isocast.proto.flag(row, "own", false))
-            let _ = set_browser_file(mut s.page_files, entry.id, key, local)
+            let target = if local && page is .Ok(spec) { spec.resolved.clone() } else { "" }
+            let _ = set_browser_file_grant(mut s.page_files, entry.id, key, local, local, target)
         }
     }
     atomic(path, std.json.encode(s.page_files))?
@@ -397,12 +432,11 @@ priv fn publish_setup(b: Bridge, s: Server) needs { std.sys.Fs, std.sys.Stdio } 
         vst2_filters: enabled_vst2_specs(s) }
     for row in isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "sources")) {
         if isocast.proto.text(row, "kind", "") != "browser" || !isocast.proto.flag(row, "enabled", true) { continue }
-        let key = browser_file_key(s.book.collection, row)
-        let restricted = !key.is_empty() && !(s.page_files.any { f => f.collection == s.book.collection && f.key == key && f.local })
-        let page = browser_page(row, s.book.roots, s.cfg, restricted, false) catch { e => {
+        let page = publish_browser_page(s, row) catch { e => {
             std.sys.Stdio.eprintln("warning: ${redact.scrub(e.message)}; browser source skipped")
             continue
         } }
+        page.incarnation = mute_source_incarnation(s.mutes, page.id)
         update.pages.push(page)
     }
     b.setup.with { mut current => current = update.clone() }
@@ -425,7 +459,7 @@ priv fn prepare_external(mut x: External, setup: isocast.proto.Setup, cfg: Setti
         if (x.pages.find_index { page => page.slot == slot }) is .Some(j) {
             let old = x.pages[j].spec
             if old.id == spec.id && old.width == spec.width && old.height == spec.height && old.fps == spec.fps &&
-                old.flags == spec.flags && old.line == spec.line { x.pages[j].spec = spec; continue }
+                old.flags == spec.flags && old.line == spec.line && old.incarnation == spec.incarnation { x.pages[j].spec = spec; continue }
             retire_page(x.pages[j])
             let _ = x.pages.swap_remove(j) ?? fail fault("browser: missing page slot")
         }
@@ -720,4 +754,55 @@ test "browser file access follows the explicitly supplied page and its collectio
     assert remember_browser_files(mut grants, "one", next, true, false, [edit.clone()], one)
     assert remember_browser_files(mut grants, "two", next, false, false, [edit.clone()], two)
     assert grants.len() == 4 && !grants[0].local && grants[1].local && grants[2].local && !grants[3].local
+}
+
+test "migration-inferred browser file grants stay bound to their migration target" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, mediaio.Sim, Host.Disabled, secrets.Secrets.Disabled } {
+        let cfg = Settings { os: "linux", home: "", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        let book = Book { dir: "/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+        let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"Mig","canvas":{"width":320,"height":180,"fps":20},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"page","kind":"browser","file":"/shared/entry.html","width":320,"height":180,"fps":20}],"scenes":[{"id":"live","items":[{"source":"page"}]}]}"#)?
+        let s = Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+        for dir in ["/book/collections", "/book/profiles", "/takes", "/shared", "/private"] { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.Fs.write("/shared/entry.html", b"<p>ok</p>")?
+        std.sys.Fs.write("/private/other.html", b"<p>other</p>")?
+        s.book.roots.set(["/takes"])?
+        load_browser_files(mut s)?
+        assert s.page_files.len() == 1 && s.page_files[0].local && s.page_files[0].inferred && s.page_files[0].target == "/shared/entry.html"
+
+        // Original migration target remains publishable; a different resolved target is denied.
+        let row = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))[0]
+        let key = browser_file_key("default", row)
+        assert browser_file_allows(s.page_files, "default", key, "/shared/entry.html")
+        assert !browser_file_allows(s.page_files, "default", key, "/private/other.html")
+        assert (try publish_browser_page(s, row)).is_ok()
+
+        // An inferred grant with an empty target fails closed; legacy non-inferred JSON decodes cleanly.
+        let legacy = std.json.decode<Vec<BrowserFile>>(r#"[{"collection":"default","key":"k1","local":true}]"#)?
+        assert legacy.len() == 1 && legacy[0].local && !legacy[0].inferred && legacy[0].target.is_empty()
+        assert browser_file_allows(legacy, "default", "k1", "/anywhere/file.html")
+        let empty_inferred: Vec<BrowserFile> = [BrowserFile { collection: "default", key: "k2", local: true, inferred: true, target: "" }]
+        assert !browser_file_allows(empty_inferred, "default", "k2", "/anywhere/file.html")
+
+        // Neither a restricted patch nor an echoed local patch unbinds an inferred grant;
+        // an explicit full local save or changed target does.
+        let before = browser_file_keys("default", setup.raw)
+        let named = isocast.proto.parse_json(r#"{"id":"page","file":"/shared/entry.html"}"#)?
+        assert !remember_browser_files(mut s.page_files, "default", setup.raw, false, false, [named.clone()], before)
+        assert !remember_browser_files(mut s.page_files, "default", setup.raw, true, false, [named], before)
+        assert s.page_files[0].inferred && s.page_files[0].target == "/shared/entry.html"
+        assert remember_browser_files(mut s.page_files, "default", setup.raw, true, true, [], before)
+        assert s.page_files[0].local && !s.page_files[0].inferred && s.page_files[0].target.is_empty()
+
+        // refresh_browser re-checks local file grants and bumps roots_rev when revoked.
+        let _ = set_browser_file_grant(mut s.page_files, "default", key, false, false, "")
+        s.demand.running = true
+        s.ctl.engine_state = .Running
+        let prev_rev = s.demand.roots_rev
+        let out = isocast.control.Outcome { reply: .Immediate("") }
+        assert (try refresh_browser(mut s, mut out, "page")) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+        assert s.demand.roots_rev == prev_rev + 1
+    }
 }

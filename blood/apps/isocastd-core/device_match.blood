@@ -1,0 +1,514 @@
+namespace isocastd_core
+
+// Matching saved camera and microphone sources against connected devices with
+// safe USB port-change fallback via saved device_name / device_model, matching
+// crates/isocast-engine/src/device_match.rs and crates/isocast-daemon/src/main.rs.
+
+@derive(std.Eq)
+priv struct DeviceIdentity {
+    id: str,
+    name: str,
+    model: str,
+}
+
+@derive(std.Eq, Copy)
+priv enum DeviceKind { Camera, Microphone }
+
+priv enum PrimaryMatch {
+    Unique(DeviceIdentity),
+    Ambiguous,
+    None,
+}
+
+@derive(std.Eq)
+priv enum DeviceResolution {
+    Passthrough,
+    Matched { device_id: str, warning: Option<str> },
+    Error(str),
+}
+
+priv fn eq_ascii_ci(a: str, b: str) -> bool {
+    std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b)
+}
+
+priv fn match_primary(devices: [DeviceIdentity], query: str) -> PrimaryMatch {
+    if query.is_empty() { return .None }
+    let by_id: Vec<DeviceIdentity> = [d.clone() for d in devices if d.id == query]
+    if by_id.len() == 1 { return .Unique(by_id[0].clone()) }
+    if by_id.len() > 1 { return .Ambiguous }
+
+    let lower = std.text.ascii_lower_str(query)
+    let by_name: Vec<DeviceIdentity> = [d.clone() for d in devices if std.text.ascii_lower_str(d.name) == lower]
+    if by_name.len() == 1 { return .Unique(by_name[0].clone()) }
+    if by_name.len() > 1 { return .Ambiguous }
+
+    let by_sub: Vec<DeviceIdentity> = [d.clone() for d in devices if std.text.ascii_lower_str(d.name).contains(lower)]
+    if by_sub.len() == 1 { return .Unique(by_sub[0].clone()) }
+    if by_sub.len() > 1 { return .Ambiguous }
+    .None
+}
+
+/// Match `query` against `devices` only when it resolves unambiguously:
+/// exact id first, then exact name (case-insensitive), then name substring.
+priv fn primary_match(devices: [DeviceIdentity], query: str) -> Option<DeviceIdentity> {
+    match match_primary(devices, query) {
+        .Unique(d) => .Some(d),
+        .Ambiguous | .None => .None,
+    }
+}
+
+priv fn format_candidates(devices: [DeviceIdentity]) -> str {
+    if devices.is_empty() { return "none" }
+    let parts: Vec<str> = ["\"${d.name}\" (id ${d.id})" for d in devices]
+    std.text.join(parts, ", ")
+}
+
+priv fn source_selector_for_kind(kind: DeviceKind, src: isocast.proto.Source) -> Option<str> {
+    match kind {
+        .Camera => if src.kind == "camera" { .Some(src.device.clone()) } else { .None },
+        .Microphone => if mic_kind(src.kind) && src.device != "default" && !src.device.is_empty() {
+            .Some(src.device.clone())
+        } else { .None },
+    }
+}
+
+/// Physical device ids already used by other sources in `setup` (directly matched
+/// by primary selector) or currently held by other live feeds/ports. Two sources
+/// with the same `query` share one device and both follow it to a new port.
+priv fn used_device_ids(
+    kind: DeviceKind,
+    source_id: str,
+    query: str,
+    candidates: [DeviceIdentity],
+    setup: isocast.proto.Setup,
+    claimed_by_others: [str],
+) -> Vec<str> {
+    let sharing: Vec<str> = [source_id.clone()]
+    for s in setup.sources {
+        if source_selector_for_kind(kind, s) is .Some(q) && q == query && !sharing.contains(s.id) {
+            sharing.push(s.id.clone())
+        }
+    }
+    let used: Vec<str> = []
+    for cid in claimed_by_others {
+        if !cid.is_empty() && !used.contains(cid) { used.push(cid.clone()) }
+    }
+    for other in setup.sources {
+        if sharing.contains(other.id) { continue }
+        if source_selector_for_kind(kind, other) is .Some(q) {
+            if primary_match(candidates, q) is .Some(m) && !used.contains(m.id) {
+                used.push(m.id.clone())
+            }
+        }
+    }
+    used
+}
+
+priv struct DeviceQuery {
+    source_id: str,
+    query: str,
+    saved_name: str = "",
+    saved_model: str = "",
+}
+
+/// Resolve a camera or microphone source against `candidates`, falling back to
+/// `saved_name` / `saved_model` when `query` doesn't match any connected device.
+priv fn resolve_device(
+    kind: DeviceKind,
+    q: DeviceQuery,
+    candidates: [DeviceIdentity],
+    setup: isocast.proto.Setup,
+    claimed_by_others: [str],
+) -> DeviceResolution {
+    let source_id = q.source_id
+    let query = q.query
+    let saved_name = q.saved_name
+    let saved_model = q.saved_model
+    if kind is .Microphone && (query.is_empty() || query == "default") {
+        return .Passthrough
+    }
+    if kind is .Camera && (query.is_empty() || query == "default") {
+        return .Passthrough
+    }
+    match match_primary(candidates, query) {
+        .Unique(m) => return .Matched { device_id: m.id, warning: .None },
+        .Ambiguous => {
+            let plural = if kind is .Camera { "cameras" } else { "microphones" }
+            let lower = std.text.ascii_lower_str(query)
+            let hits: Vec<DeviceIdentity> = [d.clone() for d in candidates if d.id == query || std.text.ascii_lower_str(d.name).contains(lower)]
+            return .Error("multiple $plural match \"$query\" (ambiguous): ${format_candidates(hits.view_of())}")
+        },
+        .None => {},
+    }
+    let sname = saved_name.trim()
+    let smodel = saved_model.trim()
+    if sname.is_empty() && smodel.is_empty() { return .Passthrough }
+
+    let matching: Vec<DeviceIdentity> = []
+    for d in candidates {
+        let hit = if !sname.is_empty() && !smodel.is_empty() {
+            eq_ascii_ci(d.name, sname) && d.model == smodel
+        } else if !sname.is_empty() {
+            eq_ascii_ci(d.name, sname)
+        } else {
+            !d.model.is_empty() && d.model == smodel
+        }
+        if hit { matching.push(d.clone()) }
+    }
+    if matching.is_empty() { return .Passthrough }
+
+    let used = used_device_ids(kind, source_id, query, candidates, setup, claimed_by_others)
+    let available: Vec<DeviceIdentity> = [d.clone() for d in matching if !used.contains(d.id)]
+    let label = if kind is .Camera { "camera" } else { "microphone" }
+    let plural = if kind is .Camera { "cameras" } else { "microphones" }
+    let desc = if !sname.is_empty() && !smodel.is_empty() { "\"$sname\" (model \"$smodel\")" }
+        else if !sname.is_empty() { "\"$sname\"" }
+        else { "model \"$smodel\"" }
+
+    if available.len() == 1 {
+        let only = available[0]
+        return .Matched { device_id: only.id.clone(), warning: .Some("using ${only.name}, now at a new port") }
+    }
+    if available.is_empty() {
+        return .Error("no $label matches \"$query\"; matching $label ${format_candidates(matching.view_of())} is already used by another source; $plural: ${format_candidates(candidates)}")
+    }
+    .Error("no $label matches \"$query\"; ${available.len()} $plural match $desc (ambiguous): ${format_candidates(available.view_of())}")
+}
+
+priv fn identities_from_group(devices: std.json.Value, group: str) -> Vec<DeviceIdentity> {
+    let out: Vec<DeviceIdentity> = []
+    for row in isocast.proto.items(isocast.proto.get(devices, group)) {
+        let id = isocast.proto.text(row, "id", "")
+        if id.is_empty() { continue }
+        out.push(DeviceIdentity {
+            id,
+            name: isocast.proto.text(row, "name", ""),
+            model: isocast.proto.text(row, "model", ""),
+        })
+    }
+    out
+}
+
+priv fn audio_device_identities(devices: [audiograph.Device]) -> Vec<DeviceIdentity> {
+    let out: Vec<DeviceIdentity> = []
+    for d in devices {
+        if !d.input || d.uid.starts_with("monitor:") || d.uid.starts_with("app:") { continue }
+        out.push(DeviceIdentity { id: d.uid.clone(), name: d.name.clone(), model: d.model.clone() })
+    }
+    out
+}
+
+priv fn find_raw_source(doc: std.json.Value, id: str) -> Option<std.json.Value> {
+    for row in isocast.proto.items(isocast.proto.get(doc, "sources")) {
+        if isocast.proto.text(row, "id", "") == id { return .Some(row.clone()) }
+    }
+    .None
+}
+
+priv fn source_meta(row: std.json.Value) -> (str, str) {
+    (isocast.proto.text(row, "device_name", ""), isocast.proto.text(row, "device_model", ""))
+}
+
+priv fn needs_device_identities(prev_raw: std.json.Value, next_raw: std.json.Value, is_patch: bool) -> (bool, bool) {
+    let need_cam = false
+    let need_mic = false
+    for row in isocast.proto.items(isocast.proto.get(next_raw, "sources")) {
+        let id = isocast.proto.text(row, "id", "")
+        let kind = isocast.proto.text(row, "kind", "")
+        if kind != "camera" && !mic_kind(kind) { continue }
+        let dev = isocast.proto.text(row, "device", "")
+        if mic_kind(kind) && (dev.is_empty() || dev == "default") { continue }
+        if kind == "camera" && (dev.is_empty() || dev == "default") { continue }
+        let prev = find_raw_source(prev_raw, id)
+        let same_kind = prev is .Some(p) && ((kind == "camera" && isocast.proto.text(p, "kind", "") == "camera") ||
+            (mic_kind(kind) && mic_kind(isocast.proto.text(p, "kind", ""))))
+        let device_changed = if same_kind && prev is .Some(p) { isocast.proto.text(p, "device", "") != dev } else { true }
+        let (dn, dm) = source_meta(row)
+        let meta_unchanged = if same_kind && prev is .Some(p) {
+            let (pn, pm) = source_meta(p)
+            pn == dn && pm == dm
+        } else { false }
+        let will_be_absent = (is_patch && device_changed && meta_unchanged) || (dn.is_empty() && dm.is_empty())
+        if device_changed && will_be_absent {
+            if kind == "camera" { need_cam = true } else { need_mic = true }
+        }
+    }
+    (need_cam, need_mic)
+}
+
+/// Populate `device_name` and `device_model` on newly added or retargeted
+/// camera/microphone sources (and clear stale metadata when a merge patch
+/// changes `device` without updating metadata, or sets a mic to `"default"`).
+priv fn remember_device_identities(
+    prev_raw: std.json.Value,
+    next_raw: std.json.Value,
+    is_patch: bool,
+    cameras: [DeviceIdentity],
+    mics: [DeviceIdentity],
+) -> (std.json.Value, bool) {
+    let rows = isocast.proto.items(isocast.proto.get(next_raw, "sources"))
+    if rows.is_empty() { return (next_raw.clone(), false) }
+    let changed = false
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let id = isocast.proto.text(row, "id", "")
+        let kind = isocast.proto.text(row, "kind", "")
+        let is_cam = kind == "camera"
+        let is_mic = mic_kind(kind)
+        if !is_cam && !is_mic { continue }
+        let dev = isocast.proto.text(row, "device", "")
+        let prev = find_raw_source(prev_raw, id)
+        let same_kind = prev is .Some(p) && ((is_cam && isocast.proto.text(p, "kind", "") == "camera") ||
+            (is_mic && mic_kind(isocast.proto.text(p, "kind", ""))))
+        let device_changed = if same_kind && prev is .Some(p) { isocast.proto.text(p, "device", "") != dev } else { true }
+        let (dn, dm) = source_meta(row)
+        let meta_unchanged = if same_kind && prev is .Some(p) {
+            let (pn, pm) = source_meta(p)
+            pn == dn && pm == dm
+        } else { false }
+        let next_row = row.clone()
+        if is_patch && device_changed && meta_unchanged && (!dn.is_empty() || !dm.is_empty()) {
+            next_row = assigned(assigned(next_row, "device_name", .Null), "device_model", .Null)
+            dn = ""
+            dm = ""
+            changed = true
+        }
+        if dev.is_empty() || dev == "default" {
+            if !dn.is_empty() || !dm.is_empty() {
+                next_row = assigned(assigned(next_row, "device_name", .Null), "device_model", .Null)
+                changed = true
+            }
+        } else if device_changed && dn.is_empty() && dm.is_empty() && !dev.is_empty() && dev != "default" {
+            let list = if is_cam { cameras } else { mics }
+            if primary_match(list, dev) is .Some(found) {
+                if !found.name.is_empty() {
+                    next_row = assigned(next_row, "device_name", isocast.proto.string(found.name))
+                    changed = true
+                }
+                if !found.model.is_empty() {
+                    next_row = assigned(next_row, "device_model", isocast.proto.string(found.model))
+                    changed = true
+                }
+            }
+        }
+        rows[i] = next_row
+    }
+    if !changed { return (next_raw.clone(), false) }
+    (assigned(next_raw, "sources", isocast.proto.array(rows)), true)
+}
+
+/// Set `key` to `val` directly on a JSON object, preserving explicit `.Null`
+/// values (unlike `merge_patch` / `assigned`, which strip `.Null` per RFC 7386).
+priv fn put_json_field(obj: std.json.Value, key: str, val: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if obj is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            if k != key { out.push(k, values.get(i)) }
+        }
+    }
+    out.push(key, val)
+    out.finish()
+}
+
+/// Remove `key` from a JSON object without stripping unrelated `.Null` entries.
+priv fn drop_json_field(obj: std.json.Value, key: str) -> std.json.Value {
+    let out = std.json.object()
+    if obj is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            if k != key { out.push(k, values.get(i)) }
+        }
+    }
+    out.finish()
+}
+
+/// Resolve a Linux `/dev/videoN` selector to its matching `/dev/v4l/by-id/*`
+/// candidate ID when udev created a stable symlink, preserving existing setups.
+priv fn canonical_camera_query(os: str, query: str, candidates: [DeviceIdentity]) -> str needs { std.sys.Fs } {
+    if os != "linux" || !query.starts_with("/dev/video") { return query.clone() }
+    for c in candidates { if c.id == query { return query.clone() } }
+    for c in candidates {
+        if !c.id.starts_with("/dev/v4l/by-id/") { continue }
+        let cur = c.id.clone()
+        for _hop in 0u64..4 {
+            let .Ok(target) = (try std.sys.Fs.read_link(cur)) else { break }
+            let next = if target.starts_with("/") {
+                target
+            } else {
+                let dir = std.path.parent_in(.Posix, cur) ?? "/dev/v4l/by-id"
+                let joined = "$dir/$target"
+                let parts: Vec<str> = []
+                for seg in joined.split("/") {
+                    if seg.is_empty() || seg == "." { continue }
+                    if seg == ".." {
+                        if !parts.is_empty() { let _ = parts.try_remove(parts.len() - 1) }
+                    } else {
+                        parts.push(seg.clone())
+                    }
+                }
+                "/${std.text.join(parts, "/")}"
+            }
+            if next == query { return c.id.clone() }
+            cur = next
+        }
+    }
+    query.clone()
+}
+
+priv fn enrich_apply_params_with(
+    prev_raw: std.json.Value,
+    params: std.json.Value,
+    cameras: [DeviceIdentity],
+    mics: [DeviceIdentity],
+) -> std.json.Value {
+    if isocast.proto.flag(params, "dry_run", false) { return params.clone() }
+    let full = isocast.proto.get(params, "setup")
+    let patch = isocast.proto.get(params, "patch")
+    if full.is_null() == patch.is_null() { return params.clone() }
+    let is_patch = !patch.is_null()
+    let merged = if is_patch { isocast.proto.setup_patch(prev_raw, patch) } else { full.clone() }
+    if !merged.is_object() { return params.clone() }
+    let (enriched, changed) = remember_device_identities(prev_raw, merged, is_patch, cameras, mics)
+    if !changed { return params.clone() }
+    if !is_patch {
+        return put_json_field(params, "setup", enriched)
+    }
+    // Preserve `patch` shape and emit explicit `.Null` members so `setup_patch`
+    // clears stale `device_name`/`device_model` (and keeps unrelated nulls intact).
+    let p_sources = isocast.proto.get(patch, "sources")
+    if !p_sources.is_array() { return params.clone() }
+    let patch_rows = isocast.proto.items(p_sources)
+    let final_rows = isocast.proto.items(isocast.proto.get(enriched, "sources"))
+    for i in 0..patch_rows.len() {
+        let pr = patch_rows[i]
+        let id = isocast.proto.text(pr, "id", "")
+        if id.is_empty() { continue }
+        let .Some(fi) = (final_rows.find_index { r => isocast.proto.text(r, "id", "") == id }) else { continue }
+        let fr = final_rows[fi]
+        let fn_val = isocast.proto.get(fr, "device_name")
+        let fm_val = isocast.proto.get(fr, "device_model")
+        let prev = find_raw_source(prev_raw, id)
+        let had_n = prev is .Some(p) && !isocast.proto.get(p, "device_name").is_null()
+        let had_m = prev is .Some(p) && !isocast.proto.get(p, "device_model").is_null()
+        let pr_has_n = !isocast.proto.get(pr, "device_name").is_null()
+        let pr_has_m = !isocast.proto.get(pr, "device_model").is_null()
+        let next_pr = pr.clone()
+        if !fn_val.is_null() { next_pr = put_json_field(next_pr, "device_name", fn_val) }
+        else if had_n { next_pr = put_json_field(next_pr, "device_name", .Null) }
+        else if pr_has_n { next_pr = drop_json_field(next_pr, "device_name") }
+        if !fm_val.is_null() { next_pr = put_json_field(next_pr, "device_model", fm_val) }
+        else if had_m { next_pr = put_json_field(next_pr, "device_model", .Null) }
+        else if pr_has_m { next_pr = drop_json_field(next_pr, "device_model") }
+        patch_rows[i] = next_pr
+    }
+    let next_patch = put_json_field(patch, "sources", isocast.proto.array(patch_rows))
+    put_json_field(params, "patch", next_patch)
+}
+
+/// Apply `remember_device_identities` to `apply` / `apply_checked` RPC params
+/// while preserving whether the caller passed `setup` or `patch`.
+priv fn enrich_apply_params(prev_raw: std.json.Value, params: std.json.Value, os: str) -> std.json.Value
+    needs { Host, std.sys.Fs } {
+    if isocast.proto.flag(params, "dry_run", false) { return params.clone() }
+    let full = isocast.proto.get(params, "setup")
+    let patch = isocast.proto.get(params, "patch")
+    if full.is_null() == patch.is_null() { return params.clone() }
+    let is_patch = !patch.is_null()
+    let merged = if is_patch { isocast.proto.setup_patch(prev_raw, patch) } else { full.clone() }
+    if !merged.is_object() || (try isocast.proto.from_setup(merged)).is_err() { return params.clone() }
+    let (need_cam, need_mic) = needs_device_identities(prev_raw, merged, is_patch)
+    let cameras: Vec<DeviceIdentity> = []
+    let mics: Vec<DeviceIdentity> = []
+    if need_cam || need_mic {
+        let devices = discover(os, need_cam, need_mic, false)
+        if need_cam { cameras = identities_from_group(devices, "cameras") }
+        if need_mic { mics = identities_from_group(devices, "microphones") }
+    }
+    enrich_apply_params_with(prev_raw, params, cameras.view_of(), mics.view_of())
+}
+
+test "replugged camera and microphone fallback matches Rust device_match semantics" {
+    let base = isocast.proto.parse_setup(r##"{"version":1,"name":"t","canvas":{"width":1280,"height":720,"fps":30},"sources":[{"id":"cam","kind":"camera","device":"0x11000000fd900af","device_name":"Elgato 4K S","device_model":"UVC Camera VendorID_4057 ProductID_175"}],"scenes":[{"id":"main","items":[]}],"recording":{"folder":"/tmp/t","program":{"encoder":{"codec":"h264"}}}}"##)?
+    let one = [DeviceIdentity { id: "0x12000000fd900af", name: "Elgato 4K S", model: "UVC Camera VendorID_4057 ProductID_175" }]
+    let q_cam = DeviceQuery { source_id: "cam", query: "0x11000000fd900af", saved_name: "Elgato 4K S", saved_model: "UVC Camera VendorID_4057 ProductID_175" }
+    let r1 = resolve_device(.Camera, q_cam, one, base, [])
+    assert r1 == DeviceResolution.Matched { device_id: "0x12000000fd900af", warning: .Some("using Elgato 4K S, now at a new port") }
+
+    // Ambiguous fallback returns an error listing both candidates.
+    let two = [
+        DeviceIdentity { id: "0x12000000fd900af", name: "Elgato 4K S", model: "UVC Camera VendorID_4057 ProductID_175" },
+        DeviceIdentity { id: "0x13000000fd900af", name: "Elgato 4K S", model: "UVC Camera VendorID_4057 ProductID_175" },
+    ]
+    let r2 = resolve_device(.Camera, q_cam, two, base, [])
+    assert r2 is .Error(msg) && msg.contains("ambiguous") && msg.contains("0x12000000fd900af") && msg.contains("0x13000000fd900af")
+
+    // Never steals a camera already used by another source, and picks the unused second one.
+    let pair = isocast.proto.parse_setup(r##"{"version":1,"name":"t","canvas":{"width":1280,"height":720,"fps":30},"sources":[{"id":"cam-a","kind":"camera","device":"0x12000000fd900af","device_name":"Elgato 4K S","device_model":"UVC Camera VendorID_4057 ProductID_175"},{"id":"cam-b","kind":"camera","device":"0x11000000fd900af","device_name":"Elgato 4K S","device_model":"UVC Camera VendorID_4057 ProductID_175"}],"scenes":[{"id":"main","items":[]}],"recording":{"folder":"/tmp/t","program":{"encoder":{"codec":"h264"}}}}"##)?
+    let q_camb = DeviceQuery { source_id: "cam-b", ..q_cam.clone() }
+    let r3 = resolve_device(.Camera, q_camb, one, pair, [])
+    assert r3 is .Error(msg) && msg.contains("already used by another source")
+    let r4 = resolve_device(.Camera, q_camb, two, pair, [])
+    assert r4 == DeviceResolution.Matched { device_id: "0x13000000fd900af", warning: .Some("using Elgato 4K S, now at a new port") }
+
+    // Two views of one camera (same selector) both follow it to its new port.
+    let shared = isocast.proto.parse_setup(r##"{"version":1,"name":"t","canvas":{"width":1280,"height":720,"fps":30},"sources":[{"id":"whole","kind":"camera","device":"old-port","device_name":"Webcam"},{"id":"cropped","kind":"camera","device":"old-port","device_name":"Webcam"}],"scenes":[{"id":"main","items":[]}],"recording":{"folder":"/tmp/t","program":{"encoder":{"codec":"h264"}}}}"##)?
+    let moved = [DeviceIdentity { id: "new-port", name: "Webcam", model: "" }]
+    assert resolve_device(.Camera, DeviceQuery { source_id: "whole", query: "old-port", saved_name: "Webcam" }, moved, shared, []) ==
+        DeviceResolution.Matched { device_id: "new-port", warning: .Some("using Webcam, now at a new port") }
+    assert resolve_device(.Camera, DeviceQuery { source_id: "cropped", query: "old-port", saved_name: "Webcam" }, moved, shared, []) ==
+        DeviceResolution.Matched { device_id: "new-port", warning: .Some("using Webcam, now at a new port") }
+
+    // Microphone fallback uses model to disambiguate generic names.
+    let mics = [
+        DeviceIdentity { id: "dock-port2", name: "Microphone In", model: "CalDigit TS5:2188:6647" },
+        DeviceIdentity { id: "other-port", name: "Microphone In", model: "Other Dock:1234:5678" },
+    ]
+    let r5 = resolve_device(.Microphone, DeviceQuery { source_id: "mic", query: "dock-port1", saved_name: "Microphone In", saved_model: "CalDigit TS5:2188:6647" }, mics, base, [])
+    assert r5 == DeviceResolution.Matched { device_id: "dock-port2", warning: .Some("using Microphone In, now at a new port") }
+
+    // remember_device_identities fills in name/model on apply and clears stale metadata on patch.
+    let empty_raw = isocast.proto.parse_json(r#"{"sources":[]}"#)?
+    let add_cam = isocast.proto.parse_json(r#"{"sources":[{"id":"cam","kind":"camera","device":"0x12000000fd900af"}]}"#)?
+    let (filled, changed) = remember_device_identities(empty_raw, add_cam, false, one, [])
+    assert changed
+    let row0 = isocast.proto.items(isocast.proto.get(filled, "sources"))[0]
+    assert isocast.proto.text(row0, "device_name", "") == "Elgato 4K S"
+    assert isocast.proto.text(row0, "device_model", "") == "UVC Camera VendorID_4057 ProductID_175"
+
+    let retarget = isocast.proto.parse_json(r#"{"sources":[{"id":"cam","kind":"camera","device":"unknown-new","device_name":"Elgato 4K S","device_model":"UVC Camera VendorID_4057 ProductID_175"}]}"#)?
+    let (cleared, ch2) = remember_device_identities(filled, retarget, true, one, [])
+    assert ch2
+    let row1 = isocast.proto.items(isocast.proto.get(cleared, "sources"))[0]
+    assert isocast.proto.get(row1, "device_name").is_null() && isocast.proto.get(row1, "device_model").is_null()
+
+    // enrich_apply_params_with emits explicit null on patch so setup_patch clears stale metadata (S11).
+    let prev_doc = isocast.proto.parse_json(r#"{"transition":{"kind":"fade"},"sources":[{"id":"cam","kind":"camera","device":"old-cam","device_name":"Elgato 4K S","device_model":"UVC 1"},{"id":"mic","kind":"microphone","device":"old-mic","device_name":"Shure","device_model":"MV7"}]}"#)?
+    let p_unplugged = isocast.proto.parse_json(r#"{"revision":1,"patch":{"transition":null,"sources":[{"id":"cam","device":"unplugged-cam"},{"id":"mic","device":"default"}]}}"#)?
+    let ep1 = enrich_apply_params_with(prev_doc, p_unplugged, one, [])
+    let applied1 = isocast.proto.setup_patch(prev_doc, isocast.proto.get(ep1, "patch"))
+    assert isocast.proto.get(applied1, "transition").is_null()
+    let a1_rows = isocast.proto.items(isocast.proto.get(applied1, "sources"))
+    assert isocast.proto.get(a1_rows[0], "device_name").is_null() && isocast.proto.get(a1_rows[0], "device_model").is_null()
+    assert isocast.proto.get(a1_rows[1], "device_name").is_null() && isocast.proto.get(a1_rows[1], "device_model").is_null()
+
+    // Retargeting to a connected camera with no model updates device_name and clears old device_model.
+    let no_model = [DeviceIdentity { id: "new-cam", name: "Simple Cam", model: "" }]
+    let p_nomodel = isocast.proto.parse_json(r#"{"revision":1,"patch":{"sources":[{"id":"cam","device":"new-cam"}]}}"#)?
+    let ep2 = enrich_apply_params_with(prev_doc, p_nomodel, no_model, [])
+    let applied2 = isocast.proto.setup_patch(prev_doc, isocast.proto.get(ep2, "patch"))
+    let a2_cam = isocast.proto.items(isocast.proto.get(applied2, "sources"))[0]
+    assert isocast.proto.text(a2_cam, "device_name", "") == "Simple Cam"
+    assert isocast.proto.get(a2_cam, "device_model").is_null()
+
+    // Switching a camera to "default" clears its saved metadata too.
+    let p_def = isocast.proto.parse_json(r#"{"revision":1,"patch":{"sources":[{"id":"cam","device":"default"}]}}"#)?
+    let ep3 = enrich_apply_params_with(prev_doc, p_def, one, [])
+    let applied3 = isocast.proto.setup_patch(prev_doc, isocast.proto.get(ep3, "patch"))
+    let a3_cam = isocast.proto.items(isocast.proto.get(applied3, "sources"))[0]
+    assert isocast.proto.get(a3_cam, "device_name").is_null() && isocast.proto.get(a3_cam, "device_model").is_null()
+
+    // Ambiguous primary selector returns an error instead of silently picking the first match (N5).
+    let r_amb = resolve_device(.Camera, DeviceQuery { source_id: "cam", query: "Elgato" }, two, base, [])
+    assert r_amb is .Error(msg) && msg.contains("ambiguous")
+}

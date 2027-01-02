@@ -21,8 +21,15 @@ priv fn is_client_restricted(s: Server, client: u64) -> bool {
 }
 
 priv fn finalize_reply_result(restricted: bool, id: std.json.Value, value: std.json.Value) -> str {
-    let out = if restricted { redact_shared_value(value) } else { value.clone() }
-    isocast.proto.success(id, out)
+    if !restricted { return isocast.proto.success(id, value) }
+    let budget = RedactBudget {}
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    write_redacted_value(id, "", mut budget, mut out)
+    out.push_str(",\"result\":")
+    write_redacted_value(value, "", mut budget, mut out)
+    out.push_byte('}')
+    out.into_str() ?? isocast.proto.success(id, redact_shared_value(value))
 }
 
 priv fn finalize_reply_error(s: Server, restricted: bool, id: std.json.Value, err: isocast.proto.RpcError) -> str {
@@ -34,18 +41,34 @@ priv fn finalize_reply_error(s: Server, restricted: bool, id: std.json.Value, er
 priv fn finalize_reply_json(s: Server, restricted: bool, raw: str) -> str {
     if raw.is_empty() { return "" }
     let has_err = raw.contains("\"error\"")
-    let has_url = restricted && raw.contains("://")
+    let has_url = restricted && bytes_may_have_scheme(raw)
     if !has_err && !has_url { return raw.clone() }
-    let msg = std.json.Value.parse(raw) ?? return (if has_url { redact_text_urls(scrub(s, raw)) } else { scrub(s, raw) })
-    let req_id = isocast.proto.get(msg, "id")
-    let error = isocast.proto.get(msg, "error")
-    if isocast.proto.get(error, "code").as_i64() is .Some(code) {
-        let err = isocast.proto.RpcError { code, message: isocast.proto.text(error, "message", "request failed") }
-        return finalize_reply_error(s, restricted, req_id, err)
+    let doc = std.json.Doc.parse(raw) ?? return (if has_url { redact_text_urls(scrub(s, raw)) } else { scrub(s, raw) })
+    let root = doc.root()
+    if root.get("error") is .Some(err_node) && err_node.get("code") is .Some(code_node) {
+        if code_node.as_i64() is .Some(code) {
+            let req_id = if root.get("id") is .Some(id_node) { id_node.to_value() } else { std.json.Value.Null }
+            let message = if err_node.get("message") is .Some(m) { m.as_str() ?? "request failed" } else { "request failed" }
+            let err = isocast.proto.RpcError { code, message }
+            return finalize_reply_error(s, restricted, req_id, err)
+        }
     }
-    let result = isocast.proto.get(msg, "result")
-    if has_url && !result.is_null() {
-        return isocast.proto.success(req_id, redact_shared_value(result))
+    if has_url && root.get("result") is .Some(res_node) && !res_node.is_null() {
+        let budget = RedactBudget {}
+        let out = std.bytes.Bytes.with_capacity(std.num.min(raw.len(), 262144u64))
+        out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+        if root.get("id") is .Some(id_node) {
+            write_redacted_doc(id_node, "", mut budget, mut out)
+        } else {
+            out.push_str("null")
+        }
+        out.push_str(",\"result\":")
+        write_redacted_doc(res_node, "", mut budget, mut out)
+        out.push_byte('}')
+        let req_id = if root.get("id") is .Some(id_node) { id_node.to_value() } else { std.json.Value.Null }
+        return out.into_str() ?? finalize_reply_error(s, restricted, req_id, isocast.proto.RpcError {
+            code: isocast.proto.FAILED, message: "reply redaction failed",
+        })
     }
     raw.clone()
 }
@@ -207,7 +230,8 @@ priv fn pump_replay_saves(mut s: Server) needs { Host, std.sys.Fs, mediaio.Stora
             },
             .Allowed { restricted } => restricted,
         }
-        match try replay_rpc(mut s, req.method, req.params) {
+        let person = !restricted && (isocast.proto.attributed(.LocalPerson { by: "local" }, req.by) is .LocalPerson { .. })
+        match try replay_rpc_for(mut s, person, req.method, req.params) {
             .Ok(v) => {
                 if req.method == "replay_save" {
                     show_record_replay(mut s, v, isocast.proto.text(req.params, "canvas", "main"), Host.wall())
@@ -239,11 +263,13 @@ priv fn drop_client_pending_work(mut s: Server, fd: u64) needs { Host } {
         leave_monitor(mut s, key)
     }
     s.room.waiters = [r.clone() for r in s.room.waiters if r.client != fd]
-    let had_snaps = !s.snap_queue.is_empty()
-    s.snap_queue = [j.clone() for j in s.snap_queue if j.client != fd]
+    let had_snaps = !s.snap_queue.is_empty() || !s.checked_jobs.is_empty()
+    drop_apply_checked_client(mut s, fd)
+    s.snap_queue = [j.clone() for j in s.snap_queue if !(j.sink is .Client) || j.client != fd]
     if had_snaps { sync_snap_demand(mut s) }
     s.showing = [r.clone() for r in s.showing if r.peer != fd]
     s.inv.waiters = [w.clone() for w in s.inv.waiters if w.client != fd]
+    drop_vst_list_waiters(mut s, fd)
     s.replay_saves = [req.clone() for req in s.replay_saves if req.client_id != fd]
     s.offers = [req.clone() for req in s.offers if req.client_id != fd]
     if s.starting is .Some(reply) && reply.0 == fd {
@@ -285,9 +311,9 @@ priv fn drop_remote_identity(mut s: Server, remote_id: str) needs { Host } {
     let owner = "remote:$remote_id"
     s.room.waiters = [r.clone() for r in s.room.waiters if r.owner != owner]
     s.hotkeys.waiters.retain { w => w.owner != owner }
-    s.hotkeys.shots.retain { sh => !(sh.caller is .RemotePeer { id, .. } && id == remote_id) }
+    purge_remote_file_shots(mut s, remote_id, "remote client revoked")
     let had_snaps = !s.snap_queue.is_empty()
-    s.snap_queue = [j.clone() for j in s.snap_queue if j.peer_key != owner]
+    s.snap_queue = [j.clone() for j in s.snap_queue if j.peer_key != owner && !(j.caller is .RemotePeer { id, .. } && id == remote_id)]
     if had_snaps { sync_snap_demand(mut s) }
     if s.dns.pending is .Some(call) && call.peer == remote_id { s.dns.pending = .None }
 }
@@ -308,6 +334,13 @@ priv fn drop_all_remote_identities(mut s: Server) needs { Host } {
     }
     for fd in fds { drop_client_pending_work(mut s, fd) }
     for id in ids { drop_remote_identity(mut s, id) }
+    // Also drop remote-owned work left behind after a peer already disconnected.
+    s.room.waiters = [r.clone() for r in s.room.waiters if !r.owner.starts_with("remote:")]
+    s.hotkeys.waiters.retain { w => !w.owner.starts_with("remote:") }
+    purge_remote_file_shots(mut s, "", "remote access disabled")
+    let had_snaps = !s.snap_queue.is_empty()
+    s.snap_queue = [j.clone() for j in s.snap_queue if !j.peer_key.starts_with("remote:") && !(j.caller is .RemotePeer { .. })]
+    if had_snaps { sync_snap_demand(mut s) }
 }
 
 priv fn deferred_test_server(setup_json: str) -> Server fails { isocast.proto.RpcError } {
@@ -556,4 +589,33 @@ test "disconnecting a stream waiter keeps show clock and warning bookkeeping wit
         assert s.replay_saves.is_empty() && s.snap_queue.is_empty()
         assert s.net.stop_wait is .Some(w2) && w2.client == 0
     }
+}
+
+test "reply finalization handles multibyte UTF-8 URLs and bounds large URL-heavy replies" {
+    let s = deferred_test_server(r#"{"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"bars","kind":"color"}],"scenes":[{"id":"main","items":[{"source":"bars"}]}]}"#)?
+    defer s.key.wipe()
+    let utf8_val = isocast.proto.object([("label", isocast.proto.string("https://127.0.0.1:9/?x=b12345\u{1f34a}"))])
+    let r_res = finalize_reply_result(true, isocast.proto.value(1u64), utf8_val)
+    assert r_res.contains("\u{1f34a}")
+    let r_json = finalize_reply_json(s, true, isocast.proto.success(isocast.proto.value(2u64), utf8_val))
+    assert r_json.contains("\u{1f34a}")
+
+    // Large URL-heavy reply hits the budget, masks remaining URLs fail-closed, and preserves plain entries.
+    let markers: Vec<std.json.Value> = []
+    let flood = "ws://0 ".repeat(146)
+    for _ in 0u64..16 {
+        markers.push(isocast.proto.object([("label", isocast.proto.string(flood))]))
+    }
+    markers.push(isocast.proto.object([("label", isocast.proto.string("plain-note"))]))
+    markers.push(isocast.proto.object([("label", isocast.proto.string("https://127.0.0.1:9/?access_token=REPLYCANARY"))]))
+    let big = isocast.proto.object([("markers", isocast.proto.array(markers))])
+    let out_json = finalize_reply_json(s, true, isocast.proto.success(isocast.proto.value(3u64), big))
+    assert !out_json.contains("REPLYCANARY") && out_json.contains("plain-note") && out_json.contains("[private]")
+    let parsed_j = std.json.Value.parse(out_json)?
+    assert isocast.proto.items(isocast.proto.get(isocast.proto.get(parsed_j, "result"), "markers")).len() == 18
+
+    let out_val = finalize_reply_result(true, isocast.proto.value(4u64), big)
+    assert !out_val.contains("REPLYCANARY") && out_val.contains("plain-note") && out_val.contains("[private]")
+    let parsed_v = std.json.Value.parse(out_val)?
+    assert isocast.proto.items(isocast.proto.get(isocast.proto.get(parsed_v, "result"), "markers")).len() == 18
 }

@@ -13,11 +13,23 @@ priv fn vst2_valid_sha256(s: str) -> bool {
 
 priv fn vst2_parse_approved(raw: str) -> Vec<str> {
     let out: Vec<str> = []
+    let seen = std.SecureMap.with_key<str, ()>(vst3_default_key())
     for item in raw.split(",") {
         let h = item.trim()
-        if vst2_valid_sha256(h) && !out.contains(h) { out.push(h.clone()) }
+        if vst2_valid_sha256(h) && !seen.contains_str(h) {
+            seen.insert(h.clone(), ())
+            out.push(h.clone())
+        }
     }
     out
+}
+
+priv fn vst2_is_approved(raw: str, digest: str) -> bool {
+    if !vst2_valid_sha256(digest) { return false }
+    for item in raw.split(",") {
+        if item.trim() == digest { return true }
+    }
+    false
 }
 
 priv fn vst2_effect_path_ok(path: str) -> bool {
@@ -53,7 +65,9 @@ priv fn vst2_pcm(id: u32, bus: u32, epoch: u64, at: u64, config: [u8], mut block
     if id >= VST2_MAX_SLOTS || block.len() != 256 { return false }
     let rc = Native.vst2_audio_step(id, epoch, at, mut block)
     if rc >= 0 { return rc == 1 }
+    let silent = rc == -2
     let .Some((effect, digest)) = vst2_parse_config(config) else {
+        if silent { for x in mut block { x = 0.0f32 } }
         Native.vst2_audio_fail(id)
         return false
     }
@@ -61,8 +75,8 @@ priv fn vst2_pcm(id: u32, bus: u32, epoch: u64, at: u64, config: [u8], mut block
         .Set(s) => s,
         .Unset | .TooLong => "",
     }
-    let approved = vst2_parse_approved(env_raw)
-    if !approved.contains(digest) {
+    if !vst2_is_approved(env_raw, digest) {
+        if silent { for x in mut block { x = 0.0f32 } }
         Native.vst2_audio_fail(id)
         return false
     }
@@ -72,10 +86,14 @@ priv fn vst2_pcm(id: u32, bus: u32, epoch: u64, at: u64, config: [u8], mut block
     }
     let exe = vst2_sibling_exe(self_exe)
     if exe.is_empty() {
+        if silent { for x in mut block { x = 0.0f32 } }
         Native.vst2_audio_fail(id)
         return false
     }
-    if !Native.vst2_audio_open(id, exe, digest, effect) { return false }
+    if !Native.vst2_audio_open(id, exe, digest, effect) {
+        if silent { for x in mut block { x = 0.0f32 } }
+        return false
+    }
     Native.vst2_audio_step(id, epoch, at, mut block) == 1
 }
 
@@ -85,6 +103,8 @@ test "vst2 policy validates sha256, compact config, effect path, allowlist and s
     assert !vst2_valid_sha256(std.text.ascii_upper_str(h))
     assert !vst2_valid_sha256(h[0..63])
     assert vst2_parse_approved(" $h , bad , $h ") == [h.clone()]
+    assert vst2_is_approved(" $h , bad ", h)
+    assert !vst2_is_approved(" $h ", "0${h[1..64]}")
     assert vst2_effect_path_ok("/var/lib/isocast/plugins/demo/code/effect.so")
     assert !vst2_effect_path_ok("relative/effect.so")
     assert !vst2_effect_path_ok("/tmp/other.so")
@@ -117,5 +137,32 @@ test "vst2 audio sticky failure stub stays latched until close" {
         assert blk[0] == 0.0f32
         Native.vst2_audio_close()
         assert Native.vst2_audio_step(0, 1, 0, mut blk) == -1
+
+        // Failure stub installed after privacy retire stays latched and silences every block.
+        Native.vst2_audio_retire(0)
+        assert Native.vst2_audio_latched(0)
+        assert Native.vst2_audio_step(0, 2, 0, mut blk) == -2
+        Native.vst2_audio_fail(0)
+        assert Native.vst2_audio_latched(0)
+        for k in 0u64..4 {
+            let fb = [0.6f32; 256]
+            assert Native.vst2_audio_step(0, 2, k * 128, mut fb) == 0
+            for s in fb { assert s == 0.0f32 }
+        }
+        Native.vst2_audio_close()
+        assert !Native.vst2_audio_latched(0)
+
+        // Once opened, epoch change reuses saved launch details and stays silent until ready.
+        Native.vst2_audio_retire(0)
+        let h = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert Native.vst2_audio_open(0, "/nonexistent/isocast-vst2", h, "/nonexistent/effect.so")
+        let out = [0.6f32; 256]
+        assert Native.vst2_audio_step(0, 2, 0, mut out) >= 0
+        for s in out { assert s == 0.0f32 }
+        let out2 = [0.6f32; 256]
+        assert Native.vst2_audio_step(0, 3, 128, mut out2) >= 0
+        for s in out2 { assert s == 0.0f32 }
+        assert Native.vst2_audio_latched(0)
+        Native.vst2_audio_wait()
     }
 }

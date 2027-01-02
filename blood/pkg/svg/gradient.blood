@@ -1,0 +1,509 @@
+/// SVG 1.1 `<linearGradient>` and `<radialGradient>` definitions and pre-baked 256-entry LUT shaders.
+namespace svg
+
+@derive(Copy, Eq)
+pub enum GradUnits {
+    ObjectBoundingBox,
+    UserSpaceOnUse,
+}
+
+@derive(Copy, Eq)
+pub enum SpreadMethod {
+    Pad,
+    Reflect,
+    Repeat,
+}
+
+@derive(Copy, Eq)
+pub enum GradKind {
+    Linear,
+    Radial,
+}
+
+@derive(Copy)
+pub struct GradStop {
+    pub offset: f64,
+    pub color: Rgba8,
+    pub opacity: f64,
+}
+
+pub struct LinearGradient {
+    pub id: Span,
+    pub href: Span,
+    pub kind: GradKind = .Linear,
+    pub units: GradUnits,
+    pub spread: SpreadMethod,
+    pub has_units: bool,
+    pub has_spread: bool,
+    pub has_x1: bool,
+    pub has_y1: bool,
+    pub has_x2: bool,
+    pub has_y2: bool,
+    pub x1: f64,
+    pub y1: f64,
+    pub x2: f64,
+    pub y2: f64,
+    // Radial gradient geometry (defaults: cx=50%, cy=50%, r=50%, fx=cx, fy=cy, fr=0%).
+    pub has_cx: bool = false,
+    pub has_cy: bool = false,
+    pub has_r: bool = false,
+    pub has_fx: bool = false,
+    pub has_fy: bool = false,
+    pub has_fr: bool = false,
+    pub cx: f64 = 0.5,
+    pub cy: f64 = 0.5,
+    pub r: f64 = 0.5,
+    pub fx: f64 = 0.5,
+    pub fy: f64 = 0.5,
+    pub fr: f64 = 0.0,
+    pub radial_pct_mask: u8 = 0,
+    pub transform: Transform,
+    pub has_transform: bool,
+    pub stops: Vec<GradStop>,
+    priv lut: Vec<u32>,
+    priv lut_op_bits: u64,
+    priv lut_all_opaque: bool,
+    priv lut_all_zero: bool,
+    priv pct_mask: u8,
+    priv ref_w: f64,
+    priv ref_h: f64,
+}
+
+pub fn linear_gradient_new(id: Span) -> LinearGradient {
+    LinearGradient {
+        id,
+        href: span_empty(),
+        kind: .Linear,
+        units: .ObjectBoundingBox,
+        spread: .Pad,
+        has_units: false,
+        has_spread: false,
+        has_x1: false,
+        has_y1: false,
+        has_x2: false,
+        has_y2: false,
+        x1: 0.0,
+        y1: 0.0,
+        x2: 1.0,
+        y2: 0.0,
+        transform: tf_identity(),
+        has_transform: false,
+        stops: Vec.with_capacity<GradStop>(4),
+        lut: Vec.with_capacity<u32>(0),
+        lut_op_bits: 0,
+        lut_all_opaque: false,
+        lut_all_zero: true,
+        pct_mask: 0,
+        ref_w: 1.0,
+        ref_h: 1.0,
+    }
+}
+
+pub fn radial_gradient_new(id: Span) -> LinearGradient {
+    LinearGradient {
+        kind: .Radial,
+        ..linear_gradient_new(id)
+    }
+}
+
+/// Prepared gradient evaluator in device pixel coordinates (sampled at `x + 0.5, y + 0.5`).
+pub struct GradShader {
+    priv is_radial: bool = false,
+    priv gx: f64,
+    priv gy: f64,
+    priv g0: f64,
+    // Radial parameters in gradient space mapped from device space by `inv`.
+    priv inv: Transform = tf_identity(),
+    priv fx: f64 = 0.0,
+    priv fy: f64 = 0.0,
+    priv fr: f64 = 0.0,
+    priv dx: f64 = 0.0,
+    priv dy: f64 = 0.0,
+    priv dr: f64 = 1.0,
+    priv a_coeff: f64 = -1.0,
+    priv inv_r: f64 = 1.0,
+    priv concentric: bool = true,
+    priv spread: SpreadMethod,
+    priv valid: bool,
+    priv all_opaque: bool,
+    priv all_zero: bool,
+    priv degenerate_color: u32,
+    priv lut: Vec<u32>,
+}
+
+pub fn grad_shader_new() -> GradShader {
+    GradShader {
+        gx: 0.0, gy: 0.0, g0: 0.0, spread: .Pad,
+        valid: false, all_opaque: false, all_zero: true, degenerate_color: 0,
+        lut: Vec.filled<u32>(256, 0),
+    }
+}
+
+priv fn lerp_u8(a: u8, b: u8, t: f64) -> f64 {
+    a.to_f64() + (b.to_f64() - a.to_f64()) * t
+}
+
+@inline
+priv fn sample_stop_pair(s0: GradStop, s1: GradStop, t: f64, opacity: f64) -> u32 {
+    let span = s1.offset - s0.offset
+    let f = if span <= 1e-12 { 1.0 } else { (t - s0.offset) / span }
+    let r = clamp_f64(lerp_u8(s0.color.r, s1.color.r, f), 0.0, 255.0)
+    let g = clamp_f64(lerp_u8(s0.color.g, s1.color.g, f), 0.0, 255.0)
+    let b = clamp_f64(lerp_u8(s0.color.b, s1.color.b, f), 0.0, 255.0)
+    let a0 = s0.color.a.to_f64() * clamp_f64(s0.opacity, 0.0, 1.0)
+    let a1 = s1.color.a.to_f64() * clamp_f64(s1.opacity, 0.0, 1.0)
+    let a = clamp_f64(a0 + (a1 - a0) * f, 0.0, 255.0) * clamp_f64(opacity, 0.0, 1.0)
+    let ai = (a + 0.5).to_u32()
+    if ai == 0 { return 0 }
+    pack_premul_rgba(Rgba8 {
+        r: (r + 0.5).to_u32().to_u8(),
+        g: (g + 0.5).to_u32().to_u8(),
+        b: (b + 0.5).to_u32().to_u8(),
+        a: ai.to_u8(),
+    })
+}
+
+@inline
+priv fn norm_stop_offset(raw: f64, floor: f64) -> f64 {
+    let o = clamp_f64(raw, 0.0, 1.0)
+    if o < floor { floor } else { o }
+}
+
+@inline
+priv fn pack_stop(s: GradStop, opacity: f64) -> u32 {
+    pack_premul(s.color, clamp_f64(s.opacity, 0.0, 1.0) * clamp_f64(opacity, 0.0, 1.0))
+}
+
+priv fn sample_stops(stops: [GradStop], t: f64, opacity: f64) -> u32 {
+    let n = stops.len()
+    if n == 0 { return 0 }
+    let prev_off = norm_stop_offset(stops[0].offset, 0.0)
+    if n == 1 || t < prev_off {
+        return pack_stop(stops[0], opacity)
+    }
+    let i: u64 = 0
+    while i + 1 < n {
+        let next_off = norm_stop_offset(stops[i + 1].offset, prev_off)
+        if t < next_off {
+            let s0 = GradStop { offset: prev_off, ..stops[i] }
+            let s1 = GradStop { offset: next_off, ..stops[i + 1] }
+            return sample_stop_pair(s0, s1, t, opacity)
+        }
+        prev_off = next_off
+        i += 1
+    }
+    pack_stop(stops[n - 1], opacity)
+}
+
+priv fn bake_grad_lut(stops: [GradStop], opacity: f64, mut lut_vec: Vec<u32>) -> (bool, bool) {
+    let n = stops.len()
+    if lut_vec.len() < 256 { lut_vec = Vec.filled<u32>(256, 0) }
+    let lut = lut_vec.slice_mut(0, 256)
+    let sorted = for k in 1..n {
+        if stops[k].offset < stops[k - 1].offset || stops[k].offset.is_nan() { break false }
+    } else { true }
+    if sorted && (stops[0].offset.is_nan() || stops[0].offset < 0.0 || stops[n - 1].offset > 1.0) { sorted = false }
+    let and_c: u32 = 0xFFFF_FFFFu32
+    let or_c: u32 = 0u32
+    if n == 1 {
+        let c = pack_stop(stops[0], opacity)
+        for i in 0..256 { lut[i] = c }
+        and_c = c; or_c = c
+    } else if sorted {
+        let first_c = pack_stop(stops[0], opacity)
+        let last_c = pack_stop(stops[n - 1], opacity)
+        let first_off = stops[0].offset; let last_off = stops[n - 1].offset
+        let cur: u64 = 0
+        for i in 0..256 {
+            let t = i.to_i32().to_f64() / 255.0
+            let c = if t < first_off { first_c } else if t >= last_off { last_c } else {
+                while cur + 1 < n && t >= stops[cur + 1].offset { cur += 1 }
+                sample_stop_pair(stops[cur], stops[cur + 1], t, opacity)
+            }
+            lut[i] = c; and_c &= c; or_c |= c
+        }
+    } else {
+        for i in 0..256 {
+            let c = sample_stops(stops, i.to_i32().to_f64() / 255.0, opacity)
+            lut[i] = c; and_c &= c; or_c |= c
+        }
+    }
+    ((and_c >> 24u32) == 255u32, (or_c >> 24u32) == 0u32)
+}
+
+/// Resolves `grad` into device coordinates and fills `shader.lut` (zero allocations).
+pub fn prepare_linear_gradient(
+    grad: LinearGradient,
+    ctm: Transform,
+    bbox: BBox,
+    opacity: f64,
+    mut shader: GradShader,
+) -> bool {
+    if grad.stops.len() == 0 { shader.valid = false; return false }
+    let (ao, az) = bake_grad_lut(grad.stops.view_of(), opacity, mut shader.lut)
+    shader.all_opaque = ao; shader.all_zero = az
+    match grad.kind {
+        .Linear => prepare_grad_geom(grad, ctm, bbox, grad.ref_w, grad.ref_h, shader.lut[255], mut shader)
+        .Radial => prepare_radial_geom(grad, ctm, bbox, grad.ref_w, grad.ref_h, shader.lut[255], mut shader)
+    }
+}
+
+/// Resolves `grad` (linear or radial) via a per-gradient cached LUT keyed on `opacity.to_bits()`.
+priv fn prepare_gradient_for(
+    mut grad: LinearGradient, ctm: Transform, bbox: BBox,
+    ref_w: f64, ref_h: f64, opacity: f64, mut shader: GradShader,
+) -> bool {
+    if grad.stops.len() == 0 { shader.valid = false; return false }
+    let op_bits = opacity.to_bits()
+    if grad.lut.len() != 256 || grad.lut_op_bits != op_bits {
+        let (ao, az) = bake_grad_lut(grad.stops.view_of(), opacity, mut grad.lut)
+        grad.lut_op_bits = op_bits; grad.lut_all_opaque = ao; grad.lut_all_zero = az
+    }
+    match grad.kind {
+        .Linear => prepare_grad_geom(grad, ctm, bbox, ref_w, ref_h, grad.lut[255], mut shader)
+        .Radial => prepare_radial_geom(grad, ctm, bbox, ref_w, ref_h, grad.lut[255], mut shader)
+    }
+}
+
+priv fn compute_grad_transform(
+    grad: LinearGradient, ctm: Transform, bbox: BBox, last_col: u32, mut shader: GradShader,
+) -> Option<Transform> {
+    match grad.units {
+        .UserSpaceOnUse => .Some(tf_mul(ctm, grad.transform))
+        .ObjectBoundingBox => {
+            if !bbox.valid { return .None }
+            let bw = bbox.max_x - bbox.min_x
+            let bh = bbox.max_y - bbox.min_y
+            let finite = bbox.min_x.is_finite() && bbox.min_y.is_finite() &&
+                bw.is_finite() && bh.is_finite()
+            if !finite {
+                shader.degenerate_color = 0
+                return .None
+            }
+            if !(bw > 0.0) || !(bh > 0.0) {
+                let single = grad.stops.len() == 1
+                shader.degenerate_color = if single { last_col } else { 0 }
+                return .None
+            }
+            let obb = Transform { a: bw, b: 0.0, c: 0.0, d: bh, e: bbox.min_x, f: bbox.min_y }
+            .Some(tf_mul(tf_mul(ctm, obb), grad.transform))
+        }
+    }
+}
+
+priv fn prepare_grad_geom(
+    grad: LinearGradient, ctm: Transform, bbox: BBox,
+    ref_w: f64, ref_h: f64, last_col: u32, mut shader: GradShader,
+) -> bool {
+    shader.valid = false
+    shader.is_radial = false
+    shader.degenerate_color = 0
+    let .Some(gtf) = compute_grad_transform(grad, ctm, bbox, last_col, mut shader) else {
+        return shader.degenerate_color != 0
+    }
+    shader.degenerate_color = last_col
+    if !gtf.is_finite() { return true }
+    let (x1, y1, x2, y2) = match grad.units {
+        .ObjectBoundingBox => (grad.x1, grad.y1, grad.x2, grad.y2)
+        .UserSpaceOnUse => (
+            if (grad.pct_mask & 1) != 0 { grad.x1 * ref_w } else { grad.x1 },
+            if (grad.pct_mask & 2) != 0 { grad.y1 * ref_h } else { grad.y1 },
+            if !grad.has_x2 || (grad.pct_mask & 4) != 0 { grad.x2 * ref_w } else { grad.x2 },
+            if (grad.pct_mask & 8) != 0 { grad.y2 * ref_h } else { grad.y2 },
+        )
+    }
+    let dx = x2 - x1
+    let dy = y2 - y1
+    let len2 = dx * dx + dy * dy
+    if !len2.is_finite() || len2 <= 1e-18 { return true }
+    let .Some(inv) = gtf.invert() else { return true }
+    let inv_len2 = 1.0 / len2
+    let gx = (inv.a * dx + inv.b * dy) * inv_len2
+    let gy = (inv.c * dx + inv.d * dy) * inv_len2
+    let g0 = ((inv.e - x1) * dx + (inv.f - y1) * dy) * inv_len2
+    if !gx.is_finite() || !gy.is_finite() || !g0.is_finite() ||
+       std.f64.abs(gx) > 1e100 || std.f64.abs(gy) > 1e100 || std.f64.abs(g0) > 1e100 {
+        return true
+    }
+    shader.gx = gx
+    shader.gy = gy
+    shader.g0 = g0
+    shader.spread = grad.spread
+    shader.valid = true
+    true
+}
+
+priv fn prepare_radial_geom(
+    grad: LinearGradient, ctm: Transform, bbox: BBox,
+    ref_w: f64, ref_h: f64, last_col: u32, mut shader: GradShader,
+) -> bool {
+    shader.valid = false
+    shader.is_radial = true
+    shader.degenerate_color = 0
+    let .Some(gtf) = compute_grad_transform(grad, ctm, bbox, last_col, mut shader) else {
+        return shader.degenerate_color != 0
+    }
+    let diag = safe_diag(ref_w, ref_h)
+    let (cx, cy, r, fr) = match grad.units {
+        .ObjectBoundingBox => (grad.cx, grad.cy, grad.r, grad.fr)
+        .UserSpaceOnUse => (
+            if !grad.has_cx || (grad.radial_pct_mask & 1) != 0 { grad.cx * ref_w } else { grad.cx },
+            if !grad.has_cy || (grad.radial_pct_mask & 2) != 0 { grad.cy * ref_h } else { grad.cy },
+            if !grad.has_r || (grad.radial_pct_mask & 4) != 0 { grad.r * diag } else { grad.r },
+            if (grad.radial_pct_mask & 32) != 0 { grad.fr * diag } else { grad.fr },
+        )
+    }
+    let fx = if !grad.has_fx {
+        cx
+    } else if grad.units is .UserSpaceOnUse && (grad.radial_pct_mask & 8) != 0 {
+        grad.fx * ref_w
+    } else {
+        grad.fx
+    }
+    let fy = if !grad.has_fy {
+        cy
+    } else if grad.units is .UserSpaceOnUse && (grad.radial_pct_mask & 16) != 0 {
+        grad.fy * ref_h
+    } else {
+        grad.fy
+    }
+    if !cx.is_finite() || !cy.is_finite() || !r.is_finite() || !fx.is_finite() || !fy.is_finite() || !fr.is_finite() {
+        return false
+    }
+    if r < 0.0 || fr < 0.0 { return false }
+    shader.degenerate_color = last_col
+    if r <= 1e-12 || !gtf.is_finite() { return true }
+    let .Some(inv) = gtf.invert() else { return true }
+    // SVG 1.1: clamp focal point inside outer circle when fr == 0.
+    let fdx = fx - cx
+    let fdy = fy - cy
+    let fdist2 = fdx * fdx + fdy * fdy
+    if fr <= 1e-12 && fdist2 >= r * r {
+        let fdist = std.f64.sqrt(fdist2)
+        if fdist > 1e-12 && fdist.is_finite() {
+            let scale = (r * 0.999999) / fdist
+            fx = cx + fdx * scale
+            fy = cy + fdy * scale
+        } else {
+            fx = cx
+            fy = cy
+        }
+    }
+    let dx = cx - fx
+    let dy = cy - fy
+    let dr = r - fr
+    let a_coeff = dx * dx + dy * dy - dr * dr
+    if !dx.is_finite() || !dy.is_finite() || !dr.is_finite() || !a_coeff.is_finite() {
+        return true
+    }
+    shader.inv = inv
+    shader.fx = fx
+    shader.fy = fy
+    shader.fr = fr
+    shader.dx = dx
+    shader.dy = dy
+    shader.dr = dr
+    shader.a_coeff = a_coeff
+    shader.inv_r = 1.0 / r
+    shader.concentric = std.f64.abs(dx) <= 1e-12 && std.f64.abs(dy) <= 1e-12 && fr <= 1e-12
+    shader.spread = grad.spread
+    shader.valid = true
+    true
+}
+
+/// Evaluates the radial gradient parameter `t` at gradient-space point `(px, py)`.
+/// Returns `.None` when the pixel lies outside the cone of a two-circle radial gradient.
+@inline(always)
+priv fn eval_radial_t(shader: GradShader, px: f64, py: f64) -> Option<f64> {
+    let ux = px - shader.fx
+    let uy = py - shader.fy
+    if shader.concentric {
+        return .Some(std.f64.sqrt(ux * ux + uy * uy) * shader.inv_r)
+    }
+    let b_half = ux * shader.dx + uy * shader.dy + shader.fr * shader.dr
+    let c = ux * ux + uy * uy - shader.fr * shader.fr
+    let a = shader.a_coeff
+    if std.f64.abs(a) <= 1e-12 {
+        if std.f64.abs(b_half) <= 1e-12 { return .None }
+        let t = c / (2.0 * b_half)
+        if t.is_finite() && shader.fr + t * shader.dr >= -1e-9 { return .Some(t) }
+        return .None
+    }
+    let disc = b_half * b_half - a * c
+    if !(disc >= 0.0) { return .None }
+    let sq = std.f64.sqrt(disc)
+    let inv_a = 1.0 / a
+    let t1 = (b_half - sq) * inv_a
+    let t2 = (b_half + sq) * inv_a
+    // Prefer the larger root with non-negative interpolated radius `fr + t * dr >= 0`.
+    let (hi, lo) = if t1 >= t2 { (t1, t2) } else { (t2, t1) }
+    if hi.is_finite() && shader.fr + hi * shader.dr >= -1e-9 { return .Some(hi) }
+    if lo.is_finite() && shader.fr + lo * shader.dr >= -1e-9 { return .Some(lo) }
+    .None
+}
+
+priv const F64_ROUND_MAGIC: f64 = 6755399441055744.0
+
+@cold
+priv fn floor64_slow(x: f64) -> f64 { std.f64.floor(x) }
+
+@inline(always)
+priv fn floor64_fast(x: f64) -> f64 {
+    if !(x >= -1.0e15 && x <= 1.0e15) { return floor64_slow(x) }
+    let r = (x + F64_ROUND_MAGIC) - F64_ROUND_MAGIC
+    if x < r { r - 1.0 } else { r }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn grad_idx_pad(t: f64) -> u64 {
+    let c = if t >= 0.0 { t } else { 0.0 }
+    let u = if c <= 1.0 { c } else { 1.0 }
+    let s = u * 255.0 + 0.5
+    let r = s + F64_ROUND_MAGIC
+    let rf = r - F64_ROUND_MAGIC
+    (r.to_bits() - (if rf > s { 1u64 } else { 0u64 })) & 255u64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn grad_lut_index(spread: SpreadMethod, t_in: f64) -> u64 {
+    match spread {
+        .Pad => grad_idx_pad(t_in)
+        .Repeat => grad_idx_pad(t_in - floor64_fast(t_in))
+        .Reflect => {
+            let p = t_in - 2.0 * floor64_fast(t_in * 0.5)
+            grad_idx_pad(if p > 1.0 { 2.0 - p } else { p })
+        }
+    }
+}
+
+@inline
+pub fn eval_grad_t(shader: GradShader, t_in: f64) -> u32 {
+    if shader.lut.len() < 256 { return 0 }
+    shader.lut[grad_lut_index(shader.spread, t_in)]
+}
+
+test "radial gradient concentric and off-center focal evaluation" {
+    let g = radial_gradient_new(span_empty())
+    g.stops.push(GradStop { offset: 0.0, color: rgba(255, 255, 255, 255), opacity: 1.0 })
+    g.stops.push(GradStop { offset: 1.0, color: rgba(0, 0, 0, 255), opacity: 1.0 })
+    let sh = grad_shader_new()
+    let bb = BBox { valid: true, min_x: 0.0, min_y: 0.0, max_x: 100.0, max_y: 100.0 }
+    assert prepare_linear_gradient(g, tf_identity(), bb, 1.0, mut sh)
+    assert sh.valid && sh.is_radial && sh.concentric
+    let .Some(t0) = eval_radial_t(sh, 0.5, 0.5) else { assert false; return }
+    let .Some(t1) = eval_radial_t(sh, 1.0, 0.5) else { assert false; return }
+    assert std.f64.abs(t0) < 1e-6 && std.f64.abs(t1 - 1.0) < 1e-6
+
+    // Off-center focal point clamped inside circle
+    let g2 = radial_gradient_new(span_empty())
+    g2.has_fx = true; g2.fx = 2.0
+    g2.has_fy = true; g2.fy = 0.5
+    g2.stops.push(GradStop { offset: 0.0, color: rgba(255, 0, 0, 255), opacity: 1.0 })
+    g2.stops.push(GradStop { offset: 1.0, color: rgba(0, 0, 255, 255), opacity: 1.0 })
+    assert prepare_linear_gradient(g2, tf_identity(), bb, 1.0, mut sh)
+    assert sh.valid && !sh.concentric
+    let .Some(tf0) = eval_radial_t(sh, sh.fx, sh.fy) else { assert false; return }
+    assert std.f64.abs(tf0) < 1e-4
+}

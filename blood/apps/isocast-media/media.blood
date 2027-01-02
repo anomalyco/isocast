@@ -4,6 +4,13 @@ priv const PREROLL_NS: u64 = 5000000000
 priv const DURATION_WAIT_NS: u64 = 1000000000
 priv const SCAN_NS: u64 = 2000000000
 priv const ALIGNMENT_NS: u64 = 5000000
+// Coalesce contiguous small decoded PCM buffers up to 20 ms (960 stereo f32 frames)
+// so fine-grained packetization does not multiply IPC round-trips.
+priv const AUDIO_COALESCE_TARGET: u64 = 7680
+priv const AUDIO_COALESCE_MAX: u64 = 16384
+priv const AUDIO_CHUNK_MAX: u64 = 262144
+priv const AUDIO_COALESCE_MAX_PULLS: u32 = 1024
+priv const AUDIO_COALESCE_MAX_NS: u64 = 6000000
 
 priv const MODE_INFO: u32 = 0
 priv const MODE_VIDEO: u32 = 1
@@ -123,6 +130,21 @@ priv fn align_audio_ns(has_pts: bool, pts_ns: u64, started: bool, next_ns: u64) 
         return next_ns
     }
     pts_ns
+}
+
+/// Check whether an aligned PCM slice continues the active coalescing batch
+/// without a timestamp discontinuity or buffer overflow.
+priv fn can_coalesce_audio(cbuf_len: u64, cbuf_at: u64, next_at: u64, add_len: u64) -> bool {
+    if add_len == 0 || (add_len & 7u64) != 0 || (cbuf_len & 7u64) != 0 { return false }
+    if add_len > AUDIO_COALESCE_MAX || cbuf_len > AUDIO_COALESCE_MAX - add_len { return false }
+    let expected = sat_add_u64(cbuf_at, frames_duration_ns(cbuf_len / 8))
+    next_at == expected
+}
+
+/// Cap individual outgoing audio records so oversized buffers stream in bounded slices.
+priv fn audio_record_take(rem: u64) -> u64 {
+    let cap = if AUDIO_CHUNK_MAX < MAX_AUDIO { AUDIO_CHUNK_MAX } else { MAX_AUDIO }
+    if rem > cap { cap } else { rem }
 }
 
 priv fn join_strs(items: [str], sep: str) -> str {
@@ -253,4 +275,206 @@ test "audio alignment and duration math" {
     assert frames_duration_ns(48000) == 1000000000
     assert frames_duration_ns(960) == 20000000
     assert frames_duration_ns(1024) == 21333333
+}
+
+priv fn fourcc_eq(buf: [u8], off: u64, tag: [u8; 4]) -> bool {
+    buf[off] == tag[0] && buf[off + 1] == tag[1] && buf[off + 2] == tag[2] && buf[off + 3] == tag[3]
+}
+
+priv fn is_iso_image_brand(buf: [u8], off: u64) -> bool {
+    let brands: [[u8; 4]; 26] = [
+        b"mif1", b"mif2", b"msf1", b"miaf", b"heic",
+        b"heix", b"heif", b"hevc", b"hevx", b"heim",
+        b"heis", b"hevm", b"hevs", b"avif", b"avis",
+        b"avci", b"avcs", b"vvic", b"vvis", b"jxs ",
+        b"jp2 ", b"jpx ", b"jpm ", b"j2ki", b"j2is",
+        b"crx ",
+    ]
+    for b in brands {
+        if fourcc_eq(buf, off, b) { return true }
+    }
+    false
+}
+
+priv fn is_moov_child(buf: [u8], off: u64) -> bool {
+    let tags: [[u8; 4]; 10] = [
+        b"mvhd", b"cmov", b"trak", b"free", b"skip",
+        b"udta", b"meta", b"iods", b"prfl", b"clip",
+    ]
+    for t in tags {
+        if fourcc_eq(buf, off, t) { return true }
+    }
+    false
+}
+
+priv fn is_iso_av_brand(buf: [u8], off: u64) -> bool {
+    let c0 = buf[off]
+    let c1 = buf[off + 1]
+    let c2 = buf[off + 2]
+    let c3 = buf[off + 3]
+    // iso2..iso9, isoa..isoz (includes isom)
+    if c0 == 105u8 && c1 == 115u8 && c2 == 111u8 {
+        if (c3 >= 50u8 && c3 <= 57u8) || (c3 >= 97u8 && c3 <= 122u8) { return true }
+    }
+    // 3gp*, 3g2*, 3gr*, 3gs*, 3ge*, 3gg*
+    if c0 == 51u8 && c1 == 103u8 {
+        if c2 == 112u8 || c2 == 50u8 || c2 == 114u8 || c2 == 115u8 || c2 == 101u8 || c2 == 103u8 {
+            return (c3 >= 48u8 && c3 <= 57u8) || (c3 >= 97u8 && c3 <= 122u8) || (c3 >= 65u8 && c3 <= 90u8)
+        }
+    }
+    let brands: [[u8; 4]; 27] = [
+        b"qt  ", b"mqt ", b"mp41", b"mp42", b"mp71",
+        b"mmp4", b"avc1", b"M4V ", b"M4VH", b"M4VP",
+        b"M4A ", b"M4B ", b"M4P ", b"f4v ", b"f4p ",
+        b"f4a ", b"f4b ", b"F4V ", b"F4A ", b"dash",
+        b"msdh", b"msix", b"mjp2", b"XAVC", b"xavc",
+        b"kddi", b"mp4v",
+    ]
+    for b in brands {
+        if fourcc_eq(buf, off, b) { return true }
+    }
+    false
+}
+
+/// Identify QuickTime / ISO BMFF audio-video containers from their leading
+/// boxes so decodebin does not rely on extensionless /proc/self/fd/N typefind
+/// (which can misread PCM payloads inside .mov files as MPEG-TS).
+priv fn iso_media_caps(head: [u8]) -> str {
+    let pos: u64 = 0
+    let saw_wide = false
+    for _ in 0u32..8 {
+        if head.len() - pos < 8 { return "" }
+        let raw_sz = std.bytes.load_u32_be(head, pos).to_u64()
+        let hdr: u64 = 8
+        let sz = raw_sz
+        if raw_sz == 1 {
+            if head.len() - pos < 16 { return "" }
+            sz = std.bytes.load_u64_be(head, pos + 8)
+            hdr = 16
+            if sz < 16 { return "" }
+        } else if raw_sz != 0 && raw_sz < 8 {
+            return ""
+        }
+        let t = pos + 4
+        if fourcc_eq(head, t, b"free") || fourcc_eq(head, t, b"skip") || fourcc_eq(head, t, b"junk") {
+            if sz == 0 || sz > head.len() - pos { return "" }
+            pos += sz
+            saw_wide = false
+            continue
+        }
+        if fourcc_eq(head, t, b"wide") {
+            if sz != 8 { return "" }
+            pos += 8
+            saw_wide = true
+            continue
+        }
+        if fourcc_eq(head, t, b"ftyp") {
+            if sz < hdr + 8 || (sz - hdr) % 4 != 0 || head.len() - pos < hdr + 8 { return "" }
+            let major = pos + hdr
+            if is_iso_image_brand(head, major) { return "" }
+            if is_iso_av_brand(head, major) { return "video/quicktime" }
+            let avail = std.num.min(sz, head.len() - pos)
+            let off = pos + hdr + 8
+            let end = pos + avail
+            while end - off >= 4 {
+                if is_iso_av_brand(head, off) { return "video/quicktime" }
+                off += 4
+            }
+            return ""
+        }
+        if fourcc_eq(head, t, b"moov") {
+            if (sz != 0 && sz < hdr + 8) || head.len() - pos < hdr + 8 { return "" }
+            let child_sz = std.bytes.load_u32_be(head, pos + hdr).to_u64()
+            if child_sz != 0 && child_sz != 1 && child_sz < 8 { return "" }
+            if sz != 0 && child_sz >= 8 && child_sz > sz - hdr { return "" }
+            if is_moov_child(head, pos + hdr + 4) { return "video/quicktime" }
+            return ""
+        }
+        if fourcc_eq(head, t, b"mdat") {
+            if saw_wide || pos > 0 { return "video/quicktime" }
+            if sz >= hdr + 8 && sz <= head.len() - pos {
+                let nxt = pos + sz
+                if head.len() - nxt >= 8 &&
+                    (fourcc_eq(head, nxt + 4, b"moov") || fourcc_eq(head, nxt + 4, b"free") ||
+                     fourcc_eq(head, nxt + 4, b"skip") || fourcc_eq(head, nxt + 4, b"wide") ||
+                     fourcc_eq(head, nxt + 4, b"mdat")) {
+                    return "video/quicktime"
+                }
+            }
+            return ""
+        }
+        return ""
+    }
+    ""
+}
+
+test "iso media header detection" {
+    // QuickTime counter.mov header: ftyp 'qt  ' + wide + mdat
+    let qt = b"\x00\x00\x00\x14ftypqt  \x00\x00\x02\x00qt  \x00\x00\x00\x08wide\x00\x04\xdb\x80mdat"
+    assert iso_media_caps(qt) == "video/quicktime"
+    // MP4 isom, M4A, 3GP, and compatible-brand match
+    assert iso_media_caps(b"\x00\x00\x00\x14ftypisom\x00\x00\x02\x00mp41") == "video/quicktime"
+    assert iso_media_caps(b"\x00\x00\x00\x10ftypM4A \x00\x00\x00\x00") == "video/quicktime"
+    assert iso_media_caps(b"\x00\x00\x00\x10ftyp3gp5\x00\x00\x00\x00") == "video/quicktime"
+    assert iso_media_caps(b"\x00\x00\x00\x14ftypcust\x00\x00\x00\x00mp42") == "video/quicktime"
+    // Leading free / wide and classic ftyp-less QuickTime
+    assert iso_media_caps(b"\x00\x00\x00\x08free\x00\x00\x00\x10ftypqt  \x00\x00\x00\x00") == "video/quicktime"
+    assert iso_media_caps(b"\x00\x00\x00\x08wide\x00\x00\x00\x10mdat\x00\x00\x00\x00\x00\x00\x00\x00") == "video/quicktime"
+    assert iso_media_caps(b"\x00\x00\x00\x20moov\x00\x00\x00\x18mvhd") == "video/quicktime"
+    assert iso_media_caps(b"\x00\x00\x00\x20moov\x00\x00\x00\x18cmov") == "video/quicktime"
+    assert iso_media_caps(b"\x00\x00\x00\x08wide\x00\x01\x00\x00mdat\x00\x00\x00\x00") == "video/quicktime"
+    assert iso_media_caps(b"\x00\x00\x00\x10mdat\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x10moov") == "video/quicktime"
+    // Still-image ISO BMFF, MPEG-TS, EBML, WAV, and malformed sizes are left to typefind
+    assert iso_media_caps(b"\x00\x00\x00\x14ftypavif\x00\x00\x00\x00mif1") == ""
+    assert iso_media_caps(b"\x00\x00\x00\x14ftypheic\x00\x00\x00\x00isom") == ""
+    assert iso_media_caps(b"\x00\x00\x00\x14ftypcrx \x00\x00\x00\x00isom") == ""
+    assert iso_media_caps(b"\x00\x00\x00\x14ftypmif2\x00\x00\x00\x00isom") == ""
+    assert iso_media_caps(b"\x00\x00\x00\x14ftypmiaf\x00\x00\x00\x00isom") == ""
+    assert iso_media_caps(b"\x00\x00\x00\x14ftypheif\x00\x00\x00\x00isom") == ""
+    assert iso_media_caps(b"\x00\x00\x00\x14ftypj2ki\x00\x00\x00\x00isom") == ""
+    assert iso_media_caps(b"\x00\x00\x00\x14ftypj2is\x00\x00\x00\x00isom") == ""
+    assert iso_media_caps(b"\x00\x00\x00\x14ftypjpm \x00\x00\x00\x00isom") == ""
+    assert iso_media_caps(b"\x00\x00\x00\x14ftypavci\x00\x00\x00\x00isom") == ""
+    assert iso_media_caps(b"\x00\x00\x00\x14ftypavcs\x00\x00\x00\x00isom") == ""
+    assert iso_media_caps(b"\x00\x00\x00\x14ftypvvic\x00\x00\x00\x00isom") == ""
+    assert iso_media_caps(b"\x00\x00\x00\x14ftypvvis\x00\x00\x00\x00isom") == ""
+    // Bare moov/mdat collisions (RIFF/FORM sizes, playlists, truncated/unverified) stay with typefind
+    assert iso_media_caps(b"RIFFmdatWAVEfmt ") == ""
+    assert iso_media_caps(b"RIFFmoovWAVEfmt ") == ""
+    assert iso_media_caps(b"FORMmdatAIFFCOMM") == ""
+    assert iso_media_caps(b"FORMmoovAIFFCOMM") == ""
+    assert iso_media_caps(b"foo/mdat.mp3\n") == ""
+    assert iso_media_caps(b"foo/moov.mp3\n") == ""
+    assert iso_media_caps(b"\x00\x01\x00\x00mdat\x00\x00\x00\x00\x00\x00\x00\x00") == ""
+    assert iso_media_caps(b"\x00\x00\x00\x20moov") == ""
+    assert iso_media_caps(b"\x00\x00\x00\x20moov\x00\x00\x00\x18xxxx") == ""
+    assert iso_media_caps(b"\x00\x00\x00\x10moov\x00\x00\x00\x20mvhd") == ""
+    assert iso_media_caps(b"\x00\x00\x00\x13ftypqt  \x00\x00\x00\x00qt ") == ""
+    assert iso_media_caps(b"\x00\x00\x00\x0cftypqt  ") == ""
+    assert iso_media_caps(b"\x47\x40\x00\x10\x00\x00\xb0\x0d\x00\x01\xc1\x00\x00\x00\x01\xe0") == ""
+    assert iso_media_caps(b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01") == ""
+    assert iso_media_caps(b"RIFF\x24\x00\x00\x00WAVEfmt ") == ""
+    assert iso_media_caps(b"\x00\x00\x00") == ""
+}
+
+test "small contiguous pcm chunks coalesce and preserve discontinuities" {
+    let cbuf_at: u64 = 1000000000
+    let cbuf_len: u64 = 8
+    let next_ns = sat_add_u64(cbuf_at, frames_duration_ns(1))
+    for k in 1u64..960u64 {
+        let raw_pts = sat_add_u64(cbuf_at, frames_duration_ns(k))
+        let at = align_audio_ns(true, raw_pts, true, next_ns)
+        assert can_coalesce_audio(cbuf_len, cbuf_at, at, 8)
+        cbuf_len += 8
+        next_ns = sat_add_u64(cbuf_at, frames_duration_ns(cbuf_len / 8))
+    }
+    assert cbuf_len == AUDIO_COALESCE_TARGET
+    assert next_ns == 1020000000
+
+    assert can_coalesce_audio(960, 0, 2500000, 960)
+    let jump_at = align_audio_ns(true, 500000000, true, 2500000)
+    assert !can_coalesce_audio(960, 0, jump_at, 960)
+    assert !can_coalesce_audio(16000, 0, frames_duration_ns(2000), 960)
+    assert audio_record_take(1000000) == AUDIO_CHUNK_MAX
+    assert audio_record_take(7680) == 7680
 }

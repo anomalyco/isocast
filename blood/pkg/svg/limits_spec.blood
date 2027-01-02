@@ -1,0 +1,507 @@
+namespace svg
+
+test "canvas limits accept the exact side and byte ceilings before allocating" {
+    assert validate_canvas_size(32768, 2048)? == 268435456
+    assert validate_canvas_size(8192, 8192)? == 268435456
+    assert (try canvas_try_new(0, 1)) is .Err(.InvalidDimension)
+    assert (try validate_canvas_size(1, 0)) is .Err(.InvalidDimension)
+    let sizes: [(u64, u64); 4] = [
+        (32769, 1), (1, 32769), (8192, 8193), (std.u64.MAX, std.u64.MAX),
+    ]
+    for (w, h) in sizes {
+        let result = try validate_canvas_size(w, h)
+        let expected = Error.CanvasTooLarge { width: w, height: h }
+        assert result is .Err(e) && e == expected
+    }
+    let huge = try render("<svg width='1e308'/>", 0, 0)
+    assert huge is .Err(.CanvasTooLarge { width: 32769, height: 0 })
+    let overflow = try probe_svg_viewport("<svg width='1e308' viewBox='0 0 1 2'/>", 1, 0)
+    assert overflow is .Err(.InvalidDimension)
+}
+
+test "intrinsic dimensions round before applying the inclusive canvas limit" {
+    let dims: [(f64, u64); 4] = [(32767.4, 32767), (32767.5, 32768), (32768.0, 32768),
+        (32768.4, 32768)]
+    for (v, n) in dims { assert dim_from_f64(v)? == n }
+    let bad: [f64; 3] = [0.0, -1.0, std.f64.INFINITY]
+    for v in bad { assert (try dim_from_f64(v)) is .Err(.InvalidDimension) }
+    assert (try dim_from_f64(32768.5)) is .Err(.CanvasTooLarge { width: 32769, height: 0 })
+    let wide = try probe_svg_viewport("<svg width='32768.5' height='1'/>", 0, 0)
+    assert wide is .Err(.CanvasTooLarge { width: 32769, height: 0 })
+    assert probe_svg_viewport("<svg/>", 32768, 1)?.width == 32768
+    assert probe_svg_viewport("<svg/>", 1, 32768)?.height == 32768
+    assert probe_svg_viewport("<svg viewBox='0 0 32768 1'/>", 0, 0)?.width == 32768
+    let huge = try probe_svg_viewport("<svg viewBox='0 0 50000 50000'/>", 0, 0)
+    assert huge is .Err(.CanvasTooLarge { width: 32769, height: 0 })
+    let sides: [u64; 2] = [16384, 32768]
+    for n in sides {
+        let result = try probe_svg_viewport("<svg/>", n, n)
+        assert result is .Err(e) && e == .CanvasTooLarge { width: n, height: n }
+    }
+}
+
+test "error messages distinguish invalid dimensions, oversize canvases and XML limits" {
+    assert error_message(.InvalidDimension) == "invalid or non-finite canvas dimension"
+    let bounds = "(32768 max side, 256 MiB RGBA)"
+    let size = Error.CanvasTooLarge { width: 2, height: 40000 }
+    assert error_message(size) == "canvas 2x40000 exceeds limit ${bounds}"
+    let side = Error.CanvasTooLarge { width: 32769, height: 0 }
+    assert error_message(side) == "canvas dimension exceeds limit ${bounds}"
+    let counts = "(2097152 max events, 4194304 max attributes)"
+    let message = "XML document exceeds event or attribute limit ${counts}"
+    assert error_message(.LimitExceeded) == message
+}
+
+test "streaming validation counts closing tags and attributes across chunk boundaries" {
+    let padding = std.text.repeat(" ", XML_STREAM_CHUNK - 2)
+    let doc = "${padding}<a x='1'><!--x--><b y='2' z='3'/>text</a>"
+    validate_svg_xml_with(doc, 3, 3)?
+    assert (try validate_svg_xml_with(doc, 2, 3)) is .Err(.LimitExceeded)
+    assert (try validate_svg_xml_with(doc, 3, 2)) is .Err(.LimitExceeded)
+    assert (try validate_svg_xml_with(doc, 1, 3)) is .Err(.LimitExceeded)
+}
+
+test "render rejects the closing tag one event past the XML ceiling" {
+    // Leave the root open so the last </g> is exactly one event over budget.
+    let pairs = std.text.repeat("<g></g>", MAX_SVG_XML_EVENTS / 2)
+    assert (try render("<svg>${pairs}", 1, 1)) is .Err(.LimitExceeded)
+}
+
+test "render_with_background rejects the first excess XML attribute" {
+    let tag = "<a a='' b='' c='' d='' e='' f='' g='' h='' i='' j='' k='' l='' m='' n='' o='' p=''/>"
+    let children = std.text.repeat(tag, MAX_SVG_XML_ATTRS / 16)
+    let doc = "<svg>${children}<a a=''/></svg>"
+    assert (try render_with_background(doc, 1, 1, rgba_black())) is .Err(.LimitExceeded)
+}
+
+test "render_svg_into keeps the scanned prefix but disables reuse after XML overflow" {
+    let prefix = "<svg><rect id='a' width='1' height='1'/><use href='#a' x='1'/>"
+    let g = "<linearGradient id='g'><stop/></linearGradient>"
+    let r = "<rect x='1' width='1' height='1' fill='url(#g)'/>"
+    let padding = std.text.repeat("<a/>", MAX_SVG_XML_EVENTS - 7)
+    let doc = "${prefix}${g}${r}${padding}<rect x='1' width='1' height='1'/></svg>"
+    let ctx = svg_context_new()
+    let canvas = draw(doc, 2, 1, mut ctx)?
+    assert ctx.events.len() == MAX_SVG_XML_EVENTS
+    assert ctx.visit_count == MAX_ELEMENT_VISITS
+    assert ctx.stats.fills == 1
+    assert ctx.gradients.is_empty()
+    assert ctx.ids.is_empty()
+    let image = canvas_into_surface(move canvas)
+    assert pixel(image, 0, 0) == BLACK
+    assert pixel(image, 1, 0) == 0
+}
+
+test "path parsing stops with room to finish a compound command" {
+    let limit = MAX_PATH_COMMANDS - PATH_COMMAND_RESERVE
+    let steps = std.text.repeat("h1", limit)
+    let d = "M0 0${steps}"
+    let p = path_buf_new(limit)
+    parse_path_d(d, whole(d), mut p)
+    assert p.cmds.len() == limit
+    assert p.cmds[limit - 1] is .Line { x, .. } && x == (limit - 1).to_f64()
+}
+
+test "points parsing reserves a close and rasterization closes a cut contour" {
+    let limit = MAX_PATH_COMMANDS - PATH_COMMAND_RESERVE
+    let points = std.text.repeat("0 0 0 1 ", limit / 2 + 1)
+    let p = path_buf_new(limit + 4)
+    build_points_path(points, whole(points), true, mut p)
+    assert p.cmds.len() == limit + 1
+    assert p.cmds[limit] is .Close
+    // The parsed prefix ends at y=1 with exactly one regular edge left.
+    let sc = raster_scratch_new(1, 1)
+    let cap = MAX_RASTER_EDGES - RASTER_EDGE_RESERVE
+    for kind in ["line", "curve"] {
+        p.cmds.truncate(limit)
+        if kind == "line" { p.line_to(1.0, 0.5) }
+        else { p.cubic_to(-100.0, 0.0, -100.0, 0.0, 1.0, 0.75) }
+        p.line_to(0.0, 0.25)
+        build_edges(p, tf_identity(), 1, 1, mut sc)
+        let extra: u64 = if kind == "line" { 1 } else { 2 }
+        assert sc.edges.len() == cap + extra
+        assert sc.edges.len() <= MAX_RASTER_EDGES
+        let sum: f64 = 0.0
+        for e in sc.edges { sum += e.dir.to_f64() * (e.y1 - e.y0).to_f64() }
+        assert sum.abs() < 1e-5
+    }
+}
+
+test "fill curves revert to a chord after the subdivision budget is spent" {
+    // Horizontal loops spend the subdivision budget without allocating scanline edges.
+    let p = path_buf_new(1027)
+    p.move_to(0.0, 0.5)
+    p.cubic_to(1.0, 0.5, -1.0, 0.5, 0.0, 0.5)
+    for _ in 0..1024 {
+        p.cubic_to(1e12, 0.5, -1e12, 0.5, 0.0, 0.5)
+    }
+    p.cubic_to(0.0, 2.0, 1.0, -1.0, 1.0, 1.0)
+    let sc = raster_scratch_new(1, 1)
+    build_edges(p, tf_identity(), 1, 1, mut sc)
+    let steps = sc.curve_steps
+    assert steps > MAX_FILL_CURVE_STEPS
+    assert steps < MAX_FILL_CURVE_STEPS + 4096
+    assert sc.edges.len() == 2
+    build_edges(path_data("M0 0C0 1 1 0 1 1"), tf_identity(), 1, 1, mut sc)
+    assert sc.curve_steps > steps
+    assert sc.edges.len() > 2
+}
+
+test "stroke subdivision drains the last endpoint and stops at the point budget" {
+    assert MAX_STROKE_POINTS == 262_144
+    let sc = stroke_scratch_new()
+    let emitted = MAX_STROKE_POINTS - 2
+    flatten_cubic_pts(mut sc, 0.0, 0.0, 1.0, 9.0, 2.0, 9.0, 3.0, 0.0, 0.01, 0.0, mut emitted)
+    assert emitted == MAX_STROKE_POINTS
+    let n = sc.pts.len()
+    assert n > 1
+    assert sc.pts[n - 1].x == 3.0
+    assert sc.kinds[n - 1] is .Corner
+    flatten_cubic_pts(mut sc, 3.0, 0.0, 4.0, 0.0, 5.0, 0.0, 6.0, 0.0, 0.01, 0.0, mut emitted)
+    assert sc.pts.len() == n
+}
+
+test "stroke work saturates before emitting partial dots or starting another curve" {
+    let sc = stroke_scratch_new()
+    let st = StrokeStyle { width: 4.0, cap: .Round, join: .Round, miter_limit: 4.0 }
+    let cap = MAX_STROKE_POINTS
+    let out = path_buf_new(cap)
+    out.cmds = Vec.filled<PathCmd>(cap - 1, .Close)
+    sc.pts.push(Pt { x: 0.0, y: 0.0 })
+    sc.pts.push(Pt { x: 1.0, y: 0.0 })
+    for n in [cap - 1, cap - 5] {
+        out.cmds.truncate(n)
+        let used: u64 = 0
+        emit_subpath_stroke(mut sc, false, st, 0.1, 0.0, tf_identity(), mut used, mut out)
+        assert used == cap
+        assert out.cmds.len() == n
+        sc.pts.truncate(1)
+    }
+    // Two vertices per centerline point plus Close, with no fan or cap vertices.
+    let p = path_buf_new(cap / 2 + 8)
+    p.move_to(0.0, 0.0)
+    for i in 1..(cap / 2 - 1) { p.line_to(i.to_f64(), 0.0) }
+    for _ in 0..2 {
+        p.move_to(0.0, 0.0)
+        p.cubic_to(1e12, 0.0, -1e12, 1.0, 1.0, 1.0)
+    }
+    let butt = StrokeStyle { cap: .Butt, ..st }
+    assert expand_stroke_in(p, butt, 0.1, tf_identity(), mut sc, mut out) == cap
+    assert out.cmds.len() == cap - 1
+    assert sc.pts.len() == 1
+    p.clear()
+    p.move_to(0.0, 0.0)
+    for i in 1..7500 { p.line_to(i.to_f64(), (i % 2).to_f64() * 100.0) }
+    expand_stroke(p, st, 0.0001, mut sc, mut out)
+    assert out.cmds.len() == cap
+}
+
+test "layer depth fallback scales both paints and unwinds every active layer" {
+    assert MAX_LAYER_DEPTH == 16
+    let ctx = svg_context_new()
+    let canvas = canvas_try_new(1, 1)?
+    let st = default_state()
+    for _ in 0..MAX_LAYER_DEPTH {
+        assert push_opacity_layer(0.5, mut st, mut canvas, mut ctx)
+    }
+    assert !push_opacity_layer(0.25, mut st, mut canvas, mut ctx)
+    assert st.fill_opacity == 0.25
+    assert st.stroke_opacity == 0.25
+    assert ctx.layers.len() == MAX_LAYER_DEPTH
+    pop_composite_layer_plain(mut canvas, mut ctx)
+    assert push_composite_layer(0.5, mut canvas, mut ctx)
+    assert !push_composite_layer(0.5, mut canvas, mut ctx)
+    for _ in 0..MAX_LAYER_DEPTH { pop_composite_layer_plain(mut canvas, mut ctx) }
+    check_unwound(ctx)
+}
+
+test "the seventeenth opacity group dims its contents without popping the sixteenth" {
+    let groups = std.text.repeat("<g opacity='.99'>", MAX_LAYER_DEPTH)
+    let ends = std.text.repeat("</g>", MAX_LAYER_DEPTH)
+    let a = "<rect width='1' height='1'/>"
+    let b = "<g opacity='.5'><rect x='1' width='1' height='1'/></g>"
+    let c = "<rect x='2' width='1' height='1'/>"
+    let ctx = svg_context_new()
+    let img = draw("<svg>${groups}${a}${b}${c}${ends}</svg>", 3, 1, mut ctx)?
+    let full = canvas_pixel(img, 0, 0) >> 24
+    let dim = canvas_pixel(img, 1, 0) >> 24
+    assert full > 200
+    assert dim > 90
+    assert dim < 120
+    assert canvas_pixel(img, 2, 0) >> 24 == full
+}
+
+test "layer budgets distinguish live memory, pool-miss allocation, and cumulative work" {
+    let ctx = svg_context_new()
+    let canvas = canvas_try_new(1, 1)?
+    ctx.layer_bytes = MAX_TOTAL_LAYER_BYTES - 4
+    ctx.layer_alloc_bytes = MAX_RENDER_LAYER_ALLOC_BYTES - 8
+    // First push is a pool miss: charges 4 bytes to layer_alloc_bytes.
+    assert push_composite_layer(0.5, mut canvas, mut ctx)
+    assert !push_composite_layer(0.5, mut canvas, mut ctx)
+    pop_composite_layer_plain(mut canvas, mut ctx)
+    assert ctx.layer_alloc_bytes == MAX_RENDER_LAYER_ALLOC_BYTES - 4
+    // Second push is a pool hit (B8): does NOT charge layer_alloc_bytes, charges layer_work_bytes.
+    assert push_composite_layer(0.5, mut canvas, mut ctx)
+    pop_composite_layer_plain(mut canvas, mut ctx)
+    assert ctx.layer_alloc_bytes == MAX_RENDER_LAYER_ALLOC_BYTES - 4
+    assert ctx.layer_work_bytes >= MIN_LAYER_WORK_BYTES * 2
+    // Clearing the pool forces a miss: charges the remaining 4 bytes and blocks the next miss.
+    ctx.layer_pool.clear()
+    assert push_composite_layer(0.5, mut canvas, mut ctx)
+    pop_composite_layer_plain(mut canvas, mut ctx)
+    assert ctx.layer_alloc_bytes == MAX_RENDER_LAYER_ALLOC_BYTES
+    assert ctx.layer_bytes == MAX_TOTAL_LAYER_BYTES - 4
+    ctx.layer_pool.clear()
+    assert !push_composite_layer(0.5, mut canvas, mut ctx)
+    // Exhausting layer_work_bytes blocks even pooled reuse.
+    ctx.layer_alloc_bytes = 0
+    assert push_composite_layer(0.5, mut canvas, mut ctx)
+    pop_composite_layer_plain(mut canvas, mut ctx)
+    ctx.layer_work_bytes = MAX_RENDER_LAYER_WORK_BYTES
+    assert !push_composite_layer(0.5, mut canvas, mut ctx)
+    assert ctx.layers.is_empty()
+}
+
+/// Enters the normal subtree loop with the supplied remaining per-render work.
+priv fn draw_remaining(data: [u8], mut ctx: Context) -> Surface needs { std.test.Asserts }
+    fails { Error } {
+    let events: Vec<XmlEvent> = []
+    let attrs: Vec<XmlAttr> = []
+    tokenize_xml(data, mut events, mut attrs)?
+    index_definitions(data, events, attrs, 2.0, 1.0, mut ctx)
+    let vp = probe_svg_viewport("", 2, 1)?
+    let canvas = canvas_try_new(2, 1)?
+    let frame = ViewportFrame {
+        depth: 0, ref_w: 2.0, ref_h: 1.0,
+        clip: ClipRect { x0: 0, y0: 0, x1: 2, y1: 1 },
+    }
+    ctx.vp_stack.push(frame)
+    let meta = StateMeta { overflow: .Visible, stroke_width_pct: .None, pushed_layer: false }
+    let size = UseSize { width: .None, height: .None }
+    render_subtree(
+        data, events, attrs, 0, false, size, vp, default_state(), meta,
+        0, [], false, mut canvas, mut ctx,
+    )
+    assert ctx.vp_stack.len() == 1
+    ctx.vp_stack.clear()
+    check_unwound(ctx)
+    canvas_into_surface(move canvas)
+}
+
+test "the final command unit paints its shape but an overrun skips it and later siblings" {
+    let start = "<g opacity='.5'><path d='M0 0H1V1H0Z'/>"
+    let doc = "${start}<rect width='2' height='1'/></g>"
+    let ctx = svg_context_new()
+    // One group attribute, one path attribute and five parsed commands.
+    ctx.path_commands = MAX_TOTAL_PATH_COMMANDS - 7
+    let image = draw_remaining(doc, mut ctx)?
+    assert ctx.path_commands == MAX_TOTAL_PATH_COMMANDS
+    assert ctx.visit_count == 2
+    assert pixel(image, 0, 0) == 0x8000_0000
+    assert pixel(image, 1, 0) == 0
+    let short = svg_context_new()
+    short.path_commands = MAX_TOTAL_PATH_COMMANDS - 6
+    let blank = draw_remaining(doc, mut short)?
+    assert short.path_commands == MAX_TOTAL_PATH_COMMANDS + 1
+    assert short.stats.fills == 0
+    assert pixel(blank, 0, 0) == 0
+}
+
+test "tag and attribute bytes consume one command unit per complete block of 64" {
+    let name = std.text.repeat("a", 64)
+    let value = std.text.repeat("b", 63)
+    let ctx = svg_context_new()
+    let doc = "<${name} x='${value}'/><rect width='2' height='1'/>"
+    ctx.path_commands = MAX_TOTAL_PATH_COMMANDS - 3
+    let image = draw_remaining(doc, mut ctx)?
+    assert ctx.path_commands == MAX_TOTAL_PATH_COMMANDS
+    assert ctx.visit_count == 1
+    assert pixel(image, 0, 0) == 0
+    let short = svg_context_new()
+    short.path_commands = MAX_TOTAL_PATH_COMMANDS - 2
+    let _ = draw_remaining(doc, mut short)?
+    assert short.path_commands == MAX_TOTAL_PATH_COMMANDS + 1
+    assert short.visit_count == 1
+    assert attr_bytes_cost(63) == 0
+    let count = MAX_TOTAL_PATH_COMMANDS
+    assert !charge_path_commands(mut count, std.u64.MAX)
+    assert count == MAX_TOTAL_PATH_COMMANDS + 1
+}
+
+test "stroke outlines and fill subdivisions share the segment budget" {
+    let line = "<path fill='none' stroke='red' d='M0 .5H1'/>"
+    let next = "<rect x='1' width='1' height='1'/>"
+    let ctx = svg_context_new()
+    ctx.outline_commands = MAX_TOTAL_PATH_SEGMENTS - 6
+    ctx.raster_sc.curve_steps = 1
+    let image = draw_remaining("${line}${next}", mut ctx)?
+    assert ctx.outline_commands == MAX_TOTAL_PATH_SEGMENTS - 1
+    assert ctx.visit_count == 1
+    assert pixel(image, 0, 0) == RED
+    assert pixel(image, 1, 0) == 0
+    let fill = svg_context_new()
+    fill.raster_sc.curve_steps = MAX_TOTAL_PATH_SEGMENTS - 1
+    let curve = "<path d='M0 0Q.5 2 1 0'/>"
+    let second = draw_remaining("${curve}${next}", mut fill)?
+    assert fill.raster_sc.curve_steps >= MAX_TOTAL_PATH_SEGMENTS
+    assert fill.visit_count == 1
+    assert pixel(second, 0, 0) != 0
+    assert pixel(second, 1, 0) == 0
+}
+
+test "attribute collection stops before appending the first excess span" {
+    let doc: [u8] = "<a first='1' excess='2'/>"
+    let scanner = xml.Scanner.with_options(xml_scanner_options())
+    let pos: u64 = 0
+    let assert .Some(token) = xml_stream_next(mut scanner, doc, mut pos)
+    let blank = XmlAttr { name: span_empty(), val: span_empty() }
+    let attrs = Vec.filled(MAX_SVG_XML_ATTRS - 1, blank)
+    let result = try collect_token_attrs(token, scanner.buffer(), mut attrs)
+    assert result is .Err(.LimitExceeded)
+    assert attrs.len() == MAX_SVG_XML_ATTRS
+    assert span_eq(doc, attrs[MAX_SVG_XML_ATTRS - 1].name, "first")
+}
+
+test "oversized XML tokens stop the scan before later elements" {
+    let padding = std.text.repeat(" ", xml_scanner_options().max_token_bytes)
+    let doc = "<svg><g/><!--${padding}--><rect width='1' height='1'/></svg>"
+    let events: Vec<XmlEvent> = []
+    let attrs: Vec<XmlAttr> = []
+    tokenize_xml(doc, mut events, mut attrs)?
+    assert events.len() == 2
+    assert events[1] is .Open { name, .. } && span_eq(doc, name, "g")
+}
+
+test "the per-tag XML attribute cap stops scanning before the aggregate limit" {
+    let block: Vec<u8> = []
+    for i in 0..xml_scanner_options().max_attributes {
+        let attr = " a${i}=''"
+        block.push_bytes(attr)
+    }
+    let doc: Vec<u8> = []
+    doc.push_bytes("<svg><g")
+    doc.append_copy(block)
+    doc.push_bytes("/><g extra=''")
+    doc.append_copy(block)
+    doc.push_bytes("/></svg>")
+    let events: Vec<XmlEvent> = []
+    let attrs: Vec<XmlAttr> = []
+    tokenize_xml(doc, mut events, mut attrs)?
+    assert events.len() == 2
+    assert attrs.len() == xml_scanner_options().max_attributes
+}
+
+test "repeated difficult curves exhaust stroke work without emitting a partial outline" {
+    let p = path_buf_new(65)
+    p.move_to(0.0, 0.0)
+    for _ in 0..64 {
+        p.cubic_to(1e12, 1.0, -1e12, 1.0, 0.0, 0.0)
+    }
+    let sc = stroke_scratch_new()
+    let out = path_buf_new(0)
+    let st = StrokeStyle { width: 1.0, cap: .Butt, join: .Miter, miter_limit: 4.0 }
+    let used = expand_stroke_in(p, st, 0.08, tf_identity(), mut sc, mut out)
+    assert used == MAX_STROKE_POINTS
+    assert out.is_empty()
+}
+
+test "the last element visit paints its shape and skips the following sibling" {
+    let ctx = svg_context_new()
+    ctx.visit_count = MAX_ELEMENT_VISITS - 1
+    let doc = "<rect width='1' height='1'/><rect width='2' height='1' fill='red'/>"
+    let result = draw_remaining(doc, mut ctx)?
+    assert ctx.visit_count == MAX_ELEMENT_VISITS
+    assert pixel(result, 0, 0) == BLACK
+    assert pixel(result, 1, 0) == 0
+}
+
+test "two levels of use charge each of four leaf instances" {
+    let name = std.text.repeat("a", 64)
+    // transform + newline + spaces is 124 bytes after decoding, 128 in the XML.
+    let pad = std.text.repeat(" ", 114)
+    let curve = "<path d='M0 0C0 2 1 2 1 0'/>"
+    let line = "<path stroke='red' d='M0 0H1'/>"
+    let cases: [(str, u64); 7] = [
+        ("<path fill='none' d='M0 0H1V1Z'/>", 6), (curve.clone(), 3), (line.clone(), 4),
+        ("<g transform='&#10;${pad}'/>", 2), ("<g a='' b='' c='' d='' e='' f=''/>", 6),
+        ("<g ${name}=''/>", 2), ("<${name}/>", 1),
+    ]
+    let pair = "<g id='p'><use href='#l'/><use href='#l'/></g>"
+    let uses = "<use href='#p'/><use href='#p'/>"
+    let ctx = svg_context_new()
+    for (body, cost) in cases {
+        let head = "<svg><defs>${pair}<g id='l'>${body}</g></defs>"
+        let _ = draw("<svg>${body}</svg>", 2, 2, mut ctx)?
+        let steps = ctx.raster_sc.curve_steps
+        let outline = ctx.outline_commands
+        if body == curve { assert steps > 0 }
+        if body == line { assert outline > 0 }
+        let _ = draw("${head}</svg>", 2, 2, mut ctx)?
+        let base = ctx.path_commands
+        let visits = ctx.visit_count
+        let _ = draw("${head}${uses}</svg>", 2, 2, mut ctx)?
+        // Each pair adds three hrefs and three IDs outside the leaf bodies.
+        assert ctx.path_commands == base + 12 + 4 * cost
+        assert ctx.visit_count == visits + 16
+        assert ctx.outline_commands == 4 * outline
+        assert ctx.raster_sc.curve_steps == 4 * steps
+    }
+    let s = std.text.repeat(" ", 28)
+    let doc = "<svg ${name}=''><g transform='${s}' points='${s}'/></svg>"
+    let _ = draw(doc, 1, 1, mut ctx)?
+    assert ctx.path_commands == 5
+}
+
+test "budget exhaustion inside a translucent use unwinds its viewport and layer" {
+    let start = "<rect width='1' height='1'/><use id='u' opacity='.5' href='#v'/>"
+    let later = "<rect x='1' width='1' height='1'/>"
+    let target = "<svg id='v'><path d='M0 0C0 2 1 2 1 0'/></svg>"
+    let doc = "${start}${later}<defs>${target}</defs>"
+    for budget in ["visit", "path", "curve"] {
+        let ctx = svg_context_new()
+        if budget == "visit" { ctx.visit_count = MAX_ELEMENT_VISITS - 4 }
+        if budget == "path" { ctx.path_commands = MAX_TOTAL_PATH_COMMANDS - 13 }
+        if budget == "curve" { ctx.raster_sc.curve_steps = MAX_TOTAL_PATH_SEGMENTS - 1 }
+        let image = draw_remaining(doc, mut ctx)?
+        assert pixel(image, 0, 0) == BLACK
+        assert pixel(image, 1, 0) == 0
+        assert ctx.layer_pool.len() == 1
+        if budget == "visit" { assert ctx.visit_count == MAX_ELEMENT_VISITS }
+        if budget == "path" { assert ctx.path_commands == MAX_TOTAL_PATH_COMMANDS + 1 }
+        if budget == "curve" { assert ctx.raster_sc.curve_steps >= MAX_TOTAL_PATH_SEGMENTS }
+        assert ctx.stats.fills == (if budget == "path" { 1 } else { 2 })
+    }
+}
+
+test "oversized tag or attribute charges stop before layer creation" {
+    let tag = std.text.repeat("a", 128)
+    let cases: [(str, u64); 2] = [("<${tag}/>", 1), ("<g opacity='.5' a='' b=''></g>", 2)]
+    for (body, left) in cases {
+        let ctx = svg_context_new()
+        ctx.path_commands = MAX_TOTAL_PATH_COMMANDS - left
+        let _ = draw_remaining("${body}<rect width='1' height='1'/>", mut ctx)?
+        assert ctx.path_commands == MAX_TOTAL_PATH_COMMANDS + 1
+        assert ctx.visit_count == 1
+        assert ctx.layer_pool.is_empty()
+    }
+}
+
+test "a fresh render resets all exhausted work and allocation counters" {
+    let ctx = svg_context_new()
+    ctx.visit_count = MAX_ELEMENT_VISITS
+    ctx.path_commands = MAX_TOTAL_PATH_COMMANDS
+    ctx.outline_commands = MAX_TOTAL_PATH_SEGMENTS
+    ctx.raster_sc.curve_steps = MAX_TOTAL_PATH_SEGMENTS
+    ctx.layer_bytes = MAX_TOTAL_LAYER_BYTES
+    ctx.layer_alloc_bytes = MAX_RENDER_LAYER_ALLOC_BYTES
+    ctx.layer_work_bytes = MAX_RENDER_LAYER_WORK_BYTES
+    let r = "<rect width='1' height='1'/>"
+    let img = draw("<svg><g opacity='.5'>${r}${r}</g></svg>", 1, 1, mut ctx)?
+    assert canvas_pixel(img, 0, 0) == 0x8000_0000
+    assert ctx.visit_count == 3
+    assert ctx.path_commands == 15
+    assert ctx.outline_commands == 0
+    assert ctx.raster_sc.curve_steps == 0
+    assert ctx.layer_alloc_bytes == 4
+}

@@ -397,6 +397,13 @@ run_track() {
       prune_pkg_leaves "$stage"
       (
         cd "$stage"
+        if [ -n "$BLOOD_SRC" ] && [ -d "$BLOOD_SRC/.git" ]; then
+          export BLOOD_PKG_OFFICIAL_REPO="$BLOOD_SRC"
+          export BLOOD_PKG_ALLOW_LOCAL=1
+        fi
+        if [ -f package.lock ]; then
+          "$BLOOD" pkg fetch
+        fi
         # reactor.posix's 128-client test opens >256 descriptors (macOS default soft limit).
         ulimit -n 4096 2>/dev/null || true
         if [ "$OS" = "Darwin" ] && [ -x "$stage/compositor/metal/build-shaders.sh" ] && xcrun -sdk macosx -f metal >/dev/null 2>&1; then
@@ -430,7 +437,7 @@ run_track() {
       rm -rf "$dir"
       mkdir -p "$dir/apps"
       cp -R "$BLOOD_DIR/pkg" "$dir/pkg"
-      rm -f "$dir/pkg/workspace.blood"
+      rm -f "$dir/pkg/workspace.blood" "$dir/pkg/package.lock"
       prune_pkg_leaves "$dir/pkg"
       cp -R "$BLOOD_DIR/apps/isocastd-core" "$dir/apps/isocastd-core"
       version=$(product_version)
@@ -491,7 +498,8 @@ run_track() {
       rm -rf "$dir"
       mkdir -p "$dir/apps"
       cp -R "$BLOOD_DIR/pkg" "$dir/pkg"
-      rm -f "$dir/pkg/workspace.blood"
+      rm -rf "$dir/pkg/svg"
+      rm -f "$dir/pkg/workspace.blood" "$dir/pkg/package.lock"
       prune_pkg_leaves "$dir/pkg"
       cp -R "$BLOOD_DIR/apps/isocast-ui" "$dir/apps/isocast-ui"
       commit=${ISOCAST_BUILD_COMMIT:-unknown}
@@ -691,7 +699,8 @@ run_track() {
       rm -rf "$dir"
       mkdir -p "$dir/apps"
       cp -R "$BLOOD_DIR/pkg" "$dir/pkg"
-      rm -f "$dir/pkg/workspace.blood"
+      rm -rf "$dir/pkg/svg"
+      rm -f "$dir/pkg/workspace.blood" "$dir/pkg/package.lock"
       prune_pkg_leaves "$dir/pkg"
       cp -R "$BLOOD_DIR/apps/vaapi-smoke" "$dir/apps/vaapi-smoke"
       printf 'Workspace {\n    toolchain: "0.0.28"\n    members: ["pkg/**", "apps/*"]\n}\n' > "$dir/workspace.blood"

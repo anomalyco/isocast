@@ -1,0 +1,1207 @@
+namespace isocastd_core
+
+priv const NO_CAPTURE_FLOOR: i64 = std.i64.MIN
+
+// Per-public-bus privacy state for VST3/VST2 inserts, built-in filters with
+// memory, and per-source live capture-time floors. Private ISO processing
+// (bus 5) stays independent and never reads or mutates this state.
+priv struct AudioPrivacy {
+    vst_id_lo: [u64; 16] = [0u64; 16],
+    vst_id_hi: [u64; 16] = [0u64; 16],
+    vst_heard_private: [bool; 16] = [false; 16],
+    vst_was_indirect: [bool; 16] = [false; 16],
+    vst_epoch: [u64; 16] = [1u64; 16],
+    vst_seen_epoch: [u64; 16] = [0u64; 16],
+    source_tainted: u32 = 0,
+    taint_epoch: u64 = 0,
+    voice_was_indirect: [bool; 32] = [false; 32],
+    voice_was_direct: [bool; 32] = [false; 32],
+    voice_capture_floor: [i64; 32] = [std.i64.MIN; 32],
+}
+
+// Compute stable (source, filter) identities matching mixer_with's VST slot
+// order so silence-until-wet latches survive refreshes and slot remapping.
+priv fn audio_privacy_for(setup: isocast.proto.Setup, voices: Vec<Voice>, vst2: Vec<Vst2Spec>) -> AudioPrivacy {
+    let out = AudioPrivacy {}
+    let slot = 0u64
+    for row in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
+        let name = isocast.proto.text(row, "id", "")
+        if !(voices.any { v => v.name == name }) { continue }
+        for f in isocast.proto.items(isocast.proto.get(row, "audio_filters")) {
+            if !isocast.proto.flag(f, "enabled", true) { continue }
+            let kind = isocast.proto.text(f, "kind", "")
+            let is_vst2 = vst2.any { spec => spec.kind == kind }
+            if !is_vst2 && !vst_filter(f) { continue }
+            if slot < 16 {
+                let label = isocast.proto.text(f, "id", kind)
+                let (lo, hi) = sound_id_digest("$name\0$kind\0$label")
+                out.vst_id_lo[slot] = lo
+                out.vst_id_hi[slot] = hi
+            }
+            slot += 1
+        }
+    }
+    out
+}
+
+priv fn voice_source_private(m: Mixer, d: Demand, j: u64) -> bool {
+    if j >= m.voices.len() { return false }
+    if m.voices[j].live { return true }
+    let ctl = voice_control(m, d, j)
+    !ctl.assigned || !ctl.cover_safe
+}
+
+// Remember sources that were non-Cover-safe during the current privacy epoch in
+// case a scene-only edit later adds one to the Cover scene without a refresh.
+priv fn note_source_taint(mut m: Mixer, d: Demand) {
+    let tag = d.epoch + 1
+    if m.privacy.taint_epoch != tag {
+        m.privacy.source_tainted = 0
+        m.privacy.taint_epoch = tag
+    }
+    if d.covered { return }
+    let n = std.num.min(m.voices.len(), 32u64)
+    for u in 0u64..n {
+        if voice_source_private(m, d, u) {
+            m.privacy.source_tainted |= 1u32 << u.to_u32()
+        }
+    }
+}
+
+// Voices reachable from any private source through configured sidechain edges,
+// ignoring current mutes and scenes so delayed tails cannot lose their label
+// when an upstream key is muted or hidden before a downstream effect runs.
+priv fn private_voice_mask(m: Mixer, d: Demand) -> u32 {
+    let n = std.num.min(m.voices.len(), 32u64)
+    let mask = m.privacy.source_tainted
+    for u in 0u64..n {
+        if voice_source_private(m, d, u) { mask |= 1u32 << u.to_u32() }
+    }
+    for _ in 0u64..n {
+        let next = mask
+        for u in 0u64..n {
+            let bit = 1u32 << u.to_u32()
+            if (next & bit) != 0u32 { continue }
+            let hit = for k in m.voices[u].keys {
+                if k < n && (mask & (1u32 << k.to_u32())) != 0u32 { break true }
+            } else { false }
+            let guest_hit = if hit { true } else {
+                for tap in m.voices[u].guests {
+                    if tap.key is .Some(k) && k < n && (mask & (1u32 << k.to_u32())) != 0u32 { break true }
+                } else { false }
+            }
+            if guest_hit { next |= bit }
+        }
+        if next == mask { break }
+        mask = next
+    }
+    mask
+}
+
+priv fn insert_reaches_private(m: Mixer, d: Demand, j: u64, insert_idx: u64) -> bool {
+    if j >= m.voices.len() || j >= 32 { return true }
+    if voice_source_private(m, d, j) || (m.privacy.source_tainted & (1u32 << j.to_u32())) != 0u32 {
+        return true
+    }
+    let mask = private_voice_mask(m, d)
+    let n = std.num.min(m.voices.len(), 32u64)
+    let end = std.num.min(insert_idx + 1, m.voices[j].inserts.len())
+    for idx in 0u64..end {
+        let key_opt: Option<u64> = match m.voices[j].inserts[idx] {
+            .Builtin { key, .. } => key,
+            .Vst { key, side, .. } => if side { key } else { .None },
+            .Wasm(gi) => if gi < m.voices[j].guests.len() { m.voices[j].guests[gi].key } else { .None },
+            _ => .None,
+        }
+        if key_opt is .Some(k) && k < n && (mask & (1u32 << k.to_u32())) != 0u32 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn voice_directly_mixed(m: Mixer, d: Demand, j: u64, bus: u32) -> bool {
+    if bus == 5 { return true }
+    let ctl = voice_control(m, d, j)
+    if !ctl.assigned || ctl.gain == 0.0 { return false }
+    if bus == 3 { ctl.monitor }
+    else if bus == 2 { ctl.active && ctl.vod }
+    else { ctl.active }
+}
+
+// Reset public built-in filters with memory (dynamics, EQ, RNNoise) and their
+// alignment tail when a voice becomes directly public after running only as a
+// sidechain key. Private ISO filters stay untouched.
+priv fn voice_begin_chain(mut m: Mixer, j: u64, d: Demand, bus: u32) {
+    if bus == 5 || m.wasm_role != 0 || j >= 32 || j >= m.voices.len() { return }
+    note_source_taint(mut m, d)
+    let ctl = voice_control(m, d, j)
+    if !ctl.assigned { return }
+    let direct = voice_directly_mixed(m, d, j, bus)
+    if !direct {
+        m.privacy.voice_was_indirect[j] = true
+        return
+    }
+    if m.privacy.voice_was_indirect[j] {
+        m.privacy.voice_was_indirect[j] = false
+        for fx in mut m.voices[j].effects { fx.reset() }
+        for sup in mut m.voices[j].suppressors {
+            suppressor_reset(mut sup)
+            sup.epoch = d.epoch
+        }
+        m.voices[j].pub_align.tail = audiograph.Block.silence()
+        if !m.voices[j].pub_align.reset {
+            m.voices[j].pub_align.prime.clear()
+            m.voices[j].pub_align.next_abs = .None
+        }
+    }
+}
+
+priv fn voice_needs_privacy_reset(m: Mixer, j: u64, d: Demand, local: bool, vod_only: bool) -> bool {
+    if j >= m.voices.len() || j >= 32 { return false }
+    if !local && m.wasm_role == 0 && m.privacy.voice_was_indirect[j] {
+        let ctl = voice_control(m, d, j)
+        if ctl.assigned && ctl.active && ctl.gain != 0.0 && (!vod_only || ctl.vod) {
+            return true
+        }
+    }
+    let tag = d.epoch + 1
+    for ins in m.voices[j].inserts {
+        if ins is .Vst { slot, .. } && slot < 16 {
+            let s = slot.to_u64()
+            if m.privacy.vst_heard_private[s] && m.privacy.vst_seen_epoch[s] != tag {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// Enforce a per-source capture-time floor (in 48 kHz frames since clock.origin)
+// on direct public reads of live sources, including positive sync offsets.
+@inline
+priv fn capture_floor_ok(m: Mixer, j: u64, offset: i64) -> bool {
+    if j >= 32 || j >= m.voices.len() { return true }
+    let floor = m.privacy.voice_capture_floor[j]
+    if floor == NO_CAPTURE_FLOOR { return true }
+    let start = (m.origin + m.cursor).saturating_sub(m.voices[j].began).to_i64()
+    start - offset >= floor
+}
+
+priv fn sync_mixer_capture_floors(mut m: Mixer, d: Demand, has_out: bool, now_frame: i64) {
+    let n = std.num.min(m.voices.len(), 32u64)
+    for j in 0u64..n {
+        if !m.voices[j].live { continue }
+        let ctl = voice_control(m, d, j)
+        let routed_direct = has_out && ctl.assigned && ctl.active && !d.covered
+        if !routed_direct {
+            m.privacy.voice_was_direct[j] = false
+            if m.wasm_role == 1 { m.privacy.voice_capture_floor[j] = NO_CAPTURE_FLOOR }
+        } else if !m.privacy.voice_was_direct[j] && ctl.gain != 0.0 {
+            m.privacy.voice_was_direct[j] = true
+            m.privacy.voice_capture_floor[j] = now_frame
+        }
+    }
+}
+
+priv fn sync_capture_floors(mut mix: Mixer, mut air: Mixer, mut clean: Mixer,
+    mut voices: Mixer, mut pub_feed: Mixer, d: Demand, has_out: bool, now_frame: i64) {
+    sync_mixer_capture_floors(mut mix, d, has_out, now_frame)
+    sync_mixer_capture_floors(mut air, d, has_out, now_frame)
+    sync_mixer_capture_floors(mut clean, d, has_out, now_frame)
+    sync_mixer_capture_floors(mut voices, d, has_out, now_frame)
+    sync_mixer_capture_floors(mut pub_feed, d, has_out, now_frame)
+}
+
+// Compute the privacy epoch passed to Host.vst_pcm for one public VST slot.
+// Instances unreachable from private sources keep their epoch across Cover;
+// instances that may hold private audio (directly or through configured
+// sidechains) or ran only as a sidechain key before direct exposure advance
+// their epoch to force off-media-thread recreation from saved configuration.
+priv fn vst_slot_epoch(mut m: Mixer, j: u64, insert_idx: u64, slot: u32, d: Demand, bus: u32) -> u64 {
+    if bus == 5 { return 0u64 }
+    if slot >= 16 { return d.epoch }
+    let s = slot.to_u64()
+    let tag = d.epoch + 1
+    if m.privacy.vst_seen_epoch[s] != 0 && m.privacy.vst_seen_epoch[s] != tag {
+        if m.privacy.vst_heard_private[s] {
+            m.privacy.vst_epoch[s] += 1
+            m.privacy.vst_heard_private[s] = false
+            m.privacy.vst_was_indirect[s] = false
+        }
+    }
+    m.privacy.vst_seen_epoch[s] = tag
+    note_source_taint(mut m, d)
+    if voice_control(m, d, j).assigned {
+        let direct = voice_directly_mixed(m, d, j, bus)
+        if !direct {
+            m.privacy.vst_was_indirect[s] = true
+        } else if m.privacy.vst_was_indirect[s] {
+            m.privacy.vst_epoch[s] += 1
+            m.privacy.vst_heard_private[s] = false
+            m.privacy.vst_was_indirect[s] = false
+        }
+    }
+    let may_hold = if d.covered { voice_source_private(m, d, j) } else { insert_reaches_private(m, d, j, insert_idx) }
+    if may_hold { m.privacy.vst_heard_private[s] = true }
+    m.privacy.vst_epoch[s]
+}
+
+// Immediately retire any public VST instance on this bus that may hold private
+// audio when a privacy boundary lands, including muted/covered voices that
+// will not call vst_pcm until Cover ends. Untainted instances stay untouched.
+priv fn retire_private_vsts(mut m: Mixer, bus: u32, epoch: u64) needs { Host } {
+    if bus >= 5 { return }
+    let tag = epoch + 1
+    if m.privacy.taint_epoch != tag {
+        m.privacy.source_tainted = 0
+        m.privacy.taint_epoch = tag
+    }
+    let retired_mask = 0u32
+    for s in 0u64..16 {
+        if m.privacy.vst_seen_epoch[s] == tag { continue }
+        if m.privacy.vst_heard_private[s] {
+            m.privacy.vst_epoch[s] += 1
+            m.privacy.vst_heard_private[s] = false
+            m.privacy.vst_was_indirect[s] = false
+            m.privacy.vst_seen_epoch[s] = tag
+            retired_mask |= 1u32 << s.to_u32()
+            Host.vst_retire(s.to_u32(), bus)
+        } else if m.privacy.vst_seen_epoch[s] != 0 {
+            m.privacy.vst_seen_epoch[s] = tag
+        }
+    }
+    if retired_mask == 0u32 { return }
+    for j in 0..m.voices.len() {
+        let hit = for n in 0..m.voices[j].inserts.len() {
+            if m.voices[j].inserts[n] is .Vst { slot, .. } && slot < 16 && (retired_mask & (1u32 << slot)) != 0u32 {
+                break true
+            }
+        } else { false }
+        if hit {
+            m.voices[j].pub_align.tail = audiograph.Block.silence()
+            m.voices[j].pub_align.prime.clear()
+            m.voices[j].pub_align.next_abs = .None
+            m.voices[j].pub_align.reset = true
+        }
+    }
+}
+
+priv fn retire_all_private_vsts(mut mix: Mixer, mut air: Mixer, mut clean: Mixer,
+    mut local: Mixer, mut voices: Mixer, epoch: u64) needs { Host } {
+    retire_private_vsts(mut mix, 0, epoch)
+    retire_private_vsts(mut air, 1, epoch)
+    retire_private_vsts(mut clean, 2, epoch)
+    retire_private_vsts(mut local, 3, epoch)
+    retire_private_vsts(mut voices, 4, epoch)
+}
+
+// Bitmask of VST slots demanded on one public bus for the current frame,
+// including direct and transitive audible sidechain dependencies.
+priv fn vst_bus_demand_mask(m: Mixer, d: Demand, bus: u32, enabled: bool) -> u32 {
+    if !enabled || bus >= 5 { return 0u32 }
+    let local = bus == 3
+    let vod_only = bus == 2
+    let n = std.num.min(m.voices.len(), 32u64)
+    let mask = 0u32
+    for j in 0u64..n {
+        let ctl = voice_control(m, d, j)
+        if !ctl.assigned { continue }
+        if d.covered && (m.voices[j].live || !ctl.cover_safe) { continue }
+        let act = if local { ctl.monitor } else { ctl.active }
+        let direct = act && ctl.gain != 0.0 && (!vod_only || ctl.vod)
+        if !direct && !key_used(m, d, j, local, vod_only) { continue }
+        for ins in m.voices[j].inserts {
+            if ins is .Vst { slot, .. } && slot < 16 { mask |= 1u32 << slot }
+        }
+    }
+    mask
+}
+
+priv fn publish_vst_demand(mix: Mixer, air: Mixer, clean: Mixer, local: Mixer, voices: Mixer,
+    d: Demand, disk: bool, live: bool, vod: bool, listening: bool, remote: bool) needs { Host } {
+    Host.vst_demand(0, vst_bus_demand_mask(mix, d, 0, disk))
+    Host.vst_demand(1, vst_bus_demand_mask(air, d, 1, live))
+    Host.vst_demand(2, vst_bus_demand_mask(clean, d, 2, vod))
+    Host.vst_demand(3, vst_bus_demand_mask(local, d, 3, listening))
+    Host.vst_demand(4, vst_bus_demand_mask(voices, d, 4, remote))
+}
+
+priv struct PrivateVoiceSnap {
+    name: str,
+    pub_ids: Vec<u64>,
+}
+
+priv fn snapshot_private_voices(m: Mixer, d: Demand) -> Vec<PrivateVoiceSnap> {
+    let out: Vec<PrivateVoiceSnap> = []
+    let mask = private_voice_mask(m, d)
+    let n = std.num.min(m.voices.len(), 32u64)
+    for j in 0u64..n {
+        if (mask & (1u32 << j.to_u32())) == 0u32 { continue }
+        let pub_ids: Vec<u64> = []
+        for tap in m.voices[j].guests {
+            if tap.pub_id != 0 { pub_ids.push(tap.pub_id) }
+        }
+        out.push(PrivateVoiceSnap { name: m.voices[j].name.clone(), pub_ids })
+    }
+    out
+}
+
+priv fn clear_mixer_public_voice(mut m: Mixer, name: str, epoch: u64) {
+    let .Some(j) = (m.voices.find_index { v => v.name == name }) else { return }
+    for fx in mut m.voices[j].effects { fx.reset() }
+    for sup in mut m.voices[j].suppressors {
+        suppressor_reset(mut sup)
+        sup.epoch = epoch
+    }
+    for tap in mut m.voices[j].guests {
+        tap.public.head = 0
+        tap.public.next_abs = .None
+        for x in mut tap.public.pcm { x = 0.0f32 }
+        tap.pub_wet_id = 0
+        tap.pub_wet_epoch = 0
+        tap.pub_fade = false
+    }
+    m.voices[j].pub_align.tail = audiograph.Block.silence()
+    m.voices[j].pub_align.reset = true
+    clear_voice_align(mut m.voices[j], false)
+}
+
+// When a setup edit removes a voice's reachability from private sources,
+// advance its public Wasm generation and clear its public filter/cache/align
+// state before the edited graph runs, so retained private audio cannot feed a
+// newly untainted downstream VST. Unrelated voices and private ISO stay intact.
+priv fn clear_dropped_private_reach(bus: WasmBus, old_priv: Vec<PrivateVoiceSnap>, d: Demand,
+    mut pub_feed: Mixer, mut mix: Mixer, mut air: Mixer, mut clean: Mixer, mut local: Mixer, mut voices: Mixer) {
+    if old_priv.is_empty() { return }
+    let new_mask = private_voice_mask(mix, d)
+    let n = std.num.min(mix.voices.len(), 32u64)
+    let dropped: Vec<str> = []
+    let drop_ids: Vec<u64> = []
+    for snap in old_priv {
+        if (mix.voices.find_index { v => v.name == snap.name }) is .Some(j) && j < n {
+            if (new_mask & (1u32 << j.to_u32())) == 0u32 {
+                dropped.push(snap.name.clone())
+                for id in snap.pub_ids { drop_ids.push(id) }
+                for tap in mix.voices[j].guests {
+                    if tap.pub_id != 0 { drop_ids.push(tap.pub_id) }
+                }
+            }
+        }
+    }
+    if dropped.is_empty() { return }
+    bus.media.with { mut ms =>
+        let old_names = ms.voice_names.clone()
+        let old_voices = ms.voices
+        let next_names = Vec.filled(32, "")
+        let next_voices = [WasmVoiceState {}; 32]
+        for j in 0u64..n {
+            if mix.voices[j].guests.is_empty() { continue }
+            let name = mix.voices[j].name
+            let st = if (old_names.find_index { prior => prior == name }) is .Some(pi) && pi < 32 {
+                old_voices[pi]
+            } else {
+                WasmVoiceState { priv_gen: next_wasm_priv_gen(mut ms) }
+            }
+            if dropped.contains(name) {
+                st.priv_gen = next_wasm_priv_gen(mut ms)
+                st.pub_primed = false
+                st.pub_audible = false
+            }
+            next_names[j] = name.clone()
+            next_voices[j] = st
+        }
+        ms.voice_names = next_names
+        ms.voices = next_voices
+        for id in drop_ids {
+            if (ms.caches.find_index { c => c.id == id }) is .Some(ci) {
+                ms.caches[ci].valid_start = 0
+                ms.caches[ci].valid_end = 0
+            }
+        }
+    }
+    for name in dropped {
+        clear_mixer_public_voice(mut pub_feed, name, d.epoch)
+        clear_mixer_public_voice(mut mix, name, d.epoch)
+        clear_mixer_public_voice(mut air, name, d.epoch)
+        clear_mixer_public_voice(mut clean, name, d.epoch)
+        clear_mixer_public_voice(mut local, name, d.epoch)
+        clear_mixer_public_voice(mut voices, name, d.epoch)
+    }
+}
+
+priv fn clear_vst_privacy_bus(mut m: Mixer) {
+    for s in 0u64..16 {
+        m.privacy.vst_heard_private[s] = false
+        m.privacy.vst_was_indirect[s] = false
+        m.privacy.vst_seen_epoch[s] = 0
+    }
+    m.privacy.source_tainted = 0
+    m.privacy.taint_epoch = 0
+}
+
+priv fn collect_bus_latches(m: Mixer, bus: u32, epoch_cut: bool, mut out: Vec<(u32, u64, u64)>) needs { Host } {
+    for s in 0u64..16 {
+        let lo = m.privacy.vst_id_lo[s]
+        let hi = m.privacy.vst_id_hi[s]
+        if lo == 0 && hi == 0 { continue }
+        if Host.vst_latched(s.to_u32(), bus) || (epoch_cut && m.privacy.vst_heard_private[s]) {
+            out.push((bus, lo, hi))
+        }
+    }
+}
+
+// Snapshot pending silence-until-wet latches by stable (bus, source, filter)
+// identity before a setup refresh calls Host.vst_close(6).
+priv fn snapshot_vst_latches(mix: Mixer, air: Mixer, clean: Mixer, local: Mixer, voices: Mixer,
+    epoch_cut: bool) -> Vec<(u32, u64, u64)> needs { Host } {
+    let out: Vec<(u32, u64, u64)> = []
+    collect_bus_latches(mix, 0, epoch_cut, mut out)
+    collect_bus_latches(air, 1, epoch_cut, mut out)
+    collect_bus_latches(clean, 2, epoch_cut, mut out)
+    collect_bus_latches(local, 3, epoch_cut, mut out)
+    collect_bus_latches(voices, 4, epoch_cut, mut out)
+    out
+}
+
+priv fn apply_bus_latches(mut m: Mixer, bus: u32, latched: Vec<(u32, u64, u64)>) needs { Host } {
+    clear_vst_privacy_bus(mut m)
+    for s in 0u64..16 {
+        let lo = m.privacy.vst_id_lo[s]
+        let hi = m.privacy.vst_id_hi[s]
+        if lo == 0 && hi == 0 { continue }
+        if latched.contains((bus, lo, hi)) {
+            Host.vst_retire(s.to_u32(), bus)
+        }
+    }
+}
+
+priv fn restore_vst_latches(mut mix: Mixer, mut air: Mixer, mut clean: Mixer,
+    mut local: Mixer, mut voices: Mixer, latched: Vec<(u32, u64, u64)>) needs { Host } {
+    apply_bus_latches(mut mix, 0, latched)
+    apply_bus_latches(mut air, 1, latched)
+    apply_bus_latches(mut clean, 2, latched)
+    apply_bus_latches(mut local, 3, latched)
+    apply_bus_latches(mut voices, 4, latched)
+}
+
+// Carry per-voice privacy flags and capture floors by source identity across
+// remixes so source reorders preserve them, while replaced input bindings start
+// fresh. Also install the new mixer's VST slot identities.
+priv fn carry_audio_privacy(mut m: Mixer, next: Mixer) {
+    let old_indirect = m.privacy.voice_was_indirect
+    let old_direct = m.privacy.voice_was_direct
+    let old_floor = m.privacy.voice_capture_floor
+    let old_tainted = m.privacy.source_tainted
+    let next_indirect = [false; 32]
+    let next_direct = [false; 32]
+    let next_floor = [NO_CAPTURE_FLOOR; 32]
+    let next_tainted = 0u32
+    let n = std.num.min(next.voices.len(), 32u64)
+    for j in 0u64..n {
+        let name = next.voices[j].name
+        if name.is_empty() { continue }
+        if (m.voices.find_index { v => v.name == name }) is .Some(i) && i < 32 {
+            if m.voices[i].source_sig == next.voices[j].source_sig {
+                next_indirect[j] = old_indirect[i]
+                next_direct[j] = old_direct[i]
+                next_floor[j] = old_floor[i]
+            }
+            if (old_tainted & (1u32 << i.to_u32())) != 0u32 {
+                next_tainted |= 1u32 << j.to_u32()
+            }
+        }
+    }
+    m.privacy.voice_was_indirect = next_indirect
+    m.privacy.voice_was_direct = next_direct
+    m.privacy.voice_capture_floor = next_floor
+    m.privacy.source_tainted = next_tainted
+    m.privacy.vst_id_lo = next.privacy.vst_id_lo
+    m.privacy.vst_id_hi = next.privacy.vst_id_hi
+}
+
+// Collect directed (consumer, key_source) sidechain edges for enabled filters.
+priv fn sidechain_edges_for_specs(rows: Vec<std.json.Value>, specs: Vec<WasmSpec>) -> Vec<(str, str)> {
+    let edges: Vec<(str, str)> = []
+    for row in rows {
+        if !isocast.proto.flag(row, "enabled", true) { continue }
+        let owner = isocast.proto.text(row, "id", "")
+        if owner.is_empty() { continue }
+        for f in isocast.proto.items(isocast.proto.get(row, "audio_filters")) {
+            let target = isocast.proto.text(f, "sidechain_source", "")
+            let duck = isocast.proto.text(f, "kind", "") == "compressor" && isocast.proto.flag(f, "enabled", true)
+            if (duck || vst_filter(f)) && !target.is_empty() && target != owner {
+                edges.push((owner.clone(), target))
+            }
+        }
+    }
+    for sp in specs {
+        if !sp.conflict.is_empty() || sp.key.is_empty() || sp.key == sp.source { continue }
+        edges.push((sp.source.clone(), sp.key.clone()))
+    }
+    edges
+}
+
+// Mark d.sounds[k].key strictly from currently audible consumers (routed to
+// program or monitor and unmuted) via cycle-safe BFS. Dormant, muted or
+// unrouted consumers never activate a sidechain key.
+priv fn resolve_audible_keys_edges(mut d: Demand, setup: isocast.proto.Setup,
+    edges: Vec<(str, str)>, covered: bool) {
+    for k in 0u64..d.sounds.len() { d.sounds[k].key = false }
+    if covered { return }
+    let raw = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    let names: Vec<str> = []
+    let enabled: Vec<bool> = []
+    let count = 0u64
+    for i in isocast.proto.audio_slot_indices(setup) {
+        if count >= d.sounds.len() { break }
+        let src = setup.sources[i]
+        let item = if i < raw.len() { raw[i].clone() } else { std.json.Value.Null }
+        names.push(src.id.clone())
+        enabled.push(isocast.proto.flag(item, "enabled", true))
+        count += 1
+    }
+    let frontier = 0u32
+    let visited = 0u32
+    for u in 0u64..count {
+        let ctl = d.sounds[u]
+        if ctl.assigned && enabled[u] && (ctl.active || ctl.monitor) && ctl.gain != 0.0 {
+            let bit = 1u32 << u.to_u32()
+            frontier |= bit
+            visited |= bit
+        }
+    }
+    for _ in 0u64..count {
+        if frontier == 0u32 { break }
+        let next = 0u32
+        for u in 0u64..count {
+            if (frontier & (1u32 << u.to_u32())) == 0u32 { continue }
+            let consumer = names[u]
+            for edge in edges {
+                if edge.0 != consumer { continue }
+                let .Some(k) = (names.find_index { nm => nm == edge.1 }) else { continue }
+                if k >= count || !d.sounds[k].assigned || !enabled[k] || d.sounds[k].gain == 0.0 { continue }
+                d.sounds[k].key = true
+                let bit = 1u32 << k.to_u32()
+                if (visited & bit) == 0u32 {
+                    visited |= bit
+                    next |= bit
+                }
+            }
+        }
+        frontier = next
+    }
+}
+
+priv fn resolve_audible_keys(mut d: Demand, setup: isocast.proto.Setup, filters: Vec<WasmSpec>, covered: bool) {
+    let raw = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    let edges = sidechain_edges_for_specs(raw, filters)
+    resolve_audible_keys_edges(mut d, setup, edges, covered)
+}
+
+// Re-evaluate sidechain keys on a delayed scene cut using the authorized
+// (consumer, key) Wasm edges from the current plan.
+priv fn resolve_retarget_keys(mut d: Demand, setup: isocast.proto.Setup, wasm_edges: Vec<(str, str)>) {
+    let raw = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    let edges = sidechain_edges_for_specs(raw, [])
+    for edge in wasm_edges {
+        if !edge.0.is_empty() && !edge.1.is_empty() && edge.0 != edge.1 {
+            edges.push((edge.0.clone(), edge.1.clone()))
+        }
+    }
+    resolve_audible_keys_edges(mut d, setup, edges, d.covered)
+}
+
+// True when voice j is consumed as a direct or transitive sidechain key by an
+// audible consumer on the given output class, including granted Wasm sidechains
+// before wasm_attach has populated m.voices[u].keys.
+priv fn wasm_key_demanded(m: Mixer, d: Demand, j: u64, local: bool, sides: Vec<str>) -> bool {
+    if d.covered || j >= 32 || j >= m.voices.len() { return false }
+    let target_ctl = voice_control(m, d, j)
+    if !target_ctl.key || target_ctl.gain == 0.0 { return false }
+    let n = std.num.min(m.voices.len(), 32u64)
+    let target = 1u32 << j.to_u32()
+    let active_mask = 0u32
+    for u in 0u64..n {
+        let ctl = voice_control(m, d, u)
+        let act = if local { ctl.monitor } else { ctl.active }
+        if act && ctl.gain != 0.0 { active_mask |= 1u32 << u.to_u32() }
+    }
+    let frontier = active_mask
+    let visited = active_mask
+    for _ in 0u64..n {
+        if frontier == 0u32 { break }
+        let next = 0u32
+        for u in 0u64..n {
+            if (frontier & (1u32 << u.to_u32())) == 0u32 { continue }
+            for k in m.voices[u].keys {
+                if k < n {
+                    let kctl = voice_control(m, d, k)
+                    if kctl.key && kctl.gain != 0.0 {
+                        let bit = 1u32 << k.to_u32()
+                        if bit == target { return true }
+                        if (visited & bit) == 0u32 { visited |= bit; next |= bit }
+                    }
+                }
+            }
+            for tap in m.voices[u].guests {
+                if tap.key is .Some(k) && k < n && (tap.side || sides.contains(m.voices[k].name)) {
+                    let kctl = voice_control(m, d, k)
+                    if kctl.key && kctl.gain != 0.0 {
+                        let bit = 1u32 << k.to_u32()
+                        if bit == target { return true }
+                        if (visited & bit) == 0u32 { visited |= bit; next |= bit }
+                    }
+                }
+            }
+        }
+        frontier = next
+    }
+    false
+}
+
+// Compute Wasm worker demand: directly routed sources stay warm across mute,
+// scene cuts, pause and Cover while an output runs; sidechain-only demand is
+// derived strictly from audible consumers.
+priv fn wasm_audible_demand(m: Mixer, setup: isocast.proto.Setup, d: Demand,
+    active: bool, live: bool, listening: bool, sides: Vec<str>, fps: u32) -> WasmDemand {
+    let idx = build_wasm_demand_index(setup, d.version, false)
+    wasm_demand_from_index(idx, m, d, active, live, listening, sides, fps)
+}
+
+// Track Wasm per-source privacy generation by source identity. Advance priv_gen
+// (forcing full VM destruction and cache invalidation) when a source becomes
+// directly public after receiving monitor-only or key-only samples (or on first
+// direct exposure if already primed). An already-direct source that was merely
+// idle (off-scene or paused with no monitor/key feed) keeps its warm VM and
+// uses the ordinary discontinuity reset on return.
+priv fn wasm_update_privacy(bus: WasmBus, m: Mixer, d: Demand, disk: bool, live: bool, listening: bool) {
+    let has_out = disk || live || d.remote > 0
+    let n = std.num.min(m.voices.len(), 32u64)
+    bus.media.with { mut ms =>
+        let old_names = ms.voice_names.clone()
+        let old_voices = ms.voices
+        let next_names = Vec.filled(32, "")
+        let next_voices = [WasmVoiceState {}; 32]
+        for j in 0u64..n {
+            if m.voices[j].guests.is_empty() { continue }
+            let name = m.voices[j].name
+            let st = if (old_names.find_index { prior => prior == name }) is .Some(prev_idx) && prev_idx < 32 {
+                old_voices[prev_idx]
+            } else {
+                WasmVoiceState { priv_gen: next_wasm_priv_gen(mut ms) }
+            }
+            let ctl = voice_control(m, d, j)
+            let is_direct = has_out && ctl.active && !d.covered
+            let is_mon_only = listening && ctl.monitor && ctl.gain != 0.0 && !is_direct
+            let is_key_only = !is_direct && ctl.gain != 0.0 &&
+                ((has_out && key_used(m, d, j, false, false)) || (listening && key_used(m, d, j, true, false)))
+            if is_direct {
+                if st.was_mon_only || st.was_non_direct || (!st.ever_direct && st.pub_primed) {
+                    st.priv_gen = next_wasm_priv_gen(mut ms)
+                    st.pub_primed = false
+                    st.pub_audible = false
+                    for tap in m.voices[j].guests {
+                        if tap.pub_id == 0 { continue }
+                        if (ms.caches.find_index { c => c.id == tap.pub_id }) is .Some(ci) {
+                            ms.caches[ci].valid_start = 0
+                            ms.caches[ci].valid_end = 0
+                        }
+                    }
+                }
+                st.was_mon_only = false
+                st.was_non_direct = false
+                st.ever_direct = true
+            } else {
+                if is_mon_only { st.was_mon_only = true }
+                if is_mon_only || is_key_only { st.was_non_direct = true }
+            }
+            next_names[j] = name.clone()
+            next_voices[j] = st
+        }
+        ms.voice_names = next_names
+        ms.voices = next_voices
+    }
+}
+
+priv struct VstPrivacySpyState {
+    calls: Vec<(u32, u32, u64)> = [],
+    retired: Vec<(u32, u32)> = [],
+    latched: Vec<(u32, u32)> = [],
+    demand: [u32; 6] = [0xffffu32; 6],
+}
+
+priv layer VstPrivacySpy(state: std.sync.Shared<std.sync.Mutex<VstPrivacySpyState>>): Host needs { Host } {
+    fn vst_pcm(id: u32, bus: u32, epoch: u64, _at: u64, _config: [u8], mut _block: [f32], _side: [f32]) -> bool {
+        state.with_mutex { mut st => st.calls.push((id, bus, epoch)) }
+        true
+    }
+    fn vst_retire(id: u32, bus: u32) {
+        state.with_mutex { mut st =>
+            st.retired.push((id, bus))
+            if bus != 5 && !st.latched.contains((id, bus)) { st.latched.push((id, bus)) }
+        }
+    }
+    fn vst_latched(id: u32, bus: u32) -> bool {
+        state.with_mutex { st => st.latched.contains((id, bus)) }
+    }
+    fn vst_demand(bus: u32, mask: u32) {
+        state.with_mutex { mut st => if bus < 6 { st.demand[bus.to_u64()] = mask } }
+    }
+    fn vst_close(bus: u32) {
+        state.with_mutex { mut st =>
+            st.latched.retain { item => bus < 6 && item.1 != bus }
+        }
+    }
+    ..
+}
+
+test "privacy boundaries retire tainted direct and transitive VST instances while leaving untainted and ISO alone" {
+    let raw = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"clean_music","kind":"media","files":["/clean.wav"],"audio_filters":[{"id":"eq","kind":"vst3","plugin":"/fx/eq.vst3"}]},{"id":"bed","kind":"media","files":["/bed.wav"],"audio_filters":[{"id":"fx1","kind":"vst3","plugin":"/fx/a.vst3","sidechain_source":"mic"}]},{"id":"ducked","kind":"media","files":["/duck.wav"],"audio_filters":[{"id":"fx2","kind":"vst3","plugin":"/fx/b.vst3","sidechain_source":"bed"}]},{"id":"mic","kind":"microphone","audio_filters":[{"id":"direct","kind":"vst3","plugin":"/fx/c.vst3"}]}],"scenes":[{"id":"live","items":[{"source":"clean_music"},{"source":"bed"},{"source":"ducked"}]},{"id":"brb","items":[{"source":"clean_music"},{"source":"bed"},{"source":"ducked"}]}],"active_scene":"live","cover":{"scene":"brb"},"recording":{"program":{"audio":["clean_music","bed","ducked","mic"]},"iso":{"enabled":true,"filtered":true,"audio":["mic"]}}}"#
+    let setup = isocast.proto.parse_setup(raw)?
+    let spy = std.sync.Shared.new_mutex(VstPrivacySpyState {})
+    defer std.sync.Shared.release_mutex(move spy)
+    provide { Host.Disabled, reactor.Reactor.Disabled, audiograph.AudioIo.Disabled } {
+        provide { VstPrivacySpy(spy) } {
+            let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+            defer reactor.Loop.abandon(move io)
+            let cf = std.sync.Shared.new_mutex(CoverFrames {})
+            defer std.sync.Shared.release_mutex(move cf)
+            let b = bridge(io.waker(), cf)?
+            defer release_bridge(move b)
+            let m = mixer(setup, [], 0)?
+            let c = isocast.control.Controller.new(setup)
+            let d = Demand { epoch: 0, covered: false }
+            sound_controls(mut d, c, [])
+
+            for v in mut m.voices {
+                v.raw.samples = [0.2f32; 256]
+                v.iso_raw.samples = [0.2f32; 256]
+                v.audible = true
+                v.processed = false
+            }
+            for j in 0u64..4 { let _ = mix_block(b, mut m, j, d, 0) }
+            let _ = inserts(b, mut m, 3, d, 5)
+            assert !m.privacy.vst_heard_private[0]
+            assert m.privacy.vst_heard_private[1] && m.privacy.vst_heard_private[2] && m.privacy.vst_heard_private[3]
+
+            // Cover ON (epoch 0 -> 1): retire slots 1, 2, 3 on bus 0; leave slot 0 and ISO bus 5 alone.
+            c.cover.on = true
+            d.covered = true
+            d.epoch = 1
+            sound_controls(mut d, c, [])
+            retire_private_vsts(mut m, 0, d.epoch)
+
+            spy.with_mutex { st =>
+                assert !st.retired.contains((0u32, 0u32))
+                assert st.retired.contains((1u32, 0u32))
+                assert st.retired.contains((2u32, 0u32))
+                assert st.retired.contains((3u32, 0u32))
+                assert !st.retired.contains((3u32, 5u32))
+            }
+
+            // During Cover (epoch 1): clean_music keeps epoch 1; bed & ducked run on epoch 2; ISO stays at 0.
+            spy.with_mutex { mut st => st.calls.clear(); st.retired.clear() }
+            for v in mut m.voices { v.audible = true; v.processed = false }
+            let _ = mix_block(b, mut m, 0, d, 0)
+            let _ = mix_block(b, mut m, 1, d, 0)
+            let _ = mix_block(b, mut m, 2, d, 0)
+            let _ = inserts(b, mut m, 3, d, 5)
+            spy.with_mutex { st =>
+                assert st.calls.contains((0u32, 0u32, 1u64))
+                assert st.calls.contains((1u32, 0u32, 2u64))
+                assert st.calls.contains((2u32, 0u32, 2u64))
+                assert st.calls.contains((3u32, 5u32, 0u64))
+            }
+            assert !m.privacy.vst_heard_private[0] && !m.privacy.vst_heard_private[1] && !m.privacy.vst_heard_private[2]
+
+            // Uncover (epoch 1 -> 2): slots 0, 1, 2 heard no private audio during Cover.
+            c.cover.on = false
+            d.covered = false
+            d.epoch = 2
+            sound_controls(mut d, c, [])
+            retire_private_vsts(mut m, 0, d.epoch)
+            spy.with_mutex { st => assert st.retired.is_empty() }
+            for v in mut m.voices { v.audible = true; v.processed = false }
+            let _ = mix_block(b, mut m, 3, d, 0)
+            spy.with_mutex { st => assert st.calls.contains((3u32, 0u32, 2u64)) }
+        }
+    }
+}
+
+test "two-delay transitive VST retires even when upstream mic is muted before downstream activates" {
+    let raw = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"clean","kind":"media","files":["/c.wav"],"audio_filters":[{"id":"eq","kind":"vst3","plugin":"/fx/eq.vst3"}]},{"id":"a","kind":"media","files":["/a.wav"],"audio_filters":[{"id":"da","kind":"vst3","plugin":"/fx/a.vst3","sidechain_source":"mic"}]},{"id":"b","kind":"media","files":["/b.wav"],"audio_filters":[{"id":"db","kind":"vst3","plugin":"/fx/b.vst3","sidechain_source":"a"}]},{"id":"mic","kind":"microphone"}],"scenes":[{"id":"s1","items":[{"source":"clean"},{"source":"a"}]},{"id":"s2","items":[{"source":"clean"},{"source":"a"},{"source":"b"}]},{"id":"brb","items":[{"source":"clean"},{"source":"a"},{"source":"b"}]}],"active_scene":"s1","cover":{"scene":"brb"},"recording":{"program":{"audio":["clean","a","b"]}}}"#
+    let setup = isocast.proto.parse_setup(raw)?
+    let spy = std.sync.Shared.new_mutex(VstPrivacySpyState {})
+    defer std.sync.Shared.release_mutex(move spy)
+    provide { Host.Disabled, reactor.Reactor.Disabled, audiograph.AudioIo.Disabled } {
+        provide { VstPrivacySpy(spy) } {
+            let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+            defer reactor.Loop.abandon(move io)
+            let cf = std.sync.Shared.new_mutex(CoverFrames {})
+            defer std.sync.Shared.release_mutex(move cf)
+            let b = bridge(io.waker(), cf)?
+            defer release_bridge(move b)
+            let m = mixer(setup, [], 0)?
+            let c = isocast.control.Controller.new(setup)
+            let d = Demand { epoch: 0, covered: false }
+            sound_controls(mut d, c, [])
+            assert d.sounds[1].active && !d.sounds[2].active && d.sounds[3].key
+
+            // Scene s1: A runs with mic unmuted; B is off-scene and never runs yet.
+            for v in mut m.voices { v.raw.samples = [0.3f32; 256]; v.audible = true; v.processed = false }
+            let _ = mix_block(b, mut m, 0, d, 0)
+            let _ = mix_block(b, mut m, 1, d, 0)
+            let _ = mix_block(b, mut m, 2, d, 0)
+            assert !m.privacy.vst_heard_private[0] && m.privacy.vst_heard_private[1] && !m.privacy.vst_heard_private[2]
+
+            // Transiently mute mic and switch to s2 (same epoch, no refresh): B hears A's tail.
+            c.scene = "s2"
+            c.setup.sources[3].muted = true
+            sound_controls(mut d, c, [])
+            assert d.sounds[1].active && d.sounds[2].active && !d.sounds[3].key
+            for v in mut m.voices { v.raw.samples = [0.3f32; 256]; v.audible = true; v.processed = false }
+            let _ = mix_block(b, mut m, 0, d, 0)
+            let _ = mix_block(b, mut m, 1, d, 0)
+            let _ = mix_block(b, mut m, 2, d, 0)
+            assert !m.privacy.vst_heard_private[0] && m.privacy.vst_heard_private[1] && m.privacy.vst_heard_private[2]
+
+            // Cover ON: both A (slot 1) and B (slot 2) retire; clean (slot 0) stays untouched.
+            c.cover.on = true
+            d.covered = true
+            d.epoch = 1
+            sound_controls(mut d, c, [])
+            retire_private_vsts(mut m, 0, d.epoch)
+            spy.with_mutex { st =>
+                assert !st.retired.contains((0u32, 0u32))
+                assert st.retired.contains((1u32, 0u32))
+                assert st.retired.contains((2u32, 0u32))
+            }
+        }
+    }
+}
+
+test "VST silence latch survives refresh and slot remapping and drops when filter is removed or wet" {
+    let raw_before = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"mic","kind":"microphone","audio_filters":[{"id":"fx","kind":"vst3","plugin":"/fx/v.vst3"}]},{"id":"bed","kind":"media","files":["/b.wav"],"audio_filters":[{"id":"eq","kind":"vst3","plugin":"/fx/eq.vst3"}]}],"recording":{"program":{"audio":["mic","bed"]}}}"#
+    let raw_reord = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"bed","kind":"media","files":["/b.wav"],"audio":{"gain_db":-3},"audio_filters":[{"id":"eq","kind":"vst3","plugin":"/fx/eq.vst3"}]},{"id":"mic","kind":"microphone","audio_filters":[{"id":"fx","kind":"vst3","plugin":"/fx/v.vst3"}]}],"recording":{"program":{"audio":["mic","bed"]}}}"#
+    let raw_removed = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"bed","kind":"media","files":["/b.wav"],"audio_filters":[{"id":"eq","kind":"vst3","plugin":"/fx/eq.vst3"}]},{"id":"mic","kind":"microphone"}],"recording":{"program":{"audio":["mic","bed"]}}}"#
+    let s1 = isocast.proto.parse_setup(raw_before)?
+    let s2 = isocast.proto.parse_setup(raw_reord)?
+    let s3 = isocast.proto.parse_setup(raw_removed)?
+    let spy = std.sync.Shared.new_mutex(VstPrivacySpyState {})
+    defer std.sync.Shared.release_mutex(move spy)
+    provide { Host.Disabled } {
+        provide { VstPrivacySpy(spy) } {
+            let mix = mixer(s1, [], 0)?
+            let air = mixer(s1, [], 0)?
+            let clean = mixer(s1, [], 0)?
+            let local = mixer(s1, [], 0)?
+            let voices = mixer(s1, [], 0)?
+            // Retire mic's filter (slot 0) on bus 0 and mark it tainted on bus 1 for a same-tick cut.
+            Host.vst_retire(0, 0)
+            air.privacy.vst_heard_private[0] = true
+            let saved = snapshot_vst_latches(mix, air, clean, local, voices, true)
+            remix(mut mix, s2, [])?
+            remix(mut air, s2, [])?
+            Host.vst_close(6)
+            restore_vst_latches(mut mix, mut air, mut clean, mut local, mut voices, saved)
+            // mic moved from slot 0 to slot 1; bed (slot 0) is NOT latched.
+            assert !Host.vst_latched(0, 0) && Host.vst_latched(1, 0)
+            assert !Host.vst_latched(0, 1) && Host.vst_latched(1, 1)
+
+            // Removing mic's filter drops the latch on refresh.
+            let saved2 = snapshot_vst_latches(mix, air, clean, local, voices, false)
+            remix(mut mix, s3, [])?
+            Host.vst_close(6)
+            restore_vst_latches(mut mix, mut air, mut clean, mut local, mut voices, saved2)
+            assert !Host.vst_latched(0, 0) && !Host.vst_latched(1, 0)
+
+            // Unnamed VST3 uses its effective id ("vst3"), surviving insertion and removal
+            // of a preceding named VST3 on the same source.
+            let raw_u1 = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"mic","kind":"microphone","audio_filters":[{"kind":"vst3","plugin":"/fx/v.vst3"}]}],"recording":{"program":{"audio":["mic"]}}}"#
+            let raw_u2 = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"mic","kind":"microphone","audio_filters":[{"id":"pre","kind":"vst3","plugin":"/fx/pre.vst3"},{"kind":"vst3","plugin":"/fx/v.vst3"}]}],"recording":{"program":{"audio":["mic"]}}}"#
+            let su1 = isocast.proto.parse_setup(raw_u1)?
+            let su2 = isocast.proto.parse_setup(raw_u2)?
+            remix(mut mix, su1, [])?
+            Host.vst_close(6)
+            Host.vst_retire(0, 0)
+            let su_saved = snapshot_vst_latches(mix, air, clean, local, voices, false)
+            remix(mut mix, su2, [])?
+            Host.vst_close(6)
+            restore_vst_latches(mut mix, mut air, mut clean, mut local, mut voices, su_saved)
+            assert !Host.vst_latched(0, 0) && Host.vst_latched(1, 0)
+            let su_saved2 = snapshot_vst_latches(mix, air, clean, local, voices, false)
+            remix(mut mix, su1, [])?
+            Host.vst_close(6)
+            restore_vst_latches(mut mix, mut air, mut clean, mut local, mut voices, su_saved2)
+            assert Host.vst_latched(0, 0) && !Host.vst_latched(1, 0)
+        }
+    }
+}
+
+test "removing private sidechain reachability advances affected public Wasm generation and keeps unrelated and ISO intact" {
+    let raw_before = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"mic","kind":"microphone"},{"id":"a","kind":"media","files":["/a.wav"],"audio_filters":[{"id":"wa","kind":"t/echo","sidechain_source":"mic"}]},{"id":"u","kind":"media","files":["/u.wav"],"audio_filters":[{"id":"wu","kind":"t/echo"}]},{"id":"b","kind":"media","files":["/b.wav"],"audio_filters":[{"id":"vb","kind":"vst3","plugin":"/fx/b.vst3","sidechain_source":"a"}]}],"scenes":[{"id":"live","items":[{"source":"a"},{"source":"u"},{"source":"b"}]},{"id":"safe","items":[{"source":"a"},{"source":"u"},{"source":"b"}]}],"active_scene":"live","cover":{"scene":"safe"},"recording":{"program":{"audio":["a","u","b"]}}}"#
+    let raw_after = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"mic","kind":"microphone"},{"id":"a","kind":"media","files":["/a.wav"],"audio_filters":[{"id":"wa","kind":"t/echo"}]},{"id":"u","kind":"media","files":["/u.wav"],"audio_filters":[{"id":"wu","kind":"t/echo"}]},{"id":"b","kind":"media","files":["/b.wav"],"audio_filters":[{"id":"vb","kind":"vst3","plugin":"/fx/b.vst3","sidechain_source":"a"}]}],"scenes":[{"id":"live","items":[{"source":"a"},{"source":"u"},{"source":"b"}]},{"id":"safe","items":[{"source":"a"},{"source":"u"},{"source":"b"}]}],"active_scene":"live","cover":{"scene":"safe"},"recording":{"program":{"audio":["a","u","b"]}}}"#
+    let s1 = isocast.proto.parse_setup(raw_before)?
+    let s2 = isocast.proto.parse_setup(raw_after)?
+    let bus = wasm_bus()
+    defer free_wasm(move bus)
+    let mix = mixer(s1, [], 0)?
+    let air = mixer(s1, [], 0)?
+    let clean = mixer(s1, [], 0)?
+    let local = mixer(s1, [], 0)?
+    let voices = mixer(s1, [], 0)?
+    let pub_feed = mixer(s1, [], 0)?; pub_feed.wasm_role = 1
+    let d1 = Demand { wasm: 1, epoch: 1, running: true, record: true }
+    sound_controls(mut d1, isocast.control.Controller.new(s1), [])
+    update_monitor_privacy(bus, mix, d1, true, false, false)
+    mix.voices[1].guests[0].pub_id = 11
+    mix.voices[1].guests[0].public.pcm = Vec.filled(4, 0.5f32)
+    mix.voices[1].guests[0].private.pcm = Vec.filled(4, 0.7f32)
+    mix.voices[2].guests[0].pub_id = 22
+    let (gen_a0, gen_u0) = bus.media.with { mut ms =>
+        ms.voices[1].pub_primed = true
+        ms.voices[1].pub_audible = true
+        ms.voices[1].iso_primed = true
+        ms.voices[2].pub_primed = true
+        ms.caches.push(WasmCache { id: 11, epoch: 1, valid_start: 0, valid_end: 128 })
+        ms.caches.push(WasmCache { id: 22, epoch: 1, valid_start: 0, valid_end: 128 })
+        (ms.voices[1].priv_gen, ms.voices[2].priv_gen)
+    }
+    let old_priv = snapshot_private_voices(mix, d1)
+    remix(mut mix, s2, [])?
+    remix(mut pub_feed, s2, [])?; pub_feed.wasm_role = 1
+    mix.voices[1].pub_align.tail.samples[0] = 0.9f32
+    mix.voices[1].iso_align.tail.samples[0] = 0.8f32
+    mix.voices[1].guests[0].private.pcm = Vec.filled(4, 0.7f32)
+    let d2 = Demand { wasm: 2, epoch: 1, running: true, record: true }
+    sound_controls(mut d2, isocast.control.Controller.new(s2), [])
+    clear_dropped_private_reach(bus, old_priv, d2, mut pub_feed, mut mix, mut air, mut clean, mut local, mut voices)
+    bus.media.with { ms =>
+        assert ms.voices[1].priv_gen != gen_a0 && !ms.voices[1].pub_primed && !ms.voices[1].pub_audible
+        assert ms.voices[1].iso_primed
+        assert ms.voices[2].priv_gen == gen_u0 && ms.voices[2].pub_primed
+        assert ms.caches[0].valid_start == 0 && ms.caches[0].valid_end == 0
+        assert ms.caches[1].valid_end == 128
+    }
+    assert mix.voices[1].pub_align.tail.samples[0] == 0.0f32 && mix.voices[1].pub_align.reset
+    assert mix.voices[1].iso_align.tail.samples[0] == 0.8f32
+    assert mix.voices[1].guests[0].private.pcm[0] == 0.7f32
+    for x in mix.voices[1].guests[0].public.pcm { assert x == 0.0f32 }
+}
+
+test "VST demand mask includes audible voices and sidechain keys and excludes off-scene or muted voices" {
+    let raw = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":2},"sources":[{"id":"new","kind":"media","files":["/n.wav"],"audio_filters":[{"id":"fn","kind":"vst3","plugin":"/fx.vst3"}]},{"id":"key","kind":"media","files":["/k.wav"],"audio_filters":[{"id":"fk","kind":"vst3","plugin":"/fx.vst3"}]},{"id":"a","kind":"media","files":["/a.wav"],"audio_filters":[{"id":"fa","kind":"vst3","plugin":"/fx.vst3","sidechain_source":"key"}]},{"id":"old","kind":"media","files":["/o.wav"],"audio_filters":[{"id":"fo","kind":"vst3","plugin":"/fx.vst3"}]},{"id":"mut","kind":"media","files":["/m.wav"],"audio":{"muted":true},"audio_filters":[{"id":"fm","kind":"vst3","plugin":"/fx.vst3"}]}],"scenes":[{"id":"s1","items":[{"source":"new"},{"source":"a"},{"source":"mut"}]},{"id":"s2","items":[{"source":"old"},{"source":"a"}]}],"active_scene":"s1","recording":{"program":{"audio":["new","a","old","mut"]}}}"#
+    let s = isocast.proto.parse_setup(raw)?
+    let m = mixer(s, [], 0)?
+    let d = Demand { epoch: 1, running: true, record: true }
+    sound_controls(mut d, isocast.control.Controller.new(s), [])
+    // Slots: 0=new, 1=key (via a's sidechain), 2=a, 3=old (off-scene), 4=mut (muted).
+    assert vst_bus_demand_mask(m, d, 0, true) == 0b00111u32
+    assert vst_bus_demand_mask(m, d, 0, false) == 0u32
+    assert vst_bus_demand_mask(m, d, 5, true) == 0u32
+}
+
+test "device demand stays open for muted sidechains while capture floor blocks pre-promotion offset history" {
+    let raw_off = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"cam","kind":"test_pattern","iso":true},{"id":"mic","kind":"microphone","audio":{"monitor":"off","offset_ms":5000},"audio_filters":[{"kind":"t/echo"}]},{"id":"duck","kind":"tone","audio":{"follow_scene":true},"audio_filters":[{"kind":"compressor","sidechain_source":"mic"}]}],"scenes":[{"id":"s1","items":[]},{"id":"s2","items":[{"source":"duck"}]}],"active_scene":"s1","recording":{"program":{"audio":["duck"]},"iso":{"enabled":true,"audio":["mic"]}}}"#
+    let raw_prom = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"cam","kind":"test_pattern","iso":true},{"id":"mic","kind":"microphone","audio":{"monitor":"off","offset_ms":5000},"audio_filters":[{"kind":"t/echo"}]},{"id":"duck","kind":"tone","audio":{"follow_scene":true},"audio_filters":[{"kind":"compressor","sidechain_source":"mic"}]}],"scenes":[{"id":"s1","items":[]},{"id":"s2","items":[{"source":"duck"}]}],"active_scene":"s1","recording":{"program":{"audio":["duck","mic"]},"iso":{"enabled":true,"audio":["mic"]}}}"#
+    let raw_muted_ptt = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"mic","kind":"microphone","audio":{"muted":true}},{"id":"music","kind":"tone","audio_filters":[{"kind":"compressor","sidechain_source":"mic"}]}],"recording":{"program":{"audio":["music"]}}}"#
+    let s_off = isocast.proto.parse_setup(raw_off)?
+    let s_prom = isocast.proto.parse_setup(raw_prom)?
+    let s_ptt = isocast.proto.parse_setup(raw_muted_ptt)?
+    // Startup-muted sidechain-only mic keeps its capture port open for push-to-talk.
+    assert audio_ports(s_ptt, []).len() == 1
+    let d_ptt = Demand { epoch: 1, running: true, record: true }
+    sound_controls(mut d_ptt, isocast.control.Controller.new(s_ptt), [])
+    assert !d_ptt.sounds[0].key
+    d_ptt.sounds[0].gain = 1.0f32
+    resolve_audible_keys(mut d_ptt, s_ptt, [], false)
+    assert d_ptt.sounds[0].key
+
+    // Off-scene follow_scene consumer does not activate key or Wasm demand.
+    let spec = WasmSpec { source: "mic", source_sig: "mic", path: "sources[0].audio_filters[0]", kind: "t/echo",
+        id: "0", order: 0, owner: "t", generation: 1, grant: isocast.proto.object([]),
+        definition: isocast.proto.object([]), given: isocast.proto.object([]), iso: false }
+    let d_off = Demand { wasm: 1, epoch: 1, running: true, record: true }
+    sound_controls(mut d_off, isocast.control.Controller.new(s_off), [spec.clone()])
+    assert !d_off.sounds[0].key && !d_off.sounds[0].active
+
+    provide { Host.Disabled, audiograph.AudioIo.Disabled } {
+        let ports = Vec.new_linear<Endpoint>()
+        defer close_audio(move ports)
+        let pair = input_pair(48000, 1, 300000, true)?
+        // Capture loud samples at t = 1 s (48000..48512) before promotion.
+        let loud = audiograph.Block { samples: [0.5f32; 256] }
+        for bi in 0i64..4 {
+            capture_block(mut pair, audiograph.TimedBlock { pts: (48000i64 + bi * 128) * 2940, audio: loud.clone() }, 0, 0, false)?
+        }
+        ports.push_linear(Endpoint { spec: SoundPort { id: "mic", kind: "microphone", query: "", isolated: true }, pcm: .Some(pair), state: 1 })
+
+        let mix = mixer(s_off, [], 0)?
+        let air = mixer(s_off, [], 0)?
+        let clean = mixer(s_off, [], 0)?
+        let voices = mixer(s_off, [], 0)?
+        let pub_feed = mixer(s_off, [], 0)?; pub_feed.wasm_role = 1
+        assert !wasm_demand(mix, s_off, d_off, true, false, false, [], 30).pub_sources.contains("mic")
+
+        sync_capture_floors(mut mix, mut air, mut clean, mut voices, mut pub_feed, d_off, true, 48000)
+        // Promote mic at t = 3 s (144000).
+        let d_prom = Demand { wasm: 1, epoch: 1, running: true, record: true }
+        sound_controls(mut d_prom, isocast.control.Controller.new(s_prom), [spec.clone()])
+        sync_capture_floors(mut mix, mut air, mut clean, mut voices, mut pub_feed, d_prom, true, 144000)
+        assert d_prom.sounds[0].isolated && mix.privacy.voice_capture_floor[0] == 144000 && pub_feed.privacy.voice_capture_floor[0] == 144000
+
+        // At presentation t = 6 s (288000), offset +5 s reads capture t = 1 s (48000 < 144000):
+        // blocked on mix and pub_feed, preserved on private ISO.
+        mix.cursor = 288256
+        pub_feed.cursor = 288256
+        source_voice_block(mut mix, 0, d_prom, ports, true, true, false, false, .None)?
+        source_voice_block(mut pub_feed, 0, d_prom, ports, true, false, false, false, .None)?
+        assert !mix.voices[0].audible && !pub_feed.voices[0].audible
+        assert mix.voices[0].raw.samples[0] == 0.0f32 && pub_feed.voices[0].raw.samples[0] == 0.0f32
+        assert mix.voices[0].iso_raw.samples[0] > 0.4f32
+
+        // Capture post-promotion samples at t = 3.5 s (168000..168512); at t = 8.5 s they are allowed.
+        if ports[0].pcm.take() is .Some(p2) {
+            for bi in 0i64..4 {
+                capture_block(mut p2, audiograph.TimedBlock { pts: (168000i64 + bi * 128) * 2940, audio: loud.clone() }, 0, 0, false)?
+            }
+            ports[0].pcm = .Some(p2)
+        }
+        mix.cursor = 408256
+        pub_feed.cursor = 408256
+        source_voice_block(mut mix, 0, d_prom, ports, true, true, false, false, .None)?
+        source_voice_block(mut pub_feed, 0, d_prom, ports, true, false, false, false, .None)?
+        assert mix.voices[0].audible && pub_feed.voices[0].audible
+        assert mix.voices[0].raw.samples[0] > 0.4f32 && pub_feed.voices[0].raw.samples[0] > 0.4f32
+    }
+}
+
+test "Wasm keeps warm VM across idle scene return and pause resume, and resets on key or monitor promotion" {
+    let raw_scene = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":60},"sources":[{"id":"mic","kind":"microphone","audio":{"follow_scene":true,"monitor":"off"},"audio_filters":[{"kind":"t/echo"}]}],"scenes":[{"id":"on","items":[{"source":"mic"}]},{"id":"off","items":[]}],"active_scene":"on","recording":{"program":{"audio":["mic"]}}}"#
+    let raw_key = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":60},"sources":[{"id":"private","kind":"microphone","audio":{"monitor":"off"},"audio_filters":[{"kind":"t/echo"}]},{"id":"music","kind":"tone","audio_filters":[{"kind":"compressor","sidechain_source":"private"}]}],"recording":{"program":{"audio":["music"]}}}"#
+    let raw_prom = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":60},"sources":[{"id":"private","kind":"microphone","audio":{"monitor":"off"},"audio_filters":[{"kind":"t/echo"}]},{"id":"music","kind":"tone","audio_filters":[{"kind":"compressor","sidechain_source":"private"}]}],"recording":{"program":{"audio":["music","private"]}}}"#
+    let raw_dorm = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":60},"sources":[{"id":"private","kind":"microphone","audio":{"monitor":"off"},"audio_filters":[{"kind":"t/echo"}]},{"id":"idle","kind":"tone","audio":{"muted":true,"monitor":"off"},"audio_filters":[{"kind":"compressor","sidechain_source":"private"}]}],"recording":{"program":{"audio":[]}}}"#
+    let s_sc = isocast.proto.parse_setup(raw_scene)?
+    let spec_mic = WasmSpec { source: "mic", source_sig: "mic", path: "sources[0].audio_filters[0]", kind: "t/echo",
+        id: "0", order: 0, owner: "t", generation: 1, grant: isocast.proto.object([]),
+        definition: isocast.proto.object([]), given: isocast.proto.object([]), iso: false }
+    let bus = wasm_bus()
+    defer free_wasm(move bus)
+    let m_sc = mixer(s_sc, [], 0)?
+    let c_sc = isocast.control.Controller.new(s_sc)
+    let d_sc = Demand { wasm: 1, epoch: 1, running: true, record: true }
+    sound_controls(mut d_sc, c_sc, [spec_mic.clone()])
+    update_monitor_privacy(bus, m_sc, d_sc, true, false, false)
+    let gen0 = bus.media.with { mut ms =>
+        ms.voices[0].pub_primed = true
+        assert ms.voices[0].ever_direct && !ms.voices[0].was_non_direct
+        ms.voices[0].priv_gen
+    }
+    // Off-scene with no monitor/key consumers, then return: priv_gen stays unchanged.
+    c_sc.scene = "off"
+    sound_controls(mut d_sc, c_sc, [spec_mic.clone()])
+    update_monitor_privacy(bus, m_sc, d_sc, true, false, false)
+    c_sc.scene = "on"
+    sound_controls(mut d_sc, c_sc, [spec_mic.clone()])
+    update_monitor_privacy(bus, m_sc, d_sc, true, false, false)
+    assert (bus.media.with { ms => ms.voices[0].priv_gen }) == gen0
+
+    // Recording-only pause (disk=false, live=false, listening=false), then resume: priv_gen stays unchanged.
+    update_monitor_privacy(bus, m_sc, d_sc, false, false, false)
+    update_monitor_privacy(bus, m_sc, d_sc, true, false, false)
+    assert (bus.media.with { ms => ms.voices[0].priv_gen }) == gen0
+
+    // Dormant muted/unrouted consumer: key=false and zero Wasm demand.
+    let s_dorm = isocast.proto.parse_setup(raw_dorm)?
+    let spec_p = WasmSpec { source: "private", source_sig: "mic", path: "sources[0].audio_filters[0]", kind: "t/echo",
+        id: "0", order: 0, owner: "t", generation: 1, grant: isocast.proto.object([]),
+        definition: isocast.proto.object([]), given: isocast.proto.object([]), iso: false }
+    let m_dorm = mixer(s_dorm, [], 0)?
+    let d_dorm = Demand { wasm: 1, epoch: 1, running: true, record: true }
+    sound_controls(mut d_dorm, isocast.control.Controller.new(s_dorm), [spec_p.clone()])
+    assert !d_dorm.sounds[0].key && !wasm_demand(m_dorm, s_dorm, d_dorm, true, false, false, [], 60).pub_sources.contains("private")
+
+    // Audible key-only consumer demands Wasm, and promoting to direct program bumps priv_gen.
+    let s_key = isocast.proto.parse_setup(raw_key)?
+    let s_prom = isocast.proto.parse_setup(raw_prom)?
+    let m_key = mixer(s_key, [], 0)?
+    let d_key = Demand { wasm: 1, epoch: 1, running: true, record: true }
+    sound_controls(mut d_key, isocast.control.Controller.new(s_key), [spec_p.clone()])
+    assert d_key.sounds[0].key && wasm_demand(m_key, s_key, d_key, true, false, false, [], 60).pub_sources.contains("private")
+    let bus2 = wasm_bus()
+    defer free_wasm(move bus2)
+    update_monitor_privacy(bus2, m_key, d_key, true, false, false)
+    let gen_key = bus2.media.with { ms => assert ms.voices[0].was_non_direct && !ms.voices[0].ever_direct; ms.voices[0].priv_gen }
+    let m_prom = mixer(s_prom, [], 0)?
+    let d_prom = Demand { wasm: 1, epoch: 1, running: true, record: true }
+    sound_controls(mut d_prom, isocast.control.Controller.new(s_prom), [spec_p.clone()])
+    update_monitor_privacy(bus2, m_prom, d_prom, true, false, false)
+    let gen_dir = bus2.media.with { ms => assert !ms.voices[0].was_non_direct && ms.voices[0].ever_direct; ms.voices[0].priv_gen }
+    assert gen_dir != gen_key
+
+    // Delayed-scene retargeting keeps a Wasm-only key required by the held old scene.
+    let raw_ret = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":60},"sources":[{"id":"mic","kind":"microphone"},{"id":"music","kind":"tone","audio":{"follow_scene":true},"audio_filters":[{"kind":"t/duck","sidechain_source":"mic"}]}],"scenes":[{"id":"old","items":[{"source":"music"}]},{"id":"new","items":[]}],"active_scene":"new","recording":{"program":{"audio":["music"]}}}"#
+    let s_ret = isocast.proto.parse_setup(raw_ret)?
+    let sp_duck = WasmSpec { source: "music", source_sig: "t", path: "sources[1].audio_filters[0]", kind: "t/duck",
+        id: "0", order: 0, key: "mic", owner: "t", generation: 1, grant: isocast.proto.object([]),
+        definition: isocast.proto.object([]), given: isocast.proto.object([]), iso: false }
+    let d_ret = Demand { wasm: 1, epoch: 1, running: true, record: true }
+    sound_controls(mut d_ret, isocast.control.Controller.new(s_ret), [sp_duck])
+    assert !d_ret.sounds[0].key && !d_ret.sounds[1].active
+    retarget_scene_sounds(mut d_ret, s_ret, "old")
+    resolve_retarget_keys(mut d_ret, s_ret, [("music", "mic")])
+    assert d_ret.sounds[1].active && d_ret.sounds[0].key
+}
+
+test "built-in filters with memory reset on first direct public exposure while private ISO stays independent" {
+    let raw_key = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"mic","kind":"microphone","audio_filters":[{"kind":"noise_gate","attack_ms":1,"hold_ms":1000},{"kind":"noise_suppression"}]},{"id":"music","kind":"tone","audio_filters":[{"kind":"compressor","sidechain_source":"mic"}]}],"recording":{"program":{"audio":["music"]},"iso":{"enabled":true,"filtered":true,"audio":["mic"]}}}"#
+    let raw_pub = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"mic","kind":"microphone","audio_filters":[{"kind":"noise_gate","attack_ms":1,"hold_ms":1000},{"kind":"noise_suppression"}]},{"id":"music","kind":"tone","audio_filters":[{"kind":"compressor","sidechain_source":"mic"}]}],"recording":{"program":{"audio":["music","mic"]},"iso":{"enabled":true,"filtered":true,"audio":["mic"]}}}"#
+    let s_key = isocast.proto.parse_setup(raw_key)?
+    let s_pub = isocast.proto.parse_setup(raw_pub)?
+    provide { Host.Disabled, reactor.Reactor.Disabled, audiograph.AudioIo.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let cf = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move cf)
+        let b = bridge(io.waker(), cf)?
+        defer release_bridge(move b)
+        let m = mixer(s_key, [], 0)?
+        let d_key = Demand { epoch: 1 }
+        sound_controls(mut d_key, isocast.control.Controller.new(s_key), [])
+        assert d_key.sounds[0].key && !d_key.sounds[0].active
+
+        for q in 0u64..16 {
+            m.cursor = q * 128
+            for k in 0u64..128 {
+                let s = (0.5 * std.f64.sin((q * 128 + k).to_f64() * 2.0 * std.f64.PI * 1000.0 / 48000.0)).to_f32()
+                m.voices[0].raw.samples[k] = s
+                m.voices[0].raw.samples[128 + k] = s
+                m.voices[0].iso_raw.samples[k] = s
+                m.voices[0].iso_raw.samples[128 + k] = s
+            }
+            m.voices[0].audible = true
+            m.voices[0].processed = false
+            m.voices[1].raw.samples = [0.5f32; 256]
+            m.voices[1].audible = true
+            m.voices[1].processed = false
+            let _ = inserts(b, mut m, 0, d_key, 5)
+            let _ = mix_block(b, mut m, 1, d_key, 0)
+        }
+        assert m.privacy.voice_was_indirect[0]
+
+        let d_pub = Demand { epoch: 1 }
+        sound_controls(mut d_pub, isocast.control.Controller.new(s_pub), [])
+        assert d_pub.sounds[0].active
+        m.voices[0].raw = audiograph.Block.silence()
+        m.voices[0].iso_raw.samples = [0.001f32; 256]
+        m.voices[0].audible = true
+        m.voices[0].processed = false
+        let pub_out = mix_block(b, mut m, 0, d_pub, 0)
+        for sample in pub_out.samples { assert sample == 0.0f32 }
+        let iso_out = inserts(b, mut m, 0, d_pub, 5)
+        let iso_peak = 0.0f32
+        for sample in iso_out.samples { iso_peak = std.num.max(iso_peak, sample.abs()) }
+        assert iso_peak > 0.05f32
+    }
+}

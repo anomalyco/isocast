@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -9,6 +11,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include <linux/videodev2.h>
@@ -16,6 +19,7 @@
 
 enum { SOURCE = -1, CONFIG = -2, OVERFLOW = -3, DISABLED = -4 };
 enum { NV12 = 1, BGRA = 2, NODES = 64, SLOTS = 32, BUFFERS = 4, TICKS = 141120000 };
+enum { KIND_OTHER = 0, KIND_BUILT_IN = 1, KIND_EXTERNAL = 2, KIND_VIRTUAL = 3 };
 #define TYPE V4L2_BUF_TYPE_VIDEO_CAPTURE
 #define MEMORY V4L2_MEMORY_MMAP
 
@@ -23,8 +27,8 @@ typedef struct {
     uint32_t width, height, num, den, fourcc, output;
     uint32_t max_width, max_height, step_width, step_height;
     uint32_t min_num, min_den, step_num, step_den;
-    uint32_t flags, id_len, name_len;
-    char uid[64], name[64];
+    uint32_t flags, kind, id_len, name_len, model_len, mfg_len, node_len;
+    char uid[256], name[64], model[128], mfg[128], node[64];
 } Device;
 typedef struct {
     uint64_t token, epoch;
@@ -43,7 +47,7 @@ static int control(int fd, unsigned long op, void *arg) {
     return rc;
 }
 
-static size_t path(char *dst, unsigned i) {
+static size_t node_path(char *dst, unsigned i) {
     size_t n = sizeof("/dev/video") - 1;
     memcpy(dst, "/dev/video", n);
     if (i >= 10) dst[n++] = (char)('0' + i/10);
@@ -53,6 +57,8 @@ static size_t path(char *dst, unsigned i) {
 }
 
 static bool camera(int fd, struct v4l2_capability *cap) {
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISCHR(st.st_mode)) return false;
     if (control(fd, VIDIOC_QUERYCAP, cap)) return false;
     uint32_t mask = cap->capabilities & V4L2_CAP_DEVICE_CAPS ? cap->device_caps : cap->capabilities;
     return (mask & V4L2_CAP_VIDEO_CAPTURE) && (mask & V4L2_CAP_STREAMING);
@@ -62,22 +68,121 @@ uint32_t blood_v4l2_permission_status(void) {
     char name[64];
     uint32_t status = 0;
     for (unsigned i = 0; i < NODES; ++i) {
-        path(name, i);
+        node_path(name, i);
         if (!access(name, R_OK | W_OK)) return 1;
         if (errno == EACCES || errno == EPERM) status = 2;
     }
     return status;
 }
 
+static bool is_mjpeg(uint32_t fmt) {
+    return fmt == V4L2_PIX_FMT_MJPEG || fmt == V4L2_PIX_FMT_JPEG;
+}
+
 static uint32_t output(uint32_t fmt) {
     if (fmt == V4L2_PIX_FMT_NV12 || fmt == V4L2_PIX_FMT_YUYV) return NV12;
-    if (fmt == V4L2_PIX_FMT_BGR24 || fmt == V4L2_PIX_FMT_RGB24) return BGRA;
+    if (fmt == V4L2_PIX_FMT_BGR24 || fmt == V4L2_PIX_FMT_RGB24 || is_mjpeg(fmt)) return BGRA;
     return 0;
 }
 
 static bool valid(struct v4l2_fract f) { return f.numerator && f.denominator; }
 
-static int intervals(int fd, Device d, struct v4l2_fract fallback, Device *rows, size_t cap, int n) {
+static size_t read_sysfs_attr(unsigned idx, const char *attr, char *dst, size_t cap) {
+    char p[160];
+    size_t n = sizeof("/sys/class/video4linux/video") - 1;
+    memcpy(p, "/sys/class/video4linux/video", n);
+    if (idx >= 10) p[n++] = (char)('0' + idx/10);
+    p[n++] = (char)('0' + idx%10);
+    const char *mid = "/device/../";
+    size_t ml = strlen(mid), al = strlen(attr);
+    if (n + ml + al + 1 > sizeof(p)) return 0;
+    memcpy(p + n, mid, ml); n += ml;
+    memcpy(p + n, attr, al); n += al;
+    p[n] = 0;
+    int fd = open(p, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return 0;
+    char buf[260];
+    ssize_t got = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (got <= 0) return 0;
+    size_t start = 0, end = (size_t)got;
+    while (start < end && (buf[start] == ' ' || buf[start] == '\t' || buf[start] == '\r' || buf[start] == '\n')) ++start;
+    while (end > start && (buf[end - 1] == ' ' || buf[end - 1] == '\t' || buf[end - 1] == '\r' || buf[end - 1] == '\n')) --end;
+    size_t len = end - start;
+    if (!len || len > 256) return 0;
+    if (len >= cap) len = cap - 1;
+    memcpy(dst, buf + start, len);
+    dst[len] = 0;
+    return len;
+}
+
+static uint32_t classify_kind(unsigned idx, const char *driver, const char *bus) {
+    if (strstr(driver, "loopback") || strstr(bus, "v4l2loopback")) return KIND_VIRTUAL;
+    char rem[32];
+    if (read_sysfs_attr(idx, "removable", rem, sizeof(rem)) > 0) {
+        if (!strcmp(rem, "fixed")) return KIND_BUILT_IN;
+        if (!strcmp(rem, "removable")) return KIND_EXTERNAL;
+    }
+    if (!strncmp(bus, "usb", 3)) return KIND_EXTERNAL;
+    return KIND_OTHER;
+}
+
+/* Map each /dev/videoN to its lexicographically smallest /dev/v4l/by-id link, if any. */
+static void collect_stable_ids(char stable[NODES][256]) {
+    memset(stable, 0, sizeof(char) * NODES * 256);
+    DIR *dir = opendir("/dev/v4l/by-id");
+    if (!dir) return;
+    struct dirent *ent;
+    unsigned seen = 0;
+    while ((ent = readdir(dir)) && seen < 1024) {
+        if (ent->d_name[0] == '.') continue;
+        ++seen;
+        char link[300];
+        size_t pre = sizeof("/dev/v4l/by-id/") - 1;
+        size_t nl = strnlen(ent->d_name, 240);
+        if (pre + nl >= 256) continue;
+        memcpy(link, "/dev/v4l/by-id/", pre);
+        memcpy(link + pre, ent->d_name, nl);
+        link[pre + nl] = 0;
+        char resolved[PATH_MAX];
+        if (!realpath(link, resolved)) continue;
+        for (unsigned i = 0; i < NODES; ++i) {
+            char expected[64];
+            node_path(expected, i);
+            if (!strcmp(resolved, expected)) {
+                if (!stable[i][0] || strcmp(link, stable[i]) < 0) {
+                    memcpy(stable[i], link, pre + nl + 1);
+                }
+                break;
+            }
+        }
+    }
+    closedir(dir);
+}
+
+static bool resolve_device_node(const uint8_t *uid, size_t len, char out[64]) {
+    if (!uid || !len || len >= 256) return false;
+    for (unsigned i = 0; i < NODES; ++i) {
+        if (node_path(out, i) == len && !memcmp(out, uid, len)) return true;
+    }
+    const char *pre = "/dev/v4l/by-id/";
+    size_t pl = strlen(pre);
+    if (len <= pl || memcmp(uid, pre, pl)) return false;
+    for (size_t i = pl; i < len; ++i) {
+        if (uid[i] == '/' || uid[i] == 0) return false;
+    }
+    char link[256];
+    memcpy(link, uid, len);
+    link[len] = 0;
+    char resolved[PATH_MAX];
+    if (!realpath(link, resolved)) return false;
+    for (unsigned i = 0; i < NODES; ++i) {
+        if (node_path(out, i) == strlen(resolved) && !strcmp(out, resolved)) return true;
+    }
+    return false;
+}
+
+static int intervals(int fd, Device d, struct v4l2_fract fallback, bool has_fallback, Device *rows, size_t cap, int n) {
     if (!d.width || !d.height) return n;
     struct v4l2_frmivalenum f = { .pixel_format = d.fourcc, .width = d.width, .height = d.height };
     for (f.index = 0; f.index < 1024; ++f.index) {
@@ -92,6 +197,12 @@ static int intervals(int fd, Device d, struct v4l2_fract fallback, Device *rows,
         d.den = fast.numerator;
         d.min_num = slow.denominator;
         d.min_den = slow.numerator;
+        d.step_num = 0;
+        d.step_den = 0;
+        /* Bit 1 marks unknown interval (e.g. v4l2loopback); bit 2 marks range. */
+        d.flags &= ~6u;
+        if (!found && !has_fallback) d.flags |= 2u;
+        else if (found && !discrete) d.flags |= 4u;
         if (found && f.type == V4L2_FRMIVAL_TYPE_STEPWISE) {
             d.step_num = f.stepwise.step.numerator;
             d.step_den = f.stepwise.step.denominator;
@@ -106,13 +217,13 @@ static int intervals(int fd, Device d, struct v4l2_fract fallback, Device *rows,
 static int modes(int fd, Device d, Device *rows, size_t cap, int n) {
     struct v4l2_streamparm p = { .type = TYPE };
     struct v4l2_fract fallback = { 1, 30 };
-    if (!control(fd, VIDIOC_G_PARM, &p) && valid(p.parm.capture.timeperframe))
-        fallback = p.parm.capture.timeperframe;
+    bool has_fallback = !control(fd, VIDIOC_G_PARM, &p) && valid(p.parm.capture.timeperframe);
+    if (has_fallback) fallback = p.parm.capture.timeperframe;
     struct v4l2_fmtdesc fmt = { .type = TYPE };
     for (; fmt.index < 256 && !control(fd, VIDIOC_ENUM_FMT, &fmt); ++fmt.index) {
         d.fourcc = fmt.pixelformat;
         d.output = output(d.fourcc);
-        if (!d.output && d.fourcc != V4L2_PIX_FMT_MJPEG) continue;
+        if (!d.output) continue;
         struct v4l2_frmsizeenum sz = { .pixel_format = d.fourcc };
         for (; sz.index < 4096; ++sz.index) {
             bool found = control(fd, VIDIOC_ENUM_FRAMESIZES, &sz) == 0;
@@ -134,7 +245,7 @@ static int modes(int fd, Device d, Device *rows, size_t cap, int n) {
                 d.step_width = sz.stepwise.step_width;
                 d.step_height = sz.stepwise.step_height;
             }
-            n = intervals(fd, d, fallback, rows, cap, n);
+            n = intervals(fd, d, fallback, has_fallback, rows, cap, n);
             if (n < 0) return n;
             if (!found || sz.type != V4L2_FRMSIZE_TYPE_DISCRETE) break;
         }
@@ -143,16 +254,36 @@ static int modes(int fd, Device d, Device *rows, size_t cap, int n) {
 }
 
 int32_t blood_v4l2_list_devices(Device *rows, size_t cap) {
+    char stable[NODES][256];
+    collect_stable_ids(stable);
     int n = 0;
     for (unsigned i = 0; i < NODES; ++i) {
-        Device d = { .flags = n == 0 };
-        d.id_len = path(d.uid, i);
-        int fd = open(d.uid, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+        char devnode[64];
+        size_t nl = node_path(devnode, i);
+        int fd = open(devnode, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
         if (fd < 0) continue;
         struct v4l2_capability info = {0};
         if (camera(fd, &info)) {
-            d.name_len = strnlen((const char *)info.card, sizeof(info.card));
+            Device d = { .flags = n == 0 ? 1u : 0u };
+            d.node_len = (uint32_t)(nl < sizeof(d.node) ? nl : sizeof(d.node));
+            memcpy(d.node, devnode, d.node_len);
+            if (stable[i][0]) {
+                d.id_len = (uint32_t)strnlen(stable[i], sizeof(d.uid));
+                memcpy(d.uid, stable[i], d.id_len);
+            } else {
+                d.id_len = (uint32_t)nl;
+                memcpy(d.uid, devnode, nl);
+            }
+            d.name_len = (uint32_t)strnlen((const char *)info.card, sizeof(info.card));
             memcpy(d.name, info.card, d.name_len);
+            char driver[20] = {0}, bus[36] = {0};
+            memcpy(driver, info.driver, sizeof(info.driver));
+            memcpy(bus, info.bus_info, sizeof(info.bus_info));
+            d.kind = classify_kind(i, driver, bus);
+            /* Leave model empty when sysfs product is absent so a generic kernel
+             * driver name like "uvcvideo" cannot cross-match an unrelated camera. */
+            d.model_len = (uint32_t)read_sysfs_attr(i, "product", d.model, sizeof(d.model));
+            d.mfg_len = (uint32_t)read_sysfs_attr(i, "manufacturer", d.mfg, sizeof(d.mfg));
             n = modes(fd, d, rows, cap, n);
         }
         close(fd);
@@ -212,8 +343,8 @@ typedef struct {
 typedef struct {
     int fd;
     uint32_t width, height, fmt, stride, count, limit, last_sequence;
-    uint64_t epoch;
-    int64_t duration;
+    uint64_t epoch, cut_gen;
+    int64_t duration, last_dq_pts;
     uint16_t bank;
     bool allocated, imported, streaming, paused, gap, seen, notified;
     Buffer buffers[BUFFERS];
@@ -287,26 +418,48 @@ static void dispose(Camera *c) {
     free(c);
 }
 
-static bool configure(Camera *c, uint32_t w, uint32_t h, uint32_t out, uint32_t num, uint32_t den) {
-    const uint32_t formats[] = { V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_YUYV,
-                                 V4L2_PIX_FMT_BGR24, V4L2_PIX_FMT_RGB24 };
-    for (unsigned i = 0; i < 4; ++i) {
-        if (output(formats[i]) != out) continue;
+static bool apply_format(Camera *c, uint32_t w, uint32_t h, uint32_t want_fourcc, uint32_t out,
+                         bool allow_mjpeg, uint32_t num, uint32_t den) {
+    uint32_t candidates[6];
+    unsigned ncand = 0;
+    if (want_fourcc) {
+        if (!allow_mjpeg && is_mjpeg(want_fourcc)) return false;
+        candidates[ncand++] = want_fourcc;
+    } else {
+        const uint32_t all[] = { V4L2_PIX_FMT_YUYV, V4L2_PIX_FMT_NV12,
+                                 V4L2_PIX_FMT_BGR24, V4L2_PIX_FMT_RGB24,
+                                 V4L2_PIX_FMT_MJPEG, V4L2_PIX_FMT_JPEG };
+        for (unsigned i = 0; i < 6; ++i) {
+            if (!allow_mjpeg && is_mjpeg(all[i])) continue;
+            if (!out || output(all[i]) == out) candidates[ncand++] = all[i];
+        }
+    }
+    for (unsigned i = 0; i < ncand; ++i) {
         struct v4l2_format f = { .type = TYPE, .fmt.pix = { .width = w, .height = h,
-                                  .pixelformat = formats[i], .field = V4L2_FIELD_ANY } };
+                                  .pixelformat = candidates[i], .field = V4L2_FIELD_ANY } };
         struct v4l2_pix_format *p = &f.fmt.pix;
-        if (control(c->fd, VIDIOC_S_FMT, &f) || p->width != w || p->height != h ||
-            output(p->pixelformat) != out) continue;
+        if (control(c->fd, VIDIOC_S_FMT, &f)) continue;
+        uint32_t got_out = output(p->pixelformat);
+        if (!got_out || !p->width || !p->height || p->width > 16384 || p->height > 16384) continue;
+        if (!allow_mjpeg && is_mjpeg(p->pixelformat)) continue;
+        if (want_fourcc == 0 && (p->width != w || p->height != h || (out && got_out != out))) continue;
+        /* Both NV12 and YUYV publish into an NV12 dmabuf bank, requiring even width and height. */
+        if ((p->pixelformat == V4L2_PIX_FMT_NV12 || p->pixelformat == V4L2_PIX_FMT_YUYV) &&
+            ((p->width | p->height) & 1)) continue;
         c->fmt = p->pixelformat;
-        c->width = w;
-        c->height = h;
-        uint32_t row = w * (out == BGRA ? 3 : c->fmt == V4L2_PIX_FMT_YUYV ? 2 : 1);
-        c->stride = p->bytesperline ? p->bytesperline : row;
-        if (c->stride < row || (uint64_t)c->stride * h > UINT32_MAX) return false;
-        if (c->fmt != V4L2_PIX_FMT_NV12) {
-            size_t pixels = (size_t)w*h;
-            c->converted = malloc(out == BGRA ? pixels*4 : pixels*3/2);
-            if (!c->converted) return false;
+        c->width = p->width;
+        c->height = p->height;
+        if (is_mjpeg(c->fmt)) {
+            c->stride = 0;
+        } else {
+            uint32_t row = c->width * (got_out == BGRA ? 3 : c->fmt == V4L2_PIX_FMT_YUYV ? 2 : 1);
+            c->stride = p->bytesperline ? p->bytesperline : row;
+            if (c->stride < row || (uint64_t)c->stride * c->height > UINT32_MAX) return false;
+            if (c->fmt != V4L2_PIX_FMT_NV12) {
+                size_t pixels = (size_t)c->width * c->height;
+                c->converted = malloc(got_out == BGRA ? pixels * 4 : pixels * 3 / 2);
+                if (!c->converted) return false;
+            }
         }
         struct v4l2_streamparm rate = { .type = TYPE };
         rate.parm.capture.timeperframe = (struct v4l2_fract){ den, num };
@@ -340,32 +493,39 @@ static bool allocate(Camera *c, uint16_t capacity) {
     return start(c);
 }
 
-int32_t blood_v4l2_open(const uint8_t *uid, size_t len, uint32_t w, uint32_t h, uint32_t num,
-                        uint32_t den, uint32_t out, uint16_t capacity, uint64_t epoch, uint64_t *key) {
+static int32_t open_impl(const uint8_t *uid, size_t len, uint32_t w, uint32_t h, uint32_t num,
+                         uint32_t den, uint32_t want_fourcc, uint32_t out, bool allow_mjpeg,
+                         uint16_t capacity, uint64_t epoch, uint32_t *out_fourcc,
+                         uint32_t *out_buf_len, uint64_t *key) {
     if (!uid || !key || !w || !h || w > 16384 || h > 16384 || !num || !den || !capacity ||
-        capacity > 64 || (out != NV12 && out != BGRA) || (out == NV12 && ((w | h) & 1))) return CONFIG;
+        capacity > 64 || (out != 0 && out != NV12 && out != BGRA)) return CONFIG;
+    if (want_fourcc == 0 && out == NV12 && ((w | h) & 1)) return CONFIG;
     char name[64];
-    unsigned i = 0;
-    while (i < NODES && (path(name, i) != len || memcmp(name, uid, len))) ++i;
-    if (i == NODES) return SOURCE;
+    if (!resolve_device_node(uid, len, name)) return SOURCE;
     Camera *c = calloc(1, sizeof(*c));
     if (!c) return OVERFLOW;
-    for (i = 0; i < BUFFERS; ++i) c->buffers[i].exported = -1;
+    for (unsigned i = 0; i < BUFFERS; ++i) c->buffers[i].exported = -1;
     c->epoch = epoch;
     c->fd = open(name, O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
     int rc = c->fd < 0 && (errno == EACCES || errno == EPERM) ? DISABLED : SOURCE;
     struct v4l2_capability cap = {0};
     if (c->fd < 0 || !camera(c->fd, &cap)) goto fail;
     rc = CONFIG;
-    if (!configure(c, w, h, out, num, den)) goto fail;
+    if (!apply_format(c, w, h, want_fourcc, out, allow_mjpeg, num, den)) goto fail;
     rc = DISABLED;
     if (!allocate(c, capacity)) goto fail;
+    size_t max_len = 0;
+    for (unsigned i = 0; i < c->count; ++i) {
+        if (c->buffers[i].len > max_len) max_len = c->buffers[i].len;
+    }
     pthread_mutex_lock(&lock);
-    for (i = 0; i < SLOTS; ++i) {
+    for (unsigned i = 0; i < SLOTS; ++i) {
         Slot *s = &slots[i];
         if (s->camera || s->generation == UINT32_MAX || s->serial == UINT32_MAX) continue;
         c->bank = (uint16_t)(0xd400 + 2*i);
         s->camera = c;
+        if (out_fourcc) *out_fourcc = c->fmt;
+        if (out_buf_len) *out_buf_len = max_len > UINT32_MAX ? UINT32_MAX : (uint32_t)max_len;
         *key = (uint64_t)++s->generation << 32 | i;
         pthread_mutex_unlock(&lock);
         return 0;
@@ -375,6 +535,20 @@ int32_t blood_v4l2_open(const uint8_t *uid, size_t len, uint32_t w, uint32_t h, 
 fail:
     dispose(c);
     return rc;
+}
+
+int32_t blood_v4l2_open_mode(const uint8_t *uid, size_t len, uint32_t w, uint32_t h, uint32_t num,
+                             uint32_t den, uint32_t want_fourcc, uint32_t out, uint16_t capacity,
+                             uint64_t epoch, uint32_t *out_fourcc, uint32_t *out_buf_len, uint64_t *key) {
+    if (!out_fourcc || !out_buf_len) return CONFIG;
+    return open_impl(uid, len, w, h, num, den, want_fourcc, out, true, capacity, epoch,
+                     out_fourcc, out_buf_len, key);
+}
+
+int32_t blood_v4l2_open(const uint8_t *uid, size_t len, uint32_t w, uint32_t h, uint32_t num,
+                        uint32_t den, uint32_t out, uint16_t capacity, uint64_t epoch, uint64_t *key) {
+    /* Legacy open never selects MJPEG because blood_v4l2_poll only returns uncompressed frames. */
+    return open_impl(uid, len, w, h, num, den, 0, out, false, capacity, epoch, NULL, NULL, key);
 }
 
 /* Imported buffers stay dequeued until release. Use a distinct bank for
@@ -430,9 +604,19 @@ static int disconnected(Camera *c) {
     return 2;
 }
 
+static int64_t buffer_pts(Camera *c, const struct v4l2_buffer *q) {
+    int64_t pts = now();
+    if ((q->flags & V4L2_BUF_FLAG_TIMESTAMP_MASK) == V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC &&
+        q->timestamp.tv_sec > 0 && q->timestamp.tv_sec < INT64_MAX/TICKS &&
+        q->timestamp.tv_usec >= 0 && q->timestamp.tv_usec < 1000000)
+        pts = q->timestamp.tv_sec*(int64_t)TICKS + q->timestamp.tv_usec*(int64_t)TICKS/1000000;
+    if (pts <= c->health.last) { pts = c->health.last + 1; c->gap = true; }
+    return pts;
+}
+
 static int next(Camera *c, Slot *s, Sample *out) {
     if (c->health.offline) return disconnected(c);
-    if (c->paused || !c->streaming) return 0;
+    if (c->paused || !c->streaming || is_mjpeg(c->fmt)) return 0;
     unsigned i = 0;
     while (i < c->limit && c->leases[i].token) ++i;
     if (i == c->limit) return 0;
@@ -462,12 +646,7 @@ static int next(Camera *c, Slot *s, Sample *out) {
         c->gap = true;
         return bad ? 0 : OVERFLOW;
     }
-    int64_t pts = now();
-    if ((q.flags & V4L2_BUF_FLAG_TIMESTAMP_MASK) == V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC &&
-        q.timestamp.tv_sec > 0 && q.timestamp.tv_sec < INT64_MAX/TICKS &&
-        q.timestamp.tv_usec >= 0 && q.timestamp.tv_usec < 1000000)
-        pts = q.timestamp.tv_sec*(int64_t)TICKS + q.timestamp.tv_usec*(int64_t)TICKS/1000000;
-    if (pts <= c->health.last) { pts = c->health.last + 1; c->gap = true; }
+    int64_t pts = buffer_pts(c, &q);
     *out = (Sample){ c->leases[i].token, c->epoch, pts, c->duration, c->width, c->height, c->gap };
     c->health.captured++;
     c->health.last = pts;
@@ -481,6 +660,115 @@ int32_t blood_v4l2_poll(uint64_t key, Sample *out) {
     int rc = c && out ? next(c, &slots[(uint32_t)key], out) : SOURCE;
     pthread_mutex_unlock(&lock);
     return rc;
+}
+
+int32_t blood_v4l2_poll_mjpeg(uint64_t key, Sample *out, uint8_t *buf, size_t cap, size_t *out_len) {
+    pthread_mutex_lock(&lock);
+    Camera *c = lookup(key);
+    int rc = SOURCE;
+    if (c && out && buf && out_len) {
+        *out_len = 0;
+        if (c->health.offline) rc = disconnected(c);
+        else if (c->paused || !c->streaming || !is_mjpeg(c->fmt)) rc = 0;
+        else {
+            unsigned i = 0;
+            while (i < c->limit && c->leases[i].token) ++i;
+            if (i == c->limit) { rc = 0; }
+            else {
+                struct v4l2_buffer q = { .type = TYPE, .memory = MEMORY };
+                if (control(c->fd, VIDIOC_DQBUF, &q)) {
+                    if (errno == EAGAIN) rc = 0;
+                    else if (errno == EIO) { c->health.dropped++; c->gap = true; rc = 0; }
+                    else rc = disconnected(c);
+                } else if (q.index >= c->count || c->buffers[q.index].held) {
+                    rc = disconnected(c);
+                } else {
+                    Buffer *b = &c->buffers[q.index];
+                    if (c->seen && q.sequence != c->last_sequence + 1) {
+                        uint32_t missed = q.sequence - c->last_sequence - 1;
+                        if (missed < INT32_MAX) c->health.dropped += missed;
+                        c->gap = true;
+                    }
+                    c->seen = true;
+                    c->last_sequence = q.sequence;
+                    bool bad = (q.flags & V4L2_BUF_FLAG_ERROR) || !q.bytesused || q.bytesused > b->len || q.bytesused > cap;
+                    if (!bad) {
+                        memcpy(buf, b->addr, q.bytesused);
+                        *out_len = q.bytesused;
+                        int64_t pts = buffer_pts(c, &q);
+                        if (pts <= c->last_dq_pts) { pts = c->last_dq_pts + 1; c->gap = true; }
+                        c->last_dq_pts = pts;
+                        /* Carry cut_gen in Sample.token so async decoders can fence against cuts. */
+                        *out = (Sample){ c->cut_gen, c->epoch, pts, c->duration, c->width, c->height, c->gap };
+                        rc = 3;
+                    } else {
+                        c->health.dropped++;
+                        c->gap = true;
+                        rc = 0;
+                    }
+                    queue(c, q.index);
+                }
+            }
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    return rc;
+}
+
+int32_t blood_v4l2_publish_bgra(uint64_t key, const uint8_t *pixels, size_t len, uint32_t w, uint32_t h,
+                                int64_t pts, int64_t duration, uint32_t disc, uint64_t expected_gen, Sample *out) {
+    pthread_mutex_lock(&lock);
+    Camera *c = lookup(key);
+    int rc = SOURCE;
+    if (c && pixels && out) {
+        Slot *s = &slots[(uint32_t)key];
+        unsigned i = 0;
+        while (i < c->limit && c->leases[i].token) ++i;
+        if (!is_mjpeg(c->fmt) || !w || !h || w > 16384 || h > 16384 ||
+            (uint64_t)w * h > 67108864 || w != c->width || h != c->height ||
+            len < (size_t)w * h * 4) {
+            rc = CONFIG;
+        } else if (c->paused || c->health.offline || c->cut_gen != expected_gen ||
+                   (c->health.last > 0 && pts <= c->health.last)) {
+            rc = 0;
+        } else if (i == c->limit || s->serial == UINT32_MAX) {
+            rc = OVERFLOW;
+        } else {
+            if (!c->allocated) {
+                if (blood_dmabuf_alloc_bank(c->bank, c->limit, w, h, BLOOD_DRM_AR24)) {
+                    pthread_mutex_unlock(&lock);
+                    return OVERFLOW;
+                }
+                c->allocated = true;
+            }
+            uint64_t token = (uint64_t)c->bank << 48 | (uint64_t)i << 32 | ++s->serial;
+            if (blood_dmabuf_activate(token)) {
+                rc = OVERFLOW;
+            } else if (blood_dmabuf_write_plane(token, 0, pixels, (size_t)w * h * 4, w * 4)) {
+                blood_dmabuf_deactivate(token);
+                rc = OVERFLOW;
+            } else {
+                c->leases[i] = (Lease){ token, -1 };
+                *out = (Sample){ token, c->epoch, pts, duration, w, h, disc };
+                c->health.captured++;
+                c->health.last = pts;
+                c->gap = false;
+                rc = 1;
+            }
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    return rc;
+}
+
+int32_t blood_v4l2_note_drop(uint64_t key) {
+    pthread_mutex_lock(&lock);
+    Camera *c = lookup(key);
+    if (!c) { pthread_mutex_unlock(&lock); return SOURCE; }
+    c->health.dropped++;
+    c->gap = true;
+    pthread_mutex_unlock(&lock);
+    return 0;
 }
 
 int32_t blood_v4l2_release(uint64_t key, uint64_t token) {
@@ -537,6 +825,7 @@ static int change(uint64_t key, uint64_t value, bool pause) {
             stop(c);
             if (pause) c->paused = value != 0;
             else c->epoch = value;
+            ++c->cut_gen;
             if (!c->health.offline) start(c);
         }
         rc = c->health.offline ? DISABLED : 0;

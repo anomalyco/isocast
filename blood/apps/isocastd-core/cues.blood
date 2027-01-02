@@ -13,6 +13,8 @@ priv struct Shot {
     id: str, by: str, path: str, epoch: u64, scene: str, image: str = "",
     caller: isocast.proto.Caller = .LocalPerson { by: "local" },
     grant_gen: u64 = 0, parent: str = "",
+    covered: bool = false, demand_epoch: u64 = 0, snap_key: u64 = 0, error: str = "", retries: u32 = 0,
+    skipped: bool = false,
 }
 priv struct Plan {
     busy: bool = false, grant_epoch: u64 = 1, roots_dirty: bool = true,
@@ -129,8 +131,10 @@ priv fn cancel_cues_for_plugin(mut s: Server, plugin_id: str, reason: str) needs
     }
     s.plan.info = keep_info
     let keep_shots: Vec<Shot> = []
+    let cancel_keys: Vec<u64> = []
     for shot in s.shots {
         if shot.caller is .Plugin { id, .. } && id == plugin_id {
+            if shot.snap_key != 0 { cancel_keys.push(shot.snap_key) }
             let _ = s.plan.queue.record_outcome(shot.id, .Failed(reason.clone()))
             remember_cue(mut s.plan, isocast.proto.object([("id", isocast.proto.string(shot.id)),
                 ("by", isocast.proto.string(shot.by)), ("outcome", isocast.proto.string("cancelled")),
@@ -139,7 +143,11 @@ priv fn cancel_cues_for_plugin(mut s: Server, plugin_id: str, reason: str) needs
         } else { keep_shots.push(shot.clone()) }
     }
     s.shots = keep_shots
-    if changed { save_cues(s.book.dir, s.plan) ?? () }
+    for k in cancel_keys { cancel_file_snap(mut s, k) }
+    if changed {
+        save_cues(s.book.dir, s.plan) ?? ()
+        emit_cues_changed_now(mut s, "")
+    }
 }
 
 priv fn caller_revoked_reason(s: Server, caller: isocast.proto.Caller, grant_gen: u64) -> str {
@@ -184,9 +192,11 @@ priv fn prune_revoked_cues(mut s: Server) needs { std.sys.Fs, mediaio.Storage } 
     }
     s.plan.info = keep_info
     let keep_shots: Vec<Shot> = []
+    let cancel_keys: Vec<u64> = []
     for shot in s.shots {
         let why = caller_revoked_reason(s, shot.caller, shot.grant_gen)
         if !why.is_empty() {
+            if shot.snap_key != 0 { cancel_keys.push(shot.snap_key) }
             let _ = s.plan.queue.record_outcome(shot.id, .Failed(why.clone()))
             remember_cue(mut s.plan, isocast.proto.object([("id", isocast.proto.string(shot.id)),
                 ("by", isocast.proto.string(shot.by)), ("outcome", isocast.proto.string("cancelled")),
@@ -195,7 +205,11 @@ priv fn prune_revoked_cues(mut s: Server) needs { std.sys.Fs, mediaio.Storage } 
         } else { keep_shots.push(shot.clone()) }
     }
     s.shots = keep_shots
-    if changed { save_cues(s.book.dir, s.plan) ?? () }
+    for k in cancel_keys { cancel_file_snap(mut s, k) }
+    if changed {
+        save_cues(s.book.dir, s.plan) ?? ()
+        emit_cues_changed_now(mut s, "")
+    }
 }
 
 priv fn scene_label(setup: isocast.proto.Setup, id: str) -> str {
@@ -341,31 +355,15 @@ priv fn cue_rpc(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
     if name == "cue_list" { return cue_view(plan, s.ctl.setup, now) }
     if name == "overview" { return build_overview_reply(mut s, caller) }
     if name == "apply_checked" {
-        let patch = isocast.proto.get(p, "patch")
-        let full = isocast.proto.get(p, "setup")
-        if patch.is_null() == full.is_null() { fail isocast.proto.invalid("expected setup or patch") }
-        let doc = if full.is_null() {
-            let patched = isocast.proto.setup_patch(s.ctl.setup.raw, patch)
-            if patch.get_view("hotkeys") is .Some(v) && v.is_null() {
-                assigned(patched, "hotkeys", isocast.proto.object([]))
-            } else { patched }
-        } else { full.clone() }
-        let dry = isocast.proto.flag(p, "dry_run", false)
-        let result = isocast.control.apply_document(mut s.ctl, mut out, caller, doc, dry)?
-        let notes = isocast.proto.items(isocast.proto.get(result, "notes"))
-        if !s.room.source.is_empty() && s.ctl.session.is_some() {
-            for row in isocast.proto.items(isocast.proto.get(doc, "sources")) {
-                if isocast.proto.text(row, "id", "") == s.room.source && isocast.proto.text(row, "channel", "").ascii_lower_str() != s.room.channel {
-                    notes.push(isocast.proto.string("The chat channel is pinned until recording stops."))
-                }
-            }
-        }
-        return isocast.proto.merge_patch(result, isocast.proto.object([("levels", readings(s, false)), ("applied", isocast.proto.value(!dry)), ("notes", isocast.proto.array(notes)),
-            ("problems", isocast.proto.array(cue_problems(plan, isocast.proto.from_setup(doc)?)))]))
+        let req = isocast.proto.Request { method: "apply_checked", params: p.clone() }
+        return start_apply_checked(mut s, mut out, caller, req)?
     }
     if isocast.proto.text(p, "by", "").len() > 80 { fail isocast.proto.invalid("by: maximum 80 bytes") }
     let by = caller_author(s, caller, p)
     if name == "cue_set" {
+        if !(caller is .LocalPerson { .. }) {
+            let _ = restore_redacted_value(.Null, isocast.proto.get(p, "cues"), "cues", "")?
+        }
         let rows = isocast.proto.items(isocast.proto.get(p, "cues"))
         if rows.is_empty() || rows.len() > 64 { fail isocast.proto.invalid("cues: expected 1..64 cues") }
         let cues: Vec<isocast.cues.Cue> = []
@@ -402,10 +400,27 @@ priv fn cue_rpc(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
             cancelled.push(isocast.proto.object([("id", isocast.proto.string(info.id)), ("by", isocast.proto.string(by)), ("outcome", isocast.proto.string("cancelled"))]))
         }
         plan.info = keep
+        let keep_shots: Vec<Shot> = []
+        let cancel_keys: Vec<u64> = []
+        for shot in s.shots {
+            if !all && shot.id != id { keep_shots.push(shot.clone()); continue }
+            if shot.snap_key != 0 { cancel_keys.push(shot.snap_key) }
+            let _ = plan.queue.record_outcome(shot.id, .Failed("cancelled"))
+            cancelled.push(isocast.proto.object([("id", isocast.proto.string(shot.id)), ("by", isocast.proto.string(by)), ("outcome", isocast.proto.string("cancelled"))]))
+        }
+        if keep_shots.len() < 4 && !(plan.info.any { info => info.action is .Screenshot { .. } }) {
+            plan.busy = false
+        }
         for row in cancelled { remember_cue(mut plan, row) }
+        save_cues(s.book.dir, plan)?
+        s.plan = plan
+        s.shots = keep_shots
+        for k in cancel_keys { cancel_file_snap(mut s, k) }
+        return cue_view(s.plan, s.ctl.setup, now)
     }
     save_cues(s.book.dir, plan)?
     s.plan = plan
+    emit_cues_changed(s, mut out, s.plan.queue.list().len(), s.plan.queue.held_since_ms().is_some(), by)
     cue_view(s.plan, s.ctl.setup, now)
 }
 
@@ -475,7 +490,8 @@ priv fn fire_cues(mut s: Server) needs { Host, std.sys.Fs, mediaio.Storage } fai
                     if ready[k].action is .Screenshot { .. } {
                         if s.shots.len() < 4 {
                             s.shots.push(Shot { id: id.clone(), by: info.by.clone(), path: bound_path, epoch: s.ctl.cover.epoch,
-                                scene: air.clone(), caller: verified_caller, grant_gen: info.grant_gen, parent: bound_parent })
+                                scene: air.clone(), caller: verified_caller, grant_gen: info.grant_gen, parent: bound_parent,
+                                covered: s.ctl.cover.on, demand_epoch: s.demand.epoch })
                             continue
                         }
                         why = "Screenshot workers busy"
@@ -505,6 +521,7 @@ priv fn fire_cues(mut s: Server) needs { Host, std.sys.Fs, mediaio.Storage } fai
         remember_cue(mut s.plan, result)
         let out = isocast.control.Outcome { reply: .Immediate("") }
         isocast.control.emit(s.ctl, mut out, if ok { "cue_fired" } else { "cue_skipped" }, result)
+        emit_cues_changed(s, mut out, s.plan.queue.list().len(), s.plan.queue.held_since_ms().is_some(), "")
         if !ok { isocast.control.emit(s.ctl, mut out, "warning", isocast.proto.object([("message", isocast.proto.string("$id: $why"))])) }
         handle(mut s, 0, out)?
     }
@@ -513,41 +530,85 @@ priv fn fire_cues(mut s: Server) needs { Host, std.sys.Fs, mediaio.Storage } fai
 // Admission, rendering and publication are separate reactor turns. Recheck
 // the privacy generation immediately before publishing a rendered picture.
 priv fn process_shots(mut s: Server)
-    needs { typeset.Typeset, compositor.Compositor, Surfaces, Host, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    needs { Host, std.sys.Fs, mediaio.Storage } fails { Fault } {
     if s.shots.is_empty() || (!s.cfg.hold.is_empty() && (std.sys.Fs.exists(s.cfg.hold) ?? true)) { return }
-    let .Some(shot) = s.shots.try_remove(0) else { return }
-    let why = ""
-    if shot.epoch != s.ctl.cover.epoch { why = "Cover changed during capture" }
-    else if shot.image.is_empty() {
-        match try authorize_cue_action(s, shot.caller, shot.grant_gen, .Screenshot { path: shot.path.clone() }, "cues", shot.parent) {
-            .Err(err) => why = scrub(s, err.message),
-            .Ok(_) => {
-                let params = isocast.proto.object([("scene", isocast.proto.string(shot.scene))])
-                match try picture(s, shot.caller, params, false, true) {
-                    .Ok(value) => {
-                        shot.image = isocast.proto.text(value, "png_base64", "")
-                        s.shots.push(shot)
-                        return
-                    },
-                    .Err(err) => why = err.message.clone(),
+    let i = 0u64
+    while i < s.shots.len() {
+        let shot = s.shots[i].clone()
+        let why = ""
+        let skipped = false
+        if shot.epoch != s.ctl.cover.epoch || shot.covered != s.ctl.cover.on || shot.demand_epoch != s.demand.epoch {
+            why = "Cover changed during capture"
+        } else if !shot.error.is_empty() {
+            why = shot.error.clone()
+            skipped = shot.skipped
+        } else if on_air(s.ctl) != shot.scene {
+            why = scene_mismatch_reason(s.ctl.setup, on_air(s.ctl))
+            skipped = true
+        } else if shot.image.is_empty() {
+            if shot.snap_key != 0 {
+                let revoked = caller_revoked_reason(s, shot.caller, shot.grant_gen)
+                if !revoked.is_empty() {
+                    why = revoked
+                } else if !(s.snap_queue.any { j => j.request.key == shot.snap_key }) {
+                    why = "snapshot: cancelled"
+                } else {
+                    i += 1
+                    continue
                 }
-            },
+            } else {
+                match try authorize_cue_action(s, shot.caller, shot.grant_gen, .Screenshot { path: shot.path.clone() }, "cues", shot.parent) {
+                    .Err(err) => why = scrub(s, err.message),
+                    .Ok(auth) => {
+                        let (live_caller, _, _) = auth
+                        if has_pending_file_snap(s) {
+                            i += 1
+                            continue
+                        }
+                        s.shots[i].snap_key = queue_program_shot(mut s, live_caller, .Cue, shot.epoch, .Some(shot.scene.clone()))
+                        i += 1
+                        continue
+                    },
+                }
+            }
+        } else {
+            match try authorize_cue_action(s, shot.caller, shot.grant_gen, .Screenshot { path: shot.path.clone() }, "cues", shot.parent) {
+                .Err(err) => why = scrub(s, err.message),
+                .Ok(auth) => {
+                    let (_, bound_path, _) = auth
+                    if shot.epoch != s.ctl.cover.epoch || shot.covered != s.ctl.cover.on || shot.demand_epoch != s.demand.epoch {
+                        why = "Cover changed during capture"
+                    } else if !Host.save_png(bound_path, shot.image) {
+                        why = "Cannot create screenshot"
+                    } else if shot.epoch != s.ctl.cover.epoch || shot.covered != s.ctl.cover.on || shot.demand_epoch != s.demand.epoch {
+                        Host.unlink(bound_path)
+                        why = "Cover changed during capture"
+                    }
+                },
+            }
         }
-    } else {
-        match try authorize_cue_action(s, shot.caller, shot.grant_gen, .Screenshot { path: shot.path.clone() }, "cues", shot.parent) {
-            .Err(err) => why = scrub(s, err.message),
-            .Ok(auth) => {
-                let (_, bound_path, _) = auth
-                if !Host.save_png(bound_path, shot.image) { why = "Cannot create screenshot" }
-            },
-        }
+        let _ = s.shots.try_remove(i)
+        if shot.snap_key != 0 { cancel_file_snap(mut s, shot.snap_key) }
+        let ok = why.is_empty()
+        let _ = s.plan.queue.record_outcome(shot.id, if ok { .Succeeded } else { .Failed(why.clone()) })
+        let outcome = if ok { "fired" } else if skipped { "skipped" } else { "failed" }
+        let result = isocast.proto.object([("id", isocast.proto.string(shot.id)), ("by", isocast.proto.string(shot.by)),
+            ("outcome", isocast.proto.string(outcome)), ("why", isocast.proto.string(why))])
+        remember_cue(mut s.plan, result)
+        let out = isocast.control.Outcome { reply: .Immediate("") }
+        isocast.control.emit(s.ctl, mut out, if ok { "cue_fired" } else { "cue_skipped" }, result)
+        emit_cues_changed(s, mut out, s.plan.queue.list().len(), s.plan.queue.held_since_ms().is_some(), "")
+        handle(mut s, 0, out)?
     }
-    let ok = why.is_empty()
-    let _ = s.plan.queue.record_outcome(shot.id, if ok { .Succeeded } else { .Failed(why.clone()) })
-    let result = isocast.proto.object([("id", isocast.proto.string(shot.id)), ("by", isocast.proto.string(shot.by)),
-        ("outcome", isocast.proto.string(if ok { "fired" } else { "failed" })), ("why", isocast.proto.string(why))])
-    remember_cue(mut s.plan, result)
-    let out = isocast.control.Outcome { reply: .Immediate("") }
-    isocast.control.emit(s.ctl, mut out, if ok { "cue_fired" } else { "cue_skipped" }, result)
-    handle(mut s, 0, out)?
+}
+
+test "restricted cue_set refuses redacted placeholders" {
+    provide { Host.Disabled, std.sys.MemFs, mediaio.Sim } {
+        let s = deferred_test_server(r#"{"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"bars","kind":"color"}],"scenes":[{"id":"main","items":[{"source":"bars"}]}]}"#)?
+        defer s.key.wipe()
+        let out = isocast.control.Outcome { reply: .Immediate("") }
+        let remote = isocast.proto.Caller.RemotePeer { id: "peer", name: "Pad", can_apply: true }
+        let bad = isocast.proto.parse_json(r#"{"cues":[{"id":"[private]","when":{"after_seconds":5},"do":{"action":"scene.switch","args":{"scene":"main"}}}]}"#)?
+        assert (try cue_rpc(mut s, mut out, remote, "cue_set", bad)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+    }
 }

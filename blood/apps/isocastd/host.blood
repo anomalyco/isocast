@@ -22,6 +22,9 @@ priv shareable extern service Native {
     fn opus(samples: [f32], mut data: [u8]) -> u32 = "iso_opus"
     fn opus_close() = "iso_opus_close"
     fn vst_pcm(id: u32, bus: u32, epoch: u64, at: u64, config: [u8], mut block: [f32], side: [f32]) -> bool = "iso_vst_pcm"
+    fn vst_retire(id: u32, bus: u32) = "iso_vst_retire"
+    fn vst_latched(id: u32, bus: u32) -> bool = "iso_vst_latched"
+    fn vst_demand(bus: u32, mask: u32) = "iso_vst_demand"
     fn vst_close(bus: u32) = "iso_vst_close"
     fn plugin_copy(src: [u8], dest: [u8]) -> bool = "iso_plugin_copy"
     fn plugin_erase(path: [u8]) = "iso_plugin_erase"
@@ -35,6 +38,8 @@ priv shareable extern service Native {
     fn jpeg(pixels: [u8], w: u32, h: u32, quality: f64, mut output: [u8]) -> u64 = "iso_jpeg"
     fn inode(path: [u8]) -> u64 = "iso_inode"
     fn clip_open(i: u32, path: [u8], speed: f64, looping: bool, audio: bool) -> bool = "iso_clip_open"
+    fn clip_info(i: u32, mut flags: u32, mut length: u64) -> i32 = "iso_clip_info"
+    fn clip_hold(i: u32) = "iso_clip_hold"
     fn clip_frame(i: u32, token: u64, slot: u64, fps: u32, mut width: u32, mut height: u32) -> bool = "iso_clip_frame"
     fn clip_pcm(i: u32, start: u64, mut dst: [f32]) -> bool = "iso_clip_pcm"
     fn clips_close() = "iso_clips_close"
@@ -83,6 +88,29 @@ priv layer Live: isocastd_core.Host needs { Native, capture.avf.Sys, capture.sck
         isocastd_core.inventory(video, devices)
     }
     fn os_rpc(method: str, params: str) -> str {
+        if method == "running_apps" {
+            // Return "" on error/timeout so liveness distinguishes transient
+            // SCK failures from an empty running-app list.
+            let rows = capture.sck.list_applications() ?? return ""
+            let out: Vec<std.json.Value> = []
+            for app in rows {
+                out.push(isocast.proto.object([
+                    ("pid", isocast.proto.value(app.pid.to_u64())),
+                    ("start_sec", isocast.proto.value(app.start_sec)),
+                    ("start_usec", isocast.proto.value(app.start_usec)),
+                    ("app", isocast.proto.string(app.app_name)),
+                    ("bundle_id", isocast.proto.string(app.bundle_id)),
+                    ("direct_bundle", isocast.proto.value(app.direct_bundle)),
+                    ("guarded", isocast.proto.value(app.guarded)),
+                ]))
+            }
+            return isocast.proto.array(out).encode()
+        }
+        if method == "app_displays" {
+            let rows = capture.sck.list_displays() ?? return ""
+            let inv = isocastd_core.inventory(rows, [])
+            return isocast.proto.get(inv, "displays").encode()
+        }
         if method.starts_with("hotkeys_") {
             if method == "hotkeys_poll" {
                 let peek = [0u8; 8]
@@ -120,6 +148,9 @@ priv layer Live: isocastd_core.Host needs { Native, capture.avf.Sys, capture.sck
     fn vst_pcm(id: u32, bus: u32, epoch: u64, at: u64, config: [u8], mut block: [f32], side: [f32]) -> bool {
         Native.vst_pcm(id, bus, epoch, at, config, mut block, side)
     }
+    fn vst_retire(id: u32, bus: u32) { Native.vst_retire(id, bus) }
+    fn vst_latched(id: u32, bus: u32) -> bool { Native.vst_latched(id, bus) }
+    fn vst_demand(bus: u32, mask: u32) { Native.vst_demand(bus, mask) }
     fn vst_close(bus: u32) { Native.vst_close(bus) }
     fn filters_close() { () }
     fn plugin_copy(src: [u8], dest: [u8]) -> bool { Native.plugin_copy(src, dest) }
@@ -147,6 +178,10 @@ priv layer Live: isocastd_core.Host needs { Native, capture.avf.Sys, capture.sck
     fn clip_open(i: u32, path: [u8], speed: f64, looping: bool, audio: bool) -> bool {
         Native.clip_open(i, path, speed, looping, audio)
     }
+    fn clip_info(i: u32, mut flags: u32, mut length: u64) -> i32 {
+        Native.clip_info(i, mut flags, mut length)
+    }
+    fn clip_hold(i: u32) { Native.clip_hold(i) }
     fn clip_frame(i: u32, token: u64, slot: u64, fps: u32, mut width: u32, mut height: u32) -> bool {
         Native.clip_frame(i, token, slot, fps, mut width, mut height)
     }
@@ -243,6 +278,9 @@ test "macOS Carbon global hotkey briefly registers an unusual chord and drives p
             assert edges.len() == 2
             assert isocast.proto.text(edges[0], "binding", "") == "probe" && isocast.proto.number(edges[0], "generation", 0) == 7 && isocast.proto.text(edges[0], "phase", "") == "press"
             assert isocast.proto.text(edges[1], "binding", "") == "probe" && isocast.proto.number(edges[1], "generation", 0) == 7 && isocast.proto.text(edges[1], "phase", "") == "release"
+            let t0 = isocast.proto.number(edges[0], "at_ticks", 0)
+            let t1 = isocast.proto.number(edges[1], "at_ticks", 0)
+            assert t0 > 0 && t1 >= t0
         }
         // Unregister immediately.
         let cn = Native.hotkeys_rpc("hotkeys_replace", r#"{"generation":8,"keys":[]}"#, mut dst)
@@ -285,5 +323,23 @@ test "still pool stages, binds, drops and re-stages all 384 slots without id col
             }
             let _ = round
         }
+    }
+}
+
+test "macOS VST3 privacy retire latches public slots and stays silent until ready" {
+    provide { Native } {
+        Native.vst_close(6)
+        Native.vst_retire(0, 5)
+        assert !Native.vst_latched(0, 5)
+        Native.vst_retire(0, 0)
+        assert Native.vst_latched(0, 0)
+        for k in 0u64..4 {
+            let blk = [0.7f32; 256]
+            let _ = Native.vst_pcm(0, 0, 2, k * 128, "{\"plugin\":\"/nonexistent/none.vst3\"}", mut blk, [])
+            for s in blk { assert s == 0.0f32 }
+        }
+        assert Native.vst_latched(0, 0)
+        Native.vst_close(6)
+        assert !Native.vst_latched(0, 0)
     }
 }

@@ -163,9 +163,28 @@ static int start_find(Slot *s, WCHAR *path) {
     return e == ERROR_FILE_NOT_FOUND ? 0 : error(e);
 }
 
+/* Distinguish name-redirecting reparse points (symlinks, junctions, mount points)
+ * from non-name-surrogate tags such as cloud-sync placeholders (e.g. OneDrive). */
+static int is_redirect_reparse_tag(DWORD tag) {
+    return tag == 0 || IsReparseTagNameSurrogate(tag);
+}
+
+static int is_name_surrogate_handle(HANDLE h) {
+    FILE_ATTRIBUTE_TAG_INFO tag_info;
+    memset(&tag_info, 0, sizeof(tag_info));
+    if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tag_info, (DWORD)sizeof(tag_info))) {
+        return 1;
+    }
+    if (!(tag_info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return 0;
+    return is_redirect_reparse_tag(tag_info.ReparseTag);
+}
+
+static int open_disk_strict(Slot *s, const WCHAR *path, int mode, int direct, uint64_t reserve);
+
 static int open_disk(Slot *s, const WCHAR *path, int mode, int nofollow, int direct, uint64_t reserve) {
+    if (nofollow & 2) return open_disk_strict(s, path, mode, direct, reserve);
     DWORD flags = FILE_FLAG_BACKUP_SEMANTICS | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
-    if (nofollow) flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+    if (nofollow & 1) flags |= FILE_FLAG_OPEN_REPARSE_POINT;
     if (direct) flags |= FILE_FLAG_SEQUENTIAL_SCAN;
     DWORD create = mode == 0 ? CREATE_NEW : mode == 1 ? OPEN_ALWAYS : OPEN_EXISTING;
     s->writable = mode != 3;
@@ -180,7 +199,8 @@ static int open_disk(Slot *s, const WCHAR *path, int mode, int nofollow, int dir
     if (GetFileType(s->h) != FILE_TYPE_DISK) return SPECIAL;
     BY_HANDLE_FILE_INFORMATION info;
     if (!GetFileInformationByHandle(s->h, &info)) return error(GetLastError());
-    if (nofollow && (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return LINK;
+    if ((nofollow & 1) && (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+        is_name_surrogate_handle(s->h)) return LINK;
     if (info.dwFileAttributes & (FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_DIRECTORY)) return SPECIAL;
 
     /* Inspect existing targets on the open handle before any mutation. */
@@ -241,7 +261,8 @@ int blood_mediaio_win_next(uint64_t key, uint8_t *dst, size_t cap, uint64_t *len
             memcpy(tmp, fi->FileName, wchars * sizeof(WCHAR));
             tmp[wchars] = 0;
             if (!wcscmp(tmp, L".") || !wcscmp(tmp, L"..")) continue;
-            *kind = attrs & FILE_ATTRIBUTE_REPARSE_POINT ? 3 : attrs & FILE_ATTRIBUTE_DIRECTORY ? 2 :
+            int is_link = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) && is_redirect_reparse_tag(fi->EaSize);
+            *kind = is_link ? 3 : attrs & FILE_ATTRIBUTE_DIRECTORY ? 2 :
                     attrs & FILE_ATTRIBUTE_DEVICE ? 0 : 1;
             return done(s, utf8(tmp, dst, cap, len));
         }
@@ -257,7 +278,8 @@ int blood_mediaio_win_next(uint64_t key, uint8_t *dst, size_t cap, uint64_t *len
         const WCHAR *name = s->entry.cFileName;
         if (!wcscmp(name, L".") || !wcscmp(name, L"..")) continue;
         DWORD a = s->entry.dwFileAttributes;
-        *kind = a & FILE_ATTRIBUTE_REPARSE_POINT ? 3 : a & FILE_ATTRIBUTE_DIRECTORY ? 2 :
+        int is_link = (a & FILE_ATTRIBUTE_REPARSE_POINT) && is_redirect_reparse_tag(s->entry.dwReserved0);
+        *kind = is_link ? 3 : a & FILE_ATTRIBUTE_DIRECTORY ? 2 :
                 a & FILE_ATTRIBUTE_DEVICE ? 0 : 1;
         return done(s, utf8(name, dst, cap, len));
     }
@@ -566,14 +588,15 @@ int blood_mediaio_win_open_dir(uint64_t owner, const uint8_t *p, size_t n, int n
     if (!s) { free(path); return ERROR_TOO_MANY_OPEN_FILES; }
     DWORD flags = FILE_FLAG_BACKUP_SEMANTICS | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
     if (nofollow) flags |= FILE_FLAG_OPEN_REPARSE_POINT;
-    s->h = CreateFileW(path, FILE_LIST_DIRECTORY | FILE_TRAVERSE | SYNCHRONIZE,
+    s->h = CreateFileW(path, FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                        NULL, OPEN_EXISTING, flags, NULL);
     free(path);
     if (s->h == INVALID_HANDLE_VALUE) return drop(s, error(GetLastError()));
     BY_HANDLE_FILE_INFORMATION info;
     if (!GetFileInformationByHandle(s->h, &info)) return drop(s, error(GetLastError()));
-    if (nofollow && (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return drop(s, LINK);
+    if (nofollow && (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+        is_name_surrogate_handle(s->h)) return drop(s, LINK);
     if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return drop(s, SPECIAL);
     s->is_dir = 1;
     return done(s, 0);
@@ -605,7 +628,8 @@ int blood_mediaio_win_open_sub_dir(uint64_t owner, uint64_t dir_key, const uint8
     child->h = h;
     BY_HANDLE_FILE_INFORMATION info;
     if (!GetFileInformationByHandle(child->h, &info)) return drop(child, error(GetLastError()));
-    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) return drop(child, LINK);
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+        is_name_surrogate_handle(child->h)) return drop(child, LINK);
     if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return drop(child, SPECIAL);
     child->is_dir = 1;
     return done(child, 0);
@@ -626,6 +650,13 @@ int blood_mediaio_win_list_open(uint64_t owner, uint64_t dir_key, uint64_t *key)
                          NT_FILE_OPEN,
                          NT_FILE_DIRECTORY_FILE | NT_FILE_SYNCHRONOUS_IO_NONALERT,
                          &h, NULL);
+    if (rc == (int)ERROR_CANT_RESOLVE_FILENAME) {
+        rc = nt_open_rel(ds->h, L"", 0, FILE_LIST_DIRECTORY | SYNCHRONIZE,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         NT_FILE_OPEN,
+                         NT_FILE_DIRECTORY_FILE | NT_FILE_SYNCHRONOUS_IO_NONALERT | NT_FILE_OPEN_REPARSE_POINT,
+                         &h, NULL);
+    }
     (void)done(ds, 0);
     if (rc) return drop(iter, rc);
     uint8_t *buf = malloc(65536);
@@ -670,7 +701,8 @@ int blood_mediaio_win_open_at(uint64_t owner, uint64_t dir_key, const uint8_t *p
     if (GetFileType(child->h) != FILE_TYPE_DISK) return drop(child, SPECIAL);
     BY_HANDLE_FILE_INFORMATION info;
     if (!GetFileInformationByHandle(child->h, &info)) return drop(child, error(GetLastError()));
-    if (nofollow && (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return drop(child, LINK);
+    if (nofollow && (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+        is_name_surrogate_handle(child->h)) return drop(child, LINK);
     if (info.dwFileAttributes & (FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_DIRECTORY)) return drop(child, SPECIAL);
     int truncate_existing = mode == 1 && opened_info == 1;
     if ((mode == 2 || truncate_existing) && info.nNumberOfLinks != 1) return drop(child, FORBIDDEN);
@@ -687,8 +719,8 @@ int blood_mediaio_win_open_at(uint64_t owner, uint64_t dir_key, const uint8_t *p
     return done(child, 0);
 }
 
-int blood_mediaio_win_atomic_at(uint64_t dir_key, const uint8_t *p, size_t n,
-                                const uint8_t *data, size_t size, uint32_t perm) {
+static int win_atomic_at_impl(uint64_t dir_key, const uint8_t *p, size_t n,
+                              const uint8_t *data, size_t size, uint32_t perm, int allow_replace) {
     if (perm > 0777) return BAD;
     if (size > INT64_MAX) return LARGE;
     WCHAR *leaf;
@@ -721,8 +753,10 @@ int blood_mediaio_win_atomic_at(uint64_t dir_key, const uint8_t *p, size_t n,
             free(leaf);
             return done(ds, rc);
         }
+        int is_link = (einfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && is_name_surrogate_handle(existing);
         CloseHandle(existing);
-        if (einfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) { free(leaf); return done(ds, LINK); }
+        if (is_link) { free(leaf); return done(ds, LINK); }
+        if (!allow_replace) { free(leaf); return done(ds, EXISTS); }
         if (einfo.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE)) { free(leaf); return done(ds, SPECIAL); }
         replace = 1;
     } else if (exist_rc != MISSING) {
@@ -792,4 +826,688 @@ int blood_mediaio_win_sync_dir_fd(uint64_t dir_key) {
         return STALE;
     }
     return done(ds, 0);
+}
+int blood_mediaio_win_atomic_at(uint64_t dir_key, const uint8_t *p, size_t n,
+                                const uint8_t *data, size_t size, uint32_t perm) {
+    return win_atomic_at_impl(dir_key, p, n, data, size, perm, 1);
+}
+
+int blood_mediaio_win_atomic_new_at(uint64_t dir_key, const uint8_t *p, size_t n,
+                                    const uint8_t *data, size_t size, uint32_t perm) {
+    return win_atomic_at_impl(dir_key, p, n, data, size, perm, 0);
+}
+
+static uint64_t sat_mul(uint64_t a, uint64_t b) {
+    return b && a > UINT64_MAX / b ? UINT64_MAX : a * b;
+}
+
+static void strip_win_prefix(const WCHAR *in, const WCHAR **start, size_t *len) {
+    const WCHAR *p = in;
+    if (p[0] == L'\\' && p[1] == L'\\' && p[2] == L'?' && p[3] == L'\\') {
+        if ((p[4] == L'U' || p[4] == L'u') && (p[5] == L'N' || p[5] == L'n') &&
+            (p[6] == L'C' || p[6] == L'c') && p[7] == L'\\') {
+            p += 7;
+        } else {
+            p += 4;
+        }
+    } else if (p[0] == L'\\' && p[1] == L'\\') {
+        p += 1;
+    }
+    size_t n = wcslen(p);
+    while (n > 1 && p[n - 1] == L'\\' && !(n == 3 && p[1] == L':')) n--;
+    *start = p;
+    *len = n;
+}
+
+static int verify_final_path_strict(HANDLE h, const WCHAR *expected) {
+    WCHAR *actual = malloc(PATH_ROOM * sizeof(WCHAR));
+    if (!actual) return ERROR_NOT_ENOUGH_MEMORY;
+    DWORD got = GetFinalPathNameByHandleW(h, actual, PATH_ROOM, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (!got || (size_t)got >= PATH_ROOM) {
+        int rc = got ? BAD : error(GetLastError());
+        free(actual);
+        return rc;
+    }
+    const WCHAR *as, *es;
+    size_t alen, elen;
+    strip_win_prefix(actual, &as, &alen);
+    strip_win_prefix(expected, &es, &elen);
+    int same = (alen == elen) && (CompareStringOrdinal(as, (int)alen, es, (int)elen, TRUE) == CSTR_EQUAL);
+    free(actual);
+    return same ? 0 : LINK;
+}
+
+static int check_dir_handle_no_link(HANDLE h) {
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(h, &info)) return error(GetLastError());
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && is_name_surrogate_handle(h)) return LINK;
+    if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return SPECIAL;
+    return 0;
+}
+
+static int open_dir_strict_direct(const WCHAR *path, HANDLE *out) {
+    DWORD flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT |
+                  SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
+    HANDLE h = CreateFileW(path, FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, flags, NULL);
+    if (h == INVALID_HANDLE_VALUE) return error(GetLastError());
+    int rc = check_dir_handle_no_link(h);
+    if (!rc) rc = verify_final_path_strict(h, path);
+    if (rc) { CloseHandle(h); return rc; }
+    *out = h;
+    return 0;
+}
+
+/* Walk drive-qualified paths component by component, rejecting name-surrogate
+ * reparse points (symlinks/junctions) while allowing cloud-sync placeholders
+ * and avoiding GetFinalPathNameByHandleW failures on SMB or subst drives. */
+static int open_dir_strict_handle(const WCHAR *path, HANDLE *out) {
+    const WCHAR *p = NULL;
+    size_t plen = 0;
+    strip_win_prefix(path, &p, &plen);
+    int is_drive = plen >= 3 &&
+        ((p[0] >= L'A' && p[0] <= L'Z') || (p[0] >= L'a' && p[0] <= L'z')) &&
+        p[1] == L':' && p[2] == L'\\';
+    if (!is_drive) return open_dir_strict_direct(path, out);
+    WCHAR drive[4] = { p[0], L':', L'\\', 0 };
+    int root_only = (plen == 3);
+    ACCESS_MASK root_acc = (root_only ? FILE_LIST_DIRECTORY : 0) | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    DWORD flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT |
+                  SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
+    HANDLE cur = CreateFileW(drive, root_acc, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             NULL, OPEN_EXISTING, flags, NULL);
+    if (cur == INVALID_HANDLE_VALUE) {
+        int rc = error(GetLastError());
+        if (rc == DENIED && !root_only) return open_dir_strict_direct(path, out);
+        return rc;
+    }
+    int rc = check_dir_handle_no_link(cur);
+    if (rc) {
+        CloseHandle(cur);
+        if (rc == DENIED && !root_only) return open_dir_strict_direct(path, out);
+        return rc;
+    }
+    size_t pos = 3;
+    while (pos < plen) {
+        while (pos < plen && p[pos] == L'\\') pos++;
+        if (pos >= plen) break;
+        size_t end = pos;
+        while (end < plen && p[end] != L'\\') end++;
+        size_t clen = end - pos;
+        if (clen == 0 || clen > 1024 || (clen == 2 && p[pos] == L'.' && p[pos + 1] == L'.')) {
+            CloseHandle(cur);
+            return BAD;
+        }
+        size_t rest = end;
+        while (rest < plen && p[rest] == L'\\') rest++;
+        int is_last = (rest >= plen);
+        ACCESS_MASK acc = (is_last ? FILE_LIST_DIRECTORY : 0) | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+        HANDLE nxt = INVALID_HANDLE_VALUE;
+        rc = nt_open_rel(cur, p + pos, clen, acc,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         NT_FILE_OPEN,
+                         NT_FILE_SYNCHRONOUS_IO_NONALERT | NT_FILE_OPEN_REPARSE_POINT,
+                         &nxt, NULL);
+        CloseHandle(cur);
+        if (rc) {
+            if (rc == DENIED && !is_last) return open_dir_strict_direct(path, out);
+            return rc;
+        }
+        rc = check_dir_handle_no_link(nxt);
+        if (rc) {
+            CloseHandle(nxt);
+            return rc;
+        }
+        cur = nxt;
+        pos = rest;
+    }
+    *out = cur;
+    return 0;
+}
+
+static int open_disk_strict(Slot *s, const WCHAR *path, int mode, int direct, uint64_t reserve) {
+    (void)direct;
+    const WCHAR *sep = wcsrchr(path, L'\\');
+    if (!sep || !sep[1]) return BAD;
+    const WCHAR *leaf = sep + 1;
+    size_t wlen = wcslen(leaf);
+    if (!wlen || wlen > 1024 || !wcscmp(leaf, L".") || !wcscmp(leaf, L"..")) return BAD;
+    size_t plen = (size_t)(sep - path);
+    if (plen == 2 && path[1] == L':') plen = 3;
+    if (plen == 0) return BAD;
+    WCHAR *parent = malloc((plen + 1) * sizeof(WCHAR));
+    if (!parent) return ERROR_NOT_ENOUGH_MEMORY;
+    memcpy(parent, path, plen * sizeof(WCHAR));
+    parent[plen] = 0;
+    HANDLE ph = INVALID_HANDLE_VALUE;
+    int rc = open_dir_strict_handle(parent, &ph);
+    free(parent);
+    if (rc) return rc;
+    s->writable = mode != 3;
+    ACCESS_MASK access = FILE_GENERIC_READ | SYNCHRONIZE | (s->writable ? FILE_GENERIC_WRITE : 0);
+    ULONG share = FILE_SHARE_READ | FILE_SHARE_DELETE | (s->writable ? 0 : FILE_SHARE_WRITE);
+    ULONG disp = mode == 0 ? NT_FILE_CREATE : mode == 1 ? NT_FILE_OPEN_IF : NT_FILE_OPEN;
+    ULONG opts = NT_FILE_NON_DIRECTORY_FILE | NT_FILE_SYNCHRONOUS_IO_NONALERT | NT_FILE_OPEN_REPARSE_POINT;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    ULONG_PTR opened_info = 0;
+    rc = nt_open_rel(ph, leaf, wlen, access, share, disp, opts, &h, &opened_info);
+    CloseHandle(ph);
+    if (rc) return rc;
+    s->h = h;
+    if (GetFileType(s->h) != FILE_TYPE_DISK) return SPECIAL;
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(s->h, &info)) return error(GetLastError());
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && is_name_surrogate_handle(s->h)) return LINK;
+    if (info.dwFileAttributes & (FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_DIRECTORY)) return SPECIAL;
+    int truncate_existing = mode == 1 && opened_info == 1;
+    if ((mode == 2 || truncate_existing) && info.nNumberOfLinks != 1) return FORBIDDEN;
+    if (truncate_existing) {
+        FILE_END_OF_FILE_INFO end = {0};
+        if (!SetFileInformationByHandle(s->h, FileEndOfFileInfo, &end, sizeof(end)))
+            return error(GetLastError());
+    }
+    if (mode <= 1 && reserve && reserve <= INT64_MAX) {
+        FILE_ALLOCATION_INFO alloc;
+        alloc.AllocationSize.QuadPart = (LONGLONG)reserve;
+        (void)SetFileInformationByHandle(s->h, FileAllocationInfo, &alloc, sizeof(alloc));
+    }
+    return 0;
+}
+
+static int pin_two(uint64_t k1, uint64_t k2, Slot **out1, Slot **out2) {
+    uint32_t i1 = (uint32_t)k1;
+    uint32_t i2 = (uint32_t)k2;
+    if (i1 >= SLOTS || i2 >= SLOTS || i1 == i2) return STALE;
+    Slot *first = pin(i1 < i2 ? k1 : k2);
+    if (!first) return STALE;
+    Slot *second = pin(i1 < i2 ? k2 : k1);
+    if (!second) {
+        (void)done(first, 0);
+        return STALE;
+    }
+    *out1 = i1 < i2 ? first : second;
+    *out2 = i1 < i2 ? second : first;
+    return 0;
+}
+
+static int nt_rename_noreplace(PFN_NtSetInformationFile set_fn, PFN_RtlNtStatusToDosError err_fn,
+                               HANDLE target, HANDLE root_dir, const WCHAR *to, size_t tlen) {
+    size_t rbytes = sizeof(NT_FILE_RENAME_INFO) + tlen * sizeof(WCHAR);
+    NT_FILE_RENAME_INFO *ri = calloc(1, rbytes);
+    if (!ri) return ERROR_NOT_ENOUGH_MEMORY;
+    ri->Flags = 0;
+    ri->RootDirectory = root_dir;
+    ri->FileNameLength = (ULONG)(tlen * sizeof(WCHAR));
+    memcpy(ri->FileName, to, tlen * sizeof(WCHAR));
+    NT_IO_STATUS_BLOCK iosb = {0};
+    LONG st = set_fn(target, &iosb, ri, (ULONG)rbytes, NT_RENAME_CLASS_EX);
+    if (st == (LONG)0xC0000003L || st == (LONG)0xC000000DL || st == (LONG)0xC00000BBL
+        || st == (LONG)0xC0000010L || st == (LONG)0xC0000002L) {
+        ri->Flags = 0;
+        st = set_fn(target, &iosb, ri, (ULONG)rbytes, NT_RENAME_CLASS_LEGACY);
+    }
+    free(ri);
+    return st < 0 ? error(err_fn(st)) : 0;
+}
+
+int blood_mediaio_win_open_dir_strict(uint64_t owner, const uint8_t *p, size_t n, uint64_t *key) {
+    if (!owner) return BAD;
+    WCHAR *path;
+    int rc = wide(p, n, &path);
+    if (rc) return rc;
+    Slot *s = reserve(owner, key);
+    if (!s) { free(path); return ERROR_TOO_MANY_OPEN_FILES; }
+    HANDLE h = INVALID_HANDLE_VALUE;
+    rc = open_dir_strict_handle(path, &h);
+    free(path);
+    if (rc) return drop(s, rc);
+    s->h = h;
+    s->is_dir = 1;
+    return done(s, 0);
+}
+
+int blood_mediaio_win_dup_dir(uint64_t owner, uint64_t dir_key, uint64_t *key) {
+    if (!owner) return BAD;
+    Slot *child = reserve(owner, key);
+    if (!child) return ERROR_TOO_MANY_OPEN_FILES;
+    Slot *ds = pin(dir_key);
+    if (!ds || !ds->is_dir || ds->h == INVALID_HANDLE_VALUE) {
+        if (ds) (void)done(ds, 0);
+        return drop(child, STALE);
+    }
+    HANDLE dup = INVALID_HANDLE_VALUE;
+    BOOL ok = DuplicateHandle(GetCurrentProcess(), ds->h, GetCurrentProcess(),
+                              &dup, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    DWORD e = GetLastError();
+    (void)done(ds, 0);
+    if (!ok) return drop(child, error(e));
+    child->h = dup;
+    child->is_dir = 1;
+    return done(child, 0);
+}
+
+int blood_mediaio_win_dir_is_linked(uint64_t dir_key, int *linked) {
+    *linked = 0;
+    Slot *ds = pin(dir_key);
+    if (!ds || !ds->is_dir || ds->h == INVALID_HANDLE_VALUE) {
+        if (ds) (void)done(ds, 0);
+        return STALE;
+    }
+    FILE_STANDARD_INFO si;
+    memset(&si, 0, sizeof(si));
+    int rc = 0;
+    if (!GetFileInformationByHandleEx(ds->h, FileStandardInfo, &si, (DWORD)sizeof(si))) {
+        rc = error(GetLastError());
+    } else {
+        *linked = (!si.DeletePending && si.NumberOfLinks > 0) ? 1 : 0;
+    }
+    return done(ds, rc);
+}
+
+int blood_mediaio_win_file_matches_at(uint64_t dir_key, const uint8_t *p, size_t n, uint64_t file_key, int *same) {
+    *same = 0;
+    WCHAR *leaf = NULL;
+    size_t wlen = 0;
+    int rc = leaf_wide(p, n, &leaf, &wlen);
+    if (rc) return rc;
+    Slot *ds = NULL;
+    Slot *fs = NULL;
+    rc = pin_two(dir_key, file_key, &ds, &fs);
+    if (rc) { free(leaf); return rc; }
+    if (!ds->is_dir || ds->h == INVALID_HANDLE_VALUE || fs->is_dir || fs->dir || fs->h == INVALID_HANDLE_VALUE) {
+        rc = STALE;
+    } else {
+        BY_HANDLE_FILE_INFORMATION finfo;
+        FILE_STANDARD_INFO fsi;
+        memset(&fsi, 0, sizeof(fsi));
+        if (!GetFileInformationByHandle(fs->h, &finfo)) {
+            rc = error(GetLastError());
+        } else if (finfo.nNumberOfLinks == 0 ||
+                   (GetFileInformationByHandleEx(fs->h, FileStandardInfo, &fsi, (DWORD)sizeof(fsi)) &&
+                    (fsi.DeletePending || fsi.NumberOfLinks == 0))) {
+            *same = 0;
+        } else {
+            HANDLE nh = INVALID_HANDLE_VALUE;
+            int orc = nt_open_rel(ds->h, leaf, wlen, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  NT_FILE_OPEN,
+                                  NT_FILE_SYNCHRONOUS_IO_NONALERT | NT_FILE_OPEN_REPARSE_POINT,
+                                  &nh, NULL);
+            if (orc == 0) {
+                BY_HANDLE_FILE_INFORMATION ninfo;
+                if (GetFileInformationByHandle(nh, &ninfo) &&
+                    !(ninfo.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE)) &&
+                    !((ninfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && is_name_surrogate_handle(nh)) &&
+                    ninfo.dwVolumeSerialNumber == finfo.dwVolumeSerialNumber &&
+                    ninfo.nFileIndexHigh == finfo.nFileIndexHigh &&
+                    ninfo.nFileIndexLow == finfo.nFileIndexLow) {
+                    *same = 1;
+                }
+                CloseHandle(nh);
+            } else if (orc != MISSING && orc != (int)ERROR_DELETE_PENDING) {
+                rc = orc;
+            }
+        }
+    }
+    (void)done(fs, 0);
+    free(leaf);
+    return done(ds, rc);
+}
+
+int blood_mediaio_win_create_sub_dir_at(uint64_t owner, uint64_t dir_key, const uint8_t *p, size_t n,
+                                        uint32_t perm, uint64_t *key) {
+    if (!owner || perm > 0777) return BAD;
+    WCHAR *leaf;
+    size_t wlen;
+    int rc = leaf_wide(p, n, &leaf, &wlen);
+    if (rc) return rc;
+    Slot *child = reserve(owner, key);
+    if (!child) { free(leaf); return ERROR_TOO_MANY_OPEN_FILES; }
+    Slot *ds = pin(dir_key);
+    if (!ds || !ds->is_dir || ds->h == INVALID_HANDLE_VALUE) {
+        if (ds) (void)done(ds, 0);
+        free(leaf);
+        return drop(child, STALE);
+    }
+    HANDLE h = INVALID_HANDLE_VALUE;
+    rc = nt_open_rel(ds->h, leaf, wlen, FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                     NT_FILE_CREATE,
+                     NT_FILE_DIRECTORY_FILE | NT_FILE_SYNCHRONOUS_IO_NONALERT | NT_FILE_OPEN_REPARSE_POINT,
+                     &h, NULL);
+    (void)done(ds, 0);
+    free(leaf);
+    if (rc) return drop(child, rc);
+    child->h = h;
+    rc = check_dir_handle_no_link(child->h);
+    if (rc) return drop(child, rc);
+    child->is_dir = 1;
+    return done(child, 0);
+}
+
+int blood_mediaio_win_rename_dir_at(uint64_t dir_key, uint64_t child_key,
+                                    const uint8_t *fp, size_t fn, const uint8_t *tp, size_t tn,
+                                    int allow_fallback) {
+    (void)allow_fallback;
+    WCHAR *from = NULL;
+    WCHAR *to = NULL;
+    size_t flen = 0, tlen = 0;
+    int rc = leaf_wide(fp, fn, &from, &flen);
+    if (rc) return rc;
+    rc = leaf_wide(tp, tn, &to, &tlen);
+    if (rc) { free(from); return rc; }
+    PFN_NtCreateFile create_fn;
+    PFN_NtSetInformationFile set_fn;
+    PFN_RtlNtStatusToDosError err_fn;
+    rc = nt_procs(&create_fn, &set_fn, &err_fn);
+    if (rc) { free(from); free(to); return rc; }
+    Slot *ds = NULL;
+    Slot *cs = NULL;
+    rc = pin_two(dir_key, child_key, &ds, &cs);
+    if (rc) { free(from); free(to); return rc; }
+    if (!ds->is_dir || ds->h == INVALID_HANDLE_VALUE || !cs->is_dir || cs->h == INVALID_HANDLE_VALUE) {
+        rc = STALE;
+    } else {
+        BY_HANDLE_FILE_INFORMATION cinfo;
+        if (!GetFileInformationByHandle(cs->h, &cinfo)) {
+            rc = error(GetLastError());
+        } else if ((cinfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && is_name_surrogate_handle(cs->h)) {
+            rc = LINK;
+        } else if (!(cinfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            rc = SPECIAL;
+        } else {
+            HANDLE th = INVALID_HANDLE_VALUE;
+            rc = nt_open_rel(ds->h, from, flen, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             NT_FILE_OPEN,
+                             NT_FILE_DIRECTORY_FILE | NT_FILE_SYNCHRONOUS_IO_NONALERT | NT_FILE_OPEN_REPARSE_POINT,
+                             &th, NULL);
+            if (!rc) {
+                BY_HANDLE_FILE_INFORMATION oinfo;
+                if (!GetFileInformationByHandle(th, &oinfo)) {
+                    rc = error(GetLastError());
+                } else if ((oinfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && is_name_surrogate_handle(th)) {
+                    rc = LINK;
+                } else if (!(oinfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+                           oinfo.dwVolumeSerialNumber != cinfo.dwVolumeSerialNumber ||
+                           oinfo.nFileIndexHigh != cinfo.nFileIndexHigh ||
+                           oinfo.nFileIndexLow != cinfo.nFileIndexLow) {
+                    rc = FORBIDDEN;
+                } else if (wcscmp(from, to) != 0) {
+                    rc = nt_rename_noreplace(set_fn, err_fn, th, ds->h, to, tlen);
+                }
+                CloseHandle(th);
+            }
+        }
+    }
+    (void)done(cs, 0);
+    free(from);
+    free(to);
+    return done(ds, rc);
+}
+
+int blood_mediaio_win_publish_file_at(uint64_t dir_key, uint64_t file_key,
+                                      const uint8_t *fp, size_t fn, const uint8_t *tp, size_t tn,
+                                      int allow_fallback) {
+    (void)allow_fallback;
+    WCHAR *from = NULL;
+    WCHAR *to = NULL;
+    size_t flen = 0, tlen = 0;
+    int rc = leaf_wide(fp, fn, &from, &flen);
+    if (rc) { (void)blood_mediaio_win_close(file_key); return rc; }
+    rc = leaf_wide(tp, tn, &to, &tlen);
+    if (rc) { free(from); (void)blood_mediaio_win_close(file_key); return rc; }
+    PFN_NtCreateFile create_fn;
+    PFN_NtSetInformationFile set_fn;
+    PFN_RtlNtStatusToDosError err_fn;
+    rc = nt_procs(&create_fn, &set_fn, &err_fn);
+    if (rc) { free(from); free(to); (void)blood_mediaio_win_close(file_key); return rc; }
+    Slot *ds = NULL;
+    Slot *fs = NULL;
+    rc = pin_two(dir_key, file_key, &ds, &fs);
+    if (rc) { free(from); free(to); (void)blood_mediaio_win_close(file_key); return rc; }
+    HANDLE th = INVALID_HANDLE_VALUE;
+    if (!ds->is_dir || ds->h == INVALID_HANDLE_VALUE || fs->is_dir || fs->dir || fs->h == INVALID_HANDLE_VALUE) {
+        rc = STALE;
+    } else {
+        BY_HANDLE_FILE_INFORMATION finfo;
+        if (!GetFileInformationByHandle(fs->h, &finfo)) {
+            rc = error(GetLastError());
+        } else if (finfo.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE)) {
+            rc = SPECIAL;
+        } else {
+            rc = nt_open_rel(ds->h, from, flen, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             NT_FILE_OPEN,
+                             NT_FILE_NON_DIRECTORY_FILE | NT_FILE_SYNCHRONOUS_IO_NONALERT | NT_FILE_OPEN_REPARSE_POINT,
+                             &th, NULL);
+            if (!rc) {
+                BY_HANDLE_FILE_INFORMATION oinfo;
+                if (!GetFileInformationByHandle(th, &oinfo)) {
+                    rc = error(GetLastError());
+                } else if ((oinfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && is_name_surrogate_handle(th)) {
+                    rc = LINK;
+                } else if ((oinfo.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE)) ||
+                           oinfo.dwVolumeSerialNumber != finfo.dwVolumeSerialNumber ||
+                           oinfo.nFileIndexHigh != finfo.nFileIndexHigh ||
+                           oinfo.nFileIndexLow != finfo.nFileIndexLow) {
+                    rc = FORBIDDEN;
+                }
+            }
+        }
+    }
+    /* Close the writer handle before renaming the verified DELETE handle `th`
+     * so filesystems that disallow renaming with an active writer succeed. */
+    int crc = drop(fs, 0);
+    if (!rc && crc) rc = crc;
+    if (!rc && th != INVALID_HANDLE_VALUE && wcscmp(from, to) != 0) {
+        rc = nt_rename_noreplace(set_fn, err_fn, th, ds->h, to, tlen);
+    }
+    if (th != INVALID_HANDLE_VALUE) CloseHandle(th);
+    free(from);
+    free(to);
+    return done(ds, rc);
+}
+
+int blood_mediaio_win_discard_file_at(uint64_t dir_key, uint64_t file_key, const uint8_t *p, size_t n) {
+    WCHAR *leaf = NULL;
+    size_t wlen = 0;
+    int rc = leaf_wide(p, n, &leaf, &wlen);
+    if (rc) { (void)blood_mediaio_win_close(file_key); return rc; }
+    Slot *ds = NULL;
+    Slot *fs = NULL;
+    rc = pin_two(dir_key, file_key, &ds, &fs);
+    if (rc) { free(leaf); (void)blood_mediaio_win_close(file_key); return rc; }
+    HANDLE th = INVALID_HANDLE_VALUE;
+    int matched = 0;
+    if (!ds->is_dir || ds->h == INVALID_HANDLE_VALUE || fs->is_dir || fs->dir || fs->h == INVALID_HANDLE_VALUE) {
+        rc = STALE;
+    } else {
+        if (fs->writable) {
+            LARGE_INTEGER zero;
+            zero.QuadPart = 0;
+            if (SetFilePointerEx(fs->h, zero, NULL, FILE_BEGIN)) (void)SetEndOfFile(fs->h);
+        }
+        BY_HANDLE_FILE_INFORMATION finfo;
+        if (!GetFileInformationByHandle(fs->h, &finfo)) {
+            rc = error(GetLastError());
+        } else if (finfo.nNumberOfLinks > 0 &&
+                   !(finfo.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE))) {
+            int orc = nt_open_rel(ds->h, leaf, wlen, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  NT_FILE_OPEN,
+                                  NT_FILE_NON_DIRECTORY_FILE | NT_FILE_SYNCHRONOUS_IO_NONALERT | NT_FILE_OPEN_REPARSE_POINT,
+                                  &th, NULL);
+            if (orc == 0) {
+                BY_HANDLE_FILE_INFORMATION oinfo;
+                if (GetFileInformationByHandle(th, &oinfo) &&
+                    !(oinfo.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE)) &&
+                    !((oinfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && is_name_surrogate_handle(th)) &&
+                    oinfo.dwVolumeSerialNumber == finfo.dwVolumeSerialNumber &&
+                    oinfo.nFileIndexHigh == finfo.nFileIndexHigh &&
+                    oinfo.nFileIndexLow == finfo.nFileIndexLow) {
+                    matched = 1;
+                }
+            } else if (orc != MISSING && orc != (int)ERROR_DELETE_PENDING) {
+                rc = orc;
+            }
+        }
+    }
+    int crc = drop(fs, 0);
+    if (!rc && crc) rc = crc;
+    if (matched && th != INVALID_HANDLE_VALUE) {
+        FILE_DISPOSITION_INFO di;
+        di.DeleteFile = TRUE;
+        if (!SetFileInformationByHandle(th, FileDispositionInfo, &di, (DWORD)sizeof(di)) && !rc) {
+            rc = error(GetLastError());
+        }
+    }
+    if (th != INVALID_HANDLE_VALUE) CloseHandle(th);
+    free(leaf);
+    return done(ds, rc);
+}
+
+typedef LONG (WINAPI *PFN_NtQueryVolumeInformationFile)(HANDLE, PVOID, PVOID, ULONG, ULONG);
+typedef struct {
+    LARGE_INTEGER TotalAllocationUnits;
+    LARGE_INTEGER CallerAvailableAllocationUnits;
+    LARGE_INTEGER ActualAvailableAllocationUnits;
+    ULONG SectorsPerAllocationUnit;
+    ULONG BytesPerSector;
+} NT_FS_FULL_SIZE_INFO;
+typedef struct {
+    ULONG DeviceType;
+    ULONG Characteristics;
+} NT_FS_DEVICE_INFO;
+
+int blood_mediaio_win_probe_fd(uint64_t dir_key, Volume *out) {
+    Slot *ds = pin(dir_key);
+    if (!ds || !ds->is_dir || ds->h == INVALID_HANDLE_VALUE) {
+        if (ds) (void)done(ds, 0);
+        return STALE;
+    }
+    /* Query volume info directly on the held handle to avoid path re-resolution. */
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    PFN_NtQueryVolumeInformationFile qv = nt
+        ? (PFN_NtQueryVolumeInformationFile)(void *)GetProcAddress(nt, "NtQueryVolumeInformationFile")
+        : NULL;
+    DWORD serial = 0, flags = 0;
+    WCHAR name[32] = {0};
+    if (qv && GetVolumeInformationByHandleW(ds->h, NULL, 0, &serial, NULL, &flags, name, 32)) {
+        NT_IO_STATUS_BLOCK iosb = {0};
+        NT_FS_FULL_SIZE_INFO fsi;
+        NT_FS_DEVICE_INFO dev;
+        memset(&fsi, 0, sizeof(fsi));
+        memset(&dev, 0, sizeof(dev));
+        LONG st_sz = qv(ds->h, &iosb, &fsi, (ULONG)sizeof(fsi), 7);
+        LONG st_dv = qv(ds->h, &iosb, &dev, (ULONG)sizeof(dev), 4);
+        if (st_sz >= 0 && fsi.TotalAllocationUnits.QuadPart >= 0 && fsi.CallerAvailableAllocationUnits.QuadPart >= 0) {
+            uint64_t block = (uint64_t)fsi.SectorsPerAllocationUnit * (uint64_t)fsi.BytesPerSector;
+            out->device = serial;
+            out->block = block;
+            out->total = sat_mul(block, (uint64_t)fsi.TotalAllocationUnits.QuadPart);
+            out->avail = sat_mul(block, (uint64_t)fsi.CallerAvailableAllocationUnits.QuadPart);
+            out->readonly = !!(flags & FILE_READ_ONLY_VOLUME);
+            out->remote = (st_dv >= 0) ? !!(dev.Characteristics & 0x00000010u) : 0;
+            return done(ds, utf8(name, out->name, sizeof(out->name), &out->length));
+        }
+    }
+    WCHAR *path = malloc(PATH_ROOM * sizeof(WCHAR));
+    if (!path) return done(ds, ERROR_NOT_ENOUGH_MEMORY);
+    DWORD got = GetFinalPathNameByHandleW(ds->h, path, PATH_ROOM, VOLUME_NAME_DOS);
+    int rc = 0;
+    if (!got || (size_t)got >= PATH_ROOM) rc = got ? BAD : error(GetLastError());
+    else rc = volume(path, out);
+    free(path);
+    return done(ds, rc);
+}
+
+int blood_mediaio_win_acquire_lease(uint64_t owner, uint64_t dir_key, const uint8_t *p, size_t n, uint64_t *key) {
+    *key = 0;
+    if (!owner) return BAD;
+    WCHAR *leaf;
+    size_t wlen;
+    int rc = leaf_wide(p, n, &leaf, &wlen);
+    if (rc) return rc;
+    uint64_t minted = 0;
+    Slot *child = reserve(owner, &minted);
+    if (!child) { free(leaf); return ERROR_TOO_MANY_OPEN_FILES; }
+    Slot *ds = pin(dir_key);
+    if (!ds || !ds->is_dir || ds->h == INVALID_HANDLE_VALUE) {
+        if (ds) (void)done(ds, 0);
+        free(leaf);
+        return drop(child, STALE);
+    }
+    HANDLE h = INVALID_HANDLE_VALUE;
+    int writable = 1;
+    /* Deny write and delete sharing so the lock file cannot be replaced while held. */
+    rc = nt_open_rel(ds->h, leaf, wlen, FILE_GENERIC_READ | FILE_GENERIC_WRITE | SYNCHRONIZE,
+                     FILE_SHARE_READ,
+                     NT_FILE_OPEN_IF,
+                     NT_FILE_NON_DIRECTORY_FILE | NT_FILE_SYNCHRONOUS_IO_NONALERT | NT_FILE_OPEN_REPARSE_POINT,
+                     &h, NULL);
+    if (rc == DENIED) {
+        /* An existing read-only lock file can still be leased exclusively with no sharing. */
+        int rrc = nt_open_rel(ds->h, leaf, wlen, FILE_GENERIC_READ | SYNCHRONIZE,
+                              0,
+                              NT_FILE_OPEN,
+                              NT_FILE_NON_DIRECTORY_FILE | NT_FILE_SYNCHRONOUS_IO_NONALERT | NT_FILE_OPEN_REPARSE_POINT,
+                              &h, NULL);
+        if (rrc == 0) { rc = 0; writable = 0; }
+        else if (rrc != MISSING) rc = rrc;
+    }
+    (void)done(ds, 0);
+    free(leaf);
+    if (rc) return drop(child, rc);
+    child->h = h;
+    child->writable = writable;
+    if (GetFileType(child->h) != FILE_TYPE_DISK) return drop(child, SPECIAL);
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(child->h, &info)) return drop(child, error(GetLastError()));
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && is_name_surrogate_handle(child->h)) return drop(child, LINK);
+    if (info.dwFileAttributes & (FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_DIRECTORY)) return drop(child, SPECIAL);
+    if (info.nNumberOfLinks != 1) return drop(child, FORBIDDEN);
+    *key = minted;
+    return done(child, 0);
+}
+
+int blood_mediaio_win_is_locked_at(uint64_t dir_key, const uint8_t *p, size_t n, int *locked) {
+    *locked = 0;
+    WCHAR *leaf;
+    size_t wlen;
+    int rc = leaf_wide(p, n, &leaf, &wlen);
+    if (rc) return rc;
+    Slot *ds = pin(dir_key);
+    if (!ds || !ds->is_dir || ds->h == INVALID_HANDLE_VALUE) {
+        if (ds) (void)done(ds, 0);
+        free(leaf);
+        return STALE;
+    }
+    HANDLE h = INVALID_HANDLE_VALUE;
+    rc = nt_open_rel(ds->h, leaf, wlen, FILE_GENERIC_READ | FILE_GENERIC_WRITE | SYNCHRONIZE,
+                     FILE_SHARE_READ | FILE_SHARE_DELETE,
+                     NT_FILE_OPEN,
+                     NT_FILE_NON_DIRECTORY_FILE | NT_FILE_SYNCHRONOUS_IO_NONALERT | NT_FILE_OPEN_REPARSE_POINT,
+                     &h, NULL);
+    if (rc == DENIED) {
+        int rrc = nt_open_rel(ds->h, leaf, wlen, FILE_GENERIC_READ | SYNCHRONIZE,
+                              0,
+                              NT_FILE_OPEN,
+                              NT_FILE_NON_DIRECTORY_FILE | NT_FILE_SYNCHRONOUS_IO_NONALERT | NT_FILE_OPEN_REPARSE_POINT,
+                              &h, NULL);
+        if (rrc != MISSING) rc = rrc;
+    }
+    (void)done(ds, 0);
+    free(leaf);
+    if (rc == 0) {
+        CloseHandle(h);
+        return 0;
+    }
+    if (rc == MISSING || rc == PROTECTED) return 0;
+    if (rc == (int)ERROR_SHARING_VIOLATION || rc == (int)ERROR_LOCK_VIOLATION) {
+        *locked = 1;
+        return 0;
+    }
+    return rc;
 }

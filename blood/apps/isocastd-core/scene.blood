@@ -1,6 +1,6 @@
 namespace isocastd_core
 
-priv struct Clip { image: bool = false, bank_pic: bool = false, text_layer: bool = false, holding_old: bool = false, path: str = "", media_key: str = "", need_audio: bool = false, opening: bool = false, late: bool = false, offline: bool = false, chat: bool = false, id: str, restart: bool, active: bool = false, start: u64 = 0, audio: bool, sound_only: bool, frame: Option<frame.SurfaceDesc> = .None, fade_frame: Option<frame.SurfaceDesc> = .None, fade_t: f32 = 0.0, filter_asset: Option<FilterAssetRef> = .None }
+priv struct Clip { image: bool = false, bank_pic: bool = false, text_layer: bool = false, holding_old: bool = false, path: str = "", media_key: str = "", need_audio: bool = false, opening: bool = false, late: bool = false, offline: bool = false, chat: bool = false, id: str, restart: bool, active: bool = false, start: u64 = 0, audio: bool, sound_only: bool, frame: Option<frame.SurfaceDesc> = .None, fade_frame: Option<frame.SurfaceDesc> = .None, fade_t: f32 = 0.0, filter_asset: Option<FilterAssetRef> = .None, native_slot: u32 = 0, media_slot: u32 = 65535, audio_rebind: bool = false, audio_handoff: bool = false, audio_clear_prev: bool = false, audio_began_override: Option<u64> = .None, audio_handoff_at: Option<u64> = .None, offline_code: u32 = 0, offline_retry_at: u64 = 0, playlist: Option<PlaylistState> = .None }
 
 priv fn clip_key(row: std.json.Value) -> std.json.Value {
     let id = isocast.proto.get(row, "id")
@@ -13,7 +13,7 @@ priv fn clip_key(row: std.json.Value) -> std.json.Value {
         "media" => isocast.proto.array([id, isocast.proto.get(row, "files"),
             isocast.proto.value(isocast.proto.get(row, "speed").as_f64() ?? 1.0),
             isocast.proto.value(isocast.proto.flag(row, "loop", false)),
-            isocast.proto.value(isocast.proto.flag(row, "restart_on_activate", false))]),
+            isocast.proto.value(isocast.proto.flag(row, "restart_on_activate", true))]),
         "text" => text_clip_key(row),
         _ => .Null,
     }
@@ -69,22 +69,6 @@ priv fn image_inputs(setup: isocast.proto.Setup) -> Vec<(str, str)> {
 // setup paths lexically before selection and the native no-follow open.
 priv fn image_path(raw: str, cfg: Settings) -> str { picture_path(raw, cfg) }
 
-// Chat has no native reader. Move only chat when its index is needed;
-// movie indices also address mixer voices and must stay fixed.
-priv fn free_clip(clips: Vec<Clip>) -> u64 {
-    if (clips.find_index { c => !c.chat && !c.bank_pic && c.id.is_empty() }) is .Some(i) { return i }
-    if clips.len() < 8 { return clips.len() }
-    if clips.len() == 8 && (clips.find_index { c => c.chat }) is .Some(i) { return i }
-    if (clips.find_index { c => c.image && c.id.is_empty() }) is .Some(i) { return i }
-    clips.find_index { c => c.image && c.offline } ?? 8
-}
-
-priv fn put_clip(mut clips: Vec<Clip>, i: u64, move clip: Clip) {
-    if i == clips.len() { clips.push(move clip); return }
-    if clips[i].chat { let chat = clips[i].clone(); clips.push(chat) }
-    clips[i] = move clip
-}
-
 // Still images belong to image/slideshow sources and their bounded picture worker,
 // never the media clip decoder.
 priv fn is_still_media_path(path: str) -> bool {
@@ -99,103 +83,13 @@ priv fn is_still_media_path(path: str) -> bool {
 
 priv const INITIAL_CLIP_WAIT_TICKS: u64 = mediatime.TICKS_PER_SEC * 2
 
-// Reconcile media clip slots in place. Unchanged clips stay open in their slot;
-// removed slots close individually; new or changed clips open asynchronously.
-priv fn open_media(mut clips: Vec<Clip>, setup: isocast.proto.Setup, update: bool, mut pending: ImageNotices, sides: Vec<str>) -> bool needs { Host, std.sys.Fs } fails { Fault } {
-    let program = isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "program")
-    let audio = isocast.proto.strings(isocast.proto.get(program, "audio"))
-    let iso = isocast.control.iso_inputs(setup)
-    let rows = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
-    let keys = sidechains(rows, sides)
-    let changed = false
-
-    let active_ids: Vec<str> = [isocast.proto.text(s, "id", "") for s in rows if isocast.proto.text(s, "kind", "") == "media"]
-    if update {
-        for i in 0..clips.len() {
-            if clips[i].chat || clips[i].image || clips[i].bank_pic || clips[i].text_layer || clips[i].id.is_empty() { continue }
-            if !active_ids.contains(clips[i].id) {
-                let old_id = clips[i].id.clone()
-                if i < 8 { let _ = Host.clip_open(i.to_u32(), b"", 0.0, false, false) }
-                clips[i] = Clip { id: "", offline: true, restart: false, audio: false, sound_only: false }
-                if pending.sent.contains(old_id) { pending.changes.insert(old_id, 0u32) }
-                changed = true
-            }
-        }
-    }
-    for s in rows {
-        if isocast.proto.text(s, "kind", "") != "media" { continue }
-        let id = isocast.proto.text(s, "id", "")
-        let sound = audio.contains(id) || iso.contains(id) || keys.contains(id) ||
-            isocast.proto.text(isocast.proto.get(s, "audio"), "monitor", "off") != "off"
-        let files = isocast.proto.strings(isocast.proto.get(s, "files"))
-        if files.len() != 1 { fail fault("sources.$id.files: expected one local clip") }
-        let speed = isocast.proto.get(s, "speed").as_f64() ?? 1.0
-        let sound_only = files[0].ascii_lower_str().ends_with(".wav")
-        let looping = isocast.proto.flag(s, "loop", false)
-        let restart = isocast.proto.flag(s, "restart_on_activate", false)
-        let want_audio = sound || sound_only
-        let key = clip_key(s).encode()
-        let existing = clips.find_index { c => !c.chat && !c.image && !c.bank_pic && !c.text_layer && c.id == id }
-        if update && existing is .Some(ei) && !clips[ei].offline && clips[ei].media_key == key && (clips[ei].need_audio || !want_audio) {
-            let next_audio = !clips[ei].offline && (sound || clips[ei].sound_only)
-            if clips[ei].audio != next_audio { clips[ei].audio = next_audio; changed = true }
-            clips[ei].restart = restart
-            continue
-        }
-        let i = existing ?? free_clip(clips)
-        if i >= 8 { fail fault("sources.$id: up to eight local clips and images") }
-        let opened = !is_still_media_path(files[0]) && Host.clip_open(i.to_u32(), files[0], speed, looping, want_audio)
-        if !opened {
-            if i < clips.len() && clips[i].id == id {
-                let _ = Host.clip_open(i.to_u32(), b"", 0.0, false, false)
-            }
-            let code = if !(std.sys.Fs.exists(files[0]) ?? false) { MEDIA_MISSING } else { MEDIA_OPEN_FAILED }
-            pending.changes.insert(id.clone(), code)
-        } else if pending.sent.contains(id) {
-            pending.changes.insert(id.clone(), 0u32)
-        }
-        let clip_audio = opened && (sound || sound_only)
-        let entry = Clip {
-            id, media_key: key, need_audio: want_audio, opening: opened, offline: !opened,
-            restart, audio: clip_audio, sound_only,
-        }
-        put_clip(mut clips, i, move entry)
-        changed = true
-    }
-    changed
+// Thin hooks delegating media playlist management to playlist.blood.
+priv fn open_media(mut clips: Vec<Clip>, setup: isocast.proto.Setup, update: bool, mut pending: ImageNotices, sides: Vec<str>) -> bool needs { Host, std.sys.Fs } {
+    playlist_open_media(mut clips, setup, media_settings("", "", ""), update, mut pending, sides)
 }
 
-// Bound the start-of-take wait so fast local clips show from frame 0 while
-// slow or failing clips continue opening off the recording loop.
-priv fn wait_clips_initial(mut clips: Vec<Clip>, mut pending: ImageNotices, halt: Atomic<bool>) needs { Host } {
-    let deadline = Host.now_ticks().saturating_add(INITIAL_CLIP_WAIT_TICKS)
-    while !halt.load(.Acquire) {
-        let any_opening = false
-        for i in 0..clips.len() {
-            if clips[i].chat || clips[i].image || clips[i].bank_pic || clips[i].text_layer || !clips[i].opening || i >= 8 { continue }
-            let w = 0u32
-            let h = 0u32
-            if Host.clip_frame(i.to_u32(), 0u64, 0u64, 0u32, mut w, mut h) {
-                clips[i].opening = false
-                if w == 5u32 { clips[i].sound_only = true }
-                if pending.sent.contains(clips[i].id) { pending.changes.insert(clips[i].id.clone(), 0u32) }
-            } else if w == 3u32 {
-                any_opening = true
-            } else if w == 4u32 {
-                clips[i].opening = false
-                clips[i].offline = true
-                clips[i].audio = false
-                clips[i].frame = .None
-                pending.changes.insert(clips[i].id.clone(), MEDIA_OPEN_FAILED)
-            } else {
-                clips[i].opening = false
-            }
-        }
-        if !any_opening { break }
-        let now = Host.now_ticks()
-        if now >= deadline { break }
-        if !Host.sleep_until(now + mediatime.TICKS_PER_SEC / 500) { break }
-    }
+priv fn wait_clips_initial(mut clips: Vec<Clip>, mut pending: ImageNotices, halt: Atomic<bool>, fps: u32) needs { Host, std.sys.Fs } {
+    playlist_wait_initial(mut clips, mut pending, halt, fps)
 }
 
 // Keep the last states actually sent. Another edit can arrive before a
@@ -203,6 +97,8 @@ priv fn wait_clips_initial(mut clips: Vec<Clip>, mut pending: ImageNotices, halt
 priv struct ImageNotices {
     sent: std.BTreeMap<str, u32> = std.BTreeMap.new<str, u32>(),
     changes: std.BTreeMap<str, u32> = std.BTreeMap.new<str, u32>(),
+    warnings: Vec<str> = [],
+    media_budget: PlaylistBudget = PlaylistBudget {},
 }
 
 // These slots contain times only. They travel with the frame's input
@@ -275,7 +171,7 @@ priv fn sample_private(mut feeds: Vec<VideoFeed>, setup: isocast.proto.Setup, d:
         if !filtered_iso(setup, src) { continue }
         if feeds[0].filters.tracks[i].first is .None {
             if !filter_drawn(setup, d, src) { continue }
-            if (src.kind == "camera" || src.kind == "display" || src.kind == "window") &&
+            if (src.kind == "camera" || src.kind == "display" || src.kind == "window" || src.kind == "application") &&
                 !(feeds.any { f => f.spec.id == src.id && f.last is .Some(v) && v.epoch == d.epoch }) { continue }
             feeds[0].filters.tracks[i].first = .Some(slot)
         }
@@ -328,117 +224,83 @@ priv fn report_images(b: Bridge, mut pending: ImageNotices) needs { reactor.Reac
         if state == 0 || state == FILTER_RESTORED { let _ = pending.sent.remove(id) }
         else { pending.sent.insert(id, state) }
     }
+    let sent_w = 0u64
+    while sent_w < pending.warnings.len() && b.notes.len() < 64 {
+        warning_notice(b, pending.warnings[sent_w])
+        sent_w += 1
+    }
+    if sent_w > 0 {
+        let rem: Vec<str> = []
+        for k in sent_w..pending.warnings.len() { rem.push(pending.warnings[k].clone()) }
+        pending.warnings = move rem
+    }
 }
 
 priv fn open_clips(setup: isocast.proto.Setup, cfg: Settings, mut pending: ImageNotices, sides: Vec<str>, halt: Atomic<bool>)
-    -> Vec<Clip> needs { Host, std.sys.Fs } fails { Fault } {
+    -> Vec<Clip> needs { Host, std.sys.Fs } {
     let clips: Vec<Clip> = []
-    // Reserve media slots first, regardless of source order.
-    let _ = cfg.os.len()
-    let _ = open_media(mut clips, setup, false, mut pending, sides)?
-    wait_clips_initial(mut clips, mut pending, halt)
+    let _ = playlist_open_media(mut clips, setup, cfg, false, mut pending, sides)
+    wait_clips_initial(mut clips, mut pending, halt, std.num.max(1u32, setup.canvas.fps))
     sync_chat_clip(mut clips, setup)
     clips
 }
 
 priv fn reconcile_clips(mut clips: Vec<Clip>, setup: isocast.proto.Setup, mut pending: ImageNotices, sides: Vec<str>)
-    -> bool needs { Host, std.sys.Fs } fails { Fault } {
+    -> bool needs { Host, std.sys.Fs } {
+    reconcile_clips_with(mut clips, setup, media_settings("", "", ""), mut pending, sides)
+}
+
+priv fn reconcile_clips_with(mut clips: Vec<Clip>, setup: isocast.proto.Setup, cfg: Settings, mut pending: ImageNotices, sides: Vec<str>)
+    -> bool needs { Host, std.sys.Fs } {
     let kept: Vec<Clip> = []
     for c in clips { if !c.bank_pic && !c.text_layer { kept.push(c.clone()) } }
     clips = move kept
-    let changed = open_media(mut clips, setup, true, mut pending, sides)?
+    let changed = playlist_open_media(mut clips, setup, cfg, true, mut pending, sides)
     sync_chat_clip(mut clips, setup)
     changed
 }
 
-priv fn advance_clips(mut clips: Vec<Clip>, slot: u64, fps: u32, epoch: u64, pts: i64, duration: i64, setup: isocast.proto.Setup, d: Demand, outgoing_scene: Option<u64>, mut pending: ImageNotices)
-    needs { Host } {
-    for i in 0..clips.len() {
-        if clips[i].chat || clips[i].offline || clips[i].bank_pic || clips[i].text_layer || clips[i].id.is_empty() || i >= 8 { continue }
-        if clips[i].opening {
-            let pw = 0u32
-            let ph = 0u32
-            if !Host.clip_frame(i.to_u32(), 0u64, 0u64, 0u32, mut pw, mut ph) && pw == 3u32 {
-                clips[i].frame = .None
-                continue
-            }
-            clips[i].start = slot
-            clips[i].active = false
-            clips[i].late = true
-        }
-        if clips[i].sound_only {
-            if !clips[i].opening { continue }
-            let pw = 0u32
-            let ph = 0u32
-            if Host.clip_frame(i.to_u32(), 0u64, 0u64, 0u32, mut pw, mut ph) {
-                clips[i].opening = false
-                if pending.sent.contains(clips[i].id) { pending.changes.insert(clips[i].id.clone(), 0u32) }
-            } else if pw == 4u32 {
-                clips[i].opening = false
-                clips[i].late = false
-                clips[i].offline = true
-                clips[i].audio = false
-                pending.changes.insert(clips[i].id.clone(), MEDIA_OPEN_FAILED)
-            } else {
-                clips[i].opening = false
-            }
-            continue
-        }
-        let (rel_slot, prefetch_rewind) = step_clip_slot(mut clips[i], slot, setup, d, outgoing_scene)
-        // Bind the surface to a fresh generation each tick for Cover and transition aliases.
-        let token = frame.Token.new(19000, i.to_u16(), (slot%4294967295+1).to_u32())
-        let width = 0u32
-        let height = 0u32
-        if !Host.clip_frame(i.to_u32(), token.bits(), rel_slot, fps, mut width, mut height) {
-            if width == 3u32 {
-                // Clear while opening, on air (no stale frame on program), or across an
-                // epoch change (avoid StaleEpoch); keep the bound token while off air
-                // so ISO recordings and previews do not flash black during rewind.
-                if clips[i].opening || clips[i].active || !(clips[i].frame is .Some(f) && f.epoch == epoch) {
-                    clips[i].frame = .None
-                }
-                continue
-            }
-            if width == 5u32 {
-                // Audio-only clip finished opening without a video track.
-                clips[i].opening = false
-                clips[i].sound_only = true
-                clips[i].frame = .None
-                if pending.sent.contains(clips[i].id) { pending.changes.insert(clips[i].id.clone(), 0u32) }
-                continue
-            }
-            clips[i].opening = false
-            clips[i].late = false
-            clips[i].offline = true
-            if width == 4u32 { clips[i].audio = false }
-            clips[i].frame = .None
-            let code = if width == 1u32 { MEDIA_TIMEOUT } else if width == 2u32 { MEDIA_HELPER_FAILED }
-                else if width == 4u32 { MEDIA_OPEN_FAILED } else { MEDIA_DECODE_FAILED }
-            pending.changes.insert(clips[i].id.clone(), code)
-            continue
-        }
-        clips[i].opening = false
-        if pending.sent.contains(clips[i].id) { pending.changes.insert(clips[i].id.clone(), 0u32) }
-        clips[i].frame = .Some(frame.SurfaceDesc { width, height, format: .Bgra8, color: frame.ColorInfo.bt709(),
-            token, pts, duration, epoch, flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } })
-        if prefetch_rewind {
-            let pw = 0u32
-            let ph = 0u32
-            let _ = Host.clip_frame(i.to_u32(), 0u64, 1u64, 0u32, mut pw, mut ph)
-        }
-    }
+priv fn advance_clips(mut clips: Vec<Clip>, slot: u64, fps: u32, epoch: u64, pts: i64, duration: i64,
+    setup: isocast.proto.Setup, d: Demand, outgoing_scene: Option<u64>, mut pending: ImageNotices)
+    needs { Host, std.sys.Fs } {
+    playlist_advance_with(mut clips, slot, fps, epoch, pts, duration, setup, d, outgoing_scene, mut pending)
 }
 
 priv fn solid(setup: isocast.proto.Setup, id: str) -> compositor.Rgba {
     solid_source_color(setup, id)
 }
 
+priv fn fnv1a_32(s: str) -> u32 {
+    let h = 0x811c9dc5u32
+    let bytes: [u8] = s
+    for b in bytes { h = (h ^ b.to_u32()).wrapping_mul(0x01000193u32) }
+    if h == 0 { 1u32 } else { h }
+}
+
 priv fn raw_layer(mut scene: compositor.Scene, setup: isocast.proto.Setup, src: isocast.proto.Source,
     rect: compositor.Rect, index: u64, opacity: f32, radius: f32, live: Vec<LivePicture>, clips: Vec<Clip>) {
+    raw_layer_ctx(mut scene, setup, src, rect, index, .None, opacity, radius, live, clips)
+}
+
+priv fn raw_layer_ctx(mut scene: compositor.Scene, setup: isocast.proto.Setup, src: isocast.proto.Source,
+    rect: compositor.Rect, index: u64, pattern_slot: Option<u64>, opacity: f32, radius: f32,
+    live: Vec<LivePicture>, clips: Vec<Clip>) {
     let id = scene.layers.len()+1
     let z = id.to_i32()
     let layer = match src.kind {
-        "test_pattern" => compositor.Layer.test_pattern(id, index, 42, rect, z),
+        "test_pattern" => {
+            let canvas_slot = pattern_slot ?? index
+            let canvas_fps = if setup.canvas.fps > 0 { setup.canvas.fps } else { 30u32 }
+            let tp_fps = std.num.clamp(if src.fps > 0 { src.fps } else { canvas_fps }, 1u32, 240u32)
+            let cf = canvas_fps.to_u64()
+            let tf = tp_fps.to_u64()
+            let tp_frame = if tp_fps == canvas_fps { canvas_slot }
+                else { (canvas_slot / cf).saturating_mul(tf).saturating_add(((canvas_slot % cf) * tf) / cf) }
+            let tp_w = if src.width > 0 { src.width } else { setup.canvas.width }
+            let tp_h = if src.height > 0 { src.height } else { setup.canvas.height }
+            let flash = samples(canvas_slot % cf, canvas_fps) < 4800u64
+            compositor.Layer.test_pattern_rust(id, tp_frame, fnv1a_32(src.id), tp_w, tp_h, tp_fps, flash, src.id, rect, z)
+        },
         "ramp10" => compositor.Layer.ramp10(id, rect, z),
         "solid" | "color" => compositor.Layer.solid(id, solid(setup, src.id), rect, z),
         "chat" | "media" | "image" | "slideshow" | "text" => {
@@ -446,7 +308,7 @@ priv fn raw_layer(mut scene: compositor.Scene, setup: isocast.proto.Setup, src: 
             let .Some(surface) = clips[i].frame else { return }
             compositor.Layer.surface(id, surface, rect, z)
         },
-        "display" | "window" | "camera" | "browser" | "srt" | "whip" => {
+        "display" | "window" | "application" | "camera" | "browser" | "srt" | "whip" => {
             let .Some(i) = (live.find_index { row => row.id == src.id && row.surface.epoch == scene.epoch }) else { return }
             compositor.Layer.surface(id, live[i].surface, rect, z)
         },
@@ -455,8 +317,8 @@ priv fn raw_layer(mut scene: compositor.Scene, setup: isocast.proto.Setup, src: 
     if !rect.is_finite() || !opacity.is_finite() { return }
     layer.opacity = opacity.clamp(0.0, 1.0)
     layer.corner_radius = if radius.is_finite() { radius.clamp(0.0, 65536.0) } else { 0.0f32 }
-    // Keep the white sync field in pattern UV space, including on ISOs.
-    layer.marker = src.kind == "test_pattern" && setup.canvas.fps > 0 && index % setup.canvas.fps.to_u64() == 0
+    // Rust-matched TestPattern draws its bottom-quarter 100ms flash band directly.
+    layer.marker = false
     if src.kind == "slideshow" {
         if (clips.find_index { v => v.id == src.id }) is .Some(ci) && clips[ci].fade_frame is .Some(next_surf) && clips[ci].fade_t > 0.0 {
             let t = clips[ci].fade_t.clamp(0.0, 1.0)
@@ -610,6 +472,9 @@ priv fn item_placement(setup: isocast.proto.Setup, selected: u64, canvas: str, i
     item: isocast.proto.Item) -> Placement {
     let center = Placement {}
     if item.fit == "stretch" { return center }
+    if item.native_fit || item.align != "center" {
+        return Placement { align: align_factors(item.align), native: item.native_fit }
+    }
     let scenes = setup.raw.get_view("scenes") ?? return center
     let raw = scenes.at_view(selected) ?? return center
     let layout = if canvas.is_empty() { raw } else {
@@ -766,6 +631,31 @@ priv const FILTER_RESTORED: u32 = 16
 
 priv fn too_large(size: [u32; 2]) -> bool {
     size[0] > compositor.MAX_FILTER_SIDE || size[1] > compositor.MAX_FILTER_SIDE
+}
+
+// Decide once whether the simple correction/key shader can draw this
+// chain, and whether the whole picture has to be hidden.
+priv fn filter_policy(rows: Vec<std.json.Value>, oversized: bool) -> (bool, u32) {
+    if rows.len() > isocast.proto.MAX_FILTERS_PER_CHAIN { return (true, FILTER_TOO_LARGE) }
+    let keys = 0u64
+    let corrections = 0u64
+    let canvas = false
+    for f in rows {
+        if !isocast.proto.flag(f, "enabled", true) { continue }
+        match isocast.proto.text(f, "kind", "") {
+            "image_mask" => {
+                if isocast.proto.text(f, "path", "").trim().is_empty() { return (true, IMAGE_MASK_HIDDEN) }
+                canvas = true
+            },
+            "color_correction" => { corrections += 1 },
+            "chroma_key" | "color_key" | "luma_key" => { keys += 1 },
+            "shape_mask" | "gradient_mask" | "source_mask" | "crop_pad" | "scaling" | "scroll" |
+            "sharpen" | "lut" | "render_delay" => { canvas = true },
+            _ => (),
+        }
+    }
+    canvas = canvas || keys > 1 || corrections > 1
+    (canvas, if canvas && oversized { FILTER_TOO_LARGE } else { 0u32 })
 }
 
 priv fn filter_problem(src: isocast.proto.Source, oversized: bool) -> u32 {
@@ -1015,7 +905,9 @@ priv fn draw_items(mut scene: compositor.Scene, setup: isocast.proto.Setup, item
             scene.truncated_layers = scene.truncated_layers.saturating_add(1)
             break
         }
-        let base = compositor.Rect.new((dx+scale*item.x).to_f32(), (dy+scale*item.y).to_f32(),
+        let ax = item.x + animated(setup, item.animations, "x", index, 0.0)
+        let ay = item.y + animated(setup, item.animations, "y", index, 0.0)
+        let base = compositor.Rect.new((dx+scale*ax).to_f32(), (dy+scale*ay).to_f32(),
             (scale*item.w).to_f32(), (scale*item.h).to_f32())
         let spec = item_placement(setup, selected, layout_name, row, items.len(), item)
         let box = transformed_box(item, base)
@@ -1115,7 +1007,7 @@ priv fn extra_scene(setup: isocast.proto.Setup, selected: u64, canvas: isocast.p
     .Some(isocast.proto.scene(layout, canvas))
 }
 
-priv struct View { slot: Option<u64> = .None, filtered: Option<bool> = .None, starts: Vec<FirstDraw> = [], watch: u64 = 0, monitor: bool = false, width: u32, height: u32, source: str = "", canvas: str = "", stream: bool = false, time_ns: i64 = 0, still: bool = false }
+priv struct View { slot: Option<u64> = .None, pattern_slot: Option<u64> = .None, filtered: Option<bool> = .None, starts: Vec<FirstDraw> = [], watch: u64 = 0, monitor: bool = false, width: u32, height: u32, source: str = "", canvas: str = "", stream: bool = false, time_ns: i64 = 0, still: bool = false }
 
 priv fn view_time(setup: isocast.proto.Setup, id: str, index: u64, view: View, live: Vec<LivePicture>) -> FilterTime {
     if view.slot is .Some(slot) { return filter_time(setup, id, slot, view.starts) }
@@ -1188,6 +1080,7 @@ priv fn layout_scene(setup: isocast.proto.Setup, d: Demand, index: u64, view: Vi
                 } else {
                     raw_layer(mut scene, setup, src, rect, index, 1.0, 0.0, live, clips)
                 }
+                fit_iso_layers(mut scene, src, view.width, view.height)
             }
         }
     } else if selected < setup.scenes.len() {
@@ -1280,7 +1173,16 @@ priv fn render_submit(b: Bridge, mut warnings: RenderWarnings, mut gpu: composit
 
 priv fn render(b: Bridge, mut warnings: RenderWarnings, mut gpu: compositor.Engine, caps: compositor.BackendCaps,
     scene: compositor.Scene, outputs: [compositor.OutputSpec], mut encs: Vec<Encoder>, duration: i64, force: bool, forced: u64)
-    needs { Host, compositor.Compositor, Surfaces, codec.VideoEncoder, Codecs, reactor.Reactor } fails { Fault } {
+    -> u64 needs { Host, compositor.Compositor, Surfaces, codec.VideoEncoder, Codecs, reactor.Reactor } fails { Fault } {
+    if outputs.is_empty() {
+        return render_batch(b, mut warnings, mut gpu, caps, scene, outputs, mut encs, duration, force, forced)?
+    }
+    render_aspect_safe(b, mut warnings, mut gpu, caps, scene, outputs, mut encs, duration, force, forced)?
+}
+
+priv fn render_batch(b: Bridge, mut warnings: RenderWarnings, mut gpu: compositor.Engine, caps: compositor.BackendCaps,
+    scene: compositor.Scene, outputs: [compositor.OutputSpec], mut encs: Vec<Encoder>, duration: i64, force: bool, forced: u64)
+    -> u64 needs { Host, compositor.Compositor, Surfaces, codec.VideoEncoder, Codecs, reactor.Reactor } fails { Fault } {
     if outputs.is_empty() {
         if scene.truncated_layers > 0 {
             sync_render_warning(b, mut warnings,
@@ -1289,7 +1191,7 @@ priv fn render(b: Bridge, mut warnings: RenderWarnings, mut gpu: compositor.Engi
             sync_render_warning(b, mut warnings,
                 "Transition exceeded the ${caps.max_layers}-layer compositor limit; cut directly to destination scene")
         }
-        return
+        return 0u64
     }
     let rendering = Host.mark()
     let (plan, result) = render_submit(b, mut warnings, mut gpu, caps, scene, outputs)?
@@ -1321,6 +1223,7 @@ priv fn render(b: Bridge, mut warnings: RenderWarnings, mut gpu: compositor.Engi
             }
         }
     }
+    if force || (plan.path is .SkipStatic | .Passthrough) { 0u64 } else { result.fence }
 }
 
 // Keep indices and progress, never borrowed GPU surfaces. An interruption
@@ -1385,9 +1288,13 @@ priv fn cut_x(mut layer: compositor.Layer, left: f32, right: f32) -> bool {
 }
 
 // Static sources do not need a first-draw timestamp.
-priv fn tracked_source(src: isocast.proto.Source) -> bool {
-    source_has_tracked_filter(src)
+priv fn tracked_filters(filters: std.json.Value) -> bool {
+    filters_have_tracked_filter(filters)
 }
+
+priv fn tracked_source(src: isocast.proto.Source) -> bool { tracked_filters(src.filters) }
+
+priv fn tracked_scene(sc: isocast.proto.Scene) -> bool { tracked_filters(sc.filters) }
 
 priv fn elapsed_slots(fps: u32, due: i64, origin: i64) -> u64 {
     let elapsed = due.saturating_sub(origin)
@@ -1510,13 +1417,53 @@ priv fn layout_uses(setup: isocast.proto.Setup, at: u64, c: isocast.proto.Canvas
     filter_visible(setup, setup.scenes[at].items, id)
 }
 
+priv fn scene_shown_in(setup: isocast.proto.Setup, root_idx: u64, target_id: str, mut seen: std.BTreeSet<str>) -> bool {
+    if root_idx >= setup.scenes.len() { return false }
+    let sid = setup.scenes[root_idx].id
+    if sid == target_id { return true }
+    if !seen.insert(sid.clone()) { return false }
+    for it in setup.scenes[root_idx].items {
+        if !it.visible || it.opacity <= 0.0 || it.scene.is_empty() { continue }
+        if (setup.scenes.find_index { sc => sc.id == it.scene }) is .Some(ni) {
+            if scene_shown_in(setup, ni, target_id, mut seen) { return true }
+        }
+    }
+    false
+}
+
+priv fn scene_filter_drawn(setup: isocast.proto.Setup, d: Demand, scene_id: str) -> bool {
+    if d.covered {
+        let safe = isocast.proto.text(setup.cover, "scene", "")
+        if safe.is_empty() { return false }
+        if (setup.scenes.find_index { sc => sc.id == safe }) is .Some(si) {
+            let seen = std.BTreeSet.new<str>()
+            return scene_shown_in(setup, si, scene_id, mut seen)
+        }
+        return false
+    }
+    let seen = std.BTreeSet.new<str>()
+    if d.scene < setup.scenes.len() && scene_shown_in(setup, d.scene, scene_id, mut seen) { return true }
+    for m in d.monitors {
+        if m.viewers != 0 && !m.program {
+            if monitor_scene_index(setup, m) is .Some(ms) && ms < setup.scenes.len() {
+                let s2 = std.BTreeSet.new<str>()
+                if scene_shown_in(setup, ms, scene_id, mut s2) { return true }
+            }
+        }
+    }
+    false
+}
+
 priv fn start_filters(mut mix: Dissolve, setup: isocast.proto.Setup, d: Demand, slot: u64,
     live: Vec<LivePicture>, clips: Vec<Clip>) {
     if !mix.starts.is_empty() {
-        mix.starts.retain { row => setup.sources.any { src => src.id == row.id && src.filters.len() > 0 } }
+        mix.starts.retain { row =>
+            if row.is_scene { setup.scenes.any { sc => sc.id == row.id && sc.filters.len() > 0 } }
+            else { setup.sources.any { src => src.id == row.id && src.filters.len() > 0 } }
+        }
     }
     for src in setup.sources {
-        if src.filters.len() == 0 || (mix.starts.any { s => s.id == src.id }) || !tracked_source(src) { continue }
+        if src.filters.len() == 0 || (mix.starts.any { s => !s.is_scene && s.id == src.id }) || !tracked_source(src) { continue }
         if src.kind != "color" && src.kind != "solid" && src.kind != "test_pattern" && src.kind != "ramp10" {
             let captured = live.any { v => v.id == src.id && v.surface.epoch == d.epoch }
             if !captured && !(clips.any { c => c.id == src.id && c.frame is .Some(f) && f.epoch == d.epoch }) { continue }
@@ -1524,12 +1471,16 @@ priv fn start_filters(mut mix: Dissolve, setup: isocast.proto.Setup, d: Demand, 
         let start = slot
         // A private filtered capture can have become ready for the
         // first time while the program was covered.
-        if !live.is_empty() && (src.kind == "camera" || src.kind == "display" || src.kind == "window") {
+        if !live.is_empty() && (src.kind == "camera" || src.kind == "display" || src.kind == "window" || src.kind == "application") {
             for k in 0..live[0].times.len() {
                 if live[0].times[k].id == src.id { start = slot.saturating_sub(live[0].times[k].age); break }
             }
         }
         if start < slot || filter_drawn(setup, d, src) { mix.starts.push(FirstDraw { id: src.id.clone(), slot: start }) }
+    }
+    for sc in setup.scenes {
+        if sc.filters.len() == 0 || (mix.starts.any { s => s.is_scene && s.id == sc.id }) || !tracked_scene(sc) { continue }
+        if scene_filter_drawn(setup, d, sc.id) { mix.starts.push(FirstDraw { is_scene: true, id: sc.id.clone(), slot }) }
     }
     if !live.is_empty() {
         for i in 0..live[0].times.len() {
@@ -1703,7 +1654,9 @@ test "clip playback identity ignores label and mixer changes" {
     let before = media_inputs(isocast.proto.from_setup(doc)?)
     let renamed = isocast.proto.parse_json(r#"{"sources":[{"id":"movie","name":"Clip","audio":{"gain_db":-6,"muted":true}}]}"#)?
     assert before == media_inputs(isocast.proto.from_setup(isocast.proto.setup_patch(doc, renamed))?)
-    for change in [r#"{"files":["b.mov"]}"#, r#"{"speed":2}"#, r#"{"loop":true}"#, r#"{"restart_on_activate":true}"#] {
+    let explicit_default = isocast.proto.parse_json(r#"{"sources":[{"id":"movie","restart_on_activate":true}]}"#)?
+    assert before == media_inputs(isocast.proto.from_setup(isocast.proto.setup_patch(doc, explicit_default))?)
+    for change in [r#"{"files":["b.mov"]}"#, r#"{"speed":2}"#, r#"{"loop":true}"#, r#"{"restart_on_activate":false}"#] {
         let row = assigned(isocast.proto.parse_json(change)?, "id", isocast.proto.string("movie"))
         let patch = isocast.proto.object([("sources", isocast.proto.array([row]))])
         assert before != media_inputs(isocast.proto.from_setup(isocast.proto.setup_patch(doc, patch))?)
@@ -1779,7 +1732,7 @@ test "pattern crop and flips map the whole sync field in one draw" {
         {"source":"bars","style":{"transform":{"flip_horizontal":true}}}]}]}"#)?
     let bars = compose(pattern, Demand {}, 0, View { width: 100, height: 80 }, [], [])
     assert bars.layers.len() == 3 && bars.layers[0].dst_rect.width == 50.0
-    assert bars.layers[0].rotation_rad == 0.0 && bars.layers[0].marker
+    assert bars.layers[0].rotation_rad == 0.0 && (bars.layers[0].content is .TestPattern { flash: true, .. })
     assert bars.layers[0].src_crop.x == 1.0 && bars.layers[0].src_crop.width == -0.5
     assert bars.layers[0].src_crop.height == -1.0
     assert bars.layers[1].src_crop.width == 1.0 && bars.layers[1].src_crop.height == -0.75
@@ -2256,11 +2209,14 @@ test "media clip loading refuses still extensions and keeps unchanged clips open
         std.sys.Fs.write("/bed.wav", b"wav".to_vec())?
         let pending = ImageNotices {}
         let clips: Vec<Clip> = []
-        let _ = open_media(mut clips, setup, false, mut pending, [])?
+        let _ = open_media(mut clips, setup, false, mut pending, [])
         assert clips.len() == 3
-        assert clips[0].id == "still" && clips[0].offline && !clips[0].audio
-        assert clips[1].id == "anim" && clips[1].offline && !clips[1].audio
-        assert clips[2].id == "clip" && !clips[2].offline
+        let si = clips.find_index { c => c.id == "still" } ?? 99
+        let ai = clips.find_index { c => c.id == "anim" } ?? 99
+        let ci = clips.find_index { c => c.id == "clip" } ?? 99
+        assert si < 3 && clips[si].offline && !clips[si].audio
+        assert ai < 3 && clips[ai].offline && !clips[ai].audio
+        assert ci < 3 && !clips[ci].offline
         assert pending.changes.get_cloned("still") == .Some(MEDIA_OPEN_FAILED)
         assert pending.changes.get_cloned("anim") == .Some(MEDIA_OPEN_FAILED)
         opens.with_mutex { mut seen =>
@@ -2268,7 +2224,7 @@ test "media clip loading refuses still extensions and keeps unchanged clips open
             seen.clear()
         }
         // Reconciling to add bed.wav and drop still/anim must NOT reopen unchanged /clip.mp4.
-        let changed = reconcile_clips(mut clips, next, mut pending, [])?
+        let changed = reconcile_clips(mut clips, next, mut pending, [])
         assert changed
         opens.with_mutex { seen =>
             assert !(seen.any { row => row.1 == "/clip.mp4" })
@@ -2297,7 +2253,7 @@ test "reconcile_clips strips picture entries before assigning slots and keeps cl
         std.sys.Fs.write("/added.mp4", b"mp4".to_vec())?
         let pending = ImageNotices {}
         let clips: Vec<Clip> = []
-        let _ = open_media(mut clips, base, false, mut pending, [])?
+        let _ = open_media(mut clips, base, false, mut pending, [])
         assert clips.len() == 1 && clips[0].id == "clip" && clips[0].need_audio
         // Append eight picture_bank entries as advance_pictures does every tick.
         for k in 0u64..8 {
@@ -2306,7 +2262,7 @@ test "reconcile_clips strips picture entries before assigning slots and keeps cl
         opens.with_mutex { mut seen => seen.clear() }
         // Turning clip's monitor off must NOT reopen it, and adding a second clip
         // with 8 bank_pic entries present must assign slot 1 cleanly.
-        let changed = reconcile_clips(mut clips, mon_off_plus_new, mut pending, [])?
+        let changed = reconcile_clips(mut clips, mon_off_plus_new, mut pending, [])
         assert changed && clips.len() == 2
         assert clips[0].id == "clip" && clips[1].id == "added"
         opens.with_mutex { seen =>

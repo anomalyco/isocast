@@ -97,10 +97,11 @@ pub fn selector_names_verified(query: str, app: HiddenApp, windows_os: bool) -> 
 
 /// Whether a prior window or application selector `prev` was already allowed
 /// to capture the exact same hidden owner that `next_q` targets. Partial
-/// substrings, child-to-parent pivots and unverified editable labels never
-/// grandfather a retarget.
+/// substrings, child-to-parent pivots, unverified editable labels, and widening
+/// a single-window source into an application source never grandfather a retarget.
 pub fn prior_selector_grandfathers(
     prev: std.json.Value,
+    next_kind: str,
     next_q: str,
     entry: HiddenApp,
     all: Vec<HiddenApp>,
@@ -108,6 +109,7 @@ pub fn prior_selector_grandfathers(
 ) -> bool {
     let kind = text(prev, "kind", "")
     if kind != "window" && kind != "application" { return false }
+    if kind == "window" && next_kind == "application" { return false }
     if !get(prev, "device").is_null() { return false }
     let prev_q = text(prev, "app", "").trim()
     if prev_q.is_empty() || prev_q.contains("\u{0}") || is_raw_window_handle(prev_q) { return false }
@@ -175,6 +177,10 @@ pub fn effective_hidden(limits: InstallLimits) -> Vec<HiddenApp> {
 }
 
 pub fn validate_window_selector(mut out: Vec<Problem>, row: std.json.Value, id: str) {
+    validate_window_selector_for(mut out, row, id, true)
+}
+
+pub fn validate_window_selector_for(mut out: Vec<Problem>, row: std.json.Value, id: str, check_new: bool) {
     let kind = text(row, "kind", "")
     if kind != "window" && kind != "application" { return }
     let path = "sources.$id"
@@ -186,6 +192,10 @@ pub fn validate_window_selector(mut out: Vec<Problem>, row: std.json.Value, id: 
         issue(mut out, "$path.app", "app name must not contain NUL")
     } else if is_raw_window_handle(app) {
         issue(mut out, "$path.app", "give the app name or bundle id, not a window handle")
+    } else if check_new && app.contains("\n") {
+        issue(mut out, "$path.app", "app name must not contain a newline")
+    } else if check_new && kind == "application" && app.trim().is_empty() {
+        issue(mut out, "$path.app", "give the app's name or bundle id (must not be blank)")
     }
 }
 
@@ -294,7 +304,7 @@ pub fn check_hidden_sources(caller: Caller, before: Setup, after: Setup) fails {
         if !selector_changed(was, row) { continue }
         for entry in all {
             if !selector_captures_hidden(query, entry) { continue }
-            if was is .Some(prev) && prior_selector_grandfathers(prev, query, entry, all, false) { continue }
+            if was is .Some(prev) && prior_selector_grandfathers(prev, kind, query, entry, all, false) { continue }
             let label = hidden_label(entry)
             fail denied("sources.$id.app: it would show $label, which is hidden; Show the app first with unhide_app")
         }
@@ -399,6 +409,21 @@ test "hidden app selector rules enforce bundle families, names, paths, person ex
     let to_child = from_setup(setup_patch(by_id.raw, parse_json(r#"{"sources":[{"id":"win","kind":"window","app":"com.chat.popup"}]}"#)?))?
     authorize_change(mcp, by_id, retitled)?
     assert (try authorize_change(mcp, by_id, to_child)) is .Err(e) && e.code == NOT_PERMITTED
+
+    // Restricted callers may not widen an existing hidden-app window source into an
+    // application source (even for the same exact owner), while a person may, and
+    // narrowing application -> window or widening a non-hidden app remains allowed.
+    let widened = from_setup(setup_patch(retitled.raw, parse_json(r#"{"sources":[{"id":"win","kind":"application","app":"com.chat","title":null}]}"#)?))?
+    let widened_by_name = from_setup(setup_patch(existing.raw, parse_json(r#"{"sources":[{"id":"win","kind":"application","app":"chat"}]}"#)?))?
+    assert (try authorize_change(mcp, retitled, widened)) is .Err(e) && e.code == NOT_PERMITTED
+    assert (try authorize_change(mcp, existing, widened_by_name)) is .Err(e) && e.code == NOT_PERMITTED
+    let person_cli = attributed(.LocalPerson { by: "local", limits: limits.clone() }, "cli")
+    authorize_change(person_cli, retitled, widened)?
+    let narrowed = from_setup(setup_patch(widened.raw, parse_json(r#"{"sources":[{"id":"win","kind":"window","app":"com.chat"}]}"#)?))?
+    authorize_change(mcp, widened, narrowed)?
+    let notes_win = from_setup(setup_patch(base.raw, parse_json(r#"{"sources":[{"id":"n","kind":"window","app":"Notes"}]}"#)?))?
+    let notes_app = from_setup(setup_patch(notes_win.raw, parse_json(r#"{"sources":[{"id":"n","kind":"application","app":"Notes"}]}"#)?))?
+    authorize_change(mcp, notes_win, notes_app)?
 
     // Restricted callers cannot relabel an existing display hidden_apps entry while live
     // (including adding a label to a nameless entry or via a second display source).

@@ -4,6 +4,19 @@ priv const MASK: str = "[redacted]"
 priv const IMAGE: str = "[image omitted]"
 priv const MAX_SECRET_LEN: u64 = 65536
 
+/// Byte-wise ASCII case-insensitive prefix check with no string slicing.
+/// Caller supplies a lowercase ASCII prefix.
+pub fn starts_with_ascii_ci(s: str, prefix: str) -> bool {
+    let m = prefix.len()
+    if s.len() < m { return false }
+    for i in 0..m {
+        let b = s.byte(i)
+        let low = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if low != prefix.byte(i) { return false }
+    }
+    true
+}
+
 pub struct Redactor {
     priv seeds: Vec<str>,
     pub home_dir: Option<str> = .None,
@@ -101,9 +114,10 @@ priv fn decode_percent_ascii(raw: str) -> str {
 }
 
 priv fn is_url_sensitive_key(raw: str) -> bool {
-    if raw.len() < 2 || raw.len() > 384 { return false }
+    if raw.len() < 2 { return false }
     let decoded = if raw.contains("%") { decode_percent_ascii(raw).trim() } else { raw.trim() }
-    if decoded.len() < 2 || decoded.len() > 128 { return false }
+    if decoded.len() < 2 { return false }
+    if decoded.contains("%00") { return true }
     let key = std.text.ascii_lower_str(decoded)
     match key {
         "key" | "sdp" | "token" | "password" | "passwd" | "passphrase" | "secret"
@@ -129,7 +143,7 @@ priv fn is_url_sensitive_key(raw: str) -> bool {
         let sep = i == n || key.byte(i) == '_' || key.byte(i) == '-' || key.byte(i) == '.' || key.byte(i) == '+' || key.byte(i) == ' '
         if !sep { continue }
         last_start = start
-        if key[start..i] is "token" | "secret" | "password" | "passwd" | "passphrase" | "auth" | "oauth"
+        if key[start..i] is "token" | "secret" | "password" | "passwd" | "passphrase" | "pwd" | "auth" | "oauth"
             | "bearer" | "jwt" | "credential" | "credentials" | "cookie" | "cookies"
             | "signature" | "sig" | "hmac" | "streamid" | "apikey" | "sessionid" {
             return true
@@ -145,7 +159,7 @@ priv fn looks_like_secret_val(raw: str) -> bool {
     if val.len() < 7 { return false }
     let b0 = val.byte(0)
     if b0 == 'l' && val.len() >= 16 && val.starts_with("live_") { return true }
-    if (b0 == 'b' || b0 == 'B') && std.text.ascii_lower_str(val[0..7].clone()) == "bearer " { return true }
+    if (b0 == 'b' || b0 == 'B') && starts_with_ascii_ci(val, "bearer ") { return true }
     if b0 == 'e' && val.len() >= 20 && val.starts_with("eyJ") {
         let dots = 0u64
         for i in 0..val.len() {
@@ -246,56 +260,597 @@ priv fn is_quote_close(s: str, q: u64, quote: u8, open: u8) -> bool {
     false
 }
 
-priv fn mark_param_list(mut marks: Vec<u8>, s: str, start: u64, end: u64) {
+priv const SCRUB_NEST_MAX_DEPTH: u64 = 4
+priv const SCRUB_NEST_MAX_WORK: u64 = 64
+priv const SCRUB_MAX_ITEMS: u64 = 1024
+priv const SCRUB_MAX_WORK_BYTES: u64 = 131_072
+
+@derive(Copy)
+priv struct ScrubBudget {
+    nest_left: u64 = SCRUB_NEST_MAX_WORK
+    items_left: u64 = SCRUB_MAX_ITEMS
+    bytes_left: u64 = SCRUB_MAX_WORK_BYTES
+}
+
+priv fn ScrubBudget.take_item(mut b: ScrubBudget) -> bool {
+    if b.items_left == 0 { return false }
+    b.items_left -= 1
+    true
+}
+
+priv fn ScrubBudget.take_nest(mut b: ScrubBudget, bytes: u64) -> bool {
+    if b.nest_left == 0 || bytes > b.bytes_left { return false }
+    b.nest_left -= 1
+    b.bytes_left -= bytes
+    true
+}
+
+priv fn scrub_is_decodable_pct_byte(c: u8) -> bool {
+    (c >= 32 && c < 127) || c == '\t' || c == '\n' || c == '\r'
+}
+
+priv fn scrub_has_encoded_url_delimiter(raw: str) -> bool {
+    if !raw.contains("%") { return false }
+    let i = 0u64
+    let n = raw.len()
+    while i + 2 < n {
+        if raw.byte(i) == '%' {
+            if hex_val(raw.byte(i + 1)) is .Some(hi) && hex_val(raw.byte(i + 2)) is .Some(lo) {
+                let c = (hi << 4) | lo
+                if c is ':' | '/' | '\\' | '?' | '#' | '&' | '=' | ';' | ',' | '@' | '%' {
+                    return true
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn scrub_has_decodable_pct(raw: str) -> bool {
+    if !raw.contains("%") { return false }
+    let i = 0u64
+    let n = raw.len()
+    while i + 2 < n {
+        if raw.byte(i) == '%' {
+            if hex_val(raw.byte(i + 1)) is .Some(hi) && hex_val(raw.byte(i + 2)) is .Some(lo) {
+                let c = (hi << 4) | lo
+                if scrub_is_decodable_pct_byte(c) { return true }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn scrub_decode_pct_once(raw: str) -> (str, bool) {
+    if !raw.contains("%") { return (raw.clone(), false) }
+    let out = std.text.with_capacity(raw.len())
+    let i = 0u64
+    let n = raw.len()
+    let changed = false
+    while i < n {
+        let b = raw.byte(i)
+        if b == '%' && i + 2 < n {
+            if hex_val(raw.byte(i + 1)) is .Some(hi) && hex_val(raw.byte(i + 2)) is .Some(lo) {
+                let c = (hi << 4) | lo
+                if (c >= 32 && c < 127) || c == '\t' || c == '\n' || c == '\r' {
+                    std.text.push_byte(mut out, c)
+                    changed = true
+                    i += 3
+                    continue
+                }
+            }
+        }
+        if b < 128 {
+            std.text.push_byte(mut out, b)
+            i += 1
+        } else {
+            let width = if b < 224 { 2u64 } else if b < 240 { 3u64 } else { 4u64 }
+            if i + width > n { break }
+            out.push(raw[i..(i + width)])
+            i += width
+        }
+    }
+    (if changed { out } else { raw.clone() }, changed)
+}
+
+priv fn scrub_is_placeholder(raw: str) -> bool {
+    let t = raw.trim()
+    if t == MASK { return true }
+    if t.contains("%") {
+        let (dec, ch) = scrub_decode_pct_once(t)
+        if ch && dec == MASK { return true }
+    }
+    false
+}
+
+priv fn scrub_is_all_eq(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if s.byte(i) != '=' { return false }
+    }
+    true
+}
+
+priv fn scrub_matches_live_stream_key(s: str) -> bool {
+    let n = s.len()
+    if n < 20 || !s.contains("live_") { return false }
+    let i = 0u64
+    while i + 20 <= n {
+        let found = s.find_from("live_", i) ?? return false
+        if found == 0 || (!std.text.is_ascii_alnum(s.byte(found - 1)) && s.byte(found - 1) != '_') {
+            let p = found + 5
+            while p < n && s.byte(p) >= '0' && s.byte(p) <= '9' { p += 1 }
+            if p - (found + 5) >= 4 && p < n && s.byte(p) == '_' {
+                let ks = p + 1
+                let e = ks
+                while e < n && (std.text.is_ascii_alnum(s.byte(e)) || s.byte(e) == '_' || s.byte(e) == '-') { e += 1 }
+                if e - ks >= 10 { return true }
+            }
+        }
+        i = found + 5
+    }
+    false
+}
+
+priv fn scrub_secret_val_safe(raw: str) -> bool {
+    if raw.len() < 7 { return false }
+    let (val, _) = scrub_decode_pct_once(raw)
+    let t = val.trim()
+    if t.len() < 7 { return false }
+    if scrub_matches_live_stream_key(t) { return true }
+    if starts_with_ascii_ci(t, "bearer ") && !t[7..t.len()].trim().is_empty() { return true }
+    if starts_with_ascii_ci(t, "basic ") {
+        let tok = t[6..t.len()].trim()
+        if tok.len() >= 4 && tok.len() <= 4096 && tok.len() % 4 == 0 {
+            if (try std.enc.base64_decode_vec(tok, .Standard)) is .Ok(decoded) {
+                let has_colon = false
+                let ok = for b in decoded {
+                    if b < 32 || b >= 127 { break false }
+                    if b == ':' { has_colon = true }
+                } else { true }
+                if ok && has_colon { return true }
+            }
+        }
+    }
+    if t.len() >= 20 && t.starts_with("eyJ") {
+        let dots = 0u64
+        for i in 0..t.len() {
+            if t.byte(i) == '.' { dots += 1 }
+        }
+        if dots >= 2 { return true }
+    }
+    false
+}
+
+priv fn scrub_last_slash_seg(s: str) -> str {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == '/' { return s[(i + 1)..s.len()].clone() }
+    }
+    s.clone()
+}
+
+priv fn scrub_authority_has_at(auth: str) -> bool {
+    if auth.contains("@") { return true }
+    if auth.contains("%") {
+        let (dec, ch) = scrub_decode_pct_once(auth)
+        if ch && dec.contains("@") { return true }
+    }
+    false
+}
+
+priv fn scrub_authority_has_non_numeric_port(auth: str) -> bool {
+    if auth.is_empty() { return false }
+    let n = auth.len()
+    let port_start = 0u64
+    if auth.byte(0) == '[' {
+        let close = auth.find("]") ?? return true
+        if close + 1 == n { return false }
+        if auth.byte(close + 1) != ':' { return true }
+        port_start = close + 2
+    } else {
+        let colon = auth.find(":") ?? return false
+        port_start = colon + 1
+    }
+    if port_start == n { return false }
+    let val = 0u64
+    for i in port_start..n {
+        let b = auth.byte(i)
+        if b < '0' || b > '9' { return true }
+        val = val * 10 + (b - '0').to_u64()
+        if val > 65535 { return true }
+    }
+    false
+}
+
+priv fn scrub_last_subdelim_seg(s: str) -> str {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        let b = s.byte(i)
+        if b == ';' || b == ',' { return s[(i + 1)..s.len()].clone() }
+    }
+    s.clone()
+}
+
+priv fn scrub_is_nested_scheme(s: str) -> bool {
+    s is "http" | "https" | "ws" | "wss" | "rtmp" | "rtmps" | "rtsp" | "rtsps" | "srt" | "ftp" | "file"
+}
+
+priv fn scrub_starts_with_scheme_colon(s: str) -> bool {
+    let colon = s.find(":") ?? return false
+    if colon < 2 || colon > 12 { return false }
+    scrub_is_nested_scheme(std.text.ascii_lower_str(s[0..colon].clone()))
+}
+
+priv fn scrub_key_is_sensitive(raw_k: str) -> bool {
+    if is_url_sensitive_key(raw_k) { return true }
+    if raw_k.contains("/") {
+        let tail = scrub_last_slash_seg(raw_k)
+        if !tail.is_empty() && is_url_sensitive_key(tail) { return true }
+    }
+    if raw_k.contains(";") || raw_k.contains(",") {
+        let sub = scrub_last_subdelim_seg(raw_k)
+        if !sub.is_empty() && is_url_sensitive_key(sub) { return true }
+    }
+    false
+}
+
+priv fn scrub_nested_params_has_secret(raw: str, depth: u64, mut budget: ScrubBudget) -> bool {
+    let i = 0u64
+    let n = raw.len()
+    while i < n {
+        if !budget.take_item() { return true }
+        let start = i
+        while i < n && raw.byte(i) != '&' { i += 1 }
+        let seg = raw[start..i].clone()
+        if !seg.is_empty() && !scrub_is_placeholder(seg) {
+            if (try seg.split_once("=")) is .Ok(pair) {
+                if !pair.after.is_empty() && !scrub_is_placeholder(pair.after) {
+                    if scrub_key_is_sensitive(pair.before) || scrub_secret_val_safe(pair.after) {
+                        return true
+                    }
+                    if !scrub_is_all_eq(pair.after) && scrub_nested_value_has_secret(pair.after, depth, mut budget) {
+                        return true
+                    }
+                }
+                if (pair.before.contains("://") || pair.before.contains("/") || pair.before.contains(";")
+                    || pair.before.contains(",") || pair.before.contains("%"))
+                    && scrub_nested_value_has_secret(pair.before, depth, mut budget) {
+                    return true
+                }
+            } else if scrub_nested_value_has_secret(seg, depth, mut budget) {
+                return true
+            }
+        }
+        if i < n { i += 1 }
+    }
+    false
+}
+
+priv fn scrub_nested_fragment_has_secret(frag: str, depth: u64, mut budget: ScrubBudget) -> bool {
+    if frag.is_empty() || scrub_is_placeholder(frag) { return false }
+    if (try frag.split_once("#")) is .Ok(parts) {
+        if depth >= SCRUB_NEST_MAX_DEPTH || !budget.take_nest(frag.len()) { return true }
+        if scrub_nested_fragment_has_secret(parts.before, depth + 1, mut budget) { return true }
+        return scrub_nested_fragment_has_secret(parts.after, depth + 1, mut budget)
+    }
+    if (try frag.split_once("?")) is .Ok(pair) {
+        if scrub_nested_fragment_has_secret(pair.before, depth, mut budget) { return true }
+        return scrub_nested_params_has_secret(pair.after, depth, mut budget)
+    }
+    if frag.contains("=") || frag.contains("&") || frag.contains(";") || frag.contains(",") {
+        return scrub_nested_params_has_secret(frag, depth, mut budget)
+    }
+    scrub_nested_value_has_secret(frag, depth, mut budget)
+}
+
+priv fn scrub_nested_url_has_secret(url_s: str, depth: u64, mut budget: ScrubBudget) -> bool {
+    let scheme = ""
+    let rest = url_s.clone()
+    let scheme_rel = false
+    if (try url_s.split_once("://")) is .Ok(parts) {
+        scheme = std.text.ascii_lower_str(parts.before)
+        rest = parts.after.clone()
+    } else if url_s.starts_with("//") {
+        scheme_rel = true
+        rest = url_s[2..url_s.len()].clone()
+    } else if (try url_s.split_once(":")) is .Ok(parts) {
+        scheme = std.text.ascii_lower_str(parts.before)
+        rest = parts.after.clone()
+    }
+    let special = scheme_rel || (scheme is "http" | "https" | "ws" | "wss" | "ftp")
+    let is_srt = scheme == "srt"
+    let n = rest.len()
+    let hash = if is_srt { n } else { rest.find("#") ?? n }
+    let before_hash = rest[0..hash].clone()
+    let frag: Option<str> = if hash < n { .Some(rest[(hash + 1)..n].clone()) } else { .None }
+    let q_pos = before_hash.find("?") ?? before_hash.len()
+    let before_q = before_hash[0..q_pos].clone()
+    let query: Option<str> = if q_pos < before_hash.len() {
+        .Some(before_hash[(q_pos + 1)..before_hash.len()].clone())
+    } else { .None }
+    let auth_start = 0u64
+    if special {
+        while auth_start < before_q.len() && (before_q.byte(auth_start) == '/' || before_q.byte(auth_start) == '\\') {
+            auth_start += 1
+        }
+    }
+    let slash = auth_start
+    while slash < before_q.len() {
+        let b = before_q.byte(slash)
+        if b == '/' || (special && b == '\\') { break }
+        slash += 1
+    }
+    let auth = before_q[auth_start..slash].clone()
+    if scrub_authority_has_at(auth) { return true }
+    if scrub_authority_has_non_numeric_port(auth) && (url_s.contains("@") || url_s.contains("%40")) {
+        return true
+    }
+    let path = before_q[slash..before_q.len()].clone()
+    if auth.ends_with(":") && path.starts_with("//") {
+        let joined = "$auth$path"
+        if query is .Some(q) { joined.push("?"); joined.push(q) }
+        if frag is .Some(f) { joined.push("#"); joined.push(f) }
+        if depth >= SCRUB_NEST_MAX_DEPTH || !budget.take_nest(joined.len()) { return true }
+        if scrub_nested_value_has_secret(joined, depth + 1, mut budget) { return true }
+    }
+    if !path.is_empty() {
+        if path.contains("://") {
+            if depth >= SCRUB_NEST_MAX_DEPTH || !budget.take_nest(path.len()) { return true }
+            if scrub_nested_value_has_secret(path, depth + 1, mut budget) { return true }
+        }
+        for seg in path.split("/") {
+            if !budget.take_item() { return true }
+            if seg.is_empty() || scrub_is_placeholder(seg) { continue }
+            if scrub_secret_val_safe(seg) { return true }
+            if (seg.contains("=") || seg.contains(";") || seg.contains(",") || seg.contains("%"))
+                && scrub_nested_value_has_secret(seg, depth, mut budget) {
+                return true
+            }
+        }
+    }
+    if query is .Some(q) && scrub_nested_params_has_secret(q, depth, mut budget) { return true }
+    if frag is .Some(f) && scrub_nested_fragment_has_secret(f, depth, mut budget) { return true }
+    false
+}
+
+priv fn scrub_nested_value_has_secret(raw: str, depth: u64, mut budget: ScrubBudget) -> bool {
+    if raw.is_empty() || scrub_is_placeholder(raw) { return false }
+    if scrub_secret_val_safe(raw) { return true }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || scrub_is_placeholder(trimmed) { return false }
+    let has_scheme_sep = raw.contains("://")
+    let has_rel_auth = trimmed.starts_with("//")
+    let has_scheme_colon = !has_scheme_sep && scrub_starts_with_scheme_colon(trimmed)
+    let has_q = raw.contains("?")
+    let has_h = raw.contains("#")
+    let has_eq = raw.contains("=")
+    let has_semi = raw.contains(";")
+    let has_comma = raw.contains(",")
+    let has_pct = raw.contains("%")
+    if raw.contains("/") {
+        for seg in raw.split("/") {
+            if !budget.take_item() { return true }
+            if seg.len() >= 7 && !scrub_is_placeholder(seg) && scrub_secret_val_safe(seg) {
+                return true
+            }
+        }
+    }
+    if !has_scheme_sep && !has_rel_auth && !has_scheme_colon
+        && !has_q && !has_h && !has_eq && !has_semi && !has_comma && !has_pct {
+        return false
+    }
+    let checked_whole = false
+    let decoded_already = false
+    if has_scheme_sep {
+        if (try trimmed.split_once("://")) is .Ok(parts) && !parts.before.is_empty() && parts.before.len() <= 24 {
+            if depth >= SCRUB_NEST_MAX_DEPTH || !budget.take_nest(trimmed.len()) { return true }
+            if scrub_nested_url_has_secret(trimmed, depth + 1, mut budget) { return true }
+            checked_whole = true
+        } else if (try raw.find("://")) is .Ok(pos) {
+            if depth >= SCRUB_NEST_MAX_DEPTH || !budget.take_nest(raw.len() - pos) { return true }
+            let s = pos
+            while s > 0 && (std.text.is_ascii_alnum(raw.byte(s - 1)) || raw.byte(s - 1) == '+' || raw.byte(s - 1) == '-' || raw.byte(s - 1) == '.') {
+                s -= 1
+            }
+            if scrub_nested_url_has_secret(raw[s..raw.len()].clone(), depth + 1, mut budget) { return true }
+        }
+    } else if has_rel_auth || has_scheme_colon {
+        if depth >= SCRUB_NEST_MAX_DEPTH || !budget.take_nest(trimmed.len()) { return true }
+        if scrub_nested_url_has_secret(trimmed, depth + 1, mut budget) { return true }
+        checked_whole = true
+    }
+    if !checked_whole {
+        if has_q || has_h {
+            if depth >= SCRUB_NEST_MAX_DEPTH || !budget.take_nest(raw.len()) { return true }
+            let n = raw.len()
+            let hash = raw.find("#") ?? n
+            let before_hash = raw[0..hash].clone()
+            let frag: Option<str> = if hash < n { .Some(raw[(hash + 1)..n].clone()) } else { .None }
+            let q_pos = before_hash.find("?") ?? before_hash.len()
+            let query: Option<str> = if q_pos < before_hash.len() {
+                .Some(before_hash[(q_pos + 1)..before_hash.len()].clone())
+            } else { .None }
+            let rel_path = before_hash[0..q_pos].clone()
+            if rel_path.contains("%") && rel_path.contains("//") && scrub_has_decodable_pct(rel_path) {
+                let (dec_p, ch_p) = scrub_decode_pct_once(rel_path)
+                if ch_p && scrub_nested_value_has_secret(dec_p, depth + 1, mut budget) { return true }
+            }
+            if query is .Some(q) && scrub_nested_params_has_secret(q, depth + 1, mut budget) { return true }
+            if frag is .Some(f) && scrub_nested_fragment_has_secret(f, depth + 1, mut budget) { return true }
+        } else if has_semi || has_comma {
+            if depth >= SCRUB_NEST_MAX_DEPTH { return true }
+            let i = 0u64
+            let n = raw.len()
+            while i < n {
+                if !budget.take_item() { return true }
+                let start = i
+                while i < n && raw.byte(i) != ';' && raw.byte(i) != ',' { i += 1 }
+                let part = raw[start..i].clone()
+                if !part.is_empty() && scrub_nested_params_has_secret(part, depth + 1, mut budget) {
+                    return true
+                }
+                if i < n { i += 1 }
+            }
+        } else if has_eq {
+            if raw.contains("&") {
+                if depth >= SCRUB_NEST_MAX_DEPTH || !budget.take_nest(raw.len()) { return true }
+                if scrub_nested_params_has_secret(raw, depth + 1, mut budget) { return true }
+            } else if raw.contains("/") {
+                if depth >= SCRUB_NEST_MAX_DEPTH || !budget.take_nest(raw.len()) { return true }
+                for seg in raw.split("/") {
+                    if !budget.take_item() { return true }
+                    if !seg.is_empty() && scrub_nested_params_has_secret(seg, depth + 1, mut budget) { return true }
+                }
+            } else if !scrub_is_all_eq(raw) {
+                if depth >= SCRUB_NEST_MAX_DEPTH || !budget.take_nest(raw.len()) { return true }
+                if scrub_nested_params_has_secret(raw, depth + 1, mut budget) { return true }
+            }
+        } else if has_pct && scrub_has_decodable_pct(raw) {
+            decoded_already = true
+            if depth >= SCRUB_NEST_MAX_DEPTH || !budget.take_nest(raw.len()) { return true }
+            let (dec, ch) = scrub_decode_pct_once(raw)
+            if ch && dec != raw {
+                if scrub_nested_value_has_secret(dec, depth + 1, mut budget) { return true }
+            }
+        }
+    }
+    if !decoded_already && has_pct && scrub_has_encoded_url_delimiter(raw) {
+        if depth >= SCRUB_NEST_MAX_DEPTH || !budget.take_nest(raw.len()) { return true }
+        let (dec, ch) = scrub_decode_pct_once(raw)
+        if ch && dec != raw {
+            if scrub_nested_value_has_secret(dec, depth + 1, mut budget) { return true }
+        }
+    }
+    false
+}
+
+priv fn mark_param_list_budget(mut marks: Vec<u8>, s: str, start: u64, end: u64, mut budget: ScrubBudget) {
     let i = start
     while i < end {
+        if !budget.take_item() {
+            hide(mut marks, i, end, 1)
+            break
+        }
         let seg_start = i
         while i < end && s.byte(i) != '&' { i += 1 }
         let seg_end = i
         let eq = seg_start
         while eq < seg_end && s.byte(eq) != '=' { eq += 1 }
         if eq < seg_end {
+            let key_s = s[seg_start..eq].clone()
+            if (key_s.contains("%") || key_s.contains("/") || key_s.contains(";") || key_s.contains(","))
+                && scrub_nested_value_has_secret(key_s, 0, mut budget) {
+                hide(mut marks, seg_start, seg_end, 1)
+                if i < end { i += 1 }
+                continue
+            }
             let v_start = eq + 1
             if v_start < seg_end {
                 let klen = eq - seg_start
                 let vlen = seg_end - v_start
                 let is_mask = vlen == MASK.len() && s.matches_at(v_start, MASK)
                 let sensitive = !is_mask && (
-                    (klen >= 2 && is_url_sensitive_key(s[seg_start..eq].clone()))
+                    (klen >= 2 && scrub_key_is_sensitive(s[seg_start..eq].clone()))
                     || (vlen >= 7 && looks_like_secret_val(s[v_start..seg_end].clone()))
                 )
                 if sensitive {
                     hide(mut marks, v_start, seg_end, 1)
-                } else if vlen >= 4 && s[v_start..seg_end].contains(";") {
-                    let sub = v_start
-                    while sub < seg_end {
-                        let part_start = sub
-                        while sub < seg_end && s.byte(sub) != ';' { sub += 1 }
-                        let sub_eq = part_start
-                        while sub_eq < sub && s.byte(sub_eq) != '=' { sub_eq += 1 }
-                        if sub_eq < sub && sub_eq + 1 < sub {
-                            let sklen = sub_eq - part_start
-                            let svlen = sub - (sub_eq + 1)
-                            let smask = svlen == MASK.len() && s.matches_at(sub_eq + 1, MASK)
-                            if !smask && (
-                                (sklen >= 2 && is_url_sensitive_key(s[part_start..sub_eq].clone()))
-                                || (svlen >= 7 && looks_like_secret_val(s[(sub_eq + 1)..sub].clone()))
-                            ) {
-                                hide(mut marks, sub_eq + 1, seg_end, 1)
+                } else if !is_mask {
+                    let val_s = s[v_start..seg_end].clone()
+                    let sub_marked = false
+                    let sub_kept_end = seg_end
+                    if vlen >= 4 && (val_s.contains(";") || val_s.contains(",")) {
+                        let sub = v_start
+                        while sub < seg_end {
+                            if !budget.take_item() {
+                                hide(mut marks, sub, seg_end, 1)
+                                sub_marked = true
+                                sub_kept_end = sub
                                 break
                             }
+                            let part_start = sub
+                            while sub < seg_end && s.byte(sub) != ';' && s.byte(sub) != ',' { sub += 1 }
+                            let sub_eq = part_start
+                            while sub_eq < sub && s.byte(sub_eq) != '=' { sub_eq += 1 }
+                            if sub_eq < sub && sub_eq + 1 < sub {
+                                let sklen = sub_eq - part_start
+                                let svlen = sub - (sub_eq + 1)
+                                let smask = svlen == MASK.len() && s.matches_at(sub_eq + 1, MASK)
+                                if !smask && (
+                                    (sklen >= 2 && scrub_key_is_sensitive(s[part_start..sub_eq].clone()))
+                                    || (svlen >= 7 && looks_like_secret_val(s[(sub_eq + 1)..sub].clone()))
+                                    || scrub_nested_value_has_secret(s[(sub_eq + 1)..sub].clone(), 1, mut budget)
+                                ) {
+                                    hide(mut marks, sub_eq + 1, seg_end, 1)
+                                    sub_marked = true
+                                    sub_kept_end = sub_eq + 1
+                                    break
+                                }
+                            }
+                            if sub < seg_end { sub += 1 }
                         }
-                        if sub < seg_end { sub += 1 }
+                    }
+                    if sub_marked {
+                        let retained = "${s[v_start..sub_kept_end]}$MASK"
+                        if scrub_nested_value_has_secret(retained, 0, mut budget) {
+                            hide(mut marks, v_start, seg_end, 1)
+                        }
+                    } else if val_s.contains("%") || val_s.contains("?") || val_s.contains("#")
+                        || val_s.contains("/") {
+                        if scrub_nested_value_has_secret(val_s, 0, mut budget) {
+                            hide(mut marks, v_start, seg_end, 1)
+                        }
                     }
                 }
             }
-        } else if seg_end - seg_start >= 7 {
+        } else if seg_end > seg_start {
             let seg = s[seg_start..seg_end].clone()
-            if seg != MASK && looks_like_secret_val(seg) {
-                hide(mut marks, seg_start, seg_end, 1)
+            if seg != MASK {
+                if seg_end - seg_start >= 7 && looks_like_secret_val(seg) {
+                    hide(mut marks, seg_start, seg_end, 1)
+                } else if (seg.contains("%") || seg.contains("?") || seg.contains("#") || seg.contains("/"))
+                    && scrub_nested_value_has_secret(seg, 0, mut budget) {
+                    hide(mut marks, seg_start, seg_end, 1)
+                }
             }
         }
         if i < end { i += 1 }
+    }
+}
+
+priv fn mark_fragment_budget(mut marks: Vec<u8>, s: str, f_start: u64, f_end: u64, depth: u64, mut budget: ScrubBudget) {
+    if f_start >= f_end { return }
+    let nested_h = f_start
+    while nested_h < f_end && s.byte(nested_h) != '#' { nested_h += 1 }
+    if nested_h < f_end {
+        if depth >= SCRUB_NEST_MAX_DEPTH || !budget.take_nest(f_end - f_start) {
+            hide(mut marks, f_start, f_end, 1)
+            return
+        }
+        mark_fragment_budget(mut marks, s, f_start, nested_h, depth + 1, mut budget)
+        mark_fragment_budget(mut marks, s, nested_h + 1, f_end, depth + 1, mut budget)
+        return
+    }
+    let fq = f_start
+    while fq < f_end && s.byte(fq) != '?' { fq += 1 }
+    if fq < f_end {
+        mark_fragment_budget(mut marks, s, f_start, fq, depth, mut budget)
+        mark_param_list_budget(mut marks, s, fq + 1, f_end, mut budget)
+        return
+    }
+    let frag = s[f_start..f_end].clone()
+    if frag.contains("=") || frag.contains("&") || frag.contains(";") || frag.contains(",") {
+        mark_param_list_budget(mut marks, s, f_start, f_end, mut budget)
+    } else if looks_like_secret_val(frag) {
+        hide(mut marks, f_start, f_end, 1)
+    } else if (frag.contains("%") || frag.trim().starts_with("//"))
+        && scrub_nested_value_has_secret(frag, depth, mut budget) {
+        hide(mut marks, f_start, f_end, 1)
     }
 }
 
@@ -321,15 +876,22 @@ priv fn url(mut marks: Vec<u8>, s: str, scheme_start: u64, start: u64, stream: b
         }
         url_end += 1
     }
-    let i = start
-    let credentials = start
+    let auth_start = start
+    if special {
+        while auth_start < url_end && (s.byte(auth_start) == '/' || s.byte(auth_start) == '\\') {
+            auth_start += 1
+        }
+    }
+    let i = auth_start
+    let credentials = auth_start
     while i < url_end {
         let b = s.byte(i)
         if b == '/' || (special && b == '\\') || b == '?' || (!is_srt && b == '#') { break }
         if b == '@' { credentials = i }
+        if b == '%' && i + 2 < url_end && s.byte(i + 1) == '4' && s.byte(i + 2) == '0' { credentials = i }
         i += 1
     }
-    if credentials > start { hide(mut marks, start, credentials, 1) }
+    if credentials > auth_start { hide(mut marks, auth_start, credentials, 1) }
     let resume_at = i
     if stream && i < url_end && s.byte(i) == '/' {
         i += 1
@@ -354,21 +916,32 @@ priv fn url(mut marks: Vec<u8>, s: str, scheme_start: u64, start: u64, stream: b
         if b == '?' && q_pos == url_end { q_pos = k }
         k += 1
     }
+    let budget = ScrubBudget {}
+    let path_end = std.num.min(q_pos, h_pos)
+    if !stream && resume_at < path_end {
+        let p = resume_at
+        while p < path_end {
+            if !budget.take_item() {
+                hide(mut marks, p, path_end, 1)
+                break
+            }
+            let seg_start = p
+            while p < path_end && s.byte(p) != '/' { p += 1 }
+            if p > seg_start {
+                let seg = s[seg_start..p].clone()
+                if (seg.len() >= 20 && scrub_matches_live_stream_key(seg))
+                    || (seg.contains("%") && scrub_nested_value_has_secret(seg, 0, mut budget)) {
+                    hide(mut marks, seg_start, p, 1)
+                }
+            }
+            if p < path_end { p += 1 }
+        }
+    }
     if q_pos < h_pos {
-        mark_param_list(mut marks, s, q_pos + 1, h_pos)
+        mark_param_list_budget(mut marks, s, q_pos + 1, h_pos, mut budget)
     }
     if !is_srt && h_pos < url_end {
-        let f_start = h_pos + 1
-        let fq = f_start
-        while fq < url_end && s.byte(fq) != '?' { fq += 1 }
-        if fq < url_end {
-            if s[f_start..fq].contains("=") { mark_param_list(mut marks, s, f_start, fq) }
-            mark_param_list(mut marks, s, fq + 1, url_end)
-        } else if s[f_start..url_end].contains("=") {
-            mark_param_list(mut marks, s, f_start, url_end)
-        } else if f_start < url_end && looks_like_secret_val(s[f_start..url_end].clone()) {
-            hide(mut marks, f_start, url_end, 1)
-        }
+        mark_fragment_budget(mut marks, s, h_pos + 1, url_end, 0, mut budget)
     }
     (resume_at, url_end)
 }
@@ -508,15 +1081,22 @@ priv fn pem(mut marks: Vec<u8>, s: str, mut terminator: str) {
 priv fn emit_marks(s: str, marks: Vec<u8>) -> str {
     let out = std.text.with_capacity(s.len())
     let i = 0u64
-    while i < s.len() {
+    let n = s.len()
+    while i < n {
         let start = i
         let tag = marks[i]
-        while i < s.len() && marks[i] == tag { i += 1 }
+        while i < n && marks[i] == tag { i += 1 }
         match tag {
             1 => out.push(MASK),
             2 => out.push(IMAGE),
             3 => out.push("~"),
-            _ => out.push(s[start..i]),
+            _ => {
+                let lo = start
+                let hi = i
+                while lo < hi && !s.is_char_boundary(lo) { lo += 1 }
+                while hi > lo && !s.is_char_boundary(hi) { hi -= 1 }
+                if lo < hi { out.push(s[lo..hi]) }
+            },
         }
     }
     out
@@ -684,7 +1264,7 @@ test "URL userinfo, publishing paths, and query fields" {
         "https://h/v1/token=SECRET",
         "https://h/a;password=SECRET",
         "https://h/#/cb/token=SECRET",
-        "https://h/p/live_123456_SECRETVALUE",
+        "https://h/p/live\u{5f}123456\u{5f}SECRETVALUE",
     ] {
         assert !scrub(nested).contains("SECRET")
     }
@@ -696,7 +1276,7 @@ test "URL userinfo, publishing paths, and query fields" {
 
 test "headers and broadcast tokens leave ordinary messages readable" {
     for sample in ["Authorization: Bearer hidden", "authorization: Basic hidden==", "oauth:hidden",
-                   "Bearer hidden", "live_123456789_hidden", "password=\"a hidden word\""] {
+                   "Bearer hidden", "live\u{5f}123456789\u{5f}hidden", "password=\"a hidden word\""] {
         assert !scrub(sample).contains("hidden")
     }
     let line = "🔈 basic live_preview ready: 1280x720, 60 fps (keyboard OK); https://docs.net/index.html?id=2"
@@ -783,4 +1363,117 @@ test "64 KiB secrets, mask-containing secrets, case-insensitive seeds, and large
     let j = "{\"pass\\u0077ord\":\"hide\",\"msg\":\"seed-value-259\"}"
     let jout = scrub_json_with_seeds(j, many, []) ?? ""
     assert !jout.contains("hide") && !jout.contains("seed-value-259")
+}
+
+test "multibyte UTF-8 characters at every offset never trap scrubbers" {
+    assert starts_with_ascii_ci("Bearer secret", "bearer ")
+    assert starts_with_ascii_ci("BEARER secret", "bearer ")
+    assert !starts_with_ascii_ci("b12345\u{1f34a}", "bearer ")
+    assert !starts_with_ascii_ci("B\u{00e9}\u{4e2d}\u{1f34a}", "bearer ")
+    assert scrub("https://127.0.0.1:9/?x=Bearer%20tok123") == "https://127.0.0.1:9/?x=[redacted]"
+    assert scrub("https://127.0.0.1:9/?x=BEARER%20tok123") == "https://127.0.0.1:9/?x=[redacted]"
+    let chars = ["\u{00e9}", "\u{4e2d}", "\u{1f34a}"]
+    let stream = StreamScrubber.new()
+    for ch in chars {
+        for off in 0u64..16 {
+            let pad = "1".repeat(off)
+            let samples = [
+                "https://127.0.0.1:9/?x=b${pad}${ch}",
+                "https://127.0.0.1:9/?x=B${pad}${ch}tail",
+                "https://127.0.0.1:9/?x=${pad}${ch}b12345${ch}",
+                "https://127.0.0.1:9/?x=b${pad}%31${ch}",
+                "https://127.0.0.1:9/#b${pad}${ch}",
+                "https://127.0.0.1:9/?a=1;x=B${pad}${ch}",
+                "https://127.0.0.1:9/?b${pad}${ch}",
+                "{\"label\":\"https://127.0.0.1:9/?x=b${pad}${ch}\"}",
+            ]
+            for sample in samples {
+                let out1 = scrub(sample)
+                assert out1.contains(ch)
+                let out2 = scrub_with_seeds(sample, ["seed1234"], ["CiSeed99"])
+                assert out2.contains(ch)
+                let out3 = scrub_line(mut stream, sample)
+                assert out3.contains(ch)
+            }
+            let jline = "{\"msg\":\"https://127.0.0.1:9/?x=b${pad}${ch}\"}"
+            let jout = scrub_json_line(jline)
+            assert jout.contains(ch)
+            let jseed = scrub_json_with_seeds(jline, ["seed1234"], ["CiSeed99"]) ?? ""
+            assert jseed.contains(ch)
+        }
+    }
+}
+
+test "URL scrubbing covers fragments, nested queries, percent-encoded values, authorities, and limits" {
+    let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.SECRET"
+    for secret_url in [
+        "http://127.0.0.1:9/#access_token=abc/def&token_type=Bearer&refresh_token=SECRET",
+        "http://127.0.0.1:9/?next=%2Fend%3Faccess_token%3DSECRET",
+        "http://127.0.0.1:9/?next=%2Fend%23access_token%3DSECRET",
+        "http://127.0.0.1:9/?next=%2Fend%3Ftab%3D1%23access_token%3DSECRET",
+        "http://127.0.0.1:9/?next=%252Fend%2523access_token%253DSECRET",
+        "http://127.0.0.1:9/?src=http%3A%2F%2F127.0.0.1%3A9%2F%3Faccess_token%3DSECRET",
+        "http://127.0.0.1:9/?src=http%3A%2F%2Fuser%3ASECRET%40127.0.0.1%3A9%2F",
+        "http://127.0.0.1:9/?src=//user:SECRET@127.0.0.1:9/",
+        "http://127.0.0.1:9/?src=%2F%2Fuser%3ASECRET%40127.0.0.1%3A9%2F",
+        "https:///user:SECRET@127.0.0.1:9/",
+        "http://127.0.0.1:9/?next=http%3A//user:SECRET@127.0.0.1:9/?a=1",
+        "http://127.0.0.1:9/?next=/one?next=/two?next=/end?api%5Fkey=SECRET",
+        "http://127.0.0.1:9/#next=/end#access_token=SECRET",
+        "http://127.0.0.1:9/#%2Fend%23access_token%3DSECRET",
+        "http://127.0.0.1:9/#//user:SECRET@127.0.0.1:9/",
+        "http://127.0.0.1:9/proxy/http%3A%2F%2Fuser%3ASECRET%40127.0.0.1%3A9%2F",
+        "http://127.0.0.1:9/proxy/%2Fend%23access_token%3DSECRET",
+        "http://127.0.0.1:9/?a=1,api%5Fkey=SECRET",
+        "http://127.0.0.1:9/?http%3A%2F%2Fuser%3ASECRET%40127.0.0.1%3A9%2F=1",
+        "http://127.0.0.1:9/?next=http://127.0.0.1:9/?access_token=\u{1f34a}SECRET",
+        "http://127.0.0.1:9/?src=rtsp%3A%2F%2Fadmin%3Apa%23SECRET%4010.0.0.5%2F1",
+        "http://127.0.0.1:9/?src=rtsp%3A%2F%2Fadmin%3Apa%3FSECRET%4010.0.0.5%2F1",
+        "http://127.0.0.1:9/?src=rtsp%3A%2F%2Fadmin%3Apa%2FSECRET%4010.0.0.5%2F1",
+        "http://127.0.0.1:9/?cams=rtsp%3A%2F%2F10.0.0.5%3A554%2Crtsp%3A%2F%2Fadmin%3ASECRET%4010.0.0.6%3A554%2F1",
+        "http://127.0.0.1:9/?cams=http://cam1,http://admin:SECRET@cam2/",
+        "http://127.0.0.1:9/#returnTo=/invite/$jwt",
+        "http://127.0.0.1:9/#/view/$jwt&tab=1",
+        "http://127.0.0.1:9/?next=/invite/$jwt",
+        "http://127.0.0.1:9/?next=%2Finvite%2F$jwt",
+        "http://127.0.0.1:9/#/chat;key=SECRET",
+        "http://127.0.0.1:9/#/chat,key=SECRET",
+        "http://127.0.0.1:9/?u=https://u:SECRET%40host/",
+        "http://127.0.0.1:9/?next=/end%3Fkey=SECRET",
+        "http://127.0.0.1:9/?next=/end%23key=SECRET",
+        "http://127.0.0.1:9/?next=http://127.0.0.1:9/end%3Fkey=SECRET",
+        "http://127.0.0.1:9/?next=/return?pwd=SECRET%23notes,asset=%2Fpreview%3Fkey%3DSECOND",
+        "http://127.0.0.1:9/#/invite/$jwt;tab=1",
+        "http://127.0.0.1:9/#/invite/$jwt,tab=1",
+        "https://h/preview-live\u{5f}12345678\u{5f}SECRET0123456789",
+        "http://127.0.0.1:9/?src=https://h/preview-live\u{5f}12345678\u{5f}SECRET0123456789",
+        "http://127.0.0.1:9/?key%00ignored=SECRET",
+    ] {
+        assert !scrub(secret_url).contains("SECRET")
+    }
+    let deep_enc = "http://127.0.0.1:9/?next=%25252525252Fend%252525252523tab%25252525253D1"
+    assert scrub(deep_enc) == "http://127.0.0.1:9/?next=[redacted]"
+    let long_prefix_key = "token_${"x".repeat(144)}"
+    assert !scrub("http://127.0.0.1:9/?${long_prefix_key}=SECRET").contains("SECRET")
+    let b64_cfg = "eyJ0aGVtZSI6ImRhcmsiLCJmb250IjoiSW50ZXIiLCJzaXplIjoyNCwiY29sb3IiOiIjZmZmZmZmIiwiYmciOiIjMDAwMDAwIiwicGFkZGluZyI6MTYsIm1hcmdpbiI6OCwicmFkaXVzIjo0LCJzaG93QmFkZ2VzIjp0cnVlLCJsaW1pdCI6NTB9"
+    for ok_url in [
+        "http://127.0.0.1:9/?title=public",
+        "http://127.0.0.1:9/#section1",
+        "http://127.0.0.1:9/#/dashboard/settings",
+        "http://127.0.0.1:9/#/chat?lang=en&tab=2",
+        "http://127.0.0.1:9/?next=%2Fend%3Ftab%3D2",
+        "http://127.0.0.1:9/?next=%2Fend%23section1",
+        "http://127.0.0.1:9/?next=https%3A%2F%2Fexample.com%2Fsearch%3Fq%3Dhello%20world",
+        "http://127.0.0.1:9/?email=alice@example.com&note=100%25%20off&city=caf%C3%A9",
+        "http://127.0.0.1:9/?cursor=YWJjZA==&tags=a,b,c",
+        "http://127.0.0.1:9/?x=a12345\u{1f34a}",
+        "http://127.0.0.1:9/?q=a,b12345\u{1f34a}",
+        "http://127.0.0.1:9/?next=/b12345\u{1f34a}?a=1",
+        "https://overlay.example/chat?config=${b64_cfg}AA==",
+        "http://127.0.0.1:9/?title=Caf%C3%A9%20%3D%20open",
+        "http://127.0.0.1:9/?text=100%25%3Dall",
+        "http://127.0.0.1:9/?next=%2Fa%3Fcaf%C3%A9%3D1",
+    ] {
+        assert scrub(ok_url) == ok_url
+    }
 }

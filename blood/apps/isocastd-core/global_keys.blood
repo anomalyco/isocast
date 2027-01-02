@@ -34,7 +34,12 @@ priv struct HotkeyShot {
     covered: bool,
     caller: isocast.proto.Caller,
     grant_gen: u64,
+    require_shared: bool = false,
     image: str = "",
+    demand_epoch: u64 = 0,
+    snap_key: u64 = 0,
+    error: str = "",
+    retries: u32 = 0,
 }
 
 priv struct HotkeysWaiter {
@@ -67,10 +72,14 @@ priv struct RecentPress {
     paired: bool,
 }
 
+@derive(Copy, std.Eq)
+priv enum PressOutcome { New(u64), Paired(u64), Ignore }
+
 priv struct Presses {
     down: Vec<DownEntry> = [],
     active: Vec<u64> = [],
     recent: Vec<RecentPress> = [],
+    released_pairs: Vec<DownEntry> = [],
     next: u64 = 0,
     generation: u64 = 0,
 }
@@ -99,9 +108,13 @@ priv struct GlobalHotkeysState {
 
 priv fn bounded_hotkey_text(text: str, max: u64) -> str {
     if text.len() <= max { return text.clone() }
-    if max <= 3 { return text[0..max].clone() }
+    if max <= 3 {
+        let end = max
+        while end > 0 && !text.is_char_boundary(end) { end -= 1 }
+        return text[0..end].clone()
+    }
     let end = max - 3
-    while end > 0 && (text.byte(end) & 0xc0u8) == 0x80u8 { end -= 1 }
+    while end > 0 && !text.is_char_boundary(end) { end -= 1 }
     "${text[0..end]}..."
 }
 
@@ -201,14 +214,16 @@ priv fn linux_portal_trigger(mods: u32, key: str) -> str {
 
 // Match the two delivery paths (global + focused) within 100 ms, never two
 // intentional presses on the same path.
-priv fn presses_press(mut p: Presses, token: PressToken, at_ms: u64) -> Option<u64> {
+priv fn presses_press_kind(mut p: Presses, token: PressToken, at_ms: u64) -> PressOutcome {
     if p.generation != token.generation {
         p.down.clear()
         p.active.clear()
         p.recent.clear()
+        p.released_pairs.clear()
         p.generation = token.generation
     }
-    if (p.down.any { e => e.token == token }) { return .None }
+    if (p.down.any { e => e.token == token }) { return .Ignore }
+    p.released_pairs.retain { e => e.token != token }
     p.recent.retain { r => at_ms.saturating_sub(r.at_ms) <= HOTKEY_DEDUPE_MS }
     for i in 0..p.recent.len() {
         let prev = p.recent[i].clone()
@@ -216,7 +231,7 @@ priv fn presses_press(mut p: Presses, token: PressToken, at_ms: u64) -> Option<u
             prev.token.binding == token.binding && prev.token.source != token.source {
             p.recent[i].paired = true
             p.down.push(DownEntry { token: token.clone(), id: prev.id })
-            return .None
+            return .Paired(prev.id)
         }
     }
     p.next += 1
@@ -227,16 +242,39 @@ priv fn presses_press(mut p: Presses, token: PressToken, at_ms: u64) -> Option<u
     if p.recent.len() > HOTKEY_RECENT_MAX {
         let _ = p.recent.try_remove(0)
     }
-    .Some(id)
+    .New(id)
+}
+
+priv fn presses_press(mut p: Presses, token: PressToken, at_ms: u64) -> Option<u64> {
+    if presses_press_kind(mut p, token, at_ms) is .New(id) { .Some(id) } else { .None }
+}
+
+priv fn presses_release_kind(mut p: Presses, token: PressToken) -> PressOutcome {
+    let .Some(idx) = (p.down.find_index { e => e.token == token }) else {
+        if (p.released_pairs.find_index { e => e.token == token }) is .Some(ri) {
+            let id = p.released_pairs[ri].id
+            let _ = p.released_pairs.try_remove(ri)
+            return .Paired(id)
+        }
+        return .Ignore
+    }
+    let id = p.down[idx].id
+    for e in p.down {
+        if e.id == id && e.token != token {
+            p.released_pairs.push(e.clone())
+            if p.released_pairs.len() > HOTKEY_RECENT_MAX {
+                let _ = p.released_pairs.try_remove(0)
+            }
+        }
+    }
+    p.down.retain { e => e.id != id }
+    let .Some(ai) = (p.active.find_index { a => a == id }) else { return .Paired(id) }
+    let _ = p.active.try_remove(ai)
+    .New(id)
 }
 
 priv fn presses_release(mut p: Presses, token: PressToken) -> Option<u64> {
-    let .Some(idx) = (p.down.find_index { e => e.token == token }) else { return .None }
-    let id = p.down[idx].id
-    p.down.retain { e => e.id != id }
-    let .Some(ai) = (p.active.find_index { a => a == id }) else { return .None }
-    let _ = p.active.try_remove(ai)
-    .Some(id)
+    if presses_release_kind(mut p, token) is .New(id) { .Some(id) } else { .None }
 }
 
 priv fn presses_disconnect(mut p: Presses, owner: u64) -> Vec<u64> {
@@ -262,12 +300,14 @@ priv fn presses_cancel(mut p: Presses, token: PressToken, stroke_id: u64) {
     p.down.retain { e => e.id != stroke_id && e.token != token }
     p.active.retain { a => a != stroke_id }
     p.recent.retain { r => r.id != stroke_id }
+    p.released_pairs.retain { e => e.id != stroke_id && e.token != token }
 }
 
 priv fn presses_clear(mut p: Presses, next_gen: u64) {
     p.down.clear()
     p.active.clear()
     p.recent.clear()
+    p.released_pairs.clear()
     p.generation = next_gen
 }
 
@@ -437,6 +477,7 @@ priv fn collect_hotkey_limits(
     if caller is .LocalPerson { .. } { return }
     if limits.saved_profile_hotkeys && !(caller is .Plugin { .. }) { return }
     isocast.proto.check_cover_hotkeys(old_raw, new_raw)?
+    isocast.proto.check_valid_hotkey_rows(old_raw, new_raw)?
     let plugin_ext: Option<Extension> = if caller is .Plugin { .. } { live_plugin(s, caller) } else { .None }
     let before_active = isocast.library.parse_configured_hotkeys(old_raw).bindings
     let after_active = isocast.library.parse_configured_hotkeys(new_raw).bindings
@@ -529,27 +570,24 @@ priv fn source_has_ptt_binding(s: Server, source_id: str) -> bool {
 // without mutating s.ctl.setup or persisting anything to disk.
 priv fn apply_hotkey_holds(mut s: Server) {
     if s.hotkeys.holds.is_empty() { return }
-    let raw = isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "sources"))
-    let keys = sidechains(raw, wasm_keys(wasm_specs(s.ctl.setup, s.extensions)))
-    let k = 0u64
-    for i in 0..s.ctl.setup.sources.len() {
-        let src = s.ctl.setup.sources[i]
-        if !sound_kind(src.kind) { continue }
+    let specs = wasm_specs(s.ctl.setup, s.extensions)
+    let slots = isocast.proto.audio_slot_indices(s.ctl.setup)
+    for k in 0..slots.len() {
         if k >= s.demand.sounds.len() { break }
+        let i = slots[k]
+        let src = s.ctl.setup.sources[i]
         if held_mute_for(s, src.id) is .Some(muted) && sound_matches(s.demand.sounds[k], src.id) {
-            let item = if i < raw.len() { raw[i].clone() } else { std.json.Value.Null }
-            let enabled = isocast.proto.flag(item, "enabled", true)
             let gain = std.f64.pow(10.0, std.num.clamp(src.gain_db, -120.0, 24.0) / 20.0).to_f32()
             s.demand.sounds[k].gain = if muted { 0.0f32 } else { gain }
-            s.demand.sounds[k].key = enabled && !s.ctl.cover.on && !muted && keys.contains(src.id)
         }
-        k += 1
     }
+    resolve_audible_keys(mut s.demand, s.ctl.setup, specs, s.ctl.cover.on)
 }
 
 priv fn sync_hotkey_audio(mut s: Server) needs { Host } {
     sound_controls(mut s.demand, s.ctl, wasm_specs(s.ctl.setup, s.extensions))
     apply_hotkey_holds(mut s)
+    record_mute_state(mut s)
     mic_watch(mut s, false)
 }
 
@@ -903,7 +941,7 @@ priv fn is_hold_release_request(s: Server, params: std.json.Value) -> bool {
 
 priv fn execute_hotkey_hold(
     mut s: Server, id: u64, peer: u64, scope: u64, caller: isocast.proto.Caller,
-    hold_id: str, action: str, args: std.json.Value, phase: str,
+    approved: bool, hold_id: str, action: str, args: std.json.Value, phase: str,
 ) needs { Host } fails { isocast.proto.RpcError } {
     if phase == "press" {
         if s.ctl.shutdown_requested || s.exit {
@@ -918,7 +956,7 @@ priv fn execute_hotkey_hold(
         if !(s.ctl.setup.sources.any { src => src.id == source_id && sound_kind(src.kind) }) {
             fail isocast.proto.invalid("args.source: unknown/non-audio '$source_id'; valid audio sources: ${std.text.join(valid_audio, ", ")}")
         }
-        let is_local = caller is .LocalPerson { .. }
+        let is_local = caller is .LocalPerson { .. } && approved
         if s.ctl.cover.on && !is_local && isocast.proto.cover_uses_source(s.ctl.setup, source_id) {
             fail isocast.proto.denied("cover: cannot change what Cover shows or plays while Cover is on; uncover or make the change locally")
         }
@@ -939,7 +977,7 @@ priv fn execute_hotkey_hold(
 
 priv fn queue_hotkey_screenshot(
     mut s: Server, id: u64, peer: u64, scope: u64, caller: isocast.proto.Caller,
-    binding: str, source: HotkeySource, args: std.json.Value,
+    require_shared: bool, binding: str, source: HotkeySource, args: std.json.Value,
 ) needs { std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
     if s.ctl.shutdown_requested || s.exit {
         fail wrong_state("the daemon is shutting down; wait for it to finish")
@@ -949,20 +987,7 @@ priv fn queue_hotkey_screenshot(
         fail err
     }
     let raw_path = isocast.proto.text(args, "path", "")
-    let bound_path = ""
-    let bound_parent = ""
-    let grant_gen = 0u64
-    if caller is .Plugin { .. } {
-        let ext = live_plugin(s, caller) ?? fail isocast.proto.denied("program.screenshot: plugin not enabled")
-        grant_gen = ext.grant_gen
-        let (bp, bpar) = validate_plugin_screenshot_root(s, ext, raw_path, "args.path")?
-        bound_path = bp
-        bound_parent = bpar
-    } else {
-        let (bp, bpar) = validate_screenshot_dest(s, caller, .None, raw_path, "args.path", "")?
-        bound_path = bp
-        bound_parent = bpar
-    }
+    let (bound_path, bound_parent, grant_gen) = validate_hotkey_shot_dest(s, caller, 0u64, require_shared, raw_path, "")?
     if s.hotkeys.shots.len() >= HOTKEY_SHOTS_MAX {
         fail isocast.proto.invalid("program.screenshot: too many pending screenshots")
     }
@@ -973,84 +998,77 @@ priv fn queue_hotkey_screenshot(
         parent: bound_parent,
         cover_epoch: s.ctl.cover.epoch,
         covered: s.ctl.cover.on,
+        demand_epoch: s.demand.epoch,
         caller: caller.clone(),
         grant_gen,
+        require_shared,
     })
 }
 
 priv fn process_hotkey_shots(mut s: Server)
-    needs { typeset.Typeset, Host, compositor.Compositor, Surfaces, std.sys.Fs, mediaio.Storage } {
+    needs { Host, std.sys.Fs, mediaio.Storage } {
     if s.hotkeys.shots.is_empty() { return }
-    let .Some(shot) = s.hotkeys.shots.try_remove(0) else { return }
-    let why = ""
-    if shot.cover_epoch != s.ctl.cover.epoch || shot.covered != s.ctl.cover.on {
-        why = "Cover changed during capture; try the screenshot again"
-    } else if shot.image.is_empty() {
-        // Re-verify caller and destination before GPU capture.
-        let ok_auth = try {
-            if shot.caller is .Plugin { id, .. } {
-                let ext = live_plugin(s, shot.caller) ?? fail isocast.proto.denied("plugin $id disabled or removed")
-                if shot.grant_gen != 0 && ext.grant_gen != shot.grant_gen {
-                    fail isocast.proto.denied("plugin $id grants changed")
+    let i = 0u64
+    while i < s.hotkeys.shots.len() {
+        let shot = s.hotkeys.shots[i].clone()
+        let why = ""
+        if shot.cover_epoch != s.ctl.cover.epoch || shot.covered != s.ctl.cover.on || shot.demand_epoch != s.demand.epoch {
+            why = "Cover changed during capture; try the screenshot again"
+        } else if !shot.error.is_empty() {
+            why = shot.error.clone()
+        } else if shot.image.is_empty() {
+            if shot.snap_key != 0 {
+                let revoked = hotkey_shot_caller_revoked(s, shot)
+                if !revoked.is_empty() {
+                    why = scrub(s, revoked)
+                } else if !(s.snap_queue.any { j => j.request.key == shot.snap_key }) {
+                    why = "snapshot: cancelled"
+                } else {
+                    i += 1
+                    continue
                 }
-                let _ = validate_plugin_screenshot_root(s, ext, shot.path, "args.path")?
             } else {
-                let _ = validate_screenshot_dest(s, shot.caller, .None, shot.path, "args.path", shot.parent)?
-            }
-        }
-        match ok_auth {
-            .Err(err) => why = scrub(s, err.message),
-            .Ok(_) => {
-                match try picture(s, shot.caller, isocast.proto.object([]), false, true) {
-                    .Ok(value) => {
-                        shot.image = isocast.proto.text(value, "png_base64", "")
-                        if shot.image.is_empty() {
-                            why = "snapshot: empty image"
-                        } else {
-                            s.hotkeys.shots.push(shot)
-                            return
-                        }
-                    },
+                // Re-verify caller authority and destination before enqueueing program snapshot capture.
+                match try authorize_hotkey_shot(s, shot) {
                     .Err(err) => why = scrub(s, err.message),
+                    .Ok(auth) => {
+                        let (live_caller, _) = auth
+                        if has_pending_file_snap(s) {
+                            i += 1
+                            continue
+                        }
+                        s.hotkeys.shots[i].snap_key = queue_program_shot(mut s, live_caller, .Hotkey, shot.cover_epoch, .None)
+                        i += 1
+                        continue
+                    },
                 }
-            },
-        }
-    } else {
-        // Re-verify Cover, caller, and destination immediately before exclusive write.
-        let dest = try {
-            if shot.caller is .Plugin { id, .. } {
-                let ext = live_plugin(s, shot.caller) ?? fail isocast.proto.denied("plugin $id disabled or removed")
-                if shot.grant_gen != 0 && ext.grant_gen != shot.grant_gen {
-                    fail isocast.proto.denied("plugin $id grants changed")
-                }
-                let (bp, bpar) = validate_plugin_screenshot_root(s, ext, shot.path, "args.path")?
-                if bpar != shot.parent { fail isocast.proto.denied("args.path: destination parent changed") }
-                bp
-            } else {
-                let (bp, _) = validate_screenshot_dest(s, shot.caller, .None, shot.path, "args.path", shot.parent)?
-                bp
+            }
+        } else {
+            // Re-verify Cover, caller authority, and destination immediately before exclusive write.
+            match try authorize_hotkey_shot(s, shot) {
+                .Err(err) => why = scrub(s, err.message),
+                .Ok(auth) => {
+                    let (_, bound_path) = auth
+                    if shot.cover_epoch != s.ctl.cover.epoch || shot.covered != s.ctl.cover.on || shot.demand_epoch != s.demand.epoch {
+                        why = "Cover changed during capture; try the screenshot again"
+                    } else if !Host.save_png(bound_path, shot.image) {
+                        why = "args.path: cannot create screenshot"
+                    } else if shot.cover_epoch != s.ctl.cover.epoch || shot.covered != s.ctl.cover.on || shot.demand_epoch != s.demand.epoch {
+                        Host.unlink(bound_path)
+                        why = "Cover changed during capture; try the screenshot again"
+                    }
+                },
             }
         }
-        match dest {
-            .Err(err) => why = scrub(s, err.message),
-            .Ok(bound_path) => {
-                if shot.cover_epoch != s.ctl.cover.epoch || shot.covered != s.ctl.cover.on {
-                    why = "Cover changed during capture; try the screenshot again"
-                } else if !Host.save_png(bound_path, shot.image) {
-                    why = "args.path: cannot create screenshot"
-                } else if shot.cover_epoch != s.ctl.cover.epoch || shot.covered != s.ctl.cover.on {
-                    Host.unlink(bound_path)
-                    why = "Cover changed during capture; try the screenshot again"
-                }
-            },
+        let _ = s.hotkeys.shots.try_remove(i)
+        if shot.snap_key != 0 { cancel_file_snap(mut s, shot.snap_key) }
+        if why.is_empty() {
+            emit_hotkey_fired(mut s, shot.binding, "program.screenshot", shot.source, "press", .None)
+        } else {
+            let formatted = format_hotkey_error(shot.binding, why)
+            emit_hotkey_warning(mut s, "hotkeys.${shot.binding} (program.screenshot): $formatted")
+            emit_hotkey_fired(mut s, shot.binding, "program.screenshot", shot.source, "press", .Some(formatted))
         }
-    }
-    if why.is_empty() {
-        emit_hotkey_fired(mut s, shot.binding, "program.screenshot", shot.source, "press", .None)
-    } else {
-        let formatted = format_hotkey_error(shot.binding, why)
-        emit_hotkey_warning(mut s, "hotkeys.${shot.binding} (program.screenshot): $formatted")
-        emit_hotkey_fired(mut s, shot.binding, "program.screenshot", shot.source, "press", .Some(formatted))
     }
 }
 
@@ -1081,19 +1099,24 @@ priv fn run_hotkey_action(
 ) -> HotkeyRunResult
     needs { srt.Associations, Worker, secrets.Secrets, reactor.Reactor, Host, std.sys.Fs, mediaio.Storage }
     fails { Fault } {
+    let approved = is_hotkey_effect_approved(s, action, args)
     if isocast.library.is_hold_action(action) {
-        match try execute_hotkey_hold(mut s, id, peer, scope, caller, hold_id, action, args, phase) {
+        match try execute_hotkey_hold(mut s, id, peer, scope, caller, approved, hold_id, action, args, phase) {
             .Ok(_) => return .Done { replied: false },
             .Err(err) => return .Failed(err),
         }
     }
     if phase == "release" { return .Done { replied: false } }
+    if (try check_hotkey_fire_files(s, caller, approved, binding_id, action, args)) is .Err(err) {
+        return .Failed(err)
+    }
     if action == "program.screenshot" {
-        match try queue_hotkey_screenshot(mut s, id, peer, scope, caller, binding_id, source, args) {
+        match try queue_hotkey_screenshot(mut s, id, peer, scope, caller, !approved, binding_id, source, args) {
             .Ok(_) => return .Done { replied: false },
             .Err(err) => return .Failed(err),
         }
     }
+    let run_caller = if approved { caller.clone() } else { with_cover_guard(caller) }
     if action == "cover.toggle" && (s.ctl.shutdown_requested || s.exit) {
         if s.ctl.cover.on {
             return .Failed(wrong_state("the daemon is shutting down; Cover stays on"))
@@ -1124,14 +1147,15 @@ priv fn run_hotkey_action(
     let replied = false
     for i in 0..steps.len() {
         let is_last = i + 1 == steps.len()
+        let sub_notify = if steps[i].0 == "apply" || steps[i].0 == "library_switch" { false } else { notification }
         let sub = isocast.proto.Request {
             id: req_id.clone(), method: steps[i].0.clone(), params: steps[i].1.clone(),
-            by: req_by.clone(), notification, client_id: id,
+            by: req_by.clone(), notification: sub_notify, client_id: id,
         }
         let queued_json = if is_last && !notification {
             isocast.proto.success(req_id, isocast.proto.object([("queued", isocast.proto.value(true))]))
         } else { "" }
-        match dispatch_request(mut s, mut io, id, peer, scope, caller, sub, line, true, queued_json)? {
+        match dispatch_request(mut s, mut io, id, peer, scope, run_caller, sub, line, true, queued_json)? {
             .Deferred => return .Deferred,
             .Failed(err) => return .Failed(err),
             .Handled { replied: r } => { if is_last { replied = r } },
@@ -1226,10 +1250,14 @@ priv fn dispatch_focused_hotkey(
         }
         if stroke is .Some(sid) {
             let hold_id = "press:$sid"
-            match run_hotkey_action(mut s, mut io, id, peer, scope, caller, req.id, req.by, req.notification, line,
-                binding_id, action, args, .Focused, "release", hold_id)? {
-                .Deferred => return,
+            let saved_stroke = mute_begin_stroke(mut s.mutes, action, args, "release", sid, false)
+            let rel_out = try run_hotkey_action(mut s, mut io, id, peer, scope, caller, req.id, req.by, req.notification, line,
+                binding_id, action, args, .Focused, "release", hold_id)
+            mute_end_stroke(mut s.mutes, saved_stroke)
+            match rel_out? {
+                .Deferred => { mute_drop_stroke(mut s.mutes, sid, false); return },
                 .Failed(err) => {
+                    mute_drop_stroke(mut s.mutes, sid, false)
                     let scrubbed = isocast.proto.RpcError { code: err.code, message: scrub(s, err.message) }
                     let formatted = format_hotkey_error(binding_id, scrubbed.message)
                     emit_hotkey_fired(mut s, binding_id, action, .Focused, "release", .Some(formatted))
@@ -1260,17 +1288,22 @@ priv fn dispatch_focused_hotkey(
         return
     }
     let hold_id = "press:$sid"
-    match run_hotkey_action(mut s, mut io, id, peer, scope, caller, req.id, req.by, req.notification, line,
-        binding_id, action, args, .Focused, "press", hold_id)? {
+    let saved_stroke = mute_begin_stroke(mut s.mutes, action, args, "press", sid, true)
+    let press_out = try run_hotkey_action(mut s, mut io, id, peer, scope, caller, req.id, req.by, req.notification, line,
+        binding_id, action, args, .Focused, "press", hold_id)
+    mute_end_stroke(mut s.mutes, saved_stroke)
+    match press_out? {
         .Deferred => {
             // Release the press and emit no event so the DNS replay runs the
             // action once instead of being dropped as a repeat.
+            mute_drop_stroke(mut s.mutes, sid, true)
             if urgent { presses_cancel(mut s.hotkeys.urgent_presses, token, sid) }
             else { presses_cancel(mut s.hotkeys.ordinary_presses, token, sid) }
             return
         },
         .Failed(err) => {
             // Failed press must not leave the chord stuck held.
+            mute_drop_stroke(mut s.mutes, sid, true)
             if urgent { let _ = presses_release(mut s.hotkeys.urgent_presses, token) }
             else { let _ = presses_release(mut s.hotkeys.ordinary_presses, token) }
             let scrubbed = isocast.proto.RpcError { code: err.code, message: scrub(s, err.message) }
@@ -1291,7 +1324,7 @@ priv fn dispatch_focused_hotkey(
     }
 }
 
-priv fn dispatch_global_edge(mut s: Server, mut io: reactor.Loop, binding_id: str, edge_gen: u64, phase: str, urgent: bool)
+priv fn dispatch_global_edge(mut s: Server, mut io: reactor.Loop, binding_id: str, edge_gen: u64, phase: str, urgent: bool, at_ticks: i64)
     needs { srt.Associations, Worker, secrets.Secrets, reactor.Reactor, Host, std.sys.Fs, mediaio.Storage }
     fails { Fault } {
     if edge_gen != s.hotkeys.generation { return }
@@ -1304,21 +1337,44 @@ priv fn dispatch_global_edge(mut s: Server, mut io: reactor.Loop, binding_id: st
     }
     let token = PressToken { generation: edge_gen, binding: binding_id.clone(), source: .Global, owner: 0 }
     let now_ms = Host.wall()
-    let stroke = if phase == "press" {
-        if urgent { presses_press(mut s.hotkeys.urgent_presses, token, now_ms) }
-        else { presses_press(mut s.hotkeys.ordinary_presses, token, now_ms) }
+    let kind = if phase == "press" {
+        if urgent { presses_press_kind(mut s.hotkeys.urgent_presses, token, now_ms) }
+        else { presses_press_kind(mut s.hotkeys.ordinary_presses, token, now_ms) }
     } else if phase == "release" {
-        let rel = if urgent { presses_release(mut s.hotkeys.urgent_presses, token) }
-        else { presses_release(mut s.hotkeys.ordinary_presses, token) }
-        if isocast.library.is_hold_action(action) { rel } else { Option<u64>.None }
+        let rel = if urgent { presses_release_kind(mut s.hotkeys.urgent_presses, token) }
+        else { presses_release_kind(mut s.hotkeys.ordinary_presses, token) }
+        if isocast.library.is_hold_action(action) { rel } else { PressOutcome.Ignore }
     } else {
-        Option<u64>.None
+        PressOutcome.Ignore
     }
-    let .Some(sid) = stroke else { return }
+    let sid = match kind {
+        .New(id) => id,
+        .Paired(id) => {
+            if at_ticks > 0 && is_mute_hotkey_action(action) {
+                reconcile_paired_mute_edge(mut s, id, phase == "press", at_ticks)
+            }
+            return
+        },
+        .Ignore => return,
+    }
     let hold_id = "press:$sid"
     let caller = isocast.proto.Caller.LocalPerson { by: "local" }
-    match run_hotkey_action(mut s, mut io, 0, 0, 0, caller, .Null, "", true, "",
-        binding_id, action, args, .Global, phase, hold_id)? {
+    let prev_tick = s.mutes.edge_tick
+    let prev_src = s.mutes.edge_source.clone()
+    let prev_mute = s.mutes.edge_is_mute
+    let target = isocast.proto.text(args, "source", "")
+    if at_ticks > 0 && !target.is_empty() &&
+        (isocast.library.is_hold_action(action) || action == "audio.mute" || action == "audio.unmute" || action == "audio.toggle") {
+        s.mutes.edge_tick = at_ticks
+        s.mutes.edge_source = target
+        s.mutes.edge_is_mute = hotkey_edge_is_mute(action, phase)
+    }
+    let outcome = try run_hotkey_action(mut s, mut io, 0, 0, 0, caller, .Null, "", true, "",
+        binding_id, action, args, .Global, phase, hold_id)
+    s.mutes.edge_tick = prev_tick
+    s.mutes.edge_source = prev_src
+    s.mutes.edge_is_mute = prev_mute
+    match outcome? {
         .Deferred => {
             if urgent { presses_cancel(mut s.hotkeys.urgent_presses, token, sid) }
             else { presses_cancel(mut s.hotkeys.ordinary_presses, token, sid) }
@@ -1340,6 +1396,14 @@ priv fn dispatch_global_edge(mut s: Server, mut io: reactor.Loop, binding_id: st
 }
 
 priv fn pump_hotkeys(mut s: Server, mut io: reactor.Loop)
+    needs { srt.Associations, Worker, secrets.Secrets, reactor.Reactor, Host, std.sys.Fs, mediaio.Storage }
+    fails { Fault } {
+    let noop = mute_bus(false)
+    defer release_mute_bus(move noop)
+    pump_hotkeys_to(mut s, mut io, noop)?
+}
+
+priv fn pump_hotkeys_to(mut s: Server, mut io: reactor.Loop, mutes: MuteBus)
     needs { srt.Associations, Worker, secrets.Secrets, reactor.Reactor, Host, std.sys.Fs, mediaio.Storage }
     fails { Fault } {
     let raw = Host.os_rpc("hotkeys_poll", "{}")
@@ -1389,7 +1453,8 @@ priv fn pump_hotkeys(mut s: Server, mut io: reactor.Loop)
             let bid = isocast.proto.text(edge, "binding", "")
             let gen = isocast.proto.number(edge, "generation", 0)
             let phase = isocast.proto.text(edge, "phase", "")
-            dispatch_global_edge(mut s, mut io, bid, gen, phase, true)?
+            dispatch_global_edge(mut s, mut io, bid, gen, phase, true, hotkey_edge_tick(edge))?
+            publish_mutes_to(mutes, mut s)
         }
         if s.hotkeys.pending_cover_on {
             s.hotkeys.pending_cover_on = false
@@ -1403,13 +1468,15 @@ priv fn pump_hotkeys(mut s: Server, mut io: reactor.Loop)
     if overflow {
         presses_clear(mut s.hotkeys.ordinary_presses, s.hotkeys.generation)
         clear_hotkey_holds(mut s)
+        publish_mutes_to(mutes, mut s)
         emit_hotkey_warning(mut s, "hotkey input queue overflowed; pending actions cancelled and push keys released")
     } else {
         for edge in edges {
             let bid = isocast.proto.text(edge, "binding", "")
             let gen = isocast.proto.number(edge, "generation", 0)
             let phase = isocast.proto.text(edge, "phase", "")
-            dispatch_global_edge(mut s, mut io, bid, gen, phase, false)?
+            dispatch_global_edge(mut s, mut io, bid, gen, phase, false, hotkey_edge_tick(edge))?
+            publish_mutes_to(mutes, mut s)
         }
     }
 
@@ -1468,6 +1535,9 @@ priv layer SimHost(move sim: std.sync.Shared<std.sync.Mutex<SimHostState>>): Hos
     fn filter_guest() -> u8 { 1 }
     fn filter_pcm(_i: u32, mut _block: [f32]) { () }
     fn vst_pcm(_id: u32, _bus: u32, _epoch: u64, _at: u64, _config: [u8], mut _block: [f32], _side: [f32]) -> bool { false }
+    fn vst_retire(_id: u32, _bus: u32) { () }
+    fn vst_latched(_id: u32, _bus: u32) -> bool { false }
+    fn vst_demand(_bus: u32, _mask: u32) { () }
     fn vst_close(_bus: u32) { () }
     fn filters_close() { () }
     fn plugin_copy(_src: [u8], _dest: [u8]) -> bool { false }
@@ -1504,6 +1574,8 @@ priv layer SimHost(move sim: std.sync.Shared<std.sync.Mutex<SimHostState>>): Hos
     fn chat_paint(_pixels: [u8], _width: u32, _height: u32) { () }
     fn chat_frame(_token: u64) -> bool { false }
     fn clip_open(_i: u32, _path: [u8], _speed: f64, _looping: bool, _audio: bool) -> bool { false }
+    fn clip_info(_i: u32, mut _flags: u32, mut _length: u64) -> i32 { -1 }
+    fn clip_hold(_i: u32) { () }
     fn clip_frame(_i: u32, _token: u64, _slot: u64, _fps: u32, mut _width: u32, mut _height: u32) -> bool { false }
     fn clip_pcm(_i: u32, _start: u64, mut _dst: [f32]) -> bool { false }
     fn clips_close() { () }
@@ -2317,16 +2389,23 @@ test "profile switches, template_apply, omitted-hotkeys full setup, and args-les
         assert isocast.proto.get(isocast.proto.get(p_sw, "error"), "code").as_i64() == .Some(isocast.proto.NOT_PERMITTED)
         assert cover_on_active(s, "panic", "f17")
 
-        // 3. template_apply by MCP with cover.on bound succeeds and keeps the key.
-        let tpl = mcp_call(mut s, mut io, "template_apply", isocast.proto.object([
+        // 3. template_apply defaults to new_collection (leaving current collection and cover.on intact)
+        // and target=merge adds template scenes/sources into the live collection while keeping cover.on.
+        let tpl_new = mcp_call(mut s, mut io, "template_apply", isocast.proto.object([
             ("template", isocast.proto.string("podcast-iso")),
-            ("revision", isocast.proto.value(s.ctl.revision)),
             ("dry_run", isocast.proto.value(false)),
         ]))?
-        assert isocast.proto.get(tpl, "error").is_null()
+        assert isocast.proto.get(tpl_new, "error").is_null()
+        assert isocast.proto.text(isocast.proto.get(tpl_new, "result"), "target", "") == "new_collection"
         assert cover_on_active(s, "panic", "f17")
-        let tpl_notes = isocast.proto.strings(isocast.proto.get(isocast.proto.get(tpl, "result"), "notes"))
-        assert (tpl_notes.any { n => n.contains("hotkeys omitted") })
+        let tpl_merge = mcp_call(mut s, mut io, "template_apply", isocast.proto.object([
+            ("template", isocast.proto.string("podcast-iso")),
+            ("target", isocast.proto.string("merge")),
+            ("dry_run", isocast.proto.value(false)),
+        ]))?
+        assert isocast.proto.get(tpl_merge, "error").is_null()
+        assert isocast.proto.text(isocast.proto.get(tpl_merge, "result"), "target", "") == "merge"
+        assert cover_on_active(s, "panic", "f17")
 
         // 4. Full-setup apply omitting hotkeys by MCP succeeds and keeps cover.on.
         let no_hk_setup = isocast.proto.parse_json(r##"{
@@ -2398,8 +2477,11 @@ test "restricted profile imports fill live canvas.fps so switch never merges liv
         for who in [0u64, 72u64] {
             let tag = if who == 0 { "mcp" } else { "rem" }
 
-            // Sequence 1: partial cover.off row without keys + live recording.toggle on same id + switch.
-            let imp1 = isocast.proto.parse_json(r#"{"profile":{"name":"S1-TAG","recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"hotkeys":{"panic":{"keys":"f17","action":"cover.on"},"z":{"action":"cover.off"}}},"switch":false}"#.replace("TAG", tag))?
+            // Sequence 1: partial cover.off row without keys is rejected; valid import without canvas.fps fills it so switch replaces live edits.
+            let bad1 = isocast.proto.parse_json(r#"{"profile":{"name":"B1-TAG","recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"hotkeys":{"panic":{"keys":"f17","action":"cover.on"},"z":{"action":"cover.off"}}},"switch":false}"#.replace("TAG", tag))?
+            let rb1 = if who == 0 { mcp_call(mut s, mut io, "library_import", bad1)? } else { rpc_call(mut s, mut io, who, "library_import", bad1)? }
+            assert isocast.proto.get(isocast.proto.get(rb1, "error"), "code").as_i64() == .Some(isocast.proto.NOT_PERMITTED)
+            let imp1 = isocast.proto.parse_json(r#"{"profile":{"name":"S1-TAG","recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"hotkeys":{"panic":{"keys":"f17","action":"cover.on"}}},"switch":false}"#.replace("TAG", tag))?
             let r1 = if who == 0 { mcp_call(mut s, mut io, "library_import", imp1)? } else { rpc_call(mut s, mut io, who, "library_import", imp1)? }
             assert isocast.proto.get(r1, "error").is_null()
             let id1 = isocast.proto.text(isocast.proto.get(isocast.proto.get(r1, "result"), "profile"), "id", "")
@@ -2420,14 +2502,16 @@ test "restricted profile imports fill live canvas.fps so switch never merges liv
             let _ = rpc_call(mut s, mut io, 10, "library_switch", to_default)?
             let _ = rpc_call(mut s, mut io, 10, "hotkeys_set", reset_live)?
 
-            // Sequence 2: import with panic=f17, live renames panic -> p2 on f17, then switch.
+            // Sequence 2: import with panic=f17; restricted rename panic -> p2 is refused, then local person renames and restricted switch avoids merge collision.
             let imp2 = isocast.proto.parse_json(r#"{"profile":{"name":"S2-TAG","recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"hotkeys":{"panic":{"keys":"f17","action":"cover.on"}}},"switch":false}"#.replace("TAG", tag))?
             let r2 = if who == 0 { mcp_call(mut s, mut io, "library_import", imp2)? } else { rpc_call(mut s, mut io, who, "library_import", imp2)? }
             assert isocast.proto.get(r2, "error").is_null()
             let id2 = isocast.proto.text(isocast.proto.get(isocast.proto.get(r2, "result"), "profile"), "id", "")
             std.sys.Fs.write("/book/profiles/$id2.json", mediaio.SimControl.crash_snapshot("/book/profiles/$id2.json", [])?)?
             let hk2 = isocast.proto.parse_json(r#"{"bindings":{"p2":{"keys":"f17","action":"cover.on"}}}"#)?
-            let set2 = if who == 0 { mcp_call(mut s, mut io, "hotkeys_set", hk2)? } else { rpc_call(mut s, mut io, who, "hotkeys_set", hk2)? }
+            let denied2 = if who == 0 { mcp_call(mut s, mut io, "hotkeys_set", hk2)? } else { rpc_call(mut s, mut io, who, "hotkeys_set", hk2)? }
+            assert isocast.proto.get(isocast.proto.get(denied2, "error"), "code").as_i64() == .Some(isocast.proto.NOT_PERMITTED)
+            let set2 = rpc_call(mut s, mut io, 10, "hotkeys_set", hk2)?
             assert isocast.proto.get(set2, "error").is_null()
             let sw2 = isocast.proto.object([("kind", isocast.proto.string("profile")), ("id", isocast.proto.string(id2))])
             let r_sw2 = if who == 0 { mcp_call(mut s, mut io, "library_switch", sw2)? } else { rpc_call(mut s, mut io, who, "library_switch", sw2)? }
@@ -2438,23 +2522,10 @@ test "restricted profile imports fill live canvas.fps so switch never merges liv
             let _ = rpc_call(mut s, mut io, 10, "library_switch", to_default)?
             let _ = rpc_call(mut s, mut io, 10, "hotkeys_set", reset_live)?
 
-            // Sequence 3: partial screenshot path outside /shared + live /shared screenshot on same id + switch.
+            // Sequence 3: partial screenshot row without keys/action is rejected on import.
             let imp3 = isocast.proto.parse_json(r#"{"profile":{"name":"S3-TAG","recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"hotkeys":{"panic":{"keys":"f17","action":"cover.on"},"s":{"args":{"path":"/outside/x.png"}}}},"switch":false}"#.replace("TAG", tag))?
             let r3 = if who == 0 { mcp_call(mut s, mut io, "library_import", imp3)? } else { rpc_call(mut s, mut io, who, "library_import", imp3)? }
-            assert isocast.proto.get(r3, "error").is_null()
-            let id3 = isocast.proto.text(isocast.proto.get(isocast.proto.get(r3, "result"), "profile"), "id", "")
-            std.sys.Fs.write("/book/profiles/$id3.json", mediaio.SimControl.crash_snapshot("/book/profiles/$id3.json", [])?)?
-            let hk3 = isocast.proto.parse_json(r#"{"patch":{"s":{"keys":"f14","action":"program.screenshot","args":{"path":"/shared/ok.png"}}}}"#)?
-            let set3 = if who == 0 { mcp_call(mut s, mut io, "hotkeys_set", hk3)? } else { rpc_call(mut s, mut io, who, "hotkeys_set", hk3)? }
-            assert isocast.proto.get(set3, "error").is_null()
-            let sw3 = isocast.proto.object([("kind", isocast.proto.string("profile")), ("id", isocast.proto.string(id3))])
-            let r_sw3 = if who == 0 { mcp_call(mut s, mut io, "library_switch", sw3)? } else { rpc_call(mut s, mut io, who, "library_switch", sw3)? }
-            assert isocast.proto.get(r_sw3, "error").is_null()
-            let b3 = isocast.proto.get(hotkeys_reply(s), "bindings")
-            assert cover_on_active(s, "panic", "f17") && b3.get_view("s").is_none()
-
-            let _ = rpc_call(mut s, mut io, 10, "library_switch", to_default)?
-            let _ = rpc_call(mut s, mut io, 10, "hotkeys_set", reset_live)?
+            assert isocast.proto.get(isocast.proto.get(r3, "error"), "code").as_i64() == .Some(isocast.proto.NOT_PERMITTED)
         }
 
         // Local whole-setup import without hotkeys (with switch: true) gives a profile with no hotkeys
@@ -2477,5 +2548,14 @@ test "restricted profile imports fill live canvas.fps so switch never merges liv
         let r_back = rpc_call(mut s, mut io, 10, "library_switch", to_default)?
         assert isocast.proto.get(r_back, "error").is_null()
         assert cover_on_active(s, "panic", "f17")
+    }
+}
+
+test "bounded hotkey text never slices inside a multibyte UTF-8 scalar" {
+    for sample in ["\u{00e9}a", "\u{4e2d}a", "\u{1f34a}a", "a\u{1f34a}b"] {
+        for max in 0u64..8 {
+            let cut = bounded_hotkey_text(sample, max)
+            assert cut.len() <= max
+        }
     }
 }

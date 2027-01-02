@@ -30,8 +30,11 @@ priv fn snapshot_check(req: isocast.proto.Request) -> isocast.proto.Request {
 
 priv fn snapshot_layout(row: std.json.Value, canvas: str) -> std.json.Value {
     if canvas.is_empty() { return .Null }
-    if canvas == "vertical" { return isocast.proto.get(row, "vertical") }
-    isocast.proto.get(isocast.proto.get(row, "canvases"), canvas)
+    let direct = isocast.proto.get(row, canvas)
+    if direct.is_object() && isocast.proto.get(direct, "items").is_array() { return direct }
+    let nested = isocast.proto.get(isocast.proto.get(row, "canvases"), canvas)
+    if !nested.is_null() { return nested }
+    direct
 }
 
 priv struct SnapView {
@@ -107,7 +110,8 @@ priv fn initial_full_mode(d: Demand) -> bool {
 
 priv fn sync_snap_demand(mut s: Server) {
     let real = s.demand.watching & REAL_VIEWERS
-    let has_snaps = !s.snap_queue.is_empty()
+    let has_checked_tiles = s.checked_jobs.any { j => j.phase is .RenderingTiles && j.tile_index < j.tiles.len() }
+    let has_snaps = !s.snap_queue.is_empty() || has_checked_tiles
     let snap_only = has_snaps && !full_engine_wanted(s) &&
         (!s.demand.running || (s.demand.watching & SNAP_ONLY) != 0)
     let bits = (if has_snaps { SNAP_VIEWER } else { 0u32 }) | (if snap_only { SNAP_ONLY } else { 0u32 })
@@ -134,18 +138,18 @@ priv fn source_enabled(setup: isocast.proto.Setup, id: str) -> bool {
 
 priv fn source_has_video(src: isocast.proto.Source, row: std.json.Value) -> bool {
     match src.kind {
-        "camera" | "display" | "window" | "browser" | "srt" | "whip" |
+        "camera" | "display" | "window" | "application" | "browser" | "srt" | "whip" |
         "image" | "slideshow" | "chat" | "test_pattern" | "ramp10" | "solid" | "color" | "text" => true,
         "media" => {
             let files = isocast.proto.strings(isocast.proto.get(row, "files"))
-            !files.is_empty() && !files[0].ascii_lower_str().ends_with(".wav")
+            files.any { f => !f.trim().is_empty() && !is_audio_only_media_path(f) }
         },
         _ => false,
     }
 }
 
 priv fn live_capture_kind(kind: str) -> bool {
-    kind is "camera" | "display" | "window"
+    kind is "camera" | "display" | "window" | "application"
 }
 
 // Sources referenced by scenes, canvas layouts, Cover, enabled source masks
@@ -328,6 +332,7 @@ priv fn snapshot_version_ok(s: Server, job: SnapJob) -> bool {
 }
 
 priv fn snapshot_client(s: Server, job: SnapJob) -> bool {
+    if !(job.sink is .Client) { return file_shot_alive(s, job) }
     if (job.client & WS_RPC_BIT) != 0 { return ws_target_alive(s, job.client) }
     s.clients.any { c => c.fd == job.client && c.snap_peer == job.peer && !c.drop }
 }
@@ -446,9 +451,23 @@ priv fn pump_snapshots(mut s: Server, bus: SnapBus) needs { Host, Surfaces } {
         return
     }
     if bus.done.try_recv() is .Ok(reply) {
+        let sheet_job = s.snap_sheet_job
+        s.snap_sheet_job = 0
         s.snap_inflight = 0
-        if !s.snap_queue.is_empty() && s.snap_queue[0].request.key == reply.key {
-            if s.snap_queue.try_remove(0) is .Some(job) { snapshot_reply(mut s, job, move reply) }
+        if sheet_job != 0 {
+            if !reply.error.is_empty() { on_checked_snap_error(mut s, sheet_job, reply.key, reply.error, false) }
+            else { on_checked_snap_reply(mut s, sheet_job, move reply) }
+        } else if !s.snap_queue.is_empty() && s.snap_queue[0].request.key == reply.key {
+            if s.snap_queue.try_remove(0) is .Some(job) {
+                if job.checked_job != 0 {
+                    if !reply.error.is_empty() { on_checked_snap_error(mut s, job.checked_job, reply.key, reply.error, false) }
+                    else { on_checked_snap_reply(mut s, job.checked_job, move reply) }
+                } else if job.sink is .Client {
+                    snapshot_reply(mut s, job, move reply)
+                } else {
+                    deliver_file_shot(mut s, job, move reply)
+                }
+            }
         }
     }
     let now = micros()
@@ -459,26 +478,50 @@ priv fn pump_snapshots(mut s: Server, bus: SnapBus) needs { Host, Surfaces } {
             let _ = s.snap_queue.try_remove(i)
             continue
         }
-        let snap_method = if job.request.jpeg { "frame" } else { "snapshot" }
-        let raw_source = job.request.jpeg && !job.request.source.is_empty()
-        match deferred_authorize(s, job.client, snap_method, .Null, raw_source) {
-            .Dead => { let _ = s.snap_queue.try_remove(i); continue },
-            .Denied(err) => {
+        if job.sink is .Client {
+            let snap_method = if job.request.jpeg { "frame" } else { "snapshot" }
+            let raw_source = job.request.jpeg && !job.request.source.is_empty()
+            match deferred_authorize(s, job.client, snap_method, .Null, raw_source) {
+                .Dead => { let _ = s.snap_queue.try_remove(i); continue },
+                .Denied(err) => {
+                    if s.snap_queue.try_remove(i) is .Some(old) {
+                        if old.checked_job != 0 {
+                            on_checked_snap_error(mut s, old.checked_job, old.request.key, err.message, true)
+                        } else {
+                            let req_id = std.json.Value.parse(old.req_id_json) ?? .Null
+                            queue(mut s, old.client, finalize_reply_error(s, true, req_id, err))
+                        }
+                    }
+                    continue
+                },
+                .Allowed { .. } => {},
+            }
+        } else {
+            let revoked = file_shot_caller_revoked(s, job)
+            if !revoked.is_empty() {
                 if s.snap_queue.try_remove(i) is .Some(old) {
-                    let req_id = std.json.Value.parse(old.req_id_json) ?? .Null
-                    queue(mut s, old.client, finalize_reply_error(s, true, req_id, err))
+                    fail_file_shot(mut s, old, scrub(s, revoked), false, false)
                 }
                 continue
-            },
-            .Allowed { .. } => {},
+            }
         }
-        let reason = if !snapshot_valid(s, job) { "snapshot: cover changed during capture" }
-            else if s.ctl.shutdown_requested { "snapshot: cancelled" }
+        let cover_bad = !snapshot_valid(s, job)
+        let scene_bad = !cover_bad && !s.ctl.shutdown_requested &&
+            (job.request.expected_scene is .Some(want) && on_air(s.ctl) != want)
+        let version_bad = !cover_bad && !scene_bad && !s.ctl.shutdown_requested && now < job.request.until && !snapshot_version_ok(s, job)
+        let reason = if cover_bad {
+                if job.sink is .Client { "snapshot: cover changed during capture" } else { file_shot_cover_error(job.sink) }
+            } else if s.ctl.shutdown_requested { "snapshot: cancelled" }
+            else if scene_bad { scene_mismatch_reason(s.ctl.setup, on_air(s.ctl)) }
             else if now >= job.request.until { "snapshot: timed out waiting for a frame" }
-            else if !snapshot_version_ok(s, job) { "snapshot: setup changed during capture" }
+            else if version_bad { "snapshot: setup changed during capture" }
             else { "" }
         if reason.is_empty() { i += 1; continue }
-        if s.snap_queue.try_remove(i) is .Some(old) { snapshot_error(mut s, old, reason) }
+        if s.snap_queue.try_remove(i) is .Some(old) {
+            if old.checked_job != 0 { on_checked_snap_error(mut s, old.checked_job, old.request.key, reason, false) }
+            else if old.sink is .Client { snapshot_error(mut s, old, reason) }
+            else { fail_file_shot(mut s, old, reason, version_bad, scene_bad) }
+        }
     }
     sync_snap_demand(mut s)
     // A long-poll for a future host timestamp has no picture to reserve.
@@ -516,7 +559,8 @@ priv fn pump_snapshots(mut s: Server, bus: SnapBus) needs { Host, Surfaces } {
         if pic.key != key || pic.epoch != s.demand.epoch || s.snap_inflight != 0 { release_snapshot(pic); return }
         let job = s.snap_queue[0].clone()
         let doc = snapshot_overlay(s, job.caller, job.request)
-        let work = SnapWork { job, image: pic.clone(), doc, cache: s.cfg.cache.clone(), shader: s.cfg.shader.clone() }
+        let is_tile = job.checked_job != 0
+        let work = SnapWork { job, image: pic.clone(), doc, cache: s.cfg.cache.clone(), shader: s.cfg.shader.clone(), checked_tile: is_tile }
         if bus.jobs.try_send(work).is_err() { release_snapshot(pic); return }
         s.snap_inflight = key
     }
@@ -566,17 +610,62 @@ priv fn encode_snapshot(bus: SnapBus, work: SnapWork) -> ipc.Outbox
     out
 }
 
+priv fn read_checked_tile(bus: SnapBus, work: SnapWork) -> (Vec<u8>, u32, u32, Vec<str>)
+    needs { Host, compositor.Compositor, Surfaces, typeset.Typeset } fails { isocast.proto.RpcError } {
+    let pic = work.image
+    let pixels = {
+        defer release_snapshot(pic)
+        if !(bus.cover_frames.with_mutex { mut slot => slot.encoding == pic.key }) { fail isocast.proto.invalid("snapshot: cancelled") }
+        read_snapshot(work) catch { e => fail isocast.proto.invalid(e.message) }
+    }
+    if !(bus.cover_frames.with_mutex { mut slot => slot.encoding == pic.key }) { fail isocast.proto.invalid("snapshot: cancelled") }
+    (pixels, pic.width, pic.height, pic.notes.clone())
+}
+
 priv fn snapshot_worker(bus: SnapBus, wake: reactor.Waker)
     needs { Host, compositor.Compositor, Surfaces, typeset.Typeset, reactor.Reactor } {
     while (try bus.jobs.recv()) is .Ok(work) {
+        if work.sheet is .Some(sw) {
+            let key = sw.key
+            let epoch = sw.epoch
+            let reply = match try compose_contact_sheet_work(sw) {
+                .Ok(res) => SnapReply { key, epoch, sheet_png_b64: res.0, sheet_w: res.1, sheet_h: res.2 },
+                .Err(e) => SnapReply { key, epoch, error: e.message.clone() },
+            }
+            let _ = bus.done.send(move reply)
+            reactor.Reactor.signal(wake) ?? ()
+            continue
+        }
         let key = work.image.key
         let epoch = work.image.epoch
-        let answer = try encode_snapshot(bus, work)
-        let reply = match move answer {
-            .Ok(out) => SnapReply { key, epoch, output: .Some(move out) },
-            .Err(e) => SnapReply { key, epoch, error: e.message.clone() },
+        if work.checked_tile {
+            let reply = match try read_checked_tile(bus, work) {
+                .Ok(res) => SnapReply { key, epoch, pixels: res.0, width: res.1, height: res.2, notes: res.3 },
+                .Err(e) => SnapReply { key, epoch, error: e.message.clone() },
+            }
+            if !(bus.cover_frames.with_mutex { mut slot => slot.encoding == key }) { reply.pixels.clear() }
+            let _ = bus.done.send(move reply)
+            reactor.Reactor.signal(wake) ?? ()
+            continue
         }
-        if !(bus.cover_frames.with_mutex { mut slot => slot.encoding == key }) { reply.output = .None }
+        let scene = work.image.scene.clone()
+        let reply = if work.job.sink is .Client {
+            let answer = try encode_snapshot(bus, work)
+            match move answer {
+                .Ok(out) => SnapReply { key, epoch, scene, output: .Some(move out) },
+                .Err(e) => SnapReply { key, epoch, scene, error: e.message.clone() },
+            }
+        } else {
+            let answer = try encode_file_snapshot(bus, work)
+            match move answer {
+                .Ok(png) => SnapReply { key, epoch, scene, png_base64: png },
+                .Err(e) => SnapReply { key, epoch, scene, error: e.message.clone() },
+            }
+        }
+        if !(bus.cover_frames.with_mutex { mut slot => slot.encoding == key }) {
+            reply.output = .None
+            reply.png_base64 = ""
+        }
         let _ = bus.done.send(move reply)
         reactor.Reactor.signal(wake) ?? ()
     }
@@ -690,5 +779,17 @@ test "frame refuses unplaced, disabled and audio sources; remote Viewer refuses 
         s.snap_queue.clear()
         assert snap_test_call(mut s, 3, plugin, "frame", r#"{"target":"slide_on"}"#).is_ok()
         assert snap_test_call(mut s, 3, plugin, "frame", r#"{"target":"cam_off_scene"}"#).is_err()
+        // Joining a monitor (e.g. whep_offer) during an idle snapshot clears SNAP_ONLY
+        // immediately while keeping SNAP_VIEWER for the queued snapshot.
+        s.snap_queue.clear()
+        s.idle_until = 0
+        s.demand.running = false
+        sync_snap_demand(mut s)
+        assert snap_test_call(mut s, 1, local, "snapshot", r#"{"source":"still_on"}"#).is_ok()
+        assert (s.demand.watching & SNAP_ONLY) != 0 && (s.demand.watching & SNAP_VIEWER) != 0
+        let mid = join_monitor(mut s, 640, 30, false, "program")?
+        assert (s.demand.watching & SNAP_ONLY) == 0 && (s.demand.watching & SNAP_VIEWER) != 0
+        assert (s.demand.watching & REAL_VIEWERS) == 1 && s.demand.running && engine_owned(s)
+        leave_monitor(mut s, mid)
     }
 }

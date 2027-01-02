@@ -1,0 +1,2130 @@
+namespace isocastd_core
+
+// Per-source capture-time mute intervals and short anti-click ramps for live
+// audio sources. Public mixers and sidechain keys enforce these intervals
+// against sample capture timestamps so sync offsets and engine buffering never
+// expose audio captured while muted. Raw isolated recordings remain continuous.
+
+priv const MUTE_START_ALL: i64 = -4611686018427387904i64
+priv const MUTE_SAMPLE_TICKS: i64 = 2940i64
+priv const MUTE_FADE_SAMPLES: i64 = 128i64
+priv const MUTE_FADE_TICKS: i64 = MUTE_FADE_SAMPLES * MUTE_SAMPLE_TICKS
+// Unlocked device ASRC centers input 96 output frames earlier with a 128-tap
+// FIR and up to 8 device frames of DLL error (at 44.1 kHz, up to 175 output
+// frames total), plus the 64-frame ingest re-anchor tolerance.
+priv const MUTE_ASRC_HEAD_SAMPLES: i64 = 64i64
+priv const MUTE_ASRC_TAIL_SAMPLES: i64 = 256i64
+priv const MUTE_ASRC_HEAD_TICKS: i64 = MUTE_ASRC_HEAD_SAMPLES * MUTE_SAMPLE_TICKS
+priv const MUTE_ASRC_TAIL_TICKS: i64 = MUTE_ASRC_TAIL_SAMPLES * MUTE_SAMPLE_TICKS
+priv const MUTE_BROWSER_MAX_LAG_SAMPLES: i64 = 12000i64
+priv const MUTE_BROWSER_HISTORY_SAMPLES: i64 = 48000i64 * 12i64
+priv const MUTE_SRT_MARGIN_TICKS: i64 = 141120000i64 / 2i64
+priv const MUTE_WEB_LAG_OP: u32 = 7u32
+priv const MUTE_KEEP_TICKS: i64 = 30i64 * 141120000i64
+priv const MUTE_MAX_SPANS: u64 = 256u64
+priv const MUTE_MAX_SOURCES: u64 = 64u64
+priv const MUTE_MAX_FADES: u64 = 160u64
+priv const MUTE_MAX_STROKES: u64 = 64u64
+priv const MUTE_PUBLISH_RPC: str = "\u{1}isocastd.mute_publish"
+
+@derive(Copy, std.Eq, std.Json)
+priv struct MuteSpan {
+    start: i64,
+    end: Option<i64> = .None,
+}
+
+@derive(std.Json)
+priv struct MuteSource {
+    id: str = "",
+    id_lo: u64 = 0,
+    id_hi: u64 = 0,
+    muted: bool = false,
+    present: bool = true,
+    incarnation: u64 = 1,
+    removed_at: i64 = 0,
+    min_close: i64 = MUTE_START_ALL,
+    spans: Vec<MuteSpan> = [],
+}
+
+priv struct MuteTimeline {
+    rev: u64 = 0,
+    published: u64 = 0,
+    initialized: bool = false,
+    next_incarnation: u64 = 1,
+    origin: i64 = 0,
+    has_origin: bool = false,
+    // Transient reactor-only fields for the active engine and dispatched hotkey edge.
+    live_publish: bool = false,
+    edge_tick: i64 = 0,
+    edge_source: str = "",
+    edge_is_mute: bool = false,
+    edge_stroke: u64 = 0,
+    edge_press: bool = false,
+    strokes: Vec<MuteStrokeEdge> = [],
+    sources: Vec<MuteSource> = [],
+}
+
+@derive(Copy)
+priv struct MuteStrokeEdge {
+    stroke: u64 = 0,
+    press: bool = false,
+    id_lo: u64 = 0,
+    id_hi: u64 = 0,
+    incarnation: u64 = 0,
+    recorded_at: i64 = 0,
+    became_muted: bool = false,
+    min_close: i64 = MUTE_START_ALL,
+}
+
+@derive(std.Json)
+priv struct MuteSnapshot {
+    rev: u64 = 0,
+    initialized: bool = false,
+    next_incarnation: u64 = 1,
+    sources: Vec<MuteSource> = [],
+}
+
+priv struct MuteBus {
+    active: bool = false,
+    data: std.sync.Mutex<MuteTimeline>,
+    rev: Atomic<u64>,
+}
+
+priv fn mute_bus(active: bool) -> MuteBus {
+    MuteBus { active, data: std.sync.Mutex.new(MuteTimeline {}), rev: Atomic.new(0u64) }
+}
+
+priv fn release_mute_bus(move bus: MuteBus) {
+    let MuteBus { data, .. } = move bus
+    let _ = std.sync.Mutex.into_inner(move data)
+}
+
+@derive(Copy)
+priv struct MuteOffsetRange {
+    id_lo: u64 = 0,
+    id_hi: u64 = 0,
+    min_off: i64 = 0,
+    max_off: i64 = 0,
+}
+
+priv struct MuteWasmState {
+    rev: u64 = 0,
+    tone_shift: i64 = 0,
+    has_tone_shift: bool = false,
+    seen: MuteTimeline = MuteTimeline {},
+    offsets: Vec<MuteOffsetRange> = [],
+}
+
+@derive(Copy)
+priv struct MuteVoiceFade {
+    id_lo: u64 = 0,
+    id_hi: u64 = 0,
+    incarnation: u64 = 0,
+    bus: u32 = 0,
+    was_muted: bool = false,
+    had_output: bool = false,
+    last_l: f32 = 0.0,
+    last_r: f32 = 0.0,
+}
+
+priv struct MuteGate {
+    rev: u64 = 0,
+    last_epoch: u64 = 0,
+    timeline: MuteTimeline = MuteTimeline {},
+    fades: Vec<MuteVoiceFade> = [],
+}
+
+priv fn is_live_audio_kind(kind: str) -> bool {
+    live_sound(kind) || kind == "browser" || kind == "srt"
+}
+
+priv fn hotkey_edge_tick(edge: std.json.Value) -> i64 {
+    let raw = isocast.proto.number(edge, "at_ticks", 0)
+    if raw > 0 && raw <= 9223372036854775807u64 { raw.to_i64() } else { 0i64 }
+}
+
+priv fn is_mute_hotkey_action(action: str) -> bool {
+    isocast.library.is_hold_action(action) || action == "audio.mute" ||
+        action == "audio.unmute" || action == "audio.toggle"
+}
+
+priv fn hotkey_edge_is_mute(action: str, phase: str) -> bool {
+    (action == "audio.push_to_mute" && phase == "press") ||
+        (action == "audio.push_to_talk" && phase == "release") ||
+        action == "audio.mute" || action == "audio.toggle"
+}
+
+priv fn mute_begin_stroke(mut tl: MuteTimeline, action: str, args: std.json.Value, phase: str,
+    stroke: u64, press: bool) -> (u64, bool, str, bool) {
+    let saved = (tl.edge_stroke, tl.edge_press, tl.edge_source.clone(), tl.edge_is_mute)
+    let target = isocast.proto.text(args, "source", "")
+    if stroke != 0 && !target.is_empty() && is_mute_hotkey_action(action) {
+        tl.edge_stroke = stroke
+        tl.edge_press = press
+        tl.edge_source = target
+        tl.edge_is_mute = hotkey_edge_is_mute(action, phase)
+    }
+    saved
+}
+
+priv fn mute_end_stroke(mut tl: MuteTimeline, saved: (u64, bool, str, bool)) {
+    tl.edge_stroke = saved.0
+    tl.edge_press = saved.1
+    tl.edge_source = saved.2.clone()
+    tl.edge_is_mute = saved.3
+}
+
+priv fn mute_drop_stroke(mut tl: MuteTimeline, stroke: u64, press: bool) {
+    tl.strokes.retain { e => !(e.stroke == stroke && e.press == press) }
+}
+
+priv fn note_mute_stroke(mut tl: MuteTimeline, stroke: u64, press: bool, entry: MuteSource,
+    recorded_at: i64, became_muted: bool, min_close: i64) {
+    if stroke == 0 { return }
+    if (tl.strokes.any { e => e.stroke == stroke && e.press == press && e.id_lo == entry.id_lo && e.id_hi == entry.id_hi }) {
+        return
+    }
+    if tl.strokes.len() >= MUTE_MAX_STROKES {
+        let _ = tl.strokes.try_remove(0)
+    }
+    tl.strokes.push(MuteStrokeEdge {
+        stroke, press, id_lo: entry.id_lo, id_hi: entry.id_hi,
+        incarnation: entry.incarnation, recorded_at, became_muted, min_close,
+    })
+}
+
+priv fn insert_closed_mute_span(mut spans: Vec<MuteSpan>, lo_in: i64, hi_in: i64) -> bool {
+    let lo = std.num.max(MUTE_START_ALL, lo_in)
+    let hi = std.num.max(MUTE_START_ALL, hi_in)
+    if lo >= hi { return false }
+    let out: Vec<MuteSpan> = []
+    let m_start = lo
+    let m_end: Option<i64> = .Some(hi)
+    let placed = false
+    for sp in spans {
+        if placed { out.push(sp); continue }
+        if sp.end is .Some(e) && e < m_start { out.push(sp); continue }
+        if m_end is .Some(me) && sp.start > me {
+            out.push(MuteSpan { start: m_start, end: m_end })
+            placed = true
+            out.push(sp)
+            continue
+        }
+        if sp.start < m_start { m_start = sp.start }
+        m_end = match (m_end, sp.end) {
+            (.None, _) | (_, .None) => .None,
+            (.Some(a), .Some(b)) => .Some(std.num.max(a, b)),
+        }
+    }
+    if !placed { out.push(MuteSpan { start: m_start, end: m_end }) }
+    let changed = out != spans
+    spans = out
+    changed
+}
+
+priv fn reconcile_paired_mute_timeline(mut tl: MuteTimeline, stroke: u64, press: bool, at_ticks: i64, now: i64) {
+    if stroke == 0 || at_ticks <= 0 || at_ticks > now { return }
+    let .Some(si) = (tl.strokes.find_index { e => e.stroke == stroke && e.press == press }) else { return }
+    let edge = tl.strokes[si]
+    let _ = tl.strokes.try_remove(si)
+    if at_ticks >= edge.recorded_at { return }
+    let .Some(idx) = (tl.sources.find_index { r => r.id_lo == edge.id_lo && r.id_hi == edge.id_hi && r.incarnation == edge.incarnation }) else { return }
+    let cur = tl.sources[idx].clone()
+    let changed = false
+    if edge.became_muted {
+        changed = insert_closed_mute_span(mut cur.spans, at_ticks, edge.recorded_at)
+    } else {
+        for i in 0..cur.spans.len() {
+            if cur.spans[i].end == .Some(edge.recorded_at) {
+                let start_t = cur.spans[i].start
+                let new_end = std.num.max(at_ticks, std.num.max(start_t, edge.min_close))
+                if new_end < edge.recorded_at {
+                    if new_end <= start_t && start_t > MUTE_START_ALL {
+                        let _ = cur.spans.try_remove(i)
+                    } else {
+                        cur.spans[i] = MuteSpan { start: start_t, end: .Some(new_end) }
+                    }
+                    changed = true
+                }
+                break
+            }
+        }
+    }
+    if prune_mute_spans(mut cur.spans, now) { changed = true }
+    if changed {
+        tl.sources[idx] = cur
+        tl.rev += 1
+    }
+}
+
+priv fn reconcile_paired_mute_edge(mut s: Server, stroke: u64, press: bool, at_ticks: i64) needs { Host } {
+    reconcile_paired_mute_timeline(mut s.mutes, stroke, press, at_ticks, ticks())
+    publish_mutes_inline(mut s)
+}
+
+priv fn alloc_mute_incarnation(mut tl: MuteTimeline) -> u64 {
+    let id = if tl.next_incarnation == 0 { 1u64 } else { tl.next_incarnation }
+    tl.next_incarnation = id.saturating_add(1)
+    id
+}
+
+priv fn prune_mute_spans(mut spans: Vec<MuteSpan>, now: i64) -> bool {
+    let floor_end: Option<i64> = .None
+    let rest: Vec<MuteSpan> = []
+    for sp in spans {
+        if sp.end is .Some(end_t) && now.saturating_sub(end_t) > MUTE_KEEP_TICKS {
+            floor_end = match floor_end {
+                .Some(prev) => .Some(std.num.max(prev, end_t)),
+                .None => .Some(end_t),
+            }
+            continue
+        }
+        rest.push(sp)
+    }
+    let keep: Vec<MuteSpan> = []
+    if floor_end is .Some(fe) {
+        // Fold pruned closed spans into a fail-closed floor so a lagging reader
+        // can never replay discarded muted history.
+        if !rest.is_empty() && rest[0].start <= fe {
+            let first = rest[0]
+            let merged_end: Option<i64> = match first.end {
+                .None => .None,
+                .Some(e) => .Some(std.num.max(fe, e)),
+            }
+            rest[0] = MuteSpan { start: MUTE_START_ALL, end: merged_end }
+        } else {
+            keep.push(MuteSpan { start: MUTE_START_ALL, end: .Some(fe) })
+        }
+    }
+    for sp in rest { keep.push(sp) }
+    while keep.len() > MUTE_MAX_SPANS {
+        // Merge the two oldest spans conservatively so eviction never opens a muted window.
+        let merged_end: Option<i64> = match (keep[0].end, keep[1].end) {
+            (.None, _) | (_, .None) => .None,
+            (.Some(a), .Some(b)) => .Some(std.num.max(a, b)),
+        }
+        let merged = MuteSpan { start: std.num.min(keep[0].start, keep[1].start), end: merged_end }
+        keep[0] = merged
+        let _ = keep.try_remove(1)
+    }
+    let changed = keep != spans
+    spans = keep
+    changed
+}
+
+priv fn open_mute_span(mut entry: MuteSource, at: i64) -> bool {
+    let start = std.num.max(MUTE_START_ALL, at)
+    let n = entry.spans.len()
+    if n > 0 {
+        let last = entry.spans[n - 1]
+        if last.end.is_none() && last.start <= start { return false }
+    }
+    let merged_start = start
+    let min_close = entry.min_close
+    while !entry.spans.is_empty() {
+        let idx = entry.spans.len() - 1
+        let sp = entry.spans[idx]
+        let overlaps = match sp.end {
+            .None => true,
+            .Some(e) => e >= merged_start,
+        }
+        if !overlaps { break }
+        if sp.start < merged_start { merged_start = sp.start }
+        // Remember absorbed span bounds so a later backdated release cannot
+        // erase an already-recorded mute interval.
+        match sp.end {
+            .Some(e) => { if e > min_close { min_close = e } },
+            .None => { if sp.start > min_close { min_close = sp.start } },
+        }
+        let _ = entry.spans.try_remove(idx)
+    }
+    entry.min_close = min_close
+    entry.spans.push(MuteSpan { start: merged_start, end: .None })
+    true
+}
+
+priv fn close_mute_span(mut entry: MuteSource, at: i64, now: i64) -> bool {
+    let n = entry.spans.len()
+    if n == 0 || entry.spans[n - 1].end.is_some() {
+        entry.min_close = MUTE_START_ALL
+        return false
+    }
+    let start_t = entry.spans[n - 1].start
+    let base_close = if at > start_t { at } else { now }
+    let close_t = std.num.max(base_close, entry.min_close)
+    entry.min_close = MUTE_START_ALL
+    if close_t <= start_t {
+        let _ = entry.spans.try_remove(n - 1)
+    } else {
+        entry.spans[n - 1] = MuteSpan { start: start_t, end: .Some(close_t) }
+    }
+    true
+}
+
+priv fn set_mute_entry_at(mut entry: MuteSource, muted: bool, at: i64, now: i64, backdate_mute: bool) -> bool {
+    let changed = false
+    if muted != entry.muted {
+        changed = true
+        entry.muted = muted
+        if muted {
+            entry.min_close = MUTE_START_ALL
+            let _ = open_mute_span(mut entry, at)
+        } else {
+            let _ = close_mute_span(mut entry, at, now)
+        }
+    } else if muted && backdate_mute {
+        if open_mute_span(mut entry, at) { changed = true }
+    }
+    let pruned = prune_mute_spans(mut entry.spans, now)
+    changed || pruned
+}
+
+priv fn set_mute_entry(mut entry: MuteSource, muted: bool, now: i64) -> bool {
+    set_mute_entry_at(mut entry, muted, now, now, false)
+}
+
+priv fn initial_mute_spans(muted: bool, now: i64) -> Vec<MuteSpan> {
+    // Deny any PCM captured before a source was created or recreated so stale
+    // native buffers cannot surface after eviction or coalesced re-addition.
+    if muted {
+        [MuteSpan { start: MUTE_START_ALL, end: .None }]
+    } else {
+        [MuteSpan { start: MUTE_START_ALL, end: .Some(std.num.max(MUTE_START_ALL, now)) }]
+    }
+}
+
+priv fn record_mute_timeline_at(mut tl: MuteTimeline, setup: isocast.proto.Setup, holds: Vec<(str, bool)>,
+    now: i64, edge_tick: i64, edge_source: str, edge_is_mute: bool) {
+    let raw = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    let seen: Vec<str> = []
+    let priority: Vec<str> = []
+    let mixer_slots = isocast.proto.audio_slot_indices(setup)
+    let changed = !tl.initialized
+    tl.initialized = true
+    let valid_edge = edge_tick > 0 && edge_tick <= now
+    let stroke = tl.edge_stroke
+    let stroke_press = tl.edge_press
+    for i in 0..setup.sources.len() {
+        let src = setup.sources[i]
+        let in_mixer = mixer_slots.contains(i)
+        if !is_live_audio_kind(src.kind) || src.id.is_empty() { continue }
+        seen.push(src.id.clone())
+        if in_mixer && !priority.contains(src.id) { priority.push(src.id.clone()) }
+        let item = if i < raw.len() { raw[i].clone() } else { std.json.Value.Null }
+        let enabled = isocast.proto.flag(item, "enabled", true)
+        let hold_muted: Option<bool> = .None
+        for h in holds {
+            if h.0 == src.id {
+                hold_muted = .Some(h.1)
+                break
+            }
+        }
+        let muted = !enabled || (hold_muted ?? src.muted)
+        let is_target = valid_edge && !edge_source.is_empty() && src.id == edge_source
+        let at = if is_target { edge_tick } else { now }
+        let backdate = is_target && edge_is_mute && edge_tick < now
+        let is_stroke_target = stroke != 0 && !edge_source.is_empty() && src.id == edge_source
+        if (tl.sources.find_index { row => row.id == src.id }) is .Some(idx) {
+            let cur = tl.sources[idx].clone()
+            if !cur.present {
+                cur.present = true
+                cur.muted = muted
+                cur.incarnation = alloc_mute_incarnation(mut tl)
+                cur.removed_at = 0
+                cur.min_close = if muted { std.num.max(MUTE_START_ALL, now) } else { MUTE_START_ALL }
+                cur.spans = initial_mute_spans(muted, now)
+                changed = true
+            } else {
+                let prev_muted = cur.muted
+                let prev_min_close = cur.min_close
+                if set_mute_entry_at(mut cur, muted, at, now, backdate) {
+                    changed = true
+                }
+                if is_stroke_target && (muted != prev_muted || (muted && edge_is_mute)) {
+                    note_mute_stroke(mut tl, stroke, stroke_press, cur, at, muted, prev_min_close)
+                }
+            }
+            tl.sources[idx] = cur
+        } else {
+            let (id_lo, id_hi) = sound_id_digest(src.id)
+            if id_lo == 0 && id_hi == 0 { continue }
+            let incarnation = alloc_mute_incarnation(mut tl)
+            let min_close = if muted { std.num.max(MUTE_START_ALL, now) } else { MUTE_START_ALL }
+            let spans = initial_mute_spans(muted, now)
+            tl.sources.push(MuteSource { id: src.id.clone(), id_lo, id_hi, muted, present: true, incarnation, min_close, spans })
+            changed = true
+        }
+    }
+    // Keep absent sources closed over the time they are missing from the setup.
+    for i in 0..tl.sources.len() {
+        if seen.contains(tl.sources[i].id) { continue }
+        let cur = tl.sources[i].clone()
+        if cur.present {
+            cur.present = false
+            cur.removed_at = now
+            changed = true
+        }
+        if set_mute_entry_at(mut cur, true, now, now, false) { changed = true }
+        tl.sources[i] = cur
+    }
+    if tl.sources.len() > MUTE_MAX_SOURCES {
+        let kept: Vec<MuteSource> = []
+        let other_present: Vec<MuteSource> = []
+        let absent: Vec<MuteSource> = []
+        // Reserve capacity for live sources in the first 32 sound slots
+        // before keeping overflow present rows or absent tombstones.
+        for row in tl.sources {
+            if row.present {
+                if priority.contains(row.id) {
+                    if kept.len() < MUTE_MAX_SOURCES { kept.push(row.clone()) }
+                } else {
+                    other_present.push(row.clone())
+                }
+            } else {
+                absent.push(row.clone())
+            }
+        }
+        for row in other_present {
+            if kept.len() >= MUTE_MAX_SOURCES { break }
+            kept.push(row.clone())
+        }
+        if kept.len() < MUTE_MAX_SOURCES && !absent.is_empty() {
+            let room = MUTE_MAX_SOURCES - kept.len()
+            absent.sort_by { a, b => a.removed_at.cmp(b.removed_at) }
+            let first = absent.len().saturating_sub(room)
+            for idx in first..absent.len() {
+                kept.push(absent[idx].clone())
+            }
+        }
+        if kept.len() != tl.sources.len() { changed = true }
+        tl.sources = kept
+    }
+    if changed { tl.rev += 1 }
+}
+
+priv fn record_mute_timeline(mut tl: MuteTimeline, setup: isocast.proto.Setup, holds: Vec<(str, bool)>, now: i64) {
+    record_mute_timeline_at(mut tl, setup, holds, now, 0, "", false)
+}
+
+priv fn store_mute_snapshot(bus: MuteBus, snap: MuteSnapshot) {
+    if !bus.active { return }
+    bus.data.with { mut cur =>
+        if snap.rev < cur.rev { return }
+        cur.rev = snap.rev
+        cur.initialized = snap.initialized
+        cur.next_incarnation = snap.next_incarnation
+        cur.sources = snap.sources.clone()
+        let _ = bus.rev.fetch_add(1u64, .Release)
+    }
+}
+
+priv fn mute_snapshot_of(tl: MuteTimeline) -> MuteSnapshot {
+    MuteSnapshot {
+        rev: tl.rev,
+        initialized: tl.initialized,
+        next_incarnation: tl.next_incarnation,
+        sources: tl.sources.clone(),
+    }
+}
+
+// Installed around the active reactor loop so record_mute_state publishes
+// immediately before synchronous persistence or native sync without changing
+// the Host service signature or making Server linear.
+priv layer MutePublishHost(bus: MuteBus): Host needs { Host } {
+    fn os_rpc(method: str, params: str) -> str {
+        if method == MUTE_PUBLISH_RPC {
+            if !bus.active { return "" }
+            if (try std.json.decode<MuteSnapshot>(params)) is .Ok(snap) {
+                store_mute_snapshot(bus, snap)
+                return "ok"
+            }
+            return ""
+        }
+        Host.os_rpc(method, params)
+    }
+    ..
+}
+
+priv fn publish_mutes_inline(mut s: Server) needs { Host } {
+    if !s.mutes.live_publish || s.mutes.published == s.mutes.rev { return }
+    let payload = std.json.encode(mute_snapshot_of(s.mutes))
+    if Host.os_rpc(MUTE_PUBLISH_RPC, payload) == "ok" {
+        s.mutes.published = s.mutes.rev
+    }
+}
+
+priv fn record_mute_state(mut s: Server) needs { Host } {
+    let now = ticks()
+    let edge_tick = s.mutes.edge_tick
+    let edge_source = s.mutes.edge_source.clone()
+    let edge_is_mute = s.mutes.edge_is_mute
+    record_mute_timeline_at(mut s.mutes, s.ctl.setup, held_sources_list(s), now, edge_tick, edge_source, edge_is_mute)
+    publish_mutes_inline(mut s)
+}
+
+priv fn publish_mutes_init(bus: MuteBus, mut s: Server) {
+    s.mutes.published = std.u64.MAX
+    publish_mutes_to(bus, mut s)
+}
+
+priv fn publish_mutes_to(bus: MuteBus, mut s: Server) {
+    if !bus.active || s.mutes.published == s.mutes.rev { return }
+    store_mute_snapshot(bus, mute_snapshot_of(s.mutes))
+    s.mutes.published = s.mutes.rev
+}
+
+priv fn mute_gate_set_origin(b: Bridge, origin: i64) {
+    b.mutes.data.with { mut cur =>
+        cur.origin = origin
+        cur.has_origin = true
+        let _ = b.mutes.rev.fetch_add(1u64, .Release)
+    }
+}
+
+priv fn mute_gate_refresh(b: Bridge, mut rev: u64, mut snap: MuteTimeline) -> bool {
+    let cur_rev = b.mutes.rev.load(.Acquire)
+    if cur_rev == rev { return false }
+    b.mutes.data.with { cur =>
+        snap = cur.clone()
+        rev = b.mutes.rev.load(.Acquire)
+    }
+    true
+}
+
+priv fn mute_gate_sync(b: Bridge, mut m: Mixer, d: Demand) {
+    if m.mute.last_epoch != d.epoch {
+        m.mute.fades.clear()
+        m.mute.last_epoch = d.epoch
+    }
+    let rev = b.mutes.rev.load(.Acquire)
+    let wasm_on = b.wasm.has_specs.load(.Acquire)
+    if rev == m.mute.rev {
+        if wasm_on && m.wasm_role == 1 { mute_record_wasm_offsets(b.wasm, m, d) }
+        return
+    }
+    b.mutes.data.with { cur =>
+        m.mute.timeline = cur.clone()
+        m.mute.rev = b.mutes.rev.load(.Acquire)
+    }
+    mute_gate_prune_fades_incarnation(mut m.mute)
+    if wasm_on {
+        mute_invalidate_wasm(b.wasm, mut m, d)
+    }
+}
+
+priv fn mute_source_by_id(tl: MuteTimeline, id: str) -> Option<MuteSource> {
+    if id.is_empty() { return .None }
+    for row in tl.sources {
+        if row.id == id { return .Some(row.clone()) }
+    }
+    .None
+}
+
+priv fn mute_source_incarnation(tl: MuteTimeline, id: str) -> u64 {
+    if id.is_empty() { return 0u64 }
+    for row in tl.sources {
+        if row.id == id { return row.incarnation }
+    }
+    0u64
+}
+
+priv fn mute_source_for_capture(tl: MuteTimeline, id: str) -> Option<MuteSource> {
+    if mute_source_by_id(tl, id) is .Some(row) { return .Some(row) }
+    if tl.initialized || tl.has_origin {
+        return .Some(MuteSource { id: id.clone(), muted: true, present: false, incarnation: 0,
+            spans: [MuteSpan { start: MUTE_START_ALL, end: .None }] })
+    }
+    .None
+}
+
+priv fn mute_source_by_digest(tl: MuteTimeline, id_lo: u64, id_hi: u64) -> Option<MuteSource> {
+    if id_lo == 0 && id_hi == 0 { return .None }
+    for row in tl.sources {
+        if row.id_lo == id_lo && row.id_hi == id_hi { return .Some(row.clone()) }
+    }
+    .None
+}
+
+@inline
+priv fn widen_mute_span(sp: MuteSpan, head_pad: i64, tail_pad: i64) -> MuteSpan {
+    let start = if head_pad <= 0 { sp.start }
+        else if sp.start <= MUTE_START_ALL + head_pad { MUTE_START_ALL }
+        else { sp.start.saturating_sub(head_pad) }
+    let end: Option<i64> = match sp.end {
+        .None => .None,
+        .Some(e) => .Some(if tail_pad <= 0 { e } else { e.saturating_add(tail_pad) }),
+    }
+    MuteSpan { start, end }
+}
+
+// Compute capture-time mute gain in [0.0, 1.0] for one sample timestamp.
+// Samples inside any (optionally widened) muted span are strictly 0.0. Unmuted
+// samples adjacent to a mute boundary use a short linear ramp strictly outside
+// the muted span.
+priv fn mute_gain_at_tick_padded(spans: Vec<MuteSpan>, t: i64, head_pad: i64, tail_pad: i64) -> f32 {
+    if spans.is_empty() { return 1.0f32 }
+    let gain = 1.0f32
+    for raw_sp in spans {
+        let sp = widen_mute_span(raw_sp, head_pad, tail_pad)
+        if t >= sp.start {
+            if sp.end is .None { return 0.0f32 }
+            if sp.end is .Some(end_t) {
+                if t < end_t { return 0.0f32 }
+                let after = t.saturating_sub(end_t)
+                if after < MUTE_FADE_TICKS {
+                    let ramp = ((after.saturating_add(MUTE_SAMPLE_TICKS)).to_f64() / MUTE_FADE_TICKS.to_f64()).clamp(0.0, 1.0).to_f32()
+                    if ramp < gain { gain = ramp }
+                }
+            }
+        } else {
+            let before = sp.start.saturating_sub(t)
+            if before < MUTE_FADE_TICKS {
+                let ramp = (before.to_f64() / MUTE_FADE_TICKS.to_f64()).clamp(0.0, 1.0).to_f32()
+                if ramp < gain { gain = ramp }
+            }
+        }
+    }
+    gain
+}
+
+priv fn mute_gain_at_tick(spans: Vec<MuteSpan>, t: i64) -> f32 {
+    mute_gain_at_tick_padded(spans, t, 0, 0)
+}
+
+// Classify a contiguous block [t0, t1] against a source's mute spans:
+// 0 = completely unmuted and outside fade margins, 1 = completely muted, 2 = boundary/fade.
+priv fn mute_block_class_padded(spans: Vec<MuteSpan>, t0: i64, t1: i64, head_pad: i64, tail_pad: i64) -> u8 {
+    if spans.is_empty() { return 0u8 }
+    let touch = false
+    for raw_sp in spans {
+        let sp = widen_mute_span(raw_sp, head_pad, tail_pad)
+        if sp.start <= t0 {
+            if sp.end is .None { return 1u8 }
+            if sp.end is .Some(end_t) {
+                if t1 < end_t { return 1u8 }
+                if t0 < end_t.saturating_add(MUTE_FADE_TICKS) { touch = true }
+            }
+        } else if sp.start < t1.saturating_add(MUTE_FADE_TICKS) {
+            touch = true
+        }
+    }
+    if touch { 2u8 } else { 0u8 }
+}
+
+priv fn mute_range_muted(spans: Vec<MuteSpan>, t0: i64, t1: i64) -> bool {
+    for sp in spans {
+        if sp.start > t1 { continue }
+        match sp.end {
+            .None => return true,
+            .Some(end_t) => { if end_t > t0 { return true } },
+        }
+    }
+    false
+}
+
+priv fn mute_spans_cover(spans: Vec<MuteSpan>, a: i64, b: i64, head_pad: i64, tail_pad: i64) -> bool {
+    if a >= b { return true }
+    let cur = a
+    for raw_sp in spans {
+        let sp = widen_mute_span(raw_sp, head_pad, tail_pad)
+        if sp.start > cur { continue }
+        match sp.end {
+            .None => return true,
+            .Some(e) => {
+                if e > cur {
+                    cur = e
+                    if cur >= b { return true }
+                }
+            },
+        }
+    }
+    cur >= b
+}
+
+// True when `new_tl` marks any tick in [t0, t1) muted (or inside its fade/pad
+// margin) that `old_tl` did not already mark muted, or when the source was
+// recreated with a new incarnation.
+priv fn mute_source_added_overlap(old_tl: MuteTimeline, new_tl: MuteTimeline,
+    id_lo: u64, id_hi: u64, t0: i64, t1: i64, head_pad: i64, tail_pad: i64) -> bool {
+    if t0 >= t1 { return false }
+    let new_active = new_tl.initialized || new_tl.has_origin
+    if !new_active { return false }
+    let old_active = old_tl.initialized || old_tl.has_origin
+    let old_opt = mute_source_by_digest(old_tl, id_lo, id_hi)
+    let new_opt = mute_source_by_digest(new_tl, id_lo, id_hi)
+    if old_active && old_opt.is_none() {
+        // Previously missing rows were already silenced fail-closed.
+        return false
+    }
+    // A newly denied unpadded tick x widens to [x - hp, x + 1 + tp), which
+    // meets [t0, t1) iff x lies in [t0 - tp, t1 + hp). Compare only against
+    // unpadded old spans so lag/fade uncertainty never masks a new mute.
+    let hp = head_pad.saturating_add(MUTE_FADE_TICKS)
+    let tp = tail_pad.saturating_add(MUTE_FADE_TICKS)
+    let cap_lo = std.num.max(MUTE_START_ALL, t0.saturating_sub(tp))
+    let cap_hi = t1.saturating_add(hp)
+    if cap_lo >= cap_hi { return false }
+    let old_spans: Vec<MuteSpan> = if old_opt is .Some(os) { os.spans.clone() } else { [] }
+    let .Some(ns) = new_opt else {
+        return !mute_spans_cover(old_spans, cap_lo, cap_hi, 0, 0)
+    }
+    if old_opt is .Some(os) && os.incarnation != ns.incarnation {
+        return true
+    }
+    for raw_sp in ns.spans {
+        let a = std.num.max(cap_lo, raw_sp.start)
+        let b = match raw_sp.end {
+            .None => cap_hi,
+            .Some(e) => std.num.min(cap_hi, e),
+        }
+        if a < b && !mute_spans_cover(old_spans, a, b, 0, 0) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mute_update_wasm_offsets(mut st: MuteWasmState, m: Mixer, d: Demand, reset_ranges: bool) {
+    if m.wasm_role == 1 {
+        st.tone_shift = m.origin.to_i64() - m.tone_base
+        st.has_tone_shift = true
+    }
+    let next: Vec<MuteOffsetRange> = []
+    let n = std.num.min(m.voices.len(), 32u64)
+    for k in 0u64..n {
+        let v = m.voices[k]
+        if !v.live || (v.id_lo == 0 && v.id_hi == 0) { continue }
+        let ctl = voice_control(m, d, k)
+        let prior = st.offsets.find_index { r => r.id_lo == v.id_lo && r.id_hi == v.id_hi }
+        if ctl.assigned {
+            let lo = ctl.offset
+            let hi = ctl.offset
+            if !reset_ranges && prior is .Some(pi) {
+                lo = std.num.min(lo, st.offsets[pi].min_off)
+                hi = std.num.max(hi, st.offsets[pi].max_off)
+            }
+            next.push(MuteOffsetRange { id_lo: v.id_lo, id_hi: v.id_hi, min_off: lo, max_off: hi })
+        } else if prior is .Some(pi) {
+            next.push(st.offsets[pi])
+        }
+    }
+    st.offsets = next
+}
+
+priv fn mute_record_wasm_offsets(bus: WasmBus, m: Mixer, d: Demand) {
+    bus.media.with { mut ms =>
+        let empty = ms.submitted.is_empty() && !(ms.caches.any { c => c.valid_end > c.valid_start })
+        mute_update_wasm_offsets(mut ms.mute, m, d, empty)
+    }
+}
+
+priv fn mute_wasm_pads(v: Voice) -> (i64, i64) {
+    if v.external < 32 {
+        (0i64, MUTE_BROWSER_MAX_LAG_SAMPLES * MUTE_SAMPLE_TICKS)
+    } else if v.external == 32 {
+        (MUTE_SRT_MARGIN_TICKS, MUTE_SRT_MARGIN_TICKS)
+    } else {
+        (MUTE_ASRC_HEAD_TICKS, MUTE_ASRC_TAIL_TICKS)
+    }
+}
+
+// Bump the per-voice public Wasm generation whenever a newly recorded or
+// expanded mute interval overlaps already-submitted or cached output for that
+// voice or any of its live sidechain dependencies.
+priv fn mute_invalidate_wasm(bus: WasmBus, mut m: Mixer, d: Demand) {
+    let tl = m.mute.timeline.clone()
+    let rev = m.mute.rev
+    let n = std.num.min(m.voices.len(), 32u64)
+    let reset_mask = bus.media.with { mut ms =>
+        let mask = 0u32
+        if ms.mute.rev != rev {
+            let old_tl = ms.mute.seen.clone()
+            let tone_shift = if m.wasm_role == 1 || !ms.mute.has_tone_shift {
+                m.origin.to_i64() - m.tone_base
+            } else { ms.mute.tone_shift }
+            for j in 0u64..n {
+                let vj = m.voices[j]
+                if vj.guests.is_empty() { continue }
+                let vi = if !ms.voice_names.is_empty() {
+                    ms.voice_names.find_index { nm => nm == vj.name } ?? j
+                } else { j }
+                if vi >= 32 { continue }
+                let eff = wasm_eff_epoch(d.epoch, ms.voices[vi].priv_gen)
+                let has_range = false
+                let pos_lo = 0i64
+                let pos_hi = 0i64
+                for tap in vj.guests {
+                    if tap.pub_id == 0 { continue }
+                    for sub in ms.submitted {
+                        if sub.id == tap.pub_id && sub.epoch == eff && sub.end > sub.start {
+                            if !has_range { pos_lo = sub.start; pos_hi = sub.end; has_range = true }
+                            else { pos_lo = std.num.min(pos_lo, sub.start); pos_hi = std.num.max(pos_hi, sub.end) }
+                        }
+                    }
+                    for c in ms.caches {
+                        if c.id == tap.pub_id && c.epoch == eff && c.valid_end > c.valid_start {
+                            if !has_range { pos_lo = c.valid_start; pos_hi = c.valid_end; has_range = true }
+                            else { pos_lo = std.num.min(pos_lo, c.valid_start); pos_hi = std.num.max(pos_hi, c.valid_end) }
+                        }
+                    }
+                }
+                if !has_range { continue }
+                let shift = if !vj.live && !vj.media && vj.clip.is_none() { tone_shift } else { 0i64 }
+                let g_lo = pos_lo.saturating_add(shift).saturating_sub(lead_frames(vj.comp_latency).to_i64())
+                let g_hi = pos_hi.saturating_add(shift)
+                let deps = voice_dep_mask(m, j)
+                let hit = false
+                for k in 0u64..n {
+                    if (deps & (1u32 << k.to_u32())) == 0u32 { continue }
+                    let vk = m.voices[k]
+                    if !vk.live { continue }
+                    if !tl.has_origin {
+                        if tl.initialized { hit = true; break }
+                        continue
+                    }
+                    let ctl_k = voice_control(m, d, k)
+                    let prior = ms.mute.offsets.find_index { r => r.id_lo == vk.id_lo && r.id_hi == vk.id_hi }
+                    let (min_off, max_off) = if ctl_k.assigned {
+                        if prior is .Some(pi) {
+                            (std.num.min(ctl_k.offset, ms.mute.offsets[pi].min_off),
+                             std.num.max(ctl_k.offset, ms.mute.offsets[pi].max_off))
+                        } else { (ctl_k.offset, ctl_k.offset) }
+                    } else if prior is .Some(pi) {
+                        (ms.mute.offsets[pi].min_off, ms.mute.offsets[pi].max_off)
+                    } else { (-480000i64, 480000i64) }
+                    let began = if vk.began == std.u64.MAX { 0i64 } else { vk.began.to_i64() }
+                    let cap_lo = g_lo.saturating_sub(began).saturating_sub(max_off)
+                    let cap_hi = g_hi.saturating_sub(began).saturating_sub(min_off)
+                    let t0 = tl.origin.saturating_add(cap_lo.saturating_mul(MUTE_SAMPLE_TICKS))
+                    let t1 = tl.origin.saturating_add(cap_hi.saturating_mul(MUTE_SAMPLE_TICKS))
+                    let (hp, tp) = mute_wasm_pads(vk)
+                    if mute_source_added_overlap(old_tl, tl, vk.id_lo, vk.id_hi, t0, t1, hp, tp) {
+                        hit = true
+                        break
+                    }
+                }
+                if hit {
+                    ms.voices[vi].priv_gen = next_wasm_priv_gen(mut ms)
+                    ms.voices[vi].pub_primed = false
+                    ms.voices[vi].pub_audible = false
+                    for tap in vj.guests {
+                        if tap.pub_id == 0 { continue }
+                        let pid = tap.pub_id
+                        ms.staged.retain { batch => batch.id != pid }
+                        ms.submitted.retain { sub => sub.id != pid }
+                        for ci in 0..ms.caches.len() {
+                            if ms.caches[ci].id == pid {
+                                ms.caches[ci].valid_start = 0
+                                ms.caches[ci].valid_end = 0
+                            }
+                        }
+                    }
+                }
+            }
+            if tl.has_origin || !tl.initialized {
+                ms.mute.seen = tl.clone()
+                ms.mute.rev = rev
+            }
+            let empty = ms.submitted.is_empty() && !(ms.caches.any { c => c.valid_end > c.valid_start })
+            mute_update_wasm_offsets(mut ms.mute, m, d, empty)
+        } else if m.wasm_role == 1 {
+            let empty = ms.submitted.is_empty() && !(ms.caches.any { c => c.valid_end > c.valid_start })
+            mute_update_wasm_offsets(mut ms.mute, m, d, empty)
+        }
+        if m.wasm_role == 0 {
+            for j in 0u64..n {
+                if m.voices[j].guests.is_empty() { continue }
+                let eff = wasm_eff_epoch(d.epoch, ms.voices[j].priv_gen)
+                let cur_ep = m.voices[j].guests[0].public.epoch
+                if cur_ep != 0 && cur_ep != eff { mask |= 1u32 << j.to_u32() }
+            }
+        }
+        mask
+    }
+    if reset_mask != 0u32 {
+        for j in 0u64..n {
+            if (reset_mask & (1u32 << j.to_u32())) != 0u32 {
+                m.voices[j].pub_align.next_abs = .None
+                m.voices[j].pub_align.prime.clear()
+                m.voices[j].pub_align.tail = audiograph.Block.silence()
+            }
+        }
+    }
+}
+
+priv fn raw_block_meter(block: audiograph.Block) -> (f32, f32) {
+    let peak = 0.0f32
+    let sum_l = 0.0f64
+    let sum_r = 0.0f64
+    for i in 0u64..128 {
+        let l = block.samples[i]
+        let r = block.samples[128 + i]
+        let cl = if l.is_finite() { l } else { 0.0f32 }
+        let cr = if r.is_finite() { r } else { 0.0f32 }
+        let al = cl.abs()
+        let ar = cr.abs()
+        if al > peak { peak = al }
+        if ar > peak { peak = ar }
+        sum_l += cl.to_f64() * cl.to_f64()
+        sum_r += cr.to_f64() * cr.to_f64()
+    }
+    let rms_l = std.f64.sqrt(sum_l / 128.0).to_f32()
+    let rms_r = std.f64.sqrt(sum_r / 128.0).to_f32()
+    (peak, std.num.max(rms_l, rms_r))
+}
+
+// Gate a live capture block against capture-time mute intervals before ASRC so
+// muted audio never enters the public resampler history, while returning the
+// pre-mute peak and rms for live meters and muted-mic alerts.
+priv fn mute_gate_capture_block(src: MuteSource, rate: u32, mut data: audiograph.TimedBlock) -> (f32, f32, bool) {
+    if src.spans.is_empty() || rate == 0 { return (0.0f32, 0.0f32, false) }
+    let step = mediatime.TICKS_PER_SEC.to_i64() / rate.to_i64()
+    if step <= 0 { return (0.0f32, 0.0f32, false) }
+    let t0 = data.pts
+    let t1 = t0.saturating_add(step.saturating_mul(127))
+    let cls = mute_block_class_padded(src.spans, t0, t1, 0, 0)
+    if cls == 0u8 { return (0.0f32, 0.0f32, false) }
+    let (peak, rms) = raw_block_meter(data.audio)
+    if cls == 1u8 {
+        data.audio = audiograph.Block.silence()
+        return (peak, rms, true)
+    }
+    for i in 0u64..128 {
+        let g = mute_gain_at_tick_padded(src.spans, t0.saturating_add(step.saturating_mul(i.to_i64())), 0, 0)
+        if g == 0.0f32 {
+            data.audio.samples[i] = 0.0f32
+            data.audio.samples[128 + i] = 0.0f32
+        } else if g < 1.0f32 {
+            data.audio.samples[i] *= g
+            data.audio.samples[128 + i] *= g
+        }
+    }
+    (peak, rms, true)
+}
+
+// Gate a public live voice block at read time against capture-time mute
+// intervals. Applies to all public mixers, latency-compensated lookahead
+// blocks, and sidechain keys (including browser and SRT live inputs).
+priv fn mute_gate_public_block(g: MuteGate, v: Voice, ctl: Sound, origin: u64, tone_base: i64, cursor: u64,
+    mut block: audiograph.Block) needs { Host } {
+    if !v.live { return }
+    if !g.timeline.initialized && !g.timeline.has_origin { return }
+    let .Some(src) = mute_source_by_digest(g.timeline, v.id_lo, v.id_hi) else {
+        block = audiograph.Block.silence()
+        return
+    }
+    if !g.timeline.has_origin {
+        block = audiograph.Block.silence()
+        return
+    }
+    if src.spans.is_empty() { return }
+    let start = cursor_start(v, origin, tone_base, cursor)
+    let pos = start.saturating_sub(v.began).to_i64() - ctl.offset
+    let head_pad = 0i64
+    let tail_pad = 0i64
+    if v.external < 32 {
+        let empty: Vec<u8> = []
+        let lag = Host.browser_frame(v.external, MUTE_WEB_LAG_OP, mut empty)
+        if lag < 0 || lag > MUTE_BROWSER_HISTORY_SAMPLES {
+            block = audiograph.Block.silence()
+            return
+        }
+        pos = pos.saturating_sub(lag)
+    } else if v.external == 32 {
+        let buf = [0u8; 16]
+        let rc = Host.browser_frame(32u32, MUTE_WEB_LAG_OP, mut buf)
+        if rc <= 0 {
+            block = audiograph.Block.silence()
+            return
+        }
+        let raw_lo = std.bytes.load_u64_be(buf, 0)
+        let raw_hi = std.bytes.load_u64_be(buf, 8)
+        if raw_lo > 9223372036854775807u64 || raw_hi > 9223372036854775807u64 || raw_hi < raw_lo {
+            block = audiograph.Block.silence()
+            return
+        }
+        if mute_range_muted(src.spans, raw_lo.to_i64(), raw_hi.to_i64()) {
+            block = audiograph.Block.silence()
+            return
+        }
+    } else {
+        head_pad = MUTE_ASRC_HEAD_TICKS
+        tail_pad = MUTE_ASRC_TAIL_TICKS
+    }
+    let t0 = g.timeline.origin.saturating_add(pos.saturating_mul(MUTE_SAMPLE_TICKS))
+    let t1 = t0.saturating_add(MUTE_SAMPLE_TICKS * 127)
+    let cls = mute_block_class_padded(src.spans, t0, t1, head_pad, tail_pad)
+    if cls == 0u8 { return }
+    if cls == 1u8 {
+        block = audiograph.Block.silence()
+        return
+    }
+    for i in 0u64..128 {
+        let gain = mute_gain_at_tick_padded(src.spans, t0.saturating_add(MUTE_SAMPLE_TICKS * i.to_i64()), head_pad, tail_pad)
+        if gain == 0.0f32 {
+            block.samples[i] = 0.0f32
+            block.samples[128 + i] = 0.0f32
+        } else if gain < 1.0f32 {
+            block.samples[i] *= gain
+            block.samples[128 + i] *= gain
+        }
+    }
+}
+
+priv fn mute_gate_prune_fades(mut g: MuteGate, old_voices: Vec<Voice>, new_voices: Vec<Voice>) {
+    if g.fades.is_empty() { return }
+    g.fades.retain { f =>
+        new_voices.any { nv =>
+            nv.live && nv.id_lo == f.id_lo && nv.id_hi == f.id_hi &&
+                (old_voices.any { ov =>
+                    ov.live && ov.id_lo == f.id_lo && ov.id_hi == f.id_hi &&
+                        ov.external == nv.external && ov.source_sig == nv.source_sig
+                })
+        }
+    }
+}
+
+priv fn mute_gate_prune_fades_incarnation(mut g: MuteGate) {
+    if g.fades.is_empty() || !g.timeline.initialized { return }
+    let tl = g.timeline.clone()
+    g.fades.retain { f =>
+        if mute_source_by_digest(tl, f.id_lo, f.id_hi) is .Some(src) {
+            f.incarnation == 0 || f.incarnation == src.incarnation
+        } else { false }
+    }
+}
+
+priv fn mute_fade_find(g: MuteGate, id_lo: u64, id_hi: u64, bus: u32) -> Option<u64> {
+    for i in 0..g.fades.len() {
+        let f = g.fades[i]
+        if f.id_lo == id_lo && f.id_hi == id_hi && f.bus == bus { return .Some(i) }
+    }
+    .None
+}
+
+priv fn mute_fade_slot(mut g: MuteGate, id_lo: u64, id_hi: u64, bus: u32) -> u64 {
+    if mute_fade_find(g, id_lo, id_hi, bus) is .Some(i) { return i }
+    let inc = if mute_source_by_digest(g.timeline, id_lo, id_hi) is .Some(src) { src.incarnation } else { 0u64 }
+    if g.fades.len() >= MUTE_MAX_FADES {
+        let _ = g.fades.try_remove(0)
+    }
+    let idx = g.fades.len()
+    g.fades.push(MuteVoiceFade { id_lo, id_hi, incarnation: inc, bus })
+    idx
+}
+
+// Smooth mix-time mute edges on live voices using only the previously emitted
+// unmuted sample so muting never clicks and never reads newly muted audio.
+priv fn mute_gate_muted_block(mut g: MuteGate, v: Voice, covered: bool, mute_only: bool, bus: u32) -> audiograph.Block {
+    if !v.live || (v.id_lo == 0 && v.id_hi == 0) { return audiograph.Block.silence() }
+    let existing = mute_fade_find(g, v.id_lo, v.id_hi, bus)
+    if covered {
+        if existing is .Some(idx) {
+            let slot = g.fades[idx]
+            slot.had_output = false
+            slot.last_l = 0.0f32
+            slot.last_r = 0.0f32
+            slot.was_muted = false
+            g.fades[idx] = slot
+        }
+        return audiograph.Block.silence()
+    }
+    if !mute_only && existing.is_none() {
+        return audiograph.Block.silence()
+    }
+    let idx = existing ?? mute_fade_slot(mut g, v.id_lo, v.id_hi, bus)
+    let slot = g.fades[idx]
+    let out = audiograph.Block.silence()
+    if mute_only && !slot.was_muted && slot.had_output {
+        for i in 0u64..128 {
+            let w = (127u64 - i).to_f32() / 128.0f32
+            out.samples[i] = slot.last_l * w
+            out.samples[128 + i] = slot.last_r * w
+        }
+    }
+    slot.had_output = false
+    slot.last_l = 0.0f32
+    slot.last_r = 0.0f32
+    slot.was_muted = true
+    g.fades[idx] = slot
+    out
+}
+
+priv fn mute_gate_unmuted_block(mut g: MuteGate, v: Voice, covered: bool, bus: u32, mut block: audiograph.Block) {
+    if !v.live || (v.id_lo == 0 && v.id_hi == 0) { return }
+    if covered {
+        if mute_fade_find(g, v.id_lo, v.id_hi, bus) is .Some(idx) {
+            let slot = g.fades[idx]
+            slot.had_output = false
+            slot.last_l = 0.0f32
+            slot.last_r = 0.0f32
+            slot.was_muted = false
+            g.fades[idx] = slot
+        }
+        return
+    }
+    let idx = mute_fade_slot(mut g, v.id_lo, v.id_hi, bus)
+    let slot = g.fades[idx]
+    if slot.was_muted {
+        for i in 0u64..128 {
+            let w = (i + 1u64).to_f32() / 128.0f32
+            block.samples[i] *= w
+            block.samples[128 + i] *= w
+        }
+        slot.was_muted = false
+    }
+    slot.last_l = block.samples[127]
+    slot.last_r = block.samples[255]
+    slot.had_output = slot.last_l != 0.0f32 || slot.last_r != 0.0f32
+    g.fades[idx] = slot
+}
+
+test "mute intervals track ordinary mutes, push-to-talk, push-to-mute and overlapping holds" {
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"mic","kind":"microphone","audio":{"muted":true}},{"id":"desk","kind":"desktop_audio","audio":{"muted":false}},{"id":"clip","kind":"media","audio":{"muted":true}}],"recording":{"program":{"audio":["mic","desk","clip"]}}}"#)?
+    let tl = MuteTimeline {}
+    let sec = mediatime.TICKS_PER_SEC.to_i64()
+
+    // Initial state: mic starts muted from MUTE_START_ALL, desk denies pre-creation PCM, non-live clip ignored.
+    record_mute_timeline(mut tl, setup, [], 10 * sec)
+    assert tl.sources.len() == 2
+    let mic0 = mute_source_by_id(tl, "mic") ?? fail fault("missing mic")
+    let desk0 = mute_source_by_id(tl, "desk") ?? fail fault("missing desk")
+    assert mic0.muted && mic0.spans.len() == 1 && mic0.spans[0].start == MUTE_START_ALL && mic0.spans[0].end.is_none()
+    assert !desk0.muted && desk0.spans.len() == 1 && desk0.spans[0].start == MUTE_START_ALL && desk0.spans[0].end == .Some(10 * sec)
+    assert mute_gain_at_tick(desk0.spans, 10 * sec - MUTE_SAMPLE_TICKS) == 0.0f32
+    assert mute_gain_at_tick(desk0.spans, 10 * sec + MUTE_FADE_TICKS) == 1.0f32
+    assert mute_source_by_id(tl, "clip").is_none()
+
+    // Push-to-talk press on mic at 12s closes the initial muted span.
+    record_mute_timeline(mut tl, setup, [("mic", false)], 12 * sec)
+    let mic1 = mute_source_by_id(tl, "mic") ?? fail fault("missing mic")
+    assert !mic1.muted && mic1.spans.len() == 1 && mic1.spans[0].end == .Some(12 * sec)
+
+    // Overlapping push-to-mute on mic at 14s wins and opens a new span.
+    record_mute_timeline(mut tl, setup, [("mic", true)], 14 * sec)
+    // Release push-to-mute at 16s while push-to-talk still held closes [14s, 16s).
+    record_mute_timeline(mut tl, setup, [("mic", false)], 16 * sec)
+    // Release push-to-talk at 18s returns to setup muted:true, opening [18s, None).
+    record_mute_timeline(mut tl, setup, [], 18 * sec)
+    let mic2 = mute_source_by_id(tl, "mic") ?? fail fault("missing mic")
+    assert mic2.muted && mic2.spans.len() == 3
+    assert mic2.spans[1].start == 14 * sec && mic2.spans[1].end == .Some(16 * sec)
+    assert mic2.spans[2].start == 18 * sec && mic2.spans[2].end.is_none()
+
+    // Samples inside any muted span are strictly 0.0; samples right after unmute fade in smoothly.
+    assert mute_gain_at_tick(mic2.spans, 11 * sec) == 0.0f32
+    assert mute_gain_at_tick(mic2.spans, 12 * sec - MUTE_SAMPLE_TICKS) == 0.0f32
+    let g_first = mute_gain_at_tick(mic2.spans, 12 * sec)
+    assert g_first > 0.0f32 && g_first < 0.02f32
+    assert mute_gain_at_tick(mic2.spans, 12 * sec + MUTE_FADE_TICKS) == 1.0f32
+    let g_pre_mute = mute_gain_at_tick(mic2.spans, 14 * sec - MUTE_SAMPLE_TICKS)
+    assert g_pre_mute > 0.0f32 && g_pre_mute < 0.02f32
+    assert mute_gain_at_tick(mic2.spans, 14 * sec) == 0.0f32
+    assert mute_gain_at_tick(mic2.spans, 15 * sec) == 0.0f32
+    assert mute_gain_at_tick(mic2.spans, 16 * sec) > 0.0f32
+    assert mute_gain_at_tick(mic2.spans, 18 * sec) == 0.0f32
+
+    // Rapid toggles past MUTE_MAX_SPANS merge conservatively instead of dropping muted spans.
+    let rapid = MuteSource { id: "r", id_lo: 1, id_hi: 2, muted: false }
+    let t = 100 * sec
+    for _ in 0u64..(MUTE_MAX_SPANS + 20) {
+        let _ = set_mute_entry(mut rapid, true, t)
+        t += 10 * MUTE_SAMPLE_TICKS
+        let _ = set_mute_entry(mut rapid, false, t)
+        t += 10 * MUTE_SAMPLE_TICKS
+    }
+    assert rapid.spans.len() <= MUTE_MAX_SPANS
+    assert mute_gain_at_tick(rapid.spans, 100 * sec + 5 * MUTE_SAMPLE_TICKS) == 0.0f32
+}
+
+test "capture-time mute gate blocks delayed and buffered audio across all public mixers while keeping raw ISO and meters" {
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"cam","kind":"color","iso":true},{"id":"mic","kind":"microphone","audio":{"muted":true,"offset_ms":2000,"monitor":"monitor_and_output"}}],"recording":{"program":{"audio":["mic"]},"iso":{"enabled":true,"audio":["mic"],"filtered":false}}}"#)?
+    provide { Host.Disabled, audiograph.AudioIo.Disabled, reactor.Reactor.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+
+        let origin = 10i64 * mediatime.TICKS_PER_SEC.to_i64()
+        let unmute_sample = 96000i64
+        let unmute_tick = origin + unmute_sample * MUTE_SAMPLE_TICKS
+        let tl = MuteTimeline { rev: 1, origin, has_origin: true }
+        record_mute_timeline(mut tl, setup, [], origin)
+        record_mute_timeline(mut tl, setup, [("mic", false)], unmute_tick)
+        let mic_src = mute_source_by_id(tl, "mic") ?? fail fault("missing mic")
+
+        b.mutes.data.with { mut cur => cur = tl.clone() }
+        let _ = b.mutes.rev.fetch_add(1u64, .Release)
+
+        let ports = Vec.new_linear<Endpoint>()
+        defer close_audio(move ports)
+        let pair = input_pair(48000, 1, 262144, true)?
+        // Capture loud audio during muted [0, 96000) and speech right after unmute at [96000, 100800).
+        for q in 0i64..1600 {
+            let at_sample = q * 128
+            let blk = audiograph.Block.silence()
+            if at_sample < unmute_sample {
+                for i in 0u64..128 {
+                    let s = 0.5f32 * std.f32.sin(((at_sample + i.to_i64()) % 48000).to_f32() * 0.31415927f32)
+                    blk.samples[i] = s
+                    blk.samples[128 + i] = s
+                }
+            } else if at_sample >= unmute_sample && at_sample < unmute_sample + 4800 {
+                // Speech starting immediately after push-to-talk press!
+                for i in 0u64..128 {
+                    blk.samples[i] = 0.4f32
+                    blk.samples[128 + i] = 0.4f32
+                }
+            }
+            let data = audiograph.TimedBlock { pts: origin + at_sample * MUTE_SAMPLE_TICKS, audio: blk }
+            capture_block_gated(mut pair, data, origin, 0, false, .Some(mic_src.clone()))?
+        }
+        // Pre-mute live meter stayed active during muted capture.
+        assert pair.program.peak > 0.45f32 && pair.program.rms > 0.25f32
+
+        let ep = Endpoint { spec: SoundPort { id: "mic", kind: "microphone", query: "", isolated: true }, pcm: .Some(pair), state: 1 }
+        ports.push_linear(move ep)
+
+        let c = isocast.control.Controller.new(setup)
+        c.setup.sources[1].muted = false
+        let d = Demand { epoch: 1 }
+        sound_controls(mut d, c, [])
+
+        // Check program (bus 0), stream (bus 1), archive (bus 2), local monitor (bus 3), remote monitor (bus 4).
+        for bus in [0u32, 1u32, 2u32, 3u32, 4u32] {
+            let m = mixer(setup, [], 0)?
+            mute_gate_sync(b, mut m, d)
+            let iso_energy = 0.0f32
+            let speech_energy = 0.0f32
+            let speech_first_hit = std.u64.MAX
+            let max_step = 0.0f32
+            let prev_l = 0.0f32
+            // With +2000ms (96000 sample) offset, capture sample 0 plays at cursor 96000
+            // and unmute_sample (96000) plays at cursor 192000.
+            for q in 750u64..1550 {
+                m.cursor = q * 128
+                let disk = bus == 0
+                let local = bus == 3
+                source_blocks(mut m, d, ports, true, disk, local)?
+                if disk && m.cursor < 192000 {
+                    for s in m.voices[0].iso_raw.samples { iso_energy += s.abs() }
+                }
+                let out = mix_block(b, mut m, 0, d, bus)
+                if m.cursor + 128 <= 192000 {
+                    for s in out.samples { assert s == 0.0f32 }
+                } else if m.cursor >= 192000 && m.cursor < 196800 {
+                    for i in 0u64..128 {
+                        let v = out.samples[i]
+                        let step = (v - prev_l).abs()
+                        if step > max_step { max_step = step }
+                        prev_l = v
+                        speech_energy += v.abs()
+                        if v.abs() > 0.05f32 && speech_first_hit == std.u64.MAX {
+                            speech_first_hit = m.cursor + i - 192000
+                        }
+                    }
+                }
+            }
+            if bus == 0 { assert iso_energy > 100.0f32 }
+            assert speech_energy > 100.0f32
+            // Post-PTT speech must emerge quickly (within ~6.25 ms including ASRC delay/tail + ramp), never clipped by 40+ ms.
+            assert speech_first_hit < 300u64
+            // Fade-in keeps adjacent sample step small (no full-scale 0.4 jump click).
+            assert max_step < 0.05f32
+        }
+    }
+}
+
+test "capture-time mute intervals block sidechain ducking from muted audio and allow post-unmute ducking" {
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"music","kind":"tone","audio_filters":[{"kind":"compressor","sidechain_source":"mic","threshold_db":-24,"ratio":10,"attack_ms":1,"release_ms":20}]},{"id":"mic","kind":"microphone","audio":{"muted":true,"offset_ms":2000}}],"recording":{"program":{"audio":["music"]}}}"#)?
+    provide { Host.Disabled, audiograph.AudioIo.Disabled, reactor.Reactor.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+
+        let origin = 5i64 * mediatime.TICKS_PER_SEC.to_i64()
+        let unmute_sample = 96000i64
+        let unmute_tick = origin + unmute_sample * MUTE_SAMPLE_TICKS
+        let tl = MuteTimeline { rev: 1, origin, has_origin: true }
+        record_mute_timeline(mut tl, setup, [], origin)
+        record_mute_timeline(mut tl, setup, [("mic", false)], unmute_tick)
+        let mic_src = mute_source_by_id(tl, "mic") ?? fail fault("missing mic")
+        b.mutes.data.with { mut cur => cur = tl.clone() }
+        let _ = b.mutes.rev.fetch_add(1u64, .Release)
+
+        let ports = Vec.new_linear<Endpoint>()
+        defer close_audio(move ports)
+        let pair = input_pair(48000, 1, 262144, false)?
+        for q in 0i64..1600 {
+            let at_sample = q * 128
+            let blk = audiograph.Block.silence()
+            // Loud key signal both while muted (< 96000) and after unmute ([96000, 102400)).
+            if at_sample < 102400 {
+                blk.samples = [0.8f32; 256]
+            }
+            let data = audiograph.TimedBlock { pts: origin + at_sample * MUTE_SAMPLE_TICKS, audio: blk }
+            capture_block_gated(mut pair, data, origin, 0, false, .Some(mic_src.clone()))?
+        }
+        let ep = Endpoint { spec: SoundPort { id: "mic", kind: "microphone", query: "" }, pcm: .Some(pair), state: 1 }
+        ports.push_linear(move ep)
+
+        let c = isocast.control.Controller.new(setup)
+        c.setup.sources[1].muted = false
+        let d = Demand { epoch: 1 }
+        sound_controls(mut d, c, [])
+        assert !d.sounds[1].active && d.sounds[1].key
+
+        let m = mixer(setup, [], 0)?
+        mute_gate_sync(b, mut m, d)
+
+        // During cursor [96000, 192000), mic capture pos is [0, 96000) which was muted -> zero ducking.
+        for q in 750u64..1500 {
+            m.cursor = q * 128
+            source_blocks(mut m, d, ports, true, false, false)?
+            m.voices[0].raw.samples = [0.5f32; 256]
+            let out = mix_block(b, mut m, 0, d, 0)
+            for s in out.samples { assert (s - 0.5f32).abs() < 1e-4f32 }
+        }
+        // After cursor 192000, mic capture pos >= 96000 (post-unmute) -> compressor ducks music.
+        let min_after = 1.0f32
+        for q in 1500u64..1540 {
+            m.cursor = q * 128
+            source_blocks(mut m, d, ports, true, false, false)?
+            m.voices[0].raw.samples = [0.5f32; 256]
+            let out = mix_block(b, mut m, 0, d, 0)
+            for s in out.samples {
+                if s < min_after { min_after = s }
+            }
+        }
+        assert min_after < 0.2f32
+    }
+}
+
+test "read-time mute gate protects latency-compensated chains and non-device live sources and smooths mix-time fades" {
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"cam","kind":"color","iso":true},{"id":"mic","kind":"microphone","audio":{"muted":false,"offset_ms":0},"audio_filters":[{"kind":"noise_suppression"}]}],"recording":{"program":{"audio":["mic"]},"iso":{"enabled":true,"audio":["mic"],"filtered":true}}}"#)?
+    provide { Host.Disabled, audiograph.AudioIo.Disabled, reactor.Reactor.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+
+        let origin = 20i64 * mediatime.TICKS_PER_SEC.to_i64()
+        let mute_start = 4800i64
+        let mute_end = 14400i64
+        let tl = MuteTimeline { rev: 1, origin, has_origin: true }
+        record_mute_timeline(mut tl, setup, [], origin)
+        record_mute_timeline(mut tl, setup, [("mic", true)], origin + mute_start * MUTE_SAMPLE_TICKS)
+        record_mute_timeline(mut tl, setup, [], origin + mute_end * MUTE_SAMPLE_TICKS)
+        b.mutes.data.with { mut cur => cur = tl.clone() }
+        let _ = b.mutes.rev.fetch_add(1u64, .Release)
+
+        // Feed un-gated audio directly into InputPair to test the read-time gate alone
+        // (matching browser/SRT or pre-ingested history).
+        let ports = Vec.new_linear<Endpoint>()
+        defer close_audio(move ports)
+        let pair = input_pair(48000, 1, 65536, true)?
+        for q in 0i64..200 {
+            let at_sample = q * 128
+            let blk = audiograph.Block.silence()
+            if at_sample >= mute_start + 512 && at_sample < mute_end - 512 {
+                for i in 0u64..128 {
+                    let s = 0.4f32 * std.f32.sin(((at_sample + i.to_i64()) % 48000).to_f32() * 0.25f32)
+                    blk.samples[i] = s
+                    blk.samples[128 + i] = s
+                }
+            }
+            capture_block(mut pair, audiograph.TimedBlock { pts: origin + at_sample * MUTE_SAMPLE_TICKS, audio: blk }, origin, 0, false)?
+        }
+        let ep = Endpoint { spec: SoundPort { id: "mic", kind: "microphone", query: "", isolated: true }, pcm: .Some(pair), state: 1 }
+        ports.push_linear(move ep)
+
+        let d = Demand { epoch: 1 }
+        sound_controls(mut d, isocast.control.Controller.new(setup), [])
+        let m = mixer(setup, [], 0)?
+        mute_gate_sync(b, mut m, d)
+
+        let iso_peak = 0.0f32
+        for q in 42u64..105 {
+            m.cursor = q * 128
+            source_blocks(mut m, d, ports, true, true, false)?
+            let iso_out = inserts(b, mut m, 0, d, 5)
+            for s in iso_out.samples { if s.abs() > iso_peak { iso_peak = s.abs() } }
+            let pub_out = mix_block(b, mut m, 0, d, 0)
+            for s in pub_out.samples { assert s == 0.0f32 }
+        }
+        assert iso_peak > 0.05f32
+
+        // Mix-time mute transition emits a smooth short decay from the last unmuted sample,
+        // never clicking straight to 0 and never leaking into Cover.
+        let mf = MuteGate {}
+        let v = m.voices[0].clone()
+        let loud = audiograph.Block { samples: [0.5f32; 256] }
+        mute_gate_unmuted_block(mut mf, v, false, 0, mut loud)
+        let fade_out = mute_gate_muted_block(mut mf, v, false, true, 0)
+        assert fade_out.samples[0] > 0.45f32 && fade_out.samples[0] < 0.5f32
+        assert fade_out.samples[127] == 0.0f32
+        // Subsequent muted blocks are strictly silent.
+        let still_muted = mute_gate_muted_block(mut mf, v, false, true, 0)
+        for s in still_muted.samples { assert s == 0.0f32 }
+        // Unmuting applies a short fade-in starting near 0.0 and ending at full level.
+        let resume = audiograph.Block { samples: [0.5f32; 256] }
+        mute_gate_unmuted_block(mut mf, v, false, 0, mut resume)
+        assert resume.samples[0] > 0.0f32 && resume.samples[0] < 0.01f32
+        assert (resume.samples[127] - 0.5f32).abs() < 1e-5f32
+        // Under Cover, muted output is immediately silent with no tail.
+        let cov_out = mute_gate_muted_block(mut mf, v, true, true, 0)
+        for s in cov_out.samples { assert s == 0.0f32 }
+    }
+}
+
+@derive(Copy)
+priv struct MuteExtState {
+    av_lag: i64 = 0,
+    srt_origin: i64 = 0,
+    srt_lead_samples: i64 = 2400,
+    srt_lo: i64 = 0,
+    srt_hi: i64 = 0,
+    srt_valid: bool = false,
+    srt_late_override: i64 = 0,
+}
+
+priv layer MuteExternalHost(state: std.sync.Shared<std.sync.Mutex<MuteExtState>>): Host needs { Host } {
+    fn browser_frame(i: u32, op: u32, mut pixels: [u8]) -> i64 {
+        if op != MUTE_WEB_LAG_OP { return -1 }
+        if i < 32 {
+            return state.with_mutex { st => st.av_lag }
+        }
+        if i == 32 && pixels.len() >= 16 {
+            let (valid, lo, hi) = state.with_mutex { st => (st.srt_valid, st.srt_lo, st.srt_hi) }
+            if !valid { return 0 }
+            let ulo = lo.to_u64()
+            let uhi = hi.to_u64()
+            for k in 0u64..8 {
+                pixels[7 - k] = ((ulo >> (k * 8)) & 255u64).to_u8()
+                pixels[15 - k] = ((uhi >> (k * 8)) & 255u64).to_u8()
+            }
+            return 1
+        }
+        -1
+    }
+    fn browser_pcm(i: u32, pos: i64, mut dst: [f32]) {
+        if i < 32 {
+            let lag = state.with_mutex { st => st.av_lag }
+            let base = pos - lag
+            for j in 0u64..128 {
+                let p = base + j.to_i64()
+                let v = if p >= 0 && p < 96000 { 0.45f32 } else if p >= 96000 && p < 120000 { 0.3f32 } else { 0.0f32 }
+                dst[j] = v
+                dst[128 + j] = v
+            }
+            return
+        }
+        if i == 32 {
+            let (origin, lead, late_ov) = state.with_mutex { st => (st.srt_origin, st.srt_lead_samples, st.srt_late_override) }
+            let lo = if late_ov != 0 { late_ov } else { origin + (pos - lead) * MUTE_SAMPLE_TICKS }
+            let hi = if late_ov != 0 { late_ov } else { origin + (pos + 127 - lead) * MUTE_SAMPLE_TICKS }
+            state.with_mutex { mut st =>
+                st.srt_lo = lo
+                st.srt_hi = hi
+                st.srt_valid = true
+            }
+            for j in 0u64..128 {
+                dst[j] = 0.35f32
+                dst[128 + j] = 0.35f32
+            }
+        }
+    }
+    ..
+}
+
+test "browser av_lag and SRT arrival lead gate against capture time while preserving raw ISO" {
+    let web_setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"web","kind":"browser","url":"https://example.com","control_audio":true,"iso":true,"audio":{"muted":true,"offset_ms":2000}}],"recording":{"program":{"audio":["web"]},"iso":{"enabled":true,"audio":["web"],"filtered":false}}}"#)?
+    let srt_setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"in","kind":"srt","url":"srt://127.0.0.1:9000","audio":{"muted":true,"offset_ms":0}}],"recording":{"program":{"audio":["in"]}}}"#)?
+    let origin = 30i64 * mediatime.TICKS_PER_SEC.to_i64()
+    let ext = std.sync.Shared.new_mutex(MuteExtState { av_lag: 4800, srt_origin: origin, srt_lead_samples: 2400 })
+    defer std.sync.Shared.release_mutex(move ext)
+    provide { Host.Disabled, MuteExternalHost(ext), audiograph.AudioIo.Disabled, reactor.Reactor.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+
+        // Browser with av_lag = 4800 and offset = +2000 ms (96000): unmuted at capture 96000,
+        // so ring sample 96000 is presented at cursor 96000 + 96000 + 4800 = 196800.
+        let unmute_tick = origin + 96000i64 * MUTE_SAMPLE_TICKS
+        let tl = MuteTimeline { origin, has_origin: true }
+        record_mute_timeline(mut tl, web_setup, [], origin)
+        record_mute_timeline(mut tl, web_setup, [("web", false)], unmute_tick)
+        // Also add a later closed mute [110000, 115000) to confirm pre-edge samples are not clipped early.
+        record_mute_timeline(mut tl, web_setup, [("web", true)], origin + 110000i64 * MUTE_SAMPLE_TICKS)
+        record_mute_timeline(mut tl, web_setup, [("web", false)], origin + 115000i64 * MUTE_SAMPLE_TICKS)
+        b.mutes.data.with { mut cur => cur = tl.clone() }
+        let _ = b.mutes.rev.fetch_add(1u64, .Release)
+
+        let ports = Vec.new_linear<Endpoint>()
+        defer close_audio(move ports)
+        let c = isocast.control.Controller.new(web_setup)
+        c.setup.sources[0].muted = false
+        let d = Demand { epoch: 1 }
+        sound_controls(mut d, c, [])
+
+        let m = mixer(web_setup, [], 0)?
+        mute_gate_sync(b, mut m, d)
+
+        let iso_energy = 0.0f32
+        let post_energy = 0.0f32
+        for q in 750u64..1580 {
+            m.cursor = q * 128
+            source_blocks(mut m, d, ports, true, true, false)?
+            if m.cursor < 196800 {
+                for v in m.voices[0].iso_raw.samples { iso_energy += v.abs() }
+            }
+            let out = mix_block(b, mut m, 0, d, 0)
+            if m.cursor + 128 <= 196800 {
+                for v in out.samples { assert v == 0.0f32 }
+            } else if m.cursor >= 196800 {
+                for v in out.samples { post_energy += v.abs() }
+            }
+        }
+        assert iso_energy > 100.0f32 && post_energy > 100.0f32
+
+        // At pos = 111000 (cursor = 207000), ring sample is 111000 - 4800 = 106200 (before 110000 mute) -> allowed.
+        m.cursor = 207000
+        source_blocks(mut m, d, ports, true, false, false)?
+        let pre_edge = mix_block(b, mut m, 0, d, 0)
+        assert (pre_edge.samples[64] - 0.3f32).abs() < 1e-4f32
+
+        // At pos = 116000 (cursor = 212000), ring sample is 116000 - 4800 = 111200 (inside [110000, 115000)) -> silent.
+        m.cursor = 212000
+        source_blocks(mut m, d, ports, true, false, false)?
+        let in_edge = mix_block(b, mut m, 0, d, 0)
+        for v in in_edge.samples { assert v == 0.0f32 }
+
+        // SRT with +50 ms (2400-sample) presentation lead: unmuted at 96000.
+        // A unit received 25 ms (1200 samples) before unmute is stamped at 96000 + 1200 = 97200.
+        let stl = MuteTimeline { origin, has_origin: true }
+        record_mute_timeline(mut stl, srt_setup, [], origin)
+        record_mute_timeline(mut stl, srt_setup, [("in", false)], unmute_tick)
+        b.mutes.data.with { mut cur => cur = stl.clone() }
+        let _ = b.mutes.rev.fetch_add(1u64, .Release)
+
+        let sc = isocast.control.Controller.new(srt_setup)
+        sc.setup.sources[0].muted = false
+        let sd = Demand { epoch: 1 }
+        sound_controls(mut sd, sc, [])
+        let sm = mixer(srt_setup, [], 0)?
+        mute_gate_sync(b, mut sm, sd)
+
+        sm.cursor = 97200
+        source_blocks(mut sm, sd, ports, true, false, false)?
+        let srt_muted = mix_block(b, mut sm, 0, sd, 0)
+        for v in srt_muted.samples { assert v == 0.0f32 }
+
+        // A unit received after unmute (presented at 96000 + 2400 + 256 = 98656) passes.
+        sm.cursor = 98656
+        source_blocks(mut sm, sd, ports, true, false, false)?
+        let srt_ok = mix_block(b, mut sm, 0, sd, 0)
+        assert (srt_ok.samples[64] - 0.35f32).abs() < 1e-4f32
+    }
+}
+
+test "read-time mute gate covers ASRC FIR delay for late-published mute intervals at 48 kHz and 44.1 kHz" {
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"mic","kind":"microphone","audio":{"muted":false,"offset_ms":0}}],"recording":{"program":{"audio":["mic"]}}}"#)?
+    provide { Host.Disabled, audiograph.AudioIo.Disabled, reactor.Reactor.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+
+        let origin = 10i64 * mediatime.TICKS_PER_SEC.to_i64()
+        let unmute_sample = 4096i64
+        let unmute_tick = origin + unmute_sample * MUTE_SAMPLE_TICKS
+        let tl = MuteTimeline { origin, has_origin: true }
+        record_mute_timeline(mut tl, setup, [("mic", true)], origin)
+        record_mute_timeline(mut tl, setup, [], unmute_tick)
+        b.mutes.data.with { mut cur => cur = tl.clone() }
+        let _ = b.mutes.rev.fetch_add(1u64, .Release)
+
+        for rate in [48000u32, 44100u32] {
+            let ports = Vec.new_linear<Endpoint>()
+            defer close_audio(move ports)
+            let pair = input_pair(rate, 1, 32768, false)?
+            let step = mediatime.TICKS_PER_SEC.to_i64() / rate.to_i64()
+            // Inject an ungated unit impulse at the last device sample strictly before unmute_tick.
+            let last_dev = (unmute_tick - origin - 1) / step
+            for q in 0i64..64 {
+                let first_dev = q * 128
+                let blk = audiograph.Block.silence()
+                if last_dev >= first_dev && last_dev < first_dev + 128 {
+                    let idx = (last_dev - first_dev).to_u64()
+                    blk.samples[idx] = 1.0f32
+                    blk.samples[128 + idx] = 1.0f32
+                }
+                capture_block(mut pair, audiograph.TimedBlock { pts: origin + first_dev * step, audio: blk }, origin, 0, false)?
+            }
+            // Confirm the ungated ASRC history actually smeared the impulse past unmute_sample.
+            let raw_after = history_block(pair.program, unmute_sample)
+            let raw_peak = 0.0f32
+            for s in raw_after.samples { if s.abs() > raw_peak { raw_peak = s.abs() } }
+            assert raw_peak > 0.5f32
+
+            let ep = Endpoint { spec: SoundPort { id: "mic", kind: "microphone", query: "" }, pcm: .Some(pair), state: 1 }
+            ports.push_linear(move ep)
+            let d = Demand { epoch: 1 }
+            sound_controls(mut d, isocast.control.Controller.new(setup), [])
+            let m = mixer(setup, [], 0)?
+            mute_gate_sync(b, mut m, d)
+            for q in 28u64..48 {
+                m.cursor = q * 128
+                source_blocks(mut m, d, ports, true, false, false)?
+                let out = mix_block(b, mut m, 0, d, 0)
+                for s in out.samples { assert s == 0.0f32 }
+            }
+        }
+    }
+}
+
+test "mute timeline eviction, recreation, missing rows, and 30-second pruning fail closed" {
+    let sec = mediatime.TICKS_PER_SEC.to_i64()
+    let tl = MuteTimeline { origin: 10 * sec, has_origin: true }
+    let empty_setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[]}"#)?
+    let web_muted = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"web","kind":"browser","url":"https://example.com","control_audio":true,"audio":{"muted":true,"offset_ms":2000}}],"recording":{"program":{"audio":["web"]}}}"#)?
+    let web_open = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"web","kind":"browser","url":"https://example.com","control_audio":true,"audio":{"muted":false,"offset_ms":2000}}],"recording":{"program":{"audio":["web"]}}}"#)?
+
+    // Churn 70 distinct live source ids; table stays strictly capped at MUTE_MAX_SOURCES.
+    for i in 0u64..70 {
+        let doc = "{\"version\":1,\"canvas\":{\"width\":320,\"height\":180,\"fps\":30},\"sources\":[{\"id\":\"tmp_$i\",\"kind\":\"microphone\"}]}"
+        let s = isocast.proto.parse_setup(doc)?
+        record_mute_timeline(mut tl, s, [], (10 + i.to_i64()) * sec)
+        record_mute_timeline(mut tl, empty_setup, [], (10 + i.to_i64()) * sec + 1000)
+        assert tl.sources.len() <= MUTE_MAX_SOURCES
+    }
+
+    // Add muted web, then remove and re-add unmuted in the same batch (even if evicted).
+    record_mute_timeline(mut tl, web_muted, [], 100 * sec)
+    let inc1 = mute_source_incarnation(tl, "web")
+    assert inc1 > 0 && tl.sources.len() <= MUTE_MAX_SOURCES
+    record_mute_timeline(mut tl, empty_setup, [], 102 * sec)
+    record_mute_timeline(mut tl, web_open, [], 102 * sec)
+    let inc2 = mute_source_incarnation(tl, "web")
+    assert inc2 > inc1
+    let web_row = mute_source_by_id(tl, "web") ?? fail fault("missing web")
+    assert mute_gain_at_tick(web_row.spans, 101 * sec) == 0.0f32
+    assert mute_gain_at_tick(web_row.spans, 102 * sec - MUTE_SAMPLE_TICKS) == 0.0f32
+    assert mute_gain_at_tick(web_row.spans, 102 * sec + MUTE_FADE_TICKS) == 1.0f32
+
+    // Even after >30 seconds, pruning folds old closed spans into a fail-closed floor.
+    record_mute_timeline(mut tl, web_muted, [], 105 * sec)
+    record_mute_timeline(mut tl, web_open, [], 107 * sec)
+    record_mute_timeline(mut tl, web_open, [], 200 * sec)
+    let web_pruned = mute_source_by_id(tl, "web") ?? fail fault("missing web after prune")
+    assert web_pruned.spans.len() == 1
+    assert web_pruned.spans[0].start == MUTE_START_ALL && web_pruned.spans[0].end == .Some(107 * sec)
+    assert mute_gain_at_tick(web_pruned.spans, 106 * sec) == 0.0f32
+    assert mute_gain_at_tick(web_pruned.spans, 108 * sec) == 1.0f32
+
+    // Missing rows fail closed on both capture and read-time gates when initialized.
+    let missing_cap = mute_source_for_capture(tl, "unknown") ?? fail fault("expected fail-closed capture row")
+    assert missing_cap.muted && mute_gain_at_tick(missing_cap.spans, 200 * sec) == 0.0f32
+    provide { Host.Disabled } {
+        let g = MuteGate { timeline: tl.clone() }
+        let (lo, hi) = sound_id_digest("unknown")
+        let v = Voice { name: "unknown", id_lo: lo, id_hi: hi, live: true, external: 33 }
+        let blk = audiograph.Block { samples: [0.5f32; 256] }
+        mute_gate_public_block(g, v, Sound { assigned: true }, 0, 0, 0, mut blk)
+        for s in blk.samples { assert s == 0.0f32 }
+
+        // Initialized timeline without an origin also fails closed.
+        let no_orig = MuteGate { timeline: MuteTimeline { initialized: true, has_origin: false, sources: tl.sources.clone() } }
+        let (wlo, whi) = sound_id_digest("web")
+        let wv = Voice { name: "web", id_lo: wlo, id_hi: whi, live: true, external: 0 }
+        let wblk = audiograph.Block { samples: [0.5f32; 256] }
+        mute_gate_public_block(no_orig, wv, Sound { assigned: true }, 0, 0, 0, mut wblk)
+        for s in wblk.samples { assert s == 0.0f32 }
+    }
+}
+
+test "backdated native edge timestamps preserve muted intervals and never erase newer mutes" {
+    let sec = mediatime.TICKS_PER_SEC.to_i64()
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"mic1","kind":"microphone","audio":{"muted":false}},{"id":"mic2","kind":"microphone","audio":{"muted":false}}],"recording":{"program":{"audio":["mic1","mic2"]}}}"#)?
+    let tl = MuteTimeline {}
+    record_mute_timeline(mut tl, setup, [], 10 * sec)
+    // mic2 mutes at 10.5s.
+    record_mute_timeline(mut tl, setup, [("mic2", true)], 10 * sec + sec / 2)
+    // Queued native PTM press at 10.2s and release at 10.8s on mic1, both processed at 11.0s.
+    record_mute_timeline_at(mut tl, setup, [("mic1", true), ("mic2", true)], 11 * sec, 10 * sec + sec / 5, "mic1", true)
+    record_mute_timeline_at(mut tl, setup, [("mic2", true)], 11 * sec, 10 * sec + 4 * sec / 5, "mic1", false)
+    let m1 = mute_source_by_id(tl, "mic1") ?? fail fault("missing mic1")
+    let m2 = mute_source_by_id(tl, "mic2") ?? fail fault("missing mic2")
+    assert mute_gain_at_tick(m1.spans, 10 * sec + sec / 2) == 0.0f32
+    assert mute_gain_at_tick(m1.spans, 10 * sec + sec / 10) == 1.0f32
+    assert mute_gain_at_tick(m1.spans, 10 * sec + 9 * sec / 10) == 1.0f32
+    // mic2's open mute must not be backdated by mic1's edge.
+    assert mute_gain_at_tick(m2.spans, 10 * sec + 3 * sec / 10) == 1.0f32
+    assert mute_gain_at_tick(m2.spans, 10 * sec + 6 * sec / 10) == 0.0f32
+
+    // Out-of-order: RPC muted mic1 on [12.5s, 12.6s), then older queued PTM [12.2s, 12.3s) arrives at 13.0s.
+    record_mute_timeline(mut tl, setup, [("mic1", true), ("mic2", true)], 12 * sec + sec / 2)
+    record_mute_timeline(mut tl, setup, [("mic2", true)], 12 * sec + 3 * sec / 5)
+    record_mute_timeline_at(mut tl, setup, [("mic1", true), ("mic2", true)], 13 * sec, 12 * sec + sec / 5, "mic1", true)
+    record_mute_timeline_at(mut tl, setup, [("mic2", true)], 13 * sec, 12 * sec + 3 * sec / 10, "mic1", false)
+    let m1b = mute_source_by_id(tl, "mic1") ?? fail fault("missing mic1")
+    assert mute_gain_at_tick(m1b.spans, 12 * sec + sec / 4) == 0.0f32
+    assert mute_gain_at_tick(m1b.spans, 12 * sec + 11 * sec / 20) == 0.0f32
+
+    // Backdated unmute older than a newer open mute closes at now rather than deleting the mute.
+    record_mute_timeline(mut tl, setup, [("mic1", true), ("mic2", true)], 14 * sec + sec / 2)
+    record_mute_timeline_at(mut tl, setup, [("mic2", true)], 15 * sec, 14 * sec + sec / 5, "mic1", false)
+    let m1c = mute_source_by_id(tl, "mic1") ?? fail fault("missing mic1")
+    assert mute_gain_at_tick(m1c.spans, 14 * sec + 3 * sec / 4) == 0.0f32
+    assert mute_gain_at_tick(m1c.spans, 15 * sec + MUTE_FADE_TICKS) == 1.0f32
+}
+
+test "per-mixer fade table skips inaudible voices and prunes replaced voices on remix" {
+    provide { Host.Disabled, reactor.Reactor.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+
+        let s0 = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"keep","kind":"microphone"},{"id":"m0","kind":"microphone","enabled":false}],"recording":{"program":{"audio":["keep","m0"]}}}"#)?
+        let m = mixer(s0, [], 0)?
+        for i in 0u64..80 {
+            let doc = "{\"version\":1,\"canvas\":{\"width\":320,\"height\":180,\"fps\":30},\"sources\":[{\"id\":\"keep\",\"kind\":\"microphone\"},{\"id\":\"m$i\",\"kind\":\"microphone\",\"enabled\":false},{\"id\":\"a$i\",\"kind\":\"microphone\"}],\"recording\":{\"program\":{\"audio\":[\"keep\",\"m$i\",\"a$i\"]}}}"
+            let si = isocast.proto.parse_setup(doc)?
+            remix(mut m, si, [])?
+            let d = Demand { epoch: 1 }
+            sound_controls(mut d, isocast.control.Controller.new(si), [])
+            for j in 0..m.voices.len() {
+                m.voices[j].audible = true
+                m.voices[j].raw.samples = [0.25f32; 256]
+                let _ = mix_block(b, mut m, j, d, 0)
+            }
+            // Only the 2 active voices ("keep" and "a$i") may hold fade slots; disabled "m$i" and prior "a*" do not.
+            assert m.mute.fades.len() == 2
+        }
+    }
+}
+
+test "newly recorded mute invalidates overlapping prefetched Wasm output and sidechain dependents" {
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"mic","kind":"microphone","audio":{"muted":false,"offset_ms":-48},"audio_filters":[{"kind":"demo/pass"}]},{"id":"music","kind":"media","audio_filters":[{"kind":"demo/duck","sidechain_source":"mic"}]},{"id":"other","kind":"microphone","audio":{"muted":false,"offset_ms":0},"audio_filters":[{"kind":"demo/pass"}]}],"recording":{"program":{"audio":["mic","music","other"]}}}"#)?
+    provide { Host.Disabled, reactor.Reactor.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+        b.wasm.has_specs.store(true, .Release)
+
+        let origin = 10i64 * mediatime.TICKS_PER_SEC.to_i64()
+        let tl = MuteTimeline { origin, has_origin: true }
+        record_mute_timeline(mut tl, setup, [], origin)
+        b.mutes.data.with { mut cur => cur = tl.clone() }
+        let _ = b.mutes.rev.fetch_add(1u64, .Release)
+
+        let layout = WasmLayout {
+            serial: 1, revision: 1, has_active: true,
+            routes: [
+                WasmRoute { source: "mic", order: 0, side: false, pub_id: 11, pub_off: false },
+                WasmRoute { source: "music", order: 0, side: true, pub_id: 12, pub_off: false },
+                WasmRoute { source: "other", order: 0, side: false, pub_id: 13, pub_off: false },
+            ],
+        }
+        let pub_feed = mixer(setup, [], 0)?
+        pub_feed.wasm_role = 1
+        let prog = mixer(setup, [], 0)?
+        wasm_attach(mut pub_feed, layout, [], 1024)
+        wasm_attach(mut prog, layout, [], 1024)
+        let d = Demand { epoch: 1 }
+        sound_controls(mut d, isocast.control.Controller.new(setup), [])
+        d.sounds[0].filter = 0
+        d.sounds[1].filter = 1
+        d.sounds[2].filter = 2
+
+        mute_gate_sync(b, mut pub_feed, d)
+        mute_gate_sync(b, mut prog, d)
+
+        // Seed prefetched wet cache and submitted ranges covering [91776, 93440).
+        // With mic offset -48 ms (-2304 samples), output 92800 corresponds to capture 95104.
+        let ep0 = wasm_eff_epoch(1, 0)
+        b.wasm.media.with { mut ms =>
+            ms.layout = layout.clone()
+            for pid in [11u64, 12u64, 13u64] {
+                let p = 91776i64
+                let blocks: Vec<WasmOutBlock> = []
+                while p < 93440 {
+                    note_submitted(mut ms.submitted, pid, ep0, p)
+                    blocks.push(WasmOutBlock { at: p, wet: true, dry_prefix: 0, samples: [0.7f32; 256] })
+                    p += 128
+                }
+                let _ = ingest_wasm_result(mut ms, WasmBatchResult { id: pid, epoch: ep0, delay: 0, blocks })
+            }
+        }
+
+        // A non-overlapping future mute on "other" at 96000 (offset 0, prefetched < 93440) keeps all three warm.
+        record_mute_timeline(mut tl, setup, [("other", true)], origin + 96000i64 * MUTE_SAMPLE_TICKS)
+        b.mutes.data.with { mut cur => cur = tl.clone() }
+        let _ = b.mutes.rev.fetch_add(1u64, .Release)
+        mute_gate_sync(b, mut prog, d)
+        let (g0a, g1a, g2a) = b.wasm.media.with { ms => (ms.voices[0].priv_gen, ms.voices[1].priv_gen, ms.voices[2].priv_gen) }
+        assert g0a == 0 && g1a == 0 && g2a == 0
+
+        // Unmuting "other" also keeps its generation unchanged.
+        record_mute_timeline(mut tl, setup, [], origin + 97000i64 * MUTE_SAMPLE_TICKS)
+        b.mutes.data.with { mut cur => cur = tl.clone() }
+        let _ = b.mutes.rev.fetch_add(1u64, .Release)
+        mute_gate_sync(b, mut prog, d)
+        assert b.wasm.media.with { ms => ms.voices[2].priv_gen } == 0
+
+        // Publish closed mute [94560, 96240) on "mic": overlaps mic's -48 ms prefetched region
+        // AND "music" (keyed by mic), even if mic's offset simultaneously shifts to 0.
+        record_mute_timeline_at(mut tl, setup, [("mic", true)], origin + 98000i64 * MUTE_SAMPLE_TICKS,
+            origin + 94560i64 * MUTE_SAMPLE_TICKS, "mic", true)
+        record_mute_timeline_at(mut tl, setup, [], origin + 98000i64 * MUTE_SAMPLE_TICKS,
+            origin + 96240i64 * MUTE_SAMPLE_TICKS, "mic", false)
+        b.mutes.data.with { mut cur => cur = tl.clone() }
+        let _ = b.mutes.rev.fetch_add(1u64, .Release)
+        d.sounds[0].offset = 0
+        mute_gate_sync(b, mut prog, d)
+
+        let (g0b, g1b, g2b) = b.wasm.media.with { ms => (ms.voices[0].priv_gen, ms.voices[1].priv_gen, ms.voices[2].priv_gen) }
+        assert g0b != 0 && g1b != 0 && g2b == 0
+
+        // Consumer reading at 92800 must NOT receive the stale 0.7 cached block for mic or music.
+        prog.cursor = 92800
+        let mic_blk = audiograph.Block.silence()
+        wasm_insert(b.wasm, mut prog, 0, 0, d, 0, 92800, mut mic_blk)
+        for s in mic_blk.samples { assert s == 0.0f32 }
+        let mus_blk = audiograph.Block.silence()
+        wasm_insert(b.wasm, mut prog, 1, 0, d, 0, 92800, mut mus_blk)
+        for s in mus_blk.samples { assert s == 0.0f32 }
+        let oth_blk = audiograph.Block.silence()
+        wasm_insert(b.wasm, mut prog, 2, 0, d, 0, 92800, mut oth_blk)
+        assert (oth_blk.samples[0] - 0.7f32).abs() < 1e-4f32
+    }
+}
+
+test "raising a live device sync offset grows capture history without losing buffered samples" {
+    let pair = input_pair(48000, 1, 32768, true)?
+    let origin = 0i64
+    // Push 40000 samples (313 blocks = 40064) so the 32768 ring has wrapped.
+    for q in 0i64..313 {
+        let blk = audiograph.Block.silence()
+        for i in 0u64..128 {
+            let v = if q >= 200 { 0.25f32 } else { -0.25f32 }
+            blk.samples[i] = v
+            blk.samples[128 + i] = -v
+        }
+        capture_block(mut pair, audiograph.TimedBlock { pts: q * 128 * MUTE_SAMPLE_TICKS, audio: blk }, origin, 0, false)?
+    }
+    let before_prog = history_block(pair.program, 39000)
+    let before_first = pair.program.first
+    let before_end = pair.program.end
+    let wanted = 32768u64 + 96000u64
+    grow_input_pair(mut pair, wanted)
+    assert pair.program.capacity == wanted
+    assert pair.program.first == before_first && pair.program.end == before_end
+    let after_prog = history_block(pair.program, 39000)
+    for i in 0u64..256 {
+        assert before_prog.samples[i].to_bits() == after_prog.samples[i].to_bits()
+    }
+    if pair.isolated is .Some(iso_pcm) {
+        assert iso_pcm.capacity == wanted
+    } else {
+        fail fault("missing isolated converter")
+    }
+    // Push another 96000 samples (750 blocks); sample 39000 is now ~97000 samples behind end and stays readable.
+    for q in 313i64..1063 {
+        let blk = audiograph.Block { samples: [0.5f32; 256] }
+        capture_block(mut pair, audiograph.TimedBlock { pts: q * 128 * MUTE_SAMPLE_TICKS, audio: blk }, origin, 0, false)?
+    }
+    let delayed = history_block(pair.program, 39000)
+    assert (delayed.samples[64] - 0.25f32).abs() < 0.02f32
+    assert (delayed.samples[192] + 0.25f32).abs() < 0.02f32
+}
+
+test "paired duplicate native hotkey edges reconcile mute boundaries and ignore same-path repeats" {
+    let sec = mediatime.TICKS_PER_SEC.to_i64()
+    let ms = sec / 1000
+    let p = Presses {}
+    let f = PressToken { generation: 1, binding: "ptm", source: .Focused, owner: 7 }
+    let g = PressToken { generation: 1, binding: "ptm", source: .Global, owner: 0 }
+
+    // Focused press -> same-path repeat ignored -> global press paired -> focused release -> global release paired.
+    let .New(id1) = presses_press_kind(mut p, f, 1060) else { fail fault("expected new press") }
+    assert presses_press_kind(mut p, f, 1060) == .Ignore
+    assert presses_press_kind(mut p, g, 1061) == .Paired(id1)
+    assert presses_press_kind(mut p, g, 1062) == .Ignore
+    assert presses_release_kind(mut p, f) == .New(id1)
+    assert presses_release_kind(mut p, g) == .Paired(id1)
+    assert presses_release_kind(mut p, g) == .Ignore
+
+    // Already-released focused stroke still pairs both global press and global release.
+    let .New(id2) = presses_press_kind(mut p, f, 2060) else { fail fault("expected new press 2") }
+    assert presses_release_kind(mut p, f) == .New(id2)
+    assert presses_press_kind(mut p, g, 2081) == .Paired(id2)
+    assert presses_release_kind(mut p, g) == .Paired(id2)
+
+    // Reconcile already-released PTM: focused [1060, 1080) -> native [1000, 1050).
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"mic","kind":"microphone","audio":{"muted":false}}],"recording":{"program":{"audio":["mic"]}}}"#)?
+    let tl = MuteTimeline {}
+    record_mute_timeline(mut tl, setup, [], 100 * ms)
+    let args = isocast.proto.object([("source", isocast.proto.string("mic"))])
+    let sv1 = mute_begin_stroke(mut tl, "audio.push_to_mute", args, "press", 10, true)
+    record_mute_timeline_at(mut tl, setup, [("mic", true)], 1060 * ms, 0, tl.edge_source.clone(), tl.edge_is_mute)
+    mute_end_stroke(mut tl, sv1)
+    let sv2 = mute_begin_stroke(mut tl, "audio.push_to_mute", args, "release", 10, false)
+    record_mute_timeline_at(mut tl, setup, [], 1080 * ms, 0, tl.edge_source.clone(), tl.edge_is_mute)
+    mute_end_stroke(mut tl, sv2)
+    reconcile_paired_mute_timeline(mut tl, 10, true, 1000 * ms, 1081 * ms)
+    reconcile_paired_mute_timeline(mut tl, 10, false, 1050 * ms, 1082 * ms)
+    let mic = mute_source_by_id(tl, "mic") ?? fail fault("missing mic")
+    assert mute_gain_at_tick(mic.spans, 1030 * ms) == 0.0f32
+    assert mute_gain_at_tick(mic.spans, 990 * ms) == 1.0f32
+    assert mute_gain_at_tick(mic.spans, 1060 * ms) == 1.0f32
+
+    // Reconcile PTT press and release: focused [2060, 3060) open -> native [2000, 3000) open.
+    let ptt_setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"mic","kind":"microphone","audio":{"muted":true}}],"recording":{"program":{"audio":["mic"]}}}"#)?
+    let tl2 = MuteTimeline {}
+    record_mute_timeline(mut tl2, ptt_setup, [], 100 * ms)
+    let sv3 = mute_begin_stroke(mut tl2, "audio.push_to_talk", args, "press", 20, true)
+    record_mute_timeline_at(mut tl2, ptt_setup, [("mic", false)], 2060 * ms, 0, tl2.edge_source.clone(), tl2.edge_is_mute)
+    mute_end_stroke(mut tl2, sv3)
+    reconcile_paired_mute_timeline(mut tl2, 20, true, 2000 * ms, 2061 * ms)
+    let sv4 = mute_begin_stroke(mut tl2, "audio.push_to_talk", args, "release", 20, false)
+    record_mute_timeline_at(mut tl2, ptt_setup, [], 3060 * ms, 0, tl2.edge_source.clone(), tl2.edge_is_mute)
+    mute_end_stroke(mut tl2, sv4)
+    reconcile_paired_mute_timeline(mut tl2, 20, false, 3000 * ms, 3061 * ms)
+    let mic2 = mute_source_by_id(tl2, "mic") ?? fail fault("missing mic2")
+    assert mute_gain_at_tick(mic2.spans, 2030 * ms) == 1.0f32
+    assert mute_gain_at_tick(mic2.spans, 3030 * ms) == 0.0f32
+}
+
+priv layer SyncVstSpy(bus: MuteBus, seen: std.sync.Shared<std.sync.Mutex<(bool, u64)>>): Host needs { Host } {
+    fn os_rpc(method: str, params: str) -> str {
+        if method == "sync_vst3" {
+            let (muted, rev) = bus.data.with { cur =>
+                let m = if mute_source_by_id(cur, "mic") is .Some(r) { r.muted } else { false }
+                (m, cur.rev)
+            }
+            seen.with_mutex { mut st => st = (muted, rev) }
+            return ""
+        }
+        Host.os_rpc(method, params)
+    }
+    ..
+}
+
+priv fn run_inline_publish_check(bus: MuteBus, seen: std.sync.Shared<std.sync.Mutex<(bool, u64)>>,
+    setup: isocast.proto.Setup) fails { Fault, isocast.proto.RpcError } {
+    provide { Host.Disabled, SyncVstSpy(bus, seen), std.sys.MemFs, mediaio.Sim } {
+        provide { MutePublishHost(bus) } {
+            let s = proj_test_server()?
+            s.ctl = isocast.control.Controller.new(setup)
+            record_mute_state(mut s)
+            publish_mutes_init(bus, mut s)
+            s.mutes.live_publish = true
+            let req = isocast.proto.Request {
+                id: isocast.proto.value(1u64), method: "apply",
+                params: isocast.proto.parse_json(r#"{"revision":0,"patch":{"sources":[{"id":"mic","audio":{"muted":true}}]}}"#)?,
+            }
+            let out = isocast.control.handle_rpc(mut s.ctl, .LocalPerson { by: "local" }, req, 1000, 1000)
+            let has_save = out.effects.any { e => e is .SaveSetupAtomic { .. } }
+            assert has_save
+            handle(mut s, 0, out)?
+            let enc = std.json.encode(mute_snapshot_of(s.mutes))
+            assert (try std.json.decode<MuteSnapshot>(enc)).is_ok()
+            assert s.mutes.published == s.mutes.rev
+            let (was_muted, seen_rev) = seen.with_mutex { st => st }
+            assert was_muted
+            assert seen_rev == s.mutes.rev
+            let (exp_lo, exp_hi) = sound_id_digest("mic")
+            let got = bus.data.with { cur => mute_source_by_id(cur, "mic") } ?? fail fault("missing published mic")
+            assert got.id_lo == exp_lo && got.id_hi == exp_hi && got.spans[0].start == MUTE_START_ALL
+        }
+    }
+}
+
+test "record_mute_state publishes inline before sync_vst3 and preserves exact 64-bit fields" {
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"S","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"mic","kind":"microphone","audio":{"muted":false}}],"scenes":[{"id":"main","items":[]}],"active_scene":"main","recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"},"audio":["mic"]}}}"#)?
+    let seen = std.sync.Shared.new_mutex((false, 0u64))
+    defer std.sync.Shared.release_mutex(move seen)
+    let bus = mute_bus(true)
+    defer release_mute_bus(move bus)
+    run_inline_publish_check(bus, seen, setup)?
+}
+
+test "Wasm mute overlap subtracts only unpadded old spans, and recreation/cap rules protect live sources" {
+    let sec = mediatime.TICKS_PER_SEC.to_i64()
+    let origin = 10 * sec
+    let web_muted = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"web","kind":"browser","url":"https://example.com","control_audio":true,"audio":{"muted":true,"offset_ms":-168}}],"recording":{"program":{"audio":["web"]}}}"#)?
+    let empty_setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[]}"#)?
+
+    // Browser lag uncertainty (12000 samples) after an old mute ending at 90000 must not mask a new mute [94560, 96240).
+    let old_tl = MuteTimeline { origin, has_origin: true }
+    record_mute_timeline(mut old_tl, web_muted, [], origin)
+    record_mute_timeline(mut old_tl, web_muted, [("web", false)], origin + 90000i64 * MUTE_SAMPLE_TICKS)
+    let new_tl = old_tl.clone()
+    record_mute_timeline_at(mut new_tl, web_muted, [("web", true)], origin + 97000i64 * MUTE_SAMPLE_TICKS,
+        origin + 94560i64 * MUTE_SAMPLE_TICKS, "web", true)
+    record_mute_timeline_at(mut new_tl, web_muted, [("web", false)], origin + 97000i64 * MUTE_SAMPLE_TICKS,
+        origin + 96240i64 * MUTE_SAMPLE_TICKS, "web", false)
+    let (wlo, whi) = sound_id_digest("web")
+    let t0 = origin + 94336i64 * MUTE_SAMPLE_TICKS
+    let t1 = origin + 96000i64 * MUTE_SAMPLE_TICKS
+    assert mute_source_added_overlap(old_tl, new_tl, wlo, whi, t0, t1, 0, MUTE_BROWSER_MAX_LAG_SAMPLES * MUTE_SAMPLE_TICKS)
+    // Closing an already-open span adds no newly muted ticks.
+    let open_tl = old_tl.clone()
+    record_mute_timeline(mut open_tl, web_muted, [("web", true)], origin + 94560i64 * MUTE_SAMPLE_TICKS)
+    assert !mute_source_added_overlap(open_tl, new_tl, wlo, whi, t0, t1, 0, MUTE_BROWSER_MAX_LAG_SAMPLES * MUTE_SAMPLE_TICKS)
+
+    // Newly recreated muted row cannot be closed before its recreation tick by a queued backdated PTT press.
+    let rtl = MuteTimeline { origin, has_origin: true }
+    record_mute_timeline(mut rtl, web_muted, [], 100 * sec)
+    record_mute_timeline(mut rtl, empty_setup, [], 102 * sec)
+    record_mute_timeline(mut rtl, web_muted, [], 102 * sec)
+    record_mute_timeline_at(mut rtl, web_muted, [("web", false)], 103 * sec, 101 * sec, "web", false)
+    let wrow = mute_source_by_id(rtl, "web") ?? fail fault("missing recreated web")
+    assert wrow.spans.len() == 1 && wrow.spans[0].start == MUTE_START_ALL && wrow.spans[0].end == .Some(102 * sec)
+    assert mute_gain_at_tick(wrow.spans, 101 * sec + sec / 2) == 0.0f32
+
+    // Oversized setup: first 32 sound slots are reserved ahead of earlier-inserted overflow present rows.
+    let ctl = MuteTimeline { origin, has_origin: true }
+    let mic_only = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"mic","kind":"microphone","audio":{"muted":false}}],"recording":{"program":{"audio":["mic"]}}}"#)?
+    record_mute_timeline(mut ctl, mic_only, [], 10 * sec)
+    let inc0 = mute_source_incarnation(ctl, "mic")
+    let fillers: Vec<str> = []
+    for i in 0u64..64 {
+        fillers.push("{\"id\":\"d$i\",\"kind\":\"microphone\",\"enabled\":false}")
+    }
+    let filler_json = std.text.join(fillers, ",")
+    let only_64 = isocast.proto.parse_setup("{\"version\":1,\"canvas\":{\"width\":320,\"height\":180,\"fps\":30},\"sources\":[$filler_json]}")?
+    record_mute_timeline(mut ctl, only_64, [], 11 * sec)
+    assert ctl.sources.len() == MUTE_MAX_SOURCES && mute_source_by_id(ctl, "mic").is_none()
+    let mic_first = isocast.proto.parse_setup("{\"version\":1,\"canvas\":{\"width\":320,\"height\":180,\"fps\":30},\"sources\":[{\"id\":\"mic\",\"kind\":\"microphone\",\"audio\":{\"muted\":false}},$filler_json],\"recording\":{\"program\":{\"audio\":[\"mic\"]}}}")?
+    record_mute_timeline(mut ctl, mic_first, [], 12 * sec)
+    assert ctl.sources.len() == MUTE_MAX_SOURCES
+    let kept_mic = mute_source_by_id(ctl, "mic") ?? fail fault("slot-0 mic was evicted")
+    assert kept_mic.incarnation > inc0 && !kept_mic.muted
+    assert mute_gain_at_tick(kept_mic.spans, 12 * sec - MUTE_SAMPLE_TICKS) == 0.0f32
+    assert mute_gain_at_tick(kept_mic.spans, 12 * sec + MUTE_FADE_TICKS) == 1.0f32
+
+    // SRT receipt range spanning a muted preceding AAC frame and an unmuted current frame is rejected.
+    let srt_spans: Vec<MuteSpan> = [MuteSpan { start: MUTE_START_ALL, end: .Some(100 * sec) }]
+    assert mute_range_muted(srt_spans, 100 * sec - 1024 * MUTE_SAMPLE_TICKS, 100 * sec + 256 * MUTE_SAMPLE_TICKS)
+    assert !mute_range_muted(srt_spans, 100 * sec + 256 * MUTE_SAMPLE_TICKS, 100 * sec + 1280 * MUTE_SAMPLE_TICKS)
+}

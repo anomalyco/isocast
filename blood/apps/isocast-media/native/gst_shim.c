@@ -661,6 +661,7 @@ void isom_gst_close(uint64_t handle) {
 }
 
 int32_t isom_gst_open(const uint8_t *path, size_t path_len, uint32_t mode,
+                      const uint8_t *sink_caps, size_t sink_caps_len,
                       uint64_t deadline_ns,
                       uint64_t *out_info, size_t out_info_len,
                       uint8_t *out_text, size_t out_text_cap, uint32_t *out_text_len) {
@@ -738,6 +739,17 @@ int32_t isom_gst_open(const uint8_t *path, size_t path_len, uint32_t mode,
     }
     gst_object_ref_sink(decode);
     h->decode = decode;
+    if (mode != MODE_SCAN && sink_caps && sink_caps_len > 0 && sink_caps_len < 64u &&
+        memchr(sink_caps, 0, sink_caps_len) == NULL) {
+        char caps_buf[64];
+        memcpy(caps_buf, sink_caps, sink_caps_len);
+        caps_buf[sink_caps_len] = '\0';
+        GstCaps *forced = gst_caps_from_string(caps_buf);
+        if (forced) {
+            g_object_set(decode, "sink-caps", forced, (void *)NULL);
+            gst_caps_unref(forced);
+        }
+    }
 
     if (!gst_bin_add(GST_BIN(h->pipeline), source)) {
         drop_floating(source);
@@ -1061,24 +1073,35 @@ static bool clip_sample_time(GstClockTime pts, GstClockTime dur, const GstSegmen
     return true;
 }
 
-static int32_t pull_clipped_sample(GstHandle *h, GstSample **out_sample, ClippedTime *out_time,
-                                   uint8_t *err, size_t err_cap, uint32_t *err_len) {
+static int32_t pull_clipped_sample_wait(GstHandle *h, uint64_t max_wait_ns,
+                                        GstSample **out_sample, ClippedTime *out_time,
+                                        uint8_t *err, size_t err_cap, uint32_t *err_len) {
     if (h->ended || !h->sink) return 0;
     uint64_t started = isom_now_ns();
+    uint64_t deadline = (max_wait_ns > 0 && started <= UINT64_MAX - max_wait_ns)
+        ? (started + max_wait_ns) : UINT64_MAX;
     for (;;) {
-        GstSample *sample = gst_app_sink_try_pull_sample(h->sink, PULL_STEP_NS);
+        GstClockTime step = PULL_STEP_NS;
+        if (max_wait_ns > 0) {
+            uint64_t now = isom_now_ns();
+            if (now >= deadline) return 2;
+            uint64_t rem = deadline - now;
+            if (rem < step) step = rem;
+        }
+        GstSample *sample = gst_app_sink_try_pull_sample(h->sink, step);
         if (sample) {
             if (drain_bus_error(h, err, err_cap, err_len)) {
                 gst_sample_unref(sample);
                 return -1;
             }
-            started = isom_now_ns();
+            if (max_wait_ns == 0) started = isom_now_ns();
             GstBuffer *buf = gst_sample_get_buffer(sample);
             GstSegment *seg = gst_sample_get_segment(sample);
             GstClockTime pts = buf ? GST_BUFFER_PTS(buf) : GST_CLOCK_TIME_NONE;
             GstClockTime dur = buf ? GST_BUFFER_DURATION(buf) : GST_CLOCK_TIME_NONE;
             if (!clip_sample_time(pts, dur, seg, out_time)) {
                 gst_sample_unref(sample);
+                if (max_wait_ns > 0 && isom_now_ns() >= deadline) return 2;
                 continue;
             }
             *out_sample = sample;
@@ -1091,11 +1114,18 @@ static int32_t pull_clipped_sample(GstHandle *h, GstSample **out_sample, Clipped
             h->ended = true;
             return 0;
         }
-        if (isom_now_ns() - started > STALL_NS) {
+        if (max_wait_ns > 0) {
+            if (isom_now_ns() >= deadline) return 2;
+        } else if (isom_now_ns() - started > STALL_NS) {
             write_text(err, err_cap, err_len, "the decoder stalled");
             return -1;
         }
     }
+}
+
+static int32_t pull_clipped_sample(GstHandle *h, GstSample **out_sample, ClippedTime *out_time,
+                                   uint8_t *err, size_t err_cap, uint32_t *err_len) {
+    return pull_clipped_sample_wait(h, 0u, out_sample, out_time, err, err_cap, err_len);
 }
 
 int32_t isom_gst_pull_video(uint64_t handle, uint64_t *meta, size_t meta_len,
@@ -1218,7 +1248,7 @@ int32_t isom_gst_write_video_frame(uint64_t handle, const uint8_t *head, size_t 
     return rc;
 }
 
-int32_t isom_gst_pull_audio(uint64_t handle, uint64_t *meta, size_t meta_len,
+int32_t isom_gst_pull_audio(uint64_t handle, uint64_t max_wait_ns, uint64_t *meta, size_t meta_len,
                             uint8_t *err, size_t err_cap, uint32_t *err_len) {
     if (err_len) *err_len = 0;
     GstHandle *h = lookup_handle(handle);
@@ -1230,8 +1260,8 @@ int32_t isom_gst_pull_audio(uint64_t handle, uint64_t *meta, size_t meta_len,
 
     GstSample *sample = NULL;
     ClippedTime ct;
-    int32_t rc = pull_clipped_sample(h, &sample, &ct, err, err_cap, err_len);
-    if (rc <= 0) return rc;
+    int32_t rc = pull_clipped_sample_wait(h, max_wait_ns, &sample, &ct, err, err_cap, err_len);
+    if (rc <= 0 || rc == 2) return rc;
 
     GstBuffer *buf = gst_sample_get_buffer(sample);
     if (!buf) {
@@ -1263,4 +1293,12 @@ int32_t isom_gst_write_audio_slice(uint64_t handle, const uint8_t *head, size_t 
     if (!h || !h->has_amap) return -1;
     if (offset > h->amap.size || len > h->amap.size - offset) return -1;
     return isom_write_rec(head, head_len, h->amap.data + offset, (size_t)len);
+}
+
+int32_t isom_gst_copy_audio_slice(uint64_t handle, uint64_t offset, uint8_t *dst, size_t len) {
+    GstHandle *h = lookup_handle(handle);
+    if (!h || !h->has_amap || (!dst && len > 0)) return -1;
+    if (offset > h->amap.size || len > h->amap.size - offset) return -1;
+    if (len > 0) memcpy(dst, h->amap.data + offset, len);
+    return 0;
 }
