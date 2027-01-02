@@ -1,19 +1,34 @@
 namespace isocastd_core
 
+priv const MAX_SECRET_BYTES: u64 = 65536
+priv const MAX_PIN_ACCOUNTS: u64 = 256
+
 // Bounded in-memory credential pins for redaction. Each account keeps its
 // current value and up to two recently replaced values in wiped buffers.
-// Replaced values are never written to disk and expire when the daemon exits.
+// Live WebRTC session passwords are tracked per active transport handle and
+// wiped as each session closes. Replaced values are never written to disk.
 priv struct PinnedAccount {
     account: str,
     values: Vec<secrets.Secret> = [],
 }
 
+priv struct LiveSecret {
+    id: u64,
+    value: secrets.Secret,
+}
+
 priv struct CredentialPins {
     accounts: Vec<PinnedAccount> = [],
+    live_rtc: Vec<LiveSecret> = [],
+    overflow: bool = false,
 }
 
 priv fn pin_credential(mut pins: CredentialPins, account: str, value: [u8]) {
-    if account.is_empty() || value.len() < 4 || value.len() > 4096 || std.bytes.eq(value, "[redacted]") { return }
+    if account.is_empty() || value.is_empty() { return }
+    if value.len() > MAX_SECRET_BYTES {
+        pins.overflow = true
+        return
+    }
     for entry in mut pins.accounts {
         if entry.account != account { continue }
         for i in 0..entry.values.len() {
@@ -29,8 +44,38 @@ priv fn pin_credential(mut pins: CredentialPins, account: str, value: [u8]) {
         }
         return
     }
-    if pins.accounts.len() >= 64 { return }
+    if pins.accounts.len() >= MAX_PIN_ACCOUNTS {
+        pins.overflow = true
+        return
+    }
     pins.accounts.push(PinnedAccount { account: account.clone(), values: [secrets.Secret.new(value)] })
+}
+
+priv fn track_rtc_password(mut pins: CredentialPins, fd: u64, pwd: [u8]) {
+    if pwd.is_empty() { return }
+    if pwd.len() > MAX_SECRET_BYTES {
+        pins.overflow = true
+        return
+    }
+    for entry in mut pins.live_rtc {
+        if entry.id == fd {
+            entry.value.wipe()
+            entry.value = secrets.Secret.new(pwd)
+            return
+        }
+    }
+    pins.live_rtc.push(LiveSecret { id: fd, value: secrets.Secret.new(pwd) })
+}
+
+priv fn drop_rtc_password(mut pins: CredentialPins, fd: u64) {
+    let i = 0u64
+    while i < pins.live_rtc.len() {
+        if pins.live_rtc[i].id == fd {
+            if pins.live_rtc.try_remove(i) is .Some(old) { old.value.wipe() }
+            return
+        }
+        i += 1
+    }
 }
 
 priv fn wipe_pins(mut pins: CredentialPins) {
@@ -39,19 +84,184 @@ priv fn wipe_pins(mut pins: CredentialPins) {
         entry.values.clear()
     }
     pins.accounts.clear()
+    for entry in mut pins.live_rtc { entry.value.wipe() }
+    pins.live_rtc.clear()
+    pins.overflow = false
 }
 
-priv fn wipe_secrets(mut items: Vec<secrets.Secret>) {
-    for v in mut items { v.wipe() }
-    items.clear()
+priv struct ReportSecrets {
+    seeds: Vec<secrets.Secret> = [],
+    ci_seeds: Vec<secrets.Secret> = [],
+    literal_mask: bool = false,
+    incomplete: bool = false,
+    reason: str = "",
 }
 
-priv fn push_seed(mut seeds: Vec<secrets.Secret>, value: [u8]) {
-    if value.is_empty() || value.len() > 4096 || std.bytes.eq(value, "[redacted]") { return }
-    for existing in seeds {
+priv fn wipe_report_secrets(mut rs: ReportSecrets) {
+    for v in mut rs.seeds { v.wipe() }
+    rs.seeds.clear()
+    for v in mut rs.ci_seeds { v.wipe() }
+    rs.ci_seeds.clear()
+}
+
+priv fn mark_incomplete(mut rs: ReportSecrets, reason: str) {
+    rs.incomplete = true
+    if rs.reason.is_empty() { rs.reason = reason.clone() }
+}
+
+priv fn push_report_seed(mut rs: ReportSecrets, value: [u8]) {
+    if value.is_empty() { return }
+    if std.bytes.eq(value, "[redacted]") {
+        rs.literal_mask = true
+        return
+    }
+    if value.len() > MAX_SECRET_BYTES {
+        mark_incomplete(mut rs, "a live credential exceeds the redaction size limit")
+        return
+    }
+    for existing in rs.seeds {
         if std.bytes.eq(existing.expose(), value) { return }
     }
-    seeds.push(secrets.Secret.new(value))
+    rs.seeds.push(secrets.Secret.new(value))
+}
+
+priv fn push_ci_seed(mut rs: ReportSecrets, value: str) {
+    if value.is_empty() { return }
+    if value.len() > MAX_SECRET_BYTES {
+        mark_incomplete(mut rs, "a live credential exceeds the redaction size limit")
+        return
+    }
+    let low = std.text.ascii_lower_str(value)
+    defer std.text.zeroize(mut low)
+    if low == "[redacted]" {
+        rs.literal_mask = true
+        return
+    }
+    for existing in rs.ci_seeds {
+        if std.bytes.eq(existing.expose(), low) { return }
+    }
+    rs.ci_seeds.push(secrets.Secret.new(low))
+}
+
+priv fn push_binary_key_seeds(mut rs: ReportSecrets, raw: [u8]) {
+    if raw.is_empty() { return }
+    if raw.len() <= 256 {
+        let hex = std.enc.hex_str(raw)
+        defer std.text.zeroize(mut hex)
+        push_ci_seed(mut rs, hex)
+        let b64 = std.enc.base64_str(raw, .Standard)
+        defer std.text.zeroize(mut b64)
+        push_report_seed(mut rs, b64)
+        let b64u = std.enc.base64_str(raw, .UrlNoPad)
+        defer std.text.zeroize(mut b64u)
+        push_report_seed(mut rs, b64u)
+    }
+    if raw.len() >= 4 && (try std.bytes.validate_utf8(raw)).is_ok() {
+        push_report_seed(mut rs, raw)
+    }
+}
+
+priv fn collect_request_secrets(raw: [u8], mut rs: ReportSecrets) {
+    if raw.is_empty() { return }
+    let text = std.text.from_utf8_slice(raw) ?? return
+    defer std.text.zeroize(mut text)
+    let lower = std.text.ascii_lower_str(text)
+    defer std.text.zeroize(mut lower)
+    if (try lower.find("authorization: bearer ")) is .Ok(pos) {
+        let start = pos + 22
+        let end = start
+        while end < text.len() && text.byte(end) > 32 { end += 1 }
+        if end > start { push_report_seed(mut rs, text[start..end]) }
+    }
+    if (try text.find("\r\n\r\n")) is .Ok(sep) && sep + 4 < text.len() {
+        let body = text[(sep + 4)..text.len()]
+        let i = 0u64
+        while i < body.len() {
+            let start = i
+            while i < body.len() && body.byte(i) != '&' { i += 1 }
+            if (try body[start..i].split_once("=")) is .Ok(pair) {
+                if pair.before is "code" | "code_verifier" | "client_secret" | "refresh_token" | "access_token" {
+                    if !pair.after.is_empty() {
+                        push_report_seed(mut rs, pair.after)
+                        let decoded = std.text.with_capacity(pair.after.len())
+                        defer std.text.zeroize(mut decoded)
+                        if (try std.url.decode_component(pair.after, mut decoded)).is_ok() && !decoded.is_empty() {
+                            push_report_seed(mut rs, decoded)
+                        }
+                    }
+                }
+            }
+            if i < body.len() { i += 1 }
+        }
+    }
+}
+
+priv fn collect_live_secrets(s: Server, mut rs: ReportSecrets) {
+    if s.pins.overflow {
+        mark_incomplete(mut rs, "credential pin capacity was exceeded")
+    }
+    for entry in s.pins.accounts {
+        for v in entry.values { push_report_seed(mut rs, v.expose()) }
+    }
+    for entry in s.pins.live_rtc {
+        push_report_seed(mut rs, entry.value.expose())
+    }
+    push_report_seed(mut rs, s.key.expose())
+    push_report_seed(mut rs, s.ws.password.expose())
+    if s.remote.ticket != [0u8; 16] {
+        let hex = std.enc.hex_str(s.remote.ticket)
+        defer std.text.zeroize(mut hex)
+        push_ci_seed(mut rs, hex)
+        push_report_seed(mut rs, hex)
+        let upper = std.text.ascii_upper_str(hex)
+        defer std.text.zeroize(mut upper)
+        push_report_seed(mut rs, upper)
+        if !s.remote.pair_cert.is_empty() {
+            let full = "$hex:${s.remote.pair_cert}"
+            defer std.text.zeroize(mut full)
+            push_report_seed(mut rs, full)
+            let full_up = "$upper:${s.remote.pair_cert}"
+            defer std.text.zeroize(mut full_up)
+            push_report_seed(mut rs, full_up)
+        }
+        let b64 = std.enc.base64_str(s.remote.ticket, .Standard)
+        defer std.text.zeroize(mut b64)
+        push_report_seed(mut rs, b64)
+        let b64u = std.enc.base64_str(s.remote.ticket, .UrlNoPad)
+        defer std.text.zeroize(mut b64u)
+        push_report_seed(mut rs, b64u)
+    }
+    if !s.remote.key.expose().is_empty() {
+        let raw_k = s.remote.key.expose()
+        push_binary_key_seeds(mut rs, raw_k)
+        if raw_k.len() >= 32 {
+            push_binary_key_seeds(mut rs, raw_k[(raw_k.len() - 32)..raw_k.len()])
+        }
+    }
+    if s.net.listener is .Some(r) {
+        push_report_seed(mut rs, r.pipe.url.passphrase())
+        if r.pipe.listen is .Some(l) {
+            push_binary_key_seeds(mut rs, l.cookie_key)
+        }
+    }
+    for route in s.net.routes {
+        push_report_seed(mut rs, route.key.expose())
+        if route.srt_out is .Some(o) {
+            push_report_seed(mut rs, o.pipe.url.passphrase())
+        }
+    }
+    if s.upload.pending is .Some(call) && call.job is .Some(.Upload(job)) {
+        push_report_seed(mut rs, job.key)
+    }
+    for cfg in s.accounts.providers { push_report_seed(mut rs, cfg.secret.expose()) }
+    if s.accounts.login is .Some(v) {
+        push_report_seed(mut rs, v.state)
+        push_report_seed(mut rs, v.verifier)
+        collect_request_secrets(v.request, mut rs)
+    }
+    if s.accounts.job is .Some(job) {
+        collect_request_secrets(job.request, mut rs)
+    }
 }
 
 priv fn collect_stream_accounts(doc: std.json.Value, mut accounts: Vec<(str, str)>) {
@@ -66,147 +276,256 @@ priv fn collect_stream_accounts(doc: std.json.Value, mut accounts: Vec<(str, str
 }
 
 // Read both the current and prior 0.0.19 stores without migrating or writing.
-priv fn collect_account_secrets(s: Server, account: str, old: str, mut seeds: Vec<secrets.Secret>)
+// Ignore read errors on a previous 0.0.19 item once a store receipt proves the
+// credential was re-saved or cleared in the new store.
+priv fn collect_account_secrets(s: Server, account: str, old: str, mut rs: ReportSecrets)
     needs { std.sys.Fs, secrets.Secrets } {
-    if saved_secret(s, account) is .Some(found) {
-        defer found.wipe()
-        push_seed(mut seeds, found.expose())
+    let hint = store_hint(s)
+    match try stored(s, account) {
+        .Ok(.Some(found)) => { defer found.wipe(); push_report_seed(mut rs, found.expose()) },
+        .Ok(.None) => {},
+        .Err(_) => { mark_incomplete(mut rs, "credential store could not be read; $hint") },
     }
     if !old.is_empty() && old != account {
-        if saved_secret(s, old) is .Some(found) {
-            defer found.wipe()
-            push_seed(mut seeds, found.expose())
+        match try stored(s, old) {
+            .Ok(.Some(found)) => { defer found.wipe(); push_report_seed(mut rs, found.expose()) },
+            .Ok(.None) => {},
+            .Err(_) => { mark_incomplete(mut rs, "credential store could not be read; $hint") },
         }
     }
     if old.is_empty() { return }
     let .Ok(app) = (try s.cfg.service.strip_suffix(".stream")) else { return }
+    let has_receipt = exists("${file_for(s, old)}.store") ?? false
     let password = account == WS_SAVED
     let service = if password { "$app.websocket" } else { s.cfg.service.clone() }
-    if (previous_secret(s.cfg.os, s.cfg.file_keys, service, old) ?? .None) is .Some(prev) {
-        defer prev.wipe()
-        push_seed(mut seeds, prev.expose())
+    match try previous_secret(s.cfg.os, s.cfg.file_keys, service, old) {
+        .Ok(.Some(prev)) => { defer prev.wipe(); push_report_seed(mut rs, prev.expose()) },
+        .Ok(.None) => {},
+        .Err(e) => {
+            if !has_receipt && (e == .Full || (!s.cfg.file_keys && e == .Unavailable)) {
+                mark_incomplete(mut rs, "previous credential store could not be read; $hint")
+            }
+        },
     }
     if !password && !s.cfg.file_keys && s.cfg.os != "linux" && service != "dev.isocast.stream" {
-        if (previous_secret(s.cfg.os, false, "dev.isocast.stream", old) ?? .None) is .Some(shared) {
-            defer shared.wipe()
-            push_seed(mut seeds, shared.expose())
+        match try previous_secret(s.cfg.os, false, "dev.isocast.stream", old) {
+            .Ok(.Some(shared)) => { defer shared.wipe(); push_report_seed(mut rs, shared.expose()) },
+            .Ok(.None) => {},
+            .Err(e) => {
+                if !has_receipt && (e == .Full || e == .Unavailable) {
+                    mark_incomplete(mut rs, "previous credential store could not be read; $hint")
+                }
+            },
         }
     }
 }
 
-// Seed bug-report redaction read-only from every configured credential store,
-// saved profile, canvas, destination, server/listener secret and recent rotation.
-priv fn collect_report_secrets(s: Server) -> Vec<secrets.Secret> needs { std.sys.Fs, secrets.Secrets } {
-    let seeds: Vec<secrets.Secret> = []
-    for entry in s.pins.accounts {
-        for v in entry.values { push_seed(mut seeds, v.expose()) }
-    }
-    push_seed(mut seeds, s.key.expose())
-    push_seed(mut seeds, s.ws.password.expose())
-    if s.net.listener is .Some(r) { push_seed(mut seeds, r.pipe.url.passphrase()) }
-    for cfg in s.accounts.providers { push_seed(mut seeds, cfg.secret.expose()) }
+// Seed bug-report redaction read-only from every live engine secret, configured
+// credential store, saved profile, canvas, destination, listener and rotation.
+priv fn collect_report_secrets(s: Server) -> ReportSecrets needs { std.sys.Fs, secrets.Secrets } {
+    let rs = ReportSecrets {}
+    let hint = store_hint(s)
+    collect_live_secrets(s, mut rs)
 
     let accounts: Vec<(str, str)> = []
     collect_stream_accounts(s.ctl.setup.raw, mut accounts)
     for entry in s.book.lib.list(.Profile) {
-        let text = std.sys.Fs.read_text("${s.book.dir}/profiles/${entry.id}.json") ?? ""
-        if !text.is_empty() {
-            if (try std.json.Value.parse(text)) is .Ok(doc) { collect_stream_accounts(doc, mut accounts) }
+        let ppath = "${s.book.dir}/profiles/${entry.id}.json"
+        if exists(ppath) ?? false {
+            let label = if entry.name.is_empty() { entry.id.clone() } else { "${entry.name} (${entry.id})" }
+            let loaded: Option<str> = try std.sys.Fs.read_text(ppath)
+            if loaded is .Some(text) {
+                if !text.is_empty() {
+                    match try std.json.Value.parse(text) {
+                        .Ok(doc) => collect_stream_accounts(doc, mut accounts),
+                        .Err(_) => mark_incomplete(mut rs, "saved profile '$label' could not be parsed"),
+                    }
+                }
+            } else {
+                mark_incomplete(mut rs, "saved profile '$label' could not be read")
+            }
         }
     }
-    for pair in accounts { collect_account_secrets(s, pair.0, pair.1, mut seeds) }
+    for pair in accounts { collect_account_secrets(s, pair.0, pair.1, mut rs) }
 
     let ws_cfg = "${s.book.dir}/websocket.json"
     let ws_legacy = sibling(s.cfg.setup, "websocket.json") ?? ""
     if s.ws.settings.enabled || (exists(ws_cfg) ?? false) || (!ws_legacy.is_empty() && (exists(ws_legacy) ?? false)) {
-        collect_account_secrets(s, WS_SAVED, WS_SAVED, mut seeds)
+        collect_account_secrets(s, WS_SAVED, WS_SAVED, mut rs)
     }
 
     let remote_cfg = "${s.book.dir}/remote.json"
     if !s.remote.identity.is_null() || (exists(remote_cfg) ?? false) {
-        if saved_secret(s, "isocast-remote-ed25519") is .Some(raw) {
-            defer raw.wipe()
-            push_seed(mut seeds, raw.expose())
-            if raw.expose().len() == 32 {
-                let hex = std.enc.hex_str(raw.expose())
-                defer std.text.zeroize(mut hex)
-                push_seed(mut seeds, hex)
-            }
+        match try stored(s, "isocast-remote-ed25519") {
+            .Ok(.Some(raw)) => {
+                defer raw.wipe()
+                push_binary_key_seeds(mut rs, raw.expose())
+            },
+            .Ok(.None) => {},
+            .Err(_) => mark_incomplete(mut rs, "remote identity credential could not be read; $hint"),
         }
     }
 
     for cfg in s.accounts.providers {
         if cfg.client.is_empty() { continue }
-        if (read_grant(s, cfg) ?? .None) is .Some(tokens) {
-            defer tokens.wipe()
-            push_seed(mut seeds, tokens.access_token.expose())
-            if tokens.refresh_token is .Some(refresh) { push_seed(mut seeds, refresh.expose()) }
+        match try read_grant(s, cfg) {
+            .Ok(.Some(tokens)) => {
+                defer tokens.wipe()
+                push_report_seed(mut rs, tokens.access_token.expose())
+                if tokens.refresh_token is .Some(refresh) { push_report_seed(mut rs, refresh.expose()) }
+            },
+            .Ok(.None) => {},
+            .Err(_) => mark_incomplete(mut rs, "account grant could not be read; $hint"),
         }
     }
-    seeds
+    rs
 }
 
-priv fn scrub_chunk(seeds: [secrets.Secret], text: str) -> str {
-    let out = text.clone()
-    let at = 0u64
-    loop {
-        let r = redact.Redactor.new()
-        let added = 0u64
-        while at < seeds.len() && added < 256 {
-            let value = std.text.from_utf8_slice(seeds[at].expose()) ?? ""
-            if r.register(value) { added += 1 }
-            std.text.zeroize(mut value)
-            at += 1
-        }
-        out = r.scrub(out)
-        r.clear()
-        if at >= seeds.len() { break }
-    }
-    out
+priv fn wipe_str_vec(mut items: Vec<str>) {
+    for i in 0..items.len() { std.text.zeroize(mut items[i]) }
+    items.clear()
 }
 
-// Keep existing [redacted] masks intact even when a configured secret is a
-// substring of "[redacted]" (such as "redacted").
-priv fn scrub_with_secrets(seeds: [secrets.Secret], text: str) -> str {
-    for seed in seeds {
+priv fn scrub_with_report_secrets(rs: ReportSecrets, text: str) -> str {
+    for seed in rs.seeds {
         if !seed.expose().is_empty() && std.bytes.eq(text, seed.expose()) { return "[redacted]" }
     }
-    if !text.contains("[redacted]") { return scrub_chunk(seeds, text) }
-    let parts = text.split("[redacted]")
-    let out = std.text.with_capacity(text.len())
-    for i in 0..parts.len() {
-        if i > 0 { out.push("[redacted]") }
-        out.push(scrub_chunk(seeds, parts[i]))
+    if !rs.ci_seeds.is_empty() {
+        let lower_full = std.text.ascii_lower_str(text)
+        for seed in rs.ci_seeds {
+            if !seed.expose().is_empty() && std.bytes.eq(lower_full, seed.expose()) { return "[redacted]" }
+        }
+    }
+    let plain_seeds: Vec<str> = []
+    let ci_seeds: Vec<str> = []
+    defer wipe_str_vec(mut plain_seeds)
+    defer wipe_str_vec(mut ci_seeds)
+    for seed in rs.seeds {
+        let raw = seed.expose()
+        if raw.len() < 4 { continue }
+        if (try std.text.from_utf8_slice(raw)) is .Ok(val) { plain_seeds.push(val) }
+    }
+    for seed in rs.ci_seeds {
+        let raw = seed.expose()
+        if raw.len() < 4 { continue }
+        if (try std.text.from_utf8_slice(raw)) is .Ok(val) { ci_seeds.push(val) }
+    }
+    let out = redact.scrub_with_seeds(text, plain_seeds, ci_seeds)
+    // If the description is valid JSON (including unicode-escaped sensitive keys),
+    // also run the unbounded JSON-aware pass against all seeds.
+    if redact.scrub_json_with_seeds(out, plain_seeds, ci_seeds) is .Some(jout) {
+        return redact.scrub_with_seeds(jout, plain_seeds, ci_seeds)
     }
     out
 }
 
 priv fn scrub_server(s: Server, text: str) -> str {
-    let seeds: Vec<secrets.Secret> = []
-    defer wipe_secrets(mut seeds)
-    for entry in s.pins.accounts {
-        for v in entry.values { push_seed(mut seeds, v.expose()) }
-    }
-    push_seed(mut seeds, s.key.expose())
-    push_seed(mut seeds, s.ws.password.expose())
-    if s.net.listener is .Some(r) { push_seed(mut seeds, r.pipe.url.passphrase()) }
-    scrub_with_secrets(seeds, text)
+    let rs = ReportSecrets {}
+    defer wipe_report_secrets(mut rs)
+    collect_live_secrets(s, mut rs)
+    scrub_with_report_secrets(rs, text)
 }
 
-priv fn contains_any_secret(seeds: [secrets.Secret], text: str) -> bool {
-    let parts = text.split("[redacted]")
-    for seed in seeds {
+priv fn count_non_overlapping(haystack: str, needle: str) -> u64 {
+    if needle.is_empty() || needle.len() > haystack.len() { return 0 }
+    let count = 0u64
+    let pos = 0u64
+    while (try haystack.find_from(needle, pos)) is .Ok(at) {
+        count += 1
+        pos = at + needle.len()
+    }
+    count
+}
+
+priv fn count_outside_mask(text: str, needle: str) -> u64 {
+    if !text.contains("[redacted]") { return count_non_overlapping(text, needle) }
+    let total = 0u64
+    for part in text.split("[redacted]") {
+        total += count_non_overlapping(part, needle)
+    }
+    total
+}
+
+priv fn contains_any_report_secret(rs: ReportSecrets, text: str) -> bool {
+    if rs.literal_mask && text.contains("[redacted]") { return true }
+    for seed in rs.seeds {
         let raw = seed.expose()
-        if raw.len() < 4 { continue }
-        let value = std.text.from_utf8_slice(raw) ?? ""
-        let matched = value.len() >= 4 && (parts.any { seg => seg.contains(value) })
-        std.text.zeroize(mut value)
+        if raw.is_empty() { continue }
+        if raw.len() < 4 {
+            if std.bytes.eq(text, raw) { return true }
+            continue
+        }
+        let value = std.text.from_utf8_slice(raw) ?? continue
+        defer std.text.zeroize(mut value)
+        let matched = if "[redacted]".contains(value) {
+            count_outside_mask(text, value) > 0
+        } else {
+            text.contains(value)
+        }
         if matched { return true }
+    }
+    if !rs.ci_seeds.is_empty() {
+        let lower = std.text.ascii_lower_str(text)
+        for seed in rs.ci_seeds {
+            let raw = seed.expose()
+            if raw.len() < 4 {
+                if !raw.is_empty() && std.bytes.eq(lower, raw) { return true }
+                continue
+            }
+            let value = std.text.from_utf8_slice(raw) ?? continue
+            defer std.text.zeroize(mut value)
+            let matched = if "[redacted]".contains(value) {
+                count_outside_mask(lower, value) > 0
+            } else {
+                lower.contains(value)
+            }
+            if matched { return true }
+        }
     }
     false
 }
 
-test "credential pins, destination account derivation and mask-safe scrubbing cover every configured secret" {
+// Verify an assembled report artifact (ISSUE.md or report.json) independently
+// against all collected secrets, permitting only occurrences already present in
+// the fixed empty template (for common words like "json" or "state").
+priv fn verify_assembled_artifact(rs: ReportSecrets, text: str, template: str) -> bool {
+    if rs.literal_mask && text.contains("[redacted]") { return false }
+    for seed in rs.seeds {
+        let raw = seed.expose()
+        if raw.len() < 4 { continue }
+        let value = std.text.from_utf8_slice(raw) ?? continue
+        defer std.text.zeroize(mut value)
+        let ok = if "[redacted]".contains(value) {
+            count_outside_mask(text, value) <= count_outside_mask(template, value)
+        } else if !template.contains(value) {
+            !text.contains(value)
+        } else {
+            count_non_overlapping(text, value) <= count_non_overlapping(template, value)
+        }
+        if !ok { return false }
+    }
+    if !rs.ci_seeds.is_empty() {
+        let lower_text = std.text.ascii_lower_str(text)
+        let lower_tpl = std.text.ascii_lower_str(template)
+        for seed in rs.ci_seeds {
+            let raw = seed.expose()
+            if raw.len() < 4 { continue }
+            let value = std.text.from_utf8_slice(raw) ?? continue
+            defer std.text.zeroize(mut value)
+            let ok = if "[redacted]".contains(value) {
+                count_outside_mask(lower_text, value) <= count_outside_mask(lower_tpl, value)
+            } else if !lower_tpl.contains(value) {
+                !lower_text.contains(value)
+            } else {
+                count_non_overlapping(lower_text, value) <= count_non_overlapping(lower_tpl, value)
+            }
+            if !ok { return false }
+        }
+    }
+    true
+}
+
+test "credential pins, live WebRTC tracking, destination accounts and mask-safe scrubbing cover every configured secret" {
     let pins = CredentialPins {}
     defer wipe_pins(mut pins)
     pin_credential(mut pins, "main", "first-secret-1111")
@@ -214,24 +533,81 @@ test "credential pins, destination account derivation and mask-safe scrubbing co
     pin_credential(mut pins, "main", "third-secret-3333")
     pin_credential(mut pins, "main", "fourth-secret-4444")
     pin_credential(mut pins, "backup", "backup-secret-5555")
-    assert pins.accounts.len() == 2 && pins.accounts[0].values.len() == 3
-    let sample = "first-secret-1111 second-secret-2222 third-secret-3333 fourth-secret-4444 backup-secret-5555"
-    let seeds: Vec<secrets.Secret> = []
-    defer wipe_secrets(mut seeds)
-    for entry in pins.accounts { for v in entry.values { push_seed(mut seeds, v.expose()) } }
-    let scrubbed = scrub_with_secrets(seeds, sample)
-    assert scrubbed.contains("first-secret-1111")
+    assert pins.accounts.len() == 2 && pins.accounts[0].values.len() == 3 && !pins.overflow
+
+    // Live WebRTC passwords are tracked per active session without 3-slot eviction.
+    for i in 1u64..6 {
+        track_rtc_password(mut pins, 100 + i, "rtc-live-pwd-session-$i")
+    }
+    assert pins.live_rtc.len() == 5
+    drop_rtc_password(mut pins, 103)
+    assert pins.live_rtc.len() == 4
+    let sample = "first-secret-1111 second-secret-2222 third-secret-3333 fourth-secret-4444 backup-secret-5555 rtc-live-pwd-session-1 rtc-live-pwd-session-5 rtc-live-pwd-session-3"
+    let rs = ReportSecrets {}
+    defer wipe_report_secrets(mut rs)
+    for entry in pins.accounts { for v in entry.values { push_report_seed(mut rs, v.expose()) } }
+    for entry in pins.live_rtc { push_report_seed(mut rs, entry.value.expose()) }
+    let scrubbed = scrub_with_report_secrets(rs, sample)
+    assert scrubbed.contains("first-secret-1111") && scrubbed.contains("rtc-live-pwd-session-3")
     assert !scrubbed.contains("second-secret-2222") && !scrubbed.contains("third-secret-3333")
     assert !scrubbed.contains("fourth-secret-4444") && !scrubbed.contains("backup-secret-5555")
-    assert !contains_any_secret(seeds, scrubbed) && contains_any_secret(seeds, "echo backup-secret-5555")
+    assert !scrubbed.contains("rtc-live-pwd-session-1") && !scrubbed.contains("rtc-live-pwd-session-5")
+    assert !contains_any_report_secret(rs, scrubbed) && contains_any_report_secret(rs, "echo backup-secret-5555")
 
-    // A secret contained in "[redacted]" masks real occurrences without mangling masks or failing checks.
-    let mask_seeds: Vec<secrets.Secret> = [secrets.Secret.new("redacted")]
-    defer wipe_secrets(mut mask_seeds)
-    let masked = scrub_with_secrets(mask_seeds, "already [redacted] and raw redacted here")
-    assert masked == "already [redacted] and raw [redacted] here"
-    assert !contains_any_secret(mask_seeds, masked)
-    assert contains_any_secret(mask_seeds, "raw redacted here")
+    // Secrets both contained in and containing "[redacted]" are handled together cleanly.
+    let mask_rs = ReportSecrets {}
+    defer wipe_report_secrets(mut mask_rs)
+    let marker_pw = "canary-[redacted]-example"
+    push_report_seed(mut mask_rs, "redacted")
+    push_report_seed(mut mask_rs, marker_pw)
+    let masked = scrub_with_report_secrets(mask_rs, "already [redacted], raw redacted, and $marker_pw here")
+    assert masked == "already [redacted], raw [redacted], and [redacted] here"
+    assert !contains_any_report_secret(mask_rs, masked)
+    assert contains_any_report_secret(mask_rs, "raw redacted here")
+    assert contains_any_report_secret(mask_rs, "leak $marker_pw here")
+
+    // JSON-aware scrubbing runs even with >256 seeds.
+    let many_rs = ReportSecrets {}
+    defer wipe_report_secrets(mut many_rs)
+    for i in 0..260 { push_report_seed(mut many_rs, "bulk-secret-$i") }
+    let json_in = "{\"pass\\u0077ord\":\"hidden\",\"msg\":\"bulk-secret-259\"}"
+    let json_out = scrub_with_report_secrets(many_rs, json_in)
+    assert !json_out.contains("hidden") && !json_out.contains("bulk-secret-259")
+
+    // Secrets up to 65536 bytes are scrubbed; secrets above 65536 bytes mark coverage incomplete.
+    let big_rs = ReportSecrets {}
+    defer wipe_report_secrets(mut big_rs)
+    let pw_4097 = "Y".repeat(4097)
+    let pw_65536 = "Z".repeat(65536)
+    push_report_seed(mut big_rs, pw_4097)
+    push_report_seed(mut big_rs, pw_65536)
+    assert !big_rs.incomplete
+    assert scrub_with_report_secrets(big_rs, "fail $pw_4097 ok") == "fail [redacted] ok"
+    assert scrub_with_report_secrets(big_rs, "fail $pw_65536 ok") == "fail [redacted] ok"
+    assert !contains_any_report_secret(big_rs, "fail [redacted] ok")
+    assert contains_any_report_secret(big_rs, "fail $pw_4097 ok")
+    push_report_seed(mut big_rs, "Q".repeat(65537))
+    assert big_rs.incomplete
+
+    // Literal "[redacted]" as a configured secret refuses text containing "[redacted]" but passes clean text.
+    let lit_rs = ReportSecrets {}
+    defer wipe_report_secrets(mut lit_rs)
+    push_report_seed(mut lit_rs, "[redacted]")
+    assert lit_rs.literal_mask
+    assert !contains_any_report_secret(lit_rs, "ordinary description")
+    assert contains_any_report_secret(lit_rs, "contains [redacted]")
+
+    // Active pairing ticket hex is scrubbed case-insensitively and verified across assembled artifacts.
+    let ticket_rs = ReportSecrets {}
+    defer wipe_report_secrets(mut ticket_rs)
+    push_ci_seed(mut ticket_rs, "0123456789abcdef0123456789abcdef")
+    let mixed = "0123456789AbCdEf0123456789aBcDeF"
+    let t_out = scrub_with_report_secrets(ticket_rs, "Pairing failed with $mixed")
+    assert t_out == "Pairing failed with [redacted]"
+    assert !contains_any_report_secret(ticket_rs, t_out)
+    assert contains_any_report_secret(ticket_rs, "echo $mixed")
+    assert verify_assembled_artifact(ticket_rs, t_out, "")
+    assert !verify_assembled_artifact(ticket_rs, "echo $mixed", "")
 
     // Secondary destinations without a server keep an empty server (matching stream_key), never inheriting main's server.
     let doc = isocast.proto.parse_json(r#"{"stream":{"service":"custom","server":"rtmps://x.example.invalid/app","destinations":[{"id":"twitch","service":"twitch"},{"id":"youtube","service":"youtube"},{"id":"backup","service":"custom","server":"rtmp://127.0.0.1:18442/live"}]},"vertical":{"stream":{"service":"twitch"}},"canvases":[{"id":"square","stream":{"service":"custom","server":"rtmps://y.example.invalid/app","destinations":[{"id":"yt","service":"youtube"}]}}]}"#)?
