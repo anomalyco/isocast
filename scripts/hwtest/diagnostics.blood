@@ -1,0 +1,117 @@
+namespace hwprobe
+
+priv fn letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv fn sensitive(word: str, seeds: [str]) -> bool {
+    let lower = std.text.ascii_lower_str(word)
+    for seed in seeds {
+        if seed.is_empty() { continue }
+        let id = std.text.ascii_lower_str(seed)
+        if lower == id || (id.len() >= 3 && lower.contains(id)) { return true }
+    }
+    if word.contains("@") || word.contains("#") || word.contains("/") || word.contains("\\") ||
+        lower.contains("www.") || lower.contains("ihw-") || word.contains("::") { return true }
+    let digits = 0u64
+    let hex = 0u64
+    let dots = 0u64
+    let colons = 0u64
+    let bytes: [u8] = lower
+    for b in bytes {
+        let digit = std.text.is_ascii_digit(b)
+        if digit { digits += 1 }
+        if b == '.' { dots += 1 }
+        if b == ':' { colons += 1 }
+        if digit || (b >= 'a' && b <= 'f') {
+            hex += 1
+            if hex >= 8 { return true }
+        } else if b != '-' && b != '_' { hex = 0 }
+    }
+    dots >= 3 || colons >= 2 || digits >= 8 || (word.len() >= 16 && digits >= 3) || word.len() > 36
+}
+
+// Only one short line of plain ASCII can enter a cell or an indented
+// diagnostic. Discard whole tokens before stripping Markdown punctuation.
+priv fn clean(raw: str, seeds: [str], cap: u64) -> str {
+    if raw.len() > 16384 { return "oversize diagnostic omitted" }
+    let line = raw.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    let lower = std.text.ascii_lower_str(line)
+    for id in seeds {
+        if id.contains(" ") && lower.contains(std.text.ascii_lower_str(id)) { return "private diagnostic omitted" }
+    }
+    let result = ""
+    let skip_quote = 0u8
+    for word in line.split(" ") {
+        if word.is_empty() { continue }
+        if skip_quote != 0 {
+            if word.contains(if skip_quote == 1 { "\"" } else { "'" }) { skip_quote = 0 }
+            continue
+        }
+        let item = ""
+        if sensitive(word, seeds) {
+            item = "redacted"
+            // Paths can contain spaces. Drop unquoted suffixes conservatively.
+            if word.contains("/") || word.contains("\\") {
+                if word.starts_with("\"") && !word.ends_with("\"") { skip_quote = 1 }
+                else if word.starts_with("'") && !word.ends_with("'") { skip_quote = 2 }
+                else if !(word.ends_with("\"") || word.ends_with("'") || word.contains("://")) { skip_quote = 3 }
+            }
+        } else {
+            let bytes: [u8] = word
+            for c in bytes {
+                if letter(c) || std.text.is_ascii_digit(c) || (c is '.' | ':' | '-' | ',' | '(' | ')' | '=') {
+                    if c < 128 { std.text.push_byte(mut item, c) }
+                }
+            }
+            if item.is_empty() || item == "-" || item == "=" { continue }
+            for id in seeds {
+                if id.is_empty() { continue }
+                if std.text.ascii_lower_str(item.replace(":", "").replace(",", "")) == std.text.ascii_lower_str(id) { item = "redacted" }
+            }
+        }
+        if result.len()+item.len()+1 > cap { result.push("..."); break }
+        if !result.is_empty() { result.push(" ") }
+        result.push(item)
+        if skip_quote == 3 { break }
+    }
+    if result.is_empty() { "no message" } else { result }
+}
+
+priv fn log_lines(r: Run, filename: str, kind: str, json: bool) -> str needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(filename) ?? return ""
+    if !(stat.kind is .File) || stat.len > 8388608 { return "" }
+    let raw = std.sys.Fs.read_text(filename) ?? return ""
+    let lines = raw.split("\n")
+    let tail: Vec<str> = []
+    for i in lines.len().saturating_sub(80)..lines.len() {
+        let line = if json { text(std.json.Value.parse(lines[i]) ?? continue, "message") } else { lines[i].trim() }
+        if line.is_empty() || diagnostic(line) == "unclassified" { continue }
+        let detail = clean(line, r.seeds, 160)
+        if !tail.contains(detail) { tail.push(detail.clone()) }
+    }
+    let out = ""
+    for i in tail.len().saturating_sub(2)..tail.len() { out.push("    $kind: ${tail[i]}\n") }
+    out
+}
+
+priv fn notes(r: Run, problem: str) -> str needs { std.sys.Fs } {
+    let out = "    hwprobe: $problem\n"
+    if device(r.name) { return out }
+    out.push(log_lines(r, path(r.dir, "stderr.log"), "daemon", false))
+    let folder = path(r.dir, "test.logs")
+    let entries = std.sys.Fs.list(folder) ?? return out
+    let native = ""
+    let daemon = ""
+    for item in entries {
+        if !item.name.ends_with(".jsonl") { continue }
+        if item.name.contains("-native-") {
+            let lines = log_lines(r, path(folder, item.name), "native", true)
+            if !lines.is_empty() { native = lines.clone() }
+        } else {
+            let lines = log_lines(r, path(folder, item.name), "daemon", true)
+            if !lines.is_empty() { daemon = lines.clone() }
+        }
+    }
+    out.push(daemon)
+    out.push(native)
+    out
+}

@@ -1,0 +1,243 @@
+name: Isocast hardware test
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/hwtest.yml
+      - scripts/hwtest/**
+  workflow_run:
+    workflows: [Blood]
+    branches: [main]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A push must never interrupt an upload. Dispatch on branches is build-only.
+concurrency:
+  group: hwtest-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  ISOCAST_BUILD_COMMIT: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+jobs:
+  build:
+    if: >-
+      github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_repository.full_name == github.repository &&
+       github.event.workflow_run.head_branch == 'main' &&
+       (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch'))
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04, ubuntu-24.04-arm, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      SOURCE_DATE_EPOCH: '1700000000'
+      BLOOD_CPU: ${{ (matrix.os == 'ubuntu-24.04' || matrix.os == 'windows-2025') && 'generic' || '' }}
+      BLOOD_MIN_FREE_GB: '3'
+      BLOOD_TOOLCHAIN: local
+      MACOSX_DEPLOYMENT_TARGET: '14.4'
+    steps:
+      - name: Configure LF checkout
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          if ($LASTEXITCODE -ne 0) { throw 'git config core.autocrlf failed' }
+          git config --global core.eol lf
+          if ($LASTEXITCODE -ne 0) { throw 'git config core.eol failed' }
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.ISOCAST_BUILD_COMMIT }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+
+      - name: Check Linux Clang and linkers
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          packages=(libva-dev libvulkan-dev glslang-tools libpipewire-0.3-dev libxcb1-dev libpangocairo-1.0-0 fonts-dejavu-core libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev mesa-vulkan-drivers)
+          if ! command -v clang; then packages+=(clang); fi
+          if ! command -v ld.lld || ! command -v wasm-ld; then packages+=(lld); fi
+          if ! command -v strip; then packages+=(binutils); fi
+          if (( ${#packages[@]} )); then .github/scripts/apt-install.sh "${packages[@]}"; fi
+          clang --print-targets | grep wasm32
+          ld.lld --version
+          wasm-ld --version
+
+      - name: Select macOS Clang with wasm32 support and wasm-ld
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          opt="$(brew --prefix)/opt"
+          clang=
+          for exe in "$opt"/llvm{,@*}/bin/clang; do
+            if [[ -x "$exe" ]]; then clang="$exe"; break; fi
+          done
+          if [[ -z "$clang" ]]; then brew install llvm; clang="$opt/llvm/bin/clang"; fi
+          wasm=
+          for exe in "${clang%/*}/wasm-ld" "$opt"/lld{,@*}/bin/wasm-ld; do
+            if [[ -x "$exe" ]]; then wasm="$exe"; break; fi
+          done
+          if [[ -z "$wasm" ]]; then brew install lld; wasm="$opt/lld/bin/wasm-ld"; fi
+          "$clang" --print-targets | grep wasm32
+          "$wasm" --version
+          {
+            echo "BLOOD_CC=$clang"
+            echo "BLOOD_LLVM_BIN=${clang%/*}"
+            echo "BLOOD_WASM_LD=$wasm"
+          } >> "$GITHUB_ENV"
+      - name: Build Unix kit
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BLOOD_BIN=$(scripts/blood-toolchain.sh --dir "$RUNNER_TEMP/blood" --print-bin)
+          export BLOOD_BIN
+          tracks=(isocastd ctl take-qa)
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            export ISOCAST_PACKAGED_BUILD=1
+            tracks+=(vaapi-smoke isocast-media)
+          fi
+          export PYTHON
+          PYTHON=$(command -v python)
+          pids=()
+          for track in "${tracks[@]}"; do
+            (
+              # scripts/b locks the whole compiler store by default.
+              export BLOOD_LOCK_DIR="$RUNNER_TEMP/locks-$track"
+              export BLOOD_DB_DIR="$RUNNER_TEMP/db-$track" BLOOD_CACHE_DIR="$RUNNER_TEMP/cache-$track"
+              if [[ "$track" != isocastd ]]; then export BLOOD_LTO=off; fi
+              blood/build-all.sh --out "$RUNNER_TEMP/dist" --only "$track"
+            ) &
+            pids+=("$!")
+          done
+          failed=0
+          for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+          if (( failed )); then exit 1; fi
+          python scripts/hwtest/kit.py pack kits --bin "$RUNNER_TEMP/dist" \
+            --blood scripts/b --licenses "$(dirname "$BLOOD_BIN")"
+
+      - name: Build Windows kit
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $exe = ./scripts/windows/blood-toolchain.ps1
+          $dist = Join-Path $env:RUNNER_TEMP 'dist'
+          $build = (Resolve-Path .\blood\build-windows.ps1).Path
+          $null = New-Item -Type Directory -Force -Path $dist
+          $jobs = foreach ($track in 'isocastd','ctl','take-qa') {
+            Start-Job -ArgumentList $build,$exe,$dist,$track -ScriptBlock {
+              param($build,$exe,$dist,$track)
+              $ErrorActionPreference = 'Stop'
+              if ($track -ne 'isocastd') { $env:BLOOD_LTO = 'off' }
+              & $build -Blood $exe -OutDir $dist -Only $track
+            }
+          }
+          $jobs | Wait-Job | Receive-Job -ErrorAction Stop
+          if ($jobs.State -ne 'Completed') { throw 'A Windows track failed' }
+          python scripts/hwtest/kit.py pack kits --bin $dist --blood $exe --licenses (Join-Path $env:RUNNER_TEMP 'blood')
+
+      - name: Verify the piped launcher and isolated daemon over loopback
+        run: python scripts/hwtest/kit.py smoke kits
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: hwtest-${{ matrix.os }}
+          path: kits/
+          if-no-files-found: error
+          retention-days: 1
+
+  launchers:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.ISOCAST_BUILD_COMMIT }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: hwtest-*
+          path: kits
+          merge-multiple: true
+      - run: python3 scripts/hwtest/kit.py render kits
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: hwtest-launchers
+          path: |
+            kits/hwtest.sh
+            kits/hwtest.ps1
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: launchers
+    if: github.repository == 'anomalyco/isocast' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: hwtest-*
+          path: kits
+          merge-multiple: true
+      - name: Replace only the rolling edge prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd kits
+          sha=$ISOCAST_BUILD_COMMIT
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          shopt -s nullglob
+          archives=(isocast-hwtest-*-"$sha"-*.tar.gz isocast-hwtest-*-"$sha"-*.zip)
+          [[ ${#archives[@]} == 4 ]]
+          for file in "${archives[@]}"; do
+            digest=$(sha256sum "$file" | cut -d' ' -f1)
+            grep -Fq "$file" hwtest.sh hwtest.ps1
+            grep -Fq "$digest" hwtest.sh hwtest.ps1
+          done
+          notes="Hardware checks for $sha. See https://github.com/$GH_REPO/blob/$sha/scripts/hwtest/README.md"
+          if gh release view edge --json isDraft,isPrerelease,body,assets > ../edge.json; then
+            jq -e '.isPrerelease and (.isDraft | not)' ../edge.json >/dev/null
+            previous=$(jq -r '.body' ../edge.json | sed -nE 's/^Hardware checks for ([a-f0-9]{40})\..*/\1/p')
+            if [[ -n "$previous" && "$previous" != "$sha" ]]; then
+              status=$(gh api "repos/$GH_REPO/compare/$previous...$sha" --jq .status)
+              if [[ "$status" == behind ]]; then echo 'A newer kit is already live.'; exit 0; fi
+              [[ "$status" == ahead ]]
+            fi
+          else
+            gh release create edge --target "$sha" --title 'Isocast edge' --notes "$notes" --prerelease --latest=false
+            echo '{"assets":[]}' > ../edge.json
+          fi
+          for file in "${archives[@]}"; do
+            if ! jq -e --arg name "$file" '.assets[] | select(.name == $name and .state == "uploaded")' ../edge.json >/dev/null; then
+              gh release upload edge "$file"
+            fi
+          done
+          gh release upload edge hwtest.sh hwtest.ps1 --clobber
+          gh release edit edge --prerelease --latest=false --notes "$notes"
+          # Retain the immediate predecessor and allow at least a day for
+          # cached launchers and downloads. Only delete our own kit archives.
+          while IFS= read -r file; do
+            [[ "$file" =~ ^isocast-hwtest-(macos-arm64|linux-x86_64|linux-aarch64|windows-x64)-[0-9a-f]{40}-[0-9a-f]{16}\.(tar\.gz|zip)$ ]] || continue
+            if [[ -f "$file" || "$file" == *"-${previous:-none}-"* ]]; then continue; fi
+            gh release delete-asset edge "$file" --yes
+          done < <(jq -r '.assets[] | select((.createdAt | fromdateiso8601) < now-86400) | .name' ../edge.json)

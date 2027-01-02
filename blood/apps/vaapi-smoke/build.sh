@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the release vaapi-smoke CLI: size-optimised, full LTO, and stripped.
+# Builds the release vaapi-smoke CLI: size-optimised and stripped. Full LTO by default.
 # Set BLOOD to the toolchain (or scripts/b) and OUT_DIR for the output folder.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -16,6 +16,6 @@ fi
 bin="$out/vaapi-smoke"
 cd "$here/../.."
 "$BLOOD" load .
-"$BLOOD" build --release --opt z --lto full vaapi_smoke.main -o "$bin"
+"$BLOOD" build --release --opt z --lto "${BLOOD_LTO:-full}" vaapi_smoke.main -o "$bin"
 strip "$bin"
 echo "stripped bytes: $(wc -c < "$bin" | tr -d ' ')"
