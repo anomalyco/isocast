@@ -816,6 +816,7 @@ static void feed_frame(IshFeed *f, NSDictionary *fr) {
     uint32_t s = (uint32_t)slot;
     if (f->has_showing && f->showing.gen == gen && f->showing.slot == s) return;
     if (f->has_staged && f->staged.gen == gen && f->staged.slot == s) return;
+    if (f->slot != 2 && [fr[@"covered"] isEqual:@YES]) { feed_clear(f); feed_release_line(f, gen, s); return; }
     if (f->covered || gen != f->ring_gen || s >= f->ring_slots || !f->ring[s]) { feed_release_line(f, gen, s); return; }
     if (f->has_staged) { feed_release_line(f, f->staged.gen, f->staged.slot); held_drop(&f->staged); }
     f->staged = (IshHeld){ (IOSurfaceRef)CFRetain(f->ring[s]), gen, s, 0 };

@@ -1,0 +1,249 @@
+namespace isocastd_core
+
+priv fn dev_since_path(cfg: Settings) -> str {
+    if cfg.log.is_empty() { return "" }
+    "${cfg.log}/developer-mode.json"
+}
+
+priv fn parse_ascii_digits(s: str, start: u64, count: u64) -> Option<u64> {
+    if start + count > s.len() { return .None }
+    let n = 0u64
+    for i in start..(start + count) {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    .Some(n)
+}
+
+priv fn days_from_civil(year: i64, month: u64, day: u64) -> Option<i64> {
+    if month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    let y = year - (if month <= 2 { 1i64 } else { 0i64 })
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = (y - era * 400).to_u64()
+    let m_adj = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * m_adj + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    .Some(era * 146097 + doe.to_i64() - 719468)
+}
+
+/// Parse an RFC 3339 UTC/offset timestamp (as written by both Rust and Blood
+/// `developer-mode.json`) into Unix epoch milliseconds.
+priv fn parse_rfc3339_ms(raw: str) -> Option<u64> {
+    let s = raw.trim()
+    if s.len() < 20 { return .None }
+    if s.byte(4) != '-' || s.byte(7) != '-' || (s.byte(10) != 'T' && s.byte(10) != 't' && s.byte(10) != ' ') ||
+        s.byte(13) != ':' || s.byte(16) != ':' { return .None }
+    let year = parse_ascii_digits(s, 0, 4)?
+    let month = parse_ascii_digits(s, 5, 2)?
+    let day = parse_ascii_digits(s, 8, 2)?
+    let hour = parse_ascii_digits(s, 11, 2)?
+    let min = parse_ascii_digits(s, 14, 2)?
+    let sec = parse_ascii_digits(s, 17, 2)?
+    if hour > 23 || min > 59 || sec > 60 { return .None }
+    let pos = 19u64
+    let frac_ms = 0u64
+    if pos < s.len() && s.byte(pos) == '.' {
+        pos += 1
+        let scale = 100u64
+        let digits = 0u64
+        while pos < s.len() && s.byte(pos) >= '0' && s.byte(pos) <= '9' {
+            if scale > 0 {
+                frac_ms += (s.byte(pos) - '0').to_u64() * scale
+                scale /= 10
+            }
+            digits += 1
+            pos += 1
+        }
+        if digits == 0 { return .None }
+    }
+    let tz_offset_sec = 0i64
+    if pos >= s.len() { return .None }
+    let tz = s.byte(pos)
+    if tz == 'Z' || tz == 'z' {
+        if pos + 1 != s.len() { return .None }
+    } else if tz == '+' || tz == '-' {
+        if pos + 6 != s.len() || s.byte(pos + 3) != ':' { return .None }
+        let oh = parse_ascii_digits(s, pos + 1, 2)?
+        let om = parse_ascii_digits(s, pos + 4, 2)?
+        if oh > 23 || om > 59 { return .None }
+        let mag = (oh * 3600 + om * 60).to_i64()
+        tz_offset_sec = if tz == '+' { mag } else { -mag }
+    } else {
+        return .None
+    }
+    let days = days_from_civil(year.to_i64(), month, day)?
+    let secs = days * 86400 + (hour * 3600 + min * 60 + sec).to_i64() - tz_offset_sec
+    if secs < 0 { return .None }
+    .Some(secs.to_u64().saturating_mul(1000).saturating_add(frac_ms))
+}
+
+priv fn read_dev_since(cfg: Settings, now_ms: u64) -> Option<u64> needs { std.sys.Fs } {
+    let path = dev_since_path(cfg)
+    if path.is_empty() { return .None }
+    let text = std.sys.Fs.read_text(path) ?? return .None
+    let v = std.json.Value.parse(text) ?? return .None
+    let ms = if isocast.proto.get(v, "since_ms").as_u64() is .Some(n) && n > 0 { n }
+        else if isocast.proto.get(v, "since").as_str() is .Some(ts) { parse_rfc3339_ms(ts) ?? return .None }
+        else { return .None }
+    if ms > 0 && ms <= now_ms { .Some(ms) } else { .None }
+}
+
+priv fn write_dev_since(cfg: Settings, at_ms: u64) needs { std.sys.Fs, mediaio.Storage } {
+    let path = dev_since_path(cfg)
+    if path.is_empty() || at_ms == 0 { return }
+    std.sys.Fs.make_dir_all(cfg.log) ?? ()
+    let doc = isocast.proto.object([
+        ("since", isocast.proto.string(iso_timestamp(at_ms))),
+        ("since_ms", isocast.proto.value(at_ms)),
+    ])
+    mediaio.Storage.write_atomic(path, "${doc.encode()}\n", 0o600) ?? ()
+}
+
+priv fn clear_dev_since(cfg: Settings) needs { std.sys.Fs } {
+    let path = dev_since_path(cfg)
+    if !path.is_empty() { std.sys.Fs.remove(path) ?? () }
+}
+
+/// Apply a `.SetDebug` effect, populating `since_ms` and `until_ms` in memory
+/// when developer mode was turned on via `apply` or a profile switch (where
+/// `install` has no wall clock and leaves `since_ms == 0`).
+priv fn apply_set_debug(mut s: Server, debug: isocast.control.Debug) needs { Host, std.sys.Fs, mediaio.Storage } {
+    s.demand.debug = debug.enabled
+    if debug.enabled {
+        let since = if debug.since_ms > 0 { debug.since_ms } else { Host.wall() }
+        if s.ctl.debug.enabled && s.ctl.debug.since_ms == 0 && since > 0 {
+            s.ctl.debug.since_ms = since
+            s.ctl.debug.until_ms = if s.ctl.debug.auto_off_hours == 0 { 0u64 }
+                else { since.saturating_add(s.ctl.debug.auto_off_hours.saturating_mul(3600000)) }
+        }
+        write_dev_since(s.cfg, since)
+    } else {
+        clear_dev_since(s.cfg)
+    }
+}
+
+priv fn sync_developer_after_save(mut s: Server) needs { Host, std.sys.Fs, mediaio.Storage } {
+    let cfg_dev = isocast.control.debug_from_setup(s.ctl.setup)
+    let missing_since = cfg_dev.enabled && s.ctl.debug.since_ms == 0
+    if cfg_dev.enabled != s.ctl.debug.enabled || cfg_dev.auto_off_hours != s.ctl.debug.auto_off_hours || missing_since {
+        sync_developer_mode(mut s, cfg_dev.enabled && (!s.ctl.debug.enabled || missing_since))
+    }
+}
+
+/// Synchronize live developer-mode state and `developer-mode.json` with the
+/// active setup's `[developer]` section (startup, `debug_set`, profile switch
+/// or setup edit). Preserves the original start timestamp across restarts so
+/// the 24-hour auto-off deadline keeps counting instead of resetting.
+priv fn sync_developer_mode(mut s: Server, reset_since: bool) needs { Host, std.sys.Fs, mediaio.Storage } {
+    let cfg_dev = isocast.control.debug_from_setup(s.ctl.setup)
+    let now = Host.wall()
+    if cfg_dev.enabled {
+        let since = if reset_since {
+            write_dev_since(s.cfg, now)
+            now
+        } else if s.ctl.debug.since_ms > 0 && s.ctl.debug.since_ms <= now {
+            s.ctl.debug.since_ms
+        } else if read_dev_since(s.cfg, now) is .Some(kept) {
+            kept
+        } else {
+            write_dev_since(s.cfg, now)
+            now
+        }
+        let until = if cfg_dev.auto_off_hours == 0 || since == 0 { 0u64 }
+            else { since.saturating_add(cfg_dev.auto_off_hours.saturating_mul(3600000)) }
+        s.ctl.debug = isocast.control.Debug {
+            enabled: true,
+            auto_off_hours: cfg_dev.auto_off_hours,
+            since_ms: since,
+            until_ms: until,
+        }
+        s.demand.debug = true
+        if until > 0 && now >= until {
+            let out = isocast.control.handle_signal(mut s.ctl, .Tick, ticks(), now)
+            if (try handle(mut s, 0, out)) is .Err(err) {
+                s.demand.debug = false
+                let _ = err.message.len()
+            }
+            clear_dev_since(s.cfg)
+        }
+    } else {
+        s.ctl.debug = isocast.control.Debug {
+            enabled: false,
+            auto_off_hours: cfg_dev.auto_off_hours,
+            since_ms: 0,
+            until_ms: 0,
+        }
+        s.demand.debug = false
+        clear_dev_since(s.cfg)
+    }
+}
+
+test "developer mode timestamp roundtrip and persistence across restarts" {
+    let ms = 1767225600123u64
+    let ts = iso_timestamp(ms)
+    assert parse_rfc3339_ms(ts) == .Some(ms)
+    assert parse_rfc3339_ms("2026-01-01T00:00:00Z") == .Some(1767225600000u64)
+    assert parse_rfc3339_ms("2026-01-01T01:00:00+01:00") == .Some(1767225600000u64)
+    assert parse_rfc3339_ms("not-a-timestamp").is_none()
+
+    let sim = std.sync.Shared.new_mutex(SimHostState { now_ms: 2000000000000u64 })
+    defer std.sync.Shared.release_mutex(move sim)
+    provide { std.sys.MemFs, mediaio.Sim, SimHost(move sim.share()) } {
+        std.sys.Fs.make_dir_all("/logs")?
+        let cfg = Settings { os: "macos", home: "", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "/book/setup.toml",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "/logs", require_hw: false }
+        let book = Book { dir: "/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+        let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"S","canvas":{"width":320,"height":180,"fps":30},"developer":{"enabled":true,"auto_off_hours":24},"sources":[{"id":"a","kind":"test_pattern"}],"scenes":[{"id":"main","items":[{"source":"a"}]}]}"#)?
+        let s = Server { local: 1, book: book.clone(), cfg: cfg.clone(), key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+        sync_developer_mode(mut s, false)
+        assert s.ctl.debug.enabled && s.demand.debug && s.ctl.debug.auto_off_hours == 24
+        assert s.ctl.debug.since_ms == 2000000000000u64
+        assert s.ctl.debug.until_ms == 2000000000000u64 + 24 * 3600000
+        // Simulate daemon restart 2 hours later: keeps original since_ms and remaining 22h.
+        let saved = mediaio.SimControl.crash_snapshot("/logs/developer-mode.json", [])?
+        std.sys.Fs.write("/logs/developer-mode.json", saved)?
+        sim.with_mutex { mut st => st.now_ms = 2000000000000u64 + 2 * 3600000 }
+        let s2 = Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+        sync_developer_mode(mut s2, false)
+        assert s2.ctl.debug.enabled && s2.demand.debug
+        assert s2.ctl.debug.since_ms == 2000000000000u64
+        assert s2.ctl.debug.until_ms == 2000000000000u64 + 24 * 3600000
+    }
+}
+
+test "enabling developer mode via apply sets since_ms and until_ms for 24h auto-off" {
+    let t0 = 2000000000000u64
+    let sim = std.sync.Shared.new_mutex(SimHostState { now_ms: t0 })
+    defer std.sync.Shared.release_mutex(move sim)
+    provide { std.sys.MemFs, mediaio.Sim, SimHost(move sim.share()) } {
+        std.sys.Fs.make_dir_all("/logs")?
+        std.sys.Fs.make_dir_all("/book/collections")?
+        std.sys.Fs.make_dir_all("/book/profiles")?
+        let cfg = Settings { os: "macos", home: "", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "/book/setup.toml",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "/logs", require_hw: false }
+        let book = Book { dir: "/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+        let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"S","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"a","kind":"test_pattern"}],"scenes":[{"id":"main","items":[{"source":"a"}]}]}"#)?
+        let s = Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+        defer s.key.wipe()
+        assert !s.ctl.debug.enabled && s.ctl.debug.since_ms == 0
+        let req = isocast.proto.Request {
+            id: isocast.proto.value(1u64),
+            method: "apply",
+            params: isocast.proto.parse_json(r#"{"revision":0,"patch":{"developer":{"enabled":true}}}"#)?,
+        }
+        let out = isocast.control.handle_rpc(mut s.ctl, .LocalPerson { by: "local" }, req, 0, t0)
+        handle_for(mut s, 0, "apply", out, true, false)?
+        assert s.ctl.debug.enabled && s.demand.debug && s.ctl.debug.auto_off_hours == 24
+        assert s.ctl.debug.since_ms == t0
+        assert s.ctl.debug.until_ms == t0 + 24 * 3600000
+        // Auto-off fires on Tick once 24 hours elapse without requiring a restart.
+        sim.with_mutex { mut st => st.now_ms = t0 + 24 * 3600000 }
+        notify(mut s, .Tick)?
+        assert !s.ctl.debug.enabled && !s.demand.debug && s.ctl.debug.until_ms == 0
+    }
+}

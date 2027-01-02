@@ -1,0 +1,1447 @@
+/// Helpers and Settings rows for diagnostics, library, OBS import, virtual
+/// camera, hidden apps, ISO routing, stream canvases, plugins and OSC.
+namespace isocast_ui
+
+priv const DIAG_VCAM_SIZES: [(u32, u32); 6] = [
+    (1920u32, 1080u32), (1280u32, 720u32), (2560u32, 1440u32),
+    (3840u32, 2160u32), (1080u32, 1920u32), (720u32, 1280u32),
+]
+priv const DIAG_DEFAULT_DEAD_MIC: u64 = 10
+priv const DIAG_DEFAULT_SILENT_PROGRAM: u64 = 30
+priv const DIAG_DEFAULT_AUTO_OFF_HOURS: u64 = 24
+priv const DIAG_SCAN_OVERLAP: u64 = 512
+
+// Platform and formatting helpers.
+
+priv fn diag_on_macos(m: Model) -> bool {
+    if !m.engine_os.is_empty() { m.engine_os == "macos" } else { here() is .MacOs }
+}
+
+priv fn diag_on_windows(m: Model) -> bool {
+    if !m.engine_os.is_empty() { m.engine_os == "windows" } else { here() is .Windows }
+}
+
+priv fn diag_folder_hint(m: Model) -> str {
+    if diag_on_macos(m) { "~/Movies/Isocast" } else { "~/Videos/Isocast" }
+}
+
+priv fn diag_is_abs(path: str) -> bool {
+    path.starts_with("/") || (path.len() >= 3 && path.byte(1) == ':' && (path.byte(2) == '\\' || path.byte(2) == '/'))
+}
+
+priv fn diag_can_reveal(m: Model, path: str) -> bool {
+    !m.remote_engine && diag_is_abs(path)
+}
+
+priv fn diag_counted(n: u64, noun: str) -> str {
+    if n == 1 { "1 $noun" } else { "$n ${noun}s" }
+}
+
+/// Fixed-point decimal formatting using integer math only (never f64 `%`).
+priv fn diag_fixed(x: f64, digits: u64) -> str {
+    if !x.is_finite() { return "0" }
+    let neg = x < 0.0
+    let abs = if neg { -x } else { x }
+    let scale = 1u64
+    for _i in 0..digits { scale *= 10 }
+    let scaled = (abs * scale.to_f64()).round()
+    if scaled >= 1.0e18 { return "${if neg { "-" } else { "" }}${abs.round()}" }
+    let n = scaled.to_u64()
+    let whole = n / scale
+    if digits == 0 { return "${if neg && whole > 0 { "-" } else { "" }}$whole" }
+    let frac = "${n % scale}"
+    while frac.len() < digits { frac = "0$frac" }
+    "${if neg && n > 0 { "-" } else { "" }}$whole.$frac"
+}
+
+priv fn diag_bytes(n: u64) -> str {
+    if n < 1000 { "$n B" }
+    else if n < 1000000 { "${diag_fixed(n.to_f64() / 1000.0, 1)} kB" }
+    else if n < 1000000000 { "${diag_fixed(n.to_f64() / 1000000.0, 1)} MB" }
+    else { "${diag_fixed(n.to_f64() / 1000000000.0, 1)} GB" }
+}
+
+priv fn diag_source_name(m: Model, id: str) -> str {
+    if id == "program" { return "Program" }
+    let row = look_up(m.raw, "sources@$id")
+    let name = isocast.proto.text(row, "name", "")
+    if !name.is_empty() { name } else { id.clone() }
+}
+
+priv fn diag_err_text(method: str, err: std.json.Value) -> str {
+    let code = isocast.proto.get(err, "code").as_i64() ?? 0
+    if code == isocast.proto.METHOD_NOT_FOUND { return "This engine can't do that yet" }
+    let why = isocast.proto.text(err, "message", "failed")
+    if why.contains("stop outputs before") { return "Stop recording and streaming to change this" }
+    diag_clean(why.replace("$method: ", ""))
+}
+
+/// Inserts break spaces into very long unbroken lines only when rendering raw
+/// monospace previews so layout stays inside the sheet without horizontal overflow.
+priv fn diag_soft_wrap(text: str, max_run: u64) -> str {
+    let out = ""
+    let tok = ""
+    let run = 0u64
+    let cut = 0u64
+    let cut_run = 0u64
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == ' ' || b == '\n' || b == '\t' {
+            if !tok.is_empty() { out.push(tok); tok = "" }
+            run = 0; cut = 0; cut_run = 0
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        let width = if b < 128u8 { 1u64 } else if b < 224u8 { 2u64 } else if b < 240u8 { 3u64 } else { 4u64 }
+        let end = std.num.min(i + width, text.len())
+        if run >= max_run {
+            if cut > 0 {
+                out.push(tok[0..cut])
+                out.push_byte('\n')
+                tok = tok[cut..tok.len()].clone()
+                run -= cut_run
+            } else {
+                out.push(tok)
+                out.push_byte('\n')
+                tok = ""
+                run = 0
+            }
+            cut = 0; cut_run = 0
+        }
+        tok.push(text[i..end])
+        run += 1
+        if (b == ',' || b == ':' || b == '/' || b == ';') && run * 2 >= max_run {
+            cut = tok.len()
+            cut_run = run
+        }
+        i = end
+    }
+    if !tok.is_empty() { out.push(tok) }
+    out
+}
+
+/// A button that is genuinely inert when disabled (parts.blood's `button` only dims).
+priv fn diag_btn(mut v: ui.View<Msg>, p: Pal, key: str, label: str, tone: Tone, w: ui.Sizing, h: f32, enabled: bool, move msg: Msg) {
+    button(mut v, p, key, label, tone, w, h, enabled, if enabled { move msg } else { .Nop })
+}
+
+/// A wrapped label/value row that grows vertically with its content.
+priv fn diag_wrap_row(mut v: ui.View<Msg>, p: Pal, key: str, label: str, w: f32, inside: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { align: .Center, gap: GAP, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+        let st = v.style(ui.Style { font: body(), color: .Some(p.dim) })
+        v.text_box("label", label, .Fixed { pt: w }, .Hug, st)
+        inside(mut v)
+    }
+}
+
+/// A pop-up control that renders dimmed and inert when disabled.
+priv fn diag_pop(mut v: ui.View<Msg>, p: Pal, key: str, label: str, w: f32, to: str, enabled: bool) {
+    if enabled { pop(mut v, p, key, label, w, to); return }
+    let st = v.style(ui.Style { radius: 5.0, bg: .Some(p.control), opacity: 0.45 })
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: FIELD_H }, align: .Center, gap: GAP, pad: ui.Insets { left: 9.0, right: 7.0 }, style: st }) { mut v =>
+        one_line(mut v, "t", label, w - 16.0 - 10.0 - GAP, body(), p.dim)
+        icon(mut v, "more", .UpDown, 10.0, p.dim)
+    }
+}
+
+// Redaction and leak checks (reusing pkg/redact).
+
+priv fn diag_count_sub(text: str, needle: str) -> u64 {
+    if needle.is_empty() || !text.contains(needle) { return 0 }
+    let parts = text.split(needle)
+    if parts.len() > 0 { parts.len() - 1 } else { 0 }
+}
+
+priv fn diag_clean(text: str) -> str {
+    let scrubbed = redact.scrub(text)
+    if diag_has_secret_token(scrubbed) { "Sensitive detail omitted." } else { scrubbed }
+}
+
+priv fn diag_device_seeds(m: Model) -> Vec<str> {
+    let out: Vec<str> = []
+    let d = m.told("devices")
+    for group in ["displays", "cameras", "microphones", "audio_outputs"] {
+        for row in isocast.proto.items(isocast.proto.get(d, group)) {
+            let name = isocast.proto.text(row, "name", "").trim().clone()
+            if name.len() >= 4 && !out.contains(name) { out.push(name) }
+        }
+    }
+    out
+}
+
+priv fn diag_scrub_with_devices(m: Model, text: str) -> str {
+    let seeds = diag_device_seeds(m)
+    let r = redact.Redactor.new()
+    for s in seeds { let _ = r.register(s) }
+    r.scrub(text)
+}
+
+/// Checks for common unredacted credential tokens and URL credentials that
+/// must not be sent in a bug-report description or shown from a report page.
+priv fn diag_has_twitch_or_aws(text: str) -> bool {
+    let n = text.len()
+    for i in 0..n {
+        if i + 10 <= n && text.byte(i) == 'l' && text.byte(i + 1) == 'i' && text.byte(i + 2) == 'v' && text.byte(i + 3) == 'e' && text.byte(i + 4) == '_' && std.text.is_ascii_digit(text.byte(i + 5)) {
+            let j = i + 5
+            while j < n && std.text.is_ascii_digit(text.byte(j)) { j += 1 }
+            if j + 4 <= n && text.byte(j) == '_' { return true }
+        }
+        if i + 20 <= n && text.byte(i) == 'A' && text.byte(i + 1) == 'K' && text.byte(i + 2) == 'I' && text.byte(i + 3) == 'A' {
+            let ok = for k in (i + 4)..(i + 20) {
+                let b = text.byte(k)
+                if !((b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')) { break false }
+            } else { true }
+            if ok { return true }
+        }
+    }
+    false
+}
+
+priv fn diag_has_secret_token(text: str) -> bool {
+    if diag_has_twitch_or_aws(text) { return true }
+    let low = std.text.ascii_lower_str(text)
+    for tok in ["ghp_", "gho_", "github_pat_", "xoxb-", "xoxp-", "sk-proj-", "sk-ant-", "-----begin "] {
+        if low.contains(tok) { return true }
+    }
+    // Check if pkg/redact finds any new secret to mask in plain text.
+    let before = diag_count_sub(text, "[redacted]")
+    let after = diag_count_sub(redact.scrub(" $text"), "[redacted]")
+    if after > before { return true }
+    // Also check JSON-shaped strings (such as report.json) for sensitive keys.
+    let trimmed = text.trim()
+    if trimmed.starts_with("{") || trimmed.starts_with("[") {
+        let json_after = diag_count_sub(redact.scrub(trimmed), "[redacted]")
+        if json_after > before { return true }
+    }
+    false
+}
+
+priv fn diag_desc_sensitive(m: Model, text: str) -> bool {
+    if diag_has_secret_token(text) { return true }
+    if text.contains("://") || text.contains("~/") || text.contains("~\\") ||
+        text.contains("/Users/") || text.contains("/home/") || text.contains("/Volumes/") ||
+        text.contains("/private/") || text.contains("/tmp/") || text.contains("/var/") {
+        return true
+    }
+    // Windows drive paths like C:\ or D:/
+    if text.len() >= 3 {
+        for i in 0..(text.len() - 2) {
+            let b = text.byte(i)
+            let letter = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+            if letter && text.byte(i + 1) == ':' && (text.byte(i + 2) == '\\' || text.byte(i + 2) == '/') {
+                return true
+            }
+        }
+    }
+    let low = std.text.ascii_lower_str(text)
+    for name in diag_device_seeds(m) {
+        if low.contains(std.text.ascii_lower_str(name)) { return true }
+    }
+    diag_scrub_with_devices(m, text) != text
+}
+
+priv fn diag_utf8_tail(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes { return text.clone() }
+    let start = text.len() - max_bytes
+    while start < text.len() && (text.byte(start) & 192u8) == 128u8 { start += 1 }
+    if start > 0 {
+        let limit = std.num.min(start + 64, text.len())
+        while start < limit {
+            let prev = text.byte(start - 1)
+            let word = (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') ||
+                (prev >= '0' && prev <= '9') || prev == '+' || prev == '.' || prev == '-' || prev == '_'
+            if !word { break }
+            start += 1
+            while start < text.len() && (text.byte(start) & 192u8) == 128u8 { start += 1 }
+        }
+    }
+    text[start..text.len()].clone()
+}
+
+priv fn diag_page_leaks(tail: str, content: str, has_more: bool) -> bool {
+    let sample = "$tail$content"
+    if has_more {
+        let marker = "[redacted]"
+        let matched = for back in 0..marker.len() {
+            let n = marker.len() - back
+            if sample.ends_with(marker[0..n]) {
+                sample.push(marker[n..marker.len()])
+                break true
+            }
+        } else { false }
+        if !matched {
+            let t = sample.trim_end()
+            if t.ends_with(":") || t.ends_with("=") { sample.push(marker) }
+            else if t.ends_with(":\"") || t.ends_with("=\"") { sample.push("$marker\"") }
+        }
+    }
+    diag_has_secret_token(sample)
+}
+
+// Canvas and stream helpers (including top-level `vertical`).
+
+priv fn diag_canvas_path(setup: std.json.Value, id: str) -> str {
+    if id == "main" { "" }
+    else if id == "vertical" && look_up(setup, "vertical").is_object() { "vertical" }
+    else { "canvases@$id" }
+}
+
+/// Every extra canvas as `(id, setup_path, row)`, including top-level `vertical`.
+priv fn diag_extra_canvases(setup: std.json.Value) -> Vec<(str, str, std.json.Value)> {
+    let out: Vec<(str, str, std.json.Value)> = []
+    let vert = look_up(setup, "vertical")
+    if vert.is_object() {
+        out.push(("vertical", "vertical", compose(vert, jo([("id", js("vertical"))]), "")))
+    }
+    for c in rows_of(setup, "canvases") {
+        let id = isocast.proto.text(c, "id", "")
+        if id.is_empty() || (out.any { x => x.0 == id }) { continue }
+        out.push((id.clone(), "canvases@$id", c.clone()))
+    }
+    out
+}
+
+priv fn diag_canvas_label(setup: std.json.Value, id: str) -> str {
+    if id == "main" { return "Main" }
+    let row = look_up(setup, diag_canvas_path(setup, id))
+    isocast.proto.text(row, "name", if id == "vertical" { "Vertical" } else { title_case(id) })
+}
+
+priv fn diag_stream_canvas(m: Model) -> str {
+    let want = m.diagx.stream_canvas
+    if want.is_empty() || want == "main" { return "main" }
+    let setup = if m.set.draft.is_object() { m.set.draft.clone() } else { m.raw.clone() }
+    if (diag_extra_canvases(setup).any { x => x.0 == want }) { want.clone() } else { "main" }
+}
+
+priv fn diag_stream_path(setup: std.json.Value, canvas: str) -> str {
+    if canvas == "main" { "stream" } else { "${diag_canvas_path(setup, canvas)}/stream" }
+}
+
+priv fn diag_key_tag(canvas: str, dest: str) -> str {
+    let d = if dest.is_empty() { "main" } else { dest.clone() }
+    if canvas.is_empty() || canvas == "main" { d } else { "$canvas:$d" }
+}
+
+priv fn diag_stream_default_custom(m: Model, path: str) -> (u32, u32) {
+    let setup = if m.set.draft.is_object() { m.set.draft.clone() } else { m.raw.clone() }
+    let c = if path == "stream" { look_up(setup, "canvas") }
+        else if path.ends_with("/stream") { look_up(setup, path[0..(path.len() - 7)]) }
+        else { look_up(setup, "canvas") }
+    let w = isocast.proto.number(c, "width", 1920)
+    let h = isocast.proto.number(c, "height", 1080)
+    if h > w { (720u32, 1280u32) } else { (1280u32, 720u32) }
+}
+
+priv fn diag_canvas_stream_statuses(m: Model, canvas: str) -> Vec<std.json.Value> {
+    let st = m.status_raw
+    if !st.is_object() { return [] }
+    if canvas == "main" {
+        let all = isocast.proto.items(isocast.proto.get(st, "streams"))
+        if !all.is_empty() { return all }
+        let one = isocast.proto.get(st, "stream")
+        return if one.is_object() { [one] } else { [] }
+    }
+    if canvas == "vertical" {
+        let vs = isocast.proto.items(isocast.proto.get(st, "vertical_streams"))
+        if !vs.is_empty() { return vs }
+    }
+    for row in isocast.proto.items(isocast.proto.get(st, "canvases")) {
+        if isocast.proto.text(row, "id", "") == canvas {
+            return isocast.proto.items(isocast.proto.get(row, "streams"))
+        }
+    }
+    []
+}
+
+priv fn diag_stream_state_active(state: str) -> bool {
+    state is "live" | "connecting" | "reconnecting"
+}
+
+priv fn diag_canvas_streaming(m: Model, canvas: str) -> bool {
+    if canvas == "main" && m.status_raw.is_null() { return m.on_air() }
+    diag_canvas_stream_statuses(m, canvas).any { r => diag_stream_state_active(isocast.proto.text(r, "state", "")) }
+}
+
+priv fn diag_canvas_replaying(m: Model, canvas: str) -> bool {
+    for row in isocast.proto.items(isocast.proto.get(m.status_raw, "canvases")) {
+        if isocast.proto.text(row, "id", "") == canvas {
+            return isocast.proto.text(isocast.proto.get(row, "replay"), "state", "") == "running"
+        }
+    }
+    false
+}
+
+priv fn diag_dest_status(m: Model, canvas: str, id: str) -> std.json.Value {
+    for r in diag_canvas_stream_statuses(m, canvas) {
+        if isocast.proto.text(r, "id", "main") == id { return r.clone() }
+    }
+    std.json.Value.Null
+}
+
+priv fn diag_sync_extra_keys(mut m: Model, status: std.json.Value) {
+    if asked(m, "stream_key_set") || asked(m, "stream_key_clear") { return }
+    for d in isocast.proto.items(isocast.proto.get(status, "vertical_streams")) {
+        let did = isocast.proto.text(d, "id", "main")
+        has_key(mut m, diag_key_tag("vertical", did), isocast.proto.flag(d, "key_set", false))
+    }
+    for c in isocast.proto.items(isocast.proto.get(status, "canvases")) {
+        let cid = isocast.proto.text(c, "id", "")
+        if cid.is_empty() || cid == "main" { continue }
+        for d in isocast.proto.items(isocast.proto.get(c, "streams")) {
+            let did = isocast.proto.text(d, "id", "main")
+            has_key(mut m, diag_key_tag(cid, did), isocast.proto.flag(d, "key_set", false))
+        }
+    }
+}
+
+priv fn diag_recorded_canvases(s: std.json.Value) -> Vec<(str, str, std.json.Value)> {
+    let out: Vec<(str, str, std.json.Value)> = []
+    for (id, path, c) in diag_extra_canvases(s) {
+        let rec = look_up(c, "recording")
+        if rec.is_object() && isocast.proto.flag(rec, "enabled", true) {
+            out.push((id.clone(), path.clone(), c.clone()))
+        }
+    }
+    out
+}
+
+priv fn diag_free_canvas_id(m: Model, stem: str) -> str {
+    let used = [x.0.clone() for x in diag_extra_canvases(m.raw)]
+    if !used.contains(stem) { return stem.clone() }
+    let n = 2u64
+    while used.contains("$stem-$n") { n += 1 }
+    "$stem-$n"
+}
+
+// ISO consistency and per-source audio track routing (T4).
+
+/// True when any ISO file will record: `recording.iso.enabled` or a video
+/// source carrying `sources[].iso == true` (matching control/record.blood).
+priv fn diag_iso_on(setup: std.json.Value) -> bool {
+    if isocast.proto.flag(look_up(setup, "recording/iso"), "enabled", false) { return true }
+    rows_of(setup, "sources").any { s =>
+        !sound_only(isocast.proto.text(s, "kind", "")) && isocast.proto.flag(s, "iso", false)
+    }
+}
+
+/// Effective audio track ids for one ISO video source, matching control/record.blood `iso_tracks`.
+priv fn diag_iso_tracks(setup: std.json.Value, src: std.json.Value) -> Vec<str> {
+    let id = isocast.proto.text(src, "id", "")
+    let kind = isocast.proto.text(src, "kind", "")
+    let iso = look_up(setup, "recording/iso")
+    let per_file = isocast.proto.get(isocast.proto.get(iso, "source_audio"), id)
+    let listed = if per_file.is_null() { isocast.proto.get(iso, "audio") } else { per_file.clone() }
+    let ids: Vec<str> = []
+    for x in isocast.proto.strings(listed) { if !ids.contains(x) { ids.push(x.clone()) } }
+    let own = isocast.proto.get(isocast.proto.get(src, "audio"), "iso")
+    if own.as_bool() == .Some(false) { ids = [x.clone() for x in ids if x != id] }
+    if kind == "media" && (own.as_bool() ?? listed.is_null()) && !ids.contains(id) { ids.push(id.clone()) }
+    ids
+}
+
+priv fn diag_iso_audio_label(setup: std.json.Value, src: std.json.Value) -> str {
+    let id = isocast.proto.text(src, "id", "")
+    let per_file = isocast.proto.get(look_up(setup, "recording/iso/source_audio"), id)
+    if per_file.is_null() { return "Same as others" }
+    let ids = diag_iso_tracks(setup, src)
+    if ids.is_empty() { return "No audio" }
+    let names = [isocast.proto.text(look_up(setup, "sources@$x"), "name", x) for x in ids]
+    std.text.join(names, ", ")
+}
+
+priv fn diag_iso_audio_choices(m: Model, src_id: str) -> Vec<Choice> {
+    let s = m.set.draft
+    let src = look_up(s, "sources@$src_id")
+    if !src.is_object() { return [] }
+    let per_file = isocast.proto.get(look_up(s, "recording/iso/source_audio"), src_id)
+    let selected = diag_iso_tracks(s, src)
+    let out: Vec<Choice> = [Choice { label: "Same as others", value: std.json.Value.Null, on: per_file.is_null() }]
+    let own = isocast.proto.get(isocast.proto.get(src, "audio"), "iso")
+    for a in rows_of(s, "sources") {
+        let kind = isocast.proto.text(a, "kind", "")
+        if !sound_kind(kind) { continue }
+        let aid = isocast.proto.text(a, "id", "")
+        let name = isocast.proto.text(a, "name", aid)
+        let on = selected.contains(aid)
+        if aid == src_id && !own.is_null() {
+            out.push(Choice { label: "$name (own audio ${if on { "on" } else { "off" }})", value: js(aid), on, disabled: true })
+        } else {
+            out.push(Choice { label: name, value: js(aid), on })
+        }
+    }
+    out
+}
+
+priv fn diag_iso_toggle_source(mut m: Model, id: str, on: bool) {
+    let s = m.set.draft.clone()
+    let was_enabled = isocast.proto.flag(look_up(s, "recording/iso"), "enabled", false)
+    let picked = if was_enabled { isocast.proto.strings(look_up(s, "recording/iso/sources")) } else { [] }
+    let next: Vec<str> = [x.clone() for x in picked if x != id]
+    if on {
+        next.push(id.clone())
+        if !was_enabled {
+            // Carry only currently-active per-source flags when enabling the shared list.
+            for r in rows_of(s, "sources") {
+                let rid = isocast.proto.text(r, "id", "")
+                if rid != id && !sound_only(isocast.proto.text(r, "kind", "")) && isocast.proto.flag(r, "iso", false) && !next.contains(rid) {
+                    next.push(rid)
+                }
+            }
+            draft(mut m, "recording/iso/enabled", jn(true))
+        }
+        draft(mut m, "recording/iso/sources", ja([js(x) for x in next]))
+    } else {
+        if was_enabled || isocast.proto.strings(look_up(s, "recording/iso/sources")).contains(id) {
+            let kept = [js(x) for x in isocast.proto.strings(look_up(s, "recording/iso/sources")) if x != id]
+            draft(mut m, "recording/iso/sources", ja(kept))
+        }
+        if isocast.proto.flag(look_up(s, "sources@$id"), "iso", false) {
+            draft(mut m, "sources@$id/iso", jn(false))
+        }
+    }
+}
+
+priv fn diag_iso_toggle_audio(mut m: Model, src_id: str, value: std.json.Value) {
+    if value.is_null() {
+        draft(mut m, "recording/iso/source_audio/$src_id", std.json.Value.Null)
+        return
+    }
+    let track = plain(value)
+    if track.is_empty() { return }
+    let s = m.set.draft
+    let src = look_up(s, "sources@$src_id")
+    if !src.is_object() { return }
+    let list = diag_iso_tracks(s, src)
+    let next = [x.clone() for x in list if x != track]
+    if next.len() == list.len() { next.push(track) }
+    draft(mut m, "recording/iso/source_audio/$src_id", ja([js(x) for x in next]))
+}
+
+priv fn diag_iso_sources_rows(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    if !m.set.shows("iso-sources") { return }
+    let s = m.set.draft
+    let videos = [r.clone() for r in rows_of(s, "sources") if !sound_only(isocast.proto.text(r, "kind", ""))]
+    let has_audio = rows_of(s, "sources").any { r => sound_kind(isocast.proto.text(r, "kind", "")) }
+    let active = own_ids(s)
+    v.col("iso-sources", ui.Box {}) { mut v =>
+        if videos.is_empty() {
+            form_row(mut v, p, "none", "Sources", LABEL_W, LINE) { mut v =>
+                one_line(mut v, "t", "No video sources yet", CONTROL_W, body(), p.dim)
+            }
+            return
+        }
+        for i in 0..videos.len() {
+            let src = videos[i]
+            let id = isocast.proto.text(src, "id", "")
+            let name = isocast.proto.text(src, "name", id)
+            let on = active.contains(id)
+            v.row_at("src", i, ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, gap: GAP }) { mut v =>
+                v.row("who", ui.Box { w: .Fixed { pt: LABEL_W } }) { mut v =>
+                    one_line(mut v, "t", name, LABEL_W, body(), p.dim)
+                }
+                toggle_to(mut v, p, "on", on, "diagx:iso-src/$id")
+                if on && has_audio {
+                    v.spacer("gap", .Fixed { pt: 4.0 }, .Fixed { pt: 1.0 })
+                    say(mut v, "al", "Audio", body(), p.dim)
+                    pop(mut v, p, "audio", diag_iso_audio_label(s, src), 240.0, "diagx:iso-audio/$id")
+                }
+            }
+        }
+    }
+}
+
+// Cover safety, inline hotkey and hidden apps (C1, T4).
+
+/// Returns a short reason when `scene_id` cannot be used as a cover scene,
+/// using the engine's own `isocast.proto.cover_media` check.
+priv fn diag_cover_reason(setup: std.json.Value, scene_id: str) -> str {
+    if scene_id.is_empty() || !setup.is_object() { return "" }
+    let test_doc = isocast.proto.merge_patch(setup, jo([("cover", jo([("scene", js(scene_id))]))]))
+    let .Ok(parsed) = try isocast.proto.from_setup(test_doc) else { return "" }
+    let .Err(err) = try isocast.proto.cover_media(parsed) else { return "" }
+    let msg = err.message
+    if (try msg.strip_prefix("capture source ")) is .Ok(rest) {
+        if (try rest.split_once(" is not")) is .Ok(pair) {
+            let kind = isocast.proto.text(look_up(setup, "sources@${pair.before}"), "kind", "")
+            if kind is "display" | "window" | "application" { return "shows a screen" }
+            if kind == "camera" { return "shows a camera" }
+            return "shows live capture"
+        }
+    }
+    "not a safe cover"
+}
+
+priv fn diag_cover_hotkey_row(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    if !m.set.shows("cover-hotkey") { return }
+    let all = page_actions(m)
+    let .Some(act) = (all.find { a => a.action == "cover.toggle" }) else { return }
+    let (id, keys) = binding_of(m, act)
+    let on = m.set.recording == id
+    form_row(mut v, p, "cover-hotkey", "Hotkey", LABEL_W, LINE) { mut v =>
+        let g = glow(mut v, v.scope_id().child("chord"), "hot")
+        let st = v.style(ui.Style { radius: 5.0, bg: .Some(if on { p.canvas } else { ui.Color.mix_srgb(p.control, p.control_hot, g) }), border_w: 1.0, border: .Some(if on { p.blue } else { p.control }) })
+        v.row("chord", ui.Box { w: .Fixed { pt: 156.0 }, h: .Fixed { pt: FIELD_H }, align: .Center, justify: .Center, style: st }) { mut v =>
+            say(mut v, "t", if on { "Press the keys" } else if keys.is_empty() { "None" } else { chord_text(keys) }, if keys.is_empty() || on { body() } else { strong() }, if keys.is_empty() || on { p.dim } else { p.ink })
+        }
+        v.on_click(.Set(.Record(id.clone())))
+        if on { v.on_input_masked(ui.InputMask.keys().with(.Blur)) { move e => match e.kind { .Key { key, .. } => ui.Reply.Send(Msg.Set(.Chord { key, mods: e.mods })), .Blur => ui.Reply.Send(Msg.Set(.Unheard(id.clone()))), _ => .Pass } } }
+        if !keys.is_empty() { symbol(mut v, p, "clear", .Close, p.dim, .Set(.Unbind(id.clone()))); v.describe_label("Clear cover hotkey") }
+    }
+    let note = if keys.is_empty() { "" } else { keys_note(m.told("hotkeys_get"), act, id, keys) }
+    if !note.is_empty() { remark(m, mut v, "cover-hotkey-note", note, p.amber_ink) }
+}
+
+priv fn diag_display_sources(setup: std.json.Value) -> Vec<std.json.Value> {
+    [s.clone() for s in rows_of(setup, "sources") if isocast.proto.text(s, "kind", "") == "display"]
+}
+
+priv fn diag_has_saved_hidden(setup: std.json.Value) -> bool {
+    diag_display_sources(setup).any { s => !rows_of(s, "hidden_apps").is_empty() }
+}
+
+priv fn diag_hide_scope(m: Model) -> str {
+    let want = m.diagx.hide_source
+    if want.is_empty() { return "" }
+    if (diag_display_sources(m.raw).any { s => isocast.proto.text(s, "id", "") == want }) { want.clone() } else { "" }
+}
+
+priv fn diag_hidden_on_all(targets: [std.json.Value], bid: str) -> bool {
+    !targets.is_empty() && (targets.all { s =>
+        rows_of(s, "hidden_apps").any { a => std.text.eq_ignore_ascii_case(isocast.proto.text(a, "id", ""), bid) }
+    })
+}
+
+/// Running apps from `devices.apps` and `devices.windows` (never `audio_apps`),
+/// deduplicated case-insensitively by bundle id and excluding already-hidden apps.
+priv fn diag_hide_choices(m: Model) -> Vec<Choice> {
+    let scope = diag_hide_scope(m)
+    let screens = diag_display_sources(m.raw)
+    let targets = [s.clone() for s in screens if scope.is_empty() || isocast.proto.text(s, "id", "") == scope]
+
+    let out: Vec<Choice> = []
+    let seen: Vec<str> = []
+    let devs = m.told("devices")
+    for a in rows_of(devs, "apps") {
+        let id = isocast.proto.text(a, "id", isocast.proto.text(a, "bundle_id", "")).trim().clone()
+        if id.is_empty() { continue }
+        let key = std.text.ascii_lower_str(id)
+        if seen.contains(key) || diag_hidden_on_all(targets, id) { continue }
+        seen.push(key)
+        let name = isocast.proto.text(a, "name", id).trim().clone()
+        out.push(Choice { label: if name.is_empty() { id.clone() } else { name }, value: js(id) })
+    }
+    for w in rows_of(devs, "windows") {
+        let bid = isocast.proto.text(w, "bundle_id", "").trim().clone()
+        let app = isocast.proto.text(w, "app", "").trim().clone()
+        let id = if !bid.is_empty() { bid } else if m.mode is .Demo { app.clone() } else { "" }
+        if id.is_empty() { continue }
+        let key = std.text.ascii_lower_str(id)
+        if seen.contains(key) || diag_hidden_on_all(targets, id) { continue }
+        seen.push(key)
+        out.push(Choice { label: if !app.is_empty() { app } else { id.clone() }, value: js(id) })
+    }
+    if out.is_empty() {
+        out.push(Choice { label: "No other open apps found", value: std.json.Value.Null, disabled: true })
+    }
+    out
+}
+
+priv fn diag_send_hide(mut m: Model, mut out: Vec<Cmd>, app: str) {
+    let id = app.trim().clone()
+    if id.is_empty() { return }
+    let scope = diag_hide_scope(m)
+    let pairs: Vec<(str, std.json.Value)> = [("app", js(id))]
+    if !scope.is_empty() { pairs.push(("source", js(scope))) }
+    give(mut m, mut out, "call:hide_app", jo(pairs))
+}
+
+priv fn diag_hidden_apps_section(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    let screens = diag_display_sources(m.raw)
+    let mac = diag_on_macos(m)
+    let saved = diag_has_saved_hidden(m.raw)
+    if screens.is_empty() || !m.set.shows("app") { return }
+    if !mac && !saved { return }
+    if mac && !m.can("hide_app") { return }
+    section(m, mut v, p, "apps", if mac { "Apps left out of the screen" } else { "Saved hidden apps (Mac only)" })
+    if !mac {
+        v.row("app-warn", ui.Box { pad: ui.Insets { bottom: GAP } }) { mut v =>
+            fill_text(mut v, "t", "This computer can't leave apps out of a screen capture, so display capture is blocked until these are shown again.", small(), p.amber_ink)
+        }
+    }
+    let multi = screens.len() > 1
+    let k = 0u64
+    let seen: Vec<str> = []
+    for s in screens {
+        let sid = isocast.proto.text(s, "id", "")
+        let sname = isocast.proto.text(s, "name", sid)
+        for a in rows_of(s, "hidden_apps") {
+            let id = isocast.proto.text(a, "id", "")
+            if id.is_empty() { continue }
+            let dedup = if multi { "$sid:${std.text.ascii_lower_str(id)}" } else { std.text.ascii_lower_str(id) }
+            if seen.contains(dedup) { continue }
+            seen.push(dedup)
+            let name = isocast.proto.text(a, "name", "")
+            let label = if name.is_empty() { id.clone() } else if std.text.eq_ignore_ascii_case(name, id) { name } else { "$name ($id)" }
+            let shown = if multi { "$label \u{00b7} $sname" } else { label }
+            let pairs: Vec<(str, std.json.Value)> = [("app", js(id))]
+            if multi { pairs.push(("source", js(sid))) }
+            let can_show = m.ready() && !m.remote_engine && m.can("unhide_app")
+            v.row_at("app", k, ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, gap: GAP }) { mut v =>
+                one_line(mut v, "t", shown, FORM_W - 104.0, body(), p.ink)
+                diag_btn(mut v, p, "show", "Show again", .Quiet, .Hug, FIELD_H, can_show, call_msg("unhide_app", jo(pairs)))
+            }
+            k += 1
+        }
+    }
+    if !mac { return }
+    if multi {
+        let scope = diag_hide_scope(m)
+        let label = if scope.is_empty() { "All screens" } else { diag_source_name(m, scope) }
+        form_row(mut v, p, "hide-scope", "Screen", LABEL_W, LINE) { mut v =>
+            pop(mut v, p, "pick", label, 232.0, "diagx:hide-source")
+        }
+    }
+    v.row("add", ui.Box { h: .Fixed { pt: LINE }, align: .Center, gap: GAP }) { mut v =>
+        pop(mut v, p, "pick", "Leave out an app", 156.0, "hide:")
+        entry(m, mut v, p, "bundle", "Bundle ID, e.g. com.apple.Notes", m.diagx.hide_app, .Fill, "diagx:hide-app")
+        v.on_key(.Enter, ui.Mods {}, .DiagX(.HideApp))
+        let can_hide = m.ready() && !m.diagx.hide_app.trim().is_empty()
+        diag_btn(mut v, p, "go", "Hide", .Plain, .Hug, FIELD_H, can_hide, .DiagX(.HideApp))
+        diag_btn(mut v, p, "refresh", "Refresh", .Quiet, .Hug, FIELD_H, m.ready() && !asked(m, "devices"), call_msg("devices", no_params()))
+    }
+}
+
+// Library helpers (T4, matching rune/library.rs).
+
+priv fn diag_lib_entries(m: Model, kind: str) -> Vec<std.json.Value> {
+    rows_of(m.told("library"), if kind == "collection" { "collections" } else { "profiles" })
+}
+
+priv fn diag_lib_raw_name(entry: std.json.Value) -> str {
+    let n = isocast.proto.text(entry, "name", "")
+    if n.is_empty() { isocast.proto.text(entry, "id", "") } else { n }
+}
+
+priv fn diag_lib_label(entry: std.json.Value, all: [std.json.Value]) -> str {
+    let id = isocast.proto.text(entry, "id", "")
+    let text = diag_lib_raw_name(entry)
+    if (all.any { e => isocast.proto.text(e, "id", "") != id && diag_lib_raw_name(e) == text }) {
+        "$text ($id)"
+    } else { text }
+}
+
+priv fn diag_lib_suggest(all: [std.json.Value], base: str) -> str {
+    let candidate = if base.trim().is_empty() { "Untitled" } else { base.trim().clone() }
+    let n = 2u64
+    while (all.any { e => std.text.eq_ignore_ascii_case(diag_lib_raw_name(e), candidate) }) {
+        let suffix = " $n"
+        let chars = [c for c in base.trim().chars()]
+        let keep = std.num.min(chars.len(), 120u64.saturating_sub(suffix.len()))
+        let stem = if chars.is_empty() { "Untitled" } else { front(chars, keep) }
+        candidate = "$stem$suffix"
+        n += 1
+    }
+    candidate
+}
+
+priv fn diag_lib_valid_name(name: str) -> bool {
+    let t = name.trim()
+    !t.is_empty() && t.char_count() <= 120 && !t.contains("\n") && !t.contains("\r")
+}
+
+priv fn diag_lib_has_pair(m: Model) -> bool {
+    let lib = m.told("library")
+    let has_c = !isocast.proto.text(lib, "collection", "").is_empty() || (diag_lib_entries(m, "collection").any { e => isocast.proto.flag(e, "current", false) })
+    let has_p = !isocast.proto.text(lib, "profile", "").is_empty() || (diag_lib_entries(m, "profile").any { e => isocast.proto.flag(e, "current", false) })
+    has_c && has_p
+}
+
+// OBS import rows on Settings > General (W2).
+
+priv fn diag_obs_profile_name(found: std.json.Value, prof: str) -> str {
+    if prof.is_empty() { return "" }
+    for pr in rows_of(found, "profiles") {
+        let path = isocast.proto.text(pr, "path", "")
+        let name = isocast.proto.text(pr, "name", "")
+        if path == prof || name == prof { return if name.is_empty() { file_name(path) } else { name } }
+    }
+    file_name(prof)
+}
+
+priv fn diag_obs_has_key(found: std.json.Value) -> bool {
+    rows_of(found, "profiles").any { pr => isocast.proto.flag(isocast.proto.get(pr, "stream"), "key_in_file", false) }
+}
+
+priv fn diag_obs_import_collection(mut m: Model, mut out: Vec<Cmd>, value: std.json.Value) {
+    if m.set.dirty { m.set.failed = "Apply or cancel your changes first"; return }
+    let col = if value.is_object() {
+        let f = isocast.proto.text(value, "file", "")
+        if !f.is_empty() { f } else { isocast.proto.text(value, "name", "") }
+    } else { plain(value) }
+    if col.is_empty() { return }
+    let prof = if value.is_object() { isocast.proto.text(value, "profile", "") } else { "" }
+    let pairs: Vec<(str, std.json.Value)> = [
+        ("collection", js(col)),
+        ("stream_key", jn(!m.remote_engine && m.set.obs_key && !prof.is_empty())),
+        ("switch", jn(true)),
+    ]
+    if !prof.is_empty() { pairs.push(("profile", js(prof))) }
+    m.diagx.obs_error = ""
+    m.diagx.obs_report = std.json.Value.Null
+    give(mut m, mut out, "call:library_import_obs", jo(pairs))
+}
+
+priv fn diag_obs_rows(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    let found = m.told("obs_discover")
+    let all = rows_of(found, "collections")
+    let errs = rows_of(found, "errors")
+    let busy = asked(m, "obs_discover")
+    let importing = asked(m, "library_import_obs")
+    let failed = !m.diagx.obs_error.is_empty()
+    let checked = !found.is_null() || m.diagx.obs_checked
+    line_of(m, mut v, p, "obs", "OBS") { mut v =>
+        let status = if busy { "Looking\u{2026}" }
+            else if importing { "Importing\u{2026}" }
+            else if failed { "Couldn't read OBS" }
+            else if !checked { "" }
+            else if all.is_empty() { "No scene collections on this ${computer(here())}" }
+            else { diag_counted(all.len(), "scene collection") }
+        let tone = if failed { p.red_ink } else { p.ink }
+        one_line(mut v, "t", status, if all.is_empty() { 220.0 } else { 180.0 }, body(), tone)
+        if !all.is_empty() {
+            diag_btn(mut v, p, "refresh", "Refresh", .Quiet, .Hug, FIELD_H, m.ready() && !busy, call_msg("obs_discover", jo([])))
+        } else {
+            let label = if failed { "Try again" } else if checked { "Refresh" } else { "Import from OBS\u{2026}" }
+            diag_btn(mut v, p, "find", label, .Plain, .Hug, FIELD_H, m.ready() && !busy, call_msg("obs_discover", jo([])))
+        }
+        if !m.remote_engine && m.can("library_import_obs") {
+            diag_btn(mut v, p, "file", "Choose file\u{2026}", .Quiet, .Hug, FIELD_H, m.ready() && !importing, .Set(.File("diagx:obs-file")))
+        }
+    }
+    if failed {
+        v.row("obs-err", ui.Box { pad: ui.Insets { left: LABEL_W + GAP, bottom: GAP } }) { mut v =>
+            fill_text(mut v, "t", m.diagx.obs_error, small(), p.red_ink)
+        }
+    }
+    for i in 0..errs.len() {
+        let f = file_name(isocast.proto.text(errs[i], "file", ""))
+        let msg = isocast.proto.text(errs[i], "message", "Unreadable OBS file")
+        v.row_at("obs-file-err", i, ui.Box { pad: ui.Insets { left: LABEL_W + GAP, bottom: 4.0 } }) { mut v =>
+            fill_text(mut v, "t", if f.is_empty() { msg } else { "$f: $msg" }, small(), p.amber_ink)
+        }
+    }
+    if !all.is_empty() && !m.remote_engine {
+        let any_prof = all.any { c => !isocast.proto.text(c, "profile", "").is_empty() }
+        if any_prof || diag_obs_has_key(found) {
+            v.row("obs-key", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: GAP, pad: ui.Insets { left: LABEL_W + GAP } }) { mut v =>
+                toggle_to(mut v, p, "with-key", m.set.obs_key, "obs:key")
+                one_line(mut v, "t", if diag_obs_has_key(found) { "Bring the stream key from the paired OBS profile" } else { "Bring the stream key if the paired profile has one" }, CONTROL_W - 44.0, small(), p.dim)
+            }
+        }
+    }
+    for i in 0..all.len() {
+        let c = all[i]
+        let name = isocast.proto.text(c, "name", "")
+        let file = isocast.proto.text(c, "file", "")
+        let prof = isocast.proto.text(c, "profile", "")
+        let pname = diag_obs_profile_name(found, prof)
+        let scenes = isocast.proto.number(c, "scenes", 0)
+        let sources = isocast.proto.number(c, "sources", 0)
+        let meta = "${diag_counted(scenes, "scene")} \u{00b7} ${diag_counted(sources, "source")}"
+        if !pname.is_empty() { meta = "$meta \u{00b7} $pname" }
+        if isocast.proto.flag(c, "current", false) { meta = "$meta \u{00b7} Current in OBS" }
+        let payload = jo([("name", js(name)), ("file", js(file)), ("profile", js(prof))])
+        v.row_at("obs-row", i, ui.Box { align: .Center, gap: GAP, pad: ui.Insets { left: LABEL_W + GAP, top: 4.0, bottom: 4.0 } }) { mut v =>
+            v.col("info", ui.Box { gap: 1.0 }) { mut v =>
+                one_line(mut v, "t", name, CONTROL_W - 80.0, body(), p.ink)
+                one_line(mut v, "m", meta, CONTROL_W - 80.0, small(), p.dim)
+            }
+            diag_btn(mut v, p, "bring", "Import", .Plain, .Hug, FIELD_H, m.ready() && !importing, put_msg("obs:import", payload.clone()))
+        }
+    }
+    let rep = m.diagx.obs_report
+    if rep.is_object() {
+        let unsup = rows_of(rep, "unsupported")
+        let notes = isocast.proto.strings(isocast.proto.get(rep, "notes"))
+        let probs = rows_of(rep, "problems")
+        if !unsup.is_empty() || !notes.is_empty() || !probs.is_empty() {
+            v.col("obs-report", ui.Box { gap: 4.0, pad: ui.Insets { left: LABEL_W + GAP, top: 4.0, bottom: GAP } }) { mut v =>
+                v.row("head", ui.Box { align: .Center, gap: GAP }) { mut v =>
+                    let head = if unsup.is_empty() { "OBS import notes" } else { "Imported from OBS (${diag_counted(unsup.len(), "skipped item")})" }
+                    fill_text(mut v, "t", head, small_strong(), p.amber_ink)
+                    button(mut v, p, "clear", "Dismiss", .Quiet, .Hug, 22.0, true, .DiagX(.ClearObsReport))
+                }
+                for i in 0..std.num.min(unsup.len(), 20u64) {
+                    let u = unsup[i]
+                    let who = isocast.proto.text(u, "obs", isocast.proto.text(u, "name", ""))
+                    let kind = isocast.proto.text(u, "kind", "")
+                    let why = isocast.proto.text(u, "reason", "not supported")
+                    let lead = if !who.is_empty() && !kind.is_empty() { "$who ($kind)" } else if !who.is_empty() { who } else { kind }
+                    v.row_at("u", i, ui.Box {}) { mut v => fill_text(mut v, "t", if lead.is_empty() { why } else { "$lead: $why" }, small(), p.dim) }
+                }
+                if unsup.len() > 20 { fill_text(mut v, "umore", "And ${unsup.len() - 20} more.", small(), p.dim) }
+                for i in 0..std.num.min(notes.len(), 10u64) {
+                    v.row_at("n", i, ui.Box {}) { mut v => fill_text(mut v, "t", notes[i], small(), p.dim) }
+                }
+                for i in 0..std.num.min(probs.len(), 10u64) {
+                    let msg = isocast.proto.text(probs[i], "message", plain(probs[i]))
+                    v.row_at("p", i, ui.Box {}) { mut v => fill_text(mut v, "t", msg, small(), p.red_ink) }
+                }
+            }
+        }
+    }
+}
+
+// Virtual camera (C4, matching rune/controls/camera.rs).
+
+priv fn diag_vcam_advertised(width: u32, height: u32) -> (u32, u32) {
+    if (DIAG_VCAM_SIZES.any { s => s.0 == width && s.1 == height }) { return (width, height) }
+    let portrait = height > width
+    let (best_w, best_h, best_area) = (0u32, 0u32, 0u64)
+    let (min_w, min_h, min_area) = (0u32, 0u32, 0u64)
+    for (w, h) in DIAG_VCAM_SIZES {
+        if (h > w) != portrait { continue }
+        let area = w.to_u64() * h.to_u64()
+        if min_area == 0 || area < min_area { min_w = w; min_h = h; min_area = area }
+        if (w <= width || h <= height) && area > best_area { best_w = w; best_h = h; best_area = area }
+    }
+    if best_area > 0 { (best_w, best_h) } else if min_area > 0 { (min_w, min_h) } else { DIAG_VCAM_SIZES[0] }
+}
+
+priv fn diag_vcam_canvas_dims(setup: std.json.Value, cfg: std.json.Value) -> (u32, u32, u32) {
+    let main = look_up(setup, "canvas")
+    let mw = isocast.proto.dimension(main, "width", 1920)
+    let mh = isocast.proto.dimension(main, "height", 1080)
+    let mf = isocast.proto.dimension(main, "fps", 60)
+    let target = isocast.proto.text(cfg, "target", "program")
+    let cid = if target == "vertical" { "vertical" } else if target == "canvas" { isocast.proto.text(cfg, "canvas", "") } else { "" }
+    if !cid.is_empty() {
+        let extra = look_up(setup, diag_canvas_path(setup, cid))
+        if extra.is_object() {
+            return (isocast.proto.dimension(extra, "width", mw), isocast.proto.dimension(extra, "height", mh), isocast.proto.dimension(extra, "fps", mf))
+        }
+    }
+    (mw, mh, mf)
+}
+
+priv fn diag_vcam_output_dims(m: Model, setup: std.json.Value, cfg: std.json.Value) -> (u32, u32, u32) {
+    let (cw, ch, fps) = diag_vcam_canvas_dims(setup, cfg)
+    let ew = isocast.proto.dimension(cfg, "width", 0)
+    let eh = isocast.proto.dimension(cfg, "height", 0)
+    if ew > 0 && eh > 0 { return (ew, eh, fps) }
+    if diag_on_macos(m) {
+        let (aw, ah) = diag_vcam_advertised(cw, ch)
+        return (aw, ah, fps)
+    }
+    (cw, ch, fps)
+}
+
+priv fn diag_vcam_unavailable(m: Model, s: std.json.Value, on: bool) -> str {
+    let reason = isocast.proto.text(s, "unavailable_reason", "")
+    if !reason.is_empty() { return reason }
+    if diag_on_windows(m) && !on {
+        if s.is_null() { return "Waiting for camera status from the Windows engine." }
+        if isocast.proto.text(s, "transport", "") != "windows-directshow" || !isocast.proto.flag(s, "removable", false) {
+            return "The Windows engine hasn't reported an installed DirectShow camera."
+        }
+    }
+    ""
+}
+
+priv fn diag_vcam_command(reason: str) -> str {
+    if !reason.contains("v4l2loopback") { return "" }
+    if (try std.text.split_once(reason, "then run: ")) is .Ok(pair) { pair.after.trim().clone() } else { "" }
+}
+
+priv fn diag_vcam_state(s: std.json.Value) -> str { isocast.proto.text(s, "state", "stopped") }
+priv fn diag_vcam_running(st: str) -> bool { st is "running" | "on" | "started" | "active" }
+priv fn diag_vcam_on(st: str) -> bool { diag_vcam_running(st) || st == "starting" }
+priv fn diag_vcam_busy(m: Model) -> bool {
+    asked(m, "virtual_camera_start") || asked(m, "virtual_camera_stop") ||
+        asked(m, "virtual_camera_install") || asked(m, "virtual_camera_remove")
+}
+
+priv fn diag_vcam_target_key(cfg: std.json.Value) -> str {
+    let t = isocast.proto.text(cfg, "target", "program")
+    if t == "canvas" { "canvas:${isocast.proto.text(cfg, "canvas", "")}" } else { t }
+}
+
+priv fn diag_vcam_target_label(setup: std.json.Value, cfg: std.json.Value) -> str {
+    match isocast.proto.text(cfg, "target", "program") {
+        "preview" => "Studio preview"
+        "scene" => "A scene"
+        "source" => "A source"
+        "vertical" => "${diag_canvas_label(setup, "vertical")} program"
+        "canvas" => "${diag_canvas_label(setup, isocast.proto.text(cfg, "canvas", ""))} program"
+        _ => "Program"
+    }
+}
+
+priv fn diag_vcam_choices(m: Model, field: str) -> Vec<Choice> {
+    let setup = m.raw
+    let cfg = look_up(setup, "virtual_camera")
+    let out: Vec<Choice> = []
+    match field {
+        "target" => {
+            let now = js(diag_vcam_target_key(cfg))
+            out.push(choice("Program", js("program"), now))
+            out.push(choice("Studio preview", js("preview"), now))
+            if !m.scenes.is_empty() { out.push(choice("A scene", js("scene"), now)) }
+            if (rows_of(setup, "sources").any { r => !sound_only(isocast.proto.text(r, "kind", "")) }) {
+                out.push(choice("A source", js("source"), now))
+            }
+            for (id, _, _) in diag_extra_canvases(setup) {
+                let key = if id == "vertical" { "vertical" } else { "canvas:$id" }
+                out.push(choice("${diag_canvas_label(setup, id)} program", js(key), now))
+            }
+        }
+        "scene" => {
+            let now = isocast.proto.get(cfg, "scene")
+            for sc in m.scenes { out.push(choice(sc.name, js(sc.id), now)) }
+        }
+        "source" => {
+            let now = isocast.proto.get(cfg, "source")
+            for r in rows_of(setup, "sources") {
+                if sound_only(isocast.proto.text(r, "kind", "")) { continue }
+                let id = isocast.proto.text(r, "id", "")
+                out.push(choice(isocast.proto.text(r, "name", id), js(id), now))
+            }
+        }
+        "size" => {
+            let (cw, ch, _) = diag_vcam_canvas_dims(setup, cfg)
+            let (aw, ah) = if diag_on_macos(m) { diag_vcam_advertised(cw, ch) } else { (cw, ch) }
+            let auto = if aw == cw && ah == ch { "Canvas \u{00b7} $aw \u{00d7} $ah" } else { "Auto \u{00b7} $aw \u{00d7} $ah" }
+            let ew = isocast.proto.dimension(cfg, "width", 0)
+            let eh = isocast.proto.dimension(cfg, "height", 0)
+            let now = if ew > 0 && eh > 0 { "${ew}x${eh}" } else { "" }
+            out.push(Choice { label: auto, value: js(""), on: now.is_empty() })
+            for (w, h) in DIAG_VCAM_SIZES {
+                let key = "${w}x${h}"
+                out.push(Choice { label: "$w \u{00d7} $h", value: js(key), on: now == key })
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Applies a virtual_camera change with explicit nulls for unused target ids,
+/// matching rune/controls/camera.rs so the engine never rejects leftover ids.
+priv fn diag_vcam_put(mut m: Model, mut out: Vec<Cmd>, field: str, value: std.json.Value) {
+    let st = diag_vcam_state(m.told("virtual_camera_status"))
+    if diag_vcam_on(st) || st == "stopping" || diag_vcam_busy(m) { return }
+    let setup = m.raw
+    if !setup.is_object() { return }
+    let cfg = look_up(setup, "virtual_camera")
+    let target = isocast.proto.text(cfg, "target", "program")
+    let scene = isocast.proto.get(cfg, "scene")
+    let source = isocast.proto.get(cfg, "source")
+    let canvas = isocast.proto.get(cfg, "canvas")
+    let width = isocast.proto.get(cfg, "width")
+    let height = isocast.proto.get(cfg, "height")
+    let id = plain(value)
+    match field {
+        "target" => {
+            let old = target.clone()
+            scene = .Null; source = .Null; canvas = .Null
+            if old == "canvas" { width = .Null; height = .Null }
+            if id is "program" | "preview" | "vertical" {
+                target = id
+            } else if id == "scene" {
+                if m.scenes.is_empty() { return }
+                target = "scene"
+                scene = js(m.scenes[0].id)
+            } else if id == "source" {
+                let first = rows_of(setup, "sources").find { r => !sound_only(isocast.proto.text(r, "kind", "")) }
+                let .Some(r) = first else { return }
+                target = "source"
+                source = js(isocast.proto.text(r, "id", ""))
+            } else if (try id.strip_prefix("canvas:")) is .Ok(cid) {
+                target = "canvas"
+                canvas = js(cid)
+                width = .Null; height = .Null
+                let (cw, ch, _) = diag_vcam_canvas_dims(setup, jo([("target", js("canvas")), ("canvas", js(cid))]))
+                if !(DIAG_VCAM_SIZES.any { s => s.0 == cw && s.1 == ch }) {
+                    let (nw, nh) = if ch > cw { (1080u32, 1920u32) } else { (1920u32, 1080u32) }
+                    width = jn(nw); height = jn(nh)
+                }
+            } else { return }
+        }
+        "scene" => { if target != "scene" || id.is_empty() { return }; scene = js(id) }
+        "source" => { if target != "source" || id.is_empty() { return }; source = js(id) }
+        "size" => {
+            if id.is_empty() { width = .Null; height = .Null }
+            else {
+                let found = for (w, h) in DIAG_VCAM_SIZES {
+                    if "${w}x${h}" == id { width = jn(w); height = jn(h); break true }
+                } else { false }
+                if !found { return }
+            }
+        }
+        _ => return
+    }
+    let next = jo([("target", js(target)), ("scene", scene), ("source", source), ("canvas", canvas), ("width", width), ("height", height)])
+    let p = jo([("virtual_camera", next)])
+    if news(setup, p, "").is_none() { return }
+    let why = first_problem(setup, isocast.proto.setup_patch(setup, p))
+    if !why.is_empty() { m.set.failed = why; return }
+    if !m.ready() { m.set.failed = "The engine is offline"; return }
+    m.set.failed = ""
+    m.diagx.vcam_refresh = true
+    remember(mut m)
+    patch(mut m, mut out, p, "Change virtual camera output")
+    rebase_draft(mut m)
+}
+
+priv fn diag_vcam_rows(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    if !m.set.shows("vcam") { return }
+    let s = m.told("virtual_camera_status")
+    let st = diag_vcam_state(s)
+    let running = diag_vcam_running(st)
+    let on = diag_vcam_on(st)
+    let busy = diag_vcam_busy(m)
+    let idle = !busy && !on && st != "stopping"
+    let unavail = diag_vcam_unavailable(m, s, on)
+    let transport = isocast.proto.text(s, "transport", "")
+    let installable = !m.remote_engine && isocast.proto.flag(s, "installable", false) && m.can("virtual_camera_install")
+    let removable = !m.remote_engine && isocast.proto.flag(s, "removable", false) && m.can("virtual_camera_remove")
+    let cfg = look_up(m.raw, "virtual_camera")
+    let (ow, oh, ofps) = if on && isocast.proto.dimension(s, "width", 0) > 0 {
+        (isocast.proto.dimension(s, "width", 0), isocast.proto.dimension(s, "height", 0), isocast.proto.dimension(s, "fps", 0))
+    } else { diag_vcam_output_dims(m, m.raw, cfg) }
+    let label = if asked(m, "virtual_camera_install") { "Setting up\u{2026}" }
+        else if asked(m, "virtual_camera_remove") { "Removing\u{2026}" }
+        else if asked(m, "virtual_camera_start") || st == "starting" { "Starting\u{2026}" }
+        else if asked(m, "virtual_camera_stop") || st == "stopping" { "Stopping\u{2026}" }
+        else if s.is_null() { if diag_on_windows(m) { "Checking\u{2026}" } else { "" } }
+        else if running {
+            if transport == "windows-pipe-nv12" { "Running (diagnostic pipe only)" }
+            else if transport == "shm-win" || !unavail.is_empty() { "Running (shared memory only)" }
+            else {
+                let dest = isocast.proto.text(s, "destination", "")
+                if !dest.is_empty() { "On \u{00b7} $dest" } else { "On \u{00b7} pick Isocast Camera" }
+            }
+        } else if st == "failed" { "Failed" }
+        else if !unavail.is_empty() { "Unavailable" }
+        else if installable && !removable { "Not installed" }
+        else { "Off" }
+    let tone = if st == "failed" { p.red_ink } else if !unavail.is_empty() { p.amber_ink } else if running { p.green_ink } else { p.ink }
+    let can_toggle = m.ready() && !busy && st != "stopping" && (on || (idle && m.raw.is_object() && unavail.is_empty() && !editing(m)))
+    v.col("vcam", ui.Box {}) { mut v =>
+        form_row(mut v, p, "state", "Isocast Camera", LABEL_W, LINE) { mut v =>
+            if m.set.ask == "vcam-remove" {
+                one_line(mut v, "sure", "Remove virtual camera?", 280.0, strong(), p.red_ink)
+                diag_btn(mut v, p, "yes", "Remove", .Danger, .Hug, FIELD_H, m.ready() && idle, call_msg("virtual_camera_remove", no_params()))
+                button(mut v, p, "no", "Keep", .Quiet, .Hug, FIELD_H, true, .Set(.Ask("")))
+                return
+            }
+            if m.set.ask == "vcam-install" {
+                let verb = if removable { "Repair" } else { "Install" }
+                one_line(mut v, "sure", "$verb Isocast Camera?", 280.0, strong(), p.ink)
+                diag_btn(mut v, p, "yes", verb, .Solid, .Hug, FIELD_H, m.ready() && idle, call_msg("virtual_camera_install", no_params()))
+                button(mut v, p, "no", "Cancel", .Quiet, .Hug, FIELD_H, true, .Set(.Ask("")))
+                return
+            }
+            one_line(mut v, "t", label, CONTROL_W - 220.0, body(), tone)
+            if s.is_null() { return }
+            if installable && idle {
+                diag_btn(mut v, p, "install", if removable { "Repair\u{2026}" } else { "Install\u{2026}" }, .Plain, .Hug, FIELD_H, m.ready(), .Set(.Ask("vcam-install")))
+            }
+            if removable && idle {
+                diag_btn(mut v, p, "remove", "Remove\u{2026}", .Quiet, .Hug, FIELD_H, m.ready(), .Set(.Ask("vcam-remove")))
+            }
+            diag_btn(mut v, p, "toggle", if on { "Stop" } else { "Start" }, .Plain, .Hug, FIELD_H, can_toggle, call_msg(if on { "virtual_camera_stop" } else { "virtual_camera_start" }, no_params()))
+        }
+        if m.set.ask == "vcam-remove" {
+            let msg = if diag_on_windows(m) { "DirectShow apps in your Windows account will no longer list Isocast Camera." }
+                else { "This removes the Isocast camera extension from this Mac. macOS may ask for your password." }
+            v.row("rm-note", ui.Box { pad: ui.Insets { left: LABEL_W + GAP, bottom: GAP } }) { mut v => fill_text(mut v, "t", msg, small(), p.dim) }
+        }
+        if m.set.ask == "vcam-install" {
+            v.row("in-note", ui.Box { pad: ui.Insets { left: LABEL_W + GAP, bottom: GAP } }) { mut v =>
+                fill_text(mut v, "t", "Registers Isocast Camera for this account. The camera stays off until you start it.", small(), p.dim)
+            }
+        }
+        if !unavail.is_empty() {
+            v.row("unavail", ui.Box { pad: ui.Insets { left: LABEL_W + GAP, bottom: 4.0 } }) { mut v =>
+                fill_text(mut v, "t", unavail, small(), p.amber_ink)
+            }
+            let cmd = diag_vcam_command(unavail)
+            if !cmd.is_empty() {
+                v.row("cmd", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: GAP, pad: ui.Insets { left: LABEL_W + GAP, bottom: 4.0 } }) { mut v =>
+                    let copied = m.diagx.copied_tag == "vcam"
+                    button(mut v, p, "copy", if copied { "Copied" } else { "Copy command" }, .Plain, .Hug, FIELD_H, true, .DiagX(.CopyText { text: cmd.clone(), tag: "vcam" }))
+                }
+            }
+        }
+        let last_err = isocast.proto.text(s, "last_error", "")
+        if !last_err.is_empty() && (unavail.is_empty() || !last_err.contains(unavail)) {
+            v.row("err", ui.Box { pad: ui.Insets { left: LABEL_W + GAP, bottom: 4.0 } }) { mut v =>
+                fill_text(mut v, "t", last_err, small(), p.red_ink)
+            }
+        }
+        if !m.diagx.vcam_note.is_empty() {
+            v.row("note", ui.Box { pad: ui.Insets { left: LABEL_W + GAP, bottom: 4.0 } }) { mut v =>
+                fill_text(mut v, "t", m.diagx.vcam_note, small(), p.dim)
+            }
+        }
+        if running {
+            let sent = isocast.proto.number(s, "frames_sent", 0)
+            let rep = isocast.proto.number(s, "frames_repeated", 0)
+            let drop = isocast.proto.number(s, "frames_dropped", 0)
+            v.row("stats", ui.Box { pad: ui.Insets { left: LABEL_W + GAP, bottom: 4.0 } }) { mut v =>
+                fill_text(mut v, "t", "${diag_counted(sent, "frame")} sent \u{00b7} $rep repeated \u{00b7} $drop dropped", mono(), if drop > 0 { p.amber_ink } else { p.dim })
+            }
+            if isocast.proto.get(s, "governor_fps").as_u64() is .Some(lim) {
+                let gmsg = if lim == 0 && sent == 0 { "Automatic quality paused live frames before the first picture." }
+                    else if lim == 0 { "Automatic quality is holding the last picture to protect the recording." }
+                    else { "Automatic quality reduced the camera to $lim fps to protect the recording." }
+                v.row("gov", ui.Box { pad: ui.Insets { left: LABEL_W + GAP, bottom: 4.0 } }) { mut v => fill_text(mut v, "t", gmsg, small(), p.amber_ink) }
+            }
+        }
+        if m.raw.is_object() {
+            let editable = m.ready() && idle
+            let target = isocast.proto.text(cfg, "target", "program")
+            form_row(mut v, p, "target", "Shows", LABEL_W, LINE) { mut v =>
+                diag_pop(mut v, p, "pick", diag_vcam_target_label(m.raw, cfg), 232.0, "diagx:vcam/target", editable)
+            }
+            if target == "scene" {
+                let sid = isocast.proto.text(cfg, "scene", "")
+                form_row(mut v, p, "scene", "Scene", LABEL_W, LINE) { mut v =>
+                    diag_pop(mut v, p, "pick", if sid.is_empty() { "Choose a scene" } else { m.scene_name(sid) }, 232.0, "diagx:vcam/scene", editable)
+                }
+            } else if target == "source" {
+                let sid = isocast.proto.text(cfg, "source", "")
+                form_row(mut v, p, "source", "Source", LABEL_W, LINE) { mut v =>
+                    diag_pop(mut v, p, "pick", if sid.is_empty() { "Choose a source" } else { diag_source_name(m, sid) }, 232.0, "diagx:vcam/source", editable)
+                }
+            }
+            let ew = isocast.proto.dimension(cfg, "width", 0)
+            let eh = isocast.proto.dimension(cfg, "height", 0)
+            let (cw, ch, _) = diag_vcam_canvas_dims(m.raw, cfg)
+            let size_label = if ew > 0 && eh > 0 { "$ew \u{00d7} $eh" }
+                else if ow == cw && oh == ch { "Canvas \u{00b7} $ow \u{00d7} $oh" }
+                else { "Auto \u{00b7} $ow \u{00d7} $oh" }
+            form_row(mut v, p, "size", "Output size", LABEL_W, LINE) { mut v =>
+                diag_pop(mut v, p, "pick", size_label, 232.0, "diagx:vcam/size", editable)
+                say(mut v, "fps", "at $ofps fps", body(), p.dim)
+            }
+            if running {
+                v.row("locked", ui.Box { pad: ui.Insets { left: LABEL_W + GAP, bottom: 4.0 } }) { mut v =>
+                    fill_text(mut v, "t", "Stop the camera to change its output.", small(), p.dim)
+                }
+            }
+        }
+    }
+}
+
+// Plugins section on Settings > Advanced (T4).
+
+priv fn diag_grant_lines(grant: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let methods = isocast.proto.strings(isocast.proto.get(grant, "methods"))
+    if !methods.is_empty() { out.push("Engine calls: ${std.text.join(methods, ", ")}") }
+    let rec = isocast.proto.text(grant, "recordings", "")
+    if !rec.is_empty() { out.push("Recordings: $rec") }
+    let dr = isocast.proto.strings(isocast.proto.get(grant, "data_read"))
+    if !dr.is_empty() { out.push("Read data: ${std.text.join(dr, ", ")}") }
+    let dw = isocast.proto.strings(isocast.proto.get(grant, "data_write"))
+    if !dw.is_empty() { out.push("Write data: ${std.text.join(dw, ", ")}") }
+    let vst2 = isocast.proto.text(grant, "vst2_sha256", "")
+    if !vst2.is_empty() { out.push("Native VST2 SHA-256: $vst2") }
+    out
+}
+
+priv fn diag_plugins_section(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    section(m, mut v, p, "plugins", "Plugins")
+    let rows = rows_of(m.told("plugin_list"), "plugins")
+    if rows.is_empty() {
+        v.row("none", ui.Box { h: .Fixed { pt: 36.0 }, align: .Center }) { mut v => fill_text(mut v, "t", "None installed", body(), p.dim) }
+    }
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let id = isocast.proto.text(row, "id", "")
+        let name = isocast.proto.text(row, "name", id)
+        let ver = isocast.proto.text(row, "version", "")
+        let title = if ver.is_empty() { name.clone() } else { "$name $ver" }
+        let state = isocast.proto.text(row, "state", "ok")
+        let reason = isocast.proto.text(row, "reason", "")
+        let failed = state == "failed"
+        let active = state == "ok"
+        let ask_key = "plugin:$id"
+        v.row_at("plugin", i, ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, gap: GAP }) { mut v =>
+            if m.set.ask == ask_key {
+                one_line(mut v, "sure", "Remove $name?", FORM_W - 160.0, strong(), p.red_ink)
+                diag_btn(mut v, p, "yes", "Remove", .Danger, .Hug, FIELD_H, m.ready() && !m.remote_engine, call_msg("plugin_remove", jo([("id", js(id))])))
+                button(mut v, p, "no", "Keep", .Quiet, .Hug, FIELD_H, true, .Set(.Ask("")))
+                return
+            }
+            one_line(mut v, "t", title, FORM_W - 220.0, body(), p.ink)
+            if failed {
+                say(mut v, "bad", "Didn't load", body(), p.red_ink)
+                if reason.is_empty() && !m.remote_engine && m.can("plugin_set_enabled") {
+                    diag_btn(mut v, p, "off", "Disable", .Quiet, .Hug, FIELD_H, m.ready(), call_msg("plugin_set_enabled", jo([("id", js(id)), ("enabled", jn(false))])))
+                }
+            } else if !m.remote_engine && m.can("plugin_set_enabled") {
+                switch(mut v, p, "on", active, call_msg("plugin_set_enabled", jo([("id", js(id)), ("enabled", jn(!active))])))
+                v.describe_switch(active)
+            } else {
+                say(mut v, "st", if active { "On" } else { "Off" }, body(), p.dim)
+            }
+            if !m.remote_engine && m.can("plugin_remove") {
+                symbol(mut v, p, "remove", .Trash, p.dim, .Set(.Ask(ask_key.clone())))
+                v.describe_label("Remove $name")
+            }
+        }
+        if failed && !reason.is_empty() {
+            v.row_at("plugin-why", i, ui.Box { pad: ui.Insets { bottom: 6.0 } }) { mut v =>
+                fill_text(mut v, "t", reason, small(), p.amber_ink)
+            }
+        }
+    }
+    if !m.diagx.plugin_error.is_empty() {
+        v.row("plugin-err", ui.Box { pad: ui.Insets { bottom: 6.0 } }) { mut v =>
+            fill_text(mut v, "t", m.diagx.plugin_error, small(), p.red_ink)
+        }
+    }
+    let pend = m.diagx.plugin_pending
+    if pend.is_object() && !m.remote_engine {
+        let pname = isocast.proto.text(pend, "name", isocast.proto.text(pend, "id", "Plugin"))
+        let pver = isocast.proto.text(pend, "version", "")
+        let pdesc = isocast.proto.text(pend, "description", "")
+        let ppath = isocast.proto.text(pend, "path", "")
+        let already = isocast.proto.flag(pend, "already_installed", false)
+        let has_proc = isocast.proto.flag(pend, "has_process", false)
+        let n_filters = isocast.proto.number(pend, "audio_filters", 0)
+        let lines = diag_grant_lines(isocast.proto.get(pend, "grant"))
+        let st = v.style(ui.Style { bg: .Some(p.bar), radius: 5.0, border_w: 1.0, border: .Some(p.line) })
+        v.col("plugin-confirm", ui.Box { gap: 4.0, pad: ui.Insets.all(10.0), style: st }) { mut v =>
+            fill_text(mut v, "title", "Install $pname${if pver.is_empty() { "" } else { " $pver" }}?", strong(), p.ink)
+            if !pdesc.is_empty() { fill_text(mut v, "desc", pdesc, small(), p.dim) }
+            fill_text(mut v, "path", diag_soft_wrap(ppath, 80), mono(), p.dim)
+            if has_proc {
+                fill_text(mut v, "proc", "Runs a background process on this computer.", small_strong(), p.amber_ink)
+            }
+            if n_filters > 0 {
+                fill_text(mut v, "fx", "Includes ${diag_counted(n_filters, "audio filter")}.", small(), p.ink)
+            }
+            if lines.is_empty() {
+                fill_text(mut v, "none", if has_proc { "Requests no extra engine API permissions." } else { "Requests no extra permissions." }, small(), p.dim)
+            } else {
+                for i in 0..lines.len() {
+                    v.row_at("g", i, ui.Box {}) { mut v => fill_text(mut v, "t", lines[i], small(), p.ink) }
+                }
+            }
+            if already { fill_text(mut v, "dup", "Already installed. Remove it first to reinstall.", small(), p.amber_ink) }
+            v.row("acts", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, gap: GAP }) { mut v =>
+                diag_btn(mut v, p, "ok", "Install", .Solid, .Hug, FIELD_H, m.ready() && !m.remote_engine && !already && !asked(m, "plugin_add"), .DiagX(.PluginInstall))
+                button(mut v, p, "no", "Cancel", .Quiet, .Hug, FIELD_H, true, .DiagX(.PluginCancel))
+            }
+        }
+    } else if !m.remote_engine && m.can("plugin_add") && m.can("plugin_inspect") {
+        v.row("plugin-add", ui.Box { h: .Fixed { pt: LINE }, align: .Center, gap: GAP }) { mut v =>
+            diag_btn(mut v, p, "add", if asked(m, "plugin_inspect") { "Reading\u{2026}" } else { "Add plugin\u{2026}" }, .Plain, .Hug, FIELD_H, m.ready() && !asked(m, "plugin_inspect"), .Set(.Folder("diagx:plugin-dir")))
+        }
+    }
+}
+
+// Doctor checks formatting and inline rows (T2).
+
+priv fn diag_check_severity(status: str, p: Pal) -> (str, ui.Color) {
+    match status {
+        "ok" => ("OK", p.green_ink)
+        "problem" => ("Problem", p.red_ink)
+        _ => ("Warning", p.amber_ink)
+    }
+}
+
+priv fn diag_machine_line(mac: std.json.Value) -> str {
+    let chip = isocast.proto.text(mac, "chip", "unknown")
+    let mem = isocast.proto.get(mac, "memory_gb").as_f64() ?? 0.0
+    let cores = isocast.proto.number(mac, "cores", 0)
+    let os = isocast.proto.text(mac, "os", "")
+    let parts: Vec<str> = [chip]
+    if mem > 0.0 { parts.push("${diag_fixed(mem, 0)} GB") }
+    if cores > 0 { parts.push("$cores cores") }
+    if !os.is_empty() { parts.push(os) }
+    std.text.join(parts, " \u{00b7} ")
+}
+
+priv fn diag_check_counts(checks: [std.json.Value]) -> str {
+    let total = checks.len()
+    if total == 0 { return "No checks returned" }
+    let probs = 0u64
+    let warns = 0u64
+    for c in checks {
+        match isocast.proto.text(c, "status", "") {
+            "problem" => probs += 1
+            "ok" => {}
+            _ => warns += 1
+        }
+    }
+    if probs == 0 && warns == 0 { "${diag_counted(total, "check")} passed" }
+    else { "${diag_counted(probs, "problem")} \u{00b7} ${diag_counted(warns, "warning")} \u{00b7} ${diag_counted(total, "check")}" }
+}
+
+priv fn diag_checks_text(m: Model) -> Option<str> {
+    let d = m.told("doctor")
+    if !d.is_object() { return .None }
+    let lines: Vec<str> = []
+    let mac = isocast.proto.get(d, "machine")
+    if mac.is_object() { lines.push(diag_machine_line(mac)) }
+    let checks = rows_of(d, "checks")
+    for c in checks {
+        let raw_name = isocast.proto.text(c, "name", "")
+        let name = if raw_name.starts_with("source: ") { "Source" }
+            else if raw_name.starts_with("live media source: ") { "Live media source" }
+            else { raw_name }
+        let tag = match isocast.proto.text(c, "status", "") { "ok" => "OK", "problem" => "Problem", _ => "Warning" }
+        lines.push("$tag  $name: ${isocast.proto.text(c, "detail", "")}")
+        let fix = isocast.proto.text(c, "fix", "")
+        if !fix.is_empty() { lines.push("    Fix: $fix") }
+    }
+    lines.push(diag_check_counts(checks))
+    let text = diag_scrub_with_devices(m, std.text.join(lines, "\n"))
+    if diag_has_secret_token(text) { .None } else { .Some(text) }
+}
+
+priv fn diag_doctor_rows(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    let d = m.told("doctor")
+    let mac = isocast.proto.get(d, "machine")
+    if mac.is_object() { fact(m, mut v, p, "chip", "Chip", diag_machine_line(mac)) }
+    if !m.set.shows("check") { return }
+    let checks = rows_of(d, "checks")
+    if !m.diagx.doctor_error.is_empty() {
+        v.row("check-err", ui.Box { pad: ui.Insets { left: LABEL_W + GAP, bottom: 4.0 } }) { mut v =>
+            fill_text(mut v, "t", "Couldn't run checks: ${m.diagx.doctor_error}", small(), p.red_ink)
+        }
+    }
+    for i in 0..checks.len() {
+        let c = checks[i]
+        let status = isocast.proto.text(c, "status", "")
+        let (tag, tone) = diag_check_severity(status, p)
+        let detail = diag_clean(isocast.proto.text(c, "detail", ""))
+        let fix = diag_clean(isocast.proto.text(c, "fix", ""))
+        v.row_at("check", i, ui.Box { align: .Center, gap: GAP, pad: ui.Insets.xy(0.0, 5.0) }) { mut v =>
+            v.row("who", ui.Box { w: .Fixed { pt: LABEL_W } }) { mut v =>
+                fill_text(mut v, "t", isocast.proto.text(c, "name", ""), body(), p.dim)
+            }
+            v.col("what", ui.Box { gap: 2.0 }) { mut v =>
+                fill_text(mut v, "d", if status == "ok" { detail } else { "$tag: $detail" }, body(), if status == "ok" { p.green_ink } else { tone })
+                if !fix.is_empty() { fill_text(mut v, "fix", "Fix: $fix", small(), p.ink) }
+            }
+        }
+    }
+    v.row("check-foot", ui.Box { h: .Fixed { pt: LINE }, align: .Center, gap: GAP, pad: ui.Insets { left: LABEL_W + GAP } }) { mut v =>
+        let busy = asked(m, "doctor")
+        diag_btn(mut v, p, "refresh", if busy { "Checking\u{2026}" } else { "Refresh checks" }, .Plain, .Hug, FIELD_H, m.ready() && !busy, .DiagX(.RefreshChecks))
+        if d.is_object() {
+            let copied = m.diagx.copied_tag == "checks"
+            button(mut v, p, "copy", if copied { "Copied" } else { "Copy checks" }, .Quiet, .Hug, FIELD_H, true, .DiagX(.CopyChecks))
+        }
+        button(mut v, p, "open", "Diagnostics\u{2026}", .Quiet, .Hug, FIELD_H, true, .DiagX(.Open("checks")))
+    }
+}
