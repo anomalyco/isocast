@@ -365,7 +365,13 @@ priv fn cover_picture(s: Setup, id: str) -> bool {
             let row = rows.at_view(i) ?? return false
             let files_v = row.get_view("files") ?? return false
             let files = strings(files_v)
-            files.len() == 1 && !files[0].is_empty() && !files[0].ascii_lower_str().ends_with(".wav")
+            files.any { f =>
+                let lo = f.trim().ascii_lower_str()
+                !lo.is_empty() && !lo.ends_with(".wav") && !lo.ends_with(".mp3") &&
+                    !lo.ends_with(".m4a") && !lo.ends_with(".aac") && !lo.ends_with(".aif") &&
+                    !lo.ends_with(".aiff") && !lo.ends_with(".aifc") && !lo.ends_with(".caf") &&
+                    !lo.ends_with(".ogg") && !lo.ends_with(".flac") && !lo.ends_with(".opus")
+            }
         },
         _ => false,
     }
@@ -1119,6 +1125,52 @@ priv fn validate_setup(s: Setup, before: Setup, edit: bool, check_all_scenes: bo
             }
             check_text_settings(mut out, source, "sources.$name", true, prev_src, true)
         }
+        if text(source, "kind", "") == "media" {
+            let name = text(source, "id", "")
+            let prev_src = std.json.Value.Null
+            let has_prev = false
+            if edit {
+                for ps in items(get(before.raw, "sources")) {
+                    if text(ps, "id", "") == name && text(ps, "kind", "") == "media" {
+                        prev_src = ps.clone()
+                        has_prev = true
+                        break
+                    }
+                }
+            }
+            let same_files = has_prev &&
+                source.get_view("files").is_some() == prev_src.get_view("files").is_some() &&
+                get(source, "files") == get(prev_src, "files")
+            if !same_files {
+                let raw_files = get(source, "files")
+                let files = strings(raw_files)
+                if !raw_files.is_null() && (!raw_files.is_array() || raw_files.len() != files.len()) {
+                    issue(mut out, "sources.$name.files", "expected local file names")
+                } else if files.is_empty() {
+                    issue(mut out, "sources.$name.files", "give at least one media file")
+                } else {
+                    for i in 0..files.len() {
+                        if files[i].trim().is_empty() { issue(mut out, "sources.$name.files[$i]", "give the media file") }
+                    }
+                }
+            }
+            let same_speed = has_prev &&
+                source.get_view("speed").is_some() == prev_src.get_view("speed").is_some() &&
+                get(source, "speed") == get(prev_src, "speed")
+            let sp_val = get(source, "speed")
+            if !same_speed && !sp_val.is_null() {
+                let sp = sp_val.as_f64() ?? -1.0
+                if !sp.is_finite() || sp < 0.25 || sp > 4.0 {
+                    issue(mut out, "sources.$name.speed", "must be from 0.25 to 4")
+                }
+            }
+            let same_shuffle = has_prev &&
+                prev_src.get_view("shuffle").is_some() &&
+                get(source, "shuffle") == get(prev_src, "shuffle")
+            if !same_shuffle && source.get_view("shuffle").is_some() {
+                issue(mut out, "sources.$name.shuffle", "\"shuffle\" is not a field of a media source. Its fields: files, loop, restart_on_activate, speed")
+            }
+        }
         if text(source, "kind", "") == "slideshow" {
             let name = text(source, "id", "")
             let files = strings(get(source, "files"))
@@ -1694,4 +1746,90 @@ test "scene filters reject source-only operators and duplicate keys while accept
         let res = try cover_media(parse_setup(doc)?)
         assert res.is_ok() == expect_ok
     }
+}
+
+test "media source validation matches Rust rules and cover_picture accepts multi-file video playlists" {
+    let ok_pl = parse_setup(r#"{"version":1,"name":"t","canvas":{"width":320,"height":180,"fps":30},
+        "sources":[{"id":"pl","kind":"media","files":["/a.mp4","/b.mp4"],"loop":true,"speed":1.5}],
+        "scenes":[{"id":"safe","items":[{"source":"pl"}]}],
+        "cover":{"scene":"safe"},
+        "recording":{"folder":"out","program":{"encoder":{"codec":"h264"}}}}"#)?
+    assert validate(ok_pl).is_empty()
+    assert cover_picture(ok_pl, "pl")
+
+    let empty_files = parse_setup(r#"{"version":1,"name":"t","canvas":{"width":320,"height":180,"fps":30},
+        "sources":[{"id":"pl","kind":"media","files":[]}],
+        "recording":{"folder":"out","program":{"encoder":{"codec":"h264"}}}}"#)?
+    assert validate(empty_files).any { p => p.path == "sources.pl.files" && p.message.contains("at least one") }
+
+    let blank_entry = parse_setup(r#"{"version":1,"name":"t","canvas":{"width":320,"height":180,"fps":30},
+        "sources":[{"id":"pl","kind":"media","files":["/a.mp4","   "]}],
+        "recording":{"folder":"out","program":{"encoder":{"codec":"h264"}}}}"#)?
+    assert validate(blank_entry).any { p => p.path == "sources.pl.files[1]" }
+
+    let bad_speed = parse_setup(r#"{"version":1,"name":"t","canvas":{"width":320,"height":180,"fps":30},
+        "sources":[{"id":"pl","kind":"media","files":["/a.mp4"],"speed":5.0}],
+        "recording":{"folder":"out","program":{"encoder":{"codec":"h264"}}}}"#)?
+    assert validate(bad_speed).any { p => p.path == "sources.pl.speed" && p.message.contains("0.25 to 4") }
+
+    let with_shuffle = parse_setup(r#"{"version":1,"name":"t","canvas":{"width":320,"height":180,"fps":30},
+        "sources":[{"id":"pl","kind":"media","files":["/a.mp4","/b.mp4"],"shuffle":true}],
+        "recording":{"folder":"out","program":{"encoder":{"codec":"h264"}}}}"#)?
+    assert validate(with_shuffle).any { p => p.path == "sources.pl.shuffle" && p.message.contains("not a field") }
+    let with_shuffle_null = parse_setup(r#"{"version":1,"name":"t","canvas":{"width":320,"height":180,"fps":30},
+        "sources":[{"id":"pl","kind":"media","files":["/a.mp4"],"shuffle":null}],
+        "recording":{"folder":"out","program":{"encoder":{"codec":"h264"}}}}"#)?
+    assert validate(with_shuffle_null).any { p => p.path == "sources.pl.shuffle" && p.message.contains("not a field") }
+
+    // Unchanged legacy Blood-saved media values keep loading via validate_edit,
+    // while editing them to a new invalid value is rejected.
+    let legacy = parse_setup(r#"{"version":1,"name":"old","canvas":{"width":320,"height":180,"fps":30},
+        "sources":[
+            {"id":"empty","kind":"media"},
+            {"id":"blank","kind":"media","files":[""]},
+            {"id":"fast","kind":"media","files":["/a.mp4"],"speed":6.0,"shuffle":true},
+            {"id":"snull","kind":"media","files":["/a.mp4"],"shuffle":null}
+        ],
+        "recording":{"folder":"out","program":{"encoder":{"codec":"h264"}}}}"#)?
+    assert validate_edit(legacy, legacy).is_empty()
+    let renamed = from_setup(setup_patch(legacy.raw, parse_json(r#"{"name":"renamed"}"#)?))?
+    assert validate_edit(legacy, renamed).is_empty()
+    let changed_speed = from_setup(setup_patch(legacy.raw, parse_json(r#"{"sources":[{"id":"fast","speed":7.0}]}"#)?))?
+    assert validate_edit(legacy, changed_speed).any { p => p.path == "sources.fast.speed" }
+    let added_bad = from_setup(setup_patch(legacy.raw, parse_json(r#"{"sources":[{"id":"new","kind":"media","files":[]}]}"#)?))?
+    assert validate_edit(legacy, added_bad).any { p => p.path == "sources.new.files" }
+}
+
+test "audio_slot_indices prioritizes non-media and routed media in source order" {
+    let srcs: Vec<std.json.Value> = []
+    for i in 0u64..32 {
+        srcs.push(object([("id", string("m$i")), ("kind", string("media")), ("files", array([string("/a.mp4")]))]))
+    }
+    srcs.push(object([("id", string("mic")), ("kind", string("microphone"))]))
+    let doc = object([
+        ("version", value(1u64)), ("name", string("s")),
+        ("canvas", object([("width", value(320u32)), ("height", value(180u32)), ("fps", value(30u32))])),
+        ("sources", array(srcs)),
+        ("recording", object([("folder", string("out")), ("program", object([
+            ("encoder", object([("codec", string("h264"))])),
+            ("audio", array([string("m31"), string("mic")])),
+        ]))])),
+    ])
+    let setup = from_setup(doc)?
+    assert non_media_audio_slots(setup) == 1
+    assert required_audio_slots(setup) == 2
+    let chosen = audio_slot_indices(setup)
+    assert chosen.len() == 32 && chosen.contains(32u64) && chosen.contains(31u64) && !chosen.contains(30u64)
+    assert dropped_routed_media(setup).is_empty()
+
+    // Routing all 32 media + 1 mic exceeds 32 and flags m31 as dropped.
+    let all_aud: Vec<std.json.Value> = [string("mic")]
+    for i in 0u64..32 { all_aud.push(string("m$i")) }
+    let full = from_setup(setup_patch(doc, object([
+        ("recording", object([("program", object([("audio", array(all_aud))]))])),
+    ])))?
+    assert required_audio_slots(full) == 33
+    let dropped = dropped_routed_media(full)
+    assert dropped.len() == 1 && dropped.contains("m31")
+    assert audio_slot_indices(full).contains(32u64)
 }

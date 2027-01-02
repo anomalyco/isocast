@@ -1,0 +1,564 @@
+/// SVG path representation, complete `d` grammar parser, W3C F.6.5/F.6.6
+/// elliptical arc-to-cubic conversion, and basic shape path builders.
+namespace svg
+
+priv const MAX_PATH_COMMANDS: u64 = 1_048_576
+// Parsing stops this far below `MAX_PATH_COMMANDS`; one resumed arc appends at most five commands.
+priv const PATH_COMMAND_RESERVE: u64 = 8
+
+@derive(Copy, Eq)
+pub enum PathCmd {
+    Move { x: f64, y: f64 },
+    Line { x: f64, y: f64 },
+    Quad { cx: f64, cy: f64, x: f64, y: f64 },
+    Cubic { c1x: f64, c1y: f64, c2x: f64, c2y: f64, x: f64, y: f64 },
+    Close,
+}
+
+@derive(Copy)
+pub struct BBox {
+    pub valid: bool,
+    pub min_x: f64,
+    pub min_y: f64,
+    pub max_x: f64,
+    pub max_y: f64,
+}
+
+pub fn bbox_empty() -> BBox {
+    BBox { valid: false, min_x: 0.0, min_y: 0.0, max_x: 0.0, max_y: 0.0 }
+}
+
+@inline
+pub fn bbox_include(mut b: BBox, x: f64, y: f64) {
+    if !x.is_finite() || !y.is_finite() { return }
+    if !b.valid {
+        b.valid = true
+        b.min_x = x
+        b.min_y = y
+        b.max_x = x
+        b.max_y = y
+    } else {
+        if x < b.min_x { b.min_x = x }
+        if y < b.min_y { b.min_y = y }
+        if x > b.max_x { b.max_x = x }
+        if y > b.max_y { b.max_y = y }
+    }
+}
+
+pub struct PathBuf {
+    pub cmds: Vec<PathCmd>,
+}
+
+pub fn path_buf_new(cap: u64) -> PathBuf {
+    PathBuf { cmds: Vec.with_capacity<PathCmd>(cap) }
+}
+
+@inline
+pub fn PathBuf.clear(mut p: PathBuf) { p.cmds.clear() }
+
+@inline
+pub fn PathBuf.is_empty(p: PathBuf) -> bool { p.cmds.len() == 0 }
+
+@inline
+pub fn PathBuf.move_to(mut p: PathBuf, x: f64, y: f64) {
+    p.cmds.push(.Move { x, y })
+}
+
+@inline
+pub fn PathBuf.line_to(mut p: PathBuf, x: f64, y: f64) {
+    p.cmds.push(.Line { x, y })
+}
+
+@inline
+pub fn PathBuf.quad_to(mut p: PathBuf, cx: f64, cy: f64, x: f64, y: f64) {
+    p.cmds.push(.Quad { cx, cy, x, y })
+}
+
+@inline
+pub fn PathBuf.cubic_to(mut p: PathBuf, c1x: f64, c1y: f64, c2x: f64, c2y: f64, x: f64, y: f64) {
+    p.cmds.push(.Cubic { c1x, c1y, c2x, c2y, x, y })
+}
+
+@inline
+pub fn PathBuf.close(mut p: PathBuf) {
+    p.cmds.push(.Close)
+}
+
+/// Evaluates a 1D quadratic Bezier at `t` via de Casteljau interpolation.
+@inline
+priv fn eval_quad_1d(p0: f64, p1: f64, p2: f64, t: f64) -> f64 {
+    let mt = 1.0 - t
+    let a = mt * p0 + t * p1
+    let b = mt * p1 + t * p2
+    mt * a + t * b
+}
+
+/// Evaluates a 1D cubic Bezier at `t` via de Casteljau interpolation.
+@inline
+priv fn eval_cubic_1d(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> f64 {
+    let mt = 1.0 - t
+    let a = mt * p0 + t * p1
+    let b = mt * p1 + t * p2
+    let c = mt * p2 + t * p3
+    eval_quad_1d(a, b, c, t)
+}
+
+@inline
+priv fn bbox_extend_axis(mut lo: f64, mut hi: f64, v: f64) {
+    if !v.is_finite() { return }
+    if v < lo { lo = v }
+    if v > hi { hi = v }
+}
+
+/// Extends `[lo, hi]` with the interior extremum of a 1D quadratic Bezier (overflow-safe).
+priv fn quad_bounds_1d(p0: f64, p1: f64, p2: f64, mut lo: f64, mut hi: f64) {
+    if !p0.is_finite() || !p1.is_finite() || !p2.is_finite() { return }
+    if (p1 >= p0 && p1 <= p2) || (p1 >= p2 && p1 <= p0) { return }
+    let m01 = std.f64.max(std.f64.abs(p0), std.f64.abs(p1))
+    let scale = std.f64.max(m01, std.f64.abs(p2))
+    if scale == 0.0 || !scale.is_finite() { return }
+    let s0 = p0 / scale
+    let s1 = p1 / scale
+    let s2 = p2 / scale
+    let num = s0 - s1
+    let den = num + (s2 - s1)
+    if den == 0.0 || !den.is_finite() { return }
+    let t = num / den
+    if t > 0.0 && t < 1.0 {
+        bbox_extend_axis(mut lo, mut hi, eval_quad_1d(s0, s1, s2, t) * scale)
+    }
+}
+
+/// Extends `[lo, hi]` with the interior extrema of a 1D cubic Bezier (overflow-safe).
+priv fn cubic_bounds_1d(p0: f64, p1: f64, p2: f64, p3: f64, mut lo: f64, mut hi: f64) {
+    if !p0.is_finite() || !p1.is_finite() || !p2.is_finite() || !p3.is_finite() { return }
+    let end_lo = if p0 < p3 { p0 } else { p3 }
+    let end_hi = if p0 > p3 { p0 } else { p3 }
+    if p1 >= end_lo && p1 <= end_hi && p2 >= end_lo && p2 <= end_hi { return }
+    let m01 = std.f64.max(std.f64.abs(p0), std.f64.abs(p1))
+    let m23 = std.f64.max(std.f64.abs(p2), std.f64.abs(p3))
+    let scale = std.f64.max(m01, m23)
+    if scale == 0.0 || !scale.is_finite() { return }
+    let s0 = p0 / scale
+    let s1 = p1 / scale
+    let s2 = p2 / scale
+    let s3 = p3 / scale
+    let d0 = s1 - s0
+    let d1 = s2 - s1
+    let d2 = s3 - s2
+    let a = d0 - 2.0 * d1 + d2
+    let b = d1 - d0
+    let c = d0
+    if std.f64.abs(a) <= 1e-15 {
+        if std.f64.abs(b) > 1e-15 {
+            let t = -c / (2.0 * b)
+            if t > 0.0 && t < 1.0 {
+                bbox_extend_axis(mut lo, mut hi, eval_cubic_1d(s0, s1, s2, s3, t) * scale)
+            }
+        }
+        return
+    }
+    let disc = b * b - a * c
+    if disc < 0.0 || !disc.is_finite() { return }
+    let sq = std.f64.sqrt(disc)
+    let q = if b >= 0.0 { -(b + sq) } else { sq - b }
+    if q == 0.0 { return }
+    let t1 = q / a
+    if t1 > 0.0 && t1 < 1.0 {
+        bbox_extend_axis(mut lo, mut hi, eval_cubic_1d(s0, s1, s2, s3, t1) * scale)
+    }
+    let t2 = c / q
+    if t2 > 0.0 && t2 < 1.0 {
+        bbox_extend_axis(mut lo, mut hi, eval_cubic_1d(s0, s1, s2, s3, t2) * scale)
+    }
+}
+
+/// Computes the tight bounding box of `p` in user space using exact Bezier extrema.
+pub fn path_bbox(p: PathBuf) -> BBox {
+    let b = bbox_empty()
+    let cx = 0.0
+    let cy = 0.0
+    let sx = 0.0
+    let sy = 0.0
+    let has_cur = false
+    for cmd in p.cmds {
+        match cmd {
+            .Move { x, y } => {
+                bbox_include(mut b, x, y)
+                cx = x
+                cy = y
+                sx = x
+                sy = y
+                has_cur = true
+            }
+            .Line { x, y } => {
+                bbox_include(mut b, x, y)
+                cx = x
+                cy = y
+                has_cur = true
+            }
+            .Quad { cx: qx, cy: qy, x, y } => {
+                bbox_include(mut b, x, y)
+                if has_cur && b.valid {
+                    quad_bounds_1d(cx, qx, x, mut b.min_x, mut b.max_x)
+                    quad_bounds_1d(cy, qy, y, mut b.min_y, mut b.max_y)
+                }
+                cx = x
+                cy = y
+                has_cur = true
+            }
+            .Cubic { c1x, c1y, c2x, c2y, x, y } => {
+                bbox_include(mut b, x, y)
+                if has_cur && b.valid {
+                    cubic_bounds_1d(cx, c1x, c2x, x, mut b.min_x, mut b.max_x)
+                    cubic_bounds_1d(cy, c1y, c2y, y, mut b.min_y, mut b.max_y)
+                }
+                cx = x
+                cy = y
+                has_cur = true
+            }
+            .Close => {
+                if has_cur {
+                    cx = sx
+                    cy = sy
+                }
+            }
+        }
+    }
+    b
+}
+
+/// Parses an SVG arc flag (`0` or `1`), allowing compact adjacent flags like `0110`.
+@inline
+priv fn read_flag(data: [u8], pos: u64, end: u64) -> Option<(bool, u64)> {
+    let i = skip_ws_comma(data, pos, end)
+    if i >= end { return .None }
+    let b = data[i]
+    if b == '0' {
+        .Some((false, i + 1))
+    } else if b == '1' {
+        .Some((true, i + 1))
+    } else {
+        .None
+    }
+}
+
+@inline
+priv fn read_num(data: [u8], pos: u64, end: u64) -> Option<(f64, u64)> {
+    let i = skip_ws_comma(data, pos, end)
+    parse_f64_at(data, i, end)
+}
+
+@inline
+priv fn is_cmd_letter(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+@inline
+priv fn read_pt(data: [u8], mut i: u64, end: u64, rel: bool, cx: f64, cy: f64) -> Option<(f64, f64)> {
+    let .Some(px) = read_num(data, i, end) else { return .None }
+    let .Some(py) = read_num(data, px.1, end) else { return .None }
+    i = py.1
+    let x = if rel { cx + px.0 } else { px.0 }
+    let y = if rel { cy + py.0 } else { py.0 }
+    .Some((x, y))
+}
+
+@inline
+priv fn reflect_pt(active: bool, cx: f64, cy: f64, px: f64, py: f64) -> (f64, f64) {
+    if active { (2.0 * cx - px, 2.0 * cy - py) } else { (cx, cy) }
+}
+
+@inline
+priv fn resume_subpath(mut out: PathBuf, mut after_close: bool, sx: f64, sy: f64) {
+    if after_close { out.move_to(sx, sy); after_close = false }
+}
+
+/// Parses an SVG 1.1 path `d` attribute into `out` (clearing `out` first). Like a syntax error,
+/// reaching `MAX_PATH_COMMANDS` keeps the commands parsed so far and ignores the rest.
+@overflow(wrap)
+pub fn parse_path_d(data: [u8], s: Span, mut out: PathBuf) {
+    out.clear()
+    let i = s.start
+    let end = s.end
+    let cmd: u8 = 0
+    let cx: f64 = 0.0; let cy: f64 = 0.0
+    let sx: f64 = 0.0; let sy: f64 = 0.0
+    let prev_cpx: f64 = 0.0; let prev_cpy: f64 = 0.0
+    let prev_kind: u8 = 0
+    let after_close = false
+
+    while i < end && out.cmds.len() < MAX_PATH_COMMANDS - PATH_COMMAND_RESERVE {
+        i = skip_ws_comma(data, i, end)
+        if i >= end { break }
+        if is_cmd_letter(data[i]) {
+            cmd = data[i]
+            i += 1
+        } else if cmd == 0 {
+            break
+        }
+
+        if cmd == 'Z' || cmd == 'z' {
+            if out.cmds.is_empty() || !(out.cmds[out.cmds.len() - 1u64] is .Close) { out.close() }
+            cx = sx; cy = sy
+            prev_kind = 0; cmd = 0; after_close = true
+        } else if cmd == 'M' || cmd == 'm' {
+            let rel = cmd == 'm'
+            let .Some((nx, ny)) = read_pt(data, mut i, end, rel, cx, cy) else { break }
+            cmd = if rel { 'l' } else { 'L' }
+            if !nx.is_finite() || !ny.is_finite() { break }
+            cx = nx; cy = ny; sx = nx; sy = ny
+            after_close = false
+            out.move_to(cx, cy)
+            prev_kind = 0
+        } else if cmd == 'L' || cmd == 'l' {
+            let .Some((nx, ny)) = read_pt(data, mut i, end, cmd == 'l', cx, cy) else { break }
+            if !nx.is_finite() || !ny.is_finite() { break }
+            cx = nx; cy = ny
+            resume_subpath(mut out, mut after_close, sx, sy)
+            out.line_to(cx, cy)
+            prev_kind = 0
+        } else if cmd == 'H' || cmd == 'h' || cmd == 'V' || cmd == 'v' {
+            let .Some(pv) = read_num(data, i, end) else { break }
+            i = pv.1
+            let is_h = cmd == 'H' || cmd == 'h'
+            let nv = if cmd == 'h' { cx + pv.0 } else if cmd == 'v' { cy + pv.0 } else { pv.0 }
+            if !nv.is_finite() { break }
+            if is_h { cx = nv } else { cy = nv }
+            resume_subpath(mut out, mut after_close, sx, sy)
+            out.line_to(cx, cy)
+            prev_kind = 0
+        } else if cmd == 'C' || cmd == 'c' || cmd == 'S' || cmd == 's' {
+            let rel = cmd == 'c' || cmd == 's'
+            let (x1, y1) = if cmd == 'C' || cmd == 'c' {
+                let .Some(p1) = read_pt(data, mut i, end, rel, cx, cy) else { break }
+                p1
+            } else {
+                reflect_pt(prev_kind == 1, cx, cy, prev_cpx, prev_cpy)
+            }
+            let .Some((x2, y2)) = read_pt(data, mut i, end, rel, cx, cy) else { break }
+            let .Some((nx, ny)) = read_pt(data, mut i, end, rel, cx, cy) else { break }
+            if !x1.is_finite() || !y1.is_finite() || !x2.is_finite() || !y2.is_finite() || !nx.is_finite() || !ny.is_finite() { break }
+            resume_subpath(mut out, mut after_close, sx, sy)
+            out.cubic_to(x1, y1, x2, y2, nx, ny)
+            prev_cpx = x2; prev_cpy = y2; prev_kind = 1
+            cx = nx; cy = ny
+        } else if cmd == 'Q' || cmd == 'q' || cmd == 'T' || cmd == 't' {
+            let rel = cmd == 'q' || cmd == 't'
+            let (qx, qy) = if cmd == 'Q' || cmd == 'q' {
+                let .Some(p1) = read_pt(data, mut i, end, rel, cx, cy) else { break }
+                p1
+            } else {
+                reflect_pt(prev_kind == 2, cx, cy, prev_cpx, prev_cpy)
+            }
+            let .Some((nx, ny)) = read_pt(data, mut i, end, rel, cx, cy) else { break }
+            if !qx.is_finite() || !qy.is_finite() || !nx.is_finite() || !ny.is_finite() { break }
+            resume_subpath(mut out, mut after_close, sx, sy)
+            out.quad_to(qx, qy, nx, ny)
+            prev_cpx = qx; prev_cpy = qy; prev_kind = 2
+            cx = nx; cy = ny
+        } else if cmd == 'A' || cmd == 'a' {
+            let .Some(prx) = read_num(data, i, end) else { break }
+            let .Some(pry) = read_num(data, prx.1, end) else { break }
+            let .Some(prot) = read_num(data, pry.1, end) else { break }
+            let .Some(plarge) = read_flag(data, prot.1, end) else { break }
+            let .Some(psweep) = read_flag(data, plarge.1, end) else { break }
+            i = psweep.1
+            let .Some((nx, ny)) = read_pt(data, mut i, end, cmd == 'a', cx, cy) else { break }
+            if !nx.is_finite() || !ny.is_finite() { break }
+            resume_subpath(mut out, mut after_close, sx, sy)
+            arc_to_cubics(mut out, cx, cy, prx.0, pry.0, prot.0, plarge.0, psweep.0, nx, ny)
+            prev_kind = 0
+            cx = nx; cy = ny
+        } else {
+            break
+        }
+    }
+}
+
+priv fn vec_angle(ux: f64, uy: f64, vx: f64, vy: f64) -> f64 {
+    let dot = ux * vx + uy * vy
+    let len = std.f64.sqrt((ux * ux + uy * uy) * (vx * vx + vy * vy))
+    if !len.is_finite() || len < 1e-18 { return 0.0 }
+    let ratio = clamp_f64(dot / len, -1.0, 1.0)
+    let ang = std.f64.acos(ratio)
+    if ux * vy - uy * vx < 0.0 { -ang } else { ang }
+}
+
+/// Converts an SVG elliptical arc to cubic Beziers via W3C SVG 1.1 F.6.5/F.6.6.
+priv fn arc_to_cubics(
+    mut out: PathBuf,
+    x1: f64,
+    y1: f64,
+    rx_in: f64,
+    ry_in: f64,
+    x_rot_deg: f64,
+    large_arc: bool,
+    sweep: bool,
+    x2: f64,
+    y2: f64,
+) {
+    if !x1.is_finite() || !y1.is_finite() || !rx_in.is_finite() || !ry_in.is_finite() ||
+       !x_rot_deg.is_finite() || !x2.is_finite() || !y2.is_finite() {
+        return
+    }
+    if std.f64.abs(x1 - x2) < 1e-12 && std.f64.abs(y1 - y2) < 1e-12 { return }
+    let rx = std.f64.abs(rx_in)
+    let ry = std.f64.abs(ry_in)
+    if rx < 1e-12 || ry < 1e-12 {
+        out.line_to(x2, y2)
+        return
+    }
+    let phi = x_rot_deg * (std.f64.PI / 180.0)
+    let cosphi = std.f64.cos(phi)
+    let sinphi = std.f64.sin(phi)
+    let dx2 = (x1 - x2) * 0.5
+    let dy2 = (y1 - y2) * 0.5
+    let x1p = cosphi * dx2 + sinphi * dy2
+    let y1p = -sinphi * dx2 + cosphi * dy2
+    let ux0 = x1p / rx
+    let uy0 = y1p / ry
+    let lam = ux0 * ux0 + uy0 * uy0
+    if !(lam > 0.0) || !lam.is_finite() {
+        out.line_to(x2, y2)
+        return
+    }
+    let sq: f64 = 0.0
+    if lam > 1.0 {
+        let s = std.f64.sqrt(lam)
+        rx *= s
+        ry *= s
+        if !rx.is_finite() || !ry.is_finite() {
+            out.line_to(x2, y2)
+            return
+        }
+    } else if lam < 1.0 {
+        let ratio = (1.0 - lam) / lam
+        if !ratio.is_finite() {
+            out.line_to(x2, y2)
+            return
+        }
+        if ratio > 0.0 { sq = std.f64.sqrt(ratio) }
+    }
+    if large_arc == sweep { sq = -sq }
+    // Group the dimensionless factor first (|sq * uy0|, |sq * ux0| < 1 for 0 < lam < 1)
+    // to avoid intermediate sq * rx overflow and rx * uy0 underflow.
+    let cxp = if sq == 0.0 { 0.0 } else { (sq * uy0) * rx }
+    let cyp = if sq == 0.0 { 0.0 } else { -((sq * ux0) * ry) }
+    let cx = cosphi * cxp - sinphi * cyp + (x1 + x2) * 0.5
+    let cy = sinphi * cxp + cosphi * cyp + (y1 + y2) * 0.5
+
+    let ux = (x1p - cxp) / rx
+    let uy = (y1p - cyp) / ry
+    let vx = (-x1p - cxp) / rx
+    let vy = (-y1p - cyp) / ry
+    let theta1 = vec_angle(1.0, 0.0, ux, uy)
+    let dtheta = vec_angle(ux, uy, vx, vy)
+    if !sweep && dtheta > 0.0 {
+        dtheta -= std.f64.TAU
+    } else if sweep && dtheta < 0.0 {
+        dtheta += std.f64.TAU
+    }
+    if dtheta == 0.0 {
+        if !large_arc {
+            out.line_to(x2, y2)
+            return
+        }
+        dtheta = if sweep { std.f64.TAU } else { -std.f64.TAU }
+    }
+    if !dtheta.is_finite() || !theta1.is_finite() || !cx.is_finite() || !cy.is_finite() || !rx.is_finite() || !ry.is_finite() {
+        out.line_to(x2, y2)
+        return
+    }
+
+    let segs_f = std.f64.ceil(std.f64.abs(dtheta) / (std.f64.PI * 0.5))
+    let segs = if !(segs_f >= 1.0) { 1u64 } else if segs_f > 4.0 { 4u64 } else { segs_f.to_u64() }
+    let delta = dtheta / segs.to_f64()
+    let alpha = (4.0 / 3.0) * std.f64.tan(delta * 0.25)
+
+    let saved = out.cmds.len()
+    for k in 0..segs {
+        let t0 = theta1 + k.to_f64() * delta
+        let t1 = t0 + delta
+        let ct0 = std.f64.cos(t0)
+        let st0 = std.f64.sin(t0)
+        let ct1 = std.f64.cos(t1)
+        let st1 = std.f64.sin(t1)
+        let q1x = ct0 - alpha * st0
+        let q1y = st0 + alpha * ct0
+        let q2x = ct1 + alpha * st1
+        let q2y = st1 - alpha * ct1
+        let c1x = cx + cosphi * rx * q1x - sinphi * ry * q1y
+        let c1y = cy + sinphi * rx * q1x + cosphi * ry * q1y
+        let c2x = cx + cosphi * rx * q2x - sinphi * ry * q2y
+        let c2y = cy + sinphi * rx * q2x + cosphi * ry * q2y
+        let ex = if k + 1 == segs { x2 } else { cx + cosphi * rx * ct1 - sinphi * ry * st1 }
+        let ey = if k + 1 == segs { y2 } else { cy + sinphi * rx * ct1 + cosphi * ry * st1 }
+        if !c1x.is_finite() || !c1y.is_finite() || !c2x.is_finite() || !c2y.is_finite() || !ex.is_finite() || !ey.is_finite() {
+            out.cmds.truncate(saved)
+            out.line_to(x2, y2)
+            return
+        }
+        out.cubic_to(c1x, c1y, c2x, c2y, ex, ey)
+    }
+}
+
+priv const KAPPA: f64 = 0.5522847498307936
+
+pub fn build_rect_path(mut out: PathBuf, x: f64, y: f64, w: f64, h: f64, rx_in: f64, ry_in: f64) {
+    out.clear()
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 || !(x + w).is_finite() || !(y + h).is_finite() { return }
+    let rx = clamp_f64(rx_in, 0.0, w * 0.5)
+    let ry = clamp_f64(ry_in, 0.0, h * 0.5)
+    if rx <= 1e-9 || ry <= 1e-9 {
+        out.move_to(x, y)
+        out.line_to(x + w, y)
+        out.line_to(x + w, y + h)
+        out.line_to(x, y + h)
+        out.close()
+        return
+    }
+    let kx = rx * KAPPA
+    let ky = ry * KAPPA
+    out.move_to(x + rx, y)
+    out.line_to(x + w - rx, y)
+    out.cubic_to(x + w - rx + kx, y, x + w, y + ry - ky, x + w, y + ry)
+    out.line_to(x + w, y + h - ry)
+    out.cubic_to(x + w, y + h - ry + ky, x + w - rx + kx, y + h, x + w - rx, y + h)
+    out.line_to(x + rx, y + h)
+    out.cubic_to(x + rx - kx, y + h, x, y + h - ry + ky, x, y + h - ry)
+    out.line_to(x, y + ry)
+    out.cubic_to(x, y + ry - ky, x + rx - kx, y, x + rx, y)
+    out.close()
+}
+
+pub fn build_ellipse_path(mut out: PathBuf, cx: f64, cy: f64, rx: f64, ry: f64) {
+    out.clear()
+    if !cx.is_finite() || !cy.is_finite() || !rx.is_finite() || !ry.is_finite() || rx <= 0.0 || ry <= 0.0 || !(cx + rx).is_finite() || !(cx - rx).is_finite() || !(cy + ry).is_finite() || !(cy - ry).is_finite() { return }
+    let kx = rx * KAPPA
+    let ky = ry * KAPPA
+    out.move_to(cx + rx, cy)
+    out.cubic_to(cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry)
+    out.cubic_to(cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy)
+    out.cubic_to(cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry)
+    out.cubic_to(cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy)
+    out.close()
+}
+
+pub fn build_points_path(data: [u8], s: Span, closed: bool, mut out: PathBuf) {
+    out.clear()
+    let i = s.start
+    let first = true
+    while i < s.end && out.cmds.len() < MAX_PATH_COMMANDS - PATH_COMMAND_RESERVE {
+        let .Some(px) = read_num(data, i, s.end) else { break }
+        let .Some(py) = read_num(data, px.1, s.end) else { break }
+        i = py.1
+        if first {
+            out.move_to(px.0, py.0)
+            first = false
+        } else {
+            out.line_to(px.0, py.0)
+        }
+    }
+    if !first && closed { out.close() }
+}

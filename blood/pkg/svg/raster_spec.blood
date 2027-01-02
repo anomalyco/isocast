@@ -1,0 +1,351 @@
+namespace svg
+
+test "unpremultiplication rounds and saturates every channel and alpha pair" {
+    for i in 0..256 {
+        let a = i.to_u32()
+        for j in 0..256 {
+            let c = j.to_u32()
+            let v = if a == 0 { 0 } else { std.num.min((c * 255 + a / 2) / a, 255) }
+            assert unpremul_word((a << 24) | c * 0x010101) == ((a << 24) | v * 0x010101)
+        }
+    }
+}
+
+test "canvas conversion handles uniform, overflowing and mixed lanes plus a scalar tail" {
+    let canvas = canvas_try_new(26, 1)?
+    for byte in canvas.pixels { assert byte == 0 }
+    let alpha: [u8; 8] = [0, 1, 127, 254, 255, 8, 32, 64]
+    for i in 0..26 {
+        let a: u8 = if i < 8 { 128 } else if i < 16 { 2 } else { alpha[i % 8] }
+        canvas.pixels[i * 4] = 5 + i.to_u8()
+        canvas.pixels[i * 4 + 1] = 64
+        canvas.pixels[i * 4 + 2] = 91
+        canvas.pixels[i * 4 + 3] = a
+    }
+    let before = canvas.pixels.clone()
+    let out = Vec.filled<u8>(128, 123)
+    for _ in 0..2 {
+        out[0] = 0
+        canvas_to_rgba8(canvas, mut out)
+        assert out.len() == 104
+        for x in 0..26 {
+            assert std.bytes.load_u32_le(out, x * 4) == unpremul_word(canvas_pixel(canvas, x, 0))
+        }
+        assert canvas.pixels == before
+    }
+    let image = canvas_into_surface(move canvas)
+    assert image.width == 26
+    assert image.height == 1
+    assert image.pixels == out
+}
+
+test "solid spans match scalar source over and leave both guards unchanged" {
+    let alphas: [u8; 6] = [0, 1, 127, 128, 254, 255]
+    let bytes: [u8; 112] = [0; 112]
+    let words: [u32; 28] = [0; 28]
+    for block in 0..32 {
+        for i in 0..28 {
+            let da = ((block * 8 + i) % 256).to_u8()
+            words[i] = pack_premul_rgba(rgba(255, 192, 83, da))
+        }
+        for a in alphas {
+            let src = pack_premul_rgba(rgba(255, 42, 157, a))
+            for n in 0..26 {
+                for i in 0..28 { std.bytes.store_u32_le_slice(mut bytes, i * 4, words[i]) }
+                composite_solid_span_slice(mut bytes, 4, 1, n + 1, src)
+                for i in 0..28 {
+                    let dst = words[i]
+                    let want = if i < 2 || i >= n + 2 || a == 0 { dst } else if a == 255 { src }
+                        else { blend_over_inv(dst, src, 255 - a.to_u32()) }
+                    assert std.bytes.load_u32_le(bytes, i * 4) == want
+                }
+            }
+        }
+    }
+}
+
+test "invalid scan ranges, wrapped offsets and zero effective alpha leave storage alone" {
+    let delta: [i32; 20] = [0; 20]
+    for slice in [delta[0..4], delta[0..20]] {
+        assert scan_zero_delta(slice, 3, 2) == 3
+        assert scan_zero_delta(slice, 2, 2) == 2
+        assert scan_zero_delta(slice, 1, slice.len() + 1) == 1
+    }
+    let bytes: [u8; 4] = [1, 2, 3, 4]
+    let x: u64 = 1 << 62
+    composite_solid_span_slice(mut bytes, 0, x, x + 1, BLUE)
+    composite_solid_span_slice(mut bytes, std.u64.MAX - 2, 0, 1, RED)
+    write_grad_px(mut bytes, 0, 0x01FF_00FF, 1, false)
+    assert std.bytes.load_u32_le(bytes, 0) == 0x0403_0201
+}
+
+test "analytic coverage matches half pixels, quarter pixels and a diagonal triangle" {
+    let half = scene("<rect x='.5' y='.5' width='2' height='2' fill='red'/>", 3, 3)?
+    assert pixel(half, 0, 0) == 0x4000_00FF
+    assert pixel(half, 1, 0) == 0x8000_00FF
+    assert pixel(half, 1, 1) == RED
+    assert pixel(half, 2, 2) == 0x4000_00FF
+    let triangle = scene("<path d='M0 0H4L0 4'/>", 4, 4)?
+    for y in 0..4 {
+        for x in 0..4 {
+            let a: u32 = if x + y < 3 { 255 } else if x + y == 3 { 128 } else { 0 }
+            assert pixel(triangle, x, y) == a << 24
+        }
+    }
+}
+
+test "fill rules distinguish nested winding directions and implicitly close open contours" {
+    let outer = "M0 0H6V6H0"
+    let same = "${outer}M1 1H5V5H1"
+    let opposite = "${outer}M1 1V5H5V1"
+    for rule in ["nonzero", "evenodd"] {
+        let head = "<g fill-rule='${rule}'><path fill-rule='inherit'"
+        let ring = scene("${head} d='${opposite}'/></g>", 6, 6)?
+        assert pixel(ring, 0, 2) == BLACK
+        assert pixel(ring, 2, 2) == 0
+        let nested = scene("${head} d='${same}'/></g>", 6, 6)?
+        let center: u32 = if rule == "nonzero" { BLACK } else { 0 }
+        assert pixel(nested, 2, 2) == center
+    }
+}
+
+test "offscreen edges preserve winding across the viewport without leaking to later fills" {
+    let p = path_data("M-1e200-1e200H1e200V1e200H-1e200Z")
+    let canvas = canvas_try_new(19, 2)?
+    let sc = raster_scratch_new(0, 0)
+    raster_fill_solid(mut canvas, p, tf_identity(), .NonZero, RED, mut sc)
+    assert sc.min_y == 0
+    assert sc.max_y == 2
+    for d in ["M-8 0H-1V9H-8Z", "M20 0H24V4H20Z", "M0-8H40V-1H0Z", "M0 3H20V4H0Z"] {
+        let outside = path_data(d)
+        raster_fill_solid(mut canvas, outside, tf_identity(), .NonZero, BLUE, mut sc)
+    }
+    let image = canvas_into_surface(move canvas)
+    for x in 0..19 {
+        assert pixel(image, x, 0) == RED
+        assert pixel(image, x, 1) == RED
+    }
+}
+
+test "a nonfinite transformed command abandons every scanline and leaves scratch reusable" {
+    let canvas = canvas_try_new(3, 3)?
+    let sc = raster_scratch_new(1, 1)
+    let tf = tf_scale(1e10, 1.0)
+    let p = path_data("M1 0H2V3H1Z")
+    for tail in ["M1e308 1", "L1e308 1", "Q1e308 0 1 1", "C1 1 1e308 0 1 1"] {
+        canvas_clear(mut canvas, 0)
+        let bad = path_data("M0 0V3H1e-10V1H2e-10V3${tail}")
+        assert !path_transformed_finite(bad, tf)
+        raster_fill_solid(mut canvas, bad, tf, .EvenOdd, RED, mut sc)
+        assert sc.edges.is_empty()
+        for head in sc.heads { assert head == EDGE_NONE }
+        for b in canvas.pixels { assert b == 0 }
+        raster_fill_solid(mut canvas, p, tf_identity(), .NonZero, BLUE, mut sc)
+        for y in 0..3 { assert canvas_pixel(canvas, 1, y) == BLUE }
+    }
+    let clip = ClipRect { x0: 0, y0: 0, x1: 3, y1: 3 }
+    assert sc.min_y < sc.max_y
+    assert prepare_clipped_edges(canvas, path_buf_new(0), tf, clip, mut sc) is .None
+    assert sc.min_y >= sc.max_y
+}
+
+test "new contours resume at the previous start after a direct close" {
+    let p = path_data("M2 2H4V4Z")
+    p.line_to(0.0, 2.0)
+    p.line_to(0.0, 0.0)
+    p.close()
+    let sc = raster_scratch_new(0, 0)
+    let canvas = canvas_try_new(4, 4)?
+    raster_fill_solid(mut canvas, p, tf_identity(), .NonZero, RED, mut sc)
+    assert canvas_pixel(canvas, 0, 1) == RED
+    assert canvas_pixel(canvas, 3, 2) == RED
+    assert canvas_pixel(canvas, 1, 0) == 0
+}
+
+test "scanline storage grows past the initial sixty-four rows" {
+    // #6093
+    let image = scene("<rect x='65' y='65' width='15' height='15'/>", 80, 80)?
+    assert pixel(image, 79, 79) == BLACK
+    assert pixel(image, 65, 64) == 0
+}
+
+test "zero or undersized canvas backing stores skip both solid and gradient fills" {
+    let p = path_data("M0 0H4V4H0Z")
+    let sc = raster_scratch_new(0, 0)
+    let shader = grad_shader_new()
+    assert prepare_linear_gradient(ramp(), tf_identity(), path_bbox(p), 1.0, mut shader)
+    let sizes: [(u64, u64); 4] = [(0, 1), (1, 0), (2, 1), (std.u64.MAX, std.u64.MAX)]
+    for (width, height) in sizes {
+        let canvas = Canvas { width, height, pixels: [9, 8, 7, 6] }
+        raster_fill_solid(mut canvas, p, tf_identity(), .NonZero, BLUE, mut sc)
+        raster_fill_gradient(mut canvas, p, tf_identity(), .NonZero, shader, mut sc)
+        assert canvas_pixel(canvas, 0, 0) == 0x0607_0809
+    }
+}
+
+test "source over scales premultiplied layers once and clips to the shorter buffer" {
+    let dst = canvas_try_new(20, 1)?
+    let src = canvas_try_new(19, 1)?
+    canvas_clear(mut dst, BLUE)
+    canvas_clear(mut src, RED)
+    composite_layer(mut dst, src, 0.0)
+    assert canvas_pixel(dst, 0, 0) == BLUE
+    composite_layer(mut dst, src, 0.5)
+    for x in 0..19 {
+        assert canvas_pixel(dst, x, 0) == 0xFF7F_0080
+    }
+    composite_layer(mut dst, src, 2.0)
+    let image = canvas_into_surface(move dst)
+    assert pixel(image, 0, 0) == RED
+    assert pixel(image, 18, 0) == RED
+    assert pixel(image, 19, 0) == BLUE
+}
+
+test "background rendering returns straight alpha after translucent source over" {
+    let head = "<svg width='2' height='1'>"
+    let doc = "${head}<rect width='1' height='1' fill='red' fill-opacity='50%'/></svg>"
+    let image = render_with_background(doc, 0, 0, rgba(0, 0, 255, 128))?
+    assert pixel(image, 0, 0) == 0xC055_00AA
+    assert pixel(image, 1, 0) == 0x80FF_0000
+}
+
+test "group opacity applies once per group across overlapping shapes" {
+    let a = "<rect width='3' height='1' fill='red'/>"
+    let b = "<rect x='1' width='3' height='1' fill='blue'/>"
+    let group = "<g opacity='50%'>${a}${b}</g>"
+    let image = scene("${group}<g opacity='.5' transform='translate(0 2)'>${group}</g>", 4, 3)?
+    assert pixel(image, 0, 0) == 0x8000_00FF
+    assert pixel(image, 1, 0) == 0x80FF_0000
+    assert pixel(image, 3, 0) == 0x80FF_0000
+    assert pixel(image, 1, 1) == 0
+    assert pixel(image, 1, 2) == 0x40FF_0000
+}
+
+test "a pooled layer starts transparent even on the same dirty row" {
+    let ctx = svg_context_new()
+    let head = "<svg><g opacity='.5'><rect width='1' height='1'"
+    let a = draw("${head} fill='red'/></g></svg>", 2, 1, mut ctx)?
+    assert canvas_pixel(a, 0, 0) == 0x8000_0080
+    assert ctx.layer_pool.len() == 1
+    assert canvas_pixel(ctx.layer_pool[0], 0, 0) == 0
+    let b = draw("${head} x='1' fill='blue'/></g></svg>", 2, 1, mut ctx)?
+    assert canvas_pixel(b, 0, 0) == 0
+    assert canvas_pixel(b, 1, 0) == 0x8080_0000
+    for i in 0..2 {
+        assert push_composite_layer(0.5, mut b, mut ctx)
+        if i == 0 { b.pixels.truncate(4) } else { b.width = 3 }
+        ctx.dirty_min = 0
+        ctx.dirty_max = 1
+        pop_composite_layer_plain(mut b, mut ctx)
+        assert ctx.layer_pool.is_empty()
+    }
+    check_unwound(ctx)
+}
+
+test "shape opacity isolates fill and stroke before blending with the parent" {
+    let rect = "<rect x='1' y='1' width='4' height='4' fill='red' stroke='blue'"
+    let image = scene("${rect} stroke-width='2' opacity='.5'/>", 6, 6)?
+    assert pixel(image, 0, 2) == 0x80FF_0000
+    assert pixel(image, 1, 2) == 0x80FF_0000
+    assert pixel(image, 2, 2) == 0x8000_00FF
+}
+
+test "integer rectangles clip exactly and preserve premultiplied bounds" (seed: u64) {
+    let x0 = (seed % 8).to_i64() - 3
+    let alpha = ((seed % 8) * 31 + 20).to_u8()
+    let src = pack_premul_rgba(rgba(255, 127, 3, alpha))
+    let p = path_buf_new(5)
+    build_rect_path(mut p, x0.to_f64(), 0.0, 15.0, 1.0, 0.0, 0.0)
+    let canvas = canvas_try_new(17, 1)?
+    let sc = raster_scratch_new(0, 0)
+    raster_fill_solid(mut canvas, p, tf_identity(), .NonZero, src, mut sc)
+    for i in 0..17 {
+        let x = i.to_i64()
+        let value = canvas_pixel(canvas, i, 0)
+        let expected: u32 = if x >= x0 && x < x0 + 15 { src } else { 0 }
+        assert value == expected
+        for channel in 0..3 {
+            assert canvas.pixels[4 * i + channel] <= canvas.pixels[4 * i + 3]
+        }
+    }
+}
+
+test "wide diagonal edges conserve covered area when clipped on both sides" {
+    let image = scene("<path d='M-8 0H24L-8 1Z'/>", 16, 1)?
+    for x in 0..16 {
+        let expected = ((47 - 2 * x) * 255 + 32) / 64
+        assert (pixel(image, x, 0) >> 24).to_u64() == expected
+    }
+}
+
+test "draining a truncated cubic balances the strip before the right margin" {
+    let p = path_data("M1 0C1-1e12 1 1e12 2 4H3V0Z")
+    let canvas = canvas_try_new(5, 4)?
+    let sc = raster_scratch_new(5, 4)
+    raster_fill_solid(mut canvas, p, tf_identity(), .NonZero, BLUE, mut sc)
+    assert sc.curve_steps == 4096
+    // The pending midpoint chord reaches (1.125, 0.5); a direct shortcut misses column one.
+    assert canvas_pixel(canvas, 1, 0) >> 24 > 200
+    for y in 0..4 {
+        assert canvas_pixel(canvas, 0, y) == 0
+        assert canvas_pixel(canvas, 2, y) == BLUE
+        assert canvas_pixel(canvas, 4, y) == 0
+    }
+}
+
+test "offscreen cubics contribute winding only to their right" {
+    let sc = raster_scratch_new(4, 4)
+    let canvas = canvas_try_new(4, 4)?
+    let right = path_data("M6 0C7 2 9 3 6 4Z")
+    raster_fill_solid(mut canvas, right, tf_identity(), .NonZero, RED, mut sc)
+    assert sc.curve_steps == 0
+    assert sc.edges.is_empty()
+    let left = path_data("M-6 0C-7 2-9 3-6 4H2V0Z")
+    raster_fill_solid(mut canvas, left, tf_identity(), .NonZero, RED, mut sc)
+    assert sc.curve_steps > 0
+    assert canvas_pixel(canvas, 1, 2) == RED
+    assert canvas_pixel(canvas, 3, 2) == 0
+}
+
+test "extreme clipped edges retain the winding on each side of the crossing" {
+    let rows: [(str, u64); 8] = [
+        ("M-1e308 0L1e308 4H4V0Z", 2), ("M-1e308-1L1e308 3H4V-1Z", 1),
+        ("M-1e308-1e308L5e307 1e308H4V-1e308Z", 4),
+        ("M-1e150-1e100L1e60 10H4V-1e100Z", 0), ("M1e150-1e100L-1e60 10H4V-1e100Z", 4),
+        ("M-1e60-1e20L1e40 3H4V-1e20Z", 2),
+        ("M-1e31 4L1-1e20H4V4Z", 4), ("M-1.5e30 0L1.5e30 4H4V0Z", 2),
+    ]
+    for (d, count) in rows {
+        let image = scene("<path d='${d}'/>", 4, 4)?
+        for y in 0..4 {
+            let want: u32 = if y < count { BLACK } else { 0 }
+            for x in 0..4 { std.test.assert_eq(d, pixel(image, x, y), want) }
+        }
+    }
+    for (d, ref) in [
+        ("M-1e31-1e31L1e31 1e31H4V-1e31Z", "M0 0L4 4V0Z"),
+        ("M-1e308-1e308L1e308 1e308H4V-1e308Z", "M0 0L4 4V0Z"),
+        ("M4 0L-1e20 1e20H4Z", "M4 0L0 4H4Z"),
+        ("M0-1e308V1e308H2V-1e308Z", "M0 0V4H2V0Z"),
+        ("M1-1e308V1e308H3V-1e308Z", "M1 0V4H3V0Z"),
+    ] {
+        let image = scene("<path d='${d}'/>", 4, 4)?
+        assert image.pixels == scene("<path d='${ref}'/>", 4, 4)?.pixels
+    }
+}
+
+test "cubic flatness and subdivision avoid intermediate overflow" {
+    let m: f64 = 1e308
+    assert !cubic_is_flat(-m, 0.0, m, 1.0, m, 2.0, -m, 3.0, 9.0)
+    assert !cubic_is_flat(m, 0.0, 1.5e308, 0.0, 1.5e308, 0.0, m, 0.0, 9.0)
+    let x: f64 = -1.1e308
+    assert cubic_is_flat(x, 0.0, x, 1.0, x, 2.0, x, 3.0, 9.0)
+    assert cubic_is_flat(0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 9.0)
+    assert !cubic_is_flat(0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 8.999)
+    let stack: [f64; 16] = [0.0; 16]
+    assert cubic_push_pair(mut stack, 0, m, -m, m, -m, m, -m, m, -m) == 16
+    for i in 0..8 {
+        assert stack[2 * i] == m
+        assert stack[2 * i + 1] == -m
+    }
+}

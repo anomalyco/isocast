@@ -24,7 +24,7 @@ priv const DIR_DOWN: u8 = 3
 priv const TRANSITION_CANVAS_BANK: u16 = 19150
 priv const TRANSITION_MEDIA_BANK: u16 = 19160
 priv const TRANSITION_WIPE_BANK: u16 = 19170
-priv const TRANSITION_CLIP_BASE: u32 = 8
+priv const TRANSITION_CLIP_BASE: u32 = 32
 priv const TRANSITION_CLIP_SLOTS: u64 = 8
 priv const TRANSITION_STILL_BASE: u32 = 64
 priv const TRANSITION_WIPE_SLOTS: u64 = 8
@@ -905,7 +905,7 @@ priv struct TransitionState {
     prev_duration_ticks: i64 = 0,
     prev_media_desc: Option<frame.SurfaceDesc> = .None,
 
-    // Dedicated stinger video slots (native clip slots 8..15, bank 19160).
+    // Dedicated stinger video slots (native clip slots 32..39, bank 19160).
     stingers: Vec<TransitionStinger> = [],
     stinger_failed: Vec<str> = [],
     // Dedicated wipe image slots (still_bind slots 64..71, bank 19170).
@@ -1079,7 +1079,21 @@ priv fn rewind_transition_stinger(mut st: TransitionState, idx: u64) needs { Hos
     if st.stingers[idx].bound is .Some(tok) { Surfaces.unbind(tok) ?? (); st.stingers[idx].bound = .None }
     let path = st.stingers[idx].path.clone()
     let audio = st.stingers[idx].has_audio
-    if !Host.clip_open(TRANSITION_CLIP_BASE + idx.to_u32(), path, 1.0, false, audio) {
+    let clip_slot = TRANSITION_CLIP_BASE + idx.to_u32()
+    if !Host.clip_open(clip_slot, path, 1.0, false, audio) {
+        let bf = 0u32
+        let bl = 0u64
+        if Host.clip_info(clip_slot, mut bf, mut bl) == CLIP_INFO_BUSY {
+            st.stingers[idx].open = false
+            st.stingers[idx].opening = false
+            st.stingers[idx].tried_audio = false
+            st.stingers[idx].waited = false
+            st.stingers[idx].played = -1
+            st.stingers[idx].idle_at = 0
+            st.stingers[idx].path = ""
+            st.stingers[idx].has_audio = false
+            return
+        }
         fail_transition_stinger(mut st, idx)
         return
     }
@@ -1111,7 +1125,7 @@ priv fn queue_stinger_probe(mut st: TransitionState, b: Bridge, path: str) {
     }
 }
 
-// Preload or demand-load a stinger video slot (8..15).
+// Preload or demand-load a stinger video slot (32..39).
 // When allow_evict is false (sync path), never evicts an occupied slot.
 priv fn open_transition_stinger(mut st: TransitionState, path: str, allow_evict: bool) -> Option<u64>
     needs { Host, Surfaces } {
@@ -1159,6 +1173,9 @@ priv fn open_transition_stinger(mut st: TransitionState, path: str, allow_evict:
         ok = Host.clip_open(clip_slot, path, 1.0, false, false)
     }
     if !ok {
+        let bf = 0u32
+        let bl = 0u64
+        let busy = Host.clip_info(clip_slot, mut bf, mut bl) == CLIP_INFO_BUSY
         st.stingers[slot].open = false
         st.stingers[slot].opening = false
         st.stingers[slot].tried_audio = false
@@ -1167,7 +1184,7 @@ priv fn open_transition_stinger(mut st: TransitionState, path: str, allow_evict:
         st.stingers[slot].idle_at = 0
         st.stingers[slot].path = ""
         st.stingers[slot].has_audio = false
-        if !st.stinger_failed.contains(path) { st.stinger_failed.push(path.clone()) }
+        if !busy && !st.stinger_failed.contains(path) { st.stinger_failed.push(path.clone()) }
         return .None
     }
     st.stingers[slot] = TransitionStinger {
@@ -1196,27 +1213,39 @@ priv fn fail_transition_stinger(mut st: TransitionState, idx: u64) needs { Host,
     if !path.is_empty() && !st.stinger_failed.contains(path) { st.stinger_failed.push(path) }
 }
 
-// Poll an asynchronously opening stinger slot (8..15).
+// Poll an asynchronously opening stinger slot (32..39).
 // Returns 1 when ready, 0 while still opening (including video-only audio=false retry), -1 on hard failure.
 priv fn poll_transition_stinger(mut st: TransitionState, idx: u64) -> i32 needs { Host, Surfaces } {
     if idx >= st.stingers.len() || !st.stingers[idx].open { return -1 }
     if !st.stingers[idx].opening { return 1 }
     let clip_slot = TRANSITION_CLIP_BASE + idx.to_u32()
-    let pw = 0u32
-    let ph = 0u32
-    if Host.clip_frame(clip_slot, 0u64, 0u64, 0u32, mut pw, mut ph) {
-        if pw == 5u32 {
+    let flags = 0u32
+    let length = 0u64
+    let info = Host.clip_info(clip_slot, mut flags, mut length)
+    if info > 0 {
+        if (flags & CLIP_FLAG_VIDEO) == 0u32 {
             // Sound-only file has no video track and cannot act as a stinger.
             fail_transition_stinger(mut st, idx)
             return -1
         }
+        st.stingers[idx].has_audio = (flags & CLIP_FLAG_AUDIO_READER) != 0u32
         st.stingers[idx].opening = false
         st.stingers[idx].waited = false
         return 1
     }
-    if pw == 3u32 { return 0 }
-    if pw == 4u32 && st.stingers[idx].tried_audio {
-        // Video-only stinger failed async open with want_audio=true; retry once without audio.
+    if info == 0 { return 0 }
+    if info == CLIP_INFO_BUSY || info == CLIP_INFO_OOM {
+        let _ = Host.clip_open(clip_slot, "", 1.0, false, false)
+        st.stingers[idx].open = false
+        st.stingers[idx].opening = false
+        st.stingers[idx].tried_audio = false
+        st.stingers[idx].waited = false
+        st.stingers[idx].path = ""
+        st.stingers[idx].has_audio = false
+        return -1
+    }
+    if st.stingers[idx].tried_audio {
+        // Retry once without audio if an audio track decoder failed to open.
         let path = st.stingers[idx].path.clone()
         st.stingers[idx].tried_audio = false
         st.stingers[idx].has_audio = false
@@ -1226,13 +1255,8 @@ priv fn poll_transition_stinger(mut st: TransitionState, idx: u64) -> i32 needs 
         fail_transition_stinger(mut st, idx)
         return -1
     }
-    if pw == 4u32 {
-        fail_transition_stinger(mut st, idx)
-        return -1
-    }
-    st.stingers[idx].opening = false
-    st.stingers[idx].waited = false
-    1
+    fail_transition_stinger(mut st, idx)
+    -1
 }
 
 // Preload or demand-load a luma-wipe image slot (still_bind 32..39) off-RT via picture_worker.
@@ -2526,7 +2550,9 @@ test "blocker 5: stinger audio clears on end, stop and pause, rebases across spl
 priv struct MockTransState {
     opens: u64 = 0,
     fail_open: bool = false,
+    busy_open: bool = false,
     fail_frame: bool = false,
+    has_audio: bool = true,
     sleep_calls: u64 = 0,
     gens: Vec<u32> = [],
     free_banks: u64 = 0,
@@ -2539,6 +2565,15 @@ priv layer MockTransHost(st: std.sync.Shared<std.sync.Mutex<MockTransState>>): H
     fn clip_open(_i: u32, path: [u8], _speed: f64, _looping: bool, _audio: bool) -> bool {
         if path.len() == 0 { return false }
         st.with_mutex { mut s => s.opens += 1; !s.fail_open }
+    }
+    fn clip_info(_i: u32, mut flags: u32, mut length: u64) -> i32 {
+        st.with_mutex { s =>
+            if s.busy_open { return CLIP_INFO_BUSY }
+            if s.fail_frame { return -1 }
+            flags = CLIP_FLAG_VIDEO | (if s.has_audio { CLIP_FLAG_AUDIO_READER | CLIP_FLAG_FILE_AUDIO } else { 0u32 })
+            length = 48000
+            1
+        }
     }
     fn clip_frame(_i: u32, token: u64, _slot: u64, fps: u32, mut w: u32, mut h: u32) -> bool {
         if token == 0 && fps == 0 {
@@ -2777,6 +2812,13 @@ priv layer MockReplayHost(st: std.sync.Shared<std.sync.Mutex<MockReplayState>>):
         st.with_mutex { mut s => s.opens += 1 }
         true
     }
+    fn clip_info(_i: u32, mut flags: u32, mut length: u64) -> i32 {
+        let opening = st.with_mutex { s => s.still_opening }
+        if opening { return 0 }
+        flags = CLIP_FLAG_VIDEO | CLIP_FLAG_AUDIO_READER | CLIP_FLAG_FILE_AUDIO
+        length = 48000
+        1
+    }
     fn clip_frame(_i: u32, token: u64, _slot: u64, fps: u32, mut w: u32, mut h: u32) -> bool {
         let opening = st.with_mutex { s => s.still_opening }
         if opening { w = 3; h = 0; return false }
@@ -2838,6 +2880,32 @@ test "stinger replay rewinds idle and quick reuses and caps open waits" {
         st.began = 500
         assert decode_transition_stinger_with(mut st, b, "/tmp/slow.mov", 0, 30, 1, true).is_none()
         assert mock.with_mutex { s => s.sleep_calls } == sleeps_once
+        release_transitions(mut st)
+    }
+}
+test "video-only stinger clears has_audio from clip_info and transient busy does not poison" {
+    let mock = std.sync.Shared.new_mutex(MockTransState { has_audio: false })
+    defer std.sync.Shared.release_mutex(move mock)
+    provide { Host.Disabled, MockTransHost(mock), MockTransSurfaces(mock), reactor.Reactor.Disabled } {
+        let st = TransitionState {}
+        ensure_pool_vecs(mut st)
+        mock.with_mutex { mut s => s.fail_open = true; s.busy_open = true }
+        assert open_transition_stinger(mut st, "/tmp/busy.mov", true).is_none()
+        assert !st.stinger_failed.contains("/tmp/busy.mov")
+
+        mock.with_mutex { mut s => s.fail_open = false; s.busy_open = false; s.has_audio = false }
+        let idx = open_transition_stinger(mut st, "/tmp/silent.mov", true) ?? { assert false; return }
+        assert poll_transition_stinger(mut st, idx) == 1
+        assert !st.stingers[idx].has_audio
+
+        // Rewinding while the native open queue is busy clears the slot without blacklisting the path.
+        st.stingers[idx].played = 10
+        mock.with_mutex { mut s => s.fail_open = true; s.busy_open = true }
+        rewind_transition_stinger(mut st, idx)
+        assert !st.stingers[idx].open && !st.stinger_failed.contains("/tmp/silent.mov")
+        mock.with_mutex { mut s => s.fail_open = false; s.busy_open = false }
+        let idx2 = open_transition_stinger(mut st, "/tmp/silent.mov", true) ?? { assert false; return }
+        assert poll_transition_stinger(mut st, idx2) == 1
         release_transitions(mut st)
     }
 }

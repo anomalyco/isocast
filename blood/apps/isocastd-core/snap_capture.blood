@@ -92,6 +92,164 @@ priv fn snapshot_request(b: Bridge, d: Demand, setup: isocast.proto.Setup) -> Op
     .Some(r)
 }
 
+priv fn collect_visible_enqueue_scene(si: u64, cid: str, scene_depth: u64, mask_depth: u32,
+    mut visited_main: Vec<bool>, mut visited_extra: std.BTreeSet<str>,
+    mut scene_q: Vec<(u64, str, u64, u32)>) {
+    if cid.is_empty() {
+        if !visited_main[si] {
+            visited_main[si] = true
+            scene_q.push((si, "", scene_depth, mask_depth))
+        }
+    } else {
+        let key = "$si:$cid"
+        if visited_extra.insert(key) {
+            scene_q.push((si, cid.clone(), scene_depth, mask_depth))
+        }
+    }
+}
+
+priv fn collect_visible_filter_masks(filters: std.json.Value, scene_depth: u64, mask_depth: u32,
+    scene_index: std.BTreeMap<str, u64>, mut visited_main: Vec<bool>,
+    mut visited_extra: std.BTreeSet<str>, mut scene_q: Vec<(u64, str, u64, u32)>,
+    mut ids: std.BTreeSet<str>, mut src_q: Vec<(str, u64, u32)>) {
+    if mask_depth >= isocast.proto.MAX_MASK_DEPTH { return }
+    let next_md = mask_depth + 1u32
+    for f in isocast.proto.items(filters) {
+        if !isocast.proto.flag(f, "enabled", true) { continue }
+        if isocast.proto.text(f, "kind", "") != "source_mask" { continue }
+        let m = isocast.proto.text(f, "mask_source", "")
+        if !m.is_empty() && ids.insert(m.clone()) {
+            src_q.push((m, scene_depth, next_md))
+        }
+        let ms = isocast.proto.text(f, "mask_scene", "")
+        if !ms.is_empty() && scene_depth < isocast.proto.MAX_SCENE_NESTING {
+            if scene_index.get_cloned(ms) is .Some(si) {
+                collect_visible_enqueue_scene(si, "", scene_depth + 1, next_md, mut visited_main, mut visited_extra, mut scene_q)
+            }
+        }
+    }
+}
+
+priv fn collect_visible_items(items: std.json.Value, next_cid: str, scene_depth: u64, mask_depth: u32,
+    group_depth: u64, scene_index: std.BTreeMap<str, u64>, mut visited_main: Vec<bool>,
+    mut visited_extra: std.BTreeSet<str>, mut scene_q: Vec<(u64, str, u64, u32)>,
+    mut ids: std.BTreeSet<str>, mut src_q: Vec<(str, u64, u32)>, mut visits: u64) {
+    if group_depth >= isocast.proto.MAX_LAYOUT_DEPTH || visits >= isocast.proto.MAX_LAYOUT_NODES { return }
+    for row in isocast.proto.items(items) {
+        if visits >= isocast.proto.MAX_LAYOUT_NODES { return }
+        visits += 1
+        if !isocast.proto.flag(row, "visible", true) { continue }
+        let src = isocast.proto.text(row, "source", "")
+        if !src.is_empty() && ids.insert(src.clone()) {
+            src_q.push((src, scene_depth, mask_depth))
+        }
+        let flt = isocast.proto.get(row, "filters")
+        if flt.is_array() {
+            collect_visible_filter_masks(flt, scene_depth, mask_depth, scene_index, mut visited_main, mut visited_extra, mut scene_q, mut ids, mut src_q)
+        }
+        let kids = isocast.proto.get(row, "children")
+        if kids.is_array() {
+            collect_visible_items(kids, next_cid, scene_depth, mask_depth, group_depth + 1, scene_index, mut visited_main, mut visited_extra, mut scene_q, mut ids, mut src_q, mut visits)
+        }
+        let nested = isocast.proto.text(row, "scene", "")
+        if !nested.is_empty() && scene_depth < isocast.proto.MAX_SCENE_NESTING {
+            if scene_index.get_cloned(nested) is .Some(si) {
+                collect_visible_enqueue_scene(si, next_cid, scene_depth + 1, mask_depth, mut visited_main, mut visited_extra, mut scene_q)
+            }
+        }
+    }
+}
+
+/// Shared O(V + E) lossless visible-source collector across one or more
+/// `(scene_idx, canvas_id)` roots. Covers visible items, grouped/CSS `children`,
+/// per-canvas overrides (via `resolve_extra_canvas_slot` and `scene_uses_layout`
+/// propagation into nested scenes), nested scenes up to `MAX_SCENE_NESTING`,
+/// scene filters, and transitive enabled `source_mask` (`mask_source` and
+/// `mask_scene`) filters up to `MAX_MASK_DEPTH`. When `include_projected` is
+/// true, also includes still-visible items projected into `setup.scenes` by
+/// `scene_motion_with_data` (such as items mid exit animation).
+priv fn collect_visible_sources_with(setup: isocast.proto.Setup, roots: [(u64, str)], include_projected: bool) -> std.BTreeSet<str> {
+    let ids = std.BTreeSet.new<str>()
+    if roots.is_empty() { return ids }
+    let raw_scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
+    if raw_scenes.is_empty() { return ids }
+    let scene_index = std.BTreeMap.new<str, u64>()
+    for i in 0..raw_scenes.len() {
+        let sid = isocast.proto.text(raw_scenes[i], "id", "")
+        if !sid.is_empty() && !scene_index.contains(sid) { scene_index.insert(sid, i) }
+    }
+    let source_index = std.BTreeMap.new<str, u64>()
+    for i in 0..setup.sources.len() {
+        let sid = setup.sources[i].id
+        if !sid.is_empty() && !source_index.contains(sid) { source_index.insert(sid.clone(), i) }
+    }
+    let visited_main = Vec.filled<bool>(raw_scenes.len(), false)
+    let visited_extra = std.BTreeSet.new<str>()
+    let visited_sources = std.BTreeSet.new<str>()
+    let scene_q: Vec<(u64, str, u64, u32)> = []
+    let src_q: Vec<(str, u64, u32)> = []
+    let visits = 0u64
+
+    for (idx, canvas) in roots {
+        if idx >= raw_scenes.len() { continue }
+        collect_visible_enqueue_scene(idx, canvas, 0, 0, mut visited_main, mut visited_extra, mut scene_q)
+    }
+
+    let sq_head = 0u64
+    let rq_head = 0u64
+    while sq_head < scene_q.len() || rq_head < src_q.len() {
+        while sq_head < scene_q.len() {
+            let (si, cid, depth, mdepth) = scene_q[sq_head].clone()
+            sq_head += 1
+            let sc = raw_scenes[si]
+            let sc_items = isocast.proto.get(sc, "items")
+            let has_extra = false
+            if !cid.is_empty() {
+                if resolve_extra_canvas_slot(sc, cid) is .Some((lay, _)) {
+                    has_extra = true
+                    sc_items = isocast.proto.get(lay, "items")
+                    let lflt = isocast.proto.get(lay, "filters")
+                    if lflt.is_array() {
+                        collect_visible_filter_masks(lflt, depth, mdepth, scene_index, mut visited_main, mut visited_extra, mut scene_q, mut ids, mut src_q)
+                    }
+                }
+            }
+            let next_cid = if !cid.is_empty() && (has_extra || scene_uses_layout(sc)) { cid.clone() } else { "" }
+            collect_visible_items(sc_items, next_cid, depth, mdepth, 0, scene_index, mut visited_main, mut visited_extra, mut scene_q, mut ids, mut src_q, mut visits)
+            let sflt = isocast.proto.get(sc, "filters")
+            if sflt.is_array() {
+                collect_visible_filter_masks(sflt, depth, mdepth, scene_index, mut visited_main, mut visited_extra, mut scene_q, mut ids, mut src_q)
+            }
+            if include_projected && !has_extra && si < setup.scenes.len() {
+                for it in setup.scenes[si].items {
+                    if !it.visible || it.opacity <= 0.0 { continue }
+                    if !it.source.is_empty() && ids.insert(it.source.clone()) {
+                        src_q.push((it.source.clone(), depth, mdepth))
+                    }
+                    if !it.scene.is_empty() && depth < isocast.proto.MAX_SCENE_NESTING {
+                        if scene_index.get_cloned(it.scene) is .Some(nsi) {
+                            collect_visible_enqueue_scene(nsi, next_cid, depth + 1, mdepth, mut visited_main, mut visited_extra, mut scene_q)
+                        }
+                    }
+                }
+            }
+        }
+        while rq_head < src_q.len() {
+            let (sid, depth, mdepth) = src_q[rq_head].clone()
+            rq_head += 1
+            if !visited_sources.insert(sid.clone()) { continue }
+            if source_index.get_cloned(sid) is .Some(i) {
+                collect_visible_filter_masks(setup.sources[i].filters, depth, mdepth, scene_index, mut visited_main, mut visited_extra, mut scene_q, mut ids, mut src_q)
+            }
+        }
+    }
+    ids
+}
+
+priv fn collect_visible_sources(setup: isocast.proto.Setup, roots: [(u64, str)]) -> std.BTreeSet<str> {
+    collect_visible_sources_with(setup, roots, false)
+}
+
 priv fn snapshot_mask_refs(setup: isocast.proto.Setup, filters: std.json.Value, mut ids: std.BTreeSet<str>) {
     let raw_scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
     let seen = std.BTreeSet.new<str>()
@@ -186,39 +344,15 @@ priv fn snapshot_item_refs_canvas(setup: isocast.proto.Setup, items: std.json.Va
 // main items; groups and nested scenes walk recursively; enabled source
 // masks (including mask_scene) pull in their mask sources.
 priv fn snapshot_refs(setup: isocast.proto.Setup, r: SnapRequest, d: Demand) -> std.BTreeSet<str> {
-    let ids = std.BTreeSet.new<str>()
-    if r.covered { return ids }
-    if !r.source.is_empty() { let _ = ids.insert(r.source.clone()); return ids }
+    if r.covered { return std.BTreeSet.new<str>() }
+    if !r.source.is_empty() {
+        let ids = std.BTreeSet.new<str>()
+        let _ = ids.insert(r.source.clone())
+        return ids
+    }
     let i = if r.program && r.canvas.is_empty() { d.scene }
-        else { setup.scenes.find_index { sc => sc.id == r.scene } ?? return ids }
-    let scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
-    if i >= scenes.len() { return ids }
-    let items = isocast.proto.get(scenes[i], "items")
-    let has_extra = false
-    if !r.canvas.is_empty() {
-        if resolve_extra_canvas_slot(scenes[i], r.canvas) is .Some((lay, _)) {
-            has_extra = true
-            items = isocast.proto.get(lay, "items")
-        }
-    }
-    let eff_canvas = if !r.canvas.is_empty() && (has_extra || scene_uses_layout(scenes[i])) { r.canvas.clone() } else { "" }
-    let seen = std.BTreeSet.new<str>()
-    let visits = 0u64
-    snapshot_item_refs_canvas(setup, items, eff_canvas, mut ids, mut seen, mut visits, 0)
-    let done_src = std.BTreeSet.new<str>()
-    let added = true
-    let round = 0u32
-    while added && round < isocast.proto.MAX_MASK_DEPTH {
-        added = false
-        round += 1
-        for src in setup.sources {
-            if !ids.contains(src.id) || !done_src.insert(src.id.clone()) { continue }
-            let before = ids.len()
-            snapshot_mask_refs(setup, src.filters, mut ids)
-            if ids.len() > before { added = true }
-        }
-    }
-    ids
+        else { setup.scenes.find_index { sc => sc.id == r.scene } ?? return std.BTreeSet.new<str>() }
+    collect_visible_sources(setup, [(i, r.canvas.clone())])
 }
 
 /// Collect scene IDs reachable from one snapshot request (target scene, nested scenes, and mask_scenes).
