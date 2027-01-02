@@ -277,9 +277,20 @@ priv fn viewer_links(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transpo
     }
 }
 
+@derive(Copy, std.Eq)
+priv enum SendOutcome { Sent, WouldBlock, Failed }
+
+priv fn outgoing_status(mut io: reactor.Loop, socket: MediaSocket, peer: std.sys.SocketAddr, data: [u8]) -> SendOutcome needs { reactor.Reactor } {
+    if peer_ip(peer.ip()) != socket.allowed { return .Failed }
+    match try reactor.Reactor.send_to(mut io, socket.fd, .Ip(peer), data) {
+        .Ok(.Bytes(n)) => if n == data.len() { .Sent } else { .Failed },
+        .Ok(.WouldBlock) => .WouldBlock,
+        _ => .Failed,
+    }
+}
+
 priv fn outgoing(mut io: reactor.Loop, socket: MediaSocket, peer: std.sys.SocketAddr, data: [u8]) needs { reactor.Reactor } {
-    if peer_ip(peer.ip()) != socket.allowed { return }
-    let _ = reactor.Reactor.send_to(mut io, socket.fd, .Ip(peer), data) ?? reactor.IoStatus.WouldBlock
+    let _ = outgoing_status(mut io, socket, peer, data)
 }
 
 priv fn secure(c: tlsx.Conn) -> Association needs { tlsx.Tls, Rtc } fails { Fault } {
@@ -344,14 +355,20 @@ priv fn handshake(mut io: reactor.Loop, mut t: Transport, mut v: Viewer, peer: s
     if std.mem.replace(mut t.tls, .Some(move c)) is .Some(old) { tlsx.Tls.close(move old) }
 }
 
-priv fn poll_viewer(mut s: Server, mut io: reactor.Loop, mut t: Transport, mut v: Viewer)
+priv fn poll_viewer(mut s: Server, mut io: reactor.Loop, mut t: Transport, mut v: Viewer,
+    drain_cut: bool, stop_at_mark: bool)
     needs { Host, reactor.Reactor, webrtc.Mac, Rtc, tlsx.Tls } fails { Fault } {
     let now = micros()/1000
     let timeout = if v.ingress.is_none() { 10000u64 } else { 12000u64 }
     if !v.ready && now.saturating_sub(v.born) >= timeout { fail fault("rtc: handshake timeout") }
     let buf = [0u8; 2048]
     for _ in 0..48 {
-        let (status, src) = reactor.Reactor.recv_from(mut io, v.socket.fd, mut buf) ?? break
+        if stop_at_mark && !rx_is_pending(mut io, v.socket.fd) { break }
+        let (status, src) = match try reactor.Reactor.recv_from(mut io, v.socket.fd, mut buf) {
+            .Ok(val) => val,
+            .Err(.TooLarge) => continue,
+            .Err(_) => break,
+        }
         let .Bytes(n) = status else { break }
         let .Some(.Ip(from)) = src else { continue }
         // Never answer, nominate or feed DTLS from another IP, even with a
@@ -378,7 +395,7 @@ priv fn poll_viewer(mut s: Server, mut io: reactor.Loop, mut t: Transport, mut v
                 handshake(mut io, mut t, mut v, from, data)?
                 if v.ready && !before && v.ingress.is_none() { s.demand.monitors[v.key].revision += 1 }
             } else if kind == .Rtp && v.ingress.is_some() && t.crypto is .Some(session) {
-                whip_receive(mut v, session.slot, data, now, s.demand.covered)
+                whip_receive(mut v, session.slot, data, now, s.demand.covered || drain_cut)
             } else if kind == .Rtcp && t.crypto is .Some(session) {
                 let raw = Rtc.unprotect_rtcp(session.slot, data) ?? continue
                 for item in rtp.parse_rtcp(raw) ?? [] {
@@ -405,39 +422,119 @@ priv fn poll_viewer(mut s: Server, mut io: reactor.Loop, mut t: Transport, mut v
 priv fn viewers(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>, routes: RouteBus)
     needs { Host, reactor.Reactor, webrtc.Mac, Rtc, tlsx.Tls, std.sys.Stdio } {
     viewer_links(mut s, mut io, mut slots, routes)
+    let any_whip_drain = false
+    let bound_whips: Vec<str> = []
     for t in mut slots {
         let .Some(v) = t.viewer.take() else { continue }
         let alive = !s.ctl.shutdown_requested && whip_alive(s, v)
         if v.ingress.is_none() && !(s.net.viewers.any { link => link.fd == v.owner && !link.closing }) { alive = false }
 
         let paused = ingest_decode_paused(s)
+        let drain_cut = false
+        let stop_at_mark = false
+        let want_gen = 0u64
+        let whip_sid = ""
         if v.ingress.take() is .Some(rx) {
             let i = rx.assembly.stream.to_u64()
             if i != 0 && rx.binding != s.ingress.bindings[i] { alive = false }
             let epoch_changed = rx.assembly.epoch != s.demand.receive[i]
+            if epoch_changed {
+                rx.cut_pending = true
+                rx.cut_marked = false
+                rx.cut_deadline_ms = (micros() / 1000).saturating_add(2000)
+            }
             let resumed = rx.media_clock.paused && !paused
             if paused {
                 rx.pli_pending = false
+                rx.pli_deadline_ms = 0
             } else if (epoch_changed || resumed) && rx.v_init && rx.video > 0 {
                 rx.pli_pending = true
+                rx.pli_deadline_ms = 0
             }
             receive_epoch(mut rx.assembly, s.demand.receive[i])
             rx.own_audio = ingest_source_own_audio(s.ctl.setup, rx.binding.source_id)
+            if i != 0 {
+                whip_sid = rx.binding.source_id.clone()
+                want_gen = if alive { net_unmute_gen(s.mutes, whip_sid) } else { 0u64 }
+            }
+            if want_gen != 0 && rx.unmute_gen != want_gen {
+                rx.unmute_gen = want_gen
+                rx.unmute_marked = false
+                rx.unmute_active = true
+                rx.unmute_until_ms = (micros() / 1000).saturating_add(NET_UNMUTE_HARD_LIMIT_MS)
+                let edge_t = ticks()
+                rx.pre_edge_tick = if edge_t > 0 && edge_t <= DECODE_RX_MAX_TICK { edge_t.to_u64() } else { 0u64 }
+            }
+            if alive && ((rx.cut_pending && !rx.cut_marked) || (rx.unmute_active && !rx.unmute_marked)) {
+                if (try reactor.Reactor.rx_mark(mut io, v.socket.fd)).is_ok() {
+                    if rx.cut_pending { rx.cut_marked = true }
+                    if rx.unmute_active { rx.unmute_marked = true }
+                }
+            }
+            drain_cut = rx.cut_pending
+            stop_at_mark = (rx.cut_pending && rx.cut_marked) || (rx.unmute_active && rx.unmute_marked)
             v.ingress = .Some(rx)
         }
         let failed = false
-        if alive && (try poll_viewer(mut s, mut io, mut t, mut v)) is .Err(e) {
+        if alive && (try poll_viewer(mut s, mut io, mut t, mut v, drain_cut, stop_at_mark)) is .Err(e) {
             std.sys.Stdio.eprintln("viewer: ${e.message}")
             if v.ingress.is_none() { for c in mut s.clients { if c.fd == v.owner { c.drop = true } } }
             failed = true
         }
         if alive && !failed && v.ingress.take() is .Some(rx) {
             let now_ms = micros() / 1000
-            if rx.pli_pending && !paused && v.ready && now_ms >= v.last_key.saturating_add(250) &&
+            let still = if rx.cut_pending || rx.unmute_active { rx_is_pending(mut io, v.socket.fd) } else { false }
+            if rx.cut_pending && rx.cut_marked && !still {
+                rx.cut_pending = false
+                rx.cut_marked = false
+                rx.assembly = VideoAssembly { stream: rx.assembly.stream, epoch: rx.assembly.epoch }
+                if !paused && !s.demand.covered && rx.v_init && rx.video > 0 {
+                    rx.pli_pending = true
+                    rx.pli_deadline_ms = 0
+                }
+            } else if rx.cut_pending && !rx.cut_marked && now_ms >= rx.cut_deadline_ms {
+                failed = true
+            }
+            if rx.unmute_active && ((rx.unmute_marked && !still) || now_ms >= rx.unmute_until_ms) {
+                rx.unmute_active = false
+                rx.unmute_marked = false
+                rx.unmute_until_ms = 0
+                rx.pre_edge_tick = 0
+            }
+            if want_gen != 0 && (!rx.unmute_active || net_unmute_expired(s.mutes, whip_sid, ticks())) {
+                complete_net_unmute(mut s, whip_sid)
+            }
+            if !failed && (rx.cut_pending || rx.unmute_active) {
+                any_whip_drain = true
+            }
+            if !failed && !whip_sid.is_empty() && !bound_whips.contains(whip_sid) {
+                bound_whips.push(whip_sid.clone())
+            }
+            // Defer PLI until the pre-edge cut finishes so the recovery IDR is
+            // not discarded by the remaining cut packets.
+            if !failed && rx.pli_pending && !rx.cut_pending && !paused && v.ready && now_ms >= v.last_key.saturating_add(250) &&
                 v.peer is .Some(peer) && t.crypto is .Some(session) {
-                if whip_request_keyframe(session, mut io, v, rx, peer) {
-                    v.last_key = now_ms
-                    rx.pli_pending = false
+                match whip_request_keyframe(session, mut io, v, rx, peer) {
+                    .Sent => {
+                        v.last_key = now_ms
+                        rx.pli_pending = false
+                        rx.pli_deadline_ms = 0
+                    },
+                    .WouldBlock => {
+                        if rx.pli_deadline_ms == 0 {
+                            rx.pli_deadline_ms = now_ms.saturating_add(WHIP_PLI_RETRY_MS)
+                        }
+                        if now_ms >= rx.pli_deadline_ms {
+                            rx.pli_pending = false
+                            rx.pli_deadline_ms = 0
+                        } else {
+                            any_whip_drain = true
+                        }
+                    },
+                    .Failed => {
+                        rx.pli_pending = false
+                        rx.pli_deadline_ms = 0
+                    },
                 }
             }
             whip_report_health(mut s.ingest_x, v, mut rx, now_ms, paused)
@@ -446,6 +543,8 @@ priv fn viewers(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>, 
         t.viewer = .Some(v)
         if !alive || failed { disconnect(mut s, mut io, mut t) }
     }
+    s.net.whip_drain_pending = any_whip_drain
+    complete_unbound_net_unmutes(mut s, "whip", bound_whips.view_of())
     let requests = std.mem.replace(mut s.offers, [])
     for req in requests {
         let id = req.client_id

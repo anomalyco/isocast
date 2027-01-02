@@ -5,6 +5,8 @@
     $base = '@BASE@'
     $archive = '@windows-x64@'
     $expected = '@windows-x64-sha@'
+    $appArchive = '@windows-x64-app@'
+    $appExpected = '@windows-x64-app-sha@'
     if (-not [Environment]::Is64BitOperatingSystem -or
         ($env:PROCESSOR_ARCHITEW6432 -and $env:PROCESSOR_ARCHITEW6432 -ne 'AMD64') -or
         (!$env:PROCESSOR_ARCHITEW6432 -and $env:PROCESSOR_ARCHITECTURE -ne 'AMD64')) {
@@ -41,23 +43,32 @@
             }
         } finally { $client.Dispose() }
     }
+    function Expand-Verified($url, $zip, $want, $dest) {
+        Get-Kit $url $zip
+        $hash = [Security.Cryptography.SHA256]::Create()
+        $inputFile = [IO.File]::OpenRead($zip)
+        try { $actual = [BitConverter]::ToString($hash.ComputeHash($inputFile)).Replace('-', '') }
+        finally { $inputFile.Dispose(); $hash.Dispose() }
+        if ($actual -ne $want) { throw 'Isocast archive checksum mismatch.' }
+        [IO.Compression.ZipFile]::ExtractToDirectory($zip, $dest)
+        [IO.File]::Delete($zip)
+    }
+    $handson = $args -ccontains '--hands-on'
     $kit = [IO.Path]::Combine([IO.Path]::GetTempPath(), 'ihw-' + [Guid]::NewGuid().ToString('N').Substring(0,16))
     $null = [IO.Directory]::CreateDirectory($kit)
     $preserve = $false
     try {
         [Console]::Error.WriteLine('Downloading Isocast edge (@COMMIT@)...')
-        $zip = [IO.Path]::Combine($kit, 'kit.zip')
-        Get-Kit "$base/$archive" $zip
-        $hash = [Security.Cryptography.SHA256]::Create()
-        $inputFile = [IO.File]::OpenRead($zip)
-        try { $actual = [BitConverter]::ToString($hash.ComputeHash($inputFile)).Replace('-', '') }
-        finally { $inputFile.Dispose(); $hash.Dispose() }
-        if ($actual -ne $expected) { throw 'Isocast archive checksum mismatch.' }
-        [IO.Compression.ZipFile]::ExtractToDirectory($zip, $kit)
-        [IO.File]::Delete($zip)
+        Expand-Verified "$base/$archive" ([IO.Path]::Combine($kit, 'kit.zip')) $expected $kit
+        if ($handson) {
+            [Console]::Error.WriteLine('Downloading Isocast desktop app (@COMMIT@)...')
+            $appDir = [IO.Path]::Combine($kit, 'app')
+            $null = [IO.Directory]::CreateDirectory($appDir)
+            Expand-Verified "$base/$appArchive" ([IO.Path]::Combine($kit, 'app.zip')) $appExpected $appDir
+        }
         & ([IO.Path]::Combine($kit, 'hwprobe.exe')) $kit @args
         $code = $LASTEXITCODE
-        $preserve = ($args -ccontains '--keep') -and ($code -in 0,1)
+        $preserve = (-not $handson) -and ($args -ccontains '--keep') -and ($code -in 0,1)
     } finally {
         if ($preserve) {
             foreach ($dir in [IO.Directory]::GetDirectories($kit, 'run-*')) { [IO.Directory]::Delete($dir, $true) }

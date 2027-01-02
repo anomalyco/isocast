@@ -178,6 +178,13 @@ priv fn probe() -> codec.Capabilities needs { Sys } {
     caps
 }
 
+/// Match Rust Linux's recording quality ladder (1..=100 -> QP 38..=16):
+/// low=30->32, medium=50->27, high=70->23, very_high=85->20, incredible=100->16.
+pub fn recording_qp(quality: u32) -> u32 fails { codec.Error } {
+    if quality < 1 || quality > 100 { fail .InvalidConfig }
+    38 - quality * 22 / 100
+}
+
 priv fn flag(v: bool) -> u32 { if v { 1 } else { 0 } }
 
 priv fn open_session(c: codec.VideoConfig) -> codec.VideoSession needs { Sys, Scope } fails { codec.Error } {
@@ -194,12 +201,16 @@ priv fn open_session(c: codec.VideoConfig) -> codec.VideoSession needs { Sys, Sc
         .Vbr { target_kbps, max_kbps } => (1u32, target_kbps, max_kbps, 0u32),
         .Cqp { .. } => (2u32, 0u32, 0u32, 0u32),
         .Qvbr { quality, max_kbps } => (3u32, 0u32, max_kbps, quality.to_u32()),
-        .Quality { q } => (4u32, 0u32, 0u32, q.to_u32()),
+        .Quality { q } => (2u32, 0u32, 0u32, q.to_u32()),
         .Lossless => fail .InvalidConfig,
     }
     if quality > 100 { fail .InvalidConfig }
     let (qi, qp, qb) = match c.control {
         .Cqp { qp_i, qp_p, qp_b } => (qp_i.to_u32(), qp_p.to_u32(), qp_b.to_u32()),
+        .Quality { q } => {
+            let k = recording_qp(q.to_u32())?
+            (k, k, k)
+        },
         _ => (0u32, 0u32, 0u32),
     }
     if qi > 51 || qp > 51 || qb > 51 { fail .InvalidConfig }
@@ -238,6 +249,33 @@ pub layer Encoder: codec.VideoEncoder needs { Sys, Scope } {
         match s.into_parts(Scope.issuer()) {
             .Ok((slot, gen)) => Sys.close((gen.to_u64() << 32) | slot.to_u64()),
             .Err(foreign) => foreign.abandon(),
+        }
+    }
+}
+
+test "recording_qp matches Rust Linux ladder, monotonicity and bounds" {
+    assert (try recording_qp(0)) is .Err(.InvalidConfig)
+    assert (try recording_qp(101)) is .Err(.InvalidConfig)
+    assert recording_qp(1)? == 38
+    assert recording_qp(30)? == 32
+    assert recording_qp(50)? == 27
+    assert recording_qp(70)? == 23
+    assert recording_qp(85)? == 20
+    assert recording_qp(100)? == 16
+    let prev = 38u32
+    for q in 1u32..101 {
+        let qp = recording_qp(q)?
+        assert qp <= prev && qp >= 16 && qp <= 38
+        prev = qp
+    }
+    provide { Sys, Live } {
+        for bad in [0u8, 101u8] {
+            let c = codec.VideoConfig.h264(320, 240, mediatime.Rate.new(30, 1)?)
+            c.control = .Quality { q: bad }
+            match try codec.VideoEncoder.open(c) {
+                .Ok(s) => { codec.VideoEncoder.close(move s); assert false },
+                .Err(e) => assert e == .InvalidConfig,
+            }
         }
     }
 }

@@ -1,0 +1,752 @@
+namespace hwprobe
+
+// Opt-in guided desktop session (`--hands-on`). Opens the packaged desktop app
+// against a fresh, isolated daemon and prepared setup, observes engine state,
+// and writes `isocast-handson.md` using only fixed vocabulary and numbers.
+
+priv struct AppPaths {
+    ui: str,
+    daemon: str,
+    projector: str,
+    browser: str,
+    fonts: str,
+    page: str,
+}
+
+priv fn app_paths(kit: str) -> AppPaths {
+    let app = path(kit, "app")
+    if win() {
+        AppPaths {
+            ui: path(app, "isocast-ui.exe"),
+            daemon: exe(kit, "isocastd-blood"),
+            projector: path(app, "isocast-projector.exe"),
+            browser: path(app, "isocast-browser.exe"),
+            fonts: path(app, "fonts"),
+            page: path(app, "handson.html"),
+        }
+    } else if linux() {
+        AppPaths {
+            ui: path(app, "isocast-ui"),
+            daemon: exe(kit, "isocastd-blood"),
+            projector: path(app, "isocast-projector"),
+            browser: path(app, "isocast-browser"),
+            fonts: path(app, "fonts"),
+            page: path(app, "handson.html"),
+        }
+    } else {
+        let bundle = "$app/Isocast Hands-On.app/Contents"
+        let engine = "$bundle/Helpers/Isocast Engine.app/Contents"
+        AppPaths {
+            ui: "$bundle/MacOS/isocast-ui",
+            daemon: "$engine/MacOS/isocastd",
+            projector: "$bundle/Helpers/isocast-projector",
+            browser: "$engine/Helpers/isocast-browser",
+            fonts: "$bundle/Resources/fonts",
+            page: "$app/handson.html",
+        }
+    }
+}
+
+priv struct SourceObs {
+    ran: bool = false,
+    state: str = "",
+    code: str = "",
+    err_cat: str = "",
+    needs_pick: bool = false,
+    w: u64 = 0,
+    h: u64 = 0,
+    fps: u64 = 0,
+    channels: u64 = 0,
+}
+
+priv struct LevelObs {
+    seen: bool = false,
+    min_db: f64 = 0.0,
+    max_db: f64 = -120.0,
+    moved: bool = false,
+}
+
+priv fn observe_level(mut o: LevelObs, peak: f64) {
+    if !peak.is_finite() { return }
+    let clamped = std.num.clamp(peak, -120.0, 6.0)
+    if !o.seen {
+        o.seen = true
+        o.min_db = clamped
+        o.max_db = clamped
+    } else {
+        if clamped < o.min_db { o.min_db = clamped }
+        if clamped > o.max_db { o.max_db = clamped }
+    }
+    if o.max_db > -45.0 || (o.max_db > -55.0 && (o.max_db - o.min_db) >= 3.0) {
+        o.moved = true
+    }
+}
+
+priv fn fmt_db(db: f64) -> str {
+    let n = std.num.clamp(db.round(), -120.0, 6.0).to_i64()
+    "$n dB"
+}
+
+priv fn observe_source(mut o: SourceObs, row: std.json.Value) {
+    let st = device_source_state(text(row, "state"))
+    if !st.is_empty() { o.state = st.clone() }
+    let cd = device_source_code(text(row, "code"))
+    if !cd.is_empty() { o.code = cd.clone() }
+    if field(row, "needs_pick").as_bool() == .Some(true) { o.needs_pick = true }
+    let raw_err = text(row, "error")
+    if !raw_err.is_empty() { o.err_cat = diagnostic(raw_err) }
+    if st == "running" {
+        o.ran = true
+        o.needs_pick = false
+        let w = num(row, "width")
+        let h = num(row, "height")
+        if w > 0 && h > 0 { o.w = w; o.h = h }
+        let rfps = field(row, "received_fps").as_f64() ?? 0.0
+        if rfps.is_finite() && rfps > 0.0 {
+            o.fps = std.num.clamp(rfps.round(), 1.0, 240.0).to_u64()
+        } else if o.fps == 0 && num(row, "fps") > 0 {
+            o.fps = num(row, "fps")
+        }
+        let ch = num(row, "channels")
+        if ch > 0 { o.channels = ch }
+    }
+}
+
+priv fn fmt_video_obs(label: str, o: SourceObs) -> str {
+    if o.ran {
+        let out = "$label running"
+        if o.w > 0 && o.h > 0 { out.push(" ${o.w}x${o.h}") }
+        if o.fps > 0 { out.push(" ${o.fps} fps") }
+        return out
+    }
+    if o.needs_pick { return "$label needs pick" }
+    if !o.code.is_empty() { return "$label ${o.code}" }
+    if !o.state.is_empty() {
+        if o.state == "failed" && !o.err_cat.is_empty() { return "$label failed (${o.err_cat})" }
+        return "$label ${o.state}"
+    }
+    "$label waiting"
+}
+
+priv fn fmt_audio_obs(label: str, s: SourceObs, l: LevelObs) -> str {
+    let st = if s.ran {
+        if s.channels > 0 { "running ${s.channels} ch" } else { "running" }
+    } else if !s.code.is_empty() { s.code.clone() }
+    else if !s.state.is_empty() { s.state.clone() }
+    else { "waiting" }
+    if !l.seen { return "$label $st, no meter" }
+    let motion = if l.moved { "moved" } else { "quiet" }
+    "$label $st, $motion (peak ${fmt_db(l.max_db)})"
+}
+
+priv struct HandsonObs {
+    screen: SourceObs = SourceObs {},
+    window: SourceObs = SourceObs {},
+    camera: SourceObs = SourceObs {},
+    mic: SourceObs = SourceObs {},
+    desktop: SourceObs = SourceObs {},
+    browser: SourceObs = SourceObs {},
+    browser_sandbox_blocked: bool = false,
+    phone: SourceObs = SourceObs {},
+    phone_added: bool = false,
+    mic_lvl: LevelObs = LevelObs {},
+    desk_lvl: LevelObs = LevelObs {},
+    rec_active: bool = false,
+    rec_manifest: str = "",
+    rec_checked: bool = false,
+    rec_valid: bool = false,
+    rec_slow: bool = false,
+    rec_summary: str = "no recording yet",
+    hk_reg_global: u64 = 0,
+    hk_reg_total: u64 = 0,
+    hk_global: u64 = 0,
+    hk_focused: u64 = 0,
+    hk_err: str = "",
+    proj_opened: bool = false,
+    proj_closed: bool = false,
+    proj_now: u64 = 0,
+    events_lines: u64 = 0,
+    engine_running: bool = false,
+}
+
+priv struct StepSpec {
+    id: str,
+    step: str,
+    title: str,
+    question: str,
+    hint: str,
+}
+
+priv fn handson_steps() -> Vec<StepSpec> {
+    [
+        StepSpec {
+            id: "screen", step: "1/8", title: "Screen & window",
+            question: "Do your screen and window look right?",
+            hint: "Select Screen or Window in Main and pick a target if asked.",
+        },
+        StepSpec {
+            id: "camera", step: "2/8", title: "Webcam",
+            question: "Does your webcam picture look right?",
+            hint: "Check the Webcam corner in Main; allow access or pick a device.",
+        },
+        StepSpec {
+            id: "audio", step: "3/8", title: "Mic & desktop audio",
+            question: "Did your mic and desktop audio meters move?",
+            hint: "Speak into your mic and play a short sound on this computer.",
+        },
+        StepSpec {
+            id: "recording", step: "4/8", title: "Short recording",
+            question: "Did recording start and stop cleanly?",
+            hint: "Click Record, wait about 5 seconds, then click Stop to validate.",
+        },
+        StepSpec {
+            id: "hotkey", step: "5/8", title: "Global hotkey",
+            question: "Did the scene switch while another app had focus?",
+            hint: "Focus another app, then press Ctrl+Alt+Shift+J (Browser) or K (Main).",
+        },
+        StepSpec {
+            id: "projector", step: "6/8", title: "Projector",
+            question: "Did the projector open with a picture and close cleanly?",
+            hint: "Open a Program Projector (View menu or Ctrl/Cmd+K), then close it.",
+        },
+        StepSpec {
+            id: "browser", step: "7/8", title: "Browser source",
+            question: "Does the bundled test page show and animate?",
+            hint: "Switch to the Browser scene and check the moving counter and bar.",
+        },
+        StepSpec {
+            id: "phone", step: "8/8", title: "Phone camera (optional)",
+            question: "Did your phone camera connect and look right?",
+            hint: "Optional: open Connect -> Phone and scan the QR code, or click Skip.",
+        },
+    ]
+}
+
+priv fn step_observed(id: str, o: HandsonObs) -> str {
+    match id {
+        "screen" => "${fmt_video_obs("screen", o.screen)}; ${fmt_video_obs("window", o.window)}",
+        "camera" => fmt_video_obs("camera", o.camera),
+        "audio" => "${fmt_audio_obs("mic", o.mic, o.mic_lvl)}; ${fmt_audio_obs("desktop", o.desktop, o.desk_lvl)}",
+        "recording" => {
+            if o.rec_active && !o.rec_checked { "recording in progress" }
+            else { o.rec_summary.clone() }
+        },
+        "hotkey" => {
+            let base = "registered ${o.hk_reg_global}/${o.hk_reg_total} global; fired ${o.hk_global} global, ${o.hk_focused} focused"
+            if o.hk_err.is_empty() { base } else { "$base; error ${o.hk_err}" }
+        },
+        "projector" => {
+            let op = if o.proj_opened { "yes" } else { "no" }
+            let cl = if o.proj_closed { "yes" } else { "no" }
+            "opened $op, closed $cl, open now ${o.proj_now}"
+        },
+        "browser" => {
+            if !o.browser.ran && o.browser_sandbox_blocked { "browser sandbox blocked (userns restricted)" }
+            else { fmt_video_obs("browser", o.browser) }
+        },
+        "phone" => {
+            if !o.phone_added { "no phone source added" }
+            else { fmt_video_obs("phone", o.phone) }
+        },
+        _ => "",
+    }
+}
+
+priv fn step_engine_ok(id: str, o: HandsonObs) -> bool {
+    match id {
+        "screen" => o.screen.ran || o.window.ran,
+        "camera" => o.camera.ran,
+        "audio" => o.mic.ran || o.desktop.ran,
+        "recording" => o.rec_checked && o.rec_valid,
+        "hotkey" => o.hk_global > 0 || o.hk_focused > 0,
+        "projector" => o.proj_opened && o.proj_closed,
+        "browser" => o.browser.ran,
+        "phone" => o.phone.ran,
+        _ => false,
+    }
+}
+
+priv fn step_verdict(id: str, answer: str, o: HandsonObs) -> (str, str) {
+    let obs = step_observed(id, o)
+    if answer == "skip" { return ("SKIP", "skipped; $obs") }
+    if answer.is_empty() { return ("SKIP", "not answered; $obs") }
+    if answer == "no" { return ("FAIL", "tester: no; $obs") }
+    if !step_engine_ok(id, o) {
+        return ("FAIL", "tester: yes; not observed by engine; $obs")
+    }
+    if id == "recording" && o.rec_slow { return ("SLOW", "tester: yes; $obs") }
+    ("PASS", "tester: yes; $obs")
+}
+
+priv fn handson_setup(rec_dir: str, page_path: str) -> str {
+    let rec = std.json.encode(rec_dir)
+    let page = std.json.encode(page_path)
+    let raw = r##"{
+        "version": 1,
+        "name": "Hands-on test",
+        "canvas": {"width": 1280, "height": 720, "fps": 30},
+        "sources": [
+            {"id": "bg", "name": "Backdrop", "kind": "color", "color": "#16181d", "width": 1280, "height": 720},
+            {"id": "screen", "name": "Screen", "kind": "display"},
+            {"id": "window", "name": "Window", "kind": "window"},
+            {"id": "camera", "name": "Webcam", "kind": "camera"},
+            {"id": "mic", "name": "Microphone", "kind": "mic"},
+            {"id": "desktop", "name": "Desktop audio", "kind": "system_audio"},
+            {"id": "browser", "name": "Browser test", "kind": "browser", "file": @PAGE, "width": 640, "height": 360, "fps": 15},
+            {"id": "title", "name": "Scene label", "kind": "text", "text": "Scene 2 - Browser & Hotkey", "size": 36, "width": 800, "height": 60}
+        ],
+        "scenes": [
+            {"id": "main", "name": "Main", "items": [
+                {"source": "bg", "rect": {"x": 0, "y": 0, "width": 1280, "height": 720}},
+                {"source": "screen", "rect": {"x": 0, "y": 0, "width": 1280, "height": 720}},
+                {"source": "window", "rect": {"x": 24, "y": 24, "width": 420, "height": 236}},
+                {"source": "camera", "rect": {"x": 900, "y": 480, "width": 356, "height": 200}}
+            ]},
+            {"id": "second", "name": "Browser", "items": [
+                {"source": "bg", "rect": {"x": 0, "y": 0, "width": 1280, "height": 720}},
+                {"source": "browser", "rect": {"x": 320, "y": 180, "width": 640, "height": 360}},
+                {"source": "title", "rect": {"x": 40, "y": 32, "width": 800, "height": 60}}
+            ]}
+        ],
+        "hotkeys": {
+            "to-browser": {"keys": "ctrl+alt+shift+j", "action": "scene.switch", "args": {"scene": "second"}},
+            "to-main": {"keys": "ctrl+alt+shift+k", "action": "scene.switch", "args": {"scene": "main"}}
+        },
+        "recording": {
+            "folder": @REC,
+            "keep_free_gb": 0.5,
+            "program": {
+                "enabled": true,
+                "encoder": {"codec": "h264", "bit_depth": 8, "container": "mov"},
+                "audio": ["mic", "desktop"]
+            }
+        }
+    }"##
+    raw.replace("@REC", rec).replace("@PAGE", page)
+}
+
+priv fn write_prompt(dir: str, id: str, step: str, title: str, question: str, hint: str, observed: str, done: bool, mut last: str)
+    needs { std.sys.Fs } {
+    let flag = if done { "true" } else { "false" }
+    let encoded = "{\"id\":${std.json.encode(id)},\"step\":${std.json.encode(step)},\"title\":${std.json.encode(title)},\"question\":${std.json.encode(question)},\"hint\":${std.json.encode(hint)},\"observed\":${std.json.encode(observed)},\"done\":$flag}\n"
+    if encoded == last { return }
+    std.sys.Fs.write_atomic(path(dir, "prompt.json"), std.bytes.of_str(encoded).view_of()) catch { _ => return }
+    last = encoded
+}
+
+priv fn read_answer(dir: str, want_id: str) -> str needs { std.sys.Fs } {
+    let raw = (std.sys.Fs.read_text(path(dir, "answer.txt")) ?? "").trim()
+    let parts = raw.split(" ")
+    if parts.len() != 2 || parts[0] != want_id { return "" }
+    match parts[1] {
+        "yes" | "no" | "skip" => parts[1].clone(),
+        _ => "",
+    }
+}
+
+priv fn drain_events(r: Run, mut o: HandsonObs) needs { std.sys.Fs } {
+    let file = path(r.dir, "events.jsonl")
+    let st = std.sys.Fs.lstat(file) ?? return
+    if !(st.kind is .File) || st.len == 0 || st.len > 16777216 { return }
+    let raw = std.sys.Fs.read_text(file) ?? return
+    let lines = raw.split("\n")
+    // Skip the final element if the file does not end with a newline yet.
+    let complete = if raw.ends_with("\n") { lines.len() } else { lines.len().saturating_sub(1) }
+    if complete <= o.events_lines { return }
+    for i in o.events_lines..complete {
+        let line = lines[i].trim()
+        if line.is_empty() { continue }
+        let ev = std.json.Value.parse(line) ?? continue
+        let kind = text(ev, "type")
+        if kind == "levels" {
+            for row in rows(field(ev, "levels")) {
+                let src = text(row, "source")
+                let peak = field(row, "peak_db").as_f64() ?? continue
+                if src == "mic" { observe_level(mut o.mic_lvl, peak) }
+                else if src == "desktop" { observe_level(mut o.desk_lvl, peak) }
+            }
+        } else if kind == "hotkey_fired" && text(ev, "phase") == "press" {
+            let err = field(ev, "error")
+            if !err.is_null() {
+                o.hk_err = diagnostic(err.as_str() ?? "")
+            } else if text(ev, "source") == "global" {
+                o.hk_global += 1
+            } else {
+                o.hk_focused += 1
+            }
+        }
+    }
+    o.events_lines = complete
+}
+
+priv fn poll_handson(r: Run, watch: std.sys.SignalWatcher, step_id: str, mut o: HandsonObs)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Signals } fails { Problem } {
+    drain_events(r, mut o)
+    let st = match try call(r, watch, "status") {
+        .Ok(v) => v,
+        .Err(.Interrupted) => fail .Interrupted,
+        .Err(_) => return,
+    }
+    let eng = field(st, "engine")
+    o.engine_running = eng.is_object()
+    let phone_ids: Vec<str> = []
+    if step_id == "phone" {
+        if (try call(r, watch, "get")) is .Ok(got) {
+            for src in rows(field(field(got, "setup"), "sources")) {
+                let k = text(src, "kind")
+                if k is "whip" | "srt" {
+                    o.phone_added = true
+                    phone_ids.push(text(src, "id"))
+                }
+            }
+        }
+    }
+    for row in rows(field(eng, "sources")) {
+        let id = text(row, "source")
+        match id {
+            "screen" => observe_source(mut o.screen, row),
+            "window" => observe_source(mut o.window, row),
+            "camera" => observe_source(mut o.camera, row),
+            "mic" => observe_source(mut o.mic, row),
+            "desktop" => observe_source(mut o.desktop, row),
+            "browser" => observe_source(mut o.browser, row),
+            _ => {
+                if phone_ids.contains(id) { observe_source(mut o.phone, row) }
+            },
+        }
+    }
+    let live = field(st, "live")
+    if live.is_object() {
+        for row in rows(field(live, "levels")) {
+            let src = text(row, "source")
+            let peak = field(row, "peak_db").as_f64() ?? continue
+            if src == "mic" { observe_level(mut o.mic_lvl, peak) }
+            else if src == "desktop" { observe_level(mut o.desk_lvl, peak) }
+        }
+    }
+    o.rec_active = text(st, "state") is "starting" | "recording"
+    let manifest = text(field(st, "last"), "manifest")
+    if !manifest.is_empty() && manifest != o.rec_manifest && !o.rec_active {
+        o.rec_manifest = manifest.clone()
+        o.rec_checked = true
+        match try check_take(r, watch, manifest, false) {
+            .Ok(v) => {
+                o.rec_valid = true
+                o.rec_slow = v.slow
+                o.rec_summary = v.detail.clone()
+            },
+            .Err(.Interrupted) => fail .Interrupted,
+            .Err(.Failed(why)) => {
+                o.rec_valid = false
+                o.rec_slow = false
+                o.rec_summary = "invalid (${diagnostic(why)})"
+            },
+            .Err(_) => {
+                o.rec_valid = false
+                o.rec_slow = false
+                o.rec_summary = "invalid (unclassified)"
+            },
+        }
+    }
+    if step_id == "hotkey" || o.hk_reg_total == 0 {
+        match try call(r, watch, "hotkeys_get") {
+            .Ok(hk) => {
+                let regs = rows(field(hk, "registrations"))
+                let g = 0u64
+                for reg in regs {
+                    if field(reg, "global").as_bool() == .Some(true) { g += 1 }
+                }
+                o.hk_reg_total = regs.len()
+                o.hk_reg_global = g
+            },
+            .Err(.Interrupted) => fail .Interrupted,
+            .Err(_) => (),
+        }
+    }
+    if step_id == "projector" || o.proj_opened {
+        match try call(r, watch, "projector_list") {
+            .Ok(pl) => {
+                let n = rows(field(pl, "projectors")).len()
+                o.proj_now = n
+                if n > 0 { o.proj_opened = true }
+                else if o.proj_opened { o.proj_closed = true }
+            },
+            .Err(.Interrupted) => fail .Interrupted,
+            .Err(_) => (),
+        }
+    }
+}
+
+priv fn launch_app_proc(r: Run, program: str, log_name: str, seconds: u64) -> std.sys.IoChild
+    needs { std.sys.Process } fails { Problem } {
+    // On macOS, disclaim the terminal's TCC responsibility while keeping the
+    // child in our own process group so Ctrl-C still terminates it directly.
+    let cmd = if !win() && !linux() {
+        command(r, exe(r.kit, "hwprobe"), ["--disclaim", program.clone()], seconds)
+    } else {
+        command(r, program, [], seconds)
+    }
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null,
+        stderr: .File { path: path(r.dir, log_name), append: true },
+        own_group: true, reset_sigpipe: true,
+    }) ?? fail .Failed("launch failed")
+}
+
+priv fn handson(kit: str, commit: str, args: Vec<str>, watch: std.sys.SignalWatcher) -> u8
+    needs { Meter, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Random } {
+    let ap = app_paths(kit)
+    if !(std.sys.Fs.exists(ap.ui) ?? false) || !(std.sys.Fs.exists(ap.page) ?? false) {
+        std.sys.Stdio.eprintln("Hands-on app archive is missing from this kit; run the launcher with --hands-on.")
+        return 2
+    }
+    let app_commit = (std.sys.Fs.read_text(path(path(kit, "app"), "COMMIT")) ?? "").trim()
+    if app_commit != commit {
+        std.sys.Stdio.eprintln("Hands-on app archive revision does not match the kit.")
+        return 2
+    }
+    let r = config(kit, "handson", false) ?? return 2
+    defer discard(r)
+    let ho_dir = path(r.dir, "handson")
+    let rec_dir = path(r.dir, "recordings")
+    std.sys.Fs.create_dir_mode(ho_dir, 0o700) ?? return 2
+    std.sys.Fs.create_dir_mode(rec_dir, 0o700) ?? return 2
+    let page_dst = path(r.dir, "handson.html")
+    let page_src = std.sys.Fs.read_text(ap.page) ?? return 2
+    std.sys.Fs.write_atomic(page_dst, std.bytes.of_str(page_src).view_of()) catch { _ => return 2 }
+
+    r.env.push("ISOCAST_HANDSON_DIR=$ho_dir")
+    r.env.push("ISOCAST_UI_PREFS=${path(r.dir, "isocast-ui.json")}")
+    r.env.push("ISOCAST_BOOTSTRAP_LOG=${path(r.dir, "bootstrap.log")}")
+    r.env.push("ISOCAST_FONTS=${ap.fonts}")
+    r.env.push("ISOCAST_PROJECTOR_BIN=${ap.projector}")
+    r.env.push("ISOCAST_BROWSER_BIN=${ap.browser}")
+    r.env.push("ISOCAST_DAEMON=${ap.daemon}")
+    r.env.push("ISOCAST_CLI=${exe(kit, "isocast-ctl")}")
+    r.env.push("ISOCAST_METERS=${r.meter}")
+    if linux() {
+        let mesa = path(r.dir, "mesa-cache")
+        std.sys.Fs.create_dir_mode(mesa, 0o700) ?? ()
+        r.env.push("MESA_SHADER_CACHE_DIR=$mesa")
+        r.env.push("ISOCAST_MEDIA_BIN=${exe(kit, "isocast-media")}")
+    }
+
+    // Collect machine summary and, on Linux, check whether Cisco OpenH264 is
+    // needed before starting the interactive daemon.
+    let info = Machine { system: os_name(), detail: "machine information unavailable" }
+    let cisco = path(r.dir, "cisco.so")
+    let want_cisco = false
+    {
+        let probe_d = launch_app_proc(r, ap.daemon, "stderr.log", 120) catch {
+            _ => { std.sys.Stdio.eprintln("Could not launch isolated daemon."); return 1 },
+        }
+        defer std.sys.IoChild.abort(move probe_d)
+        match try ready(r, watch, mut probe_d) {
+            .Ok(_) => (),
+            .Err(.Interrupted) => return 130,
+            .Err(_) => { std.sys.Stdio.eprintln("Isolated daemon did not become ready."); return 1 },
+        }
+        match try call(r, watch, "doctor") {
+            .Ok(doc) => {
+                info = machine(r, watch, field(doc, "machine")) ?? return 130
+                if linux() && !args.contains("--no-cisco") {
+                    for check in rows(field(doc, "checks")) {
+                        if text(check, "name") != "hardware encoders" { continue }
+                        let detail = text(check, "detail")
+                        if !detail.contains("H.264") && !detail.contains("OpenH264") { want_cisco = true }
+                    }
+                }
+            },
+            .Err(.Interrupted) => return 130,
+            .Err(_) => (),
+        }
+        if (try end_daemon(r, watch, mut probe_d)) is .Err(.Interrupted) { return 130 }
+    }
+    Meter.unlink(r.meter)
+    if want_cisco {
+        std.sys.Stdio.eprintln("No compatible H.264 provider. Fetching OpenH264 Video Codec provided by Cisco Systems, Inc. (see CISCO_H264_LICENSE.txt).")
+        let cmd = command(r, "/bin/sh", [path(kit, "cisco.sh"), cisco.clone()], 905)
+        let fetch = try run_child(watch, "Cisco", cmd)
+        if fetch is .Err(.Interrupted) || interrupted(watch) { return 130 }
+        if fetch is .Ok(out) && out.status is .Code { code: 0 } {
+            r.env.push("BLOOD_OPENH264_PATH=$cisco")
+        }
+    }
+
+    let steps = handson_steps()
+    let answers: Vec<str> = []
+    for _ in 0..steps.len() { answers.push("") }
+    let obs = HandsonObs {}
+    if linux() {
+        let sb_cmd = command(r, ap.browser, ["--sandbox-status"], 10)
+        match try run_child(watch, "isocast-browser", sb_cmd) {
+            .Ok(out) => {
+                if out.stdout.trim().starts_with("sandbox off:") { obs.browser_sandbox_blocked = true }
+            },
+            .Err(.Interrupted) => return 130,
+            .Err(_) => (),
+        }
+    }
+    let daemon_err = ""
+    let ui_err = ""
+    {
+        let daemon = launch_app_proc(r, ap.daemon, "stderr.log", 3600) catch {
+            _ => { std.sys.Stdio.eprintln("Could not launch isolated daemon."); return 1 },
+        }
+        defer std.sys.IoChild.abort(move daemon)
+        match try ready(r, watch, mut daemon) {
+            .Ok(_) => (),
+            .Err(.Interrupted) => return 130,
+            .Err(_) => { std.sys.Stdio.eprintln("Isolated daemon did not become ready."); return 1 },
+        }
+        let rev = match try call(r, watch, "get") {
+            .Ok(g) => field(g, "revision").as_u64() ?? 0,
+            .Err(.Interrupted) => return 130,
+            .Err(_) => { std.sys.Stdio.eprintln("Could not read initial setup."); return 1 },
+        }
+        let doc = handson_setup(rec_dir, page_dst)
+        match try rpc(r, watch, "apply", "{\"revision\":$rev,\"setup\":$doc}") {
+            .Ok(_) => (),
+            .Err(.Interrupted) => return 130,
+            .Err(.Failed(why)) => { std.sys.Stdio.eprintln("Could not apply hands-on setup: $why"); return 1 },
+            .Err(_) => { std.sys.Stdio.eprintln("Could not apply hands-on setup."); return 1 },
+        }
+        if (try rpc(r, watch, "engine", r#"{"running":true}"#)) is .Err(.Interrupted) { return 130 }
+
+        let ev_cmd = command(r, exe(kit, "isocast-ctl"),
+            ["--json", "--no-start", "--socket", r.socket.clone(), "watch", "--levels", "--kinds", "levels,hotkey_fired"], 3600)
+        let watcher = std.sys.spawn_io(ev_cmd, std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .File { path: path(r.dir, "events.jsonl"), append: true },
+            stderr: .Null,
+            own_group: true, reset_sigpipe: true,
+        }) catch { _ => { std.sys.Stdio.eprintln("Could not start event watcher."); return 1 } }
+        defer std.sys.IoChild.abort(move watcher)
+
+        let last_prompt = ""
+        let idx = 0u64
+        let s0 = steps[0]
+        write_prompt(ho_dir, s0.id, s0.step, s0.title, s0.question, s0.hint, step_observed(s0.id, obs), false, mut last_prompt)
+
+        std.sys.Stdio.eprintln("Opening isolated Isocast window. Follow the bar at the bottom; close the app or press Ctrl-C to stop.")
+        let ui = launch_app_proc(r, ap.ui, "ui.log", 3600) catch {
+            _ => { std.sys.Stdio.eprintln("Could not launch Isocast desktop app."); return 1 },
+        }
+        defer std.sys.IoChild.abort(move ui)
+
+        loop {
+            if interrupted(watch) { return 130 }
+            if (ui.try_wait() ?? .None) is .Some(st) {
+                if !(st is .Code { code: 0 }) { ui_err = "app exited (${exit_label(st)})" }
+                break
+            }
+            if (daemon.try_wait() ?? .None) is .Some(st) {
+                daemon_err = "daemon exited (${exit_label(st)})"
+                break
+            }
+            let cur_id = if idx < steps.len() { steps[idx].id.clone() } else { "done" }
+            if (try poll_handson(r, watch, cur_id, mut obs)) is .Err(.Interrupted) { return 130 }
+            if idx < steps.len() {
+                let ans = read_answer(ho_dir, steps[idx].id)
+                if !ans.is_empty() {
+                    answers[idx] = ans
+                    idx += 1
+                }
+            }
+            if idx < steps.len() {
+                let s = steps[idx]
+                write_prompt(ho_dir, s.id, s.step, s.title, s.question, s.hint, step_observed(s.id, obs), false, mut last_prompt)
+            } else {
+                write_prompt(ho_dir, "done", "Done", "Hands-on complete",
+                    "Click Finish to close and save isocast-handson.md.",
+                    "Everything in this temporary session is deleted on close.", "", true, mut last_prompt)
+            }
+            if (try wait_ms(watch, 350)) is .Err(.Interrupted) { return 130 }
+        }
+        if interrupted(watch) { return 130 }
+        // Final drain so a recording stopped just before closing is still checked.
+        if daemon_err.is_empty() {
+            if obs.rec_active {
+                if (try call(r, watch, "stop")) is .Err(.Interrupted) { return 130 }
+            }
+            if (try poll_handson(r, watch, "done", mut obs)) is .Err(.Interrupted) { return 130 }
+            if (try end_daemon(r, watch, mut daemon)) is .Err(.Interrupted) { return 130 }
+        }
+    }
+    if interrupted(watch) { return 130 }
+
+    let (media_why, cap_why) = device_stderr_reasons(r)
+    let passed = 0u64
+    let slow = 0u64
+    let failed = 0u64
+    let skipped = 0u64
+    let body = "| Check | Result | Observation |\n|---|---|---|\n"
+    let failures = ""
+    for i in 0..steps.len() {
+        let id = steps[i].id
+        let (tag, detail) = step_verdict(id, answers[i], obs)
+        match tag {
+            "PASS" => passed += 1,
+            "SLOW" => { passed += 1; slow += 1 },
+            "FAIL" => {
+                failed += 1
+                failures.push("\n    $id\n    hwprobe: $detail\n")
+            },
+            _ => skipped += 1,
+        }
+        body.push("| $id | $tag | $detail |\n")
+    }
+    if !daemon_err.is_empty() || !ui_err.is_empty() || (failed > 0 && (!media_why.is_empty() || !cap_why.is_empty())) {
+        let extra = ""
+        if !daemon_err.is_empty() { extra.push("    session: $daemon_err\n") }
+        if !ui_err.is_empty() { extra.push("    session: $ui_err\n") }
+        if !media_why.is_empty() { extra.push("    media: $media_why\n") }
+        if !cap_why.is_empty() { extra.push("    capture: $cap_why\n") }
+        failures.push("\n    session\n$extra")
+    }
+    let slow_tag = if slow > 0 { " ($slow slow)" } else { "" }
+    let slow_note = if slow > 0 { ", $slow slow" } else { "" }
+    let md = "$passed/${passed+failed} passed$slow_tag | ${info.system} | ${info.gpu} | ${commit[0..8]}\n\n"
+    md.push("${info.detail}\n\nIsocast edge `$commit`; $failed failed$slow_note, $skipped skipped (hands-on)\n\n$body")
+    if !failures.is_empty() { md.push("\nScrubbed diagnostics:\n$failures") }
+    if interrupted(watch) { return 130 }
+    std.sys.Stdio.write_out(md) ?? return 1
+    if interrupted(watch) { return 130 }
+    std.sys.Fs.write_atomic("isocast-handson.md", std.bytes.of_str(md).view_of()) catch {
+        _ => { std.sys.Stdio.eprintln("Could not save isocast-handson.md in this directory."); return 1 },
+    }
+    if interrupted(watch) { return 130 }
+    if failed > 0 || !daemon_err.is_empty() || !ui_err.is_empty() { 1 } else { 0 }
+}
+
+test "handson observations use only fixed vocabulary and numbers" {
+    let o = HandsonObs {}
+    let cam = std.json.Value.parse(r#"{"source":"camera","state":"failed","code":"secret_code","error":"Logitech C920 /dev/video0 permission denied"}"#) ?? .Null
+    observe_source(mut o.camera, cam)
+    let txt = fmt_video_obs("camera", o.camera)
+    assert txt == "camera failed (permission)"
+    assert !txt.contains("Logitech") && !txt.contains("video0") && !txt.contains("secret")
+
+    let scr = std.json.Value.parse(r#"{"source":"screen","state":"running","width":1920,"height":1080,"received_fps":29.8}"#) ?? .Null
+    observe_source(mut o.screen, scr)
+    assert fmt_video_obs("screen", o.screen) == "screen running 1920x1080 30 fps"
+
+    observe_level(mut o.mic_lvl, -80.0)
+    assert !o.mic_lvl.moved
+    observe_level(mut o.mic_lvl, -18.2)
+    assert o.mic_lvl.moved
+    assert fmt_audio_obs("mic", o.mic, o.mic_lvl) == "mic waiting, moved (peak -18 dB)"
+
+    let (t1, _) = step_verdict("camera", "yes", o)
+    assert t1 == "FAIL"
+    let (t2, _) = step_verdict("screen", "yes", o)
+    assert t2 == "PASS"
+    let (t3, _) = step_verdict("phone", "skip", o)
+    assert t3 == "SKIP"
+    let (t4, _) = step_verdict("phone", "", o)
+    assert t4 == "SKIP"
+    let (t5, _) = step_verdict("screen", "no", o)
+    assert t5 == "FAIL"
+    o.browser_sandbox_blocked = true
+    assert step_observed("browser", o) == "browser sandbox blocked (userns restricted)"
+}

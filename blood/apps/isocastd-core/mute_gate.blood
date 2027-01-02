@@ -9,6 +9,16 @@ priv const MUTE_START_ALL: i64 = -4611686018427387904i64
 priv const MUTE_SAMPLE_TICKS: i64 = 2940i64
 priv const MUTE_FADE_SAMPLES: i64 = 128i64
 priv const MUTE_FADE_TICKS: i64 = MUTE_FADE_SAMPLES * MUTE_SAMPLE_TICKS
+// Upper bound on how long a network source's unmute may wait for its marked
+// pre-edge socket boundary to finish reading at normal pace.
+priv const NET_UNMUTE_MAX_DEFER_MS: i64 = 2000i64
+// Hard ceiling (from the unmute edge) on keeping a transport's post-cap
+// pre-edge cut active if rx_mark/rx_pending keeps failing or never clears.
+priv const NET_UNMUTE_HARD_LIMIT_MS: u64 = 5000u64
+
+priv fn net_unmute_deadline(now: i64) -> i64 {
+    now.saturating_add(NET_UNMUTE_MAX_DEFER_MS * (mediatime.TICKS_PER_SEC.to_i64() / 1000))
+}
 // Rate-aware read-time mute pads (in 48 kHz output frames) for unlocked device
 // ASRC (8..=768 kHz). After audio_extra_delay_frames, the impulse center sits
 // at +96 output frames; the 128-tap FIR (+/-64) and inner DLL clamp (+/-8) span
@@ -66,6 +76,9 @@ priv struct MuteSource {
     id_lo: u64 = 0,
     id_hi: u64 = 0,
     muted: bool = false,
+    drain_pending: bool = false,
+    drain_gen: u64 = 0,
+    drain_deadline: i64 = 0,
     inherited: bool = false,
     present: bool = true,
     incarnation: u64 = 1,
@@ -83,6 +96,7 @@ priv struct MuteTimeline {
     has_origin: bool = false,
     // Transient reactor-only fields for the active engine and dispatched hotkey edge.
     live_publish: bool = false,
+    gate_net_unmute: bool = false,
     edge_tick: i64 = 0,
     edge_source: str = "",
     edge_is_mute: bool = false,
@@ -162,8 +176,12 @@ priv struct MuteGate {
     fades: Vec<MuteVoiceFade> = [],
 }
 
+priv fn is_net_audio_kind(kind: str) -> bool {
+    kind == "srt" || kind == "whip" || is_netsrc_kind(kind)
+}
+
 priv fn is_live_audio_kind(kind: str) -> bool {
-    live_sound(kind) || kind == "browser" || kind == "srt" || kind == "whip" || is_netsrc_kind(kind)
+    live_sound(kind) || kind == "browser" || is_net_audio_kind(kind)
 }
 
 priv fn hotkey_edge_tick(edge: std.json.Value) -> i64 {
@@ -459,7 +477,7 @@ priv fn record_mute_timeline_at(mut tl: MuteTimeline, setup: isocast.proto.Setup
                 break
             }
         }
-        let muted = !enabled || (hold_muted ?? src.muted)
+        let muted = !enabled || isocast.proto.ingest_audio_muted(item) || (hold_muted ?? src.muted)
         let inherits_mute = false
         let deleg_edge = false
         let mon_mode = isocast.proto.text(isocast.proto.get(item, "audio"), "monitor", "off")
@@ -472,30 +490,61 @@ priv fn record_mute_timeline_at(mut tl: MuteTimeline, setup: isocast.proto.Setup
             if force_muted { muted = true }
             deleg_edge = hit_edge
         }
+        let is_net = is_net_audio_kind(src.kind)
+        let defer_open = tl.gate_net_unmute && is_net
         let edge_hits = !edge_source.is_empty() && (src.id == edge_source || deleg_edge)
         if (tl.sources.find_index { row => row.id == src.id }) is .Some(idx) {
             let cur = tl.sources[idx].clone()
             if !cur.present {
                 cur.present = true
                 cur.muted = muted
+                cur.drain_pending = !muted && defer_open
+                if cur.drain_pending {
+                    cur.drain_gen = cur.drain_gen.saturating_add(1)
+                    cur.drain_deadline = net_unmute_deadline(now)
+                }
                 cur.inherited = muted && inherits_mute
                 cur.incarnation = alloc_mute_incarnation(mut tl)
                 cur.removed_at = 0
-                cur.min_close = if muted { std.num.max(MUTE_START_ALL, now) } else { MUTE_START_ALL }
-                cur.spans = initial_mute_spans(muted, now)
+                let hold_open = muted || cur.drain_pending
+                cur.min_close = if hold_open { std.num.max(MUTE_START_ALL, now) } else { MUTE_START_ALL }
+                cur.spans = initial_mute_spans(hold_open, now)
                 changed = true
             } else {
                 let prev_muted = cur.muted
                 let prev_min_close = cur.min_close
-                // Never backdate an opening on a target whose mute state can
-                // combine its own mute with an inherited delegator mute, so a
-                // delayed release cannot shorten the other reason's interval.
-                let allow_edge = muted || (!inherits_mute && !cur.inherited)
+                // Never backdate an opening on an inheriting target or a gated
+                // network input (whose marked pre-edge socket backlog is read
+                // and stamped before the open mute span closes).
+                let allow_edge = muted || (!inherits_mute && !cur.inherited && !defer_open)
                 let is_target = valid_edge && edge_hits && allow_edge
                 let at = if is_target { edge_tick } else { now }
                 let backdate = is_target && edge_is_mute && edge_tick < now
                 let is_stroke_target = stroke != 0 && edge_hits && allow_edge
-                if set_mute_entry_at(mut cur, muted, at, now, backdate) {
+                if !is_net && cur.drain_pending {
+                    cur.drain_pending = false
+                    cur.muted = muted
+                    if !muted { let _ = close_mute_span(mut cur, now, now) }
+                    let _ = prune_mute_spans(mut cur.spans, now)
+                    changed = true
+                } else if prev_muted && !muted && defer_open {
+                    cur.muted = false
+                    cur.drain_pending = true
+                    cur.drain_gen = cur.drain_gen.saturating_add(1)
+                    cur.drain_deadline = net_unmute_deadline(now)
+                    cur.min_close = std.num.max(cur.min_close, now)
+                    if cur.spans.is_empty() || cur.spans[cur.spans.len() - 1].end.is_some() {
+                        let _ = open_mute_span(mut cur, now)
+                    }
+                    let _ = prune_mute_spans(mut cur.spans, now)
+                    changed = true
+                } else if muted && cur.drain_pending {
+                    cur.drain_pending = false
+                    cur.muted = true
+                    if backdate { let _ = open_mute_span(mut cur, at) }
+                    let _ = prune_mute_spans(mut cur.spans, now)
+                    changed = true
+                } else if set_mute_entry_at(mut cur, muted, at, now, backdate) {
                     changed = true
                 }
                 if is_stroke_target && (muted != prev_muted || (muted && edge_is_mute)) {
@@ -508,9 +557,13 @@ priv fn record_mute_timeline_at(mut tl: MuteTimeline, setup: isocast.proto.Setup
             let (id_lo, id_hi) = sound_id_digest(src.id)
             if id_lo == 0 && id_hi == 0 { continue }
             let incarnation = alloc_mute_incarnation(mut tl)
-            let min_close = if muted { std.num.max(MUTE_START_ALL, now) } else { MUTE_START_ALL }
-            let spans = initial_mute_spans(muted, now)
-            tl.sources.push(MuteSource { id: src.id.clone(), id_lo, id_hi, muted, inherited: muted && inherits_mute, present: true, incarnation, min_close, spans })
+            let drain_pending = !muted && defer_open
+            let drain_gen = if drain_pending { 1u64 } else { 0u64 }
+            let drain_deadline = if drain_pending { net_unmute_deadline(now) } else { 0i64 }
+            let hold_open = muted || drain_pending
+            let min_close = if hold_open { std.num.max(MUTE_START_ALL, now) } else { MUTE_START_ALL }
+            let spans = initial_mute_spans(hold_open, now)
+            tl.sources.push(MuteSource { id: src.id.clone(), id_lo, id_hi, muted, drain_pending, drain_gen, drain_deadline, inherited: muted && inherits_mute, present: true, incarnation, min_close, spans })
             changed = true
         }
     }
@@ -523,6 +576,7 @@ priv fn record_mute_timeline_at(mut tl: MuteTimeline, setup: isocast.proto.Setup
             cur.removed_at = now
             changed = true
         }
+        if cur.drain_pending { cur.drain_pending = false; changed = true }
         if set_mute_entry_at(mut cur, true, now, now, false) { changed = true }
         tl.sources[i] = cur
     }
@@ -610,6 +664,70 @@ priv fn publish_mutes_inline(mut s: Server) needs { Host } {
     if Host.os_rpc(MUTE_PUBLISH_RPC, payload) == "ok" {
         s.mutes.published = s.mutes.rev
     }
+}
+
+priv fn net_unmute_gen(tl: MuteTimeline, id: str) -> u64 {
+    if id.is_empty() { return 0 }
+    for row in tl.sources {
+        if row.id == id && row.present && !row.muted && row.drain_pending { return row.drain_gen }
+    }
+    0
+}
+
+priv fn net_unmute_pending(tl: MuteTimeline, id: str) -> bool {
+    net_unmute_gen(tl, id) != 0
+}
+
+priv fn net_unmute_expired(tl: MuteTimeline, id: str, now: i64) -> bool {
+    if id.is_empty() { return false }
+    tl.sources.any { row => row.id == id && row.present && !row.muted && row.drain_pending && now >= row.drain_deadline }
+}
+
+priv fn any_net_unmute_pending(tl: MuteTimeline) -> bool {
+    tl.sources.any { row => row.present && !row.muted && row.drain_pending }
+}
+
+priv fn mute_source_is_muted(tl: MuteTimeline, id: str) -> bool {
+    if id.is_empty() { return false }
+    tl.sources.any { row => row.id == id && row.present && (row.muted || row.drain_pending) }
+}
+
+// Close a network input's held mute span strictly after `now` once its marked
+// pre-edge boundary has been consumed (or its deferral deadline elapsed), so
+// every packet stamped before completion has rx_lo <= now < close_t.
+priv fn complete_net_unmute_timeline(mut tl: MuteTimeline, id: str, now: i64) -> bool {
+    if id.is_empty() { return false }
+    let .Some(idx) = (tl.sources.find_index { row => row.id == id && row.present && !row.muted && row.drain_pending }) else {
+        return false
+    }
+    let cur = tl.sources[idx].clone()
+    cur.drain_pending = false
+    let close_t = now.saturating_add(1)
+    let _ = close_mute_span(mut cur, close_t, close_t)
+    let _ = prune_mute_spans(mut cur.spans, close_t)
+    tl.sources[idx] = cur
+    tl.rev += 1
+    true
+}
+
+priv fn complete_net_unmute(mut s: Server, id: str) needs { Host } {
+    if complete_net_unmute_timeline(mut s.mutes, id, ticks()) {
+        publish_mutes_inline(mut s)
+    }
+}
+
+priv fn complete_unbound_net_unmutes(mut s: Server, kind: str, bound_ids: [str]) needs { Host } {
+    if !any_net_unmute_pending(s.mutes) { return }
+    let now = ticks()
+    let ready: Vec<str> = []
+    for src in s.ctl.setup.sources {
+        let matches = if kind == "netsrc" { is_netsrc_kind(src.kind) } else { src.kind == kind }
+        if !matches || !net_unmute_pending(s.mutes, src.id) { continue }
+        if !(bound_ids.any { b => b == src.id }) || net_unmute_expired(s.mutes, src.id, now) {
+            ready.push(src.id.clone())
+        }
+    }
+    for id in ready { complete_net_unmute(mut s, id) }
 }
 
 priv fn record_mute_state(mut s: Server) needs { Host } {
@@ -2261,4 +2379,67 @@ test "Wasm mute overlap subtracts only unpadded old spans, and recreation/cap ru
     let srt_spans: Vec<MuteSpan> = [MuteSpan { start: MUTE_START_ALL, end: .Some(100 * sec) }]
     assert mute_range_muted(srt_spans, 100 * sec - 1024 * MUTE_SAMPLE_TICKS, 100 * sec + 256 * MUTE_SAMPLE_TICKS)
     assert !mute_range_muted(srt_spans, 100 * sec + 256 * MUTE_SAMPLE_TICKS, 100 * sec + 1280 * MUTE_SAMPLE_TICKS)
+}
+
+test "gated network unmute holds span open until drain or deadline and covers audio_source and inherited mute" {
+    let sec = mediatime.TICKS_PER_SEC.to_i64()
+    let ms = sec / 1000
+    let origin = 10 * sec
+    let muted_st = isocast.proto.parse_setup(r#"{
+        "version":1,"canvas":{"width":320,"height":180,"fps":30},
+        "sources":[
+            {"id":"srt1","kind":"srt","url":"srt://127.0.0.1:9000","audio":{"muted":true}},
+            {"id":"whip1","kind":"whip","audio_source":"none"},
+            {"id":"cam","kind":"whip","audio_source":"rtsp1","audio":{"muted":true}},
+            {"id":"rtsp1","kind":"rtsp","url":"rtsp://127.0.0.1:8554/s"},
+            {"id":"mic1","kind":"microphone","audio":{"muted":true}}
+        ],
+        "recording":{"program":{"audio":["srt1","whip1","cam","mic1"]}}
+    }"#)?
+    let open_st = isocast.proto.parse_setup(r#"{
+        "version":1,"canvas":{"width":320,"height":180,"fps":30},
+        "sources":[
+            {"id":"srt1","kind":"srt","url":"srt://127.0.0.1:9000","audio":{"muted":false}},
+            {"id":"whip1","kind":"whip","audio_source":"own"},
+            {"id":"cam","kind":"whip","audio_source":"rtsp1","audio":{"muted":false}},
+            {"id":"rtsp1","kind":"rtsp","url":"rtsp://127.0.0.1:8554/s"},
+            {"id":"mic1","kind":"microphone","audio":{"muted":false}}
+        ],
+        "recording":{"program":{"audio":["srt1","whip1","cam","mic1"]}}
+    }"#)?
+    let tl = MuteTimeline { origin, has_origin: true, gate_net_unmute: true }
+    record_mute_timeline(mut tl, muted_st, [], origin)
+    assert mute_source_is_muted(tl, "srt1")
+    assert mute_source_is_muted(tl, "whip1")
+    assert mute_source_is_muted(tl, "rtsp1")
+    assert !any_net_unmute_pending(tl)
+
+    // Unmute all four at +100 ms (with a backdated hotkey edge at +50 ms on srt1).
+    record_mute_timeline_at(mut tl, open_st, [], origin + 100 * ms, origin + 50 * ms, "srt1", false)
+    let g1 = net_unmute_gen(tl, "srt1")
+    assert g1 == 1
+    assert net_unmute_pending(tl, "whip1")
+    assert net_unmute_pending(tl, "rtsp1")
+    assert !net_unmute_pending(tl, "mic1")
+    let mic_row = mute_source_by_id(tl, "mic1") ?? fail fault("missing mic1")
+    assert !mute_range_muted(mic_row.spans, origin + 101 * ms, origin + 101 * ms)
+    for id in ["srt1", "whip1", "rtsp1"] {
+        let row = mute_source_by_id(tl, id) ?? fail fault("missing row")
+        assert mute_range_muted(row.spans, origin + 120 * ms, origin + 120 * ms)
+    }
+
+    // Re-muting and unmuting again keeps the span open and bumps drain_gen.
+    record_mute_timeline(mut tl, muted_st, [], origin + 130 * ms)
+    assert !net_unmute_pending(tl, "srt1") && mute_source_is_muted(tl, "srt1")
+    record_mute_timeline(mut tl, open_st, [], origin + 140 * ms)
+    assert net_unmute_gen(tl, "srt1") > g1
+    assert !net_unmute_expired(tl, "srt1", origin + 140 * ms + (NET_UNMUTE_MAX_DEFER_MS - 1) * ms)
+    assert net_unmute_expired(tl, "srt1", origin + 140 * ms + NET_UNMUTE_MAX_DEFER_MS * ms)
+
+    // Completing the drain at +150 ms silences packets stamped <= +150 ms and admits > +150 ms.
+    assert complete_net_unmute_timeline(mut tl, "srt1", origin + 150 * ms)
+    assert !net_unmute_pending(tl, "srt1")
+    let srt_row = mute_source_by_id(tl, "srt1") ?? fail fault("missing srt1")
+    assert mute_range_muted(srt_row.spans, origin + 150 * ms, origin + 150 * ms)
+    assert !mute_range_muted(srt_row.spans, origin + 150 * ms + 1, origin + 150 * ms + 100)
 }

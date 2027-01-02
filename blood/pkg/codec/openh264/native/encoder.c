@@ -319,9 +319,14 @@ static int initialize_cfg(Session *s, const Settings *c, int rc_mode, int qp, in
     return 0;
 }
 
+/* Match Rust Linux's recording quality ladder (1..=100 -> QP 38..=16). */
+static int quality_qp(uint32_t quality) {
+    return 38 - (int)(quality * 22u / 100u);
+}
+
 static int initialize(Session *s, const Settings *c) {
     int rc_mode = c->mode == 2 ? RC_OFF : RC_BITRATE;
-    int qp = 51 - (int)(c->quality * 50 / 100);
+    int qp = c->mode == 2 ? quality_qp(c->quality) : 0;
     s->active_qp = c->mode == 2 ? qp : 0;
     s->active_min_qp = -1;
     s->quality_warn_qp = 0;
@@ -377,7 +382,7 @@ static bool valid_level(unsigned level) {
 int32_t blood_oh264_open(const Settings *c, const uint8_t *path, size_t len, uint64_t *id) {
     if (!c || !id || !dimensions(c->width, c->height) || c->format > 1 || c->mode > 2 ||
         !c->keyint || c->keyint > INT_MAX || !c->den || c->num < c->den ||
-        (double)c->num / (double)c->den > 60 || c->quality > 100 || c->preset > 2 ||
+        (double)c->num / (double)c->den > 60 || (c->mode == 2 && c->quality == 0) || c->quality > 100 || c->preset > 2 ||
         !c->kbps || c->kbps > c->peak || c->peak > MAX_KBPS || !valid_level(c->level)) return INVALID;
     int rc = BUSY;
     lock();
@@ -439,7 +444,7 @@ static bool recover_dense(Session *s, const Picture26 *picture, Bitstream *bs, b
             }
         }
     }
-    int base = s->active_qp > 0 ? s->active_qp : 51 - (int)(cfg.quality * 50 / 100);
+    int base = s->active_qp > 0 ? s->active_qp : (cfg.mode == 2 ? quality_qp(cfg.quality) : 51);
     int qp = base + 6;
     if (qp < 26) qp = 26;
     if (qp > 51) qp = 51;
@@ -476,7 +481,7 @@ static int encode(Session *s, const Input *in, Image *image, uint64_t *length) {
         if ((want_key && s->frames_since_dense >= wait_frames) ||
             (uint64_t)s->frames_since_dense >= threshold) {
             Settings cfg = s->settings;
-            int target_qp = 51 - (int)(cfg.quality * 50 / 100);
+            int target_qp = cfg.mode == 2 ? quality_qp(cfg.quality) : 51;
             int try_rc = RC_BITRATE, try_qp = 0, try_min = -1;
             bool full_recover = true;
             if (cfg.mode == 2) {
@@ -512,7 +517,7 @@ static int encode(Session *s, const Input *in, Image *image, uint64_t *length) {
     if (!s->encoder || !s->initialized) {
         Settings cfg = s->settings;
         int rc_mode = (cfg.mode == 2 || s->rc_fallback) ? RC_OFF : RC_BITRATE;
-        int qp = s->active_qp > 0 ? s->active_qp : 51 - (int)(cfg.quality * 50 / 100);
+        int qp = s->active_qp > 0 ? s->active_qp : (cfg.mode == 2 ? quality_qp(cfg.quality) : 51);
         int min_qp = rc_mode == RC_BITRATE ? s->active_min_qp : -1;
         reset_encoder(s);
         if (initialize_cfg(s, &cfg, rc_mode, qp, min_qp) != 0) return FAULT;
