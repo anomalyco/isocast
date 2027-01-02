@@ -150,6 +150,7 @@ priv fn open_book(mut s: Server) needs { std.sys.Fs, mediaio.Storage, Host } fai
         s.ctl = isocast.control.Controller.new(setup)
     }
     load_clips(mut s, saved, path)?
+    load_saved_shows(mut s)
     let out = isocast.control.Outcome { reply: .Immediate("") }
     if !read_history(mut s.book) { problem(mut s, mut out); return }
     let n = s.book.log.len()
@@ -235,16 +236,25 @@ priv fn library(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
                 let next = assigned(copy, "name", isocast.proto.get(p, "name"))
                 check_sources(mut s, caller, next, false)?
                 let activate = isocast.proto.flag(p, "switch", false)
+                let has_copy_of = !isocast.proto.text(p, "copy_of", "").is_empty()
                 let checked = target_caller(s, authority, next)?
                 if activate {
                     next = keep_live_hidden_labels(s, checked, next, true)
+                    check_cover_switch_data(s, caller, if has_copy_of { source.clone() } else { "" }, !has_copy_of)?
                     isocast.proto.authorize_change(checked, s.ctl.setup, isocast.proto.from_setup(next)?)?
                     let _ = isocast.control.apply_saved(mut s.ctl, mut out, checked, isocast.proto.saved_setup(next), true)?
                 } else if !(caller is .LocalPerson { .. }) {
                     isocast.proto.authorize_change(inactive_caller(checked), s.ctl.setup, isocast.proto.from_setup(next)?)?
                 }
                 atomic("$dir/collections/$id.toml", collection_text(next)) ?? fail isocast.proto.invalid("collection: write failed")
-                if copy_binding_grants(mut s.binding_grants, source, id) { save_binding_grants(mut s) }
+                let copied_grants = copy_binding_grants(mut s.binding_grants, source, id)
+                if copied_grants { save_binding_grants(mut s) }
+                if has_copy_of {
+                    copy_collection_data(mut s, source, id)
+                } else {
+                    clear_leftover_collection_data(mut s, id)
+                    if copied_grants { note_collection_bindings_saved(mut s, id) }
+                }
                 if caller is .LocalPerson { .. } {
                     let files = s.page_files.clone()
                     for row in isocast.proto.items(isocast.proto.get(next, "sources")) {
@@ -286,7 +296,10 @@ priv fn library(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
         _ => fail isocast.proto.invalid("library method"),
     }
     let active = current(lib, kind)
-    if kind == .Collection && active != old { check_listener_collection(s, active)? }
+    if kind == .Collection && active != old {
+        check_listener_collection(s, active)?
+        check_cover_switch_data(s, caller, active, false)?
+    }
     if active != old || (method == "library_rename" && active == id && kind == .Collection) {
         let authority = caller.clone()
         let doc = if kind == .Collection {
@@ -315,15 +328,22 @@ priv fn library(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
         if files.len() != s.page_files.len() { save_browser_files(mut s, files)? }
         if delete_binding_grants(mut s.binding_grants, id) { save_binding_grants(mut s) }
     }
+    let prev_col = s.book.collection.clone()
+    let next_col = current(lib, .Collection)
+    if next_col != prev_col { check_cover_switch_data(s, caller, next_col, false)? }
     atomic("$dir/library.json", lib.to_json()) ?? fail isocast.proto.invalid("library: write failed")
     s.book.lib = lib
-    s.book.collection = current(s.book.lib, .Collection)
+    s.book.collection = next_col
+    let data_notes = commit_collection_switch(mut s, caller, prev_col, s.book.collection.clone())?
     s.plan.roots_dirty = true
     if method == "library_delete" {
         let path = if kind == .Collection { "$dir/collections/$id.toml" } else { "$dir/profiles/$id.json" }
         std.sys.Fs.remove(path) ?? ()
+        if kind == .Collection { delete_collection_data(mut s, id) }
     }
-    isocast.proto.object([("id", isocast.proto.string(id)), ("collection", isocast.proto.string(s.book.collection)), ("profile", isocast.proto.string(current(s.book.lib, .Profile)))])
+    let reply = isocast.proto.object([("id", isocast.proto.string(id)), ("collection", isocast.proto.string(s.book.collection)), ("profile", isocast.proto.string(current(s.book.lib, .Profile)))])
+    if !data_notes.is_empty() { reply = assigned(reply, "notes", isocast.proto.value(data_notes)) }
+    reply
 }
 
 test "recording and ordinary edits survive a damaged profile; only saving repairs it" {

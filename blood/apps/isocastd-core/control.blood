@@ -20,7 +20,8 @@ priv struct Server {
     vst_bypassed: bool = false, dirty: bool = false, setup_retry: u64 = 0, progress_at: u64 = 0, idle_until: u64 = 0,
     dns: BrowserDns = BrowserDns {},
     page_files: Vec<BrowserFile> = [], page_files_dirty: bool = false,
-    binding_grants: Vec<BindingGrant> = [], binding_grants_dirty: bool = false,
+    binding_grants: Vec<BindingGrant> = [], binding_grants_dirty: bool = false, binding_grants_loaded: bool = false,
+    data_persist: DataPersist = DataPersist {}, proj_persist: ProjPersist = ProjPersist {},
     ingress: Inputs = Inputs {},
     snap_queue: Vec<SnapJob> = [], snap_inflight: u64 = 0, snap_next: u64 = 0,
     inv: InventoryCache = InventoryCache {}, os_cache: OsProbeCache = OsProbeCache {},
@@ -34,12 +35,12 @@ priv struct Server {
     preview_id: str = "", report_issue: str = "", report_body: str = "", report_version: str = "", report_strict: bool = false, calibration: Calibration = Calibration {},
     projectors: Projectors = Projectors {}, shared: Vec<str> = ["", "", "", ""], next_ring: u64 = 1,
     parameter_sets: Vec<Vec<u8>> = [[], [], [], [], [], []],
-    unplugged: bool = false, hidden: Vec<std.json.Value> = [], rates: Rates = Rates {}, frames_peer: u64 = 0, frames_id: u64 = 0, offers: Vec<isocast.proto.Request> = [], replay_saves: Vec<isocast.proto.Request> = [],
+    unplugged: bool = false, zoomed_ids: Vec<str> = [], hidden: Vec<std.json.Value> = [], rates: Rates = Rates {}, frames_peer: u64 = 0, frames_id: u64 = 0, offers: Vec<isocast.proto.Request> = [], replay_saves: Vec<isocast.proto.Request> = [],
     microphones: Vec<MicWatch> = [], silent: bool = false, quiet_from: u64 = 0, env_key: bool = false, account: str = "", local: u64, extensions: Vec<Extension> = [], recording_roots: Vec<str> = [], root_bindings: Vec<RootBinding> = [], project_root: str = "", project_path: str = "",
     levels: [Level; 32] = [Level {}; 32], project_json: str = "", room: Room = Room {},
     reopen: bool = false, engine_retry_at: i64 = 0, engine_retry_step: u32 = 0, engine_warned: str = "", showing: Vec<Showing> = [], scene_tick: i64 = 0, portrait_offset: f64 = 0.0,
     portrait: Option<Uplink> = .None, portrait_header: Vec<u8> = [], portrait_at: u64 = 0,
-    buffer: Option<Buffer> = .None, retry_at: u64 = 0, shots: Vec<Shot> = [], plan: Plan = Plan {}, last_show: str = "",
+    buffer: Option<Buffer> = .None, retry_at: u64 = 0, shots: Vec<Shot> = [], plan: Plan = Plan {}, last_show: str = "", show_saved_ms: u64 = 0, show_dirty: bool = false,
     data: isocast.cues.DataStore = isocast.cues.DataStore.new(),
     held: Vec<str> = [], hotkeys: GlobalHotkeysState = GlobalHotkeysState {}, book: Book, cfg: Settings, ctl: isocast.control.Controller, clients: Vec<Client> = [], demand: Demand = Demand {},
     splitting: Option<(u64, str)> = .None,
@@ -136,7 +137,9 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
                 persist_setup(mut s, json)
                 setup_failed = s.setup_retry != 0
                 let _ = Host.os_rpc("sync_vst3", json)
+                sync_zoom_bits(mut s)
                 s.demand.version += 1
+                sync_data_demand_for_setup(mut s)
                 s.engine_retry_at = 0
                 s.engine_retry_step = 0
                 s.engine_warned = ""
@@ -331,6 +334,14 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
         }
         queue(mut s, client, reply)
     }
+    if s.ctl.show is .Some(sh) && sh.ended_at.is_none() && !sh.interrupted {
+        for ev in delivery.events {
+            if ev.kind == "warning" {
+                let msg = isocast.proto.text(isocast.proto.get(std.json.Value.parse(ev.json) ?? .Null, "params"), "message", "")
+                if !msg.is_empty() && !msg.starts_with("previous daemon launch") { show_push_warning(mut s, msg, Host.wall()) }
+            }
+        }
+    }
     queue_events(mut s, delivery.events)
     ws_observe_events(mut s, delivery.events)
     fence_inputs(mut s)
@@ -366,20 +377,8 @@ priv fn notify(mut s: Server, sig: isocast.control.Signal)
     needs { Host, std.sys.Fs, mediaio.Storage } fails { Fault } {
     let out = isocast.control.handle_signal(mut s.ctl, sig, ticks(), Host.wall())
     if s.ctl.session.is_none() && !s.room.source.is_empty() { room_config(mut s) }
-    if s.ctl.show is .Some(show) && show.ended_at.is_some() && show.id != s.last_show {
-        let id = show.id.clone()
-        let dir = "${s.book.dir}/shows"
-        if private_dir(s.book, dir) {
-            let req = isocast.proto.Request { method: "show_get", params: isocast.proto.object([("show", isocast.proto.string(id))]) }
-            let result = isocast.control.handle_rpc(mut s.ctl, .LocalPerson { by: "local" }, req, ticks(), Host.wall())
-            if result.reply is .Immediate(json) {
-                let value = isocast.proto.get(std.json.Value.parse(json) ?? .Null, "result")
-                if value.is_object() {
-                    let record = redact.scrub_json_line(value.encode())
-                    if (try atomic("$dir/$id.jsonl", "$record\n")).is_ok() { s.last_show = id.clone() }
-                }
-            }
-        }
+    if s.ctl.show is .Some(_) && !(sig is .Progress { .. } | .Telemetry(_) | .Tick) {
+        s.show_dirty = true
     }
     handle(mut s, 0, out)?
 }
@@ -539,6 +538,7 @@ priv fn message(mut s: Server, msg: Notice)
                 if !current.manifest.warnings.contains(text) { current.manifest.warnings.push(text.clone()); s.dirty = true }
                 s.ctl.session = .Some(current)
             }
+            show_push_warning(mut s, text, Host.wall())
             let out = isocast.control.Outcome { reply: .Immediate("") }
             isocast.control.emit(s.ctl, mut out, "warning", isocast.proto.object([("message", isocast.proto.string(text))]))
             queue_events(mut s, out.events)
@@ -1295,7 +1295,22 @@ priv fn dispatch_request(
         s.calibration.start = 0
         if s.book.settle != 0 { history_timer(mut s, true) }
         out = isocast.control.handle_rpc(mut s.ctl, caller, req, tick, Host.wall())
-    } else { out = isocast.control.handle_rpc(mut s.ctl, caller, req, tick, Host.wall()) }
+    } else {
+        let now_ms = Host.wall()
+        if req.method == "show_get" || req.method == "show_list" { show_sync_live_routes(mut s, now_ms) }
+        if req.method == "marker" || req.method == "switch_scene" || req.method == "take" {
+            s.ctl.live_clocks = show_active_clocks_vec(s, now_ms)
+        }
+        out = isocast.control.handle_rpc(mut s.ctl, caller, req, tick, now_ms)
+        s.ctl.live_clocks.clear()
+        if req.method == "start" || req.method == "stream_start" {
+            show_tag_metadata(mut s)
+            s.show_dirty = true
+        }
+        if req.method == "marker" || req.method == "switch_scene" || req.method == "take" || req.method == "pause" || req.method == "resume" || req.method == "split" {
+            if s.ctl.show.is_some() { s.show_dirty = true }
+        }
+    }
     if prior_srt is .Some(before) && (out.effects.any { e => e is .SaveSetupAtomic { .. } }) {
         for entry in imported {
             if saved_secret(s, entry.account) is .Some(prev) { defer prev.wipe(); pin_credential(mut s.pins, entry.account, prev.expose()) }
@@ -1425,6 +1440,7 @@ priv fn dispatch_request(
         if s.book.collection == before_bindings_col && req.method != "library_import" && req.method != "library_import_obs" && req.method != "library_create" {
             if remember_binding_grants(mut s.binding_grants, s.book.collection, before_bindings_raw, s.ctl.setup.raw, caller) {
                 s.binding_grants_dirty = true
+                note_binding_grants_changed(mut s)
             }
         }
     }
@@ -1438,6 +1454,7 @@ priv fn dispatch_request(
         if !same_binding_grants(s.binding_grants.view_of(), before_grants.view_of()) {
             s.binding_grants = before_grants
             save_binding_grants(mut s)
+            note_binding_grants_changed(mut s)
         }
         if s.binding_grants_dirty && s.setup_retry == 0 { s.setup_retry = Host.wall() + 500 }
         let err = isocast.proto.invalid(scrub(s, e.message))
