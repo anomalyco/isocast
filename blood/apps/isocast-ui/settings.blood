@@ -69,7 +69,7 @@ pub struct Bug { pub holds: str = "", pub text: str = "", pub path: str = "", pu
 
 pub enum SetMsg {
     Page(Page), Apply, Cancel, Done, Away, Dest(str), Secret(ui.FieldChange), SendSecret, ClearSecret, AddDest,
-    Record(str), Unheard(str), Chord { key: ui.KeyIn, mods: ui.Mods }, Unbind(str), Fire(str), Keys(str), Folder(str), File(str), Name { what: str, name: str }, Named, Ask(str), Updates, AutoUpdate,
+    Record(str), Unheard(str), Chord { key: ui.KeyIn, mods: ui.Mods }, Unbind(str), Fire(str), MuteKey { id: str, source: str }, RecordKey(str), Keys(str), Folder(str), File(str), Name { what: str, name: str }, Named, Ask(str), Updates, AutoUpdate,
     Osc, OscMay(u64), Find(str), Accounts, Sync(u64), ShowReport, CopyReport,
 }
 
@@ -94,7 +94,7 @@ pub fn Secret.change(mut s: Secret, c: ui.FieldChange) {
 pub fn Secret.is_empty(s: Secret) -> bool { s.raw.value.is_empty() }
 
 /// The text, once.
-priv fn Secret.take(mut s: Secret) -> str {
+pub fn Secret.take(mut s: Secret) -> str {
     let text = s.raw.value.clone()
     s.wipe()
     text
@@ -125,11 +125,12 @@ priv fn page_calls(mut m: Model, mut out: Vec<Cmd>, g: Page) {
         .Output => { for x in ["encoder_options", "replay_status"] { wonder(mut m, mut out, x, none) } }
         .Video => {}
         .Hotkeys => { for x in ["hotkeys_actions", "hotkeys_get", "library"] { wonder(mut m, mut out, x, none) } }
-        .Audio | .Cover => wonder(mut m, mut out, "devices", none)
+        .Audio => wonder(mut m, mut out, "devices", none)
+        .Cover => { for x in ["devices", "hotkeys_get"] { wonder(mut m, mut out, x, none) } }
         .Stream => { wonder(mut m, mut out, "status", none); ask_accounts(mut m, mut out) }
-        .General => { for x in ["library", "permissions", "virtual_camera_status"] { wonder(mut m, mut out, x, none) } }
+        .General => { for x in ["library", "permissions", "virtual_camera_status", "status"] { wonder(mut m, mut out, x, none) } }
         .Advanced => {
-            for x in ["websocket_status", "osc_status", "plugin_list", "doctor", "machine_profile", "debug_status"] { wonder(mut m, mut out, x, none) }
+            for x in ["websocket_status", "osc_status", "plugin_list", "doctor", "machine_profile", "debug_status", "status"] { wonder(mut m, mut out, x, none) }
             wonder(mut m, mut out, "estimate_capacity", jo([]))
             wonder(mut m, mut out, "logs", jo([("limit", jn(6u64))]))
         }
@@ -137,6 +138,12 @@ priv fn page_calls(mut m: Model, mut out: Vec<Cmd>, g: Page) {
 }
 
 pub fn open_settings(mut m: Model, mut out: Vec<Cmd>) {
+    // Re-opening Settings (for example via Cmd+,) must never wipe unsaved edits.
+    if m.sheet is .Settings && m.set.dirty {
+        let g = m.set.page
+        page_calls(mut m, mut out, g)
+        return
+    }
     m.sheet = .Settings
     m.set.base = m.raw.clone()
     m.set.edits = std.json.Value.Null
@@ -162,6 +169,10 @@ pub fn forget_forms(mut m: Model) {
     m.set.ask = ""
     m.set.find = ""
     m.set.hits = []
+    m.diagx.copied_tag = ""
+    m.diagx.copy_note = ""
+    m.diagx.plugin_pending = std.json.Value.Null
+    m.diagx.plugin_error = ""
 }
 
 /// Puts the engine's setup under the draft; what's been changed here stays changed.
@@ -209,7 +220,7 @@ priv fn draft_problem(base: std.json.Value, next: std.json.Value) -> str {
     let files: Vec<(str, str)> = [("recording/program/filename", "program")]
     for id in own_ids(next) { files.push(("recording/iso/filename", id.clone())) }
     if files.len() == 1 { files.push(("recording/iso/filename", "source")) }
-    for c in rows_of(next, "canvases") { let id = isocast.proto.text(c, "id", ""); files.push(("canvases@$id/recording/filename", "$id-program")) }
+    for (id, path, _) in diag_extra_canvases(next) { files.push(("$path/recording/filename", "$id-program")) }
     for (path, source) in files {
         let name = look_up(next, path)
         let why = if name == look_up(base, path) { "" } else { name_problem(plain(name), source) }
@@ -237,10 +248,12 @@ pub fn name_problem(pattern: str, source: str) -> str {
     ""
 }
 
-/// The sources that get a file of their own, by id.
+/// The sources that get a file of their own, by id (matching control/record.blood).
 priv fn own_ids(setup: std.json.Value) -> Vec<str> {
-    let picked = isocast.proto.strings(look_up(setup, "recording/iso/sources"))
-    [isocast.proto.text(s, "id", "") for s in rows_of(setup, "sources") if isocast.proto.flag(s, "iso", false) || picked.contains(isocast.proto.text(s, "id", ""))]
+    let iso = look_up(setup, "recording/iso")
+    let enabled = isocast.proto.flag(iso, "enabled", false)
+    let picked = isocast.proto.strings(isocast.proto.get(iso, "sources"))
+    [isocast.proto.text(s, "id", "") for s in rows_of(setup, "sources") if !sound_only(isocast.proto.text(s, "kind", "")) && (isocast.proto.flag(s, "iso", false) || (enabled && picked.contains(isocast.proto.text(s, "id", ""))))]
 }
 
 priv fn canvas_hint(setup: std.json.Value) -> str {
@@ -251,8 +264,37 @@ priv fn canvas_hint(setup: std.json.Value) -> str {
 
 /// Changes one value of the draft, and what has to change with it.
 pub fn draft(mut m: Model, path: str, value: std.json.Value) {
-    // An emptied file name goes back to the engine's own.
-    let p = nest(path, if path.ends_with("/filename") && plain(value).is_empty() { std.json.Value.Null } else { value.clone() })
+    // An emptied file name or stream server goes back to the engine's own.
+    let empty_clear = (path.ends_with("/filename") || path == "stream/server" || path.ends_with("/stream/server")) && plain(value).trim().is_empty()
+    let p = nest(path, if empty_clear { std.json.Value.Null } else { value.clone() })
+    if (path == "stream/service" || path.ends_with("/stream/service")) && value != look_up(m.set.draft, path) {
+        let sp = path[0..(path.len() - 8)]
+        if !look_up(m.set.draft, "$sp/server").is_null() {
+            p = compose(p, nest("$sp/server", std.json.Value.Null), "")
+        }
+        m.set.secret.wipe()
+    }
+    if path == "stream" || path.ends_with("/stream") {
+        drop_typed(mut m, "set:$path/width")
+        drop_typed(mut m, "set:$path/height")
+    }
+    if path == "canvas" {
+        for f in ["width", "height", "fps"] { drop_typed(mut m, "set:canvas/$f") }
+    }
+    if path == "recording/iso/enabled" && value == jn(false) {
+        // The engine also records sources with `sources[].iso == true`; move them
+        // into `recording.iso.sources` and clear the flag so turning ISO off stops them.
+        let picked = isocast.proto.strings(look_up(m.set.draft, "recording/iso/sources"))
+        let moved = false
+        for src in rows_of(m.set.draft, "sources") {
+            let sid = isocast.proto.text(src, "id", "")
+            if !sid.is_empty() && !sound_only(isocast.proto.text(src, "kind", "")) && isocast.proto.flag(src, "iso", false) {
+                p = compose(p, nest("sources@$sid/iso", jn(false)), "")
+                if !picked.contains(sid) { picked.push(sid); moved = true }
+            }
+        }
+        if moved { p = compose(p, nest("recording/iso/sources", ja([js(x) for x in picked])), "") }
+    }
     let enc = "recording/program/encoder"
     if path == "$enc/rate_control" {
         let now = look_up(m.set.draft, enc)
@@ -268,7 +310,7 @@ pub fn draft(mut m: Model, path: str, value: std.json.Value) {
         let now = look_up(m.set.draft, enc)
         let codec = plain(value)
         let fits = codec_containers(m, codec)
-        if !fits.contains(isocast.proto.text(now, "container", "mp4")) { p = compose(p, nest("$enc/container", js(fits[0])), "") }
+        if !fits.contains(isocast.proto.text(now, "container", "mov")) { p = compose(p, nest("$enc/container", js(fits[0])), "") }
         if codec == "h264" { p = compose(p, nest("$enc/bit_depth", jn(8u64)), "") }
         // The files that go by the program's codec let go of what it can't do.
         for at in file_encoders(m.set.draft) {
@@ -305,7 +347,7 @@ pub fn draft(mut m: Model, path: str, value: std.json.Value) {
 /// Where the encoders of the files beside the program's are.
 priv fn file_encoders(setup: std.json.Value) -> Vec<str> {
     let out: Vec<str> = ["recording/iso/encoder"]
-    for c in rows_of(setup, "canvases") { out.push("canvases@${isocast.proto.text(c, "id", "")}/recording/encoder") }
+    for (_, path, _) in diag_extra_canvases(setup) { out.push("$path/recording/encoder") }
     out
 }
 
@@ -327,7 +369,7 @@ priv fn codec_containers(m: Model, codec: str) -> Vec<str> {
         let all = isocast.proto.strings(isocast.proto.get(c, "containers"))
         if isocast.proto.text(c, "codec", "") == codec && !all.is_empty() { return all }
     }
-    if codec.starts_with("prores") { ["mov"] } else { ["mp4", "mov", "mkv"] }
+    if codec.starts_with("prores") { ["mov"] } else { ["mov", "mp4", "mkv"] }
 }
 
 priv fn send_draft(mut m: Model, mut out: Vec<Cmd>) -> bool {
@@ -364,14 +406,30 @@ pub fn settings_update(mut m: Model, mut out: Vec<Cmd>, move msg: SetMsg) {
         .Done => { commit_typing(mut m, mut out); if send_draft(mut m, mut out) { leave_settings(mut m) } }
         .Cancel => leave_settings(mut m)
         .Away => { if m.set.dirty { m.set.failed = "Apply or cancel your changes first" } else { commit_typing(mut m, mut out); leave_settings(mut m) } }
-        .Dest(id) => { commit_typing(mut m, mut out); m.set.secret.wipe(); m.set.dest = if m.set.dest == id { "" } else { id } }
+        .Dest(id) => { commit_typing(mut m, mut out); m.set.secret.wipe(); m.set.ask = ""; m.set.dest = if m.set.dest == id { "" } else { id } }
         .Secret(c) => m.set.secret.change(c)
         .SendSecret => send_secret(mut m, mut out)
         .ClearSecret => {
             m.set.secret.wipe()
+            m.set.ask = ""
             if m.set.page is .Stream {
-                let id = m.set.dest.clone()
-                if m.mode is .Demo { has_key(mut m, id, false) } else { call(mut m, mut out, "stream_key_clear", jo([("destination", js(id))])) }
+                let canvas = diag_stream_canvas(m)
+                let id = if m.set.dest.is_empty() || destination_on(m.set.draft, canvas, m.set.dest).is_null() { "main" } else { m.set.dest.clone() }
+                let tag = diag_key_tag(canvas, id)
+                if m.mode is .Demo { has_key(mut m, tag, false) }
+                else if !m.connected { m.set.failed = "The engine is offline" }
+                else if dest_target_dirty(m, canvas, id) {
+                    m.set.failed = "Apply or cancel the service or server change before removing the key"
+                } else {
+                    let row = destination_on(m.raw, canvas, id)
+                    let pairs: Vec<(str, std.json.Value)> = [("destination", js(id))]
+                    if canvas != "main" { pairs.push(("canvas", js(canvas))) }
+                    let svc = isocast.proto.text(row, "service", "")
+                    if !svc.is_empty() { pairs.push(("service", js(svc))) }
+                    pairs.push(("server", js(isocast.proto.text(row, "server", ""))))
+                    m.diagx.key_target = tag
+                    call(mut m, mut out, "stream_key_clear", jo(pairs))
+                }
             }
         }
         .AddDest => { let (service, server) = (m.set.adding.clone(), m.set.server.clone()); add_destination(mut m, mut out, service, server) }
@@ -379,6 +437,11 @@ pub fn settings_update(mut m: Model, mut out: Vec<Cmd>, move msg: SetMsg) {
             m.set.recording = if m.set.recording == id { "" } else { id }
             m.set.hears = false
             m.set.failed = ""
+            if !m.set.recording.is_empty() && m.set.page is .Cover && !m.set.finding() {
+                m.set.row = .Some(settings_body(.Cover).child("cover-hotkey").child("chord"))
+                m.desk.focus_at = m.set.row
+                return
+            }
             let all = page_actions(m)
             if (all.find_index { a => binding_of(m, a).0 == m.set.recording }) is .Some(i) {
                 m.set.row = .Some(settings_body(.Hotkeys).child("key").index(i).child("chord"))
@@ -389,17 +452,31 @@ pub fn settings_update(mut m: Model, mut out: Vec<Cmd>, move msg: SetMsg) {
         .Chord { key, mods } => take_chord(mut m, mut out, key, mods)
         .Unbind(id) => bind(mut m, mut out, jo([(id.clone(), std.json.Value.Null)]))
         .Fire(id) => fire_binding(mut m, mut out, id)
+        .MuteKey { id, source } => {
+            if m.mode is .Live { fire_binding(mut m, mut out, id) }
+            else { set_channel(mut m, mut out, source, .None, true, true) }
+        }
+        .RecordKey(id) => {
+            if !(m.rec is .Idle) { return }
+            m.problem = ""
+            if m.mode is .Live { after_edits(mut m, mut out, "hotkey:$id") }
+            else { m.rec = .Recording; m.rec_ms = 0; m.rec_since_ms = m.now_ms }
+        }
         .Keys(group) => { m.set.keys_in = group; m.set.recording = "" }
         .Folder(to) => out.push(.Choose { to, folder: true })
         .File(to) => out.push(.Choose { to, folder: false })
         .Name { what, name } => { m.set.naming = what; m.set.name = name; m.set.ask = ""; m.desk.focus_at = .Some(settings_body(.General).child("library").child("name").child("field")) }
         .Named => {
             let (what, name) = (m.set.naming.clone(), m.set.name.trim().clone())
+            if name.is_empty() { m.set.naming = ""; return }
+            if !diag_lib_valid_name(name) { m.set.failed = "Use one line of up to 120 characters."; return }
+            let (_, id) = split_to(what)
+            if (id == "+" || id.starts_with("=")) && m.set.dirty {
+                m.set.failed = "Apply or cancel your changes first"
+                return
+            }
             m.set.naming = ""
-            if name.is_empty() { return }
-            let (kind, id) = split_to(what)
-            let params = if id == "+" { jo([("kind", js(kind)), ("name", js(name))]) } else { jo([("kind", js(kind)), ("id", js(id)), ("name", js(name))]) }
-            give(mut m, mut out, if id == "+" { "call:library_create" } else { "call:library_rename" }, params)
+            diag_lib_submit(mut m, mut out, what, name)
         }
         .Ask(what) => m.set.ask = if m.set.ask == what { "" } else { what }
         .Updates => look_for_update(mut m, mut out, here())
@@ -433,35 +510,58 @@ pub fn read_updates(mut m: Model, said: u32) {
 priv fn send_secret(mut m: Model, mut out: Vec<Cmd>) {
     if m.set.secret.is_empty() { return }
     m.set.failed = ""
+    let canvas = diag_stream_canvas(m)
+    let dest = if m.set.dest.is_empty() || destination_on(m.set.draft, canvas, m.set.dest).is_null() { "main" } else { m.set.dest.clone() }
+    let tag = diag_key_tag(canvas, dest)
     if m.mode is .Demo {
         m.set.secret.wipe()
-        if m.set.page is .Stream { let id = m.set.dest.clone(); has_key(mut m, id, true) } else { sample_call(mut m, "websocket_enable", jo([])) }
+        if m.set.page is .Stream { has_key(mut m, tag, true) } else { sample_call(mut m, "websocket_enable", jo([])) }
         return
     }
     if !m.connected { m.set.failed = "The engine is offline"; return }
     if m.set.page is .Stream {
-        let row = destination(m.set.draft, m.set.dest)
-        let pairs: Vec<(str, std.json.Value)> = [("destination", js(m.set.dest)), ("service", js(isocast.proto.text(row, "service", "custom")))]
-        if !isocast.proto.text(row, "server", "").is_empty() { pairs.push(("server", isocast.proto.get(row, "server"))) }
+        if dest_target_dirty(m, canvas, dest) {
+            m.set.failed = "Apply the service or server change before saving the key"
+            return
+        }
+        let row = destination_on(m.raw, canvas, dest)
+        let pairs: Vec<(str, std.json.Value)> = [("destination", js(dest)), ("service", js(isocast.proto.text(row, "service", "custom")))]
+        if canvas != "main" { pairs.push(("canvas", js(canvas))) }
+        pairs.push(("server", js(isocast.proto.text(row, "server", ""))))
         pairs.push(("key", js(m.set.secret.take())))
+        m.diagx.key_target = tag
         call(mut m, mut out, "stream_key_set", jo(pairs))
     } else { call(mut m, mut out, "websocket_enable", jo([("password", js(m.set.secret.take()))])) }
 }
 
-/// A destination's row: the main stream, or one of the extra ones with what it shares filled in.
-priv fn destination(setup: std.json.Value, id: str) -> std.json.Value { if id == "main" { look_up(setup, "stream") } else { look_up(setup, "stream/destinations@$id") } }
+/// A destination's row on `canvas`: its main stream, or one of its extra destinations.
+priv fn destination_on(setup: std.json.Value, canvas: str, id: str) -> std.json.Value {
+    let sp = diag_stream_path(setup, canvas)
+    if id.is_empty() || id == "main" { look_up(setup, sp) } else { look_up(setup, "$sp/destinations@$id") }
+}
+
+/// Whether a destination's keychain-identifying service or server differs from the live setup.
+priv fn dest_target_dirty(m: Model, canvas: str, id: str) -> bool {
+    let live = destination_on(m.raw, canvas, id)
+    let draft = destination_on(m.set.draft, canvas, id)
+    isocast.proto.text(live, "service", "") != isocast.proto.text(draft, "service", "")
+        || isocast.proto.text(live, "server", "") != isocast.proto.text(draft, "server", "")
+}
 
 priv fn add_destination(mut m: Model, mut out: Vec<Cmd>, service: str, server: str) {
     // These two have no address of their own to fall back on.
     if (service is "kick" | "custom") && server.trim().is_empty() { m.set.adding = service.clone(); m.set.server = ""; return }
     m.set.adding = ""
     m.set.server = ""
-    let p: Vec<(str, std.json.Value)> = [("canvas", js("main")), ("service", js(service))]
+    let canvas = diag_stream_canvas(m)
+    let p: Vec<(str, std.json.Value)> = [("canvas", js(canvas)), ("service", js(service))]
     if !server.trim().is_empty() { p.push(("server", js(server.trim()))) }
     if m.mode is .Demo {
         let id = service.clone()
-        while !destination(m.raw, id).is_null() { id.push("-2") }
-        m.raw = compose(m.raw, jo([("stream", jo([("destinations", ja([jo([("id", js(id)), ("service", js(service)), ("server", js(server)), ("enabled", jn(true))])]))]))]), "")
+        let n = 2u64
+        while !destination_on(m.raw, canvas, id).is_null() { id = "$service-$n"; n += 1 }
+        let sp = diag_stream_path(m.raw, canvas)
+        m.raw = compose(m.raw, nest("$sp/destinations", ja([jo([("id", js(id)), ("service", js(service)), ("server", js(server)), ("enabled", jn(true))])])), "")
         m.set.dest = id
         rebase_draft(mut m)
         return
@@ -478,13 +578,14 @@ pub fn settings_put(mut m: Model, mut out: Vec<Cmd>, kind: str, rest: str, value
         "secret" => { if rest == "server" { m.set.server = plain(value) } else if rest == "name" { m.set.name = plain(value) } }
         "obs" => {
             if rest == "key" { m.set.obs_key = !m.set.obs_key; return }
-            give(mut m, mut out, "call:library_import_obs", jo([("collection", value.clone()), ("stream_key", jn(m.set.obs_key)), ("switch", jn(true))]))
+            diag_obs_import_collection(mut m, mut out, value)
         }
         "library" => {
             if value.is_null() { return }
+            if m.set.dirty { m.set.failed = "Apply or cancel your changes first"; return }
             give(mut m, mut out, "call:library_switch", jo([("kind", js(rest)), ("id", value.clone())]))
         }
-        "hide" => give(mut m, mut out, "call:hide_app", jo([("app", value.clone())]))
+        "hide" => { if !value.is_null() { diag_send_hide(mut m, mut out, plain(value)) } }
         "keys-in" => { m.set.keys_scene = plain(value); m.set.recording = "" }
         "bind" => {
             let to = plain(value).trim().clone()
@@ -496,16 +597,27 @@ pub fn settings_put(mut m: Model, mut out: Vec<Cmd>, kind: str, rest: str, value
         "canvas" => {
             // `+` adds one; otherwise it's `ID/FIELD`, and an empty field takes the canvas away.
             if rest == "+" {
-                let tall = value == js("vertical")
-                let id = if tall { "vertical" } else { free_canvas(m) }
+                let preset = plain(value)
+                let (id, name, w, h) = match preset {
+                    "vertical" => (diag_free_canvas_id(m, "vertical"), "Vertical", 1080u64, 1920u64)
+                    "square" => (diag_free_canvas_id(m, "square"), "Square", 1080u64, 1080u64)
+                    "portrait" => (diag_free_canvas_id(m, "portrait"), "Portrait 4:5", 1080u64, 1350u64)
+                    _ => { let cid = free_canvas(m); (cid.clone(), title_case(cid), 1920u64, 1080u64) }
+                }
                 let fps = isocast.proto.number(look_up(m.raw, "canvas"), "fps", 60)
-                let row = jo([("canvas", js(id)), ("name", js(if tall { "Vertical" } else { title_case(id) })), ("width", jn(if tall { 1080u64 } else { 1920u64 })), ("height", jn(if tall { 1920u64 } else { 1080u64 })), ("fps", jn(fps))])
+                let row = jo([("canvas", js(id)), ("name", js(name)), ("width", jn(w)), ("height", jn(h)), ("fps", jn(fps))])
                 if live { give(mut m, mut out, "call:canvas_add", row); return }
-                m.raw = compose(m.raw, jo([("canvases", ja([merge(row, jo([("canvas", .Null), ("id", js(id))]))]))]), "")
+                let patch_doc = if id == "vertical" { jo([("vertical", merge(row, jo([("canvas", .Null)])))]) }
+                    else { jo([("canvases", ja([merge(row, jo([("canvas", .Null), ("id", js(id))]))]))]) }
+                m.raw = compose(m.raw, patch_doc, "")
                 rebase_draft(mut m)
                 return
             }
             let (id, field) = if (try std.text.split_once(rest, "/")) is .Ok(p) { (p.before.clone(), p.after.clone()) } else { (rest.clone(), "") }
+            if field.is_empty() {
+                m.set.ask = ""
+                if m.diagx.stream_canvas == id { m.diagx.stream_canvas = "main"; m.set.dest = "main" }
+            }
             if live {
                 if value.is_null() && !field.is_empty() { return }
                 if field is "width" | "height" {
@@ -519,20 +631,40 @@ pub fn settings_put(mut m: Model, mut out: Vec<Cmd>, kind: str, rest: str, value
                 give(mut m, mut out, if field.is_empty() { "call:canvas_remove" } else { "call:canvas_set" }, if field.is_empty() { jo([("canvas", js(id))]) } else { jo([("canvas", js(id)), (field, value.clone())]) })
                 return
             }
-            m.raw = isocast.proto.setup_patch(m.raw, jo([("canvases", ja([if field.is_empty() { jo([("id", js(id)), ("remove", jn(true))]) } else { jo([("id", js(id)), (field, value.clone())]) }]))]))
+            let is_vert = id == "vertical" && look_up(m.raw, "vertical").is_object()
+            let patch_doc = if is_vert { jo([("vertical", if field.is_empty() { std.json.Value.Null } else { jo([(field, value.clone())]) })]) }
+                else { jo([("canvases", ja([if field.is_empty() { jo([("id", js(id)), ("remove", jn(true))]) } else { jo([("id", js(id)), (field, value.clone())]) }]))]) }
+            m.raw = isocast.proto.setup_patch(m.raw, patch_doc)
             rebase_draft(mut m)
         }
         "dest" => {
             if rest == "+" { add_destination(mut m, mut out, plain(value), ""); return }
+            let canvas = diag_stream_canvas(m)
+            let sp = diag_stream_path(m.raw, canvas)
             let (id, field) = if (try std.text.split_once(rest, "/")) is .Ok(p) { (p.before.clone(), p.after.clone()) } else { (rest.clone(), "") }
+            if field.is_empty() { m.set.ask = "" }
+            if field is "width" | "height" {
+                if value.is_null() { return }
+                let now = look_up(m.raw, "$sp/destinations@$id")
+                let w = if field == "width" { value.clone() } else { isocast.proto.get(now, "width") }
+                let h = if field == "height" { value.clone() } else { isocast.proto.get(now, "height") }
+                if w.is_null() || h.is_null() { return }
+                if live {
+                    give(mut m, mut out, "call:stream_destination_set", jo([("canvas", js(canvas)), ("id", js(id)), ("width", w), ("height", h)]))
+                } else {
+                    m.raw = isocast.proto.setup_patch(m.raw, nest("$sp/destinations@$id", size_of(w, h)))
+                    rebase_draft(mut m)
+                }
+                return
+            }
             // A size is two fields, and an empty one goes back to what the main stream has.
             let set = if field.is_empty() { jo([]) } else if field == "size" { if value.is_null() { size_of(.Null, .Null) } else { value.clone() } } else { jo([(field.clone(), value.clone())]) }
             if live {
                 let ask = if !field.is_empty() && value.is_null() { jo([("clear", ja([js(field)]))]) } else { set }
-                give(mut m, mut out, if field.is_empty() { "call:stream_destination_remove" } else { "call:stream_destination_set" }, merge(jo([("canvas", js("main")), ("id", js(id))]), ask))
+                give(mut m, mut out, if field.is_empty() { "call:stream_destination_remove" } else { "call:stream_destination_set" }, merge(jo([("canvas", js(canvas)), ("id", js(id))]), ask))
             } else {
                 let row = if field.is_empty() { jo([("id", js(id)), ("remove", jn(true))]) } else { with_id("id", id, set) }
-                m.raw = isocast.proto.setup_patch(m.raw, jo([("stream", jo([("destinations", ja([row]))]))]))
+                m.raw = isocast.proto.setup_patch(m.raw, nest("$sp/destinations", ja([row])))
                 rebase_draft(mut m)
             }
             if field.is_empty() { m.set.dest = "main" }
@@ -573,13 +705,21 @@ pub fn sample_call(mut m: Model, method: str, params: std.json.Value) {
             v = merge(v, jo([("url", js(if bind.contains(":") { "ws://[$bind]:$port" } else { "ws://$bind:$port" })), ("bind_warning", warning)]))
             learn(mut m, "websocket_status", v)
         }
-        "osc_enable" | "osc_disable" => { let v = merge(m.told("osc_status"), jo([("enabled", jn(method == "osc_enable"))])); learn(mut m, "osc_status", v) }
+        "osc_enable" | "osc_disable" => {
+            let base = if method == "osc_enable" && params.is_object() { merge(m.told("osc_status"), params) } else { m.told("osc_status") }
+            let v = merge(base, jo([("enabled", jn(method == "osc_enable"))]))
+            learn(mut m, "osc_status", v)
+        }
         "debug_set" => { let v = merge(m.told("debug_status"), params); learn(mut m, "debug_status", v) }
-        "virtual_camera_start" | "virtual_camera_stop" => { let v = merge(m.told("virtual_camera_status"), jo([("state", js(if method == "virtual_camera_start" { "running" } else { "ready" }))])); learn(mut m, "virtual_camera_status", v) }
+        "virtual_camera_start" | "virtual_camera_stop" => { let v = merge(m.told("virtual_camera_status"), jo([("state", js(if method == "virtual_camera_start" { "running" } else { "stopped" }))])); learn(mut m, "virtual_camera_status", v) }
         "plugin_set_enabled" => {
             let rows = [if isocast.proto.text(r, "id", "") == isocast.proto.text(params, "id", "") { merge(r, jo([("state", js(if isocast.proto.flag(params, "enabled", true) { "ok" } else { "disabled" }))])) } else { r.clone() } for r in isocast.proto.items(isocast.proto.get(m.told("plugin_list"), "plugins"))]
             let v = merge(m.told("plugin_list"), jo([("plugins", ja(rows))]))
             learn(mut m, "plugin_list", v)
+        }
+        "plugin_remove" => {
+            let rows = [r.clone() for r in rows_of(m.told("plugin_list"), "plugins") if isocast.proto.text(r, "id", "") != isocast.proto.text(params, "id", "")]
+            learn(mut m, "plugin_list", merge(m.told("plugin_list"), jo([("plugins", ja(rows))])))
         }
         _ => m.note = "The sample show has no engine to do that"
     }
@@ -603,15 +743,33 @@ pub fn settings_reply(mut m: Model, mut out: Vec<Cmd>, method: str, result: std.
         "plugin_set_enabled" | "plugin_remove" => wonder(mut m, mut out, "plugin_list", no_params())
         "machine_calibrate" | "machine_cancel" => learn(mut m, "machine_profile", result)
         "vst3_set_param" | "vst3_open_editor" | "vst3_close_editor" | "refresh_browser" => {}
-        "stream_key_set" => { let id = isocast.proto.text(result, "destination", m.set.dest); has_key(mut m, id, isocast.proto.flag(result, "key_set", true)) }
-        "stream_key_clear" => { let id = isocast.proto.text(result, "destination", m.set.dest); has_key(mut m, id, isocast.proto.flag(result, "key_set", false)) }
+        "hide_app" | "unhide_app" => {}
+        "stream_key_set" | "stream_key_clear" => {
+            let fallback = if !m.diagx.key_target.is_empty() { m.diagx.key_target.clone() } else { diag_key_tag(diag_stream_canvas(m), m.set.dest) }
+            m.diagx.key_target = ""
+            let id = isocast.proto.text(result, "destination", fallback)
+            let on = isocast.proto.flag(result, "key_set", method == "stream_key_set")
+            has_key(mut m, id, on)
+            ask(mut m, mut out, "status")
+        }
         "stream_destination_add" | "stream_destination_set" | "stream_destination_remove" => {
-            for d in isocast.proto.items(isocast.proto.get(result, "destinations")) { has_key(mut m, isocast.proto.text(d, "id", ""), isocast.proto.flag(d, "key_set", false)) }
+            let fallback_canvas = diag_stream_canvas(m)
+            for d in isocast.proto.items(isocast.proto.get(result, "destinations")) {
+                let cid = isocast.proto.text(d, "canvas", fallback_canvas)
+                has_key(mut m, diag_key_tag(cid, isocast.proto.text(d, "id", "")), isocast.proto.flag(d, "key_set", false))
+            }
             if method == "stream_destination_add" { m.set.dest = isocast.proto.text(result, "id", m.set.dest) }
         }
-        "library_create" | "library_rename" | "library_delete" | "library_switch" | "library_import" => { if method == "library_switch" { m.change = .Null }; wonder(mut m, mut out, "library", no_params()) }
-        "library_import_obs" => {
+        "library_create" | "library_rename" | "library_delete" | "library_switch" | "library_import" => {
+            if method is "library_switch" | "library_create" | "library_delete" | "library_import" { m.change = .Null }
             wonder(mut m, mut out, "library", no_params())
+            if method is "library_create" | "library_rename" | "library_import" { ask(mut m, mut out, "get") }
+            ask(mut m, mut out, "status")
+        }
+        "library_import_obs" => {
+            m.change = .Null
+            wonder(mut m, mut out, "library", no_params())
+            ask(mut m, mut out, "status")
             let missed = isocast.proto.items(isocast.proto.get(result, "unsupported")).len()
             m.note = if missed == 0 { "Imported from OBS" } else { "Imported from OBS, without $missed thing${if missed == 1 { "" } else { "s" }} Isocast can't do yet" }
         }
@@ -662,7 +820,7 @@ priv fn each_line(v: std.json.Value, under: str, mut rows: Vec<(str, str)>) {
     }
 }
 
-pub fn file_name(path: str) -> str { let parts = path.split("/"); parts[parts.len() - 1].clone() }
+pub fn file_name(path: str) -> str { let parts = path.replace("\\", "/").split("/"); parts[parts.len() - 1].clone() }
 
 priv fn settings_choices(m: Model, kind: str, rest: str) -> Vec<Choice> {
     let none = std.json.Value.Null
@@ -670,22 +828,32 @@ priv fn settings_choices(m: Model, kind: str, rest: str) -> Vec<Choice> {
     match kind {
         "layout" => { for i in 0..m.desk.layouts.len() { out.push(Choice { label: m.desk.layouts[i].name.clone(), value: jn(i), on: i == m.desk.at }) } }
         "library" => {
-            for c in isocast.proto.items(isocast.proto.get(m.told("library"), if rest == "collection" { "collections" } else { "profiles" })) {
-                out.push(Choice { label: isocast.proto.text(c, "name", ""), value: isocast.proto.get(c, "id"), on: isocast.proto.flag(c, "current", false) })
+            let all = diag_lib_entries(m, rest)
+            for c in all {
+                let bad = !isocast.proto.text(c, "problem", "").is_empty()
+                let label = diag_lib_label(c, all)
+                out.push(Choice { label: if bad { "$label \u{00b7} unreadable" } else { label }, value: isocast.proto.get(c, "id"), on: isocast.proto.flag(c, "current", false), disabled: bad })
             }
         }
-        "hide" => { for c in device_choices(m, "audio_apps", none) { out.push(c.clone()) } }
+        "hide" => return diag_hide_choices(m)
         "keys-in" => { for s in m.scenes { out.push(Choice { label: s.name.clone(), value: js(s.id), on: s.id == m.keys_scene() }) } }
         "canvas" => {
-            if !(isocast.proto.items(look_up(m.raw, "canvases")).any { c => isocast.proto.text(c, "id", "") == "vertical" }) && look_up(m.raw, "vertical").is_null() { out.push(choice("Vertical 9:16", js("vertical"), none)) }
+            if !(diag_extra_canvases(m.raw).any { c => c.0 == "vertical" }) { out.push(choice("Vertical 9:16", js("vertical"), none)) }
+            out.push(choice("Square 1:1", js("square"), none))
+            out.push(choice("Portrait 4:5", js("portrait"), none))
             out.push(choice("Wide 16:9", js("wide"), none))
         }
         "dest" => {
             if !rest.ends_with("/size") { for (label, id) in SERVICES { out.push(choice(label, js(id), none)) }; return out }
-            let row = look_up(m.raw, "stream/destinations@${rest[0..rest.len() - 5]}")
+            let sp = diag_stream_path(m.raw, diag_stream_canvas(m))
+            let row = look_up(m.raw, "$sp/destinations@${rest[0..rest.len() - 5]}")
             let now = size_of(isocast.proto.get(row, "width"), isocast.proto.get(row, "height"))
             out.push(Choice { label: "Same as the main stream", value: none, on: isocast.proto.get(row, "width").is_null() })
             for (label, w, h) in SIZES { if w <= 4096u32 && h <= 4096u32 { out.push(choice(label, size_of(jn(w), jn(h)), now)) } }
+            out.push(choice("720 \u{00d7} 1280", size_of(jn(720u32), jn(1280u32)), now))
+            let custom_on = !isocast.proto.get(row, "width").is_null() && !(out.any { c => c.on })
+            let (cw, ch) = diag_stream_default_custom(m, sp)
+            out.push(Choice { label: "Custom\u{2026}", value: if custom_on { now } else { size_of(jn(cw), jn(ch)) }, on: custom_on })
         }
         "pins" => {
             let on = isocast.proto.strings(look_up(m.set.draft, "governor/pins"))
@@ -701,10 +869,10 @@ priv fn settings_choices(m: Model, kind: str, rest: str) -> Vec<Choice> {
 priv fn pins(m: Model) -> Vec<(str, str)> {
     let s = m.set.draft
     let out: Vec<(str, str)> = [("Preview", "preview.fps")]
-    let canvases = rows_of(s, "canvases")
-    if !canvases.is_empty() || look_up(s, "vertical").is_object() { out.push(("More canvases", "vertical.fps")) }
-    if canvases.len() > 1 { for c in canvases { let id = isocast.proto.text(c, "id", ""); out.push((isocast.proto.text(c, "name", title_case(id)), "canvases.$id.fps")) } }
-    if isocast.proto.flag(look_up(s, "recording/iso"), "enabled", false) && isocast.proto.flag(look_up(s, "governor"), "allow_iso_thinning", false) {
+    let extras = diag_extra_canvases(s)
+    if !extras.is_empty() { out.push(("More canvases", "vertical.fps")) }
+    if extras.len() > 1 { for (id, _, c) in extras { out.push((isocast.proto.text(c, "name", title_case(id)), "canvases.$id.fps")) } }
+    if diag_iso_on(s) && isocast.proto.flag(look_up(s, "governor"), "allow_iso_thinning", false) {
         out.push(("Own files", "recording.iso.fps"))
         for id in own_ids(s) { out.push((isocast.proto.text(look_up(s, "sources@$id"), "name", title_case(id)), "recording.iso.sources.$id.fps")) }
     }
@@ -800,7 +968,7 @@ pub fn chord_text(keys: str) -> str {
 /// A hotkey that works with another app in front: it needs a modifier or a function key, so typing never sets it off.
 @derive(Copy) pub struct Global { pub id: u32, pub code: u32, pub mods: ui.Mods }
 
-pub fn global_hotkeys(m: Model) -> Vec<Global> {
+priv fn global_hotkeys_from(m: Model, parsed: std.json.Value, all: Vec<Action>) -> Vec<Global> {
     let out: Vec<Global> = []
     let told = m.told("hotkeys_get")
     if !m.set.recording.is_empty() || told.is_null() || isocast.proto.flag(told, "pending", false) { return out }
@@ -808,16 +976,22 @@ pub fn global_hotkeys(m: Model) -> Vec<Global> {
     // waiting on a desktop portal, or failed/declined) and disables rejected bindings.
     let owned = [isocast.proto.text(r, "binding", "") for r in rows_of(told, "registrations")]
     let active = look_up(told, "bindings")
-    let all = hotkey_actions(m)
     for i in 0..all.len() {
-        let (id, keys) = binding_of(m, all[i])
-        if keys.is_empty() || owned.contains(id) { continue }
+        let id = all[i].id.clone()
+        if id.is_empty() || owned.contains(id) { continue }
         if active.is_object() && look_up(active, id).is_null() { continue }
+        let keys = isocast.proto.text(isocast.proto.get(parsed, id), "keys", "")
+        if keys.is_empty() { continue }
         let (mods, key) = split_chord(keys)
         if !mods.cmd && !mods.ctrl && !mods.opt && !(key.starts_with("f") && key.len() > 1) { continue }
         if key_code(key) is .Some(code) { out.push(Global { id: i.to_u32() + 1u32, code, mods }) }
     }
     out
+}
+
+pub fn global_hotkeys(m: Model) -> Vec<Global> {
+    let parsed = parsed_hotkeys(m)
+    global_hotkeys_from(m, parsed, active_hotkey_actions(m, parsed))
 }
 
 /// Whether the live engine has a warning-free OS-global grab for binding `id`.
@@ -836,10 +1010,13 @@ priv fn engine_owns_global(m: Model, id: str) -> bool {
 /// What the app's fallback keys send from anywhere, and focused bindings while the window is in front.
 /// Engine-registered global bindings are skipped here so a single key press never fires twice.
 priv fn hotkeys(m: Model, mut v: ui.View<Msg>, front: bool) {
-    let app_globals = if m.mode is .Live && m.connected { global_hotkeys(m) } else { [] }
-    let all = hotkey_actions(m)
+    let parsed = parsed_hotkeys(m)
+    let all = active_hotkey_actions(m, parsed)
+    let app_globals = if m.mode is .Live && m.connected { global_hotkeys_from(m, parsed, all) } else { [] }
     for i in 0..all.len() {
-        let (id, keys) = binding_of(m, all[i])
+        let id = all[i].id.clone()
+        if id.is_empty() { continue }
+        let keys = isocast.proto.text(isocast.proto.get(parsed, id), "keys", "")
         if keys.is_empty() { continue }
         let hid = i.to_u32() + 1u32
         let (mods, key) = split_chord(keys)
@@ -892,7 +1069,7 @@ priv const FINDABLE: [(Page, str, str, str); 70] = [
     (Page.Output, "depth", "bit depth 8-bit 10-bit", ""), (Page.Output, "keyint", "keyframe every interval", ""),
     (Page.Output, "iso", "own files iso separate isolated sources", ""), (Page.Output, "iso-sources", "own files iso sources", ""), (Page.Output, "iso-name", "own files iso file name filename pattern date time source", ""),
     (Page.Output, "iso-codec", "own files iso codec encoder hevc h.264 prores", ""), (Page.Output, "iso-depth", "own files iso bit depth 8-bit 10-bit", ""),
-    (Page.Output, "iso-level", "own files iso quality", ""), (Page.Output, "iso-kind", "own files iso file type mp4 mov mkv", ""), (Page.Output, "iso-filtered", "own files iso sound filters", ""),
+    (Page.Output, "iso-level", "own files iso quality", ""), (Page.Output, "iso-kind", "own files iso file type mp4 mov mkv", ""), (Page.Output, "iso-filtered", "own files iso filters video audio sound effects clean", ""),
     (Page.Output, "free", "stop with less than free disk space", ""), (Page.Output, "replay", "replay length buffer seconds", ""), (Page.Output, "replay-memory", "replay memory limit", ""),
     (Page.Output, "canvas-file", "more canvases canvas vertical file name filename pattern codec encoder hevc h.264 prores", ""), (Page.Output, "pins", "automatic quality keep at full rate frame rate preview canvases own files iso governor pins", ""),
     (Page.Output, "stream", "stream", ""), (Page.Output, "governor", "automatic quality load overload dropped frames", ""), (Page.Output, "thin", "own files iso skip frames load", ""),
@@ -909,19 +1086,24 @@ priv const FINDABLE: [(Page, str, str, str); 70] = [
     (Page.Stream, "reconnect", "reconnect automatically connection drops", ""), (Page.Stream, "delay", "reconnect wait delay seconds", ""), (Page.Stream, "retries", "reconnect give up after tries retries", ""),
     (Page.Stream, "dest", "also stream to destinations restream", "stream_destination_add"),
     (Page.Cover, "scene", "viewers see scene black privacy", ""), (Page.Cover, "mute", "viewers hear sound", ""), (Page.Cover, "now", "now uncover", ""), (Page.Cover, "app", "apps left out of the screen hide", "hide_app"),
-    (Page.General, "theme", "theme dark daylight light appearance", ""), (Page.General, "layout", "layout locked workspace", ""), (Page.General, "library", "scene collection profile shows", "library"),
+    (Page.General, "theme", "theme dark daylight light appearance", ""), (Page.General, "layout", "layout locked workspace", ""), (Page.General, "library", "scene collection profile shows duplicate manage", "library"),
     (Page.General, "obs", "import from obs", "obs_discover"), (Page.General, "may", "permissions camera microphone screen recording system audio", "permissions"), (Page.General, "vcam", "virtual camera", "virtual_camera_status"),
     (Page.General, "version", "version updates setup guide about", ""), (Page.General, "auto-update", "update by itself automatic updates", ""),
     (Page.Hotkeys, "key", "hotkeys shortcuts keyboard", ""),
 ]
-priv const FINDABLE_MORE: [(Page, str, str, str); 17] = [
+priv const FINDABLE_MORE: [(Page, str, str, str); 25] = [
+    (Page.General, "setup-name", "setup name rename title", ""), (Page.General, "setup-file", "setup file path toml location", ""),
+    (Page.General, "wizard", "auto configuration wizard optimize recommended", ""),
     (Page.General, "snapping", "snapping snap sources source alignment align edges center guides magnet", ""), (Page.General, "snap-distance", "snap distance snapping source alignment sensitivity magnet guides", ""),
     (Page.General, "preview-rate", "preview frame rate fps 30 battery power", ""), (Page.General, "projector-rate", "projector frame rate fps 30 15 multiview cpu battery power", "projector_list"),
     (Page.General, "preview-width", "preview width resolution maximum blurry sharp 960 1280 1920 2560 1440p 4k scale quality", ""),
-    (Page.Advanced, "ws", "obs websocket stream deck remote", "websocket_status"), (Page.Advanced, "ws-bind", "obs websocket bind address listen network lan", "websocket_status"), (Page.Advanced, "ws-port", "obs websocket port", "websocket_status"), (Page.Advanced, "ws-pass", "obs websocket password", "websocket_status"),
-    (Page.Advanced, "osc", "osc lighting sound desk control", "osc_status"), (Page.Advanced, "plugin", "plugins", "plugin_list"), (Page.Advanced, "chip", "chip memory computer", "doctor"), (Page.Advanced, "check", "checks problems", "doctor"),
-    (Page.Advanced, "load", "load capacity", "estimate_capacity"), (Page.Advanced, "measure", "encoders measure benchmark", "machine_calibrate"), (Page.Advanced, "log", "log bug report", "logs"),
-    (Page.Advanced, "developer", "developer mode debug logs logging trace", "debug_set"),
+    (Page.Stream, "stream-canvas", "canvas vertical shorts multi", ""), (Page.Stream, "stream-rate", "rate control cbr abr constant average", ""),
+    (Page.Stream, "stream-keyint", "keyframe interval gop seconds", ""), (Page.Stream, "stream-remove", "remove stream setup disable reset turn off", ""),
+    (Page.Cover, "cover-hotkey", "hotkey shortcut key panic privacy", ""),
+    (Page.Advanced, "ws", "obs websocket stream deck remote", "websocket_status"), (Page.Advanced, "ws-bind", "obs websocket bind address listen network lan", "websocket_status"), (Page.Advanced, "ws-port", "obs websocket port", "websocket_status"), (Page.Advanced, "ws-pass", "obs websocket password copy", "websocket_status"),
+    (Page.Advanced, "osc", "osc lighting sound desk control port tcp udp", "osc_status"), (Page.Advanced, "plugin", "plugins add install", "plugin_list"), (Page.Advanced, "chip", "chip memory computer", "doctor"), (Page.Advanced, "check", "checks problems doctor diagnostics", "doctor"),
+    (Page.Advanced, "load", "load capacity", "estimate_capacity"), (Page.Advanced, "measure", "encoders measure benchmark", "machine_calibrate"), (Page.Advanced, "log", "log bug report diagnostics recovery errors", "logs"),
+    (Page.Advanced, "developer", "developer mode debug logs logging trace auto off", "debug_set"),
 ]
 
 /// Whether every word being looked for is somewhere in `words`.
@@ -952,6 +1134,8 @@ priv fn find_settings(mut m: Model, mut out: Vec<Cmd>, text: str) {
 
 priv fn found(mut m: Model, g: Page, key: str, words: str, needs: str) {
     if !needs.is_empty() && !m.can(needs) || elsewhere(key, here()) || !found_by(m, g, words) { return }
+    if key == "app" && !diag_on_macos(m) && !diag_has_saved_hidden(m.raw) { return }
+    if key == "developer" && m.remote_engine { return }
     if !m.set.hits.contains(key) { m.set.hits.push(key.clone()) }
     m.set.hit_pages[g.ix()] = true
 }
@@ -960,18 +1144,25 @@ priv fn found(mut m: Model, g: Page, key: str, words: str, needs: str) {
 priv fn unused(m: Model, g: Page, key: str) -> bool {
     let s = m.set.draft
     if g is .Stream {
-        let st = look_up(s, "stream")
+        let canvas = diag_stream_canvas(m)
+        if key == "stream-canvas" { return diag_extra_canvases(s).is_empty() }
+        let st = look_up(s, diag_stream_path(s, canvas))
         if !st.is_object() { return !(key is "service" | "account") }
+        if key == "stream-remove" { return diag_canvas_streaming(m, canvas) }
         return (key is "delay" | "retries") && !isocast.proto.flag(isocast.proto.get(st, "reconnect"), "enabled", true)
     }
-    if g is .General { return elsewhere(key, here()) || key == "auto-update" && (!m.set.updates || std.os.windows()) }
-    if g is .Cover { return key == "app" && !(isocast.proto.items(isocast.proto.get(m.raw, "sources")).any { x => isocast.proto.text(x, "kind", "") == "display" }) }
-    if g is .Audio { return key == "filters" && first_mic(m, s).is_null() }
+    if g is .General {
+        if key == "setup-file" { return isocast.proto.text(isocast.proto.get(m.status_raw, "setup_file"), "path", "").is_empty() }
+        return elsewhere(key, here()) || key == "auto-update" && (!m.set.updates || std.os.windows())
+    }
+    if g is .Cover { return key == "app" && (diag_display_sources(m.raw).is_empty() || (!diag_on_macos(m) && !diag_has_saved_hidden(m.raw))) }
+    if g is .Audio { return key == "filters" && all_mics(s).is_empty() }
+    if g is .Advanced { return key == "developer" && m.remote_engine }
     if !(g is .Output) { return false }
     let e = look_up(s, "recording/program/encoder")
-    let codec = isocast.proto.text(e, "codec", "hevc")
+    let codec = isocast.proto.text(e, "codec", "h264")
     let rate = rate_of(e)
-    let apart = isocast.proto.flag(look_up(s, "recording/iso"), "enabled", false)
+    let apart = diag_iso_on(s)
     match key {
         "rate" | "keyint" => codec.starts_with("prores")
         "level" => codec.starts_with("prores") || !(rate is "quality" | "qvbr")
@@ -983,7 +1174,7 @@ priv fn unused(m: Model, g: Page, key: str) -> bool {
         "iso-depth" => !apart || !picks_depth(isocast.proto.text(look_up(s, "recording/iso/encoder"), "codec", ""))
         "thin" => !apart || !governs(m, s)
         "pins" => !governs(m, s)
-        "canvas-file" => recorded_canvases(s).is_empty()
+        "canvas-file" => diag_recorded_canvases(s).is_empty()
         "replay-memory" => isocast.proto.get(m.told("replay_status"), "max_memory_bytes").is_null()
         _ => false
     }
@@ -991,8 +1182,8 @@ priv fn unused(m: Model, g: Page, key: str) -> bool {
 
 /// Whether a file's own codec has more than one depth to pick from.
 priv fn picks_depth(codec: str) -> bool { !(codec.is_empty() || codec == "h264" || codec.starts_with("prores")) }
-priv fn recorded_canvases(s: std.json.Value) -> Vec<std.json.Value> { [c.clone() for c in rows_of(s, "canvases") if look_up(c, "recording").is_object() && isocast.proto.flag(look_up(c, "recording"), "enabled", true)] }
-priv fn first_mic(m: Model, s: std.json.Value) -> std.json.Value { first_of(m, s) { k => k is "mic" | "microphone" | "audio_input" } }
+priv fn all_mics(s: std.json.Value) -> Vec<std.json.Value> { [r.clone() for r in rows_of(s, "sources") if isocast.proto.text(r, "kind", "") is "mic" | "microphone" | "audio_input"] }
+priv fn all_desks(s: std.json.Value) -> Vec<std.json.Value> { [r.clone() for r in rows_of(s, "sources") if isocast.proto.text(r, "kind", "") is "system_audio" | "desktop_audio" | "desktop"] }
 priv fn rate_of(e: std.json.Value) -> str { isocast.proto.text(e, "rate_control", if isocast.proto.get(e, "bitrate_kbps").is_null() { "quality" } else { "cbr" }) }
 priv fn governs(m: Model, s: std.json.Value) -> bool { isocast.proto.flag(look_up(s, "governor"), "enabled", !m.can("remote_pair_cancel")) }
 
@@ -1000,8 +1191,8 @@ priv fn governs(m: Model, s: std.json.Value) -> bool { isocast.proto.flag(look_u
 priv fn found_on(m: Model, g: Page) -> bool {
     if !m.set.hit_pages[g.ix()] { return false }
     if g is .Hotkeys { return true }
-    for (at, key, words, _) in FINDABLE { if at == g && found_by(m, g, words) && !unused(m, g, key) { return true } }
-    for (at, key, words, _) in FINDABLE_MORE { if at == g && found_by(m, g, words) && !unused(m, g, key) { return true } }
+    for (at, key, words, _) in FINDABLE { if at == g && m.set.hits.contains(key) && found_by(m, g, words) && !unused(m, g, key) { return true } }
+    for (at, key, words, _) in FINDABLE_MORE { if at == g && m.set.hits.contains(key) && found_by(m, g, words) && !unused(m, g, key) { return true } }
     false
 }
 
@@ -1139,29 +1330,28 @@ priv fn level_name(now: std.json.Value) -> str {
     if now.is_null() { "High" } else { plain(now) }
 }
 
-/// The sources that get a file of their own, by name.
-priv fn own_files(m: Model, setup: std.json.Value) -> str {
-    let names = [isocast.proto.text(look_up(setup, "sources@$id"), "name", id) for id in own_ids(setup)]
-    if names.is_empty() { "Nothing yet. Turn on Own file for a source" } else { std.text.join(names, ", ") }
-}
-
 priv fn output_page(m: Model, mut v: ui.View<Msg>, p: Pal) {
     let s = m.set.draft
     let enc = "recording/program/encoder"
     let e = look_up(s, enc)
-    let codec = isocast.proto.text(e, "codec", "hevc")
+    let codec = isocast.proto.text(e, "codec", "h264")
     let pro = codec.starts_with("prores")
     let rate = rate_of(e)
     line_of(m, mut v, p, "folder", "Folder") { mut v =>
-        entry(m, mut v, p, "path", "~/Movies/Isocast", plain(look_up(s, "recording/folder")), .Fill, "set:recording/folder")
-        button(mut v, p, "choose", "Choose…", .Plain, .Hug, FIELD_H, true, .Set(.Folder("set:recording/folder")))
+        entry(m, mut v, p, "path", diag_folder_hint(m), plain(look_up(s, "recording/folder")), .Fill, "set:recording/folder")
+        if !m.remote_engine { button(mut v, p, "choose", "Choose\u{2026}", .Plain, .Hug, FIELD_H, true, .Set(.Folder("set:recording/folder"))) }
+    }
+    if look_up(s, "recording/folder") == look_up(m.set.base, "recording/folder") {
+        if isocast.proto.get(m.status_raw, "recording_free_bytes").as_u64() is .Some(free) {
+            remark(m, mut v, "folder-free", "${diag_bytes(free)} free on this disk.", p.dim)
+        }
     }
     line_of(m, mut v, p, "program", "Record the program") { mut v => toggle_to(mut v, p, "on", isocast.proto.flag(look_up(s, "recording/program"), "enabled", true), "set:recording/program/enabled") }
     name_row(m, mut v, p, false)
     line_of(m, mut v, p, "codec", "Codec") { mut v => pop(mut v, p, "pick", codec_label_of(m, codec), 232.0, "set:$enc/codec") }
     line_of(m, mut v, p, "container", "File type") { mut v =>
         let kinds: Vec<(str, std.json.Value)> = [(std.text.ascii_upper_str(c), js(c)) for c in codec_containers(m, codec)]
-        segments(mut v, p, "pick", .Fixed { pt: std.num.max(kinds.len().to_f32() * 77.0, 77.0) }, kinds, js(isocast.proto.text(e, "container", "mp4")), "set:$enc/container")
+        segments(mut v, p, "pick", .Fixed { pt: std.num.max(kinds.len().to_f32() * 77.0, 77.0) }, kinds, js(isocast.proto.text(e, "container", "mov")), "set:$enc/container")
     }
     line_of(m, mut v, p, "size", "Size") { mut v => pop(mut v, p, "pick", draft_size(m, "recording/program"), 232.0, "set:recording/program") }
     if !pro {
@@ -1187,6 +1377,7 @@ priv fn output_page(m: Model, mut v: ui.View<Msg>, p: Pal) {
     // Only an engine that says how much it keeps lets that be set.
     if !isocast.proto.get(m.told("replay_status"), "max_memory_bytes").is_null() { line_of(m, mut v, p, "replay-memory", "Replay memory") { mut v => number_or(m, mut v, p, "n", "1024", look_up(s, "recording/replay/max_memory_mb"), 88.0, "MB at most", "set:recording/replay/max_memory_mb") } }
     if isocast.proto.flag(m.told("replay_status"), "memory_limited", false) { remark(m, mut v, "replay-short", "This limit has made the replay shorter", p.amber_ink) }
+    if m.replay_running { remark(m, mut v, "replay-next", "Changes take effect the next time the replay buffer starts.", p.dim) }
     line_of(m, mut v, p, "stream", "Stream") { mut v =>
         let st = look_up(s, "stream")
         one_line(mut v, "fact", if st.is_object() { "${draft_size(m, "stream")} at ${grouped(isocast.proto.number(st, "video_bitrate_kbps", 6000))} kb/s, encoded on its own" } else { "Not set up" }, CONTROL_W - 60.0, body(), p.ink)
@@ -1199,20 +1390,19 @@ priv fn output_page(m: Model, mut v: ui.View<Msg>, p: Pal) {
 priv fn own_files_rows(m: Model, mut v: ui.View<Msg>, p: Pal) {
     let s = m.set.draft
     let e = look_up(s, "recording/program/encoder")
-    let codec = isocast.proto.text(e, "codec", "hevc")
+    let codec = isocast.proto.text(e, "codec", "h264")
     section(m, mut v, p, "own", "Own files")
     let iso = look_up(s, "recording/iso")
-    let apart = isocast.proto.flag(iso, "enabled", false)
+    let apart = diag_iso_on(s)
     line_of(m, mut v, p, "iso", "Record own files") { mut v => toggle_to(mut v, p, "on", apart, "set:recording/iso/enabled") }
     if apart {
         let mine = look_up(iso, "encoder")
         let theirs = isocast.proto.text(mine, "codec", codec)
-        fact(m, mut v, p, "iso-sources", "For", own_files(m, s))
         name_row(m, mut v, p, true)
         line_of(m, mut v, p, "iso-codec", own_label(m, "Codec")) { mut v => pop(mut v, p, "pick", own_codec_label(m, mine), 232.0, "set:recording/iso/encoder/codec") }
         line_of(m, mut v, p, "iso-kind", own_label(m, "File type")) { mut v =>
             let kinds: Vec<(str, std.json.Value)> = [(std.text.ascii_upper_str(c), js(c)) for c in codec_containers(m, theirs)]
-            segments(mut v, p, "pick", .Fixed { pt: kinds.len().to_f32() * 77.0 }, kinds, js(isocast.proto.text(mine, "container", if theirs.starts_with("prores") { "mov" } else { isocast.proto.text(e, "container", "mp4") })), "set:recording/iso/encoder/container")
+            segments(mut v, p, "pick", .Fixed { pt: std.num.max(kinds.len().to_f32() * 77.0, 77.0) }, kinds, js(isocast.proto.text(mine, "container", if theirs.starts_with("prores") { "mov" } else { isocast.proto.text(e, "container", "mov") })), "set:recording/iso/encoder/container")
         }
         if !theirs.starts_with("prores") {
             line_of(m, mut v, p, "iso-level", own_label(m, "Quality")) { mut v => pop(mut v, p, "pick", level_name(isocast.proto.get(mine, "quality")), 232.0, "set:recording/iso/encoder/quality") }
@@ -1221,36 +1411,42 @@ priv fn own_files_rows(m: Model, mut v: ui.View<Msg>, p: Pal) {
             let depth = isocast.proto.number(mine, "bit_depth", if isocast.proto.text(mine, "quality", "") == "incredible" { 10 } else { 8 })
             line_of(m, mut v, p, "iso-depth", own_label(m, "Bit depth")) { mut v => segments(mut v, p, "pick", .Fixed { pt: 154.0 }, [("8-bit", jn(8u64)), ("10-bit", jn(10u64))], jn(depth), "set:recording/iso/encoder/bit_depth") }
         }
-        line_of(m, mut v, p, "iso-filtered", "With sound filters") { mut v => toggle_to(mut v, p, "on", isocast.proto.flag(iso, "filtered", false), "set:recording/iso/filtered") }
+        line_of(m, mut v, p, "iso-filtered", "Record with filters") { mut v =>
+            toggle_to(mut v, p, "on", isocast.proto.flag(iso, "filtered", false), "set:recording/iso/filtered")
+            say(mut v, "t", "Includes video and audio filters", body(), p.dim)
+        }
+        diag_iso_sources_rows(m, mut v, p)
     }
 }
 
 /// What gives way when there's too much to do, and what doesn't.
 priv fn busy_rows(m: Model, mut v: ui.View<Msg>, p: Pal) {
     let s = m.set.draft
-    let apart = isocast.proto.flag(look_up(s, "recording/iso"), "enabled", false)
+    let apart = diag_iso_on(s)
     section(m, mut v, p, "busy", "When this ${computer(here())} can't keep up")
     let governed = governs(m, s)
     line_of(m, mut v, p, "governor", "Automatic quality") { mut v => toggle_to(mut v, p, "on", governed, "set:governor/enabled"); say(mut v, "t", "Gives up detail before it drops frames", body(), p.dim) }
     if governed && apart { line_of(m, mut v, p, "thin", "Own files may skip") { mut v => toggle_to(mut v, p, "on", isocast.proto.flag(look_up(s, "governor"), "allow_iso_thinning", false), "set:governor/allow_iso_thinning"); say(mut v, "t", "Frames they skip can't be got back", body(), p.dim) } }
     if governed {
         line_of(m, mut v, p, "pins", "Keep at full rate") { mut v => pop(mut v, p, "pick", pins_text(m), 318.0, "pins:") }
-        if isocast.proto.flag(m.told("governor"), "limited_by_pins", false) { remark(m, mut v, "pinned", "Automatic quality can't do more while these stay at full rate", p.amber_ink) }
+        let gov = m.told("governor")
+        if isocast.proto.flag(gov, "limited_by_pins", false) { remark(m, mut v, "pinned", "Automatic quality can't do more while these stay at full rate", p.amber_ink) }
+        let reason = isocast.proto.text(gov, "reason", "")
+        if !reason.is_empty() { remark(m, mut v, "gov-now", "Now: $reason", p.dim) }
     }
 }
 
 /// The file of each other canvas that records: what it's called and its codec.
 priv fn canvas_files(m: Model, mut v: ui.View<Msg>, p: Pal) {
-    let rows = recorded_canvases(m.set.draft)
+    let rows = diag_recorded_canvases(m.set.draft)
     if rows.is_empty() { return }
     section(m, mut v, p, "canvas-files", "Canvas files")
     for i in 0..rows.len() {
-        let c = rows[i]
-        let id = isocast.proto.text(c, "id", "")
+        let (id, path, c) = rows[i]
         v.row_at("canvas-file", i, ui.Box { h: .Fixed { pt: LINE }, align: .Center, gap: GAP }) { mut v =>
             v.row("who", ui.Box { w: .Fixed { pt: LABEL_W } }) { mut v => one_line(mut v, "t", isocast.proto.text(c, "name", title_case(id)), LABEL_W, body(), p.dim) }
-            entry(m, mut v, p, "name", "{source}", plain(look_up(c, "recording/filename")), .Fixed { pt: 232.0 }, "set:canvases@$id/recording/filename")
-            pop(mut v, p, "codec", own_codec_label(m, look_up(c, "recording/encoder")), 170.0, "set:canvases@$id/recording/encoder/codec")
+            entry(m, mut v, p, "name", "{source}", plain(look_up(c, "recording/filename")), .Fixed { pt: 232.0 }, "set:$path/recording/filename")
+            pop(mut v, p, "codec", own_codec_label(m, look_up(c, "recording/encoder")), 170.0, "set:$path/recording/encoder/codec")
         }
     }
 }
@@ -1285,82 +1481,144 @@ priv fn video_page(m: Model, mut v: ui.View<Msg>, p: Pal) {
         number(m, mut v, p, "w", isocast.proto.get(c, "width"), 72.0, "×", "set:canvas/width")
         number(m, mut v, p, "h", isocast.proto.get(c, "height"), 72.0, "", "set:canvas/height")
     }
-    line_of(m, mut v, p, "fps", "Frame rate") { mut v => number(m, mut v, p, "n", isocast.proto.get(c, "fps"), 72.0, "fps", "set:canvas/fps") }
+    line_of(m, mut v, p, "fps", "Frame rate") { mut v =>
+        let rates: Vec<(str, std.json.Value)> = [("$f", jn(f)) for f in [24u64, 25u64, 30u64, 50u64, 60u64]]
+        segments(mut v, p, "pick", .Fixed { pt: 210.0 }, rates, isocast.proto.get(c, "fps"), "set:canvas/fps")
+        number(m, mut v, p, "n", isocast.proto.get(c, "fps"), 64.0, "fps", "set:canvas/fps")
+    }
     if !m.set.hint.is_empty() { remark(m, mut v, "hint", m.set.hint, p.amber_ink) }
     fact(m, mut v, p, "color", "Color", if isocast.proto.number(c, "bit_depth", 8) > 8 { "SDR, Rec. 709, blended in 16-bit" } else { "SDR, Rec. 709, blended in 8-bit" })
     if !m.can("canvas_add") { return }
     section(m, mut v, p, "more", "More canvases")
     if !m.set.shows("canvas") { return }
-    let rows = isocast.proto.items(look_up(m.raw, "canvases"))
-    if look_up(m.raw, "vertical").is_object() { rows.push(compose(look_up(m.raw, "vertical"), jo([("id", js("vertical"))]), "")) }
+    let rows = diag_extra_canvases(m.raw)
     for i in 0..rows.len() {
-        let id = isocast.proto.text(rows[i], "id", "")
+        let (id, _, row) = rows[i]
+        let cname = isocast.proto.text(row, "name", title_case(id))
+        let ask_key = "canvas:$id"
+        let busy = m.recording() || diag_canvas_streaming(m, id) || diag_canvas_replaying(m, id)
         v.row_at("canvas", i, ui.Box { h: .Fixed { pt: LINE }, align: .Center, gap: GAP }) { mut v =>
-            entry(m, mut v, p, "name", "Name", isocast.proto.text(rows[i], "name", title_case(id)), .Fixed { pt: LABEL_W }, "canvas:$id/name")
-            number(m, mut v, p, "w", isocast.proto.get(rows[i], "width"), 60.0, "×", "canvas:$id/width")
-            number(m, mut v, p, "h", isocast.proto.get(rows[i], "height"), 60.0, "at", "canvas:$id/height")
-            number(m, mut v, p, "fps", isocast.proto.get(rows[i], "fps"), 44.0, "fps", "canvas:$id/fps")
+            if m.set.ask == ask_key {
+                one_line(mut v, "sure", "Remove $cname?", FORM_W - 160.0, strong(), p.red_ink)
+                diag_btn(mut v, p, "yes", "Remove", .Danger, .Hug, FIELD_H, !busy, put_msg("canvas:$id", std.json.Value.Null))
+                button(mut v, p, "no", "Keep", .Quiet, .Hug, FIELD_H, true, .Set(.Ask("")))
+                return
+            }
+            entry(m, mut v, p, "name", "Name", cname, .Fixed { pt: LABEL_W }, "canvas:$id/name")
+            number(m, mut v, p, "w", isocast.proto.get(row, "width"), 60.0, "\u{00d7}", "canvas:$id/width")
+            number(m, mut v, p, "h", isocast.proto.get(row, "height"), 60.0, "at", "canvas:$id/height")
+            number(m, mut v, p, "fps", isocast.proto.get(row, "fps"), 44.0, "fps", "canvas:$id/fps")
             v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
             say(mut v, "record", "Record", body(), p.dim)
-            let on = look_up(rows[i], "recording").is_object() && isocast.proto.flag(look_up(rows[i], "recording"), "enabled", true)
+            let on = look_up(row, "recording").is_object() && isocast.proto.flag(look_up(row, "recording"), "enabled", true)
             toggle_to(mut v, p, "on", on, "canvas:$id/record")
-            symbol(mut v, p, "remove", .Trash, p.dim, put_msg("canvas:$id", std.json.Value.Null))
-            v.describe_label("Remove ${title_case(id)}")
+            if !busy {
+                symbol(mut v, p, "remove", .Trash, p.dim, .Set(.Ask(ask_key.clone())))
+                v.describe_label("Remove $cname")
+            } else {
+                v.spacer("hold", .Fixed { pt: 22.0 }, .Fixed { pt: 22.0 })
+            }
         }
     }
     v.row("add", ui.Box { h: .Fixed { pt: LINE }, align: .Center }) { mut v => pop(mut v, p, "pick", "Add a canvas", 120.0, "canvas:+") }
 }
 
-/// The first source of a kind the engine takes sound from.
-priv fn first_of(m: Model, setup: std.json.Value, want: |str| -> bool) -> std.json.Value {
-    for s in isocast.proto.items(isocast.proto.get(setup, "sources")) { if want(isocast.proto.text(s, "kind", "")) { return s.clone() } }
-    std.json.Value.Null
-}
-
 priv const MONITORS: [(str, str); 3] = [("Off", "off"), ("Only me", "monitor_only"), ("Me and the show", "monitor_and_output")]
 
-priv fn monitor_row(m: Model, mut v: ui.View<Msg>, p: Pal, key: str, label: str, source: std.json.Value) {
-    let id = isocast.proto.text(source, "id", "")
-    line_of(m, mut v, p, key, label) { mut v =>
-        let ways: Vec<(str, std.json.Value)> = [(name.clone(), js(way)) for (name, way) in MONITORS]
-        segments(mut v, p, "pick", .Fixed { pt: 318.0 }, ways, js(isocast.proto.text(isocast.proto.get(source, "audio"), "monitor", "off")), "set:sources@$id/audio/monitor")
+priv fn monitor_rows(m: Model, mut v: ui.View<Msg>, p: Pal, key: str, fallback: str, sources: [std.json.Value]) {
+    if sources.is_empty() || !m.set.shows(key) { return }
+    v.col(key, ui.Box {}) { mut v =>
+        for i in 0..sources.len() {
+            let src = sources[i]
+            let id = isocast.proto.text(src, "id", "")
+            let label = isocast.proto.text(src, "name", fallback)
+            v.row_at("r", i, ui.Box { h: .Fixed { pt: LINE }, align: .Center, gap: GAP }) { mut v =>
+                v.row("who", ui.Box { w: .Fixed { pt: LABEL_W } }) { mut v => one_line(mut v, "t", label, LABEL_W, body(), p.dim) }
+                let ways: Vec<(str, std.json.Value)> = [(name.clone(), js(way)) for (name, way) in MONITORS]
+                segments(mut v, p, "pick", .Fixed { pt: 318.0 }, ways, js(isocast.proto.text(isocast.proto.get(src, "audio"), "monitor", "off")), "set:sources@$id/audio/monitor")
+            }
+        }
     }
 }
 
 priv fn audio_page(m: Model, mut v: ui.View<Msg>, p: Pal) {
     let s = m.set.draft
-    let mic = first_mic(m, s)
-    let desk = first_of(m, s) { k => k is "system_audio" | "desktop_audio" | "desktop" }
-    line_of(m, mut v, p, "mic", "Microphone") { mut v =>
-        if mic.is_null() { button(mut v, p, "add", "Add a microphone", .Plain, .Hug, FIELD_H, true, .Ed(.Kind("mic"))); return }
-        pop(mut v, p, "pick", device_name(m, "microphones", isocast.proto.text(mic, "device", ""), "System default"), 318.0, "set:sources@${isocast.proto.text(mic, "id", "")}/device")
+    let mics = all_mics(s)
+    let desks = all_desks(s)
+    if m.set.shows("mic") {
+        v.col("mic", ui.Box {}) { mut v =>
+            if mics.is_empty() {
+                form_row(mut v, p, "empty", "Microphone", LABEL_W, LINE) { mut v =>
+                    button(mut v, p, "add", "Add a microphone", .Plain, .Hug, FIELD_H, true, if m.set.dirty { .Set(.Away) } else { .Ed(.Kind("mic")) })
+                }
+            } else {
+                for i in 0..mics.len() {
+                    let mic = mics[i]
+                    let id = isocast.proto.text(mic, "id", "")
+                    let label = isocast.proto.text(mic, "name", if mics.len() == 1 { "Microphone" } else { "Microphone ${i + 1}" })
+                    v.row_at("m", i, ui.Box { h: .Fixed { pt: LINE }, align: .Center, gap: GAP }) { mut v =>
+                        v.row("who", ui.Box { w: .Fixed { pt: LABEL_W } }) { mut v => one_line(mut v, "t", label, LABEL_W, body(), p.dim) }
+                        pop(mut v, p, "pick", device_name(m, "microphones", isocast.proto.text(mic, "device", ""), "System default"), 318.0, "set:sources@$id/device")
+                        if i == 0 {
+                            diag_btn(mut v, p, "refresh", "Refresh", .Quiet, .Hug, FIELD_H, m.ready() && !asked(m, "devices"), call_msg("devices", no_params()))
+                        }
+                    }
+                }
+            }
+        }
     }
-    if !mic.is_null() {
-        line_of(m, mut v, p, "filters", "Microphone filters") { mut v =>
-            let on = [filter_name(f) for f in rows_of(mic, "audio_filters") if isocast.proto.flag(f, "enabled", true)]
-            one_line(mut v, "fact", if on.is_empty() { "None" } else { std.text.join(on, ", ") }, CONTROL_W - 60.0, body(), p.ink)
-            button(mut v, p, "go", "Change", .Quiet, .Hug, FIELD_H, true, .Ed(.Open(isocast.proto.text(mic, "id", ""))))
+    if !mics.is_empty() && m.set.shows("filters") {
+        v.col("filters", ui.Box {}) { mut v =>
+            for i in 0..mics.len() {
+                let mic = mics[i]
+                let id = isocast.proto.text(mic, "id", "")
+                let label = if mics.len() == 1 { "Microphone filters" } else { "${isocast.proto.text(mic, "name", id)} filters" }
+                v.row_at("f", i, ui.Box { h: .Fixed { pt: LINE }, align: .Center, gap: GAP }) { mut v =>
+                    v.row("who", ui.Box { w: .Fixed { pt: LABEL_W } }) { mut v => one_line(mut v, "t", label, LABEL_W, body(), p.dim) }
+                    let on = [filter_name(f) for f in rows_of(mic, "audio_filters") if isocast.proto.flag(f, "enabled", true)]
+                    one_line(mut v, "fact", if on.is_empty() { "None" } else { std.text.join(on, ", ") }, CONTROL_W - 72.0, body(), p.ink)
+                    button(mut v, p, "go", "Change", .Quiet, .Hug, FIELD_H, true, .Ed(.Open(id.clone())))
+                }
+            }
         }
     }
     line_of(m, mut v, p, "bitrate", "Bitrate") { mut v =>
         let rates: Vec<(str, std.json.Value)> = [("$k", jn(k)) for k in [128u64, 160u64, 192u64, 256u64, 320u64]]
-        segments(mut v, p, "pick", .Fixed { pt: 318.0 }, rates, jn(isocast.proto.number(look_up(s, "recording"), "audio_bitrate_kbps", 192)), "set:recording/audio_bitrate_kbps")
+        segments(mut v, p, "pick", .Fixed { pt: 318.0 }, rates, jn(isocast.proto.number(look_up(s, "recording"), "audio_bitrate_kbps", 160)), "set:recording/audio_bitrate_kbps")
         say(mut v, "unit", "kb/s", body(), p.dim)
     }
     fact(m, mut v, p, "rate", "Sample rate", "48 kHz")
     line_of(m, mut v, p, "balance", "Balance law") { mut v =>
         let law = isocast.proto.text(look_up(s, "audio"), "pan_law", "sine")
         segments(mut v, p, "pick", .Fixed { pt: 318.0 }, [("Sine", js("sine")), ("Constant power", js("square")), ("Linear", js("linear"))], js(law), "set:audio/pan_law")
-        say(mut v, "drop", match law { "square" => "−3 dB at half balance", "linear" => "−6 dB at half balance", _ => "−5.3 dB at half balance" }, body(), p.dim)
+        say(mut v, "drop", match law { "square" => "\u{2212}3 dB at half balance", "linear" => "\u{2212}6 dB at half balance", _ => "\u{2212}5.3 dB at half balance" }, body(), p.dim)
     }
     section(m, mut v, p, "listen", "Listening")
     line_of(m, mut v, p, "out", "Play through") { mut v => pop(mut v, p, "pick", device_name(m, "audio_outputs", plain(look_up(s, "audio/monitoring_device")), "System default"), 318.0, "set:audio/monitoring_device") }
-    if !mic.is_null() { monitor_row(m, mut v, p, "hear-mic", isocast.proto.text(mic, "name", "Microphone"), mic) }
-    if !desk.is_null() { monitor_row(m, mut v, p, "hear-desk", isocast.proto.text(desk, "name", "Desktop audio"), desk) }
+    monitor_rows(m, mut v, p, "hear-mic", "Microphone", mics)
+    monitor_rows(m, mut v, p, "hear-desk", "Desktop audio", desks)
     section(m, mut v, p, "watch", "Warnings")
-    line_of(m, mut v, p, "talking", "Talking while muted") { mut v => toggle_to(mut v, p, "on", isocast.proto.flag(look_up(s, "audio/alerts"), "talking_while_muted", true), "set:audio/alerts/talking_while_muted") }
-    line_of(m, mut v, p, "dead", "Silent microphone") { mut v => number(m, mut v, p, "n", look_up(s, "audio/alerts/dead_mic_seconds"), 60.0, "seconds of nothing", "set:audio/alerts/dead_mic_seconds") }
-    line_of(m, mut v, p, "silent", "Silent program") { mut v => number(m, mut v, p, "n", look_up(s, "audio/alerts/silent_program_seconds"), 60.0, "seconds of nothing", "set:audio/alerts/silent_program_seconds") }
+    let alerts = look_up(s, "audio/alerts")
+    line_of(m, mut v, p, "talking", "Talking while muted") { mut v => toggle_to(mut v, p, "on", isocast.proto.flag(alerts, "talking_while_muted", true), "set:audio/alerts/talking_while_muted") }
+    let dead = isocast.proto.number(alerts, "dead_mic_seconds", DIAG_DEFAULT_DEAD_MIC)
+    let dead_on = dead > 0 || typed_in(m, "set:audio/alerts/dead_mic_seconds").is_some()
+    line_of(m, mut v, p, "dead", "Silent microphone") { mut v =>
+        toggle_to(mut v, p, "on", dead > 0, "diagx:alert-dead")
+        if dead_on {
+            say(mut v, "after", "after", body(), p.dim)
+            number_or(m, mut v, p, "n", "$DIAG_DEFAULT_DEAD_MIC", jn(dead), 64.0, "seconds", "set:audio/alerts/dead_mic_seconds")
+        }
+    }
+    let silent = isocast.proto.number(alerts, "silent_program_seconds", DIAG_DEFAULT_SILENT_PROGRAM)
+    let silent_on = silent > 0 || typed_in(m, "set:audio/alerts/silent_program_seconds").is_some()
+    line_of(m, mut v, p, "silent", "Silent program") { mut v =>
+        toggle_to(mut v, p, "on", silent > 0, "diagx:alert-silent")
+        if silent_on {
+            say(mut v, "after", "after", body(), p.dim)
+            number_or(m, mut v, p, "n", "$DIAG_DEFAULT_SILENT_PROGRAM", jn(silent), 64.0, "seconds", "set:audio/alerts/silent_program_seconds")
+        }
+    }
+    remark(m, mut v, "watch-note", "Only while you stream or record.", p.dim)
     let heard = [c.clone() for c in m.channels if c.id != "program"]
     if heard.is_empty() || !m.set.shows("vod-row") { return }
     section(m, mut v, p, "vod", "In the Twitch VOD")
@@ -1376,82 +1634,172 @@ priv fn audio_page(m: Model, mut v: ui.View<Msg>, p: Pal) {
 
 priv fn service_name(id: str) -> str { for (label, x) in SERVICES { if x == id { return label.clone() } }; title_case(id) }
 
-priv fn reconnect_rows(m: Model, mut v: ui.View<Msg>, p: Pal, st: std.json.Value) {
+priv fn reconnect_rows(m: Model, mut v: ui.View<Msg>, p: Pal, sp: str, st: std.json.Value) {
     let again = isocast.proto.get(st, "reconnect")
     let on = isocast.proto.flag(again, "enabled", true)
     section(m, mut v, p, "again", "If the connection drops")
-    line_of(m, mut v, p, "reconnect", "Reconnect") { mut v => toggle_to(mut v, p, "on", on, "set:stream/reconnect/enabled") }
+    line_of(m, mut v, p, "reconnect", "Reconnect") { mut v => toggle_to(mut v, p, "on", on, "set:$sp/reconnect/enabled") }
     if !on { return }
     let (wait, most) = (isocast.proto.get(again, "delay_seconds"), isocast.proto.get(again, "max_retries"))
-    line_of(m, mut v, p, "delay", "Wait") { mut v => number_or(m, mut v, p, "n", "Auto", wait, 60.0, "seconds between tries", "set:stream/reconnect/delay_seconds") }
-    line_of(m, mut v, p, "retries", "Give up after") { mut v => number_or(m, mut v, p, "n", "Auto", most, 60.0, "tries", "set:stream/reconnect/max_retries") }
+    line_of(m, mut v, p, "delay", "Wait") { mut v => number_or(m, mut v, p, "n", "Auto", wait, 60.0, "seconds between tries", "set:$sp/reconnect/delay_seconds") }
+    line_of(m, mut v, p, "retries", "Give up after") { mut v => number_or(m, mut v, p, "n", "Auto", most, 60.0, "tries", "set:$sp/reconnect/max_retries") }
 }
 
 priv fn stream_page(m: Model, mut v: ui.View<Msg>, p: Pal) {
-    let st = look_up(m.set.draft, "stream")
-    let on = st.is_object()
-    line_of(m, mut v, p, "service", "Service") { mut v =>
-        let all: Vec<(str, std.json.Value)> = [(label.clone(), js(id)) for (label, id) in SERVICES]
-        segments(mut v, p, "pick", .Fill, all, if on { js(isocast.proto.text(st, "service", "custom")) } else { std.json.Value.Null }, "set:stream/service")
-    }
-    if !on { if m.can("account_status") && m.set.shows("account") { section(m, mut v, p, "accounts", "Accounts"); account_section(m, mut v, p) }; return }
-    let open = m.set.dest == "main"
-    line_of(m, mut v, p, "server", "Server") { mut v =>
-        let need = isocast.proto.text(st, "service", "custom") is "custom" | "kick"
-        entry(m, mut v, p, "url", if need { "rtmps://… or srt://…" } else { "Picked for you" }, isocast.proto.text(st, "server", ""), .Fill, "set:stream/server")
-    }
-    if open || isocast.proto.items(look_up(m.raw, "stream/destinations")).is_empty() { key_row(m, mut v, p, "main") } else {
-        line_of(m, mut v, p, "key", "Stream key") { mut v => button(mut v, p, "open", "Change", .Plain, .Hug, FIELD_H, true, .Set(.Dest("main"))) }
-    }
-    line_of(m, mut v, p, "size", "Size") { mut v => pop(mut v, p, "pick", draft_size(m, "stream"), 232.0, "set:stream") }
-    line_of(m, mut v, p, "video", "Video") { mut v => number(m, mut v, p, "n", isocast.proto.get(st, "video_bitrate_kbps"), 88.0, "kb/s", "set:stream/video_bitrate_kbps") }
-    line_of(m, mut v, p, "audio", "Audio") { mut v => number(m, mut v, p, "n", isocast.proto.get(st, "audio_bitrate_kbps"), 88.0, "kb/s", "set:stream/audio_bitrate_kbps") }
-    if m.can("tune") {
-        line_of(m, mut v, p, "tune", "This ${computer(here())}") { mut v =>
-            let said = m.told("tune")
-            let best = if m.told("optimize").is_object() { isocast.proto.text(m.told("optimize"), "summary", "") } else { isocast.proto.text(said, "recommendation", "") }
-            one_line(mut v, "t", if asked(m, "tune") || asked(m, "optimize") { "Measuring…" } else if best.is_empty() { "Find settings it can keep up with" } else { best }, CONTROL_W - 150.0, body(), if best.is_empty() { p.dim } else { p.ink })
-            button(mut v, p, "run", "Test", .Plain, .Hug, FIELD_H, !asked(m, "tune"), call_msg("tune", jo([])))
-            button(mut v, p, "apply", "Optimize", .Plain, .Hug, FIELD_H, !asked(m, "optimize") && !m.set.dirty, call_msg("optimize", jo([("goal", js("recording")), ("apply", jn(true))])))
-        }
-    }
-    if m.can("account_status") && m.set.shows("account") { section(m, mut v, p, "accounts", "Accounts"); account_section(m, mut v, p) }
-    reconnect_rows(m, mut v, p, st)
-    if !m.can("stream_destination_add") || !m.set.shows("dest") { return }
-    section(m, mut v, p, "more", "Also stream to")
-    let rows = isocast.proto.items(look_up(m.raw, "stream/destinations"))
-    for i in 0..rows.len() {
-        let id = isocast.proto.text(rows[i], "id", "")
-        let mine = m.set.dest == id
-        v.row_at("dest", i, ui.Box { h: .Fixed { pt: LINE }, align: .Center, gap: GAP }) { mut v =>
-            v.row("who", ui.Box { w: .Fixed { pt: LABEL_W } }) { mut v => one_line(mut v, "t", service_name(isocast.proto.text(rows[i], "service", "custom")), LABEL_W, body(), p.dim) }
-            toggle_to(mut v, p, "on", isocast.proto.flag(rows[i], "enabled", true), "dest:$id/enabled")
-            fill_text(mut v, "key", if key_of_dest(m, id) is .Some(k) { if k { "Key saved" } else { "No key yet" } } else { "" }, body(), p.dim)
-            button(mut v, p, "open", if mine { "Close" } else { "Change" }, .Quiet, .Hug, FIELD_H, true, .Set(.Dest(id.clone())))
-            symbol(mut v, p, "remove", .Trash, p.dim, put_msg("dest:$id", std.json.Value.Null))
-        }
-        if mine {
-            v.col_at("dest-open", i, ui.Box {}) { mut v =>
-                form_row(mut v, p, "server", "Server", LABEL_W, LINE) { mut v => entry(m, mut v, p, "url", "Picked for you", isocast.proto.text(rows[i], "server", ""), .Fill, "dest:$id/server") }
-                key_row(m, mut v, p, id)
-                form_row(mut v, p, "size", "Size", LABEL_W, LINE) { mut v =>
-                    let (w, h) = (isocast.proto.number(rows[i], "width", 0), isocast.proto.number(rows[i], "height", 0))
-                    pop(mut v, p, "pick", if w == 0 || h == 0 { "Same as the main stream" } else { "$w × $h" }, 232.0, "dest:$id/size")
-                }
-                for (key, label, field) in [("video", "Video", "video_bitrate_kbps"), ("audio", "Audio", "audio_bitrate_kbps")] {
-                    let now = isocast.proto.get(rows[i], field)
-                    form_row(mut v, p, key, label, LABEL_W, LINE) { mut v => number_or(m, mut v, p, "n", plain(isocast.proto.get(look_up(m.raw, "stream"), field)), now, 88.0, if now.is_null() { "kb/s, the same as the main stream" } else { "kb/s" }, "dest:$id/$field") }
-                }
+    let extras = diag_extra_canvases(m.set.draft)
+    let canvas = diag_stream_canvas(m)
+    let sp = diag_stream_path(m.set.draft, canvas)
+    if !extras.is_empty() {
+        line_of(m, mut v, p, "stream-canvas", "Canvas") { mut v =>
+            if extras.len() <= 3 {
+                let opts: Vec<(str, std.json.Value)> = [("Main", js("main"))]
+                for (id, _, _) in extras { opts.push((diag_canvas_label(m.set.draft, id), js(id))) }
+                segments(mut v, p, "pick", .Fixed { pt: std.num.min(opts.len().to_f32() * 112.0, CONTROL_W) }, opts, js(canvas), "diagx:stream-canvas")
+            } else {
+                pop(mut v, p, "pick", diag_canvas_label(m.set.draft, canvas), 232.0, "diagx:stream-canvas")
             }
         }
     }
-    if !m.set.adding.is_empty() {
-        form_row(mut v, p, "new", service_name(m.set.adding), LABEL_W, LINE) { mut v =>
-            entry(m, mut v, p, "url", "rtmps://… or srt://…", m.set.server, .Fill, "secret:server")
-            button(mut v, p, "ok", "Add", .Solid, .Hug, FIELD_H, isocast.proto.valid_server(m.set.server.trim()), .Set(.AddDest))
+    let st = look_up(m.set.draft, sp)
+    let on = st.is_object()
+    line_of(m, mut v, p, "service", "Service") { mut v =>
+        let all: Vec<(str, std.json.Value)> = [(label.clone(), js(id)) for (label, id) in SERVICES]
+        segments(mut v, p, "pick", .Fill, all, if on { js(isocast.proto.text(st, "service", "custom")) } else { std.json.Value.Null }, "set:$sp/service")
+    }
+    if !on { if m.can("account_status") && m.set.shows("account") { section(m, mut v, p, "accounts", "Accounts"); account_section(m, mut v, p) }; return }
+    let raw_sp = diag_stream_path(m.raw, canvas)
+    let raw_st = look_up(m.raw, raw_sp)
+    let raw_dests = isocast.proto.items(isocast.proto.get(raw_st, "destinations"))
+    let live_canvas = diag_canvas_streaming(m, canvas)
+    let open = m.set.dest == "main" || m.set.dest.is_empty()
+    line_of(m, mut v, p, "server", "Server") { mut v =>
+        let need = isocast.proto.text(st, "service", "custom") is "custom" | "kick"
+        entry(m, mut v, p, "url", if need { "rtmps://\u{2026} or srt://\u{2026}" } else { "Picked for you" }, isocast.proto.text(st, "server", ""), .Fill, "set:$sp/server")
+    }
+    if open || raw_dests.is_empty() { key_row(m, mut v, p, canvas, "main") } else {
+        line_of(m, mut v, p, "key", "Stream key") { mut v => button(mut v, p, "open", "Change", .Plain, .Hug, FIELD_H, true, .Set(.Dest("main"))) }
+    }
+    let sw = isocast.proto.get(st, "width")
+    let sh = isocast.proto.get(st, "height")
+    let show_wh = !sw.is_null() || !sh.is_null() || typed_in(m, "set:$sp/width").is_some() || typed_in(m, "set:$sp/height").is_some()
+    line_of(m, mut v, p, "size", "Size") { mut v =>
+        pop(mut v, p, "pick", draft_size(m, sp), if show_wh { 200.0 } else { 232.0 }, "set:$sp")
+        if show_wh {
+            number(m, mut v, p, "w", sw, 68.0, "\u{00d7}", "set:$sp/width")
+            number(m, mut v, p, "h", sh, 68.0, "", "set:$sp/height")
         }
     }
-    v.row("add", ui.Box { h: .Fixed { pt: LINE }, align: .Center }) { mut v => pop(mut v, p, "pick", "Add a destination", 146.0, "dest:+") }
+    line_of(m, mut v, p, "video", "Video") { mut v => number_or(m, mut v, p, "n", "6000", isocast.proto.get(st, "video_bitrate_kbps"), 88.0, "kb/s", "set:$sp/video_bitrate_kbps") }
+    line_of(m, mut v, p, "stream-rate", "Rate control") { mut v =>
+        let rc_raw = isocast.proto.text(st, "rate_control", "constant")
+        let rc = if rc_raw == "cbr" { "constant" } else { rc_raw }
+        segments(mut v, p, "pick", .Fixed { pt: 232.0 }, [("Constant (CBR)", js("constant")), ("Average", js("average"))], js(rc), "set:$sp/rate_control")
+    }
+    line_of(m, mut v, p, "audio", "Audio") { mut v => number_or(m, mut v, p, "n", "160", isocast.proto.get(st, "audio_bitrate_kbps"), 88.0, "kb/s", "set:$sp/audio_bitrate_kbps") }
+    line_of(m, mut v, p, "stream-keyint", "Keyframe every") { mut v =>
+        let ki = isocast.proto.get(st, "keyframe_interval_seconds")
+        let shown = if ki.is_null() { isocast.proto.get(st, "keyint_sec") } else { ki }
+        number_or(m, mut v, p, "n", "2", shown, 88.0, "seconds", "set:$sp/keyframe_interval_seconds")
+    }
+    if live_canvas { remark(m, mut v, "live-note", "Changes take effect the next time you start streaming.", p.dim) }
+    if m.can("tune") || m.can("optimize") {
+        line_of(m, mut v, p, "tune", "This ${computer(here())}") { mut v =>
+            let said = m.told("tune")
+            let best = isocast.proto.text(said, "recommendation", "")
+            one_line(mut v, "t", if asked(m, "tune") { "Measuring\u{2026}" } else if best.is_empty() { "Find settings it can keep up with" } else { best }, CONTROL_W - 165.0, body(), if best.is_empty() { p.dim } else { p.ink })
+            if m.can("tune") { diag_btn(mut v, p, "run", "Test", .Plain, .Hug, FIELD_H, m.ready() && !asked(m, "tune"), call_msg("tune", jo([]))) }
+            let can_opt = m.ready() && !m.set.dirty
+            button(mut v, p, "apply", "Optimize\u{2026}", .Plain, .Hug, FIELD_H, can_opt, if m.set.dirty { .Set(.Away) } else if m.ready() { .GuideX(.Optimize) } else { .Nop })
+        }
+    }
+    if m.can("account_status") && m.set.shows("account") { section(m, mut v, p, "accounts", "Accounts"); account_section(m, mut v, p) }
+    reconnect_rows(m, mut v, p, sp, st)
+    if m.can("stream_destination_add") && m.set.shows("dest") {
+        section(m, mut v, p, "more", "Also stream to")
+        if !raw_st.is_object() {
+            v.row("dest-wait", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center }) { mut v =>
+                fill_text(mut v, "t", "Apply this stream setup first to add extra destinations.", small(), p.dim)
+            }
+        } else {
+            for i in 0..raw_dests.len() {
+                let id = isocast.proto.text(raw_dests[i], "id", "")
+                let mine = m.set.dest == id
+                let svc = service_name(isocast.proto.text(raw_dests[i], "service", "custom"))
+                let ds = diag_dest_status(m, canvas, id)
+                let dstate = isocast.proto.text(ds, "state", "")
+                let dactive = diag_stream_state_active(dstate)
+                let ask_key = "dest:$id"
+                let tag = diag_key_tag(canvas, id)
+                let state_text = match dstate {
+                    "live" => "Live"
+                    "connecting" => "Connecting"
+                    "reconnecting" => "Reconnecting"
+                    "failed" => "Failed"
+                    _ => if key_of_dest(m, tag) is .Some(k) { if k { "Key saved" } else { "No key yet" } } else { "" }
+                }
+                let state_tone = if dactive { p.green_ink } else if dstate == "failed" { p.red_ink } else { p.dim }
+                v.row_at("dest", i, ui.Box { h: .Fixed { pt: LINE }, align: .Center, gap: GAP }) { mut v =>
+                    if m.set.ask == ask_key {
+                        one_line(mut v, "sure", "Remove $svc?", FORM_W - 160.0, strong(), p.red_ink)
+                        diag_btn(mut v, p, "yes", "Remove", .Danger, .Hug, FIELD_H, !dactive, put_msg("dest:$id", std.json.Value.Null))
+                        button(mut v, p, "no", "Keep", .Quiet, .Hug, FIELD_H, true, .Set(.Ask("")))
+                        return
+                    }
+                    v.row("who", ui.Box { w: .Fixed { pt: LABEL_W } }) { mut v => one_line(mut v, "t", svc, LABEL_W, body(), p.dim) }
+                    toggle_to(mut v, p, "on", isocast.proto.flag(raw_dests[i], "enabled", true), "dest:$id/enabled")
+                    fill_text(mut v, "key", state_text, body(), state_tone)
+                    button(mut v, p, "open", if mine { "Close" } else { "Change" }, .Quiet, .Hug, FIELD_H, true, .Set(.Dest(id.clone())))
+                    if !dactive {
+                        symbol(mut v, p, "remove", .Trash, p.dim, .Set(.Ask(ask_key.clone())))
+                        v.describe_label("Remove $svc")
+                    } else {
+                        v.spacer("hold", .Fixed { pt: 22.0 }, .Fixed { pt: 22.0 })
+                    }
+                }
+                if mine {
+                    v.col_at("dest-open", i, ui.Box {}) { mut v =>
+                        form_row(mut v, p, "server", "Server", LABEL_W, LINE) { mut v => entry(m, mut v, p, "url", "Picked for you", isocast.proto.text(raw_dests[i], "server", ""), .Fill, "dest:$id/server") }
+                        key_row(m, mut v, p, canvas, id)
+                        let (w, h) = (isocast.proto.number(raw_dests[i], "width", 0), isocast.proto.number(raw_dests[i], "height", 0))
+                        let has_sz = w > 0 && h > 0
+                        form_row(mut v, p, "size", "Size", LABEL_W, LINE) { mut v =>
+                            pop(mut v, p, "pick", if !has_sz { "Same as the main stream" } else { "$w \u{00d7} $h" }, if has_sz { 200.0 } else { 232.0 }, "dest:$id/size")
+                            if has_sz {
+                                number(m, mut v, p, "w", isocast.proto.get(raw_dests[i], "width"), 68.0, "\u{00d7}", "dest:$id/width")
+                                number(m, mut v, p, "h", isocast.proto.get(raw_dests[i], "height"), 68.0, "", "dest:$id/height")
+                            }
+                        }
+                        for (key, label, field) in [("video", "Video", "video_bitrate_kbps"), ("audio", "Audio", "audio_bitrate_kbps")] {
+                            let now = isocast.proto.get(raw_dests[i], field)
+                            form_row(mut v, p, key, label, LABEL_W, LINE) { mut v => number_or(m, mut v, p, "n", plain(isocast.proto.get(raw_st, field)), now, 88.0, if now.is_null() { "kb/s, the same as the main stream" } else { "kb/s" }, "dest:$id/$field") }
+                        }
+                    }
+                }
+            }
+            if !m.set.adding.is_empty() {
+                form_row(mut v, p, "new", service_name(m.set.adding), LABEL_W, LINE) { mut v =>
+                    entry(m, mut v, p, "url", "rtmps://\u{2026} or srt://\u{2026}", m.set.server, .Fill, "secret:server")
+                    let ok = isocast.proto.valid_server(m.set.server.trim())
+                    diag_btn(mut v, p, "ok", "Add", .Solid, .Hug, FIELD_H, ok, .Set(.AddDest))
+                }
+            }
+            if raw_dests.len() < 7 {
+                v.row("add", ui.Box { h: .Fixed { pt: LINE }, align: .Center }) { mut v => pop(mut v, p, "pick", "Add a destination", 146.0, "dest:+") }
+            }
+        }
+    }
+    if !live_canvas && m.set.shows("stream-remove") {
+        v.row("stream-remove", ui.Box { h: .Fixed { pt: LINE }, align: .Center, gap: GAP, pad: ui.Insets { top: 6.0 } }) { mut v =>
+            if m.set.ask == "stream-remove" {
+                one_line(mut v, "sure", "Remove stream setup for ${diag_canvas_label(m.set.draft, canvas)}?", FORM_W - 180.0, strong(), p.red_ink)
+                button(mut v, p, "yes", "Remove", .Danger, .Hug, FIELD_H, true, put_msg("diagx:stream-remove", .Null))
+                button(mut v, p, "no", "Keep", .Quiet, .Hug, FIELD_H, true, .Set(.Ask("")))
+            } else {
+                v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                button(mut v, p, "rm", "Remove stream setup", .Quiet, .Hug, FIELD_H, true, .Set(.Ask("stream-remove")))
+            }
+        }
+    }
 }
 
 /// Where a key or a password is typed: only its length shows, and it can be replaced but never read back.
@@ -1461,46 +1809,57 @@ priv fn secret_field(m: Model, mut v: ui.View<Msg>, p: Pal, hint: str) {
     v.on_key(.Enter, ui.Mods {}, .Set(.SendSecret))
 }
 
-priv fn key_row(m: Model, mut v: ui.View<Msg>, p: Pal, id: str) {
-    let set = key_of_dest(m, id) ?? false
-    let srt = isocast.proto.text(destination(m.set.draft, id), "server", "").starts_with("srt://")
+priv fn key_row(m: Model, mut v: ui.View<Msg>, p: Pal, canvas: str, id: str) {
+    let tag = diag_key_tag(canvas, id)
+    let set = key_of_dest(m, tag) ?? false
+    let srt = isocast.proto.text(destination_on(m.set.draft, canvas, id), "server", "").starts_with("srt://")
+    let label = if srt { "Passphrase" } else { "Stream key" }
     // A key is only ever typed on its own page, where there's no doubt whose it is.
-    if m.set.finding() { if id == "main" { line_of(m, mut v, p, "key", if srt { "Passphrase" } else { "Stream key" }) { mut v => button(mut v, p, "open", "Change", .Plain, .Hug, FIELD_H, true, .Set(.Page(.Stream))) } }; return }
-    form_row(mut v, p, "key", if srt { "Passphrase" } else { "Stream key" }, LABEL_W, LINE) { mut v =>
-        secret_field(m, mut v, p, if set { "Saved. Paste another to replace it" } else { "Paste it here" })
-        if !m.set.secret.is_empty() { button(mut v, p, "save", "Save", .Solid, .Hug, FIELD_H, true, .Set(.SendSecret)) }
-        else if set { button(mut v, p, "clear", "Remove", .Quiet, .Hug, FIELD_H, true, .Set(.ClearSecret)) }
+    if m.set.finding() { if id == "main" { line_of(m, mut v, p, "key", label) { mut v => button(mut v, p, "open", "Change", .Plain, .Hug, FIELD_H, true, .Set(.Page(.Stream))) } }; return }
+    let target_dirty = !(m.mode is .Demo) && dest_target_dirty(m, canvas, id)
+    let ask_key = "key:$tag"
+    form_row(mut v, p, "key", label, LABEL_W, LINE) { mut v =>
+        if !target_dirty && m.set.ask == ask_key {
+            one_line(mut v, "sure", "Remove saved ${std.text.ascii_lower_str(label)}?", CONTROL_W - 180.0, strong(), p.red_ink)
+            button(mut v, p, "yes", "Remove key", .Danger, .Hug, FIELD_H, true, .Set(.ClearSecret))
+            button(mut v, p, "no", "Keep", .Quiet, .Hug, FIELD_H, true, .Set(.Ask("")))
+            return
+        }
+        let hint = if target_dirty { "Apply service or server first" } else if set { "Saved. Paste another to replace it" } else { "Paste it here" }
+        secret_field(m, mut v, p, hint)
+        if !m.set.secret.is_empty() { diag_btn(mut v, p, "save", "Save", .Solid, .Hug, FIELD_H, !target_dirty, .Set(.SendSecret)) }
+        else if set && !target_dirty { button(mut v, p, "clear", "Remove", .Quiet, .Hug, FIELD_H, true, .Set(.Ask(ask_key.clone()))) }
     }
+    if target_dirty { remark(m, mut v, "key-dirty", "Apply or cancel the service or server change before saving or removing the key.", p.amber_ink) }
+    let kp = isocast.proto.text(diag_dest_status(m, canvas, id), "key_problem", "")
+    if !kp.is_empty() { remark(m, mut v, "key-prob", kp, p.red_ink) }
 }
 
 priv fn cover_page(m: Model, mut v: ui.View<Msg>, p: Pal) {
     let c = look_up(m.set.draft, "cover")
     let scene = isocast.proto.text(c, "scene", "")
     line_of(m, mut v, p, "scene", "Viewers see") { mut v => pop(mut v, p, "pick", if scene.is_empty() { "Black" } else { m.scene_name(scene) }, 232.0, "set:cover/scene") }
-    fact(m, mut v, p, "mute", "Viewers hear", "Nothing, until you uncover")
+    let unsafe_why = if scene.is_empty() { "" } else { diag_cover_reason(m.set.draft, scene) }
+    if !unsafe_why.is_empty() {
+        let why_text = if unsafe_why == "not a safe cover" { "is not a safe cover" } else { unsafe_why }
+        remark(m, mut v, "scene-warn", "This scene $why_text, so Cover shows black instead. Pick another scene.", p.amber_ink)
+    }
+    if m.set.shows("mute") {
+        let heard = if scene.is_empty() || !unsafe_why.is_empty() {
+            "Nothing. All audio and monitoring are muted until you uncover."
+        } else {
+            "All audio and monitoring are muted, except visible media sources in the cover scene."
+        }
+        diag_wrap_row(mut v, p, "mute", "Viewers hear", LABEL_W) { mut v => fill_text(mut v, "fact", heard, body(), p.ink) }
+    }
+    diag_cover_hotkey_row(m, mut v, p)
     line_of(m, mut v, p, "now", "Now") { mut v =>
         let (text, tone) = match m.cover { .On => ("Covered", p.amber_ink), .Off => ("Showing the program", p.ink), .Unknown => (m.cover_warning(), p.amber_ink), _ => (m.cover_warning(), p.dim) }
         fill_text(mut v, "t", text, body(), tone)
         button(mut v, p, "do", m.cover_label(), .Plain, .Hug, FIELD_H, m.ready() && !(m.cover is .PendingOn), .Cover)
     }
-    let screens = [s.clone() for s in isocast.proto.items(isocast.proto.get(m.raw, "sources")) if isocast.proto.text(s, "kind", "") == "display"]
-    if screens.is_empty() || !m.can("hide_app") || !m.set.shows("app") { return }
-    section(m, mut v, p, "apps", "Apps left out of the screen")
-    let k = 0u64
-    let seen: Vec<str> = []
-    for s in screens {
-        for a in isocast.proto.items(isocast.proto.get(s, "hidden_apps")) {
-            let id = isocast.proto.text(a, "id", "")
-            if seen.contains(id) { continue }
-            seen.push(id.clone())
-            v.row_at("app", k, ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, gap: GAP }) { mut v =>
-                fill_text(mut v, "t", isocast.proto.text(a, "name", id), body(), p.ink)
-                button(mut v, p, "show", "Show again", .Quiet, .Hug, FIELD_H, m.ready(), call_msg("unhide_app", jo([("app", js(id))])))
-            }
-            k += 1
-        }
-    }
-    v.row("add", ui.Box { h: .Fixed { pt: LINE }, align: .Center }) { mut v => pop(mut v, p, "pick", "Leave out an app", 146.0, "hide:") }
+    remark(m, mut v, "cover-iso", "Source ISO files keep recording while covered, and the replay buffer still holds earlier video.", p.dim)
+    diag_hidden_apps_section(m, mut v, p)
 }
 
 priv const NEEDS: [(str, str); 4] = [("screen_recording", "Screen recording"), ("camera", "Camera"), ("microphone", "Microphone"), ("system_audio", "System audio")]
@@ -1527,25 +1886,58 @@ priv fn permission_tools(m: Model, mut v: ui.View<Msg>, p: Pal, id: str) {
 }
 
 priv fn library_row(m: Model, mut v: ui.View<Msg>, p: Pal, kind: str, label: str) {
-    let all = isocast.proto.items(isocast.proto.get(m.told("library"), if kind == "collection" { "collections" } else { "profiles" }))
+    let all = diag_lib_entries(m, kind)
     let now = (all.find { c => isocast.proto.flag(c, "current", false) }) ?? std.json.Value.Null
     let id = isocast.proto.text(now, "id", "")
-    let name = isocast.proto.text(now, "name", if kind == "collection" { m.collection } else { "Default" })
+    let raw_name = if now.is_object() { diag_lib_raw_name(now) } else if kind == "collection" { m.collection.clone() } else { "Default" }
+    let shown = if now.is_object() { diag_lib_label(now, all) } else { raw_name.clone() }
+    let other = all.find { c => isocast.proto.text(c, "id", "") != id && isocast.proto.text(c, "problem", "").is_empty() }
     form_row(mut v, p, kind, label, LABEL_W, LINE) { mut v =>
-        if m.set.ask == kind {
-            one_line(mut v, "sure", "Delete $name?", 300.0, strong(), p.red_ink)
-            button(mut v, p, "yes", "Delete", .Danger, .Hug, FIELD_H, true, call_msg("library_delete", jo([("kind", js(kind)), ("id", js(id))])))
+        if m.set.ask == kind && !id.is_empty() {
+            one_line(mut v, "sure", "Delete $shown?", 300.0, strong(), p.red_ink)
+            let del_msg = if m.set.dirty { Msg.Set(.Away) } else { call_msg("library_delete", jo([("kind", js(kind)), ("id", js(id))])) }
+            diag_btn(mut v, p, "yes", "Delete", .Danger, .Hug, FIELD_H, m.ready(), del_msg)
             button(mut v, p, "no", "Keep", .Quiet, .Hug, FIELD_H, true, .Set(.Ask("")))
             return
         }
-        pop(mut v, p, "pick", name, 232.0, "library:$kind")
-        symbol(mut v, p, "new", .Plus, p.dim, .Set(.Name { what: "$kind:+", name: "" }))
-        symbol(mut v, p, "rename", .Pencil, p.dim, .Set(.Name { what: "$kind:$id", name: name.clone() }))
-        if all.len() > 1 { symbol(mut v, p, "delete", .Trash, p.dim, .Set(.Ask(kind.clone()))) }
+        pop(mut v, p, "pick", shown, 212.0, "library:$kind")
+        symbol(mut v, p, "new", .Plus, p.dim, .Set(.Name { what: "$kind:+", name: diag_lib_suggest(all, "Untitled") }))
+        v.describe_label("New blank $label")
+        if !id.is_empty() {
+            button(mut v, p, "dup", "Duplicate", .Quiet, .Hug, FIELD_H, true, .Set(.Name { what: "$kind:=$id", name: diag_lib_suggest(all, raw_name) }))
+            symbol(mut v, p, "rename", .Pencil, p.dim, .Set(.Name { what: "$kind:$id", name: raw_name.clone() }))
+            v.describe_label("Rename $label")
+        }
+        if !id.is_empty() && other.is_some() {
+            symbol(mut v, p, "delete", .Trash, p.dim, if m.set.dirty { .Set(.Away) } else { .Set(.Ask(kind.clone())) })
+            v.describe_label("Delete $label")
+        }
     }
 }
 
 priv fn general_page(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    line_of(m, mut v, p, "setup-name", "Setup name") { mut v =>
+        entry(m, mut v, p, "field", "Setup name", plain(look_up(m.set.draft, "name")), .Fixed { pt: 280.0 }, "set:name")
+    }
+    let sf = isocast.proto.get(m.status_raw, "setup_file")
+    let sf_path = isocast.proto.text(sf, "path", "")
+    if !sf_path.is_empty() {
+        line_of(m, mut v, p, "setup-file", "Setup file") { mut v =>
+            let can_rev = diag_can_reveal(m, sf_path)
+            one_line(mut v, "path", sf_path, if can_rev { CONTROL_W - 200.0 } else { CONTROL_W - 72.0 }, mono(), p.dim)
+            let copied = m.diagx.copied_tag == "setup-file"
+            button(mut v, p, "copy", if copied { "Copied" } else { "Copy" }, .Quiet, .Hug, FIELD_H, true, .DiagX(.CopyText { text: sf_path.clone(), tag: "setup-file" }))
+            if can_rev { button(mut v, p, "show", reveal_label(here()), .Quiet, .Hug, FIELD_H, true, .DiagX(.Reveal(sf_path.clone()))) }
+        }
+        let save_err = isocast.proto.text(sf, "save_error", "")
+        if !save_err.is_empty() { remark(m, mut v, "sf-save-err", save_err, p.red_ink) }
+        let hist_err = isocast.proto.text(sf, "history_error", "")
+        if !hist_err.is_empty() { remark(m, mut v, "sf-hist-err", hist_err, p.amber_ink) }
+    }
+    line_of(m, mut v, p, "wizard", "Configuration") { mut v =>
+        let can_opt = m.ready() && !m.set.dirty
+        button(mut v, p, "auto", "Auto-Configuration\u{2026}", .Plain, .Hug, FIELD_H, can_opt, if m.set.dirty { .Set(.Away) } else if m.ready() { .GuideX(.Optimize) } else { .Nop })
+    }
     line_of(m, mut v, p, "theme", "Theme") { mut v => segments(mut v, p, "pick", .Fixed { pt: 154.0 }, [("Dark", js("dark")), ("Daylight", js("daylight"))], js(if m.desk.daylight { "daylight" } else { "dark" }), "theme:") }
     line_of(m, mut v, p, "layout", "Layout") { mut v =>
         pop(mut v, p, "pick", m.desk.layouts[m.desk.at].name, 232.0, "layout:")
@@ -1560,18 +1952,27 @@ priv fn general_page(m: Model, mut v: ui.View<Msg>, p: Pal) {
             if m.set.naming.is_empty() {
                 library_row(m, mut v, p, "collection", "Scene collection")
                 library_row(m, mut v, p, "profile", "Profile")
+                v.row("manage", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, pad: ui.Insets { left: LABEL_W + GAP } }) { mut v =>
+                    button(mut v, p, "open", "Manage all\u{2026}", .Quiet, .Hug, FIELD_H, true, .DiagX(.Open("library")))
+                }
             } else {
                 let (kind, id) = split_to(m.set.naming)
+                let verb = if id == "+" { "Create" } else if id.starts_with("=") { "Duplicate" } else { "Rename" }
+                let ok = diag_lib_valid_name(m.set.name)
                 form_row(mut v, p, "name", if kind == "collection" { "Scene collection" } else { "Profile" }, LABEL_W, LINE) { mut v =>
                     entry(m, mut v, p, "field", "Name", m.set.name, .Fill, "secret:name")
                     v.on_key(.Enter, ui.Mods {}, .Set(.Named))
-                    button(mut v, p, "ok", if id == "+" { "Create" } else { "Rename" }, .Solid, .Hug, FIELD_H, !m.set.name.trim().is_empty(), .Set(.Named))
+                    diag_btn(mut v, p, "ok", verb, .Solid, .Hug, FIELD_H, ok, .Set(.Named))
                     button(mut v, p, "never", "Cancel", .Quiet, .Hug, FIELD_H, true, .Set(.Name { what: "", name: "" }))
                 }
-                v.spacer("hold", .Fill, .Fixed { pt: LINE })
+                if !ok && !m.set.name.trim().is_empty() {
+                    remark(m, mut v, "name-bad", "Use one line of up to 120 characters.", p.red_ink)
+                } else {
+                    v.spacer("hold", .Fill, .Fixed { pt: LINE })
+                }
             }
         } }
-        if m.can("obs_discover") && m.set.shows("obs") { obs_rows(m, mut v, p) }
+        if m.can("obs_discover") && m.set.shows("obs") { diag_obs_rows(m, mut v, p) }
     }
     if m.can("permissions") {
         section(m, mut v, p, "allowed", "Permissions")
@@ -1588,46 +1989,14 @@ priv fn general_page(m: Model, mut v: ui.View<Msg>, p: Pal) {
     }
     if m.can("virtual_camera_status") {
         section(m, mut v, p, "vcam-name", "Virtual camera")
-        vcam_row(m, mut v, p)
+        diag_vcam_rows(m, mut v, p)
     }
     section(m, mut v, p, "about", "Isocast")
     if m.set.updates && !std.os.windows() { line_of(m, mut v, p, "auto-update", "Update by itself") { mut v => switch(mut v, p, "on", m.set.auto_updates, .Set(.AutoUpdate)); v.describe_switch(m.set.auto_updates) } }
     line_of(m, mut v, p, "version", "Version") { mut v =>
         fill_text(mut v, "t", VERSION, body(), p.ink)
-        if m.set.updates { button(mut v, p, "check", "Check for Updates…", .Plain, .Hug, FIELD_H, true, .Set(.Updates)) }
-        button(mut v, p, "guide", "Setup guide…", .Quiet, .Hug, FIELD_H, m.ready(), .Wiz(.Open))
-    }
-}
-
-priv fn obs_rows(m: Model, mut v: ui.View<Msg>, p: Pal) {
-    let found = m.told("obs_discover")
-    let all = isocast.proto.items(isocast.proto.get(found, "collections"))
-    line_of(m, mut v, p, "obs", "OBS") { mut v =>
-        fill_text(mut v, "t", if asked(m, "obs_discover") { "Looking…" } else if found.is_null() { "" } else if all.is_empty() { "No scene collections on this ${computer(here())}" } else { "${all.len()} scene collection${if all.len() == 1 { "" } else { "s" }}" }, body(), p.ink)
-        if !all.is_empty() { say(mut v, "key", "Bring the stream key", body(), p.dim); toggle_to(mut v, p, "with-key", m.set.obs_key, "obs:key") }
-        else { button(mut v, p, "find", "Import from OBS…", .Plain, .Hug, FIELD_H, m.ready() && !asked(m, "obs_discover"), call_msg("obs_discover", jo([]))) }
-    }
-    for i in 0..all.len() {
-        let name = isocast.proto.text(all[i], "name", "")
-        v.row_at("obs-row", i, ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, gap: GAP, pad: ui.Insets { left: LABEL_W + GAP } }) { mut v =>
-            one_line(mut v, "t", name, 220.0, body(), p.ink)
-            say(mut v, "n", "${isocast.proto.number(all[i], "scenes", 0)} scenes", body(), p.dim)
-            button(mut v, p, "bring", "Import", .Plain, .Hug, FIELD_H, m.ready() && !asked(m, "library_import_obs"), put_msg("obs:import", js(name)))
-        }
-    }
-}
-
-priv fn vcam_row(m: Model, mut v: ui.View<Msg>, p: Pal) {
-    let s = m.told("virtual_camera_status")
-    let state = isocast.proto.text(s, "state", "")
-    let running = state is "running" | "on" | "started" | "active"
-    let missing = isocast.proto.flag(s, "installable", false) && !running
-    line_of(m, mut v, p, "vcam", "Isocast Camera") { mut v =>
-        fill_text(mut v, "t", if s.is_null() { "" } else if running { "On. Pick Isocast in the other app" } else if missing { "Not installed" } else { "Off" }, body(), p.ink)
-        if s.is_null() { return }
-        if missing { button(mut v, p, "install", "Install", .Plain, .Hug, FIELD_H, m.ready(), call_msg("virtual_camera_install", no_params())); return }
-        if isocast.proto.flag(s, "removable", false) && !running { button(mut v, p, "remove", "Remove", .Quiet, .Hug, FIELD_H, m.ready(), call_msg("virtual_camera_remove", no_params())) }
-        button(mut v, p, "toggle", if running { "Stop" } else { "Start" }, .Plain, .Hug, FIELD_H, m.ready(), call_msg(if running { "virtual_camera_stop" } else { "virtual_camera_start" }, no_params()))
+        if m.set.updates { button(mut v, p, "check", "Check for Updates\u{2026}", .Plain, .Hug, FIELD_H, true, .Set(.Updates)) }
+        button(mut v, p, "guide", "Setup guide\u{2026}", .Quiet, .Hug, FIELD_H, m.ready(), if m.set.dirty { .Set(.Away) } else if m.ready() { .Wiz(.Open) } else { .Nop })
     }
 }
 
@@ -1641,9 +2010,7 @@ priv fn hotkeys_page(m: Model, mut v: ui.View<Msg>, p: Pal) {
     // A list with nothing in it any more goes back to the first.
     let list = if groups.contains(m.set.keys_in) { m.set.keys_in.clone() } else { EVERYDAY }
     if !m.set.finding() {
-        if groups.len() > 1 { v.row("lists", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, gap: 2.0 }) { mut v =>
-            for g in groups { chip(mut v, p, g, if g == "Replay Buffer" { "Replay" } else { g }, g == list, .Set(.Keys(g.clone()))); v.describe_radio(g == list) }
-        } }
+        if groups.len() > 1 { deck_hotkey_groups(mut v, p, groups.view_of(), list) }
         let wrong = keys_warnings(told)
         for k in 0..wrong.len() { v.row_at("warn", k, ui.Box { pad: ui.Insets { bottom: GAP } }) { mut v => fill_text(mut v, "t", wrong[k], small(), p.amber_ink) } }
         if isocast.proto.flag(told, "pending", false) { v.row("pending", ui.Box { pad: ui.Insets { bottom: GAP } }) { mut v => fill_text(mut v, "t", "Asking the system for these keys\u{2026}", small(), p.dim) } }
@@ -1709,9 +2076,14 @@ pub fn osc_allow(m: Model) -> Vec<str> {
 }
 
 /// The port OSC uses, or will. An engine says 0 while it isn't listening, and doesn't take that back.
-priv fn osc_port(s: std.json.Value) -> u64 {
+priv fn osc_port(m: Model, s: std.json.Value) -> u64 {
+    if m.diagx.osc_port > 0 { return m.diagx.osc_port }
     let port = isocast.proto.number(s, "port", 0)
     if port == 0 { 9001 } else { port }
+}
+
+priv fn osc_tcp(m: Model, s: std.json.Value) -> bool {
+    if m.diagx.osc_tcp_set { m.diagx.osc_tcp } else { isocast.proto.flag(s, "tcp", false) }
 }
 
 /// Turns OSC on for what's picked, or off when nothing is.
@@ -1721,7 +2093,7 @@ priv fn send_osc(mut m: Model, mut out: Vec<Cmd>) {
     if allow.len() > OSC_MOST { return }
     m.set.osc_sent = allow.clone()
     if allow.is_empty() { give(mut m, mut out, "call:osc_disable", jo([])); return }
-    give(mut m, mut out, "call:osc_enable", jo([("port", jn(osc_port(s))), ("tcp", jn(isocast.proto.flag(s, "tcp", false))), ("allow", ja([js(x) for x in allow]))]))
+    give(mut m, mut out, "call:osc_enable", jo([("port", jn(osc_port(m, s))), ("tcp", jn(osc_tcp(m, s))), ("allow", ja([js(x) for x in allow]))]))
 }
 
 /// A scene or a source that's come or gone changes what OSC may use, when this window set it.
@@ -1762,8 +2134,14 @@ priv fn advanced_page(m: Model, mut v: ui.View<Msg>, p: Pal) {
             ws_bind(m, mut v, p, s)
             line_of(m, mut v, p, "ws-port", "Port") { mut v => number(m, mut v, p, "n", jn(isocast.proto.number(s, "port", 4455)), 72.0, "", "port:websocket_enable") }
             line_of(m, mut v, p, "ws-pass", "Password") { mut v =>
-                if !m.set.once.is_empty() { fill_text(mut v, "once", m.set.once, mono(), p.ink); say(mut v, "note", "Shown once", small(), p.dim); return }
                 if m.set.finding() { button(mut v, p, "open", "Change", .Plain, .Hug, FIELD_H, true, .Set(.Page(.Advanced))); return }
+                if !m.set.once.is_empty() {
+                    one_line(mut v, "once", m.set.once, CONTROL_W - 150.0, mono(), p.ink)
+                    say(mut v, "note", "Shown once", small(), p.dim)
+                    let copied = m.diagx.copied_tag == "once"
+                    button(mut v, p, "copy", if copied { "Copied" } else { "Copy" }, .Plain, .Hug, FIELD_H, true, .DiagX(.CopyOnce))
+                    return
+                }
                 secret_field(m, mut v, p, if isocast.proto.flag(s, "authentication", true) { "Set. Type another to replace it" } else { "None" })
                 if !m.set.secret.is_empty() { button(mut v, p, "save", "Save", .Solid, .Hug, FIELD_H, true, .Set(.SendSecret)) }
             }
@@ -1772,52 +2150,40 @@ priv fn advanced_page(m: Model, mut v: ui.View<Msg>, p: Pal) {
     if m.can("osc_status") {
         let s = m.told("osc_status")
         let on = isocast.proto.flag(s, "enabled", false)
+        let port = osc_port(m, s)
+        let tcp = osc_tcp(m, s)
         let n = osc_allow(m).len()
         line_of(m, mut v, p, "osc", "OSC") { mut v =>
             switch(mut v, p, "on", on, .Set(.Osc))
             v.describe_switch(on)
+            let proto = if tcp { "UDP and TCP" } else { "UDP" }
             one_line(mut v, "t", if n > OSC_MOST { "This show has more than $OSC_MOST things to control. Pick fewer" } else if on && m.set.osc_sent.is_empty() { "On, with what it may do set elsewhere. Pick here to replace that" }
-                else if on { "Listening on port ${osc_port(s)}, for these and nothing else" } else if n == 0 { "Pick what it may do first" } else { "Lighting and sound desks, on this ${computer(here())} only" },
+                else if on { "Listening on port $port ($proto), for these and nothing else" } else if n == 0 { "Pick what it may do first" } else { "Lighting and sound desks, on this ${computer(here())} only" },
                 CONTROL_W - 50.0, body(), if n > OSC_MOST { p.amber_ink } else if on { p.ink } else { p.dim })
         }
-        if m.set.shows("osc") { form_row(mut v, p, "osc-allow", "OSC may", LABEL_W, LINE) { mut v =>
-            for i in 0..OSC_GROUPS.len {
-                let picked = m.set.osc[i]
-                chip(mut v, p, "g$i", OSC_GROUPS[i], picked, .Set(.OscMay(i)))
-                v.describe_switch(picked)
+        if m.set.shows("osc") {
+            form_row(mut v, p, "osc-port", "OSC port", LABEL_W, LINE) { mut v =>
+                number(m, mut v, p, "n", jn(port), 72.0, "", "diagx:osc-port")
+                v.spacer("gap", .Fixed { pt: 8.0 }, .Fixed { pt: 1.0 })
+                toggle_to(mut v, p, "tcp", tcp, "diagx:osc-tcp")
+                say(mut v, "tl", "Also listen on TCP", body(), p.dim)
             }
-        } }
+            form_row(mut v, p, "osc-allow", "OSC may", LABEL_W, LINE) { mut v =>
+                for i in 0..OSC_GROUPS.len {
+                    let picked = m.set.osc[i]
+                    chip(mut v, p, "g$i", OSC_GROUPS[i], picked, .Set(.OscMay(i)))
+                    v.describe_switch(picked)
+                }
+            }
+        }
         remark(m, mut v, "osc-never", "It can't uncover, or start and stop recording or streaming.", p.dim)
     }
     if m.can("plugin_list") && m.set.shows("plugin") {
-        section(m, mut v, p, "plugins", "Plugins")
-        let rows = isocast.proto.items(isocast.proto.get(m.told("plugin_list"), "plugins"))
-        if rows.is_empty() { v.row("none", ui.Box { h: .Fixed { pt: 36.0 }, align: .Center }) { mut v => fill_text(mut v, "t", "None installed", body(), p.dim) } }
-        for i in 0..rows.len() {
-            let id = isocast.proto.text(rows[i], "id", "")
-            let state = isocast.proto.text(rows[i], "state", "ok")
-            v.row_at("plugin", i, ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, gap: GAP }) { mut v =>
-                one_line(mut v, "t", "${isocast.proto.text(rows[i], "name", id)} ${isocast.proto.text(rows[i], "version", "")}", 300.0, body(), p.ink)
-                if state == "failed" { say(mut v, "bad", "Didn't load", body(), p.red_ink) }
-                switch(mut v, p, "on", state != "disabled", call_msg("plugin_set_enabled", jo([("id", js(id)), ("enabled", jn(state == "disabled"))])))
-                v.describe_switch(state != "disabled")
-                symbol(mut v, p, "remove", .Trash, p.dim, call_msg("plugin_remove", jo([("id", js(id))])))
-            }
-        }
+        diag_plugins_section(m, mut v, p)
     }
     section(m, mut v, p, "mac", "This ${computer(here())}")
     if m.can("doctor") {
-        let d = m.told("doctor")
-        let mac = isocast.proto.get(d, "machine")
-        if mac.is_object() { fact(m, mut v, p, "chip", "Chip", "${isocast.proto.text(mac, "chip", "")}, ${isocast.proto.number(mac, "memory_gb", 0)} GB, ${isocast.proto.text(mac, "os", "")}") }
-        let checks = isocast.proto.items(isocast.proto.get(d, "checks"))
-        for i in 0..(if m.set.shows("check") { checks.len() } else { 0 }) {
-            let c = checks[i]
-            v.row_at("check", i, ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, gap: GAP }) { mut v =>
-                v.row("who", ui.Box { w: .Fixed { pt: LABEL_W } }) { mut v => one_line(mut v, "t", isocast.proto.text(c, "name", ""), LABEL_W, body(), p.dim) }
-                one_line(mut v, "what", isocast.proto.text(c, "detail", ""), CONTROL_W, body(), if isocast.proto.text(c, "status", "") == "problem" { p.red_ink } else { p.amber_ink })
-            }
-        }
+        diag_doctor_rows(m, mut v, p)
     }
     if m.can("estimate_capacity") && m.told("estimate_capacity").is_object() {
         let c = m.told("estimate_capacity")
@@ -1827,8 +2193,10 @@ priv fn advanced_page(m: Model, mut v: ui.View<Msg>, p: Pal) {
         let c = m.told("machine_profile")
         let busy = isocast.proto.flag(c, "running", false) || asked(m, "machine_calibrate")
         line_of(m, mut v, p, "measure", "Encoders") { mut v =>
-            one_line(mut v, "t", if busy { "Measuring…" } else { isocast.proto.text(c, "summary", "Not measured yet") }, CONTROL_W - 90.0, body(), p.ink)
-            button(mut v, p, "go", if busy { "Stop" } else { "Measure" }, .Plain, .Hug, FIELD_H, m.ready(), call_msg(if busy { "machine_cancel" } else { "machine_calibrate" }, jo([])))
+            one_line(mut v, "t", if busy { "Measuring\u{2026}" } else { isocast.proto.text(c, "summary", "Not measured yet") }, if m.remote_engine { CONTROL_W } else { CONTROL_W - 90.0 }, body(), p.ink)
+            if !m.remote_engine {
+                diag_btn(mut v, p, "go", if busy { "Stop" } else { "Measure" }, .Plain, .Hug, FIELD_H, m.ready(), call_msg(if busy { "machine_cancel" } else { "machine_calibrate" }, jo([])))
+            }
         }
     }
     if m.can("logs") && m.set.shows("log") {
@@ -1837,37 +2205,63 @@ priv fn advanced_page(m: Model, mut v: ui.View<Msg>, p: Pal) {
         for i in 0..rows.len() {
             let level = isocast.proto.text(rows[i], "level", "")
             v.row_at("log", i, ui.Box { h: .Fixed { pt: 20.0 }, align: .Center }) { mut v =>
-                one_line(mut v, "t", isocast.proto.text(rows[i], "message", isocast.proto.text(rows[i], "msg", plain(rows[i]))), FORM_W, small(), if level is "error" | "ERROR" { p.red_ink } else { p.dim })
+                one_line(mut v, "t", isocast.proto.text(rows[i], "message", isocast.proto.text(rows[i], "msg", plain(rows[i]))), FORM_W, small(), if level is "error" | "ERROR" { p.red_ink } else if level is "warn" | "WARN" { p.amber_ink } else { p.dim })
             }
         }
         v.row("log-foot", ui.Box { h: .Fixed { pt: LINE }, align: .Center, gap: GAP }) { mut v =>
-            button(mut v, p, "again", "Refresh", .Plain, .Hug, FIELD_H, m.ready(), call_msg("logs", jo([("limit", jn(6u64))])))
-            if m.can("bug_report") { button(mut v, p, "report", "Bug report…", .Plain, .Hug, FIELD_H, m.ready() && !asked(m, "bug_report"), report_msg(true)) }
+            diag_btn(mut v, p, "again", "Refresh", .Plain, .Hug, FIELD_H, m.ready(), call_msg("logs", jo([("limit", jn(6u64))])))
+            button(mut v, p, "all", "All logs\u{2026}", .Plain, .Hug, FIELD_H, true, .DiagX(.Open("errors")))
+            let cut_n = rows_of(m.status_raw, "interrupted").len()
+            button(mut v, p, "rec", if cut_n > 0 { "Recovery ($cut_n)\u{2026}" } else { "Recovery\u{2026}" }, .Plain, .Hug, FIELD_H, true, .DiagX(.Open("recovery")))
+            if m.can("bug_report") {
+                diag_btn(mut v, p, "report", "Bug report\u{2026}", .Plain, .Hug, FIELD_H, m.ready() && !asked(m, "bug_report"), .DiagX(.Open("report")))
+            }
+            let lf = diag_log_folder(m)
+            if diag_can_reveal(m, lf) {
+                button(mut v, p, "folder", "Open folder", .Quiet, .Hug, FIELD_H, true, .DiagX(.Reveal(lf.clone())))
+            }
         }
         let bug = m.set.bug
         if !bug.path.is_empty() {
             form_row(mut v, p, "report", "Bug report", LABEL_W, LINE) { mut v =>
-                one_line(mut v, "name", file_name(bug.path), CONTROL_W - 226.0, body(), p.ink)
-                button(mut v, p, "show", reveal_label(here()), .Plain, .Hug, FIELD_H, true, .Set(.ShowReport))
+                one_line(mut v, "name", file_name(bug.path), CONTROL_W - 270.0, body(), p.ink)
+                if !m.remote_engine { button(mut v, p, "show", reveal_label(here()), .Plain, .Hug, FIELD_H, true, .Set(.ShowReport)) }
                 button(mut v, p, "copy", if bug.copied { "Copied" } else { "Copy path" }, .Plain, .Hug, FIELD_H, true, .Set(.CopyReport))
+                button(mut v, p, "new", "Clear", .Quiet, .Hug, FIELD_H, true, .DiagX(.ClearInlineReport))
             }
         } else if !bug.holds.is_empty() {
             form_row(mut v, p, "report", "Bug report", LABEL_W, LINE) { mut v =>
                 fill_text(mut v, "holds", bug.holds, body(), p.ink)
                 button(mut v, p, "save", "Save", .Solid, .Hug, FIELD_H, m.ready() && !asked(m, "bug_report"), report_msg(false))
+                button(mut v, p, "new", "Clear", .Quiet, .Hug, FIELD_H, true, .DiagX(.ClearInlineReport))
             }
             if !bug.text.is_empty() { v.row("inside", ui.Box { pad: ui.Insets { left: LABEL_W + GAP, bottom: GAP } }) { mut v => fill_text(mut v, "t", bug.text, font(10.0, 16.0, FACE_MONO), p.dim) } }
         }
     }
-    if m.can("debug_set") {
+    if m.can("debug_set") && !m.remote_engine {
         let d = m.told("debug_status")
         let on = isocast.proto.flag(d, "enabled", false)
-        let hours = isocast.proto.number(d, "auto_off_hours", 1)
+        let hours = isocast.proto.number(d, "auto_off_hours", DIAG_DEFAULT_AUTO_OFF_HOURS)
+        let target = if hours > 0 { hours } else if m.diagx.dev_hours > 0 { m.diagx.dev_hours } else { DIAG_DEFAULT_AUTO_OFF_HOURS }
         section(m, mut v, p, "debugging", "Developer")
         line_of(m, mut v, p, "developer", "Developer mode") { mut v =>
             switch(mut v, p, "on", on, call_msg("debug_set", jo([("enabled", jn(!on))])))
             v.describe_switch(on)
-            one_line(mut v, "t", "Logs how recordings are encoded${if hours == 0 { "" } else if hours == 1 { ", for an hour" } else { ", for $hours hours" }}", CONTROL_W - 50.0, body(), if on { p.ink } else { p.dim })
+            one_line(mut v, "t", "Logs engine calls and encoding${if hours == 0 { ", until turned off" } else if hours == 1 { ", for an hour" } else { ", for $hours hours" }}", CONTROL_W - 50.0, body(), if on { p.ink } else { p.dim })
+        }
+        if on && m.set.shows("developer") {
+            let unit = if target == 1 { "hour" } else { "hours" }
+            form_row(mut v, p, "dev-auto-off", "Auto-off", LABEL_W, LINE) { mut v =>
+                switch(mut v, p, "on", hours > 0, call_msg("debug_set", jo([("enabled", jn(true)), ("auto_off_hours", jn(if hours > 0 { 0u64 } else { target }))])))
+                v.describe_switch(hours > 0)
+                say(mut v, "t", "Turn off after $target $unit", body(), p.dim)
+            }
+        }
+        let used = isocast.proto.number(d, "log_bytes", 0)
+        if on || used > 0 {
+            let budget = isocast.proto.number(d, "log_budget_bytes", 0)
+            let cap = if budget > 0 { " of ${diag_bytes(budget)} target" } else { "" }
+            remark(m, mut v, "dev-usage", "Developer logs: ${diag_bytes(used)}$cap.", p.dim)
         }
     }
 }
@@ -1983,8 +2377,12 @@ test "a hotkey takes the next keys, Escape leaves it alone, and only safe ones w
     let _ = update(mut m, .Set(.Chord { key: .Char { ch: 109u32 }, mods: ui.Mods {} }))
     assert global_hotkeys(m).is_empty()
     learn(mut m, "hotkeys_get", jo([("registrations", ja([]))]))
+    // Reserved chords and bare letters are rejected by the engine's parser and never bound globally.
+    assert global_hotkeys(m).is_empty()
+    let _ = update(mut m, .Set(.Record(record.clone())))
+    let _ = update(mut m, .Set(.Chord { key: .Char { ch: 114u32 }, mods: ui.Mods { ctrl: true, shift: true, cmd: true } }))
     let all = global_hotkeys(m)
-    assert all.len() == 1 && all[0].id == 1u32 && all[0].code == 15u32 && all[0].mods.ctrl && all[0].mods.shift
+    assert all.len() == 1 && all[0].id == 1u32 && all[0].code == 15u32 && all[0].mods.ctrl && all[0].mods.shift && all[0].mods.cmd
     learn(mut m, "hotkeys_get", jo([("registrations", ja([jo([("binding", js(record)), ("global", jn(true)), ("warning", .Null)])]))]))
     assert global_hotkeys(m).is_empty() && engine_owns_global(m, record)
     // A global binding with a warning (e.g. Hyprland unassigned note) is not re-registered
@@ -2064,6 +2462,7 @@ test "looking for a setting keeps the rows that have it, from every page, and Es
     // Every row that can be found is, by the words it's listed under.
     for (g, key, words, needs) in FINDABLE {
         let n = demo()
+        n.engine_os = "macos"
         let _ = update(mut n, .Form(.Typed { to: "find:", text: "${g.title()} $words" }))
         assert n.set.shows(key) && n.set.hit_pages[g.ix()] && (needs.is_empty() || n.can(needs))
     }
@@ -2232,6 +2631,7 @@ test "a page that has what's looked for only with other settings says so, after 
         for (rate, iso) in [("quality", false), ("vbr", true)] {
             for (g, key, words, _) in FINDABLE {
                 let m = demo()
+                m.engine_os = "macos"
                 let _ = update(mut m, .Settings)
                 let _ = update(mut m, .Form(.Put { to: "set:recording/program/encoder/rate_control", value: js(rate) }))
                 let _ = update(mut m, .Form(.Put { to: "set:recording/iso/enabled", value: jn(iso) }))
@@ -2273,8 +2673,8 @@ test "own files and other canvases pick a codec of their own, and no two choices
                 let (all, mine) = (look_up(m.set.draft, "recording/program/encoder"), look_up(m.set.draft, at))
                 let made = isocast.proto.text(mine, "codec", change)
                 let depth = isocast.proto.number(mine, "bit_depth", if own.is_empty() { isocast.proto.number(all, "bit_depth", 8) } else { 8 })
-                assert m.set.problem.is_empty() && takes_file(change, isocast.proto.text(all, "container", "mp4"), isocast.proto.number(all, "bit_depth", 8))
-                assert takes_file(made, isocast.proto.text(mine, "container", if made.starts_with("prores") { "mov" } else { isocast.proto.text(all, "container", "mp4") }), depth)
+                assert m.set.problem.is_empty() && takes_file(change, isocast.proto.text(all, "container", "mov"), isocast.proto.number(all, "bit_depth", 8))
+                assert takes_file(made, isocast.proto.text(mine, "container", if made.starts_with("prores") { "mov" } else { isocast.proto.text(all, "container", "mov") }), depth)
                 if own == "h264" { assert isocast.proto.number(mine, "bit_depth", 0) == 8 }
                 if own.starts_with("prores") { assert isocast.proto.number(mine, "bit_depth", 0) == 10 && isocast.proto.text(mine, "container", "") == "mov" }
                 if own.is_empty() { assert isocast.proto.get(mine, "codec").is_null() }

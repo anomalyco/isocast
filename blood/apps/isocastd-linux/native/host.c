@@ -165,6 +165,13 @@ uint64_t iso_wall(void) {
     return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+int32_t iso_tz_offset(int64_t unix_sec) {
+    time_t t = (time_t)unix_sec;
+    struct tm lt;
+    if (!localtime_r(&t, &lt)) return 0;
+    return (int32_t)lt.tm_gmtoff;
+}
+
 uint64_t iso_pid(void) { return getpid(); }
 
 void iso_random(uint8_t *dst, size_t len) {

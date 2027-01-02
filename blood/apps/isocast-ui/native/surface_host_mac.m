@@ -40,9 +40,11 @@ static CGColorRef ish_rgb(uint32_t rgb, CGFloat a) {
 @end
 
 @interface IshSlot : NSObject
-@property(nonatomic) uint32_t kind, row, muted, day, seen, visible;
+@property(nonatomic) uint32_t kind, row, muted, day, seen, visible, clippedOut;
 @property(nonatomic) CGSize size;
+@property(nonatomic) CGRect frame;
 @property(nonatomic, strong) CALayer *layer;
+@property(nonatomic, strong) CALayer *clip;
 @property(nonatomic, strong) NSArray<CALayer *> *parts;
 @end
 @implementation IshSlot
@@ -391,7 +393,7 @@ static IshSlot *ish_slot(uint32_t slot, uint32_t kind) {
     if (!g_root) return nil;
     IshSlot *s = g_slots[@(slot)];
     if (s && s.kind == kind) return s;
-    if (s) [s.layer removeFromSuperlayer];
+    if (s) [(s.clip ?: s.layer) removeFromSuperlayer];
     s = [IshSlot new];
     s.kind = kind;
     if (kind == KIND_TIMER) {
@@ -411,7 +413,19 @@ static IshSlot *ish_slot(uint32_t slot, uint32_t kind) {
     }
     s.layer.anchorPoint = CGPointZero;
     s.layer.hidden = YES;
-    [g_root addSublayer:s.layer];
+    if (kind == KIND_VIDEO) {
+        // Wrap video slots so an overflowing 100% preview cannot paint into another hole.
+        s.clip = [CALayer layer];
+        s.clip.anchorPoint = CGPointZero;
+        s.clip.masksToBounds = YES;
+        s.clip.hidden = YES;
+        s.clip.zPosition = 0;
+        [s.clip addSublayer:s.layer];
+        [g_root addSublayer:s.clip];
+    } else {
+        s.layer.zPosition = 1;
+        [g_root addSublayer:s.layer];
+    }
     g_slots[@(slot)] = s;
     return s;
 }
@@ -816,6 +830,7 @@ static void feed_frame(IshFeed *f, NSDictionary *fr) {
     uint32_t s = (uint32_t)slot;
     if (f->has_showing && f->showing.gen == gen && f->showing.slot == s) return;
     if (f->has_staged && f->staged.gen == gen && f->staged.slot == s) return;
+    if (f->slot != 2 && [fr[@"covered"] isEqual:@YES]) { feed_clear(f); feed_release_line(f, gen, s); return; }
     if (f->covered || gen != f->ring_gen || s >= f->ring_slots || !f->ring[s]) { feed_release_line(f, gen, s); return; }
     if (f->has_staged) { feed_release_line(f, f->staged.gen, f->staged.slot); held_drop(&f->staged); }
     f->staged = (IshHeld){ (IOSurfaceRef)CFRetain(f->ring[s]), gen, s, 0 };
@@ -1069,7 +1084,15 @@ void ish_place(uint32_t slot, float x, float y, float w, float h, float radius, 
         CGRect f = CGRectMake(l, t, ceil((x + w) * px) / px - l, ceil((y + h) * px) / px - t);
         BOOL resized = !CGSizeEqualToSize(s.layer.frame.size, f.size);
         s.size = CGSizeMake(w, h);
-        s.layer.frame = f;
+        s.frame = f;
+        s.clippedOut = 0;
+        if (s.clip) {
+            s.clip.frame = f;
+            s.layer.frame = CGRectMake(0, 0, f.size.width, f.size.height);
+            s.clip.hidden = !visible;
+        } else {
+            s.layer.frame = f;
+        }
         s.layer.bounds = CGRectMake(l - x, t - y, f.size.width, f.size.height);
         if (s.kind == KIND_TIMER && resized) { g_timer_shown = UINT64_MAX; ish_timer_text(s); }
         s.layer.cornerRadius = radius;
@@ -1080,11 +1103,49 @@ void ish_place(uint32_t slot, float x, float y, float w, float h, float radius, 
     }
 }
 
+void ish_clip(uint32_t slot, float x, float y, float w, float h, uint32_t on) {
+    @autoreleasepool {
+        IshSlot *s = g_slots[@(slot)];
+        if (!s || !s.clip) return;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        if (!on) {
+            s.clippedOut = 0;
+            s.clip.frame = s.frame;
+            s.layer.frame = CGRectMake(0, 0, s.frame.size.width, s.frame.size.height);
+            s.clip.hidden = !s.visible;
+        } else if (!(w > 0 && h > 0 && isfinite(x) && isfinite(y) && isfinite(w) && isfinite(h))) {
+            s.clippedOut = 1;
+            s.clip.hidden = YES;
+        } else {
+            CGFloat px = g_view.window.backingScaleFactor ?: 1;
+            CGFloat cl = floor(x * px) / px, ct = floor(y * px) / px;
+            CGRect c = CGRectMake(cl, ct, ceil((x + w) * px) / px - cl, ceil((y + h) * px) / px - ct);
+            CGRect inter = CGRectIntersection(s.frame, c);
+            if (CGRectIsEmpty(inter)) {
+                s.clippedOut = 1;
+                s.clip.hidden = YES;
+            } else {
+                s.clippedOut = 0;
+                s.clip.frame = inter;
+                s.layer.frame = CGRectMake(s.frame.origin.x - inter.origin.x, s.frame.origin.y - inter.origin.y,
+                                           s.frame.size.width, s.frame.size.height);
+                s.clip.hidden = !s.visible;
+            }
+        }
+        [CATransaction commit];
+    }
+}
+
 void ish_sync_end(void) {
     @autoreleasepool {
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
-        for (IshSlot *s in g_slots.allValues) s.layer.hidden = !s.seen || !s.visible;
+        for (IshSlot *s in g_slots.allValues) {
+            BOOL hide = !s.seen || !s.visible;
+            s.layer.hidden = hide;
+            if (s.clip) s.clip.hidden = hide || s.clippedOut;
+        }
         [CATransaction commit];
         ish_update_link();
     }
