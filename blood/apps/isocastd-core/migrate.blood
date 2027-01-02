@@ -312,11 +312,17 @@ priv fn migrate(paths: Paths, cfg: Settings) needs { std.sys.Fs, mediaio.Storage
     if !migrated_rec.is_empty() {
         atomic("$dir/recording_roots.json", std.json.encode(migrated_rec))?
     }
+    migrate_cover(paths, cfg)
     atomic("$dir/library.json", lib.to_json())?
 }
 
+priv fn migrate_cover(paths: Paths, cfg: Settings) needs { std.sys.Fs, mediaio.Storage } {
+    let cover_target = if !paths.cover.is_empty() { paths.cover.clone() } else { cover_path_for(cfg.os, paths.source) ?? "" }
+    let _ = reconcile_cover_paths(cover_target, legacy_cover_path(cfg.os, paths.dir, cover_target), 0)
+}
+
 priv fn start_setup(paths: Paths, cfg: Settings) -> isocast.proto.Setup needs { std.sys.Fs, mediaio.Storage } fails { Fault } {
-    let parent = std.path.parent_in(std.path.host_flavor(), paths.source) ?? "."
+    let parent = std.path.parent_in(path_flavor(cfg.os), paths.source) ?? "."
     if !parent.is_empty() { std.sys.Fs.make_dir_all(parent) ?? fail fault("ISOCAST_SETUP: cannot create $parent") }
     if !paths.backup.is_empty() { migrate(paths, cfg)? }
     let seed = initial(if exists(paths.setup)? { paths.setup.clone() } else { paths.source.clone() })?
@@ -389,5 +395,53 @@ test "upgrade merges previous recording_folders and recording-folders registry w
         assert primary.contains("/takes-a")
         assert primary.contains("/takes-b")
         assert !primary.contains("/takes-c")
+    }
+}
+
+test "upgrade keeps canonical cover state intact and promotes any partial or legacy cover record" {
+    provide { std.sys.MemFs, mediaio.Sim } {
+        let cfg = Settings { os: "linux", home: "/home/u", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        std.sys.Fs.make_dir_all("/state/setup/blood")?
+        std.sys.write_text("/state/setup.cover.json", r#"{"since":"2027-01-01T08:13:41.320+00:00","mute":false,"reason":"keep"}"#)?
+        std.sys.write_text("/state/setup.cover.json.partial", r#"{"since":"2027-01-01T08:13:41.320+00:00","mute":true,"reason":"keep"}"#)?
+        let p = Paths {
+            os: "linux",
+            source: "/state/setup.toml",
+            root: "/state/setup",
+            dir: "/state/setup/blood",
+            setup: "/state/setup/blood/live.json",
+            cover: "/state/setup.cover.json",
+            backup: "/state/setup/backups/pre-blood-1",
+        }
+        migrate_cover(p, cfg)
+        assert !(std.sys.Fs.exists("/state/setup.cover.json.partial") ?? true)
+        let saved = std.json.Value.parse(std.text.from_utf8_slice(mediaio.SimControl.crash_snapshot("/state/setup.cover.json", [])?.view_of())?)?
+        assert isocast.proto.get(saved, "mute").as_bool() == .Some(true)
+        assert isocast.proto.get(saved, "reason").as_str() == .Some("keep")
+
+        // Legacy cover state on an extensionless setup promotes to <source>.cover.json (not .d.cover.json).
+        std.sys.Fs.make_dir_all("/work/custom.d/blood")?
+        std.sys.write_text("/work/custom.d/blood.cover.json", r#"{"since":1798791228388,"revision":2,"reason":"extless"}"#)?
+        let p_ext = Paths {
+            os: "linux",
+            source: "/work/custom",
+            root: "/work/custom.d",
+            dir: "/work/custom.d/blood",
+            setup: "/work/custom.d/blood/live.json",
+        }
+        migrate_cover(p_ext, cfg)
+        assert !(std.sys.Fs.exists("/work/custom.d/blood.cover.json") ?? true)
+        let ext_saved = std.json.Value.parse(std.text.from_utf8_slice(mediaio.SimControl.crash_snapshot("/work/custom.cover.json", [])?.view_of())?)?
+        assert isocast.proto.get(ext_saved, "mute").as_bool() == .Some(true)
+        assert isocast.proto.get(ext_saved, "reason").as_str() == .Some("extless")
+
+        // An unreadable non-regular cover path never blocks upgrade; startup still fails closed on it.
+        std.sys.Fs.remove("/state/setup.cover.json")?
+        std.sys.Fs.make_dir_all("/state/setup.cover.json")?
+        migrate_cover(p, cfg)
+        assert (std.sys.Fs.lstat("/state/setup.cover.json")?.kind) is .Dir
     }
 }

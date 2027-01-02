@@ -137,6 +137,15 @@ priv fn plugin_binding_authorized(s: Server, plugin_id: str, key: str) -> bool {
     false
 }
 
+priv fn plugin_data_read(s: Server, caller: isocast.proto.Caller) -> Vec<str> {
+    if caller is .Plugin { .. } {
+        if live_plugin(s, caller) is .Some(ext) {
+            return ext.manifest.permissions.data_read.clone()
+        }
+    }
+    []
+}
+
 priv fn caller_may_read_data_key(s: Server, caller: isocast.proto.Caller, key: str) -> bool {
     if caller is .Plugin { .. } {
         let .Some(ext) = live_plugin(s, caller) else { return false }
@@ -173,7 +182,7 @@ priv fn strip_item_bindings(
     rows: [std.json.Value], sources: [std.json.Value],
     parent_path: str, depth: u64,
 ) -> (Vec<std.json.Value>, bool) {
-    if depth > 64 { return ([r.clone() for r in rows], false) }
+    if depth >= isocast.proto.MAX_LAYOUT_DEPTH { return ([], !rows.is_empty()) }
     let out: Vec<std.json.Value> = []
     let changed = false
     let seen_labels: Vec<(str, u64)> = []
@@ -274,11 +283,121 @@ priv fn render_setup_raw(s: Server, caller: isocast.proto.Caller) -> std.json.Va
         if sc_orig is .Object { keys, values } {
             for j in 0..keys.len() {
                 let k = keys.get(j)
-                if k == "id" || k == "name" || k == "items" || k == "vertical" || k == "canvases" ||
-                    k == "layout" || k == "style" || k == "filters" || k == "transition" || k == "animations" { continue }
+                if k == "items" || k == "vertical" { continue }
                 let v = values.get(j)
                 if v.is_object() && isocast.proto.get(v, "items").is_array() {
                     let (stripped, ch) = strip_item_bindings(s, caller, isocast.proto.items(isocast.proto.get(v, "items")).view_of(), orig_sources.view_of(), "$sid/$k", 0)
+                    if ch { sc = assigned(sc, k, assigned(v, "items", isocast.proto.array(stripped))); scenes_changed = true }
+                }
+            }
+        }
+        next_scenes.push(sc)
+    }
+    if scenes_changed {
+        raw = assigned(raw, "scenes", isocast.proto.array(next_scenes))
+    }
+    raw
+}
+
+priv fn strip_item_bindings_for_prefixes(
+    rows: [std.json.Value], sources: [std.json.Value],
+    allowed: [str], depth: u64,
+) -> (Vec<std.json.Value>, bool) {
+    if depth >= isocast.proto.MAX_LAYOUT_DEPTH { return ([], !rows.is_empty()) }
+    let out: Vec<std.json.Value> = []
+    let changed = false
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        let (key, from_source) = isocast.proto.effective_item_binding(sources, row)
+        if !key.is_empty() && !isocast.library.data_prefix_allows(allowed, key) {
+            if from_source {
+                let blank = isocast.proto.object([("kind", isocast.proto.string("text")), ("text", isocast.proto.string(""))])
+                row = assigned(assigned(row, "source", .Null), "content", blank)
+            } else {
+                let content = isocast.proto.get(row, "content")
+                row = assigned(row, "content", strip_text_binding(content))
+            }
+            changed = true
+        }
+        let children = isocast.proto.get(row, "children")
+        if children.is_array() {
+            let (next_children, sub_changed) = strip_item_bindings_for_prefixes(
+                isocast.proto.items(children).view_of(), sources, allowed, depth + 1)
+            if sub_changed {
+                row = assigned(row, "children", isocast.proto.array(next_children))
+                changed = true
+            }
+        }
+        out.push(row)
+    }
+    (out, changed)
+}
+
+/// Strip text bindings outside a plugin's granted `data_read` prefixes so
+/// restricted snapshot layout never measures unreadable bound values.
+priv fn strip_setup_for_prefixes(raw_in: std.json.Value, allowed: [str]) -> std.json.Value {
+    let raw = raw_in.clone()
+    let orig_sources = isocast.proto.items(isocast.proto.get(raw, "sources"))
+    let next_sources: Vec<std.json.Value> = []
+    let sources_changed = false
+    for i in 0..orig_sources.len() {
+        let row = orig_sources[i].clone()
+        if isocast.proto.text(row, "kind", "") == "text" {
+            if isocast.proto.get(row, "data").as_str() is .Some(key) && !key.is_empty() &&
+                !isocast.library.data_prefix_allows(allowed, key) {
+                row = strip_text_binding(row)
+                sources_changed = true
+            }
+        }
+        next_sources.push(row)
+    }
+    if sources_changed {
+        raw = assigned(raw, "sources", isocast.proto.array(next_sources))
+    }
+    let scenes = isocast.proto.items(isocast.proto.get(raw, "scenes"))
+    let next_scenes: Vec<std.json.Value> = []
+    let scenes_changed = false
+    for i in 0..scenes.len() {
+        let sc = scenes[i].clone()
+        let main_items = isocast.proto.get(sc, "items")
+        if main_items.is_array() {
+            let (stripped, ch) = strip_item_bindings_for_prefixes(
+                isocast.proto.items(main_items).view_of(), orig_sources.view_of(), allowed, 0)
+            if ch { sc = assigned(sc, "items", isocast.proto.array(stripped)); scenes_changed = true }
+        }
+        let vert = isocast.proto.get(sc, "vertical")
+        if vert.is_object() && isocast.proto.get(vert, "items").is_array() {
+            let (stripped, ch) = strip_item_bindings_for_prefixes(
+                isocast.proto.items(isocast.proto.get(vert, "items")).view_of(), orig_sources.view_of(), allowed, 0)
+            if ch { sc = assigned(sc, "vertical", assigned(vert, "items", isocast.proto.array(stripped))); scenes_changed = true }
+        }
+        let canvases = isocast.proto.get(sc, "canvases")
+        if canvases is .Object { keys, values } {
+            let next_canvases = canvases.clone()
+            let c_changed = false
+            for j in 0..keys.len() {
+                let cid = keys.get(j)
+                let cobj = values.get(j)
+                if cobj.is_object() && isocast.proto.get(cobj, "items").is_array() {
+                    let (stripped, ch) = strip_item_bindings_for_prefixes(
+                        isocast.proto.items(isocast.proto.get(cobj, "items")).view_of(), orig_sources.view_of(), allowed, 0)
+                    if ch {
+                        next_canvases = assigned(next_canvases, cid, assigned(cobj, "items", isocast.proto.array(stripped)))
+                        c_changed = true
+                    }
+                }
+            }
+            if c_changed { sc = assigned(sc, "canvases", next_canvases); scenes_changed = true }
+        }
+        let sc_orig = sc.clone()
+        if sc_orig is .Object { keys, values } {
+            for j in 0..keys.len() {
+                let k = keys.get(j)
+                if k == "items" || k == "vertical" { continue }
+                let v = values.get(j)
+                if v.is_object() && isocast.proto.get(v, "items").is_array() {
+                    let (stripped, ch) = strip_item_bindings_for_prefixes(
+                        isocast.proto.items(isocast.proto.get(v, "items")).view_of(), orig_sources.view_of(), allowed, 0)
                     if ch { sc = assigned(sc, k, assigned(v, "items", isocast.proto.array(stripped))); scenes_changed = true }
                 }
             }
@@ -475,5 +594,81 @@ test "library_create rejects foreign profiles and library_switch allows stored u
         let _ = data_rpc(mut s, .LocalPerson { by: "local" }, "data_set", isocast.proto.parse_json(r#"{"values":{"other.title":"HIDDEN"}}"#)?)?
         assert build_text_doc(s, plugin, "live", "").boxes[0].spans[0].text == ""
         assert build_text_doc(s, .LocalPerson { by: "local" }, "live", "").boxes[0].spans[0].text == "HIDDEN"
+    }
+}
+
+test "prefix stripping and snapshot queuing carry plugin data_read and cover deep or colliding canvas overrides" {
+    provide { Host.Disabled, std.sys.MemFs, mediaio.Sim } {
+        // Build a 70-level nested child chain (past 64, within MAX_LAYOUT_DEPTH) carrying a denied binding.
+        let leaf = isocast.proto.parse_json(r#"{"id":"deep","content":{"kind":"text","data":"other.secret","text":"fallback"},"layout":{"height":20}}"#)?
+        let node = leaf
+        for _ in 0..70u64 {
+            node = isocast.proto.object([
+                ("layout", isocast.proto.object([("display", isocast.proto.string("flex"))])),
+                ("children", isocast.proto.array([node])),
+            ])
+        }
+        let doc = isocast.proto.object([
+            ("version", isocast.proto.value(1u64)),
+            ("name", isocast.proto.string("Bind")),
+            ("canvas", isocast.proto.object([("width", isocast.proto.value(320u32)), ("height", isocast.proto.value(180u32)), ("fps", isocast.proto.value(20u32))])),
+            ("canvases", isocast.proto.array([
+                isocast.proto.object([("id", isocast.proto.string("transition")), ("width", isocast.proto.value(180u32)), ("height", isocast.proto.value(180u32)), ("fps", isocast.proto.value(20u32))]),
+                isocast.proto.object([("id", isocast.proto.string("canvases")), ("width", isocast.proto.value(180u32)), ("height", isocast.proto.value(180u32)), ("fps", isocast.proto.value(20u32))]),
+            ])),
+            ("recording", isocast.proto.object([("folder", isocast.proto.string("/takes")), ("program", isocast.proto.object([("encoder", isocast.proto.object([("codec", isocast.proto.string("h264"))]))]))])),
+            ("sources", isocast.proto.array([
+                isocast.proto.object([("id", isocast.proto.string("bg")), ("kind", isocast.proto.string("color")), ("color", isocast.proto.string("#112233"))]),
+            ])),
+            ("scenes", isocast.proto.array([isocast.proto.object([
+                ("id", isocast.proto.string("live")),
+                ("items", isocast.proto.array([node])),
+                ("transition", isocast.proto.object([("items", isocast.proto.array([
+                    isocast.proto.parse_json(r#"{"id":"tr_lbl","content":{"kind":"text","data":"other.tr"},"layout":{"height":20}}"#)?
+                ]))])),
+                ("canvases", isocast.proto.object([
+                    ("items", isocast.proto.array([
+                        isocast.proto.parse_json(r#"{"id":"cv_lbl","content":{"kind":"text","data":"other.cv"},"layout":{"height":20}}"#)?
+                    ])),
+                    ("nested_map", isocast.proto.object([("items", isocast.proto.array([
+                        isocast.proto.parse_json(r#"{"id":"nm_lbl","content":{"kind":"text","data":"other.nm"},"layout":{"height":20}}"#)?
+                    ]))])),
+                ])),
+            ])])),
+        ])
+        let stripped = strip_setup_for_prefixes(doc, ["score"])
+        assert !stripped.encode().contains("other.secret")
+        assert !stripped.encode().contains("other.tr")
+        assert !stripped.encode().contains("other.cv")
+        assert !stripped.encode().contains("other.nm")
+        let kept = strip_setup_for_prefixes(doc, ["other"])
+        assert kept.encode().contains("other.secret") && kept.encode().contains("other.tr")
+        assert kept.encode().contains("other.cv") && kept.encode().contains("other.nm")
+
+        // A canvas whose id is "canvases" must be filtered by both render_setup_raw and queue_picture.
+        let snap_doc = r##"{"version":1,"name":"Bind","canvas":{"width":320,"height":180,"fps":20},
+            "canvases":[{"id":"transition","width":180,"height":180,"fps":20},{"id":"canvases","width":180,"height":180,"fps":20}],
+            "recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},
+            "sources":[{"id":"bg","kind":"color","color":"#112233"}],
+            "scenes":[{"id":"live","items":[{"source":"bg"}],
+                "canvases":{"items":[{"id":"cv_lbl","content":{"kind":"text","data":"other.cv"},"layout":{"height":20}}]}}]}"##
+        let s = hotkeys_test_server(snap_doc)?
+        let c = Client { fd: 10, line: ipc.LineCodec.new(1024)?, out: ipc.Outbox.new(4096)? }
+        s.clients.push(move c)
+        let m_score = isocast.library.PluginManifest.parse(r#"{"id":"p1","name":"P1","version":"1.0.0","api":1,"permissions":{"methods":["snapshot"],"data_read":["score"]}}"#)?
+        let m_other = isocast.library.PluginManifest.parse(r#"{"id":"p2","name":"P2","version":"1.0.0","api":1,"permissions":{"methods":["snapshot"],"data_read":["other"]}}"#)?
+        s.extensions.push(Extension { manifest: m_score, recordings: "", filters: [], enabled: true })
+        s.extensions.push(Extension { manifest: m_other, recordings: "", filters: [], enabled: true })
+        let p1 = isocast.proto.Caller.Plugin { id: "p1", scopes: ["snapshot"] }
+        let p2 = isocast.proto.Caller.Plugin { id: "p2", scopes: ["snapshot"] }
+        assert !render_setup_raw(s, p1).encode().contains("other.cv")
+        assert render_setup_raw(s, p2).encode().contains("other.cv")
+        let req1 = isocast.proto.Request { id: isocast.proto.value(1u64), method: "snapshot", params: isocast.proto.object([("canvas", isocast.proto.string("canvases"))]), client_id: 10 }
+        let _ = queue_picture(mut s, p1, req1, false)?
+        assert s.snap_queue.len() == 1 && s.snap_queue[0].request.filter_text && s.snap_queue[0].request.data_read == ["score"]
+        s.snap_queue.clear()
+        let req2 = isocast.proto.Request { id: isocast.proto.value(2u64), method: "snapshot", params: isocast.proto.object([("canvas", isocast.proto.string("canvases"))]), client_id: 10 }
+        let _ = queue_picture(mut s, p2, req2, false)?
+        assert s.snap_queue.len() == 1 && !s.snap_queue[0].request.filter_text && s.snap_queue[0].request.data_read == ["other"]
     }
 }

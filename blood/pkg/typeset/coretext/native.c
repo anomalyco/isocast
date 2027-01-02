@@ -11,7 +11,11 @@ typedef struct {
     uint32_t canvas_width, canvas_height, x, y, width, height;
     uint32_t wrap, limit, ellipsis, horizontal, vertical;
     uint32_t line_height, background, padding, radius, stroke, stroke_color;
+    int32_t shadow_x, shadow_y;
+    uint32_t shadow_color, flags;
 } BoxInfo;
+
+enum { CT_FLAG_NO_WRAP = 1u, CT_FLAG_EXACT_LH = 2u };
 
 typedef struct {
     uint32_t family, text, size, weight, italic, color;
@@ -165,10 +169,33 @@ static double font_weight(uint32_t weight) {
     return values[i] + (values[i + 1] - values[i]) * (weight % 100) / 100.0;
 }
 
+static CTFontRef match_named_font(CFStringRef name, CGFloat size) {
+    CFMutableDictionaryRef fam_attrs = dictionary();
+    CTFontRef font = NULL;
+    if (fam_attrs) {
+        CFDictionarySetValue(fam_attrs, kCTFontFamilyNameAttribute, name);
+        CTFontDescriptorRef desc = CTFontDescriptorCreateWithAttributes(fam_attrs);
+        CTFontDescriptorRef matched = desc ? CTFontDescriptorCreateMatchingFontDescriptor(desc, NULL) : NULL;
+        if (matched) font = CTFontCreateWithFontDescriptor(matched, size, NULL);
+        drop(matched);
+        drop(desc);
+        drop(fam_attrs);
+    }
+    if (!font) {
+        CTFontDescriptorRef desc = CTFontDescriptorCreateWithNameAndSize(name, size);
+        CTFontDescriptorRef matched = desc ? CTFontDescriptorCreateMatchingFontDescriptor(desc, NULL) : NULL;
+        if (matched) font = CTFontCreateWithFontDescriptor(matched, size, NULL);
+        drop(matched);
+        drop(desc);
+    }
+    if (!font) font = CTFontCreateWithName(CFSTR("Helvetica Neue"), size, NULL);
+    return font;
+}
+
 static CTFontRef face(const Run *r, const uint8_t *family) {
     CFStringRef name = r->family ? CFStringCreateWithBytes(NULL, family, r->family,
                                                           kCFStringEncodingUTF8, false) : NULL;
-    CTFontRef font = name ? CTFontCreateWithName(name, r->size, NULL)
+    CTFontRef font = name ? match_named_font(name, r->size)
                           : CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, r->size, NULL);
     drop(name);
     if (!font) return NULL;
@@ -218,15 +245,17 @@ static bool add_slot(CFMutableDictionaryRef attrs, const Run *r) {
     return true;
 }
 
+// mode: 0 = fill, 1 = shadow fill, 2 = outline stroke only (drawn under fill).
 static bool append(CFMutableAttributedStringRef text, const BoxInfo *box, const Run *r,
-                   const uint8_t *bytes) {
+                   const uint8_t *bytes, int mode) {
     if (!r->width && !r->text) return true;
     CFStringRef value = r->width ? CFRetain(CFSTR("\uFFFC"))
                                  : CFStringCreateWithBytes(NULL, bytes + r->family, r->text,
                                                            kCFStringEncodingUTF8, false);
     CFMutableDictionaryRef attrs = dictionary();
     CTFontRef font = face(r, bytes);
-    CGColorRef color = rgba(r->width ? 0 : r->color);
+    uint32_t fg = r->width ? 0 : (mode == 1 ? box->shadow_color : (mode == 2 ? 0 : r->color));
+    CGColorRef color = rgba(fg);
     bool ok = false;
     CFAttributedStringRef run = NULL;
     if (!value || !attrs || !font || !color) goto done;
@@ -236,13 +265,14 @@ static bool append(CFMutableAttributedStringRef text, const BoxInfo *box, const 
         if (!add_slot(attrs, r)) goto done;
     } else {
         if (r->tracking && !set_number(attrs, kCTTrackingAttributeName, r->tracking)) goto done;
-        if (box->stroke) {
+        if (mode == 2 && box->stroke) {
             CGColorRef outline = rgba(box->stroke_color);
             if (!outline) goto done;
             CFDictionarySetValue(attrs, kCTStrokeColorAttributeName, outline);
             drop(outline);
-            // Negative percentage draws both fill and outline.
-            if (!set_number(attrs, kCTStrokeWidthAttributeName, -100.0 * box->stroke / r->size)) goto done;
+            // Positive percentage strokes only (full 2*stroke width centered on
+            // edge so `stroke` pixels extend outside before the fill paints over).
+            if (!set_number(attrs, kCTStrokeWidthAttributeName, 200.0 * box->stroke / r->size)) goto done;
         }
     }
     run = CFAttributedStringCreate(NULL, value, attrs);
@@ -260,21 +290,42 @@ done:
     return ok;
 }
 
+static CFMutableAttributedStringRef build_text(const BoxInfo *b, const Run *runs, size_t count,
+                                               const uint8_t *strings, size_t bytes, int mode) {
+    CFMutableAttributedStringRef text = CFAttributedStringCreateMutable(NULL, 0);
+    if (!text) return NULL;
+    size_t offset = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const Run *r = &runs[i];
+        size_t size = (size_t)r->family + r->text;
+        if (size > bytes - offset || !r->size ||
+            !append(text, b, r, strings ? strings + offset : NULL, mode)) {
+            drop(text);
+            return NULL;
+        }
+        offset += size;
+    }
+    if (offset != bytes) { drop(text); return NULL; }
+    return text;
+}
+
 typedef struct {
     CTLineRef ref;
     CFRange range;
     uint32_t width, height;
     CGFloat baseline;
+    bool ellipsized;
 } Line;
 
-static bool line_metrics(Line *line, uint32_t minimum) {
+static bool line_metrics(Line *line, uint32_t minimum, bool exact) {
     CGFloat a = 0, d = 0, leading = 0;
     double w = CTLineGetTypographicBounds(line->ref, &a, &d, &leading);
     w -= CTLineGetTrailingWhitespaceWidth(line->ref);
     double h = a + d + fmax(0, leading);
     if (!isfinite(w) || !isfinite(h) || w > UINT32_MAX || h > UINT32_MAX) return false;
     line->width = (uint32_t)ceil(fmax(0, w));
-    line->height = (uint32_t)fmax(minimum, fmax(1, ceil(h)));
+    if (exact && minimum > 0) line->height = minimum;
+    else line->height = (uint32_t)fmax(minimum, fmax(1, ceil(h)));
     line->baseline = round((line->height + a - d) * .5);
     return true;
 }
@@ -328,6 +379,8 @@ static bool shape(CFAttributedStringRef text, const BoxInfo *box, uint32_t wrap,
                   Line *lines, uint32_t capacity, Output *out) {
     CTTypesetterRef engine = CTTypesetterCreateWithAttributedString(text);
     if (!engine) return false;
+    bool no_wrap = (box->flags & CT_FLAG_NO_WRAP) != 0;
+    bool exact = (box->flags & CT_FLAG_EXACT_LH) != 0;
     CFStringRef string = CFAttributedStringGetString(text);
     CFIndex n = CFStringGetLength(string), start = 0;
     bool trailing = n && newline(CFStringGetCharacterAtIndex(string, n - 1));
@@ -338,6 +391,19 @@ static bool shape(CFAttributedStringRef text, const BoxInfo *box, uint32_t wrap,
         if (start == n) {
             range = CFRangeMake(n - 1, 1);
             trailing = false;
+        } else if (no_wrap) {
+            CFIndex end = start;
+            while (end < n) {
+                UniChar ch = CFStringGetCharacterAtIndex(string, end);
+                ++end;
+                if (ch == '\r' && end < n && CFStringGetCharacterAtIndex(string, end) == '\n') {
+                    ++end;
+                    break;
+                }
+                if (newline(ch)) break;
+            }
+            range = CFRangeMake(start, end - start);
+            start = end;
         } else {
             CFIndex length = CTTypesetterSuggestLineBreak(engine, start, wrap);
             if (length <= 0) {
@@ -348,11 +414,29 @@ static bool shape(CFAttributedStringRef text, const BoxInfo *box, uint32_t wrap,
             range = CFRangeMake(start, length);
             start += length;
         }
-        Line line = {.ref = CTTypesetterCreateLine(engine, range), .range = range};
-        if (!line.ref || !line_metrics(&line, box->line_height)) {
+        Line line = {.ref = CTTypesetterCreateLine(engine, range), .range = range, .ellipsized = false};
+        if (!line.ref || !line_metrics(&line, box->line_height, exact)) {
             drop(line.ref);
             ok = false;
             break;
+        }
+        if (!no_wrap && line.width > wrap && range.length > 1) {
+            CFIndex clen = CTTypesetterSuggestClusterBreak(engine, range.location, wrap);
+            if (clen <= 0) {
+                CFRange cluster = CFStringGetRangeOfComposedCharactersAtIndex(string, range.location);
+                clen = cluster.location + cluster.length - range.location;
+            }
+            if (clen > 0 && clen < range.length) {
+                drop(line.ref);
+                start = range.location + clen;
+                range = CFRangeMake(range.location, clen);
+                line = (Line){.ref = CTTypesetterCreateLine(engine, range), .range = range, .ellipsized = false};
+                if (!line.ref || !line_metrics(&line, box->line_height, exact)) {
+                    drop(line.ref);
+                    ok = false;
+                    break;
+                }
+            }
         }
         if (line.height > height - out->height) {
             drop(line.ref);
@@ -361,12 +445,12 @@ static bool shape(CFAttributedStringRef text, const BoxInfo *box, uint32_t wrap,
         }
         lines[out->lines++] = line;
         out->height += line.height;
-        if (line.width > wrap) { out->cut = 1; break; }
+        if (!no_wrap && line.width > wrap) { out->cut = 1; break; }
     }
     if (ok && out->cut && box->ellipsis && out->lines) {
         Line *last = &lines[out->lines - 1];
-        Line replacement = {.ref = shortened(text, last->range, wrap)};
-        if (replacement.ref && line_metrics(&replacement, box->line_height) &&
+        Line replacement = {.ref = shortened(text, last->range, wrap), .range = last->range, .ellipsized = true};
+        if (replacement.ref && line_metrics(&replacement, box->line_height, exact) &&
             replacement.height <= height - (out->height - last->height)) {
             out->height = out->height - last->height + replacement.height;
             drop(last->ref);
@@ -404,7 +488,9 @@ static CGContextRef canvas(const BoxInfo *b, uint8_t *pixels) {
         drop(color);
         drop(path);
     }
-    CGContextClipToRect(ctx, CGRectInset(bounds, b->padding, b->padding));
+    if (!(b->flags & CT_FLAG_NO_WRAP)) {
+        CGContextClipToRect(ctx, CGRectInset(bounds, b->padding, b->padding));
+    }
     return ctx;
 }
 
@@ -434,6 +520,33 @@ static bool placements(CTLineRef line, CGFloat x, CGFloat baseline, const BoxInf
     return true;
 }
 
+static bool draw_pass(CGContextRef ctx, CFMutableAttributedStringRef alt_text,
+                      const Line *lines, uint32_t line_count, const BoxInfo *b,
+                      uint32_t wrap, uint32_t pad_l, CGFloat y_start, double align_w,
+                      CGFloat dx, CGFloat dy, bool round_stroke) {
+    CTTypesetterRef engine = CTTypesetterCreateWithAttributedString(alt_text);
+    if (!engine) return false;
+    if (round_stroke) {
+        CGContextSetLineJoin(ctx, kCGLineJoinRound);
+        CGContextSetLineCap(ctx, kCGLineCapRound);
+    }
+    CGFloat y = y_start;
+    for (uint32_t i = 0; i < line_count; ++i) {
+        const Line *line = &lines[i];
+        CTLineRef ref = line->ellipsized ? shortened(alt_text, line->range, wrap)
+                                         : CTTypesetterCreateLine(engine, line->range);
+        if (!ref) { drop(engine); return false; }
+        CGFloat x = b->x + pad_l + round(CTLineGetPenOffsetForFlush(line->ref, b->horizontal * .5, align_w)) + dx;
+        CGFloat baseline = y + line->baseline + dy;
+        CGContextSetTextPosition(ctx, x, b->canvas_height - baseline);
+        CTLineDraw(ref, ctx);
+        drop(ref);
+        y += line->height;
+    }
+    drop(engine);
+    return true;
+}
+
 int32_t blood_ct_layout(const BoxInfo *b, const Run *runs, size_t count,
                         const uint8_t *strings, size_t bytes, uint8_t *pixels, size_t length,
                         Position *slots, size_t slot_count, Output *out) {
@@ -441,26 +554,28 @@ int32_t blood_ct_layout(const BoxInfo *b, const Run *runs, size_t count,
         !b->canvas_width || !b->canvas_height || b->canvas_width > 16384 || b->canvas_height > 16384 ||
         b->x >= b->canvas_width || b->y >= b->canvas_height || b->width > b->canvas_width - b->x ||
         b->height > b->canvas_height - b->y || b->padding > 16384 || b->stroke > 256 ||
+        b->shadow_x < -1000 || b->shadow_x > 1000 || b->shadow_y < -1000 || b->shadow_y > 1000 ||
         (length && (!pixels || length != (size_t)b->canvas_width * b->canvas_height * 4))) return -1;
-    uint32_t inset = b->padding + b->stroke;
-    if (2 * inset >= b->width || 2 * inset >= b->height) return -1;
-    uint32_t width = b->width - 2 * inset, height = b->height - 2 * inset;
+    bool has_shadow = (b->shadow_color & 255) != 0;
+    uint32_t sx_neg = has_shadow && b->shadow_x < 0 ? (uint32_t)(-b->shadow_x) : 0u;
+    uint32_t sx_pos = has_shadow && b->shadow_x > 0 ? (uint32_t)(b->shadow_x) : 0u;
+    uint32_t sy_neg = has_shadow && b->shadow_y < 0 ? (uint32_t)(-b->shadow_y) : 0u;
+    uint32_t sy_pos = has_shadow && b->shadow_y > 0 ? (uint32_t)(b->shadow_y) : 0u;
+    uint32_t pad_l = b->padding + b->stroke + sx_neg;
+    uint32_t pad_r = b->padding + b->stroke + sx_pos;
+    uint32_t pad_t = b->padding + b->stroke + sy_neg;
+    uint32_t pad_b = b->padding + b->stroke + sy_pos;
+    if (pad_l + pad_r >= b->width || pad_t + pad_b >= b->height) return -1;
+    uint32_t width = b->width - pad_l - pad_r, height = b->height - pad_t - pad_b;
     uint32_t wrap = b->wrap && b->wrap < width ? b->wrap : width;
     *out = (Output){0};
-    CFMutableAttributedStringRef text = CFAttributedStringCreateMutable(NULL, 0);
+    CFMutableAttributedStringRef text = build_text(b, runs, count, strings, bytes, 0);
     if (!text) return -1;
+    CFMutableAttributedStringRef shadow_text = NULL;
+    CFMutableAttributedStringRef stroke_text = NULL;
     Line *lines = NULL;
     CGContextRef ctx = NULL;
     int32_t result = -1;
-    size_t offset = 0;
-    for (size_t i = 0; i < count; ++i) {
-        const Run *r = &runs[i];
-        size_t size = (size_t)r->family + r->text;
-        if (size > bytes - offset || !r->size ||
-            !append(text, b, r, strings ? strings + offset : NULL)) goto done;
-        offset += size;
-    }
-    if (offset != bytes) goto done;
     CFIndex chars = CFAttributedStringGetLength(text);
     if (chars) {
         uint32_t capacity = b->limit && b->limit < height ? b->limit : height;
@@ -472,10 +587,29 @@ int32_t blood_ct_layout(const BoxInfo *b, const Run *runs, size_t count,
         ctx = canvas(b, pixels);
         if (!ctx) goto done;
     }
-    CGFloat y = b->y + inset + floor((height - out->height) * b->vertical * .5);
+    bool no_wrap = (b->flags & CT_FLAG_NO_WRAP) != 0;
+    double align_w = (double)width;
+    if (no_wrap && out->width > width) {
+        uint32_t capped = out->width < 8192u ? out->width : 8192u;
+        align_w = (double)capped;
+    }
+    CGFloat y_start = b->y + pad_t + floor((height - out->height) * b->vertical * .5);
+    if (ctx && out->lines) {
+        if (has_shadow) {
+            shadow_text = build_text(b, runs, count, strings, bytes, 1);
+            if (!shadow_text || !draw_pass(ctx, shadow_text, lines, out->lines, b, wrap, pad_l, y_start,
+                                           align_w, (CGFloat)b->shadow_x, (CGFloat)b->shadow_y, false)) goto done;
+        }
+        if (b->stroke && (b->stroke_color & 255)) {
+            stroke_text = build_text(b, runs, count, strings, bytes, 2);
+            if (!stroke_text || !draw_pass(ctx, stroke_text, lines, out->lines, b, wrap, pad_l, y_start,
+                                           align_w, 0.0, 0.0, true)) goto done;
+        }
+    }
+    CGFloat y = y_start;
     for (uint32_t i = 0; i < out->lines; ++i) {
         Line *line = &lines[i];
-        CGFloat x = b->x + inset + round(CTLineGetPenOffsetForFlush(line->ref, b->horizontal * .5, width));
+        CGFloat x = b->x + pad_l + round(CTLineGetPenOffsetForFlush(line->ref, b->horizontal * .5, align_w));
         CGFloat baseline = y + line->baseline;
         if (slot_count && !placements(line->ref, x, baseline, b, slots, slot_count, out)) goto done;
         if (ctx) {
@@ -489,6 +623,8 @@ done:
     drop(ctx);
     for (uint32_t i = 0; i < out->lines; ++i) drop(lines[i].ref);
     free(lines);
+    drop(stroke_text);
+    drop(shadow_text);
     drop(text);
     return result;
 }
