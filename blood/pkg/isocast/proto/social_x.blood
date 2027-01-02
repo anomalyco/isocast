@@ -1,6 +1,194 @@
 namespace isocast.proto
 
-priv fn social_check(mut _out: Vec<Problem>, _s: Setup, _before: Setup, _edit: bool) { () }
-// Called for every caller except a local person.
-priv fn social_authorize(_caller: Caller, _before: Setup, _after: Setup) { () }
-priv fn social_person_only(_method: str, _params: std.json.Value) -> bool { false }
+priv fn social_valid_site(site: str) -> bool { site is "twitch" | "youtube" | "kick" }
+
+priv fn social_clean_channel(raw: str) -> bool {
+    if raw.len() > 800 { return false }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+priv fn social_check_entry(mut out: Vec<Problem>, path: str, row: std.json.Value, require_channel: bool) {
+    if !row.is_object() { issue(mut out, path, "expected an object with site and channel"); return }
+    let site_v = get(row, "site")
+    let svc_v = get(row, "service")
+    if !site_v.is_null() && !site_v.is_str() { issue(mut out, "$path.site", "expected twitch, youtube or kick") }
+    if !svc_v.is_null() && !svc_v.is_str() { issue(mut out, "$path.service", "expected twitch, youtube or kick") }
+    let site = if !site_v.is_null() { text(row, "site", "") } else { text(row, "service", "twitch") }
+    if !social_valid_site(site) {
+        let key = if !site_v.is_null() { "site" } else { "service" }
+        issue(mut out, "$path.$key", "expected twitch, youtube or kick")
+    }
+    let ch_v = get(row, "channel")
+    if !ch_v.is_null() && !ch_v.is_str() {
+        issue(mut out, "$path.channel", "expected a channel name string")
+    } else {
+        let ch = text(row, "channel", "")
+        if require_channel && ch.trim().is_empty() {
+            issue(mut out, "$path.channel", "expected a channel name")
+        } else if !social_clean_channel(ch) {
+            issue(mut out, "$path.channel", "expected at most 800 bytes without control characters")
+        }
+    }
+    let tr = get(row, "transport")
+    if !tr.is_null() && !(tr.as_str() is .Some("irc") | .Some("eventsub")) {
+        issue(mut out, "$path.transport", "expected irc or eventsub")
+    }
+}
+
+priv fn social_check_bool(mut out: Vec<Problem>, path: str, row: std.json.Value, field: str) {
+    let v = get(row, field)
+    if !v.is_null() && v.as_bool().is_none() { issue(mut out, "$path.$field", "expected true or false") }
+}
+
+priv fn social_check(mut out: Vec<Problem>, s: Setup, _before: Setup, _edit: bool) {
+    let chat_cfg = get(s.raw, "chat")
+    if !chat_cfg.is_null() {
+        if !chat_cfg.is_object() {
+            issue(mut out, "chat", "expected an object")
+        } else {
+            let chans = get(chat_cfg, "channels")
+            if !chans.is_null() {
+                if !chans.is_array() {
+                    issue(mut out, "chat.channels", "expected a list of channels")
+                } else {
+                    let rows = items(chans)
+                    if rows.len() > 8 { issue(mut out, "chat.channels", "at most 8 channels") }
+                    for i in 0..rows.len() {
+                        social_check_entry(mut out, "chat.channels[$i]", rows[i], true)
+                    }
+                }
+            }
+        }
+    }
+    let chat_sources = 0u64
+    for row in items(get(s.raw, "sources")) {
+        if text(row, "kind", "") != "chat" { continue }
+        let id = text(row, "id", "")
+        let path = "sources.$id"
+        chat_sources += 1
+        if chat_sources > 8 { issue(mut out, path, "at most 8 chat sources") }
+        // Templates may create an empty placeholder chat source before a channel is chosen.
+        social_check_entry(mut out, path, row, false)
+        for field in ["pinned", "merged", "show_pinned", "show_site", "name_colors", "hide_commands"] {
+            social_check_bool(mut out, path, row, field)
+        }
+        let align = get(row, "align")
+        if !align.is_null() && !(align.as_str() is .Some("left") | .Some("center") | .Some("right")) {
+            issue(mut out, "$path.align", "expected left, center or right")
+        }
+        let list = get(row, "channels")
+        if !list.is_null() {
+            if !list.is_array() {
+                issue(mut out, "$path.channels", "expected a list of channels")
+            } else {
+                let rows = items(list)
+                if rows.len() > 8 { issue(mut out, "$path.channels", "at most 8 channels") }
+                for i in 0..rows.len() {
+                    social_check_entry(mut out, "$path.channels[$i]", rows[i], true)
+                }
+            }
+        }
+        let w = get(row, "width")
+        let h = get(row, "height")
+        if !w.is_null() && (w.as_u64() ?? 0) == 0 { issue(mut out, "$path.width", "expected a positive integer") }
+        if !h.is_null() && (h.as_u64() ?? 0) == 0 { issue(mut out, "$path.height", "expected a positive integer") }
+        let pw = dimension(row, "width", 480).to_u64()
+        let ph = dimension(row, "height", 720).to_u64()
+        if pw.saturating_mul(ph) > 4194304 {
+            issue(mut out, path, "chat overlay exceeds 4194304 pixels")
+        }
+    }
+}
+
+priv fn social_youtube_channels(doc: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in items(get(get(doc, "chat"), "channels")) {
+        let site = if !get(row, "site").is_null() { text(row, "site", "") } else { text(row, "service", "twitch") }
+        if site == "youtube" {
+            let ch = text(row, "channel", "").trim().clone()
+            if !ch.is_empty() && !out.contains(ch) { out.push(ch) }
+        }
+    }
+    for src in items(get(doc, "sources")) {
+        if text(src, "kind", "") != "chat" || flag(src, "pinned", false) { continue }
+        let site = if !get(src, "site").is_null() { text(src, "site", "") } else { text(src, "service", "twitch") }
+        if site == "youtube" {
+            let ch = text(src, "channel", "").trim().clone()
+            if !ch.is_empty() && !out.contains(ch) { out.push(ch) }
+        }
+        for row in items(get(src, "channels")) {
+            let rs = if !get(row, "site").is_null() { text(row, "site", "") } else { text(row, "service", "twitch") }
+            if rs == "youtube" {
+                let ch = text(row, "channel", "").trim().clone()
+                if !ch.is_empty() && !out.contains(ch) { out.push(ch) }
+            }
+        }
+    }
+    out
+}
+
+// Called for every caller except a local person. YouTube chat polling uses the
+// signed-in person's OAuth grant, so restricted callers may not add new YouTube
+// live chat IDs or newly merge the private chat feed onto an on-screen source.
+/// Enforce chat-specific setup restrictions for non-person and sticky-restricted callers.
+pub fn social_authorize_raw(before: std.json.Value, after: std.json.Value) fails { RpcError } {
+    let allowed = social_youtube_channels(before)
+    for ch in social_youtube_channels(after) {
+        if !allowed.contains(ch) {
+            fail denied("chat: adding a YouTube live chat channel requires a local person")
+        }
+    }
+    let old_sources = items(get(before, "sources"))
+    for src in items(get(after, "sources")) {
+        if text(src, "kind", "") != "chat" || flag(src, "pinned", false) || !flag(src, "merged", false) { continue }
+        let id = text(src, "id", "")
+        let was = old_sources.any { o =>
+            text(o, "id", "") == id && text(o, "kind", "") == "chat" && !flag(o, "pinned", false) && flag(o, "merged", false)
+        }
+        if !was {
+            fail denied("sources.$id.merged: merging all chat channels onto an overlay requires a local person")
+        }
+    }
+}
+
+priv fn social_authorize(_caller: Caller, before: Setup, after: Setup) fails { RpcError } {
+    social_authorize_raw(before.raw, after.raw)?
+}
+
+priv fn social_person_only(method: str, _params: std.json.Value) -> bool {
+    method.starts_with("account_")
+}
+
+test "social validation, person-only accounts and restricted YouTube/merged guards" {
+    let mcp = Caller.LocalMcp { client: "mcp" }
+    for m in ["account_status", "account_login_begin", "account_login_cancel", "account_logout", "account_sync", "account_stream_setup", "account_categories"] {
+        assert authorize(mcp, m, .Null).is_err()
+        assert authorize(.LocalPerson { by: "local" }, m, .Null).is_ok()
+    }
+    assert authorize(mcp, "chat_pin", .Null).is_ok()
+    let base = parse_setup(r#"{"version":1,"name":"S","canvas":{"width":640,"height":360,"fps":30},"recording":{"folder":"/r","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"c","kind":"chat","site":"twitch","channel":"ada"}],"scenes":[{"id":"main","items":[]}]}"#)?
+    assert validate_edit(base, base).is_empty()
+    let bad = from_setup(setup_patch(base.raw, parse_json(r#"{"chat":{"channels":[{"site":"other","channel":"x"}]}}"#)?))?
+    assert validate_edit(base, bad).any { p => p.path == "chat.channels[0].site" }
+    let yt = from_setup(setup_patch(base.raw, parse_json(r#"{"chat":{"channels":[{"site":"youtube","channel":"lc1"}]}}"#)?))?
+    assert (try authorize_change(mcp, base, yt)).is_err()
+    assert (try authorize_change(.LocalPerson { by: "local" }, base, yt)).is_ok()
+    let merged = from_setup(setup_patch(base.raw, parse_json(r#"{"sources":[{"id":"c","merged":true}]}"#)?))?
+    assert (try authorize_change(mcp, base, merged)).is_err()
+    assert (try authorize_change(.LocalPerson { by: "local" }, base, merged)).is_ok()
+    assert (try authorize_change(mcp, merged, merged)).is_ok()
+    // Ignored YouTube targets on a pinned-only source do not authorize activating them.
+    let pinned_yt = from_setup(setup_patch(base.raw, parse_json(r#"{"sources":[{"id":"p","kind":"chat","pinned":true,"site":"youtube","channel":"lc-hidden"}]}"#)?))?
+    let unpinned_yt = from_setup(setup_patch(pinned_yt.raw, parse_json(r#"{"sources":[{"id":"p","pinned":false}]}"#)?))?
+    assert (try authorize_change(mcp, pinned_yt, unpinned_yt)).is_err()
+    // Sticky-restricted LocalPerson carries chat_restricted in InstallLimits.
+    let sticky = Caller.LocalPerson { by: "local", limits: InstallLimits { chat_restricted: true } }
+    assert (try authorize_change(sticky, base, yt)).is_err()
+    assert (try authorize_change(sticky, base, merged)).is_err()
+    assert (try authorize_change(sticky, pinned_yt, unpinned_yt)).is_err()
+    assert (try authorize_change(sticky, merged, merged)).is_ok()
+}

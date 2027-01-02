@@ -13,7 +13,9 @@ xxd -i < "$out/compositor.metallib" > native/library.inc
 inc="$PWD/native/library.inc"
 stamp="$PWD/native/build.inc"
 standalone=
-trap 'rm -f "$inc" "$stamp"; if [ -n "$standalone" ]; then rm -f "$standalone"; fi' EXIT
+oauth_file=""
+oauth_bak=""
+trap 'rm -f "$inc" "$stamp"; if [ -n "$standalone" ]; then rm -f "$standalone"; fi; if [ -n "$oauth_bak" ] && [ -f "$oauth_bak" ]; then mv -f "$oauth_bak" "$oauth_file"; fi' EXIT
 # Keep packaging metadata in the executable, independent of the caller's env.
 commit=${ISOCAST_BUILD_COMMIT:-unknown}
 number=${ISOCAST_BUILD_VERSION:-}
@@ -23,6 +25,26 @@ case "$number" in *[!0-9]*) echo 'invalid ISOCAST_BUILD_VERSION' >&2; exit 1 ;; 
 origin=dev
 if [ -n "${ISOCAST_RELEASE_BUILD:-}$number" ]; then origin=release; fi
 printf '"%s:%s:%s"\n' "$commit" "$number" "$origin" > native/build.inc
+oauth_file="$PWD/../isocastd-core/account_build.blood"
+oauth_bak=""
+if [ -n "${ISOCAST_BUILD_TWITCH_CLIENT_ID:-}${ISOCAST_BUILD_YOUTUBE_CLIENT_ID:-}${ISOCAST_BUILD_KICK_CLIENT_ID:-}${ISOCAST_BUILD_YOUTUBE_TOKEN_URL:-}${ISOCAST_BUILD_KICK_TOKEN_URL:-}" ]; then
+  for cid in "${ISOCAST_BUILD_TWITCH_CLIENT_ID:-}" "${ISOCAST_BUILD_YOUTUBE_CLIENT_ID:-}" "${ISOCAST_BUILD_KICK_CLIENT_ID:-}"; do
+    case "$cid" in *[!A-Za-z0-9._:-]*) echo 'invalid ISOCAST_BUILD_*_CLIENT_ID' >&2; exit 1 ;; esac
+    [ "${#cid}" -le 256 ] || { echo 'ISOCAST_BUILD_*_CLIENT_ID too long' >&2; exit 1; }
+  done
+  for turl in "${ISOCAST_BUILD_YOUTUBE_TOKEN_URL:-}" "${ISOCAST_BUILD_KICK_TOKEN_URL:-}"; do
+    if [ -n "$turl" ]; then
+      case "$turl" in https://*) ;; *) echo 'ISOCAST_BUILD_*_TOKEN_URL must be https://' >&2; exit 1 ;; esac
+      case "$turl" in *[!A-Za-z0-9._:/-]*) echo 'invalid ISOCAST_BUILD_*_TOKEN_URL' >&2; exit 1 ;; esac
+      [ "${#turl}" -le 512 ] || { echo 'ISOCAST_BUILD_*_TOKEN_URL too long' >&2; exit 1; }
+    fi
+  done
+  oauth_bak="$out/.account_build.bak.$$"
+  cp "$oauth_file" "$oauth_bak"
+  printf 'namespace isocastd_core\npriv const BUILD_TWITCH_CLIENT_ID: str = "%s"\npriv const BUILD_YOUTUBE_CLIENT_ID: str = "%s"\npriv const BUILD_KICK_CLIENT_ID: str = "%s"\npriv const BUILD_YOUTUBE_TOKEN_URL: str = "%s"\npriv const BUILD_KICK_TOKEN_URL: str = "%s"\n' \
+    "${ISOCAST_BUILD_TWITCH_CLIENT_ID:-}" "${ISOCAST_BUILD_YOUTUBE_CLIENT_ID:-}" "${ISOCAST_BUILD_KICK_CLIENT_ID:-}" \
+    "${ISOCAST_BUILD_YOUTUBE_TOKEN_URL:-}" "${ISOCAST_BUILD_KICK_TOKEN_URL:-}" > "$oauth_file"
+fi
 bin="$out/isocastd-blood"
 cd ../..
 if [ ! -f apps/isocastd-core/build.blood ]; then
