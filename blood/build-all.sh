@@ -278,12 +278,17 @@ prune_pkg_leaves() {
   else
     rm -rf "$root/mediaio/win" "$root/ipc/winpipe" "$root/reactor/iocp" \
       "$root/frame/dxgi" "$root/compositor/d3d11" "$root/audiograph/wasapi" \
-      "$root/codec/mf" "$root/secrets/wincred" "$root/capture/dxgi" \
+      "$root/codec/mf" "$root/codec/nvencwin" "$root/secrets/wincred" "$root/capture/dxgi" \
       "$root/capture/mf" "$root/capture/wgc" \
       "$root/display/dcomp" "$root/typeset/dwrite"
   fi
   if [ "$OS" != "Linux" ]; then
-    rm -rf "$root/frame/dmabuf" "$root/codec/nvenc" "$root/codec/vaapi" \
+    if [ "$IS_WIN" -eq 1 ]; then
+      rm -rf "$root/codec/nvenc/package.blood" "$root/codec/nvenc/live.blood" "$root/codec/nvenc/native"
+    else
+      rm -rf "$root/codec/nvenc"
+    fi
+    rm -rf "$root/frame/dmabuf" "$root/codec/vaapi" \
       "$root/compositor/vulkan" "$root/audiograph/pipewire" \
       "$root/capture/v4l2" "$root/capture/pipewire" \
       "$root/display/wayland" "$root/secrets/secretservice" "$root/typeset/pango"
