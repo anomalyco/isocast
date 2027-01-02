@@ -134,6 +134,20 @@ priv fn revision(c: Controller, params: std.json.Value, required: bool) fails { 
     if expected != c.revision { fail isocast.proto.conflict(expected, c.revision) }
 }
 
+/// Ordered (id, kind) pairs for every source feeding an ISO audio track;
+/// `""` marks a missing source so removing or replacing its kind is refused.
+priv fn iso_audio_kinds(setup: isocast.proto.Setup) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for id in iso_inputs(setup) {
+        let kind = match (setup.sources.find_index { s => s.id == id }) {
+            .Some(i) => setup.sources[i].kind.clone(),
+            .None => "",
+        }
+        out.push((id.clone(), kind))
+    }
+    out
+}
+
 priv fn fixed_sources(setup: isocast.proto.Setup, raw: std.json.Value) -> Vec<std.json.Value> {
     let rows: Vec<std.json.Value> = []
     let iso = isocast.proto.get(isocast.proto.get(raw, "recording"), "iso")
@@ -143,42 +157,38 @@ priv fn fixed_sources(setup: isocast.proto.Setup, raw: std.json.Value) -> Vec<st
         let kind = isocast.proto.text(row, "kind", "")
         let id = isocast.proto.text(row, "id", "")
         let has_iso = isocast.proto.flag(row, "iso", false) || (iso_on && iso_ids.contains(id))
-        if kind == "display" || kind == "camera" || kind == "window" || kind == "application" {
-            // Capture selectors may change in flight. ISO geometry, bit depth
-            // and ordering still belong to the already-open encoder and writer.
-            if has_iso {
-                rows.push(isocast.proto.object([("id", isocast.proto.string(id)), ("width", isocast.proto.get(row, "width")),
-                    ("height", isocast.proto.get(row, "height")), ("fps", isocast.proto.get(row, "fps")),
-                    ("bit_depth", isocast.proto.value(isocast.proto.iso_source_bit_depth(setup, id)))]))
-            }
-            continue
-        }
         if audio_only(kind) { continue }
-        if kind == "solid" || kind == "color" || kind == "chat" {
+        // Non-ISO capture, synthetic, picture, text, media and browser sources
+        // are reconciled live by the media thread (same path as preview). When
+        // recorded as an ISO, keep the fields the open encoder, writer and
+        // `split` manifest depend on (plus source order) fixed.
+        if kind is "display" | "camera" | "window" | "application" |
+            "solid" | "color" | "chat" | "image" | "slideshow" | "text" |
+            "media" | "browser" | "test_pattern" | "ramp10" {
             if has_iso {
-                rows.push(isocast.proto.object([("id", isocast.proto.string(id)),
-                    ("bit_depth", isocast.proto.value(isocast.proto.iso_source_bit_depth(setup, id)))]))
+                let pin = std.json.object()
+                pin.push("id", isocast.proto.string(id))
+                pin.push("kind", isocast.proto.string(kind))
+                pin.push("width", isocast.proto.get(row, "width"))
+                pin.push("height", isocast.proto.get(row, "height"))
+                pin.push("fps", isocast.proto.get(row, "fps"))
+                pin.push("encoder", isocast.proto.get(row, "encoder"))
+                pin.push("bit_depth", isocast.proto.value(isocast.proto.iso_source_bit_depth(setup, id)))
+                if kind == "camera" {
+                    pin.push("enabled", isocast.proto.value(isocast.proto.flag(row, "enabled", true)))
+                }
+                rows.push(pin.finish())
             }
             continue
         }
-        if kind == "media" && !has_iso {
-            let files = isocast.proto.strings(isocast.proto.get(row, "files"))
-            if !files.is_empty() && (files.all { f =>
-                let lo = f.ascii_lower_str()
-                !f.trim().is_empty() && (lo.ends_with(".wav") || lo.ends_with(".mp3") || lo.ends_with(".m4a") || lo.ends_with(".aac") ||
-                    lo.ends_with(".aif") || lo.ends_with(".aiff") || lo.ends_with(".aifc") || lo.ends_with(".caf") ||
-                    lo.ends_with(".ogg") || lo.ends_with(".flac") || lo.ends_with(".opus"))
-            }) { continue }
-        }
-        // Keyed patches move id to the end of the row. Compare it in a
-        // stable position so a mixer or label edit cannot look like a new input.
+        // Network ingress sources (srt/whip/rtmp/rtsp) and unknown kinds keep
+        // their listener/decoder topology fixed while outputs run; compare id
+        // in a stable position so mixer, filter or label edits still pass.
         let mask = std.json.object()
         mask.push("id", isocast.proto.get(row, "id"))
         mask.push("audio", .Null)
         mask.push("audio_filters", .Null)
         mask.push("filters", .Null)
-        if kind == "text" { mask.push("text", .Null) }
-        if kind == "media" { mask.push("name", .Null) }
         if kind is "srt" | "whip" | "rtmp" | "rtsp" { mask.push("name", .Null); mask.push("audio_source", .Null) }
         if kind == "srt" { mask.push("bonding", .Null) }
         rows.push(isocast.proto.merge_patch(row, mask.finish()))
@@ -279,16 +289,25 @@ priv fn install_with(mut c: Controller, mut out: Outcome, caller: isocast.proto.
         // Layer composition and mix controls can change without replacing
         // the running video devices, writer, clock or encoder configuration.
         let allowed = c.setup.raw.clone()
-        let mask = isocast.proto.object([("sources", .Null), ("scenes", .Null), ("cover", .Null), ("chat", .Null), ("developer", .Null), ("audio", isocast.proto.object([("alerts", .Null), ("monitoring_device", .Null), ("pan_law", .Null), ("limiter_db", .Null)])), ("governor", .Null), ("inhibit_sleep", .Null), ("failover_rules", .Null),
-            ("recording", isocast.proto.object([("split_bytes", .Null), ("program", isocast.proto.object([("audio", .Null)]))]))])
+        let mask = isocast.proto.object([
+            ("name", .Null), ("sources", .Null), ("scenes", .Null),
+            ("active_scene", .Null), ("preview_scene", .Null),
+            ("keyframes", .Null), ("transition", .Null), ("transition_presets", .Null),
+            ("hotkeys", .Null), ("virtual_camera", .Null), ("display_outputs", .Null),
+            ("cover", .Null), ("chat", .Null), ("developer", .Null),
+            ("audio", isocast.proto.object([("alerts", .Null), ("monitoring_device", .Null), ("pan_law", .Null), ("limiter_db", .Null)])),
+            ("governor", .Null), ("inhibit_sleep", .Null), ("failover_rules", .Null),
+            ("recording", isocast.proto.object([("folder", .Null), ("split_bytes", .Null), ("program", isocast.proto.object([("audio", .Null)]))])),
+        ])
         let prior = isocast.proto.setup_result(c.setup)
         let next = isocast.proto.setup_result(setup)
-        let cmp_prior = if c.session.is_none() { strip_canvas_linking(prior) } else { prior.clone() }
-        let cmp_next = if c.session.is_none() { strip_canvas_linking(next) } else { next.clone() }
+        let allow_follow = c.session.is_none()
+        let cmp_prior = strip_canvas_linking(prior, allow_follow)
+        let cmp_next = strip_canvas_linking(next, allow_follow)
         if isocast.proto.json_equal(isocast.proto.merge_patch(cmp_prior, mask), isocast.proto.merge_patch(cmp_next, mask)) {
             let before = fixed_sources(c.setup, prior)
             let after = fixed_sources(setup, next)
-            if isocast.proto.json_equal(isocast.proto.array(before), isocast.proto.array(after)) && iso_inputs(c.setup) == iso_inputs(setup) {
+            if isocast.proto.json_equal(isocast.proto.array(before), isocast.proto.array(after)) && iso_audio_kinds(c.setup) == iso_audio_kinds(setup) {
                 allowed = setup.raw.clone()
             }
         }
@@ -689,11 +708,14 @@ test "live keyed media edits preserve the open input regardless of id order" {
     let muted = isocast.proto.setup_patch(c.setup.raw, edit)
     let _ = apply_document(mut c, mut out, local, muted, false)?
     assert (c.setup.sources.any { src => src.id == "movie" && src.muted && src.name == "Intro" })
+    // Non-ISO media sources can now swap files live; enabling ISO on one stays refused.
     let files = isocast.proto.parse_json(r#"{"sources":[{"id":"movie","files":["b.mov"]}]}"#)?
     let swapped = isocast.proto.setup_patch(c.setup.raw, files)
-    assert (try apply_document(mut c, mut out, local, swapped, false)).is_err()
+    let _ = apply_document(mut c, mut out, local, swapped, false)?
+    let pin_iso = isocast.proto.parse_json(r#"{"sources":[{"id":"movie","iso":true}]}"#)?
+    assert (try apply_document(mut c, mut out, local, isocast.proto.setup_patch(c.setup.raw, pin_iso), false)).is_err()
 
-    // Exact filenames decide audio-only live swaps; trailing whitespace is not trimmed.
+    // Exact filenames are preserved untrimmed on live swaps.
     let c2 = example()?
     let out2 = Outcome { reply: .Immediate("") }
     let add_spaced = isocast.proto.parse_json(r#"{"sources":[{"id":"sp","kind":"media","files":["a.wav "]},{"id":"au","kind":"media","files":["a.wav"]}]}"#)?
@@ -702,7 +724,9 @@ test "live keyed media edits preserve the open input regardless of id order" {
     let swap_au = isocast.proto.parse_json(r#"{"sources":[{"id":"au","files":["b.wav"]}]}"#)?
     let _ = apply_document(mut c2, mut out2, local, isocast.proto.setup_patch(c2.setup.raw, swap_au), false)?
     let swap_sp = isocast.proto.parse_json(r#"{"sources":[{"id":"sp","files":["b.wav "]}]}"#)?
-    assert (try apply_document(mut c2, mut out2, local, isocast.proto.setup_patch(c2.setup.raw, swap_sp), false)).is_err()
+    let _ = apply_document(mut c2, mut out2, local, isocast.proto.setup_patch(c2.setup.raw, swap_sp), false)?
+    let sp_row = isocast.proto.items(isocast.proto.get(c2.setup.raw, "sources")).find { r => isocast.proto.text(r, "id", "") == "sp" } ?? .Null
+    assert isocast.proto.strings(isocast.proto.get(sp_row, "files")) == ["b.wav "]
 }
 
 test "install refuses setups that fail strict read-back or exceed 4 MiB" {
@@ -1032,4 +1056,73 @@ test "live apply accepts reordered JSON object keys while streaming" {
     let out = Outcome { reply: .Immediate("") }
     let res = try apply_document(mut c, mut out, .LocalPerson { by: "local" }, reordered, false)
     assert res.is_ok()
+}
+
+test "live edits allow non-ISO sources and safe top-level sections while locking canvas, ISO and unsnapshotted outputs" {
+    let raw = r##"{"version":1,"name":"Show","canvas":{"width":640,"height":360,"fps":30},"vertical":{"name":"Vert","width":360,"height":640,"fps":30,"follow_main":true},"recording":{"folder":"/takes","keep_free_gb":1,"program":{"encoder":{"codec":"h264"}},"iso":{"enabled":true,"sources":["iso-img","iso-cam"],"encoder":{"codec":"hevc","bit_depth":8}}},"sources":[{"id":"bg","kind":"color","color":"#000000"},{"id":"iso-img","kind":"image","path":"/a.png","width":320,"height":180},{"id":"iso-cam","kind":"camera","enabled":true}],"scenes":[{"id":"main","items":[{"id":"i-bg","source":"bg"}]},{"id":"alt","items":[]}]}"##
+    for mode in ["record", "stream"] {
+        let c = Controller.new(isocast.proto.parse_setup(raw)?)
+        if mode == "record" {
+            let _ = begin(mut c)?
+        } else {
+            c.stream_state = .Live
+            c.engine_state = .Running
+        }
+        for ok_patch in [
+            r#"{"name":"Renamed","hotkeys":{"m":{"keys":"f13","action":"recording.marker"}},"transition":{"kind":"fade","duration_ms":300},"transition_presets":{"Soft":{"kind":"fade","duration_ms":200}},"keyframes":[{"id":"k1","frames":[{"at":0,"opacity":0},{"at":1,"opacity":1}]}],"virtual_camera":{"target":"program"},"display_outputs":[],"preview_scene":"alt","vertical":{"name":"Shorts"},"recording":{"folder":"/takes2"}}"#,
+            r##"{"sources":[{"id":"img","kind":"image","path":"/b.png"},{"id":"sl","kind":"slideshow","files":["/b.png"]},{"id":"txt","kind":"text","text":"Hi","size":32,"color":"#ffffff"},{"id":"med","kind":"media","files":["/c.mp4"]},{"id":"br","kind":"browser","file":"/p.html","width":320,"height":180},{"id":"tp","kind":"test_pattern"},{"id":"rmp","kind":"ramp10"}]}"##,
+            r##"{"sources":[{"id":"img","path":"/c.png","name":"Pic"},{"id":"sl","files":["/c.png"],"name":"Deck"},{"id":"txt","name":"Title","size":48,"color":"#00ff00"},{"id":"med","files":["/d.mp4"],"loop":true,"name":"Clip"},{"id":"br","file":"/p2.html","name":"Web"},{"id":"tp","name":"Bars","width":160,"height":90},{"id":"iso-img","path":"/b.png","name":"IsoPic"}]}"##,
+            r#"{"sources":[{"id":"img","remove":true},{"id":"sl","remove":true},{"id":"txt","remove":true},{"id":"med","remove":true},{"id":"br","remove":true},{"id":"tp","remove":true},{"id":"rmp","remove":true}]}"#,
+        ] {
+            let req = isocast.proto.object([("revision", isocast.proto.value(c.revision)), ("patch", isocast.proto.parse_json(ok_patch)?)])
+            let res = call(mut c, "apply", req, 0)
+            assert res.reply is .Immediate(msg) && !msg.contains("\"error\"")
+        }
+        // Recording-only: changing vertical.follow_main is refused; streaming-only allows it.
+        let fm_req = isocast.proto.object([("revision", isocast.proto.value(c.revision)), ("patch", isocast.proto.parse_json(r#"{"vertical":{"follow_main":false}}"#)?)])
+        let fm_res = call(mut c, "apply", fm_req, 0)
+        if mode == "record" {
+            assert fm_res.reply is .Immediate(msg) && msg.contains("stop outputs before changing setup")
+        } else {
+            assert fm_res.reply is .Immediate(msg) && !msg.contains("\"error\"")
+        }
+        // Refused in both modes: canvas size/fps, ISO geometry/kind/encoder/camera-disable/new-ISO,
+        // unsnapshotted recording/stream settings, and adding network ingress sources.
+        for bad_patch in [
+            r#"{"canvas":{"width":1280}}"#,
+            r#"{"canvas":{"fps":60}}"#,
+            r#"{"vertical":{"width":720}}"#,
+            r#"{"canvases":[{"id":"sq","width":180,"height":180,"fps":30}]}"#,
+            r#"{"sources":[{"id":"iso-img","width":640}]}"#,
+            r##"{"sources":[{"id":"iso-img","kind":"color","color":"#000000"}]}"##,
+            r#"{"sources":[{"id":"iso-img","encoder":{"bit_depth":10}}]}"#,
+            r#"{"sources":[{"id":"iso-cam","enabled":false}]}"#,
+            r#"{"sources":[{"id":"new-iso","kind":"image","path":"/b.png","iso":true}]}"#,
+            r#"{"sources":[{"id":"in1","kind":"rtmp"}]}"#,
+            r#"{"recording":{"keep_free_gb":5}}"#,
+            r#"{"recording":{"program":{"filename":"custom_{date}"}}}"#,
+            r#"{"recording":{"program":{"encoder":{"codec":"hevc"}}}}"#,
+            r#"{"recording":{"iso":{"filtered":true}}}"#,
+            r#"{"recording":{"iso":{"sources":["iso-img"]}}}"#,
+            r#"{"recording":{"replay":{"seconds":15}}}"#,
+            r#"{"stream":{"service":"custom","server":"rtmp://127.0.0.1:1935/live"}}"#,
+        ] {
+            let req = isocast.proto.object([("revision", isocast.proto.value(c.revision)), ("patch", isocast.proto.parse_json(bad_patch)?)])
+            let res = call(mut c, "apply", req, 0)
+            assert res.reply is .Immediate(msg) && msg.contains("stop outputs before changing setup")
+        }
+    }
+    // Item 3: a non-video-ISO source feeding an active ISO audio track cannot be
+    // removed or replaced with a different kind under the same id.
+    let aud_raw = r##"{"version":1,"name":"IsoAud","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}},"iso":{"enabled":true,"sources":["bg"],"audio":["bed"],"encoder":{"codec":"h264"}}},"sources":[{"id":"bg","kind":"color","color":"#000000"},{"id":"bed","kind":"media","files":["/a.mp4"]}],"scenes":[{"id":"main","items":[{"id":"i-bg","source":"bg"}]}]}"##
+    let ca = Controller.new(isocast.proto.parse_setup(aud_raw)?)
+    let _ = begin(mut ca)?
+    let swap_kind = isocast.proto.object([("revision", isocast.proto.value(ca.revision)), ("patch", isocast.proto.parse_json(r#"{"sources":[{"id":"bed","kind":"tone","frequency":440}]}"#)?)])
+    assert call(mut ca, "apply", swap_kind, 0).reply is .Immediate(mk) && mk.contains("stop outputs before changing setup")
+    let rm_bed = isocast.proto.object([("revision", isocast.proto.value(ca.revision)), ("patch", isocast.proto.parse_json(r#"{"sources":[{"id":"bed","remove":true}]}"#)?)])
+    assert call(mut ca, "apply", rm_bed, 0).reply is .Immediate(mr) && mr.contains("\"error\"")
+    // Also verify install_with directly refuses removal when bypassing validate.
+    let no_bed = isocast.proto.from_setup(isocast.proto.setup_patch(ca.setup.raw, isocast.proto.parse_json(r#"{"sources":[{"id":"bed","remove":true}]}"#)?))?
+    let out_nb = Outcome { reply: .Immediate("") }
+    assert (try install(mut ca, mut out_nb, .LocalPerson { by: "cli" }, no_bed)) is .Err(enb) && enb.message.contains("stop outputs before changing setup")
 }
