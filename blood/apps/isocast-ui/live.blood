@@ -14,6 +14,7 @@ pub fn call(mut m: Model, mut out: Vec<Cmd>, method: str, move params: std.json.
     let id = m.next_id
     m.next_id += 1
     if edits_setup(method) && !(method is "template_apply" | "init_setup" || method.starts_with("library_")) { m.keep = true }
+    if method == "apply" { m.propsx.apply_rev = isocast.proto.get(params, "revision").as_u64() }
     m.pending.push(Pending { id, method: method.clone() })
     out.push(.Call { id, method: method.clone(), params })
 }
@@ -39,7 +40,7 @@ pub fn start_live(mut m: Model) -> Vec<Cmd> {
     call(mut m, mut out, "hello", no_params())
     call(mut m, mut out, "get", no_params())
     call(mut m, mut out, "status", no_params())
-    call(mut m, mut out, "watch", jo([("except", ja([js("progress"), js("telemetry"), js("tick")]))]))
+    call(mut m, mut out, "watch", jo([("except", ja([js("levels"), js("progress"), js("telemetry"), js("tick")]))]))
     call(mut m, mut out, "cue_list", no_params())
     out
 }
@@ -53,11 +54,17 @@ pub fn patch(mut m: Model, mut out: Vec<Cmd>, move p: std.json.Value, message: s
 pub fn patch_live(mut m: Model, mut out: Vec<Cmd>, move p: std.json.Value, message: str, run: str) { queue(mut m, mut out, Edit { patch: p, message: message.clone(), live: true, run: run.clone() }) }
 
 priv fn queue(mut m: Model, mut out: Vec<Cmd>, move e: Edit) {
+    if m.mode is .Live && m.propsx.raw_stale && props_is_scene_snapshot(e.patch) {
+        m.note = "The show changed elsewhere; repeat your last scene edit"
+        ask(mut m, mut out, "get")
+        return
+    }
     m.redo_ids.clear()
     let was = m.raw.clone()
     show_patch(mut m, e.patch)
     if !(m.mode is .Live) { return }
     e.patch = said_to(m, was, e.patch)
+    if props_is_scene_snapshot(e.patch) { e.base_rev = .Some(if editing(m) { m.propsx.apply_rev ?? m.revision } else { m.revision }) }
     let n = m.edits.len()
     if n > 0 && !e.run.is_empty() && m.edits[n - 1].run == e.run { m.edits[n - 1] = move e } else { m.edits.push(move e) }
     next_edit(mut m, mut out)
@@ -112,10 +119,19 @@ priv fn next_edit(mut m: Model, mut out: Vec<Cmd>) {
     if editing(m) { return }
     if !m.edits.is_empty() {
         let e = m.edits.remove(0) ?? return
+        if e.base_rev is .Some(r) && r != m.revision {
+            m.edits.clear()
+            m.note = "The show changed elsewhere; repeat your last scene edit"
+            ask(mut m, mut out, "get")
+            return
+        }
         if e.live { live_apply(mut m, mut out, e.patch, e.message) } else { call(mut m, mut out, "apply", jo([("patch", e.patch), ("revision", jn(m.revision)), ("message", js(e.message))])) }
         return
     }
-    for method in std.mem.take(mut m.due) { call(mut m, mut out, method, no_params()) }
+    for method in std.mem.take(mut m.due) {
+        if (try method.strip_prefix("hotkey:")) is .Ok(id) { fire_binding(mut m, mut out, id) }
+        else { call(mut m, mut out, method, no_params()) }
+    }
 }
 
 /// Calls `method` once every edit made before it has landed, so a source switched to
@@ -127,7 +143,7 @@ pub fn after_edits(mut m: Model, mut out: Vec<Cmd>, method: str) {
 
 /// A change to one source's item in the scene being edited.
 pub fn item_patch(m: Model, source: str, fields: std.json.Value) -> std.json.Value {
-    jo([("scenes", ja([jo([("id", js(m.edited())), ("items", ja([merge(jo([("source", js(source))]), fields)]))])]))])
+    props_item_patch(m, m.edited(), source, fields)
 }
 
 priv fn canvas_patch(id: str, fields: std.json.Value) -> std.json.Value {
@@ -249,6 +265,7 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
     let _ = m.pending.remove(i) ?? Pending { id: 0, method: "" }
     if method == "cover" && (id != m.cover_id || !m.cover_waits()) { return }
     if past_reply(mut m, mut out, method, v) { return }
+    if features_reply(mut m, mut out, id, method, v) { return }
     if method == "mouse_zoom" { zoom_reply(mut m, v); return }
     let err = isocast.proto.get(v, "error")
     if !err.is_null() {
@@ -333,6 +350,7 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
             if (caps.any { c => c == js("virtual_camera_status") }) { ask(mut m, mut out, "virtual_camera_status") }
             if m.sheet is .Settings { let g = m.set.page; page_calls(mut m, mut out, g) }
             if m.sheet is .Connect && m.connect_tab is .Accounts { ask_accounts(mut m, mut out) }
+            features_hello(mut m, mut out)
         }
         "chat_read" => chat_page(mut m, mut out, result)
         "projector_list" | "projector_close" => projector_list(mut m, result)
@@ -419,9 +437,13 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
                 m.template = m.installing.clone()
                 m.installing = ""
                 m.sheet = .None
-                apply_setup(mut m, result)
+                if isocast.proto.get(result, "setup").is_object() {
+                    apply_setup(mut m, result)
+                }
                 rebase_draft(mut m)
-                m.note = "Using the ${m.collection} template"
+                let col_label = isocast.proto.text(result, "collection", m.collection)
+                m.note = "Using the $col_label template"
+                wonder(mut m, mut out, "library", no_params())
                 ask(mut m, mut out, "status")
             }
             if method == "history_undo" { m.template = ""; m.undid = true; m.note = "Undone" }
@@ -439,11 +461,12 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
 priv const REPLAY_SAVED: str = "Replay saved"
 
 priv fn on_event(mut m: Model, mut out: Vec<Cmd>, p: std.json.Value) {
+    if features_event(mut m, mut out, p) { return }
     if chat_event(p) is .Some(e) { let _ = m.hub.push(e); sync_chat(mut m); return }
     let kind = isocast.proto.text(p, "type", "")
     // The 10 Hz status event only carries recording progress. State edges arrive
     // separately, and the window asks for the numbers once a second.
-    if kind == "status" && isocast.proto.get(p, "live").is_object() { return }
+    if kind == "levels" || kind == "refused" || (kind == "status" && isocast.proto.get(p, "live").is_object()) { return }
     if kind == "projectors" { projector_list(mut m, p); return }
     // It names the platform and nothing else; who's signed in is for this window to ask.
     if kind == "account" { m.account_told = true; ask_accounts(mut m, mut out); return }
@@ -457,7 +480,7 @@ priv fn on_event(mut m: Model, mut out: Vec<Cmd>, p: std.json.Value) {
         if kind == "remote_heartbeat" { return }
         // Events lack a window id. Check the current window before removing its code.
         if kind == "remote_paired" || kind == "remote_disabled" { ask(mut m, mut out, "remote_status") }
-        ask(mut m, mut out, "remote_clients")
+        if !m.remote_engine || m.sheet is .Connect { ask(mut m, mut out, "remote_clients") }
         return
     }
     if kind == "hotkey_fired" {
@@ -483,7 +506,8 @@ priv fn on_event(mut m: Model, mut out: Vec<Cmd>, p: std.json.Value) {
     } else if kind == "virtual_camera" {
         let cam = isocast.proto.get(p, "camera")
         if cam.is_object() { learn(mut m, "virtual_camera_status", cam) }
-    } else if kind.starts_with("cue_") { ask(mut m, mut out, "cue_list") }
+    } else if kind == "library_changed" { wonder(mut m, mut out, "library", no_params()) }
+    else if kind.starts_with("cue_") || kind == "cues_changed" { ask(mut m, mut out, "cue_list") }
     ask(mut m, mut out, "status")
 }
 
@@ -823,6 +847,7 @@ priv fn trail(mut points: Vec<f32>, x: f32) {
 
 /// Scenes, sources, projectors and the advisor from a `get` reply.
 pub fn apply_setup(mut m: Model, result: std.json.Value) {
+    m.propsx.raw_stale = false
     let setup = if isocast.proto.get(result, "setup").is_object() { isocast.proto.get(result, "setup") } else { result.clone() }
     apply_show(mut m, setup)
     sync_projectors(mut m)

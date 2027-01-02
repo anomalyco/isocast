@@ -197,7 +197,7 @@ priv fn install(mut c: Controller, mut out: Outcome, caller: isocast.proto.Calle
         // Layer composition and mix controls can change without replacing
         // the running video devices, writer, clock or encoder configuration.
         let allowed = c.setup.raw.clone()
-        let mask = isocast.proto.object([("sources", .Null), ("scenes", .Null), ("cover", .Null), ("chat", .Null), ("audio", isocast.proto.object([("alerts", .Null), ("monitoring_device", .Null), ("pan_law", .Null)])), ("governor", .Null),
+        let mask = isocast.proto.object([("sources", .Null), ("scenes", .Null), ("cover", .Null), ("chat", .Null), ("developer", .Null), ("audio", isocast.proto.object([("alerts", .Null), ("monitoring_device", .Null), ("pan_law", .Null)])), ("governor", .Null),
             ("recording", isocast.proto.object([("program", isocast.proto.object([("audio", .Null)]))]))])
         let prior = isocast.proto.setup_result(c.setup)
         let next = isocast.proto.setup_result(setup)
@@ -235,6 +235,14 @@ priv fn install(mut c: Controller, mut out: Outcome, caller: isocast.proto.Calle
     }
     c.preview = setup.preview_scene.clone()
     c.failovers = source_failovers(setup)
+    let next_dev = debug_from_setup(setup)
+    if next_dev.enabled != c.debug.enabled || next_dev.auto_off_hours != c.debug.auto_off_hours {
+        let since = if next_dev.enabled { c.debug.since_ms } else { 0u64 }
+        let until = if !next_dev.enabled || next_dev.auto_off_hours == 0 || since == 0 { 0u64 }
+            else { since.saturating_add(next_dev.auto_off_hours.saturating_mul(3600000)) }
+        c.debug = Debug { enabled: next_dev.enabled, auto_off_hours: next_dev.auto_off_hours, since_ms: since, until_ms: until }
+        out.effects.push(.SetDebug(c.debug))
+    }
     c.setup = setup.clone()
     if is_streaming(c) && !c.vod && c.setup.stream.service == "twitch" && (c.setup.sources.any { src => !src.vod }) {
         emit(c, mut out, "warning", isocast.proto.object([("message", isocast.proto.string("Excluded audio IS going into the VOD until the next stream start"))]))
@@ -437,12 +445,30 @@ priv fn watch(mut c: Controller, req: isocast.proto.Request) -> std.json.Value f
 
 priv fn debug_set(mut c: Controller, mut out: Outcome, params: std.json.Value, ms: u64) -> std.json.Value fails { isocast.proto.RpcError } {
     let enabled = isocast.proto.get(params, "enabled")
+    let raw_hours = isocast.proto.get(params, "auto_off_hours")
+    if enabled.is_null() && raw_hours.is_null() {
+        fail isocast.proto.invalid("params: give enabled (true or false), auto_off_hours (0 for never), or both")
+    }
     if !enabled.is_null() && !enabled.is_bool() { fail isocast.proto.invalid("enabled: expected true or false") }
     let hours = isocast.proto.number(params, "auto_off_hours", c.debug.auto_off_hours)
+    if hours > MAX_AUTO_OFF_HOURS {
+        fail isocast.proto.invalid("auto_off_hours: $hours is over the maximum $MAX_AUTO_OFF_HOURS (use 0 to keep developer mode on until turned off)")
+    }
     let on = enabled.as_bool() ?? c.debug.enabled
-    c.debug = Debug { enabled: on, auto_off_hours: hours,
-        until_ms: if hours == 0 || !on { 0 } else { ms.saturating_add(hours.saturating_mul(3600000)) } }
-    c.setup.raw = isocast.proto.merge_patch(c.setup.raw, isocast.proto.object([("developer", isocast.proto.object([("enabled", isocast.proto.value(on))]))]))
+    let prev_dev = isocast.proto.get(c.setup.raw, "developer")
+    let since = if !on { 0u64 } else if enabled.as_bool() == .Some(true) || c.debug.since_ms == 0 { ms } else { c.debug.since_ms }
+    let until = if hours == 0 || !on || since == 0 { 0u64 } else { since.saturating_add(hours.saturating_mul(3600000)) }
+    c.debug = Debug { enabled: on, auto_off_hours: hours, since_ms: since, until_ms: until }
+    let next_dev = isocast.proto.object([
+        ("enabled", isocast.proto.value(on)),
+        ("auto_off_hours", isocast.proto.value(hours)),
+    ])
+    c.setup.raw = isocast.proto.merge_patch(c.setup.raw, isocast.proto.object([("developer", next_dev.clone())]))
+    if prev_dev != next_dev {
+        if c.revision < std.u64.MAX { c.revision += 1 }
+        out.effects.push(.SaveSetupAtomic { revision: c.revision, json: isocast.proto.setup_json(c.setup) })
+        emit(c, mut out, "setup_changed", isocast.proto.object([("revision", isocast.proto.value(c.revision))]))
+    }
     out.effects.push(.SetDebug(c.debug))
     debug_status(c)
 }

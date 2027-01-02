@@ -363,7 +363,7 @@ static int digit(char c) {
     if (c>='A' && c<='F') return c-'A'+10;
     return -1;
 }
-static bool message(Feed *f,const char *line,bool covered) {
+static bool message(Feed *f,const char *line,bool covered,bool hide_covered) {
     if (!f->offered) {
         char check[80];
         snprintf(check,sizeof check,"\"service\":\"isocast-ring-%lu\"",f->pid);
@@ -374,7 +374,9 @@ static bool message(Feed *f,const char *line,bool covered) {
     if (!number(line,"\"generation\":",&gen) || !gen) return false;
     if (!strncmp(line,"{\"frame\":",9)) {
         if (gen!=f->generation || !number(line,"\"slot\":",&i) || i>=f->count || !f->ready) return false;
-        return show(f,(UINT)i,covered);
+        bool frame_cov=hide_covered && strstr(line,"\"covered\":true")!=NULL;
+        if (frame_cov) f->showing=false;
+        return show(f,(UINT)i,covered || frame_cov);
     }
     if (strncmp(line,"{\"ring\":",8) || !number(line,"\"width\":",&w) || !number(line,"\"height\":",&h) ||
         !number(line,"\"slots\":",&i) || i<2 || i>MAX_SLOTS || !w || !h || w>8192 || h>8192 || w*h*i>67108864)
@@ -392,7 +394,7 @@ static bool message(Feed *f,const char *line,bool covered) {
     f->deadline=GetTickCount64()+1500;
     return true;
 }
-static bool pump(Feed *f,const Request *r) {
+static bool pump(Feed *f,const Request *r,bool hide_covered) {
     if (!f->pipe) {
         f->pipe=ish_channel(r->socket,strlen(r->socket),0,&f->pid);
         if (!f->pipe) return false;
@@ -418,14 +420,14 @@ static bool pump(Feed *f,const Request *r) {
             continue;
         }
         *nl=0;
-        if (!message(f,f->buf,r->covered)) return false;
+        if (!message(f,f->buf,r->covered,hide_covered)) return false;
         size_t len=(size_t)(nl+1-f->buf);
         f->used-=len;
         memmove(f->buf,nl+1,f->used);
     }
     return true;
 }
-static void update_feed(Feed *f,const Request *r) {
+static void update_feed(Feed *f,const Request *r,bool hide_covered) {
     if (f->revision!=r->revision) {
         disconnect(f);
         f->revision=r->revision;
@@ -436,7 +438,7 @@ static void update_feed(Feed *f,const Request *r) {
         f->blackout=r->blackout;
     }
     if (!r->socket[0] || GetTickCount64()<f->retry) return;
-    if (!pump(f,r)) {
+    if (!pump(f,r,hide_covered)) {
         disconnect(f);
         f->backoff=f->backoff?min(3000,2*f->backoff):100;
         f->retry=GetTickCount64()+f->backoff;
@@ -611,7 +613,7 @@ static DWORD WINAPI paint(void *unused) {
         AcquireSRWLockShared(&guard);
         Scene s=pending;
         ReleaseSRWLockShared(&guard);
-        for (unsigned i=0;i<3;i++) update_feed(&feeds[i],&s.request[i]);
+        for (unsigned i=0;i<3;i++) update_feed(&feeds[i],&s.request[i],i!=1);
         RECT win;
         if (!GetClientRect(g.window,&win)) break;
         if (IsIconic(g.window) || win.right<=0 || win.bottom<=0 || !resize(win.right,win.bottom)) continue;
