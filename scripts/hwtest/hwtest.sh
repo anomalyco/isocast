@@ -35,7 +35,7 @@ hwtest() {
     trap 'trap "" INT HUP TERM QUIT; exit 130' INT HUP TERM QUIT
     echo 'Downloading Isocast edge (@COMMIT@)...' >&2
     curl -q -fsSL --connect-timeout 45 --max-time 900 --speed-limit 1 --speed-time 45 \
-        --retry 3 --retry-max-time 900 --retry-all-errors -o "$kit/kit.tgz" "$base/$archive" </dev/null &
+        --retry 3 --retry-max-time 900 -o "$kit/kit.tgz" "$base/$archive" </dev/null &
     child=$!
     wait "$child"
     child=
