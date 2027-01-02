@@ -74,9 +74,115 @@ pub fn is_keyed_list(field: str, rows: [std.json.Value]) -> bool {
     rows.len > 0 && (rows.all { row => list_key_opt(field, row).is_some() })
 }
 
+/// First-match index over a slot array of keyed JSON rows. Preserves exact
+/// insertion order across removals and duplicate keys without shifting slots.
+pub struct KeyedIndex {
+    priv head: std.BTreeMap<str, u64>,
+    priv tail: std.BTreeMap<str, u64>,
+    priv next_dup: Vec<Option<u64>>,
+}
+
+pub fn keyed_index_new() -> KeyedIndex {
+    KeyedIndex {
+        head: std.BTreeMap.new<str, u64>(),
+        tail: std.BTreeMap.new<str, u64>(),
+        next_dup: [],
+    }
+}
+
+pub fn keyed_index_push(mut idx: KeyedIndex, key: str) -> u64 {
+    let slot = idx.next_dup.len()
+    idx.next_dup.push(.None)
+    if idx.tail.get_cloned(key) is .Some(t) {
+        idx.next_dup[t] = .Some(slot)
+        let _ = idx.tail.insert(key.clone(), slot)
+    } else {
+        let _ = idx.head.insert(key.clone(), slot)
+        let _ = idx.tail.insert(key.clone(), slot)
+    }
+    slot
+}
+
+pub fn keyed_index_first(idx: KeyedIndex, key: str) -> Option<u64> {
+    idx.head.get_cloned(key)
+}
+
+pub fn keyed_index_pop_first(mut idx: KeyedIndex, key: str) -> Option<u64> {
+    let .Some(h) = idx.head.get_cloned(key) else { return .None }
+    let nxt = idx.next_dup[h]
+    idx.next_dup[h] = .None
+    if nxt is .Some(n) {
+        let _ = idx.head.insert(key.clone(), n)
+    } else {
+        let _ = idx.head.remove(key)
+        let _ = idx.tail.remove(key)
+    }
+    .Some(h)
+}
+
+/// Moves `slot` (currently the first slot for `old_key`) to `new_key`, keeping
+/// `new_key`'s duplicate chain sorted by slot index.
+pub fn keyed_index_rekey_first(mut idx: KeyedIndex, old_key: str, slot: u64, new_key: Option<str>) {
+    let _ = keyed_index_pop_first(mut idx, old_key)
+    let .Some(nk) = new_key else { return }
+    let .Some(h) = idx.head.get_cloned(nk) else {
+        let _ = idx.head.insert(nk.clone(), slot)
+        let _ = idx.tail.insert(nk.clone(), slot)
+        return
+    }
+    if slot < h {
+        idx.next_dup[slot] = .Some(h)
+        let _ = idx.head.insert(nk.clone(), slot)
+        return
+    }
+    if idx.tail.get_cloned(nk) is .Some(t) && slot > t {
+        idx.next_dup[t] = .Some(slot)
+        let _ = idx.tail.insert(nk.clone(), slot)
+        return
+    }
+    let prev = h
+    while idx.next_dup[prev] is .Some(cur) && cur < slot {
+        prev = cur
+    }
+    idx.next_dup[slot] = idx.next_dup[prev]
+    idx.next_dup[prev] = .Some(slot)
+}
+
+/// Whether merging `item` onto an existing row can change its `list_key_opt`
+/// by clearing or replacing a higher-priority key field with a non-string.
+pub fn patch_row_may_rekey(field: str, item: std.json.Value) -> bool {
+    if field == "display_outputs" || !item.is_object() { return false }
+    for k in ["id", "source", "scene"] {
+        if item.get_view(k) is .Some(v) && !v.is_str() { return true }
+    }
+    false
+}
+
+/// Collects every row's key when `v` is an array of all-keyed rows (returns
+/// `.Some([])` for an empty array and `.None` if any row is unkeyed).
+pub fn collect_list_keys(field: str, v: std.json.Value) -> Option<Vec<str>> {
+    let .List { items: xs } = v else { return .None }
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        let .Some(k) = list_key_opt(field, xs.get(i)) else { return .None }
+        out.push(k)
+    }
+    .Some(out)
+}
+
+priv struct MissingDiag {
+    limit: u64 = 0,
+    budget: u64 = 0,
+    out: Vec<Problem> = [],
+}
+
+priv fn diag_active(d: MissingDiag, depth: u64) -> bool {
+    d.limit > 0 && d.out.len() < d.limit && d.budget > 0 && depth <= MAX_MISSING_DEPTH
+}
+
 /// Strips `null` object members recursively, recursing into array elements
 /// while keeping `null` array entries themselves intact (matches `change.rs::strip_nulls`).
-priv fn strip_nulls(v: std.json.Value) -> std.json.Value {
+pub fn strip_nulls(v: std.json.Value) -> std.json.Value {
     if v is .Object { keys, values } {
         let out = std.json.object()
         for i in 0..keys.len() {
@@ -87,9 +193,9 @@ priv fn strip_nulls(v: std.json.Value) -> std.json.Value {
         return out.finish()
     }
     if v is .List { items: xs } {
-        let out: Vec<std.json.Value> = []
+        let out = std.buf.new<std.json.Value>()
         for i in 0..xs.len() { out.push(strip_nulls(xs.get(i))) }
-        return array(out)
+        return .List { items: out }
     }
     v.clone()
 }
@@ -97,32 +203,27 @@ priv fn strip_nulls(v: std.json.Value) -> std.json.Value {
 /// Merges a patch value for an omitted object field or newly inserted keyed
 /// item: treats absent keyed arrays as `[]` so `{"id": "x", "remove": true}`
 /// never inserts a tombstone, and strips `null` object fields recursively.
-priv fn merge_absent_at(v: std.json.Value, field: str) -> std.json.Value {
-    if v.is_object() { return setup_patch_at(object([]), v, "") }
-    if v.is_array() {
-        let xs = items(v)
-        if is_keyed_list(field, xs) { return array(merge_by_id([], xs, field)) }
+priv fn merge_absent_step(
+    v: std.json.Value, field: str, path: str, depth: u64,
+    need_value: bool, mut diag: MissingDiag,
+) -> std.json.Value {
+    if !need_value && !diag_active(diag, depth) { return .Null }
+    if v.is_object() {
+        return patch_step(object([]), v, "", path, depth, need_value, mut diag)
     }
-    strip_nulls(v)
+    if v is .List { items: xs } {
+        if xs.len() > 0 && collect_list_keys(field, v) is .Some(p_keys) {
+            return merge_keyed_list_step(array([]), [], v, p_keys, field, path, depth, need_value, mut diag)
+        }
+        return if need_value { strip_nulls(v) } else { .Null }
+    }
+    if need_value { v.clone() } else { .Null }
 }
 
-priv fn merge_by_id(doc: [std.json.Value], patch: [std.json.Value], field: str) -> Vec<std.json.Value> {
-    let out: Vec<std.json.Value> = [x.clone() for x in doc]
-    for item in patch {
-        let id = list_key_opt(field, item)
-        let remove = flag(item, "remove", false)
-        let pos = out.find_index { existing => list_key_opt(field, existing) == id }
-        if pos is .Some(i) {
-            if remove { let _ = out.remove(i) ?? .Null }
-            else {
-                let next = setup_patch_at(out[i], item, "")
-                out[i] = next
-            }
-        } else if !remove {
-            out.push(merge_absent_at(item, ""))
-        }
-    }
-    out
+/// Merges a patch value for an omitted object field or newly inserted keyed row.
+pub fn merge_absent(v: std.json.Value, field: str) -> std.json.Value {
+    let diag = MissingDiag {}
+    merge_absent_step(v, field, "", 0, true, mut diag)
 }
 
 /// Unmodified RFC 7386: null removes a member; arrays replace wholesale.
@@ -143,50 +244,6 @@ pub fn merge_patch(base: std.json.Value, patch: std.json.Value) -> std.json.Valu
     out.finish()
 }
 
-priv fn setup_patch_at(base: std.json.Value, patch: std.json.Value, field: str) -> std.json.Value {
-    if base is .Object { keys: old, values: vals } && patch is .Object { keys, values } {
-        let kind_changed = base.get_view("kind") is .Some(okv) && okv.as_str() is .Some(ok)
-            && patch.get_view("kind") is .Some(nkv) && nkv.as_str() is .Some(nk) && ok != nk
-        let out = std.json.object()
-        for i in 0..old.len() {
-            let k = old.get(i)
-            if kind_changed && !in_kind_envelope(k) { continue }
-            if patch.get_view(k).is_none() { out.push(k, vals.get(i)) }
-        }
-        for i in 0..keys.len() {
-            let k = keys.get(i)
-            let v = values.get(i)
-            if v.is_null() { continue }
-            let kept = (!kind_changed || in_kind_envelope(k)) && base.get_view(k).is_some()
-            let merged = if kept { setup_patch_at(get(base, k), v, k) } else { merge_absent_at(v, k) }
-            out.push(k, merged)
-        }
-        return out.finish()
-    }
-    if base.is_array() && patch.is_array() {
-        let doc = items(base)
-        let changes = items(patch)
-        if is_keyed_list(field, changes) && (doc.is_empty() || is_keyed_list(field, doc)) {
-            return array(merge_by_id(doc, changes, field))
-        }
-        return array([strip_nulls(x) for x in changes])
-    }
-    strip_nulls(patch)
-}
-
-/// The Isocast setup patch dialect, matching Rust's `change.rs::merge_patch`:
-/// RFC 7386 on objects (dropping non-envelope fields when `kind` changes),
-/// keyed merge on any array where `patch` is non-empty and all-keyed and `base`
-/// is empty or all-keyed (`canvas_id` for Blood-only `display_outputs`, else
-/// `id`, `source`, `scene`, or `kind`), `merge_absent` on omitted object fields
-/// and newly inserted keyed items, and recursive `null` stripping on object
-/// fields (keeping `null` array elements). Empty arrays clear the list; unkeyed
-/// arrays replace wholesale. Legacy `audio.vod` is normalized to
-/// `audio.leave_out_of_vod` on each side before merging.
-pub fn setup_patch(base: std.json.Value, patch: std.json.Value) -> std.json.Value {
-    setup_patch_at(normalize_setup_vod(base), normalize_setup_vod(patch), "")
-}
-
 priv fn join_path_capped(path: str, key: str) -> str {
     if path.len() >= MAX_MISSING_PATH_BYTES { return path.clone() }
     let seg = cap_utf8(key, MAX_MISSING_KEY_BYTES)
@@ -199,11 +256,15 @@ priv fn last_segment(path: str) -> str {
     if parts.is_empty() { path.clone() } else { parts[parts.len() - 1].clone() }
 }
 
-priv fn format_shown_keys(field: str, current: [std.json.Value]) -> str {
+priv fn format_shown_slot_keys(slot_keys: [Option<str>], alive: [bool], mut first_alive: u64) -> str {
+    while first_alive < alive.len && !alive[first_alive] {
+        first_alive += 1
+    }
     let shown = ""
     let count = 0u64
-    for v in current {
-        let .Some(k) = list_key_opt(field, v) else { continue }
+    for i in first_alive..alive.len {
+        if !alive[i] { continue }
+        let .Some(k) = slot_keys[i] else { continue }
         if count >= MAX_MISSING_SHOWN_KEYS || shown.len() >= MAX_MISSING_SHOWN_BYTES {
             shown.push(", ...")
             break
@@ -216,79 +277,202 @@ priv fn format_shown_keys(field: str, current: [std.json.Value]) -> str {
     if count == 0 { "none" } else { shown }
 }
 
-priv fn missing_removals_into(
-    doc: std.json.Value, patch: std.json.Value, path: str, field: str,
-    depth: u64, limit: u64, mut budget: u64, mut out: Vec<Problem>,
-) {
-    if out.len() >= limit || budget == 0 || depth > MAX_MISSING_DEPTH { return }
-    if doc.is_object() && patch is .Object { keys, values } {
+priv fn merge_keyed_list_step(
+    base: std.json.Value, d_keys: [str], patch: std.json.Value, p_keys: [str],
+    field: str, path: str, depth: u64, need_value: bool, mut diag: MissingDiag,
+) -> std.json.Value {
+    let .List { items: dxs } = base else { return .Null }
+    let .List { items: pxs } = patch else { return .Null }
+    let track_diag = diag_active(diag, depth)
+    let cap = dxs.len().saturating_add(pxs.len())
+    let slots: Vec<std.json.Value> = Vec.with_capacity(cap)
+    let alive: Vec<bool> = Vec.with_capacity(cap)
+    let slot_keys: Vec<Option<str>> = if track_diag { Vec.with_capacity(cap) } else { [] }
+    let idx = keyed_index_new()
+    for i in 0..dxs.len() {
+        let dk = d_keys[i]
+        let _ = keyed_index_push(mut idx, dk)
+        slots.push(dxs.get(i).clone())
+        alive.push(true)
+        if track_diag { slot_keys.push(.Some(dk.clone())) }
+    }
+    // When only diagnostics are requested, build an evolved row value only if
+    // a later entry in the same patch array can revisit that row.
+    let last_idx = std.BTreeMap.new<str, u64>()
+    if !need_value && pxs.len() > 1 {
+        for i in 0..pxs.len() {
+            let _ = last_idx.insert(p_keys[i].clone(), i)
+        }
+    }
+    let first_alive = 0u64
+    let p_path = ""
+    let list_name = ""
+    let have_labels = false
+    for j in 0..pxs.len() {
+        let d_on = track_diag && diag_active(diag, depth)
+        if !need_value && !d_on { break }
+        let item = pxs.get(j)
+        let id = p_keys[j]
+        let remove = flag(item, "remove", false)
+        let pos = keyed_index_first(idx, id)
+        if pos is .Some(i) {
+            if remove {
+                let _ = keyed_index_pop_first(mut idx, id)
+                alive[i] = false
+                slots[i] = .Null
+            } else {
+                let row_need = need_value || (last_idx.get_cloned(id) ?? j) > j || patch_row_may_rekey(field, item)
+                let child_path = if d_on { join_path_capped(path, id) } else { "" }
+                let next = patch_step(slots[i], item, "", child_path, depth + 1, row_need, mut diag)
+                if row_need {
+                    let nk = list_key_opt(field, next)
+                    if nk != .Some(id.clone()) {
+                        keyed_index_rekey_first(mut idx, id, i, nk)
+                        if track_diag { slot_keys[i] = nk }
+                    }
+                    slots[i] = next
+                }
+            }
+        } else if remove {
+            if d_on {
+                if !have_labels {
+                    p_path = cap_utf8(path, MAX_MISSING_PATH_BYTES)
+                    list_name = if !field.is_empty() { cap_utf8(field, MAX_MISSING_KEY_BYTES) } else { cap_utf8(last_segment(p_path), MAX_MISSING_KEY_BYTES) }
+                    have_labels = true
+                }
+                let shown = format_shown_slot_keys(slot_keys, alive, mut first_alive)
+                let quoted = std.json.encode(cap_utf8(id, MAX_MISSING_KEY_BYTES))
+                let msg = "there is no $quoted to remove; $list_name: $shown"
+                let fix = "use an existing $list_name id or drop the remove entry"
+                let cost = p_path.len() + msg.len() + fix.len()
+                if cost > diag.budget && !diag.out.is_empty() {
+                    diag.budget = 0
+                } else {
+                    diag.budget = diag.budget.saturating_sub(cost)
+                    diag.out.push(Problem { path: p_path.clone(), severity: "error", message: msg, fix })
+                }
+            }
+        } else {
+            let row_need = need_value || (last_idx.get_cloned(id) ?? j) > j
+            let child_path = if d_on { join_path_capped(path, id) } else { "" }
+            let next = patch_step(object([]), item, "", child_path, depth + 1, row_need, mut diag)
+            if need_value || (d_on && j + 1 < pxs.len()) {
+                let _ = keyed_index_push(mut idx, id)
+                slots.push(if row_need { next } else { .Null })
+                alive.push(true)
+                if track_diag { slot_keys.push(.Some(id.clone())) }
+            }
+        }
+    }
+    if !need_value { return .Null }
+    let out = std.buf.new<std.json.Value>()
+    for i in 0..slots.len() {
+        if alive[i] { out.push(std.mem.replace(mut slots[i], .Null)) }
+    }
+    .List { items: out }
+}
+
+/// Single-pass setup-patch merge and optional `missing_removals` collection.
+priv fn patch_step(
+    base: std.json.Value, patch: std.json.Value, field: str, path: str,
+    depth: u64, need_value: bool, mut diag: MissingDiag,
+) -> std.json.Value {
+    let d_on = diag_active(diag, depth)
+    if !need_value && !d_on { return .Null }
+    if base is .Object { keys: old, values: vals } && patch is .Object { keys, values } {
+        let kind_changed = need_value
+            && base.get_view("kind") is .Some(okv) && okv.as_str() is .Some(ok)
+            && patch.get_view("kind") is .Some(nkv) && nkv.as_str() is .Some(nk) && ok != nk
+        let use_idx = old.len() > 16 && keys.len() > 16
+        let base_idx = if use_idx { object_key_index(base) } else { std.BTreeMap.new<str, u64>() }
+        let out = std.json.object()
+        if need_value {
+            let patch_idx = if use_idx { object_key_index(patch) } else { std.BTreeMap.new<str, u64>() }
+            for i in 0..old.len() {
+                let k = old.get(i)
+                if kind_changed && !in_kind_envelope(k) { continue }
+                let in_patch = if use_idx { patch_idx.get_cloned(k).is_some() } else { patch.get_view(k).is_some() }
+                if !in_patch { out.push(k, vals.get(i)) }
+            }
+        }
         for i in 0..keys.len() {
-            if out.len() >= limit || budget == 0 { return }
+            let cur_d = d_on && diag_active(diag, depth)
+            if !need_value && !cur_d { break }
             let k = keys.get(i)
             let v = values.get(i)
             if v.is_null() { continue }
-            let next_path = join_path_capped(path, k)
-            if doc.get_view(k).is_some() {
-                missing_removals_into(get(doc, k), v, next_path, k, depth + 1, limit, mut budget, mut out)
-            } else if v.is_array() {
-                missing_removals_into(array([]), v, next_path, k, depth + 1, limit, mut budget, mut out)
-            } else if v.is_object() {
-                missing_removals_into(object([]), v, next_path, k, depth + 1, limit, mut budget, mut out)
-            }
-        }
-        return
-    }
-    if doc.is_array() && patch.is_array() {
-        let d = items(doc)
-        let p = items(patch)
-        if !is_keyed_list(field, p) || (!d.is_empty() && !is_keyed_list(field, d)) { return }
-        let current = d
-        let p_path = cap_utf8(path, MAX_MISSING_PATH_BYTES)
-        let list = if !field.is_empty() { cap_utf8(field, MAX_MISSING_KEY_BYTES) } else { cap_utf8(last_segment(p_path), MAX_MISSING_KEY_BYTES) }
-        for item in p {
-            if out.len() >= limit || budget == 0 { return }
-            let id = list_key_opt(field, item) ?? ""
-            let remove = flag(item, "remove", false)
-            let pos = current.find_index { existing => list_key_opt(field, existing) == .Some(id.clone()) }
-            if pos is .Some(i) {
-                if remove {
-                    let _ = current.remove(i) ?? .Null
-                } else {
-                    missing_removals_into(current[i], item, join_path_capped(path, id), "", depth + 1, limit, mut budget, mut out)
-                    if p.len() > 1 && out.len() < limit && budget > 0 {
-                        let next = setup_patch_at(current[i], item, "")
-                        current[i] = next
-                    }
-                }
-            } else if remove {
-                let shown = format_shown_keys(field, current)
-                let quoted = std.json.encode(cap_utf8(id, MAX_MISSING_KEY_BYTES))
-                let msg = "there is no $quoted to remove; $list: $shown"
-                let fix = "use an existing $list id or drop the remove entry"
-                let cost = p_path.len() + msg.len() + fix.len()
-                if cost > budget && !out.is_empty() { budget = 0; return }
-                budget = budget.saturating_sub(cost)
-                out.push(Problem { path: p_path.clone(), severity: "error", message: msg, fix })
+            let next_path = if cur_d { join_path_capped(path, k) } else { "" }
+            let base_pos: Option<u64> = if use_idx {
+                base_idx.get_cloned(k)
             } else {
-                missing_removals_into(object([]), item, join_path_capped(path, id), "", depth + 1, limit, mut budget, mut out)
-                if p.len() > 1 && out.len() < limit && budget > 0 {
-                    current.push(merge_absent_at(item, ""))
+                let found: Option<u64> = .None
+                for bi in 0..old.len() {
+                    if old.get(bi) == k { found = .Some(bi) }
                 }
+                found
+            }
+            if base_pos is .Some(bi) {
+                let bv = vals.get(bi)
+                if kind_changed && !in_kind_envelope(k) {
+                    // Match Rust's missing_removals, which checks against the
+                    // prior object member even when a kind change drops it.
+                    if cur_d {
+                        let _ = patch_step(bv, v, k, next_path, depth + 1, false, mut diag)
+                    }
+                    let off = MissingDiag {}
+                    out.push(k, merge_absent_step(v, k, "", depth + 1, true, mut off))
+                } else {
+                    let merged = patch_step(bv, v, k, next_path, depth + 1, need_value, mut diag)
+                    if need_value { out.push(k, merged) }
+                }
+            } else {
+                let merged = merge_absent_step(v, k, next_path, depth + 1, need_value, mut diag)
+                if need_value { out.push(k, merged) }
             }
         }
+        return if need_value { out.finish() } else { .Null }
     }
+    if base is .List { .. } && patch is .List { items: pxs } {
+        if pxs.len() > 0 && collect_list_keys(field, patch) is .Some(p_keys) && collect_list_keys(field, base) is .Some(d_keys) {
+            return merge_keyed_list_step(base, d_keys, patch, p_keys, field, path, depth, need_value, mut diag)
+        }
+        return if need_value { strip_nulls(patch) } else { .Null }
+    }
+    if need_value { strip_nulls(patch) } else { .Null }
+}
+
+/// The Isocast setup patch dialect, matching Rust's `change.rs::merge_patch`:
+/// RFC 7386 on objects (dropping non-envelope fields when `kind` changes),
+/// keyed merge on any array where `patch` is non-empty and all-keyed and `base`
+/// is empty or all-keyed (`canvas_id` for Blood-only `display_outputs`, else
+/// `id`, `source`, `scene`, or `kind`), `merge_absent` on omitted object fields
+/// and newly inserted keyed items, and recursive `null` stripping on object
+/// fields (keeping `null` array elements). Empty arrays clear the list; unkeyed
+/// arrays replace wholesale. Legacy `audio.vod` is normalized to
+/// `audio.leave_out_of_vod` on each side before merging.
+pub fn setup_patch(base: std.json.Value, patch: std.json.Value) -> std.json.Value {
+    let diag = MissingDiag {}
+    patch_step(normalize_setup_vod(base), normalize_setup_vod(patch), "", "", 0, true, mut diag)
+}
+
+/// Merges `patch` onto `base` and collects up to `missing_limit` (clamped to
+/// `MAX_MISSING_REMOVALS`) missing-removal diagnostics in one pass.
+pub fn setup_patch_checked(base: std.json.Value, patch: std.json.Value, missing_limit: u64) -> (std.json.Value, Vec<Problem>) {
+    let cap = std.num.min(missing_limit, MAX_MISSING_REMOVALS)
+    let diag = MissingDiag { limit: cap, budget: MAX_MISSING_BYTES }
+    let merged = patch_step(normalize_setup_vod(base), normalize_setup_vod(patch), "", "", 0, true, mut diag)
+    (merged, diag.out)
 }
 
 /// Bounded `missing_removals`, stopping once `limit` (clamped to
 /// `MAX_MISSING_REMOVALS`) errors are found or the diagnostic byte budget is
 /// spent. Apply paths pass `1`.
 pub fn missing_removals_limit(base: std.json.Value, patch: std.json.Value, limit: u64) -> Vec<Problem> {
-    let out: Vec<Problem> = []
     let cap = std.num.min(limit, MAX_MISSING_REMOVALS)
-    if cap == 0 { return out }
-    let budget = MAX_MISSING_BYTES
-    missing_removals_into(base, patch, "", "", 0, cap, mut budget, mut out)
-    out
+    if cap == 0 { return [] }
+    let diag = MissingDiag { limit: cap, budget: MAX_MISSING_BYTES }
+    let _ = patch_step(base, patch, "", "", 0, false, mut diag)
+    diag.out
 }
 
 /// Items a patch removes (`{"id": "x", "remove": true}`) that are not in `base`,
@@ -331,14 +515,13 @@ pub fn replace_list_patch_for(field: str, old: [std.json.Value], next: [std.json
     if !is_keyed_list(field, next) || (old.len > 0 && !is_keyed_list(field, old)) {
         return array([x.clone() for x in next])
     }
-    let seen: Vec<str> = []
+    let seen = std.BTreeSet.new<str>()
     let same = next.len >= old.len
     if same {
         for i in 0..old.len {
             let ok = list_key_opt(field, old[i]) ?? ""
             let nk = list_key_opt(field, next[i]) ?? ""
-            if ok != nk || seen.contains(ok) { same = false; break }
-            seen.push(ok)
+            if ok != nk || !seen.insert(ok) { same = false; break }
         }
     }
     let out: Vec<std.json.Value> = []
@@ -521,4 +704,44 @@ test "setup_patch matches Rust change.rs for every keyed list, merge_absent, kin
     let total = 0u64
     for pr in many { total += pr.path.len() + pr.message.len() + pr.fix.len() }
     assert total <= MAX_MISSING_BYTES
+}
+
+test "setup_patch_checked indexes duplicates, rekeys, kind changes and nested groups" {
+    // Clearing or replacing a higher-priority key exposes the fallback key in slot order.
+    let rekey_base = parse_json(r#"{"items":[{"id":"a","source":"b","v":1},{"id":"b","v":2}]}"#)?
+    let rekey_patch = parse_json(r#"{"items":[{"id":null,"scene":"a","v":10},{"id":"b","v":20},{"id":"a","remove":true}]}"#)?
+    let (rk_doc, rk_miss) = setup_patch_checked(rekey_base, rekey_patch, MAX_MISSING_REMOVALS)
+    let rk_rows = items(get(rk_doc, "items"))
+    assert rk_rows.len() == 2 && number(rk_rows[0], "v", 0) == 20 && number(rk_rows[1], "v", 0) == 2
+    assert rk_miss.len() == 1 && rk_miss[0].message.contains("\"a\"")
+    // Non-string higher-priority key also rekeys.
+    let ns_patch = parse_json(r#"{"items":[{"id":7,"scene":"a","v":11},{"id":"b","v":22}]}"#)?
+    let ns_rows = items(get(setup_patch(rekey_base, ns_patch), "items"))
+    assert ns_rows.len() == 2 && number(ns_rows[0], "v", 0) == 22 && number(ns_rows[1], "v", 0) == 2
+    // Duplicate keys pop in first-match order and preserve surviving duplicates.
+    let dup_base = parse_json(r#"{"items":[{"id":"x","n":1},{"id":"y","n":2},{"id":"x","n":3},{"id":"x","n":4}]}"#)?
+    let dup_patch = parse_json(r#"{"items":[{"id":"x","remove":true},{"id":"x","n":30},{"id":"x","remove":true},{"id":"x","n":40}]}"#)?
+    let (dup_doc, dup_miss) = setup_patch_checked(dup_base, dup_patch, MAX_MISSING_REMOVALS)
+    let dup_rows = items(get(dup_doc, "items"))
+    assert dup_miss.is_empty() && dup_rows.len() == 2 && number(dup_rows[0], "n", 0) == 2 && number(dup_rows[1], "n", 0) == 40
+    // Kind change drops non-envelope fields in the merged result while still checking prior rows for missing_removals.
+    let kc_base = parse_json(r#"{"sources":[{"id":"s","kind":"a","extra":[{"id":"keep"}]}]}"#)?
+    let kc_patch = parse_json(r#"{"sources":[{"id":"s","kind":"b","extra":[{"id":"keep","remove":true},{"id":"gone","remove":true}]}]}"#)?
+    let (kc_doc, kc_miss) = setup_patch_checked(kc_base, kc_patch, MAX_MISSING_REMOVALS)
+    assert items(get(items(get(kc_doc, "sources"))[0], "extra")).is_empty()
+    assert kc_miss.len() == 1 && kc_miss[0].message.contains("\"gone\"")
+    assert missing_removals(kc_base, kc_patch).len() == 1
+    // Nested keyed groups with siblings merge and report missing removals in one pass.
+    let leaves: Vec<std.json.Value> = []
+    for i in 0..200u64 { leaves.push(object([("id", string("leaf-$i")), ("v", value(i))])) }
+    let rows = leaves
+    for d in 0..15u64 {
+        rows = [
+            object([("id", string("g-$d")), ("children", array(rows))]),
+            object([("id", string("pad-$d"))]),
+        ]
+    }
+    let nested = object([("scenes", array([object([("id", string("p")), ("items", array(rows))])]))])
+    let (ndoc, nmiss) = setup_patch_checked(object([]), nested, MAX_MISSING_REMOVALS)
+    assert nmiss.is_empty() && items(get(ndoc, "scenes")).len() == 1
 }

@@ -1,0 +1,1136 @@
+namespace isocastd_core
+
+// Whole-value URL scrubbing, late-seed re-normalization, and independent
+// positive-allowlist verification for structured report fields, setup diffs,
+// structured logs, and public issue triage JSON. Unlike the prose scanner,
+// these helpers treat the entire field value as one URL regardless of embedded
+// whitespace, control characters, quotes, or angle brackets.
+
+priv fn is_strict_report_url_key(low: str) -> bool {
+    if low is "url" | "uri" | "href" | "server" | "endpoint" | "tcurl" | "tc_url"
+        | "homepage" | "webhook" | "urls" | "uris" | "endpoints" | "servers" {
+        return true
+    }
+    low.ends_with("_url") || low.ends_with("_uri") || low.ends_with("_urls") || low.ends_with("_uris")
+}
+
+priv fn is_report_url_key(low: str) -> bool {
+    (low is "target" | "address" | "addresses" | "origin") || is_strict_report_url_key(low)
+}
+
+priv fn is_report_diff_value_key(low: str) -> bool {
+    low is "from" | "to" | "before" | "after"
+}
+
+priv fn is_ascii_digits_only(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn strip_trailing_bracket_indices(seg: str) -> str {
+    let end = seg.len()
+    while end > 0 && seg.byte(end - 1) == ']' {
+        let depth = 0u64
+        let j = end
+        let found = false
+        while j > 0 {
+            j -= 1
+            let b = seg.byte(j)
+            if b == ']' {
+                depth += 1
+            } else if b == '[' {
+                depth -= 1
+                if depth == 0 {
+                    end = j
+                    found = true
+                    break
+                }
+            }
+        }
+        if !found { break }
+    }
+    seg[0..end].clone()
+}
+
+priv fn report_diff_url_field_split(path: str, ignore_brackets: bool) -> (str, bool) {
+    let segs: Vec<str> = []
+    let n = path.len()
+    let i = 0u64
+    let start = 0u64
+    let brackets = 0u64
+    let unmatched = false
+    while i <= n {
+        let at_sep = if i == n {
+            true
+        } else {
+            let b = path.byte(i)
+            if !ignore_brackets && b == '[' { brackets += 1; false }
+            else if !ignore_brackets && b == ']' {
+                if brackets > 0 { brackets -= 1 } else { unmatched = true }
+                false
+            } else { (ignore_brackets || brackets == 0) && (b == '.' || b == '/') }
+        }
+        if at_sep {
+            if i > start { segs.push(path[start..i].clone()) }
+            start = i + 1
+        }
+        i += 1
+    }
+    if brackets != 0 { unmatched = true }
+    let idx = segs.len()
+    while idx > 0 {
+        idx -= 1
+        let seg = segs[idx]
+        if is_ascii_digits_only(seg) { continue }
+        let low_raw = std.text.ascii_lower_str(seg)
+        if is_report_url_key(low_raw) { return (low_raw, unmatched) }
+        let stripped = strip_trailing_bracket_indices(seg)
+        if stripped.is_empty() { continue }
+        let low = std.text.ascii_lower_str(stripped)
+        if is_report_url_key(low) { return (low, unmatched) }
+        return ("", unmatched)
+    }
+    ("", unmatched)
+}
+
+// Resolve a setup-diff `path` (e.g. `sources.overlay.url`, `sources[a.b].url`,
+// `sources.x.overlay[preview]_url`, `stream.destinations[0].server`,
+// `sources.x.endpoint_urls[0]`, `urls.0`, `/sources/0/url`, or a strict-mode
+// tagged `[hmac:...].url`) to its lowercased URL field key, or `""`.
+priv fn report_diff_url_field(path: str) -> str {
+    if path.is_empty() { return "" }
+    let (key, unmatched) = report_diff_url_field_split(path, false)
+    if !key.is_empty() || !unmatched { return key }
+    let (fallback, _) = report_diff_url_field_split(path, true)
+    fallback
+}
+
+priv fn has_report_diff_value(v: std.json.Value) -> bool {
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            if is_report_diff_value_key(std.text.ascii_lower_str(keys.get(i))) { return true }
+        }
+    }
+    false
+}
+
+// Append a fixed classification suffix to a strict-mode hashed diff path so
+// the independent verifier knows which diffs hold URLs without leaking the
+// original key name or guessing the type of non-URL diff values.
+priv fn strict_diff_url_path_tag(hashed: str, diff_url_key: str) -> str {
+    if diff_url_key == "server" { return "$hashed.server" }
+    if diff_url_key == "settings_url" { return "$hashed.settings_url" }
+    if is_strict_report_url_key(diff_url_key) { return "$hashed.url" }
+    "$hashed.target"
+}
+
+// Return `preferred` only when it does not collide with any known seed or
+// unsafe pattern; otherwise return `{}` (or `""` when `allow_empty` is true).
+priv fn safe_report_json_marker(rs: ReportSecrets, preferred: str, allow_empty: bool) -> str {
+    if !preferred.is_empty() && !contains_any_report_secret(rs, preferred) && report_unsafe(preferred).is_none() {
+        return preferred.clone()
+    }
+    if !contains_any_report_secret(rs, "{}") && report_unsafe("{}").is_none() {
+        return "{}"
+    }
+    if allow_empty { return "" }
+    "{}"
+}
+
+// Append a JSONL fallback marker line, dropping the record if the marker would
+// collide with a known seed.
+priv fn push_report_jsonl_marker(mut out: str, rs: ReportSecrets, preferred: str) {
+    if !preferred.is_empty() && !contains_any_report_secret(rs, preferred) && report_unsafe(preferred).is_none() {
+        out.push(preferred)
+        out.push("\n")
+    }
+}
+
+priv fn is_report_hmac_pseudonym(raw: str) -> bool {
+    // Exact "[hmac:" + 64 ASCII hex digits + "]".
+    if raw.len() != 71 || !raw.starts_with("[hmac:") || raw.byte(70) != ']' { return false }
+    for i in 6..70 {
+        if !std.text.is_ascii_hexdigit(raw.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn is_report_url_marker(raw: str) -> bool {
+    raw.is_empty() || raw == "[redacted]" || raw == "[private]"
+        || raw == "[nested value omitted]" || is_report_hmac_pseudonym(raw)
+}
+
+priv fn is_report_url_scheme(s: str) -> bool {
+    if s.is_empty() || s.len() > 32 { return false }
+    if !std.text.is_ascii_alpha(s.byte(0)) { return false }
+    for i in 1..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && !(b is '+' | '-' | '.') { return false }
+    }
+    true
+}
+
+priv fn is_report_special_scheme(low: str) -> bool {
+    low is "http" | "https" | "ws" | "wss" | "ftp"
+}
+
+priv fn starts_with_report_url_scheme_colon(s: str) -> bool {
+    let colon = s.find(":") ?? return false
+    if colon < 2 || colon > 12 { return false }
+    let low = std.text.ascii_lower_str(s[0..colon].clone())
+    low is "http" | "https" | "ws" | "wss" | "rtmp" | "rtmps" | "rtsp" | "rtsps"
+        | "srt" | "ftp" | "file" | "data" | "javascript" | "blob"
+}
+
+priv fn is_safe_report_ipv6_body(body: str) -> bool {
+    if body.len() < 2 || body.len() > 45 { return false }
+    let colons = 0u64
+    for i in 0..body.len() {
+        let b = body.byte(i)
+        if b == ':' {
+            colons += 1
+        } else if !std.text.is_ascii_hexdigit(b) && b != '.' {
+            return false
+        }
+    }
+    colons >= 2
+}
+
+priv fn is_safe_report_host_only(host: str) -> bool {
+    if host.is_empty() || host.len() > 255 { return false }
+    if host.byte(0) == '[' {
+        if host.len() < 4 || host.byte(host.len() - 1) != ']' { return false }
+        return is_safe_report_ipv6_body(host[1..(host.len() - 1)])
+    }
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '.' && b != '-' { return false }
+    }
+    true
+}
+
+priv fn is_safe_report_port(port: str) -> bool {
+    if port.is_empty() || port.len() > 5 { return false }
+    let val = 0u64
+    for i in 0..port.len() {
+        let b = port.byte(i)
+        if !std.text.is_ascii_digit(b) { return false }
+        val = val * 10 + (b - '0').to_u64()
+    }
+    val >= 1 && val <= 65535
+}
+
+priv fn split_safe_report_host_port(auth: str) -> Option<str> {
+    if auth.is_empty() || auth.len() > 262 { return .None }
+    if auth.byte(0) == '[' {
+        let close = auth.find("]") ?? return .None
+        let host = auth[0..(close + 1)].clone()
+        if !is_safe_report_host_only(host) { return .None }
+        if close + 1 == auth.len() { return .Some(host) }
+        if auth.byte(close + 1) != ':' { return .None }
+        if !is_safe_report_port(auth[(close + 2)..auth.len()]) { return .None }
+        return .Some(host)
+    }
+    if (try auth.find(":")) is .Ok(colon) {
+        let host = auth[0..colon].clone()
+        if !is_safe_report_host_only(host) { return .None }
+        if !is_safe_report_port(auth[(colon + 1)..auth.len()]) { return .None }
+        return .Some(host)
+    }
+    if is_safe_report_host_only(auth) { .Some(auth.clone()) } else { .None }
+}
+
+priv fn is_safe_report_host_port(auth: str) -> bool {
+    split_safe_report_host_port(auth).is_some()
+}
+
+priv fn is_safe_os_settings_url(raw: str) -> bool {
+    if raw.len() > 128 { return false }
+    if !raw.starts_with("ms-settings:") && !raw.starts_with("x-apple.systempreferences:") {
+        return false
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if !std.text.is_ascii_alnum(b) && !(b is '.' | '_' | ':' | '?' | '-') { return false }
+    }
+    true
+}
+
+// Preserve `WxH@fps` source summaries such as `1920x1080@60` or `1280x720@59.94`.
+priv fn is_safe_resolution_fps(raw: str) -> bool {
+    if raw.len() < 5 || raw.len() > 24 { return false }
+    let x = raw.find("x") ?? return false
+    let at = raw.find_from("@", x + 1) ?? return false
+    if x == 0 || x > 5 || at <= x + 1 || at - (x + 1) > 5 { return false }
+    if !is_ascii_digits_only(raw[0..x]) || !is_ascii_digits_only(raw[(x + 1)..at]) { return false }
+    let fps = raw[(at + 1)..raw.len()]
+    if (try fps.split_once(".")) is .Ok(p) {
+        return p.before.len() <= 4 && p.after.len() <= 3
+            && is_ascii_digits_only(p.before) && is_ascii_digits_only(p.after)
+    }
+    fps.len() <= 4 && is_ascii_digits_only(fps)
+}
+
+// Preserve CSS hex colors such as `#000000`, `#fff`, or `#112233ff`.
+priv fn is_safe_hex_color(raw: str) -> bool {
+    let n = raw.len()
+    if !(n is 4 | 5 | 7 | 9) || raw.byte(0) != '#' { return false }
+    for i in 1..n {
+        if !std.text.is_ascii_hexdigit(raw.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn is_safe_non_url_label(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > 128 { return false }
+    if is_safe_resolution_fps(raw) || is_safe_hex_color(raw) { return true }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 32 || b >= 127 { return false }
+        if b is ':' | '/' | '\\' | '@' | '?' | '#' | '=' | '%' | '<' | '>' | '"' | '\'' | ';' | '&' | ',' | '[' | ']' {
+            return false
+        }
+    }
+    true
+}
+
+// Source kinds whose summary `target` is a local path, device ID, or app name
+// rather than a URL (window is excluded because legacy summaries can append a
+// window title after `: `).
+priv fn is_non_url_target_kind(kind: str) -> bool {
+    kind is "media" | "slideshow" | "image"
+        | "camera" | "microphone" | "display" | "audio_output" | "audio_input"
+        | "application" | "application_audio"
+}
+
+priv fn is_safe_typed_target(kind: str, raw: str) -> bool {
+    if !is_non_url_target_kind(kind) || raw.is_empty() || raw.len() > 1024 { return false }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 32 || b == 127 { return false }
+        if b is '?' | '#' | '=' | '%' | '<' | '>' | '@' { return false }
+    }
+    let t = raw.trim()
+    if t.contains("://") || t.starts_with("//") || starts_with_report_url_scheme_colon(t) {
+        return false
+    }
+    true
+}
+
+// Trim leading/trailing ASCII whitespace and controls, and strip embedded ASCII
+// tab/LF/CR the same way URL parsers normalize input before splitting.
+priv fn normalize_report_url_input(raw: str) -> str {
+    let start = 0u64
+    let end = raw.len()
+    while start < end && (raw.byte(start) <= 32 || raw.byte(start) == 127) { start += 1 }
+    while end > start && (raw.byte(end - 1) <= 32 || raw.byte(end - 1) == 127) { end -= 1 }
+    let has_strip = for i in start..end {
+        let b = raw.byte(i)
+        if b == '\t' || b == '\n' || b == '\r' { break true }
+    } else { false }
+    if !has_strip { return raw[start..end].clone() }
+    let out = std.text.with_capacity(end - start)
+    let i = start
+    while i < end {
+        let b = raw.byte(i)
+        if b == '\t' || b == '\n' || b == '\r' {
+            i += 1
+        } else if b < 128 {
+            std.text.push_byte(mut out, b)
+            i += 1
+        } else {
+            let d = std.text.decode_char(raw, i)
+            out.push(raw[i..(i + d.len)])
+            i += d.len
+        }
+    }
+    out
+}
+
+priv fn format_scrubbed_authority_url(prefix: str, rest_in: str, special: bool, is_srt: bool) -> str {
+    let n = rest_in.len()
+    let start = 0u64
+    if special {
+        while start < n && (rest_in.byte(start) == '/' || rest_in.byte(start) == '\\') { start += 1 }
+    }
+    let cut = n
+    for k in start..n {
+        let b = rest_in.byte(k)
+        if b == '?' || (!is_srt && b == '#') { cut = k; break }
+    }
+    let slash = cut
+    for k in start..cut {
+        let b = rest_in.byte(k)
+        if b == '/' || (special && b == '\\') { slash = k; break }
+    }
+    let has_slash = slash < cut
+    let has_path = has_slash && slash + 1 < cut
+    let auth_start = start
+    for k in start..slash {
+        if rest_in.byte(k) == '@' { auth_start = k + 1 }
+    }
+    let host_port = rest_in[auth_start..slash].clone()
+    if !is_safe_report_host_port(host_port) { return "[redacted]" }
+    if has_path { return "$prefix$host_port/[redacted]" }
+    if has_slash { return "$prefix$host_port/" }
+    "$prefix$host_port"
+}
+
+// Scrub an entire structured field value as a single URL, removing userinfo,
+// query, fragment, and any non-empty path regardless of embedded delimiters.
+priv fn redact_whole_report_url(low: str, raw: str) -> str {
+    if is_report_url_marker(raw) { return raw.clone() }
+    let norm = normalize_report_url_input(raw)
+    if norm.is_empty() { return "" }
+    if norm == "[redacted]" || norm == "[private]" || norm == "[nested value omitted]" { return norm }
+    if norm == "about:blank" { return "about:blank" }
+    if low == "settings_url" && is_safe_os_settings_url(norm) { return norm }
+    if norm.starts_with("//") {
+        return format_scrubbed_authority_url("//", norm[2..norm.len()], true, false)
+    }
+    if (try norm.find("://")) is .Ok(sep) && is_report_url_scheme(norm[0..sep]) {
+        let scheme = std.text.ascii_lower_str(norm[0..sep].clone())
+        if scheme == "file" { return "[redacted]" }
+        let special = is_report_special_scheme(scheme)
+        let is_srt = scheme == "srt"
+        return format_scrubbed_authority_url("$scheme://", norm[(sep + 3)..norm.len()], special, is_srt)
+    }
+    if (low is "server" | "servers" | "endpoint" | "endpoints" | "address" | "addresses" | "target" | "origin")
+        && (is_safe_report_host_port(norm) || is_safe_report_ipv6_body(norm)) {
+        return norm
+    }
+    if !is_strict_report_url_key(low) && is_safe_non_url_label(norm) {
+        return norm
+    }
+    "[redacted]"
+}
+
+priv fn redact_report_url_field(mut rr: ReportRedactor, low: str, kind: str, raw: str) -> str {
+    if raw.is_empty() { return "" }
+    if low == "target" && is_safe_typed_target(kind, raw) {
+        let s1 = scrub_with_report_secrets(rr.rs, raw)
+        if s1 != raw { rr.counts.credentials = rr.counts.credentials.saturating_add(1) }
+        let s2a = abbreviate_home(s1, rr.home)
+        let s2 = if !rr.account_home.is_empty() && rr.account_home != rr.home {
+            abbreviate_home(s2a, rr.account_home)
+        } else { s2a }
+        if s2 != s1 { rr.counts.home = rr.counts.home.saturating_add(1) }
+        if rr.strict {
+            rr.counts.paths = rr.counts.paths.saturating_add(1)
+            return hmac_pseudonym(rr.hmac_key, s2)
+        }
+        if !is_safe_typed_target(kind, s2) || report_unsafe(s2).is_some() {
+            rr.counts.credentials = rr.counts.credentials.saturating_add(1)
+            return "[redacted]"
+        }
+        return s2
+    }
+    let u1 = redact_whole_report_url(low, raw)
+    if u1 != raw { rr.counts.urls = rr.counts.urls.saturating_add(1) }
+    let u2 = scrub_with_report_secrets(rr.rs, u1)
+    if u2 != u1 { rr.counts.credentials = rr.counts.credentials.saturating_add(1) }
+    let out = if report_url_field_unsafe(low, kind, u2, false).is_some() || report_unsafe(u2).is_some() {
+        rr.counts.credentials = rr.counts.credentials.saturating_add(1)
+        "[redacted]"
+    } else { u2 }
+    if rr.strict && !is_report_url_marker(out) {
+        if out.contains("/") || out.contains("\\") {
+            rr.counts.paths = rr.counts.paths.saturating_add(1)
+            return hmac_pseudonym(rr.hmac_key, out)
+        }
+        let s = out
+        for tok in rr.devices {
+            if s.contains(tok) {
+                s = s.replace(tok, hmac_pseudonym(rr.hmac_key, tok))
+                rr.counts.devices = rr.counts.devices.saturating_add(1)
+            }
+        }
+        if report_url_field_unsafe(low, kind, s, false).is_some() || report_unsafe(s).is_some() {
+            return "[redacted]"
+        }
+        return s
+    }
+    out
+}
+
+// Carry URL field context through strings and arbitrarily nested arrays while
+// leaving numeric/boolean/null scalars (such as REDACTION.json's `urls` count)
+// and nested objects (which carry their own keys) to `redact_report_value`.
+priv fn redact_report_url_value(
+    mut rr: ReportRedactor, low: str, kind: str, v: std.json.Value, depth: u64,
+) -> std.json.Value {
+    if depth > 24 { return isocast.proto.string("[nested value omitted]") }
+    if v.as_str() is .Some(raw_u) {
+        return isocast.proto.string(redact_report_url_field(mut rr, low, kind, raw_u))
+    }
+    if v.is_array() {
+        let rows: Vec<std.json.Value> = []
+        for item in isocast.proto.items(v) {
+            rows.push(redact_report_url_value(mut rr, low, kind, item, depth + 1))
+        }
+        return isocast.proto.array(rows)
+    }
+    redact_report_value(mut rr, v, depth)
+}
+
+priv fn sanitize_log_url(low: str, kind: str, raw: str, rs: ReportSecrets, home: str) -> str {
+    if raw.is_empty() { return "" }
+    if low == "target" && is_safe_typed_target(kind, raw) {
+        let s = abbreviate_home(scrub_with_report_secrets(rs, raw), home)
+        if !is_safe_typed_target(kind, s) { return "[redacted]" }
+        return s
+    }
+    let u1 = redact_whole_report_url(low, raw)
+    let u2 = abbreviate_home(scrub_with_report_secrets(rs, u1), home)
+    if report_url_field_unsafe(low, kind, u2, false).is_some() { return "[redacted]" }
+    u2
+}
+
+priv fn sanitize_log_url_value(
+    low: str, kind: str, v: std.json.Value, rs: ReportSecrets, home: str, depth: u64,
+) -> std.json.Value {
+    if depth > 16 { return isocast.proto.string("[nested value omitted]") }
+    if v.as_str() is .Some(raw_u) {
+        return isocast.proto.string(sanitize_log_url(low, kind, raw_u, rs, home))
+    }
+    if v.is_array() {
+        let rows: Vec<std.json.Value> = []
+        let items = isocast.proto.items(v)
+        let n = std.num.min(128u64, items.len())
+        for i in 0..n {
+            rows.push(sanitize_log_url_value(low, kind, items[i], rs, home, depth + 1))
+        }
+        return isocast.proto.array(rows)
+    }
+    sanitize_log_value(v, rs, home, depth)
+}
+
+// Reduce a custom stream server URL to `scheme://host` (dropping port, path,
+// query, fragment, and userinfo) for public issue text.
+priv fn reduce_url_to_scheme_host(raw: str) -> str {
+    if is_report_url_marker(raw) { return raw.clone() }
+    let scrubbed = redact_whole_report_url("server", raw)
+    if is_report_url_marker(scrubbed) { return scrubbed }
+    let sep = scrubbed.find("://") ?? return "[redacted]"
+    let scheme = scrubbed[0..sep].clone()
+    if !is_report_url_scheme(scheme) || scheme == "file" { return "[redacted]" }
+    let rest = scrubbed[(sep + 3)..scrubbed.len()]
+    let slash = rest.find("/") ?? rest.len()
+    let auth = rest[0..slash].clone()
+    let host = split_safe_report_host_port(auth) ?? return "[redacted]"
+    "$scheme://$host"
+}
+
+priv fn is_custom_stream_object(v: std.json.Value) -> bool {
+    let svc_val = isocast.proto.get(v, "service")
+    if svc_val.is_null() { return true }
+    let svc = std.text.ascii_lower_str(svc_val.as_str() ?? "")
+    svc.is_empty() || svc == "custom"
+}
+
+priv fn minimize_public_server_value(v: std.json.Value, depth: u64) -> std.json.Value {
+    if depth > 24 { return isocast.proto.string("[nested value omitted]") }
+    if v.as_str() is .Some(srv) {
+        return isocast.proto.string(reduce_url_to_scheme_host(srv))
+    }
+    if v.is_array() {
+        let rows: Vec<std.json.Value> = []
+        for item in isocast.proto.items(v) {
+            rows.push(minimize_public_server_value(item, depth + 1))
+        }
+        return isocast.proto.array(rows)
+    }
+    if v.is_object() { return minimize_public_stream_servers(v, depth) }
+    v.clone()
+}
+
+priv fn minimize_public_stream_servers(v: std.json.Value, depth: u64) -> std.json.Value {
+    if depth > 24 { return isocast.proto.string("[nested value omitted]") }
+    if v is .Object { keys, values } {
+        let custom = is_custom_stream_object(v)
+        let diff_key = report_diff_url_field(isocast.proto.text(v, "path", ""))
+        let out = std.json.object()
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            let low = std.text.ascii_lower_str(k)
+            let child = values.get(i)
+            let is_srv = (low == "server") || (is_report_diff_value_key(low) && diff_key == "server")
+            if custom && is_srv {
+                out.push(k, minimize_public_server_value(child, depth + 1))
+            } else if child.is_object() || child.is_array() {
+                out.push(k, minimize_public_stream_servers(child, depth + 1))
+            } else {
+                out.push(k, child)
+            }
+        }
+        return out.finish()
+    }
+    if v.is_array() {
+        let rows: Vec<std.json.Value> = []
+        for item in isocast.proto.items(v) {
+            rows.push(minimize_public_stream_servers(item, depth + 1))
+        }
+        return isocast.proto.array(rows)
+    }
+    v.clone()
+}
+
+// Independent positive-allowlist check for a single structured URL field. Does
+// not rely on prose URL tokenization; rejects any trailing text, whitespace,
+// control byte, encoded byte, delimiter, userinfo, query, fragment, or path.
+priv fn report_url_field_unsafe(low: str, kind: str, raw: str, require_scheme_host: bool) -> Option<str> {
+    if is_report_url_marker(raw) { return .None }
+    if !require_scheme_host && low == "settings_url" && is_safe_os_settings_url(raw) {
+        return .None
+    }
+    if !require_scheme_host && low == "target" && is_safe_typed_target(kind, raw) {
+        return .None
+    }
+    if !require_scheme_host && !is_strict_report_url_key(low) && is_safe_non_url_label(raw) {
+        return .None
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b <= 32 || b >= 127 {
+            return .Some("an unredacted structured URL")
+        }
+        if b is '<' | '>' | '"' | '\'' | '\\' | '@' | '?' | '#' | '=' | '%' | ';' | ',' | '&' {
+            return .Some("an unredacted structured URL")
+        }
+    }
+    if require_scheme_host {
+        let sep = raw.find("://") ?? return .Some("a custom stream server with more than scheme and host")
+        let scheme = raw[0..sep]
+        if !is_report_url_scheme(scheme) || scheme.eq_ignore_ascii_case("file") {
+            return .Some("a custom stream server with more than scheme and host")
+        }
+        let host = raw[(sep + 3)..raw.len()]
+        if !is_safe_report_host_only(host) {
+            return .Some("a custom stream server with more than scheme and host")
+        }
+        return .None
+    }
+    if raw == "about:blank" { return .None }
+    if raw.starts_with("//") {
+        let rest = raw[2..raw.len()]
+        let slash = rest.find("/") ?? rest.len()
+        if !is_safe_report_host_port(rest[0..slash]) { return .Some("an unredacted structured URL") }
+        if slash < rest.len() {
+            let tail = rest[(slash + 1)..rest.len()]
+            if !tail.is_empty() && tail != "[redacted]" {
+                return .Some("a structured URL with an unredacted path")
+            }
+        }
+        return .None
+    }
+    if (try raw.find("://")) is .Ok(sep) && is_report_url_scheme(raw[0..sep]) {
+        if raw[0..sep].eq_ignore_ascii_case("file") { return .Some("an unredacted file URL") }
+        let rest = raw[(sep + 3)..raw.len()]
+        let slash = rest.find("/") ?? rest.len()
+        if !is_safe_report_host_port(rest[0..slash]) { return .Some("an unredacted structured URL") }
+        if slash < rest.len() {
+            let tail = rest[(slash + 1)..rest.len()]
+            if !tail.is_empty() && tail != "[redacted]" {
+                return .Some("a structured URL with an unredacted path")
+            }
+        }
+        return .None
+    }
+    if (low is "server" | "servers" | "endpoint" | "endpoints" | "address" | "addresses" | "target" | "origin")
+        && (is_safe_report_host_port(raw) || is_safe_report_ipv6_body(raw)) {
+        return .None
+    }
+    .Some("an unredacted structured URL")
+}
+
+priv fn report_url_value_unsafe(
+    low: str, kind: str, v: std.json.Value, require_scheme_host: bool, in_public_triage: bool, depth: u64,
+) -> Option<str> {
+    if depth > 32 { return .Some("a deeply nested structured value") }
+    if v.as_str() is .Some(s) {
+        return report_url_field_unsafe(low, kind, s, require_scheme_host)
+    }
+    if v.is_array() {
+        for item in isocast.proto.items(v) {
+            if report_url_value_unsafe(low, kind, item, require_scheme_host, in_public_triage, depth + 1) is .Some(rule) {
+                return .Some(rule)
+            }
+        }
+        return .None
+    }
+    if v.is_object() { return report_json_value_url_unsafe(v, in_public_triage, depth) }
+    .None
+}
+
+priv fn report_json_value_url_unsafe(v: std.json.Value, in_public_triage: bool, depth: u64) -> Option<str> {
+    if depth > 32 { return .Some("a deeply nested structured value") }
+    if v is .Object { keys, values } {
+        let custom = in_public_triage && is_custom_stream_object(v)
+        let kind = isocast.proto.text(v, "kind", "")
+        let diff_key = report_diff_url_field(isocast.proto.text(v, "path", ""))
+        for i in 0..keys.len() {
+            let low = std.text.ascii_lower_str(keys.get(i))
+            let child = values.get(i)
+            if is_report_url_key(low) {
+                let req_sh = custom && low == "server"
+                if report_url_value_unsafe(low, kind, child, req_sh, in_public_triage, depth + 1) is .Some(rule) {
+                    return .Some(rule)
+                }
+            } else if !diff_key.is_empty() && is_report_diff_value_key(low) {
+                let req_sh = custom && diff_key == "server"
+                if report_url_value_unsafe(diff_key, "", child, req_sh, in_public_triage, depth + 1) is .Some(rule) {
+                    return .Some(rule)
+                }
+            } else if child.is_object() || child.is_array() {
+                if report_json_value_url_unsafe(child, in_public_triage, depth + 1) is .Some(rule) {
+                    return .Some(rule)
+                }
+            }
+        }
+        return .None
+    }
+    if v.is_array() {
+        for item in isocast.proto.items(v) {
+            if item.is_object() || item.is_array() {
+                if report_json_value_url_unsafe(item, in_public_triage, depth + 1) is .Some(rule) {
+                    return .Some(rule)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn report_json_text_url_unsafe_mode(text: str, in_public_triage: bool) -> Option<str> {
+    if text.trim().is_empty() { return .None }
+    let .Ok(doc) = try std.json.Value.parse(text) else {
+        return .Some("malformed structured JSON")
+    }
+    report_json_value_url_unsafe(doc, in_public_triage, 0)
+}
+
+priv fn report_json_text_url_unsafe(text: str) -> Option<str> {
+    report_json_text_url_unsafe_mode(text, false)
+}
+
+// Re-scrub an already-redacted structured JSON value after late credential
+// discovery, collapsing any URL field invalidated by seed replacement (such as
+// `https://[redacted]/[redacted]`) to `[redacted]` while preserving the rest.
+priv fn rescrub_report_url_value(
+    rs: ReportSecrets, low: str, kind: str, v: std.json.Value,
+    require_scheme_host: bool, in_public_triage: bool, depth: u64,
+) -> std.json.Value {
+    if depth > 24 { return isocast.proto.string("[nested value omitted]") }
+    if v.as_str() is .Some(s) {
+        let s2 = scrub_with_report_secrets(rs, s)
+        let cand = if require_scheme_host { reduce_url_to_scheme_host(s2) } else { s2 }
+        if report_url_field_unsafe(low, kind, cand, require_scheme_host).is_some() || report_unsafe(cand).is_some() {
+            return isocast.proto.string("[redacted]")
+        }
+        return isocast.proto.string(cand)
+    }
+    if v.is_array() {
+        let rows: Vec<std.json.Value> = []
+        for item in isocast.proto.items(v) {
+            rows.push(rescrub_report_url_value(rs, low, kind, item, require_scheme_host, in_public_triage, depth + 1))
+        }
+        return isocast.proto.array(rows)
+    }
+    if v.is_object() { return rescrub_report_json_value(rs, v, in_public_triage, depth) }
+    if contains_any_report_secret(rs, v.encode()) { return isocast.proto.string("[redacted]") }
+    v.clone()
+}
+
+priv fn rescrub_report_json_value(
+    rs: ReportSecrets, v: std.json.Value, in_public_triage: bool, depth: u64,
+) -> std.json.Value {
+    if depth > 24 { return isocast.proto.string("[nested value omitted]") }
+    if v is .Object { keys, values } {
+        let custom = in_public_triage && is_custom_stream_object(v)
+        let kind = isocast.proto.text(v, "kind", "")
+        let diff_key = report_diff_url_field(isocast.proto.text(v, "path", ""))
+        let out = std.json.object()
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            let low = std.text.ascii_lower_str(k)
+            let clean_k = scrub_with_report_secrets(rs, k)
+            let clean_low = std.text.ascii_lower_str(clean_k)
+            let child = values.get(i)
+            if is_report_url_key(low) || is_report_url_key(clean_low) {
+                let ukey = if is_strict_report_url_key(low) || !is_report_url_key(clean_low) { low } else { clean_low }
+                let req_sh = custom && ukey == "server"
+                out.push(clean_k, rescrub_report_url_value(rs, ukey, kind, child, req_sh, in_public_triage, depth + 1))
+            } else if !diff_key.is_empty() && is_report_diff_value_key(low) {
+                let req_sh = custom && diff_key == "server"
+                out.push(clean_k, rescrub_report_url_value(rs, diff_key, "", child, req_sh, in_public_triage, depth + 1))
+            } else {
+                out.push(clean_k, rescrub_report_json_value(rs, child, in_public_triage, depth + 1))
+            }
+        }
+        return out.finish()
+    }
+    if v.is_array() {
+        let rows: Vec<std.json.Value> = []
+        for item in isocast.proto.items(v) {
+            rows.push(rescrub_report_json_value(rs, item, in_public_triage, depth + 1))
+        }
+        return isocast.proto.array(rows)
+    }
+    if v.as_str() is .Some(s) {
+        let s2 = scrub_with_report_secrets(rs, s)
+        if report_unsafe(s2).is_some() { return isocast.proto.string("[redacted]") }
+        return isocast.proto.string(s2)
+    }
+    if contains_any_report_secret(rs, v.encode()) { return isocast.proto.string("[redacted]") }
+    v.clone()
+}
+
+priv fn rescrub_report_json_text(rs: ReportSecrets, body: str, in_public_triage: bool) -> str {
+    if body.trim().is_empty() { return "" }
+    let .Ok(doc) = try std.json.Value.parse(body) else {
+        return safe_report_json_marker(rs, "{\"omitted\":\"malformed json\"}", !in_public_triage)
+    }
+    let cleaned = rescrub_report_json_value(rs, doc, in_public_triage, 0)
+    let enc = cleaned.encode()
+    if !contains_any_report_secret(rs, enc) && report_unsafe(enc).is_none()
+        && report_json_value_url_unsafe(cleaned, in_public_triage, 0).is_none() {
+        return enc
+    }
+    let raw_s = scrub_with_report_secrets(rs, enc)
+    if (try std.json.Value.parse(raw_s)) is .Ok(doc2) {
+        let norm = rescrub_report_json_value(rs, doc2, in_public_triage, 0)
+        let nenc = norm.encode()
+        if !contains_any_report_secret(rs, nenc) && report_unsafe(nenc).is_none()
+            && report_json_value_url_unsafe(norm, in_public_triage, 0).is_none() {
+            return nenc
+        }
+    }
+    safe_report_json_marker(rs, "{\"redacted\":true}", !in_public_triage)
+}
+
+// Re-scrub only affected JSONL records, then repair any seed that spans across
+// record boundaries without discarding unrelated valid lines.
+priv fn repair_report_jsonl_secrets(rs: ReportSecrets, body: str) -> str {
+    let out = std.text.with_capacity(body.len())
+    for line in body.lines() {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        if !contains_any_report_secret(rs, t) && report_unsafe(t).is_none()
+            && report_json_text_url_unsafe(t).is_none() {
+            out.push(t)
+            out.push("\n")
+        } else {
+            let fixed = rescrub_report_json_text(rs, t, false)
+            if !fixed.is_empty() && !contains_any_report_secret(rs, fixed) {
+                out.push(fixed)
+                out.push("\n")
+            }
+        }
+    }
+    if !contains_any_report_secret(rs, out) { return out }
+    let flat = scrub_with_report_secrets(rs, out)
+    let repaired = std.text.with_capacity(flat.len())
+    for line in flat.lines() {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        if !contains_any_report_secret(rs, t) && report_unsafe(t).is_none()
+            && report_json_text_url_unsafe(t).is_none() {
+            repaired.push(t)
+            repaired.push("\n")
+        } else {
+            push_report_jsonl_marker(mut repaired, rs, "{\"redacted\":true}")
+        }
+    }
+    if contains_any_report_secret(rs, repaired) { return "" }
+    repaired
+}
+
+priv fn rescrub_report_entry(rs: ReportSecrets, name: str, body: str) -> str {
+    if name.ends_with(".json") {
+        return rescrub_report_json_text(rs, body, false)
+    }
+    if name.ends_with(".jsonl") || name.ends_with(".run") {
+        return repair_report_jsonl_secrets(rs, body)
+    }
+    scrub_with_report_secrets(rs, body)
+}
+
+priv fn report_issue_url_unsafe(issue: str) -> Option<str> {
+    let n = issue.len()
+    let pos = 0u64
+    while pos < n {
+        let start = if pos == 0 && issue.starts_with("```json\n") {
+            8u64
+        } else {
+            let open = issue.find_from("\n```json\n", pos) ?? break
+            open + 9
+        }
+        let search = start
+        let close = n
+        while search < n {
+            let cand = issue.find_from("\n```", search) ?? break
+            let after = cand + 4
+            if after == n || issue.byte(after) == '\n' || issue.byte(after) == '\r' {
+                close = cand
+                break
+            }
+            search = after
+        }
+        if close >= n { return .Some("an unclosed triage JSON block") }
+        let .Ok(doc) = try std.json.Value.parse(issue[start..close]) else {
+            return .Some("an unparseable triage JSON block")
+        }
+        if report_json_value_url_unsafe(doc, true, 0) is .Some(rule) { return .Some(rule) }
+        pos = close + 4
+    }
+    .None
+}
+
+priv fn report_entry_url_unsafe(name: str, body: str) -> Option<str> {
+    if name == "ISSUE.md" { return report_issue_url_unsafe(body) }
+    if name.ends_with(".json") { return report_json_text_url_unsafe(body) }
+    if name.ends_with(".jsonl") || name.ends_with(".run") {
+        for line in body.lines() {
+            let t = line.trim()
+            if t.is_empty() { continue }
+            if report_json_text_url_unsafe(t) is .Some(rule) { return .Some(rule) }
+        }
+    }
+    .None
+}
+
+test "structured report URLs scrub whole values, minimize custom servers, and verify independently" {
+    let rr = ReportRedactor { rs: ReportSecrets {}, home: "/home/alice", strict: false, hmac_key: [9u8; 32] }
+    defer wipe_report_redactor(mut rr)
+
+    // Embedded spaces, newlines, angle brackets, encoded names, fragments, and userinfo.
+    for (field, kind, raw, want) in [
+        ("url", "browser", "http://127.0.0.1:8080/Show 1/Cap7281", "http://127.0.0.1:8080/[redacted]"),
+        ("url", "browser", "http://127.0.0.1:8080/Show 2?%61ccess%5F%74oken=Acc9542", "http://127.0.0.1:8080/[redacted]"),
+        ("url", "browser", "http://127.0.0.1:8080/Show\n3?%61ccess%5F%74oken=Line4391", "http://127.0.0.1:8080/[redacted]"),
+        ("url", "browser", "ht\ntp://127.0.0.1:8080/Show\r\t3?token=Tab111", "http://127.0.0.1:8080/[redacted]"),
+        ("url", "browser", "http://127.0.0.1:8080/Show<6?%61ccess%5F%74oken=Ang8431", "http://127.0.0.1:8080/[redacted]"),
+        ("url", "browser", "http://127.0.0.1:8080/Show 7#%61ccess%5F%74oken=Frag5831", "http://127.0.0.1:8080/[redacted]"),
+        ("url", "browser", "http://127.0.0.1:8080/Show 9?session=Sess8150", "http://127.0.0.1:8080/[redacted]"),
+        ("url", "browser", "http://First Last:Login2968@127.0.0.1:8080/login", "http://127.0.0.1:8080/[redacted]"),
+        ("url", "", "https:///user:pw@example.org/a", "https://example.org/[redacted]"),
+        ("url", "", "https://example.org\\secret", "https://example.org/[redacted]"),
+        ("url", "", "http://user:pw%40127.0.0.1/a", "[redacted]"),
+        ("url", "", "file:///home/alice/My Overlay/index.html?token=x", "[redacted]"),
+        ("url", "", "data:text/html,secret", "[redacted]"),
+        ("url", "", "https://example.org/", "https://example.org/"),
+        ("url", "", "https://example.org", "https://example.org"),
+        ("url", "", "https://[2001:db8::1]:8443/path", "https://[2001:db8::1]:8443/[redacted]"),
+        ("url", "rtsp", "rtsp://192.0.2.1:554/live;token=abc", "rtsp://192.0.2.1:554/[redacted]"),
+        ("url", "srt", "srt://192.0.2.1:9000?streamid=#!::r=live,s=abc", "srt://192.0.2.1:9000"),
+        ("url", "", "about:blank", "about:blank"),
+        ("server", "", "rtmp://127.0.0.1:1935/Show<scene/session=Rtmp99482", "rtmp://127.0.0.1:1935/[redacted]"),
+        ("server", "", "rtmp://127.0.0.1:1935/Show<Rtmp99482", "rtmp://127.0.0.1:1935/[redacted]"),
+        ("settings_url", "", "ms-settings:privacy-webcam", "ms-settings:privacy-webcam"),
+        ("settings_url", "", "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera",
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"),
+        ("target", "", "program", "program"),
+        ("target", "", "Main Scene", "Main Scene"),
+        ("target", "test_pattern", "1920x1080@60", "1920x1080@60"),
+        ("target", "color", "#000000", "#000000"),
+        ("target", "media", "/home/alice/Videos/intro.mp4", "~/Videos/intro.mp4"),
+        ("target", "media", "https://example.org/Show<Cap", "https://example.org/[redacted]"),
+        ("target", "camera", "AppleHDAEngineInput:1B,0,1,0:1", "AppleHDAEngineInput:1B,0,1,0:1"),
+        ("target", "window", "Safari", "Safari"),
+        ("target", "window", "Safari: Private Tab", "[redacted]"),
+        ("target", "browser", "https://example.org/a b?token=x", "https://example.org/[redacted]"),
+        ("origin", "", "local", "local"),
+        ("address", "", "127.0.0.1:47470", "127.0.0.1:47470"),
+        ("address", "", "[::1]:47470", "[::1]:47470"),
+        ("address", "", "::1", "::1"),
+    ] {
+        let got = redact_report_url_field(mut rr, field, kind, raw)
+        assert got == want
+        assert report_url_field_unsafe(field, kind, got, false).is_none()
+    }
+
+    // Strict mode hashes scrubbed URLs and typed path/device targets cleanly.
+    rr.strict = true
+    let strict_nl = redact_report_url_field(mut rr, "url", "browser", "http://127.0.0.1:8080/Show\n3?%61ccess%5F%74oken=Line4391")
+    assert is_report_hmac_pseudonym(strict_nl) && !strict_nl.contains("Line4391")
+    assert is_report_hmac_pseudonym(redact_report_url_field(mut rr, "target", "media", "/home/alice/a.mp4"))
+    assert is_report_hmac_pseudonym(redact_report_url_field(mut rr, "target", "camera", "usb:046d:0825"))
+    assert redact_report_url_field(mut rr, "target", "", "program") == "program"
+    assert redact_report_url_field(mut rr, "target", "test_pattern", "1920x1080@60") == "1920x1080@60"
+    rr.strict = false
+
+    // Setup diffs (dotted, bracketed, indexed list, and whole-row) scrub from/to in default and strict modes.
+    let diff_raw = std.json.Value.parse(r#"{"changes":[
+        {"path":"sources.overlay.url","op":"change","from":"https://127.0.0.1/[redacted]<Cap7281","to":"https://127.0.0.1/Show\n3?%61ccess%5F%74oken=Line4391"},
+        {"path":"sources[my.cam].endpoint_urls[0]","op":"change","from":"https://127.0.0.1/a<Idx1","to":null},
+        {"path":"sources.x.urls.0","op":"change","from":"https://127.0.0.1/a<Idx2","to":"https://example.org/"},
+        {"path":"stream.destinations[b].server","op":"change","from":"rtmp://127.0.0.1:1935/Show<Srv9","to":"rtmp://127.0.0.1:1935/live"},
+        {"path":"sources[row]","op":"add","to":{"id":"row","kind":"browser","url":"https://127.0.0.1/Show<Row7"}},
+        {"path":"sources.overlay.name","op":"change","from":"Old Name","to":"New Name"}
+    ]}"#)?
+    let diff_def = redact_report_value(mut rr, diff_raw, 0).encode()
+    for secret in ["Cap7281", "Line4391", "Idx1", "Idx2", "Srv9", "Row7"] {
+        assert !diff_def.contains(secret)
+    }
+    assert diff_def.contains("Old Name") && diff_def.contains("https://example.org/")
+    assert report_entry_url_unsafe("logs/plan.jsonl", "$diff_def\n").is_none()
+    assert report_entry_url_unsafe("logs/plan.jsonl", "${diff_raw.encode()}\n").is_some()
+    rr.strict = true
+    let diff_strict = redact_report_value(mut rr, diff_raw, 0).encode()
+    assert !diff_strict.contains("Cap7281") && !diff_strict.contains("Line4391") && !diff_strict.contains("Srv9")
+    assert report_entry_url_unsafe("logs/plan.jsonl", "$diff_strict\n").is_none()
+    rr.strict = false
+    let hashed_url_path = "[hmac:${"b".repeat(64)}].url"
+    let bad_strict_diff = isocast.proto.object([
+        ("path", isocast.proto.string(hashed_url_path)),
+        ("from", isocast.proto.string("htt[hmac:${"c".repeat(64)}]\n3?%61ccess%5F%74oken=Line4391")),
+    ]).encode()
+    assert report_entry_url_unsafe("logs/plan.jsonl", "$bad_strict_diff\n").is_some()
+
+    // Bracketed literal field names and unmatched earlier brackets still resolve URL diff leaves.
+    assert report_diff_url_field("sources.f.overlay[preview]_url") == "overlay[preview]_url"
+    assert report_diff_url_field("sources.f.overlay[preview]_urls[0][1]") == "overlay[preview]_urls"
+    assert report_diff_url_field("sources.bad[id.url") == "url"
+    assert report_diff_url_field("sources[a.url]") == ""
+    let br_diff = std.json.Value.parse(r#"{"changes":[
+        {"path":"sources.f.overlay[preview]_url","op":"change","from":"https://127.0.0.1/[redacted]<BrCap1","to":"https://example.org/"},
+        {"path":"sources.bad[id.url","op":"change","from":"https://127.0.0.1/[redacted]<BrCap2","to":null}
+    ]}"#)?
+    assert report_entry_url_unsafe("logs/plan.jsonl", "${br_diff.encode()}\n").is_some()
+    let br_clean = redact_report_value(mut rr, br_diff, 0).encode()
+    assert !br_clean.contains("BrCap1") && !br_clean.contains("BrCap2")
+    assert report_entry_url_unsafe("logs/plan.jsonl", "$br_clean\n").is_none()
+
+    // Strict mode tags URL diff paths with a fixed suffix and keeps non-URL diffs like "File: highlights".
+    let text_diff = std.json.Value.parse(r#"{"changes":[
+        {"path":"sources.caption.text","op":"change","from":"Old","to":"File: highlights"},
+        {"path":"sources.f.overlay[preview]_url","op":"change","from":"https://127.0.0.1/Show\n3?%61ccess%5F%74oken=BrLine3","to":null}
+    ]}"#)?
+    rr.strict = true
+    let text_strict = redact_report_value(mut rr, text_diff, 0).encode()
+    rr.strict = false
+    assert text_strict.contains("File: highlights")
+    assert !text_strict.contains("BrLine3") && !text_strict.contains("overlay[preview]")
+    assert text_strict.contains("].url")
+    assert report_entry_url_unsafe("logs/plan.jsonl", "$text_strict\n").is_none()
+
+    // Fallback markers colliding with known seeds degrade to `{}` or drop the record.
+    let q_rs = ReportSecrets {}
+    defer wipe_report_secrets(mut q_rs)
+    push_report_seed(mut q_rs, "\"redacted\"")
+    push_report_seed(mut q_rs, "malformed")
+    let q_json = rescrub_report_json_text(q_rs, "{\"redacted\":false,\"n\":1}", false)
+    assert q_json == "{}" && !contains_any_report_secret(q_rs, q_json)
+    assert report_entry_url_unsafe("a.json", q_json).is_none()
+    let q_rr = ReportRedactor { rs: q_rs, home: "/home/alice", strict: false, hmac_key: [5u8; 32] }
+    let q_mal = redact_report_json_text(mut q_rr, "{\"url\":\"https://127.0.0.1/<x")
+    assert q_mal == "{}" && !contains_any_report_secret(q_rr.rs, q_mal)
+    let q_line = ""
+    push_report_jsonl_marker(mut q_line, q_rr.rs, "{\"omitted\":\"malformed record\"}")
+    push_report_jsonl_marker(mut q_line, q_rr.rs, "{\"redacted\":true}")
+    assert q_line.is_empty()
+    let q_jsonl = rescrub_report_entry(q_rr.rs, "logs/q.jsonl", "{\"ok\":1}\n{\"redacted\":false}\n")
+    assert q_jsonl.contains("{\"ok\":1}") && !contains_any_report_secret(q_rr.rs, q_jsonl)
+    assert report_entry_url_unsafe("logs/q.jsonl", q_jsonl).is_none()
+    q_rs = std.mem.replace(mut q_rr.rs, ReportSecrets {})
+
+    // 18 nested `{"url": ...}` objects count one depth level per JSON edge and survive intact.
+    let nested = isocast.proto.string("https://example.org/leaf")
+    for _ in 0..18 {
+        nested = isocast.proto.object([("url", nested)])
+    }
+    let nested_doc = isocast.proto.object([("fields", nested)])
+    let nested_clean = redact_report_value(mut rr, nested_doc, 0).encode()
+    assert nested_clean.contains("https://example.org/[redacted]") && !nested_clean.contains("nested value omitted")
+    assert report_entry_url_unsafe("logs/n.jsonl", "$nested_clean\n").is_none()
+    let nested_rescrub = rescrub_report_json_text(rr.rs, nested_clean, false)
+    assert nested_rescrub == nested_clean
+
+    // Plural URL keys holding strings and nested arrays carry URL context; numeric counts stay intact.
+    let shapes_raw = std.json.Value.parse(r#"{"urls":"https://127.0.0.1/Show<Str1","endpoint_urls":[["https://127.0.0.1/Show<Nest2"]],"url":["https://127.0.0.1/Show<Arr3"],"counts":{"urls":3}}"#)?
+    assert report_entry_url_unsafe("setup.json", shapes_raw.encode()).is_some()
+    let shapes_clean = redact_report_value(mut rr, shapes_raw, 0)
+    let shapes_enc = shapes_clean.encode()
+    assert !shapes_enc.contains("Str1") && !shapes_enc.contains("Nest2") && !shapes_enc.contains("Arr3")
+    assert isocast.proto.number(isocast.proto.get(shapes_clean, "counts"), "urls", 0) == 3
+    assert report_entry_url_unsafe("setup.json", shapes_enc).is_none()
+
+    // Malformed JSON/JSONL records become valid JSON markers; empty files, .run, and truncated markers pass.
+    assert redact_report_json_text(mut rr, "") == ""
+    let bad_manifest = redact_report_json_text(mut rr, "{\"url\":\"https://127.0.0.1/[redacted]<Cap7281\"")
+    assert bad_manifest == "{\"omitted\":\"malformed json\"}"
+    assert report_entry_url_unsafe("manifests/00.session.json", bad_manifest).is_none()
+    assert report_entry_url_unsafe("manifests/00.session.json", "{\"url\":\"https://127.0.0.1/[redacted]<Cap7281\"").is_some()
+    assert report_entry_url_unsafe("manifests/empty.json", "").is_none()
+    assert report_entry_url_unsafe("metrics.jsonl", "").is_none()
+    assert report_entry_url_unsafe("logs/a.run", "{\"version\":2,\"pid\":1}\n{\"ready\":true}\n{\"clean\":true}\n").is_none()
+    assert report_entry_url_unsafe("logs/a.jsonl", "{\"truncated\":\"collection time limit reached\"}\n{\"omitted\":\"malformed record\"}\n").is_none()
+    assert report_entry_url_unsafe("logs/bad.jsonl", "ok\n").is_some()
+    assert report_entry_url_unsafe("logs/bad.jsonl", "{\"ok\":true}\n{\"url\":\"https://127.0.0.1/[redacted]<Cap\"\n").is_some()
+    assert report_entry_url_unsafe("bootstrap.log", "plain text line is allowed").is_none()
+
+    // Late credential discovery collapses only invalidated URL fields instead of rejecting the report.
+    let late_rs = ReportSecrets {}
+    defer wipe_report_secrets(mut late_rs)
+    push_report_seed(mut late_rs, "127.0.0.1")
+    let setup_before = r#"{"sources":[{"id":"a","kind":"browser","url":"https://127.0.0.1/[redacted]"},{"id":"b","kind":"browser","url":"https://example.org/[redacted]"}],"stream":{"service":"custom","server":"rtmp://127.0.0.1:1935/[redacted]"}}"#
+    let setup_after = rescrub_report_entry(late_rs, "setup.json", setup_before)
+    assert !setup_after.contains("127.0.0.1") && setup_after.contains("https://example.org/[redacted]")
+    assert report_entry_url_unsafe("setup.json", setup_after).is_none()
+    let triage_before = r#"{"what_was_running":{"stream":{"service":"custom","server":"rtmp://127.0.0.1"}}}"#
+    let triage_after = rescrub_report_json_text(late_rs, triage_before, true)
+    assert !triage_after.contains("127.0.0.1")
+    assert report_issue_url_unsafe("# R\n\n```json\n$triage_after\n```\n").is_none()
+    let log_before = "{\"ok\":true}\n{\"path\":\"sources.a.url\",\"from\":\"https://127.0.0.1/[redacted]\"}\n"
+    let log_after = rescrub_report_entry(late_rs, "logs/x.jsonl", log_before)
+    assert log_after.contains("{\"ok\":true}") && !log_after.contains("127.0.0.1")
+    assert report_entry_url_unsafe("logs/x.jsonl", log_after).is_none()
+
+    // Public issue triage reduces custom stream servers (including diff entries) to scheme and host only.
+    let triage = std.json.Value.parse(r#"{"what_was_running":{"stream":{"service":"custom","server":"rtmp://127.0.0.1:41235/[redacted]","destinations":[{"service":"custom","server":"rtmps://[2001:db8::1]:8443/[redacted]"},{"service":"twitch","server":"rtmps://live.twitch.tv/[redacted]"}]}},"timeline":[{"path":"stream.server","from":"rtmp://127.0.0.1:1935/[redacted]"}]}"#)?
+    let min_t = minimize_public_stream_servers(triage, 0)
+    let st = isocast.proto.get(isocast.proto.get(min_t, "what_was_running"), "stream")
+    assert isocast.proto.text(st, "server", "") == "rtmp://127.0.0.1"
+    let dests = isocast.proto.items(isocast.proto.get(st, "destinations"))
+    assert isocast.proto.text(dests[0], "server", "") == "rtmps://[2001:db8::1]"
+    assert isocast.proto.text(dests[1], "server", "") == "rtmps://live.twitch.tv/[redacted]"
+    let tl = isocast.proto.items(isocast.proto.get(min_t, "timeline"))
+    assert isocast.proto.text(tl[0], "from", "") == "rtmp://127.0.0.1"
+    let ok_issue = "# Report\n\n```json\n${min_t.encode()}\n```\n"
+    assert report_issue_url_unsafe(ok_issue).is_none()
+
+    // Independent verifier rejects prose-scanner leftovers and unminimized custom servers.
+    let bad_hmac = "[hmac:${"a".repeat(64)}]\n3?%61ccess%5F%74oken=Line4391"
+    for bad_json in [
+        r#"{"url":"http://127.0.0.1/[redacted] 1/Cap7281"}"#,
+        r#"{"url":"http://127.0.0.1/[redacted]<6?%61ccess%5F%74oken=Ang8431"}"#,
+        r#"{"url":"http://127.0.0.1/Show\n3?%61ccess%5F%74oken=Line4391"}"#,
+        r#"{"url":"http://First Last:Login2968@127.0.0.1/login"}"#,
+        r#"{"server":"rtmp://127.0.0.1:1935/[redacted]<scene/session=Rtmp99482"}"#,
+        r#"{"server":"rtmp://127.0.0.1:1935/[redacted]<Rtmp99482"}"#,
+        r#"{"endpoint_urls":["https://127.0.0.1/whip/cam"]}"#,
+        r#"{"urls":"https://127.0.0.1/Show<Cap7281"}"#,
+        isocast.proto.object([("url", isocast.proto.string(bad_hmac))]).encode(),
+    ] {
+        assert report_entry_url_unsafe("setup.json", bad_json).is_some()
+    }
+    let bad_issue = "# Report\n\n```json\n{\"what_was_running\":{\"stream\":{\"service\":\"custom\",\"server\":\"rtmp://127.0.0.1:1935/[redacted]\"}}}\n```\n"
+    assert report_issue_url_unsafe(bad_issue).is_some()
+    let bad_issue_port = "# Report\n\n```json\n{\"what_was_running\":{\"stream\":{\"service\":\"custom\",\"server\":\"rtmp://127.0.0.1:1935\"}}}\n```\n"
+    assert report_issue_url_unsafe(bad_issue_port).is_some()
+
+    // report_request refuses a bundle containing a leftover structured URL before upload.
+    let bad_setup = r#"{"sources":[{"kind":"browser","url":"http://127.0.0.1/[redacted] 1/Cap7281"}]}"#
+    let files: Vec<(str, str)> = [("ISSUE.md", ok_issue.clone()), ("setup.json", bad_setup)]
+    let zip = report_archive(files.view_of())
+    let target = web_target("http://127.0.0.1:9/reports")?
+    let job = ReportUpload { endpoint: "http://127.0.0.1:9/reports", issue: ok_issue, files, zip, version: "0.0.19", os: "linux" }
+    assert (try report_request(target, job, "install-1", "bnd")).is_err()
+
+    // Ordinary prose and URLs in descriptions stay readable.
+    let prose = redact_report_text(mut rr, "Overlay failed; see https://example.org/docs/guide and https://example.org/ for details.")
+    assert prose == "Overlay failed; see https://example.org/[redacted] and https://example.org/ for details."
+}
