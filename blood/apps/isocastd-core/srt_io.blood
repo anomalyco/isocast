@@ -46,6 +46,13 @@ priv struct SrtInput {
     held_video: std.VecDeque<HeldVideo> = std.VecDeque.new<HeldVideo>(),
     held_bytes: u64 = 0, delay_us: u64 = 0, last_video_pts: i64 = -1,
     cut_pending: bool = false,
+    unmute_gen: u64 = 0,
+    unmute_marked: bool = false,
+    unmute_active: bool = false,
+    unmute_until_us: u64 = 0,
+    pre_edge_us: u64 = 0,
+    cut_clamp_from_us: u64 = 0,
+    cut_clamp_until_us: u64 = 0,
 }
 priv struct TsBlock { epoch: u64, data: Vec<u8>, picture: bool, audio: bool }
 priv struct SrtOutput {
@@ -677,7 +684,11 @@ priv fn srt_pump(mut io: reactor.Loop, mut p: SrtPipe, now: u64) -> bool needs {
     }
     let limit = if p.peer.is_none() && p.listen.is_some() { SRT_LISTEN_DRAIN } else { 96u64 }
     for _ in 0..limit {
-        let (status, source) = reactor.Reactor.recv_from(mut io, p.fd, mut buf) ?? break
+        let (status, source) = match try reactor.Reactor.recv_from(mut io, p.fd, mut buf) {
+            .Ok(v) => v,
+            .Err(.TooLarge) => continue,
+            .Err(_) => break,
+        }
         let .Bytes(n) = status else { break }
         let .Some(peer) = source else { continue }
         let now_us = micros()
@@ -1046,26 +1057,64 @@ priv fn srt_rebind_input(mut net: Network, mut io: reactor.Loop, move r: SrtInpu
     net.listener = .Some(SrtInput { pipe, binding, reconnects, own_audio, key_gen })
 }
 
-priv fn poll_srt_input(mut net: Network, mut io: reactor.Loop, binding: Binding, epoch: u64, covered: bool, os: str) needs { srt.Associations, Host, reactor.Reactor } {
-    let .Some(r) = net.listener.take() else { return }
+priv fn poll_srt_input(mut net: Network, mut io: reactor.Loop, binding: Binding, epoch: u64, covered: bool, os: str,
+    unmute_gen: u64) -> bool needs { srt.Associations, Host, reactor.Reactor } {
+    let .Some(r) = net.listener.take() else { return true }
     let now = Host.wall()
     if r.cut_pending {
         match srt_apply_cut(mut io, mut r, now, os) {
-            .Kept => { net.listener = .Some(r); return },
-            .Reset => { srt_reset_input(mut net, mut io, move r, now); return },
-            .Rebind => { srt_rebind_input(mut net, mut io, move r); return },
+            .Kept => { net.listener = .Some(r); return true },
+            .Reset => { srt_reset_input(mut net, mut io, move r, now); return true },
+            .Rebind => { srt_rebind_input(mut net, mut io, move r); return true },
         }
     }
+    if binding != r.binding {
+        r.unmute_gen = 0
+        r.unmute_marked = false
+        r.unmute_active = false
+        r.unmute_until_us = 0
+        r.pre_edge_us = 0
+        r.cut_clamp_from_us = 0
+        r.cut_clamp_until_us = 0
+    } else if unmute_gen != 0 && r.unmute_gen != unmute_gen {
+        r.unmute_gen = unmute_gen
+        r.unmute_marked = false
+        r.unmute_active = true
+        r.pre_edge_us = micros()
+        r.unmute_until_us = r.pre_edge_us.saturating_add(NET_UNMUTE_HARD_LIMIT_MS * 1000)
+        r.cut_clamp_from_us = 0
+        r.cut_clamp_until_us = 0
+    }
+    if r.unmute_active && !r.unmute_marked && (try reactor.Reactor.rx_mark(mut io, r.pipe.fd)).is_ok() {
+        r.unmute_marked = true
+    }
+    let was_cut = r.unmute_active && (!r.unmute_marked || rx_is_pending(mut io, r.pipe.fd))
     if !srt_pump(mut io, mut r.pipe, now) {
+        let other = binding != r.binding
+        let done = other || !r.unmute_active || (r.unmute_marked && !rx_is_pending(mut io, r.pipe.fd))
         srt_reset_input(mut net, mut io, move r, now)
-        return
+        return done
+    }
+    // If the deferral cap already closed the mute span (unmute_gen == 0) while
+    // marked pre-edge packets remained, clamp their receipt times to pre_edge_us.
+    let after_us = micros()
+    if was_cut && unmute_gen == 0 && r.pre_edge_us != 0 {
+        if r.cut_clamp_from_us == 0 { r.cut_clamp_from_us = r.pre_edge_us }
+        r.cut_clamp_until_us = after_us
+    }
+    if r.unmute_active && ((r.unmute_marked && !rx_is_pending(mut io, r.pipe.fd)) || after_us >= r.unmute_until_us) {
+        r.unmute_active = false
+        r.unmute_marked = false
+        r.unmute_until_us = 0
     }
     if covered || binding != r.binding {
+        let other = binding != r.binding
         r.pipe.session.discard_pending()
         srt_prune_rejected_data(mut r.pipe)
         discard_srt_held(mut r)
+        let ready = other || !r.unmute_active
         net.listener = .Some(r)
-        return
+        return ready
     }
     r.pipe.unretired_seq = .None
     let now_us = micros()
@@ -1078,7 +1127,12 @@ priv fn poll_srt_input(mut net: Network, mut io: reactor.Loop, binding: Binding,
         if event is .Message(msg) {
             r.pipe.bytes += msg.payload.len()
             r.pipe.last_media_ms = now_ms
-            if msg.received_us is .Some(rx_us) { r.demux.feed_at(msg.payload, rx_us) }
+            if msg.received_us is .Some(rx_us) {
+                let eff_us = if r.cut_clamp_until_us != 0 && rx_us >= r.cut_clamp_from_us && rx_us <= r.cut_clamp_until_us {
+                    r.pre_edge_us
+                } else { rx_us }
+                r.demux.feed_at(msg.payload, eff_us)
+            }
             else { r.demux.feed(msg.payload) }
             while r.demux.poll() is .Some(e) {
                 if e is .Program(info) {
@@ -1128,7 +1182,9 @@ priv fn poll_srt_input(mut net: Network, mut io: reactor.Loop, binding: Binding,
         }
     }
     flush_srt_video(mut r, now_us, epoch)
+    let ready = !r.unmute_active
     net.listener = .Some(r)
+    ready
 }
 
 priv fn srt_mux(mut io: reactor.Loop, url: str, pass: [u8], header: [u8]) -> SrtOutput

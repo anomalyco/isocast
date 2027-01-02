@@ -2111,6 +2111,14 @@ priv struct AnimState {
     cover_scene: str = "",
     cover_trees: Vec<SolvedSceneTree> = [],
     cover_compiled: Vec<CachedCoverTree> = [],
+    // Cover-scoped `shown` clock starts (ns) for Cover-reachable scenes, tracked
+    // with its own budget so Cover and live scenes cannot displace each other.
+    cover_shown: std.BTreeMap<str, i64> = std.BTreeMap.new<str, i64>(),
+    cover_shown_truncated: bool = false,
+    // Current tick's monotonic filter clock published by program_frame while
+    // covered so every covered recomposition shares the same filter timeline.
+    cover_filter_slot: Option<u64> = .None,
+    cover_filter_starts: Vec<FirstDraw> = [],
 }
 
 priv fn release_anim_pins(mut st: AnimState) needs { Surfaces } {
@@ -2172,12 +2180,41 @@ priv fn anim_note_canvas_start(mut st: AnimState, canvas_id: str, scene_id: str,
     now_ns
 }
 
+priv fn anim_find_cover_on_air(st: AnimState, canvas_id: str, scene_id: str) -> Option<i64> {
+    if !canvas_id.is_empty() {
+        for e in st.canvas_starts {
+            if e.canvas_id == canvas_id && e.scene_id == scene_id { return .Some(e.since_ns) }
+        }
+    } else {
+        for e in st.program_starts {
+            if e.scene_id == scene_id { return .Some(e.since_ns) }
+        }
+    }
+    for e in st.cover_starts {
+        if e.scene_id == scene_id { return .Some(e.since_ns) }
+    }
+    .None
+}
+
+priv fn seed_cover_anim_clocks(mut dst: AnimState, src: AnimState) {
+    dst.has_epoch = src.has_epoch
+    dst.epoch_ns = src.epoch_ns
+    dst.now_ns = src.now_ns
+    dst.covered = true
+    dst.initialized = src.initialized
+    dst.shown_version = src.shown_version
+    dst.program_starts = src.program_starts.clone()
+    dst.canvas_starts = src.canvas_starts.clone()
+    dst.cover_starts = src.cover_starts.clone()
+    dst.cover_shown = src.cover_shown.clone()
+    dst.cover_shown_truncated = src.cover_shown_truncated
+    dst.cover_filter_slot = src.cover_filter_slot
+    dst.cover_filter_starts = src.cover_filter_starts.clone()
+}
+
 priv fn anim_lookup_on_air(mut st: AnimState, canvas_id: str, scene_id: str, covered: bool, now_ns: i64, allow_mutate: bool) -> i64 {
     if covered {
-        for e in st.cover_starts {
-            if e.scene_id == scene_id { return e.since_ns }
-        }
-        return now_ns
+        return anim_find_cover_on_air(st, canvas_id, scene_id) ?? now_ns
     }
     if !canvas_id.is_empty() {
         if allow_mutate {
@@ -2207,32 +2244,94 @@ priv fn walk_shown_items(
     mut next_shown: std.BTreeMap<str, i64>,
     mut visits: u64,
     mut path_bytes: u64,
+    mut truncated: bool,
 ) {
+    if !parent_shown || rows.is_empty() { return }
     let max_bytes = isocast.proto.MAX_SETUP_PATH_BYTES.saturating_mul(2)
     if depth >= MAX_LAYOUT_DEPTH || visits >= MAX_TRACKED_SHOWN || path_bytes >= max_bytes {
+        truncated = true
         return
     }
     for i in 0..rows.len() {
-        if visits >= MAX_TRACKED_SHOWN || path_bytes >= max_bytes { return }
-        visits += 1
         let row = rows[i]
         if !row.is_object() { continue }
-        let vis = parent_shown && isocast.proto.flag(row, "visible", true)
+        if !isocast.proto.flag(row, "visible", true) { continue }
+        if visits >= MAX_TRACKED_SHOWN || path_bytes >= max_bytes {
+            truncated = true
+            return
+        }
+        visits += 1
         let path = item_node_path(parent_path, row, i)
-        if path.is_empty() { continue }
+        if path.is_empty() {
+            truncated = true
+            continue
+        }
         if path_bytes.saturating_add(path.len()) > max_bytes {
             path_bytes = max_bytes
+            truncated = true
             return
         }
         path_bytes += path.len()
-        if vis && next_shown.len() < MAX_TRACKED_SHOWN {
+        if next_shown.len() < MAX_TRACKED_SHOWN {
             let since = old_shown.get_cloned(path) ?? now_ns
             next_shown.insert(path.clone(), since)
+        } else {
+            truncated = true
+            return
         }
         let ch = isocast.proto.get(row, "children")
         if ch.is_array() && ch.len() > 0 {
             let sub = isocast.proto.items(ch)
-            walk_shown_items(sub.view_of(), path, vis, depth + 1, now_ns, old_shown, mut next_shown, mut visits, mut path_bytes)
+            walk_shown_items(sub.view_of(), path, true, depth + 1, now_ns, old_shown, mut next_shown, mut visits, mut path_bytes, mut truncated)
+        }
+    }
+}
+
+priv fn walk_scene_shown(
+    sc: std.json.Value,
+    sid: str,
+    canvas_ids: [str],
+    now_ns: i64,
+    old_shown: std.BTreeMap<str, i64>,
+    mut next_shown: std.BTreeMap<str, i64>,
+    mut visits: u64,
+    mut path_bytes: u64,
+    mut truncated: bool,
+) {
+    let esid = escape_path_seg(sid)
+    let rows = isocast.proto.items(isocast.proto.get(sc, "items"))
+    walk_shown_items(rows.view_of(), esid, true, 0, now_ns, old_shown, mut next_shown, mut visits, mut path_bytes, mut truncated)
+    let vert = isocast.proto.get(sc, "vertical")
+    if vert.is_object() {
+        let vrows = isocast.proto.items(isocast.proto.get(vert, "items"))
+        walk_shown_items(vrows.view_of(), "vertical:${esid}", true, 0, now_ns, old_shown, mut next_shown, mut visits, mut path_bytes, mut truncated)
+    }
+    if sc is .Object { keys, values } {
+        let n = std.num.min(keys.len(), values.len())
+        for ki in 0..n {
+            let cid = keys.get(ki)
+            let cv = values.get(ki)
+            if !cid.is_empty() && cid != "main" && cv.is_object() && cid.len() <= isocast.proto.MAX_ID_BYTES &&
+                isocast.proto.is_direct_scene_canvas_key(cid, canvas_ids) {
+                let drows = isocast.proto.items(isocast.proto.get(cv, "items"))
+                walk_shown_items(drows.view_of(), "${escape_path_seg(cid)}:${esid}", true, 0, now_ns, old_shown, mut next_shown, mut visits, mut path_bytes, mut truncated)
+            }
+        }
+    }
+    let cvs = isocast.proto.get(sc, "canvases")
+    if cvs is .Object { keys, values } {
+        let n = std.num.min(keys.len(), values.len())
+        for ki in 0..n {
+            let cid = keys.get(ki)
+            let cv = values.get(ki)
+            // Match extra_layout_view: ignore empty and "main" keys so they
+            // never alias the main-canvas namespace.
+            if cid.is_empty() || cid == "main" || !cv.is_object() || cid.len() > isocast.proto.MAX_ID_BYTES { continue }
+            let shadowed = (cid == "vertical" || isocast.proto.is_direct_scene_canvas_key(cid, canvas_ids)) &&
+                sc.get_view(cid).is_some()
+            if shadowed { continue }
+            let crows = isocast.proto.items(isocast.proto.get(cv, "items"))
+            walk_shown_items(crows.view_of(), "${escape_path_seg(cid)}:${esid}", true, 0, now_ns, old_shown, mut next_shown, mut visits, mut path_bytes, mut truncated)
         }
     }
 }
@@ -2245,40 +2344,53 @@ priv fn collect_shown_map(
     let next_shown = std.BTreeMap.new<str, i64>()
     let visits = 0u64
     let path_bytes = 0u64
+    let truncated = false
     let max_bytes = isocast.proto.MAX_SETUP_PATH_BYTES.saturating_mul(2)
+    let canvas_ids = isocast.proto.scene_canvas_ids(setup.raw)
     let raw_scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
     for sc in raw_scenes {
         if visits >= MAX_TRACKED_SHOWN || path_bytes >= max_bytes { break }
         let sid = isocast.proto.text(sc, "id", "")
         if sid.is_empty() || sid.len() > isocast.proto.MAX_ID_BYTES { continue }
-        let esid = escape_path_seg(sid)
-        let rows = isocast.proto.items(isocast.proto.get(sc, "items"))
-        walk_shown_items(rows.view_of(), esid, true, 0, now_ns, old_shown, mut next_shown, mut visits, mut path_bytes)
-        let vert = isocast.proto.get(sc, "vertical")
-        if vert.is_object() {
-            let vrows = isocast.proto.items(isocast.proto.get(vert, "items"))
-            walk_shown_items(vrows.view_of(), "vertical:${esid}", true, 0, now_ns, old_shown, mut next_shown, mut visits, mut path_bytes)
-        }
-        let cvs = isocast.proto.get(sc, "canvases")
-        if cvs is .Object { keys, values } {
-            for ki in 0..keys.len() {
-                if visits >= MAX_TRACKED_SHOWN || path_bytes >= max_bytes { break }
-                let cid = keys.get(ki)
-                let cv = values.get(ki)
-                // Match extra_layout_view: ignore empty and "main" keys so they
-                // never alias the main-canvas namespace.
-                if !cid.is_empty() && cid != "main" && cv.is_object() && cid.len() <= isocast.proto.MAX_ID_BYTES {
-                    let crows = isocast.proto.items(isocast.proto.get(cv, "items"))
-                    walk_shown_items(crows.view_of(), "${escape_path_seg(cid)}:${esid}", true, 0, now_ns, old_shown, mut next_shown, mut visits, mut path_bytes)
-                }
-            }
-        }
+        walk_scene_shown(sc, sid, canvas_ids.view_of(), now_ns, old_shown, mut next_shown, mut visits, mut path_bytes, mut truncated)
     }
     next_shown
 }
 
+priv fn collect_cover_shown_map(
+    setup: isocast.proto.Setup,
+    now_ns: i64,
+    old_cover_shown: std.BTreeMap<str, i64>,
+    old_shown: std.BTreeMap<str, i64>,
+) -> (std.BTreeMap<str, i64>, bool) {
+    let cover_shown = std.BTreeMap.new<str, i64>()
+    let cover_id = isocast.proto.text(setup.cover, "scene", "")
+    if cover_id.is_empty() { return (cover_shown, false) }
+    let cov_scenes = cover_reachable_ids(setup).1
+    if cov_scenes.is_empty() { return (cover_shown, false) }
+    let cov_trunc = false
+    let visits = 0u64
+    let path_bytes = 0u64
+    let canvas_ids = isocast.proto.scene_canvas_ids(setup.raw)
+    let raw_scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
+    for sc in raw_scenes {
+        let sid = isocast.proto.text(sc, "id", "")
+        if sid.is_empty() || sid.len() > isocast.proto.MAX_ID_BYTES || !cov_scenes.contains(sid) { continue }
+        walk_scene_shown(sc, sid, canvas_ids.view_of(), now_ns, old_cover_shown, mut cover_shown, mut visits, mut path_bytes, mut cov_trunc)
+    }
+    if !old_shown.is_empty() {
+        for k in cover_shown.keys_cloned() {
+            if !old_cover_shown.contains(k) && old_shown.get_cloned(k) is .Some(since) {
+                cover_shown.insert(k.clone(), since)
+            }
+        }
+    }
+    (cover_shown, cov_trunc)
+}
+
 priv fn note_shown_all_scenes(mut st: AnimState, setup: isocast.proto.Setup, now_ns: i64, keep_prev: bool) {
     let next_shown = collect_shown_map(setup, now_ns, st.shown)
+    let (next_cover_shown, cov_trunc) = collect_cover_shown_map(setup, now_ns, st.cover_shown, st.shown)
     if keep_prev && st.initialized {
         let prev = std.BTreeSet.new<str>()
         for k in st.shown.keys_cloned() { let _ = prev.insert(k.clone()) }
@@ -2289,6 +2401,8 @@ priv fn note_shown_all_scenes(mut st: AnimState, setup: isocast.proto.Setup, now
         st.has_prev_shown = false
     }
     st.shown = move next_shown
+    st.cover_shown = move next_cover_shown
+    st.cover_shown_truncated = cov_trunc
 }
 
 priv fn ensure_keyframe_bank(mut st: AnimState, setup: isocast.proto.Setup, version: u64) {
@@ -2693,20 +2807,32 @@ priv fn anim_sync_tick(
             st.cover_compiled.clear()
             st.cover_starts.clear()
             st.cover_scene = ""
+            st.cover_filter_slot = .None
+            st.cover_filter_starts.clear()
         }
         st.privacy_epoch = d.epoch
         st.covered = d.covered
+        // Keep monotonic `on_air` (program/canvas) and `shown` timestamps across
+        // Cover transitions (and while covered); reset them on uncovered-to-uncovered
+        // privacy cuts such as excluded-app changes while Cover is off.
         if epoch_changed {
-            st.program_starts.clear()
             st.preview_starts.clear()
-            st.canvas_starts.clear()
-            st.shown.clear()
-            st.shown_version = std.u64.MAX
-            st.initialized = false
+            if !d.covered && !cover_changed {
+                st.program_starts.clear()
+                st.canvas_starts.clear()
+                st.shown.clear()
+                st.cover_shown.clear()
+                st.cover_shown_truncated = false
+                st.shown_version = std.u64.MAX
+                st.initialized = false
+            }
         }
     }
 
     if d.covered {
+        // Reset until program_frame publishes this tick's filter clock.
+        st.cover_filter_slot = .None
+        st.cover_filter_starts.clear()
         if st.cover_valid != m.cover_valid || st.cover_version != m.cover_version || st.cover_epoch != d.epoch ||
             st.cover_file_ver != m.cover_file_ver || st.cover_scene != m.cover_scene {
             st.cover_valid = m.cover_valid
@@ -2717,10 +2843,27 @@ priv fn anim_sync_tick(
             st.cover_file_ver = m.cover_file_ver
             st.cover_scene = m.cover_scene.clone()
         }
-        if full_mode {
-            if !st.has_epoch { st.epoch_ns = now_ns; st.has_epoch = true }
-            let safe = isocast.proto.text(setup.cover, "scene", "")
-            update_feed_starts(mut st.cover_starts, safe, "", now_ns)
+        // Drive Cover clocks on the worker's timeline in both full_mode and
+        // SNAP_ONLY so advancing media never pairs with time-zero item poses.
+        if !st.has_epoch { st.epoch_ns = now_ns; st.has_epoch = true }
+        if !st.initialized || st.shown_version != d.version {
+            note_shown_all_scenes(mut st, setup, now_ns, false)
+            st.shown_version = d.version
+            st.initialized = true
+        }
+        let raw_safe = isocast.proto.text(setup.cover, "scene", "")
+        let safe = if !raw_safe.is_empty() && (setup.scenes.any { sc => sc.id == raw_safe }) { raw_safe } else { "" }
+        update_feed_starts(mut st.program_starts, safe, "", now_ns)
+        st.preview_starts.clear()
+        update_feed_starts(mut st.cover_starts, safe, "", now_ns)
+        if safe.is_empty() {
+            st.canvas_starts.clear()
+        } else {
+            st.canvas_starts.retain { e => setup.canvases.any { c => c.id == e.canvas_id } }
+            for c in setup.canvases {
+                if c.id.is_empty() { continue }
+                let _ = anim_note_canvas_start(mut st, c.id, safe, now_ns)
+            }
         }
         ensure_keyframe_bank(mut st, setup, d.version)
         return
@@ -2777,11 +2920,14 @@ priv fn anim_sync_tick(
         .None => "",
     }
     update_feed_starts(mut st.preview_starts, prev_id, "", now_ns)
+    st.canvas_starts.retain { e => setup.canvases.any { c => c.id == e.canvas_id } }
     for c in setup.canvases {
         if c.id.is_empty() { continue }
         let ci = selected_canvas_scene(d, c.id)
         if ci < setup.scenes.len() {
             let _ = anim_note_canvas_start(mut st, c.id, setup.scenes[ci].id, now_ns)
+        } else {
+            st.canvas_starts.retain { e => e.canvas_id != c.id }
         }
     }
     prune_all_expired_exits(mut st, now_ns)
@@ -3752,6 +3898,48 @@ priv fn evaluate_compiled_tree(
         }
     }
     res
+}
+
+priv fn cover_shown_missing(tree: CompiledTree, shown_map: std.BTreeMap<str, i64>, shown_truncated: bool) -> bool {
+    for nd in tree.nodes {
+        if !nd.shown || nd.run_end <= nd.run_start { continue }
+        for ri in nd.run_start.to_u64()..nd.run_end.to_u64() {
+            if ri >= tree.runs.len() { break }
+            if !(tree.runs[ri].timing.clock is .Shown) { continue }
+            if shown_truncated || nd.path.is_empty() || tree.dup_paths.contains(nd.path) { return true }
+            let found = if !tree.canvas_prefix.is_empty() {
+                shown_map.contains("${tree.canvas_prefix}${nd.path}") || shown_map.contains(nd.path)
+            } else {
+                shown_map.contains(nd.path)
+            }
+            if !found { return true }
+        }
+    }
+    false
+}
+
+priv fn evaluate_cover_tree(
+    tree: CompiledTree,
+    bank: KeyframeBank,
+    shown_map: std.BTreeMap<str, i64>,
+    shown_truncated: bool,
+    at_ns: i64,
+    on_air_ns: i64,
+    epoch_ns: i64,
+) -> EvalScene {
+    if cover_shown_missing(tree, shown_map, shown_truncated) {
+        return EvalScene { anim_incomplete: true }
+    }
+    let ch = std.BTreeMap.new<str, NodeChangeState>()
+    let en = std.BTreeMap.new<str, ActiveEnter>()
+    let ex: Vec<ExitingGhost> = []
+    let ow: Vec<Affine2> = []
+    let oo: Vec<f32> = []
+    let os: Vec<ItemSnap> = []
+    let okf: Vec<LiveKf> = []
+    let vc = std.BTreeMap.new<str, ActiveVisChange>()
+    evaluate_compiled_tree(tree, bank, mut ch, mut en, mut ex, mut vc, mut ow, mut oo, mut os, mut okf,
+        shown_map, [], at_ns, on_air_ns, epoch_ns, false)
 }
 
 priv fn evaluate_stateless_tree(tree: CompiledTree, bank: KeyframeBank, at_ns: i64, on_air_ns: i64, epoch_ns: i64) -> EvalScene {

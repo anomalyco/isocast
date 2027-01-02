@@ -99,6 +99,7 @@ priv struct NetSrcPending {
     deadline_ms: u64,
     readable: bool = true,
     closed: bool = false,
+    unmute_marked: bool = false,
 }
 
 priv struct NetSrcSlot {
@@ -119,6 +120,11 @@ priv struct NetSrcSlot {
     tls_slot: u64 = std.u64.MAX,
     tls_ready: bool = false,
     tls_rx: NetSrcTlsRx = NetSrcTlsRx {},
+    tls_held: Vec<u8> = [],
+    tls_held_ms: u64 = 0,
+    tls_need_drain: bool = false,
+    tls_fence_ms: u64 = 0,
+    tls_fence_until_ms: u64 = 0,
     wire_out: NetSrcOutbox = NetSrcOutbox {},
     dns_serial: u64 = 0,
     dns_host: str = "",
@@ -154,6 +160,12 @@ priv struct NetSrcSlot {
     warmup_until_ms: u64 = 0,
     warmup_done: bool = false,
     cut_pending: bool = false,
+    unmute_gen: u64 = 0,
+    unmute_active: bool = false,
+    unmute_until_ms: u64 = 0,
+    pre_edge_ms: u64 = 0,
+    unmute_fd_marked: bool = false,
+    unmute_listen_marked: bool = false,
     relisten_at_ms: u64 = 0,
 }
 
@@ -394,6 +406,12 @@ priv fn netsrc_close_conn(mut ns: NetSrcState, i: u64, mut io: reactor.Loop, mut
     ns.slots[i].tls_slot = std.u64.MAX
     ns.slots[i].tls_ready = false
     ns.slots[i].tls_rx = NetSrcTlsRx {}
+    ns.slots[i].tls_held.clear()
+    ns.slots[i].tls_held_ms = 0
+    ns.slots[i].tls_need_drain = false
+    ns.slots[i].tls_fence_ms = 0
+    ns.slots[i].tls_fence_until_ms = 0
+    ns.slots[i].unmute_fd_marked = false
     if tslot != std.u64.MAX { netsrc_remove_tls(mut ns, mut tls, tslot) }
     if ns.slots[i].fd != 0 {
         reactor.Reactor.close_handle(mut io, ns.slots[i].fd) ?? ()
@@ -791,10 +809,16 @@ priv fn netsrc_pump_pending(mut ns: NetSrcState, i: u64, mut io: reactor.Loop, n
         }
         let drop_it = false
         let promoted = false
-        if p.readable && p.conn.phase != .Closing {
+        let p_unmarked = ns.slots[i].unmute_active && !p.unmute_marked
+        let p_cut = p_unmarked || (p.unmute_marked && rx_is_pending(mut io, p.fd))
+        if (p.readable || p_cut) && p.conn.phase != .Closing {
             p.readable = false
             let pbudget = NetSrcBudget {}
             for step in 0..4u64 {
+                if p_cut && !p_unmarked && step > 0 && !rx_is_pending(mut io, p.fd) {
+                    p.readable = true
+                    break
+                }
                 let st = match try reactor.Reactor.read(mut io, p.fd, mut buf) {
                     .Ok(v) => v,
                     .Err(_) => { drop_it = true; break },
@@ -804,7 +828,10 @@ priv fn netsrc_pump_pending(mut ns: NetSrcState, i: u64, mut io: reactor.Loop, n
                 let rnd = [0u8; 1528]
                 if p.conn.phase == .ServerC0C1 { Host.random(mut rnd) }
                 let allow_pub = ns.slots[i].fd == 0
-                let res = rtmp_feed(mut p.conn, buf[0..n], now_ms, rnd, ns.slots[i].cred.expose(), allow_pub, covered, mut pbudget)
+                let rx_ms = if p_cut && ns.slots[i].unmute_active && ns.slots[i].pre_edge_ms != 0 {
+                    ns.slots[i].pre_edge_ms
+                } else { now_ms }
+                let res = rtmp_feed_at(mut p.conn, buf[0..n], now_ms, rx_ms, rnd, ns.slots[i].cred.expose(), allow_pub, covered, mut pbudget)
                 std.mem.volatile_zero(mut buf[0..n])
                 if res.rejected {
                     ns.slots[i].rejected += 1
@@ -814,6 +841,7 @@ priv fn netsrc_pump_pending(mut ns: NetSrcState, i: u64, mut io: reactor.Loop, n
                 if res.became_live {
                     let _ = Host.decode(0, stream, 0, [], 0)
                     ns.slots[i].fd = p.fd
+                    ns.slots[i].unmute_fd_marked = p.unmute_marked
                     ns.slots[i].tcp_connected = true
                     ns.slots[i].tls_ready = true
                     ns.slots[i].readable = step == 3
@@ -924,6 +952,11 @@ priv fn netsrc_tls_advance_rx(mut rx: NetSrcTlsRx) {
     if !rx.desync { rx.lo_ms = rx.partial_ms }
 }
 
+priv fn netsrc_tls_partial_need(rx: NetSrcTlsRx) -> u64 {
+    if rx.desync || rx.partial_ms.is_none() { return 0 }
+    if rx.rem > 0 { rx.rem } else { 5u64.saturating_sub(rx.hdr_len.to_u64()) }
+}
+
 priv fn netsrc_feed_plain(mut sl: NetSrcSlot, stream: u32, epoch: u64, data: [u8], now_ms: u64, rx_lo_ms: u64, covered: bool,
     mut budget: NetSrcBudget) -> str
     needs { Host } {
@@ -971,8 +1004,9 @@ priv fn netsrc_feed_plain(mut sl: NetSrcSlot, stream: u32, epoch: u64, data: [u8
 }
 
 priv fn netsrc_pump_conn(mut ns: NetSrcState, i: u64, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>,
-    allow_hevc: bool, now_ms: u64, epoch: u64, covered: bool)
+    allow_hevc: bool, now_ms: u64, epoch: u64, covered: bool, stop_at_mark: bool, mut drained_out: bool)
     needs { reactor.Reactor, tlsx.Tls, Host } {
+    drained_out = true
     let fd = ns.slots[i].fd
     if fd == 0 { return }
     let is_listen = ns.slots[i].spec.kind == "rtmp" && ns.slots[i].spec.mode == "listen"
@@ -1005,8 +1039,70 @@ priv fn netsrc_pump_conn(mut ns: NetSrcState, i: u64, mut io: reactor.Loop, mut 
     let buf = [0u8; 16384]
     let more_read = false
     let budget = NetSrcBudget {}
+    let can_read = true
+    if ns.slots[i].tls_fence_ms != 0 && now_ms >= ns.slots[i].tls_fence_until_ms {
+        ns.slots[i].tls_fence_ms = 0
+        ns.slots[i].tls_fence_until_ms = 0
+        ns.slots[i].tls_need_drain = false
+    }
+    let tls_fence = ns.slots[i].tls_fence_ms
+    let tls_fencing = tslot != std.u64.MAX && ns.slots[i].tls_ready && tls_fence != 0 &&
+        ns.slots[i].tls_rx.lo_ms is .Some(lo_f) && lo_f <= tls_fence
+    // Never hold back socket reads while outgoing wire_out is blocked.
+    let tls_old_complete = tls_fencing && ns_out_empty(ns.slots[i].wire_out) &&
+        !ns.slots[i].tls_rx.desync && ns.slots[i].tls_rx.partial_ms.is_none() &&
+        ns.slots[i].tls_rx.lo_ms is .Some(lo0) && lo0 < now_ms
+    if tslot != std.u64.MAX && ns.slots[i].tls_ready && (ns.slots[i].tls_need_drain || tls_old_complete) {
+        // After a mute edge, drain the current finite TLS BIO batch before
+        // feeding fresh ciphertext so continuous small records cannot pin lo_ms.
+        can_read = false
+        more_read = true
+    } else if tslot != std.u64.MAX && !ns.slots[i].tls_held.is_empty() {
+        let held = std.mem.replace(mut ns.slots[i].tls_held, [])
+        let held_ms = ns.slots[i].tls_held_ms
+        match try tlsx.Tls.feed_rx(mut tls[tslot], held.view_of()) {
+            .Ok(()) => {
+                netsrc_tls_note_rx(mut ns.slots[i].tls_rx, held.view_of(), held_ms)
+                ns.slots[i].tls_held_ms = 0
+                if ns.slots[i].tls_ready && tls_fence != 0 && (tls_fencing || held_ms <= tls_fence) &&
+                    ns.slots[i].tls_rx.partial_ms.is_none() {
+                    can_read = false
+                    more_read = true
+                }
+            },
+            .Err(.Capacity) => {
+                ns.slots[i].tls_held = move held
+                more_read = true
+                can_read = false
+            },
+            .Err(_) => {
+                netsrc_fail_conn(mut ns, i, mut io, mut tls, now_ms, "TLS input error")
+                return
+            },
+        }
+    }
+    let fd_unmarked = ns.slots[i].unmute_active && !ns.slots[i].unmute_fd_marked
+    let was_pending = stop_at_mark && rx_is_pending(mut io, fd)
+    let rx_ms = if (was_pending || fd_unmarked) && ns.slots[i].pre_edge_ms != 0 {
+        ns.slots[i].pre_edge_ms
+    } else { now_ms }
     for step in 0..NETSRC_READ_STEPS {
-        let st = match try reactor.Reactor.read(mut io, fd, mut buf) {
+        if !can_read { break }
+        if was_pending && step > 0 && !rx_is_pending(mut io, fd) {
+            more_read = true
+            break
+        }
+        let read_cap = buf.len()
+        let closing_partial = false
+        if tslot != std.u64.MAX && ns.slots[i].tls_ready && tls_fence != 0 &&
+            ns.slots[i].tls_rx.lo_ms is .Some(lo) && lo <= tls_fence && lo < now_ms {
+            let need = netsrc_tls_partial_need(ns.slots[i].tls_rx)
+            if need > 0 {
+                read_cap = std.num.min(read_cap, need)
+                closing_partial = true
+            }
+        }
+        let st = match try reactor.Reactor.read(mut io, fd, mut buf[0..read_cap]) {
             .Ok(v) => v,
             .Err(_) => {
                 netsrc_fail_conn(mut ns, i, mut io, mut tls, now_ms, "socket read failed")
@@ -1020,18 +1116,34 @@ priv fn netsrc_pump_conn(mut ns: NetSrcState, i: u64, mut io: reactor.Loop, mut 
         let .Bytes(n) = st else { break }
         ns.slots[i].last_rx_ms = now_ms
         if tslot == std.u64.MAX {
-            let err = netsrc_feed_plain(mut ns.slots[i], stream, epoch, buf[0..n], now_ms, now_ms, covered, mut budget)
+            let err = netsrc_feed_plain(mut ns.slots[i], stream, epoch, buf[0..n], now_ms, rx_ms, covered, mut budget)
             let rtmp_closing = ns.slots[i].rtmp is .Some(rc) && rc.phase == .Closing
             if !err.is_empty() || rtmp_closing {
                 netsrc_fail_conn(mut ns, i, mut io, mut tls, now_ms, err)
                 return
             }
         } else {
-            if (try tlsx.Tls.feed_rx(mut tls[tslot], buf[0..n])).is_err() {
-                netsrc_fail_conn(mut ns, i, mut io, mut tls, now_ms, "TLS input error")
-                return
+            match try tlsx.Tls.feed_rx(mut tls[tslot], buf[0..n]) {
+                .Ok(()) => {
+                    netsrc_tls_note_rx(mut ns.slots[i].tls_rx, buf[0..n], rx_ms)
+                    if closing_partial && ns.slots[i].tls_rx.partial_ms.is_none() {
+                        more_read = true
+                        break
+                    }
+                },
+                .Err(.Capacity) => {
+                    // Retain the unfed ciphertext chunk with its original
+                    // receipt time and let Tls.step/Tls.read drain the BIO.
+                    ns.slots[i].tls_held = buf[0..n].to_vec()
+                    ns.slots[i].tls_held_ms = rx_ms
+                    more_read = true
+                    break
+                },
+                .Err(_) => {
+                    netsrc_fail_conn(mut ns, i, mut io, mut tls, now_ms, "TLS input error")
+                    return
+                },
             }
-            netsrc_tls_note_rx(mut ns.slots[i].tls_rx, buf[0..n], now_ms)
         }
         if step + 1 == NETSRC_READ_STEPS { more_read = true }
     }
@@ -1155,8 +1267,32 @@ priv fn netsrc_pump_conn(mut ns: NetSrcState, i: u64, mut io: reactor.Loop, mut 
         // with no pending TX bytes (ruling out SSL_ERROR_WANT_WRITE).
         if tls_drained && tls_tx_empty && !tls_tx_saw {
             netsrc_tls_advance_rx(mut ns.slots[i].tls_rx)
-        } else if tls_drained && !want_write && ns.slots[i].tls_rx.lo_ms.is_some() && ns.slots[i].tls_rx.partial_ms.is_none() {
-            ns.slots[i].readable = true
+            ns.slots[i].tls_need_drain = false
+            if ns.slots[i].tls_fence_ms != 0 && !ns.slots[i].unmute_active {
+                let past = match ns.slots[i].tls_rx.lo_ms {
+                    .None => true,
+                    .Some(lo) => lo > ns.slots[i].tls_fence_ms,
+                }
+                if past {
+                    ns.slots[i].tls_fence_ms = 0
+                    ns.slots[i].tls_fence_until_ms = 0
+                }
+            }
+        } else {
+            let need_fence = ns.slots[i].tls_ready && ns.slots[i].tls_fence_ms != 0 &&
+                ns.slots[i].tls_rx.lo_ms is .Some(lo) && lo <= ns.slots[i].tls_fence_ms
+            // Only pause socket reads for unread plaintext in the BIO, or one
+            // follow-up turn after TLS TX already flushed; never while blocked
+            // on outgoing socket writes (want_write).
+            if need_fence && (!tls_drained || !want_write) {
+                ns.slots[i].tls_need_drain = true
+                ns.slots[i].readable = true
+            } else {
+                ns.slots[i].tls_need_drain = false
+                if tls_drained && !want_write && ns.slots[i].tls_rx.lo_ms.is_some() && ns.slots[i].tls_rx.partial_ms.is_none() {
+                    ns.slots[i].readable = true
+                }
+            }
         }
     }
 
@@ -1170,6 +1306,9 @@ priv fn netsrc_pump_conn(mut ns: NetSrcState, i: u64, mut io: reactor.Loop, mut 
         ns.slots[i].last_media_ms != 0 {
         ns.slots[i].backoff_ms = NETSRC_BACKOFF_MIN_MS
     }
+    let sock_done = !stop_at_mark || !rx_is_pending(mut io, fd)
+    let tls_done = tslot == std.u64.MAX || (ns.slots[i].tls_held.is_empty() && (!ns.slots[i].tls_ready || (tls_drained && !ns.slots[i].tls_need_drain)))
+    drained_out = sock_done && tls_done
 }
 
 // Enforce a Cover/Uncover privacy cut on transport state before any DNS
@@ -1348,9 +1487,13 @@ priv fn netsrc_pump(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>
         }
     }
 
+    let bound_ns: Vec<str> = []
     for i in 0u64..NETSRC_SLOTS {
         if !s.netsrc.slots[i].active { continue }
+        let slot_sid = s.netsrc.slots[i].spec.id.clone()
+        if !slot_sid.is_empty() { bound_ns.push(slot_sid.clone()) }
         if s.netsrc.slots[i].dns_serial != 0 {
+            if net_unmute_pending(s.mutes, slot_sid) { complete_net_unmute(mut s, slot_sid) }
             if now_ms.saturating_sub(s.netsrc.slots[i].started_ms) >= NETSRC_CONNECT_TIMEOUT_MS {
                 s.netsrc.slots[i].dns_serial = 0
                 s.netsrc.slots[i].dns_host = ""
@@ -1366,6 +1509,7 @@ priv fn netsrc_pump(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>
             match try reactor.Reactor.listen_tcp(mut io, bind, port) {
                 .Ok(lfd) => {
                     s.netsrc.slots[i].listener_fd = lfd
+                    s.netsrc.slots[i].unmute_listen_marked = false
                     s.netsrc.slots[i].relisten_at_ms = 0
                 },
                 .Err(_) => {
@@ -1379,11 +1523,76 @@ priv fn netsrc_pump(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>
             netsrc_start_slot(mut s, i, mut io, mut tls, dns, now_ms)
         }
         let epoch = s.demand.netsrc_receive[i]
-        if s.netsrc.slots[i].listener_fd != 0 {
+        let want_gen = net_unmute_gen(s.mutes, slot_sid)
+        if want_gen != 0 && s.netsrc.slots[i].unmute_gen != want_gen {
+            s.netsrc.slots[i].unmute_gen = want_gen
+            s.netsrc.slots[i].unmute_active = true
+            s.netsrc.slots[i].unmute_until_ms = now_ms.saturating_add(NET_UNMUTE_HARD_LIMIT_MS)
+            s.netsrc.slots[i].pre_edge_ms = now_ms
+            if s.netsrc.slots[i].tls_slot != std.u64.MAX {
+                s.netsrc.slots[i].tls_fence_ms = now_ms
+                s.netsrc.slots[i].tls_fence_until_ms = now_ms.saturating_add(NET_UNMUTE_HARD_LIMIT_MS)
+            }
+            s.netsrc.slots[i].unmute_fd_marked = false
+            s.netsrc.slots[i].unmute_listen_marked = false
+            for p in mut s.netsrc.slots[i].pending { p.unmute_marked = false }
+        }
+        if s.netsrc.slots[i].unmute_active {
+            let lfd = s.netsrc.slots[i].listener_fd
+            if lfd != 0 && !s.netsrc.slots[i].unmute_listen_marked {
+                if (try reactor.Reactor.rx_mark(mut io, lfd)).is_ok() {
+                    s.netsrc.slots[i].unmute_listen_marked = true
+                }
+            }
+            for p in mut s.netsrc.slots[i].pending {
+                if !p.unmute_marked && (try reactor.Reactor.rx_mark(mut io, p.fd)).is_ok() {
+                    p.unmute_marked = true
+                }
+            }
+            let cfd = s.netsrc.slots[i].fd
+            if cfd != 0 && !s.netsrc.slots[i].unmute_fd_marked {
+                if (try reactor.Reactor.rx_mark(mut io, cfd)).is_ok() {
+                    s.netsrc.slots[i].unmute_fd_marked = true
+                }
+            }
+        }
+        if s.netsrc.slots[i].listener_fd != 0 || !s.netsrc.slots[i].pending.is_empty() {
             netsrc_pump_pending(mut s.netsrc, i, mut io, now_ms, epoch, covered)
         }
+        let conn_drained = true
         if s.netsrc.slots[i].fd != 0 {
-            netsrc_pump_conn(mut s.netsrc, i, mut io, mut tls, allow_hevc, now_ms, epoch, covered)
+            let stop_at_mark = s.netsrc.slots[i].unmute_active && s.netsrc.slots[i].unmute_fd_marked
+            netsrc_pump_conn(mut s.netsrc, i, mut io, mut tls, allow_hevc, now_ms, epoch, covered, stop_at_mark, mut conn_drained)
+        }
+        if s.netsrc.slots[i].unmute_active {
+            let lfd = s.netsrc.slots[i].listener_fd
+            let listen_ok = lfd == 0 || (s.netsrc.slots[i].unmute_listen_marked && !rx_is_pending(mut io, lfd))
+            let pend_ok = for p in s.netsrc.slots[i].pending {
+                if p.conn.phase != .Closing && (!p.unmute_marked || rx_is_pending(mut io, p.fd)) {
+                    break false
+                }
+            } else { true }
+            let conn_ok = s.netsrc.slots[i].fd == 0 || (s.netsrc.slots[i].unmute_fd_marked && conn_drained)
+            let hard_expired = now_ms >= s.netsrc.slots[i].unmute_until_ms
+            if (listen_ok && pend_ok && conn_ok) || hard_expired {
+                s.netsrc.slots[i].unmute_active = false
+                s.netsrc.slots[i].unmute_until_ms = 0
+                s.netsrc.slots[i].pre_edge_ms = 0
+                s.netsrc.slots[i].unmute_fd_marked = false
+                s.netsrc.slots[i].unmute_listen_marked = false
+                for p in mut s.netsrc.slots[i].pending { p.unmute_marked = false }
+                if want_gen != 0 {
+                    if s.netsrc.slots[i].tls_slot != std.u64.MAX {
+                        s.netsrc.slots[i].tls_fence_ms = now_ms
+                    }
+                    complete_net_unmute(mut s, slot_sid)
+                }
+            } else if want_gen != 0 && net_unmute_expired(s.mutes, slot_sid, ticks()) {
+                if s.netsrc.slots[i].tls_slot != std.u64.MAX {
+                    s.netsrc.slots[i].tls_fence_ms = now_ms
+                }
+                complete_net_unmute(mut s, slot_sid)
+            }
         }
         let stream = NETSRC_BASE + i.to_u32()
         let decoded = if covered { 0u64 } else { Host.decode(6, stream, 0, [], 0) }
@@ -1401,6 +1610,7 @@ priv fn netsrc_pump(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>
             ingest_report_link(mut s.ingest_x, report, now_ms)
         }
     }
+    complete_unbound_net_unmutes(mut s, "netsrc", bound_ns.view_of())
 }
 
 priv fn netsrc_has_video(sl: NetSrcSlot) -> bool {
@@ -1492,6 +1702,7 @@ priv fn netsrc_event(mut s: Server, mut io: reactor.Loop, event: reactor.Event, 
             if event is .Closed { .. } {
                 reactor.Reactor.close_handle(mut io, fd) ?? ()
                 s.netsrc.slots[i].listener_fd = 0
+                s.netsrc.slots[i].unmute_listen_marked = false
                 if s.netsrc.slots[i].fd == 0 {
                     netsrc_schedule_retry(mut s.netsrc.slots[i], netsrc_now_ms(), "RTMP listener closed")
                 }
@@ -3482,4 +3693,23 @@ test "network input state codes skip waiting-for-publisher and classify failures
     assert ingest_srt_error_code("bonding: use mode=listener") == "invalid_url"
     assert ingest_srt_error_code("cannot bind: address in use") == "port_in_use"
     assert ingest_srt_error_code("cannot listen on 0.0.0.0:9000") == "bind_failed"
+}
+
+test "netsrc_tls_partial_need tracks crossing TLS record header and body until watermark clears" {
+    let rx = NetSrcTlsRx {}
+    assert netsrc_tls_partial_need(rx) == 0
+    // Feed 3 bytes of a 5-byte TLS application-data header (length 10) at t=100.
+    netsrc_tls_note_rx(mut rx, [23u8, 3, 3], 100)
+    assert rx.lo_ms == .Some(100) && netsrc_tls_partial_need(rx) == 2
+    // Complete the header at t=200; 10 body bytes remain.
+    netsrc_tls_note_rx(mut rx, [0u8, 10], 200)
+    assert rx.lo_ms == .Some(100) && netsrc_tls_partial_need(rx) == 10
+    // Advance while still partial keeps lo_ms pinned to 100.
+    netsrc_tls_advance_rx(mut rx)
+    assert rx.lo_ms == .Some(100)
+    // Complete the body at t=200; partial_ms clears and advance drops lo_ms.
+    netsrc_tls_note_rx(mut rx, [0u8; 10], 200)
+    assert netsrc_tls_partial_need(rx) == 0 && rx.partial_ms.is_none()
+    netsrc_tls_advance_rx(mut rx)
+    assert rx.lo_ms.is_none()
 }
