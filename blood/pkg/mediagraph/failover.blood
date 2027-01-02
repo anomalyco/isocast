@@ -26,6 +26,13 @@ pub struct Failover {
 pub fn Failover.new(config: Failover.Config) -> Failover { Failover { config: config.clone() } }
 pub fn Failover.state(f: Failover) -> Failover.State { f.state }
 
+/// Cancel any in-progress recovery hold without changing a degraded state,
+/// bad-signal timing or cut dwell.
+pub fn Failover.reset_recovery(mut f: Failover) {
+    f.good_since = .None
+    if f.state is .Recovering { f.state = .Fallback }
+}
+
 priv fn unhealthy(c: Failover.Config, h: capture.Health) -> Option<Reason> {
     if h.state is .Offline { return .Some(.Offline) }
     if h.stale_ms > c.max_stale_ms { return .Some(.Stale) }
@@ -139,4 +146,27 @@ test "Failover fuzz: arbitrary telemetry respects cut dwell and target identity"
             }
         }
     }
+}
+
+test "reset_recovery clears degraded-scene recovery hold without altering state or bad timing" {
+    let f = Failover.new(Failover.Config { degraded: .Scene(2), ..phone() })
+    let ok = capture.Health { state: .Healthy, bitrate_kbps: 1800 }
+    let low = capture.Health { bitrate_kbps: 499, ..ok }
+    assert f.observe(0, low) == .Some(.SwitchTo { target_id: 2, reason: .LowBitrate })
+    // Accrue 4950 ms of the 5000 ms recovery hold while holding the degraded scene.
+    assert f.observe(100, ok).is_none() && f.state() is .Degraded
+    assert f.observe(5050, ok).is_none() && f.state() is .Degraded
+    f.reset_recovery()
+    assert f.state() is .Degraded
+    // Requires a full 5000 ms again.
+    assert f.observe(5100, ok).is_none()
+    assert f.observe(10099, ok).is_none()
+    assert f.observe(10100, ok) == .Some(.Restore { target_id: 1 }) && f.state() is .Live
+    // Also preserves bad-signal timing and maps Recovering -> Fallback.
+    assert f.observe(11100, low) == .Some(.SwitchTo { target_id: 2, reason: .LowBitrate })
+    f.reset_recovery()
+    assert f.observe(13100, low) == .Some(.SwitchTo { target_id: 3, reason: .LowBitrate })
+    assert f.observe(13200, ok).is_none() && f.state() is .Recovering
+    f.reset_recovery()
+    assert f.state() is .Fallback
 }

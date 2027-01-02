@@ -193,6 +193,7 @@ priv fn collect_visible_sources_with(setup: isocast.proto.Setup, roots: [(u64, s
         let sid = setup.sources[i].id
         if !sid.is_empty() && !source_index.contains(sid) { source_index.insert(sid.clone(), i) }
     }
+    let canvas_ids = isocast.proto.scene_canvas_ids(setup.raw)
     let visited_main = Vec.filled<bool>(raw_scenes.len(), false)
     let visited_extra = std.BTreeSet.new<str>()
     let visited_sources = std.BTreeSet.new<str>()
@@ -215,7 +216,7 @@ priv fn collect_visible_sources_with(setup: isocast.proto.Setup, roots: [(u64, s
             let sc_items = isocast.proto.get(sc, "items")
             let has_extra = false
             if !cid.is_empty() {
-                if resolve_extra_canvas_slot(sc, cid) is .Some((lay, _)) {
+                if resolve_extra_canvas_slot(sc, cid, canvas_ids.view_of()) is .Some((lay, _)) {
                     has_extra = true
                     sc_items = isocast.proto.get(lay, "items")
                     let lflt = isocast.proto.get(lay, "filters")
@@ -261,20 +262,25 @@ priv fn collect_visible_sources(setup: isocast.proto.Setup, roots: [(u64, str)])
 }
 
 priv fn snapshot_mask_refs(setup: isocast.proto.Setup, filters: std.json.Value, mut ids: std.BTreeSet<str>) {
-    let raw_scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
+    let .List { items: frows } = filters else { return }
+    if frows.len() == 0 { return }
     let seen = std.BTreeSet.new<str>()
     let visits = 0u64
-    for f in isocast.proto.items(filters) {
+    for fi in 0..frows.len() {
+        let f = frows.get(fi)
         if !isocast.proto.flag(f, "enabled", true) { continue }
         if isocast.proto.text(f, "kind", "") != "source_mask" { continue }
         let m = isocast.proto.text(f, "mask_source", "")
         if !m.is_empty() { let _ = ids.insert(m) }
         let ms = isocast.proto.text(f, "mask_scene", "")
         if !ms.is_empty() && seen.insert(ms.clone()) {
-            for sc in raw_scenes {
-                if isocast.proto.text(sc, "id", "") == ms {
-                    snapshot_item_refs(setup, isocast.proto.get(sc, "items"), mut ids, mut seen, mut visits, 0)
-                    break
+            if setup.raw.get_view("scenes") is .Some(raw_scenes) && raw_scenes is .List { items: srows } {
+                for si in 0..srows.len() {
+                    let sc = srows.get(si)
+                    if isocast.proto.text(sc, "id", "") == ms {
+                        snapshot_item_refs(setup, isocast.proto.get(sc, "items"), mut ids, mut seen, mut visits, 0)
+                        break
+                    }
                 }
             }
         }
@@ -308,7 +314,7 @@ priv fn snapshot_item_refs(setup: isocast.proto.Setup, items: std.json.Value, mu
 
 priv fn snapshot_item_refs_canvas(setup: isocast.proto.Setup, items: std.json.Value, canvas: str,
     mut ids: std.BTreeSet<str>, mut seen: std.BTreeSet<str>, mut visits: u64, depth: u32) {
-    let raw_scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
+    let canvas_ids = if !canvas.is_empty() { isocast.proto.scene_canvas_ids(setup.raw) } else { [] }
     let seen_extra = std.BTreeSet.new<str>()
     let queue: Vec<(str, str, u32)> = []
     let init_q: Vec<(str, u32)> = []
@@ -327,23 +333,26 @@ priv fn snapshot_item_refs_canvas(setup: isocast.proto.Setup, items: std.json.Va
         } else {
             if !seen.insert(nested.clone()) { continue }
         }
-        for sc in raw_scenes {
-            if isocast.proto.text(sc, "id", "") == nested {
-                let sc_items = isocast.proto.get(sc, "items")
-                let has_extra = false
-                if !cid.is_empty() {
-                    if resolve_extra_canvas_slot(sc, cid) is .Some((lay, _)) {
-                        has_extra = true
-                        sc_items = isocast.proto.get(lay, "items")
+        if setup.raw.get_view("scenes") is .Some(raw_scenes) && raw_scenes is .List { items: srows } {
+            for si in 0..srows.len() {
+                let sc = srows.get(si)
+                if isocast.proto.text(sc, "id", "") == nested {
+                    let sc_items = isocast.proto.get(sc, "items")
+                    let has_extra = false
+                    if !cid.is_empty() {
+                        if resolve_extra_canvas_slot(sc, cid, canvas_ids.view_of()) is .Some((lay, _)) {
+                            has_extra = true
+                            sc_items = isocast.proto.get(lay, "items")
+                        }
                     }
+                    let next_cid = if !cid.is_empty() && (has_extra || scene_has_css_layout(sc)) { cid } else { "" }
+                    let sub_q: Vec<(str, u32)> = []
+                    snapshot_scan_items(sc_items, mut ids, mut sub_q, sc_depth, 0, mut visits)
+                    for (child, child_depth) in sub_q {
+                        queue.push((child.clone(), next_cid.clone(), child_depth))
+                    }
+                    break
                 }
-                let next_cid = if !cid.is_empty() && (has_extra || scene_has_css_layout(sc)) { cid } else { "" }
-                let sub_q: Vec<(str, u32)> = []
-                snapshot_scan_items(sc_items, mut ids, mut sub_q, sc_depth, 0, mut visits)
-                for (child, child_depth) in sub_q {
-                    queue.push((child.clone(), next_cid.clone(), child_depth))
-                }
-                break
             }
         }
     }
@@ -378,7 +387,8 @@ priv fn snapshot_scene_refs(setup: isocast.proto.Setup, r: SnapRequest, d: Deman
     let items = isocast.proto.get(scenes[i], "items")
     let has_extra = false
     if !r.canvas.is_empty() {
-        if resolve_extra_canvas_slot(scenes[i], r.canvas) is .Some((lay, _)) {
+        let canvas_ids = isocast.proto.scene_canvas_ids(setup.raw)
+        if resolve_extra_canvas_slot(scenes[i], r.canvas, canvas_ids.view_of()) is .Some((lay, _)) {
             has_extra = true
             items = isocast.proto.get(lay, "items")
         }
@@ -767,8 +777,8 @@ priv fn snapshot_scene_with(mut cache: SnapLayoutCache, r: SnapRequest, full_mod
         // Scripted displays have the same nested named layouts as the
         // compositor. The stand-in normally checks only the vertical key.
         let rows = isocast.proto.items(isocast.proto.get(compose_setup.raw, "scenes"))
-        if state.scene < rows.len() && snapshot_layout(rows[state.scene], r.canvas).is_object() {
-            let layout = snapshot_layout(rows[state.scene], r.canvas)
+        let layout = if state.scene < rows.len() { snapshot_layout(compose_setup, rows[state.scene], r.canvas) } else { std.json.Value.Null }
+        if layout.is_object() {
             display_items(mut screen, mut scene, state, compose_setup, isocast.proto.get(layout, "items"),
                 compositor.Rect.full(view.width, view.height), 1.0, 1.0, "", 0, false)
         } else { screens(mut screen, mut scene, state, compose_setup, view, false) }

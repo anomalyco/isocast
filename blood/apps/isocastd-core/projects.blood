@@ -1,10 +1,18 @@
 namespace isocastd_core
 
+priv const MAX_PROJECT_ID_BYTES: u64 = 256
+priv const MAX_PROJECT_FILE_LEAF_BYTES: u64 = 1024
+priv const MAX_PROJECT_STARTED_AT_BYTES: u64 = 64
+
+priv fn project_info_at_cap(dir: mediaio.Dir, cap: u64, mut used: u64, mut hit_cap: bool) -> std.json.Value needs { mediaio.Storage } {
+    let text = read_bounded_at_cap(dir, ".isocast-project.json", 65536, cap, mut used, mut hit_cap) ?? return .Null
+    std.json.Value.parse(text) ?? .Null
+}
+
 priv fn project_info_at(dir: mediaio.Dir) -> std.json.Value needs { mediaio.Storage } {
     let unused = 0u64
     let hit = false
-    let text = read_bounded_at_cap(dir, ".isocast-project.json", 65536, 0, mut unused, mut hit) ?? return .Null
-    std.json.Value.parse(text) ?? .Null
+    project_info_at_cap(dir, 0, mut unused, mut hit)
 }
 
 priv fn project_info(dir: str) -> std.json.Value needs { mediaio.Storage } {
@@ -27,8 +35,11 @@ priv fn project_row_paths(folder: str, id: str, name: str, takes: Vec<str>, file
 priv fn plugin_project_row(dir: str) -> Option<std.json.Value> needs { mediaio.Storage } {
     let handle = mediaio.Storage.open_dir_strict(dir) ?? return .None
     defer { mediaio.Storage.close_dir(move handle) ?? () }
-    let info = project_info_at(handle)
+    let used = 0u64
+    let info_hit = false
+    let info = project_info_at_cap(handle, MAX_TOTAL_METADATA_BYTES, mut used, mut info_hit)
     let project = isocast.proto.text(info, "id", "")
+    if project.len() > MAX_PROJECT_ID_BYTES { return .None }
     let names: Vec<str> = []
     for file in mediaio.Storage.list_dir_at(handle) ?? [] {
         if !(file.kind is .File) || file.name.starts_with(".") || !file.name.ends_with(".session.json") { continue }
@@ -38,7 +49,6 @@ priv fn plugin_project_row(dir: str) -> Option<std.json.Value> needs { mediaio.S
     let takes: Vec<str> = []
     let files: Vec<str> = []
     let warnings: Vec<str> = []
-    let used = 0u64
     let seen = 0u64
     for fname in names {
         if seen >= MAX_ENDED_SESSIONS { break }
@@ -62,7 +72,7 @@ priv fn plugin_project_row(dir: str) -> Option<std.json.Value> needs { mediaio.S
         if frows.len() > MAX_MANIFEST_FILES { continue }
         let bad = for f in frows {
             let fp = isocast.proto.text(f, "path", "")
-            if fp.is_empty() || has_separator(fp) || fp == ".." || fp == "." { break true }
+            if fp.is_empty() || fp.len() > MAX_PROJECT_FILE_LEAF_BYTES || has_separator(fp) || fp == ".." || fp == "." { break true }
         } else { false }
         if bad { continue }
         takes.push("$dir/$fname")
@@ -102,9 +112,11 @@ priv fn projects_in_dir(
             let dir = "$root/${folder.name}"
             if (try mediaio.Storage.open_sub_dir(root_dir, folder.name)) is .Ok(proj_dir) {
                 defer { mediaio.Storage.close_dir(move proj_dir) ?? () }
-                let info = project_info_at(proj_dir)
+                let info_hit = false
+                let info = project_info_at_cap(proj_dir, if rename { 0u64 } else { meta_cap }, mut used, mut info_hit)
+                if !rename && info_hit { truncated = true; break }
                 let id = isocast.proto.text(info, "id", "")
-                if id.is_empty() || (rename && target != id) { continue }
+                if id.is_empty() || id.len() > MAX_PROJECT_ID_BYTES || (rename && target != id) { continue }
                 let prefix = isocast.proto.text(info, "prefix", "")
                 let name = folder.name.strip_prefix(prefix) ?? folder.name.clone()
                 if !rename && !std.text.ascii_lower_str(name).contains(query) { continue }
@@ -159,7 +171,7 @@ priv fn projects_in_dir(
                                 ]).encode()
                                 index.index_session(stub, isocast.library.SessionInfo { id: id.clone(), folder: dir.clone(), take_index: .Some(take_num) }) ?? continue
                             }
-                            takes.push((mname.clone(), over.started_at.clone(), take_num, []))
+                            takes.push((mname.clone(), truncate_utf8(over.started_at, MAX_PROJECT_STARTED_AT_BYTES), take_num, []))
                             continue
                         },
                     }
@@ -176,12 +188,12 @@ priv fn projects_in_dir(
                     if frows.len() > MAX_MANIFEST_FILES { continue }
                     let bad = for f in frows {
                         let fp = isocast.proto.text(f, "path", "")
-                        if fp.is_empty() || has_separator(fp) || fp == ".." || fp == "." { break true }
+                        if fp.is_empty() || fp.len() > MAX_PROJECT_FILE_LEAF_BYTES || has_separator(fp) || fp == ".." || fp == "." { break true }
                     } else { false }
                     if bad { continue }
                     index.index_session(bytes, isocast.library.SessionInfo { id: id.clone(), folder: dir.clone(), take_index: .Some(take_num) }) ?? continue
                     let fpaths = [isocast.proto.text(f, "path", "") for f in frows]
-                    takes.push((mname.clone(), isocast.proto.text(doc, "started_at", ""), take_num, move fpaths))
+                    takes.push((mname.clone(), truncate_utf8(isocast.proto.text(doc, "started_at", ""), MAX_PROJECT_STARTED_AT_BYTES), take_num, move fpaths))
                 }
                 if takes.is_empty() { continue }
                 takes.sort_by { a, b =>
@@ -258,5 +270,25 @@ test "project listing sorts newest first, marks truncation, and rename reaches t
         let renamed = projects_with_budget(ctl, mut out, "rename_project",
             isocast.proto.object([("project", isocast.proto.string("p1")), ("name", isocast.proto.string("Archive"))]), 600)?
         assert isocast.proto.text(isocast.proto.get(renamed, "project"), "name", "") == "Archive"
+    }
+}
+
+test "project listing charges project metadata to budget and skips oversized ids and file leaves" {
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled } {
+        let setup = isocast.proto.parse_setup(r#"{"version":1,"recording":{"folder":"/lib"}}"#)?
+        let ctl = isocast.control.Controller.new(setup)
+        let bad_id = "x".repeat(300)
+        let f1 = "/lib/2026-12-03 12-00-00 BadId"
+        mediaio.Storage.write_atomic("$f1/.isocast-project.json", "{\"version\":1,\"id\":\"$bad_id\"}", 0o600)?
+        mediaio.Storage.write_atomic("$f1/take-1.session.json", "{\"version\":1,\"session\":\"$bad_id\",\"take_index\":1,\"setup\":\"s\",\"status\":\"complete\",\"started_at\":\"2026-12-03T12:00:00Z\",\"files\":[]}", 0o600)?
+        let f2 = "/lib/2026-12-02 12-00-00 BadLeaf"
+        let bad_leaf = "${"a".repeat(1100)}.mov"
+        mediaio.Storage.write_atomic("$f2/.isocast-project.json", "{\"version\":1,\"id\":\"p2\"}", 0o600)?
+        mediaio.Storage.write_atomic("$f2/take-1.session.json", "{\"version\":1,\"session\":\"p2\",\"take_index\":1,\"setup\":\"s\",\"status\":\"complete\",\"started_at\":\"2026-12-02T12:00:00Z\",\"files\":[{\"path\":\"$bad_leaf\",\"source\":\"program\",\"kind\":\"program\"}]}", 0o600)?
+        let out = isocast.control.Outcome { reply: .Immediate("") }
+        let listed = projects_with_budget(ctl, mut out, "list_projects", isocast.proto.object([]), 65536)?
+        assert isocast.proto.items(isocast.proto.get(listed, "projects")).is_empty()
+        let tight = projects_with_budget(ctl, mut out, "list_projects", isocast.proto.object([]), 100)?
+        assert isocast.proto.get(tight, "truncated").as_bool() == .Some(true)
     }
 }

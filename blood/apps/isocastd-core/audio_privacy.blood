@@ -17,6 +17,13 @@ priv struct AudioPrivacy {
     voice_was_indirect: [bool; 32] = [false; 32],
     voice_was_direct: [bool; 32] = [false; 32],
     voice_capture_floor: [i64; 32] = [std.i64.MIN; 32],
+    canvas_id_lo: [u64; 9] = [0u64; 9],
+    canvas_id_hi: [u64; 9] = [0u64; 9],
+    canvas_was_direct: [u16; 32] = [0u16; 32],
+    canvas_capture_floor: [i64; 288] = [std.i64.MIN; 288],
+    wasm_vod_epoch: u64 = 0,
+    wasm_vod_tainted: [bool; 32] = [false; 32],
+    wasm_vod_gen: [u64; 32] = [0u64; 32],
 }
 
 // Compute stable (source, filter) identities matching mixer_with's VST slot
@@ -204,6 +211,221 @@ priv fn sync_mixer_capture_floors(mut m: Mixer, d: Demand, has_out: bool, now_fr
         } else if !m.privacy.voice_was_direct[j] && ctl.gain != 0.0 {
             m.privacy.voice_was_direct[j] = true
             m.privacy.voice_capture_floor[j] = now_frame
+        }
+    }
+}
+
+// Check a live voice against the earliest armed capture-time floor among the
+// canvases in `mask` that actually receive the mix. A newcomer with a stricter
+// floor never silences a continuing audience sharing the same PCM.
+priv fn shared_capture_floor_ok(m: Mixer, mask: u16, j: u64, offset: i64) -> bool {
+    if mask == 0u16 || j >= 32 || j >= m.voices.len() || !m.voices[j].live { return true }
+    let any_armed = false
+    let min_floor = std.i64.MAX
+    for ci in 0u64..MAX_CANVASES {
+        let cbit = canvas_bit(ci)
+        if (mask & cbit) == 0u16 || (m.privacy.canvas_was_direct[j] & cbit) == 0u16 { continue }
+        let cf = m.privacy.canvas_capture_floor[j * MAX_CANVASES + ci]
+        if cf != NO_CAPTURE_FLOOR {
+            min_floor = std.num.min(min_floor, cf)
+            any_armed = true
+        }
+    }
+    if !any_armed { return true }
+    capture_at_ok(m, j, offset, min_floor)
+}
+
+@inline
+priv fn canvas_capture_floor_ok(m: Mixer, ci: u64, j: u64, offset: i64) -> bool {
+    shared_capture_floor_ok(m, canvas_bit(ci), j, offset)
+}
+
+// True when merging a previously owned recording canvas `ci` into `shared_mask`
+// at `split_abs` (48 kHz frames since clock.origin) would mix a live voice whose
+// capture-time floor still differs between `ci` and the shared audience.
+priv fn canvas_floor_blocks_share(m: Mixer, d: Demand, ci: u64, split_abs: u64, shared_mask: u16) -> bool {
+    if shared_mask == 0u16 || ci >= MAX_CANVASES || ci >= d.canvas_count.to_u64() { return false }
+    let ca = d.canvas_audio[ci]
+    if !ca.assigned || ca.graph_gen == 0 { return false }
+    let cbit = canvas_bit(ci)
+    let n = std.num.min(m.voices.len(), 32u64)
+    for j in 0u64..n {
+        if !m.voices[j].live || cover_blocks_voice(d, m.voices[j]) { continue }
+        let ctl = voice_control(m, d, j)
+        if !ctl.assigned || ctl.graph_gen != ca.graph_gen || ctl.gain == 0.0 { continue }
+        if (ca.active_mask & (1u32 << j.to_u32())) == 0u32 { continue }
+        let ci_armed = (m.privacy.canvas_was_direct[j] & cbit) != 0u16
+        let ci_floor = if ci_armed { m.privacy.canvas_capture_floor[j * MAX_CANVASES + ci] } else { NO_CAPTURE_FLOOR }
+        let sh_armed = false
+        let sh_unarmed = false
+        let sh_floor = std.i64.MAX
+        for si in 0u64..MAX_CANVASES {
+            let sbit = canvas_bit(si)
+            if (shared_mask & sbit) == 0u16 { continue }
+            if (m.privacy.canvas_was_direct[j] & sbit) != 0u16 {
+                let sf = m.privacy.canvas_capture_floor[j * MAX_CANVASES + si]
+                if sf != NO_CAPTURE_FLOOR {
+                    sh_floor = std.num.min(sh_floor, sf)
+                    sh_armed = true
+                }
+            } else {
+                sh_unarmed = true
+            }
+        }
+        if (sh_armed && !ci_armed) || (ci_armed && sh_unarmed) { return true }
+        if sh_armed && ci_armed && ci_floor != NO_CAPTURE_FLOOR && ci_floor != sh_floor {
+            let start = split_abs.saturating_sub(m.voices[j].began).to_i64()
+            if start - ctl.offset < std.num.max(ci_floor, sh_floor) { return true }
+        }
+    }
+    false
+}
+
+// Track live capture-time floors per (voice, canvas) on a multi-canvas public
+// bus, honoring archive eligibility when `archive` is true. A newly admitted
+// canvas only receives samples captured at or after its admission frame, while
+// canvases that already routed the voice keep their earlier floor uninterrupted.
+priv fn sync_bus_capture_floors(mut m: Mixer, d: Demand, canvases: u16, archive: bool, now_frame: i64) {
+    let climit = std.num.min(d.canvas_count.to_u64(), MAX_CANVASES)
+    if climit == 0 {
+        let n = std.num.min(m.voices.len(), 32u64)
+        for j in 0u64..n {
+            if !m.voices[j].live { continue }
+            let ctl = voice_control(m, d, j)
+            let routed = canvases != 0u16 && ctl.assigned && ctl.active && (!archive || ctl.vod) && !cover_blocks_voice(d, m.voices[j])
+            if !routed {
+                m.privacy.voice_was_direct[j] = false
+            } else if !m.privacy.voice_was_direct[j] && ctl.gain != 0.0 {
+                m.privacy.voice_was_direct[j] = true
+                m.privacy.voice_capture_floor[j] = now_frame
+            }
+        }
+        return
+    }
+    for ci in 0u64..MAX_CANVASES {
+        let cbit = canvas_bit(ci)
+        let active_canvas = ci < climit && (canvases & cbit) != 0u16 && d.canvas_audio[ci].assigned
+        let lo = if active_canvas { d.canvas_audio[ci].id_lo } else { 0u64 }
+        let hi = if active_canvas { d.canvas_audio[ci].id_hi } else { 0u64 }
+        if !active_canvas || m.privacy.canvas_id_lo[ci] != lo || m.privacy.canvas_id_hi[ci] != hi {
+            let clear = 0xffffu16 ^ cbit
+            for j in 0u64..32 {
+                m.privacy.canvas_was_direct[j] &= clear
+                m.privacy.canvas_capture_floor[j * MAX_CANVASES + ci] = NO_CAPTURE_FLOOR
+            }
+            m.privacy.canvas_id_lo[ci] = lo
+            m.privacy.canvas_id_hi[ci] = hi
+        }
+    }
+    let n = std.num.min(m.voices.len(), 32u64)
+    for j in 0u64..n {
+        if !m.voices[j].live { continue }
+        let ctl = voice_control(m, d, j)
+        let blocked = cover_blocks_voice(d, m.voices[j])
+        let vbit = 1u32 << j.to_u32()
+        let any_routed = false
+        let any_armed = false
+        let min_floor = std.i64.MAX
+        for ci in 0u64..climit {
+            let cbit = canvas_bit(ci)
+            let ca = d.canvas_audio[ci]
+            let routed = (canvases & cbit) != 0u16 && ca.assigned && ca.graph_gen != 0 &&
+                ctl.assigned && ctl.graph_gen == ca.graph_gen &&
+                (ca.active_mask & vbit) != 0u32 && (!archive || ctl.vod) && !blocked
+            if !routed {
+                m.privacy.canvas_was_direct[j] &= 0xffffu16 ^ cbit
+                continue
+            }
+            any_routed = true
+            let idx = j * MAX_CANVASES + ci
+            if (m.privacy.canvas_was_direct[j] & cbit) == 0u16 && ctl.gain != 0.0 {
+                m.privacy.canvas_was_direct[j] |= cbit
+                m.privacy.canvas_capture_floor[idx] = now_frame
+            }
+            if (m.privacy.canvas_was_direct[j] & cbit) != 0u16 {
+                let cf = m.privacy.canvas_capture_floor[idx]
+                if cf != NO_CAPTURE_FLOOR {
+                    min_floor = std.num.min(min_floor, cf)
+                    any_armed = true
+                }
+            }
+        }
+        if !any_routed {
+            m.privacy.voice_was_direct[j] = false
+        } else if any_armed {
+            m.privacy.voice_was_direct[j] = true
+            m.privacy.voice_capture_floor[j] = min_floor
+        }
+    }
+}
+
+// Fence shared public Wasm filter state when a voice becomes directly eligible
+// on an active archive (VOD) canvas after its current VM generation was fed
+// while explicitly excluded from VOD (`!ctl.vod`). An absent archive transport
+// does not taint an always-eligible voice, and indirect sidechain use does not
+// count as direct archive permission. Runs right after
+// fence_wasm_canvas_privacy_at and keeps bank.wasm_aud aligned on a bump.
+priv fn fence_wasm_vod_privacy_at(bus: WasmBus, mut clean: Mixer, m: Mixer, d: Demand,
+    pub_canvases: u16, vod_canvases: u16, listening: bool, mut bank: CanvasAudioBank, boundary_frame: i64) {
+    if !bus.has_specs.load(.Acquire) && bus.ready.load(.Acquire) == 0 { return }
+    if clean.privacy.wasm_vod_epoch != d.epoch {
+        clean.privacy.wasm_vod_tainted = [false; 32]
+        clean.privacy.wasm_vod_gen = [0u64; 32]
+        clean.privacy.wasm_vod_epoch = d.epoch
+    }
+    let (_, pub_auds) = compute_bus_routing(m, d, pub_canvases, false, false)
+    let climit = std.num.min(d.canvas_count.to_u64(), MAX_CANVASES)
+    let n = std.num.min(m.voices.len(), 32u64)
+    let bumped_rows: Vec<(str, u16, u64)> = []
+    bus.media.with { mut ms =>
+        remap_wasm_voices_locked(mut ms, m)
+        for j in 0u64..n {
+            if m.voices[j].guests.is_empty() || m.voices[j].name.is_empty() {
+                clean.privacy.wasm_vod_tainted[j] = false
+                clean.privacy.wasm_vod_gen[j] = 0u64
+                continue
+            }
+            let cur_gen = ms.voices[j].priv_gen
+            if clean.privacy.wasm_vod_gen[j] != cur_gen {
+                clean.privacy.wasm_vod_tainted[j] = false
+                clean.privacy.wasm_vod_gen[j] = cur_gen
+            }
+            let ctl = voice_control(m, d, j)
+            if !ctl.assigned { continue }
+            let pub_aud = pub_auds[j]
+            let mon_fed = listening && (ctl.monitor || (!d.covered && ctl.key && key_used(m, d, j, true, false)))
+            let fed = pub_aud != 0u16 || mon_fed
+            if !ctl.vod {
+                if fed { clean.privacy.wasm_vod_tainted[j] = true }
+                continue
+            }
+            if !clean.privacy.wasm_vod_tainted[j] || vod_canvases == 0u16 || ctl.gain == 0.0 { continue }
+            let vbit = 1u32 << j.to_u32()
+            let direct_vod = for ci in 0u64..climit {
+                if (vod_canvases & canvas_bit(ci)) == 0u16 { continue }
+                let ca = d.canvas_audio[ci]
+                if ca.assigned && ca.graph_gen == ctl.graph_gen && (ca.active_mask & vbit) != 0u32 {
+                    break true
+                }
+            } else { false }
+            if direct_vod {
+                let bumped = next_wasm_priv_gen(mut ms)
+                ms.voices[j].priv_gen = bumped
+                ms.voices[j].was_mon_only = false
+                ms.voices[j].was_non_direct = false
+                ms.voices[j].pub_primed = false
+                ms.voices[j].pub_audible = false
+                invalidate_wasm_voice_caches(mut ms, m.voices[j])
+                raise_wasm_pub_floor(mut ms, j, boundary_frame)
+                clean.privacy.wasm_vod_tainted[j] = false
+                clean.privacy.wasm_vod_gen[j] = bumped
+                bumped_rows.push((m.voices[j].name.clone(), pub_aud, bumped))
+            }
+        }
+    }
+    for (name, pub_aud, bumped) in bumped_rows {
+        if (bank.wasm_aud.find_index { row => row.0 == name }) is .Some(pi) {
+            bank.wasm_aud[pi] = (name.clone(), pub_aud, bumped)
         }
     }
 }
@@ -497,10 +719,18 @@ priv fn carry_audio_privacy(mut m: Mixer, next: Mixer) {
     let old_indirect = m.privacy.voice_was_indirect
     let old_direct = m.privacy.voice_was_direct
     let old_floor = m.privacy.voice_capture_floor
+    let old_c_direct = m.privacy.canvas_was_direct
+    let old_c_floor = m.privacy.canvas_capture_floor
+    let old_vod_tainted = m.privacy.wasm_vod_tainted
+    let old_vod_gen = m.privacy.wasm_vod_gen
     let old_tainted = m.privacy.source_tainted
     let next_indirect = [false; 32]
     let next_direct = [false; 32]
     let next_floor = [NO_CAPTURE_FLOOR; 32]
+    let next_c_direct = [0u16; 32]
+    let next_c_floor = [NO_CAPTURE_FLOOR; 288]
+    let next_vod_tainted = [false; 32]
+    let next_vod_gen = [0u64; 32]
     let next_tainted = 0u32
     let n = std.num.min(next.voices.len(), 32u64)
     for j in 0u64..n {
@@ -511,7 +741,13 @@ priv fn carry_audio_privacy(mut m: Mixer, next: Mixer) {
                 next_indirect[j] = old_indirect[i]
                 next_direct[j] = old_direct[i]
                 next_floor[j] = old_floor[i]
+                next_c_direct[j] = old_c_direct[i]
+                for ci in 0u64..MAX_CANVASES {
+                    next_c_floor[j * MAX_CANVASES + ci] = old_c_floor[i * MAX_CANVASES + ci]
+                }
             }
+            next_vod_tainted[j] = old_vod_tainted[i]
+            next_vod_gen[j] = old_vod_gen[i]
             if (old_tainted & (1u32 << i.to_u32())) != 0u32 {
                 next_tainted |= 1u32 << j.to_u32()
             }
@@ -520,6 +756,10 @@ priv fn carry_audio_privacy(mut m: Mixer, next: Mixer) {
     m.privacy.voice_was_indirect = next_indirect
     m.privacy.voice_was_direct = next_direct
     m.privacy.voice_capture_floor = next_floor
+    m.privacy.canvas_was_direct = next_c_direct
+    m.privacy.canvas_capture_floor = next_c_floor
+    m.privacy.wasm_vod_tainted = next_vod_tainted
+    m.privacy.wasm_vod_gen = next_vod_gen
     m.privacy.source_tainted = next_tainted
     m.privacy.vst_id_lo = next.privacy.vst_id_lo
     m.privacy.vst_id_hi = next.privacy.vst_id_hi
@@ -1245,4 +1485,177 @@ test "built-in filters with memory reset on first direct public exposure while p
         for sample in iso_out.samples { iso_peak = std.num.max(iso_peak, sample.abs()) }
         assert iso_peak > 0.05f32
     }
+}
+
+test "per-canvas capture floors gate newly admitted canvases without interrupting existing ones" {
+    let raw = r#"{"version":1,"name":"t","canvas":{"width":320,"height":180,"fps":20},"vertical":{"width":180,"height":320,"fps":20,"follow_main":true},"sources":[{"id":"mic","kind":"microphone","audio":{"follow_scene":true,"offset_ms":1600}},{"id":"tone","kind":"tone"}],"scenes":[{"id":"main_only","items":[{"source":"mic"}],"vertical":{"items":[]}},{"id":"both","items":[{"source":"mic"}],"vertical":{"items":[{"source":"mic"}]}},{"id":"vert_only","items":[],"vertical":{"items":[{"source":"mic"}]}}],"recording":{"program":{"audio":["mic","tone"]}}}"#
+    let setup = isocast.proto.parse_setup(raw)?
+    let m = mixer(setup, [], 0)?
+    let offset = 76800i64 // 1600 ms at 48 kHz
+
+    // Main-only at t=0.
+    let c0 = isocast.control.Controller.new(setup)
+    let d0 = Demand { epoch: 1, running: true, record: true }
+    canvas_sound_controls(mut d0, c0, [])
+    let bd0 = active_output_demand(m, d0, 3u16, false, false)
+    sync_bus_capture_floors(mut m, bd0, 3u16, false, 0)
+    assert m.privacy.voice_capture_floor[0] == 0
+    assert m.privacy.canvas_capture_floor[0] == 0
+    assert m.privacy.canvas_capture_floor[1] == NO_CAPTURE_FLOOR
+
+    // Split while vertical is newly admitted (unarmed) and main is armed keeps vertical owned.
+    let c1 = isocast.control.Controller.new(setup)
+    c1.scene = "both"
+    let d1 = Demand { epoch: 1, running: true, record: true }
+    canvas_sound_controls(mut d1, c1, [])
+    assert canvas_floor_blocks_share(m, d1, 1, 144000, 1u16)
+
+    // Expand to main + vertical at frame 144000 (3 s): main stays at 0, vertical gets 144000.
+    let bd1 = active_output_demand(m, d1, 3u16, false, false)
+    sync_bus_capture_floors(mut m, bd1, 3u16, false, 144000)
+    assert m.privacy.voice_capture_floor[0] == 0
+    m.cursor = 172800 // presents capture at 172800 - 76800 = 96000 (< 144000)
+    assert shared_capture_floor_ok(m, 1u16, 0, offset)
+    assert !canvas_capture_floor_ok(m, 1, 0, offset)
+    assert canvas_floor_blocks_share(m, d1, 1, 172800, 1u16)
+    m.cursor = 220800 // presents capture at 144000 (>= 144000)
+    assert shared_capture_floor_ok(m, 1u16, 0, offset)
+    assert canvas_capture_floor_ok(m, 1, 0, offset)
+    assert !canvas_floor_blocks_share(m, d1, 1, 220800, 1u16)
+
+    // Reorder sources via remix and verify per-canvas floors follow mic (0 -> 1).
+    let reordered = isocast.proto.parse_setup(r#"{"version":1,"name":"t","canvas":{"width":320,"height":180,"fps":20},"vertical":{"width":180,"height":320,"fps":20,"follow_main":true},"sources":[{"id":"tone","kind":"tone"},{"id":"mic","kind":"microphone","audio":{"follow_scene":true,"offset_ms":1600}}],"scenes":[{"id":"both","items":[{"source":"mic"}],"vertical":{"items":[{"source":"mic"}]}}],"recording":{"program":{"audio":["mic","tone"]}}}"#)?
+    remix_with(mut m, reordered, [], [])?
+    assert m.privacy.canvas_capture_floor[MAX_CANVASES + 0] == 0
+    assert m.privacy.canvas_capture_floor[MAX_CANVASES + 1] == 144000
+
+    // Handoff directly from main-only to vertical-only raises the bus floor too.
+    let mh = mixer(setup, [], 0)?
+    sync_bus_capture_floors(mut mh, bd0, 3u16, false, 0)
+    let c2 = isocast.control.Controller.new(setup)
+    c2.scene = "vert_only"
+    let d2 = Demand { epoch: 1, running: true, record: true }
+    canvas_sound_controls(mut d2, c2, [])
+    let bd2 = active_output_demand(mh, d2, 3u16, false, false)
+    sync_bus_capture_floors(mut mh, bd2, 3u16, false, 144000)
+    assert mh.privacy.voice_capture_floor[0] == 144000
+    assert mh.privacy.canvas_capture_floor[1] == 144000
+
+    // Replacing canvas identity in slot 1 re-arms its floor.
+    let d_swap = d2.clone()
+    d_swap.canvas_audio[1].id_lo = d_swap.canvas_audio[1].id_lo ^ 1u64
+    sync_bus_capture_floors(mut mh, d_swap, 3u16, false, 192000)
+    assert mh.privacy.canvas_capture_floor[1] == 192000
+
+    // Shared PCM with vertical-only running first, then main joining: newcomer main
+    // must not impose its stricter floor on the continuing shared mix.
+    let ms_join = mixer(setup, [], 0)?
+    sync_bus_capture_floors(mut ms_join, active_output_demand(ms_join, d1, 2u16, false, false), 2u16, false, 0)
+    sync_bus_capture_floors(mut ms_join, active_output_demand(ms_join, d1, 3u16, false, false), 3u16, false, 144000)
+    ms_join.cursor = 172800
+    assert !canvas_capture_floor_ok(ms_join, 0, 0, offset)
+    assert shared_capture_floor_ok(ms_join, 3u16, 0, offset)
+
+    // Shared PCM with vertical (sharing main, bit 2) + owned square (bit 4), main inactive:
+    // switching main/vertical to show mic gates shared_mask=2 by vertical's floor, not slot 0.
+    let raw3 = r#"{"version":1,"name":"t","canvas":{"width":320,"height":180,"fps":20},"vertical":{"width":180,"height":320,"fps":20,"follow_main":true},"canvases":[{"id":"square","width":180,"height":180,"fps":20,"follow_main":true}],"sources":[{"id":"mic","kind":"microphone","audio":{"follow_scene":true,"offset_ms":1600}}],"scenes":[{"id":"sq_only","items":[],"canvases":{"square":{"items":[{"source":"mic"}]}}},{"id":"all","items":[{"source":"mic"}],"canvases":{"square":{"items":[{"source":"mic"}]}}}],"recording":{"program":{"audio":["mic"]}}}"#
+    let s3 = isocast.proto.parse_setup(raw3)?
+    let m3 = mixer(s3, [], 0)?
+    let d3_a = Demand { epoch: 1, running: true }
+    canvas_sound_controls(mut d3_a, isocast.control.Controller.new(s3), [])
+    sync_bus_capture_floors(mut m3, active_output_demand(m3, d3_a, 6u16, false, false), 6u16, false, 0)
+    let c3_b = isocast.control.Controller.new(s3)
+    c3_b.scene = "all"
+    let d3_b = Demand { epoch: 1, running: true }
+    canvas_sound_controls(mut d3_b, c3_b, [])
+    sync_bus_capture_floors(mut m3, active_output_demand(m3, d3_b, 6u16, false, false), 6u16, false, 144000)
+    m3.cursor = 172800
+    assert m3.privacy.canvas_capture_floor[0] == NO_CAPTURE_FLOOR
+    assert !shared_capture_floor_ok(m3, 2u16, 0, offset)
+    assert canvas_capture_floor_ok(m3, 2, 0, offset)
+    m3.cursor = 220800
+    assert shared_capture_floor_ok(m3, 2u16, 0, offset)
+}
+
+test "archive admission arms capture floor and fences Wasm only after explicit VOD exclusion" {
+    // Include an archive-visible music source with a compressor keyed by mic so
+    // indirect sidechain use cannot mask explicit VOD exclusion.
+    let s_ex = isocast.proto.parse_setup(r#"{"version":1,"name":"t","canvas":{"width":320,"height":180,"fps":20},"sources":[{"id":"mic","kind":"microphone","audio":{"follow_scene":true,"offset_ms":1600,"leave_out_of_vod":true},"audio_filters":[{"kind":"t/echo"}]},{"id":"music","kind":"tone","audio_filters":[{"kind":"compressor","sidechain_source":"mic"}]}],"scenes":[{"id":"live","items":[{"source":"mic"}]},{"id":"away","items":[]}],"recording":{"program":{"audio":["mic","music"]}}}"#)?
+    let s_in = isocast.proto.parse_setup(r#"{"version":1,"name":"t","canvas":{"width":320,"height":180,"fps":20},"sources":[{"id":"mic","kind":"microphone","audio":{"follow_scene":true,"offset_ms":1600,"leave_out_of_vod":false},"audio_filters":[{"kind":"t/echo"}]},{"id":"music","kind":"tone","audio_filters":[{"kind":"compressor","sidechain_source":"mic"}]}],"scenes":[{"id":"live","items":[{"source":"mic"}]},{"id":"away","items":[]}],"recording":{"program":{"audio":["mic","music"]}}}"#)?
+    let spec = WasmSpec { source: "mic", source_sig: "mic", path: "sources[0].audio_filters[0]", kind: "t/echo",
+        id: "0", order: 0, owner: "t", generation: 1, grant: isocast.proto.object([]),
+        definition: isocast.proto.object([]), given: isocast.proto.object([]), iso: false }
+    let bus = wasm_bus()
+    defer free_wasm(move bus)
+    bus.has_specs.store(true, .Release)
+
+    // Always-eligible mic stays warm across archive stream start and reconnect.
+    let mw = mixer(s_in, [], 0)?
+    let cw = mixer(s_in, [], 0)?
+    let bw = CanvasAudioBank {}
+    let d_in = Demand { wasm: 1, epoch: 1, running: true, record: true }
+    canvas_sound_controls(mut d_in, isocast.control.Controller.new(s_in), [spec.clone()])
+    update_monitor_privacy(bus, mw, active_output_demand(mw, d_in, 1u16, false, false), true, true, false)
+    fence_wasm_canvas_privacy_at(bus, mw, d_in, 1u16, false, mut bw, 0)
+    fence_wasm_vod_privacy_at(bus, mut cw, mw, d_in, 1u16, 0u16, false, mut bw, 0)
+    let (gw0, fw0) = bus.media.with { mut ms => (ms.voices[0].priv_gen, ms.voices[0].pub_min_frame) }
+    assert gw0 != 0
+    fence_wasm_canvas_privacy_at(bus, mw, d_in, 1u16, false, mut bw, 48000)
+    fence_wasm_vod_privacy_at(bus, mut cw, mw, d_in, 1u16, 1u16, false, mut bw, 48000)
+    fence_wasm_vod_privacy_at(bus, mut cw, mw, d_in, 1u16, 0u16, false, mut bw, 72000)
+    fence_wasm_vod_privacy_at(bus, mut cw, mw, d_in, 1u16, 1u16, false, mut bw, 96000)
+    let (gw1, fw1) = bus.media.with { mut ms => (ms.voices[0].priv_gen, ms.voices[0].pub_min_frame) }
+    assert gw1 == gw0 && fw1 == fw0
+
+    // Explicitly excluded mic (even while acting as a sidechain key) fences on re-admission.
+    let mix = mixer(s_ex, [], 0)?
+    let air = mixer(s_ex, [], 0)?
+    let clean = mixer(s_ex, [], 0)?
+    let bank = CanvasAudioBank {}
+    let d_ex = Demand { wasm: 1, epoch: 1, running: true, record: true }
+    canvas_sound_controls(mut d_ex, isocast.control.Controller.new(s_ex), [spec.clone()])
+    sync_bus_capture_floors(mut air, active_output_demand(air, d_ex, 1u16, false, false), 1u16, false, 0)
+    sync_bus_capture_floors(mut clean, active_output_demand(clean, d_ex, 1u16, true, false), 1u16, true, 0)
+    assert air.privacy.voice_was_direct[0] && air.privacy.voice_capture_floor[0] == 0
+    assert !clean.privacy.voice_was_direct[0]
+    fence_wasm_canvas_privacy_at(bus, mix, d_ex, 1u16, false, mut bank, 0)
+    fence_wasm_vod_privacy_at(bus, mut clean, mix, d_ex, 1u16, 1u16, false, mut bank, 0)
+    let g0 = bus.media.with { mut ms => ms.voices[0].priv_gen }
+    assert clean.privacy.wasm_vod_tainted[0]
+
+    remix_with(mut mix, s_in, [], [])?
+    remix_with(mut air, s_in, [], [])?
+    remix_with(mut clean, s_in, [], [])?
+    sync_bus_capture_floors(mut air, active_output_demand(air, d_in, 1u16, false, false), 1u16, false, 144000)
+    sync_bus_capture_floors(mut clean, active_output_demand(clean, d_in, 1u16, true, false), 1u16, true, 144000)
+    assert air.privacy.voice_capture_floor[0] == 0
+    assert clean.privacy.voice_capture_floor[0] == 144000 && clean.privacy.canvas_capture_floor[0] == 144000
+    fence_wasm_canvas_privacy_at(bus, mix, d_in, 1u16, false, mut bank, 144000)
+    fence_wasm_vod_privacy_at(bus, mut clean, mix, d_in, 1u16, 1u16, false, mut bank, 144000)
+    let (g1, f1) = bus.media.with { mut ms => (ms.voices[0].priv_gen, ms.voices[0].pub_min_frame) }
+    assert g1 != g0 && f1 == 144000
+    assert bank.wasm_aud.len() == 1 && bank.wasm_aud[0].2 == g1
+
+    // Going off-scene (idle) and returning to the same scene keeps the Wasm generation warm.
+    let c_away = isocast.control.Controller.new(s_in)
+    c_away.scene = "away"
+    let d_away = Demand { wasm: 1, epoch: 1, running: true, record: true }
+    canvas_sound_controls(mut d_away, c_away, [spec.clone()])
+    fence_wasm_canvas_privacy_at(bus, mix, d_away, 1u16, false, mut bank, 192000)
+    fence_wasm_vod_privacy_at(bus, mut clean, mix, d_away, 1u16, 1u16, false, mut bank, 192000)
+    fence_wasm_canvas_privacy_at(bus, mix, d_in, 1u16, false, mut bank, 240000)
+    fence_wasm_vod_privacy_at(bus, mut clean, mix, d_in, 1u16, 1u16, false, mut bank, 240000)
+    assert (bus.media.with { mut ms => ms.voices[0].priv_gen }) == g1
+
+    // Excluding again while live and then re-admitting bumps the generation again.
+    remix_with(mut mix, s_ex, [], [])?
+    remix_with(mut clean, s_ex, [], [])?
+    fence_wasm_canvas_privacy_at(bus, mix, d_ex, 1u16, false, mut bank, 288000)
+    fence_wasm_vod_privacy_at(bus, mut clean, mix, d_ex, 1u16, 1u16, false, mut bank, 288000)
+    remix_with(mut mix, s_in, [], [])?
+    remix_with(mut clean, s_in, [], [])?
+    fence_wasm_canvas_privacy_at(bus, mix, d_in, 1u16, false, mut bank, 336000)
+    fence_wasm_vod_privacy_at(bus, mut clean, mix, d_in, 1u16, 1u16, false, mut bank, 336000)
+    let (g2, f2) = bus.media.with { mut ms => (ms.voices[0].priv_gen, ms.voices[0].pub_min_frame) }
+    assert g2 != g1 && f2 == 336000
 }

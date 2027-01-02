@@ -1,21 +1,46 @@
 namespace isocastd_core
 
-/// True when at least one program audio source is active, unmuted, and running
-/// (matching Rust's `has_eligible_program_audio` in mic_watch.rs).
+/// True when at least one program audio source is unmuted and either active
+/// and running, or routed to program audio with `follow_scene` and not placed
+/// in any scene (so a deliberately silent scene raises no alert, while an
+/// unplaced `follow_scene` source still raises `silent_program`).
 priv fn has_eligible_program_audio(s: Server) -> bool {
-    let j = 0u64
-    for src in s.ctl.setup.sources {
-        if !sound_kind(src.kind) { continue }
+    let raw = isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "sources"))
+    let program = isocast.proto.get(isocast.proto.get(s.ctl.setup.raw, "recording"), "program")
+    let routed = isocast.proto.strings(isocast.proto.get(program, "audio"))
+    let slots = isocast.proto.audio_slot_indices(s.ctl.setup)
+    let placed_ready = false
+    let placed: Vec<str> = []
+    for j in 0..slots.len() {
         if j >= s.demand.sounds.len() { break }
+        let i = slots[j]
+        let src = s.ctl.setup.sources[i]
         let ctl = s.demand.sounds[j]
-        j += 1
-        if !ctl.assigned || !ctl.active { continue }
+        if !ctl.assigned { continue }
         if effective_source_muted(s, src.id, src.muted) { continue }
-        if (s.inputs.find_index { r => r.0 == src.id && !is_filter_state(r.1) }) is .Some(k) {
-            let st = s.inputs[k].1
-            if st != 1 && st != 9 { continue }
-        } else if live_sound(src.kind) {
-            continue
+        let off_scene = false
+        if !ctl.active {
+            let item = if i < raw.len() { raw[i].clone() } else { std.json.Value.Null }
+            let audio = isocast.proto.get(item, "audio")
+            let enabled = isocast.proto.flag(item, "enabled", true)
+            let mode = isocast.proto.text(audio, "monitor", "off")
+            if !enabled || ingest_audio_muted(item) || mode == "monitor_only" || !isocast.proto.flag(audio, "follow_scene", false) || !routed.contains(src.id) {
+                continue
+            }
+            if !placed_ready {
+                placed = isocast.proto.placed_sources_anywhere(s.ctl.setup)
+                placed_ready = true
+            }
+            if placed.contains(src.id) { continue }
+            off_scene = true
+        }
+        if !off_scene {
+            if (s.inputs.find_index { r => r.0 == src.id && !is_filter_state(r.1) }) is .Some(k) {
+                let st = s.inputs[k].1
+                if st != 1 && st != 9 { continue }
+            } else if live_sound(src.kind) {
+                continue
+            }
         }
         return true
     }
@@ -454,6 +479,23 @@ test "r2 alerts: eligible program audio, stop_id, library switch clear, pipeline
         assert !has_eligible_program_audio(a)
         a.ctl.setup.sources[0].muted = false
         assert has_eligible_program_audio(a)
+
+        // Routed, unmuted follow_scene source that is off-scene stays eligible so silent_program fires.
+        let fs = hotkeys_test_server(r##"{"version":1,"name":"FS","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"mic","kind":"microphone","audio":{"follow_scene":true}}],"scenes":[{"id":"main","items":[]}],"recording":{"folder":"/takes","program":{"enabled":true,"audio":["mic"],"encoder":{"codec":"h264"}}}}"##)?
+        fs.demand.sounds[0] = Sound { assigned: true, active: false }
+        assert has_eligible_program_audio(fs)
+        fs.ctl.setup.sources[0].muted = true
+        assert !has_eligible_program_audio(fs)
+
+        // A follow_scene source placed in another scene is ineligible on a deliberately silent scene.
+        let brb = hotkeys_test_server(r##"{"version":1,"name":"BRB","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"mic","kind":"microphone","audio":{"follow_scene":true}}],"scenes":[{"id":"brb","items":[]},{"id":"talk","items":[{"source":"mic"}]}],"recording":{"folder":"/takes","program":{"enabled":true,"audio":["mic"],"encoder":{"codec":"h264"}}}}"##)?
+        brb.demand.sounds[0] = Sound { assigned: true, active: false }
+        assert !has_eligible_program_audio(brb)
+
+        // An unplaced follow_scene network input with suppressed own audio (audio_source: "none") is ineligible.
+        let ing = hotkeys_test_server(r##"{"version":1,"name":"Ing","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"cam","kind":"srt","url":"srt://127.0.0.1:9000?mode=listener","audio_source":"none","audio":{"follow_scene":true}}],"scenes":[{"id":"main","items":[]}],"recording":{"folder":"/takes","program":{"enabled":true,"audio":["cam"],"encoder":{"codec":"h264"}}}}"##)?
+        ing.demand.sounds[0] = Sound { assigned: true, active: false }
+        assert !has_eligible_program_audio(ing)
 
         // Unique stop_id and clear_stopped_alerts resets both recording and failed stream.
         assert next_stop_id(mut a, "rec").is_empty()

@@ -148,6 +148,7 @@ priv fn remember_binding_grants(
         if g.collection == collection { prior_grants.push(g.clone()) }
         else { other.push(g.clone()) }
     }
+    if prior_grants.is_empty() && !(caller is .Plugin { .. }) { return false }
     let prior_bindings = isocast.proto.data_bindings(before) ?? []
     let next_bindings = isocast.proto.data_bindings(after) ?? []
     let matched = isocast.proto.match_bindings(prior_bindings.view_of(), next_bindings.view_of())
@@ -751,7 +752,6 @@ test "prefix stripping and snapshot queuing carry plugin data_read and cover dee
     }
 }
 
-
 test "orphan binding grants reattach to all ungranted same-layout same-key bindings and keep competing plugins" {
     let doc = isocast.proto.parse_json(r#"{
         "version": 1,
@@ -789,4 +789,50 @@ test "orphan binding grants reattach to all ungranted same-layout same-key bindi
     let _ = remember_binding_grants(mut grants, "default", doc, edited, .LocalPerson { by: "local" })
     assert grants.any { g => g.slot == "live/main/cam-2" && g.plugin == "p1" }
     assert grants.any { g => g.slot == "live/main/cam-2" && g.plugin == "p2" }
+}
+
+test "plugin binding grant on a direct canvas layout survives canvas removal and re-add across revocation" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, mediaio.Sim, Host.Disabled, secrets.Secrets.Disabled } {
+        let base_doc = r##"{"version":1,"name":"Dormant","canvas":{"width":320,"height":180,"fps":20},
+            "canvases":[{"id":"square","width":180,"height":180,"fps":20}],
+            "recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},
+            "sources":[{"id":"bg","kind":"color","color":"#112233"}],
+            "scenes":[{"id":"live","items":[{"source":"bg"}]}]}"##
+        let s = hotkeys_test_server(base_doc)?
+        let person = isocast.proto.Caller.LocalPerson { by: "local" }
+        let _ = data_rpc(mut s, person, "data_set", isocast.proto.parse_json(r#"{"values":{"score.home":"SCORE_77"}}"#)?)?
+        let m = isocast.library.PluginManifest.parse(r#"{"id":"board","name":"Board","version":"1.0.0","api":1,"permissions":{"methods":["apply"],"data_read":["score"]}}"#)?
+        s.extensions.push(Extension { manifest: m, recordings: "", filters: [], enabled: true })
+        let plugin = isocast.proto.Caller.Plugin { id: "board", scopes: ["apply"], limits: isocast.proto.InstallLimits { data_read: ["score"] } }
+
+        let before_add = s.ctl.setup.raw.clone()
+        let with_bind = isocast.proto.setup_patch(before_add, isocast.proto.parse_json(r#"{"scenes":[{"id":"live","square":{"items":[{"id":"sq_lbl","content":{"kind":"text","data":"score.home","size":24},"rect":{"x":0,"y":0,"width":160,"height":40}}]}}]}"#)?)
+        isocast.proto.authorize_change(plugin, s.ctl.setup, isocast.proto.from_setup(with_bind)?)?
+        s.ctl.setup = isocast.proto.from_setup(with_bind)?
+        assert remember_binding_grants(mut s.binding_grants, s.book.collection, before_add, s.ctl.setup.raw, plugin)
+        assert s.binding_grants.len() == 1 && s.binding_grants[0].plugin == "board"
+
+        // Person removes the canvas (leaving direct sc.square.items dormant).
+        let before_rm = s.ctl.setup.raw.clone()
+        let removed = change_canvas(before_rm, "square", "canvas_remove", isocast.proto.object([]))?
+        s.ctl.setup = isocast.proto.from_setup(removed)?
+        let _ = remember_binding_grants(mut s.binding_grants, s.book.collection, before_rm, s.ctl.setup.raw, person)
+        assert s.binding_grants.len() == 1 && s.binding_grants[0].plugin == "board"
+
+        // Plugin is disabled and removed, then person re-adds the canvas.
+        s.extensions.clear()
+        refresh_binding_views(mut s)
+        let before_readd = s.ctl.setup.raw.clone()
+        let readded = change_canvas(before_readd, "square", "canvas_add", isocast.proto.object([("width", isocast.proto.value(180u64)), ("height", isocast.proto.value(180u64))]))?
+        s.ctl.setup = isocast.proto.from_setup(readded)?
+        let _ = remember_binding_grants(mut s.binding_grants, s.book.collection, before_readd, s.ctl.setup.raw, person)
+        assert s.binding_grants.len() == 1 && s.binding_grants[0].plugin == "board"
+
+        let pub_setup = published_setup(s)
+        let pub_sc = isocast.proto.items(isocast.proto.get(pub_setup.raw, "scenes"))[0]
+        let pub_sq_items = isocast.proto.items(isocast.proto.get(isocast.proto.get(pub_sc, "square"), "items"))
+        assert isocast.proto.get(isocast.proto.get(pub_sq_items[0], "content"), "data").is_null()
+        let doc = build_text_doc(s, person, "live", "square")
+        assert doc.boxes.len() == 1 && doc.boxes[0].spans[0].text == ""
+    }
 }

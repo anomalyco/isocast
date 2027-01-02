@@ -17,13 +17,14 @@ pub struct Header {
     priv extended: bool = false
 }
 
-pub struct Message { pub header: Header, pub body: Vec<u8>, pub tainted: bool = false }
+pub struct Message { pub header: Header, pub body: Vec<u8>, pub tainted: bool = false, pub rx_first: Option<u64> = .None }
 
 priv struct Channel {
     last: Header
     partial: Vec<u8> = Vec.new<u8>()
     active: bool = false
     tainted: bool = false
+    rx_first: Option<u64> = .None
 }
 
 pub struct ChunkRx {
@@ -36,6 +37,7 @@ pub struct ChunkRx {
     priv max_msg: u32 = 1048576
     priv max_reserved: u32 = 2097152
     priv taint_prefix: bool = false
+    priv prefix_rx: Option<u64> = .None
 }
 
 pub fn ChunkRx.new() -> ChunkRx { ChunkRx {} }
@@ -157,6 +159,7 @@ priv fn begin_chunk(mut rx: ChunkRx, p: Parsed) fails { Error } {
         rx.channels[p.slot].last = p.h
         rx.channels[p.slot].active = true
         rx.channels[p.slot].tainted = false
+        rx.channels[p.slot].rx_first = rx.prefix_rx
     }
     if rx.taint_prefix {
         rx.channels[p.slot].tainted = true
@@ -167,6 +170,7 @@ priv fn begin_chunk(mut rx: ChunkRx, p: Parsed) fails { Error } {
     rx.slot = p.slot
     rx.remaining = std.num.min(rx.size, p.h.size - seen.to_u32())
     rx.prefix.clear()
+    rx.prefix_rx = .None
 }
 
 priv fn apply_control(mut rx: ChunkRx, h: Header, body: [u8]) fails { Error } {
@@ -186,6 +190,7 @@ priv fn apply_control(mut rx: ChunkRx, h: Header, body: [u8]) fails { Error } {
                 rx.reserved = rx.reserved.saturating_sub(rx.channels[i].last.size)
                 rx.channels[i].active = false
                 rx.channels[i].tainted = false
+                rx.channels[i].rx_first = .None
                 rx.channels[i].partial = Vec.new<u8>()
             }
         }
@@ -194,9 +199,19 @@ priv fn apply_control(mut rx: ChunkRx, h: Header, body: [u8]) fails { Error } {
 
 /// Drains input until a complete message or exhaustion. Discard this decoder on error.
 pub fn ChunkRx.next(mut rx: ChunkRx, mut input: std.bytes.Reader) -> Option<Message> fails { Error } {
+    next_with(mut rx, mut input, .None)?
+}
+
+/// Like next, recording the caller's monotonic stamp on the first byte of each message.
+pub fn ChunkRx.next_at(mut rx: ChunkRx, mut input: std.bytes.Reader, stamp: u64) -> Option<Message> fails { Error } {
+    next_with(mut rx, mut input, .Some(stamp))?
+}
+
+priv fn next_with(mut rx: ChunkRx, mut input: std.bytes.Reader, stamp: Option<u64>) -> Option<Message> fails { Error } {
     while !input.is_empty() {
         if rx.remaining == 0 {
             if rx.prefix.len() >= 18 { fail .Chunk }
+            if rx.prefix.is_empty() { rx.prefix_rx = stamp }
             rx.prefix.push(input.u8() ?? fail Error.Chunk)
             if parse_prefix(rx) is .Some(p) { begin_chunk(mut rx, p)? } else { continue }
         }
@@ -211,12 +226,14 @@ pub fn ChunkRx.next(mut rx: ChunkRx, mut input: std.bytes.Reader) -> Option<Mess
         let h = rx.channels[i].last
         if rx.remaining == 0 && rx.channels[i].partial.len() == h.size.to_u64() {
             let tainted = rx.channels[i].tainted
+            let rx_first = rx.channels[i].rx_first
             rx.channels[i].active = false
             rx.channels[i].tainted = false
+            rx.channels[i].rx_first = .None
             rx.reserved = rx.reserved.saturating_sub(h.size)
             let body = std.mem.replace(mut rx.channels[i].partial, Vec.new<u8>())
             apply_control(mut rx, h, body)?
-            return .Some(Message { header: h, body, tainted })
+            return .Some(Message { header: h, body, tainted, rx_first })
         }
     }
     .None
@@ -355,4 +372,18 @@ test "message reservations and CSID limits reject at header time without body by
     let rp3 = std.bytes.Reader.new(framed(6, 1, 9, 20, [4, 5], 128))
     let assert .Some(cm) = rx5.next(mut rp3)?
     assert !cm.tainted
+}
+
+test "next_at records the first byte stamp across split headers and chunks" {
+    let wire = framed(4, 1, 8, 10, [1u8, 2, 3, 4], 128)
+    let rx = ChunkRx.new()
+    let r1 = std.bytes.Reader.new(wire.view_of()[..3])
+    assert rx.next_at(mut r1, 100)?.is_none()
+    let r2 = std.bytes.Reader.new(wire.view_of()[3..])
+    let msg = rx.next_at(mut r2, 250)? ?? fail Error.Chunk
+    assert msg.rx_first == .Some(100u64) && msg.body.len() == 4
+    let wire2 = framed(4, 1, 8, 20, [5u8], 128)
+    let r3 = std.bytes.Reader.new(wire2)
+    let msg2 = rx.next_at(mut r3, 400)? ?? fail Error.Chunk
+    assert msg2.rx_first == .Some(400u64)
 }

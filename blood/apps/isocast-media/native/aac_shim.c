@@ -14,7 +14,6 @@ static GstElement *g_aac_pipe = NULL;
 static GstAppSrc *g_aac_src = NULL;
 static GstAppSink *g_aac_sink = NULL;
 static GstBus *g_aac_bus = NULL;
-static uint64_t g_aac_last_pts = 0;
 
 static const uint64_t AAC_MAX_IN = 65536u;
 static const uint64_t AAC_MAX_BYTES = 262144u;
@@ -39,7 +38,6 @@ void isom_gst_aac_close(void) {
         gst_object_unref(g_aac_pipe);
         g_aac_pipe = NULL;
     }
-    g_aac_last_pts = 0;
 }
 
 static GstElement *make_aac_decoder(void) {
@@ -164,9 +162,9 @@ int32_t isom_gst_aac_push(uint64_t pts_ns, const uint8_t *data, size_t len) {
     }
     GST_BUFFER_PTS(buf) = (GstClockTime)pts_ns;
     GST_BUFFER_DTS(buf) = (GstClockTime)pts_ns;
-    g_aac_last_pts = pts_ns;
     GstFlowReturn ret = gst_app_src_push_buffer(g_aac_src, buf);
-    if (ret != GST_FLOW_OK && ret != GST_FLOW_FLUSHING) return -1;
+    if (ret == GST_FLOW_FLUSHING) return 0;
+    if (ret != GST_FLOW_OK) return -1;
     return 1;
 }
 
@@ -198,7 +196,7 @@ int32_t isom_gst_aac_pull(uint32_t wait_ms, uint64_t *pts_ns, uint8_t *out, size
     }
     memcpy(out, map.data, n);
     GstClockTime pts = GST_BUFFER_PTS(buf);
-    *pts_ns = GST_CLOCK_TIME_IS_VALID(pts) ? (uint64_t)pts : g_aac_last_pts;
+    *pts_ns = GST_CLOCK_TIME_IS_VALID(pts) ? (uint64_t)pts : UINT64_MAX;
     gst_buffer_unmap(buf, &map);
     gst_sample_unref(sample);
     return (int32_t)n;

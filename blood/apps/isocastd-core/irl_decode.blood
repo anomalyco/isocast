@@ -46,6 +46,7 @@ priv fn fence_inputs(mut s: Server) needs { Host } {
         if !edge && next[i] == s.ingress.bindings[i] { continue }
         s.demand.receive[i] += 1
         if i == 0 && s.net.listener.take() is .Some(r) {
+            if edge { r.cut_pending = true }
             discard_srt(mut r)
             if !s.auto_srt && r.binding.source_id.is_empty() && next[0].url.is_empty() { r.binding = next[0].clone() }
             s.net.listener = .Some(r)
@@ -55,6 +56,10 @@ priv fn fence_inputs(mut s: Server) needs { Host } {
         }
     }
     s.ingress = Inputs { bindings: next, epoch: s.demand.epoch, version: s.demand.version }
+    ingest_sync_fences(mut s)
+    if edge {
+        ingest_note_cover_fence(mut s.ingest_x, ingest_decode_paused(s), micros() / 1000)
+    }
 }
 
 priv struct IngressPicture {
@@ -122,13 +127,48 @@ priv fn irl_pts_lag_us(video_pts: i64, audio_pts: i64) -> u64 {
     (d * 1000) / 90
 }
 
-// Submit one SRT AAC PES immediately (preserving true arrival time for
-// capture-time muting) and return (frames_sent, burst_us).
+// Flag on Host.decode audio ops (3, 8, 11) indicating a 16-byte big-endian
+// [rx_lo, rx_hi] media-tick receipt-time range precedes the coded payload.
+// Zero endpoints signal missing provenance so public mute gating fails closed.
+priv const DECODE_RX_PREFIX: u32 = 0x100u32
+priv const DECODE_RX_MAX_TICK: i64 = 4611686018427387903i64
+
+priv fn irl_rx_us_ticks(rx_us: Option<(u64, u64)>) -> (u64, u64) {
+    let .Some((lo_us, hi_us)) = rx_us else { return (0, 0) }
+    if lo_us == 0 || hi_us < lo_us || hi_us >= 9223372036854775807u64 { return (0, 0) }
+    let lo = mediatime.rescale(lo_us.to_i64(), mediatime.TICKS_PER_SEC, 1_000_000, .Floor, 0) ?? return (0, 0)
+    let hi = mediatime.rescale((hi_us + 1).to_i64(), mediatime.TICKS_PER_SEC, 1_000_000, .Ceil, 0) ?? return (0, 0)
+    if lo <= 0 || hi < lo || hi > DECODE_RX_MAX_TICK { return (0, 0) }
+    (lo.to_u64(), hi.to_u64())
+}
+
+priv fn irl_rx_ms_ticks(rx_ms: Option<(u64, u64)>, now_tick: i64) -> (u64, u64) {
+    let .Some((lo_ms, hi_ms)) = rx_ms else { return (0, 0) }
+    if lo_ms == 0 || hi_ms < lo_ms || hi_ms >= 9223372036854775807u64 { return (0, 0) }
+    let lo = mediatime.rescale(lo_ms.to_i64(), mediatime.TICKS_PER_SEC, 1_000, .Floor, 0) ?? return (0, 0)
+    let hi0 = mediatime.rescale((hi_ms + 1).to_i64(), mediatime.TICKS_PER_SEC, 1_000, .Ceil, 0) ?? return (0, 0)
+    let hi = if now_tick > hi0 { now_tick } else { hi0 }
+    if lo <= 0 || hi < lo || hi > DECODE_RX_MAX_TICK { return (0, 0) }
+    (lo.to_u64(), hi.to_u64())
+}
+
+priv fn irl_decode_audio(codec: u32, stream: u32, pts: i64, payload: [u8], rx_lo: u64, rx_hi: u64, epoch: u64) -> u64 needs { Host } {
+    let buf = Vec.with_capacity<u8>(16u64 + payload.len())
+    buf.push_u64_be(rx_lo)
+    buf.push_u64_be(rx_hi)
+    buf.push_bytes(payload)
+    Host.decode(codec | DECODE_RX_PREFIX, stream, pts, buf, epoch)
+}
+
+// Submit one SRT AAC PES with its transport receipt-time range (preserving
+// true arrival time for capture-time muting while keeping delivery-time PTS
+// anchoring) and return (frames_sent, burst_us).
 priv fn irl_aac_packet(au: mpegts.AccessUnit, epoch: u64, own_audio: bool) -> (u64, u64) needs { Host } {
     if !own_audio { return (0, 0) }
+    let (rx_lo, rx_hi) = irl_rx_us_ticks(au.rx_us)
     let (frames, dur_us) = irl_adts_frames(au.data, au.pts_90k ?? -1)
     for (off, flen, pts) in frames {
-        let _ = Host.decode(3, 0, pts, au.data[off..off + flen], epoch)
+        let _ = irl_decode_audio(3, 0, pts, au.data[off..off + flen], rx_lo, rx_hi, epoch)
     }
     (frames.len(), if frames.len() > 1 { dur_us } else { 0u64 })
 }
@@ -494,4 +534,35 @@ test "irl_adts_frames splits batched PES with exact 90 kHz PTS, 33-bit wrap, dur
 
     assert irl_pts_lag_us(919i64, start) == 21_333u64
     assert irl_pts_lag_us(100i64, 200i64) == 0u64
+}
+
+test "receipt-time tick conversion bounds floor/ceil and fails closed on missing stamps" {
+    assert irl_rx_us_ticks(.None) == (0u64, 0u64)
+    assert irl_rx_us_ticks(.Some((0u64, 10u64))) == (0u64, 0u64)
+    assert irl_rx_us_ticks(.Some((20u64, 10u64))) == (0u64, 0u64)
+    let (lo, hi) = irl_rx_us_ticks(.Some((1_000_000u64, 1_000_000u64)))
+    assert lo == 141_120_000u64 && hi >= 141_120_142u64 && hi <= 141_120_143u64
+    let (mlo, mhi) = irl_rx_ms_ticks(.Some((1000u64, 1002u64)), 141_120_000i64 + 500_000i64)
+    assert mlo == 141_120_000u64 && mhi == 141_620_000u64
+    assert irl_rx_ms_ticks(.None, 141_120_000i64) == (0u64, 0u64)
+}
+
+test "TLS ciphertext low watermark holds across partial records and advances on drain" {
+    let rx = NetSrcTlsRx {}
+    // Partial TLS 1.2/1.3 application-data record (length 10, only 4 payload bytes arrive at t=100).
+    netsrc_tls_note_rx(mut rx, [23u8, 3, 3, 0, 10, 1, 2, 3, 4], 100)
+    assert rx.lo_ms == .Some(100u64) && rx.partial_ms == .Some(100u64)
+    netsrc_tls_advance_rx(mut rx)
+    assert rx.lo_ms == .Some(100u64)
+    // Finish record 1 (6 bytes) and start record 2 (length 8, 2 payload bytes) at t=200.
+    netsrc_tls_note_rx(mut rx, [5u8, 6, 7, 8, 9, 10, 23, 3, 3, 0, 8, 11, 12], 200)
+    assert rx.lo_ms == .Some(100u64) && rx.partial_ms == .Some(200u64)
+    // Once Tls.read drains to 0, watermark moves to record 2's start (200), not stuck at 100.
+    netsrc_tls_advance_rx(mut rx)
+    assert rx.lo_ms == .Some(200u64)
+    // Finish record 2 at t=300 and drain: watermark clears.
+    netsrc_tls_note_rx(mut rx, [13u8, 14, 15, 16, 17, 18], 300)
+    assert rx.lo_ms == .Some(200u64) && rx.partial_ms.is_none()
+    netsrc_tls_advance_rx(mut rx)
+    assert rx.lo_ms.is_none()
 }

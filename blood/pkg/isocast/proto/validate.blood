@@ -30,7 +30,8 @@ pub fn warning_messages(problems: [Problem]) -> Vec<str> {
 /// Scene metadata keys that new extra canvases may not use as ids because
 /// scene objects store fields under these names.
 pub fn is_reserved_canvas_id(id: str) -> bool {
-    id is "canvases" | "items" | "layout" | "style" | "filters" | "transition" | "animations" | "id" | "name"
+    id is "canvases" | "arrangements" | "items" | "layout" | "style" | "filters" |
+        "transition" | "transition_from" | "transitions" | "animations" | "id" | "name"
 }
 
 /// Return a human-readable message and fix when `t` names a transition kind
@@ -315,7 +316,7 @@ priv fn unique(mut out: Vec<Problem>, mut ids: Vec<str>, path: str, id: str) {
 // Walk the lossless layouts: the main projection omits children and canvas
 // overrides. Disabled filters and hidden items can become visible while on air.
 priv struct CoverGraph {
-    path: Vec<str> = [], checked: Vec<str> = [], media: Vec<str> = [],
+    path: Vec<str> = [], checked: Vec<str> = [], media: Vec<str> = [], canvas_ids: Vec<str> = [],
 }
 
 // A mask is sampled by raw_layer, either directly or via a visible item
@@ -330,8 +331,8 @@ priv fn cover_picture(s: Setup, id: str) -> bool {
             let files_v = row.get_view("files") ?? return false
             let files = strings(files_v)
             files.any { f =>
-                let lo = f.trim().ascii_lower_str()
-                !lo.is_empty() && !lo.ends_with(".wav") && !lo.ends_with(".mp3") &&
+                let lo = f.ascii_lower_str()
+                !f.trim().is_empty() && !lo.ends_with(".wav") && !lo.ends_with(".mp3") &&
                     !lo.ends_with(".m4a") && !lo.ends_with(".aac") && !lo.ends_with(".aif") &&
                     !lo.ends_with(".aiff") && !lo.ends_with(".aifc") && !lo.ends_with(".caf") &&
                     !lo.ends_with(".ogg") && !lo.ends_with(".flac") && !lo.ends_with(".opus")
@@ -433,15 +434,6 @@ priv fn cover_layout(s: Setup, mut g: CoverGraph, layout: std.json.Value) fails 
     if layout.get_view("filters") is .Some(flt) { cover_filters(s, mut g, flt)? }
 }
 
-priv fn cover_extra_layouts(s: Setup, mut g: CoverGraph, container: std.json.Value) fails { RpcError } {
-    if container is .Object { values, .. } {
-        for j in 0..values.len() {
-            let layout = values.get(j)
-            if layout.get_view("items") is .Some(its) && !its.is_null() { cover_layout(s, mut g, layout)? }
-        }
-    }
-}
-
 priv fn cover_node(s: Setup, mut g: CoverGraph, id: str, scene: bool) fails { RpcError } {
     let key = if scene { "scene:$id" } else { "source:$id" }
     if g.checked.contains(key) { return }
@@ -452,10 +444,8 @@ priv fn cover_node(s: Setup, mut g: CoverGraph, id: str, scene: bool) fails { Rp
         let raw_scenes = s.raw.get_view("scenes") ?? fail invalid("missing layout for scene $id")
         let row = raw_scenes.at_view(i) ?? fail invalid("missing layout for scene $id")
         cover_layout(s, mut g, row)?
-        // Both scene.<canvas>.items and scene.canvases.<canvas>.items
-        // are in use. Inspect even layouts without a currently active output.
-        cover_extra_layouts(s, mut g, row)?
-        if row.get_view("canvases") is .Some(cs) { cover_extra_layouts(s, mut g, cs)? }
+        let extras = scene_extra_layouts(row, g.canvas_ids.view_of())
+        for lay in extras { cover_layout(s, mut g, lay)? }
     } else {
         let i = s.sources.find_index { row => row.id == id } ?? fail invalid("unknown source $id")
         let src = s.sources[i]
@@ -476,7 +466,7 @@ priv fn cover_node(s: Setup, mut g: CoverGraph, id: str, scene: bool) fails { Rp
 pub fn cover_media(s: Setup) -> Vec<str> fails { RpcError } {
     let id = text(s.cover, "scene", "")
     if id.is_empty() { return [] }
-    let g = CoverGraph {}
+    let g = CoverGraph { canvas_ids: scene_canvas_ids(s.raw) }
     cover_node(s, mut g, id, true)?
     g.media
 }
@@ -1026,7 +1016,8 @@ pub fn take_warnings(s: Setup) -> Vec<Problem> {
 
 /// Warnings present in `next` that were not already present in `before`.
 pub fn new_warnings(before: Setup, next: Setup) -> Vec<Problem> {
-    let prior = [p.message.clone() for p in validate_warnings(before)]
+    let prior = std.BTreeSet.new<str>()
+    for p in validate_warnings(before) { let _ = prior.insert(p.message.clone()) }
     [p.clone() for p in validate_warnings(next) if !prior.contains(p.message)]
 }
 
@@ -1209,7 +1200,8 @@ priv fn validate_setup(s: Setup, before: Setup, edit: bool, check_all_scenes: bo
     }
     let sounds = [src.id.clone() for src in s.sources if src.kind is "tone" | "media" | "browser" | "srt" | "whip" | "rtmp" | "rtsp" | "mic" | "microphone" |
         "audio_input" | "system_audio" | "desktop_audio" | "desktop" | "application_audio" | "app_audio"]
-    let before_sources = if edit { items(get(before.raw, "sources")) } else { [] }
+    let before_sources_v = before.raw.get_view("sources") ?? .Null
+    let before_src_idx = if edit { index_raw_by_id(before_sources_v) } else { std.BTreeMap.new<str, u64>() }
     let same_iso_codec = edit && iso_effective_codec(s) == iso_effective_codec(before)
     for source in items(get(s.raw, "sources")) {
         let src_id = text(source, "id", "")
@@ -1221,12 +1213,7 @@ priv fn validate_setup(s: Setup, before: Setup, edit: bool, check_all_scenes: bo
                 if !fv.is_null() && !fv.is_bool() { issue(mut out, "sources.$src_id.audio.$key", "expected true or false") }
             }
         }
-        let prev_row = std.json.Value.Null
-        if edit {
-            for ps in before_sources {
-                if text(ps, "id", "") == src_id { prev_row = ps.clone(); break }
-            }
-        }
+        let prev_row = if edit { find_raw_by_id(before_sources_v, before_src_idx, src_id) } else { std.json.Value.Null }
         let same_kind = edit && !prev_row.is_null() && text(prev_row, "kind", "") == src_kind
         let same_app = same_kind && get(prev_row, "app") == get(source, "app")
         validate_window_selector_for(mut out, source, src_id, !same_app)
@@ -1260,24 +1247,24 @@ priv fn validate_setup(s: Setup, before: Setup, edit: bool, check_all_scenes: bo
         }
         if text(source, "kind", "") == "text" {
             let name = text(source, "id", "")
-            let prev_src = std.json.Value.Null
-            if edit {
-                for ps in items(get(before.raw, "sources")) {
-                    if text(ps, "id", "") == name { prev_src = ps.clone(); break }
-                }
-            }
-            check_text_settings(mut out, source, "sources.$name", true, prev_src, true)
+            check_text_settings(mut out, source, "sources.$name", true, prev_row, true)
         }
         if text(source, "kind", "") == "media" {
             let name = text(source, "id", "")
             let prev_src = std.json.Value.Null
             let has_prev = false
             if edit {
-                for ps in items(get(before.raw, "sources")) {
-                    if text(ps, "id", "") == name && text(ps, "kind", "") == "media" {
-                        prev_src = ps.clone()
-                        has_prev = true
-                        break
+                if !prev_row.is_null() && text(prev_row, "kind", "") == "media" {
+                    prev_src = prev_row.clone()
+                    has_prev = true
+                } else if before_sources_v is .List { items: brows } {
+                    for bi in 0..brows.len() {
+                        let ps = brows.get(bi)
+                        if text(ps, "id", "") == name && text(ps, "kind", "") == "media" {
+                            prev_src = ps.clone()
+                            has_prev = true
+                            break
+                        }
                     }
                 }
             }
@@ -1363,13 +1350,11 @@ priv fn validate_setup(s: Setup, before: Setup, edit: bool, check_all_scenes: bo
     validate_mask_refs(mut out, s)
     let source_history = validate_history_frames(mut out, s)
     let raw_scenes = items(get(s.raw, "scenes"))
-    let before_scenes = items(get(before.raw, "scenes"))
+    let before_scenes_v = before.raw.get_view("scenes") ?? .Null
+    let before_sc_idx = if edit { index_raw_by_id(before_scenes_v) } else { std.BTreeMap.new<str, u64>() }
     for sc in raw_scenes {
         let sid = text(sc, "id", "")
-        let prev_sc = std.json.Value.Null
-        if edit {
-            for psc in before_scenes { if text(psc, "id", "") == sid { prev_sc = psc.clone(); break } }
-        }
+        let prev_sc = if edit { find_raw_by_id(before_scenes_v, before_sc_idx, sid) } else { std.json.Value.Null }
         validate_text_contents(mut out, get(sc, "items"), "scenes.$sid.items", get(prev_sc, "items"), true, source_history, 0)
         let vert = get(sc, "vertical")
         if vert.is_object() {
@@ -1653,6 +1638,15 @@ test "Cover follows hidden and canvas items, masks and scene cycles" {
         let setup = from_setup(setup_patch(base, parse_json(change)?))?
         assert (validate(setup).any { p => p.path == "cover.scene" })
     }
+    // Dormant unconfigured and reserved direct scene keys are excluded from cover_media,
+    // and become checked once a matching non-reserved canvas is configured.
+    let with_img = setup_patch(base, parse_json(r#"{"sources":[{"id":"pic","kind":"image","path":"/tmp/p.png"}],"scenes":[{"id":"safe","square":{"items":[{"source":"pic"}]},"transition_from":{"items":[{"source":"pic"}]}}]}"#)?)
+    assert cover_media(from_setup(with_img)?)?.is_empty()
+    let with_sq = setup_patch(with_img, parse_json(r#"{"canvases":[{"id":"square","width":180,"height":180,"fps":30}]}"#)?)
+    assert cover_media(from_setup(with_sq)?)? == ["pic"]
+    let dormant_cam = setup_patch(base, parse_json(r#"{"scenes":[{"id":"safe","square":{"items":[{"source":"cam"}]}}]}"#)?)
+    let active_cam = from_setup(setup_patch(dormant_cam, parse_json(r#"{"canvases":[{"id":"square","width":180,"height":180,"fps":30}]}"#)?))?
+    assert (validate(active_cam).any { p => p.path == "cover.scene" })
 }
 
 test "text source and content validation enforces Rust limits, paired size and countdown rules" {
@@ -1875,7 +1869,7 @@ test "unsupported settings follow separate error/warning lists and preserve Stre
 
 test "scene field names are reserved for new extra canvases while saved setups still load" {
     let clean = parse_setup(r#"{"version":1,"name":"Clean","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"out","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"bg","kind":"color"}],"scenes":[{"id":"main","items":[{"source":"bg"}]}]}"#)?
-    for name in ["canvases", "items", "layout", "style", "filters", "transition", "animations", "id", "name"] {
+    for name in ["canvases", "arrangements", "items", "layout", "style", "filters", "transition", "transition_from", "transitions", "animations", "id", "name"] {
         assert is_reserved_canvas_id(name)
         let with_res = from_setup(setup_patch(clean.raw, parse_json("{\"canvases\":[{\"id\":\"$name\",\"width\":320,\"height\":180,\"fps\":30}]}")?))?
         assert validate(with_res).any { p => p.path == "canvases.$name.id" && p.severity == "error" && p.message.contains(name) }
@@ -2038,7 +2032,8 @@ test "inline image content, scale_filter, history_frames and temporal validation
     }"##)?
     assert validate(ok).is_empty()
     assert ok.scenes[0].items[0].image_key == ok.scenes[0].items[1].image_key
-    assert image_content_key(parse_json(r#"{"kind":"image","path":" /tmp/logo.png ","width":64,"height":64}"#)?) == ok.scenes[0].items[0].image_key
+    assert image_content_key(parse_json(r#"{"kind":"image","path":" /tmp/logo.png ","width":64,"height":64}"#)?) != ok.scenes[0].items[0].image_key
+    assert image_content_key(parse_json(r#"{"kind":"image","path":"/tmp/logo.png ","width":64,"height":64}"#)?) != ok.scenes[0].items[0].image_key
     assert is_image_content_key(ok.scenes[0].items[0].image_key)
 
     // Control characters in source IDs (including synthetic \u{0001}img: / \u{0001}text: prefixes)
