@@ -113,6 +113,7 @@ priv struct CoverWalk {
     has_picture: bool = false,
     has_filter_file: bool = false,
     has_text: bool = false,
+    enabled_masks_only: bool = false,
     work: u64 = 0,
     truncated: bool = false,
 }
@@ -183,16 +184,20 @@ priv fn scan_filters(mut w: CoverWalk, filters: std.json.Value) {
     if w.truncated { return }
     for f in items(filters) {
         if !walk_tick(mut w) { return }
+        let enabled = flag(f, "enabled", true)
+        if w.enabled_masks_only && !enabled { continue }
         scan_animations(mut w, get(f, "animations"))
         if w.truncated { return }
         let fk = text(f, "kind", "")
-        if flag(f, "enabled", true) && (fk == "image_mask" || fk == "lut") && !text(f, "path", "").trim().is_empty() {
+        if enabled && (fk == "image_mask" || fk == "lut") && !text(f, "path", "").trim().is_empty() {
             w.has_filter_file = true
         }
-        let ms = text(f, "mask_source", "")
-        let msc = text(f, "mask_scene", "")
-        if !ms.is_empty() { enqueue_source(mut w, ms) }
-        if !msc.is_empty() { enqueue_scene(mut w, msc) }
+        if !w.enabled_masks_only || fk == "source_mask" {
+            let ms = text(f, "mask_source", "")
+            let msc = text(f, "mask_scene", "")
+            if !ms.is_empty() { enqueue_source(mut w, ms) }
+            if !msc.is_empty() { enqueue_scene(mut w, msc) }
+        }
     }
 }
 
@@ -216,8 +221,10 @@ priv fn scan_items_iter(mut w: CoverWalk, root_rows: std.json.Value) {
             if !sc.is_empty() { enqueue_scene(mut w, sc) }
             scan_filters(mut w, get(row, "filters"))
             scan_animations(mut w, get(row, "animations"))
-            scan_animation_obj(mut w, get(row, "enter"))
-            scan_animation_obj(mut w, get(row, "exit"))
+            if !w.enabled_masks_only {
+                scan_animation_obj(mut w, get(row, "enter"))
+                scan_animation_obj(mut w, get(row, "exit"))
+            }
             if get(row, "data").as_str() is .Some(key) { record_data_key(mut w, key) }
             let content = get(row, "content")
             if content.is_object() {
@@ -270,6 +277,7 @@ priv fn collect_cover_deps_indexed(
     raw_sources: [std.json.Value],
     scene_idx: IdIndex,
     source_idx: IdIndex,
+    enabled_masks_only: bool,
 ) -> CoverDeps {
     let w = CoverWalk {
         seen_scenes: std.BTreeSet.new<str>(),
@@ -277,6 +285,7 @@ priv fn collect_cover_deps_indexed(
         seen_slideshows: std.BTreeSet.new<str>(),
         seen_keyframes: std.BTreeSet.new<str>(),
         seen_data_keys: std.BTreeSet.new<str>(),
+        enabled_masks_only,
     }
     if raw_scenes.len() > MAX_COVER_WORK || raw_sources.len() > MAX_COVER_WORK {
         return CoverDeps { truncated: true }
@@ -385,7 +394,7 @@ priv fn collect_cover_deps(setup: Setup) -> CoverDeps {
     }
     let scene_idx = index_rows_by_id(raw_scenes.view_of())
     let source_idx = index_rows_by_id(raw_sources.view_of())
-    collect_cover_deps_indexed(setup, raw_scenes.view_of(), raw_sources.view_of(), scene_idx, source_idx)
+    collect_cover_deps_indexed(setup, raw_scenes.view_of(), raw_sources.view_of(), scene_idx, source_idx, false)
 }
 
 priv fn canvas_recording_audio_view(rec: std.json.Value, cover_sources: [str],
@@ -1095,42 +1104,115 @@ pub fn slideshow_display_policy(setup: Setup, id: str) -> (u32, u32, bool) {
     }
 }
 
-priv fn total_filter_file_slots_checked(setup: Setup, mut work: u64, mut truncated: bool) -> u64 {
-    let unique = std.BTreeSet.new<str>()
+priv fn total_filter_file_slots_checked(setup: Setup, mut work: u64, mut truncated: bool) -> (u64, u64) {
+    let refs = std.BTreeSet.new<str>()
+    for key in ["scenes", "vertical", "canvases", "cover"] {
+        collect_picture_refs_checked(get(setup.raw, key), 0, mut work, mut truncated, mut refs)
+        if truncated { return (0, 0) }
+    }
+    for src in setup.sources {
+        collect_picture_refs_checked(src.filters, 0, mut work, mut truncated, mut refs)
+        if truncated { return (0, 0) }
+        if src.iso && !src.id.is_empty() { let _ = refs.insert(src.id.clone()) }
+    }
+    let iso = get(get(setup.raw, "recording"), "iso")
+    if flag(iso, "enabled", false) {
+        for id in strings(get(iso, "sources")) {
+            if !id.is_empty() { let _ = refs.insert(id.clone()) }
+        }
+    }
+    let configured = std.BTreeSet.new<str>()
+    let referenced = std.BTreeSet.new<str>()
     for src in setup.sources {
         work += 1
-        if work > MAX_COVER_JSON_WORK { truncated = true; return 0 }
+        if work > MAX_COVER_JSON_WORK { truncated = true; return (0, 0) }
+        let is_ref = refs.contains(src.id)
         for f in items(src.filters) {
             work += 1
-            if work > MAX_COVER_JSON_WORK { truncated = true; return 0 }
+            if work > MAX_COVER_JSON_WORK { truncated = true; return (0, 0) }
             if !flag(f, "enabled", true) { continue }
             let fk = text(f, "kind", "")
             if fk != "image_mask" && fk != "lut" { continue }
             let p = text(f, "path", "")
             if p.trim().is_empty() { continue }
             let prefix = if fk == "lut" { "L:" } else { "M:" }
-            let _ = unique.insert("$prefix$p")
+            let key = "$prefix$p"
+            let _ = configured.insert(key.clone())
+            if is_ref { let _ = referenced.insert(key) }
         }
     }
     for sc in setup.scenes {
         work += 1
-        if work > MAX_COVER_JSON_WORK { truncated = true; return 0 }
+        if work > MAX_COVER_JSON_WORK { truncated = true; return (0, 0) }
         for f in items(sc.filters) {
             work += 1
-            if work > MAX_COVER_JSON_WORK { truncated = true; return 0 }
+            if work > MAX_COVER_JSON_WORK { truncated = true; return (0, 0) }
             if !flag(f, "enabled", true) { continue }
             let fk = text(f, "kind", "")
             if fk != "image_mask" && fk != "lut" { continue }
             let p = text(f, "path", "")
             if p.trim().is_empty() { continue }
             let prefix = if fk == "lut" { "L:" } else { "M:" }
-            let _ = unique.insert("$prefix$p")
+            let key = "$prefix$p"
+            let _ = configured.insert(key.clone())
+            let _ = referenced.insert(key)
         }
     }
-    unique.len()
+    (configured.len(), referenced.len())
 }
 
 pub const MAX_AUDIO_SLOTS: u64 = 32
+pub const MAX_FILTER_ASSET_SLOTS: u64 = 32
+pub const MAX_KEYFRAME_SETS: u64 = 512
+pub const MAX_STOPS_PER_SET: u64 = 256
+pub const MAX_TOTAL_KEYFRAME_STOPS: u64 = 16384
+pub const MAX_KEYFRAME_SCAN: u64 = MAX_COVER_WORK
+
+/// Return `(used_frames, property_stops)` within `MAX_STOPS_PER_SET` for one
+/// keyframe sequence object, counting every non-null animated property on
+/// frames with a finite `at` as a conservative upper bound on compiler output.
+priv fn keyframe_set_budget(seq: std.json.Value) -> (u64, u64) {
+    let .Some(frames_v) = seq.get_view("frames") else { return (0, 0) }
+    if !frames_v.is_array() { return (0, 0) }
+    let count = std.num.min(frames_v.len(), MAX_STOPS_PER_SET)
+    let props = ["translate", "scale", "rotate", "opacity", "background",
+        "border_color", "border_width", "radius", "shadow", "crop"]
+    let stops = 0u64
+    for i in 0..count {
+        let .Some(fr) = frames_v.at_view(i) else { continue }
+        if !fr.is_object() { continue }
+        let at_n = get(fr, "at").as_f64() ?? continue
+        if !at_n.is_finite() { continue }
+        for pi in 0..props.len() {
+            if fr.get_view(props[pi]) is .Some(pv) && !pv.is_null() {
+                stops += 1
+            }
+        }
+    }
+    (count, stops)
+}
+
+priv fn total_keyframe_budget_ok_checked(raw_keyframes: [std.json.Value], mut work: u64, mut truncated: bool) -> bool {
+    if raw_keyframes.len() > MAX_KEYFRAME_SETS { return false }
+    let total_frames = 0u64
+    let total_stops = 0u64
+    for seq in raw_keyframes {
+        work += 1
+        if work > MAX_COVER_JSON_WORK { truncated = true; return false }
+        if !seq.is_object() { continue }
+        let id = text(seq, "id", "")
+        if id.is_empty() || id.len() > MAX_ID_BYTES { continue }
+        let (used_frames, stops) = keyframe_set_budget(seq)
+        work = work.saturating_add(used_frames)
+        if work > MAX_COVER_JSON_WORK { truncated = true; return false }
+        total_frames = total_frames.saturating_add(used_frames)
+        total_stops = total_stops.saturating_add(stops)
+        if total_frames > MAX_TOTAL_KEYFRAME_STOPS || total_stops > MAX_TOTAL_KEYFRAME_STOPS {
+            return false
+        }
+    }
+    true
+}
 
 pub fn is_audio_kind(kind: str) -> bool {
     is_cover_audio_kind(kind)
@@ -1144,7 +1226,11 @@ pub fn audio_routed_media_ids(setup: Setup) -> std.BTreeSet<str> {
     let routed = std.BTreeSet.new<str>()
     let raw = items(get(setup.raw, "sources"))
     let program = get(get(setup.raw, "recording"), "program")
-    for id in strings(get(program, "audio")) { let _ = routed.insert(id.clone()) }
+    let prog_audio = strings(get(program, "audio"))
+    for id in prog_audio { let _ = routed.insert(id.clone()) }
+    for id in move ingest_audio_delegation_targets(raw.view_of(), prog_audio.view_of()) {
+        let _ = routed.insert(move id)
+    }
     let iso = setup.recording.iso
     let iso_on = flag(iso, "enabled", false)
     let iso_videos = strings(get(iso, "sources"))
@@ -1299,7 +1385,7 @@ priv fn cover_projection(setup: Setup) -> Option<std.json.Value> {
     let scene_idx = index_rows_by_id(raw_scenes.view_of())
     let source_idx = index_rows_by_id(raw_sources.view_of())
     let kf_idx = index_rows_by_id(raw_keyframes.view_of())
-    let deps = collect_cover_deps_indexed(setup, raw_scenes.view_of(), raw_sources.view_of(), scene_idx, source_idx)
+    let deps = collect_cover_deps_indexed(setup, raw_scenes.view_of(), raw_sources.view_of(), scene_idx, source_idx, false)
     if deps.truncated { return .None }
 
     let json_work = 0u64
@@ -1440,9 +1526,16 @@ priv fn cover_projection(setup: Setup) -> Option<std.json.Value> {
         ]))
     }
     let filter_ok = if deps.has_filter_file {
-        let n = total_filter_file_slots_checked(setup, mut json_work, mut truncated)
+        let (cfg_n, ref_n) = total_filter_file_slots_checked(setup, mut json_work, mut truncated)
         if truncated { return .None }
-        value(n <= 32)
+        array([value(cfg_n <= MAX_FILTER_ASSET_SLOTS), value(ref_n <= MAX_FILTER_ASSET_SLOTS)])
+    } else {
+        std.json.Value.Null
+    }
+    let keyframe_ok = if !deps.keyframes.is_empty() {
+        let ok = total_keyframe_budget_ok_checked(raw_keyframes.view_of(), mut json_work, mut truncated)
+        if truncated { return .None }
+        value(ok)
     } else {
         std.json.Value.Null
     }
@@ -1473,8 +1566,25 @@ priv fn cover_projection(setup: Setup) -> Option<std.json.Value> {
         ("text_slots_ok", text_ok),
         ("slideshow_policies", array(slideshow_policies)),
         ("filter_slots_ok", filter_ok),
+        ("keyframe_slots_ok", keyframe_ok),
         ("chat_source", chat_source),
     ]))
+}
+
+/// Sorted `(scenes, sources, keyframes)` IDs reachable from `cover.scene`
+/// through enabled filter edges (for resource allocation priority, so disabled
+/// mask branches do not displace active Cover assets). Returns `.None` when the
+/// dependency walk hits a resource limit.
+pub fn cover_active_dependency_ids(setup: Setup) -> Option<(Vec<str>, Vec<str>, Vec<str>)> {
+    if text(setup.cover, "scene", "").is_empty() { return .Some(([], [], [])) }
+    let raw_scenes = items(get(setup.raw, "scenes"))
+    let raw_sources = items(get(setup.raw, "sources"))
+    if raw_scenes.len() > MAX_COVER_WORK || raw_sources.len() > MAX_COVER_WORK { return .None }
+    let scene_idx = index_rows_by_id(raw_scenes.view_of())
+    let source_idx = index_rows_by_id(raw_sources.view_of())
+    let deps = collect_cover_deps_indexed(setup, raw_scenes.view_of(), raw_sources.view_of(), scene_idx, source_idx, true)
+    if deps.truncated { return .None }
+    .Some((deps.scenes, deps.sources, deps.keyframes))
 }
 
 /// True when source `id` is part of the active Cover scene graph (or an unmuted
@@ -2439,4 +2549,133 @@ test "cover guard protects inline images and counts them against the 16-slot pic
     let tail = r##"},{"id":"safe","items":[{"id":"card","content":{"kind":"image","path":"/tmp/cover.png"}}]}],"cover":{"scene":"safe"}}"##
     let flooded = parse_setup("${head}${extra}${tail}")?
     assert (try authorize_cover_commit(mcp, true, base, flooded)).is_err()
+}
+
+test "cover guard enforces shared keyframe budgets, referenced filter slots, and active mask priority" {
+    let mcp = Caller.LocalMcp { client: "agent" }
+    let mk_doc: fn(Vec<std.json.Value>, Vec<std.json.Value>, Vec<std.json.Value>) -> std.json.Value = { sources, scenes, kfs =>
+        object([
+            ("version", value(1u64)), ("name", string("cov-limits")),
+            ("canvas", object([("width", value(320u64)), ("height", value(180u64)), ("fps", value(30u64))])),
+            ("recording", object([("folder", string("/takes")), ("program", object([("encoder", object([("codec", string("h264"))]))]))])),
+            ("sources", array(sources.clone())),
+            ("scenes", array(scenes.clone())),
+            ("keyframes", array(kfs.clone())),
+            ("cover", object([("scene", string("safe"))])),
+        ])
+    }
+    let blue = object([("id", string("blue")), ("kind", string("color")), ("color", string("#0000ff"))])
+    let hold = object([("id", string("hold")), ("frames", array([
+        object([("at", value(0u64)), ("translate", array([value(-160i64), value(0i64)]))]),
+    ]))])
+    let safe_anim = object([("id", string("safe")), ("items", array([
+        object([("source", string("blue")), ("animations", array([object([("keyframes", string("hold")), ("duration_ms", value(1000u64))])]))]),
+    ]))])
+    let live_empty = object([("id", string("live")), ("items", array([]))])
+    let kf_base = from_setup(mk_doc([blue.clone()], [live_empty.clone(), safe_anim.clone()], [hold.clone()]))?
+
+    // 511 unrelated + 1 Cover = MAX_KEYFRAME_SETS (allowed); 512 unrelated + 1 Cover exceeds it (refused).
+    let k511: Vec<std.json.Value> = []
+    for i in 0..(MAX_KEYFRAME_SETS - 1) {
+        k511.push(object([("id", string("u$i")), ("frames", array([object([("at", value(0u64)), ("opacity", value(1u64))])]))]))
+    }
+    k511.push(hold.clone())
+    let s511 = from_setup(mk_doc([blue.clone()], [live_empty.clone(), safe_anim.clone()], k511))?
+    authorize_cover_commit(mcp, true, kf_base, s511)?
+
+    let k512: Vec<std.json.Value> = []
+    for i in 0..MAX_KEYFRAME_SETS {
+        k512.push(object([("id", string("u$i")), ("frames", array([object([("at", value(0u64)), ("opacity", value(1u64))])]))]))
+    }
+    k512.push(hold.clone())
+    let s512 = from_setup(mk_doc([blue.clone()], [live_empty.clone(), safe_anim.clone()], k512))?
+    assert (try authorize_cover_commit(mcp, true, kf_base, s512)) is .Err(e) && e.code == NOT_PERMITTED
+
+    // Exceeding MAX_TOTAL_KEYFRAME_STOPS via property stops with fewer than MAX_KEYFRAME_SETS sets is refused.
+    let dense_frames: Vec<std.json.Value> = []
+    for i in 0..MAX_STOPS_PER_SET {
+        dense_frames.push(object([
+            ("at", value(i.to_f64() / 256.0)),
+            ("translate", array([value(0u64), value(0u64)])),
+            ("scale", value(1u64)), ("rotate", value(0u64)), ("opacity", value(1u64)),
+            ("background", string("#000000")), ("border_color", string("#ffffff")),
+            ("border_width", value(1u64)), ("radius", value(0u64)),
+            ("shadow", object([("x", value(0u64))])), ("crop", object([("left", value(0u64))])),
+        ]))
+    }
+    let dense_kfs: Vec<std.json.Value> = []
+    for i in 0..7u64 {
+        dense_kfs.push(object([("id", string("d$i")), ("frames", array(dense_frames.clone()))]))
+    }
+    dense_kfs.push(hold.clone())
+    let s_dense = from_setup(mk_doc([blue.clone()], [live_empty.clone(), safe_anim.clone()], dense_kfs))?
+    assert (try authorize_cover_commit(mcp, true, kf_base, s_dense)) is .Err(e2) && e2.code == NOT_PERMITTED
+
+    // Referenced filter-slot transition from <= 32 to > 32 is refused even when configured was already > 32.
+    let fsrcs: Vec<std.json.Value> = []
+    let fitems: Vec<std.json.Value> = []
+    for i in 0..MAX_FILTER_ASSET_SLOTS {
+        fsrcs.push(object([("id", string("u$i")), ("kind", string("color")),
+            ("filters", array([object([("kind", string("image_mask")), ("path", string("/m$i.png"))])]))]))
+        fitems.push(object([("source", string("u$i")), ("visible", value(false))]))
+    }
+    fsrcs.push(object([("id", string("shield")), ("kind", string("color")),
+        ("filters", array([object([("kind", string("image_mask")), ("path", string("/shield.png"))])]))]))
+    let safe_f = object([("id", string("safe")), ("items", array([object([("source", string("shield"))])]))])
+    let f_before = from_setup(mk_doc(fsrcs.clone(), [live_empty.clone(), safe_f.clone()], []))?
+    let f_after = from_setup(mk_doc(fsrcs, [object([("id", string("live")), ("items", array(fitems))]), safe_f], []))?
+    assert (try authorize_cover_commit(mcp, true, f_before, f_after)) is .Err(e3) && e3.code == NOT_PERMITTED
+
+    // Disabled source_mask targets stay protected by cover_uses_source, but are excluded from
+    // active allocation priority and do not cause cover_media to reject a renderable Cover scene.
+    let dsrcs: Vec<std.json.Value> = []
+    let ditems: Vec<std.json.Value> = []
+    for i in 0..MAX_FILTER_ASSET_SLOTS {
+        dsrcs.push(object([("id", string("dm$i")), ("kind", string("color")),
+            ("filters", array([object([("kind", string("lut")), ("path", string("/dm$i.cube"))])]))]))
+        ditems.push(object([("source", string("dm$i"))]))
+    }
+    dsrcs.push(object([("id", string("cov")), ("kind", string("color")),
+        ("filters", array([
+            object([("kind", string("lut")), ("path", string("/cov.cube"))]),
+            object([("kind", string("source_mask")), ("enabled", value(false)), ("mask_scene", string("dormant"))]),
+        ]))]))
+    let dsetup = from_setup(mk_doc(dsrcs, [
+        object([("id", string("dormant")), ("items", array(ditems))]),
+        object([("id", string("safe")), ("items", array([object([("source", string("cov"))])]))]),
+    ], []))?
+    assert cover_uses_source(dsetup, "dm0")
+    let (act_sc, act_src, _) = cover_active_dependency_ids(dsetup) ?? fail invalid("unexpected truncation")
+    assert act_sc.contains("safe") && !act_sc.contains("dormant")
+    assert act_src.contains("cov") && !act_src.contains("dm0")
+    let _ = cover_media(dsetup)?
+
+    // Allocation mode ignores mask_source/mask_scene on non-source_mask filters and omits enter/exit
+    // keyframes, while the authorization walk stays conservative.
+    let msetup = from_setup(mk_doc(
+        [
+            object([("id", string("unused_s")), ("kind", string("color"))]),
+            object([("id", string("cov")), ("kind", string("color")), ("filters", array([
+                object([("kind", string("image_mask")), ("path", string("/m.png")), ("mask_scene", string("unused"))]),
+            ]))]),
+        ],
+        [
+            object([("id", string("unused")), ("items", array([object([("source", string("unused_s"))])]))]),
+            object([("id", string("safe")), ("items", array([object([
+                ("source", string("cov")),
+                ("animations", array([object([("keyframes", string("live_kf"))])])),
+                ("enter", object([("keyframes", string("in_kf"))])),
+                ("exit", object([("keyframes", string("out_kf"))])),
+            ])]))]),
+        ],
+        [
+            object([("id", string("live_kf")), ("frames", array([]))]),
+            object([("id", string("in_kf")), ("frames", array([]))]),
+            object([("id", string("out_kf")), ("frames", array([]))]),
+        ],
+    ))?
+    assert cover_uses_source(msetup, "unused_s")
+    let (m_sc, m_src, m_kf) = cover_active_dependency_ids(msetup) ?? fail invalid("unexpected truncation")
+    assert !m_sc.contains("unused") && !m_src.contains("unused_s")
+    assert m_kf.contains("live_kf") && !m_kf.contains("in_kf") && !m_kf.contains("out_kf")
 }

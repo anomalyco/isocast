@@ -1,0 +1,473 @@
+namespace isocastd_core
+
+// Windows `doctor` preflight for a single `system_audio.exclude[0]` entry,
+// matching crates/isocast-platform-windows/src/audio/application/exclusion.rs
+// and crates/isocast-platform-windows/src/audio_apps.rs::resolve.
+//
+// Restricted callers never gain an arbitrary-process-existence oracle:
+// - Plugins without the `devices` scope never read `audio_apps` or probe OS
+//   process trees.
+// - Other non-LocalPerson callers (who can already call `devices`) resolve
+//   only against the cached `audio_apps` snapshot (never triggering a sync
+//   COM scan and never probing unlisted absolute paths), use a 1 s bounded
+//   probe cache with a small per-call cap, omit PIDs, and collapse
+//   denied/not-running/multi-tree/snapshot failures into one message.
+
+priv const EXCL_OK: i32 = 0
+priv const EXCL_UNSUPPORTED: i32 = 1
+priv const EXCL_INVALID: i32 = 2
+priv const EXCL_NOT_RUNNING: i32 = 3
+priv const EXCL_DENIED: i32 = 4
+priv const EXCL_MULTI_TREE: i32 = 5
+priv const EXCL_SNAPSHOT_ERR: i32 = 6
+
+priv const EXCL_MAX_CHOICES: u64 = 40
+priv const EXCL_MAX_PROBES_LOCAL: u64 = 8
+priv const EXCL_MAX_PROBES_RESTRICTED: u64 = 2
+priv const EXCL_CACHE_MAX: u64 = 16
+priv const EXCL_RESTRICTED_TTL_US: u64 = 1000000
+priv const EXCL_OPTIONS: str = "use exclude=[] for no named exclusion, or use application_audio sources for the apps you want to record"
+priv const EXCL_FIX: str = "use exclude=[] or application_audio sources"
+
+@derive(Copy, std.Eq)
+priv struct ExcludeProbe {
+    code: i32 = 6,
+    pid: u32 = 0,
+    os_major: u32 = 0,
+    os_build: u32 = 0,
+}
+
+priv struct ExcludeCacheEntry {
+    key: str,
+    probe: ExcludeProbe,
+    at_us: u64,
+}
+
+priv struct ExcludeCache {
+    os_checked: bool = false,
+    os_supported: bool = false,
+    os_major: u32 = 0,
+    os_build: u32 = 0,
+    apps_at_ms: u64 = 0,
+    apps: Vec<std.json.Value> = [],
+    probes: Vec<ExcludeCacheEntry> = [],
+}
+
+priv struct ExcludeCallState {
+    seen: Vec<(str, ExcludeProbe)> = [],
+    live_probes: u64 = 0,
+    refreshed_apps: bool = false,
+}
+
+priv enum ExcludeResolve {
+    Listed(str),
+    UnlistedPath(str),
+    Invalid,
+    Ambiguous(Vec<str>),
+    NotFound(Vec<str>),
+}
+
+priv fn quote_dbg(s: str) -> str {
+    isocast.proto.string(s).encode()
+}
+
+priv fn format_app_choices(ids: [str]) -> str {
+    let total = ids.len()
+    let take = std.num.min(total, EXCL_MAX_CHOICES)
+    let out = ""
+    for i in 0..take {
+        if i > 0 { out.push(", ") }
+        out.push(quote_dbg(ids[i]))
+    }
+    if total > EXCL_MAX_CHOICES {
+        let extra = total - EXCL_MAX_CHOICES
+        out.push(" and $extra more")
+    }
+    out
+}
+
+priv fn parse_exclude_probe(raw: str) -> ExcludeProbe {
+    if raw.is_empty() { return ExcludeProbe { code: EXCL_SNAPSHOT_ERR } }
+    let parts = raw.trim().split(":")
+    if parts.len() != 4 { return ExcludeProbe { code: EXCL_SNAPSHOT_ERR } }
+    let code = (std.num.parse_i64(parts[0]) ?? 6i64).to_i32()
+    let pid = (std.num.parse_u64(parts[1]) ?? 0u64).to_u32()
+    let major = (std.num.parse_u64(parts[2]) ?? 0u64).to_u32()
+    let build = (std.num.parse_u64(parts[3]) ?? 0u64).to_u32()
+    if code < EXCL_OK || code > EXCL_SNAPSHOT_ERR {
+        return ExcludeProbe { code: EXCL_SNAPSHOT_ERR }
+    }
+    ExcludeProbe { code, pid, os_major: major, os_build: build }
+}
+
+priv fn resolve_win_exclude_selector(selector: str, apps: [std.json.Value]) -> ExcludeResolve {
+    if selector.trim().is_empty() || selector.contains("\u{0}") || selector.len() > 32768 {
+        return .Invalid
+    }
+    let query = std.text.lower(selector)
+    let norm_query = std.text.lower(normalize_win_path(selector))
+    for tier in 0u32..3 {
+        let matched: Vec<(str, str)> = []
+        for row in apps {
+            let app_id = isocast.proto.text(row, "id", "")
+            if app_id.is_empty() { continue }
+            let id_lower = std.text.lower(app_id)
+            let name_lower = std.text.lower(isocast.proto.text(row, "name", ""))
+            let binary = isocast.proto.text(row, "binary", "")
+            let bin_lower = std.text.lower(binary)
+            let stem_lower = std.text.lower(win_binary_stem(binary))
+            let hit = match tier {
+                0 => id_lower == query || id_lower == norm_query,
+                1 => name_lower == query || (!bin_lower.is_empty() && (bin_lower == query || stem_lower == query)),
+                _ => !name_lower.is_empty() && name_lower.contains(query),
+            }
+            if hit && !(matched.any { pair => pair.0 == id_lower }) {
+                matched.push((id_lower, app_id))
+            }
+        }
+        if matched.len() == 1 { return .Listed(matched[0].1.clone()) }
+        if matched.len() > 1 {
+            // Sort by lowercased id to match Rust's BTreeMap ordering.
+            let keys: Vec<str> = [pair.0.clone() for pair in matched]
+            keys.sort()
+            let ordered: Vec<str> = []
+            for k in keys {
+                if (matched.find_index { pair => pair.0 == k }) is .Some(idx) {
+                    ordered.push(matched[idx].1.clone())
+                }
+            }
+            return .Ambiguous(ordered)
+        }
+    }
+    if is_win_abs_path(selector) {
+        return .UnlistedPath(normalize_win_path(selector))
+    }
+    let all_ids: Vec<str> = []
+    for row in apps {
+        let app_id = isocast.proto.text(row, "id", "")
+        if !app_id.is_empty() { all_ids.push(app_id) }
+    }
+    .NotFound(all_ids)
+}
+
+priv fn exclude_unsupported_detail(major: u32, build: u32) -> str {
+    let reason = if major > 0 || build > 0 {
+        "process loopback requires Windows 10 version 2004 (build 19041) or later; this system is $major, build $build"
+    } else {
+        "read Windows version"
+    }
+    "system_audio.exclude: $reason; use exclude=[] with monitoring off for endpoint loopback, or upgrade Windows"
+}
+
+priv fn exclude_problem(name: str, err: str) -> std.json.Value {
+    make_check(CheckEntry {
+        name: name.clone(),
+        status: "problem",
+        detail: "$err; the recording needs it, so it won't start",
+        fix: EXCL_FIX,
+    })
+}
+
+priv fn format_exclude_probe(name: str, selector: str, identity: str, probe: ExcludeProbe, local: bool) -> std.json.Value {
+    let qsel = quote_dbg(selector)
+    if probe.code == EXCL_UNSUPPORTED {
+        return exclude_problem(name, exclude_unsupported_detail(probe.os_major, probe.os_build))
+    }
+    if probe.code == EXCL_OK {
+        let qid = quote_dbg(identity)
+        let detail = if local {
+            "All render endpoints except Isocast and $qid (current tree, PID ${probe.pid}; later independent instances are not excluded): 2 channels"
+        } else {
+            "All render endpoints except Isocast and $qid (current tree; later independent instances are not excluded): 2 channels"
+        }
+        return make_check(CheckEntry { name: name.clone(), status: "ok", detail })
+    }
+    if !local {
+        // Collapse failure reasons so restricted callers cannot distinguish an
+        // elevated/access-denied same-basename process from an independent tree.
+        return exclude_problem(name, "system_audio.exclude[0]: $qsel and Isocast could not be verified as one process tree; $EXCL_OPTIONS")
+    }
+    let err = match probe.code {
+        2 => "system_audio.exclude[0]: application_audio.app: expected a nonempty executable path, app name or binary without NUL; $EXCL_OPTIONS",
+        3 => "system_audio.exclude[0]: $qsel must be running to identify its process tree; $EXCL_OPTIONS",
+        4 => "system_audio.exclude[0]: cannot verify every running instance of $qsel (access denied); $EXCL_OPTIONS",
+        5 => "system_audio.exclude[0]: $qsel and Isocast do not fit in one process tree rooted at either target. WASAPI can exclude just one tree and Isocast must always be excluded; $EXCL_OPTIONS",
+        _ => "system_audio.exclude[0]: could not verify process trees; use exclude=[] for no named exclusion",
+    }
+    exclude_problem(name, err)
+}
+
+priv fn check_exclude_os_support(mut cache: ExcludeCache) -> Option<ExcludeProbe> needs { Host } {
+    if !cache.os_checked {
+        let p = parse_exclude_probe(Host.os_rpc("wasapi_check_exclude", ""))
+        if p.code == EXCL_OK || p.code == EXCL_UNSUPPORTED {
+            cache.os_checked = true
+            cache.os_supported = p.code == EXCL_OK
+            cache.os_major = p.os_major
+            cache.os_build = p.os_build
+        } else {
+            return .Some(p)
+        }
+    }
+    if !cache.os_supported {
+        return .Some(ExcludeProbe { code: EXCL_UNSUPPORTED, os_major: cache.os_major, os_build: cache.os_build })
+    }
+    .None
+}
+
+priv fn run_exclude_probe(mut cache: ExcludeCache, mut call: ExcludeCallState, identity: str, local: bool)
+    -> Option<ExcludeProbe> needs { Host } {
+    let key = std.text.lower(identity)
+    for (k, p) in call.seen {
+        if k == key { return .Some(p) }
+    }
+    let now_us = micros()
+    if !local {
+        for entry in cache.probes {
+            if entry.key == key && now_us.saturating_sub(entry.at_us) < EXCL_RESTRICTED_TTL_US {
+                call.seen.push((key, entry.probe))
+                return .Some(entry.probe)
+            }
+        }
+    }
+    let limit = if local { EXCL_MAX_PROBES_LOCAL } else { EXCL_MAX_PROBES_RESTRICTED }
+    if call.live_probes >= limit { return .None }
+    call.live_probes += 1
+    let probe = parse_exclude_probe(Host.os_rpc("wasapi_check_exclude", identity))
+    call.seen.push((key.clone(), probe))
+    if !local {
+        if (cache.probes.find_index { e => e.key == key }) is .Some(idx) {
+            cache.probes[idx] = ExcludeCacheEntry { key, probe, at_us: now_us }
+        } else {
+            while cache.probes.len() >= EXCL_CACHE_MAX { let _ = cache.probes.try_remove(0) }
+            cache.probes.push(ExcludeCacheEntry { key, probe, at_us: now_us })
+        }
+    }
+    .Some(probe)
+}
+
+priv fn exclude_audio_apps(s: Server, local: bool) -> Vec<std.json.Value> {
+    if local && s.os_cache.excl.apps_at_ms > s.inv.updated_ms {
+        return s.os_cache.excl.apps.clone()
+    }
+    isocast.proto.items(isocast.proto.get(s.ctl.snapshot.devices, "audio_apps"))
+}
+
+priv fn doctor_system_audio_for(mut s: Server, caller: isocast.proto.Caller,
+    setup: isocast.proto.Setup, id: str, raw_row: std.json.Value,
+    mut call: ExcludeCallState) -> Option<std.json.Value> needs { Host } {
+    if s.cfg.os != "windows" || !isocast.proto.flag(raw_row, "enabled", true) {
+        return doctor_system_audio_check(s.cfg.os, setup, id, raw_row, s.ctl.snapshot.devices)
+    }
+    let ex = parse_exclude_list(raw_row)
+    if !ex.valid || ex.items.len() != 1 {
+        return doctor_system_audio_check(s.cfg.os, setup, id, raw_row, s.ctl.snapshot.devices)
+    }
+    let monitoring = setup_monitors(setup)
+    let .Some(mode) = system_audio_mode(s.cfg.os, ex.items.view_of(), monitoring) else { return .None }
+    if mode.captures_monitor {
+        return doctor_system_audio_check(s.cfg.os, setup, id, raw_row, s.ctl.snapshot.devices)
+    }
+    let name = "source: $id"
+    let selector = ex.items[0]
+    let local = caller is .LocalPerson { .. }
+    if check_exclude_os_support(mut s.os_cache.excl) is .Some(os_err) {
+        if os_err.code == EXCL_UNSUPPORTED {
+            return .Some(exclude_problem(name, exclude_unsupported_detail(os_err.os_major, os_err.os_build)))
+        }
+        return .Some(exclude_problem(name, "system_audio.exclude[0]: could not verify process trees; use exclude=[] for no named exclusion"))
+    }
+    if !local && !obs_caller_may_read_devices(caller) {
+        let qsel = quote_dbg(selector)
+        return .Some(make_check(CheckEntry {
+            name,
+            status: "warning",
+            detail: "All render endpoints except Isocast and $qsel (process-loopback-exclude; live process tree not checked without devices permission): 2 channels",
+        }))
+    }
+    let apps = exclude_audio_apps(s, local)
+    let resolved = resolve_win_exclude_selector(selector, apps.view_of())
+    let now_ms = std.num.max(1u64, micros() / 1000)
+    let latest_ms = if local { std.num.max(s.inv.updated_ms, s.os_cache.excl.apps_at_ms) } else { s.inv.updated_ms }
+    let stale = latest_ms == 0 || now_ms.saturating_sub(latest_ms) >= INVENTORY_TTL_MS
+    if local && stale && !call.refreshed_apps && (resolved is .NotFound(_)) {
+        // Audio-only refresh (no cameras or screens), at most once per TTL and
+        // only when a local caller names an app missing from the cached list.
+        call.refreshed_apps = true
+        let fresh = Host.inventory(false, true, false)
+        let fresh_apps = isocast.proto.items(isocast.proto.get(fresh, "audio_apps"))
+        s.os_cache.excl.apps = fresh_apps.clone()
+        s.os_cache.excl.apps_at_ms = now_ms
+        resolved = resolve_win_exclude_selector(selector, fresh_apps.view_of())
+    } else if !local && stale && s.inv.worker_active && s.cfg.hwtest.is_empty() {
+        s.inv.want_refresh = true
+    }
+    let qsel = quote_dbg(selector)
+    let identity = match resolved {
+        .Invalid => {
+            return .Some(exclude_problem(name, "system_audio.exclude[0]: application_audio.app: expected a nonempty executable path, app name or binary without NUL; $EXCL_OPTIONS"))
+        },
+        .Ambiguous(ids) => {
+            let list = format_app_choices(ids.view_of())
+            return .Some(exclude_problem(name, "system_audio.exclude[0]: application_audio.app: $qsel is ambiguous (${ids.len()} apps); use one of these ids: $list; $EXCL_OPTIONS"))
+        },
+        .NotFound(ids) => {
+            let list = format_app_choices(ids.view_of())
+            return .Some(exclude_problem(name, "system_audio.exclude[0]: application_audio.app: no listed app matches $qsel; to select an app before launch, use its full executable path. Listed ids: $list; $EXCL_OPTIONS"))
+        },
+        .UnlistedPath(path) => {
+            if !local {
+                return .Some(make_check(CheckEntry {
+                    name,
+                    status: "warning",
+                    detail: "system_audio.exclude[0]: $qsel is not in listed audio apps; live process-tree check for unlisted executables is restricted to the local user; $EXCL_OPTIONS",
+                    fix: EXCL_FIX,
+                }))
+            }
+            path
+        },
+        .Listed(path) => path,
+    }
+    let .Some(probe) = run_exclude_probe(mut s.os_cache.excl, mut call, identity, local) else {
+        return .Some(make_check(CheckEntry {
+            name,
+            status: "warning",
+            detail: "system_audio.exclude[0]: $qsel skipped process-tree check (too many distinct exclusions in one doctor call); $EXCL_OPTIONS",
+            fix: EXCL_FIX,
+        }))
+    }
+    .Some(format_exclude_probe(name, selector, identity, probe, local))
+}
+
+priv struct ExclSpyState {
+    os_reply: str = "0:100:10:20348",
+    path_reply: str = "5:0:10:20348",
+    probed: Vec<str> = [],
+    inv_calls: u64 = 0,
+    now_us: u64 = 10000000,
+}
+
+priv layer ExclSpy(st: std.sync.Shared<std.sync.Mutex<ExclSpyState>>): Host needs { Host } {
+    fn os_rpc(method: str, params: str) -> str {
+        if method == "wasapi_check_exclude" {
+            return st.with_mutex { mut v =>
+                if params.is_empty() { return v.os_reply.clone() }
+                v.probed.push(params.clone())
+                v.path_reply.clone()
+            }
+        }
+        Host.os_rpc(method, params)
+    }
+    fn inventory(cameras: bool, sound: bool, screens: bool) -> std.json.Value {
+        st.with_mutex { mut v => v.inv_calls += 1 }
+        Host.inventory(cameras, sound, screens)
+    }
+    fn now_ticks() -> u64 {
+        st.with_mutex { v => v.now_us * (mediatime.TICKS_PER_SEC / 1000000) }
+    }
+    ..
+}
+
+test "windows system_audio.exclude[0] doctor preflight matches Rust and hides unlisted processes" {
+    let spy = std.sync.Shared.new_mutex(ExclSpyState {})
+    defer std.sync.Shared.release_mutex(move spy)
+    provide { Host.Disabled, std.sys.MemFs } {
+        provide { ExclSpy(spy) } {
+            let s = hotkeys_test_server(r##"{"version":1,"name":"E","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"filtered","kind":"system_audio","exclude":["C:\\apps\\kept.exe"]}],"scenes":[{"id":"main","items":[]}],"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"},"audio":["filtered"]}}}"##)?
+            s.cfg.os = "windows"
+            s.ctl.snapshot.devices = isocast.proto.parse_json(r##"{"audio_outputs":[{"id":"spk","name":"Speakers","default":true}],"audio_apps":[{"id":"C:\\apps\\launcher.exe","name":"launcher","binary":"launcher.exe","pid":42,"playing":true},{"id":"C:\\apps\\dup1\\app.exe","name":"App","binary":"app.exe","pid":50,"playing":false},{"id":"C:\\apps\\dup2\\app.exe","name":"App","binary":"app.exe","pid":51,"playing":false}]}"##)?
+            s.inv.updated_ms = 10000
+            let local = isocast.proto.Caller.LocalPerson { by: "local" }
+            let remote = isocast.proto.Caller.RemotePeer { id: "r1", name: "peer", can_apply: true }
+            let plug_no_dev = isocast.proto.Caller.Plugin { id: "p1", scopes: ["doctor"] }
+            let plug_dev = isocast.proto.Caller.Plugin { id: "p2", scopes: ["doctor", "devices"] }
+
+            // 1. LocalPerson: independent tree (multi-tree) refused with Rust message.
+            let row_kept = isocast.proto.parse_json(r##"{"id":"filtered","kind":"system_audio","exclude":["C:\\apps\\kept.exe"]}"##)?
+            let call = ExcludeCallState {}
+            let c1 = doctor_system_audio_for(mut s, local, s.ctl.setup, "filtered", row_kept, mut call) ?? fail isocast.proto.invalid("c1")
+            assert isocast.proto.text(c1, "status", "") == "problem"
+            let d1 = isocast.proto.text(c1, "detail", "")
+            assert d1.contains("system_audio.exclude[0]:") && d1.contains("do not fit in one process tree") && d1.contains("application_audio")
+            assert d1.contains("the recording needs it, so it won't start")
+            // Duplicate identity in the same doctor call reuses the single probe.
+            let _ = doctor_system_audio_for(mut s, local, s.ctl.setup, "filtered2", row_kept, mut call)
+            assert spy.with_mutex { v => v.probed.len() } == 1
+            assert spy.with_mutex { v => v.inv_calls } == 0
+
+            // 2. LocalPerson: not running (abs path) and access denied and ok (by binary name).
+            spy.with_mutex { mut v => v.path_reply = "3:0:10:20348" }
+            let call2 = ExcludeCallState {}
+            let c2 = doctor_system_audio_for(mut s, local, s.ctl.setup, "filtered", row_kept, mut call2) ?? fail isocast.proto.invalid("c2")
+            assert isocast.proto.text(c2, "status", "") == "problem"
+            assert isocast.proto.text(c2, "detail", "").contains("must be running to identify its process tree")
+
+            spy.with_mutex { mut v => v.path_reply = "4:0:10:20348" }
+            let call3 = ExcludeCallState {}
+            let c3 = doctor_system_audio_for(mut s, local, s.ctl.setup, "filtered", row_kept, mut call3) ?? fail isocast.proto.invalid("c3")
+            assert isocast.proto.text(c3, "detail", "").contains("(access denied)")
+
+            spy.with_mutex { mut v => v.path_reply = "0:42:10:20348" }
+            let row_launch = isocast.proto.parse_json(r##"{"id":"filtered","kind":"system_audio","exclude":["launcher.exe"]}"##)?
+            let call4 = ExcludeCallState {}
+            let c4 = doctor_system_audio_for(mut s, local, s.ctl.setup, "filtered", row_launch, mut call4) ?? fail isocast.proto.invalid("c4")
+            assert isocast.proto.text(c4, "status", "") == "ok"
+            let d4 = isocast.proto.text(c4, "detail", "")
+            assert d4.contains("Isocast") && d4.contains("launcher.exe") && d4.contains("PID 42") && d4.ends_with(": 2 channels")
+
+            // 3. LocalPerson: not-listed name and ambiguous name match Rust.
+            let row_missing = isocast.proto.parse_json(r##"{"id":"filtered","kind":"system_audio","exclude":["Spotify"]}"##)?
+            let call5 = ExcludeCallState {}
+            let c5 = doctor_system_audio_for(mut s, local, s.ctl.setup, "filtered", row_missing, mut call5) ?? fail isocast.proto.invalid("c5")
+            assert isocast.proto.text(c5, "status", "") == "problem"
+            assert isocast.proto.text(c5, "detail", "").contains("no listed app matches \"Spotify\"")
+            assert isocast.proto.text(c5, "detail", "").contains("Listed ids:")
+
+            let row_amb = isocast.proto.parse_json(r##"{"id":"filtered","kind":"system_audio","exclude":["app.exe"]}"##)?
+            let c6 = doctor_system_audio_for(mut s, local, s.ctl.setup, "filtered", row_amb, mut call5) ?? fail isocast.proto.invalid("c6")
+            assert isocast.proto.text(c6, "detail", "").contains("is ambiguous (2 apps)")
+
+            // 4. Restricted callers: unlisted path and plugin without devices never probe OS.
+            let before = spy.with_mutex { v => v.probed.len() }
+            let row_secret = isocast.proto.parse_json(r##"{"id":"filtered","kind":"system_audio","exclude":["C:\\secret\\vault.exe"]}"##)?
+            let call_r = ExcludeCallState {}
+            let cr = doctor_system_audio_for(mut s, remote, s.ctl.setup, "filtered", row_secret, mut call_r) ?? fail isocast.proto.invalid("cr")
+            assert isocast.proto.text(cr, "status", "") == "warning"
+            assert isocast.proto.text(cr, "detail", "").contains("not in listed audio apps")
+            let cp = doctor_system_audio_for(mut s, plug_no_dev, s.ctl.setup, "filtered", row_launch, mut call_r) ?? fail isocast.proto.invalid("cp")
+            assert isocast.proto.text(cp, "status", "") == "warning"
+            assert !isocast.proto.text(cp, "detail", "").contains("C:\\") && !isocast.proto.text(cp, "detail", "").contains("PID")
+            assert spy.with_mutex { v => v.probed.len() } == before
+
+            // 5. Restricted caller WITH devices on a listed app omits PID and collapses denied vs multi-tree.
+            spy.with_mutex { mut v => v.path_reply = "0:42:10:20348" }
+            let call_pd = ExcludeCallState {}
+            let cpd_ok = doctor_system_audio_for(mut s, plug_dev, s.ctl.setup, "filtered", row_launch, mut call_pd) ?? fail isocast.proto.invalid("cpd_ok")
+            assert isocast.proto.text(cpd_ok, "status", "") == "ok"
+            assert !isocast.proto.text(cpd_ok, "detail", "").contains("PID")
+            // Cached within 1 s for restricted callers.
+            let after_ok = spy.with_mutex { v => v.probed.len() }
+            let call_pd2 = ExcludeCallState {}
+            let _ = doctor_system_audio_for(mut s, remote, s.ctl.setup, "filtered", row_launch, mut call_pd2)
+            assert spy.with_mutex { v => v.probed.len() } == after_ok
+            // After TTL, denied and multi-tree produce the exact same message.
+            spy.with_mutex { mut v => v.now_us += 2000000; v.path_reply = "4:0:10:20348" }
+            let call_d = ExcludeCallState {}
+            let cd = doctor_system_audio_for(mut s, remote, s.ctl.setup, "filtered", row_launch, mut call_d) ?? fail isocast.proto.invalid("cd")
+            spy.with_mutex { mut v => v.now_us += 2000000; v.path_reply = "5:0:10:20348" }
+            let call_m = ExcludeCallState {}
+            let cm = doctor_system_audio_for(mut s, remote, s.ctl.setup, "filtered", row_launch, mut call_m) ?? fail isocast.proto.invalid("cm")
+            assert isocast.proto.text(cd, "detail", "") == isocast.proto.text(cm, "detail", "")
+            assert !isocast.proto.text(cd, "detail", "").contains("access denied")
+            // Restricted caller never triggers a synchronous Host.inventory even when stale.
+            assert spy.with_mutex { v => v.inv_calls } == 0
+
+            // 6. Unsupported OS build message matches Rust.
+            s.os_cache.excl = ExcludeCache {}
+            spy.with_mutex { mut v => v.os_reply = "1:0:10:18363" }
+            let call_u = ExcludeCallState {}
+            let cu = doctor_system_audio_for(mut s, local, s.ctl.setup, "filtered", row_launch, mut call_u) ?? fail isocast.proto.invalid("cu")
+            assert isocast.proto.text(cu, "detail", "").contains("build 19041") && isocast.proto.text(cu, "detail", "").contains("this system is 10, build 18363")
+        }
+    }
+}
