@@ -70,7 +70,7 @@ priv layer Gpu(issuer: compositor.Engine.Issuer): isocastd_core.Surfaces
 
 priv layer Encoders(identify: bool): isocastd_core.Codecs
     needs { std.sys.Stdio, codec.VideoEncoder, codec.AudioEncoder, codec.nvencwin.Sys, codec.nvencwin.Scope,
-        codec.mf.Sys, codec.mf.Scope, codec.openh264.Sys, Returns, Native, capture.mf.Sys, capture.wgc.Sys } {
+        codec.mf.Sys, codec.mf.Scope, codec.openh264.Sys, Returns, NvencState, Native, capture.mf.Sys, capture.wgc.Sys } {
     fn open_video(config: codec.VideoConfig, _software: bool, limit: u32) -> codec.VideoSession fails { codec.Error } {
         if limit == 0 { fail .InvalidConfig }
         let session = codec.VideoEncoder.open(config)?
@@ -88,9 +88,59 @@ priv layer Encoders(identify: bool): isocastd_core.Codecs
         }
         move session
     }
-    fn reopen_video(_prev: codec.VideoSession, config: codec.VideoConfig, _software: bool, limit: u32) -> codec.VideoSession fails { codec.Error } {
+    fn video_tag(s: codec.VideoSession) -> u32 {
+        if codec.nvencwin.owns(s) {
+            let p = codec.nvencwin.preset_of(s) ?? 5u32
+            3u32 | ((p & 7u32) << 8)
+        } else if Returns.owns(s) { 2u32 } else { 1u32 }
+    }
+    fn abort_video(move s: codec.VideoSession) {
+        let was_nv = codec.nvencwin.owns(s)
+        if was_nv { codec.nvencwin.mark_aborted(s) }
+        codec.VideoEncoder.close(move s)
+        if identify && was_nv {
+            std.sys.Stdio.eprintln("nvenc abort: active=${codec.nvencwin.active_sessions()}")
+        }
+    }
+    fn reopen_video(tag: u32, config: codec.VideoConfig, _software: bool, limit: u32) -> codec.VideoSession fails { codec.Error } {
         if limit == 0 { fail .InvalidConfig }
-        codec.VideoEncoder.open(config)?
+        match tag & 0xffu32 {
+            3u32 => {
+                let iso = NvencState.take_iso_role()
+                NvencState.set_error("")
+                let p = (tag >> 8) & 7u32
+                let preset = if p >= 1u32 && p <= 7u32 { p } else { requested_preset(iso) }
+                if !NvencState.begin_open() {
+                    NvencState.set_error("encoder.nvenc: probe or open busy")
+                    fail .Backpressure
+                }
+                let res = codec.nvencwin.open_detailed(config, preset)
+                NvencState.end_open()
+                match move res {
+                    .Ok(session) => {
+                        if identify {
+                            std.sys.Stdio.eprintln("nvenc reopen: ${config.width}x${config.height} P$preset active=${codec.nvencwin.active_sessions()}")
+                        }
+                        move session
+                    },
+                    .Err(e) => {
+                        if e.device_removed { NvencState.invalidate_probe() }
+                        NvencState.set_error(e.detail)
+                        fail e.error
+                    },
+                }
+            },
+            2u32 => {
+                Returns.request_soft()
+                codec.VideoEncoder.open(config)?
+            },
+            1u32 => {
+                let _ = NvencState.take_iso_role()
+                NvencState.set_error("")
+                provide { codec.mf.Video } { codec.VideoEncoder.open(config)? }
+            },
+            _ => codec.VideoEncoder.open(config)?,
+        }
     }
     fn released_surface(s: codec.VideoSession) -> Option<frame.Token> {
         if codec.nvencwin.owns(s) { codec.nvencwin.released_surface(s) }
@@ -104,7 +154,7 @@ priv layer Encoders(identify: bool): isocastd_core.Codecs
     }
     fn last_status(s: codec.VideoSession) -> i32 {
         if codec.nvencwin.owns(s) { return codec.nvencwin.last_status(s) }
-        if !Returns.owns(s) { return 0 }
+        if !Returns.owns(s) { return codec.mf.last_status(s) }
         let qp = Returns.take_quality_qp(s)
         if qp > 0 { 0x4f480000 + qp } else { 0 }
     }
@@ -119,8 +169,10 @@ priv layer Encoders(identify: bool): isocastd_core.Codecs
         else { "Media Foundation software encoder" }
     }
     fn set_load_protected(_s: codec.VideoSession, _protected: bool) {}
-    fn needs_restart(status: i32) -> bool { codec.nvencwin.needs_restart(status) }
-    fn invalid_session_status() -> i32 { 0 }
+    fn needs_restart(status: i32) -> bool {
+        codec.nvencwin.needs_restart(status) || codec.mf.needs_restart(status) || status == -2 || status == -4
+    }
+    fn invalid_session_status() -> i32 { codec.mf.INVALID_SESSION_STATUS }
     fn release_video_packet(token: frame.Token) { release_video(token) }
     fn open_audio(config: codec.AudioConfig) -> codec.AudioSession fails { codec.Error } {
         let mapped = config

@@ -67,6 +67,7 @@ priv struct Server {
     starting_split: bool = false, starting_setup: bool = false,
     pinned: bool = false, exit: bool = false, metrics: Metrics = Metrics {}, header: Vec<u8> = [],
     link: Option<Uplink> = .None, key: secrets.Secret, pins: CredentialPins = CredentialPins {}, incident: Option<isocast.proto.Incident> = .None,
+    recovery: ServerRecovery = ServerRecovery {},
 }
 
 priv fn queue(mut s: Server, client: u64, text: str) {
@@ -246,6 +247,7 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
                 s.demand.split_at = 0
                 s.demand.limit = 0
                 s.incident = .None
+                reset_server_recovery(mut s.recovery)
                 if deadline is .Some(end) {
                     let fps = s.ctl.setup.canvas.fps.to_u64()
                     let slots = mediatime.rescale(end-origin, fps, mediatime.TICKS_PER_SEC, .HalfUp, 0) ?? 1
@@ -299,7 +301,7 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
                     else if (try save_manifest_pinned(s, m)).is_err() { unsaved = true }
                 } else {
                     let saved = save_final_manifest(mut s, m)
-                    retry_final_manifests(mut s)
+                    if s.pending_manifests.items.len() > (if saved { 0u64 } else { 1u64 }) { retry_final_manifests(mut s) }
                     let pending_errs = unresolved_manifest_errors(s.pending_manifests, m.session)
                     if !saved || !pending_errs.is_empty() {
                         s.ctl.last = merge_manifest_errors(s.ctl.last, pending_errs)
@@ -310,7 +312,7 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
             .PauseRecording(_) => s.demand.paused = true,
             .ResumeRecording(_) => { s.demand.paused = false; s.progress_at = Host.wall() },
             .StopRecording => s.demand.record = false,
-            .StartStream { .. } => { s.interrupted_streams.clear(); s.retry_at = 0; s.net.main_dns = PublishDnsWait {}; s.demand.vod = s.ctl.vod; s.demand.broadcast = true },
+            .StartStream { .. } => { s.interrupted_streams.clear(); s.recovery.main_stream_failed = false; s.retry_at = 0; s.net.main_dns = PublishDnsWait {}; s.demand.vod = s.ctl.vod; s.demand.broadcast = true },
             .StopStream => { s.net.main_dns = PublishDnsWait {}; s.demand.broadcast = false; s.demand.live = false },
             .SwitchScene { canvas, preview, transition, .. } => {
                 if !preview {
@@ -387,6 +389,7 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
             }
         }
     }
+    defer_pending_manifest_events(mut s, mut delivery.events)
     queue_events(mut s, delivery.events)
     diag_observe_events(mut s, delivery.events)
     ws_observe_events(mut s, delivery.events)
@@ -492,6 +495,8 @@ priv fn finished(mut s: Server, split: bool, frames: u64, counts: [Counts; 18], 
     let .Some(session) = s.ctl.session else { return }
     let m = session.manifest
     let files = file_counts(s, frames, counts, true)
+    let any_pictures = files.any { f => f.frames > 0 }
+    let had_prior_takes = !session.takes.is_empty()
     let elapsed = mediatime.rescale(frames.to_i64(), mediatime.TICKS_PER_SEC, s.ctl.setup.canvas.fps.to_u64(), .HalfUp, 0) ?? 0
     let end = if session.frozen.is_some() { ticks() }
         else if (try session.clock.to_host(elapsed)) is .Ok(pos) { pos.tick } else { ticks() }
@@ -508,13 +513,8 @@ priv fn finished(mut s: Server, split: bool, frames: u64, counts: [Counts; 18], 
         let _ = isocast.proto.push_manifest_error(mut canceled, "Stopped before the scheduled split")
         if !save_final_manifest(mut s, canceled) { report.warnings.push("Could not save canceled split manifest; retrying") }
     }
-    for inc in m.video_recovery.incidents {
-        if inc.scope == "output" && inc.state == "ended_early" {
-            let end_row = inc.clone()
-            end_row.end_slot_exclusive = std.num.max(inc.first_lost_slot+1, frames)
-            report.incidents.push(end_row)
-        }
-    }
+    let session_id = m.session.clone()
+    finalize_recovery_incidents(m.video_recovery, frames, s.ctl.setup.canvas.fps, mut report.incidents)
     if !reason.is_empty() { report.errors.push(reason.clone()) }
     else if !split && s.low_space {
         report.errors.push("Recording stopped early at the disk reserve (recording.keep_free_gb). The files finished and are playable.")
@@ -524,7 +524,8 @@ priv fn finished(mut s: Server, split: bool, frames: u64, counts: [Counts; 18], 
         report.incidents.push(row)
     }
     finish_rec_reason(mut s, split, reason, mut report)
-    answer_start(mut s, reason.is_empty() && frames > 0, reason)
+    let start_err = if !reason.is_empty() { reason.clone() } else if !any_pictures && !m.errors.is_empty() { m.errors[0].clone() } else { "" }
+    answer_start(mut s, reason.is_empty() && any_pictures, start_err)
     s.committed = 0
     s.demand.split_at = 0
     if split {
@@ -544,6 +545,7 @@ priv fn finished(mut s: Server, split: bool, frames: u64, counts: [Counts; 18], 
         }
         retry_final_manifests(mut s)
         let stopped = try notify(mut s, .RecordingStopped(report))
+        note_emergency_recording_stopped(mut s, session_id, reason.is_empty() && (any_pictures || had_prior_takes))
         release_project_lease(mut s)
         stopped?
     }
@@ -668,6 +670,8 @@ priv fn message(mut s: Server, msg: Notice)
         .Restored { take, index, number, dir_pin } => restored(mut s, take, index, number, dir_pin),
         .Salvaged { take, bytes, len } => salvaged(mut s, take, std.text.from_utf8_lossy(bytes[0..len])),
         .StreamAudioFailed { canvas_mask, kbps, archive } => fail_stream_audio_routes(mut s, canvas_mask, kbps, archive),
+        .StreamVideoFailed { track, bytes, len } => handle_stream_video_failed(mut s, track, std.text.from_utf8_slice(bytes[0..len]) ?? "")?,
+        .Recovery(note) => apply_recovery_notice(mut s, note)?,
         .RecAudioOwners { take, owned, failed } => {
             if s.ctl.session.is_some() || s.demand.record {
                 let cur_take = if s.ctl.session is .Some(sess) { sess.manifest.take_index } else { s.demand.take }
@@ -748,7 +752,13 @@ priv fn message(mut s: Server, msg: Notice)
                     if current.frozen.is_none() && current.manifest.markers.is_empty() && current.manifest.covers.is_empty() && current.next.is_none() {
                         current.origin = origin
                         current.clock = mediatime.PauseMap.new(origin)
-                        current.manifest.host_time_ns = mediatime.rescale(origin, 1000000000, mediatime.TICKS_PER_SEC, .HalfUp, 0) ?? current.manifest.host_time_ns
+                        let next_ns = mediatime.rescale(origin, 1000000000, mediatime.TICKS_PER_SEC, .HalfUp, 0) ?? current.manifest.host_time_ns
+                        if next_ns != current.manifest.host_time_ns {
+                            current.manifest.host_time_ns = next_ns
+                            // Keep the on-disk manifest's host_time_ns aligned with any later .final sidecar
+                            // before start returns the path to callers that may hold it open.
+                            save_manifest_pinned(s, current.manifest) ?? { s.dirty = true }
+                        }
                     }
                     s.ctl.session = .Some(current)
                 }
@@ -762,6 +772,9 @@ priv fn message(mut s: Server, msg: Notice)
                 let m = session.manifest
                 if take != m.take_index { return }
                 s.progress_at = Host.wall()
+                s.recovery.last_take = take
+                s.recovery.last_frames = frames
+                s.recovery.last_counts = rows
                 let counts_now = file_counts(s, frames, rows, false)
                 check_encoder_overload(mut s, m.take_index, counts_now.view_of())
                 let sig = isocast.control.Signal.Progress { session: m.session.clone(), take: m.take_index,
@@ -772,7 +785,8 @@ priv fn message(mut s: Server, msg: Notice)
         .Incident { frame, iso, status, injected } => {
             let .Some(session) = s.ctl.session else { return }
             let m = session.manifest
-            let row = isocast.proto.Incident { incident_id: 1, scope: if iso { "source" } else { "output" },
+            let inc_id = alloc_incident_id(mut s.recovery, 2, if iso { 1u64 } else { 2u64 })
+            let row = isocast.proto.Incident { incident_id: inc_id, scope: if iso { "source" } else { "output" },
                 owner_id: if iso && m.files.len() > 1 { m.files[1].source.clone() } else { "program" },
                 fault_kind: if iso { "capture_stopped" } else { "invalid_session" },
                 state: if iso { "ended_early" } else { "resumed" },
@@ -811,7 +825,10 @@ priv fn message(mut s: Server, msg: Notice)
                 }
             }
             if had_session { note_rec_failed(mut s, disk) }
-            finished(mut s, false, 0, [Counts {}; 18], detail)?
+            let (fail_frames, fail_rows) = if s.ctl.session is .Some(cur) && s.recovery.last_take == cur.manifest.take_index && s.recovery.last_frames > 0 {
+                (s.recovery.last_frames, s.recovery.last_counts)
+            } else { (0u64, [Counts {}; 18]) }
+            finished(mut s, false, fail_frames, fail_rows, detail)?
             if !disk { s.demand.running = false }
         },
     }
@@ -1068,7 +1085,7 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
                 return
             }
         }
-        if req.method == "list_projects" {
+        if req.method == "list_projects" && !s.recovery.emergency {
             let rows: Vec<std.json.Value> = []
             let pdir = validated_plugin_project_path(s, ext)
             if !pdir.is_empty() {
@@ -1159,6 +1176,12 @@ priv fn dispatch_request(
     std.sys.Fs, mediaio.Storage } fails { Fault } {
     let caller = caller_in.clone()
     let req = req_in.clone()
+    if s.recovery.emergency && !emergency_allows(req) {
+        let err = wrong_state("the daemon is performing an emergency stop; wait for it to exit")
+        if hotkey { return .Failed(err) }
+        if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, err)) }
+        return .Handled { replied: true }
+    }
     let direct = req.method == "apply" || req.method == "apply_checked"
     let supplied_setup = (direct || req.method == "start") && isocast.proto.get(req.params, "setup").is_object()
     let source_edits = if direct && !supplied_setup {
@@ -1263,6 +1286,12 @@ priv fn dispatch_request(
         if scope != 0 { queue(mut s, id, isocast.proto.failure(req.id, isocast.proto.denied("whep: local viewer required"))); return .Handled { replied: true } }
         if s.offers.len() >= 16 { queue(mut s, id, isocast.proto.failure(req.id, isocast.proto.invalid("whep: too many pending requests"))); return .Handled { replied: true } }
         s.offers.push(req.clone())
+        return .Handled { replied: true }
+    }
+    if req.method == "split" && recording_encoder_recovering(s) {
+        let err = wrong_state("split refused while a recording encoder is recovering; retry after its boundary")
+        if hotkey { return .Failed(err) }
+        if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, err)) }
         return .Handled { replied: true }
     }
     if req.method == "pause" && s.starting.is_some() {

@@ -50,6 +50,7 @@ typedef struct {
     MFT_OUTPUT_STREAM_INFO stream;
     DWORD input, output;
     bool pinned, hw, force, header, started, drained, drain_seen, fault, draining, streaming, need_bitrate;
+    HRESULT last_hr;
     uint32_t credits, have_output, samples, track;
     uint64_t epoch, units;
     int64_t start, next;
@@ -62,6 +63,7 @@ typedef struct {
 } Session;
 
 static SRWLOCK guard = SRWLOCK_INIT;
+static SRWLOCK packet_lock = SRWLOCK_INIT;
 static SRWLOCK probe_lock = SRWLOCK_INIT;
 static Session *sessions[SESSIONS];
 static uint32_t generations[SESSIONS];
@@ -324,38 +326,45 @@ static void discard(Packet *p) {
 }
 
 static void clear_queue(Session *s) {
+    AcquireSRWLockExclusive(&packet_lock);
     while (s->count) discard(s->queue[(s->head + --s->count) % DEPTH]);
+    ReleaseSRWLockExclusive(&packet_lock);
 }
 
 static bool enqueue(Session *s, const BYTE *ptr, size_t n, Stamp m, uint32_t kind) {
     if (!n || n > MAX_BYTES || s->count >= DEPTH) return false;
+    BYTE *copy = malloc(n);
+    if (!copy) return false;
+    memcpy(copy, ptr, n);
+    AcquireSRWLockExclusive(&packet_lock);
     for (unsigned i = 0; i < PACKETS; ++i) {
         Packet *p = &packets[i];
         if (p->data || p->gen == UINT32_MAX) continue;
-        p->data = malloc(n);
-        if (!p->data) return false;
-        memcpy(p->data, ptr, n);
+        p->data = copy;
         p->out = (Output){token(MF_BANK, i, ++p->gen), n, m.pts, m.pts,
                           kind == 3 ? 0 : m.duration, m.epoch, kind, m.track, s->cfg.codec, s->cfg.bit_depth};
         s->queue[(s->head + s->count++) % DEPTH] = p;
+        ReleaseSRWLockExclusive(&packet_lock);
         return true;
     }
+    ReleaseSRWLockExclusive(&packet_lock);
+    free(copy);
     return false;
 }
 
 uint64_t blood_mf_read(uint64_t bits, BYTE *dst, size_t cap) {
-    AcquireSRWLockShared(&guard);
+    AcquireSRWLockShared(&packet_lock);
     Packet *p = lease(bits);
     size_t n = p ? p->out.length : 0;
     if (n && cap >= n) memcpy(dst, p->data, n);
-    ReleaseSRWLockShared(&guard);
+    ReleaseSRWLockShared(&packet_lock);
     return cap && cap < n ? 0 : n;
 }
 
 /* Only used while converting a private, just-polled Annex B packet. */
 bool blood_mf_replace(uint64_t bits, const BYTE *src, size_t n) {
     if (!n || n > MAX_BYTES) return false;
-    AcquireSRWLockExclusive(&guard);
+    AcquireSRWLockExclusive(&packet_lock);
     Packet *p = lease(bits);
     BYTE *data = p ? realloc(p->data, n) : NULL;
     if (data) {
@@ -363,15 +372,15 @@ bool blood_mf_replace(uint64_t bits, const BYTE *src, size_t n) {
         p->out.length = n;
         memcpy(data, src, n);
     }
-    ReleaseSRWLockExclusive(&guard);
+    ReleaseSRWLockExclusive(&packet_lock);
     return data != NULL;
 }
 
 void blood_mf_release(uint64_t bits) {
-    AcquireSRWLockExclusive(&guard);
+    AcquireSRWLockExclusive(&packet_lock);
     Packet *p = lease(bits);
     if (p) discard(p);
-    ReleaseSRWLockExclusive(&guard);
+    ReleaseSRWLockExclusive(&packet_lock);
 }
 
 static ULONG STDMETHODCALLTYPE ticket_add(IMFAsyncCallback *cb) {
@@ -794,7 +803,8 @@ int32_t blood_mf_open(const Settings *cfg, uint64_t *id) {
 
 /* Drain a started, healthy, undrained async MFT while discarding its output
  * before teardown, so an in-flight RTWorkQ callback (e.g. nvEncMFTH264x.dll)
- * does not race COMMAND_FLUSH / ShutdownObject. Caller holds guard. */
+ * does not race COMMAND_FLUSH / ShutdownObject. Caller holds guard or owns
+ * the unpublished session exclusively (packets[] uses packet_lock). */
 static void drain_discard(Session *s) {
     if (!s->mft || !s->events || !s->streaming || !s->started || s->drained || s->fault) return;
     clear_queue(s);
@@ -819,15 +829,15 @@ static void drain_discard(Session *s) {
 void blood_mf_close(uint64_t id) {
     AcquireSRWLockExclusive(&guard);
     Session *s = session(id);
+    if (s) sessions[(unsigned)id] = NULL;
+    ReleaseSRWLockExclusive(&guard);
     if (s) {
-        sessions[(unsigned)id] = NULL;
         drain_discard(s);
-        detach(s);
         clear_queue(s);
+        detach(s);
         while (s->tickets) ticket_drop(&s->pending[--s->tickets]->callback);
         free(s);
     }
-    ReleaseSRWLockExclusive(&guard);
 }
 
 static IMFSample *memory_sample(DWORD size, DWORD alignment) {
@@ -903,7 +913,7 @@ static int output_one(Session *s) {
     IMFSample *owned = NULL;
     if (!(s->stream.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES))) {
         owned = memory_sample(s->stream.cbSize, s->stream.cbAlignment);
-        if (!owned) return FAULT;
+        if (!owned) { s->last_hr = E_OUTOFMEMORY; return FAULT; }
         out.pSample = owned;
     }
     HRESULT hr = IMFTransform_ProcessOutput(s->mft, 0, 1, &out, &status);
@@ -932,6 +942,7 @@ static int output_one(Session *s) {
         if (!out.pSample) rc = s->events ? 0 : 1;
         else if (collect(s, out.pSample)) rc = 1;
     }
+    if (rc < 0) s->last_hr = FAILED(hr) ? hr : E_FAIL;
     if (out.pSample && out.pSample != owned) IMFSample_Release(out.pSample);
     if (owned) IMFSample_Release(owned);
     return rc;
@@ -948,7 +959,7 @@ static int pump(Session *s) {
                 IMFMediaEvent *event = NULL;
                 HRESULT hr = IMFMediaEventGenerator_GetEvent(s->events, MF_EVENT_FLAG_NO_WAIT, &event);
                 if (hr == MF_E_NO_EVENTS_AVAILABLE) break;
-                if (FAILED(hr)) goto broken;
+                if (FAILED(hr)) { s->last_hr = hr; goto broken; }
                 ++steps;
                 progress = true;
                 MediaEventType type = MEUnknown;
@@ -956,7 +967,7 @@ static int pump(Session *s) {
                 IMFMediaEvent_GetType(event, &type);
                 IMFMediaEvent_GetStatus(event, &status);
                 IMFMediaEvent_Release(event);
-                if (FAILED(status) || type == MEError) goto broken;
+                if (FAILED(status) || type == MEError) { s->last_hr = FAILED(status) ? status : E_FAIL; goto broken; }
                 if (type == METransformNeedInput && !s->draining && s->credits < UINT32_MAX) ++s->credits;
                 if (type == METransformHaveOutput) {
                     if (s->have_output == UINT32_MAX) goto broken;
@@ -985,6 +996,7 @@ static int pump(Session *s) {
     }
     return 0;
 broken:
+    if (SUCCEEDED(s->last_hr)) s->last_hr = E_FAIL;
     s->fault = true;
     return FAULT;
 }
@@ -1007,7 +1019,8 @@ static int ready(Session *s, uint64_t id, uint64_t epoch) {
         s->started = s->header = false;
         int arc = attach(s, id, tier);
         if (arc == STALE) return STALE;
-        if (arc) { s->fault = true; return FAULT; }
+        if (arc) { s->last_hr = E_FAIL; s->fault = true; return FAULT; }
+        s->last_hr = S_OK;
     } else if (epoch > s->epoch) {
         clear_queue(s);
         s->epoch = epoch;
@@ -1033,11 +1046,12 @@ static int64_t hundred_ns(int64_t ticks) {
 static int send_sample(Session *s, IMFSample *sample, Stamp m) {
     if (m.duration <= 0 || m.pts > INT64_MAX - m.duration) return OVERFLOW;
     int64_t start_time = hundred_ns(m.pts);
-    if (FAILED(IMFSample_SetSampleTime(sample, start_time)) ||
-        FAILED(IMFSample_SetSampleDuration(sample, hundred_ns(m.pts + m.duration) - start_time))) return FAULT;
+    HRESULT thr = IMFSample_SetSampleTime(sample, start_time);
+    if (SUCCEEDED(thr)) thr = IMFSample_SetSampleDuration(sample, hundred_ns(m.pts + m.duration) - start_time);
+    if (FAILED(thr)) { s->last_hr = thr; return FAULT; }
     HRESULT hr = IMFTransform_ProcessInput(s->mft, s->input, sample, 0);
     if (hr == MF_E_NOTACCEPTING) return BUSY;
-    if (FAILED(hr)) return FAULT;
+    if (FAILED(hr)) { s->last_hr = hr; return FAULT; }
     if (s->events) --s->credits;
     s->stamps[s->sent++ % DEPTH] = m;
     s->started = true;
@@ -1226,6 +1240,7 @@ static int submit_video(Session *s, uint64_t id, uint64_t bits, Stamp m, bool fo
         }
         IMFSample_Release(sample);
     }
+    if (rc == FAULT && SUCCEEDED(s->last_hr)) s->last_hr = E_FAIL;
     if (!rc) {
         s->since_key = request ? 1 : s->since_key + 1;
         s->pending[s->tickets++] = t;
@@ -1265,8 +1280,9 @@ static int drain(Session *s) {
             if (rc) return rc;
             s->samples = 0;
         }
-        if (FAILED(IMFTransform_ProcessMessage(s->mft, MFT_MESSAGE_NOTIFY_END_OF_STREAM, s->input)) ||
-            FAILED(IMFTransform_ProcessMessage(s->mft, MFT_MESSAGE_COMMAND_DRAIN, 0))) return FAULT;
+        HRESULT dhr = IMFTransform_ProcessMessage(s->mft, MFT_MESSAGE_NOTIFY_END_OF_STREAM, s->input);
+        if (SUCCEEDED(dhr)) dhr = IMFTransform_ProcessMessage(s->mft, MFT_MESSAGE_COMMAND_DRAIN, 0);
+        if (FAILED(dhr)) { s->last_hr = dhr; return FAULT; }
         s->draining = true;
         s->drain_seen = false;
         s->credits = 0;
@@ -1276,7 +1292,7 @@ static int drain(Session *s) {
         if (pump(s)) return FAULT;
         if (s->drained) break;
         if (s->count + 2 > DEPTH) return BUSY;
-        if (GetTickCount64() > end) return FAULT;
+        if (GetTickCount64() > end) { s->last_hr = HRESULT_FROM_WIN32(WAIT_TIMEOUT); return FAULT; }
         Sleep(1);
     }
     return 0;
@@ -1331,11 +1347,21 @@ int32_t blood_mf_poll(uint64_t id, Output *out) {
             Packet *p = s->queue[s->head];
             s->head = (s->head + 1) % DEPTH;
             --s->count;
+            AcquireSRWLockExclusive(&packet_lock);
             p->leased = true;
             *out = p->out;
+            ReleaseSRWLockExclusive(&packet_lock);
             rc = 1;
         }
     }
     ReleaseSRWLockExclusive(&guard);
     return rc;
+}
+
+int32_t blood_mf_status(uint64_t id) {
+    AcquireSRWLockShared(&guard);
+    Session *s = session(id);
+    int32_t hr = s ? (int32_t)s->last_hr : 0;
+    ReleaseSRWLockShared(&guard);
+    return hr;
 }

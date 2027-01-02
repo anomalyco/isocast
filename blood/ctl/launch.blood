@@ -323,9 +323,47 @@ priv fn remove_workspace(dir: str) needs { CtlHost, std.sys.Fs } fails { Command
     }
 }
 
+priv const ISOLATED_MAX_UNIX_PARENT: u64 = 66
+priv const ISOLATED_EXIT_TIMEOUT_NS: u64 = 30000000000
+
+priv fn should_isolate_record(explicit: bool, has_remote: bool, foreground: bool, has_setup: bool, explicit_socket: str) -> bool {
+    explicit || (!has_remote && foreground && has_setup && explicit_socket.is_empty())
+}
+
+// macOS's per-user TMPDIR (and long custom Unix TMPDIRs) can exceed sun_path
+// once `/isocast-<16hex>/daemon.sock` (37 B) is appended.
+priv fn isolated_workspace_parent(base: str, macos: bool, windows: bool) -> str {
+    if windows { return base.clone() }
+    if macos || base.len() > ISOLATED_MAX_UNIX_PARENT { return "/tmp" }
+    base.clone()
+}
+
+/// Exact match for `isocast_protocol::api::setup_path()`.
+priv fn caller_setup_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("ISOCAST_SETUP") is .Some(p) { return p.clone() }
+    let flavor = std.path.host_flavor()
+    if std.sys.Env.var_non_empty("ISOCAST_SOCKET") is .Some(sock) {
+        let logical = disk_endpoint(sock)
+        return std.path.with_extension_in(flavor, logical, "setup.toml") ?? "isocastd.setup.toml"
+    }
+    let home = std.sys.home_dir() ?? ""
+    if std.os.macos() { return std.path.join(home, "Library/Application Support/Isocast/setup.toml") }
+    if std.os.windows() { return std.path.join_in(.Windows, windows_state(home), "setup.toml") }
+    if std.os.linux() { return std.path.join(linux_support(home), "setup.toml") }
+    std.path.join(home, ".isocast/setup.toml")
+}
+
+/// The machine profile the engine this client would otherwise use reads:
+/// its own inherited one, else `<setup>.machine.json` (read-only in the child).
+priv fn main_machine_profile() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("ISOCAST_MACHINE_PROFILE") is .Some(p) { return p.clone() }
+    let setup = caller_setup_path()
+    std.path.with_extension_in(std.path.host_flavor(), setup, "machine.json") ?? "$setup.machine.json"
+}
+
 /// A private endpoint must never inherit the caller's live setup path.
-/// Keep the child handle until a finalized stop and an idle-only shutdown.
-/// The Blood daemon accepts no lifetime-pipe argument, so cleanup uses RPC.
+/// The stdin pipe owns the child's lifetime: closing it asks the daemon to
+/// finalize and exit, even if this CLI exits abruptly.
 priv fn isolated_record(mut ctx: Ctx, mut p: Params) -> u8
     needs { CtlHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Tty }
     fails { CommandError }
@@ -333,27 +371,31 @@ priv fn isolated_record(mut ctx: Ctx, mut p: Params) -> u8
     if !ctx.conn.autostart { fail invalid_arg("isolated recording requires launch; auto-start is disabled") }
     if !arg_has(p, "setup") { fail invalid_arg("isolated recording requires a setup or --source") }
     let exe = find_helper(true)? ?? fail failed("cannot find isocastd; set ISOCAST_DAEMON")
+    let flavor = std.path.host_flavor()
+    let parent = isolated_workspace_parent(std.sys.temp_dir(), std.os.macos(), std.os.windows())
     let (_, seed) = std.sys.Fs.temp_seed("record")
-    let dir = std.path.join_in(std.path.host_flavor(), std.sys.temp_dir(), "iso-${std.text.fmt_hex_u64(seed, 16)}")
-    let endpoint = std.path.join_in(std.path.host_flavor(), dir, "r.sock")
+    let dir = std.path.join_in(flavor, parent, "isocast-${std.text.fmt_hex_u64(seed, 16)}")
+    let endpoint = std.path.join_in(flavor, dir, "daemon.sock")
     if !std.os.windows() && endpoint.len() >= 104 { fail failed("TMPDIR too long for an isolated socket") }
     std.sys.Fs.create_dir_mode(dir, 0o700) catch { e => fail failed("private workspace: ${e.kind.message()}") }
     let vars: Vec<str> = []
     for (key, value) in std.sys.Env.vars() {
         match std.text.ascii_upper_str(key) {
             "ISOCAST_SOCKET" | "ISOCAST_SETUP" | "ISOCAST_PLUGINS" | "ISOCAST_LOG_DIR"
-            | "ISOCAST_CACHE_DIR" | "ISOCAST_BOOTSTRAP_LOG" => {},
+            | "ISOCAST_CACHE_DIR" | "ISOCAST_BOOTSTRAP_LOG" | "ISOCAST_MACHINE_PROFILE" => {},
             _ => vars.push("$key=$value"),
         }
     }
     vars.push("ISOCAST_SOCKET=$endpoint")
-    for (key, leaf) in [("SETUP", "setup.toml"), ("LOG_DIR", "r.logs"), ("PLUGINS", "plugins"), ("CACHE_DIR", "cache")] {
-        vars.push("ISOCAST_$key=${std.path.join_in(std.path.host_flavor(), dir, leaf)}")
+    for (key, leaf) in [("SETUP", "setup.toml"), ("LOG_DIR", "daemon.logs"), ("PLUGINS", "plugins"), ("CACHE_DIR", "cache")] {
+        vars.push("ISOCAST_$key=${std.path.join_in(flavor, dir, leaf)}")
     }
+    vars.push("ISOCAST_MACHINE_PROFILE=${main_machine_profile()}")
     let command = std.sys.command(exe)
+    std.sys.arg(mut command, "--exit-on-stdin-close")
     command.env = .Some(move vars)
     let opts = std.sys.SpawnOptions {
-        stdin: .Null, stdout: .Null, stderr: .Null,
+        stdin: .Pipe, stdout: .Null, stderr: .Null,
         own_group: true, reset_sigpipe: true, detached: true,
     }
     let child = std.sys.spawn_io(command, opts) catch {
@@ -365,34 +407,64 @@ priv fn isolated_record(mut ctx: Ctx, mut p: Params) -> u8
     dispose_conn(std.mem.replace(mut ctx.conn, conn_new(endpoint)))
     let until = std.sys.Clock.now() + 5000000000
     loop {
+        if (try child.wait_within(0)) is .Ok(.Some(_)) {
+            let _ = child.close_exit() ?? .Code(1)
+            fail failed("isolated daemon exited before listening; diagnostics retained in $dir")
+        }
         match conn_connect(mut ctx.conn) {
             .Ok(_) => break,
             .Err(e) => if !e.not_running || std.sys.Clock.now() >= until {
                 // No start has been sent to the private child.
+                child.close_stdin()
                 child.abort()
                 fail failed("isolated engine did not start; diagnostics retained in $dir")
             },
         }
-        std.sys.Clock.sleep(std.time.millis(25))
+        std.sys.Clock.sleep(std.time.millis(10))
     }
-    let rc = record_request(mut ctx, "start", mut p, true)
+    // Require proof that the daemon installed the stdin guardian before
+    // starting any recording, matching Rust's IsolatedDaemon::launch_in.
+    let saved_timeout = ctx.conn.timeout_ms
     ctx.conn.timeout_ms = 5000
-    let shutdown = call_no_params(mut ctx, "shutdown_if_idle")
+    let probe = call_no_params(mut ctx, "status")
+    let owned = if probe.ok {
+        if parse_doc(probe.result.view_of()) is .Ok(doc) {
+            doc.root().get("daemon") is .Some(d) && j_bool(d, "parent_owned", false)
+        } else { false }
+    } else { false }
+    if !owned {
+        let _ = call_no_params(mut ctx, "shutdown_if_idle")
+        conn_close(mut ctx.conn)
+        child.close_stdin()
+        if (try child.wait_within(5000000000)) is .Ok(.Some(_)) {
+            let _ = child.close_exit() ?? .Code(1)
+        } else {
+            child.abort()
+        }
+        fail failed("$exe did not confirm parent-owned shutdown; diagnostics retained in $dir")
+    }
+    ctx.conn.timeout_ms = saved_timeout
+    let rc = record_request(mut ctx, "start", mut p, true)
     conn_close(mut ctx.conn)
-    if (try child.wait_within(5000000000)) is .Ok(.Some(_)) {
+    child.close_stdin()
+    if (try child.wait_within(ISOLATED_EXIT_TIMEOUT_NS)) is .Ok(.Some(_)) {
         let status = child.close_exit() ?? fail failed("cannot reap isolated engine; retained $dir")
-        if rc == EXIT_OK && shutdown.ok && status is .Code(0) {
-            remove_workspace(dir)?
+        if status is .Code(0) {
+            if rc == EXIT_OK {
+                remove_workspace(dir)?
+                return rc
+            }
+            stderr_line("warning: isolated daemon exited; diagnostics retained in $dir")
             return rc
         }
-    } else {
-        // Never terminate a process that could still be finalizing files.
-        if child.detach() is .Err(e) {
-            let std.sys.IoDetachError { child: pending, error: _ } = move e
-            let _ = pending.close_exit() ?? fail failed("cannot reap isolated engine; retained $dir")
-        }
+        fail failed("isolated daemon exited with an error; diagnostics retained in $dir")
     }
-    fail failed("isolated recording or shutdown failed; diagnostics retained in $dir")
+    // Never terminate a process that could still be finalizing files.
+    if child.detach() is .Err(e) {
+        let std.sys.IoDetachError { child: pending, error: _ } = move e
+        let _ = pending.close_exit() ?? fail failed("cannot reap isolated engine; retained $dir")
+    }
+    fail failed("isolated daemon has not exited after 30 s; left it to finalize, diagnostics retained in $dir")
 }
 
 test "launch policy keeps idle probes and controls offline" {
@@ -402,6 +474,34 @@ test "launch policy keeps idle probes and controls offline" {
     assert !may_start(["call", "pause"]) && !may_start(["call", "replay_save"])
     assert may_start(["hello"]) && may_start(["record", "start"]) && may_start(["canvas", "list"])
     assert isocast.handoff.sibling_lock_path("/tmp/name.sock", "launch.lock") == "/tmp/name.launch.lock"
+    assert should_isolate_record(false, false, true, true, "")
+    assert !should_isolate_record(false, false, true, true, "/tmp/explicit.sock")
+    assert !should_isolate_record(false, true, true, true, "")
+    assert !should_isolate_record(false, false, false, true, "")
+    assert !should_isolate_record(false, false, true, false, "")
+    assert should_isolate_record(true, false, false, true, "/tmp/explicit.sock")
+    assert isolated_workspace_parent("/var/folders/xx/long", true, false) == "/tmp"
+    assert isolated_workspace_parent("/tmp/short", false, false) == "/tmp/short"
+    let long_dir = "/tmp/0123456789012345678901234567890123456789012345678901234567890123456789"
+    assert isolated_workspace_parent(long_dir, false, false) == "/tmp"
+    assert isolated_workspace_parent(r#"C:\Users\Administrator\AppData\Local\Temp"#, false, true) == r#"C:\Users\Administrator\AppData\Local\Temp"#
+}
+
+test "isolated record resolves ISOCAST_MACHINE_PROFILE like Rust" {
+    provide { std.sys.MemFs } {
+        let e1 = std.sys.EnvMap.from([("ISOCAST_MACHINE_PROFILE", "/custom/m.json"), ("ISOCAST_SETUP", "/a/setup.toml")])?
+        provide { std.sys.Env.Fixed(move e1) } {
+            assert main_machine_profile() == "/custom/m.json"
+        }
+        let e2 = std.sys.EnvMap.from([("ISOCAST_MACHINE_PROFILE", ""), ("ISOCAST_SETUP", "/a/setup.toml")])?
+        provide { std.sys.Env.Fixed(move e2) } {
+            assert main_machine_profile() == "/a/setup.machine.json"
+        }
+        let e3 = std.sys.EnvMap.from([("ISOCAST_SOCKET", "/a/engine.sock")])?
+        provide { std.sys.Env.Fixed(move e3) } {
+            assert main_machine_profile() == "/a/engine.setup.machine.json"
+        }
+    }
 }
 
 test "launch keeps defaults implicit and preserves an explicit socket across exec" {

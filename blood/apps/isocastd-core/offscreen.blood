@@ -162,6 +162,8 @@ priv struct OffscreenPool {
     raw_scene_cache: Vec<OffscreenCachedScene> = [],
     mask_source_cache: Vec<OffscreenCachedMask> = [],
     mask_scene_cache: Vec<OffscreenCachedMask> = [],
+    setup_gen: u64 = 0,
+    cover_reach: CoverReachCache = CoverReachCache {},
 }
 
 priv struct LayoutCtx {
@@ -192,6 +194,7 @@ priv struct LayoutCache {
     file_ver: u64 = 0,
     entries: Vec<ResolvedLayoutEntry> = [],
     anim: AnimState = AnimState {},
+    temporal_sigs: TemporalSigCache = TemporalSigCache {},
 }
 
 /// Priority tier for `engine.blood`'s extra outputs so public outputs always
@@ -323,6 +326,14 @@ priv fn take_shape_hint(mut pool: OffscreenPool, w: u32, h: u32, fmt: frame.Pixe
     0u16
 }
 
+/// Enable and advance the setup generation for cached Cover reachability,
+/// dropping any previously cached entry.
+priv fn offscreen_invalidate_setup(mut pool: OffscreenPool) {
+    let next = pool.setup_gen.wrapping_add(1)
+    pool.setup_gen = if next == 0 { 1u64 } else { next }
+    pool.cover_reach = CoverReachCache {}
+}
+
 priv fn offscreen_note_fence(mut pool: OffscreenPool, fence: u64) {
     if pool.renders_done > 0 && fence != 0 {
         pool.in_flight_fence = fence
@@ -371,10 +382,14 @@ priv fn offscreen_begin_tick(mut pool: OffscreenPool, mut gpu: compositor.Engine
     if pool.epoch != epoch || pool.covered != covered {
         free_offscreen_banks(mut pool)
         pool.cover_delay_gen = pool.cover_delay_gen.wrapping_add(1)
+        pool.cover_reach = CoverReachCache {}
         wipe_gpu_delays(mut gpu, epoch)
         pool.epoch = epoch
         pool.covered = covered
         return
+    }
+    if !covered && pool.cover_reach.valid {
+        pool.cover_reach = CoverReachCache {}
     }
     deactivate_bucket(mut pool.scene_bucket)
     for b in mut pool.mask_buckets {
@@ -450,6 +465,7 @@ priv fn release_offscreen_pool(mut pool: OffscreenPool, mut gpu: compositor.Engi
     pool.raw_scene_cache.clear()
     pool.mask_source_cache.clear()
     pool.mask_scene_cache.clear()
+    pool.cover_reach = CoverReachCache {}
 }
 
 priv fn take_bucket_slot(mut b: OffscreenBucket) -> Option<frame.Token> needs { Surfaces } {
@@ -695,13 +711,34 @@ priv fn render_into_offscreen(
 
 // --- Cached CSS layout resolution (reusing motion.blood's single solver) ---
 
-priv fn extra_layout_raw(setup: isocast.proto.Setup, selected: u64, canvas_id: str) -> Option<std.json.Value> {
-    if canvas_id.is_empty() { return .None }
+priv fn extra_layout_view(setup: isocast.proto.Setup, selected: u64, canvas_id: str) -> Option<view std.json.Value> from { setup } {
+    if canvas_id.is_empty() || canvas_id == "main" { return .None }
     let scenes = setup.raw.get_view("scenes") ?? return .None
     let raw = scenes.at_view(selected) ?? return .None
-    let canvas_ids = isocast.proto.scene_canvas_ids(setup.raw)
-    let (layout, _) = isocast.proto.scene_canvas_layout_slot(raw, canvas_id, canvas_ids.view_of()) ?? return .None
-    .Some(layout)
+    if !raw.is_object() { return .None }
+    // Match isocast.proto.scene_canvas_layout_slot without cloning the layout.
+    let allow_direct = if canvas_id == "vertical" {
+        true
+    } else if isocast.proto.is_direct_scene_layout_name(canvas_id) {
+        let canvas_ids = isocast.proto.scene_canvas_ids(setup.raw)
+        isocast.proto.is_direct_scene_canvas_key(canvas_id, canvas_ids.view_of())
+    } else { false }
+    if allow_direct {
+        if raw.get_view(canvas_id) is .Some(direct) {
+            return if direct.is_object() { .Some(direct) } else { .None }
+        }
+    }
+    if raw.get_view("canvases") is .Some(canvases) {
+        if canvases.get_view(canvas_id) is .Some(nested) && nested.is_object() {
+            return .Some(nested)
+        }
+    }
+    .None
+}
+
+priv fn extra_layout_raw(setup: isocast.proto.Setup, selected: u64, canvas_id: str) -> Option<std.json.Value> {
+    let layout = extra_layout_view(setup, selected, canvas_id) ?? return .None
+    .Some(layout.to_owned())
 }
 
 priv fn raw_scene_uses_layout(setup: isocast.proto.Setup, selected: u64) -> bool {
@@ -713,8 +750,11 @@ priv fn raw_scene_uses_layout(setup: isocast.proto.Setup, selected: u64) -> bool
 // --- Scene filters & full source_mask evaluation ---
 
 priv fn has_enabled_scene_filters(filters: std.json.Value) -> bool {
-    if filters.is_array() && filters.len() > isocast.proto.MAX_FILTERS_PER_CHAIN { return true }
-    for f in isocast.proto.items(filters) {
+    if !filters.is_array() { return false }
+    let n = filters.len()
+    if n > isocast.proto.MAX_FILTERS_PER_CHAIN { return true }
+    for i in 0..n {
+        let f = filters.at_view(i) ?? continue
         if !isocast.proto.flag(f, "enabled", true) { continue }
         let kind = isocast.proto.text(f, "kind", "")
         if kind is "color_correction" | "chroma_key" | "color_key" | "luma_key" |
@@ -737,19 +777,20 @@ priv fn scene_filters_ctx(
     view: View,
     clips: [Clip],
 ) {
-    let rows = isocast.proto.items(filters)
-    if rows.is_empty() { return }
-    if rows.len() > isocast.proto.MAX_FILTERS_PER_CHAIN { layer.visible = false; return }
+    if !filters.is_array() { return }
+    let n = filters.len()
+    if n == 0 { return }
+    if n > isocast.proto.MAX_FILTERS_PER_CHAIN { layer.visible = false; return }
     let size = [std.num.max(1u32, size0[0]), std.num.max(1u32, size0[1])]
-    let (ext_base, problem) = filter_policy(rows, too_large(size))
+    let (ext_base, problem) = filter_policy_view(filters, too_large(size))
     if problem != 0 { layer.visible = false; return }
     let extended = ext_base || !layer.passes.is_empty()
     if extended { materialize_fast_filters(mut layer, size) }
     let mask = false
     let barrier = false
     let seen_delay_keys: Vec<str> = []
-    for raw_idx in 0..rows.len() {
-        let f = rows[raw_idx]
+    for raw_idx in 0..n {
+        let f = filters.at_view(raw_idx) ?? continue
         if !f.is_object() { layer.visible = false; return }
         if !isocast.proto.flag(f, "enabled", true) { continue }
         let kind = isocast.proto.text(f, "kind", "")
@@ -780,7 +821,9 @@ priv fn scene_filters_ctx(
                 }
             },
             "scroll" => {
-                if !isocast.proto.get(f, "width").is_null() || !isocast.proto.get(f, "height").is_null() {
+                let has_w = f.get_view("width") is .Some(wv) && !wv.is_null()
+                let has_h = f.get_view("height") is .Some(hv) && !hv.is_null()
+                if has_w || has_h {
                     barrier = mask
                     continue
                 }
@@ -996,7 +1039,7 @@ priv fn resolve_scene_surface(
     let .Some(at) = (setup.scenes.find_index { sc => sc.id == scene_id }) else {
         return (.None, ResolveStatus { incomplete: true })
     }
-    let has_extra = !canvas_id.is_empty() && extra_layout_raw(setup, at, canvas_id).is_some()
+    let has_extra = !canvas_id.is_empty() && extra_layout_view(setup, at, canvas_id).is_some()
     let active_canvas = if has_extra { canvas_id.clone() } else { "" }
     if (visited_scenes.any { s => s.id == scene_id && s.canvas == active_canvas }) {
         return (.None, ResolveStatus { incomplete: true, caller_bound: true })
@@ -1217,15 +1260,16 @@ priv fn source_filters_resolved(
     mask_depth: u32,
     mut status: ResolveStatus,
 ) needs { Host, Surfaces, compositor.Compositor, typeset.Typeset } {
-    let rows = isocast.proto.items(src.filters)
-    if rows.is_empty() { return }
-    if rows.len() > isocast.proto.MAX_FILTERS_PER_CHAIN {
+    if !src.filters.is_array() { return }
+    let n = src.filters.len()
+    if n == 0 { return }
+    if n > isocast.proto.MAX_FILTERS_PER_CHAIN {
         layer.visible = false
         status.incomplete = true
         return
     }
     let size = picture_size(layer, src)
-    let (ext_base, problem) = filter_policy(rows, too_large(size) || too_large([src.width, src.height]))
+    let (ext_base, problem) = filter_policy_view(src.filters, too_large(size) || too_large([src.width, src.height]))
     if problem != 0 {
         layer.visible = false
         status.incomplete = true
@@ -1241,8 +1285,8 @@ priv fn source_filters_resolved(
     let limit = caps.max_layers.to_u64()
     let delay_dom = delay_domain_of(domain, d.covered)
     let delay_gen = if delay_dom == .Covered { pool.cover_delay_gen } else { 0u64 }
-    for raw_idx in 0..rows.len() {
-        let f = rows[raw_idx]
+    for raw_idx in 0..n {
+        let f = src.filters.at_view(raw_idx) ?? continue
         if !f.is_object() {
             layer.visible = false
             status.incomplete = true
@@ -1490,7 +1534,7 @@ priv fn draw_items_resolved(
                                 )
                             }
                         }
-                        apply_item_temporal(mut scene, start, setup, src, item, selected, layout_name, view)
+                        apply_item_temporal(mut scene, start, setup, src, item, selected, layout_name, view, mut lcache, d.version, pool.covered || d.covered, lctx.anim_now_ns, mut status)
                         let final_box = box
                         if spec.native {
                             let natural = item.clone()
@@ -1574,23 +1618,15 @@ priv fn compose_resolved(
     if d.covered {
         let black = compositor.Scene.new(view.width, view.height, d.epoch)
         black.time_ns = view.time_ns
-        let media = isocast.proto.cover_media(setup) ?? return black
-        let safe: Vec<Clip> = []
-        for id in media {
-            let i = clips.find_index { clip => clip.id == id && !clip.chat && !clip.inline_image } ?? return black
-            if clips[i].sound_only { continue }
-            if clips[i].holding_old { return black }
-            if !(clips[i].frame is .Some(surface) && surface.epoch == d.epoch) { return black }
-            safe.push(clips[i].clone())
+        let use_cache = pool.setup_gen != 0 && !(domain is .Snapshot(_) | .CoverSnapshot(_))
+        let safe_opt = if use_cache {
+            sync_cover_reach(mut pool.cover_reach, pool.setup_gen, setup, d, lctx.file_ver)
+            collect_cover_safe_clips(pool.cover_reach.reach, clips, d.epoch)
+        } else {
+            let reach = build_cover_reach(setup)
+            collect_cover_safe_clips(reach, clips, d.epoch)
         }
-        let (cov_ids, cov_scenes) = cover_reachable_ids(setup)
-        for c in clips {
-            if c.filter_asset is .Some(fa) && cover_filter_allowed_all(setup, cov_ids, cov_scenes, fa) {
-                safe.push(c.clone())
-            }
-        }
-        if !cover_safe_text_clips(setup, clips, d.epoch, mut safe) { return black }
-        if !cover_safe_image_clips(setup, clips, d.epoch, mut safe) { return black }
+        let safe = safe_opt ?? return black
         let cov_dom = cover_cache_domain(domain)
         let cov_lctx = LayoutCtx {
             values: .Null,
@@ -1609,6 +1645,18 @@ priv fn compose_resolved(
     }
     compose_resolved_body(mut gpu, caps, mut pool, mut lcache, lctx, setup, d, index, view,
         live, clips, overlay, mut screen, decor, use_active_motion, domain, limit)
+}
+
+priv fn pool_active_delay_ids(pool: OffscreenPool, setup: isocast.proto.Setup, d: Demand,
+    file_ver: u64, domain: CacheDomain, scene: compositor.Scene,
+    mut lcache: LayoutCache, at_ns: i64) -> Vec<u64> {
+    if d.covered && pool.setup_gen != 0 && !(domain is .Snapshot(_) | .CoverSnapshot(_)) &&
+        cover_reach_matches(pool.cover_reach, pool.setup_gen, d, file_ver, isocast.proto.text(setup.cover, "scene", "")) &&
+        pool.cover_reach.reach.media_ok {
+        return active_delay_ids_with_cover(setup, scene, pool.cover_delay_gen,
+            pool.cover_reach.reach.sources, pool.cover_reach.reach.scenes, mut lcache, d.version, at_ns)
+    }
+    active_delay_ids_cached(setup, scene, pool.covered || d.covered, pool.cover_delay_gen, mut lcache, d.version, at_ns)
 }
 
 priv fn compose_resolved_body(
@@ -1669,7 +1717,7 @@ priv fn compose_resolved_body(
         if !(decor is .None) {
             screens(mut screen, mut scene, d, setup, view, false)
         }
-        if !view.still { scene.active_delays = .Some(active_delay_ids_for(setup, scene, pool.covered || d.covered, pool.cover_delay_gen)) }
+        if !view.still { scene.active_delays = .Some(active_delay_ids_cached(setup, scene, pool.covered || d.covered, pool.cover_delay_gen, mut lcache, d.version, lctx.anim_now_ns)) }
         return scene
     }
 
@@ -1686,7 +1734,7 @@ priv fn compose_resolved_body(
         target_canvas.width = view.width
         target_canvas.height = view.height
         for c in setup.canvases { if c.id == view.canvas { target_canvas = c.clone(); break } }
-        has_root_extra = extra_layout_raw(setup, selected, view.canvas).is_some()
+        has_root_extra = extra_layout_view(setup, selected, view.canvas).is_some()
         let raw_uses_css = !has_root_extra && raw_scene_uses_layout(setup, selected)
         if has_root_extra || raw_uses_css {
             layout_name = view.canvas.clone()
@@ -1748,8 +1796,11 @@ priv fn compose_resolved_body(
                 scene_filters_ctx(mut flayer, sc.id, view.canvas, delay_dom, if delay_dom == .Covered { pool.cover_delay_gen } else { 0u64 }, sc_filters, [render_w, render_h], sc_time, draw_view, eff_clips.view_of())
                 if flayer.visible { out.layers.push(flayer) }
                 if !view.still {
-                    out.active_delays = .Some(active_delay_ids_for(setup, out, pool.covered || d.covered, pool.cover_delay_gen))
-                    if gpu.has_delays() || setup_has_temporal(setup) { set_scene_temporal_prune(mut out, setup, d, selected, layout_name, draw_view) }
+                    out.active_delays = .Some(pool_active_delay_ids(pool, setup, d, lctx.file_ver, domain, out, mut lcache, root_lctx.anim_now_ns))
+                    if gpu.has_delays() || setup_has_temporal(setup) {
+                        set_scene_temporal_prune(mut out, setup, d, selected, layout_name, draw_view)
+                        if !d.covered { retain_motion_temporal(mut out, setup, lcache.anim, root_lctx.anim_now_ns) }
+                    }
                 }
                 return out
             }
@@ -1792,9 +1843,11 @@ priv fn compose_resolved_body(
         let sview = View { width: render_w, height: render_h, canvas: view.canvas.clone() }
         let report = (decor is .Report) && view.canvas.is_empty()
         if !d.covered && !screen.screens.is_empty() && !view.canvas.is_empty() &&
-            extra_layout_raw(setup, selected, view.canvas) is .Some(lay) {
-            display_items(mut screen, mut work, d, setup, isocast.proto.get(lay, "items"),
-                compositor.Rect.full(render_w, render_h), 1.0, 1.0, "", 0, report)
+            extra_layout_view(setup, selected, view.canvas) is .Some(lay) {
+            if lay.get_view("items") is .Some(its) {
+                display_items(mut screen, mut work, d, setup, its,
+                    compositor.Rect.full(render_w, render_h), 1.0, 1.0, "", 0, report)
+            }
         } else {
             screens(mut screen, mut work, d, setup, sview, report)
         }
@@ -1802,8 +1855,11 @@ priv fn compose_resolved_body(
 
     if !has_sc_filters {
         if !view.still {
-            work.active_delays = .Some(active_delay_ids_for(setup, work, pool.covered || d.covered, pool.cover_delay_gen))
-            if gpu.has_delays() || setup_has_temporal(setup) { set_scene_temporal_prune(mut work, setup, d, selected, layout_name, draw_view) }
+            work.active_delays = .Some(pool_active_delay_ids(pool, setup, d, lctx.file_ver, domain, work, mut lcache, root_lctx.anim_now_ns))
+            if gpu.has_delays() || setup_has_temporal(setup) {
+                set_scene_temporal_prune(mut work, setup, d, selected, layout_name, draw_view)
+                if !d.covered { retain_motion_temporal(mut work, setup, lcache.anim, root_lctx.anim_now_ns) }
+            }
         }
         return work
     }
@@ -1835,8 +1891,11 @@ priv fn compose_resolved_body(
     scene_filters_ctx(mut flayer, sc.id, view.canvas, delay_dom, if delay_dom == .Covered { pool.cover_delay_gen } else { 0u64 }, sc_filters, [render_w, render_h], sc_time, draw_view, eff_clips.view_of())
     if flayer.visible { out.layers.push(flayer) }
     if !view.still {
-        out.active_delays = .Some(active_delay_ids_for(setup, out, pool.covered || d.covered, pool.cover_delay_gen))
-        if gpu.has_delays() || setup_has_temporal(setup) { set_scene_temporal_prune(mut out, setup, d, selected, layout_name, draw_view) }
+        out.active_delays = .Some(pool_active_delay_ids(pool, setup, d, lctx.file_ver, domain, out, mut lcache, root_lctx.anim_now_ns))
+        if gpu.has_delays() || setup_has_temporal(setup) {
+            set_scene_temporal_prune(mut out, setup, d, selected, layout_name, draw_view)
+            if !d.covered { retain_motion_temporal(mut out, setup, lcache.anim, root_lctx.anim_now_ns) }
+        }
     }
     out
 }

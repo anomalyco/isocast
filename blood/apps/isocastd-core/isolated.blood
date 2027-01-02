@@ -1,0 +1,393 @@
+namespace isocastd_core
+
+// Reclaim only identified, dead, day-old Windows isolated record workspaces,
+// and only after their recordings are verified and recovered. Unmarked,
+// malformed, young, live, or non-runtime workspaces are always retained.
+
+priv const ISOLATED_OWNER_FILE: str = "record-owner.json"
+priv const ISOLATED_DAY_MS: u64 = 86400000
+priv const ISOLATED_OWNER_MAX_BYTES: u64 = 4096
+priv const ISOLATED_REGISTRY_MAX_BYTES: u64 = 65536
+priv const ISOLATED_MAX_ROOTS: u64 = 20
+priv const ISOLATED_MAX_WALK: u64 = 1024
+priv const ISOLATED_MAX_ROOT_ENTRIES: u64 = 4096
+priv const ISOLATED_MAX_PROJECTS: u64 = 50
+
+@derive(Copy)
+priv struct IsolatedOwner {
+    pid: u64,
+    created: u64,
+}
+
+priv fn strict_owner_u64(v: std.json.Value) -> Option<u64> {
+    if v is .Number { value } {
+        if value.text.contains(".") || value.text.contains("e") || value.text.contains("E") { return .None }
+        return v.as_u64()
+    }
+    .None
+}
+
+priv fn parse_isolated_owner(text: str) -> Option<IsolatedOwner> {
+    if text.is_empty() || text.len() > ISOLATED_OWNER_MAX_BYTES { return .None }
+    let doc = std.json.Value.parse(text) ?? return .None
+    let .Object { keys, values } = doc else { return .None }
+    if keys.len() != 2 { return .None }
+    let pid: Option<u64> = .None
+    let created: Option<u64> = .None
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        let v = values.get(i)
+        if k == "pid" {
+            let n = strict_owner_u64(v) ?? return .None
+            if n == 0 || n > 0xffff_ffff { return .None }
+            pid = .Some(n)
+        } else if k == "created" {
+            let n = strict_owner_u64(v) ?? return .None
+            if n == 0 { return .None }
+            created = .Some(n)
+        } else {
+            return .None
+        }
+    }
+    let .Some(p) = pid else { return .None }
+    let .Some(c) = created else { return .None }
+    .Some(IsolatedOwner { pid: p, created: c })
+}
+
+priv fn is_isolated_hex_64(name: str) -> bool {
+    if name.len() != 64 { return false }
+    for i in 0..64 {
+        let b = name.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_runtime_file_name(name: str, rel: str) -> bool {
+    if name.is_empty() { return false }
+    let lower = std.text.ascii_lower_str(name)
+    if lower.contains(".session.json") || lower == ".isocast-project.json" {
+        return false
+    }
+    if (rel == "setup/history/objects" || rel == "setup/blood/history/objects") && is_isolated_hex_64(name) { return true }
+    if (rel == "setup" || rel == "setup/blood") && lower == "hotkey-effects.seeded" { return true }
+    if rel.is_empty() || rel == "setup" || rel == "setup/blood" {
+        if lower.len() > 13 && lower.ends_with(".failed-build") { return true }
+        if parse_probe_file_pid(lower).is_some() { return true }
+    }
+    let part = lower.rsplit_once(".") ?? return false
+    if part.before.is_empty() { return false }
+    part.after is "json" | "toml" | "log" | "jsonl" | "run" | "bak" | "lock" | "sock"
+}
+
+priv fn named_like_project_dir(name: str) -> bool {
+    let pattern = "dddd-dd-dd dd-dd-dd "
+    if name.len() <= pattern.len() { return false }
+    for i in 0..pattern.len() {
+        let p = pattern.byte(i)
+        let b = name.byte(i)
+        if p == 'd' {
+            if b < '0' || b > '9' { return false }
+        } else if p != b {
+            return false
+        }
+    }
+    !has_separator(name)
+}
+
+priv fn win_plain_kind(path: str) -> i32 needs { Host } {
+    match Host.os_rpc("is_plain", path) {
+        "file" => 1,
+        "dir" => 2,
+        _ => 0,
+    }
+}
+
+priv fn win_same_dir(a: str, b: str) -> bool needs { Host } {
+    let payload = isocast.proto.object([
+        ("a", isocast.proto.string(a)),
+        ("b", isocast.proto.string(b)),
+    ]).encode()
+    Host.os_rpc("same_dir", payload) == "1"
+}
+
+priv fn is_isolated_candidate(workspace: str, temp: str) -> bool needs { Host } {
+    if temp.is_empty() { return false }
+    let name = std.path.file_name_in(.Windows, workspace) ?? return false
+    if !name.starts_with("isocast-") { return false }
+    let parent = std.path.parent_in(.Windows, workspace) ?? return false
+    win_same_dir(parent, temp) && win_plain_kind(workspace) == 2
+}
+
+/// Register and lock `record-owner.json` for a parent-owned Windows daemon.
+/// Called once at startup when `--exit-on-stdin-close` is supplied.
+pub fn register_isolated_workspace(paths: Paths) -> bool needs { Host, std.sys.Stdio } {
+    let temp = Host.os_rpc("temp_dir", "")
+    let workspace = std.path.parent_in(.Windows, paths.source) ?? ""
+    let sock_parent = std.path.parent_in(.Windows, paths.socket) ?? ""
+    if workspace.is_empty() || sock_parent.is_empty() || direct_pipe(paths.socket)
+        || !is_isolated_candidate(workspace, temp) || !win_same_dir(sock_parent, workspace) {
+        std.sys.Stdio.eprintln("isocastd: could not register isolated workspace: isolated workspace must be an isocast- directory directly in temp")
+        return false
+    }
+    let pid = Host.pid()
+    let started = Host.os_rpc("process_started", "$pid")
+    let created_text = started.strip_prefix("alive:") ?? {
+        std.sys.Stdio.eprintln("isocastd: could not register isolated workspace: could not identify isolated daemon")
+        return false
+    }
+    let created = std.num.parse_u64(created_text) ?? 0u64
+    if pid == 0 || pid > 0xffff_ffff || created == 0 {
+        std.sys.Stdio.eprintln("isocastd: could not register isolated workspace: invalid process identity")
+        return false
+    }
+    let marker = std.path.join_in(.Windows, workspace, ISOLATED_OWNER_FILE)
+    let body = "{\"pid\":$pid,\"created\":$created}"
+    let req = isocast.proto.object([
+        ("path", isocast.proto.string(marker)),
+        ("body", isocast.proto.string(body)),
+    ]).encode()
+    if Host.os_rpc("owner_register", req) != "1" {
+        std.sys.Stdio.eprintln("isocastd: could not register isolated workspace: cannot create or lock $marker")
+        return false
+    }
+    true
+}
+
+priv fn check_runtime_only(dir: str, rel: str, mut remaining: u64) -> Result<(), str>
+    needs { Host, mediaio.Storage } {
+    let entries = mediaio.Storage.list_dir(dir) ?? return .Err("cannot list $dir")
+    for e in entries {
+        if remaining == 0 { return .Err("workspace exceeds cleanup scan limit") }
+        remaining -= 1
+        let child = std.path.join_in(.Windows, dir, e.name)
+        let kind = win_plain_kind(child)
+        if kind == 2 {
+            let next_rel = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
+            if check_runtime_only(child, next_rel, mut remaining) is .Err(why) { return .Err(why) }
+        } else if kind == 1 {
+            if !is_runtime_file_name(e.name, rel) {
+                return .Err("workspace contains non-runtime file $child")
+            }
+        } else {
+            return .Err("reparse point or non-plain entry: $child")
+        }
+    }
+    .Ok(())
+}
+
+priv fn read_isolated_registry_file(path: str, mut roots: Vec<str>) -> Result<bool, str>
+    needs { Host, std.sys.Fs } {
+    let info = match try std.sys.Fs.lstat(path) {
+        .Ok(st) => st,
+        .Err(err) => {
+            if err.kind is .NotFound { return .Ok(false) }
+            return .Err("cannot inspect recording registry: ${err.kind.message()}")
+        },
+    }
+    if win_plain_kind(path) != 1 { return .Err("invalid recording registry") }
+    if !(info.kind is .File) || info.len > ISOLATED_REGISTRY_MAX_BYTES {
+        return .Err("invalid recording registry")
+    }
+    let text = std.sys.Fs.read_text(path) ?? return .Err("cannot read recording registry")
+    if text.len() > ISOLATED_REGISTRY_MAX_BYTES { return .Err("invalid recording registry") }
+    let doc = std.json.Value.parse(text) ?? return .Err("invalid recording registry JSON")
+    if !doc.is_array() { return .Err("invalid recording registry JSON") }
+    for item in isocast.proto.items(doc) {
+        let .Some(root) = item.as_str() else { return .Err("invalid recording registry entry") }
+        if !roots.contains(root) { roots.push(root.clone()) }
+    }
+    .Ok(true)
+}
+
+priv fn recover_isolated_root(mut s: Server, root: str) -> Result<(), str>
+    needs { Host, std.sys.Fs, mediaio.Storage } {
+    if !local_disk(root) || win_plain_kind(root) != 2 { return .Err("invalid recording root") }
+    let norm = isocast.library.validate_local_path(root, true) ?? return .Err("invalid recording root")
+    if is_bare_root(norm, true) { return .Err("invalid recording root") }
+    let handle = mediaio.Storage.open_dir_strict(root) ?? return .Err("cannot open recording root $root")
+    defer { mediaio.Storage.close_dir(move handle) ?? () }
+    let entries = mediaio.Storage.list_dir_at(handle) ?? return .Err("cannot list recording root $root")
+    if entries.len() > ISOLATED_MAX_ROOT_ENTRIES { return .Err("recording root exceeds cleanup scan limit") }
+    let sub_names: Vec<str> = []
+    for e in entries {
+        let full = std.path.join_in(.Windows, root, e.name)
+        let kind = win_plain_kind(full)
+        if kind == 0 || (e.kind is .Symlink) { return .Err("reparse point in recording root: $full") }
+        if kind != 2 || !(e.kind is .Dir) { continue }
+        let sub = mediaio.Storage.open_sub_dir(handle, e.name) ?? return .Err("cannot open $full")
+        defer { mediaio.Storage.close_dir(move sub) ?? () }
+        if is_project_folder_at(sub) || e.name.starts_with("session-") || named_like_project_dir(e.name) {
+            if sub_names.len() + 1 >= ISOLATED_MAX_PROJECTS {
+                return .Err("recording root exceeds project scan limit")
+            }
+            sub_names.push(e.name.clone())
+        }
+    }
+    // Recover the root itself (flat) and each project folder under a pinned lease.
+    let root_budget = RecoveryBudget {}
+    recover_dir_at(mut s.ctl, handle, root, false, false, mut root_budget)
+    if root_budget.incomplete || !root_budget.notes.is_empty() {
+        return .Err("recording recovery incomplete in $root")
+    }
+    for name in sub_names {
+        let full = std.path.join_in(.Windows, root, name)
+        let sub = mediaio.Storage.open_sub_dir(handle, name) ?? return .Err("cannot open $full")
+        defer { mediaio.Storage.close_dir(move sub) ?? () }
+        let budget = RecoveryBudget {}
+        recover_dir_at(mut s.ctl, sub, full, false, false, mut budget)
+        if budget.incomplete || !budget.notes.is_empty() {
+            return .Err("recording recovery incomplete in $full")
+        }
+    }
+    sort_interrupted(mut s.ctl)
+    // Preserve discoverability when only the isolated registry knew this root;
+    // retain the workspace if the main registry cannot be updated on disk.
+    if !try_approve_recording_root(mut s, root) {
+        return .Err("cannot persist recording root $root")
+    }
+    .Ok(())
+}
+
+priv fn remove_isolated_workspace(workspace: str, marker: str) -> Result<(), str>
+    needs { Host, std.sys.Fs, mediaio.Storage } {
+    // Keep std.sys.Fs.remove_tree out of macOS binaries (__getdirentries64).
+    if !(std.os.target() is .Windows) { return .Ok(()) }
+    let entries = mediaio.Storage.list_dir(workspace) ?? return .Err("cannot list $workspace")
+    for e in entries {
+        if std.text.ascii_lower_str(e.name) == ISOLATED_OWNER_FILE { continue }
+        let child = std.path.join_in(.Windows, workspace, e.name)
+        let kind = win_plain_kind(child)
+        if kind == 2 {
+            std.sys.Fs.remove_tree(child) catch { err => return .Err("cannot remove $child: ${err.kind.message()}") }
+        } else if kind == 1 {
+            std.sys.Fs.remove(child) catch { err => return .Err("cannot remove $child: ${err.kind.message()}") }
+        } else {
+            return .Err("refusing to remove non-plain entry $child")
+        }
+    }
+    // Delete the marker while holding the FILE_SHARE_DELETE lock, then release
+    // the handle so RemoveDirectoryW does not see a delete-pending file.
+    std.sys.Fs.remove(marker) catch {
+        err => if !(err.kind is .NotFound) { return .Err("cannot remove $marker: ${err.kind.message()}") },
+    }
+    let _ = Host.os_rpc("owner_unlock", "")
+    std.sys.Fs.remove_tree(workspace) catch { err => return .Err("cannot remove $workspace: ${err.kind.message()}") }
+    .Ok(())
+}
+
+priv fn reclaim_isolated_workspace(mut s: Server, workspace: str) -> Result<(), str>
+    needs { Host, std.sys.Fs, mediaio.Storage } {
+    let marker = std.path.join_in(.Windows, workspace, ISOLATED_OWNER_FILE)
+    if win_plain_kind(marker) != 1 { return .Ok(()) }
+    let info = std.sys.Fs.lstat(marker) ?? return .Err("cannot stat $marker")
+    if !(info.kind is .File) || info.len > ISOLATED_OWNER_MAX_BYTES { return .Ok(()) }
+    if info.modified.ns <= 0 { return .Ok(()) }
+    let now_ms = Host.wall()
+    let mtime_ms = (info.modified.ns / 1_000_000).to_u64()
+    if now_ms <= mtime_ms || now_ms - mtime_ms <= ISOLATED_DAY_MS { return .Ok(()) }
+
+    let locked = Host.os_rpc("owner_try_lock", marker)
+    if locked == "busy" { return .Ok(()) }
+    let body = locked.strip_prefix("ok:") ?? return .Err("cannot lock $marker")
+    defer { let _ = Host.os_rpc("owner_unlock", "") }
+
+    let .Some(owner) = parse_isolated_owner(body) else { return .Err("invalid owner marker") }
+    let started = Host.os_rpc("process_started", "${owner.pid}")
+    if started == "dead" {
+        // Owner exited.
+    } else if (try started.strip_prefix("alive:")) is .Ok(created_text) {
+        let live_created = std.num.parse_u64(created_text) ?? return .Err("invalid process start time")
+        if live_created == owner.created { return .Ok(()) }
+    } else {
+        return .Err("could not check process ${owner.pid}")
+    }
+
+    let remaining = ISOLATED_MAX_WALK
+    if check_runtime_only(workspace, "", mut remaining) is .Err(why) { return .Err(why) }
+
+    let roots: Vec<str> = []
+    let blood_reg = std.path.join_in(.Windows, workspace, "setup\\recording_roots.json")
+    let migrated_reg = std.path.join_in(.Windows, workspace, "setup\\blood\\recording_roots.json")
+    let legacy_reg = std.path.join_in(.Windows, workspace, "setup.recording-folders.json")
+    let has_blood = match read_isolated_registry_file(blood_reg, mut roots) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let has_migrated = match read_isolated_registry_file(migrated_reg, mut roots) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let has_legacy = match read_isolated_registry_file(legacy_reg, mut roots) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if !has_blood && !has_migrated && !has_legacy {
+        let setup_toml = std.path.join_in(.Windows, workspace, "setup.toml")
+        let setup_dir = std.path.join_in(.Windows, workspace, "setup")
+        if (std.sys.Fs.exists(setup_toml) ?? false) || (std.sys.Fs.exists(setup_dir) ?? false) {
+            return .Err("setup without a recording registry; cannot establish recovery roots")
+        }
+    }
+    if roots.len() > ISOLATED_MAX_ROOTS { return .Err("recording registry exceeds 20 roots") }
+    for root in roots {
+        if recover_isolated_root(mut s, root) is .Err(why) { return .Err(why) }
+    }
+    remove_isolated_workspace(workspace, marker)
+}
+
+priv fn sweep_isolated_workspaces(mut s: Server)
+    needs { Host, std.sys.Fs, mediaio.Storage, std.sys.Stdio } {
+    let temp = Host.os_rpc("temp_dir", "")
+    if temp.is_empty() { return }
+    let entries = mediaio.Storage.list_dir(temp) ?? return
+    for e in entries {
+        if !e.name.starts_with("isocast-") { continue }
+        let workspace = std.path.join_in(.Windows, temp, e.name)
+        if !is_isolated_candidate(workspace, temp) { continue }
+        let marker = std.path.join_in(.Windows, workspace, ISOLATED_OWNER_FILE)
+        if !(std.sys.Fs.exists(marker) ?? false) { continue }
+        if reclaim_isolated_workspace(mut s, workspace) is .Err(why) {
+            std.sys.Stdio.eprintln("isocastd: retained isolated workspace $workspace: $why")
+        }
+    }
+}
+
+test "isolated workspace owner parser and runtime-only filter fail closed" {
+    let ok = parse_isolated_owner(r#"{"pid":1234,"created":133700000000000000}"#)
+    assert ok is .Some(o) && o.pid == 1234 && o.created == 133700000000000000
+    assert parse_isolated_owner(r#"{"pid":"not a pid"}"#).is_none()
+    assert parse_isolated_owner(r#"{"pid":0,"created":1}"#).is_none()
+    assert parse_isolated_owner(r#"{"pid":1,"created":0}"#).is_none()
+    assert parse_isolated_owner(r#"{"pid":4294967296,"created":1}"#).is_none()
+    assert parse_isolated_owner(r#"{"pid":1,"created":2,"extra":3}"#).is_none()
+    assert parse_isolated_owner(r#"{"pid":1}"#).is_none()
+    assert parse_isolated_owner(r#"{"pid":1.0,"created":1}"#).is_none()
+    assert parse_isolated_owner(r#"{"pid":1e2,"created":1}"#).is_none()
+    assert parse_isolated_owner(r#"{"pid":1,"created":1.5}"#).is_none()
+
+    assert is_runtime_file_name("record-owner.json", "")
+    assert is_runtime_file_name("setup.toml", "")
+    assert is_runtime_file_name("daemon.sock", "")
+    assert is_runtime_file_name("daemon.lock", "")
+    assert is_runtime_file_name("versions.jsonl", "setup/history")
+    assert is_runtime_file_name("hotkey-effects.seeded", "setup")
+    assert !is_runtime_file_name("hotkey-effects.seeded", "")
+    assert is_runtime_file_name("20270102T050000.000000000Z-42-isocastd.run", "daemon.logs")
+    assert is_runtime_file_name("20270102T050000.000000000Z-42-isocastd-0000.jsonl", "daemon.logs")
+    assert is_runtime_file_name("20270102T050000.000000000Z-42-isocastd.crash.json", "daemon.logs")
+    assert is_runtime_file_name("setup.machine.json", "")
+    assert is_runtime_file_name("setup.tune.json", "")
+    assert is_runtime_file_name("setup.machine.failed-build", "")
+    assert !is_runtime_file_name(".failed-build", "")
+    assert is_runtime_file_name(".isocast-probe-42-${"a".repeat(48)}", "")
+    assert !is_runtime_file_name(".isocast-probe-42-short", "")
+    assert !is_runtime_file_name("take.mp4", "")
+    assert !is_runtime_file_name("program.mov", "")
+    assert !is_runtime_file_name("take-1.session.json", "")
+    assert !is_runtime_file_name("take-1.SESSION.JSON", "")
+    assert !is_runtime_file_name("take-1.session.json.final", "")
+    assert !is_runtime_file_name(".isocast-project.json", "")
+    assert !is_runtime_file_name(".ISOCAST-PROJECT.JSON", "")
+    assert !is_runtime_file_name(".json", "")
+    let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert is_runtime_file_name(sha, "setup/history/objects")
+    assert !is_runtime_file_name(sha, "setup")
+    assert !is_runtime_file_name("0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef", "setup/history/objects")
+
+    assert named_like_project_dir("2027-01-02 05-00-00 Demo")
+    assert !named_like_project_dir("2027-01-02 05-00-00 ")
+    assert !named_like_project_dir("random-folder")
+}

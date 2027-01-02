@@ -25,6 +25,7 @@ constexpr uint16_t NV_BANK = 0x4e56;
 constexpr size_t MAX_BYTES = 67108864;
 constexpr uint32_t STALL_WAIT_MS = 1000;
 constexpr uint32_t FINISH_WAIT_MS = 5000;
+constexpr uint32_t ABORT_WAIT_MS = 250;
 constexpr uint32_t BUSY_RETRY_MS = 2;
 constexpr uint32_t NVIDIA_VENDOR_ID = 0x10de;
 
@@ -869,7 +870,7 @@ struct Packet {
 struct Session {
     Settings cfg;
     Encoder *enc;
-    bool pinned, started, header_sent, force, fault, eos_sent;
+    bool pinned, started, header_sent, force, fault, eos_sent, aborted;
     int32_t status;
     uint64_t epoch, serial;
     Stamp inflight[SLOTS_COUNT];
@@ -1121,7 +1122,10 @@ bool teardown_encoder(Session *s) {
     if (!s->enc) return true;
     Encoder *enc = s->enc;
     if (!s->fault) {
-        const ULONGLONG deadline = GetTickCount64() + FINISH_WAIT_MS;
+        // Aborted sessions get a short bounded drain so responsive sessions
+        // release their NVENC slot instead of being quarantined until exit.
+        const uint32_t budget = s->aborted ? ABORT_WAIT_MS : FINISH_WAIT_MS;
+        const ULONGLONG deadline = GetTickCount64() + budget;
         if (enc->need_more && enc->count > 0) {
             // Send EOS first if the driver ever requested more input.
             while (!enc->flushing && GetTickCount64() < deadline) {
@@ -1132,6 +1136,12 @@ bool teardown_encoder(Session *s) {
         }
         drain_inflight(s, remaining_ms(deadline), true);
         if (!s->fault && enc->count == 0) finish_eos(enc, remaining_ms(deadline));
+    } else if (s->aborted && enc->count == 0 && enc->device &&
+               SUCCEEDED(enc->device->GetDeviceRemovedReason())) {
+        const ULONGLONG deadline = GetTickCount64() + ABORT_WAIT_MS;
+        if (enc->wait_copy(remaining_ms(deadline)) == 0) {
+            finish_eos(enc, remaining_ms(deadline));
+        }
     }
     if (enc->close() == 0) {
         free(enc);
@@ -1447,7 +1457,7 @@ int32_t blood_nvencwin_submit(uint64_t id, uint64_t bits, int64_t pts, int64_t d
     AcquireSRWLockExclusive(&g_guard);
     Session *s = lookup(id);
     if (!s) { ReleaseSRWLockExclusive(&g_guard); return RC_STALE; }
-    if (s->fault || !s->enc) { ReleaseSRWLockExclusive(&g_guard); return RC_FAULT; }
+    if (s->fault || s->aborted || !s->enc) { ReleaseSRWLockExclusive(&g_guard); return RC_FAULT; }
     if (s->started && epoch < s->epoch) { ReleaseSRWLockExclusive(&g_guard); return RC_EPOCH; }
 
     // Privacy cut: latch the new epoch and forced-IDR fence immediately so a
@@ -1626,7 +1636,10 @@ int32_t blood_nvencwin_control(uint64_t id, uint32_t op, uint32_t value) {
     Session *s = lookup(id);
     if (!s) { ReleaseSRWLockExclusive(&g_guard); return RC_STALE; }
     int32_t rc = RC_BAD;
-    if (s->fault || !s->enc) {
+    if (op == 4) {
+        s->aborted = true;
+        rc = RC_OK;
+    } else if (s->fault || s->aborted || !s->enc) {
         rc = RC_FAULT;
     } else if (op == 0) {
         s->force = true;
