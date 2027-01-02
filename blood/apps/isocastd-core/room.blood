@@ -22,6 +22,67 @@ priv struct ChatLink {
     messages: u64 = 0, second: u64 = 0, rate: u64 = 0,
 }
 
+priv const MAX_CLEARED_PINS: u64 = 1024
+priv const MAX_CLEARED_PIN_BYTES: u64 = 524288
+priv const MAX_DELETED_IDS: u64 = 4096
+priv const MAX_DELETED_ID_BYTES: u64 = 2097152
+priv const MAX_CLEARED_IDS: u64 = 12288
+priv const MAX_CLEARED_ID_BYTES: u64 = 4194304
+priv const CHAT_STEP_BUDGET_US: u64 = 8000
+
+// Bounded FIFO set of moderated message keys, independent of any hub's display ring.
+priv struct IdRing {
+    cap: u64,
+    max_bytes: u64,
+    bytes: u64 = 0,
+    set: std.BTreeSet<str> = std.BTreeSet.new<str>(),
+    order: std.VecDeque<str> = std.VecDeque.new<str>(),
+}
+
+priv struct ModGuard {
+    // Cleared pinned IDs and single deletions stay in their own rings so bulk
+    // clears and ordinary traffic cannot evict them.
+    cleared_pins: IdRing = IdRing { cap: MAX_CLEARED_PINS, max_bytes: MAX_CLEARED_PIN_BYTES },
+    deleted_ids: IdRing = IdRing { cap: MAX_DELETED_IDS, max_bytes: MAX_DELETED_ID_BYTES },
+    cleared_ids: IdRing = IdRing { cap: MAX_CLEARED_IDS, max_bytes: MAX_CLEARED_ID_BYTES },
+}
+
+priv fn id_ring_add(mut r: IdRing, move key: str) {
+    if !r.set.insert(key.clone()) { return }
+    let size = key.len()
+    while !r.order.is_empty() && (r.order.len() >= r.cap || r.bytes.saturating_add(size) > r.max_bytes) {
+        let .Some(old) = r.order.pop_front() else { break }
+        r.bytes = r.bytes.saturating_sub(old.len())
+        let _ = r.set.remove(old)
+    }
+    r.bytes = r.bytes.saturating_add(size)
+    r.order.push_back(key)
+}
+
+priv fn mod_channel_prefix(site: chat.Site, channel: str) -> str {
+    let tag = match site {
+        .Twitch => "t",
+        .YouTube => "y",
+        .Kick => "k",
+        .X => "x",
+        .Custom(name) => "c:${name.len()}:$name",
+    }
+    "$tag:${channel.len()}:$channel:"
+}
+
+priv fn mod_id_key(site: chat.Site, channel: str, id: str) -> str {
+    "${mod_channel_prefix(site, channel)}$id"
+}
+
+priv fn mod_id_blocked(g: ModGuard, site: chat.Site, channel: str, id: str) -> bool {
+    if id.is_empty() { return false }
+    if g.cleared_pins.set.is_empty() && g.deleted_ids.set.is_empty() && g.cleared_ids.set.is_empty() {
+        return false
+    }
+    let key = mod_id_key(site, channel, id)
+    g.cleared_pins.set.contains(key) || g.deleted_ids.set.contains(key) || g.cleared_ids.set.contains(key)
+}
+
 priv struct Room {
     // Overlays never read the private feed unless a source explicitly sets merged: true
     // (which still opens separate overlay links) or a caller explicitly pins one message.
@@ -29,7 +90,8 @@ priv struct Room {
     slot_floor: [u64; 8] = [0; 8], slot_clear: [u64; 8] = [0; 8],
     pinned: Option<chat.Message> = .None, yt_refresh: bool = false,
     serial: u64 = 0, cov_seq: u64 = 0, activity: u64 = 0, more: bool = false,
-    log: ChatLog = ChatLog {}, waiters: Vec<Reader> = [], last_emit: u64 = 0, shown: u64 = 0,
+    log: ChatLog = ChatLog {}, guard: ModGuard = ModGuard {},
+    waiters: Vec<Reader> = [], last_emit: u64 = 0, shown: u64 = 0,
     source: str = "", channel: str = "", paint: u64 = 0,
 }
 
@@ -453,6 +515,9 @@ priv fn pin_chat(mut room: Room, message_id: str, site: Option<chat.Site>, chann
     let .Some(msg) = found else {
         fail isocast.proto.invalid("message_id: message not found in recent chat")
     }
+    if mod_id_blocked(room.guard, msg.site, msg.channel, msg.id) {
+        fail isocast.proto.invalid("message_id: message not found in recent chat")
+    }
     if !channel_monitored(room, msg.site.label(), msg.channel, now) {
         fail wrong_state("chat_pin: channel is no longer connected for moderation")
     }
@@ -473,7 +538,7 @@ priv fn unpin_chat(mut room: Room, now: u64) -> bool {
     true
 }
 
-priv fn moderate_pin(mut room: Room, event: chat.Event) {
+priv fn moderate_pin(mut room: Room, event: chat.Event, retain: bool) {
     let .Some(pm) = room.pinned else { return }
     let drop = match event {
         .Delete { site, channel, message_id, .. } =>
@@ -483,6 +548,10 @@ priv fn moderate_pin(mut room: Room, event: chat.Event) {
         _ => false,
     }
     if drop {
+        if retain && !pm.id.is_empty() {
+            let key = mod_id_key(pm.site, pm.channel, pm.id)
+            id_ring_add(mut room.guard.cleared_pins, move key)
+        }
         room.pinned = .None
         bump_all_overlays(mut room, true)
     }
@@ -611,42 +680,45 @@ priv fn read_chat(mut room: Room, caller: isocast.proto.Caller, req: isocast.pro
 priv fn insert_chat(mut room: Room, link: ChatLink, event: chat.Event, now: u64, gap: bool) {
     let removed = event is .Delete { .. } | .Clear { .. }
     if removed {
-        if !gap && event is .Clear { .. } {
-            let clean = event.sanitized(0)
-            if clean is .Clear { site, channel, user_id, .. } {
-                let ids: Vec<str> = []
-                if room.pinned is .Some(pm) && pm.site == site && pm.channel == channel && !pm.id.is_empty() &&
-                    (user_id.is_none() || user_id is .Some(uid) && uid == pm.author.id) {
-                    ids.push(pm.id.clone())
-                }
-                room.log.hub.matching_clear_ids(site, channel, user_id, mut ids)
-                for i in 0..room.overlays.len() {
-                    if room.overlays[i].style.pinned_only { continue }
-                    if !(room.overlays[i].targets.any { t => t.site == link.site && t.channel == link.channel }) { continue }
-                    room.overlays[i].screen.matching_clear_ids(site, channel, user_id, mut ids)
-                }
-                for id in ids {
-                    room.log.hub.tombstone(site, id)
+        let clean = event.sanitized(0)
+        if !gap {
+            match clean {
+                .Clear { site, channel, user_id, .. } => {
+                    let ids: Vec<str> = []
+                    room.log.hub.append_clear_ids(site, channel, user_id, mut ids)
                     for i in 0..room.overlays.len() {
                         if room.overlays[i].style.pinned_only { continue }
                         if !(room.overlays[i].targets.any { t => t.site == link.site && t.channel == link.channel }) { continue }
-                        room.overlays[i].screen.tombstone(site, id)
+                        room.overlays[i].screen.append_clear_ids(site, channel, user_id, mut ids)
                     }
-                }
+                    if !ids.is_empty() {
+                        let prefix = mod_channel_prefix(site, channel)
+                        for id in ids {
+                            id_ring_add(mut room.guard.cleared_ids, "$prefix$id")
+                        }
+                    }
+                },
+                .Delete { site, channel, message_id, .. } => {
+                    if !message_id.is_empty() {
+                        let key = mod_id_key(site, channel, message_id)
+                        id_ring_add(mut room.guard.deleted_ids, move key)
+                    }
+                },
+                _ => {},
             }
         }
         if !gap || !other_link_covered(room, link) {
-            moderate_pin(mut room, event)
+            moderate_pin(mut room, clean, !gap)
         }
         // Provider deletions and clears apply to every matching private and
         // overlay hub regardless of which link or transport observed them, so
         // a stalled peer cannot resurrect a deleted message via pin_chat or a
         // delayed duplicate. Link-local disconnect gaps stay on their own side.
         if !link.overlay {
-            record_chat(mut room.log, event, now, gap)
+            record_chat(mut room.log, clean, now, gap)
         } else if !gap {
-            if room.log.hub.apply_removal(event) {
-                record_chat(mut room.log, event, now, false)
+            if room.log.hub.apply_removal(clean) {
+                record_chat(mut room.log, clean, now, false)
             }
         }
         if link.overlay || !gap {
@@ -658,22 +730,32 @@ priv fn insert_chat(mut room: Room, link: ChatLink, event: chat.Event, now: u64,
                     room.overlays[i].targets.any { t => t.site == link.site && t.channel == link.channel }
                 }
                 if !matches { continue }
-                if room.overlays[i].screen.push(event).is_some() {
+                if room.overlays[i].screen.push(clean).is_some() {
                     bump_overlay(mut room, i, true)
                 }
             }
         }
         return
     }
-    if !link.overlay { record_chat(mut room.log, event, now, gap); return }
-    let .Chat(m) = event else { return }
+    if !(event is .Chat(_)) {
+        if !link.overlay { record_chat(mut room.log, event, now, gap) }
+        return
+    }
+    let .Chat(m) = event.sanitized(0) else { return }
+    if mod_id_blocked(room.guard, m.site, m.channel, m.id) { return }
+    if m.reply is .Some(r) && mod_id_blocked(room.guard, m.site, m.channel, r.parent_id) {
+        m.reply = .None
+    }
+    if !link.overlay { record_chat(mut room.log, .Chat(m), now, gap); return }
     if m.text.trim().is_empty() { return }
+    let is_cmd = m.text.len() > 1 && m.text.byte(0) == '!' &&
+        std.text.is_alphanumeric(std.text.decode_char(m.text, 1).c)
+    let row = chat.Event.Chat(m)
     for i in 0..room.overlays.len() {
         if room.overlays[i].style.pinned_only { continue }
         if !(room.overlays[i].targets.any { t => t.site == link.site && t.channel == link.channel && t.eventsub == link.eventsub }) { continue }
-        if room.overlays[i].style.hide_commands && m.text.len() > 1 && m.text.byte(0) == '!' &&
-            std.text.is_alphanumeric(std.text.decode_char(m.text, 1).c) { continue }
-        if room.overlays[i].screen.push(event).is_some() {
+        if room.overlays[i].style.hide_commands && is_cmd { continue }
+        if room.overlays[i].screen.push(row).is_some() {
             bump_overlay(mut room, i, false)
         }
     }
@@ -861,8 +943,10 @@ priv fn chat_timeout(room: Room, timeout: i32, now: u64) -> i32 {
 
 priv fn room_step(mut room: Room, cfg: Settings, auth: ChatDialAuth, bus: Outbound, streaming: bool, now: u64) needs { Host } {
     let reading = streaming || (room.activity != 0 && now.saturating_sub(room.activity) < 60000)
+    let step_start = micros()
     room.more = true
-    for _ in 0..64 {
+    for count in 0..64 {
+        if count > 0 && micros().saturating_sub(step_start) >= CHAT_STEP_BUDGET_US { break }
         let .Ok(update) = bus.events.try_recv() else { room.more = false; break }
         let i = room.links.find_index { link => link.active == update.serial } ?? continue
         let link = std.mem.replace(mut room.links[i], ChatLink {})
@@ -1193,5 +1277,97 @@ test "provider clear tombstones lagging hubs and reconnect grace preserves cover
         // Expiry clears the pin even while still connecting.
         enforce_pin_coverage(mut room, 33100)
         assert room.pinned.is_none()
+    }
+}
+
+test "room-level cleared, deleted and pinned tombstones survive overlay ring limits without suppressing clears" {
+    provide { Host.Disabled } {
+        let room = Room {
+            links: [
+                ChatLink { site: "twitch", channel: "ada", overlay: false },
+                ChatLink { site: "twitch", channel: "ada", overlay: true },
+            ],
+            overlays: [ChatOverlay { id: "c", slot: 0, targets: [ChatTarget { site: "twitch", channel: "ada" }] }],
+        }
+        for i in 0..2 {
+            let l = std.mem.replace(mut room.links[i], ChatLink {})
+            room_update(mut room, mut l, .Joined, 10, 0)
+            room.links[i] = l
+        }
+        let mk: fn(str, str, str) -> chat.Event = { id, uid, text =>
+            chat.Event.Chat(chat.Message {
+                id: id.clone(), site: .Twitch, channel: "ada",
+                author: chat.Author { id: uid.clone(), display_name: "U" }, text: text.clone(),
+            })
+        }
+        // 1. Channel clear with >200 known IDs keeps both the pinned ID and older
+        //    unpinned IDs blocked on the lagging overlay.
+        for i in 0..250 {
+            insert_chat(mut room, room.links[0], mk("pre$i", "u1", "!cmd"), 20, false)
+        }
+        insert_chat(mut room, room.links[0], mk("pin1", "u1", "pinned"), 21, false)
+        let _ = pin_chat(mut room, "pin1", .Some(.Twitch), "ada", 22)?
+        insert_chat(mut room, room.links[0], .Clear { seq: 0, site: .Twitch, channel: "ada", user_id: .None, ts_ms: 23 }, 23, false)
+        assert room.pinned.is_none()
+        insert_chat(mut room, room.links[1], mk("pin1", "u1", "pinned"), 24, false)
+        insert_chat(mut room, room.links[1], mk("pre0", "u1", "old"), 24, false)
+        assert room.overlays[0].screen.find("pin1", .Some(.Twitch), "ada").is_none()
+        assert room.overlays[0].screen.find("pre0", .Some(.Twitch), "ada").is_none()
+        assert (try pin_chat(mut room, "pin1", .Some(.Twitch), "ada", 25)).is_err()
+
+        // 2. A later distinct clear seen only on the overlay still clears a newly
+        //    pinned private message and both hubs.
+        insert_chat(mut room, room.links[0], mk("after1", "u2", "fresh"), 26, false)
+        let _ = pin_chat(mut room, "after1", .Some(.Twitch), "ada", 27)?
+        insert_chat(mut room, room.links[1], .Clear { seq: 0, site: .Twitch, channel: "ada", user_id: .None, ts_ms: 28 }, 28, false)
+        assert room.pinned.is_none()
+        assert room.log.hub.find("after1", .Some(.Twitch), "ada").is_none()
+        assert (try pin_chat(mut room, "after1", .Some(.Twitch), "ada", 29)).is_err()
+
+        // 3. One-sided user timeout blocks the known cleared message on the peer
+        //    while allowing a fresh message from the same user on that peer.
+        insert_chat(mut room, room.links[0], mk("u9_old", "u9", "gone"), 30, false)
+        insert_chat(mut room, room.links[0], .Clear { seq: 0, site: .Twitch, channel: "ada", user_id: .Some("u9"), ts_ms: 31 }, 31, false)
+        insert_chat(mut room, room.links[1], mk("u9_old", "u9", "gone"), 32, false)
+        assert room.overlays[0].screen.find("u9_old", .Some(.Twitch), "ada").is_none()
+        insert_chat(mut room, room.links[1], mk("u9_new", "u9", "fresh"), 33, false)
+        assert room.overlays[0].screen.find("u9_new", .Some(.Twitch), "ada").is_some()
+        let _ = pin_chat(mut room, "u9_new", .Some(.Twitch), "ada", 34)?
+        assert unpin_chat(mut room, 35)
+
+        // 4. Single deletion survives >200 normal overlay messages and a fresh overlay
+        //    hub, and strips late quoted replies referencing the deleted ID.
+        insert_chat(mut room, room.links[0], .Delete { seq: 0, site: .Twitch, channel: "ada", message_id: "del1", ts_ms: 40 }, 40, false)
+        for i in 0..250 {
+            insert_chat(mut room, room.links[1], mk("norm$i", "u2", "ok"), 41, false)
+        }
+        room.overlays[0].screen = chat.Hub.new(200)
+        insert_chat(mut room, room.links[1], mk("del1", "u2", "ghost"), 42, false)
+        assert room.overlays[0].screen.find("del1", .Some(.Twitch), "ada").is_none()
+        let quoted = chat.Event.Chat(chat.Message {
+            id: "q1", site: .Twitch, channel: "ada",
+            author: chat.Author { id: "u2", display_name: "O" }, text: "reply",
+            reply: .Some(chat.Reply { parent_id: "del1", parent_author: "U", parent_text: "ghost" }),
+        })
+        insert_chat(mut room, room.links[1], quoted, 43, false)
+        assert room.overlays[0].screen.find("q1", .Some(.Twitch), "ada") is .Some(qm) && qm.reply.is_none()
+
+        // 5. Cleared pinned IDs and single deletions stay isolated when cleared_ids rolls over.
+        for i in 0..(MAX_CLEARED_IDS + 10) {
+            id_ring_add(mut room.guard.cleared_ids, mod_id_key(.Twitch, "ada", "bulk$i"))
+        }
+        assert mod_id_blocked(room.guard, .Twitch, "ada", "pin1")
+        assert mod_id_blocked(room.guard, .Twitch, "ada", "del1")
+        assert !mod_id_blocked(room.guard, .Twitch, "ada", "bulk0")
+        assert room.guard.cleared_ids.set.len() == MAX_CLEARED_IDS
+        assert room.guard.cleared_pins.set.len() == 2
+
+        // 6. A repeated historical YouTube ban on a second link leaves the existing REST cursor intact.
+        let yt_priv = ChatLink { site: "youtube", channel: "lc1", overlay: false, rest: true, joined: true, state: "reading", cursor: .Some("tok2") }
+        let yt_ov = ChatLink { site: "youtube", channel: "lc1", overlay: true, rest: true, joined: true, state: "reading" }
+        room.links.push(yt_priv)
+        room.links.push(yt_ov.clone())
+        insert_chat(mut room, yt_ov, .Clear { seq: 0, site: .YouTube, channel: "lc1", user_id: .Some("uy"), ts_ms: 50 }, 50, false)
+        assert room.links[2].state == "reading" && room.links[2].cursor == .Some("tok2")
     }
 }

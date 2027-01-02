@@ -1,0 +1,653 @@
+namespace isocastd_core
+
+// Shared bounded, per-address-group admission for unauthenticated ingest
+// candidates. Ownership of a listener is granted only after handshake and
+// credential verification complete; established publishers are never evicted.
+@derive(Copy)
+priv struct PendingQuota {
+    total: u64,
+    non_loopback: u64,
+    per_group: u64,
+    loopback_group: u64,
+}
+
+priv const SRTLA_PENDING_TIMEOUT_MS: u64 = 5000
+priv const SRTLA_PENDING_QUOTA: PendingQuota = PendingQuota {
+    total: 8,
+    non_loopback: 6,
+    per_group: 2,
+    loopback_group: 4,
+}
+
+priv const SRT_WAIT_QUOTA: PendingQuota = PendingQuota {
+    total: SRT_WAIT_CAP,
+    non_loopback: 28,
+    per_group: 4,
+    loopback_group: 8,
+}
+
+priv const NETSRC_PENDING_QUOTA: PendingQuota = PendingQuota {
+    total: NETSRC_MAX_PENDING,
+    non_loopback: 6,
+    per_group: 2,
+    loopback_group: 4,
+}
+
+priv fn ingest_peer_group(addr: reactor.Addr) -> Option<std.sys.IpAddr> {
+    let .Ip(sock) = addr else { return .None }
+    .Some(address_group(sock.ip()))
+}
+
+priv fn ingest_group_limit(quota: PendingQuota, group: std.sys.IpAddr) -> u64 {
+    if loopback_ip(group) { quota.loopback_group } else { quota.per_group }
+}
+
+priv fn ingest_pending_allows(quota: PendingQuota, total: u64, non_loopback: u64, same_group: u64, group: std.sys.IpAddr) -> bool {
+    if total >= quota.total { return false }
+    if same_group >= ingest_group_limit(quota, group) { return false }
+    loopback_ip(group) || non_loopback < quota.non_loopback
+}
+
+priv struct SrtPendingGroup {
+    id: u64,
+    socket: u32,
+    creator: reactor.Addr,
+    origin: std.sys.IpAddr,
+    group: srt.LinkGroup,
+    paths: Vec<SrtPath> = [],
+    created: u64,
+}
+
+priv fn srt_clear_pending_groups(mut p: SrtPipe) {
+    let old = std.mem.take(mut p.pending_groups)
+    for pg in move old {
+        let SrtPendingGroup { group, .. } = move pg
+        group.wipe()
+    }
+}
+
+priv fn srt_prune_pending_groups(mut p: SrtPipe, now: u64) {
+    if p.pending_groups.is_empty() { return }
+    let old = std.mem.take(mut p.pending_groups)
+    let kept: Vec<SrtPendingGroup> = []
+    for pg in move old {
+        if now.saturating_sub(pg.created) < SRTLA_PENDING_TIMEOUT_MS {
+            kept.push(move pg)
+        } else {
+            let SrtPendingGroup { group, .. } = move pg
+            group.wipe()
+        }
+    }
+    p.pending_groups = move kept
+}
+
+priv fn srt_pending_group_allows(pending: Vec<SrtPendingGroup>, origin: std.sys.IpAddr) -> bool {
+    let non_loopback = 0u64
+    let same = 0u64
+    for pg in pending {
+        if !loopback_ip(pg.origin) { non_loopback += 1 }
+        if pg.origin == origin { same += 1 }
+    }
+    ingest_pending_allows(SRTLA_PENDING_QUOTA, pending.len(), non_loopback, same, origin)
+}
+
+priv fn srt_has_pending_group(p: SrtPipe, group_id: u64) -> bool {
+    if group_id == 0 { return false }
+    p.pending_groups.any { pg => pg.id == group_id }
+}
+
+priv fn srt_pending_group_for_peer(p: SrtPipe, peer: reactor.Addr) -> u64 {
+    for pg in p.pending_groups {
+        if (pg.paths.any { path => path.peer == peer }) { return pg.id }
+    }
+    0u64
+}
+
+priv fn srt_pending_group_socket(p: SrtPipe, group_id: u64) -> u32 {
+    if group_id == 0 { return 0u32 }
+    for pg in p.pending_groups {
+        if pg.id == group_id { return pg.socket }
+    }
+    0u32
+}
+
+priv fn srt_alloc_pending_socket(p: SrtPipe) -> u32 needs { Host } {
+    let listener_sock = if p.listen is .Some(l) { l.socket } else { 0u32 }
+    let raw = [0u8; 4]
+    defer std.mem.volatile_zero(mut raw)
+    let socket = 1u32
+    for _ in 0..4 {
+        Host.random(mut raw)
+        socket = std.bytes.load_u32_be(raw, 0) | 1u32
+        if socket != listener_sock && !(p.pending_groups.any { pg => pg.socket == socket }) {
+            return socket
+        }
+    }
+    socket
+}
+
+priv fn srt_promote_pending_group(mut p: SrtPipe, group_id: u64) -> bool {
+    if !srt_has_pending_group(p, group_id) { return false }
+    let old = std.mem.take(mut p.pending_groups)
+    let found = false
+    for pg in move old {
+        let SrtPendingGroup { id, group, paths, .. } = move pg
+        if !found && id == group_id {
+            p.group = .Some(move group)
+            p.paths = move paths
+            found = true
+        } else {
+            group.wipe()
+        }
+    }
+    if found {
+        for i in 0..p.paths.len() {
+            let slot = p.paths[i].slot
+            let heard_us = p.paths[i].last_ms.saturating_mul(1000)
+            srt_observe_path(mut p, slot, heard_us)
+        }
+    }
+    found
+}
+
+// Handle SRTLA2 framing before a publisher has completed SRT authentication.
+// Each candidate group has its own non-refreshable expiry and cannot claim the
+// exclusive group slot until srt_promote_pending_group runs after auth.
+priv fn srt_pending_link_data(mut io: reactor.Loop, mut p: SrtPipe, from: reactor.Addr,
+    packet: srt.LinkPacket, raw: [u8], now: u64, now_ms: u64) -> bool
+    needs { Host, reactor.Reactor } {
+    srt_prune_pending_groups(mut p, now)
+    if packet is .Reg1(_) {
+        let .Some(origin) = ingest_peer_group(from) else { return false }
+        if !srt_pending_group_allows(p.pending_groups, origin) {
+            link_reply(mut io, p.fd, from, .Refused)
+            return false
+        }
+        let random = [0u8; 128]
+        defer std.mem.volatile_zero(mut random)
+        Host.random(mut random)
+        let group = srt.LinkGroup.new(packet, random) ?? return false
+        let id = if p.next_group_id == 0 { 1u64 } else { p.next_group_id }
+        let next = id.wrapping_add(1)
+        p.next_group_id = if next == 0 { 1u64 } else { next }
+        let socket = srt_alloc_pending_socket(p)
+        link_reply(mut io, p.fd, from, group.offer())
+        p.pending_groups.push(SrtPendingGroup { id, socket, creator: from.clone(), origin, group, created: now })
+        return false
+    }
+    if packet is .Reg2(_) {
+        let owner_idx = p.pending_groups.find_index { pg => pg.paths.any { path => path.peer == from } }
+        for gi in 0..p.pending_groups.len() {
+            let existing = p.pending_groups[gi].paths.find_index { path => path.peer == from }
+            let avail = existing.is_some() || p.pending_groups[gi].paths.len() < 8
+            let response = p.pending_groups[gi].group.admit(packet, avail) ?? return false
+            if response is .UnknownGroup { continue }
+            if response is .Reg3 && existing.is_none() {
+                // Only replace an endpoint's existing pending group when the target
+                // group was created after the current owner (pending_groups keeps
+                // creation order) on that exact endpoint and proved its offer.
+                if owner_idx is .Some(oi_cur) && oi_cur != gi {
+                    if oi_cur >= gi || p.pending_groups[gi].creator != from {
+                        link_reply(mut io, p.fd, from, .Refused)
+                        return false
+                    }
+                    for oi in 0..p.pending_groups.len() {
+                        if oi != gi {
+                            p.pending_groups[oi].paths.retain { path => path.peer != from }
+                        }
+                    }
+                }
+                let slot = srt_free_slot(p.pending_groups[gi].paths)
+                p.pending_groups[gi].paths.push(SrtPath { slot, peer: from.clone(), last: now, last_ms: now_ms })
+            }
+            link_reply(mut io, p.fd, from, response)
+            return false
+        }
+        link_reply(mut io, p.fd, from, .UnknownGroup)
+        return false
+    }
+    for gi in 0..p.pending_groups.len() {
+        let .Some(pi) = (p.pending_groups[gi].paths.find_index { path => path.peer == from }) else { continue }
+        p.pending_groups[gi].paths[pi].last = now
+        p.pending_groups[gi].paths[pi].last_ms = now_ms
+        if packet is .Keepalive(_) { link_reply(mut io, p.fd, from, packet); return false }
+        if !(packet is .Srt(_)) { return false }
+        // Only SRT control packets participate in pre-auth handshakes.
+        return raw[0] >= 128
+    }
+    false
+}
+
+priv fn srt_wait_counts(waiting: Vec<SrtWaiting>, group: std.sys.IpAddr) -> (u64, u64) {
+    let non_loopback = 0u64
+    let same = 0u64
+    for w in waiting {
+        let .Some(wg) = ingest_peer_group(w.peer) else { continue }
+        if !loopback_ip(wg) { non_loopback += 1 }
+        if wg == group { same += 1 }
+    }
+    (non_loopback, same)
+}
+
+priv fn srt_wait_allows(waiting: Vec<SrtWaiting>, peer: reactor.Addr) -> bool {
+    let .Some(group) = ingest_peer_group(peer) else { return false }
+    let (non_loopback, same) = srt_wait_counts(waiting, group)
+    ingest_pending_allows(SRT_WAIT_QUOTA, waiting.len(), non_loopback, same, group)
+}
+
+priv fn netsrc_pending_rank(phase: RtmpPhase) -> u8 {
+    match phase {
+        .ServerStreamReady => 5u8,
+        .ServerConnected => 4u8,
+        .ServerAwaitConnect => 3u8,
+        .ServerC2 => 2u8,
+        .ServerC0C1 => 1u8,
+        _ => 0u8,
+    }
+}
+
+// Return indices ordered by descending handshake progress, preserving arrival
+// order within the same phase.
+priv fn netsrc_pending_order(list: Vec<NetSrcPending>) -> Vec<u64> {
+    let order = Vec.with_capacity<u64>(list.len())
+    for step in 0u8..6 {
+        let want = 5u8 - step
+        for i in 0..list.len() {
+            if netsrc_pending_rank(list[i].conn.phase) == want { order.push(i) }
+        }
+    }
+    order
+}
+
+priv fn netsrc_pending_allows(pending: Vec<NetSrcPending>, group: std.sys.IpAddr) -> bool {
+    let non_loopback = 0u64
+    let same = 0u64
+    for p in pending {
+        if !loopback_ip(p.group) { non_loopback += 1 }
+        if p.group == group { same += 1 }
+    }
+    ingest_pending_allows(NETSRC_PENDING_QUOTA, pending.len(), non_loopback, same, group)
+}
+
+priv fn netsrc_accept_group(io: reactor.Loop, conn: u64) -> Option<std.sys.IpAddr> needs { reactor.Reactor } {
+    let addr = reactor.Reactor.peer_addr(io, conn) ?? return .None
+    ingest_peer_group(addr)
+}
+
+priv fn netsrc_prune_pending(mut sl: NetSrcSlot, mut io: reactor.Loop, now_ms: u64) needs { reactor.Reactor } {
+    if sl.pending.is_empty() { return }
+    let old = std.mem.replace(mut sl.pending, [])
+    let keep: Vec<NetSrcPending> = []
+    for p_in in move old {
+        let p = move p_in
+        if p.closed || now_ms >= p.deadline_ms {
+            rtmp_wipe(mut p.conn)
+            if p.fd != 0 { reactor.Reactor.close_handle(mut io, p.fd) ?? () }
+        } else {
+            keep.push(move p)
+        }
+    }
+    sl.pending = move keep
+}
+
+test "SRTLA2 pending groups are fair per address group, expire independently, and promote only after auth" {
+    let calls = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move calls)
+    let good_km = Vec.filled(40, 0x67u8)
+    let bad_km = Vec.filled(40, 0x62u8)
+    provide { Host.Disabled, reactor.Reactor.Sim(reactor.Faults { capacity: 65536, max_write: 65536 }), MockSrtAssociations(calls) } {
+        let io = reactor.Reactor.open(reactor.Config { max_conns: 32 })?
+        defer reactor.Reactor.close(move io)
+        let url = validated_srt_ingest("srt://0.0.0.0:9610?mode=listener&passphrase=abcdefghij&pbkeylen=16")?
+        let pipe = srt_open_bonded(mut io, url, .Some(.Backup), false)?
+        defer dispose_srt(mut io, mut pipe)
+        let buf = [0u8; 2048]
+
+        // One non-loopback address may hold at most two pending groups.
+        let fd_a1 = reactor.Reactor.bind_udp(mut io, "10.77.0.2", 9621)?
+        let fd_a2 = reactor.Reactor.bind_udp(mut io, "10.77.0.2", 9622)?
+        let fd_a3 = reactor.Reactor.bind_udp(mut io, "10.77.0.2", 9623)?
+        let pa1 = reactor.Addr.ip("10.77.0.2", 9621)?
+        let pa2 = reactor.Addr.ip("10.77.0.2", 9622)?
+        let pa3 = reactor.Addr.ip("10.77.0.2", 9623)?
+        let ra1 = srt.Registration.new(0, Vec.filled(256, 1u8))?
+        defer ra1.wipe()
+        let ra2 = srt.Registration.new(0, Vec.filled(256, 2u8))?
+        defer ra2.wipe()
+        let ra3 = srt.Registration.new(0, Vec.filled(256, 3u8))?
+        defer ra3.wipe()
+        assert !link_data(mut io, mut pipe, pa1, ra1.create()?.encode()?, 100, 100000)
+        assert !link_data(mut io, mut pipe, pa2, ra2.create()?.encode()?, 1000, 1000000)
+        assert !link_data(mut io, mut pipe, pa3, ra3.create()?.encode()?, 1000, 1000000)
+        let (.Bytes(n_a1), _) = reactor.Reactor.recv_from(mut io, fd_a1, mut buf)? else { assert false; return }
+        ra1.accept(0, srt.decode_link(buf[0..n_a1])?)?
+        let (.Bytes(n_a2), _) = reactor.Reactor.recv_from(mut io, fd_a2, mut buf)? else { assert false; return }
+        ra2.accept(0, srt.decode_link(buf[0..n_a2])?)?
+        let (.Bytes(n_a3), _) = reactor.Reactor.recv_from(mut io, fd_a3, mut buf)? else { assert false; return }
+        assert srt.decode_link(buf[0..n_a3])? is .Refused
+        assert pipe.group.is_none() && pipe.pending_groups.len() == 2
+
+        // A second address group and a loopback address can still register concurrently.
+        let fd_b1 = reactor.Reactor.bind_udp(mut io, "10.77.0.3", 9631)?
+        let fd_b2 = reactor.Reactor.bind_udp(mut io, "10.77.0.9", 9632)?
+        let pb1 = reactor.Addr.ip("10.77.0.3", 9631)?
+        let pb2 = reactor.Addr.ip("10.77.0.9", 9632)?
+        let rb = srt.Registration.new(0, Vec.filled(256, 4u8))?
+        defer rb.wipe()
+        assert !link_data(mut io, mut pipe, pb1, rb.create()?.encode()?, 1200, 1200000)
+        let (.Bytes(n_b1), _) = reactor.Reactor.recv_from(mut io, fd_b1, mut buf)? else { assert false; return }
+        rb.accept(0, srt.decode_link(buf[0..n_b1])?)?
+        let join_b = rb.join()?.encode()?
+        assert !link_data(mut io, mut pipe, pb1, join_b, 1200, 1200000)
+        assert !link_data(mut io, mut pipe, pb2, join_b, 1200, 1200000)
+        let (.Bytes(nb_r1), _) = reactor.Reactor.recv_from(mut io, fd_b1, mut buf)? else { assert false; return }
+        assert srt.decode_link(buf[0..nb_r1])? is .Reg3
+        let (.Bytes(nb_r2), _) = reactor.Reactor.recv_from(mut io, fd_b2, mut buf)? else { assert false; return }
+        assert srt.decode_link(buf[0..nb_r2])? is .Reg3
+
+        // Keepalive does not extend a pending group's expiry; the earlier group expires alone.
+        let join_a1 = ra1.join()?.encode()?
+        assert !link_data(mut io, mut pipe, pa1, join_a1, 2000, 2000000)
+        let _ = reactor.Reactor.recv_from(mut io, fd_a1, mut buf)?
+        let ka = srt.LinkPacket.Keepalive([]).encode()?
+        assert !link_data(mut io, mut pipe, pa1, ka, 4000, 4000000)
+        let _ = reactor.Reactor.recv_from(mut io, fd_a1, mut buf)?
+        srt_prune_pending_groups(mut pipe, 5100)
+        assert pipe.pending_groups.len() == 2 && srt_pending_group_for_peer(pipe, pa1) == 0
+        assert srt_pending_group_for_peer(pipe, pb1) != 0
+
+        // A wrong-passphrase conclusion on another pending group does not promote or block pb.
+        let join_a2 = ra2.join()?.encode()?
+        assert !link_data(mut io, mut pipe, pa2, join_a2, 5100, 5100000)
+        let _ = reactor.Reactor.recv_from(mut io, fd_a2, mut buf)?
+        let c_bad = srt.Session.new(srt.Config { mode: .Caller, socket: 401, initial: 1 }, 0)?
+        assert !srt_listen_datagram(mut io, mut pipe, pa2, c_bad.next_datagram() ?? fail srt.Error.State, 5100, 5100000)
+        let (.Bytes(n_bi), _) = reactor.Reactor.recv_from(mut io, fd_a2, mut buf)? else { assert false; return }
+        provide { MockTokenCrypto(bad_km.view_of()) } { c_bad.input(100, buf[0..n_bi])? }
+        let bad_concl = c_bad.next_datagram() ?? fail srt.Error.State
+        // Cookie from group a2 is not accepted on group b.
+        let before_cross = calls.with { m => m.with { n => n } }
+        assert !srt_listen_datagram(mut io, mut pipe, pb1, bad_concl, 5100, 5100000)
+        assert !srt_drain_waiting(mut io, mut pipe, 5100, 5100000)
+        assert calls.with { m => m.with { n => n } } == before_cross
+        assert !srt_listen_datagram(mut io, mut pipe, pa2, bad_concl, 5100, 5100000)
+        assert !srt_drain_waiting(mut io, mut pipe, 5100, 5100000)
+        assert pipe.group.is_none() && pipe.peer.is_none()
+
+        // Induction on path 1 and valid conclusion on path 2 of the same group promotes both paths.
+        let c_good = srt.Session.new(srt.Config { mode: .Caller, socket: 402, initial: 2 }, 0)?
+        assert !srt_listen_datagram(mut io, mut pipe, pb1, c_good.next_datagram() ?? fail srt.Error.State, 5200, 5200000)
+        let (.Bytes(n_gi), _) = reactor.Reactor.recv_from(mut io, fd_b1, mut buf)? else { assert false; return }
+        provide { MockTokenCrypto(good_km.view_of()) } { c_good.input(100, buf[0..n_gi])? }
+        let good_concl = c_good.next_datagram() ?? fail srt.Error.State
+        assert !srt_listen_datagram(mut io, mut pipe, pb2, good_concl, 5200, 5200000)
+        assert srt_drain_waiting(mut io, mut pipe, 5200, 5200000)
+        assert pipe.group.is_some() && pipe.pending_groups.is_empty()
+        assert pipe.paths.len() == 2 && pipe.peer == .Some(pb2.clone()) && pipe.session.state() == .Connected
+
+        // Once established, new REG1 requests are refused and never evict the publisher.
+        let fd_c = reactor.Reactor.bind_udp(mut io, "10.77.0.4", 9641)?
+        let pc = reactor.Addr.ip("10.77.0.4", 9641)?
+        let rc = srt.Registration.new(0, Vec.filled(256, 5u8))?
+        defer rc.wipe()
+        assert !link_data(mut io, mut pipe, pc, rc.create()?.encode()?, 5300, 5300000)
+        let (.Bytes(n_c), _) = reactor.Reactor.recv_from(mut io, fd_c, mut buf)? else { assert false; return }
+        assert srt.decode_link(buf[0..n_c])? is .Refused
+        assert pipe.peer == .Some(pb2) && pipe.paths.len() == 2
+    }
+}
+
+test "ingest pending quotas bound per-address slots, preserve loopback, and order RTMP progress" {
+    let g_a = address_group(std.sys.IpAddr.parse("10.77.0.2")?)
+    let g_a_mapped = address_group(std.sys.IpAddr.parse("::ffff:10.77.0.2")?)
+    let g_b = address_group(std.sys.IpAddr.parse("10.77.0.3")?)
+    let g_c = address_group(std.sys.IpAddr.parse("10.77.0.4")?)
+    let g_d = address_group(std.sys.IpAddr.parse("10.77.0.5")?)
+    let g_lo = address_group(std.sys.IpAddr.parse("127.0.0.1")?)
+    assert g_a == g_a_mapped
+
+    let pending: Vec<NetSrcPending> = []
+    for _ in 0..2 {
+        assert netsrc_pending_allows(pending, g_a)
+        pending.push(NetSrcPending { fd: 0, group: g_a, conn: rtmp_server_new("live", false), deadline_ms: 5000 })
+    }
+    assert !netsrc_pending_allows(pending, g_a_mapped)
+    assert netsrc_pending_allows(pending, g_b)
+    for g in [g_b, g_b, g_c, g_c] {
+        assert netsrc_pending_allows(pending, g)
+        pending.push(NetSrcPending { fd: 0, group: g, conn: rtmp_server_new("live", false), deadline_ms: 5000 })
+    }
+    // Six non-loopback slots are full; two slots remain reserved for loopback.
+    assert !netsrc_pending_allows(pending, g_d)
+    assert netsrc_pending_allows(pending, g_lo)
+    pending.push(NetSrcPending { fd: 0, group: g_lo, conn: rtmp_server_new("live", false), deadline_ms: 5000 })
+    assert netsrc_pending_allows(pending, g_lo)
+    pending.push(NetSrcPending { fd: 0, group: g_lo, conn: rtmp_server_new("live", false), deadline_ms: 5000 })
+    assert !netsrc_pending_allows(pending, g_lo)
+
+    // Progress ordering promotes later-arriving connections that are further along.
+    pending[0].conn.phase = .ServerC0C1
+    pending[1].conn.phase = .Closing
+    pending[2].conn.phase = .ServerStreamReady
+    pending[3].conn.phase = .ServerC2
+    let order = netsrc_pending_order(pending)
+    assert order[0] == 2 && order[1] == 3 && order[2] == 0 && order[order.len() - 1] == 1
+    for p in mut pending { rtmp_wipe(mut p.conn) }
+
+    // Loopback alone stays capped at four so non-loopback peers retain capacity.
+    let lo_only: Vec<NetSrcPending> = []
+    for _ in 0..4 {
+        assert netsrc_pending_allows(lo_only, g_lo)
+        lo_only.push(NetSrcPending { fd: 0, group: g_lo, conn: rtmp_server_new("live", false), deadline_ms: 5000 })
+    }
+    assert !netsrc_pending_allows(lo_only, g_lo)
+    assert netsrc_pending_allows(lo_only, g_a)
+    for p in mut lo_only { rtmp_wipe(mut p.conn) }
+
+    // Plain SRT conclusion waiting queue caps a single address group across many ports.
+    let l = SrtListener {
+        cookie_key: Vec.filled(32, 9u8), socket: 1, initial: 1, started_us: 0,
+        failed: Vec.filled(SRT_FAILED_CAP, Option.None),
+        failed_peers: Vec.filled(SRT_PEER_FAIL_CAP, Option.None),
+        rng: 1,
+    }
+    defer l.cookie_key.zeroize()
+    for port in 10000u16..10040u16 {
+        let peer = reactor.Addr.ip("10.77.0.2", port)?
+        srt_enqueue_waiting(mut l, peer, 0, port.to_u32(), 1, 2, [1u8], 0)
+    }
+    assert l.waiting.len() == SRT_WAIT_QUOTA.per_group && l.overflow.is_none()
+    let other = reactor.Addr.ip("10.77.0.3", 10050)?
+    srt_enqueue_waiting(mut l, other, 0, 50, 1, 2, [2u8], 0)
+    assert l.waiting.len() == SRT_WAIT_QUOTA.per_group + 1 && l.waiting[SRT_WAIT_QUOTA.per_group].peer == other
+}
+
+priv layer SeqRandomHost(counter: std.sync.Shared<std.sync.Mutex<u64>>): Host needs { Host } {
+    fn random(mut dst: [u8]) {
+        let seed = counter.with_mutex { mut n => n += 1; n }
+        for i in 0..dst.len() {
+            dst[i] = ((seed.wrapping_mul(37) + i.wrapping_mul(13) + 1) & 255).to_u8()
+        }
+    }
+    ..
+}
+
+test "SRTLA2 pending joins reject conflicting secondary paths and drop stale queued conclusions on reconnect" {
+    let calls = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move calls)
+    let rng = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let good_km = Vec.filled(40, 0x67u8)
+    provide { Host.Disabled, SeqRandomHost(rng), reactor.Reactor.Sim(reactor.Faults { capacity: 65536, max_write: 65536 }), MockSrtAssociations(calls) } {
+        let io = reactor.Reactor.open(reactor.Config { max_conns: 16 })?
+        defer reactor.Reactor.close(move io)
+        let url = validated_srt_ingest("srt://0.0.0.0:9710?mode=listener&passphrase=abcdefghij&pbkeylen=16")?
+        let pipe = srt_open_bonded(mut io, url, .Some(.Backup), false)?
+        defer dispose_srt(mut io, mut pipe)
+        let buf = [0u8; 2048]
+
+        let fd_a = reactor.Reactor.bind_udp(mut io, "10.77.0.3", 9721)?
+        let fd_b = reactor.Reactor.bind_udp(mut io, "10.77.0.2", 9722)?
+        let pa = reactor.Addr.ip("10.77.0.3", 9721)?
+        let pb = reactor.Addr.ip("10.77.0.2", 9722)?
+
+        let ra1 = srt.Registration.new(0, Vec.filled(256, 11u8))?
+        defer ra1.wipe()
+        assert !link_data(mut io, mut pipe, pa, ra1.create()?.encode()?, 100, 100000)
+        let (.Bytes(n1), _) = reactor.Reactor.recv_from(mut io, fd_a, mut buf)? else { assert false; return }
+        ra1.accept(0, srt.decode_link(buf[0..n1])?)?
+        assert !link_data(mut io, mut pipe, pa, ra1.join()?.encode()?, 100, 100000)
+        let (.Bytes(n1j), _) = reactor.Reactor.recv_from(mut io, fd_a, mut buf)? else { assert false; return }
+        assert srt.decode_link(buf[0..n1j])? is .Reg3
+        let gid_a1 = srt_pending_group_for_peer(pipe, pa)
+        assert gid_a1 != 0
+
+        // Group B created on pb cannot claim pa as a secondary path.
+        let rb = srt.Registration.new(0, Vec.filled(256, 12u8))?
+        defer rb.wipe()
+        assert !link_data(mut io, mut pipe, pb, rb.create()?.encode()?, 110, 110000)
+        let (.Bytes(nb), _) = reactor.Reactor.recv_from(mut io, fd_b, mut buf)? else { assert false; return }
+        rb.accept(0, srt.decode_link(buf[0..nb])?)?
+        assert !link_data(mut io, mut pipe, pb, rb.join()?.encode()?, 110, 110000)
+        let _ = reactor.Reactor.recv_from(mut io, fd_b, mut buf)?
+        assert !link_data(mut io, mut pipe, pa, rb.join()?.encode()?, 120, 120000)
+        let (.Bytes(n_ref), _) = reactor.Reactor.recv_from(mut io, fd_a, mut buf)? else { assert false; return }
+        assert srt.decode_link(buf[0..n_ref])? is .Refused
+        assert srt_pending_group_for_peer(pipe, pa) == gid_a1
+
+        // Queue a valid encrypted conclusion for group A1 on pa, then re-register pa on A2.
+        let c1 = srt.Session.new(srt.Config { mode: .Caller, socket: 601, initial: 1 }, 0)?
+        assert !srt_listen_datagram(mut io, mut pipe, pa, c1.next_datagram() ?? fail srt.Error.State, 130, 130000)
+        let (.Bytes(ni1), _) = reactor.Reactor.recv_from(mut io, fd_a, mut buf)? else { assert false; return }
+        provide { MockTokenCrypto(good_km.view_of()) } { c1.input(100, buf[0..ni1])? }
+        let concl1 = c1.next_datagram() ?? fail srt.Error.State
+        assert !srt_listen_datagram(mut io, mut pipe, pa, concl1, 130, 130000)
+
+        let ra2 = srt.Registration.new(0, Vec.filled(256, 13u8))?
+        defer ra2.wipe()
+        assert !link_data(mut io, mut pipe, pa, ra2.create()?.encode()?, 140, 140000)
+        let (.Bytes(n2), _) = reactor.Reactor.recv_from(mut io, fd_a, mut buf)? else { assert false; return }
+        ra2.accept(0, srt.decode_link(buf[0..n2])?)?
+        assert !link_data(mut io, mut pipe, pa, ra2.join()?.encode()?, 140, 140000)
+        let (.Bytes(n2j), _) = reactor.Reactor.recv_from(mut io, fd_a, mut buf)? else { assert false; return }
+        assert srt.decode_link(buf[0..n2j])? is .Reg3
+        let gid_a2 = srt_pending_group_for_peer(pipe, pa)
+        assert gid_a2 != 0 && gid_a2 != gid_a1
+
+        // Draining the queued A1 conclusion must not spend a token or promote A1.
+        let before = calls.with { m => m.with { n => n } }
+        assert !srt_drain_waiting(mut io, mut pipe, 150, 150000)
+        assert calls.with { m => m.with { n => n } } == before
+        assert pipe.group.is_none() && pipe.peer.is_none() && srt_pending_group_for_peer(pipe, pa) == gid_a2
+
+        // Queue A2's valid conclusion, then replay a delayed REG2 for the older A1.
+        let c2 = srt.Session.new(srt.Config { mode: .Caller, socket: 602, initial: 2 }, 0)?
+        assert !srt_listen_datagram(mut io, mut pipe, pa, c2.next_datagram() ?? fail srt.Error.State, 160, 160000)
+        let (.Bytes(ni2), _) = reactor.Reactor.recv_from(mut io, fd_a, mut buf)? else { assert false; return }
+        provide { MockTokenCrypto(good_km.view_of()) } { c2.input(100, buf[0..ni2])? }
+        assert !srt_listen_datagram(mut io, mut pipe, pa, c2.next_datagram() ?? fail srt.Error.State, 160, 160000)
+
+        assert !link_data(mut io, mut pipe, pa, ra1.join()?.encode()?, 165, 165000)
+        let (.Bytes(n_old), _) = reactor.Reactor.recv_from(mut io, fd_a, mut buf)? else { assert false; return }
+        assert srt.decode_link(buf[0..n_old])? is .Refused
+        assert srt_pending_group_for_peer(pipe, pa) == gid_a2
+
+        // A2's queued conclusion still promotes A2 with pa attached.
+        assert srt_drain_waiting(mut io, mut pipe, 170, 170000)
+        assert pipe.group.is_some() && pipe.paths.len() == 1 && pipe.paths[0].peer == pa
+    }
+}
+
+test "SRTLA2 pending groups get distinct listener socket IDs and keep observed path timestamps on promotion" {
+    let calls = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move calls)
+    let rng = std.sync.Shared.new_mutex(10u64)
+    defer std.sync.Shared.release_mutex(move rng)
+    let good_km = Vec.filled(40, 0x67u8)
+    provide { Host.Disabled, SeqRandomHost(rng), reactor.Reactor.Sim(reactor.Faults { capacity: 65536, max_write: 65536 }), MockSrtAssociations(calls) } {
+        let io = reactor.Reactor.open(reactor.Config { max_conns: 16 })?
+        defer reactor.Reactor.close(move io)
+        let url = validated_srt_ingest("srt://0.0.0.0:9730?mode=listener&passphrase=abcdefghij&pbkeylen=16")?
+        let pipe = srt_open_bonded(mut io, url, .Some(.Backup), false)?
+        defer dispose_srt(mut io, mut pipe)
+        let base_sock = if pipe.listen is .Some(l) { l.socket } else { 0u32 }
+        let buf = [0u8; 2048]
+
+        let fd_other = reactor.Reactor.bind_udp(mut io, "10.77.0.2", 9740)?
+        let fd_wifi = reactor.Reactor.bind_udp(mut io, "10.77.0.3", 9741)?
+        let fd_cell = reactor.Reactor.bind_udp(mut io, "10.77.0.9", 9742)?
+        let p_other = reactor.Addr.ip("10.77.0.2", 9740)?
+        let p_wifi = reactor.Addr.ip("10.77.0.3", 9741)?
+        let p_cell = reactor.Addr.ip("10.77.0.9", 9742)?
+
+        let r_other = srt.Registration.new(0, Vec.filled(256, 21u8))?
+        defer r_other.wipe()
+        assert !link_data(mut io, mut pipe, p_other, r_other.create()?.encode()?, 100, 100000)
+        let (.Bytes(no), _) = reactor.Reactor.recv_from(mut io, fd_other, mut buf)? else { assert false; return }
+        r_other.accept(0, srt.decode_link(buf[0..no])?)?
+        assert !link_data(mut io, mut pipe, p_other, r_other.join()?.encode()?, 100, 100000)
+        let _ = reactor.Reactor.recv_from(mut io, fd_other, mut buf)?
+
+        let r_pub = srt.Registration.new(0, Vec.filled(256, 22u8))?
+        defer r_pub.wipe()
+        assert !link_data(mut io, mut pipe, p_wifi, r_pub.create()?.encode()?, 100, 100000)
+        let (.Bytes(np), _) = reactor.Reactor.recv_from(mut io, fd_wifi, mut buf)? else { assert false; return }
+        r_pub.accept(0, srt.decode_link(buf[0..np])?)?
+        let join_pub = r_pub.join()?.encode()?
+        assert !link_data(mut io, mut pipe, p_wifi, join_pub, 100, 100000)
+        assert !link_data(mut io, mut pipe, p_cell, join_pub, 100, 100000)
+        let _ = reactor.Reactor.recv_from(mut io, fd_wifi, mut buf)?
+        let _ = reactor.Reactor.recv_from(mut io, fd_cell, mut buf)?
+
+        // Induction replies advertise distinct per-group socket IDs.
+        let c_other = srt.Session.new(srt.Config { mode: .Caller, socket: 701, initial: 1 }, 0)?
+        assert !srt_listen_datagram(mut io, mut pipe, p_other, c_other.next_datagram() ?? fail srt.Error.State, 100, 100000)
+        let (.Bytes(nio), _) = reactor.Reactor.recv_from(mut io, fd_other, mut buf)? else { assert false; return }
+        let .Handshake(ho) = srt.decode(buf[0..nio])?.body else { assert false; return }
+
+        // Slot 0 (Wi-Fi) stays silent after 100 ms; slot 1 (cellular) finishes at 2400 ms.
+        let c_pub = srt.Session.new(srt.Config { mode: .Caller, socket: 702, initial: 2 }, 0)?
+        let ind_pub = c_pub.next_datagram() ?? fail srt.Error.State
+        assert link_data(mut io, mut pipe, p_cell, ind_pub, 2400, 2400000)
+        assert !srt_listen_datagram(mut io, mut pipe, p_cell, ind_pub, 2400, 2400000)
+        let (.Bytes(nip), _) = reactor.Reactor.recv_from(mut io, fd_cell, mut buf)? else { assert false; return }
+        let .Handshake(hp) = srt.decode(buf[0..nip])?.body else { assert false; return }
+        assert ho.socket != 0 && hp.socket != 0 && ho.socket != hp.socket
+        assert ho.socket != base_sock && hp.socket != base_sock
+
+        provide { MockTokenCrypto(good_km.view_of()) } { c_pub.input(100, buf[0..nip])? }
+        let concl_pub = c_pub.next_datagram() ?? fail srt.Error.State
+        // A conclusion addressed to another group's socket ID is rejected before crypto.
+        let wrong_dst = concl_pub.clone()
+        wrong_dst.put_u32_be(12, ho.socket)
+        let before_wrong = calls.with { m => m.with { n => n } }
+        assert !srt_listen_datagram(mut io, mut pipe, p_cell, wrong_dst, 2400, 2400000)
+        assert !srt_drain_waiting(mut io, mut pipe, 2400, 2400000)
+        assert calls.with { m => m.with { n => n } } == before_wrong
+
+        assert link_data(mut io, mut pipe, p_cell, concl_pub, 2400, 2400000)
+        assert !srt_listen_datagram(mut io, mut pipe, p_cell, concl_pub, 2400, 2400000)
+        assert srt_drain_waiting(mut io, mut pipe, 2400, 2400000)
+        assert pipe.session.state() == .Connected && pipe.paths.len() == 2
+
+        // Bond excludes silent slot 0 (2.3 s old >= 2 s threshold) and selects slot 1.
+        if pipe.bond.take() is .Some(b) {
+            assert b.select(2400000) == 2u8
+            b.set_policy(.Broadcast)
+            assert b.select(2400000) == 2u8
+            pipe.bond = .Some(b)
+        } else { assert false }
+
+        // Shutdown addressed to the other group's or base listener's socket ID is rejected.
+        let shut_other = srt.Packet { timestamp: 0, destination: ho.socket, body: .Shutdown }.encode()?
+        let shut_base = srt.Packet { timestamp: 0, destination: base_sock, body: .Shutdown }.encode()?
+        let shut_own = srt.Packet { timestamp: 0, destination: hp.socket, body: .Shutdown }.encode()?
+        provide { MockTokenCrypto(good_km.view_of()) } {
+            assert (try pipe.session.input(2400100, shut_other)).is_err()
+            assert (try pipe.session.input(2400100, shut_base)).is_err()
+            assert pipe.session.state() == .Connected
+            pipe.session.input(2400200, shut_own)?
+            assert pipe.session.state() == .Closed
+        }
+    }
+}

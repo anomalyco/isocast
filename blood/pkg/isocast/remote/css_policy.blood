@@ -1,0 +1,1006 @@
+/// Shared, bounded CSS URL-reference scanner for browser stylesheet fields.
+/// Used identically by client-side remote preflight and restricted shared-view
+/// output masking so relative, scheme-relative, absolute, and CSS-escaped URLs
+/// follow one policy and fail closed on malformed URL tokens or budget limits.
+namespace isocast.remote
+
+pub const CSS_MAX_BYTES: u64 = 1_048_576
+pub const CSS_MAX_URLS: u64 = 4096
+pub const CSS_MAX_COMPLEX_URLS: u64 = 512
+pub const CSS_MAX_COMPLEX_BYTES: u64 = 65_536
+pub const CSS_MAX_SINGLE_URL_BYTES: u64 = 4096
+
+@derive(Copy)
+pub struct CssScanBudget {
+    priv bytes_left: u64 = CSS_MAX_BYTES,
+    priv urls_left: u64 = CSS_MAX_URLS,
+    priv complex_left: u64 = CSS_MAX_COMPLEX_URLS,
+    priv complex_bytes_left: u64 = CSS_MAX_COMPLEX_BYTES,
+    priv exhausted: bool = false,
+}
+
+pub fn CssScanBudget.new() -> CssScanBudget { CssScanBudget {} }
+
+pub fn CssScanBudget.is_exhausted(b: CssScanBudget) -> bool { b.exhausted }
+
+priv fn CssScanBudget.take_bytes(mut b: CssScanBudget, len: u64) -> bool {
+    if b.exhausted || len > b.bytes_left {
+        b.bytes_left = 0
+        b.exhausted = true
+        return false
+    }
+    b.bytes_left -= len
+    true
+}
+
+priv fn CssScanBudget.take_url(mut b: CssScanBudget) -> bool {
+    if b.exhausted || b.urls_left == 0 {
+        b.exhausted = true
+        return false
+    }
+    b.urls_left -= 1
+    true
+}
+
+priv fn CssScanBudget.take_complex(mut b: CssScanBudget, len: u64) -> bool {
+    if b.exhausted || b.complex_left == 0 || len > b.complex_bytes_left {
+        b.exhausted = true
+        return false
+    }
+    b.complex_left -= 1
+    b.complex_bytes_left -= len
+    true
+}
+
+/// Byte range `[start, end)` of a CSS URL literal (quoted string including
+/// quotes, or unquoted/malformed `url()` body excluding `(` and `)`) to
+/// replace with `"[redacted]"`.
+@derive(Copy, Eq)
+pub struct CssMaskSpan {
+    pub start: u64,
+    pub end: u64,
+}
+
+pub struct CssScanResult {
+    pub spans: Vec<CssMaskSpan>,
+    pub unresolved: bool,
+}
+
+pub fn is_css_field_name(field: str) -> bool {
+    field == "css"
+}
+
+/// Fast necessary condition for any CSS URL-bearing construct: function tokens
+/// require an unescaped `(` and `@import` requires an unescaped `@`.
+pub fn css_may_have_url(css: str) -> bool {
+    let n = css.len()
+    if n < 4 { return false }
+    std.bytes.find_byte(css, 0, n, '(') < n || std.bytes.find_byte(css, 0, n, '@') < n
+}
+
+priv fn is_css_newline(b: u8) -> bool {
+    b == '\n' || b == '\r' || b == 12u8
+}
+
+priv fn is_css_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || is_css_newline(b)
+}
+
+priv fn is_css_non_printable(b: u8) -> bool {
+    b <= 8u8 || b == 11u8 || (b >= 14u8 && b <= 31u8) || b == 127u8
+}
+
+priv fn is_css_ident_start_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 128u8
+}
+
+priv fn is_css_ident_byte(b: u8) -> bool {
+    is_css_ident_start_byte(b) || (b >= '0' && b <= '9') || b == '-'
+}
+
+priv fn css_utf8_width(b: u8) -> u64 {
+    if b < 128u8 { 1u64 } else if b < 224u8 { 2u64 } else if b < 240u8 { 3u64 } else { 4u64 }
+}
+
+priv fn is_valid_css_escape_at(s: str, i: u64) -> bool {
+    let n = s.len()
+    if i >= n || s.byte(i) != '\\' { return false }
+    if i + 1 >= n { return true }
+    !is_css_newline(s.byte(i + 1))
+}
+
+priv fn starts_css_ident(s: str, i: u64) -> bool {
+    let n = s.len()
+    if i >= n { return false }
+    let b = s.byte(i)
+    if is_css_ident_start_byte(b) { return true }
+    if b == '\\' { return is_valid_css_escape_at(s, i) }
+    if b == '-' {
+        if i + 1 >= n { return false }
+        let b2 = s.byte(i + 1)
+        return is_css_ident_start_byte(b2) || b2 == '-' || is_valid_css_escape_at(s, i + 1)
+    }
+    false
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Consume a CSS escape beginning at `s.byte(i) == '\\'` (caller ensures
+/// `i + 1` is not a newline). Returns `(next_index, bad_escape)`. When `emit`
+/// is true, appends the decoded UTF-8 scalar to `out`.
+priv fn consume_css_escape(s: str, i: u64, emit: bool, mut out: std.bytes.Bytes) -> (u64, bool) {
+    let n = s.len()
+    if i + 1 >= n {
+        if emit { push_utf8_scalar(mut out, 0xFFFDu32) }
+        return (n, true)
+    }
+    let next = s.byte(i + 1)
+    if hex_digit_val(next) is .Some(first) {
+        let cp = first.to_u32()
+        let j = i + 2
+        let digits = 1u64
+        while j < n && digits < 6 {
+            let .Some(d) = hex_digit_val(s.byte(j)) else { break }
+            cp = (cp << 4) | d.to_u32()
+            j += 1
+            digits += 1
+        }
+        if j < n {
+            let wb = s.byte(j)
+            if wb == '\r' {
+                j += 1
+                if j < n && s.byte(j) == '\n' { j += 1 }
+            } else if is_css_ws(wb) {
+                j += 1
+            }
+        }
+        if cp == 0u32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) || cp > 0x10FFFFu32 {
+            if emit { push_utf8_scalar(mut out, 0xFFFDu32) }
+            return (j, true)
+        }
+        if emit { push_utf8_scalar(mut out, cp) }
+        return (j, false)
+    }
+    let w = css_utf8_width(next)
+    if i + 1 + w > n {
+        return (n, true)
+    }
+    if emit {
+        for k in 0..w { out.push_byte(s.byte(i + 1 + k)) }
+    }
+    (i + 1 + w, false)
+}
+
+@derive(Copy, Eq)
+priv enum CssIdentKind {
+    Other
+    Url
+    UrlStrFn
+    Import
+}
+
+/// Consume a CSS ident sequence starting at `i` and classify only the
+/// URL-bearing keywords/functions (case-insensitive, CSS-escape-aware).
+priv fn consume_css_ident(s: str, start: u64) -> (CssIdentKind, u64) {
+    let n = s.len()
+    let first = ascii_lower_byte(s.byte(start))
+    let track = first is 'u' | 's' | 'i' | 'c' | '-' | '\\'
+    let buf = std.bytes.Bytes.with_capacity(if track { 20u64 } else { 0u64 })
+    let i = start
+    while i < n {
+        let b = s.byte(i)
+        if b == '\\' {
+            if !is_valid_css_escape_at(s, i) { break }
+            let before = buf.len()
+            let (next_i, bad) = consume_css_escape(s, i, track, mut buf)
+            if track {
+                if bad || buf.len() - before != 1 || buf.len() > 18 {
+                    track = false
+                }
+            }
+            i = next_i
+        } else if is_css_ident_byte(b) {
+            if b < 128u8 {
+                if track {
+                    if buf.len() >= 18 {
+                        track = false
+                    } else {
+                        buf.push_byte(ascii_lower_byte(b))
+                    }
+                }
+                i += 1
+            } else {
+                track = false
+                let w = css_utf8_width(b)
+                if i + w > n { i = n; break }
+                i += w
+            }
+        } else {
+            break
+        }
+    }
+    if !track { return (.Other, i) }
+    let raw_name = buf.into_str() ?? return (.Other, i)
+    let name = std.text.ascii_lower_str(raw_name)
+    let kind = match name {
+        "url" => CssIdentKind.Url,
+        "src" | "image-set" | "-webkit-image-set" | "image" | "cross-fade" | "-webkit-cross-fade" => CssIdentKind.UrlStrFn,
+        "import" => CssIdentKind.Import,
+        _ => CssIdentKind.Other,
+    }
+    (kind, i)
+}
+
+priv fn skip_css_comment(s: str, i: u64) -> u64 {
+    let n = s.len()
+    let end = std.bytes.find(s, i + 2, n, b"*/")
+    if end < n { end + 2 } else { n }
+}
+
+priv fn skip_css_ws_and_comments(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let i = start
+    while i < n {
+        let b = s.byte(i)
+        if is_css_ws(b) {
+            i += 1
+        } else if b == '/' && i + 1 < n && s.byte(i + 1) == '*' {
+            i = skip_css_comment(s, i)
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// Consume a CSS string token starting at `quote` (`"` or `'`). When `emit` is
+/// false, skips the token without allocating while sharing the exact same
+/// escape and line-continuation rules (including hex escapes terminated by LF,
+/// CRLF, or form feed). An unescaped newline ends a bad-string token without
+/// being consumed; EOF validly closes a string token (`bad_newline = false`).
+/// Returns `(decoded, end_index, bad_newline, bad_escape)`.
+priv fn consume_css_string(s: str, start: u64, emit: bool) -> (str, u64, bool, bool) {
+    let n = s.len()
+    let quote = s.byte(start)
+    let i = start + 1
+    // Fast path: no escapes before the closing quote, newline, or EOF.
+    while i < n {
+        let b = s.byte(i)
+        if b == quote {
+            let dec = if emit { s[(start + 1)..i].clone() } else { "" }
+            return (dec, i + 1, false, false)
+        }
+        if is_css_newline(b) {
+            let dec = if emit { s[(start + 1)..i].clone() } else { "" }
+            return (dec, i, true, false)
+        }
+        if b == '\\' { break }
+        i += 1
+    }
+    if i >= n {
+        let dec = if emit { s[(start + 1)..n].clone() } else { "" }
+        return (dec, n, false, false)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(if emit { std.num.min(n - start, 256u64) } else { 0u64 })
+    if emit && i > start + 1 { out.push_str(s[(start + 1)..i]) }
+    let bad_esc = false
+    while i < n {
+        let b = s.byte(i)
+        if b == quote {
+            if !emit { return ("", i + 1, false, bad_esc) }
+            let dec = out.into_str() ?? return ("", i + 1, false, true)
+            return (dec, i + 1, false, bad_esc)
+        }
+        if is_css_newline(b) {
+            if !emit { return ("", i, true, true) }
+            let dec = out.into_str() ?? ""
+            return (dec, i, true, true)
+        }
+        if b == '\\' {
+            if i + 1 >= n {
+                if !emit { return ("", n, false, true) }
+                let dec = out.into_str() ?? return ("", n, false, true)
+                return (dec, n, false, true)
+            }
+            let nb = s.byte(i + 1)
+            if nb == '\r' {
+                i += 2
+                if i < n && s.byte(i) == '\n' { i += 1 }
+            } else if is_css_newline(nb) {
+                i += 2
+            } else {
+                let (next_i, bad) = consume_css_escape(s, i, emit, mut out)
+                if bad { bad_esc = true }
+                i = next_i
+            }
+        } else if b < 128u8 {
+            if emit { out.push_byte(b) }
+            i += 1
+        } else {
+            let w = css_utf8_width(b)
+            if i + w > n { return ("", n, false, true) }
+            if emit {
+                for k in 0..w { out.push_byte(s.byte(i + k)) }
+            }
+            i += w
+        }
+    }
+    if !emit { return ("", n, false, bad_esc) }
+    let dec = out.into_str() ?? return ("", n, false, true)
+    (dec, n, false, bad_esc)
+}
+
+/// Consume the remnants of a CSS `<bad-url-token>` per CSS Syntax Level 3,
+/// returning `(body_end_before_paren, next_index_after_paren)`.
+priv fn consume_bad_url_remnants(s: str, start: u64) -> (u64, u64) {
+    let n = s.len()
+    let i = start
+    let dummy = std.bytes.Bytes.with_capacity(0)
+    while i < n {
+        let b = s.byte(i)
+        if b == ')' { return (i, i + 1) }
+        if b == '\\' && is_valid_css_escape_at(s, i) {
+            let (next_i, _) = consume_css_escape(s, i, false, mut dummy)
+            i = next_i
+        } else {
+            i += 1
+        }
+    }
+    (n, n)
+}
+
+/// Consume an unquoted CSS `url()` body starting at `start` (after leading
+/// whitespace, where `s.byte(start)` is not `"`, `'`, or `)`).
+/// Returns `(decoded, body_end, next_after_paren, is_bad_url, bad_escape)`.
+priv fn consume_unquoted_css_url(s: str, start: u64) -> (str, u64, u64, bool, bool) {
+    let n = s.len()
+    let i = start
+    // Fast path without escapes.
+    while i < n {
+        let b = s.byte(i)
+        if b == ')' { return (s[start..i].clone(), i, i + 1, false, false) }
+        if is_css_ws(b) {
+            let body_end = i
+            while i < n && is_css_ws(s.byte(i)) { i += 1 }
+            if i >= n { return (s[start..body_end].clone(), body_end, n, false, false) }
+            if s.byte(i) == ')' { return (s[start..body_end].clone(), body_end, i + 1, false, false) }
+            let (rem_end, after) = consume_bad_url_remnants(s, i)
+            return ("", rem_end, after, true, false)
+        }
+        if b == '"' || b == '\'' || b == '(' || is_css_non_printable(b) {
+            let (rem_end, after) = consume_bad_url_remnants(s, i)
+            return ("", rem_end, after, true, false)
+        }
+        if b == '\\' { break }
+        i += 1
+    }
+    if i >= n { return (s[start..n].clone(), n, n, false, false) }
+
+    let out = std.bytes.Bytes.with_capacity(std.num.min(n - start, 256u64))
+    if i > start { out.push_str(s[start..i]) }
+    let bad_esc = false
+    while i < n {
+        let b = s.byte(i)
+        if b == ')' {
+            let dec = out.into_str() ?? return ("", i, i + 1, false, true)
+            return (dec, i, i + 1, false, bad_esc)
+        }
+        if is_css_ws(b) {
+            let body_end = i
+            while i < n && is_css_ws(s.byte(i)) { i += 1 }
+            if i >= n || s.byte(i) == ')' {
+                let after = if i < n { i + 1 } else { n }
+                let dec = out.into_str() ?? return ("", body_end, after, false, true)
+                return (dec, body_end, after, false, bad_esc)
+            }
+            let (rem_end, after) = consume_bad_url_remnants(s, i)
+            return ("", rem_end, after, true, false)
+        }
+        if b == '"' || b == '\'' || b == '(' || is_css_non_printable(b) {
+            let (rem_end, after) = consume_bad_url_remnants(s, i)
+            return ("", rem_end, after, true, false)
+        }
+        if b == '\\' {
+            if !is_valid_css_escape_at(s, i) {
+                let (rem_end, after) = consume_bad_url_remnants(s, i + 1)
+                return ("", rem_end, after, true, true)
+            }
+            let (next_i, bad) = consume_css_escape(s, i, true, mut out)
+            if bad { bad_esc = true }
+            i = next_i
+        } else if b < 128u8 {
+            out.push_byte(b)
+            i += 1
+        } else {
+            let w = css_utf8_width(b)
+            if i + w > n { return ("", n, n, true, true) }
+            for k in 0..w { out.push_byte(s.byte(i + k)) }
+            i += w
+        }
+    }
+    let dec = out.into_str() ?? return ("", n, n, false, true)
+    (dec, n, n, false, bad_esc)
+}
+
+priv fn is_slash_or_backslash(b: u8) -> bool {
+    b == '/' || b == '\\'
+}
+
+priv fn normalize_backslashes(raw: str) -> str {
+    if !raw.contains("\\") { return raw.clone() }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        out.push_byte(if b == '\\' { '/' } else { b })
+    }
+    out.into_str() ?? raw.clone()
+}
+
+
+priv fn plain_css_path_segments_ok(u: str, start: u64, allow_at: bool, allow_dots: bool) -> bool {
+    let n = u.len()
+    let p = start
+    while p < n {
+        let seg_start = p
+        while p < n && u.byte(p) != '/' {
+            let b = u.byte(p)
+            let ok = is_ascii_alnum_b(b) || b == '.' || b == '-' || b == '_' || b == '~'
+                || (allow_at && b == '@')
+            if !ok { return false }
+            p += 1
+        }
+        let seglen = p - seg_start
+        if seglen == 0 { return false }
+        if !allow_dots && ((seglen == 1 && u.byte(seg_start) == '.')
+            || (seglen == 2 && u.byte(seg_start) == '.' && u.byte(seg_start + 1) == '.')) {
+            return false
+        }
+        let seg = u[seg_start..p]
+        if seglen >= 20 && (starts_with_ascii_ci(seg, "eyj") || matches_live_stream_key(seg)) {
+            return false
+        }
+        if p < n {
+            p += 1
+            if p == n { break }
+        }
+    }
+    true
+}
+
+/// Conservative fast path for plain asset URLs that cannot match any credential
+/// rule (e.g. large web-font stylesheets or ordinary relative images).
+priv fn is_plain_benign_css_url(u: str) -> bool {
+    let n = u.len()
+    if n == 0 || u == "[redacted]" || u == "[private]" { return true }
+    if n > 512 { return false }
+    let auth_start: Option<u64> = if starts_with_ascii_ci(u, "https://") {
+        .Some(8u64)
+    } else if starts_with_ascii_ci(u, "http://") {
+        .Some(7u64)
+    } else if starts_with_ascii_ci(u, "wss://") {
+        .Some(6u64)
+    } else if starts_with_ascii_ci(u, "ws://") {
+        .Some(5u64)
+    } else if n >= 2 && u.byte(0) == '/' && u.byte(1) == '/' {
+        .Some(2u64)
+    } else {
+        .None
+    }
+    if auth_start is .Some(a0) {
+        if a0 >= n { return false }
+        let slash = a0
+        while slash < n && u.byte(slash) != '/' { slash += 1 }
+        if slash == a0 || slash - a0 > 264 { return false }
+        for k in a0..slash {
+            let b = u.byte(k)
+            let ok = is_ascii_alnum_b(b) || b == '.' || b == '-' || b == ':' || b == '[' || b == ']'
+            if !ok { return false }
+        }
+        if slash == n || slash + 1 == n { return true }
+        return plain_css_path_segments_ok(u, slash + 1, false, false)
+    }
+    if n >= 2 && is_slash_or_backslash(u.byte(0)) && is_slash_or_backslash(u.byte(1)) {
+        return false
+    }
+    if u.byte(0) == '\\' { return false }
+    let p0 = if u.byte(0) == '/' { 1u64 } else { 0u64 }
+    if p0 == n { return true }
+    plain_css_path_segments_ok(u, p0, true, true)
+}
+
+/// Percent-encode literal ASCII spaces outside the authority of a non-ingest
+/// URL so valid quoted CSS URLs with spaces in their path, query, or fragment
+/// are classified by their components while spaces inside an authority stay
+/// rejected.
+priv fn encode_spaces_outside_authority(u: str, auth_start: u64, special: bool) -> str {
+    if !u.contains(" ") { return u.clone() }
+    let n = u.len()
+    let i = auth_start
+    if special {
+        while i < n && (u.byte(i) == '/' || u.byte(i) == '\\') { i += 1 }
+    }
+    while i < n {
+        let b = u.byte(i)
+        if b == '/' || b == '?' || b == '#' || (special && b == '\\') { break }
+        i += 1
+    }
+    if i >= n || std.bytes.find_byte(u, i, n, ' ') >= n { return u.clone() }
+    let out = std.bytes.Bytes.with_capacity(n + 16)
+    out.push_str(u[0..i])
+    while i < n {
+        let b = u.byte(i)
+        if b == ' ' {
+            out.push_str("%20")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.into_str() ?? u.clone()
+}
+
+/// Evaluate one already-CSS-unescaped URL reference (absolute, scheme-relative,
+/// or relative). Returns `(needs_mask, budget_exhausted)`.
+priv fn check_decoded_css_url(decoded: str, bad_esc: bool, in_source: bool, mut css_budget: CssScanBudget) -> (bool, bool) {
+    if !css_budget.take_url() { return (true, true) }
+    if bad_esc { return (true, false) }
+    let stripped = strip_whatwg_tabs(decoded)
+    let u = trim_url_edges(stripped)
+    if u.is_empty() || is_redacted_placeholder(u) || u == "[private]" { return (false, false) }
+    if is_plain_benign_css_url(u) { return (false, false) }
+    if has_ascii_control(u) { return (true, false) }
+    // Treat data: URLs as inline content; do not inspect payloads or cap their
+    // size here (the existing prose scan still checks literal `://` links).
+    if starts_with_ascii_ci(u, "data:") {
+        return (false, false)
+    }
+    if u.len() > CSS_MAX_SINGLE_URL_BYTES { return (true, false) }
+    if !css_budget.take_complex(u.len()) { return (true, true) }
+    let budget = UrlScanBudget.new()
+    // Scheme-relative (including backslash forms resolved against special-scheme bases).
+    if u.len() >= 2 && is_slash_or_backslash(u.byte(0)) && is_slash_or_backslash(u.byte(1)) {
+        let norm = if u.starts_with("//") { u.clone() } else { "//${u[2..u.len()]}" }
+        if norm.contains("\\") {
+            let n = norm.len()
+            let cut = std.num.min(norm.find("?") ?? n, norm.find("#") ?? n)
+            let head = normalize_backslashes(norm[0..cut].clone())
+            norm = "$head${norm[cut..n]}"
+        }
+        let target = encode_spaces_outside_authority(norm, 2u64, true)
+        return (url_has_credentials_depth(target, in_source, false, 0, mut budget) != .None, false)
+    }
+    // Absolute URL with an explicit scheme before any `/`, `\`, `?`, or `#`.
+    if leading_scheme_colon(u) is .Some(colon) {
+        let scheme = std.text.ascii_lower_str(u[0..colon].clone())
+        let special = is_special_url_scheme(scheme)
+        let target = u.clone()
+        if special && target.contains("\\") {
+            let n = target.len()
+            let cut = std.num.min(target.find("?") ?? n, target.find("#") ?? n)
+            let head = normalize_backslashes(target[0..cut].clone())
+            target = "$head${target[cut..n]}"
+        }
+        let is_ingest = scheme is "srt" | "rtmp" | "rtmps" | "rtsp" | "rtsps"
+        if !is_ingest {
+            let after = colon + 1
+            let auth_start = if after + 1 < target.len() && target.byte(after) == '/' && target.byte(after + 1) == '/' {
+                after + 2
+            } else { after }
+            target = encode_spaces_outside_authority(target, auth_start, special)
+        }
+        return (url_has_credentials_depth(target, in_source, true, 0, mut budget) != .None, false)
+    }
+    // Relative reference: site-relative, dot-relative, bare path, query-only, or fragment-only.
+    let n = u.len()
+    let hash = u.find("#") ?? n
+    let before_hash = u[0..hash].clone()
+    let frag: Option<str> = if hash < n { .Some(u[(hash + 1)..n].clone()) } else { .None }
+    let q_pos = before_hash.find("?") ?? before_hash.len()
+    let rel_path = normalize_backslashes(before_hash[0..q_pos].clone())
+    let query: Option<str> = if q_pos < before_hash.len() {
+        .Some(before_hash[(q_pos + 1)..before_hash.len()].clone())
+    } else { .None }
+    if !rel_path.is_empty() {
+        if path_has_secret_segment_depth(rel_path, false, 0, mut budget) != .None {
+            return (true, false)
+        }
+        if has_encoded_url_delimiter(rel_path) && url_value_has_credentials(rel_path, 0, mut budget) {
+            return (true, false)
+        }
+    }
+    if query is .Some(q) && params_have_credentials_depth(q, 0, mut budget) {
+        return (true, false)
+    }
+    if frag is .Some(f) && fragment_has_credentials_depth(f, 0, mut budget) {
+        return (true, false)
+    }
+    (false, false)
+}
+
+priv fn scan_css_urls_inner(
+    css: str,
+    in_source: bool,
+    stop_on_first: bool,
+    mut css_budget: CssScanBudget,
+) -> CssScanResult {
+    let spans: Vec<CssMaskSpan> = []
+    if !css_may_have_url(css) {
+        return CssScanResult { spans, unresolved: false }
+    }
+    let n = css.len()
+    if !css_budget.take_bytes(n) {
+        return CssScanResult { spans, unresolved: true }
+    }
+    let i = 0u64
+    let paren_depth = 0u64
+    let url_fn_base = 0u64
+    while i < n {
+        let b = css.byte(i)
+        if b == '/' && i + 1 < n && css.byte(i + 1) == '*' {
+            i = skip_css_comment(css, i)
+            continue
+        }
+        if b == '"' || b == '\'' {
+            if url_fn_base > 0 {
+                let (dec, end_i, bad_nl, bad_esc) = consume_css_string(css, i, true)
+                if bad_nl {
+                    return CssScanResult { spans, unresolved: true }
+                }
+                let (mask, oob) = check_decoded_css_url(dec, bad_esc, in_source, mut css_budget)
+                if oob { return CssScanResult { spans, unresolved: true } }
+                if mask {
+                    spans.push(CssMaskSpan { start: i, end: end_i })
+                    if stop_on_first { return CssScanResult { spans, unresolved: false } }
+                }
+                i = end_i
+            } else {
+                let (_, end_i, _, _) = consume_css_string(css, i, false)
+                i = end_i
+            }
+            continue
+        }
+        if b == '(' {
+            paren_depth += 1
+            i += 1
+            continue
+        }
+        if b == ')' {
+            if paren_depth > 0 {
+                if paren_depth == url_fn_base { url_fn_base = 0 }
+                paren_depth -= 1
+            }
+            i += 1
+            continue
+        }
+        if b == '@' {
+            if starts_css_ident(css, i + 1) {
+                let (kind, after_ident) = consume_css_ident(css, i + 1)
+                if kind == .Import {
+                    let j = skip_css_ws_and_comments(css, after_ident)
+                    if j < n && (css.byte(j) == '"' || css.byte(j) == '\'') {
+                        let (dec, end_i, bad_nl, bad_esc) = consume_css_string(css, j, true)
+                        if bad_nl {
+                            return CssScanResult { spans, unresolved: true }
+                        }
+                        let (mask, oob) = check_decoded_css_url(dec, bad_esc, in_source, mut css_budget)
+                        if oob { return CssScanResult { spans, unresolved: true } }
+                        if mask {
+                            spans.push(CssMaskSpan { start: j, end: end_i })
+                            if stop_on_first { return CssScanResult { spans, unresolved: false } }
+                        }
+                        i = end_i
+                        continue
+                    }
+                    i = j
+                    continue
+                }
+                i = after_ident
+                continue
+            }
+            i += 1
+            continue
+        }
+        if b == '#' {
+            i += 1
+            if i < n && (is_css_ident_byte(css.byte(i)) || is_valid_css_escape_at(css, i)) {
+                let (_, after_hash) = consume_css_ident(css, i)
+                i = after_hash
+            }
+            continue
+        }
+        if b >= '0' && b <= '9' {
+            i += 1
+            while i < n && css.byte(i) >= '0' && css.byte(i) <= '9' { i += 1 }
+            if i + 1 < n && css.byte(i) == '.' && css.byte(i + 1) >= '0' && css.byte(i + 1) <= '9' {
+                i += 2
+                while i < n && css.byte(i) >= '0' && css.byte(i) <= '9' { i += 1 }
+            }
+            if starts_css_ident(css, i) {
+                let (_, after_unit) = consume_css_ident(css, i)
+                i = after_unit
+            }
+            continue
+        }
+        if starts_css_ident(css, i) {
+            let (kind, after_ident) = consume_css_ident(css, i)
+            if after_ident < n && css.byte(after_ident) == '(' {
+                if kind == .Url {
+                    let j = after_ident + 1
+                    while j < n && is_css_ws(css.byte(j)) { j += 1 }
+                    if j >= n {
+                        i = n
+                        continue
+                    }
+                    let nb = css.byte(j)
+                    if nb == ')' {
+                        i = j + 1
+                        continue
+                    }
+                    if nb == '"' || nb == '\'' {
+                        paren_depth += 1
+                        if url_fn_base == 0 { url_fn_base = paren_depth }
+                        let (dec, end_i, bad_nl, bad_esc) = consume_css_string(css, j, true)
+                        if bad_nl {
+                            return CssScanResult { spans, unresolved: true }
+                        }
+                        let (mask, oob) = check_decoded_css_url(dec, bad_esc, in_source, mut css_budget)
+                        if oob { return CssScanResult { spans, unresolved: true } }
+                        if mask {
+                            spans.push(CssMaskSpan { start: j, end: end_i })
+                            if stop_on_first { return CssScanResult { spans, unresolved: false } }
+                        }
+                        i = end_i
+                        continue
+                    }
+                    let (dec, body_end, after_paren, is_bad, bad_esc) = consume_unquoted_css_url(css, j)
+                    if is_bad {
+                        if !css_budget.take_url() {
+                            return CssScanResult { spans, unresolved: true }
+                        }
+                        spans.push(CssMaskSpan { start: j, end: body_end })
+                        if stop_on_first { return CssScanResult { spans, unresolved: false } }
+                    } else {
+                        let (mask, oob) = check_decoded_css_url(dec, bad_esc, in_source, mut css_budget)
+                        if oob { return CssScanResult { spans, unresolved: true } }
+                        if mask {
+                            spans.push(CssMaskSpan { start: j, end: body_end })
+                            if stop_on_first { return CssScanResult { spans, unresolved: false } }
+                        }
+                    }
+                    i = after_paren
+                    continue
+                }
+                if kind == .UrlStrFn {
+                    paren_depth += 1
+                    if url_fn_base == 0 { url_fn_base = paren_depth }
+                    i = after_ident + 1
+                    continue
+                }
+                paren_depth += 1
+                i = after_ident + 1
+                continue
+            }
+            i = after_ident
+            continue
+        }
+        i += 1
+    }
+    CssScanResult { spans, unresolved: false }
+}
+
+/// Scan a CSS string using a caller-supplied budget and return every
+/// credential-bearing or malformed URL span to mask, or `unresolved = true`
+/// when the budget is exceeded or a URL-bearing string is truncated by an
+/// unescaped newline.
+pub fn scan_css_urls_budget(css: str, in_source: bool, mut budget: CssScanBudget) -> CssScanResult {
+    scan_css_urls_inner(css, in_source, false, mut budget)
+}
+
+/// Return true if a CSS string contains any credential-bearing or unresolved
+/// URL reference under the shared CSS URL budget.
+pub fn css_has_url_credentials(css: str, in_source: bool) -> bool {
+    let budget = CssScanBudget.new()
+    let res = scan_css_urls_inner(css, in_source, true, mut budget)
+    res.unresolved || !res.spans.is_empty()
+}
+
+@budget(max_steps: 50_000_000)
+priv fn bounded_css_scan(css: str) -> bool {
+    css_has_url_credentials(css, true)
+}
+
+test "CSS URL policy blocks relative, scheme-relative, and escaped credentials and keeps benign assets" {
+    let blocked = [
+        r#"body { background-image: url("http://127.0.0.1:9/image?access_token=SECRET"); }"#,
+        r#"body { background-image: url("//127.0.0.1:9/image?access_token=SECRET"); }"#,
+        r#"body { background-image: url("//user:pass@127.0.0.1:9/image.png"); }"#,
+        r#"body { background-image: url("/\\user:pass@127.0.0.1:9/image.png"); }"#,
+        r#"body { background-image: url("\\/127.0.0.1:9/image?token=SECRET"); }"#,
+        r#"body { background-image: url("/image?access_token=SECRET"); }"#,
+        r#"body { background-image: url('/image?access_token=SECRET'); }"#,
+        r#"body { background-image: url(/image?access_token=SECRET); }"#,
+        r#"body { background-image: url(  ./image.png?token=SECRET  ); }"#,
+        r#"body { background-image: url("../image.png?api_key=SECRET"); }"#,
+        r#"body { background-image: url("image.png?sig=SECRET"); }"#,
+        r#"body { background-image: url("?access_token=SECRET"); }"#,
+        "body { background-image: url(\"#access_token=SECRET\"); }",
+        r#"body { background-image: url("/end%3Fkey=SECRET"); }"#,
+        r#"body { background-image: url("/end%23key=SECRET"); }"#,
+        r#"body { background-image: url("/img;token=SECRET"); }"#,
+        r#"body { background-image: url("/invite/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl"); }"#,
+        r#"body { background-image: url("https://127.0.0.1/invite\\eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl"); }"#,
+        r#"body { background: 0.url(/image?access_token=SECRET); }"#,
+        "body { background-image: url(\"/preview-live\u{5f}12345678\u{5f}SECRET0123456789\"); }",
+        r#"body { background-image: url("http:image?access_token=SECRET"); }"#,
+        r#"body { background-image: url("/image?access_token=SECRET"#,
+        r#"body { background-image: url(/image?access_token=SECRET"#,
+        r#"body { background-image: url(/image?access_token=SECRET extra); }"#,
+        r#"body { background-image: url(/*c*/"/image?access_token=SECRET"); }"#,
+        "body { background-image: url(\"/image?access_token=SECRET\n\"); }",
+        // CSS escapes in function/at-rule names and URL payloads.
+        r#"body { background: \75rl("/image?access_token=SECRET"); }"#,
+        r#"body { background: \75 rl("/image?access_token=SECRET"); }"#,
+        r#"body { background: \000075\000072\00006c(/image?access_token=SECRET); }"#,
+        "body { background: \\75\r\nrl(\"/image?access_token=SECRET\"); }",
+        r#"body { background: u\rl("/image?access_token=SECRET"); }"#,
+        r#"body { background: URL("\2f image\3f access\5f token\3d SECRET"); }"#,
+        r#"body { background: url("\2f\2f 127.0.0.1:9/image?token=SECRET"); }"#,
+        r#"body { background: url("\68ttp://127.0.0.1:9/image?token=SECRET"); }"#,
+        r#"body { background: url("/image?access_\09 token=SECRET"); }"#,
+        r#"body { background: url("ht\0a tp://127.0.0.1:9/image?token=SECRET"); }"#,
+        "body { background: url(\"/image?access_\\\ntoken=SECRET\"); }",
+        "body { background: url(\"/image?access_\\\r\ntoken=SECRET\"); }",
+        r#"body { background: url("/image?key\00ignored=SECRET"); }"#,
+        r#"body { background: url("/image?x=\d800"); }"#,
+        // image-set(), -webkit-image-set(), src(), image(), cross-fade().
+        r#"body { background-image: image-set("/a.png" 1x, "/b.png?access_token=SECRET" 2x); }"#,
+        r#"body { background-image: -webkit-image-set('/b.png?token=SECRET' 1x); }"#,
+        r#"body { background-image: image\2d set(/*c*/"/b.png?token=SECRET" 1x); }"#,
+        r#"body { background-image: image-set(url(/b.png?token=SECRET) 1x, "/ok.png" 2x); }"#,
+        r#"body { background-image: image-set(var(--bg, "/b.png?token=SECRET") 1x); }"#,
+        r#"body { background-image: src("/b.png?access_token=SECRET"); }"#,
+        r#"body { background-image: \73rc("//127.0.0.1/b.png?token=SECRET"); }"#,
+        r#"body { background-image: image("/b.png?token=SECRET", black); }"#,
+        r#"body { background-image: cross-fade(50% "/b.png?token=SECRET", "/ok.png"); }"#,
+        // @import forms.
+        r#"@import "/theme.css?access_token=SECRET";"#,
+        r#"@import '/theme.css?token=SECRET' screen;"#,
+        r#"@import /* comment */ "//127.0.0.1:9/theme.css?token=SECRET";"#,
+        r#"@import url("/theme.css?token=SECRET");"#,
+        r#"@import url(/theme.css?token=SECRET);"#,
+        r#"@\69 mport "\2f theme.css?token=SECRET";"#,
+        r#"@IMPORT "theme.css?token=SECRET""#,
+        r#"@@import "/theme.css?token=SECRET";"#,
+        // Unclosed string on previous line ends at newline so later url() is still inspected.
+        "a::before { content: \"oops\n} body { background: url(/img?token=SECRET); }",
+        // Hex escapes terminated by LF, CRLF, or form feed do not end the string.
+        "a::before{content:\"\\41\n\"}body{background:url(/image?access_token=SECRET)}",
+        "a::before{content:\"\\41\r\n\"}body{background:url(/image?access_token=SECRET)}",
+        "a::before{content:\"\\41\r\"}body{background:url(/image?access_token=SECRET)}",
+        "a::before{content:\"\\41\u{000c}\"}body{background:url(/image?access_token=SECRET)}",
+        // Nested public absolute URL must not hide outer scheme-relative or scheme-only credentials.
+        r#"body { background: url("//127.0.0.1/a?access_token=SECRET&next=https://127.0.0.1/x"); }"#,
+        r#"body { background: url("//user:SECRET@127.0.0.1/a?next=https://127.0.0.1/x"); }"#,
+        r#"body { background: url("//127.0.0.1/p?next=//user:SECRET@127.0.0.1/a?return=https://127.0.0.1/x"); }"#,
+        r#"body { background: url("//127.0.0.1/p?next=http:user:SECRET@127.0.0.1/a?return=https://127.0.0.1/x"); }"#,
+        r#"body { background: url("//127.0.0.1/p?next=//ok.example/x#note(https://user:SECRET@127.0.0.1/y)"); }"#,
+        r#"body { background: url("//127.0.0.1/p?next=file:note(https://user:SECRET@127.0.0.1/y)"); }"#,
+        r#"body { background: url("http:a?access_token=SECRET&next=https://127.0.0.1/x"); }"#,
+        r#"body { background: url("http:a?next=https://127.0.0.1/x"); }"#,
+        // Spaces in path/query still inspect credentials; spaces in authority stay rejected.
+        r#"body { background: url("https://127.0.0.1/My Font.woff2?access_token=SECRET"); }"#,
+        r#"body { background: url("https://127.0.0.1/a?title=hello world&token=SECRET"); }"#,
+        r#"body { background: url("https://127.0.0.1/a?x=Bearer SECRET"); }"#,
+        r#"body { background: url("//127.0.0.1/My Font.woff2?token=SECRET"); }"#,
+        r#"body { background: url("https://127.0.0.1 bad/a?v=1"); }"#,
+    ]
+    for css in blocked {
+        assert css_has_url_credentials(css, true)
+        let enc = std.json.encode(css)
+        let patch = "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"css\":$enc}]}}"
+        assert remote_call_denied("plan", patch).is_some()
+        assert remote_call_denied("apply", patch).is_some()
+    }
+
+    let allowed = [
+        "",
+        "body { background-color: rgba(0, 0, 0, 0); margin: 0px auto; overflow: hidden; }",
+        "[private]",
+        r#"body { background-image: url(); }"#,
+        r#"body { background-image: url(""); }"#,
+        r#"body { background-image: url("[redacted]"); }"#,
+        r#"body { background-image: url("%5Bredacted%5D"); }"#,
+        r#"body { background-image: url([redacted]); }"#,
+        r#"body { background-image: url("[private]"#,
+        r#"body { background-image: url("http://127.0.0.1:9/image?title=PUBLIC"); }"#,
+        r#"body { background-image: url("//127.0.0.1:9/image?title=PUBLIC"); }"#,
+        r#"body { background-image: url("//cdn.example/assets/bg.png"); }"#,
+        r#"body { background-image: url("/image?title=PUBLIC"); }"#,
+        r#"body { background-image: url("/assets/bg.png"); }"#,
+        r#"body { background-image: url("./assets/logo@2x.png"); }"#,
+        r#"body { background-image: url("../img/logo@2x.png?v=3"); }"#,
+        r#"body { background-image: url(bg.png); }"#,
+        r#"body { background-image: url("/my images/bg.png?v=1"); }"#,
+        r#"body { background-image: url("/live_chat_overlay.png"); }"#,
+        r#"body { background-image: url("/image?access_token=[redacted]&v=1"); }"#,
+        r#"body { clip-path: url(#mask); }"#,
+        r#"body { background-image: image-set("/a.png" 1x, "/a@2x.png" 2x type("image/png")); }"#,
+        r#"body { background-image: -webkit-image-set("[redacted]" 1x, "/a@2x.png" 2x); }"#,
+        r#"@import "./base.css";"#,
+        r#"@import "[redacted]";"#,
+        r#"@import url("/fonts/inter.css?v=2") screen;"#,
+        r#"@font-face { font-family: "Inter"; src: url("/fonts/inter.woff2") format("woff2"); }"#,
+        r#"body::before { content: "url(/not-a-url?access_token=TEXT)"; }"#,
+        r#"/* don't break on apostrophes */ body { background: url("/ok.png"); }"#,
+        r#"body { background: \75  rl("/not-url?token=TEXT"); }"#,
+        r#"body { background: my-url("/not-url?token=TEXT"); }"#,
+        r#"body { background: url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBASc4s2YAAAAASUVORK5CYII="); }"#,
+        r#"body { background: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'><circle cx='5' cy='5' r='4' fill='#fff'/></svg>"); }"#,
+        r#"body { background: url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2010%2010'%3E%3Ccircle%20cx='5'%20cy='5'%20r='4'%20fill='%23fff'/%3E%3C/svg%3E"); }"#,
+        r#"body { background: url("https://127.0.0.1/My Font.woff2?v=1"); }"#,
+        r#"body { background: url("//127.0.0.1/My Font.woff2?v=1"); }"#,
+        r#"body { background: url("https://127.0.0.1/a?title=hello world"); }"#,
+        r#"body { background: url("file:///Users/me/My Overlays/bg.png?v=1"); }"#,
+        r#"body { background: url("//127.0.0.1/a?title=ok&next=https://127.0.0.1/x"); }"#,
+        "body { background: url(\"/assets/caf\\e9.png\"); }",
+    ]
+    for css in allowed {
+        assert !css_has_url_credentials(css, true)
+        let enc = std.json.encode(css)
+        let patch = "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"css\":$enc}]}}"
+        assert remote_call_denied("plan", patch).is_none()
+    }
+
+    // Many plain relative font URLs stay allowed; exceeding the URL or complex budget fails closed.
+    let many_rel = std.text.with_capacity(64_000)
+    for idx in 0u64..1200 {
+        many_rel.push("@font-face{src:url(/fonts/noto/slice_${idx}.woff2)} ")
+    }
+    assert !bounded_css_scan(many_rel)
+    let too_many_urls = "a{background:url(/a.png)}".repeat(4100)
+    assert bounded_css_scan(too_many_urls)
+    let too_many_complex = "a{background:url(/a.png?v=1)}".repeat(600)
+    assert bounded_css_scan(too_many_complex)
+    let too_big_url = "a{background:url(/${"a".repeat(5000)}?v=1)}"
+    assert bounded_css_scan(too_big_url)
+
+    // Shared budget scan reports exact spans and marks exhaustion across calls.
+    let budget = CssScanBudget.new()
+    let mixed = r#"body{background:image-set("/ok.png" 1x, "/s.png?token=SECRET" 2x)}"#
+    let res = scan_css_urls_budget(mixed, true, mut budget)
+    assert !res.unresolved && res.spans.len() == 1 && !budget.is_exhausted()
+    assert mixed[res.spans[0].start..res.spans[0].end] == r#""/s.png?token=SECRET""#
+    let over = "a{background:url(/a.png)}${" ".repeat(CSS_MAX_BYTES)}"
+    let over_res = scan_css_urls_budget(over, true, mut budget)
+    assert over_res.unresolved && budget.is_exhausted()
+
+    // Large inline data: URLs (including MIME parameters and >4 KiB SVGs) are treated as inline
+    // content, while literal `://` credentials inside them are still caught by the prose scan.
+    let big_font = "@font-face{src:url(\"data:font/woff2;charset=utf-8;base64,${"AAAA".repeat(3200)}\")}"
+    assert !css_has_url_credentials(big_font, true)
+    let big_font_patch = "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"css\":${std.json.encode(big_font)}}]}}"
+    assert remote_call_denied("plan", big_font_patch).is_none()
+    let big_svg = "body{background:url(\"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg'><desc>${"x".repeat(6000)}</desc></svg>\")}"
+    assert !css_has_url_credentials(big_svg, true)
+    let data_abs = r#"body{background:url("data:image/svg+xml;utf8,<svg><image href='https://127.0.0.1/a?access_token=SECRET'/></svg>")}"#
+    assert !css_has_url_credentials(data_abs, true)
+    let data_abs_patch = "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"css\":${std.json.encode(data_abs)}}]}}"
+    assert remote_call_denied("plan", data_abs_patch).is_some()
+}
