@@ -16,6 +16,26 @@ priv fn take_path(s: Server, request: str) -> str needs { std.sys.Fs, mediaio.St
     "$path/$name"
 }
 
+priv fn read_export_manifest(path: str) -> str needs { std.sys.Fs } fails { isocast.proto.RpcError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        e => {
+            if e.kind is .NotFound { fail isocast.proto.invalid("take: file not found") }
+            fail isocast.proto.invalid("take: expected a regular manifest file")
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { _ => fail isocast.proto.invalid("take: file not found") }
+    if !(st.kind is .File) { fail isocast.proto.invalid("take: expected a regular manifest file") }
+    if st.len > MAX_MANIFEST_BYTES { fail isocast.proto.invalid("take: manifest exceeds 4 MiB") }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, MAX_MANIFEST_BYTES) catch {
+        e => {
+            if e.kind is .Invalid { fail isocast.proto.invalid("take: manifest exceeds 4 MiB") }
+            fail isocast.proto.invalid("take: unreadable manifest")
+        },
+    }
+    std.text.from_utf8_slice(bytes.view_of()) ?? fail isocast.proto.invalid("take: unreadable manifest")
+}
+
 priv fn export_take(s: Server, caller: isocast.proto.Caller, p: std.json.Value) -> std.json.Value needs { std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
     let raw_take = isocast.proto.text(p, "take", "")
     let allowed_in: Vec<str> = []
@@ -45,10 +65,8 @@ priv fn export_take(s: Server, caller: isocast.proto.Caller, p: std.json.Value) 
     if check_in && (!isocast.library.is_within(path, allowed_in) || !isocast.library.is_within(dir, allowed_in)) {
         fail isocast.proto.denied(denied_in)
     }
-    if !((std.sys.Fs.lstat(path) ?? fail isocast.proto.invalid("take: file not found")).kind is .File) {
-        fail isocast.proto.invalid("take: expected a regular manifest file")
-    }
-    let m = std.json.decode<isocast.proto.Manifest>(std.sys.Fs.read_text(path) ?? "") ?? fail isocast.proto.invalid("take: unreadable manifest")
+    let raw_manifest = read_export_manifest(path)?
+    let m = std.json.decode<isocast.proto.Manifest>(raw_manifest) ?? fail isocast.proto.invalid("take: unreadable manifest")
     if m.files.is_empty() || m.status == "recording" { fail isocast.proto.invalid("take: expected a finished recording") }
     let fmt = isocast.proto.text(p, "format", "fcpxml")
     let ext = match fmt {
@@ -80,9 +98,10 @@ priv fn export_take(s: Server, caller: isocast.proto.Caller, p: std.json.Value) 
         let start = f.start_offset_seconds ?? 0.0
         let length = std.num.min(f.duration_seconds ?? seconds, seconds-start)
         if length <= 0.0 || start < 0.0 || seconds > 864000.0 { fail isocast.proto.invalid("take: invalid time range") }
+        let channels = if !f.audio.is_empty() && f.audio[0].channels > 0 { f.audio[0].channels } else { 2u32 }
         let clip = nle.Clip { id: "file-$i", name: f.source.clone(), path: media.clone(),
             start_tick: (start*scale+0.5).to_i64(), duration_ticks: (length*scale+0.5).to_i64(), source_in_tick: 0,
-            width: f.width, height: f.height, channels: 2, sample_rate: 48000, has_audio: !f.audio.is_empty(), audio_track_index: 0 }
+            width: f.width, height: f.height, channels, sample_rate: 48000, has_audio: !f.audio.is_empty(), audio_track_index: 0 }
         let enabled = i+1 == files.len()
         timeline.tracks.push(nle.Track { id: f.source.clone(), name: f.source.clone(), kind: .Video, enabled, clips: [clip] })
         tracks.push(isocast.proto.object([("source", isocast.proto.string(f.source)), ("enabled", isocast.proto.value(enabled)), ("path", isocast.proto.string(media))]))
@@ -149,7 +168,9 @@ priv fn export_take(s: Server, caller: isocast.proto.Caller, p: std.json.Value) 
                 }
                 let cur = Vec.zeroed_u8(sz)
                 let got = if sz == 0 { 0u64 } else { mediaio.Storage.read_at(fd, 0, mut cur) ?? 0 }
-                if got != sz || !std.bytes.eq(cur, expected) {
+                let probe = [0u8; 1]
+                let extra = mediaio.Storage.read_at(fd, sz, mut probe) ?? 1
+                if got != sz || extra != 0 || !std.bytes.eq(cur, expected) {
                     fail isocast.proto.invalid("path: file exists; use replace to overwrite")
                 }
             },
@@ -258,5 +279,46 @@ test "take_export_nle refuses a rebound historical recording root for both read 
         let ok_args = isocast.proto.object([("take", isocast.proto.string("$takes_dir/take-1.session.json")),
             ("path", isocast.proto.string("$takes_dir/ok.otio")), ("format", isocast.proto.string("otio"))])
         let _ = export_take(s, mcp, ok_args)?
+    }
+}
+
+test "take_export_nle rejects oversized and symlinked manifests through one descriptor" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, mediaio.Sim, Host.Disabled } {
+        let d = std.r#test.TempDir.with_prefix("isocast-export-bound")?
+        defer d.close()?
+        let base = std.sys.Fs.resolve(d.path())?
+        let os_name = if std.os.target() is .MacOs { "macos" } else { "linux" }
+        let takes_dir = "$base/takes"
+        std.sys.Fs.make_dir_all(takes_dir)?
+        std.sys.Fs.make_dir_all("$base/book")?
+        let big = "$takes_dir/big.session.json"
+        {
+            let bfd = std.sys.Fs.open(big, .ReadWriteCreateTrunc)?
+            defer std.sys.Fs.close_quiet(move bfd)
+            std.sys.Fs.write_at(bfd, MAX_MANIFEST_BYTES, b"}")?
+        }
+        assert (try read_export_manifest(big)) is .Err(e) && e.code == isocast.proto.INVALID_PARAMS &&
+            e.message == "take: manifest exceeds 4 MiB"
+
+        let target = "$takes_dir/real.session.json"
+        let link = "$takes_dir/link.session.json"
+        std.sys.write_text(target, "{}")?
+        std.sys.Fs.symlink(target, link)?
+        assert (try read_export_manifest(link)) is .Err(e) && e.code == isocast.proto.INVALID_PARAMS &&
+            e.message == "take: expected a regular manifest file"
+
+        let cfg = Settings { os: os_name, home: "$base/home", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "$base/plugins", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        let book = Book { dir: "$base/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+        let setup = isocast.proto.parse_setup("{\"version\":1,\"name\":\"Desk\",\"canvas\":{\"width\":320,\"height\":180,\"fps\":20},\"recording\":{\"folder\":\"$takes_dir\",\"program\":{\"encoder\":{\"codec\":\"h264\"}}},\"sources\":[{\"id\":\"tone\",\"kind\":\"tone\"}],\"scenes\":[{\"id\":\"live\",\"items\":[]}]}")?
+        let s = Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+        s.book.roots.set([takes_dir.clone()])?
+        let mcp = isocast.proto.Caller.LocalMcp { client: "lane" }
+        let args = isocast.proto.object([("take", isocast.proto.string(big)), ("format", isocast.proto.string("otio"))])
+        assert (try export_take(s, mcp, args)) is .Err(e) && e.code == isocast.proto.INVALID_PARAMS &&
+            e.message == "take: manifest exceeds 4 MiB"
     }
 }

@@ -1,0 +1,303 @@
+namespace isocast.control
+
+/// Incremental encoded-size tracking for growing collections in the active take manifest.
+pub struct ManifestBudget {
+    pub marker_bytes: u64 = 0,
+    pub marker_count: u64 = 0,
+    pub pause_bytes: u64 = 0,
+    pub pause_count: u64 = 0,
+    pub scene_bytes: u64 = 0,
+    pub scene_count: u64 = 0,
+    pub vertical_scene_bytes: u64 = 0,
+    pub vertical_scene_count: u64 = 0,
+    pub cover_bytes: u64 = 0,
+    pub cover_count: u64 = 0,
+    pub cover_tracked: bool = false,
+    pub cover_edge_tracked: bool = false,
+    pub total_est: u64 = 0,
+    pub ops_since_sync: u64 = 0,
+}
+
+priv const MANIFEST_SCENE_LIMIT_WARNING: str = "Manifest scene change history reached its size limit; later scene changes were not saved to the manifest"
+priv const MANIFEST_COVER_LIMIT_WARNING: str = "Manifest cover history reached its size limit; later cover spans were not saved to the manifest"
+
+priv fn sync_initial_cover_budget(mut s: Session) {
+    let n = s.manifest.covers.len()
+    s.manifest_budget.cover_count = n
+    s.manifest_budget.cover_bytes = isocast.proto.covers_encoded_bytes(s.manifest.covers)
+    s.manifest_budget.cover_tracked = n > 0 && s.manifest.covers[n - 1].end_seconds.is_none()
+    s.manifest_budget.cover_edge_tracked = s.manifest_budget.cover_tracked
+}
+
+priv fn check_live_total_room(mut s: Session, add_bytes: u64) -> bool {
+    if s.manifest_budget.total_est == 0 || s.manifest_budget.ops_since_sync >= 256 {
+        s.manifest_budget.total_est = isocast.proto.manifest_encoded_bytes_bound(s.manifest)
+        s.manifest_budget.ops_since_sync = 0
+    }
+    if s.manifest_budget.total_est.saturating_add(add_bytes) > isocast.proto.MAX_LIVE_MANIFEST_BYTES {
+        s.manifest_budget.total_est = isocast.proto.manifest_encoded_bytes_bound(s.manifest)
+        s.manifest_budget.ops_since_sync = 0
+        if s.manifest_budget.total_est.saturating_add(add_bytes) > isocast.proto.MAX_LIVE_MANIFEST_BYTES {
+            return false
+        }
+    }
+    true
+}
+
+/// Insert a marker into the active take manifest if it fits within the marker
+/// and live manifest budgets, leaving reserved headroom for final metadata.
+priv fn record_take_marker(mut s: Session, mark: isocast.proto.Marker) fails { isocast.proto.RpcError } {
+    if s.manifest.markers.len() >= isocast.proto.MAX_MANIFEST_MARKERS {
+        fail wrong("marker: take marker limit reached; split or stop the recording")
+    }
+    if s.manifest_budget.marker_count != s.manifest.markers.len() {
+        s.manifest_budget.marker_bytes = isocast.proto.markers_encoded_bytes(s.manifest.markers)
+        s.manifest_budget.marker_count = s.manifest.markers.len()
+    }
+    let add_bytes = isocast.proto.marker_encoded_bytes(mark, !s.manifest.markers.is_empty())
+    if s.manifest_budget.marker_bytes.saturating_add(add_bytes) > isocast.proto.MAX_MANIFEST_MARKER_BYTES {
+        fail wrong("marker: take manifest marker budget reached; split or stop the recording")
+    }
+    if !check_live_total_room(mut s, add_bytes) {
+        fail wrong("marker: take manifest size budget reached; split or stop the recording")
+    }
+    let n = s.manifest.markers.len()
+    if n == 0 || s.manifest.markers[n - 1].time_seconds <= mark.time_seconds {
+        s.manifest.markers.push(mark.clone())
+    } else {
+        let i = s.manifest.markers.find_index { old => old.time_seconds > mark.time_seconds }
+        if i is .Some(index) { s.manifest.markers.insert(index, mark.clone()) ?? s.manifest.markers.push(mark.clone()) }
+        else { s.manifest.markers.push(mark.clone()) }
+    }
+    s.manifest_budget.marker_bytes = s.manifest_budget.marker_bytes.saturating_add(add_bytes)
+    s.manifest_budget.marker_count = s.manifest.markers.len()
+    s.manifest_budget.total_est = s.manifest_budget.total_est.saturating_add(add_bytes)
+    s.manifest_budget.ops_since_sync += 1
+}
+
+/// Refuse a new pause once the take manifest reaches the reader pause limit or byte budget.
+priv fn check_take_pause(mut s: Session) fails { isocast.proto.RpcError } {
+    if s.manifest.pauses.len() >= isocast.proto.MAX_MANIFEST_PAUSES {
+        fail wrong("pause: take manifest pause limit reached; split or stop the recording")
+    }
+    if s.manifest_budget.pause_count != s.manifest.pauses.len() {
+        s.manifest_budget.pause_bytes = isocast.proto.pauses_encoded_bytes(s.manifest.pauses)
+        s.manifest_budget.pause_count = s.manifest.pauses.len()
+    }
+    let add_bytes = isocast.proto.pause_encoded_bytes(!s.manifest.pauses.is_empty())
+    if s.manifest_budget.pause_bytes.saturating_add(add_bytes) > isocast.proto.MAX_MANIFEST_PAUSE_BYTES
+        || !check_live_total_room(mut s, add_bytes) {
+        fail wrong("pause: take manifest pause budget reached; split or stop the recording")
+    }
+}
+
+priv fn commit_take_pause(mut s: Session, row: isocast.proto.Pause) {
+    let add_bytes = isocast.proto.pause_encoded_bytes(!s.manifest.pauses.is_empty())
+    s.manifest.pauses.push(row)
+    s.manifest_budget.pause_bytes = s.manifest_budget.pause_bytes.saturating_add(add_bytes)
+    s.manifest_budget.pause_count = s.manifest.pauses.len()
+    s.manifest_budget.total_est = s.manifest_budget.total_est.saturating_add(add_bytes)
+    s.manifest_budget.ops_since_sync += 1
+}
+
+/// Record a main-canvas scene change in the manifest without blocking live switching.
+priv fn record_take_scene(mut s: Session, scene: str, at: f64, transition: std.json.Value) -> bool {
+    let row = isocast.proto.SceneChange {
+        scene: scene.clone(),
+        time_seconds: at,
+        transition: isocast.proto.bound_manifest_transition(transition),
+    }
+    if s.manifest_budget.scene_count != s.manifest.scenes.len() {
+        s.manifest_budget.scene_bytes = isocast.proto.scenes_encoded_bytes(s.manifest.scenes)
+        s.manifest_budget.scene_count = s.manifest.scenes.len()
+    }
+    if s.manifest.scenes.len() >= isocast.proto.MAX_MANIFEST_SCENES {
+        return isocast.proto.push_manifest_warning(mut s.manifest, MANIFEST_SCENE_LIMIT_WARNING)
+    }
+    let with_comma = !s.manifest.scenes.is_empty()
+    let add_bytes = isocast.proto.scene_change_encoded_bytes(row, with_comma)
+    if !row.transition.is_null()
+        && (s.manifest_budget.scene_bytes.saturating_add(add_bytes) > isocast.proto.MAX_MANIFEST_SCENE_BYTES
+            || !check_live_total_room(mut s, add_bytes)) {
+        row.transition = .Null
+        add_bytes = isocast.proto.scene_change_encoded_bytes(row, with_comma)
+    }
+    if s.manifest_budget.scene_bytes.saturating_add(add_bytes) > isocast.proto.MAX_MANIFEST_SCENE_BYTES
+        || !check_live_total_room(mut s, add_bytes) {
+        return isocast.proto.push_manifest_warning(mut s.manifest, MANIFEST_SCENE_LIMIT_WARNING)
+    }
+    s.manifest.scenes.push(row)
+    s.manifest_budget.scene_bytes = s.manifest_budget.scene_bytes.saturating_add(add_bytes)
+    s.manifest_budget.scene_count = s.manifest.scenes.len()
+    s.manifest_budget.total_est = s.manifest_budget.total_est.saturating_add(add_bytes)
+    s.manifest_budget.ops_since_sync += 1
+    true
+}
+
+/// Record a vertical-canvas scene change in the manifest without blocking live switching.
+priv fn record_take_vertical_scene(mut s: Session, scene: str, at: f64) -> bool {
+    let row = isocast.proto.SceneChange { scene: scene.clone(), time_seconds: at }
+    if s.manifest_budget.vertical_scene_count != s.manifest.vertical_scenes.len() {
+        s.manifest_budget.vertical_scene_bytes = isocast.proto.scenes_encoded_bytes(s.manifest.vertical_scenes)
+        s.manifest_budget.vertical_scene_count = s.manifest.vertical_scenes.len()
+    }
+    let add_bytes = isocast.proto.scene_change_encoded_bytes(row, !s.manifest.vertical_scenes.is_empty())
+    if s.manifest.vertical_scenes.len() >= isocast.proto.MAX_MANIFEST_SCENES
+        || s.manifest_budget.vertical_scene_bytes.saturating_add(add_bytes) > isocast.proto.MAX_MANIFEST_VERTICAL_SCENE_BYTES
+        || !check_live_total_room(mut s, add_bytes) {
+        return isocast.proto.push_manifest_warning(mut s.manifest, MANIFEST_SCENE_LIMIT_WARNING)
+    }
+    s.manifest.vertical_scenes.push(row)
+    s.manifest_budget.vertical_scene_bytes = s.manifest_budget.vertical_scene_bytes.saturating_add(add_bytes)
+    s.manifest_budget.vertical_scene_count = s.manifest.vertical_scenes.len()
+    s.manifest_budget.total_est = s.manifest_budget.total_est.saturating_add(add_bytes)
+    s.manifest_budget.ops_since_sync += 1
+    true
+}
+
+/// Record a cover span in the manifest without ever blocking a privacy cut.
+priv fn record_take_cover(mut s: Session, on: bool, at: f64, reason: str) -> bool {
+    if !on {
+        if !s.manifest_budget.cover_tracked || s.manifest.covers.is_empty() {
+            s.manifest_budget.cover_tracked = false
+            s.manifest_budget.cover_edge_tracked = false
+            return false
+        }
+        let last = s.manifest.covers.len() - 1
+        s.manifest.covers[last].end_seconds = .Some(at)
+        s.manifest_budget.cover_tracked = false
+        s.manifest_budget.cover_edge_tracked = true
+        return true
+    }
+    let bounded_reason = isocast.proto.cap_manifest_text(reason, isocast.proto.MAX_MANIFEST_COVER_REASON_BYTES)
+    let row = isocast.proto.CoverSpan { start_seconds: at, reason: bounded_reason }
+    if s.manifest_budget.cover_count != s.manifest.covers.len() {
+        s.manifest_budget.cover_bytes = isocast.proto.covers_encoded_bytes(s.manifest.covers)
+        s.manifest_budget.cover_count = s.manifest.covers.len()
+    }
+    let add_bytes = isocast.proto.cover_encoded_bytes(row, !s.manifest.covers.is_empty())
+    if s.manifest.covers.len() >= isocast.proto.MAX_MANIFEST_COVERS
+        || s.manifest_budget.cover_bytes.saturating_add(add_bytes) > isocast.proto.MAX_MANIFEST_COVER_BYTES
+        || !check_live_total_room(mut s, add_bytes) {
+        s.manifest_budget.cover_tracked = false
+        s.manifest_budget.cover_edge_tracked = false
+        return isocast.proto.push_manifest_warning(mut s.manifest, MANIFEST_COVER_LIMIT_WARNING)
+    }
+    s.manifest.covers.push(row)
+    s.manifest_budget.cover_bytes = s.manifest_budget.cover_bytes.saturating_add(add_bytes)
+    s.manifest_budget.cover_count = s.manifest.covers.len()
+    s.manifest_budget.cover_tracked = true
+    s.manifest_budget.cover_edge_tracked = true
+    s.manifest_budget.total_est = s.manifest_budget.total_est.saturating_add(add_bytes)
+    s.manifest_budget.ops_since_sync += 1
+    true
+}
+
+test "markers stop at the encoded budget leaving room for final metadata and reset across split" {
+    let c = example()?
+    let id = begin(mut c)?
+    let quoted = "\"".repeat(1024)
+    let params = isocast.proto.object([("label", isocast.proto.string(quoted))])
+    let accepted = 0u64
+    let refused = 0u64
+    for i in 0u64..1200u64 {
+        let out = call(mut c, "marker", params, i.to_i64())
+        if (try result(out)).is_ok() { accepted += 1 }
+        else { refused += 1 }
+    }
+    assert accepted > 900 && accepted < 1050 && refused > 100
+    let live_bytes = if c.session is .Some(s) {
+        assert s.manifest.markers.len() == accepted
+        isocast.proto.manifest_json(s.manifest).len()
+    } else { 0u64 }
+    assert live_bytes > 0 && live_bytes <= isocast.proto.MAX_LIVE_MANIFEST_BYTES
+    assert live_bytes + isocast.proto.MANIFEST_FINAL_RESERVE_BYTES <= isocast.proto.MAX_MANIFEST_BYTES
+
+    // Finalizing a take at the marker cap still fits comfortably under 4 MiB with zero trim warnings.
+    let done = handle_signal(mut c, .RecordingStopped(Report {
+        session: id, take: 1,
+        files: [FileStats { source: "program", frames: 3600, duration_seconds: 120.0 }],
+    }), 120 * 141120000, 120000)
+    assert done.effects[0] is .SaveManifestAtomic(m) && m.status == "complete"
+        && isocast.proto.manifest_json(m).len() <= isocast.proto.MAX_MANIFEST_BYTES
+        && m.errors.is_empty() && m.warnings.is_empty() && m.markers.len() == accepted
+
+    // Splitting into a new take gives take 2 a fresh marker budget.
+    let id2 = begin(mut c)?
+    let _ = result(call(mut c, "split", .Null, 1))?
+    let _ = handle_signal(mut c, .SplitCompleted(Report {
+        session: id2, take: 1,
+        files: [FileStats { source: "program", frames: 30, duration_seconds: 1.0 }],
+    }), 141120000, 1000)
+    assert (try result(call(mut c, "marker", params, 2))).is_ok()
+}
+
+test "pauses allow up to 4096 while scene switches drop transitions first and splits preserve active cover" {
+    let c = example()?
+    let id = begin(mut c)?
+    // Verify all 4096 pauses pass the live byte and count checks before pause 4097 is refused.
+    if c.session.take() is .Some(s) {
+        for i in 0u64..isocast.proto.MAX_MANIFEST_PAUSES {
+            check_take_pause(mut s)?
+            commit_take_pause(mut s, isocast.proto.Pause { start_seconds: i.to_f64(), end_seconds: .Some(i.to_f64() + 0.5), time_seconds: i.to_f64() })
+        }
+        c.session = .Some(s)
+    }
+    let blocked_pause = call(mut c, "pause", .Null, 10)
+    assert (try result(blocked_pause)).is_err() && blocked_pause.effects.is_empty()
+    assert c.rec_state is .Recording
+
+    // Oversized transition override is bounded in the manifest without failing switch_scene.
+    let big_tr = isocast.proto.object([("kind", isocast.proto.string("fade")), ("pad", isocast.proto.string("\"".repeat(5000)))])
+    let sw = call(mut c, "switch_scene", isocast.proto.object([("scene", isocast.proto.string("main")), ("transition", big_tr)]), 11)
+    assert (try result(sw)).is_ok()
+    if c.session is .Some(s) {
+        assert s.manifest.scenes.len() == 2
+        assert isocast.proto.manifest_json(s.manifest).len() < 700_000
+    }
+
+    // When scene byte budget is nearly full, drop the transition payload rather than dropping the scene change.
+    let wipe_tr = isocast.proto.object([("kind", isocast.proto.string("luma_wipe")), ("pad", isocast.proto.string("w".repeat(200)))])
+    if c.session.take() is .Some(s) {
+        while s.manifest_budget.scene_bytes + 300 < isocast.proto.MAX_MANIFEST_SCENE_BYTES && s.manifest.scenes.len() < 2000 {
+            assert record_take_scene(mut s, "main", 11.5, wipe_tr)
+        }
+        let before = s.manifest.scenes.len()
+        assert record_take_scene(mut s, "main", 11.75, wipe_tr)
+        assert s.manifest.scenes.len() == before + 1
+        assert s.manifest.scenes[before].transition.is_null()
+        c.session = .Some(s)
+    }
+
+    // Cover always succeeds even when cover history is full and reason is oversized.
+    if c.session.take() is .Some(s) {
+        for i in 0u64..isocast.proto.MAX_MANIFEST_COVERS {
+            let st = i.to_f64() * 0.005
+            s.manifest.covers.push(isocast.proto.CoverSpan { start_seconds: st, end_seconds: .Some(st + 0.002), reason: "x" })
+        }
+        c.session = .Some(s)
+    }
+    let cov = call(mut c, "cover", isocast.proto.object([("on", isocast.proto.value(true)), ("reason", isocast.proto.string("r".repeat(5000)))]), 12)
+    assert (try result(cov)).is_ok() && c.cover.on && c.cover.reason.len() <= isocast.proto.MAX_MANIFEST_COVER_REASON_BYTES
+    if c.session is .Some(s) {
+        assert s.manifest.covers.len() == isocast.proto.MAX_MANIFEST_COVERS
+        assert !s.manifest_budget.cover_tracked && !s.manifest_budget.cover_edge_tracked
+        assert s.manifest.warnings.any { w => w.contains("cover") }
+    }
+    // Splitting while covered with full cover history still seeds an open cover span on take 2.
+    let _ = result(call(mut c, "split", .Null, 13))?
+    let _ = handle_signal(mut c, .SplitCompleted(Report {
+        session: id, take: 1,
+        files: [FileStats { source: "program", frames: 390, duration_seconds: 13.0 }],
+    }), 13 * 141120000, 13000)
+    if c.session is .Some(s) {
+        assert s.manifest.take_index == 2 && s.manifest.covers.len() == 1
+        assert s.manifest.covers[0].start_seconds == 0.0 && s.manifest.covers[0].end_seconds.is_none()
+        assert s.manifest_budget.cover_tracked
+    }
+    let cov_off = call(mut c, "cover", isocast.proto.object([("on", isocast.proto.value(false))]), 14)
+    assert (try result(cov_off)).is_ok() && !c.cover.on
+    if c.session is .Some(s) {
+        assert s.manifest.covers.len() == 1 && s.manifest.covers[0].end_seconds.is_some()
+    }
+}

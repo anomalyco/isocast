@@ -21,7 +21,11 @@ if [ ! -f "$here/build.blood" ]; then
     if [ "$commit" = unknown ] && [ -n "${ISOCAST_RELEASE_BUILD:-}${ISOCAST_BUILD_VERSION:-}" ]; then
         echo 'release requires ISOCAST_BUILD_COMMIT' >&2; exit 1
     fi
-    printf 'namespace isocast_ui\npub const BUILD_COMMIT: str = "%s"\n' "$commit" > "$here/build.blood"
+    # Standalone workspace, without the repository driver's version stamp.
+    version=$(sed -n 's/^ *version: "\([0-9]*\.[0-9]*\.[0-9]*\)"$/\1/p' "$here/package.blood")
+    [ -n "$version" ] || { echo 'missing app package version' >&2; exit 1; }
+    printf 'namespace isocast_ui\npub const VERSION: str = "%s"\npub const BUILD_COMMIT: str = "%s"\n' \
+        "$version" "$commit" > "$here/build.blood"
     created_stamp=1
     trap 'if [ "$created_stamp" -eq 1 ]; then rm -f "$here/build.blood"; fi' EXIT
 fi

@@ -17,8 +17,7 @@ $hasFeed = $vars.Contains('ISOCAST_WINDOWS_APPCAST_URL')
 if (-not $testOnly -and ($hasKey -or $hasFeed)) {
     throw 'Update key/feed overrides require ISOCAST_WINDOWS_UPDATE_TEST=1'
 }
-$manifest = [IO.File]::ReadAllText("$PSScriptRoot\package.blood")
-$version = [regex]::Match($manifest, '(?m)^[ \t]*version:[ \t]*"([^"\r\n]+)"[ \t]*\r?$').Groups[1].Value
+$version = & "$PSScriptRoot\..\..\product-version.ps1"
 $buildVersion = $version
 if ($vars.Contains('ISOCAST_WINDOWS_BUILD_VERSION')) { $buildVersion = $vars['ISOCAST_WINDOWS_BUILD_VERSION'] }
 foreach ($v in @($version, $buildVersion)) {
@@ -89,7 +88,7 @@ try {
         ($commit -eq 'unknown' -and ($env:ISOCAST_RELEASE_BUILD -or $env:ISOCAST_WINDOWS_BUILD_VERSION))) {
         throw 'Invalid or missing ISOCAST_BUILD_COMMIT for Hello'
     }
-    [IO.File]::WriteAllText("$app\build.blood", "namespace isocast_ui`npub const BUILD_COMMIT: str = `"$commit`"`n", [Text.Encoding]::ASCII)
+    [IO.File]::WriteAllText("$app\build.blood", "namespace isocast_ui`npub const VERSION: str = `"$version`"`npub const BUILD_COMMIT: str = `"$commit`"`n", [Text.Encoding]::ASCII)
     Copy-Item "$PSScriptRoot\native\*_win.c" "$app\native"
     Copy-Item "$PSScriptRoot\native\update_win.h" "$app\native"
     [IO.File]::WriteAllText("$app\native\update_config_win.h", $stamp + "`n", [Text.Encoding]::ASCII)

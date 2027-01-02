@@ -15,6 +15,8 @@ extern bool iso_relay_start(const char *folder, size_t folder_len, const char *e
 extern void iso_relay_stop(void);
 extern void iso_relay_write_orig(const char *msg, size_t len);
 extern size_t iso_relay_health_json(char *dst, size_t cap);
+extern void iso_pointer_stop(void);
+extern NSDictionary *iso_pointer_rpc(NSDictionary *args);
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <os/lock.h>
@@ -1074,7 +1076,7 @@ typedef struct {
     float dry[vstDelay][vstFrames * 2], playing[vstFrames * 2];
     uint64_t epoch, next, serial;
     unsigned pos, buffered;
-    bool reset;
+    bool reset, no_worker, cap_wait;
 }
 @end
 @implementation IsoVstAudio
@@ -1087,6 +1089,7 @@ static _Atomic unsigned vstWorkers;
 static void retireAudio(IsoVstAudio *stream) {
     if (!stream) return;
     atomic_store(&stream->retired, true);
+    if (stream->no_worker) return;
     dispatch_group_async(vstGroup, stream->queue, ^{
         [stream->host stop];
         stream->host = nil;
@@ -1111,7 +1114,7 @@ static float safePcm(float x) {
 static void submitVst(IsoVstAudio *s, bool side) {
     VstSlot *slot = &s->ring[s->serial % vstDepth];
     uint64_t number = ++s->serial;
-    if (atomic_load(&slot->busy) || atomic_load(&s->failed)) { s->reset = true; return; }
+    if (s->no_worker || atomic_load(&slot->busy) || atomic_load(&s->failed)) { s->reset = true; return; }
     memcpy(s->staging.magic, "V3AQ", 4);
     memcpy(s->staging.number, &number, 8);
     s->staging.flags = (side ? 1u : 0u) | (s->reset ? 2u : 0u);
@@ -1139,26 +1142,44 @@ static void submitVst(IsoVstAudio *s, bool side) {
     });
 }
 
+static void launchVstWorker(IsoVstAudio *s, uint32_t bus, const uint8_t *json, size_t len) {
+    if (!vstGroup) vstGroup = dispatch_group_create();
+    s->no_worker = false;
+    s->cap_wait = false;
+    atomic_store(&s->failed, false);
+    atomic_store(&s->bypassed, false);
+    s->reset = true;
+    s->queue = dispatch_queue_create("dev.isocast.vst-audio", DISPATCH_QUEUE_SERIAL);
+    NSData *data = [[NSData alloc] initWithBytes:json length:len];
+    atomic_fetch_add(&vstWorkers, 1);
+    dispatch_async(s->queue, ^{
+        @autoreleasepool {
+            if (atomic_load(&s->retired)) return;
+            s->host = audioHost(data, bus == 5);
+            if (!s->host) atomic_store(&s->failed, true);
+        }
+    });
+}
+
 bool iso_vst_pcm(uint32_t id, uint32_t bus, uint64_t epoch, uint64_t at, const uint8_t *json, size_t len,
                  float *block, size_t n, const float *side, size_t count) {
     if (id >= maxHosts || bus >= vstBuses || n != 256 || (count && count != 256) || len > maxFrame) return false;
     IsoVstAudio *s = mixers[bus][id];
     if (!s) {
-        if (atomic_load(&vstWorkers) >= maxHosts) return false;
-        if (!vstGroup) vstGroup = dispatch_group_create();
         s = [IsoVstAudio new];
         mixers[bus][id] = s;
-        s->queue = dispatch_queue_create("dev.isocast.vst-audio", DISPATCH_QUEUE_SERIAL);
-        NSData *data = [[NSData alloc] initWithBytes:json length:len];
-        atomic_fetch_add(&vstWorkers, 1);
-        dispatch_async(s->queue, ^{
-            @autoreleasepool {
-                if (atomic_load(&s->retired)) return;
-                s->host = audioHost(data, bus == 5);
-                if (!s->host) atomic_store(&s->failed, true);
-            }
-        });
-        s->reset = true;
+        if (atomic_load(&vstWorkers) >= maxHosts) {
+            // Keep the dry delay ring running even when all 16 worker slots are busy
+            // so bypassed audio matches the mixer's VST3 latency compensation.
+            s->no_worker = true;
+            s->cap_wait = true;
+            atomic_store(&s->failed, true);
+            s->reset = true;
+        } else {
+            launchVstWorker(s, bus, json, len);
+        }
+    } else if (s->cap_wait && atomic_load(&vstWorkers) < maxHosts) {
+        launchVstWorker(s, bus, json, len);
     }
     if (epoch != s->epoch || at != s->next) {
         s->epoch = epoch;
@@ -1430,6 +1451,7 @@ uint64_t iso_os_rpc(const uint8_t *name, size_t n, const uint8_t *json, size_t l
     @autoreleasepool {
         NSString *method = [[NSString alloc] initWithBytes:name length:n encoding:NSUTF8StringEncoding];
         if ([method isEqual:@"os_close"]) {
+            iso_pointer_stop();
             iso_relay_stop();
             stopCamera();
             if (vstGroup) dispatch_group_wait(vstGroup, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
@@ -1528,6 +1550,7 @@ uint64_t iso_os_rpc(const uint8_t *name, size_t n, const uint8_t *json, size_t l
             }
             result = usage;
         }
+        else if ([method isEqual:@"pointer_sample"]) result = iso_pointer_rpc(args);
         else if ([method isEqual:@"find_app"]) result = findAppCall(args);
         else if ([method hasPrefix:@"virtual_camera_"]) result = cameraCall(method, args);
         else if ([method hasPrefix:@"vst3_"]) result = vstCall(method, args);
