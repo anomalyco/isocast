@@ -33,7 +33,9 @@ priv struct Accounts {
     job: Option<AccountJob> = .None, client: u64 = 0, id: std.json.Value = .Null,
     op: str = "", method: str = "", stage: str = "",
     change: std.json.Value = .Null, result: std.json.Value = .Null,
-    picked_server: str = "", picked_stream: str = "", status: str = "", error: str = "", deadline: u64 = 0,
+    picked_server: str = "", picked_stream: str = "", picked_broadcast: str = "", target_broadcast: str = "",
+    key_bindings: Vec<KeyBinding> = [], bindings_broken: bool = false, bindings_dirty: bool = false,
+    status: str = "", error: str = "", deadline: u64 = 0,
     yt_refresh_at: u64 = 0,
 }
 
@@ -178,6 +180,8 @@ priv fn account_cancel(mut a: Accounts, mut io: reactor.Loop) needs { reactor.Re
     a.result = .Null
     a.picked_server = ""
     a.picked_stream = ""
+    a.picked_broadcast = ""
+    a.target_broadcast = ""
     a.status = ""
     a.error = ""
 }
@@ -480,7 +484,39 @@ priv fn save_grant(mut s: Server, cfg: ProviderSettings, reply: AccountReply, re
     }
     let value = secrets.Secret.new(raw)
     defer value.wipe()
-    if raw.len() > 4096 || !persist_secret(s, cfg.key, value, false) { fail wrong_state("account: could not save grant") }
+    if raw.len() > 4096 { fail wrong_state("account: could not save grant") }
+    let prev_bindings = if !refreshing { s.accounts.key_bindings.clone() } else { [] }
+    let prev_grant: Option<secrets.Secret> = if !refreshing {
+        if (try stored(s, cfg.key)) is .Ok(v) { v } else { .None }
+    } else { .None }
+    defer { if prev_grant.take() is .Some(pg) { pg.wipe() } }
+    if !refreshing && !mark_provider_pending_verify(mut s, cfg.site, cfg.key) {
+        fail wrong_state("account: could not update stream key bindings")
+    }
+    if !persist_secret(s, cfg.key, value, false) {
+        if !refreshing {
+            // A failed write can occur after rename (for example on directory
+            // sync); restore prior bindings only when the prior grant is
+            // verifiably still installed and distinct from the new grant.
+            let unchanged = if prev_grant is .Some(pg) && !std.crypto.ct_eq(pg.expose(), value.expose()) {
+                if (try stored(s, cfg.key)) is .Ok(.Some(cur)) {
+                    let same = std.crypto.ct_eq(cur.expose(), pg.expose())
+                    cur.wipe()
+                    same
+                } else { false }
+            } else { false }
+            if unchanged {
+                restore_key_bindings(mut s, prev_bindings)
+            } else {
+                if (s.accounts.providers.find_index { p => p.site == cfg.site }) is .Some(pi) {
+                    wipe_provider_meta(mut s.accounts.providers[pi])
+                }
+                invalidate_stream_keys(mut s)
+            }
+        }
+        fail wrong_state("account: could not save grant")
+    }
+    if !refreshing { purge_revoked_bindings(mut s, cfg.site) }
     pin_credential(mut s.pins, "${cfg.key}:access", token.access_token.expose())
     if token.refresh_token is .Some(refresh) { pin_credential(mut s.pins, "${cfg.key}:refresh", refresh.expose()) }
 }
@@ -555,11 +591,10 @@ priv fn broadcasts_json(list: [platform.youtube.Broadcast]) -> std.json.Value {
     isocast.proto.array(rows)
 }
 
-priv fn provider_stream_ready(s: Server, site: str) -> bool {
+priv fn provider_stream_ready(s: Server, site: str) -> bool
+    needs { std.sys.Fs, secrets.Secrets } {
     for t in isocast.control.stream_targets(s.ctl.setup.raw) {
-        if t.service != site { continue }
-        let tag = if t.canvas == "main" { t.id.clone() } else { "${t.canvas}:${t.id}" }
-        if s.ctl.keys.contains(tag) { return true }
+        if key_binding_ready_for(s, site, t) { return true }
     }
     false
 }
@@ -599,6 +634,7 @@ priv fn account_status(s: Server, i: u64) -> std.json.Value
         ("expired", isocast.proto.value(expired)),
         ("pending", isocast.proto.value(pending)),
         ("status", isocast.proto.string(status)),
+        ("stream_configured", isocast.proto.value(connected && provider_stream_ready(s, cfg.site))),
     ]
     if account_needs_relay(cfg) { fields.push(("needs_relay", isocast.proto.value(true))) }
     if mine && !s.accounts.error.is_empty() { fields.push(("error", isocast.proto.string(s.accounts.error))) }
@@ -615,7 +651,6 @@ priv fn account_status(s: Server, i: u64) -> std.json.Value
         fields.push(("is_live", isocast.proto.value(cfg.info.is_live)))
         fields.push(("has_viewers", isocast.proto.value(cfg.has_viewers)))
         fields.push(("viewer_count", isocast.proto.value(cfg.info.viewer_count)))
-        fields.push(("stream_configured", isocast.proto.value(provider_stream_ready(s, cfg.site))))
         if !cfg.ingests.is_empty() { fields.push(("ingests", ingests_json(cfg.ingests.view_of()))) }
         if cfg.site == "youtube" {
             fields.push(("broadcast_id", isocast.proto.string(cfg.broadcast_id)))
@@ -684,6 +719,11 @@ priv fn account_start_op(mut s: Server, mut io: reactor.Loop, req: isocast.proto
     s.accounts.result = .Null
     s.accounts.picked_server = ""
     s.accounts.picked_stream = ""
+    let explicit_b = if cfg.site == "youtube" && (op == "sync" || op == "stream_setup") {
+        isocast.proto.text(req.params, "broadcast_id", "").trim().clone()
+    } else { "" }
+    s.accounts.picked_broadcast = ""
+    s.accounts.target_broadcast = explicit_b.clone()
     s.accounts.refreshed = false
     s.accounts.error = ""
     s.accounts.stage = "start"
@@ -694,8 +734,18 @@ priv fn account_start_op(mut s: Server, mut io: reactor.Loop, req: isocast.proto
             s.accounts.method = ""
             s.accounts.stage = ""
             s.accounts.change = .Null
+            s.accounts.target_broadcast = ""
             fail e
         },
+    }
+    if !explicit_b.is_empty() && !suspend_other_broadcast_bindings(mut s, cfg.key, explicit_b) {
+        if s.accounts.job.take() is .Some(job) { job.request.zeroize() }
+        s.accounts.op = ""
+        s.accounts.method = ""
+        s.accounts.stage = ""
+        s.accounts.change = .Null
+        s.accounts.target_broadcast = ""
+        fail wrong_state("account: could not update stream key bindings")
     }
     s.accounts.client = req.client_id
     s.accounts.id = req.id.clone()
@@ -723,6 +773,10 @@ priv fn start_bg_sync(mut s: Server, i: u64) needs { Host, std.sys.Fs, mediaio.S
     s.accounts.id = .Null
     s.accounts.change = .Null
     s.accounts.result = .Null
+    s.accounts.picked_server = ""
+    s.accounts.picked_stream = ""
+    s.accounts.picked_broadcast = ""
+    s.accounts.target_broadcast = ""
     s.accounts.refreshed = false
     s.accounts.stage = "start"
     if (try next_account_step(mut s, cfg, token, AccountReply { serial: 0 })).is_ok() && s.accounts.job.is_some() {
@@ -769,6 +823,10 @@ priv fn account_rpc(mut s: Server, mut io: reactor.Loop, req: isocast.proto.Requ
                 fail wrong_state("account: could not delete grant")
             }
             wipe_provider_meta(mut s.accounts.providers[i])
+            if !revoke_provider_bindings(mut s, cfg.site) {
+                s.accounts.selected = i
+                s.accounts.error = "Could not persist stream key revocation; retry when storage is writable"
+            }
             if cfg.site == "youtube" && (!s.cfg.youtube.is_empty()) == (!cfg.mock.is_empty()) {
                 revoke_youtube_chat(mut s.room, Host.wall(), !cfg.api_key.expose().is_empty())
             }
@@ -835,6 +893,7 @@ priv fn finish_account(mut s: Server, message: str)
         s.accounts.client = 0
         if ok {
             let v = if !custom.is_null() { custom } else {
+                sync_key(mut s)
                 let i = s.accounts.selected
                 let row = account_status(s, i) ?? .Null
                 isocast.proto.object([
@@ -855,6 +914,8 @@ priv fn finish_account(mut s: Server, message: str)
     s.accounts.result = .Null
     s.accounts.picked_server = ""
     s.accounts.picked_stream = ""
+    s.accounts.picked_broadcast = ""
+    s.accounts.target_broadcast = ""
     s.accounts.refreshed = false
     s.accounts.id = .Null
 }
@@ -955,6 +1016,7 @@ priv fn consume_account(mut s: Server, reply: AccountReply) -> bool
         if reply.status < 200 || reply.status >= 300 { fail wrong_state(account_http_error(reply)) }
         save_grant(mut s, cfg, reply, false)?
         wipe_provider_meta(mut s.accounts.providers[i])
+        invalidate_stream_keys(mut s)
         s.accounts.busy = false
         s.accounts.op = ""
         s.accounts.status = "connected"
@@ -967,6 +1029,7 @@ priv fn consume_account(mut s: Server, reply: AccountReply) -> bool
         if reply.status < 200 || reply.status >= 300 { fail wrong_state(account_http_error(reply)) }
         save_grant(mut s, cfg, reply, false)?
         wipe_provider_meta(mut s.accounts.providers[i])
+        invalidate_stream_keys(mut s)
         if cfg.site == "youtube" { wake_youtube_chat(mut s.room) }
         s.accounts.busy = false
         s.accounts.op = ""

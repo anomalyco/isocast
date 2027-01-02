@@ -56,7 +56,7 @@ priv fn profile(root: std.json.DocNode, options: Options) -> Profile fails { Err
         for raw in ini.lines() {
             let line = raw.trim()
             if line.starts_with("[") {
-                section = std.text.ascii_lower_str(line)
+                section = if line.len() <= 64 { std.text.ascii_lower_str(line) } else { "[other]" }
                 continue
             }
             let .Ok(pair) = try line.split_once("=") else { continue }
@@ -66,7 +66,7 @@ priv fn profile(root: std.json.DocNode, options: Options) -> Profile fails { Err
             if section == "[general]" && key == "name" && value.len() <= 256 {
                 p.name = value.clone()
             }
-            if section == "[output]" && key == "mode" {
+            if section == "[output]" && key == "mode" && value.len() <= 64 {
                 out_mode = std.text.ascii_lower_str(value)
             }
             if section == "[video]" || section.is_empty() {
@@ -75,7 +75,7 @@ priv fn profile(root: std.json.DocNode, options: Options) -> Profile fails { Err
                     "basecy" if v > 0 && v <= 16384 => { p.height = v; has_h = true },
                     "outputcx" if v > 0 && v <= 16384 => p.output_x = v,
                     "outputcy" if v > 0 && v <= 16384 => p.output_y = v,
-                    "fpstype" => mode = value.clone(),
+                    "fpstype" if value.len() <= 16 => mode = value.clone(),
                     "fpsint" if v > 0 && v <= 240 => fps_int = v,
                     "fpsnum" => num = v,
                     "fpsden" => den = v,
@@ -90,10 +90,10 @@ priv fn profile(root: std.json.DocNode, options: Options) -> Profile fails { Err
             if section == "[simpleoutput]" || section == "[advout]" || section == "[output]" || section.is_empty() {
                 let adv = section == "[advout]"
                 match key {
-                    "recformat2" => {
+                    "recformat2" if value.len() <= 64 => {
                         if adv { adv_fmt = value.clone() } else { simple_fmt = value.clone() }
                     },
-                    "recformat" => {
+                    "recformat" if value.len() <= 64 => {
                         if adv { if adv_fmt.is_empty() { adv_fmt = value.clone() } }
                         else if simple_fmt.is_empty() { simple_fmt = value.clone() }
                     },
@@ -154,7 +154,7 @@ priv fn endpoint(raw: str, stream: bool) -> str {
     let slash = std.num.min(rest.find("/") ?? end, end)
     let auth = rest[0..slash].clone()
     let host = if (try auth.rsplit_once("@")) is .Ok(split) { split.after.clone() } else { auth.clone() }
-    if host.is_empty() { return "" }
+    if host.is_empty() || (stream && host.len() > 260) { return "" }
     for i in 0..host.len() {
         let c = host.byte(i)
         if !std.text.is_ascii_alnum(c) && c != '-' && c != '.' && c != ':' && c != '[' && c != ']' { return "" }
@@ -239,9 +239,9 @@ priv fn write_profile(mut w: std.json.Writer, p: Profile, to_w: u64, to_h: u64, 
         let root = doc.root()
         let s = root.get("settings") ?? root
         if !s.is_object() { fail .InvalidService }
-        let server = endpoint(text(s, "server"), true)
-        let raw_service = text(s, "service")
-        let kind = text(root, "type")
+        let server = endpoint(text_bounded(s, "server", 4096) ?? "", true)
+        let raw_service = text_bounded(s, "service", 256) ?? ""
+        let kind = text_bounded(root, "type", 256) ?? ""
         obs_service = if !raw_service.is_empty() { raw_service.clone() } else if !kind.is_empty() { kind.clone() } else { "rtmp_custom" }
         let service = std.text.ascii_lower_str(raw_service)
         let preset = match service {
@@ -261,4 +261,27 @@ priv fn write_profile(mut w: std.json.Writer, p: Profile, to_w: u64, to_h: u64, 
     }
     w.end_object()
     key
+}
+
+test "profile and service metadata ignore oversized container, service and server fields" {
+    let long_fmt = "x".repeat(200)
+    let long_svc = "s".repeat(400)
+    let long_host = "a".repeat(300)
+    let ini = "[General]\nName=Main\n[SimpleOutput]\nRecFormat2=$long_fmt\n"
+    let svc = "{\"type\":\"$long_svc\",\"settings\":{\"service\":\"$long_svc\",\"server\":\"rtmps://$long_host/live\"}}"
+    let ini_b = std.bytes.of_str(ini)
+    let svc_b = std.bytes.of_str(svc)
+    let col_b = std.bytes.of_str("{\"sources\":[]}")
+    let res = import_collection(col_b.view_of(), Options {
+        basic_ini: .Some(ini_b.view_of()),
+        service_json: .Some(svc_b.view_of()),
+    })?
+    assert res.obs_container.is_empty()
+    assert res.obs_service == "rtmp_custom"
+    let doc = std.json.Doc.parse(res.setup_json)?
+    let st = doc.root().get("stream") ?? doc.root()
+    assert st.get("server").is_none()
+    let long_name = "n".repeat(1025)
+    let big_col = std.bytes.of_str("{\"name\":\"$long_name\",\"sources\":[]}")
+    assert (try import_collection(big_col.view_of(), Options {})) is .Err(.SizeLimit)
 }

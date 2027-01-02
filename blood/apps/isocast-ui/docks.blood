@@ -354,22 +354,63 @@ priv fn gain_drag(m: Model, mut v: ui.View<Msg>, i: u64, up: bool) {
     } }
 }
 
-priv fn mute(m: Model, mut v: ui.View<Msg>, p: Pal, i: u64) {
+/// True when `id` has `audio.follow_scene` enabled and is neither visibly placed
+/// on the main or an independent extra canvas nor receiving delegated ingest audio.
+pub fn mixer_off_scene(m: Model, id: str) -> bool {
+    if id.is_empty() || id == "program" || m.program.is_empty() || !m.raw.is_object() { return false }
+    let raw_sources = rows_of(m.raw, "sources")
+    let .Some(src) = raw_sources.find { r => isocast.proto.text(r, "id", "") == id } else { return false }
+    let audio = isocast.proto.get(src, "audio")
+    if !isocast.proto.flag(audio, "follow_scene", false) { return false }
+    if !(rows_of(m.raw, "scenes").any { sc => isocast.proto.text(sc, "id", "") == m.program }) { return false }
+    let shown = isocast.proto.visible_sources_in_raw(m.raw, m.program, "main")
+    if shown.contains(id) { return false }
+    let can_delegate = !m.covered && isocast.proto.flag(src, "enabled", true) &&
+        !isocast.proto.ingest_audio_muted(src) && isocast.proto.text(audio, "monitor", "off") != "monitor_only"
+    let prog_audio = isocast.proto.strings(isocast.proto.get(isocast.proto.get(isocast.proto.get(m.raw, "recording"), "program"), "audio"))
+    if can_delegate && isocast.proto.ingest_audio_delegated_on(raw_sources.view_of(), prog_audio.view_of(), shown.view_of(), id) {
+        return false
+    }
+    for (_, cid) in independent_canvases(m) {
+        let cshown = isocast.proto.visible_sources_in_raw(m.raw, m.scene_on(cid), cid)
+        if cshown.contains(id) { return false }
+        if can_delegate && isocast.proto.ingest_audio_delegated_on(raw_sources.view_of(), prog_audio.view_of(), cshown.view_of(), id) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn mixer_off_tip(m: Model, mut v: ui.View<Msg>, id: str) {
+    let key = "mixer-off:$id"
+    let shown = m.boardx.tip is .Some(t) && t.key == key
+    let mask = ui.InputMask.of(.Move).with(.Leave)
+    v.on_input_masked(mask) { move e => match e.kind {
+        .Move => if !shown {
+            ui.Reply.Send(.BoardX(.TipHover { key: key.clone(), x: e.rect.x, y: e.rect.y, h: e.rect.h }))
+        } else { .Pass }
+        .Leave => ui.Reply.Send(.BoardX(.TipLeave(key.clone())))
+        _ => .Pass
+    } }
+}
+
+priv fn mute(m: Model, mut v: ui.View<Msg>, p: Pal, i: u64, off: bool) {
     let c = m.channels[i]
     let can_edit = !(m.mode is .Live && m.remote_engine) || far_may_edit(m)
-    symbol_at(mut v, p, "mute", if c.muted { .Muted } else { .Speaker }, if c.muted { p.red_ink } else { p.dim }, can_edit, .Mute(c.id.clone()))
+    let ink = if c.muted { p.red_ink } else if off { p.faint } else { p.dim }
+    symbol_at(mut v, p, "mute", if c.muted { .Muted } else { .Speaker }, ink, can_edit, .Mute(c.id.clone()))
     v.describe_label(if c.muted { "Unmute ${c.name}" } else { "Mute ${c.name}" })
     v.describe_switch(c.muted)
 }
 
 /// A channel's two bars. A native host moves them itself, behind a hole for each.
-priv fn meter(m: Model, mut v: ui.View<Msg>, p: Pal, i: u64, len: f32, thick: f32, up: bool) {
+priv fn meter(m: Model, mut v: ui.View<Msg>, p: Pal, i: u64, len: f32, thick: f32, up: bool, dim: bool) {
     let c = m.channels[i]
     let across = 2.0 * thick + 1.0
     let (w, h): (f32, f32) = if up { (across, len) } else { (len, across) }
     let box = ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, gap: 1.0 }
     if !m.native {
-        if up { v.row("meter", box) { mut v => meter_bars(mut v, p, c, len, thick, up) } } else { v.col("meter", box) { mut v => meter_bars(mut v, p, c, len, thick, up) } }
+        if up { v.row("meter", box) { mut v => meter_bars(mut v, p, c, len, thick, up, dim) } } else { v.col("meter", box) { mut v => meter_bars(mut v, p, c, len, thick, up, dim) } }
         return
     }
     v.stack("meter", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
@@ -381,8 +422,8 @@ priv fn meter(m: Model, mut v: ui.View<Msg>, p: Pal, i: u64, len: f32, thick: f3
     }
 }
 
-priv fn meter_bars(mut v: ui.View<Msg>, p: Pal, c: Channel, len: f32, thick: f32, up: bool) {
-    for (key, db) in [("left", c.level_db), ("right", c.right_db)] { meter_bar(mut v, p, key, len, thick, db, c.peak_db, c.muted, up) }
+priv fn meter_bars(mut v: ui.View<Msg>, p: Pal, c: Channel, len: f32, thick: f32, up: bool, dim: bool) {
+    for (key, db) in [("left", c.level_db), ("right", c.right_db)] { meter_bar(mut v, p, key, len, thick, db, c.peak_db, dim, up) }
 }
 
 /// How many columns `n` lying channels take: more when they'd be too short to read.
@@ -413,33 +454,40 @@ priv fn mixer_rows(m: Model, mut v: ui.View<Msg>, p: Pal, w: f32, h: f32) {
                     if i >= m.channels.len() { continue }
                     let c = m.channels[i]
                     let bus = c.id == "program"
+                    let off = !bus && mixer_off_scene(m, c.id)
+                    let dim = c.muted || off
                     v.row_ix(k, ui.Box { w: .Fixed { pt: cw }, h: .Fill, align: .Center, gap: GAP }) { mut v =>
                         let miss = board_mixer_issue(m, c.id)
                         let nw = if miss.is_some() { std.num.max(name_w - BOARD_ICON_W - 2.0, 12.0) } else { name_w }
                         v.row("who", ui.Box { w: .Fixed { pt: name_w }, align: .Center, gap: 2.0 }) { mut v =>
                             v.col("lbl", ui.Box { w: .Fixed { pt: nw }, justify: .Center }) { mut v =>
-                                one_line(mut v, "name", c.name, nw, body(), if c.muted { p.faint } else { p.ink })
+                                one_line(mut v, "name", c.name, nw, body(), if dim { p.faint } else { p.ink })
                                 if props_not_in_vod(m, c.id, twitch) {
                                     let tag = if v.measure_text("Not in VOD", tiny()) <= nw { "Not in VOD" } else { "No VOD" }
                                     one_line(mut v, "vod", tag, nw, tiny(), p.dim)
                                 }
                             }
-                            if !bus { v.on_click(.PropsX(.OpenSource(c.id.clone()))); v.describe_label("Settings for ${c.name}") }
+                            if !bus {
+                                v.on_click(.PropsX(.OpenSource(c.id.clone())))
+                                if off { mixer_off_tip(m, mut v, c.id) }
+                                v.describe_label(if off { "Settings for ${c.name} (only heard when in the current scene)" } else { "Settings for ${c.name}" })
+                            }
                             if miss is .Some(it) { board_issue_icon(m, mut v, p, "issue", it) }
                         }
                         v.col("strip", ui.Box { w: .Fixed { pt: len }, gap: 2.0 }) { mut v =>
-                            meter(m, mut v, p, i, len, if bus { 5.0 } else { 3.0 }, false)
+                            meter(m, mut v, p, i, len, if bus { 5.0 } else { 3.0 }, false, dim)
+                            if off { mixer_off_tip(m, mut v, c.id) }
                             if !bus {
                                 let can_edit = !(m.mode is .Live && m.remote_engine) || far_may_edit(m)
-                                track_at(mut v, p, "fader", len, fader_t(c.gain_db), !c.muted, can_edit)
+                                track_at(mut v, p, "fader", len, fader_t(c.gain_db), !dim, can_edit)
                                 gain_drag(m, mut v, i, false)
                                 v.describe_label("${c.name} volume")
                                 v.describe_range(c.gain_db, -60.0, 6.0, false, true)
                                 v.describe(0u8, "${fixed1(c.gain_db)} dB")
                             }
                         }
-                        aside(mut v, "db", if !bus { fixed1(c.gain_db) } else { props_bus_db(m, c) }, 34.0, small(), p.dim)
-                        if bus { v.spacer("pad", .Fixed { pt: 22.0 }, .Fixed { pt: 22.0 }) } else { mute(m, mut v, p, i) }
+                        aside(mut v, "db", if !bus { fixed1(c.gain_db) } else { props_bus_db(m, c) }, 34.0, small(), if off { p.faint } else { p.dim })
+                        if bus { v.spacer("pad", .Fixed { pt: 22.0 }, .Fixed { pt: 22.0 }) } else { mute(m, mut v, p, i, off) }
                     }
                     context(mut v, "propsx:mix-menu/${c.id}")
                 }
@@ -458,20 +506,27 @@ priv fn mixer_strips(m: Model, mut v: ui.View<Msg>, p: Pal, w: f32, h: f32) {
         for i in 0..m.channels.len() {
             let c = m.channels[i]
             let bus = c.id == "program"
+            let off = !bus && mixer_off_scene(m, c.id)
+            let dim = c.muted || off
             v.col_ix(i, ui.Box { w: .Fixed { pt: cw }, align: .Center, gap: 4.0 }) { mut v =>
-                centered(mut v, "name", c.name.split(" ")[0], .Fixed { pt: cw }, small_strong(), if c.muted { p.faint } else { p.ink })
-                if !bus { v.on_click(.PropsX(.OpenSource(c.id.clone()))); v.describe_label("Settings for ${c.name}") }
+                centered(mut v, "name", c.name.split(" ")[0], .Fixed { pt: cw }, small_strong(), if dim { p.faint } else { p.ink })
+                if !bus {
+                    v.on_click(.PropsX(.OpenSource(c.id.clone())))
+                    if off { mixer_off_tip(m, mut v, c.id) }
+                    v.describe_label(if off { "Settings for ${c.name} (only heard when in the current scene)" } else { "Settings for ${c.name}" })
+                }
                 v.row("lane", ui.Box { w: .Hug, h: .Fixed { pt: len }, gap: 6.0 }) { mut v =>
                     if !bus {
                         let can_edit = !(m.mode is .Live && m.remote_engine) || far_may_edit(m)
-                        track_up_at(mut v, p, "fader", len, fader_t(c.gain_db), !c.muted, can_edit)
+                        track_up_at(mut v, p, "fader", len, fader_t(c.gain_db), !dim, can_edit)
                         gain_drag(m, mut v, i, true)
                         v.describe_label("${c.name} volume")
                         v.describe_range(c.gain_db, -60.0, 6.0, false, true)
                         v.describe(0u8, "${fixed1(c.gain_db)} dB")
                     }
                     scale_marks(mut v, p, len)
-                    meter(m, mut v, p, i, len, if bus { 8.0 } else { 5.0 }, true)
+                    meter(m, mut v, p, i, len, if bus { 8.0 } else { 5.0 }, true, dim)
+                    if off { mixer_off_tip(m, mut v, c.id) }
                 }
                 if marked {
                     if props_not_in_vod(m, c.id, twitch) {
@@ -479,9 +534,9 @@ priv fn mixer_strips(m: Model, mut v: ui.View<Msg>, p: Pal, w: f32, h: f32) {
                         centered(mut v, "vod", tag, .Fixed { pt: cw }, tiny(), p.dim)
                     } else { v.spacer("vod", .Fixed { pt: cw }, .Fixed { pt: 12.0 }) }
                 }
-                centered(mut v, "db", if !bus { fixed1(c.gain_db) } else { props_bus_db(m, c) }, .Fixed { pt: cw }, small(), p.dim)
+                centered(mut v, "db", if !bus { fixed1(c.gain_db) } else { props_bus_db(m, c) }, .Fixed { pt: cw }, small(), if off { p.faint } else { p.dim })
                 v.row("foot", ui.Box { w: .Hug, h: .Fixed { pt: 22.0 }, align: .Center, gap: 2.0 }) { mut v =>
-                    if !bus { mute(m, mut v, p, i) }
+                    if !bus { mute(m, mut v, p, i, off) }
                     if board_mixer_issue(m, c.id) is .Some(it) { board_issue_icon(m, mut v, p, "issue", it) }
                 }
             }

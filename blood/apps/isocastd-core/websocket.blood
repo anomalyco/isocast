@@ -4,6 +4,9 @@ namespace isocastd_core
 // controllers). Leave room for other addresses when listening on the LAN.
 priv const WS_LIMIT: u64 = 32
 priv const WS_UNAUTH: u64 = 8
+// Brief grace wait when all pre-Identify slots are busy, matching Rust's
+// UNAUTH_WAIT so a burst of parallel clients is not spuriously refused.
+priv const WS_UNAUTH_WAIT_MS: u64 = 250
 priv const WS_SAVED: str = "obs-websocket"
 priv const WS_LOOPBACK: str = "127.0.0.1"
 priv const WS_TURN_BUDGET_US: u64 = 4000
@@ -33,7 +36,7 @@ priv struct WsPeer {
     refusing: bool = false, closing: bool = false, drop: bool = false,
     readable: bool = false, deferred: Vec<u8> = [], write_until: u64 = 0,
     interest: reactor.Interest = .Read, grown_out: bool = false, resume_check: bool = false,
-    pic_epoch: Option<u64> = .None,
+    pic_epoch: Option<u64> = .None, queued_until: u64 = 0,
 }
 
 @derive(Copy)
@@ -124,7 +127,7 @@ priv fn ws_log_refused_origin(mut ws: WebSocketServer, peer: std.sys.SocketAddr,
 
 priv fn ws_count(ws: WebSocketServer) -> u64 {
     let n = 0u64
-    for peer in ws.clients { if !peer.refusing { n += 1 } }
+    for peer in ws.clients { if !peer.refusing && peer.queued_until == 0 { n += 1 } }
     n
 }
 
@@ -136,7 +139,7 @@ priv fn ws_full(ws: WebSocketServer, group: std.sys.IpAddr) -> bool {
     let same = 0u64
     let waiting = 0u64
     for c in ws.clients {
-        if c.refusing { continue }
+        if c.refusing || c.queued_until != 0 || c.drop { continue }
         all += 1
         let unauth = !c.session.identified()
         if unauth { pending += 1 }
@@ -153,6 +156,21 @@ priv fn ws_full(ws: WebSocketServer, group: std.sys.IpAddr) -> bool {
     // cannot starve local controllers.
     all >= WS_LIMIT || pending >= WS_UNAUTH ||
         (!loopback_ip(group) && (lan_all >= WS_LIMIT - 2 || lan_pending >= WS_UNAUTH - 2 || same >= 8 || waiting >= 4))
+}
+
+// True when a peer blocked only by the pre-Identify cap may wait up to
+// WS_UNAUTH_WAIT_MS without exceeding total, LAN or per-address limits.
+priv fn ws_can_queue(ws: WebSocketServer, group: std.sys.IpAddr) -> bool {
+    let all = 0u64
+    let lan_all = 0u64
+    let same = 0u64
+    for c in ws.clients {
+        if c.refusing || c.drop { continue }
+        all += 1
+        if !loopback_ip(c.group) { lan_all += 1 }
+        if c.group == group { same += 1 }
+    }
+    all < WS_LIMIT && (loopback_ip(group) || (lan_all < WS_LIMIT - 2 && same < 8))
 }
 
 priv fn loopback_port(p: std.json.Value, fallback: u16) -> u16 fails { isocast.proto.RpcError } {
@@ -374,19 +392,55 @@ priv fn ws_accept(mut s: Server, io: reactor.Loop, fd: u64) -> bool needs { reac
     let .Ip(addr) = (reactor.Reactor.peer_addr(io, fd) ?? return false) else { return false }
     let group = address_group(addr.ip())
     if !s.ws.settings.auth && !loopback_ip(group) { return false }
-    let refusing = ws_full(s.ws, group)
+    let full = ws_full(s.ws, group)
+    let queued = full && ws_can_queue(s.ws, group)
+    let refusing = full && !queued
     // One bounded HTTP 503 slot, with the same header and write deadlines.
-    if refusing && (s.ws.clients.any { c => c.refusing }) { return false }
+    if refusing && (s.ws.clients.any { c => c.refusing && !c.drop }) { return false }
     let now = micros()/1000
-    let session = obsws.Session.no_password(now, obsws.DEFAULT_LIMIT)
-    if !refusing && s.ws.settings.auth {
-        let password = std.text.from_utf8_slice(s.ws.password.expose()) ?? return false
-        defer std.text.zeroize(mut password)
-        session = obsws.Session.new(password, random_text(), random_text(), now, obsws.DEFAULT_LIMIT) ?? return false
+    let session = if full {
+        obsws.Session.no_password(now, obsws.DEFAULT_LIMIT)
+    } else {
+        ws_open_session(s.ws, now) ?? return false
     }
-    let out = ipc.Outbox.new(262144) ?? return false
-    s.ws.clients.push(WsPeer { fd, peer: addr, group, session, out, refusing })
+    let out = ipc.Outbox.new(if full { 128u32 } else { 262144u32 }) ?? return false
+    let queued_until = if queued { now.saturating_add(WS_UNAUTH_WAIT_MS) } else { 0u64 }
+    s.ws.clients.push(WsPeer { fd, peer: addr, group, session, out, refusing, queued_until })
     true
+}
+
+priv fn ws_open_session(ws: WebSocketServer, now: u64) -> Option<obsws.Session> needs { Host } {
+    if !ws.settings.auth { return .Some(obsws.Session.no_password(now, obsws.DEFAULT_LIMIT)) }
+    let password = std.text.from_utf8_slice(ws.password.expose()) ?? return .None
+    defer std.text.zeroize(mut password)
+    let session = obsws.Session.new(password, random_text(), random_text(), now, obsws.DEFAULT_LIMIT) ?? return .None
+    .Some(session)
+}
+
+priv fn ws_promote_queued(mut ws: WebSocketServer, now: u64) needs { Host } {
+    // Admit loopback waiters ahead of LAN waiters when a pre-Identify slot frees.
+    for want_local in [true, false] {
+        for i in 0..ws.clients.len() {
+            if ws.clients[i].drop || ws.clients[i].queued_until == 0 { continue }
+            if loopback_ip(ws.clients[i].group) != want_local { continue }
+            if !ws_full(ws, ws.clients[i].group) {
+                let .Some(session) = ws_open_session(ws, now) else { ws.clients[i].drop = true; continue }
+                let .Ok(out) = (try ipc.Outbox.new(262144)) else { ws.clients[i].drop = true; continue }
+                ws.clients[i].session = session
+                ws.clients[i].out = out
+                ws.clients[i].queued_until = 0
+                ws.clients[i].resume_check = true
+            } else if now >= ws.clients[i].queued_until {
+                ws.clients[i].queued_until = 0
+                if !(ws.clients.any { c => c.refusing && !c.drop }) {
+                    ws.clients[i].refusing = true
+                    ws.clients[i].resume_check = true
+                } else {
+                    ws.clients[i].drop = true
+                }
+            }
+        }
+    }
 }
 
 priv fn ws_feed(mut s: Server, mut io: reactor.Loop, i: u64, data: [u8], mut turn: WsTurnBudget)
@@ -460,7 +514,7 @@ priv fn ws_read(mut s: Server, mut io: reactor.Loop, i: u64, mut turn: WsTurnBud
     needs { srt.Associations, Worker, secrets.Secrets, Host, reactor.Reactor, std.sys.Fs, mediaio.Storage, std.sys.Stdio } fails { Fault } {
     let now = micros()/1000
     if s.ws.clients[i].write_until != 0 && now >= s.ws.clients[i].write_until { s.ws.clients[i].drop = true }
-    if s.ws.clients[i].drop || s.ws.clients[i].closing { return }
+    if s.ws.clients[i].drop || s.ws.clients[i].closing || s.ws.clients[i].queued_until != 0 { return }
     if ws_peer_waiting(s.ws_bridge, s.ws.clients[i].fd) { return }
     if s.ws.clients[i].session.next_deadline_ms() is .Some(at) && now >= at {
         ws_feed(mut s, mut io, i, [], mut turn)?
@@ -513,6 +567,9 @@ priv fn ws_flush(mut s: Server, mut io: reactor.Loop)
         s.ws.cursor = (start + std.num.max(1u64, visited)) % count
     }
     ws_bridge_flush(mut s, mut io, mut turn, false)?
+    if (s.ws.clients.any { c => c.queued_until != 0 }) {
+        ws_promote_queued(mut s.ws, micros()/1000)
+    }
     let i = 0u64
     while i < s.ws.clients.len() {
         let fd = s.ws.clients[i].fd
@@ -533,7 +590,7 @@ priv fn ws_flush(mut s: Server, mut io: reactor.Loop)
             reactor.Reactor.close_handle(mut io, fd) ?? ()
             let _ = s.ws.clients.swap_remove(i) ?? break
         } else {
-            let waiting = ws_peer_waiting(s.ws_bridge, fd)
+            let waiting = s.ws.clients[i].queued_until != 0 || ws_peer_waiting(s.ws_bridge, fd)
             let want = if !drained { reactor.Interest.Write }
                 else if waiting { reactor.Interest.None }
                 else { reactor.Interest.Read }
@@ -661,4 +718,51 @@ test "WebSocket admission reserves loopback pending and total headroom" {
         ws.clients.push(WsPeer { fd: i+20, peer: sock_l, group: local, session: obsws.Session.no_password(0, obsws.DEFAULT_LIMIT), out: ipc.Outbox.new(64)? })
     }
     assert ws_full(ws, local)
+}
+
+test "WebSocket pre-Identify grace queue bounds bursts, promotes loopback first and expires" {
+    provide { Host.Disabled } {
+        let ws = WebSocketServer {}
+        ws.settings.auth = false
+        let local = address_group(std.sys.IpAddr.parse("127.0.0.1")?)
+        let lan = address_group(std.sys.IpAddr.parse("10.0.0.2")?)
+        let sock_l = std.sys.SocketAddr.from_ip(local, 51000)
+        let sock_a = std.sys.SocketAddr.from_ip(lan, 51001)
+        // Fill all 8 active pre-Identify slots with loopback peers.
+        for i in 0..WS_UNAUTH {
+            ws.clients.push(WsPeer { fd: i+1, peer: sock_l, group: local, session: obsws.Session.no_password(100, obsws.DEFAULT_LIMIT), out: ipc.Outbox.new(64)? })
+        }
+        assert ws_full(ws, local) && ws_can_queue(ws, local) && ws_can_queue(ws, lan)
+        // Queue one LAN waiter, then two loopback waiters, all due at 100 + 250.
+        ws.clients.push(WsPeer { fd: 100, peer: sock_a, group: lan, session: obsws.Session.no_password(100, obsws.DEFAULT_LIMIT), out: ipc.Outbox.new(128)?, queued_until: 350 })
+        ws.clients.push(WsPeer { fd: 101, peer: sock_l, group: local, session: obsws.Session.no_password(100, obsws.DEFAULT_LIMIT), out: ipc.Outbox.new(128)?, queued_until: 350 })
+        ws.clients.push(WsPeer { fd: 102, peer: sock_l, group: local, session: obsws.Session.no_password(100, obsws.DEFAULT_LIMIT), out: ipc.Outbox.new(128)?, queued_until: 350 })
+        assert ws_count(ws) == WS_UNAUTH
+        // Before the deadline with no free slot, all three stay queued.
+        ws_promote_queued(mut ws, 200)
+        assert ws.clients[8].queued_until == 350 && ws.clients[9].queued_until == 350 && ws.clients[10].queued_until == 350
+        // Free one slot: loopback waiter (fd 101) is promoted ahead of LAN (fd 100).
+        ws.clients[0].drop = true
+        ws_promote_queued(mut ws, 210)
+        assert ws.clients[9].queued_until == 0 && ws.clients[9].resume_check && !ws.clients[9].refusing
+        assert ws.clients[8].queued_until == 350 && ws.clients[10].queued_until == 350
+        // At the deadline, one remaining waiter takes the single 503 slot and the other drops.
+        ws_promote_queued(mut ws, 350)
+        assert ws.clients[10].refusing && ws.clients[10].resume_check && !ws.clients[10].drop
+        assert ws.clients[8].drop && !ws.clients[8].refusing
+        // Total cap stops queueing at WS_LIMIT.
+        let full_ws = WebSocketServer {}
+        for i in 0..WS_LIMIT {
+            let q = if i >= WS_UNAUTH { 350u64 } else { 0u64 }
+            full_ws.clients.push(WsPeer { fd: i+1, peer: sock_l, group: local, session: obsws.Session.no_password(100, obsws.DEFAULT_LIMIT), out: ipc.Outbox.new(64)?, queued_until: q })
+        }
+        assert !ws_can_queue(full_ws, local)
+        // Per-address LAN cap (8) counts queued sockets too.
+        let lan_ws = WebSocketServer {}
+        for i in 0..8u64 {
+            let q = if i >= 4 { 350u64 } else { 0u64 }
+            lan_ws.clients.push(WsPeer { fd: i+1, peer: sock_a, group: lan, session: obsws.Session.no_password(100, obsws.DEFAULT_LIMIT), out: ipc.Outbox.new(64)?, queued_until: q })
+        }
+        assert !ws_can_queue(lan_ws, lan) && ws_can_queue(lan_ws, local)
+    }
 }

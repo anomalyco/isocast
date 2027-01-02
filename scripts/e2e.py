@@ -154,6 +154,7 @@ SCENARIOS = (
     "oracle_record",
     "oracle_scenes",
     "oracle_temporal_transitions",
+    "oracle_temporal",
     "oracle_wgsl_temporal",
     "oracle_takes",
     "oracle_masks",
@@ -5770,7 +5771,7 @@ ORACLE_LEVELS = (24, 232)
 ORACLE_TAGS = {"a": 1, "b": 2, "c": 3, "m": 4}
 ORACLE_MARKERS = [600 + 200 * k for k in range(8)]
 ORACLE_SCENARIOS = ("oracle_record", "oracle_scenes", "oracle_temporal_transitions",
-                    "oracle_wgsl_temporal", "oracle_takes", "oracle_masks", "oracle_canvases",
+                    "oracle_temporal", "oracle_wgsl_temporal", "oracle_takes", "oracle_masks", "oracle_canvases",
                     "oracle_replay", "oracle_governor")
 # The lanes' suite while they work (about 3 minutes on the VM, --hosted).
 QUICK = ("oracle_record", "oracle_scenes", "oracle_takes", "oracle_masks")
@@ -6908,6 +6909,162 @@ def scenario_oracle_temporal_transitions(e, cfg, evidence):
     )
 
 
+def scenario_oracle_temporal(e, cfg, evidence):
+    """End-to-end verification of the opt-in temporal frame ring buffer on real
+    decoded program frames and real ISO media (no WGSL shaders):
+      (a) opt-in `history_frames = 180` on a time-varying oracle source: scene
+          with left = live 1.0x, right = delay_ms=500 + speed=0.5 -> right tile
+          shows an earlier frame and advances slower than left while ISO stays
+          untouched with 0 dropped frames (non-hosted);
+      (b) `freeze = true` holds the frozen pixel region constant across multiple
+          recorded ticks while the live side keeps changing."""
+    w, h, fps = (cfg["canvas"][k] for k in ("width", "height", "fps"))
+    cfg, _count = oracle_base(e.root, cfg, {"a": ("a", False, 1)}, fps)
+    cfg["sources"][0]["history_frames"] = 180
+    cfg["recording"]["program"]["audio"] = ["a"]
+    cfg["recording"]["iso"].update(enabled=True, sources=["a"], audio=["a"])
+    cfg["transition"] = {"kind": "cut"}
+
+    left_rect = (0.02, 0.14, 0.46, 0.72)
+    right_rect = (0.52, 0.14, 0.46, 0.72)
+    full_rect = (0.0, 0.0, 1.0, 1.0)
+
+    cfg["scenes"] = [
+        {
+            "id": "warmup",
+            "name": "warmup",
+            "items": [item("a", full_rect, (w, h), id="warm-a")],
+        },
+        {
+            "id": "temporal-split",
+            "name": "temporal-split",
+            "items": [
+                item("a", left_rect, (w, h), id="live-a"),
+                item("a", right_rect, (w, h), id="slomo-a",
+                     temporal={"delay_ms": 500, "speed": 0.5}),
+            ],
+        },
+        {
+            "id": "temporal-freeze",
+            "name": "temporal-freeze",
+            "items": [
+                item("a", left_rect, (w, h), id="live-fz"),
+                item("a", right_rect, (w, h), id="frozen-a",
+                     temporal={"freeze": True}),
+            ],
+        },
+    ]
+
+    e.apply(cfg)
+    start = e.rpc("start", {})
+    # Warm up source `a`'s ring buffer past 0.9 s so > 500 ms of history exists
+    # before activating the delayed slow-mo split scene.
+    until(lambda: (e.rpc("status").get("live") or {}).get("elapsed_seconds", -1) >= 0.95,
+          seconds=15, description="recording live past 0.95 s warmup")
+
+    # (a) Delayed + 0.5x slow-mo split alongside live 1.0x.
+    sw_split = e.rpc("switch_scene", {"scene": "temporal-split", "transition": {"kind": "cut"}})
+    time.sleep(1.50)
+
+    # (b) Freeze = true holding the frozen tile constant while live advances.
+    sw_freeze = e.rpc("switch_scene", {"scene": "temporal-freeze", "transition": {"kind": "cut"}})
+    time.sleep(1.00)
+
+    sw_end = e.rpc("switch_scene", {"scene": "warmup", "transition": {"kind": "cut"}})
+    time.sleep(0.20)
+
+    e.rpc("stop")
+    path = Path(start["manifest"])
+    manifest = until(lambda: finished(path), description="temporal take")
+    evidence["files"] = check_take(path, manifest, expected_sources=["program", "a"], evidence=evidence)
+
+    program, pf = manifest_file(path, manifest, "program")
+    iso_a, iso_f = manifest_file(path, manifest, "a")
+    late_sec = pf.get("start_offset_seconds") or 0.0
+    if not loss_limit(evidence):
+        require(pf.get("dropped_frames") == 0 and iso_f.get("dropped_frames") == 0,
+                f"expected 0 dropped frames on program/ISO: program={pf.get('dropped_frames')}, "
+                f"iso={iso_f.get('dropped_frames')}")
+
+    # Verify ISO file decodes advancing oracle frames untouched by temporal playback.
+    iso_full = [dict(r, name="a") for r in oracle_regions([("a", full_rect)])]
+    iso_decoded = oracle_decode(iso_a, iso_full, fps)
+    iso_ids = [row["a"][2] for _, _, row in iso_decoded
+               if row["a"][0] == "id" and row["a"][1] == ORACLE_TAGS["a"]]
+    require(len(iso_ids) >= fps and iso_ids[-1] > iso_ids[0],
+            f"ISO file did not decode advancing oracle frames: count={len(iso_ids)}")
+
+    w2, h2, frames = gray_frames(program, side=960)
+    timed = [(pts + late_sec, pixels) for pts, pixels in frames]
+    reg_left = oracle_regions([("a", left_rect)])[0]
+    reg_right = oracle_regions([("a", right_rect)])[0]
+
+    # (a) Verify left = live 1.0x vs right = delay_ms=500, speed=0.5.
+    t_split_start = sw_split["time_seconds"] + 0.12
+    t_split_end = sw_freeze["time_seconds"] - 0.08
+    split_pairs = []
+    for t, px in timed:
+        if not (t_split_start <= t <= t_split_end):
+            continue
+        gl = oracle_read(px, w2, h2, reg_left)
+        gr = oracle_read(px, w2, h2, reg_right)
+        if (gl[0] == "id" and gl[1] == ORACLE_TAGS["a"]
+                and gr[0] == "id" and gr[1] == ORACLE_TAGS["a"]):
+            split_pairs.append((t, gl[2], gr[2]))
+    require(len(split_pairs) >= 10,
+            f"temporal_split: too few decoded paired frames: {len(split_pairs)}")
+    lags = [live_id - slomo_id for _, live_id, slomo_id in split_pairs]
+    require(min(lags) >= max(4, round(0.25 * fps)),
+            f"temporal_split: right tile did not trail live tile enough: min_lag={min(lags)}, pairs={split_pairs[:8]}")
+    live_span = split_pairs[-1][1] - split_pairs[0][1]
+    slomo_span = split_pairs[-1][2] - split_pairs[0][2]
+    require(live_span >= max(10, round(0.6 * fps)),
+            f"temporal_split: live side did not advance enough: span={live_span}")
+    require(slomo_span >= 3,
+            f"temporal_split: 0.5x tile did not advance: span={slomo_span}, pairs={split_pairs[:8]}")
+    speed_ratio = slomo_span / live_span
+    require(0.25 <= speed_ratio <= 0.75,
+            f"temporal_split: expected ~0.5x advance ratio, got {speed_ratio:.3f} "
+            f"(slomo_span={slomo_span}, live_span={live_span})")
+
+    # (b) Verify `freeze = true` holds right tile constant while live advances.
+    t_fz_start = sw_freeze["time_seconds"] + 0.12
+    t_fz_end = sw_end["time_seconds"] - 0.08
+    fz_live, fz_held = [], []
+    for t, px in timed:
+        if not (t_fz_start <= t <= t_fz_end):
+            continue
+        gl = oracle_read(px, w2, h2, reg_left)
+        gr = oracle_read(px, w2, h2, reg_right)
+        if gl[0] == "id" and gl[1] == ORACLE_TAGS["a"]:
+            fz_live.append(gl[2])
+        if gr[0] == "id" and gr[1] == ORACLE_TAGS["a"]:
+            fz_held.append(gr[2])
+    require(len(fz_live) >= 6 and len(set(fz_live)) >= 6 and fz_live[-1] > fz_live[0],
+            f"temporal_freeze: live side did not keep advancing: {fz_live}")
+    require(len(fz_held) >= 6,
+            f"temporal_freeze: frozen side unreadable: {fz_held}")
+    require(len(set(fz_held)) == 1,
+            f"temporal_freeze: frozen side changed across ticks: {fz_held}")
+
+    evidence.update(
+        temporal_split={
+            "pairs": len(split_pairs),
+            "min_lag_frames": min(lags),
+            "max_lag_frames": max(lags),
+            "live_span": live_span,
+            "slomo_span": slomo_span,
+            "speed_ratio": round(speed_ratio, 3),
+        },
+        temporal_freeze={
+            "live_range": [fz_live[0], fz_live[-1]],
+            "frozen_frame": fz_held[0],
+            "frozen_samples": len(fz_held),
+        },
+        iso_decoded_frames=len(iso_ids),
+    )
+
+
 def scenario_oracle_wgsl_temporal(e, cfg, evidence):
     """End-to-end verification of WGSL Shader ABI 1 + opt-in temporal frame ring
     buffer on real decoded program frames, real ISO media, and `session.json`:
@@ -7099,14 +7256,8 @@ def scenario_oracle_wgsl_temporal(e, cfg, evidence):
     until(lambda: (e.rpc("status").get("live") or {}).get("elapsed_seconds", -1) >= 0.95,
           seconds=15, description="recording live past 0.95 s warmup")
 
-    # (a) Delayed + 0.5x slow-mo split alongside live 1.0x.
-    sw_split = e.rpc("switch_scene", {"scene": "temporal-split", "transition": {"kind": "cut"}})
-    time.sleep(1.50)
-
-    # (b) Freeze = true holding the frozen tile constant while live advances.
-    sw_freeze = e.rpc("switch_scene", {"scene": "temporal-freeze", "transition": {"kind": "cut"}})
-    time.sleep(1.00)
-
+    # Temporal ring-buffer checks (a) and (b) live in scenario_oracle_temporal
+    # so they also run on engines without WGSL shader support.
     # (c) Custom WGSL invert source filter side-by-side with unfiltered control.
     sw_invert = e.rpc("switch_scene", {"scene": "shader-invert", "transition": {"kind": "cut"}})
     time.sleep(0.65)
@@ -7192,56 +7343,6 @@ def scenario_oracle_wgsl_temporal(e, cfg, evidence):
     w2, h2, frames = gray_frames(program, side=960)
     timed = [(pts + late_sec, pixels) for pts, pixels in frames]
 
-    # (a) Verify left = live 1.0x vs right = delay_ms=500, speed=0.5.
-    reg_left = oracle_regions([("a", left_rect)])[0]
-    reg_right = oracle_regions([("a", right_rect)])[0]
-    t_split_start = sw_split["time_seconds"] + 0.12
-    t_split_end = sw_freeze["time_seconds"] - 0.08
-    split_pairs = []
-    for t, px in timed:
-        if not (t_split_start <= t <= t_split_end):
-            continue
-        gl = oracle_read(px, w2, h2, reg_left)
-        gr = oracle_read(px, w2, h2, reg_right)
-        if (gl[0] == "id" and gl[1] == ORACLE_TAGS["a"]
-                and gr[0] == "id" and gr[1] == ORACLE_TAGS["a"]):
-            split_pairs.append((t, gl[2], gr[2]))
-    require(len(split_pairs) >= 10,
-            f"temporal_split: too few decoded paired frames: {len(split_pairs)}")
-    lags = [live_id - slomo_id for _, live_id, slomo_id in split_pairs]
-    require(min(lags) >= max(4, round(0.25 * fps)),
-            f"temporal_split: right tile did not trail live tile enough: min_lag={min(lags)}, pairs={split_pairs[:8]}")
-    live_span = split_pairs[-1][1] - split_pairs[0][1]
-    slomo_span = split_pairs[-1][2] - split_pairs[0][2]
-    require(live_span >= max(10, round(0.6 * fps)),
-            f"temporal_split: live side did not advance enough: span={live_span}")
-    require(slomo_span >= 3,
-            f"temporal_split: 0.5x tile did not advance: span={slomo_span}, pairs={split_pairs[:8]}")
-    speed_ratio = slomo_span / live_span
-    require(0.25 <= speed_ratio <= 0.75,
-            f"temporal_split: expected ~0.5x advance ratio, got {speed_ratio:.3f} "
-            f"(slomo_span={slomo_span}, live_span={live_span})")
-
-    # (b) Verify `freeze = true` holds right tile constant while live advances.
-    t_fz_start = sw_freeze["time_seconds"] + 0.12
-    t_fz_end = sw_invert["time_seconds"] - 0.08
-    fz_live, fz_held = [], []
-    for t, px in timed:
-        if not (t_fz_start <= t <= t_fz_end):
-            continue
-        gl = oracle_read(px, w2, h2, reg_left)
-        gr = oracle_read(px, w2, h2, reg_right)
-        if gl[0] == "id" and gl[1] == ORACLE_TAGS["a"]:
-            fz_live.append(gl[2])
-        if gr[0] == "id" and gr[1] == ORACLE_TAGS["a"]:
-            fz_held.append(gr[2])
-    require(len(fz_live) >= 6 and len(set(fz_live)) >= 6 and fz_live[-1] > fz_live[0],
-            f"temporal_freeze: live side did not keep advancing: {fz_live}")
-    require(len(fz_held) >= 6,
-            f"temporal_freeze: frozen side unreadable: {fz_held}")
-    require(len(set(fz_held)) == 1,
-            f"temporal_freeze: frozen side changed across ticks: {fz_held}")
-
     # Helper to decode a single RGB24 frame at timeline time `t_timeline`.
     def rgb_mean_region(t_timeline, rect):
         t_file = max(0.0, t_timeline - late_sec)
@@ -7323,19 +7424,6 @@ def scenario_oracle_wgsl_temporal(e, cfg, evidence):
             f"nested infinite-loop shader did not output guarded red [~255,0,0]: got {inf_rgb}")
 
     evidence.update(
-        temporal_split={
-            "pairs": len(split_pairs),
-            "min_lag_frames": min(lags),
-            "max_lag_frames": max(lags),
-            "live_span": live_span,
-            "slomo_span": slomo_span,
-            "speed_ratio": round(speed_ratio, 3),
-        },
-        temporal_freeze={
-            "live_range": [fz_live[0], fz_live[-1]],
-            "frozen_frame": fz_held[0],
-            "frozen_samples": len(fz_held),
-        },
         wgsl_invert={
             "ref_rgb": [round(v, 1) for v in ref_rgb],
             "inv_rgb": [round(v, 1) for v in inv_rgb],
@@ -9592,13 +9680,33 @@ def scenario_linux_record(e, cfg, evidence):
 
 
 def discovery_without_bus(e):
-    """`isocast engines --discover` with no reachable system bus fails at
-    once with the connect-by-address hint, well before its 5 s listen."""
+    """`isocast engines --discover` with no reachable system bus: the Rust
+    CLI (Avahi over D-Bus) fails at once with the connect-by-address hint,
+    while the Blood CLI (direct UDP multicast mDNS) completes its short listen
+    without needing D-Bus."""
     cli = os.environ.get("ISOCAST_E2E_CLI")
     if not cli or not Path(cli).is_file():
         return "skipped: no isocast CLI"
     env = dict(e.env, DBUS_SYSTEM_BUS_ADDRESS="unix:path=/nonexistent",
                ISOCAST_REMOTE_CLIENT=str(e.root / "discovery-client.json"))
+    ver = subprocess.run([cli, "--version"], env=env, cwd=str(e.root),
+                         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+    require(ver.returncode == 0, f"isocast --version failed ({ver.returncode}): {ver.stderr.strip()[-200:]}")
+    # Detect Avahi/D-Bus discovery from the CLI binary rather than --version text,
+    # so renaming `isocast-ctl` to `isocast` at cutover keeps selecting the mDNS branch.
+    uses_avahi = b"org.freedesktop.Avahi.ServiceBrowser" in Path(cli).read_bytes()
+    if not uses_avahi:
+        started = time.monotonic()
+        try:
+            out = subprocess.run([cli, "engines", "--discover", "--timeout", "1"], env=env, cwd=str(e.root),
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=4.0)
+        except subprocess.TimeoutExpired as exc:
+            raise Failure("mDNS discovery without a system bus hung past 4 s") from exc
+        seconds = round(time.monotonic() - started, 3)
+        require("panicked" not in out.stderr, f"discovery without a system bus panicked: {out.stderr.strip()[-400:]}")
+        require(out.returncode == 0,
+                f"mDNS discovery without a system bus failed ({out.returncode}): {out.stderr.strip()[-400:]}")
+        return {"mode": "mdns", "exit": out.returncode, "seconds": seconds}
     started = time.monotonic()
     try:
         out = subprocess.run([cli, "engines", "--discover", "--timeout", "5"], env=env, cwd=str(e.root),
@@ -12598,6 +12706,8 @@ def pre_engine_skip(name, caps):
         return WINDOWS_ONLY_SKIPS[name]
     if not LINUX and name in LINUX_ONLY_SKIPS:
         return LINUX_ONLY_SKIPS[name]
+    if LINUX and name == "plugin_files":
+        return "process plugins are not supported on Linux (no process sandbox)"
     if name == "oracle_governor" and (LINUX or caps.get("virtual_machine") or caps.get("hosted") or not caps.get("hevc")):
         return "needs a test Mac's encoders under real pressure (not a VM or hosted runner)"
     return None
