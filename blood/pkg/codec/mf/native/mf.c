@@ -20,13 +20,13 @@ enum { AAC, AVC, HEVC, AV1, SESSIONS = 32, DEPTH = 128, PACKETS = 2048, PCM = 12
 enum { MF_BANK = 0x4d46, PCM_BANK = 0x4d50, TICKS = 141120000, MAX_BYTES = 67108864 };
 typedef struct {
     uint32_t codec, rate, channels, width, height, num, den, profile, level, keyint;
-    uint32_t mode, kbps, peak, quality, speed, low_latency;
+    uint32_t mode, kbps, peak, quality, speed, low_latency, bit_depth;
 } Settings;
 typedef struct {
     uint64_t token, length;
     int64_t pts, dts, duration;
     uint64_t epoch;
-    uint32_t kind, track, codec;
+    uint32_t kind, track, codec, bit_depth;
 } Output;
 typedef struct { int64_t pts, duration; uint64_t epoch; uint32_t track; } Stamp;
 typedef struct { uint32_t gen; BYTE *data; Output out; bool leased; } Packet;
@@ -45,7 +45,7 @@ typedef struct {
     IMFDXGIDeviceManager *manager;
     MFT_OUTPUT_STREAM_INFO stream;
     DWORD input, output;
-    bool pinned, hw, force, header, started, drained, fault, draining;
+    bool pinned, hw, force, header, started, drained, fault, draining, streaming;
     uint32_t credits, samples, track;
     uint64_t epoch, units;
     int64_t start, next;
@@ -58,6 +58,7 @@ typedef struct {
 } Session;
 
 static SRWLOCK guard = SRWLOCK_INIT;
+static SRWLOCK probe_lock = SRWLOCK_INIT;
 static Session *sessions[SESSIONS];
 static uint32_t generations[SESSIONS];
 static Packet packets[PACKETS];
@@ -65,10 +66,16 @@ static Block blocks[PCM];
 static CO_MTA_USAGE_COOKIE apartment;
 static HMODULE platform, foundation;
 static bool initialized;
+static LONG mf_ready, probe_ready;
+static uint32_t probe_mask;
 static HRESULT (WINAPI *api_MFStartup)(ULONG, DWORD);
 static HRESULT (WINAPI *api_MFShutdown)(void);
 static HRESULT (WINAPI *api_MFTEnumEx)(GUID, UINT32, const MFT_REGISTER_TYPE_INFO *,
                                        const MFT_REGISTER_TYPE_INFO *, IMFActivate ***, UINT32 *);
+static HRESULT (WINAPI *api_MFTEnum2)(GUID, UINT32, const MFT_REGISTER_TYPE_INFO *,
+                                      const MFT_REGISTER_TYPE_INFO *, IMFAttributes *,
+                                      IMFActivate ***, UINT32 *);
+static HRESULT (WINAPI *api_MFCreateAttributes)(IMFAttributes **, UINT32);
 static HRESULT (WINAPI *api_MFCreateMediaType)(IMFMediaType **);
 static HRESULT (WINAPI *api_MFCreateSample)(IMFSample **);
 static HRESULT (WINAPI *api_MFCreateMemoryBuffer)(DWORD, IMFMediaBuffer **);
@@ -85,6 +92,8 @@ static bool load(void) {
     LOAD(MFStartup);
     LOAD(MFShutdown);
     LOAD(MFTEnumEx);
+    LOAD(MFTEnum2);
+    LOAD(MFCreateAttributes);
     LOAD(MFCreateMediaType);
     LOAD(MFCreateSample);
     LOAD(MFCreateMemoryBuffer);
@@ -109,6 +118,7 @@ static void shutdown_platform(void) {
     FreeLibrary(foundation);
     FreeLibrary(platform);
     initialized = false;
+    InterlockedExchange(&mf_ready, 0);
 }
 
 static bool start(void) {
@@ -124,6 +134,7 @@ static bool start(void) {
             platform = foundation = NULL;
             return false;
         }
+        InterlockedExchange(&mf_ready, 1);
     }
     return true;
 }
@@ -135,35 +146,102 @@ static const GUID *subtype(unsigned codec) {
     return types[codec];
 }
 
-static UINT32 enumerate(unsigned codec, bool hw, IMFActivate ***items) {
-    MFT_REGISTER_TYPE_INFO filter = {codec ? MFMediaType_Video : MFMediaType_Audio, *subtype(codec)};
-    UINT32 n = 0;
-    *items = NULL;
-    UINT32 flags = hw ? MFT_ENUM_FLAG_HARDWARE : MFT_ENUM_FLAG_SYNCMFT;
-    if (FAILED(api_MFTEnumEx(codec ? MFT_CATEGORY_VIDEO_ENCODER : MFT_CATEGORY_AUDIO_ENCODER,
-                             flags | MFT_ENUM_FLAG_SORTANDFILTER, NULL, &filter, items, &n))) return 0;
-    return n;
-}
-
 static void free_list(IMFActivate **items, UINT32 n) {
     for (UINT32 j = 0; j < n; ++j) IMFActivate_Release(items[j]);
     CoTaskMemFree(items);
 }
 
-uint32_t blood_mf_probe(void) {
-    uint32_t mask = 0;
-    AcquireSRWLockExclusive(&guard);
-    if (start()) {
-        for (unsigned codec = AAC; codec <= AV1; ++codec) {
-            for (int hw = codec != AAC; hw >= 0; --hw) {
-                IMFActivate **items;
-                UINT32 n = enumerate(codec, hw != 0, &items);
-                if (n) mask |= (1u << codec) << (hw * 8);
-                free_list(items, n);
+static void pin_once(bool *pinned) {
+    if (!pinned || *pinned) return;
+    ID3D11Device *dev = NULL;
+    ID3D11DeviceContext *ctx = NULL;
+    if (blood_dxgi_acquire(0, &dev, &ctx) == 0) *pinned = true;
+}
+
+static UINT32 enumerate(unsigned codec, bool hw, IMFActivate ***items, bool *pinned) {
+    MFT_REGISTER_TYPE_INFO filter = {codec ? MFMediaType_Video : MFMediaType_Audio, *subtype(codec)};
+    UINT32 n = 0;
+    *items = NULL;
+    UINT32 flags = hw ? MFT_ENUM_FLAG_HARDWARE
+        : (codec ? (MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_LOCALMFT)
+                 : MFT_ENUM_FLAG_SYNCMFT);
+    GUID category = codec ? MFT_CATEGORY_VIDEO_ENCODER : MFT_CATEGORY_AUDIO_ENCODER;
+    if (FAILED(api_MFTEnumEx(category, flags | MFT_ENUM_FLAG_SORTANDFILTER, NULL, &filter, items, &n))) return 0;
+    /* Scope hardware video MFTs to the shared D3D11 adapter on multi-GPU hosts.
+     * Only pin/query the adapter LUID when at least one hardware MFT exists so
+     * GPU-less probes avoid creating a throwaway WARP device. */
+    if (n && hw && codec && api_MFTEnum2 && api_MFCreateAttributes) {
+        static const GUID adapter_luid_key = {0x1d39518c,0xe220,0x4da8,{0xa0,0x7f,0xba,0x17,0x25,0x52,0xd6,0xb1}};
+        pin_once(pinned);
+        uint64_t luid = blood_dxgi_adapter_luid();
+        if (luid) {
+            IMFAttributes *attrs = NULL;
+            UINT8 raw[8];
+            for (unsigned k = 0; k < 8; ++k) raw[k] = (UINT8)(luid >> (k * 8));
+            if (SUCCEEDED(api_MFCreateAttributes(&attrs, 1))) {
+                IMFActivate **filtered = NULL;
+                UINT32 fn = 0;
+                if (SUCCEEDED(IMFAttributes_SetBlob(attrs, &adapter_luid_key, raw, sizeof raw)) &&
+                    SUCCEEDED(api_MFTEnum2(category, flags | MFT_ENUM_FLAG_SORTANDFILTER,
+                                           NULL, &filter, attrs, &filtered, &fn))) {
+                    free_list(*items, n);
+                    *items = filtered;
+                    n = fn;
+                }
+                IMFAttributes_Release(attrs);
             }
         }
     }
-    ReleaseSRWLockExclusive(&guard);
+    return n;
+}
+
+static bool hevc10_candidate(IMFActivate *a, bool hw);
+
+/* Cached once per process outside the session guard so repeated status and
+ * start checks never stall behind active encodes/drains or recreate D3D11. */
+uint32_t blood_mf_probe(void) {
+    if (InterlockedCompareExchange(&probe_ready, 0, 0)) return probe_mask;
+    AcquireSRWLockExclusive(&probe_lock);
+    if (InterlockedCompareExchange(&probe_ready, 0, 0)) {
+        uint32_t cached = probe_mask;
+        ReleaseSRWLockExclusive(&probe_lock);
+        return cached;
+    }
+    bool ok = InterlockedCompareExchange(&mf_ready, 0, 0) != 0;
+    if (!ok) {
+        AcquireSRWLockExclusive(&guard);
+        ok = start();
+        ReleaseSRWLockExclusive(&guard);
+    }
+    uint32_t mask = 0;
+    if (ok) {
+        bool pinned = false;
+        for (unsigned codec = AAC; codec <= AV1; ++codec) {
+            for (int hw = codec != AAC; hw >= 0; --hw) {
+                IMFActivate **items;
+                UINT32 n = enumerate(codec, hw != 0, &items, &pinned);
+                if (n) {
+                    mask |= (1u << codec) << (hw * 8);
+                    if (codec == HEVC) {
+                        if (hw) pin_once(&pinned);
+                        if (!hw || blood_dxgi_native_format(DXGI_FORMAT_P010)) {
+                            for (UINT32 j = 0; j < n; ++j) {
+                                if (hevc10_candidate(items[j], hw != 0)) {
+                                    mask |= (1u << 4) << (hw * 8);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                free_list(items, n);
+            }
+        }
+        if (pinned) blood_dxgi_release();
+        probe_mask = mask;
+        InterlockedExchange(&probe_ready, 1);
+    }
+    ReleaseSRWLockExclusive(&probe_lock);
     return mask;
 }
 
@@ -246,7 +324,7 @@ static bool enqueue(Session *s, const BYTE *ptr, size_t n, Stamp m, uint32_t kin
         if (!p->data) return false;
         memcpy(p->data, ptr, n);
         p->out = (Output){token(MF_BANK, i, ++p->gen), n, m.pts, m.pts,
-                          kind == 3 ? 0 : m.duration, m.epoch, kind, m.track, s->cfg.codec};
+                          kind == 3 ? 0 : m.duration, m.epoch, kind, m.track, s->cfg.codec, s->cfg.bit_depth};
         s->queue[(s->head + s->count++) % DEPTH] = p;
         return true;
     }
@@ -346,7 +424,8 @@ static bool controls(Session *s) {
         !set_value(s, &CODECAPI_AVEncCommonMaxBitRate, c.peak * 1000, false)) return false;
     if (c.mode == eAVEncCommonRateControlMode_Quality &&
         !set_value(s, &CODECAPI_AVEncCommonQuality, c.quality, false)) return false;
-    set_value(s, &CODECAPI_AVEncCommonMeanBitRate, c.kbps * 1000, false);
+    if (c.mode != eAVEncCommonRateControlMode_Quality)
+        set_value(s, &CODECAPI_AVEncCommonMeanBitRate, c.kbps * 1000, false);
     set_value(s, &CODECAPI_AVEncMPVGOPSize, c.keyint, false);
     set_value(s, &CODECAPI_AVEncMPVDefaultBPictureCount, 0, false);
     set_value(s, &CODECAPI_AVEncCommonQualityVsSpeed, c.speed, false);
@@ -364,10 +443,13 @@ static bool configure_type(Session *s, bool output) {
     bool ok = false;
 #define ATTR(k,v) if (FAILED(IMFMediaType_SetUINT32(mt, &MF_MT_##k, (v)))) goto done
 #define PAIR(k,x,y) if (FAILED(IMFMediaType_SetUINT64(mt, &MF_MT_##k, ((UINT64)(x) << 32) | (y)))) goto done
+    bool ten = c.codec == HEVC && c.bit_depth == 10;
     const GUID *major = c.codec ? &MFMediaType_Video : &MFMediaType_Audio;
-    const GUID *format = output ? subtype(c.codec) : (c.codec ? &MFVideoFormat_NV12 : &MFAudioFormat_PCM);
+    const GUID *format = output ? subtype(c.codec)
+        : (c.codec ? (ten ? &MFVideoFormat_P010 : &MFVideoFormat_NV12) : &MFAudioFormat_PCM);
     if (FAILED(IMFMediaType_SetGUID(mt, &MF_MT_MAJOR_TYPE, major)) ||
         FAILED(IMFMediaType_SetGUID(mt, &MF_MT_SUBTYPE, format))) goto done;
+    bool omit_bitrate = false;
     if (c.codec == AAC) {
         ATTR(AUDIO_NUM_CHANNELS, c.channels);
         ATTR(AUDIO_SAMPLES_PER_SECOND, c.rate);
@@ -389,17 +471,31 @@ static bool configure_type(Session *s, bool output) {
         ATTR(YUV_MATRIX, MFVideoTransferMatrix_BT709);
         ATTR(VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
         if (output) {
-            ATTR(AVG_BITRATE, c.kbps * 1000);
-            if (c.profile) { ATTR(MPEG2_PROFILE, c.profile); }
+            /* MF_MT_VIDEO_PROFILE is an alias of MF_MT_MPEG2_PROFILE. */
+            uint32_t profile = c.profile;
+            if (c.codec == HEVC && !profile)
+                profile = ten ? eAVEncH265VProfile_Main_420_10 : eAVEncH265VProfile_Main_420_8;
+            omit_bitrate = c.codec == HEVC && c.mode == eAVEncCommonRateControlMode_Quality;
+            if (!omit_bitrate) { ATTR(AVG_BITRATE, c.kbps * 1000); }
+            if (profile) { ATTR(MPEG2_PROFILE, profile); }
             if (c.level) { ATTR(MPEG2_LEVEL, c.level); }
         } else {
-            ATTR(DEFAULT_STRIDE, c.width);
-            ATTR(SAMPLE_SIZE, c.width * c.height * 3 / 2);
+            uint64_t bpp = ten ? 2u : 1u;
+            uint64_t stride = (uint64_t)c.width * bpp;
+            uint64_t sample_size = (uint64_t)c.width * (uint64_t)c.height * 3u * bpp / 2u;
+            if (stride > UINT32_MAX || sample_size > UINT32_MAX) goto done;
+            ATTR(DEFAULT_STRIDE, (UINT32)stride);
+            ATTR(SAMPLE_SIZE, (UINT32)sample_size);
+            ATTR(FIXED_SIZE_SAMPLES, TRUE);
             ATTR(ALL_SAMPLES_INDEPENDENT, TRUE);
         }
     }
     ok = SUCCEEDED(output ? IMFTransform_SetOutputType(s->mft, s->output, mt, 0)
                           : IMFTransform_SetInputType(s->mft, s->input, mt, 0));
+    if (!ok && output && omit_bitrate &&
+        SUCCEEDED(IMFMediaType_SetUINT32(mt, &MF_MT_AVG_BITRATE, c.kbps * 1000))) {
+        ok = SUCCEEDED(IMFTransform_SetOutputType(s->mft, s->output, mt, 0));
+    }
 done:
     IMFMediaType_Release(mt);
     return ok;
@@ -446,8 +542,11 @@ static void bind_device(Session *s) {
 
 static void detach(Session *s) {
     if (s->mft) {
-        IMFTransform_ProcessMessage(s->mft, MFT_MESSAGE_COMMAND_FLUSH, 0);
-        IMFTransform_ProcessMessage(s->mft, MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+        if (s->streaming) {
+            IMFTransform_ProcessMessage(s->mft, MFT_MESSAGE_COMMAND_FLUSH, 0);
+            IMFTransform_ProcessMessage(s->mft, MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            s->streaming = false;
+        }
         if (s->manager) IMFTransform_ProcessMessage(s->mft, MFT_MESSAGE_SET_D3D_MANAGER, 0);
     }
     if (s->api) { ICodecAPI_Release(s->api); s->api = NULL; }
@@ -462,14 +561,18 @@ static void detach(Session *s) {
     if (s->pinned) { blood_dxgi_release(); s->pinned = false; }
 }
 
-static bool configure(Session *s, IMFActivate *a, bool hw) {
+static bool configure(Session *s, IMFActivate *a, bool hw, bool begin_stream) {
+    bool ten = s->cfg.codec == HEVC && s->cfg.bit_depth == 10;
+    /* Hardware 10-bit HEVC requires native (non-split) D3D11 P010 surfaces;
+     * never silently fall back to a CPU download on a hardware transform. */
+    if (hw && ten && !blood_dxgi_native_format(DXGI_FORMAT_P010)) return false;
     if (FAILED(IMFActivate_ActivateObject(a, &IID_IMFTransform, (void **)&s->mft))) return false;
     IMFActivate_AddRef(a);
     s->activation = a;
     s->hw = hw;
+    UINT32 async = 0, aware = 0;
     IMFAttributes *attr = NULL;
     if (SUCCEEDED(IMFTransform_GetAttributes(s->mft, &attr))) {
-        UINT32 async = 0, aware = 0;
         IMFAttributes_GetUINT32(attr, &MF_TRANSFORM_ASYNC, &async);
         IMFAttributes_GetUINT32(attr, &MF_SA_D3D11_AWARE, &aware);
         HRESULT hr = async ? IMFAttributes_SetUINT32(attr, &MF_TRANSFORM_ASYNC_UNLOCK, 1) : S_OK;
@@ -479,32 +582,50 @@ static bool configure(Session *s, IMFActivate *a, bool hw) {
                                                        (void **)&s->events))) return false;
         if (hw && aware) bind_device(s);
     }
+    if (hw && ten && (!async || !aware || !s->manager)) return false;
     s->input = s->output = 0;
     HRESULT ids = IMFTransform_GetStreamIDs(s->mft, 1, &s->input, 1, &s->output);
     if (FAILED(ids) && ids != E_NOTIMPL) return false;
-    if (s->cfg.codec && !controls(s)) return false;
+    if (begin_stream && s->cfg.codec && !controls(s)) return false;
     if (!configure_type(s, true) || !configure_type(s, false)) return false;
+    if (!begin_stream) return true;
     if (!s->cfg.codec && !read_asc(s)) return false;
     if (FAILED(IMFTransform_GetOutputStreamInfo(s->mft, s->output, &s->stream))) return false;
-    return SUCCEEDED(IMFTransform_ProcessMessage(s->mft, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)) &&
-           SUCCEEDED(IMFTransform_ProcessMessage(s->mft, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0));
+    if (FAILED(IMFTransform_ProcessMessage(s->mft, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0))) return false;
+    s->streaming = true;
+    return SUCCEEDED(IMFTransform_ProcessMessage(s->mft, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0));
+}
+
+static bool hevc10_candidate(IMFActivate *a, bool hw) {
+    Session probe = {0};
+    probe.cfg = (Settings){
+        .codec = HEVC, .width = 1280, .height = 720, .num = 30, .den = 1,
+        .profile = eAVEncH265VProfile_Main_420_10, .keyint = 60,
+        .mode = eAVEncCommonRateControlMode_CBR, .kbps = 6000, .bit_depth = 10,
+    };
+    bool ok = configure(&probe, a, hw, false);
+    detach(&probe);
+    return ok;
 }
 
 static int attach(Session *s) {
     int rc = DISABLED;
+    bool pinned = false;
     for (int hw = s->cfg.codec != AAC; hw >= 0; --hw) {
         IMFActivate **items;
-        UINT32 n = enumerate(s->cfg.codec, hw != 0, &items);
+        UINT32 n = enumerate(s->cfg.codec, hw != 0, &items, &pinned);
         for (UINT32 j = 0; j < n; ++j) {
-            if (configure(s, items[j], hw != 0)) {
+            if (configure(s, items[j], hw != 0, true)) {
                 free_list(items, n);
+                if (pinned) blood_dxgi_release();
                 return 0;
             }
-            rc = BAD;
+            if (s->cfg.bit_depth != 10) rc = BAD;
             detach(s);
         }
         free_list(items, n);
     }
+    if (pinned) blood_dxgi_release();
     return rc;
 }
 
@@ -512,11 +633,22 @@ int32_t blood_mf_open(const Settings *cfg, uint64_t *id) {
     *id = 0;
     if (cfg->codec > AV1) return DISABLED;
     if (!cfg->kbps || cfg->kbps > UINT32_MAX / 1000 || cfg->peak > UINT32_MAX / 1000) return BAD;
+    Settings resolved = *cfg;
     if (!cfg->codec) {
-        if ((cfg->rate != 44100 && cfg->rate != 48000) || !cfg->channels || cfg->channels > 2 ||
+        if (cfg->bit_depth || (cfg->rate != 44100 && cfg->rate != 48000) || !cfg->channels || cfg->channels > 2 ||
             (cfg->kbps != 96 && cfg->kbps != 128 && cfg->kbps != 160 && cfg->kbps != 192)) return BAD;
-    } else if (!cfg->width || !cfg->height || cfg->width > 8192 || cfg->height > 8192 ||
-               ((cfg->width | cfg->height) & 1) || !cfg->num || !cfg->den || !cfg->keyint) return BAD;
+    } else {
+        if (!cfg->width || !cfg->height || cfg->width > 8192 || cfg->height > 8192 ||
+            ((cfg->width | cfg->height) & 1) || !cfg->num || !cfg->den || !cfg->keyint) return BAD;
+        if (!resolved.bit_depth) resolved.bit_depth = 8;
+        if (resolved.bit_depth != 8 && !(resolved.codec == HEVC && resolved.bit_depth == 10)) return BAD;
+        if (resolved.codec == HEVC) {
+            uint32_t want = resolved.bit_depth == 10 ? eAVEncH265VProfile_Main_420_10
+                                                     : eAVEncH265VProfile_Main_420_8;
+            if (resolved.profile && resolved.profile != want) return BAD;
+            resolved.profile = want;
+        }
+    }
     AcquireSRWLockExclusive(&guard);
     int rc = BUSY;
     for (unsigned i = 0; i < SESSIONS; ++i) {
@@ -524,7 +656,7 @@ int32_t blood_mf_open(const Settings *cfg, uint64_t *id) {
         if (!start()) { rc = DISABLED; break; }
         Session *s = calloc(1, sizeof *s);
         if (s) {
-            s->cfg = *cfg;
+            s->cfg = resolved;
             rc = attach(s);
             if (!rc) {
                 sessions[i] = s;
@@ -553,7 +685,8 @@ void blood_mf_close(uint64_t id) {
 }
 
 static IMFSample *memory_sample(DWORD size, DWORD alignment) {
-    if (!size || size > MAX_BYTES * 2u) return NULL;
+    /* 8192x8192 P010 is 192 MiB (MAX_BYTES * 3). */
+    if (!size || size > MAX_BYTES * 3u) return NULL;
     IMFSample *sample = NULL;
     IMFMediaBuffer *buffer = NULL;
     if (FAILED(api_MFCreateSample(&sample))) return NULL;
@@ -634,7 +767,12 @@ static int output_one(Session *s) {
         IMFMediaType *mt = NULL;
         if (SUCCEEDED(IMFTransform_GetOutputAvailableType(s->mft, s->output, 0, &mt))) {
             GUID type;
-            if (SUCCEEDED(IMFMediaType_GetGUID(mt, &MF_MT_SUBTYPE, &type)) &&
+            UINT32 profile = 0;
+            bool profile_ok = !(s->cfg.codec == HEVC && s->cfg.bit_depth == 10) ||
+                FAILED(IMFMediaType_GetUINT32(mt, &MF_MT_MPEG2_PROFILE, &profile)) ||
+                profile == eAVEncH265VProfile_Main_420_10;
+            if (profile_ok &&
+                SUCCEEDED(IMFMediaType_GetGUID(mt, &MF_MT_SUBTYPE, &type)) &&
                 IsEqualGUID(&type, subtype(s->cfg.codec)) &&
                 SUCCEEDED(IMFTransform_SetOutputType(s->mft, s->output, mt, 0)) &&
                 SUCCEEDED(IMFTransform_GetOutputStreamInfo(s->mft, s->output, &s->stream))) {
@@ -810,7 +948,13 @@ done:
 
 static IMFSample *staging(Session *s, uint64_t bits) {
     unsigned w = s->cfg.width, h = s->cfg.height;
-    DWORD size = w * h * 3 / 2;
+    uint64_t bpp = s->cfg.bit_depth == 10 ? 2u : 1u;
+    uint64_t row = (uint64_t)w * bpp;
+    uint64_t y_bytes = row * h;
+    uint64_t uv_bytes = row * (h / 2);
+    uint64_t total = y_bytes + uv_bytes;
+    if (total > MAX_BYTES * 3u) return NULL;
+    DWORD size = (DWORD)total;
     IMFSample *sample = memory_sample(size, 0);
     if (!sample) return NULL;
     IMFMediaBuffer *buf;
@@ -819,10 +963,10 @@ static IMFSample *staging(Session *s, uint64_t bits) {
         BYTE *dst;
         if (SUCCEEDED(IMFMediaBuffer_Lock(buf, &dst, NULL, NULL))) {
             uint32_t pitch, height;
-            ok = !blood_dxgi_read_plane(bits, 0, dst, w * h, &pitch, &height) &&
-                 pitch == w && height == h &&
-                 !blood_dxgi_read_plane(bits, 1, dst + w * h, w * h / 2, &pitch, &height) &&
-                 pitch == w && height == h / 2;
+            ok = !blood_dxgi_read_plane(bits, 0, dst, (size_t)y_bytes, &pitch, &height) &&
+                 pitch == row && height == h &&
+                 !blood_dxgi_read_plane(bits, 1, dst + y_bytes, (size_t)uv_bytes, &pitch, &height) &&
+                 pitch == row && height == h / 2;
             IMFMediaBuffer_Unlock(buf);
             if (ok) ok = SUCCEEDED(IMFMediaBuffer_SetCurrentLength(buf, size));
         }
@@ -863,8 +1007,9 @@ static int submit_video(Session *s, uint64_t bits, Stamp m, bool force) {
     BloodDxgiSurface surface = {0};
     if (blood_dxgi_copy_surface(bits, &surface)) return BAD;
     int rc = BAD;
+    DXGI_FORMAT want = s->cfg.bit_depth == 10 ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
     if (surface.width != s->cfg.width || surface.height != s->cfg.height ||
-        surface.format != DXGI_FORMAT_NV12) goto done;
+        surface.format != want) goto done;
     rc = ready(s, m.epoch);
     if (rc) goto done;
     Ticket *t = calloc(1, sizeof *t);
@@ -874,7 +1019,7 @@ static int submit_video(Session *s, uint64_t bits, Stamp m, bool force) {
     t->token = bits;
     IMFSample *sample = NULL;
     if (s->manager && !surface.texture[1]) sample = shared_sample(surface.texture[0], t);
-    if (!sample) {
+    if (!sample && !(s->hw && s->cfg.bit_depth == 10)) {
         sample = staging(s, bits);
         t->done = 1;
     }
@@ -968,7 +1113,7 @@ uint32_t blood_mf_info(uint64_t id, BYTE *out, size_t len) {
     if (s && !s->cfg.codec) {
         if (len >= 2) memcpy(out, s->asc, 2);
         result = 1024; /* One AAC-LC overlap window precedes the first input. */
-    } else if (s) result = (s->hw ? 1u : 0u) | (s->manager ? 2u : 0u);
+    } else if (s) result = (s->hw ? 1u : 0u) | (s->manager ? 2u : 0u) | (s->cfg.bit_depth == 10 ? 4u : 0u);
     ReleaseSRWLockShared(&guard);
     return result;
 }

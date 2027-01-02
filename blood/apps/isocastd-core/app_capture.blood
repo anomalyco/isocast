@@ -1,0 +1,1270 @@
+namespace isocastd_core
+
+// Dedicated external surface bank for scripted application captures
+// (distinct from browser 19700..19731, irl_decode 19740, and rings 19800..19804).
+priv const SCRIPTED_APP_BANK: u16 = 19750
+
+// Per-source ISO output resolution (engine.blood extra_config hook).
+priv fn extra_source_output(setup: isocast.proto.Setup, view: View) -> isocast.proto.Output fails { Fault } {
+    if !view.canvas.is_empty() {
+        let i = setup.canvases.find_index { c => c.id == view.canvas } ?? fail fault("unknown recording canvas")
+        let enc = isocast.proto.get(setup.canvases[i].recording, "encoder")
+        return isocast.control.file_output(setup.recording, enc) catch { e => fail fault(e.message) }
+    }
+    let enc = isocast.proto.get(setup.recording.iso, "encoder")
+    let src_row = std.json.Value.Null
+    if !view.source.is_empty() {
+        for row in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
+            if isocast.proto.text(row, "id", "") == view.source {
+                src_row = row.clone()
+                break
+            }
+        }
+    }
+    isocast.control.file_output_for_source(setup.recording, enc, src_row) catch { e => fail fault(e.message) }
+}
+
+/// Aggregate video encoder requirements `(need_h264, need_hevc, need_ten_bit)`
+/// across program, stream/replay, enabled ISO files (including per-source
+/// bit_depth and omitted iso.encoder defaults), and extra canvases (including
+/// `quality = "incredible"` HEVC promotion via `file_output`).
+pub fn setup_encoder_needs(setup: isocast.proto.Setup) -> (bool, bool, bool) fails { Fault } {
+    let prog = isocast.control.file_output(setup.recording, .Null) catch { e => fail fault(e.message) }
+    let need_h264 = prog.codec == "h264"
+    let need_hevc = prog.codec == "hevc"
+    let need_ten = prog.bit_depth == 10
+    if setup.stream.enabled || isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "replay").is_object() {
+        if stream_hevc(setup) { need_hevc = true } else { need_h264 = true }
+    }
+    let iso_enc = isocast.proto.get(setup.recording.iso, "encoder")
+    let rows = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    for i in 0..setup.sources.len() {
+        let src = setup.sources[i]
+        if !isocast.proto.source_iso_enabled(setup, src) { continue }
+        let src_row = if i < rows.len() { rows[i].clone() } else { std.json.Value.Null }
+        let out = isocast.control.file_output_for_source(setup.recording, iso_enc, src_row) catch { e => fail fault(e.message) }
+        if out.codec == "h264" { need_h264 = true }
+        if out.codec == "hevc" { need_hevc = true }
+        if out.bit_depth == 10 { need_ten = true }
+    }
+    for c in setup.canvases {
+        if c.stream.is_object() && isocast.proto.flag(c.stream, "enabled", true) { need_h264 = true }
+        if !c.recording.is_object() || !isocast.proto.flag(c.recording, "enabled", true) { continue }
+        let enc = isocast.proto.get(c.recording, "encoder")
+        let out = isocast.control.file_output(setup.recording, enc) catch { e => fail fault(e.message) }
+        if out.codec == "h264" { need_h264 = true }
+        if out.codec == "hevc" { need_hevc = true }
+        if out.bit_depth == 10 { need_ten = true }
+    }
+    (need_h264, need_hevc, need_ten)
+}
+
+/// Video inputs for an idle PNG snapshot. `snap_only_setup` marks referenced
+/// sources with `iso = true` solely so `screen_used` keeps them open; idle
+/// snapshots must never open screen capture in 10-bit P010 because of that.
+priv fn snap_video_inputs(only: isocast.proto.Setup, refs: std.BTreeSet<str>, scripted: bool) -> Vec<VideoInput> {
+    let out: Vec<VideoInput> = []
+    for spec in video_inputs(only, scripted) {
+        if !refs.contains(spec.id) { continue }
+        out.push(VideoInput { ten_bit: false, ..spec.clone() })
+    }
+    out
+}
+
+// Application capture (kind = "application"): every window of one app on a
+// display, at the display's size. Supported on macOS only; never falls back
+// to the whole display or another app.
+
+@derive(std.Eq)
+priv struct RunningApp {
+    pid: u32,
+    start_sec: u64 = 1,
+    start_usec: u64 = 0,
+    app: str,
+    bundle_id: str,
+    direct_bundle: bool = true,
+    guarded: bool = false,
+}
+
+@derive(std.Eq)
+priv struct ResolvedApp {
+    display_id: str,
+    width: u32,
+    height: u32,
+    apps: Vec<RunningApp>,
+    pinned: Vec<capture.PinnedApp>,
+    excluded: Vec<str>,
+}
+
+priv struct AppSnapshot {
+    seq: u64 = 0,
+    ok: bool = false,
+    displays: Vec<std.json.Value> = [],
+    apps: Vec<RunningApp> = [],
+}
+
+priv struct AppWatchBus {
+    reqs: std.sync.Channel<u64>,
+    latest: std.sync.Mutex<AppSnapshot>,
+    stop: Atomic<bool>,
+    inflight: Atomic<bool>,
+    seq: Atomic<u64>,
+    last_req_at: Atomic<u64>,
+    has_req: Atomic<bool>,
+}
+
+priv fn app_watch_bus() -> AppWatchBus {
+    AppWatchBus {
+        reqs: std.sync.Channel.new<u64>(1),
+        latest: std.sync.Mutex.new(AppSnapshot {}),
+        stop: Atomic.new(false),
+        inflight: Atomic.new(false),
+        seq: Atomic.new(0u64),
+        last_req_at: Atomic.new(0u64),
+        has_req: Atomic.new(false),
+    }
+}
+
+priv fn release_app_watch(move bus: AppWatchBus) {
+    let AppWatchBus { reqs, latest, .. } = move bus
+    std.sync.Channel.release(move reqs)
+    let _ = std.sync.Mutex.into_inner(move latest)
+}
+
+priv fn even_size(v: u32) -> u32 {
+    if v >= 2 { v - (v % 2) } else { 0u32 }
+}
+
+/// Match a display as Rust's devices.rs `pick()` does:
+/// - Explicit empty `query` fails (only an omitted field defaults to "main").
+/// - Pass 0: `"main"` (when `main` is true), exact `id`, exact `uuid` (or
+///   `"display-<id>"` when `uuid` is absent), or exact `name`.
+/// - Pass 1: case-insensitive `uuid` (for OBS `display_uuid` imports) or
+///   case-insensitive `name`. `id` itself stays exact-case.
+/// Never falls back to the main display when another selector is absent.
+priv fn match_display_row(displays: Vec<std.json.Value>, query: str) -> Option<(str, u32, u32)> {
+    if query.is_empty() { return .None }
+    for pass in 0u32..2 {
+        for d in displays {
+            let id = isocast.proto.text(d, "id", "")
+            let uuid = isocast.proto.text(d, "uuid", "")
+            let name = isocast.proto.text(d, "name", "")
+            let is_main = isocast.proto.flag(d, "main", false)
+            let hit = if pass == 0 {
+                (query == "main" && is_main) ||
+                    (!id.is_empty() && id == query) ||
+                    (!uuid.is_empty() && uuid == query) ||
+                    (uuid.is_empty() && !id.is_empty() && query == "display-$id") ||
+                    (!name.is_empty() && name == query)
+            } else {
+                (!uuid.is_empty() && std.text.eq_ignore_ascii_case(uuid, query)) ||
+                    (!name.is_empty() && std.text.eq_ignore_ascii_case(name, query))
+            }
+            if !hit { continue }
+            if id.is_empty() { return .None }
+            let w = even_size(isocast.proto.number(d, "width", 0).to_u32())
+            let h = even_size(isocast.proto.number(d, "height", 0).to_u32())
+            if w == 0 || h == 0 { return .None }
+            return .Some((id, w, h))
+        }
+    }
+    .None
+}
+
+/// Match Rust's `str::to_lowercase()`: `std.text.lower` maps one scalar to one;
+/// U+0130 (Latin capital letter I with dot above) is the only unconditional
+/// one-to-many lowercase mapping in Unicode SpecialCasing.
+priv fn lower_rust(s: str) -> str {
+    if std.text.is_ascii(s) { return std.text.ascii_lower_str(s) }
+    let t = if s.contains("\u{0130}") { s.replace("\u{0130}", "i\u{0307}") } else { s.clone() }
+    std.text.lower(t)
+}
+
+/// macOS app selector match, matching Rust's `app_text_matches`:
+/// exact direct bundle id (`app.bundleIdentifier`), exact app name, or
+/// substring of app name, ignoring case, without trimming whitespace (only
+/// blank queries match nothing). Raw window handles and NUL/newline selectors
+/// stay rejected by hidden-app policy.
+priv fn app_row_matches(app_name: str, direct_bundle_id: str, query: str) -> bool {
+    if query.trim().is_empty() || query.contains("\u{0}") || query.contains("\n") ||
+        isocast.proto.is_raw_window_handle(query) { return false }
+    let q_low = lower_rust(query)
+    let name_low = lower_rust(app_name)
+    let bundle_low = lower_rust(direct_bundle_id)
+    (!name_low.is_empty() && (name_low == q_low || name_low.contains(q_low))) ||
+        (!bundle_low.is_empty() && bundle_low == q_low)
+}
+
+priv fn cmp_running_app(a: RunningApp, b: RunningApp) -> std.Ordering {
+    let c1 = a.pid.cmp(b.pid)
+    if !(c1 is .Equal) { return c1 }
+    let c2 = a.start_sec.cmp(b.start_sec)
+    if !(c2 is .Equal) { return c2 }
+    let c3 = a.start_usec.cmp(b.start_usec)
+    if !(c3 is .Equal) { return c3 }
+    let c4 = a.bundle_id.cmp(b.bundle_id)
+    if !(c4 is .Equal) { return c4 }
+    a.app.cmp(b.app)
+}
+
+priv fn fetch_running_apps(os: str) -> Option<Vec<RunningApp>> needs { Host } {
+    if os != "macos" { return .None }
+    let raw = Host.os_rpc("running_apps", "{}")
+    if raw.is_empty() { return .None }
+    let doc = std.json.Value.parse(raw) ?? return .None
+    if !doc.is_array() { return .None }
+    let out: Vec<RunningApp> = []
+    for row in isocast.proto.items(doc) {
+        let pid_n = isocast.proto.number(row, "pid", 0)
+        if pid_n == 0 || pid_n > 0x7fff_ffff { continue }
+        let start_sec = isocast.proto.number(row, "start_sec", 0)
+        let start_usec = isocast.proto.number(row, "start_usec", 0)
+        if start_sec == 0 { continue }
+        let app = isocast.proto.text(row, "app", "")
+        let bundle = isocast.proto.text(row, "bundle_id", "")
+        if app.is_empty() && bundle.is_empty() { continue }
+        let direct_bundle = isocast.proto.flag(row, "direct_bundle", !bundle.is_empty())
+        let guarded = isocast.proto.flag(row, "guarded", false)
+        out.push(RunningApp { pid: pid_n.to_u32(), start_sec, start_usec, app, bundle_id: bundle, direct_bundle, guarded })
+    }
+    .Some(out)
+}
+
+priv fn fetch_app_displays(os: str) -> Option<Vec<std.json.Value>> needs { Host } {
+    if os != "macos" { return .None }
+    let raw = Host.os_rpc("app_displays", "{}")
+    if raw.is_empty() { return .None }
+    let doc = std.json.Value.parse(raw) ?? return .None
+    if !doc.is_array() { return .None }
+    .Some(isocast.proto.items(doc))
+}
+
+/// Perform one background snapshot (CGGetActiveDisplayList + one
+/// SCShareableContent query, no window scan). Returns .None on transient error.
+priv fn fetch_app_snapshot(os: str) -> Option<(Vec<std.json.Value>, Vec<RunningApp>)> needs { Host } {
+    let .Some(displays) = fetch_app_displays(os) else { return .None }
+    let .Some(apps) = fetch_running_apps(os) else { return .None }
+    .Some((displays, apps))
+}
+
+priv fn app_watch_step(b: Bridge, os: str) needs { Host } {
+    let snap = fetch_app_snapshot(os)
+    let next_seq = b.app_watch.seq.load(.Acquire) + 1
+    b.app_watch.latest.with { mut cur =>
+        if snap is .Some((displays, apps)) {
+            cur = AppSnapshot { seq: next_seq, ok: true, displays, apps }
+        } else {
+            cur = AppSnapshot { seq: next_seq, ok: false, displays: [], apps: [] }
+        }
+    }
+    // Publish `seq` after `latest` so readers never observe a stale payload.
+    b.app_watch.seq.store(next_seq, .Release)
+    b.app_watch.inflight.store(false, .Release)
+}
+
+/// Off-media-thread poller for macOS application capture discovery/liveness.
+priv fn app_watch_worker(b: Bridge, os: str) needs { Host } {
+    if os != "macos" { return }
+    while !b.halt.load(.Acquire) && !b.app_watch.stop.load(.Acquire) {
+        let .Ok(_) = (try b.app_watch.reqs.recv()) else { break }
+        if b.halt.load(.Acquire) || b.app_watch.stop.load(.Acquire) { break }
+        app_watch_step(b, os)
+    }
+}
+
+priv fn request_app_snapshot_if_due(b: Bridge, now: u64, min_interval: u64) {
+    if b.app_watch.inflight.load(.Acquire) { return }
+    if b.app_watch.has_req.load(.Acquire) &&
+        now.saturating_sub(b.app_watch.last_req_at.load(.Acquire)) < min_interval {
+        return
+    }
+    b.app_watch.inflight.store(true, .Release)
+    if b.app_watch.reqs.try_send(1u64).is_ok() {
+        b.app_watch.last_req_at.store(now, .Release)
+        b.app_watch.has_req.store(true, .Release)
+    } else {
+        b.app_watch.inflight.store(false, .Release)
+    }
+}
+
+/// Every non-empty hidden app ID (deduplicated case-insensitively, sorted).
+/// Passed to native SCK for every application open so enclosing-bundle and
+/// responsible-PID exclusions stay active for every pinned process except the
+/// exact hidden ID(s) listed in that entry's `allowed_hidden`.
+priv fn all_hidden_ids(live_hidden: Vec<isocast.proto.HiddenApp>) -> Vec<str> {
+    let ids: Vec<str> = []
+    for h in live_hidden {
+        let id = h.id.trim()
+        if id.is_empty() { continue }
+        if !(ids.any { prev => std.text.eq_ignore_ascii_case(prev, id) }) {
+            ids.push(id)
+        }
+    }
+    ids.sort_by { a, b => std.text.ascii_lower_str(a).cmp(std.text.ascii_lower_str(b)) }
+    ids
+}
+
+/// Check whether a matched running app is allowed under `live_hidden`, and if so
+/// return `(allow_bundleless, allowed_hidden_ids)` for its pinned entry.
+priv fn app_entry_policy(query: str, row: RunningApp, live_hidden: Vec<isocast.proto.HiddenApp>, os: str)
+    -> Option<(bool, Vec<str>)> {
+    if window_owner_disallowed(query, row.bundle_id, row.app, live_hidden, os) { return .None }
+    let allow_bundleless = false
+    if row.bundle_id.is_empty() && !live_hidden.is_empty() {
+        // Guarded-path or uninspectable bundleless processes cannot have their
+        // enclosing bundle verified; fail closed while any app is hidden.
+        // Non-guarded bundleless processes require an exact app-name match.
+        if row.guarded || lower_rust(row.app) != lower_rust(query) { return .None }
+        allow_bundleless = true
+    }
+    let allowed: Vec<str> = []
+    for h in live_hidden {
+        let id = h.id.trim()
+        if id.is_empty() { continue }
+        if owner_matches_hidden_entry(row.bundle_id, row.app, h, os) &&
+            selector_allows_hidden_window(query, row.bundle_id, row.app, h, live_hidden, os) {
+            if !(allowed.any { prev => std.text.eq_ignore_ascii_case(prev, id) }) {
+                allowed.push(id)
+            }
+        }
+    }
+    .Some((allow_bundleless, allowed))
+}
+
+priv fn resolve_app_from_lists(
+    displays: Vec<std.json.Value>,
+    apps: Vec<RunningApp>,
+    query: str,
+    display_query: str,
+    live_hidden: Vec<isocast.proto.HiddenApp>,
+    os: str,
+) -> Option<ResolvedApp> {
+    if os != "macos" { return .None }
+    if query.trim().is_empty() || query.contains("\u{0}") || query.contains("\n") ||
+        isocast.proto.is_raw_window_handle(query) { return .None }
+    let .Some((display_id, width, height)) = match_display_row(displays, display_query) else { return .None }
+    let matched: Vec<RunningApp> = []
+    let seen_pids = std.BTreeSet.new<u32>()
+    for row in apps {
+        if row.pid == 0 || row.start_sec == 0 { continue }
+        let direct = if row.direct_bundle { row.bundle_id.clone() } else { "" }
+        if !app_row_matches(row.app, direct, query) { continue }
+        if app_entry_policy(query, row, live_hidden, os).is_none() { continue }
+        if !seen_pids.insert(row.pid) { continue }
+        matched.push(row.clone())
+    }
+    if matched.is_empty() { return .None }
+    matched.sort_by { a, b => cmp_running_app(a, b) }
+    let pinned: Vec<capture.PinnedApp> = []
+    for row in matched {
+        let .Some((allow_bundleless, allowed_hidden)) = app_entry_policy(query, row, live_hidden, os) else { continue }
+        pinned.push(capture.PinnedApp {
+            pid: row.pid,
+            start_sec: row.start_sec,
+            start_usec: row.start_usec,
+            bundle_id: row.bundle_id.clone(),
+            app_name: row.app.clone(),
+            allow_bundleless,
+            allowed_hidden,
+        })
+    }
+    if pinned.is_empty() { return .None }
+    let excluded = all_hidden_ids(live_hidden)
+    .Some(ResolvedApp { display_id, width, height, apps: matched, pinned, excluded })
+}
+
+priv fn open_app_feed_from_snapshot(mut f: VideoFeed, snap: AppSnapshot,
+    live_hidden: Vec<isocast.proto.HiddenApp>, os: str, epoch: u64, now: u64)
+    needs { capture.Capture } {
+    if !snap.ok {
+        f.state = APP_NOT_RUNNING
+        return
+    }
+    let .Some(resolved) = resolve_app_from_lists(snap.displays, snap.apps, f.spec.device, f.spec.display, live_hidden, os) else {
+        f.state = APP_NOT_RUNNING
+        return
+    }
+    let rate = mediatime.Rate.new(f.spec.fps.to_u64(), 1) ?? {
+        f.state = APP_NOT_RUNNING
+        return
+    }
+    let fmt = if f.spec.ten_bit { frame.PixelFormat.P010 } else { frame.PixelFormat.Nv12 }
+    let config = capture.Config {
+        device_id: resolved.display_id.clone(),
+        kind: .Application,
+        width: resolved.width,
+        height: resolved.height,
+        rate,
+        format: fmt,
+        color: frame.ColorInfo.bt709(),
+        // Match Rust's find_applications (does not exclude self/responsible PID);
+        // hidden-app exclusions still apply to enclosing bundles and responsible PIDs.
+        exclude_self: false,
+        epoch,
+        excluded_app_ids: resolved.excluded.clone(),
+        expected_owner: "",
+        expected_pid: 0,
+        pinned_apps: resolved.pinned,
+        show_cursor: f.spec.cursor,
+    }
+    match move (try capture.Capture.open(config)) {
+        .Ok(s) => {
+            if std.mem.replace(mut f.stream, .Some(move s)) is .Some(old) { capture.Capture.close(move old) }
+            f.bound_apps = resolved.apps
+            f.bound_excluded = resolved.excluded
+            f.resolved_device = resolved.display_id.clone()
+            f.bound_display = resolved.display_id
+            f.bound_w = resolved.width
+            f.bound_h = resolved.height
+            f.opened = now
+            f.check_at = now + mediatime.TICKS_PER_SEC / 2
+            f.state = 6
+        },
+        .Err(_) => { f.state = APP_NOT_RUNNING },
+    }
+}
+
+/// Non-blocking media-thread step for an application feed.
+/// Intentionally does not need `Host` or `std.sys.Fs`: all display/app
+/// enumeration runs on `app_watch_worker`, and transient snapshot errors keep
+/// an already-running stream alive while failing closed on open.
+priv fn step_app_feed(b: Bridge, mut f: VideoFeed, live_hidden: Vec<isocast.proto.HiddenApp>,
+    os: str, epoch: u64, now: u64) needs { capture.Capture, Codecs } {
+    if os != "macos" {
+        if f.stream.is_some() { stop_feed(mut f) }
+        f.state = APP_UNSUPPORTED
+        f.retry = now + 2 * mediatime.TICKS_PER_SEC
+        return
+    }
+    if f.stream.is_some() {
+        if now >= f.retry {
+            f.retry = now + 2 * mediatime.TICKS_PER_SEC
+            if !Codecs.screen_allowed(false) {
+                stop_feed(mut f)
+                f.state = 2
+                return
+            }
+            request_app_snapshot_if_due(b, now, 2 * mediatime.TICKS_PER_SEC)
+        }
+        let cur_seq = b.app_watch.seq.load(.Acquire)
+        if cur_seq > f.app_snap_seq {
+            let snap = b.app_watch.latest.with { cur => cur.clone() }
+            f.app_snap_seq = snap.seq
+            if snap.ok {
+                match resolve_app_from_lists(snap.displays, snap.apps, f.spec.device, f.spec.display, live_hidden, os) {
+                    .None => {
+                        stop_feed(mut f)
+                        f.app_snap_seq = snap.seq
+                        f.state = APP_NOT_RUNNING
+                        f.retry = now + mediatime.TICKS_PER_SEC
+                        return
+                    },
+                    .Some(resolved) => {
+                        if resolved.apps != f.bound_apps || resolved.display_id != f.bound_display ||
+                            resolved.width != f.bound_w || resolved.height != f.bound_h {
+                            stop_feed(mut f)
+                            f.state = 6
+                            f.retry = 0
+                        }
+                    },
+                }
+            }
+        }
+    }
+    if f.stream.is_none() {
+        let cur_seq = b.app_watch.seq.load(.Acquire)
+        let new_snap = cur_seq > f.app_snap_seq
+        let due = now >= f.retry
+        if !new_snap && !due { return }
+        if !Codecs.screen_allowed(false) {
+            f.state = 2
+            f.retry = now + 2 * mediatime.TICKS_PER_SEC
+            return
+        }
+        if cur_seq == 0 {
+            request_app_snapshot_if_due(b, now, mediatime.TICKS_PER_SEC)
+            if f.state == 0 || f.state == 2 { f.state = 6 }
+            f.retry = now + mediatime.TICKS_PER_SEC
+            return
+        }
+        if new_snap {
+            let snap = b.app_watch.latest.with { cur => cur.clone() }
+            f.app_snap_seq = snap.seq
+            f.retry = now + 2 * mediatime.TICKS_PER_SEC
+            if !snap.ok {
+                f.state = APP_NOT_RUNNING
+                request_app_snapshot_if_due(b, now, mediatime.TICKS_PER_SEC)
+                return
+            }
+            open_app_feed_from_snapshot(mut f, snap, live_hidden, os, epoch, now)
+            if f.stream.is_none() && due {
+                request_app_snapshot_if_due(b, now, mediatime.TICKS_PER_SEC)
+            }
+        } else {
+            f.retry = now + 2 * mediatime.TICKS_PER_SEC
+            request_app_snapshot_if_due(b, now, mediatime.TICKS_PER_SEC)
+        }
+    }
+}
+
+priv fn app_feed_needs_hidden_teardown(query: str, bound_apps: Vec<RunningApp>,
+    bound_excluded: Vec<str>, live_hidden: Vec<isocast.proto.HiddenApp>,
+    next_excluded: Vec<str>, os: str) -> bool {
+    if bound_apps.is_empty() { return true }
+    if (bound_apps.any { a => app_entry_policy(query, a, live_hidden, os).is_none() }) { return true }
+    // Any newly hidden bundle ID must force a reopen so native enclosing-bundle
+    // and responsible-PID exclusions apply immediately.
+    next_excluded.any { id => !(bound_excluded.any { prev => std.text.eq_ignore_ascii_case(prev, id) }) }
+}
+
+/// Immediately tear down any running application feed whose bound process
+/// became hidden or when a new hidden bundle ID was added under live policy.
+priv fn enforce_app_hidden(mut feeds: Vec<VideoFeed>, live_hidden: Vec<isocast.proto.HiddenApp>, os: str)
+    needs { capture.Capture } {
+    if live_hidden.is_empty() || os != "macos" { return }
+    let next_excluded = all_hidden_ids(live_hidden)
+    for i in 0..feeds.len() {
+        if !(feeds[i].spec.kind is .Application) || feeds[i].stream.is_none() { continue }
+        if app_feed_needs_hidden_teardown(feeds[i].spec.device, feeds[i].bound_apps,
+            feeds[i].bound_excluded, live_hidden, next_excluded, os) {
+            stop_feed(mut feeds[i])
+            feeds[i].state = APP_NOT_RUNNING
+            feeds[i].retry = 0
+        }
+    }
+}
+
+priv fn app_unsupported_message(os: str) -> str {
+    if os == "windows" {
+        "screen.app: capturing every window of an application is not supported on Windows; capture a display or one window"
+    } else if os == "linux" {
+        "application source: Linux's desktop portal shares one screen or one window, never every window of an app; use a window source or a display source instead"
+    } else {
+        "Capturing every window of an application is supported on macOS only; capture a display or one window."
+    }
+}
+
+// Test-screen (ISOCAST_TEST_SCREEN) path for kind = "application".
+// Never draws the background display picture or another app's windows.
+
+priv fn scripted_app_display(doc: std.json.Value, query: str) -> Option<(str, u32, u32)> {
+    if query.is_empty() { return .None }
+    let displays = isocast.proto.get(doc, "displays")
+    if displays.is_array() {
+        return match_display_row(isocast.proto.items(displays), query)
+    }
+    if query == "main" { .Some(("main", 0u32, 0u32)) } else { .None }
+}
+
+priv fn scripted_running_apps(doc: std.json.Value, display_id: str, now_sec: f64) -> Vec<RunningApp> {
+    let apps_v = isocast.proto.get(doc, "applications")
+    let out: Vec<RunningApp> = []
+    if apps_v.is_array() {
+        let seq = 1u32
+        for row in isocast.proto.items(apps_v) {
+            let from = isocast.proto.get(row, "from").as_f64() ?? -1.0
+            let until = isocast.proto.get(row, "until").as_f64() ?? 1.0e18
+            if now_sec < from || now_sec >= until { seq += 1; continue }
+            let row_disp = isocast.proto.text(row, "display", "")
+            if !row_disp.is_empty() && !std.text.eq_ignore_ascii_case(row_disp, display_id) {
+                seq += 1
+                continue
+            }
+            let pid = isocast.proto.number(row, "pid", seq.to_u64()).to_u32()
+            let start_sec = isocast.proto.number(row, "start_sec", 1)
+            let start_usec = isocast.proto.number(row, "start_usec", 0)
+            let app = isocast.proto.text(row, "app", "")
+            let bundle = isocast.proto.text(row, "bundle_id", "")
+            let direct_bundle = isocast.proto.flag(row, "direct_bundle", !bundle.is_empty())
+            let guarded = isocast.proto.flag(row, "guarded", false)
+            if pid > 0 && start_sec > 0 && (!app.is_empty() || !bundle.is_empty()) {
+                out.push(RunningApp { pid, start_sec, start_usec, app, bundle_id: bundle, direct_bundle, guarded })
+            }
+            seq += 1
+        }
+        return out
+    }
+    let seq = 1u32
+    for raw in isocast.proto.items(isocast.proto.get(doc, "windows")) {
+        let win = isocast.proto.items(raw)
+        if win.len() < 2 { continue }
+        let bundle = win[0].as_str() ?? ""
+        let app = if win.len() >= 3 { win[2].as_str() ?? "" } else { "" }
+        if !bundle.is_empty() || !app.is_empty() {
+            out.push(RunningApp { pid: seq, start_sec: 1, start_usec: 0, app, bundle_id: bundle,
+                direct_bundle: !bundle.is_empty(), guarded: false })
+        }
+        seq += 1
+    }
+    out
+}
+
+/// Filter scripted windows to the exact approved apps: when either side has a
+/// bundle ID, match strictly by bundle ID so two apps sharing a display name
+/// (with one hidden) never both draw.
+priv fn scripted_filter_windows(doc: std.json.Value, display_id: str, approved: Vec<RunningApp>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for raw in isocast.proto.items(isocast.proto.get(doc, "windows")) {
+        let win = isocast.proto.items(raw)
+        if win.len() < 2 { continue }
+        let bundle = win[0].as_str() ?? ""
+        let app = if win.len() >= 3 { win[2].as_str() ?? "" } else { "" }
+        let win_disp = if win.len() >= 4 { win[3].as_str() ?? "" } else { "" }
+        if !win_disp.is_empty() && !std.text.eq_ignore_ascii_case(win_disp, display_id) { continue }
+        let matched = approved.any { a =>
+            if !a.bundle_id.is_empty() || !bundle.is_empty() {
+                !a.bundle_id.is_empty() && !bundle.is_empty() && std.text.eq_ignore_ascii_case(a.bundle_id, bundle)
+            } else {
+                !a.app.is_empty() && a.app == app
+            }
+        }
+        if matched {
+            out.push(isocast.proto.array([win[0].clone(), win[1].clone()]))
+        }
+    }
+    out
+}
+
+priv fn drop_scripted_screen(mut p: StandIn, id: str) needs { Surfaces } {
+    if (p.screens.find_index { s => s.id == id }) is .Some(k) {
+        Surfaces.unbind(p.screens[k].frame.token) ?? ()
+        let _ = p.screens.try_remove(k)
+    }
+}
+
+priv fn set_app_sig(mut p: StandIn, id: str, sig: str) {
+    if (p.app_sigs.find_index { r => r.0 == id }) is .Some(k) { p.app_sigs[k].1 = sig.clone() }
+    else { p.app_sigs.push((id.clone(), sig.clone())) }
+}
+
+priv fn get_app_sig(p: StandIn, id: str) -> str {
+    if (p.app_sigs.find_index { r => r.0 == id }) is .Some(k) { p.app_sigs[k].1.clone() }
+    else { "" }
+}
+
+priv fn sync_scripted_apps(
+    mut p: StandIn,
+    b: Bridge,
+    setup: isocast.proto.Setup,
+    d: Demand,
+    os: str,
+    live_hidden: Vec<isocast.proto.HiddenApp>,
+    now_sec: f64,
+) needs { Host, Surfaces, reactor.Reactor } {
+    if p.doc.is_null() { return }
+    let rows = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    let wanted_ids: Vec<str> = []
+    for i in 0..setup.sources.len() {
+        let src = setup.sources[i]
+        if src.kind != "application" || i >= 64 || !isocast.proto.flag(rows[i], "enabled", true) || !screen_used(setup, src) {
+            continue
+        }
+        wanted_ids.push(src.id.clone())
+        if os != "macos" {
+            drop_scripted_screen(mut p, src.id)
+            if get_app_sig(p, src.id) != "unsupported" {
+                set_app_sig(mut p, src.id, "unsupported")
+                input_notice(b, src.id, APP_UNSUPPORTED)
+            }
+            continue
+        }
+        let app_q = isocast.proto.text(rows[i], "app", "")
+        let disp_q = isocast.proto.text(rows[i], "display", "main")
+        let cursor = isocast.proto.flag(rows[i], "cursor", true)
+        let bad_sel = !src.device.is_empty() || app_q.trim().is_empty() || app_q.contains("\n") ||
+            app_q.contains("\u{0}") || isocast.proto.is_raw_window_handle(app_q)
+        let disp_match: Option<(str, u32, u32)> = if bad_sel { .None } else { scripted_app_display(p.doc, disp_q) }
+        let .Some((display_id, disp_w, disp_h)) = disp_match else {
+            drop_scripted_screen(mut p, src.id)
+            if get_app_sig(p, src.id) != "failed" {
+                set_app_sig(mut p, src.id, "failed")
+                input_notice(b, src.id, APP_NOT_RUNNING)
+            }
+            continue
+        }
+        let active = scripted_running_apps(p.doc, display_id, now_sec)
+        let approved: Vec<RunningApp> = []
+        let allowed_ids: Vec<str> = []
+        let seen_pids = std.BTreeSet.new<u32>()
+        for a in active {
+            let direct = if a.direct_bundle { a.bundle_id.clone() } else { "" }
+            if !app_row_matches(a.app, direct, app_q) { continue }
+            let .Some((_, a_hidden)) = app_entry_policy(app_q, a, live_hidden, os) else { continue }
+            if !seen_pids.insert(a.pid) { continue }
+            for hid in a_hidden {
+                if !(allowed_ids.any { prev => std.text.eq_ignore_ascii_case(prev, hid) }) {
+                    allowed_ids.push(hid.clone())
+                }
+            }
+            approved.push(a.clone())
+        }
+        if approved.is_empty() {
+            drop_scripted_screen(mut p, src.id)
+            if get_app_sig(p, src.id) != "failed" {
+                set_app_sig(mut p, src.id, "failed")
+                input_notice(b, src.id, APP_NOT_RUNNING)
+            }
+            continue
+        }
+        approved.sort_by { a, b => cmp_running_app(a, b) }
+        let wins = scripted_filter_windows(p.doc, display_id, approved)
+        let screen_hidden: Vec<std.json.Value> = []
+        for h in live_hidden {
+            let hid = h.id.trim()
+            if hid.is_empty() { continue }
+            if !(allowed_ids.any { prev => std.text.eq_ignore_ascii_case(prev, hid) }) {
+                screen_hidden.push(hidden_json_value(h))
+            }
+        }
+        let pid_key = std.text.join(["${a.pid}:${a.start_sec}:${a.start_usec}:${a.bundle_id}:${a.app}" for a in approved], ",")
+        let hidden_key = isocast.proto.array(screen_hidden).encode()
+        let sig = "ok|${d.version}|$display_id|${disp_w}x${disp_h}|$pid_key|$cursor|${wins.len()}|$hidden_key|${src.filters.encode()}"
+        if get_app_sig(p, src.id) == sig && (p.screens.any { s => s.id == src.id }) { continue }
+        drop_scripted_screen(mut p, src.id)
+        p.app_gen += 1
+        let token = frame.Token.new(SCRIPTED_APP_BANK, i.to_u16(), (p.app_gen % 4294967294 + 1).to_u32())
+        let width = 0u32
+        let height = 0u32
+        let fields: Vec<(str, std.json.Value)> = [
+            ("mode", isocast.proto.string("application")),
+            ("picture", isocast.proto.get(p.doc, "picture")),
+            ("windows", isocast.proto.array(wins)),
+            ("hidden_apps", isocast.proto.array(screen_hidden)),
+            ("filters", src.filters.clone()),
+            ("cursor", isocast.proto.value(cursor)),
+        ]
+        if disp_w > 0 && disp_h > 0 {
+            fields.push(("width", isocast.proto.value(disp_w)))
+            fields.push(("height", isocast.proto.value(disp_h)))
+        }
+        if !Host.screen_bind(token.bits(), isocast.proto.object(fields).encode(), mut width, mut height) {
+            if get_app_sig(p, src.id) != "failed" {
+                set_app_sig(mut p, src.id, "failed")
+                input_notice(b, src.id, APP_NOT_RUNNING)
+            }
+            continue
+        }
+        let surface = frame.SurfaceDesc {
+            width, height, format: .Bgra8, token, color: frame.ColorInfo.bt709(),
+            pts: 0, duration: 1, epoch: d.epoch,
+            flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false },
+        }
+        let spec = isocast.proto.get(rows[i], "mouse_zoom")
+        let screen = Screen {
+            id: src.id.clone(), index: i, scripted: true, frame: surface, raw_w: width, raw_h: height,
+            amount: isocast.proto.get(spec, "amount").as_f64() ?? 2.0,
+            configured: spec.is_object(),
+            clicks: isocast.proto.flag(spec, "clicks", false),
+            follow: isocast.proto.flag(spec, "follow", true),
+        }
+        for f in isocast.proto.items(src.filters) {
+            if isocast.proto.text(f, "kind", "") != "crop_pad" { continue }
+            screen.left = isocast.proto.number(f, "left", 0).to_f64()
+            screen.top = isocast.proto.number(f, "top", 0).to_f64()
+            screen.right = isocast.proto.number(f, "right", 0).to_f64()
+            screen.bottom = isocast.proto.number(f, "bottom", 0).to_f64()
+        }
+        p.screens.push(screen)
+        set_app_sig(mut p, src.id, sig)
+        input_notice(b, src.id, 1)
+    }
+    // Clean up any removed application source entries.
+    let keep_sigs: Vec<(str, str)> = []
+    for entry in p.app_sigs {
+        if wanted_ids.contains(entry.0) { keep_sigs.push(entry.clone()) }
+        else { drop_scripted_screen(mut p, entry.0) }
+    }
+    p.app_sigs = keep_sigs
+}
+
+priv struct AppSpyOpen {
+    kind: capture.Kind,
+    device_id: str,
+    width: u32,
+    height: u32,
+    format: frame.PixelFormat,
+    cursor: bool,
+    exclude_self: bool,
+    owner: str,
+    excluded: Vec<str>,
+    pinned: Vec<capture.PinnedApp>,
+}
+
+priv layer AppCaptureSpy(opens: std.sync.Shared<std.sync.Mutex<Vec<AppSpyOpen>>>): capture.Capture needs { capture.Capture } {
+    fn list_devices() -> Vec<capture.DeviceInfo> fails { capture.Error } { capture.Capture.list_devices()? }
+    fn open(config: capture.Config) -> capture.Source fails { capture.Error } {
+        opens.with_mutex { mut rows =>
+            rows.push(AppSpyOpen {
+                kind: config.kind.clone(),
+                device_id: config.device_id.clone(),
+                width: config.width,
+                height: config.height,
+                format: config.format,
+                cursor: config.show_cursor,
+                exclude_self: config.exclude_self,
+                owner: config.expected_owner.clone(),
+                excluded: config.excluded_app_ids.clone(),
+                pinned: config.pinned_apps.clone(),
+            })
+        }
+        capture.Capture.open(config)?
+    }
+    fn poll(mut s: capture.Source) -> Option<capture.Item> fails { capture.Error } { capture.Capture.poll(mut s)? }
+    fn release(mut s: capture.Source, token: frame.Token) fails { capture.Error } { capture.Capture.release(mut s, token)? }
+    fn health(s: capture.Source) -> capture.Health fails { capture.Error } { capture.Capture.health(s)? }
+    fn set_epoch(mut s: capture.Source, epoch: u64) fails { capture.Error } { capture.Capture.set_epoch(mut s, epoch)? }
+    fn set_paused(mut s: capture.Source, paused: bool) fails { capture.Error } { capture.Capture.set_paused(mut s, paused)? }
+    fn close(move s: capture.Source) { capture.Capture.close(move s) }
+}
+
+priv struct MockAppHostState {
+    inv: std.json.Value,
+    displays_json: str = "",
+    apps_json: str = "",
+    inv_calls: u64 = 0,
+    rpc_calls: u64 = 0,
+    bound_configs: Vec<str> = [],
+    bound_banks: Vec<u16> = [],
+    bind_ok: bool = true,
+}
+
+priv layer MockAppHost(st: std.sync.Shared<std.sync.Mutex<MockAppHostState>>): Host needs { Host } {
+    fn browser_open(i: u32, w: u32, h: u32, fps: u32, flags: u32, page: [u8], origin: i64, now: i64) -> bool {
+        Host.browser_open(i, w, h, fps, flags, page, origin, now)
+    }
+    fn browser_frame(i: u32, op: u32, mut pixels: [u8]) -> i64 { Host.browser_frame(i, op, mut pixels) }
+    fn browser_pcm(i: u32, pos: i64, mut dst: [f32]) { Host.browser_pcm(i, pos, mut dst) }
+    fn browser_public(host: [u8]) -> bool { Host.browser_public(host) }
+    fn decode(kind: u32, stream: u32, stamp: i64, data: [u8], token: u64) -> u64 { Host.decode(kind, stream, stamp, data, token) }
+    fn inventory(_cameras: bool, _sound: bool, _screens: bool) -> std.json.Value {
+        st.with_mutex { mut s => s.inv_calls += 1; s.inv.clone() }
+    }
+    fn os_rpc(method: str, _params: str) -> str {
+        st.with_mutex { mut s =>
+            s.rpc_calls += 1
+            if method == "running_apps" { s.apps_json.clone() }
+            else if method == "app_displays" { s.displays_json.clone() }
+            else { "" }
+        }
+    }
+    fn camera_frame(generation: u64, token: u64, pts: i64) -> bool { Host.camera_frame(generation, token, pts) }
+    fn ring_open(name: [u8]) -> bool { Host.ring_open(name) }
+    fn ring_close() { Host.ring_close() }
+    fn ring_receive() { Host.ring_receive() }
+    fn screen_bind(token: u64, config: [u8], mut width: u32, mut height: u32) -> bool {
+        st.with_mutex { mut s =>
+            let txt = std.text.from_utf8_lossy(config)
+            s.bound_configs.push(txt.clone())
+            s.bound_banks.push(frame.Token.from_bits(token).bank())
+            if !s.bind_ok { return false }
+            let obj = std.json.Value.parse(txt) ?? .Null
+            let w = isocast.proto.number(obj, "width", 640).to_u32()
+            let h = isocast.proto.number(obj, "height", 360).to_u32()
+            width = if w > 0 { w } else { 640 }
+            height = if h > 0 { h } else { 360 }
+            true
+        }
+    }
+    fn jpeg(pixels: [u8], w: u32, h: u32, quality: f32, mut output: [u8]) -> u64 { Host.jpeg(pixels, w, h, quality, mut output) }
+    fn opus(samples: [f32], mut data: [u8]) -> u32 { Host.opus(samples, mut data) }
+    fn opus_close() { Host.opus_close() }
+    fn filter_open(i: u32, data: [u8], params: [u8]) -> bool { Host.filter_open(i, data, params) }
+    fn filter_guest() -> u8 { Host.filter_guest() }
+    fn filter_pcm(i: u32, mut block: [f32]) { Host.filter_pcm(i, mut block) }
+    fn vst_pcm(id: u32, bus: u32, epoch: u64, at: u64, config: [u8], mut block: [f32], side: [f32]) -> bool {
+        Host.vst_pcm(id, bus, epoch, at, config, mut block, side)
+    }
+    fn vst_retire(id: u32, bus: u32) { Host.vst_retire(id, bus) }
+    fn vst_latched(id: u32, bus: u32) -> bool { Host.vst_latched(id, bus) }
+    fn vst_demand(bus: u32, mask: u32) { Host.vst_demand(bus, mask) }
+    fn vst_close(bus: u32) { Host.vst_close(bus) }
+    fn filters_close() { Host.filters_close() }
+    fn plugin_copy(src: [u8], dest: [u8]) -> bool { Host.plugin_copy(src, dest) }
+    fn plugin_erase(path: [u8]) { Host.plugin_erase(path) }
+    fn plugin_alive(child: u32) -> bool { Host.plugin_alive(child) }
+    fn plugin_launch(json: [u8]) -> u32 { Host.plugin_launch(json) }
+    fn plugin_stop(pid: u32) { Host.plugin_stop(pid) }
+    fn publish(source: [u8], dest: [u8]) -> bool { Host.publish(source, dest) }
+    fn save_png(path: [u8], data: [u8]) -> bool { Host.save_png(path, data) }
+    fn png(pixels: [u8], w: u32, h: u32, jpeg: bool, mut output: [u8]) -> u64 { Host.png(pixels, w, h, jpeg, mut output) }
+    fn send_report(endpoint: [u8], data: [u8]) -> bool { Host.send_report(endpoint, data) }
+    fn inode(path: [u8]) -> u64 { Host.inode(path) }
+    fn chat_stop() { Host.chat_stop() }
+    fn chat_begin(endpoint: [u8]) -> bool { Host.chat_begin(endpoint) }
+    fn chat_send(data: [u8]) { Host.chat_send(data) }
+    fn chat_read(mut data: [u8]) -> i32 { Host.chat_read(mut data) }
+    fn chat_paint(pixels: [u8], width: u32, height: u32) { Host.chat_paint(pixels, width, height) }
+    fn chat_frame(token: u64) -> bool { Host.chat_frame(token) }
+    fn clip_open(i: u32, path: [u8], speed: f64, looping: bool, audio: bool) -> bool { Host.clip_open(i, path, speed, looping, audio) }
+    fn clip_frame(i: u32, token: u64, slot: u64, fps: u32, mut width: u32, mut height: u32) -> bool {
+        Host.clip_frame(i, token, slot, fps, mut width, mut height)
+    }
+    fn clip_pcm(i: u32, start: u64, mut dst: [f32]) -> bool { Host.clip_pcm(i, start, mut dst) }
+    fn clips_close() { Host.clips_close() }
+    fn picture_open(path: [u8], max_bytes: u64, mut size: u64) -> i64 { Host.picture_open(path, max_bytes, mut size) }
+    fn picture_read(handle: i64, mut dst: [u8]) -> i64 { Host.picture_read(handle, mut dst) }
+    fn picture_close(handle: i64) { Host.picture_close(handle) }
+    fn still_stage(pixels: [u8], width: u32, height: u32, cacheable: bool) -> u64 { Host.still_stage(pixels, width, height, cacheable) }
+    fn still_bind(slot: u32, still_id: u64, token: u64, mut width: u32, mut height: u32) -> bool {
+        Host.still_bind(slot, still_id, token, mut width, mut height)
+    }
+    fn still_drop(still_id: u64) { Host.still_drop(still_id) }
+    fn svg_spawn(exe: [u8], req_w: u32, req_h: u32, data: [u8]) -> i64 { Host.svg_spawn(exe, req_w, req_h, data) }
+    fn svg_poll(handle: i64, mut dst: [u8]) -> i64 { Host.svg_poll(handle, mut dst) }
+    fn svg_close(handle: i64) { Host.svg_close(handle) }
+    fn timer() -> i32 { Host.timer() }
+    fn timer_close(fd: i32) { Host.timer_close(fd) }
+    fn wait(fd: i32, due: u64) -> bool { Host.wait(fd, due) }
+    fn begin_times() { Host.begin_times() }
+    fn mark() -> u64 { Host.mark() }
+    fn span(stage: u32, start: u64) { Host.span(stage, start) }
+    fn wake(slot: u64, us: u64, slept: bool, wait_us: u64, media_us: u64) { Host.wake(slot, us, slept, wait_us, media_us) }
+    fn policy_default() -> bool { Host.policy_default() }
+    fn activity(start: bool) { Host.activity(start) }
+    fn gpu(ns: u64) { Host.gpu(ns) }
+    fn quantile(stage: u32, percentile: u32) -> u64 { Host.quantile(stage, percentile) }
+    fn unlink(path: [u8]) { Host.unlink(path) }
+    fn wall() -> u64 { Host.wall() }
+    fn pid() -> u64 { Host.pid() }
+    fn random(mut dst: [u8]) { Host.random(mut dst) }
+    fn relay_read(mut dst: [u8]) -> i32 { Host.relay_read(mut dst) }
+    fn signals(path: [u8]) -> bool { Host.signals(path) }
+    fn now_ticks() -> u64 { Host.now_ticks() }
+    fn sleep_until(ticks: u64) -> bool { Host.sleep_until(ticks) }
+    fn set_realtime_thread(period: u32, budget: u32, limit: u32) -> bool { Host.set_realtime_thread(period, budget, limit) }
+    fn read_video_packet(token: frame.Token, mut dst: [u8]) -> u64 { Host.read_video_packet(token, mut dst) }
+    fn read_audio_packet(token: frame.Token, mut dst: [u8]) -> u64 { Host.read_audio_packet(token, mut dst) }
+    fn label(part: Backend) -> str { Host.label(part) }
+}
+
+priv fn drain_app_watch(b: Bridge, os: str) -> bool needs { Host } {
+    if b.app_watch.reqs.try_recv().is_ok() {
+        app_watch_step(b, os)
+        return true
+    }
+    false
+}
+
+test "S1/S2/N1: pinned application allowlist, hidden-app leaks, UUID/localized display matching and Rust parity" {
+    let inv = isocast.proto.parse_json(r#"{"displays":[
+        {"id":"1","uuid":"37D8832A-2D66-02CA-B9F7-8F30A301B230","name":"Built-in Retina Display","main":true,"width":5120,"height":2880},
+        {"id":"DP-2","uuid":"AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE","name":"Side Panel","main":false,"width":2560,"height":1440},
+        {"id":"3","name":"Display 3","main":false,"width":1920,"height":1080}
+    ],"windows":[]}"#)?
+    let displays = isocast.proto.items(isocast.proto.get(inv, "displays"))
+
+    // S2 + Rust display matching: main, exact id (case-sensitive), UUID (case-insensitive),
+    // localized name (exact then case-insensitive), display-<id> fallback without UUID,
+    // explicit empty string "" and unknown selectors fail closed.
+    assert match_display_row(displays, "main") == .Some(("1", 5120u32, 2880u32))
+    assert match_display_row(displays, "DP-2") == .Some(("DP-2", 2560u32, 1440u32))
+    assert match_display_row(displays, "dp-2").is_none()
+    assert match_display_row(displays, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee") == .Some(("DP-2", 2560u32, 1440u32))
+    assert match_display_row(displays, "Built-in Retina Display") == .Some(("1", 5120u32, 2880u32))
+    assert match_display_row(displays, "side panel") == .Some(("DP-2", 2560u32, 1440u32))
+    assert match_display_row(displays, "display-3") == .Some(("3", 1920u32, 1080u32))
+    assert match_display_row(displays, "").is_none()
+    assert match_display_row(displays, "   ").is_none()
+    assert match_display_row(displays, "missing-display").is_none()
+    // init_device also resolves OBS display_uuid for display sources (S2 Scenario A).
+    assert init_device(inv, "displays", "37d8832a-2d66-02ca-b9f7-8f30a301b230")? == "1"
+    assert init_device(inv, "displays", "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE")? == "DP-2"
+    // inventory() emits uuid when present.
+    let rate = mediatime.Rate.new(60, 1)?
+    let dev_inv = inventory([capture.DeviceInfo { id: "9", name: "Studio Display", uuid: "492D94C1-B0A3-42DA-896D-3C7C0C37D893",
+        kind: .Display, width: 5120, height: 2880, rate, formats: [.Nv12], is_default: true,
+        is_network: false, is_hdr: false, is_bluetooth_hfp: false, channels: 0, sample_rate: 0 }], [])
+    assert isocast.proto.text(isocast.proto.items(isocast.proto.get(dev_inv, "displays"))[0], "uuid", "") == "492D94C1-B0A3-42DA-896D-3C7C0C37D893"
+
+    // Rust app_text_matches parity: no whitespace trimming, direct bundle only,
+    // real applicationName == bundleIdentifier substring matches, U+0130 folds to i+U+0307.
+    assert app_row_matches("Safari", "com.apple.Safari", "com.apple.safari")
+    assert app_row_matches("Safari", "com.apple.Safari", "saf")
+    assert !app_row_matches("Safari", "com.apple.Safari", " Safari ")
+    assert app_row_matches("My App ", "com.example.myapp", "App ")
+    assert !app_row_matches("Safari", "com.apple.Safari", "com.apple")
+    assert app_row_matches("com.apple.Safari", "com.apple.Safari", "apple")
+    assert !app_row_matches("", "com.apple.Safari", "apple")
+    assert app_row_matches("\u{0130}stanbul", "com.example.ist", "i\u{0307}stan")
+    assert !app_row_matches("Safari", "com.apple.Safari", "")
+    assert !app_row_matches("Safari", "com.apple.Safari", "   ")
+    assert !app_row_matches("Safari", "com.apple.Safari", "window:10")
+    assert !app_row_matches("Safari", "com.apple.Safari", "Saf\nari")
+
+    // Enclosing-only bundle (direct_bundle: false) is NOT matched by bundle query,
+    // yet IS still blocked by hidden-app policy when matched by name.
+    let helper_only: Vec<RunningApp> = [
+        RunningApp { pid: 10, start_sec: 100, app: "Helper", bundle_id: "com.example.outer", direct_bundle: false },
+    ]
+    assert resolve_app_from_lists(displays, helper_only, "com.example.outer", "main", [], "macos").is_none()
+    assert resolve_app_from_lists(displays, helper_only, "Helper", "main", [], "macos").is_some()
+    let hide_outer: Vec<isocast.proto.HiddenApp> = [isocast.proto.HiddenApp { id: "com.example.outer", name: "Outer" }]
+    assert resolve_app_from_lists(displays, helper_only, "Helper", "main", hide_outer, "macos").is_none()
+
+    // S1.1: Hidden child bundle / web app is NOT pinned; com.google.Chrome stays in excluded
+    // and only PID 100 gets allowed_hidden = ["com.google.Chrome"].
+    let chrome_apps: Vec<RunningApp> = [
+        RunningApp { pid: 100, start_sec: 10, app: "Google Chrome", bundle_id: "com.google.Chrome" },
+        RunningApp { pid: 101, start_sec: 11, app: "Google Chrome - Mail", bundle_id: "com.google.Chrome.app.secret" },
+        RunningApp { pid: 102, start_sec: 12, app: "Google Chrome Helper", bundle_id: "com.other.helper" },
+    ]
+    let hide_chrome: Vec<isocast.proto.HiddenApp> = [isocast.proto.HiddenApp { id: "com.google.Chrome", name: "Google Chrome" }]
+    let r_chrome = resolve_app_from_lists(displays, chrome_apps, "Google Chrome", "main", hide_chrome, "macos") ?? fail fault("chrome")
+    assert r_chrome.excluded == ["com.google.Chrome"]
+    assert r_chrome.pinned.len() == 2
+    assert r_chrome.pinned[0].pid == 100 && r_chrome.pinned[0].allowed_hidden == ["com.google.Chrome"]
+    // PID 102 (distinct bundle) has empty allowed_hidden so sck.m excludes it if enclosed in Chrome.app.
+    assert r_chrome.pinned[1].pid == 102 && r_chrome.pinned[1].allowed_hidden.is_empty()
+
+    // S1.2: Forged/stale hidden_apps[].name ("Code" for com.example.xcode) never drops
+    // com.example.xcode from excluded and never pins PID 101.
+    let code_apps: Vec<RunningApp> = [
+        RunningApp { pid: 101, start_sec: 20, app: "Xcode", bundle_id: "com.example.xcode" },
+        RunningApp { pid: 202, start_sec: 21, app: "Code", bundle_id: "com.microsoft.VSCode" },
+    ]
+    let forged: Vec<isocast.proto.HiddenApp> = [isocast.proto.HiddenApp { id: "com.example.xcode", name: "Code" }]
+    let r_code = resolve_app_from_lists(displays, code_apps, "Code", "Side Panel", forged, "macos") ?? fail fault("code")
+    assert r_code.pinned.len() == 1 && r_code.pinned[0].pid == 202 && r_code.pinned[0].allowed_hidden.is_empty()
+    assert r_code.excluded == ["com.example.xcode"]
+
+    // S1.3: Bundleless and guarded-path processes fail closed when any app is hidden.
+    let sec_apps: Vec<RunningApp> = [
+        RunningApp { pid: 101, start_sec: 30, app: "Secret", bundle_id: "", direct_bundle: false, guarded: false },
+        RunningApp { pid: 102, start_sec: 31, app: "SectorTool", bundle_id: "", direct_bundle: false, guarded: true },
+        RunningApp { pid: 202, start_sec: 32, app: "Sector", bundle_id: "com.example.sector" },
+    ]
+    let hide_sec: Vec<isocast.proto.HiddenApp> = [isocast.proto.HiddenApp { id: "com.example.secret", name: "Secret" }]
+    let r_sec = resolve_app_from_lists(displays, sec_apps, "Sec", "main", hide_sec, "macos") ?? fail fault("sec")
+    assert r_sec.pinned.len() == 1 && r_sec.pinned[0].pid == 202
+    // Even an exact name match on a guarded-path bundleless process is refused while hidden apps exist.
+    assert resolve_app_from_lists(displays, sec_apps, "SectorTool", "main", hide_sec, "macos").is_none()
+    // Non-guarded bundleless exact match (explicitly allowed) sets allow_bundleless = true.
+    let tool_apps: Vec<RunningApp> = [RunningApp { pid: 300, start_sec: 40, app: "MyTool", bundle_id: "", direct_bundle: false, guarded: false }]
+    let r_tool = resolve_app_from_lists(displays, tool_apps, "MyTool", "main", hide_sec, "macos") ?? fail fault("tool")
+    assert r_tool.pinned.len() == 1 && r_tool.pinned[0].allow_bundleless
+
+    // Non-macOS refuses application capture.
+    assert resolve_app_from_lists(displays, code_apps, "Code", "main", [], "windows").is_none()
+    assert resolve_app_from_lists(displays, code_apps, "Code", "main", [], "linux").is_none()
+}
+
+test "S1/S5/N1: application feed runs liveness off media thread, survives transient errors, detects PID reuse and live hide" {
+    let displays_json = r#"[{"id":"1","uuid":"11111111-1111-1111-1111-111111111111","name":"Studio Display","main":true,"width":5120,"height":2880},{"id":"2","uuid":"22222222-2222-2222-2222-222222222222","name":"Side Panel","main":false,"width":2560,"height":1440}]"#
+    let host_st = std.sync.Shared.new_mutex(MockAppHostState { inv: .Null, displays_json, apps_json: "[]" })
+    defer std.sync.Shared.release_mutex(move host_st)
+    let opens = std.sync.Shared.new_mutex(Vec.new<AppSpyOpen>())
+    defer std.sync.Shared.release_mutex(move opens)
+    let sim = capture.Simulation.new(33000, [])
+    defer sim.close()
+    let frames = std.sync.Shared.new_mutex(CoverFrames {})
+    defer std.sync.Shared.release_mutex(move frames)
+
+    provide { std.sys.MemFs, reactor.Reactor.Sim(reactor.Faults {}), Host.Disabled, MockAppHost(host_st),
+              Codecs.Disabled, AllowScreenCodecs, capture.Capture.Sim(sim), AppCaptureSpy(opens) } {
+        let io = reactor.Reactor.open(reactor.Config { max_conns: 16 })?
+        defer reactor.Reactor.close(move io)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+
+        // Default display is "main", explicit empty display stays "" (fails closed).
+        let defaults_setup = isocast.proto.parse_setup(r#"{"version":1,"name":"Def","canvas":{"width":1920,"height":1080,"fps":60},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"def_app","kind":"application","app":"Safari"},{"id":"empty_disp","kind":"application","app":"Safari","display":""}],"scenes":[{"id":"main","items":[{"source":"def_app"},{"source":"empty_disp"}]}]}"#)?
+        let def_w = video_inputs(defaults_setup, false)
+        assert def_w.len() == 2 && def_w[0].cursor && def_w[0].display == "main" && !def_w[0].ten_bit
+        assert def_w[1].display == ""
+
+        // Target Side Panel by lowercase UUID (S2) with 10-bit per-source ISO override.
+        let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"AppCap","canvas":{"width":1920,"height":1080,"fps":60},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}},"iso":{"enabled":true,"sources":["safari"],"encoder":{"codec":"hevc","bit_depth":8}}},"sources":[{"id":"safari","kind":"application","app":"Safari","display":"22222222-2222-2222-2222-222222222222","cursor":false,"encoder":{"bit_depth":10}}],"scenes":[{"id":"main","items":[{"source":"safari"}]}]}"#)?
+        let wanted = video_inputs(setup, false)
+        let feeds = Vec.new_linear<VideoFeed>()
+        defer close_feeds(move feeds)
+        reconcile_video(mut feeds, wanted)
+        let d = Demand { epoch: 1 }
+
+        // 1. First pull_video enqueues a background snapshot with ZERO Host calls on the media thread.
+        pull_video(b, mut feeds, "macos", setup, d, 0, [])
+        assert feeds[0].stream.is_none() && feeds[0].state == 6
+        host_st.with_mutex { s => assert s.inv_calls == 0 && s.rpc_calls == 0 }
+        // Worker runs: transient error ("") -> open fails closed (APP_NOT_RUNNING).
+        host_st.with_mutex { mut s => s.apps_json = "" }
+        assert drain_app_watch(b, "macos")
+        host_st.with_mutex { s => assert s.inv_calls == 0 && s.rpc_calls == 2 }
+        pull_video(b, mut feeds, "macos", setup, d, 100, [])
+        assert feeds[0].stream.is_none() && feeds[0].state == APP_NOT_RUNNING
+        opens.with_mutex { rows => assert rows.is_empty() }
+
+        // 2. App launches (PID 500, start 1000.5): worker polls, media thread opens pinned P010 at 2560x1440.
+        host_st.with_mutex { mut s => s.apps_json = r#"[{"pid":500,"start_sec":1000,"start_usec":5,"app":"Safari","bundle_id":"com.apple.Safari","direct_bundle":true}]"# }
+        pull_video(b, mut feeds, "macos", setup, d, 3 * mediatime.TICKS_PER_SEC, [])
+        host_st.with_mutex { s => assert s.inv_calls == 0 && s.rpc_calls == 2 }
+        assert drain_app_watch(b, "macos")
+        pull_video(b, mut feeds, "macos", setup, d, 3 * mediatime.TICKS_PER_SEC + 100, [])
+        assert feeds[0].stream.is_some() && feeds[0].bound_apps.len() == 1 && feeds[0].bound_apps[0].pid == 500
+        opens.with_mutex { rows =>
+            assert rows.len() == 1
+            let o = rows[0]
+            assert o.kind is .Application && o.device_id == "2" && o.width == 2560 && o.height == 1440
+            assert o.format is .P010 && !o.cursor && !o.exclude_self && o.owner.is_empty()
+            assert o.pinned.len() == 1 && o.pinned[0].pid == 500 && o.pinned[0].start_sec == 1000 && o.pinned[0].start_usec == 5
+        }
+
+        // 3. S5: Transient SCK error ("") while running MUST keep the live stream open!
+        host_st.with_mutex { mut s => s.apps_json = "" }
+        let before_rpc = host_st.with_mutex { s => s.rpc_calls }
+        pull_video(b, mut feeds, "macos", setup, d, 6 * mediatime.TICKS_PER_SEC, [])
+        host_st.with_mutex { s => assert s.inv_calls == 0 && s.rpc_calls == before_rpc }
+        assert drain_app_watch(b, "macos")
+        pull_video(b, mut feeds, "macos", setup, d, 6 * mediatime.TICKS_PER_SEC + 100, [])
+        assert feeds[0].stream.is_some()
+        opens.with_mutex { rows => assert rows.len() == 1 }
+
+        // 4. N1: Same-PID relaunch (PID 500, start 2000.9) is detected and reopens directly from snapshot.
+        host_st.with_mutex { mut s => s.apps_json = r#"[{"pid":500,"start_sec":2000,"start_usec":9,"app":"Safari","bundle_id":"com.apple.Safari","direct_bundle":true}]"# }
+        pull_video(b, mut feeds, "macos", setup, d, 9 * mediatime.TICKS_PER_SEC, [])
+        assert drain_app_watch(b, "macos")
+        pull_video(b, mut feeds, "macos", setup, d, 9 * mediatime.TICKS_PER_SEC + 100, [])
+        assert feeds[0].stream.is_some() && feeds[0].bound_apps[0].start_sec == 2000
+        opens.with_mutex { rows => assert rows.len() == 2 && rows[1].pinned[0].start_sec == 2000 }
+
+        // 5. S1.6: Live hide_app of an unrelated/enclosing bundle ID tears down and reopens with it in excluded_app_ids.
+        let hide_foo: Vec<isocast.proto.HiddenApp> = [isocast.proto.HiddenApp { id: "com.example.foo", name: "Foo" }]
+        enforce_window_hidden(mut feeds, hide_foo, "macos")
+        assert feeds[0].stream.is_none() && feeds[0].state == APP_NOT_RUNNING
+        pull_video(b, mut feeds, "macos", setup, d, 9 * mediatime.TICKS_PER_SEC + 200, hide_foo)
+        assert feeds[0].stream.is_some() && feeds[0].bound_excluded == ["com.example.foo"]
+        opens.with_mutex { rows => assert rows.len() == 3 && rows[2].excluded == ["com.example.foo"] }
+
+        // 6. App quits (ok=true, "[]"): stops feed and sets APP_NOT_RUNNING.
+        host_st.with_mutex { mut s => s.apps_json = "[]" }
+        pull_video(b, mut feeds, "macos", setup, d, 12 * mediatime.TICKS_PER_SEC, hide_foo)
+        assert drain_app_watch(b, "macos")
+        pull_video(b, mut feeds, "macos", setup, d, 12 * mediatime.TICKS_PER_SEC + 100, hide_foo)
+        assert feeds[0].stream.is_none() && feeds[0].state == APP_NOT_RUNNING && feeds[0].last.is_none()
+
+        // 7. App relaunches (PID 777), then native disconnect reports APP_NOT_RUNNING (not 3) and does not reopen stale snap.
+        host_st.with_mutex { mut s => s.apps_json = r#"[{"pid":777,"start_sec":3000,"start_usec":0,"app":"Safari","bundle_id":"com.apple.Safari","direct_bundle":true}]"# }
+        pull_video(b, mut feeds, "macos", setup, d, 14 * mediatime.TICKS_PER_SEC, hide_foo)
+        assert drain_app_watch(b, "macos")
+        pull_video(b, mut feeds, "macos", setup, d, 14 * mediatime.TICKS_PER_SEC + 100, hide_foo)
+        assert feeds[0].stream.is_some() && feeds[0].bound_apps[0].pid == 777
+        let .Some(live_s) = feeds[0].stream.take() else { fail fault("stream") }
+        let inj = try sim.inject(live_s, .Disconnected("exited"))
+        if std.mem.replace(mut feeds[0].stream, .Some(move live_s)) is .Some(old) { capture.Capture.close(move old) }
+        assert inj.is_ok()
+        pull_video(b, mut feeds, "macos", setup, d, 14 * mediatime.TICKS_PER_SEC + 200, hide_foo)
+        assert feeds[0].stream.is_none() && feeds[0].state == APP_NOT_RUNNING
+        // Next tick before retry does NOT reopen from the stale snapshot.
+        pull_video(b, mut feeds, "macos", setup, d, 14 * mediatime.TICKS_PER_SEC + 300, hide_foo)
+        assert feeds[0].stream.is_none()
+        opens.with_mutex { rows => assert rows.len() == 4 }
+
+        // 8. Host.inventory was NEVER called (no window scan).
+        host_st.with_mutex { s => assert s.inv_calls == 0 }
+
+        // 9. Windows and Linux reject application feeds without calling Capture.open.
+        let win_feeds = Vec.new_linear<VideoFeed>()
+        defer close_feeds(move win_feeds)
+        reconcile_video(mut win_feeds, wanted)
+        pull_video(b, mut win_feeds, "windows", setup, d, 0, [])
+        assert win_feeds[0].stream.is_none() && win_feeds[0].state == APP_UNSUPPORTED
+        pull_video(b, mut win_feeds, "linux", setup, d, 3 * mediatime.TICKS_PER_SEC, [])
+        assert win_feeds[0].stream.is_none() && win_feeds[0].state == APP_UNSUPPORTED
+        opens.with_mutex { rows => assert rows.len() == 4 }
+    }
+}
+
+test "N7: scripted test screen isolates same-name hidden apps, uses dedicated bank, rejects empty display, and handles quit/relaunch" {
+    let host_st = std.sync.Shared.new_mutex(MockAppHostState { inv: .Null, apps_json: "[]" })
+    defer std.sync.Shared.release_mutex(move host_st)
+    let frames = std.sync.Shared.new_mutex(CoverFrames {})
+    defer std.sync.Shared.release_mutex(move frames)
+
+    provide { std.sys.MemFs, reactor.Reactor.Sim(reactor.Faults {}), Surfaces.Disabled, Host.Disabled, MockAppHost(host_st) } {
+        let io = reactor.Reactor.open(reactor.Config { max_conns: 16 })?
+        defer reactor.Reactor.close(move io)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+        let script = isocast.proto.parse_json(r#"{
+            "picture": "/tmp/bg.png",
+            "displays": [
+                {"id":"1","uuid":"11111111-1111-1111-1111-111111111111","name":"Main","main":true,"width":1280,"height":720},
+                {"id":"2","uuid":"22222222-2222-2222-2222-222222222222","name":"Side","main":false,"width":800,"height":600}
+            ],
+            "windows": [
+                ["com.microsoft.VSCode",[0.1,0.1,0.5,0.5],"Code","2"],
+                ["com.example.secret",[0.6,0.2,0.9,0.8],"Code","2"]
+            ],
+            "applications": [
+                {"pid":101,"start_sec":10,"app":"Code","bundle_id":"com.microsoft.VSCode","display":"2","from":1.0,"until":2.0},
+                {"pid":101,"start_sec":20,"app":"Code","bundle_id":"com.microsoft.VSCode","display":"2","from":3.0,"until":5.0},
+                {"pid":999,"start_sec":10,"app":"Code","bundle_id":"com.example.secret","display":"2","from":0.0,"until":10.0}
+            ]
+        }"#)?
+        let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"ScriptApp","canvas":{"width":640,"height":360,"fps":30},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"app","kind":"application","app":"Code","display":"22222222-2222-2222-2222-222222222222","cursor":false},{"id":"empty_disp","kind":"application","app":"Code","display":""}],"scenes":[{"id":"main","items":[{"source":"app"},{"source":"empty_disp"}]}]}"#)?
+        let hidden: Vec<isocast.proto.HiddenApp> = [isocast.proto.HiddenApp { id: "com.example.secret" }]
+        let p = StandIn { doc: script }
+        let d = Demand { version: 1, epoch: 1 }
+
+        // t=0.5: only hidden same-name app is running -> neither binds.
+        sync_scripted_apps(mut p, b, setup, d, "macos", hidden, 0.5)
+        assert p.screens.is_empty()
+
+        // t=1.5: VSCode running -> binds ONLY VSCode window (not hidden com.example.secret "Code"),
+        // passes hidden_apps, uses dedicated bank 19750 (outside browser 19700..19731), empty_disp stays absent.
+        sync_scripted_apps(mut p, b, setup, d, "macos", hidden, 1.5)
+        assert p.screens.len() == 1 && p.screens[0].id == "app" && p.screens[0].frame.width == 800 && p.screens[0].frame.height == 600
+        host_st.with_mutex { s =>
+            assert s.bound_configs.len() == 1 && s.bound_banks[0] == SCRIPTED_APP_BANK
+            let cfg = isocast.proto.parse_json(s.bound_configs[0]) ?? .Null
+            assert isocast.proto.text(cfg, "mode", "") == "application"
+            assert !isocast.proto.flag(cfg, "cursor", true)
+            let wins = isocast.proto.items(isocast.proto.get(cfg, "windows"))
+            assert wins.len() == 1 && isocast.proto.items(wins[0])[0].as_str() == .Some("com.microsoft.VSCode")
+            let h_rows = isocast.proto.items(isocast.proto.get(cfg, "hidden_apps"))
+            assert h_rows.len() == 1 && isocast.proto.text(h_rows[0], "id", "") == "com.example.secret"
+        }
+
+        // t=2.5: VSCode quit -> screen removed.
+        sync_scripted_apps(mut p, b, setup, d, "macos", hidden, 2.5)
+        assert p.screens.is_empty()
+
+        // t=3.5: VSCode relaunched (same PID 101, new start_sec 20) -> rebinds cleanly.
+        sync_scripted_apps(mut p, b, setup, d, "macos", hidden, 3.5)
+        assert p.screens.len() == 1 && p.screens[0].id == "app"
+        host_st.with_mutex { s => assert s.bound_configs.len() == 2 }
+    }
+}
+
+test "extra_config, output_spec, setup_encoder_needs (N3), snap_video_inputs (N5), and saved_collection (S4)" {
+    let rate = mediatime.Rate.new(30, 1)?
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"IsoDepth","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"ten","kind":"display","encoder":{"bit_depth":10}},{"id":"eight","kind":"application","app":"Safari","encoder":{"bit_depth":8}},{"id":"def","kind":"camera"}],"scenes":[{"id":"main","items":[{"source":"ten"},{"source":"eight"},{"source":"def"}]}],"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264","bit_depth":8}},"iso":{"enabled":true,"sources":["ten","eight","def"],"encoder":{"codec":"hevc","quality":"incredible"}}}}"#)?
+    let c_ten = extra_config(setup, View { source: "ten", width: 640, height: 360 }, rate)?
+    let c_eight = extra_config(setup, View { source: "eight", width: 640, height: 360 }, rate)?
+    let c_def = extra_config(setup, View { source: "def", width: 640, height: 360 }, rate)?
+    assert c_ten.codec is .Hevc && c_ten.format is .P010
+    assert c_eight.codec is .Hevc && c_eight.format is .Nv12
+    assert c_def.codec is .Hevc && c_def.format is .P010
+
+    let changed = isocast.proto.parse_setup(setup.raw.encode().replace(r#""id":"eight","kind":"application","app":"Safari","encoder":{"bit_depth":8}"#, r#""id":"eight","kind":"application","app":"Safari","encoder":{"bit_depth":10}"#))?
+    assert output_spec(setup) != output_spec(changed)
+
+    // N3: setup_encoder_needs tracks both H.264 and HEVC and extra-canvas incredible HEVC 10-bit.
+    assert setup_encoder_needs(setup)? == (true, true, true)
+    let extra_inc = isocast.proto.parse_setup(r#"{"version":1,"name":"N3","canvas":{"width":640,"height":360,"fps":30},"vertical":{"width":360,"height":640,"fps":30,"recording":{"encoder":{"codec":"hevc","quality":"incredible"}}},"sources":[],"scenes":[],"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264","bit_depth":8}}}}"#)?
+    assert setup_encoder_needs(extra_inc)? == (true, true, true)
+    let hevc_plus_stream = isocast.proto.parse_setup(r#"{"version":1,"name":"N3b","canvas":{"width":640,"height":360,"fps":30},"sources":[],"scenes":[],"recording":{"folder":"/takes","program":{"encoder":{"codec":"hevc","bit_depth":8}}},"stream":{"service":"twitch","enabled":true}}"#)?
+    assert setup_encoder_needs(hevc_plus_stream)? == (true, true, false)
+
+    // N5: idle snapshot never opens screen capture in P010 when ISO is disabled or 8-bit.
+    let snap_src = isocast.proto.parse_setup(r#"{"version":1,"name":"N5","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"desk","kind":"display","encoder":{"bit_depth":10}},{"id":"app","kind":"application","app":"Safari","encoder":{"bit_depth":10}}],"scenes":[{"id":"main","items":[{"source":"desk"},{"source":"app"}]}],"recording":{"folder":"/takes","program":{"encoder":{"codec":"prores422","container":"mov"}},"iso":{"enabled":false,"sources":["desk","app"],"encoder":{"codec":"hevc","bit_depth":8}}}}"#)?
+    let refs = std.BTreeSet.new<str>()
+    let _ = refs.insert("desk")
+    let _ = refs.insert("app")
+    let only = snap_only_setup(snap_src, Demand {}, refs)
+    let sv = snap_video_inputs(only, refs, false)
+    assert sv.len() == 2 && !sv[0].ten_bit && !sv[1].ten_bit
+
+    // S4: saved_collection loads legacy invalid encoder settings instead of failing startup.
+    let legacy_doc = isocast.proto.parse_json(r#"{"version":1,"name":"Legacy","canvas":{"width":640,"height":360,"fps":30},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}},"iso":{"enabled":false,"encoder":{"codec":"h264","bit_depth":10}}},"sources":[{"id":"s","kind":"display","encoder":{"bit_depth":10,"bogus":true}}],"scenes":[{"id":"main","items":[{"source":"s"}]}]}"#)?
+    let loaded = saved_collection(legacy_doc, "collection")?
+    assert loaded.name == "Legacy"
+}

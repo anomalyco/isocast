@@ -80,7 +80,14 @@ pub fn file_output(program: isocast.proto.Output, enc: std.json.Value) -> isocas
         r.codec = isocast.proto.text(enc, "codec", program.codec)
         let fallback = if r.codec == "hevc" && isocast.proto.text(enc, "quality", "") == "incredible" { 10u32 }
             else if !isocast.proto.get(enc, "codec").is_null() { 8u32 } else { program.bit_depth }
-        r.bit_depth = isocast.proto.dimension(enc, "bit_depth", fallback)
+        let raw_bd = isocast.proto.get(enc, "bit_depth")
+        if !raw_bd.is_null() {
+            let depth = isocast.proto.exact_bit_depth(raw_bd) ?? 0u32
+            if depth != 8 && depth != 10 { fail isocast.proto.invalid("encoder.bit_depth: choose 8 or 10") }
+            r.bit_depth = depth
+        } else {
+            r.bit_depth = fallback
+        }
         r.container = isocast.proto.text(enc, "container", if r.codec.starts_with("prores") { "mov" } else { program.container.clone() })
     }
     if r.codec.starts_with("prores") {
@@ -93,6 +100,29 @@ pub fn file_output(program: isocast.proto.Output, enc: std.json.Value) -> isocas
     if !(r.container is "mov" | "mp4" | "mkv") { fail isocast.proto.invalid("encoder.container: choose mov, mp4 or mkv") }
     if r.codec == "h264" && r.bit_depth != 8 { fail isocast.proto.invalid("encoder.bit_depth: H.264 requires 8") }
     if r.bit_depth != 8 && r.bit_depth != 10 { fail isocast.proto.invalid("encoder.bit_depth: choose 8 or 10") }
+    r
+}
+
+/// Resolve an ISO file's output format including optional sources[].encoder.bit_depth.
+pub fn file_output_for_source(program: isocast.proto.Output, iso_enc: std.json.Value, src_row: std.json.Value)
+    -> isocast.proto.Output fails { isocast.proto.RpcError } {
+    let base_enc = if iso_enc.is_null() { isocast.proto.default_iso_encoder() } else { iso_enc.clone() }
+    let r = file_output(program, base_enc)?
+    let enc = isocast.proto.get(src_row, "encoder")
+    if enc.is_null() { return r }
+    if !enc.is_object() { fail isocast.proto.invalid("encoder: expected an object") }
+    if enc is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            if k != "bit_depth" { fail isocast.proto.invalid("encoder.$k: only bit_depth is supported") }
+        }
+    }
+    let bd = isocast.proto.get(enc, "bit_depth")
+    if bd.is_null() { return r }
+    let depth = isocast.proto.exact_bit_depth(bd) ?? 0u32
+    if depth != 8 && depth != 10 { fail isocast.proto.invalid("encoder.bit_depth: choose 8 or 10") }
+    if r.codec == "h264" && depth != 8 { fail isocast.proto.invalid("encoder.bit_depth: H.264 requires 8") }
+    if !r.codec.starts_with("prores") { r.bit_depth = depth }
     r
 }
 
@@ -215,7 +245,8 @@ priv fn prepare_with_devices(s: isocast.proto.Setup, devices: std.json.Value, id
             if src.kind == "camera" && !isocast.proto.flag(rows[i], "enabled", true) {
                 fail isocast.proto.invalid("recording.iso.sources: camera ${src.id} is turned off")
             }
-            let format = file_output(r, isocast.proto.get(r.iso, "encoder"))?
+            let src_row = if i < rows.len() { rows[i].clone() } else { std.json.Value.Null }
+            let format = file_output_for_source(r, isocast.proto.get(r.iso, "encoder"), src_row)?
             add_file(mut m, s, devices, src.id, "iso", src.width, src.height, src.fps, format, r.iso, isocast.proto.value(iso_tracks(s, src)))?
         }
     }
@@ -608,4 +639,43 @@ test "ISO tracks include browser own audio when control_audio is true and mark m
     let listed = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":640,"height":360,"fps":30},"sources":[{"kind":"browser","id":"b1","url":"https://example.com","control_audio":true,"iso":true},{"kind":"browser","id":"b2","url":"https://example.com","control_audio":true,"iso":true,"audio":{"iso":true}},{"kind":"microphone","id":"mic","channels":[1]}],"recording":{"folder":"out","iso":{"audio":["mic"]}}}"#)?
     assert iso_tracks(listed, listed.sources[0]) == ["mic"]
     assert iso_tracks(listed, listed.sources[1]) == ["mic", "b2"]
+}
+
+test "per-source ISO bit_depth controls manifest bit_depth independently of recording.iso.encoder" {
+    let ten_with_eight = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":640,"height":360,"fps":30},"sources":[{"kind":"camera","id":"a","encoder":{"bit_depth":8}},{"kind":"application","id":"b","app":"Safari"}],"recording":{"folder":"out","program":{"encoder":{"codec":"h264","bit_depth":8}},"iso":{"enabled":true,"sources":["a","b"],"encoder":{"codec":"hevc","bit_depth":10,"container":"mov"}}}}"#)?
+    let m1 = prepare(ten_with_eight, "s1", "out", 1, 0, 0)?.manifest
+    assert m1.files[0].source == "program" && m1.files[0].bit_depth == 8
+    assert m1.files[1].source == "a" && m1.files[1].codec == "hevc" && m1.files[1].bit_depth == 8
+    assert m1.files[2].source == "b" && m1.files[2].codec == "hevc" && m1.files[2].bit_depth == 10
+
+    let incredible = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":640,"height":360,"fps":30},"sources":[{"kind":"display","id":"a","encoder":{"bit_depth":8}},{"kind":"camera","id":"b"}],"recording":{"folder":"out","program":{"encoder":{"codec":"hevc","bit_depth":8}},"iso":{"enabled":true,"sources":["a","b"],"encoder":{"codec":"hevc","quality":"incredible"}}}}"#)?
+    let m2 = prepare(incredible, "s2", "out", 1, 0, 0)?.manifest
+    assert m2.files[1].source == "a" && m2.files[1].bit_depth == 8
+    assert m2.files[2].source == "b" && m2.files[2].bit_depth == 10
+
+    let eight_with_ten = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":640,"height":360,"fps":30},"sources":[{"kind":"display","id":"a","encoder":{"bit_depth":10}},{"kind":"camera","id":"b"}],"recording":{"folder":"out","program":{"encoder":{"codec":"hevc","bit_depth":8}},"iso":{"enabled":true,"sources":["a","b"],"encoder":{"codec":"hevc"}}}}"#)?
+    let m3 = prepare(eight_with_ten, "s3", "out", 1, 0, 0)?.manifest
+    assert m3.files[1].source == "a" && m3.files[1].bit_depth == 10
+    assert m3.files[2].source == "b" && m3.files[2].bit_depth == 8
+
+    let prores = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":640,"height":360,"fps":30},"sources":[{"kind":"display","id":"a","encoder":{"bit_depth":8}}],"recording":{"folder":"out","program":{"encoder":{"codec":"h264"}},"iso":{"enabled":true,"sources":["a"],"encoder":{"codec":"prores422","container":"mov"}}}}"#)?
+    let m4 = prepare(prores, "s4", "out", 1, 0, 0)?.manifest
+    assert m4.files[1].source == "a" && m4.files[1].bit_depth == 10
+
+    let bad_h264 = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":640,"height":360,"fps":30},"sources":[{"kind":"display","id":"a","encoder":{"bit_depth":10}}],"recording":{"folder":"out","program":{"encoder":{"codec":"h264"}},"iso":{"enabled":true,"sources":["a"],"encoder":{"codec":"h264"}}}}"#)?
+    assert (try prepare(bad_h264, "s5", "out", 1, 0, 0)).is_err()
+
+    // Explicit invalid bit_depth on ProRes is rejected before clamping to 10 (N4).
+    let bad_prores = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":640,"height":360,"fps":30},"sources":[{"kind":"display","id":"a"}],"recording":{"folder":"out","program":{"encoder":{"codec":"h264"}},"iso":{"enabled":true,"sources":["a"],"encoder":{"codec":"prores422","container":"mov","bit_depth":12}}}}"#)?
+    assert (try prepare(bad_prores, "s6", "out", 1, 0, 0)).is_err()
+
+    // Omitted recording.iso.encoder uses Rust's IsoEncoder::default() (S4), not program.encoder.
+    let omitted = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":640,"height":360,"fps":30},"sources":[{"kind":"display","id":"a"}],"recording":{"folder":"out","program":{"encoder":{"codec":"hevc","bit_depth":10}},"iso":{"enabled":true,"sources":["a"]}}}"#)?
+    let m7 = prepare(omitted, "s7", "out", 1, 0, 0)?.manifest
+    assert m7.files[1].codec == isocast.proto.default_iso_codec() && m7.files[1].bit_depth == 8
+    if std.os.target() is .MacOs {
+        let omitted_ten = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":640,"height":360,"fps":30},"sources":[{"kind":"display","id":"a","encoder":{"bit_depth":10}}],"recording":{"folder":"out","program":{"encoder":{"codec":"h264","bit_depth":8}},"iso":{"enabled":true,"sources":["a"]}}}"#)?
+        let m8 = prepare(omitted_ten, "s8", "out", 1, 0, 0)?.manifest
+        assert m8.files[1].codec == "hevc" && m8.files[1].bit_depth == 10
+    }
 }

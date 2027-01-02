@@ -432,6 +432,20 @@ priv fn enrich_hidden_apps(os: str, base: Vec<isocast.proto.HiddenApp>, windows:
         let verified = has_name && base_configures_name(base, wb, wa)
         merge_hidden(mut enriched, [isocast.proto.HiddenApp { id: wb, name: if has_name { wa } else { "" }, verified }])
     }
+    if os == "macos" && fetch_running_apps(os) is .Some(running) {
+        for row in running {
+            let wb = row.bundle_id.trim()
+            let wa = row.app.trim()
+            if wb.is_empty() { continue }
+            if !(base.any { h => owner_matches_hidden_id(wb, h.id, os) }) { continue }
+            let non_dotted = !wa.is_empty() && !(std.text.eq_ignore_ascii_case(wa, wb) && is_dotted_bundle(wb))
+            let verified = non_dotted && base_configures_name(base, wb, wa)
+            // `running_apps` reports the real OS applicationName (never synthesized
+            // from bundle_id), so keep it for auth-time substring blocking while
+            // never marking a dotted-bundle name verified.
+            merge_hidden(mut enriched, [isocast.proto.HiddenApp { id: wb, name: wa, verified }])
+        }
+    }
     enriched
 }
 
@@ -536,10 +550,11 @@ priv fn resolve_hidden_context(s: Server, caller: isocast.proto.Caller, req: iso
     (enriched, windows)
 }
 
-priv fn prior_grandfathers_window(prev: std.json.Value, w: std.json.Value,
+priv fn prior_grandfathers_window(prev: std.json.Value, next_kind: str, w: std.json.Value,
     hidden: Vec<isocast.proto.HiddenApp>, os: str) -> bool {
     let kind = isocast.proto.text(prev, "kind", "")
     if kind != "window" && kind != "application" { return false }
+    if kind == "window" && next_kind == "application" { return false }
     if !isocast.proto.get(prev, "device").is_null() { return false }
     let prev_q = isocast.proto.text(prev, "app", "").trim()
     if prev_q.is_empty() || prev_q.contains("\u{0}") || isocast.proto.is_raw_window_handle(prev_q) { return false }
@@ -578,14 +593,14 @@ priv fn check_live_window_selectors(os: str, caller: isocast.proto.Caller, befor
         if !window_row_changed(was, row) { continue }
         for entry in effective {
             if !isocast.proto.selector_captures_hidden(app_q, entry) { continue }
-            if was is .Some(prev) && isocast.proto.prior_selector_grandfathers(prev, app_q, entry, effective, win_os) { continue }
+            if was is .Some(prev) && isocast.proto.prior_selector_grandfathers(prev, kind, app_q, entry, effective, win_os) { continue }
             let label = isocast.proto.hidden_label(entry)
             fail isocast.proto.denied("sources.$id.app: it would show $label, which is hidden; Show the app first with unhide_app")
         }
         let title_q = if kind == "window" { isocast.proto.text(row, "title", "") } else { "" }
         for w in windows {
             if !window_matches_selector(w, app_q, title_q, os) || !window_is_hidden(w, effective, os) { continue }
-            if was is .Some(prev) && prior_grandfathers_window(prev, w, effective, os) { continue }
+            if was is .Some(prev) && prior_grandfathers_window(prev, kind, w, effective, os) { continue }
             let owner = isocast.proto.text(w, "bundle_id", isocast.proto.text(w, "app", ""))
             let label = isocast.proto.text(w, "app", owner)
             fail isocast.proto.denied("sources.$id.app: it would show $label, which is hidden; Show the app first with unhide_app")
@@ -1139,6 +1154,10 @@ test "partial selectors and editable display labels never grandfather hidden win
         let auth_same = prepare_install_live(s4, mcp, mut same_owner, mut notes)?
         let same_out = isocast.control.handle_rpc(mut s4.ctl, auth_same, same_owner, 0, 0)
         assert same_out.reply is .Immediate(msg) && !msg.contains("error")
+        // Widening that hidden-app window source into an application source is refused for MCP.
+        let widen_req = isocast.proto.Request { method: "apply",
+            params: isocast.proto.parse_json(r#"{"revision":1,"patch":{"sources":[{"id":"editor","kind":"application","app":"com.example.xcode"}]}}"#)? }
+        assert (try prepare_install_live(s4, mcp, mut widen_req, mut notes)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
 
         // 5. Removing a display and re-adding one with a new label on a nameless hidden entry stays refused.
         let book5 = Book { dir: "/b5", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }

@@ -313,13 +313,14 @@ priv fn size(mut out: Vec<Problem>, path: str, w: u32, h: u32, fps: u32, even: b
     if fps == 0 || fps > 240 { issue(mut out, "$path.fps", "expected 1..240") }
 }
 
-priv fn encoder(mut out: Vec<Problem>, path: str, codec: str, container: str, depth: u32) {
+priv fn encoder(mut out: Vec<Problem>, path: str, codec: str, container: str, depth: u32, check_h264_ten: bool) {
     let codecs: Vec<str> = ["h264", "hevc", "av1", "prores", "prores422", "prores422_proxy",
         "prores422_lt", "prores422_hq", "prores4444"]
     if !codecs.contains(codec) { issue(mut out, "$path.codec", "expected h264, hevc, av1 or prores") }
     if container != "mov" && container != "mp4" && container != "mkv" { issue(mut out, "$path.container", "expected mov, mp4 or mkv") }
     if container == "mkv" && codec != "hevc" && codec != "h264" { issue(mut out, "$path.codec", "use h264 or hevc for mkv") }
     if depth != 8 && depth != 10 { issue(mut out, "$path.bit_depth", "expected 8 or 10") }
+    else if check_h264_ten && depth == 10 && codec == "h264" { issue(mut out, "$path.bit_depth", "h264 can only be 8-bit here; use hevc or a prores codec for 10-bit") }
 }
 
 priv fn check_rates(mut out: Vec<Problem>, path: str, enc: std.json.Value) {
@@ -998,14 +999,25 @@ priv fn validate_setup(s: Setup, before: Setup, edit: bool, check_all_scenes: bo
     if r.folder.is_empty() { issue(mut out, "recording.folder", "expected a recording folder") }
     check_filename(mut out, get(get(s.raw, "recording"), "program"), "recording.program.filename", "program", before, edit)
     check_filename(mut out, r.iso, "recording.iso.filename", "x", before, edit)
-    encoder(mut out, "recording.program.encoder", r.codec, r.container, r.bit_depth)
+    let prog_same = edit && r.codec == before.recording.codec && r.bit_depth == before.recording.bit_depth
+    encoder(mut out, "recording.program.encoder", r.codec, r.container, r.bit_depth, !prog_same)
     check_rates(mut out, "recording.program.encoder", r.encoder)
     if r.enabled { size(mut out, "recording.program", r.width, r.height, c.fps, yuv) }
     let iso = get(r.iso, "encoder")
     if iso.is_object() {
         check_rates(mut out, "recording.iso.encoder", iso)
-        encoder(mut out, "recording.iso.encoder", text(iso, "codec", r.codec), text(iso, "container", r.container),
-            dimension(iso, "bit_depth", r.bit_depth))
+        let iso_codec = text(iso, "codec", r.codec)
+        let prev_iso = get(before.recording.iso, "encoder")
+        let prev_iso_codec = if prev_iso.is_object() { text(prev_iso, "codec", before.recording.codec) } else { "" }
+        let iso_same = edit && prev_iso.is_object() && iso_codec == prev_iso_codec &&
+            get(iso, "bit_depth") == get(prev_iso, "bit_depth") &&
+            (!get(iso, "codec").is_null() || !get(iso, "bit_depth").is_null() || r.bit_depth == before.recording.bit_depth)
+        let iso_depth = if !get(iso, "bit_depth").is_null() {
+            if iso_same { dimension(iso, "bit_depth", r.bit_depth) } else { exact_bit_depth(get(iso, "bit_depth")) ?? 0u32 }
+        } else if iso_codec.starts_with("prores") { 10u32 }
+            else if !get(iso, "codec").is_null() { 8u32 }
+            else { r.bit_depth }
+        encoder(mut out, "recording.iso.encoder", iso_codec, text(iso, "container", r.container), iso_depth, !iso_same)
     }
     let replay = get(get(s.raw, "recording"), "replay")
     if replay.is_object() {
@@ -1055,8 +1067,24 @@ priv fn validate_setup(s: Setup, before: Setup, edit: bool, check_all_scenes: bo
     }
     let sounds = [src.id.clone() for src in s.sources if src.kind is "tone" | "media" | "browser" | "srt" | "mic" | "microphone" |
         "audio_input" | "system_audio" | "desktop_audio" | "desktop" | "application_audio" | "app_audio"]
+    let before_sources = if edit { items(get(before.raw, "sources")) } else { [] }
+    let same_iso_codec = edit && iso_effective_codec(s) == iso_effective_codec(before)
     for source in items(get(s.raw, "sources")) {
-        validate_window_selector(mut out, source, text(source, "id", ""))
+        let src_id = text(source, "id", "")
+        let src_kind = text(source, "kind", "")
+        let prev_row = std.json.Value.Null
+        if edit {
+            for ps in before_sources {
+                if text(ps, "id", "") == src_id { prev_row = ps.clone(); break }
+            }
+        }
+        let same_kind = edit && !prev_row.is_null() && text(prev_row, "kind", "") == src_kind
+        let same_app = same_kind && get(prev_row, "app") == get(source, "app")
+        validate_window_selector_for(mut out, source, src_id, !same_app)
+        let same_enc = same_kind && same_iso_codec && get(prev_row, "encoder") == get(source, "encoder")
+        if !same_enc {
+            validate_source_encoder(mut out, s, source, src_id, src_kind)
+        }
         check_audio_filters(mut out, source, sounds)
         let vfilters = get(source, "filters")
         if !vfilters.is_null() {
