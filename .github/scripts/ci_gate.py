@@ -149,6 +149,7 @@ def idle(workflow, job, on_main):
 
 
 def tags_of(path):
+    return {"blood"}, "Blood-only candidate"
     for pattern, tags, what in PATH_RULES:
         if re.fullmatch(pattern, path):
             return tags, what
