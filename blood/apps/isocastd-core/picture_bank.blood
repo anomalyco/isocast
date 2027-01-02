@@ -11,7 +11,7 @@ priv const PICTURE_BANK_ID: u16 = 19200
 priv const INITIAL_PICTURE_WAIT_TICKS: u64 = 2 * mediatime.TICKS_PER_SEC
 
 priv enum PictureReq {
-    Image { slot: u64, seq: u64, id: str, path: str, req_w: u32, req_h: u32 },
+    Image { slot: u64, seq: u64, id: str, path: str, req_w: u32, req_h: u32, first_only: bool = false },
     GifFrame { slot: u64, seq: u64, frame_idx: u64 },
     SlideInit { slot: u64, seq: u64, id: str, first_path: str, req_w: u32, req_h: u32, disp_w: u32, disp_h: u32 },
     SlideLoad { slot: u64, seq: u64, index: u64, path: str, width: u32, height: u32, disp_w: u32, disp_h: u32 },
@@ -168,6 +168,7 @@ priv fn picture_worker(b: Bridge, cfg: Settings) needs { Host } {
     let cache: Vec<WorkerSlot> = []
     for _ in 0..MAX_PICTURE_SLOTS { cache.push(WorkerSlot {}) }
     let blend_buf: Vec<u8> = []
+    let svg_fonts: Option<Vec<u8>> = .None
     while !worker_stopping(b) {
         let .Ok(req) = (try b.pic_reqs.recv()) else { break }
         if worker_stopping(b) { break }
@@ -176,22 +177,29 @@ priv fn picture_worker(b: Bridge, cfg: Settings) needs { Host } {
                 if slot < cache.len() { clear_worker_slot(mut cache[slot]) }
                 .None
             },
-            .Image { slot, seq, id, path, req_w, req_h } => {
+            .Image { slot, seq, id, path, req_w, req_h, first_only } => {
                 if slot < cache.len() { clear_worker_slot(mut cache[slot]) }
                 let sz: Option<(u32, u32)> = if req_w > 0 && req_h > 0 { .Some((req_w, req_h)) } else { .None }
-                match try load_picture_host(path, sz, cfg.executable, b.halt, b.pic_stop) {
+                let single = first_only || isocast.proto.is_image_content_key(id)
+                let decoded = if single && path_ext_lower(path) == "gif" {
+                    try load_picture_host_first(path, sz, cfg.executable, b.halt, b.pic_stop)
+                } else {
+                    try load_picture_host_cached(path, sz, cfg.executable, cfg.fonts_dir, mut svg_fonts, b.halt, b.pic_stop)
+                }
+                match decoded {
                     .Ok(loaded) => {
                         if worker_stopping(b) { break }
                         let w = loaded.frames[0].picture.width
                         let h = loaded.frames[0].picture.height
-                        let animated = loaded.frames.len() > 1
+                        // Inline image content items show only the first frame of an animated GIF.
+                        let animated = loaded.frames.len() > 1 && !single
                         let delays_ms: Vec<u32> = []
                         let first_bgra = loaded.frames[0].picture.to_bgra()
                         let still_id = Host.still_stage(first_bgra.view_of(), w, h, !animated)
                         if still_id == 0 {
                             .Some(PictureReply.ImageErr { slot, seq, id })
                         } else {
-                            for fr in loaded.frames { delays_ms.push(fr.delay_ms) }
+                            if animated { for fr in loaded.frames { delays_ms.push(fr.delay_ms) } }
                             if animated && slot < cache.len() {
                                 cache[slot].seq = seq
                                 cache[slot].width = w
@@ -218,7 +226,7 @@ priv fn picture_worker(b: Bridge, cfg: Settings) needs { Host } {
             },
             .SlideInit { slot, seq, id, first_path, req_w, req_h, disp_w, disp_h } => {
                 if slot < cache.len() { clear_worker_slot(mut cache[slot]) }
-                match try load_picture_host(first_path, .None, cfg.executable, b.halt, b.pic_stop) {
+                match try load_picture_host_cached(first_path, .None, cfg.executable, cfg.fonts_dir, mut svg_fonts, b.halt, b.pic_stop) {
                     .Ok(loaded) => {
                         if worker_stopping(b) { break }
                         let first_raw = loaded.frames[0].picture.clone()
@@ -266,7 +274,7 @@ priv fn picture_worker(b: Bridge, cfg: Settings) needs { Host } {
             .SlideLoad { slot, seq, index, path, width, height, disp_w, disp_h } => {
                 // Match Rust slideshow_generator: unreadable later slides show as transparent.
                 let warn: Option<str> = .None
-                let fitted = match try load_picture_host(path, .None, cfg.executable, b.halt, b.pic_stop) {
+                let fitted = match try load_picture_host_cached(path, .None, cfg.executable, cfg.fonts_dir, mut svg_fonts, b.halt, b.pic_stop) {
                     .Ok(loaded) => {
                         warn = loaded.warning.clone()
                         match try loaded.frames[0].picture.fit(width, height) {
@@ -314,7 +322,7 @@ priv fn picture_worker(b: Bridge, cfg: Settings) needs { Host } {
                 .Some(PictureReply.SlideBlended { slot, seq, sig, still_id })
             },
             .FilterAsset { slot, seq, lut, path } => {
-                match try decode_filter_asset_host(path, lut, cfg.executable, b.halt, b.pic_stop) {
+                match try decode_filter_asset_host(path, lut, cfg.executable, cfg.fonts_dir, mut svg_fonts, b.halt, b.pic_stop) {
                     .Ok(dec) => {
                         if worker_stopping(b) { break }
                         let still_id = Host.still_stage(dec.bgra.view_of(), dec.width, dec.height, true)
@@ -333,7 +341,7 @@ priv fn picture_worker(b: Bridge, cfg: Settings) needs { Host } {
                 }
             },
             .WipeImage { slot, seq, path } => {
-                let reply = match try load_picture_host(path, .None, cfg.executable, b.halt, b.pic_stop) {
+                let reply = match try load_picture_host_cached(path, .None, cfg.executable, cfg.fonts_dir, mut svg_fonts, b.halt, b.pic_stop) {
                     .Ok(loaded) => {
                         if worker_stopping(b) { break }
                         let w = loaded.frames[0].picture.width
@@ -366,6 +374,7 @@ priv struct PictureSlot {
     id: str = "",
     key: str = "",
     is_slideshow: bool = false,
+    inline_image: bool = false,
     seq: u64 = 0,
     ready: bool = false,
     failed: bool = false,
@@ -631,6 +640,7 @@ priv struct WantedPicture {
     id: str,
     key: str,
     is_slideshow: bool,
+    inline_image: bool = false,
     path: str,
     req_w: u32,
     req_h: u32,
@@ -656,7 +666,8 @@ priv fn wanted_pictures(setup: isocast.proto.Setup, cfg: Settings) -> Vec<Wanted
         let kind = isocast.proto.text(row, "kind", "")
         if kind != "image" && kind != "slideshow" { continue }
         let id = isocast.proto.text(row, "id", "")
-        if !used.contains(id) { continue }
+        // Defense-in-depth for disk-edited setups: real sources can never claim the inline-image namespace.
+        if !used.contains(id) || isocast.proto.is_image_content_key(id) { continue }
         let key = clip_key(row).encode()
         if kind == "image" {
             let path = picture_path(isocast.proto.text(row, "path", ""), cfg)
@@ -690,12 +701,13 @@ priv fn wanted_pictures(setup: isocast.proto.Setup, cfg: Settings) -> Vec<Wanted
             })
         }
     }
+    append_inline_wanted_pictures(setup, cfg, mut out)
     out
 }
 
 priv fn try_send_slot_init(mut s: PictureSlot, idx: u64, reqs: std.sync.Channel<PictureReq>) {
     let req = if !s.is_slideshow {
-        PictureReq.Image { slot: idx, seq: s.seq, id: s.id.clone(), path: s.req_path.clone(), req_w: s.req_w, req_h: s.req_h }
+        PictureReq.Image { slot: idx, seq: s.seq, id: s.id.clone(), path: s.req_path.clone(), req_w: s.req_w, req_h: s.req_h, first_only: s.inline_image }
     } else {
         PictureReq.SlideInit {
             slot: idx, seq: s.seq, id: s.id.clone(), first_path: s.req_path.clone(),
@@ -718,11 +730,14 @@ priv fn sync_pictures(mut bank: PictureBank, b: Bridge, setup: isocast.proto.Set
         for _ in 0..MAX_PICTURE_SLOTS { bank.slots.push(PictureSlot {}) }
     }
     let wanted = wanted_pictures(setup, cfg)
+    let keep_len = if wanted.len() > MAX_PICTURE_SLOTS && !isocast.proto.text(setup.cover, "scene", "").is_empty() {
+        MAX_PICTURE_SLOTS
+    } else { wanted.len() }
     for i in 0..bank.slots.len() {
         let sid = bank.slots[i].id.clone()
         if sid.is_empty() { continue }
-        let keep = wanted.any { w =>
-            w.id == sid && w.key == bank.slots[i].key &&
+        let keep = wanted[0..keep_len].any { w =>
+            w.id == sid && w.key == bank.slots[i].key && w.inline_image == bank.slots[i].inline_image &&
             (!w.is_slideshow || (w.disp_w <= bank.slots[i].disp_w && w.disp_h <= bank.slots[i].disp_h))
         }
         if !keep {
@@ -731,6 +746,7 @@ priv fn sync_pictures(mut bank: PictureBank, b: Bridge, setup: isocast.proto.Set
             bank.slots[i].seq += 1
             bank.slots[i].id = ""
             bank.slots[i].key = ""
+            bank.slots[i].inline_image = false
             bank.slots[i].ready = false
             bank.slots[i].failed = false
             bank.slots[i].in_flight = false
@@ -749,7 +765,7 @@ priv fn sync_pictures(mut bank: PictureBank, b: Bridge, setup: isocast.proto.Set
     }
     for w in wanted {
         // Update live single-layer fade policy (e.g. border/blend/filter added) without reloading.
-        if (bank.slots.find_index { s => s.id == w.id && s.key == w.key }) is .Some(existing) {
+        if (bank.slots.find_index { s => s.id == w.id && s.key == w.key && s.inline_image == w.inline_image }) is .Some(existing) {
             bank.slots[existing].force_single_fade = w.force_single_fade
             continue
         }
@@ -762,6 +778,7 @@ priv fn sync_pictures(mut bank: PictureBank, b: Bridge, setup: isocast.proto.Set
         bank.slots[idx].id = w.id.clone()
         bank.slots[idx].key = w.key.clone()
         bank.slots[idx].is_slideshow = w.is_slideshow
+        bank.slots[idx].inline_image = w.inline_image
         bank.slots[idx].ready = false
         bank.slots[idx].failed = false
         bank.slots[idx].in_flight = false
@@ -816,7 +833,8 @@ priv fn sync_pictures(mut bank: PictureBank, b: Bridge, setup: isocast.proto.Set
         drain_picture_replies(mut bank, b)
         for s in bank.slots {
             if !s.id.is_empty() && (s.in_flight || s.needs_send) {
-                push_picture_warning(mut bank, .Some("${s.id}: still decoding at start; will appear when ready"))
+                let label = if isocast.proto.is_image_content_key(s.id) { "image content" } else { s.id.clone() }
+                push_picture_warning(mut bank, .Some("$label: still decoding at start; will appear when ready"))
             }
         }
         report_pictures(b, mut bank)
@@ -844,8 +862,7 @@ priv fn source_directly_shown(setup: isocast.proto.Setup, d: Demand, id: str) ->
         return cover_ids.contains(id)
     }
     if web_scene(setup, d.scene, id, 0) || (d.preview is .Some(i) && web_scene(setup, i, id, 0)) { return true }
-    if !setup.canvases.is_empty() && (web_scene(setup, d.vertical, id, 0) ||
-        (d.vertical_preview is .Some(i) && web_scene(setup, i, id, 0))) { return true }
+    if extra_canvas_shows_source(setup, d, id) { return true }
     for w in d.monitors {
         if w.viewers > 0 && monitor_scene_index(setup, w) is .Some(i) && web_scene(setup, i, id, 0) { return true }
     }
@@ -1002,7 +1019,7 @@ priv fn advance_pictures(mut bank: PictureBank, mut clips: Vec<Clip>, b: Bridge,
     for i in 0..bank.slots.len() {
         let sid = bank.slots[i].id.clone()
         if sid.is_empty() { continue }
-        let vis = picture_shown(setup, d, sid)
+        let vis = !bank.slots[i].inline_image && picture_shown(setup, d, sid)
         step_picture_slot(mut bank.slots[i], i, now_ns, vis, b.pic_reqs)
     }
     let kept: Vec<Clip> = []
@@ -1050,7 +1067,8 @@ priv fn advance_pictures(mut bank: PictureBank, mut clips: Vec<Clip>, b: Bridge,
             bank.slots[i].fade_bound = false
         }
         kept.push(Clip {
-            image: true, bank_pic: true, id: move sid, restart: false,
+            image: true, bank_pic: true, inline_image: bank.slots[i].inline_image,
+            id: move sid, restart: false,
             audio: false, sound_only: false, frame: .Some(desc),
             fade_frame, fade_t,
         })
@@ -1064,7 +1082,15 @@ priv fn report_pictures(b: Bridge, mut bank: PictureBank) needs { reactor.Reacto
     report_filter_masks(b, mut bank)
     while !bank.changes.is_empty() && b.notes.len() < 64 {
         let (id, state) = bank.changes.pop_first() ?? break
-        input_notice(b, id, state)
+        if isocast.proto.is_image_content_key(id) {
+            if state == IMAGE_LIMIT {
+                push_picture_warning(mut bank, .Some("image content: all sixteen local image and slideshow slots are in use"))
+            } else if state != 0 {
+                push_picture_warning(mut bank, .Some("image content: could not load image; the item shows only its style"))
+            }
+        } else {
+            input_notice(b, id, state)
+        }
         if state == 0 { let _ = bank.sent.remove(id) }
         else { bank.sent.insert(id, state) }
     }

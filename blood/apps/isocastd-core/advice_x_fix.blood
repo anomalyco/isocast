@@ -1,0 +1,719 @@
+namespace isocastd_core
+
+// Turns an advisor Fix into a verified engine action using only fields and
+// RPCs the engine honours, or an advice-only reason when it cannot.
+priv enum AdvicePlan {
+    Setup { doc: std.json.Value, check_awake: bool },
+    Projector { id: str, keep: bool },
+    Advice(str),
+}
+
+priv fn advice_codec_name(c: isocast.advisor.Codec) -> str {
+    match c { .H264 => "h264", .Hevc => "hevc", .Av1 => "av1", .ProRes => "prores" }
+}
+
+priv fn advice_rec_rc(r: isocast.advisor.RateControl) -> str {
+    match r { .Cbr => "cbr", .Vbr => "vbr", .Qvbr => "qvbr", .Cqp | .Quality => "quality" }
+}
+
+priv fn advice_int_fps(r: isocast.advisor.Rate) -> Option<u32> {
+    if r.den == 0 || r.num == 0 || r.num % r.den != 0 { return .None }
+    let fps = r.num / r.den
+    if fps == 0 || fps > 240 { .None } else { .Some(fps) }
+}
+
+// Attach an id key while preserving explicit null deletions for setup_patch.
+priv fn advice_with_id(id: str, fields: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("id", isocast.proto.string(id))
+    if fields is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            if k != "id" { out.push(k, values.get(i)) }
+        }
+    }
+    out.finish()
+}
+
+priv fn advice_canvas_patch(raw: std.json.Value, id: str, fields: std.json.Value) -> Option<std.json.Value> {
+    if id == "main" {
+        return .Some(isocast.proto.object([("canvas", fields.clone())]))
+    }
+    if id == "vertical" && isocast.proto.get(raw, "vertical").is_object() {
+        return .Some(isocast.proto.object([("vertical", fields.clone())]))
+    }
+    let exists = isocast.proto.items(isocast.proto.get(raw, "canvases")).any { c => isocast.proto.text(c, "id", "") == id }
+    if !exists { return .None }
+    .Some(isocast.proto.object([("canvases", isocast.proto.array([advice_with_id(id, fields)]))]))
+}
+
+priv fn advice_stream_target(id: str) -> Option<(str, str)> {
+    if id == "main" { return .Some(("main", "main")) }
+    let pair = id.split_once(":") ?? return .None
+    if pair.before.is_empty() || pair.after.is_empty() { return .None }
+    .Some((pair.before.clone(), pair.after.clone()))
+}
+
+priv fn advice_stream_raw(raw: std.json.Value, canvas_id: str) -> std.json.Value {
+    if canvas_id == "main" { return isocast.proto.get(raw, "stream") }
+    isocast.proto.get(extra_canvas(raw, canvas_id), "stream")
+}
+
+priv fn advice_patch_stream(raw: std.json.Value, canvas_id: str, dest_id: str, fields: std.json.Value) -> Option<std.json.Value> {
+    let st = advice_stream_raw(raw, canvas_id)
+    if !st.is_object() { return .None }
+    let next_st = if dest_id == "main" {
+        fields.clone()
+    } else {
+        let dests = isocast.proto.items(isocast.proto.get(st, "destinations"))
+        if !(dests.any { d => isocast.proto.text(d, "id", "") == dest_id }) { return .None }
+        isocast.proto.object([("destinations", isocast.proto.array([advice_with_id(dest_id, fields)]))])
+    }
+    if canvas_id == "main" {
+        .Some(isocast.proto.object([("stream", next_st)]))
+    } else {
+        advice_canvas_patch(raw, canvas_id, isocast.proto.object([("stream", next_st)]))
+    }
+}
+
+priv fn advice_stream_video_fields(setup: isocast.proto.Setup, canvas_id: str, dest_id: str, v: isocast.advisor.Video) -> Result<std.json.Value, str> {
+    if !(v.chroma is .Yuv420) { return .Err("Isocast streams 4:2:0 video only.") }
+    if !(v.profile is .Auto) { return .Err("Isocast has no stream H.264 profile setting.") }
+    if v.width < 16 || v.height < 16 || v.width > 4096 || v.height > 4096 || v.width % 2 != 0 || v.height % 2 != 0 {
+        return .Err("Stream dimensions must be even numbers in 16..4096.")
+    }
+    if v.kbps < 200 || v.kbps > 50000 {
+        return .Err("Stream bitrate must be in 200..50000 kbps.")
+    }
+    let st_raw = advice_stream_raw(setup.raw, canvas_id)
+    if !st_raw.is_object() { return .Err("Stream output is no longer configured.") }
+    let eff = if dest_id == "main" {
+        st_raw.clone()
+    } else {
+        let .Some(row) = (isocast.proto.items(isocast.proto.get(st_raw, "destinations")).find { d => isocast.proto.text(d, "id", "") == dest_id })
+            else { return .Err("Stream destination is no longer configured.") }
+        stream_row(st_raw, row)
+    }
+    let server = isocast.proto.text(eff, "server", "")
+    let codec = advice_codec_name(v.codec)
+    let allow_hevc = codec == "hevc" && canvas_id == "main" && dest_id == "main" && server.starts_with("srt://")
+    if codec != "h264" && !allow_hevc {
+        return .Err("This stream destination supports H.264 only.")
+    }
+    let rc = match v.rate_control {
+        .Cbr => "constant",
+        .Vbr => "average",
+        _ => return .Err("Streams support constant or average bitrate only."),
+    }
+    let keyint = if v.keyint_sec == 0 { 2u32 } else { v.keyint_sec }
+    let fields: Vec<(str, std.json.Value)> = [
+        ("width", isocast.proto.value(v.width)),
+        ("height", isocast.proto.value(v.height)),
+        ("video_bitrate_kbps", isocast.proto.value(v.kbps)),
+        ("rate_control", isocast.proto.string(rc)),
+        ("keyframe_interval_seconds", isocast.proto.value(keyint)),
+        ("keyint_sec", .Null),
+    ]
+    if codec == "hevc" || !isocast.proto.get(eff, "codec").is_null() {
+        fields.push(("codec", isocast.proto.string(codec)))
+    }
+    .Ok(isocast.proto.object(fields))
+}
+
+priv fn advice_rec_encoder_fields(v: isocast.advisor.Video, current_codec: str) -> Result<std.json.Value, str> {
+    if !(v.chroma is .Yuv420) { return .Err("Isocast has no 4:2:2 or 4:4:4 setting for this codec.") }
+    if v.bit_depth != 8 && v.bit_depth != 10 { return .Err("Recording bit depth must be 8 or 10.") }
+    let codec = if v.codec is .ProRes && current_codec.starts_with("prores") { current_codec.clone() } else { advice_codec_name(v.codec) }
+    if codec == "h264" && v.bit_depth != 8 { return .Err("H.264 recording requires 8-bit color.") }
+    let rc = advice_rec_rc(v.rate_control)
+    let fields: Vec<(str, std.json.Value)> = [
+        ("codec", isocast.proto.string(codec)),
+        ("bit_depth", isocast.proto.value(v.bit_depth)),
+        ("rate_control", isocast.proto.string(rc)),
+    ]
+    if v.keyint_sec > 0 { fields.push(("keyint_sec", isocast.proto.value(v.keyint_sec))) }
+    if v.rate_control is .Cbr | .Vbr {
+        if v.kbps == 0 || v.kbps > 4294967295 { return .Err("Recording bitrate is out of range.") }
+        fields.push(("bitrate_kbps", isocast.proto.value(v.kbps)))
+        fields.push(("target_kbps", .Null))
+        if v.rate_control is .Cbr {
+            fields.push(("max_bitrate_kbps", .Null))
+            fields.push(("max_kbps", .Null))
+        }
+    } else {
+        // rate_mode() treats a leftover bitrate_kbps as CBR even when rate_control is quality.
+        fields.push(("bitrate_kbps", .Null))
+        fields.push(("target_kbps", .Null))
+        if !(v.rate_control is .Qvbr) {
+            fields.push(("max_bitrate_kbps", .Null))
+            fields.push(("max_kbps", .Null))
+        }
+    }
+    .Ok(isocast.proto.object(fields))
+}
+
+priv fn advice_output_video_patch(setup: isocast.proto.Setup, id: str, v: isocast.advisor.Video, expected_fps: u32) -> Result<std.json.Value, str> {
+    if advice_stream_target(id) is .Some((cid, did)) {
+        let .Some(fps) = advice_int_fps(v.fps) else { return .Err("Streams follow the canvas whole-number frame rate.") }
+        if fps != expected_fps {
+            return .Err("Streams share the canvas frame rate; change canvas fps instead.")
+        }
+        let fields = match advice_stream_video_fields(setup, cid, did, v) { .Ok(f) => f, .Err(e) => return .Err(e) }
+        let .Some(p) = advice_patch_stream(setup.raw, cid, did, fields) else { return .Err("Stream output is no longer configured.") }
+        return .Ok(p)
+    }
+    let .Some(fps) = advice_int_fps(v.fps) else { return .Err("Recordings follow the canvas whole-number frame rate.") }
+    if fps != expected_fps {
+        return .Err("Recordings share the canvas frame rate; change canvas fps instead.")
+    }
+    if id.ends_with("-program") {
+        let cid = id[0..(id.len() - 8)].clone()
+        let c_raw = extra_canvas(setup.raw, cid)
+        if c_raw.is_object() {
+            let cur_enc = isocast.proto.get(isocast.proto.get(c_raw, "recording"), "encoder")
+            let cur_codec = isocast.proto.text(cur_enc, "codec", setup.recording.codec)
+            let enc = match advice_rec_encoder_fields(v, cur_codec) { .Ok(f) => f, .Err(e) => return .Err(e) }
+            let rec = isocast.proto.object([("width", isocast.proto.value(v.width)), ("height", isocast.proto.value(v.height)), ("encoder", enc)])
+            let .Some(p) = advice_canvas_patch(setup.raw, cid, isocast.proto.object([("recording", rec)]))
+                else { return .Err("This canvas is no longer in the setup.") }
+            return .Ok(p)
+        }
+    }
+    if id.starts_with("iso-") {
+        let cur_enc = isocast.proto.get(setup.recording.iso, "encoder")
+        let cur_codec = isocast.proto.text(cur_enc, "codec", setup.recording.codec)
+        let enc = match advice_rec_encoder_fields(v, cur_codec) { .Ok(f) => f, .Err(e) => return .Err(e) }
+        return .Ok(isocast.proto.object([("recording", isocast.proto.object([("iso", isocast.proto.object([("encoder", enc)]))]))]))
+    }
+    if id == "program" {
+        let enc = match advice_rec_encoder_fields(v, setup.recording.codec) { .Ok(f) => f, .Err(e) => return .Err(e) }
+        let prog = isocast.proto.object([("width", isocast.proto.value(v.width)), ("height", isocast.proto.value(v.height)), ("encoder", enc)])
+        return .Ok(isocast.proto.object([("recording", isocast.proto.object([("program", prog)]))]))
+    }
+    .Err("This output is no longer in the setup.")
+}
+
+priv fn advice_repoint_items(rows: std.json.Value, from_id: str, to_id: str, depth: u64) -> Option<std.json.Value> {
+    if !rows.is_array() { return .Some(rows.clone()) }
+    if depth > 32 { return .None }
+    let out: Vec<std.json.Value> = []
+    for item in isocast.proto.items(rows) {
+        let next = item.clone()
+        if isocast.proto.text(next, "source", "") == from_id {
+            next = assigned(next, "source", isocast.proto.string(to_id))
+        }
+        let ch = isocast.proto.get(next, "children")
+        if ch.is_array() {
+            let rep = advice_repoint_items(ch, from_id, to_id, depth + 1)?
+            next = assigned(next, "children", rep)
+        }
+        out.push(next)
+    }
+    .Some(isocast.proto.array(out))
+}
+
+// Fail-closed scan: true if `needle` appears as any string value or object key
+// (or if nesting exceeds 64 levels).
+priv fn advice_json_mentions(v: std.json.Value, needle: str, depth: u64) -> bool {
+    if depth > 64 { return true }
+    match v {
+        .Str { value } => value == needle,
+        .List { items } => {
+            for i in 0..items.len() {
+                if advice_json_mentions(items.get(i), needle, depth + 1) { return true }
+            }
+            false
+        },
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys.get(i) == needle { return true }
+                if advice_json_mentions(values.get(i), needle, depth + 1) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn advice_display_selector(row: std.json.Value) -> str {
+    let dev = isocast.proto.text(row, "device", "")
+    if !dev.is_empty() { dev } else { isocast.proto.text(row, "display", "main") }
+}
+
+priv fn advice_source_in_active_use(s: Server, setup: isocast.proto.Setup, source_id: str, src_ix: u64) -> bool {
+    if s.demand.camera_out.generation != 0 && s.demand.camera_out.view is .Source {
+        let len = std.num.min(s.demand.camera_out.len, 128u64)
+        if (std.text.from_utf8_slice(s.demand.camera_out.name[0..len]) ?? "") == source_id { return true }
+    }
+    for p in s.projectors.entries {
+        if isocast.proto.text(p, "view", "") == "source" && isocast.proto.text(p, "source", "") == source_id { return true }
+    }
+    for p in s.projectors.waiting {
+        if isocast.proto.text(p, "view", "") == "source" && isocast.proto.text(p, "source", "") == source_id { return true }
+    }
+    for f in s.demand.feeds {
+        if f.owner != 0 && feed_source_index(setup, f) == .Some(src_ix) { return true }
+    }
+    if s.ctl.session is .Some(sess) {
+        if (sess.manifest.files.any { f => f.source == source_id }) { return true }
+        if sess.next is .Some(np) && (np.manifest.files.any { f => f.source == source_id }) { return true }
+    }
+    if s.zoomed_ids.contains(source_id) { return true }
+    for ci in s.plan.info {
+        if ci.source == source_id || ci.target == source_id { return true }
+        match ci.action {
+            .SetMute { source, .. } => if source == source_id { return true },
+            .SetDisplayMode { output_id, .. } => if output_id == source_id { return true },
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn advice_merge_capture(s: Server, setup: isocast.proto.Setup, source_id: str, with_id: str) -> Result<std.json.Value, str> {
+    let manual = "Remove the duplicate source manually."
+    if source_id.is_empty() || source_id == with_id { return .Err(manual) }
+    let rows = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    let .Some(ai) = (rows.find_index { r => isocast.proto.text(r, "id", "") == source_id }) else { return .Err("This source is no longer in the setup.") }
+    let .Some(bi) = (rows.find_index { r => isocast.proto.text(r, "id", "") == with_id }) else { return .Err("This source is no longer in the setup.") }
+    let a = rows[ai]
+    let b = rows[bi]
+    let kind = isocast.proto.text(a, "kind", "")
+    if !(kind is "display" | "window") || kind != isocast.proto.text(b, "kind", "") {
+        return .Err(manual)
+    }
+    if kind == "display" {
+        if advice_display_selector(a) != advice_display_selector(b) { return .Err(manual) }
+    } else {
+        if isocast.proto.text(a, "app", "") != isocast.proto.text(b, "app", "") ||
+            isocast.proto.text(a, "title", "") != isocast.proto.text(b, "title", "") ||
+            isocast.proto.text(a, "device", "") != isocast.proto.text(b, "device", "") {
+            return .Err(manual)
+        }
+    }
+    if isocast.proto.get(a, "hidden_apps") != isocast.proto.get(b, "hidden_apps") {
+        return .Err("These sources hide different apps; merge them manually.")
+    }
+    if isocast.proto.flag(a, "cursor", true) != isocast.proto.flag(b, "cursor", true) ||
+        isocast.proto.get(a, "filters") != isocast.proto.get(b, "filters") ||
+        isocast.proto.get(a, "mouse_zoom") != isocast.proto.get(b, "mouse_zoom") ||
+        isocast.proto.get(a, "history_frames") != isocast.proto.get(b, "history_frames") ||
+        isocast.proto.get(a, "width") != isocast.proto.get(b, "width") ||
+        isocast.proto.get(a, "height") != isocast.proto.get(b, "height") ||
+        isocast.proto.get(a, "fps") != isocast.proto.get(b, "fps") {
+        return .Err("These sources have different settings; merge them manually.")
+    }
+    if isocast.proto.flag(a, "iso", false) || advice_source_in_active_use(s, setup, source_id, ai) {
+        return .Err("This source is used by an output or cue; merge it manually.")
+    }
+    let pin = "recording.iso.sources.$source_id.fps"
+    if isocast.proto.strings(isocast.proto.get(isocast.proto.get(setup.raw, "governor"), "pins")).contains(pin) {
+        return .Err("This source is used elsewhere in the setup; merge it manually.")
+    }
+    let scenes: Vec<std.json.Value> = []
+    for sc in isocast.proto.items(isocast.proto.get(setup.raw, "scenes")) {
+        let .Some(items_new) = advice_repoint_items(isocast.proto.get(sc, "items"), source_id, with_id, 0)
+            else { return .Err(manual) }
+        let next_sc = assigned(sc, "items", items_new)
+        let vert = isocast.proto.get(next_sc, "vertical")
+        if vert.is_object() {
+            let .Some(vi) = advice_repoint_items(isocast.proto.get(vert, "items"), source_id, with_id, 0)
+                else { return .Err(manual) }
+            next_sc = assigned(next_sc, "vertical", assigned(vert, "items", vi))
+        }
+        if isocast.proto.get(next_sc, "canvases") is .Object { keys, values } {
+            let cmap = std.json.object()
+            for i in 0..keys.len() {
+                let cv = values.get(i)
+                if cv.is_object() {
+                    let .Some(ci) = advice_repoint_items(isocast.proto.get(cv, "items"), source_id, with_id, 0)
+                        else { return .Err(manual) }
+                    cmap.push(keys.get(i), assigned(cv, "items", ci))
+                } else {
+                    cmap.push(keys.get(i), cv)
+                }
+            }
+            next_sc = assigned(next_sc, "canvases", cmap.finish())
+        }
+        scenes.push(next_sc)
+    }
+    let kept: Vec<std.json.Value> = []
+    for i in 0..rows.len() { if i != ai { kept.push(rows[i].clone()) } }
+    let doc = assigned(setup.raw, "sources", isocast.proto.array(kept))
+    doc = assigned(doc, "scenes", isocast.proto.array(scenes))
+    // Reject if the duplicate's id still appears anywhere in the rewritten setup
+    // (virtual_camera, hotkeys, masks, content, transitions, cues, extra-canvas keys, etc.).
+    if advice_json_mentions(doc, source_id, 0) {
+        return .Err("This source is used elsewhere in the setup; merge it manually.")
+    }
+    .Ok(doc)
+}
+
+priv fn advice_audible_ids(raw: std.json.Value) -> Vec<str> {
+    let prog = isocast.proto.strings(isocast.proto.get(isocast.proto.get(isocast.proto.get(raw, "recording"), "program"), "audio"))
+    let out: Vec<str> = []
+    for row in isocast.proto.items(isocast.proto.get(raw, "sources")) {
+        let kind = isocast.proto.text(row, "kind", "")
+        if !sound_kind(kind) || !isocast.proto.flag(row, "enabled", true) { continue }
+        let id = isocast.proto.text(row, "id", "")
+        if id.is_empty() || !prog.contains(id) { continue }
+        let a = isocast.proto.get(row, "audio")
+        let muted = isocast.proto.flag(a, "muted", isocast.proto.flag(a, "mute", false))
+        let mode = isocast.proto.text(a, "monitor", "off")
+        if !muted && mode != "monitor_only" { out.push(id) }
+    }
+    out
+}
+
+// Returns true when `after` makes any audio source audible on the program mix
+// that was not already audible in `before`, other than `allowed_id`.
+priv fn advice_exposes_audio(before: std.json.Value, after: std.json.Value, allowed_id: str) -> bool {
+    if isocast.proto.cover_mutes(isocast.proto.get(before, "cover")) &&
+        !isocast.proto.cover_mutes(isocast.proto.get(after, "cover")) {
+        return true
+    }
+    let was = advice_audible_ids(before)
+    for id in advice_audible_ids(after) {
+        if id != allowed_id && !was.contains(id) { return true }
+    }
+    false
+}
+
+priv fn advice_upload_budget_doc(setup: isocast.proto.Setup, total_kbps: u64) -> Result<std.json.Value, str> {
+    let targets = advice_enabled_streams(setup)
+    if targets.is_empty() { return .Err("No enabled stream outputs.") }
+    let audio = 0u64
+    let video = 0u64
+    for (_, _, spec) in targets {
+        audio = audio.saturating_add(spec.audio_bitrate_kbps)
+        video = video.saturating_add(spec.video_bitrate_kbps)
+    }
+    if audio >= total_kbps || video == 0 { return .Err("Measured upload is too low for the configured stream audio.") }
+    let avail = total_kbps - audio
+    let doc = setup.raw.clone()
+    for (cid, did, spec) in targets {
+        let pair = std.u64.div_rem_wide(spec.video_bitrate_kbps.mul_wide(avail), video) ?? (0u64, 0u64)
+        let next_kbps = pair.0
+        if next_kbps < 200 || next_kbps > 50000 {
+            return .Err("Measured upload leaves less than 200 kbps for a stream; disable a destination or lower audio bitrate.")
+        }
+        let fields = isocast.proto.object([("video_bitrate_kbps", isocast.proto.value(next_kbps))])
+        let .Some(p) = advice_patch_stream(doc, cid, did, fields) else { return .Err("Stream output is no longer configured.") }
+        doc = isocast.proto.setup_patch(doc, p)
+    }
+    .Ok(doc)
+}
+
+priv fn advice_enabled_streams(setup: isocast.proto.Setup) -> Vec<(str, str, isocast.proto.Stream)> {
+    let out: Vec<(str, str, isocast.proto.Stream)> = []
+    let raw_main = isocast.proto.get(setup.raw, "stream")
+    if raw_main.is_object() {
+        if setup.stream.enabled { out.push(("main", "main", setup.stream.clone())) }
+        for row in setup.stream.destinations {
+            let did = isocast.proto.text(row, "id", "")
+            if did.is_empty() { continue }
+            let spec = isocast.proto.stream(stream_row(raw_main, row), setup.canvas)
+            if spec.enabled { out.push(("main", did, spec)) }
+        }
+    }
+    for c in setup.canvases {
+        if !c.stream.is_object() { continue }
+        let st = isocast.proto.stream(c.stream, c)
+        if st.enabled { out.push((c.id.clone(), "main", st.clone())) }
+        for row in st.destinations {
+            let did = isocast.proto.text(row, "id", "")
+            if did.is_empty() { continue }
+            let spec = isocast.proto.stream(stream_row(c.stream, row), c)
+            if spec.enabled { out.push((c.id.clone(), did, spec)) }
+        }
+    }
+    out
+}
+
+priv fn advice_source_patch(setup: isocast.proto.Setup, id: str, fields: std.json.Value) -> Option<std.json.Value> {
+    if !(setup.sources.any { src => src.id == id }) { return .None }
+    .Some(isocast.proto.object([("sources", isocast.proto.array([advice_with_id(id, fields)]))]))
+}
+
+priv fn advice_raw_plan(s: Server, setup: isocast.proto.Setup, opt: isocast.advisor.FixOption) -> AdvicePlan {
+    if !opt.applicable {
+        return .Advice(if opt.reason.is_empty() { opt.tradeoff.clone() } else { opt.reason.clone() })
+    }
+    let raw = setup.raw
+    match opt.fix {
+        .SetCanvasSize { canvas_id, width, height } => {
+            let .Some(p) = advice_canvas_patch(raw, canvas_id, isocast.proto.object([
+                ("width", isocast.proto.value(width)), ("height", isocast.proto.value(height))]))
+                else { return .Advice("This canvas is no longer in the setup.") }
+            .Setup { doc: isocast.proto.setup_patch(raw, p), check_awake: false }
+        },
+        .SetCanvasFps { canvas_id, num, den } => {
+            let .Some(fps) = advice_int_fps(isocast.advisor.Rate { num, den })
+                else { return .Advice("Only whole-number frame rates are supported.") }
+            let .Some(p) = advice_canvas_patch(raw, canvas_id, isocast.proto.object([("fps", isocast.proto.value(fps))]))
+                else { return .Advice("This canvas is no longer in the setup.") }
+            .Setup { doc: isocast.proto.setup_patch(raw, p), check_awake: false }
+        },
+        .SetPrecision { canvas_id, precision } => {
+            if canvas_id != "main" { return .Advice("Only the main canvas supports 16-bit color.") }
+            let depth = if precision is .Fp16 { 16u32 } else { 8u32 }
+            let .Some(p) = advice_canvas_patch(raw, canvas_id, isocast.proto.object([("bit_depth", isocast.proto.value(depth))]))
+                else { return .Advice("This canvas is no longer in the setup.") }
+            .Setup { doc: isocast.proto.setup_patch(raw, p), check_awake: false }
+        },
+        .SetOutputVideo { output_id, video } => {
+            match advice_output_video_patch(setup, output_id, video, setup.canvas.fps) {
+                .Ok(p) => .Setup { doc: isocast.proto.setup_patch(raw, p), check_awake: false },
+                .Err(why) => .Advice(why),
+            }
+        },
+        .DecoupleVodAndStream { canvas_id, rec_output_id, stream_output_id, rec_w, rec_h, rec_bit_depth,
+            rec_codec, rec_rc, stream_w, stream_h, stream_kbps, fps, stream_fps, .. } => {
+            let .Some(cfps) = advice_int_fps(fps) else { return .Advice("Isocast supports whole-number canvas frame rates only.") }
+            let .Some(sfps) = advice_int_fps(stream_fps) else { return .Advice("Streams follow the canvas whole-number frame rate.") }
+            if sfps != cfps { return .Advice("Streams share the canvas frame rate; change canvas fps instead.") }
+            let cfields: Vec<(str, std.json.Value)> = [
+                ("width", isocast.proto.value(rec_w)), ("height", isocast.proto.value(rec_h)), ("fps", isocast.proto.value(cfps))]
+            if canvas_id == "main" {
+                cfields.push(("bit_depth", isocast.proto.value(if rec_bit_depth >= 10 { 16u32 } else { 8u32 })))
+            }
+            let .Some(cp) = advice_canvas_patch(raw, canvas_id, isocast.proto.object(cfields))
+                else { return .Advice("This canvas is no longer in the setup.") }
+            let rv = isocast.advisor.Video { width: rec_w, height: rec_h, bit_depth: rec_bit_depth, codec: rec_codec, rate_control: rec_rc, fps }
+            let scodec: isocast.advisor.Codec = if stream_output_id == "main" && stream_hevc(setup) { .Hevc } else { .H264 }
+            let sv = isocast.advisor.Video { width: stream_w, height: stream_h, codec: scodec, kbps: stream_kbps, fps: stream_fps, rate_control: .Cbr, keyint_sec: 2 }
+            let rp = match advice_output_video_patch(setup, rec_output_id, rv, cfps) { .Ok(p) => p, .Err(e) => return .Advice(e) }
+            let sp = match advice_output_video_patch(setup, stream_output_id, sv, cfps) { .Ok(p) => p, .Err(e) => return .Advice(e) }
+            let doc = isocast.proto.setup_patch(isocast.proto.setup_patch(isocast.proto.setup_patch(raw, cp), rp), sp)
+            .Setup { doc, check_awake: false }
+        },
+        .ShareEncode { output_id, with_id } => {
+            let .Some((oc, od)) = advice_stream_target(output_id) else { return .Advice("Only main-canvas stream destinations share an encoder.") }
+            let .Some((wc, wd)) = advice_stream_target(with_id) else { return .Advice("Only main-canvas stream destinations share an encoder.") }
+            if oc != "main" || wc != "main" || (od != "main" && wd != "main") {
+                return .Advice("Only destinations matching the main stream share an encoder.")
+            }
+            let streams = advice_enabled_streams(setup)
+            let .Some(wi) = (streams.find_index { t => t.0 == wc && t.1 == wd }) else { return .Advice("Target stream is no longer enabled.") }
+            let src = streams[wi].2
+            let fields = isocast.proto.object([
+                ("width", isocast.proto.value(src.width)),
+                ("height", isocast.proto.value(src.height)),
+                ("video_bitrate_kbps", isocast.proto.value(src.video_bitrate_kbps)),
+                ("rate_control", isocast.proto.string(if src.rate_control == "average" { "average" } else { "constant" })),
+                ("keyframe_interval_seconds", isocast.proto.value(src.keyint_sec)),
+                ("keyint_sec", .Null),
+            ])
+            let .Some(p) = advice_patch_stream(raw, oc, od, fields) else { return .Advice("Stream destination is no longer configured.") }
+            .Setup { doc: isocast.proto.setup_patch(raw, p), check_awake: false }
+        },
+        .SetAudioMono { input_id } => {
+            let .Some(p) = advice_source_patch(setup, input_id, isocast.proto.object([
+                ("audio", isocast.proto.object([("mono", isocast.proto.value(true))]))]))
+                else { return .Advice("This source is no longer in the setup.") }
+            .Setup { doc: isocast.proto.setup_patch(raw, p), check_awake: false }
+        },
+        .AddLimiter { bus_id, ceiling_tenths } => {
+            if bus_id != "program" { return .Advice("Only the main mix has a limiter.") }
+            let db_val = std.num.clamp(ceiling_tenths.to_f64() / 10.0, -60.0, 0.0)
+            let p = isocast.proto.object([("audio", isocast.proto.object([("limiter_db", isocast.proto.value(db_val))]))])
+            .Setup { doc: isocast.proto.setup_patch(raw, p), check_awake: false }
+        },
+        .DisableMonitorLoop { .. } => {
+            // Never flip a monitor_only source to "off": doing so would put a
+            // source listed in recording.program.audio onto the live mix.
+            let edits: Vec<std.json.Value> = []
+            for row in isocast.proto.items(isocast.proto.get(raw, "sources")) {
+                if !isocast.proto.flag(row, "enabled", true) { continue }
+                let mode = isocast.proto.text(isocast.proto.get(row, "audio"), "monitor", "off")
+                if mode == "monitor_only" {
+                    return .Advice("Turn off monitor-only sources in the mixer.")
+                }
+                if mode == "monitor_and_output" {
+                    let id = isocast.proto.text(row, "id", "")
+                    if !id.is_empty() {
+                        edits.push(isocast.proto.object([("id", isocast.proto.string(id)),
+                            ("audio", isocast.proto.object([("monitor", isocast.proto.string("off"))]))]))
+                    }
+                }
+            }
+            if edits.is_empty() { return .Advice("No source is currently monitored.") }
+            .Setup { doc: isocast.proto.setup_patch(raw, isocast.proto.object([("sources", isocast.proto.array(edits))])), check_awake: false }
+        },
+        .SplitVodTrack { .. } => {
+            let prog = isocast.proto.strings(isocast.proto.get(isocast.proto.get(isocast.proto.get(raw, "recording"), "program"), "audio"))
+            let rows = isocast.proto.items(isocast.proto.get(raw, "sources"))
+            let edits: Vec<std.json.Value> = []
+            for i in 0..setup.sources.len() {
+                let src = setup.sources[i]
+                if !(desktop_kind(src.kind) || app_kind(src.kind)) { continue }
+                let row = if i < rows.len() { rows[i].clone() } else { std.json.Value.Null }
+                if !isocast.proto.flag(row, "enabled", true) || src.muted || src.leave_out_of_vod { continue }
+                let mode = isocast.proto.text(isocast.proto.get(row, "audio"), "monitor", "off")
+                if mode == "monitor_only" || !prog.contains(src.id) { continue }
+                edits.push(isocast.proto.object([("id", isocast.proto.string(src.id)),
+                    ("audio", isocast.proto.object([("leave_out_of_vod", isocast.proto.value(true))]))]))
+            }
+            if edits.is_empty() { return .Advice("No active desktop audio source is left in the VOD track.") }
+            .Setup { doc: isocast.proto.setup_patch(raw, isocast.proto.object([("sources", isocast.proto.array(edits))])), check_awake: false }
+        },
+        .SetInputGainDelta { input_id, tenths } => {
+            let rows = isocast.proto.items(isocast.proto.get(raw, "sources"))
+            let .Some(i) = (setup.sources.find_index { src => src.id == input_id }) else { return .Advice("This source is no longer in the setup.") }
+            let src = setup.sources[i]
+            let row = if i < rows.len() { rows[i].clone() } else { std.json.Value.Null }
+            let mode = isocast.proto.text(isocast.proto.get(row, "audio"), "monitor", "off")
+            if mode == "monitor_only" { return .Advice("Adjust monitor-only sources in the mixer.") }
+            if tenths > 0 {
+                let prog = isocast.proto.strings(isocast.proto.get(isocast.proto.get(isocast.proto.get(raw, "recording"), "program"), "audio"))
+                if src.muted || !prog.contains(input_id) || src.gain_db <= -120.0 {
+                    return .Advice("Add or unmute this source before boosting it.")
+                }
+            }
+            if live_sound(src.kind) && tenths < 0 && advice_raw_capture_clipped(s, setup, input_id) {
+                return .Advice("Lower the gain on your microphone or audio interface.")
+            }
+            let next = std.num.clamp(((src.gain_db * 10.0).round() + tenths.to_f64()) / 10.0, -120.0, 24.0)
+            if (next - src.gain_db).abs() < 0.001 { return .Advice("Input level is already at its limit.") }
+            let .Some(p) = advice_source_patch(setup, input_id, isocast.proto.object([
+                ("audio", isocast.proto.object([("gain_db", isocast.proto.value(next))]))]))
+                else { return .Advice("This source is no longer in the setup.") }
+            .Setup { doc: isocast.proto.setup_patch(raw, p), check_awake: false }
+        },
+        .RouteMic { input_id } => {
+            // "Add to mix" only appends to recording.program.audio. It never
+            // unmutes and never modifies monitor_only sources.
+            let rows = isocast.proto.items(isocast.proto.get(raw, "sources"))
+            let .Some(i) = (setup.sources.find_index { src => src.id == input_id }) else { return .Advice("This mic is no longer in the setup.") }
+            let row = if i < rows.len() { rows[i].clone() } else { std.json.Value.Null }
+            if isocast.proto.text(isocast.proto.get(row, "audio"), "monitor", "off") == "monitor_only" {
+                return .Advice("Change monitor-only sources in the mixer.")
+            }
+            let prog = isocast.proto.get(isocast.proto.get(raw, "recording"), "program")
+            let names = isocast.proto.strings(isocast.proto.get(prog, "audio"))
+            if names.contains(input_id) { return .Advice("Already in the mix.") }
+            names.push(input_id.clone())
+            let p = isocast.proto.object([("recording", isocast.proto.object([("program", isocast.proto.object([("audio", isocast.proto.value(names))]))]))])
+            .Setup { doc: isocast.proto.setup_patch(raw, p), check_awake: false }
+        },
+        .UnmuteMic { input_id } => {
+            if s.ctl.cover.on { return .Advice("Turn off Cover before unmuting.") }
+            let rows = isocast.proto.items(isocast.proto.get(raw, "sources"))
+            let .Some(i) = (setup.sources.find_index { src => src.id == input_id }) else { return .Advice("This mic is no longer in the setup.") }
+            let row = if i < rows.len() { rows[i].clone() } else { std.json.Value.Null }
+            if isocast.proto.text(isocast.proto.get(row, "audio"), "monitor", "off") == "monitor_only" {
+                return .Advice("Change monitor-only sources in the mixer.")
+            }
+            if !setup.sources[i].muted { return .Advice("Already unmuted.") }
+            let .Some(p) = advice_source_patch(setup, input_id, isocast.proto.object([
+                ("audio", isocast.proto.object([("muted", isocast.proto.value(false))]))]))
+                else { return .Advice("This mic is no longer in the setup.") }
+            .Setup { doc: isocast.proto.setup_patch(raw, p), check_awake: false }
+        },
+        .SetEncoderLoadHint { constrained } => {
+            let cur = isocast.proto.flag(isocast.proto.get(raw, "governor"), "enabled", false)
+            if cur == constrained { return .Advice("Load governor is already set.") }
+            let p = isocast.proto.object([("governor", isocast.proto.object([("enabled", isocast.proto.value(constrained))]))])
+            .Setup { doc: isocast.proto.setup_patch(raw, p), check_awake: false }
+        },
+        .SetBrowserSourceFps { source_id, fps } => {
+            let .Some(i) = (setup.sources.find_index { src => src.id == source_id }) else { return .Advice("This source is no longer in the setup.") }
+            if setup.sources[i].kind != "browser" { return .Advice("Only browser sources take a browser frame rate.") }
+            if fps == 0 || fps > 60 { return .Advice("Browser frame rate must be between 1 and 60.") }
+            let .Some(p) = advice_source_patch(setup, source_id, isocast.proto.object([("fps", isocast.proto.value(fps))]))
+                else { return .Advice("This source is no longer in the setup.") }
+            .Setup { doc: isocast.proto.setup_patch(raw, p), check_awake: false }
+        },
+        .UnloadHiddenSource { source_id } => {
+            let .Some(i) = (setup.sources.find_index { src => src.id == source_id }) else { return .Advice("This source is no longer in the setup.") }
+            if !(setup.sources[i].kind is "camera" | "browser") {
+                return .Advice("Only camera and browser sources can pause while hidden.")
+            }
+            let .Some(p) = advice_source_patch(setup, source_id, isocast.proto.object([("shutdown_when_hidden", isocast.proto.value(true))]))
+                else { return .Advice("This source is no longer in the setup.") }
+            .Setup { doc: isocast.proto.setup_patch(raw, p), check_awake: false }
+        },
+        .ShareCapture { source_id, with_id } => {
+            match advice_merge_capture(s, setup, source_id, with_id) {
+                .Ok(doc) => .Setup { doc, check_awake: false },
+                .Err(why) => .Advice(why),
+            }
+        },
+        .SetProjectorPolicy { output_id, keep_running_when_hidden } => {
+            let .Some(i) = (s.projectors.entries.find_index { p => isocast.proto.text(p, "id", "") == output_id })
+                else { return .Advice("This projector is no longer open.") }
+            if isocast.proto.flag(s.projectors.entries[i], "keep_running_when_hidden", false) == keep_running_when_hidden {
+                return .Advice("Already set.")
+            }
+            .Projector { id: output_id.clone(), keep: keep_running_when_hidden }
+        },
+        .EnableBackupRecording { canvas_id } => {
+            if canvas_id == "main" {
+                let p = isocast.proto.object([("recording", isocast.proto.object([("program", isocast.proto.object([("enabled", isocast.proto.value(true))]))]))])
+                return .Setup { doc: isocast.proto.setup_patch(raw, p), check_awake: false }
+            }
+            let .Some(p) = advice_canvas_patch(raw, canvas_id, isocast.proto.object([
+                ("recording", isocast.proto.object([("enabled", isocast.proto.value(true))]))]))
+                else { return .Advice("This canvas is no longer in the setup.") }
+            .Setup { doc: isocast.proto.setup_patch(raw, p), check_awake: false }
+        },
+        .InhibitDisplaySleep { enable_dnd } => {
+            if enable_dnd { .Advice("Turn on Do Not Disturb in system settings.") }
+            else { .Advice("Isocast keeps the computer awake while recording or streaming.") }
+        },
+        .SetAutoRollover { bytes } => {
+            if bytes < isocast.proto.MIN_SPLIT_BYTES || bytes > std.i64.MAX.to_u64() {
+                return .Advice("Split size must be at least 64 MB.")
+            }
+            let p = isocast.proto.object([("recording", isocast.proto.object([("split_bytes", isocast.proto.value(bytes))]))])
+            .Setup { doc: isocast.proto.setup_patch(raw, p), check_awake: false }
+        },
+        .SetUploadBudget { total_kbps } => {
+            match advice_upload_budget_doc(setup, total_kbps) {
+                .Ok(doc) => .Setup { doc, check_awake: false },
+                .Err(why) => .Advice(why),
+            }
+        },
+        _ => .Advice(if opt.reason.is_empty() { "This change must be made outside Isocast." } else { opt.reason.clone() }),
+    }
+}
+
+priv fn advice_plan_fix(mut s: Server, caller: isocast.proto.Caller, opt: isocast.advisor.FixOption) -> AdvicePlan needs { std.sys.Fs } {
+    let is_person = caller is .LocalPerson { .. }
+    if !is_person {
+        match opt.fix {
+            .SetProjectorPolicy { .. } => return .Advice("projectors: local viewer required"),
+            .RouteMic { .. } => return .Advice("Only someone at this computer can add a mic to the mix."),
+            .UnmuteMic { .. } => return .Advice("Only someone at this computer can unmute a mic."),
+            _ => {},
+        }
+    }
+    let plan = advice_raw_plan(s, s.ctl.setup, opt)
+    if plan is .Projector { .. } && !is_person {
+        return .Advice("projectors: local viewer required")
+    }
+    if plan is .Setup { doc, check_awake } {
+        if doc == s.ctl.setup.raw { return .Advice("Already set.") }
+        let allowed_audio = if is_person {
+            match opt.fix {
+                .RouteMic { input_id } | .UnmuteMic { input_id } => input_id.clone(),
+                _ => "",
+            }
+        } else { "" }
+        if advice_exposes_audio(s.ctl.setup.raw, doc, allowed_audio) {
+            return .Advice("Change this audio source manually in the mixer.")
+        }
+        let scratch = isocast.control.Outcome { reply: .Immediate("") }
+        let checked = target_caller(s, caller, doc) catch { e => return .Advice(e.message) }
+        match try isocast.control.apply_document(mut s.ctl, mut scratch, checked, doc, true) {
+            .Ok(_) => return .Setup { doc: doc.clone(), check_awake },
+            .Err(e) => {
+                if e.message.contains("stop outputs before") {
+                    return .Advice("Stop recording and streaming to apply this.")
+                }
+                return .Advice(e.message)
+            },
+        }
+    }
+    plan
+}

@@ -254,14 +254,30 @@ priv fn tokenize_xml_with_css(
     data: [u8], mut events: Vec<XmlEvent>, mut attrs: Vec<XmlAttr>,
     mut css: CssSheet, mut scratch: std.bytes.Bytes,
 ) fails { Error } {
+    let dummy_text = text_store_new()
+    tokenize_xml_with_css_and_text(data, mut events, mut attrs, mut css, mut dummy_text, mut scratch)?
+}
+
+priv fn is_text_skip_tag(buf: [u8], ln: Span) -> bool {
+    span_eq(buf, ln, "title") || span_eq(buf, ln, "desc") ||
+    span_eq(buf, ln, "metadata") || span_eq_ascii_lower(buf, ln, "style")
+}
+
+priv fn tokenize_xml_with_css_and_text(
+    data: [u8], mut events: Vec<XmlEvent>, mut attrs: Vec<XmlAttr>,
+    mut css: CssSheet, mut text_store: TextStore, mut scratch: std.bytes.Bytes,
+) fails { Error } {
     events.clear()
     attrs.clear()
     css_sheet_clear(mut css)
+    text_store_clear(mut text_store)
     if data.len() == 0 { return }
     let scanner = xml.Scanner.with_options(xml_scanner_options())
     scanner.push(data)
     scanner.finish()
     let in_style: u64 = 0
+    let in_text: u64 = 0
+    let in_text_skip: u64 = 0
     let style_is_css = true
     let block_start: u64 = 0
     loop {
@@ -272,15 +288,23 @@ priv fn tokenize_xml_with_css(
                     .StartTag | .EmptyTag => {
                         let self_close = token.kind is .EmptyTag
                         let name_sp = Span { start: token.name_start, end: token.name_end }
+                        let ln = local_name(buf, name_sp)
                         let attr_start = attrs.len()
                         collect_token_attrs(token, buf, mut attrs)?
                         let attr_len = attrs.len() - attr_start
-                        if !self_close && span_eq_ascii_lower(buf, local_name(buf, name_sp), "style") {
-                            if in_style == 0 {
-                                style_is_css = style_type_is_css(buf, attrs[attr_start..attr_start + attr_len])
-                                block_start = css.buf.len()
+                        if !self_close {
+                            if span_eq_ascii_lower(buf, ln, "style") {
+                                if in_style == 0 {
+                                    style_is_css = style_type_is_css(buf, attrs[attr_start..attr_start + attr_len])
+                                    block_start = css.buf.len()
+                                }
+                                in_style += 1
                             }
-                            in_style += 1
+                            if span_eq(buf, ln, "text") {
+                                in_text += 1
+                            } else if in_text > 0 && is_text_skip_tag(buf, ln) {
+                                in_text_skip += 1
+                            }
                         }
                         if events.len() >= MAX_SVG_XML_EVENTS { fail .LimitExceeded }
                         events.push(.Open {
@@ -292,7 +316,8 @@ priv fn tokenize_xml_with_css(
                     }
                     .EndTag => {
                         let name_sp = Span { start: token.name_start, end: token.name_end }
-                        if in_style > 0 && span_eq_ascii_lower(buf, local_name(buf, name_sp), "style") {
+                        let ln = local_name(buf, name_sp)
+                        if in_style > 0 && span_eq_ascii_lower(buf, ln, "style") {
                             in_style -= 1
                             if in_style == 0 && style_is_css && css.buf.len() > block_start {
                                 if css.blocks.len() < MAX_CSS_BLOCKS {
@@ -300,6 +325,14 @@ priv fn tokenize_xml_with_css(
                                 } else {
                                     css.truncated = true
                                 }
+                            }
+                        }
+                        if in_text > 0 {
+                            if span_eq(buf, ln, "text") {
+                                in_text -= 1
+                                if in_text == 0 { in_text_skip = 0 }
+                            } else if in_text_skip > 0 && is_text_skip_tag(buf, ln) {
+                                in_text_skip -= 1
                             }
                         }
                         if events.len() >= MAX_SVG_XML_EVENTS { fail .LimitExceeded }
@@ -331,6 +364,25 @@ priv fn tokenize_xml_with_css(
                                     }
                                 }
                             }
+                        } else if in_text > 0 && in_style == 0 && in_text_skip == 0 {
+                            let content = token.content(buf)
+                            if !content.is_empty() {
+                                if text_store.buf.len() >= MAX_TEXT_BYTES || text_store.runs.len() >= MAX_TEXT_RUNS {
+                                    text_store.truncated = true
+                                } else {
+                                    let rem = MAX_TEXT_BYTES - text_store.buf.len()
+                                    if !span_has_entity(content, Span { start: 0, end: std.num.min(content.len, rem.saturating_add(1)) }) {
+                                        text_store_push(mut text_store, events.len(), content)
+                                    } else {
+                                        let src_cap = rem.saturating_mul(10u64).saturating_add(16u64)
+                                        let src_len = std.num.min(content.len, src_cap)
+                                        if src_len < content.len { text_store.truncated = true }
+                                        scratch.clear()
+                                        xml.decode_into(content[0..src_len], mut scratch)
+                                        text_store_push(mut text_store, events.len(), scratch.view_of())
+                                    }
+                                }
+                            }
                         }
                     }
                     .Cdata => {
@@ -345,6 +397,11 @@ priv fn tokenize_xml_with_css(
                                     css.buf.push_bytes(content[0..take])
                                     if content.len > rem { css.truncated = true }
                                 }
+                            }
+                        } else if in_text > 0 && in_style == 0 && in_text_skip == 0 {
+                            let content = token.content(buf)
+                            if !content.is_empty() {
+                                text_store_push(mut text_store, events.len(), content)
                             }
                         }
                     }

@@ -24,7 +24,7 @@ priv struct Server {
     pick: Option<isocast.proto.Request> = .None,
     accounts: Accounts = Accounts {}, auto_srt: bool = false,
     inputs: Vec<(str, u32)> = [], source_sizes: std.BTreeMap<str, (u32, u32)> = std.BTreeMap.new<str, (u32, u32)>(), source_sigs: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>(), exclusions: Vec<(str, str)> = [],
-    vst_bypassed: bool = false, vst_since: u64 = 0, dirty: bool = false, setup_retry: u64 = 0, progress_at: u64 = 0, idle_until: u64 = 0,
+    vst_bypassed: bool = false, vst_since: u64 = 0, alerts: AlertState = AlertState {}, dirty: bool = false, setup_retry: u64 = 0, progress_at: u64 = 0, idle_until: u64 = 0,
     dns: BrowserDns = BrowserDns {},
     page_files: Vec<BrowserFile> = [], page_files_dirty: bool = false,
     binding_grants: Vec<BindingGrant> = [], binding_grants_dirty: bool = false, binding_grants_loaded: bool = false,
@@ -39,7 +39,7 @@ priv struct Server {
     pending_manifests: PendingManifests = PendingManifests {},
     cover_edges: Vec<(u64, bool, u64, u64)> = [],
     browser_generation: u64 = 0, camera_settings: std.json.Value = .Null,
-    staged: std.json.Value = .Null,
+    on_air: OnAirState = OnAirState {},
     net: Network = Network {},
     ws: WebSocketServer = WebSocketServer {}, ws_bridge: WsBridge = WsBridge {}, remote: RemoteServer = RemoteServer {},
     submission: Submission = Submission {},
@@ -159,8 +159,7 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
                 s.engine_retry_at = 0
                 s.engine_retry_step = 0
                 s.engine_warned = ""
-                s.vst_bypassed = false
-                s.vst_since = 0
+                clear_vst_bypass(mut s)
                 s.levels = [Level {}; 32]
                 let filters = excluded_apps(s.ctl.setup)
                 if filters != s.exclusions {
@@ -173,7 +172,6 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
                     }
                 }
                 s.exclusions = filters
-                s.staged = .Null
                 room_config(mut s)
                 note_recording_root_for(mut s, s.ctl.setup.recording.folder, chose_folder)
                 s.plan.roots_dirty = true
@@ -217,6 +215,7 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
                 // published its first recoverable audio/video fragment.
                 if out.reply is .Immediate(reply) { s.starting = .Some((client, reply.clone())); s.starting_split = false }
                 s.low_space = false
+                note_rec_start(mut s)
                 s.progress_at = Host.wall()
                 s.cover_edges.clear()
                 s.demand.record = true
@@ -294,15 +293,23 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
             .StopRecording => s.demand.record = false,
             .StartStream { .. } => { s.interrupted_streams.clear(); s.retry_at = 0; s.demand.vod = s.ctl.vod; s.demand.broadcast = true },
             .StopStream => { s.demand.broadcast = false; s.demand.live = false },
-            .SwitchScene { preview, transition, .. } => {
+            .SwitchScene { canvas, preview, transition, .. } => {
                 if !preview {
-                    apply_transition_demand(mut s.demand, transition, s.ctl.setup, s.cfg, s.scene_tick, s.stinger_probed)
+                    if canvas.is_empty() || canvas == "main" {
+                        apply_transition_demand(mut s.demand, transition, s.ctl.setup, s.cfg, s.scene_tick, s.stinger_probed)
+                    } else {
+                        apply_extra_transition_demand(mut s.demand, canvas, transition, s.cfg, s.scene_tick, s.stinger_probed)
+                    }
                 }
             },
             .SetCover(c) => {
                 s.demand.covered = c.on
+                s.demand.cover_mute = c.mute
                 s.demand.tr = TransitionSpec {}
                 s.demand.duration_ticks = 0
+                s.demand.moving = false
+                s.demand.freeze_before = false
+                clear_extra_transition_demands(mut s.demand)
                 s.demand.cover_time = 0.0
                 privacy_cut(mut s)
                 ws_privacy_cut(mut s)
@@ -363,16 +370,15 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
     ws_observe_events(mut s, delivery.events)
     fence_inputs(mut s)
     s.demand.revision = s.ctl.revision
-    let staged = isocast.proto.text(s.staged, "vertical", "")
-    s.demand.vertical_preview = s.ctl.setup.scenes.find_index { row => row.id == staged }
-    s.demand.preview = s.ctl.setup.scenes.find_index { row => row.id == s.ctl.preview }
-    s.demand.scene = s.ctl.setup.scenes.find_index { row => row.id == s.ctl.scene } ?? 0
-    s.demand.vertical = s.ctl.setup.scenes.find_index { row => row.id == s.ctl.vertical } ?? (if isocast.proto.flag(isocast.proto.get(s.ctl.setup.raw, "vertical"), "follow_main", true) { s.demand.scene } else { s.ctl.setup.scenes.find_index { row => row.id == s.ctl.setup.active_scene } ?? 0 })
+    sync_canvas_scene_demand(mut s)
+    save_on_air_if_changed(mut s)
     sync_target_views(mut s)
-    sound_controls(mut s.demand, s.ctl, wasm_specs(s.ctl.setup, s.extensions))
+    canvas_sound_controls(mut s.demand, s.ctl, wasm_specs(s.ctl.setup, s.extensions))
     apply_hotkey_holds(mut s)
     record_mute_state(mut s)
     sync_missing_filter_warnings(mut s)
+    sync_manifest_canvas_audio(mut s)
+    sync_stream_audio_demand(mut s)
     program_watch(mut s, false, false)
     mic_watch(mut s, false)
     remember_hidden(mut s)
@@ -384,6 +390,7 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
     if (s.demand.watching & SNAP_ONLY) != 0 && full_engine_wanted(s) {
         s.demand.watching &= 3221225471u32
         if s.engine_started_ms == 0 { s.engine_started_ms = Host.wall() }
+        if s.ctl.engine_state is .Running { on_air_engine_changed(mut s, true) }
     }
     s.demand.running = s.pinned || (s.idle_until != 0 && !s.ctl.shutdown_requested) || (retained(s) && !s.ctl.shutdown_requested) || (s.demand.watching != 0 && !s.ctl.shutdown_requested) || (s.demand.portrait && !s.ctl.shutdown_requested) || s.ctl.session.is_some() || s.demand.broadcast || (s.demand.replaying && !s.ctl.shutdown_requested)
     // A stop response may precede the final worker join. Once no output
@@ -494,6 +501,7 @@ priv fn finished(mut s: Server, split: bool, frames: u64, counts: [Counts; 18], 
         if row.state == "ended_early" { row.end_slot_exclusive = std.num.max(frames, row.first_lost_slot+1) }
         report.incidents.push(row)
     }
+    finish_rec_reason(mut s, split, reason, mut report)
     answer_start(mut s, reason.is_empty() && frames > 0, reason)
     s.committed = 0
     s.demand.split_at = 0
@@ -534,6 +542,7 @@ priv fn message(mut s: Server, msg: Notice)
             if s.ctl.session.take() is .Some(current) {
                 if current.manifest.take_index == take {
                     s.demand.record = false
+                    note_disk_limit(mut s, space)
                     let _ = isocast.proto.push_manifest_warning(mut current.manifest, if space { "Recording stopped early: free space limit" }
                         else { "Recording stopped early: storage cannot keep up" })
                 }
@@ -608,6 +617,7 @@ priv fn message(mut s: Server, msg: Notice)
             if version == s.demand.version && epoch == s.demand.epoch {
                 s.levels = rows
                 s.levels_seq = s.levels_seq.wrapping_add(1)
+                advice_note_levels(mut s)
                 mic_watch(mut s, true)
                 ws_observe_levels(mut s)
                 emit_levels_event(mut s)
@@ -620,14 +630,7 @@ priv fn message(mut s: Server, msg: Notice)
             if changed { emit_governor_changed(mut s) }
         },
         .Warning { bytes, len } => daemon_warning(mut s, std.text.from_utf8_lossy(bytes[0..len])),
-        .VstBypass => {
-            if !s.vst_bypassed { s.vst_since = Host.wall() }
-            s.vst_bypassed = true
-            let out = isocast.control.Outcome { reply: .Immediate("") }
-            isocast.control.emit(s.ctl, mut out, "warning", isocast.proto.object([
-                ("message", isocast.proto.string("VST3 bypassed: helper unavailable, failed or timed out"))]))
-            queue_events(mut s, out.events)
-        },
+        .VstBypass { bytes, len } => note_vst_bypass(mut s, std.text.from_utf8_lossy(bytes[0..len])),
         .Warn { bytes, len } => {
             let text = std.text.from_utf8_lossy(bytes[0..len])
             let out = isocast.control.Outcome { reply: .Immediate("") }
@@ -638,6 +641,13 @@ priv fn message(mut s: Server, msg: Notice)
         .Audible(sound) => program_watch(mut s, true, sound),
         .Restored { take, index, number, dir_pin } => restored(mut s, take, index, number, dir_pin),
         .Salvaged { take, bytes, len } => salvaged(mut s, take, std.text.from_utf8_lossy(bytes[0..len])),
+        .StreamAudioFailed { canvas_mask, kbps, archive } => fail_stream_audio_routes(mut s, canvas_mask, kbps, archive),
+        .RecAudioOwners { take, owned, failed } => {
+            if s.ctl.session.is_some() || s.demand.record {
+                let cur_take = if s.ctl.session is .Some(sess) { sess.manifest.take_index } else { s.demand.take }
+                apply_rec_audio_owners(mut s.net, cur_take, take, owned, failed)
+            }
+        },
         .StreamOrigin { portrait, at } => {
             let offset = at.to_f64()/s.ctl.setup.canvas.fps.to_f64()
             if portrait { s.portrait_offset = offset } else { s.ctl.stream_offset = offset }
@@ -667,6 +677,7 @@ priv fn message(mut s: Server, msg: Notice)
         .Committed { take, samples, index_bytes, bytes, available } => {
             if s.ctl.session is .Some(current) && current.manifest.take_index == take {
                 writer_stats(mut s.net, available, bytes, samples)
+                advice_note_committed(mut s, take, bytes)
                 s.index_bytes = index_bytes
                 s.committed = samples
                 s.progress_at = Host.wall()
@@ -694,6 +705,7 @@ priv fn message(mut s: Server, msg: Notice)
             s.engine_warned = ""
             notify(mut s, .EngineReady)?
             if engine_running(s) { emit_engine_changed(mut s, true) }
+            if (s.demand.watching & SNAP_ONLY) == 0 { on_air_engine_changed(mut s, true) }
         },
         .Started { origin } => {
             if s.ctl.session is .Some(session) {
@@ -747,6 +759,7 @@ priv fn message(mut s: Server, msg: Notice)
             if !disk {
                 stop_camera(mut s)
                 s.pinned = false
+                note_pipeline_failed(mut s)?
                 s.demand.broadcast = false
                 s.demand.live = false
                 flush_showing(mut s)
@@ -761,6 +774,7 @@ priv fn message(mut s: Server, msg: Notice)
                     queue_events(mut s, out.events)
                 }
             }
+            if had_session { note_rec_failed(mut s, disk) }
             finished(mut s, false, 0, [Counts {}; 18], detail)?
             if !disk { s.demand.running = false }
         },
@@ -809,9 +823,15 @@ priv fn validate_start(mut s: Server, req: isocast.proto.Request, caller: isocas
             }
             let active_monitors = 0u64
             for m in s.demand.monitors { if m.viewers > 0 { active_monitors += 1 } }
-            let sessions = required_encoder_sessions(preview.setup, active_monitors, s.demand.broadcast, s.demand.replaying)
-            if sessions > MAX_ENCODER_SESSIONS {
+            if named_extra_canvas_count(preview.setup) > isocast.proto.MAX_EXTRA_CANVASES {
+                fail fault("canvases: at most ${isocast.proto.MAX_EXTRA_CANVASES} canvases besides main")
+            }
+            let (vsess, asess) = count_encoder_sessions(preview.setup, s.cfg.os, active_monitors, true, s.demand.broadcast, s.demand.replaying, s.net.owned_canvases, 0u16, 0u16, true, has_explicit_vertical_scene(preview), s.net.routes.view_of(), [], s.portrait.is_some())
+            let sessions = vsess + asess
+            if s.cfg.os == "windows" && sessions > MAX_ENCODER_SESSIONS {
                 fail fault("recording: requires $sessions encoder sessions (maximum $MAX_ENCODER_SESSIONS); reduce ISO files, canvas streams, monitors or ISO audio tracks")
+            } else if vsess > MAX_ENCODER_SESSIONS || asess > MAX_AUDIO_SESSIONS {
+                fail fault("recording: requires $vsess video and $asess audio encoder sessions (maximum $MAX_ENCODER_SESSIONS each); reduce ISO files, canvas streams, monitors or ISO audio tracks")
             }
             // The program encoder is prepared even for an ISO-only take.
             let _ = isocast.control.file_output(r, .Null) catch { err => fail fault("recording.program.${err.message}") }
@@ -868,36 +888,14 @@ priv fn retry_backoff_seconds(step: u32) -> u64 {
 }
 
 priv fn required_encoder_sessions(setup: isocast.proto.Setup, active_monitors: u64, streaming: bool, replaying: bool) -> u64 {
-    let video = 1u64
-    let live_stream = streaming || replaying || setup.stream.enabled ||
-        isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "replay").is_object()
-    if live_stream { video += 1 }
-    let iso = setup.recording.iso
-    let ids = isocast.proto.strings(isocast.proto.get(iso, "sources"))
-    let iso_on = isocast.proto.flag(iso, "enabled", false)
-    let has_source_iso = false
-    for src in setup.sources {
-        if isocast.control.audio_only(src.kind) { continue }
-        if src.iso || (iso_on && ids.contains(src.id)) {
-            video += 1
-            has_source_iso = true
-        }
-    }
-    for c in setup.canvases {
-        if c.recording.is_object() && isocast.proto.flag(c.recording, "enabled", true) { video += 1 }
-        if c.stream.is_object() && isocast.proto.flag(c.stream, "enabled", true) { video += 1 }
-    }
-    video += active_monitors
-    let audio = if visual_only(setup) { 0u64 } else {
-        3u64 + (if has_source_iso { isocast.control.iso_inputs(setup).len() } else { 0u64 })
-    }
+    let (video, audio) = count_encoder_sessions(setup, "", active_monitors, true, streaming, replaying, 0u16, 0u16, 0u16, true, false, [], [], false)
     video + audio
 }
 
 priv fn strip_recording_paths(rec: std.json.Value) -> std.json.Value {
     if !rec.is_object() { return rec.clone() }
     let mask = isocast.proto.object([
-        ("folder", .Null), ("keep_free_gb", .Null),
+        ("folder", .Null), ("keep_free_gb", .Null), ("split_bytes", .Null),
         ("program", isocast.proto.object([("filename", .Null)])),
         ("iso", isocast.proto.object([("filename", .Null)])),
     ])
@@ -906,14 +904,15 @@ priv fn strip_recording_paths(rec: std.json.Value) -> std.json.Value {
 
 priv fn strip_canvas_paths(canvas: std.json.Value) -> std.json.Value {
     if !canvas.is_object() { return canvas.clone() }
-    if !isocast.proto.get(canvas, "recording").is_object() { return canvas.clone() }
-    isocast.proto.merge_patch(canvas, isocast.proto.object([("recording", isocast.proto.object([("filename", .Null)]))]))
+    let base = isocast.proto.merge_patch(canvas, isocast.proto.object([("follow_main", .Null), ("name", .Null)]))
+    if !isocast.proto.get(base, "recording").is_object() { return base }
+    isocast.proto.merge_patch(base, isocast.proto.object([("recording", isocast.proto.object([("filename", .Null)]))]))
 }
 
 priv fn output_spec(setup: isocast.proto.Setup) -> std.json.Value { output_spec_with(setup, .Null) }
 
 priv fn output_spec_with(setup: isocast.proto.Setup, devices: std.json.Value) -> std.json.Value {
-    let raw = setup.raw
+    let raw = isocast.proto.output_result(setup)
     let canvases: Vec<std.json.Value> = [strip_canvas_paths(c) for c in isocast.proto.items(isocast.proto.get(raw, "canvases"))]
     let isos: Vec<std.json.Value> = []
     let ids = isocast.proto.strings(isocast.proto.get(setup.recording.iso, "sources"))
@@ -1172,6 +1171,7 @@ priv fn dispatch_request(
         if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, scrubbed)) }
         return .Handled { replied: true }
     }
+    caller = social_restrict_caller(s, caller, req.client_id)
     if hotkey && (req.method == "stream_start" || (req.method == "stream_stop" && !s.net.routes.is_empty())) {
         let was_empty = s.net.routes.is_empty()
         let pub_req = req.clone()
@@ -1287,24 +1287,7 @@ priv fn dispatch_request(
         }
     }
     let out = isocast.control.Outcome { reply: .Immediate("") }
-    let canvas = isocast.proto.text(req.params, "canvas", "main")
-    if req.method == "take" && canvas == "vertical" {
-        let scene = isocast.proto.get(s.staged, canvas)
-        if scene.is_null() {
-            let err = wrong_state("take: stage a scene on vertical first")
-            if hotkey { return .Failed(err) }
-            if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, err)) }
-            return .Handled { replied: true }
-        }
-        let old = canvas_scene(s, canvas)
-        let change = req.clone()
-        change.method = "switch_scene"
-        change.params = assigned(req.params, "scene", scene)
-        out = isocast.control.handle_rpc(mut s.ctl, caller, change, tick, Host.wall())
-        if out.reply is .Immediate(reply) && (req.notification || !isocast.proto.get(std.json.Value.parse(reply) ?? .Null, "result").is_null()) {
-            let _ = stage_canvas(mut s, mut out, canvas, isocast.proto.string(old)) ?? std.json.Value.Null
-        }
-    } else if PORTABLE_METHODS.split(", ").contains(req.method) || feature_method(req.method) || (req.method == "preview" && canvas != "main") {
+    if PORTABLE_METHODS.split(", ").contains(req.method) || feature_method(req.method) {
         match try portable_rpc(mut s, mut io, mut out, caller, req) {
             .Ok(v) => {
                 if v.is_null() && (req.method == "speed_test" || req.method == "optimize" || req.method == "tune" || feature_method(req.method)) { return .Handled { replied: true } }
@@ -1433,7 +1416,7 @@ priv fn dispatch_request(
             if result.is_object() { out.reply = .Immediate(isocast.proto.success(req.id, assigned(result, "notes", isocast.proto.array(notes)))) }
         }
     }
-    if !prior.is_null() && prior != output_spec_with(s.ctl.setup, s.ctl.snapshot.devices) {
+    if !prior.is_null() && !isocast.proto.json_equal(prior, output_spec_with(s.ctl.setup, s.ctl.snapshot.devices)) {
         s.reopen = true; s.idle_until = 0; s.engine_retry_at = 0; s.engine_retry_step = 0; s.engine_warned = ""
         keep_checked_engine_warm(mut s)
     }
@@ -1441,7 +1424,8 @@ priv fn dispatch_request(
         let result = isocast.proto.get(std.json.Value.parse(raw) ?? .Null, "result")
         if result.is_object() { out.reply = .Immediate(isocast.proto.success(req.id, silence_notes(s, result))) }
     }
-    if (req.method == "apply" || req.method == "apply_checked") && s.demand.broadcast && !s.demand.vod && s.ctl.setup.stream.service == "twitch" && (s.ctl.setup.sources.any { src => !src.vod }) {
+    let any_unsplit_twitch = (s.net.routes.any { r => !r.done && !r.vod && r.spec.service == "twitch" }) || (s.net.routes.is_empty() && !s.demand.vod && s.ctl.setup.stream.service == "twitch")
+    if (req.method == "apply" || req.method == "apply_checked") && s.demand.broadcast && any_unsplit_twitch && (s.ctl.setup.sources.any { src => src.leave_out_of_vod }) {
         if out.reply is .Immediate(raw) {
             if req.method == "apply_checked" && raw.is_empty() {
                 attach_apply_checked_notes(mut s, id, req.id, ["An archive track will be added at the next stream start"])
@@ -1492,8 +1476,11 @@ priv fn dispatch_request(
                 "doctor" => build_doctor_reply(mut s, req.params, value),
                 "engine" => build_engine_info(s, []),
                 "machine_profile" => build_machine_profile_compact(s, true),
-                _ => isocast.proto.merge_patch(value, isocast.proto.object([("os", isocast.proto.string(s.cfg.os)),
-                    ("build", identity(s.cfg.stamp)), ("capabilities", isocast.proto.value(methods()))])),
+                _ => {
+                    let h = isocast.proto.merge_patch(value, isocast.proto.object([("os", isocast.proto.string(s.cfg.os)),
+                        ("build", identity(s.cfg.stamp)), ("capabilities", isocast.proto.value(methods()))]))
+                    if caller is .RemotePeer { .. } { isocast.proto.merge_patch(h, remote_hello_fields(s, caller)) } else { h }
+                },
             }
             out.reply = .Immediate(isocast.proto.success(req.id, updated))
         }
@@ -1588,13 +1575,17 @@ test "reopen_method, output_spec, retry backoff and session count cover preview 
     let media_on = isocast.proto.parse_setup(r#"{"version":1,"name":"S","canvas":{"width":1920,"height":1080,"fps":60},"sources":[{"id":"a","kind":"media","files":["/a.mov"],"width":640,"height":360,"iso":true}],"recording":{"folder":"/r1","program":{"encoder":{"codec":"h264"}}}}"#)?
     let iso_aud = isocast.proto.parse_setup(r#"{"version":1,"name":"S","canvas":{"width":1920,"height":1080,"fps":60},"sources":[{"id":"a","kind":"media","files":["/a.mov"],"width":640,"height":360,"iso":true,"audio":{"iso":false}}],"recording":{"folder":"/r1","program":{"encoder":{"codec":"h264"}}}}"#)?
     let cosmetic = isocast.proto.parse_setup(r#"{"version":1,"name":"S","canvas":{"width":1920,"height":1080,"fps":60},"sources":[{"id":"a","kind":"test_pattern","width":640,"height":360,"iso":true,"filters":[{"kind":"color_correction","brightness":0.2}]},{"id":"b","kind":"test_pattern","width":640,"height":360},{"id":"m1","kind":"tone","audio":{"gain_db":-6}}],"recording":{"folder":"/r2","keep_free_gb":5,"program":{"filename":"{date}_{source}","encoder":{"codec":"h264"}},"iso":{"filename":"{date}_{SOURCE}"}}}"#)?
-    assert output_spec(base) != output_spec(codec_chg)
-    assert output_spec(base) != output_spec(iso_on)
-    assert output_spec(iso_on) != output_spec(iso_swap)
-    assert output_spec(base) != output_spec(iso_off)
-    assert output_spec(base) != output_spec(iso_size)
-    assert output_spec(media_on) != output_spec(iso_aud)
-    assert output_spec(base) == output_spec(cosmetic)
+    let reordered = isocast.proto.parse_setup(r#"{"version":1,"name":"S","canvas":{"fps":60,"height":1080,"width":1920},"sources":[{"id":"a","kind":"test_pattern","width":640,"height":360,"iso":true},{"id":"b","kind":"test_pattern","width":640,"height":360},{"id":"m1","kind":"tone"}],"recording":{"iso":{"filename":"{source}"},"program":{"encoder":{"codec":"h264"},"filename":"program"},"keep_free_gb":1,"folder":"/r1"}}"#)?
+    let roundtripped = isocast.proto.from_setup(isocast.proto.setup_result(base))?
+    assert !isocast.proto.json_equal(output_spec(base), output_spec(codec_chg))
+    assert !isocast.proto.json_equal(output_spec(base), output_spec(iso_on))
+    assert !isocast.proto.json_equal(output_spec(iso_on), output_spec(iso_swap))
+    assert !isocast.proto.json_equal(output_spec(base), output_spec(iso_off))
+    assert !isocast.proto.json_equal(output_spec(base), output_spec(iso_size))
+    assert !isocast.proto.json_equal(output_spec(media_on), output_spec(iso_aud))
+    assert isocast.proto.json_equal(output_spec(base), output_spec(cosmetic))
+    assert isocast.proto.json_equal(output_spec(base), output_spec(reordered))
+    assert isocast.proto.json_equal(output_spec(base), output_spec(roundtripped))
     assert retry_backoff_seconds(0) == 1 && retry_backoff_seconds(1) == 2 && retry_backoff_seconds(4) == 16 && retry_backoff_seconds(5) == 30 && retry_backoff_seconds(9) == 30
     assert required_encoder_sessions(base, 0, false, false) == 5
     assert required_encoder_sessions(iso_on, 2, true, false) == 9

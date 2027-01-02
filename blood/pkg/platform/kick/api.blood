@@ -4,6 +4,8 @@ namespace platform.kick
 
 pub const AUTHORIZE_URL: str = "https://id.kick.com/oauth/authorize"
 pub const TOKEN_URL: str = "https://id.kick.com/oauth/token"
+/// Kick requires exact redirect_uri matching (no ephemeral port wildcard).
+pub const DEFAULT_REDIRECT_PORT: u16 = 47472
 pub const READ_USER: str = "user:read"
 pub const READ_CHANNEL: str = "channel:read"
 pub const WRITE_CHANNEL: str = "channel:write"
@@ -35,9 +37,20 @@ pub fn oauth_config(client_id: str, redirect_uri: str, scopes: [str]) -> platfor
         redirect_uri: redirect_uri.clone(), scopes: scopes.to_vec() }
 }
 /// Generate a fresh state and verifier per login; retain the verifier until exchange.
+/// Kick's documented workaround for 127.0.0.1 redirect URIs: place a sacrificial
+/// `redirect=127.0.0.1` query parameter before `redirect_uri` so their frontend
+/// only rewrites the first occurrence of 127.0.0.1 to localhost.
+pub fn with_loopback_workaround(url: str, redirect_uri: str) -> str {
+    let u = std.url.parse_view(redirect_uri) ?? return url.clone()
+    if u.host != "127.0.0.1" || url.contains("redirect=127.0.0.1&") { return url.clone() }
+    let pair = url.split_once("&redirect_uri=") ?? return url.clone()
+    "${pair.before}&redirect=127.0.0.1&redirect_uri=${pair.after}"
+}
+
 pub fn build_authorize_url(config: platform.OAuthConfig, state: str, verifier: [u8]) -> str fails { platform.Error } {
     if config.authorize_url != AUTHORIZE_URL || config.scopes.is_empty() { fail .InvalidConfig }
-    platform.build_authorize_url(config, state, platform.pkce_challenge_s256(verifier)?)?
+    let url = platform.build_authorize_url(config, state, platform.pkce_challenge_s256(verifier)?)?
+    with_loopback_workaround(url, config.redirect_uri)
 }
 
 pub struct TokenRequest {
@@ -151,6 +164,20 @@ pub fn search_categories(token: secrets.Secret, query: str, page: u32) -> HttpRe
     std.url.encode_component(mut path, query)
     path.push("&page=$page")
     request(token, "GET", path, "")?
+}
+
+/// Kick public API v2 categories (replaces deprecated v1 search). `name` requires
+/// at least 3 characters on Kick; pass an empty query to list and filter locally.
+pub fn search_categories_v2(token: secrets.Secret, query: str, limit: u32) -> HttpRequest fails { Error } {
+    if !visible(token.expose()) || limit == 0 || limit > 1000 { fail .InvalidRequest }
+    let url = "https://api.kick.com/public/v2/categories?limit=$limit"
+    let q = query.trim()
+    if !q.is_empty() {
+        check_text(q, 100)?
+        url.push("&name=")
+        std.url.encode_component(mut url, q)
+    }
+    HttpRequest { method: "GET", url, bearer: secrets.Secret.new(token.expose()), body: "" }
 }
 
 /// Omit unmodified fields. Some([]) explicitly clears the channel's tags.
@@ -299,9 +326,12 @@ pub fn parse_ingest(status: u16, bytes: [u8]) -> Ingest fails { Error } {
     let u = std.url.parse_view(url) ?? fail .InvalidResponse
     if u.scheme != "rtmps" || u.host.is_empty() || u.port == .Some(0) || !u.userinfo.is_empty() ||
         u.fragment.is_some() || u.query.is_some() || url.contains("@") || !visible(url) ||
-        url.contains("%") || url.contains("\\") || (u.path != "/app" && u.path != "/app/") ||
+        url.contains("%") || url.contains("\\") ||
+        !(u.path == "" || u.path == "/" || u.path == "/app" || u.path == "/app/") ||
         std.bytes.find(url, 0, url.len(), key) != url.len() { fail .InvalidResponse }
-    let endpoint = platform.IngestEndpoint { id: "kick", name: "Kick", r#region: "", protocol: .Rtmps, url, recommended: true }
+    let clean = url.trim_matches("/").clone()
+    if !clean.ends_with("/app") { clean.push("/app") }
+    let endpoint = platform.IngestEndpoint { id: "kick", name: "Kick", r#region: "", protocol: .Rtmps, url: clean, recommended: true }
     Ingest { endpoint, stream_key: secrets.Secret.new(key) }
 }
 
@@ -317,7 +347,7 @@ test "Kick PKCE S256, secret form encoding, refresh and redacted OAuth errors" {
     defer v.wipe()
     let config = oauth_config("a+b", "http://127.0.0.1/cb", [READ_USER.clone(), READ_CHANNEL.clone(), READ_STREAM_KEY.clone()])
     let url = build_authorize_url(config, "x& y", v.expose())?
-    assert url.starts_with("https://id.kick.com/oauth/authorize?response_type=code&client_id=a%2Bb")
+    assert url.starts_with("https://id.kick.com/oauth/authorize?response_type=code&client_id=a%2Bb&redirect=127.0.0.1&redirect_uri=")
     assert url.contains("scope=user%3Aread%20channel%3Aread%20streamkey%3Aread&state=x%26%20y")
     assert url.ends_with("code_challenge_method=S256&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
     assert (try build_authorize_url(config, "s", "bad")) is .Err(.InvalidVerifier)
@@ -379,6 +409,12 @@ test "Kick channels, users and v1 category search; no mixed selectors or bearer 
     assert categories.url.ends_with("/public/v1/categories?q=Art%20%26%20Music&page=2")
     let found = parse_categories(200, r#"{"data":[{"id":9,"name":"Music","thumbnail":"https://example.org/music"}]}"#)?
     assert found[0].id == "9" && found[0].name == "Music"
+    let v2 = search_categories_v2(token, "Music", 25)?
+    defer v2.wipe()
+    assert v2.url == "https://api.kick.com/public/v2/categories?limit=25&name=Music"
+    let v2_all = search_categories_v2(token, "", 100)?
+    defer v2_all.wipe()
+    assert v2_all.url == "https://api.kick.com/public/v2/categories?limit=100"
 }
 
 test "Kick PATCH preserves omitted fields, clears tags, validates status and limits" {
@@ -412,6 +448,9 @@ test "Kick streamkey:read, RTMPS server/key separation, bounds and hostile JSON"
     let ingest = parse_ingest(200, raw)?
     defer ingest.wipe()
     assert ingest.endpoint.url == "rtmps://unit.global-contribute.live-video.net:443/app"
+    let bare = parse_ingest(200, raw.replace(":443/app", ""))?
+    defer bare.wipe()
+    assert bare.endpoint.url == "rtmps://unit.global-contribute.live-video.net/app"
     assert ingest.endpoint.protocol == .Rtmps && "${ingest.stream_key}" == "[redacted]"
     let expected: [u8] = "private-key"
     assert ingest.stream_key.expose() == expected

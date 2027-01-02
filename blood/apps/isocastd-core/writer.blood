@@ -13,7 +13,7 @@ priv struct Mux {
 }
 
 priv linear struct Sink {
-    routes: Vec<u64> = [], reason: u32 = 0, sealed: bool = false, restore_warned: bool = false, salvaged: bool = false, salvage_failed: bool = false, local_path: bool = false,
+    routes: Vec<u64> = [], canvas_bit: u16 = 1, reason: u32 = 0, sealed: bool = false, restore_warned: bool = false, salvaged: bool = false, salvage_failed: bool = false, local_path: bool = false,
     dir_pin: mediaio.DirPin = mediaio.DirPin.none(), leaf: str, file: Option<mediaio.File> = .None, path: str, hint: mediaio.CacheHint, mux: Mux, format: isocast.proto.ManifestFile,
 }
 
@@ -210,10 +210,16 @@ priv fn accept_sample(mut s: Sink, p: Sample, move data: Vec<u8>)
     if data.is_empty() { fail fault("empty encoder packet") }
     if p.audio {
         if !p.config {
-            let .Some(track) = (s.routes.find_index { id => id == p.track }) else { return }
-            if track >= s.mux.tracks { fail fault("unknown audio track") }
-            if s.mux.queued[track].len() >= 544 { fail fault("AAC queue overflow") }
-            s.mux.queued[track].push_back(move data)
+            if s.format.kind != "iso" {
+                if p.track != 0u32 || (p.audio_canvas_mask & s.canvas_bit) == 0u16 { return }
+                if s.mux.queued[0].len() >= 544 { fail fault("AAC queue overflow") }
+                s.mux.queued[0].push_back(move data)
+            } else {
+                let .Some(track) = (s.routes.find_index { id => id == p.track.to_u64() }) else { return }
+                if track >= s.mux.tracks { fail fault("unknown audio track") }
+                if s.mux.queued[track].len() >= 544 { fail fault("AAC queue overflow") }
+                s.mux.queued[track].push_back(move data)
+            }
         }
     } else if p.config { s.mux.header = move data }
     else if s.mux.hold_video && s.mux.tracks != 0 {
@@ -281,6 +287,7 @@ priv fn write_take(b: Bridge, cfg: Settings, take: u64, delay: u32, reserve: f64
         let codec = if f.codec.is_empty() { video } else { program_codec(f.codec) }
         let s = sink(dir, f, delay, headers[i], codec)
         s.dir_pin = wdirs.proj_pin
+        if f.kind != "iso" { s.canvas_bit = canvas_bit_for_sink(d, f.source) }
         if !audio { s.mux.tracks = 0 }
         else if f.kind == "iso" {
             for j in 0..s.format.audio.len() {
@@ -409,6 +416,14 @@ priv fn write_take(b: Bridge, cfg: Settings, take: u64, delay: u32, reserve: f64
             continue
         }
         if msg is .IsoEnded { iso_done = true; continue }
+        if msg is .RetireCanvas { canvas_bit } {
+            for i in 0..sinks.len() {
+                if !sinks[i].sealed && sinks[i].format.kind != "iso" && sinks[i].canvas_bit == canvas_bit {
+                    retire_canvas_sink(b, mut sinks[i], take, i)
+                }
+            }
+            continue
+        }
         let .Data(p) = msg else { fail fault("overlapping takes") }
         let _ = b.queued.fetch_sub(1, .AcqRel)
         let bytes = copy_packet(p)

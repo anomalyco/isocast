@@ -7,7 +7,7 @@
 #include <string.h>
 
 enum { INVALID = -1, DISABLED = -2, LIBRARY = -3, ENGINE = -4, GPU = -5, FORMAT = -6 };
-enum { MAX_ENGINES = 16, MAX_FRAMES = 16, MAX_LAYERS = 2048, MAX_OUTPUTS = 32, MAX_DELAY_SLOTS = 512 };
+enum { MAX_ENGINES = 16, MAX_FRAMES = 16, MAX_LAYERS = 2048, MAX_OUTPUTS = 32, MAX_DELAY_SLOTS = 1280 };
 enum { PS_LAYER, PS_SCALE, PS_Y, PS_UV, PS_RGB, PS_COUNT };
 
 /* Borrowed Blood slices and repr(C) records. */
@@ -624,15 +624,18 @@ static int composite(Engine *e, const Plan *p, Views *canvas, const Layer *layer
                     int rc = draw(e, &op, input, NULL, NULL, wtex, PS_LAYER, 0);
                     if (rc) return rc;
                 }
-                Views *rtex = input;
-                if (p->delay_read > 0u) {
-                    if (p->delay_read > MAX_DELAY_SLOTS) return INVALID;
-                    rtex = &e->delays[p->delay_read - 1];
-                    if (!rtex->srv[0] || p->width > rtex->width || p->height > rtex->height) return INVALID;
-                }
                 ID3D11DeviceContext_ClearRenderTargetView(e->context, target->rtv[0], clear);
-                int rc = draw(e, &op, rtex, NULL, NULL, target, PS_LAYER, 0);
-                if (rc) return rc;
+                /* Active temporal item with no buffered frame stays transparent; never leak live. */
+                if (p->delay_read > 0u || !(p->op[0][3] == 1.0f && p->op[1][3] != 2.0f)) {
+                    Views *rtex = input;
+                    if (p->delay_read > 0u) {
+                        if (p->delay_read > MAX_DELAY_SLOTS) return INVALID;
+                        rtex = &e->delays[p->delay_read - 1];
+                        if (!rtex->srv[0] || p->width > rtex->width || p->height > rtex->height) return INVALID;
+                    }
+                    int rc = draw(e, &op, rtex, NULL, NULL, target, PS_LAYER, 0);
+                    if (rc) return rc;
+                }
                 input = target;
                 ++next;
                 continue;
