@@ -505,8 +505,8 @@ if [ "$engine_target" = isocastd-blood ]; then
         "$engine/Contents/MacOS/$engine_executable" --build-identity | "$py" -c '
 import json, sys
 identity = json.load(sys.stdin)
-if identity["commit"] != sys.argv[1] or identity["provenance"] != "release":
-    sys.exit(f"Incorrect macOS build identity: {identity}")' "$(git rev-parse HEAD)"
+if identity["version"] != sys.argv[2] or identity["commit"] != sys.argv[1] or identity["provenance"] != "release":
+    sys.exit(f"Incorrect macOS build identity: {identity}")' "$(git rev-parse HEAD)" "$version"
     fi
     run mkdir -p "$engine/Contents/Helpers"
     run mv "$output/work/blood/isocast-browser" "$browser"

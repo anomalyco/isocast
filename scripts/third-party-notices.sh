@@ -270,9 +270,12 @@ The SDK's licence follows.
 print(notice_text("blood/apps/isocast-browser-win/LICENSE-WebView2"))
 
 section("Opus encoder")
-print("Program WebRTC audio uses libopus (https://opus-codec.org), bundled by libopus_sys.")
-opus = next(p for p in packages.values() if p["name"] == "libopus_sys")
-print((Path(opus["manifest_path"]).parent / "opus" / "COPYING").read_text().rstrip())
+print("""Program WebRTC audio uses libopus 1.5.2 (https://opus-codec.org), bundled
+by libopus_sys (Rust) and statically built from the pinned, checksummed
+source archive by blood/apps/isocastd-win/fetch-opus.ps1 on Windows
+(blood/apps/isocastd-win/LICENSE-libopus).
+""")
+print(notice_text("blood/apps/isocastd-win/LICENSE-libopus"))
 
 section("H.264 codec")
 print("""Isocast contains no OpenH264. On Linux, its installer (install.sh,

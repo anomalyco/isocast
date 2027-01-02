@@ -12,7 +12,8 @@ export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.4}"
 xxd -i < "$out/compositor.metallib" > native/library.inc
 inc="$PWD/native/library.inc"
 stamp="$PWD/native/build.inc"
-trap 'rm -f "$inc" "$stamp"' EXIT
+standalone=
+trap 'rm -f "$inc" "$stamp"; if [ -n "$standalone" ]; then rm -f "$standalone"; fi' EXIT
 # Keep packaging metadata in the executable, independent of the caller's env.
 commit=${ISOCAST_BUILD_COMMIT:-unknown}
 number=${ISOCAST_BUILD_VERSION:-}
@@ -24,6 +25,13 @@ if [ -n "${ISOCAST_RELEASE_BUILD:-}$number" ]; then origin=release; fi
 printf '"%s:%s:%s"\n' "$commit" "$number" "$origin" > native/build.inc
 bin="$out/isocastd-blood"
 cd ../..
+if [ ! -f apps/isocastd-core/build.blood ]; then
+    # Standalone workspace, without the repository driver's version stamp.
+    version=$(sed -n 's/^ *version: "\([0-9]*\.[0-9]*\.[0-9]*\)"$/\1/p' apps/isocastd-core/package.blood)
+    [ -n "$version" ] || { echo 'missing engine package version' >&2; exit 1; }
+    standalone="$PWD/apps/isocastd-core/build.blood"
+    printf 'namespace isocastd_core\npriv const PRODUCT: str = "%s"\n' "$version" > "$standalone"
+fi
 if [ ! -f package.lock ]; then "$BLOOD" pkg lock; fi
 "$BLOOD" load .
 "$BLOOD" build --release --opt z --lto full isocastd.main -o "$bin"
