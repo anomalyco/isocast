@@ -8,6 +8,8 @@ pub struct InstallLimits {
     pub profile_outputs: Vec<Canvas> = [], pub collection_only: bool = false,
     pub data_read: Vec<str> = [], pub stored_collection: bool = false,
     pub hotkeys: Vec<str> = [], pub saved_profile_hotkeys: bool = false,
+    pub enforce_cover_guard: bool = false,
+    pub approved_hotkey_effects: Vec<str> = [],
 }
 
 /// Only the transport constructs authority. An envelope may narrow a local
@@ -149,50 +151,15 @@ test "authority matrix: person, MCP, peer, websocket and granted plugin" {
 
 /// Inspect the lossless document, including disabled sources, nested items,
 /// secondary layouts, filter assets, transitions and sound-only media.
-priv fn collect_media(v: std.json.Value, at: str, depth: u64, mut out: Vec<(str, str)>) fails { RpcError } {
-    if depth > 64 { fail invalid("$at: media settings nested too deeply") }
-    if v is .List { items: rows } {
-        for i in 0..rows.len() { collect_media(rows.get(i), "$at[$i]", depth+1, mut out)? }
-    } else if v is .Object { keys, values } {
-        for i in 0..keys.len() {
-            let key = keys.get(i)
-            let child = values.get(i)
-            if child.is_null() { continue }
-            if key == "files" {
-                let paths = strings(child)
-                if !child.is_array() || child.len() != paths.len() { fail invalid("$at.files: expected local file names") }
-                for path in paths { out.push(("$at.files", path.clone())) }
-            } else if child.is_array() || child.is_object() {
-                collect_media(child, "$at.$key", depth+1, mut out)?
-            } else if key == "file" || key == "path" || key == "image" || key == "audio_file" || key == "audio_path" {
-                let path = child.as_str() ?? fail invalid("$at.$key: expected a local file name")
-                if !path.is_empty() { out.push(("$at.$key", path.clone())) }
-            }
-        }
-    }
-}
-
 pub fn media_files(doc: std.json.Value) -> Vec<(str, str)> fails { RpcError } {
-    let out: Vec<(str, str)> = []
-    for key in ["sources", "scenes", "audio", "transition", "transition_presets", "cover"] {
-        collect_media(get(doc, key), key, 0, mut out)?
-    }
-    let hotkeys = get(doc, "hotkeys")
-    if hotkeys is .Object { keys, values } {
-        for i in 0..keys.len() {
-            let t = get(get(values.get(i), "args"), "transition")
-            collect_media(t, "hotkeys.${keys.get(i)}.args.transition", 0, mut out)?
-        }
-    }
-    out
+    [(field.clone(), path.clone()) for (field, _, path) in media_uses(doc)?]
 }
 
-/// A configured file already belongs to the setup, including files the
-/// person selected outside shared folders. Only new paths need authority.
+/// A configured file may be reused only for the same effective kind of use
+/// loaded by the engine. Browser files and ignored fields never authorize other
+/// uses; new or cross-kind uses need fresh authority.
 pub fn added_media(before: std.json.Value, after: std.json.Value) -> Vec<(str, str)> fails { RpcError } {
-    if before == after { return [] }
-    let had = [path.clone() for (_, path) in media_files(before)?]
-    [(field.clone(), path.clone()) for (field, path) in media_files(after)? if !had.contains(path)]
+    added_media_with_approved(before, after, [])?
 }
 
 pub fn install_limits(caller: Caller) -> InstallLimits {
@@ -211,7 +178,7 @@ pub fn same_browser(prior: Vec<std.json.Value>, row: std.json.Value) -> bool {
 priv fn check_inputs(caller: Caller, before: Setup, after: Setup) fails { RpcError } {
     let limits = install_limits(caller)
     if !(caller is .LocalPerson { .. }) {
-        for (field, path) in added_media(before.raw, after.raw)? {
+        for (field, path) in added_media_with_approved(before.raw, after.raw, limits.approved_hotkey_effects.view_of())? {
             if !limits.files.contains(path) { fail denied("$field: expected a regular file in an approved folder") }
         }
     }
@@ -401,68 +368,17 @@ pub fn hotkey_limit_token(id: str, row: std.json.Value) -> str {
     "$id=${canonical_hotkey_value(row).encode()}"
 }
 
-priv fn active_chords_for(active: std.json.Value, action: str) -> Vec<str> {
-    let chords: Vec<str> = []
-    if active is .Object { keys, values } {
-        for i in 0..keys.len() {
-            let row = values.get(i)
-            if text(row, "action", "") == action {
-                let chord = text(row, "keys", "")
-                if !chord.is_empty() && !chords.contains(chord) { chords.push(chord) }
-            }
-        }
-    }
-    chords
-}
-
-/// Require every chord that actively runs `cover.on` in `before_hk` to still
-/// actively run `cover.on` in `after_hk` according to `parse_configured_hotkeys`.
-pub fn check_cover_on_preserved(before_hk: std.json.Value, after_hk: std.json.Value) fails { RpcError } {
-    let before_active = isocast.library.parse_configured_hotkeys(before_hk).bindings
-    let after_active = isocast.library.parse_configured_hotkeys(after_hk).bindings
-    let before_on = active_chords_for(before_active, "cover.on")
-    let after_on = active_chords_for(after_active, "cover.on")
-    for chord in before_on {
-        if !after_on.contains(chord) {
-            fail denied("hotkeys: only a local person can disable or change a cover.on binding ($chord)")
-        }
-    }
-}
-
-/// Compare what will actually run via `parse_configured_hotkeys`:
-/// - Every chord that ran `cover.on` before still runs `cover.on` after.
-/// - Every chord that runs `cover.off` or `cover.toggle` after ran the same
-///   action before.
-pub fn check_cover_hotkeys(before_hk: std.json.Value, after_hk: std.json.Value) fails { RpcError } {
-    let before_active = isocast.library.parse_configured_hotkeys(before_hk).bindings
-    let after_active = isocast.library.parse_configured_hotkeys(after_hk).bindings
-    let before_on = active_chords_for(before_active, "cover.on")
-    let after_on = active_chords_for(after_active, "cover.on")
-    for chord in before_on {
-        if !after_on.contains(chord) {
-            fail denied("hotkeys: only a local person can disable or change a cover.on binding ($chord)")
-        }
-    }
-    for act in ["cover.off", "cover.toggle"] {
-        let before_chords = active_chords_for(before_active, act)
-        let after_chords = active_chords_for(after_active, act)
-        for chord in after_chords {
-            if !before_chords.contains(chord) {
-                fail denied("hotkeys: only a local person can bind $act ($chord)")
-            }
-        }
-    }
-}
-
 /// Central hotkey authorization on every setup commit. Compares active parsed
 /// bindings for Cover safety (skipped for saved-profile switches/copies by
-/// non-plugin callers), and checks plugin grants and program.screenshot roots
-/// on every changed or newly activated binding.
+/// non-plugin callers), rejects added or changed rows the parser does not
+/// accept, and checks plugin grants and program.screenshot roots on every
+/// changed or newly activated binding.
 pub fn authorize_hotkeys(caller: Caller, before_hk: std.json.Value, after_hk: std.json.Value) fails { RpcError } {
     if caller is .LocalPerson { .. } { return }
     let limits = install_limits(caller)
     if limits.saved_profile_hotkeys && !(caller is .Plugin { .. }) { return }
     check_cover_hotkeys(before_hk, after_hk)?
+    check_valid_hotkey_rows(before_hk, after_hk)?
     let before_active = isocast.library.parse_configured_hotkeys(before_hk).bindings
     let after_active = isocast.library.parse_configured_hotkeys(after_hk).bindings
     if after_hk is .Object { keys: new_keys, values: new_vals } {

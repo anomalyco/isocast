@@ -14,11 +14,22 @@ priv const PLACES: u64 = 9
 /// A binding as the setup has it, by the names the engine uses now.
 priv struct Bound { id: str, action: str, args: std.json.Value }
 
-priv fn bound_keys(m: Model) -> Vec<Bound> {
+priv fn bounds_in(h: std.json.Value) -> Vec<Bound> {
     let out: Vec<Bound> = []
-    let h = m.raw.get_view("hotkeys") ?? return out
     if h is .Object { keys, values } { for i in 0..keys.len() { let b = values.get(i); out.push(Bound { id: keys.get(i).clone(), action: now_called(isocast.proto.text(b, "action", "")), args: args_now(b) }) } }
     out
+}
+
+priv fn bound_keys(m: Model) -> Vec<Bound> {
+    let h = m.raw.get_view("hotkeys") ?? return []
+    bounds_in(h)
+}
+
+/// Bindings from the setup that the engine's hotkey parser accepts.
+pub fn parsed_hotkeys(m: Model) -> std.json.Value {
+    let .Some(h) = m.raw.get_view("hotkeys") else { return jo([]) }
+    if h is .Object { keys, .. } && keys.len() == 0 { return jo([]) }
+    isocast.proto.active_hotkeys(h)
 }
 
 priv fn now_called(action: str) -> str {
@@ -111,15 +122,33 @@ priv fn everyday(m: Model) -> Vec<Action> {
     out
 }
 
-/// The everyday ones, and whatever else has keys. Every frame asks for these, so the rest go without
-/// their names: `page_actions` is what's read.
-pub fn hotkey_actions(m: Model) -> Vec<Action> {
+priv fn actions_for_bounds(m: Model, bounds: Vec<Bound>) -> Vec<Action> {
     let out = everyday(m)
     let rest: Vec<Bound> = []
-    for b in bound_keys(m) { if (out.find_index { a => a.id.is_empty() && a.action == b.action && same_args(a.args, b.args) }) is .Some(i) { out[i].id = b.id.clone() } else { rest.push(b.clone()) } }
+    for b in bounds {
+        if (out.find_index { a => a.id.is_empty() && a.action == b.action && same_args(a.args, b.args) }) is .Some(i) {
+            out[i].id = b.id.clone()
+            if out[i].action == "audio.toggle" {
+                out[i].msg = .Set(.MuteKey { id: b.id.clone(), source: isocast.proto.text(b.args, "source", "") })
+            }
+        } else {
+            rest.push(b.clone())
+        }
+    }
     // The engine does these, because it's the one that knows how.
     for b in rest { out.push(Action { label: "", action: b.action.clone(), args: b.args.clone(), id: b.id.clone(), msg: if holds(b.action) { .Nop } else { .Set(.Fire(b.id.clone())) } }) }
     out
+}
+
+/// The everyday ones, and whatever else has keys. Every frame asks for these, so the rest go without
+/// their names: `page_actions` is what's read.
+pub fn hotkey_actions(m: Model) -> Vec<Action> {
+    actions_for_bounds(m, bound_keys(m))
+}
+
+/// Actions paired only with bindings accepted by the engine's parser, for registering and firing keys.
+pub fn active_hotkey_actions(m: Model, parsed: std.json.Value) -> Vec<Action> {
+    actions_for_bounds(m, bounds_in(parsed))
 }
 
 /// What the page's names come from, read once for all of them: a big show has thousands.
@@ -250,7 +279,7 @@ pub fn action_groups(m: Model, all: Vec<Action>) -> Vec<str> {
 
 /// Presses a binding's keys at the engine and lets go of them.
 pub fn fire_binding(mut m: Model, mut out: Vec<Cmd>, id: str) {
-    let keys = plain_chord(isocast.proto.text(hotkey_row(m, id), "keys", ""))
+    let keys = plain_chord(isocast.proto.text(isocast.proto.get(parsed_hotkeys(m), id), "keys", ""))
     if keys.is_empty() { return }
     if m.mode is .Demo { m.note = "The sample show has no engine to do that"; return }
     for phase in ["press", "release"] { call(mut m, mut out, "hotkeys_input", jo([("keys", js(keys)), ("phase", js(phase))])) }
@@ -424,5 +453,96 @@ test "a search in a big show lists what fits and says how much more there is" {
         let _ = update(mut m, .Form(.Typed { to: "find:", text: "hide picture 11 scene 19" }))
         redraw(mut w, m, mut sh)
         assert w.rect_of(page.child("more")).is_none() && findings(w) == 0
+    }
+}
+
+test "the window binds only parser-accepted hotkeys and routes live audio.toggle to the engine" {
+    let m = live_model()
+    let raw_hk = jo([
+        ("bad-cover", jo([("keys", js("f16")), ("action", js("cover.toggle")), ("extra", jn(true))])),
+        ("bad-null", jo([("keys", js("f17")), ("action", js("cover.off")), ("extra", .Null)])),
+        ("good-cover", jo([("keys", js("f18")), ("action", js("cover.toggle"))])),
+        ("mute-mic", jo([("keys", js("f14")), ("action", js("audio.toggle")), ("args", jo([("source", js("mic"))]))])),
+        ("clash-a", jo([("keys", js("f15")), ("action", js("recording.toggle"))])),
+        ("clash-b", jo([("keys", js("f15")), ("action", js("recording.split"))])),
+        ("rec", jo([("keys", js("f19")), ("action", js("recording.toggle"))])),
+    ])
+    // Replace hotkeys directly so the explicit null member on bad-null is kept (merge_patch strips nulls).
+    let with_null = std.json.object()
+    if m.raw is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            if k != "hotkeys" { with_null.push(k, values.get(i)) }
+        }
+    }
+    with_null.push("hotkeys", raw_hk)
+    m.raw = with_null.finish()
+
+    let parsed = parsed_hotkeys(m)
+    assert parsed.get_view("bad-cover").is_none() && parsed.get_view("bad-null").is_none()
+    assert parsed.get_view("clash-a").is_none() && parsed.get_view("clash-b").is_none()
+    assert parsed.get_view("good-cover").is_some() && parsed.get_view("mute-mic").is_some() && parsed.get_view("rec").is_some()
+
+    // Rejected cover.toggle does not steal the everyday slot from the valid one.
+    let active = active_hotkey_actions(m, parsed)
+    assert (active.any { a => a.action == "cover.toggle" && a.id == "good-cover" && a.msg is .Cover })
+    assert (active.any { a => a.action == "recording.toggle" && a.id == "rec" && a.msg is .Record })
+    assert !(active.any { a => a.id == "bad-cover" || a.id == "bad-null" || a.id == "clash-a" || a.id == "clash-b" })
+    assert update(mut m, .Set(.Fire("bad-cover"))).is_empty()
+
+    // Global fallback registers only the three valid bindings.
+    learn(mut m, "hotkeys_get", jo([("registrations", ja([]))]))
+    assert global_hotkeys(m).len() == 3
+
+    provide { std.sys.Host } {
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(8192, 1280.0, 800.0)
+        cover_is(mut m, true)
+        m.pending.clear()
+        settle(mut w, m, mut sh)
+
+        // Pressing rejected f16/f17/f15 while focused does nothing.
+        for n in [15u8, 16u8, 17u8] {
+            press(mut w, mut m, mut sh, [ui.Input.Key { key: .F { n } }])
+        }
+        assert m.pending.is_empty() && m.cover is .On
+
+        // Every live audio.toggle (f14) press routes through hotkeys_input regardless of cached Cover state.
+        let .Some(mi) = m.channels.find_index { c => c.id == "mic" } else { assert false; return }
+        let was_muted = m.channels[mi].muted
+        for state in [CoverState.Off, .On, .PendingOn, .PendingOff, .Unknown] {
+            m.cover = state
+            m.covered = state is .On
+            m.pending.clear()
+            redraw(mut w, m, mut sh)
+            press(mut w, mut m, mut sh, [ui.Input.Key { key: .F { n: 14u8 } }])
+            assert m.pending.len() == 2 && m.pending[0].method == "hotkeys_input" && m.pending[1].method == "hotkeys_input"
+            assert m.channels[mi].muted == was_muted
+        }
+
+        // Direct mixer mute stays separate and sends apply.
+        cover_is(mut m, false)
+        m.pending.clear()
+        let direct = update(mut m, .Mute("mic"))
+        assert direct.len() == 1 && m.pending.len() == 1 && m.pending[0].method == "apply" && m.channels[mi].muted != was_muted
+
+        // Demo mode keeps local mute toggling without calling hotkeys_input.
+        let demo_before = m.channels[mi].muted
+        m.mode = .Demo
+        let demo_cmds = update(mut m, .Set(.MuteKey { id: "mute-mic", source: "mic" }))
+        assert demo_cmds.is_empty() && m.channels[mi].muted != demo_before
+        m.mode = .Live
+
+        // Re-recording the same chord in Settings still sends hotkeys_set patch for that binding.
+        let _ = update(mut m, .Set(.Record("mute-mic")))
+        let rerec = params_of(update(mut m, .Set(.Chord { key: .F { n: 14u8 }, mods: ui.Mods {} })), "hotkeys_set")
+        assert rerec.encode() == "{\"patch\":{\"mute-mic\":{\"keys\":\"f14\",\"action\":\"audio.toggle\",\"args\":{\"source\":\"mic\"}}}}"
+
+        // Valid cover.toggle (f18) keeps the app's own Cover handling.
+        cover_is(mut m, true)
+        m.pending.clear()
+        redraw(mut w, m, mut sh)
+        press(mut w, mut m, mut sh, [ui.Input.Key { key: .F { n: 18u8 } }])
+        assert m.pending.len() == 1 && m.pending[0].method == "cover" && m.cover is .PendingOff
     }
 }

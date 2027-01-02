@@ -69,7 +69,7 @@ pub struct Bug { pub holds: str = "", pub text: str = "", pub path: str = "", pu
 
 pub enum SetMsg {
     Page(Page), Apply, Cancel, Done, Away, Dest(str), Secret(ui.FieldChange), SendSecret, ClearSecret, AddDest,
-    Record(str), Unheard(str), Chord { key: ui.KeyIn, mods: ui.Mods }, Unbind(str), Fire(str), Keys(str), Folder(str), File(str), Name { what: str, name: str }, Named, Ask(str), Updates, AutoUpdate,
+    Record(str), Unheard(str), Chord { key: ui.KeyIn, mods: ui.Mods }, Unbind(str), Fire(str), MuteKey { id: str, source: str }, Keys(str), Folder(str), File(str), Name { what: str, name: str }, Named, Ask(str), Updates, AutoUpdate,
     Osc, OscMay(u64), Find(str), Accounts, Sync(u64), ShowReport, CopyReport,
 }
 
@@ -389,6 +389,10 @@ pub fn settings_update(mut m: Model, mut out: Vec<Cmd>, move msg: SetMsg) {
         .Chord { key, mods } => take_chord(mut m, mut out, key, mods)
         .Unbind(id) => bind(mut m, mut out, jo([(id.clone(), std.json.Value.Null)]))
         .Fire(id) => fire_binding(mut m, mut out, id)
+        .MuteKey { id, source } => {
+            if m.mode is .Live { fire_binding(mut m, mut out, id) }
+            else { set_channel(mut m, mut out, source, .None, true, true) }
+        }
         .Keys(group) => { m.set.keys_in = group; m.set.recording = "" }
         .Folder(to) => out.push(.Choose { to, folder: true })
         .File(to) => out.push(.Choose { to, folder: false })
@@ -800,7 +804,7 @@ pub fn chord_text(keys: str) -> str {
 /// A hotkey that works with another app in front: it needs a modifier or a function key, so typing never sets it off.
 @derive(Copy) pub struct Global { pub id: u32, pub code: u32, pub mods: ui.Mods }
 
-pub fn global_hotkeys(m: Model) -> Vec<Global> {
+priv fn global_hotkeys_from(m: Model, parsed: std.json.Value, all: Vec<Action>) -> Vec<Global> {
     let out: Vec<Global> = []
     let told = m.told("hotkeys_get")
     if !m.set.recording.is_empty() || told.is_null() || isocast.proto.flag(told, "pending", false) { return out }
@@ -808,16 +812,22 @@ pub fn global_hotkeys(m: Model) -> Vec<Global> {
     // waiting on a desktop portal, or failed/declined) and disables rejected bindings.
     let owned = [isocast.proto.text(r, "binding", "") for r in rows_of(told, "registrations")]
     let active = look_up(told, "bindings")
-    let all = hotkey_actions(m)
     for i in 0..all.len() {
-        let (id, keys) = binding_of(m, all[i])
-        if keys.is_empty() || owned.contains(id) { continue }
+        let id = all[i].id.clone()
+        if id.is_empty() || owned.contains(id) { continue }
         if active.is_object() && look_up(active, id).is_null() { continue }
+        let keys = isocast.proto.text(isocast.proto.get(parsed, id), "keys", "")
+        if keys.is_empty() { continue }
         let (mods, key) = split_chord(keys)
         if !mods.cmd && !mods.ctrl && !mods.opt && !(key.starts_with("f") && key.len() > 1) { continue }
         if key_code(key) is .Some(code) { out.push(Global { id: i.to_u32() + 1u32, code, mods }) }
     }
     out
+}
+
+pub fn global_hotkeys(m: Model) -> Vec<Global> {
+    let parsed = parsed_hotkeys(m)
+    global_hotkeys_from(m, parsed, active_hotkey_actions(m, parsed))
 }
 
 /// Whether the live engine has a warning-free OS-global grab for binding `id`.
@@ -836,10 +846,13 @@ priv fn engine_owns_global(m: Model, id: str) -> bool {
 /// What the app's fallback keys send from anywhere, and focused bindings while the window is in front.
 /// Engine-registered global bindings are skipped here so a single key press never fires twice.
 priv fn hotkeys(m: Model, mut v: ui.View<Msg>, front: bool) {
-    let app_globals = if m.mode is .Live && m.connected { global_hotkeys(m) } else { [] }
-    let all = hotkey_actions(m)
+    let parsed = parsed_hotkeys(m)
+    let all = active_hotkey_actions(m, parsed)
+    let app_globals = if m.mode is .Live && m.connected { global_hotkeys_from(m, parsed, all) } else { [] }
     for i in 0..all.len() {
-        let (id, keys) = binding_of(m, all[i])
+        let id = all[i].id.clone()
+        if id.is_empty() { continue }
+        let keys = isocast.proto.text(isocast.proto.get(parsed, id), "keys", "")
         if keys.is_empty() { continue }
         let hid = i.to_u32() + 1u32
         let (mods, key) = split_chord(keys)
@@ -1983,8 +1996,12 @@ test "a hotkey takes the next keys, Escape leaves it alone, and only safe ones w
     let _ = update(mut m, .Set(.Chord { key: .Char { ch: 109u32 }, mods: ui.Mods {} }))
     assert global_hotkeys(m).is_empty()
     learn(mut m, "hotkeys_get", jo([("registrations", ja([]))]))
+    // Reserved chords and bare letters are rejected by the engine's parser and never bound globally.
+    assert global_hotkeys(m).is_empty()
+    let _ = update(mut m, .Set(.Record(record.clone())))
+    let _ = update(mut m, .Set(.Chord { key: .Char { ch: 114u32 }, mods: ui.Mods { ctrl: true, shift: true, cmd: true } }))
     let all = global_hotkeys(m)
-    assert all.len() == 1 && all[0].id == 1u32 && all[0].code == 15u32 && all[0].mods.ctrl && all[0].mods.shift
+    assert all.len() == 1 && all[0].id == 1u32 && all[0].code == 15u32 && all[0].mods.ctrl && all[0].mods.shift && all[0].mods.cmd
     learn(mut m, "hotkeys_get", jo([("registrations", ja([jo([("binding", js(record)), ("global", jn(true)), ("warning", .Null)])]))]))
     assert global_hotkeys(m).is_empty() && engine_owns_global(m, record)
     // A global binding with a warning (e.g. Hyprland unassigned note) is not re-registered

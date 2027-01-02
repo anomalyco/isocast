@@ -1,0 +1,342 @@
+namespace isocast.proto
+
+/// Active hotkey bindings accepted by the engine's parser (excluding invalid,
+/// unknown, over-cap and chord-conflicting rows).
+pub fn active_hotkeys(raw: std.json.Value) -> std.json.Value {
+    isocast.library.parse_configured_hotkeys(raw).bindings
+}
+
+/// Collect input media paths from setup sections other than `hotkeys`.
+pub fn non_hotkey_media_files(doc: std.json.Value) -> Vec<(str, str)> fails { RpcError } {
+    [(field.clone(), path.clone()) for (field, _, path) in non_hotkey_media_uses(doc)?]
+}
+
+/// Collect input media paths referenced inside one hotkey binding's arguments,
+/// excluding `program.screenshot` output destinations (`args.path`).
+pub fn hotkey_row_media_files(id: str, row: std.json.Value) -> Vec<(str, str)> fails { RpcError } {
+    let uses: Vec<(str, MediaUse, str)> = []
+    collect_hotkey_row_uses(id, row, true, mut uses)?
+    [(field.clone(), path.clone()) for (field, _, path) in uses]
+}
+
+// Sort object keys and omit null object members so merge-patch and TOML
+// round-trips yield the same canonical effect key.
+priv fn canonical_effect_json(v: std.json.Value) -> std.json.Value {
+    if v is .Object { keys, .. } {
+        let names: Vec<str> = []
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            if !names.contains(k) { names.push(k.clone()) }
+        }
+        names.sort()
+        let out = std.json.object()
+        for k in names {
+            if v.get_view(k) is .Some(val) && !val.is_null() {
+                out.push(k, canonical_effect_json(val))
+            }
+        }
+        return out.finish()
+    }
+    if v is .List { items: xs } {
+        let out: Vec<std.json.Value> = [canonical_effect_json(xs.get(i)) for i in 0..xs.len()]
+        return array(out)
+    }
+    v.clone()
+}
+
+/// Canonical SHA-256 key for a hotkey effect (action and args only; excludes
+/// binding id, chord and profile).
+pub fn hotkey_effect_key(action: str, args: std.json.Value) -> str {
+    let raw_args = if args.is_object() { args.clone() } else { object([]) }
+    let (mapped, mapped_args) = isocast.library.canonicalize_action_and_args(action, raw_args)
+    let body = object([
+        ("action", string(mapped)),
+        ("args", canonical_effect_json(mapped_args)),
+    ])
+    std.enc.hex_32(std.crypto.sha256(body.encode()))
+}
+
+/// Whether `old_row` parses on its own as a valid binding with the same
+/// canonical chord, action and args as the active `new_row`. Checking `old_row`
+/// alone ensures resolving a chord conflict on a different binding does not
+/// treat an unchanged binding as newly edited.
+pub fn same_hotkey_binding_effect(id: str, old_row: std.json.Value, new_row: std.json.Value) -> bool {
+    let single = std.json.object()
+    single.push(id, old_row)
+    let parsed = active_hotkeys(single.finish())
+    if !parsed.is_object() || parsed.get_view(id).is_none() { return false }
+    let old_parsed = get(parsed, id)
+    if text(old_parsed, "keys", "") != text(new_row, "keys", "") { return false }
+    hotkey_effect_key(text(old_parsed, "action", ""), get(old_parsed, "args")) ==
+        hotkey_effect_key(text(new_row, "action", ""), get(new_row, "args"))
+}
+
+priv fn has_duplicate_object_keys(v: std.json.Value, depth: u64) -> bool {
+    if depth > 64 { return true }
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            for j in 0..i {
+                if keys.get(i) == keys.get(j) { return true }
+            }
+            if has_duplicate_object_keys(values.get(i), depth + 1) { return true }
+        }
+    } else if v is .List { items: xs } {
+        for i in 0..xs.len() {
+            if has_duplicate_object_keys(xs.get(i), depth + 1) { return true }
+        }
+    }
+    false
+}
+
+/// Reject any hotkey row added or changed by a restricted caller that the
+/// engine's parser does not accept as an active binding, so a later
+/// normalization (such as dropping null fields or merging profiles) cannot
+/// activate an unchecked row.
+pub fn check_valid_hotkey_rows(before_hk: std.json.Value, after_hk: std.json.Value) fails { RpcError } {
+    if after_hk.is_null() { return }
+    let .Object { keys, values } = after_hk else {
+        if !json_equal(before_hk, after_hk) {
+            fail denied("hotkeys: expected an object of valid bindings")
+        }
+        return
+    }
+    let after_active = active_hotkeys(after_hk)
+    let seen: Vec<str> = []
+    for i in 0..keys.len() {
+        let id = keys.get(i)
+        let row = values.get(i)
+        if seen.contains(id) {
+            fail denied("hotkeys.$id: duplicate binding id")
+        }
+        seen.push(id.clone())
+        let has_old = before_hk.is_object() && before_hk.get_view(id).is_some()
+        if has_duplicate_object_keys(row, 0) {
+            if !has_old || get(before_hk, id) != row {
+                fail denied("hotkeys.$id: duplicate JSON key")
+            }
+            continue
+        }
+        if has_old && same_hotkey_row(get(before_hk, id), row) { continue }
+        if !after_active.is_object() || after_active.get_view(id).is_none() {
+            let single = std.json.object()
+            single.push(id, row)
+            let parsed = isocast.library.parse_configured_hotkeys(single.finish())
+            if !parsed.warnings.is_empty() {
+                fail denied(parsed.warnings[0].clone())
+            }
+            fail denied("hotkeys.$id: binding rejected by the hotkey parser; resolve chord conflicts or the 256-binding limit")
+        }
+    }
+}
+
+priv fn active_bindings_for(active: std.json.Value, action: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if active is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let id = keys.get(i)
+            let row = values.get(i)
+            if text(row, "action", "") == action {
+                let chord = text(row, "keys", "")
+                if !id.is_empty() && !chord.is_empty() {
+                    out.push((id.clone(), chord))
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn has_active_binding(rows: [(str, str)], id: str, chord: str) -> bool {
+    rows.any { row => row.0 == id && row.1 == chord }
+}
+
+/// Require every active `cover.on` binding in `before_hk` to keep both its
+/// binding identity and chord in `after_hk`, forbid introducing new `cover.off`
+/// or `cover.toggle` bindings, and forbid reassigning an existing `cover.off`
+/// or `cover.toggle` binding identity or chord to another action.
+pub fn check_cover_on_preserved(before_hk: std.json.Value, after_hk: std.json.Value) fails { RpcError } {
+    let before_active = active_hotkeys(before_hk)
+    let after_active = active_hotkeys(after_hk)
+    let before_on = active_bindings_for(before_active, "cover.on")
+    let after_on = active_bindings_for(after_active, "cover.on")
+    for (id, chord) in before_on {
+        if !has_active_binding(after_on.view_of(), id, chord) {
+            fail denied("hotkeys: only a local person can disable or change a cover.on binding ($id, $chord)")
+        }
+    }
+    for act in ["cover.off", "cover.toggle"] {
+        let before_rows = active_bindings_for(before_active, act)
+        let after_rows = active_bindings_for(after_active, act)
+        for (id, chord) in after_rows {
+            if !has_active_binding(before_rows.view_of(), id, chord) {
+                fail denied("hotkeys: only a local person can bind $act ($id, $chord)")
+            }
+        }
+        if after_active is .Object { keys: after_ids, values: after_vals } {
+            for (id, chord) in before_rows {
+                for i in 0..after_ids.len() {
+                    let aid = after_ids.get(i)
+                    let arow = after_vals.get(i)
+                    let achord = text(arow, "keys", "")
+                    let aact = text(arow, "action", "")
+                    if (aid == id || achord == chord) && aact != act {
+                        fail denied("hotkeys: only a local person can change a $act binding ($id, $chord)")
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Compare what will actually run via `parse_configured_hotkeys`, protecting
+/// both binding identity and chord on every OS:
+/// - Every active `cover.on` binding `(id, chord)` stays `(id, chord, cover.on)`.
+/// - Active `cover.off` and `cover.toggle` bindings `(id, chord, action)` cannot
+///   be added, removed, renamed, swapped or retargeted by restricted callers.
+pub fn check_cover_hotkeys(before_hk: std.json.Value, after_hk: std.json.Value) fails { RpcError } {
+    let before_active = active_hotkeys(before_hk)
+    let after_active = active_hotkeys(after_hk)
+    let before_on = active_bindings_for(before_active, "cover.on")
+    let after_on = active_bindings_for(after_active, "cover.on")
+    for (id, chord) in before_on {
+        if !has_active_binding(after_on.view_of(), id, chord) {
+            fail denied("hotkeys: only a local person can disable or change a cover.on binding ($id, $chord)")
+        }
+    }
+    for act in ["cover.off", "cover.toggle"] {
+        let before_rows = active_bindings_for(before_active, act)
+        let after_rows = active_bindings_for(after_active, act)
+        for (id, chord) in after_rows {
+            if !has_active_binding(before_rows.view_of(), id, chord) {
+                fail denied("hotkeys: only a local person can bind $act ($id, $chord)")
+            }
+        }
+        for (id, chord) in before_rows {
+            if !has_active_binding(after_rows.view_of(), id, chord) {
+                fail denied("hotkeys: only a local person can disable or change a $act binding ($id, $chord)")
+            }
+        }
+    }
+}
+
+/// Validate the `hotkeys` table of a document imported by a restricted caller.
+/// Profiles must keep live `cover.on` bindings, and no restricted import may
+/// carry `cover.off`/`cover.toggle` or any row the hotkey parser rejects.
+pub fn check_imported_hotkeys(live_hk: std.json.Value, imported_hk: std.json.Value, is_profile: bool) fails { RpcError } {
+    if is_profile {
+        check_cover_on_preserved(live_hk, imported_hk)?
+    }
+    check_cover_hotkeys(.Null, imported_hk)?
+    check_valid_hotkey_rows(.Null, imported_hk)?
+}
+
+test "Cover hotkey checks protect binding identity, reject invalid rows, and scope hotkey media" {
+    let base = parse_setup(r#"{"hotkeys":{"panic":{"keys":"f17","action":"cover.on"},"reveal":{"keys":"f18","action":"cover.off"},"tog":{"keys":"f19","action":"cover.toggle"},"mark":{"keys":"f16","action":"recording.marker","args":{"label":"mark"}}}}"#)?
+    let person = Caller.LocalPerson { by: "cli" }
+    let swapped = parse_setup(r#"{"hotkeys":{"panic":{"keys":"f18","action":"cover.off"},"reveal":{"keys":"f17","action":"cover.on"},"tog":{"keys":"f19","action":"cover.toggle"},"mark":{"keys":"f16","action":"recording.marker","args":{"label":"mark"}}}}"#)?
+    let single_swap = parse_setup(r#"{"hotkeys":{"panic":{"keys":"f16","action":"item.show","args":{"scene":"safe","item":"slide"}},"reveal":{"keys":"f18","action":"cover.off"},"tog":{"keys":"f19","action":"cover.toggle"},"mark":{"keys":"f17","action":"cover.on"}}}"#)?
+    let rename_on = parse_setup(r#"{"hotkeys":{"p2":{"keys":"f17","action":"cover.on"},"reveal":{"keys":"f18","action":"cover.off"},"tog":{"keys":"f19","action":"cover.toggle"},"mark":{"keys":"f16","action":"recording.marker","args":{"label":"mark"}}}}"#)?
+    let move_off = parse_setup(r#"{"hotkeys":{"panic":{"keys":"f17","action":"cover.on"},"mark":{"keys":"f18","action":"cover.off"},"tog":{"keys":"f19","action":"cover.toggle"}}}"#)?
+    let drop_tog = parse_setup(r#"{"hotkeys":{"panic":{"keys":"f17","action":"cover.on"},"reveal":{"keys":"f18","action":"cover.off"},"mark":{"keys":"f16","action":"recording.marker","args":{"label":"mark"}}}}"#)?
+    let repurpose_off = parse_setup(r#"{"hotkeys":{"panic":{"keys":"f17","action":"cover.on"},"reveal":{"keys":"f18","action":"recording.marker","args":{"label":"x"}},"tog":{"keys":"f19","action":"cover.toggle"},"mark":{"keys":"f16","action":"recording.marker","args":{"label":"mark"}}}}"#)?
+    let extra_null = parse_setup(r#"{"hotkeys":{"panic":{"keys":"f17","action":"cover.on"},"reveal":{"keys":"f18","action":"cover.off"},"tog":{"keys":"f19","action":"cover.toggle"},"mark":{"keys":"f16","action":"cover.off","extra":null}}}"#)?
+    let extra_true = parse_setup(r#"{"hotkeys":{"panic":{"keys":"f17","action":"cover.on"},"reveal":{"keys":"f18","action":"cover.off"},"tog":{"keys":"f19","action":"cover.toggle"},"mark":{"keys":"f16","action":"cover.toggle","extra":true}}}"#)?
+    let partial_row = parse_setup(r#"{"hotkeys":{"panic":{"keys":"f17","action":"cover.on"},"reveal":{"keys":"f18","action":"cover.off"},"tog":{"keys":"f19","action":"cover.toggle"},"z":{"action":"cover.off"}}}"#)?
+    let null_row = parse_setup(r#"{"hotkeys":{"panic":{"keys":"f17","action":"cover.on"},"reveal":{"keys":"f18","action":"cover.off"},"tog":{"keys":"f19","action":"cover.toggle"},"mark":null}}"#)?
+    let conflict_off = parse_setup(r#"{"hotkeys":{"panic":{"keys":"f17","action":"cover.on"},"reveal":{"keys":"f18","action":"cover.off"},"tog":{"keys":"f19","action":"cover.toggle"},"mark":{"keys":"f16","action":"recording.marker","args":{"label":"mark"}},"x":{"keys":"f16","action":"cover.off"}}}"#)?
+    let reserved = parse_setup(r#"{"hotkeys":{"panic":{"keys":"f17","action":"cover.on"},"reveal":{"keys":"f18","action":"cover.off"},"tog":{"keys":"f19","action":"cover.toggle"},"mark":{"keys":"ctrl+shift+r","action":"recording.toggle"}}}"#)?
+    let bad_edits = [
+        swapped, single_swap, rename_on, move_off, drop_tog, repurpose_off,
+        extra_null, extra_true, partial_row, null_row, conflict_off, reserved,
+    ]
+    for edit in bad_edits {
+        authorize_change(person, base, edit)?
+    }
+    let actors = [
+        Caller.LocalMcp { client: "mcp" },
+        Caller.RemotePeer { id: "1", name: "adm", can_apply: true },
+        Caller.ObsWebsocket { id: "2" },
+        Caller.Plugin { id: "p", scopes: ["apply", "cover", "marker", "start", "request_stop"] },
+    ]
+    for actor in actors {
+        for edit in bad_edits {
+            assert (try authorize_change(actor, base, edit)) is .Err(e) && e.code == NOT_PERMITTED
+        }
+    }
+
+    // Non-object hotkeys and duplicate JSON keys are refused when added by restricted callers,
+    // while an unchanged pre-existing invalid row survives an unrelated edit.
+    let empty = parse_setup("{}")?
+    let non_obj = parse_setup(r#"{"hotkeys":["bad"]}"#)?
+    assert (try authorize_change(Caller.LocalMcp { client: "mcp" }, empty, non_obj)) is .Err(e) && e.code == NOT_PERMITTED
+    let dup_raw = std.json.Value.parse(r#"{"a":{"keys":"f13","action":"cover.off","action":"recording.start"}}"#)?
+    assert (try check_valid_hotkey_rows(.Null, dup_raw)) is .Err(e) && e.code == NOT_PERMITTED
+    let dup_id = std.json.Value.parse(r#"{"a":{"keys":"f13","action":"recording.start"},"a":{"keys":"f14","action":"recording.stop"}}"#)?
+    assert (try check_valid_hotkey_rows(.Null, dup_id)) is .Err(e) && e.code == NOT_PERMITTED
+    let legacy_bad = parse_setup(r#"{"hotkeys":{"odd":{"keys":"f16","action":"someday.maybe","extra":null}}}"#)?
+    let legacy_renamed = from_setup(setup_patch(legacy_bad.raw, parse_json(r#"{"name":"Renamed"}"#)?))?
+    authorize_change(Caller.LocalMcp { client: "mcp" }, legacy_bad, legacy_renamed)?
+
+    // Restricted imports preserve live cover.on and cannot introduce cover.off/toggle or invalid rows.
+    let live_hk = get(base.raw, "hotkeys")
+    check_imported_hotkeys(live_hk, parse_json(r#"{"panic":{"keys":"f17","action":"cover.on"}}"#)?, true)?
+    for bad_imp in [
+        r#"{}"#,
+        r#"{"p2":{"keys":"f17","action":"cover.on"}}"#,
+        r#"{"panic":{"keys":"f17","action":"cover.on"},"x":{"keys":"f13","action":"cover.off"}}"#,
+        r#"{"panic":{"keys":"f17","action":"cover.on"},"x":{"keys":"f13","action":"cover.toggle"}}"#,
+        r#"{"panic":{"keys":"f17","action":"cover.on"},"reveal":{"keys":"f18","action":"cover.off"}}"#,
+        r#"{"panic":{"keys":"f17","action":"cover.on"},"reveal":{"keys":"f18","action":"recording.start"}}"#,
+        r#"{"panic":{"keys":"f17","action":"cover.on"},"z":{"action":"cover.off"}}"#,
+        r#"{"panic":{"keys":"f17","action":"cover.on"},"z":{"keys":"f13","action":"cover.off","extra":null}}"#,
+    ] {
+        assert (try check_imported_hotkeys(live_hk, parse_json(bad_imp)?, true)) is .Err(e) && e.code == NOT_PERMITTED
+    }
+    assert (try check_imported_hotkeys(live_hk, parse_json(r#"{"x":{"keys":"f13","action":"cover.off"}}"#)?, false)) is .Err(e) && e.code == NOT_PERMITTED
+
+    // Hotkey input paths do not grandfather new non-hotkey media, and unchanged hotkeys stay untouched.
+    let with_hk_file = parse_setup(r#"{"hotkeys":{"wipe":{"keys":"f16","action":"transition.set","args":{"transition":{"kind":"luma_wipe","image":"/private/wipe.png"}}}}}"#)?
+    let unrelated = from_setup(setup_patch(with_hk_file.raw, parse_json(r#"{"name":"Other"}"#)?))?
+    assert added_media(with_hk_file.raw, unrelated.raw)?.is_empty()
+    let reuse_as_source = parse_setup(r#"{"sources":[{"id":"img","kind":"image","path":"/private/wipe.png"}],"hotkeys":{"wipe":{"keys":"f16","action":"transition.set","args":{"transition":{"kind":"luma_wipe","image":"/private/wipe.png"}}}}}"#)?
+    let added = added_media(with_hk_file.raw, reuse_as_source.raw)?
+    assert added.len() == 1 && added[0].1 == "/private/wipe.png"
+
+    // Non-hotkey source path does not grandfather a new hotkey binding.
+    let with_src = parse_setup(r#"{"sources":[{"id":"slide","kind":"image","path":"/private/slide.png"}]}"#)?
+    let bind_same = parse_setup(r#"{"sources":[{"id":"slide","kind":"image","path":"/private/slide.png"}],"hotkeys":{"k":{"keys":"f16","action":"transition.take_with","args":{"transition":{"kind":"luma_wipe","image":"/private/slide.png"}}}}}"#)?
+    let added_hk = added_media(with_src.raw, bind_same.raw)?
+    assert added_hk.len() == 1 && added_hk[0].1 == "/private/slide.png"
+
+    // Screenshot output path is excluded from input media authorization; action-less rows are not.
+    let bind_shot = parse_setup(r#"{"hotkeys":{"s":{"keys":"f15","action":"program.screenshot","args":{"path":"/private/out.png"}}}}"#)?
+    assert added_media(empty.raw, bind_shot.raw)?.is_empty()
+    let no_act = parse_setup(r#"{"hotkeys":{"s":{"args":{"path":"/private/out.png"}}}}"#)?
+    assert added_media(empty.raw, no_act.raw)?.len() == 1
+
+    // Effect keys depend only on canonical action and args (not id, chord, key order or null optional fields).
+    assert hotkey_effect_key("stream.start", .Null) == hotkey_effect_key("streaming.start", object([]))
+    assert hotkey_effect_key("recording.marker", object([])) == hotkey_effect_key("recording.marker", parse_json(r#"{"label":"Marker","back_seconds":null}"#)?)
+    assert hotkey_effect_key("item.show", parse_json(r#"{"scene":"safe","item":"slide"}"#)?)
+        == hotkey_effect_key("item.show", parse_json(r#"{"item":"slide","scene":"safe"}"#)?)
+    assert hotkey_effect_key("item.show", parse_json(r#"{"scene":"safe","item":"slide"}"#)?)
+        != hotkey_effect_key("item.hide", parse_json(r#"{"scene":"safe","item":"slide"}"#)?)
+    assert same_hotkey_binding_effect(
+        "k",
+        parse_json(r#"{"keys":"F16","action":"transition.set","args":{"transition":{"kind":"stinger","file":"/a.mov","cut_point_ms":null}}}"#)?,
+        parse_json(r#"{"keys":"f16","action":"transition.set","args":{"transition":{"file":"/a.mov","kind":"stinger"}}}"#)?,
+    )
+    assert !same_hotkey_binding_effect(
+        "k",
+        parse_json(r#"{"keys":"f16","action":"item.show","args":{"scene":"safe","item":"slide"}}"#)?,
+        parse_json(r#"{"keys":"f19","action":"item.show","args":{"scene":"safe","item":"slide"}}"#)?,
+    )
+
+    // enforce_cover_guard applies the Cover commit guard to a LocalPerson caller.
+    let cov_before = parse_setup(r##"{"version":1,"name":"C","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"b","kind":"color","color":"#0000ff"},{"id":"r","kind":"color","color":"#ff0000"}],"scenes":[{"id":"safe","items":[{"source":"b"},{"source":"r","visible":false}]}],"cover":{"scene":"safe"}}"##)?
+    let cov_after = parse_setup(r##"{"version":1,"name":"C","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"b","kind":"color","color":"#0000ff"},{"id":"r","kind":"color","color":"#ff0000"}],"scenes":[{"id":"safe","items":[{"source":"b"},{"source":"r","visible":true}]}],"cover":{"scene":"safe"}}"##)?
+    let guarded = Caller.LocalPerson { by: "local", limits: InstallLimits { enforce_cover_guard: true } }
+    authorize_cover_commit(person, true, cov_before, cov_after)?
+    authorize_cover_commit(guarded, false, cov_before, cov_after)?
+    assert (try authorize_cover_commit(guarded, true, cov_before, cov_after)) is .Err(e) && e.code == NOT_PERMITTED
+}
