@@ -472,7 +472,7 @@ static IshSlot *ish_slot(uint32_t slot, uint32_t kind) {
 // replaced, that Core Animation transaction has completed and flushed, and
 // IOSurfaceIsInUse says WindowServer has let go of it.
 
-enum { FEED_MAX = 3, RING_MAX = 8, RETIRED_MAX = 24, SHARED_LINE_MAX = 4096, INBOX_CAP = 8192, OUTBOX_CAP = 4096, SIDE_MAX = 8192, PATH_MAX_LEN = 1024 };
+enum { FEED_MAX = 3, RING_MAX = 8, RETIRED_MAX = 24, SHARED_LINE_MAX = 4096, INBOX_CAP = 8192, OUTBOX_CAP = 4096, SIDE_MAX = 8192, PATH_MAX_LEN = 1024, REAP_MIN_MS = 4, REAP_MAX_MS = 16 };
 enum { PHASE_IDLE = 0, PHASE_REPLY = 1, PHASE_STREAM = 2, PHASE_BACKOFF = 3 };
 enum { FETCH_OK = 0, FETCH_LOOKUP = 1, FETCH_TIMEOUT = 2, FETCH_REFUSED = 3, FETCH_BAD = 4, FETCH_IO = 5 };
 enum { MSG_REQUEST = 0x1500ca51, MSG_REPLY = 0x1500ca52, MSG_REFUSED = 0x1500ca53 };
@@ -582,10 +582,11 @@ static void ish_tx_done(uint64_t seq);
 static uint64_t feed_show(IshFeed *f, IOSurfaceRef contents) {
     uint64_t seq = ++g_tx_seq;
     CALayer *layer = f->layer;
-    dispatch_queue_t q = g_feed_q;
+    // Actions are disabled and flush sends the commit synchronously on g_feed_q;
+    // avoid setCompletionBlock because QuartzCore dispatches it on the main run
+    // loop, which would stall slot releases behind main-thread work.
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    [CATransaction setCompletionBlock:^{ if (q) dispatch_async(q, ^{ ish_tx_done(seq); }); }];
     // Never hold CATransaction's lock across commit/flush: QuartzCore locks CA::Context first.
     [CATransaction lock];
     layer.contents = (__bridge id)contents;
@@ -617,6 +618,7 @@ static void feed_clear(IshFeed *f) {
     }
     uint64_t seq = feed_show(f, NULL);
     feed_retire_showing(f, seq);
+    ish_tx_done(seq);
 }
 
 static void feed_reap(IshFeed *f) {
@@ -633,8 +635,8 @@ static void feed_reap(IshFeed *f) {
         }
     }
     f->n_retired = keep;
-    if (freed) f->reap_ms = 33;
-    else if (busy) f->reap_ms = f->reap_ms * 2 > 100 ? 100 : f->reap_ms * 2;
+    if (freed) f->reap_ms = REAP_MIN_MS;
+    else if (busy) f->reap_ms = f->reap_ms * 2 > REAP_MAX_MS ? REAP_MAX_MS : f->reap_ms * 2;
     f->reap_at = busy ? ish_now() + f->reap_ms / 1000.0 : 0;
     feed_flush(f);
 }
@@ -909,6 +911,7 @@ static void feed_present(IshFeed *f) {
     f->showing = next;
     f->has_showing = 1;
     f->shown++;
+    ish_tx_done(seq);
 }
 
 static void feed_line(IshFeed *f, const uint8_t *p, size_t n) {
@@ -1007,7 +1010,7 @@ static void feed_schedule(IshFeed *f) {
     if (f->fd >= 0 && f->n_retired && f->reap_at) at = at == 0 ? f->reap_at : fmin(at, f->reap_at);
     if (f->fd >= 0 && f->out_len) at = at == 0 ? ish_now() + 0.01 : fmin(at, ish_now() + 0.01);
     dispatch_time_t when = at == 0 ? DISPATCH_TIME_FOREVER : dispatch_time(DISPATCH_TIME_NOW, (int64_t)(fmax(at - ish_now(), 0) * 1e9));
-    dispatch_source_set_timer(f->timer, when, DISPATCH_TIME_FOREVER, 2 * NSEC_PER_MSEC);
+    dispatch_source_set_timer(f->timer, when, DISPATCH_TIME_FOREVER, 1 * NSEC_PER_MSEC);
 }
 
 static void feed_close(IshFeed *f) {
@@ -1337,7 +1340,7 @@ uint32_t ish_feed(uint32_t slot, const uint8_t *socket, size_t socket_len, const
         f->layer = layer;
         f->fd = -1;
         f->covered = covered;
-        f->reap_ms = 33;
+        f->reap_ms = REAP_MIN_MS;
         memcpy(f->socket, socket, socket_len);
         memcpy(f->request, request, request_len);
         f->timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, g_feed_q);
