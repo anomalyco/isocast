@@ -45,6 +45,38 @@ priv fn update_item_visibility(items: std.json.Value, target: str, action: str) 
     (isocast.proto.array(updated), found)
 }
 
+/// Builds a minimal keyed `items` patch for `item.show`/`item.hide`/`item.toggle`
+/// when every level along the hit is all-keyed and hits its first matching key,
+/// so duplicate-keyed siblings are never collapsed by a scene-tail reinsert.
+priv fn item_visibility_patch(items_val: std.json.Value, target: str, action: str) -> Option<std.json.Value> {
+    let rows = isocast.proto.items(items_val)
+    if rows.is_empty() || !(rows.all { r => isocast.proto.item_key_opt(r).is_some() }) { return .None }
+    for i in 0..rows.len() {
+        let item = rows[i].clone()
+        let id = isocast.proto.text(item, "id", isocast.proto.text(item, "source", ""))
+        if id == target {
+            let .Some((fk, fv)) = isocast.proto.item_key_entry(item) else { return .None }
+            if (rows.find_index { r => isocast.proto.item_key_opt(r) == .Some(fv.clone()) }) != .Some(i) { return .None }
+            let visible = match action {
+                "item.show" => true,
+                "item.hide" => false,
+                _ => !isocast.proto.flag(item, "visible", true),
+            }
+            return .Some(isocast.proto.array([isocast.proto.object([(fk, isocast.proto.string(fv)), ("visible", isocast.proto.value(visible))])]))
+        }
+        let children = isocast.proto.get(item, "children")
+        if children.is_array() {
+            let (_, hit) = update_item_visibility(children, target, action)
+            if hit {
+                let .Some((fk, fv)) = isocast.proto.item_key_entry(item) else { return .None }
+                if (rows.find_index { r => isocast.proto.item_key_opt(r) == .Some(fv.clone()) }) != .Some(i) { return .None }
+                let .Some(sub) = item_visibility_patch(children, target, action) else { return .None }
+                return .Some(isocast.proto.array([isocast.proto.object([(fk, isocast.proto.string(fv)), ("children", sub)])]))
+            }
+        }
+    }
+    .None
+}
 /// Build an RFC 7386 merge-patch value that transforms `old` into `next` exactly,
 /// clearing removed keys recursively inside nested objects.
 priv fn exact_merge_patch(old: std.json.Value, next: std.json.Value) -> std.json.Value {
@@ -127,14 +159,14 @@ priv fn resolve_hotkey_requests(s: Server, action: str, args: std.json.Value) ->
         },
         "replay.start" | "replay.stop" | "replay.toggle" | "replay.save" => {
             let canvas = isocast.proto.text(args, "canvas", "main")
-            if canvas != "main" { fail unavailable("canvas: replay hotkeys support main only") }
             let m = match action {
                 "replay.start" => "replay_start",
                 "replay.stop" => "replay_stop",
                 "replay.save" => "replay_save",
-                _ => if s.buffer.is_some() || s.demand.replaying { "replay_stop" } else { "replay_start" },
+                _ => if replay_active_on(s, canvas) { "replay_stop" } else { "replay_start" },
             }
-            [(m, empty)]
+            let params = if canvas == "main" { empty } else { isocast.proto.object([("canvas", isocast.proto.string(canvas))]) }
+            [(m, params)]
         },
         "studio.toggle" => {
             if !s.ctl.preview.is_empty() {
@@ -205,8 +237,15 @@ priv fn resolve_hotkey_requests(s: Server, action: str, args: std.json.Value) ->
             if updated_scene.is_null() {
                 fail isocast.proto.invalid("args.item: unknown '$item_id'; valid item ids: ${std.text.join(valid_items, ", ")}")
             }
-            // Remove this scene and every later scene by id, then re-add them in order
-            // in one patch so duplicate-source items, item order and scene order stay intact.
+            // Prefer a minimal keyed patch so duplicate-keyed siblings are untouched
+            // (a scene-tail reinsert runs merge_absent and would collapse them).
+            if item_visibility_patch(isocast.proto.get(scenes[at], "items"), item_id, action) is .Some(ip) {
+                let kp = isocast.proto.object([("scenes", isocast.proto.array([
+                    isocast.proto.object([("id", isocast.proto.string(scene_id)), ("items", ip)]),
+                ]))])
+                return [("apply", isocast.proto.object([("revision", isocast.proto.value(s.ctl.revision)), ("patch", kp)]))]
+            }
+            // Fallback: remove this scene and every later scene by id, then re-add them in order.
             let patch_scenes: Vec<std.json.Value> = []
             for j in at..scenes.len() {
                 let sid = isocast.proto.text(scenes[j], "id", "")
@@ -328,7 +367,7 @@ priv fn workspace(mut s: Server, mut out: isocast.control.Outcome, caller: isoca
     if name == "bug_report" { return bug_report(mut s, caller, req)? }
     if name == "chat_read" { return read_chat_for(mut s, caller, req)? }
     if name == "stream_start" || name == "stream_stop" { return portrait_rpc(mut s, name)? }
-    if name == "replay_save" && s.demand.running && s.buffer.is_some() {
+    if name == "replay_save" && s.demand.running && replay_active_on(s, isocast.proto.text(p, "canvas", "main")) {
         if s.replay_saves.len() >= 8 { fail isocast.proto.invalid("replay_save: too many pending saves") }
         s.replay_saves.push(req.clone())
         return .Null

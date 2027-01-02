@@ -273,14 +273,28 @@ priv fn library(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
             let entry_name = isocast.proto.text(p, "name", "")
             if kind == .Collection {
                 if isocast.proto.flag(p, "switch", false) { check_listener_collection(s, id)? }
-                let doc = if !has_copy_of {
-                    prefs_blank_collection(entry_name, s.ctl.setup.canvas.width, s.ctl.setup.canvas.height)
-                } else if source == old { s.ctl.setup.raw.clone() }
-                    else { collection_doc(s, caller, "$dir/collections/$source.toml") ?? fail isocast.proto.invalid("copy_of: unreadable collection") }
+                let (raw_doc, doc) = if !has_copy_of {
+                    let b = prefs_blank_collection(entry_name, s.ctl.setup.canvas.width, s.ctl.setup.canvas.height)
+                    (b.clone(), b)
+                } else if source == old { (s.ctl.setup.raw.clone(), s.ctl.setup.raw.clone()) }
+                    else { collection_doc_pair(s, caller, "$dir/collections/$source.toml") ?? fail isocast.proto.invalid("copy_of: unreadable collection") }
                 let (authority, copy) = collection_target(s, caller, doc)?
                 let next = assigned(copy, "name", isocast.proto.get(p, "name"))
                 check_sources(mut s, caller, next, false)?
                 let activate = isocast.proto.flag(p, "switch", false)
+                if !(caller is .LocalPerson { .. }) && raw_doc != doc {
+                    let (raw_auth, raw_copy) = collection_target(s, caller, raw_doc)?
+                    let raw_next = assigned(raw_copy, "name", isocast.proto.get(p, "name"))
+                    let raw_checked = target_caller(s, raw_auth, raw_next)?
+                    if activate {
+                        raw_next = keep_live_hidden_labels(s, raw_checked, raw_next, true)
+                        let raw_setup = isocast.proto.from_setup(raw_next)?
+                        isocast.proto.authorize_change(raw_checked, s.ctl.setup, raw_setup)?
+                        isocast.proto.authorize_cover_commit(raw_checked, s.ctl.cover.on, s.ctl.setup, raw_setup)?
+                    } else {
+                        isocast.proto.authorize_change(inactive_caller(raw_checked), s.ctl.setup, isocast.proto.from_setup(raw_next)?)?
+                    }
+                }
                 let checked = target_caller(s, authority, next)?
                 if activate {
                     next = keep_live_hidden_labels(s, checked, next, true)
@@ -370,21 +384,28 @@ priv fn library(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
     }
     if col_changed || prof_changed || rename_active_col {
         let authority = caller.clone()
+        let raw_doc = std.json.Value.Null
         let doc = if col_changed && prof_changed {
-            let loaded = collection_doc(s, caller, "$dir/collections/$active_col.toml") ?? fail isocast.proto.invalid("collection unavailable")
+            let (raw_loaded, loaded) = collection_doc_pair(s, caller, "$dir/collections/$active_col.toml") ?? fail isocast.proto.invalid("collection unavailable")
             let profile = isocast.proto.saved_setup(std.json.Value.parse(std.sys.Fs.read_text("$dir/profiles/$active_prof.json") ?? "") ?? fail isocast.proto.invalid("profile unavailable: $active_prof.json"))
             check_stable_hotkeys(.Null, isocast.proto.get(profile, "hotkeys"))?
             check_saved_streams(s, caller, profile)?
             // Base on the live profile so legacy profiles omitting canvas.fps keep live settings.
-            let base = join_parts(part(loaded, false), current_profile(s, saved_profile(s, false)?))
+            let cur_prof = current_profile(s, saved_profile(s, false)?)
+            let base = join_parts(part(loaded, false), cur_prof)
+            if raw_loaded != loaded { raw_doc = switch_profile(join_parts(part(raw_loaded, false), cur_prof), profile) }
             authority = with_saved_profile_hotkeys(authority)
             let limits = isocast.proto.install_limits(authority)
             limits.stored_collection = true
             authority = with_limits(authority, move limits)
             switch_profile(base, profile)
         } else if col_changed || rename_active_col {
-            let loaded = if !col_changed && !(std.sys.Fs.exists("$dir/collections/$active_col.toml") ?? false) { s.ctl.setup.raw.clone() } else { collection_doc(s, caller, "$dir/collections/$active_col.toml") ?? fail isocast.proto.invalid("collection unavailable") }
+            let (raw_loaded, loaded) = if !col_changed && !(std.sys.Fs.exists("$dir/collections/$active_col.toml") ?? false) { (s.ctl.setup.raw.clone(), s.ctl.setup.raw.clone()) } else { collection_doc_pair(s, caller, "$dir/collections/$active_col.toml") ?? fail isocast.proto.invalid("collection unavailable") }
             let (checked, target) = collection_target(s, caller, loaded)?
+            if raw_loaded != loaded {
+                let (_, raw_target) = collection_target(s, caller, raw_loaded)?
+                raw_doc = raw_target
+            }
             if method == "library_switch" {
                 let limits = isocast.proto.install_limits(checked)
                 limits.stored_collection = true
@@ -401,6 +422,14 @@ priv fn library(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
             switch_profile(s.ctl.setup.raw, profile)
         }
         if method == "library_rename" { doc = isocast.proto.merge_patch(doc, isocast.proto.object([("name", isocast.proto.get(p, "name"))])) }
+        if !(caller is .LocalPerson { .. }) && !raw_doc.is_null() {
+            if method == "library_rename" { raw_doc = isocast.proto.merge_patch(raw_doc, isocast.proto.object([("name", isocast.proto.get(p, "name"))])) }
+            raw_doc = keep_live_hidden_labels(s, authority, isocast.proto.saved_setup_raw(raw_doc), true)
+            let raw_checked = target_caller(s, authority, raw_doc)?
+            let raw_setup = isocast.proto.from_setup(raw_doc)?
+            isocast.proto.authorize_change(raw_checked, s.ctl.setup, raw_setup)?
+            isocast.proto.authorize_cover_commit(raw_checked, s.ctl.cover.on, s.ctl.setup, raw_setup)?
+        }
         doc = keep_live_hidden_labels(s, authority, isocast.proto.saved_setup(doc), true)
         check_sources(mut s, caller, doc, !col_changed || method == "library_rename")?
         let checked = target_caller(s, authority, doc)?
@@ -1025,5 +1054,45 @@ test "dual library_switch enforces Cover data guard, commits kept data, supports
         s.projectors.entries.clear()
         s.ctl.stream_state = .Stopping
         assert (try apply_switch_doc(mut s, mut out_ret, person, other_scene, true, true)).is_err()
+    }
+}
+
+
+test "restricted library copy checks raw unnormalized collection and native import normalizes duplicates" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, mediaio.Sim, Host.Disabled, secrets.Secrets.Disabled } {
+        std.sys.Fs.make_dir_all("/book/collections")?
+        std.sys.Fs.make_dir_all("/book/profiles")?
+        // Active scene has user-owned bindings on `cam` and `cam-2` (for `private.title`).
+        let active_doc = r##"{"version":1,"name":"Active","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"bg","kind":"color","color":"#112233"}],"scenes":[{"id":"live","items":[{"id":"cam","content":{"kind":"text","data":"private.title"}},{"id":"cam-2","content":{"kind":"text","data":"private.title"}}]}]}"##
+        let s = hotkeys_test_server(active_doc)?
+        defer s.key.wipe()
+        save_collection(s)?
+        std.sys.Fs.write("/book/profiles/default.json", mediaio.SimControl.crash_snapshot("/book/profiles/default.json", [])?)?
+        std.sys.Fs.write("/book/collections/default.toml", mediaio.SimControl.crash_snapshot("/book/collections/default.toml", [])?)?
+        // Inactive legacy collection has two colliding bound `cam` rows: raw slots are `cam` and `cam#2`
+        // (so `cam#2` does NOT match active `cam-2`), whereas normalized slots are `cam` and `cam-2`!
+        let person = isocast.proto.Caller.LocalPerson { by: "local" }
+        let out = isocast.control.Outcome { reply: .Immediate("") }
+        let _ = library(mut s, mut out, person, "library_create", isocast.proto.parse_json(r#"{"kind":"collection","name":"Legacy"}"#)?)?
+        let legacy_raw = r##"{"version":1,"name":"Legacy","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"bg","kind":"color","color":"#112233"}],"scenes":[{"id":"live","items":[{"id":"cam","content":{"kind":"text","data":"private.title"}},{"id":"cam","content":{"kind":"text","data":"private.title"}}]}]}"##
+        std.sys.write_text("/book/collections/legacy.toml", legacy_raw)?
+        let plugin = isocast.proto.Caller.Plugin { id: "p", scopes: ["library_create", "library_switch"] }
+        // copy_of must be denied because the raw unnormalized `cam#2` binding is not in active.
+        let copy_res = try library(mut s, mut out, plugin, "library_create", isocast.proto.parse_json(r#"{"kind":"collection","name":"Stolen","copy_of":"legacy"}"#)?)
+        assert copy_res is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+        // Stored library_switch keeps its existing stored_collection exemption and normalizes on commit.
+        let _ = library(mut s, mut out, plugin, "library_switch", isocast.proto.parse_json(r#"{"collection":"legacy"}"#)?)?
+        let live_items = isocast.proto.items(isocast.proto.get(isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "scenes"))[0], "items"))
+        assert isocast.proto.text(live_items[0], "id", "") == "cam" && isocast.proto.text(live_items[1], "id", "") == "cam-2"
+
+        // Native library_import accepts duplicate-keyed whole setup and collection, normalizing up front.
+        let dup_setup = isocast.proto.parse_json(r##"{"setup":{"version":1,"name":"ImpSetup","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"bg","kind":"color","color":"#112233"}],"scenes":[{"id":"live","items":[{"source":"bg"},{"source":"bg"}]}]},"switch":true}"##)?
+        let _ = import_documents(mut s, mut out, person, dup_setup, false)?
+        let imp_items = isocast.proto.items(isocast.proto.get(isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "scenes"))[0], "items"))
+        assert imp_items.len() == 2 && imp_items[0].get_view("id").is_none() && isocast.proto.text(imp_items[1], "id", "") == "bg-2"
+        let dup_col = isocast.proto.parse_json(r##"{"collection":{"version":1,"name":"ImpCol","canvas":{"width":320,"height":180},"sources":[{"id":"bg","kind":"color","color":"#112233"}],"scenes":[{"id":"live","items":[{"id":"","source":"bg"},{"source":"bg"}]}]},"switch":true}"##)?
+        let _ = import_documents(mut s, mut out, person, dup_col, false)?
+        let col_items = isocast.proto.items(isocast.proto.get(isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "scenes"))[0], "items"))
+        assert col_items.len() == 2 && col_items[0].get_view("id").is_none() && isocast.proto.text(col_items[1], "id", "") == "bg-2"
     }
 }

@@ -1,0 +1,1555 @@
+namespace isocastd_core
+
+// `tune` benchmark search, `optimize` integration, and `machine_calibrate`
+// lifecycle (off the control loop on `upload_worker`), matching Rust's
+// `isocast_engine::tune`, `isocast_daemon::{machine, optimize}`.
+
+priv const TUNE_HEADROOM: f64 = 1.25
+priv const TUNE_KEEPS_UP: f64 = 1.0
+priv const TUNE_DISK_MARGIN: f64 = 2.0
+priv const TUNE_HOURS_ON_DISK: f64 = 1.0
+priv const TUNE_MAX_VARIANTS: u64 = 8
+priv const TUNE_HOPELESS: f64 = 0.9
+priv const TUNE_COST_PROGRAM_STEP: u32 = 2
+priv const TUNE_COST_QUALITY: u32 = 6
+priv const TUNE_COST_CODEC: u32 = 7
+priv const TUNE_COST_FRAME_RATE: u32 = 12
+priv const TUNE_COST_DROP_ISO: u32 = 20
+priv const TUNE_TOTAL_BUDGET_US: u64 = 40000000
+priv const TUNE_OUTER_TIMEOUT_US: u64 = 50000000
+priv const CAL_WORKER_DEADLINE_US: u64 = 25000000
+priv const CAL_PARENT_LIMIT_US: u64 = 29000000
+priv const CAL_AUTO_INITIAL_US: u64 = 5000000
+priv const CAL_AUTO_RETRY_US: u64 = 60000000
+priv const CAL_POLL_MS: i32 = 50
+
+priv const CAL_MAX_REQ_BYTES: u64 = 16384
+
+priv struct Calibration {
+    start: u64 = 0,
+    handle: i64 = -1,
+    out_buf: Vec<u8> = [],
+    probe_file: str = "",
+    background: bool = false,
+    automatic: bool = false,
+    inherited: bool = false,
+    next_auto_us: u64 = 0,
+    path: str = "",
+    summary: str = "",
+    profile: std.json.Value = .Null,
+    pixels: f64 = 0.0,
+    uhd60: bool = false,
+    max_hw_sessions: u32 = 0,
+}
+
+priv fn default_calibration_summary(os: str) -> str {
+    if os == "macos" {
+        "Not calibrated; using the per-chip capacity table"
+    } else {
+        "Not calibrated; run `isocast machine calibrate` to measure encoders"
+    }
+}
+
+priv fn apply_loaded_profile(mut cal: Calibration, profile: std.json.Value, chip_name: str) {
+    cal.profile = profile.clone()
+    let (px, uhd, cap) = profile_advisor_facts(profile, chip_name)
+    cal.pixels = px
+    cal.uhd60 = uhd
+    cal.max_hw_sessions = cap
+}
+
+priv fn calibration_auto_allowed(os: str, inherited: bool, hwtest: str,
+    env_cal: Option<str>, has_socket: bool, has_setup: bool) -> bool {
+    if inherited || os != "macos" || !hwtest.is_empty() { return false }
+    if env_cal is .Some(v) {
+        if v == "off" { return false }
+        if v == "on" { return true }
+    }
+    !has_socket && !has_setup
+}
+
+priv fn calibration_failed_this_build(os: str, path: str, build: str) -> bool needs { std.sys.Fs } {
+    let fpath = calibration_failure_path(os, path)
+    if fpath.is_empty() { return false }
+    let text = read_bounded_text(fpath, 128) ?? return false
+    text == build
+}
+
+priv fn remember_calibration_failure(mut s: Server) needs { std.sys.Fs, mediaio.Storage } {
+    s.calibration.automatic = false
+    if s.calibration.inherited || s.calibration.path.is_empty() { return }
+    let fpath = calibration_failure_path(s.cfg.os, s.calibration.path)
+    if fpath.is_empty() { return }
+    let parent = std.path.parent_in(path_flavor(s.cfg.os), fpath) ?? ""
+    if !parent.is_empty() { std.sys.Fs.make_dir_all(parent) ?? () }
+    let build = daemon_build_number(s.cfg)
+    if (try atomic(fpath, build)) is .Err(e) {
+        s.calibration.summary.push("; could not remember the failed build: ${e.message}")
+    }
+}
+
+priv fn load_machine(mut s: Server) needs { Host, std.sys.Env, std.sys.Fs, mediaio.Storage } {
+    let inherited_path = std.sys.Env.var_non_empty(INHERITED_PROFILE_ENV) ?? ""
+    let inherited = !inherited_path.is_empty()
+    let path = machine_profile_path(s.cfg, inherited_path)
+    let build = daemon_build_number(s.cfg)
+    // Another engine's folder is not ours to sweep.
+    if !inherited && !path.is_empty() {
+        let parent = std.path.parent_in(path_flavor(s.cfg.os), path) ?? ""
+        if !parent.is_empty() { sweep_stale_probes(parent) }
+    }
+    s.calibration = Calibration { path: path.clone(), inherited, summary: default_calibration_summary(s.cfg.os) }
+    // Only probe machine_info at startup when a profile file actually exists,
+    // keeping cold startup fast and avoiding encoder discovery under hwtest.
+    if !path.is_empty() && (std.sys.Fs.exists(path) ?? false) {
+        let info = cached_machine_info(mut s)
+        let machine = profile_machine_from(s.cfg.os, info)
+        let loaded = load_machine_profile(path, machine, build)
+        if loaded.is_object() {
+            let chip = isocast.proto.text(info, "chip", "")
+            apply_loaded_profile(mut s.calibration, loaded, chip)
+            s.calibration.summary = profile_summary(s.calibration.profile)
+        }
+    }
+    if inherited {
+        if s.calibration.profile.is_null() {
+            s.calibration.summary = "No valid machine profile for this build at $path; using the capacity table"
+        }
+        return
+    }
+    if s.cfg.os != "macos" {
+        return
+    }
+    let env_cal = std.sys.Env.var("ISOCAST_CALIBRATION")
+    let has_sock = std.sys.Env.var_non_empty("ISOCAST_SOCKET").is_some()
+    let has_setup = std.sys.Env.var_non_empty("ISOCAST_SETUP").is_some()
+    let allowed = calibration_auto_allowed(s.cfg.os, inherited, s.cfg.hwtest, env_cal, has_sock, has_setup)
+    let failed = calibration_failed_this_build(s.cfg.os, path, build)
+    s.calibration.automatic = s.calibration.profile.is_null() && allowed && !failed
+    if s.calibration.automatic {
+        s.calibration.next_auto_us = micros() + CAL_AUTO_INITIAL_US
+    }
+    if failed && s.calibration.profile.is_null() {
+        s.calibration.summary = "Calibration failed on this build; using the per-chip table. Retry with `isocast machine calibrate`"
+    }
+}
+
+priv fn calibration_previewing(s: Server) -> bool {
+    s.upload.media_active || s.demand.running || s.pinned || s.demand.watching != 0
+}
+
+// Output/recording/replay activity that must immediately preempt a running
+// calibration child (waiting cues and speed_test do not preempt, matching Rust).
+priv fn calibration_output_busy(s: Server) -> bool {
+    output_busy(s) || s.splitting.is_some() || !(s.ctl.rec_state is .Idle) ||
+        s.net.stop_wait.is_some() || replay_active(s) || !s.replay_saves.is_empty()
+}
+
+priv fn calibration_busy_error() -> isocast.proto.RpcError {
+    wrong_state("machine calibration: stop recording, streaming, replay, virtual camera, tuning and exports first")
+}
+
+priv fn machine_status(s: Server) -> std.json.Value needs { Host } {
+    let running = s.calibration.start != 0
+    let elapsed = if running { micros().saturating_sub(s.calibration.start).to_f64() / 1000000.0 } else { 0.0 }
+    let summary = if !s.calibration.summary.is_empty() { s.calibration.summary.clone() }
+        else { default_calibration_summary(s.cfg.os) }
+    if !running && s.calibration.profile.is_object() {
+        let measured = profile_summary(s.calibration.profile)
+        if summary != measured {
+            summary = "$measured. $summary"
+        }
+    }
+    let obj = std.json.object()
+    obj.push("running", isocast.proto.value(running))
+    obj.push("elapsed_seconds", isocast.proto.value(elapsed))
+    obj.push("summary", isocast.proto.string(summary))
+    if s.calibration.profile.is_object() {
+        obj.push("profile", s.calibration.profile)
+    }
+    obj.finish()
+}
+
+// Synchronously kill and reap any active calibration child before returning,
+// so a subsequent output, tune, or immediate recalibrate never overlaps it.
+priv fn cancel_calibration(mut s: Server, reason: str) needs { Host, std.sys.Fs } {
+    let handle = s.calibration.handle
+    let probe = std.mem.take(mut s.calibration.probe_file)
+    let was_running = s.calibration.start != 0 || handle >= 0
+    s.calibration.handle = -1
+    s.calibration.start = 0
+    s.calibration.background = false
+    s.calibration.out_buf.clear()
+    if handle >= 0 { Host.cal_close(handle) }
+    if !probe.is_empty() {
+        if (try std.sys.Fs.lstat(probe)) is .Ok(info) && (info.kind is .File) {
+            std.sys.Fs.remove(probe) ?? ()
+        }
+    }
+    if was_running && !reason.is_empty() {
+        let clean = redact.scrub(reason)
+        s.calibration.summary = clean.clone()
+        let failed = clean.contains("did not produce valid") || clean.contains("exceeded size limit") || clean.contains("30-second limit")
+        diag_emit(mut s, if failed { "warn" } else { "info" }, "engine",
+            if failed { "machine calibration failed" } else { "machine calibration stopped" },
+            isocast.proto.object([("error_message", isocast.proto.string(take_chars(clean, LOG_MAX_ERR_CHARS)))]))
+    }
+}
+
+priv fn machine_cancel_rpc(mut s: Server) -> std.json.Value needs { Host, std.sys.Fs } {
+    cancel_calibration(mut s, "Calibration cancelled; previous profile retained")
+    s.calibration.automatic = false
+    machine_status(s)
+}
+
+priv fn preempt_calibration_for_media(mut s: Server) needs { Host, std.sys.Fs } {
+    if s.calibration.start == 0 { return }
+    if calibration_output_busy(s) || optimizer_busy(s) {
+        let was_bg = s.calibration.background
+        cancel_calibration(mut s, "Calibration deferred for an output or tune")
+        if was_bg && s.calibration.automatic { s.calibration.next_auto_us = micros() + CAL_AUTO_RETRY_US }
+        return
+    }
+    if s.calibration.background && calibration_previewing(s) {
+        cancel_calibration(mut s, "Automatic calibration deferred while the live engine previews")
+        if s.calibration.automatic { s.calibration.next_auto_us = micros() + CAL_AUTO_RETRY_US }
+    }
+}
+
+priv fn begin_calibration(mut s: Server, automatic: bool)
+    -> std.json.Value needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    // Read-only first, before busy and platform checks, matching Rust.
+    if s.calibration.inherited {
+        fail wrong_state("machine calibration: this engine only reads the machine profile ${s.calibration.path} that its main engine owns ($$ISOCAST_MACHINE_PROFILE); run `isocast machine calibrate` on that engine")
+    }
+    if s.exit || s.ctl.shutdown_requested || shutdown_busy(s).is_some() {
+        fail calibration_busy_error()
+    }
+    if s.calibration.start != 0 {
+        return machine_status(s)
+    }
+    if automatic && calibration_previewing(s) {
+        s.calibration.summary = "Automatic calibration deferred while the live engine previews; using the per-chip table"
+        fail calibration_busy_error()
+    }
+    if s.calibration.path.is_empty() {
+        let fallback = machine_profile_path(s.cfg, "")
+        if fallback.is_empty() && !s.book.dir.is_empty() {
+            s.calibration.path = "${s.book.dir}/setup.machine.json"
+        } else {
+            s.calibration.path = fallback
+        }
+    }
+    if s.calibration.path.is_empty() {
+        fail speed_failed("machine calibration: no profile folder")
+    }
+    if s.cfg.executable.is_empty() {
+        fail speed_failed("machine calibration: daemon executable path is unknown")
+    }
+    let dir = std.path.parent_in(path_flavor(s.cfg.os), s.calibration.path) ?? s.book.dir.clone()
+    if !dir.is_empty() {
+        std.sys.Fs.make_dir_all(dir) ?? fail speed_failed("machine calibration: could not create profile folder")
+        sweep_stale_probes(dir)
+    }
+    let probe_file = if !dir.is_empty() { make_probe_file_path(dir) } else { "" }
+    let info = cached_machine_info(mut s)
+    let machine = profile_machine_from(s.cfg.os, info)
+    let build = daemon_build_number(s.cfg)
+    let req = isocast.proto.object([
+        ("dir", isocast.proto.string(dir)),
+        ("probe_file", isocast.proto.string(probe_file)),
+        ("machine", machine),
+        ("build", isocast.proto.string(build)),
+        ("require_hw", isocast.proto.value(s.cfg.require_hw)),
+    ]).encode()
+    if req.len() > CAL_MAX_REQ_BYTES {
+        fail speed_failed("machine calibration: request too large")
+    }
+    let handle = Host.cal_spawn(s.cfg.executable, req)
+    if handle < 0 {
+        fail speed_failed("machine calibration: could not start calibration helper")
+    }
+    let now = micros()
+    s.calibration.start = if now == 0 { 1u64 } else { now }
+    s.calibration.handle = handle
+    s.calibration.out_buf.clear()
+    s.calibration.probe_file = probe_file
+    s.calibration.background = automatic
+    s.calibration.summary = "Calibrating quietly (at most 30 seconds); starting an output cancels it"
+    diag_emit(mut s, "info", "engine", "machine calibration started",
+        isocast.proto.object([("automatic", isocast.proto.value(automatic))]))
+    machine_status(s)
+}
+
+priv fn calibration_timeout(s: Server, timeout: i32) -> i32 needs { Host } {
+    if s.calibration.start != 0 {
+        return if timeout < 0 || CAL_POLL_MS < timeout { CAL_POLL_MS } else { timeout }
+    }
+    if s.calibration.automatic && !s.calibration.inherited && s.cfg.os == "macos" && !s.exit && !s.ctl.shutdown_requested {
+        let now = micros()
+        let rem_us = s.calibration.next_auto_us.saturating_sub(now)
+        let ms = std.num.min(60000u64, (rem_us + 999) / 1000).to_i32()
+        return if timeout < 0 || ms < timeout { ms } else { timeout }
+    }
+    timeout
+}
+
+priv fn finish_calibration_output(mut s: Server, raw: [u8]) needs { Host, std.sys.Fs, mediaio.Storage } {
+    let text = std.text.from_utf8_slice(raw) ?? ""
+    let info = cached_machine_info(mut s)
+    let machine = profile_machine_from(s.cfg.os, info)
+    let build = daemon_build_number(s.cfg)
+    let parsed: std.json.Value = if !text.is_empty() { std.json.Value.parse(text) ?? .Null } else { .Null }
+    if !profile_valid_for(parsed, machine, build) {
+        s.calibration.summary = "Calibration did not produce valid measurements; previous profile retained."
+        diag_emit(mut s, "warn", "engine", "machine calibration failed",
+            isocast.proto.object([("error_message", isocast.proto.string("invalid measurements"))]))
+        remember_calibration_failure(mut s)
+        return
+    }
+    let parent = std.path.parent_in(path_flavor(s.cfg.os), s.calibration.path) ?? ""
+    if !parent.is_empty() { std.sys.Fs.make_dir_all(parent) ?? () }
+    if (try atomic(s.calibration.path, parsed.encode())) is .Err(e) {
+        let why = redact.scrub(e.message)
+        s.calibration.summary = "Calibration could not be saved: $why; previous profile retained"
+        diag_emit(mut s, "warn", "engine", "machine calibration failed",
+            isocast.proto.object([("error_message", isocast.proto.string(take_chars(why, LOG_MAX_ERR_CHARS)))]))
+        remember_calibration_failure(mut s)
+        return
+    }
+    let fpath = calibration_failure_path(s.cfg.os, s.calibration.path)
+    if !fpath.is_empty() { std.sys.Fs.remove(fpath) ?? () }
+    apply_loaded_profile(mut s.calibration, parsed, isocast.proto.text(info, "chip", ""))
+    s.calibration.summary = profile_summary(s.calibration.profile)
+    s.calibration.automatic = false
+    let cells = isocast.proto.items(isocast.proto.get(s.calibration.profile, "encoders")).len()
+    diag_emit(mut s, "info", "engine", "machine calibration completed",
+        isocast.proto.object([("cells", isocast.proto.value(cells))]))
+}
+
+priv fn calibration_child_error_detail(raw: [u8]) -> str {
+    if raw.is_empty() || raw.len() > 4096 { return "" }
+    let text = std.text.from_utf8_slice(raw) ?? return ""
+    let doc = std.json.Value.parse(text) ?? return ""
+    let msg = redact.scrub(isocast.proto.text(doc, "error", "").trim())
+    if msg.is_empty() { "" } else { " ${cal_truncate(msg)}" }
+}
+
+priv fn pump_calibration(mut s: Server) needs { Host, std.sys.Fs, mediaio.Storage } {
+    if s.exit || s.ctl.shutdown_requested {
+        if s.calibration.start != 0 || s.calibration.handle >= 0 {
+            cancel_calibration(mut s, "Calibration cancelled by shutdown")
+        }
+        return
+    }
+    if s.calibration.start != 0 {
+        preempt_calibration_for_media(mut s)
+        if s.calibration.start == 0 { return }
+        let now = micros()
+        if now.saturating_sub(s.calibration.start) >= CAL_PARENT_LIMIT_US {
+            cancel_calibration(mut s, "Calibration reached its 30-second limit; previous profile retained")
+            remember_calibration_failure(mut s)
+            return
+        }
+        let handle = s.calibration.handle
+        if handle < 0 {
+            cancel_calibration(mut s, "Calibration did not produce valid measurements; previous profile retained.")
+            remember_calibration_failure(mut s)
+            return
+        }
+        let chunk = [0u8; 32768]
+        for _ in 0..9 {
+            let got = Host.cal_poll(handle, mut chunk)
+            if got == 0 { return }
+            if got > 0 {
+                let n = got.to_u64()
+                if s.calibration.out_buf.len() + n > PROFILE_MAX_BYTES {
+                    cancel_calibration(mut s, "Calibration output exceeded size limit; previous profile retained")
+                    remember_calibration_failure(mut s)
+                    return
+                }
+                s.calibration.out_buf.push_bytes(chunk[0..n])
+                continue
+            }
+            if got == -1 {
+                let raw = std.mem.take(mut s.calibration.out_buf)
+                cancel_calibration(mut s, "")
+                finish_calibration_output(mut s, raw.view_of())
+                return
+            }
+            if got == -3 {
+                cancel_calibration(mut s, "Calibration reached its 30-second limit; previous profile retained")
+                remember_calibration_failure(mut s)
+                return
+            }
+            let raw = std.mem.take(mut s.calibration.out_buf)
+            let detail = calibration_child_error_detail(raw.view_of())
+            cancel_calibration(mut s, "Calibration did not produce valid measurements; previous profile retained.$detail")
+            remember_calibration_failure(mut s)
+            return
+        }
+        return
+    }
+    // Automatic calibration: macOS only, idle only, no preview.
+    let now = micros()
+    if s.calibration.automatic && !s.calibration.inherited && s.cfg.os == "macos" && now >= s.calibration.next_auto_us {
+        if (try begin_calibration(mut s, true)) is .Err(e) {
+            if e.code != isocast.proto.WRONG_STATE {
+                s.calibration.summary = e.message.clone()
+                remember_calibration_failure(mut s)
+            }
+        }
+        s.calibration.next_auto_us = now + CAL_AUTO_RETRY_US
+    }
+}
+
+priv fn cal_child_fail(msg: str) -> u8 needs { std.sys.Stdio } {
+    let body = isocast.proto.object([("error", isocast.proto.string(cal_truncate(msg)))]).encode()
+    if body.len() <= 2048 {
+        std.sys.Stdio.write_out_no_sigpipe(body) ?? ()
+    }
+    1u8
+}
+
+// Hidden `--machine-calibration-worker` child entry point. Starts the native
+// 28 s + parent-death watchdog, reads one bounded `ICAL` JSON request from
+// stdin (leaving stdin open for parent-death detection), opens no socket,
+// setup state, or credentials, and writes a bounded MachineProfile JSON to stdout.
+priv fn calibration_worker_child(platform: Platform) -> u8
+    needs { Host, Worker, reactor.Reactor, mediaio.Storage, std.sys.Fs, std.sys.Stdio } {
+    Host.cal_child_guard()
+    let hdr = read_stdin_exact(8) ?? return 2u8
+    if hdr[0] != 'I' || hdr[1] != 'C' || hdr[2] != 'A' || hdr[3] != 'L' { return 2u8 }
+    let req_len = rd_u32_le(hdr.view_of(), 4).to_u64()
+    if req_len == 0 || req_len > CAL_MAX_REQ_BYTES { return 2u8 }
+    let req_bytes = read_stdin_exact(req_len) ?? return 2u8
+    let req_text = std.text.from_utf8_slice(req_bytes.view_of()) ?? return cal_child_fail("invalid request encoding")
+    let req = std.json.Value.parse(req_text) ?? return cal_child_fail("invalid request JSON")
+    if !req.is_object() { return cal_child_fail("invalid request object") }
+    let dir = isocast.proto.text(req, "dir", "")
+    let probe_file = isocast.proto.text(req, "probe_file", "")
+    let machine = isocast.proto.get(req, "machine")
+    let build = isocast.proto.text(req, "build", "")
+    let require_hw = isocast.proto.flag(req, "require_hw", platform.require_hw)
+    if !machine.is_object() { return cal_child_fail("missing machine identity") }
+
+    let io = reactor.Reactor.open(reactor.Config { max_conns: 1 }) ?? return cal_child_fail("cannot open probe waker")
+    defer reactor.Reactor.close(move io)
+    let frames = std.sync.Shared.new_mutex(CoverFrames {})
+    defer std.sync.Shared.release_mutex(move frames)
+    let b = bridge(io.waker(), frames) ?? return cal_child_fail("cannot open probe bridge")
+    defer release_bridge(move b)
+
+    let started = micros()
+    let deadline_us = started + CAL_WORKER_DEADLINE_US
+    let wall_secs = (Host.wall() / 1000) * 1000
+    let measured_at = isocast.proto.timestamp(wall_secs)
+    let mem_gb = isocast.proto.get(machine, "memory_gb").as_f64() ?? 0.0
+    let notes: Vec<str> = []
+    notes.push("measured in an isolated low-priority helper so interactive work comes first; a busy machine reads lower")
+    let mem_bps = measure_memory_copy(mem_gb, b)
+    if mem_bps.is_none() { notes.push("memory copy not measured: no time was measured") }
+    let disk_bps: Option<f64> = .None
+    let disk_dev: Option<u64> = .None
+    if !dir.is_empty() && !probe_file.is_empty() && probe_file.starts_with("$dir/.isocast-probe-") && !isocast.library.has_traversal(probe_file) {
+        if (try mediaio.Storage.probe_volume(dir)) is .Ok(vol) && vol.device_id != 0 {
+            disk_dev = .Some(vol.device_id)
+        }
+        match try measure_disk_speed_at(dir, probe_file, DISK_SPEED_BYTES, CAL_FREE_RESERVE, b) {
+            .Ok((_, dev, rate)) => {
+                disk_bps = .Some(rate)
+                if dev != 0 { disk_dev = .Some(dev) }
+                notes.push("disk write: 64 MiB sequential burst on the profile volume (synced); not a sustained guarantee or a different recording volume's speed")
+            },
+            .Err(e) => notes.push("disk write not measured: ${e.message}"),
+        }
+    }
+    // Size the driver-selection setup to the peak 4x 4K30 calibration cell so
+    // Windows job-object memory preflight (`media_budget`) checks worst-case load.
+    let dummy = isocast.proto.parse_setup(r#"{"version":1,"name":"Calibration","canvas":{"width":3840,"height":2160,"fps":30},"sources":[{"id":"b0","kind":"test_pattern","width":3840,"height":2160,"fps":30},{"id":"b1","kind":"test_pattern","width":3840,"height":2160,"fps":30},{"id":"b2","kind":"test_pattern","width":3840,"height":2160,"fps":30},{"id":"b3","kind":"test_pattern","width":3840,"height":2160,"fps":30}],"scenes":[{"id":"main","items":[{"source":"b0"}]}],"recording":{"program":{"enabled":true,"encoder":{"codec":"h264"}},"iso":{"enabled":true,"sources":["b1","b2","b3"],"encoder":{"codec":"h264"}}}}"#) ?? {
+        return cal_child_fail("internal calibration setup")
+    }
+    let cfg = Settings {
+        probe: true, stamp: platform.stamp.clone(), os: platform.os.clone(),
+        home: "", obs_folder: "", ring_transport: "", ring_service: "", service: "",
+        plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+        stalled: "", no_picture: false, gpu_fault: "", screen_script: "",
+        socket: "", setup: "", cache: "", meter: "", shader: platform.shader.clone(),
+        inject: "", hold: "", log: "", require_hw,
+    }
+    b.probe_out.with { mut slot => slot = .None }
+    b.probe_cmd.with { mut slot => slot = .Some(.Calibrate { os: cfg.os.clone(), deadline_us }) }
+    if (try Worker.media(b, cfg, dummy, 0)) is .Err(e) {
+        return cal_child_fail(e.message)
+    }
+    let out_opt = b.probe_out.with { mut slot => slot.take() }
+    let .Some(.Calibrate(cout)) = out_opt else { return cal_child_fail("no calibration measurements returned") }
+    for n in cout.notes { notes.push(n.clone()) }
+    if cout.encoders.is_empty() { return cal_child_fail("no encoder cell succeeded") }
+    let elapsed_s = std.num.clamp(std.num.max(1u64, micros().saturating_sub(started)).to_f64() / 1000000.0, 1.0e-6, 30.0)
+    let profile = isocast.proto.object([
+        ("schema_version", isocast.proto.value(PROFILE_SCHEMA)),
+        ("measurement_version", isocast.proto.value(MEASUREMENT_VERSION)),
+        ("app_version", isocast.proto.string(PRODUCT)),
+        ("app_build", isocast.proto.string(build)),
+        ("measured_at", isocast.proto.string(measured_at)),
+        ("machine", machine),
+        ("seconds", isocast.proto.value(elapsed_s)),
+        ("encoders", isocast.proto.array(cout.encoders)),
+        ("graphics", isocast.proto.array([])),
+        ("memory_copy_bytes_per_second", if mem_bps is .Some(v) { isocast.proto.value(v) } else { .Null }),
+        ("disk_write_bytes_per_second", if disk_bps is .Some(v) { isocast.proto.value(v) } else { .Null }),
+        ("disk_device", if disk_dev is .Some(d) { isocast.proto.value(d) } else { .Null }),
+        ("complete", isocast.proto.value(cout.skipped.is_empty())),
+        ("skipped", isocast.proto.array(cout.skipped)),
+        ("notes", isocast.proto.value(notes)),
+    ])
+    let encoded = profile.encode()
+    if encoded.len() > PROFILE_MAX_BYTES { return cal_child_fail("profile exceeded size limit") }
+    let bytes = std.bytes.of_str(encoded)
+    let off = 0u64
+    while off < bytes.len() {
+        let step = std.num.min(65536u64, bytes.len() - off)
+        std.sys.Stdio.write_out_no_sigpipe(bytes[off..off + step]) ?? return 1u8
+        off += step
+    }
+    0u8
+}
+
+// --- `tune` benchmark and closest-change search (mirrors crates/isocast-engine/src/tune.rs) ---
+
+priv fn tune_capacity(rtf: f64) -> str {
+    if rtf >= TUNE_HEADROOM { "fits" }
+    else if rtf >= TUNE_KEEPS_UP { "no_margin" }
+    else { "cannot_keep_up" }
+}
+
+@derive(std.Eq)
+priv struct TuneEnc {
+    codec: str,
+    quality_val: u32,
+    quality_json: std.json.Value,
+    container: str,
+    bit_depth: u32,
+    rate_mode: str = "quality",
+    bitrate_kbps: u32 = 0,
+    max_kbps: u32 = 0,
+    keyint_sec: u32 = 2,
+}
+
+priv fn tune_enc_json(e: TuneEnc) -> std.json.Value {
+    let bd = if e.codec == "h264" { 8u32 } else { e.bit_depth }
+    isocast.proto.object([
+        ("codec", isocast.proto.string(e.codec)),
+        ("quality", if e.quality_json.is_null() { isocast.proto.string("high") } else { e.quality_json.clone() }),
+        ("container", isocast.proto.string(if e.container.is_empty() { "mov" } else { e.container })),
+        ("bit_depth", isocast.proto.value(bd)),
+    ])
+}
+
+priv struct TuneLoad {
+    source: str,
+    is_program: bool,
+    width: u32,
+    height: u32,
+    fps: u32,
+    encoder: TuneEnc,
+}
+
+priv fn tune_load_to_probe(l: TuneLoad) -> ProbeLoad {
+    ProbeLoad {
+        width: l.width, height: l.height, fps: l.fps,
+        codec: l.encoder.codec.clone(), bit_depth: l.encoder.bit_depth, quality: l.encoder.quality_val,
+        rate_mode: l.encoder.rate_mode.clone(), bitrate_kbps: l.encoder.bitrate_kbps,
+        max_kbps: l.encoder.max_kbps, keyint_sec: l.encoder.keyint_sec,
+    }
+}
+
+priv fn tune_load_stream_json(l: TuneLoad) -> std.json.Value {
+    isocast.proto.object([
+        ("source", isocast.proto.string(l.source)),
+        ("width", isocast.proto.value(l.width)),
+        ("height", isocast.proto.value(l.height)),
+        ("fps", isocast.proto.value(l.fps)),
+    ])
+}
+
+priv fn tune_loads_workload(loads: [TuneLoad]) -> Vec<VideoLoad> {
+    let wl: Vec<VideoLoad> = [
+        make_video_load(l.width, l.height, l.fps, l.encoder.codec, l.encoder.bit_depth, l.encoder.quality_val)
+        for l in loads
+    ]
+    wl.sort_by { a, b => cmp_video_load(a, b) }
+    wl
+}
+
+priv fn tune_pixel_load(loads: [TuneLoad]) -> f64 {
+    let h26x = 0.0
+    let all = 0.0
+    for l in loads {
+        let p = l.width.to_f64() * l.height.to_f64() * l.fps.to_f64()
+        all += p
+        if !is_prores_codec(l.encoder.codec) { h26x += p }
+    }
+    if h26x > 0.0 { h26x } else { std.num.max(1.0, all) }
+}
+
+priv fn tune_estimate_bps(loads: [TuneLoad]) -> f64 {
+    let sum = 0.0
+    for l in loads {
+        sum += encoder_bytes_per_second(l.encoder.codec, l.encoder.quality_val.to_u64(), l.width, l.height, l.fps, 0)
+    }
+    sum
+}
+
+priv fn tune_enc_from_json(enc: std.json.Value, codec: str, bd: u32, fallback_container: str) -> TuneEnc {
+    let qj = isocast.proto.get(enc, "quality")
+    let qv = if qj.is_null() { 70u32 } else { std.num.max(1u64, isocast.proto.encoder_quality(enc)).to_u32() }
+    let container = isocast.proto.text(enc, "container", fallback_container)
+    let mode = isocast.proto.rate_mode(enc)
+    let br = isocast.proto.number(enc, "bitrate_kbps", isocast.proto.number(enc, "target_kbps", 0)).to_u32()
+    let pk = isocast.proto.number(enc, "max_bitrate_kbps", isocast.proto.number(enc, "max_kbps", br.to_u64())).to_u32()
+    let ki = isocast.proto.dimension(enc, "keyint_sec", 2)
+    TuneEnc {
+        codec: codec.clone(), quality_val: qv,
+        quality_json: if qj.is_null() { isocast.proto.string("high") } else { qj.clone() },
+        container, bit_depth: if codec == "h264" { 8u32 } else { bd },
+        rate_mode: mode, bitrate_kbps: br, max_kbps: pk, keyint_sec: std.num.clamp(ki, 1u32, 300u32),
+    }
+}
+
+priv fn tune_own_iso_encoder(setup: isocast.proto.Setup) -> TuneEnc {
+    let iso = setup.recording.iso
+    let enc = isocast.proto.get(iso, "encoder")
+    let codec = isocast.proto.iso_effective_codec(setup)
+    let bd = if isocast.proto.flag(iso, "enabled", false) {
+        let ids = isocast.proto.strings(isocast.proto.get(iso, "sources"))
+        let found: Option<u32> = .None
+        for id in ids {
+            if (setup.sources.find_index { s => s.id == id }).is_some() {
+                found = .Some(isocast.proto.iso_source_bit_depth(setup, id))
+                break
+            }
+        }
+        found ?? isocast.proto.iso_default_bit_depth(setup)
+    } else {
+        isocast.proto.iso_default_bit_depth(setup)
+    }
+    let eff_bd = if is_prores_codec(codec) { 8u32 } else { bd }
+    tune_enc_from_json(enc, codec, eff_bd, "mov")
+}
+
+priv fn tune_iso_encoders(current: TuneEnc, uniform: bool) -> Vec<TuneEnc> {
+    let raw: Vec<TuneEnc> = [current.clone()]
+    for (codec, bd) in [("hevc", 8u32), ("hevc", 10u32), ("h264", 8u32), ("prores422", 8u32), ("prores422_hq", 8u32)] {
+        let e = current.clone()
+        e.codec = codec.clone()
+        e.bit_depth = bd
+        if is_prores_codec(e.codec) { e.container = "mov" }
+        raw.push(e)
+    }
+    let seen: Vec<str> = []
+    let out: Vec<TuneEnc> = []
+    for i in 0..raw.len() {
+        let e = raw[i]
+        if i == 0 && !uniform { out.push(e.clone()); continue }
+        let key = "${e.codec}:${if is_prores_codec(e.codec) { 0u32 } else { e.bit_depth }}"
+        if !seen.contains(key) {
+            seen.push(key)
+            out.push(e.clone())
+        }
+    }
+    out
+}
+
+// Collect recording video loads using synthetic/inventory/live sizes only
+// (never opens real cameras, screens or windows).
+priv fn tune_setup_loads(setup: isocast.proto.Setup, devices: std.json.Value,
+    live_sizes: std.BTreeMap<str, (u32, u32)>, os: str) -> (Vec<TuneLoad>, Vec<(str, str)>) {
+    let loads: Vec<TuneLoad> = []
+    let skipped: Vec<(str, str)> = []
+    let iso = setup.recording.iso
+    if isocast.proto.flag(iso, "enabled", false) {
+        let iso_enc = isocast.proto.get(iso, "encoder")
+        let iso_codec = isocast.proto.iso_effective_codec(setup)
+        for id in isocast.proto.strings(isocast.proto.get(iso, "sources")) {
+            let .Some(i) = (setup.sources.find_index { s => s.id == id }) else {
+                skipped.push((id.clone(), "recording.iso.sources names unknown source \"$id\""))
+                continue
+            }
+            let src = setup.sources[i]
+            let row = find_raw_source(setup.raw, id) ?? .Null
+            if isocast.proto.get(row, "enabled").as_bool() == .Some(false) {
+                skipped.push((id.clone(), "source \"$id\" is turned off (set sources[id=$id].enabled = true or take it out of recording.iso.sources)"))
+                continue
+            }
+            if !is_video_source(src.kind) {
+                skipped.push((id.clone(), "source \"$id\" has no picture"))
+                continue
+            }
+            let (pw, ph) = predict_source_iso_size(setup, src, devices, live_sizes, os)
+            let (_, _, f, _) = est_iso_format(setup, devices, live_sizes, os, id)
+            let w = if pw >= 16 { pw & 0xfffffffeu32 } else { setup.canvas.width & 0xfffffffeu32 }
+            let h = if ph >= 16 { ph & 0xfffffffeu32 } else { setup.canvas.height & 0xfffffffeu32 }
+            if w < 16 || h < 16 {
+                skipped.push((id.clone(), "source \"$id\" has no valid video size"))
+                continue
+            }
+            let bd = isocast.proto.iso_source_bit_depth(setup, id)
+            let eff_bd = if is_prores_codec(iso_codec) { 8u32 } else { bd }
+            loads.push(TuneLoad {
+                source: id.clone(), is_program: false, width: w, height: h, fps: std.num.max(1u32, f),
+                encoder: tune_enc_from_json(iso_enc, iso_codec, eff_bd, "mov"),
+            })
+        }
+    }
+    if setup.recording.enabled {
+        let enc = tune_enc_from_json(setup.recording.encoder, setup.recording.codec,
+            setup.recording.bit_depth, setup.recording.container)
+        loads.push(TuneLoad {
+            source: "program", is_program: true,
+            width: setup.recording.width, height: setup.recording.height,
+            fps: std.num.max(1u32, setup.canvas.fps), encoder: enc,
+        })
+    }
+    for c in setup.canvases {
+        if extra_canvas_program(setup, c) is .Some((w, h, fps, codec, bd, _)) {
+            let raw_enc = isocast.proto.get(c.recording, "encoder")
+            let enc = if raw_enc.is_object() {
+                tune_enc_from_json(raw_enc, codec, bd, setup.recording.container)
+            } else {
+                tune_enc_from_json(setup.recording.encoder, codec, bd, setup.recording.container)
+            }
+            loads.push(TuneLoad {
+                source: "${c.id}-program", is_program: true, width: w, height: h, fps, encoder: enc,
+            })
+        }
+    }
+    (loads, skipped)
+}
+
+priv fn tune_lower_quality(codec: str, q: u32) -> Option<str> {
+    if !is_h26x_codec(codec) && codec != "av1" { return .None }
+    for (name, val) in [("very_high", 85u32), ("high", 70u32), ("medium", 50u32), ("low", 30u32)] {
+        if val < q { return .Some(name.clone()) }
+    }
+    .None
+}
+
+priv struct TunePart { desc: str, patch: std.json.Value, cost: u32 }
+
+priv struct TuneChange {
+    description: str,
+    patch: std.json.Value,
+    setup: isocast.proto.Setup,
+    cost: u32,
+    count: u64,
+    quality: bool,
+}
+
+priv fn tune_changes(setup: isocast.proto.Setup) -> Vec<TuneChange> {
+    let prog_opts: Vec<Option<TunePart>> = [.None]
+    if setup.recording.enabled {
+        let cw = setup.canvas.width
+        let ch = setup.canvas.height
+        let short = std.num.min(cw, ch)
+        let pshort = std.num.min(setup.recording.width, setup.recording.height)
+        let step = 0u32
+        for side in [1440u32, 1080u32, 720u32] {
+            if side >= pshort || step >= 2 { continue }
+            let nw = est_scaled(cw, side, short)
+            let nh = est_scaled(ch, side, short)
+            let patch = isocast.proto.object([("recording", isocast.proto.object([
+                ("program", isocast.proto.object([("width", isocast.proto.value(nw)), ("height", isocast.proto.value(nh))])),
+            ]))])
+            prog_opts.push(.Some(TunePart { desc: "program at ${nw}\u{d7}${nh}", patch, cost: TUNE_COST_PROGRAM_STEP * (step + 1) }))
+            step += 1
+        }
+    }
+    let qual_opts: Vec<Option<TunePart>> = [.None]
+    let iso = setup.recording.iso
+    let iso_ids = isocast.proto.strings(isocast.proto.get(iso, "sources"))
+    let iso_used = isocast.proto.flag(iso, "enabled", false) && !iso_ids.is_empty()
+    let q_pairs: Vec<(str, std.json.Value)> = []
+    let q_names: Vec<(str, str)> = []
+    if setup.recording.enabled {
+        let pq = isocast.proto.encoder_quality(setup.recording.encoder).to_u32()
+        if tune_lower_quality(setup.recording.codec, pq) is .Some(lower) {
+            q_pairs.push(("program", isocast.proto.object([("encoder", isocast.proto.object([("quality", isocast.proto.string(lower))]))])))
+            q_names.push(("program", lower))
+        }
+    }
+    if iso_used {
+        let ic = isocast.proto.iso_effective_codec(setup)
+        let iq = iso_encoder_quality(setup)
+        if tune_lower_quality(ic, iq) is .Some(lower) {
+            q_pairs.push(("iso", isocast.proto.object([("encoder", isocast.proto.object([("quality", isocast.proto.string(lower))]))])))
+            q_names.push(("iso", lower))
+        }
+    }
+    if !q_names.is_empty() {
+        let desc = if q_names.len() == 2 && q_names[0].1 == q_names[1].1 {
+            "quality ${q_names[0].1.replace("_", " ")}"
+        } else {
+            let parts: Vec<str> = []
+            for (k, v) in q_names {
+                let label = if k == "iso" { "ISO" } else { "program" }
+                parts.push("$label quality ${v.replace("_", " ")}")
+            }
+            std.text.join(parts, ", ")
+        }
+        qual_opts.push(.Some(TunePart {
+            desc, patch: isocast.proto.object([("recording", isocast.proto.object(q_pairs))]),
+            cost: TUNE_COST_QUALITY,
+        }))
+    }
+    let rate_opts: Vec<Option<TunePart>> = [.None]
+    let fps = setup.canvas.fps
+    if fps >= 48 && fps % 2 == 0 {
+        let patch = isocast.proto.object([("canvas", isocast.proto.object([("fps", isocast.proto.value(fps / 2))]))])
+        rate_opts.push(.Some(TunePart { desc: "${fps / 2} fps", patch, cost: TUNE_COST_FRAME_RATE }))
+    }
+    let drop_opts: Vec<Option<TunePart>> = [.None]
+    if isocast.proto.flag(iso, "enabled", false) {
+        for id in iso_ids {
+            let rest: Vec<str> = [x.clone() for x in iso_ids if x != id]
+            let patch = isocast.proto.object([("recording", isocast.proto.object([
+                ("iso", isocast.proto.object([("sources", isocast.proto.value(rest))])),
+            ]))])
+            drop_opts.push(.Some(TunePart { desc: "without the $id ISO file", patch, cost: TUNE_COST_DROP_ISO }))
+        }
+    }
+    let out: Vec<TuneChange> = []
+    for p in prog_opts {
+        for q in qual_opts {
+            for r in rate_opts {
+                for d in drop_opts {
+                    let parts: Vec<TunePart> = []
+                    if p is .Some(x) { parts.push(x.clone()) }
+                    if q is .Some(x) { parts.push(x.clone()) }
+                    if r is .Some(x) { parts.push(x.clone()) }
+                    if d is .Some(x) { parts.push(x.clone()) }
+                    if parts.is_empty() { continue }
+                    let patch = isocast.proto.object([])
+                    let descs: Vec<str> = []
+                    let cost = 0u32
+                    for part in parts {
+                        patch = isocast.proto.setup_patch(patch, part.patch)
+                        descs.push(part.desc.clone())
+                        cost += part.cost
+                    }
+                    let .Ok(changed) = (try isocast.proto.from_setup(isocast.proto.setup_patch(setup.raw, patch))) else { continue }
+                    if !isocast.proto.validate(changed).is_empty() { continue }
+                    out.push(TuneChange {
+                        description: std.text.join(descs, ", "), patch, setup: changed,
+                        cost, count: parts.len(), quality: q.is_some(),
+                    })
+                }
+            }
+        }
+    }
+    out.sort_by { a, b =>
+        let c = a.cost.cmp(b.cost)
+        if c != .Equal { c } else { a.count.cmp(b.count) }
+    }
+    out
+}
+
+priv fn tune_disk_problem(bps: f64, disk: f64, free: u64, reserve: f64) -> str {
+    let free_f = free.to_f64()
+    let hours = std.num.max(0.0, free_f - reserve) / std.num.max(1.0, bps) / 3600.0
+    if disk < bps * TUNE_DISK_MARGIN {
+        return "needs ${human_bytes(bps)}/s, more than half of what the disk writes (${human_bytes(disk)}/s)"
+    }
+    if hours < TUNE_HOURS_ON_DISK {
+        return "only ${fmt_fixed(hours, 1)} h fit in ${human_bytes(free_f)} free"
+    }
+    ""
+}
+
+priv fn tune_judge(rtf: f64, bps: f64, disk: f64, free: u64, reserve: f64, os: str) -> (str, str) {
+    let cap = tune_capacity(rtf)
+    let reason = if cap == "cannot_keep_up" {
+        "can't keep up: ${fmt_fixed(rtf, 2)}\u{d7} real time, so about ${fmt_fixed((1.0 - rtf) * 100.0, 0)}% of frames would be dropped"
+    } else if cap == "no_margin" {
+        "keeps up with no margin: ${fmt_fixed(rtf, 2)}\u{d7} real time; fitting takes 1.25\u{d7}, so a busy ${machine_word(os)} doesn't cost frames"
+    } else {
+        tune_disk_problem(bps, disk, free, reserve)
+    }
+    (cap, reason)
+}
+
+priv fn tune_keeps_up(cap: str, bps: f64, disk: f64, free: u64, reserve: f64) -> bool {
+    !cap.is_empty() && cap != "cannot_keep_up" && tune_disk_problem(bps, disk, free, reserve).is_empty()
+}
+
+priv struct TuneCandRow {
+    encoder: TuneEnc,
+    rtf: f64,
+    bps: f64,
+    capacity: str, // "" when not benchmarked
+    feasible: bool,
+    reason: str,
+}
+
+priv struct TuneVarRow {
+    description: str,
+    change: std.json.Value,
+    streams: Vec<std.json.Value>,
+    rtf: f64,
+    bps: f64,
+    capacity: str,
+    feasible: bool,
+    reason: str,
+}
+
+@derive(Copy)
+priv enum TunePick { AsIs, Codec(u64), Variant(u64), NoMarginOwn, NoMarginVar(u64) }
+
+priv fn tune_with_iso_encoder(setup: isocast.proto.Setup, loads: [TuneLoad], enc: TuneEnc) -> Result<Vec<TuneLoad>, str> {
+    let out: Vec<TuneLoad> = []
+    for l in loads {
+        if l.is_program { out.push(l.clone()); continue }
+        let row = find_raw_source(setup.raw, l.source) ?? .Null
+        let own = isocast.proto.source_encoder_bit_depth(row)
+        if own == .Some(10u32) && enc.codec == "h264" {
+            return .Err("sources.${l.source}.encoder.bit_depth is 10, which h264 can't record; set it to 8 or leave it out to consider h264")
+        }
+        let next = l.clone()
+        next.encoder = enc.clone()
+        next.encoder.bit_depth = if is_prores_codec(enc.codec) { 8u32 } else { own ?? enc.bit_depth }
+        out.push(next)
+    }
+    .Ok(out)
+}
+
+priv fn run_one_tune_probe(b: Bridge, cfg: Settings, setup_for_driver: isocast.proto.Setup,
+    loads: [TuneLoad], free: u64, reserve: f64, deadline_us: u64)
+    -> Result<Probe, str> needs { Worker } {
+    if cfg.os != "macos" && (loads.any { l => is_prores_codec(l.encoder.codec) }) {
+        return .Err("ProRes encoding is only supported on macOS")
+    }
+    let secs = (TUNE_WARM_UP_SECONDS + TUNE_CONTENT_SECONDS).to_f64()
+    if free.to_f64() < tune_estimate_bps(loads) * secs + reserve {
+        return .Err("not benchmarked: not enough free space to try it")
+    }
+    let ploads: Vec<ProbeLoad> = [tune_load_to_probe(l) for l in loads]
+    while b.probe.try_recv().is_ok() {}
+    b.probe_out.with { mut slot => slot = .None }
+    b.probe_cmd.with { mut slot => slot = .Some(.Tune { loads: ploads, deadline_us }) }
+    match try Worker.media(b, cfg, setup_for_driver, 0) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e.message.clone()),
+    }
+    let got = b.probe_out.with { mut slot => slot.take() }
+    if got is .Some(.Tune(p)) { .Ok(p) } else { .Err("tune: no measurements returned") }
+}
+
+priv fn assemble_tuning(setup: isocast.proto.Setup, os: str, loads: [TuneLoad], current: TuneEnc,
+    free: u64, disk: f64, disk_before: f64, disk_after: f64, reserve: f64,
+    candidates: [TuneCandRow], variants: [TuneVarRow], pick: Option<TunePick>,
+    skipped_changes: u64, skipped_sources: [(str, str)], budget_hit: bool, had_unfilled: bool) -> std.json.Value {
+    let own = candidates[0]
+    let word = machine_word(os)
+    let notes: Vec<str> = []
+    for (src, reason) in skipped_sources {
+        notes.push("source \"$src\" couldn't be opened, so its ISO file wasn't measured (the rest were; with it the encoders have more to do): $reason")
+    }
+    if own.capacity == "fits" && own.feasible {
+        notes.push("this $word keeps up with the setup: ${fmt_fixed(own.rtf, 2)}\u{d7} real time on hard content")
+    } else if own.capacity == "fits" {
+        let why = if own.reason.is_empty() { "doesn't fit the disk" } else { own.reason.clone() }
+        notes.push("the encoders keep up with the setup (${fmt_fixed(own.rtf, 2)}\u{d7} real time on hard content), but it $why")
+    } else if own.capacity == "no_margin" {
+        notes.push("this $word keeps up with the setup with no margin: ${fmt_fixed(own.rtf, 2)}\u{d7} real time on hard content, so anything else using the encoders (a stream, a call, an export) may cost frames")
+    } else if own.capacity == "cannot_keep_up" {
+        notes.push("this $word can't keep up with the setup: the encoders run at ${fmt_fixed(own.rtf, 2)}\u{d7} real time on hard content, so a recording would drop about ${fmt_fixed((1.0 - own.rtf) * 100.0, 0)}% of its frames")
+    } else {
+        let why = if own.reason.is_empty() { "unknown error" } else { own.reason.clone() }
+        notes.push("the setup couldn't be benchmarked: $why")
+    }
+    if std.num.min(disk_before, disk_after) * 2.0 < disk {
+        notes.push("the disk's write speed varied (${human_bytes(disk_before)}/s, then ${human_bytes(disk_after)}/s); something else may be writing to it")
+    }
+    let rec_enc: Option<TuneEnc> = .None
+    let rec_text = ""
+    let change = std.json.Value.Null
+    match pick {
+        .Some(.AsIs) => {
+            rec_enc = .Some(current.clone())
+            rec_text = "keep the setup as it is (${fmt_fixed(own.rtf, 2)}\u{d7} real time)"
+        },
+        .Some(.Codec(idx)) => {
+            let c = candidates[idx]
+            rec_enc = .Some(c.encoder.clone())
+            rec_text = "ISO files in ${codec_debug_name(c.encoder.codec)} ${c.encoder.bit_depth}-bit (${fmt_fixed(c.rtf, 2)}\u{d7} real time)"
+            change = isocast.proto.object([("recording", isocast.proto.object([
+                ("iso", isocast.proto.object([("encoder", isocast.proto.object([
+                    ("codec", isocast.proto.string(c.encoder.codec)),
+                    ("bit_depth", isocast.proto.value(c.encoder.bit_depth)),
+                ]))])),
+            ]))])
+        },
+        .Some(.Variant(idx)) | .Some(.NoMarginVar(idx)) => {
+            let v = variants[idx]
+            let margin = if v.capacity == "fits" { "" } else { ", no margin" }
+            let changed = isocast.proto.from_setup(isocast.proto.setup_patch(setup.raw, v.change)) ?? setup.clone()
+            rec_enc = .Some(tune_own_iso_encoder(changed))
+            rec_text = "${v.description} (${fmt_fixed(v.rtf, 2)}\u{d7} real time$margin)"
+            change = v.change.clone()
+        },
+        .Some(.NoMarginOwn) => {
+            rec_enc = .Some(current.clone())
+            rec_text = "keep the setup as it is (${fmt_fixed(own.rtf, 2)}\u{d7} real time, no margin)"
+        },
+        .None => {},
+    }
+    match pick {
+        .Some(.NoMarginOwn) | .Some(.NoMarginVar(_)) => {
+            notes.push("nothing tried keeps up with room to spare; the closest that keeps up: $rec_text")
+        },
+        .Some(.Codec(_)) | .Some(.Variant(_)) => {
+            notes.push("the closest change that fits: $rec_text")
+        },
+        _ => {},
+    }
+    let picked_var = match pick { .Some(.Variant(i)) | .Some(.NoMarginVar(i)) => i, _ => 0u64 }
+    for i in 0..picked_var {
+        if tune_keeps_up(variants[i].capacity, variants[i].bps, disk, free, reserve) {
+            notes.push("closer, but with no margin: ${variants[i].description} (${fmt_fixed(variants[i].rtf, 2)}\u{d7} real time)")
+            break
+        }
+    }
+    if pick.is_none() {
+        notes.push("nothing tried keeps up (see each candidate's and variant's reason); record fewer sources, or at lower resolutions or frame rates")
+    }
+    if skipped_changes > 0 {
+        notes.push("${counted_words(skipped_changes, "other change")} not benchmarked: by pixel rate (and what a lower preset did), they would neither fit nor be the closest that keeps up")
+    }
+    if budget_hit {
+        notes.push("stopped searching after reaching the 40-second benchmark time budget")
+    }
+    if had_unfilled {
+        notes.push("one or more encoder surfaces could not be populated from the CPU, so data-rate figures may understate busy content")
+    }
+    if pick is .Some(.AsIs) && own.rtf < 2.0 && own.rtf > 0.0 {
+        notes.push("the encoders are about ${fmt_fixed(100.0 / own.rtf, 0)}% busy on hard content, so little room is left for more sources; ProRes runs on separate engines")
+    }
+    if pick is .Some(.AsIs) | .Some(.Codec(_)) {
+        for c in candidates {
+            if !c.feasible { continue }
+            if rec_enc is .Some(re) && re == c.encoder { continue }
+            notes.push("also feasible: ${codec_debug_name(c.encoder.codec)} ${c.encoder.bit_depth}-bit at ${fmt_fixed(c.rtf, 1)}\u{d7} real time, about ${human_bytes(c.bps * 60.0)}/minute")
+        }
+    }
+    let cand_json: Vec<std.json.Value> = []
+    for c in candidates {
+        let obj = std.json.object()
+        obj.push("encoder", tune_enc_json(c.encoder))
+        obj.push("realtime_factor", isocast.proto.value(c.rtf))
+        obj.push("bytes_per_second", isocast.proto.value(c.bps))
+        if !c.capacity.is_empty() { obj.push("capacity", isocast.proto.string(c.capacity)) }
+        obj.push("feasible", isocast.proto.value(c.feasible))
+        if !c.reason.is_empty() { obj.push("reason", isocast.proto.string(c.reason)) }
+        cand_json.push(obj.finish())
+    }
+    let var_json: Vec<std.json.Value> = []
+    for v in variants {
+        let obj = std.json.object()
+        obj.push("description", isocast.proto.string(v.description))
+        obj.push("change", v.change)
+        obj.push("streams", isocast.proto.array(v.streams.clone()))
+        obj.push("realtime_factor", isocast.proto.value(v.rtf))
+        obj.push("bytes_per_second", isocast.proto.value(v.bps))
+        obj.push("capacity", isocast.proto.string(v.capacity))
+        obj.push("feasible", isocast.proto.value(v.feasible))
+        if !v.reason.is_empty() { obj.push("reason", isocast.proto.string(v.reason)) }
+        var_json.push(obj.finish())
+    }
+    let out = std.json.object()
+    out.push("streams", isocast.proto.array([tune_load_stream_json(l) for l in loads]))
+    out.push("disk_bytes_per_second", isocast.proto.value(disk))
+    out.push("free_bytes", isocast.proto.value(free))
+    if !own.capacity.is_empty() { out.push("capacity", isocast.proto.string(own.capacity)) }
+    out.push("realtime_factor", isocast.proto.value(own.rtf))
+    out.push("candidates", isocast.proto.array(cand_json))
+    if !var_json.is_empty() { out.push("variants", isocast.proto.array(var_json)) }
+    out.push("recommended", if rec_enc is .Some(re) { tune_enc_json(re) } else { .Null })
+    if !rec_text.is_empty() { out.push("recommendation", isocast.proto.string(rec_text)) }
+    out.push("change", change)
+    out.push("notes", isocast.proto.value(notes))
+    if !skipped_sources.is_empty() {
+        let sk: Vec<std.json.Value> = [
+            isocast.proto.object([("source", isocast.proto.string(src)), ("reason", isocast.proto.string(why))])
+            for (src, why) in skipped_sources
+        ]
+        out.push("skipped", isocast.proto.array(sk))
+    }
+    out.finish()
+}
+
+priv fn run_tune_on_bridge(b: Bridge, cfg: Settings, setup: isocast.proto.Setup, folder: str,
+    devices: std.json.Value, live_sizes: std.BTreeMap<str, (u32, u32)>,
+    machine_key: str, memory_path: str)
+    -> std.json.Value needs { Host, mediaio.Storage, std.sys.Fs, Worker } fails { isocast.proto.RpcError } {
+    let (loads, skipped_sources) = tune_setup_loads(setup, devices, live_sizes, cfg.os)
+    if loads.is_empty() {
+        if !skipped_sources.is_empty() {
+            fail speed_failed("source \"${skipped_sources[0].0}\": could not open it, and nothing else in the setup records video: ${skipped_sources[0].1}")
+        }
+        fail speed_failed("the setup records no video: enable recording.program, or list sources in recording.iso.sources")
+    }
+    let deadline_us = micros() + TUNE_TOTAL_BUDGET_US
+    let keep_gb = isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "keep_free_gb").as_f64() ?? 1.0
+    let reserve = std.num.max(0.0, keep_gb) * 1.0e9
+    let reserve_u64 = if reserve >= 1.0e18 { std.u64.MAX } else { reserve.to_u64() }
+    let (free, _, disk_before) = measure_disk_speed(folder, DISK_SPEED_BYTES, reserve_u64, b)?
+    let current = tune_own_iso_encoder(setup)
+    let has_iso = loads.any { l => !l.is_program }
+    let uniform = loads.all { l => l.is_program || l.encoder == current }
+    let encoders: Vec<TuneEnc> = if has_iso { tune_iso_encoders(current, uniform) } else { [current.clone()] }
+    let raw_results: Vec<(TuneEnc, Vec<TuneLoad>, Result<Probe, str>)> = []
+    let budget_hit = false
+    let had_unfilled = false
+    for i in 0..encoders.len() {
+        if b.halt.load(.Acquire) { fail wrong_state("the encoder benchmark was stopped") }
+        let enc = encoders[i]
+        if i > 0 && micros() + 1000000 >= deadline_us {
+            budget_hit = true
+            raw_results.push((enc.clone(), loads.clone(), .Err("not benchmarked: benchmark time budget reached")))
+            continue
+        }
+        if i == 0 {
+            let res = run_one_tune_probe(b, cfg, setup, loads.view_of(), free, reserve, deadline_us)
+            if b.halt.load(.Acquire) { fail wrong_state("the encoder benchmark was stopped") }
+            if res is .Ok(p) && !p.filled { had_unfilled = true }
+            raw_results.push((enc.clone(), loads.clone(), res))
+        } else {
+            match tune_with_iso_encoder(setup, loads.view_of(), enc) {
+                .Ok(cloads) => {
+                    let patch = isocast.proto.object([("recording", isocast.proto.object([
+                        ("iso", isocast.proto.object([("encoder", isocast.proto.object([
+                            ("codec", isocast.proto.string(enc.codec)),
+                            ("bit_depth", isocast.proto.value(enc.bit_depth)),
+                        ]))])),
+                    ]))])
+                    let patched = try isocast.proto.from_setup(isocast.proto.setup_patch(setup.raw, patch))
+                    let res = if patched is .Ok(drv_setup) {
+                        run_one_tune_probe(b, cfg, drv_setup, cloads.view_of(), free, reserve, deadline_us)
+                    } else {
+                        run_one_tune_probe(b, cfg, setup, cloads.view_of(), free, reserve, deadline_us)
+                    }
+                    if b.halt.load(.Acquire) { fail wrong_state("the encoder benchmark was stopped") }
+                    if res is .Ok(p) && !p.filled { had_unfilled = true }
+                    raw_results.push((enc.clone(), cloads, res))
+                },
+                .Err(msg) => raw_results.push((enc.clone(), loads.clone(), .Err(msg))),
+            }
+        }
+    }
+    let disk_after = if micros() + 1500000 < deadline_us && !b.halt.load(.Acquire) {
+        if (try measure_disk_speed(folder, DISK_SPEED_BYTES, reserve_u64, b)) is .Ok((_, _, r)) { r } else { disk_before }
+    } else { disk_before }
+    if b.halt.load(.Acquire) { fail wrong_state("the encoder benchmark was stopped") }
+    let disk = std.num.max(disk_before, disk_after)
+    let measured: Vec<(Vec<VideoLoad>, f64)> = []
+    let candidates: Vec<TuneCandRow> = []
+    for (enc, cloads, res) in raw_results {
+        match res {
+            .Ok(p) => {
+                let (cap, reason) = tune_judge(p.realtime_factor, p.bytes_per_second, disk, free, reserve, cfg.os)
+                measured.push((tune_loads_workload(cloads.view_of()), p.realtime_factor))
+                candidates.push(TuneCandRow {
+                    encoder: enc.clone(), rtf: p.realtime_factor, bps: p.bytes_per_second,
+                    capacity: cap, feasible: reason.is_empty(), reason,
+                })
+            },
+            .Err(msg) => {
+                candidates.push(TuneCandRow {
+                    encoder: enc.clone(), rtf: 0.0, bps: tune_estimate_bps(cloads.view_of()),
+                    capacity: "", feasible: false, reason: msg.clone(),
+                })
+            },
+        }
+    }
+    let own = candidates[0]
+    let own_factor: Option<f64> = if !own.capacity.is_empty() { .Some(own.rtf) } else { .None }
+    let codec_fit: Option<u64> = .None
+    for i in 1..candidates.len() {
+        if candidates[i].feasible { codec_fit = .Some(i); break }
+    }
+    let variants: Vec<TuneVarRow> = []
+    let skipped_changes = 0u64
+    let pick: Option<TunePick> = if own.feasible { .Some(.AsIs) } else { .None }
+    if pick.is_none() {
+        let own_load = tune_pixel_load(loads.view_of())
+        let quality_gain: Option<f64> = .None
+        for ch in tune_changes(setup) {
+            if b.halt.load(.Acquire) { fail wrong_state("the encoder benchmark was stopped") }
+            if ch.cost > TUNE_COST_CODEC && codec_fit is .Some(idx) {
+                pick = .Some(.Codec(idx))
+                break
+            }
+            if variants.len() >= TUNE_MAX_VARIANTS { break }
+            if micros() + 1000000 >= deadline_us { budget_hit = true; break }
+            let (cloads, _) = tune_setup_loads(ch.setup, devices, live_sizes, cfg.os)
+            if cloads.is_empty() { continue }
+            let predicted: Option<f64> = if own_factor is .Some(of) {
+                .Some(of * own_load / tune_pixel_load(cloads.view_of()))
+            } else { .None }
+            let learning = ch.quality && quality_gain.is_none()
+            let gain = if ch.quality { quality_gain ?? 1.0 } else { 1.0 }
+            let found_keeps_up = variants.any { v => tune_keeps_up(v.capacity, v.bps, disk, free, reserve) }
+            let worth = if predicted is .Some(pr) {
+                let pg = pr * gain
+                pg >= TUNE_HOPELESS && (pg >= TUNE_HEADROOM * 0.85 || learning || !found_keeps_up)
+            } else { true }
+            if !worth { skipped_changes += 1; continue }
+            let res = run_one_tune_probe(b, cfg, ch.setup, cloads.view_of(), free, reserve, deadline_us)
+            if b.halt.load(.Acquire) { fail wrong_state("the encoder benchmark was stopped") }
+            let .Ok(p) = res else { continue }
+            if !p.filled { had_unfilled = true }
+            if ch.quality && predicted is .Some(pr) && pr > 0.0 {
+                quality_gain = .Some(std.num.clamp(p.realtime_factor / pr, 0.5, 2.0))
+            }
+            let (cap, reason) = tune_judge(p.realtime_factor, p.bytes_per_second, disk, free, reserve, cfg.os)
+            measured.push((tune_loads_workload(cloads.view_of()), p.realtime_factor))
+            let feasible = reason.is_empty()
+            variants.push(TuneVarRow {
+                description: ch.description.clone(), change: ch.patch.clone(),
+                streams: [tune_load_stream_json(l) for l in cloads],
+                rtf: p.realtime_factor, bps: p.bytes_per_second,
+                capacity: cap, feasible, reason,
+            })
+            if feasible {
+                pick = .Some(.Variant(variants.len() - 1))
+                break
+            }
+        }
+        if pick.is_none() && codec_fit is .Some(idx) { pick = .Some(.Codec(idx)) }
+        if pick.is_none() {
+            if tune_keeps_up(own.capacity, own.bps, disk, free, reserve) {
+                pick = .Some(.NoMarginOwn)
+            } else {
+                for i in 0..variants.len() {
+                    if tune_keeps_up(variants[i].capacity, variants[i].bps, disk, free, reserve) {
+                        pick = .Some(.NoMarginVar(i))
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let tuning = assemble_tuning(setup, cfg.os, loads.view_of(), current, free, disk, disk_before, disk_after,
+        reserve, candidates.view_of(), variants.view_of(), pick, skipped_changes, skipped_sources.view_of(),
+        budget_hit, had_unfilled)
+    if !memory_path.is_empty() && !machine_key.is_empty() && !measured.is_empty() && !b.halt.load(.Acquire) {
+        let ch = isocast.proto.get(tuning, "change")
+        let has_fix = !ch.is_null()
+        let fix_desc = isocast.proto.text(tuning, "recommendation", "")
+        let now_str = isocast.proto.timestamp((Host.wall() / 1000) * 1000)
+        let mem = load_tune_memory(memory_path)
+        for (wl, rtf) in measured {
+            let cap = tune_capacity(rtf)
+            let keep_fix = has_fix && cap != "fits"
+            remember_in_memory(mut mem, TuneMeasurement {
+                measured_at: now_str.clone(), machine: machine_key.clone(), setup: setup.name.clone(),
+                workload: wl.clone(), realtime_factor: rtf, capacity: cap,
+                fix_desc: if keep_fix { fix_desc.clone() } else { "" },
+                fix_change: if keep_fix { ch.clone() } else { .Null },
+                has_fix: keep_fix,
+            })
+        }
+        if (try save_tune_memory(memory_path, mem.view_of())) is .Err(e) {
+            let ns = isocast.proto.strings(isocast.proto.get(tuning, "notes"))
+            ns.push("could not keep these measurements in $memory_path for `start` to check: ${e.message}")
+            tuning = assigned(tuning, "notes", isocast.proto.value(ns))
+        }
+    }
+    tuning
+}
+
+priv fn finish_optimize(mut s: Server, mut out: isocast.control.Outcome, caller: isocast.proto.Caller,
+    p: std.json.Value, goal: str, prepared: isocast.proto.Setup, tuning: std.json.Value,
+    speed: std.json.Value, prep_notes: Vec<str>)
+    -> std.json.Value needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    let cands = isocast.proto.items(isocast.proto.get(tuning, "candidates"))
+    let vars = isocast.proto.items(isocast.proto.get(tuning, "variants"))
+    let any_measured = cands.any { c => !isocast.proto.get(c, "capacity").is_null() }
+    if !any_measured && vars.is_empty() {
+        let reason = if !cands.is_empty() { isocast.proto.text(cands[0], "reason", "unknown error") } else { "unknown error" }
+        fail speed_failed("the benchmark could not run, so nothing was optimized: $reason")
+    }
+    let notes: Vec<str> = []
+    for sk in isocast.proto.items(isocast.proto.get(tuning, "skipped")) {
+        let src = isocast.proto.text(sk, "source", "")
+        let why = isocast.proto.text(sk, "reason", "")
+        notes.push("Source \"$src\" couldn't be opened, so its ISO file was left out of the benchmark and the rest was optimized without it: $why")
+    }
+    for n in prep_notes { notes.push(n.clone()) }
+    let result = prepared.clone()
+    let tchange = isocast.proto.get(tuning, "change")
+    if tchange.is_object() {
+        let merged = isocast.proto.setup_patch(result.raw, tchange)
+        result = isocast.proto.from_setup(merged) catch {
+            e => fail speed_failed("tune's change didn't fit the setup: ${e.message}")
+        }
+    }
+    let rec = isocast.proto.get(tuning, "recommended")
+    let tuned_fits = (cands.any { c => isocast.proto.flag(c, "feasible", false) && isocast.proto.get(c, "encoder") == rec }) ||
+        (vars.any { v => isocast.proto.flag(v, "feasible", false) && isocast.proto.get(v, "change") == tchange })
+    let streams = goal != "recording"
+    let est_p = isocast.proto.object([("setup", result.raw.clone()), ("stream", isocast.proto.value(streams))])
+    if (try estimate_capacity_rpc(mut s, caller, result, est_p)) is .Ok(est) {
+        let basis = isocast.proto.text(est, "basis", "")
+        let has_res = !isocast.proto.items(isocast.proto.get(est, "resources")).is_empty()
+        if basis.starts_with("measured: local") || basis.starts_with("mixed: measured local") || has_res {
+            notes.push("Machine profile: ${isocast.proto.text(est, "summary", "")}")
+            if basis.starts_with("mixed:") {
+                notes.push("The mixed estimate measures HEVC costs locally; H.264 recording and live costs remain per-chip table assumptions")
+            }
+            let sugs = isocast.proto.items(isocast.proto.get(est, "suggestions"))
+            if streams || !tuned_fits {
+                for sug in sugs {
+                    let sc = isocast.proto.get(sug, "change")
+                    if isocast.proto.text(sug, "capacity", "") == "fits" && sc.is_object() {
+                        result = isocast.proto.from_setup(isocast.proto.setup_patch(result.raw, sc)) catch {
+                            e => fail speed_failed("machine profile's change didn't fit the setup: ${e.message}")
+                        }
+                        notes.push("Machine profile recommends: ${isocast.proto.text(sug, "description", "")}")
+                        break
+                    }
+                }
+            } else if !sugs.is_empty() {
+                notes.push("Tune measured these files with headroom; keeping its result rather than applying the conservative machine-profile suggestion")
+            }
+        }
+    }
+    // Preserve live governor settings; never enable ISO thinning automatically.
+    let live_gov = isocast.proto.get(s.ctl.setup.raw, "governor")
+    if live_gov != isocast.proto.get(result.raw, "governor") {
+        let patched_raw = if live_gov.is_null() { drop_field(result.raw, "governor") } else { assigned(result.raw, "governor", live_gov) }
+        result = isocast.proto.from_setup(patched_raw) ?? result
+    }
+    let iso = result.recording.iso
+    if isocast.proto.flag(iso, "enabled", false) && !isocast.proto.strings(isocast.proto.get(iso, "sources")).is_empty() {
+        if isocast.proto.flag(live_gov, "allow_iso_thinning", false) {
+            notes.push("ISO frame thinning is allowed in this setup by your choice, so automatic quality may skip ISO pictures under pressure (lost for good); Optimize left it as it is and didn't count it toward the fit")
+        } else {
+            notes.push("Automatic quality keeps ISO files at full frame rate. $ISO_THINNING_NOTE; Optimize never turns it on")
+        }
+    }
+    if streams {
+        notes.push("the stream's H.264 encoder isn't part of the benchmark; watch for dropped frames in the status bar on the first stream")
+    }
+    let diff = isocast.proto.diff(s.ctl.setup, result)
+    let apply = isocast.proto.flag(p, "apply", false) && !diff.is_empty()
+    let applied = if apply {
+        let scene = s.ctl.scene.clone()
+        let vertical = s.ctl.vertical.clone()
+        let cscenes = s.ctl.canvas_scenes.clone()
+        let cpreviews = s.ctl.canvas_previews.clone()
+        let done = isocast.control.apply_document(mut s.ctl, mut out, caller, result.raw, false)?
+        if s.demand.running {
+            s.ctl.scene = scene
+            s.ctl.vertical = vertical
+            s.ctl.canvas_scenes = cscenes
+            s.ctl.canvas_previews = cpreviews
+        }
+        done
+    } else { std.json.Value.Null }
+    let optimized = isocast.proto.object([
+        ("goal", isocast.proto.string(goal)),
+        ("summary", isocast.proto.string(optimize_summary(result, goal))),
+        ("setup", isocast.proto.setup_result(result)),
+        ("differences", isocast.proto.value(diff)),
+        ("tuning", tuning.clone()),
+        ("notes", isocast.proto.value(notes)),
+    ])
+    if !speed.is_null() { optimized = assigned(optimized, "speed", speed) }
+    if !applied.is_null() { optimized = assigned(optimized, "applied", applied) }
+    optimized
+}
+
+priv fn emit_tune_start_warning(mut s: Server, mut delivery: isocast.control.Outcome) needs { Host, std.sys.Fs } {
+    if s.software_renderer == .Some(true) { return }
+    let mpath = tune_memory_path(s.cfg)
+    if mpath.is_empty() || !(std.sys.Fs.exists(mpath) ?? false) { return }
+    let mem = load_tune_memory(mpath)
+    if mem.is_empty() { return }
+    let info = cached_machine_info(mut s)
+    let mkey = machine_key_of(s.cfg.os, info)
+    let .Some(wl) = setup_workload_for(s.ctl.setup, s.ctl.snapshot.devices, s.source_sizes, s.cfg.os) else { return }
+    if tune_start_warning(mem.view_of(), s.cfg.os, mkey, wl.view_of()) is .Some(msg) {
+        isocast.control.emit(s.ctl, mut delivery, "warning", isocast.proto.object([("message", isocast.proto.string(msg))]))
+    }
+}
+
+test "tune thresholds, candidate ordering, lower_quality and variant assembly match Rust" {
+    assert tune_capacity(1.25) == "fits" && tune_capacity(1.24) == "no_margin"
+    assert tune_capacity(1.0) == "no_margin" && tune_capacity(0.99) == "cannot_keep_up"
+    assert tune_lower_quality("hevc", 100) == .Some("very_high")
+    assert tune_lower_quality("hevc", 70) == .Some("medium")
+    assert tune_lower_quality("h264", 30).is_none()
+    assert tune_lower_quality("prores422", 100).is_none()
+
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"T","canvas":{"width":3840,"height":2160,"fps":60},"sources":[{"id":"a","kind":"test_pattern","width":1920,"height":1080,"fps":60}],"scenes":[{"id":"main","items":[{"source":"a","rect":{"x":0,"y":0,"width":3840,"height":2160}}]}],"recording":{"folder":"/tmp/t","program":{"enabled":true,"encoder":{"codec":"hevc","quality":"high"}},"iso":{"enabled":true,"sources":["a"],"encoder":{"codec":"hevc","quality":"high"}}}}"#)?
+    let chs = tune_changes(setup)
+    assert chs.len() >= 5
+    assert chs[0].description == "program at 2560\u{d7}1440" && chs[0].cost == 2
+    assert chs[1].description == "program at 1920\u{d7}1080" && chs[1].cost == 4
+    assert chs[2].description == "quality medium" && chs[2].cost == 6
+    let cur = tune_own_iso_encoder(setup)
+    let encs = tune_iso_encoders(cur, true)
+    assert encs.len() == 5 && encs[0].codec == "hevc" && encs[0].bit_depth == 8
+
+    // Variant pick populates `change`, `recommendation`, `variants`, and keeps `no_margin` infeasible.
+    let (loads, _) = tune_setup_loads(setup, .Null, std.BTreeMap.new<str, (u32, u32)>(), "macos")
+    let (cap0, r0) = tune_judge(1.1, 2.0e6, 1.0e9, 100000000000u64, 1.0e9, "macos")
+    assert cap0 == "no_margin" && !r0.is_empty()
+    let cands: Vec<TuneCandRow> = [TuneCandRow { encoder: cur.clone(), rtf: 0.7, bps: 4.0e6, capacity: "cannot_keep_up", feasible: false, reason: "slow" }]
+    let vars: Vec<TuneVarRow> = [TuneVarRow { description: chs[0].description.clone(), change: chs[0].patch.clone(),
+        streams: [], rtf: 1.5, bps: 2.0e6, capacity: "fits", feasible: true, reason: "" }]
+    let doc = assemble_tuning(setup, "macos", loads.view_of(), cur, 100000000000u64, 1.0e9, 1.0e9, 1.0e9, 1.0e9,
+        cands.view_of(), vars.view_of(), .Some(.Variant(0)), 0, [], false, false)
+    assert isocast.proto.get(doc, "change") == chs[0].patch
+    assert isocast.proto.text(doc, "recommendation", "").contains("program at 2560\u{d7}1440 (1.50\u{d7} real time)")
+    assert isocast.proto.items(isocast.proto.get(doc, "variants")).len() == 1
+    // Disk too slow rejects even a fast encoder.
+    let (dc, dr) = tune_judge(5.0, 600.0e6, 1.0e9, 100000000000u64, 1.0e9, "macos")
+    assert dc == "fits" && dr.contains("more than half")
+}
+
+@derive(Copy)
+priv struct FakeCalState {
+    next_handle: i64 = 10,
+    live_handle: i64 = -1,
+    closed_count: u32 = 0,
+    last_closed: i64 = -1,
+    poll_rc: i64 = 0,
+}
+
+priv layer FakeCalHost(st: std.sync.Shared<std.sync.Mutex<FakeCalState>>): Host needs { Host } {
+    fn cal_spawn(_exe: [u8], _data: [u8]) -> i64 {
+        st.with_mutex { mut v =>
+            let h = v.next_handle
+            v.next_handle += 1
+            v.live_handle = h
+            h
+        }
+    }
+    fn cal_poll(handle: i64, mut _dst: [u8]) -> i64 {
+        st.with_mutex { v => if v.live_handle == handle { v.poll_rc } else { -2i64 } }
+    }
+    fn cal_close(handle: i64) {
+        st.with_mutex { mut v =>
+            v.closed_count += 1
+            v.last_closed = handle
+            if v.live_handle == handle { v.live_handle = -1 }
+        }
+    }
+    fn pid_dead(pid: u32) -> bool { pid == 99999u32 }
+    ..
+}
+
+test "calibration auto rules, inherited guard, child cancel-recalibrate, crash/timeout and probe sweep" {
+    assert calibration_auto_allowed("macos", false, "", .None, false, false)
+    assert !calibration_auto_allowed("macos", false, "", .None, true, false)
+    assert !calibration_auto_allowed("macos", false, "", .None, false, true)
+    assert calibration_auto_allowed("macos", false, "", .Some("on"), true, true)
+    assert !calibration_auto_allowed("macos", false, "", .Some("off"), false, false)
+    assert !calibration_auto_allowed("windows", false, "", .Some("on"), false, false)
+    assert !calibration_auto_allowed("linux", false, "", .Some("on"), false, false)
+    assert !calibration_auto_allowed("macos", true, "", .Some("on"), false, false)
+    assert !calibration_auto_allowed("macos", false, "encoder", .Some("on"), false, false)
+
+    // Probe file name parser accepts only `.isocast-probe-<pid>-<48 lowercase hex>`.
+    let hex48 = "0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert parse_probe_file_pid(".isocast-probe-1234-$hex48") == .Some(1234u32)
+    assert parse_probe_file_pid(".isocast-probe-0-$hex48").is_none()
+    assert parse_probe_file_pid(".isocast-probe-1234-short").is_none()
+    assert parse_probe_file_pid(".isocast-probe-1234-0123456789ABCDEF0123456789abcdef0123456789abcdef").is_none()
+    assert parse_probe_file_pid("other.mov").is_none()
+
+    // AV1 is not blocked by the macOS-only ProRes guard, and keyint_sec is clamped.
+    assert tune_lower_quality("av1", 70) == .Some("medium")
+    let big_ki = config_for_probe_load(ProbeLoad { width: 640, height: 360, fps: 120, codec: "av1", bit_depth: 8, quality: 70, keyint_sec: 4000000000u32 })?
+    assert big_ki.keyint == 36000u32
+
+    let fst = std.sync.Shared.new_mutex(FakeCalState {})
+    defer std.sync.Shared.release_mutex(move fst)
+    provide { std.sys.MemFs, std.sys.Env.Empty, mediaio.Sim, Host.Disabled, secrets.Secrets.Disabled } {
+        provide { FakeCalHost(fst) } {
+            std.sys.Fs.make_dir_all("/state")?
+            let cfg = Settings { os: "macos", home: "/h", obs_folder: "", ring_transport: "", ring_service: "",
+                service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+                stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "",
+                setup: "/state/setup.toml", cover: "/state/setup.cover.json", stamp: "abc:77:dev",
+                executable: "/bin/isocastd",
+                cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+            let book = Book { dir: "/state/setup", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new() }
+            let s = Server { local: 1, book, cfg: cfg.clone(), key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(default_setup(cfg)?) }
+            // Inherited profile refuses machine_calibrate with WRONG_STATE even while idle.
+            let inh = std.sys.EnvPatch.new().set("ISOCAST_MACHINE_PROFILE", "/parent/setup.machine.json")?.set("ISOCAST_CALIBRATION", "on")?
+            provide { std.sys.Env.Overlay(move inh) } { load_machine(mut s) }
+            assert s.calibration.inherited && !s.calibration.automatic
+            assert s.calibration.summary.contains("No valid machine profile for this build at /parent/setup.machine.json")
+            assert (try begin_calibration(mut s, false)) is .Err(e) && e.code == isocast.proto.WRONG_STATE &&
+                e.message.contains("only reads the machine profile")
+
+            // Automatic calibration respects preview deferral, cancel + immediate recalibrate, and shutdown_busy.
+            let auto_env = std.sys.EnvPatch.new().unset("ISOCAST_MACHINE_PROFILE").set("ISOCAST_CALIBRATION", "on")?
+            provide { std.sys.Env.Overlay(move auto_env) } { load_machine(mut s) }
+            assert s.calibration.automatic && s.calibration.path == "/state/setup.machine.json"
+            s.demand.watching = 1
+            assert (try begin_calibration(mut s, true)) is .Err(e) && e.code == isocast.proto.WRONG_STATE
+            assert s.calibration.summary.contains("deferred while the live engine previews")
+            // Explicit calibration is allowed while previewing and does not hold/pause media.
+            let st1 = begin_calibration(mut s, false)?
+            assert isocast.proto.flag(st1, "running", false) && st1.get_view("profile").is_none()
+            assert !optimize_holding_media(s)
+            let h1 = s.calibration.handle
+            assert h1 == 10
+            // Calling machine_calibrate again while running returns current status without spawning.
+            assert isocast.proto.flag(begin_calibration(mut s, false)?, "running", false) && s.calibration.handle == h1
+            // Cancel followed immediately by calibrate in the same turn kills+reaps h1 and spawns h2.
+            let stopped = machine_cancel_rpc(mut s)
+            assert !isocast.proto.flag(stopped, "running", true) && !s.calibration.automatic
+            assert fst.with_mutex { v => v.last_closed == h1 && v.live_handle == -1 }
+            let st2 = begin_calibration(mut s, false)?
+            assert isocast.proto.flag(st2, "running", false) && s.calibration.handle == 11
+            // Child crash (-2) reaps, clears running, disables automatic, and records failed-build.
+            s.calibration.automatic = true
+            fst.with_mutex { mut v => v.poll_rc = -2 }
+            pump_calibration(mut s)
+            assert s.calibration.start == 0 && s.calibration.handle == -1 && !s.calibration.automatic
+            assert fst.with_mutex { v => v.last_closed == 11 }
+            // Child timeout (-3) reaps and reports the 30-second limit.
+            fst.with_mutex { mut v => v.poll_rc = -3 }
+            let _ = begin_calibration(mut s, false)?
+            pump_calibration(mut s)
+            assert s.calibration.start == 0 && s.calibration.summary.contains("30-second limit")
+            // Background calibration is preempted immediately by preview.
+            s.demand.watching = 0
+            fst.with_mutex { mut v => v.poll_rc = 0 }
+            let _ = begin_calibration(mut s, true)?
+            s.demand.watching = 1
+            preempt_calibration_for_media(mut s)
+            assert s.calibration.start == 0 && s.calibration.summary.contains("deferred while the live engine previews")
+            // shutdown_busy (e.g. splitting) blocks begin_calibration.
+            s.demand.watching = 0
+            s.splitting = .Some((1u64, ""))
+            assert (try begin_calibration(mut s, false)) is .Err(e) && e.code == isocast.proto.WRONG_STATE
+            s.splitting = .None
+            // Remembered failure suppresses automatic on the same build only.
+            std.sys.write_text("/state/setup.machine.failed-build", "77")?
+            let auto_env2 = std.sys.EnvPatch.new().unset("ISOCAST_MACHINE_PROFILE").set("ISOCAST_CALIBRATION", "on")?
+            provide { std.sys.Env.Overlay(move auto_env2) } { load_machine(mut s) }
+            assert !s.calibration.automatic && s.calibration.summary.contains("Calibration failed on this build")
+            s.cfg.stamp = "abc:78:dev"
+            let auto_env3 = std.sys.EnvPatch.new().unset("ISOCAST_MACHINE_PROFILE").set("ISOCAST_CALIBRATION", "on")?
+            provide { std.sys.Env.Overlay(move auto_env3) } { load_machine(mut s) }
+            assert s.calibration.automatic
+        }
+    }
+}

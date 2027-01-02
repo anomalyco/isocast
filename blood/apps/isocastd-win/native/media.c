@@ -3117,3 +3117,399 @@ void iso_svg_close(int64_t handle) {
     }
     ReleaseSRWLockExclusive(&svg_proc_lock);
 }
+
+// --- Out-of-process `--machine-calibration-worker` child runner (Windows) ---
+// Job Object with KILL_ON_JOB_CLOSE (no tight SVG memory cap; inherits any outer
+// job limit), explicit PROC_THREAD_ATTRIBUTE_HANDLE_LIST, minimal env (no secrets),
+// stdin kept open as a parent-death pipe, 28 s self-exit watchdog, 29 s parent kill+reap.
+
+enum {
+    CAL_PROC_SLOTS = 2,
+    CAL_MAX_INPUT = 16384u,
+    CAL_WALL_MS = 29000ULL,
+    CAL_CHILD_MS = 28000ULL,
+};
+
+typedef struct {
+    bool in_use;
+    uint32_t gen;
+    HANDLE job;
+    HANDLE proc;
+    HANDLE in_wr;
+    HANDLE out_rd;
+    HANDLE ev;
+    OVERLAPPED ov;
+    bool read_pending;
+    uint8_t read_buf[65536];
+    size_t buf_off;
+    size_t buf_len;
+    ULONGLONG deadline_ms;
+} CalProcSlot;
+
+static SRWLOCK cal_proc_lock = SRWLOCK_INIT;
+static CalProcSlot cal_procs[CAL_PROC_SLOTS];
+static uint32_t cal_next_gen = 1;
+static INIT_ONCE cal_guard_once = INIT_ONCE_STATIC_INIT;
+
+static DWORD WINAPI cal_watchdog_thread(LPVOID param) {
+    (void)param;
+    ULONGLONG deadline = GetTickCount64() + CAL_CHILD_MS;
+    for (;;) {
+        if (GetTickCount64() >= deadline) TerminateProcess(GetCurrentProcess(), 2);
+        HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
+        if (!h || h == INVALID_HANDLE_VALUE) TerminateProcess(GetCurrentProcess(), 2);
+        if (GetFileType(h) == FILE_TYPE_PIPE) {
+            DWORD avail = 0;
+            if (!PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL)) TerminateProcess(GetCurrentProcess(), 2);
+        }
+        Sleep(200);
+    }
+    return 0;
+}
+
+static BOOL CALLBACK cal_guard_init(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    (void)SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+    HANDLE th = CreateThread(NULL, 0, cal_watchdog_thread, NULL, 0, NULL);
+    if (th) CloseHandle(th);
+    return TRUE;
+}
+
+void iso_cal_child_guard(void) {
+    (void)InitOnceExecuteOnce(&cal_guard_once, cal_guard_init, NULL, NULL);
+}
+
+bool iso_pid_dead(uint32_t pid) {
+    if (pid == 0) return false;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    if (!h) return GetLastError() == ERROR_INVALID_PARAMETER;
+    DWORD code = 0;
+    bool dead = GetExitCodeProcess(h, &code) && code != STILL_ACTIVE;
+    CloseHandle(h);
+    return dead;
+}
+
+static void cal_slot_kill_reap(CalProcSlot *s) {
+    if (s->job) {
+        TerminateJobObject(s->job, 1);
+    } else if (s->proc) {
+        TerminateProcess(s->proc, 1);
+    }
+    if (s->read_pending && s->out_rd) {
+        CancelIoEx(s->out_rd, &s->ov);
+        DWORD dummy = 0;
+        (void)GetOverlappedResult(s->out_rd, &s->ov, &dummy, TRUE);
+        s->read_pending = false;
+    }
+    if (s->in_wr) { CloseHandle(s->in_wr); s->in_wr = NULL; }
+    if (s->out_rd) { CloseHandle(s->out_rd); s->out_rd = NULL; }
+    if (s->ev) { CloseHandle(s->ev); s->ev = NULL; }
+    if (s->proc) {
+        WaitForSingleObject(s->proc, 5000);
+        CloseHandle(s->proc);
+        s->proc = NULL;
+    }
+    if (s->job) { CloseHandle(s->job); s->job = NULL; }
+    s->buf_off = 0;
+    s->buf_len = 0;
+}
+
+static CalProcSlot *cal_lookup_locked(int64_t handle) {
+    if (handle <= 0) return NULL;
+    int idx = (int)(handle & 0xff);
+    uint32_t gen = (uint32_t)((uint64_t)handle >> 8);
+    if (idx < 0 || idx >= CAL_PROC_SLOTS || gen == 0) return NULL;
+    CalProcSlot *s = &cal_procs[idx];
+    return (s->in_use && s->gen == gen) ? s : NULL;
+}
+
+static WCHAR *cal_build_env(void) {
+    static const WCHAR *const allow[] = {
+        L"SystemRoot", L"SystemDrive", L"WINDIR", L"PATH", L"TEMP", L"TMP",
+        L"ProgramData", L"LOCALAPPDATA", L"BLOOD_OPENH264_PATH", L"ISOCAST_OPENH264",
+        L"BLOOD_COMPOSITOR_CSO",
+    };
+    const size_t nkeys = sizeof allow / sizeof allow[0];
+    size_t cap = 65536u;
+    WCHAR *block = (WCHAR *)calloc(cap, sizeof(WCHAR));
+    if (!block) return NULL;
+    size_t pos = 0;
+    WCHAR *val = (WCHAR *)malloc(32768u * sizeof(WCHAR));
+    if (!val) { free(block); return NULL; }
+    for (size_t i = 0; i < nkeys; ++i) {
+        DWORD vl = GetEnvironmentVariableW(allow[i], val, 32768u);
+        if (vl == 0 || vl >= 32768u) continue;
+        size_t kl = wcslen(allow[i]);
+        if (pos + kl + 1u + (size_t)vl + 2u > cap) continue;
+        memcpy(block + pos, allow[i], kl * sizeof(WCHAR));
+        pos += kl;
+        block[pos++] = L'=';
+        memcpy(block + pos, val, (size_t)vl * sizeof(WCHAR));
+        pos += (size_t)vl;
+        block[pos++] = 0;
+    }
+    free(val);
+    block[pos] = 0;
+    return block;
+}
+
+int64_t iso_cal_spawn(const uint8_t *exe, size_t exe_len, const uint8_t *data, size_t data_len) {
+    if (!exe || exe_len == 0 || exe_len > 32000 || !data || data_len == 0 || data_len > CAL_MAX_INPUT) {
+        return -1;
+    }
+    if (memchr(exe, '\0', exe_len) != NULL) return -1;
+    int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)exe, (int)exe_len, NULL, 0);
+    if (wlen <= 0 || wlen >= 32000) return -1;
+    WCHAR *wexe = (WCHAR *)malloc(((size_t)wlen + 1u) * sizeof(WCHAR));
+    WCHAR *cmdline = (WCHAR *)malloc(((size_t)wlen + 48u) * sizeof(WCHAR));
+    if (!wexe || !cmdline) { free(wexe); free(cmdline); return -1; }
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char *)exe, (int)exe_len, wexe, wlen);
+    wexe[wlen] = 0;
+    cmdline[0] = L'"';
+    memcpy(cmdline + 1, wexe, (size_t)wlen * sizeof(WCHAR));
+    static const WCHAR suffix[] = L"\" --machine-calibration-worker";
+    memcpy(cmdline + 1 + wlen, suffix, sizeof suffix);
+
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    if (!job) { free(wexe); free(cmdline); return -1; }
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION jli;
+    memset(&jli, 0, sizeof jli);
+    jli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jli, sizeof jli)) {
+        CloseHandle(job); free(wexe); free(cmdline); return -1;
+    }
+
+    HANDLE in_rd = NULL, in_wr = NULL, out_rd = NULL, out_wr = NULL, ev = NULL;
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, FALSE };
+    if (!CreatePipe(&in_rd, &in_wr, &sa, 65536) || !svg_create_reply_pipe(&out_rd, &out_wr, &ev)) {
+        if (in_rd) CloseHandle(in_rd);
+        if (in_wr) CloseHandle(in_wr);
+        if (out_rd) CloseHandle(out_rd);
+        if (out_wr) CloseHandle(out_wr);
+        if (ev) CloseHandle(ev);
+        CloseHandle(job); free(wexe); free(cmdline); return -1;
+    }
+    SECURITY_ATTRIBUTES nul_sa = { sizeof nul_sa, NULL, TRUE };
+    HANDLE nul_err = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                 &nul_sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (nul_err == INVALID_HANDLE_VALUE ||
+        !SetHandleInformation(in_rd, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) ||
+        !SetHandleInformation(out_wr, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)) {
+        if (nul_err != INVALID_HANDLE_VALUE) CloseHandle(nul_err);
+        CloseHandle(in_rd); CloseHandle(in_wr); CloseHandle(out_rd); CloseHandle(out_wr); CloseHandle(ev);
+        CloseHandle(job); free(wexe); free(cmdline); return -1;
+    }
+
+    // Write the bounded request (<= 16392 bytes) into the 64 KiB pipe before
+    // resuming the child, and keep in_wr open as the parent-liveness pipe.
+    uint8_t hdr[8];
+    hdr[0] = 'I'; hdr[1] = 'C'; hdr[2] = 'A'; hdr[3] = 'L';
+    uint32_t dlen = (uint32_t)data_len;
+    hdr[4] = (uint8_t)(dlen & 0xffu);
+    hdr[5] = (uint8_t)((dlen >> 8) & 0xffu);
+    hdr[6] = (uint8_t)((dlen >> 16) & 0xffu);
+    hdr[7] = (uint8_t)((dlen >> 24) & 0xffu);
+    DWORD w1 = 0, w2 = 0;
+    if (!WriteFile(in_wr, hdr, 8, &w1, NULL) || w1 != 8 ||
+        !WriteFile(in_wr, data, (DWORD)data_len, &w2, NULL) || w2 != (DWORD)data_len) {
+        CloseHandle(nul_err); CloseHandle(in_rd); CloseHandle(in_wr);
+        CloseHandle(out_rd); CloseHandle(out_wr); CloseHandle(ev);
+        CloseHandle(job); free(wexe); free(cmdline); return -1;
+    }
+
+    WCHAR *env_block = cal_build_env();
+    HANDLE inherit_list[3] = { in_rd, out_wr, nul_err };
+    SIZE_T attr_size = 0;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &attr_size);
+    LPPROC_THREAD_ATTRIBUTE_LIST attr_list = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(attr_size);
+    STARTUPINFOEXW si;
+    memset(&si, 0, sizeof si);
+    si.StartupInfo.cb = sizeof si;
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = in_rd;
+    si.StartupInfo.hStdOutput = out_wr;
+    si.StartupInfo.hStdError = nul_err;
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof pi);
+
+    bool spawned = false;
+    if (env_block && attr_list && InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size)) {
+        if (UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                      inherit_list, sizeof inherit_list, NULL, NULL)) {
+            si.lpAttributeList = attr_list;
+            if (CreateProcessW(wexe, cmdline, NULL, NULL, TRUE,
+                               CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT |
+                               BELOW_NORMAL_PRIORITY_CLASS | EXTENDED_STARTUPINFO_PRESENT,
+                               env_block, NULL, &si.StartupInfo, &pi)) {
+                spawned = true;
+            }
+        }
+        DeleteProcThreadAttributeList(attr_list);
+    }
+    free(env_block);
+    free(attr_list);
+    free(wexe);
+    free(cmdline);
+    CloseHandle(in_rd);
+    CloseHandle(out_wr);
+    CloseHandle(nul_err);
+    if (!spawned) {
+        CloseHandle(in_wr); CloseHandle(out_rd); CloseHandle(ev); CloseHandle(job);
+        return -1;
+    }
+    if (!AssignProcessToJobObject(job, pi.hProcess)) {
+        TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        CloseHandle(in_wr); CloseHandle(out_rd); CloseHandle(ev); CloseHandle(job);
+        return -1;
+    }
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
+
+    int64_t handle = -1;
+    AcquireSRWLockExclusive(&cal_proc_lock);
+    for (int i = 0; i < CAL_PROC_SLOTS; ++i) {
+        if (!cal_procs[i].in_use) {
+            uint32_t gen = cal_next_gen++;
+            if (cal_next_gen == 0 || cal_next_gen > 0x007fffffu) cal_next_gen = 1;
+            memset(&cal_procs[i], 0, sizeof cal_procs[i]);
+            cal_procs[i].in_use = true;
+            cal_procs[i].gen = gen;
+            cal_procs[i].job = job;
+            cal_procs[i].proc = pi.hProcess;
+            cal_procs[i].in_wr = in_wr;
+            cal_procs[i].out_rd = out_rd;
+            cal_procs[i].ev = ev;
+            cal_procs[i].deadline_ms = GetTickCount64() + CAL_WALL_MS;
+            handle = ((int64_t)gen << 8) | (int64_t)i;
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&cal_proc_lock);
+    if (handle < 0) {
+        CalProcSlot tmp;
+        memset(&tmp, 0, sizeof tmp);
+        tmp.in_use = true; tmp.job = job; tmp.proc = pi.hProcess;
+        tmp.in_wr = in_wr; tmp.out_rd = out_rd; tmp.ev = ev;
+        cal_slot_kill_reap(&tmp);
+    }
+    return handle;
+}
+
+static int64_t cal_check_exit_locked(CalProcSlot *s) {
+    if (!s->proc) return -2;
+    if (WaitForSingleObject(s->proc, 0) == WAIT_TIMEOUT) return 0;
+    DWORD code = 1;
+    if (!GetExitCodeProcess(s->proc, &code)) code = 1;
+    CloseHandle(s->proc); s->proc = NULL;
+    if (s->in_wr) { CloseHandle(s->in_wr); s->in_wr = NULL; }
+    if (s->job) { CloseHandle(s->job); s->job = NULL; }
+    return (code == 0) ? -1 : -2;
+}
+
+int64_t iso_cal_poll(int64_t handle, uint8_t *dst, size_t cap) {
+    if (!dst || cap == 0) return -2;
+    AcquireSRWLockExclusive(&cal_proc_lock);
+    CalProcSlot *s = cal_lookup_locked(handle);
+    if (!s) { ReleaseSRWLockExclusive(&cal_proc_lock); return -2; }
+    if (s->buf_off < s->buf_len) {
+        size_t avail = s->buf_len - s->buf_off;
+        size_t take = avail < cap ? avail : cap;
+        memcpy(dst, s->read_buf + s->buf_off, take);
+        s->buf_off += take;
+        if (s->buf_off >= s->buf_len) { s->buf_off = 0; s->buf_len = 0; }
+        ReleaseSRWLockExclusive(&cal_proc_lock);
+        return (int64_t)take;
+    }
+    if (GetTickCount64() >= s->deadline_ms) {
+        cal_slot_kill_reap(s);
+        ReleaseSRWLockExclusive(&cal_proc_lock);
+        return -3;
+    }
+    if (!s->out_rd) {
+        int64_t r = cal_check_exit_locked(s);
+        ReleaseSRWLockExclusive(&cal_proc_lock);
+        return r;
+    }
+    if (!s->read_pending) {
+        memset(&s->ov, 0, sizeof s->ov);
+        s->ov.hEvent = s->ev;
+        ResetEvent(s->ev);
+        DWORD want = (DWORD)(cap < sizeof s->read_buf ? cap : sizeof s->read_buf);
+        DWORD got = 0;
+        if (ReadFile(s->out_rd, s->read_buf, want, &got, &s->ov)) {
+            if (got == 0) {
+                CloseHandle(s->out_rd); s->out_rd = NULL;
+                CloseHandle(s->ev); s->ev = NULL;
+                int64_t r = cal_check_exit_locked(s);
+                ReleaseSRWLockExclusive(&cal_proc_lock);
+                return r;
+            }
+            size_t take = (size_t)got < cap ? (size_t)got : cap;
+            memcpy(dst, s->read_buf, take);
+            if (take < (size_t)got) { s->buf_off = take; s->buf_len = (size_t)got; }
+            ReleaseSRWLockExclusive(&cal_proc_lock);
+            return (int64_t)take;
+        }
+        DWORD err = GetLastError();
+        if (err == ERROR_IO_PENDING) {
+            s->read_pending = true;
+        } else if (err == ERROR_BROKEN_PIPE || err == ERROR_HANDLE_EOF || err == ERROR_PIPE_NOT_CONNECTED) {
+            CloseHandle(s->out_rd); s->out_rd = NULL;
+            CloseHandle(s->ev); s->ev = NULL;
+            int64_t r = cal_check_exit_locked(s);
+            ReleaseSRWLockExclusive(&cal_proc_lock);
+            return r;
+        } else {
+            cal_slot_kill_reap(s);
+            ReleaseSRWLockExclusive(&cal_proc_lock);
+            return -2;
+        }
+    }
+    DWORD w = WaitForSingleObject(s->ev, 0);
+    if (w == WAIT_TIMEOUT) { ReleaseSRWLockExclusive(&cal_proc_lock); return 0; }
+    if (w != WAIT_OBJECT_0) {
+        cal_slot_kill_reap(s);
+        ReleaseSRWLockExclusive(&cal_proc_lock);
+        return -2;
+    }
+    DWORD got = 0;
+    if (!GetOverlappedResult(s->out_rd, &s->ov, &got, FALSE)) {
+        DWORD err = GetLastError();
+        if (err == ERROR_IO_INCOMPLETE) { ReleaseSRWLockExclusive(&cal_proc_lock); return 0; }
+        s->read_pending = false;
+        if (err == ERROR_BROKEN_PIPE || err == ERROR_HANDLE_EOF || err == ERROR_PIPE_NOT_CONNECTED) {
+            CloseHandle(s->out_rd); s->out_rd = NULL;
+            CloseHandle(s->ev); s->ev = NULL;
+            int64_t r = cal_check_exit_locked(s);
+            ReleaseSRWLockExclusive(&cal_proc_lock);
+            return r;
+        }
+        cal_slot_kill_reap(s);
+        ReleaseSRWLockExclusive(&cal_proc_lock);
+        return -2;
+    }
+    s->read_pending = false;
+    if (got == 0) {
+        CloseHandle(s->out_rd); s->out_rd = NULL;
+        CloseHandle(s->ev); s->ev = NULL;
+        int64_t r = cal_check_exit_locked(s);
+        ReleaseSRWLockExclusive(&cal_proc_lock);
+        return r;
+    }
+    size_t take = (size_t)got < cap ? (size_t)got : cap;
+    memcpy(dst, s->read_buf, take);
+    if (take < (size_t)got) { s->buf_off = take; s->buf_len = (size_t)got; }
+    ReleaseSRWLockExclusive(&cal_proc_lock);
+    return (int64_t)take;
+}
+
+void iso_cal_close(int64_t handle) {
+    AcquireSRWLockExclusive(&cal_proc_lock);
+    CalProcSlot *s = cal_lookup_locked(handle);
+    if (s) {
+        cal_slot_kill_reap(s);
+        s->in_use = false;
+    }
+    ReleaseSRWLockExclusive(&cal_proc_lock);
+}

@@ -1,0 +1,209 @@
+/// Shared Windows NVENC probe cache, open/probe serialization, and preset role.
+/// Every NVIDIA GPU uses the same policy: try direct NVENC (P5 for program/live,
+/// P3 for source ISOs), and fall back to Media Foundation (then optional
+/// OpenH264 for H.264/NV12) when NVENC cannot open.
+namespace isocastd_win
+
+// 10 seconds in mediatime ticks (141,120,000 ticks/s, QPC-backed monotonic).
+priv const OPEN_WAIT_TICKS: u64 = 1_411_200_000
+
+priv enum ProbeState {
+    Unavailable,
+    InUse,
+    Ready(codec.nvencwin.ProbeResult, str),
+}
+
+priv struct CachedProbe {
+    nvidia: bool,
+    name: str,
+    result: codec.nvencwin.ProbeResult,
+}
+
+priv fn empty_probe(transient: bool) -> codec.nvencwin.ProbeResult {
+    codec.nvencwin.ProbeResult {
+        h264: false, hevc: false, hevc10: false,
+        dynamic_bitrate: false, bgra8: false,
+        max_width: 0, max_height: 0, transient,
+    }
+}
+
+priv fn requested_preset(iso: bool) -> u32 {
+    if iso { 3u32 } else { 5u32 }
+}
+
+priv fn deadline_expired(start_ticks: u64, now_ticks: u64, budget_ticks: u64) -> bool {
+    now_ticks.saturating_sub(start_ticks) >= budget_ticks
+}
+
+priv fn nvenc_encoder_labels(st: ProbeState) -> Vec<str> {
+    match st {
+        .Unavailable => [],
+        .InUse => ["NVENC (in use by this engine, not checked again)"],
+        .Ready(p, name) => {
+            let out: Vec<str> = []
+            let suffix = if name.is_empty() { "NVIDIA" } else { name.clone() }
+            if p.h264 { out.push("NVENC H.264 ($suffix)") }
+            if p.hevc { out.push("NVENC HEVC ($suffix)") }
+            if p.hevc10 { out.push("NVENC HEVC Main10 ($suffix)") }
+            out
+        },
+    }
+}
+
+priv struct NvencShared {
+    opening: bool = false,
+    probing: bool = false,
+    cache: Option<CachedProbe> = .None,
+    next_iso: bool = false,
+    last_error: str = "",
+}
+
+priv shareable service NvencState {
+    fn probe_nvenc() -> ProbeState
+    fn is_known_non_nvidia() -> bool
+    fn invalidate_probe()
+    fn begin_open() -> bool
+    fn end_open()
+    fn set_iso_role(iso: bool)
+    fn take_iso_role() -> bool
+    fn set_error(msg: str)
+    fn take_error() -> str
+}
+
+priv layer NvencStateLive: NvencState needs { Native, audiograph.wasapi.Sys, codec.nvencwin.Sys } {
+    let state: Mutex<NvencShared> = Mutex.new(NvencShared {})
+
+    fn probe_nvenc() -> ProbeState {
+        if !codec.nvencwin.has_driver() { return .Unavailable }
+        // Check the cache before touching D3D11 so repeated doctor/start calls
+        // never create throwaway devices (including on iGPU-primary or stale-DLL hosts).
+        let cached: Option<ProbeState> = state.with { mut s =>
+            if s.cache is .Some(c) {
+                return .Some(if c.nvidia { .Ready(c.result, c.name.clone()) } else { .Unavailable })
+            }
+            if s.opening || s.probing || codec.nvencwin.active_sessions() != 0 {
+                return .Some(.InUse)
+            }
+            s.probing = true
+            .None
+        }
+        if cached is .Some(hit) { return hit }
+        let (info_opt, res) = codec.nvencwin.probe_with_adapter()
+        let (outcome, store): (ProbeState, Option<CachedProbe>) = match info_opt {
+            .None => {
+                if res.transient { (.Ready(empty_probe(true), ""), .None) }
+                else { (.Unavailable, .None) }
+            },
+            .Some(info) => {
+                if info.removed {
+                    (.Ready(empty_probe(true), info.name.clone()), .None)
+                } else if info.vendor != 0x10de {
+                    (.Unavailable, .Some(CachedProbe { nvidia: false, name: "", result: empty_probe(false) }))
+                } else {
+                    let entry: Option<CachedProbe> = if !res.transient {
+                        .Some(CachedProbe { nvidia: true, name: info.name.clone(), result: res })
+                    } else { .None }
+                    (.Ready(res, info.name.clone()), entry)
+                }
+            },
+        }
+        state.with { mut s =>
+            s.probing = false
+            if store is .Some(entry) && (!entry.nvidia || codec.nvencwin.active_sessions() == 0) {
+                s.cache = .Some(entry.clone())
+            }
+        }
+        outcome
+    }
+
+    fn is_known_non_nvidia() -> bool {
+        state.with { s =>
+            if s.cache is .Some(c) { !c.nvidia } else { false }
+        }
+    }
+
+    fn invalidate_probe() {
+        state.with { mut s => s.cache = .None }
+    }
+
+    fn begin_open() -> bool {
+        let start = audiograph.wasapi.now_ticks()
+        loop {
+            let got = state.with { mut s =>
+                if s.opening || s.probing { false }
+                else { s.opening = true; true }
+            }
+            if got { return true }
+            if deadline_expired(start, audiograph.wasapi.now_ticks(), OPEN_WAIT_TICKS) {
+                return false
+            }
+            Native.delay(1)
+        }
+    }
+
+    fn end_open() {
+        state.with { mut s => s.opening = false }
+    }
+
+    fn set_iso_role(iso: bool) {
+        state.with { mut s => s.next_iso = iso }
+    }
+
+    fn take_iso_role() -> bool {
+        state.with { mut s =>
+            let v = s.next_iso
+            s.next_iso = false
+            v
+        }
+    }
+
+    fn set_error(msg: str) {
+        state.with { mut s => s.last_error = msg.clone() }
+    }
+
+    fn take_error() -> str {
+        state.with { mut s =>
+            let out = s.last_error.clone()
+            s.last_error = ""
+            out
+        }
+    }
+}
+
+test "NVENC preset selection, labels, monotonic deadline and shared role/error state" {
+    assert requested_preset(false) == 5
+    assert requested_preset(true) == 3
+    assert !deadline_expired(100, 100, OPEN_WAIT_TICKS)
+    assert !deadline_expired(100, 100 + OPEN_WAIT_TICKS - 1, OPEN_WAIT_TICKS)
+    assert deadline_expired(100, 100 + OPEN_WAIT_TICKS, OPEN_WAIT_TICKS)
+    assert !deadline_expired(500, 100, OPEN_WAIT_TICKS)
+
+    assert nvenc_encoder_labels(.Unavailable).is_empty()
+    let busy = nvenc_encoder_labels(.InUse)
+    assert busy.len() == 1 && busy[0] == "NVENC (in use by this engine, not checked again)"
+    let p = codec.nvencwin.ProbeResult {
+        h264: true, hevc: true, hevc10: true, dynamic_bitrate: true, bgra8: true,
+        max_width: 8192, max_height: 8192, transient: false,
+    }
+    let labels = nvenc_encoder_labels(.Ready(p, "NVIDIA Tesla T4"))
+    assert labels.len() == 3
+    assert labels[0] == "NVENC H.264 (NVIDIA Tesla T4)"
+    assert labels[1] == "NVENC HEVC (NVIDIA Tesla T4)"
+    assert labels[2] == "NVENC HEVC Main10 (NVIDIA Tesla T4)"
+
+    provide { Native, audiograph.wasapi.Sys, codec.nvencwin.Sys, NvencStateLive } {
+        assert !NvencState.take_iso_role()
+        NvencState.set_iso_role(true)
+        assert NvencState.take_iso_role()
+        assert !NvencState.take_iso_role()
+        NvencState.set_error("boom")
+        assert NvencState.take_error() == "boom"
+        assert NvencState.take_error().is_empty()
+        assert NvencState.begin_open()
+        NvencState.end_open()
+        if !codec.nvencwin.has_driver() {
+            assert NvencState.probe_nvenc() is .Unavailable
+            assert !NvencState.is_known_non_nvidia()
+        }
+    }
+}
