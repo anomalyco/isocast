@@ -64,7 +64,22 @@ priv struct EncRouteSnap {
     hw: bool = false,
     codec: str = "",
     provider: str = "",
+    fallbacks: Vec<str> = [],
 }
+
+priv struct FileEncSnap {
+    source: str = "",
+    kind: str = "",
+    encoder: std.json.Value = .Null,
+}
+
+priv struct TakeEncSnap {
+    session: u64 = 0,
+    take: u64 = 0,
+    files: Vec<FileEncSnap> = [],
+}
+
+priv const MAX_TAKE_ENC_SNAPS: u64 = 4
 
 priv struct CapRouteSnap {
     source: str = "",
@@ -74,6 +89,9 @@ priv struct CapRouteSnap {
 
 priv struct MediaParity {
     hw: Vec<(str, bool)> = [],
+    // Retained across clear_live_parity so a fast stop/exit still stamps the
+    // finishing take's manifest; keyed by (session, take, source, kind).
+    take_encoders: Vec<TakeEncSnap> = [],
     fps: Vec<(str, f64)> = [],
     tick_fps: f64 = 0.0,
     last_captures: Vec<(str, u64)> = [],
@@ -191,10 +209,37 @@ priv fn bump_parity_rev(b: Bridge) {
     let _ = b.parity_rev.fetch_add(1, .Release)
 }
 
+priv fn upsert_take_encoders(mut snaps: Vec<TakeEncSnap>, session: u64, take: u64, files: Vec<FileEncSnap>) {
+    if (snaps.find_index { t => t.session == session && t.take == take }) is .Some(idx) {
+        // Merge so an output temporarily missing enc.video mid-recovery keeps
+        // its last known encoder until its replacement session opens.
+        let merged = snaps[idx].files.clone()
+        for entry in files {
+            if (merged.find_index { e => e.source == entry.source && e.kind == entry.kind }) is .Some(fi) {
+                merged[fi] = entry.clone()
+            } else {
+                merged.push(entry.clone())
+            }
+        }
+        snaps[idx].files = merged
+        return
+    }
+    snaps.push(TakeEncSnap { session, take, files: files.clone() })
+    if snaps.len() > MAX_TAKE_ENC_SNAPS {
+        let drop_n = snaps.len() - MAX_TAKE_ENC_SNAPS
+        let kept: Vec<TakeEncSnap> = []
+        for i in drop_n..snaps.len() { kept.push(snaps[i].clone()) }
+        snaps = kept
+    }
+}
+
 priv fn publish_encoder_parity(b: Bridge, mut encs: Vec<Encoder>, views: Vec<View>, has_program: bool,
-    recording: bool, live: bool, portrait_live: bool, take: u64, retry_unknown: bool) needs { Codecs } {
+    recording: bool, live: bool, portrait_live: bool, session: u64, take: u64, retry_unknown: bool) needs { Codecs } {
     let hw: Vec<(str, bool)> = []
+    let file_encs: Vec<FileEncSnap> = []
     let routes: Vec<EncRouteSnap> = []
+    let is_win = std.os.target() is .Windows
+    let record_meta = recording && is_win && session != 0
     let take_u32 = std.num.min(take, 0xffff_ffffu64).to_u32()
     let prog_bank = sink_bank(PROGRAM)
     let stream_bank = sink_bank(STREAM)
@@ -202,11 +247,13 @@ priv fn publish_encoder_parity(b: Bridge, mut encs: Vec<Encoder>, views: Vec<Vie
     for enc in mut encs {
         enc.hw_dirty = false
         let label = ""
+        let kind = ""
         let is_rec = false
         let is_stream = false
         let is_portrait = false
         if enc.bank == prog_bank {
             label = "program"
+            kind = "program"
             is_rec = has_program
         } else if enc.bank == stream_bank {
             label = "stream"
@@ -219,6 +266,7 @@ priv fn publish_encoder_parity(b: Bridge, mut encs: Vec<Encoder>, views: Vec<Vie
                 if views[i].stream { continue }
                 if enc.bank == sink_bank(EXTRA + i) {
                     label = view_output_name(views[i])
+                    kind = if !views[i].source.is_empty() { "iso" } else { "program" }
                     is_rec = !label.is_empty()
                     break
                 }
@@ -228,19 +276,27 @@ priv fn publish_encoder_parity(b: Bridge, mut encs: Vec<Encoder>, views: Vec<Vie
         let .Some(v) = enc.video else { continue }
         let accel = Codecs.hardware_accelerated(v)
         enc.hw_unknown = retry_unknown && accel.is_none()
+        let cname = parity_codec_name(enc.config.codec)
+        let is_hw = accel ?? false
+        let want_route = (recording && is_rec) || (live && is_stream) || (portrait_live && is_portrait)
+        let prov = if want_route || (record_meta && is_rec) { Codecs.encoder_provider(v) } else { "" }
         if is_rec && accel is .Some(flag) {
             hw.push((label.clone(), flag))
         }
-        if (recording && is_rec) || (live && is_stream) || (portrait_live && is_portrait) {
-            let cname = parity_codec_name(enc.config.codec)
-            let is_hw = accel ?? false
-            let prov = Codecs.encoder_provider(v)
-            routes.push(EncRouteSnap { output: "$label/$cname", take: take_u32, hw: is_hw, codec: cname, provider: prov })
+        if record_meta && is_rec {
+            let me = build_manifest_encoder("$label/$cname", prov, is_hw, enc.applied_preset, enc.fallbacks)
+            file_encs.push(FileEncSnap { source: label.clone(), kind, encoder: me })
+        }
+        if want_route {
+            routes.push(EncRouteSnap { output: "$label/$cname", take: take_u32, hw: is_hw, codec: cname, provider: prov, fallbacks: enc.fallbacks.clone() })
         }
     }
     b.parity.with { mut p =>
         p.hw = hw
         p.enc_routes = routes
+        if record_meta && !file_encs.is_empty() {
+            upsert_take_encoders(mut p.take_encoders, session, take, file_encs)
+        }
     }
     bump_parity_rev(b)
 }
@@ -313,18 +369,81 @@ priv fn clear_live_parity(b: Bridge) {
     bump_parity_rev(b)
 }
 
-priv fn sync_server_parity(mut s: Server, b: Bridge) {
-    let rev = b.parity_rev.load(.Acquire)
-    if rev == s.parity.media_rev { return }
-    s.parity.media = b.parity.with { p => p.clone() }
-    s.parity.media_rev = rev
+priv fn windows_manifest_backend(provider: str, hw: bool) -> str {
+    match provider {
+        "NVENC" => "Nvenc",
+        "Media Foundation hardware encoder" => "MediaFoundationHardware",
+        "Media Foundation software encoder" => "MediaFoundationSoftware",
+        "OpenH264 software encoder" => "OpenH264Software",
+        _ => if hw { "MediaFoundationHardware" } else { "MediaFoundationSoftware" },
+    }
 }
 
-priv fn apply_live_file_hw(parity: StatusParity, src_id: str, row: std.json.Value) -> std.json.Value {
-    if (parity.media.hw.find_index { r => r.0 == src_id }) is .Some(i) {
-        return put_field(row, "hardware_accelerated", isocast.proto.value(parity.media.hw[i].1))
+priv fn build_manifest_encoder(output: str, provider: str, hw: bool, preset: u32, fallbacks: Vec<str>) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("admission", isocast.proto.string("unplanned"))
+    obj.push("calibrated", isocast.proto.value(false))
+    if preset > 0 { obj.push("applied_preset", isocast.proto.value(preset)) }
+    obj.push("backend", isocast.proto.string(windows_manifest_backend(provider, hw)))
+    if !fallbacks.is_empty() {
+        let label = if !provider.is_empty() { provider.clone() }
+            else if hw { "Media Foundation hardware encoder" }
+            else { "Media Foundation software encoder" }
+        let why = std.text.join(fallbacks, "; ")
+        obj.push("reason", isocast.proto.string("$output: $why; recording with $label"))
     }
-    row.clone()
+    obj.finish()
+}
+
+priv fn find_take_file_encoder(media: MediaParity, session: u64, take: u64, src_id: str, kind: str) -> Option<std.json.Value> {
+    let .Some(ti) = (media.take_encoders.find_index { t => t.session == session && t.take == take }) else { return .None }
+    let files = media.take_encoders[ti].files
+    if !kind.is_empty() {
+        if (files.find_index { e => e.source == src_id && e.kind == kind }) is .Some(fi) {
+            return .Some(files[fi].encoder.clone())
+        }
+        return .None
+    }
+    if (files.find_index { e => e.source == src_id }) is .Some(fi) {
+        return .Some(files[fi].encoder.clone())
+    }
+    .None
+}
+
+priv fn stamp_manifest_encoders(mut s: Server) {
+    if s.parity.media.take_encoders.is_empty() { return }
+    let .Some(cur) = s.ctl.session.take() else { return }
+    let changed = false
+    for f in mut cur.manifest.files {
+        if find_take_file_encoder(s.parity.media, cur.number, cur.manifest.take_index, f.source, f.kind) is .Some(next) {
+            if f.encoder != next {
+                f.encoder = next
+                changed = true
+            }
+        }
+    }
+    s.ctl.session = .Some(cur)
+    if changed { s.dirty = true }
+}
+
+priv fn sync_server_parity(mut s: Server, b: Bridge) {
+    let rev = b.parity_rev.load(.Acquire)
+    if rev != s.parity.media_rev {
+        s.parity.media = b.parity.with { p => p.clone() }
+        s.parity.media_rev = rev
+    }
+    stamp_manifest_encoders(mut s)
+}
+
+priv fn apply_live_file_hw(parity: StatusParity, session: u64, take: u64, src_id: str, kind: str, row: std.json.Value) -> std.json.Value {
+    let out = row.clone()
+    if (parity.media.hw.find_index { r => r.0 == src_id }) is .Some(i) {
+        out = put_field(out, "hardware_accelerated", isocast.proto.value(parity.media.hw[i].1))
+    }
+    if find_take_file_encoder(parity.media, session, take, src_id, kind) is .Some(enc) {
+        out = put_field(out, "encoder", enc)
+    }
+    out
 }
 
 priv fn source_received_fps(s: Server, src: isocast.proto.Source, raw_row: std.json.Value) -> Option<f64> {
@@ -786,7 +905,7 @@ priv fn build_windows_gpu_from(base: std.json.Value, media: MediaParity) -> Opti
             ("take", isocast.proto.value(e.take)),
             ("provider", isocast.proto.string(provider)),
             ("encoder_adapter", enc_adapter),
-            ("fallback_reasons", isocast.proto.array([])),
+            ("fallback_reasons", isocast.proto.value(e.fallbacks)),
         ]))
     }
     let out = put_field(base, "captures", isocast.proto.array(caps))
@@ -923,7 +1042,8 @@ test "windows_gpu merges live captures and encoders onto OS snapshot" {
     let media = MediaParity {
         cap_routes: [CapRouteSnap { source: "bars", is_display: false, first_frame: true }],
         enc_routes: [
-            EncRouteSnap { output: "program/h264", take: 1, hw: false, codec: "h264", provider: "OpenH264 software encoder" },
+            EncRouteSnap { output: "program/h264", take: 1, hw: false, codec: "h264", provider: "OpenH264 software encoder",
+                fallbacks: ["NVENC failed: too small", "Media Foundation failed: Error.Disabled"] },
             EncRouteSnap { output: "stream/h264", take: 1, hw: false, codec: "h264" },
         ],
     }
@@ -935,5 +1055,40 @@ test "windows_gpu merges live captures and encoders onto OS snapshot" {
     assert encs.len() == 2 && isocast.proto.get(encs[0], "encoder_adapter").is_null()
     assert isocast.proto.text(encs[0], "output", "") == "program/h264"
     assert isocast.proto.text(encs[0], "provider", "") == "OpenH264 software encoder"
+    let fb0 = isocast.proto.strings(isocast.proto.get(encs[0], "fallback_reasons"))
+    assert fb0.len() == 2 && fb0[0] == "NVENC failed: too small"
+    assert isocast.proto.items(isocast.proto.get(encs[1], "fallback_reasons")).is_empty()
     assert isocast.proto.text(encs[1], "provider", "") == "Media Foundation software encoder"
+
+    // ManifestEncoder shape, (session, take, source, kind) isolation, and recovery merge.
+    let nv5 = build_manifest_encoder("program/h264", "NVENC", true, 5, [])
+    let nv3 = build_manifest_encoder("program/h264", "NVENC", true, 3, [])
+    let mf = build_manifest_encoder("program/h264", "Media Foundation software encoder", false, 0, ["Media Foundation hardware failed: ActivateObject (0x8007000E)"])
+    assert isocast.proto.text(nv5, "backend", "") == "Nvenc" && nv5.get_view("reason").is_none()
+    assert isocast.proto.text(mf, "backend", "") == "MediaFoundationSoftware" && mf.get_view("applied_preset").is_none()
+    assert isocast.proto.text(mf, "reason", "").contains("0x8007000E")
+    let mp = MediaParity {}
+    upsert_take_encoders(mut mp.take_encoders, 7, 1, [
+        FileEncSnap { source: "program", kind: "program", encoder: nv5.clone() },
+        FileEncSnap { source: "program", kind: "iso", encoder: nv3.clone() },
+    ])
+    // Take 2 reopening does not overwrite take 1; session 8 does not inherit session 7.
+    upsert_take_encoders(mut mp.take_encoders, 7, 2, [
+        FileEncSnap { source: "program", kind: "program", encoder: mf.clone() },
+    ])
+    assert find_take_file_encoder(mp, 7, 1, "program", "program") == .Some(nv5)
+    assert find_take_file_encoder(mp, 7, 1, "program", "iso") == .Some(nv3.clone())
+    assert find_take_file_encoder(mp, 7, 2, "program", "program") == .Some(mf.clone())
+    assert find_take_file_encoder(mp, 8, 1, "program", "program").is_none()
+    // Recovery update on one file preserves sibling entries for the same take.
+    upsert_take_encoders(mut mp.take_encoders, 7, 1, [
+        FileEncSnap { source: "program", kind: "program", encoder: mf.clone() },
+    ])
+    assert find_take_file_encoder(mp, 7, 1, "program", "program") == .Some(mf)
+    assert find_take_file_encoder(mp, 7, 1, "program", "iso") == .Some(nv3)
+    assert cal_backend_name("windows", "NVENC") == "nvenc"
+    assert cal_backend_name("windows", "Media Foundation software encoder") == "mediafoundation"
+    assert cal_backend_name("linux", "VA-API") == "vaapi"
+    assert cal_backend_name("linux", "OpenH264 software encoder") == "openh264"
+    assert cal_backend_name("macos", "") == "videotoolbox"
 }

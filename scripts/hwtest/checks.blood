@@ -55,9 +55,14 @@ priv fn setup(r: Run, port: u64) -> str {
         "media" => {
             sources = r#"{"id":"bars","kind":"media","loop":true,"files":[@CLIP]},{"id":"tone","kind":"tone"}"#
         },
-        "screen" | "camera" => {
-            let kind = if name == "screen" { "display" } else { "camera" }
-            sources = r#"{"id":"bars","kind":"@KIND","width":@W,"height":@H,"fps":@F}"#.replace("@KIND", kind)
+        "screen" => {
+            sources = r#"{"id":"bars","kind":"display","width":@W,"height":@H,"fps":@F}"#
+            audio = "[]"
+        },
+        "camera" => {
+            // Omit explicit width/height/fps so the canvas (1280x720@30) is a
+            // preference rather than a hard constraint for cameras without it.
+            sources = r#"{"id":"bars","kind":"camera"}"#
             audio = "[]"
         },
         "mic" => {
@@ -339,6 +344,10 @@ priv fn devices(r: Run, watch: std.sys.SignalWatcher) -> str
     }
     let _ = rpc(r, watch, "engine", r#"{"running":true}"#)?
     let running = false
+    let saw_running = false
+    let last_state = ""
+    let last_code = ""
+    let last_frames = 0u64
     let key = if r.name == "mic" { "tone" } else { "bars" }
     let began = std.sys.Clock.now()
     for _ in 0..40 {
@@ -357,15 +366,45 @@ priv fn devices(r: Run, watch: std.sys.SignalWatcher) -> str
         }
         let engine = field(call(r, watch, "status")?, "engine")
         running = engine.is_object()
-        for row in rows(field(engine, "sources")) {
-            if text(row, "source") != key { continue }
-            if text(row, "state") == "waiting_for_permission" { fail .Skip("permission unavailable") }
-            if text(row, "state") == "failed" && text(row, "error").contains("Device unavailable") { fail .Skip("device unavailable") }
+        if running {
+            saw_running = true
+            last_frames = num(engine, "program_frames")
+            for row in rows(field(engine, "sources")) {
+                if text(row, "source") != key { continue }
+                let st = device_source_state(text(row, "state"))
+                let code = device_source_code(text(row, "code"))
+                if !st.is_empty() { last_state = st.clone() }
+                if !code.is_empty() { last_code = code.clone() }
+                if st == "waiting_for_permission" { fail .Skip("permission unavailable") }
+                if st == "failed" {
+                    let (_, cap) = device_stderr_reasons(r)
+                    let err = text(row, "error")
+                    if code == "disconnected" || (code.is_empty() && err.contains("Device unavailable")) {
+                        fail .Skip(if cap.is_empty() { "device unavailable" } else { "device unavailable ($cap)" })
+                    }
+                    let why = if !code.is_empty() { code } else { diagnostic(err) }
+                    fail .Failed(if cap.is_empty() { "source failed ($why)" } else { "source failed ($why; $cap)" })
+                }
+            }
+        } else {
+            let (media_why, cap_why) = device_stderr_reasons(r)
+            if saw_running || !media_why.is_empty() {
+                fail .Failed(format_device_engine_failure(DeviceFailure { saw_running, media: media_why, state: last_state, code: last_code, capture: cap_why }))
+            }
         }
         if std.sys.Clock.now()-began > 20000000000 { break }
     }
-    if !running { fail .Failed("engine did not start") }
-    fail .Failed("no input arrived")
+    let (media_why, cap_why) = device_stderr_reasons(r)
+    if !running {
+        fail .Failed(format_device_engine_failure(DeviceFailure { saw_running, media: media_why, state: last_state, code: last_code, capture: cap_why }))
+    }
+    let ctx: Vec<str> = []
+    if !last_code.is_empty() { ctx.push("source $last_code") }
+    else if !last_state.is_empty() { ctx.push("source $last_state") }
+    if last_frames == 0 { ctx.push("0 engine frames") }
+    if !cap_why.is_empty() { ctx.push(cap_why) }
+    if ctx.is_empty() { fail .Failed("no input arrived") }
+    fail .Failed("no input arrived (${std.text.join(ctx, "; ")})")
 }
 
 // Each generator emits 100 ms of tone per second. At 25 fps the engine's
