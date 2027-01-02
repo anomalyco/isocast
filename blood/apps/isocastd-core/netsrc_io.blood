@@ -4,7 +4,7 @@ priv const NETSRC_METHODS: str = "netsrc_status, source_credential_set, source_c
 priv const NETSRC_BASE: u32 = 4
 priv const NETSRC_SLOTS: u64 = 4
 priv const EXT_NONE: u32 = 40
-priv const NETSRC_MAX_PENDING: u64 = 4
+priv const NETSRC_MAX_PENDING: u64 = 8
 priv const NETSRC_PREAUTH_TIMEOUT_MS: u64 = 5000
 priv const NETSRC_REJECT_DRAIN_MS: u64 = 250
 priv const NETSRC_CONNECT_TIMEOUT_MS: u64 = 10000
@@ -25,7 +25,7 @@ priv fn is_netsrc_kind(kind: str) -> bool { isocast.proto.is_netsrc_kind(kind) }
 priv fn netsrc_allow_hevc(os: str) -> bool { os == "macos" || os == "windows" }
 
 priv struct NetSrcDnsBus {
-    jobs: std.sync.Channel<(u64, str)> = std.sync.Channel.new<(u64, str)>(8),
+    jobs: std.sync.Channel<(u64, str, u64)> = std.sync.Channel.new<(u64, str, u64)>(8),
     results: std.sync.Channel<(u64, Option<str>)> = std.sync.Channel.new<(u64, Option<str>)>(16),
 }
 
@@ -45,9 +45,11 @@ priv fn netsrc_resolve_one(host: str) -> Option<str> needs { std.sys.Dns } {
     .None
 }
 
-priv fn netsrc_dns_worker(bus: NetSrcDnsBus, wake: reactor.Waker) needs { std.sys.Dns, reactor.Reactor } {
+priv fn netsrc_dns_worker(bus: NetSrcDnsBus, wake: reactor.Waker) needs { Host, std.sys.Dns, reactor.Reactor } {
     while (try bus.jobs.recv()) is .Ok(job) {
-        let _ = bus.results.try_send((job.0, netsrc_resolve_one(job.1)))
+        if bus.jobs.is_closed() { return }
+        let answer: Option<str> = if netsrc_now_ms() >= job.2 { .None } else { netsrc_resolve_one(job.1) }
+        let _ = bus.results.try_send((job.0, answer))
         reactor.Reactor.signal(wake) ?? ()
     }
 }
@@ -92,6 +94,7 @@ priv struct NetSrcBinding {
 
 priv struct NetSrcPending {
     fd: u64,
+    group: std.sys.IpAddr,
     conn: RtmpConn,
     deadline_ms: u64,
     readable: bool = true,
@@ -723,7 +726,7 @@ priv fn netsrc_start_slot(mut s: Server, i: u64, mut io: reactor.Loop, mut tls: 
     }
     s.netsrc.dns_seq += 1
     let serial = s.netsrc.dns_seq
-    if dns.jobs.try_send((serial, host.clone())).is_err() {
+    if dns.jobs.try_send((serial, host.clone(), now_ms.saturating_add(NETSRC_CONNECT_TIMEOUT_MS))).is_err() {
         netsrc_schedule_retry(mut s.netsrc.slots[i], now_ms, "DNS resolver busy")
         return
     }
@@ -766,8 +769,9 @@ priv fn netsrc_pump_pending(mut ns: NetSrcState, i: u64, mut io: reactor.Loop, n
     let keep: Vec<NetSrcPending> = []
     let buf = [0u8; 16384]
     let stream = NETSRC_BASE + i.to_u32()
-    for p_in in list {
-        let p = p_in.clone()
+    let order = netsrc_pending_order(list)
+    for idx in order {
+        let p = list[idx].clone()
         if p.closed || now_ms >= p.deadline_ms {
             rtmp_wipe(mut p.conn)
             reactor.Reactor.close_handle(mut io, p.fd) ?? ()
@@ -1210,23 +1214,8 @@ priv fn netsrc_pump(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>
         }
     }
 
-    // Drain completed off-loop DNS lookups.
-    while dns.results.try_recv() is .Ok((serial, answer)) {
-        for i in 0u64..NETSRC_SLOTS {
-            if s.netsrc.slots[i].dns_serial != serial || serial == 0 { continue }
-            let host = s.netsrc.slots[i].dns_host.clone()
-            let port = s.netsrc.slots[i].dns_port
-            let secure = s.netsrc.slots[i].dns_secure
-            s.netsrc.slots[i].dns_serial = 0
-            s.netsrc.slots[i].dns_host = ""
-            if answer is .Some(ip_str) {
-                netsrc_begin_tcp(mut s.netsrc, i, mut io, mut tls, ip_str, host, port, secure, now_ms)
-            } else {
-                netsrc_schedule_retry(mut s.netsrc.slots[i], now_ms, "host lookup failed")
-            }
-        }
-    }
-
+    // Reconcile stopped or changed slots before draining DNS results so stale
+    // answers never open a connection for a previous binding.
     let specs = netsrc_enabled_specs(s.book.collection, s.ctl.setup, s.netsrc)
     for i in 0u64..NETSRC_SLOTS {
         let want = run_ok && !specs[i].id.is_empty() && (!snap_only || netsrc_snap_wants(s, specs[i].id))
@@ -1249,6 +1238,34 @@ priv fn netsrc_pump(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>
             s.netsrc.slots[i].spec = specs[i].clone()
             s.netsrc.slots[i].state = "idle"
         }
+    }
+
+    // Drain completed off-loop DNS lookups.
+    while dns.results.try_recv() is .Ok((serial, answer)) {
+        for i in 0u64..NETSRC_SLOTS {
+            if !s.netsrc.slots[i].active || s.netsrc.slots[i].dns_serial != serial || serial == 0 { continue }
+            let host = s.netsrc.slots[i].dns_host.clone()
+            let port = s.netsrc.slots[i].dns_port
+            let secure = s.netsrc.slots[i].dns_secure
+            s.netsrc.slots[i].dns_serial = 0
+            s.netsrc.slots[i].dns_host = ""
+            if covered {
+                s.netsrc.slots[i].state = "idle"
+            } else if answer is .Some(ip_str) {
+                netsrc_begin_tcp(mut s.netsrc, i, mut io, mut tls, ip_str, host, port, secure, now_ms)
+            } else {
+                let sid = s.netsrc.slots[i].spec.id.clone()
+                diag_emit(mut s, "warn", "capture", "network source host lookup failed", isocast.proto.object([
+                    ("source", isocast.proto.string(if is_safe_ident(sid, 64) { sid } else { "[source]" })),
+                    ("error_message", isocast.proto.string("host lookup failed")),
+                ]))
+                netsrc_schedule_retry(mut s.netsrc.slots[i], now_ms, "host lookup failed")
+            }
+        }
+    }
+
+    for i in 0u64..NETSRC_SLOTS {
+        if !s.netsrc.slots[i].active { continue }
         if s.netsrc.slots[i].dns_serial != 0 {
             if now_ms.saturating_sub(s.netsrc.slots[i].started_ms) >= NETSRC_CONNECT_TIMEOUT_MS {
                 s.netsrc.slots[i].dns_serial = 0
@@ -1340,16 +1357,23 @@ priv fn netsrc_event(mut s: Server, mut io: reactor.Loop, event: reactor.Event, 
                 reactor.Reactor.close_handle(mut io, conn) ?? ()
                 return true
             }
-            if s.netsrc.slots[i].pending.len() >= NETSRC_MAX_PENDING {
+            let now_ms = netsrc_now_ms()
+            netsrc_prune_pending(mut s.netsrc.slots[i], mut io, now_ms)
+            let .Some(group) = netsrc_accept_group(io, conn) else {
                 s.netsrc.slots[i].rejected += 1
                 reactor.Reactor.close_handle(mut io, conn) ?? ()
                 return true
             }
-            let now_ms = netsrc_now_ms()
+            if !netsrc_pending_allows(s.netsrc.slots[i].pending, group) {
+                s.netsrc.slots[i].rejected += 1
+                reactor.Reactor.close_handle(mut io, conn) ?? ()
+                return true
+            }
             let rc = rtmp_server_new(s.netsrc.slots[i].spec.app, netsrc_allow_hevc(s.cfg.os))
             reactor.Reactor.set_interest(mut io, conn, .Read) ?? ()
             s.netsrc.slots[i].pending.push(NetSrcPending {
-                fd: conn, conn: rc, deadline_ms: now_ms.saturating_add(NETSRC_PREAUTH_TIMEOUT_MS),
+                fd: conn, group, conn: rc,
+                deadline_ms: now_ms.saturating_add(NETSRC_PREAUTH_TIMEOUT_MS),
             })
             return true
         }
@@ -2139,52 +2163,736 @@ priv fn netsrc_collect_rtmp_query_secrets(query: str, mut out: Vec<str>) {
     }
 }
 
+priv const NETSRC_MAX_COLLECTED_SEEDS: u64 = 64
+
+priv struct NetSrcSeedCtx {
+    out: Vec<str> = [],
+    budget: isocast.remote.UrlScanBudget = isocast.remote.UrlScanBudget.new(),
+    incomplete: bool = false,
+}
+
+// Text being scanned together with optional byte-offset mapping back into the
+// original un-decoded component `root` (empty `map` means `text` is `root`).
+priv struct NetSrcMapped {
+    root: str,
+    text: str,
+    map: Vec<u64> = [],
+}
+
+priv fn netsrc_map_at(map: [u64], i: u64) -> u64 {
+    if map.is_empty() { i } else { map[i] }
+}
+
+priv fn netsrc_is_decoded_byte(map: [u64], i: u64) -> bool {
+    !map.is_empty() && i + 1 < map.len() && map[i + 1] - map[i] > 1
+}
+
+priv fn netsrc_has_decodable_ascii_pct(s: str) -> bool {
+    if !s.contains("%") { return false }
+    let i = 0u64
+    let n = s.len()
+    while i + 2 < n {
+        if s.byte(i) == '%' {
+            if hex_nibble(s.byte(i + 1)) is .Some(hi) && hex_nibble(s.byte(i + 2)) is .Some(lo) {
+                let c = (hi << 4) | lo
+                if c >= 32 && c < 127 { return true }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+// Decode one layer of printable-ASCII percent escapes in `src.text[lo..hi]`,
+// preserving each output byte's start offset in `src.root` (plus a trailing end
+// offset) so matched values keep their exact original spelling.
+priv fn netsrc_decode_once_mapped(src: NetSrcMapped, lo: u64, hi: u64) -> (str, Vec<u64>, bool) {
+    let span = hi - lo
+    let out = std.text.with_capacity(span)
+    let out_map = Vec.with_capacity<u64>(span + 1)
+    let changed = false
+    let i = lo
+    while i < hi {
+        let b = src.text.byte(i)
+        if b == '%' && i + 2 < hi {
+            if hex_nibble(src.text.byte(i + 1)) is .Some(h) && hex_nibble(src.text.byte(i + 2)) is .Some(l) {
+                let c = (h << 4) | l
+                if c >= 32 && c < 127 {
+                    out_map.push(netsrc_map_at(src.map, i))
+                    std.text.push_byte(mut out, c)
+                    changed = true
+                    i += 3
+                    continue
+                }
+            }
+        }
+        if b < 128 {
+            out_map.push(netsrc_map_at(src.map, i))
+            std.text.push_byte(mut out, b)
+            i += 1
+        } else {
+            let width = if b < 224 { 2u64 } else if b < 240 { 3u64 } else { 4u64 }
+            if i + width > hi { break }
+            for d in 0..width { out_map.push(netsrc_map_at(src.map, i + d)) }
+            out.push(src.text[i..(i + width)])
+            i += width
+        }
+    }
+    out_map.push(netsrc_map_at(src.map, i))
+    (out, out_map, changed)
+}
+
+priv fn netsrc_push_seed_exact(mut ctx: NetSrcSeedCtx, raw: str) {
+    if raw.is_empty() || is_redacted_placeholder(raw) || ctx.out.contains(raw) { return }
+    if ctx.out.len() >= NETSRC_MAX_COLLECTED_SEEDS {
+        ctx.incomplete = true
+        return
+    }
+    ctx.out.push(raw.clone())
+}
+
+priv fn netsrc_push_seed(mut ctx: NetSrcSeedCtx, raw: str) {
+    if raw.is_empty() || is_redacted_placeholder(raw) { return }
+    netsrc_push_seed_exact(mut ctx, raw)
+    if redact.starts_with_ascii_ci(raw, "bearer ") {
+        let tok = raw[7..raw.len()].trim().clone()
+        defer std.text.zeroize(mut tok)
+        if !tok.is_empty() { netsrc_push_seed_exact(mut ctx, tok) }
+    }
+    if !raw.contains("%") { return }
+    let cur = raw.clone()
+    defer std.text.zeroize(mut cur)
+    let layer = 0u64
+    while layer < isocast.remote.URL_NEST_MAX_DEPTH && cur.contains("%") {
+        let comp = std.text.with_capacity(cur.len())
+        let comp_ok = (try std.url.decode_component(cur, mut comp)).is_ok()
+        let lossy = decode_percent(cur)
+        let advanced = false
+        let next = ""
+        if comp_ok && comp != cur {
+            if !comp.is_empty() && !is_redacted_placeholder(comp) {
+                netsrc_push_seed_exact(mut ctx, comp)
+                if redact.starts_with_ascii_ci(comp, "bearer ") {
+                    let tok = comp[7..comp.len()].trim().clone()
+                    defer std.text.zeroize(mut tok)
+                    if !tok.is_empty() { netsrc_push_seed_exact(mut ctx, tok) }
+                }
+            }
+            if lossy != cur && lossy != comp && !lossy.is_empty() && !is_redacted_placeholder(lossy) {
+                netsrc_push_seed_exact(mut ctx, lossy)
+            }
+            next = comp.clone()
+            advanced = true
+        } else if lossy != cur {
+            if !lossy.is_empty() && !is_redacted_placeholder(lossy) {
+                netsrc_push_seed_exact(mut ctx, lossy)
+            }
+            next = lossy.clone()
+            advanced = true
+        }
+        std.text.zeroize(mut comp)
+        std.text.zeroize(mut lossy)
+        if !advanced { break }
+        std.text.zeroize(mut cur)
+        cur = move next
+        layer += 1
+    }
+    if netsrc_has_decodable_ascii_pct(cur) {
+        ctx.incomplete = true
+    }
+}
+
+priv fn netsrc_push_span(src: NetSrcMapped, lo: u64, hi: u64, mut ctx: NetSrcSeedCtx) {
+    if lo >= hi || hi > src.text.len() { return }
+    if !src.text.is_char_boundary(lo) || !src.text.is_char_boundary(hi) { return }
+    if !src.map.is_empty() && hi < src.map.len() {
+        let ra = src.map[lo]
+        let rb = src.map[hi]
+        if ra < rb && rb <= src.root.len() && src.root.is_char_boundary(ra) && src.root.is_char_boundary(rb) {
+            netsrc_push_seed(mut ctx, src.root[ra..rb].clone())
+        }
+    }
+    netsrc_push_seed(mut ctx, src.text[lo..hi].clone())
+}
+
+priv fn netsrc_is_all_eq(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if s.byte(i) != '=' { return false }
+    }
+    true
+}
+
+// Require a plausible `key=value` shape before splitting on a percent-decoded
+// delimiter so punctuation inside an encoded password is not split into words.
+priv fn netsrc_is_structured_kv(part: str) -> bool {
+    let .Ok(pair) = try part.split_once("=") else { return false }
+    let k = pair.before.trim()
+    let v = pair.after
+    if k.is_empty() || k.len() > 128 || v.is_empty() || netsrc_is_all_eq(v) { return false }
+    let b0 = k.byte(0)
+    if !((b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z') || b0 == '_' || b0 == '%') {
+        return false
+    }
+    for i in 0..k.len() {
+        let b = k.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '_' || b == '-' || b == '.' || b == '+' || b == '[' || b == ']' || b == '%'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn netsrc_is_sensitive_key(raw_key: str) -> bool {
+    if is_credential_param_name(raw_key) { return true }
+    if raw_key.contains("/") {
+        let tail = sv_last_slash_segment(raw_key)
+        if !tail.is_empty() && is_credential_param_name(tail) { return true }
+    }
+    if raw_key.contains(";") || raw_key.contains(",") {
+        let sub = sv_last_subdelim_segment(raw_key)
+        if !sub.is_empty() && is_credential_param_name(sub) { return true }
+    }
+    false
+}
+
+priv fn netsrc_valid_scheme_span(s: str, lo: u64, hi: u64) -> bool {
+    let n = hi - lo
+    if n < 2 || n > 12 { return false }
+    let b0 = s.byte(lo)
+    if !((b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z')) { return false }
+    for i in (lo + 1)..hi {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '+' || b == '-' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn netsrc_push_userinfo_span(src: NetSrcMapped, lo: u64, hi: u64, mut ctx: NetSrcSeedCtx) {
+    if lo >= hi { return }
+    netsrc_push_span(src, lo, hi, mut ctx)
+    let i = lo
+    while i < hi {
+        if src.text.byte(i) == ':' {
+            if i + 1 < hi { netsrc_push_span(src, i + 1, hi, mut ctx) }
+            return
+        }
+        i += 1
+    }
+    if src.text[lo..hi].contains("%") {
+        let (dec, dec_map, ch) = netsrc_decode_once_mapped(src, lo, hi)
+        if ch {
+            let child = NetSrcMapped { root: src.root.clone(), text: dec, map: dec_map }
+            let j = 0u64
+            while j < child.text.len() {
+                if child.text.byte(j) == ':' {
+                    if j + 1 < child.text.len() {
+                        netsrc_push_span(child, j + 1, child.text.len(), mut ctx)
+                    }
+                    break
+                }
+                j += 1
+            }
+            std.text.zeroize(mut child.text)
+        } else {
+            std.text.zeroize(mut dec)
+        }
+    }
+}
+
+priv fn netsrc_scan_authority_userinfo(src: NetSrcMapped, lo: u64, hi: u64, mut ctx: NetSrcSeedCtx) {
+    let last_at: Option<u64> = .None
+    let last_pct40: Option<u64> = .None
+    let i = lo
+    while i < hi {
+        let b = src.text.byte(i)
+        if b == '@' {
+            last_at = .Some(i)
+        } else if b == '%' && i + 2 < hi && src.text.byte(i + 1) == '4' && src.text.byte(i + 2) == '0' {
+            last_pct40 = .Some(i)
+        }
+        i += 1
+    }
+    if last_at is .Some(at) && (last_pct40 is .None || at > (last_pct40 ?? 0)) {
+        netsrc_push_userinfo_span(src, lo, at, mut ctx)
+    } else if last_pct40 is .Some(p) {
+        netsrc_push_userinfo_span(src, lo, p, mut ctx)
+    }
+}
+
+priv fn netsrc_scan_url_span(src: NetSrcMapped, lo: u64, hi: u64, depth: u64, mut ctx: NetSrcSeedCtx) {
+    if lo >= hi { return }
+    let scheme = ""
+    let rest_lo = lo
+    let scheme_rel = false
+    if hi - lo >= 2 && src.text.byte(lo) == '/' && src.text.byte(lo + 1) == '/' {
+        scheme_rel = true
+        rest_lo = lo + 2
+    } else if (try src.text[lo..hi].find("://")) is .Ok(rel) && netsrc_valid_scheme_span(src.text, lo, lo + rel) {
+        scheme = std.text.ascii_lower_str(src.text[lo..(lo + rel)].clone())
+        rest_lo = lo + rel + 3
+    } else {
+        return
+    }
+    let is_srt = scheme == "srt"
+    let hash_pos = hi
+    if !is_srt {
+        let k = rest_lo
+        while k < hi {
+            if src.text.byte(k) == '#' { hash_pos = k; break }
+            k += 1
+        }
+    }
+    let q_pos = hash_pos
+    let k = rest_lo
+    while k < hash_pos {
+        if src.text.byte(k) == '?' { q_pos = k; break }
+        k += 1
+    }
+    let special = scheme_rel || is_special_scheme(scheme)
+    let auth_lo = rest_lo
+    if special {
+        while auth_lo < q_pos && (src.text.byte(auth_lo) == '/' || src.text.byte(auth_lo) == '\\') {
+            auth_lo += 1
+        }
+    }
+    let auth_hi = auth_lo
+    while auth_hi < q_pos {
+        let b = src.text.byte(auth_hi)
+        if b == '/' || (special && b == '\\') { break }
+        auth_hi += 1
+    }
+    if auth_hi > auth_lo {
+        netsrc_scan_authority_userinfo(src, auth_lo, auth_hi, mut ctx)
+    }
+    if scheme != "file" && auth_hi < q_pos {
+        netsrc_scan_path(src, auth_hi, q_pos, depth, mut ctx)
+    }
+    if q_pos < hash_pos {
+        netsrc_scan_params(src, q_pos + 1, hash_pos, depth, mut ctx)
+    }
+    if hash_pos < hi {
+        netsrc_scan_fragment(src, hash_pos + 1, hi, depth, mut ctx)
+    }
+}
+
+priv fn netsrc_scan_embedded_urls(src: NetSrcMapped, lo: u64, hi: u64, depth: u64, mut ctx: NetSrcSeedCtx) {
+    let i = lo
+    while i < hi {
+        let rel = src.text[i..hi].find("://") ?? break
+        if !ctx.budget.take_item() { ctx.incomplete = true; return }
+        let found = i + rel
+        let s = found
+        while s > lo {
+            let b = src.text.byte(s - 1)
+            let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+                || b == '+' || b == '-' || b == '.'
+            if !ok { break }
+            s -= 1
+        }
+        if netsrc_valid_scheme_span(src.text, s, found) {
+            let end = found + 3
+            while end < hi {
+                let b = src.text.byte(end)
+                if b <= 32 || b == 127 || b == '<' || b == '>' || b == '"' { break }
+                end += 1
+            }
+            if depth >= isocast.remote.URL_NEST_MAX_DEPTH || !ctx.budget.take_nest(end - s) {
+                ctx.incomplete = true
+                return
+            }
+            netsrc_scan_url_span(src, s, end, depth + 1, mut ctx)
+            i = end
+        } else {
+            i = found + 3
+        }
+    }
+}
+
+priv fn netsrc_scan_decoded_once(src: NetSrcMapped, lo: u64, hi: u64, owner_sensitive: bool,
+    depth: u64, mut ctx: NetSrcSeedCtx) {
+    if depth >= isocast.remote.URL_NEST_MAX_DEPTH || !ctx.budget.take_nest(hi - lo) {
+        ctx.incomplete = true
+        return
+    }
+    let (dec, dec_map, ch) = netsrc_decode_once_mapped(src, lo, hi)
+    if ch && dec != src.text[lo..hi] {
+        let child = NetSrcMapped { root: src.root.clone(), text: dec, map: dec_map }
+        let clen = child.text.len()
+        netsrc_scan_value(child, 0, clen, owner_sensitive, depth + 1, mut ctx)
+        std.text.zeroize(mut child.text)
+    } else {
+        std.text.zeroize(mut dec)
+    }
+}
+
+priv fn netsrc_scan_param_item(src: NetSrcMapped, lo: u64, hi: u64, depth: u64, mut ctx: NetSrcSeedCtx) {
+    if lo >= hi { return }
+    let item = src.text[lo..hi]
+    if is_redacted_placeholder(item) { return }
+    let eq = lo
+    while eq < hi && src.text.byte(eq) != '=' { eq += 1 }
+    if eq >= hi {
+        netsrc_scan_value(src, lo, hi, false, depth, mut ctx)
+        return
+    }
+    let key = src.text[lo..eq].clone()
+    if key.contains("://") || key.trim().starts_with("//") {
+        netsrc_scan_value(src, lo, hi, false, depth, mut ctx)
+    } else if key.contains("%") && isocast.remote.has_encoded_url_delimiter(key) {
+        netsrc_scan_decoded_once(src, lo, hi, false, depth, mut ctx)
+    }
+    let val_lo = eq + 1
+    if val_lo >= hi || is_redacted_placeholder(src.text[val_lo..hi]) { return }
+    if netsrc_is_sensitive_key(key) {
+        netsrc_push_span(src, val_lo, hi, mut ctx)
+        netsrc_scan_value(src, val_lo, hi, true, depth, mut ctx)
+    } else {
+        netsrc_scan_value(src, val_lo, hi, false, depth, mut ctx)
+    }
+}
+
+priv fn netsrc_should_split_subdelim(src: NetSrcMapped, pos: u64, hi: u64) -> bool {
+    if !netsrc_is_decoded_byte(src.map, pos) { return true }
+    let next_lo = pos + 1
+    let next_hi = next_lo
+    while next_hi < hi && src.text.byte(next_hi) != ';' && src.text.byte(next_hi) != ',' {
+        next_hi += 1
+    }
+    netsrc_is_structured_kv(src.text[next_lo..next_hi])
+}
+
+priv fn netsrc_scan_subparams(src: NetSrcMapped, lo: u64, hi: u64, owner_sensitive: bool,
+    depth: u64, mut ctx: NetSrcSeedCtx) {
+    let i = lo
+    let first = true
+    while i < hi {
+        if !ctx.budget.take_item() { ctx.incomplete = true; return }
+        let start = i
+        while i < hi {
+            let b = src.text.byte(i)
+            if (b == ';' || b == ',') && netsrc_should_split_subdelim(src, i, hi) { break }
+            i += 1
+        }
+        if start < i {
+            if first && owner_sensitive && i < hi {
+                netsrc_push_span(src, start, i, mut ctx)
+            }
+            if !(first && i == hi && !src.text[start..i].contains("=")) {
+                netsrc_scan_param_item(src, start, i, depth, mut ctx)
+            }
+        }
+        first = false
+        if i < hi { i += 1 }
+    }
+}
+
+priv fn netsrc_should_split_amp(src: NetSrcMapped, pos: u64, hi: u64) -> bool {
+    if !netsrc_is_decoded_byte(src.map, pos) { return true }
+    let next_lo = pos + 1
+    let next_hi = next_lo
+    while next_hi < hi && src.text.byte(next_hi) != '&' { next_hi += 1 }
+    netsrc_is_structured_kv(src.text[next_lo..next_hi])
+}
+
+priv fn netsrc_scan_params(src: NetSrcMapped, lo: u64, hi: u64, depth: u64, mut ctx: NetSrcSeedCtx) {
+    let i = lo
+    while i < hi {
+        if !ctx.budget.take_item() { ctx.incomplete = true; return }
+        let start = i
+        while i < hi {
+            if src.text.byte(i) == '&' && netsrc_should_split_amp(src, i, hi) { break }
+            i += 1
+        }
+        if start < i {
+            netsrc_scan_param_item(src, start, i, depth, mut ctx)
+        }
+        if i < hi { i += 1 }
+    }
+}
+
+priv fn netsrc_scan_path(src: NetSrcMapped, lo: u64, hi: u64, depth: u64, mut ctx: NetSrcSeedCtx) {
+    if lo >= hi { return }
+    if src.text[lo..hi].contains("://") {
+        netsrc_scan_embedded_urls(src, lo, hi, depth, mut ctx)
+    }
+    let i = lo
+    while i < hi {
+        if !ctx.budget.take_item() { ctx.incomplete = true; return }
+        let start = i
+        while i < hi && src.text.byte(i) != '/' { i += 1 }
+        if start < i {
+            let seg = src.text[start..i]
+            if !is_redacted_placeholder(seg) {
+                if seg.contains(";") || seg.contains(",") {
+                    netsrc_scan_subparams(src, start, i, false, depth, mut ctx)
+                } else if seg.contains("=") {
+                    netsrc_scan_param_item(src, start, i, depth, mut ctx)
+                } else if seg.contains("%") && isocast.remote.has_encoded_url_delimiter(seg) {
+                    netsrc_scan_decoded_once(src, start, i, false, depth, mut ctx)
+                }
+            }
+        }
+        if i < hi { i += 1 }
+    }
+}
+
+priv fn netsrc_scan_fragment(src: NetSrcMapped, lo: u64, hi: u64, depth: u64, mut ctx: NetSrcSeedCtx) {
+    if lo >= hi || is_redacted_placeholder(src.text[lo..hi]) { return }
+    let h = lo
+    while h < hi && src.text.byte(h) != '#' { h += 1 }
+    if h < hi {
+        if depth >= isocast.remote.URL_NEST_MAX_DEPTH || !ctx.budget.take_nest(hi - lo) {
+            ctx.incomplete = true
+            return
+        }
+        netsrc_scan_fragment(src, lo, h, depth + 1, mut ctx)
+        netsrc_scan_fragment(src, h + 1, hi, depth + 1, mut ctx)
+        return
+    }
+    let q = lo
+    while q < hi && src.text.byte(q) != '?' { q += 1 }
+    if q < hi {
+        netsrc_scan_fragment(src, lo, q, depth, mut ctx)
+        netsrc_scan_params(src, q + 1, hi, depth, mut ctx)
+        return
+    }
+    let s = src.text[lo..hi]
+    if s.contains("=") || s.contains("&") || s.contains(";") || s.contains(",") {
+        netsrc_scan_params(src, lo, hi, depth, mut ctx)
+    } else if s.contains("://") || s.trim().starts_with("//") {
+        netsrc_scan_value(src, lo, hi, false, depth, mut ctx)
+    } else if s.contains("/") {
+        netsrc_scan_path(src, lo, hi, depth, mut ctx)
+    } else if s.contains("%") && isocast.remote.has_encoded_url_delimiter(s) {
+        netsrc_scan_decoded_once(src, lo, hi, false, depth, mut ctx)
+    }
+}
+
+priv fn netsrc_has_split_amp(src: NetSrcMapped, lo: u64, hi: u64) -> bool {
+    let i = lo
+    while i < hi {
+        if src.text.byte(i) == '&' && netsrc_should_split_amp(src, i, hi) { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn netsrc_has_split_subdelim(src: NetSrcMapped, lo: u64, hi: u64) -> bool {
+    let i = lo
+    while i < hi {
+        let b = src.text.byte(i)
+        if (b == ';' || b == ',') && netsrc_should_split_subdelim(src, i, hi) { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn netsrc_scan_value(src: NetSrcMapped, lo: u64, hi: u64, owner_sensitive: bool,
+    depth: u64, mut ctx: NetSrcSeedCtx) {
+    if lo >= hi { return }
+    let tlo = lo
+    let thi = hi
+    while tlo < thi && (src.text.byte(tlo) <= 32 || src.text.byte(tlo) == 127) { tlo += 1 }
+    while thi > tlo && (src.text.byte(thi - 1) <= 32 || src.text.byte(thi - 1) == 127) { thi -= 1 }
+    if tlo >= thi { return }
+    let s = src.text[tlo..thi]
+    if is_redacted_placeholder(s) { return }
+    let has_scheme_sep = s.contains("://")
+    let has_rel_auth = thi - tlo >= 2 && src.text.byte(tlo) == '/' && src.text.byte(tlo + 1) == '/'
+    let has_q = s.contains("?")
+    let has_h = s.contains("#")
+    let has_amp = s.contains("&") && netsrc_has_split_amp(src, tlo, thi)
+    let has_sub = (s.contains(";") || s.contains(",")) && netsrc_has_split_subdelim(src, tlo, thi)
+    let has_eq = s.contains("=")
+    let has_slash = s.contains("/")
+    let has_enc_delim = s.contains("%") && isocast.remote.has_encoded_url_delimiter(s)
+    if !has_scheme_sep && !has_rel_auth && !has_q && !has_h && !has_amp
+        && !has_sub && !has_eq && !has_enc_delim {
+        return
+    }
+    let checked_whole = false
+    if has_scheme_sep {
+        if (try s.find("://")) is .Ok(rel) && netsrc_valid_scheme_span(src.text, tlo, tlo + rel) {
+            if depth >= isocast.remote.URL_NEST_MAX_DEPTH || !ctx.budget.take_nest(thi - tlo) {
+                ctx.incomplete = true
+                return
+            }
+            netsrc_scan_url_span(src, tlo, thi, depth + 1, mut ctx)
+            checked_whole = true
+        } else {
+            netsrc_scan_embedded_urls(src, tlo, thi, depth, mut ctx)
+        }
+    } else if has_rel_auth {
+        if depth >= isocast.remote.URL_NEST_MAX_DEPTH || !ctx.budget.take_nest(thi - tlo) {
+            ctx.incomplete = true
+            return
+        }
+        netsrc_scan_url_span(src, tlo, thi, depth + 1, mut ctx)
+        checked_whole = true
+    }
+    if !checked_whole {
+        if has_q || has_h {
+            if depth >= isocast.remote.URL_NEST_MAX_DEPTH || !ctx.budget.take_nest(thi - tlo) {
+                ctx.incomplete = true
+                return
+            }
+            let hash_pos = tlo
+            while hash_pos < thi && src.text.byte(hash_pos) != '#' { hash_pos += 1 }
+            let q_pos = tlo
+            while q_pos < hash_pos && src.text.byte(q_pos) != '?' { q_pos += 1 }
+            if q_pos > tlo {
+                netsrc_scan_path(src, tlo, q_pos, depth + 1, mut ctx)
+                let rp = src.text[tlo..q_pos]
+                if rp.contains("/") && (rp.contains(";") || rp.contains(",")) {
+                    netsrc_scan_subparams(src, tlo, q_pos, false, depth + 1, mut ctx)
+                }
+            }
+            if q_pos < hash_pos {
+                netsrc_scan_params(src, q_pos + 1, hash_pos, depth + 1, mut ctx)
+            }
+            if hash_pos < thi {
+                netsrc_scan_fragment(src, hash_pos + 1, thi, depth + 1, mut ctx)
+            }
+        } else if has_amp {
+            if depth >= isocast.remote.URL_NEST_MAX_DEPTH || !ctx.budget.take_nest(thi - tlo) {
+                ctx.incomplete = true
+                return
+            }
+            if owner_sensitive {
+                let a = tlo
+                while a < thi {
+                    if src.text.byte(a) == '&' && netsrc_should_split_amp(src, a, thi) { break }
+                    a += 1
+                }
+                if a > tlo && a < thi { netsrc_push_span(src, tlo, a, mut ctx) }
+            }
+            netsrc_scan_params(src, tlo, thi, depth + 1, mut ctx)
+        } else if has_sub {
+            if depth >= isocast.remote.URL_NEST_MAX_DEPTH {
+                ctx.incomplete = true
+                return
+            }
+            netsrc_scan_subparams(src, tlo, thi, owner_sensitive, depth + 1, mut ctx)
+            if has_slash {
+                netsrc_scan_path(src, tlo, thi, depth + 1, mut ctx)
+            }
+        } else if has_eq {
+            if has_slash {
+                if depth >= isocast.remote.URL_NEST_MAX_DEPTH || !ctx.budget.take_nest(thi - tlo) {
+                    ctx.incomplete = true
+                    return
+                }
+                netsrc_scan_path(src, tlo, thi, depth + 1, mut ctx)
+            } else if !netsrc_is_all_eq(s) {
+                if depth >= isocast.remote.URL_NEST_MAX_DEPTH || !ctx.budget.take_nest(thi - tlo) {
+                    ctx.incomplete = true
+                    return
+                }
+                netsrc_scan_param_item(src, tlo, thi, depth + 1, mut ctx)
+            }
+        }
+    }
+    if has_enc_delim {
+        netsrc_scan_decoded_once(src, tlo, thi, owner_sensitive, depth, mut ctx)
+    }
+}
+
+priv fn netsrc_url_may_carry_credentials(url: str) -> bool {
+    url.contains("@") || url.contains("?") || url.contains("#")
+        || url.contains("=") || url.contains("%") || url.contains(";") || url.contains(",")
+}
+
 // Extract effective inline credentials from an RTMP(S) or RTSP(S) source URL
-// (RTMP play name, non-allowlisted RTMP query items/values, RTSP credential
-// query values) for bug-report seeding and rotation pinning.
-priv fn netsrc_inline_url_secrets(kind: str, url: str) -> Vec<str> {
-    let out: Vec<str> = []
-    if url.is_empty() { return out }
+// (retaining existing RTMP play-name/query and top-level RTSP seeding, plus one
+// bounded scan over path/query components, decoded nested values, and literal
+// or encoded sub-parameters), and report whether inspection stopped early.
+priv fn netsrc_inline_url_secrets_checked(kind: str, url: str) -> (Vec<str>, bool) {
+    let ctx = NetSrcSeedCtx {}
+    if url.is_empty() || !is_netsrc_kind(kind) { return (ctx.out, false) }
     if kind == "rtmp" {
-        let .Some((ep, play)) = netsrc_rtmp_split_url(url) else { return out }
+        let .Some((ep, play)) = netsrc_rtmp_split_url(url) else {
+            return (ctx.out, netsrc_url_may_carry_credentials(url))
+        }
         if !play.is_empty() {
-            netsrc_push_inline_token(mut out, play)
+            netsrc_push_inline_token(mut ctx.out, play)
             if (try play.split_once("?")) is .Ok(qp) {
-                netsrc_push_inline_token(mut out, qp.before)
-                for seg in qp.before.split("/") { netsrc_push_inline_token(mut out, seg) }
-                netsrc_collect_rtmp_query_secrets(qp.after, mut out)
+                netsrc_push_inline_token(mut ctx.out, qp.before)
+                for seg in qp.before.split("/") { netsrc_push_inline_token(mut ctx.out, seg) }
+                netsrc_collect_rtmp_query_secrets(qp.after, mut ctx.out)
             } else {
-                for seg in play.split("/") { netsrc_push_inline_token(mut out, seg) }
+                for seg in play.split("/") { netsrc_push_inline_token(mut ctx.out, seg) }
             }
         } else if (try ep.app.split_once("?")) is .Ok(qp) {
-            netsrc_collect_rtmp_query_secrets(qp.after, mut out)
+            netsrc_collect_rtmp_query_secrets(qp.after, mut ctx.out)
         }
-        return out
+        if (try std.url.parse_view(url)) is .Ok(uv) {
+            let p = uv.path.to_owned()
+            if !p.is_empty() {
+                let pm = NetSrcMapped { root: p.clone(), text: p }
+                netsrc_scan_path(pm, 0, pm.text.len(), 0, mut ctx)
+            }
+            if uv.query is .Some(qv) {
+                let q = qv.to_owned()
+                if !q.is_empty() {
+                    let qm = NetSrcMapped { root: q.clone(), text: q }
+                    netsrc_scan_params(qm, 0, qm.text.len(), 0, mut ctx)
+                }
+            }
+        }
+        return (ctx.out, ctx.incomplete)
     }
     if kind == "rtsp" {
-        if (try rtsp.parse_url(url)) is .Ok(u) && u.query is .Some(q) {
+        let .Ok(u) = try rtsp.parse_url(url) else {
+            return (ctx.out, netsrc_url_may_carry_credentials(url))
+        }
+        if (try std.url.parse_view(url)) is .Ok(uv) && !uv.userinfo.is_empty() {
+            let ui = uv.userinfo.to_owned()
+            let um = NetSrcMapped { root: ui.clone(), text: ui }
+            netsrc_push_userinfo_span(um, 0, um.text.len(), mut ctx)
+            std.text.zeroize(mut um.root)
+            std.text.zeroize(mut um.text)
+        }
+        if u.query is .Some(q) {
             for item in q.split("&") {
                 if (try item.split_once("=")) is .Ok(pair) {
                     if is_credential_param(pair.before, pair.after) {
-                        netsrc_push_inline_token(mut out, pair.after)
+                        netsrc_push_inline_token(mut ctx.out, pair.after)
                     }
                 }
-                netsrc_collect_subparam_secrets(item, false, mut out)
+                netsrc_collect_subparam_secrets(item, false, mut ctx.out)
             }
+            let qm = NetSrcMapped { root: q.clone(), text: q }
+            netsrc_scan_params(qm, 0, qm.text.len(), 0, mut ctx)
+        }
+        if !u.path.is_empty() {
+            let pm = NetSrcMapped { root: u.path.clone(), text: u.path }
+            netsrc_scan_path(pm, 0, pm.text.len(), 0, mut ctx)
         }
     }
-    out
+    (ctx.out, ctx.incomplete)
+}
+
+priv fn netsrc_inline_url_secrets(kind: str, url: str) -> Vec<str> {
+    let (toks, _) = netsrc_inline_url_secrets_checked(kind, url)
+    toks
 }
 
 priv fn netsrc_pin_inline_url(mut pins: CredentialPins, account: str, kind: str, url: str) {
-    if account.is_empty() || url.is_empty() { return }
-    let toks = netsrc_inline_url_secrets(kind, url)
+    if url.is_empty() { return }
+    let (toks, incomplete) = netsrc_inline_url_secrets_checked(kind, url)
     defer wipe_str_vec(mut toks)
-    if toks.len() > NETSRC_MAX_INLINE_PINS {
+    if incomplete || toks.len() > NETSRC_MAX_INLINE_PINS {
         pins.overflow = true
+    }
+    if account.is_empty() {
+        if !toks.is_empty() { pins.overflow = true }
         return
     }
-    for i in 0..toks.len() {
+    let count = std.num.min(toks.len(), NETSRC_MAX_INLINE_PINS)
+    for i in 0..count {
         pin_credential(mut pins, "$account:in$i", toks[i])
     }
 }
@@ -2208,15 +2916,22 @@ priv fn netsrc_pin_changed_inline(mut pins: CredentialPins, before_col: str, bef
     }
 }
 
+priv fn netsrc_seed_inline_url(kind: str, url: str, mut rs: ReportSecrets) {
+    if url.is_empty() { return }
+    let (toks, incomplete) = netsrc_inline_url_secrets_checked(kind, url)
+    defer wipe_str_vec(mut toks)
+    for t in toks { push_report_seed(mut rs, t) }
+    if incomplete {
+        mark_incomplete(mut rs, "network source URL could not be completely inspected for credentials")
+    }
+}
+
 priv fn netsrc_seed_doc_inline(doc: std.json.Value, mut rs: ReportSecrets) {
     for row in isocast.proto.items(isocast.proto.get(doc, "sources")) {
         let kind = isocast.proto.text(row, "kind", "")
         if !is_netsrc_kind(kind) { continue }
         let url = isocast.proto.text(row, "url", "")
-        if url.is_empty() { continue }
-        let toks = netsrc_inline_url_secrets(kind, url)
-        for t in toks { push_report_seed(mut rs, t) }
-        wipe_str_vec(mut toks)
+        netsrc_seed_inline_url(kind, url, mut rs)
     }
 }
 
@@ -2226,9 +2941,7 @@ priv fn netsrc_collect_report_secrets(s: Server, mut rs: ReportSecrets) needs { 
             netsrc_push_report_secret(mut rs, s.netsrc.slots[i].spec.kind, s.netsrc.slots[i].cred.expose())
         }
         if s.netsrc.slots[i].active && !s.netsrc.slots[i].spec.url.is_empty() {
-            let toks = netsrc_inline_url_secrets(s.netsrc.slots[i].spec.kind, s.netsrc.slots[i].spec.url)
-            for t in toks { push_report_seed(mut rs, t) }
-            wipe_str_vec(mut toks)
+            netsrc_seed_inline_url(s.netsrc.slots[i].spec.kind, s.netsrc.slots[i].spec.url, mut rs)
         }
     }
     let accounts: Vec<(str, str)> = []
@@ -2375,6 +3088,145 @@ test "netsrc backoff, bitrate, staleness, account binding and RTMP path redactio
     assert rtsp_sub.contains("mango%2Bquartz") && rtsp_sub.contains("mango+quartz")
     assert rtsp_sub.contains("amber") && rtsp_sub.contains("jade")
     assert !rtsp_sub.contains("weekday")
+}
+
+test "netsrc inline URL collector extracts nested, matrix, and encoded credentials cleanly" {
+    let cases: Vec<(str, str, str)> = [
+        ("rtsp", "rtsp://192.0.2.1:554/live?token=AlphaCamKey1", "AlphaCamKey1"),
+        ("rtsp", "rtsp://192.0.2.1:554/live?x=ok;token=BravoCamKey2", "BravoCamKey2"),
+        ("rtsp", "rtsp://192.0.2.1:554/live?next=%2Fview%3Ftoken%3DCharlieCamKey3", "CharlieCamKey3"),
+        ("rtsp", "rtsp://192.0.2.1:554/live;token=DeltaCamKey4", "DeltaCamKey4"),
+        ("rtsp", "rtsp://192.0.2.1:554/live?x=ok%3Btoken%3DEchoCamKey5", "EchoCamKey5"),
+        ("rtsp", "rtsp://192.0.2.1:554/live%3Btoken%3DFoxtrotCamKey6", "FoxtrotCamKey6"),
+        ("rtsp", "rtsp://192.0.2.1:554/token=GolfCamKey7", "GolfCamKey7"),
+        ("rtsp", "rtsp://192.0.2.1:554/live?tok%65n=HotelCamKey8", "HotelCamKey8"),
+        ("rtsp", "rtsp://192.0.2.1:554/live?to%09ken=IndiaCamKey9", "IndiaCamKey9"),
+        ("rtsp", "rtsp://192.0.2.1:554/live?token%3DJulietCamKey10", "JulietCamKey10"),
+        ("rtsp", "rtsp://192.0.2.1:554/live?next=%2Fview%23access_token%3DKiloCamKey11", "KiloCamKey11"),
+        ("rtsp", "rtsp://192.0.2.1:554/live?next=%252Fview%253Ftoken%253DLimaCamKey12", "LimaCamKey12"),
+        ("rtsp", "rtsp://192.0.2.1:554/live?next=rtsp%3A%2F%2Fviewer%3AMikeCamKey13%40192.0.2.2%2Fs", "MikeCamKey13"),
+        ("rtsp", "rtsp://192.0.2.1:554/live?next=//viewer:NovCamKey14@192.0.2.2/s", "NovCamKey14"),
+        ("rtsp", "rtsp://192.0.2.1:554/live?next=http%3A//viewer:OscarCamKey15@192.0.2.2/?a=1", "OscarCamKey15"),
+        ("rtsp", "rtsp://192.0.2.1:554/live?auth=Bearer%20PapaCamKey16", "PapaCamKey16"),
+        ("rtsp", "rtsp://192.0.2.1:554/live?token=SierraCamKey19%3Bextra%3D1", "SierraCamKey19"),
+        ("rtsp", "rtsp://192.0.2.1/live_main;token=CamDialPath7", "CamDialPath7"),
+        ("rtsp", "rtsp://192.0.2.1/live?next=/view;token=CamDialRel7?mode=main", "CamDialRel7"),
+        ("rtsp", "rtsp://192.0.2.1/live?next=%2Fview%3Btoken%3DCamDialEnc7%3Fmode%3Dmain", "CamDialEnc7"),
+        ("rtmp", "rtmp://192.0.2.1/live/cam?next=%2Fview%3Ftoken%3DTangoCamKey20", "TangoCamKey20"),
+        ("rtmp", "rtmp://192.0.2.1/live;token=UniformCamKey21", "UniformCamKey21"),
+    ]
+    for c in cases {
+        let (toks, inc) = netsrc_inline_url_secrets_checked(c.0, c.1)
+        assert !inc && toks.contains(c.2)
+    }
+
+    // Daemon-only sensitive key suffixes remain covered in literal and encoded sub-parameters.
+    let (sdp_lit, sdp_lit_inc) = netsrc_inline_url_secrets_checked("rtsp",
+        "rtsp://192.0.2.1/live?token=FirstValue9;camera_sdp=SecondValue8")
+    assert !sdp_lit_inc && sdp_lit.contains("FirstValue9") && sdp_lit.contains("SecondValue8")
+    let (sdp_enc, sdp_enc_inc) = netsrc_inline_url_secrets_checked("rtsp",
+        "rtsp://192.0.2.1/live?next=%2Fview%3Ftoken%3DFirstValue9%3Bcamera_sdp%3DSecondValue8")
+    assert !sdp_enc_inc && sdp_enc.contains("FirstValue9") && sdp_enc.contains("SecondValue8")
+
+    // Exact raw percent-encoded spelling is preserved alongside decoded layers.
+    let (raw_enc, raw_enc_inc) = netsrc_inline_url_secrets_checked("rtsp",
+        "rtsp://192.0.2.1/live?next=%2Fview%3Ftoken%3DQz8%2DCamDial7")
+    assert !raw_enc_inc && raw_enc.contains("Qz8%2DCamDial7") && raw_enc.contains("Qz8-CamDial7")
+    let (dbl_enc, dbl_enc_inc) = netsrc_inline_url_secrets_checked("rtsp",
+        "rtsp://192.0.2.1/live?next=%252Fview%253Ftoken%253DQz8%252DCamDial7")
+    assert !dbl_enc_inc && dbl_enc.contains("Qz8%252DCamDial7") && dbl_enc.contains("Qz8%2DCamDial7") && dbl_enc.contains("Qz8-CamDial7")
+
+    // Encoded punctuation inside a password is not split unless a structured key=value follows.
+    for pw_url in [
+        "rtsp://192.0.2.1/live?password=camera%2C8uF3mG7",
+        "rtsp://192.0.2.1/live?password=camera%3B8uF3mG7",
+        "rtsp://192.0.2.1/live?password=camera%268uF3mG7",
+        "rtsp://192.0.2.1/live?password=camera%2Cabc%3D%3D",
+        "rtsp://192.0.2.1/live?x=ok%3Bpassword%3Dcamera%2C8uF3mG7",
+        "rtsp://192.0.2.1/live?next=%2Fview%3Fpassword%3Dcamera%2C8uF3mG7",
+    ] {
+        let (pw_toks, pw_inc) = netsrc_inline_url_secrets_checked("rtsp", pw_url)
+        assert !pw_inc && !pw_toks.contains("camera") && !pw_toks.is_empty()
+    }
+    let (pw_exact, _) = netsrc_inline_url_secrets_checked("rtsp", "rtsp://192.0.2.1/live?password=camera%2C8uF3mG7")
+    assert pw_exact.contains("camera%2C8uF3mG7") && pw_exact.contains("camera,8uF3mG7")
+
+    // Nested SRT URLs seed only sensitive keys, never public option values.
+    let (srt_toks, srt_inc) = netsrc_inline_url_secrets_checked("rtsp",
+        "rtsp://192.0.2.1/live?next=srt%3A%2F%2F192.0.2.2%3A9000%3Ftranstype%3Dlive%26tsbpdmode%3Dtrue%26passphrase%3DRomeoCamKey18")
+    assert !srt_inc && srt_toks.contains("RomeoCamKey18")
+    assert !srt_toks.contains("live") && !srt_toks.contains("true")
+
+    // Multiple credentials are collected without stopping early; ordinary URLs stay empty.
+    let (multi, multi_inc) = netsrc_inline_url_secrets_checked("rtsp",
+        "rtsp://192.0.2.1:554/live;token=FirstKey11/sub;sig=SecondKey22?next=%2Fview%3Ftoken%3DThirdKey33%26sig%3DFourthKey44%23refresh_token%3DFifthKey55&x=weekday%3Bkey%3DSixthKey66")
+    assert !multi_inc
+    for want in ["FirstKey11", "SecondKey22", "ThirdKey33", "FourthKey44", "FifthKey55", "SixthKey66"] {
+        assert multi.contains(want)
+    }
+    assert !multi.contains("weekday") && !multi.contains("view") && !multi.contains("live")
+    for plain_url in [
+        "rtsp://192.0.2.1:554/Streaming/Channels/101",
+        "rtsp://192.0.2.1:554/cam/realmonitor?channel=1&subtype=0",
+        "rtsp://192.0.2.1:554/live?token=[redacted]&mode=main",
+    ] {
+        let (pt, pi) = netsrc_inline_url_secrets_checked("rtsp", plain_url)
+        assert !pi && pt.is_empty()
+    }
+
+    // Userinfo plus path matrix credential are both collected when present.
+    let (ui, ui_inc) = netsrc_inline_url_secrets_checked("rtsp",
+        "rtsp://viewer:p%40ssWord1@192.0.2.1:554/live;token=MatrixKey99")
+    assert !ui_inc && ui.contains("p@ssWord1") && ui.contains("p%40ssWord1") && ui.contains("MatrixKey99")
+
+    // Accept the same URL lengths as rtsp.parse_url (up to 8192 bytes); fail closed past it.
+    let ok_long = "rtsp://192.0.2.1:554/live?pad="
+    for _ in 0..6000 { ok_long.push("a") }
+    ok_long.push("&next=%2Fview%3Ftoken%3DLongValidKey1")
+    assert ok_long.len() > 4096 && ok_long.len() <= 8192
+    let (lt, li) = netsrc_inline_url_secrets_checked("rtsp", ok_long)
+    assert !li && lt.contains("LongValidKey1")
+
+    let too_long = "rtsp://192.0.2.1:554/live?pad="
+    for _ in 0..8200 { too_long.push("a") }
+    too_long.push("&token=TooLongKey2")
+    for bad in [
+        "rtsp://192.0.2.1:554/live?next=/1?next=/2?next=/3?next=/4?next=/5?token=DeepKey1",
+        "rtsp://192.0.2.1:554/live?next=%25252525253Ftoken%25252525253DDeepKey2",
+        "rtsp://192.0.2.1:badport/live?token=BadPortKey3",
+        too_long,
+    ] {
+        let (_, inc) = netsrc_inline_url_secrets_checked("rtsp", bad)
+        assert inc
+        let rs = ReportSecrets {}
+        defer wipe_report_secrets(mut rs)
+        netsrc_seed_inline_url("rtsp", bad, mut rs)
+        assert rs.incomplete
+        let pins = CredentialPins {}
+        defer wipe_pins(mut pins)
+        netsrc_pin_inline_url(mut pins, "netsrc.v1:test", "rtsp", bad)
+        assert pins.overflow
+    }
+
+    // Replaced URLs (including live_ matrix, nested relative matrix, and raw encoded spelling)
+    // remain pinned for report scrubbing across rotation without scrubbing ordinary words.
+    let before = std.json.Value.parse(r#"{"sources":[{"id":"c1","kind":"rtsp","url":"rtsp://192.0.2.1/live_main;token=RotDialPath7"},{"id":"c2","kind":"rtsp","url":"rtsp://192.0.2.2/live?next=/view;token=RotDialRel7?mode=main"},{"id":"c3","kind":"rtsp","url":"rtsp://192.0.2.3/live?next=%2Fview%3Ftoken%3DQz8%2DCamDial7"},{"id":"c4","kind":"rtsp","url":"rtsp://192.0.2.4/live?password=camera%2C8uF3mG7"}]}"#)?
+    let after = std.json.Value.parse(r#"{"sources":[{"id":"c1","kind":"rtsp","url":"rtsp://192.0.2.1/off"},{"id":"c2","kind":"rtsp","url":"rtsp://192.0.2.2/off"},{"id":"c3","kind":"rtsp","url":"rtsp://192.0.2.3/off"},{"id":"c4","kind":"rtsp","url":"rtsp://192.0.2.4/off"}]}"#)?
+    let pins = CredentialPins {}
+    defer wipe_pins(mut pins)
+    netsrc_pin_changed_inline(mut pins, "default", before, "default", after)
+    assert !pins.overflow
+    let rs = ReportSecrets {}
+    defer wipe_report_secrets(mut rs)
+    for entry in pins.accounts {
+        for v in entry.values { push_report_seed(mut rs, v.expose()) }
+    }
+    let scrubbed = scrub_with_report_secrets(rs,
+        "the camera drops frames: RotDialPath7 RotDialRel7 Qz8%2DCamDial7 Qz8-CamDial7 camera,8uF3mG7")
+    assert scrubbed.contains("the camera drops frames")
+    for secret in ["RotDialPath7", "RotDialRel7", "Qz8%2DCamDial7", "Qz8-CamDial7", "camera,8uF3mG7"] {
+        assert !scrubbed.contains(secret)
+    }
 }
 
 priv struct FailSecondStore {
