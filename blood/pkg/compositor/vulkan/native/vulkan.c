@@ -253,6 +253,7 @@ typedef struct {
     VkShaderModule vert, frag, comp;
     VkPipelineCache cache;
     bool cache_dirty, soft_spec, lost;
+    uint32_t soft_pat;
     char cache_path[PATH_MAX];
     VkPipeline blends[BLEND_VARIANTS][7], pack[PACK_VARIANTS];
     VkSampler sampler;
@@ -551,7 +552,7 @@ static int ensure_blend(Engine *e, unsigned i, uint32_t variant) {
     if (i >= 7 || variant >= BLEND_VARIANTS) return FAULT;
     if (e->blends[variant][i]) return 0;
     /* 0: general, 1: general+resample, 2..7: CPU-only LAYER_MODE 1..6. */
-    uint32_t data[3] = { variant == 1u ? 1u : 0u, variant >= 2u ? variant - 1u : 0u, e->soft_spec ? 1u : 0u };
+    uint32_t data[3] = { variant == 1u ? 1u : 0u, variant >= 2u ? variant - 1u : 0u, e->soft_pat };
     VkSpecializationMapEntry spec_entries[3] = {
         { 0, 0, sizeof(uint32_t) }, { 1, sizeof(uint32_t), sizeof(uint32_t) }, { 2, 2 * sizeof(uint32_t), sizeof(uint32_t) }
     };
@@ -633,12 +634,16 @@ static int ensure_pack(Engine *e, uint32_t mode) {
 }
 
 static int build(Engine *e, const char *dir, const char *path) {
-    /* Mesa < 25 lavapipe (22.3 reports driverVersion 0.0.1) predicates dynamic
-     * branches instead of skipping them. Specialize common draws and 1:1 packs
-     * there; hardware GPUs and Mesa 25+ keep the single general shader. */
+    /* Specialize common draws and 1:1 packs on Mesa lavapipe (CPU Vulkan).
+     * Mesa < 25 (22.3 reports driverVersion 0.0.1) predicates dynamic branches
+     * and scalarizes runtime integer division (SOFT_PATTERN=1). Mesa 25+ still
+     * pays per-invocation overhead for the dynamically indexed glyph tables and
+     * full uber-shader, so it uses SOFT_PATTERN=2 (keeping native division).
+     * Hardware GPUs keep the single general shader with default constants. */
     e->soft_spec = e->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU &&
-        e->props.vendorID == VK_VENDOR_ID_MESA &&
-        VK_API_VERSION_MAJOR(e->props.driverVersion) < 25u;
+        e->props.vendorID == VK_VENDOR_ID_MESA;
+    e->soft_pat = !e->soft_spec ? 0u :
+        (VK_API_VERSION_MAJOR(e->props.driverVersion) < 25u ? 1u : 2u);
     strcpy(e->cache_path, path);
     int rc = cache_open(e, path, &e->cache);
     if (!rc) rc = shader(e, dir, "/layer.vert.spv", &e->vert);
@@ -648,11 +653,13 @@ static int build(Engine *e, const char *dir, const char *path) {
     if (!rc) rc = ensure_pack(e, e->soft_spec ? 1u : 0u);
     /* Compile only the normal blend pipeline eagerly; software drivers such
      * as lavapipe re-lower layer.frag per blend pipeline (~167 ms each, ~1.2 s
-     * for all 7). On old Mesa lavapipe, build the five common normal-blend
-     * variants up front so the first live frame does not pay SPIR-V lowering. */
+     * for all 7). On Mesa lavapipe, build the common normal-blend variants up
+     * front so the first live frame does not pay SPIR-V lowering (including
+     * the filter-stage variant on Mesa 25+ to avoid stalls on scene switch). */
     if (!rc) {
         if (e->soft_spec) {
-            for (uint32_t v = 2u; v <= 6u && !rc; ++v) rc = ensure_blend(e, 0, v);
+            uint32_t last = e->soft_pat == 2u ? 7u : 6u;
+            for (uint32_t v = 2u; v <= last && !rc; ++v) rc = ensure_blend(e, 0, v);
         } else {
             rc = ensure_blend(e, 0, 0u);
         }
@@ -1522,14 +1529,20 @@ static int compose(Engine *e, Frame *f, const Header *h, const Layer *layers, si
         if (e->soft_spec) {
             /* JIT the eager normal-blend variants during the initial warm-up
              * submit (into f->main before its CLEAR) rather than on frame 0. */
-            static const uint32_t kinds[4] = { 1u, 2u, 5u, 0u };
-            static const uint32_t flags[4] = { 0u, 0u, 0u, 4u };
+            static const uint32_t kinds[5] = { 1u, 2u, 5u, 0u, 0u };
+            static const uint32_t flags[5] = { 0u, 0u, 0u, 4u, 4096u };
+            unsigned nw = e->soft_pat == 2u ? 5u : 4u;
             begin_canvas(f, &f->main, 1, 1, NULL, false);
-            for (unsigned k = 0; k < 4; ++k) {
+            for (unsigned k = 0; k < nw; ++k) {
                 uint32_t dim = kinds[k] == 2u ? 2u : 1u;
                 Draw w = { .dst = { 0, 0, 1, 1 }, .crop = { 0, 0, 1, 1 }, .canvas = { 1, 1 },
                     .kind = kinds[k], .width = dim, .height = dim };
                 LayerEffects fx = { .flags = flags[k] };
+                if (flags[k] == 4096u) {
+                    fx.stage[0][0] = 13.0f;
+                    fx.stage[0][1] = 1.0f;
+                    fx.stage[0][2] = 1.0f;
+                }
                 int rc = draw(e, f, &w, &fx, 0, NULL, &e->blank, &e->blank);
                 if (rc) return rc;
             }
