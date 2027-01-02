@@ -235,8 +235,9 @@ static void fill_channel_names(AudioObjectID id, Device *d) {
     d->channel_names[pos] = 0;
 }
 
-static bool describe(AudioObjectID id, bool input, Device *d, bool require_float,
-                     AudioObjectID *first_stream_out, uint32_t *stream_rate_out) {
+static bool describe_ex(AudioObjectID id, bool input, Device *d, bool require_float,
+                        bool include_meta, bool has_preferred, AudioObjectID preferred_id,
+                        AudioObjectID *first_stream_out, uint32_t *stream_rate_out) {
     const UInt32 global = kAudioObjectPropertyScopeGlobal;
     const UInt32 scope = input ? kAudioDevicePropertyScopeInput : kAudioDevicePropertyScopeOutput;
     if (first_stream_out) *first_stream_out = kAudioObjectUnknown;
@@ -268,18 +269,28 @@ static bool describe(AudioObjectID id, bool input, Device *d, bool require_float
     *d = (Device){.channels = (uint32_t)channels, .rate = (uint32_t)(rate+0.5), .input = input};
     if (first_stream_out) *first_stream_out = first_stream;
     if (stream_rate_out) *stream_rate_out = stream_rate;
-    AudioObjectID preferred = kAudioObjectUnknown;
-    get(kAudioObjectSystemObject, input ? kAudioHardwarePropertyDefaultInputDevice :
-        kAudioHardwarePropertyDefaultOutputDevice, global, &preferred, sizeof(preferred));
+    AudioObjectID preferred = preferred_id;
+    if (!has_preferred) {
+        preferred = kAudioObjectUnknown;
+        get(kAudioObjectSystemObject, input ? kAudioHardwarePropertyDefaultInputDevice :
+            kAudioHardwarePropertyDefaultOutputDevice, global, &preferred, sizeof(preferred));
+    }
     d->preferred = id == preferred;
     get(id, kAudioDevicePropertyTransportType, global, &d->transport, sizeof(d->transport));
     d->hfp = (d->transport == kAudioDeviceTransportTypeBluetooth ||
               d->transport == kAudioDeviceTransportTypeBluetoothLE) && d->rate <= 16000;
     text_cap(id, kAudioDevicePropertyModelUID, global, kAudioObjectPropertyElementMain, d->model, sizeof(d->model));
-    text_cap(id, kAudioObjectPropertyManufacturer, global, kAudioObjectPropertyElementMain, d->manufacturer, sizeof(d->manufacturer));
-    fill_rates(id, d);
-    if (input) fill_channel_names(id, d);
+    if (include_meta) {
+        text_cap(id, kAudioObjectPropertyManufacturer, global, kAudioObjectPropertyElementMain, d->manufacturer, sizeof(d->manufacturer));
+        fill_rates(id, d);
+        if (input) fill_channel_names(id, d);
+    }
     return text(id, kAudioDevicePropertyDeviceUID, d->uid) && text(id, kAudioObjectPropertyName, d->name);
+}
+
+static bool describe(AudioObjectID id, bool input, Device *d, bool require_float,
+                     AudioObjectID *first_stream_out, uint32_t *stream_rate_out) {
+    return describe_ex(id, input, d, require_float, true, false, kAudioObjectUnknown, first_stream_out, stream_rate_out);
 }
 
 // Compare a tap aggregate's live stream/nominal rates against its own
@@ -313,25 +324,48 @@ extern void blood_ca_muxed_close(void *handle);
 extern int32_t blood_ca_muxed_read(void *handle, float *dst, int64_t *pts);
 extern int32_t blood_ca_muxed_stats(void *handle, uint64_t *xruns, uint64_t *frames, uint32_t *rate);
 
-uint64_t blood_ca_list(Device *dst, size_t capacity) {
+static _Atomic uint64_t last_list_all = 128;
+static _Atomic uint64_t last_list_hw = 128;
+
+uint64_t blood_ca_list_hint(bool include_apps) {
+    uint64_t prev = atomic_load_explicit(include_apps ? &last_list_all : &last_list_hw, memory_order_relaxed);
+    uint64_t hint = prev < 112 ? 128 : prev + 16;
+    return hint > 65536 ? 65536 : hint;
+}
+
+uint64_t blood_ca_list_ex(Device *dst, size_t capacity, bool include_apps, bool include_meta) {
+    const UInt32 global = kAudioObjectPropertyScopeGlobal;
+    AudioObjectID def_in = kAudioObjectUnknown, def_out = kAudioObjectUnknown;
+    get(kAudioObjectSystemObject, kAudioHardwarePropertyDefaultInputDevice, global, &def_in, sizeof(def_in));
+    get(kAudioObjectSystemObject, kAudioHardwarePropertyDefaultOutputDevice, global, &def_out, sizeof(def_out));
     size_t n, used = 0;
-    AudioObjectID *v = ids(kAudioObjectSystemObject, kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, &n);
+    AudioObjectID *v = ids(kAudioObjectSystemObject, kAudioHardwarePropertyDevices, global, &n);
     for (size_t j = 0; j < n; j++) for (int input = 0; input <= 1; input++) {
         Device d;
-        if (!describe(v[j], input, &d, false, NULL, NULL) || !strncmp(d.uid, "isocast.tap.", 12)) continue;
+        if (!describe_ex(v[j], input, &d, false, include_meta, true, input ? def_in : def_out, NULL, NULL) ||
+            !strncmp(d.uid, "isocast.tap.", 12)) continue;
         if (used < capacity) dst[used] = d;
         used++;
     }
     free(v);
     used = blood_ca_list_muxed(dst, capacity, used);
-    used = blood_ca_list_apps(dst, capacity, used);
+    if (include_apps) used = blood_ca_list_apps(dst, capacity, used);
+    if (used <= 65536) {
+        atomic_store_explicit(include_apps ? &last_list_all : &last_list_hw, (uint64_t)used, memory_order_relaxed);
+    }
     return used;
+}
+
+uint64_t blood_ca_list(Device *dst, size_t capacity) {
+    return blood_ca_list_ex(dst, capacity, true, true);
 }
 
 typedef struct {
     Endpoint endpoint;
     AudioObjectID id, stream_id;
     uint32_t open_nominal_rate;
+    uint32_t tap_cached_rate;
+    uint64_t tap_rate_checked_at;
     void *tap_handle;
     void *muxed_handle;
     bool is_system_tap;
@@ -451,6 +485,8 @@ int32_t blood_ca_open(const uint8_t *uid, size_t len, uint32_t first, uint32_t s
         s->id = id;
         s->stream_id = stream_id;
         s->open_nominal_rate = open_nominal;
+        s->tap_cached_rate = 0;
+        s->tap_rate_checked_at = 0;
         s->tap_handle = tap_handle;
         s->is_system_tap = false;
         s->barrier_epoch = 0;
@@ -495,6 +531,9 @@ int32_t blood_ca_open(const uint8_t *uid, size_t len, uint32_t first, uint32_t s
                 uint32_t sv = valid_rate_u32(sf.mSampleRate);
                 if (sv >= 8000 && sv <= 768000) atomic_store_explicit(&e->rate, sv, memory_order_relaxed);
             }
+            s->tap_cached_rate = atomic_load_explicit(&e->rate, memory_order_relaxed);
+            uint64_t now_t = ticks(mach_absolute_time(), e->timebase);
+            s->tap_rate_checked_at = now_t ? now_t : 1;
         }
         if (system && tap_handle) {
             s->is_system_tap = true;
@@ -645,17 +684,25 @@ int32_t blood_ca_stats(uint64_t h, uint64_t *xruns, uint64_t *frames, uint32_t *
     *xruns = atomic_load(&s->endpoint.xruns); *frames = atomic_load(&s->endpoint.frames);
     uint32_t cur = atomic_load_explicit(&s->endpoint.rate, memory_order_relaxed);
     if (!broken && s->tap_handle) {
-        uint32_t live_stream = 0, live_nominal = 0;
-        AudioStreamBasicDescription sf;
-        if (s->stream_id != kAudioObjectUnknown &&
-            get(s->stream_id, kAudioStreamPropertyVirtualFormat, kAudioObjectPropertyScopeGlobal, &sf, sizeof(sf))) {
-            live_stream = valid_rate_u32(sf.mSampleRate);
+        uint64_t now_t = ticks(mach_absolute_time(), s->endpoint.timebase);
+        if (s->tap_rate_checked_at == 0 || now_t < s->tap_rate_checked_at ||
+            now_t - s->tap_rate_checked_at >= (uint64_t)(TICKS / 2)) {
+            uint32_t live_stream = 0, live_nominal = 0;
+            AudioStreamBasicDescription sf;
+            if (s->stream_id != kAudioObjectUnknown &&
+                get(s->stream_id, kAudioStreamPropertyVirtualFormat, kAudioObjectPropertyScopeGlobal, &sf, sizeof(sf))) {
+                live_stream = valid_rate_u32(sf.mSampleRate);
+            }
+            double nr = 0;
+            if (get(s->id, kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, &nr, sizeof(nr))) {
+                live_nominal = valid_rate_u32(nr);
+            }
+            cur = reported_tap_rate(cur, s->open_nominal_rate, live_stream, live_nominal);
+            s->tap_cached_rate = cur;
+            s->tap_rate_checked_at = now_t ? now_t : 1;
+        } else if (s->tap_cached_rate != 0) {
+            cur = s->tap_cached_rate;
         }
-        double nr = 0;
-        if (get(s->id, kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, &nr, sizeof(nr))) {
-            live_nominal = valid_rate_u32(nr);
-        }
-        cur = reported_tap_rate(cur, s->open_nominal_rate, live_stream, live_nominal);
     }
     *rate = cur; *hfp = s->endpoint.hfp;
     atomic_store(&s->tag, h);

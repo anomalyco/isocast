@@ -507,6 +507,196 @@ priv fn read_audio_live(b: Bridge, mut p: Endpoint, now: u64, origin: i64, edge:
     if now.saturating_sub(p.last) > 2*mediatime.TICKS_PER_SEC { fail .Device }
 }
 
+priv struct AudioScanSnap {
+    permissions: std.json.Value = .Null,
+    devices: Vec<audiograph.Device> = [],
+    devices_ok: bool = false,
+}
+
+priv struct AudioScanBus {
+    jobs: std.sync.Channel<u64>,
+    done: std.sync.Channel<AudioScanSnap>,
+    stop: Atomic<bool>,
+    active: Atomic<bool>,
+}
+
+priv fn audio_scan_bus() -> AudioScanBus {
+    AudioScanBus {
+        jobs: std.sync.Channel.new<u64>(1),
+        done: std.sync.Channel.new<AudioScanSnap>(1),
+        stop: Atomic.new(false),
+        active: Atomic.new(false),
+    }
+}
+
+priv fn release_audio_scan(move bus: AudioScanBus) {
+    let AudioScanBus { jobs, done, .. } = move bus
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move done)
+}
+
+/// Media-thread-owned state for the background audio permission/device scanner.
+priv struct AudioScanState {
+    primed: bool = false,
+    inflight: bool = false,
+    want_fresh: bool = false,
+    permissions: std.json.Value = .Null,
+    devices: Vec<audiograph.Device> = [],
+    devices_ok: bool = false,
+}
+
+/// Serializes the `audiograph.Device` fields consumed by `pull_audio` so the
+/// shareable `Host.os_rpc("audio_scan_devices", "")` path can enumerate audio
+/// devices on a background worker without changing the `AudioIo` service.
+pub fn encode_audio_devices(rows: [audiograph.Device]) -> str {
+    let out: Vec<std.json.Value> = Vec.with_capacity(rows.len)
+    for d in rows {
+        out.push(isocast.proto.object([
+            ("uid", isocast.proto.string(d.uid)),
+            ("name", isocast.proto.string(d.name)),
+            ("input", isocast.proto.value(d.input)),
+            ("channels", isocast.proto.value(d.channels.to_u64())),
+            ("sample_rate", isocast.proto.value(d.sample_rate.to_u64())),
+            ("is_default", isocast.proto.value(d.is_default)),
+            ("transport", isocast.proto.value(d.transport.to_u64())),
+            ("hfp", isocast.proto.value(d.is_bluetooth_hfp)),
+            ("pid", isocast.proto.value(d.pid.to_u64())),
+            ("playing", isocast.proto.value(d.playing)),
+            ("bundle_id", isocast.proto.string(d.bundle_id)),
+            ("binary", isocast.proto.string(d.binary)),
+            ("model", isocast.proto.string(d.model)),
+            ("screen", isocast.proto.value(d.is_device_screen)),
+            ("blocked", isocast.proto.value(d.monitor_blocked)),
+        ]))
+    }
+    isocast.proto.array(out).encode()
+}
+
+priv fn decode_audio_devices(raw: str) -> Option<Vec<audiograph.Device>> {
+    if raw.is_empty() || raw == "err" { return .None }
+    let parsed = std.json.Value.parse(raw) ?? return .None
+    let .List { items: xs } = parsed else { return .None }
+    let out: Vec<audiograph.Device> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() {
+        let r = xs.get(i)
+        if !r.is_object() { continue }
+        out.push(audiograph.Device {
+            uid: isocast.proto.text(r, "uid", ""),
+            name: isocast.proto.text(r, "name", ""),
+            input: isocast.proto.flag(r, "input", false),
+            channels: isocast.proto.number(r, "channels", 0).to_u32(),
+            sample_rate: isocast.proto.number(r, "sample_rate", 0).to_u32(),
+            is_default: isocast.proto.flag(r, "is_default", false),
+            transport: isocast.proto.number(r, "transport", 0).to_u32(),
+            is_bluetooth_hfp: isocast.proto.flag(r, "hfp", false),
+            pid: isocast.proto.number(r, "pid", 0).to_u32(),
+            playing: isocast.proto.flag(r, "playing", false),
+            bundle_id: isocast.proto.text(r, "bundle_id", ""),
+            binary: isocast.proto.text(r, "binary", ""),
+            model: isocast.proto.text(r, "model", ""),
+            is_device_screen: isocast.proto.flag(r, "screen", false),
+            monitor_blocked: isocast.proto.flag(r, "blocked", false),
+        })
+    }
+    .Some(out)
+}
+
+priv fn fetch_audio_scan(os: str) -> AudioScanSnap needs { Host } {
+    let permissions: std.json.Value = if os != "linux" { permission_report(os, "permissions", .Null) ?? .Null } else { .Null }
+    let raw = Host.os_rpc("audio_scan_devices", "")
+    if decode_audio_devices(raw) is .Some(rows) {
+        return AudioScanSnap { permissions, devices: rows, devices_ok: true }
+    }
+    AudioScanSnap { permissions, devices: [], devices_ok: false }
+}
+
+/// Off-media-thread poller for audio permissions and device enumeration.
+priv fn audio_scan_worker(b: Bridge, os: str) needs { Host } {
+    while !b.halt.load(.Acquire) && !b.audio_scan.stop.load(.Acquire) {
+        let .Ok(_) = (try b.audio_scan.jobs.recv()) else { break }
+        if b.halt.load(.Acquire) || b.audio_scan.stop.load(.Acquire) { break }
+        let snap = fetch_audio_scan(os)
+        if b.halt.load(.Acquire) || b.audio_scan.stop.load(.Acquire) { break }
+        let _ = b.audio_scan.done.try_send(snap)
+    }
+}
+
+priv fn pull_audio_live(b: Bridge, mut st: AudioScanState, mut ports: Vec<Endpoint>, mut isos: Vec<IsoAudio>,
+    os: str, setup: isocast.proto.Setup, now: u64, origin: i64, d: Demand, reset: bool)
+    needs { Host, reactor.Reactor, audiograph.AudioIo } {
+    if ports.is_empty() { return }
+    if !b.audio_scan.active.load(.Acquire) {
+        pull_audio(b, mut ports, mut isos, os, setup, now, origin, d, reset)
+        return
+    }
+    let fresh = false
+    while b.audio_scan.done.try_recv() is .Ok(snap) {
+        st.permissions = snap.permissions
+        st.devices = snap.devices
+        st.devices_ok = snap.devices_ok
+        st.inflight = false
+        st.primed = true
+        fresh = true
+    }
+    if fresh { st.want_fresh = false }
+    let monitor_active = monitor_demand_active(d)
+    let want_exclude_own = setup_monitors(setup)
+    let any_due = false
+    let any_mode_flip = false
+    let any_immediate = reset
+    for p in ports {
+        if p.spec.id.is_empty() { continue }
+        if p.spec.kind == "output" && !monitor_active { continue }
+        if desktop_needs_mode_flip(p, d, want_exclude_own) {
+            any_mode_flip = true; any_due = true; any_immediate = true
+        } else if p.retry == 0 {
+            any_due = true; any_immediate = true
+        } else if now >= p.retry {
+            any_due = true
+        }
+    }
+    let apply_periodic = false
+    let apply_immediate = false
+    if (any_due || reset) && !st.primed {
+        // Keep the first scan at engine start synchronous so audio opens before frame 0.
+        let permissions: std.json.Value = if os != "linux" { permission_report(os, "permissions", .Null) ?? .Null } else { .Null }
+        let raw = Host.os_rpc("audio_scan_devices", "")
+        if raw.is_empty() {
+            if (try audiograph.AudioIo.list_devices()) is .Ok(rows) {
+                st.devices = rows; st.devices_ok = true
+            } else {
+                st.devices = []; st.devices_ok = false
+            }
+        } else if decode_audio_devices(raw) is .Some(rows) {
+            st.devices = rows; st.devices_ok = true
+        } else {
+            st.devices = []; st.devices_ok = false
+        }
+        st.permissions = permissions
+        st.primed = true
+        apply_periodic = true
+        apply_immediate = true
+    } else {
+        if any_due || reset {
+            if fresh {
+                apply_periodic = true
+                apply_immediate = true
+            } else {
+                if !st.inflight { st.want_fresh = true }
+                if any_immediate { apply_immediate = true }
+            }
+        }
+        if st.want_fresh && !st.inflight {
+            if b.audio_scan.jobs.try_send(1u64).is_ok() {
+                st.inflight = true
+                st.want_fresh = false
+            }
+        }
+    }
+    pull_audio_with(b, mut ports, mut isos, os, setup, now, origin, d, reset,
+        any_mode_flip, st.permissions, st.devices, st.devices_ok, apply_periodic, apply_immediate)
+}
+
 priv fn pull_audio(b: Bridge, mut ports: Vec<Endpoint>, mut isos: Vec<IsoAudio>, os: str, setup: isocast.proto.Setup, now: u64, origin: i64, d: Demand, reset: bool)
     needs { Host, reactor.Reactor, audiograph.AudioIo } {
     if ports.is_empty() { return }
@@ -529,6 +719,17 @@ priv fn pull_audio(b: Bridge, mut ports: Vec<Endpoint>, mut isos: Vec<IsoAudio>,
             devices_ok = true
         }
     }
+    pull_audio_with(b, mut ports, mut isos, os, setup, now, origin, d, reset,
+        any_mode_flip, permissions, devices, devices_ok, true, true)
+}
+
+priv fn pull_audio_with(b: Bridge, mut ports: Vec<Endpoint>, mut isos: Vec<IsoAudio>, os: str, setup: isocast.proto.Setup,
+    now: u64, origin: i64, d: Demand, reset: bool, any_mode_flip: bool,
+    permissions: std.json.Value, devices: Vec<audiograph.Device>, devices_ok: bool,
+    apply_periodic: bool, apply_immediate: bool)
+    needs { Host, reactor.Reactor, audiograph.AudioIo } {
+    let monitor_active = monitor_demand_active(d)
+    let want_exclude_own = setup_monitors(setup)
     let mute_rev = 0u64
     let mute_snap = MuteTimeline {}
     let bound_mics: Vec<(str, str, str)> = []
@@ -582,7 +783,7 @@ priv fn pull_audio(b: Bridge, mut ports: Vec<Endpoint>, mut isos: Vec<IsoAudio>,
                 }
                 p.state = if unfiltered_desktop { 8 } else { 0 }
                 p.retry = if unfiltered_desktop { now + mediatime.TICKS_PER_SEC } else { 0 }
-            } else if now >= p.retry {
+            } else if (if p.retry == 0 { apply_immediate } else { apply_periodic && now >= p.retry }) {
                 p.retry = now + 2*mediatime.TICKS_PER_SEC
                 let permission = if mic_kind(p.spec.kind) { "microphone" } else { "system_audio" }
                 if !output && os != "linux" && isocast.proto.text(permissions, permission, "") != "granted" {
@@ -612,6 +813,7 @@ priv fn pull_audio(b: Bridge, mut ports: Vec<Endpoint>, mut isos: Vec<IsoAudio>,
                             } else {
                                 p.state = audio_error_state(eff_spec, e)
                             }
+                            if !apply_periodic { p.retry = now.saturating_add(1) }
                             if err_warn is .Some(w) && w != p.last_warn {
                                 p.last_warn = w.clone()
                                 warning_notice(b, "${p.spec.id}: $w")
@@ -1005,4 +1207,21 @@ test "mismatched sound controls cannot authorize live monitoring, capture or met
             for s in pub_blk.samples { assert s == 0.0f32 }
         }
     }
+}
+
+test "encode_audio_devices round-trips fields and distinguishes error from empty list" {
+    assert decode_audio_devices("").is_none()
+    assert decode_audio_devices("err").is_none()
+    let .Some(empty) = decode_audio_devices(encode_audio_devices([])) else { assert false; return }
+    assert empty.is_empty()
+    let sample = [audiograph.Device {
+        uid: "mic-1", name: "Desk Mic", input: true, channels: 2, sample_rate: 48000,
+        is_default: true, transport: 7, is_bluetooth_hfp: false, pid: 0, playing: false,
+        bundle_id: "", binary: "/bin/x", model: "USB-M1", is_device_screen: true, monitor_blocked: true,
+    }]
+    let .Some(got) = decode_audio_devices(encode_audio_devices(sample)) else { assert false; return }
+    assert got.len() == 1 && got[0].uid == "mic-1" && got[0].name == "Desk Mic" && got[0].input
+    assert got[0].channels == 2 && got[0].sample_rate == 48000 && got[0].is_default
+    assert got[0].transport == 7 && got[0].binary == "/bin/x" && got[0].model == "USB-M1"
+    assert got[0].is_device_screen && got[0].monitor_blocked
 }
