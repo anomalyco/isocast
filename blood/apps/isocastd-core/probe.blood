@@ -8,13 +8,13 @@ priv struct Probe {
     hardware: bool = false, sessions: u32 = 0, pixels: u64 = 0,
 }
 
-priv fn probe_packets(mut e: Encoder, mut result: Probe)
-    needs { codec.VideoEncoder, Surfaces, Codecs } fails { Fault } {
-    codec.VideoEncoder.flush(mut e.video) ?? fail fault("tune: encoder flush failed")
-    while Codecs.released_surface(e.video) is .Some(token) {
-        Surfaces.deactivate(token) ?? fail fault("tune: release surface")
-        let _ = e.pool.release(token) ?? fail fault("tune: surface generation")
+priv fn probe_packets(mut e: Encoder, mut result: Probe, flush: bool)
+    needs { Host, codec.VideoEncoder, Surfaces, Codecs } fails { Fault } {
+    if flush {
+        codec.VideoEncoder.flush(mut e.video) ?? fail fault("tune: encoder flush failed")
+        note_bp_flush(mut e)
     }
+    reclaim_inputs(mut e)?
     loop {
         let .Some(packet) = (codec.VideoEncoder.poll(mut e.video) ?? fail fault("tune: poll failed")) else { break }
         if !(packet.kind is .Config | .Eos) {
@@ -24,6 +24,7 @@ priv fn probe_packets(mut e: Encoder, mut result: Probe)
         result.bytes += packet.len
         Codecs.release_video_packet(packet.token)
     }
+    reclaim_inputs(mut e)?
 }
 
 priv fn measure_encoders(b: Bridge, setup: isocast.proto.Setup, require_hw: bool)
@@ -79,10 +80,25 @@ priv fn measure_encoders(b: Bridge, setup: isocast.proto.Setup, require_hw: bool
                 let pts = e.next_pts
                 e.last_pts = pts
                 e.next_pts += duration
-                submit(mut e, spec.target_token, pts, duration, 1, j == 0)?
+                let wait_start = micros()
+                while !submit_once(mut e, spec.target_token, pts, duration, 1, j == 0)? {
+                    probe_packets(mut e, mut result, false)?
+                    if b.halt.load(.Acquire) { release_input(mut e, spec.target_token)?; fail fault("tune: cancelled") }
+                    let now = micros()
+                    if now.saturating_sub(wait_start) >= BP_STALL_US {
+                        release_input(mut e, spec.target_token)?
+                        fail fault("${Host.label(.Video)} submit: encoder stalled")
+                    }
+                    if result.frames > 0 && now.saturating_sub(before) > 3000000 {
+                        release_input(mut e, spec.target_token)?
+                        if j == 0 { e.bp.force_next = true }
+                        break
+                    }
+                    let _ = Host.sleep_until(Host.now_ticks() + BP_STEP_TICKS)
+                }
             }
         }
-        for e in mut encs { probe_packets(mut e, mut result)? }
+        for e in mut encs { probe_packets(mut e, mut result, true)? }
         if micros()-before > 3000000 { break }
     }
     result.elapsed = micros()-before
