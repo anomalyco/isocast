@@ -30,6 +30,9 @@ priv const MAX_TOTAL_PATH_COMMANDS: u64 = 8_000_000
 priv const MAX_TOTAL_PATH_SEGMENTS: u64 = 64_000_000
 priv const ATTR_BYTES_PER_COMMAND: u64 = 64
 priv const CLIP_EDGE_EPS: f64 = 1e-6
+// Maximum total off-axis drift (in device pixels) across a rectangle's full extent
+// for it to take the axis-aligned clip/viewport shortcut (well below 1/255 px).
+priv const AXIS_ALIGN_TOL_PX: f64 = 1e-4
 
 pub struct RenderState {
     pub transform: Transform,
@@ -176,6 +179,7 @@ priv struct LayerEffect {
     priv ref_h: f64,
     priv clip_rect: ClipRect,
     priv use_depth: u64 = 0,
+    priv vp_clip_box: Option<(Transform, f64, f64)> = .None,
 }
 
 @derive(Copy)
@@ -215,6 +219,7 @@ priv struct NestedViewport {
     priv ref_w: f64,
     priv ref_h: f64,
     priv clip: ClipRect,
+    priv rot_clip: Option<(Transform, f64, f64)> = .None,
 }
 
 @derive(Copy)
@@ -263,6 +268,7 @@ pub struct Context {
     priv layer_effects: Vec<LayerEffect>,
     priv layer_pool: Vec<Canvas>,
     priv mask_pool: Vec<MaskBuf>,
+    priv filter_pool: Vec<Vec<u8>> = [],
     priv layer_dirty: Vec<u64>,
     priv dirty_min: u64,
     priv dirty_max: u64,
@@ -287,6 +293,10 @@ pub struct Context {
     priv image_bbox_probes: u64 = 0,
     priv image_probe_bytes: u64 = 0,
     priv image_warning: bool = false,
+    priv coverage_incomplete: bool = false,
+    priv filter_defs_truncated: bool = false,
+    priv pattern_defs_truncated: bool = false,
+    priv marker_defs_truncated: bool = false,
     pub entity_buf: std.bytes.Bytes,
     pub ancestor_starts: Vec<u64>,
     priv ancestor_counts: Map<u64, u64> = Map.new<u64, u64>(),
@@ -602,10 +612,12 @@ priv fn compute_restore_viewbox_size_from_events(
                 if !ctx.css.rules.is_empty() {
                     let root_info = make_css_elem(doc, ln, rattrs, attr_start, attr_len, 1, false, 0)
                     let empty_anc: [CssElemInfo] = []
-                    collect_matching_css_rules(
+                    if collect_matching_css_rules(
                         doc, event_attrs, ctx.css,
                         empty_anc, empty_anc, root_info, true, false, mut ctx.css_matched,
-                    )
+                    ) {
+                        ctx.coverage_incomplete = true
+                    }
                     root_anc.push(move root_info)
                 }
                 apply_element_attrs(
@@ -1666,8 +1678,11 @@ priv fn index_definitions(
     ctx.mask_defs.clear()
     ctx.filter_defs.clear()
     ctx.filter_hrefs.clear()
+    ctx.filter_defs_truncated = false
     ctx.pattern_defs.clear()
+    ctx.pattern_defs_truncated = false
     ctx.marker_defs.clear()
+    ctx.marker_defs_truncated = false
     ctx.ids.clear()
     let has_css = !ctx.css.rules.is_empty()
     let frames: Vec<DefFrame> = [DefFrame {
@@ -1735,11 +1750,13 @@ priv fn index_definitions(
                         )
                     }
                     if need_css_match {
-                        collect_matching_css_rules(
+                        if collect_matching_css_rules(
                             data, event_attrs, ctx.css,
                             css_anc.view_of(), css_sibs.view_of(), css_info,
                             depth == 0, true, mut ctx.css_matched,
-                        )
+                        ) {
+                            ctx.coverage_incomplete = true
+                        }
                     }
                 }
                 if !self_close || is_stop || is_in_filter {
@@ -1811,11 +1828,15 @@ priv fn index_definitions(
                     if ctx.pattern_defs.len() < MAX_PATTERN_DEFS {
                         let pd = parse_pattern_def(data, attrs, idx, self_close, events)
                         if !pd.id.is_empty() { ctx.pattern_defs.push(move pd) }
+                    } else if find_attr(data, attrs, "id") is .Some(pid) && !pid.is_empty() {
+                        ctx.pattern_defs_truncated = true
                     }
                 } else if span_eq(data, ln, "marker") {
                     if ctx.marker_defs.len() < MAX_MARKER_DEFS {
                         let mk = parse_marker_def(data, attrs, idx, self_close, events)
                         if !mk.id.is_empty() { ctx.marker_defs.push(move mk) }
+                    } else if find_attr(data, attrs, "id") is .Some(mid) && !mid.is_empty() {
+                        ctx.marker_defs_truncated = true
                     }
                 } else if span_eq(data, ln, "filter") {
                     let fd = parse_filter_elem(data, attrs)
@@ -1831,25 +1852,31 @@ priv fn index_definitions(
                             active_merge = .None
                             active_ct = .None
                         }
-                    } else if !self_close && !fd.id.is_empty() {
-                        active_filter = .None
-                        active_merge = .None
-                        active_ct = .None
+                    } else if !fd.id.is_empty() {
+                        ctx.filter_defs_truncated = true
+                        if !self_close {
+                            active_filter = .None
+                            active_merge = .None
+                            active_ct = .None
+                        }
                     }
                 } else if is_in_filter {
                     if active_filter is .Some(fi) {
                         if span_eq(data, ln, "feMergeNode") {
                             if active_merge is .Some(pi) {
                                 // B1: require direct child of active `<feMerge>` and verify bounds.
-                                if depth == merge_depth + 1 && pi < ctx.filter_defs[fi].prims.len() &&
-                                   ctx.filter_defs[fi].prims[pi].merge_ins.len() < MAX_FILTER_MERGE_NODES &&
-                                   total_filter_merges < MAX_TOTAL_FILTER_MERGE_NODES {
-                                    let in_sp = match find_attr(data, attrs, "in") {
-                                        .Some(s) => trim_span(data, s)
-                                        .None => span_empty()
+                                if depth == merge_depth + 1 && pi < ctx.filter_defs[fi].prims.len() {
+                                    if ctx.filter_defs[fi].prims[pi].merge_ins.len() < MAX_FILTER_MERGE_NODES &&
+                                       total_filter_merges < MAX_TOTAL_FILTER_MERGE_NODES {
+                                        let in_sp = match find_attr(data, attrs, "in") {
+                                            .Some(s) => trim_span(data, s)
+                                            .None => span_empty()
+                                        }
+                                        ctx.filter_defs[fi].prims[pi].merge_ins.push(in_sp)
+                                        total_filter_merges += 1
+                                    } else {
+                                        ctx.filter_defs[fi].over_limit = true
                                     }
-                                    ctx.filter_defs[fi].prims[pi].merge_ins.push(in_sp)
-                                    total_filter_merges += 1
                                 }
                             }
                         } else if (active_ct is .Some) && depth == ct_depth + 1 &&
@@ -1907,6 +1934,7 @@ priv fn index_definitions(
                         last_sib[ci_depth] = .Some(sidx)
                     } else {
                         last_sib[ci_depth] = .None
+                        ctx.coverage_incomplete = true
                     }
                 }
                 if !self_close {
@@ -2273,14 +2301,18 @@ priv fn expand_elem_stroke(st: RenderState, meta: StateMeta, cur_frame: Viewport
         }
         let doff = if meta.dash_offset_pct { meta.dash_offset * diag } else { meta.dash_offset }
         let d_slice = ctx.stroke_sc.dash_resolved.clone()
-        ctx.outline_commands += expand_stroke_dashed_in(
+        let used = expand_stroke_dashed_in(
             ctx.path, ss, d_slice.view_of(), doff, tol, st.transform,
             mut ctx.stroke_sc, mut ctx.stroke_path,
         )
+        if used >= MAX_STROKE_POINTS && !ctx.active_masks.is_empty() { ctx.coverage_incomplete = true }
+        ctx.outline_commands += used
     } else {
-        ctx.outline_commands += expand_stroke_in(
+        let used = expand_stroke_in(
             ctx.path, ss, tol, st.transform, mut ctx.stroke_sc, mut ctx.stroke_path,
         )
+        if used >= MAX_STROKE_POINTS && !ctx.active_masks.is_empty() { ctx.coverage_incomplete = true }
+        ctx.outline_commands += used
     }
     !ctx.stroke_path.is_empty()
 }
@@ -2474,6 +2506,63 @@ priv fn resolve_viewport_box_size(
     (w, h)
 }
 
+/// Returns true iff `tf` maps `[x, x + w] x [y, y + h]` (with `w, h >= 0`) to a finite
+/// device-space rectangle that is axis-aligned (direct or 90-degree axis-swapped) within
+/// `tol_px` total off-axis drift across the rectangle's entire extent.
+@inline
+priv fn rect_tf_is_axis_aligned(tf: Transform, x: f64, y: f64, w: f64, h: f64, tol_px: f64) -> bool {
+    if !tf.is_finite() || !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+        return false
+    }
+    if w < 0.0 || h < 0.0 { return false }
+    let x1 = x + w
+    let y1 = y + h
+    if !x1.is_finite() || !y1.is_finite() { return false }
+    let aligned = std.f64.abs(tf.b) * w <= tol_px && std.f64.abs(tf.c) * h <= tol_px
+    let swapped = std.f64.abs(tf.a) * w <= tol_px && std.f64.abs(tf.d) * h <= tol_px
+    if !aligned && !swapped { return false }
+    let p0 = tf.apply(x, y)
+    let p1 = tf.apply(x1, y)
+    let p2 = tf.apply(x, y1)
+    let p3 = tf.apply(x1, y1)
+    p0.x.is_finite() && p0.y.is_finite() && p1.x.is_finite() && p1.y.is_finite() &&
+        p2.x.is_finite() && p2.y.is_finite() && p3.x.is_finite() && p3.y.is_finite()
+}
+
+/// Like `rect_tf_is_axis_aligned`, and additionally requires both endpoints of each of the four
+/// edges to quantize to the same integer scissor edge under `clamp_clip_lo` / `clamp_clip_hi` so
+/// sub-tolerance shear cannot open an extra pixel row or column.
+@inline
+priv fn rect_tf_scissor_exact(tf: Transform, x: f64, y: f64, w: f64, h: f64, cw: u64, ch: u64) -> bool {
+    if !rect_tf_is_axis_aligned(tf, x, y, w, h, AXIS_ALIGN_TOL_PX) { return false }
+    let x1 = x + w
+    let y1 = y + h
+    let p0 = tf.apply(x, y)
+    let p1 = tf.apply(x1, y)
+    let p2 = tf.apply(x, y1)
+    let p3 = tf.apply(x1, y1)
+    let aligned = std.f64.abs(tf.b) * w <= AXIS_ALIGN_TOL_PX && std.f64.abs(tf.c) * h <= AXIS_ALIGN_TOL_PX
+    let (xa0, xa1, xb0, xb1, ya0, ya1, yb0, yb1): (f64, f64, f64, f64, f64, f64, f64, f64) = if aligned {
+        (p0.x, p2.x, p1.x, p3.x, p0.y, p1.y, p2.y, p3.y)
+    } else {
+        (p0.x, p1.x, p2.x, p3.x, p0.y, p2.y, p1.y, p3.y)
+    }
+    let (xl0, xl1, xr0, xr1) = if fmin_fin(xa0, xa1) <= fmin_fin(xb0, xb1) {
+        (xa0, xa1, xb0, xb1)
+    } else {
+        (xb0, xb1, xa0, xa1)
+    }
+    let (yt0, yt1, yb_0, yb_1) = if fmin_fin(ya0, ya1) <= fmin_fin(yb0, yb1) {
+        (ya0, ya1, yb0, yb1)
+    } else {
+        (yb0, yb1, ya0, ya1)
+    }
+    clamp_clip_lo(xl0, cw) == clamp_clip_lo(xl1, cw) &&
+        clamp_clip_hi(xr0, cw) == clamp_clip_hi(xr1, cw) &&
+        clamp_clip_lo(yt0, ch) == clamp_clip_lo(yt1, ch) &&
+        clamp_clip_hi(yb_0, ch) == clamp_clip_hi(yb_1, ch)
+}
+
 priv fn compute_nested_clip(
     vp_tf: Transform, w: f64, h: f64, parent: ClipRect, cw: u64, ch: u64,
 ) -> ClipRect {
@@ -2512,11 +2601,20 @@ priv fn resolve_nested_viewport(
     if w <= 0.0 || h <= 0.0 { return .None }
     let vp_tf = if x != 0.0 || y != 0.0 { tf_mul(base_tf, tf_translate(x, y)) } else { base_tf }
     if !vp_tf.is_finite() { return .None }
+    let box_tf = vp_tf
     let clip = match overflow {
         .Visible => parent.clip
-        .Clip => compute_nested_clip(vp_tf, w, h, parent.clip, cw, ch)
+        .Clip => compute_nested_clip(box_tf, w, h, parent.clip, cw, ch)
     }
     if clip.x0 >= clip.x1 || clip.y0 >= clip.y1 { return .None }
+    let rot_clip: Option<(Transform, f64, f64)> = match overflow {
+        .Visible => .None
+        .Clip => if !rect_tf_scissor_exact(box_tf, 0.0, 0.0, w, h, cw, ch) {
+            .Some((box_tf, w, h))
+        } else {
+            .None
+        }
+    }
     let ref_w = w
     let ref_h = h
     if parse_valid_viewbox(data, attrs) is .Some(vb) {
@@ -2529,7 +2627,7 @@ priv fn resolve_nested_viewport(
         ref_w = vb.2
         ref_h = vb.3
     }
-    .Some(NestedViewport { tf: vp_tf, ref_w, ref_h, clip })
+    .Some(NestedViewport { tf: vp_tf, ref_w, ref_h, clip, rot_clip })
 }
 
 priv fn build_shape_into(
@@ -2694,8 +2792,11 @@ priv fn compute_subtree_bbox(
     init_anc: [CssElemInfo], root_in_anc: bool,
     init_meta: StateMeta, mut ctx: Context, mut acc: BBox,
 ) {
-    if use_depth > MAX_USE_DEPTH || visits >= MAX_BBOX_VISITS || bbox_cmds >= MAX_BBOX_PATH_COMMANDS { return }
-    if render_budget_spent(ctx) { return }
+    if use_depth > MAX_USE_DEPTH || visits >= MAX_BBOX_VISITS || bbox_cmds >= MAX_BBOX_PATH_COMMANDS ||
+       render_budget_spent(ctx) {
+        ctx.coverage_incomplete = true
+        return
+    }
     let has_css = !ctx.css.rules.is_empty()
     let has_text = !ctx.fonts.is_empty() && !ctx.text_store.runs.is_empty()
     let css_anc: Vec<CssElemInfo> = []
@@ -2708,6 +2809,7 @@ priv fn compute_subtree_bbox(
     let hide_stack: Vec<bool> = [false]
     let meta_stack: Vec<StateMeta> = if has_text { [init_meta.clone()] } else { [] }
     let rel_depth: u64 = 0
+    let finished = false
     let idx = start_idx
     while idx < events.len() && visits < MAX_BBOX_VISITS && bbox_cmds < MAX_BBOX_PATH_COMMANDS &&
           !render_budget_spent(ctx) {
@@ -2722,7 +2824,10 @@ priv fn compute_subtree_bbox(
                     attr_bytes = attr_bytes.saturating_add(a.name.len()).saturating_add(a.val.len())
                 }
                 let ac = attrs.len().saturating_add(attr_bytes_cost(attr_bytes))
-                if !charge_bbox_commands(mut ctx.path_commands, mut bbox_cmds, ac) { break }
+                if !charge_bbox_commands(mut ctx.path_commands, mut bbox_cmds, ac) {
+                    ctx.coverage_incomplete = true
+                    break
+                }
                 let tag = local_name(data, name)
                 let cur_tf = tf_stack[tf_stack.len() - 1]
                 let hidden = hide_stack[hide_stack.len() - 1]
@@ -2741,10 +2846,12 @@ priv fn compute_subtree_bbox(
                 if !hidden {
                     ctx.css_matched.clear()
                     if has_css {
-                        collect_matching_css_rules(
+                        if collect_matching_css_rules(
                             data, event_attrs, ctx.css, css_anc.view_of(), empty_sibs,
                             css_info, false, root_in_anc, mut ctx.css_matched,
-                        )
+                        ) {
+                            ctx.coverage_incomplete = true
+                        }
                     }
                     if elem_is_display_none(data, attrs, ctx.css, ctx.css_matched.view_of(), mut ctx.styles, mut ctx.styles_imp) {
                         hidden = true
@@ -2794,15 +2901,21 @@ priv fn compute_subtree_bbox(
                             css_anc.view_of(), css_info, root_in_anc,
                             MAX_TEXT_GLYPHS, true, mut visits, mut ctx,
                         )
-                        if layout.aborted || render_budget_spent(ctx) || visits >= MAX_BBOX_VISITS { break }
+                        if layout.aborted || render_budget_spent(ctx) || visits >= MAX_BBOX_VISITS {
+                            ctx.coverage_incomplete = true
+                            break
+                        }
                         let pn = layout.placed.len()
                         if pn > 0u64 {
-                            if !charge_bbox_commands(mut ctx.path_commands, mut bbox_cmds, pn) { break }
+                            if !charge_bbox_commands(mut ctx.path_commands, mut bbox_cmds, pn) {
+                                ctx.coverage_incomplete = true
+                                break
+                            }
                             let tb = placed_glyphs_bbox(ctx.fonts, layout.styles.view_of(), layout.placed.view_of())
                             bbox_include_transformed(mut acc, tb, cur_tf)
                         }
                         idx = layout.next_idx
-                        if single_element && rel_depth == 0 { break }
+                        if single_element && rel_depth == 0 { finished = true; break }
                         continue
                     } else if span_eq(data, tag, "image") {
                         // B5: include intrinsic / aspect-derived bounds when width or height is omitted.
@@ -2810,7 +2923,11 @@ priv fn compute_subtree_bbox(
                             bbox_include_transformed(mut acc, ib, cur_tf)
                         }
                     } else if build_shape_into(data, tag, attrs, vp, mut ctx.path) {
-                        if !charge_bbox_commands(mut ctx.path_commands, mut bbox_cmds, ctx.path.cmds.len()) { break }
+                        if ctx.path.truncated { ctx.coverage_incomplete = true }
+                        if !charge_bbox_commands(mut ctx.path_commands, mut bbox_cmds, ctx.path.cmds.len()) {
+                            ctx.coverage_incomplete = true
+                            break
+                        }
                         let sb = path_bbox(ctx.path)
                         bbox_include_transformed(mut acc, sb, cur_tf)
                     }
@@ -2822,20 +2939,22 @@ priv fn compute_subtree_bbox(
                     if has_css { css_anc.push(move css_info) }
                     rel_depth += 1
                 } else if single_element && rel_depth == 0 {
+                    finished = true
                     break
                 }
             }
             .Close => {
-                if rel_depth == 0 { break }
+                if rel_depth == 0 { finished = true; break }
                 rel_depth -= 1
                 if tf_stack.len() > 1 { tf_stack.truncate(tf_stack.len() - 1) }
                 if hide_stack.len() > 1 { hide_stack.truncate(hide_stack.len() - 1) }
                 if has_text && meta_stack.len() > 1 { meta_stack.truncate(meta_stack.len() - 1) }
                 if has_css && css_anc.len() > init_anc_len { css_anc.truncate(css_anc.len() - 1) }
-                if single_element && rel_depth == 0 { break }
+                if single_element && rel_depth == 0 { finished = true; break }
             }
         }
     }
+    if !finished && idx < events.len() { ctx.coverage_incomplete = true }
 }
 
 priv fn compute_ctx_subtree_bbox(
@@ -2899,7 +3018,7 @@ priv fn is_non_rendered_container(data: [u8], tag: Span) -> bool {
     }
 }
 
-/// Total idle bytes retained in `ctx.layer_pool` and `ctx.mask_pool`.
+/// Total idle bytes retained in `ctx.layer_pool`, `ctx.mask_pool`, and `ctx.filter_pool`.
 priv fn pooled_bytes(ctx: Context) -> u64 {
     let total: u64 = 0
     for i in 0..ctx.layer_pool.len() {
@@ -2907,6 +3026,9 @@ priv fn pooled_bytes(ctx: Context) -> u64 {
     }
     for i in 0..ctx.mask_pool.len() {
         total = total.saturating_add(ctx.mask_pool[i].alpha.len())
+    }
+    for i in 0..ctx.filter_pool.len() {
+        total = total.saturating_add(ctx.filter_pool[i].len())
     }
     total
 }
@@ -2922,7 +3044,9 @@ priv fn fx_live_limit(ctx: Context) -> u64 {
 /// Evicts idle pooled canvases/masks until `ctx.layer_bytes + pooled + need <= limit`.
 priv fn evict_pools_for(need: u64, limit: u64, mut ctx: Context) {
     while ctx.layer_bytes.saturating_add(pooled_bytes(ctx)).saturating_add(need) > limit {
-        if !ctx.layer_pool.is_empty() {
+        if !ctx.filter_pool.is_empty() {
+            ctx.filter_pool.truncate(ctx.filter_pool.len() - 1)
+        } else if !ctx.layer_pool.is_empty() {
             ctx.layer_pool.truncate(ctx.layer_pool.len() - 1)
         } else if !ctx.mask_pool.is_empty() {
             ctx.mask_pool.truncate(ctx.mask_pool.len() - 1)
@@ -3196,23 +3320,25 @@ priv fn snap_exact_clip_edge(v: f64, limit: u64) -> Option<u64> {
 priv fn rect_attrs_to_fast_clip(
     doc: [u8], attrs: [XmlAttr], ref_w: f64, ref_h: f64, tf: Transform, cw: u64, ch: u64,
 ) -> Option<ClipRect> {
-    if !tf.is_finite() || std.f64.abs(tf.b) > 1e-6 || std.f64.abs(tf.c) > 1e-6 { return .None }
+    if !tf.is_finite() { return .None }
     let rx = attr_len(doc, attrs, "rx", ref_w, 0.0)
     let ry = attr_len(doc, attrs, "ry", ref_h, 0.0)
-    if !rx.is_finite() || !ry.is_finite() || rx > 1e-6 || ry > 1e-6 { return .None }
+    if !rx.is_finite() || !ry.is_finite() || rx > 0.0 || ry > 0.0 { return .None }
     let x = attr_len(doc, attrs, "x", ref_w, 0.0)
     let y = attr_len(doc, attrs, "y", ref_h, 0.0)
     let w = attr_len(doc, attrs, "width", ref_w, 0.0)
     let h = attr_len(doc, attrs, "height", ref_h, 0.0)
     if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() { return .None }
     if w <= 0.0 || h <= 0.0 { return .Some(ClipRect { x0: 0, y0: 0, x1: 0, y1: 0 }) }
+    if !rect_tf_is_axis_aligned(tf, x, y, w, h, AXIS_ALIGN_TOL_PX) { return .None }
     let p0 = tf.apply(x, y)
-    let p1 = tf.apply(x + w, y + h)
-    if !p0.x.is_finite() || !p0.y.is_finite() || !p1.x.is_finite() || !p1.y.is_finite() { return .None }
-    let min_x = fmin_fin(p0.x, p1.x)
-    let max_x = fmax_fin(p0.x, p1.x)
-    let min_y = fmin_fin(p0.y, p1.y)
-    let max_y = fmax_fin(p0.y, p1.y)
+    let p1 = tf.apply(x + w, y)
+    let p2 = tf.apply(x, y + h)
+    let p3 = tf.apply(x + w, y + h)
+    let min_x = fmin_fin(fmin_fin(p0.x, p1.x), fmin_fin(p2.x, p3.x))
+    let max_x = fmax_fin(fmax_fin(p0.x, p1.x), fmax_fin(p2.x, p3.x))
+    let min_y = fmin_fin(fmin_fin(p0.y, p1.y), fmin_fin(p2.y, p3.y))
+    let max_y = fmax_fin(fmax_fin(p0.y, p1.y), fmax_fin(p2.y, p3.y))
     if max_x <= 0.0 || max_y <= 0.0 || min_x >= cw.to_f64() || min_y >= ch.to_f64() {
         return .Some(ClipRect { x0: 0, y0: 0, x1: 0, y1: 0 })
     }
@@ -3258,8 +3384,12 @@ priv fn try_fast_clip_rect(
     let l_rw = if cd.units is .ObjectBoundingBox { 1.0 } else { ref_w }
     let l_rh = if cd.units is .ObjectBoundingBox { 1.0 } else { ref_h }
     let has_css = !ctx.css.rules.is_empty()
+    let track_sibs = has_css && ctx.css.has_sibling_comb
     let empty_elems: [CssElemInfo] = []
     let clip_anc: Vec<CssElemInfo> = []
+    let clip_sibs: Vec<CssElemInfo> = []
+    let child_idx: u64 = 0
+    let last_sib: Option<u64> = .None
     if has_css {
         if events[cd.start_idx] is .Open { name: cn, attr_start: cas, attr_len: cal, .. } {
             let cattrs = event_attrs[cas..cas + cal]
@@ -3282,13 +3412,20 @@ priv fn try_fast_clip_rect(
                     if !self_close { skip_depth += 1 }
                     continue
                 }
+                if rel_depth > 0 { return .None }
                 let tag = local_name(doc, name)
+                let attrs = event_attrs[attr_start..attr_start + attr_count]
+                child_idx += 1
                 if is_non_rendered_container(doc, tag) {
+                    if track_sibs {
+                        let ci = make_css_elem(doc, tag, attrs, attr_start, attr_count, child_idx, last_sib is .Some, last_sib ?? 0u64)
+                        let sidx = clip_sibs.len()
+                        clip_sibs.push(move ci)
+                        last_sib = .Some(sidx)
+                    }
                     if !self_close { skip_depth = 1 }
                     continue
                 }
-                if rel_depth > 0 { return .None }
-                let attrs = event_attrs[attr_start..attr_start + attr_count]
                 let tf = base_tf
                 let rule = FillRule.NonZero
                 let vis = true
@@ -3297,8 +3434,15 @@ priv fn try_fast_clip_rect(
                 let c_css = false
                 ctx.css_matched.clear()
                 if has_css {
-                    let ci = make_css_elem(doc, tag, attrs, attr_start, attr_count, 1, false, 0)
-                    collect_matching_css_rules(doc, event_attrs, ctx.css, clip_anc.view_of(), empty_elems, ci, false, false, mut ctx.css_matched)
+                    let ci = make_css_elem(doc, tag, attrs, attr_start, attr_count, child_idx, last_sib is .Some, last_sib ?? 0u64)
+                    if collect_matching_css_rules(doc, event_attrs, ctx.css, clip_anc.view_of(), clip_sibs.view_of(), ci, false, false, mut ctx.css_matched) {
+                        ctx.coverage_incomplete = true
+                    }
+                    if track_sibs {
+                        let sidx = clip_sibs.len()
+                        clip_sibs.push(move ci)
+                        last_sib = .Some(sidx)
+                    }
                 }
                 resolve_clip_elem_props(
                     doc, attrs, .NonZero, true, false,
@@ -3339,7 +3483,9 @@ priv fn try_fast_clip_rect(
                     ctx.css_matched.clear()
                     if has_css {
                         let tci = make_css_elem(doc, local_name(doc, tn), tattrs, tas, tal, 1, false, 0)
-                        collect_matching_css_rules(doc, event_attrs, ctx.css, empty_elems, empty_elems, tci, false, false, mut ctx.css_matched)
+                        if collect_matching_css_rules(doc, event_attrs, ctx.css, empty_elems, empty_elems, tci, false, false, mut ctx.css_matched) {
+                            ctx.coverage_incomplete = true
+                        }
                     }
                     resolve_clip_elem_props(
                         doc, tattrs, rule, vis, false,
@@ -3394,23 +3540,39 @@ priv fn rasterize_clip_path_mask(
 ) -> Option<(MaskBuf, u64, u64, bool)> {
     if use_depth >= MAX_USE_DEPTH || ctx.active_clips.len() >= MAX_CLIP_DEPTH ||
        ctx.active_clips.contains(clip_idx) || render_budget_spent(ctx) {
+        ctx.coverage_incomplete = true
         return .None
     }
     let cd = ctx.clip_defs[clip_idx]
-    if !cd.has_valid_tf { return .None }
+    if !cd.has_valid_tf {
+        ctx.coverage_incomplete = true
+        return .None
+    }
     let base_tf = match cd.units {
         .UserSpaceOnUse => tf_mul(ctm, cd.transform)
         .ObjectBoundingBox => {
             if !bbox.valid { return .None }
             let bw = bbox.max_x - bbox.min_x
             let bh = bbox.max_y - bbox.min_y
-            if !(bw > 0.0) || !(bh > 0.0) || !bw.is_finite() || !bh.is_finite() { return .None }
+            if !bw.is_finite() || !bh.is_finite() {
+                ctx.coverage_incomplete = true
+                return .None
+            }
+            if !(bw > 0.0) || !(bh > 0.0) { return .None }
             let obb = Transform { a: bw, b: 0.0, c: 0.0, d: bh, e: bbox.min_x, f: bbox.min_y }
             tf_mul(tf_mul(ctm, cd.transform), obb)
         }
     }
-    if !base_tf.is_finite() { return .None }
-    let .Some(mask) = acquire_mask_buf(cw, ch, mut ctx) else { return .None }
+    if !base_tf.is_finite() {
+        ctx.coverage_incomplete = true
+        return .None
+    }
+    let .Some(mask) = acquire_mask_buf(cw, ch, mut ctx) else {
+        ctx.coverage_incomplete = true
+        return .None
+    }
+    let saved_rt = ctx.raster_sc.truncated
+    ctx.raster_sc.truncated = false
     ctx.active_clips.push(clip_idx)
     let min_y = ch
     let max_y: u64 = 0
@@ -3438,7 +3600,9 @@ priv fn rasterize_clip_path_mask(
                 if !ctx.css.rules.is_empty() {
                     let cinfo = make_css_elem(doc, local_name(doc, name), cattrs, attr_start, attr_count, 1, false, 0)
                     let empty_e: [CssElemInfo] = []
-                    collect_matching_css_rules(doc, event_attrs, ctx.css, empty_e, empty_e, cinfo, false, false, mut ctx.css_matched)
+                    if collect_matching_css_rules(doc, event_attrs, ctx.css, empty_e, empty_e, cinfo, false, false, mut ctx.css_matched) {
+                        ctx.coverage_incomplete = true
+                    }
                     clip_anc.push(move cinfo)
                 }
                 resolve_clip_elem_props(
@@ -3470,12 +3634,43 @@ priv fn rasterize_clip_path_mask(
                         mask_intersect_rows(mut mask, pmask, min_y, max_y)
                     }
                     release_mask_buf(move pmask, py0, py1, mut ctx)
+                } else {
+                    let pcd = ctx.clip_defs[pidx]
+                    if pcd.units is .ObjectBoundingBox &&
+                       (!bbox.valid || !(bbox.max_x > bbox.min_x) || !(bbox.max_y > bbox.min_y)) {
+                        if min_y < max_y { mask_clear_rows(mut mask, min_y, max_y) }
+                        min_y = ch; max_y = 0; has_any = false
+                    }
                 }
             }
         }
     }
     ctx.active_clips.truncate(ctx.active_clips.len() - 1)
+    if ctx.raster_sc.truncated { ctx.coverage_incomplete = true }
+    ctx.raster_sc.truncated = saved_rt
     .Some((move mask, min_y, max_y, has_any))
+}
+
+@inline
+priv fn resolve_clip_ref(doc: [u8], r: Option<Span>, in_css: bool, ctx: Context) -> Option<u64> {
+    let .Some(cid) = r else { return .None }
+    let csrc: [u8] = if in_css { ctx.css.buf.view_of() } else { doc }
+    if cid.end > csrc.len { return .None }
+    find_span_index_bytes(doc, ctx.clip_defs.view_of(), ctx.clip_index.view_of(), csrc[cid.start..cid.end], |c| c.id)
+}
+
+priv fn mask_union_rows_into(mut dst: MaskBuf, src: MaskBuf, sy0: u64, sy1: u64, mut min_y: u64, mut max_y: u64) {
+    let st = sy0 * dst.width
+    let en = std.num.min(sy1 * dst.width, dst.alpha.len())
+    let dst_a = dst.alpha.slice_mut(st, en)
+    let src_a = src.alpha.view_of()[st..en]
+    for k in 0..dst_a.len {
+        if src_a[k] != 0u8 {
+            dst_a[k] = mask_blend_cov(dst_a[k], src_a[k].to_u32())
+        }
+    }
+    if sy0 < min_y { min_y = sy0 }
+    if sy1 > max_y { max_y = sy1 }
 }
 
 priv fn rasterize_clip_children(
@@ -3487,19 +3682,27 @@ priv fn rasterize_clip_children(
     init_anc: [CssElemInfo],
     mut mask: MaskBuf, mut min_y: u64, mut max_y: u64, mut has_any: bool, mut ctx: Context,
 ) {
-    if use_depth > MAX_USE_DEPTH || render_budget_spent(ctx) { return }
+    if use_depth > MAX_USE_DEPTH || render_budget_spent(ctx) {
+        ctx.coverage_incomplete = true
+        return
+    }
     let has_css = !ctx.css.rules.is_empty()
+    let track_sibs = has_css && ctx.css.has_sibling_comb
     let css_anc: Vec<CssElemInfo> = []
     if has_css {
         for a in init_anc { css_anc.push(a.clone()) }
     }
     let init_anc_len = css_anc.len()
-    let empty_sibs: [CssElemInfo] = []
+    let css_sibs: Vec<CssElemInfo> = []
+    let sib_marks: Vec<u64> = []
+    let child_counts: Vec<u64> = [0u64]
+    let last_sib: Vec<Option<u64>> = [.None]
     let tf_stack: Vec<Transform> = [init_tf]
     let rule_stack: Vec<FillRule> = [init_rule]
     let vis_stack: Vec<bool> = [true]
     let disp_stack: Vec<bool> = [false]
     let rel_depth: u64 = 0
+    let finished = false
     let idx = start_idx
     while idx < events.len() && !render_budget_spent(ctx) {
         let ev_idx = idx
@@ -3507,7 +3710,7 @@ priv fn rasterize_clip_children(
         match events[ev_idx] {
             .Open { name, self_close, attr_start, attr_len: attr_count } => {
                 ctx.visit_count += 1
-                if ctx.visit_count > MAX_ELEMENT_VISITS { break }
+                if ctx.visit_count > MAX_ELEMENT_VISITS { ctx.coverage_incomplete = true; break }
                 let attrs = event_attrs[attr_start..attr_start + attr_count]
                 let tag = local_name(doc, name)
                 let tf = tf_stack[tf_stack.len() - 1]
@@ -3521,8 +3724,11 @@ priv fn rasterize_clip_children(
                 if is_non_rendered_container(doc, tag) { dnone = true }
                 let child_clip_ref: Option<Span> = .None
                 let child_clip_in_css = false
-                let css_info = if has_css && (!dnone || !self_close) {
-                    make_css_elem(doc, tag, attrs, attr_start, attr_count, 1, false, 0)
+                let css_info = if has_css {
+                    let ci_d = child_counts.len() - 1
+                    child_counts[ci_d] += 1
+                    let prev_s = last_sib[ci_d]
+                    make_css_elem(doc, tag, attrs, attr_start, attr_count, child_counts[ci_d], prev_s is .Some, prev_s ?? 0u64)
                 } else {
                     CssElemInfo {
                         tag, id: span_empty(), class_attr: span_empty(),
@@ -3533,10 +3739,12 @@ priv fn rasterize_clip_children(
                 if !dnone {
                     ctx.css_matched.clear()
                     if has_css {
-                        collect_matching_css_rules(
-                            doc, event_attrs, ctx.css, css_anc.view_of(), empty_sibs,
+                        if collect_matching_css_rules(
+                            doc, event_attrs, ctx.css, css_anc.view_of(), css_sibs.view_of(),
                             css_info, false, false, mut ctx.css_matched,
-                        )
+                        ) {
+                            ctx.coverage_incomplete = true
+                        }
                     }
                     resolve_clip_elem_props(
                         doc, attrs, base_rule, base_vis, dnone,
@@ -3556,33 +3764,71 @@ priv fn rasterize_clip_children(
                                     let utf = if ux != 0.0 || uy != 0.0 { tf_mul(tf, tf_translate(ux, uy)) } else { tf }
                                     let pushed = push_ancestor_if_id(mut ctx, doc, attrs, ev_idx)
                                     let no_anc: [CssElemInfo] = []
-                                    rasterize_clip_children(
-                                        doc, events, event_attrs, tpos, true, vp,
-                                        utf, rule, elem_bbox, elem_ctm, ref_w, ref_h,
-                                        clip_rect, use_depth + 1, no_anc,
-                                        mut mask, mut min_y, mut max_y, mut has_any, mut ctx,
-                                    )
+                                    let use_cidx = resolve_clip_ref(doc, child_clip_ref, child_clip_in_css, ctx)
+                                    if use_cidx is .Some(uci) {
+                                        if acquire_mask_buf(mask.width, mask.height, mut ctx) is .Some(sub_m) {
+                                            let sy0 = mask.height
+                                            let sy1: u64 = 0
+                                            let s_has = false
+                                            rasterize_clip_children(
+                                                doc, events, event_attrs, tpos, true, vp,
+                                                utf, rule, elem_bbox, elem_ctm, ref_w, ref_h,
+                                                clip_rect, use_depth + 1, no_anc,
+                                                mut sub_m, mut sy0, mut sy1, mut s_has, mut ctx,
+                                            )
+                                            if s_has {
+                                                has_any = true
+                                                if sy0 < sy1 {
+                                                    let use_bb = if effects_need_bbox(doc, .Some(uci), .None, .None, ctx) {
+                                                        let u_meta = StateMeta { overflow: .Visible, stroke_width_pct: .None, pushed_layer: false }
+                                                        compute_ctx_subtree_bbox(
+                                                            doc, events, event_attrs, tpos, true, vp,
+                                                            use_depth + 1, no_anc, false, u_meta, mut ctx,
+                                                        )
+                                                    } else {
+                                                        bbox_empty()
+                                                    }
+                                                    if rasterize_clip_path_mask(
+                                                        doc, events, event_attrs, vp, uci, use_bb, utf, ref_w, ref_h,
+                                                        clip_rect, mask.width, mask.height, use_depth + 1, mut ctx,
+                                                    ) is .Some((cm, cy0, cy1, c_has)) {
+                                                        if c_has {
+                                                            mask_intersect_rows(mut sub_m, cm, sy0, sy1)
+                                                            mask_union_rows_into(mut mask, sub_m, sy0, sy1, mut min_y, mut max_y)
+                                                        }
+                                                        release_mask_buf(move cm, cy0, cy1, mut ctx)
+                                                    }
+                                                }
+                                            }
+                                            release_mask_buf(move sub_m, sy0, sy1, mut ctx)
+                                        } else {
+                                            ctx.coverage_incomplete = true
+                                        }
+                                    } else {
+                                        rasterize_clip_children(
+                                            doc, events, event_attrs, tpos, true, vp,
+                                            utf, rule, elem_bbox, elem_ctm, ref_w, ref_h,
+                                            clip_rect, use_depth + 1, no_anc,
+                                            mut mask, mut min_y, mut max_y, mut has_any, mut ctx,
+                                        )
+                                    }
                                     if pushed { ancestor_pop(mut ctx) }
                                 }
                             }
                         }
+                    } else if vis && span_eq(doc, tag, "text") {
+                        // `<text>` inside `<clipPath>` is not rasterized into the clip mask.
+                        ctx.coverage_incomplete = true
                     } else if vis && build_shape_into(doc, tag, attrs, vp, mut ctx.path) {
-                        if !charge_path_commands(mut ctx.path_commands, ctx.path.cmds.len()) { break }
+                        if ctx.path.truncated { ctx.coverage_incomplete = true }
+                        if !charge_path_commands(mut ctx.path_commands, ctx.path.cmds.len()) {
+                            ctx.coverage_incomplete = true
+                            break
+                        }
                         if !ctx.path.is_empty() {
                             has_any = true
                             // If this child shape itself has a `clip-path`, intersect before unioning.
-                            let child_cidx: Option<u64> = match child_clip_ref {
-                                .Some(cid) => {
-                                    let csrc: [u8] = if child_clip_in_css { ctx.css.buf.view_of() } else { doc }
-                                    if cid.end <= csrc.len {
-                                        find_span_index_bytes(
-                                            doc, ctx.clip_defs.view_of(), ctx.clip_index.view_of(),
-                                            csrc[cid.start..cid.end], |c| c.id,
-                                        )
-                                    } else { .None }
-                                }
-                                .None => .None
-                            }
+                            let child_cidx = resolve_clip_ref(doc, child_clip_ref, child_clip_in_css, ctx)
                             if child_cidx is .Some(cci) {
                                 if acquire_mask_buf(mask.width, mask.height, mut ctx) is .Some(sub_m) {
                                     let shape_bb = path_bbox(ctx.path)
@@ -3596,22 +3842,14 @@ priv fn rasterize_clip_children(
                                         ) is .Some((cm, cy0, cy1, c_has)) {
                                             if c_has {
                                                 mask_intersect_rows(mut sub_m, cm, sy0, sy1)
-                                                let st = sy0 * mask.width
-                                                let en = std.num.min(sy1 * mask.width, mask.alpha.len())
-                                                let dst_a = mask.alpha.slice_mut(st, en)
-                                                let src_a = sub_m.alpha.view_of()[st..en]
-                                                for k in 0..dst_a.len {
-                                                    if src_a[k] != 0u8 {
-                                                        dst_a[k] = mask_blend_cov(dst_a[k], src_a[k].to_u32())
-                                                    }
-                                                }
-                                                if sy0 < min_y { min_y = sy0 }
-                                                if sy1 > max_y { max_y = sy1 }
+                                                mask_union_rows_into(mut mask, sub_m, sy0, sy1, mut min_y, mut max_y)
                                             }
                                             release_mask_buf(move cm, cy0, cy1, mut ctx)
                                         }
                                     }
                                     release_mask_buf(move sub_m, sy0, sy1, mut ctx)
+                                } else {
+                                    ctx.coverage_incomplete = true
                                 }
                             } else {
                                 raster_fill_mask_union_clipped(mut mask, ctx.path, tf, rule, clip_rect, mut ctx.raster_sc)
@@ -3623,29 +3861,56 @@ priv fn rasterize_clip_children(
                         }
                     }
                 }
+                if track_sibs {
+                    let ci_d = child_counts.len() - 1
+                    if css_sibs.len() < MAX_CSS_SIBS {
+                        let sidx = css_sibs.len()
+                        css_sibs.push(css_info.clone())
+                        last_sib[ci_d] = .Some(sidx)
+                    } else {
+                        last_sib[ci_d] = .None
+                        ctx.coverage_incomplete = true
+                    }
+                }
                 if !self_close {
                     tf_stack.push(tf)
                     rule_stack.push(rule)
                     vis_stack.push(vis)
                     disp_stack.push(dnone)
-                    if has_css { css_anc.push(move css_info) }
+                    if has_css {
+                        css_anc.push(move css_info)
+                        child_counts.push(0u64)
+                        last_sib.push(.None)
+                        if track_sibs { sib_marks.push(css_sibs.len()) }
+                    }
                     rel_depth += 1
                 } else if single_element && rel_depth == 0 {
+                    finished = true
                     break
                 }
             }
             .Close => {
-                if rel_depth == 0 { break }
+                if rel_depth == 0 { finished = true; break }
                 rel_depth -= 1
                 if tf_stack.len() > 1 { tf_stack.truncate(tf_stack.len() - 1) }
                 if rule_stack.len() > 1 { rule_stack.truncate(rule_stack.len() - 1) }
                 if vis_stack.len() > 1 { vis_stack.truncate(vis_stack.len() - 1) }
                 if disp_stack.len() > 1 { disp_stack.truncate(disp_stack.len() - 1) }
-                if has_css && css_anc.len() > init_anc_len { css_anc.truncate(css_anc.len() - 1) }
-                if single_element && rel_depth == 0 { break }
+                if has_css && css_anc.len() > init_anc_len {
+                    css_anc.truncate(css_anc.len() - 1)
+                    child_counts.truncate(child_counts.len() - 1)
+                    last_sib.truncate(last_sib.len() - 1)
+                    if track_sibs && !sib_marks.is_empty() {
+                        let mark = sib_marks[sib_marks.len() - 1]
+                        sib_marks.truncate(sib_marks.len() - 1)
+                        css_sibs.truncate(mark)
+                    }
+                }
+                if single_element && rel_depth == 0 { finished = true; break }
             }
         }
     }
+    if !finished && idx < events.len() { ctx.coverage_incomplete = true }
 }
 
 priv fn apply_clip_path_to_layer(
@@ -3751,6 +4016,7 @@ priv fn apply_mask_to_layer(
     if y0 >= y1 { return }
     if use_depth >= MAX_USE_DEPTH || ctx.active_masks.len() >= MAX_MASK_DEPTH ||
        ctx.active_masks.contains(mask_idx) || render_budget_spent(ctx) {
+        ctx.coverage_incomplete = true
         return
     }
     let md = ctx.mask_defs[mask_idx].clone()
@@ -3809,11 +4075,16 @@ priv fn apply_mask_to_layer(
     } else {
         rh
     }
-    let .Some(mask_canvas) = acquire_canvas_buf(rw, band_h, true, mut ctx) else { return }
+    let .Some(mask_canvas) = acquire_canvas_buf(rw, band_h, true, mut ctx) else {
+        ctx.coverage_incomplete = true
+        return
+    }
 
     // Clear pixels in `layer` rows `[y0, y1)` outside the mask region.
     canvas_clip_to_rect_rows(mut layer, region_clip, y0, y1)
 
+    let saved_rt = ctx.raster_sc.truncated
+    ctx.raster_sc.truncated = false
     ctx.active_masks.push(mask_idx)
     let content_tf = match md.content_units {
         .UserSpaceOnUse => ctm
@@ -3834,7 +4105,9 @@ priv fn apply_mask_to_layer(
     if !ctx.css.rules.is_empty() {
         let minfo = make_css_elem(doc, local_name(doc, m_name), m_attrs, m_as, m_al, 1, false, 0)
         let empty_e: [CssElemInfo] = []
-        collect_matching_css_rules(doc, event_attrs, ctx.css, empty_e, empty_e, minfo, false, false, mut ctx.css_matched)
+        if collect_matching_css_rules(doc, event_attrs, ctx.css, empty_e, empty_e, minfo, false, false, mut ctx.css_matched) {
+            ctx.coverage_incomplete = true
+        }
         mask_anc.push(move minfo)
     }
     apply_element_attrs(
@@ -3851,7 +4124,7 @@ priv fn apply_mask_to_layer(
     m_base_meta.filter_ref = .None; m_base_meta.filter_ref_in_css = false
     m_base_meta.pushed_layer = false
 
-    let is_rotated = std.f64.abs(ctm.b) > 1e-6 || std.f64.abs(ctm.c) > 1e-6
+    let is_rotated = !rect_tf_scissor_exact(tf_mul(ctm, tf_translate(mx, my)), 0.0, 0.0, mw, mh, cw, ch)
     let m_ref_w = if md.content_units is .ObjectBoundingBox { 1.0 } else { ref_w }
     let m_ref_h = if md.content_units is .ObjectBoundingBox { 1.0 } else { ref_h }
     let no_use_size = UseSize { width: .None, height: .None }
@@ -3899,6 +4172,8 @@ priv fn apply_mask_to_layer(
                 let rmy1 = ctx.raster_sc.max_y
                 canvas_apply_alpha_mask_rows(mut mask_canvas, reg_m, my0, my1)
                 release_mask_buf(move reg_m, rmy0, rmy1, mut ctx)
+            } else {
+                ctx.coverage_incomplete = true
             }
         }
         canvas_apply_luma_mask_rect(mut layer, mask_canvas, md.is_alpha, rx0, by0, rw, cur_bh, y0, y1)
@@ -3907,6 +4182,7 @@ priv fn apply_mask_to_layer(
         last_my1 = my1
         by0 = by1
     }
+    if by0 < ry1 || render_budget_spent(ctx) { ctx.coverage_incomplete = true }
     ctx.dirty_min = saved_dmin
     ctx.dirty_max = saved_dmax
     // Release `mask_canvas` BEFORE recursing into any chained `mask="url(#parent)"` to halve peak memory.
@@ -3924,13 +4200,22 @@ priv fn apply_mask_to_layer(
         }
     }
     ctx.active_masks.truncate(ctx.active_masks.len() - 1)
+    if ctx.raster_sc.truncated { ctx.coverage_incomplete = true }
+    ctx.raster_sc.truncated = saved_rt
 }
 
 priv fn push_effect_layer(eff: LayerEffect, mut canvas: Canvas, mut ctx: Context) -> bool {
-    if ctx.layers.len() >= MAX_LAYER_DEPTH { return false }
-    let is_fx = (eff.clip_idx is .Some) || (eff.mask_idx is .Some) || (eff.filter_idx is .Some)
+    let has_clip_or_mask = (eff.clip_idx is .Some) || (eff.mask_idx is .Some) || (eff.vp_clip_box is .Some)
+    if ctx.layers.len() >= MAX_LAYER_DEPTH {
+        if has_clip_or_mask { ctx.coverage_incomplete = true }
+        return false
+    }
+    let is_fx = has_clip_or_mask || (eff.filter_idx is .Some)
     let w = canvas.width; let h = canvas.height
-    let .Some(layer) = acquire_canvas_buf(w, h, is_fx, mut ctx) else { return false }
+    let .Some(layer) = acquire_canvas_buf(w, h, is_fx, mut ctx) else {
+        if has_clip_or_mask { ctx.coverage_incomplete = true }
+        return false
+    }
     let saved = std.mem.replace(mut canvas, move layer)
     ctx.layers.push(move saved)
     ctx.layer_ops.push(eff.opacity)
@@ -4015,6 +4300,23 @@ priv fn pop_composite_layer(
     } else {
         ctx.dirty_min = 0; ctx.dirty_max = canvas.height
     }
+    // Clip non-axis-aligned nested viewport overflow before applying element effects.
+    if y0 < y1 && eff.vp_clip_box is .Some((btf, bw, bh)) {
+        let band_clip = intersect_clip_rect(eff.clip_rect, ClipRect { x0: 0, y0, x1: cw, y1 })
+        if band_clip.x0 >= band_clip.x1 || band_clip.y0 >= band_clip.y1 {
+            canvas_clear_rows(mut child_canvas, y0, y1, 0u32)
+            y0 = ch; y1 = 0
+        } else if acquire_mask_buf(cw, ch, mut ctx) is .Some(rm) {
+            build_rect_path(mut ctx.path, 0.0, 0.0, bw, bh, 0.0, 0.0)
+            raster_fill_mask_union_clipped(mut rm, ctx.path, btf, .NonZero, band_clip, mut ctx.raster_sc)
+            let rmy0 = std.num.min(ctx.raster_sc.min_y, ch)
+            let rmy1 = std.num.min(ctx.raster_sc.max_y, ch)
+            canvas_apply_alpha_mask_rows(mut child_canvas, rm, y0, y1)
+            release_mask_buf(move rm, rmy0, rmy1, mut ctx)
+        } else {
+            ctx.coverage_incomplete = true
+        }
+    }
     // Order per SVG 1.1 / CSS Filter Effects / Masking: filter -> clip-path -> mask -> composite(opacity).
     if eff.filter_idx is .Some(fi) {
         if ctx.active_filters.len() < MAX_FILTER_DEPTH && !ctx.active_filters.contains(fi) {
@@ -4058,7 +4360,7 @@ priv fn pop_composite_layer(
 }
 
 priv fn resolve_elem_effects(
-    doc: [u8], meta: StateMeta, ctx: Context,
+    doc: [u8], meta: StateMeta, mut ctx: Context,
 ) -> (Option<u64>, Option<u64>, Option<u64>) {
     let clip_idx: Option<u64> = match meta.clip_path {
         .Some(sp) => {
@@ -4090,18 +4392,36 @@ priv fn resolve_elem_effects(
     (clip_idx, mask_idx, filter_idx)
 }
 
+/// Checks whether any effect (including chained parent `clip-path` and `mask` references)
+/// needs the target element's user-space `objectBoundingBox`.
 priv fn effects_need_bbox(
-    clip_idx: Option<u64>, mask_idx: Option<u64>, filter_idx: Option<u64>, ctx: Context,
+    doc: [u8], clip_idx: Option<u64>, mask_idx: Option<u64>, filter_idx: Option<u64>, ctx: Context,
 ) -> bool {
     if filter_idx is .Some(_) { return true }
-    if clip_idx is .Some(ci) {
-        if ctx.clip_defs[ci].units is .ObjectBoundingBox { return true }
+    let cur_c = clip_idx
+    for _ in 0..MAX_CLIP_DEPTH {
+        let .Some(ci) = cur_c else { break }
+        let cd = ctx.clip_defs[ci]
+        if cd.units is .ObjectBoundingBox { return true }
+        cur_c = resolve_clip_ref(doc, cd.clip_href, cd.clip_href_in_css, ctx)
     }
-    if mask_idx is .Some(mi) {
+    if cur_c is .Some(_) { return true }
+    let cur_m = mask_idx
+    for _ in 0..MAX_MASK_DEPTH {
+        let .Some(mi) = cur_m else { break }
         let md = ctx.mask_defs[mi]
         if md.mask_units is .ObjectBoundingBox || md.content_units is .ObjectBoundingBox { return true }
+        cur_m = match md.mask_href {
+            .Some(pid) => {
+                let psrc: [u8] = if md.mask_href_in_css { ctx.css.buf.view_of() } else { doc }
+                if pid.end <= psrc.len {
+                    find_span_index_bytes(doc, ctx.mask_defs.view_of(), ctx.mask_index.view_of(), psrc[pid.start..pid.end], |m| m.id)
+                } else { .None }
+            }
+            .None => .None
+        }
     }
-    false
+    cur_m is .Some(_)
 }
 
 priv fn render_subtree(
@@ -4120,7 +4440,10 @@ priv fn render_subtree(
     mut canvas: Canvas,
     mut ctx: Context,
 ) {
-    if use_depth > MAX_USE_DEPTH || render_budget_spent(ctx) { return }
+    if use_depth > MAX_USE_DEPTH || render_budget_spent(ctx) {
+        if !ctx.active_masks.is_empty() { ctx.coverage_incomplete = true }
+        return
+    }
     let idx = start_idx
     let ev_len = events.len()
     let stack_base = ctx.state_stack.len()
@@ -4142,16 +4465,23 @@ priv fn render_subtree(
     let child_counts: Vec<u64> = [0u64]
     let last_sib: Vec<Option<u64>> = [.None]
 
+    let finished = false
     while idx < ev_len && !render_budget_spent(ctx) {
         let ev_idx = idx
         idx += 1
         match events[ev_idx] {
             .Open { name, self_close, attr_start, attr_len: attr_count } => {
                 ctx.visit_count += 1
-                if ctx.visit_count > MAX_ELEMENT_VISITS { break }
+                if ctx.visit_count > MAX_ELEMENT_VISITS {
+                    if !ctx.active_masks.is_empty() { ctx.coverage_incomplete = true }
+                    break
+                }
                 let attrs = event_attrs[attr_start..attr_start + attr_count]
                 let tag_cost = attr_bytes_cost(name.len())
-                if tag_cost > 0u64 && !charge_path_commands(mut ctx.path_commands, tag_cost) { break }
+                if tag_cost > 0u64 && !charge_path_commands(mut ctx.path_commands, tag_cost) {
+                    if !ctx.active_masks.is_empty() { ctx.coverage_incomplete = true }
+                    break
+                }
                 let tag = local_name(data, name)
                 let parent_idx = ctx.state_stack.len() - 1
                 let st = ctx.state_stack[parent_idx].clone()
@@ -4183,11 +4513,13 @@ priv fn render_subtree(
                         child_counts[ci_d], prev_s is .Some, prev_s ?? 0u64,
                     )
                     if !st.in_defs {
-                        collect_matching_css_rules(
+                        if collect_matching_css_rules(
                             data, event_attrs, ctx.css,
                             css_anc.view_of(), css_sibs.view_of(), css_info,
                             false, root_in_anc, mut ctx.css_matched,
-                        )
+                        ) {
+                            ctx.coverage_incomplete = true
+                        }
                     }
                 }
                 let cur_frame = ctx.vp_stack[ctx.vp_stack.len() - 1]
@@ -4198,10 +4530,13 @@ priv fn render_subtree(
                     mut ctx.styles, mut ctx.styles_imp, mut ctx.entity_buf,
                     mut ctx.dash_patterns, mut ctx.dash_index, mut ctx.dash_tmp, mut ctx.path_commands,
                 )
-                if ctx.path_commands > MAX_TOTAL_PATH_COMMANDS { break }
+                if ctx.path_commands > MAX_TOTAL_PATH_COMMANDS {
+                    if !ctx.active_masks.is_empty() { ctx.coverage_incomplete = true }
+                    break
+                }
                 let elem_op = st.group_opacity
                 let (clip_idx, mask_idx, filter_idx): (Option<u64>, Option<u64>, Option<u64>) = if !st.in_defs && !st.display_none && elem_op > 1e-6 {
-                    resolve_elem_effects(data, elem_meta, ctx)
+                    resolve_elem_effects(data, elem_meta, mut ctx)
                 } else {
                     (.None, .None, .None)
                 }
@@ -4233,7 +4568,7 @@ priv fn render_subtree(
                                     let u_pushed_vp = false
                                     let u_skip = false
                                     let u_bb = bbox_empty()
-                                    if has_fx && effects_need_bbox(clip_idx, mask_idx, filter_idx, ctx) {
+                                    if has_fx && effects_need_bbox(data, clip_idx, mask_idx, filter_idx, ctx) {
                                         u_bb = compute_ctx_subtree_bbox(
                                             data, events, event_attrs, tpos, true, cur_vp,
                                             use_depth + 1, no_anc, false, elem_meta, mut ctx,
@@ -4289,7 +4624,10 @@ priv fn render_subtree(
                                     if u_pushed_vp && ctx.vp_stack.len() > vp_base {
                                         ctx.vp_stack.truncate(ctx.vp_stack.len() - 1)
                                     }
-                                    if render_budget_spent(ctx) { break }
+                                    if render_budget_spent(ctx) {
+                                        if !ctx.active_masks.is_empty() { ctx.coverage_incomplete = true }
+                                        break
+                                    }
                                 }
                             }
                         }
@@ -4309,10 +4647,11 @@ priv fn render_subtree(
                                 last_sib[ci_d] = .Some(sidx)
                             } else {
                                 last_sib[ci_d] = .None
+                                ctx.coverage_incomplete = true
                             }
                         }
                         idx = next_i
-                        if single_element && rel_depth == 0 { break }
+                        if single_element && rel_depth == 0 { finished = true; break }
                         continue
                     } else if span_eq(data, tag, "image") {
                         render_image_element(
@@ -4324,12 +4663,16 @@ priv fn render_subtree(
                     } else if st.visible && build_shape_into(
                         data, tag, attrs, cur_vp, mut ctx.path,
                     ) {
-                        if !charge_path_commands(mut ctx.path_commands, ctx.path.cmds.len()) { break }
+                        if ctx.path.truncated && !ctx.active_masks.is_empty() { ctx.coverage_incomplete = true }
+                        if !charge_path_commands(mut ctx.path_commands, ctx.path.cmds.len()) {
+                            if !ctx.active_masks.is_empty() { ctx.coverage_incomplete = true }
+                            break
+                        }
                         if !ctx.path.is_empty() {
                             let s_clip_idx = clip_idx
                             let s_frame = cur_frame
                             let s_skip = false
-                            let s_bb = if has_fx && effects_need_bbox(clip_idx, mask_idx, filter_idx, ctx) {
+                            let s_bb = if has_fx && effects_need_bbox(data, clip_idx, mask_idx, filter_idx, ctx) {
                                 path_bbox(ctx.path)
                             } else {
                                 bbox_empty()
@@ -4425,6 +4768,7 @@ priv fn render_subtree(
                         last_sib[ci_d] = .Some(sidx)
                     } else {
                         last_sib[ci_d] = .None
+                        ctx.coverage_incomplete = true
                     }
                 }
 
@@ -4470,7 +4814,7 @@ priv fn render_subtree(
                     let g_bb = bbox_empty()
                     let g_active = is_group && !st.in_defs && !st.display_none && elem_op > 1e-6
                     if g_active && has_fx {
-                        if effects_need_bbox(clip_idx, mask_idx, filter_idx, ctx) {
+                        if effects_need_bbox(data, clip_idx, mask_idx, filter_idx, ctx) {
                             let g_vp = Viewport { ref_w: g_ref_w, ref_h: g_ref_h, ..vp }
                             if has_css { css_anc.push(css_info.clone()) }
                             g_bb = compute_ctx_subtree_bbox(
@@ -4496,7 +4840,12 @@ priv fn render_subtree(
                             }
                         }
                     }
-                    let g_has_fx = (g_clip_idx is .Some) || (mask_idx is .Some) || (filter_idx is .Some)
+                    let g_vp_clip: Option<(Transform, f64, f64)> = match next_vp {
+                        .Some(nv) => nv.rot_clip
+                        .None => .None
+                    }
+                    let g_has_fx = (g_clip_idx is .Some) || (mask_idx is .Some) || (filter_idx is .Some) ||
+                        (g_vp_clip is .Some)
                     let need_group_layer = is_group && !st.in_defs && !st.display_none &&
                         elem_op > 1e-6 && (g_has_fx || elem_op < 0.9999)
                     let pushed_layer = if need_group_layer {
@@ -4506,6 +4855,7 @@ priv fn render_subtree(
                                 bbox: g_bb, ctm: st.transform,
                                 ref_w: g_ref_w, ref_h: g_ref_h,
                                 clip_rect: g_clip_rect, use_depth,
+                                vp_clip_box: g_vp_clip,
                             }, mut st, mut canvas, mut ctx)
                         } else {
                             push_opacity_layer(elem_op, mut st, mut canvas, mut ctx)
@@ -4539,11 +4889,12 @@ priv fn render_subtree(
                     }
                     rel_depth += 1
                 } else if single_element && rel_depth == 0 {
+                    finished = true
                     break
                 }
             }
             .Close => {
-                if rel_depth == 0 { break }
+                if rel_depth == 0 { finished = true; break }
                 rel_depth -= 1
                 let top_idx = ctx.state_stack.len() - 1
                 let popped_anc = ctx.state_stack[top_idx].pushed_ancestor
@@ -4570,10 +4921,11 @@ priv fn render_subtree(
                 if popped_layer && ctx.layers.len() > layer_base {
                     pop_composite_layer(data, events, event_attrs, vp, mut canvas, mut ctx)
                 }
-                if single_element && rel_depth == 0 { break }
+                if single_element && rel_depth == 0 { finished = true; break }
             }
         }
     }
+    if !finished && idx < ev_len && !ctx.active_masks.is_empty() { ctx.coverage_incomplete = true }
     while ctx.layers.len() > layer_base {
         pop_composite_layer(data, events, event_attrs, vp, mut canvas, mut ctx)
     }
@@ -4623,6 +4975,7 @@ priv fn reset_render_context(mut ctx: Context, canvas_w: u64, canvas_h: u64) {
     ctx.path_commands = 0
     ctx.outline_commands = 0
     ctx.raster_sc.curve_steps = 0
+    ctx.raster_sc.truncated = false
     ancestor_clear(mut ctx)
     ctx.state_stack.clear()
     ctx.state_meta.clear()
@@ -4649,6 +5002,10 @@ priv fn reset_render_context(mut ctx: Context, canvas_w: u64, canvas_h: u64) {
     ctx.image_bbox_probes = 0
     ctx.image_probe_bytes = 0
     ctx.image_warning = false
+    ctx.coverage_incomplete = false
+    ctx.filter_defs_truncated = false
+    ctx.pattern_defs_truncated = false
+    ctx.marker_defs_truncated = false
     ctx.dirty_min = 0
     ctx.dirty_max = 0
     ctx.layer_bytes = 0
@@ -4711,10 +5068,12 @@ priv fn render_svg_events_into(
                             doc, root_tag, attrs, attr_start, attr_count, 1, false, 0,
                         )
                         let empty_anc: [CssElemInfo] = []
-                        collect_matching_css_rules(
+                        if collect_matching_css_rules(
                             doc, event_attrs, ctx.css,
                             empty_anc, empty_anc, root_info, true, false, mut ctx.css_matched,
-                        )
+                        ) {
+                            ctx.coverage_incomplete = true
+                        }
                         // B6: seed `render_subtree`'s ancestor stack with the root `<svg>`.
                         root_anc.push(move root_info)
                     }
@@ -4730,12 +5089,12 @@ priv fn render_svg_events_into(
                             if vb.2 == 0.0 || vb.3 == 0.0 { break }
                         }
                         let _ = push_ancestor_if_id(mut ctx, doc, attrs, idx)
-                        let (r_clip, r_mask, r_filt) = resolve_elem_effects(doc, root_meta, ctx)
+                        let (r_clip, r_mask, r_filt) = resolve_elem_effects(doc, root_meta, mut ctx)
                         let r_clip_rect = ClipRect { x0: 0, y0: 0, x1: canvas.width, y1: canvas.height }
                         let r_bb = bbox_empty()
                         let r_skip = false
                         if ((r_clip is .Some) || (r_mask is .Some) || (r_filt is .Some)) &&
-                           effects_need_bbox(r_clip, r_mask, r_filt, ctx) {
+                           effects_need_bbox(doc, r_clip, r_mask, r_filt, ctx) {
                             r_bb = compute_ctx_subtree_bbox(
                                 doc, events, event_attrs, idx + 1, false, vp,
                                 0, root_anc.view_of(), true, root_meta, mut ctx,
@@ -4877,6 +5236,10 @@ pub struct RenderOutput {
     pub css_warning: bool,
     pub text_warning: bool = false,
     pub image_warning: bool = false,
+    /// True when any coverage was dropped, truncated, or approximated due to a limit
+    /// or an unsupported clip/mask construct; ordinary images still render leniently,
+    /// while mask/matte consumers treat the render as missing.
+    pub coverage_incomplete: bool = false,
 }
 
 /// Single-tokenization render path for `isocastd`'s `--svg-render` child (note 14).
@@ -4939,7 +5302,8 @@ pub fn render_bounded_with_fonts(data: [u8], req_w: u64, req_h: u64, max_dim: u6
     let css_warning = ctx.css.truncated || ctx.css.has_unsupported
     let text_warning = ctx.text_warning || ctx.text_store.truncated
     let image_warning = ctx.image_warning
-    RenderOutput { surface: canvas_into_surface(move canvas), orig_w, orig_h, css_warning, text_warning, image_warning }
+    let coverage_incomplete = ctx.coverage_incomplete || ctx.css.truncated
+    RenderOutput { surface: canvas_into_surface(move canvas), orig_w, orig_h, css_warning, text_warning, image_warning, coverage_incomplete }
 }
 
 /// Renders `data` onto a transparent background and returns tightly packed straight RGBA8 pixels.
@@ -5133,4 +5497,160 @@ test "P62 round 2 blockers B1-B9 and fidelity regressions" {
     assert tp <= MAX_TOTAL_FILTER_PRIMS && tm <= MAX_TOTAL_FILTER_MERGE_NODES
     let s11 = canvas_into_surface(move c11)
     assert s11.pixels[1] == 255u8 // f1999 marked over_limit -> left unfiltered
+    assert !ctx11.coverage_incomplete
+}
+
+test "SVG coverage_incomplete tracks limits while keeping lenient renders, chained OBB, clipped use, and axis-aligned shortcuts" {
+    // 1. Mixed-unit chained clipPath (userSpaceOnUse -> objectBoundingBox) computes bbox and clips cleanly.
+    let mix = render_bounded(b"<svg width='16' height='8'><defs><clipPath id='p' clipPathUnits='objectBoundingBox'><rect x='.5' width='.5' height='1'/></clipPath><clipPath id='c' clip-path='url(#p)'><path d='M0 0H16V8H0Z'/></clipPath></defs><rect width='16' height='8' fill='#fff'/><rect width='16' height='8' fill='#000' clip-path='url(#c)'/></svg>", 0, 0, 8192)?
+    assert !mix.coverage_incomplete
+    assert mix.surface.pixels[(4u64 * 16 + 2) * 4] == 255u8
+    assert mix.surface.pixels[(4u64 * 16 + 12) * 4] == 0u8
+
+    // 2. Bbox walk hitting MAX_BBOX_VISITS sets coverage_incomplete while still rendering.
+    let bb_doc = "<svg width='16' height='8'><defs><clipPath id='rh' clipPathUnits='objectBoundingBox'><rect x='.5' width='.5' height='1'/></clipPath><g id='blk'>"
+    for _ in 0..256u64 { bb_doc.push("<g/>") }
+    bb_doc.push("</g></defs><g clip-path='url(#rh)'><rect width='8' height='8' fill='#fff'/>")
+    for _ in 0..257u64 { bb_doc.push("<use href='#blk'/>") }
+    bb_doc.push("<rect x='8' width='8' height='8' fill='#fff'/></g></svg>")
+    let bb_out = render_bounded(bb_doc, 0, 0, 8192)?
+    assert bb_out.coverage_incomplete
+
+    // 3. clip-path on <use> inside <clipPath> is intersected before unioning.
+    let cu = render_bounded(b"<svg width='16' height='8'><defs><rect id='full' width='16' height='8'/><clipPath id='lh'><rect width='8' height='8'/></clipPath><clipPath id='c'><use href='#full' clip-path='url(#lh)'/></clipPath></defs><rect width='16' height='8' fill='#fff' clip-path='url(#c)'/></svg>", 0, 0, 8192)?
+    assert !cu.coverage_incomplete
+    assert cu.surface.pixels[(4u64 * 16 + 2) * 4 + 3] == 255u8
+    assert cu.surface.pixels[(4u64 * 16 + 12) * 4 + 3] == 0u8
+
+    // 4. <text> inside <clipPath> is flagged as incomplete coverage.
+    let ct = render_bounded(b"<svg width='16' height='8'><defs><clipPath id='c'><text x='0' y='6'>A</text></clipPath></defs><rect width='16' height='8' fill='#fff' clip-path='url(#c)'/></svg>", 0, 0, 8192)?
+    assert ct.coverage_incomplete
+
+    // 5. CSS general-sibling hop cap sets coverage_incomplete; @media alone does not.
+    let cs = "<svg width='16' height='8'><style>#seed ~ #t { clip-path: url(#lh); }</style><defs><clipPath id='lh'><rect width='8' height='8'/></clipPath></defs><g id='seed'/>"
+    for _ in 0..65u64 { cs.push("<g/>") }
+    cs.push("<rect id='t' width='16' height='8' fill='#fff'/></svg>")
+    assert render_bounded(cs, 0, 0, 8192)?.coverage_incomplete
+
+    let ok_unsup = render_bounded(b"<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'><style>@media print { rect { fill: #f00; } }</style><defs><path id='p' d='M0 8H16'/><filter id='u'><feSpecularLighting/></filter></defs><rect width='16' height='16' fill='#00ff00' filter='url(#u)'/><image href='https://example.invalid/x.png' width='16' height='16'/><text><textPath href='#p'>hi</textPath></text></svg>", 0, 0, 8192)?
+    assert !ok_unsup.coverage_incomplete
+    assert ok_unsup.surface.pixels[(8u64 * 16 + 8) * 4 + 1] == 255u8
+
+    // 6. Path command cap sets PathBuf.truncated; ordinary syntax stop does not.
+    let pb = path_buf_new(16)
+    let bad_d = b"M0 0L4 4?"
+    parse_path_d(bad_d, Span { start: 0, end: bad_d.len }, mut pb)
+    assert !pb.truncated
+    let huge_d = std.text.repeat("H0", MAX_PATH_COMMANDS)
+    let full_d = "M0 0${huge_d}L8 8"
+    parse_path_d(full_d, Span { start: 0, end: full_d.len() }, mut pb)
+    assert pb.truncated
+
+    // 7. Non-clip/mask limits (patterns, images, filter counts, plain opacity groups) do not set coverage_incomplete.
+    let pat_doc = "<svg width='8' height='8'><defs><pattern id='p' width='2' height='2' patternUnits='userSpaceOnUse'><rect width='2' height='2' fill='#000'/></pattern></defs>"
+    for _ in 0..(MAX_PATTERN_OPS + 1) { pat_doc.push("<rect width='2' height='2' fill='url(#p)'/>") }
+    pat_doc.push("</svg>")
+    assert !render_bounded(pat_doc, 0, 0, 8192)?.coverage_incomplete
+
+    let img_doc = "<svg width='8' height='8'>"
+    for _ in 0..(MAX_EMBEDDED_IMAGES + 1) { img_doc.push("<image href='https://example.invalid/a.png' width='1' height='1'/>") }
+    img_doc.push("</svg>")
+    assert !render_bounded(img_doc, 0, 0, 8192)?.coverage_incomplete
+
+    let fops_doc = "<svg width='4' height='4'><defs><filter id='f'><feOffset dx='0' dy='0'/></filter></defs>"
+    for _ in 0..(MAX_FILTER_OPS + 1) { fops_doc.push("<rect width='4' height='4' fill='#fff' filter='url(#f)'/>") }
+    fops_doc.push("</svg>")
+    assert !render_bounded(fops_doc, 0, 0, 8192)?.coverage_incomplete
+
+    let g17 = std.text.repeat("<g opacity='0.99'>", MAX_LAYER_DEPTH + 1)
+    let e17 = std.text.repeat("</g>", MAX_LAYER_DEPTH + 1)
+    assert !render_bounded("<svg width='8' height='8'>${g17}<rect width='8' height='8' fill='#fff'/>${e17}</svg>", 0, 0, 8192)?.coverage_incomplete
+
+    // 7b. Adjacent-sibling CSS inside <clipPath> matches past hidden siblings on <use>.
+    let sib_cp = render_bounded(b"<svg width='16' height='8'><style>#seed + #target { clip-path: url(#lh); }</style><defs><rect id='full' width='16' height='8'/><clipPath id='lh'><rect width='8' height='8'/></clipPath><clipPath id='c'><rect id='seed' display='none'/><use id='target' href='#full'/></clipPath></defs><rect width='16' height='8' fill='#fff' clip-path='url(#c)'/></svg>", 0, 0, 8192)?
+    assert !sib_cp.coverage_incomplete
+    assert sib_cp.surface.pixels[(4u64 * 16 + 2) * 4 + 3] == 255u8
+    assert sib_cp.surface.pixels[(4u64 * 16 + 12) * 4 + 3] == 0u8
+
+    // 7c. Near-axis shear whose quantized edge crosses an integer pixel does not open an extra column.
+    let na_m = render_bounded(b"<svg width='32' height='8'><defs><mask id='m' maskUnits='userSpaceOnUse' x='0' y='0' width='8' height='8'><rect width='32' height='8' fill='#fff'/></mask></defs><g transform='matrix(1 0 0.00001 1 0 0)'><rect width='32' height='8' fill='#fff' mask='url(#m)'/></g></svg>", 0, 0, 8192)?
+    assert !na_m.coverage_incomplete
+    assert na_m.surface.pixels[(4u64 * 32 + 7) * 4 + 3] == 255u8
+    assert na_m.surface.pixels[(4u64 * 32 + 8) * 4 + 3] == 0u8
+
+    let na_vp = render_bounded(b"<svg width='32' height='8'><g transform='matrix(1 0 0.00001 1 0 0)'><svg width='8' height='8' overflow='hidden'><rect width='32' height='8' fill='#fff'/></svg></g></svg>", 0, 0, 8192)?
+    assert !na_vp.coverage_incomplete
+    assert na_vp.surface.pixels[(4u64 * 32 + 7) * 4 + 3] == 255u8
+    assert na_vp.surface.pixels[(4u64 * 32 + 8) * 4 + 3] == 0u8
+
+    let na_mk = render_bounded(b"<svg width='32' height='8'><defs><marker id='mk' markerUnits='userSpaceOnUse' markerWidth='8' markerHeight='8' refX='0' refY='0' overflow='hidden'><rect width='32' height='8' fill='#fff'/></marker></defs><path d='M0 0L4 0' transform='matrix(1 0 0.00001 1 0 0)' marker-start='url(#mk)'/></svg>", 0, 0, 8192)?
+    assert !na_mk.coverage_incomplete
+    assert na_mk.surface.pixels[(4u64 * 32 + 7) * 4 + 3] == 255u8
+    assert na_mk.surface.pixels[(4u64 * 32 + 8) * 4 + 3] == 0u8
+
+    // 8. Chained clip/mask and layer-depth limits keep rendering leniently with coverage_incomplete.
+    let c9 = "<svg width='16' height='8'><defs>"
+    for i in 0..(MAX_CLIP_DEPTH + 1) {
+        let w = if i == MAX_CLIP_DEPTH { 8u64 } else { 16u64 }
+        if i < MAX_CLIP_DEPTH {
+            c9.push("<clipPath id='c${i}' clip-path='url(#c${i + 1})'><rect width='${w}' height='8'/></clipPath>")
+        } else {
+            c9.push("<clipPath id='c${i}'><rect width='${w}' height='8'/></clipPath>")
+        }
+    }
+    c9.push("</defs><rect width='16' height='8' fill='#fff' clip-path='url(#c0)'/></svg>")
+    assert render_bounded(c9, 0, 0, 8192)?.coverage_incomplete
+
+    let m5 = "<svg width='16' height='8'><defs>"
+    for i in 0..(MAX_MASK_DEPTH + 1) {
+        let w = if i == MAX_MASK_DEPTH { 8u64 } else { 16u64 }
+        if i < MAX_MASK_DEPTH {
+            m5.push("<mask id='m${i}' maskUnits='userSpaceOnUse' x='0' y='0' width='16' height='8' mask='url(#m${i + 1})'><rect width='${w}' height='8' fill='#fff'/></mask>")
+        } else {
+            m5.push("<mask id='m${i}' maskUnits='userSpaceOnUse' x='0' y='0' width='16' height='8'><rect width='${w}' height='8' fill='#fff'/></mask>")
+        }
+    }
+    m5.push("</defs><rect width='16' height='8' fill='#fff' mask='url(#m0)'/></svg>")
+    assert render_bounded(m5, 0, 0, 8192)?.coverage_incomplete
+
+    let g16 = std.text.repeat("<g opacity='0.999'>", MAX_LAYER_DEPTH)
+    let e16 = std.text.repeat("</g>", MAX_LAYER_DEPTH)
+    let op_over = "<svg width='16' height='8'><defs><clipPath id='h'><path d='M0 0H8V8H0Z'/></clipPath></defs>${g16}<rect width='16' height='8' fill='#fff' clip-path='url(#h)'/>${e16}</svg>"
+    assert render_bounded(op_over, 0, 0, 8192)?.coverage_incomplete
+
+    // 9. Tiny shear over a huge extent avoids the fast path; quarter turns and negligible roundoff keep it.
+    let sh_clip = render_bounded(b"<svg width='320' height='20'><defs><clipPath id='c' transform='matrix(1 0 0.0000008 1 0 0)'><rect x='0' y='0' width='160' height='200000000'/></clipPath></defs><rect width='320' height='20' fill='#fff' clip-path='url(#c)'/></svg>", 0, 0, 8192)?
+    assert !sh_clip.coverage_incomplete
+    assert sh_clip.surface.pixels[(10u64 * 320 + 80) * 4 + 3] == 255u8
+    assert sh_clip.surface.pixels[(10u64 * 320 + 240) * 4 + 3] == 0u8
+
+    let sh_vp = render_bounded(b"<svg width='320' height='20'><g transform='matrix(1 0 0.0000008 1 0 0)'><svg width='160' height='200000000' overflow='hidden'><rect width='320' height='20' fill='#fff'/></svg></g></svg>", 0, 0, 8192)?
+    assert !sh_vp.coverage_incomplete
+    assert sh_vp.surface.pixels[(10u64 * 320 + 80) * 4 + 3] == 255u8
+    assert sh_vp.surface.pixels[(10u64 * 320 + 240) * 4 + 3] == 0u8
+
+    let sh_mk = render_bounded(b"<svg width='320' height='20'><defs><marker id='mk' markerUnits='userSpaceOnUse' markerWidth='160' markerHeight='200000000' refX='0' refY='0' overflow='hidden'><rect width='320' height='20' fill='#fff'/></marker></defs><path d='M0 0L10 0' transform='matrix(1 0 0.0000008 1 0 0)' marker-start='url(#mk)'/></svg>", 0, 0, 8192)?
+    assert !sh_mk.coverage_incomplete
+    assert sh_mk.surface.pixels[(10u64 * 320 + 80) * 4 + 3] == 255u8
+    assert sh_mk.surface.pixels[(10u64 * 320 + 240) * 4 + 3] == 0u8
+
+    // Quarter-turn and 1e-12 roundoff nested <svg> and <rect> clipPath allocate zero extra layers.
+    let ctx_aa = svg_context_new()
+    let c_aa = canvas_try_new(128, 128)?
+    let vp_aa = probe_svg_viewport("", 128, 128)?
+    render_svg_into(b"<svg width='128' height='128'><defs><clipPath id='q' transform='translate(64 0) rotate(90)'><rect width='32' height='64'/></clipPath></defs><g transform='matrix(1 0 1e-12 1 0 0)'><svg width='64' height='64' overflow='hidden'><rect width='128' height='128' fill='#0f0'/></svg></g><g transform='translate(64 0) rotate(90)'><svg width='64' height='64' overflow='hidden'><rect width='128' height='128' fill='#00f'/></svg></g><rect width='128' height='128' fill='#f00' clip-path='url(#q)'/></svg>", vp_aa, 0, true, mut c_aa, mut ctx_aa)
+    assert ctx_aa.layer_alloc_bytes == 0
+    assert !ctx_aa.coverage_incomplete
+
+    // 10. Repeated equal-size filter applications reuse ctx.filter_pool without recharging layer_alloc_bytes.
+    let ctx_f = svg_context_new()
+    let c_f = canvas_try_new(64, 64)?
+    let vp_f = probe_svg_viewport("", 64, 64)?
+    let f_doc = "<svg width='64' height='64'><defs><filter id='b' x='0' y='0' width='64' height='64' filterUnits='userSpaceOnUse'><feGaussianBlur stdDeviation='2'/></filter></defs>"
+    for _ in 0..8u64 { f_doc.push("<rect width='64' height='64' fill='#fff' filter='url(#b)'/>") }
+    f_doc.push("</svg>")
+    render_svg_into(f_doc, vp_f, 0, true, mut c_f, mut ctx_f)
+    assert !ctx_f.coverage_incomplete
+    // 1 layer (16 KiB) + 3 filter working buffers (48 KiB) = 64 KiB, not 8 * 48 KiB.
+    assert ctx_f.layer_alloc_bytes <= 64u64 * 64u64 * 4u64 * 4u64
 }
