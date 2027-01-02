@@ -190,8 +190,13 @@ priv fn clear_preview(mut s: Server, mut out: isocast.control.Outcome, id: str) 
 priv fn edit_output(mut s: Server, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, method: str, p: std.json.Value) -> std.json.Value fails { isocast.proto.RpcError } {
     let doc = s.ctl.setup.raw.clone()
     let id = isocast.proto.text(p, "canvas", "main")
+    let restricted = !(caller is .LocalPerson { .. })
     if method.starts_with("canvas_") {
-        let next = change_canvas(doc, id, method, p)?
+        let params = if restricted && method != "canvas_remove" {
+            let live_c = if method == "canvas_add" { std.json.Value.Null } else { extra_canvas(doc, id) }
+            restore_redacted_value(live_c, p, method, "")?
+        } else { p.clone() }
+        let next = change_canvas(doc, id, method, params)?
         let _ = isocast.control.apply_document(mut s.ctl, mut out, caller, next, false)?
         let rows: Vec<std.json.Value> = []
         let all: Vec<isocast.proto.Canvas> = [s.ctl.setup.canvas.clone()]
@@ -211,7 +216,22 @@ priv fn edit_output(mut s: Server, mut out: isocast.control.Outcome, caller: iso
     let row = if id == "main" { doc.clone() } else { extra_canvas(doc, id) }
     if row.is_null() { fail wrong_state("canvas: unknown canvas '$id'") }
     let st = isocast.proto.get(row, "stream")
-    let changed = change_destination(mut st, method, p)?
+    let params = if restricted && method != "stream_destination_remove" {
+        let dest_id = isocast.proto.text(p, "id", "")
+        let live_d = if method == "stream_destination_add" {
+            std.json.Value.Null
+        } else if dest_id == "main" {
+            st.clone()
+        } else {
+            let found = std.json.Value.Null
+            for item in isocast.proto.items(isocast.proto.get(st, "destinations")) {
+                if isocast.proto.text(item, "id", "") == dest_id { found = item.clone(); break }
+            }
+            found
+        }
+        restore_redacted_value(live_d, p, method, "")?
+    } else { p.clone() }
+    let changed = change_destination(mut st, method, params)?
     row = assigned(row, "stream", st)
     let next = if id == "main" { row.clone() } else { replace_canvas(doc, id, row) }
     let _ = isocast.control.apply_document(mut s.ctl, mut out, caller, next, false)?
@@ -250,4 +270,26 @@ test "canvas_add refuses reserved scene field names while allowing canvas_remove
     let legacy = isocast.proto.merge_patch(base, isocast.proto.parse_json(r#"{"canvases":[{"id":"transition","width":180,"height":320,"fps":30}]}"#)?)
     let removed = change_canvas(legacy, "transition", "canvas_remove", isocast.proto.object([]))?
     assert extra_canvas(removed, "transition").is_null()
+}
+
+test "restricted stream_destination_set and canvas_set enforce placeholder write-back" {
+    let s = deferred_test_server(r#"{"version":1,"name":"Out","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"bars","kind":"color"},{"id":"tone","kind":"tone"}],"scenes":[{"id":"main","items":[{"source":"bars"}]}],"recording":{"folder":"/t","program":{"encoder":{"codec":"h264"},"audio":["tone"]}},"stream":{"service":"custom","server":"srt://127.0.0.1:9000?streamid=SRTSECRET"}}"#)?
+    defer s.key.wipe()
+    let out = isocast.control.Outcome { reply: .Immediate("") }
+    let remote = isocast.proto.Caller.RemotePeer { id: "peer", name: "Pad", can_apply: true }
+
+    // Fabricated or mutated placeholders are refused instead of overwriting the stored server URL.
+    assert (try edit_output(mut s, mut out, remote, "stream_destination_set",
+        isocast.proto.parse_json(r#"{"id":"main","server":"[private]"}"#)?)) is .Err(e1) && e1.code == isocast.proto.NOT_PERMITTED
+    assert (try edit_output(mut s, mut out, remote, "stream_destination_set",
+        isocast.proto.parse_json(r#"{"id":"main","server":"srt://127.0.0.1:9001?streamid=[redacted]"}"#)?)) is .Err(e2) && e2.code == isocast.proto.NOT_PERMITTED
+
+    // Unchanged redacted SRT server URL restores the stored secret cleanly.
+    let _ = edit_output(mut s, mut out, remote, "stream_destination_set",
+        isocast.proto.parse_json(r#"{"id":"main","server":"srt://127.0.0.1:9000?streamid=[redacted]","video_bitrate_kbps":4500}"#)? )?
+    assert s.ctl.setup.raw.encode().contains("SRTSECRET")
+
+    // Restricted canvas_add refuses placeholder name.
+    assert (try edit_output(mut s, mut out, remote, "canvas_add",
+        isocast.proto.parse_json(r#"{"canvas":"vertical","name":"[private]"}"#)?)) is .Err(e3) && e3.code == isocast.proto.NOT_PERMITTED
 }

@@ -8,20 +8,21 @@ namespace audiograph.coreaudio
 @repr(C)
 priv struct Row {
     channels: u32, rate: u32, transport: u32, input: u32, preferred: u32, hfp: u32, pid: u32, playing: u32,
-    uid: [u8; 512], name: [u8; 512],
+    uid: [u8; 512], name: [u8; 512], bundle_id: [u8; 512],
 }
 
 pub shareable extern service Sys {
     priv fn list(mut rows: [Row]) -> u64 = "blood_ca_list"
-    priv fn open(uid: [u8], first: u32, stereo: bool, input: bool) -> u64 = "blood_ca_open"
+    priv fn open(uid: [u8], first: u32, second: u32, stereo: bool, input: bool, exclude: [u8], mut handle: u64) -> i32 = "blood_ca_open"
     priv fn close(handle: u64) = "blood_ca_close"
     priv fn read(handle: u64, mut audio: [f32], mut pts: i64) -> i32 = "blood_ca_read"
     priv fn write(handle: u64, audio: [f32]) -> i32 = "blood_ca_write"
-    priv fn stats(handle: u64, mut xruns: u64, mut frames: u64, mut rate: u32, mut hfp: bool) -> bool = "blood_ca_stats"
+    priv fn stats(handle: u64, mut xruns: u64, mut frames: u64, mut rate: u32, mut hfp: bool) -> i32 = "blood_ca_stats"
     priv fn realtime(period: u32, computation: u32, constraint: u32) -> bool = "blood_ca_realtime"
     priv fn now() -> u64 = "blood_ca_now"
     priv fn wait(deadline: u64) -> bool = "blood_ca_wait"
     priv fn exercise() -> u32 = "blood_ca_ring_test"
+    priv fn exercise_tap() -> u32 = "blood_ca_tap_test"
 }
 
 priv fn string(data: [u8]) -> str {
@@ -30,37 +31,64 @@ priv fn string(data: [u8]) -> str {
     std.text.from_utf8_lossy(data[0..n])
 }
 
+priv fn empty_row() -> Row {
+    Row { channels: 0, rate: 0, transport: 0, input: 0, preferred: 0, hfp: 0, pid: 0, playing: 0,
+          uid: [0; 512], name: [0; 512], bundle_id: [0; 512] }
+}
+
 priv fn devices() -> Vec<audiograph.Device> needs { Sys } fails { audiograph.Error } {
-    let rows: Vec<Row> = []
-    let count = Sys.list(mut rows)
-    for _ in 0u64..3 {
+    // Pre-size for ordinary hosts so discovery normally crosses FFI once.
+    let rows = Vec.filled(32u64, empty_row())
+    for _ in 0u64..4 {
+        let count = Sys.list(mut rows)
         if count > 65536 { fail .Capacity }
-        rows = Vec.filled(count, Row { channels: 0, rate: 0, transport: 0, input: 0,
-                                       preferred: 0, hfp: 0, pid: 0, playing: 0, uid: [0; 512], name: [0; 512] })
-        count = Sys.list(mut rows)
         if count <= rows.len() {
             let result = Vec.with_capacity<audiograph.Device>(count)
             for i in 0..count {
                 let d = rows[i]
                 result.push(audiograph.Device { uid: string(d.uid), name: string(d.name), input: d.input != 0,
                     channels: d.channels, sample_rate: d.rate, is_default: d.preferred != 0,
-                    transport: d.transport, is_bluetooth_hfp: d.hfp != 0, pid: d.pid, playing: d.playing != 0 })
+                    transport: d.transport, is_bluetooth_hfp: d.hfp != 0, pid: d.pid, playing: d.playing != 0,
+                    bundle_id: string(d.bundle_id) })
             }
             return result
         }
+        rows = Vec.filled(count, empty_row())
     }
     fail .Device
 }
 
+priv fn check(rc: i32) fails { audiograph.Error } {
+    match rc {
+        -1 => fail .Stale, -2 => fail .Device, -3 => fail .Disabled,
+        -4 => fail .InvalidConfig, -5 => fail .Capacity, 0 | 1 => {}, _ => fail .Device,
+    }
+}
+
+priv fn encode_exclude(items: Vec<str>) -> Vec<u8> fails { audiograph.Error } {
+    let out: Vec<u8> = []
+    for item in items {
+        let trimmed = item.trim()
+        if trimmed.is_empty() || item.contains("\u{0}") { fail .InvalidConfig }
+        for i in 0..trimmed.len() { out.push(trimmed.byte(i)) }
+        out.push(0u8)
+    }
+    out
+}
+
 priv fn open(issuer: audiograph.Stream.Issuer, config: audiograph.Open, input: bool)
     -> audiograph.Stream needs { Sys } fails { audiograph.Error } {
-    let handle = Sys.open(config.uid, config.first_channel, config.stereo, input)
+    if !input && !config.exclude.is_empty() { fail .InvalidConfig }
+    let excluded = encode_exclude(config.exclude)?
+    let second = if config.stereo { config.right_channel() } else { config.first_channel }
+    let handle = 0u64
+    check(Sys.open(config.uid, config.first_channel, second, config.stereo, input, excluded, mut handle))?
     if handle == 0 { fail .Device }
     audiograph.Stream.mint(issuer, handle, input)
 }
 
 priv fn validate(rc: i32) fails { audiograph.Error } {
-    if rc < 0 { fail .Stale }
+    check(rc)?
     if rc == 0 { fail .WouldBlock }
 }
 
@@ -91,7 +119,7 @@ pub layer Live: audiograph.AudioIo needs { Sys } {
         let frames = 0u64
         let sample_rate = 0u32
         let is_bluetooth_hfp = false
-        if !Sys.stats(id, mut xruns, mut frames, mut sample_rate, mut is_bluetooth_hfp) { fail .Stale }
+        check(Sys.stats(id, mut xruns, mut frames, mut sample_rate, mut is_bluetooth_hfp))?
         audiograph.Stats { xruns, frames, sample_rate, is_bluetooth_hfp }
     }
     fn close(move s: audiograph.Stream) {
@@ -121,11 +149,23 @@ test "enumeration and foreign handle rejection without starting devices" {
         let result = try audiograph.AudioIo.read_block(mut s)
         audiograph.AudioIo.close(move s)
         assert result is .Err(.Stale)
+        match try audiograph.AudioIo.open_input(audiograph.Open { uid: "system:", exclude: ["  "], ..audiograph.Open.default() }) {
+            .Ok(stream) => { audiograph.AudioIo.close(move stream); assert false },
+            .Err(e) => assert e == .InvalidConfig,
+        }
+        match try audiograph.AudioIo.open_output(audiograph.Open { uid: "", exclude: ["Music"], ..audiograph.Open.default() }) {
+            .Ok(stream) => { audiograph.AudioIo.close(move stream); assert false },
+            .Err(e) => assert e == .InvalidConfig,
+        }
     }
 }
 
-test "foreign pthread through HAL callback with silence and bounded full ring" {
+test "foreign pthread through HAL callback with silence, non-consecutive channels and bounded full ring" {
     provide { Sys } { assert Sys.exercise() == 10000 }
+}
+
+test "tap owner matching, localized and flat bundles, post-listen refresh and exclusion rules" {
+    provide { Sys } { assert Sys.exercise_tap() == 1 }
 }
 
 test "time constraint policy and absolute media deadline" {

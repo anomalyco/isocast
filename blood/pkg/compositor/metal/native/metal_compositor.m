@@ -725,7 +725,8 @@ static bool prepare_delays(MetalEngine *e, const DelaySpec *delays, size_t delay
 
 static bool encode_filter_pass(id<MTLCommandBuffer> cmd, id<MTLRenderPipelineState> pso,
                                id<MTLTexture> target, uint32_t w, uint32_t h,
-                               const ShaderLayerUniforms *u, id<MTLTexture> t0, id<MTLTexture> t1) {
+                               const ShaderLayerUniforms *u, id<MTLTexture> t0, id<MTLTexture> t1,
+                               id<MTLTexture> t2) {
     MTLRenderPassDescriptor *r = [MTLRenderPassDescriptor renderPassDescriptor];
     r.colorAttachments[0].texture = target;
     r.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -741,6 +742,7 @@ static bool encode_filter_pass(id<MTLCommandBuffer> cmd, id<MTLRenderPipelineSta
     [enc setFragmentBytes:u length:sizeof(*u) atIndex:0];
     if (t0) [enc setFragmentTexture:t0 atIndex:0];
     if (t1) [enc setFragmentTexture:t1 atIndex:1];
+    if (t2) [enc setFragmentTexture:t2 atIndex:2];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
     [enc endEncoding];
     return true;
@@ -794,6 +796,7 @@ static id<MTLTexture> draw_filters(id<MTLCommandBuffer> cmd, MetalEngine *e, Sha
         u.corner_radius = u.rotation_rad = 0;
         id<MTLTexture> s0 = t0;
         id<MTLTexture> s1 = t1;
+        id<MTLTexture> s2 = nil;
         int ordered = 0;
         if (decode_mask) {
             if (!mt0 || layer->mask_kind < 1u || layer->mask_kind > 3u) return nil;
@@ -809,7 +812,7 @@ static id<MTLTexture> draw_filters(id<MTLCommandBuffer> cmd, MetalEngine *e, Sha
             s1 = mt1;
             ordered = 0;
         } else if (i == 0) {
-            u.fx.flags = source.fx.flags & 64u;
+            u.fx.flags = source.fx.flags & (64u | 8192u);
             ordered = 0;
         } else {
             u.fx.flags = 4096u;
@@ -820,7 +823,7 @@ static id<MTLTexture> draw_filters(id<MTLCommandBuffer> cmd, MetalEngine *e, Sha
                     if (p->delay_write > MAX_DELAY_SLOTS) return nil;
                     id<MTLTexture> wtex = e->delays[p->delay_write - 1];
                     if (!wtex || p->width > wtex.width || p->height > wtex.height) return nil;
-                    if (!encode_filter_pass(cmd, e->pso_layer[1][0][1], wtex, p->width, p->height, &u, input, nil))
+                    if (!encode_filter_pass(cmd, e->pso_layer[1][0][1], wtex, p->width, p->height, &u, input, nil, nil))
                         return nil;
                 }
                 id<MTLTexture> rtex = input;
@@ -829,7 +832,7 @@ static id<MTLTexture> draw_filters(id<MTLCommandBuffer> cmd, MetalEngine *e, Sha
                     rtex = e->delays[p->delay_read - 1];
                     if (!rtex || p->width > rtex.width || p->height > rtex.height) return nil;
                 }
-                if (!encode_filter_pass(cmd, e->pso_layer[0][0][1], target, p->width, p->height, &u, rtex, nil))
+                if (!encode_filter_pass(cmd, e->pso_layer[0][0][1], target, p->width, p->height, &u, rtex, nil, nil))
                     return nil;
                 input = target;
                 continue;
@@ -847,13 +850,15 @@ static id<MTLTexture> draw_filters(id<MTLCommandBuffer> cmd, MetalEngine *e, Sha
                 else if (cvf == kCVPixelFormatType_64RGBAHalf) mf = MTLPixelFormatRGBA16Float;
                 s1 = cached_iosurf_texture(e, p->aux_token, asurf, 0, mf, 0);
                 if (!s1 || p->aux_width > s1.width || p->aux_height > s1.height) return nil;
+                s2 = e->filters[p->base];
+                if (!s2 || s2 == target) return nil;
             } else {
                 s1 = e->filters[p->base];
             }
             if (!s0 || !s1 || s0 == target || s1 == target) return nil;
             ordered = 1;
         }
-        if (!encode_filter_pass(cmd, e->pso_layer[0][0][ordered], target, p->width, p->height, &u, s0, s1))
+        if (!encode_filter_pass(cmd, e->pso_layer[0][0][ordered], target, p->width, p->height, &u, s0, s1, s2))
             return nil;
         if (!decode_mask) input = target;
     }

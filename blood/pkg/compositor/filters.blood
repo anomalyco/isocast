@@ -2,6 +2,11 @@ namespace compositor
 
 // Same side limit as geometry filters. Bound the three allocations independently of chain length.
 pub const MAX_FILTER_SIDE: u32 = 8192
+/// Maximum filter passes accepted on a single layer (including mask-run barriers;
+/// stays above one 256-draw descriptor page and within MAX_FRAME_FILTER_STAGES).
+pub const MAX_FILTER_PASSES: u64 = 510
+/// Maximum scheduled filter stages across one FramePlan (matches Vulkan MAX_AUX_SURFACES).
+pub const MAX_FRAME_FILTER_STAGES: u64 = 512
 
 @derive(Copy)
 pub enum Shape { Rectangle, Ellipse, Circle, Polygon, Star, Heart }
@@ -71,7 +76,26 @@ pub enum Resample { Point, Bilinear, Bicubic, Lanczos, Area }
 // head: opcode, input width and height in pixels, sampler mode.
 // 1..3 key, 4 correction, 5 shape, 6 crop/pad, 7 scale, 8 scroll,
 // 9 sharpen, 10 gradient mask, 11 image mask, 12 lut, 13 render delay,
-// 20 luma wipe / matte (21 internal mask decode stage).
+// 14 source matte, 15 source mask, 20 luma wipe / matte (21 internal mask decode stage).
+
+@derive(Copy)
+pub enum MaskChannel { Luminance, Alpha, Red, Green, Blue }
+
+@derive(Copy)
+pub enum MaskFit { Stretch, Contain, Cover, None }
+
+@derive(Copy)
+pub struct SourceMaskParams {
+    pub channel: MaskChannel = .Luminance,
+    pub threshold: f32 = 0.5,
+    pub softness: f32 = 1.0,
+    pub fit: MaskFit = .Stretch,
+    pub scale: f32 = 1.0,
+    pub x: f32 = 0.5,
+    pub y: f32 = 0.5,
+    pub invert: bool = false,
+    pub combine: Combine = .Intersect,
+}
 // Geometry writes its output dimensions in a.xy; the following filter
 // and item crop/fit then operate in that space, including transparent pad.
 @repr(C)
@@ -251,6 +275,72 @@ pub fn FilterPass.source_matte(size: [u32; 2], channel: u32, threshold: f32, sof
     }
 }
 
+/// Apply an arbitrary rendered mask surface (aux_token) to any subject with full
+/// Rust source_mask options (channel, threshold, softness, fit, scale, x/y, invert, combine).
+pub fn FilterPass.source_mask(
+    size: [u32; 2],
+    mask_logical: [u32; 2],
+    aux_size: [u32; 2],
+    mask: SourceMaskParams,
+) -> FilterPass {
+    let w = std.num.max(1u32, size[0]).to_f32()
+    let h = std.num.max(1u32, size[1]).to_f32()
+    let mw = std.num.max(1u32, mask_logical[0]).to_f32()
+    let mh = std.num.max(1u32, mask_logical[1]).to_f32()
+    let (fw, fh) = match mask.fit {
+        .Stretch => (w, h),
+        .Contain => {
+            let k = std.num.min(w / mw, h / mh)
+            (mw * k, mh * k)
+        },
+        .Cover => {
+            let k = std.num.max(w / mw, h / mh)
+            (mw * k, mh * k)
+        },
+        .None => (mw, mh),
+    }
+    let scale = std.num.max(0.0001f32, if mask.scale.is_finite() { mask.scale } else { 1.0 })
+    let x = (if mask.x.is_finite() { mask.x } else { 0.5 }) * w
+    let y = (if mask.y.is_finite() { mask.y } else { 0.5 }) * h
+    let ch = match mask.channel {
+        .Luminance => 0.0f32, .Alpha => 1.0, .Red => 2.0, .Green => 3.0, .Blue => 4.0,
+    }
+    let combine = match mask.combine { .Intersect => 0.0f32, .Add => 1.0, .Subtract => 2.0 }
+    let tw = std.num.clamp(aux_size[0], 1, MAX_FILTER_SIDE).to_f32()
+    let th = std.num.clamp(aux_size[1], 1, MAX_FILTER_SIDE).to_f32()
+    FilterPass {
+        head: pass_head(15.0, size, combine),
+        a: [x, y, std.num.max(0.0001f32, fw * scale * 0.5), std.num.max(0.0001f32, fh * scale * 0.5)],
+        b: [ch, unit(mask.threshold, 0.5), unit(mask.softness, 1.0), if mask.invert { 1.0 } else { 0.0 }],
+        c: [tw, th, 0.0, 0.0],
+    }
+}
+
+/// Fail-closed source_mask pass when the mask picture cannot be drawn:
+/// outputs transparent black regardless of invert, threshold, or combine.
+pub fn FilterPass.source_mask_missing(size: [u32; 2], combine: Combine) -> FilterPass {
+    let mode = match combine { .Intersect => 0.0f32, .Add => 1.0, .Subtract => 2.0 }
+    FilterPass {
+        head: pass_head(15.0, size, mode),
+        a: [0.0, 0.0, 1.0, 1.0],
+        b: [0.0, 0.5, 1.0, 0.0],
+        c: [1.0, 1.0, 1.0, 0.0],
+    }
+}
+
+pub fn Layer.add_source_mask(
+    mut l: Layer, size: [u32; 2], mask_logical: [u32; 2], aux_size: [u32; 2],
+    mask: SourceMaskParams, token: frame.Token,
+) {
+    let idx = l.passes.len().to_u32()
+    l.passes.push(FilterPass.source_mask(size, mask_logical, aux_size, mask))
+    l.pass_bindings.push(PassBinding {
+        pass_index: idx, aux_token: token.bits(),
+        aux_width: std.num.clamp(aux_size[0], 1, MAX_FILTER_SIDE),
+        aux_height: std.num.clamp(aux_size[1], 1, MAX_FILTER_SIDE),
+    })
+}
+
 // Fit the actual vertices, including a star's notches. For odd point
 // counts the bounding-box centre and the circumcentre do not coincide.
 priv fn polygon_fit(n: u32, inner: f32, w: f32, h: f32) -> (f32, f32, f32) {
@@ -331,7 +421,7 @@ priv fn valid_pass(p: FilterPass) -> bool {
         for v in row { if !v.is_finite() { return false } }
     }
     let op = p.head[0]
-    let known = (op >= 1.0 && op <= 14.0) || op == 20.0
+    let known = (op >= 1.0 && op <= 15.0) || op == 20.0
     if !known || op != op.floor() { return false }
     for n in [p.head[1], p.head[2]] {
         if n < 1.0 || n > MAX_FILTER_SIDE.to_f32() || n != n.floor() { return false }
@@ -384,17 +474,29 @@ priv fn valid_pass(p: FilterPass) -> bool {
             p.a[1] >= 0.0 && p.a[1] <= 1.0 && p.a[2] >= 0.0 && p.a[2] <= 1.0 &&
             (p.a[3] == 0.0 || p.a[3] == 1.0)
     }
+    if op == 15.0 {
+        let missing = p.c[2]
+        if mode > 2.0 || (missing != 0.0 && missing != 1.0) { return false }
+        if missing == 1.0 { return true }
+        return p.a[2] > 0.0 && p.a[3] > 0.0 &&
+            p.b[0] >= 0.0 && p.b[0] <= 4.0 && p.b[0] == p.b[0].floor() &&
+            p.b[1] >= 0.0 && p.b[1] <= 1.0 && p.b[2] >= 0.0 && p.b[2] <= 1.0 &&
+            (p.b[3] == 0.0 || p.b[3] == 1.0) &&
+            p.c[0] >= 1.0 && p.c[1] >= 1.0 && p.c[0] <= MAX_FILTER_SIDE.to_f32() && p.c[1] <= MAX_FILTER_SIDE.to_f32() &&
+            p.c[0] == p.c[0].floor() && p.c[1] == p.c[1].floor()
+    }
     true
 }
 
 priv fn valid_chain(passes: Vec<FilterPass>, bindings: Vec<PassBinding>, has_mask: bool) -> bool {
+    if passes.len() > MAX_FILTER_PASSES { return false }
     let uses_ext = passes.any { p => pass_needs_mask(p) }
     for i in 0..passes.len() {
         let pass = passes[i]
         if !valid_pass(pass) { return false }
         let op = pass.head[0]
         if pass_needs_mask(pass) && !has_mask { return false }
-        if uses_ext && (op == 5.0 || op == 10.0) && pass.head[3] > 0.0 { return false }
+        if uses_ext && (op == 5.0 || op == 10.0 || op == 15.0) && pass.head[3] > 0.0 { return false }
         if op == 11.0 {
             let .Some(b) = find_binding(bindings, i.to_u32()) else { return false }
             if b.aux_token == 0 || b.aux_width.to_f32() != pass.c[0] || b.aux_height.to_f32() != pass.c[1] { return false }
@@ -404,6 +506,9 @@ priv fn valid_chain(passes: Vec<FilterPass>, bindings: Vec<PassBinding>, has_mas
         } else if op == 13.0 {
             let .Some(b) = find_binding(bindings, i.to_u32()) else { return false }
             if b.delay_id == 0 || b.delay_ms == 0 || b.delay_ms > 500 { return false }
+        } else if op == 15.0 && pass.c[2] < 0.5 {
+            let .Some(b) = find_binding(bindings, i.to_u32()) else { return false }
+            if b.aux_token == 0 || b.aux_width.to_f32() != pass.c[0] || b.aux_height.to_f32() != pass.c[1] { return false }
         }
         if i > 0 {
             let size = passes[i-1].size()
@@ -455,8 +560,8 @@ priv fn schedule_filters(layers: Vec<PlannedLayer>) -> (Vec<CanvasPass>, Vec<Del
         for pi in 0..ops.len() {
             let op = ops[pi]
             let ext = pass_needs_mask(op)
-            // shape_mask (5) and gradient_mask (10) share a mask run; image_mask (11) and ext wipes end it.
-            let mask = op.head[0] == 5.0 || op.head[0] == 10.0
+            // shape_mask (5), gradient_mask (10) and source_mask (15) share a mask run; image_mask (11) and ext wipes end it.
+            let mask = op.head[0] == 5.0 || op.head[0] == 10.0 || op.head[0] == 15.0
             if ext {
                 base = 1u32
                 in_run = false
@@ -472,7 +577,7 @@ priv fn schedule_filters(layers: Vec<PlannedLayer>) -> (Vec<CanvasPass>, Vec<Del
             let aux_token = 0u64
             let aux_width = 0u32
             let aux_height = 0u32
-            if op.head[0] == 11.0 || op.head[0] == 12.0 {
+            if op.head[0] == 11.0 || op.head[0] == 12.0 || (op.head[0] == 15.0 && op.c[2] < 0.5) {
                 if find_binding(bindings, pi.to_u32()) is .Some(b) {
                     aux_token = b.aux_token
                     aux_width = b.aux_width
