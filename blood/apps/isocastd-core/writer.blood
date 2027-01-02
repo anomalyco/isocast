@@ -13,7 +13,8 @@ priv struct Mux {
 }
 
 priv linear struct Sink {
-    routes: Vec<u64> = [], reason: u32 = 0, sealed: bool = false, inode: u64 = 0, file: Option<mediaio.File> = .None, path: str, hint: mediaio.CacheHint, mux: Mux, format: isocast.proto.ManifestFile,
+    routes: Vec<u64> = [], canvas_bit: u16 = 1, reason: u32 = 0, sealed: bool = false, restore_warned: bool = false, salvaged: bool = false, salvage_failed: bool = false, local_path: bool = false,
+    dir_pin: mediaio.DirPin = mediaio.DirPin.none(), leaf: str, file: Option<mediaio.File> = .None, path: str, hint: mediaio.CacheHint, mux: Mux, format: isocast.proto.ManifestFile,
 }
 
 priv fn sink(dir: str, fmt: isocast.proto.ManifestFile, delay: u32, header: [u8], video: codec.VideoCodec)
@@ -23,7 +24,7 @@ priv fn sink(dir: str, fmt: isocast.proto.ManifestFile, delay: u32, header: [u8]
     // Replay also constructs a Program sink, without write_take. Only ISO
     // track indices depend on the other files in the take.
     let routes: Vec<u64> = if fmt.kind == "iso" { [] } else { [0u64] }
-    Sink { routes, path: "$dir/${fmt.path}", hint, mux: Mux { delay: if tracks == 0 { 0 } else { delay.to_u64() }, header: header.to_vec(), tracks, video, queued: Vec.filled(tracks, std.VecDeque.new<Vec<u8>>()) }, format: fmt.clone() }
+    Sink { routes, leaf: fmt.path.clone(), path: "$dir/${fmt.path}", hint, mux: Mux { delay: if tracks == 0 { 0 } else { delay.to_u64() }, header: header.to_vec(), tracks, video, queued: Vec.filled(tracks, std.VecDeque.new<Vec<u8>>()) }, format: fmt.clone() }
 }
 
 priv fn close_sink(move s: Sink) needs { mediaio.Storage } {
@@ -33,11 +34,20 @@ priv fn close_sink(move s: Sink) needs { mediaio.Storage } {
 
 // Create the destination only when the first complete fragment is ready.
 // A split may already have a manifest when killed before the first sample.
-priv fn publish_ops(mut s: Sink) needs { mediaio.Storage, Host } fails { Fault } {
+priv fn publish_ops(mut s: Sink) needs { mediaio.Storage } fails { Fault } {
     if s.file.is_none() {
-        let file = mediaio.Storage.open(s.path, mediaio.OpenOptions { mode: .CreateNew, cache_hint: s.hint })
-            ?? fail fault("create: ${s.path}")
-        s.inode = Host.inode(s.path)
+        let file = if s.dir_pin.is_active() {
+            let d = mediaio.Storage.open_pinned_dir(s.dir_pin) ?? fail fault("create: ${s.path}")
+            defer { mediaio.Storage.close_dir(move d) ?? () }
+            mediaio.Storage.open_at(d, s.leaf, mediaio.OpenOptions { mode: .CreateNew, no_follow: true, cache_hint: s.hint })
+                ?? fail fault("create: ${s.path}")
+        } else if s.local_path {
+            mediaio.Storage.open(s.path, mediaio.OpenOptions { mode: .CreateNew, no_follow: true, cache_hint: s.hint })
+                ?? fail fault("create: ${s.path}")
+        } else {
+            mediaio.Storage.open(s.path, mediaio.OpenOptions { mode: .CreateNew, no_follow_any: true, cache_hint: s.hint })
+                ?? fail fault("create: ${s.path}")
+        }
         if std.mem.replace(mut s.file, .Some(move file)) is .Some(old) { mediaio.Storage.close(move old) ?? () }
     }
     let .Some(fd) = s.file.take() else { fail fault("missing media file") }
@@ -78,7 +88,7 @@ priv fn open_movie(mut s: Sink, video: codec.VideoCodec) needs { Host } fails { 
 }
 
 priv fn add_sample(mut s: Sink, move bytes: Vec<u8>, track: u64, audio: bool, sync: bool, dts: u64, duration: u32)
-    needs { mediaio.Storage, Host } fails { Fault } {
+    needs { mediaio.Storage } fails { Fault } {
     if s.mux.matroska.is_some() { return matroska_sample(mut s, move bytes, track, audio, sync, dts, duration)? }
     let .Some(movie) = s.mux.movie.take() else { fail fault("MP4 header missing") }
     let seq = movie.fragments()
@@ -111,7 +121,7 @@ priv fn available(m: Mux) -> u64 {
     count
 }
 
-priv fn catch_up(mut s: Sink, final: bool) needs { mediaio.Storage, Host } fails { Fault } {
+priv fn catch_up(mut s: Sink, final: bool) needs { mediaio.Storage } fails { Fault } {
     if s.mux.tracks == 0 { s.mux.samples = samples(s.mux.frames, s.format.fps); s.mux.committed = s.mux.samples; return }
     let end = samples(s.mux.frames, s.format.fps)+s.mux.delay
     while (s.mux.movie.is_some() || s.mux.matroska.is_some()) && s.mux.samples < end {
@@ -200,10 +210,16 @@ priv fn accept_sample(mut s: Sink, p: Sample, move data: Vec<u8>)
     if data.is_empty() { fail fault("empty encoder packet") }
     if p.audio {
         if !p.config {
-            let .Some(track) = (s.routes.find_index { id => id == p.track }) else { return }
-            if track >= s.mux.tracks { fail fault("unknown audio track") }
-            if s.mux.queued[track].len() >= 544 { fail fault("AAC queue overflow") }
-            s.mux.queued[track].push_back(move data)
+            if s.format.kind != "iso" {
+                if p.track != 0u32 || (p.audio_canvas_mask & s.canvas_bit) == 0u16 { return }
+                if s.mux.queued[0].len() >= 544 { fail fault("AAC queue overflow") }
+                s.mux.queued[0].push_back(move data)
+            } else {
+                let .Some(track) = (s.routes.find_index { id => id == p.track.to_u64() }) else { return }
+                if track >= s.mux.tracks { fail fault("unknown audio track") }
+                if s.mux.queued[track].len() >= 544 { fail fault("AAC queue overflow") }
+                s.mux.queued[track].push_back(move data)
+            }
         }
     } else if p.config { s.mux.header = move data }
     else if s.mux.hold_video && s.mux.tracks != 0 {
@@ -235,17 +251,34 @@ priv fn write_take(b: Bridge, cfg: Settings, take: u64, delay: u32, reserve: f64
     let d = b.desired.with { mut v => v.clone() }
     let identify = cfg.os == "linux" && cfg.hwtest == "encoder"
     let dir = std.text.from_utf8_slice(d.folder[0..d.len]) ?? fail fault("invalid take folder")
-    let raw_bytes = std.sys.Fs.read_regular_bounded_nofollow("$dir/take-$take.session.json", MAX_MANIFEST_BYTES) ?? fail fault("manifest read")
-    let raw = std.text.from_utf8_slice(raw_bytes.view_of()) ?? fail fault("manifest read")
+    let wdirs = open_writer_dirs(d, dir, cfg)?
+    defer release_writer_dirs(mut wdirs)
+    let raw = {
+        let proj_dir = mediaio.Storage.open_pinned_dir(wdirs.proj_pin) ?? fail fault("open take folder")
+        defer { mediaio.Storage.close_dir(move proj_dir) ?? () }
+        let used_m = 0u64
+        let hit_m = false
+        read_bounded_at_cap(proj_dir, "take-$take.session.json", MAX_MANIFEST_BYTES, 0, mut used_m, mut hit_m) ?? fail fault("manifest read")
+    }
     let m = std.json.decode<isocast.proto.Manifest>(raw) ?? fail fault("manifest decode")
+    wdirs.session = m.session.clone()
     if apply_take_manifest_sizes(mut m, sizes) {
-        if (try atomic(isocast.proto.manifest_path(m), isocast.proto.manifest_json(m))).is_err() {
-            notice(b, .ManifestFailed(take))
-        }
+        let ok = if isocast.proto.encode_manifest_bounded(m) is .Some(json) &&
+            (try mediaio.Storage.open_pinned_dir(wdirs.proj_pin)) is .Ok(pd) {
+            defer { mediaio.Storage.close_dir(move pd) ?? () }
+            (try atomic_at(pd, "take-$take.session.json", json)).is_ok()
+        } else { false }
+        if !ok { notice(b, .ManifestFailed(take)) }
     }
     if m.files.is_empty() || m.files.len() > headers.len() { fail fault("unsupported output count") }
     let sinks = Vec.new_linear<Sink>()
-    defer { Vec.drain_with(move sinks) { move s => close_sink(move s) } }
+    defer {
+        let idx = 0u64
+        Vec.drain_with(move sinks) { move s =>
+            close_sink_preserving(b, wdirs, move s, take, idx)
+            idx += 1
+        }
+    }
     let live_iso_ch = b.iso_channels.with { v => v.clone() }
     let sources: Vec<str> = []
     for i in 0..m.files.len() {
@@ -253,6 +286,8 @@ priv fn write_take(b: Bridge, cfg: Settings, take: u64, delay: u32, reserve: f64
         if has_separator(f.path) || f.path.contains("\u{0}") { fail fault("invalid media path") }
         let codec = if f.codec.is_empty() { video } else { program_codec(f.codec) }
         let s = sink(dir, f, delay, headers[i], codec)
+        s.dir_pin = wdirs.proj_pin
+        if f.kind != "iso" { s.canvas_bit = canvas_bit_for_sink(d, f.source) }
         if !audio { s.mux.tracks = 0 }
         else if f.kind == "iso" {
             for j in 0..s.format.audio.len() {
@@ -279,7 +314,12 @@ priv fn write_take(b: Bridge, cfg: Settings, take: u64, delay: u32, reserve: f64
         let msg = b.disk.recv() ?? fail fault("writer stopped")
         if msg is .Persist {
             if (b.manifest.with { mut slot => slot.take() }) is .Some(update) && update.path == isocast.proto.manifest_path(m) {
-                if update.json.len() > isocast.proto.MAX_MANIFEST_BYTES || (try atomic(update.path, update.json)).is_err() { notice(b, .ManifestFailed(take)) }
+                let ok = if update.json.len() <= isocast.proto.MAX_MANIFEST_BYTES &&
+                    (try mediaio.Storage.open_pinned_dir(wdirs.proj_pin)) is .Ok(pd) {
+                    defer { mediaio.Storage.close_dir(move pd) ?? () }
+                    (try atomic_at(pd, "take-$take.session.json", update.json)).is_ok()
+                } else { false }
+                if !ok { notice(b, .ManifestFailed(take)) }
             }
             continue
         }
@@ -335,6 +375,8 @@ priv fn write_take(b: Bridge, cfg: Settings, take: u64, delay: u32, reserve: f64
                 }
                 rows[i] = counts(sinks[i])
             }
+            let lost = restore_sinks(b, mut wdirs, mut sinks, take, true)
+            if !lost.is_empty() { fail fault(lost) }
             notice(b, .Finished { split, frames, iso: iso_frames, rows })
             return
         }
@@ -344,7 +386,7 @@ priv fn write_take(b: Bridge, cfg: Settings, take: u64, delay: u32, reserve: f64
             let now = micros()
             if !warned && now >= check_space_at {
                 check_space_at = now+500000
-                if (try mediaio.Storage.probe_volume(dir)) is .Ok(vol) {
+                if writer_probe_volume(wdirs) is .Some(vol) {
                     free_bytes = .Some(vol.avail_bytes)
                     if vol.is_read_only || vol.avail_bytes.to_f64() < floor_bytes {
                         warned = true
@@ -374,6 +416,14 @@ priv fn write_take(b: Bridge, cfg: Settings, take: u64, delay: u32, reserve: f64
             continue
         }
         if msg is .IsoEnded { iso_done = true; continue }
+        if msg is .RetireCanvas { canvas_bit } {
+            for i in 0..sinks.len() {
+                if !sinks[i].sealed && sinks[i].format.kind != "iso" && sinks[i].canvas_bit == canvas_bit {
+                    retire_canvas_sink(b, mut sinks[i], take, i)
+                }
+            }
+            continue
+        }
         let .Data(p) = msg else { fail fault("overlapping takes") }
         let _ = b.queued.fetch_sub(1, .AcqRel)
         let bytes = copy_packet(p)
@@ -401,13 +451,13 @@ priv fn write_take(b: Bridge, cfg: Settings, take: u64, delay: u32, reserve: f64
         if sinks[0].mux.frames >= checked+12 {
             checked = sinks[0].mux.frames
             if !warned {
-                if (try mediaio.Storage.probe_volume(dir)) is .Ok(volume) &&
+                if writer_probe_volume(wdirs) is .Some(volume) &&
                     (volume.is_read_only || volume.avail_bytes.to_f64() < floor_bytes) {
                     warned = true
                     notice(b, .DiskLow)
                 }
             }
-            for i in 0..sinks.len() { restore_file(b, mut sinks[i], dir, take, i)? }
+            let _ = restore_sinks(b, mut wdirs, mut sinks, take, false)
         }
         let floor = std.u64.MAX
         let primary_ready = sinks[0].format.kind != "iso" && sinks[0].mux.frames >= 6 && sinks[0].mux.committed > 0

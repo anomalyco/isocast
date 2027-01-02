@@ -88,15 +88,12 @@ priv fn scene_by_index(s: Server, index: u64) -> str fails { isocast.proto.RpcEr
     s.ctl.setup.scenes[index - 1].id.clone()
 }
 
-priv fn resolve_scene_step(s: Server, action: str, scene: str, canvas: str) -> (str, std.json.Value) fails { isocast.proto.RpcError } {
-    if canvas != "main" && canvas != "vertical" {
-        fail unavailable("canvas: $action supports main or vertical")
-    }
+priv fn resolve_scene_step(s: Server, action: str, scene: str, canvas: str) -> (str, std.json.Value) {
     let preview_only = action == "scene.preview" || action == "scene.preview_index"
     let staged = if canvas == "main" {
         !s.ctl.preview.is_empty()
     } else {
-        !isocast.proto.get(s.staged, canvas).is_null()
+        s.ctl.canvas_previews.contains(canvas)
     }
     let params = if canvas == "main" {
         isocast.proto.object([("scene", isocast.proto.string(scene))])
@@ -119,6 +116,8 @@ priv fn resolve_hotkey_requests(s: Server, action: str, args: std.json.Value) ->
         "recording.pause_toggle" => [(if s.ctl.rec_state is .Paused || s.demand.paused { "resume" } else { "pause" }, empty)],
         "recording.split" => [("split", empty)],
         "recording.marker" => [("marker", args.clone())],
+        "slides.next" => [("slides_next", empty)],
+        "slides.prev" => [("slides_prev", empty)],
         "streaming.start" | "streaming.stop" | "streaming.toggle" => {
             let canvas = isocast.proto.text(args, "canvas", "main")
             let stop = action == "streaming.stop" || (action == "streaming.toggle" && stream_canvas_active(s, canvas))
@@ -147,9 +146,6 @@ priv fn resolve_hotkey_requests(s: Server, action: str, args: std.json.Value) ->
         },
         "transition.take" | "transition.take_with" => {
             let canvas = isocast.proto.text(args, "canvas", "main")
-            if canvas != "main" && canvas != "vertical" {
-                fail unavailable("canvas: $action supports main or vertical")
-            }
             let pairs: Vec<(str, std.json.Value)> = []
             if canvas != "main" { pairs.push(("canvas", isocast.proto.string(canvas))) }
             if action == "transition.take_with" { pairs.push(("transition", isocast.proto.get(args, "transition"))) }
@@ -169,12 +165,12 @@ priv fn resolve_hotkey_requests(s: Server, action: str, args: std.json.Value) ->
         "scene.switch" | "scene.preview" => {
             let scene = isocast.proto.text(args, "scene", "")
             let canvas = isocast.proto.text(args, "canvas", "main")
-            [resolve_scene_step(s, action, scene, canvas)?]
+            [resolve_scene_step(s, action, scene, canvas)]
         },
         "scene.switch_index" | "scene.preview_index" => {
             let idx = isocast.proto.number(args, "index", 0)
             let scene = scene_by_index(s, idx)?
-            [resolve_scene_step(s, action, scene, "main")?]
+            [resolve_scene_step(s, action, scene, "main")]
         },
         "profile.switch" | "collection.switch" => {
             let kind = if action == "profile.switch" { "profile" } else { "collection" }
@@ -290,8 +286,7 @@ priv fn hotkeys(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
             if patch.is_object() { patch = restore_redacted_value(configured, patch, "patch", "")? }
         }
         let edited = isocast.library.apply_hotkeys_edit(configured, full, patch) catch { err => fail library_error(err) }
-        let base = isocast.proto.merge_patch(s.ctl.setup.raw, isocast.proto.object([("hotkeys", .Null)]))
-        let doc = isocast.proto.merge_patch(base, isocast.proto.object([("hotkeys", edited.configured.clone())]))
+        let doc = set_field_verbatim(s.ctl.setup.raw, "hotkeys", edited.configured)
         if caller is .LocalPerson { .. } {
             doc = local_clips(s.ctl.setup.raw, doc, s.cfg, s.book.roots.get())
         }
@@ -331,7 +326,7 @@ priv fn workspace(mut s: Server, mut out: isocast.control.Outcome, caller: isoca
     if rev != s.ctl.revision { fail isocast.proto.conflict(rev, s.ctl.revision) }
     if name == "frames" { return watch_scene(mut s, req)? }
     if name == "bug_report" { return bug_report(mut s, caller, req)? }
-    if name == "chat_read" { return read_chat(mut s.room, caller, req)? }
+    if name == "chat_read" { return read_chat_for(mut s, caller, req)? }
     if name == "stream_start" || name == "stream_stop" { return portrait_rpc(mut s, name)? }
     if name == "replay_save" && s.demand.running && s.buffer.is_some() {
         if s.replay_saves.len() >= 8 { fail isocast.proto.invalid("replay_save: too many pending saves") }
@@ -339,7 +334,7 @@ priv fn workspace(mut s: Server, mut out: isocast.control.Outcome, caller: isoca
         return .Null
     }
     if name.starts_with("replay_") {
-        let res = replay_rpc(mut s, name, p)?
+        let res = replay_rpc_for(mut s, caller is .LocalPerson { .. }, name, p)?
         if name == "replay_save" {
             show_record_replay(mut s, res, isocast.proto.text(p, "canvas", "main"), Host.wall())
             ws_observe_replay_saved(mut s, res)
@@ -347,8 +342,14 @@ priv fn workspace(mut s: Server, mut out: isocast.control.Outcome, caller: isoca
         return res
     }
     if name == "show_chapters" { return chapters(mut s, p)? }
-    if name.starts_with("cue_") || name == "overview" || name == "apply_checked" { return cue_rpc(mut s, mut out, caller, name, p)? }
-    if name == "template_list" || name == "template_apply" || name == "import_obs" { return prepare_setup(mut s, mut out, caller, name, p)? }
+    if name == "apply_checked" { return start_apply_checked(mut s, mut out, caller, req)? }
+    if name.starts_with("cue_") || name == "overview" { return cue_rpc(mut s, mut out, caller, name, p)? }
+    if name == "template_list" || name == "template_apply" || name == "import_obs" {
+        let old_prof = current(s.book.lib, .Profile)
+        let res = prepare_setup(mut s, mut out, caller, name, p)?
+        if current(s.book.lib, .Profile) != old_prof { s.held.clear() }
+        return res
+    }
     if name.starts_with("data_") {
         let t0 = if name == "data_set" { micros() } else { 0u64 }
         let res = data_rpc(mut s, caller, name, p)?
@@ -362,7 +363,8 @@ priv fn workspace(mut s: Server, mut out: isocast.control.Outcome, caller: isoca
     if name.starts_with("library") {
         let old_prof = current(s.book.lib, .Profile)
         let res = library(mut s, mut out, caller, name, p)?
-        if name == "library_switch" && current(s.book.lib, .Profile) != old_prof { s.held.clear() }
+        if name == "library_switch" { clear_stopped_alerts(mut s) }
+        if current(s.book.lib, .Profile) != old_prof { s.held.clear() }
         return res
     }
     if name == "list_projects" || name == "rename_project" {
@@ -375,7 +377,7 @@ priv fn workspace(mut s: Server, mut out: isocast.control.Outcome, caller: isoca
                 return isocast.proto.object([("projects", isocast.proto.array([]))])
             }
         }
-        return projects(s, mut out, name, p)?
+        return projects(mut s, caller, mut out, name, p)?
     }
     files(mut s, caller, name, p)?
 }
@@ -392,7 +394,7 @@ priv fn book_rpc(mut s: Server, mut out: isocast.control.Outcome, caller: isocas
             return
         }
         if !req.notification && answer is .Ok(value) {
-            if (req.method == "bug_report" || req.method == "chat_read" || req.method == "replay_save" || req.method == "snapshot" || req.method == "frame" || req.method == "hotkeys_set") && value.is_null() { out.reply = .Immediate("") }
+            if (req.method == "bug_report" || req.method == "chat_read" || req.method == "replay_save" || req.method == "snapshot" || req.method == "frame" || req.method == "hotkeys_set" || req.method == "apply_checked") && value.is_null() { out.reply = .Immediate("") }
             else { out.reply = .Immediate(isocast.proto.success(req.id, value)) }
         }
     }
@@ -407,6 +409,9 @@ priv fn book_rpc(mut s: Server, mut out: isocast.control.Outcome, caller: isocas
     let version = record_edit(mut s, mut out, caller, req.params)
     if req.method == "hotkeys_set" && out.reply is .Immediate(raw) && raw.is_empty() {
         attach_hotkeys_waiter_version(mut s, req.client_id, req.id, version, s.book.error)
+    }
+    if req.method == "apply_checked" && out.reply is .Immediate(raw) && raw.is_empty() {
+        attach_apply_checked_version(mut s, req.client_id, req.id, version, s.book.error)
     }
     if out.reply is .Immediate(raw) && !raw.is_empty() {
         let result = isocast.proto.get(std.json.Value.parse(raw) ?? .Null, "result")
@@ -470,7 +475,7 @@ test "hotkeys_get and hotkeys_set preserve unknown bindings, map legacy app rows
         }"##)?
 
         let cat = isocast.proto.get(rpc_call(mut s, mut io, 10, "hotkeys_actions", isocast.proto.object([]))?, "result")
-        assert isocast.proto.items(isocast.proto.get(cat, "actions")).len() == 38
+        assert isocast.proto.items(isocast.proto.get(cat, "actions")).len() == 40
         assert isocast.proto.get(cat, "defaults").is_object()
         assert isocast.proto.items(isocast.proto.get(cat, "keys")).len() == 105
         assert isocast.proto.strings(isocast.proto.get(cat, "modifiers")) == ["ctrl", "alt", "shift", "cmd"]

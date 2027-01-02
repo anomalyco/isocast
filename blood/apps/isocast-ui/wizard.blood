@@ -1,5 +1,6 @@
-/// The setup guide: how to start, what to start with, then go. It opens by itself once,
-/// on an engine nobody has set up, and from the palette or Settings any time after.
+/// The setup guide: first-run setup, capture permissions and auto-configuration.
+/// It opens by itself once on an untouched local engine (or one whose saved
+/// setup failed to load), and opens auto-configuration when reopened later.
 namespace isocast_ui
 
 @derive(Copy, Eq, Show) pub enum How { Guided, Template, Obs, Blank }
@@ -8,18 +9,18 @@ pub struct Wizard {
     pub step: u64 = 0
     pub how: How = .Guided
     pub template: str = ""
-    /// Devices by id. Empty is the usual one, and `none` goes without.
+    /// Devices by id. Empty camera is Automatic; `default` mic follows the OS; `none` goes without.
     pub camera: str = ""
-    pub mic: str = ""
-    pub screen: str = ""
+    pub mic: str = "default"
+    pub screen: str = "main"
     pub folder: str = ""
-    /// The OBS scene collection to bring over; empty is the first one.
+    /// The OBS scene collection file to bring over; empty is the first one.
     pub obs: str = ""
     pub failed: str = ""
     pub starting: bool = false
     /// It has had its one chance to open by itself.
     pub offered: bool = false
-    /// The show it's about to replace.
+    /// The show revision when the guide opened.
     pub revision: u64 = 0
     /// Screen chosen through the Linux portal during setup.
     pub picked: bool = false
@@ -29,43 +30,28 @@ pub struct Wizard {
 
 @derive(Copy) pub enum WizMsg { Open, How(How), Next, Back, Start, Folder, PickScreen }
 
-/// Whether the engine's show is the one it starts with, before anybody has touched it.
+/// Whether the engine's show is the starter one before anybody has set it up,
+/// or a fallback because the saved setup file failed to load.
 pub fn untouched(m: Model) -> bool {
-    m.mode is .Live && m.revision == 0 && !m.raw.is_null() && (rows_of(m.raw, "sources").all { s => isocast.proto.text(s, "kind", "") is "test_pattern" | "tone" })
+    if !(m.mode is .Live) || m.remote_engine || m.raw.is_null() { return false }
+    if guide_load_error(m).is_object() { return true }
+    if m.revision != 0 { return false }
+    let name = isocast.proto.text(m.raw, "name", "")
+    if !name.is_empty() && name != "Isocast" { return false }
+    let srcs = rows_of(m.raw, "sources")
+    // A custom ISOCAST_SETUP with no sources is already a chosen blank setup.
+    !srcs.is_empty() && (srcs.all { s => isocast.proto.text(s, "kind", "") is "test_pattern" | "tone" })
 }
 
-/// Opens the guide over an untouched show, the first time the window sees one.
+/// Opens the guide over an untouched local show, the first time the window sees one.
 pub fn offer_wizard(mut m: Model, mut out: Vec<Cmd>) {
     if m.wiz.offered { return }
     m.wiz.offered = true
-    if untouched(m) && m.sheet is .None && m.leaving_app is .None { wizard_update(mut m, mut out, .Open) }
-}
-
-/// The device a choice comes to, and its name.
-priv fn chosen(m: Model, group: str, want: str) -> (str, str) {
-    if want == "none" { return ("none", "None") }
-    let all = rows_of(m.told("devices"), group)
-    if all.is_empty() { return ("none", if m.told("devices").is_null() { "Looking…" } else { "None connected" }) }
-    let at = 0u64
-    for i in 0..all.len() { if isocast.proto.flag(all[i], "main", false) || isocast.proto.flag(all[i], "default", false) { at = i } }
-    for i in 0..all.len() { if isocast.proto.text(all[i], "id", "") == want { at = i } }
-    let id = isocast.proto.text(all[at], "id", "")
-    (id.clone(), isocast.proto.text(all[at], "name", id))
-}
-
-priv fn obs_collections(m: Model) -> Vec<str> { [isocast.proto.text(c, "name", "") for c in rows_of(m.told("obs_discover"), "collections")] }
-
-priv fn obs_choice(m: Model) -> str {
-    let all = obs_collections(m)
-    if !m.wiz.obs.is_empty() || all.is_empty() { m.wiz.obs.clone() } else { all[0].clone() }
-}
-
-priv fn template_name(m: Model) -> str { for t in m.templates { if t.id == m.wiz.template { return t.name.clone() } }; "" }
-
-/// The devices the guide asks about: what they're called, their list, the permission they take and the choice.
-priv fn wizard_devices(m: Model) -> Vec<(str, str, str, str, str)> {
-    if m.wiz.how is .Obs | .Blank { return [] }
-    [("Camera", "camera", "cameras", "camera", m.wiz.camera.clone()), ("Microphone", "mic", "microphones", "microphone", m.wiz.mic.clone()), ("Screen", "screen", "displays", "screen_recording", m.wiz.screen.clone())]
+    if m.remote_engine { return }
+    if untouched(m) && m.sheet is .None && m.leaving_app is .None {
+        if guide_load_error(m).is_object() { m.guidex.offered_error = true }
+        guide_open(mut m, mut out)
+    }
 }
 
 pub fn wizard_put(mut m: Model, rest: str, value: std.json.Value) {
@@ -83,44 +69,66 @@ pub fn wizard_put(mut m: Model, rest: str, value: std.json.Value) {
 }
 
 pub fn wizard_choices(m: Model, rest: str) -> Vec<Choice> {
-    let out: Vec<Choice> = []
-    if rest == "template" { for t in m.templates { out.push(Choice { label: t.name.clone(), value: js(t.id), on: t.id == m.wiz.template }) }; return out }
-    if rest == "obs" { for c in obs_collections(m) { out.push(Choice { label: c.clone(), value: js(c), on: c == obs_choice(m) }) }; return out }
-    for (_, key, group, _, want) in wizard_devices(m) {
-        if key != rest { continue }
-        let (now, _) = chosen(m, group, want)
-        for c in device_choices(m, group, js(now)) { out.push(c.clone()) }
-        out.push(Choice { label: "None", value: js("none"), on: now == "none" })
+    match rest {
+        "template" => guide_choices(m, "template")
+        "camera" => guide_choices(m, "tpl_camera")
+        "mic" => guide_choices(m, "tpl_mic")
+        "screen" => guide_choices(m, "tpl_screen")
+        _ => []
     }
-    out
 }
-
-/// Whether there's enough to go on from this step.
-priv fn can_go_on(m: Model) -> bool { !(m.wiz.how is .Obs) || !obs_choice(m).is_empty() }
 
 pub fn wizard_update(mut m: Model, mut out: Vec<Cmd>, move msg: WizMsg) {
     match move msg {
-        .Open => {
-            if m.sheet is .Settings { commit_typing(mut m, mut out); leave_settings(mut m) }
-            m.wiz = Wizard { offered: true, revision: m.revision, folder: plain(look_up(m.raw, "recording/folder")), template: if m.templates.is_empty() { "" } else { m.templates[0].id.clone() } }
-            m.sheet = .Wizard
-            m.ed.open = ""
-            m.pick = .None
-            wonder(mut m, mut out, "devices", no_params())
-            wonder(mut m, mut out, "permissions", no_params())
-        }
+        .Open => guide_open(mut m, mut out)
         .How(h) => {
             m.wiz.how = h
             m.wiz.failed = ""
-            if h is .Obs && m.told("obs_discover").is_null() { wonder(mut m, mut out, "obs_discover", jo([])) }
         }
-        .Next => { if can_go_on(m) && m.wiz.step < 2 { m.wiz.step += 1 } }
-        .Back => { m.wiz.step = m.wiz.step.saturating_sub(1); m.wiz.failed = "" }
-        .Folder => out.push(.Choose { to: "wiz:folder", folder: true })
-        .Start => start_wizard(mut m, mut out)
+        .Next => match m.guidex.page {
+            .Welcome => match m.wiz.how {
+                .Guided => guide_update(mut m, mut out, .StartGuided)
+                .Template => guide_update(mut m, mut out, .OpenTemplate)
+                .Obs => guide_update(mut m, mut out, .OpenImport)
+                .Blank => guide_update(mut m, mut out, .StartBlank)
+            }
+            .Permissions(from) => guide_update(mut m, mut out, .PermsDone(from))
+            .Devices => guide_update(mut m, mut out, .ToLayout)
+            .Layout => guide_update(mut m, mut out, .CreateSetup)
+            .Template => guide_update(mut m, mut out, .ApplyTemplate)
+            .Import => guide_update(mut m, mut out, .RunImport)
+            .Goal => guide_update(mut m, mut out, .RunOptimize)
+            .Summary => guide_update(mut m, mut out, .ApplyOptimize)
+        }
+        .Back => match m.guidex.page {
+            .Layout => guide_update(mut m, mut out, .ToDevices)
+            .Devices => {
+                let to: GuideMsg = if m.guidex.access_step { .ShowPerms(.Guide) } else { .Welcome }
+                guide_update(mut m, mut out, to)
+            }
+            .Summary => guide_update(mut m, mut out, .ToGoal)
+            _ => guide_update(mut m, mut out, .Welcome)
+        }
+        .Folder => { if guide_is_local(m) { out.push(.Choose { to: "guidex:folder", folder: true }) } }
+        .Start => match m.guidex.page {
+            .Template => guide_update(mut m, mut out, .ApplyTemplate)
+            .Import => guide_update(mut m, mut out, .RunImport)
+            .Goal => guide_update(mut m, mut out, .RunOptimize)
+            .Summary => guide_update(mut m, mut out, .ApplyOptimize)
+            _ => match m.wiz.how {
+                .Blank => guide_update(mut m, mut out, .StartBlank)
+                .Template => guide_update(mut m, mut out, .ApplyTemplate)
+                .Obs => guide_update(mut m, mut out, .RunImport)
+                .Guided => guide_update(mut m, mut out, .CreateSetup)
+            }
+        }
         .PickScreen => {
             let src = screen_source_id(m)
-            if !src.is_empty() { request_screen_pick(mut m, mut out, src) }
+            if src.is_empty() || !guide_is_local(m) || guide_in_use(m) || !m.ed.picking.is_empty() { return }
+            if m.mode is .Demo { m.wiz.failed = "Screen sharing isn't available in the sample show."; return }
+            if !guide_begin(mut m, "Waiting for a screen\u{2026}") { return }
+            m.ed.picking = src.clone()
+            guide_send(mut m, mut out, .ScreenPick, "screen_pick", jo([("source", js(src))]), 0, "", "", "")
         }
     }
 }
@@ -137,278 +145,302 @@ pub fn screen_source_id(m: Model) -> str {
     ""
 }
 
-priv fn wizard_shows_picker(m: Model) -> bool {
-    m.on_linux() && !m.remote_engine && !screen_source_id(m).is_empty()
-}
+/// Fallback hook called by live.blood for untracked replies; tracked wizard
+/// calls are handled directly in `guide_reply`.
+pub fn wizard_done(mut _m: Model, mut _out: Vec<Cmd>, _method: str) { () }
 
-priv fn start_wizard(mut m: Model, mut out: Vec<Cmd>) {
-    if m.wiz.starting { return }
-    m.wiz.failed = ""
-    if !m.ready() { m.wiz.failed = "The engine is offline"; return }
-    // Someone may have been changing the show from somewhere else all along.
-    if m.mode is .Live && m.revision != m.wiz.revision { m.wiz.revision = m.revision; m.wiz.failed = "The show changed meanwhile. Start again to replace it"; return }
-    let folder = m.wiz.folder.trim().clone()
-    let (camera, _) = chosen(m, "cameras", m.wiz.camera)
-    let (mic, _) = chosen(m, "microphones", m.wiz.mic)
-    let (screen, _) = chosen(m, "displays", m.wiz.screen)
-    let sample = m.mode is .Demo
-    match m.wiz.how {
-        .Guided | .Obs => {
-            if sample { m.sheet = .None; m.note = "The sample show has no engine to do that"; return }
-            if m.wiz.how is .Obs { call(mut m, mut out, "library_import_obs", jo([("collection", js(obs_choice(m))), ("stream_key", jn(false)), ("switch", jn(true))])) } else {
-                let ask: Vec<(str, std.json.Value)> = [("apply", jn(true)), ("camera", js(camera)), ("display", js(screen)), ("microphone", js(mic)), ("system_audio", jn(screen != "none"))]
-                if !folder.is_empty() { ask.push(("folder", js(folder))) }
-                call(mut m, mut out, "init_setup", jo(ask))
-            }
-        }
-        .Template => {
-            let id = m.wiz.template.clone()
-            if sample { for x in move update(mut m, .UseTemplate(id)) { out.push(move x) }; return }
-            let options: Vec<(str, std.json.Value)> = []
-            if !folder.is_empty() { options.push(("recording_folder", js(folder))) }
-            for (key, value) in [("camera", camera), ("microphone", mic), ("screen", screen)] { if value != "none" { options.push((key.clone(), js(value))) } }
-            m.installing = id.clone()
-            call(mut m, mut out, "template_apply", jo([("template", js(id)), ("revision", jn(m.revision)), ("options", jo(options))]))
-        }
-        .Blank => {
-            if !edit_now(mut m, mut out, blank_patch(m, folder), "Start with an empty show") { m.wiz.failed = m.note.clone(); return }
-            if sample { m.sheet = .None; m.program = if m.scenes.is_empty() { "" } else { m.scenes[0].id.clone() }; m.preview = m.program.clone(); return }
-        }
-    }
-    m.wiz.starting = true
-}
-
-/// Takes everything out of the show and leaves one empty scene.
-priv fn blank_patch(m: Model, folder: str) -> std.json.Value {
-    let gone = [jo([("id", js(isocast.proto.text(s, "id", ""))), ("remove", jn(true))]) for s in rows_of(m.raw, "sources")]
-    let scenes: Vec<std.json.Value> = []
-    for i in 0..m.scenes.len() { let s = m.scenes[i]; scenes.push(if i == 0 { jo([("id", js(s.id)), ("name", js("Scene 1")), ("items", ja([]))]) } else { jo([("id", js(s.id)), ("remove", jn(true))]) }) }
-    if scenes.is_empty() { scenes.push(jo([("id", js("scene-1")), ("name", js("Scene 1")), ("items", ja([]))])) }
-    let p = jo([("scenes", ja(scenes)), ("recording", jo([("program", jo([("audio", ja([]))]))]))])
-    if !gone.is_empty() { p = compose(p, jo([("sources", ja(gone))]), "") }
-    if !rows_of(look_up(m.raw, "recording/iso"), "sources").is_empty() { p = compose(p, nest("recording/iso/sources", ja([])), "") }
-    if !isocast.proto.text(look_up(m.raw, "cover"), "scene", "").is_empty() { p = compose(p, nest("cover/scene", .Null), "") }
-    if !rows_of(m.raw, "failover_rules").is_empty() { p = compose(p, nest("failover_rules", ja([])), "") }
-    if folder.is_empty() { p } else { compose(p, nest("recording/folder", js(folder)), "") }
-}
-
-/// The engine did what the guide asked.
-pub fn wizard_done(mut m: Model, mut out: Vec<Cmd>, method: str) {
-    if !m.wiz.starting || !(method is "init_setup" | "template_apply" | "library_import_obs" | "apply") { return }
-    m.wiz.starting = false
-    m.sheet = .None
-    m.pick = .None
-    let folder = m.wiz.folder.trim().clone()
-    if method == "library_import_obs" && !folder.is_empty() { patch(mut m, mut out, nest("recording/folder", js(folder)), "Choose the recordings folder") }
-    if method != "library_import_obs" { m.note = "Ready to record" }
-}
-
-pub fn wizard_failed(mut m: Model, method: str, why: str) {
-    if !m.wiz.starting || !(method is "init_setup" | "template_apply" | "library_import_obs" | "apply") { return }
-    m.wiz.starting = false
-    m.wiz.failed = why.clone()
-}
-
-// The sheet.
-
-priv const WIZ_W: f32 = 560.0
-priv const WIZ_LABEL: f32 = 104.0
-priv const WIZ_LINE: f32 = 40.0
-priv const WAYS: [(How, str); 4] = [(How.Guided, "Your screen, camera and microphone"), (How.Template, "A template"), (How.Obs, "Your scenes from OBS"), (How.Blank, "An empty show")]
-
-/// What the last step says is about to happen.
-priv fn wizard_facts(m: Model) -> Vec<(str, str)> {
-    let out: Vec<(str, str)> = [("Start with", match m.wiz.how { .Guided => "Your own devices", .Template => template_name(m), .Obs => "${obs_choice(m)}, from OBS", .Blank => "An empty scene" })]
-    for (label, _, group, _, want) in wizard_devices(m) { out.push((label.clone(), chosen(m, group, want).1.clone())) }
-    out.push(("Recordings", if m.wiz.folder.trim().is_empty() { "Your Movies folder" } else { m.wiz.folder.clone() }))
-    out
-}
-
-/// The devices that still need a permission, by their key.
-priv fn wizard_needs(m: Model) -> Vec<str> {
-    [key.clone() for (_, key, group, needs, want) in wizard_devices(m) if chosen(m, group, want).0 != "none" && !permission(m, needs).1.is_empty()]
-}
+/// All wizard-owned RPCs are claimed and handled in `guide_reply`; unrelated
+/// failed RPCs must not clear an active wizard call's busy state.
+pub fn wizard_failed(mut _m: Model, _method: str, _why: str) { () }
 
 priv fn wizard_sheet(m: Model, mut v: ui.View<Msg>, p: Pal) {
-    let needs = wizard_needs(m)
-    let facts = wizard_facts(m)
-    let replaces = m.wiz.step == 2 && !untouched(m)
-    let pick_row = if m.wiz.step == 1 && wizard_shows_picker(m) { 1.0f32 } else { 0.0f32 }
-    let rows = match m.wiz.step { 0 => WAYS.len.to_f32(), 1 => wizard_devices(m).len().to_f32() + 1.0 + pick_row + needs.len().to_f32() * 0.8, _ => facts.len().to_f32() }
-    let extra = (if replaces { 28.0 } else { 0.0 }) + (if m.wiz.failed.is_empty() { 0.0 } else { 28.0 })
-    // Each step is as tall as what's in it, and the tray grows or shrinks to that.
-    let tall = v.spring("guide", 2.0 + 48.0 + rows * WIZ_LINE + extra + GAP + 1.0 + 48.0, SWAP)
-    let next: Msg = if m.wiz.step == 2 { .Wiz(.Start) } else { .Wiz(.Next) }
-    tray(mut v, p, WIZ_W, .Fixed { pt: half(tall) }) { mut v =>
-        v.row("head", ui.Box { h: .Fixed { pt: 48.0 }, align: .Center, gap: GAP, pad: ui.Insets { left: PAD + 4.0, right: PAD } }) { mut v =>
-            fill_text(mut v, "t", match m.wiz.step { 0 => "How do you want to start?", 1 => if m.wiz.how is .Obs | .Blank { "Where should recordings go?" } else { "What are you recording with?" }, _ => "Ready" }, heading(), p.ink)
-            say(mut v, "at", "${m.wiz.step + 1} of 3", small(), p.dim)
-            symbol(mut v, p, "close", .Close, p.dim, .Close)
-            v.describe_label("Close")
-        }
-        v.col("step", ui.Box { h: .Fill, pad: ui.Insets.xy(PAD + 4.0, 0.0) }) { mut v =>
-            match m.wiz.step {
-                0 => wizard_ways(m, mut v, p)
-                1 => wizard_kit(m, mut v, p, needs)
-                _ => { for i in 0..facts.len() { v.row_ix(i, ui.Box { h: .Fixed { pt: WIZ_LINE }, align: .Center, gap: GAP }) { mut v => wizard_label(mut v, p, facts[i].0); one_line(mut v, "fact", facts[i].1, 400.0, body(), p.ink) } } }
-            }
-            if replaces { v.row("replaces", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center }) { mut v => fill_text(mut v, "t", "This replaces your scenes and sources. Undo brings them back.", body(), p.amber_ink) } }
-            if !m.wiz.failed.is_empty() { v.row("bad", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center }) { mut v => one_line(mut v, "t", m.wiz.failed, WIZ_W - 40.0, body(), p.red_ink) } }
-        }
-        hairline(mut v, "line", p.line)
-        v.row("foot", ui.Box { h: .Fixed { pt: 48.0 }, align: .Center, gap: GAP, pad: ui.Insets { left: PAD, right: PAD } }) { mut v =>
-            if m.wiz.step > 0 { button(mut v, p, "back", "Back", .Quiet, .Hug, 26.0, !m.wiz.starting, .Wiz(.Back)) }
-            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
-            button(mut v, p, "next", if m.wiz.step < 2 { "Continue" } else if m.wiz.starting { "Setting up…" } else { "Start" }, .Solid, .Fixed { pt: if m.wiz.starting { 96.0 } else { 82.0 } }, 26.0, can_go_on(m) && !m.wiz.starting, next.clone())
-        }
-    }
-    if m.pick.is_none() { v.key(.Enter, ui.Mods {}, next) }
-}
-
-priv fn wizard_label(mut v: ui.View<Msg>, p: Pal, text: str) {
-    let st = v.style(ui.Style { font: body(), color: .Some(p.dim) })
-    v.text_box("label", text, .Fixed { pt: WIZ_LABEL }, .Hug, st)
-}
-
-priv fn wizard_ways(m: Model, mut v: ui.View<Msg>, p: Pal) {
-    for i in 0..WAYS.len {
-        let (how, label) = WAYS[i]
-        let on = how == m.wiz.how
-        let g = glow(mut v, v.scope_id().index(i), "hot$i")
-        v.row_ix(i, ui.Box { h: .Fixed { pt: WIZ_LINE }, align: .Center, gap: GAP }) { mut v =>
-            icon(mut v, "on", if on { .Chosen } else { .Choice }, 16.0, if on { p.ink } else { ui.Color.mix_srgb(p.faint, p.ink, g) })
-            fill_text(mut v, "t", label, if on { strong() } else { body() }, if on { p.ink } else { ui.Color.mix_srgb(p.dim, p.ink, g) })
-            if !on { return }
-            match how {
-                .Template => pop(mut v, p, "pick", template_name(m), 200.0, "wiz:template")
-                .Obs => {
-                    let all = obs_collections(m)
-                    if all.is_empty() { say(mut v, "none", if m.told("obs_discover").is_null() { "Looking…" } else { "No OBS on this ${computer(here())}" }, body(), p.dim) } else { pop(mut v, p, "pick", obs_choice(m), 200.0, "wiz:obs") }
-                }
-                _ => {}
-            }
-        }
-        v.on_click(.Wiz(.How(how)))
-        v.describe_radio(on)
-    }
-}
-
-priv fn wizard_kit(m: Model, mut v: ui.View<Msg>, p: Pal, needs: [str]) {
-    for (label, key, group, permit, want) in wizard_devices(m) {
-        v.row(key, ui.Box { h: .Fixed { pt: WIZ_LINE }, align: .Center, gap: GAP }) { mut v =>
-            wizard_label(mut v, p, label)
-            pop(mut v, p, "pick", chosen(m, group, want).1, 300.0, "wiz:$key")
-        }
-        if (needs.any { x => x == key }) {
-            v.row("$key-need", ui.Box { h: .Fixed { pt: WIZ_LINE * 0.8 }, gap: GAP, align: .Start, pad: ui.Insets { left: WIZ_LABEL + GAP } }) { mut v =>
-                v.row("say", ui.Box { h: .Fixed { pt: FIELD_H }, align: .Center, gap: GAP }) { mut v =>
-                    fill_text(mut v, "t", if permission(m, permit).0 == "Not allowed" { "${system_name(here())} isn't letting Isocast use it" } else { "${system_name(here())} asks before Isocast can use it" }, body(), p.amber_ink)
-                    permission_tools(m, mut v, p, permit)
-                }
-            }
-        }
-    }
-    if wizard_shows_picker(m) {
-        let src = screen_source_id(m)
-        let status = if m.ed.picking == src { "Waiting for a screen\u{2026}" }
-            else if m.wiz.picked && m.wiz.picked_w > 0 && m.wiz.picked_h > 0 { "Sharing ${m.wiz.picked_w}\u{00d7}${m.wiz.picked_h}" }
-            else if m.wiz.picked { "Screen selected" }
-            else { "Choose what to share before testing screen capture." }
-        let tint = if m.wiz.picked && m.ed.picking.is_empty() { p.ink } else { p.dim }
-        v.row("share", ui.Box { h: .Fixed { pt: WIZ_LINE }, align: .Center, gap: GAP }) { mut v =>
-            wizard_label(mut v, p, "Sharing")
-            fill_text(mut v, "say", status, body(), tint)
-            button(mut v, p, "pick-screen", "Choose screen\u{2026}", .Plain, .Hug, FIELD_H, m.ready() && !m.wiz.starting && m.ed.picking.is_empty(), .Wiz(.PickScreen))
-        }
-    }
-    v.row("folder", ui.Box { h: .Fixed { pt: WIZ_LINE }, align: .Center, gap: GAP }) { mut v =>
-        wizard_label(mut v, p, "Recordings")
-        entry(m, mut v, p, "path", "~/Movies/Isocast", m.wiz.folder, .Fill, "wiz:folder")
-        button(mut v, p, "choose", "Choose…", .Plain, .Hug, FIELD_H, true, .Wiz(.Folder))
-    }
+    guide_wizard_sheet(m, mut v, p)
 }
 
 /// An engine nobody has set up, as it first answers.
 priv fn fresh() -> Model {
-    let m = Model { mode: .Live, connected: true, templates: isocast.templates.list(), caps: ["devices", "permissions", "obs_discover", "init_setup"] }
+    let m = Model { mode: .Live, connected: true, templates: isocast.templates.list(),
+        caps: ["devices", "permissions", "request_permissions", "open_permission_settings", "shutdown_if_idle",
+            "obs_discover", "library_import_obs", "init_setup", "template_list", "template_apply",
+            "setup_read", "openh264_install", "doctor", "speed_test", "optimize", "screen_pick", "apply"] }
     m.pending.push(Pending { id: 1, method: "get" })
     m.next_id = 2
-    let _ = update(mut m, .Reply("{\"id\":1,\"result\":{\"revision\":0,\"setup\":{\"version\":1,\"canvas\":{\"width\":1920,\"height\":1080,\"fps\":30},\"sources\":[{\"id\":\"bars\",\"kind\":\"test_pattern\"},{\"id\":\"tone\",\"kind\":\"tone\"}],\"scenes\":[{\"id\":\"main\",\"items\":[{\"source\":\"bars\"}]}],\"recording\":{\"folder\":\"/r/Isocast\",\"program\":{\"audio\":[\"tone\"],\"encoder\":{\"codec\":\"h264\"}}}}}}"))
+    let _ = update(mut m, .Reply("{\"id\":1,\"result\":{\"revision\":0,\"setup\":{\"version\":1,\"name\":\"Isocast\",\"canvas\":{\"width\":1920,\"height\":1080,\"fps\":30},\"sources\":[{\"id\":\"bars\",\"kind\":\"test_pattern\"},{\"id\":\"tone\",\"kind\":\"tone\"}],\"scenes\":[{\"id\":\"main\",\"items\":[{\"source\":\"bars\"}]}],\"recording\":{\"folder\":\"/r/Isocast\",\"program\":{\"audio\":[\"tone\"],\"encoder\":{\"codec\":\"h264\"}}}}}}"))
     learn(mut m, "devices", isocast.proto.get(isocast.proto.parse_json(DEMO_ANSWERS) ?? .Null, "devices"))
     m
 }
 
-test "the setup guide opens by itself once, over a new engine and nothing else" {
+test "the setup guide opens once on a fresh local engine, skips remote/empty, and reopens as auto-config" {
     let m = fresh()
-    assert m.sheet is .Wizard && m.wiz.step == 0 && m.wiz.folder == "/r/Isocast"
+    assert m.sheet is .Wizard && m.guidex.page is .Welcome && m.wiz.folder == "/r/Isocast"
     let _ = update(mut m, .Close)
-    assert m.sheet is .None
+    assert m.sheet is .None && guide_shows_empty(m)
     let out: Vec<Cmd> = []
     offer_wizard(mut m, mut out)
     assert m.sheet is .None && out.is_empty()
     let _ = update(mut m, .Wiz(.Open))
-    assert m.sheet is .Wizard
-    // Never over the sample, a show with a source of its own, or one that's been changed.
+    assert m.sheet is .Wizard && m.guidex.page is .Welcome
+
+    // Never auto-opens over the sample, a remote engine, a custom empty setup, or a changed setup.
     let sample = demo()
     offer_wizard(mut sample, mut out)
     assert sample.sheet is .None
+    let rem = Model { mode: .Live, connected: true, remote_engine: true, raw: m.raw.clone() }
+    offer_wizard(mut rem, mut out)
+    assert rem.sheet is .None
+    let empty_custom = Model { mode: .Live, connected: true,
+        raw: isocast.proto.parse_json(r#"{"version":1,"name":"Isocast","sources":[],"scenes":[{"id":"s","items":[]}]}"#) ?? .Null }
+    assert !untouched(empty_custom)
+
+    // Reopening on a configured engine opens auto-configuration (Goal), never Welcome.
     let own = live_model()
     offer_wizard(mut own, mut out)
     assert own.sheet is .None
-    let later = fresh()
-    later.revision = 1
-    assert !untouched(later)
+    let _ = update(mut own, .Wiz(.Open))
+    assert own.sheet is .Wizard && own.guidex.page is .Goal
+
+    // Shared contracts: GuideX(.Optimize) and GuideX(.Permissions).
+    let _ = update(mut own, .GuideX(.Permissions))
+    assert own.sheet is .Wizard && own.guidex.page is .Permissions(.Standalone)
+    let _ = update(mut own, .GuideX(.Optimize))
+    assert own.sheet is .Wizard && own.guidex.page is .Goal
+
+    // Corrupt setup load_error opens Welcome even when revision > 0 and status arrives after get.
+    let bad = live_model()
+    bad.revision = 4
+    bad.wiz.offered = true
+    bad.pending.push(Pending { id: 99, method: "status" })
+    let _ = update(mut bad, .Reply(r#"{"id":99,"result":{"setup_file":{"path":"/x/setup.json","load_error":{"message":"expected valid JSON or TOML"}}}}"#))
+    assert bad.sheet is .Wizard && bad.guidex.page is .Welcome && untouched(bad)
+
+    // Dirty Settings guard refuses to discard unsaved edits.
+    let dirty = live_model()
+    let _ = update(mut dirty, .Settings)
+    dirty.set.dirty = true
+    let _ = update(mut dirty, .Wiz(.Open))
+    assert dirty.sheet is .Settings && !dirty.set.failed.is_empty()
 }
 
-test "the guide's three steps end in the call that fits the way chosen" {
+test "guided, template, blank, open-setup, OBS and auto-config flows send exact RPCs and guard stale runs" {
+    // Guided: init_setup(apply: false) -> revision-checked apply -> Goal.
     let m = fresh()
-    let _ = update(mut m, .Wiz(.Next))
-    let _ = update(mut m, .Form(.Put { to: "wiz:mic", value: js("none") }))
-    let _ = update(mut m, .Wiz(.Next))
-    assert m.wiz.step == 2 && wizard_facts(m).len() == 5
-    m.pending.clear()
-    let guided = params_of(update(mut m, .Wiz(.Start)), "init_setup")
-    assert isocast.proto.flag(guided, "apply", false) && isocast.proto.text(guided, "camera", "") == "camera-1" && isocast.proto.text(guided, "microphone", "") == "none" && isocast.proto.text(guided, "folder", "") == "/r/Isocast"
-    assert m.wiz.starting && m.sheet is .Wizard
-    let id = m.pending[m.pending.len() - 1].id
-    let _ = update(mut m, .Reply("{\"id\":$id,\"error\":{\"code\":-32000,\"message\":\"camera: in use\"}}"))
-    assert !m.wiz.starting && m.wiz.failed.contains("in use") && m.sheet is .Wizard
-    let _ = update(mut m, .Wiz(.Start))
-    let next = m.pending[m.pending.len() - 1].id
-    let _ = update(mut m, .Reply("{\"id\":$next,\"result\":{\"revision\":1}}"))
-    assert m.sheet is .None
+    m.engine_os = "linux"
+    m.pending.clear(); m.guidex.calls.clear()
+    let _ = update(mut m, .GuideX(.StartGuided))
+    let pid = m.pending[m.pending.len() - 1].id
+    assert m.pending[m.pending.len() - 1].method == "permissions"
+    let _ = update(mut m, .Reply("{\"id\":$pid,\"result\":{\"camera\":\"unknown\",\"microphone\":\"unknown\",\"screen_recording\":\"unknown\",\"system_audio\":\"unknown\",\"details\":[]}}"))
+    assert m.guidex.page is .Devices
+    // Answer devices with empty displays (Wayland): keeps display="main" and system_audio=true.
+    let did = m.pending[m.pending.find_index { p => p.method == "devices" } ?? 0].id
+    let _ = update(mut m, .Reply("{\"id\":$did,\"result\":{\"displays\":[],\"cameras\":[{\"id\":\"c1\",\"name\":\"Cam\",\"suspended\":true}],\"microphones\":[{\"id\":\"m1\",\"name\":\"Mic\",\"default\":true}]}}"))
+    let _ = update(mut m, .GuideX(.PickCamera("c1")))
+    assert m.wiz.camera.is_empty() // suspended camera cannot be picked
+    let _ = update(mut m, .GuideX(.ToLayout))
+    assert m.guidex.page is .Layout
+    let _ = update(mut m, .Form(.Put { to: "guidex:size", value: js("1440p") }))
+    let _ = update(mut m, .Form(.Put { to: "guidex:fps", value: js("30") }))
+    let _ = update(mut m, .GuideX(.PickLayout("side_by_side")))
+    let _ = update(mut m, .Form(.Typed { to: "guidex:name", text: "Desk" }))
+    let _ = update(mut m, .Form(.Typed { to: "guidex:folder", text: "~/Videos/Isocast" }))
+    let init_out = update(mut m, .GuideX(.CreateSetup))
+    let ip = params_of(init_out, "init_setup")
+    assert !isocast.proto.flag(ip, "apply", true)
+    assert isocast.proto.text(ip, "display", "") == "main"
+    assert isocast.proto.flag(ip, "system_audio", false)
+    assert isocast.proto.text(ip, "layout", "") == "side_by_side"
+    assert isocast.proto.number(ip, "width", 0) == 2560 && isocast.proto.number(ip, "fps", 0) == 30
+    let iid = m.pending[m.pending.len() - 1].id
+    // B3: an unrelated RPC failure must not clear active wizard busy state.
+    m.pending.push(Pending { id: 777, method: "projector_list" })
+    let _ = update(mut m, .Reply("{\"id\":777,\"error\":{\"code\":-32000,\"message\":\"unrelated\"}}"))
+    assert m.wiz.starting && !m.guidex.busy.is_empty() && m.wiz.failed.is_empty()
+    // Error is shown as one plain line with raw technical detail collapsed, never swallowed.
+    let _ = update(mut m, .Reply("{\"id\":$iid,\"error\":{\"code\":-32000,\"message\":\"camera: in use\"}}"))
+    assert !m.wiz.starting && m.wiz.failed == "Couldn't create the setup." && m.guidex.err_detail.contains("in use") && !m.guidex.err_open && m.guidex.page is .Layout
+    // Closing while busy is allowed and drops stale replies.
+    let _ = update(mut m, .GuideX(.CreateSetup))
+    let stale_id = m.pending[m.pending.len() - 1].id
+    assert m.wiz.starting
+    let _ = update(mut m, .Close)
+    assert m.sheet is .None && !m.wiz.starting
+    let stale_out = update(mut m, .Reply("{\"id\":$stale_id,\"result\":{\"setup\":{\"version\":1},\"notes\":[],\"problems\":[]}}"))
+    assert params_of(stale_out, "apply").is_null() && m.sheet is .None
+
+    // Template: forwards explicit "none" for camera, microphone and screen.
     let t = fresh()
-    let _ = update(mut t, .Form(.Put { to: "wiz:template", value: js("church-venue") }))
-    for _i in 0u64..2 { let _ = update(mut t, .Wiz(.Next)) }
-    t.pending.clear()
-    let p = params_of(update(mut t, .Wiz(.Start)), "template_apply")
-    assert isocast.proto.text(p, "template", "") == "church-venue" && isocast.proto.number(p, "revision", 9) == 0
+    t.pending.clear(); t.guidex.calls.clear()
+    let _ = update(mut t, .GuideX(.OpenTemplate))
+    let tid = t.pending[t.pending.find_index { p => p.method == "template_list" } ?? 0].id
+    let _ = update(mut t, .Reply("{\"id\":$tid,\"result\":{\"templates\":[{\"id\":\"stream-starter\",\"name\":\"Stream starter\",\"summary\":\"S\",\"outputs_summary\":\"O\",\"options_schema\":[\"screen\",\"camera\",\"microphone\",\"title\",\"include_countdown\"]}]}}"))
+    let _ = update(mut t, .Form(.Put { to: "guidex:tpl_camera", value: js("none") }))
+    let _ = update(mut t, .Form(.Put { to: "guidex:tpl_mic", value: js("none") }))
+    let _ = update(mut t, .Form(.Put { to: "guidex:tpl_screen", value: js("none") }))
+    let tp = params_of(update(mut t, .GuideX(.ApplyTemplate)), "template_apply")
+    assert isocast.proto.text(tp, "target", "") == "new_collection" && isocast.proto.flag(tp, "switch", false)
+    let topts = isocast.proto.get(tp, "options")
+    assert isocast.proto.text(topts, "camera", "") == "none"
+    assert isocast.proto.text(topts, "microphone", "") == "none"
+    assert isocast.proto.text(topts, "screen", "") == "none"
+
+    // Blank: installs fresh clean setup with OS-appropriate codec and revision check.
     let b = fresh()
-    let was = b.raw.clone()
-    let _ = update(mut b, .Wiz(.How(.Blank)))
-    for _i in 0u64..2 { let _ = update(mut b, .Wiz(.Next)) }
-    b.pending.clear()
-    assert !params_of(update(mut b, .Wiz(.Start)), "apply").is_null()
-    assert rows_of(b.raw, "sources").is_empty() && b.scenes.len() == 1 && first_problem(was, b.raw).is_empty()
-    // Someone else changed the show while the guide was open.
-    let c = fresh()
-    for _i in 0u64..2 { let _ = update(mut c, .Wiz(.Next)) }
-    c.revision = 3
-    c.pending.clear()
-    assert update(mut c, .Wiz(.Start)).is_empty() && !c.wiz.failed.is_empty() && !c.wiz.starting
+    b.engine_os = "macos"
+    b.pending.clear(); b.guidex.calls.clear()
+    let bp = params_of(update(mut b, .GuideX(.StartBlank)), "apply")
+    let bs = isocast.proto.get(bp, "setup")
+    assert isocast.proto.number(bp, "revision", 9) == 0
+    assert isocast.proto.text(bs, "name", "") == "New"
+    assert rows_of(bs, "sources").is_empty() && rows_of(bs, "scenes").len() == 1
+    assert isocast.proto.text(look_up(bs, "recording/program/encoder"), "codec", "") == "hevc"
+
+    // OBS error is NOT swallowed as "No OBS", and import sends c.file + c.profile with key collision safety.
+    let o = fresh()
+    o.pending.clear(); o.guidex.calls.clear()
+    let _ = update(mut o, .GuideX(.OpenImport))
+    let oid = o.pending[o.pending.len() - 1].id
+    let _ = update(mut o, .Reply("{\"id\":$oid,\"error\":{\"code\":-32002,\"message\":\"folder: outside shared folders\"}}"))
+    assert o.wiz.failed == "Couldn't read your OBS folder." && o.guidex.err_detail.contains("outside shared folders") && o.guidex.obs_found.is_null()
+    let _ = update(mut o, .GuideX(.OpenImport))
+    let oid2 = o.pending[o.pending.len() - 1].id
+    let _ = update(mut o, .Reply("{\"id\":$oid2,\"result\":{\"folder\":\"/obs\",\"found\":true,\"collections\":[{\"name\":\"A!\",\"file\":\"/obs/A.json\",\"scenes\":1,\"sources\":1,\"current\":true,\"profile\":\"/obs/p1/basic.ini\"},{\"name\":\"B!\",\"file\":\"/obs/B.json\",\"scenes\":1,\"sources\":1,\"current\":false,\"profile\":\"/obs/p2/basic.ini\"}],\"profiles\":[{\"name\":\"P1\",\"path\":\"/obs/p1/basic.ini\",\"summary\":\"1080p\",\"stream\":{\"service\":\"twitch\",\"key_in_file\":true}},{\"name\":\"P2\",\"path\":\"/obs/p2/basic.ini\",\"summary\":\"720p\",\"stream\":{\"service\":\"twitch\",\"key_in_file\":true}}],\"errors\":[]}}"))
+    let _ = update(mut o, .GuideX(.ToggleObs(1)))
+    let _ = update(mut o, .GuideX(.ToggleObsKey))
+    assert guide_obs_collisions(o) == ["Only P1's Twitch key will be copied"]
+    let first_imp = params_of(update(mut o, .GuideX(.RunImport)), "library_import_obs")
+    assert isocast.proto.text(first_imp, "collection", "") == "/obs/A.json"
+    assert isocast.proto.text(first_imp, "profile", "") == "/obs/p1/basic.ini"
+    assert isocast.proto.flag(first_imp, "stream_key", false) && isocast.proto.flag(first_imp, "switch", false)
+    let imp1_id = o.pending[o.pending.len() - 1].id
+    let second_out = update(mut o, .Reply("{\"id\":$imp1_id,\"result\":{\"revision\":1,\"unsupported\":[{\"obs\":\"fx\",\"reason\":\"Unsupported\"}],\"notes\":[]}}"))
+    let second_imp = params_of(second_out, "library_import_obs")
+    assert isocast.proto.text(second_imp, "collection", "") == "/obs/B.json"
+    assert !isocast.proto.flag(second_imp, "stream_key", true) && !isocast.proto.flag(second_imp, "switch", true)
+    assert o.guidex.obs_done == [0u64]
+    // Fail second import -> keeps first completed for retry without re-importing A.
+    let imp2_id = o.pending[o.pending.len() - 1].id
+    let _ = update(mut o, .Reply("{\"id\":$imp2_id,\"error\":{\"code\":-32602,\"message\":\"bad B\"}}"))
+    assert o.guidex.obs_done == [0u64] && o.guidex.obs_selected == [1u64] && o.wiz.failed == "Couldn't import that OBS collection." && o.guidex.err_detail.contains("bad B")
+
+    // Custom speed_test asks for confirmation before sending allow_live: true.
+    let g = live_model()
+    g.caps = ["speed_test", "optimize", "apply"]
+    let _ = update(mut g, .GuideX(.Optimize))
+    let _ = update(mut g, .GuideX(.PickGoal("streaming")))
+    let _ = update(mut g, .Form(.Put { to: "guidex:service", value: js("custom") }))
+    let _ = update(mut g, .Form(.Typed { to: "guidex:server", text: "rtmp://127.0.0.1:1935/app" }))
+    assert params_of(update(mut g, .GuideX(.TestUpload)), "speed_test").is_null() && g.guidex.opt_confirm_live
+    let sp = params_of(update(mut g, .GuideX(.ConfirmUpload)), "speed_test")
+    assert isocast.proto.flag(sp, "allow_live", false) && isocast.proto.text(sp, "server", "") == "rtmp://127.0.0.1:1935/app"
+
+    // OpenH264 offer and doctor error clearing x11.
+    let l = fresh()
+    l.engine_os = "linux"
+    l.pending.clear(); l.guidex.calls.clear()
+    let lout: Vec<Cmd> = []
+    guide_linux_checks(mut l, mut lout)
+    let doc_id = l.pending[l.pending.len() - 1].id
+    let _ = update(mut l, .Reply("{\"id\":$doc_id,\"result\":{\"checks\":[{\"name\":\"codec: OpenH264\",\"status\":\"problem\",\"detail\":\"missing\",\"fix\":\"/usr/bin/isocast-openh264-install\"},{\"name\":\"ScreenCast portal\",\"status\":\"ok\",\"detail\":\"X11 session\"}]}}"))
+    assert l.guidex.offer_codec && l.guidex.x11
+    let dl_out = update(mut l, .GuideX(.DownloadCodec))
+    assert call_of(dl_out, "openh264_install")
+    let dl_id = l.pending[l.pending.len() - 1].id
+    let _ = update(mut l, .Reply("{\"id\":$dl_id,\"result\":{\"ok\":true}}"))
+    assert !l.guidex.offer_codec
+    let doc2_id = l.pending[l.pending.len() - 1].id
+    let _ = update(mut l, .Reply("{\"id\":$doc2_id,\"error\":{\"code\":-1,\"message\":\"unavailable\"}}"))
+    assert !l.guidex.x11 && !l.guidex.offer_codec && l.guidex.portal_hint.is_empty()
+    // Tarball install.sh --openh264 is offered; missing installer hides the offer; portal hint stays scoped.
+    guide_apply_doctor(mut l, true, isocast.proto.parse_json(r#"{"checks":[{"name":"codec: OpenH264","status":"problem","detail":"missing","fix":"/home/u/.local/lib/isocast/install.sh --openh264"},{"name":"ScreenCast portal","status":"problem","detail":"missing","fix":"Install xdg-desktop-portal."}]}"#) ?? .Null)
+    assert l.guidex.offer_codec && l.guidex.codec_tarball && l.guidex.portal_hint == "Install xdg-desktop-portal."
+    guide_apply_doctor(mut l, true, isocast.proto.parse_json(r#"{"checks":[{"name":"codec: OpenH264","status":"problem","detail":"missing","fix":"Install your distro's OpenH264 2.6 or later (libopenh264.so.8), or run isocast-openh264-install."}]}"#) ?? .Null)
+    assert !l.guidex.offer_codec && !l.guidex.codec_tarball && l.guidex.portal_hint.is_empty()
+
+    // N7: background devices fetch from OpenTemplate does not clear a later busy call.
+    let n7 = fresh()
+    learn(mut n7, "devices", .Null)
+    n7.pending.clear(); n7.guidex.calls.clear()
+    let _ = update(mut n7, .GuideX(.OpenTemplate))
+    let n7_tpl = n7.pending[n7.pending.find_index { p => p.method == "template_list" } ?? 0].id
+    let n7_dev = n7.pending[n7.pending.find_index { p => p.method == "devices" } ?? 0].id
+    let _ = update(mut n7, .Reply("{\"id\":$n7_tpl,\"result\":{\"templates\":[]}}"))
+    let _ = update(mut n7, .GuideX(.Welcome))
+    let _ = update(mut n7, .GuideX(.StartBlank))
+    assert n7.wiz.starting && !n7.guidex.busy.is_empty()
+    let _ = update(mut n7, .Reply("{\"id\":$n7_dev,\"result\":{\"displays\":[],\"cameras\":[],\"microphones\":[]}}"))
+    assert n7.wiz.starting && !n7.guidex.busy.is_empty()
+
+    // N1: RestartEngine sets restarting and clears up_ms before sending; error restores both.
+    let n1 = fresh()
+    n1.engine_os = "macos"
+    n1.up_ms = 5000
+    n1.pending.clear(); n1.guidex.calls.clear()
+    let _ = update(mut n1, .GuideX(.RestartEngine))
+    assert n1.guidex.restarting && n1.up_ms == 0
+    let n1_id = n1.pending[n1.pending.len() - 1].id
+    let _ = update(mut n1, .Reply("{\"id\":$n1_id,\"error\":{\"code\":-32000,\"message\":\"busy\"}}"))
+    assert !n1.guidex.restarting && n1.up_ms == 5000
+    // Double-clicking Restart in Settings does not overwrite prev_up_ms or send twice.
+    n1.sheet = .Settings
+    n1.pending.clear(); n1.guidex.calls.clear()
+    let _ = update(mut n1, .GuideX(.RestartEngine))
+    let _ = update(mut n1, .GuideX(.RestartEngine))
+    assert n1.guidex.restarting && n1.guidex.prev_up_ms == 5000 && n1.pending.len() == 1
+    let n1_sid = n1.pending[0].id
+    let _ = update(mut n1, .Reply("{\"id\":$n1_sid,\"error\":{\"code\":-32000,\"message\":\"busy\"}}"))
+    assert !n1.guidex.restarting && n1.up_ms == 5000
+    // Audio bitrate formats as kb/s while video bitrate formats as Mbps.
+    assert guide_diff_value(n1, "stream.audio_bitrate_kbps", jn(160u64)) == "160 kb/s"
+    assert guide_diff_value(n1, "stream.video_bitrate_kbps", jn(3000u64)) == "3 Mbps"
+
+    // Duplicate device names are numbered without leaking raw ids; summary merges width+height; OBS-first works.
+    let dups = isocast.proto.items(isocast.proto.parse_json(r#"[{"id":"m1","name":"USB Mic"},{"id":"m2","name":"USB Mic"},{"id":"m3","name":"Solo"}]"#) ?? .Null)
+    assert guide_device_label(dups, 0) == "USB Mic 1" && guide_device_label(dups, 1) == "USB Mic 2" && guide_device_label(dups, 2) == "Solo"
+    let sdiffs = isocast.proto.items(isocast.proto.parse_json(r#"[{"path":"stream.width","from":null,"to":1280},{"path":"stream.height","from":null,"to":720},{"path":"foo.bar_baz","from":1,"to":2}]"#) ?? .Null)
+    let srows = guide_summary_rows(n1, sdiffs)
+    assert srows.len() == 2 && srows[0] == ("Stream size", "\u{2014}", "1280\u{00d7}720") && srows[1].0 == "Bar baz"
+    assert !guide_welcome_obs_first(n1)
+    n1.guidex.obs_peek_count = 2
+    assert guide_welcome_obs_first(n1)
 }
 
-test "Linux setup guide offers Choose screen when a display or window source exists" {
+test "permissions helpers respect OS, ask_administrator, restart, polling and device reload" {
+    let lin = fresh()
+    lin.engine_os = "linux"
+    learn(mut lin, "permissions", isocast.proto.parse_json(r#"{"camera":"denied","screen_recording":"unknown","microphone":"unknown","system_audio":"unknown","details":[{"permission":"camera","state":"denied","action":"ask_administrator","next_step":"Join video group."}]}"#) ?? .Null)
+    assert permission(lin, "camera").1 == "ask_administrator"
+    assert permission(lin, "microphone").0 == "Checked at capture"
+    let mac = fresh()
+    mac.engine_os = "macos"
+    learn(mut mac, "permissions", isocast.proto.parse_json(r#"{"app":"Isocast","camera":"not_determined","screen_recording":"not_granted","microphone":"denied","system_audio":"granted","details":[{"permission":"microphone","state":"denied","action":"restart"},{"permission":"camera","state":"denied","action":"open_settings","denied_without_prompt":true}]}"#) ?? .Null)
+    assert permission(mac, "microphone") == ("Restart needed", "restart")
+    assert guide_perm_note(mac, "camera").contains("didn't show a prompt")
+    mac.pending.clear(); mac.guidex.calls.clear()
+    let _ = update(mut mac, .GuideX(.ShowPerms(.Welcome)))
+    let pid = mac.pending[mac.pending.len() - 1].id
+    // Granting camera triggers a devices refresh.
+    let gout = update(mut mac, .Reply("{\"id\":$pid,\"result\":{\"camera\":\"granted\",\"screen_recording\":\"not_granted\",\"microphone\":\"denied\",\"system_audio\":\"granted\",\"details\":[]}}"))
+    assert call_of(gout, "devices")
+    let timers: Vec<(str, i64, Msg)> = []
+    guide_timers(mac, mut timers)
+    assert timers.len() == 1 && timers[0].1 == 1000
+    // Window focus false -> true refreshes permissions.
+    let _ = update(mut mac, .GuideX(.WindowFocus(false)))
+    let fout = update(mut mac, .GuideX(.WindowFocus(true)))
+    assert call_of(fout, "permissions")
+}
+
+test "Linux setup guide offers Choose Screen on Goal and every guide screen has zero layout findings at 1440x900 and 1100x680" {
     provide { std.sys.Host } {
         let sh = ui.FakeShell {}
         let w = ui.Scene.open<Msg>(8192, 1440.0, 900.0)
         let m = live_model()
         m.engine_os = "linux"
         let _ = update(mut m, .Wiz(.Open))
-        let _ = update(mut m, .Wiz(.Next))
+        assert m.guidex.page is .Goal
         redraw(mut w, m, mut sh)
-        let step = ui.key("app").child("layer").child("scrim").child("center").child("sheet").child("step")
-        assert w.rect_of(step.child("share").child("pick-screen")).is_some() && findings(w) == 0
+        let goal = ui.key("app").child("layer").child("scrim").child("center").child("sheet").child("step").child("goal")
+        assert w.rect_of(goal.child("share").child("pick-screen")).is_some() && findings(w) == 0
 
         let out = update(mut m, .Wiz(.PickScreen))
         assert m.ed.picking == "display" && isocast.proto.text(params_of(out, "screen_pick"), "source", "") == "display"
@@ -421,6 +453,17 @@ test "Linux setup guide offers Choose screen when a display or window source exi
         // Hidden on non-Linux or remote engines.
         m.engine_os = "macos"
         redraw(mut w, m, mut sh)
-        assert w.rect_of(step.child("share")).is_none() && findings(w) == 0
+        assert w.rect_of(goal.child("share")).is_none() && findings(w) == 0
+
+        // Every guide snapshot scenario lays out cleanly at both 1440x900 and 1100x680.
+        let screens: Vec<(str, Model)> = []
+        guide_screens(mut screens)
+        let small_w = ui.Scene.open<Msg>(8192, 1100.0, 680.0)
+        for (name, sm) in screens {
+            redraw(mut w, sm, mut sh)
+            std.r#test.assert_msg(findings(w) == 0, "$name @ 1440x900")
+            redraw(mut small_w, sm, mut sh)
+            std.r#test.assert_msg(findings(small_w) == 0, "$name @ 1100x680")
+        }
     }
 }

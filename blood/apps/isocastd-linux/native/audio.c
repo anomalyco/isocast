@@ -36,7 +36,7 @@ typedef struct {
     Status (*destroy)(void *);
 } Api;
 enum { CODING_AAC = 8, PARAMS = 0x42211040, FRAMES = 1024, DELAY = 1600, TICK = 2940 };
-enum { SESSIONS = 16, LEASES = 512, QUEUE = 8, INVALID = -1, STALE = -2, BUSY = -3, FAULT = -4, DISABLED = -5 };
+enum { SESSIONS = 32, LEASES = 1024, QUEUE = 8, INVALID = -1, STALE = -2, BUSY = -3, FAULT = -4, DISABLED = -5 };
 static Memory mem;
 static Api api;
 static pthread_once_t once = PTHREAD_ONCE_INIT;

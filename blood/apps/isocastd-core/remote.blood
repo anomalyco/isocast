@@ -301,6 +301,7 @@ priv fn remote_rpc(mut s: Server, mut io: reactor.Loop, method: str, p: std.json
         }
         s.remote.error = ""
         clear_remote_upgrade_notice(mut s)
+        emit_remote_disabled(mut s)
     }
     if method == "remote_pair_begin" {
         if s.remote.listener == 0 { fail wrong_state("remote: enable the listener before pairing") }
@@ -330,7 +331,13 @@ priv fn remote_rpc(mut s: Server, mut io: reactor.Loop, method: str, p: std.json
         db.set_role(pin, role) ?? fail isocast.proto.invalid("client_id: unknown peer")
         persist_trust(s, db, s.remote.certs, s.remote.port, s.remote.identity)?
         s.remote.db = db
-        if role_rank(role) < role_rank(prior.role) { drop_remote_identity(mut s, pin.hex()) }
+        if role_rank(role) < role_rank(prior.role) {
+            drop_remote_identity(mut s, pin.hex())
+        } else if role_rank(role) > role_rank(prior.role) {
+            let ev = "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"remote_role_changed\",\"role\":\"${role.name()}\"}}"
+            let fds = [c.fd for c in s.clients if c.remote && !c.drop && c.remote_id == pin.hex() && c.heartbeat_at != 0]
+            for fd in fds { queue(mut s, fd, ev) }
+        }
         return remote_clients(s)
     }
     if method == "remote_revoke" {
@@ -342,6 +349,7 @@ priv fn remote_rpc(mut s: Server, mut io: reactor.Loop, method: str, p: std.json
         s.remote.db = db
         s.remote.certs = next
         drop_remote_identity(mut s, pin.hex())
+        emit_remote_revoked(mut s, pin.hex())
     }
     if method == "remote_clients" || method == "remote_revoke" { return remote_clients(s) }
     let notice = if !s.remote.db.is_enabled() { s.remote.upgrade_notice.clone() } else { "" }
@@ -351,6 +359,26 @@ priv fn remote_rpc(mut s: Server, mut io: reactor.Loop, method: str, p: std.json
         ("error", if err_text.is_empty() { .Null } else { isocast.proto.string(err_text) }), ("pairing_open", isocast.proto.value(now < s.remote.until))])
     if !notice.is_empty() { st = assigned(st, "notice", isocast.proto.string(notice)) }
     st
+}
+
+priv fn remote_caller_role(s: Server, caller: isocast.proto.Caller) -> Option<isocast.remote.Role> {
+    let .RemotePeer { id, .. } = caller else { return .None }
+    let pin = isocast.remote.Fingerprint.parse(id) ?? return .None
+    let peer = s.remote.db.get(pin) ?? return .None
+    .Some(peer.role)
+}
+
+priv fn remote_hello_fields(s: Server, caller: isocast.proto.Caller) -> std.json.Value {
+    let .Some(role) = remote_caller_role(s, caller) else { return isocast.proto.object([]) }
+    let out = isocast.proto.object([
+        ("remote", isocast.proto.value(true)),
+        ("role", isocast.proto.string(role.name())),
+    ])
+    let eid = isocast.proto.text(s.remote.identity, "id", "")
+    if !eid.is_empty() { out = assigned(out, "engine_id", isocast.proto.string(eid)) }
+    let ename = isocast.proto.text(s.remote.identity, "name", "")
+    if !ename.is_empty() { out = assigned(out, "name", isocast.proto.string(ename)) }
+    out
 }
 
 test "remote enable requires numeric endpoints and retains omitted settings" {
@@ -383,5 +411,23 @@ test "only an unconfigured port may move, through 47570 inclusive" {
         assert (try listen_remote(mut io, wildcard)).is_err()
         let (_, actual) = listen_remote(mut io, std.sys.SocketAddr.parse_ip("::1", 39001)?)?
         assert actual.text() == "[::1]:39001"
+    }
+}
+
+test "remote hello fields report caller role and engine identity only for remote peers" {
+    provide { Host.Disabled } {
+        let s = proj_test_server()?
+        s.remote.db.enable_bound(std.sys.IpAddr.parse("127.0.0.1")?)
+        let pin = isocast.remote.Fingerprint.from_bytes(std.crypto.sha256(std.bytes.of_str("peer-a")))
+        s.remote.db.add(pin, "Deck", .Viewer)?
+        s.remote.identity = isocast.proto.object([("id", isocast.proto.string("deadbeef")), ("name", isocast.proto.string("Studio"))])
+        assert remote_hello_fields(s, .LocalPerson { by: "local" }).encode() == "{}"
+        let h = remote_hello_fields(s, .RemotePeer { id: pin.hex(), name: "Deck", can_apply: false })
+        assert isocast.proto.flag(h, "remote", false)
+        assert isocast.proto.text(h, "role", "") == "viewer"
+        assert isocast.proto.text(h, "engine_id", "") == "deadbeef"
+        assert isocast.proto.text(h, "name", "") == "Studio"
+        s.remote.db.set_role(pin, .Admin)?
+        assert remote_caller_role(s, .RemotePeer { id: pin.hex(), name: "Deck", can_apply: true }) == .Some(.Admin)
     }
 }

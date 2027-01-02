@@ -1,0 +1,1528 @@
+/// Complete per-source property rows, inline item rows, Add-sheet bodies,
+/// camera format picker, system_audio.exclude, mic channel pairs, SRT URL
+/// options, chat overlay, rich text, and per-source ISO recording controls.
+namespace isocast_ui
+
+priv const PROPS_CHAT_SITES: [(str, str); 3] = [("Twitch", "twitch"), ("Kick", "kick"), ("YouTube", "youtube")]
+priv const PROPS_WEIGHTS: [(str, u64); 9] = [
+    ("Thin (100)", 100u64), ("Extra light (200)", 200u64), ("Light (300)", 300u64),
+    ("Regular (400)", 400u64), ("Medium (500)", 500u64), ("Semibold (600)", 600u64),
+    ("Bold (700)", 700u64), ("Extra bold (800)", 800u64), ("Black (900)", 900u64),
+]
+priv const PROPS_TEXT_OUTLINE_INK: str = "#000000"
+priv const PROPS_TEXT_SHADOW_INK: str = "#000000cc"
+
+/// Normalizes a Twitch channel login, matching `core/room.blood` and Rust `ChatSource::login`.
+priv fn props_twitch_login(raw: str) -> str {
+    let name = std.text.ascii_lower_str(raw.trim())
+    for prefix in ["https://", "http://", "www.", "m.", "twitch.tv/"] {
+        if name.starts_with(prefix) { name = name[prefix.len()..name.len()].clone() }
+    }
+    let start = 0u64
+    let end = name.len()
+    while start < end && (name.byte(start) == 64u8 || name.byte(start) == 35u8) { start += 1 }
+    while end > start && name.byte(end - 1) == 47u8 { end -= 1 }
+    if end <= start || end - start > 25 { return "" }
+    for i in start..end {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != 95u8 { return "" }
+    }
+    name[start..end].clone()
+}
+
+priv fn props_chat_site_choices(now: str) -> Vec<Choice> {
+    [Choice { label: l.clone(), value: js(id), on: id == now } for (l, id) in PROPS_CHAT_SITES]
+}
+
+/// Validates a data key (`a-z`, `0-9`, `_`, `-`, dotted, up to 128 bytes).
+priv fn props_valid_data_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 128 { return false }
+    if key.byte(0) == 46u8 || key.byte(key.len() - 1) == 46u8 { return false }
+    let prev_dot = false
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if b == 46u8 {
+            if prev_dot { return false }
+            prev_dot = true
+            continue
+        }
+        prev_dot = false
+        if !(std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == 95u8 || b == 45u8) { return false }
+    }
+    true
+}
+
+/// Wipes both the SRT passphrase and `stream_id` (treated as a credential by remote/shared_view).
+priv fn props_srt_wipe(mut u: srt.Url) {
+    std.text.zeroize(mut u.stream_id)
+    u.wipe()
+}
+
+/// Whether an SRT URL carries a `[redacted]` placeholder from a remote engine view.
+priv fn props_srt_redacted(raw: str) -> bool {
+    let low = std.text.ascii_lower_str(raw)
+    low.contains("[redacted]") || low.contains("%5bredacted%5d")
+}
+
+/// Strips `streamid` (and any `passphrase`/`pbkeylen`) from an SRT URL before showing it on screen.
+priv fn props_srt_display_url(raw: str) -> str {
+    let .Ok(p) = (try std.text.split_once(raw, "?")) else { return raw.clone() }
+    let kept: Vec<str> = []
+    for part in p.after.split("&") {
+        if part.is_empty() { continue }
+        let k = std.text.ascii_lower_str(props_split(part, "=").0.trim())
+        if k is "streamid" | "passphrase" | "pbkeylen" { continue }
+        kept.push(part.clone())
+    }
+    if kept.is_empty() { p.before.clone() } else { "${p.before}?${std.text.join(kept, "&")}" }
+}
+
+/// Validates an SRT source URL against what the Blood engine accepts in a setup document.
+priv fn props_srt_check(raw: str) -> (bool, str) {
+    let t = raw.trim().clone()
+    defer std.text.zeroize(mut t)
+    if t.is_empty() { return (true, "") }
+    match try srt.parse_url(t) {
+        .Ok(u) => {
+            let bad = ""
+            if !u.passphrase().is_empty() || u.pbkeylen != 0 {
+                bad = "Passphrases can't be saved in a setup; use a plaintext URL"
+            } else if u.host != "127.0.0.1" {
+                bad = "Use a loopback address like srt://127.0.0.1:9000"
+            } else if u.mode == .Rendezvous {
+                bad = "SRT sources support caller or listener mode"
+            } else if u.latency > 4000u16 {
+                bad = "SRT latency must be from 0 to 4000 ms"
+            }
+            let wiped = u
+            props_srt_wipe(mut wiped)
+            (bad.is_empty(), bad)
+        }
+        .Err(_) => (false, "Not a valid SRT URL")
+    }
+}
+
+priv const PROPS_HEX: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"]
+
+/// Percent-encodes an SRT `streamid` query value so `srt.parse_url` round-trips it cleanly.
+priv fn props_encode_query(s: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(s) {
+        let safe = std.text.is_ascii_alnum(b) || b == 45u8 || b == 95u8 || b == 46u8 || b == 126u8 || b == 58u8 || b == 47u8
+        if safe { out.push_byte(b & 127u8) } else {
+            out.push("%")
+            out.push(PROPS_HEX[(b >> 4).to_u64()])
+            out.push(PROPS_HEX[(b & 15u8).to_u64()])
+        }
+    }
+    out
+}
+
+/// Non-secret SRT URL summary for the view: `(mode, latency_ms, has_stream_id)`.
+/// Never returns the decoded `stream_id` text.
+priv fn props_srt_parts(raw: str) -> Option<(str, u64, bool)> {
+    match try srt.parse_url(raw) {
+        .Ok(u) => {
+            let mode = match u.mode { .Listener => "listener", _ => "caller" }
+            let lat = u.latency.to_u64()
+            let has_sid = !u.stream_id.is_empty()
+            let wiped = u
+            props_srt_wipe(mut wiped)
+            .Some((mode, lat, has_sid))
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn props_srt_build(host: str, port: u16, mode: str, latency: u64, stream_id: str, maxbw: i64) -> str {
+    let h = if host.contains(":") && !host.starts_with("[") { "[$host]" } else { host.clone() }
+    let qs: Vec<str> = []
+    if !mode.is_empty() { qs.push("mode=$mode") }
+    qs.push("latency=$latency")
+    if !stream_id.is_empty() {
+        let enc = props_encode_query(stream_id)
+        qs.push("streamid=$enc")
+        std.text.zeroize(mut enc)
+    }
+    if maxbw >= 0 { qs.push("maxbw=$maxbw") }
+    "srt://$h:$port?${std.text.join(qs, "&")}"
+}
+
+priv fn props_srt_sid_save(mut m: Model, mut out: Vec<Cmd>, id: str) {
+    if m.propsx.srt_sid.is_empty() { return }
+    let raw = m.propsx.srt_sid.take()
+    defer std.text.zeroize(mut raw)
+    if m.remote_engine { m.note = "Set the stream ID on the engine's computer"; return }
+    props_srt_put(mut m, mut out, "$id/streamid", js(raw))
+}
+
+priv fn props_srt_sid_clear(mut m: Model, mut out: Vec<Cmd>, id: str) {
+    m.propsx.srt_sid.wipe()
+    if m.remote_engine { m.note = "Change the stream ID on the engine's computer"; return }
+    props_srt_put(mut m, mut out, "$id/streamid", js(""))
+}
+
+priv fn props_srt_put(mut m: Model, mut out: Vec<Cmd>, tail: str, value: std.json.Value) {
+    let (id, field) = props_split(tail, "/")
+    if id.is_empty() || field.is_empty() { return }
+    let row = look_up(m.raw, "sources@$id")
+    if !row.is_object() { return }
+    let cur = isocast.proto.text(row, "url", "")
+    if m.remote_engine && props_srt_redacted(cur) {
+        m.note = "Edit this SRT source on the engine's computer"
+        return
+    }
+    if m.remote_engine && field == "streamid" {
+        m.note = "Set the stream ID on the engine's computer"
+        return
+    }
+    if field == "url" {
+        let t = plain(value).trim().clone()
+        defer std.text.zeroize(mut t)
+        if t.is_empty() {
+            edit_show(mut m, mut out, "sources@$id/url", .Null)
+            return
+        }
+        let (ok, why) = props_srt_check(t)
+        if !ok { m.note = why; return }
+        let .Ok(nu) = (try srt.parse_url(t)) else { m.note = "Not a valid SRT URL"; return }
+        let new_has_sid = !nu.stream_id.is_empty()
+        if m.remote_engine && new_has_sid {
+            let wn = nu
+            props_srt_wipe(mut wn)
+            m.note = "Set the stream ID on the engine's computer"
+            return
+        }
+        // Preserve the stored streamid when editing the stripped Address field.
+        let final_url = t.clone()
+        if !new_has_sid && !cur.is_empty() && !props_srt_redacted(cur) {
+            if (try srt.parse_url(cur)) is .Ok(ou) {
+                if !ou.stream_id.is_empty() {
+                    let nmode = match nu.mode { .Listener => "listener", _ => "caller" }
+                    final_url = props_srt_build(nu.host, nu.port, nmode, nu.latency.to_u64(), ou.stream_id, nu.maxbw)
+                }
+                let wo = ou
+                props_srt_wipe(mut wo)
+            }
+        }
+        let wn = nu
+        props_srt_wipe(mut wn)
+        let (ok2, why2) = props_srt_check(final_url)
+        if !ok2 { std.text.zeroize(mut final_url); m.note = why2; return }
+        let send = js(final_url)
+        std.text.zeroize(mut final_url)
+        edit_show(mut m, mut out, "sources@$id/url", send)
+        return
+    }
+    let .Ok(u) = (try srt.parse_url(cur)) else { return }
+    let host = u.host.clone()
+    let port = u.port
+    let mode = match u.mode { .Listener => "listener", .Caller => "caller", .Rendezvous => "caller" }
+    let latency = u.latency.to_u64()
+    let sid = u.stream_id.clone()
+    defer std.text.zeroize(mut sid)
+    let maxbw = u.maxbw
+    let wiped = u
+    props_srt_wipe(mut wiped)
+    match field {
+        "mode" => {
+            let next = plain(value)
+            if !(next is "caller" | "listener") { return }
+            mode = next
+        }
+        "latency" => {
+            let n = value.as_f64() ?? 120.0
+            latency = if n.is_finite() { std.num.clamp(n.round(), 0.0, 4000.0).to_u64() } else { 120u64 }
+        }
+        "streamid" => {
+            let next = plain(value).trim().clone()
+            if next.len() > 512 { std.text.zeroize(mut next); m.note = "Stream ID must be at most 512 bytes"; return }
+            std.text.zeroize(mut sid)
+            sid = next
+        }
+        _ => return
+    }
+    let built = props_srt_build(host, port, mode, latency, sid, maxbw)
+    let (ok, why) = props_srt_check(built)
+    if !ok { std.text.zeroize(mut built); m.note = why; return }
+    let send = js(built)
+    std.text.zeroize(mut built)
+    edit_show(mut m, mut out, "sources@$id/url", send)
+}
+
+/// Optional paired `width`/`height` patch (both or neither, 1..8192, optionally forced even).
+priv fn props_size_pair(m: Model, row: std.json.Value, side: str, value: std.json.Value, even: bool, def_w: f64, def_h: f64) -> Option<std.json.Value> {
+    if !(side is "width" | "height") { return .None }
+    if value.is_null() { return .Some(jo([("width", .Null), ("height", .Null)])) }
+    let raw = value.as_f64() ?? return .None
+    if !raw.is_finite() { return .None }
+    let low = if even { 2.0 } else { 1.0 }
+    let n = std.num.clamp(raw.round(), low, SIDE_MOST)
+    if even {
+        let k = n.to_u64()
+        n = (if k % 2 == 1 { if k > 2 { k - 1 } else { 2u64 } } else { k }).to_f64()
+    }
+    let other = if side == "width" { "height" } else { "width" }
+    let had = isocast.proto.get(row, other)
+    let other_val = if !had.is_null() {
+        had
+    } else if def_w > 0.0 && def_h > 0.0 {
+        whole(if other == "width" { def_w } else { def_h })
+    } else {
+        let (cw, ch) = canvas_size(m)
+        let calc = std.num.clamp((if other == "height" { n * ch / std.num.max(cw, 1.0) } else { n * cw / std.num.max(ch, 1.0) }).round(), low, SIDE_MOST)
+        if even {
+            let k = calc.to_u64()
+            whole((if k % 2 == 1 { if k > 2 { k - 1 } else { 2u64 } } else { k }).to_f64())
+        } else { whole(calc) }
+    }
+    .Some(jo([(side.clone(), whole(n)), (other.clone(), other_val)]))
+}
+
+/// Paired `width`/`height` row with optional placeholder text.
+priv fn props_size_row(m: Model, mut v: ui.View<Msg>, p: Pal, key: str, label: str, row: std.json.Value, to: str, hint_w: str, hint_h: str) {
+    side_row(mut v, p, key, label) { mut v =>
+        for (field, unit, hint) in [("width", "w", hint_w.clone()), ("height", "h", hint_h.clone())] {
+            number_or(m, mut v, p, field, hint, isocast.proto.get(row, field), 52.0, "", "$to/$field")
+            let st = v.style(ui.Style { font: body(), color: .Some(p.dim) })
+            v.text_box("$field-unit", unit, .Fixed { pt: 42.0 }, .Hug, st)
+        }
+    }
+}
+
+// Camera format helpers.
+
+priv fn props_camera_dev(m: Model, row: std.json.Value) -> std.json.Value {
+    let q = isocast.proto.text(row, "device", "")
+    let cams = rows_of(m.told("devices"), "cameras")
+    if q.is_empty() || q == "default" {
+        return (cams.find { c => isocast.proto.flag(c, "default", false) }) ?? std.json.Value.Null
+    }
+    if (cams.find { c => isocast.proto.text(c, "id", "") == q || std.text.eq_ignore_ascii_case(isocast.proto.text(c, "name", ""), q) }) is .Some(c) {
+        return c.clone()
+    }
+    let low = std.text.ascii_lower_str(q)
+    (cams.find { c => std.text.ascii_lower_str(isocast.proto.text(c, "name", "")).contains(low) }) ?? std.json.Value.Null
+}
+
+priv fn props_cam_rates(cam: std.json.Value, w: u64, h: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for f in rows_of(cam, "formats") {
+        let fw = isocast.proto.number(f, "width", 0)
+        let fh = isocast.proto.number(f, "height", 0)
+        if w > 0 && h > 0 && (fw != w || fh != h) { continue }
+        for r in rows_of(f, "frame_rates") {
+            let n = (r.as_f64() ?? 0.0).round().to_u64()
+            if n >= 1 && n <= 240 && !out.contains(n) { out.push(n) }
+        }
+    }
+    out.sort_by { a, b => b.cmp(a) }
+    out
+}
+
+priv fn props_cam_res_choices(m: Model, id: str) -> Vec<Choice> {
+    let row = look_up(m.raw, "sources@$id")
+    let cam = props_camera_dev(m, row)
+    let cur_w = isocast.proto.number(row, "width", 0)
+    let cur_h = isocast.proto.number(row, "height", 0)
+    let out: Vec<Choice> = [Choice { label: "Auto", value: .Null, on: cur_w == 0 || cur_h == 0 }]
+    let seen: Vec<str> = []
+    for f in rows_of(cam, "formats") {
+        let fw = isocast.proto.number(f, "width", 0)
+        let fh = isocast.proto.number(f, "height", 0)
+        if fw == 0 || fh == 0 { continue }
+        let tag = "${fw}x${fh}"
+        if seen.contains(tag) { continue }
+        seen.push(tag)
+        out.push(Choice { label: "$fw \u{00d7} $fh", value: ja([jn(fw), jn(fh)]), on: fw == cur_w && fh == cur_h })
+    }
+    out
+}
+
+priv fn props_cam_fps_choices(m: Model, id: str) -> Vec<Choice> {
+    let row = look_up(m.raw, "sources@$id")
+    let cam = props_camera_dev(m, row)
+    let cur_w = isocast.proto.number(row, "width", 0)
+    let cur_h = isocast.proto.number(row, "height", 0)
+    let cur_fps = isocast.proto.number(row, "fps", 0)
+    let out: Vec<Choice> = [Choice { label: "Auto", value: .Null, on: cur_fps == 0 }]
+    for r in props_cam_rates(cam, cur_w, cur_h) {
+        out.push(Choice { label: "$r fps", value: jn(r), on: r == cur_fps })
+    }
+    out
+}
+
+priv fn props_cam_res_put(mut m: Model, mut out: Vec<Cmd>, id: str, value: std.json.Value) {
+    let row = look_up(m.raw, "sources@$id")
+    if value.is_null() {
+        edit_show(mut m, mut out, "sources@$id", jo([("width", .Null), ("height", .Null)]))
+        return
+    }
+    let xs = isocast.proto.items(value)
+    if xs.len() != 2 { return }
+    let w = xs[0].as_u64() ?? return
+    let h = xs[1].as_u64() ?? return
+    let pairs: Vec<(str, std.json.Value)> = [("width", jn(w)), ("height", jn(h))]
+    let cur_fps = isocast.proto.number(row, "fps", 0)
+    let cam = props_camera_dev(m, row)
+    let rates = props_cam_rates(cam, w, h)
+    if cur_fps > 0 && !rates.is_empty() && !rates.contains(cur_fps) { pairs.push(("fps", .Null)) }
+    edit_show(mut m, mut out, "sources@$id", jo(pairs))
+}
+
+priv fn props_cam_fps_put(mut m: Model, mut out: Vec<Cmd>, id: str, value: std.json.Value) {
+    if value.is_null() { edit_show(mut m, mut out, "sources@$id/fps", .Null); return }
+    edit_show(mut m, mut out, "sources@$id/fps", points(value, 30.0, 1.0, 240.0))
+}
+
+/// What the engine reports receiving from a camera source, matching `rune/properties/devices.rs`.
+priv fn props_cam_receiving(m: Model, id: str) -> (str, bool) {
+    let .Some(s) = rows_of(m.told("engine"), "sources").find { x => isocast.proto.text(x, "source", "") == id } else { return ("", false) }
+    let state = isocast.proto.text(s, "state", "")
+    if state != "running" && state != "live" { return ("", false) }
+    let w = isocast.proto.number(s, "width", 0)
+    let h = isocast.proto.number(s, "height", 0)
+    let fps = isocast.proto.number(s, "fps", 0)
+    if w == 0 || h == 0 { return ("", false) }
+    if isocast.proto.get(s, "received_fps").as_f64() is .Some(got) && got.is_finite() {
+        if got <= 0.0 {
+            return ("Opened at $w\u{00d7}$h, no frames arriving", true)
+        }
+        let shown = if (got - got.round()).abs() < 0.1 { "${got.round().to_u64()}" } else { fixed1(got.to_f32()) }
+        if fps > 0 && got + 2.0 < fps.to_f64() {
+            return ("Receiving $w\u{00d7}$h at $shown fps (set to $fps)", true)
+        }
+        return ("Receiving $w\u{00d7}$h at $shown fps", false)
+    }
+    if fps > 0 { ("Opened at $w\u{00d7}$h, $fps fps", false) } else { ("", false) }
+}
+
+// App list & `system_audio.exclude`.
+
+priv fn props_app_options(m: Model, audio: bool) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let seen: Vec<str> = []
+    let devs = m.told("devices")
+    if audio {
+        for a in rows_of(devs, "audio_apps") {
+            let id = isocast.proto.text(a, "id", "")
+            if id.is_empty() { id = isocast.proto.text(a, "bundle_id", isocast.proto.text(a, "name", "")) }
+            if id.is_empty() || seen.contains(id) { continue }
+            seen.push(id.clone())
+            let name = isocast.proto.text(a, "name", id)
+            let label = if isocast.proto.flag(a, "playing", false) { "$name \u{00b7} playing" } else { name }
+            out.push((id, label))
+        }
+    }
+    for w in rows_of(devs, "windows") {
+        let bid = isocast.proto.text(w, "bundle_id", "")
+        let app = isocast.proto.text(w, "app", "")
+        let id = if !bid.is_empty() { bid } else { app.clone() }
+        if id.is_empty() || seen.contains(id) { continue }
+        seen.push(id.clone())
+        out.push((id, if app.is_empty() { id.clone() } else { app }))
+    }
+    out
+}
+
+priv fn props_exclude_choices(m: Model, id: str) -> Vec<Choice> {
+    let cur = isocast.proto.strings(isocast.proto.get(look_up(m.raw, "sources@$id"), "exclude"))
+    [Choice { label: label.clone(), value: js(val) } for (val, label) in props_app_options(m, true) if !cur.contains(val)]
+}
+
+priv fn props_exclude_add(mut m: Model, mut out: Vec<Cmd>, id: str, app: str) {
+    let cur = isocast.proto.strings(isocast.proto.get(look_up(m.raw, "sources@$id"), "exclude"))
+    if cur.contains(app) { return }
+    cur.push(app.clone())
+    edit_show(mut m, mut out, "sources@$id/exclude", ja([js(x) for x in cur]))
+}
+
+priv fn props_exclude_remove(mut m: Model, mut out: Vec<Cmd>, id: str, i: u64) {
+    let cur = isocast.proto.strings(isocast.proto.get(look_up(m.raw, "sources@$id"), "exclude"))
+    if i >= cur.len() { return }
+    let _ = cur.remove(i) ?? return
+    edit_show(mut m, mut out, "sources@$id/exclude", if cur.is_empty() { .Null } else { ja([js(x) for x in cur]) })
+}
+
+priv fn props_app_plain_name(m: Model, val: str) -> str {
+    let devs = m.told("devices")
+    for a in rows_of(devs, "audio_apps") {
+        let id = isocast.proto.text(a, "id", "")
+        if id.is_empty() { id = isocast.proto.text(a, "bundle_id", isocast.proto.text(a, "name", "")) }
+        if id == val { return isocast.proto.text(a, "name", val) }
+    }
+    for w in rows_of(devs, "windows") {
+        let bid = isocast.proto.text(w, "bundle_id", "")
+        let app = isocast.proto.text(w, "app", "")
+        if (!bid.is_empty() && bid == val) || app == val { return if app.is_empty() { val.clone() } else { app } }
+    }
+    val.clone()
+}
+
+priv fn props_exclude_rows(m: Model, mut v: ui.View<Msg>, p: Pal, id: str, row: std.json.Value) {
+    let cur = isocast.proto.strings(isocast.proto.get(row, "exclude"))
+    for i in 0..cur.len() {
+        let val = cur[i]
+        let label = props_app_plain_name(m, val)
+        v.row_at("excl", i, ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, gap: GAP }) { mut v =>
+            let st = v.style(ui.Style { font: body(), color: .Some(p.dim) })
+            v.text_box("label", if i == 0 { "Left out" } else { "" }, .Fixed { pt: SIDE_LABEL }, .Hug, st)
+            one_line(mut v, "name", label, SIDE_CONTROL - 22.0 - GAP, body(), p.ink)
+            symbol(mut v, p, "rm", .Minus, p.dim, put_msg("propsx:exclude-rm/$id/$i", .Null))
+            v.describe_label("Include $label")
+        }
+    }
+    let avail = props_exclude_choices(m, id)
+    if !avail.is_empty() {
+        side_row(mut v, p, "excl-pick", "Exclude") { mut v =>
+            pop(mut v, p, "pick", "Choose an app\u{2026}", SIDE_CONTROL, "propsx:exclude-add/$id")
+        }
+    }
+    side_row(mut v, p, "excl-add", if avail.is_empty() { "Exclude" } else { "" }) { mut v =>
+        entry(m, mut v, p, "field", "App name or ID", m.propsx.exclude_text, .Fill, "propsx:exclude-text")
+        v.on_key(.Enter, ui.Mods {}, .PropsX(.ExcludeAdd(id.clone())))
+        button(mut v, p, "add", "Add", .Plain, .Hug, FIELD_H, !m.propsx.exclude_text.trim().is_empty(), .PropsX(.ExcludeAdd(id.clone())))
+    }
+    if m.on_linux() && !cur.is_empty() {
+        side_hint(mut v, p, "excl-linux", "Excluding apps is unavailable on Linux; capture is blocked while any app is listed")
+    }
+}
+
+// Arbitrary microphone channel pairs (I7).
+
+priv fn props_mic_max_channels(m: Model, row: std.json.Value) -> u64 {
+    let n = channels_of(m, row)
+    for x in rows_of(row, "channels") {
+        let c = x.as_u64() ?? 0
+        if c > n { n = c }
+    }
+    std.num.min(n, 32u64)
+}
+
+priv fn props_channel_side_choices(m: Model, tail: str) -> Vec<Choice> {
+    let (id, side_s) = props_rsplit(tail)
+    let side = std.num.parse_u64(side_s) ?? return []
+    let row = look_up(m.raw, "sources@$id")
+    let most = props_mic_max_channels(m, row)
+    let picked = [x.as_u64() ?? 0 for x in rows_of(row, "channels")]
+    let cur = if side < picked.len() { picked[side] } else { 0u64 }
+    let out: Vec<Choice> = []
+    for n in 1..(most + 1) {
+        out.push(Choice { label: "Input $n", value: jn(n), on: n == cur })
+    }
+    out
+}
+
+priv fn props_channel_side_put(mut m: Model, mut out: Vec<Cmd>, tail: str, value: std.json.Value) {
+    let (id, side_s) = props_rsplit(tail)
+    let side = std.num.parse_u64(side_s) ?? return
+    if side > 1 { return }
+    let want = value.as_u64() ?? return
+    if want == 0 { return }
+    let row = look_up(m.raw, "sources@$id")
+    let picked = [x.as_u64() ?? 0 for x in rows_of(row, "channels")]
+    let left = if picked.len() >= 1 && picked[0] > 0 { picked[0] } else { 1u64 }
+    let right = if picked.len() >= 2 && picked[1] > 0 { picked[1] } else if left == 1 { 2u64 } else { 1u64 }
+    if side == 0 {
+        if want == right { right = left }
+        left = want
+    } else {
+        if want == left { left = right }
+        right = want
+    }
+    if left == right { right = if left == 1 { 2u64 } else { 1u64 } }
+    edit_show(mut m, mut out, "sources@$id/channels", ja([jn(left), jn(right)]))
+}
+
+// Generic per-source edits (`propsx:src/<id>/<field>`).
+
+priv fn props_src_put(mut m: Model, mut out: Vec<Cmd>, tail: str, value: std.json.Value) {
+    let (id, field) = props_split(tail, "/")
+    if id.is_empty() || field.is_empty() { return }
+    let at = "sources@$id"
+    let row = look_up(m.raw, at)
+    if !row.is_object() { return }
+    let kind = isocast.proto.text(row, "kind", "")
+    if field.starts_with("size/") {
+        let side = field[5..field.len()].clone()
+        let (even, dw, dh): (bool, f64, f64) = match kind {
+            "test_pattern" => (true, 1920.0, 1080.0)
+            "browser" => (false, 800.0, 600.0)
+            "chat" => (false, 480.0, 720.0)
+            _ => (false, 0.0, 0.0)
+        }
+        let .Some(set) = props_size_pair(m, row, side, value, even, dw, dh) else { return }
+        edit_show(mut m, mut out, at, set)
+        return
+    }
+    match field {
+        "fps" => {
+            if value.is_null() { edit_show(mut m, mut out, "$at/fps", .Null); return }
+            let hi = if kind == "browser" { 60.0 } else { 240.0 }
+            edit_show(mut m, mut out, "$at/fps", points(value, 30.0, 1.0, hi))
+        }
+        "speed" => {
+            if value.is_null() { edit_show(mut m, mut out, "$at/speed", .Null); return }
+            let n = value.as_f64() ?? 1.0
+            let kept = if n.is_finite() { std.num.clamp(n, 0.25, 4.0) } else { 1.0 }
+            edit_show(mut m, mut out, "$at/speed", brief((kept * 100.0).round() / 100.0))
+        }
+        "frequency" => {
+            if value.is_null() { edit_show(mut m, mut out, "$at/frequency", .Null); return }
+            edit_show(mut m, mut out, "$at/frequency", points(value, 1000.0, 20.0, 20000.0))
+        }
+        "text_size" => {
+            if value.is_null() { edit_show(mut m, mut out, "$at/text_size", .Null); return }
+            edit_show(mut m, mut out, "$at/text_size", points(value, 28.0, 8.0, 400.0))
+        }
+        "max_messages" => {
+            if value.is_null() { edit_show(mut m, mut out, "$at/max_messages", .Null); return }
+            edit_show(mut m, mut out, "$at/max_messages", points(value, 50.0, 1.0, 200.0))
+        }
+        "channel" => {
+            let t = plain(value).trim().clone()
+            let site = isocast.proto.text(row, "site", "twitch")
+            if t.is_empty() { m.note = "Enter a chat channel"; return }
+            if site == "twitch" && props_twitch_login(t).is_empty() {
+                m.note = "Enter a Twitch channel name (letters, digits and underscores, up to 25)"
+                return
+            }
+            if t.len() > 800 { m.note = "Channel name is too long"; return }
+            edit_show(mut m, mut out, "$at/channel", js(t))
+        }
+        "site" => {
+            if !props_is_blood(m) { return }
+            let s = plain(value)
+            if !(s is "twitch" | "kick" | "youtube") { return }
+            edit_show(mut m, mut out, "$at/site", js(s))
+        }
+        "color" => {
+            let t = plain(value).trim().clone()
+            let .Some(c) = read_color(if t.is_empty() { "#000000" } else { t }) else { m.note = NOT_A_COLOR; return }
+            edit_show(mut m, mut out, "$at/color", js(c.0))
+        }
+        "title" => {
+            let t = plain(value)
+            edit_show(mut m, mut out, "$at/title", if t.is_empty() { .Null } else { js(t) })
+        }
+        "app" => {
+            let t = plain(value).trim().clone()
+            if t.is_empty() && kind != "window" { return }
+            edit_show(mut m, mut out, "$at/app", js(t))
+        }
+        "control_audio" => {
+            let on = value == jn(true)
+            let p = nest("$at/control_audio", jn(on))
+            if !on {
+                if heard(m, id) { p = compose(p, hear(m, id, false), "") }
+                let iso_a = isocast.proto.strings(look_up(m.raw, "recording/iso/audio"))
+                if iso_a.contains(id) { p = compose(p, nest("recording/iso/audio", ja([js(x) for x in iso_a if x != id])), "") }
+                let sa = look_up(m.raw, "recording/iso/source_audio")
+                if sa is .Object { keys, values } {
+                    let sa_patch: Vec<(str, std.json.Value)> = []
+                    for i in 0..keys.len() {
+                        let ids = isocast.proto.strings(values.get(i))
+                        if ids.contains(id) { sa_patch.push((keys.get(i).clone(), ja([js(x) for x in ids if x != id]))) }
+                    }
+                    if !sa_patch.is_empty() { p = compose(p, nest("recording/iso/source_audio", jo(sa_patch)), "") }
+                }
+                for s in rows_of(m.raw, "sources") {
+                    let sid = isocast.proto.text(s, "id", "")
+                    if sid == id { continue }
+                    let af = rows_of(s, "audio_filters")
+                    if (af.any { f => isocast.proto.text(f, "sidechain_source", "") == id }) {
+                        let cleaned = [if isocast.proto.text(f, "sidechain_source", "") == id { merge(f, jo([("sidechain_source", .Null)])) } else { f.clone() } for f in af]
+                        p = compose(p, nest("sources@$sid/audio_filters", ja(cleaned)), "")
+                    }
+                }
+                if !props_is_blood(m) && !rows_of(row, "audio_filters").is_empty() {
+                    p = compose(p, nest("$at/audio_filters", ja([])), "")
+                }
+            }
+            let _ = edit_now(mut m, mut out, p, "Edit ${kind_label(m, id)}")
+        }
+        "mic-device" => {
+            let dev = plain(value)
+            let pairs: Vec<(str, std.json.Value)> = [("device", js(dev))]
+            let mics = rows_of(m.told("devices"), "microphones")
+            if (mics.find { x => if dev.is_empty() || dev == "default" { isocast.proto.flag(x, "default", false) } else { isocast.proto.text(x, "id", "") == dev } }) is .Some(d) {
+                let ch = isocast.proto.number(d, "channels", 0)
+                if ch > 0 && (rows_of(row, "channels").any { x => (x.as_u64() ?? 0) > ch }) {
+                    pairs.push(("channels", .Null))
+                }
+            }
+            edit_show(mut m, mut out, at, jo(pairs))
+        }
+        _ => {}
+    }
+}
+
+priv fn props_src_choices(m: Model, tail: str) -> Vec<Choice> {
+    let (id, field) = props_split(tail, "/")
+    let row = look_up(m.raw, "sources@$id")
+    match field {
+        "site" => props_chat_site_choices(isocast.proto.text(row, "site", "twitch"))
+        "app" => {
+            let now = isocast.proto.text(row, "app", "")
+            [Choice { label: label.clone(), value: js(val), on: val == now } for (val, label) in props_app_options(m, true)]
+        }
+        "mic-device" => {
+            let now = isocast.proto.text(row, "device", "")
+            let out: Vec<Choice> = [Choice { label: "System default", value: js("default"), on: now.is_empty() || now == "default" }]
+            for c in device_choices(m, "microphones", js(now)) { out.push(c.clone()) }
+            out
+        }
+        _ => []
+    }
+}
+
+// Rich text settings (shared by `kind: "text"` sources and inline `content.kind: "text"` items).
+
+priv fn props_text_obj(m: Model, target: str, inline: bool) -> std.json.Value {
+    if !inline { return look_up(m.raw, "sources@$target") }
+    if props_item_at(m.raw, m.edited(), target) is .Some(it) { isocast.proto.get(it, "content") } else { .Null }
+}
+
+priv fn props_text_apply(mut m: Model, mut out: Vec<Cmd>, target: str, inline: bool, fields: std.json.Value) {
+    if !inline {
+        edit_show(mut m, mut out, "sources@$target", fields)
+        return
+    }
+    props_edit_item(mut m, mut out, target, jo([("content", fields.clone())]))
+}
+
+priv fn props_text_mode_of(obj: std.json.Value) -> str {
+    if !isocast.proto.get(obj, "countdown_seconds").is_null() { "countdown" }
+    else if !isocast.proto.get(obj, "file").is_null() { "file" }
+    else if !isocast.proto.get(obj, "data").is_null() { "data" }
+    else { "text" }
+}
+
+priv fn props_text_source_patch(mode: str, val: std.json.Value) -> std.json.Value {
+    jo([
+        ("text", if mode == "text" { val.clone() } else { .Null }),
+        ("file", if mode == "file" { val.clone() } else { .Null }),
+        ("data", if mode == "data" { val.clone() } else { .Null }),
+        ("countdown_seconds", if mode == "countdown" { val.clone() } else { .Null }),
+    ])
+}
+
+priv fn props_text_source_commit(mut m: Model, mut out: Vec<Cmd>, target: str, mode: str, raw: str, inline: bool) {
+    let t = raw.trim().clone()
+    if t.is_empty() { return }
+    if mode == "data" && !props_valid_data_key(t) {
+        m.note = "Use a lowercase dotted key like show.title"
+        return
+    }
+    let key = if inline { "propsx:itxt-$mode/$target" } else { "propsx:txt-$mode/$target" }
+    drop_typed(mut m, key)
+    m.propsx.text_mode = ""
+    props_text_apply(mut m, mut out, target, inline, props_text_source_patch(mode, js(t)))
+}
+
+priv fn props_text_put(mut m: Model, mut out: Vec<Cmd>, tail: str, value: std.json.Value, inline: bool) {
+    let (target, field) = if inline { props_split(tail, "|") } else { props_split(tail, "/") }
+    if target.is_empty() || field.is_empty() { return }
+    let obj = props_text_obj(m, target, inline)
+    if !obj.is_object() { return }
+    if field == "mode" {
+        let want = plain(value)
+        let cur = props_text_mode_of(obj)
+        if want == cur { m.propsx.text_mode = ""; return }
+        match want {
+            "text" => { m.propsx.text_mode = ""; props_text_apply(mut m, mut out, target, inline, props_text_source_patch("text", js(""))) }
+            "countdown" => {
+                if inline { return }
+                m.propsx.text_mode = ""
+                props_text_apply(mut m, mut out, target, inline, props_text_source_patch("countdown", jn(300u64)))
+            }
+            "file" | "data" => {
+                let tag = if inline { "i:$target|$want" } else { "s:$target|$want" }
+                m.propsx.text_mode = tag
+                if want == "file" && !m.remote_engine {
+                    let to = if inline { "propsx:itxt-file/$target" } else { "propsx:txt-file/$target" }
+                    out.push(.Choose { to, folder: false })
+                }
+            }
+            _ => {}
+        }
+        return
+    }
+    if field.starts_with("size/") {
+        let side = field[5..field.len()].clone()
+        let .Some(set) = props_size_pair(m, obj, side, value, false, 0.0, 0.0) else { return }
+        props_text_apply(mut m, mut out, target, inline, set)
+        return
+    }
+    let set = match field {
+        "text" => props_text_source_patch("text", js(plain(value)))
+        "countdown" => {
+            if inline { return }
+            props_text_source_patch("countdown", points(value, 300.0, 1.0, 86400.0))
+        }
+        "font" => {
+            let t = plain(value).trim().clone()
+            jo([("font", if t.is_empty() { .Null } else { js(t) })])
+        }
+        "px" => jo([("size", if value.is_null() { .Null } else { brief(std.num.clamp(value.as_f64() ?? 48.0, 1.0, 1000.0)) })])
+        "weight" => jo([("weight", if value.is_null() { .Null } else { points(value, 400.0, 100.0, 900.0) })])
+        "italic" => jo([("italic", jn(value == jn(true)))])
+        "align" => {
+            let a = plain(value)
+            if !(a is "left" | "center" | "right") { return }
+            jo([("align", js(a))])
+        }
+        "color" => {
+            let t = plain(value).trim().clone()
+            let .Some(c) = read_color(if t.is_empty() { "#ffffff" } else { t }) else { m.note = NOT_A_COLOR; return }
+            jo([("color", js(c.0))])
+        }
+        "background" => {
+            let t = plain(value).trim().clone()
+            if t.is_empty() { jo([("background", .Null)]) } else {
+                let .Some(c) = read_color(t) else { m.note = NOT_A_COLOR; return }
+                jo([("background", js(c.0))])
+            }
+        }
+        "line_height" => {
+            if value.is_null() { jo([("line_height", .Null)]) } else {
+                let n = value.as_f64() ?? 1.2
+                jo([("line_height", brief(if n.is_finite() { (std.num.clamp(n, 0.5, 3.0) * 100.0).round() / 100.0 } else { 1.2 }))])
+            }
+        }
+        "padding" => jo([("padding", if value.is_null() { .Null } else { points(value, 0.0, 0.0, 2048.0) })])
+        "wrap_width" => jo([("wrap_width", if value.is_null() { .Null } else { points(value, 800.0, 1.0, SIDE_MOST) })])
+        "outline/width" => {
+            let now = isocast.proto.get(obj, "outline")
+            let n = value.as_f64() ?? 0.0
+            let w = if n.is_finite() { std.num.clamp(n, 0.0, 100.0) } else { 0.0 }
+            if w <= 0.0 {
+                if now.is_null() { return }
+                jo([("outline", .Null)])
+            } else {
+                let col = isocast.proto.text(now, "color", PROPS_TEXT_OUTLINE_INK)
+                jo([("outline", jo([("width", brief(w)), ("color", js(col))]))])
+            }
+        }
+        "outline/color" => {
+            let now = isocast.proto.get(obj, "outline")
+            if !now.is_object() { return }
+            let t = plain(value).trim().clone()
+            let .Some(c) = read_color(if t.is_empty() { PROPS_TEXT_OUTLINE_INK } else { t }) else { m.note = NOT_A_COLOR; return }
+            jo([("outline", merge(now, jo([("color", js(c.0))])))])
+        }
+        "shadow/on" => {
+            if value == jn(true) {
+                jo([("shadow", jo([("x", jn(2i64)), ("y", jn(2i64)), ("color", js(PROPS_TEXT_SHADOW_INK))]))])
+            } else {
+                jo([("shadow", .Null)])
+            }
+        }
+        "shadow/color" => {
+            let now = isocast.proto.get(obj, "shadow")
+            if !now.is_object() { return }
+            let t = plain(value).trim().clone()
+            let .Some(c) = read_color(if t.is_empty() { PROPS_TEXT_SHADOW_INK } else { t }) else { m.note = NOT_A_COLOR; return }
+            jo([("shadow", merge(now, jo([("color", js(c.0))])))])
+        }
+        "shadow/x" | "shadow/y" => {
+            let now = isocast.proto.get(obj, "shadow")
+            if !now.is_object() { return }
+            let axis = if field == "shadow/x" { "x" } else { "y" }
+            let n = value.as_f64() ?? 0.0
+            let kept = brief(if n.is_finite() { std.num.clamp(n, -1000.0, 1000.0) } else { 0.0 })
+            jo([("shadow", merge(now, jo([(axis, kept)])))])
+        }
+        _ => return
+    }
+    props_text_apply(mut m, mut out, target, inline, set)
+}
+
+priv fn props_text_choices(m: Model, tail: str, inline: bool) -> Vec<Choice> {
+    let (target, field) = if inline { props_split(tail, "|") } else { props_split(tail, "/") }
+    let obj = props_text_obj(m, target, inline)
+    match field {
+        "mode" => {
+            let now = props_text_mode_of(obj)
+            let out: Vec<Choice> = [
+                Choice { label: "Text", value: js("text"), on: now == "text" },
+                Choice { label: "File", value: js("file"), on: now == "file" },
+                Choice { label: "Data key", value: js("data"), on: now == "data" },
+            ]
+            if !inline { out.push(Choice { label: "Countdown", value: js("countdown"), on: now == "countdown" }) }
+            out
+        }
+        "weight" => {
+            let now = isocast.proto.number(obj, "weight", 400)
+            [Choice { label: l.clone(), value: jn(w), on: w == now } for (l, w) in PROPS_WEIGHTS]
+        }
+        _ => []
+    }
+}
+
+priv fn props_weight_label(w: u64) -> str {
+    for (l, n) in PROPS_WEIGHTS { if n == w { return l.clone() } }
+    "$w"
+}
+
+priv fn props_text_rows(m: Model, mut v: ui.View<Msg>, p: Pal, target: str, obj: std.json.Value, inline: bool) {
+    let pre = if inline { "propsx:itxt/$target|" } else { "propsx:txt/$target/" }
+    let tag_pre = if inline { "i:$target|" } else { "s:$target|" }
+    let pending = if m.propsx.text_mode.starts_with(tag_pre) { m.propsx.text_mode[tag_pre.len()..m.propsx.text_mode.len()].clone() } else { "" }
+    let mode = if !pending.is_empty() { pending.clone() } else { props_text_mode_of(obj) }
+    let mode_lbl = match mode { "file" => "File", "data" => "Data key", "countdown" => "Countdown", _ => "Text" }
+    side_row(mut v, p, "t-mode", "From") { mut v => pop(mut v, p, "pick", mode_lbl, SIDE_PICK, "${pre}mode") }
+    match mode {
+        "file" => {
+            let to = if inline { "propsx:itxt-file/$target" } else { "propsx:txt-file/$target" }
+            file_row(m, mut v, p, "t-file", ("File", "Path"), isocast.proto.text(obj, "file", ""), to)
+        }
+        "data" => {
+            let to = if inline { "propsx:itxt-data/$target" } else { "propsx:txt-data/$target" }
+            side_row(mut v, p, "t-data", "Key") { mut v =>
+                entry(m, mut v, p, "field", "show.title", isocast.proto.text(obj, "data", ""), .Fill, to)
+            }
+        }
+        "countdown" => {
+            side_row(mut v, p, "t-cd", "Seconds") { mut v =>
+                number(m, mut v, p, "n", jn(isocast.proto.number(obj, "countdown_seconds", 300)), 72.0, "s", "${pre}countdown")
+            }
+        }
+        _ => {
+            side_row(mut v, p, "text", "Text") { mut v =>
+                entry(m, mut v, p, "field", "Text", isocast.proto.text(obj, "text", ""), .Fill, "${pre}text")
+            }
+        }
+    }
+    side_row(mut v, p, "t-font", "Font") { mut v => entry(m, mut v, p, "field", "Helvetica Neue", isocast.proto.text(obj, "font", ""), .Fill, "${pre}font") }
+    side_row(mut v, p, "size", "Size") { mut v => number_or(m, mut v, p, "n", "48", isocast.proto.get(obj, "size"), 60.0, "px", "${pre}px") }
+    side_row(mut v, p, "t-weight", "Weight") { mut v =>
+        pop(mut v, p, "pick", props_weight_label(isocast.proto.number(obj, "weight", 400)), 140.0, "${pre}weight")
+        let it = isocast.proto.flag(obj, "italic", false)
+        chip(mut v, p, "italic", "Italic", it, put_msg("${pre}italic", jn(!it)))
+        v.describe_switch(it)
+    }
+    side_row(mut v, p, "t-align", "Align") { mut v =>
+        segments(mut v, p, "pick", .Fixed { pt: SIDE_CONTROL }, [("Left", js("left")), ("Center", js("center")), ("Right", js("right"))], js(isocast.proto.text(obj, "align", "left")), "${pre}align")
+    }
+    side_row(mut v, p, "color", "Color") { mut v => props_tint(m, mut v, p, "#ffffff", isocast.proto.text(obj, "color", ""), "${pre}color") }
+    side_row(mut v, p, "t-bg", "Background") { mut v => tint(m, mut v, p, "None", isocast.proto.text(obj, "background", ""), "${pre}background") }
+    side_row(mut v, p, "t-lead", "Line height") { mut v => number_or(m, mut v, p, "n", "1.2", isocast.proto.get(obj, "line_height"), 60.0, "\u{00d7}", "${pre}line_height") }
+    side_row(mut v, p, "t-pad", "Padding") { mut v => number_or(m, mut v, p, "n", "0", isocast.proto.get(obj, "padding"), 60.0, "px", "${pre}padding") }
+    side_row(mut v, p, "t-wrap", "Wrap at") { mut v => number_or(m, mut v, p, "n", "Auto", isocast.proto.get(obj, "wrap_width"), 60.0, "px", "${pre}wrap_width") }
+    side_row(mut v, p, "t-outline", "Outline") { mut v =>
+        let ol = isocast.proto.get(obj, "outline")
+        number(m, mut v, p, "n", brief(isocast.proto.get(ol, "width").as_f64() ?? 0.0), 52.0, "px", "${pre}outline/width")
+        if ol.is_object() { tint(m, mut v, p, PROPS_TEXT_OUTLINE_INK, isocast.proto.text(ol, "color", PROPS_TEXT_OUTLINE_INK), "${pre}outline/color") }
+    }
+    let sh = isocast.proto.get(obj, "shadow")
+    side_row(mut v, p, "t-shadow", "Shadow") { mut v =>
+        toggle_to(mut v, p, "on", sh.is_object(), "${pre}shadow/on")
+        if sh.is_object() { tint(m, mut v, p, PROPS_TEXT_SHADOW_INK, isocast.proto.text(sh, "color", PROPS_TEXT_SHADOW_INK), "${pre}shadow/color") }
+    }
+    if sh.is_object() {
+        side_row(mut v, p, "t-sh-xy", "Offset") { mut v =>
+            for axis in ["x", "y"] { pair(m, mut v, p, axis, brief(isocast.proto.get(sh, axis).as_f64() ?? 2.0), axis, "${pre}shadow/$axis") }
+        }
+    }
+    props_size_row(m, mut v, p, "t-box", "Box size", obj, "${pre}size", "Auto", "Auto")
+}
+
+priv fn props_inline_image_put(mut m: Model, mut out: Vec<Cmd>, tail: str, value: std.json.Value) {
+    let (path, field) = props_split(tail, "|")
+    if path.is_empty() || field.is_empty() { return }
+    let .Some(it) = props_item_at(m.raw, m.edited(), path) else { return }
+    let c = isocast.proto.get(it, "content")
+    if !c.is_object() { return }
+    if field == "path" {
+        let t = plain(value).trim().clone()
+        if t.is_empty() { return }
+        props_edit_item(mut m, mut out, path, jo([("content", jo([("path", js(t))]))]))
+    } else if field.starts_with("size/") {
+        let side = field[5..field.len()].clone()
+        let .Some(set) = props_size_pair(m, c, side, value, false, 0.0, 0.0) else { return }
+        props_edit_item(mut m, mut out, path, jo([("content", set)]))
+    }
+}
+
+/// A color field whose swatch falls back to `hint` (for example `#ffffff`) when `value` is unset.
+priv fn props_tint(m: Model, mut v: ui.View<Msg>, p: Pal, hint: str, value: str, to: str) {
+    entry(m, mut v, p, "field", hint, value, .Fixed { pt: 100.0 }, to)
+    let raw = if typed_in(m, to) is .Some(i) { m.typing[i].text.clone() } else { value.clone() }
+    let shown = if raw.trim().is_empty() { read_color(hint) } else { read_color(raw) }
+    let st = v.style(ui.Style { bg: .Some(if shown is .Some(c) { c.1 } else { p.canvas }), radius: 4.0, border_w: 1.0, border: .Some(p.edge) })
+    v.row("look", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, style: st }) { _v => () }
+}
+
+priv fn props_srt_rows(m: Model, mut v: ui.View<Msg>, p: Pal, id: str, row: std.json.Value) {
+    let url = isocast.proto.text(row, "url", "")
+    let shown_url = props_srt_display_url(url)
+    let redacted = m.remote_engine && props_srt_redacted(url)
+    let enabled = isocast.proto.flag(row, "enabled", true)
+    side_row(mut v, p, "url", "Address") { mut v =>
+        if redacted { one_line(mut v, "t", shown_url, SIDE_CONTROL, body(), p.dim) }
+        else { entry(m, mut v, p, "field", "srt://127.0.0.1:9000", shown_url, .Fill, "propsx:srt/$id/url") }
+    }
+    let parsed = props_srt_parts(url)
+    if parsed is .Some(sp) {
+        let mode = sp.0.clone()
+        let lat = sp.1
+        let has_sid = sp.2
+        if redacted {
+            side_row(mut v, p, "srt-mode", "Mode") { mut v => say(mut v, "t", if mode == "listener" { "Listener" } else { "Caller" }, body(), p.dim) }
+            side_row(mut v, p, "srt-lat", "Latency") { mut v => say(mut v, "t", "$lat ms", body(), p.dim) }
+            side_row(mut v, p, "srt-sid", "Stream ID") { mut v => say(mut v, "t", "Set (hidden)", body(), p.dim) }
+        } else {
+            side_row(mut v, p, "srt-mode", "Mode") { mut v =>
+                segments(mut v, p, "pick", .Fixed { pt: 160.0 }, [("Caller", js("caller")), ("Listener", js("listener"))], js(mode), "propsx:srt/$id/mode")
+            }
+            side_row(mut v, p, "srt-lat", "Latency") { mut v => number(m, mut v, p, "n", jn(lat), 64.0, "ms", "propsx:srt/$id/latency") }
+            side_row(mut v, p, "srt-sid", "Stream ID") { mut v =>
+                if m.remote_engine {
+                    say(mut v, "t", if has_sid { "Set (hidden)" } else { "None" }, body(), p.dim)
+                } else {
+                    let hint = if has_sid { "Set. Paste to replace" } else { "Optional" }
+                    let st = field_style(mut v, p, m.propsx.srt_sid.shown.value.is_empty())
+                    v.text_field("secret", hint, m.propsx.srt_sid.shown, ui.FieldSpec { w: .Fill, h: .Fixed { pt: FIELD_H }, font: .Some(body()), style: st }) { move c => Msg.PropsX(.SrtSid(c)) }
+                    v.on_key(.Enter, ui.Mods {}, .PropsX(.SrtSidSave(id.clone())))
+                    keeps_arrows(m, mut v)
+                    if !m.propsx.srt_sid.is_empty() {
+                        button(mut v, p, "save", "Save", .Solid, .Hug, FIELD_H, m.ready(), .PropsX(.SrtSidSave(id.clone())))
+                    } else if has_sid {
+                        button(mut v, p, "clear", "Clear", .Quiet, .Hug, FIELD_H, m.ready(), .PropsX(.SrtSidClear(id.clone())))
+                    }
+                }
+            }
+        }
+    }
+    side_row(mut v, p, "srt-on", "Enabled") { mut v => toggle_to(mut v, p, "on", enabled, "edit:sources@$id/enabled") }
+    let note = if redacted { "Contains a hidden stream ID; edit on the engine's computer" }
+        else { "Plaintext loopback only; passphrases are not saved in setups" }
+    side_hint(mut v, p, "srt-note", note)
+}
+
+/// Complete per-source property rows in the inspector.
+priv fn props_application_rows(m: Model, mut v: ui.View<Msg>, p: Pal, id: str, row: std.json.Value) {
+    let at = "sources@$id"
+    let app_val = isocast.proto.text(row, "app", "")
+    let apps = window_apps(m)
+    if !m.on_linux() && !apps.is_empty() {
+        let app_lbl = app_val.clone()
+        for (name, val) in apps {
+            if std.text.eq_ignore_ascii_case(app_val, val) || std.text.eq_ignore_ascii_case(app_val, name) {
+                app_lbl = name.clone()
+                break
+            }
+        }
+        if app_lbl.is_empty() { app_lbl = "Pick an app" }
+        let app_to = "app:$id"
+        side_row(mut v, p, "app", "App") { mut v => pop(mut v, p, "pick", app_lbl, SIDE_CONTROL, app_to) }
+    } else {
+        let app_to = "edit:$at/app"
+        side_row(mut v, p, "app", "App") { mut v => entry(m, mut v, p, "field", "App name or bundle ID", app_val, .Fill, app_to) }
+    }
+    if !m.on_linux() || !rows_of(m.told("devices"), "displays").is_empty() {
+        let disp_lbl = device_name(m, "displays", isocast.proto.text(row, "display", ""), "Main display")
+        let disp_to = "display:$id/display"
+        side_row(mut v, p, "device", "Display") { mut v => pop(mut v, p, "pick", disp_lbl, SIDE_CONTROL, disp_to) }
+    }
+    let cur_on = isocast.proto.flag(row, "cursor", true)
+    let cur_to = "edit:$at/cursor"
+    side_row(mut v, p, "cursor", "Pointer") { mut v => toggle_to(mut v, p, "on", cur_on, cur_to) }
+}
+
+priv fn props_source_rows(m: Model, mut v: ui.View<Msg>, p: Pal, id: str, row: std.json.Value, kind: str) {
+    let at = "sources@$id"
+    let (_, needs) = group_of(kind)
+    if !needs.is_empty() && !permission(m, needs).1.is_empty() {
+        side_row(mut v, p, "need", "Permission") { mut v =>
+            fill_text(mut v, "t", permission(m, needs).0, body(), p.amber_ink)
+            permission_tools(m, mut v, p, needs)
+        }
+    }
+    match kind {
+        "camera" => {
+            if rows_of(m.told("devices"), "cameras").is_empty() && !m.told("devices").is_null() {
+                side_row(mut v, p, "device", "Camera") { mut v => entry(m, mut v, p, "field", "Device ID", isocast.proto.text(row, "device", ""), .Fill, "edit:$at/device") }
+            } else {
+                side_row(mut v, p, "device", "Camera") { mut v => pop(mut v, p, "pick", device_name(m, "cameras", isocast.proto.text(row, "device", ""), "Default"), SIDE_CONTROL, "edit:$at/device") }
+            }
+            let cam = props_camera_dev(m, row)
+            if !rows_of(cam, "formats").is_empty() {
+                let cw = isocast.proto.number(row, "width", 0)
+                let ch = isocast.proto.number(row, "height", 0)
+                let cf = isocast.proto.number(row, "fps", 0)
+                side_row(mut v, p, "cam-res", "Resolution") { mut v => pop(mut v, p, "pick", if cw > 0 && ch > 0 { "$cw \u{00d7} $ch" } else { "Auto" }, SIDE_CONTROL, "propsx:cam-res/$id") }
+                side_row(mut v, p, "cam-fps", "Frame rate") { mut v => pop(mut v, p, "pick", if cf > 0 { "$cf fps" } else { "Auto" }, SIDE_PICK, "propsx:cam-fps/$id") }
+            } else {
+                props_size_row(m, mut v, p, "cam-size", "Resolution", row, "propsx:src/$id/size", "Auto", "Auto")
+                side_row(mut v, p, "cam-fps", "Frame rate") { mut v => number_or(m, mut v, p, "n", "Auto", isocast.proto.get(row, "fps"), 60.0, "fps", "propsx:src/$id/fps") }
+            }
+            let (recv, warn) = props_cam_receiving(m, id)
+            if !recv.is_empty() {
+                v.row("cam-recv", ui.Box { pad: ui.Insets { left: SIDE_LABEL + GAP, bottom: 4.0 } }) { mut v =>
+                    fill_text(mut v, "t", recv, small(), if warn { p.amber_ink } else { p.dim })
+                }
+            }
+            side_row(mut v, p, "enabled", "Camera on") { mut v => toggle_to(mut v, p, "on", isocast.proto.flag(row, "enabled", true), "edit:$at/enabled") }
+            side_row(mut v, p, "naps", "") { mut v =>
+                toggle_to(mut v, p, "on", isocast.proto.flag(row, "shutdown_when_hidden", false), "edit:$at/shutdown_when_hidden")
+                say(mut v, "t", "Turn off when not shown", body(), p.dim)
+            }
+        }
+        "mic" | "microphone" | "audio_input" => {
+            let dev = isocast.proto.text(row, "device", "")
+            let label = if dev.is_empty() || dev == "default" { "System default" } else { device_name(m, "microphones", dev, "System default") }
+            side_row(mut v, p, "device", "Input") { mut v => pop(mut v, p, "pick", label, SIDE_CONTROL, "propsx:src/$id/mic-device") }
+        }
+        "system_audio" | "desktop_audio" | "desktop" => props_exclude_rows(m, mut v, p, id, row)
+        "display" => {
+            if m.on_linux() { linux_share_row(m, mut v, p, id, false) }
+            let key = if isocast.proto.text(row, "device", "").is_empty() { "display" } else { "device" }
+            if !m.on_linux() || !rows_of(m.told("devices"), "displays").is_empty() {
+                side_row(mut v, p, "device", "Display") { mut v => pop(mut v, p, "pick", device_name(m, "displays", isocast.proto.text(row, key, ""), "Main display"), SIDE_CONTROL, "display:$id/$key") }
+            }
+            side_row(mut v, p, "cursor", "Pointer") { mut v => toggle_to(mut v, p, "on", isocast.proto.flag(row, "cursor", true), "edit:$at/cursor") }
+        }
+        "window" => {
+            if m.on_linux() {
+                linux_share_row(m, mut v, p, id, true)
+            } else {
+                if !rows_of(m.told("devices"), "windows").is_empty() {
+                    let win_lbl = isocast.proto.text(row, "title", "")
+                    if win_lbl.is_empty() { win_lbl = isocast.proto.text(row, "app", "") }
+                    if win_lbl.is_empty() { win_lbl = "Pick a window" }
+                    side_row(mut v, p, "device", "Window") { mut v => pop(mut v, p, "pick", win_lbl, SIDE_CONTROL, "window:$id") }
+                }
+                side_row(mut v, p, "win-app", "App") { mut v => entry(m, mut v, p, "field", "App name or ID", isocast.proto.text(row, "app", ""), .Fill, "propsx:src/$id/app") }
+                side_row(mut v, p, "win-title", "Title") { mut v => entry(m, mut v, p, "field", "Any window", isocast.proto.text(row, "title", ""), .Fill, "propsx:src/$id/title") }
+            }
+            side_row(mut v, p, "cursor", "Pointer") { mut v => toggle_to(mut v, p, "on", isocast.proto.flag(row, "cursor", true), "edit:$at/cursor") }
+        }
+        "application" => props_application_rows(m, mut v, p, id, row)
+        "application_audio" | "app_audio" => {
+            let opts = props_app_options(m, true)
+            let cur = isocast.proto.text(row, "app", "")
+            if !opts.is_empty() {
+                let lbl = if (opts.find { o => o.0 == cur }) is .Some(o) { o.1.clone() } else if cur.is_empty() { "Pick an app" } else { cur.clone() }
+                side_row(mut v, p, "device", "App") { mut v => pop(mut v, p, "pick", lbl, SIDE_CONTROL, "propsx:src/$id/app") }
+            }
+            side_row(mut v, p, "app-id", if opts.is_empty() { "App" } else { "Match" }) { mut v =>
+                entry(m, mut v, p, "field", "App name or ID", cur, .Fill, "propsx:src/$id/app")
+            }
+        }
+        "browser" => {
+            side_row(mut v, p, "page", "Address") { mut v => entry(m, mut v, p, "field", "example.com", isocast.proto.text(row, "url", isocast.proto.text(row, "file", "")), .Fill, "page:$id") }
+            side_row(mut v, p, "css", "CSS") { mut v => entry(m, mut v, p, "field", "None", isocast.proto.text(row, "css", ""), .Fill, "edit:$at/css") }
+            side_row(mut v, p, "again", "Page") { mut v =>
+                button(mut v, p, "refresh", "Refresh", .Plain, .Hug, FIELD_H, m.ready(), call_msg("refresh_browser", jo([("source", js(id))])))
+                if !m.remote_engine { button(mut v, p, "choose", "Choose a file\u{2026}", .Quiet, .Hug, FIELD_H, true, .Set(.File("page:$id"))) }
+            }
+            props_size_row(m, mut v, p, "b-size", "Page size", row, "propsx:src/$id/size", "800", "600")
+            side_row(mut v, p, "b-fps", "Frame rate") { mut v => number_or(m, mut v, p, "n", "30", isocast.proto.get(row, "fps"), 60.0, "fps", "propsx:src/$id/fps") }
+            side_row(mut v, p, "b-audio", "Audio") { mut v =>
+                toggle_to(mut v, p, "on", isocast.proto.flag(row, "control_audio", false), "propsx:src/$id/control_audio")
+                say(mut v, "t", "Send to mixer", body(), p.dim)
+            }
+            side_row(mut v, p, "b-shut", "Unload") { mut v =>
+                toggle_to(mut v, p, "on", isocast.proto.flag(row, "shutdown_when_hidden", false), "edit:$at/shutdown_when_hidden")
+                say(mut v, "t", "When not shown", body(), p.dim)
+            }
+            side_row(mut v, p, "b-reload", "Reload") { mut v =>
+                toggle_to(mut v, p, "on", isocast.proto.flag(row, "refresh_when_shown", false), "edit:$at/refresh_when_shown")
+                say(mut v, "t", "When shown again", body(), p.dim)
+            }
+        }
+        "media" => media_rows(m, mut v, p, id, row)
+        "image" => {
+            side_row(mut v, p, "file", "File") { mut v =>
+                entry(m, mut v, p, "field", "Path", isocast.proto.text(row, "path", ""), .Fill, "edit:$at/path")
+                if !m.remote_engine { symbol(mut v, p, "choose", .Folder, p.dim, .Set(.File("edit:$at/path"))) }
+            }
+            props_size_row(m, mut v, p, "img-size", "Draw size", row, "propsx:src/$id/size", "Auto", "Auto")
+        }
+        "slideshow" => slideshow_rows(m, mut v, p, id, row)
+        "text" => props_text_rows(m, mut v, p, id, row, false)
+        "chat" => {
+            let site = isocast.proto.text(row, "site", "twitch")
+            if props_is_blood(m) {
+                side_row(mut v, p, "c-site", "Platform") { mut v => pop(mut v, p, "pick", name_in(PROPS_CHAT_SITES, site, "Twitch"), SIDE_PICK, "propsx:src/$id/site") }
+            } else {
+                side_row(mut v, p, "c-site", "Platform") { mut v => say(mut v, "t", "Twitch", body(), p.dim) }
+            }
+            side_row(mut v, p, "c-chan", "Channel") { mut v =>
+                entry(m, mut v, p, "field", if site == "twitch" { "twitch.tv/name" } else { "Channel" }, isocast.proto.text(row, "channel", ""), .Fill, "propsx:src/$id/channel")
+            }
+            props_size_row(m, mut v, p, "c-size", "Box size", row, "propsx:src/$id/size", "480", "720")
+            side_row(mut v, p, "c-ts", "Text size") { mut v => number_or(m, mut v, p, "n", "28", isocast.proto.get(row, "text_size"), 60.0, "px", "propsx:src/$id/text_size") }
+            side_row(mut v, p, "c-max", "Messages") { mut v => number_or(m, mut v, p, "n", "50", isocast.proto.get(row, "max_messages"), 60.0, "max", "propsx:src/$id/max_messages") }
+            side_row(mut v, p, "c-align", "Align") { mut v =>
+                segments(mut v, p, "pick", .Fixed { pt: SIDE_CONTROL }, [("Left", js("left")), ("Center", js("center")), ("Right", js("right"))], js(isocast.proto.text(row, "align", "left")), "edit:$at/align")
+            }
+            side_row(mut v, p, "c-col", "Names") { mut v =>
+                toggle_to(mut v, p, "on", isocast.proto.flag(row, "name_colors", true), "edit:$at/name_colors")
+                say(mut v, "t", "Use viewer colors", body(), p.dim)
+            }
+            side_row(mut v, p, "c-cmd", "Commands") { mut v =>
+                toggle_to(mut v, p, "on", isocast.proto.flag(row, "hide_commands", true), "edit:$at/hide_commands")
+                say(mut v, "t", "Hide !commands", body(), p.dim)
+            }
+            if props_is_blood(m) {
+                let first_chat = ""
+                for s in rows_of(m.raw, "sources") {
+                    if isocast.proto.text(s, "kind", "") == "chat" { first_chat = isocast.proto.text(s, "id", ""); break }
+                }
+                if !first_chat.is_empty() && first_chat != id {
+                    side_hint(mut v, p, "c-first", "Only the first chat source renders on this engine")
+                }
+            }
+        }
+        "color" | "solid" => {
+            side_row(mut v, p, "color", "Color") { mut v => props_tint(m, mut v, p, "#000000", isocast.proto.text(row, "color", ""), "propsx:src/$id/color") }
+            props_size_row(m, mut v, p, "col-size", "Size", row, "propsx:src/$id/size", "Auto", "Auto")
+        }
+        "srt" => props_srt_rows(m, mut v, p, id, row)
+        "whip" => {
+            side_row(mut v, p, "whip-on", "Enabled") { mut v => toggle_to(mut v, p, "on", isocast.proto.flag(row, "enabled", true), "edit:$at/enabled") }
+            side_row(mut v, p, "whip-id", "Source ID") { mut v => one_line(mut v, "t", id, SIDE_CONTROL, body(), p.ink) }
+            side_hint(mut v, p, "whip-note", "Publishers connect through whip_offer using this source ID (video only)")
+        }
+        "rtmp" => side_row(mut v, p, "url", "Address") { mut v => entry(m, mut v, p, "field", "rtmp://", isocast.proto.text(row, "url", ""), .Fill, "edit:$at/url") }
+        "test_pattern" => {
+            props_size_row(m, mut v, p, "tp-size", "Size", row, "propsx:src/$id/size", "1920", "1080")
+            side_row(mut v, p, "tp-fps", "Frame rate") { mut v => number_or(m, mut v, p, "n", "60", isocast.proto.get(row, "fps"), 60.0, "fps", "propsx:src/$id/fps") }
+        }
+        "tone" => side_row(mut v, p, "tone", "Frequency") { mut v => number_or(m, mut v, p, "n", "1000", isocast.proto.get(row, "frequency"), 68.0, "Hz", "propsx:src/$id/frequency") }
+        _ => {}
+    }
+    zoom_rows(m, mut v, p, id)
+}
+
+/// Inspector body for a non-source scene item (nested scene, inline content, or group).
+priv fn props_non_source_inspector(m: Model, mut v: ui.View<Msg>, p: Pal, wide: f32, tall: f32, path: str, it: std.json.Value) {
+    let sc = isocast.proto.text(it, "scene", "")
+    let content = isocast.proto.get(it, "content")
+    let title = if !sc.is_empty() { "Scene" }
+        else if content.is_object() {
+            match isocast.proto.text(content, "kind", "") { "text" => "Inline text", "image" => "Inline image", _ => "Inline item" }
+        } else { "Group" }
+    let (label, _) = props_item_info(m.raw, it)
+    side_panel(mut v, p, wide, tall, title) { mut v =>
+        side_row(mut v, p, "name", "Name") { mut v => entry(m, mut v, p, "field", title, label, .Fill, "propsx:item-name/$path") }
+        if !sc.is_empty() {
+            side_row(mut v, p, "nested", "Scene") { mut v =>
+                pop(mut v, p, "pick", m.scene_name(sc), SIDE_CONTROL, "propsx:item-scene/$path")
+            }
+            side_row(mut v, p, "go", "") { mut v =>
+                button(mut v, p, "open", "Switch to scene", .Plain, .Hug, FIELD_H, m.ready(), .Select(sc.clone()))
+            }
+        } else if content.is_object() {
+            let ck = isocast.proto.text(content, "kind", "")
+            if ck == "text" {
+                props_text_rows(m, mut v, p, path, content, true)
+            } else if ck == "image" {
+                file_row(m, mut v, p, "file", ("File", "Path"), isocast.proto.text(content, "path", ""), "propsx:iimg/$path|path")
+                props_size_row(m, mut v, p, "img-size", "Draw size", content, "propsx:iimg/$path|size", "Auto", "Auto")
+            }
+        } else {
+            let kids = rows_of(it, "children").len()
+            let shut = m.propsx.collapsed.contains(path)
+            side_row(mut v, p, "kids", "Items") { mut v =>
+                say(mut v, "n", if kids == 1 { "1 item" } else { "$kids items" }, body(), p.dim)
+                if kids > 0 {
+                    button(mut v, p, "fold", if shut { "Expand" } else { "Collapse" }, .Quiet, .Hug, FIELD_H, true, .PropsX(.ToggleGroup(path.clone())))
+                }
+            }
+            side_row(mut v, p, "clip", "Clip") { mut v =>
+                let on = props_is_clipped(it)
+                switch(mut v, p, "on", on, .PropsX(.Item { path: path.clone(), act: "clip" }))
+                v.describe_switch(on)
+                say(mut v, "t", "Hide outside bounds", body(), p.dim)
+            }
+            if kids > 0 && props_rect_nums(it).is_some() {
+                side_row(mut v, p, "ungroup", "") { mut v =>
+                    button(mut v, p, "go", "Ungroup", .Plain, .Hug, FIELD_H, m.ready() && props_unlocked(m.raw, m.edited(), path) && !props_has_locked_descendant(it, 0), .PropsX(.Item { path: path.clone(), act: "ungroup" }))
+                }
+            }
+        }
+        stage_transform_path_rows(m, mut v, p, path)
+        props_remove_row(m, mut v, p, path, "Remove from scene", false)
+    }
+}
+
+/// Remove button with inline confirmation at the bottom of the inspector (also enables deleting audio-only sources).
+priv fn props_remove_row(m: Model, mut v: ui.View<Msg>, p: Pal, target: str, label: str, source_only: bool) {
+    let ask_key = if source_only { "inspect-src:$target" } else { "inspect:$target" }
+    let users = if source_only { props_mask_users(m.raw, target) } else { [] }
+    v.col("drop-sec", ui.Box { pad: ui.Insets { top: GAP } }) { mut v =>
+        hairline(mut v, "line", p.line)
+        if m.ed.ask == ask_key && !users.is_empty() {
+            v.row("mask-warn", ui.Box { pad: ui.Insets { top: 6.0 } }) { mut v =>
+                fill_text(mut v, "t", "Also removes its mask from ${users[0]}", small(), p.amber_ink)
+            }
+        }
+        v.row("drop", ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, gap: GAP }) { mut v =>
+            if m.ed.ask == ask_key {
+                fill_text(mut v, "ask", "Remove it?", body(), p.ink)
+                let yes_msg = if source_only { Msg.PropsX(.DropSourceOnly(target.clone())) } else { Msg.Ed(.DropSource(target.clone())) }
+                button(mut v, p, "yes", "Remove", .Danger, .Hug, FIELD_H, m.ready(), move yes_msg)
+                button(mut v, p, "no", "Keep", .Quiet, .Hug, FIELD_H, true, .Ed(.Ask("")))
+            } else {
+                button(mut v, p, "rm", label, .Quiet, .Hug, FIELD_H, m.ready(), .Ed(.Ask(ask_key.clone())))
+            }
+        }
+    }
+}
+
+// Per-source ISO recording, capacity check (`estimate_capacity { add_iso }`), and per-ISO audio tracks.
+
+priv fn props_iso_on(m: Model, id: str, row: std.json.Value) -> bool {
+    let iso = look_up(m.raw, "recording/iso")
+    let listed = isocast.proto.flag(iso, "enabled", false) && isocast.proto.strings(isocast.proto.get(iso, "sources")).contains(id)
+    isocast.proto.flag(row, "iso", false) || listed
+}
+
+priv fn props_set_iso(mut m: Model, mut out: Vec<Cmd>, id: str, on: bool) {
+    let row = look_up(m.raw, "sources@$id")
+    if !row.is_object() { return }
+    let iso = look_up(m.raw, "recording/iso")
+    let was_enabled = isocast.proto.flag(iso, "enabled", false)
+    let picked = if on && !was_enabled { Vec.new<str>() } else { isocast.proto.strings(isocast.proto.get(iso, "sources")) }
+    let ids = [x.clone() for x in picked if x != id]
+    if on { ids.push(id.clone()) }
+    let iso_pairs: Vec<(str, std.json.Value)> = [("sources", ja([js(x) for x in ids]))]
+    if on { iso_pairs.push(("enabled", jn(true))) }
+    let p = nest("recording/iso", jo(iso_pairs))
+    if !on && !isocast.proto.get(row, "iso").is_null() {
+        p = compose(p, nest("sources@$id/iso", .Null), "")
+    }
+    let _ = edit_now(mut m, mut out, p, if on { "Record ${kind_label(m, id)} on its own" } else { "Stop recording ${kind_label(m, id)} on its own" })
+}
+
+priv fn props_iso_put(mut m: Model, mut out: Vec<Cmd>, id: str, on: bool) {
+    m.propsx.iso_warn_id = ""
+    m.propsx.iso_warn = ""
+    m.propsx.iso_warn_allow = false
+    if !on {
+        if m.propsx.iso_ask == id { m.propsx.iso_ask = ""; m.propsx.iso_req = 0 }
+        props_set_iso(mut m, mut out, id, false)
+        return
+    }
+    if m.mode is .Live && m.connected && m.can("estimate_capacity") {
+        if !m.propsx.iso_ask.is_empty() { return }
+        let iso = look_up(m.raw, "recording/iso")
+        m.propsx.iso_was_on = isocast.proto.flag(iso, "enabled", false)
+        m.propsx.iso_was_srcs = isocast.proto.strings(isocast.proto.get(iso, "sources"))
+        m.propsx.iso_ask = id.clone()
+        m.propsx.iso_req = props_call(mut m, mut out, "estimate_capacity", jo([("add_iso", js(id))]))
+        return
+    }
+    props_set_iso(mut m, mut out, id, true)
+}
+
+priv fn props_iso_reply(mut m: Model, mut out: Vec<Cmd>, err: std.json.Value, result: std.json.Value) {
+    let id = m.propsx.iso_ask.clone()
+    let was_on = m.propsx.iso_was_on
+    let was_srcs = std.mem.take(mut m.propsx.iso_was_srcs)
+    m.propsx.iso_ask = ""
+    m.propsx.iso_req = 0
+    let row = look_up(m.raw, "sources@$id")
+    if id.is_empty() || !row.is_object() || props_iso_on(m, id, row) { return }
+    let iso = look_up(m.raw, "recording/iso")
+    if isocast.proto.flag(iso, "enabled", false) != was_on || isocast.proto.strings(isocast.proto.get(iso, "sources")) != was_srcs {
+        m.note = "ISO recording changed. Choose the source again."
+        return
+    }
+    if !err.is_null() {
+        let code = isocast.proto.get(err, "code").as_i64() ?? 0
+        if code == isocast.proto.METHOD_NOT_FOUND || code == isocast.proto.UNSUPPORTED || code == isocast.proto.INVALID_PARAMS {
+            props_set_iso(mut m, mut out, id, true)
+            return
+        }
+        let why = isocast.proto.text(err, "message", "Couldn't check capacity").replace("estimate_capacity: ", "")
+        m.propsx.iso_warn_id = id
+        m.propsx.iso_warn = why.clone()
+        m.propsx.iso_warn_allow = true
+        m.note = why
+        return
+    }
+    let adm = isocast.proto.get(result, "admission")
+    if !adm.is_object() { props_set_iso(mut m, mut out, id, true); return }
+    let on = isocast.proto.flag(adm, "on", false)
+    let desc = isocast.proto.text(adm, "reason", isocast.proto.text(adm, "description", ""))
+    if !on {
+        let msg = if desc.is_empty() { "No spare encoder capacity for ${kind_label(m, id)}" } else { desc }
+        m.propsx.iso_warn_id = id
+        m.propsx.iso_warn = msg.clone()
+        m.propsx.iso_warn_allow = true
+        m.note = msg
+        return
+    }
+    let change = isocast.proto.get(adm, "change")
+    if change.is_object() {
+        let _ = edit_now(mut m, mut out, change, "Record ${kind_label(m, id)} on its own")
+    } else {
+        props_set_iso(mut m, mut out, id, true)
+    }
+    if !isocast.proto.flag(adm, "as_is", true) && !desc.is_empty() {
+        m.propsx.iso_warn_id = id
+        m.propsx.iso_warn = desc.clone()
+        m.propsx.iso_warn_allow = false
+        m.note = desc
+    }
+}
+
+/// Effective audio tracks inside video source `id`'s ISO file, matching `record.blood:iso_tracks` and Rust `audio_for`.
+priv fn props_iso_audio_for(m: Model, id: str, row: std.json.Value) -> Vec<str> {
+    let iso = look_up(m.raw, "recording/iso")
+    let per = isocast.proto.get(isocast.proto.get(iso, "source_audio"), id)
+    let listed = if per.is_null() { isocast.proto.get(iso, "audio") } else { per.clone() }
+    let ids: Vec<str> = []
+    for x in isocast.proto.strings(listed) { if !ids.contains(x) { ids.push(x.clone()) } }
+    let kind = isocast.proto.text(row, "kind", "")
+    let has_aud = in_mixer(m.raw, row, kind)
+    let own_v = isocast.proto.get(isocast.proto.get(row, "audio"), "iso")
+    if own_v.as_bool() == .Some(false) {
+        ids = [x.clone() for x in ids if x != id]
+    } else if has_aud && (own_v.as_bool() ?? listed.is_null()) && !ids.contains(id) {
+        ids.push(id.clone())
+    }
+    ids
+}
+
+priv fn props_iso_source_default(mut m: Model, mut out: Vec<Cmd>, id: str, same: bool) {
+    let row = look_up(m.raw, "sources@$id")
+    if !row.is_object() { return }
+    if same {
+        edit_show(mut m, mut out, "recording/iso/source_audio/$id", .Null)
+    } else {
+        let tracks = props_iso_audio_for(m, id, row)
+        edit_show(mut m, mut out, "recording/iso/source_audio/$id", ja([js(x) for x in tracks]))
+    }
+}
+
+priv fn props_iso_source_track(mut m: Model, mut out: Vec<Cmd>, id: str, audio_id: str) {
+    let row = look_up(m.raw, "sources@$id")
+    if !row.is_object() { return }
+    let tracks = props_iso_audio_for(m, id, row)
+    if tracks.contains(audio_id) {
+        tracks = [x.clone() for x in tracks if x != audio_id]
+    } else {
+        tracks.push(audio_id.clone())
+    }
+    let p = nest("recording/iso/source_audio/$id", ja([js(x) for x in tracks]))
+    if audio_id == id && !isocast.proto.get(isocast.proto.get(row, "audio"), "iso").is_null() {
+        p = compose(p, nest("sources@$id/audio/iso", .Null), "")
+    }
+    let _ = edit_now(mut m, mut out, p, "Edit ISO audio for ${kind_label(m, id)}")
+}
+
+priv fn props_iso_rows(m: Model, mut v: ui.View<Msg>, p: Pal, id: str, row: std.json.Value, kind: str) {
+    side_name(mut v, p, "files", "Recording")
+    let own = props_iso_on(m, id, row)
+    let busy = m.propsx.iso_ask == id
+    side_row(mut v, p, "iso", "Own file") { mut v =>
+        toggle_to(mut v, p, "on", own, "iso:$id")
+        if busy { say(mut v, "wait", "Checking\u{2026}", small(), p.dim) }
+        else if own && kind == "camera" && !isocast.proto.flag(row, "enabled", true) { say(mut v, "off", "Can't record while it's off", small(), p.amber_ink) }
+    }
+    if m.propsx.iso_warn_id == id && !m.propsx.iso_warn.is_empty() {
+        v.col("iso-warn", ui.Box { gap: 4.0, pad: ui.Insets { left: SIDE_LABEL + GAP, bottom: 6.0 } }) { mut v =>
+            fill_text(mut v, "t", m.propsx.iso_warn, small(), p.amber_ink)
+            if m.propsx.iso_warn_allow {
+                v.row("acts", ui.Box { gap: GAP }) { mut v =>
+                    button(mut v, p, "force", "Turn on anyway", .Plain, .Hug, 22.0, m.ready(), .PropsX(.IsoForce(id.clone())))
+                    button(mut v, p, "no", "Cancel", .Quiet, .Hug, 22.0, true, .PropsX(.IsoDismiss))
+                }
+            }
+        }
+    }
+    let iso_codec = iso_codec_of(m)
+    if iso_codec == "h264" || iso_codec == "hevc" || !look_up(row, "encoder/bit_depth").is_null() {
+        side_row(mut v, p, "iso-depth", "Bit depth") { mut v =>
+            pop(mut v, p, "pick", iso_depth_label(m, row), SIDE_CONTROL, "iso_depth:$id")
+        }
+    }
+    if !own { return }
+    let audio_srcs = [s.clone() for s in rows_of(m.raw, "sources") if in_mixer(m.raw, s, isocast.proto.text(s, "kind", ""))]
+    if audio_srcs.is_empty() { return }
+    let custom = !isocast.proto.get(look_up(m.raw, "recording/iso/source_audio"), id).is_null()
+    side_row(mut v, p, "iso-aud", "ISO audio") { mut v =>
+        toggle_to(mut v, p, "on", !custom, "propsx:iso-src-default/$id")
+        say(mut v, "t", "Same as other ISOs", body(), p.dim)
+    }
+    if !custom { return }
+    let tracks = props_iso_audio_for(m, id, row)
+    for i in 0..audio_srcs.len() {
+        let s = audio_srcs[i]
+        let aid = isocast.proto.text(s, "id", "")
+        let aname = isocast.proto.text(s, "name", title_case(aid))
+        let on = tracks.contains(aid)
+        v.row_at("iso-tr", i, ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, gap: GAP, pad: ui.Insets { left: SIDE_LABEL + GAP } }) { mut v =>
+            toggle_to(mut v, p, "on", on, "propsx:iso-src-track/$id/$aid")
+            one_line(mut v, "name", aname, SIDE_CONTROL - 34.0 - GAP, body(), if on { p.ink } else { p.dim })
+        }
+    }
+}
+
+// Add source sheet helpers: name field, existing sources, nested scenes, group.
+
+priv fn props_add_name_row(m: Model, mut v: ui.View<Msg>, p: Pal, hint: str, show_refresh: bool) {
+    v.row("name", ui.Box { h: .Fixed { pt: ADD_ROW }, align: .Center, gap: GAP, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        let st = v.style(ui.Style { font: body(), color: .Some(p.dim) })
+        v.text_box("label", "Name", .Fixed { pt: 100.0 }, .Hug, st)
+        entry(m, mut v, p, "field", hint, m.propsx.add_name, .Fill, "propsx:add-name")
+        if show_refresh {
+            let busy = asked(m, "devices")
+            button(mut v, p, "refresh", if busy { "Refreshing\u{2026}" } else { "Refresh" }, .Plain, .Hug, FIELD_H, m.ready() && !busy, .PropsX(.RefreshDevices))
+        }
+    }
+}
+
+priv fn props_add_existing_rows(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    let scene = m.edited()
+    let items = rows_of(look_up(m.raw, "scenes@$scene"), "items")
+    let rows = [r.clone() for r in rows_of(m.raw, "sources") if !sound_only(isocast.proto.text(r, "kind", ""))]
+    if rows.is_empty() {
+        v.row("none", ui.Box { h: .Fixed { pt: ADD_ROW }, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            fill_text(mut v, "t", "No video sources yet", body(), p.dim)
+        }
+        return
+    }
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let id = isocast.proto.text(r, "id", "")
+        let name = isocast.proto.text(r, "name", title_case(id))
+        let kind = kind_name(isocast.proto.text(r, "kind", ""))
+        let used = props_count_in(items, id, 0) > 0
+        let st = row_fill(mut v, p, v.scope_id().index(i), "hot$i", false)
+        v.row_ix(i, ui.Box { h: .Fixed { pt: ADD_ROW }, align: .Center, gap: GAP, pad: ui.Insets.xy(16.0, 0.0), style: st }) { mut v =>
+            one_line(mut v, "name", name, 300.0, body(), p.ink)
+            say(mut v, "about", if used { "$kind \u{00b7} add copy" } else { kind }, body(), p.dim)
+        }
+        v.on_click(.PropsX(.AddExisting(id)))
+    }
+}
+
+priv fn props_add_scene_rows(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    let scene = m.edited()
+    let rows = [s.clone() for s in rows_of(m.raw, "scenes") if props_can_nest(m.raw, scene, isocast.proto.text(s, "id", ""))]
+    if rows.is_empty() {
+        v.row("none", ui.Box { h: .Fixed { pt: ADD_ROW }, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            fill_text(mut v, "t", "No other scene can be nested here", body(), p.dim)
+        }
+        return
+    }
+    for i in 0..rows.len() {
+        let s = rows[i]
+        let id = isocast.proto.text(s, "id", "")
+        let name = isocast.proto.text(s, "name", title_case(id))
+        let count = rows_of(s, "items").len()
+        let st = row_fill(mut v, p, v.scope_id().index(i), "hot$i", false)
+        v.row_ix(i, ui.Box { h: .Fixed { pt: ADD_ROW }, align: .Center, gap: GAP, pad: ui.Insets.xy(16.0, 0.0), style: st }) { mut v =>
+            one_line(mut v, "name", name, 320.0, body(), p.ink)
+            say(mut v, "about", if count == 1 { "1 item" } else { "$count items" }, body(), p.dim)
+        }
+        v.on_click(.PropsX(.AddNested(id)))
+    }
+}

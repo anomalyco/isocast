@@ -1,0 +1,748 @@
+namespace isocast.proto
+
+/// Semantic media use loaded by the engine. A path already configured in a
+/// setup may be reused only for the same effective use. Browser file paths are
+/// scoped to their own source id and never authorize any other use. Ignored or
+/// unrecognized fields are tagged Inert so they stay editable when unchanged
+/// without ever authorizing a loaded field.
+@derive(Eq)
+pub enum MediaUse {
+    Image,
+    Slideshow,
+    Media,
+    Text,
+    ImageMask,
+    Lut,
+    Stinger,
+    LumaWipe,
+    Browser { id: str },
+    Inert { tag: str },
+}
+
+priv fn tag_seg(raw: str) -> str {
+    std.json.encode(raw)
+}
+
+/// Return the single file-bearing field name loaded for a transition kind,
+/// or "" when the transition kind reads no local file.
+pub fn transition_media_field(kind: str) -> str {
+    match kind {
+        "stinger" => "file",
+        "luma_wipe" => "image",
+        _ => "",
+    }
+}
+
+/// Return (field, path) for the single local file a transition object loads.
+pub fn transition_media_ref(v: std.json.Value) -> Option<(str, str)> {
+    if !v.is_object() { return .None }
+    let field = transition_media_field(text(v, "kind", ""))
+    if field.is_empty() { return .None }
+    let path = text(v, field, "")
+    if path.is_empty() { return .None }
+    .Some((field, path))
+}
+
+/// True when a hotkey binding row invokes `args.transition`.
+pub fn is_transition_hotkey(row: std.json.Value) -> bool {
+    let action = canonical_hotkey_action(row)
+    action == "transition.set" || action == "transition.take_with"
+}
+
+/// Return the distinct non-empty canvas ids declared in `doc.canvases`.
+pub fn scene_canvas_ids(doc: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(cs) = doc.get_view("canvases") else { return out }
+    if !cs.is_array() { return out }
+    for i in 0..cs.len() {
+        let c = cs.at_view(i) ?? continue
+        let cid = text(c, "id", "")
+        if !cid.is_empty() && !out.contains(cid) { out.push(cid) }
+    }
+    out
+}
+
+/// True when a direct key on a scene object names a live extra-canvas layout.
+/// Reserved scene fields are excluded; `vertical` and `canvases.<id>` are
+/// handled separately by callers.
+pub fn is_direct_scene_canvas_key(key: str, canvas_ids: [str]) -> bool {
+    if key is "items" | "vertical" | "canvases" | "transition" | "transition_from" | "filters" {
+        return false
+    }
+    canvas_ids.any { cid => cid == key }
+}
+
+priv fn push_scalar_media(child: std.json.Value, field: str, use_kind: MediaUse,
+    mut out: Vec<(str, MediaUse, str)>) fails { RpcError } {
+    let path = child.as_str() ?? fail invalid("$field: expected a local file name")
+    if !path.is_empty() { out.push((field.clone(), use_kind.clone(), path.clone())) }
+}
+
+priv fn push_files_list(child: std.json.Value, field: str, use_kind: MediaUse,
+    mut out: Vec<(str, MediaUse, str)>) fails { RpcError } {
+    let paths = strings(child)
+    if !child.is_array() || child.len() != paths.len() { fail invalid("$field: expected local file names") }
+    for path in paths { out.push((field.clone(), use_kind.clone(), path.clone())) }
+}
+
+priv fn collect_inert(v: std.json.Value, at: str, tag: str, depth: u64,
+    mut out: Vec<(str, MediaUse, str)>) fails { RpcError } {
+    if depth > 64 { fail invalid("$at: media settings nested too deeply") }
+    if v is .List { items: rows } {
+        for i in 0..rows.len() {
+            collect_inert(rows.get(i), "$at[$i]", "$tag[]", depth + 1, mut out)?
+        }
+    } else if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            let child = values.get(i)
+            if child.is_null() { continue }
+            collect_inert_field(key, child, at, tag, depth + 1, mut out)?
+        }
+    }
+}
+
+priv fn collect_inert_field(key: str, child: std.json.Value, at: str, tag: str, depth: u64,
+    mut out: Vec<(str, MediaUse, str)>) fails { RpcError } {
+    if key == "files" {
+        push_files_list(child, "$at.files", .Inert { tag: "$tag.\"files\"" }, mut out)?
+    } else if child.is_array() || child.is_object() {
+        collect_inert(child, "$at.$key", "$tag.${tag_seg(key)}", depth, mut out)?
+    } else if key == "file" || key == "path" || key == "image" || key == "audio_file" || key == "audio_path" {
+        push_scalar_media(child, "$at.$key", .Inert { tag: "$tag.${tag_seg(key)}" }, mut out)?
+    }
+}
+
+priv fn collect_source_filters(v: std.json.Value, at: str, tag: str, depth: u64,
+    mut out: Vec<(str, MediaUse, str)>) fails { RpcError } {
+    if depth > 64 { fail invalid("$at: media settings nested too deeply") }
+    let .List { items: rows } = v else {
+        collect_inert(v, at, tag, depth, mut out)?
+        return
+    }
+    for i in 0..rows.len() {
+        let f = rows.get(i)
+        let fat = "$at[$i]"
+        let .Object { keys, values } = f else {
+            collect_inert(f, fat, "$tag[]", depth + 1, mut out)?
+            continue
+        }
+        let fk = text(f, "kind", "")
+        let ftag = "$tag[]/${tag_seg(fk)}"
+        for j in 0..keys.len() {
+            let key = keys.get(j)
+            let child = values.get(j)
+            if child.is_null() { continue }
+            let scalar = !child.is_array() && !child.is_object()
+            if scalar && key == "path" && fk == "image_mask" {
+                push_scalar_media(child, "$fat.path", .ImageMask, mut out)?
+            } else if scalar && key == "path" && fk == "lut" {
+                push_scalar_media(child, "$fat.path", .Lut, mut out)?
+            } else {
+                collect_inert_field(key, child, fat, ftag, depth + 2, mut out)?
+            }
+        }
+    }
+}
+
+priv fn collect_source_row(row: std.json.Value, at: str, depth: u64,
+    mut out: Vec<(str, MediaUse, str)>) fails { RpcError } {
+    if depth > 64 { fail invalid("$at: media settings nested too deeply") }
+    let .Object { keys, values } = row else {
+        collect_inert(row, at, "sources[]", depth, mut out)?
+        return
+    }
+    let sid = text(row, "id", "")
+    let skind = text(row, "kind", "")
+    let stag = "sources/${tag_seg(sid)}/${tag_seg(skind)}"
+    let has_countdown = get(row, "countdown_seconds").as_u64() is .Some(secs) && secs > 0
+    let url_empty = text(row, "url", "").trim().is_empty()
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        let child = values.get(i)
+        if child.is_null() { continue }
+        let scalar = !child.is_array() && !child.is_object()
+        if scalar && key == "path" && skind == "image" {
+            push_scalar_media(child, "$at.path", .Image, mut out)?
+        } else if key == "files" && skind == "slideshow" {
+            push_files_list(child, "$at.files", .Slideshow, mut out)?
+        } else if key == "files" && skind == "media" {
+            push_files_list(child, "$at.files", .Media, mut out)?
+        } else if scalar && key == "file" && skind == "text" && !has_countdown {
+            let path = child.as_str() ?? fail invalid("$at.file: expected a local file name")
+            if !path.is_empty() {
+                let use_kind = if !path.trim().is_empty() { MediaUse.Text } else { MediaUse.Inert { tag: "$stag.\"file\"" } }
+                out.push(("$at.file", use_kind, path.clone()))
+            }
+        } else if scalar && key == "file" && skind == "browser" && url_empty {
+            push_scalar_media(child, "$at.file", .Browser { id: sid.clone() }, mut out)?
+        } else if key == "filters" && child.is_array() {
+            collect_source_filters(child, "$at.filters", "$stag.\"filters\"", depth + 1, mut out)?
+        } else {
+            collect_inert_field(key, child, at, stag, depth + 1, mut out)?
+        }
+    }
+}
+
+priv fn collect_item_content(v: std.json.Value, at: str, tag: str, active: bool, depth: u64,
+    mut out: Vec<(str, MediaUse, str)>) fails { RpcError } {
+    if depth > 64 { fail invalid("$at: media settings nested too deeply") }
+    let .Object { keys, values } = v else {
+        collect_inert(v, at, tag, depth, mut out)?
+        return
+    }
+    let ck = text(v, "kind", "")
+    let ctag = "$tag/${tag_seg(ck)}"
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        let child = values.get(i)
+        if child.is_null() { continue }
+        let scalar = !child.is_array() && !child.is_object()
+        if active && scalar && key == "file" && ck == "text" {
+            let path = child.as_str() ?? fail invalid("$at.file: expected a local file name")
+            if !path.is_empty() {
+                let use_kind = if !path.trim().is_empty() { MediaUse.Text } else { MediaUse.Inert { tag: "$ctag.\"file\"" } }
+                out.push(("$at.file", use_kind, path.clone()))
+            }
+        } else if active && scalar && key == "path" && ck == "image" {
+            let path = child.as_str() ?? fail invalid("$at.path: expected a local file name")
+            if !path.is_empty() {
+                let use_kind = if !path.trim().is_empty() { MediaUse.Image } else { MediaUse.Inert { tag: "$ctag.\"path\"" } }
+                out.push(("$at.path", use_kind, path.clone()))
+            }
+        } else {
+            collect_inert_field(key, child, at, ctag, depth + 1, mut out)?
+        }
+    }
+}
+
+priv fn collect_scene_items(v: std.json.Value, at: str, tag: str, depth: u64,
+    mut out: Vec<(str, MediaUse, str)>) fails { RpcError } {
+    if depth > 64 { fail invalid("$at: media settings nested too deeply") }
+    let .List { items: rows } = v else {
+        collect_inert(v, at, tag, depth, mut out)?
+        return
+    }
+    for i in 0..rows.len() {
+        let row = rows.get(i)
+        let iat = "$at[$i]"
+        let .Object { keys, values } = row else {
+            collect_inert(row, iat, "$tag[]", depth + 1, mut out)?
+            continue
+        }
+        // Inline content is rendered only when the item names neither a source nor a scene.
+        let content_active = text(row, "source", "").is_empty() && text(row, "scene", "").is_empty()
+        let itag = "$tag[]"
+        for j in 0..keys.len() {
+            let key = keys.get(j)
+            let child = values.get(j)
+            if child.is_null() { continue }
+            if key == "content" && child.is_object() {
+                collect_item_content(child, "$iat.content", "$itag.\"content\"", content_active, depth + 2, mut out)?
+            } else if key == "children" && child.is_array() {
+                collect_scene_items(child, "$iat.children", "$itag.\"children\"", depth + 2, mut out)?
+            } else {
+                collect_inert_field(key, child, iat, itag, depth + 2, mut out)?
+            }
+        }
+    }
+}
+
+priv fn collect_scene_layout(v: std.json.Value, at: str, tag: str, depth: u64,
+    mut out: Vec<(str, MediaUse, str)>) fails { RpcError } {
+    if depth > 64 { fail invalid("$at: media settings nested too deeply") }
+    let .Object { keys, values } = v else {
+        collect_inert(v, at, tag, depth, mut out)?
+        return
+    }
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        let child = values.get(i)
+        if child.is_null() { continue }
+        if key == "items" && child.is_array() {
+            collect_scene_items(child, "$at.items", "$tag.\"items\"", depth + 1, mut out)?
+        } else {
+            collect_inert_field(key, child, at, tag, depth + 1, mut out)?
+        }
+    }
+}
+
+priv fn collect_transition_obj(v: std.json.Value, at: str, tag: str, depth: u64,
+    mut out: Vec<(str, MediaUse, str)>) fails { RpcError } {
+    if depth > 64 { fail invalid("$at: media settings nested too deeply") }
+    let .Object { keys, values } = v else {
+        collect_inert(v, at, tag, depth, mut out)?
+        return
+    }
+    let kind = text(v, "kind", "")
+    let loaded_field = transition_media_field(kind)
+    let ttag = "$tag/${tag_seg(kind)}"
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        let child = values.get(i)
+        if child.is_null() { continue }
+        let scalar = !child.is_array() && !child.is_object()
+        if scalar && !loaded_field.is_empty() && key == loaded_field {
+            let use_kind = if loaded_field == "file" { MediaUse.Stinger } else { MediaUse.LumaWipe }
+            push_scalar_media(child, "$at.$key", use_kind, mut out)?
+        } else {
+            collect_inert_field(key, child, at, ttag, depth + 1, mut out)?
+        }
+    }
+}
+
+priv fn collect_scene_row(sc: std.json.Value, at: str, canvas_ids: [str], depth: u64,
+    mut out: Vec<(str, MediaUse, str)>) fails { RpcError } {
+    if depth > 64 { fail invalid("$at: media settings nested too deeply") }
+    let .Object { keys, values } = sc else {
+        collect_inert(sc, at, "scenes[]", depth, mut out)?
+        return
+    }
+    let scid = text(sc, "id", "")
+    let sctag = "scenes/${tag_seg(scid)}"
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        let child = values.get(i)
+        if child.is_null() { continue }
+        if key == "items" && child.is_array() {
+            collect_scene_items(child, "$at.items", "$sctag.\"items\"", depth + 1, mut out)?
+        } else if key == "vertical" && child.is_object() {
+            collect_scene_layout(child, "$at.vertical", "$sctag.\"vertical\"", depth + 1, mut out)?
+        } else if key == "canvases" && child is .Object { keys: ckeys, values: cvals } {
+            for j in 0..ckeys.len() {
+                let cid = ckeys.get(j)
+                let cv = cvals.get(j)
+                if cv.is_null() { continue }
+                let cat = "$at.canvases.$cid"
+                let ctag = "$sctag.\"canvases\".${tag_seg(cid)}"
+                if cv.is_object() {
+                    collect_scene_layout(cv, cat, ctag, depth + 2, mut out)?
+                } else {
+                    collect_inert_field(cid, cv, "$at.canvases", "$sctag.\"canvases\"", depth + 2, mut out)?
+                }
+            }
+        } else if key == "filters" && child.is_array() {
+            collect_source_filters(child, "$at.filters", "$sctag.\"filters\"", depth + 1, mut out)?
+        } else if key == "transition" && child.is_object() {
+            collect_transition_obj(child, "$at.transition", "$sctag.\"transition\"", depth + 1, mut out)?
+        } else if key == "transition_from" && child is .Object { keys: tkeys, values: tvals } {
+            for j in 0..tkeys.len() {
+                let from_id = tkeys.get(j)
+                let tv = tvals.get(j)
+                if tv.is_null() { continue }
+                let tat = "$at.transition_from.$from_id"
+                let ttag = "$sctag.\"transition_from\".${tag_seg(from_id)}"
+                if tv.is_object() {
+                    collect_transition_obj(tv, tat, ttag, depth + 2, mut out)?
+                } else {
+                    collect_inert_field(from_id, tv, "$at.transition_from", "$sctag.\"transition_from\"", depth + 2, mut out)?
+                }
+            }
+        } else if is_direct_scene_canvas_key(key, canvas_ids) && child.is_object() && get(child, "items").is_array() {
+            collect_scene_layout(child, "$at.$key", "$sctag.${tag_seg(key)}", depth + 1, mut out)?
+        } else {
+            collect_inert_field(key, child, at, sctag, depth + 1, mut out)?
+        }
+    }
+}
+
+/// True when `row` is a transition hotkey whose canonical effect is in `approved`.
+pub fn is_approved_transition_hotkey(row: std.json.Value, approved: [str]) -> bool {
+    if !is_transition_hotkey(row) || approved.is_empty() { return false }
+    let key = hotkey_effect_key(text(row, "action", ""), get(row, "args"))
+    approved.any { k => k == key }
+}
+
+priv fn collect_hotkey_row_uses(hk: str, row: std.json.Value, allow_transition_use: bool,
+    mut out: Vec<(str, MediaUse, str)>) fails { RpcError } {
+    let args = get(row, "args")
+    let .Object { keys, values } = args else { return }
+    let is_shot = canonical_hotkey_action(row) == "program.screenshot"
+    let is_tr = allow_transition_use && is_transition_hotkey(row)
+    let aat = "hotkeys.$hk.args"
+    let atag = "hotkeys/${tag_seg(hk)}.\"args\""
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        let child = values.get(i)
+        if child.is_null() { continue }
+        if is_shot && key == "path" { continue }
+        if key == "transition" && is_tr && child.is_object() {
+            collect_transition_obj(child, "$aat.transition", "$atag.\"transition\"", 0, mut out)?
+        } else {
+            collect_inert_field(key, child, aat, atag, 1, mut out)?
+        }
+    }
+}
+
+priv fn non_hotkey_media_uses(doc: std.json.Value) -> Vec<(str, MediaUse, str)> fails { RpcError } {
+    let out: Vec<(str, MediaUse, str)> = []
+    let sources = get(doc, "sources")
+    if sources is .List { items: rows } {
+        for i in 0..rows.len() {
+            collect_source_row(rows.get(i), "sources[$i]", 1, mut out)?
+        }
+    } else if !sources.is_null() {
+        collect_inert(sources, "sources", "sources", 0, mut out)?
+    }
+    let canvas_ids = scene_canvas_ids(doc)
+    let scenes = get(doc, "scenes")
+    if scenes is .List { items: rows } {
+        for i in 0..rows.len() {
+            collect_scene_row(rows.get(i), "scenes[$i]", canvas_ids.view_of(), 1, mut out)?
+        }
+    } else if !scenes.is_null() {
+        collect_inert(scenes, "scenes", "scenes", 0, mut out)?
+    }
+    collect_inert(get(doc, "audio"), "audio", "audio", 0, mut out)?
+    let tr = get(doc, "transition")
+    if tr.is_object() {
+        collect_transition_obj(tr, "transition", "transition", 0, mut out)?
+    } else if !tr.is_null() {
+        collect_inert(tr, "transition", "transition", 0, mut out)?
+    }
+    let presets = get(doc, "transition_presets")
+    if presets is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = keys.get(i)
+            let pr = values.get(i)
+            if pr.is_null() { continue }
+            let pat = "transition_presets.$name"
+            let ptag = "transition_presets/${tag_seg(name)}"
+            if pr.is_object() {
+                collect_transition_obj(pr, pat, ptag, 1, mut out)?
+            } else {
+                collect_inert_field(name, pr, "transition_presets", "transition_presets", 1, mut out)?
+            }
+        }
+    } else if !presets.is_null() {
+        collect_inert(presets, "transition_presets", "transition_presets", 0, mut out)?
+    }
+    collect_inert(get(doc, "cover"), "cover", "cover", 0, mut out)?
+    out
+}
+
+/// Collect every media-like file field in `doc` with its field path and its
+/// classified `MediaUse` (excluding `program.screenshot` output `args.path`).
+pub fn media_uses(doc: std.json.Value) -> Vec<(str, MediaUse, str)> fails { RpcError } {
+    let out = non_hotkey_media_uses(doc)?
+    let hotkeys = get(doc, "hotkeys")
+    if hotkeys is .Object { keys, values } {
+        for i in 0..keys.len() {
+            collect_hotkey_row_uses(keys.get(i), values.get(i), true, mut out)?
+        }
+    }
+    out
+}
+
+/// Return media fields in `after` needing fresh folder authority relative to
+/// `before`. Active, person-approved transition hotkeys (listed in `approved`
+/// by `hotkey_effect_key`) may reuse their own `Stinger`/`LumaWipe` file;
+/// unapproved hotkeys stay scoped to their own unchanged binding row and need
+/// fresh authority when added, changed, newly activated, or reused elsewhere.
+pub fn added_media_with_approved(before: std.json.Value, after: std.json.Value, approved: [str]) -> Vec<(str, str)> fails { RpcError } {
+    if before == after { return [] }
+    let prior = non_hotkey_media_uses(before)?
+    let before_hk = get(before, "hotkeys")
+    let after_hk = get(after, "hotkeys")
+    let before_active = active_hotkeys(before_hk)
+    let after_active = active_hotkeys(after_hk)
+    if before_hk is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let id = keys.get(i)
+            let row = values.get(i)
+            if before_active.is_object() && before_active.get_view(id).is_some() &&
+                is_approved_transition_hotkey(row, approved) {
+                collect_hotkey_row_uses(id, row, true, mut prior)?
+            }
+        }
+    }
+    let out: Vec<(str, str)> = []
+    for (field, use_kind, path) in non_hotkey_media_uses(after)? {
+        if !(prior.any { p => p.2 == path && p.1 == use_kind }) {
+            out.push((field.clone(), path.clone()))
+        }
+    }
+    if after_hk is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let id = keys.get(i)
+            let row = values.get(i)
+            let unchanged_raw = before_hk.is_object() && before_hk.get_view(id).is_some() &&
+                same_hotkey_row(get(before_hk, id), row)
+            let newly_active = after_active.is_object() && after_active.get_view(id).is_some() &&
+                !(before_active.is_object() && before_active.get_view(id).is_some() &&
+                  same_hotkey_row(get(before_active, id), get(after_active, id)))
+            if unchanged_raw && !newly_active { continue }
+            let row_approved = is_approved_transition_hotkey(row, approved)
+            let row_uses: Vec<(str, MediaUse, str)> = []
+            collect_hotkey_row_uses(id, row, row_approved, mut row_uses)?
+            for (field, use_kind, path) in row_uses {
+                if row_approved && (use_kind is .Stinger | .LumaWipe) &&
+                    (prior.any { p => p.2 == path && p.1 == use_kind }) {
+                    continue
+                }
+                out.push((field.clone(), path.clone()))
+            }
+        }
+    }
+    out
+}
+
+/// Collect effective transition media files as (field, path) pairs from the
+/// setup's default transition, name-keyed presets, scene transitions, and
+/// transition hotkeys (`transition.set` / `transition.take_with`), excluding
+/// sources, non-transition hotkeys, and fields ignored by the transition kind.
+priv fn transition_media_files_inner(doc: std.json.Value, require_approved: bool, approved: [str]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if transition_media_ref(get(doc, "transition")) is .Some(pair) { out.push(pair) }
+    for sc in items(get(doc, "scenes")) {
+        if transition_media_ref(get(sc, "transition")) is .Some(pair) { out.push(pair) }
+        let from = get(sc, "transition_from")
+        if from is .Object { values, .. } {
+            for i in 0..values.len() {
+                if transition_media_ref(values.get(i)) is .Some(pair) { out.push(pair) }
+            }
+        }
+    }
+    let presets = get(doc, "transition_presets")
+    if presets is .Object { values, .. } {
+        for i in 0..values.len() {
+            if transition_media_ref(values.get(i)) is .Some(pair) { out.push(pair) }
+        }
+    }
+    let hotkeys = get(doc, "hotkeys")
+    if hotkeys is .Object { keys, values } {
+        let active = if require_approved { active_hotkeys(hotkeys) } else { std.json.Value.Null }
+        for i in 0..values.len() {
+            let row = values.get(i)
+            if !is_transition_hotkey(row) { continue }
+            if require_approved && (!(active.is_object() && active.get_view(keys.get(i)).is_some()) ||
+                !is_approved_transition_hotkey(row, approved)) {
+                continue
+            }
+            let tr = get(get(row, "args"), "transition")
+            if transition_media_ref(tr) is .Some(pair) { out.push(pair) }
+        }
+    }
+    out
+}
+
+pub fn transition_media_files(doc: std.json.Value) -> Vec<(str, str)> {
+    transition_media_files_inner(doc, false, [])
+}
+
+/// Like `transition_media_files`, but includes transition hotkeys only when
+/// active and present in the person-approved `approved` effect-key set.
+pub fn transition_media_files_approved(doc: std.json.Value, approved: [str]) -> Vec<(str, str)> {
+    transition_media_files_inner(doc, true, approved)
+}
+
+test "media authorization allows same-kind reuse and rejects cross-kind, browser, and inert-field reuse" {
+    let before = parse_setup(r##"{"sources":[
+        {"id":"page","kind":"browser","file":"/revoked/entry.png","path":"/revoked/browser-extra.png"},
+        {"id":"logo","kind":"image","path":"/personal/logo.png","children":[{"path":"/revoked/inert-child.png"}],"file":"/revoked/inert-file.png"},
+        {"id":"deck","kind":"slideshow","files":["/personal/s1.png"],"transition":{"kind":"stinger","file":"/revoked/slide-tr.mov"}},
+        {"id":"clip","kind":"media","files":["/personal/a.mov"]},
+        {"id":"multi","kind":"media","files":["/personal/m1.mov","/personal/m2.mov"]},
+        {"id":"cd","kind":"text","countdown_seconds":10,"file":"/revoked/cd.txt"},
+        {"id":"bg","kind":"color","color":"#000000","filters":[
+            {"kind":"image_mask","path":"/personal/mask.png"},
+            {"kind":"lut","path":"/personal/grade.cube"},
+            {"kind":"color_correction","path":"/revoked/inert-filter.png"}
+        ]}
+    ],"scenes":[
+        {"id":"live","items":[
+            {"id":"note","content":{"kind":"text","file":"/personal/note.txt"}},
+            {"id":"shadowed","source":"bg","content":{"kind":"text","file":"/revoked/shadowed.txt"}},
+            {"id":"inline-img","content":{"kind":"image","path":"/revoked/inline.png"},"filters":[{"kind":"image_mask","path":"/revoked/item-mask.png"}]}
+        ],"filters":[
+            {"kind":"image_mask","path":"/personal/scene-mask.png"},
+            {"kind":"lut","path":"/personal/scene-grade.cube"},
+            {"kind":"color_correction","path":"/revoked/scene-inert.png"}
+        ],
+        "bogus":{"items":[{"content":{"kind":"text","file":"/revoked/bogus-canvas.txt"}}]},
+        "transition":{"kind":"luma_wipe","image":"/personal/wipe.png","file":"/revoked/wipe-file.mov"}}
+    ],"transition":{"kind":"fade","file":"/revoked/fade.mov"},
+    "transition_presets":{
+        "Bump":{"kind":"stinger","file":"/personal/bump.mov","image":"/revoked/stinger-img.png"},
+        "Fake":{"kind":"fade","file":"/revoked/preset-fade.mov"}
+    },
+    "hotkeys":{
+        "k1":{"keys":"f13","action":"transition.set","args":{"transition":{"kind":"stinger","file":"/personal/hk.mov"}}},
+        "k2":{"keys":"f14","action":"recording.marker","args":{"transition":{"kind":"stinger","file":"/revoked/hk-inert.mov"}}},
+        "k3":{"keys":"f15","action":"transition.take_with","args":{"transition":{"kind":"luma_wipe","image":"/personal/hk-wipe.png"}}}
+    }}"##)?
+    let mcp = Caller.LocalMcp { client: "mcp" }
+
+    // Ordinary same-kind edits succeed: duplicate inline text item, duplicate scene,
+    // move item into a group or vertical/named canvas, duplicate image/mask, and
+    // select a configured stinger or luma_wipe preset as default or scene override.
+    let ordinary = from_setup(setup_patch(before.raw, parse_json(r#"{
+        "sources":[
+            {"id":"logo2","kind":"image","path":"/personal/logo.png","filters":[{"kind":"image_mask","path":"/personal/mask.png"},{"kind":"image_mask","path":"/personal/scene-mask.png"}]},
+            {"id":"deck2","kind":"slideshow","files":["/personal/s1.png","/personal/s1.png"]},
+            {"id":"clip2","kind":"media","files":["/personal/a.mov","/personal/m2.mov"]},
+            {"id":"note-src","kind":"text","file":"/personal/note.txt"}
+        ],
+        "scenes":[
+            {"id":"live","items":[
+                {"id":"note","content":{"kind":"text","file":"/personal/note.txt"}},
+                {"id":"note-copy","content":{"kind":"text","file":"/personal/note.txt"}},
+                {"id":"grp","children":[{"id":"note-nested","content":{"kind":"text","file":"/personal/note.txt"}}]},
+                {"id":"shadowed","source":"bg","content":{"kind":"text","file":"/revoked/shadowed.txt"}},
+                {"id":"inline-img","content":{"kind":"image","path":"/revoked/inline.png"}}
+            ],"vertical":{"items":[{"id":"note-v","content":{"kind":"text","file":"/personal/note.txt"}}]},
+            "canvases":{"tall":{"items":[{"id":"note-t","content":{"kind":"text","file":"/personal/note.txt"}}]}},
+            "transition":{"kind":"stinger","file":"/personal/bump.mov","image":null}},
+            {"id":"live-copy","items":[
+                {"id":"note","content":{"kind":"text","file":"/personal/note.txt"}}
+            ],"filters":[{"kind":"image_mask","path":"/personal/mask.png"},{"kind":"lut","path":"/personal/scene-grade.cube"}],
+            "transition":{"kind":"luma_wipe","image":"/personal/wipe.png"},
+            "transition_from":{"live":{"kind":"stinger","file":"/personal/bump.mov"}}}
+        ],
+        "transition":{"kind":"stinger","file":"/personal/bump.mov"}
+    }"#)?))?
+    assert added_media(before.raw, ordinary.raw)?.is_empty()
+    authorize_change(mcp, before, ordinary)?
+
+    // Browser paths never authorize any other use, including a second browser source.
+    for patch in [
+        r#"{"sources":[{"id":"view","kind":"image","path":"/revoked/entry.png"}]}"#,
+        r#"{"sources":[{"id":"page","kind":"image","path":"/revoked/entry.png","file":null}]}"#,
+        r#"{"sources":[{"id":"page2","kind":"browser","file":"/revoked/entry.png"}]}"#,
+        r#"{"sources":[{"id":"txt","kind":"text","file":"/revoked/entry.png"}]}"#,
+        r#"{"sources":[{"id":"view2","kind":"image","path":"/revoked/browser-extra.png"}]}"#,
+        // Cross-kind reuse is refused.
+        r#"{"sources":[{"id":"read","kind":"text","file":"/personal/logo.png"}]}"#,
+        r#"{"sources":[{"id":"sl","kind":"slideshow","files":["/personal/logo.png"]}]}"#,
+        r#"{"sources":[{"id":"m","kind":"media","files":["/personal/bump.mov"]}]}"#,
+        r#"{"sources":[{"id":"w","kind":"image","path":"/personal/wipe.png"}]}"#,
+        r#"{"sources":[{"id":"mk","kind":"image","path":"/personal/mask.png"}]}"#,
+        r#"{"sources":[{"id":"bg","filters":[{"kind":"lut","path":"/personal/mask.png"}]}]}"#,
+        r#"{"transition":{"kind":"stinger","file":"/personal/wipe.png"}}"#,
+        // Inert fields never authorize effective uses.
+        r#"{"sources":[{"id":"logo","path":"/revoked/inert-child.png","children":null}]}"#,
+        r#"{"sources":[{"id":"logo","path":"/revoked/inert-file.png","file":null}]}"#,
+        r#"{"sources":[{"id":"note-in","kind":"text","file":"/revoked/inline.png"}]}"#,
+        r#"{"sources":[{"id":"multi","files":["/personal/m1.mov","/revoked/m3.mov"]}]}"#,
+        r#"{"sources":[{"id":"m2-img","kind":"image","path":"/personal/m2.mov"}]}"#,
+        r#"{"sources":[{"id":"m2-sl","kind":"slideshow","files":["/personal/m2.mov"]}]}"#,
+        r#"{"transition":{"kind":"stinger","file":"/personal/m2.mov"}}"#,
+        r#"{"sources":[{"id":"cd","countdown_seconds":null}]}"#,
+        r#"{"sources":[{"id":"bg","filters":[{"kind":"image_mask","path":"/revoked/inert-filter.png"}]}]}"#,
+        r#"{"sources":[{"id":"sm","kind":"image","path":"/personal/scene-mask.png"}]}"#,
+        r#"{"sources":[{"id":"bg","filters":[{"kind":"lut","path":"/personal/scene-mask.png"}]}]}"#,
+        r#"{"scenes":[{"id":"live","filters":[{"kind":"image_mask","path":"/personal/scene-grade.cube"}]}]}"#,
+        r#"{"scenes":[{"id":"live","filters":[{"kind":"image_mask","path":"/revoked/scene-inert.png"}]}]}"#,
+        r#"{"sources":[{"id":"bg","filters":[{"kind":"image_mask","path":"/revoked/scene-inert.png"}]}]}"#,
+        r#"{"scenes":[{"id":"live","filters":[{"kind":"image_mask","path":"/revoked/item-mask.png"}]}]}"#,
+        r#"{"scenes":[{"id":"live","filters":[{"kind":"image_mask","path":"/revoked/new-scene-mask.png"}]}]}"#,
+        r#"{"scenes":[{"id":"live","filters":[{"kind":"lut","path":"/revoked/new-scene.cube"}]}]}"#,
+        r#"{"scenes":[{"id":"live","items":[{"id":"shadowed","source":null,"content":{"kind":"text","file":"/revoked/shadowed.txt"}}]}]}"#,
+        r#"{"scenes":[{"id":"live","items":[{"id":"b","content":{"kind":"text","file":"/revoked/bogus-canvas.txt"}}]}]}"#,
+        r#"{"transition":{"kind":"stinger","file":"/revoked/fade.mov"}}"#,
+        r#"{"transition":{"kind":"stinger","file":"/revoked/slide-tr.mov"}}"#,
+        r#"{"transition":{"kind":"stinger","file":"/revoked/wipe-file.mov"}}"#,
+        r#"{"transition":{"kind":"luma_wipe","image":"/revoked/stinger-img.png"}}"#,
+        r#"{"transition_presets":{"Fake":{"kind":"stinger","file":"/revoked/preset-fade.mov"}}}"#,
+        r#"{"sources":[{"id":"hkm","kind":"media","files":["/personal/hk.mov"]}]}"#,
+        r#"{"sources":[{"id":"hkw","kind":"image","path":"/personal/hk-wipe.png"}]}"#,
+        r#"{"transition":{"kind":"stinger","file":"/revoked/hk-inert.mov"}}"#,
+        r#"{"hotkeys":{"k4":{"keys":"f16","action":"transition.set","args":{"transition":{"kind":"stinger","file":"/revoked/new-hk.mov"}}}}}"#,
+    ] {
+        let next = from_setup(setup_patch(before.raw, parse_json(patch)?))?
+        assert (try authorize_change(mcp, before, next)) is .Err(e) && e.code == NOT_PERMITTED
+    }
+
+    // List-shaped transition_presets is ignored by the loader and never grants a stinger.
+    let list_presets = parse_setup(r#"{"transition_presets":[{"kind":"stinger","file":"/revoked/list.mov"}]}"#)?
+    let use_list = parse_setup(r#"{"transition":{"kind":"stinger","file":"/revoked/list.mov"}}"#)?
+    assert (try authorize_change(mcp, list_presets, use_list)) is .Err(e) && e.code == NOT_PERMITTED
+
+    // Person-approved transition hotkeys share Stinger/LumaWipe use (default, override, copied binding);
+    // unapproved transition hotkeys require fresh shared-folder authority.
+    let hk_reuse = from_setup(setup_patch(before.raw, parse_json(r#"{
+        "transition":{"kind":"stinger","file":"/personal/hk.mov"},
+        "hotkeys":{"k1-copy":{"keys":"f16","action":"transition.take_with","args":{"transition":{"kind":"luma_wipe","image":"/personal/hk-wipe.png"}}}}
+    }"#)?))?
+    assert added_media(before.raw, hk_reuse.raw)?.len() == 2
+    assert (try authorize_change(mcp, before, hk_reuse)) is .Err(e) && e.code == NOT_PERMITTED
+    let approved_hk: Vec<str> = [
+        hotkey_effect_key("transition.set", parse_json(r#"{"transition":{"kind":"stinger","file":"/personal/hk.mov"}}"#)?),
+        hotkey_effect_key("transition.take_with", parse_json(r#"{"transition":{"kind":"luma_wipe","image":"/personal/hk-wipe.png"}}"#)?),
+    ]
+    assert added_media_with_approved(before.raw, hk_reuse.raw, approved_hk.view_of())?.is_empty()
+    let mcp_approved = Caller.LocalMcp { client: "mcp", limits: InstallLimits { approved_hotkey_effects: approved_hk.clone() } }
+    authorize_change(mcp_approved, before, hk_reuse)?
+    let tr_unapproved = transition_media_files_approved(before.raw, [])
+    assert tr_unapproved.len() == 2 && !tr_unapproved.contains(("file", "/personal/hk.mov"))
+    let tr_approved = transition_media_files_approved(before.raw, approved_hk.view_of())
+    assert tr_approved.len() == 4 && tr_approved.contains(("file", "/personal/hk.mov")) && tr_approved.contains(("image", "/personal/hk-wipe.png"))
+
+    // Direct scene canvas key rule: reserved and unconfigured keys are excluded;
+    // configured non-reserved keys are live and check shadow removal.
+    let cids: Vec<str> = ["square", "transition", "transition_from", "filters", "canvases", "items", "vertical"]
+    assert is_direct_scene_canvas_key("square", cids.view_of())
+    for reserved in ["transition", "transition_from", "filters", "canvases", "items", "vertical", "bogus"] {
+        assert !is_direct_scene_canvas_key(reserved, cids.view_of())
+    }
+    let direct_before = parse_setup(r#"{"canvases":[{"id":"square","width":180,"height":180,"fps":20},{"id":"transition","width":180,"height":180,"fps":20}],"sources":[{"id":"bg","kind":"color"}],"scenes":[{"id":"live","items":[],"square":{"items":[{"id":"n","source":"bg","content":{"kind":"text","file":"/revoked/sq.txt"}}]},"transition":{"kind":"fade","items":[{"id":"t","source":"bg","content":{"kind":"text","file":"/revoked/tr.txt"}}]},"bogus":{"items":[{"id":"b","source":"bg","content":{"kind":"text","file":"/revoked/bg.txt"}}]}}]}"#)?
+    let unshadow_sq = from_setup(setup_patch(direct_before.raw, parse_json(r#"{"scenes":[{"id":"live","square":{"items":[{"id":"n","source":null,"content":{"kind":"text","file":"/revoked/sq.txt"}}]}}]}"#)?))?
+    assert (try authorize_change(mcp, direct_before, unshadow_sq)) is .Err(e) && e.code == NOT_PERMITTED
+    // Reserved and unconfigured direct keys never grant Text use in a live layout.
+    let promote_tr = from_setup(setup_patch(direct_before.raw, parse_json(r#"{"scenes":[{"id":"live","items":[{"id":"x","content":{"kind":"text","file":"/revoked/tr.txt"}}]}]}"#)?))?
+    assert (try authorize_change(mcp, direct_before, promote_tr)) is .Err(e) && e.code == NOT_PERMITTED
+    let promote_bg = from_setup(setup_patch(direct_before.raw, parse_json(r#"{"scenes":[{"id":"live","items":[{"id":"x","content":{"kind":"text","file":"/revoked/bg.txt"}}]}]}"#)?))?
+    assert (try authorize_change(mcp, direct_before, promote_bg)) is .Err(e) && e.code == NOT_PERMITTED
+
+    // transition_media_files contains effective stinger.file and luma_wipe.image entries,
+    // including transition hotkeys, and excludes non-transition hotkeys and inert fields.
+    let tr_files = transition_media_files(before.raw)
+    assert tr_files.len() == 4
+    assert tr_files.contains(("image", "/personal/wipe.png"))
+    assert tr_files.contains(("file", "/personal/bump.mov"))
+    assert tr_files.contains(("file", "/personal/hk.mov"))
+    assert tr_files.contains(("image", "/personal/hk-wipe.png"))
+
+    // Inline content.kind = "image" classifies path as live MediaUse.Image (when unshadowed).
+    let img_before = parse_setup(r#"{
+        "canvases":[{"id":"square","width":180,"height":180,"fps":20}],
+        "sources":[
+            {"id":"bg","kind":"color"},
+            {"id":"logo","kind":"image","path":"/personal/logo.png"},
+            {"id":"note","kind":"text","file":"/personal/secret.txt"},
+            {"id":"masked","kind":"color","filters":[{"kind":"image_mask","path":"/personal/mask.png"}]}
+        ],
+        "scenes":[{"id":"live","items":[
+            {"id":"inline0","content":{"kind":"image","path":"/personal/badge.png"}},
+            {"id":"shadow","source":"bg","content":{"kind":"image","path":"/revoked/shad.png"}}
+        ],"square":{"items":[
+            {"id":"sq_shad","source":"bg","content":{"kind":"image","path":"/revoked/sq.png"}}
+        ]}}]
+    }"#)?
+    // Same-kind reuse between image source and inline image (and inline -> image source) is allowed.
+    let img_reuse = from_setup(setup_patch(img_before.raw, parse_json(r#"{
+        "sources":[{"id":"from_inline","kind":"image","path":"/personal/badge.png"}],
+        "scenes":[{"id":"live","items":[
+            {"id":"inline0","content":{"kind":"image","path":"/personal/badge.png"}},
+            {"id":"grp","children":[{"id":"k","content":{"kind":"image","path":"/personal/logo.png"}}]},
+            {"id":"shadow","source":"bg","content":{"kind":"image","path":"/revoked/shad.png"}}
+        ]}]
+    }"#)?) )?
+    authorize_change(mcp, img_before, img_reuse)?
+    // New unapproved inline image path, cross-kind reuse (text/image_mask -> inline image, inline image -> text),
+    // and unshadowing a previously source-shadowed inline image (main or direct canvas) are all refused.
+    for bad_patch in [
+        r#"{"scenes":[{"id":"live","items":[{"id":"n","content":{"kind":"image","path":"/personal/new.png"}}]}]}"#,
+        r#"{"scenes":[{"id":"live","items":[{"id":"g","children":[{"id":"n","content":{"kind":"image","path":"/personal/new.png"}}]}]}]}"#,
+        r#"{"scenes":[{"id":"live","vertical":{"items":[{"id":"n","content":{"kind":"image","path":"/personal/new.png"}}]}}]}"#,
+        r#"{"scenes":[{"id":"live","canvases":{"square":{"items":[{"id":"n","content":{"kind":"image","path":"/personal/new.png"}}]}}}]}"#,
+        r#"{"scenes":[{"id":"live","items":[{"id":"n","content":{"kind":"image","path":"/personal/secret.txt"}}]}]}"#,
+        r#"{"scenes":[{"id":"live","items":[{"id":"n","content":{"kind":"image","path":"/personal/mask.png"}}]}]}"#,
+        r#"{"scenes":[{"id":"live","items":[{"id":"n","content":{"kind":"text","file":"/personal/badge.png"}}]}]}"#,
+        r#"{"scenes":[{"id":"live","items":[{"id":"shadow","source":null,"content":{"kind":"image","path":"/revoked/shad.png"}}]}]}"#,
+        r#"{"scenes":[{"id":"live","square":{"items":[{"id":"sq_shad","source":null,"content":{"kind":"image","path":"/revoked/sq.png"}}]}}]}"#,
+    ] {
+        let cand = from_setup(setup_patch(img_before.raw, parse_json(bad_patch)?))?
+        assert (try authorize_change(mcp, img_before, cand)) is .Err(e) && e.code == NOT_PERMITTED
+    }
+}

@@ -1,0 +1,1787 @@
+namespace isocastd_core
+
+// Per-canvas scene demand, independent/following transitions (banks 19151..19158),
+// cue canvas helpers, and crash-safe on-air.json persistence/restore.
+// Kept in one FFI-free module so hooks in engine, scene, control and server stay short.
+
+priv const MAX_EXTRA_CANVASES: u64 = 8
+priv const EXTRA_TRANSITION_BANK_BASE: u16 = 19151
+priv const ON_AIR_MAX_BYTES: u64 = 65536
+priv const ON_AIR_SETTLE_MS: u64 = 30000
+priv const EXTRA_MIN_STAGGER_TICKS: i64 = 1411200
+
+priv struct CanvasSceneDemand {
+    id: [u8; 32] = [0; 32],
+    id_len: u8 = 0,
+    id_lo: u64 = 0,
+    id_hi: u64 = 0,
+    assigned: bool = false,
+    follow_main: bool = true,
+    scene: u64 = 0,
+    preview: Option<u64> = .None,
+    moving: bool = false,
+    ease: layout.Easing = .Linear,
+    stagger: i64 = 0,
+    freeze_before: bool = false,
+    changed: i64 = 0,
+    duration_ticks: i64 = 0,
+    tr: TransitionSpec = TransitionSpec {},
+}
+
+priv fn set_canvas_demand_id(mut slot: CanvasSceneDemand, id: str) {
+    slot.id = [0; 32]
+    if id.len() <= 32 {
+        for i in 0..id.len() { slot.id[i] = id.byte(i) }
+        slot.id_len = id.len().to_u8()
+        slot.id_lo = 0
+        slot.id_hi = 0
+    } else {
+        slot.id_len = 255u8
+        let (lo, hi) = sound_id_digest(id)
+        slot.id_lo = lo
+        slot.id_hi = hi
+    }
+    slot.assigned = !id.is_empty()
+}
+
+priv fn canvas_demand_matches(slot: CanvasSceneDemand, id: str) -> bool {
+    if !slot.assigned || id.is_empty() { return false }
+    if slot.id_len <= 32u8 {
+        if id.len() != slot.id_len.to_u64() { return false }
+        for i in 0..id.len() {
+            if slot.id[i] != id.byte(i) { return false }
+        }
+        return true
+    }
+    let (lo, hi) = sound_id_digest(id)
+    slot.id_lo == lo && slot.id_hi == hi
+}
+
+priv fn find_extra_scene_slot(d: Demand, canvas_id: str) -> Option<u64> {
+    if canvas_id.is_empty() || canvas_id == "main" { return .None }
+    let limit = std.num.min(d.extra_scene_count.to_u64(), MAX_EXTRA_CANVASES)
+    for i in 0..limit {
+        if canvas_demand_matches(d.extra_scenes[i], canvas_id) { return .Some(i) }
+    }
+    .None
+}
+
+/// Active uncovered scene index for `canvas_id` (`""` or `"main"` -> `d.scene`).
+/// Falls back to `d.vertical` for `"vertical"` when a caller built `Demand` directly.
+priv fn selected_canvas_scene(d: Demand, canvas_id: str) -> u64 {
+    if canvas_id.is_empty() || canvas_id == "main" { return d.scene }
+    if find_extra_scene_slot(d, canvas_id) is .Some(i) {
+        let slot = d.extra_scenes[i]
+        return if slot.follow_main { d.scene } else { slot.scene }
+    }
+    if canvas_id == "vertical" { d.vertical } else { d.scene }
+}
+
+/// Staged preview scene index for `canvas_id` (main's preview while linked).
+priv fn selected_canvas_preview(d: Demand, canvas_id: str) -> Option<u64> {
+    if canvas_id.is_empty() || canvas_id == "main" { return d.preview }
+    if find_extra_scene_slot(d, canvas_id) is .Some(i) {
+        let slot = d.extra_scenes[i]
+        return if slot.follow_main { d.preview } else { slot.preview }
+    }
+    if canvas_id == "vertical" { d.vertical_preview } else { d.preview }
+}
+
+/// Pin a cloned `Demand` to render `scene_idx` for an explicit scene, preview,
+/// or transition `before` pass on `canvas_id` (without touching Cover or epoch).
+priv fn set_demand_scene_override(mut d: Demand, canvas_id: str, scene_idx: u64) {
+    d.scene = scene_idx
+    d.vertical = scene_idx
+    if find_extra_scene_slot(d, canvas_id) is .Some(i) {
+        d.extra_scenes[i].scene = scene_idx
+        d.extra_scenes[i].follow_main = false
+    }
+}
+
+priv fn extra_scenes_changed(a: Demand, b: Demand) -> bool {
+    if a.extra_scene_count != b.extra_scene_count || a.vertical_preview != b.vertical_preview { return true }
+    let limit = std.num.min(a.extra_scene_count.to_u64(), MAX_EXTRA_CANVASES)
+    for i in 0..limit {
+        let x = a.extra_scenes[i]
+        let y = b.extra_scenes[i]
+        if x.assigned != y.assigned || x.follow_main != y.follow_main || x.scene != y.scene || x.preview != y.preview {
+            return true
+        }
+        if x.id_len != y.id_len || x.id != y.id || x.id_lo != y.id_lo || x.id_hi != y.id_hi {
+            return true
+        }
+    }
+    false
+}
+
+priv fn extra_canvas_uses_scene(setup: isocast.proto.Setup, d: Demand, idx: u64) -> bool {
+    if setup.canvases.is_empty() { return false }
+    if d.extra_scene_count == 0 {
+        return idx == d.vertical || d.vertical_preview == .Some(idx)
+    }
+    for c in setup.canvases {
+        if c.id.is_empty() || c.id == "main" { continue }
+        if selected_canvas_scene(d, c.id) == idx { return true }
+        if selected_canvas_preview(d, c.id) == .Some(idx) { return true }
+    }
+    false
+}
+
+priv fn extra_canvas_shows_source(setup: isocast.proto.Setup, d: Demand, id: str) -> bool {
+    if setup.canvases.is_empty() { return false }
+    if d.extra_scene_count == 0 {
+        return web_scene(setup, d.vertical, id, 0) ||
+            (d.vertical_preview is .Some(i) && web_scene(setup, i, id, 0))
+    }
+    for c in setup.canvases {
+        if c.id.is_empty() || c.id == "main" { continue }
+        if web_scene(setup, selected_canvas_scene(d, c.id), id, 0) { return true }
+        if selected_canvas_preview(d, c.id) is .Some(i) && web_scene(setup, i, id, 0) { return true }
+    }
+    false
+}
+
+priv fn push_extra_on_air_scenes(setup: isocast.proto.Setup, d: Demand, limit: u64, mut out: Vec<u64>) {
+    if setup.canvases.is_empty() { return }
+    if d.extra_scene_count == 0 {
+        if d.vertical < limit && !out.contains(d.vertical) { out.push(d.vertical) }
+        if d.vertical_preview is .Some(pv) && pv < limit && !out.contains(pv) { out.push(pv) }
+        return
+    }
+    for c in setup.canvases {
+        if c.id.is_empty() || c.id == "main" { continue }
+        let sc = selected_canvas_scene(d, c.id)
+        if sc < limit && !out.contains(sc) { out.push(sc) }
+        if selected_canvas_preview(d, c.id) is .Some(pv) && pv < limit && !out.contains(pv) { out.push(pv) }
+    }
+}
+
+priv fn extra_canvas_countdown_on_air(setup: isocast.proto.Setup, d: Demand, id: str) -> bool {
+    if setup.canvases.is_empty() { return false }
+    if d.extra_scene_count == 0 {
+        return (d.portrait || d.record) && d.vertical < setup.scenes.len() && web_scene(setup, d.vertical, id, 0)
+    }
+    if !d.portrait && !d.record { return false }
+    for c in setup.canvases {
+        if c.id.is_empty() || c.id == "main" { continue }
+        let sc = selected_canvas_scene(d, c.id)
+        if sc < setup.scenes.len() && web_scene(setup, sc, id, 0) { return true }
+    }
+    false
+}
+
+priv fn extra_scene_filter_drawn(setup: isocast.proto.Setup, d: Demand, scene_id: str) -> bool {
+    for c in setup.canvases {
+        if c.id.is_empty() || c.id == "main" { continue }
+        let sc = selected_canvas_scene(d, c.id)
+        if sc < setup.scenes.len() && sc != d.scene {
+            let seen = std.BTreeSet.new<str>()
+            if scene_shown_in(setup, sc, scene_id, mut seen) { return true }
+        }
+    }
+    false
+}
+
+priv fn empty_extra_scenes() -> [CanvasSceneDemand; 8] {
+    [CanvasSceneDemand {}, CanvasSceneDemand {}, CanvasSceneDemand {}, CanvasSceneDemand {},
+     CanvasSceneDemand {}, CanvasSceneDemand {}, CanvasSceneDemand {}, CanvasSceneDemand {}]
+}
+
+/// Synchronize main, vertical, and every extra canvas's scene/preview indices
+/// onto `s.demand`, keeping in-flight transitions on still-unlinked canvases.
+priv fn sync_canvas_scene_demand(mut s: Server) {
+    let setup = s.ctl.setup
+    s.demand.preview = if s.ctl.preview.is_empty() { .None } else { setup.scenes.find_index { row => row.id == s.ctl.preview } }
+    s.demand.scene = setup.scenes.find_index { row => row.id == s.ctl.scene } ?? 0
+    let old = s.demand.extra_scenes.clone()
+    let old_count = std.num.min(s.demand.extra_scene_count.to_u64(), MAX_EXTRA_CANVASES)
+    let next = empty_extra_scenes()
+    let n = 0u64
+    let seen: Vec<str> = []
+    for c in setup.canvases {
+        if c.id.is_empty() || c.id == "main" || seen.contains(c.id) { continue }
+        if n >= MAX_EXTRA_CANVASES { break }
+        seen.push(c.id.clone())
+        let follow = isocast.control.canvas_follows_main(setup, c.id)
+        let entry = CanvasSceneDemand {}
+        set_canvas_demand_id(mut entry, c.id)
+        entry.follow_main = follow
+        if follow {
+            entry.scene = s.demand.scene
+            entry.preview = s.demand.preview
+        } else {
+            let sid = isocast.control.canvas_scene_of(s.ctl, c.id)
+            let pid = isocast.control.canvas_preview_of(s.ctl, c.id)
+            entry.scene = setup.scenes.find_index { row => row.id == sid } ?? s.demand.scene
+            entry.preview = if pid.is_empty() { .None } else { setup.scenes.find_index { row => row.id == pid } }
+            if !s.demand.covered {
+                for oi in 0..old_count {
+                    if canvas_demand_matches(old[oi], c.id) && !old[oi].follow_main {
+                        entry.moving = old[oi].moving
+                        entry.ease = old[oi].ease
+                        entry.stagger = old[oi].stagger
+                        entry.freeze_before = old[oi].freeze_before
+                        entry.changed = old[oi].changed
+                        entry.duration_ticks = old[oi].duration_ticks
+                        entry.tr = old[oi].tr.clone()
+                        break
+                    }
+                }
+            }
+        }
+        next[n] = entry
+        n += 1
+    }
+    s.demand.extra_scenes = next
+    s.demand.extra_scene_count = n.to_u8()
+    s.demand.vertical = if seen.contains("vertical") {
+        selected_canvas_scene(s.demand, "vertical")
+    } else { s.demand.scene }
+    s.demand.vertical_preview = if seen.contains("vertical") {
+        selected_canvas_preview(s.demand, "vertical")
+    } else { .None }
+}
+
+priv fn apply_extra_transition_demand(
+    mut d: Demand,
+    canvas: str,
+    transition: std.json.Value,
+    cfg: Settings,
+    scene_tick: i64,
+    probed: std.BTreeMap<str, i64>,
+) needs { Host } {
+    if canvas.is_empty() || canvas == "main" { return }
+    let idx_opt = find_extra_scene_slot(d, canvas)
+    let idx = match idx_opt {
+        .Some(i) => i,
+        .None => {
+            let n = d.extra_scene_count.to_u64()
+            if n >= MAX_EXTRA_CANVASES { return }
+            let slot = CanvasSceneDemand {}
+            set_canvas_demand_id(mut slot, canvas)
+            slot.follow_main = false
+            d.extra_scenes[n] = slot
+            d.extra_scene_count = (n + 1).to_u8()
+            n
+        },
+    }
+    let (spec, ms) = if d.covered { (TransitionSpec {}, 0u64) } else { parse_transition_spec(transition, cfg, probed) }
+    d.extra_scenes[idx].follow_main = false
+    d.extra_scenes[idx].changed = if scene_tick > 0 { scene_tick } else { ticks() }
+    d.extra_scenes[idx].duration_ticks = (mediatime.TICKS_PER_SEC / 1000).to_i64() * ms.to_i64()
+    d.extra_scenes[idx].moving = spec.kind == TR_MOVE
+    d.extra_scenes[idx].ease = spec.easing
+    d.extra_scenes[idx].stagger = (std.num.min(60000u64, isocast.proto.number(transition, "stagger_ms", 0)) * 141120).to_i64()
+    d.extra_scenes[idx].freeze_before = !d.covered && isocast.proto.flag(transition, "freeze_before", false)
+    d.extra_scenes[idx].tr = spec
+}
+
+priv fn clear_extra_transition_demands(mut d: Demand) {
+    let limit = std.num.min(d.extra_scene_count.to_u64(), MAX_EXTRA_CANVASES)
+    for i in 0..limit {
+        d.extra_scenes[i].tr = TransitionSpec {}
+        d.extra_scenes[i].duration_ticks = 0
+        d.extra_scenes[i].moving = false
+        d.extra_scenes[i].freeze_before = false
+    }
+}
+
+priv fn snapshot_extra_scene_ids(setup: isocast.proto.Setup, d: Demand) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if d.extra_scene_count == 0 { return out }
+    for c in setup.canvases {
+        if c.id.is_empty() || c.id == "main" { continue }
+        if find_extra_scene_slot(d, c.id) is .Some(i) && !d.extra_scenes[i].follow_main {
+            out.push((c.id.clone(), scene_id_at(setup, d.extra_scenes[i].scene)))
+        }
+    }
+    out
+}
+
+/// Delay a recorded extra-canvas switch whose `changed` tick is still ahead of
+/// `due`, keeping its manifest timestamp aligned with the rendered frame.
+priv fn hold_delayed_extra_scenes(
+    mut d: Demand,
+    previous: Demand,
+    prev_ids: [(str, str)],
+    setup: isocast.proto.Setup,
+    setup_applied: bool,
+    slot: i64,
+    due: i64,
+) {
+    if d.covered || slot == 0 || !previous.running || d.epoch != previous.epoch { return }
+    let limit = std.num.min(d.extra_scene_count.to_u64(), MAX_EXTRA_CANVASES)
+    for i in 0..limit {
+        let cur = d.extra_scenes[i]
+        if !cur.assigned { continue }
+        if cur.follow_main {
+            d.extra_scenes[i].scene = d.scene
+            continue
+        }
+        if cur.changed <= due { continue }
+        let cid = ""
+        for c in setup.canvases {
+            if !c.id.is_empty() && canvas_demand_matches(cur, c.id) { cid = c.id.clone(); break }
+        }
+        if cid.is_empty() { continue }
+        let .Some(pi) = find_extra_scene_slot(previous, cid) else { continue }
+        let prev = previous.extra_scenes[pi]
+        if prev.follow_main { continue }
+        let held: Option<u64> = if setup_applied {
+            let old_id = ""
+            for pair in prev_ids { if pair.0 == cid { old_id = pair.1.clone(); break } }
+            if old_id.is_empty() { .None } else { setup.scenes.find_index { sc => sc.id == old_id } }
+        } else if prev.scene < setup.scenes.len() {
+            .Some(prev.scene)
+        } else { .None }
+        if held is .Some(idx) {
+            d.extra_scenes[i].scene = idx
+            d.extra_scenes[i].changed = prev.changed
+            d.extra_scenes[i].duration_ticks = prev.duration_ticks
+            d.extra_scenes[i].moving = prev.moving
+            d.extra_scenes[i].ease = prev.ease
+            d.extra_scenes[i].stagger = prev.stagger
+            d.extra_scenes[i].freeze_before = prev.freeze_before
+            d.extra_scenes[i].tr = prev.tr.clone()
+            if cid == "vertical" { d.vertical = idx }
+        }
+    }
+    if find_extra_scene_slot(d, "vertical") is .Some(vi) && d.extra_scenes[vi].follow_main {
+        d.vertical = d.scene
+    }
+}
+
+// --- Media-thread per-canvas transition state ---
+
+priv struct EffectiveCanvasTr {
+    scene: u64 = 0,
+    follow_main: bool = true,
+    moving: bool = false,
+    ease: layout.Easing = .Linear,
+    stagger: i64 = 0,
+    freeze_before: bool = false,
+    changed: i64 = 0,
+    duration_ticks: i64 = 0,
+    tr: TransitionSpec = TransitionSpec {},
+}
+
+priv fn effective_canvas_tr(d: Demand, canvas_id: str) -> EffectiveCanvasTr {
+    if find_extra_scene_slot(d, canvas_id) is .Some(i) {
+        let s = d.extra_scenes[i]
+        if !s.follow_main {
+            return EffectiveCanvasTr {
+                scene: s.scene, follow_main: false, moving: s.moving, ease: s.ease,
+                stagger: s.stagger, freeze_before: s.freeze_before,
+                changed: s.changed, duration_ticks: s.duration_ticks, tr: s.tr.clone(),
+            }
+        }
+    } else if canvas_id == "vertical" && d.extra_scene_count == 0 {
+        return EffectiveCanvasTr { scene: d.vertical, follow_main: false }
+    }
+    EffectiveCanvasTr {
+        scene: d.scene, follow_main: true, moving: d.moving, ease: d.ease,
+        stagger: d.stagger, freeze_before: d.freeze_before,
+        changed: d.changed, duration_ticks: d.duration_ticks, tr: d.tr.clone(),
+    }
+}
+
+priv struct ExtraTransitionSlot {
+    id: str = "",
+    st: TransitionState = TransitionState {},
+    was_following: bool = true,
+    cached: Option<compositor.Scene> = .None,
+}
+
+@derive(std.Default)
+priv struct TickTransitionMedia {
+    wipes: Vec<(str, Option<frame.SurfaceDesc>)> = [],
+    stingers: Vec<(str, i64, Option<frame.SurfaceDesc>)> = [],
+}
+
+priv struct ExtraTransitions {
+    slots: Vec<ExtraTransitionSlot> = [],
+    tick_media: TickTransitionMedia = TickTransitionMedia {},
+}
+
+priv fn extra_transitions_new() -> ExtraTransitions {
+    let slots: Vec<ExtraTransitionSlot> = []
+    for i in 0..MAX_EXTRA_CANVASES {
+        let st = TransitionState { canvas_bank: (EXTRA_TRANSITION_BANK_BASE + i.to_u16()) }
+        slots.push(ExtraTransitionSlot { st })
+    }
+    ExtraTransitions { slots }
+}
+
+priv fn extra_transitions_active(et: ExtraTransitions) -> bool {
+    et.slots.any { s => s.st.was_active || s.st.canvases_allocated }
+}
+
+priv fn release_extra_transitions(mut et: ExtraTransitions) needs { Surfaces } {
+    et.tick_media.wipes.clear()
+    et.tick_media.stingers.clear()
+    for i in 0..et.slots.len() {
+        free_transition_canvases(mut et.slots[i].st)
+        et.slots[i].cached = .None
+        et.slots[i].id = ""
+    }
+}
+
+priv fn remap_extra_transitions(mut et: ExtraTransitions, old_scenes: Vec<isocast.proto.Scene>, new_scenes: Vec<isocast.proto.Scene>)
+    needs { Surfaces } {
+    for i in 0..et.slots.len() {
+        if et.slots[i].id.is_empty() { continue }
+        et.slots[i].cached = .None
+        let _ = remap_transitions(mut et.slots[i].st, old_scenes, new_scenes)
+    }
+}
+
+priv fn find_or_bind_extra_slot(mut et: ExtraTransitions, canvas_id: str) -> Option<u64> {
+    for i in 0..et.slots.len() {
+        if et.slots[i].id == canvas_id { return .Some(i) }
+    }
+    for i in 0..et.slots.len() {
+        if et.slots[i].id.is_empty() {
+            let bank = et.slots[i].st.canvas_bank
+            et.slots[i].id = canvas_id.clone()
+            et.slots[i].st = TransitionState { canvas_bank: bank }
+            et.slots[i].was_following = true
+            et.slots[i].cached = .None
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn slot_dur_ticks(st: TransitionState, eff: EffectiveCanvasTr) -> i64 {
+    if eff.duration_ticks > 0 { return eff.duration_ticks }
+    if eff.tr.kind == TR_STINGER && eff.tr.probe_pending && st.probed_began == eff.changed && st.probed_dur_ticks > 0 {
+        return st.probed_dur_ticks
+    }
+    0
+}
+
+priv fn slot_maybe_active(st: TransitionState, eff: EffectiveCanvasTr, due: i64) -> bool {
+    if !st.has_shown || eff.tr.kind == TR_CUT || eff.changed == st.cut_changed { return false }
+    let dur = slot_dur_ticks(st, eff)
+    if dur == 0 {
+        let max_ticks = (mediatime.TICKS_PER_SEC / 1000).to_i64() * MAX_STINGER_MS.to_i64()
+        return eff.tr.kind == TR_STINGER && eff.tr.probe_pending && due - eff.changed < max_ticks
+    }
+    due - eff.changed < dur
+}
+
+/// Clear per-tick caches, drop removed canvases, enforce Cover/epoch hard cuts,
+/// and advance steady-state `shown_scene` even for canvases not drawn every tick.
+priv fn begin_extra_transitions_tick(mut et: ExtraTransitions, setup: isocast.proto.Setup, d: Demand, due: i64)
+    needs { Surfaces } {
+    et.tick_media.wipes.clear()
+    et.tick_media.stingers.clear()
+    for i in 0..et.slots.len() {
+        et.slots[i].cached = .None
+        let cid = et.slots[i].id
+        if cid.is_empty() { continue }
+        if !(setup.canvases.any { c => c.id == cid }) {
+            let bank = et.slots[i].st.canvas_bank
+            free_transition_canvases(mut et.slots[i].st)
+            et.slots[i].st = TransitionState { canvas_bank: bank }
+            et.slots[i].id = ""
+        }
+    }
+    for c in setup.canvases {
+        if c.id.is_empty() || c.id == "main" { continue }
+        let .Some(i) = find_or_bind_extra_slot(mut et, c.id) else { continue }
+        let eff = effective_canvas_tr(d, c.id)
+        let link_flipped = et.slots[i].st.has_shown && et.slots[i].was_following != eff.follow_main
+        et.slots[i].was_following = eff.follow_main
+        if d.covered || et.slots[i].st.epoch != d.epoch || !et.slots[i].st.has_shown || link_flipped {
+            reset_transitions(mut et.slots[i].st, eff.scene, d.epoch, eff.changed)
+            continue
+        }
+        if !slot_maybe_active(et.slots[i].st, eff, due) {
+            if et.slots[i].st.canvases_allocated { free_transition_canvases(mut et.slots[i].st) }
+            et.slots[i].st.was_active = false
+            et.slots[i].st.frozen_began = -1
+            et.slots[i].st.shown_scene = eff.scene
+            et.slots[i].st.has_shown = true
+        }
+    }
+}
+
+priv fn extra_canvas_wants_transition(et: ExtraTransitions, d: Demand, canvas_id: str, due: i64) -> bool {
+    if d.covered || canvas_id.is_empty() || canvas_id == "main" { return false }
+    for i in 0..et.slots.len() {
+        if et.slots[i].id == canvas_id {
+            if et.slots[i].st.epoch != d.epoch { return false }
+            return slot_maybe_active(et.slots[i].st, effective_canvas_tr(d, canvas_id), due)
+        }
+    }
+    false
+}
+
+priv fn extra_stagger_window(index: u64, count: u64, duration: i64, stagger: i64) -> (i64, i64) {
+    let dur = std.num.max(0i64, duration)
+    if stagger <= 0 || count <= 1 || dur == 0 { return (0, dur) }
+    let idx = std.num.min(index, count - 1).to_i64()
+    let last = (count - 1).to_i64()
+    let min_dur = std.num.clamp(dur, 1i64, EXTRA_MIN_STAGGER_TICKS)
+    let max_span = std.num.max(0i64, dur - min_dur)
+    let raw_span = last.saturating_mul(stagger)
+    if raw_span <= max_span {
+        (idx.saturating_mul(stagger), std.num.max(1i64, dur - raw_span))
+    } else {
+        let delay = ((idx.to_f64() * max_span.to_f64()) / last.to_f64()).floor().to_i64()
+        (std.num.clamp(delay, 0i64, max_span), min_dur)
+    }
+}
+
+priv fn extra_item_key(raw_items: [std.json.Value], idx: u64, item: isocast.proto.Item) -> str {
+    if idx < raw_items.len() {
+        let rid = isocast.proto.text(raw_items[idx], "id", "")
+        if !rid.is_empty() && rid.len() <= isocast.proto.MAX_ID_BYTES { return rid }
+    }
+    if !item.source.is_empty() { return item.source.clone() }
+    if !item.scene.is_empty() { return "scene:${item.scene}" }
+    ""
+}
+
+priv fn project_item_to_canvas(item: isocast.proto.Item, from_c: isocast.proto.Canvas, to_w: u32, to_h: u32) -> isocast.proto.Item {
+    let out = item.clone()
+    if from_c.width == 0 || from_c.height == 0 || (from_c.width == to_w && from_c.height == to_h) { return out }
+    let scale = std.num.min(to_w.to_f64() / from_c.width.to_f64(), to_h.to_f64() / from_c.height.to_f64())
+    let ox = (to_w.to_f64() - from_c.width.to_f64() * scale) * 0.5
+    let oy = (to_h.to_f64() - from_c.height.to_f64() * scale) * 0.5
+    out.x = ox + item.x * scale
+    out.y = oy + item.y * scale
+    out.w = item.w * scale
+    out.h = item.h * scale
+    out
+}
+
+priv fn extra_scene_layout_spec(setup: isocast.proto.Setup, scene_idx: u64, canvas: isocast.proto.Canvas)
+    -> (str, isocast.proto.Canvas, Vec<std.json.Value>) {
+    let raw_scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
+    if extra_layout_raw(setup, scene_idx, canvas.id) is .Some(lay) {
+        return (canvas.id.clone(), canvas.clone(), isocast.proto.items(isocast.proto.get(lay, "items")))
+    }
+    let raw_sc = if scene_idx < raw_scenes.len() { raw_scenes[scene_idx].clone() } else { std.json.Value.Null }
+    let raw_items = isocast.proto.items(isocast.proto.get(raw_sc, "items"))
+    if scene_idx < raw_scenes.len() && scene_has_css_layout(raw_sc) {
+        (canvas.id.clone(), canvas.clone(), raw_items)
+    } else {
+        ("", setup.canvas.clone(), raw_items)
+    }
+}
+
+priv fn compose_extra_move(
+    mut gpu: compositor.Engine,
+    caps: compositor.BackendCaps,
+    mut off: OffscreenPool,
+    mut lcache: LayoutCache,
+    lctx: LayoutCtx,
+    setup: isocast.proto.Setup,
+    d: Demand,
+    canvas: isocast.proto.Canvas,
+    from_idx: u64,
+    to_idx: u64,
+    eff: EffectiveCanvasTr,
+    elapsed_ticks: i64,
+    dur_ticks: i64,
+    index: u64,
+    view: View,
+    live: Vec<LivePicture>,
+    clips: Vec<Clip>,
+    mut screen: StandIn,
+    max_layers: u64,
+) -> compositor.Scene needs { Host, Surfaces, compositor.Compositor, typeset.Typeset } {
+    let w = canvas.width
+    let h = canvas.height
+    let (from_name, from_c, from_raw) = extra_scene_layout_spec(setup, from_idx, canvas)
+    let (to_name, to_c, to_raw) = extra_scene_layout_spec(setup, to_idx, canvas)
+    let (from_items, _, _, _, _, _) = resolve_scene_items_and_nodes(mut lcache, lctx, setup, d, from_idx, from_name, from_c, false, false)
+    let (to_items, _, _, _, _, _) = resolve_scene_items_and_nodes(mut lcache, lctx, setup, d, to_idx, to_name, to_c, false, false)
+    let from_keys: Vec<str> = []
+    let from_proj: Vec<isocast.proto.Item> = []
+    let from_use_raw = from_raw.len() == from_items.len()
+    for i in 0..from_items.len() {
+        let k = if from_use_raw { extra_item_key(from_raw.view_of(), i, from_items[i]) }
+            else { extra_item_key([], 0, from_items[i]) }
+        from_keys.push(k)
+        from_proj.push(project_item_to_canvas(from_items[i], from_c, w, h))
+    }
+    let to_use_raw = to_raw.len() == to_items.len()
+    let matched_from: Vec<bool> = [false for _ in 0..from_items.len()]
+    let blended: Vec<isocast.proto.Item> = []
+    let count = to_items.len()
+    let el = std.num.max(0i64, elapsed_ticks)
+    let global_p = std.num.clamp(el.to_f64() / dur_ticks.to_f64(), 0.0, 1.0).to_f32()
+    let global_u = eff.ease.sample(global_p).clamp(0.0, 1.0).to_f64()
+    for i in 0..count {
+        let dst = project_item_to_canvas(to_items[i], to_c, w, h)
+        let key = if to_use_raw { extra_item_key(to_raw.view_of(), i, to_items[i]) }
+            else { extra_item_key([], 0, to_items[i]) }
+        let (delay, item_dur) = extra_stagger_window(i, count, dur_ticks, eff.stagger)
+        let local_p = if el <= delay { 0.0f32 } else { std.num.clamp((el - delay).to_f64() / item_dur.to_f64(), 0.0, 1.0).to_f32() }
+        let u = eff.ease.sample(local_p).to_f64()
+        let u_op = std.num.clamp(u, 0.0, 1.0)
+        let hit: Option<u64> = .None
+        if !key.is_empty() {
+            for fi in 0..from_keys.len() {
+                if !matched_from[fi] && from_keys[fi] == key { hit = .Some(fi); break }
+            }
+        }
+        let to_op = if dst.visible { dst.opacity } else { 0.0 }
+        if hit is .Some(fi) {
+            matched_from[fi] = true
+            let src = from_proj[fi]
+            let from_op = if src.visible { src.opacity } else { 0.0 }
+            dst.x = src.x + (dst.x - src.x) * u
+            dst.y = src.y + (dst.y - src.y) * u
+            dst.w = std.num.max(0.0, src.w + (dst.w - src.w) * u)
+            dst.h = std.num.max(0.0, src.h + (dst.h - src.h) * u)
+            dst.opacity = std.num.clamp(from_op + (to_op - from_op) * u_op, 0.0, 1.0)
+            dst.visible = dst.opacity > 0.0
+        } else {
+            dst.opacity = std.num.clamp(to_op * u_op, 0.0, 1.0)
+            dst.visible = dst.opacity > 0.0
+        }
+        blended.push(dst)
+    }
+    let all_items: Vec<isocast.proto.Item> = []
+    for fi in 0..from_proj.len() {
+        if matched_from[fi] || !from_proj[fi].visible { continue }
+        let leaving = from_proj[fi].clone()
+        leaving.opacity = std.num.clamp(leaving.opacity * (1.0 - global_u), 0.0, 1.0)
+        leaving.visible = leaving.opacity > 0.0
+        if leaving.visible { all_items.push(leaving) }
+    }
+    for it in blended { all_items.push(it.clone()) }
+    let sc_filters = if to_idx < setup.scenes.len() { setup.scenes[to_idx].filters } else { std.json.Value.Null }
+    let has_sc_filters = has_enabled_scene_filters(sc_filters)
+    let work = compositor.Scene.new(w, h, d.epoch)
+    work.time_ns = view.time_ns
+    if has_sc_filters { work.background = compositor.Rgba.transparent() }
+    off.visits = 0
+    let draw_view = View { width: w, height: h, temporal_feed: temporal_feed_id(view), ..view.clone() }
+    let has_to_extra = to_idx < setup.scenes.len() && extra_layout_raw(setup, to_idx, canvas.id).is_some()
+    let roots: Vec<ActiveScene> = if to_idx < setup.scenes.len() {
+        [ActiveScene { id: setup.scenes[to_idx].id.clone(), canvas: if has_to_extra { canvas.id.clone() } else { "" } }]
+    } else { [] }
+    let status = ResolveStatus {}
+    draw_items_resolved(
+        mut gpu, caps, mut off, mut lcache, lctx, mut work, setup, d, all_items, canvas,
+        index, live, clips, to_idx, canvas.id, draw_view, .Live, max_layers, [], roots.view_of(), 0, 0, mut status,
+    )
+    if work.truncated_layers > 0 { work.layers.clear() }
+    let sview = View { width: w, height: h, canvas: canvas.id.clone() }
+    screens(mut screen, mut work, d, setup, sview, false)
+    if !has_sc_filters || to_idx >= setup.scenes.len() {
+        if !view.still { work.active_delays = .Some(active_delay_ids_for(setup, work, off.covered || d.covered, off.cover_delay_gen)) }
+        return work
+    }
+    let out = compositor.Scene.new(w, h, d.epoch)
+    out.time_ns = view.time_ns
+    if w == 0 || h == 0 || too_large([w, h]) { return out }
+    let fmt = if setup.canvas.bit_depth > 8 && caps.supports_fp16 { frame.PixelFormat.Rgba16Float } else { frame.PixelFormat.Bgra8 }
+    let .Some(surf) = render_into_offscreen(mut gpu, caps, mut off, mut work, w, h, fmt, false) else { return out }
+    let flayer = compositor.Layer.surface(1, surf, compositor.Rect.full(w, h), 1)
+    flayer.premultiplied = true
+    let sid = setup.scenes[to_idx].id
+    let sc_time = scene_view_time(setup, sid, index, draw_view)
+    let delay_dom = delay_domain_of(.Live, d.covered)
+    scene_filters_ctx(mut flayer, sid, canvas.id, delay_dom, if delay_dom == .Covered { off.cover_delay_gen } else { 0u64 }, sc_filters, [w, h], sc_time, draw_view, clips.view_of())
+    if flayer.visible { out.layers.push(flayer) }
+    if !view.still { out.active_delays = .Some(active_delay_ids_for(setup, out, off.covered || d.covered, off.cover_delay_gen)) }
+    out
+}
+
+// Return a still-bound descriptor for baking an interrupted prior transition.
+// Static wipe images adopt the slot's current token if rebound earlier this tick;
+// stingers are dropped if their prior token was already unbound.
+priv fn live_prev_media(media_pool: TransitionState, prev_spec: TransitionSpec,
+    prev: Option<frame.SurfaceDesc>, epoch: u64) -> Option<frame.SurfaceDesc> {
+    let .Some(desc) = prev else { return .None }
+    if desc.epoch != epoch { return .None }
+    let file_path = spec_file(prev_spec)
+    if prev_spec.kind == TR_LUMA_WIPE {
+        if file_path.is_empty() { return .None }
+        for w in media_pool.wipes {
+            if w.bound && w.path == file_path && w.bound_token is .Some(tok) {
+                let out = desc.clone()
+                out.token = tok
+                return .Some(out)
+            }
+        }
+        return .None
+    }
+    if prev_spec.kind == TR_STINGER {
+        for s in media_pool.stingers {
+            if s.open && s.bound == .Some(desc.token) { return .Some(desc.clone()) }
+        }
+        return .None
+    }
+    .Some(desc.clone())
+}
+
+priv fn decode_extra_transition_media(
+    mut media_pool: TransitionState,
+    mut tick_media: TickTransitionMedia,
+    b: Bridge,
+    eff: EffectiveCanvasTr,
+    probed_began: i64,
+    mut slot_wipe_waited: i64,
+    fps: u32,
+    due: i64,
+    epoch: u64,
+) -> Option<frame.SurfaceDesc> needs { Host, Surfaces } {
+    let file_path = spec_file(eff.tr)
+    if file_path.is_empty() { return .None }
+    if eff.tr.kind != TR_LUMA_WIPE && eff.tr.kind != TR_STINGER { return .None }
+    if eff.tr.kind == TR_LUMA_WIPE {
+        // Wipe images are static: reuse main's live token at any changed tick
+        // so Host.still_bind never unbinds a token already queued in main's scene.
+        if media_pool.was_active && media_pool.prev_spec.kind == TR_LUMA_WIPE &&
+           media_pool.active_wipe_path == file_path && media_pool.prev_media_desc.is_some() {
+            return media_pool.prev_media_desc.clone()
+        }
+        for (p, d) in tick_media.wipes {
+            if p == file_path { return d.clone() }
+        }
+    } else {
+        // Reuse main's stinger frame on the same switch; never rewind or unbind
+        // a stinger slot that main or another extra canvas is using this tick.
+        if media_pool.was_active && media_pool.active_stinger_path == file_path {
+            if media_pool.began == eff.changed && media_pool.prev_spec.kind == TR_STINGER {
+                return media_pool.prev_media_desc.clone()
+            }
+            return .None
+        }
+        for (p, began, d) in tick_media.stingers {
+            if p == file_path {
+                return if began == eff.changed { d.clone() } else { .None }
+            }
+        }
+    }
+    let saved_slot = media_pool.active_stinger_slot
+    let saved_audio = media_pool.active_stinger_audio
+    let saved_spath = media_pool.active_stinger_path.clone()
+    let saved_wpath = media_pool.active_wipe_path.clone()
+    let saved_began = media_pool.began
+    let saved_waited = media_pool.wipe_waited
+    media_pool.began = eff.changed
+    media_pool.wipe_waited = slot_wipe_waited
+    let desc = if eff.tr.kind == TR_LUMA_WIPE {
+        media_pool.pinned_wipes = [p.clone() for (p, _) in tick_media.wipes]
+        let out = decode_transition_wipe(mut media_pool, b, file_path, epoch)
+        media_pool.pinned_wipes.clear()
+        slot_wipe_waited = media_pool.wipe_waited
+        tick_media.wipes.push((file_path.clone(), out.clone()))
+        out
+    } else {
+        media_pool.pinned_stingers = [p.clone() for (p, _, _) in tick_media.stingers]
+        let stinger_slot = elapsed_slots(fps, due, eff.changed)
+        let out = decode_transition_stinger_with(mut media_pool, b, file_path, stinger_slot, fps, epoch, probed_began != eff.changed)
+        media_pool.pinned_stingers.clear()
+        tick_media.stingers.push((file_path.clone(), eff.changed, out.clone()))
+        out
+    }
+    media_pool.active_stinger_slot = saved_slot
+    media_pool.active_stinger_audio = saved_audio
+    media_pool.active_stinger_path = saved_spath
+    media_pool.active_wipe_path = saved_wpath
+    media_pool.began = saved_began
+    media_pool.wipe_waited = saved_waited
+    desc
+}
+
+priv fn render_extra_slot(
+    mut slot: ExtraTransitionSlot,
+    mut tick_media: TickTransitionMedia,
+    mut gpu: compositor.Engine,
+    caps: compositor.BackendCaps,
+    b: Bridge,
+    mut media_pool: TransitionState,
+    mut off: OffscreenPool,
+    mut lcache: LayoutCache,
+    lctx: LayoutCtx,
+    setup: isocast.proto.Setup,
+    canvas: isocast.proto.Canvas,
+    d: Demand,
+    due: i64,
+    index: u64,
+    view: View,
+    live: Vec<LivePicture>,
+    clips: Vec<Clip>,
+    mut screen: StandIn,
+    max_layers: u64,
+) -> compositor.Scene needs { Host, Surfaces, compositor.Compositor, typeset.Typeset } {
+    let eff = effective_canvas_tr(d, canvas.id)
+    if d.covered || slot.st.epoch != d.epoch {
+        reset_transitions(mut slot.st, eff.scene, d.epoch, eff.changed)
+        slot.cached = .None
+        if d.covered {
+            return compose_resolved(mut gpu, caps, mut off, mut lcache, lctx, setup, d, index, view,
+                [], clips, .None, mut screen, .Draw, false, .Live, max_layers)
+        }
+        return compose_resolved(mut gpu, caps, mut off, mut lcache, lctx, setup, d, index, view,
+            live, clips, .None, mut screen, .Draw, false, .Live, max_layers)
+    }
+    if slot.cached is .Some(prev_scene) { return prev_scene.clone() }
+
+    let dur_ticks = slot_dur_ticks(slot.st, eff)
+    if eff.tr.kind == TR_STINGER && eff.tr.probe_pending && dur_ticks == 0 && eff.changed != slot.st.cut_changed && slot.st.has_shown {
+        let fpath = spec_file(eff.tr)
+        if wait_for_stinger_probe(mut media_pool, b, fpath) is .Some(ms) {
+            slot.st.probed_began = eff.changed
+            slot.st.probed_dur_ticks = (mediatime.TICKS_PER_SEC / 1000).to_i64() * ms.to_i64()
+            dur_ticks = slot.st.probed_dur_ticks
+        } else {
+            slot.st.cut_changed = eff.changed
+        }
+    }
+
+    let elapsed_ticks = due - eff.changed
+    let active = slot.st.has_shown && eff.tr.kind != TR_CUT && eff.changed != slot.st.cut_changed &&
+        dur_ticks > 0 && elapsed_ticks < dur_ticks
+    if !active {
+        if slot.st.canvases_allocated { free_transition_canvases(mut slot.st) }
+        slot.st.was_active = false
+        slot.st.frozen_began = -1
+        slot.st.shown_scene = eff.scene
+        slot.st.has_shown = true
+        return compose_resolved(mut gpu, caps, mut off, mut lcache, lctx, setup, d, index, view,
+            live, clips, .None, mut screen, .Draw, false, .Live, max_layers)
+    }
+
+    let w = if canvas.width > 0 { canvas.width } else { view.width }
+    let h = if canvas.height > 0 { canvas.height } else { view.height }
+    let cview = View { width: w, height: h, ..view.clone() }
+
+    if eff.moving {
+        if slot.st.canvases_allocated { free_transition_canvases(mut slot.st) }
+        if !slot.st.was_active || slot.st.began != eff.changed {
+            slot.st.from_scene = slot.st.shown_scene
+            slot.st.began = eff.changed
+        }
+        slot.st.was_active = true
+        slot.st.shown_scene = eff.scene
+        let moved = compose_extra_move(mut gpu, caps, mut off, mut lcache, lctx, setup, d, canvas,
+            slot.st.from_scene, eff.scene, eff, elapsed_ticks, dur_ticks, index, cview, live, clips, mut screen, max_layers)
+        slot.cached = .Some(moved.clone())
+        return moved
+    }
+
+    let bit_depth = std.num.max(canvas.bit_depth, setup.canvas.bit_depth)
+    let fmt = if bit_depth > 8 && caps.supports_fp16 { frame.PixelFormat.Rgba16Float } else { frame.PixelFormat.Bgra8 }
+    if !ensure_transition_canvases(mut slot.st, w, h, fmt) {
+        return compose_resolved(mut gpu, caps, mut off, mut lcache, lctx, setup, d, index, view,
+            live, clips, .None, mut screen, .Draw, false, .Live, max_layers)
+    }
+
+    let bank = slot.st.canvas_bank
+    let raw_p = std.num.clamp(elapsed_ticks.to_f64() / dur_ticks.to_f64(), 0.0, 1.0).to_f32()
+    if !slot.st.was_active || slot.st.began != eff.changed {
+        if slot.st.was_active && slot.st.before_desc is .Some(prev_b) && slot.st.after_desc is .Some(prev_a) {
+            let prev_media = live_prev_media(media_pool, slot.st.prev_spec, slot.st.prev_media_desc, d.epoch)
+            let baked = build_transition_scene(
+                setup, slot.st.prev_spec, slot.st.prev_progress, slot.st.prev_elapsed_ticks, slot.st.prev_duration_ticks,
+                w, h, d.epoch, prev_b, prev_a, prev_media,
+            )
+            if next_canvas_token_in(bank, slot.st.slot_scratch, .None, mut slot.st.active_scratch) is .Some(stok) {
+                if render_scene_into_slot(mut gpu, caps, mut baked, stok, w, h, fmt) is .Some(sdesc) {
+                    let sb = slot.st.slot_before; slot.st.slot_before = slot.st.slot_scratch; slot.st.slot_scratch = sb
+                    slot.st.active_before = true
+                    Surfaces.deactivate(prev_b.token) ?? ()
+                    slot.st.active_scratch = false
+                    slot.st.before_desc = .Some(sdesc)
+                    slot.st.frozen_began = eff.changed
+                } else {
+                    Surfaces.deactivate(stok) ?? ()
+                    slot.st.active_scratch = false
+                    slot.st.frozen_began = -1
+                }
+            } else {
+                slot.st.frozen_began = -1
+            }
+        } else {
+            slot.st.frozen_began = -1
+        }
+        slot.st.from_scene = slot.st.shown_scene
+        slot.st.began = eff.changed
+    }
+
+    let merged_delays: Vec<u64> = []
+    if slot.st.frozen_began != eff.changed || slot.st.before_desc.is_none() {
+        let before_d = d.clone()
+        set_demand_scene_override(mut before_d, canvas.id, slot.st.from_scene)
+        let before_scene = compose_resolved(mut gpu, caps, mut off, mut lcache, lctx, setup, before_d, index, cview,
+            live, clips, .None, mut screen, .Draw, false, .Live, max_layers)
+        if before_scene.active_delays is .Some(ds) {
+            for id in ds { if !merged_delays.contains(id) { merged_delays.push(id) } }
+        }
+        before_scene.active_delays = .None
+        before_scene.prune_temporal_feed = 0
+        before_scene.active_temporal_feeds = .None
+        let .Some(btok) = next_canvas_token_in(bank, slot.st.slot_before, slot.st.before_desc.clone(), mut slot.st.active_before) else {
+            slot.st.before_desc = .None
+            return compose_resolved(mut gpu, caps, mut off, mut lcache, lctx, setup, d, index, view,
+                live, clips, .None, mut screen, .Draw, false, .Live, max_layers)
+        }
+        let .Some(bdesc) = render_scene_into_slot(mut gpu, caps, mut before_scene, btok, w, h, fmt) else {
+            Surfaces.deactivate(btok) ?? ()
+            slot.st.active_before = false
+            slot.st.before_desc = .None
+            return compose_resolved(mut gpu, caps, mut off, mut lcache, lctx, setup, d, index, view,
+                live, clips, .None, mut screen, .Draw, false, .Live, max_layers)
+        }
+        slot.st.before_desc = .Some(bdesc)
+        if eff.freeze_before { slot.st.frozen_began = eff.changed }
+    }
+
+    let after_scene = compose_resolved(mut gpu, caps, mut off, mut lcache, lctx, setup, d, index, cview,
+        live, clips, .None, mut screen, .Draw, false, .Live, max_layers)
+    if after_scene.active_delays is .Some(ds) {
+        for id in ds { if !merged_delays.contains(id) { merged_delays.push(id) } }
+    }
+    after_scene.active_delays = .None
+    after_scene.prune_temporal_feed = 0
+    after_scene.active_temporal_feeds = .None
+    let .Some(atok) = next_canvas_token_in(bank, slot.st.slot_after, slot.st.after_desc.clone(), mut slot.st.active_after) else {
+        slot.st.after_desc = .None
+        return after_scene
+    }
+    let .Some(adesc) = render_scene_into_slot(mut gpu, caps, mut after_scene, atok, w, h, fmt) else {
+        Surfaces.deactivate(atok) ?? ()
+        slot.st.active_after = false
+        slot.st.after_desc = .None
+        return compose_resolved(mut gpu, caps, mut off, mut lcache, lctx, setup, d, index, view,
+            live, clips, .None, mut screen, .Draw, false, .Live, max_layers)
+    }
+    slot.st.after_desc = .Some(adesc)
+
+    let media_desc = decode_extra_transition_media(mut media_pool, mut tick_media, b, eff,
+        slot.st.probed_began, mut slot.st.wipe_waited, setup.canvas.fps, due, d.epoch)
+    slot.st.was_active = true
+    slot.st.shown_scene = eff.scene
+    slot.st.prev_spec = eff.tr.clone()
+    slot.st.prev_progress = raw_p
+    slot.st.prev_elapsed_ticks = std.num.max(0i64, elapsed_ticks)
+    slot.st.prev_duration_ticks = dur_ticks
+    slot.st.prev_media_desc = media_desc.clone()
+
+    let .Some(bdesc) = slot.st.before_desc else {
+        return compose_resolved(mut gpu, caps, mut off, mut lcache, lctx, setup, d, index, view, live, clips, .None, mut screen, .Draw, false, .Live, max_layers)
+    }
+    let .Some(adesc2) = slot.st.after_desc else {
+        return compose_resolved(mut gpu, caps, mut off, mut lcache, lctx, setup, d, index, view, live, clips, .None, mut screen, .Draw, false, .Live, max_layers)
+    }
+    let out_scene = build_transition_scene(
+        setup, eff.tr, raw_p, std.num.max(0i64, elapsed_ticks), dur_ticks,
+        w, h, d.epoch, bdesc, adesc2, media_desc,
+    )
+    out_scene.time_ns = view.time_ns
+    if !view.still && slot.st.frozen_began != eff.changed { out_scene.active_delays = .Some(merged_delays) }
+    slot.cached = .Some(out_scene.clone())
+    out_scene
+}
+
+/// Compose an extra canvas's program picture, honouring Cover, `follow_main`,
+/// and per-canvas transitions (cached once per tick across all sinks).
+priv fn extra_canvas_frame(
+    mut gpu: compositor.Engine,
+    caps: compositor.BackendCaps,
+    b: Bridge,
+    mut media_pool: TransitionState,
+    mut et: ExtraTransitions,
+    mut off: OffscreenPool,
+    mut lcache: LayoutCache,
+    lctx: LayoutCtx,
+    setup: isocast.proto.Setup,
+    d: Demand,
+    due: i64,
+    index: u64,
+    view: View,
+    live: Vec<LivePicture>,
+    clips: Vec<Clip>,
+    mut screen: StandIn,
+    max_layers: u64,
+) -> compositor.Scene needs { Host, Surfaces, compositor.Compositor, typeset.Typeset } {
+    if d.covered {
+        return compose_resolved(mut gpu, caps, mut off, mut lcache, lctx, setup, d, index, view,
+            [], clips, .None, mut screen, .Draw, false, .Live, max_layers)
+    }
+    let canvas = setup.canvas.clone()
+    canvas.id = view.canvas.clone()
+    canvas.width = view.width
+    canvas.height = view.height
+    for c in setup.canvases {
+        if c.id == view.canvas { canvas = c.clone(); break }
+    }
+    let .Some(si) = find_or_bind_extra_slot(mut et, view.canvas) else {
+        return compose_resolved(mut gpu, caps, mut off, mut lcache, lctx, setup, d, index, view,
+            live, clips, .None, mut screen, .Draw, false, .Live, max_layers)
+    }
+    let tm = std.mem.take(mut et.tick_media)
+    let out = render_extra_slot(mut et.slots[si], mut tm, mut gpu, caps, b, mut media_pool, mut off, mut lcache, lctx,
+        setup, canvas, d, due, index, view, live, clips, mut screen, max_layers)
+    et.tick_media = tm
+    out
+}
+
+// --- Cue canvas helpers ---
+
+priv fn on_air_on(c: isocast.control.Controller, canvas: str) -> str {
+    if c.cover.on { return isocast.proto.text(c.setup.cover, "scene", "") }
+    isocast.control.canvas_scene_of(c, if canvas.is_empty() { "main" } else { canvas })
+}
+
+priv fn parse_cue_canvas(setup: isocast.proto.Setup, args: std.json.Value, path: str, what: str)
+    -> str fails { isocast.proto.RpcError } {
+    let raw = isocast.proto.get(args, "canvas")
+    if raw.is_null() { return "main" }
+    let canvas = raw.as_str() ?? fail isocast.proto.invalid("$path.do.args.canvas: expected a canvas id")
+    if canvas == "main" { return "main" }
+    match try isocast.control.check_independent_canvas(setup, canvas, what) {
+        .Ok(_) => canvas.clone(),
+        .Err(e) => {
+            let detail = e.message.strip_prefix("canvas: ") ?? e.message
+            fail isocast.proto.RpcError { code: e.code, message: "$path.do.args.canvas: $detail" }
+        },
+    }
+}
+
+priv fn scene_shows_source_on(setup: isocast.proto.Setup, scene_id: str, canvas: str, source: str) -> bool {
+    if scene_id.is_empty() { return false }
+    let .Some(si) = (setup.scenes.find_index { sc => sc.id == scene_id }) else { return false }
+    if !canvas.is_empty() && canvas != "main" {
+        if extra_layout_raw(setup, si, canvas) is .Some(lay) {
+            return isocast.proto.items(isocast.proto.get(lay, "items")).any { it =>
+                isocast.proto.flag(it, "visible", true) && isocast.proto.text(it, "source", "") == source
+            }
+        }
+    }
+    setup.scenes[si].items.any { it => it.visible && it.source == source }
+}
+
+priv fn cue_countdown_scene(setup: isocast.proto.Setup, source: str, canvas: str) -> str {
+    let targets: Vec<str> = if !canvas.is_empty() {
+        [canvas.clone()]
+    } else {
+        let all: Vec<str> = ["main"]
+        for c in setup.canvases { if !c.id.is_empty() && !all.contains(c.id) { all.push(c.id.clone()) } }
+        all
+    }
+    for sc in setup.scenes {
+        if (targets.any { cid => scene_shows_source_on(setup, sc.id, cid, source) }) {
+            return sc.id.clone()
+        }
+    }
+    ""
+}
+
+priv fn cue_countdown_visible(c: isocast.control.Controller, source: str, canvas: str) -> bool {
+    if !canvas.is_empty() {
+        return scene_shows_source_on(c.setup, on_air_on(c, canvas), canvas, source)
+    }
+    if scene_shows_source_on(c.setup, on_air_on(c, "main"), "main", source) { return true }
+    for extra in c.setup.canvases {
+        if extra.id.is_empty() || extra.id == "main" { continue }
+        if scene_shows_source_on(c.setup, on_air_on(c, extra.id), extra.id, source) { return true }
+    }
+    false
+}
+
+// --- Crash-safe on-air.json persistence and restore (matching Rust on_air.rs) ---
+
+@derive(Copy, Eq)
+priv enum OnAirSettle { Settled, WaitingForEngine, Running }
+
+priv struct OnAirState {
+    path: str = "",
+    last_json: str = "",
+    settle: OnAirSettle = .Settled,
+    settle_at: u64 = 0,
+    stopped: bool = false,
+}
+
+priv fn on_air_path_for(os: str, source: str) -> str {
+    if source.is_empty() { return "" }
+    sidecar_for(os, source, "on-air.json") ?? ""
+}
+
+priv fn view_json(scene: str, preview: str) -> std.json.Value {
+    isocast.proto.object([
+        ("scene", if scene.is_empty() { std.json.Value.Null } else { isocast.proto.string(scene) }),
+        ("preview", if preview.is_empty() { std.json.Value.Null } else { isocast.proto.string(preview) }),
+    ])
+}
+
+priv fn encode_on_air(s: Server, unsettled: bool) -> str {
+    let col = if s.book.collection.is_empty() { std.json.Value.Null } else { isocast.proto.string(s.book.collection) }
+    let canvases = std.json.object()
+    let ids = std.BTreeSet.new<str>()
+    for (cid, follows) in isocast.control.canvas_links(s.ctl.setup) {
+        if !follows { let _ = ids.insert(cid.clone()) }
+    }
+    for cid in ids.to_vec_cloned() {
+        let sc = s.ctl.canvas_scenes.get_cloned(cid) ?? ""
+        let pv = s.ctl.canvas_previews.get_cloned(cid) ?? ""
+        canvases.push(cid, view_json(sc, pv))
+    }
+    isocast.proto.object([
+        ("collection", col),
+        ("main", view_json(s.ctl.scene, s.ctl.preview)),
+        ("canvases", canvases.finish()),
+        ("unsettled", isocast.proto.value(unsettled)),
+    ]).encode()
+}
+
+priv fn write_on_air_file(path: str, json: str) -> bool needs { Host, std.sys.Fs, mediaio.Storage } {
+    if path.is_empty() { return false }
+    let parent = std.path.parent_in(std.path.host_flavor(), path) ?? ""
+    if !parent.is_empty() && (try std.sys.Fs.make_dir_all(parent)).is_err() { return false }
+    // Atomic replacement without a disk barrier (for process crash recovery, matching Rust).
+    let nonce = random_text()
+    if nonce.is_empty() {
+        return (try atomic(path, json)).is_ok()
+    }
+    let tmp = "$path.$nonce.partial"
+    let fd = mediaio.Storage.open(tmp, .{ mode: .CreateNew, no_follow: true, file_mode: 0o600 }) ?? return false
+    let written = try mediaio.Storage.write_at(mut fd, 0, json)
+    let closed = try mediaio.Storage.close(move fd)
+    if written.is_err() || closed.is_err() || (try std.sys.Fs.rename(tmp, path)).is_err() {
+        std.sys.Fs.remove(tmp) ?? ()
+        return false
+    }
+    true
+}
+
+priv fn apply_on_air_doc(mut s: Server, doc: std.json.Value) -> bool {
+    if !doc.is_object() { return false }
+    let setup = s.ctl.setup.clone()
+    if setup.scenes.is_empty() { return false }
+    let saved_col_val = isocast.proto.get(doc, "collection")
+    let saved_col = if saved_col_val.is_null() { "" } else { saved_col_val.as_str() ?? return false }
+    if saved_col != s.book.collection { return false }
+    let main_view = isocast.proto.get(doc, "main")
+    if !main_view.is_object() { return false }
+    let main_sc_raw = isocast.proto.text(main_view, "scene", "")
+    let main_sc = if !main_sc_raw.is_empty() && (setup.scenes.any { sc => sc.id == main_sc_raw }) {
+        main_sc_raw
+    } else {
+        setup.scenes[0].id.clone()
+    }
+    let main_pv_val = isocast.proto.get(main_view, "preview")
+    let main_pv = if main_pv_val.as_str() is .Some(pid) && !pid.is_empty() {
+        if (setup.scenes.any { sc => sc.id == pid }) { pid.clone() } else { main_sc.clone() }
+    } else { "" }
+    s.ctl.scene = main_sc
+    s.ctl.preview = main_pv
+    let scratch = isocast.control.Outcome { reply: .Immediate("") }
+    isocast.control.sync_canvases(mut s.ctl, mut scratch, [], .ResetSilent)
+    if isocast.proto.get(doc, "canvases") is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let cid = keys.get(i)
+            if !isocast.control.valid_canvas_id(cid) { continue }
+            if isocast.control.canvas_link(setup, cid) != .Some(false) { continue }
+            let view = values.get(i)
+            if !view.is_object() { continue }
+            let want_sc = isocast.proto.text(view, "scene", "")
+            let scene = if !want_sc.is_empty() && (setup.scenes.any { sc => sc.id == want_sc }) {
+                want_sc
+            } else {
+                s.ctl.canvas_scenes.get_cloned(cid) ?? continue
+            }
+            let pv_val = isocast.proto.get(view, "preview")
+            let preview: Option<str> = if pv_val.as_str() is .Some(pid) && !pid.is_empty() {
+                .Some(if (setup.scenes.any { sc => sc.id == pid }) { pid.clone() } else { scene.clone() })
+            } else { .None }
+            isocast.control.set_canvas_scene_raw(mut s.ctl, cid, scene)
+            match preview {
+                .Some(pv) => s.ctl.canvas_previews.insert(cid.clone(), pv),
+                .None => { let _ = s.ctl.canvas_previews.remove(cid) },
+            }
+        }
+    }
+    true
+}
+
+priv fn restore_on_air_at(mut s: Server, path: str) -> str needs { Host, std.sys.Fs, mediaio.Storage } {
+    if path.is_empty() { return "" }
+    let note = ""
+    if read_regular_json(path, ON_AIR_MAX_BYTES) is .Some(kept) && kept.is_object() {
+        if isocast.proto.flag(kept, "unsettled", false) {
+            note = "isocastd: the engine crashed again soon after its scenes were put back; starting afresh"
+        } else {
+            let marked = assigned(kept, "unsettled", isocast.proto.value(true)).encode()
+            if !write_on_air_file(path, marked) {
+                note = "isocastd: $path: could not mark unsettled; starting afresh"
+            } else if apply_on_air_doc(mut s, kept) {
+                s.on_air.settle = .WaitingForEngine
+                s.on_air.settle_at = 0
+                s.on_air.last_json = marked
+                note = "isocastd: the last engine didn't stop as it should; \"${s.ctl.scene}\" is on air again"
+            }
+        }
+    }
+    s.on_air.path = path.clone()
+    s.on_air.stopped = false
+    save_on_air_if_changed(mut s)
+    note
+}
+
+priv fn restore_on_air(mut s: Server, source: str) needs { Host, std.sys.Fs, std.sys.Stdio, mediaio.Storage } {
+    let note = restore_on_air_at(mut s, on_air_path_for(s.cfg.os, source))
+    if !note.is_empty() { std.sys.Stdio.eprintln(redact.scrub(note)) }
+}
+
+priv fn save_on_air_if_changed(mut s: Server) needs { Host, std.sys.Fs, mediaio.Storage } {
+    if s.on_air.stopped || s.on_air.path.is_empty() { return }
+    let unsettled = !(s.on_air.settle is .Settled)
+    let json = encode_on_air(s, unsettled)
+    if json == s.on_air.last_json { return }
+    if write_on_air_file(s.on_air.path, json) {
+        s.on_air.last_json = json
+    }
+}
+
+priv fn on_air_engine_changed_at(mut s: Server, running: bool, now_ms: u64) needs { Host, std.sys.Fs, mediaio.Storage } {
+    if s.on_air.stopped || s.on_air.path.is_empty() { return }
+    let changed = false
+    match s.on_air.settle {
+        .WaitingForEngine => if running {
+            s.on_air.settle = .Running
+            s.on_air.settle_at = now_ms.saturating_add(ON_AIR_SETTLE_MS)
+            changed = true
+        },
+        .Running => if !running {
+            if s.on_air.settle_at > 0 && now_ms >= s.on_air.settle_at {
+                s.on_air.settle = .Settled
+            } else {
+                s.on_air.settle = .WaitingForEngine
+            }
+            s.on_air.settle_at = 0
+            changed = true
+        },
+        .Settled => {},
+    }
+    if changed { save_on_air_if_changed(mut s) }
+}
+
+priv fn on_air_engine_changed(mut s: Server, running: bool) needs { Host, std.sys.Fs, mediaio.Storage } {
+    on_air_engine_changed_at(mut s, running, micros() / 1000)
+}
+
+priv fn pump_on_air_at(mut s: Server, now_ms: u64) needs { Host, std.sys.Fs, mediaio.Storage } {
+    if s.on_air.stopped || s.on_air.path.is_empty() { return }
+    if s.on_air.settle is .Running && s.on_air.settle_at > 0 && now_ms >= s.on_air.settle_at {
+        s.on_air.settle = .Settled
+        s.on_air.settle_at = 0
+    }
+    save_on_air_if_changed(mut s)
+}
+
+priv fn pump_on_air(mut s: Server) needs { Host, std.sys.Fs, mediaio.Storage } {
+    pump_on_air_at(mut s, micros() / 1000)
+}
+
+priv fn is_ascii_hex(s: str) -> bool {
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if !(ch >= '0' && ch <= '9') && !(ch >= 'a' && ch <= 'f') && !(ch >= 'A' && ch <= 'F') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn remove_on_air_partials(path: str) needs { std.sys.Fs, mediaio.Storage } {
+    std.sys.Fs.remove("$path.partial") ?? ()
+    let flavor = std.path.host_flavor()
+    let parent = std.path.parent_in(flavor, path) ?? return
+    let name = std.path.file_name_in(flavor, path) ?? return
+    if parent.is_empty() || name.is_empty() { return }
+    let prefix = "$name."
+    let sep = if flavor is .Windows { "\\" } else { "/" }
+    let entries = mediaio.Storage.list_dir(parent) ?? return
+    for entry in entries {
+        let tail = entry.name.strip_prefix(prefix) ?? continue
+        let nonce = tail.strip_suffix(".partial") ?? continue
+        if nonce.len() == 48 && is_ascii_hex(nonce) {
+            let full = "$parent$sep${entry.name}"
+            if (std.sys.Fs.lstat(full) ?? continue).kind is .File {
+                std.sys.Fs.remove(full) ?? ()
+            }
+        }
+    }
+}
+
+priv fn stop_on_air(mut s: Server) needs { std.sys.Fs, mediaio.Storage } {
+    s.on_air.stopped = true
+    s.on_air.settle_at = 0
+    let path = std.mem.take(mut s.on_air.path)
+    if !path.is_empty() {
+        remove_on_air_partials(path)
+        std.sys.Fs.remove(path) ?? ()
+    }
+}
+
+// --- Inline tests ---
+
+priv fn three_canvas_json() -> str {
+    r##"{
+        "version": 1, "name": "Three",
+        "canvas": {"width": 320, "height": 180, "fps": 30},
+        "vertical": {"width": 180, "height": 320, "fps": 30, "follow_main": false},
+        "canvases": [
+            {"id": "square", "width": 200, "height": 200, "fps": 30, "follow_main": false},
+            {"id": "mirror", "width": 320, "height": 180, "fps": 30, "follow_main": true}
+        ],
+        "recording": {"folder": "/takes", "program": {"enabled": true, "encoder": {"codec": "h264"}}},
+        "sources": [
+            {"id": "red", "kind": "color", "color": "#ff0000", "width": 320, "height": 180},
+            {"id": "green", "kind": "color", "color": "#00ff00", "width": 320, "height": 180},
+            {"id": "blue", "kind": "color", "color": "#0000ff", "width": 320, "height": 180},
+            {"id": "safe-col", "kind": "color", "color": "#2040a0", "width": 320, "height": 180}
+        ],
+        "scenes": [
+            {"id": "s1", "name": "One", "items": [{"source": "red", "rect": {"x": 0, "y": 0, "width": 100, "height": 100}}]},
+            {"id": "s2", "name": "Two", "items": [{"source": "green"}]},
+            {"id": "s3", "name": "Three", "items": [{"source": "blue"}], "canvases": {"square": {"items": [{"source": "red", "rect": {"x": 100, "y": 50, "width": 80, "height": 80}}]}}},
+            {"id": "safe", "name": "Safe", "items": [{"source": "safe-col"}]}
+        ],
+        "cover": {"scene": "safe"}
+    }"##
+}
+
+test "on-air.json saves and restores every independent canvas, enforces double-crash guard and clears on clean stop" {
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled } {
+        std.sys.Fs.make_dir_all("/book")?
+        let path = "/book/setup.on-air.json"
+        let s1 = cover_test_server(three_canvas_json())?
+        let _ = restore_on_air_at(mut s1, path)
+        let person = isocast.proto.Caller.LocalPerson { by: "cli" }
+        let _ = isocast.control.handle_rpc(mut s1.ctl, person, isocast.proto.Request { method: "switch_scene", params: isocast.proto.parse_json(r#"{"scene":"s2"}"#)? }, 0, 0)
+        let _ = isocast.control.handle_rpc(mut s1.ctl, person, isocast.proto.Request { method: "switch_scene", params: isocast.proto.parse_json(r#"{"scene":"s3","canvas":"vertical"}"#)? }, 0, 0)
+        let _ = isocast.control.handle_rpc(mut s1.ctl, person, isocast.proto.Request { method: "switch_scene", params: isocast.proto.parse_json(r#"{"scene":"s1","canvas":"square"}"#)? }, 0, 0)
+        let _ = isocast.control.handle_rpc(mut s1.ctl, person, isocast.proto.Request { method: "preview", params: isocast.proto.parse_json(r#"{"scene":"s3","canvas":"square"}"#)? }, 0, 0)
+        sync_canvas_scene_demand(mut s1)
+        save_on_air_if_changed(mut s1)
+
+        // Linked canvas is omitted from on-air.json; independent canvases are saved.
+        // mediaio.Sim and MemFs are separate stores, so mirror the crash snapshot into MemFs.
+        let snap1 = mediaio.SimControl.crash_snapshot(path, [])?
+        std.sys.Fs.write(path, snap1)?
+        let saved = isocast.proto.parse_json(std.text.from_utf8_slice(snap1.view_of())?)?
+        assert isocast.proto.get(saved, "canvases").get_view("mirror").is_none()
+        assert isocast.proto.text(isocast.proto.get(isocast.proto.get(saved, "canvases"), "square"), "preview", "") == "s3"
+        assert !isocast.proto.flag(saved, "unsettled", true)
+
+        // Crash restart restores main, vertical, square (and square's preview), leaving mirror following main.
+        let s2 = cover_test_server(three_canvas_json())?
+        let _ = restore_on_air_at(mut s2, path)
+        sync_canvas_scene_demand(mut s2)
+        assert s2.ctl.scene == "s2"
+        assert isocast.control.canvas_scene_of(s2.ctl, "vertical") == "s3"
+        assert isocast.control.canvas_scene_of(s2.ctl, "square") == "s1"
+        assert isocast.control.canvas_preview_of(s2.ctl, "square") == "s3"
+        assert isocast.control.canvas_scene_of(s2.ctl, "mirror") == "s2"
+        assert selected_canvas_scene(s2.demand, "square") == 0 && selected_canvas_scene(s2.demand, "vertical") == 2
+        assert selected_canvas_preview(s2.demand, "square") == .Some(2u64)
+        assert s2.on_air.settle is .WaitingForEngine
+
+        // A second crash before the 30s settle sees unsettled=true and starts afresh.
+        let snap2 = mediaio.SimControl.crash_snapshot(path, [])?
+        std.sys.Fs.write(path, snap2)?
+        assert isocast.proto.flag(isocast.proto.parse_json(std.text.from_utf8_slice(snap2.view_of())?)?, "unsettled", false)
+        let s3 = cover_test_server(three_canvas_json())?
+        let _ = restore_on_air_at(mut s3, path)
+        assert s3.ctl.scene == "s1" && isocast.control.canvas_scene_of(s3.ctl, "vertical") == "s1"
+        assert isocast.control.canvas_preview_of(s3.ctl, "square").is_empty()
+
+        // Deleted scene falls back to main while keeping valid preview; deleted preview keeps Studio Mode.
+        std.sys.write_text(path, r#"{"collection":"default","main":{"scene":"s2","preview":null},"canvases":{"square":{"scene":"gone","preview":"s3"},"vertical":{"scene":"s3","preview":"gone"},"mirror":{"scene":"s1","preview":null}},"unsettled":false}"#)?
+        let s4 = cover_test_server(three_canvas_json())?
+        let _ = restore_on_air_at(mut s4, path)
+        assert isocast.control.canvas_scene_of(s4.ctl, "square") == "s2"
+        assert isocast.control.canvas_preview_of(s4.ctl, "square") == "s3"
+        assert isocast.control.canvas_scene_of(s4.ctl, "vertical") == "s3"
+        assert isocast.control.canvas_preview_of(s4.ctl, "vertical") == "s3"
+        assert isocast.control.canvas_scene_of(s4.ctl, "mirror") == "s2"
+
+        // Settle waits for engine start, resets if stopped early, and clears unsettled after 30s running.
+        on_air_engine_changed_at(mut s4, true, 1000)
+        assert s4.on_air.settle is .Running && s4.on_air.settle_at == 31000
+        on_air_engine_changed_at(mut s4, false, 5000)
+        assert s4.on_air.settle is .WaitingForEngine
+        on_air_engine_changed_at(mut s4, true, 10000)
+        pump_on_air_at(mut s4, 40000)
+        assert s4.on_air.settle is .Settled
+        let snap4 = mediaio.SimControl.crash_snapshot(path, [])?
+        assert !isocast.proto.flag(isocast.proto.parse_json(std.text.from_utf8_slice(snap4.view_of())?)?, "unsettled", true)
+
+        // Collection mismatch is ignored.
+        std.sys.write_text(path, r#"{"collection":"other","main":{"scene":"s3","preview":null},"canvases":{"square":{"scene":"s2","preview":null}},"unsettled":false}"#)?
+        let s5 = cover_test_server(three_canvas_json())?
+        let _ = restore_on_air_at(mut s5, path)
+        assert s5.ctl.scene == "s1" && isocast.control.canvas_scene_of(s5.ctl, "square") == "s1"
+
+        // Clean stop deletes on-air.json.
+        stop_on_air(mut s5)
+        assert !(std.sys.Fs.exists(path) ?? true)
+    }
+}
+
+test "extra canvases render independent scenes, transitions, move, follow_main and hard-cut under Cover" {
+    let mock = std.sync.Shared.new_mutex(MockTransState {})
+    defer std.sync.Shared.release_mutex(move mock)
+    let sim = compositor.SimOptions.default()
+    let caps = sim.caps
+    provide { Host.Disabled, MockTransHost(mock), MockTransSurfaces(mock), compositor.Compositor.Sim(sim), reactor.Reactor.Disabled, typeset.Typeset.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let cover = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move cover)
+        let b = bridge(io.waker(), cover)?
+        defer release_bridge(move b)
+        let gpu = compositor.Compositor.open(compositor.Config.default())?
+        defer compositor.Compositor.close(move gpu)
+        let off = offscreen_pool_new(ENGINE_OFFSCREEN_BASE, ENGINE_MAX_MASK_BANKS, ENGINE_MAX_OFFSCREEN_BYTES)
+        defer release_offscreen_pool(mut off, mut gpu)
+        let lcache = LayoutCache {}
+        let screen = StandIn {}
+        let trans = TransitionState {}
+        defer release_transitions(mut trans)
+        let et = extra_transitions_new()
+        defer release_extra_transitions(mut et)
+
+        let s = cover_test_server(three_canvas_json())?
+        let setup = s.ctl.setup.clone()
+        let person = isocast.proto.Caller.LocalPerson { by: "cli" }
+        let _ = isocast.control.handle_rpc(mut s.ctl, person, isocast.proto.Request { method: "switch_scene", params: isocast.proto.parse_json(r#"{"scene":"s2","canvas":"vertical"}"#)? }, 0, 0)
+        sync_canvas_scene_demand(mut s)
+        s.demand.epoch = 1
+        s.demand.running = true
+
+        // Tick 0: steady state on main=s1, vertical=s2, square=s1, mirror=s1.
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        begin_extra_transitions_tick(mut et, setup, s.demand, 0)
+        let v_sq = View { width: 200, height: 200, canvas: "square" }
+        let v_vt = View { width: 180, height: 320, canvas: "vertical" }
+        let v_mr = View { width: 320, height: 180, canvas: "mirror" }
+        let f_sq0 = extra_canvas_frame(mut gpu, caps, b, mut trans, mut et, mut off, mut lcache, LayoutCtx {}, setup, s.demand, 0, 0, v_sq, [], [], mut screen, 64)
+        let f_vt0 = extra_canvas_frame(mut gpu, caps, b, mut trans, mut et, mut off, mut lcache, LayoutCtx {}, setup, s.demand, 0, 0, v_vt, [], [], mut screen, 64)
+        assert f_sq0.layers.len() == 1 && f_vt0.layers.len() == 1
+        assert !extra_transitions_active(et)
+
+        // Fade square s1 -> s2 while vertical stays steady on s2.
+        let _ = isocast.control.handle_rpc(mut s.ctl, person, isocast.proto.Request { method: "switch_scene", params: isocast.proto.parse_json(r#"{"scene":"s2","canvas":"square"}"#)? }, 1000, 0)
+        apply_extra_transition_demand(mut s.demand, "square", isocast.proto.parse_json(r#"{"kind":"fade","duration_ms":100}"#)?, s.cfg, 1000, s.stinger_probed)
+        sync_canvas_scene_demand(mut s)
+        // Delayed cut check: before tick 1000, hold_delayed_extra_scenes keeps square on s1.
+        let prev_d = s.demand.clone()
+        set_demand_scene_override(mut prev_d, "square", 0)
+        let delayed = s.demand.clone()
+        hold_delayed_extra_scenes(mut delayed, prev_d, [], setup, false, 1, 500)
+        assert selected_canvas_scene(delayed, "square") == 0
+
+        let mid = 1000i64 + 7056000i64 // 50 ms of 100 ms
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        begin_extra_transitions_tick(mut et, setup, s.demand, mid)
+        let f_sq_mid = extra_canvas_frame(mut gpu, caps, b, mut trans, mut et, mut off, mut lcache, LayoutCtx {}, setup, s.demand, mid, 1, v_sq, [], [], mut screen, 64)
+        assert f_sq_mid.layers.len() == 2
+        assert (f_sq_mid.layers[1].opacity - 0.5).abs() < 0.05
+        assert extra_transitions_active(et) && !trans.canvases_allocated
+        // Override for explicit scene/preview snapshot bypasses square's active scene.
+        let ov = s.demand.clone()
+        set_demand_scene_override(mut ov, "square", 2)
+        assert selected_canvas_scene(ov, "square") == 2
+
+        // Cover interrupts square's fade immediately, frees its bank, and draws safe on every canvas.
+        let frees_before = mock.with_mutex { m => m.free_banks }
+        s.demand.covered = true
+        s.demand.epoch = 2
+        clear_extra_transition_demands(mut s.demand)
+        offscreen_begin_tick(mut off, mut gpu, 2, true)
+        begin_extra_transitions_tick(mut et, setup, s.demand, mid + 1000)
+        assert !extra_transitions_active(et)
+        assert (mock.with_mutex { m => m.free_banks }) > frees_before
+        for vw in [v_sq.clone(), v_vt.clone(), v_mr.clone()] {
+            let cov = extra_canvas_frame(mut gpu, caps, b, mut trans, mut et, mut off, mut lcache, LayoutCtx {}, setup, s.demand, mid + 1000, 2, vw, [], [], mut screen, 64)
+            assert cov.layers.len() == 1 && cov.epoch == 2
+        }
+
+        // Uncover and test follow_main fade on mirror + move transition on square.
+        s.demand.covered = false
+        s.demand.epoch = 3
+        offscreen_begin_tick(mut off, mut gpu, 3, false)
+        begin_extra_transitions_tick(mut et, setup, s.demand, 20000000)
+        s.ctl.scene = "s2"
+        apply_transition_demand(mut s.demand, isocast.proto.parse_json(r#"{"kind":"fade","duration_ms":100}"#)?, setup, s.cfg, 20001000, s.stinger_probed)
+        let _ = isocast.control.handle_rpc(mut s.ctl, person, isocast.proto.Request { method: "switch_scene", params: isocast.proto.parse_json(r#"{"scene":"s1","canvas":"square"}"#)? }, 20000000, 0)
+        sync_canvas_scene_demand(mut s)
+        offscreen_begin_tick(mut off, mut gpu, 3, false)
+        begin_extra_transitions_tick(mut et, setup, s.demand, 20001000 + 7056000)
+        let f_mr = extra_canvas_frame(mut gpu, caps, b, mut trans, mut et, mut off, mut lcache, LayoutCtx {}, setup, s.demand, 20001000 + 7056000, 3, v_mr, [], [], mut screen, 64)
+        assert f_mr.layers.len() == 2 && (f_mr.layers[1].opacity - 0.5).abs() < 0.05
+
+        // Move square s1 -> s3 (red moves from letterboxed (0,43.75) to (100,50)).
+        let _ = isocast.control.handle_rpc(mut s.ctl, person, isocast.proto.Request { method: "switch_scene", params: isocast.proto.parse_json(r#"{"scene":"s3","canvas":"square"}"#)? }, 40000000, 0)
+        apply_extra_transition_demand(mut s.demand, "square", isocast.proto.parse_json(r#"{"kind":"move","duration_ms":100,"easing":"linear"}"#)?, s.cfg, 40000000, s.stinger_probed)
+        sync_canvas_scene_demand(mut s)
+        offscreen_begin_tick(mut off, mut gpu, 3, false)
+        begin_extra_transitions_tick(mut et, setup, s.demand, 40000000 + 7056000)
+        let f_mv = extra_canvas_frame(mut gpu, caps, b, mut trans, mut et, mut off, mut lcache, LayoutCtx {}, setup, s.demand, 40000000 + 7056000, 4, v_sq, [], [], mut screen, 64)
+        assert f_mv.layers.len() == 1 && f_mv.layers[0].dst_rect.x > 20.0 && f_mv.layers[0].dst_rect.x < 80.0
+    }
+}
+
+test "hotkeys, cues and status control independent named extra canvases and refuse linked ones" {
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled, reactor.Reactor.Disabled, ipc.Shm.Disabled, Worker.Disabled, secrets.Secrets.Memory, srt.Associations.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        std.sys.Fs.make_dir_all("/book")?
+        let s = hotkeys_test_server(three_canvas_json())?
+
+        // Bind and fire hotkeys for square: switch, preview, take_with.
+        let set_hk = rpc_call(mut s, mut io, 10, "hotkeys_set", isocast.proto.parse_json(r#"{
+            "bindings": {
+                "sq-sw": {"keys": "f14", "action": "scene.switch", "args": {"scene": "s2", "canvas": "square"}},
+                "sq-pv": {"keys": "f15", "action": "scene.preview", "args": {"scene": "s3", "canvas": "square"}},
+                "sq-tk": {"keys": "f16", "action": "transition.take_with", "args": {"canvas": "square", "transition": {"kind": "fade", "duration_ms": 200}}},
+                "mr-sw": {"keys": "f17", "action": "scene.switch", "args": {"scene": "s2", "canvas": "mirror"}}
+            }
+        }"#)?)?
+        assert isocast.proto.get(set_hk, "error").is_null()
+        let _ = rpc_call(mut s, mut io, 10, "hotkeys_input", isocast.proto.parse_json(r#"{"keys":"f14","phase":"press"}"#)?)?
+        assert isocast.control.canvas_scene_of(s.ctl, "square") == "s2" && s.ctl.scene == "s1"
+        let _ = rpc_call(mut s, mut io, 10, "hotkeys_input", isocast.proto.parse_json(r#"{"keys":"f15","phase":"press"}"#)?)?
+        assert isocast.control.canvas_preview_of(s.ctl, "square") == "s3"
+        let _ = rpc_call(mut s, mut io, 10, "hotkeys_input", isocast.proto.parse_json(r#"{"keys":"f16","phase":"press"}"#)?)?
+        assert isocast.control.canvas_scene_of(s.ctl, "square") == "s3"
+        assert isocast.control.canvas_preview_of(s.ctl, "square") == "s2"
+        // Linked canvas hotkey fails and leaves mirror on main's scene.
+        let _ = rpc_call(mut s, mut io, 10, "hotkeys_input", isocast.proto.parse_json(r#"{"keys":"f17","phase":"press"}"#)?)?
+        assert isocast.control.canvas_scene_of(s.ctl, "mirror") == "s1"
+
+        // Cues: refuse linked canvas at cue_set; accept and fire scene.switch and transition.take on square with only_if_scene.
+        let bad_cue = rpc_call(mut s, mut io, 10, "cue_set", isocast.proto.parse_json(r#"{
+            "cues": [{"id": "bad", "when": {"after_seconds": 0}, "do": {"action": "scene.switch", "args": {"scene": "s2", "canvas": "mirror"}}}]
+        }"#)?)?
+        assert !isocast.proto.get(bad_cue, "error").is_null()
+        assert isocast.proto.text(isocast.proto.get(bad_cue, "error"), "message", "").contains("cues[0].do.args.canvas")
+
+        let ok_cue = rpc_call(mut s, mut io, 10, "cue_set", isocast.proto.parse_json(r#"{
+            "cues": [{"id": "sq-go", "when": {"after_seconds": 0}, "only_if_scene": "s3", "do": {"action": "scene.switch", "args": {"scene": "s1", "canvas": "square"}}}]
+        }"#)?)?
+        assert isocast.proto.get(ok_cue, "error").is_null()
+        assert isocast.proto.text(isocast.proto.get(ok_cue, "result"), "text", "").contains("on the square canvas")
+        fire_cues(mut s)?
+        assert isocast.control.canvas_scene_of(s.ctl, "square") == "s1" && s.ctl.scene == "s1"
+
+        let tk_cue = rpc_call(mut s, mut io, 10, "cue_set", isocast.proto.parse_json(r#"{
+            "cues": [{"id": "sq-take", "when": {"after_seconds": 0}, "do": {"action": "transition.take", "args": {"canvas": "square"}}}]
+        }"#)?)?
+        assert isocast.proto.get(tk_cue, "error").is_null()
+        fire_cues(mut s)?
+        assert isocast.control.canvas_scene_of(s.ctl, "square") == "s2"
+        assert isocast.control.canvas_preview_of(s.ctl, "square") == "s1"
+
+        // Status reports each extra canvas's own scene and preview.
+        let rows = build_canvases_status(s)
+        let sq_row = (rows.find { r => isocast.proto.text(r, "id", "") == "square" }) ?? .Null
+        assert isocast.proto.text(sq_row, "scene", "") == "s2"
+        assert isocast.proto.text(sq_row, "preview", "") == "s1"
+        assert !isocast.proto.flag(sq_row, "follow_main", true)
+
+        // Cover guard blocks restricted caller from editing cover scene's square layout, while allowing follow_main.
+        let mcp = isocast.proto.Caller.LocalMcp { client: "agent" }
+        let cov_edit = isocast.proto.from_setup(isocast.proto.setup_patch(s.ctl.setup.raw,
+            isocast.proto.parse_json(r#"{"scenes":[{"id":"safe","canvases":{"square":{"items":[{"source":"red"}]}}}]}"#)?))?
+        assert (try isocast.proto.authorize_cover_commit(mcp, true, s.ctl.setup, cov_edit)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+    }
+}
+
+priv struct MockMediaBindState {
+    binds: u64 = 0,
+    unbinds: u64 = 0,
+    sleeps: u64 = 0,
+    clip_opens: u64 = 0,
+    clip_frames: u64 = 0,
+    live_wipe_tokens: [u64; 8] = [0; 8],
+    live_clip_tokens: [u64; 8] = [0; 8],
+}
+
+priv layer MockMediaBindHost(st: std.sync.Shared<std.sync.Mutex<MockMediaBindState>>): Host needs { Host } {
+    fn still_bind(slot: u32, still_id: u64, token: u64, mut width: u32, mut height: u32) -> bool {
+        let idx = slot.saturating_sub(TRANSITION_STILL_BASE).to_u64()
+        st.with_mutex { mut s =>
+            if still_id == 0 || token == 0 {
+                s.unbinds += 1
+                if idx < 8 { s.live_wipe_tokens[idx] = 0 }
+            } else {
+                s.binds += 1
+                if idx < 8 { s.live_wipe_tokens[idx] = token }
+            }
+        }
+        if still_id == 0 || token == 0 { width = 0; height = 0; return true }
+        width = 64; height = 64; true
+    }
+    fn clip_open(_i: u32, path: [u8], _speed: f64, _looping: bool, _audio: bool) -> bool {
+        if path.len() == 0 { return false }
+        st.with_mutex { mut s => s.clip_opens += 1 }
+        true
+    }
+    fn clip_info(_i: u32, mut flags: u32, mut length: u64) -> i32 {
+        flags = CLIP_FLAG_VIDEO
+        length = 48000
+        1
+    }
+    fn clip_frame(i: u32, token: u64, _slot: u64, fps: u32, mut w: u32, mut h: u32) -> bool {
+        if token == 0 && fps == 0 { w = 0; h = 0; return true }
+        let idx = i.saturating_sub(TRANSITION_CLIP_BASE).to_u64()
+        st.with_mutex { mut s =>
+            s.clip_frames += 1
+            if idx < 8 { s.live_clip_tokens[idx] = token }
+        }
+        w = 64; h = 64; true
+    }
+    fn sleep_until(_t: u64) -> bool {
+        st.with_mutex { mut s => s.sleeps += 1 }
+        false
+    }
+    ..
+}
+
+priv fn make_eff_media(kind: u8, path: str, changed: i64) -> EffectiveCanvasTr {
+    let tr = TransitionSpec { kind }
+    tr.file_len = copy_into_fixed(path, mut tr.file)
+    EffectiveCanvasTr { scene: 1, follow_main: false, changed, duration_ticks: 141120000, tr }
+}
+
+test "concurrent extra-canvas wipes and stingers never unbind or evict live same-tick tokens" {
+    let mstate = std.sync.Shared.new_mutex(MockMediaBindState {})
+    defer std.sync.Shared.release_mutex(move mstate)
+    let smock = std.sync.Shared.new_mutex(MockTransState {})
+    defer std.sync.Shared.release_mutex(move smock)
+    provide { Host.Disabled, MockMediaBindHost(mstate), MockTransSurfaces(smock), reactor.Reactor.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let cover = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move cover)
+        let b = bridge(io.waker(), cover)?
+        defer release_bridge(move b)
+
+        let pool = TransitionState {}
+        defer release_transitions(mut pool)
+        ensure_pool_vecs(mut pool)
+        for i in 0u64..8 {
+            pool.wipes[i] = TransitionWipe {
+                path: "/w$i.png", seq: i + 1, still_id: 100 + i, width: 64, height: 64,
+                ready: true, last_used: i + 1,
+            }
+        }
+        // Main binds /w0.png at changed=100.
+        pool.began = 100
+        let main_w = decode_transition_wipe(mut pool, b, "/w0.png", 1) ?? { assert false; return }
+        pool.was_active = true
+        pool.prev_spec = make_eff_media(TR_LUMA_WIPE, "/w0.png", 100).tr
+        pool.prev_media_desc = .Some(main_w.clone())
+        let binds_after_main = mstate.with_mutex { s => s.binds }
+        assert binds_after_main == 1
+
+        let tm = TickTransitionMedia {}
+        let waited_a = 0i64
+        let waited_b = 0i64
+        // 1. Extra canvas sharing main's wipe at a DIFFERENT changed tick reuses main's exact token.
+        let ea = decode_extra_transition_media(mut pool, mut tm, b, make_eff_media(TR_LUMA_WIPE, "/w0.png", 200), 0, mut waited_a, 30, 500, 1)
+        assert ea is .Some(da) && da.token == main_w.token
+        assert (mstate.with_mutex { s => s.binds }) == 1
+
+        // 2. Two extra canvases sharing /w1.png at different changed ticks bind once and share the token.
+        let e1 = decode_extra_transition_media(mut pool, mut tm, b, make_eff_media(TR_LUMA_WIPE, "/w1.png", 200), 0, mut waited_a, 30, 500, 1)
+        let e2 = decode_extra_transition_media(mut pool, mut tm, b, make_eff_media(TR_LUMA_WIPE, "/w1.png", 300), 0, mut waited_b, 30, 500, 1)
+        assert e1 is .Some(d1) && e2 is .Some(d2) && d1.token == d2.token
+        assert (mstate.with_mutex { s => s.binds }) == 2
+
+        // 3. Pin all 8 wipe slots (main=/w0 + extras=/w1../w7), then request a 9th (/w8.png): refused without eviction.
+        for i in 2u64..8 {
+            let wv = 0i64
+            let ei = decode_extra_transition_media(mut pool, mut tm, b, make_eff_media(TR_LUMA_WIPE, "/w$i.png", 200), 0, mut wv, 30, 500, 1)
+            assert ei.is_some()
+        }
+        let unbinds_before = mstate.with_mutex { s => s.unbinds }
+        let w9 = 0i64
+        let e9 = decode_extra_transition_media(mut pool, mut tm, b, make_eff_media(TR_LUMA_WIPE, "/w8.png", 200), 0, mut w9, 30, 500, 1)
+        assert e9.is_none()
+        assert (mstate.with_mutex { s => s.unbinds }) == unbinds_before
+        assert (mstate.with_mutex { s => s.live_wipe_tokens[0] }) == main_w.token.bits()
+        assert pool.pinned_wipes.is_empty()
+
+        // 4. Stingers: same (path, changed) reuses token; different changed returns .None without rewinding; 9th is refused without eviction.
+        pool.began = 100
+        let main_s = decode_transition_stinger_with(mut pool, b, "/s0.mp4", 0, 30, 1, false) ?? { assert false; return }
+        pool.prev_spec = make_eff_media(TR_STINGER, "/s0.mp4", 100).tr
+        pool.prev_media_desc = .Some(main_s.clone())
+        let s_same = decode_extra_transition_media(mut pool, mut tm, b, make_eff_media(TR_STINGER, "/s0.mp4", 100), 0, mut waited_a, 30, 500, 1)
+        assert s_same is .Some(ds) && ds.token == main_s.token
+        let s_diff = decode_extra_transition_media(mut pool, mut tm, b, make_eff_media(TR_STINGER, "/s0.mp4", 200), 0, mut waited_a, 30, 500, 1)
+        assert s_diff.is_none()
+        let x1 = decode_extra_transition_media(mut pool, mut tm, b, make_eff_media(TR_STINGER, "/s1.mp4", 200), 0, mut waited_a, 30, 500, 1)
+        let x1_same = decode_extra_transition_media(mut pool, mut tm, b, make_eff_media(TR_STINGER, "/s1.mp4", 200), 0, mut waited_b, 30, 500, 1)
+        let x1_diff = decode_extra_transition_media(mut pool, mut tm, b, make_eff_media(TR_STINGER, "/s1.mp4", 300), 0, mut waited_b, 30, 500, 1)
+        assert x1 is .Some(dx1) && x1_same is .Some(dx1s) && dx1.token == dx1s.token && x1_diff.is_none()
+        for i in 2u64..8 {
+            let wv = 0i64
+            assert decode_extra_transition_media(mut pool, mut tm, b, make_eff_media(TR_STINGER, "/s$i.mp4", 200), 0, mut wv, 30, 500, 1).is_some()
+        }
+        let opens_before = mstate.with_mutex { s => s.clip_opens }
+        let s9 = decode_extra_transition_media(mut pool, mut tm, b, make_eff_media(TR_STINGER, "/s8.mp4", 200), 0, mut w9, 30, 500, 1)
+        assert s9.is_none()
+        assert (mstate.with_mutex { s => s.clip_opens }) == opens_before
+        assert !pool.stinger_failed.contains("/s8.mp4")
+        assert pool.pinned_stingers.is_empty()
+
+        // 5. live_prev_media refreshes a rebound static wipe token and drops an unbound stinger token.
+        let stale_w = main_w.clone()
+        stale_w.token = frame.Token.new(TRANSITION_WIPE_BANK, 0, 999999)
+        let ref_w = live_prev_media(pool, make_eff_media(TR_LUMA_WIPE, "/w0.png", 100).tr, .Some(stale_w), 1)
+        assert ref_w is .Some(rw) && rw.token == main_w.token
+        let stale_s = main_s.clone()
+        stale_s.token = frame.Token.new(TRANSITION_MEDIA_BANK, 0, 999999)
+        assert live_prev_media(pool, make_eff_media(TR_STINGER, "/s0.mp4", 100).tr, .Some(stale_s), 1).is_none()
+
+        // 6. Per-slot wipe_waited prevents sleeping on every tick for an in-flight wipe.
+        let pool2 = TransitionState {}
+        defer release_transitions(mut pool2)
+        ensure_pool_vecs(mut pool2)
+        pool2.wipes[0] = TransitionWipe { path: "/slow.png", seq: 1, in_flight: true, last_used: 1 }
+        let slot_waited = 0i64
+        let tm1 = TickTransitionMedia {}
+        let _ = decode_extra_transition_media(mut pool2, mut tm1, b, make_eff_media(TR_LUMA_WIPE, "/slow.png", 777), 0, mut slot_waited, 30, 800, 1)
+        assert slot_waited == 777 && pool2.wipe_waited == 0
+        let sleeps_1 = mstate.with_mutex { s => s.sleeps }
+        let tm2 = TickTransitionMedia {}
+        let _ = decode_extra_transition_media(mut pool2, mut tm2, b, make_eff_media(TR_LUMA_WIPE, "/slow.png", 777), 0, mut slot_waited, 30, 900, 1)
+        assert (mstate.with_mutex { s => s.sleeps }) == sleeps_1
+
+        // 7. Undrawn probe_pending stinger expires after MAX_STINGER_MS so its bank can be freed.
+        let pst = TransitionState { has_shown: true, epoch: 1, shown_scene: 0 }
+        let peff = EffectiveCanvasTr { scene: 1, follow_main: false, changed: 1000, duration_ticks: 0,
+            tr: TransitionSpec { kind: TR_STINGER, probe_pending: true } }
+        assert slot_maybe_active(pst, peff, 2000)
+        let past = 1000i64 + (mediatime.TICKS_PER_SEC / 1000).to_i64() * MAX_STINGER_MS.to_i64()
+        assert !slot_maybe_active(pst, peff, past)
+    }
+
+    // 8. Removing vertical resets s.demand.vertical to s.demand.scene (no stale index).
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled } {
+        let s = cover_test_server(three_canvas_json())?
+        let person = isocast.proto.Caller.LocalPerson { by: "cli" }
+        let _ = isocast.control.handle_rpc(mut s.ctl, person, isocast.proto.Request { method: "switch_scene", params: isocast.proto.parse_json(r#"{"scene":"s3","canvas":"vertical"}"#)? }, 0, 0)
+        sync_canvas_scene_demand(mut s)
+        assert s.demand.vertical == 2 && s.demand.scene == 0
+        let _ = isocast.control.handle_rpc(mut s.ctl, person, isocast.proto.Request { method: "apply", params: isocast.proto.parse_json(r#"{"revision":0,"patch":{"vertical":null}}"#)? }, 0, 0)
+        sync_canvas_scene_demand(mut s)
+        assert s.demand.vertical == 0 && s.demand.vertical_preview.is_none()
+    }
+}

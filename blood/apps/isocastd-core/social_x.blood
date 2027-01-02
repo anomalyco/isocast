@@ -1,0 +1,95 @@
+namespace isocastd_core
+
+// Methods this feature answers, separated by ", ".
+priv const SOCIAL_METHODS: str = "account_stream_setup, account_categories, chat_pin, chat_unpin"
+priv struct SocialX { note: str = "" }
+
+priv fn social_only_keys(p: std.json.Value, allowed: [str]) fails { isocast.proto.RpcError } {
+    if p.is_null() { return }
+    let .Object { keys, .. } = p else { fail isocast.proto.invalid("params: expected an object") }
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        if !(allowed.any { x => x == k }) {
+            fail isocast.proto.invalid("$k: unknown parameter; valid: ${std.text.join(allowed.to_vec(), ", ")}")
+        }
+    }
+}
+
+priv fn social_opt_str(p: std.json.Value, key: str) -> str fails { isocast.proto.RpcError } {
+    let v = isocast.proto.get(p, key)
+    if v.is_null() { return "" }
+    v.as_str() ?? fail isocast.proto.invalid("$key: expected a string")
+}
+
+priv fn social_is_restricted(s: Server, caller: isocast.proto.Caller, client_id: u64) -> bool {
+    !(caller is .LocalPerson { .. }) || (client_id != 0 && is_client_restricted(s, client_id))
+}
+
+// Carry a chat-only sticky restriction in InstallLimits so authorize_change
+// checks the actual before/after setup (including implicit library activation)
+// without altering caller attribution or dispatch for the rest of the engine.
+priv fn social_restrict_caller(s: Server, caller: isocast.proto.Caller, client_id: u64) -> isocast.proto.Caller {
+    if !(caller is .LocalPerson { .. }) || client_id == 0 || !is_client_restricted(s, client_id) {
+        return caller.clone()
+    }
+    let limits = isocast.proto.install_limits(caller)
+    limits.chat_restricted = true
+    with_limits(caller, move limits)
+}
+
+priv fn social_rpc(mut s: Server, mut io: reactor.Loop, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, req: isocast.proto.Request)
+    -> std.json.Value needs { Host, reactor.Reactor, secrets.Secrets, std.sys.Fs, mediaio.Storage }
+    fails { isocast.proto.RpcError } {
+    let p = req.params
+    match req.method {
+        "account_stream_setup" => {
+            if !account_caller_allowed(s, caller, req.client_id) { fail isocast.proto.denied("account_stream_setup: local person required") }
+            if req.notification { return isocast.proto.object([]) }
+            social_only_keys(p, ["provider", "service", "canvas", "destination", "server", "broadcast_id"])?
+            for k in ["provider", "service", "canvas", "destination", "server", "broadcast_id"] { let _ = social_opt_str(p, k)? }
+            account_start_op(mut s, mut io, req, "stream_setup")?
+        },
+        "account_categories" => {
+            if !account_caller_allowed(s, caller, req.client_id) { fail isocast.proto.denied("account_categories: local person required") }
+            if req.notification { return isocast.proto.object([]) }
+            social_only_keys(p, ["provider", "service", "query", "region"])?
+            for k in ["provider", "service", "query", "region"] { let _ = social_opt_str(p, k)? }
+            account_start_op(mut s, mut io, req, "categories")?
+        },
+        "chat_pin" => {
+            social_only_keys(p, ["message_id", "id", "site", "channel"])?
+            let id = social_opt_str(p, "message_id")?
+            let alt = social_opt_str(p, "id")?
+            let target = if !id.is_empty() { id } else { alt }
+            if target.is_empty() { fail isocast.proto.invalid("message_id: expected a chat message id") }
+            let site_raw = social_opt_str(p, "site")?
+            let site: Option<chat.Site> = match site_raw {
+                "" => .None,
+                "twitch" => .Some(.Twitch),
+                "youtube" => .Some(.YouTube),
+                "kick" => .Some(.Kick),
+                _ => fail isocast.proto.invalid("site: expected twitch, youtube or kick"),
+            }
+            let channel = social_opt_str(p, "channel")?
+            let pinned = pin_chat(mut s.room, target, site, channel, Host.wall())?
+            isocast.control.emit(s.ctl, mut out, "chat_changed", isocast.proto.object([("next", isocast.proto.value(s.room.log.next))]))
+            s.room.shown = s.room.log.next
+            let reply = isocast.proto.object([("pinned", pinned_json(.Some(pinned)))])
+            if social_is_restricted(s, caller, req.client_id) { redact_shared_value(reply) } else { reply }
+        },
+        "chat_unpin" => {
+            social_only_keys(p, [])?
+            let changed = unpin_chat(mut s.room, Host.wall())
+            if changed {
+                isocast.control.emit(s.ctl, mut out, "chat_changed", isocast.proto.object([("next", isocast.proto.value(s.room.log.next))]))
+                s.room.shown = s.room.log.next
+            }
+            isocast.proto.object([("pinned", .Null), ("changed", isocast.proto.value(changed))])
+        },
+        _ => fail unavailable("${req.method}: unavailable"),
+    }
+}
+priv fn social_pump(mut _s: Server, mut _io: reactor.Loop) { () }
+// Milliseconds until the next pump is due, or -1.
+priv fn social_wait(_s: Server) -> i32 { -1 }
+priv fn social_status(_s: Server, mut _out: std.json.ObjectBuilder) { () }

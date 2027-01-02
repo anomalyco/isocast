@@ -4,113 +4,441 @@ priv struct Calibration {
     start: u64 = 0, error: str = "", profile: std.json.Value = .Null, pixels: f64 = 0.0,
 }
 
-priv fn encoder_options() -> std.json.Value {
+priv fn machine_has_hevc(os: str, machine: std.json.Value) -> bool {
+    if os == "macos" { return true }
+    if !isocast.proto.flag(machine, "encoders_probed", false) { return os == "windows" }
+    for field in ["hardware_encoders", "software_encoders"] {
+        for name in isocast.proto.strings(isocast.proto.get(machine, field)) {
+            if std.text.ascii_lower_str(name).contains("hevc") { return true }
+        }
+    }
+    false
+}
+
+priv fn preferred_codec(os: str, machine: std.json.Value) -> str {
+    if os != "linux" && machine_has_hevc(os, machine) { "hevc" } else { "h264" }
+}
+
+priv fn encoder_options_for(os: str, machine: std.json.Value) -> std.json.Value {
     let rows: Vec<std.json.Value> = []
-    for (codec_name, label) in [("h264", "H.264"), ("hevc", "HEVC"), ("prores422_proxy", "ProRes 422 Proxy"),
-        ("prores422_lt", "ProRes 422 LT"), ("prores422", "ProRes 422"), ("prores422_hq", "ProRes 422 HQ"), ("prores4444", "ProRes 4444")] {
-        let containers: Vec<str> = ["mov"]
-        if !codec_name.starts_with("prores") { containers.push("mp4") }
-        rows.push(isocast.proto.object([("codec", isocast.proto.string(codec_name)), ("label", isocast.proto.string(label)), ("containers", isocast.proto.value(containers))]))
+    let h26x_containers: Vec<str> = ["mov", "mp4", "mkv"]
+    rows.push(isocast.proto.object([("codec", isocast.proto.string("h264")), ("label", isocast.proto.string("H.264")),
+        ("containers", isocast.proto.value(h26x_containers.clone()))]))
+    if machine_has_hevc(os, machine) {
+        rows.push(isocast.proto.object([("codec", isocast.proto.string("hevc")), ("label", isocast.proto.string("HEVC")),
+            ("containers", isocast.proto.value(h26x_containers))]))
+    }
+    if os == "macos" {
+        for (codec_name, label) in [("prores422_proxy", "ProRes 422 Proxy"), ("prores422_lt", "ProRes 422 LT"),
+            ("prores422", "ProRes 422"), ("prores422_hq", "ProRes 422 HQ"), ("prores4444", "ProRes 4444")] {
+            rows.push(isocast.proto.object([("codec", isocast.proto.string(codec_name)), ("label", isocast.proto.string(label)),
+                ("containers", isocast.proto.array([isocast.proto.string("mov")]))]))
+        }
     }
     isocast.proto.array(rows)
+}
+
+priv fn find_device_row(choices: [std.json.Value], query: str) -> Option<std.json.Value> {
+    for dev in choices {
+        let uuid = isocast.proto.text(dev, "uuid", "")
+        if isocast.proto.text(dev, "id", "") == query || (!uuid.is_empty() && std.text.eq_ignore_ascii_case(uuid, query)) || isocast.proto.text(dev, "name", "") == query {
+            return .Some(dev.clone())
+        }
+    }
+    let lower = std.text.ascii_lower_str(query)
+    for dev in choices {
+        if std.text.ascii_lower_str(isocast.proto.text(dev, "name", "")) == lower {
+            return .Some(dev.clone())
+        }
+    }
+    let best: Option<std.json.Value> = .None
+    let best_len = std.u64.MAX
+    for dev in choices {
+        let name = isocast.proto.text(dev, "name", "")
+        if std.text.ascii_lower_str(name).contains(lower) && name.len() < best_len {
+            best_len = name.len()
+            best = .Some(dev.clone())
+        }
+    }
+    best
+}
+
+priv fn device_list_text(choices: [std.json.Value]) -> str {
+    if choices.is_empty() { return "none" }
+    let parts: Vec<str> = []
+    for dev in choices {
+        let name = isocast.proto.text(dev, "name", "")
+        let id = isocast.proto.text(dev, "id", "")
+        parts.push("${std.json.encode(name)} (id $id)")
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn find_mic_row(devices: std.json.Value, choices: [std.json.Value], query: str) -> Option<std.json.Value> {
+    if query.is_empty() || query == "default" { return .None }
+    let real: Vec<std.json.Value> = []
+    let screens: Vec<std.json.Value> = []
+    for dev in choices {
+        let id = isocast.proto.text(dev, "id", "")
+        if is_device_screen_id(devices, id) { screens.push(dev.clone()) }
+        else { real.push(dev.clone()) }
+    }
+    for dev in real {
+        if isocast.proto.text(dev, "id", "") == query { return .Some(dev.clone()) }
+    }
+    for dev in screens {
+        if isocast.proto.text(dev, "id", "") == query { return .Some(dev.clone()) }
+    }
+    if find_device_row(real, query) is .Some(found) { return .Some(found) }
+    let lower = std.text.ascii_lower_str(query)
+    for dev in screens {
+        if std.text.ascii_lower_str(isocast.proto.text(dev, "name", "")) == lower {
+            return .Some(dev.clone())
+        }
+    }
+    .None
 }
 
 priv fn init_device(devices: std.json.Value, group: str, query: str) -> str fails { isocast.proto.RpcError } {
     if query == "none" { return "" }
     let choices = isocast.proto.items(isocast.proto.get(devices, group))
+    let is_mics = group == "microphones"
+    if !query.is_empty() && query != "main" && query != "default" {
+        let hit = if is_mics { find_mic_row(devices, choices, query) } else { find_device_row(choices, query) }
+        let .Some(found) = hit else {
+            fail isocast.proto.invalid("$group: device not found; choose from ${device_list_text(choices)}, or none")
+        }
+        return isocast.proto.text(found, "id", "")
+    }
+    if !query.is_empty() && (!is_mics || query != "default") {
+        let hit = if is_mics { find_mic_row(devices, choices, query) } else { find_device_row(choices, query) }
+        if hit is .Some(exact) && isocast.proto.text(exact, "id", "") == query {
+            return query.clone()
+        }
+    }
     let fallback = ""
     for dev in choices {
         let id = isocast.proto.text(dev, "id", "")
-        let uuid = isocast.proto.text(dev, "uuid", "")
-        let name = std.text.ascii_lower_str(isocast.proto.text(dev, "name", ""))
-        if !query.is_empty() && (id == query || (!uuid.is_empty() && std.text.eq_ignore_ascii_case(uuid, query)) || name.contains(std.text.ascii_lower_str(query))) { return id }
+        if is_mics && is_device_screen_id(devices, id) { continue }
         let ck = isocast.proto.text(dev, "kind", "")
         if group == "cameras" && (ck == "device_screen" || ck == "desk_view") { continue }
         if fallback.is_empty() || isocast.proto.flag(dev, "main", false) || isocast.proto.flag(dev, "default", false) { fallback = id }
     }
-    if !query.is_empty() && query != "main" && query != "default" { fail isocast.proto.invalid("$group: device not found; choose an id from devices or none") }
     fallback
 }
 
-priv fn init_setup(mut s: Server, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, p: std.json.Value) -> std.json.Value fails { isocast.proto.RpcError } {
-    let d = s.ctl.snapshot.devices
-    let display_id = init_device(d, "displays", isocast.proto.text(p, "display", "main"))?
-    let camera = init_device(d, "cameras", isocast.proto.text(p, "camera", ""))?
-    let mic = init_device(d, "microphones", isocast.proto.text(p, "microphone", "default"))?
-    if isocast.proto.get(p, "width").is_null() != isocast.proto.get(p, "height").is_null() { fail isocast.proto.invalid("give width and height together") }
+priv fn best_camera_row(cameras: [std.json.Value]) -> Option<std.json.Value> {
+    let best: Option<std.json.Value> = .None
+    let best_rank = 999u32
+    for cam in cameras {
+        let kind = std.text.ascii_lower_str(isocast.proto.text(cam, "kind", "other"))
+        if kind == "device_screen" || kind == "devicescreen" { continue }
+        let base: u32 = match kind {
+            "external" => 0, "continuity" => 1, "built_in" | "builtin" => 2,
+            "virtual" => 4, "desk_view" | "deskview" => 5, _ => 3,
+        }
+        let rank = base + if isocast.proto.flag(cam, "suspended", false) { 10u32 } else { 0u32 }
+        if rank < best_rank { best_rank = rank; best = .Some(cam.clone()) }
+    }
+    best
+}
+
+priv fn init_placeholder(id: str, name: str, role: str) -> std.json.Value {
+    isocast.proto.object([("id", isocast.proto.string(id)), ("name", isocast.proto.string(name)),
+        ("kind", isocast.proto.string("color")), ("color", isocast.proto.string("#1e1e24")),
+        ("placeholder_for", isocast.proto.string(role))])
+}
+
+priv fn init_rect(x: i64, y: i64, w: u32, h: u32) -> std.json.Value {
+    isocast.proto.object([("x", isocast.proto.value(x)), ("y", isocast.proto.value(y)),
+        ("width", isocast.proto.value(std.num.max(1u32, w))), ("height", isocast.proto.value(std.num.max(1u32, h)))])
+}
+
+priv fn init_item(source: str, rect: std.json.Value, fit: str, style: std.json.Value) -> std.json.Value {
+    let out = isocast.proto.object([("source", isocast.proto.string(source)), ("rect", rect.clone()), ("fit", isocast.proto.string(fit))])
+    if style.is_object() { assigned(out, "style", style) } else { out }
+}
+
+priv fn init_scenes(w: u32, h: u32, has_camera: bool, layout_name: str) -> Vec<std.json.Value> {
+    let full = init_rect(0, 0, w, h)
+    let screen_scene = isocast.proto.object([("id", isocast.proto.string("screen")), ("name", isocast.proto.string("Screen")),
+        ("items", isocast.proto.array([init_item("screen", full, "contain", .Null)]))])
+    if !has_camera { return [screen_scene] }
+    let short = std.num.min(w, h).to_f64()
+    let scale = short / 1080.0
+    let radius = (16.0 * scale).round()
+    let rounded = isocast.proto.object([
+        ("corner_radius", isocast.proto.value(radius)),
+        ("shadow", isocast.proto.object([("x", isocast.proto.value(0.0f64)), ("y", isocast.proto.value((4.0 * scale).round())),
+            ("blur", isocast.proto.value((24.0 * scale).round())), ("color", isocast.proto.string("#00000080"))])),
+    ])
+    let margin = std.num.min((40.0 * scale).round().to_u32(), std.num.min(w, h) / 8)
+    let backdrop = isocast.proto.object([("id", isocast.proto.string("backdrop")), ("rect", full.clone()), ("fit", isocast.proto.string("stretch")),
+        ("style", isocast.proto.object([("background", isocast.proto.string("#141418"))]))])
+    let both: Vec<std.json.Value> = if h > w {
+        let iw = std.num.max(2u32, w.saturating_sub(2 * margin))
+        let avail = std.num.max(4u32, h.saturating_sub(3 * margin))
+        let sh = std.num.clamp((iw.to_f64() * 9.0 / 16.0).round().to_u32(), 2u32, avail - 2)
+        let ch = std.num.max(2u32, avail - sh)
+        let cam_top = layout_name == "top_left" || layout_name == "top_right"
+        let sy = if cam_top { 2 * margin + ch } else { margin }
+        let cy = if cam_top { margin } else { 2 * margin + sh }
+        [backdrop,
+            init_item("screen", init_rect(margin.to_i64(), sy.to_i64(), iw, sh), "contain", rounded),
+            init_item("camera", init_rect(margin.to_i64(), cy.to_i64(), iw, ch), "cover", rounded)]
+    } else if layout_name == "side_by_side" {
+        let room = std.num.max(4u32, w.saturating_sub(3 * margin))
+        let sw = std.num.clamp((room.to_f64() * 0.72).round().to_u32(), 2u32, room - 2)
+        let ph = std.num.clamp((sw.to_f64() * 9.0 / 16.0).round().to_u32(), 2u32, h)
+        let top = (h.to_i64() - ph.to_i64()) / 2
+        let cw = std.num.max(2u32, room - sw)
+        [backdrop,
+            init_item("screen", init_rect(margin.to_i64(), top, sw, ph), "contain", rounded),
+            init_item("camera", init_rect((2 * margin + sw).to_i64(), top, cw, ph), "cover", rounded)]
+    } else {
+        let cw = std.num.max(2u32, (w / 4) & 0xffff_fffeu32)
+        let ch = std.num.clamp(((cw.to_f64() * 9.0 / 16.0).round().to_u32()) & 0xffff_fffeu32, 2u32, h)
+        let left = layout_name == "bottom_left" || layout_name == "top_left"
+        let top = layout_name == "top_left" || layout_name == "top_right"
+        let x = if left { margin.to_i64() } else { w.to_i64() - cw.to_i64() - margin.to_i64() }
+        let y = if top { margin.to_i64() } else { h.to_i64() - ch.to_i64() - margin.to_i64() }
+        [init_item("screen", full, "contain", .Null),
+            init_item("camera", init_rect(x, y, cw, ch), "cover", rounded)]
+    }
+    [
+        isocast.proto.object([("id", isocast.proto.string("screen-and-camera")), ("name", isocast.proto.string("Screen + Camera")), ("items", isocast.proto.array(both))]),
+        isocast.proto.object([("id", isocast.proto.string("camera")), ("name", isocast.proto.string("Camera")), ("items", isocast.proto.array([init_item("camera", full, "cover", .Null)]))]),
+        screen_scene,
+    ]
+}
+
+priv fn starting_fps(machine: std.json.Value) -> u32 {
+    let mem = isocast.proto.get(machine, "memory_gb").as_f64() ?? 0.0
+    let cores = isocast.proto.number(machine, "cores", 0)
+    if (mem > 0.0 && mem <= 8.0) || (cores > 0 && cores <= 8) { 30u32 } else { 60u32 }
+}
+
+priv fn init_setup(mut s: Server, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, p: std.json.Value)
+    -> std.json.Value needs { Host } fails { isocast.proto.RpcError } {
+    let d = devices_with_screen_mics(s)
+    let perms = isocast.proto.get(d, "permissions")
+    let displays = isocast.proto.items(isocast.proto.get(d, "displays"))
+    let cameras = isocast.proto.items(isocast.proto.get(d, "cameras"))
+    let mics = isocast.proto.items(isocast.proto.get(d, "microphones"))
+    if isocast.proto.get(p, "width").is_null() != isocast.proto.get(p, "height").is_null() {
+        fail isocast.proto.invalid("give the canvas width and height together")
+    }
     let w = isocast.proto.dimension(p, "width", 1920)
     let h = isocast.proto.dimension(p, "height", 1080)
-    if w < 16 || h < 16 || w > 8192 || h > 8192 { fail isocast.proto.invalid("width and height: expected 16..8192") }
-    w -= w%2
-    h -= h%2
-    let fps = isocast.proto.dimension(p, "fps", 60)
-    if fps == 0 || fps > 240 { fail isocast.proto.invalid("fps: expected 1..240") }
+    if w < 16 || h < 16 || w > 8192 || h > 8192 { fail isocast.proto.invalid("width and height must be from 16 to 8192") }
+    w -= w % 2
+    h -= h % 2
+    let explicit_fps = !isocast.proto.get(p, "fps").is_null()
+    if explicit_fps {
+        let given = isocast.proto.number(p, "fps", 0)
+        if given < 1 || given > 240 { fail isocast.proto.invalid("fps must be from 1 to 240, not $given") }
+    }
     let layout_name = isocast.proto.text(p, "layout", "bottom_right")
-    let side = layout_name == "side_by_side"
-    let corners: Vec<str> = ["top_left", "top_right", "bottom_left", "bottom_right"]
-    if !side && !corners.contains(layout_name) { fail isocast.proto.invalid("layout: expected a corner or side_by_side") }
+    let layouts: Vec<str> = ["bottom_right", "bottom_left", "top_right", "top_left", "side_by_side"]
+    if !layouts.contains(layout_name) {
+        fail isocast.proto.invalid("layout: expected one of ${std.text.join(layouts, ", ")}")
+    }
+    let disp_arg = isocast.proto.text(p, "display", "main")
+    let disp_row: Option<std.json.Value> = .None
+    let disp_query = ""
+    let linux_portal = false
+    if disp_arg == "none" {
+        ()
+    } else if disp_arg.is_empty() || disp_arg == "main" {
+        let picked = (displays.find { row => isocast.proto.flag(row, "main", false) }) ??
+            (if displays.is_empty() { std.json.Value.Null } else { displays[0].clone() })
+        if picked.is_object() {
+            disp_row = .Some(picked)
+            disp_query = "main"
+        } else if s.cfg.os == "linux" {
+            // Wayland/portal sessions enumerate displays only after screen_pick.
+            linux_portal = true
+            disp_query = "main"
+        }
+    } else {
+        let .Some(found) = find_device_row(displays, disp_arg) else {
+            fail isocast.proto.invalid("display ${std.json.encode(disp_arg)} matches no display; displays: ${device_list_text(displays)}, or \"main\"")
+        }
+        disp_query = isocast.proto.text(found, "id", "")
+        disp_row = .Some(found)
+    }
+    let screen_perm = isocast.proto.text(perms, "screen_recording", "unknown")
+    let screen_allowed = screen_perm == "granted" || screen_perm == "unknown" || screen_perm.is_empty()
+    let machine = cached_machine_info(mut s)
     let notes: Vec<str> = []
+    let fps = if explicit_fps {
+        isocast.proto.dimension(p, "fps", 60)
+    } else {
+        let rate = if disp_row is .Some(row) { (isocast.proto.get(row, "refresh_rate").as_f64() ?? 0.0).round().to_u32() } else { 0u32 }
+        if rate >= 24 && rate < 60 { rate } else { 60u32 }
+    }
+    let fps_note = false
+    if !explicit_fps && starting_fps(machine) == 30 && fps > 30 {
+        fps = 30
+        fps_note = true
+    }
     let sources: Vec<std.json.Value> = []
-    let ids: Vec<str> = []
-    let scenes: Vec<std.json.Value> = []
-    let screen = isocast.proto.object([("id", isocast.proto.string("screen")), ("name", isocast.proto.string("Screen")), ("kind", isocast.proto.string("test_pattern"))])
-    if display_id.is_empty() { notes.push("No display in device inventory. Using a test pattern until a display is selected.") }
-    else { ids.push("screen"); screen = isocast.proto.merge_patch(screen, isocast.proto.object([("kind", isocast.proto.string("display")), ("device", isocast.proto.string(display_id))])) }
-    sources.push(screen)
-    let base = isocast.proto.object([("source", isocast.proto.string("screen")), ("fit", isocast.proto.string("contain"))])
-    if !camera.is_empty() {
-        let cam_src = isocast.proto.object([("id", isocast.proto.string("camera")), ("kind", isocast.proto.string("camera")), ("device", isocast.proto.string(camera))])
-        for c in isocast.proto.items(isocast.proto.get(d, "cameras")) {
-            if isocast.proto.text(c, "id", "") == camera {
-                let cn = isocast.proto.text(c, "name", "")
-                let cm = isocast.proto.text(c, "model", "")
-                if !cn.is_empty() { cam_src = assigned(cam_src, "device_name", isocast.proto.string(cn)) }
-                if !cm.is_empty() { cam_src = assigned(cam_src, "device_model", isocast.proto.string(cm)) }
-                break
-            }
+    let iso_sources: Vec<str> = []
+    let iso_audio: Vec<str> = []
+    let program_audio: Vec<str> = []
+    if (disp_row.is_some() || linux_portal) && screen_allowed {
+        if disp_row is .Some(found) {
+            let main_tag = if isocast.proto.flag(found, "main", false) { ", the main display" } else { "" }
+            notes.push("Screen: ${std.json.encode(isocast.proto.text(found, "name", disp_query))}$main_tag.")
+        } else {
+            notes.push("Screen: \"Choose a screen\", chosen in the desktop's screen-sharing dialog.")
         }
-        sources.push(cam_src)
-        ids.push("camera")
-        let cam_full = isocast.proto.object([("source", isocast.proto.string("camera")), ("fit", isocast.proto.string("contain"))])
-        let cam_pip = isocast.proto.object([("source", isocast.proto.string("camera")), ("fit", isocast.proto.string("cover"))])
-        let cw = if side { w/2 } else { w/4 }
-        let ch = if side { h } else { h/4 }
-        let x = if layout_name.ends_with("left") { 0u32 } else { w-cw }
-        let y = if layout_name.starts_with("top") { 0u32 } else { h-ch }
-        let box = isocast.proto.object([("x", isocast.proto.value(x)), ("y", isocast.proto.value(y)), ("width", isocast.proto.value(cw)), ("height", isocast.proto.value(ch))])
-        let first = if side { assigned(base, "rect", assigned(box, "x", isocast.proto.value(0u64))) } else { base.clone() }
-        scenes.push(isocast.proto.object([("id", isocast.proto.string("screen-camera")), ("name", isocast.proto.string("Screen + Camera")), ("items", isocast.proto.array([first, assigned(cam_pip, "rect", box)]))]))
-        scenes.push(isocast.proto.object([("id", isocast.proto.string("camera")), ("name", isocast.proto.string("Camera")), ("items", isocast.proto.array([cam_full]))]))
-    }
-    scenes.push(isocast.proto.object([("id", isocast.proto.string("screen")), ("name", isocast.proto.string("Screen")), ("items", isocast.proto.array([base]))]))
-    if !mic.is_empty() {
-        let mic_src = isocast.proto.object([("id", isocast.proto.string("mic")), ("kind", isocast.proto.string("microphone")), ("device", isocast.proto.string(mic))])
-        if mic != "default" {
-            for m in isocast.proto.items(isocast.proto.get(d, "microphones")) {
-                if isocast.proto.text(m, "id", "") == mic {
-                    let mn = isocast.proto.text(m, "name", "")
-                    let mm = isocast.proto.text(m, "model", "")
-                    if !mn.is_empty() { mic_src = assigned(mic_src, "device_name", isocast.proto.string(mn)) }
-                    if !mm.is_empty() { mic_src = assigned(mic_src, "device_model", isocast.proto.string(mm)) }
-                    break
-                }
-            }
+        if screen_perm == "unknown" || linux_portal {
+            notes.push(match s.cfg.os {
+                "linux" => "Linux chooses each display or window source's screen or window in the desktop's screen-sharing dialog: `isocast screen pick SOURCE` opens it, and the source waits until then.",
+                "windows" => "Screen capture access can't be checked without capturing, so it is tried when recording starts.",
+                _ => "Screen recording access can't be checked without capturing, so it is tried when recording starts.",
+            })
         }
-        sources.push(mic_src)
+        iso_sources.push("screen")
+        sources.push(isocast.proto.object([("id", isocast.proto.string("screen")), ("name", isocast.proto.string("Screen")),
+            ("kind", isocast.proto.string("display")), ("display", isocast.proto.string(disp_query)), ("cursor", isocast.proto.value(true))]))
+    } else if disp_row.is_some() || linux_portal {
+        notes.push("Screen recording isn't allowed yet, so the screen is a placeholder (a plain colour) and desktop audio is left out: allow it (`isocast permissions` says where), restart isocastd (`isocast restart`), then run `isocast setup init` again.")
+        sources.push(init_placeholder("screen", "Screen", "screen"))
+    } else {
+        notes.push("No display was found, so the screen is a placeholder.")
+        sources.push(init_placeholder("screen", "Screen", "screen"))
     }
-    if isocast.proto.flag(p, "system_audio", true) && !display_id.is_empty() { sources.push(isocast.proto.object([("id", isocast.proto.string("system")), ("kind", isocast.proto.string("system_audio"))])) }
-    let folder = if s.cfg.os == "macos" { "${s.cfg.home}/Movies/Isocast" } else { "${s.cfg.home}/Videos/Isocast" }
-    let iso = isocast.proto.object([("enabled", isocast.proto.value(!ids.is_empty())), ("sources", isocast.proto.value(ids))])
+    let cam_val = isocast.proto.get(p, "camera")
+    let cam_arg = cam_val.as_str() ?? ""
+    let cam_row: Option<std.json.Value> = if cam_arg == "none" {
+        .None
+    } else if !cam_arg.is_empty() {
+        let .Some(found) = find_device_row(cameras, cam_arg) else {
+            fail isocast.proto.invalid("camera ${std.json.encode(cam_arg)} matches no camera; cameras: ${device_list_text(cameras)}, or \"none\"")
+        }
+        .Some(found)
+    } else {
+        best_camera_row(cameras)
+    }
+    let has_camera = cam_row.is_some()
+    if cam_row is .Some(cam) {
+        let cid = isocast.proto.text(cam, "id", "")
+        let cname = isocast.proto.text(cam, "name", cid)
+        let cmodel = isocast.proto.text(cam, "model", "")
+        let suspended = isocast.proto.flag(cam, "suspended", false)
+        let cam_perm = isocast.proto.text(perms, "camera", "unknown")
+        notes.push("Camera: ${std.json.encode(cname)}${if suspended { " (suspended now: it shows no picture until it is available)" } else { "" }}.")
+        if cam_perm is "granted" | "not_determined" | "unknown" | "" {
+            if suspended {
+                notes.push("The camera is left out of ISO recording while it is suspended so recording can start; add \"camera\" to recording.iso.sources once it is available.")
+            } else if cam_perm == "not_determined" {
+                notes.push("The camera is left out of ISO recording until camera access is granted so recording can start; add \"camera\" to recording.iso.sources after allowing it.")
+            } else {
+                iso_sources.push("camera")
+            }
+            let row = isocast.proto.object([("id", isocast.proto.string("camera")), ("name", isocast.proto.string("Camera")),
+                ("kind", isocast.proto.string("camera")), ("device", isocast.proto.string(cid)),
+                ("enabled", isocast.proto.value(true)), ("shutdown_when_hidden", isocast.proto.value(false))])
+            if !cname.is_empty() { row = assigned(row, "device_name", isocast.proto.string(cname)) }
+            if !cmodel.is_empty() { row = assigned(row, "device_model", isocast.proto.string(cmodel)) }
+            sources.push(row)
+        } else {
+            notes.push("Camera access is $cam_perm, so the camera is a placeholder (a plain colour): allow it (`isocast permissions` says where), then run `isocast setup init` again.")
+            sources.push(init_placeholder("camera", "Camera", "camera"))
+        }
+    } else if cam_arg != "none" {
+        notes.push("No camera was found, so the setup has only the screen.")
+    }
+    let mic_arg = isocast.proto.text(p, "microphone", "default")
+    let mic_row: Option<std.json.Value> = .None
+    let mic_dev = ""
+    if mic_arg == "none" {
+        ()
+    } else if mic_arg.is_empty() || mic_arg == "default" {
+        let real_mics = [row.clone() for row in mics if !is_device_screen_id(d, isocast.proto.text(row, "id", ""))]
+        if (real_mics.find { row => isocast.proto.flag(row, "default", false) }) is .Some(found) {
+            mic_row = .Some(found)
+            mic_dev = "default"
+        } else if !real_mics.is_empty() {
+            mic_row = .Some(real_mics[0].clone())
+            mic_dev = isocast.proto.text(real_mics[0], "id", "default")
+        }
+    } else {
+        let .Some(found) = find_mic_row(d, mics, mic_arg) else {
+            fail isocast.proto.invalid("microphone ${std.json.encode(mic_arg)} matches no microphone; microphones: ${device_list_text(mics)}, \"default\" or \"none\"")
+        }
+        mic_dev = isocast.proto.text(found, "id", "")
+        mic_row = .Some(found)
+    }
+    let mic_perm = isocast.proto.text(perms, "microphone", "unknown")
+    if mic_row is .Some(mic) {
+        let mname = isocast.proto.text(mic, "name", mic_dev)
+        let mmodel = isocast.proto.text(mic, "model", "")
+        if mic_perm is "granted" | "not_determined" | "unknown" | "" {
+            notes.push(if mic_dev == "default" { "Microphone: the system's default input, now ${std.json.encode(mname)}." }
+                else { "Microphone: ${std.json.encode(mname)}." })
+            let row = isocast.proto.object([("id", isocast.proto.string("mic")), ("name", isocast.proto.string("Mic")),
+                ("kind", isocast.proto.string("microphone")), ("device", isocast.proto.string(mic_dev))])
+            if mic_dev != "default" && !is_device_screen_id(d, mic_dev) {
+                if !mname.is_empty() { row = assigned(row, "device_name", isocast.proto.string(mname)) }
+                if !mmodel.is_empty() { row = assigned(row, "device_model", isocast.proto.string(mmodel)) }
+            }
+            sources.push(row)
+            iso_audio.push("mic")
+            program_audio.push("mic")
+        } else {
+            notes.push("Microphone access is $mic_perm, so there is no microphone: allow it (`isocast permissions` says where), then run `isocast setup init` again.")
+        }
+    } else if mic_arg != "none" {
+        notes.push("No microphone was found, so there is none in the setup.")
+    }
+    let sys_perm = isocast.proto.text(perms, "system_audio", "unknown")
+    if isocast.proto.flag(p, "system_audio", true) && (screen_allowed || sys_perm == "granted") {
+        sources.push(isocast.proto.object([("id", isocast.proto.string("desktop-audio")), ("name", isocast.proto.string("Desktop Audio")),
+            ("kind", isocast.proto.string("system_audio"))]))
+        program_audio.push("desktop-audio")
+        let noun = if s.cfg.os == "macos" { "Mac" } else { "computer" }
+        notes.push("Desktop audio: what this $noun plays, in the program.")
+    }
+    let default_dir = if s.cfg.os == "macos" { "${s.cfg.home}/Movies/Isocast" } else { "${s.cfg.home}/Videos/Isocast" }
+    let raw_folder = isocast.proto.text(p, "folder", "").trim().clone()
+    let folder = if raw_folder.is_empty() { default_dir } else { validate_raw_local_path(s, raw_folder, "folder")? }
+    let codec = preferred_codec(s.cfg.os, machine)
+    let codec_label = if codec == "hevc" { "HEVC on the media engine" } else { "H.264" }
+    let iso_note = if iso_sources.is_empty() { "" } else {
+        let what = if iso_sources.len() == 1 { "the ${iso_sources[0]} in its own ISO file" }
+            else { "the ${std.text.join(iso_sources, " and ")} each in its own ISO file" }
+        let with_mic = if iso_audio.is_empty() { "" } else { " with the mic" }
+        ", and $what$with_mic"
+    }
+    notes.push("Records to $folder: the program ($w\u{00d7}$h at $fps fps, $codec_label)$iso_note.")
+    if fps_note {
+        notes.push("Starts at 30 fps on machines with at most 8 CPU cores or 8 GB memory, leaving room for ISO files and streaming. An explicit fps choice is kept; this is a starting point, not a guarantee for every source or outside workload")
+    }
+    let raw_name = isocast.proto.text(p, "name", "").trim().clone()
+    let name = if raw_name.is_empty() { "My setup" } else { raw_name }
+    let encoder = isocast.proto.object([("codec", isocast.proto.string(codec)), ("quality", isocast.proto.string("high")), ("container", isocast.proto.string("mov"))])
+    let iso = isocast.proto.object([("enabled", isocast.proto.value(!iso_sources.is_empty())), ("sources", isocast.proto.value(iso_sources)),
+        ("audio", isocast.proto.value(iso_audio)), ("encoder", encoder.clone())])
     let canvas = isocast.proto.object([("width", isocast.proto.value(w)), ("height", isocast.proto.value(h)), ("fps", isocast.proto.value(fps))])
-    let encoder = isocast.proto.object([("codec", isocast.proto.string("h264")), ("quality", isocast.proto.string("high")), ("container", isocast.proto.string("mov"))])
-    let program = isocast.proto.object([("enabled", isocast.proto.value(true)), ("encoder", encoder)])
-    let doc = isocast.proto.object([("version", isocast.proto.value(1u64)), ("name", isocast.proto.string(isocast.proto.text(p, "name", "My setup"))), ("canvas", canvas),
-        ("recording", isocast.proto.object([("folder", isocast.proto.string(isocast.proto.text(p, "folder", folder))), ("iso", iso), ("program", program)])), ("sources", isocast.proto.array(sources)), ("scenes", isocast.proto.array(scenes))])
+    let program = isocast.proto.object([("enabled", isocast.proto.value(true)), ("filename", isocast.proto.string("{date} {time}")),
+        ("encoder", encoder), ("audio", isocast.proto.value(program_audio))])
+    let scenes = init_scenes(w, h, has_camera, layout_name)
+    let transition = isocast.proto.object([("kind", isocast.proto.string("fade")), ("duration_ms", isocast.proto.value(300u64))])
+    let doc = isocast.proto.object([("version", isocast.proto.value(1u64)), ("name", isocast.proto.string(name)), ("canvas", canvas),
+        ("transition", transition),
+        ("recording", isocast.proto.object([("folder", isocast.proto.string(folder)), ("keep_free_gb", isocast.proto.value(1.0f64)), ("iso", iso), ("program", program)])),
+        ("sources", isocast.proto.array(sources)), ("scenes", isocast.proto.array(scenes))])
     let setup = isocast.proto.from_setup(doc)?
     let issues = isocast.proto.validate(setup)
-    let applied = if isocast.proto.flag(p, "apply", false) { isocast.control.apply_document(mut s.ctl, mut out, caller, doc, false)? } else { std.json.Value.Null }
+    let applied = if isocast.proto.flag(p, "apply", false) {
+        onboard_apply_idle(mut s, mut out, caller, doc, false)?
+    } else { std.json.Value.Null }
     let shown = if !applied.is_null() { s.ctl.setup } else { setup }
-    isocast.proto.object([("setup", isocast.proto.setup_result(shown)), ("notes", isocast.proto.value(notes)), ("problems", isocast.proto.value(issues)), ("applied", applied)])
+    let reply = isocast.proto.object([("setup", isocast.proto.setup_result(shown)), ("notes", isocast.proto.value(notes)), ("problems", isocast.proto.value(issues))])
+    if !applied.is_null() { assigned(reply, "applied", applied) } else { reply }
 }
 
 priv fn advisor_rpc(mut s: Server, io: reactor.Loop, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, req: isocast.proto.Request)
@@ -118,13 +446,13 @@ priv fn advisor_rpc(mut s: Server, io: reactor.Loop, mut out: isocast.control.Ou
     let method = req.method
     let p = req.params
     match method {
-        "encoder_options" => encoder_options(),
+        "encoder_options" => encoder_options_for(s.cfg.os, cached_machine_info(mut s)),
         "gpu_adapter" => isocast.proto.get(s.ctl.snapshot.devices, "gpu_adapter"),
         "init_setup" => init_setup(mut s, mut out, caller, p)?,
         "speed_test" => speed_request(mut s, caller, req)?,
         "machine_profile" => machine_status(s),
         "machine_calibrate" => {
-            if s.demand.running || live_output(s) || optimizer_busy(s) || s.calibration.start != 0 { fail wrong_state("machine_calibrate: engine must be idle") }
+            if output_busy(s) || optimizer_busy(s) || s.calibration.start != 0 { fail wrong_state("machine_calibrate: stop active outputs first") }
             s.calibration.start = micros()
             s.calibration.error = ""
             machine_status(s)
@@ -174,6 +502,25 @@ priv fn measured_outputs(setup: isocast.proto.Setup, stream: bool, devices: std.
             ("width", isocast.proto.value(w)), ("height", isocast.proto.value(h)), ("pixels_per_second", isocast.proto.value(pixels)),
             ("codec", if kind == "stream" { isocast.proto.string("h264") } else if kind == "iso" { isocast.proto.string(isocast.proto.iso_effective_codec(setup)) } else { isocast.proto.string(setup.recording.codec) }),
             ("protected", isocast.proto.value(kind != "iso")), ("assumed", isocast.proto.value(true))]))
+    }
+    for c in setup.canvases {
+        if c.width < 16 || c.height < 16 { continue }
+        let cfps = std.num.max(1u32, c.fps)
+        let px = c.width.to_u64() * c.height.to_u64() * cfps.to_u64()
+        if c.recording.is_object() && isocast.proto.flag(c.recording, "enabled", true) {
+            let enc = isocast.proto.get(c.recording, "encoder")
+            let codec = isocast.proto.text(enc, "codec", setup.recording.codec)
+            rows.push(isocast.proto.object([("kind", isocast.proto.string("program")), ("output", isocast.proto.string("${c.id}-program")),
+                ("fps", isocast.proto.value(cfps)), ("width", isocast.proto.value(c.width)), ("height", isocast.proto.value(c.height)),
+                ("pixels_per_second", isocast.proto.value(px)), ("codec", isocast.proto.string(codec)),
+                ("protected", isocast.proto.value(true)), ("assumed", isocast.proto.value(true))]))
+        }
+        if stream && c.stream.is_object() && isocast.proto.flag(c.stream, "enabled", true) {
+            rows.push(isocast.proto.object([("kind", isocast.proto.string("stream")), ("output", isocast.proto.string("${c.id}-stream")),
+                ("fps", isocast.proto.value(cfps)), ("width", isocast.proto.value(c.width)), ("height", isocast.proto.value(c.height)),
+                ("pixels_per_second", isocast.proto.value(px)), ("codec", isocast.proto.string("h264")),
+                ("protected", isocast.proto.value(true)), ("assumed", isocast.proto.value(true))]))
+        }
     }
     rows
 }
@@ -357,17 +704,29 @@ priv fn machine_status(s: Server) -> std.json.Value needs { Host } {
 }
 
 priv fn finish_calibration(mut s: Server, io: reactor.Loop) needs { Host, Worker, mediaio.Storage } {
-    if s.calibration.start == 0 || micros()-s.calibration.start < 250000 { return }
+    if s.calibration.start == 0 { return }
+    if output_busy(s) || optimizer_busy(s) { s.calibration.start = 0; s.calibration.error = "Cancelled: engine busy"; return }
+    let waited = micros().saturating_sub(s.calibration.start)
+    if waited < 250000 { return }
+    // optimize_holding_media pauses an idle preview; wait for active() to exit
+    // before opening encoder banks.
+    if s.upload.media_active {
+        if waited > 10000000 { s.calibration.start = 0; s.calibration.error = "Cancelled: preview did not pause in time" }
+        return
+    }
     s.calibration.start = 0
-    if s.demand.running || optimizer_busy(s) { s.calibration.error = "Cancelled: engine busy"; return }
     let sample = isocast.proto.parse_setup(r#"{"version":1,"name":"Calibration","canvas":{"width":1280,"height":720,"fps":30},"sources":[{"id":"bars","kind":"test_pattern"}],"scenes":[{"id":"main","items":[{"source":"bars"}]}],"recording":{"program":{"encoder":{"codec":"h264"}}}}"#) ?? return
     let result = measure(s, io, sample) catch { e => { s.calibration.error = e.message.clone(); return } }
     let seconds = result.elapsed.to_f64()/1000000.0
     let hardware: Vec<str> = []
     if result.hardware && result.h264 { hardware.push("h264") }
     if result.hardware && result.hevc { hardware.push("hevc") }
-    let machine = isocast.proto.object([("os", isocast.proto.string(s.cfg.os)), ("chip", isocast.proto.string("unknown")), ("cores", isocast.proto.value(0u32)),
-        ("memory_gb", isocast.proto.value(0.0f64)), ("hardware_encoders", isocast.proto.value(hardware))])
+    let info = cached_machine_info(mut s)
+    let machine = isocast.proto.object([("os", isocast.proto.string(s.cfg.os)),
+        ("chip", isocast.proto.string(isocast.proto.text(info, "chip", "unknown"))),
+        ("cores", isocast.proto.value(isocast.proto.number(info, "cores", 0))),
+        ("memory_gb", isocast.proto.value(isocast.proto.get(info, "memory_gb").as_f64() ?? 0.0)),
+        ("hardware_encoders", isocast.proto.value(hardware))])
     let row = isocast.proto.object([("backend", isocast.proto.string(Host.label(.Video))), ("bit_depth", isocast.proto.value(8u32)), ("codec", isocast.proto.string("h264")),
         ("seconds", isocast.proto.value(seconds)), ("evidence", isocast.proto.string("diagnostic")), ("fps", isocast.proto.value(30u32)), ("frames", isocast.proto.value(result.frames)),
         ("width", isocast.proto.value(1280u32)), ("height", isocast.proto.value(720u32)), ("frames_per_second", isocast.proto.value(result.frames.to_f64()/seconds)),
@@ -386,7 +745,132 @@ priv fn finish_calibration(mut s: Server, io: reactor.Loop) needs { Host, Worker
 }
 
 priv fn upload_mbps(kbps: u64) -> str {
-    if kbps%1000 == 0 { "${kbps/1000} Mbps" } else { "${kbps/1000}.${(kbps%1000)/100} Mbps" }
+    let tenths = (kbps + 50) / 100
+    if tenths % 10 == 0 { "${tenths / 10} Mbps" } else { "${tenths / 10}.${tenths % 10} Mbps" }
+}
+
+priv fn quality_at_least_high(q: std.json.Value) -> std.json.Value {
+    if q.as_str() is .Some(name) {
+        if name == "very_high" || name == "incredible" { return q.clone() }
+        return isocast.proto.string("high")
+    }
+    if q.as_f64() is .Some(n) && n > 70.0 { return q.clone() }
+    isocast.proto.string("high")
+}
+
+priv fn quality_encoder_patch(enc: std.json.Value, fallback_codec: str, preferred: str, mut reset_depth: bool) -> std.json.Value {
+    let codec = isocast.proto.text(enc, "codec", fallback_codec)
+    if codec != "h264" && codec != "hevc" { return enc.clone() }
+    let out = if enc.is_object() { enc.clone() } else { isocast.proto.object([]) }
+    let next_codec = if preferred == "h264" || preferred == "hevc" { preferred.clone() } else { codec.clone() }
+    out = assigned(out, "codec", isocast.proto.string(next_codec))
+    out = assigned(out, "quality", quality_at_least_high(isocast.proto.get(out, "quality")))
+    if codec == "hevc" && next_codec == "h264" && isocast.proto.dimension(out, "bit_depth", 8) == 10 {
+        out = assigned(out, "bit_depth", isocast.proto.value(8u64))
+        reset_depth = true
+    }
+    out
+}
+
+priv fn camera_iso_ready(src: isocast.proto.Source, devices: std.json.Value) -> bool {
+    let perm = isocast.proto.text(isocast.proto.get(devices, "permissions"), "camera", "unknown")
+    if perm is "not_determined" | "denied" | "not_granted" | "restricted" { return false }
+    if !src.device.is_empty() {
+        let cams = isocast.proto.items(isocast.proto.get(devices, "cameras"))
+        if find_device_row(cams, src.device) is .Some(row) && isocast.proto.flag(row, "suspended", false) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn optimized_recording(doc_in: std.json.Value, setup: isocast.proto.Setup, preferred: str, devices: std.json.Value, mut notes: Vec<str>) -> std.json.Value {
+    let doc = doc_in.clone()
+    let reset_depth = false
+    let rec = isocast.proto.get(doc, "recording")
+    let prog = isocast.proto.get(rec, "program")
+    let prog_enc = quality_encoder_patch(isocast.proto.get(prog, "encoder"), setup.recording.codec, preferred, mut reset_depth)
+    let next_prog = isocast.proto.merge_patch(if prog.is_object() { prog } else { isocast.proto.object([]) },
+        isocast.proto.object([("enabled", isocast.proto.value(true)), ("encoder", prog_enc)]))
+    let iso = isocast.proto.get(rec, "iso")
+    let next_iso = if iso.is_object() { iso.clone() } else { isocast.proto.object([]) }
+    let iso_srcs = isocast.proto.strings(isocast.proto.get(next_iso, "sources"))
+    if iso_srcs.is_empty() {
+        let raw_list = isocast.proto.items(isocast.proto.get(doc, "sources"))
+        for i in 0..setup.sources.len() {
+            let src = setup.sources[i]
+            if i < raw_list.len() && isocast.proto.flag(raw_list[i], "placeholder", false) { continue }
+            if src.kind == "camera" && !camera_iso_ready(src, devices) { continue }
+            if src.kind is "display" | "window" | "application" | "camera" { iso_srcs.push(src.id.clone()) }
+        }
+        if !iso_srcs.is_empty() {
+            notes.push("records ${std.text.join(iso_srcs, ", ")} in ISO files of their own")
+            next_iso = assigned(next_iso, "sources", isocast.proto.value(iso_srcs.clone()))
+        }
+    }
+    next_iso = assigned(next_iso, "enabled", isocast.proto.value(!iso_srcs.is_empty()))
+    let iso_enc_raw = isocast.proto.get(next_iso, "encoder")
+    let iso_was_hevc = isocast.proto.text(iso_enc_raw, "codec", setup.recording.codec) == "hevc"
+    if iso_enc_raw.is_object() || !iso_srcs.is_empty() {
+        let iso_enc = quality_encoder_patch(iso_enc_raw, setup.recording.codec, preferred, mut reset_depth)
+        next_iso = assigned(next_iso, "encoder", iso_enc)
+    }
+    if iso_was_hevc && preferred == "h264" {
+        let raw_srcs = isocast.proto.items(isocast.proto.get(doc, "sources"))
+        let changed = false
+        let updated: Vec<std.json.Value> = []
+        for row in raw_srcs {
+            let se = isocast.proto.get(row, "encoder")
+            if se.is_object() && isocast.proto.dimension(se, "bit_depth", 8) == 10 &&
+                isocast.proto.text(se, "codec", "h264") == "h264" {
+                updated.push(assigned(row, "encoder", assigned(se, "bit_depth", isocast.proto.value(8u64))))
+                reset_depth = true
+                changed = true
+            } else { updated.push(row.clone()) }
+        }
+        if changed { doc = assigned(doc, "sources", isocast.proto.array(updated)) }
+    }
+    if reset_depth {
+        notes.push("switched 10-bit HEVC to 8-bit H.264 (H.264 only supports 8-bit here)")
+    }
+    let next_rec = if rec.is_object() { rec.clone() } else { isocast.proto.object([]) }
+    next_rec = assigned(next_rec, "program", next_prog)
+    next_rec = assigned(next_rec, "iso", next_iso)
+    assigned(doc, "recording", next_rec)
+}
+
+priv fn benchmark_folder(s: Server, caller: isocast.proto.Caller, dir: str)
+    -> str needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    if caller is .LocalPerson { .. } {
+        let checked = validate_raw_local_path(s, dir, "folder")?
+        if !(std.sys.Fs.exists(checked) ?? false) {
+            std.sys.Fs.make_dir_all(checked) ?? fail isocast.proto.invalid("folder: could not create $checked")
+        }
+        return resolve_local_path(s, checked, "folder")?
+    }
+    if caller is .Plugin { .. } {
+        let ext = live_plugin(s, caller) ?? fail isocast.proto.denied("folder: plugin not enabled")
+        let checked = validate_raw_local_path(s, dir, "folder")?
+        let hidden = hidden_recording_roots(s)
+        let roots: Vec<str> = [r.clone() for r in s.book.roots.get()]
+        if ext.recordings.is_empty() {
+            if path_in_recording_roots(s, checked, hidden) {
+                fail isocast.proto.denied("folder: plugin needs recordings grant")
+            }
+            // Resolve through any existing symlink ancestor before creating subdirectories.
+            let preview = authorize_input_path(s, dir, roots, "folder", "folder: outside allowed folders")?
+            if path_in_recording_roots(s, preview, hidden) {
+                fail isocast.proto.denied("folder: plugin needs recordings grant")
+            }
+        }
+        let resolved = authorize_output_dir(s, dir, roots, "folder", true)?
+        if ext.recordings.is_empty() && path_in_recording_roots(s, resolved, hidden) {
+            fail isocast.proto.denied("folder: plugin needs recordings grant")
+        }
+        return resolved
+    }
+    let roots: Vec<str> = [r.clone() for r in s.book.roots.get()]
+    authorize_output_dir(s, dir, roots, "folder", true)?
 }
 
 priv fn optimized_stream(setup: isocast.proto.Setup, goal: str, service: str, server: std.json.Value,
@@ -473,10 +957,8 @@ priv fn benchmark(mut s: Server, io: reactor.Loop, mut out: isocast.control.Outc
     let problems = if data.is_null() { isocast.proto.validate_edit(setup, setup) } else { isocast.proto.validate(setup) }
     if !problems.is_empty() { fail isocast.proto.invalid(problems[0].message) }
     if method == "estimate_capacity" { return capacity(mut s, setup, p)? }
-    if method == "optimize" {
-        if output_busy(s) { fail wrong_state("not while recording or streaming: the benchmark would compete for the encoders; stop first") }
-        if s.calibration.start != 0 { fail wrong_state("optimize: wait for calibration to finish") }
-    } else if s.demand.running || live_output(s) { fail wrong_state("tune: stop active outputs first") }
+    if output_busy(s) { fail wrong_state("not while recording or streaming: the benchmark would compete for the encoders; stop first") }
+    if s.calibration.start != 0 { fail wrong_state("$method: wait for calibration to finish") }
     let goal = isocast.proto.text(p, "goal", "")
     let speed = std.json.Value.Null
     let changes: Vec<str> = []
@@ -500,24 +982,17 @@ priv fn benchmark(mut s: Server, io: reactor.Loop, mut out: isocast.control.Outc
             doc = optimized_stream(setup, goal, service, isocast.proto.get(p, "server"), upload, mut changes)?
         }
         if goal != "streaming" {
-            let enc = isocast.proto.object([("quality", isocast.proto.string("high"))])
-            doc = isocast.proto.merge_patch(doc, isocast.proto.object([("recording", isocast.proto.object([("program", isocast.proto.object([("enabled", isocast.proto.value(true)), ("encoder", enc)]))]))]))
+            let preferred = preferred_codec(s.cfg.os, cached_machine_info(mut s))
+            doc = optimized_recording(doc, setup, preferred, s.ctl.snapshot.devices, mut changes)
         }
         setup = isocast.proto.from_setup(doc)?
         let issues = isocast.proto.validate_edit(s.ctl.setup, setup)
         if !issues.is_empty() { fail isocast.proto.invalid(issues[0].message) }
     }
-    if !setup.canvases.is_empty() && (setup.canvases.any { c => c.recording.is_object() || c.stream.is_object() }) { fail unavailable("tune: cannot measure additional canvas outputs") }
     let dir = isocast.proto.text(p, "folder", if setup.recording.folder.is_empty() { s.book.dir.clone() } else { setup.recording.folder.clone() })
-    let resolved = resolve_local_path(s, dir, "folder")?
-    if !(caller is .LocalPerson { .. }) && !s.book.roots.allows(resolved) { fail isocast.proto.denied("folder: outside shared folders") }
-    if caller is .Plugin { .. } {
-        let ext = live_plugin(s, caller) ?? fail isocast.proto.denied("folder: plugin not enabled")
-        if ext.recordings.is_empty() && path_in_recording_roots(s, resolved, hidden_recording_roots(s)) {
-            fail isocast.proto.denied("folder: plugin needs recordings grant")
-        }
-    }
-    let diagnostic = if method == "optimize" {
+    let resolved = benchmark_folder(s, caller, dir)?
+    let has_client = s.clients.any { peer => peer.fd == req.client_id && !peer.drop }
+    let diagnostic = if method == "optimize" || has_client {
         let .Some(done) = s.upload.diagnostic.take() else {
             defer_diagnostic(mut s, req, setup, resolved, speed)?
             return .Null
@@ -553,10 +1028,14 @@ priv fn benchmark(mut s: Server, io: reactor.Loop, mut out: isocast.control.Outc
     let applied = if apply {
         let scene = s.ctl.scene.clone()
         let vertical = s.ctl.vertical.clone()
+        let cscenes = s.ctl.canvas_scenes.clone()
+        let cpreviews = s.ctl.canvas_previews.clone()
         let done = isocast.control.apply_document(mut s.ctl, mut out, caller, setup.raw, false)?
         if s.demand.running {
             s.ctl.scene = scene
             s.ctl.vertical = vertical
+            s.ctl.canvas_scenes = cscenes
+            s.ctl.canvas_previews = cpreviews
         }
         done
     } else { std.json.Value.Null }
@@ -680,5 +1159,74 @@ test "estimate_capacity caches software_renderer separately when hardware_encode
             let count = calls.with_mutex { c => c.n }
             assert count == 1
         }
+    }
+}
+
+test "encoder_options filters ProRes to macOS, gates HEVC on probed support, and includes mkv" {
+    let mac = isocast.proto.items(encoder_options_for("macos", .Null))
+    let mac_codecs = [isocast.proto.text(r, "codec", "") for r in mac]
+    assert mac_codecs.len() == 7 && mac_codecs.contains("prores422") && mac_codecs.contains("hevc")
+    assert isocast.proto.strings(isocast.proto.get(mac[0], "containers")) == ["mov", "mp4", "mkv"]
+    assert isocast.proto.strings(isocast.proto.get(mac[2], "containers")) == ["mov"]
+    let lin_sw = isocast.proto.parse_json(r#"{"encoders_probed":true,"hardware_encoders":[],"software_encoders":["OpenH264 (software)"]}"#)?
+    let lin = isocast.proto.items(encoder_options_for("linux", lin_sw))
+    assert [isocast.proto.text(r, "codec", "") for r in lin] == ["h264"]
+    assert isocast.proto.strings(isocast.proto.get(lin[0], "containers")) == ["mov", "mp4", "mkv"]
+    let lin_hw = isocast.proto.parse_json(r#"{"encoders_probed":true,"hardware_encoders":["VA-API (H.264)","VA-API (HEVC)"],"software_encoders":[]}"#)?
+    assert [isocast.proto.text(r, "codec", "") for r in isocast.proto.items(encoder_options_for("linux", lin_hw))] == ["h264", "hevc"]
+    let win = isocast.proto.items(encoder_options_for("windows", .Null))
+    assert [isocast.proto.text(r, "codec", "") for r in win] == ["h264", "hevc"]
+}
+
+test "init_setup populates program.audio, expands tilde, creates Linux portal display and picks best camera" {
+    provide { Host.Disabled, std.sys.MemFs, mediaio.Sim } {
+        let cfg = Settings { os: "linux", home: "/home/u", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        let book = Book { dir: "/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new() }
+        let s = Server { local: 1, book, cfg: cfg.clone(), key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(default_setup(cfg)?) }
+        s.ctl.snapshot.devices = isocast.proto.parse_json(r#"{"displays":[],"cameras":[{"id":"dv","name":"Desk View","kind":"desk_view"},{"id":"bi","name":"Built-in","kind":"built_in"},{"id":"usb","name":"USB Cam","kind":"external"}],"microphones":[{"id":"m1","name":"Mic 1","default":true}],"permissions":{"screen_recording":"unknown","camera":"granted","microphone":"unknown","system_audio":"unknown"}}"#)?
+        let out = isocast.control.Outcome { reply: .Immediate("") }
+        let person = isocast.proto.Caller.LocalPerson { by: "app" }
+        let p = isocast.proto.parse_json(r#"{"folder":"~/Videos/Takes","layout":"top_left","width":1080,"height":1920,"fps":30,"name":"Show","apply":false}"#)?
+        let res = init_setup(mut s, mut out, person, p)?
+        assert res.get_view("applied").is_none()
+        assert isocast.proto.items(isocast.proto.get(res, "problems")).is_empty()
+        let got = isocast.proto.get(res, "setup")
+        let rec = isocast.proto.get(got, "recording")
+        assert isocast.proto.text(rec, "folder", "") == "/home/u/Videos/Takes"
+        assert isocast.proto.strings(isocast.proto.get(isocast.proto.get(rec, "program"), "audio")) == ["mic", "desktop-audio"]
+        assert isocast.proto.strings(isocast.proto.get(isocast.proto.get(rec, "iso"), "audio")) == ["mic"]
+        let srcs = isocast.proto.items(isocast.proto.get(got, "sources"))
+        assert isocast.proto.text(srcs[0], "kind", "") == "display" && isocast.proto.text(srcs[0], "display", "") == "main"
+        assert isocast.proto.text(srcs[1], "device", "") == "usb"
+        let scs = isocast.proto.items(isocast.proto.get(got, "scenes"))
+        assert [isocast.proto.text(sc, "id", "") for sc in scs] == ["screen-and-camera", "camera", "screen"]
+        // Vertical top_left puts camera above screen.
+        let items = isocast.proto.items(isocast.proto.get(scs[0], "items"))
+        let sy = isocast.proto.number(isocast.proto.get(items[1], "rect"), "y", 0)
+        let cy = isocast.proto.number(isocast.proto.get(items[2], "rect"), "y", 0)
+        assert cy < sy
+        // Recording optimization keeps higher quality, switches 10-bit HEVC to 8-bit H.264 on Linux, and creates missing folders for LocalPerson.
+        let base = isocast.proto.parse_setup(r#"{"version":1,"name":"Q","canvas":{"width":1920,"height":1080,"fps":60},"recording":{"folder":"/home/u/Videos/New","program":{"encoder":{"codec":"hevc","quality":"very_high","bit_depth":10}}},"sources":[{"id":"scr","kind":"display","display":"main"}],"scenes":[{"id":"main","items":[{"source":"scr"}]}]}"#)?
+        let notes: Vec<str> = []
+        let opt_doc = optimized_recording(base.raw, base, "h264", .Null, mut notes)
+        let opt = isocast.proto.from_setup(opt_doc)?
+        assert opt.recording.codec == "h264" && opt.recording.bit_depth == 8
+        assert isocast.proto.text(opt.recording.encoder, "quality", "") == "very_high"
+        assert isocast.proto.strings(isocast.proto.get(opt.recording.iso, "sources")) == ["scr"]
+        // Unavailable (suspended or not_determined) cameras are not auto-added to ISO sources.
+        let cam_only = isocast.proto.parse_setup(r#"{"version":1,"name":"C","canvas":{"width":1280,"height":720,"fps":30},"recording":{"folder":"/home/u/Videos/New","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"cam","kind":"camera","device":"c1"}],"scenes":[{"id":"main","items":[{"source":"cam"}]}]}"#)?
+        let susp_devs = isocast.proto.parse_json(r#"{"cameras":[{"id":"c1","name":"Cam","suspended":true}],"permissions":{"camera":"granted"}}"#)?
+        let opt_susp = isocast.proto.from_setup(optimized_recording(cam_only.raw, cam_only, "h264", susp_devs, mut notes))?
+        assert isocast.proto.strings(isocast.proto.get(opt_susp.recording.iso, "sources")).is_empty()
+        let unask_devs = isocast.proto.parse_json(r#"{"cameras":[{"id":"c1","name":"Cam"}],"permissions":{"camera":"not_determined"}}"#)?
+        let opt_unask = isocast.proto.from_setup(optimized_recording(cam_only.raw, cam_only, "h264", unask_devs, mut notes))?
+        assert isocast.proto.strings(isocast.proto.get(opt_unask.recording.iso, "sources")).is_empty()
+        std.sys.Fs.make_dir_all("/home/u")?
+        let made = benchmark_folder(s, person, "~/Videos/New")?
+        assert made == "/home/u/Videos/New" && (std.sys.Fs.exists(made) ?? false)
+        assert (try benchmark_folder(s, .LocalMcp { client: "c" }, "/home/u/Videos/Other")) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
     }
 }

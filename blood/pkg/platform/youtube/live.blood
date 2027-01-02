@@ -148,6 +148,9 @@ pub fn list_broadcasts(token: secrets.Secret, page_token: Option<str>) -> HttpRe
     let path = page_path("liveBroadcasts?part=snippet,status,contentDetails&broadcastType=all", page_token)?
     request(token, "GET", path, "")?
 }
+pub fn get_broadcast(token: secrets.Secret, id: str) -> HttpRequest fails { Error } {
+    request(token, "GET", "liveBroadcasts?part=snippet,status,contentDetails&id=${component(id)?}", "")?
+}
 priv fn valid_privacy(s: str) -> bool { s == "public" || s == "private" || s == "unlisted" }
 priv fn broadcast(n: std.json.DocNode) -> Broadcast fails { Error } {
     let s = object(n, "snippet")?
@@ -183,10 +186,15 @@ pub fn update_broadcast(token: secrets.Secret, value: Broadcast) -> HttpRequest 
         || value.title.contains("<") || value.title.contains(">") || value.description.contains("<") || value.description.contains(">") {
         fail .InvalidRequest
     }
-    let _ = std.time.parse_rfc3339(value.scheduled_start) ?? fail .InvalidRequest
+    if !value.scheduled_start.is_empty() {
+        let _ = std.time.parse_rfc3339(value.scheduled_start) ?? fail .InvalidRequest
+    }
     let body = "{\"id\":${std.json.encode(value.id)},\"snippet\":{\"title\":${std.json.encode(value.title)},"
-    body.push("\"description\":${std.json.encode(value.description)},\"scheduledStartTime\":${std.json.encode(value.scheduled_start)}},")
-    body.push("\"status\":{\"privacyStatus\":${std.json.encode(value.privacy)}}}")
+    body.push("\"description\":${std.json.encode(value.description)}")
+    if !value.scheduled_start.is_empty() {
+        body.push(",\"scheduledStartTime\":${std.json.encode(value.scheduled_start)}")
+    }
+    body.push("},\"status\":{\"privacyStatus\":${std.json.encode(value.privacy)}}}")
     request(token, "PUT", "liveBroadcasts?part=snippet,status", body)?
 }
 pub fn transition_broadcast(token: secrets.Secret, id: str, target: str) -> HttpRequest fails { Error } {
@@ -201,6 +209,9 @@ pub fn bind_broadcast(token: secrets.Secret, id: str, stream_id: str) -> HttpReq
 
 pub fn list_streams(token: secrets.Secret, page_token: Option<str>) -> HttpRequest fails { Error } {
     request(token, "GET", page_path("liveStreams?part=snippet,cdn,status", page_token)?, "")?
+}
+pub fn get_stream(token: secrets.Secret, id: str) -> HttpRequest fails { Error } {
+    request(token, "GET", "liveStreams?part=snippet,cdn,status&id=${component(id)?}", "")?
 }
 priv fn add_ingest(mut stream: LiveStream, n: std.json.DocNode, key: str, secure: bool, backup: bool) fails { Error } {
     if n.get(key).is_none() { return }
@@ -276,6 +287,105 @@ pub fn parse_concurrent_viewers(status: u16, bytes: [u8]) -> Option<u64> fails {
     let details = object(n, "liveStreamingDetails")?
     let .Some(count) = details.get("concurrentViewers") else { return .None }
     .Some(unsigned(count)?)
+}
+
+pub struct Category { pub id: str, pub name: str }
+
+pub fn list_categories(token: secrets.Secret, region_code: str) -> HttpRequest fails { Error } {
+    let code = if region_code.is_empty() { "US" } else { std.text.ascii_upper_str(region_code) }
+    if code.len() != 2 || !std.text.is_ascii_alpha(code.byte(0)) || !std.text.is_ascii_alpha(code.byte(1)) {
+        fail .InvalidRequest
+    }
+    request(token, "GET", "videoCategories?part=snippet&regionCode=$code", "")?
+}
+
+pub fn parse_categories(status: u16, bytes: [u8]) -> Vec<Category> fails { Error } {
+    let d = response(status, bytes)?
+    let a = items(d.root(), 200)?
+    let out: Vec<Category> = []
+    let it = a.elems()
+    while it.next(a) is .Some(n) {
+        let s = object(n, "snippet")?
+        let assignable = if s.get("assignable") is .Some(v) { v.as_bool() ?? false } else { true }
+        if !assignable { continue }
+        let id = required(n, "id")?
+        let name = chat.sanitize(required(s, "title")?, 200)
+        if !name.is_empty() { out.push(Category { id, name }) }
+    }
+    out
+}
+
+/// Broadcast category lives on the matching Video resource; retain writable
+/// snippet fields because videos.update clears omitted ones.
+pub struct VideoMeta {
+    pub id: str, pub title: str, pub description: str = "", pub category_id: str = "",
+    pub tags: Vec<str> = [], pub default_language: str = "", pub default_audio_language: str = "",
+    pub concurrent_viewers: Option<u64> = .None, pub active_live_chat_id: str = "",
+}
+
+pub fn get_video(token: secrets.Secret, id: str) -> HttpRequest fails { Error } {
+    request(token, "GET", "videos?part=snippet,liveStreamingDetails&id=${component(id)?}", "")?
+}
+
+pub fn parse_video(status: u16, bytes: [u8]) -> Option<VideoMeta> fails { Error } {
+    let d = response(status, bytes)?
+    let a = items(d.root(), 1)?
+    let it = a.elems()
+    let .Some(n) = it.next(a) else { return .None }
+    if !n.is_object() { fail .InvalidResponse }
+    let s = object(n, "snippet")?
+    let tags: Vec<str> = []
+    if s.get("tags") is .Some(list) && !list.is_null() {
+        if !list.is_array() || list.len() > 500 { fail .InvalidResponse }
+        let ti = list.elems()
+        while ti.next(list) is .Some(t) {
+            let v = t.as_str() ?? fail .InvalidResponse
+            if v.len() > 500 { fail .TooLarge }
+            tags.push(v)
+        }
+    }
+    let viewers: Option<u64> = .None
+    let live_chat = ""
+    if n.get("liveStreamingDetails") is .Some(ld) && !ld.is_null() {
+        if !ld.is_object() { fail .InvalidResponse }
+        if ld.get("concurrentViewers") is .Some(c) && !c.is_null() { viewers = .Some(unsigned(c)?) }
+        live_chat = optional(ld, "activeLiveChatId", 4096)?
+    }
+    .Some(VideoMeta {
+        id: required(n, "id")?, title: required(s, "title")?,
+        description: optional(s, "description", 5000)?,
+        category_id: optional(s, "categoryId", 32)?, tags,
+        default_language: optional(s, "defaultLanguage", 32)?,
+        default_audio_language: optional(s, "defaultAudioLanguage", 32)?,
+        concurrent_viewers: viewers, active_live_chat_id: live_chat,
+    })
+}
+
+pub fn update_video_snippet(token: secrets.Secret, meta: VideoMeta) -> HttpRequest fails { Error } {
+    if !visible(meta.id) || meta.id.len() > 4096 || meta.title.is_empty() || meta.title.len() > 400
+        || chat.sanitize(meta.title, 100) != meta.title || meta.title.contains("<") || meta.title.contains(">")
+        || meta.description.len() > 5000 || meta.description.contains("<") || meta.description.contains(">")
+        || meta.category_id.is_empty() || meta.category_id.len() > 32 {
+        fail .InvalidRequest
+    }
+    for i in 0..meta.category_id.len() {
+        if !std.text.is_ascii_digit(meta.category_id.byte(i)) { fail .InvalidRequest }
+    }
+    let body = "{\"id\":${std.json.encode(meta.id)},\"snippet\":{\"title\":${std.json.encode(meta.title)},"
+    body.push("\"categoryId\":${std.json.encode(meta.category_id)},\"description\":${std.json.encode(meta.description)}")
+    if !meta.tags.is_empty() { body.push(",\"tags\":${std.json.encode(meta.tags)}") }
+    if !meta.default_language.is_empty() { body.push(",\"defaultLanguage\":${std.json.encode(meta.default_language)}") }
+    if !meta.default_audio_language.is_empty() { body.push(",\"defaultAudioLanguage\":${std.json.encode(meta.default_audio_language)}") }
+    body.push("}}")
+    request(token, "PUT", "videos?part=snippet", body)?
+}
+
+pub fn parse_video_update(status: u16, bytes: [u8]) -> VideoMeta fails { Error } {
+    let d = response(status, bytes)?
+    let n = d.root()
+    let s = object(n, "snippet")?
+    VideoMeta { id: required(n, "id")?, title: required(s, "title")?,
+        description: optional(s, "description", 5000)?, category_id: required(s, "categoryId")? }
 }
 
 /// YouTube cuepoints request an ad break. A host must never use this as a private bookmark.
@@ -376,6 +486,8 @@ test "YouTube stream health, primary and backup transports and key isolation" {
     let token = secrets.Secret.new("private-bearer")
     let req = list_streams(token, .None)?
     assert req.url.ends_with("liveStreams?part=snippet,cdn,status&mine=true&maxResults=50") && !req.url.contains("private-bearer")
+    assert get_broadcast(token, "b+1")?.url.ends_with("liveBroadcasts?part=snippet,status,contentDetails&id=b%2B1")
+    assert get_stream(token, "s/1")?.url.ends_with("liveStreams?part=snippet,cdn,status&id=s%2F1")
     let rows = parse_streams(200, stream_page())?
     assert rows.len() == 1 && rows[0].health.is_live && rows[0].health_status == .Bad
     assert rows[0].configuration_issues[0].kind == "audioBitrateLow" && rows[0].configuration_issues[0].severity == "warning"
@@ -413,6 +525,17 @@ test "YouTube audience, ad cuepoint and inserted message through Hub" {
     assert parse_concurrent_viewers(200, r#"{"items":[{"liveStreamingDetails":{"concurrentViewers":"234"}}]}"#)? == .Some(234)
     assert parse_concurrent_viewers(200, r#"{"items":[{"liveStreamingDetails":{}}]}"#)?.is_none()
     assert (try parse_concurrent_viewers(200, r#"{"items":[{"liveStreamingDetails":{"concurrentViewers":"-1"}}]}"#)) is .Err(.InvalidResponse)
+    let cats_req = list_categories(token, "us")?
+    assert cats_req.url.ends_with("videoCategories?part=snippet&regionCode=US")
+    let cats = parse_categories(200, r#"{"items":[{"id":"20","snippet":{"title":"Gaming","assignable":true}},{"id":"18","snippet":{"title":"Short Movies","assignable":false}}]}"#)?
+    assert cats.len() == 1 && cats[0].id == "20" && cats[0].name == "Gaming"
+    let .Some(vm) = parse_video(200, r#"{"items":[{"id":"b1","snippet":{"title":"Show","description":"Notes","categoryId":"28","tags":["dev"],"defaultAudioLanguage":"en-GB"},"liveStreamingDetails":{"concurrentViewers":"99","activeLiveChatId":"lc1"}}]}"#)? else { fail Error.InvalidResponse }
+    assert vm.category_id == "28" && vm.concurrent_viewers == .Some(99) && vm.active_live_chat_id == "lc1" && vm.tags == ["dev"]
+    vm.category_id = "20"
+    let vup = update_video_snippet(token, vm)?
+    assert vup.method == "PUT" && vup.url.ends_with("videos?part=snippet") && vup.body.contains(r#""categoryId":"20""#) && vup.body.contains(r#""defaultAudioLanguage":"en-GB""#) && vup.body.contains(r#""tags":["dev"]"#)
+    let done = parse_video_update(200, r#"{"id":"b1","snippet":{"title":"Show","categoryId":"20"}}"#)?
+    assert done.id == "b1" && done.category_id == "20"
     let cue = insert_cuepoint(token, "b1", 30)?
     assert cue.method == "POST" && cue.url.ends_with("liveBroadcasts/cuepoint?id=b1") && parse_cuepoint(200, cue.body)? == 30
     let b = parse_broadcast(200, sample_broadcast())?

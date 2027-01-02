@@ -1,0 +1,181 @@
+namespace isocast.proto
+
+priv fn prefs_check_stream(mut out: Vec<Problem>, s: std.json.Value, prev: std.json.Value, path: str, edit: bool) {
+    if !s.is_object() { return }
+    let rc = get(s, "rate_control")
+    if !rc.is_null() && (!edit || rc != get(prev, "rate_control")) {
+        if !(rc.as_str() is .Some("constant") | .Some("average") | .Some("cbr")) {
+            issue(mut out, "$path.rate_control", "expected constant or average")
+        }
+    }
+    let ki = get(s, "keyframe_interval_seconds")
+    if !ki.is_null() && (!edit || ki != get(prev, "keyframe_interval_seconds")) {
+        if !(ki.as_u64() is .Some(n) && n >= 1 && n <= 10) {
+            issue(mut out, "$path.keyframe_interval_seconds", "expected 1..10 seconds")
+        }
+    }
+    let prev_dests = items(get(prev, "destinations"))
+    for d in items(get(s, "destinations")) {
+        let id = text(d, "id", "")
+        let pd = (prev_dests.find { x => text(x, "id", "") == id }) ?? std.json.Value.Null
+        let drc = get(d, "rate_control")
+        if !drc.is_null() && (!edit || drc != get(pd, "rate_control")) {
+            if !(drc.as_str() is .Some("constant") | .Some("average") | .Some("cbr")) {
+                issue(mut out, "$path.destinations.rate_control", "expected constant or average")
+            }
+        }
+        let dki = get(d, "keyframe_interval_seconds")
+        if !dki.is_null() && (!edit || dki != get(pd, "keyframe_interval_seconds")) {
+            if !(dki.as_u64() is .Some(n) && n >= 1 && n <= 10) {
+                issue(mut out, "$path.destinations.keyframe_interval_seconds", "expected 1..10 seconds")
+            }
+        }
+    }
+}
+
+priv fn prefs_check_vcam(mut out: Vec<Problem>, s: Setup, cfg: std.json.Value) {
+    if !cfg.is_object() {
+        issue(mut out, "virtual_camera", "expected an object")
+        return
+    }
+    let target_v = get(cfg, "target")
+    if !target_v.is_null() && !target_v.is_str() {
+        issue(mut out, "virtual_camera.target", "expected program, preview, scene, source, vertical or canvas")
+        return
+    }
+    let target = text(cfg, "target", "program")
+    for key in ["scene", "source", "canvas"] {
+        let v = get(cfg, key)
+        if !v.is_null() && (key != target || !v.is_str()) {
+            issue(mut out, "virtual_camera.$key", "only valid as an id with target = $key")
+        }
+    }
+    let name = if target == "vertical" { "vertical" } else { text(cfg, target, "") }
+    match target {
+        "program" | "preview" => {}
+        "scene" => {
+            if !(s.scenes.any { sc => sc.id == name }) {
+                issue(mut out, "virtual_camera.scene", "expected a scene id")
+            }
+        }
+        "source" => {
+            let audio: Vec<str> = ["tone", "mic", "microphone", "audio_input", "system_audio", "desktop_audio", "desktop", "application_audio", "app_audio"]
+            if !(s.sources.any { src => src.id == name && !audio.contains(src.kind) }) {
+                issue(mut out, "virtual_camera.source", "expected a video source id")
+            }
+        }
+        "vertical" | "canvas" => {
+            if !(s.canvases.any { c => c.id == name }) {
+                issue(mut out, "virtual_camera.canvas", "missing canvas")
+            }
+        }
+        _ => issue(mut out, "virtual_camera.target", "expected program, preview, scene, source, vertical or canvas"),
+    }
+    let wv = get(cfg, "width")
+    let hv = get(cfg, "height")
+    if wv.is_null() != hv.is_null() {
+        issue(mut out, "virtual_camera.width", "specify both width and height")
+    } else if !wv.is_null() {
+        let w = wv.as_u64() ?? 0
+        let h = hv.as_u64() ?? 0
+        let modes = [(1280u64, 720u64), (1920u64, 1080u64), (2560u64, 1440u64), (3840u64, 2160u64), (720u64, 1280u64), (1080u64, 1920u64)]
+        if !(modes.any { m => m.0 == w && m.1 == h }) {
+            issue(mut out, "virtual_camera.width", "expected 1280x720, 1920x1080, 2560x1440, 3840x2160, 720x1280 or 1080x1920")
+        }
+    }
+}
+
+priv fn prefs_check(mut out: Vec<Problem>, s: Setup, before: Setup, edit: bool) {
+    if !s.name.is_empty() && s.name.trim().is_empty() && (!edit || s.name != before.name) {
+        issue(mut out, "name", "expected a setup name")
+    }
+    prefs_check_stream(mut out, get(s.raw, "stream"), get(before.raw, "stream"), "stream", edit)
+    for extra in s.canvases {
+        let prev = (before.canvases.find { c => c.id == extra.id }).map { move c => c.stream } ?? std.json.Value.Null
+        prefs_check_stream(mut out, extra.stream, prev, "canvases.${extra.id}.stream", edit)
+    }
+    let alerts = get(get(s.raw, "audio"), "alerts")
+    let prev_alerts = get(get(before.raw, "audio"), "alerts")
+    if !alerts.is_null() && (!edit || alerts != prev_alerts) {
+        if !alerts.is_object() {
+            issue(mut out, "audio.alerts", "expected an object")
+        } else {
+            let talk = get(alerts, "talking_while_muted")
+            if !talk.is_null() && !talk.is_bool() && (!edit || talk != get(prev_alerts, "talking_while_muted")) {
+                issue(mut out, "audio.alerts.talking_while_muted", "expected true or false")
+            }
+            for field in ["dead_mic_seconds", "silent_program_seconds"] {
+                let v = get(alerts, field)
+                if !v.is_null() && (!edit || v != get(prev_alerts, field)) {
+                    if !(v.as_u64() is .Some(n) && n <= 3600) {
+                        issue(mut out, "audio.alerts.$field", "expected 0 (off) or 1..3600 seconds")
+                    }
+                }
+            }
+        }
+    }
+    let sa = get(s.recording.iso, "source_audio")
+    let prev_sa = get(before.recording.iso, "source_audio")
+    if !sa.is_null() && (!edit || sa != prev_sa) {
+        if sa is .Object { keys, values } {
+            let ids = [src.id.clone() for src in s.sources]
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                let v = values.get(i)
+                if v.is_null() { continue }
+                if !ids.contains(k) {
+                    issue(mut out, "recording.iso.source_audio.$k", "unknown source $k")
+                    continue
+                }
+                if !v.is_array() {
+                    issue(mut out, "recording.iso.source_audio.$k", "expected a list of source ids")
+                    continue
+                }
+                for item in items(v) {
+                    let tid = item.as_str() ?? ""
+                    if tid.is_empty() || !ids.contains(tid) {
+                        issue(mut out, "recording.iso.source_audio.$k", "unknown audio source $tid")
+                    }
+                }
+            }
+        } else {
+            issue(mut out, "recording.iso.source_audio", "expected an object")
+        }
+    }
+    let vc = get(s.raw, "virtual_camera")
+    if !vc.is_null() && (!edit || vc != get(before.raw, "virtual_camera")) {
+        prefs_check_vcam(mut out, s, vc)
+    }
+}
+
+// Called for every caller except a local person.
+priv fn prefs_authorize(_caller: Caller, _before: Setup, _after: Setup) { () }
+priv fn prefs_person_only(method: str, _params: std.json.Value) -> bool { method == "plugin_inspect" }
+
+test "prefs_check validates stream rate/keyframe, audio alerts, iso source_audio and virtual_camera" {
+    let base = parse_json(r#"{"version":1,"name":"Show","canvas":{"width":1280,"height":720,"fps":30},"sources":[{"id":"bars","kind":"test_pattern"},{"id":"mic","kind":"mic"}],"scenes":[{"id":"main","items":[{"source":"bars"}]}],"recording":{"folder":"/r","program":{"encoder":{"codec":"h264"}}},"stream":{"service":"twitch","rate_control":"average","keyframe_interval_seconds":2}}"#)?
+    assert validate(from_setup(base)?).is_empty()
+    for (patch, want) in [
+        (r#"{"name":"   "}"#, "name"),
+        (r#"{"stream":{"rate_control":"vbr"}}"#, "stream.rate_control"),
+        (r#"{"stream":{"keyframe_interval_seconds":0}}"#, "stream.keyframe_interval_seconds"),
+        (r#"{"stream":{"keyframe_interval_seconds":11}}"#, "stream.keyframe_interval_seconds"),
+        (r#"{"audio":{"alerts":{"dead_mic_seconds":3601}}}"#, "audio.alerts.dead_mic_seconds"),
+        (r#"{"audio":{"alerts":{"silent_program_seconds":-1}}}"#, "audio.alerts.silent_program_seconds"),
+        (r#"{"recording":{"iso":{"source_audio":{"bars":["missing"]}}}}"#, "recording.iso.source_audio.bars"),
+        (r#"{"virtual_camera":{"target":"source","source":"mic"}}"#, "virtual_camera.source"),
+        (r#"{"virtual_camera":{"target":"program","scene":"main"}}"#, "virtual_camera.scene"),
+        (r#"{"virtual_camera":{"target":"program","width":800,"height":600}}"#, "virtual_camera.width"),
+    ] {
+        let next = from_setup(merge_patch(base, parse_json(patch)?))?
+        assert (validate(next).any { p => p.path == want })
+    }
+    let ok = from_setup(merge_patch(base, parse_json(r#"{"audio":{"alerts":{"dead_mic_seconds":0,"silent_program_seconds":3600}},"recording":{"iso":{"source_audio":{"bars":["mic"]}}},"virtual_camera":{"target":"source","source":"bars","width":1920,"height":1080}}"#)?) )?
+    assert validate(ok).is_empty()
+    // Legacy values stay loadable on unrelated edits and never block recording start.
+    let legacy = from_setup(merge_patch(base, parse_json(r#"{"stream":{"keyframe_interval_seconds":15,"rate_control":"vbr"},"virtual_camera":{"target":"canvas","canvas":"gone"}}"#)?) )?
+    let edited = from_setup(merge_patch(legacy.raw, parse_json(r#"{"name":"Renamed"}"#)?) )?
+    assert validate_edit(legacy, edited).is_empty()
+    assert validate_shown(legacy, [("main", "main")]).is_empty()
+    assert local_only_reason("plugin_inspect", .Null).is_some()
+}

@@ -122,6 +122,17 @@ priv fn sidechains(rows: Vec<std.json.Value>, extras: Vec<str>) -> Vec<str> {
     keys
 }
 
+// True when Cover silences a non-media source kind on public outputs.
+// Desktop, application, browser and SRT audio stay silenced even when
+// cover.mute is false; only microphones and synthetic tones remain open.
+priv fn cover_blocks_kind(covered: bool, cover_mute: bool, kind: str) -> bool {
+    covered && (cover_mute || !isocast.proto.cover_mic_kind(kind))
+}
+
+priv fn cover_blocks_voice(d: Demand, v: Voice) -> bool {
+    d.covered && (d.cover_mute || !v.mic)
+}
+
 priv fn sound_controls(mut d: Demand, c: isocast.control.Controller, filters: Vec<WasmSpec>) {
     let selected = on_air(c)
     let cover_scene = isocast.proto.text(c.setup.cover, "scene", "")
@@ -139,6 +150,7 @@ priv fn sound_controls(mut d: Demand, c: isocast.control.Controller, filters: Ve
         (if isocast.proto.flag(isocast.proto.get(c.setup.raw, "vertical"), "follow_main", true) { main_idx }
          else { c.setup.scenes.find_index { row => row.id == c.setup.active_scene } ?? 0 })
     let visible_set = if has_media && !c.cover.on { media_on_air_for_demand(c.setup, d, main_idx, vert_idx, .None, false) } else { std.BTreeSet.new<str>() }
+    let main_shown = isocast.proto.visible_sources_on(c.setup, selected, "main")
     d.sounds = [Sound {}; 32]
     for k in 0..slots.len() {
         if k >= d.sounds.len() { break }
@@ -153,11 +165,13 @@ priv fn sound_controls(mut d: Demand, c: isocast.control.Controller, filters: Ve
         let mode = isocast.proto.text(routing, "monitor", "off")
         let enabled = isocast.proto.flag(item, "enabled", true)
         let active = enabled && mode != "monitor_only" && names.contains(src.id)
-        if isocast.proto.flag(routing, "follow_scene", false) {
-            active = active && c.setup.scenes.any { sc => sc.id == selected && sc.items.any { it => it.visible && it.source == src.id } }
-        }
         let isolated = enabled && iso.contains(src.id)
         let monitor = enabled && !c.cover.on && (mode == "monitor_only" || mode == "monitor_and_output")
+        if isocast.proto.flag(routing, "follow_scene", false) {
+            let shown = main_shown.contains(src.id)
+            active = active && shown
+            monitor = monitor && shown
+        }
         let cover_safe = false
         if src.kind == "media" {
             let placed = placed_set.contains(src.id)
@@ -173,7 +187,7 @@ priv fn sound_controls(mut d: Demand, c: isocast.control.Controller, filters: Ve
                 active = active && (visible || !placed)
                 monitor = monitor && (visible || !placed)
             }
-        } else if c.cover.on { active = false }
+        } else if cover_blocks_kind(c.cover.on, c.cover.mute, src.kind) { active = false }
         let (id_lo, id_hi) = sound_id_digest(src.id)
         if id_lo != 0 || id_hi != 0 {
             d.sounds[k] = Sound { key: false, cover_safe, filter: slot, monitor, isolated, mono: src.mono, gain: if src.muted { 0.0f32 } else { gain }, active, vod: src.vod,
@@ -190,6 +204,7 @@ priv fn sound_controls(mut d: Demand, c: isocast.control.Controller, filters: Ve
 // graph generation, hotkey gain overrides, filters and Cover isolation.
 priv fn retarget_scene_sounds(mut d: Demand, setup: isocast.proto.Setup, scene_id: str) {
     if d.covered { return }
+    let main_shown = isocast.proto.visible_sources_on(setup, scene_id, "main")
     let raw_opt = setup.raw.get_view("sources")
     let names: Vec<str> = if setup.raw.get_view("recording") is .Some(rec) &&
         rec.get_view("program") is .Some(program) && program.get_view("audio") is .Some(aud) {
@@ -222,10 +237,12 @@ priv fn retarget_scene_sounds(mut d: Demand, setup: isocast.proto.Setup, scene_i
             }
         }
         let active = enabled && mode != "monitor_only" && names.contains(src.id)
-        if follow_scene {
-            active = active && setup.scenes.any { sc => sc.id == scene_id && sc.items.any { it => it.visible && it.source == src.id } }
-        }
         let monitor = enabled && (mode == "monitor_only" || mode == "monitor_and_output")
+        if follow_scene {
+            let shown = main_shown.contains(src.id)
+            active = active && shown
+            monitor = monitor && shown
+        }
         if src.kind == "media" {
             let placed = placed_set.contains(src.id)
             let visible = visible_set.contains(src.id)
@@ -421,7 +438,7 @@ priv struct Voice {
     latency: u64 = 0, comp_latency: u64 = 0, sup_sig: str = "", source_sig: str = "",
     pub_align: LatencyAlign = LatencyAlign {}, iso_align: LatencyAlign = LatencyAlign {},
     raw_delay: RawDelay = RawDelay {},
-    name: str = "", id_lo: u64 = 0, id_hi: u64 = 0, live: bool = false, last: f32 = 0.0, attack: bool = false,
+    name: str = "", id_lo: u64 = 0, id_hi: u64 = 0, live: bool = false, mic: bool = false, last: f32 = 0.0, attack: bool = false,
     clip: Option<u32> = .None, media: bool = false, began: u64 = 0, active: bool = false, restart: bool = false, latched: bool = false,
     prev_clip: Option<u32> = .None, prev_began: u64 = 0, handoff_at: u64 = 0,
     external: u32 = 33,
@@ -450,6 +467,8 @@ priv struct Mixer {
     tail: f32 = 0.0, floor: i64 = -480000, voices: Vec<Voice> = [], origin: u64 = 0, tone_base: i64 = 0, delay: u32, bytes: [u8; 2048] = [0; 2048],
     stinger_cur: Option<StingerCue> = .None, stinger_next: Option<StingerCue> = .None,
     stinger_last_changed: i64 = 0, stinger_epoch: u64 = 0,
+    limiter: Option<audiograph.Processor> = .None,
+    limiter_db: Option<f32> = .None,
     mute: MuteGate = MuteGate {},
     privacy: AudioPrivacy = AudioPrivacy {},
 }
@@ -534,7 +553,7 @@ priv fn mixer_with(setup: isocast.proto.Setup, clips: Vec<Clip>, delay: u32, vst
         input.strip.pan = src.pan.to_f32()
         let external = if src.kind == "browser" { web_slot(setup, src.id) } else if src.kind == "srt" { 32u32 } else { 33u32 }
         let (id_lo, id_hi) = sound_id_digest(src.id)
-        let v = Voice { name: src.id.clone(), id_lo, id_hi, live: live_sound(src.kind) || external <= 32, external }
+        let v = Voice { name: src.id.clone(), id_lo, id_hi, live: live_sound(src.kind) || external <= 32, mic: isocast.proto.cover_mic_kind(src.kind), external }
         if src.kind == "media" {
             v.media = true
             if (clips.find_index { row => row.id == src.id && !row.offline && (row.audio || (row.playlist.is_none() && row.sound_only)) }) is .Some(i) {
@@ -625,6 +644,13 @@ priv fn mixer_with(setup: isocast.proto.Setup, clips: Vec<Clip>, delay: u32, vst
         voices[i].sup_sig = sig
         if voices[i].latency > 0 { set_latency(mut voices[i], filtered) }
     }
+    let limiter_db = advice_limiter_db(setup)
+    let limiter: Option<audiograph.Processor> = if limiter_db is .Some(ceiling_db) {
+        let lf = audiograph.Filter.Limiter { ceiling_db, lookahead_frames: 0, release: 60.0 }
+        spec.buses[0].strip.filters.push(lf)
+        depth = std.num.max(depth, 1u64)
+        .Some(audiograph.Processor.dynamics(lf, .Peak, false) ?? fail fault("audio.limiter_db: invalid ceiling"))
+    } else { .None }
     let config = audiograph.Config { max_inputs: voices.len().to_u16(), max_buses: 1, max_inserts: 0, filters_per_strip: depth.to_u16(), delay_frames: 4096 }
     let graph = audiograph.Engine.new(config) ?? fail fault("audio graph")
     let law = pan_law(setup)?
@@ -633,7 +659,7 @@ priv fn mixer_with(setup: isocast.proto.Setup, clips: Vec<Clip>, delay: u32, vst
     let rate = mediatime.Rate.new(48000, 1) ?? fail fault("AAC clock")
     let frame = audiograph.Framer.new(1024, rate, 0, 1) ?? fail fault("AAC framer")
     let privacy = audio_privacy_for(setup, voices, vst2)
-    Mixer { graph_gen: sound_graph_gen(setup), graph, frame, voices, delay, filtered, privacy }
+    Mixer { graph_gen: sound_graph_gen(setup), graph, frame, voices, delay, filtered, limiter, limiter_db, privacy }
 }
 
 // Gate capture and presentation separately. Only live inputs need the
@@ -818,7 +844,7 @@ priv fn capture_ready_end(m: Mixer, d: Demand, ports: Vec<Endpoint>, target_end:
         if ctl.offset < 0 { continue }
         let active = if local { ctl.monitor } else { ctl.active }
         let mixed = active && ctl.gain != 0.0 && (!vod_only || ctl.vod)
-        let want_pub = !d.covered && (mixed || key_used(m, d, j, local, vod_only))
+        let want_pub = !cover_blocks_voice(d, v) && (mixed || key_used(m, d, j, local, vod_only))
         let want_iso = disk && ctl.isolated && m.filtered
         if !want_pub && !want_iso { continue }
         let lead = lead_frames(v.comp_latency)
@@ -892,7 +918,7 @@ priv fn source_voice_block(mut m: Mixer, j: u64, d: Demand, ports: Vec<Endpoint>
         let at = m.cursor.to_i64()
         let past = at >= m.floor && at-ctl.offset >= m.floor
         let public = ctl.assigned && running && (ctl.cover_safe || past)
-        if m.voices[j].live { public = public && !d.covered && m.cursor >= m.public_from && (local || capture_floor_ok(m, j, ctl.offset)) }
+        if m.voices[j].live { public = public && !cover_blocks_voice(d, m.voices[j]) && m.cursor >= m.public_from && (local || capture_floor_ok(m, j, ctl.offset)) }
         let active = if local { ctl.monitor } else { ctl.active }
         if m.voices[j].comp_latency == 0 {
             let start = cursor_start(m.voices[j], m.origin, m.tone_base, m.cursor)
@@ -1141,7 +1167,7 @@ priv fn run_chain(b: Bridge, mut m: Mixer, j: u64, d: Demand, bus: u32, at: u64,
                 if !Host.vst_pcm(slot, bus, ep, at, config,
                     mut block.samples, key_block.samples[0..count]) && !m.vst_warned {
                     m.vst_warned = true
-                    notice(b, .VstBypass)
+                    vst_bypass_notice(b, m.voices[j].name)
                 }
             },
         }
@@ -1256,13 +1282,14 @@ priv fn mix_block(b: Bridge, mut m: Mixer, j: u64, d: Demand, bus: u32) -> audio
     let ctl = voice_control(m, d, j)
     let active = if bus == 3 { ctl.monitor } else { ctl.active }
     let route_ok = active && m.voices[j].audible && !(bus == 2 && !ctl.vod)
+    let voice_cov = cover_blocks_voice(d, m.voices[j])
     if !route_ok || ctl.gain == 0.0 {
-        return mute_gate_muted_block(mut m.mute, m.voices[j], d.covered, route_ok, bus)
+        return mute_gate_muted_block(mut m.mute, m.voices[j], voice_cov, route_ok, bus)
     }
     filter_voice(b, mut m, j, d, bus)
     let block = m.voices[j].raw.clone()
     fader(mut block, ctl)
-    mute_gate_unmuted_block(mut m.mute, m.voices[j], d.covered, bus, mut block)
+    mute_gate_unmuted_block(mut m.mute, m.voices[j], voice_cov, bus, mut block)
     block
 }
 
@@ -1420,6 +1447,7 @@ priv fn audio_to_mode(b: Bridge, mut route: Router, mut m: Mixer, mut aac: Vec<c
         if !d.covered && m.stinger_cur.is_some() {
             mix_stinger_cues(m, mut mixed)
         }
+        limit_program_block(mut m, d.epoch, mut mixed)
         if (dest == PROGRAM || dest == STREAM) && !m.audible {
             for sample in mixed.samples { if sample > 0.0001 || sample < -0.0001 { m.audible = true; break } }
         }
@@ -3210,4 +3238,34 @@ test "clip anchors survive pause on the same scene, clear on off-air switch or s
         d.sounds[1].offset = 128
         assert !attack_ready(mix, d, 1)
     }
+}
+
+/// Applies `audio.limiter_db` after stinger PCM is summed onto the program bus
+/// so a stinger cannot push the combined output above the configured ceiling.
+/// When no stinger is active, bus 0 is already at or below the ceiling.
+priv fn limit_program_block(mut m: Mixer, epoch: u64, mut mixed: audiograph.Block) {
+    if m.limiter.take() is .Some(lim) {
+        let key = mixed.clone()
+        lim.process(epoch, mut mixed, key)
+        m.limiter = .Some(move lim)
+    }
+}
+
+test "audio.limiter_db clamps combined program and stinger audio" {
+    let raw = r#"{"version":1,"name":"L","canvas":{"width":320,"height":180,"fps":30},"audio":{"limiter_db":-6.0},"recording":{"folder":"/r"},"sources":[],"scenes":[{"id":"main","items":[]}]}"#
+    let setup = isocast.proto.parse_setup(raw)?
+    let m = mixer_with(setup, [], 0, [])?
+    let block = audiograph.Block.silence()
+    for i in 0u64..256 { block.samples[i] = if i % 2 == 0 { 1.3f32 } else { -1.3f32 } }
+    limit_program_block(mut m, 1, mut block)
+    let cap = std.f64.pow(10.0, -6.0 / 20.0).to_f32()
+    for i in 0u64..256 {
+        assert block.samples[i] <= cap && block.samples[i] >= -cap
+    }
+    let off_raw = r#"{"version":1,"name":"L","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"/r"},"sources":[],"scenes":[{"id":"main","items":[]}]}"#
+    let m_off = mixer_with(isocast.proto.parse_setup(off_raw)?, [], 0, [])?
+    let pass = audiograph.Block.silence()
+    pass.samples[0] = 1.3f32
+    limit_program_block(mut m_off, 1, mut pass)
+    assert pass.samples[0] == 1.3f32
 }

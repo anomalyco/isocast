@@ -1,0 +1,1318 @@
+/// Scene item identity, tree listing, patching, reordering, and item actions
+/// (copy, paste, duplicate, rename, front/back, group/ungroup, clip, remove).
+namespace isocast_ui
+
+priv const PROPS_MAX_DEPTH: u64 = 64
+
+/// One action on a scene item, shared by the Sources dock and the canvas context menu.
+pub struct PropsAction {
+    pub id: str,
+    pub label: str,
+    pub msg: Msg,
+    pub enabled: bool = true,
+    pub grave: bool = false,
+}
+
+/// Raw identity of a scene item: `id`, else `source`, else `scene`, or empty when anonymous.
+pub fn props_raw_key(it: std.json.Value) -> str {
+    let id = isocast.proto.text(it, "id", "")
+    if !id.is_empty() { return id }
+    let src = isocast.proto.text(it, "source", "")
+    if !src.is_empty() { return src }
+    isocast.proto.text(it, "scene", "")
+}
+
+/// Unique key for every entry of a sibling list. Anonymous items and duplicate
+/// un-identified keys receive `#<index>` so every row stays distinct.
+priv fn props_sibling_keys(items: Vec<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        let k = props_raw_key(items[i])
+        if k.is_empty() || k.starts_with("#") || k.contains("/") || k.contains("|") || out.contains(k) {
+            out.push("#$i")
+        } else {
+            out.push(k)
+        }
+    }
+    out
+}
+
+priv fn props_path_in(parent: str, key: str) -> str {
+    if parent.is_empty() { key.clone() } else { "$parent/$key" }
+}
+
+/// Nesting depth of an item path (`0` at the scene's top level).
+pub fn props_item_depth(path: str) -> u64 {
+    if path.is_empty() { return 0 }
+    path.split("/").len() - 1
+}
+
+/// Whether `it` is a pure group/box (no `source`, `scene`, or `content`).
+priv fn props_is_group(it: std.json.Value) -> bool {
+    isocast.proto.text(it, "source", "").is_empty() &&
+        isocast.proto.text(it, "scene", "").is_empty() &&
+        !isocast.proto.get(it, "content").is_object()
+}
+
+/// Whether `it` has a picture that can be fitted and cropped.
+priv fn props_has_picture(it: std.json.Value) -> bool { !props_is_group(it) }
+
+/// Whether `it` clips its children (`layout.overflow == "hidden"`).
+priv fn props_is_clipped(it: std.json.Value) -> bool {
+    isocast.proto.text(isocast.proto.get(it, "layout"), "overflow", "") == "hidden"
+}
+
+/// The sibling list at `parent_path` inside `scene_id` (`""` for the scene's root `items`).
+priv fn props_list_at(raw: std.json.Value, scene_id: str, parent_path: str) -> Option<Vec<std.json.Value>> {
+    let sc = look_up(raw, "scenes@$scene_id")
+    if !sc.is_object() { return .None }
+    let level = rows_of(sc, "items")
+    if parent_path.is_empty() { return .Some(level) }
+    for seg in parent_path.split("/") {
+        let keys = props_sibling_keys(level)
+        let .Some(i) = keys.find_index { k => k == seg } else { return .None }
+        level = rows_of(level[i], "children")
+    }
+    .Some(level)
+}
+
+/// Finds the scene item at `path` inside `scene_id`.
+pub fn props_item_at(raw: std.json.Value, scene_id: str, path: str) -> Option<std.json.Value> {
+    if path.is_empty() { return .None }
+    let (parent, leaf) = props_rsplit(path)
+    let level = props_list_at(raw, scene_id, parent) ?? return .None
+    let keys = props_sibling_keys(level)
+    let i = keys.find_index { k => k == leaf } ?? return .None
+    .Some(level[i].clone())
+}
+
+/// The `source` id behind the item at `path` in the edited scene, or `""` for non-source items.
+pub fn props_item_source(m: Model, path: str) -> str {
+    if props_item_at(m.raw, m.edited(), path) is .Some(it) {
+        return isocast.proto.text(it, "source", "")
+    }
+    ""
+}
+
+/// Whether `open` still points to a source or a scene item in `setup`.
+pub fn props_open_exists(m: Model, setup: std.json.Value, open: str) -> bool {
+    if open.is_empty() { return false }
+    if m.propsx.open_source { return look_up(setup, "sources@$open").is_object() }
+    if props_item_at(setup, m.edited(), open).is_some() { return true }
+    look_up(setup, "sources@$open").is_object()
+}
+
+/// Whether `path` and every enclosing group are unlocked.
+priv fn props_unlocked(raw: std.json.Value, scene_id: str, path: str) -> bool {
+    if path.is_empty() { return false }
+    let sc = look_up(raw, "scenes@$scene_id")
+    if !sc.is_object() { return false }
+    let level = rows_of(sc, "items")
+    for seg in path.split("/") {
+        let keys = props_sibling_keys(level)
+        let .Some(i) = keys.find_index { k => k == seg } else { return false }
+        if isocast.proto.flag(level[i], "locked", false) { return false }
+        level = rows_of(level[i], "children")
+    }
+    true
+}
+
+/// Display label and kind title for a scene item.
+priv fn props_item_info(raw: std.json.Value, it: std.json.Value) -> (str, str) {
+    let src = isocast.proto.text(it, "source", "")
+    if !src.is_empty() {
+        let r = look_up(raw, "sources@$src")
+        let kind = isocast.proto.text(r, "kind", "source")
+        let name = isocast.proto.text(r, "name", title_case(src))
+        return (name, title_case(kind))
+    }
+    let sc = isocast.proto.text(it, "scene", "")
+    if !sc.is_empty() {
+        let r = look_up(raw, "scenes@$sc")
+        return (isocast.proto.text(r, "name", title_case(sc)), "Scene")
+    }
+    let id = isocast.proto.text(it, "id", "")
+    let content = isocast.proto.get(it, "content")
+    if content.is_object() {
+        let ck = isocast.proto.text(content, "kind", "")
+        if ck == "text" {
+            let fallback = isocast.proto.text(content, "text", "")
+            let label = if !id.is_empty() { title_case(id) } else if !fallback.trim().is_empty() { short_name(fallback.trim()) } else { "Text" }
+            return (label, "Text")
+        }
+        if ck == "image" {
+            let p = isocast.proto.text(content, "path", "")
+            let label = if !id.is_empty() { title_case(id) } else if !p.is_empty() { stem(props_file_name(p)) } else { "Image" }
+            return (label, "Image")
+        }
+        return (if !id.is_empty() { title_case(id) } else { "Inline" }, "Box")
+    }
+    (if !id.is_empty() { title_case(id) } else { "Group" }, "Group")
+}
+
+/// Whether a scene item is shown in the Sources dock (audio-only placements stay in the mixer).
+priv fn props_item_listed(sources: Vec<std.json.Value>, it: std.json.Value) -> bool {
+    let src = isocast.proto.text(it, "source", "")
+    if src.is_empty() { return true }
+    let .Some(i) = sources.find_index { r => isocast.proto.text(r, "id", "") == src } else { return false }
+    !sound_only(isocast.proto.text(sources[i], "kind", "source"))
+}
+
+/// Appends scene items lowest-first into `out`. For groups, children come before the
+/// group so the reversed Sources dock draws the group header above its children.
+priv fn props_collect_sources(m: Model, sources: Vec<std.json.Value>, items: Vec<std.json.Value>, parent: str, depth: u64, mut out: Vec<Source>) {
+    if depth > PROPS_MAX_DEPTH { return }
+    let keys = props_sibling_keys(items)
+    for i in 0..items.len() {
+        let it = items[i]
+        if !props_item_listed(sources, it) { continue }
+        let path = props_path_in(parent, keys[i])
+        let children = rows_of(it, "children")
+        if !children.is_empty() && !m.propsx.collapsed.contains(path) {
+            props_collect_sources(m, sources, children, path, depth + 1, mut out)
+        }
+        let (name, kind) = props_item_info(m.raw, it)
+        let src = isocast.proto.text(it, "source", "")
+        let off = false
+        let naps = false
+        if !src.is_empty() {
+            if (sources.find_index { r => isocast.proto.text(r, "id", "") == src }) is .Some(si) {
+                let sk = isocast.proto.text(sources[si], "kind", "")
+                off = camera_off(m, sources[si])
+                naps = sk == "camera" && isocast.proto.flag(sources[si], "shutdown_when_hidden", false)
+            }
+        }
+        out.push(Source {
+            id: path,
+            name,
+            kind,
+            visible: isocast.proto.flag(it, "visible", true),
+            off,
+            naps,
+            locked: isocast.proto.flag(it, "locked", false),
+            opacity: (isocast.proto.get(isocast.proto.get(it, "style"), "opacity").as_f64() ?? 1.0).to_f32(),
+        })
+    }
+}
+
+/// True when `p` removes and reinserts the same scene id (a snapshot-style scene-tail
+/// rewrite produced by `stage_scene_tail_patch` when an all-keyed item list retains
+/// duplicate `item_key`s). Such edits must never be replayed against a newer or
+/// diverged revision.
+pub fn props_is_scene_snapshot(p: std.json.Value) -> bool {
+    let removed: Vec<str> = []
+    for s in rows_of(p, "scenes") {
+        let id = isocast.proto.text(s, "id", "")
+        if id.is_empty() { continue }
+        if isocast.proto.flag(s, "remove", false) {
+            if !removed.contains(id) { removed.push(id) }
+        } else if removed.contains(id) {
+            return true
+        }
+    }
+    false
+}
+
+/// Order-independent JSON equality so `merge` key reordering never looks like a change.
+priv fn props_json_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    if a is .Object { keys: ak, values: av } && b is .Object { keys: bk, values: bv } {
+        if ak.len() != bk.len() { return false }
+        for i in 0..ak.len() {
+            let k = ak.get(i)
+            let found = for j in 0..bk.len() {
+                if bk.get(j) == k {
+                    if !props_json_eq(av.get(i), bv.get(j)) { return false }
+                    break true
+                }
+            } else { false }
+            if !found { return false }
+        }
+        return true
+    }
+    if a is .List { items: ai } && b is .List { items: bi } {
+        if ai.len() != bi.len() { return false }
+        for i in 0..ai.len() {
+            if !props_json_eq(ai.get(i), bi.get(i)) { return false }
+        }
+        return true
+    }
+    a == b
+}
+
+priv fn props_items_eq(a: Vec<std.json.Value>, b: Vec<std.json.Value>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !props_json_eq(a[i], b[i]) { return false }
+    }
+    true
+}
+
+/// Replaces the `items` list of `scene_id` with `next_items` using `setup_patch`'s
+/// keyed item merging (`id`, else `source`, else `scene`). Returns `{}` on a no-op,
+/// and falls back to `stage_scene_tail_patch` only when both lists are all-keyed and
+/// `next_items` retains duplicate `item_key`s.
+priv fn props_replace_items_patch(m: Model, scene_id: str, old_items: Vec<std.json.Value>, next_items: Vec<std.json.Value>) -> std.json.Value {
+    if props_items_eq(old_items, next_items) { return jo([]) }
+    if next_items.is_empty() { return jo([("scenes", ja([jo([("id", js(scene_id)), ("items", ja([]))])]))]) }
+    if stage_uniquely_keyed(old_items) && stage_uniquely_keyed(next_items) {
+        let from = 0u64
+        while from < old_items.len() && from < next_items.len() && props_json_eq(old_items[from], next_items[from]) { from += 1 }
+        let list: Vec<std.json.Value> = []
+        for n in from..old_items.len() {
+            let (fk, fv) = stage_item_identity(old_items[n])
+            list.push(jo([(fk, js(fv)), ("remove", jn(true))]))
+        }
+        for n in from..next_items.len() { list.push(next_items[n].clone()) }
+        return jo([("scenes", ja([jo([("id", js(scene_id)), ("items", ja(list))])]))])
+    }
+    if stage_replace_patch(old_items, next_items) is .Some(list) {
+        return jo([("scenes", ja([jo([("id", js(scene_id)), ("items", ja(list))])]))])
+    }
+    let scenes = rows_of(m.raw, "scenes")
+    let .Some(idx) = scenes.find_index { s => isocast.proto.text(s, "id", "") == scene_id } else {
+        return jo([("scenes", ja([jo([("id", js(scene_id)), ("items", ja(next_items))])]))])
+    }
+    let updated = scenes.clone()
+    updated[idx] = merge(scenes[idx], jo([("items", ja(next_items))]))
+    stage_scene_tail_patch(scenes, updated, idx) ?? jo([])
+}
+
+priv fn props_set_level_patch(m: Model, scene_id: str, parent: str, new_level: Vec<std.json.Value>) -> Option<std.json.Value> {
+    let old_level = props_list_at(m.raw, scene_id, parent) ?? return .None
+    if props_items_eq(old_level, new_level) { return .None }
+    if parent.is_empty() { return .Some(props_replace_items_patch(m, scene_id, old_level, new_level)) }
+    let segs: Vec<str> = [s.clone() for s in parent.split("/") if !s.is_empty()]
+    stage_change_list(m.raw, scene_id, "main", segs, new_level, .Null)
+}
+
+/// Builds a setup patch changing (or removing, when `fields.remove == true`) the item at `path`
+/// via `setup_patch`'s keyed item merging. Returns `{}` for a no-op or a stale `#<index>` path.
+/// Do not combine two returned patches with `forms.blood:compose` when either may be a scene
+/// snapshot (`props_is_scene_snapshot`).
+pub fn props_item_patch(m: Model, scene_id: str, path: str, fields: std.json.Value) -> std.json.Value {
+    let fallback = jo([("scenes", ja([jo([("id", js(scene_id)), ("items", ja([compose(jo([("source", js(path))]), fields, "")]))])]))])
+    let sc = look_up(m.raw, "scenes@$scene_id")
+    if !sc.is_object() || path.is_empty() { return fallback }
+    let (parent, leaf) = props_rsplit(path)
+    let .Some(level) = props_list_at(m.raw, scene_id, parent) else { return jo([]) }
+    let keys = props_sibling_keys(level)
+    let remove = isocast.proto.flag(fields, "remove", false)
+    let .Some(i) = keys.find_index { k => k == leaf } else {
+        if leaf.starts_with("#") || !parent.is_empty() { return jo([]) }
+        // Not yet in the scene (for example a caller appending a brand-new source item).
+        if !remove {
+            return props_append_item_patch(m, scene_id, "", merge(jo([("source", js(path))]), fields))
+        }
+        return jo([])
+    }
+    if !remove && props_json_eq(merge(level[i], fields), level[i]) { return jo([]) }
+    let changes_key = !remove && (fields.get_view("id").is_some() || fields.get_view("source").is_some() || fields.get_view("scene").is_some())
+    if !changes_key {
+        if stage_item_edit(m.raw, scene_id, "main", path, fields) is .Some(p) { return p }
+    }
+    let next_level = level.clone()
+    if remove {
+        let _ = next_level.remove(i) ?? return fallback
+    } else {
+        next_level[i] = merge(next_level[i], fields)
+    }
+    props_set_level_patch(m, scene_id, parent, next_level) ?? jo([])
+}
+
+/// Builds a setup patch appending `item` to `parent` inside `scene_id`.
+priv fn props_append_item_patch(m: Model, scene_id: str, parent: str, item: std.json.Value) -> std.json.Value {
+    let clean = merge(jo([]), item)
+    if parent.is_empty() { return stage_append_item(m.raw, scene_id, clean) }
+    let sc = look_up(m.raw, "scenes@$scene_id")
+    let level = props_list_at(m.raw, scene_id, parent) ?? return jo([])
+    let k = stage_item_key(clean)
+    if !k.is_empty() && stage_all_keyed(level) && !(level.any { x => stage_item_key(x) == k }) {
+        let segs: Vec<str> = [s.clone() for s in parent.split("/") if !s.is_empty()]
+        if stage_wrap_ancestors(rows_of(sc, "items"), segs, [clean.clone()]) is .Some(wrapped) {
+            return stage_wrap_items(scene_id, "main", sc, ja(wrapped), false)
+        }
+    }
+    level.push(clean)
+    props_set_level_patch(m, scene_id, parent, level) ?? jo([])
+}
+
+/// Applies `fields` (RFC 7386 merge patch, nulls clear) to the item at `path` in the edited scene.
+priv fn props_edit_item(mut m: Model, mut out: Vec<Cmd>, path: str, fields: std.json.Value) {
+    let scene = m.edited()
+    let .Some(was) = props_item_at(m.raw, scene, path) else { return }
+    let next = merge(was, fields)
+    if isocast.proto.get(next, "rect").is_object() && !isocast.proto.get(next, "layout").is_null() { return }
+    if props_json_eq(next, was) && !isocast.proto.flag(fields, "remove", false) { return }
+    let name = props_item_info(m.raw, was).0
+    let p = props_item_patch(m, scene, path, fields)
+    let _ = edit_now(mut m, mut out, p, "Edit $name")
+}
+
+/// All item keys present anywhere in `items` (recursing into `children`).
+priv fn props_walk_keys(items: Vec<std.json.Value>, depth: u64, mut out: Vec<str>) {
+    if depth > PROPS_MAX_DEPTH { return }
+    for it in items {
+        let k = props_raw_key(it)
+        if !k.is_empty() && !out.contains(k) { out.push(k) }
+        props_walk_keys(rows_of(it, "children"), depth + 1, mut out)
+    }
+}
+
+/// All ids already used by sources, scenes, or items in the edited scene.
+priv fn props_taken_keys(m: Model, scene_id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in rows_of(m.raw, "sources") {
+        let id = isocast.proto.text(r, "id", "")
+        if !id.is_empty() { out.push(id) }
+    }
+    for r in rows_of(m.raw, "scenes") {
+        let id = isocast.proto.text(r, "id", "")
+        if !id.is_empty() && !out.contains(id) { out.push(id) }
+    }
+    props_walk_keys(rows_of(look_up(m.raw, "scenes@$scene_id"), "items"), 0, mut out)
+    out
+}
+
+priv fn props_fresh_key(base: str, taken: Vec<str>) -> str {
+    let stem_id = slug(base, "item")
+    if !taken.contains(stem_id) { return stem_id }
+    let n = 2u64
+    while taken.contains("$stem_id-$n") { n += 1 }
+    "$stem_id-$n"
+}
+
+/// Whether `items` transitively references scene `target`.
+priv fn props_shows_scene(raw: std.json.Value, items: Vec<std.json.Value>, target: str, mut seen: Vec<str>, depth: u64) -> bool {
+    if depth > PROPS_MAX_DEPTH { return true }
+    for it in items {
+        let other = isocast.proto.text(it, "scene", "")
+        if !other.is_empty() {
+            if other == target { return true }
+            if !seen.contains(other) {
+                seen.push(other.clone())
+                let sc = look_up(raw, "scenes@$other")
+                if sc.is_object() && props_shows_scene(raw, rows_of(sc, "items"), target, mut seen, depth + 1) { return true }
+            }
+        }
+        let children = rows_of(it, "children")
+        if !children.is_empty() && props_shows_scene(raw, children, target, mut seen, depth + 1) { return true }
+    }
+    false
+}
+
+priv fn props_can_nest(raw: std.json.Value, host: str, candidate: str) -> bool {
+    if candidate.is_empty() || candidate == host { return false }
+    let sc = look_up(raw, "scenes@$candidate")
+    if !sc.is_object() { return false }
+    let seen: Vec<str> = [candidate.clone()]
+    !props_shows_scene(raw, rows_of(sc, "items"), host, mut seen, 0)
+}
+
+/// Assigns fresh unique ids to `item` and its descendants whenever a key is taken or empty.
+priv fn props_rekey(item: std.json.Value, mut taken: Vec<str>, depth: u64) -> std.json.Value {
+    let out = item.clone()
+    let k = props_raw_key(out)
+    let id = props_fresh_key(if k.is_empty() { "item" } else { k }, taken)
+    if id != k || k.is_empty() { out = merge(out, jo([("id", js(id))])) }
+    taken.push(id)
+    if depth < PROPS_MAX_DEPTH && isocast.proto.get(out, "children").is_array() {
+        let kids: Vec<std.json.Value> = []
+        for c in rows_of(out, "children") { kids.push(props_rekey(c, mut taken, depth + 1)) }
+        out = merge(out, jo([("children", ja(kids))]))
+    }
+    out
+}
+
+/// Position of `path` among its listed siblings: `(index_from_back, count)`.
+priv fn props_sibling_place(m: Model, path: str) -> Option<(u64, u64)> {
+    let (parent, leaf) = props_rsplit(path)
+    let level = props_list_at(m.raw, m.edited(), parent) ?? return .None
+    let keys = props_sibling_keys(level)
+    let sources = rows_of(m.raw, "sources")
+    let visible: Vec<str> = []
+    for i in 0..level.len() {
+        if props_item_listed(sources, level[i]) { visible.push(keys[i].clone()) }
+    }
+    let at = visible.find_index { k => k == leaf } ?? return .None
+    .Some((at, visible.len()))
+}
+
+/// Remaps one item path after a sibling list at `parent` is reordered, renamed, or shrunk.
+/// `old_to_new[oi]` gives the new index of `old_keys[oi]`, or `.None` when removed.
+priv fn props_remap_path(cur: str, parent: str, old_keys: Vec<str>, new_keys: Vec<str>, old_to_new: Vec<Option<u64>>) -> str {
+    if cur.is_empty() { return "" }
+    let rel = if parent.is_empty() { cur.clone() }
+        else if cur.starts_with("$parent/") { cur[(parent.len() + 1)..cur.len()].clone() }
+        else { return cur.clone() }
+    let (seg, rest) = props_split(rel, "/")
+    let .Some(oi) = old_keys.find_index { k => k == seg } else { return cur.clone() }
+    let .Some(ni) = old_to_new[oi] else { return "" }
+    let head = props_path_in(parent, new_keys[ni])
+    if rest.is_empty() { head } else { "$head/$rest" }
+}
+
+priv fn props_remap_ui(mut m: Model, was_sel: str, was_open: str, was_open_src: bool, parent: str, old_keys: Vec<str>, new_keys: Vec<str>, old_to_new: Vec<Option<u64>>) {
+    m.source_sel = props_remap_path(was_sel, parent, old_keys, new_keys, old_to_new)
+    if !was_open_src && was_open != CHANGE {
+        m.ed.open = props_remap_path(was_open, parent, old_keys, new_keys, old_to_new)
+    }
+    let next_col: Vec<str> = []
+    for c in m.propsx.collapsed {
+        let mapped = props_remap_path(c, parent, old_keys, new_keys, old_to_new)
+        if !mapped.is_empty() && !next_col.contains(mapped) { next_col.push(mapped) }
+    }
+    m.propsx.collapsed = next_col
+}
+
+/// Moves `path` within its sibling list: `"up"`, `"down"`, `"front"`, or `"back"`.
+priv fn props_move_item(mut m: Model, mut out: Vec<Cmd>, path: str, way: str) {
+    commit_typing(mut m, mut out)
+    let scene = m.edited()
+    let (parent, leaf) = props_rsplit(path)
+    let .Some(level) = props_list_at(m.raw, scene, parent) else { return }
+    let keys = props_sibling_keys(level)
+    let .Some(i) = keys.find_index { k => k == leaf } else { return }
+    let sources = rows_of(m.raw, "sources")
+    let target = match way {
+        "front" => level.len() - 1
+        "back" => 0u64
+        "up" => {
+            let j = i + 1
+            while j < level.len() && !props_item_listed(sources, level[j]) { j += 1 }
+            if j >= level.len() { return }
+            j
+        }
+        "down" => {
+            if i == 0 { return }
+            let j = i
+            let found = false
+            while j > 0 {
+                j -= 1
+                if props_item_listed(sources, level[j]) { found = true; break }
+            }
+            if !found { return }
+            j
+        }
+        _ => return
+    }
+    if target == i { return }
+    let name = props_item_info(m.raw, level[i]).0
+    let next = level.clone()
+    let moved = next.remove(i) ?? return
+    next.insert(target, moved) ?? return
+    let new_keys = props_sibling_keys(next)
+    let map: Vec<Option<u64>> = []
+    for oi in 0..level.len() {
+        let ni = if oi == i { target }
+            else if i < target && oi > i && oi <= target { oi - 1 }
+            else if target < i && oi >= target && oi < i { oi + 1 }
+            else { oi }
+        map.push(.Some(ni))
+    }
+    let .Some(p) = props_set_level_patch(m, scene, parent, next) else { return }
+    let words = match way { "front" => "to front", "back" => "to back", _ => way.clone() }
+    let (was_sel, was_open, was_open_src) = (m.source_sel.clone(), m.ed.open.clone(), m.propsx.open_source)
+    if !edit_now(mut m, mut out, p, "Move $name $words") { return }
+    props_remap_ui(mut m, was_sel, was_open, was_open_src, parent, keys, new_keys, map)
+    if !m.propsx.collapsed.is_empty() { list_sources(mut m) }
+}
+
+/// Counts references to `source_id` across all scenes (including children and extra canvases).
+priv fn props_count_in(items: Vec<std.json.Value>, source_id: str, depth: u64) -> u64 {
+    if depth > PROPS_MAX_DEPTH { return 0 }
+    let n = 0u64
+    for it in items {
+        if isocast.proto.text(it, "source", "") == source_id { n += 1 }
+        n += props_count_in(rows_of(it, "children"), source_id, depth + 1)
+    }
+    n
+}
+
+/// Display names of other sources whose `source_mask` filter references `source_id`.
+priv fn props_mask_users(raw: std.json.Value, source_id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in rows_of(raw, "sources") {
+        let sid = isocast.proto.text(s, "id", "")
+        if sid == source_id { continue }
+        if (rows_of(s, "filters").any { f => isocast.proto.text(f, "kind", "") == "source_mask" && isocast.proto.text(f, "mask_source", "") == source_id }) {
+            out.push(isocast.proto.text(s, "name", title_case(sid)))
+        }
+    }
+    out
+}
+
+/// Counts every placement of `source_id` (main, direct `scene.<canvas>.items`, and
+/// `scene.canvases.<canvas>.items`, matching `validate.blood:121-129`) plus `source_mask` uses.
+priv fn props_source_uses(raw: std.json.Value, source_id: str) -> u64 {
+    let n = props_mask_users(raw, source_id).len()
+    for sc in rows_of(raw, "scenes") {
+        n += props_count_in(rows_of(sc, "items"), source_id, 0)
+        if sc is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                let v = values.get(i)
+                if k == "canvases" && v is .Object { values: cvals, .. } {
+                    for ci in 0..cvals.len() {
+                        let cv = cvals.get(ci)
+                        if isocast.proto.get(cv, "items").is_array() { n += props_count_in(rows_of(cv, "items"), source_id, 0) }
+                    }
+                } else if v.is_object() && isocast.proto.get(v, "items").is_array() {
+                    n += props_count_in(rows_of(v, "items"), source_id, 0)
+                }
+            }
+        }
+    }
+    n
+}
+
+priv fn props_has_locked_descendant(it: std.json.Value, depth: u64) -> bool {
+    if depth > PROPS_MAX_DEPTH { return false }
+    for c in rows_of(it, "children") {
+        if isocast.proto.flag(c, "locked", false) || props_has_locked_descendant(c, depth + 1) { return true }
+    }
+    false
+}
+
+priv fn props_source_locked_in(items: Vec<std.json.Value>, source_id: str, parent_locked: bool, depth: u64) -> bool {
+    if depth > PROPS_MAX_DEPTH { return false }
+    for it in items {
+        let locked = parent_locked || isocast.proto.flag(it, "locked", false)
+        if isocast.proto.text(it, "source", "") == source_id && locked { return true }
+        if props_source_locked_in(rows_of(it, "children"), source_id, locked, depth + 1) { return true }
+    }
+    false
+}
+
+priv fn props_source_locked_anywhere(raw: std.json.Value, source_id: str) -> bool {
+    for sc in rows_of(raw, "scenes") {
+        if props_source_locked_in(rows_of(sc, "items"), source_id, false, 0) { return true }
+        if sc is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                let v = values.get(i)
+                if k == "canvases" && v is .Object { values: cvals, .. } {
+                    for ci in 0..cvals.len() {
+                        let cv = cvals.get(ci)
+                        if isocast.proto.get(cv, "items").is_array() && props_source_locked_in(rows_of(cv, "items"), source_id, false, 0) { return true }
+                    }
+                } else if v.is_object() && isocast.proto.get(v, "items").is_array() && props_source_locked_in(rows_of(v, "items"), source_id, false, 0) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn props_strip_source_items(items: Vec<std.json.Value>, source_id: str, depth: u64) -> Vec<std.json.Value> {
+    if depth > PROPS_MAX_DEPTH { return items.clone() }
+    let out: Vec<std.json.Value> = []
+    for it in items {
+        if isocast.proto.text(it, "source", "") == source_id { continue }
+        if isocast.proto.get(it, "children").is_array() {
+            let kids = props_strip_source_items(rows_of(it, "children"), source_id, depth + 1)
+            out.push(merge(it, jo([("children", ja(kids))])))
+        } else {
+            out.push(it.clone())
+        }
+    }
+    out
+}
+
+/// Patch removing `source_id` from `sources`, recording/ISO routes, failover rules,
+/// `audio_filters[].sidechain_source`, and `filters[].mask_source` (`source_mask`).
+priv fn props_remove_source_refs(m: Model, source_id: str) -> std.json.Value {
+    let src_edits: Vec<std.json.Value> = [jo([("id", js(source_id)), ("remove", jn(true))])]
+    for s in rows_of(m.raw, "sources") {
+        let sid = isocast.proto.text(s, "id", "")
+        if sid == source_id { continue }
+        let pairs: Vec<(str, std.json.Value)> = []
+        let af = rows_of(s, "audio_filters")
+        if (af.any { f => isocast.proto.text(f, "sidechain_source", "") == source_id }) {
+            let cleaned = [if isocast.proto.text(f, "sidechain_source", "") == source_id { merge(f, jo([("sidechain_source", .Null)])) } else { f.clone() } for f in af]
+            pairs.push(("audio_filters", ja(cleaned)))
+        }
+        let vf = rows_of(s, "filters")
+        if (vf.any { f => isocast.proto.text(f, "kind", "") == "source_mask" && isocast.proto.text(f, "mask_source", "") == source_id }) {
+            let kept = [f.clone() for f in vf if !(isocast.proto.text(f, "kind", "") == "source_mask" && isocast.proto.text(f, "mask_source", "") == source_id)]
+            pairs.push(("filters", ja(kept)))
+        }
+        if !pairs.is_empty() {
+            let row_pairs: Vec<(str, std.json.Value)> = [("id", js(sid))]
+            for (k, v) in pairs { row_pairs.push((k.clone(), v.clone())) }
+            src_edits.push(jo(row_pairs))
+        }
+    }
+    let all = jo([("sources", ja(src_edits))])
+    for path in ["recording/program/audio", "recording/iso/sources", "recording/iso/audio"] {
+        let ids = isocast.proto.strings(look_up(m.raw, path))
+        if ids.contains(source_id) {
+            all = compose(all, nest(path, ja([js(x) for x in ids if x != source_id])), "")
+        }
+    }
+    let sa = look_up(m.raw, "recording/iso/source_audio")
+    if sa is .Object { keys, values } {
+        let sa_patch: Vec<(str, std.json.Value)> = []
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            if k == source_id {
+                sa_patch.push((k.clone(), .Null))
+            } else {
+                let ids = isocast.proto.strings(values.get(i))
+                if ids.contains(source_id) {
+                    let left = [js(x) for x in ids if x != source_id]
+                    sa_patch.push((k.clone(), if left.is_empty() { .Null } else { ja(left) }))
+                }
+            }
+        }
+        if !sa_patch.is_empty() { all = compose(all, nest("recording/iso/source_audio", jo(sa_patch)), "") }
+    }
+    let vc = look_up(m.raw, "virtual_camera")
+    if isocast.proto.text(vc, "target", "") == "source" && isocast.proto.text(vc, "source", "") == source_id {
+        all = compose(all, jo([("virtual_camera", jo([("target", js("program")), ("source", .Null)]))]), "")
+    }
+    let rules = rows_of(m.raw, "failover_rules")
+    if (rules.any { r => isocast.proto.text(r, "source", "") == source_id }) {
+        all = compose(all, jo([("failover_rules", ja([r.clone() for r in rules if isocast.proto.text(r, "source", "") != source_id]))]), "")
+    }
+    all
+}
+
+/// Removes a scene item by `path` (and its source if it was the last use of a video source),
+/// or falls back to removing an unplaced / audio-only source by id.
+priv fn props_drop(mut m: Model, mut out: Vec<Cmd>, target: str) {
+    commit_typing(mut m, mut out)
+    m.ed.ask = ""
+    if target.is_empty() { return }
+    let scene = m.edited()
+    if props_item_at(m.raw, scene, target) is .Some(it) {
+        let src_id = isocast.proto.text(it, "source", "")
+        let src_row = if src_id.is_empty() { std.json.Value.Null } else { look_up(m.raw, "sources@$src_id") }
+        let is_sound_only = src_row.is_object() && sound_only(isocast.proto.text(src_row, "kind", ""))
+        if !is_sound_only {
+            let name = props_item_info(m.raw, it).0
+            if !props_unlocked(m.raw, scene, target) { m.note = "Unlock $name to remove it"; return }
+            if props_has_locked_descendant(it, 0) { m.note = "Unlock the items inside $name first"; return }
+            let (parent, leaf) = props_rsplit(target)
+            let level = props_list_at(m.raw, scene, parent) ?? []
+            let old_keys = props_sibling_keys(level)
+            let rm_i = old_keys.find_index { k => k == leaf } ?? return
+            let next_level = level.clone()
+            let _ = next_level.remove(rm_i) ?? return
+            let new_keys = props_sibling_keys(next_level)
+            let map: Vec<Option<u64>> = []
+            for oi in 0..level.len() {
+                if oi == rm_i { map.push(.None) } else if oi > rm_i { map.push(.Some(oi - 1)) } else { map.push(.Some(oi)) }
+            }
+            let p = props_item_patch(m, scene, target, jo([("remove", jn(true))]))
+            let drop_src = !src_id.is_empty() && src_row.is_object() && props_source_uses(m.raw, src_id) <= 1
+            if drop_src {
+                p = compose(props_remove_source_refs(m, src_id), p, "")
+            }
+            let (was_sel, was_open, was_open_src) = (m.source_sel.clone(), m.ed.open.clone(), m.propsx.open_source)
+            if !edit_now(mut m, mut out, p, "Remove $name") { return }
+            props_remap_ui(mut m, was_sel, was_open, was_open_src, parent, old_keys, new_keys, map)
+            if !m.propsx.collapsed.is_empty() { list_sources(mut m) }
+            if drop_src && was_open_src && was_open == src_id { m.ed.open = ""; m.propsx.open_source = false }
+            return
+        }
+    }
+    props_drop_source_only(mut m, mut out, target)
+}
+
+/// Removes a source directly by source id (never shadowed by a scene item with the same id),
+/// stripping all placements across main, direct `<canvas>.items` and `canvases.<canvas>.items`.
+priv fn props_drop_source_only(mut m: Model, mut out: Vec<Cmd>, target: str) {
+    commit_typing(mut m, mut out)
+    m.ed.ask = ""
+    if target.is_empty() { return }
+    let row = look_up(m.raw, "sources@$target")
+    if !row.is_object() { return }
+    let name = isocast.proto.text(row, "name", title_case(target))
+    if props_source_locked_anywhere(m.raw, target) { m.note = "Unlock $name to remove it"; return }
+    let p = props_remove_source_refs(m, target)
+    let scenes = rows_of(m.raw, "scenes")
+    let first_hit = scenes.len()
+    let updated_scenes: Vec<std.json.Value> = []
+    let keyed_scenes: Vec<std.json.Value> = []
+    let need_tail = false
+    for i in 0..scenes.len() {
+        let orig = scenes[i]
+        let sc = orig.clone()
+        let sid = isocast.proto.text(orig, "id", "")
+        let spairs: Vec<(str, std.json.Value)> = [("id", js(sid))]
+        let changed = false
+        let items = rows_of(orig, "items")
+        if props_count_in(items, target, 0) > 0 {
+            let kept = props_strip_source_items(items, target, 0)
+            if stage_replace_patch(items, kept) is .Some(list) { spairs.push(("items", ja(list))) } else { need_tail = true }
+            sc = merge(sc, jo([("items", ja(kept))]))
+            changed = true
+        }
+        if orig is .Object { keys, values } {
+            let dpairs: Vec<(str, std.json.Value)> = []
+            for ki in 0..keys.len() {
+                let k = keys.get(ki)
+                let v = values.get(ki)
+                if k == "canvases" && v is .Object { keys: ckeys, values: cvals } {
+                    let cpairs: Vec<(str, std.json.Value)> = []
+                    let kcpairs: Vec<(str, std.json.Value)> = []
+                    for ci in 0..ckeys.len() {
+                        let cv = cvals.get(ci)
+                        let citems = rows_of(cv, "items")
+                        if isocast.proto.get(cv, "items").is_array() && props_count_in(citems, target, 0) > 0 {
+                            let kept = props_strip_source_items(citems, target, 0)
+                            if stage_replace_patch(citems, kept) is .Some(list) { kcpairs.push((ckeys.get(ci).clone(), jo([("items", ja(list))]))) } else { need_tail = true }
+                            cpairs.push((ckeys.get(ci).clone(), merge(cv, jo([("items", ja(kept))]))))
+                            changed = true
+                        }
+                    }
+                    if !cpairs.is_empty() { dpairs.push(("canvases", jo(cpairs))) }
+                    if !kcpairs.is_empty() { spairs.push(("canvases", jo(kcpairs))) }
+                } else if v.is_object() && isocast.proto.get(v, "items").is_array() && props_count_in(rows_of(v, "items"), target, 0) > 0 {
+                    let vitems = rows_of(v, "items")
+                    let kept = props_strip_source_items(vitems, target, 0)
+                    if stage_replace_patch(vitems, kept) is .Some(list) { spairs.push((k.clone(), jo([("items", ja(list))]))) } else { need_tail = true }
+                    dpairs.push((k.clone(), merge(v, jo([("items", ja(kept))]))))
+                    changed = true
+                }
+            }
+            if !dpairs.is_empty() { sc = merge(sc, jo(dpairs)) }
+        }
+        if changed {
+            if first_hit == scenes.len() { first_hit = i }
+            keyed_scenes.push(jo(spairs))
+        }
+        updated_scenes.push(sc)
+    }
+    if first_hit < scenes.len() {
+        let sp = if need_tail { stage_scene_tail_patch(scenes, updated_scenes, first_hit) ?? jo([]) } else { jo([("scenes", ja(keyed_scenes))]) }
+        p = compose(p, sp, "")
+    }
+    if !edit_now(mut m, mut out, p, "Remove $name") { return }
+    if m.propsx.open_source && m.ed.open == target { m.ed.open = ""; m.propsx.open_source = false }
+    else if !m.propsx.open_source && m.ed.open == target && props_item_at(m.raw, m.edited(), target).is_none() { m.ed.open = "" }
+    if m.source_sel == target && props_item_at(m.raw, m.edited(), target).is_none() { m.source_sel = "" }
+}
+
+/// Copies the item at `path` into the in-app clipboard.
+priv fn props_copy_item(mut m: Model, path: str) {
+    let .Some(it) = props_item_at(m.raw, m.edited(), path) else { return }
+    let name = props_item_info(m.raw, it).0
+    m.propsx.clip = .Some(it)
+    m.note = "Copied $name"
+}
+
+/// Verifies every `source` and `scene` referenced by `it` (and its descendants) still exists.
+priv fn props_check_item_refs(raw: std.json.Value, it: std.json.Value, depth: u64) -> str {
+    if depth > PROPS_MAX_DEPTH { return "" }
+    let src_id = isocast.proto.text(it, "source", "")
+    if !src_id.is_empty() && !look_up(raw, "sources@$src_id").is_object() { return "A copied source was removed" }
+    let sc_id = isocast.proto.text(it, "scene", "")
+    if !sc_id.is_empty() && !look_up(raw, "scenes@$sc_id").is_object() { return "A copied scene was removed" }
+    for c in rows_of(it, "children") {
+        let why = props_check_item_refs(raw, c, depth + 1)
+        if !why.is_empty() { return why }
+    }
+    ""
+}
+
+/// Recursively clones every `source` referenced by `it` (sharing one clone per repeated source id).
+priv fn props_dup_item_sources(m: Model, it: std.json.Value, mut src_taken: Vec<str>, mut names: Vec<str>, mut cloned: Vec<(str, str)>, mut new_srcs: Vec<std.json.Value>, mut add_aud: Vec<str>, depth: u64) -> std.json.Value {
+    let out = it.clone()
+    let src_id = isocast.proto.text(out, "source", "")
+    if !src_id.is_empty() {
+        if (cloned.find { p => p.0 == src_id }) is .Some(pair) {
+            out = merge(out, jo([("source", js(pair.1)), ("id", .Null)]))
+        } else {
+            let src = look_up(m.raw, "sources@$src_id")
+            if src.is_object() {
+                let base_name = isocast.proto.text(src, "name", title_case(src_id))
+                let new_name = base_name.clone()
+                let n = 2u64
+                while names.contains(new_name) { new_name = "$base_name $n"; n += 1 }
+                names.push(new_name.clone())
+                let new_id = props_fresh_key(new_name, src_taken)
+                src_taken.push(new_id.clone())
+                let copy = merge(src, jo([("id", js(new_id)), ("name", js(new_name))]))
+                new_srcs.push(copy)
+                cloned.push((src_id.clone(), new_id.clone()))
+                if heard(m, src_id) { add_aud.push(new_id.clone()) }
+                out = merge(out, jo([("source", js(new_id)), ("id", .Null)]))
+            }
+        }
+    }
+    if depth < PROPS_MAX_DEPTH && isocast.proto.get(out, "children").is_array() {
+        let kids: Vec<std.json.Value> = []
+        for c in rows_of(out, "children") {
+            kids.push(props_dup_item_sources(m, c, mut src_taken, mut names, mut cloned, mut new_srcs, mut add_aud, depth + 1))
+        }
+        out = merge(out, jo([("children", ja(kids))]))
+    }
+    out
+}
+
+/// Pastes `from_path` (for Duplicate) or the clipboard into `target_parent`.
+priv fn props_paste_item(mut m: Model, mut out: Vec<Cmd>, from_path: str, target_parent: str, duplicate: bool) {
+    let scene = m.edited()
+    if !look_up(m.raw, "scenes@$scene").is_object() { return }
+    let layer_opt = if !from_path.is_empty() { props_item_at(m.raw, scene, from_path) } else { m.propsx.clip.clone() }
+    let .Some(layer0) = layer_opt else { m.note = "Copy a source first"; return }
+    let layer = layer0.clone()
+    let seen: Vec<str> = []
+    if props_shows_scene(m.raw, [layer.clone()], scene, mut seen, 0) {
+        m.note = "A scene can't be placed inside itself"
+        return
+    }
+    let missing = props_check_item_refs(m.raw, layer, 0)
+    if !missing.is_empty() { m.note = missing; return }
+    let taken = props_taken_keys(m, scene)
+    let extra = jo([])
+    if duplicate {
+        let src_taken = taken.clone()
+        let names = [isocast.proto.text(r, "name", "") for r in rows_of(m.raw, "sources")]
+        let cloned: Vec<(str, str)> = []
+        let new_srcs: Vec<std.json.Value> = []
+        let add_aud: Vec<str> = []
+        layer = props_dup_item_sources(m, layer, mut src_taken, mut names, mut cloned, mut new_srcs, mut add_aud, 0)
+        if !new_srcs.is_empty() { extra = compose(extra, jo([("sources", ja(new_srcs))]), "") }
+        if !add_aud.is_empty() {
+            let mix = isocast.proto.strings(look_up(m.raw, "recording/program/audio"))
+            for aid in add_aud { if !mix.contains(aid) { mix.push(aid.clone()) } }
+            extra = compose(extra, nest("recording/program/audio", ja([js(x) for x in mix])), "")
+        }
+    }
+    let keyed = stage_pin_legacy_fit(props_rekey(layer, mut taken, 0), 0)
+    let new_key = props_raw_key(keyed)
+    let parent = if !target_parent.is_empty() && props_list_at(m.raw, scene, target_parent).is_some() { target_parent.clone() } else { "" }
+    let p = compose(extra, props_append_item_patch(m, scene, parent, keyed), "")
+    let label = if !from_path.is_empty() { "Duplicate ${props_item_info(m.raw, layer0).0}" } else { "Paste ${props_item_info(m.raw, layer0).0}" }
+    if !edit_now(mut m, mut out, p, label) { return }
+    let sel = props_path_in(parent, new_key)
+    m.source_sel = sel.clone()
+    if !m.ed.open.is_empty() { m.ed.open = sel; m.propsx.open_source = false }
+}
+
+/// Renames a scene item: updates `name` on a source or nested scene, or replaces `id` on a group/inline item.
+priv fn props_rename_item(mut m: Model, mut out: Vec<Cmd>, path: str, raw_name: str) {
+    drop_typed(mut m, "propsx:item-name/$path")
+    let name = raw_name.trim().clone()
+    if path.is_empty() || name.is_empty() { return }
+    let scene = m.edited()
+    let .Some(it) = props_item_at(m.raw, scene, path) else { return }
+    let src = isocast.proto.text(it, "source", "")
+    if !src.is_empty() {
+        if name != kind_label(m, src) {
+            let _ = edit_now(mut m, mut out, nest("sources@$src/name", js(name)), "Rename to $name")
+        }
+        return
+    }
+    let sc = isocast.proto.text(it, "scene", "")
+    if !sc.is_empty() {
+        if name != m.scene_name(sc) {
+            let _ = edit_now(mut m, mut out, nest("scenes@$sc/name", js(name)), "Rename to $name")
+        }
+        return
+    }
+    let old_key = props_raw_key(it)
+    let taken = [k.clone() for k in props_taken_keys(m, scene) if k != old_key]
+    let new_id = props_fresh_key(name, taken)
+    if new_id == old_key { return }
+    let (parent, leaf) = props_rsplit(path)
+    let .Some(level) = props_list_at(m.raw, scene, parent) else { return }
+    let keys = props_sibling_keys(level)
+    let .Some(i) = keys.find_index { k => k == leaf } else { return }
+    level[i] = merge(level[i], jo([("id", js(new_id))]))
+    let new_keys = props_sibling_keys(level)
+    let map: Vec<Option<u64>> = [.Some(oi) for oi in 0..level.len()]
+    let .Some(p) = props_set_level_patch(m, scene, parent, level) else { return }
+    let (was_sel, was_open, was_open_src) = (m.source_sel.clone(), m.ed.open.clone(), m.propsx.open_source)
+    if !edit_now(mut m, mut out, p, "Rename to $name") { return }
+    props_remap_ui(mut m, was_sel, was_open, was_open_src, parent, keys, new_keys, map)
+    if !m.propsx.collapsed.is_empty() { list_sources(mut m) }
+}
+
+priv fn props_begin_rename(mut m: Model, path: str) {
+    let .Some(it) = props_item_at(m.raw, m.edited(), path) else { return }
+    reveal(mut m, .Sources, false)
+    m.propsx.naming = path.clone()
+    m.propsx.name = props_item_info(m.raw, it).0
+    m.ed.ask = ""
+    if m.find_source(path) is .Some(i) {
+        let t = m.tree()
+        if t.leaf_of(.Sources) is .Some(leaf) {
+            let pid = t.nodes[leaf].id
+            let list = ui.key("app").child("main").child("desk").child("pane").index(pid).child("box").child("in").child("bodies").child("dock").index(Dock.Sources.ix()).child("b").child("list")
+            m.desk.focus_at = .Some(list.index(i).child("name"))
+        }
+    }
+}
+
+priv fn props_finish_rename(mut m: Model, mut out: Vec<Cmd>) {
+    let path = m.propsx.naming.clone()
+    let name = m.propsx.name.clone()
+    m.propsx.naming = ""
+    m.propsx.name = ""
+    if !path.is_empty() { props_rename_item(mut m, mut out, path, name) }
+}
+
+/// Inline rename field drawn inside a Sources dock row.
+priv fn props_rename_entry(m: Model, mut v: ui.View<Msg>, p: Pal, tall: f32) {
+    let st = v.style(ui.Style { bg: .Some(p.canvas), radius: 4.0, border_w: 1.0, border: .Some(p.blue), pad: ui.Insets.xy(6.0, std.num.max((tall - body().line_height) / 2.0, 0.0)), color: .Some(p.ink), caret_ink: .Some(p.blue), font: body() })
+    v.field("name", "Name", m.propsx.name, ui.FieldSpec { w: .Fill, h: .Fixed { pt: tall }, font: .Some(body()), style: st }) { move s => Msg.Form(.Typed { to: "propsx:rename", text: s }) }
+    v.on_key(.Enter, ui.Mods {}, .PropsX(.Named))
+    v.on_key(.Escape, ui.Mods {}, .PropsX(.Unname))
+}
+
+priv fn props_rect_nums(it: std.json.Value) -> Option<(f64, f64, f64, f64)> {
+    if !isocast.proto.get(it, "layout").is_null() { return .None }
+    let r = isocast.proto.get(it, "rect")
+    if !r.is_object() { return .None }
+    let x = isocast.proto.get(r, "x").as_f64() ?? return .None
+    let y = isocast.proto.get(r, "y").as_f64() ?? return .None
+    let w = isocast.proto.get(r, "width").as_f64() ?? return .None
+    let h = isocast.proto.get(r, "height").as_f64() ?? return .None
+    if w <= 0.0 || h <= 0.0 { return .None }
+    .Some((x, y, w, h))
+}
+
+/// Wraps the item at `path` in a new group, converting its rect to parent coordinates.
+priv fn props_group_item(mut m: Model, mut out: Vec<Cmd>, path: str) {
+    let scene = m.edited()
+    if !props_unlocked(m.raw, scene, path) { m.note = "Unlock the item before grouping"; return }
+    let (parent, leaf) = props_rsplit(path)
+    let .Some(level) = props_list_at(m.raw, scene, parent) else { return }
+    let keys = props_sibling_keys(level)
+    let .Some(i) = keys.find_index { k => k == leaf } else { return }
+    let .Some((x, y, w, h)) = props_rect_nums(level[i]) else { m.note = "Only items placed by a rectangle can be grouped"; return }
+    let id = props_fresh_key("group", props_taken_keys(m, scene))
+    let child = stage_pin_legacy_fit(merge(level[i], jo([("rect", rect_of(0.0, 0.0, w, h))])), 0)
+    let grp = jo([("id", js(id)), ("rect", rect_of(x, y, w, h)), ("visible", jn(true)), ("children", ja([child]))])
+    level[i] = grp
+    let .Some(p) = props_set_level_patch(m, scene, parent, level) else { return }
+    if !edit_now(mut m, mut out, p, "Group item") { return }
+    let new_path = props_path_in(parent, id)
+    m.source_sel = new_path.clone()
+    if !m.ed.open.is_empty() { m.ed.open = new_path; m.propsx.open_source = false }
+}
+
+/// Moves a group's children out to its parent list, offsetting their rects.
+priv fn props_ungroup_item(mut m: Model, mut out: Vec<Cmd>, path: str) {
+    let scene = m.edited()
+    if !props_unlocked(m.raw, scene, path) { m.note = "Unlock the group before ungrouping"; return }
+    let (parent, leaf) = props_rsplit(path)
+    let .Some(level) = props_list_at(m.raw, scene, parent) else { return }
+    let keys = props_sibling_keys(level)
+    let .Some(i) = keys.find_index { k => k == leaf } else { return }
+    let grp = level[i].clone()
+    if !props_is_group(grp) { return }
+    if props_has_locked_descendant(grp, 0) { m.note = "Unlock the items inside the group before ungrouping"; return }
+    let .Some((gx, gy, _, _)) = props_rect_nums(grp) else { m.note = "Ungroup requires items placed by a rectangle"; return }
+    let hidden = !isocast.proto.flag(grp, "visible", true)
+    let kids = rows_of(grp, "children")
+    let shifted: Vec<std.json.Value> = []
+    for c in kids {
+        let .Some((cx, cy, cw, ch)) = props_rect_nums(c) else { m.note = "Ungroup requires items placed by a rectangle"; return }
+        let row = stage_pin_legacy_fit(merge(c, jo([("rect", rect_of(cx + gx, cy + gy, cw, ch))])), 0)
+        if hidden { row = merge(row, jo([("visible", jn(false))])) }
+        shifted.push(row)
+    }
+    let next: Vec<std.json.Value> = []
+    for n in 0..level.len() {
+        if n == i { for c in shifted { next.push(c.clone()) } } else { next.push(level[n].clone()) }
+    }
+    let .Some(p) = props_set_level_patch(m, scene, parent, next) else { return }
+    let was_open_src = m.propsx.open_source
+    if !edit_now(mut m, mut out, p, "Ungroup") { return }
+    m.propsx.collapsed = [c.clone() for c in m.propsx.collapsed if c != path && !c.starts_with("$path/")]
+    m.source_sel = parent.clone()
+    if !was_open_src && (m.ed.open == path || m.ed.open.starts_with("$path/")) { m.ed.open = parent }
+}
+
+/// Toggles `layout.overflow = "hidden"` on a group item, matching the Rust app.
+priv fn props_toggle_clip(mut m: Model, mut out: Vec<Cmd>, path: str) {
+    let scene = m.edited()
+    let .Some(it) = props_item_at(m.raw, scene, path) else { return }
+    if !props_unlocked(m.raw, scene, path) { m.note = "Unlock ${props_item_info(m.raw, it).0} first"; return }
+    let fields = if props_rect_nums(it) is .Some((x, y, w, h)) {
+        jo([("rect", .Null), ("layout", jo([("position", js("absolute")), ("left", whole(x)), ("top", whole(y)), ("width", whole(w)), ("height", whole(h)), ("overflow", js("hidden"))]))])
+    } else if props_is_clipped(it) {
+        let lay = isocast.proto.get(it, "layout")
+        let simple = isocast.proto.text(lay, "position", "") == "absolute" && lay.len() == 6
+        let lx = isocast.proto.get(lay, "left").as_f64()
+        let ly = isocast.proto.get(lay, "top").as_f64()
+        let lw = isocast.proto.get(lay, "width").as_f64()
+        let lh = isocast.proto.get(lay, "height").as_f64()
+        if simple && lx is .Some(x) && ly is .Some(y) && lw is .Some(w) && lh is .Some(h) && w > 0.0 && h > 0.0 {
+            jo([("layout", .Null), ("rect", rect_of(x, y, w, h))])
+        } else {
+            jo([("layout", jo([("overflow", .Null)]))])
+        }
+    } else {
+        jo([("layout", jo([("overflow", js("hidden"))]))])
+    }
+    props_edit_item(mut m, mut out, path, fields)
+}
+
+priv fn props_act(path: str, id: str, label: str, enabled: bool, grave: bool) -> PropsAction {
+    PropsAction { id: id.clone(), label: label.clone(), msg: .PropsX(.Item { path: path.clone(), act: id.clone() }), enabled, grave }
+}
+
+/// Actions for the scene item at `path` (or `""` for the scene background).
+/// Provided for both the Sources dock menu and the canvas lane's context menu.
+pub fn props_item_actions(m: Model, path: str) -> Vec<PropsAction> {
+    let out: Vec<PropsAction> = []
+    let ready = m.ready()
+    let has_clip = m.propsx.clip.is_some()
+    let scene = m.edited()
+    if !path.is_empty() && props_item_at(m.raw, scene, path) is .Some(it) {
+        let free = ready && props_unlocked(m.raw, scene, path)
+        let grp = props_is_group(it)
+        out.push(props_act(path, "inspect", "Settings", true, false))
+        out.push(props_act(path, "rename", "Rename", ready, false))
+        out.push(props_act(path, "copy", "Copy", true, false))
+        out.push(props_act(path, "paste", "Paste reference", ready && has_clip, false))
+        out.push(props_act(path, "paste_duplicate", "Paste duplicate", ready && has_clip, false))
+        out.push(props_act(path, "duplicate", "Duplicate", ready, false))
+        if props_sibling_place(m, path) is .Some((at, count)) {
+            out.push(props_act(path, "front", "Move to front", ready && at + 1 < count, false))
+            out.push(props_act(path, "up", "Move up", ready && at + 1 < count, false))
+            out.push(props_act(path, "down", "Move down", ready && at > 0, false))
+            out.push(props_act(path, "back", "Move to back", ready && at > 0, false))
+        }
+        let no_locked_kids = !props_has_locked_descendant(it, 0)
+        if grp {
+            out.push(props_act(path, "clip", if props_is_clipped(it) { "Stop clipping children" } else { "Clip children" }, free, false))
+            if !rows_of(it, "children").is_empty() {
+                out.push(props_act(path, "ungroup", "Ungroup", free && no_locked_kids && props_rect_nums(it).is_some(), false))
+            }
+        } else if props_rect_nums(it).is_some() {
+            out.push(props_act(path, "group", "Group", free, false))
+        }
+        out.push(props_act(path, "remove", "Remove", free && no_locked_kids, true))
+        return out
+    }
+    out.push(PropsAction { id: "paste", label: "Paste reference", msg: .PropsX(.Item { path: "", act: "paste" }), enabled: ready && has_clip })
+    out.push(PropsAction { id: "paste_duplicate", label: "Paste duplicate", msg: .PropsX(.Item { path: "", act: "paste_duplicate" }), enabled: ready && has_clip })
+    out
+}
+
+/// Runs one of the actions returned by `props_item_actions`.
+pub fn props_run_item_action(mut m: Model, mut out: Vec<Cmd>, path: str, act: str) {
+    match act {
+        "inspect" => {
+            if path.is_empty() { return }
+            if m.ed.open != path || m.propsx.open_source { editor_update(mut m, mut out, .Open(path.clone())) }
+        }
+        "rename" => { if m.ready() { props_begin_rename(mut m, path) } }
+        "copy" => props_copy_item(mut m, path)
+        "paste" => { if m.ready() { props_paste_item(mut m, mut out, "", props_rsplit(path).0, false) } }
+        "paste_duplicate" => { if m.ready() { props_paste_item(mut m, mut out, "", props_rsplit(path).0, true) } }
+        "duplicate" => { if m.ready() && !path.is_empty() { props_paste_item(mut m, mut out, path, props_rsplit(path).0, true) } }
+        "front" | "back" | "up" | "down" => { if m.ready() { props_move_item(mut m, mut out, path, act) } }
+        "group" => { if m.ready() { props_group_item(mut m, mut out, path) } }
+        "ungroup" => { if m.ready() { props_ungroup_item(mut m, mut out, path) } }
+        "clip" => { if m.ready() { props_toggle_clip(mut m, mut out, path) } }
+        "remove" => {
+            if !m.ready() || path.is_empty() { return }
+            let .Some(it) = props_item_at(m.raw, m.edited(), path) else { return }
+            if !props_unlocked(m.raw, m.edited(), path) {
+                m.note = "Unlock ${props_item_info(m.raw, it).0} to remove it"
+                return
+            }
+            if props_has_locked_descendant(it, 0) {
+                m.note = "Unlock the items inside ${props_item_info(m.raw, it).0} first"
+                return
+            }
+            reveal(mut m, .Sources, false)
+            m.ed.ask = "source:$path"
+        }
+        _ => {}
+    }
+}
+
+// Adding existing sources, nested scenes and groups.
+
+priv fn props_add_existing(mut m: Model, mut out: Vec<Cmd>, src_id: str) {
+    let scene = m.edited()
+    let row = look_up(m.raw, "sources@$src_id")
+    if !row.is_object() || !look_up(m.raw, "scenes@$scene").is_object() { return }
+    let kind = isocast.proto.text(row, "kind", "")
+    if sound_only(kind) { return }
+    let item = first_place(m, kind, src_id)
+    let scene_keys: Vec<str> = []
+    props_walk_keys(rows_of(look_up(m.raw, "scenes@$scene"), "items"), 0, mut scene_keys)
+    let key = src_id.clone()
+    if scene_keys.contains(src_id) {
+        key = props_fresh_key(src_id, props_taken_keys(m, scene))
+        item = merge(item, jo([("id", js(key))]))
+    }
+    let name = isocast.proto.text(row, "name", title_case(src_id))
+    let p = props_append_item_patch(m, scene, "", item)
+    if !edit_now(mut m, mut out, p, "Add $name") { return }
+    m.sheet = .None
+    m.source_sel = key
+    m.note = "Added $name"
+}
+
+priv fn props_add_nested(mut m: Model, mut out: Vec<Cmd>, target: str) {
+    let scene = m.edited()
+    if !props_can_nest(m.raw, scene, target) {
+        m.ed.failed = "That scene can't be nested here"
+        return
+    }
+    let (w, h) = canvas_size(m)
+    let item = jo([("scene", js(target)), ("visible", jn(true)), ("rect", rect_of(0.0, 0.0, w, h)), ("fit", js("contain"))])
+    let scene_keys: Vec<str> = []
+    props_walk_keys(rows_of(look_up(m.raw, "scenes@$scene"), "items"), 0, mut scene_keys)
+    let key = target.clone()
+    if scene_keys.contains(target) {
+        key = props_fresh_key(target, props_taken_keys(m, scene))
+        item = merge(item, jo([("id", js(key))]))
+    }
+    let name = m.scene_name(target)
+    let p = props_append_item_patch(m, scene, "", item)
+    if !edit_now(mut m, mut out, p, "Add $name") { return }
+    m.sheet = .None
+    m.source_sel = key
+    m.note = "Added $name"
+}
+
+priv fn props_add_group(mut m: Model, mut out: Vec<Cmd>) {
+    let scene = m.edited()
+    if !look_up(m.raw, "scenes@$scene").is_object() { return }
+    let typed_name = m.propsx.add_name.trim().clone()
+    let base = if typed_name.is_empty() { "group" } else { typed_name }
+    let id = props_fresh_key(base, props_taken_keys(m, scene))
+    let item = jo([("id", js(id)), ("visible", jn(true)), ("rect", rect_of(0.0, 0.0, 1.0, 1.0)), ("children", ja([]))])
+    let p = props_append_item_patch(m, scene, "", item)
+    if !edit_now(mut m, mut out, p, "Add ${title_case(id)}") { return }
+    m.sheet = .None
+    m.source_sel = id.clone()
+    m.note = "Added ${title_case(id)}"
+}
+
+/// Switches which scene a nested-scene item displays, rejecting cycles.
+priv fn props_set_nested_scene(mut m: Model, mut out: Vec<Cmd>, path: str, target: str) {
+    let scene = m.edited()
+    if !props_can_nest(m.raw, scene, target) { m.note = "That scene can't be nested here"; return }
+    let .Some(it) = props_item_at(m.raw, scene, path) else { return }
+    if isocast.proto.text(it, "scene", "") == target { return }
+    let has_id = !isocast.proto.text(it, "id", "").is_empty()
+    let fields = jo([("scene", js(target))])
+    let new_leaf = if has_id { isocast.proto.text(it, "id", "") } else { target.clone() }
+    if !has_id {
+        let scene_keys: Vec<str> = []
+        props_walk_keys(rows_of(look_up(m.raw, "scenes@$scene"), "items"), 0, mut scene_keys)
+        if scene_keys.contains(target) {
+            new_leaf = props_fresh_key(target, props_taken_keys(m, scene))
+            fields = merge(fields, jo([("id", js(new_leaf))]))
+        }
+    }
+    let new_path = props_path_in(props_rsplit(path).0, new_leaf)
+    let p = props_item_patch(m, scene, path, fields)
+    let was_sel = m.source_sel == path
+    let was_open = m.ed.open == path
+    if !edit_now(mut m, mut out, p, "Change nested scene") { return }
+    if was_sel { m.source_sel = new_path.clone() }
+    if was_open { m.ed.open = new_path }
+}
+
+priv fn props_nested_scene_choices(m: Model, path: str) -> Vec<Choice> {
+    let scene = m.edited()
+    let now = if props_item_at(m.raw, scene, path) is .Some(it) { isocast.proto.text(it, "scene", "") } else { "" }
+    let out: Vec<Choice> = []
+    for sc in rows_of(m.raw, "scenes") {
+        let id = isocast.proto.text(sc, "id", "")
+        if id == now || props_can_nest(m.raw, scene, id) {
+            out.push(Choice { label: isocast.proto.text(sc, "name", title_case(id)), value: js(id), on: id == now })
+        }
+    }
+    out
+}
+
+/// Corner radius read with the same precedence as the engine (`style.radius`, then `style.corner_radius`, then `corner_radius`).
+priv fn props_corner_radius(it: std.json.Value) -> (bool, f64) {
+    let st = isocast.proto.get(it, "style")
+    let rv = isocast.proto.get(st, "radius")
+    if rv.is_array() {
+        let xs = isocast.proto.items(rv)
+        return (true, if xs.is_empty() { 0.0 } else { xs[0].as_f64() ?? 0.0 })
+    }
+    let r = rv.as_f64() ?? isocast.proto.get(st, "corner_radius").as_f64() ?? isocast.proto.get(it, "corner_radius").as_f64() ?? 0.0
+    (false, if r.is_finite() && r >= 0.0 { r } else { 0.0 })
+}
+
+/// Handles `propsx:item/<field>/<path>` edits from `place_rows`.
+priv fn props_item_field_put(mut m: Model, mut out: Vec<Cmd>, tail: str, value: std.json.Value) {
+    let (field, path) = props_split(tail, "/")
+    if path.is_empty() { return }
+    let .Some(it) = props_item_at(m.raw, m.edited(), path) else { return }
+    let fields = match field {
+        "fit" => jo([("fit", value.clone())])
+        "blend" => jo([("blend", value.clone())])
+        "rotate" => {
+            let n = value.as_f64() ?? 0.0
+            jo([("style", jo([("transform", jo([("rotate", brief(if n.is_finite() { std.num.clamp(n, -3600.0, 3600.0) } else { 0.0 }))]))]))])
+        }
+        "flip_horizontal" | "flip_vertical" => jo([("style", jo([("transform", jo([(field.clone(), jn(value == jn(true)))]))]))])
+        "radius" => {
+            if value.is_null() && props_corner_radius(it).0 { return }
+            let n = value.as_f64() ?? 0.0
+            let r = whole(if n.is_finite() { std.num.clamp(n, 0.0, TRIM_MOST) } else { 0.0 })
+            let st_pairs: Vec<(str, std.json.Value)> = [("radius", r)]
+            if !isocast.proto.get(isocast.proto.get(it, "style"), "corner_radius").is_null() {
+                st_pairs.push(("corner_radius", .Null))
+            }
+            let top: Vec<(str, std.json.Value)> = [("style", jo(st_pairs))]
+            if !isocast.proto.get(it, "corner_radius").is_null() { top.push(("corner_radius", .Null)) }
+            jo(top)
+        }
+        _ => return
+    }
+    props_edit_item(mut m, mut out, path, fields)
+}
+
+priv fn props_item_field_choices(m: Model, tail: str) -> Vec<Choice> {
+    let (field, path) = props_split(tail, "/")
+    let it = props_item_at(m.raw, m.edited(), path) ?? std.json.Value.Null
+    match field {
+        "fit" => {
+            let now = isocast.proto.text(it, "fit", "stretch")
+            [Choice { label: l.clone(), value: js(id), on: id == now } for (l, id) in FITS]
+        }
+        "blend" => {
+            let now = isocast.proto.text(it, "blend", "normal")
+            [Choice { label: l.clone(), value: js(id), on: id == now } for (l, id) in BLENDS]
+        }
+        _ => []
+    }
+}
+
+/// Crop for `path`, preferring an active canvas drag without changing `crop.blood`.
+priv fn props_crop_of(m: Model, path: str, it: std.json.Value) -> Cut4 {
+    if m.canvas.grip is .Some(g) && g.id == path && g.crop.is_some() { return crop_of(m, path) }
+    read_crop(isocast.proto.get(it, "crop"))
+}
+
+/// Places or removes an audio-only source in the edited scene (used with `audio.follow_scene`).
+priv fn props_audio_in_scene(mut m: Model, mut out: Vec<Cmd>, id: str, on: bool) {
+    let scene = m.edited()
+    let sc = look_up(m.raw, "scenes@$scene")
+    if !sc.is_object() { return }
+    let old = rows_of(sc, "items")
+    let has = old.any { it => isocast.proto.text(it, "source", "") == id }
+    if on && !has {
+        let p = props_append_item_patch(m, scene, "", jo([("source", js(id)), ("visible", jn(true))]))
+        let _ = edit_now(mut m, mut out, p, "Include ${kind_label(m, id)} in ${m.scene_name(scene)}")
+    } else if on && has {
+        let next = [if isocast.proto.text(it, "source", "") == id && !isocast.proto.flag(it, "visible", true) { merge(it, jo([("visible", jn(true))])) } else { it.clone() } for it in old]
+        if next == old { return }
+        let p = props_replace_items_patch(m, scene, old, next)
+        let _ = edit_now(mut m, mut out, p, "Include ${kind_label(m, id)} in ${m.scene_name(scene)}")
+    } else if !on && has {
+        let next = [it.clone() for it in old if isocast.proto.text(it, "source", "") != id]
+        let p = props_replace_items_patch(m, scene, old, next)
+        let _ = edit_now(mut m, mut out, p, "Leave ${kind_label(m, id)} out of ${m.scene_name(scene)}")
+    }
+}

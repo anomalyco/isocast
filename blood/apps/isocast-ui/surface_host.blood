@@ -18,10 +18,21 @@ pub const PICTURE_RAMP: u32 = 2u32
 pub const PICTURE_SLATE: u32 = 3u32
 
 @derive(Copy)
-pub struct Placement { pub slot: u32, pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub radius: f32, pub visible: bool }
+pub struct Placement { pub slot: u32, pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub radius: f32, pub visible: bool, pub cx: f32 = 0.0, pub cy: f32 = 0.0, pub cw: f32 = 0.0, pub ch: f32 = 0.0, pub clipped: bool = false }
+
+/// How the platform surface host presents video: behind-chrome layers (macOS/Windows),
+/// in-window uploaded images (Linux), or unavailable (RPC preview fallback).
+@derive(Copy, Eq, Show)
+pub enum HostKind { None, Layers, Images }
+
+pub const PUMP_VIDEO: u32 = 1u32
+pub const PUMP_METERS: u32 = 2u32
+pub const PUMP_METERS_LIVE: u32 = 4u32
+pub const HOST_SLOT_IMAGE: u32 = 1u32
+pub const HOST_SLOT_FAILED: u32 = 2u32
 
 pub service UiSurfaceHost {
-    fn attach(window: u64, fonts_dir: str) -> bool
+    fn attach(window: u64, fonts_dir: str) -> HostKind
     fn meter_source(shm_name: str) -> bool
     fn video(slot: u32, picture: u32)
     fn meter(slot: u32, row: u32, muted: bool, day: bool)
@@ -34,10 +45,12 @@ pub service UiSurfaceHost {
     fn feed(slot: u32, socket: str, request: str) -> bool
     fn feed_close(slot: u32)
     fn feed_cover(slot: u32, on: bool)
+    fn pump(mut out: [u32]) -> u32
+    fn meter_read(row: u32, mut out: [f32]) -> bool
 }
 
 pub layer UiSurfaceHost.Noop: UiSurfaceHost {
-    fn attach(_window: u64, _fonts_dir: str) -> bool { false }
+    fn attach(_window: u64, _fonts_dir: str) -> HostKind { .None }
     fn meter_source(_shm_name: str) -> bool { false }
     fn video(_slot: u32, _picture: u32) {}
     fn meter(_slot: u32, _row: u32, _muted: bool, _day: bool) {}
@@ -50,6 +63,8 @@ pub layer UiSurfaceHost.Noop: UiSurfaceHost {
     fn feed(_slot: u32, _socket: str, _request: str) -> bool { false }
     fn feed_close(_slot: u32) {}
     fn feed_cover(_slot: u32, _on: bool) {}
+    fn pump(mut _out: [u32]) -> u32 { 0u32 }
+    fn meter_read(_row: u32, mut _out: [f32]) -> bool { false }
 }
 
 pub extern service MacSurfaces {
@@ -60,50 +75,72 @@ pub extern service MacSurfaces {
     fn clock(slot: u32, look: u32, base_ms: u64, since_ms: u64) = "ish_timer"
     fn begin_sync() = "ish_sync_begin"
     fn place(slot: u32, x: f32, y: f32, w: f32, h: f32, radius: f32, visible: u32) = "ish_place"
+    fn clip(slot: u32, x: f32, y: f32, w: f32, h: f32, on: u32) = "ish_clip"
     fn end_sync() = "ish_sync_end"
     fn ticks() -> u64 = "ish_ticks"
     fn detach() = "ish_detach"
     fn feed(slot: u32, socket: [u8], request: [u8]) -> u32 = "ish_feed"
     fn feed_close(slot: u32) = "ish_feed_close"
     fn feed_cover(slot: u32, on: u32) = "ish_feed_cover"
+    @target(os: "linux") fn linux_pump(mut out: [u32]) -> u32 = "ish_linux_pump"
+    @target(os: "linux") fn linux_meter_read(row: u32, mut out: [f32]) -> u32 = "ish_linux_meter_read"
 }
 
 priv fn flag(b: bool) -> u32 { if b { 1u32 } else { 0u32 } }
 
 pub layer UiSurfaceHost.Mac: UiSurfaceHost needs { MacSurfaces } {
-    fn attach(window: u64, fonts_dir: str) -> bool { MacSurfaces.attach(window, fonts_dir) == 1u32 }
+    fn attach(window: u64, fonts_dir: str) -> HostKind {
+        match MacSurfaces.attach(window, fonts_dir) { 1u32 => .Layers, 2u32 => .Images, _ => .None }
+    }
     fn meter_source(shm_name: str) -> bool { MacSurfaces.meter_source(shm_name) == 1u32 }
     fn video(slot: u32, picture: u32) { MacSurfaces.video(slot, picture) }
     fn meter(slot: u32, row: u32, muted: bool, day: bool) { MacSurfaces.meter(slot, row, flag(muted) | flag(day) << 1) }
     fn clock(slot: u32, running: bool, day: bool, base_ms: u64, since_ms: u64) { MacSurfaces.clock(slot, flag(running) | flag(day) << 1, base_ms, since_ms) }
     fn begin_sync() { MacSurfaces.begin_sync() }
-    fn place(p: Placement) { MacSurfaces.place(p.slot, p.x, p.y, p.w, p.h, p.radius, flag(p.visible)) }
+    fn place(p: Placement) { MacSurfaces.place(p.slot, p.x, p.y, p.w, p.h, p.radius, flag(p.visible)); MacSurfaces.clip(p.slot, p.cx, p.cy, p.cw, p.ch, flag(p.clipped)) }
     fn end_sync() { MacSurfaces.end_sync() }
     fn ticks() -> u64 { MacSurfaces.ticks() }
     fn detach() { MacSurfaces.detach() }
     fn feed(slot: u32, socket: str, request: str) -> bool { MacSurfaces.feed(slot, socket, request) == 1u32 }
     fn feed_close(slot: u32) { MacSurfaces.feed_close(slot) }
     fn feed_cover(slot: u32, on: bool) { MacSurfaces.feed_cover(slot, flag(on)) }
+    fn pump(mut out: [u32]) -> u32 {
+        if std.os.target() is .Linux { MacSurfaces.linux_pump(mut out) } else { 0u32 }
+    }
+    fn meter_read(row: u32, mut out: [f32]) -> bool {
+        if std.os.target() is .Linux { MacSurfaces.linux_meter_read(row, mut out) == 1u32 } else { false }
+    }
 }
 
 /// A monitor the daemon fills over `shared_frames`.
 pub struct Feed { pub slot: u32, pub target: str, pub max_w: u32, pub max_h: u32, pub fps: u32 }
 
-/// Whether the open setup has a 9:16 canvas for the Vertical pane to show.
+/// Whether the open setup has a `vertical` canvas (top-level or in `canvases[]`).
 pub fn Model.has_vertical(m: Model) -> bool {
-    isocast.proto.items(isocast.proto.get(m.raw, "canvases")).any { c => isocast.proto.text(c, "id", "") == "vertical" }
+    isocast.proto.get(m.raw, "vertical").is_object() ||
+        (isocast.proto.items(isocast.proto.get(m.raw, "canvases")).any { c => isocast.proto.text(c, "id", "") == "vertical" })
 }
 
-/// Live mode streams the program, the preview while Studio Mode is on, and the vertical
+/// Live mode streams the program, the preview while Studio Mode is on, and the active extra
 /// canvas while its pane is on show; nothing while there's no engine or no window. Linux copies
 /// every picture, so there a monitor asks for its own width and leaves the height to the engine.
 pub fn wanted_feeds(m: Model, os: std.os.Os) -> Vec<Feed> {
-    if !(m.mode is .Live) || !m.connected || m.hidden || m.socket.is_empty() || m.sheet is .Templates || !m.installing.is_empty() { return [] }
+    if !(m.mode is .Live) || m.remote_engine || !m.connected || m.hidden || m.socket.is_empty() || m.sheet is .Templates | .Wizard || !m.installing.is_empty() { return [] }
     let fps = m.prefs.fps()
-    let out: Vec<Feed> = [Feed { slot: SLOT_PROGRAM, target: "program", max_w: 1920u32, max_h: 1080u32, fps }]
-    if m.studio { out.push(Feed { slot: SLOT_PREVIEW, target: "preview", max_w: 1280u32, max_h: 720u32, fps }) }
-    if m.has_vertical() && m.tree().shows(.Vertical) { out.push(Feed { slot: SLOT_VERTICAL, target: "vertical-program", max_w: 720u32, max_h: 1280u32, fps }) }
+    let (mcw, mch) = canvas_size(m)
+    let (cw, ch) = (std.num.max(mcw, 1.0).to_u32(), std.num.max(mch, 1.0).to_u32())
+    let (pw, ph) = frame_feed_cap(cw, ch, 1920u32, 1080u32)
+    let out: Vec<Feed> = [Feed { slot: SLOT_PROGRAM, target: "program", max_w: pw, max_h: ph, fps }]
+    if m.studio {
+        let (vw, vh) = frame_feed_cap(cw, ch, 1280u32, 720u32)
+        out.push(Feed { slot: SLOT_PREVIEW, target: "preview", max_w: vw, max_h: vh, fps })
+    }
+    if m.tree().shows(.Vertical) && frame_active_extra(m) is .Some(ec) {
+        let (ew, eh) = frame_feed_cap(ec.w, ec.h, 1280u32, 720u32)
+        out.push(Feed { slot: SLOT_VERTICAL, target: "${ec.id}-program", max_w: ew, max_h: eh, fps })
+    }
     if os is .Linux { for i in 0..out.len() { out[i].max_w = m.prefs.width(m.monitor_px[(out[i].slot - SLOT_PROGRAM).to_u64()]); out[i].max_h = 0u32 } }
+    stage_feeds(m, mut out, os)
     out
 }
 
@@ -115,6 +152,7 @@ pub fn feed_request(f: Feed) -> str {
 
 /// Learns how many pixels across each monitor is, from the holes cut for them at `scale` pixels a point.
 pub fn measure_monitors(mut m: Model, holes: [ui.engine.SurfacePlacement], scale: f32) {
+    if scale > 0.0 && scale.is_finite() { m.stagex.scale = scale }
     for h in holes {
         if h.slot_id >= SLOT_PROGRAM && h.slot_id <= SLOT_VERTICAL && h.visible && h.rect.w > 0.0 { m.monitor_px[(h.slot_id - SLOT_PROGRAM).to_u64()] = (h.rect.w * scale).ceil().to_u32() }
     }
@@ -132,8 +170,13 @@ pub fn new_clock(m: Model, had: Option<Clock>) -> Option<Clock> {
 /// What each slot shows. Idempotent and cheap, so it runs after every turn; `clock` is what the last one left.
 pub fn configure_surfaces(m: Model, mut clock: Option<Clock>) needs { UiSurfaceHost } {
     let demo = m.mode is .Demo
+    // Apply Cover before opening/replacing feeds so a new feed never stages a pre-Cover frame.
+    UiSurfaceHost.feed_cover(SLOT_PROGRAM, m.covered)
+    UiSurfaceHost.feed_cover(SLOT_VERTICAL, m.covered)
     let fed = [false, false, false]
-    for f in wanted_feeds(m, here()) { fed[(f.slot - SLOT_PROGRAM).to_u64()] = UiSurfaceHost.feed(f.slot, m.socket, feed_request(f)) }
+    if !m.remote_engine {
+        for f in wanted_feeds(m, here()) { fed[(f.slot - SLOT_PROGRAM).to_u64()] = UiSurfaceHost.feed(f.slot, m.socket, feed_request(f)) }
+    }
     for i in 0u64..3 { if !fed[i] { UiSurfaceHost.feed_close(SLOT_PROGRAM + i.to_u32()) } }
     UiSurfaceHost.feed_cover(SLOT_PROGRAM, m.covered)
     UiSurfaceHost.feed_cover(SLOT_VERTICAL, m.covered)
@@ -148,9 +191,14 @@ pub fn configure_surfaces(m: Model, mut clock: Option<Clock>) needs { UiSurfaceH
 
 /// Moves the native layers onto the holes the chrome cut. The chrome clips them
 /// and draws over them, so nothing has to step aside for it.
+pub fn placement_of(p: ui.engine.SurfacePlacement) -> Placement {
+    let clipped = !ui.engine.is_no_clip(p.clip)
+    Placement { slot: p.slot_id, x: p.rect.x, y: p.rect.y, w: p.rect.w, h: p.rect.h, radius: p.radii.tl, visible: p.visible, cx: p.clip.x, cy: p.clip.y, cw: p.clip.w, ch: p.clip.h, clipped }
+}
+
 pub fn sync_surfaces(placements: [ui.engine.SurfacePlacement]) needs { UiSurfaceHost } {
     UiSurfaceHost.begin_sync()
-    for p in placements { UiSurfaceHost.place(Placement { slot: p.slot_id, x: p.rect.x, y: p.rect.y, w: p.rect.w, h: p.rect.h, radius: p.radii.tl, visible: p.visible }) }
+    for p in placements { UiSurfaceHost.place(placement_of(p)) }
     UiSurfaceHost.end_sync()
 }
 

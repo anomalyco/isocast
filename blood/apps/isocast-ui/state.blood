@@ -9,7 +9,7 @@ namespace isocast_ui
 /// Whether viewers see the cover. Live, only the engine's answer makes it On or Off: until
 /// then it's been asked for, and Unknown is one the engine never confirmed.
 @derive(Copy, Eq, Show) pub enum CoverState { Off, PendingOn, PendingOff, On, Unknown }
-@derive(Copy, Eq, Show) pub enum Sheet { None, Templates, Connect, Slides, Settings, Wizard, AddSource, History, Takes, Shows, Projectors }
+@derive(Copy, Eq, Show) pub enum Sheet { None, Templates, Connect, Slides, Settings, Wizard, AddSource, History, Takes, Shows, Projectors, GuideX, FrameX, DiagX, PropsX, StageX, BoardX, DeckX, LinkX, AdviceX, SocialX, FarX }
 /// Whether there's an engine to talk to: linked, on its way, or not there.
 @derive(Copy, Eq, Show) pub enum Engine { Up, Starting, Down }
 /// Where quitting has got to: asking first, waiting for the files to finish, or for a last edit to land.
@@ -25,7 +25,7 @@ pub struct ChatLine { pub id: str, pub site: str, pub author: str, pub color: u3
 pub struct Pending { pub id: u64, pub method: str }
 /// A setup edit on its way. Live ones come quickly and end up as one version; those of a `run`
 /// replace one of the same that hasn't gone out.
-pub struct Edit { pub patch: std.json.Value, pub message: str, pub live: bool = false, pub run: str = "" }
+pub struct Edit { pub patch: std.json.Value, pub message: str, pub live: bool = false, pub run: str = "", pub base_rev: Option<u64> = .None, pub full: bool = false, pub base: u64 = 0 }
 
 /// The show's numbers; one the daemon doesn't report stays empty.
 @derive(Copy)
@@ -55,6 +55,11 @@ pub struct Model {
     pub scenes: Vec<Scene> = []
     pub program: str = ""
     pub preview: str = ""
+    /// The canvas the Scenes dock and Studio Mode switch (`"main"` or an independent extra canvas).
+    pub scene_canvas: str = "main"
+    /// Each extra canvas's scene on air and staged preview, by canvas id.
+    pub canvas_scenes: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+    pub canvas_previews: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
     pub studio: bool = false
     pub sources: Vec<Source> = []
     pub source_sel: str = ""
@@ -212,9 +217,21 @@ pub struct Model {
     pub past: Past = Past {}
     pub beam: Beam = Beam {}
     pub zoom: Zoom = Zoom {}
+    pub guidex: GuideState = GuideState {}
+    pub framex: FrameState = FrameState {}
+    pub diagx: DiagState = DiagState {}
+    pub propsx: PropsState = PropsState {}
+    pub stagex: StageState = StageState {}
+    pub boardx: BoardState = BoardState {}
+    pub deckx: DeckState = DeckState {}
+    pub linkx: LinkState = LinkState {}
+    pub advicex: AdviceState = AdviceState {}
+    pub socialx: SocialState = SocialState {}
+    pub farx: FarState = FarState {}
 }
 
 pub enum Msg {
+    GuideX(GuideMsg), FrameX(FrameMsg), DiagX(DiagMsg), PropsX(PropsMsg), StageX(StageMsg), BoardX(BoardMsg), DeckX(DeckMsg), LinkX(LinkMsg), AdviceX(AdviceMsg), SocialX(SocialMsg), FarX(FarMsg),
     Studio, Select(str), Take, Cut, AddScene,
     Visible(str), Lock(str), PickSource(str), Opacity { id: str, value: f32, commit: bool }, AddSource, RemoveSource,
     Mute(str), Gain { id: str, db: f32, commit: bool },
@@ -403,6 +420,7 @@ pub fn demo_chat() -> Vec<chat.Event> {
 }
 
 pub fn refresh_advisor(mut m: Model) {
+    if m.mode is .Live && m.advicex.api { return }
     let r = isocast.advisor.analyze(m.setup, isocast.advisor.Options {})
     m.findings = [f.clone() for f in r.findings if !m.dismissed.contains(key_of(f))]
 }
@@ -444,16 +462,7 @@ priv fn has_change(m: Model, from: str, to: str) -> bool {
 }
 
 /// Puts the preview on program: by a cut when that's what was pressed, otherwise the way the show says.
-priv fn take(mut m: Model, mut out: Vec<Cmd>, cut: bool) {
-    if m.preview.is_empty() || m.preview == m.program { return }
-    let old = m.program.clone()
-    let tr = transition(m, !cut && m.fades)
-    let to = if !cut && (has_change(m, old, m.preview) || isocast.proto.unsupported_transition(tr).is_some()) { jo([]) } else { jo([("transition", tr)]) }
-    m.program = m.preview.clone()
-    if !cut { leave(mut m, old) }
-    m.preview = old
-    call(mut m, mut out, "take", to)
-}
+priv fn take(mut m: Model, mut out: Vec<Cmd>, cut: bool) { take_scene(mut m, mut out, cut) }
 
 /// Saves the show for Undo, keeping the last twenty edits.
 pub fn remember(mut m: Model) {
@@ -526,7 +535,7 @@ priv fn put_back(mut m: Model, b: Backup) {
 /// Picks a source, or none. An open inspector goes along to it.
 pub fn pick_source(mut m: Model, id: str) {
     m.source_sel = id.clone()
-    if !m.ed.open.is_empty() && !id.is_empty() && m.ed.open != id { m.ed.open = id.clone(); m.ed.plugin = ""; m.ed.want = "" }
+    if !m.ed.open.is_empty() && !id.is_empty() && (m.ed.open != id || m.propsx.open_source) { m.ed.open = id.clone(); m.ed.plugin = ""; m.ed.want = ""; m.propsx.open_source = false; props_reset_inspector(mut m) }
 }
 
 /// Asks in the row before the picked source goes.
@@ -563,19 +572,25 @@ priv fn set_channel(mut m: Model, mut out: Vec<Cmd>, id: str, gain: Option<f32>,
 /// Whether a message changes the show, which takes an engine to hear it.
 priv fn for_engine(msg: Msg) -> bool {
     msg is .Record | .GoLive | .Select(_) | .Take | .Cut | .Cover | .Marker | .Replay | .ReplayToggle | .AddScene | .AddSource | .RemoveSource
-        | .Visible(_) | .Lock(_) | .Opacity { .. } | .Mute(_) | .Gain { .. } | .Fades(_) | .Fix { .. } | .UseTemplate(_) | .ScreenMode { .. } | .Projector(_) | .ProjectorOpen { .. } | .ProjectorClose(_)
+        | .Visible(_) | .Lock(_) | .Opacity { .. } | .Mute(_) | .Set(.MuteKey { .. }) | .Set(.RecordKey(_)) | .Gain { .. } | .Fades(_) | .Fix { .. } | .Dismiss(_) | .UseTemplate(_) | .ScreenMode { .. } | .Projector(_) | .ProjectorOpen { .. } | .ProjectorClose(_)
         | .KeepRunning | .CueHold | .CueCancel(_) | .Account(_) | .AccountChat(_) | .IrlAdd | .Undo | .Redo | .Remote(_) | .Zoom(_)
 }
 
 /// Applies one message and returns the daemon calls to make for it.
 pub fn update(mut m: Model, move msg: Msg) -> Vec<Cmd> {
-    let studio = m.studio
+    let studio = if m.desk.palette { m.desk.layouts[m.desk.back].tree.has(.Preview) } else { m.studio }
     let note = m.note.clone()
     let shapes = msg is .Desk(_) | .Studio | .Advisor | .Outputs | .Desktop(_)
     // With nobody listening, a clock that runs for no recording is worse than a plain no.
     if !m.ready() && for_engine(msg) {
         m.desk.ask = .None
-        m.note = if m.engine is .Down { "The engine is offline" } else { "The engine is still starting" }
+        m.note = if m.engine is .Down { "The engine is offline" } else if m.remote_engine { "Connecting to the remote engine" } else { "The engine is still starting" }
+        m.desk.note_ms = std.num.max(m.now_ms, 1)
+        return []
+    }
+    if far_blocked(m, msg) is .Some(why) {
+        m.desk.ask = .None
+        m.note = why
         m.desk.note_ms = std.num.max(m.now_ms, 1)
         return []
     }
@@ -583,16 +598,23 @@ pub fn update(mut m: Model, move msg: Msg) -> Vec<Cmd> {
     // A drag that hasn't ended isn't an edit to go back on yet.
     if m.canvas.grip.is_some() && (msg is .Undo | .Redo) { return out }
     // A number typed for this scene has to land before the scene changes.
-    if !m.typing.is_empty() && (msg is .Select(_) | .Take | .Cut | .Studio | .Record | .GoLive | .Undo | .Redo | .PickSource(_) | .Canvas(.Press { .. }) | .Canvas(.Crop { .. }) | .Canvas(.Nudge { .. }) | .Cover | .QuitAsk | .Hide) { commit_typing(mut m, mut out) }
-    if !m.ed.naming.is_empty() && (msg is .Select(_) | .PickSource(_) | .Canvas(.Press { .. }) | .Canvas(.Crop { .. }) | .AddSource | .Record) { editor_update(mut m, mut out, .Named) }
+    if !m.typing.is_empty() && (msg is .Select(_) | .Take | .Cut | .Studio | .Record | .Set(.RecordKey(_)) | .GoLive | .Undo | .Redo | .PickSource(_) | .Canvas(.Press { .. }) | .Canvas(.Crop { .. }) | .Canvas(.Nudge { .. }) | .Cover | .QuitAsk | .Hide || props_commits_before(msg)) { commit_typing(mut m, mut out) }
+    if !m.ed.naming.is_empty() && (msg is .Select(_) | .PickSource(_) | .Canvas(.Press { .. }) | .Canvas(.Crop { .. }) | .AddSource | .Record | .Set(.RecordKey(_))) { editor_update(mut m, mut out, .Named) }
+    if !m.propsx.naming.is_empty() && (msg is .Select(_) | .Take | .Cut | .Studio | .PickSource(_) | .Canvas(.Press { .. }) | .Canvas(.Crop { .. }) | .AddSource | .Record | .Set(.RecordKey(_))) { props_update(mut m, mut out, .Named) }
     if msg is .Select(_) | .PickSource(_) | .Canvas(.Press { .. }) | .Canvas(.Crop { .. }) | .Take | .Cut | .Studio { m.ed.ask = "" }
     for x in move apply(mut m, move msg) { out.push(move x) }
     if m.ed.scene != m.edited() && m.raw.is_object() {
-        m.typing = [t.clone() for t in m.typing if !(t.to.starts_with("rect:") || t.to.starts_with("crop:") || t.to.starts_with("edit:scenes@"))]
+        m.typing = [t.clone() for t in m.typing if !(t.to.starts_with("rect:") || t.to.starts_with("crop:") || t.to.starts_with("edit:scenes@") || props_scene_typed(t.to))]
+        m.propsx.naming = ""
+        m.propsx.name = ""
         list_sources(mut m)
     }
     canvas_after(mut m, mut out)
-    if m.studio && !studio && m.preview != m.program && m.ready() { call(mut m, mut out, "preview", jo([("scene", js(m.preview))])) }
+    if !m.desk.palette && m.ready() {
+        if m.studio && !studio && !m.preview.is_empty() && m.preview != m.program && !asked(m, "preview") { call(mut m, mut out, "preview", jo([("scene", js(m.preview))])) }
+        else if !m.studio && studio && !asked(m, "clear_preview") { m.preview = ""; call(mut m, mut out, "clear_preview", no_params()) }
+    }
+    if m.studio != studio && m.ready() { stage_extra_preview(mut m, mut out) }
     // A new note shows for a while, then clears itself.
     if m.note != note { m.desk.note_ms = std.num.max(m.now_ms, 1) }
     if shapes { keep_desk(mut m, mut out) }
@@ -616,21 +638,7 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
     match move msg {
         .Studio => toggle_studio(mut m)
         .Desk(d) => desk_update(mut m, mut out, move d)
-        .Select(id) => {
-            if m.find_scene(id).is_none() { return out }
-            if m.studio {
-                m.preview = id.clone()
-                call(mut m, mut out, "preview", jo([("scene", js(id))]))
-            } else if id != m.program {
-                let old = m.program.clone()
-                leave(mut m, old)
-                m.program = id.clone()
-                let to = jo([("scene", js(id))])
-                let tr = transition(m, m.fades)
-                if !has_change(m, old, id) && isocast.proto.unsupported_transition(tr).is_none() { to = merge(to, jo([("transition", tr)])) }
-                call(mut m, mut out, "switch_scene", to)
-            }
-        }
+        .Select(id) => choose_scene(mut m, mut out, id)
         .Take => take(mut m, mut out, false)
         .Cut => take(mut m, mut out, true)
         .Fades(on) => {
@@ -653,22 +661,38 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
         }
         .PickSource(id) => pick_source(mut m, if m.source_sel == id { "" } else { id })
         .Opacity { id, value, commit } => set_source(mut m, mut out, id, .None, .Some(value), commit)
-        .AddSource => { let kind = m.ed.kind.clone(); open_add(mut m, mut out, kind) }
+        .AddSource => { if m.sheet is .Settings && m.set.dirty { m.set.failed = "Apply or cancel your changes first" } else { let kind = m.ed.kind.clone(); open_add(mut m, mut out, kind) } }
         .RemoveSource => ask_drop(mut m)
-        .Form(x) => form_update(mut m, mut out, move x)
+        .Form(x) => { if m.sheet is .Settings && m.set.dirty && x is .Put { to, .. } && to.starts_with("library:") { m.set.failed = "Apply or cancel your changes first" } else { form_update(mut m, mut out, move x) } }
         .Set(x) => settings_update(mut m, mut out, move x)
-        .Wiz(x) => wizard_update(mut m, mut out, move x)
-        .Ed(x) => editor_update(mut m, mut out, move x)
+        .Wiz(x) => { if m.sheet is .Settings && m.set.dirty && x is .Open { m.set.failed = "Apply or cancel your changes first" } else { wizard_update(mut m, mut out, move x) } }
+        .Ed(x) => {
+            if m.sheet is .Settings && m.set.dirty && x is .Kind(_) | .Versions | .Takes { m.set.failed = "Apply or cancel your changes first" }
+            else if m.sheet is .Settings && x is .Page(g) { settings_update(mut m, mut out, .Page(g)) }
+            else { editor_update(mut m, mut out, move x) }
+        }
         .Canvas(x) => canvas_update(mut m, mut out, move x)
-        .Past(x) => past_update(mut m, mut out, move x)
-        .Beam(x) => beam_update(mut m, mut out, move x)
+        .Past(x) => { if m.sheet is .Settings && m.set.dirty && x is .Shows { m.set.failed = "Apply or cancel your changes first" } else { past_update(mut m, mut out, move x) } }
+        .Beam(x) => { if m.sheet is .Settings && m.set.dirty && x is .Show { m.set.failed = "Apply or cancel your changes first" } else { beam_update(mut m, mut out, move x) } }
         .Zoom(id) => press_zoom(mut m, mut out, id)
+        .GuideX(x) => guide_update(mut m, mut out, move x)
+        .FrameX(x) => frame_update(mut m, mut out, move x)
+        .DiagX(x) => diag_update(mut m, mut out, move x)
+        .PropsX(x) => props_update(mut m, mut out, move x)
+        .StageX(x) => stage_update(mut m, mut out, move x)
+        .BoardX(x) => board_update(mut m, mut out, move x)
+        .DeckX(x) => deck_update(mut m, mut out, move x)
+        .LinkX(x) => link_update(mut m, mut out, move x)
+        .AdviceX(x) => advice_update(mut m, mut out, move x)
+        .SocialX(x) => social_update(mut m, mut out, move x)
+        .FarX(x) => far_update(mut m, mut out, move x)
         .ConnectPhone => { m.sheet = .Connect; m.connect_tab = .Phone }
         .Mute(id) => set_channel(mut m, mut out, id, .None, true, true)
         .Gain { id, db, commit } => set_channel(mut m, mut out, id, .Some(db), false, commit)
         .Record => {
             if !(m.rec is .Idle) { return out }
             m.problem = ""
+            board_began(mut m, BOARD_RECORDING)
             m.rec = if m.mode is .Live { .Starting } else { .Recording }
             m.rec_ms = 0
             m.rec_since_ms = m.now_ms
@@ -682,7 +706,7 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
             m.due = [d.clone() for d in m.due if d != "start"]
             m.rec_ms = m.elapsed_ms()
             m.rec = if m.mode is .Live && !unsent { .Stopping } else { .Idle }
-            if m.rec is .Idle { m.rec_ms = 0 } else { call(mut m, mut out, "stop", no_params()) }
+            if m.rec is .Idle { m.rec_ms = 0 } else { board_stop_recording(mut m, mut out) }
         }
         .Pause => {
             if !m.recording() { return out }
@@ -698,6 +722,7 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
             m.desk.ask = .None
             if m.on_air() { return out }
             m.problem = ""
+            board_began(mut m, BOARD_STREAMS)
             m.stream = if m.mode is .Live { .Connecting } else { .Live }
             m.live_since_ms = m.now_ms
             after_edits(mut m, mut out, "stream_start")
@@ -705,10 +730,10 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
         .EndStream => {
             m.desk.ask = .None
             if !m.on_air() || m.stream is .Ending { return out }
-            let unsent = m.due.contains("stream_start")
+            let unsent = m.due.contains("stream_start") && board_active_canvases_known(m).is_empty()
             m.due = [d.clone() for d in m.due if d != "stream_start"]
             m.stream = if m.mode is .Live && !unsent { .Ending } else { .Offline }
-            if m.stream is .Ending { call(mut m, mut out, "stream_stop", no_params()) }
+            if m.stream is .Ending { board_stop_streams(mut m, mut out) }
         }
         .Cover => {
             let on = m.cover_next()
@@ -720,19 +745,18 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
             m.cover = if on { .PendingOn } else { .PendingOff }
             m.cover_want = on
             m.cover_ms = m.now_ms
+            m.boardx.cover_failed = false
+            m.boardx.cover_dismissed = false
             m.problem = if m.problem.contains("cover the program") { "" } else { m.problem.clone() }
             call(mut m, mut out, "cover", jo([("on", jn(on))]))
         }
-        .Marker => {
-            m.markers += 1
-            call(mut m, mut out, "marker", jo([("label", js("Marker ${m.markers}"))]))
-        }
+        .Marker => board_send_marker(mut m, mut out, false)
         .ReplayToggle => call(mut m, mut out, if m.replay_running { "replay_stop" } else { "replay_start" }, no_params())
         .Replay => {
             if m.mode is .Live { call(mut m, mut out, "replay_save", no_params()) } else { m.replays += 1; m.note = "Replay saved, last 30 seconds"; m.desk.note_ms = std.num.max(m.now_ms, 1) }
         }
         .Undo => undo(mut m, mut out)
-        .Advisor => reveal(mut m, .Advisor, false)
+        .Advisor => { reveal(mut m, .Advisor, false); advice_ask(mut m, mut out) }
         .Templates => m.sheet = if m.sheet is .Templates { .None } else { .Templates }
         .Outputs => reveal(mut m, .Outputs, false)
         .Connect => {
@@ -743,6 +767,7 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
         .Slides => {
             open_service(mut m)
             m.sheet = if m.sheet is .Slides { .None } else { .Slides }
+            if m.sheet is .Slides { deck_request(mut m, mut out) }
         }
         .ConnectTab(t) => {
             m.connect_tab = t
@@ -751,13 +776,10 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
         }
         .Remote(r) => remote_update(mut m, mut out, move r)
         .Slide(s) => slide_update(mut m, mut out, move s)
-        .Close => close_sheet(mut m, mut out)
+        .Close => { close_sheet(mut m, mut out); board_poll_heard(mut m, mut out) }
         .Nop | .Readable | .Relink | .Keep | .Wake => {}
         .Fix { key, option } => apply_fix(mut m, mut out, key, option)
-        .Dismiss(key) => {
-            if !m.dismissed.contains(key) { m.dismissed.push(key.clone()) }
-            refresh_advisor(mut m)
-        }
+        .Dismiss(key) => advice_dismiss_key(mut m, mut out, key)
         .UseTemplate(id) => {
             match try isocast.templates.build(id, isocast.templates.Options {}) {
                 .Ok(built) => { remember(mut m); use_template(mut m, mut out, move built) }
@@ -771,8 +793,8 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
             if m.sheet is .Settings && m.set.page is .Hotkeys && isocast.proto.flag(m.told("hotkeys_get"), "pending", false) { wonder(mut m, mut out, "hotkeys_get", no_params()) }
         }
         .Chat(e) => { let _ = m.hub.push(e); sync_chat(mut m) }
-        .Pin(id) => { let _ = m.hub.pin(id); sync_chat(mut m) }
-        .Unpin => { let _ = m.hub.unpin(); sync_chat(mut m) }
+        .Pin(id) => social_pin(mut m, mut out, id)
+        .Unpin => social_unpin(mut m, mut out)
         .ScreenMode { id, mode } => projector_action(mut m, mut out, id, .Some(mode))
         .Projector(id) => projector_action(mut m, mut out, id, .None)
         .ProjectorOpen { view, canvas, layout } => open_projector_view(mut m, mut out, view, canvas, layout)
@@ -799,14 +821,15 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
                 call(mut m, mut out, "status", no_params())
             }
             handoff_on_clock(mut m, mut out)
+            board_clock(mut m, mut out)
         }
         .Reply(text) => on_reply(mut m, mut out, text)
         .Quit => out.push(.Quit)
         .Redo => redo(mut m, mut out)
-        .Settings => open_settings(mut m, mut out)
+        .Settings => { if !(m.sheet is .Settings) { open_settings(mut m, mut out) } }
         .Seen => { if !m.problem.is_empty() { m.problem = "" } else if !m.handoff_notice.is_empty() { m.handoff_notice = "" } else { cut_seen(mut m) } }
         .Desktop(line) => desktop_event(mut m, mut out, line)
-        .Retry => { if m.offline() { m.engine = .Starting; m.engine_why = ""; out.push(.Engine) } }
+        .Retry => { if m.offline() { if m.remote_engine { far_retry(mut m) } else { m.engine = .Starting; m.engine_why = ""; out.push(.Engine) } } }
         .Sample => show_sample(mut m)
         .Unsample => leave_sample(mut m, mut out)
         .Hide => { if m.docked { m.hidden = true } else { ask_to_leave(mut m, mut out) } }
@@ -825,21 +848,25 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
 }
 
 /// Whether the engine is busy with something quitting should ask about.
-pub fn Model.busy(m: Model) -> bool { m.mode is .Live && m.connected && (m.recording() || m.rec is .Starting || m.on_air()) }
+pub fn Model.busy(m: Model) -> bool { m.mode is .Live && m.connected && (m.recording() || m.rec is .Starting | .Stopping || m.on_air()) }
 
 /// Closes the open sheet, unless it holds something that would be lost.
 priv fn close_sheet(mut m: Model, mut out: Vec<Cmd>) {
     match m.sheet {
         .Settings => settings_update(mut m, mut out, .Away)
-        .Wizard => { if !m.wiz.starting { m.sheet = .None; m.pick = .None; commit_typing(mut m, mut out) } }
-        _ => { m.sheet = .None; m.pick = .None; m.ed.failed = "" }
+        .DeckX => deck_update(mut m, mut out, .Away)
+        .Wizard => guide_close(mut m, mut out)
+        .PropsX => props_update(mut m, mut out, .CloseAudio)
+        _ => { if m.sheet is .FarX | .Connect { far_close(mut m) }; m.sheet = .None; m.pick = .None; m.ed.failed = ""; m.propsx.export_try = .None; m.propsx.proj_id = "" }
     }
 }
 
 priv fn ask_to_leave(mut m: Model, mut out: Vec<Cmd>) {
-    if m.leaving_app is .Asking | .Stopping { m.hidden = false; return }
+    if m.leaving_app is .Stopping { m.hidden = false; return }
+    if m.leaving_app is .Asking && m.busy() { m.hidden = false; return }
     if m.busy() {
         m.leaving_app = .Asking
+        m.problem = ""
         m.hidden = false
         m.desk.menu = .None
         m.desk.ask = .None
@@ -847,7 +874,7 @@ priv fn ask_to_leave(mut m: Model, mut out: Vec<Cmd>) {
     } else if saving(m) {
         m.leaving_app = .Saving
         m.leaving_ms = m.now_ms
-    } else { out.push(.Quit) }
+    } else { m.leaving_app = .None; out.push(.Quit) }
 }
 
 /// Whether an edit is still on its way to the engine.
@@ -860,7 +887,7 @@ pub const FINISH_MS: u64 = 10000
 /// Quits once what it waited for has happened.
 priv fn leave_when_done(mut m: Model, mut out: Vec<Cmd>) {
     let done = match m.leaving_app {
-        .Stopping => m.rec is .Idle && !m.on_air()
+        .Stopping => m.rec is .Idle && !m.on_air() && !asked(m, "stop") && !asked(m, "request_stop") && !asked(m, "stream_stop")
         .Saving => !saving(m) || m.now_ms.saturating_sub(m.leaving_ms) >= LAST_EDIT_MS
         _ => false
     }
@@ -872,19 +899,26 @@ priv fn leave_when_done(mut m: Model, mut out: Vec<Cmd>) {
 /// Shows the sample in a live window that has no engine; its layouts stay as they are.
 priv fn show_sample(mut m: Model) {
     if !(m.mode is .Live) || m.connected { return }
-    let next = Model { away_from: m.socket.clone(), desk: m.desk.clone(), prefs: m.prefs.clone(), monitor_px: m.monitor_px, native: m.native, docked: m.docked, ..demo_at(m.now_ms) }
+    let away_t = if m.remote_engine { m.farx.target.clone() } else { "" }
+    let away_p = if m.remote_engine { m.farx.pin.clone() } else { "" }
+    let next = Model { away_from: m.socket.clone(), farx: FarState { away_target: away_t, away_pin: away_p, saved_name: m.farx.saved_name.clone(), saved_addr: m.farx.saved_addr.clone(), paired: m.farx.paired.clone(), paired_loaded: m.farx.paired_loaded }, desk: m.desk.clone(), prefs: m.prefs.clone(), monitor_px: m.monitor_px, native: m.native, docked: m.docked, ..demo_at(m.now_ms) }
     prime(mut next)
     m = next
     sync_studio(mut m)
 }
 
 priv fn leave_sample(mut m: Model, mut out: Vec<Cmd>) {
-    if m.away_from.is_empty() { return }
-    let next = Model { mode: .Live, socket: m.away_from.clone(), engine: .Starting, desk: m.desk.clone(), prefs: m.prefs.clone(), monitor_px: m.monitor_px, native: m.native, docked: m.docked,
+    let target = m.farx.away_target.clone()
+    let pin = m.farx.away_pin.clone()
+    let is_remote = !target.is_empty() || !pin.is_empty()
+    if m.away_from.is_empty() && !is_remote { return }
+    let next = Model { mode: .Live, socket: m.away_from.clone(), engine: .Starting, remote_engine: is_remote,
+        farx: FarState { target, pin: pin.clone(), engine_id: pin, saved_name: if is_remote { m.farx.saved_name.clone() } else { "" }, saved_addr: if is_remote { m.farx.saved_addr.clone() } else { "" }, want_link: is_remote, paired: m.farx.paired.clone(), paired_loaded: m.farx.paired_loaded },
+        desk: m.desk.clone(), prefs: m.prefs.clone(), monitor_px: m.monitor_px, native: m.native, docked: m.docked,
         templates: m.templates.clone(), now_ms: m.now_ms }
     m = next
     sync_studio(mut m)
-    out.push(.Engine)
+    if !is_remote { out.push(.Engine) }
 }
 
 pub fn Model.finding_key(m: Model, i: u64) -> str { key_of(m.findings[i]) }
@@ -892,25 +926,14 @@ pub fn Model.finding_key(m: Model, i: u64) -> str { key_of(m.findings[i]) }
 priv fn key_of(f: isocast.advisor.Finding) -> str { "${f.id}@${f.subject_id}" }
 
 priv fn apply_fix(mut m: Model, mut out: Vec<Cmd>, key: str, option: u64) {
-    let .Some(i) = m.findings.find_index { f => key_of(f) == key } else { return }
-    if option >= m.findings[i].fixes.len() { return }
-    let choice = m.findings[i].fixes[option].clone()
-    remember(mut m)
-    let change = fix_patch(m, choice.fix)
-    m.note = match isocast.advisor.apply(mut m.setup, choice.fix) {
-        .Applied => "Applied: ${tidy(choice.label)}"
-        .NeedsControl => "${tidy(choice.label)} needs a change outside Isocast"
-        .Stale => "That fix no longer matches the setup"
-    }
-    if change is .Some(p) { patch(mut m, mut out, p, "Advisor: ${choice.label}") }
-    refresh_advisor(mut m)
+    advice_apply_fix(mut m, mut out, key, option)
 }
 
 priv fn use_template(mut m: Model, mut out: Vec<Cmd>, move built: isocast.templates.BuiltTemplate) {
     if m.mode is .Live {
-        // Keep the previews disconnected until the daemon accepts replacement.
+        // Create a new collection for the template and switch to it without overwriting the old one.
         m.installing = built.id.clone()
-        call(mut m, mut out, "template_apply", jo([("template", js(built.id)), ("revision", jn(m.revision))]))
+        call(mut m, mut out, "template_apply", jo([("template", js(built.id)), ("target", js("new_collection")), ("name", js(built.name)), ("switch", jn(true))]))
         return
     }
     m.template = built.id.clone()
@@ -991,7 +1014,7 @@ pub fn apply_sources(mut m: Model, setup: std.json.Value) {
     let last = if (had.find_index { c => c.id == "program" }) is .Some(i) { had[i].clone() } else { Channel { id: "program", name: "Program" } }
     m.channels.push(Channel { meter_row: std.num.max(1u32, row_index), ..last })
     list_sources(mut m)
-    if !m.ed.open.is_empty() && m.ed.open != CHANGE && look_up(setup, "sources@${m.ed.open}").is_null() { m.ed.open = "" }
+    if !m.ed.open.is_empty() && m.ed.open != CHANGE && !props_open_exists(m, setup, m.ed.open) { m.ed.open = ""; m.propsx.open_source = false; m.propsx.srt_sid.wipe() }
     know_change(mut m, setup)
     let r = isocast.proto.get(setup, "recording")
     let iso = isocast.proto.get(r, "iso")
@@ -1140,8 +1163,8 @@ test "the 5K canvases rank 85.9 percent above 43.8 percent and their fixes clear
     assert m.findings.len() == 2
     let first = m.findings[0].clone()
     let second = m.findings[1].clone()
-    assert first.id == "canvas.oversized" && first.subject_id == "clips" && first.why.contains("85.9%")
-    assert second.subject_id == "main" && second.why.contains("43.8%") && second.fixes.len() == 2
+    assert first.id == "canvas.oversized" && first.subject_id == "clips" && first.why.contains("86%")
+    assert second.subject_id == "main" && second.why.contains("44%") && second.fixes.len() == 2
     assert first.score > second.score
     for option in 0u64..2 {
         let n = demo()
@@ -1161,7 +1184,7 @@ test "a bare 5K canvas streaming 1080p reports 85.9 percent" {
     refresh_advisor(mut m)
     assert m.findings.len() == 1
     let f = m.findings[0].clone()
-    assert "${f.why} ${f.fixes[0].label} ${f.fixes[0].tradeoff}".contains("85.9%")
+    assert "${f.why} ${f.fixes[0].label} ${f.fixes[0].tradeoff}".contains("86%")
 }
 
 test "dismiss hides one card without changing the setup" {
@@ -1324,7 +1347,7 @@ test "a Cover that's turned down or loses its engine is never shown as on" {
     let _ = update(mut m, .Cover)
     let one = m.pending[0].id
     let back = update(mut m, .Reply("{\"id\":$one,\"error\":{\"code\":-32000,\"message\":\"cover: no picture\"}}"))
-    assert !m.covered && m.cover is .Unknown && m.problem == "Can't cover the program: no picture" && call_of(back, "status")
+    assert !m.covered && m.cover is .Unknown && m.problem == "Can't cover the program" && call_of(back, "status")
     let two = m.pending[0].id
     let _ = update(mut m, .Reply("{\"id\":$two,\"result\":{\"cover\":{\"on\":false}}}"))
     // What the engine says now is certain; that it wasn't done stays until it's seen to.

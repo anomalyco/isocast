@@ -1,0 +1,819 @@
+/// Default `fit` normalization for `apply` (matching Rust `follow_source_sizes`
+/// and `default_new_text_fits`) and recursive `SceneItem` validation rules
+/// (content conflicts, duplicate keys, `rect` + `layout`, and animation checks
+/// including inside `children` and extra-canvas layouts).
+namespace isocast.proto
+
+priv const MAX_ITEM_TRANSITION_MS: u64 = 10000
+
+priv fn is_builtin_keyframe(id: str) -> bool {
+    id is "fade-in" | "fade-out" |
+        "slide-in-left" | "slide-in-right" | "slide-in-up" | "slide-in-down" |
+        "slide-out-left" | "slide-out-right" | "slide-out-up" | "slide-out-down"
+}
+
+priv fn builtin_keyframe_list() -> str {
+    "fade-in, fade-out, slide-in-left, slide-in-right, slide-in-up, slide-in-down, slide-out-left, slide-out-right, slide-out-up, slide-out-down"
+}
+
+priv fn set_obj_field(obj: std.json.Value, key: str, val: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if obj is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            if k != key { out.push(k, values.get(i).clone()) }
+        }
+    }
+    if !val.is_null() { out.push(key, val) }
+    out.finish()
+}
+
+/// Rust `SceneItem::key`: `id`, else `source`, else `scene`.
+priv fn scene_item_key(row: std.json.Value) -> str {
+    let id = text(row, "id", "")
+    if !id.is_empty() { return id }
+    let src = text(row, "source", "")
+    if !src.is_empty() { return src }
+    text(row, "scene", "")
+}
+
+priv fn crop_is_zero(row: std.json.Value) -> bool {
+    let c = get(row, "crop")
+    if !c.is_object() { return true }
+    dimension(c, "left", 0) == 0 && dimension(c, "top", 0) == 0 &&
+        dimension(c, "right", 0) == 0 && dimension(c, "bottom", 0) == 0
+}
+
+priv fn source_kind_view(row: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = row else { return .Null }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        if k is "id" | "name" | "enabled" | "audio" | "audio_filters" | "filters" |
+                "history_frames" | "iso" | "vod" | "encoder" | "device_name" |
+                "device_model" | "shutdown_when_hidden" | "failover" {
+            continue
+        }
+        out.push(k, values.get(i).clone())
+    }
+    out.finish()
+}
+
+/// Rust `layout::settings_size` for source kinds whose size is declared in setup.
+priv fn source_settings_size(row: std.json.Value, canvas_w: u32, canvas_h: u32) -> Option<(u32, u32)> {
+    let kind = text(row, "kind", "")
+    let w = dimension(row, "width", 0)
+    let h = dimension(row, "height", 0)
+    let pair: Option<(u32, u32)> = if w > 0 && h > 0 { .Some((w, h)) } else { .None }
+    match kind {
+        "test_pattern" => .Some((dimension(row, "width", 1920), dimension(row, "height", 1080))),
+        "browser" => .Some((dimension(row, "width", 800), dimension(row, "height", 600))),
+        "chat" => .Some((dimension(row, "width", 480), dimension(row, "height", 720))),
+        "color" | "solid" => .Some(pair ?? (canvas_w, canvas_h)),
+        "camera" | "image" | "slideshow" | "text" => pair,
+        _ => .None,
+    }
+}
+
+priv fn find_source_row(rows: [std.json.Value], id: str) -> std.json.Value {
+    for r in rows {
+        if text(r, "id", "") == id { return r.clone() }
+    }
+    .Null
+}
+
+priv fn find_old_item_by_key(old_rows: [std.json.Value], key: str) -> std.json.Value {
+    for r in old_rows {
+        if scene_item_key(r) == key { return r.clone() }
+    }
+    .Null
+}
+
+priv struct FitNormCtx {
+    prev_sources: Vec<std.json.Value>,
+    next_sources: Vec<std.json.Value>,
+    legacy_boxes: std.BTreeSet<str>,
+    prev_cw: u32,
+    prev_ch: u32,
+    main_cw: u32,
+    main_ch: u32,
+    new_items: bool,
+}
+
+priv fn legacy_box_key(src_id: str, sc_id: str, rect: std.json.Value) -> str {
+    let rw = dimension(rect, "width", 0)
+    let rh = dimension(rect, "height", 0)
+    if !src_id.is_empty() { return "src\u{0000}$src_id\u{0000}${rw}x${rh}" }
+    "sc\u{0000}$sc_id\u{0000}${rw}x${rh}"
+}
+
+priv fn scan_legacy_boxes(rows: std.json.Value, depth: u64, mut out: std.BTreeSet<str>, mut visits: u64) {
+    if !rows.is_array() || depth >= MAX_LAYOUT_DEPTH || visits >= MAX_LAYOUT_NODES { return }
+    for row in items(rows) {
+        if visits >= MAX_LAYOUT_NODES { return }
+        if !row.is_object() { continue }
+        visits += 1
+        let rect = get(row, "rect")
+        if get(row, "fit").is_null() && get(row, "layout").is_null() && rect.is_object() {
+            let src_id = text(row, "source", "")
+            let sc_id = text(row, "scene", "")
+            if !src_id.is_empty() || !sc_id.is_empty() {
+                let _ = out.insert(legacy_box_key(src_id, sc_id, rect))
+            }
+        }
+        let kids = get(row, "children")
+        if kids.is_array() { scan_legacy_boxes(kids, depth + 1, mut out, mut visits) }
+    }
+}
+
+priv fn collect_legacy_boxes(old_scenes: [std.json.Value]) -> std.BTreeSet<str> {
+    let out = std.BTreeSet.new<str>()
+    for sc in old_scenes {
+        if !sc.is_object() { continue }
+        let v0 = 0u64
+        scan_legacy_boxes(get(sc, "items"), 0, mut out, mut v0)
+        let vert = get(sc, "vertical")
+        if vert.is_object() {
+            let vv = 0u64
+            scan_legacy_boxes(get(vert, "items"), 0, mut out, mut vv)
+        }
+        if get(sc, "canvases") is .Object { values: cvals, .. } {
+            for ci in 0..cvals.len() {
+                let cobj = cvals.get(ci)
+                if cobj.is_object() {
+                    let vc = 0u64
+                    scan_legacy_boxes(get(cobj, "items"), 0, mut out, mut vc)
+                }
+            }
+        }
+        if sc is .Object { keys: skeys, values: svals } {
+            for si in 0..skeys.len() {
+                let sk = skeys.get(si)
+                if sk is "items" | "vertical" | "canvases" { continue }
+                let sv = svals.get(si)
+                if sv.is_object() && get(sv, "items").is_array() {
+                    let vd = 0u64
+                    scan_legacy_boxes(get(sv, "items"), 0, mut out, mut vd)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn follow_items_fits(
+    old_v: std.json.Value,
+    cur_v: std.json.Value,
+    ctx: FitNormCtx,
+    canvas_w: u32,
+    canvas_h: u32,
+    depth: u64,
+    mut visits: u64,
+) -> (std.json.Value, bool) {
+    if !cur_v.is_array() || depth >= MAX_LAYOUT_DEPTH || visits >= MAX_LAYOUT_NODES {
+        return (cur_v.clone(), false)
+    }
+    let old_rows = items(old_v)
+    let cur_rows = items(cur_v)
+    let out: Vec<std.json.Value> = []
+    let changed = false
+    for row in cur_rows {
+        if visits >= MAX_LAYOUT_NODES || !row.is_object() {
+            out.push(row.clone())
+            continue
+        }
+        visits += 1
+        let item = row.clone()
+        let key = scene_item_key(item)
+        let before = find_old_item_by_key(old_rows.view_of(), key)
+        let has_layout = !get(item, "layout").is_null()
+        let rect = get(item, "rect")
+        let has_rect = rect.is_object()
+        let fit_legacy = get(item, "fit").is_null()
+        let src_id = text(item, "source", "")
+        let sc_id = text(item, "scene", "")
+        let is_video_src = !src_id.is_empty() && (has_rect || has_layout)
+
+        if ctx.new_items && before.is_null() && fit_legacy && !has_layout {
+            if is_video_src || !sc_id.is_empty() {
+                // Copies/moves/reparents of an existing legacy-fit placement with
+                // the same source/scene and rect size keep their legacy fit.
+                let is_copy = has_rect && ctx.legacy_boxes.contains(legacy_box_key(src_id, sc_id, rect))
+                if !is_copy {
+                    item = set_obj_field(item, "fit", string("none"))
+                    fit_legacy = false
+                    changed = true
+                }
+            } else if has_rect && text(get(item, "content"), "kind", "") == "text" {
+                item = set_obj_field(item, "fit", string("scale_down"))
+                fit_legacy = false
+                changed = true
+            }
+        }
+
+        if !src_id.is_empty() && !before.is_null() && has_rect && fit_legacy &&
+            get(before, "fit").is_null() && !has_layout && get(before, "rect") == rect && crop_is_zero(item) {
+            let a = find_source_row(ctx.prev_sources.view_of(), src_id)
+            let b = find_source_row(ctx.next_sources.view_of(), src_id)
+            if a.is_object() && b.is_object() && source_kind_view(a) != source_kind_view(b) {
+                let rw = dimension(rect, "width", 0)
+                let rh = dimension(rect, "height", 0)
+                if source_settings_size(a, ctx.prev_cw, ctx.prev_ch) is .Some((nw, nh)) && nw == rw && nh == rh {
+                    item = set_obj_field(item, "fit", string("none"))
+                    changed = true
+                }
+            }
+        }
+
+        // Rust `native_rects`: update authored rect size for `fit = "none"` source/scene items.
+        if text(item, "fit", "") == "none" && !has_layout && has_rect {
+            let nat: Option<(u32, u32)> = if !src_id.is_empty() {
+                let sr = find_source_row(ctx.next_sources.view_of(), src_id)
+                if sr.is_object() { source_settings_size(sr, ctx.main_cw, ctx.main_ch) } else { .None }
+            } else if !sc_id.is_empty() && canvas_w > 0 && canvas_h > 0 {
+                .Some((canvas_w, canvas_h))
+            } else { .None }
+            if nat is .Some((nw, nh)) {
+                let crop = get(item, "crop")
+                let cl = dimension(crop, "left", 0)
+                let cr = dimension(crop, "right", 0)
+                let ct = dimension(crop, "top", 0)
+                let cb = dimension(crop, "bottom", 0)
+                let ww = std.num.max(1u32, nw.saturating_sub(cl).saturating_sub(cr))
+                let hh = std.num.max(1u32, nh.saturating_sub(ct).saturating_sub(cb))
+                if dimension(rect, "width", 0) != ww || dimension(rect, "height", 0) != hh {
+                    let nr = set_obj_field(set_obj_field(rect, "width", value(ww.to_u64())), "height", value(hh.to_u64()))
+                    item = set_obj_field(item, "rect", nr)
+                    changed = true
+                }
+            }
+        }
+
+        let kids = get(item, "children")
+        if kids.is_array() {
+            let (nk, kc) = follow_items_fits(get(before, "children"), kids, ctx, canvas_w, canvas_h, depth + 1, mut visits)
+            if kc {
+                item = set_obj_field(item, "children", nk)
+                changed = true
+            }
+        }
+        out.push(item)
+    }
+    if !changed { return (cur_v.clone(), false) }
+    (array(out), true)
+}
+
+priv fn extra_canvas_dims(doc: std.json.Value, cid: str, main_w: u32, main_h: u32) -> (u32, u32) {
+    if cid == "vertical" {
+        let v = get(doc, "vertical")
+        if v.is_object() {
+            let w = dimension(v, "width", 0)
+            let h = dimension(v, "height", 0)
+            if w > 0 && h > 0 { return (w, h) }
+        }
+    }
+    for c in items(get(doc, "canvases")) {
+        if text(c, "id", "") == cid {
+            let w = dimension(c, "width", 0)
+            let h = dimension(c, "height", 0)
+            if w > 0 && h > 0 { return (w, h) }
+        }
+    }
+    (main_w, main_h)
+}
+
+priv fn follow_layout_obj(old_lay: std.json.Value, lay: std.json.Value, ctx: FitNormCtx,
+    cw: u32, ch: u32) -> (std.json.Value, bool) {
+    let rows = get(lay, "items")
+    if !rows.is_array() { return (lay.clone(), false) }
+    let visits = 0u64
+    let (nr, chg) = follow_items_fits(get(old_lay, "items"), rows, ctx, cw, ch, 0, mut visits)
+    if !chg { return (lay.clone(), false) }
+    (set_obj_field(lay, "items", nr), true)
+}
+
+/// Normalize omitted `fit` for `apply` / `plan` (never for saved setups loaded
+/// from disk). `new_items` is true for `patch` edits (matching Rust
+/// `matches!(&change, Change::Patch(_))`).
+pub fn normalize_apply_fits(previous: Setup, doc: std.json.Value, new_items: bool) -> std.json.Value {
+    let scenes_v = get(doc, "scenes")
+    if !doc.is_object() || !scenes_v.is_array() { return doc.clone() }
+    let cv = get(doc, "canvas")
+    let main_cw = dimension(cv, "width", 1920)
+    let main_ch = dimension(cv, "height", 1080)
+    let old_scenes = items(get(previous.raw, "scenes"))
+    let legacy_boxes = if new_items { collect_legacy_boxes(old_scenes.view_of()) } else { std.BTreeSet.new<str>() }
+    let ctx = FitNormCtx {
+        prev_sources: items(get(previous.raw, "sources")),
+        next_sources: items(get(doc, "sources")),
+        legacy_boxes,
+        prev_cw: previous.canvas.width,
+        prev_ch: previous.canvas.height,
+        main_cw, main_ch, new_items,
+    }
+    let next_scenes: Vec<std.json.Value> = []
+    let any_changed = false
+    for sc in items(scenes_v) {
+        if !sc.is_object() { next_scenes.push(sc.clone()); continue }
+        let sid = text(sc, "id", "")
+        let old_sc = find_source_row(old_scenes.view_of(), sid)
+        let cur = sc.clone()
+        let (nmain, mc) = follow_layout_obj(old_sc, cur, ctx, main_cw, main_ch)
+        if mc { cur = nmain; any_changed = true }
+        let vert = get(cur, "vertical")
+        if vert.is_object() {
+            let (vw, vh) = extra_canvas_dims(doc, "vertical", main_cw, main_ch)
+            let (nv, vc) = follow_layout_obj(get(old_sc, "vertical"), vert, ctx, vw, vh)
+            if vc { cur = set_obj_field(cur, "vertical", nv); any_changed = true }
+        }
+        if get(cur, "canvases") is .Object { keys: ckeys, values: cvals } {
+            let old_cvs = get(old_sc, "canvases")
+            let cvs_out = std.json.object()
+            let cvs_chg = false
+            for ci in 0..ckeys.len() {
+                let cid = ckeys.get(ci)
+                let cobj = cvals.get(ci)
+                if cobj.is_object() {
+                    let (ew, eh) = extra_canvas_dims(doc, cid, main_cw, main_ch)
+                    let (nc, cc) = follow_layout_obj(get(old_cvs, cid), cobj, ctx, ew, eh)
+                    if cc { cvs_chg = true }
+                    cvs_out.push(cid, nc)
+                } else {
+                    cvs_out.push(cid, cobj)
+                }
+            }
+            if cvs_chg { cur = set_obj_field(cur, "canvases", cvs_out.finish()); any_changed = true }
+        }
+        if cur is .Object { keys: skeys, values: svals } {
+            let cur2 = cur.clone()
+            let dchg = false
+            for si in 0..skeys.len() {
+                let sk = skeys.get(si)
+                if sk is "items" | "vertical" | "canvases" { continue }
+                let sv = svals.get(si)
+                if sv.is_object() && get(sv, "items").is_array() {
+                    let (ew, eh) = extra_canvas_dims(doc, sk, main_cw, main_ch)
+                    let (nd, dc) = follow_layout_obj(get(old_sc, sk), sv, ctx, ew, eh)
+                    if dc { cur2 = set_obj_field(cur2, sk, nd); dchg = true }
+                }
+            }
+            if dchg { cur = cur2; any_changed = true }
+        }
+        next_scenes.push(cur)
+    }
+    if !any_changed { return doc.clone() }
+    set_obj_field(doc, "scenes", array(next_scenes))
+}
+
+// --- Recursive SceneItem validation (Item 5) ---
+
+priv fn check_item_easing(mut out: Vec<Problem>, v: std.json.Value, path: str) {
+    if v.is_null() { return }
+    if v is .Str { value: name } {
+        if !(name is "linear" | "ease_in" | "ease_out" | "ease_in_out") {
+            issue(mut out, path, "\"$name\" is not an easing; valid: linear, ease_in, ease_out, ease_in_out, cubic_bezier, steps, spring")
+        }
+        return
+    }
+    if !v.is_object() {
+        issue(mut out, path, "expected an easing name or object")
+        return
+    }
+    let cb = get(v, "cubic_bezier")
+    if !cb.is_null() {
+        let pts = items(cb)
+        if !cb.is_array() || pts.len() != 4 {
+            issue(mut out, "$path.cubic_bezier", "give four numbers: [x1, y1, x2, y2]")
+            return
+        }
+        let x1 = pts[0].as_f64() ?? std.f64.NAN
+        let y1 = pts[1].as_f64() ?? std.f64.NAN
+        let x2 = pts[2].as_f64() ?? std.f64.NAN
+        let y2 = pts[3].as_f64() ?? std.f64.NAN
+        if !x1.is_finite() || !y1.is_finite() || !x2.is_finite() || !y2.is_finite() {
+            issue(mut out, "$path.cubic_bezier", "give four numbers: [x1, y1, x2, y2]")
+        } else if x1 < 0.0 || x1 > 1.0 || x2 < 0.0 || x2 > 1.0 {
+            issue(mut out, "$path.cubic_bezier", "x1 and x2 (the first and third numbers) are times, from 0 to 1")
+        }
+        return
+    }
+    let st = get(v, "steps")
+    if !st.is_null() {
+        let pos = text(v, "position", "end")
+        if !(pos is "start" | "end" | "both" | "none" | "jump_start" | "jump_end" | "jump_both" | "jump_none") {
+            issue(mut out, "$path.position", "expected start, end, both or none")
+        }
+        let least = if pos == "none" || pos == "jump_none" { 2u64 } else { 1u64 }
+        let .Some(n) = st.as_u64() else {
+            issue(mut out, "$path.steps", if least == 2 { "give at least 2 steps with position \"none\"" } else { "give at least 1 step" })
+            return
+        }
+        if n < least {
+            issue(mut out, "$path.steps", if least == 2 { "give at least 2 steps with position \"none\"" } else { "give at least 1 step" })
+        }
+        return
+    }
+    let sp = get(v, "spring")
+    if !sp.is_null() {
+        if !sp.is_object() {
+            issue(mut out, "$path.spring", "expected an object with stiffness, damping and mass")
+            return
+        }
+        for (field, msg) in [
+            ("stiffness", "stiffness must be a positive finite number"),
+            ("damping", "damping must be a positive finite number so the spring settles"),
+            ("mass", "mass must be a positive finite number"),
+        ] {
+            let fv = get(sp, field)
+            if fv.is_null() { continue }
+            let val = fv.as_f64() ?? -1.0
+            if !val.is_finite() || val <= 0.0 {
+                issue(mut out, "$path.spring.$field", msg)
+            }
+        }
+    }
+}
+
+priv fn check_item_animation(mut out: Vec<Problem>, anim: std.json.Value, path: str,
+    keyframes: std.BTreeSet<str>, finite: bool) {
+    if !anim.is_object() {
+        issue(mut out, path, "expected an animation object")
+        return
+    }
+    let kf = text(anim, "keyframes", "")
+    if kf.is_empty() || (!is_builtin_keyframe(kf) && !keyframes.contains(kf)) {
+        issue(mut out, "$path.keyframes", "\"$kf\" is not a keyframe set; valid built-ins: ${builtin_keyframe_list()}")
+    }
+    let it_v = get(anim, "iterations")
+    let count = 1.0
+    let is_inf = false
+    let count_ok = true
+    if !it_v.is_null() {
+        if it_v is .Str { value: s } {
+            if s == "infinite" {
+                is_inf = true
+            } else {
+                count_ok = false
+            }
+        } else if it_v.as_f64() is .Some(n) {
+            if n.is_nan() || n < 0.0 || (finite && !n.is_finite()) {
+                count_ok = false
+            } else {
+                count = n
+            }
+        } else {
+            count_ok = false
+        }
+    }
+    if !count_ok {
+        issue(mut out, "$path.iterations",
+            if finite { "give a finite number of runs (0 or more)" } else { "give 0 or more runs, or \"infinite\"" })
+    } else if is_inf && finite {
+        issue(mut out, "$path.iterations", "must end; give a finite number of iterations")
+    } else if finite {
+        let delay = get(anim, "delay_ms").as_f64() ?? 0.0
+        let dur = get(anim, "duration_ms").as_f64() ?? 300.0
+        let total = delay + dur * count
+        if !total.is_finite() || total > MAX_ITEM_TRANSITION_MS.to_f64() {
+            issue(mut out, "$path.duration_ms",
+                "total duration (delay_ms + duration_ms * iterations) must be at most $MAX_ITEM_TRANSITION_MS ms (10 s)")
+        }
+    }
+    check_item_easing(mut out, get(anim, "easing"), "$path.easing")
+}
+
+priv fn collect_keyframe_ids(raw: std.json.Value) -> std.BTreeSet<str> {
+    let out = std.BTreeSet.new<str>()
+    for kf in items(get(raw, "keyframes")) {
+        let id = text(kf, "id", "")
+        if !id.is_empty() { let _ = out.insert(id) }
+    }
+    out
+}
+
+priv fn collect_item_key_counts(rows: std.json.Value, depth: u64,
+    mut counts: std.BTreeMap<str, u64>, mut visits: u64) {
+    if !rows.is_array() || depth >= MAX_LAYOUT_DEPTH || visits >= MAX_LAYOUT_NODES { return }
+    for row in items(rows) {
+        if visits >= MAX_LAYOUT_NODES { return }
+        visits += 1
+        let k = scene_item_key(row)
+        if !k.is_empty() {
+            let n = counts.get_cloned(k) ?? 0u64
+            counts.insert(k, n.saturating_add(1u64))
+        }
+        let kids = get(row, "children")
+        if kids.is_array() { collect_item_key_counts(kids, depth + 1, mut counts, mut visits) }
+    }
+}
+
+priv fn check_items_recursive(
+    mut out: Vec<Problem>,
+    rows: std.json.Value,
+    prev_rows_v: std.json.Value,
+    at: str,
+    keyframes: std.BTreeSet<str>,
+    prev_keyframes: std.BTreeSet<str>,
+    prev_counts: std.BTreeMap<str, u64>,
+    allow_existing: bool,
+    is_main_layout: bool,
+    depth: u64,
+    mut seen_counts: std.BTreeMap<str, u64>,
+    mut visits: u64,
+) {
+    if !rows.is_array() || depth >= MAX_LAYOUT_DEPTH || visits >= MAX_LAYOUT_NODES { return }
+    let list = items(rows)
+    let prev_list = items(prev_rows_v)
+    let prev_used = if allow_existing { Vec.filled(prev_list.len(), false) } else { Vec.new<bool>() }
+
+    for i in 0..list.len() {
+        if visits >= MAX_LAYOUT_NODES { return }
+        visits += 1
+        let row = list[i]
+        if !row.is_object() { continue }
+        let ipath = "$at[$i]"
+        let exact_prev = false
+        let prev_row = std.json.Value.Null
+        if allow_existing {
+            if i < prev_list.len() && !prev_used[i] && prev_list[i] == row {
+                prev_used[i] = true
+                exact_prev = true
+                prev_row = prev_list[i].clone()
+            } else {
+                for pi in 0..prev_list.len() {
+                    if !prev_used[pi] && prev_list[pi] == row {
+                        prev_used[pi] = true
+                        exact_prev = true
+                        prev_row = prev_list[pi].clone()
+                        break
+                    }
+                }
+                if !exact_prev { prev_row = prev_item_match(prev_list.view_of(), row) }
+            }
+        }
+        let key = scene_item_key(row)
+        if !key.is_empty() {
+            let cur_n = (seen_counts.get_cloned(key) ?? 0u64).saturating_add(1u64)
+            seen_counts.insert(key.clone(), cur_n)
+            if cur_n > 1 {
+                let prior_n = if exact_prev { prev_counts.get_cloned(key) ?? 0u64 } else { 0u64 }
+                if cur_n > prior_n {
+                    issue(mut out, "$ipath.id", "another item in this scene is already called \"$key\"; give this one its own id")
+                }
+            }
+        }
+
+        if !exact_prev {
+            let src_id = text(row, "source", "")
+            let sc_id = text(row, "scene", "")
+            if !src_id.is_empty() && !sc_id.is_empty() {
+                issue(mut out, "$ipath.scene", "an item shows a source or a scene, not both")
+            }
+            let content = get(row, "content")
+            if !content.is_null() {
+                if !content.is_object() {
+                    issue(mut out, "$ipath.content", "expected a content object")
+                } else {
+                    let ck = text(content, "kind", "")
+                    if ck != "text" && ck != "image" {
+                        issue(mut out, "$ipath.content.kind", "unknown content kind \"$ck\"; valid: text, image")
+                    } else if ck == "text" && (!src_id.is_empty() || !sc_id.is_empty()) {
+                        let other = if !src_id.is_empty() { "a source" } else { "a scene" }
+                        issue(mut out, "$ipath.content",
+                            "an item shows a source, a scene or content, and this one already shows $other; give the content an item of its own")
+                    }
+                }
+            }
+            if !get(row, "rect").is_null() && !get(row, "layout").is_null() {
+                issue(mut out, ipath, "give rect or layout, not both")
+            }
+            for field in ["show_transition", "hide_transition"] {
+                let tr = get(row, field)
+                if !tr.is_object() { continue }
+                let dv = get(tr, "duration_ms")
+                if !dv.is_null() && text(tr, "kind", "") != "cut" {
+                    let ms = dv.as_u64() ?? 0u64
+                    if ms < 1 || ms > MAX_ITEM_TRANSITION_MS {
+                        issue(mut out, "$ipath.$field.duration_ms", "must be from 1 to $MAX_ITEM_TRANSITION_MS (ms)")
+                    }
+                }
+                check_item_easing(mut out, get(tr, "easing"), "$ipath.$field.easing")
+            }
+            // Top-level main `scenes[].items` enter/exit conflicts are already emitted by validate.blood.
+            if !(is_main_layout && depth == 0) {
+                for (field, other) in [("enter", "show_transition"), ("exit", "hide_transition")] {
+                    if !get(row, field).is_null() && !get(row, other).is_null() {
+                        issue(mut out, "$ipath.$field", "cannot be set together with `$other`; remove one of them")
+                    }
+                }
+            }
+            let ac = get(row, "animate_changes")
+            if ac.is_object() {
+                check_item_easing(mut out, get(ac, "easing"), "$ipath.animate_changes.easing")
+            }
+        }
+
+        let anims = get(row, "animations")
+        if !anims.is_null() {
+            if !anims.is_array() {
+                if !exact_prev { issue(mut out, "$ipath.animations", "expected an array of animations") }
+            } else {
+                let alist = items(anims)
+                for k in 0..alist.len() {
+                    let kf = text(alist[k], "keyframes", "")
+                    if !exact_prev || (prev_keyframes.contains(kf) && !keyframes.contains(kf)) {
+                        check_item_animation(mut out, alist[k], "$ipath.animations[$k]", keyframes, false)
+                    }
+                }
+            }
+        }
+        for field in ["enter", "exit"] {
+            let ev = get(row, field)
+            if !ev.is_null() {
+                let kf = text(ev, "keyframes", "")
+                if !exact_prev || (prev_keyframes.contains(kf) && !keyframes.contains(kf)) {
+                    check_item_animation(mut out, ev, "$ipath.$field", keyframes, true)
+                }
+            }
+        }
+
+        let kids = get(row, "children")
+        if kids.is_array() {
+            let prev_kids = if prev_row.is_object() { get(prev_row, "children") } else { std.json.Value.Null }
+            check_items_recursive(mut out, kids, prev_kids, "$ipath.children",
+                keyframes, prev_keyframes, prev_counts, allow_existing, is_main_layout,
+                depth + 1, mut seen_counts, mut visits)
+        }
+    }
+}
+
+priv fn validate_layout_item_rules(
+    mut out: Vec<Problem>,
+    rows: std.json.Value,
+    prev_rows: std.json.Value,
+    at: str,
+    keyframes: std.BTreeSet<str>,
+    prev_keyframes: std.BTreeSet<str>,
+    allow_existing: bool,
+    is_main_layout: bool,
+) {
+    if !rows.is_array() { return }
+    if allow_existing && rows == prev_rows && prev_keyframes.is_empty() { return }
+    let prev_counts = std.BTreeMap.new<str, u64>()
+    if allow_existing && prev_rows.is_array() {
+        let pv = 0u64
+        collect_item_key_counts(prev_rows, 0, mut prev_counts, mut pv)
+    }
+    let seen = std.BTreeMap.new<str, u64>()
+    let visits = 0u64
+    check_items_recursive(mut out, rows, prev_rows, at, keyframes, prev_keyframes,
+        prev_counts, allow_existing, is_main_layout, 0, mut seen, mut visits)
+}
+
+/// Validate `content` conflicts, duplicate item keys, `rect` + `layout`, and
+/// animation/transition fields across all scene layouts and nested `children`.
+/// When `allow_existing` is true, unchanged legacy items present in `before`
+/// are kept loadable (unless a referenced `keyframes` set changed).
+priv fn validate_item_rules(mut out: Vec<Problem>, s: Setup, before: Setup, allow_existing: bool) {
+    let keyframes = collect_keyframe_ids(s.raw)
+    let prev_keyframes = if allow_existing { collect_keyframe_ids(before.raw) } else { std.BTreeSet.new<str>() }
+    let before_scenes = items(get(before.raw, "scenes"))
+    for sc in items(get(s.raw, "scenes")) {
+        let sid = text(sc, "id", "")
+        let prev_sc = if allow_existing { find_source_row(before_scenes.view_of(), sid) } else { std.json.Value.Null }
+        validate_layout_item_rules(mut out, get(sc, "items"), get(prev_sc, "items"),
+            "scenes.$sid.items", keyframes, prev_keyframes, allow_existing, true)
+        let vert = get(sc, "vertical")
+        if vert.is_object() {
+            validate_layout_item_rules(mut out, get(vert, "items"), get(get(prev_sc, "vertical"), "items"),
+                "scenes.$sid.vertical.items", keyframes, prev_keyframes, allow_existing, false)
+        }
+        if get(sc, "canvases") is .Object { keys: ckeys, values: cvals } {
+            let prev_cvs = get(prev_sc, "canvases")
+            for ci in 0..ckeys.len() {
+                let cid = ckeys.get(ci)
+                let cobj = cvals.get(ci)
+                if cobj.is_object() {
+                    validate_layout_item_rules(mut out, get(cobj, "items"), get(get(prev_cvs, cid), "items"),
+                        "scenes.$sid.canvases.$cid.items", keyframes, prev_keyframes, allow_existing, false)
+                }
+            }
+        }
+        if sc is .Object { keys: skeys, values: svals } {
+            for si in 0..skeys.len() {
+                let sk = skeys.get(si)
+                if sk is "items" | "vertical" | "canvases" { continue }
+                let sv = svals.get(si)
+                if sv.is_object() && get(sv, "items").is_array() {
+                    validate_layout_item_rules(mut out, get(sv, "items"), get(get(prev_sc, sk), "items"),
+                        "scenes.$sid.$sk.items", keyframes, prev_keyframes, allow_existing, false)
+                }
+            }
+        }
+    }
+}
+
+test "normalize_apply_fits defaults new patch items and preserves explicit or full-setup fits" {
+    let base = parse_setup(r##"{"version":1,"name":"t","canvas":{"width":640,"height":360,"fps":30},
+        "recording":{"folder":"out","program":{"encoder":{"codec":"h264"}}},
+        "sources":[{"id":"c","kind":"color","color":"#f00","width":100,"height":80},
+                   {"id":"d","kind":"color","color":"#0f0","width":200,"height":120}],
+        "scenes":[{"id":"main","items":[{"id":"old","source":"c","rect":{"x":0,"y":0,"width":100,"height":80}}]}]}"##)?
+    let patched = setup_patch(base.raw, parse_json(r##"{"sources":[{"id":"c","width":160,"height":90}],
+        "scenes":[{"id":"main","items":[
+            {"id":"old","source":"c","rect":{"x":0,"y":0,"width":100,"height":80}},
+            {"id":"new-src","source":"d","rect":{"x":10,"y":10,"width":50,"height":50}},
+            {"id":"exp-src","source":"d","fit":"stretch","rect":{"x":10,"y":10,"width":50,"height":50}},
+            {"id":"new-txt","content":{"kind":"text","text":"hi"},"rect":{"x":0,"y":0,"width":200,"height":40}},
+            {"id":"lay-src","source":"d","layout":{"width":50,"height":50}}
+        ]}]}"##)?)
+    let norm = normalize_apply_fits(base, patched, true)
+    let its = items(get(items(get(norm, "scenes"))[0], "items"))
+    // Existing legacy item at old native size 100x80 migrated to fit="none" and resized to 160x90.
+    assert text(its[0], "fit", "") == "none" && dimension(get(its[0], "rect"), "width", 0) == 160
+    // New source item without layout got fit="none" and native 200x120 rect.
+    assert text(its[1], "fit", "") == "none" && dimension(get(its[1], "rect"), "width", 0) == 200
+    // Explicit stretch stays stretch.
+    assert text(its[2], "fit", "") == "stretch" && dimension(get(its[2], "rect"), "width", 0) == 50
+    // New inline text with rect got scale_down.
+    assert text(its[3], "fit", "") == "scale_down"
+    // CSS layout item stays omitted.
+    assert get(its[4], "fit").is_null()
+    // Full-setup apply (new_items = false) does not default new items.
+    let full_norm = normalize_apply_fits(base, patched, false)
+    let fits = items(get(items(get(full_norm, "scenes"))[0], "items"))
+    assert get(fits[1], "fit").is_null() && get(fits[3], "fit").is_null()
+    // Copy/move/reparent of a legacy-fit item with the same source and rect size keeps legacy fit;
+    // a new placement of the same source at a different rect size defaults to fit="none".
+    let base_leg = parse_setup(r##"{"version":1,"name":"t","canvas":{"width":640,"height":360,"fps":30},
+        "recording":{"folder":"out","program":{"encoder":{"codec":"h264"}}},
+        "sources":[{"id":"tp","kind":"test_pattern","width":640,"height":360}],
+        "scenes":[{"id":"main","items":[{"id":"orig","source":"tp","rect":{"x":0,"y":0,"width":160,"height":90}}]},
+                  {"id":"other","items":[]}]}"##)?
+    let copied = parse_json(r##"{"version":1,"name":"t","canvas":{"width":640,"height":360,"fps":30},
+        "recording":{"folder":"out","program":{"encoder":{"codec":"h264"}}},
+        "sources":[{"id":"tp","kind":"test_pattern","width":640,"height":360}],
+        "scenes":[{"id":"main","items":[
+            {"id":"orig","source":"tp","rect":{"x":0,"y":0,"width":160,"height":90}},
+            {"id":"copy","source":"tp","rect":{"x":40,"y":40,"width":160,"height":90}},
+            {"id":"diff","source":"tp","rect":{"x":0,"y":0,"width":120,"height":80}}
+        ]},{"id":"other","items":[
+            {"id":"grp","rect":{"x":0,"y":0,"width":320,"height":180},"children":[
+                {"id":"moved","source":"tp","rect":{"x":5,"y":5,"width":160,"height":90}}
+            ]}
+        ]}]}"##)?
+    let cnorm = normalize_apply_fits(base_leg, copied, true)
+    let cm = items(get(items(get(cnorm, "scenes"))[0], "items"))
+    let co = items(get(items(get(items(get(cnorm, "scenes"))[1], "items"))[0], "children"))
+    assert get(cm[1], "fit").is_null() && dimension(get(cm[1], "rect"), "width", 0) == 160
+    assert text(cm[2], "fit", "") == "none" && dimension(get(cm[2], "rect"), "width", 0) == 640
+    assert get(co[0], "fit").is_null() && dimension(get(co[0], "rect"), "width", 0) == 160
+}
+
+test "validate_item_rules rejects conflicts, duplicate keys, rect+layout and bad child animations while keeping unchanged legacy items" {
+    let bad = parse_setup(r##"{"version":1,"name":"t","canvas":{"width":320,"height":180,"fps":30},
+        "recording":{"folder":"out","program":{"encoder":{"codec":"h264"}}},
+        "sources":[{"id":"bg","kind":"color","color":"#000"}],
+        "scenes":[{"id":"main","items":[
+            {"id":"dup","source":"bg","content":{"kind":"text","text":"x"},"rect":{"x":0,"y":0,"width":10,"height":10},"layout":{"width":10}},
+            {"id":"grp","rect":{"x":0,"y":0,"width":100,"height":100},"children":[
+                {"id":"dup","content":{"kind":"bogus"},"rect":{"x":0,"y":0,"width":10,"height":10},
+                 "enter":{"keyframes":"fade-in","iterations":"infinite"},
+                 "show_transition":{"kind":"fade","duration_ms":0},
+                 "animations":[{"keyframes":"missing","easing":{"cubic_bezier":[1.5,0,0.5,1]}}]}
+            ]}
+        ]}]}"##)?
+    let errs = validate(bad)
+    assert errs.any { p => p.path == "scenes.main.items[0].content" }
+    assert errs.any { p => p.path == "scenes.main.items[0]" && p.message.contains("rect or layout") }
+    assert errs.any { p => p.path == "scenes.main.items[1].children[0].id" }
+    assert errs.any { p => p.path == "scenes.main.items[1].children[0].content.kind" }
+    assert errs.any { p => p.path == "scenes.main.items[1].children[0].enter" }
+    assert errs.any { p => p.path == "scenes.main.items[1].children[0].enter.iterations" }
+    assert errs.any { p => p.path == "scenes.main.items[1].children[0].show_transition.duration_ms" }
+    assert errs.any { p => p.path == "scenes.main.items[1].children[0].animations[0].keyframes" }
+    assert errs.any { p => p.path == "scenes.main.items[1].children[0].animations[0].easing.cubic_bezier" }
+    // Unchanged legacy setup keeps loading via validate_edit(bad, bad).
+    assert validate_edit(bad, bad).is_empty()
+    // Editing the name alone still preserves unchanged legacy items.
+    let renamed = from_setup(setup_patch(bad.raw, parse_json(r#"{"name":"t2"}"#)?))?
+    assert validate_edit(bad, renamed).is_empty()
+    // Adding a third identical duplicate row beyond the 2 legacy rows is rejected.
+    let two = parse_setup(r##"{"version":1,"name":"t","canvas":{"width":320,"height":180,"fps":30},
+        "recording":{"folder":"out","program":{"encoder":{"codec":"h264"}}},
+        "sources":[{"id":"bg","kind":"color","color":"#000"}],
+        "scenes":[{"id":"main","items":[
+            {"id":"dup","source":"bg","rect":{"x":0,"y":0,"width":10,"height":10}},
+            {"id":"dup","source":"bg","rect":{"x":0,"y":0,"width":10,"height":10}}
+        ]}]}"##)?
+    let three = parse_setup(r##"{"version":1,"name":"t","canvas":{"width":320,"height":180,"fps":30},
+        "recording":{"folder":"out","program":{"encoder":{"codec":"h264"}}},
+        "sources":[{"id":"bg","kind":"color","color":"#000"}],
+        "scenes":[{"id":"main","items":[
+            {"id":"dup","source":"bg","rect":{"x":0,"y":0,"width":10,"height":10}},
+            {"id":"dup","source":"bg","rect":{"x":0,"y":0,"width":10,"height":10}},
+            {"id":"dup","source":"bg","rect":{"x":0,"y":0,"width":10,"height":10}}
+        ]}]}"##)?
+    assert validate_edit(two, two).is_empty()
+    assert validate_edit(two, three).any { p => p.path == "scenes.main.items[2].id" }
+}

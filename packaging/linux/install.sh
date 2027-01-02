@@ -144,7 +144,8 @@ install_openh264() {
   fi
   # Staged beside the destination, checked, then moved over it in one
   # step: Isocast never sees a partly written library.
-  mkdir -p "$lib"
+  install -d -m 755 "$lib"
+  chmod go-w "$lib"
   # A run killed between staging and moving leaves its staged file.
   rm -f "$lib"/.openh264.*
   staged=$(mktemp "$lib/.openh264.XXXXXX")
@@ -280,7 +281,9 @@ if libs=$("$ldconfig" -p 2>/dev/null); then
   done
 fi
 
-mkdir -p "$lib" "$bin"
+install -d -m 755 "$lib"
+chmod go-w "$lib"
+mkdir -p "$bin"
 # The installed copy, run again, has nothing to copy (and copying a file
 # onto itself fails): it refreshes the links and OpenH264.
 if [ "$here" != "$(cd "$lib" && pwd -P)" ]; then
@@ -290,7 +293,7 @@ if [ "$here" != "$(cd "$lib" && pwd -P)" ]; then
     install -m 755 "$here/lib/libvo-aacenc.so.0" "$lib/lib/"
     install -m 644 "$here/lib/NOTICE-vo-aacenc" "$lib/lib/"
   fi
-  if [ "$engine_only" = 0 ] && [ -d "$here/fonts" ]; then
+  if { [ "$engine_only" = 0 ] || [ -f "$here/isocastd-blood" ]; } && [ -d "$here/fonts" ]; then
     mkdir -p "$lib/fonts"
     install -m 644 "$here"/fonts/* "$lib/fonts/"
   fi

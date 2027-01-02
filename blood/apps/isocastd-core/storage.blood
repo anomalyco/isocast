@@ -57,6 +57,8 @@ priv fn begin_run(mut s: Server) needs { Host, std.sys.Fs, mediaio.Storage } {
         s.interrupted_streams = interrupted_streams(old)
     }
     s.run = RunStamp { started: Host.wall(), pid: Host.pid() }
+    let tok = random_text()
+    if tok.len() >= 16 { s.alerts.stop_token = tok[0..16].clone() }
     write_run(s.run_path, s.run)
 }
 
@@ -359,6 +361,7 @@ priv enum RepairOutcome {
     EmptyReservation(str),
     Unrecognized(str),
     Failed(str),
+    InUse,
 }
 
 priv fn storage_err_text(e: mediaio.Error) -> str {
@@ -434,6 +437,7 @@ priv fn repair_media_at(dir: mediaio.Dir, leaf: str) -> RepairOutcome needs { me
     let fd = match move opened {
         .Ok(f) => move f,
         .Err(e) => {
+            if is_lock_busy_err(e) { return .InUse }
             if e is .PermissionDenied | .ReadOnly {
                 writable = false
                 mediaio.Storage.open_at(dir, leaf, mediaio.OpenOptions { mode: .ReadOnly, no_follow: true })
@@ -1176,6 +1180,7 @@ priv fn recover_manifest_file(
         mark_files_seen(doc, entries, mut seen)
         return
     }
+    if status == "recording" && take_media_is_live_at(dir, entries, isocast.proto.items(isocast.proto.get(doc, "files"))) { return }
     // Adopt a validated `.session.json.final` sidecar before downgrading a take.
     let sidecar_error = ""
     if status == "recording" {
@@ -1455,6 +1460,7 @@ priv fn recover_manifest_file(
                     dirty = true
                 }
             },
+            .InUse => return,
             .Unrecognized(why) | .Failed(why) => {
                 all_verified = false
                 verified_ends.push(.None)
@@ -1583,6 +1589,15 @@ priv fn recover_dir_at(
     mut ctl: isocast.control.Controller, dir: mediaio.Dir, label_dir: str,
     nested: bool, recording_only: bool, mut budget: RecoveryBudget,
 ) needs { mediaio.Storage, Host } {
+    let lease = if !nested { acquire_recovery_lease(dir, label_dir, mut budget) ?? return } else { mediaio.Lease.none() }
+    defer release_lease_if_active(lease)
+    recover_dir_entries_at(mut ctl, dir, label_dir, nested, recording_only, mut budget)
+}
+
+priv fn recover_dir_entries_at(
+    mut ctl: isocast.control.Controller, dir: mediaio.Dir, label_dir: str,
+    nested: bool, recording_only: bool, mut budget: RecoveryBudget,
+) needs { mediaio.Storage, Host } {
     let entries = mediaio.Storage.list_dir_at(dir) ?? return
     entries.sort_by { a, b => b.name.cmp(a.name) }
     let seen: Vec<bool> = Vec.filled(entries.len(), false)
@@ -1602,6 +1617,10 @@ priv fn recover_dir_at(
         if !(e.kind is .File) || e.name.starts_with(".") || !e.name.ends_with(".session.json") { continue }
         manifests.push(e.name.clone())
     }
+    let root_lease = if nested && dir_has_flat_recovery_work(entries, recording_only) {
+        acquire_recovery_lease(dir, label_dir, mut budget) ?? return
+    } else { mediaio.Lease.none() }
+    defer release_lease_if_active(root_lease)
     for name in manifests {
         recover_manifest_file(mut ctl, dir, label_dir, entries, name, recording_only, mut seen, mut cache, mut budget)
     }
@@ -2064,22 +2083,25 @@ priv fn remember_final_manifest(mut pending: PendingManifests, path: str, json: 
 }
 
 priv fn save_final_manifest(mut s: Server, m: isocast.proto.Manifest) -> bool needs { Host, std.sys.Fs, mediaio.Storage } {
-    let path = isocast.proto.manifest_path(m)
+    let path = manifest_disk_path(s, m)
     let .Some(json) = isocast.proto.encode_manifest_bounded(m) else {
         remember_final_manifest(mut s.pending_manifests, path, "", m.session, m.take_index, Host.wall(), true)
         return false
     }
-    if !parent_folder_exists(path) {
+    if !pending_parent_available(s, m.session, path) {
         remember_final_manifest(mut s.pending_manifests, path, json, m.session, m.take_index, Host.wall(), true)
+        retain_pending_pin(mut s, m.session, path)
         return false
     }
-    if (try atomic(path, json)).is_ok() {
+    if write_final_manifest_at(s, m.session, path, json) {
         s.pending_manifests.items.retain { row => row.path != path }
+        prune_pending_pins(mut s)
         clear_resolved_manifest_error(mut s, m.take_index)
         schedule_manifest_retry(mut s.pending_manifests, Host.wall())
         return true
     }
     remember_final_manifest(mut s.pending_manifests, path, json, m.session, m.take_index, Host.wall(), false)
+    retain_pending_pin(mut s, m.session, path)
     false
 }
 
@@ -2108,9 +2130,9 @@ priv fn retry_one_final_manifest(mut s: Server) needs { Host, std.sys.Fs, mediai
         return
     }
     let item = s.pending_manifests.items[chosen].clone()
-    if item.json.is_empty() || item.json.len() > MAX_MANIFEST_BYTES || !parent_folder_exists(item.path) {
+    if item.json.is_empty() || item.json.len() > MAX_MANIFEST_BYTES || !pending_parent_available(s, item.session, item.path) {
         s.pending_manifests.items[chosen].abandoned = true
-    } else if (try atomic(item.path, item.json)).is_ok() {
+    } else if write_final_manifest_at(s, item.session, item.path, item.json) {
         let _ = s.pending_manifests.items.try_remove(chosen)
         clear_resolved_manifest_error(mut s, item.take)
         s.pending_manifests.backoff_ms = FINAL_MANIFEST_RETRY_MS
@@ -2125,6 +2147,7 @@ priv fn retry_one_final_manifest(mut s: Server) needs { Host, std.sys.Fs, mediai
                 std.num.max(FINAL_MANIFEST_RETRY_MS, s.pending_manifests.backoff_ms).saturating_mul(2))
         }
     }
+    prune_pending_pins(mut s)
     schedule_manifest_retry(mut s.pending_manifests, Host.wall())
 }
 
@@ -2139,13 +2162,13 @@ priv fn retry_final_manifests(mut s: Server) needs { Host, std.sys.Fs, mediaio.S
     let kept: Vec<PendingManifest> = []
     let saved_any = false
     for item in s.pending_manifests.items {
-        if item.json.is_empty() || item.json.len() > MAX_MANIFEST_BYTES || !parent_folder_exists(item.path) {
+        if item.json.is_empty() || item.json.len() > MAX_MANIFEST_BYTES || !pending_parent_available(s, item.session, item.path) {
             let dead = item.clone()
             dead.abandoned = true
             kept.push(dead)
             continue
         }
-        if (try atomic(item.path, item.json)).is_ok() {
+        if write_final_manifest_at(s, item.session, item.path, item.json) {
             clear_resolved_manifest_error(mut s, item.take)
             saved_any = true
         } else {
@@ -2155,6 +2178,7 @@ priv fn retry_final_manifests(mut s: Server) needs { Host, std.sys.Fs, mediaio.S
         }
     }
     s.pending_manifests.items = kept
+    prune_pending_pins(mut s)
     if saved_any { s.pending_manifests.backoff_ms = FINAL_MANIFEST_RETRY_MS }
     schedule_manifest_retry(mut s.pending_manifests, Host.wall())
 }

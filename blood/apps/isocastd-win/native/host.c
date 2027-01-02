@@ -177,6 +177,23 @@ uint64_t iso_wall(void) {
     GetSystemTimePreciseAsFileTime(&ft);
     return (((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime) / 10000 - 11644473600000ULL;
 }
+int32_t iso_tz_offset(int64_t unix_sec) {
+    if (unix_sec < 0 || unix_sec > 253402300799LL) return 0;
+    uint64_t ticks = ((uint64_t)unix_sec + 11644473600ULL) * 10000000ULL;
+    FILETIME uft, lft;
+    uft.dwLowDateTime = (DWORD)(ticks & 0xffffffffULL);
+    uft.dwHighDateTime = (DWORD)(ticks >> 32);
+    SYSTEMTIME ust, lst;
+    if (!FileTimeToSystemTime(&uft, &ust)) return 0;
+    if (!SystemTimeToTzSpecificLocalTime(NULL, &ust, &lst)) return 0;
+    if (!SystemTimeToFileTime(&lst, &lft)) return 0;
+    uint64_t lticks = ((uint64_t)lft.dwHighDateTime << 32) | lft.dwLowDateTime;
+    int64_t diff = (lticks >= ticks)
+        ? (int64_t)((lticks - ticks) / 10000000ULL)
+        : -(int64_t)((ticks - lticks) / 10000000ULL);
+    if (diff < -86400 || diff > 86400) return 0;
+    return (int32_t)diff;
+}
 void iso_random(uint8_t *dst, size_t n) {
     // Host.random has no failure result. Never hand a caller partial entropy.
     while (n) {
@@ -552,6 +569,30 @@ uint64_t iso_os_info(const uint8_t *name, size_t n, uint8_t *dst, size_t cap) {
     SYSTEM_INFO si;
     GetSystemInfo(&si);
     uint32_t cores = si.dwNumberOfProcessors ? (uint32_t)si.dwNumberOfProcessors : 1u;
+    if (n == 13 && memcmp(name, "keep_awake_on", 13) == 0) {
+        EXECUTION_STATE prev = SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+        bool ok = prev != 0;
+        int wrote = snprintf((char *)dst, cap, "{\"active\":%s,\"reason\":\"%s\"}",
+                             ok ? "true" : "false",
+                             ok ? "" : "Windows refused to hold the display awake.");
+        return (wrote > 0 && (size_t)wrote < cap) ? (uint64_t)wrote : 0;
+    }
+    if (n == 14 && memcmp(name, "keep_awake_off", 14) == 0) {
+        (void)SetThreadExecutionState(ES_CONTINUOUS);
+        int wrote = snprintf((char *)dst, cap, "{\"active\":false,\"reason\":\"\"}");
+        return (wrote > 0 && (size_t)wrote < cap) ? (uint64_t)wrote : 0;
+    }
+    if (n == 11 && memcmp(name, "power_state", 11) == 0) {
+        SYSTEM_POWER_STATUS sps;
+        bool bat = false, low = false;
+        if (GetSystemPowerStatus(&sps)) {
+            bat = sps.ACLineStatus == 0 && sps.BatteryFlag != 128 && sps.BatteryFlag != 255;
+            low = sps.SystemStatusFlag == 1;
+        }
+        int wrote = snprintf((char *)dst, cap, "{\"battery\":%s,\"low_power\":%s,\"throttled\":false}",
+                             bat ? "true" : "false", low ? "true" : "false");
+        return (wrote > 0 && (size_t)wrote < cap) ? (uint64_t)wrote : 0;
+    }
     if (n == 13 && memcmp(name, "process_usage", 13) == 0) {
         FILETIME cr, ex, kt, ut;
         if (!GetProcessTimes(GetCurrentProcess(), &cr, &ex, &kt, &ut)) return 0;

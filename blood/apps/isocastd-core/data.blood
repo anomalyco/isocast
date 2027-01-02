@@ -275,12 +275,15 @@ priv struct SnapRequest {
     width: u32, after: u64, until: u64, settle: u64, filter_text: bool = false,
     blocked_text: Vec<str> = [], restricted_caller: bool = false,
     data_read: Vec<str> = [],
+    expected_scene: Option<str> = .None,
 }
 
 priv struct SnapJob {
     client: u64, peer: u64, req_id_json: str, remote: bool = false, peer_key: str = "",
     caller: isocast.proto.Caller = .LocalPerson { by: "local" },
     cover_epoch: u64, target: str, request: SnapRequest,
+    checked_job: u64 = 0,
+    sink: SnapSink = .Client,
 }
 
 priv struct SnapFrame {
@@ -291,10 +294,16 @@ priv struct SnapFrame {
 
 priv struct SnapWork {
     job: SnapJob, image: SnapFrame, doc: Option<typeset.Document>, cache: str, shader: str,
+    checked_tile: bool = false,
+    sheet: Option<SheetWork> = .None,
 }
 
 priv const SNAP_REPLY_LIMIT: u64 = 33554432
-priv struct SnapReply { key: u64, epoch: u64, output: Option<ipc.Outbox> = .None, error: str = "" }
+priv struct SnapReply {
+    key: u64, epoch: u64, scene: str = "", output: Option<ipc.Outbox> = .None, png_base64: str = "", error: str = "",
+    pixels: Vec<u8> = [], width: u32 = 0, height: u32 = 0, notes: Vec<str> = [],
+    sheet_png_b64: str = "", sheet_w: u32 = 0, sheet_h: u32 = 0,
+}
 
 // The existing bridge carries a request and, after its GPU fence, a
 // single owned output. No alias of an input survives its media lease.
@@ -346,7 +355,7 @@ priv fn build_text_doc(s: Server, caller: isocast.proto.Caller, scene: str, canv
     for row in isocast.proto.items(isocast.proto.get(raw, "scenes")) {
         if isocast.proto.text(row, "id", "") != scene { continue }
         let layout = snapshot_layout(row, canvas)
-        if isocast.proto.get(layout, "items").is_array() {
+        if layout.is_object() {
             for c in setup.canvases {
                 if c.id == canvas { doc.width = c.width; doc.height = c.height; break }
             }
@@ -355,9 +364,9 @@ priv fn build_text_doc(s: Server, caller: isocast.proto.Caller, scene: str, canv
             if !isocast.proto.flag(item, "visible", true) { continue }
             let id = isocast.proto.text(item, "source", "")
             let content = text_source(sources, item)
-            if !id.is_empty() && id == s.room.source {
+            if !id.is_empty() && !s.room.overlays.is_empty() {
                 let r = isocast.proto.get(item, "rect")
-                chat_lines(mut doc, s.room, isocast.proto.dimension(r, "x", 0), isocast.proto.dimension(r, "y", 0))
+                chat_lines_for(mut doc, s.room, id, isocast.proto.dimension(r, "x", 0), isocast.proto.dimension(r, "y", 0))
             }
             if isocast.proto.text(content, "kind", "") != "text" { continue }
             let rect = isocast.proto.get(item, "rect")
@@ -424,6 +433,7 @@ priv fn cover_media_sig(setup: isocast.proto.Setup) -> str {
             }
         }
     }
+    cover_inline_image_sig_rows(setup, mut rows)
     if rows.is_empty() { return "" }
     isocast.proto.array(rows).encode()
 }
@@ -456,12 +466,13 @@ priv fn render_scene_pixels_values(setup: isocast.proto.Setup, doc: typeset.Docu
     let live = live_browsers(setup, target_view.ready_browsers, covered, epoch)
     let show_overlay = source.is_empty() && !vertical && !covered
     let eff_setup = setup.clone()
-    let lctx = LayoutCtx { values: cue_values.clone(), domain: .Cue, pre_solved: false, sized_top: false }
+    let pic_sizes = pic_sizes_for_state(setup, covered, live.view_of(), target_view.clips.view_of(), epoch)
+    let lctx = LayoutCtx { values: cue_values.clone(), file_ver: mix_layout_ver(0, pic_sizes.digest), domain: .Cue, pre_solved: false, sized_top: false, pic_sizes: pic_sizes.clone() }
     if covered {
-        let (resolved, ok, _) = solve_cover_setup(setup)
+        let (resolved, cov_trees, ok, _) = solve_cover_setup_trees_sized(setup, std.BTreeMap.new<str, str>(), pic_sizes)
         if !ok { show_overlay = false }
         eff_setup = resolved
-        lctx = LayoutCtx { values: .Null, domain: .Cover, pre_solved: true, sized_top: false }
+        lctx = LayoutCtx { values: .Null, file_ver: mix_layout_ver(0, pic_sizes.digest), domain: .Cover, pre_solved: true, sized_top: false, pre_trees: cov_trees, pic_sizes }
     }
     let gpu = Surfaces.open_gpu(cache, shader)?
     defer compositor.Compositor.close(move gpu)
@@ -562,11 +573,11 @@ priv fn build_chat_doc(s: Server, caller: isocast.proto.Caller, scene: str, canv
     let setup = s.ctl.setup
     let raw = render_setup_raw(s, caller)
     let doc = typeset.Document { width: setup.canvas.width, height: setup.canvas.height, boxes: [] }
-    if s.room.source.is_empty() { return doc }
+    if s.room.overlays.is_empty() { return doc }
     for row in isocast.proto.items(isocast.proto.get(raw, "scenes")) {
         if isocast.proto.text(row, "id", "") != scene { continue }
         let layout = snapshot_layout(row, canvas)
-        if isocast.proto.get(layout, "items").is_array() {
+        if layout.is_object() {
             for c in setup.canvases {
                 if c.id == canvas { doc.width = c.width; doc.height = c.height; break }
             }
@@ -574,9 +585,9 @@ priv fn build_chat_doc(s: Server, caller: isocast.proto.Caller, scene: str, canv
         for item in isocast.proto.items(isocast.proto.get(layout, "items")) {
             if !isocast.proto.flag(item, "visible", true) { continue }
             let id = isocast.proto.text(item, "source", "")
-            if !id.is_empty() && id == s.room.source {
+            if !id.is_empty() && !s.room.overlays.is_empty() {
                 let r = isocast.proto.get(item, "rect")
-                chat_lines(mut doc, s.room, isocast.proto.dimension(r, "x", 0), isocast.proto.dimension(r, "y", 0))
+                chat_lines_for(mut doc, s.room, id, isocast.proto.dimension(r, "x", 0), isocast.proto.dimension(r, "y", 0))
             }
         }
     }

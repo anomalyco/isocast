@@ -1,0 +1,1721 @@
+namespace isocastd_core
+
+priv const PROJECT_LEASE_FILE: str = ".isocast.lock"
+
+@derive(std.Eq)
+priv struct SkippedRoot {
+    folder: str,
+    reason: str,
+    detail: str,
+}
+
+priv struct AppendHold {
+    display: str = "",
+    canon_root: str = "",
+    canon_dir: str = "",
+    project_id: str = "",
+    take: u64 = 0,
+    leaf_is_link: bool = false,
+    dir_pin: mediaio.DirPin = mediaio.DirPin.none(),
+    root_pin: mediaio.DirPin = mediaio.DirPin.none(),
+    lease: mediaio.Lease = mediaio.Lease.none(),
+}
+
+priv struct PendingPin {
+    path: str,
+    pin: mediaio.DirPin,
+}
+
+priv struct RootState {
+    skipped: Vec<SkippedRoot> = [],
+    loaded: bool = false,
+    default_root: str = "",
+    project_canon_dir: str = "",
+    project_session: str = "",
+    project_local: bool = false,
+    project_lease: mediaio.Lease = mediaio.Lease.none(),
+    project_dir_pin: mediaio.DirPin = mediaio.DirPin.none(),
+    project_root_pin: mediaio.DirPin = mediaio.DirPin.none(),
+    append: AppendHold = AppendHold {},
+    pending_pins: Vec<PendingPin> = [],
+}
+
+priv enum RootCheck {
+    Valid { chosen: str, target: str },
+    Unmounted { chosen: str, target: str, can_create: bool },
+    Rebound { chosen: str, target: str },
+    Unapproved { chosen: str },
+}
+
+priv enum LegacyRootClass {
+    Approved { chosen: str, target: str },
+    Skipped(SkippedRoot),
+    Ignore,
+}
+
+priv struct MigratedRecordingRoots {
+    roots: Vec<str> = [],
+    bindings: Vec<RootBinding> = [],
+    skipped: Vec<SkippedRoot> = [],
+}
+
+@derive(Copy)
+priv enum LeaseOutcome {
+    Held(mediaio.Lease),
+    Busy,
+    Unsupported,
+    ReadOnly,
+    Failed(mediaio.Error),
+}
+
+priv fn is_lock_busy_err(e: mediaio.Error) -> bool {
+    if e is .Io { code } {
+        if std.os.target() is .MacOs { return code == 35 }
+        if std.os.target() is .Windows { return code == 32 || code == 33 }
+        return code == 11
+    }
+    false
+}
+
+priv fn release_lease_if_active(lease: mediaio.Lease) needs { mediaio.Storage } {
+    if lease.is_active() { mediaio.Storage.release_lease(lease) ?? () }
+}
+
+priv fn unpin_if_active(pin: mediaio.DirPin) needs { mediaio.Storage } {
+    if pin.is_active() { mediaio.Storage.unpin_dir(pin) ?? () }
+}
+
+priv fn dup_dir_pin(pin: mediaio.DirPin) -> mediaio.DirPin needs { mediaio.Storage } {
+    if !pin.is_active() { return mediaio.DirPin.none() }
+    let d = mediaio.Storage.open_pinned_dir(pin) ?? return mediaio.DirPin.none()
+    defer { mediaio.Storage.close_dir(move d) ?? () }
+    mediaio.Storage.pin_dir(d) ?? mediaio.DirPin.none()
+}
+
+priv fn try_acquire_lease(dir: mediaio.Dir) -> LeaseOutcome needs { mediaio.Storage } {
+    match try mediaio.Storage.acquire_dir_lease(dir, PROJECT_LEASE_FILE) {
+        .Ok(lease) => if lease.is_active() { .Held(lease) } else { .Unsupported },
+        .Err(e) => {
+            if is_lock_busy_err(e) { .Busy }
+            else if e is .ReadOnly { .ReadOnly }
+            else { .Failed(e) }
+        },
+    }
+}
+
+priv fn acquire_recovery_lease(dir: mediaio.Dir, label_dir: str, mut budget: RecoveryBudget) -> Option<mediaio.Lease>
+    needs { mediaio.Storage } {
+    match try_acquire_lease(dir) {
+        .Held(lease) => .Some(lease),
+        // Preserve recovery on volumes without lock support or mounted read-only.
+        .Unsupported | .ReadOnly => .Some(mediaio.Lease.none()),
+        .Busy => .None,
+        .Failed(e) => {
+            record_recovery_note(mut budget, "$label_dir: skipped recovery (cannot lock folder: ${storage_err_text(e)})")
+            .None
+        },
+    }
+}
+
+priv fn dir_has_flat_recovery_work(entries: Vec<mediaio.DirEntry>, recording_only: bool) -> bool {
+    for e in entries {
+        if !(e.kind is .File) || e.name.starts_with(".") { continue }
+        if e.name.ends_with(".session.json") { return true }
+        if !recording_only {
+            let part = e.name.rsplit_once(".") ?? continue
+            let ext = std.text.ascii_lower_str(part.after)
+            if ext is "mov" | "mp4" | "mkv" { return true }
+        }
+    }
+    false
+}
+
+// Probe listed media files while the caller already holds the directory lease
+// (or on a lockless volume where no directory lease exists).
+priv fn take_media_is_live_at(dir: mediaio.Dir, entries: Vec<mediaio.DirEntry>, files: Vec<std.json.Value>) -> bool
+    needs { mediaio.Storage } {
+    for f in files {
+        let fp = isocast.proto.text(f, "path", "")
+        if !is_plain_leaf(fp) { continue }
+        if find_entry_desc(entries, fp) is .Some(idx) && entries[idx].kind is .File {
+            match try mediaio.Storage.is_file_locked_at(dir, fp) {
+                .Ok(true) => return true,
+                .Err(.Disconnected) => return true,
+                _ => {},
+            }
+        }
+    }
+    false
+}
+
+priv fn project_media_is_live_at(dir: mediaio.Dir, takes: Vec<(str, str, u64, Vec<str>)>) -> bool
+    needs { mediaio.Storage } {
+    for t in takes {
+        for fp in t.3 {
+            if !is_plain_leaf(fp) { continue }
+            match try mediaio.Storage.is_file_locked_at(dir, fp) {
+                .Ok(true) => return true,
+                .Err(.Disconnected) => return true,
+                _ => {},
+            }
+        }
+    }
+    false
+}
+
+priv fn project_has_recording_manifest_at(dir: mediaio.Dir) -> bool needs { mediaio.Storage } {
+    let entries = mediaio.Storage.list_dir_at(dir) ?? return false
+    for e in entries {
+        if !(e.kind is .File) || e.name.starts_with(".") || !e.name.ends_with(".session.json") { continue }
+        let used = 0u64
+        let hit = false
+        let text = read_bounded_at_cap(dir, e.name, MAX_MANIFEST_BYTES, 0, mut used, mut hit) ?? continue
+        let doc = std.json.Value.parse(text) ?? continue
+        if isocast.proto.text(doc, "status", "") == "recording" { return true }
+    }
+    false
+}
+
+priv fn release_append_hold(mut s: Server) needs { mediaio.Storage } {
+    let hold = std.mem.replace(mut s.roots_state.append, AppendHold {})
+    release_lease_if_active(hold.lease)
+    unpin_if_active(hold.dir_pin)
+    unpin_if_active(hold.root_pin)
+}
+
+priv fn release_project_lease(mut s: Server) needs { mediaio.Storage } {
+    let lease = s.roots_state.project_lease
+    let dpin = s.roots_state.project_dir_pin
+    let rpin = s.roots_state.project_root_pin
+    s.roots_state.project_lease = mediaio.Lease.none()
+    s.roots_state.project_dir_pin = mediaio.DirPin.none()
+    s.roots_state.project_root_pin = mediaio.DirPin.none()
+    s.roots_state.project_canon_dir = ""
+    s.roots_state.project_session = ""
+    s.roots_state.project_local = false
+    s.demand.proj_pin = mediaio.DirPin.none()
+    s.demand.root_pin = mediaio.DirPin.none()
+    s.demand.local_record = false
+    release_lease_if_active(lease)
+    unpin_if_active(dpin)
+    unpin_if_active(rpin)
+}
+
+priv fn release_all_root_handles(mut s: Server) needs { mediaio.Storage } {
+    release_append_hold(mut s)
+    release_project_lease(mut s)
+    let pins = std.mem.replace(mut s.roots_state.pending_pins, [])
+    for pp in pins { unpin_if_active(pp.pin) }
+}
+
+priv fn adopt_restored_project_dir(mut s: Server, pin: mediaio.DirPin) needs { mediaio.Storage } {
+    if !pin.is_active() { return }
+    let old_pin = s.roots_state.project_dir_pin
+    s.roots_state.project_dir_pin = pin
+    s.demand.proj_pin = pin
+    unpin_if_active(old_pin)
+    if (try mediaio.Storage.open_pinned_dir(pin)) is .Ok(d) {
+        defer { mediaio.Storage.close_dir(move d) ?? () }
+        if try_acquire_lease(d) is .Held(next_lease) {
+            let old_lease = s.roots_state.project_lease
+            s.roots_state.project_lease = next_lease
+            release_lease_if_active(old_lease)
+        }
+    }
+}
+
+priv fn restore_project_metadata(s: Server, fallback_dir: str) -> bool needs { std.sys.Fs, mediaio.Storage } {
+    if s.roots_state.project_dir_pin.is_active() {
+        let d = mediaio.Storage.open_pinned_dir(s.roots_state.project_dir_pin) ?? return false
+        defer { mediaio.Storage.close_dir(move d) ?? () }
+        match try mediaio.Storage.write_atomic_new_at(d, ".isocast-project.json", s.project_json, 0o600) {
+            .Ok(_) | .Err(.AlreadyExists) => return true,
+            .Err(_) => return false,
+        }
+    }
+    if s.roots_state.loaded { return false }
+    let project = "$fallback_dir/.isocast-project.json"
+    if std.sys.Fs.exists(project) ?? true { return true }
+    (try atomic(project, s.project_json)).is_ok()
+}
+
+priv fn expand_root_for(home: str, os: str, raw: str) -> str {
+    let win = os == "windows"
+    if raw.starts_with("~/") || (win && raw.starts_with("~\\")) {
+        if home.is_empty() { return raw.clone() }
+        let sep = if win { "\\" } else { "/" }
+        return "$home$sep${raw[2..raw.len()]}"
+    }
+    if raw == "~" && !home.is_empty() { return home.clone() }
+    raw.clone()
+}
+
+priv fn same_exact_canonical(a: str, b: str, os: str) -> bool {
+    let win = os == "windows"
+    let .Ok(na) = try isocast.library.validate_local_path(a, win) else { return false }
+    let .Ok(nb) = try isocast.library.validate_local_path(b, win) else { return false }
+    na == nb
+}
+
+priv fn same_stat_identity(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    if (a.inode == 0 && a.inode_hi == 0) || (b.inode == 0 && b.inode_hi == 0) { return true }
+    a.dev == b.dev && a.inode == b.inode && a.inode_hi == b.inode_hi
+}
+
+priv fn has_any_symlink_component(path: str, os: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let flavor = path_flavor(os)
+    let probe = strip_win_verbatim(os, path)
+    let steps = 0u64
+    while steps < 256 {
+        steps += 1
+        if (try std.sys.Fs.lstat(probe)) is .Ok(st) && (st.kind is .Symlink) {
+            return true
+        }
+        let .Ok(parent) = try std.path.parent_in(flavor, probe) else { break }
+        if parent == probe || parent.is_empty() { break }
+        probe = parent
+    }
+    false
+}
+
+priv fn has_dangling_symlink_component(path: str, os: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let flavor = path_flavor(os)
+    let probe = strip_win_verbatim(os, path)
+    let steps = 0u64
+    while steps < 256 {
+        steps += 1
+        match try std.sys.Fs.lstat(probe) {
+            .Ok(st) => {
+                if !(st.kind is .Symlink) { return false }
+                let .Ok(raw_res) = try std.sys.Fs.resolve(probe) else { return true }
+                let res = strip_win_verbatim(os, raw_res)
+                return (try std.sys.Fs.lstat(res)).is_err()
+            },
+            .Err(e) => if !(e.kind is .NotFound) { return false },
+        }
+        let .Ok(parent) = try std.path.parent_in(flavor, probe) else { break }
+        if parent == probe || parent.is_empty() { break }
+        probe = parent
+    }
+    false
+}
+
+priv fn expected_plain_canonical(os: str, home: str, expanded: str) -> str needs { std.sys.Fs } {
+    let clean = strip_win_verbatim(os, expanded)
+    if os == "macos" {
+        if clean == "/tmp" || clean.starts_with("/tmp/") { return "/private$clean" }
+        if clean == "/var" || clean.starts_with("/var/") { return "/private$clean" }
+        if !home.is_empty() && (clean == home || clean.starts_with("$home/")) {
+            let h_exp = if home == "/tmp" || home.starts_with("/tmp/") || home == "/var" || home.starts_with("/var/") {
+                "/private$home"
+            } else { home.clone() }
+            if (try std.sys.Fs.resolve(home)) is .Ok(h_res) && same_exact_canonical(h_exp, h_res, os) {
+                let tail = clean[home.len()..clean.len()]
+                return "$h_exp$tail"
+            }
+        }
+    }
+    clean
+}
+
+// Classify a legacy or unbound recording folder without following user symlinks.
+// Plain directories and unmounted paths with non-symlink ancestors stay approved;
+// symbolic links and paths behind user symlinks are left unapproved with a clear note.
+priv fn classify_legacy_recording_root(cfg: Settings, raw: str) -> LegacyRootClass needs { std.sys.Fs } {
+    let .Some(chosen) = normalize_chosen_root(cfg.home, cfg.os, raw) else { return .Ignore }
+    let expanded = expand_root_for(cfg.home, cfg.os, raw)
+    let win = cfg.os == "windows"
+    let expected = expected_plain_canonical(cfg.os, cfg.home, expanded)
+    let .Ok(norm_exp) = try isocast.library.validate_local_path(expected, win) else { return .Ignore }
+    if is_bare_root(norm_exp, win) { return .Ignore }
+    match try std.sys.Fs.lstat(expanded) {
+        .Ok(st) => {
+            if st.kind is .Symlink {
+                return .Skipped(SkippedRoot {
+                    folder: chosen,
+                    reason: "unapproved_link",
+                    detail: "symbolic link skipped during upgrade; re-select this recording folder locally to approve it",
+                })
+            }
+            if !(st.kind is .Dir) { return .Ignore }
+            if has_any_symlink_component(expected, cfg.os) {
+                return .Skipped(SkippedRoot {
+                    folder: chosen,
+                    reason: "unapproved_link",
+                    detail: "folder reached through a symbolic link was skipped during upgrade; re-select it locally to approve it",
+                })
+            }
+            let .Ok(raw_res) = try std.sys.Fs.resolve(expanded) else { return .Ignore }
+            let resolved = strip_win_verbatim(cfg.os, raw_res)
+            let .Ok(norm_res) = try isocast.library.validate_local_path(resolved, win) else { return .Ignore }
+            if is_bare_root(norm_res, win) { return .Ignore }
+            if norm_exp != norm_res {
+                return .Skipped(SkippedRoot {
+                    folder: chosen,
+                    reason: "unapproved_link",
+                    detail: "folder reached through a symbolic link was skipped during upgrade; re-select it locally to approve it",
+                })
+            }
+            .Approved { chosen, target: expected }
+        },
+        .Err(e) => {
+            if !(e.kind is .NotFound) { return .Ignore }
+            if has_any_symlink_component(expected, cfg.os) {
+                return .Skipped(SkippedRoot {
+                    folder: chosen,
+                    reason: "unapproved_link",
+                    detail: "folder reached through a symbolic link was skipped during upgrade; re-select it locally to approve it",
+                })
+            }
+            .Approved { chosen, target: expected }
+        },
+    }
+}
+
+priv fn migrate_recording_roots_checked(
+    rec_path: str, rec_bak: str, saved_roots: std.json.Value, cfg: Settings,
+) -> MigratedRecordingRoots needs { std.sys.Fs } {
+    let out = MigratedRecordingRoots {}
+    let candidates: Vec<str> = []
+    for r in isocast.proto.strings(isocast.proto.get(saved_roots, "recording_folders")) {
+        candidates.push(r.clone())
+    }
+    let remembered = read_rust_recording_folders(rec_path) ??
+        read_rust_recording_folders(rec_bak) ?? []
+    for r in remembered { candidates.push(r.clone()) }
+    for raw in candidates {
+        match classify_legacy_recording_root(cfg, raw) {
+            .Approved { chosen, target } => {
+                if !(out.roots.any { prev => same_exact_canonical(prev, target, cfg.os) }) {
+                    out.roots.push(target.clone())
+                }
+                if (out.bindings.find_index { b => same_canonical_root(b.chosen, chosen, cfg.os) }) is .Some(i) {
+                    out.bindings[i] = RootBinding { chosen, target }
+                } else {
+                    out.bindings.push(RootBinding { chosen, target })
+                }
+            },
+            .Skipped(item) => {
+                if !(out.skipped.any { prev => same_canonical_root(prev.folder, item.folder, cfg.os) }) {
+                    out.skipped.push(item)
+                }
+            },
+            .Ignore => {},
+        }
+    }
+    while out.roots.len() > 64 { let _ = out.roots.try_remove(0) }
+    while out.bindings.len() > 64 { let _ = out.bindings.try_remove(0) }
+    while out.skipped.len() > 64 { let _ = out.skipped.try_remove(0) }
+    out
+}
+
+priv fn bind_default_recording_root(mut s: Server) needs { std.sys.Fs } {
+    s.roots_state.default_root = ""
+    if s.cfg.home.is_empty() { return }
+    let def_sub = if s.cfg.os == "macos" { "Movies/Isocast" } else { "Videos/Isocast" }
+    let def_raw = "${s.cfg.home}/$def_sub"
+    if normalize_chosen_root(s.cfg.home, s.cfg.os, def_raw) is .Some(def_chosen) {
+        if find_root_binding(s.root_bindings, def_chosen, s.cfg.os) is .Some(bound) {
+            s.roots_state.default_root = bound
+            return
+        }
+    }
+    if (try std.sys.Fs.resolve(s.cfg.home)) is .Ok(raw_home) {
+        let home_real = strip_win_verbatim(s.cfg.os, raw_home)
+        let sep = if home_real.ends_with("/") || home_real.ends_with("\\") { "" } else { "/" }
+        s.roots_state.default_root = "$home_real$sep$def_sub"
+    }
+}
+
+priv fn encode_root_bindings(bindings: Vec<RootBinding>) -> str {
+    let rows: Vec<std.json.Value> = [
+        isocast.proto.object([("chosen", isocast.proto.string(b.chosen)), ("target", isocast.proto.string(b.target))])
+        for b in bindings
+    ]
+    isocast.proto.array(rows).encode()
+}
+
+priv fn encode_skipped_roots(items: Vec<SkippedRoot>) -> str {
+    let rows: Vec<std.json.Value> = [
+        isocast.proto.object([
+            ("folder", isocast.proto.string(item.folder)),
+            ("reason", isocast.proto.string(item.reason)),
+            ("detail", isocast.proto.string(item.detail)),
+        ])
+        for item in items
+    ]
+    isocast.proto.array(rows).encode()
+}
+
+priv fn save_skipped_roots(s: Server) needs { mediaio.Storage } {
+    if s.book.dir.is_empty() { return }
+    let persisted = [item.clone() for item in s.roots_state.skipped if item.reason != "rebound"]
+    atomic("${s.book.dir}/skipped_roots.json", encode_skipped_roots(persisted)) ?? ()
+}
+
+priv fn load_skipped_roots(mut s: Server) needs { std.sys.Fs } {
+    let path = "${s.book.dir}/skipped_roots.json"
+    if !(std.sys.Fs.exists(path) ?? false) { return }
+    let text = std.sys.Fs.read_text(path) ?? "[]"
+    let rows = isocast.proto.items(std.json.Value.parse(text) ?? .Null)
+    for row in rows {
+        let folder = isocast.proto.text(row, "folder", "")
+        let reason = isocast.proto.text(row, "reason", "unapproved_link")
+        let detail = isocast.proto.text(row, "detail", "")
+        if folder.is_empty() || detail.is_empty() { continue }
+        if !(s.roots_state.skipped.any { prev => same_canonical_root(prev.folder, folder, s.cfg.os) }) {
+            s.roots_state.skipped.push(SkippedRoot { folder, reason, detail })
+        }
+    }
+}
+
+priv fn record_skipped_root(mut s: Server, folder: str, reason: str, detail: str) {
+    if folder.is_empty() { return }
+    if (s.roots_state.skipped.find_index { prev => same_canonical_root(prev.folder, folder, s.cfg.os) }) is .Some(i) {
+        s.roots_state.skipped[i] = SkippedRoot { folder: folder.clone(), reason: reason.clone(), detail: detail.clone() }
+        return
+    }
+    if s.roots_state.skipped.len() >= 32 { return }
+    s.roots_state.skipped.push(SkippedRoot { folder: folder.clone(), reason: reason.clone(), detail: detail.clone() })
+}
+
+priv fn clear_skipped_root(mut s: Server, chosen: str) needs { mediaio.Storage } {
+    let before = s.roots_state.skipped.len()
+    s.roots_state.skipped.retain { item => !same_canonical_root(item.folder, chosen, s.cfg.os) }
+    if s.roots_state.skipped.len() != before { save_skipped_roots(s) }
+}
+
+priv fn clear_rebound_root(mut s: Server, chosen: str) {
+    s.roots_state.skipped.retain { item =>
+        !(item.reason == "rebound" && same_canonical_root(item.folder, chosen, s.cfg.os))
+    }
+}
+
+priv fn root_looks_rebound(raw: str, os: str) -> bool needs { std.sys.Fs } {
+    if raw.is_empty() { return false }
+    match try std.sys.Fs.lstat(raw) {
+        .Ok(st) => {
+            if !(st.kind is .Dir) { return true }
+            if has_any_symlink_component(raw, os) { return true }
+            if (try std.sys.Fs.resolve(raw)) is .Ok(res) {
+                return !same_exact_canonical(raw, strip_win_verbatim(os, res), os)
+            }
+            true
+        },
+        .Err(e) => {
+            if !(e.kind is .NotFound) { return false }
+            has_any_symlink_component(raw, os)
+        },
+    }
+}
+
+// Validate a recording folder against the one stored (chosen -> target) binding.
+// Always returns the stored `target` (never a merely case-equivalent resolved
+// string) so strict opens reject any symlinked ancestor on case-sensitive volumes.
+priv fn resolve_bound_root(s: Server, raw: str) -> RootCheck needs { std.sys.Fs } {
+    let .Some(chosen) = normalize_chosen_root(s.cfg.home, s.cfg.os, raw) else {
+        return .Unapproved { chosen: raw.clone() }
+    }
+    let expanded = expand_home_path(s, raw)
+    let os = s.cfg.os
+    let target_opt: Option<str> = if find_root_binding(s.root_bindings, chosen, os) is .Some(t) {
+        .Some(t)
+    } else if find_stored_root(s.recording_roots, chosen, os) is .Some(st) {
+        .Some(st)
+    } else if !s.roots_state.loaded && s.recording_roots.is_empty() && s.root_bindings.is_empty() && s.roots_state.skipped.is_empty() {
+        // Isolated unit tests that construct a Server without calling load_recording_roots.
+        match classify_legacy_recording_root(s.cfg, raw) {
+            .Approved { target, .. } => .Some(target),
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+    let .Some(raw_target) = target_opt else { return .Unapproved { chosen } }
+    let target = strip_win_verbatim(os, raw_target)
+    let same_path = same_exact_canonical(chosen, target, os)
+    match try std.sys.Fs.lstat(target) {
+        .Ok(st) => {
+            if !(st.kind is .Dir) { return .Rebound { chosen, target } }
+            if has_any_symlink_component(target, os) { return .Rebound { chosen, target } }
+            let .Ok(raw_res) = try std.sys.Fs.resolve(target) else { return .Rebound { chosen, target } }
+            let res = strip_win_verbatim(os, raw_res)
+            if !same_exact_canonical(target, res, os) { return .Rebound { chosen, target } }
+            if !same_path {
+                if (try std.sys.Fs.lstat(expanded)).is_err() {
+                    return .Rebound { chosen, target }
+                }
+                let .Ok(raw_chosen_res) = try std.sys.Fs.resolve(expanded) else {
+                    return .Rebound { chosen, target }
+                }
+                let chosen_res = strip_win_verbatim(os, raw_chosen_res)
+                if !same_canonical_root(chosen_res, target, os) {
+                    return .Rebound { chosen, target }
+                }
+                let .Ok(cst) = try std.sys.Fs.lstat(chosen_res) else {
+                    return .Rebound { chosen, target }
+                }
+                if !(cst.kind is .Dir) || !same_stat_identity(st, cst) {
+                    return .Rebound { chosen, target }
+                }
+            }
+            .Valid { chosen, target }
+        },
+        .Err(e) => {
+            if !(e.kind is .NotFound) { return .Unmounted { chosen, target, can_create: false } }
+            if has_any_symlink_component(target, os) { return .Rebound { chosen, target } }
+            if same_path {
+                return .Unmounted { chosen, target, can_create: true }
+            }
+            // A linked removable drive whose target is offline may fail to resolve
+            // while absent; treat it as unmounted (not rebound) without creating dirs.
+            let .Ok(raw_chosen_res) = try std.sys.Fs.resolve(expanded) else {
+                return .Unmounted { chosen, target, can_create: false }
+            }
+            let chosen_res = strip_win_verbatim(os, raw_chosen_res)
+            if !same_canonical_root(chosen_res, target, os) {
+                return .Rebound { chosen, target }
+            }
+            if has_dangling_symlink_component(expanded, os) {
+                return .Unmounted { chosen, target, can_create: false }
+            }
+            .Unmounted { chosen, target, can_create: true }
+        },
+    }
+}
+
+priv fn skipped_root_message(check: RootCheck) -> str {
+    match check {
+        .Rebound { chosen, .. } => "recording.folder ($chosen): changed target or became a symbolic link since approval; re-select it locally to approve the new location",
+        .Unapproved { chosen } => "recording.folder ($chosen): not approved (skipped symbolic link or unapproved folder); re-select it locally to approve it",
+        .Unmounted { chosen, .. } => "recording.folder ($chosen): folder is unavailable (check whether the drive is connected)",
+        .Valid { .. } => "",
+    }
+}
+
+// Open an existing canonical directory strictly (no symlinks anywhere), or create
+// missing leaf components relative to the deepest existing verified ancestor.
+priv fn open_existing_ancestor_strict(canon_path: str, os: str, mut tail: Vec<str>) -> mediaio.Dir
+    needs { std.sys.Fs, mediaio.Storage } fails { Fault } {
+    let flavor = path_flavor(os)
+    let probe = canon_path.clone()
+    let steps = 0u64
+    while steps < 256 {
+        steps += 1
+        let leaf = std.path.file_name_in(flavor, probe) ?? fail fault("recording.folder: invalid directory path")
+        if leaf.is_empty() || leaf == "." || leaf == ".." { fail fault("recording.folder: invalid directory path") }
+        let parent = std.path.parent_in(flavor, probe) ?? fail fault("recording.folder: invalid parent directory")
+        if parent == probe || parent.is_empty() { fail fault("recording.folder: cannot open root directory") }
+        tail.push(leaf.clone())
+        probe = parent
+        match try mediaio.Storage.open_dir_strict(probe) {
+            .Ok(d) => return move d,
+            .Err(.IsSymlink) => fail fault("recording.folder: symbolic link encountered in parent path"),
+            .Err(.NotFound) => {
+                if (try std.sys.Fs.lstat(probe)) is .Ok(st) && (st.kind is .Symlink) {
+                    fail fault("recording.folder: symbolic link encountered in parent path")
+                }
+            },
+            .Err(_) => fail fault("recording.folder: cannot open parent directory"),
+        }
+    }
+    fail fault("recording.folder: cannot create directory")
+}
+
+priv fn ensure_dir_strict(canon_path: str, os: str) -> mediaio.Dir needs { std.sys.Fs, mediaio.Storage } fails { Fault } {
+    match try mediaio.Storage.open_dir_strict(canon_path) {
+        .Ok(d) => return move d,
+        .Err(.IsSymlink) => fail fault("recording.folder: symbolic link encountered in recording path"),
+        .Err(.NotFound) => {},
+        .Err(_) => fail fault("recording.folder: cannot open directory"),
+    }
+    let tail: Vec<str> = []
+    let cur = open_existing_ancestor_strict(canon_path, os, mut tail)?
+    let i = tail.len()
+    while i > 0 {
+        i -= 1
+        let comp = tail[i]
+        let next = match try mediaio.Storage.create_sub_dir_at(cur, comp, 0o700) {
+            .Ok(d) => move d,
+            .Err(.AlreadyExists) => {
+                match try mediaio.Storage.open_sub_dir(cur, comp) {
+                    .Ok(d) => move d,
+                    .Err(e) => {
+                        mediaio.Storage.close_dir(move cur) ?? ()
+                        if e is .IsSymlink { fail fault("recording.folder: symbolic link encountered in recording path") }
+                        fail fault("recording.folder: cannot open created directory")
+                    },
+                }
+            },
+            .Err(_) => {
+                mediaio.Storage.close_dir(move cur) ?? ()
+                fail fault("recording.folder: cannot create directory")
+            },
+        }
+        mediaio.Storage.close_dir(move cur) ?? ()
+        cur = move next
+    }
+    move cur
+}
+
+// A locally configured folder that cannot hold a recording-root binding (a bare
+// drive root such as E:\, or a Windows mapped drive resolving to a UNC path).
+// Kept separate from recording_roots/root_bindings so plugins and exports never
+// receive a grant for it.
+priv fn is_unbindable_local_root(s: Server, raw: str) -> bool needs { std.sys.Fs } {
+    if raw.is_empty() { return false }
+    let expanded = strip_win_verbatim(s.cfg.os, expand_home_path(s, raw))
+    let win = s.cfg.os == "windows"
+    let .Ok(norm) = try isocast.library.validate_local_path(expanded, win) else { return false }
+    if is_bare_root(norm, win) { return true }
+    if win && !has_any_symlink_component(expanded, s.cfg.os) {
+        if (try std.sys.Fs.resolve(expanded)) is .Ok(raw_res) {
+            let res = strip_win_verbatim(s.cfg.os, raw_res)
+            if (res.starts_with("\\\\") || res.starts_with("//")) &&
+                (try isocast.library.validate_local_path(res, true)).is_err() { return true }
+        }
+    }
+    false
+}
+
+// Return the resolved directory path when an existing folder denies listing
+// (e.g. a write/traverse-only drop folder) so local-person create/replay can
+// keep using the prior pathname path without opening the parent for reading.
+priv fn is_local_unlistable_dir(s: Server, dir: str) -> Option<str> needs { std.sys.Fs, mediaio.Storage } {
+    if dir.is_empty() { return .None }
+    let expanded = expand_home_path(s, dir)
+    let raw_res = std.sys.Fs.resolve(expanded) ?? canonical_root_path(expanded)
+    let canon = strip_win_verbatim(s.cfg.os, raw_res)
+    let .Ok(st) = try std.sys.Fs.lstat(canon) else { return .None }
+    if !(st.kind is .Dir) { return .None }
+    match try mediaio.Storage.open_dir(expanded, false) {
+        .Ok(d) => { mediaio.Storage.close_dir(move d) ?? (); .None },
+        .Err(.PermissionDenied) | .Err(.NotPermitted) => .Some(canon),
+        .Err(_) => .None,
+    }
+}
+
+priv fn startup_recover_and_probe(mut s: Server) needs { std.sys.Fs, mediaio.Storage, Host, std.sys.Stdio } {
+    let scanned: Vec<str> = []
+    let budget = RecoveryBudget {}
+    let probed = false
+    let active = s.ctl.setup.recording.folder.clone()
+    if !active.is_empty() {
+        match resolve_bound_root(s, active) {
+            .Valid { chosen, target } => {
+                match try mediaio.Storage.open_dir_strict(target) {
+                    .Ok(handle) => {
+                        defer { mediaio.Storage.close_dir(move handle) ?? () }
+                        clear_rebound_root(mut s, chosen)
+                        if (try mediaio.Storage.probe_volume_at(handle, active)) is .Ok(v) {
+                            s.net.volume = active.clone()
+                            s.net.free = .Some(v.avail_bytes)
+                            probed = true
+                        }
+                        scanned.push(target.clone())
+                        recover_dir_at(mut s.ctl, handle, active, true, false, mut budget)
+                    },
+                    .Err(.IsSymlink) => {
+                        let detail = "changed target or became a symbolic link since approval; skipped at startup until re-selected locally"
+                        record_skipped_root(mut s, active, "rebound", detail)
+                        std.sys.Stdio.eprintln("isocastd: recording root skipped ($active): $detail")
+                    },
+                    .Err(_) => {},
+                }
+            },
+            .Rebound { chosen, .. } => {
+                let detail = "changed target or became a symbolic link since approval; skipped at startup until re-selected locally"
+                record_skipped_root(mut s, chosen, "rebound", detail)
+                std.sys.Stdio.eprintln("isocastd: recording root skipped ($chosen): $detail")
+            },
+            .Unapproved { chosen } => {
+                if is_unbindable_local_root(s, active) {
+                    let expanded = expand_home_path(s, active)
+                    if (try mediaio.Storage.open_dir(expanded, true)) is .Ok(handle) {
+                        defer { mediaio.Storage.close_dir(move handle) ?? () }
+                        if (try mediaio.Storage.probe_volume_at(handle, active)) is .Ok(v) {
+                            s.net.volume = active.clone()
+                            s.net.free = .Some(v.avail_bytes)
+                            probed = true
+                        }
+                        recover_dir_at(mut s.ctl, handle, active, true, false, mut budget)
+                    }
+                } else {
+                    let detail = "not approved (symbolic link or unapproved folder); skipped at startup until re-selected locally"
+                    record_skipped_root(mut s, chosen, "unapproved_link", detail)
+                    std.sys.Stdio.eprintln("isocastd: recording root skipped ($chosen): $detail")
+                }
+            },
+            .Unmounted { .. } => {},
+        }
+    }
+    if !probed {
+        cache_volume(mut s.net, s.book.dir.clone())
+    }
+    for r in s.recording_roots {
+        if r.is_empty() { continue }
+        if validated_approved_root(r, s.cfg.os) is .Some(valid) {
+            if (scanned.any { prev => same_exact_canonical(prev, valid, s.cfg.os) }) { continue }
+            match try mediaio.Storage.open_dir_strict(valid) {
+                .Ok(handle) => {
+                    defer { mediaio.Storage.close_dir(move handle) ?? () }
+                    clear_rebound_root(mut s, r)
+                    scanned.push(valid.clone())
+                    recover_dir_at(mut s.ctl, handle, valid, true, false, mut budget)
+                },
+                .Err(.IsSymlink) => {
+                    let detail = "changed target or became a symbolic link since approval; skipped at startup until re-selected locally"
+                    record_skipped_root(mut s, r, "rebound", detail)
+                    std.sys.Stdio.eprintln("isocastd: recording root skipped ($r): $detail")
+                },
+                .Err(_) => {},
+            }
+        } else if root_looks_rebound(r, s.cfg.os) {
+            let detail = "changed target or became a symbolic link since approval; skipped at startup until re-selected locally"
+            record_skipped_root(mut s, r, "rebound", detail)
+            std.sys.Stdio.eprintln("isocastd: recording root skipped ($r): $detail")
+        }
+    }
+    for note in budget.notes {
+        std.sys.Stdio.eprintln("isocastd: recovery: $note")
+    }
+    sort_interrupted(mut s.ctl)
+}
+
+priv fn projects_checked(
+    mut s: Server, caller: isocast.proto.Caller, mut out: isocast.control.Outcome, method: str, p: std.json.Value,
+) -> std.json.Value needs { std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    let rename = method == "rename_project"
+    let root = s.ctl.setup.recording.folder
+    let person = caller is .LocalPerson { .. }
+    let check = resolve_bound_root(s, root)
+    match check {
+        .Valid { chosen, target } => {
+            match try mediaio.Storage.open_dir_strict(target) {
+                .Ok(root_dir) => {
+                    defer { mediaio.Storage.close_dir(move root_dir) ?? () }
+                    clear_rebound_root(mut s, chosen)
+                    projects_in_dir(s.ctl, root_dir, root, person, mut out, method, p, MAX_TOTAL_METADATA_BYTES)?
+                },
+                .Err(.IsSymlink) => {
+                    let msg = "recording.folder ($root): changed target or became a symbolic link since approval; re-select it locally to approve the new location"
+                    record_skipped_root(mut s, root, "rebound", "changed target or became a symbolic link since approval; re-select it locally to approve the new location")
+                    if rename || !person { fail isocast.proto.denied(msg) }
+                    isocast.proto.object([("projects", isocast.proto.array([])), ("warnings", isocast.proto.array([isocast.proto.string(msg)]))])
+                },
+                .Err(e) => {
+                    if person && !(e is .NotFound) {
+                        if (try mediaio.Storage.open_dir(target, true)) is .Ok(root_dir) {
+                            defer { mediaio.Storage.close_dir(move root_dir) ?? () }
+                            return projects_in_dir(s.ctl, root_dir, root, true, mut out, method, p, MAX_TOTAL_METADATA_BYTES)?
+                        }
+                    }
+                    if rename { fail isocast.proto.invalid("project: unknown id") }
+                    isocast.proto.object([("projects", isocast.proto.array([]))])
+                },
+            }
+        },
+        .Rebound { chosen, .. } => {
+            let msg = skipped_root_message(check)
+            record_skipped_root(mut s, chosen, "rebound", "changed target or became a symbolic link since approval; re-select it locally to approve the new location")
+            if rename || !person { fail isocast.proto.denied(msg) }
+            isocast.proto.object([("projects", isocast.proto.array([])), ("warnings", isocast.proto.array([isocast.proto.string(msg)]))])
+        },
+        .Unapproved { chosen } => {
+            if is_unbindable_local_root(s, root) {
+                if !person { fail isocast.proto.denied(skipped_root_message(check)) }
+                let expanded = expand_home_path(s, root)
+                if (try mediaio.Storage.open_dir(expanded, true)) is .Ok(root_dir) {
+                    defer { mediaio.Storage.close_dir(move root_dir) ?? () }
+                    return projects_in_dir(s.ctl, root_dir, root, true, mut out, method, p, MAX_TOTAL_METADATA_BYTES)?
+                }
+                if rename { fail isocast.proto.invalid("project: unknown id") }
+                return isocast.proto.object([("projects", isocast.proto.array([]))])
+            }
+            let msg = skipped_root_message(check)
+            record_skipped_root(mut s, chosen, "unapproved_link", "not approved (skipped symbolic link or unapproved folder); re-select it locally to approve it")
+            if rename || !person { fail isocast.proto.denied(msg) }
+            isocast.proto.object([("projects", isocast.proto.array([])), ("warnings", isocast.proto.array([isocast.proto.string(msg)]))])
+        },
+        .Unmounted { .. } => {
+            if rename { fail isocast.proto.invalid("project: unknown id") }
+            isocast.proto.object([("projects", isocast.proto.array([]))])
+        },
+    }
+}
+
+priv struct ProjectRename {
+    old_leaf: str,
+    project_id: str,
+    prefix: str,
+    new_name: str,
+    allow_fallback: bool = false,
+}
+
+priv fn rename_project_dir_at(
+    root_dir: mediaio.Dir, proj_dir: mediaio.Dir, req: ProjectRename,
+    takes: Vec<(str, str, u64, Vec<str>)>,
+) -> str needs { mediaio.Storage } fails { isocast.proto.RpcError } {
+    let old_leaf = req.old_leaf
+    let project_id = req.project_id
+    let prefix = req.prefix
+    let new_name = req.new_name
+    if has_separator(prefix) || prefix.contains("..") || prefix.contains("\0") {
+        fail isocast.proto.invalid("project: invalid folder prefix")
+    }
+    if has_separator(new_name) || new_name.contains("..") || new_name.contains("\0") {
+        fail isocast.proto.invalid("name: invalid project name")
+    }
+    let held = match try_acquire_lease(proj_dir) {
+        .Held(lease) => lease,
+        .Unsupported => mediaio.Lease.none(),
+        .Busy => fail isocast.proto.RpcError { code: isocast.proto.WRONG_STATE, message: "project: stop recording before renaming" },
+        .ReadOnly => fail isocast.proto.invalid("project: read-only volume"),
+        .Failed(e) => fail isocast.proto.invalid("project: cannot lock folder (${storage_err_text(e)})"),
+    }
+    defer release_lease_if_active(held)
+    if project_media_is_live_at(proj_dir, takes) || project_has_recording_manifest_at(proj_dir) {
+        fail isocast.proto.RpcError { code: isocast.proto.WRONG_STATE, message: "project: stop recording before renaming" }
+    }
+    // Recheck the pinned project directory still carries this exact project id before moving.
+    let rechecked = project_info_at(proj_dir)
+    if isocast.proto.text(rechecked, "id", "") != project_id {
+        fail isocast.proto.invalid("project: project metadata changed during rename")
+    }
+    // NTFS refuses renaming a directory while any child file handle is open,
+    // including our own lock file; release it here so the move can proceed and
+    // rely on the kernel to reject the rename if another writer opens a file.
+    if std.os.target() is .Windows {
+        release_lease_if_active(held)
+        held = mediaio.Lease.none()
+    }
+    let suffix = 1u64
+    while suffix <= 1000 {
+        let cand = if suffix == 1 { "$prefix$new_name" } else { "$prefix$new_name $suffix" }
+        if cand == old_leaf { return cand }
+        match try mediaio.Storage.rename_dir_at(root_dir, proj_dir, old_leaf, cand, req.allow_fallback) {
+            .Ok(_) => return cand,
+            .Err(.AlreadyExists) => { suffix += 1 },
+            .Err(e) => {
+                if std.os.target() is .Windows && (e is .PermissionDenied || is_lock_busy_err(e)) &&
+                    (mediaio.Storage.is_file_locked_at(proj_dir, PROJECT_LEASE_FILE) ?? false) {
+                    fail isocast.proto.RpcError { code: isocast.proto.WRONG_STATE, message: "project: stop recording before renaming" }
+                }
+                fail isocast.proto.invalid("project: cannot rename directory")
+            },
+        }
+    }
+    fail isocast.proto.invalid("project: cannot find unused destination name")
+}
+
+// Resolve and pin an explicitly chosen local project folder (including a symlink
+// to a project), acquiring its exclusive lease before selecting the next take.
+// The lease and pinned handle stay held in `s.roots_state.append` until
+// `start_project_dir` consumes them or the request's defer releases them.
+priv fn prepare_append_project(mut s: Server, target: str) -> Option<(str, str, u64)>
+    needs { std.sys.Fs, mediaio.Storage } fails { Fault } {
+    release_append_hold(mut s)
+    let expanded = expand_home_path(s, target)
+    let leaf_is_link = (try std.sys.Fs.lstat(expanded)) is .Ok(lst) && (lst.kind is .Symlink)
+    let raw_res = std.sys.Fs.resolve(expanded) ?? canonical_root_path(expanded)
+    let canon_proj = strip_win_verbatim(s.cfg.os, raw_res)
+    let .Ok(st) = try std.sys.Fs.lstat(canon_proj) else { return .None }
+    if !(st.kind is .Dir) { return .None }
+    let handle = match try mediaio.Storage.open_dir_strict(canon_proj) {
+        .Ok(d) => move d,
+        .Err(_) => mediaio.Storage.open_dir(expanded, false) ?? return .None,
+    }
+    defer { mediaio.Storage.close_dir(move handle) ?? () }
+    let project = isocast.proto.text(project_info_at(handle), "id", "")
+    if project.is_empty() { return .None }
+    let lease = match try_acquire_lease(handle) {
+        .Held(l) => l,
+        .Unsupported => mediaio.Lease.none(),
+        .Busy => fail fault("folder: another recording is active in this project"),
+        .ReadOnly => fail fault("folder: read-only volume"),
+        .Failed(e) => fail fault("folder: cannot lock project (${storage_err_text(e)})"),
+    }
+    let entries = match try mediaio.Storage.list_dir_at(handle) {
+        .Ok(list) => list,
+        .Err(_) => {
+            release_lease_if_active(lease)
+            fail fault("folder: cannot enumerate project")
+        },
+    }
+    // Take one created this project, even if its manifest was removed.
+    let take = 2u64
+    for file in entries {
+        let rest = file.name.strip_prefix("take-") ?? continue
+        let n = std.num.parse_u64(rest.split("-")[0].split(".")[0]) ?? continue
+        if n >= take { take = n.saturating_add(1) }
+    }
+    if take == std.u64.MAX {
+        release_lease_if_active(lease)
+        fail fault("folder: take number exhausted")
+    }
+    let dir_pin = match try mediaio.Storage.pin_dir(handle) {
+        .Ok(pin) => pin,
+        .Err(_) => {
+            release_lease_if_active(lease)
+            fail fault("folder: cannot pin project directory")
+        },
+    }
+    let flavor = std.path.host_flavor()
+    let canon_root = std.path.parent_in(flavor, canon_proj) ?? ""
+    let root_pin = mediaio.DirPin.none()
+    if !canon_root.is_empty() {
+        match try mediaio.Storage.open_dir_strict(canon_root) {
+            .Ok(rd) => {
+                root_pin = mediaio.Storage.pin_dir(rd) ?? mediaio.DirPin.none()
+                mediaio.Storage.close_dir(move rd) ?? ()
+            },
+            .Err(_) => {
+                if (try mediaio.Storage.open_dir(canon_root, false)) is .Ok(rd) {
+                    root_pin = mediaio.Storage.pin_dir(rd) ?? mediaio.DirPin.none()
+                    mediaio.Storage.close_dir(move rd) ?? ()
+                }
+            },
+        }
+    }
+    s.roots_state.append = AppendHold {
+        display: target.clone(),
+        canon_root,
+        canon_dir: canon_proj,
+        project_id: project.clone(),
+        take,
+        leaf_is_link,
+        dir_pin,
+        root_pin,
+        lease,
+    }
+    .Some((target.clone(), project, take))
+}
+
+priv fn append_matches(s: Server, manifest: isocast.proto.Manifest) -> bool {
+    manifest.take_index > 1 &&
+        s.roots_state.append.dir_pin.is_active() &&
+        s.roots_state.append.display == manifest.folder &&
+        s.roots_state.append.project_id == manifest.session
+}
+
+// Resolve and open the recording root for start/replay. Restricted callers must
+// match the stored binding strictly; local-person actions may establish or
+// re-approve a moved folder and fall back to ordinary opens when strict handling
+// would block a legitimate local volume.
+priv fn open_start_root_handle(
+    mut s: Server, person: bool, dir: str, allow_create: bool,
+) -> (str, mediaio.Dir) needs { std.sys.Fs, mediaio.Storage } fails { Fault } {
+    if dir.is_empty() { fail fault("recording.folder is required") }
+    if !person {
+        let check = resolve_bound_root(s, dir)
+        match check {
+            .Valid { chosen, target } => {
+                match try mediaio.Storage.open_dir_strict(target) {
+                    .Ok(handle) => {
+                        clear_rebound_root(mut s, chosen)
+                        return (target.clone(), move handle)
+                    },
+                    .Err(.IsSymlink) => {
+                        record_skipped_root(mut s, dir, "rebound", "changed target or became a symbolic link since approval; re-select it locally to approve the new location")
+                        fail fault("recording.folder ($dir): changed target or became a symbolic link since approval; re-select it locally to approve the new location")
+                    },
+                    .Err(_) => fail fault("recording.folder: cannot open directory"),
+                }
+            },
+            .Unmounted { target, can_create, .. } => {
+                if !allow_create || !can_create {
+                    fail fault(skipped_root_message(check))
+                }
+                let handle = ensure_dir_strict(target, s.cfg.os)?
+                return (target.clone(), move handle)
+            },
+            .Rebound { chosen, .. } => {
+                record_skipped_root(mut s, chosen, "rebound", "changed target or became a symbolic link since approval; re-select it locally to approve the new location")
+                fail fault(skipped_root_message(check))
+            },
+            .Unapproved { chosen } => {
+                record_skipped_root(mut s, chosen, "unapproved_link", "not approved (skipped symbolic link or unapproved folder); re-select it locally to approve it")
+                fail fault(skipped_root_message(check))
+            },
+        }
+    }
+    if resolve_bound_root(s, dir) is .Valid { chosen, target } {
+        if (try mediaio.Storage.open_dir_strict(target)) is .Ok(handle) {
+            clear_rebound_root(mut s, chosen)
+            return (target.clone(), move handle)
+        }
+    }
+    let expanded = expand_home_path(s, dir)
+    let raw_res = std.sys.Fs.resolve(expanded) ?? canonical_root_path(expanded)
+    let canon = strip_win_verbatim(s.cfg.os, raw_res)
+    if (try std.sys.Fs.lstat(canon)) is .Ok(st) {
+        if !(st.kind is .Dir) { fail fault("recording.folder: expected a directory") }
+        match try mediaio.Storage.open_dir_strict(canon) {
+            .Ok(handle) => return (canon, move handle),
+            .Err(_) => {
+                let handle = mediaio.Storage.open_dir(expanded, false) ?? fail fault("recording.folder: cannot open directory")
+                return (canon, move handle)
+            },
+        }
+    }
+    if !allow_create { fail fault("recording.folder: directory not found") }
+    if (try std.sys.Fs.lstat(expanded)) is .Ok(st) && (st.kind is .Symlink) {
+        fail fault("recording.folder: symbolic link target is unavailable")
+    }
+    match try ensure_dir_strict(canon, s.cfg.os) {
+        .Ok(handle) => (canon, move handle),
+        .Err(_) => {
+            std.sys.Fs.make_dir_all(expanded) ?? fail fault("recording.folder: cannot create directory")
+            let handle = mediaio.Storage.open_dir(expanded, false) ?? fail fault("recording.folder: cannot open directory")
+            (canon, move handle)
+        },
+    }
+}
+
+priv fn open_replay_root_handle(
+    mut s: Server, person: bool, dir: str,
+) -> (str, mediaio.Dir) needs { std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    if !person {
+        let check = resolve_bound_root(s, dir)
+        if check is .Rebound { chosen, .. } {
+            record_skipped_root(mut s, chosen, "rebound", "changed target or became a symbolic link since approval; re-select it locally to approve the new location")
+            fail isocast.proto.denied(skipped_root_message(check))
+        }
+        if check is .Unapproved { chosen } {
+            record_skipped_root(mut s, chosen, "unapproved_link", "not approved (skipped symbolic link or unapproved folder); re-select it locally to approve it")
+            fail isocast.proto.denied(skipped_root_message(check))
+        }
+    }
+    open_start_root_handle(mut s, person, dir, true) catch { e => {
+        if !person && e.message.contains("changed target") { fail isocast.proto.denied(e.message) }
+        fail isocast.proto.invalid(e.message)
+    } }
+}
+
+priv fn check_preflight_space(setup: isocast.proto.Setup, manifest: isocast.proto.Manifest, vol: mediaio.VolumeInfo, seconds: f64)
+    -> f64 fails { Fault } {
+    if vol.is_read_only { fail fault("recording.folder: read-only volume") }
+    let r = isocast.proto.get(setup.raw, "recording")
+    let floor = isocast.proto.get(r, "keep_free_gb").as_f64() ?? 1.0
+    if floor < 0.0 { fail fault("recording.keep_free_gb: expected a nonnegative number") }
+    let rate = recording_rate(setup, manifest)
+    let headroom = std.num.max(524288.0, std.num.min(floor * 1e9 * 0.1, rate * 5.0))
+    let reserve = floor * 1e9 + headroom
+    if vol.avail_bytes.to_f64() < reserve + std.num.max(16777216.0, seconds * rate) {
+        fail fault("recording.keep_free_gb: insufficient space to finish the requested recording and retain the reserve")
+    }
+    reserve
+}
+
+priv fn preflight_validated(
+    mut s: Server, person: bool, setup: isocast.proto.Setup,
+    dir: str, manifest: isocast.proto.Manifest, seconds: f64,
+) -> f64 needs { std.sys.Fs, mediaio.Storage, Host } fails { Fault } {
+    if person && append_matches(s, manifest) {
+        let proj_dir = mediaio.Storage.open_pinned_dir(s.roots_state.append.dir_pin)
+            ?? fail fault("recording.folder: cannot open project directory")
+        defer { mediaio.Storage.close_dir(move proj_dir) ?? () }
+        let vol = match try mediaio.Storage.probe_volume_at(proj_dir, manifest.folder) {
+            .Ok(v) => v,
+            .Err(_) => mediaio.Storage.probe_volume(s.roots_state.append.canon_dir)
+                ?? fail fault("recording.folder: cannot probe volume"),
+        }
+        let reserve = check_preflight_space(setup, manifest, vol, seconds)?
+        let budget = RecoveryBudget {}
+        // Recover any earlier interrupted take inside this already-leased project.
+        recover_dir_entries_at(mut s.ctl, proj_dir, manifest.folder, false, true, mut budget)
+        if s.roots_state.append.root_pin.is_active() {
+            if (try mediaio.Storage.open_pinned_dir(s.roots_state.append.root_pin)) is .Ok(root_dir) {
+                defer { mediaio.Storage.close_dir(move root_dir) ?? () }
+                recover_dir_at(mut s.ctl, root_dir, s.roots_state.append.canon_root, true, true, mut budget)
+            }
+        }
+        sort_interrupted(mut s.ctl)
+        return reserve
+    }
+    let root_dir = match try open_start_root_handle(mut s, person, dir, true) {
+        .Ok((_, d)) => move d,
+        .Err(e) => {
+            if person && is_local_unlistable_dir(s, dir) is .Some(canon) {
+                let vol = mediaio.Storage.probe_volume(dir) ?? mediaio.Storage.probe_volume(canon)
+                    ?? fail fault("recording.folder: cannot probe volume")
+                return check_preflight_space(setup, manifest, vol, seconds)?
+            }
+            fail e
+        },
+    }
+    defer { mediaio.Storage.close_dir(move root_dir) ?? () }
+    let vol = match try mediaio.Storage.probe_volume_at(root_dir, dir) {
+        .Ok(v) => v,
+        .Err(_) => {
+            if !person { fail fault("recording.folder: cannot probe volume") }
+            mediaio.Storage.probe_volume(dir) ?? fail fault("recording.folder: cannot probe volume")
+        },
+    }
+    let reserve = check_preflight_space(setup, manifest, vol, seconds)?
+    let budget = RecoveryBudget {}
+    recover_dir_at(mut s.ctl, root_dir, dir, true, true, mut budget)
+    sort_interrupted(mut s.ctl)
+    reserve
+}
+
+priv fn start_project_dir(
+    mut s: Server, manifest: isocast.proto.Manifest, local_person: bool,
+) -> (str, str) needs { std.sys.Fs, mediaio.Storage } fails { Fault } {
+    let display_dir = manifest.folder
+    if display_dir.len() >= 1024 { fail fault("recording folder too long") }
+    let flavor = std.path.host_flavor()
+    if local_person && append_matches(s, manifest) {
+        let hold = std.mem.replace(mut s.roots_state.append, AppendHold {})
+        if hold.canon_dir.len() >= 1024 {
+            release_lease_if_active(hold.lease)
+            unpin_if_active(hold.dir_pin)
+            unpin_if_active(hold.root_pin)
+            fail fault("recording folder too long")
+        }
+        let proj_dir = match try mediaio.Storage.open_pinned_dir(hold.dir_pin) {
+            .Ok(d) => move d,
+            .Err(_) => {
+                release_lease_if_active(hold.lease)
+                unpin_if_active(hold.dir_pin)
+                unpin_if_active(hold.root_pin)
+                fail fault("open project folder: $display_dir")
+            },
+        }
+        defer { mediaio.Storage.close_dir(move proj_dir) ?? () }
+        release_project_lease(mut s)
+        s.roots_state.project_lease = hold.lease
+        s.roots_state.project_dir_pin = hold.dir_pin
+        s.roots_state.project_root_pin = hold.root_pin
+        s.roots_state.project_canon_dir = hold.canon_dir.clone()
+        s.roots_state.project_session = manifest.session.clone()
+        s.roots_state.project_local = true
+        s.demand.proj_pin = hold.dir_pin
+        s.demand.root_pin = hold.root_pin
+        s.demand.local_record = true
+        s.project_path = hold.canon_dir.clone()
+        s.project_root = hold.canon_root.clone()
+        if !hold.canon_root.is_empty() {
+            let bind_chosen = if hold.leaf_is_link {
+                hold.canon_root.clone()
+            } else {
+                std.path.parent_in(flavor, display_dir) ?? hold.canon_root.clone()
+            }
+            approve_recording_root_target(mut s, bind_chosen, hold.canon_root)
+        }
+        s.plan.roots_dirty = true
+        s.project_json = project_info_at(proj_dir).encode()
+        return (hold.canon_root, hold.canon_dir)
+    }
+    release_append_hold(mut s)
+    let display_root = std.path.parent_in(flavor, display_dir) ?? fail fault("invalid recording folder")
+    let proj_leaf = std.path.file_name_in(flavor, display_dir) ?? fail fault("invalid project folder")
+    if proj_leaf.is_empty() || proj_leaf == "." || proj_leaf == ".." || has_separator(proj_leaf) {
+        fail fault("invalid project folder")
+    }
+    let (canon_root, root_pin, canon_dir, proj_dir) = match try open_start_root_handle(mut s, local_person, display_root, true) {
+        .Ok((cr, root_dir)) => {
+            defer { mediaio.Storage.close_dir(move root_dir) ?? () }
+            let cd = if cr.ends_with("/") || cr.ends_with("\\") { "$cr$proj_leaf" } else { "$cr/$proj_leaf" }
+            if cd.len() >= 1024 { fail fault("recording folder too long") }
+            let pd = if manifest.take_index == 1 {
+                if (try std.sys.Fs.lstat(cd)).is_ok() {
+                    fail fault("create project folder: $display_dir")
+                }
+                mediaio.Storage.create_sub_dir_at(root_dir, proj_leaf, 0o700) ?? fail fault("create project folder: $display_dir")
+            } else {
+                mediaio.Storage.open_sub_dir(root_dir, proj_leaf) ?? fail fault("open project folder: $display_dir")
+            }
+            let rp = mediaio.Storage.pin_dir(root_dir) ?? mediaio.DirPin.none()
+            (cr, rp, cd, move pd)
+        },
+        .Err(e) => {
+            if !local_person { fail e }
+            let .Some(cr) = is_local_unlistable_dir(s, display_root) else { fail e }
+            let cd = if cr.ends_with("/") || cr.ends_with("\\") { "$cr$proj_leaf" } else { "$cr/$proj_leaf" }
+            if cd.len() >= 1024 { fail fault("recording folder too long") }
+            if manifest.take_index == 1 {
+                std.sys.Fs.create_dir_mode(cd, 0o700) ?? fail fault("create project folder: $display_dir")
+            }
+            let pd = mediaio.Storage.open_dir(cd, true) ?? fail fault("open project folder: $display_dir")
+            (cr, mediaio.DirPin.none(), cd, move pd)
+        },
+    }
+    defer { mediaio.Storage.close_dir(move proj_dir) ?? () }
+    release_project_lease(mut s)
+    let lease = match try_acquire_lease(proj_dir) {
+        .Held(l) => l,
+        .Unsupported => mediaio.Lease.none(),
+        .Busy => { unpin_if_active(root_pin); fail fault("recording: project folder is locked by another recording") },
+        .ReadOnly => { unpin_if_active(root_pin); fail fault("recording.folder: read-only volume") },
+        .Failed(e) => { unpin_if_active(root_pin); fail fault("recording: cannot lock project folder (${storage_err_text(e)})") },
+    }
+    let dir_pin = match try mediaio.Storage.pin_dir(proj_dir) {
+        .Ok(pin) => pin,
+        .Err(_) => {
+            release_lease_if_active(lease)
+            unpin_if_active(root_pin)
+            fail fault("recording: cannot pin project folder")
+        },
+    }
+    s.roots_state.project_lease = lease
+    s.roots_state.project_dir_pin = dir_pin
+    s.roots_state.project_root_pin = root_pin
+    s.roots_state.project_canon_dir = canon_dir.clone()
+    s.roots_state.project_session = manifest.session.clone()
+    s.roots_state.project_local = local_person
+    s.demand.proj_pin = dir_pin
+    s.demand.root_pin = root_pin
+    s.demand.local_record = local_person
+    s.project_path = canon_dir.clone()
+    s.project_root = canon_root.clone()
+    if local_person {
+        // Persist the already-opened target without re-resolving display_root.
+        approve_recording_root_target(mut s, display_root, canon_root)
+    }
+    s.plan.roots_dirty = true
+    s.project_json = isocast.proto.object([
+        ("version", isocast.proto.value(1u64)),
+        ("id", isocast.proto.string(manifest.session)),
+        ("prefix", isocast.proto.string(proj_leaf.strip_suffix("Untitled") ?? "")),
+        ("session", isocast.proto.string(manifest.session)),
+    ]).encode()
+    if manifest.take_index == 1 {
+        if (try atomic_at(proj_dir, ".isocast-project.json", s.project_json)).is_err() {
+            release_project_lease(mut s)
+            fail fault("atomic write: $display_dir/.isocast-project.json")
+        }
+    } else {
+        s.project_json = project_info_at(proj_dir).encode()
+    }
+    (canon_root, canon_dir)
+}
+
+priv fn manifest_disk_dir(s: Server, m: isocast.proto.Manifest) -> str {
+    if !s.roots_state.project_canon_dir.is_empty() && !m.session.is_empty() && s.roots_state.project_session == m.session {
+        return s.roots_state.project_canon_dir.clone()
+    }
+    m.folder.clone()
+}
+
+priv fn manifest_disk_path(s: Server, m: isocast.proto.Manifest) -> str {
+    let dir = manifest_disk_dir(s, m)
+    if dir == m.folder { return isocast.proto.manifest_path(m) }
+    "$dir/take-${m.take_index}.session.json"
+}
+
+priv fn save_manifest_pinned_mode(s: Server, m: isocast.proto.Manifest, create_new: bool)
+    needs { mediaio.Storage } fails { Fault } {
+    let leaf = "take-${m.take_index}.session.json"
+    let json = isocast.proto.encode_manifest_bounded(m) ?? fail fault("manifest exceeds 4 MiB")
+    if !m.session.is_empty() && s.roots_state.project_session == m.session {
+        if s.roots_state.project_dir_pin.is_active() {
+            let proj_dir = mediaio.Storage.open_pinned_dir(s.roots_state.project_dir_pin)
+                ?? fail fault("atomic write: open project folder")
+            defer { mediaio.Storage.close_dir(move proj_dir) ?? () }
+            if create_new {
+                mediaio.Storage.write_atomic_new_at(proj_dir, leaf, json, 0o600)
+                    ?? fail fault("atomic write: $leaf")
+            } else {
+                atomic_at(proj_dir, leaf, json)?
+            }
+            return
+        }
+        let dir = manifest_disk_dir(s, m)
+        let proj_dir = mediaio.Storage.open_dir_strict(dir) ?? fail fault("atomic write: open project folder")
+        defer { mediaio.Storage.close_dir(move proj_dir) ?? () }
+        if create_new {
+            mediaio.Storage.write_atomic_new_at(proj_dir, leaf, json, 0o600)
+                ?? fail fault("atomic write: $leaf")
+        } else {
+            atomic_at(proj_dir, leaf, json)?
+        }
+        return
+    }
+    save_manifest(m)?
+}
+
+priv fn save_manifest_pinned(s: Server, m: isocast.proto.Manifest) needs { mediaio.Storage } fails { Fault } {
+    save_manifest_pinned_mode(s, m, false)?
+}
+
+priv fn save_manifest_new_pinned(s: Server, m: isocast.proto.Manifest) needs { mediaio.Storage } fails { Fault } {
+    save_manifest_pinned_mode(s, m, true)?
+}
+
+priv fn find_pending_pin(s: Server, path: str) -> Option<mediaio.DirPin> {
+    for pp in s.roots_state.pending_pins {
+        if pp.path == path { return .Some(pp.pin) }
+    }
+    .None
+}
+
+priv fn pending_parent_available(s: Server, session: str, path: str) -> bool
+    needs { std.sys.Fs, mediaio.Storage } {
+    if find_pending_pin(s, path) is .Some(pin) {
+        if !pin.is_active() { return false }
+        let d = mediaio.Storage.open_pinned_dir(pin) ?? return false
+        defer { mediaio.Storage.close_dir(move d) ?? () }
+        return mediaio.Storage.dir_is_linked(d) ?? true
+    }
+    if !session.is_empty() && s.roots_state.project_session == session {
+        if s.roots_state.project_dir_pin.is_active() {
+            let d = mediaio.Storage.open_pinned_dir(s.roots_state.project_dir_pin) ?? return false
+            defer { mediaio.Storage.close_dir(move d) ?? () }
+            return mediaio.Storage.dir_is_linked(d) ?? true
+        }
+        let parent = std.path.parent_in(std.path.host_flavor(), path) ?? return false
+        if (try mediaio.Storage.open_dir_strict(parent)) is .Ok(rd) {
+            mediaio.Storage.close_dir(move rd) ?? ()
+            return true
+        }
+        return false
+    }
+    if s.roots_state.loaded {
+        let parent = std.path.parent_in(std.path.host_flavor(), path) ?? return false
+        match try mediaio.Storage.open_dir_strict(parent) {
+            .Ok(rd) => { mediaio.Storage.close_dir(move rd) ?? (); return true },
+            .Err(.IsSymlink) | .Err(.NotFound) => return false,
+            .Err(_) => return true,
+        }
+    }
+    parent_folder_exists(path)
+}
+
+priv fn write_final_manifest_at(s: Server, session: str, path: str, json: str) -> bool
+    needs { mediaio.Storage } {
+    if json.is_empty() || json.len() > MAX_MANIFEST_BYTES { return false }
+    let flavor = std.path.host_flavor()
+    let leaf = std.path.file_name_in(flavor, path) ?? return false
+    if find_pending_pin(s, path) is .Some(pin) {
+        if !pin.is_active() { return false }
+        let d = mediaio.Storage.open_pinned_dir(pin) ?? return false
+        defer { mediaio.Storage.close_dir(move d) ?? () }
+        return (try atomic_at(d, leaf, json)).is_ok()
+    }
+    if !session.is_empty() && s.roots_state.project_session == session {
+        if s.roots_state.project_dir_pin.is_active() {
+            let d = mediaio.Storage.open_pinned_dir(s.roots_state.project_dir_pin) ?? return false
+            defer { mediaio.Storage.close_dir(move d) ?? () }
+            if !(mediaio.Storage.dir_is_linked(d) ?? true) { return false }
+            return (try atomic_at(d, leaf, json)).is_ok()
+        }
+        let parent = std.path.parent_in(flavor, path) ?? return false
+        let rd = mediaio.Storage.open_dir_strict(parent) ?? return false
+        defer { mediaio.Storage.close_dir(move rd) ?? () }
+        return (try atomic_at(rd, leaf, json)).is_ok()
+    }
+    if s.roots_state.loaded {
+        let parent = std.path.parent_in(flavor, path) ?? return false
+        let rd = mediaio.Storage.open_dir_strict(parent) ?? return false
+        defer { mediaio.Storage.close_dir(move rd) ?? () }
+        return (try atomic_at(rd, leaf, json)).is_ok()
+    }
+    // Isolated unit tests that call save_final_manifest without load_recording_roots or start_project_dir.
+    (try atomic(path, json)).is_ok()
+}
+
+priv fn upsert_pending_pin(mut s: Server, path: str, pin: mediaio.DirPin) needs { mediaio.Storage } {
+    if (s.roots_state.pending_pins.find_index { pp => pp.path == path }) is .Some(i) {
+        let old = s.roots_state.pending_pins[i].pin
+        s.roots_state.pending_pins[i] = PendingPin { path: path.clone(), pin }
+        unpin_if_active(old)
+    } else {
+        s.roots_state.pending_pins.push(PendingPin { path: path.clone(), pin })
+    }
+}
+
+priv fn retain_pending_pin(mut s: Server, session: str, path: str) needs { mediaio.Storage } {
+    if find_pending_pin(s, path) is .Some(existing) && existing.is_active() {
+        prune_pending_pins(mut s)
+        return
+    }
+    if !session.is_empty() && s.roots_state.project_session == session {
+        let dup = dup_dir_pin(s.roots_state.project_dir_pin)
+        upsert_pending_pin(mut s, path, dup)
+    } else if s.roots_state.loaded {
+        let dup = mediaio.DirPin.none()
+        if (try std.path.parent_in(std.path.host_flavor(), path)) is .Ok(parent) {
+            if (try mediaio.Storage.open_dir_strict(parent)) is .Ok(rd) {
+                dup = mediaio.Storage.pin_dir(rd) ?? mediaio.DirPin.none()
+                mediaio.Storage.close_dir(move rd) ?? ()
+            }
+        }
+        upsert_pending_pin(mut s, path, dup)
+    }
+    prune_pending_pins(mut s)
+}
+
+priv fn prune_pending_pins(mut s: Server) needs { mediaio.Storage } {
+    if s.roots_state.pending_pins.is_empty() { return }
+    let old = std.mem.replace(mut s.roots_state.pending_pins, [])
+    let kept: Vec<PendingPin> = []
+    for pp in old {
+        if (s.pending_manifests.items.find_index { item => item.path == pp.path }) is .Some(i) {
+            if s.pending_manifests.items[i].abandoned {
+                // Release the descriptor while keeping the marker so retries never fall back to pathname writes.
+                unpin_if_active(pp.pin)
+                kept.push(PendingPin { path: pp.path.clone(), pin: mediaio.DirPin.none() })
+            } else {
+                kept.push(pp.clone())
+            }
+        } else {
+            unpin_if_active(pp.pin)
+        }
+    }
+    s.roots_state.pending_pins = kept
+}
+
+priv fn validated_plugin_project_path(s: Server, ext: Extension) -> str needs { std.sys.Fs } {
+    if ext.recordings.is_empty() || s.project_path.is_empty() { return "" }
+    let valid = validated_project_path(s, all_recording_roots(s))
+    if valid.is_empty() { return "" }
+    let parent = std.path.parent_in(std.path.host_flavor(), valid) ?? return ""
+    let allowed = (!ext.root.is_empty() && same_canonical_root(ext.root, parent, s.cfg.os)) ||
+        (ext.roots.any { r => same_canonical_root(r, parent, s.cfg.os) })
+    if allowed { valid } else { "" }
+}
+
+priv fn append_skipped_roots_status(s: Server, mut out: std.json.ObjectBuilder) {
+    if s.roots_state.skipped.is_empty() { return }
+    let rows: Vec<std.json.Value> = [
+        isocast.proto.object([
+            ("folder", isocast.proto.string(item.folder)),
+            ("reason", isocast.proto.string(item.reason)),
+            ("detail", isocast.proto.string(item.detail)),
+        ])
+        for item in s.roots_state.skipped
+    ]
+    out.push("skipped_recording_roots", isocast.proto.array(rows))
+}
+
+priv fn cache_validated_volume(mut s: Server) needs { std.sys.Fs, mediaio.Storage } {
+    let active = s.ctl.setup.recording.folder.clone()
+    if !active.is_empty() {
+        if resolve_bound_root(s, active) is .Valid { chosen, target } {
+            if (try mediaio.Storage.open_dir_strict(target)) is .Ok(handle) {
+                defer { mediaio.Storage.close_dir(move handle) ?? () }
+                clear_rebound_root(mut s, chosen)
+                if (try mediaio.Storage.probe_volume_at(handle, active)) is .Ok(v) {
+                    s.net.volume = active
+                    s.net.free = .Some(v.avail_bytes)
+                    return
+                }
+            }
+        }
+    }
+    cache_volume(mut s.net, s.book.dir.clone())
+}
+
+priv fn doctor_probe_volume(mut s: Server, is_active: bool, folder: str) -> Option<mediaio.VolumeInfo>
+    needs { std.sys.Fs, mediaio.Storage } {
+    if folder.is_empty() { return .None }
+    if is_active {
+        match resolve_bound_root(s, folder) {
+            .Valid { chosen, target } => {
+                match try mediaio.Storage.open_dir_strict(target) {
+                    .Ok(handle) => {
+                        defer { mediaio.Storage.close_dir(move handle) ?? () }
+                        clear_rebound_root(mut s, chosen)
+                        return match try mediaio.Storage.probe_volume_at(handle, folder) {
+                            .Ok(v) => .Some(v),
+                            .Err(_) => .None,
+                        }
+                    },
+                    .Err(.IsSymlink) => {
+                        record_skipped_root(mut s, chosen, "rebound", "changed target or became a symbolic link since approval; re-select it locally to approve the new location")
+                        return .None
+                    },
+                    .Err(_) => {
+                        if !s.roots_state.loaded {
+                            return match try mediaio.Storage.probe_volume(target) { .Ok(v) => .Some(v), .Err(_) => .None }
+                        }
+                        return .None
+                    },
+                }
+            },
+            .Rebound { chosen, .. } => {
+                record_skipped_root(mut s, chosen, "rebound", "changed target or became a symbolic link since approval; re-select it locally to approve the new location")
+                return .None
+            },
+            .Unapproved { chosen } => {
+                record_skipped_root(mut s, chosen, "unapproved_link", "not approved (skipped symbolic link or unapproved folder); re-select it locally to approve it")
+                return .None
+            },
+            .Unmounted { target, .. } => {
+                let tail: Vec<str> = []
+                if (try open_existing_ancestor_strict(target, s.cfg.os, mut tail)) is .Ok(anc) {
+                    defer { mediaio.Storage.close_dir(move anc) ?? () }
+                    return match try mediaio.Storage.probe_volume_at(anc, folder) {
+                        .Ok(v) => .Some(v),
+                        .Err(_) => .None,
+                    }
+                }
+                if !s.roots_state.loaded {
+                    let p = std.path.parent_in(std.path.host_flavor(), target) ?? target
+                    return match try mediaio.Storage.probe_volume(p) { .Ok(v) => .Some(v), .Err(_) => .None }
+                }
+                return .None
+            },
+        }
+    }
+    let probe_dir = expand_home_path(s, folder)
+    if !(std.sys.Fs.exists(probe_dir) ?? false) {
+        probe_dir = std.path.parent_in(std.path.host_flavor(), probe_dir) ?? probe_dir
+    }
+    match try mediaio.Storage.probe_volume(probe_dir) { .Ok(v) => .Some(v), .Err(_) => .None }
+}
+
+priv fn append_skipped_roots_doctor(s: Server, mut checks: Vec<std.json.Value>) {
+    let limit = std.num.min(16u64, s.roots_state.skipped.len())
+    for i in 0..limit {
+        let item = s.roots_state.skipped[i]
+        checks.push(make_check(CheckEntry {
+            name: "recording folder: ${item.folder}",
+            status: "warning",
+            detail: item.detail.clone(),
+            fix: "Re-select this recording folder in Settings (or apply recording.folder locally) if you moved or linked it.",
+        }))
+    }
+}
+
+test "root_guard rejects rebound roots, skips legacy symlinks on upgrade, and preserves legitimate links and live leases" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, mediaio.Sim, Host.Disabled } {
+        let d = std.r#test.TempDir.with_prefix("isocast-guard")?
+        defer d.close()?
+        let base = std.sys.Fs.resolve(d.path())?
+        let os_name = if std.os.target() is .MacOs { "macos" } else { "linux" }
+        let book_dir = "$base/book"
+        let approved = "$base/approved"
+        let outside = "$base/outside"
+        let old_dir = "$base/old"
+        let takes_dir = "$base/takes"
+        let link_dir = "$base/link"
+        let home_real = "$base/home-real"
+        let home_other = "$base/home-other"
+        let home_link = "$base/home-link"
+        for p in [book_dir.clone(), approved.clone(), outside.clone(), old_dir.clone(), takes_dir.clone(),
+                  "$home_real/Videos/Isocast", "$home_real/Movies/Isocast",
+                  "$home_other/Videos/Isocast", "$home_other/Movies/Isocast"] {
+            std.sys.Fs.make_dir_all(p)?
+        }
+        std.sys.Fs.symlink(approved, link_dir)?
+        std.sys.Fs.symlink(home_real, home_link)?
+
+        let cfg = Settings { os: os_name.clone(), home: home_link.clone(), obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "$base/plugins", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+
+        // 1. Legacy upgrade skips symlinked roots while approving plain and unmounted non-symlink roots.
+        let sym_legacy = "$base/legacy-sym"
+        std.sys.Fs.symlink(outside, sym_legacy)?
+        let unmounted = "$base/removable-drive/Isocast"
+        let legacy_list: Vec<str> = [old_dir.clone(), sym_legacy.clone(), unmounted.clone()]
+        std.sys.write_text("$base/setup.recording-folders.json", std.json.encode(legacy_list))?
+        let mig = migrate_recording_roots_checked("$base/setup.recording-folders.json", "", .Null, cfg)
+        assert mig.roots.contains(old_dir)
+        assert mig.roots.contains(unmounted)
+        assert !mig.roots.contains(outside) && !mig.roots.contains(sym_legacy)
+        assert mig.skipped.len() == 1 && mig.skipped[0].folder == sym_legacy && mig.skipped[0].reason == "unapproved_link"
+
+        // 2. Approved symlinked recording folder stays valid while pointing to approved, and becomes Rebound if repointed.
+        let book = Book { dir: book_dir.clone(), log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+        let setup = isocast.proto.parse_setup("{\"version\":1,\"name\":\"Desk\",\"canvas\":{\"width\":320,\"height\":180,\"fps\":20},\"recording\":{\"folder\":\"$link_dir\",\"program\":{\"encoder\":{\"codec\":\"h264\"}}},\"sources\":[{\"id\":\"tone\",\"kind\":\"tone\"}],\"scenes\":[{\"id\":\"live\",\"items\":[]}]}")?
+        let s = Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+        defer release_all_root_handles(mut s)
+        load_recording_roots(mut s)
+        assert resolve_bound_root(s, link_dir) is .Valid { target, .. } && target == approved
+        // Default root is bound once at load time and does not follow a later HOME symlink change.
+        let def_sub = if os_name == "macos" { "Movies/Isocast" } else { "Videos/Isocast" }
+        assert all_recording_roots(s).contains("$home_real/$def_sub")
+        std.sys.Fs.remove(home_link)?
+        std.sys.Fs.symlink(home_other, home_link)?
+        assert !all_recording_roots(s).contains("$home_other/$def_sub")
+
+        std.sys.Fs.remove(link_dir)?
+        std.sys.Fs.symlink(outside, link_dir)?
+        assert resolve_bound_root(s, link_dir) is .Rebound { .. }
+        // Re-approving locally clears skipped notices and restores Valid for the new target.
+        record_skipped_root(mut s, link_dir, "rebound", "rebound")
+        assert s.roots_state.skipped.len() == 1
+        note_recording_root_for(mut s, link_dir, true)
+        assert s.roots_state.skipped.is_empty()
+        assert resolve_bound_root(s, link_dir) is .Valid { target, .. } && target == outside
+
+        // 3. Offline linked removable drive (including a link parent and a .. link) reports Unmounted, not Rebound.
+        let ssd_mount = "$base/ssd-mount"
+        let ssd_sub = "$ssd_mount/Isocast"
+        let ssd_link = "$base/ssd-link"
+        let ssd_parent_link = "$base/ssd-parent-link"
+        std.sys.Fs.make_dir_all("$ssd_mount/sub")?
+        std.sys.Fs.make_dir_all(ssd_sub)?
+        std.sys.Fs.symlink("$ssd_mount/sub/../Isocast", ssd_link)?
+        std.sys.Fs.symlink(ssd_mount, ssd_parent_link)?
+        note_recording_root_for(mut s, ssd_link, true)
+        note_recording_root_for(mut s, "$ssd_parent_link/Isocast", true)
+        assert resolve_bound_root(s, ssd_link) is .Valid { .. }
+        std.sys.Fs.remove_tree(ssd_mount)?
+        assert resolve_bound_root(s, ssd_link) is .Unmounted { can_create: false, .. }
+        assert resolve_bound_root(s, "$ssd_parent_link/Isocast") is .Unmounted { can_create: false, .. }
+
+        // 4. Case-variant symlinked ancestor is rejected even under macOS policy.
+        if os_name == "linux" {
+            let upper = "$base/CaseDir"
+            let lower = "$base/casedir"
+            std.sys.Fs.make_dir_all("$upper/takes")?
+            std.sys.Fs.make_dir_all("$lower/takes")?
+            assert validated_approved_root("$upper/takes", "macos") == .Some("$upper/takes")
+            std.sys.Fs.rename(upper, "$base/CaseDir-orig")?
+            std.sys.Fs.symlink(lower, upper)?
+            assert validated_approved_root("$upper/takes", "macos").is_none()
+            // Case-only local reapproval updates the stored binding and keeps both canonical spellings.
+            let case_a = "$base/Takes"
+            let case_b_low = "$base/takes"
+            std.sys.Fs.make_dir_all(case_a)?
+            let case_alias = "$base/case-alias"
+            std.sys.Fs.symlink(case_a, case_alias)?
+            let prev_os = s.cfg.os.clone()
+            s.cfg.os = "macos"
+            note_recording_root_for(mut s, case_alias, true)
+            assert resolve_bound_root(s, case_alias) is .Valid { target, .. } && target == case_a
+            std.sys.Fs.remove(case_alias)?
+            std.sys.Fs.symlink(case_b_low, case_alias)?
+            assert resolve_bound_root(s, case_alias) is .Rebound { .. }
+            note_recording_root_for(mut s, case_alias, true)
+            assert resolve_bound_root(s, case_alias) is .Valid { target, .. } && target == case_b_low
+            assert s.recording_roots.contains(case_a) && s.recording_roots.contains(case_b_low)
+            s.cfg.os = "windows"
+            assert is_unbindable_local_root(s, "E:\\")
+            assert !is_unbindable_local_root(s, "E:\\Takes")
+            s.cfg.os = prev_os
+        }
+
+        // 5. Recovery skips takes locked by an active writer lease and recovers once released.
+        let root_d = mediaio.Storage.open_dir_strict("/")?
+        defer { mediaio.Storage.close_dir(move root_d) ?? () }
+        let lib_d = mediaio.Storage.create_sub_dir_at(root_d, "live-rec-test", 0o700)?
+        defer { mediaio.Storage.close_dir(move lib_d) ?? () }
+        let live_m = r#"{"version":1,"setup":"PRIVATE LIVE","status":"recording","started_at":"2026-12-31T12:00:00Z","host_time_ns":1,"files":[{"path":"program.mov","source":"program","kind":"program","width":320,"height":180,"fps":30,"audio":[]}],"errors":[]}"#
+        atomic_at(lib_d, "take-1.session.json", live_m)?
+        let lease = mediaio.Storage.acquire_dir_lease(lib_d, PROJECT_LEASE_FILE)?
+        let ctl = isocast.control.Controller.new(isocast.proto.parse_setup(r#"{"version":1}"#)?)
+        let b1 = RecoveryBudget {}
+        recover_dir_at(mut ctl, lib_d, "/live-rec-test", false, true, mut b1)
+        assert ctl.interrupted.is_empty()
+        let still = read_bounded_regular("/live-rec-test/take-1.session.json", MAX_MANIFEST_BYTES) ?? ""
+        assert still.contains("\"status\":\"recording\"")
+        mediaio.Storage.release_lease(lease)?
+        let b2 = RecoveryBudget {}
+        recover_dir_at(mut ctl, lib_d, "/live-rec-test", false, true, mut b2)
+        assert ctl.interrupted.len() == 1
+
+        // 6. Uncreated bound folder under a clean parent is creatable via resolve_bound_root.
+        let fresh_rec = "$base/fresh-recordings"
+        note_recording_root_for(mut s, fresh_rec, true)
+        assert resolve_bound_root(s, fresh_rec) is .Unmounted { can_create: true, .. }
+    }
+}

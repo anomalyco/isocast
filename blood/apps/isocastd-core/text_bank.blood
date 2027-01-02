@@ -1282,6 +1282,7 @@ priv fn scan_inline_rows(rows: std.json.Value, cfg: Settings, priority: u8,
 priv fn collect_inline_items_for_canvas(setup: isocast.proto.Setup, rows: std.json.Value, canvas: str,
     cfg: Settings, priority: u8, skip_layout_items: bool, mut seen_sc: std.BTreeSet<str>, mut out: Vec<WantedText>) {
     let raw_scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
+    let canvas_ids = if !canvas.is_empty() { isocast.proto.scene_canvas_ids(setup.raw) } else { [] }
     let seen_sc_extra = std.BTreeSet.new<str>()
     let seen_src = std.BTreeSet.new<str>()
     let visits = 0u64
@@ -1309,7 +1310,8 @@ priv fn collect_inline_items_for_canvas(setup: isocast.proto.Setup, rows: std.js
                 let sc_items = isocast.proto.get(sc, "items")
                 let has_extra = false
                 if is_extra {
-                    if resolve_extra_canvas_slot(sc, cid) is .Some((lay, _)) {
+                    if resolve_extra_canvas_slot(sc, cid) is .Some((lay, in_canvases)) &&
+                        (in_canvases || cid == "vertical" || isocast.proto.is_direct_scene_canvas_key(cid, canvas_ids.view_of())) {
                         has_extra = true
                         sc_items = isocast.proto.get(lay, "items")
                     }
@@ -1458,7 +1460,8 @@ priv fn add_scene_wants(setup: isocast.proto.Setup, raw_sc: std.json.Value, raw_
     let seen_sc = std.BTreeSet.new<str>()
     collect_inline_items_for_scene(setup, isocast.proto.get(raw_sc, "items"), cfg, priority,
         uses_lay && !is_cover, mut seen_sc, 0, mut out)
-    // Extra canvases (vertical / canvases.* / custom canvas overrides) use unsized keys.
+    // Extra canvases (vertical / canvases.* / configured direct canvas overrides) use unsized keys.
+    let canvas_ids = isocast.proto.scene_canvas_ids(setup.raw)
     if raw_sc is .Object { keys, values: vals } {
         for j in 0..keys.len() {
             let k = keys.get(j)
@@ -1472,7 +1475,7 @@ priv fn add_scene_wants(setup: isocast.proto.Setup, raw_sc: std.json.Value, raw_
                         collect_inline_items_for_scene(setup, isocast.proto.get(cv, "items"), cfg, priority, false, mut seen_sc, 0, mut out)
                     }
                 }
-            } else if k != "items" && v.is_object() && isocast.proto.get(v, "items").is_array() {
+            } else if isocast.proto.is_direct_scene_canvas_key(k, canvas_ids.view_of()) && v.is_object() && isocast.proto.get(v, "items").is_array() {
                 collect_inline_items_for_scene(setup, isocast.proto.get(v, "items"), cfg, priority, false, mut seen_sc, 0, mut out)
             }
         }
@@ -1519,9 +1522,7 @@ priv fn wanted_texts_prioritized(setup: isocast.proto.Setup, d: Demand, values: 
     let on_air_indices: Vec<u64> = []
     if d.scene < raw_scenes.len() { on_air_indices.push(d.scene) }
     if d.preview is .Some(pv) && pv < raw_scenes.len() && !on_air_indices.contains(pv) { on_air_indices.push(pv) }
-    if !setup.canvases.is_empty() && d.vertical < raw_scenes.len() && !on_air_indices.contains(d.vertical) {
-        on_air_indices.push(d.vertical)
-    }
+    push_extra_on_air_scenes(setup, d, raw_scenes.len(), mut on_air_indices)
     for idx in on_air_indices {
         add_scene_wants(setup, raw_scenes[idx], raw_sources.view_of(), values, file_texts, cfg, 2u8, false, mut off_air_cache, mut out)
     }
@@ -1837,9 +1838,7 @@ priv fn countdown_on_air(setup: isocast.proto.Setup, d: Demand, id: str) -> bool
         return web_scene(setup, ci, id, 0)
     }
     if d.scene < setup.scenes.len() && web_scene(setup, d.scene, id, 0) { return true }
-    if !setup.canvases.is_empty() && (d.portrait || d.record) {
-        if d.vertical < setup.scenes.len() && web_scene(setup, d.vertical, id, 0) { return true }
-    }
+    if extra_canvas_countdown_on_air(setup, d, id) { return true }
     false
 }
 
@@ -2033,7 +2032,9 @@ priv fn add_text_content_layer(mut scene: compositor.Scene, item: isocast.proto.
         gain_db: 0.0, muted: false, pan: 0.0, mono: false, tracks: .Null,
         vod: true, iso: false, hidden_apps: .Null,
     }
-    place_picture(mut scene, start, item, dummy_src, base, box, transform, blend, spec, FilterTime { clock: 0.0, shown: 0.0 })
+    // Rust native_rects expands fit="none" rects only for source and scene items.
+    let cspec = Placement { align: spec.align, native: false }
+    place_picture(mut scene, start, item, dummy_src, base, box, transform, blend, cspec, FilterTime { clock: 0.0, shown: 0.0 })
 }
 
 priv fn nested_text_content(mut scene: compositor.Scene, it: isocast.proto.Item, rect: compositor.Rect,
@@ -2056,6 +2057,7 @@ priv fn collect_cover_content_keys(setup: isocast.proto.Setup, scene_id: str, _d
     if scene_id.is_empty() { return }
     let raw_scenes = setup.raw.get_view("scenes") ?? return
     if !raw_scenes.is_array() { return }
+    let canvas_ids = isocast.proto.scene_canvas_ids(setup.raw)
     let seen_sc = std.BTreeSet.new<str>()
     for s in seen { let _ = seen_sc.insert(s.clone()) }
     let seen_src = std.BTreeSet.new<str>()
@@ -2094,7 +2096,7 @@ priv fn collect_cover_content_keys(setup: isocast.proto.Setup, scene_id: str, _d
                                     collect_cover_item_text_keys_q(its, 0, mut sc_queue, mut src_queue, mut keys)
                                 }
                             }
-                        } else if k != "items" && v.is_object() && v.get_view("items") is .Some(its) && its.is_array() {
+                        } else if isocast.proto.is_direct_scene_canvas_key(k.clone(), canvas_ids.view_of()) && v.is_object() && v.get_view("items") is .Some(its) && its.is_array() {
                             collect_cover_item_text_keys_q(its, 0, mut sc_queue, mut src_queue, mut keys)
                         }
                     }
@@ -2280,7 +2282,7 @@ priv fn collect_snapshot_text_wants(setup: isocast.proto.Setup, r: SnapRequest, 
             let has_extra = false
             if !r.canvas.is_empty() {
                 let lay = snapshot_layout(raw_sc, r.canvas)
-                if isocast.proto.get(lay, "items").is_array() {
+                if lay.is_object() {
                     has_extra = true
                     items = isocast.proto.get(lay, "items")
                 }
@@ -2996,5 +2998,55 @@ test "round 2 blockers: single-in-flight coalescing, 32-slot flex priority, Cove
         assert on_b == 40
         close_texts(mut b_cut)
         while b.text_reqs.try_recv().is_ok() {}
+    }
+}
+
+test "text bank walks only live scene layouts matching authorization" {
+    provide { typeset.Typeset.Sim } {
+        let cfg = Settings { os: "linux", home: "", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        let setup = isocast.proto.parse_setup(r##"{
+            "version": 1, "name": "DirectKeys",
+            "canvas": {"width": 320, "height": 180, "fps": 20},
+            "canvases": [
+                {"id": "square", "width": 180, "height": 180, "fps": 20},
+                {"id": "transition", "width": 180, "height": 180, "fps": 20},
+                {"id": "transition_from", "width": 180, "height": 180, "fps": 20},
+                {"id": "filters", "width": 180, "height": 180, "fps": 20}
+            ],
+            "sources": [{"id": "bg", "kind": "color", "color": "#000000"}],
+            "scenes": [{
+                "id": "live",
+                "items": [],
+                "vertical": {"items": [{"content": {"kind": "text", "file": "/live/vert.txt"}}]},
+                "canvases": {"transition": {"items": [{"content": {"kind": "text", "file": "/live/nested-tr.txt"}}]}},
+                "square": {"items": [
+                    {"content": {"kind": "text", "file": "/live/square.txt"}},
+                    {"source": "bg", "content": {"kind": "text", "file": "/inert/sq-shadow.txt"}}
+                ]},
+                "transition": {"kind": "fade", "items": [
+                    {"content": {"kind": "text", "file": "/inert/tr.txt"}},
+                    {"children": [{"content": {"kind": "text", "file": "/inert/tr-child.txt"}}]}
+                ]},
+                "transition_from": {"items": [{"content": {"kind": "text", "file": "/inert/tf.txt"}}]},
+                "filters": {"items": [{"content": {"kind": "text", "file": "/inert/flt.txt"}}]},
+                "bogus": {"items": [{"content": {"kind": "text", "file": "/inert/bogus.txt"}}]}
+            }],
+            "cover": {"scene": "live"}
+        }"##)?
+        let cache: Vec<CachedSceneLayoutNeeds> = []
+        let wants = wanted_texts_prioritized(setup, Demand { scene: 0 }, .Null, std.BTreeMap.new<str, str>(), cfg, mut cache)
+        let files = [w.resolved_file.clone() for w in wants if !w.resolved_file.is_empty()]
+        assert files.len() == 3
+        assert files.contains("/live/vert.txt")
+        assert files.contains("/live/nested-tr.txt")
+        assert files.contains("/live/square.txt")
+
+        let seen: Vec<str> = []
+        let cov_keys: Vec<str> = []
+        collect_cover_content_keys(setup, "live", 0, mut seen, mut cov_keys)
+        assert cov_keys.len() == 3
     }
 }

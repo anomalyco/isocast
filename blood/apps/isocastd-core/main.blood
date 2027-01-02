@@ -13,12 +13,13 @@ priv struct Vst2Spec { kind: str, path: str, sha256: str }
 
 pub struct Settings {
     hwtest: str = "",
-    setup_dir: str = "", cover: str = "", probe: bool = false, stamp: str = "", executable: str = "",
+    setup_dir: str = "", cover: str = "", probe: bool = false, stamp: str = "", executable: str = "", fonts_dir: str = "",
     obs_folder: str, home: str, os: str, ring_transport: str, ring_service: str,
     service: str, initial_wasm: u64 = 0, vst2_approved: Vec<str> = [], vst2_filters: Vec<Vst2Spec> = [], plugins: str, file_keys: bool,
     report_to: str, twitch: str, youtube: str, kick: str,
     stalled: str, no_picture: bool, gpu_fault: str, screen_script: str,
     socket: str, setup: str, cache: str, meter: str, shader: str, inject: str, hold: str, log: str, require_hw: bool,
+    load_error_path: str = "", load_error_msg: str = "", load_error_issues: Vec<isocast.proto.Problem> = [], load_error_move: bool = false,
 }
 
 priv fn settings(platform: Platform) -> Settings needs { std.sys.Env } fails { Fault } {
@@ -45,6 +46,7 @@ priv fn settings(platform: Platform) -> Settings needs { std.sys.Env } fails { F
         setup_dir: std.path.parent_in(std.path.host_flavor(), paths.source) ?? "",
         cover: paths.cover.clone(),
         stamp: platform.stamp.clone(), executable: platform.executable.clone(),
+        fonts_dir: std.sys.Env.var_non_empty("ISOCAST_FONTS") ?? "",
         ring_service: platform.ring_service.clone(), ring_transport: platform.ring_transport.clone(),
         stalled: std.sys.Env.var("ISOCAST_TEST_ISO_TIMEOUT") ?? "", no_picture: (std.sys.Env.var("ISOCAST_TEST_ISO_NO_PICTURE") ?? "") == "1",
         gpu_fault: std.sys.Env.var("ISOCAST_GPU_FAULT") ?? "", screen_script: std.sys.Env.var("ISOCAST_TEST_SCREEN") ?? "",
@@ -57,11 +59,87 @@ priv fn settings(platform: Platform) -> Settings needs { std.sys.Env } fails { F
         inject: std.sys.Env.var("ISOCAST_TEST_PATTERN_FAIL_AFTER") ?? "" }
 }
 
+priv const DEFAULT_SETUP_JSON: str = r#"{"version":1,"name":"Isocast","canvas":{"width":1920,"height":1080,"fps":60},"sources":[{"id":"bars","kind":"test_pattern"},{"id":"tone","kind":"tone"}],"scenes":[{"id":"main","items":[{"source":"bars"}]}],"recording":{"program":{"enabled":true,"audio":["tone"],"encoder":{"codec":"h264"}}}}"#
+
+priv fn default_setup(cfg: Settings) -> isocast.proto.Setup fails { Fault } {
+    let doc = isocast.proto.parse_json(DEFAULT_SETUP_JSON) ?? fail fault("ISOCAST_SETUP: invalid default setup")
+    isocast.proto.from_setup(recording_folder(doc, cfg)) ?? fail fault("ISOCAST_SETUP: invalid default recording settings")
+}
+
+priv fn load_setup_checked(path: str, cfg: Settings) -> isocast.proto.Setup needs { std.sys.Fs } fails { OnboardLoadError } {
+    // Always move aside (or refuse to save) rather than overwriting an unreadable file.
+    let data = std.sys.Fs.read_text(path) ?? fail OnboardLoadError { path: path.clone(), message: "it can't be read", move_aside: true }
+    let doc = isocast.proto.parse_json(data) ?? {
+        let parsed = toml.parse(data) ?? fail OnboardLoadError { path: path.clone(), message: "expected valid JSON or TOML", move_aside: true }
+        isocast.proto.parse_json(toml.encode_json(parsed, false)) ?? fail OnboardLoadError { path: path.clone(), message: "invalid setup document", move_aside: true }
+    }
+    let clean = recording_folder(isocast.proto.saved_setup(doc), cfg)
+    let setup = isocast.proto.from_setup(clean) catch {
+        e => fail OnboardLoadError { path: path.clone(), message: redact.scrub(e.message), move_aside: true }
+    }
+    let bad: Vec<isocast.proto.Problem> = []
+    for p in isocast.proto.validate_edit(setup, setup) {
+        if p.path != "cover.scene" { bad.push(p.clone()) }
+    }
+    if !bad.is_empty() {
+        let noun = if bad.len() == 1 { "1 problem" } else { "${bad.len()} problems" }
+        fail OnboardLoadError { path: path.clone(), message: "it has $noun", issues: bad, move_aside: true }
+    }
+    setup
+}
+
+priv fn load_startup_setup(paths: Paths, mut cfg: Settings) -> isocast.proto.Setup needs { std.sys.Fs, std.sys.Stdio, mediaio.Storage } fails { Fault } {
+    let parent = std.path.parent_in(path_flavor(cfg.os), paths.source) ?? "."
+    if !parent.is_empty() { std.sys.Fs.make_dir_all(parent) ?? fail fault("ISOCAST_SETUP: cannot create $parent") }
+    // Never swallow migration failures or rename a legacy source file when migration fails.
+    if !paths.backup.is_empty() { migrate(paths, cfg)? }
+    let target = ""
+    let is_live_target = false
+    if !paths.setup.is_empty() {
+        match try std.sys.Fs.lstat(paths.setup) {
+            .Ok(_) => { target = paths.setup.clone(); is_live_target = true },
+            .Err(e) => {
+                if !(e.kind is .NotFound) {
+                    cfg.load_error_path = paths.setup.clone()
+                    cfg.load_error_msg = "it can't be read"
+                    cfg.load_error_move = true
+                    return default_setup(cfg)?
+                }
+            },
+        }
+    }
+    if target.is_empty() && !paths.source.is_empty() && paths.source != paths.setup {
+        match try std.sys.Fs.lstat(paths.source) {
+            .Ok(_) => { target = paths.source.clone(); is_live_target = false },
+            .Err(e) => {
+                if !(e.kind is .NotFound) {
+                    cfg.load_error_path = paths.source.clone()
+                    cfg.load_error_msg = "it can't be read"
+                    cfg.load_error_move = false
+                    return default_setup(cfg)?
+                }
+            },
+        }
+    }
+    if target.is_empty() { return default_setup(cfg)? }
+    match try load_setup_checked(target, cfg) {
+        .Ok(setup) => setup,
+        .Err(err) => {
+            cfg.load_error_path = err.path
+            cfg.load_error_msg = err.message
+            cfg.load_error_issues = err.issues
+            // Only a file persist_setup writes (paths.setup) may be moved aside.
+            cfg.load_error_move = is_live_target && err.move_aside
+            default_setup(cfg)?
+        },
+    }
+}
+
 priv fn initial(path: str) -> isocast.proto.Setup needs { std.sys.Fs } fails { Fault } {
     let data = if std.sys.Fs.exists(path) ?? false {
         std.sys.Fs.read_text(path) ?? fail fault("ISOCAST_SETUP: cannot read $path")
     } else {
-        r#"{"version":1,"name":"Isocast","canvas":{"width":1920,"height":1080,"fps":60},"sources":[{"id":"bars","kind":"test_pattern"},{"id":"tone","kind":"tone"}],"scenes":[{"id":"main","items":[{"source":"bars"}]}],"recording":{"program":{"enabled":true,"encoder":{"codec":"h264"}}}}"#
+        DEFAULT_SETUP_JSON
     }
     let doc = isocast.proto.parse_json(data) ?? {
         let parsed = toml.parse(data) ?? fail fault("ISOCAST_SETUP: expected JSON or TOML in $path")
@@ -92,13 +170,19 @@ pub fn run(platform: Platform) -> u8
                 relay() catch { err => { std.sys.Stdio.eprintln("isocastd: ${redact.scrub(err.message)}"); return 1 } }
                 return 0
             }
+            if arg == "--preflight-permissions" {
+                let raw = Host.os_rpc("preflight_permissions", "{}")
+                let parsed = std.json.Value.parse(raw) ?? .Null
+                let status = isocast.proto.get(parsed, "status").as_u64() ?? return 1
+                return if status <= 255 { status.to_u8() } else { 1u8 }
+            }
         }
         std.sys.Stdio.eprintln("isocastd: use --help for valid options")
         return 2
     }
     try {
         let cfg = settings(platform)?
-        let setup = start_setup(platform.paths, cfg)?
+        let setup = load_startup_setup(platform.paths, mut cfg)?
         serve(cfg, setup, platform)?
         0u8
     } catch {

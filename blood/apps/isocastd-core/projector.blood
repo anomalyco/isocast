@@ -444,9 +444,13 @@ priv fn projectors(mut s: Server, method: str, p: std.json.Value) -> std.json.Va
         // Match Rust's Event::Projectors: emit only projector entries on watch events
         // so display details go only to local projector_list / projector_close callers.
         let out = isocast.control.Outcome { reply: .Immediate("") }
-        isocast.control.emit(s.ctl, mut out, "projectors", isocast.proto.object([
-            ("projectors", isocast.proto.array(s.projectors.entries)),
-        ]))
+        let ev_obj = std.json.object()
+        ev_obj.push("projectors", isocast.proto.array(s.projectors.entries))
+        if method == "projector_close" {
+            let reason = truncate_utf8(isocast.proto.text(p, "reason", "").trim(), 512)
+            if !reason.is_empty() { ev_obj.push("reason", isocast.proto.string(reason)) }
+        }
+        isocast.control.emit(s.ctl, mut out, "projectors", ev_obj.finish())
         queue_events(mut s, out.events)
     }
     for i in 0..s.shared.len() {
@@ -991,9 +995,10 @@ priv fn publish_shared(mut gpu: compositor.Engine, caps: compositor.BackendCaps,
 
 priv fn compose_multiview_resolved(
     mut gpu: compositor.Engine, caps: compositor.BackendCaps,
+    b: Bridge, mut trans: TransitionState, mut extra_trans: ExtraTransitions,
     mut off: OffscreenPool, mut lcache: LayoutCache, lctx: LayoutCtx,
     setup: isocast.proto.Setup, program_scene: compositor.Scene, d: Demand, f: Feed,
-    slot: u64, pattern_slot: u64, time_ns: i64, live: Vec<LivePicture>, clips: Vec<Clip>,
+    slot: u64, pattern_slot: u64, due: i64, time_ns: i64, live: Vec<LivePicture>, clips: Vec<Clip>,
     mut screen: StandIn,
 ) -> compositor.Scene needs { Host, Surfaces, compositor.Compositor, typeset.Typeset } {
     let atlas = compositor.Scene.new(f.width, f.height, d.epoch)
@@ -1031,8 +1036,8 @@ priv fn compose_multiview_resolved(
             blit_tile(mut atlas, mut surfaces, program_scene, cx, cy, cw, ch)
         } else if i >= first_extra {
             let canvas = setup.canvases[extras[i - first_extra]]
-            let view = View { width: canvas.width, height: canvas.height, canvas: canvas.id.clone(), pattern_slot: .Some(pattern_slot), time_ns }
-            let pic = compose_resolved(mut gpu, caps, mut off, mut lcache, lctx, setup, d, slot, view, live, clips, .None, mut screen, .Draw, false, .Live, lim)
+            let view = View { width: canvas.width, height: canvas.height, canvas: canvas.id.clone(), pattern_slot: .Some(pattern_slot), time_ns, temporal_feed: TEMPORAL_FEED_AUX }
+            let pic = extra_canvas_frame(mut gpu, caps, b, mut trans, mut extra_trans, mut off, mut lcache, lctx, setup, d, due, slot, view, live, clips, mut screen, lim)
             blit_tile(mut atlas, mut surfaces, pic, cx, cy, cw, ch)
         } else {
             let si = i - 2
@@ -1046,10 +1051,12 @@ priv fn compose_multiview_resolved(
             }
         }
     }
+    set_multiview_temporal_prune(mut atlas, setup, d)
     atlas
 }
 
 priv fn share_picture(mut gpu: compositor.Engine, caps: compositor.BackendCaps,
+    mut trans: TransitionState, mut extra_trans: ExtraTransitions,
     mut off: OffscreenPool, mut lcache: LayoutCache, lctx: LayoutCtx, mut rings: [Ring; 4], b: Bridge,
     setup: isocast.proto.Setup, program_scene: compositor.Scene, d: Demand, slot: u64, pattern_slot: u64, due: i64,
     live: Vec<LivePicture>, clips: Vec<Clip>, mut screen: StandIn)
@@ -1073,7 +1080,7 @@ priv fn share_picture(mut gpu: compositor.Engine, caps: compositor.BackendCaps,
             if f.mode is .Freeze || now.saturating_sub(rings[i].last)+1000 < 1000000000u64/f.fps.to_u64() { continue }
         }
         if f.multiview != 0u8 {
-            let atlas = compose_multiview_resolved(mut gpu, caps, mut off, mut lcache, lctx, setup, program_scene, d, f, slot, pattern_slot, now.to_i64(), live, clips, mut screen)
+            let atlas = compose_multiview_resolved(mut gpu, caps, b, mut trans, mut extra_trans, mut off, mut lcache, lctx, setup, program_scene, d, f, slot, pattern_slot, due, now.to_i64(), live, clips, mut screen)
             publish_shared(mut gpu, caps, mut rings[i], i, f, b, atlas, now, d.revision, [], d.covered) ?? ()
         } else if f.canvas.is_none() && f.scene.is_none() && f.source.is_none() && !f.preview {
             publish_shared(mut gpu, caps, mut rings[i], i, f, b, program_scene, now, d.revision, screen.marks, d.covered) ?? ()
@@ -1096,18 +1103,22 @@ priv fn share_picture(mut gpu: compositor.Engine, caps: compositor.BackendCaps,
             }
             if !missing && f.scene.is_some() {
                 if feed_scene_index(setup, f) is .Some(sc) {
-                    state.scene = sc
-                    state.vertical = sc
+                    set_demand_scene_override(mut state, view.canvas, sc)
                 } else { missing = true }
             }
             view.time_ns = now.to_i64()
             let pic = if missing {
                 compositor.Scene.new(f.width, f.height, d.epoch)
+            } else if !view.canvas.is_empty() && f.scene.is_none() && f.source.is_none() && !f.preview {
+                view.pattern_slot = .Some(pattern_slot)
+                extra_canvas_frame(mut gpu, caps, b, mut trans, mut extra_trans, mut off, mut lcache, lctx, setup, state, due, slot, view, live, clips, mut screen, caps.max_layers.to_u64())
             } else {
                 if f.preview {
-                    let sc = if view.canvas == "vertical" { d.vertical_preview ?? d.vertical } else { d.preview ?? d.scene }
-                    state.scene = sc
-                    state.vertical = sc
+                    let sc = selected_canvas_preview(d, view.canvas) ?? selected_canvas_scene(d, view.canvas)
+                    set_demand_scene_override(mut state, view.canvas, sc)
+                }
+                if f.source.is_none() && (f.preview || f.scene.is_some()) {
+                    view.temporal_feed = projector_temporal_feed_id(i)
                 }
                 view.pattern_slot = .Some(pattern_slot)
                 compose_resolved(mut gpu, caps, mut off, mut lcache, lctx, setup, state, slot, view, live, clips, .None, mut screen, .Draw, false, .Live, caps.max_layers.to_u64())

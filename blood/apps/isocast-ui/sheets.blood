@@ -52,6 +52,16 @@ priv fn switch(mut v: ui.View<Msg>, p: Pal, key: str, on: bool, move msg: Msg) {
     v.on_click(move msg)
 }
 
+/// A toggle switch that renders dimmed and inert when disabled.
+priv fn switch_if(mut v: ui.View<Msg>, p: Pal, key: str, on: bool, enabled: bool, move msg: Msg) {
+    if enabled { switch(mut v, p, key, on, move msg); return }
+    let track = v.style(ui.Style { bg: .Some(if on { p.solid } else { p.control }), radius: 10.0, opacity: 0.45 })
+    let knob = v.style(ui.Style { bg: .Some(if on { p.on_solid } else { p.dim }), radius: 7.0 })
+    v.row(key, ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: if on { .End } else { .Start }, pad: ui.Insets.xy(3.0, 0.0), style: track }) { mut v =>
+        v.rect("knob", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 }, style: knob })
+    }
+}
+
 /// A pop-up style button that steps to the next choice.
 priv fn stepper(mut v: ui.View<Msg>, p: Pal, key: str, label: str, move msg: Msg) {
     let st = v.style(ui.Style { bg: .Some(p.control), hover_bg: .Some(p.control_hot), pressed_bg: .Some(p.press), radius: 5.0 })
@@ -83,7 +93,7 @@ priv fn template_card(m: Model, mut v: ui.View<Msg>, p: Pal, i: u64) {
     v.col_ix(i, ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
         v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
             fill_text(mut v, "name", t.name, heading(), p.ink)
-            button(mut v, p, "use", if current { "In use" } else { "Use" }, if current { .Quiet } else { .Plain }, .Hug, 24.0, !current && m.installing.is_empty(), .UseTemplate(t.id.clone()))
+            button(mut v, p, "use", if current { "In use" } else { "Use" }, if current { .Quiet } else { .Plain }, .Hug, 24.0, !current && m.installing.is_empty() && far_may_edit(m), .UseTemplate(t.id.clone()))
         }
         fill_text(mut v, "summary", t.summary, small(), p.dim)
         fill_text(mut v, "outputs", t.outputs_summary, small(), p.faint)
@@ -124,7 +134,8 @@ priv fn stream_detail(m: Model) -> str {
         out.push(provider_name(a.provider))
     }
     if out.is_empty() { return "No platform connected" }
-    if m.stats.kbps is .Some(k) { "$out · ${grouped(k.to_u64())} kb/s" } else { out }
+    if social_viewer_total(m) is .Some(n) { out.push(" \u{00b7} ${social_viewers_text(n)}") }
+    if m.stats.kbps is .Some(k) { "$out \u{00b7} ${grouped(k.to_u64())} kb/s" } else { out }
 }
 
 priv fn connect_sheet(m: Model, mut v: ui.View<Msg>, p: Pal) {
@@ -135,7 +146,10 @@ priv fn connect_sheet(m: Model, mut v: ui.View<Msg>, p: Pal) {
             chip(mut v, p, "remote", "Remote", m.connect_tab is .Remote, .ConnectTab(.Remote))
         }
         match m.connect_tab {
-            .Accounts => group(mut v, p, "accounts", "") { mut v => account_rows(m, mut v, p) }
+            .Accounts => {
+                group(mut v, p, "accounts", "") { mut v => account_rows(m, mut v, p) }
+                social_connect_chat_row(m, mut v, p)
+            }
             .Phone => group(mut v, p, "phone", "") { mut v => irl_rows(m, mut v, p) }
             .Remote => remote_rows(m, mut v, p)
         }
@@ -143,24 +157,81 @@ priv fn connect_sheet(m: Model, mut v: ui.View<Msg>, p: Pal) {
 }
 
 priv fn account_rows(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    if m.remote_engine {
+        v.row("local", ui.Box { h: .Fixed { pt: 40.0 }, align: .Center }) { mut v =>
+            fill_text(mut v, "t", "Platform accounts are managed on the engine's computer.", body(), p.dim)
+        }
+        return
+    }
+    if !m.socialx.accounts_error.is_empty() {
+        v.row("err", ui.Box { h: .Fixed { pt: 40.0 }, align: .Center }) { mut v =>
+            fill_text(mut v, "t", m.socialx.accounts_error, body(), p.red_ink)
+        }
+        return
+    }
+    if m.accounts.is_empty() && !m.socialx.accounts_loaded {
+        v.row("loading", ui.Box { h: .Fixed { pt: 40.0 }, align: .Center }) { mut v =>
+            fill_text(mut v, "t", if m.ready() { "Asking the engine\u{2026}" } else { "The engine is offline." }, body(), p.dim)
+        }
+        return
+    }
+    let shown = 0u64
     for i in 0..m.accounts.len() {
         let a = m.accounts[i]
+        if !a.configured { continue }
         let (text, bad) = a.said()
         let verb = a.verb()
-        if i > 0 { hairline(mut v, "sep-$i", p.line) }
-        v.row_ix(i, ui.Box { h: .Fixed { pt: 52.0 }, align: .Center, gap: 10.0 }) { mut v =>
+        let has_code = a.state == "waiting" && !a.user_code.is_empty()
+        let has_chat = a.connected && (m.mode is .Demo || !social_account_channel(a).is_empty())
+        if shown > 0 { hairline(mut v, "sep-$i", p.line) }
+        shown += 1
+        v.row_ix(i, ui.Box { h: .Fixed { pt: 54.0 }, align: .Center, gap: 10.0 }) { mut v =>
             v.col("text", ui.Box { gap: 2.0 }) { mut v =>
                 v.row("who", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
                     say(mut v, "name", provider_name(a.provider), heading(), p.ink)
-                    one_line(mut v, "status", text, 520.0, small(), if bad { p.red_ink } else if a.connected && !a.busy() { p.green_ink } else { p.faint })
+                    if has_code {
+                        say(mut v, "code", a.user_code, mono(), p.ink)
+                        one_line(mut v, "status", "Enter this code on ${provider_name(a.provider)}", 300.0, small(), p.dim)
+                    } else {
+                        one_line(mut v, "status", text, 340.0, small(), if bad { p.red_ink } else if a.connected && !a.busy() { p.green_ink } else { p.faint })
+                    }
                 }
-                fill_text(mut v, "info", if !a.connected { "Connect to stream here and read its chat." } else if a.info.title.is_empty() { "Its title and category are in Settings, under Stream." } else { "${a.info.title} · ${a.info.category_name}" }, small(), p.dim)
+                let info = if has_code {
+                    "Approve Isocast in your browser; this window updates once you finish."
+                } else if !a.connected {
+                    "Sign in to set up streaming, edit stream info and read chat."
+                } else if !a.info.title.is_empty() && !a.info.category_name.is_empty() {
+                    "${a.info.title} \u{00b7} ${a.info.category_name}"
+                } else if !a.info.title.is_empty() {
+                    a.info.title.clone()
+                } else if a.stream_ready {
+                    "Stream key saved. Edit title and category anytime."
+                } else {
+                    "Signed in. Set up streaming or edit title and category."
+                }
+                one_line(mut v, "info", info, 400.0, small(), p.dim)
             }
-            if a.connected && !a.login.is_empty() {
+            if has_code {
+                button(mut v, p, "copy", "Copy code", .Plain, .Hug, 24.0, true, .SocialX(.CopyCode(i)))
+                if !a.verify_url.is_empty() { button(mut v, p, "open", "Open page", .Quiet, .Hug, 24.0, true, .SocialX(.OpenVerify(i))) }
+            }
+            if a.connected && m.mode is .Live && m.can("account_stream_setup") && !a.stream_ready {
+                button(mut v, p, "setup", "Use for stream", .Plain, .Hug, 24.0, far_may_local(m) && !a.busy(),
+                    .SocialX(.SetupStream { index: i, dest: "auto", server: "" }))
+            }
+            if has_chat {
                 say(mut v, "chat-label", "Chat", small(), p.dim)
                 switch(mut v, p, "chat", a.chat, .AccountChat(i))
             }
-            if !verb.is_empty() { button(mut v, p, "toggle", verb, if verb == "Connect" { .Solid } else { .Plain }, .Fixed { pt: 112.0 }, 24.0, m.ready(), .Account(i)) }
+            if a.connected {
+                button(mut v, p, "edit", "Edit", .Quiet, .Hug, 24.0, far_may_local(m), .SocialX(.OpenAccount(i)))
+            }
+            if !verb.is_empty() { button(mut v, p, "toggle", verb, if verb == "Connect" { .Solid } else { .Plain }, .Fixed { pt: 96.0 }, 24.0, far_may_local(m), .Account(i)) }
+        }
+    }
+    if shown == 0 {
+        v.row("none", ui.Box { h: .Fixed { pt: 44.0 }, align: .Center }) { mut v =>
+            fill_text(mut v, "t", "No platform sign-in is set up in this build. Paste a stream key in Settings, or add chat channels below.", small(), p.dim)
         }
     }
 }
@@ -170,66 +241,132 @@ priv const OTHERS: u64 = 3
 
 priv fn role_name(r: isocast.remote.Role) -> str { match r { .Viewer => "Viewer", .Operator => "Operator", .Admin => "Admin" } }
 
-priv fn remote_rows(m: Model, mut v: ui.View<Msg>, p: Pal) {
-    if !m.remote_api { say(mut v, "unavailable", "This engine has no remote control yet.", body(), p.dim); return }
+priv fn remote_device_list(m: Model, mut v: ui.View<Msg>, p: Pal, local: bool) {
     let r = m.remote
-    group(mut v, p, "remote", "") { mut v =>
-        v.row("allow", ui.Box { h: .Fixed { pt: 52.0 }, align: .Center, gap: 10.0 }) { mut v =>
-            let detail = if !m.ready() { "Waiting for the engine." } else if !r.problem.is_empty() { r.problem.clone() }
-                else if !r.enabled { "Off. Nothing listens until you turn it on." }
-                else if r.address.is_empty() { "No network address available." }
-                else if r.address.starts_with("127.") || r.address.starts_with("[::1]") { "This computer only: ${r.address}" }
-                else { "Connect to ${r.address}" }
-            two_lines(mut v, p, "Let other computers control this one", detail, if r.problem.is_empty() { p.faint } else { p.red_ink })
-            switch(mut v, p, "switch", r.enabled, .Remote(.Toggle))
+    for i in 0..r.devices.len() {
+        let d = r.devices[i]
+        if i > 0 { hairline(mut v, "sep-$i", p.line) }
+        v.row_ix(i, ui.Box { h: .Fixed { pt: 52.0 }, align: .Center, gap: 10.0 }) { mut v =>
+            v.col("text", ui.Box { gap: 2.0 }) { mut v =>
+                fill_text(mut v, "name", d.label, body(), p.ink)
+                v.row("detail", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    say(mut v, "pin", d.pin, mono(), p.dim)
+                    fill_text(mut v, "seen", d.seen, small(), if d.seen.starts_with("Connected") { p.green_ink } else { p.faint })
+                }
+            }
+            if local {
+                if r.confirm_revoke == d.id {
+                    button(mut v, p, "revoke-cancel", "Cancel", .Quiet, .Hug, 24.0, true, .Remote(.CancelRevoke))
+                    button(mut v, p, "revoke-confirm", "Revoke", .Danger, .Hug, 24.0, true, .Remote(.Revoke(d.id.clone())))
+                } else {
+                    v.row("role", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+                        for role in [isocast.remote.Role.Viewer, isocast.remote.Role.Operator, isocast.remote.Role.Admin] {
+                            chip(mut v, p, role.name(), role_name(role), d.role == role, .Remote(.Role { id: d.id.clone(), role }))
+                        }
+                    }
+                    button(mut v, p, "revoke", "Revoke", .Quiet, .Hug, 24.0, true, .Remote(.AskRevoke(d.id.clone())))
+                }
+            } else {
+                say(mut v, "role-text", role_name(d.role), small(), p.dim)
+            }
         }
-        if r.enabled && r.problem.is_empty() && !r.others.is_empty() {
+    }
+}
+
+priv fn remote_rows(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    let r = m.remote
+    let local = !m.remote_engine
+    let can_see_admin = local || far_role(m) is .Some(.Admin)
+    group(mut v, p, "remote", "") { mut v =>
+        v.row("engines", ui.Box { h: .Fixed { pt: 46.0 }, align: .Center, gap: 10.0 }) { mut v =>
+            if local {
+                let sub = if m.farx.paired.is_empty() { "Discover, pair with or switch to another engine." }
+                    else { "Using this ${computer(here())} \u{00b7} ${m.farx.paired.len()} paired" }
+                two_lines(mut v, p, "Control another computer", sub, p.faint)
+                button(mut v, p, "open", "Engines\u{2026}", .Plain, .Hug, 24.0, true, .FarX(.Open("engines:connect")))
+            } else {
+                let role_s = if m.connected && far_role(m) is .Some(rl) { "${far_role_label(rl)} access" } else { far_offline_label(m) }
+                two_lines(mut v, p, "Controlling ${far_engine_label(m)}", role_s, p.faint)
+                button(mut v, p, "local", "Use this ${computer(here())}", .Quiet, .Hug, 24.0, true, .FarX(.SwitchLocal))
+                button(mut v, p, "open", "Engines\u{2026}", .Plain, .Hug, 24.0, true, .FarX(.Open("engines:connect")))
+            }
+        }
+        if !m.remote_api {
+            hairline(mut v, "no-api-line", p.line)
+            v.row("unavailable", ui.Box { h: .Fixed { pt: 40.0 }, align: .Center }) { mut v =>
+                fill_text(mut v, "t", "This engine has no remote control yet.", body(), p.dim)
+            }
+            return
+        }
+        hairline(mut v, "engines-line", p.line)
+        v.row("allow", ui.Box { h: .Fixed { pt: 50.0 }, align: .Center, gap: 10.0 }) { mut v =>
+            if local {
+                let detail = if !m.ready() { "Waiting for the engine." } else if !r.problem.is_empty() { r.problem.clone() }
+                    else if !r.enabled { "Off. Nothing listens until you turn it on." }
+                    else if r.address.is_empty() { "No network address available." }
+                    else if r.address.starts_with("127.") || r.address.starts_with("[::1]") { "This computer only: ${r.address}" }
+                    else { "Connect to ${r.address}" }
+                two_lines(mut v, p, "Let other computers control this one", detail, if r.problem.is_empty() { p.faint } else { p.red_ink })
+                switch(mut v, p, "switch", r.enabled, .Remote(.Toggle))
+            } else {
+                let detail = if r.address.is_empty() { "Managed on that computer." } else { "Listening at ${r.address} \u{00b7} managed on that computer." }
+                two_lines(mut v, p, "Remote access", detail, p.faint)
+            }
+        }
+        if local && r.enabled && r.problem.is_empty() && !r.others.is_empty() {
             hairline(mut v, "also-line", p.line)
-            v.row("also", ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, gap: 10.0 }) { mut v =>
+            v.row("also", ui.Box { h: .Fixed { pt: 38.0 }, align: .Center, gap: 10.0 }) { mut v =>
                 fill_text(mut v, "name", "Also at", body(), p.ink)
                 let first = std.text.join([r.others[i].clone() for i in 0..std.num.min(r.others.len(), OTHERS)], ", ")
                 say(mut v, "list", if r.others.len() > OTHERS { "$first and ${r.others.len() - OTHERS} more" } else { first }, mono(), p.dim)
             }
         }
         hairline(mut v, "sep", p.line)
-        v.row("identity", ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, gap: 10.0 }) { mut v =>
-            fill_text(mut v, "name", "This ${computer(here())}", body(), p.ink)
+        v.row("identity", ui.Box { h: .Fixed { pt: 38.0 }, align: .Center, gap: 10.0 }) { mut v =>
+            fill_text(mut v, "name", if local { "This ${computer(here())}" } else { "Engine identity" }, body(), p.ink)
             say(mut v, "pin", if r.identity.is_empty() { "No identity yet" } else { r.identity.clone() }, mono(), p.dim)
         }
-    }
-    group(mut v, p, "devices", "Paired devices") { mut v =>
-        if r.devices.is_empty() {
-            v.row("none", ui.Box { h: .Fixed { pt: 44.0 }, align: .Center }) { mut v => fill_text(mut v, "text", "No paired devices.", small(), p.dim) }
-        }
-        for i in 0..r.devices.len() {
-            let d = r.devices[i]
-            if i > 0 { hairline(mut v, "sep-$i", p.line) }
-            v.row_ix(i, ui.Box { h: .Fixed { pt: 52.0 }, align: .Center, gap: 10.0 }) { mut v =>
-                v.col("text", ui.Box { gap: 2.0 }) { mut v =>
-                    fill_text(mut v, "name", d.label, body(), p.ink)
-                    v.row("detail", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                        say(mut v, "pin", d.pin, mono(), p.dim)
-                        fill_text(mut v, "seen", d.seen, small(), if d.seen.starts_with("Connected") { p.green_ink } else { p.faint })
-                    }
-                }
-                v.row("role", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
-                    for role in [isocast.remote.Role.Viewer, isocast.remote.Role.Operator, isocast.remote.Role.Admin] {
-                        chip(mut v, p, role.name(), role_name(role), d.role == role, .Remote(.Role { id: d.id.clone(), role }))
-                    }
-                }
-                button(mut v, p, "revoke", "Revoke", .Danger, .Hug, 24.0, true, .Remote(.Revoke(d.id.clone())))
+        if can_see_admin {
+            hairline(mut v, "folders-line", p.line)
+            v.row("folders", ui.Box { h: .Fixed { pt: 38.0 }, align: .Center, gap: 10.0 }) { mut v =>
+                fill_text(mut v, "name", "Shared folders", body(), p.ink)
+                let n = r.folders.len()
+                let summary = if !r.folders_error.is_empty() { "Error" }
+                    else if n == 0 { "None shared" }
+                    else if n == 1 { "1 folder" }
+                    else { "$n folders" }
+                say(mut v, "count", summary, small(), if !r.folders_error.is_empty() { p.red_ink } else { p.dim })
+                button(mut v, p, "edit", if local { "Edit\u{2026}" } else { "View\u{2026}" }, .Quiet, .Hug, 24.0, m.ready(), .FarX(.Open("folders:connect")))
             }
         }
     }
+    if !m.remote_api { return }
+    group(mut v, p, "devices", "Paired devices") { mut v =>
+        if !can_see_admin {
+            v.row("none", ui.Box { h: .Fixed { pt: 44.0 }, align: .Center }) { mut v =>
+                fill_text(mut v, "text", "Admin access is needed to list paired devices on this engine.", small(), p.dim)
+            }
+        } else if r.devices.is_empty() {
+            v.row("none", ui.Box { h: .Fixed { pt: 44.0 }, align: .Center }) { mut v => fill_text(mut v, "text", "No paired devices.", small(), p.dim) }
+        } else if r.devices.len() > 3 {
+            v.scroll("scroll", ui.Box { h: .Fixed { pt: 158.0 } }) { mut v => remote_device_list(m, mut v, p, local) }
+        } else {
+            remote_device_list(m, mut v, p, local)
+        }
+    }
     v.row("foot", ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, gap: 12.0, pad: ui.Insets { bottom: 6.0 } }) { mut v =>
+        if !local {
+            fill_text(mut v, "about", "Pairing, roles and shared folders are changed on ${far_engine_label(m)}.", small(), p.faint)
+            return
+        }
         match r.pair {
             .Some(w) if w.is_invitation() => invitation_foot(m, mut v, p, w)
             .Some(w) => {
                 let left = countdown(m.pair_left_s() * 1000)
                 say(mut v, "code", spaced_code(w.code), digits(), if w.closing > 0 { p.dim } else { p.ink })
-                fill_text(mut v, "left", if w.stuck { "Couldn't cancel — code stays valid until it expires in $left" } else if w.closing > 0 { "Cancelling… the code still works, for $left at most." } else { "Enter this code on the other computer. $left left." },
+                fill_text(mut v, "left", if w.stuck { "Couldn't cancel \u{2014} code stays valid until it expires in $left" } else if w.closing > 0 { "Cancelling\u{2026} the code still works, for $left at most." } else { "Enter this code on the other computer. $left left." },
                     small(), if w.stuck { p.red_ink } else { p.dim })
-                button(mut v, p, "cancel", if w.closing > 0 { "Cancelling…" } else if w.stuck { "Try again" } else { "Cancel" }, .Quiet, .Hug, 24.0, w.closing == 0 && m.ready(), .Remote(.CancelPair))
+                button(mut v, p, "cancel", if w.closing > 0 { "Cancelling\u{2026}" } else if w.stuck { "Try again" } else { "Cancel" }, .Quiet, .Hug, 24.0, w.closing == 0 && m.ready(), .Remote(.CancelPair))
             }
             .None => {
                 fill_text(mut v, "about", if r.enabled { "A code works once, for two minutes." } else { "Turn on remote control to pair a device." }, small(), p.faint)
@@ -266,72 +403,156 @@ priv fn preview_head(mut v: ui.View<Msg>, p: Pal, key: str, title: str, state: s
 }
 
 priv fn slides_sheet(m: Model, mut v: ui.View<Msg>, p: Pal) {
-    let .Some(now) = m.slide_view() else {
-        sheet(mut v, p, "Slides", m.service.error, 560.0) { mut v => fill_text(mut v, "empty", "No service loaded.", small(), p.dim) }
-        return
-    }
-    let live = m.service.items[now.item]
-    let section = if now.stage.section.is_empty() || live.cards.len() == 1 { "" } else { ", ${now.stage.section}" }
-    sheet(mut v, p, "Slides", "${live.title}$section", 1180.0) { mut v =>
-        v.row("body", ui.Box { gap: 16.0 }) { mut v =>
-            service_list(m, mut v, p, now.item)
-            slide_grid(m, mut v, p, now)
-            slide_outputs(m, mut v, p, now)
+    let sw = std.num.min(1180.0, v.width() - 24.0)
+    let sh = std.num.min(680.0, std.num.max(380.0, v.height() - DESK_Y - 24.0))
+    let compact = sw < 1140.0
+    let short = sh < 640.0
+    let view_opt = m.slide_view()
+    let sub = if view_opt is .Some(now) && now.item < m.service.items.len() {
+        let live = m.service.items[now.item]
+        let section = if now.stage.section.is_empty() || live.cards.len() == 1 { "" } else { ", ${now.stage.section}" }
+        if m.service.name.is_empty() { "${live.title}$section" } else { "${m.service.name} \u{00b7} ${live.title}$section" }
+    } else if m.service.loaded { m.service.name.clone() } else { "" }
+    let can_edit = m.mode is .Demo || (m.connected && m.can("slides_edit"))
+    let can_add_text = m.mode is .Demo || (m.connected && m.can("slides_add_text"))
+    let has_outs = deck_has_display_outputs(m) && m.mode is .Live && m.projector_api && !m.remote_engine && m.can("slides_open_outputs")
+    v.col("center", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(GAP) }) { mut v =>
+        let st = sheet_style(mut v, p)
+        let box_w = if view_opt.is_some() { sw } else { std.num.min(680.0, sw) }
+        let box_h: ui.Sizing = if view_opt.is_some() { .Fixed { pt: sh } } else { .Fixed { pt: std.num.min(340.0, sh) } }
+        v.col("sheet", ui.Box { w: .Fixed { pt: box_w }, h: box_h, gap: 12.0, pad: ui.Insets.all(20.0), style: st }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, gap: 8.0 }) { mut v =>
+                say(mut v, "title", "Slides", heading(), p.ink)
+                fill_text(mut v, "sub", sub, small(), p.dim)
+                if has_outs {
+                    let (opened, total) = deck_outputs_open_count(m)
+                    let all_open = opened == total && total > 0
+                    button(mut v, p, "outs", if all_open { "Close outputs" } else { "Open outputs" }, .Plain, .Hug, 26.0, true, .DeckX(.ToggleOutputs(all_open)))
+                }
+                if can_add_text && !m.scenes.is_empty() {
+                    pop(mut v, p, "add-text", "Add to scene", 118.0, "deckx:add-text")
+                }
+                if can_edit {
+                    pop(mut v, p, "menu", "Service", 88.0, "deckx:service-menu")
+                }
+                button(mut v, p, "close", "Close", .Quiet, .Hug, 24.0, true, .Close)
+            }
+            deck_error_bar(m, mut v, p)
+            if view_opt is .Some(now) && now.item < m.service.items.len() {
+                let svc_w = if compact { 196.0 } else { 216.0 }
+                let out_w = if compact { 272.0 } else { 300.0 }
+                v.row("body", ui.Box { h: .Fill, gap: 16.0 }) { mut v =>
+                    service_list(m, mut v, p, now.item, svc_w, can_edit)
+                    slide_grid(m, mut v, p, now, compact)
+                    slide_outputs(m, mut v, p, now, out_w, short)
+                }
+            } else {
+                deck_empty_body(m, mut v, p)
+            }
         }
     }
-    v.key(.Right, ui.Mods {}, .Slide(.Next))
-    v.key(.PageDown, ui.Mods {}, .Slide(.Next))
-    v.key(.Left, ui.Mods {}, .Slide(.Prev))
-    v.key(.PageUp, ui.Mods {}, .Slide(.Prev))
+    if view_opt.is_some() {
+        v.key(.Right, ui.Mods {}, .Slide(.Next))
+        v.key(.PageDown, ui.Mods {}, .Slide(.Next))
+        v.key(.Left, ui.Mods {}, .Slide(.Prev))
+        v.key(.PageUp, ui.Mods {}, .Slide(.Prev))
+    }
 }
 
-priv fn service_list(m: Model, mut v: ui.View<Msg>, p: Pal, live: u64) {
-    v.col("service", ui.Box { w: .Fixed { pt: 216.0 }, gap: 6.0 }) { mut v =>
-        say(mut v, "label", "Service", ui.Font { face: FACE_MEDIUM, ..small() }, p.dim)
-        v.col("items", ui.Box {}) { mut v =>
+priv fn service_list(m: Model, mut v: ui.View<Msg>, p: Pal, live: u64, w: f32, can_edit: bool) {
+    let sel = if m.service.browse < m.service.items.len() { m.service.browse } else { live }
+    v.col("service", ui.Box { w: .Fixed { pt: w }, h: .Fill, gap: 6.0 }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, gap: 4.0 }) { mut v =>
+            fill_text(mut v, "label", "Service", ui.Font { face: FACE_MEDIUM, ..small() }, p.dim)
+            if can_edit {
+                pop(mut v, p, "add", "Add", 64.0, "deckx:add-item")
+            }
+        }
+        v.scroll("items", ui.Box { h: .Fill }) { mut v =>
             for i in 0..m.service.items.len() {
                 let it = m.service.items[i]
-                let row = row_style(mut v, p, i == m.service.browse)
+                let row = row_style(mut v, p, i == sel)
                 v.row_ix(i, ui.Box { h: .Fixed { pt: 44.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0), style: row }) { mut v =>
-                    let detail = if it.key.is_empty() { it.kind.clone() } else { "${it.kind} · ${slides.transpose(it.key, m.service.steps)}" }
-                    two_lines(mut v, p, it.title, detail, p.faint)
+                    let detail = if it.key.is_empty() { it.kind.clone() } else { "${it.kind} \u{00b7} ${slides.transpose(it.key, m.service.steps)}" }
+                    let text_w = w - 16.0 - (if i == live { 38.0 } else { 0.0 })
+                    v.col("text", ui.Box { gap: 1.0 }) { mut v =>
+                        one_line(mut v, "name", it.title, text_w, body(), p.ink)
+                        one_line(mut v, "detail", detail, text_w, small(), p.faint)
+                    }
                     if i == live { say(mut v, "now", "Now", small_strong(), p.red_ink) }
                 }
                 v.on_click(.Slide(.Browse(i)))
             }
         }
+        if can_edit && sel < m.service.items.len() {
+            let it = m.service.items[sel]
+            hairline(mut v, "rule", p.line)
+            if !m.deckx.confirm_remove.is_empty() && m.deckx.confirm_remove == it.id {
+                v.row("actions", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, gap: 4.0 }) { mut v =>
+                    fill_text(mut v, "ask", "Remove item?", small(), p.dim)
+                    button(mut v, p, "keep", "Keep", .Quiet, .Hug, 22.0, true, .DeckX(.AskRemove("")))
+                    button(mut v, p, "yes", "Remove", .Danger, .Hug, 22.0, true, .DeckX(.ConfirmRemove(it.id.clone())))
+                }
+            } else {
+                let can_up = sel > 0
+                let can_dn = sel + 1 < m.service.items.len()
+                let editable = it.raw_kind is "song" | "scripture" | "announcement"
+                v.row("actions", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, gap: 4.0 }) { mut v =>
+                    symbol(mut v, p, "up", .ArrowUp, if can_up { p.dim } else { p.faint }, if can_up { .DeckX(.MoveItem { id: it.id.clone(), delta: -1 }) } else { .Nop })
+                    v.describe_label("Move up")
+                    symbol(mut v, p, "down", .ArrowDown, if can_dn { p.dim } else { p.faint }, if can_dn { .DeckX(.MoveItem { id: it.id.clone(), delta: 1 }) } else { .Nop })
+                    v.describe_label("Move down")
+                    v.spacer("fill", .Fill, .Fixed { pt: 1.0 })
+                    if editable {
+                        symbol(mut v, p, "edit", .Pencil, p.dim, .DeckX(.EditItem(sel)))
+                        v.describe_label("Edit item")
+                    }
+                    symbol(mut v, p, "remove", .Trash, p.dim, .DeckX(.AskRemove(it.id.clone())))
+                    v.describe_label("Remove item")
+                }
+            }
+        }
     }
 }
 
-priv fn slide_grid(m: Model, mut v: ui.View<Msg>, p: Pal, now: slides.View) {
-    let item = m.service.browse
+priv fn slide_grid(m: Model, mut v: ui.View<Msg>, p: Pal, now: slides.View, compact: bool) {
+    let item = if m.service.browse < m.service.items.len() { m.service.browse } else { now.item }
     let it = m.service.items[item]
     v.col("slides", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
-        v.row("tools", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, gap: 6.0 }) { mut v =>
-            button(mut v, p, "prev", "Previous", .Plain, .Hug, 26.0, true, .Slide(.Prev))
+        v.row("tools", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, gap: if compact { 4.0 } else { 6.0 } }) { mut v =>
+            button(mut v, p, "prev", if compact { "Prev" } else { "Previous" }, .Plain, .Hug, 26.0, true, .Slide(.Prev))
             button(mut v, p, "next", "Next", .Solid, .Hug, 26.0, true, .Slide(.Next))
-            v.spacer("gap", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
+            if !compact { v.spacer("gap", .Fixed { pt: 4.0 }, .Fixed { pt: 1.0 }) }
             let layer = now.audience.layer
             chip(mut v, p, "live", "Live", layer == .Live, .Slide(.Layer(.Live)))
-            chip(mut v, p, "clear", "Clear Text", layer == .ClearText, .Slide(.Layer(.ClearText)))
-            chip(mut v, p, "logo", "Logo", layer == .Logo, .Slide(.Layer(.Logo)))
+            chip(mut v, p, "clear", if compact { "Clear" } else { "Clear Text" }, layer == .ClearText, .Slide(.Layer(.ClearText)))
+            chip(mut v, p, "clear-all", "Clear All", layer == .ClearAll, .Slide(.Layer(.ClearAll)))
             chip(mut v, p, "blackout", "Blackout", layer == .Blackout, .Slide(.Layer(.Blackout)))
             v.spacer("fill", .Fill, .Fixed { pt: 1.0 })
-            if !it.key.is_empty() {
+            if !it.key.is_empty() || it.has_chords {
                 symbol(mut v, p, "down", .Minus, p.dim, .Slide(.Transpose(-1)))
+                let key_label = if !it.key.is_empty() { "Key ${slides.transpose(it.key, m.service.steps)}" }
+                    else if m.service.steps > 0 { "+${m.service.steps}" }
+                    else { "${m.service.steps}" }
                 let key = v.style(ui.Style { font: ui.Font { align: .Center, ..small() }, color: .Some(p.ink) })
-                v.text_box("key", "Key ${slides.transpose(it.key, m.service.steps)}", .Fixed { pt: 52.0 }, .Hug, key)
+                let key_w = std.num.max(52.0, v.measure_text(key_label, small()) + 6.0)
+                v.text_box("key", key_label, .Fixed { pt: key_w }, .Hug, key)
                 symbol(mut v, p, "up", .Plus, p.dim, .Slide(.Transpose(1)))
             }
         }
         v.scroll("grid", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+            if it.cards.is_empty() {
+                fill_text(mut v, "header-note", "Section header. Skipped when stepping through slides.", small(), p.faint)
+            }
             let start: u64 = 0
             let group: u64 = 0
             while start < it.cards.len() {
                 let end = start + 1
                 while end < it.cards.len() && it.cards[end].section == it.cards[start].section { end += 1 }
                 v.col_ix(group, ui.Box { gap: 6.0 }) { mut v =>
-                    say(mut v, "section", it.cards[start].section, ui.Font { face: FACE_MEDIUM, ..small() }, p.dim)
+                    if !it.cards[start].section.is_empty() {
+                        say(mut v, "section", it.cards[start].section, ui.Font { face: FACE_MEDIUM, ..small() }, p.dim)
+                    }
                     let j = start
                     while j < end {
                         v.row_ix(j, ui.Box { gap: 8.0 }) { mut v =>
@@ -352,26 +573,36 @@ priv fn slide_card(mut v: ui.View<Msg>, p: Pal, c: SlideCard, ix: u64, item: u64
     let st = v.style(ui.Style { bg: .Some(if current { p.select } else { p.bar }), hover_bg: .Some(if current { p.select } else { p.hover }),
         radius: 5.0 })
     v.row_ix(ix, ui.Box { gap: 8.0, pad: ui.Insets.all(10.0), style: st }) { mut v =>
-        fill_text(mut v, "text", c.text, small(), if current { p.ink } else { p.dim })
+        fill_text(mut v, "text", if c.text.is_empty() { "Blank slide" } else { c.text.clone() }, small(), if c.text.is_empty() { p.faint } else if current { p.ink } else { p.dim })
         say(mut v, "n", "${slide + 1}", mono(), if current { p.ink } else { p.faint })
     }
     v.on_click(.Slide(.Go { item, slide }))
 }
 
 /// The stage slide as musicians read it: each chord over the words it starts on.
-priv fn stage_lines(mut v: ui.View<Msg>, p: Pal, text: str) {
+priv fn stage_lines(mut v: ui.View<Msg>, text: str, max_w: f32) {
+    let ink = rgb(ON_VIDEO)
     v.col("current", ui.Box { gap: 2.0 }) { mut v =>
         let i: u64 = 0
         for raw in std.text.split_views(text, "\n") {
-            let parts = chord_parts(raw.to_owned())
+            let line = raw.to_owned()
+            let parts = chord_parts(line)
             if parts.len() == 1 && parts[0].chord.is_empty() {
-                v.row_ix(i, ui.Box {}) { mut v => fill_text(mut v, "words", parts[0].words, small(), p.ink) }
+                v.row_ix(i, ui.Box {}) { mut v => fill_text(mut v, "words", parts[0].words, small(), ink) }
             } else {
-                v.row_ix(i, ui.Box {}) { mut v =>
-                    for j in 0..parts.len() {
-                        v.col_ix(j, ui.Box { w: .Hug }) { mut v =>
-                            say(mut v, "chord", if parts[j].chord.is_empty() { " " } else { parts[j].chord.clone() }, small_strong(), p.ink)
-                            say(mut v, "words", parts[j].words, small(), p.ink)
+                let total_w = 0.0f32
+                for part in parts {
+                    total_w += std.num.max(v.measure_text(part.chord, small_strong()), v.measure_text(part.words, small()))
+                }
+                if total_w > max_w {
+                    v.row_ix(i, ui.Box {}) { mut v => fill_text(mut v, "words", line, small(), ink) }
+                } else {
+                    v.row_ix(i, ui.Box {}) { mut v =>
+                        for j in 0..parts.len() {
+                            v.col_ix(j, ui.Box { w: .Hug }) { mut v =>
+                                say(mut v, "chord", if parts[j].chord.is_empty() { " " } else { parts[j].chord.clone() }, small_strong(), ink)
+                                say(mut v, "words", parts[j].words, small(), ink)
+                            }
                         }
                     }
                 }
@@ -381,22 +612,22 @@ priv fn stage_lines(mut v: ui.View<Msg>, p: Pal, text: str) {
     }
 }
 
-priv fn slide_outputs(m: Model, mut v: ui.View<Msg>, p: Pal, now: slides.View) {
+priv fn slide_outputs(m: Model, mut v: ui.View<Msg>, p: Pal, now: slides.View, w: f32, short: bool) {
     let a = now.audience
     let l = now.lower_third
     let s = now.stage
-    v.col("outputs", ui.Box { w: .Fixed { pt: 300.0 }, gap: 8.0 }) { mut v =>
+    let on_ink = rgb(ON_VIDEO)
+    let on_dim = rgb(ON_VIDEO_DIM)
+    let aud_h = if short { 132.0 } else { half(w * 9.0 / 16.0) }
+    v.scroll("outputs", ui.Box { w: .Fixed { pt: w }, h: .Fill, gap: 8.0 }) { mut v =>
         preview_head(mut v, p, "audience-head", "Audience", layer_label(a.layer))
-        let black = v.style(ui.Style { bg: .Some(rgb(0x000000u32)), border: .Some(p.line), border_w: 1.0, radius: 4.0 })
-        v.col("audience", ui.Box { h: .Fixed { pt: 169.0 }, justify: .Center, gap: 8.0, pad: ui.Insets.xy(14.0, 10.0), style: black }) { mut v =>
-            let centred = v.style(ui.Style { font: ui.Font { align: .Center, ..body() }, color: .Some(p.ink) })
-            if a.layer == .Logo {
-                let mark = v.style(ui.Style { font: ui.Font { align: .Center, ..heading() }, color: .Some(p.dim) })
-                v.text_box("logo", m.collection, .Fill, .Hug, mark)
-            } else if !a.text.is_empty() {
+        let black = v.style(ui.Style { bg: .Some(rgb(0x000000u32)), border: .Some(p.line), border_w: 1.0, radius: 4.0, clip_children: true })
+        v.col("audience", ui.Box { h: .Fixed { pt: aud_h }, justify: .Center, gap: 6.0, pad: ui.Insets.xy(14.0, 10.0), style: black }) { mut v =>
+            let centred = v.style(ui.Style { font: ui.Font { align: .Center, ..body() }, color: .Some(on_ink) })
+            if !a.text.is_empty() {
                 v.text_box("text", a.text, .Fill, .Hug, centred)
                 if !a.footer.is_empty() {
-                    let foot = v.style(ui.Style { font: ui.Font { align: .Center, ..tiny() }, color: .Some(p.faint) })
+                    let foot = v.style(ui.Style { font: ui.Font { align: .Center, ..tiny() }, color: .Some(on_dim) })
                     v.text_box("footer", a.footer, .Fill, .Hug, foot)
                 }
             }
@@ -408,14 +639,13 @@ priv fn slide_outputs(m: Model, mut v: ui.View<Msg>, p: Pal, now: slides.View) {
                 say(mut v, "page", "${l.page + 1}/${l.pages}", mono(), p.faint)
                 symbol(mut v, p, "on", .Right, if l.page + 1 < l.pages { p.dim } else { p.faint }, .Slide(.Page(1)))
             } else {
-                say(mut v, "state", if l.text.is_empty() { "Clear" } else { "Key" }, mono(), p.faint)
+                say(mut v, "state", if l.text.is_empty() { "Clear" } else { "Live" }, mono(), p.faint)
             }
         }
-        let keyed = v.style(ui.Style { bg: .Some(p.canvas), border: .Some(p.line), border_w: 1.0, radius: 4.0 })
-        v.col("lower", ui.Box { h: .Fixed { pt: 64.0 }, justify: .End, pad: ui.Insets.all(8.0), style: keyed }) { mut v =>
+        v.col("lower", ui.Box { h: .Fixed { pt: 64.0 }, justify: .End, pad: ui.Insets.xy(10.0, 8.0), style: black }) { mut v =>
             if !l.text.is_empty() {
-                let bar = v.style(ui.Style { bg: .Some(rgba(0x000000u32, 0.8)), radius: 3.0 })
-                v.col("bar", ui.Box { pad: ui.Insets.xy(8.0, 4.0), style: bar }) { mut v => fill_text(mut v, "text", l.text, tiny(), p.ink) }
+                let lt_st = v.style(ui.Style { font: ui.Font { align: .Center, ..tiny() }, color: .Some(on_ink) })
+                v.text_box("text", l.text, .Fill, .Hug, lt_st)
             }
         }
         preview_head(mut v, p, "stage-head", "Stage", "${s.section_progress} · ${s.progress}")
@@ -424,13 +654,17 @@ priv fn slide_outputs(m: Model, mut v: ui.View<Msg>, p: Pal, now: slides.View) {
                 let alert = v.style(ui.Style { bg: .Some(p.amber), radius: 3.0 })
                 v.row("alert", ui.Box { pad: ui.Insets.xy(8.0, 3.0), style: alert }) { mut v => fill_text(mut v, "text", msg, ui.Font { face: FACE_BOLD, ..small() }, rgb(0x121214u32)) }
             }
-            stage_lines(mut v, p, s.current)
-            hairline(mut v, "rule", p.line)
-            v.row("next", ui.Box { gap: 8.0 }) { mut v =>
-                say(mut v, "label", "NEXT", small_strong(), p.faint)
-                fill_text(mut v, "text", strip_chords(s.next ?? "End of service"), tiny(), p.dim)
+            if s.visible {
+                stage_lines(mut v, s.current, w - 22.0)
+                hairline(mut v, "rule", rgba(0xffffffu32, 0.14))
+                v.row("next", ui.Box { gap: 8.0 }) { mut v =>
+                    say(mut v, "label", "NEXT", small_strong(), on_dim)
+                    fill_text(mut v, "text", strip_chords(s.next ?? "End of service"), tiny(), on_dim)
+                }
+                if !s.notes.is_empty() { fill_text(mut v, "notes", s.notes, tiny(), on_ink) }
+            } else {
+                fill_text(mut v, "cleared", "Stage cleared", tiny(), on_dim)
             }
-            if !s.notes.is_empty() { fill_text(mut v, "notes", s.notes, tiny(), p.ink) }
         }
         v.row("alert", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
             let st = v.style(ui.Style { bg: .Some(p.canvas), border: .Some(p.line), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), color: .Some(p.ink) })
@@ -593,7 +827,12 @@ test "the remote tab pairs a device with a two-minute code, sets a role and revo
             assert click(mut w, mut m, mut sh, devices.index(1).child("role").child("operator"))
             assert m.remote.devices[1].role == .Operator
             assert click(mut w, mut m, mut sh, devices.index(2).child("revoke"))
-            assert m.remote.devices.len() == 2 && findings(w) == 0
+            assert m.remote.devices.len() == 3 && !m.remote.confirm_revoke.is_empty() && findings(w) == 0
+            assert click(mut w, mut m, mut sh, devices.index(2).child("revoke-cancel"))
+            assert m.remote.devices.len() == 3 && m.remote.confirm_revoke.is_empty()
+            assert click(mut w, mut m, mut sh, devices.index(2).child("revoke"))
+            assert click(mut w, mut m, mut sh, devices.index(2).child("revoke-confirm"))
+            assert m.remote.devices.len() == 2 && m.remote.confirm_revoke.is_empty() && findings(w) == 0
             assert click(mut w, mut m, mut sh, sheet.child("foot").child("pair"))
             assert m.remote.pair.is_some() && w.rect_of(sheet.child("foot").child("code")).is_some() && findings(w) == 0
             assert click(mut w, mut m, mut sh, sheet.child("foot").child("cancel"))

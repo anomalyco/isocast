@@ -1,23 +1,50 @@
 namespace isocastd_core
 
+/// True when at least one program audio source is active, unmuted, and running
+/// (matching Rust's `has_eligible_program_audio` in mic_watch.rs).
+priv fn has_eligible_program_audio(s: Server) -> bool {
+    let j = 0u64
+    for src in s.ctl.setup.sources {
+        if !sound_kind(src.kind) { continue }
+        if j >= s.demand.sounds.len() { break }
+        let ctl = s.demand.sounds[j]
+        j += 1
+        if !ctl.assigned || !ctl.active { continue }
+        if effective_source_muted(s, src.id, src.muted) { continue }
+        if (s.inputs.find_index { r => r.0 == src.id && !is_filter_state(r.1) }) is .Some(k) {
+            let st = s.inputs[k].1
+            if st != 1 && st != 9 { continue }
+        } else if live_sound(src.kind) {
+            continue
+        }
+        return true
+    }
+    false
+}
+
 // Measure the post-fader mix before encode. Do not infer silence from a
 // source kind or from the number of packets written by the AAC encoder.
 priv fn program_watch(mut s: Server, measured: bool, audible: bool) needs { Host } {
     let audio = isocast.proto.get(s.ctl.setup.raw, "audio")
     let limit = isocast.proto.number(isocast.proto.get(audio, "alerts"), "silent_program_seconds", 30)
-    let active = limit > 0 && watching_audio(s)
+    let active = limit > 0 && watching_audio(s) && has_eligible_program_audio(s)
     let now = Host.wall()
     if !active || audible { s.quiet_from = 0 }
     else if measured && s.quiet_from == 0 { s.quiet_from = now }
     let alarm = s.quiet_from != 0 && now.saturating_sub(s.quiet_from)/1000 >= limit
     if alarm == s.silent { return }
     s.silent = alarm
-    alert(mut s, "silent_program", "program", alarm, now)
+    let since = if alarm { s.silent_since = now; now } else { let was = if s.silent_since > 0 { s.silent_since } else { now }; s.silent_since = 0; was }
+    alert(mut s, "silent_program", "program", alarm, since)
 }
 
-priv fn alert(mut s: Server, kind: str, source: str, alarm: bool, now: u64) {
-    let event = isocast.proto.object([("kind", isocast.proto.string(kind)), ("source", isocast.proto.string(source)),
-        ("state", isocast.proto.string(if alarm { "raised" } else { "cleared" })), ("at", isocast.proto.string(isocast.proto.timestamp(now)))])
+priv fn alert_event(kind: str, source: str, alarm: bool, since_ms: u64) -> std.json.Value {
+    isocast.proto.object([("kind", isocast.proto.string(kind)), ("source", isocast.proto.string(source)),
+        ("state", isocast.proto.string(if alarm { "raised" } else { "cleared" })), ("since", isocast.proto.string(isocast.proto.timestamp(since_ms)))])
+}
+
+priv fn alert(mut s: Server, kind: str, source: str, alarm: bool, since_ms: u64) {
+    let event = alert_event(kind, source, alarm, since_ms)
     if alarm && s.ctl.show.take() is .Some(show) {
         if show.alerts.len() < isocast.control.MAX_SHOW_ALERTS {
             show.alerts.push(isocast.proto.object([("kind", isocast.proto.string("audio_alert")), ("data", event.clone())]))
@@ -39,7 +66,7 @@ priv fn watching_audio(s: Server) -> bool {
 }
 
 priv struct MicWatch {
-    id: str, kind: str = "", since: u64 = 0, last: u64 = 0,
+    id: str, kind: str = "", since: u64 = 0, raised_at: u64 = 0, last: u64 = 0,
     low: f32 = 1.0, high: f32 = 0.0, hits: u32 = 0, muted: bool = false,
 }
 
@@ -87,25 +114,255 @@ priv fn mic_watch(mut s: Server, measured: bool) needs { Host } {
             if !mic_kind(src.kind) || !ctl.active || (eff_muted && (!muted_watch || suppress_muted)) || (measured && !m.present) { continue }
             let i = s.microphones.find_index { w => w.id == src.id && w.muted == eff_muted }
             let w = if i is .Some(k) { s.microphones[k].clone() } else { MicWatch { id: src.id.clone(), muted: eff_muted, since: now } }
-            if measured { w.kind = mic_alarm(mut w, m, eff_muted, now, timeout) }
+            if measured {
+                let prev = w.kind.clone()
+                w.kind = mic_alarm(mut w, m, eff_muted, now, timeout)
+                if w.kind.is_empty() { w.raised_at = 0 }
+                else if w.kind != prev || w.raised_at == 0 { w.raised_at = now }
+            }
             next.push(w)
         }
     }
     let prior = std.mem.replace(mut s.microphones, next.clone())
     for w in prior {
-        if !w.kind.is_empty() && !(next.any { n => n.id == w.id && n.kind == w.kind }) { alert(mut s, w.kind, w.id, false, now) }
+        if !w.kind.is_empty() && !(next.any { n => n.id == w.id && n.kind == w.kind }) {
+            alert(mut s, w.kind, w.id, false, if w.raised_at > 0 { w.raised_at } else { now })
+        }
     }
     for w in next {
-        if !w.kind.is_empty() && !(prior.any { n => n.id == w.id && n.kind == w.kind }) { alert(mut s, w.kind, w.id, true, now) }
+        if !w.kind.is_empty() && !(prior.any { n => n.id == w.id && n.kind == w.kind }) {
+            alert(mut s, w.kind, w.id, true, if w.raised_at > 0 { w.raised_at } else { now })
+        }
     }
+}
+
+priv fn alert_row(kind: str, source: str, since_ms: u64) -> std.json.Value {
+    isocast.proto.object([("kind", isocast.proto.string(kind)), ("source", isocast.proto.string(source)),
+        ("since", isocast.proto.string(isocast.proto.timestamp(since_ms)))])
+}
+
+priv struct AlertState {
+    vst_source: str = "",
+    rec_stop_reason: str = "",
+    rec_stopped: str = "",
+    rec_stopped_at: u64 = 0,
+    rec_stop_id: str = "",
+    stream_stop_id: str = "",
+    stop_token: str = "",
+    stop_seq: u64 = 0,
+}
+
+priv fn next_stop_id(mut s: Server, kind: str) -> str {
+    if s.run.started == 0 && s.alerts.stop_token.is_empty() { return "" }
+    s.alerts.stop_seq = s.alerts.stop_seq.saturating_add(1)
+    let run = if s.alerts.stop_token.is_empty() { "${s.run.started}-${s.run.pid}" }
+        else { "${s.run.started}-${s.run.pid}-${s.alerts.stop_token}" }
+    "$kind:$run:${s.alerts.stop_seq}"
+}
+
+priv fn clear_stopped_alerts(mut s: Server) {
+    s.alerts.rec_stopped = ""
+    s.alerts.rec_stopped_at = 0
+    s.alerts.rec_stop_id = ""
+    s.alerts.stream_stop_id = ""
+    if s.net.routes.is_empty() && s.ctl.stream_state is .Failed {
+        s.ctl.stream_state = .Idle
+        s.ctl.stream_stats.destinations.clear()
+    }
+}
+
+/// Marks active streams as failed (not user-stopped) when the media pipeline dies.
+/// Routes with open sockets are drained and closed by `multistream` on the next tick.
+priv fn note_pipeline_failed(mut s: Server) needs { Host, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    if !s.demand.broadcast && s.net.routes.is_empty() { return }
+    let aborted = false
+    for i in 0..s.net.routes.len() {
+        if !s.net.routes[i].done && !s.net.routes[i].stop {
+            s.net.routes[i].abort = true
+            s.net.routes[i].stop = true
+            s.net.routes[i].reason_code = "engine_error"
+            aborted = true
+        }
+    }
+    if aborted { s.net.pipeline_failed = true }
+    if s.net.routes.is_empty() && s.demand.broadcast {
+        s.alerts.stream_stop_id = next_stop_id(mut s, "stream")
+        s.net.pipeline_failed = false
+        let stats = s.ctl.stream_stats.clone()
+        notify(mut s, .StreamStateChanged { state: .Failed, stats })?
+    }
+}
+
+priv fn vst_bypass_notice(b: Bridge, source: str) needs { reactor.Reactor } {
+    let bytes = [0u8; 256]
+    let len = std.slice.copy_bytes(mut bytes, source)
+    notice(b, .VstBypass { bytes, len })
+}
+
+priv fn clear_vst_bypass(mut s: Server) {
+    s.vst_bypassed = false
+    s.vst_since = 0
+    s.alerts.vst_source = ""
+}
+
+priv fn note_vst_bypass(mut s: Server, source: str) needs { Host } {
+    let who = if source.is_empty() { "program" } else { source.clone() }
+    if !s.vst_bypassed { s.vst_since = Host.wall() }
+    s.vst_bypassed = true
+    s.alerts.vst_source = who.clone()
+    let out = isocast.control.Outcome { reply: .Immediate("") }
+    isocast.control.emit(s.ctl, mut out, "warning", isocast.proto.object([
+        ("code", isocast.proto.string("vst3_bypassed")),
+        ("source", isocast.proto.string(who)),
+        ("message", isocast.proto.string("VST3 bypassed: helper unavailable, failed or timed out"))]))
+    queue_events(mut s, out.events)
+}
+
+priv fn note_rec_start(mut s: Server) {
+    s.alerts.rec_stop_reason = ""
+    s.alerts.rec_stopped = ""
+    s.alerts.rec_stopped_at = 0
+    s.alerts.rec_stop_id = ""
+}
+
+priv fn note_disk_limit(mut s: Server, space: bool) {
+    s.alerts.rec_stop_reason = if space { "disk_full" } else { "disk_slow" }
+}
+
+priv fn note_rec_failed(mut s: Server, disk: bool) {
+    if s.alerts.rec_stop_reason.is_empty() {
+        s.alerts.rec_stop_reason = if disk { "disk_error" } else { "engine_error" }
+    }
+}
+
+priv fn finish_rec_reason(mut s: Server, split: bool, reason: str, mut report: isocast.control.Report) needs { Host } {
+    if split { return }
+    let rc = if s.low_space { "disk_full" }
+        else if !s.alerts.rec_stop_reason.is_empty() { s.alerts.rec_stop_reason.clone() }
+        else if !reason.is_empty() { "engine_error" }
+        else if (report.incidents.any { inc => inc.scope == "output" && (inc.state == "ended_early" || inc.state == "stopped") }) { "output_stopped" }
+        else { "" }
+    report.reason_code = rc.clone()
+    if s.ctl.session is .Some(sess) && !sess.asked_stop && !sess.planned_stop && !s.ctl.shutdown_requested {
+        let sid = next_stop_id(mut s, "rec")
+        report.stop_id = sid.clone()
+        s.alerts.rec_stop_id = sid
+        s.alerts.rec_stopped = if rc.is_empty() { "stopped" } else { rc }
+        s.alerts.rec_stopped_at = Host.wall()
+    }
+    s.alerts.rec_stop_reason = ""
+}
+
+priv fn disk_minutes_left(s: Server) -> Option<u64> {
+    if !(s.ctl.rec_state is .Recording | .Paused) || !s.demand.record { return .None }
+    let .Some(free) = s.net.free else { return .None }
+    let floor_gb = if s.ctl.setup.raw.get_view("recording") is .Some(rec) {
+        if rec.get_view("keep_free_gb") is .Some(kf) { kf.as_f64() ?? 1.0 } else { 1.0 }
+    } else { 1.0 }
+    let reserve = std.num.max(0.0, floor_gb) * 1e9
+    let usable = std.num.max(0.0, free.to_f64() - reserve)
+    let bps = if s.net.recording_kbps > 0.0 { s.net.recording_kbps * 1000.0 / 8.0 }
+        else if s.ctl.session is .Some(sess) { recording_rate(s.ctl.setup, sess.manifest) }
+        else { program_rate_bps(s.ctl.setup) }
+    if bps <= 0.0 { return .None }
+    let secs = usable / bps
+    if secs >= 600.0 { return .None }
+    .Some((secs / 60.0).floor().to_u64())
+}
+
+priv struct RealAlert {
+    code: str,
+    subject: str,
+    message: str,
+    reason_code: str = "",
+    canvas: str = "",
+    stop_id: str = "",
+    since_ms: u64 = 0,
+}
+
+priv fn real_alert(a: RealAlert) -> std.json.Value {
+    let o = std.json.object()
+    o.push("code", isocast.proto.string(a.code))
+    o.push("subject", isocast.proto.string(a.subject))
+    o.push("message", isocast.proto.string(a.message))
+    if !a.reason_code.is_empty() { o.push("reason_code", isocast.proto.string(a.reason_code)) }
+    if !a.canvas.is_empty() && a.canvas != "main" { o.push("canvas", isocast.proto.string(a.canvas)) }
+    if !a.stop_id.is_empty() { o.push("stop_id", isocast.proto.string(a.stop_id)) }
+    if a.since_ms > 0 { o.push("since", isocast.proto.string(isocast.proto.timestamp(a.since_ms))) }
+    o.finish()
+}
+
+/// The short list of active show-stopping alerts exposed at `status.alerts`.
+/// `engine_stopped` and `cover_unconfirmed` are client-observed when the engine
+/// is unreachable or has not confirmed Cover.
+priv fn build_real_alerts(s: Server) -> Vec<std.json.Value> {
+    let rows: Vec<std.json.Value> = []
+    if s.ctl.rec_state is .Idle && !s.alerts.rec_stopped.is_empty() {
+        let msg = match s.alerts.rec_stopped {
+            "disk_full" => "Recording stopped: disk full",
+            "disk_slow" => "Recording stopped: disk too slow",
+            "disk_error" => "Recording stopped: disk error",
+            _ => "Recording stopped",
+        }
+        rows.push(real_alert(RealAlert { code: "recording_stopped", subject: "recording", message: msg, reason_code: s.alerts.rec_stopped.clone(), stop_id: s.alerts.rec_stop_id.clone(), since_ms: s.alerts.rec_stopped_at }))
+    } else if s.ctl.session is .Some(sess) {
+        for inc in sess.manifest.video_recovery.incidents {
+            if inc.scope != "output" || !(inc.state is "ended_early" | "stopped") { continue }
+            rows.push(real_alert(RealAlert { code: "recording_stopped", subject: inc.owner_id.clone(), message: "Recording output stopped", reason_code: inc.fault_kind.clone() }))
+        }
+    }
+    if !s.net.routes.is_empty() {
+        for d in s.net.routes {
+            if d.state != "failed" { continue }
+            let rc = if d.reason_code.is_empty() { "disconnected" } else { d.reason_code.clone() }
+            rows.push(real_alert(RealAlert { code: "stream_stopped", subject: d.id.clone(), message: "Stream stopped", reason_code: rc, canvas: d.canvas.clone(), stop_id: d.stop_id.clone() }))
+        }
+    } else if s.ctl.stream_state is .Failed {
+        let any = false
+        for r in s.ctl.stream_stats.destinations {
+            if isocast.proto.text(r, "state", "") != "failed" { continue }
+            any = true
+            let id = isocast.proto.text(r, "id", "main")
+            let canvas = isocast.proto.text(r, "canvas", "main")
+            let rc = isocast.proto.text(r, "reason_code", "disconnected")
+            let sid = isocast.proto.text(r, "stop_id", "")
+            rows.push(real_alert(RealAlert { code: "stream_stopped", subject: id, message: "Stream stopped", reason_code: rc, canvas, stop_id: sid }))
+        }
+        if !any { rows.push(real_alert(RealAlert { code: "stream_stopped", subject: "main", message: "Stream stopped", reason_code: "engine_error", stop_id: s.alerts.stream_stop_id.clone() })) }
+    }
+    if watching_audio(s) {
+        for w in s.microphones {
+            if w.kind == "talking_while_muted" {
+                rows.push(real_alert(RealAlert { code: "talking_while_muted", subject: w.id.clone(), message: "Talking while muted", since_ms: w.raised_at }))
+            }
+        }
+        if s.silent {
+            rows.push(real_alert(RealAlert { code: "silent_program", subject: "program", message: "No audio", since_ms: s.silent_since }))
+        }
+    }
+    if disk_minutes_left(s) is .Some(mins) {
+        let o = std.json.object()
+        o.push("code", isocast.proto.string("disk_low"))
+        o.push("subject", isocast.proto.string("recording"))
+        o.push("minutes_left", isocast.proto.value(mins))
+        o.push("message", isocast.proto.string("Under 10 minutes of disk space left"))
+        rows.push(o.finish())
+    }
+    rows
 }
 
 priv fn audio_status(s: Server, value: std.json.Value) -> std.json.Value {
     let rows: Vec<std.json.Value> = []
-    if s.vst_bypassed { rows.push(isocast.proto.object([("kind", isocast.proto.string("vst3_bypassed")), ("source", isocast.proto.string("program"))])) }
-    if s.silent { rows.push(isocast.proto.object([("kind", isocast.proto.string("silent_program")), ("source", isocast.proto.string("program"))])) }
+    if s.vst_bypassed {
+        let who = if s.alerts.vst_source.is_empty() { "program" } else { s.alerts.vst_source.clone() }
+        rows.push(alert_row("vst3_bypassed", who, s.vst_since))
+    }
+    if (s.inputs.any { r => r.0 == "audio.monitoring_device" && r.1 == 8 }) {
+        rows.push(alert_row("monitor_blocked", "program", 0))
+    }
+    if s.silent { rows.push(alert_row("silent_program", "program", s.silent_since)) }
     for w in s.microphones {
-        if !w.kind.is_empty() { rows.push(isocast.proto.object([("kind", isocast.proto.string(w.kind)), ("source", isocast.proto.string(w.id))])) }
+        if !w.kind.is_empty() { rows.push(alert_row(w.kind, w.id, w.raised_at)) }
     }
     if rows.is_empty() { return value.clone() }
     assigned(value, "audio_alerts", isocast.proto.array(rows))
@@ -121,4 +378,107 @@ test "microphone alarms distinguish actual silence, steady noise, and a varying 
     for i in 0u64..5 { assert mic_alarm(mut w, signal, true, 1200+i*200, 1).is_empty() }
     assert mic_alarm(mut w, Level { rms: 0.1, ..signal }, true, 2200, 1) == "talking_while_muted"
     assert mic_alarm(mut w, silent, true, 3300, 1).is_empty()
+    let ev = alert_event("silent_program", "program", true, 1700000000000u64)
+    assert isocast.proto.text(ev, "since", "") == isocast.proto.timestamp(1700000000000u64)
+    assert isocast.proto.get(ev, "at").is_null()
+    assert isocast.proto.text(alert_row("dead_mic", "voice", 1700000000000u64), "since", "") == isocast.proto.timestamp(1700000000000u64)
+}
+
+test "status.alerts emits only real alerts and clears them when the cause goes away" {
+    provide { Host.Disabled, std.sys.MemFs, mediaio.Sim, secrets.Secrets.Memory } {
+        let s = hotkeys_test_server(r##"{"version":1,"name":"A","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"cam","kind":"camera"},{"id":"mic","kind":"microphone"}],"scenes":[{"id":"main","items":[{"source":"cam"}]}],"recording":{"folder":"/takes","keep_free_gb":1,"program":{"enabled":true,"encoder":{"codec":"h264"}}}}"##)?
+        assert build_real_alerts(s).is_empty()
+        // Source failure and VST3 bypass do not enter status.alerts.
+        s.inputs.push(("cam", 3u32))
+        s.inputs.push(("audio.monitoring_device", 8u32))
+        note_vst_bypass(mut s, "mic")
+        assert build_real_alerts(s).is_empty()
+        let aud = isocast.proto.items(isocast.proto.get(audio_status(s, isocast.proto.object([])), "audio_alerts"))
+        assert aud.any { r => isocast.proto.text(r, "kind", "") == "vst3_bypassed" && isocast.proto.text(r, "source", "") == "mic" }
+        assert aud.any { r => isocast.proto.text(r, "kind", "") == "monitor_blocked" && isocast.proto.text(r, "source", "") == "program" }
+        clear_vst_bypass(mut s)
+        assert !s.vst_bypassed && s.alerts.vst_source.is_empty()
+        // Disk low triggers only while recording and under 10 minutes past keep_free_gb.
+        s.net.recording_kbps = 8000.0 // 1 MB/s -> 600 MB = 10 min
+        s.net.free = .Some(1_300_000_000u64) // 300 MB usable -> 5 min
+        assert disk_minutes_left(s).is_none()
+        s.ctl.rec_state = .Recording
+        s.demand.record = true
+        assert disk_minutes_left(s) == .Some(5u64)
+        s.silent = true
+        s.microphones = [
+            MicWatch { id: "mic", kind: "talking_while_muted", raised_at: 1000 },
+            MicWatch { id: "aux", kind: "dead_mic", raised_at: 1000 },
+        ]
+        let live = build_real_alerts(s)
+        assert live.any { r => isocast.proto.text(r, "code", "") == "disk_low" && isocast.proto.number(r, "minutes_left", 99) == 5 }
+        assert live.any { r => isocast.proto.text(r, "code", "") == "talking_while_muted" && isocast.proto.text(r, "subject", "") == "mic" }
+        assert live.any { r => isocast.proto.text(r, "code", "") == "silent_program" }
+        assert !(live.any { r => isocast.proto.text(r, "code", "") == "dead_mic" })
+        // Cover hides audio alerts; freeing space clears disk_low.
+        s.ctl.cover.on = true
+        s.net.free = .Some(2_000_000_000u64)
+        assert build_real_alerts(s).is_empty()
+        // Unexpected recording stop shows until next start.
+        s.ctl.rec_state = .Idle
+        s.demand.record = false
+        s.alerts.rec_stopped = "disk_full"
+        let stopped = build_real_alerts(s)
+        assert stopped.len() == 1 && isocast.proto.text(stopped[0], "code", "") == "recording_stopped" && isocast.proto.text(stopped[0], "reason_code", "") == "disk_full"
+        note_rec_start(mut s)
+        assert build_real_alerts(s).is_empty()
+        // Source codes are attached to build_source_row; parked camera has no error.
+        let cam_row = build_source_row(s, s.ctl.setup.sources[0], isocast.proto.object([]), [])
+        assert isocast.proto.text(cam_row, "code", "") == "disconnected"
+        assert !isocast.proto.text(cam_row, "error", "").is_empty()
+        let parked = camera_off("cam", true)
+        assert isocast.proto.get(parked, "error").is_null() && isocast.proto.text(parked, "detail", "") == "off while not shown"
+    }
+}
+
+test "r2 alerts: eligible program audio, stop_id, library switch clear, pipeline fail, and reconnect reason" {
+    provide { Host.Disabled, std.sys.MemFs, mediaio.Sim, secrets.Secrets.Memory } {
+        // Video-only setup has no eligible program audio -> never raises silent_program.
+        let v = hotkeys_test_server(r##"{"version":1,"name":"V","canvas":{"width":640,"height":360,"fps":30},"audio":{"alerts":{"silent_program_seconds":1}},"sources":[{"id":"bars","kind":"test_pattern"}],"scenes":[{"id":"main","items":[{"source":"bars"}]}],"recording":{"folder":"/takes","program":{"enabled":true,"encoder":{"codec":"h264"}}}}"##)?
+        v.ctl.rec_state = .Recording
+        v.demand.record = true
+        assert !has_eligible_program_audio(v)
+        v.silent = true
+        v.quiet_from = 1
+        program_watch(mut v, true, false)
+        assert !v.silent && v.quiet_from == 0
+
+        // Muted tone is ineligible; unmuted routed tone is eligible.
+        let a = hotkeys_test_server(r##"{"version":1,"name":"A","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"tone","kind":"tone","audio":{"muted":true}}],"scenes":[{"id":"main","items":[]}],"recording":{"folder":"/takes","program":{"enabled":true,"audio":["tone"],"encoder":{"codec":"h264"}}}}"##)?
+        a.demand.sounds[0] = Sound { assigned: true, active: true }
+        assert !has_eligible_program_audio(a)
+        a.ctl.setup.sources[0].muted = false
+        assert has_eligible_program_audio(a)
+
+        // Unique stop_id and clear_stopped_alerts resets both recording and failed stream.
+        assert next_stop_id(mut a, "rec").is_empty()
+        a.run = RunStamp { started: 12345, pid: 77 }
+        a.alerts.stop_token = "deadbeef01234567"
+        let id1 = next_stop_id(mut a, "rec")
+        let id2 = next_stop_id(mut a, "rec")
+        assert id1 == "rec:12345-77-deadbeef01234567:1" && id2 == "rec:12345-77-deadbeef01234567:2"
+        assert input_code(NEEDS_PICK) == "needs_pick" && input_code(APP_UNSUPPORTED) == "app_unsupported"
+        assert input_code(APP_NOT_RUNNING) == "app_not_running" && input_code(MEDIA_LIMIT) == "media_limit"
+        assert input_code(MEDIA_AUDIO_LIMIT) == "media_audio_limit" && input_code(MEDIA_MEMORY_LIMIT) == "media_memory_limit"
+        a.alerts.rec_stopped = "disk_full"
+        a.alerts.rec_stop_id = id1.clone()
+        a.ctl.stream_state = .Failed
+        a.alerts.stream_stop_id = "stream:12345-77:3"
+        let rows = build_real_alerts(a)
+        assert rows.len() == 2
+        assert isocast.proto.text(rows[0], "stop_id", "") == id1
+        assert isocast.proto.text(rows[1], "stop_id", "") == "stream:12345-77:3"
+        clear_stopped_alerts(mut a)
+        assert build_real_alerts(a).is_empty() && a.ctl.stream_state is .Idle
+
+        // Pipeline failure while streaming (no routes yet) sets stream_state to Failed with a stop_id.
+        a.demand.broadcast = true
+        note_pipeline_failed(mut a)?
+        assert a.ctl.stream_state is .Failed && !a.alerts.stream_stop_id.is_empty()
+    }
 }

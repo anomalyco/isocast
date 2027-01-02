@@ -224,6 +224,7 @@ priv fn scan_items_iter(mut w: CoverWalk, root_rows: std.json.Value) {
                 if get(content, "data").as_str() is .Some(key) { record_data_key(mut w, key) }
                 if text(content, "kind", "") == "slides" { record_data_key(mut w, "slides.index") }
                 if text(content, "kind", "") == "text" { w.has_text = true }
+                if text(content, "kind", "") == "image" { w.has_picture = true }
                 let csrc = text(content, "source", "")
                 let csc = text(content, "scene", "")
                 if !csrc.is_empty() { enqueue_source(mut w, csrc) }
@@ -284,11 +285,10 @@ priv fn collect_cover_deps_indexed(
     if !cover_scene.is_empty() {
         enqueue_scene(mut w, cover_scene)
     }
-    if !flag(setup.cover, "mute", true) {
+    if !cover_mutes(setup.cover) {
         for row in raw_sources {
             if !walk_tick(mut w) { break }
-            let kind = text(row, "kind", "")
-            if kind == "microphone" || kind == "mic" || kind == "audio_input" || kind == "tone" {
+            if cover_mic_kind(text(row, "kind", "")) {
                 enqueue_source(mut w, text(row, "id", ""))
             }
         }
@@ -523,30 +523,57 @@ priv fn total_text_slots_checked(setup: Setup, mut work: u64, mut truncated: boo
     count + content_keys.len()
 }
 
-priv fn total_picture_slots(setup: Setup) -> u64 {
-    let has_picture = setup.sources.any { src => src.kind == "image" || src.kind == "slideshow" }
-    if !has_picture { return 0 }
-    let refs = std.BTreeSet.new<str>()
-    let work = 0u64
-    let truncated = false
-    for key in ["scenes", "vertical", "canvases", "cover"] {
-        collect_picture_refs_checked(get(setup.raw, key), 0, mut work, mut truncated, mut refs)
-    }
-    for src in setup.sources {
-        collect_picture_refs_checked(src.filters, 0, mut work, mut truncated, mut refs)
-        if src.iso && !src.id.is_empty() { let _ = refs.insert(src.id.clone()) }
-    }
-    let iso = get(get(setup.raw, "recording"), "iso")
-    if flag(iso, "enabled", false) {
-        for id in strings(get(iso, "sources")) {
-            if !id.is_empty() { let _ = refs.insert(id.clone()) }
+priv fn collect_image_content_keys_checked(v: std.json.Value, depth: u64, mut work: u64,
+    mut truncated: bool, mut keys: std.BTreeSet<str>) {
+    if truncated { return }
+    if depth > MAX_COVER_JSON_DEPTH { truncated = true; return }
+    work += 1
+    if work > MAX_COVER_JSON_WORK { truncated = true; return }
+    if v is .List { items: rows } {
+        for i in 0..rows.len() {
+            collect_image_content_keys_checked(rows.get(i), depth + 1, mut work, mut truncated, mut keys)
+            if truncated { return }
+        }
+    } else if v is .Object { keys: ks, values: vs } {
+        let k = item_image_key(v)
+        if !k.is_empty() { let _ = keys.insert(k) }
+        for i in 0..ks.len() {
+            let child = vs.get(i)
+            if child.is_object() || child.is_array() {
+                collect_image_content_keys_checked(child, depth + 1, mut work, mut truncated, mut keys)
+                if truncated { return }
+            }
         }
     }
+}
+
+priv fn total_picture_slots_checked(setup: Setup, mut work: u64, mut truncated: bool) -> u64 {
     let picture_count = 0u64
-    for src in setup.sources {
-        if (src.kind == "image" || src.kind == "slideshow") && refs.contains(src.id) { picture_count += 1 }
+    if (setup.sources.any { src => src.kind == "image" || src.kind == "slideshow" }) {
+        let refs = std.BTreeSet.new<str>()
+        for key in ["scenes", "vertical", "canvases", "cover"] {
+            collect_picture_refs_checked(get(setup.raw, key), 0, mut work, mut truncated, mut refs)
+            if truncated { return 0 }
+        }
+        for src in setup.sources {
+            collect_picture_refs_checked(src.filters, 0, mut work, mut truncated, mut refs)
+            if truncated { return 0 }
+            if src.iso && !src.id.is_empty() { let _ = refs.insert(src.id.clone()) }
+        }
+        let iso = get(get(setup.raw, "recording"), "iso")
+        if flag(iso, "enabled", false) {
+            for id in strings(get(iso, "sources")) {
+                if !id.is_empty() { let _ = refs.insert(id.clone()) }
+            }
+        }
+        for src in setup.sources {
+            if (src.kind == "image" || src.kind == "slideshow") && refs.contains(src.id) { picture_count += 1 }
+        }
     }
-    picture_count
+    let content_keys = std.BTreeSet.new<str>()
+    collect_image_content_keys_checked(get(setup.raw, "scenes"), 0, mut work, mut truncated, mut content_keys)
+    if truncated { return 0 }
+    picture_count + content_keys.len()
 }
 
 priv const MAX_SLIDESHOW_WORK: u64 = 262144
@@ -1012,13 +1039,19 @@ pub fn slideshow_display_policies(setup: Setup, ids: [str]) -> Vec<(u32, u32, bo
             }
         }
         if !setup.canvases.is_empty() && mi < raw_scenes.len() {
+            let nested_canvases = get(raw_scenes[mi], "canvases")
             for c in setup.canvases {
-                let layout = get(raw_scenes[mi], c.id)
-                for item in items(get(layout, "items")) {
-                    if !flag(item, "visible", true) { continue }
-                    let src_id = text(item, "source", "")
-                    if !src_id.is_empty() {
-                        if id_map.get_cloned(src_id) is .Some(sidx) { need_single[sidx] = true }
+                for layout in [get(raw_scenes[mi], c.id), get(nested_canvases, c.id)] {
+                    for item in items(get(layout, "items")) {
+                        if !flag(item, "visible", true) { continue }
+                        let src_id = text(item, "source", "")
+                        if !src_id.is_empty() {
+                            if id_map.get_cloned(src_id) is .Some(sidx) { need_single[sidx] = true }
+                        }
+                        let sc_id = text(item, "scene", "")
+                        if !sc_id.is_empty() {
+                            if parsed_scene_index.get_cloned(sc_id) is .Some(j) { mask_children[j] = true }
+                        }
                     }
                 }
             }
@@ -1376,7 +1409,9 @@ priv fn cover_projection(setup: Setup) -> Option<std.json.Value> {
         std.json.Value.Null
     }
     let picture_ok = if deps.has_picture {
-        value(total_picture_slots(setup) <= 16)
+        let n = total_picture_slots_checked(setup, mut json_work, mut truncated)
+        if truncated { return .None }
+        value(n <= 16)
     } else {
         std.json.Value.Null
     }
@@ -1452,11 +1487,32 @@ pub fn cover_data_keys(setup: Setup) -> Option<Vec<str>> {
     .Some(deps.data_keys)
 }
 
-/// While Cover is on, only a local person may commit a setup change that alters
-/// what the Cover output shows or plays. Fails closed if either setup exceeds
-/// traversal or JSON limits.
+/// Source kinds that capture room sound (plus synthetic tone) and stay audible
+/// under Cover when a local person sets `cover.mute` to `false`.
+pub fn cover_mic_kind(kind: str) -> bool {
+    kind == "microphone" || kind == "mic" || kind == "audio_input" || kind == "tone"
+}
+
+/// Whether `cover` mutes microphones (defaults to `true`, failing closed on
+/// missing or non-boolean values).
+pub fn cover_mutes(cover: std.json.Value) -> bool {
+    flag(cover, "mute", true)
+}
+
+/// While Cover is on, effective `cover.mute` is fixed for every caller (uncover
+/// first), and only an unguarded local person may commit a setup change that
+/// alters what the Cover output shows or plays. Turning `cover.mute` off always
+/// requires an unguarded local person, even while uncovered. Fails closed if
+/// either setup exceeds traversal or JSON limits.
 pub fn authorize_cover_commit(caller: Caller, covered: bool, before: Setup, after: Setup) fails { RpcError } {
-    if !covered || caller is .LocalPerson { .. } { return }
+    if covered && cover_mutes(before.cover) != cover_mutes(after.cover) {
+        fail denied("cover.mute: cannot change microphone muting while Cover is on; uncover first")
+    }
+    if caller is .LocalPerson { .. } && !install_limits(caller).enforce_cover_guard { return }
+    if cover_mutes(before.cover) && !cover_mutes(after.cover) {
+        fail denied("cover.mute: only a local person may turn off microphone muting for Cover")
+    }
+    if !covered { return }
     let .Some(prior) = cover_projection(before) else {
         fail denied("cover: cannot verify Cover dependencies while Cover is on; uncover or make the change locally")
     }
@@ -1471,7 +1527,7 @@ pub fn authorize_cover_commit(caller: Caller, covered: bool, before: Setup, afte
 /// While Cover is on, only a local person may mutate data store keys rendered
 /// by the Cover output. Fails closed if the dependency walk exceeds its limits.
 pub fn authorize_cover_data(caller: Caller, covered: bool, setup: Setup, keys: Vec<str>) fails { RpcError } {
-    if !covered || caller is .LocalPerson { .. } || keys.is_empty() { return }
+    if !covered || (caller is .LocalPerson { .. } && !install_limits(caller).enforce_cover_guard) || keys.is_empty() { return }
     let deps = collect_cover_deps(setup)
     if deps.truncated {
         fail denied("data: cannot verify Cover data dependencies while Cover is on; uncover or make the change locally")
@@ -1808,7 +1864,6 @@ test "cover commit guard blocks restricted changes to cover output while allowin
         r#"{"scenes":[{"id":"safe","items":[{"source":"card"}]}]}"#,
         r#"{"cover":{"scene":"offair"}}"#,
         r#"{"cover":null}"#,
-        r#"{"cover":{"scene":"safe","mute":false}}"#,
         r##"{"sources":[{"id":"blue","color":"#00ff00"}]}"##,
         r##"{"sources":[{"id":"matte","color":"#000000"}]}"##,
         r#"{"scenes":[{"id":"inner","items":[{"source":"card"}]}]}"#,
@@ -1832,6 +1887,35 @@ test "cover commit guard blocks restricted changes to cover output while allowin
             assert (try authorize_cover_commit(caller, true, before, after)) is .Err(e) && e.code == NOT_PERMITTED
         }
     }
+
+    // Turning cover.mute off is restricted to an unguarded local person even when
+    // uncovered; while Cover is on, changing effective cover.mute is refused for
+    // every caller (including LocalPerson).
+    let unmuted_cov = from_setup(setup_patch(base, parse_json(r#"{"cover":{"scene":"safe","mute":false}}"#)?))?
+    let remuted_cov = from_setup(setup_patch(unmuted_cov.raw, parse_json(r#"{"cover":{"scene":"safe","mute":true}}"#)?))?
+    let cleared_cov = from_setup(setup_patch(unmuted_cov.raw, parse_json(r#"{"cover":null}"#)?))?
+    let guarded_person = Caller.LocalPerson { by: "hotkey", limits: InstallLimits { enforce_cover_guard: true } }
+    authorize_cover_commit(person, false, before, unmuted_cov)?
+    authorize_change(person, before, unmuted_cov)?
+    authorize_cover_commit(person, true, before, remuted_cov)?
+    authorize_cover_commit(person, true, unmuted_cov, unmuted_cov)?
+    assert (try authorize_cover_commit(person, true, before, unmuted_cov)) is .Err(ep1) && ep1.code == NOT_PERMITTED && ep1.message.contains("uncover first")
+    assert (try authorize_cover_commit(person, true, unmuted_cov, remuted_cov)) is .Err(ep2) && ep2.code == NOT_PERMITTED && ep2.message.contains("uncover first")
+    assert (try authorize_cover_commit(person, true, unmuted_cov, cleared_cov)) is .Err(ep3) && ep3.code == NOT_PERMITTED && ep3.message.contains("uncover first")
+    assert (try authorize_cover_commit(guarded_person, false, before, unmuted_cov)) is .Err(eg1) && eg1.code == NOT_PERMITTED
+    assert (try authorize_change(guarded_person, before, unmuted_cov)) is .Err(eg2) && eg2.code == NOT_PERMITTED
+    for caller in restricted {
+        assert (try authorize_cover_commit(caller, false, before, unmuted_cov)) is .Err(e) && e.code == NOT_PERMITTED
+        assert (try authorize_cover_commit(caller, true, before, unmuted_cov)) is .Err(e) && e.code == NOT_PERMITTED && e.message.contains("uncover first")
+        assert (try authorize_change(caller, before, unmuted_cov)) is .Err(e) && e.code == NOT_PERMITTED
+        authorize_cover_commit(caller, false, unmuted_cov, unmuted_cov)?
+        authorize_cover_commit(caller, false, unmuted_cov, remuted_cov)?
+        authorize_change(caller, unmuted_cov, remuted_cov)?
+        assert (try authorize_cover_commit(caller, true, unmuted_cov, remuted_cov)) is .Err(e) && e.code == NOT_PERMITTED && e.message.contains("uncover first")
+    }
+    let bad_mute = from_setup(setup_patch(base, parse_json(r#"{"cover":{"scene":"safe","mute":"false"}}"#)?))?
+    assert cover_mutes(bad_mute.cover)
+    assert validate(bad_mute).any { p => p.path == "cover.mute" }
 
     // Adding an explicit null member on the Cover scene shadows canvases.vertical in extra_scene and must be refused.
     let null_shadow_doc = parse_json(r##"{
@@ -2288,5 +2372,43 @@ test "cover guard protects scene filter edits and counts scene filter asset slot
     let head = r##"{"version":1,"name":"cov-sf","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"out","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"blue","kind":"color","color":"#2030ee"}],"scenes":[{"id":"live","items":[{"source":"blue"}],"filters":"##
     let tail = r##"},{"id":"safe","items":[{"source":"blue"}],"filters":[{"kind":"image_mask","path":"/tmp/m0.png"}]}],"cover":{"scene":"safe"}}"##
     let flooded = parse_setup("${head}${extra_f}${tail}")?
+    assert (try authorize_cover_commit(mcp, true, base, flooded)).is_err()
+}
+
+test "cover guard protects inline images and counts them against the 16-slot picture pool" {
+    let base = parse_setup(r##"{
+        "version": 1, "name": "cov-img",
+        "canvas": {"width": 320, "height": 180, "fps": 30},
+        "recording": {"folder": "out", "program": {"encoder": {"codec": "h264"}}},
+        "sources": [{"id": "blue", "kind": "color", "color": "#2030ee"}],
+        "scenes": [
+            {"id": "live", "items": [{"source": "blue"}]},
+            {"id": "safe", "items": [{"id": "card", "content": {"kind": "image", "path": "/tmp/cover.png"}}]}
+        ],
+        "cover": {"scene": "safe"}
+    }"##)?
+    let edited = parse_setup(r##"{
+        "version": 1, "name": "cov-img",
+        "canvas": {"width": 320, "height": 180, "fps": 30},
+        "recording": {"folder": "out", "program": {"encoder": {"codec": "h264"}}},
+        "sources": [{"id": "blue", "kind": "color", "color": "#2030ee"}],
+        "scenes": [
+            {"id": "live", "items": [{"source": "blue"}]},
+            {"id": "safe", "items": [{"id": "card", "content": {"kind": "image", "path": "/tmp/other.png"}}]}
+        ],
+        "cover": {"scene": "safe"}
+    }"##)?
+    let mcp = Caller.LocalMcp { client: "agent" }
+    assert (try authorize_cover_commit(mcp, true, base, edited)).is_err()
+
+    let extra = "["
+    for k in 1u32..17u32 {
+        if k > 1 { extra.push(",") }
+        extra.push("{\"id\":\"p$k\",\"content\":{\"kind\":\"image\",\"path\":\"/tmp/p$k.png\"}}")
+    }
+    extra.push("]")
+    let head = r##"{"version":1,"name":"cov-img","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"out","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"blue","kind":"color","color":"#2030ee"}],"scenes":[{"id":"live","items":"##
+    let tail = r##"},{"id":"safe","items":[{"id":"card","content":{"kind":"image","path":"/tmp/cover.png"}}]}],"cover":{"scene":"safe"}}"##
+    let flooded = parse_setup("${head}${extra}${tail}")?
     assert (try authorize_cover_commit(mcp, true, base, flooded)).is_err()
 }

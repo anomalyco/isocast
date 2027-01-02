@@ -345,8 +345,11 @@ priv fn reconcile_cover_paths(primary: str, legacy: Option<str>, now: u64) -> Op
 
 priv fn restore_cover(mut s: Server) needs { Host, std.sys.Fs, mediaio.Storage } {
     let .Some(rec) = reconcile_cover_paths(cover_state_path(s), legacy_cover_state_path(s), Host.wall()) else { return }
+    // A Cover restored after a restart always comes back muted, regardless of
+    // setup.cover.mute or a sibling engine's saved mute:false record.
     s.ctl.cover = isocast.control.CoverState {
         on: true,
+        mute: true,
         epoch: 1,
         restored: true,
         since: rec.since,
@@ -354,8 +357,9 @@ priv fn restore_cover(mut s: Server) needs { Host, std.sys.Fs, mediaio.Storage }
         reason: rec.reason.clone(),
     }
     s.demand.covered = true
+    s.demand.cover_mute = true
     s.demand.epoch = 2
-    sound_controls(mut s.demand, s.ctl, wasm_specs(s.ctl.setup, s.extensions))
+    canvas_sound_controls(mut s.demand, s.ctl, wasm_specs(s.ctl.setup, s.extensions))
 }
 
 priv fn cover_test_server(setup_json: str) -> Server fails { isocast.proto.RpcError } {
@@ -603,5 +607,100 @@ test "local MIDI can still adjust cover audio while covered; unauthenticated OSC
         s.ctl.cover.on = false
         assert show_action(mut s, "/isocast/slides/next", .None, "", false)
         assert s.data.get("slides.index") == .Some("1")
+    }
+}
+
+test "cover.mute=false persists, fails closed on restore, keeps mics open and respects f32/f33/f34 fences" {
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled, secrets.Secrets.Disabled, audiograph.AudioIo.Disabled } {
+        let base = r##"{"version":1,"name":"S","canvas":{"width":320,"height":180,"fps":20},"vertical":{"width":180,"height":320,"follow_main":true},"sources":[{"id":"red","kind":"color","color":"#ee2020"},{"id":"blue","kind":"color","color":"#2030ee"},{"id":"mic","kind":"microphone","audio_filters":[{"id":"v0","kind":"vst3","plugin":"/p.vst3","class_id":"00000000000000000000000000000001"}]},{"id":"tone","kind":"tone","audio":{"follow_scene":true}},{"id":"desk","kind":"system_audio","audio_filters":[{"id":"v1","kind":"vst3","plugin":"/p.vst3","class_id":"00000000000000000000000000000002"}]}],"scenes":[{"id":"live","items":[{"source":"red"},{"source":"tone"}]},{"id":"safe","items":[{"source":"blue"},{"source":"tone"}],"vertical":{"items":[{"source":"blue"}]}}],"cover":{"scene":"safe","mute":false},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"},"audio":["mic","tone","desk"]}}}"##
+        let person = isocast.proto.Caller.LocalPerson { by: "cli" }
+        let mcp = isocast.proto.Caller.LocalMcp { client: "agent" }
+        let s = cover_test_server(base)?
+
+        // Restricted library_import cannot plant cover.mute=false in an inactive entry.
+        let imp_req = isocast.proto.Request {
+            method: "library_import",
+            params: isocast.proto.parse_json(r#"{"profile":{"name":"P","cover":{"mute":false}},"switch":false}"#)?,
+        }
+        let imp_notes: Vec<str> = []
+        assert (try prepare_install(s, mcp, mut imp_req, mut imp_notes)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+
+        // f32: follow_scene tone visible on main's cover scene but hidden on vertical's override prevents sharing main audio.
+        assert !isocast.proto.canvas_shares_main_audio(s.ctl.setup, "vertical")
+
+        // Cover on persists mute:false and leaves mic + main tone active, vertical tone + desk inactive.
+        let req_on = isocast.proto.Request { id: isocast.proto.value(1u64), method: "cover",
+            params: isocast.proto.parse_json(r#"{"on":true,"reason":"talk"}"#)? }
+        let out_on = isocast.control.handle_rpc(mut s.ctl, person, req_on, 0, 2000)
+        handle_method(mut s, 0, "cover", out_on)?
+        assert s.demand.covered && !s.demand.cover_mute
+        assert s.demand.sounds[0].active && s.demand.sounds[1].active && !s.demand.sounds[2].active
+        assert !s.demand.sounds[0].cover_safe && !s.demand.sounds[1].cover_safe
+        assert (s.demand.canvas_audio[0].active_mask & 7u32) == 3u32
+        assert (s.demand.canvas_audio[1].active_mask & 7u32) == 1u32
+        // Persisted recovery record is always mute:true so any restart comes back muted.
+        let saved = mediaio.SimControl.crash_snapshot("/book/setup.cover.json", [])?
+        let saved_doc = std.json.Value.parse(std.text.from_utf8_slice(saved.view_of())?)?
+        assert isocast.proto.get(saved_doc, "mute").as_bool() == .Some(true)
+        std.sys.Fs.make_dir_all("/book")?
+        std.sys.Fs.write("/book/setup.cover.json", saved)?
+
+        // f33: mic VST stays demanded and capture floor tracks direct routing while desk stays blocked;
+        // mic remains marked private so VSTs still retire across privacy epochs.
+        let m = mixer(s.ctl.setup, [], 0)?
+        assert m.voices[0].mic && m.voices[1].mic && !m.voices[2].mic
+        assert !cover_blocks_voice(s.demand, m.voices[0]) && !cover_blocks_voice(s.demand, m.voices[1]) && cover_blocks_voice(s.demand, m.voices[2])
+        assert voice_source_private(m, s.demand, 0) && voice_source_private(m, s.demand, 1)
+        assert vst_bus_demand_mask(m, s.demand, 0, true) == 1u32
+        sync_mixer_capture_floors(mut m, s.demand, true, 500)
+        assert m.privacy.voice_was_direct[0] && m.privacy.voice_capture_floor[0] == 500
+        assert !m.privacy.voice_was_direct[2]
+
+        // f34: manual mute on an open mic under cover.mute=false fades smoothly from last sample;
+        // covered-muted desk clears fade state and outputs strict silence.
+        let blk = audiograph.Block.silence()
+        blk.samples[127] = 0.5f32
+        blk.samples[255] = 0.5f32
+        mute_gate_unmuted_block(mut m.mute, m.voices[0], cover_blocks_voice(s.demand, m.voices[0]), 0, mut blk)
+        let mic_fade = mute_gate_muted_block(mut m.mute, m.voices[0], cover_blocks_voice(s.demand, m.voices[0]), true, 0)
+        assert mic_fade.samples[0] > 0.4f32 && mic_fade.samples[127] == 0.0f32
+        let dblk = audiograph.Block.silence()
+        dblk.samples[127] = 0.5f32
+        mute_gate_unmuted_block(mut m.mute, m.voices[2], false, 0, mut dblk)
+        let desk_cut = mute_gate_muted_block(mut m.mute, m.voices[2], cover_blocks_voice(s.demand, m.voices[2]), true, 0)
+        assert desk_cut.samples[0] == 0.0f32
+
+        // Mixer sourcing: tone is audible once past floor; live mic is public while desk is not.
+        m.cursor = 4096
+        m.public_from = 2048
+        m.floor = 0
+        let empty_ports: Vec<Endpoint> = []
+        defer close_audio(move empty_ports)
+        source_voice_block(mut m, 0, s.demand, empty_ports, true, false, false, false, .None)?
+        source_voice_block(mut m, 1, s.demand, empty_ports, true, false, false, false, .None)?
+        source_voice_block(mut m, 2, s.demand, empty_ports, true, false, false, false, .None)?
+        assert m.voices[0].audible && m.voices[1].audible && !m.voices[2].audible
+        assert m.voices[1].raw.samples.any { x => x > 0.001f32 || x < -0.001f32 }
+
+        // Restore always comes back muted, even with setup.cover.mute=false and a mute:false file.
+        std.sys.write_text("/book/setup.cover.json", r#"{"since":"2027-01-01T08:13:41.320+00:00","reason":"talk","mute":false}"#)?
+        let s_restored = cover_test_server(base)?
+        restore_cover(mut s_restored)
+        assert s_restored.ctl.cover.on && s_restored.ctl.cover.mute && s_restored.demand.cover_mute
+        assert !s_restored.demand.sounds[0].active && !s_restored.demand.sounds[1].active && !s_restored.demand.sounds[2].active
+        sync_mixer_capture_floors(mut m, s_restored.demand, true, 900)
+        assert !m.privacy.voice_was_direct[0]
+        assert vst_bus_demand_mask(m, s_restored.demand, 0, true) == 0u32
+
+        // Changing cover.mute while covered is refused for LocalPerson across apply and template/import activation.
+        let req_up = isocast.proto.Request { id: isocast.proto.value(2u64), method: "apply",
+            params: isocast.proto.parse_json(r#"{"revision":0,"patch":{"cover":{"scene":"safe","mute":true}}}"#)? }
+        let out_up = isocast.control.handle_rpc(mut s.ctl, person, req_up, 0, 3000)
+        assert out_up.effects.is_empty() && out_up.reply is .Immediate(ru) && ru.contains("uncover first")
+        assert s.demand.covered && !s.demand.cover_mute && s.demand.sounds[0].active
+        let imp_out = isocast.control.Outcome { reply: .Immediate("") }
+        let imp_sw = isocast.proto.parse_json(r#"{"collection":{"name":"Other","sources":[],"scenes":[]},"switch":true}"#)?
+        assert (try import_documents(mut s, mut imp_out, person, imp_sw, false)) is .Err(ei) && ei.code == isocast.proto.NOT_PERMITTED && ei.message.contains("uncover first")
+        assert !(std.sys.Fs.exists("/book/setup/library.json") ?? false)
     }
 }

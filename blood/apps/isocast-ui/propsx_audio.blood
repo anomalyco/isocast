@@ -1,0 +1,682 @@
+/// Audio filters (reorder, noise suppression, VST2/WASM plugin filters, VST3 rescan,
+/// open/close editor, searchable paged parameters), mixer menu, and the unified
+/// Advanced Audio Properties sheet (matching `crates/isocast-rune/src/mixer/advanced.rs`).
+namespace isocast_ui
+
+priv const PROPS_VST_PAGE: u64 = 40
+
+// Monitoring, Twitch VOD and shared-ISO audio routing.
+
+priv fn props_is_system_audio(kind: str) -> bool { kind is "system_audio" | "desktop_audio" | "desktop" }
+
+priv fn props_monitor_label(mode: str) -> str {
+    for (name, way) in MONITORS { if way == mode { return name.clone() } }
+    "Off"
+}
+
+priv fn props_monitor_choices(m: Model, id: str) -> Vec<Choice> {
+    let row = look_up(m.raw, "sources@$id")
+    let kind = isocast.proto.text(row, "kind", "")
+    let now = isocast.proto.text(isocast.proto.get(row, "audio"), "monitor", "off")
+    if props_is_system_audio(kind) {
+        return [Choice { label: "Off", value: js("off"), on: now == "off" }]
+    }
+    [Choice { label: name.clone(), value: js(way), on: way == now } for (name, way) in MONITORS]
+}
+
+priv fn props_monitor_put(mut m: Model, mut out: Vec<Cmd>, id: str, mode: str) {
+    let row = look_up(m.raw, "sources@$id")
+    if !row.is_object() { return }
+    if !(mode is "off" | "monitor_only" | "monitor_and_output") { return }
+    if props_is_system_audio(isocast.proto.text(row, "kind", "")) && mode != "off" {
+        m.note = "System audio can't be monitored without feedback"
+        return
+    }
+    edit_show(mut m, mut out, "sources@$id/audio/monitor", js(mode))
+}
+
+priv fn props_in_vod(row: std.json.Value) -> bool {
+    !isocast.proto.audio_leave_out_of_vod(isocast.proto.get(row, "audio"))
+}
+
+priv fn props_stream_has_twitch(st: std.json.Value) -> bool {
+    if !st.is_object() { return false }
+    if isocast.proto.text(st, "service", "") == "twitch" { return true }
+    rows_of(st, "destinations").any { d => isocast.proto.text(d, "service", "") == "twitch" }
+}
+
+priv fn props_streams_to_twitch(m: Model) -> bool {
+    if props_stream_has_twitch(look_up(m.raw, "stream")) { return true }
+    if props_stream_has_twitch(look_up(m.raw, "vertical/stream")) { return true }
+    for c in rows_of(m.raw, "canvases") {
+        if props_stream_has_twitch(isocast.proto.get(c, "stream")) { return true }
+    }
+    false
+}
+
+priv fn props_not_in_vod(m: Model, id: str, twitch: bool) -> bool {
+    twitch && id != "program" && isocast.proto.audio_leave_out_of_vod(look_up(m.raw, "sources@$id/audio"))
+}
+
+priv fn props_shows_vod(m: Model) -> bool {
+    if props_streams_to_twitch(m) { return true }
+    rows_of(m.raw, "sources").any { s => !props_in_vod(s) }
+}
+
+priv fn props_vod_put(mut m: Model, mut out: Vec<Cmd>, id: str, include: bool) {
+    let row = look_up(m.raw, "sources@$id")
+    if !row.is_object() { return }
+    let a = isocast.proto.get(row, "audio")
+    let pairs: Vec<(str, std.json.Value)> = [("leave_out_of_vod", jn(!include))]
+    if a.get_view("vod").is_some() { pairs.push(("vod", .Null)) }
+    edit_show(mut m, mut out, "sources@$id/audio", jo(pairs))
+}
+
+/// Whether `id` is a video ISO source controlling its own ISO audio track (vs shared `recording.iso.audio`).
+priv fn props_own_iso_track(m: Model, id: str, row: std.json.Value) -> bool {
+    let kind = isocast.proto.text(row, "kind", "")
+    if sound_only(kind) { return false }
+    let iso = look_up(m.raw, "recording/iso")
+    let listed = isocast.proto.strings(isocast.proto.get(iso, "sources")).contains(id) || isocast.proto.flag(row, "iso", false)
+    if !listed { return false }
+    isocast.proto.get(iso, "audio").is_null() ||
+        !isocast.proto.get(isocast.proto.get(row, "audio"), "iso").is_null() ||
+        !isocast.proto.get(isocast.proto.get(iso, "source_audio"), id).is_null()
+}
+
+priv fn props_iso_track_on(m: Model, id: str, row: std.json.Value) -> bool {
+    if props_own_iso_track(m, id, row) {
+        return props_iso_audio_for(m, id, row).contains(id)
+    }
+    isocast.proto.strings(look_up(m.raw, "recording/iso/audio")).contains(id)
+}
+
+priv fn props_toggle_iso_track(mut m: Model, mut out: Vec<Cmd>, id: str) {
+    let row = look_up(m.raw, "sources@$id")
+    if !row.is_object() { return }
+    if props_own_iso_track(m, id, row) {
+        let on = !props_iso_track_on(m, id, row)
+        edit_show(mut m, mut out, "sources@$id/audio/iso", jn(on))
+        return
+    }
+    let iso = look_up(m.raw, "recording/iso")
+    let raw_audio = isocast.proto.get(iso, "audio")
+    let cur = isocast.proto.strings(raw_audio)
+    let next = if cur.contains(id) { [x.clone() for x in cur if x != id] } else { let xs = cur.clone(); xs.push(id.clone()); xs }
+    let p = nest("recording/iso/audio", ja([js(x) for x in next]))
+    if raw_audio.is_null() {
+        // An explicit list replaces the implicit "each file's own sound"; pin existing ISO video sources relying on it.
+        let iso_srcs = isocast.proto.strings(isocast.proto.get(iso, "sources"))
+        let sa = isocast.proto.get(iso, "source_audio")
+        let keep: Vec<std.json.Value> = []
+        for s in rows_of(m.raw, "sources") {
+            let sid = isocast.proto.text(s, "id", "")
+            let sk = isocast.proto.text(s, "kind", "")
+            if sound_only(sk) || !in_mixer(m.raw, s, sk) { continue }
+            if !(iso_srcs.contains(sid) || isocast.proto.flag(s, "iso", false)) { continue }
+            if isocast.proto.get(isocast.proto.get(s, "audio"), "iso").is_null() && isocast.proto.get(sa, sid).is_null() {
+                keep.push(jo([("id", js(sid)), ("audio", jo([("iso", jn(true))]))]))
+            }
+        }
+        if !keep.is_empty() { p = compose(p, jo([("sources", ja(keep))]), "") }
+    }
+    let _ = edit_now(mut m, mut out, p, "Edit ISO audio for ${kind_label(m, id)}")
+}
+
+// Mixer dock context menu.
+
+priv fn props_mix_choices(m: Model, id: str) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    if !id.is_empty() && id != "program" {
+        out.push(Choice { label: "Settings & filters", value: js("inspect") })
+    }
+    out.push(Choice { label: "Advanced audio properties\u{2026}", value: js("advanced") })
+    if !id.is_empty() && id != "program" && m.ready() && look_up(m.raw, "sources@$id").is_object() {
+        out.push(Choice { label: "Remove", value: js("remove"), grave: true })
+    }
+    out
+}
+
+priv fn props_run_mix_action(mut m: Model, mut out: Vec<Cmd>, id: str, act: str) {
+    match act {
+        "inspect" => {
+            if !id.is_empty() && id != "program" { props_open_source(mut m, mut out, id, false) }
+        }
+        "advanced" => props_open_audio(mut m, mut out)
+        "remove" => {
+            if id.is_empty() || id == "program" || !m.ready() { return }
+            props_open_source(mut m, mut out, id, false)
+            if m.ed.open == id && m.propsx.open_source { m.ed.ask = "inspect-src:$id" }
+        }
+        _ => {}
+    }
+}
+
+// Plugin (VST2 / WASM) audio filters from `plugin_list`.
+
+priv fn props_plugin_filter_label(m: Model, kind: str) -> str {
+    let (pid, fid) = props_split(kind, "/")
+    for pl in rows_of(m.told("plugin_list"), "plugins") {
+        if isocast.proto.text(pl, "id", "") != pid { continue }
+        let name = isocast.proto.text(pl, "name", pid)
+        let vst2 = !isocast.proto.text(isocast.proto.get(pl, "granted"), "vst2_sha256", "").is_empty()
+        if vst2 { return "$name (VST2)" }
+        if fid == pid || fid.is_empty() { return name }
+        return "$name: ${title_case(fid)}"
+    }
+    kind.clone()
+}
+
+priv fn props_plugin_is_vst2(m: Model, kind: str) -> bool {
+    let (pid, _) = props_split(kind, "/")
+    for pl in rows_of(m.told("plugin_list"), "plugins") {
+        if isocast.proto.text(pl, "id", "") == pid {
+            return !isocast.proto.text(isocast.proto.get(pl, "granted"), "vst2_sha256", "").is_empty()
+        }
+    }
+    false
+}
+
+priv fn props_valid_filter_id(id: str) -> bool {
+    if id.is_empty() { return false }
+    for b in std.bytes.of_str(id) {
+        if b != 45u8 && !std.text.is_ascii_lower(b) && !std.text.is_ascii_digit(b) { return false }
+    }
+    true
+}
+
+priv fn props_plugin_audio_choices(m: Model) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    for pl in rows_of(m.told("plugin_list"), "plugins") {
+        if isocast.proto.text(pl, "state", "") != "ok" { continue }
+        for k in rows_of(pl, "kinds") {
+            if isocast.proto.text(k, "what", "") != "audio_filter" { continue }
+            let kind = isocast.proto.text(k, "kind", "")
+            let (pid, fid) = props_split(kind, "/")
+            if !props_valid_filter_id(pid) || !props_valid_filter_id(fid) { continue }
+            out.push(Choice { label: props_plugin_filter_label(m, kind), value: js(kind) })
+        }
+    }
+    out
+}
+
+priv fn props_fx_add(mut m: Model, mut out: Vec<Cmd>, src_id: str, value: std.json.Value) {
+    let rows = filters_of(m, src_id)
+    let new = plain(value)
+    if (OWN_FILTERS.any { f => f.1 == new }) {
+        rows.push(new_filter(rows, new))
+        if tunes(new) { m.ed.plugin = "$src_id/${rows.len() - 1}" }
+    } else if new.contains("/") {
+        let (pid, fid) = props_split(new, "/")
+        if !props_valid_filter_id(pid) || !props_valid_filter_id(fid) { return }
+        let pairs: Vec<(str, std.json.Value)> = [("kind", js(new))]
+        if (rows.any { f => filter_key(f) == new }) {
+            let base = slug("$pid-$fid", "plugin")
+            let id = base.clone()
+            let n = 2u64
+            while (rows.any { f => filter_key(f) == id }) { id = "$base-$n"; n += 1 }
+            pairs.push(("id", js(id)))
+        }
+        rows.push(jo(pairs))
+    } else {
+        let .Some(known) = rows_of(m.told("vst3_list"), "plugins").find { x => isocast.proto.get(x, "class_id") == value } else { return }
+        let id = "vst3"
+        let n = 2u64
+        while (rows.any { f => filter_key(f) == id }) { id = "vst3-$n"; n += 1 }
+        rows.push(jo([("id", js(id)), ("kind", js("vst3")), ("class_id", value.clone()), ("plugin", js(isocast.proto.text(known, "path", ""))), ("plugin_name", js(isocast.proto.text(known, "name", "Plugin")))]))
+    }
+    edit_show(mut m, mut out, "sources@$src_id/audio_filters", ja(rows))
+}
+
+// VST3 RPC helpers and parameter panel.
+
+priv fn props_vst_set_open(mut m: Model, key: str, open: bool) {
+    if open {
+        if !m.propsx.vst_open.contains(key) { m.propsx.vst_open.push(key.clone()) }
+    } else {
+        m.propsx.vst_open = [x.clone() for x in m.propsx.vst_open if x != key]
+    }
+}
+
+priv fn props_vst_current_key(m: Model) -> str {
+    let parts = m.ed.plugin.split("/")
+    if parts.len() < 2 { return "" }
+    let i = std.num.parse_u64(parts[1]) ?? return ""
+    let rows = filters_of(m, parts[0])
+    if i >= rows.len() || isocast.proto.text(rows[i], "kind", "") != "vst3" { return "" }
+    "${parts[0]}/${filter_key(rows[i])}"
+}
+
+priv fn props_vst_rescan(mut m: Model, mut out: Vec<Cmd>) {
+    if m.remote_engine || !m.can("vst3_list") { return }
+    if m.mode is .Demo { m.note = "Rescanned VST3 plugins"; return }
+    if !m.connected || m.propsx.vst_scanning || asked(m, "vst3_list") { return }
+    m.propsx.vst_scanning = true
+    m.propsx.vst_list_err = ""
+    call(mut m, mut out, "vst3_list", jo([("rescan", jn(true))]))
+    wonder(mut m, mut out, "plugin_list", no_params())
+}
+
+priv fn props_vst_retry(mut m: Model, mut out: Vec<Cmd>) {
+    if m.ed.plugin.is_empty() { return }
+    m.propsx.vst_err = ""
+    learn(mut m, "vst3_params", .Null)
+    ask_plugin(mut m, mut out, "vst3_params", jo([]))
+}
+
+priv fn props_vst_editor(mut m: Model, mut out: Vec<Cmd>, source: str, filter: str, open: bool) {
+    if m.remote_engine || !m.ready() { return }
+    let key = "$source/$filter"
+    if m.mode is .Demo {
+        props_vst_set_open(mut m, key, open)
+        return
+    }
+    if (m.propsx.vst_ed_req.any { r => r.key == key }) { return }
+    let method = if open { "vst3_open_editor" } else { "vst3_close_editor" }
+    if !m.can(method) { return }
+    m.propsx.vst_err = ""
+    let rid = props_call(mut m, mut out, method, jo([("source", js(source)), ("filter", js(filter))]))
+    if rid != 0 { m.propsx.vst_ed_req.push(PropsVstReq { id: rid, key, open }) }
+}
+
+priv fn props_vst_params_reply(mut m: Model, id: u64, err: std.json.Value, result: std.json.Value) -> bool {
+    if m.propsx.vst_params_req != 0 && id != m.propsx.vst_params_req { return true }
+    m.propsx.vst_params_req = 0
+    if !err.is_null() {
+        m.propsx.vst_err = isocast.proto.text(err, "message", "Couldn't read plugin parameters").replace("vst3_params: ", "")
+        learn(mut m, "vst3_params", jo([]))
+        return true
+    }
+    m.propsx.vst_err = ""
+    let src = isocast.proto.text(result, "source", "")
+    let flt = isocast.proto.text(result, "filter", "")
+    let key = if !src.is_empty() && !flt.is_empty() { "$src/$flt" } else { props_vst_current_key(m) }
+    if !key.is_empty() && !isocast.proto.get(result, "editor_open").is_null() {
+        props_vst_set_open(mut m, key, isocast.proto.flag(result, "editor_open", false))
+    }
+    false
+}
+
+priv fn props_vst_set_reply(mut m: Model, mut out: Vec<Cmd>, err: std.json.Value, result: std.json.Value) -> bool {
+    if !err.is_null() {
+        m.propsx.vst_err = isocast.proto.text(err, "message", "Couldn't change parameter").replace("vst3_set_param: ", "")
+        if !props_vst_current_key(m).is_empty() { ask_plugin(mut m, mut out, "vst3_params", jo([])) }
+        return true
+    }
+    m.propsx.vst_err = ""
+    if result.is_object() && !isocast.proto.get(result, "id").is_null() {
+        let pid = isocast.proto.number(result, "id", 0)
+        let now = m.told("vst3_params")
+        if now.is_object() {
+            let rows = [if isocast.proto.number(x, "id", 0) == pid { merge(x, result) } else { x.clone() } for x in rows_of(now, "params")]
+            learn(mut m, "vst3_params", merge(now, jo([("params", ja(rows))])))
+        }
+    }
+    true
+}
+
+priv fn props_vst_editor_reply(mut m: Model, mut out: Vec<Cmd>, id: u64, method: str, err: std.json.Value, result: std.json.Value) -> bool {
+    let .Some(i) = m.propsx.vst_ed_req.find_index { r => r.id == id } else { return false }
+    let req = m.propsx.vst_ed_req.remove(i) ?? return false
+    if !err.is_null() {
+        let why = isocast.proto.text(err, "message", "Couldn't update plugin window").replace("$method: ", "")
+        m.propsx.vst_err = why.clone()
+        m.note = why
+        return true
+    }
+    let is_open = isocast.proto.flag(result, "open", req.open)
+    props_vst_set_open(mut m, req.key, is_open)
+    if props_vst_current_key(m) == req.key {
+        ask_plugin(mut m, mut out, "vst3_params", jo([]))
+    }
+    true
+}
+
+priv fn props_vst_snap(value: f32, steps: i64) -> f32 {
+    let v = std.num.clamp(value, 0.0f32, 1.0f32)
+    if steps > 1 {
+        let s = steps.to_f32()
+        (v * s).round() / s
+    } else if steps == 1 {
+        if v >= 0.5f32 { 1.0f32 } else { 0.0f32 }
+    } else { v }
+}
+
+priv fn props_vst_has_sidechain(m: Model, f: std.json.Value) -> bool {
+    if !isocast.proto.text(f, "sidechain_source", "").is_empty() { return true }
+    let cid = isocast.proto.text(f, "class_id", "")
+    if (rows_of(m.told("vst3_list"), "plugins").find { x => isocast.proto.text(x, "class_id", "") == cid }) is .Some(x) {
+        if !isocast.proto.get(x, "has_sidechain").is_null() {
+            return isocast.proto.flag(x, "has_sidechain", false)
+        }
+    }
+    let told = m.told("vst3_params")
+    if !isocast.proto.get(told, "has_sidechain").is_null() {
+        return isocast.proto.flag(told, "has_sidechain", false)
+    }
+    true
+}
+
+priv fn props_filter_trouble(m: Model, src_id: str, idx: u64) -> str {
+    let srcs = rows_of(m.raw, "sources")
+    let .Some(si) = srcs.find_index { s => isocast.proto.text(s, "id", "") == src_id } else { return "" }
+    let path = "sources[$si].audio_filters[$idx]"
+    for run in rows_of(m.told("engine"), "audio_filters") {
+        if isocast.proto.text(run, "path", "") != path { continue }
+        let state = isocast.proto.text(run, "state", "")
+        let reason = isocast.proto.text(run, "reason", "")
+        if state != "running" && !reason.is_empty() { return reason }
+    }
+    ""
+}
+
+priv fn props_order_pair(mut v: ui.View<Msg>, p: Pal, to: str, i: u64, n: u64) {
+    v.row("ord", ui.Box { w: .Hug, align: .Center }) { mut v =>
+        if i > 0 { symbol(mut v, p, "up", .ArrowUp, p.dim, put_msg("$to/move", jn(-1i64))); v.describe_label("Do this sooner") }
+        else { v.spacer("up", .Fixed { pt: 22.0 }, .Fixed { pt: 22.0 }) }
+        if i + 1 < n { symbol(mut v, p, "down", .ArrowDown, p.dim, put_msg("$to/move", jn(1i64))); v.describe_label("Do this later") }
+        else { v.spacer("down", .Fixed { pt: 22.0 }, .Fixed { pt: 22.0 }) }
+    }
+}
+
+priv fn props_audio_filter_rows(m: Model, mut v: ui.View<Msg>, p: Pal, id: str) {
+    side_name(mut v, p, "fx", "Audio filters")
+    let rows = filters_of(m, id)
+    let n = rows.len()
+    for i in 0..n {
+        let f = rows[i]
+        let kind = isocast.proto.text(f, "kind", "")
+        let plugin = kind == "vst3"
+        let is_ext = kind.contains("/")
+        let has_side = if plugin { props_vst_has_sidechain(m, f) }
+            else if is_ext { !props_plugin_is_vst2(m, kind) && !isocast.proto.text(f, "sidechain_source", "").is_empty() }
+            else { kind == "compressor" }
+        let can_tune = tunes(kind) || (is_ext && has_side)
+        let open = m.ed.plugin == "$id/$i"
+        let on = isocast.proto.flag(f, "enabled", true)
+        let fkey = filter_key(f)
+        let label = if is_ext { props_plugin_filter_label(m, kind) } else { filter_name(f) }
+        v.row_at("filter", i, ui.Box { h: .Fixed { pt: SIDE_ROW }, align: .Center, gap: GAP }) { mut v =>
+            if plugin {
+                let wkey = "$id/$fkey"
+                let ed_open = m.propsx.vst_open.contains(wkey)
+                let ed_busy = m.propsx.vst_ed_req.any { r => r.key == wkey }
+                let can_win = !m.remote_engine && m.can(if ed_open { "vst3_close_editor" } else { "vst3_open_editor" })
+                let win_w = if can_win { 68.0 + GAP } else { 0.0 }
+                one_line(mut v, "name", label, 296.0 - 22.0 - 34.0 - 44.0 - win_w - 3.0 * GAP, body(), if on { p.ink } else { p.dim })
+                if can_win {
+                    button(mut v, p, "open", if ed_open { "Close UI" } else { "Window" }, .Quiet, .Hug, FIELD_H, m.ready() && !ed_busy, .PropsX(.VstEditor { source: id.clone(), filter: fkey.clone(), open: !ed_open }))
+                    v.describe_label(if ed_open { "Close plugin window" } else { "Open plugin window" })
+                }
+                button(mut v, p, "dials", if open { "Hide" } else { "Tune" }, .Quiet, .Hug, FIELD_H, true, .Ed(.Plugin("$id/$i")))
+                v.describe_label(if open { "Hide parameters" } else { "Show parameters" })
+            } else if kind == "gain" {
+                let st = v.style(ui.Style { font: body(), color: .Some(if on { p.ink } else { p.dim }) })
+                v.text_box("name", label, .Fixed { pt: SIDE_LABEL }, .Hug, st)
+                number(m, mut v, p, "n", jn(isocast.proto.get(f, "gain_db").as_f64() ?? 0.0), if n > 1 { 48.0 } else { 60.0 }, "dB", "fx:$id/$i/gain_db")
+                v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+                if n > 1 { props_order_pair(mut v, p, "fx:$id/$i", i, n) }
+            } else {
+                let inline_ord = !can_tune && n > 1
+                let extra = (if can_tune { 44.0 + GAP } else { 0.0 }) + (if inline_ord { 44.0 + GAP } else { 0.0 })
+                one_line(mut v, "name", label, 296.0 - 22.0 - 34.0 - extra - 2.0 * GAP, body(), if on { p.ink } else { p.dim })
+                if can_tune { button(mut v, p, "dials", if open { "Hide" } else { "Tune" }, .Quiet, .Hug, FIELD_H, true, .Ed(.Plugin("$id/$i"))) }
+                if inline_ord { props_order_pair(mut v, p, "fx:$id/$i", i, n) }
+            }
+            toggle_to(mut v, p, "on", on, "fx:$id/$i/enabled")
+            symbol(mut v, p, "remove", .Trash, p.dim, put_msg("fx:$id/$i/remove", .Null))
+            v.describe_label("Remove")
+        }
+        let bad = props_filter_trouble(m, id, i)
+        if !bad.is_empty() {
+            v.row_at("fx-bad", i, ui.Box { pad: ui.Insets { bottom: 4.0 } }) { mut v => fill_text(mut v, "t", bad, small(), p.amber_ink) }
+        }
+        if open && can_tune {
+            v.col_at("dials", i, ui.Box {}) { mut v =>
+                let by = isocast.proto.text(f, "sidechain_source", "")
+                if n > 1 {
+                    side_row(mut v, p, "order", "Order") { mut v => props_order_pair(mut v, p, "fx:$id/$i", i, n) }
+                }
+                if has_side {
+                    side_row(mut v, p, "by", "Listens to") { mut v => pop(mut v, p, "pick", if by.is_empty() { "This sound" } else { kind_label(m, by) }, 160.0, "fxside:$id/$i") }
+                }
+                if plugin {
+                    props_plugin_dials(m, mut v, p)
+                } else {
+                    for k in knobs(kind) {
+                        if k.field == "output_gain_db" && kind == "compressor" && !by.is_empty() { continue }
+                        side_row(mut v, p, k.field, k.label) { mut v => number(m, mut v, p, "n", jn(isocast.proto.get(f, k.field).as_f64() ?? k.start), 60.0, k.unit, "fx:$id/$i/${k.field}") }
+                    }
+                    if hears_two_ways(kind) {
+                        side_row(mut v, p, "detection", "Goes by") { mut v => segments(mut v, p, "pick", .Fixed { pt: 140.0 }, [("RMS", js("rms")), ("Peak", js("peak"))], js(isocast.proto.text(f, "detection", "rms")), "fx:$id/$i/detection") }
+                    }
+                }
+            }
+        }
+    }
+    v.row("add", ui.Box { h: .Fixed { pt: SIDE_ROW }, align: .Center, gap: GAP }) { mut v =>
+        pop(mut v, p, "pick", "Add a filter", 116.0, "fxadd:$id")
+        if m.can("vst3_list") && !m.remote_engine {
+            let scanning = m.propsx.vst_scanning || asked(m, "vst3_list")
+            button(mut v, p, "rescan", if scanning { "Scanning\u{2026}" } else { "Rescan" }, .Quiet, .Hug, FIELD_H, m.ready() && !scanning, .PropsX(.VstRescan))
+        }
+    }
+    let vst = m.told("vst3_list")
+    if !m.propsx.vst_list_err.is_empty() {
+        v.row("vst-err", ui.Box { pad: ui.Insets { bottom: 4.0 } }) { mut v => fill_text(mut v, "t", m.propsx.vst_list_err, small(), p.red_ink) }
+    } else if vst.is_object() {
+        let failed = rows_of(vst, "failed")
+        let has_vst = rows.any { f => isocast.proto.text(f, "kind", "") == "vst3" }
+        if !isocast.proto.get(vst, "available").is_null() && !isocast.proto.flag(vst, "available", true) && has_vst {
+            v.row("vst-note", ui.Box { pad: ui.Insets { bottom: 4.0 } }) { mut v => fill_text(mut v, "t", "The isocast-vst3 helper is not installed", small(), p.amber_ink) }
+        } else if !failed.is_empty() {
+            let first = props_file_name(isocast.proto.text(failed[0], "path", "plugin"))
+            let msg = if failed.len() == 1 { "1 VST3 failed to scan: $first" } else { "${failed.len()} VST3 plugins failed to scan: $first and ${failed.len() - 1} more" }
+            v.row("vst-note", ui.Box { pad: ui.Insets { bottom: 4.0 } }) { mut v => fill_text(mut v, "t", msg, small(), p.amber_ink) }
+        }
+    }
+}
+
+priv fn props_plugin_dials(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    if !m.propsx.vst_err.is_empty() {
+        v.row("err", ui.Box { align: .Center, gap: GAP, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+            fill_text(mut v, "t", m.propsx.vst_err, small(), p.red_ink)
+            button(mut v, p, "retry", "Retry", .Plain, .Hug, 22.0, m.ready(), .PropsX(.VstRetry))
+        }
+    }
+    let told = m.told("vst3_params")
+    let all = [x.clone() for x in rows_of(told, "params") if !isocast.proto.flag(x, "hidden", false) && !isocast.proto.flag(x, "read_only", false)]
+    if all.is_empty() {
+        if m.propsx.vst_err.is_empty() {
+            v.row("none", ui.Box { h: .Fixed { pt: SIDE_ROW }, align: .Center }) { mut v =>
+                fill_text(mut v, "t", if told.is_null() { "Asking the plugin\u{2026}" } else { "Nothing to tune" }, body(), p.dim)
+            }
+        }
+        return
+    }
+    let lat = isocast.proto.number(told, "latency_samples", 0)
+    if lat > 0 { side_hint(mut v, p, "lat", "Latency: $lat samples") }
+    let q = std.text.ascii_lower_str(m.propsx.vst_find.trim())
+    let matched = if q.is_empty() { all.clone() } else {
+        [x.clone() for x in all if std.text.ascii_lower_str(isocast.proto.text(x, "title", "")).contains(q) || std.text.ascii_lower_str(isocast.proto.text(x, "short_title", "")).contains(q)]
+    }
+    if all.len() > 8 || !m.propsx.vst_find.is_empty() {
+        v.row("find", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: GAP }) { mut v =>
+            entry(m, mut v, p, "field", "Filter parameters", m.propsx.vst_find, .Fill, "propsx:vst-find")
+            let count = if q.is_empty() { "${all.len()}" } else { "${matched.len()}/${all.len()}" }
+            aside(mut v, "count", count, 54.0, small(), p.dim)
+        }
+    }
+    if matched.is_empty() {
+        v.row("empty", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center }) { mut v => fill_text(mut v, "t", "No matching parameters", small(), p.dim) }
+        return
+    }
+    let pages = (matched.len() + PROPS_VST_PAGE - 1) / PROPS_VST_PAGE
+    let page = std.num.min(m.propsx.vst_page, pages - 1)
+    let start = page * PROPS_VST_PAGE
+    let end = std.num.min(start + PROPS_VST_PAGE, matched.len())
+    for i in start..end {
+        let x = matched[i]
+        let id = isocast.proto.number(x, "id", 0)
+        let steps = isocast.proto.get(x, "step_count").as_i64() ?? 0
+        let held = m.ed.dial is .Some(d) && d.id == id
+        let now = if m.ed.dial is .Some(d) && d.id == id { d.value } else { (isocast.proto.get(x, "value").as_f64() ?? 0.0).to_f32() }
+        let disp = isocast.proto.text(x, "display", "")
+        let units = isocast.proto.text(x, "units", "")
+        let shown = if held { "${(now * 100.0).round().to_i64()}%" }
+            else if !units.is_empty() && !disp.is_empty() && !disp.ends_with(units) { "$disp $units" }
+            else { disp }
+        v.row_ix(i - start, ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, gap: GAP }) { mut v =>
+            v.row("who", ui.Box { w: .Fixed { pt: SIDE_LABEL } }) { mut v => one_line(mut v, "t", isocast.proto.text(x, "title", ""), SIDE_LABEL, small(), p.dim) }
+            if steps == 1 {
+                toggle_to(mut v, p, "on", now >= 0.5f32, "propsx:vst-toggle/$id")
+                v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            } else {
+                track(mut v, p, "slider", SIDE_CONTROL - 62.0, std.num.clamp(now, 0.0, 1.0), true)
+                v.on_drag { e => .Some(Msg.Ed(.Turn { id, value: props_vst_snap(drag_t(e, 6.0), steps), commit: e.kind is .End || e.kind is .Cancel })) }
+            }
+            v.row("val", ui.Box { w: .Fixed { pt: 54.0 }, justify: .End }) { mut v => one_line(mut v, "t", shown, 54.0, ui.Font { align: .Right, ..small() }, p.dim) }
+        }
+    }
+    if pages > 1 {
+        v.row("pager", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: GAP }) { mut v =>
+            fill_text(mut v, "t", "${start + 1}\u{2013}$end of ${matched.len()}", small(), p.dim)
+            button(mut v, p, "prev", "Prev", .Quiet, .Hug, 22.0, page > 0, if page > 0 { .PropsX(.VstPage(-1)) } else { .Nop })
+            button(mut v, p, "next", "Next", .Quiet, .Hug, 22.0, page + 1 < pages, if page + 1 < pages { .PropsX(.VstPage(1)) } else { .Nop })
+        }
+    }
+}
+
+// Advanced Audio Properties sheet (`Sheet.PropsX`).
+// Width 1020 pt fits cleanly inside the 1100x680 minimum window.
+// Inner: 1018 - 2*16 = 986; 7 gaps of 8 = 56; columns sum to 930.
+
+priv const PROPS_AA_W: f32 = 1020.0
+priv const PROPS_AA_ROW: f32 = 44.0
+priv const PROPS_AA_NAME: f32 = 164.0
+priv const PROPS_AA_VOL: f32 = 92.0
+priv const PROPS_AA_MUTE: f32 = 40.0
+priv const PROPS_AA_MONO: f32 = 40.0
+priv const PROPS_AA_BAL: f32 = 156.0
+priv const PROPS_AA_SYNC: f32 = 96.0
+priv const PROPS_AA_MON: f32 = 148.0
+priv const PROPS_AA_TRK: f32 = 194.0
+
+priv fn props_aa_head_cell(mut v: ui.View<Msg>, p: Pal, key: str, label: str, w: f32, center: bool) {
+    if center {
+        centered(mut v, key, label, .Fixed { pt: w }, small_strong(), p.dim)
+    } else {
+        let st = v.style(ui.Style { font: small_strong(), color: .Some(p.dim) })
+        v.text_box(key, label, .Fixed { pt: w }, .Hug, st)
+    }
+}
+
+priv fn props_audio_sheet(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    let rows = [s.clone() for s in rows_of(m.raw, "sources") if in_mixer(m.raw, s, isocast.proto.text(s, "kind", ""))]
+    let show_vod = props_shows_vod(m)
+    let iso_any = isocast.proto.flag(look_up(m.raw, "recording/iso"), "enabled", false) ||
+        (rows_of(m.raw, "sources").any { s => !sound_only(isocast.proto.text(s, "kind", "")) && isocast.proto.flag(s, "iso", false) })
+    let seps = if rows.len() > 1 { (rows.len() - 1).to_f32() } else { 0.0 }
+    let body_h = std.num.max(rows.len(), 1u64).to_f32() * PROPS_AA_ROW + seps
+    let total_h = std.num.min(2.0 + 40.0 + 1.0 + 28.0 + 1.0 + body_h + 1.0 + 46.0, 540.0)
+    tray(mut v, p, PROPS_AA_W, .Fixed { pt: total_h }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed { pt: 40.0 }, align: .Center, pad: ui.Insets { left: 16.0, right: PAD } }) { mut v =>
+            fill_text(mut v, "t", "Advanced audio properties", heading(), p.ink)
+            symbol(mut v, p, "close", .Close, p.dim, .PropsX(.CloseAudio))
+            v.describe_label("Close")
+        }
+        hairline(mut v, "line", p.line)
+        let bar = v.style(ui.Style { bg: .Some(p.bar) })
+        v.row("cols", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, gap: GAP, pad: ui.Insets.xy(16.0, 0.0), style: bar }) { mut v =>
+            props_aa_head_cell(mut v, p, "h-name", "Name", PROPS_AA_NAME, false)
+            props_aa_head_cell(mut v, p, "h-vol", "Volume", PROPS_AA_VOL, false)
+            props_aa_head_cell(mut v, p, "h-mute", "Mute", PROPS_AA_MUTE, true)
+            props_aa_head_cell(mut v, p, "h-mono", "Mono", PROPS_AA_MONO, true)
+            props_aa_head_cell(mut v, p, "h-bal", "Balance", PROPS_AA_BAL, false)
+            props_aa_head_cell(mut v, p, "h-sync", "Sync offset", PROPS_AA_SYNC, false)
+            props_aa_head_cell(mut v, p, "h-mon", "Monitoring", PROPS_AA_MON, false)
+            props_aa_head_cell(mut v, p, "h-trk", "Tracks", PROPS_AA_TRK, false)
+        }
+        hairline(mut v, "hline", p.line)
+        v.scroll("rows", ui.Box { h: .Fill }) { mut v =>
+            if rows.is_empty() {
+                v.row("none", ui.Box { h: .Fixed { pt: PROPS_AA_ROW }, align: .Center, justify: .Center }) { mut v =>
+                    say(mut v, "t", "No audio sources", body(), p.dim)
+                }
+                return
+            }
+            for i in 0..rows.len() {
+                let s = rows[i]
+                let id = isocast.proto.text(s, "id", "")
+                let kind = isocast.proto.text(s, "kind", "")
+                let name = isocast.proto.text(s, "name", title_case(id))
+                let a = isocast.proto.get(s, "audio")
+                let at = "sources@$id/audio"
+                let muted = isocast.proto.flag(a, "muted", false)
+                let mono = isocast.proto.flag(a, "mono", false)
+                let bal = balance_of(m, id)
+                let mon = isocast.proto.text(a, "monitor", "off")
+                v.row_ix(i, ui.Box { h: .Fixed { pt: PROPS_AA_ROW }, align: .Center, gap: GAP, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                    v.row("name", ui.Box { w: .Fixed { pt: PROPS_AA_NAME }, align: .Center }) { mut v =>
+                        one_line(mut v, "t", name, PROPS_AA_NAME, body(), if muted { p.dim } else { p.ink })
+                    }
+                    v.row("vol", ui.Box { w: .Fixed { pt: PROPS_AA_VOL }, align: .Center, gap: 6.0 }) { mut v =>
+                        number(m, mut v, p, "n", brief(isocast.proto.get(a, "gain_db").as_f64() ?? 0.0), 58.0, "dB", "sound:$id/gain_db")
+                    }
+                    v.row("mute", ui.Box { w: .Fixed { pt: PROPS_AA_MUTE }, align: .Center, justify: .Center }) { mut v =>
+                        toggle_to(mut v, p, "on", muted, "edit:$at/muted")
+                    }
+                    v.row("mono", ui.Box { w: .Fixed { pt: PROPS_AA_MONO }, align: .Center, justify: .Center }) { mut v =>
+                        toggle_to(mut v, p, "on", mono, "edit:$at/mono")
+                    }
+                    v.row("bal", ui.Box { w: .Fixed { pt: PROPS_AA_BAL }, align: .Center, gap: 4.0, pad: ui.Insets { right: 8.0 } }) { mut v =>
+                        track(mut v, p, "slider", PROPS_AA_BAL - 40.0 - 4.0 - 8.0, ((bal + 1.0) / 2.0).to_f32(), true)
+                        let owner = id.clone()
+                        v.on_drag { e => .Some(Msg.Ed(.Pan { id: owner.clone(), at: drag_t(e, 6.0), commit: e.kind is .End || e.kind is .Cancel })) }
+                        aside(mut v, "val", balance_words(bal), 40.0, small(), p.dim)
+                    }
+                    v.row("sync", ui.Box { w: .Fixed { pt: PROPS_AA_SYNC }, align: .Center, gap: 6.0 }) { mut v =>
+                        number(m, mut v, p, "n", whole(isocast.proto.get(a, "offset_ms").as_f64() ?? 0.0), 62.0, "ms", "sound:$id/offset_ms")
+                    }
+                    v.row("mon", ui.Box { w: .Fixed { pt: PROPS_AA_MON }, align: .Center }) { mut v =>
+                        if props_is_system_audio(kind) && mon == "off" {
+                            say(mut v, "off", "Off (avoids feedback)", small(), p.dim)
+                        } else {
+                            pop(mut v, p, "pick", props_monitor_label(mon), PROPS_AA_MON, "propsx:monitor/$id")
+                        }
+                    }
+                    v.row("trk", ui.Box { w: .Fixed { pt: PROPS_AA_TRK }, align: .Center, gap: 6.0 }) { mut v =>
+                        let in_prog = heard(m, id)
+                        chip(mut v, p, "prog", "Program", in_prog, put_msg("propsx:prog-audio/$id", jn(!in_prog)))
+                        v.describe_label("Record $name in the program mix")
+                        v.describe_switch(in_prog)
+                        let in_iso = props_iso_track_on(m, id, s)
+                        chip(mut v, p, "iso", "ISO", in_iso, put_msg("propsx:iso-track/$id", jn(!in_iso)))
+                        v.describe_label(if props_own_iso_track(m, id, s) { "Record $name in its own ISO file" } else { "Record $name in shared ISO files" })
+                        v.describe_switch(in_iso)
+                        if show_vod {
+                            let in_vod = props_in_vod(s)
+                            chip(mut v, p, "vod", "VOD", in_vod, put_msg("propsx:vod/$id", jn(!in_vod)))
+                            v.describe_label("Include $name in the Twitch VOD")
+                            v.describe_switch(in_vod)
+                        }
+                    }
+                }
+                if i + 1 < rows.len() { hairline(mut v, "sep$i", p.line) }
+            }
+        }
+        hairline(mut v, "fline", p.line)
+        v.row("foot", ui.Box { h: .Fixed { pt: 46.0 }, align: .Center, gap: GAP, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            if !m.propsx.failed.is_empty() {
+                one_line(mut v, "note", m.propsx.failed, 820.0, small(), p.red_ink)
+            } else if !iso_any && !rows.is_empty() {
+                fill_text(mut v, "note", "ISO recording is off in Output settings", small(), p.dim)
+            } else if show_vod && m.on_air() {
+                fill_text(mut v, "note", "Twitch VOD track changes apply on the next stream if no VOD track was reserved", small(), p.dim)
+            } else {
+                v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            }
+            button(mut v, p, "done", "Close", .Solid, .Hug, FIELD_H, true, .PropsX(.CloseAudio))
+        }
+    }
+}

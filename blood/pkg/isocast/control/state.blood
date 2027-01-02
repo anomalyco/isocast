@@ -4,9 +4,20 @@ namespace isocast.control
 @derive(Copy, Eq) pub enum RecState { Idle, Starting, Recording, Paused, Stopping }
 @derive(Copy, Eq) pub enum StreamState { Idle, Connecting, Live, Reconnecting, Stopping, Failed }
 
-pub struct CoverState { pub revision: u64 = 0, pub since: u64 = 0, pub restored: bool = false, pub on: bool = false, pub epoch: u64 = 0, pub reason: str = "" }
+pub struct CoverState { pub revision: u64 = 0, pub since: u64 = 0, pub restored: bool = false, pub on: bool = false, pub mute: bool = true, pub epoch: u64 = 0, pub reason: str = "" }
+pub const DEFAULT_AUTO_OFF_HOURS: u64 = 24
+pub const MAX_AUTO_OFF_HOURS: u64 = 24 * 365 * 10
+
 @derive(Copy)
-pub struct Debug { pub enabled: bool = false, pub auto_off_hours: u64 = 1, pub until_ms: u64 = 0 }
+pub struct Debug { pub enabled: bool = false, pub auto_off_hours: u64 = DEFAULT_AUTO_OFF_HOURS, pub since_ms: u64 = 0, pub until_ms: u64 = 0 }
+
+pub fn debug_from_setup(setup: isocast.proto.Setup) -> Debug {
+    let dev = isocast.proto.get(setup.raw, "developer")
+    let enabled = isocast.proto.flag(dev, "enabled", false)
+    let raw_hours = isocast.proto.number(dev, "auto_off_hours", DEFAULT_AUTO_OFF_HOURS)
+    let hours = if raw_hours > MAX_AUTO_OFF_HOURS { DEFAULT_AUTO_OFF_HOURS } else { raw_hours }
+    Debug { enabled, auto_off_hours: hours, since_ms: 0, until_ms: 0 }
+}
 pub struct StreamStats {
     pub destinations: Vec<std.json.Value> = [],
     pub frames_sent: u64 = 0, pub dropped_frames: u64 = 0, pub audio_dropouts: u64 = 0,
@@ -24,7 +35,7 @@ pub struct FileStats {
 /// output; it must never be reconstructed from the wall clock.
 pub struct Report {
     pub session: str, pub take: u64, pub files: Vec<FileStats>, pub end_tick: Option<i64> = .None, pub disk: isocast.proto.DiskReport = isocast.proto.DiskReport {},
-    pub errors: Vec<str> = [], pub warnings: Vec<str> = [], pub incidents: Vec<isocast.proto.Incident> = [],
+    pub errors: Vec<str> = [], pub warnings: Vec<str> = [], pub incidents: Vec<isocast.proto.Incident> = [], pub reason_code: str = "", pub stop_id: str = "",
 }
 pub struct Snapshot {
     pub machine: isocast.advisor.Machine = isocast.advisor.Machine {}, pub storage: isocast.advisor.Storage = isocast.advisor.Storage {},
@@ -36,7 +47,7 @@ pub struct Snapshot {
 pub struct Prepared { pub at_tick: i64, pub manifest: isocast.proto.Manifest }
 pub struct Session {
     pub number: u64, pub manifest: isocast.proto.Manifest, pub origin: i64, pub clock: mediatime.PauseMap, pub show_offset: f64 = 0.0,
-    pub deadline: Option<i64> = .None, pub frozen: Option<i64> = .None,
+    pub deadline: Option<i64> = .None, pub frozen: Option<i64> = .None, pub asked_stop: bool = false, pub planned_stop: bool = false,
     pub next: Option<Prepared> = .None, pub stats: Vec<FileStats> = [],
     pub ledger: mediagraph.FrameLedger = mediagraph.FrameLedger {}, pub completed: Vec<std.json.Value> = [], pub takes: Vec<str> = [],
     pub manifest_budget: ManifestBudget = ManifestBudget {},
@@ -79,13 +90,17 @@ pub struct Controller {
     pub keys: Vec<str> = [], pub last: std.json.Value = .Null, pub last_recovery: isocast.proto.Recovery = isocast.proto.Recovery {},
     pub interrupted: Vec<std.json.Value> = [], pub snapshot: Snapshot = Snapshot {}, pub scene: str, pub preview: str, pub vertical: str = "",
     pub live_clocks: Vec<(str, f64)> = [],
+    pub canvas_scenes: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>(),
+    pub canvas_previews: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>(),
     pub hello: std.json.Value = .Null,
     pub warned_take: Vec<str> = [],
 }
 
 pub fn Controller.new(setup: isocast.proto.Setup) -> Controller {
-    Controller { setup: setup.clone(), governor: mediagraph.Governor.new(), scene: setup.active_scene.clone(),
+    let c = Controller { setup: setup.clone(), debug: debug_from_setup(setup), governor: mediagraph.Governor.new(), scene: setup.active_scene.clone(),
         preview: setup.preview_scene.clone(), failovers: source_failovers(setup) }
+    init_canvas_scenes(mut c)
+    c
 }
 
 /// A reader owns this projection. It cannot observe a partially applied edit or access the secret effect.
@@ -103,7 +118,7 @@ pub enum Reply { Immediate(str), Deferred(u64) }
 pub enum Effect {
     Workspace,
     SaveSetupAtomic { revision: u64, json: str }, ReconfigureEngine(isocast.proto.Setup),
-    StartEngine, StopEngine, SetCover(CoverState), PersistCover(CoverState), SwitchScene { scene: str, preview: bool, transition: std.json.Value },
+    StartEngine, StopEngine, SetCover(CoverState), PersistCover(CoverState), SwitchScene { canvas: str, scene: str, preview: bool, transition: std.json.Value },
     StartRecording { manifest: isocast.proto.Manifest, origin: i64, deadline: Option<i64> },
     SaveManifestAtomic(isocast.proto.Manifest), PauseRecording(i64), ResumeRecording(i64), SplitRecording(Prepared),
     StopRecording, StartStream { only: Vec<str> }, StopStream,
@@ -165,7 +180,7 @@ priv fn event_by(caller: isocast.proto.Caller, mut out: Outcome) {
     let .RemotePeer { name, .. } = caller else { return }
     for i in 0..out.events.len() {
         let kind = out.events[i].kind
-        if kind == "stream" || kind == "setup_changed" {
+        if kind == "stream" || kind == "setup_changed" || kind == "started" || kind == "stopped" {
             let msg = std.json.Value.parse(out.events[i].json) ?? { continue }
             let patch = isocast.proto.object([("params", isocast.proto.object([("by", isocast.proto.string(name))]))])
             out.events[i].json = isocast.proto.merge_patch(msg, patch).encode()

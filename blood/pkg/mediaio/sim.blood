@@ -32,6 +32,8 @@ priv struct Disk {
     priv issuer: File.Issuer
     priv handles: std.SlotMap<Access>
     priv dirs: std.SlotMap<str>
+    priv leases: std.SlotMap<str>
+    priv created_dirs: Vec<str> = []
     priv files: Vec<Inode> = []
     priv faults: Faults = Faults {}
 }
@@ -164,12 +166,49 @@ priv fn entries(disk: Disk, path: str) -> Vec<DirEntry> fails { Error } {
             out.push(DirEntry { name: name.clone(), kind })
         }
     }
-    if out.is_empty() && path != "." && path != "/" { fail .NotFound }
+    for d in disk.created_dirs {
+        if d.len() <= prefix.len() || !d.starts_with(prefix) { continue }
+        let rest = d[prefix.len()..d.len()]
+        let end = rest.find("/") ?? rest.len()
+        if end == 0 { continue }
+        let name = rest[0..end]
+        if !std.slice.any(out.view_of(), |e| e.name == name) {
+            out.push(DirEntry { name: name.clone(), kind: .Dir })
+        }
+    }
+    let self_exists = path == "." || path == "/" || std.slice.any(disk.created_dirs.view_of(), |d| d == path)
+    if out.is_empty() && !self_exists { fail .NotFound }
     out
 }
 
+priv fn lease_key(parts: (u32, u32)) -> std.SlotMap.Key<str> fails { Error } {
+    let (slot, gen) = parts
+    let raw = (gen.to_u64() << 32) | slot.to_u64()
+    let .Some(k) = std.SlotMap.Key.from_raw<str>(raw) else { fail .InvalidHandle }
+    k
+}
+
+priv fn sim_busy_code() -> i32 {
+    if std.os.target() is .MacOs { 35 }
+    else if std.os.target() is .Windows { 32 }
+    else { 11 }
+}
+
+priv fn sim_path_exists(disk: Disk, path: str) -> bool {
+    if lookup(disk, path).is_some() { return true }
+    if std.slice.any(disk.created_dirs.view_of(), |d| d == path) { return true }
+    let prefix = if path.ends_with("/") { path.clone() } else { "$path/" }
+    std.slice.any(disk.files.view_of(), |node| node.path.starts_with(prefix))
+        || std.slice.any(disk.created_dirs.view_of(), |d| d.starts_with(prefix))
+}
+
 priv fn new_store(issuer: File.Issuer) -> std.sync.Shared<std.sync.Mutex<Disk>> {
-    std.sync.Shared.new_mutex(Disk { issuer, handles: std.SlotMap.new<Access>(), dirs: std.SlotMap.new<str>() })
+    std.sync.Shared.new_mutex(Disk {
+        issuer,
+        handles: std.SlotMap.new<Access>(),
+        dirs: std.SlotMap.new<str>(),
+        leases: std.SlotMap.new<str>(),
+    })
 }
 
 pub layer Sim: Storage, SimControl {
@@ -318,7 +357,7 @@ pub layer Sim: Storage, SimControl {
         let k = dir_key(dir.parts(issuer)?)?
         store.with_mutex { mut s =>
             tick(mut s)?
-            let .Some(base) = s.dirs.get_view(k) else { fail Error.InvalidHandle }
+            let base = (s.dirs.get_view(k) ?? fail Error.InvalidHandle).to_owned()
             entries(s, base)?
         }
     }
@@ -364,6 +403,216 @@ pub layer Sim: Storage, SimControl {
         store.with_mutex { mut s =>
             if s.dirs.remove(k).is_none() { fail Error.InvalidHandle }
             tick(mut s)?
+        }
+    }
+    fn open_dir_strict(path: str) -> Dir fails { Error } {
+        store.with_mutex { mut s =>
+            tick(mut s)?
+            let _ = entries(s, path)?
+            let raw = s.dirs.insert(path.clone()).raw()
+            Dir.mint(s.issuer, (raw & 0xffff_ffff).to_u32(), (raw >> 32).to_u32())
+        }
+    }
+    fn pin_dir(dir: Dir) -> DirPin fails { Error } {
+        let k = dir_key(dir.parts(issuer)?)?
+        store.with_mutex { mut s =>
+            let base = (s.dirs.get_view(k) ?? fail Error.InvalidHandle).to_owned()
+            let raw = s.dirs.insert(base).raw()
+            DirPin.mint(s.issuer, (raw & 0xffff_ffff).to_u32(), (raw >> 32).to_u32())
+        }
+    }
+    fn open_pinned_dir(pin: DirPin) -> Dir fails { Error } {
+        let k = dir_key(pin.parts(issuer)?)?
+        store.with_mutex { mut s =>
+            let base = (s.dirs.get_view(k) ?? fail Error.InvalidHandle).to_owned()
+            let raw = s.dirs.insert(base).raw()
+            Dir.mint(s.issuer, (raw & 0xffff_ffff).to_u32(), (raw >> 32).to_u32())
+        }
+    }
+    fn unpin_dir(pin: DirPin) fails { Error } {
+        let k = dir_key(pin.parts(issuer)?)?
+        store.with_mutex { mut s =>
+            if s.dirs.remove(k).is_none() { fail Error.InvalidHandle }
+        }
+    }
+    fn dir_is_linked(dir: Dir) -> bool fails { Error } {
+        let k = dir_key(dir.parts(issuer)?)?
+        store.with_mutex { mut s =>
+            let base = (s.dirs.get_view(k) ?? fail Error.InvalidHandle).to_owned()
+            base == "." || base == "/" || sim_path_exists(s, base)
+        }
+    }
+    fn file_matches_at(dir: Dir, name: str, f: File) -> bool fails { Error } {
+        let dk = dir_key(dir.parts(issuer)?)?
+        let fk = key(f.parts(issuer)?)?
+        valid_leaf(name)?
+        store.with_mutex { mut s =>
+            let base = (s.dirs.get_view(dk) ?? fail Error.InvalidHandle).to_owned()
+            let .Some(a) = s.handles.get_view(fk) else { fail Error.InvalidHandle }
+            let target = join_sim(base, name)
+            lookup(s, target) == .Some(a.node)
+        }
+    }
+    fn create_sub_dir_at(dir: Dir, name: str, dir_mode: u32) -> Dir fails { Error } {
+        let k = dir_key(dir.parts(issuer)?)?
+        valid_leaf(name)?
+        if dir_mode > 0o777 { fail Error.InvalidArg }
+        store.with_mutex { mut s =>
+            tick(mut s)?
+            let base = (s.dirs.get_view(k) ?? fail Error.InvalidHandle).to_owned()
+            let child = join_sim(base, name)
+            if sim_path_exists(s, child) { fail Error.AlreadyExists }
+            s.created_dirs.push(child.clone())
+            let raw = s.dirs.insert(child).raw()
+            Dir.mint(s.issuer, (raw & 0xffff_ffff).to_u32(), (raw >> 32).to_u32())
+        }
+    }
+    fn write_atomic_new_at(dir: Dir, name: str, data: [u8], file_mode: u32) fails { Error } {
+        let k = dir_key(dir.parts(issuer)?)?
+        valid_leaf(name)?
+        store.with_mutex { mut s =>
+            tick(mut s)?
+            if file_mode > 0o777 { fail Error.InvalidArg }
+            let base = (s.dirs.get_view(k) ?? fail Error.InvalidHandle).to_owned()
+            let path = join_sim(base, name)
+            if sim_path_exists(s, path) { fail Error.AlreadyExists }
+            let node = Inode { path: path.clone() }
+            let _ = append_chunks(mut node, mut s.faults, 0, data)?
+            commit(mut node)
+            s.files.push(move node)
+        }
+    }
+    fn rename_dir_at(dir: Dir, child: Dir, from: str, to: str, _allow_fallback: bool) fails { Error } {
+        let pk = dir_key(dir.parts(issuer)?)?
+        let ck = dir_key(child.parts(issuer)?)?
+        valid_leaf(from)?
+        valid_leaf(to)?
+        store.with_mutex { mut s =>
+            tick(mut s)?
+            let base = (s.dirs.get_view(pk) ?? fail Error.InvalidHandle).to_owned()
+            let cur_child = (s.dirs.get_view(ck) ?? fail Error.InvalidHandle).to_owned()
+            let src = join_sim(base, from)
+            if cur_child != src { fail Error.NotPermitted }
+            if from == to { return }
+            let dst = join_sim(base, to)
+            if sim_path_exists(s, dst) { fail Error.AlreadyExists }
+            let src_prefix = "$src/"
+            let dst_prefix = "$dst/"
+            for node in mut s.files {
+                if node.path.starts_with(src_prefix) {
+                    let tail = node.path[src_prefix.len()..node.path.len()].clone()
+                    node.path = "$dst_prefix$tail"
+                }
+            }
+            let updated_dirs: Vec<str> = []
+            for d in s.created_dirs {
+                if d == src { updated_dirs.push(dst.clone()) }
+                else if d.starts_with(src_prefix) {
+                    let tail = d[src_prefix.len()..d.len()].clone()
+                    updated_dirs.push("$dst_prefix$tail")
+                } else { updated_dirs.push(d.clone()) }
+            }
+            s.created_dirs = updated_dirs
+            let dirs_mut = s.dirs.values_mut()
+            for i in 0..dirs_mut.len() {
+                if dirs_mut[i] == src { dirs_mut[i] = dst.clone() }
+                else if dirs_mut[i].starts_with(src_prefix) {
+                    let tail = dirs_mut[i][src_prefix.len()..dirs_mut[i].len()].clone()
+                    dirs_mut[i] = "$dst_prefix$tail"
+                }
+            }
+            let leases_mut = s.leases.values_mut()
+            for i in 0..leases_mut.len() {
+                if leases_mut[i].starts_with(src_prefix) {
+                    let tail = leases_mut[i][src_prefix.len()..leases_mut[i].len()].clone()
+                    leases_mut[i] = "$dst_prefix$tail"
+                }
+            }
+        }
+    }
+    fn publish_file_at(dir: Dir, move f: File, from: str, to: str, _allow_fallback: bool) fails { Error } {
+        let fk = key(f.into_parts(issuer)?)?
+        let dk_res = try dir_key(dir.parts(issuer)?)
+        let lf_res = try { valid_leaf(from)?; valid_leaf(to)? }
+        store.with_mutex { mut s =>
+            let .Some(h) = s.handles.remove(fk) else { fail Error.InvalidHandle }
+            let dk = match dk_res { .Ok(v) => v, .Err(e) => fail e }
+            if lf_res is .Err(e) { fail e }
+            tick(mut s)?
+            let base = (s.dirs.get_view(dk) ?? fail Error.InvalidHandle).to_owned()
+            let src = join_sim(base, from)
+            if lookup(s, src) != .Some(h.node) { fail Error.NotPermitted }
+            if from == to { return }
+            let dst = join_sim(base, to)
+            if sim_path_exists(s, dst) { fail Error.AlreadyExists }
+            s.files[h.node].path = dst
+        }
+    }
+    fn discard_file_at(dir: Dir, move f: File, name: str) fails { Error } {
+        let fk = key(f.into_parts(issuer)?)?
+        let dk_res = try dir_key(dir.parts(issuer)?)
+        let lf_res = try valid_leaf(name)
+        store.with_mutex { mut s =>
+            let .Some(h) = s.handles.remove(fk) else { fail Error.InvalidHandle }
+            if h.writable {
+                s.files[h.node].bytes.clear()
+                s.files[h.node].durable.clear()
+                s.files[h.node].pending.clear()
+            }
+            let dk = match dk_res { .Ok(v) => v, .Err(e) => fail e }
+            if lf_res is .Err(e) { fail e }
+            let base = (s.dirs.get_view(dk) ?? fail Error.InvalidHandle).to_owned()
+            let target = join_sim(base, name)
+            if lookup(s, target) == .Some(h.node) {
+                s.files[h.node].path = ""
+            }
+        }
+    }
+    fn probe_volume_at(dir: Dir, label_path: str) -> VolumeInfo fails { Error } {
+        let k = dir_key(dir.parts(issuer)?)?
+        store.with_mutex { mut s =>
+            tick(mut s)?
+            if s.dirs.get_view(k).is_none() { fail Error.InvalidHandle }
+        }
+        VolumeInfo {
+            device_id: 1, fs_kind: .Tmpfs, block_size: 4096, total_bytes: SIM_LIMIT,
+            avail_bytes: SIM_LIMIT, max_file_bytes: .Some(SIM_LIMIT), is_network: false,
+            is_read_only: false, is_cloud_synced_hint: cloud_synced_hint(label_path),
+        }
+    }
+    fn acquire_dir_lease(dir: Dir, name: str) -> Lease fails { Error } {
+        let k = dir_key(dir.parts(issuer)?)?
+        valid_leaf(name)?
+        store.with_mutex { mut s =>
+            let base = (s.dirs.get_view(k) ?? fail Error.InvalidHandle).to_owned()
+            let target = join_sim(base, name)
+            if std.slice.any(s.leases.values_view(), |held| held == target) {
+                fail Error.Io { code: sim_busy_code() }
+            }
+            if lookup(s, target).is_none() {
+                s.files.push(Inode { path: target.clone() })
+            }
+            let raw = s.leases.insert(target).raw()
+            Lease.mint(s.issuer, (raw & 0xffff_ffff).to_u32(), (raw >> 32).to_u32())
+        }
+    }
+    fn release_lease(lease: Lease) fails { Error } {
+        let k = lease_key(lease.parts(issuer)?)?
+        store.with_mutex { mut s =>
+            if s.leases.remove(k).is_none() { fail Error.InvalidHandle }
+        }
+    }
+    fn is_file_locked_at(dir: Dir, name: str) -> bool fails { Error } {
+        let k = dir_key(dir.parts(issuer)?)?
+        valid_leaf(name)?
+        store.with_mutex { mut s =>
+            let base = (s.dirs.get_view(k) ?? fail Error.InvalidHandle).to_owned()
+            let target = join_sim(base, name)
+            if std.slice.any(s.leases.values_view(), |held| held == target) { return true }
+            if lookup(s, target) is .Some(i) {
+                if std.slice.any(s.handles.values_view(), |h| h.node == i && h.writable) { return true }
+            }
+            false
         }
     }
 }

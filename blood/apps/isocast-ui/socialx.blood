@@ -1,0 +1,1050 @@
+/// State, reducer and engine wiring for platform accounts and live chat.
+namespace isocast_ui
+
+pub struct SocialBroadcast {
+    pub id: str, pub title: str, pub status: str = "", pub live_chat_id: str = "",
+}
+pub struct SocialIngest {
+    pub id: str, pub name: str, pub url: str, pub recommended: bool = false,
+}
+pub struct SocialCategory { pub id: str, pub name: str }
+pub struct SocialSite {
+    pub site: str, pub channel: str, pub state: str = "idle", pub error: str = "", pub rate: u64 = 0,
+}
+
+pub struct SocialState {
+    pub note: str = "",
+    pub page: str = "chat",
+    pub account_ix: u64 = 0,
+    pub accounts_loaded: bool = false,
+    pub accounts_error: str = "",
+    pub hydrated: Vec<str> = [],
+    pub sync_quiet: bool = false,
+    pub poll_cursor: u64 = 0,
+    pub setting_up: str = "",
+    pub ingest_pick: str = "",
+    pub cat_query: str = "",
+    pub cat_provider: str = "",
+    pub cat_loading: bool = false,
+    pub cat_searched: bool = false,
+    pub cat_error: str = "",
+    pub cats: Vec<SocialCategory> = [],
+    pub add_site: str = "twitch",
+    pub add_channel: str = "",
+    pub overlay_pick: str = "merged",
+    pub failed: str = "",
+    pub wake_chat: bool = false,
+    pub sites: Vec<SocialSite> = [],
+    pub pinned_id: str = "",
+    pub pinned_site: str = "",
+    pub pinned_channel: str = "",
+    pub pinned_author: str = "",
+    pub pinned_text: str = "",
+}
+
+pub enum SocialMsg {
+    Open(str),
+    OpenAccount(u64),
+    CopyCode(u64),
+    OpenVerify(u64),
+    RefreshAccount(u64),
+    SetupStream { index: u64, dest: str, server: str },
+    SearchCats(u64),
+    PickCat { index: u64, id: str, name: str },
+    AddChannel,
+    RemoveChannel { site: str, channel: str },
+    AddOverlay,
+    PlaceOverlay(str),
+    ToggleOverlayPin(str),
+    RemoveOverlay(str),
+    Pin { id: str, site: str },
+    Unpin,
+    PollChat,
+    PollViewers,
+}
+
+priv fn social_site_label(site: str) -> str {
+    match site { "twitch" => "Twitch", "youtube" => "YouTube", "kick" => "Kick", _ => title_case(site) }
+}
+
+priv fn social_clean_err(method: str, err: std.json.Value) -> str {
+    if (isocast.proto.get(err, "code").as_i64() ?? 0) == isocast.proto.METHOD_NOT_FOUND {
+        return "This engine can't do that yet"
+    }
+    let raw = isocast.proto.text(err, "message", "That didn't work")
+    let trimmed = raw.replace("$method: ", "").replace("account: ", "")
+    social_cap_first(trimmed)
+}
+
+/// Uppercase an ASCII leading letter without slicing inside a multi-byte UTF-8 scalar.
+priv fn social_cap_first(s: str) -> str {
+    if s.is_empty() { return "That didn't work" }
+    let b = s.byte(0)
+    if b >= 'a' && b <= 'z' {
+        return "${std.text.ascii_upper_str(s[0..1].clone())}${s[1..s.len()]}"
+    }
+    s.clone()
+}
+
+priv fn social_shows_accounts(m: Model) -> bool {
+    if m.remote_engine || !m.can("account_status") { return false }
+    if m.mode is .Demo { return true }
+    if !m.socialx.accounts_error.is_empty() { return true }
+    if m.accounts.any({ a => a.configured }) { return true }
+    !m.socialx.accounts_loaded && m.accounts.is_empty()
+}
+
+priv fn social_viewer_total(m: Model) -> Option<u64> {
+    let any = false
+    let total = 0u64
+    for a in m.accounts {
+        if a.connected && a.info.is_live && a.has_viewers {
+            any = true
+            total = total.saturating_add(a.info.viewer_count)
+        }
+    }
+    if any { .Some(total) } else { .None }
+}
+
+priv fn social_viewers_text(n: u64) -> str {
+    if n == 1 { "1 viewer" } else { "${grouped(n)} viewers" }
+}
+
+priv fn social_channels_in(setup: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for row in isocast.proto.items(isocast.proto.get(isocast.proto.get(setup, "chat"), "channels")) {
+        let s = isocast.proto.text(row, "site", isocast.proto.text(row, "service", "twitch"))
+        let c = isocast.proto.text(row, "channel", "")
+        if !c.is_empty() { out.push((s, c)) }
+    }
+    out
+}
+
+priv fn social_channels(m: Model) -> Vec<(str, str)> { social_channels_in(m.raw) }
+
+priv fn social_norm_channel(site: str, raw: str) -> str {
+    if site == "youtube" { return raw.trim().clone() }
+    let name = raw.trim().ascii_lower_str()
+    let host = if site == "kick" { "kick.com/" } else { "twitch.tv/" }
+    for prefix in ["https://", "http://", "www.", "m.", host] {
+        if name.starts_with(prefix) { name = name[prefix.len()..name.len()].clone() }
+    }
+    let start = 0u64
+    let end = name.len()
+    while start < end && (name.byte(start) is '@' | '#') { start += 1 }
+    while end > start && name.byte(end - 1) == '/' { end -= 1 }
+    if end <= start || end - start > 25 { return "" }
+    let digits = true
+    for i in start..end {
+        let b = name.byte(i)
+        if !std.text.is_ascii_digit(b) { digits = false }
+        let ok = std.text.is_ascii_alnum(b) || b == '_' || (site == "kick" && b == '-')
+        if !ok { return "" }
+    }
+    let out = name[start..end].clone()
+    if site == "kick" && digits && (std.num.parse_u64(out) ?? 0) == 0 { return "" }
+    out
+}
+
+priv fn social_same_channel(site: str, a: str, b: str) -> bool {
+    if site == "youtube" { a.trim() == b.trim() }
+    else { a.trim().ascii_lower_str() == b.trim().ascii_lower_str() }
+}
+
+priv fn social_account_channel(a: Account) -> str {
+    if !a.chat_channel.is_empty() { return a.chat_channel.clone() }
+    if a.provider is .YouTube { return "" }
+    a.login.clone()
+}
+
+priv fn social_sync_account_chat_in(mut m: Model, setup: std.json.Value) {
+    if !setup.is_object() || m.mode is .Demo { return }
+    let chans = social_channels_in(setup)
+    for i in 0..m.accounts.len() {
+        let site = site_key(m.accounts[i].provider)
+        let ch = social_account_channel(m.accounts[i])
+        let login = m.accounts[i].login.clone()
+        m.accounts[i].chat = m.accounts[i].connected && (chans.any { pair =>
+            pair.0 == site && ((!ch.is_empty() && social_same_channel(site, pair.1, ch)) ||
+                (!login.is_empty() && social_same_channel(site, pair.1, login)))
+        })
+    }
+}
+
+priv fn social_sync_account_chat(mut m: Model) {
+    let raw = m.raw.clone()
+    social_sync_account_chat_in(mut m, raw)
+}
+
+priv fn social_write_channels(mut m: Model, mut out: Vec<Cmd>, rows: Vec<(str, str)>, label: str) {
+    let list: Vec<std.json.Value> = []
+    for (site, ch) in rows {
+        list.push(jo([("site", js(site)), ("channel", js(ch))]))
+    }
+    m.socialx.failed = ""
+    if !rows.is_empty() && m.mode is .Live { m.socialx.wake_chat = true }
+    patch(mut m, mut out, jo([("chat", jo([("channels", ja(list))]))]), label)
+    social_sync_account_chat(mut m)
+}
+
+priv fn social_set_channel(mut m: Model, mut out: Vec<Cmd>, site: str, channel: str, on: bool) -> bool {
+    let rows = social_channels(m)
+    if on {
+        let clean = social_norm_channel(site, channel)
+        if clean.is_empty() {
+            m.socialx.failed = match site {
+                "twitch" => "Enter a valid Twitch channel name",
+                "kick" => "Enter a Kick channel name or numeric chatroom ID",
+                _ => "Enter a YouTube live chat ID",
+            }
+            return false
+        }
+        if rows.any({ r => r.0 == site && social_same_channel(site, r.1, clean) }) {
+            m.socialx.failed = "${social_site_label(site)} $clean is already listed"
+            return false
+        }
+        if rows.len() >= 8 {
+            m.socialx.failed = "You can read up to 8 chat channels at once"
+            return false
+        }
+        rows.push((site.clone(), clean.clone()))
+        social_write_channels(mut m, mut out, rows, "Add ${social_site_label(site)} chat $clean")
+        return true
+    }
+    let kept: Vec<(str, str)> = [r.clone() for r in rows if !(r.0 == site && social_same_channel(site, r.1, channel))]
+    social_write_channels(mut m, mut out, kept, "Remove ${social_site_label(site)} chat")
+    true
+}
+
+priv fn social_chat_sources(m: Model) -> Vec<std.json.Value> {
+    [r.clone() for r in rows_of(m.raw, "sources") if isocast.proto.text(r, "kind", "") == "chat"]
+}
+
+priv fn social_overlay_rect(m: Model, pinned_only: bool, index: u64) -> (u32, u32, std.json.Value) {
+    let c = isocast.proto.get(m.raw, "canvas")
+    let cw = std.num.max(320u32, isocast.proto.dimension(c, "width", 1920))
+    let ch = std.num.max(180u32, isocast.proto.dimension(c, "height", 1080))
+    let (w, h, x, y) = if pinned_only {
+        let pw = std.num.min(720u32, cw.saturating_sub(48))
+        let ph = std.num.min(180u32, ch.saturating_sub(48))
+        let px = (cw.saturating_sub(pw)) / 2
+        let py = ch.saturating_sub(ph).saturating_sub(std.num.min(40u32, ch / 12))
+        (std.num.max(160u32, pw), std.num.max(80u32, ph), px, py)
+    } else {
+        let ow = std.num.min(420u32, std.num.max(200u32, cw / 3))
+        let oh = std.num.min(600u32, std.num.max(160u32, (ch * 2) / 3))
+        let shift = ((index % 4) * 32).to_u32()
+        let ox = cw.saturating_sub(ow).saturating_sub(std.num.min(32u32 + shift, cw.saturating_sub(ow)))
+        let oy = ch.saturating_sub(oh).saturating_sub(std.num.min(32u32, ch.saturating_sub(oh)))
+        (ow, oh, ox, oy)
+    }
+    let rect = jo([("x", jn(x)), ("y", jn(y)), ("width", jn(w)), ("height", jn(h))])
+    (w, h, rect)
+}
+
+priv fn social_add_overlay(mut m: Model, mut out: Vec<Cmd>) {
+    if !m.ready() { return }
+    let existing = social_chat_sources(m)
+    if existing.len() >= 8 {
+        m.socialx.failed = "You can have up to 8 chat overlays"
+        return
+    }
+    let pick = m.socialx.overlay_pick.clone()
+    let pinned_only = pick == "pinned"
+    let (w, h, rect) = social_overlay_rect(m, pinned_only, existing.len())
+    let base_id = if pinned_only { "chat-pin" } else { "chat" }
+    let id = unused_id(m, "sources", base_id)
+    let fields: Vec<(str, std.json.Value)> = [
+        ("id", js(id)), ("kind", js("chat")), ("width", jn(w)), ("height", jn(h)),
+    ]
+    let label = "Chat"
+    if pinned_only {
+        label = free_label(m, "sources", "Pinned chat")
+        fields.push(("name", js(label)))
+        fields.push(("pinned", jn(true)))
+        fields.push(("text_size", jn(32u32)))
+    } else if pick == "merged" {
+        label = free_label(m, "sources", "Chat (all)")
+        fields.push(("name", js(label)))
+        fields.push(("merged", jn(true)))
+        fields.push(("show_pinned", jn(true)))
+        fields.push(("show_site", jn(true)))
+    } else if (try pick.split_once(":")) is .Ok(pair) && (pair.before is "twitch" | "kick" | "youtube") && !pair.after.is_empty() {
+        label = free_label(m, "sources", "${social_site_label(pair.before)} chat")
+        fields.push(("name", js(label)))
+        fields.push(("site", js(pair.before)))
+        fields.push(("channel", js(pair.after)))
+        fields.push(("show_pinned", jn(true)))
+    } else {
+        label = free_label(m, "sources", "Chat (all)")
+        fields.push(("name", js(label)))
+        fields.push(("merged", jn(true)))
+        fields.push(("show_pinned", jn(true)))
+        fields.push(("show_site", jn(true)))
+    }
+    let p = jo([("sources", ja([jo(fields)]))])
+    let scene = m.edited()
+    if !scene.is_empty() && !look_up(m.raw, "scenes@$scene").is_null() {
+        let item = jo([("source", js(id)), ("visible", jn(true)), ("rect", rect)])
+        p = compose(p, nest("scenes@$scene/items", ja([item])), "")
+    }
+    m.socialx.failed = ""
+    patch(mut m, mut out, p, "Add $label")
+    m.source_sel = id
+    m.note = "Added $label"
+}
+
+priv fn social_place_overlay(mut m: Model, mut out: Vec<Cmd>, id: str) {
+    if !m.ready() { return }
+    let row = look_up(m.raw, "sources@$id")
+    if row.is_null() { return }
+    let scene = m.edited()
+    if scene.is_empty() || look_up(m.raw, "scenes@$scene").is_null() { return }
+    if !look_up(m.raw, "scenes@$scene/items@$id").is_null() { return }
+    let pinned_only = isocast.proto.flag(row, "pinned", false)
+    let (_, _, rect) = social_overlay_rect(m, pinned_only, 0)
+    let item = jo([("source", js(id)), ("visible", jn(true)), ("rect", rect)])
+    let name = isocast.proto.text(row, "name", id)
+    patch(mut m, mut out, nest("scenes@$scene/items", ja([item])), "Place $name")
+    m.note = "Added $name to ${m.scene_name(scene)}"
+}
+
+priv fn social_remove_overlay(mut m: Model, mut out: Vec<Cmd>, id: str) {
+    if !m.ready() { return }
+    let row = look_up(m.raw, "sources@$id")
+    if row.is_null() { return }
+    let name = isocast.proto.text(row, "name", id)
+    let holds: Vec<str> = [isocast.proto.text(s, "id", "") for s in rows_of(m.raw, "scenes")
+        if (rows_of(s, "items").any { it => isocast.proto.text(it, "source", "") == id })]
+    let p = jo([("sources", ja([jo([("id", js(id)), ("remove", jn(true))])]))])
+    if !holds.is_empty() {
+        let gone = ja([jo([("source", js(id)), ("remove", jn(true))])])
+        p = compose(p, jo([("scenes", ja([jo([("id", js(s)), ("items", gone.clone())]) for s in holds]))]), "")
+    }
+    let isos = isocast.proto.strings(look_up(m.raw, "recording/iso/sources"))
+    if isos.contains(id) {
+        p = compose(p, nest("recording/iso/sources", ja([js(x) for x in isos if x != id])), "")
+    }
+    m.socialx.failed = ""
+    patch(mut m, mut out, p, "Remove $name")
+    if m.source_sel == id { m.source_sel = "" }
+}
+
+priv fn social_clear_pin_meta(mut m: Model) {
+    m.socialx.pinned_id = ""
+    m.socialx.pinned_site = ""
+    m.socialx.pinned_channel = ""
+    m.socialx.pinned_author = ""
+    m.socialx.pinned_text = ""
+}
+
+priv fn social_apply_pin(mut m: Model, pin: std.json.Value) {
+    if !pin.is_object() {
+        social_clear_pin_meta(mut m)
+        let _ = m.hub.unpin()
+        sync_chat(mut m)
+        return
+    }
+    let id = isocast.proto.text(pin, "id", "")
+    let site = isocast.proto.text(pin, "site", "")
+    let channel = isocast.proto.text(pin, "channel", "")
+    m.socialx.pinned_id = id.clone()
+    m.socialx.pinned_site = site.clone()
+    m.socialx.pinned_channel = channel.clone()
+    m.socialx.pinned_author = isocast.proto.text(pin, "author", "")
+    m.socialx.pinned_text = isocast.proto.text(pin, "text", "")
+    let _ = m.hub.pin_in(id, site_of(site), channel)
+    sync_chat(mut m)
+    if m.pinned.is_empty() { m.pinned = id }
+}
+
+pub fn social_pin(mut m: Model, mut out: Vec<Cmd>, id: str) {
+    let site = if (m.chat.find_index { c => c.id == id }) is .Some(i) { m.chat[i].site.clone() } else { "" }
+    social_pin_site(mut m, mut out, id, site)
+}
+
+priv fn social_pin_site(mut m: Model, mut out: Vec<Cmd>, id: str, site: str) {
+    if id.is_empty() { return }
+    if m.mode is .Live && m.can("chat_pin") {
+        if !m.ready() || asked(m, "chat_pin") { return }
+        let p: Vec<(str, std.json.Value)> = [("message_id", js(id))]
+        if site is "twitch" | "youtube" | "kick" { p.push(("site", js(site))) }
+        call(mut m, mut out, "chat_pin", jo(p))
+        return
+    }
+    let ok = if site.is_empty() { m.hub.pin(id) } else { m.hub.pin_in(id, site_of(site), "") }
+    if ok {
+        m.socialx.pinned_site = site.clone()
+        m.socialx.pinned_id = ""
+        m.socialx.pinned_text = ""
+    }
+    sync_chat(mut m)
+}
+
+pub fn social_unpin(mut m: Model, mut out: Vec<Cmd>) {
+    if m.mode is .Live && m.can("chat_unpin") {
+        if !m.ready() || asked(m, "chat_unpin") { return }
+        call(mut m, mut out, "chat_unpin", no_params())
+        return
+    }
+    social_clear_pin_meta(mut m)
+    let _ = m.hub.unpin()
+    sync_chat(mut m)
+}
+
+priv fn social_account_busy(m: Model) -> bool {
+    asked(m, "account_sync") || asked(m, "account_stream_setup") || asked(m, "account_categories") ||
+        asked(m, "account_login_begin") || (m.accounts.any { a => a.busy() })
+}
+
+priv fn social_sync_quiet(mut m: Model, mut out: Vec<Cmd>, i: u64, broadcast_id: str) {
+    if !(m.mode is .Live) || !m.ready() || !m.can("account_sync") || i >= m.accounts.len() { return }
+    if !m.accounts[i].connected || social_account_busy(m) { return }
+    let site = site_key(m.accounts[i].provider)
+    m.account_at = i
+    m.socialx.sync_quiet = true
+    m.accounts[i].state = "syncing"
+    let p: Vec<(str, std.json.Value)> = [("provider", js(site))]
+    if !broadcast_id.is_empty() { p.push(("broadcast_id", js(broadcast_id))) }
+    call(mut m, mut out, "account_sync", jo(p))
+}
+
+priv fn social_hydrate_next(mut m: Model, mut out: Vec<Cmd>) {
+    if !(m.mode is .Live) || !m.ready() || m.remote_engine || !m.can("account_sync") || social_account_busy(m) { return }
+    for i in 0..m.accounts.len() {
+        let a = m.accounts[i]
+        let site = site_key(a.provider)
+        if a.configured && a.connected && !a.synced && !m.socialx.hydrated.contains(site) {
+            m.socialx.hydrated.push(site)
+            social_sync_quiet(mut m, mut out, i, "")
+            return
+        }
+    }
+}
+
+priv fn social_read_sites(mut m: Model, list: std.json.Value) {
+    if !list.is_array() { return }
+    let out: Vec<SocialSite> = []
+    for r in isocast.proto.items(list) {
+        out.push(SocialSite {
+            site: isocast.proto.text(r, "site", ""),
+            channel: isocast.proto.text(r, "channel", ""),
+            state: isocast.proto.text(r, "state", "idle"),
+            error: isocast.proto.text(r, "last_error", ""),
+            rate: isocast.proto.number(r, "messages_per_second", 0),
+        })
+    }
+    m.socialx.sites = out
+}
+
+priv fn social_site_status(m: Model, site: str, channel: str) -> (str, bool) {
+    let norm = social_norm_channel(site, channel)
+    for s in m.socialx.sites {
+        if s.site == site && (social_same_channel(site, s.channel, channel) || (!norm.is_empty() && social_same_channel(site, s.channel, norm))) {
+            if !s.error.is_empty() && (s.state == "failed" || s.state == "retrying") {
+                return (s.error.clone(), true)
+            }
+            return match s.state {
+                "reading" => ("Reading", false),
+                "connecting" => ("Connecting\u{2026}", false),
+                "retrying" => ("Reconnecting\u{2026}", true),
+                "failed" => ("Could not connect", true),
+                _ => ("Idle", false),
+            }
+        }
+    }
+    if m.mode is .Demo { ("Reading", false) } else { ("Idle", false) }
+}
+
+priv fn social_update(mut m: Model, mut out: Vec<Cmd>, move msg: SocialMsg) {
+    match move msg {
+        .Open(page) => {
+            m.socialx.page = if page.is_empty() { "chat" } else { page }
+            m.socialx.failed = ""
+            m.sheet = .SocialX
+            if m.socialx.page == "chat" && m.mode is .Live && m.ready() {
+                ask(mut m, mut out, "status")
+                if m.chat_api && !social_channels(m).is_empty() { read_chat(mut m, mut out) }
+            }
+        }
+        .OpenAccount(i) => {
+            if i >= m.accounts.len() || !m.accounts[i].connected { return }
+            m.socialx.page = "account"
+            m.socialx.account_ix = i
+            m.socialx.failed = ""
+            m.socialx.cat_error = ""
+            let site = site_key(m.accounts[i].provider)
+            if m.socialx.cat_provider != site {
+                m.socialx.cats.clear()
+                m.socialx.cat_query = ""
+                m.socialx.cat_searched = false
+                m.socialx.cat_provider = site
+            }
+            m.socialx.ingest_pick = if m.accounts[i].ingests.is_empty() { "" } else { m.accounts[i].ingests[0].url.clone() }
+            if m.accounts[i].title.is_empty() && !m.accounts[i].info.title.is_empty() {
+                m.accounts[i].title = m.accounts[i].info.title.clone()
+            }
+            m.sheet = .SocialX
+        }
+        .CopyCode(i) => {
+            if i >= m.accounts.len() || m.accounts[i].user_code.is_empty() { return }
+            out.push(.Copy(m.accounts[i].user_code.clone()))
+            m.note = "Copied sign-in code"
+        }
+        .OpenVerify(i) => {
+            if i >= m.accounts.len() { return }
+            let url = m.accounts[i].verify_url.clone()
+            if url.starts_with("https://") { out.push(.Browse(url)) }
+        }
+        .RefreshAccount(i) => {
+            if i < m.accounts.len() { m.accounts[i].failed = "" }
+            social_sync_quiet(mut m, mut out, i, "")
+        }
+        .SetupStream { index, dest, server } => {
+            if index >= m.accounts.len() || !m.accounts[index].connected || !m.ready() { return }
+            if m.mode is .Demo {
+                m.accounts[index].stream_ready = true
+                m.note = "The sample show has no engine to fetch a stream key"
+                return
+            }
+            if !m.can("account_stream_setup") || social_account_busy(m) { return }
+            let site = site_key(m.accounts[index].provider)
+            m.account_at = index
+            m.accounts[index].failed = ""
+            m.accounts[index].state = "syncing"
+            m.socialx.setting_up = site.clone()
+            let p: Vec<(str, std.json.Value)> = [("provider", js(site))]
+            if !dest.is_empty() { p.push(("destination", js(dest))) }
+            if !server.is_empty() { p.push(("server", js(server))) }
+            if m.accounts[index].provider is .YouTube {
+                let bid = if !m.accounts[index].place.is_empty() { m.accounts[index].place.clone() } else { m.accounts[index].broadcast_id.clone() }
+                if !bid.is_empty() { p.push(("broadcast_id", js(bid))) }
+            }
+            call(mut m, mut out, "account_stream_setup", jo(p))
+        }
+        .SearchCats(i) => {
+            if i >= m.accounts.len() || !m.accounts[i].connected || !m.ready() { return }
+            let site = site_key(m.accounts[i].provider)
+            let q = m.socialx.cat_query.trim().clone()
+            if site == "twitch" && q.is_empty() {
+                m.socialx.cat_error = "Type a category name to search"
+                return
+            }
+            if m.mode is .Demo {
+                m.socialx.cat_provider = site
+                m.socialx.cat_searched = true
+                m.socialx.cat_error = ""
+                m.socialx.cats = [
+                    SocialCategory { id: "1469308723", name: "Software and Game Development" },
+                    SocialCategory { id: "509658", name: "Just Chatting" },
+                    SocialCategory { id: "26936", name: "Music" },
+                ]
+                return
+            }
+            if !m.can("account_categories") || social_account_busy(m) { return }
+            m.socialx.cat_loading = true
+            m.socialx.cat_error = ""
+            m.socialx.cat_provider = site.clone()
+            let p: Vec<(str, std.json.Value)> = [("provider", js(site))]
+            if !q.is_empty() { p.push(("query", js(q))) }
+            call(mut m, mut out, "account_categories", jo(p))
+        }
+        .PickCat { index, id, name } => {
+            if index >= m.accounts.len() { return }
+            m.accounts[index].category_id = id.clone()
+            m.accounts[index].category_name = name
+            if !(m.accounts[index].provider is .YouTube) { m.accounts[index].place = id }
+        }
+        .AddChannel => {
+            if !m.ready() { return }
+            let site = m.socialx.add_site.clone()
+            let ch = m.socialx.add_channel.clone()
+            if social_set_channel(mut m, mut out, site, ch, true) {
+                m.socialx.add_channel = ""
+            }
+        }
+        .RemoveChannel { site, channel } => {
+            if !m.ready() { return }
+            let _ = social_set_channel(mut m, mut out, site, channel, false)
+        }
+        .AddOverlay => social_add_overlay(mut m, mut out),
+        .PlaceOverlay(id) => social_place_overlay(mut m, mut out, id),
+        .ToggleOverlayPin(id) => {
+            if !m.ready() { return }
+            let row = look_up(m.raw, "sources@$id")
+            if row.is_null() { return }
+            let next = !isocast.proto.flag(row, "show_pinned", true)
+            patch(mut m, mut out, source_patch(id, jo([("show_pinned", jn(next))])), "Chat overlay pinned banner")
+        }
+        .RemoveOverlay(id) => social_remove_overlay(mut m, mut out, id),
+        .Pin { id, site } => social_pin_site(mut m, mut out, id, site),
+        .Unpin => social_unpin(mut m, mut out),
+        .PollChat => {
+            if m.mode is .Live && m.ready() { ask(mut m, mut out, "status") }
+        }
+        .PollViewers => {
+            if !(m.mode is .Live) || !m.ready() || social_account_busy(m) || m.accounts.is_empty() { return }
+            let n = m.accounts.len()
+            for step in 0..n {
+                let i = (m.socialx.poll_cursor + step) % n
+                if m.accounts[i].connected && m.accounts[i].configured {
+                    m.socialx.poll_cursor = (i + 1) % n
+                    social_sync_quiet(mut m, mut out, i, "")
+                    return
+                }
+            }
+        }
+    }
+}
+
+/// Sees every reply first. Return true only for calls this feature owns.
+priv fn social_reply(mut m: Model, mut out: Vec<Cmd>, _id: u64, method: str, v: std.json.Value) -> bool {
+    let err = isocast.proto.get(v, "error")
+    let result = isocast.proto.get(v, "result")
+    match method {
+        "account_status" => {
+            m.socialx.accounts_loaded = true
+            if !err.is_null() {
+                m.socialx.accounts_error = social_clean_err(method, err)
+                return true
+            }
+            m.socialx.accounts_error = ""
+            apply_accounts(mut m, result)
+            social_sync_account_chat(mut m)
+            social_hydrate_next(mut m, mut out)
+            true
+        }
+        "account_sync" => {
+            let quiet = m.socialx.sync_quiet
+            m.socialx.sync_quiet = false
+            if !err.is_null() {
+                let msg = isocast.proto.text(err, "message", "")
+                if quiet && msg.contains("finish or cancel") {
+                    if m.account_at < m.accounts.len() { m.accounts[m.account_at].state = "" }
+                    return true
+                }
+                account_failed(mut m, social_clean_err(method, err))
+                return true
+            }
+            if m.account_at < m.accounts.len() {
+                m.accounts[m.account_at].state = ""
+                m.accounts[m.account_at].failed = ""
+                if !quiet {
+                    m.note = "Updated ${provider_name(m.accounts[m.account_at].provider)}"
+                }
+            }
+            let row = isocast.proto.get(result, "account")
+            if row.is_object() {
+                apply_accounts(mut m, row)
+                social_sync_account_chat(mut m)
+                social_hydrate_next(mut m, mut out)
+            } else {
+                ask_accounts(mut m, mut out)
+            }
+            true
+        }
+        "account_stream_setup" => {
+            m.socialx.setting_up = ""
+            if !err.is_null() {
+                account_failed(mut m, social_clean_err(method, err))
+                return true
+            }
+            if m.account_at < m.accounts.len() {
+                m.accounts[m.account_at].state = ""
+                m.accounts[m.account_at].failed = ""
+                m.accounts[m.account_at].stream_ready = true
+                m.accounts[m.account_at].ingests = social_parse_ingests(isocast.proto.get(result, "ingests"))
+                m.note = "Streaming set up for ${provider_name(m.accounts[m.account_at].provider)}"
+            }
+            ask(mut m, mut out, "get")
+            ask(mut m, mut out, "status")
+            ask_accounts(mut m, mut out)
+            true
+        }
+        "account_categories" => {
+            m.socialx.cat_loading = false
+            if !err.is_null() {
+                m.socialx.cat_error = social_clean_err(method, err)
+                return true
+            }
+            m.socialx.cat_error = ""
+            m.socialx.cat_searched = true
+            m.socialx.cat_provider = isocast.proto.text(result, "provider", m.socialx.cat_provider)
+            let list: Vec<SocialCategory> = []
+            for r in rows_of(result, "categories") {
+                let id = isocast.proto.text(r, "id", "")
+                let name = isocast.proto.text(r, "name", "")
+                if !id.is_empty() && !name.is_empty() { list.push(SocialCategory { id, name }) }
+            }
+            m.socialx.cats = list
+            true
+        }
+        "chat_pin" | "chat_unpin" => {
+            if !err.is_null() {
+                let why = social_clean_err(method, err)
+                m.note = why.clone()
+                m.socialx.failed = why
+                return true
+            }
+            social_apply_pin(mut m, isocast.proto.get(result, "pinned"))
+            true
+        }
+        "chat_read" => {
+            if err.is_null() {
+                social_read_sites(mut m, isocast.proto.get(result, "sites"))
+                if result.get_view("pinned").is_some() {
+                    let pin = isocast.proto.get(result, "pinned")
+                    if pin.is_object() {
+                        m.socialx.pinned_id = isocast.proto.text(pin, "id", "")
+                        m.socialx.pinned_site = isocast.proto.text(pin, "site", "")
+                        m.socialx.pinned_channel = isocast.proto.text(pin, "channel", "")
+                        m.socialx.pinned_author = isocast.proto.text(pin, "author", "")
+                        m.socialx.pinned_text = isocast.proto.text(pin, "text", "")
+                    } else {
+                        social_clear_pin_meta(mut m)
+                        let _ = m.hub.unpin()
+                    }
+                }
+            }
+            false
+        }
+        "status" => {
+            if err.is_null() {
+                let ch = isocast.proto.get(result, "chat")
+                if ch.is_object() { social_read_sites(mut m, isocast.proto.get(ch, "sites")) }
+                else { m.socialx.sites.clear() }
+            }
+            false
+        }
+        "get" => {
+            if err.is_null() {
+                let setup = if isocast.proto.get(result, "setup").is_object() { isocast.proto.get(result, "setup") } else { result.clone() }
+                social_sync_account_chat_in(mut m, setup)
+            }
+            false
+        }
+        "apply" => {
+            if !err.is_null() {
+                if m.sheet is .SocialX { m.socialx.failed = social_clean_err(method, err) }
+            } else if m.socialx.wake_chat {
+                m.socialx.wake_chat = false
+                if m.chat_api { read_chat(mut m, mut out) }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+priv fn social_parse_ingests(v: std.json.Value) -> Vec<SocialIngest> {
+    let out: Vec<SocialIngest> = []
+    for r in isocast.proto.items(v) {
+        let url = isocast.proto.text(r, "url", "")
+        if url.is_empty() { continue }
+        out.push(SocialIngest {
+            id: isocast.proto.text(r, "id", url),
+            name: isocast.proto.text(r, "name", url),
+            url,
+            recommended: isocast.proto.flag(r, "recommended", false),
+        })
+    }
+    out
+}
+
+priv fn social_parse_broadcasts(v: std.json.Value) -> Vec<SocialBroadcast> {
+    let out: Vec<SocialBroadcast> = []
+    for r in isocast.proto.items(v) {
+        let id = isocast.proto.text(r, "id", "")
+        if id.is_empty() { continue }
+        out.push(SocialBroadcast {
+            id,
+            title: isocast.proto.text(r, "title", "Untitled"),
+            status: isocast.proto.text(r, "status", ""),
+            live_chat_id: isocast.proto.text(r, "live_chat_id", ""),
+        })
+    }
+    out
+}
+
+/// Sees every event first. Return true only for events this feature owns.
+priv fn social_event(mut _m: Model, mut _out: Vec<Cmd>, _p: std.json.Value) -> bool { false }
+
+priv fn social_hello(mut m: Model, mut out: Vec<Cmd>) {
+    m.socialx.hydrated.clear()
+    m.socialx.accounts_loaded = false
+    m.socialx.accounts_error = ""
+    m.socialx.setting_up = ""
+    m.socialx.cat_loading = false
+    m.socialx.sync_quiet = false
+    if m.can("account_status") && !m.remote_engine { ask_accounts(mut m, mut out) }
+}
+
+priv fn social_timers(m: Model, mut out: Vec<(str, i64, Msg)>) {
+    if !(m.mode is .Live) || !m.connected || m.hidden { return }
+    if m.sheet is .SocialX && m.socialx.page == "chat" && !social_channels(m).is_empty() {
+        out.push(("social-chat-status", 1500, .SocialX(.PollChat)))
+    }
+    let live_any = m.on_air() || (m.accounts.any { a => a.connected && a.info.is_live })
+    if live_any && !m.remote_engine && m.can("account_sync") && (m.accounts.any { a => a.connected && a.configured }) {
+        out.push(("social-viewers", 30000, .SocialX(.PollViewers)))
+    }
+}
+
+/// Fields and chosen files addressed "socialx:...".
+priv fn social_put(mut m: Model, mut out: Vec<Cmd>, rest: str, value: std.json.Value) {
+    if rest == "site" {
+        let s = plain(value)
+        if s is "twitch" | "kick" | "youtube" { m.socialx.add_site = s; m.socialx.failed = "" }
+        return
+    }
+    if rest == "channel" { m.socialx.add_channel = plain(value); m.socialx.failed = ""; return }
+    if rest == "overlay" { m.socialx.overlay_pick = plain(value); m.socialx.failed = ""; return }
+    if rest == "catq" { m.socialx.cat_query = plain(value); m.socialx.cat_error = ""; return }
+    if rest == "ingest" { m.socialx.ingest_pick = plain(value); return }
+    if rest.starts_with("broadcast/") {
+        let i = std.num.parse_u64(rest[10..rest.len()]) ?? return
+        if i >= m.accounts.len() { return }
+        let bid = plain(value)
+        m.accounts[i].place = bid.clone()
+        m.accounts[i].broadcast_id = bid.clone()
+        for b in m.accounts[i].broadcasts {
+            if b.id == bid {
+                m.accounts[i].title = b.title.clone()
+                if !b.live_chat_id.is_empty() { m.accounts[i].chat_channel = b.live_chat_id.clone() }
+                break
+            }
+        }
+        social_sync_quiet(mut m, mut out, i, bid)
+    }
+}
+
+priv fn social_choices(m: Model, rest: str) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    if rest == "site" {
+        for s in ["twitch", "kick", "youtube"] {
+            out.push(Choice { label: social_site_label(s), value: js(s), on: m.socialx.add_site == s })
+        }
+        return out
+    }
+    if rest == "overlay" {
+        let now = m.socialx.overlay_pick
+        out.push(Choice { label: "All channels (merged)", value: js("merged"), on: now == "merged" })
+        for (site, ch) in social_channels(m) {
+            let key = "$site:$ch"
+            out.push(Choice { label: "${social_site_label(site)} \u{00b7} $ch", value: js(key), on: now == key })
+        }
+        out.push(Choice { label: "Pinned message only", value: js("pinned"), on: now == "pinned" })
+        return out
+    }
+    if rest == "ingest" {
+        let i = m.socialx.account_ix
+        if i >= m.accounts.len() { return out }
+        for e in m.accounts[i].ingests {
+            let label = if e.recommended { "${e.name} (recommended)" } else { e.name.clone() }
+            out.push(Choice { label, value: js(e.url), on: m.socialx.ingest_pick == e.url })
+        }
+        return out
+    }
+    if rest.starts_with("broadcast/") {
+        let i = std.num.parse_u64(rest[10..rest.len()]) ?? return out
+        if i >= m.accounts.len() { return out }
+        let now = if !m.accounts[i].place.is_empty() { m.accounts[i].place.clone() } else { m.accounts[i].broadcast_id.clone() }
+        for b in m.accounts[i].broadcasts {
+            let label = if b.status.is_empty() { b.title.clone() } else { "${b.title} (${b.status})" }
+            out.push(Choice { label, value: js(b.id), on: b.id == now })
+        }
+    }
+    out
+}
+
+priv fn social_overlay_label(m: Model) -> str {
+    let now = m.socialx.overlay_pick
+    if now == "pinned" { return "Pinned message only" }
+    if now == "merged" { return "All channels (merged)" }
+    if (try now.split_once(":")) is .Ok(pair) && (pair.before is "twitch" | "kick" | "youtube") {
+        return "${social_site_label(pair.before)} \u{00b7} ${pair.after}"
+    }
+    "All channels (merged)"
+}
+
+priv fn social_screens(mut out: Vec<(str, Model)>) {
+    // 1. Connect > Accounts with live viewer count, stream ready, and unconfigured Kick hidden.
+    let conn = after([.Connect])
+    conn.mode = .Live
+    conn.connected = true
+    allow_accounts(mut conn)
+    conn.socialx.accounts_loaded = true
+    conn.accounts[0] = Account {
+        provider: .Twitch, configured: true, connected: true, synced: true, stream_ready: true,
+        login: "weeklyshow", name: "Weekly Show", chat_channel: "weeklyshow", chat: true, has_viewers: true,
+        info: platform.StreamInfo { title: "Weekly Show #112", category_id: "1469308723", category_name: "Software and Game Development", is_live: true, viewer_count: 1240 },
+        ingests: [
+            SocialIngest { id: "1", name: "US East: Ashburn", url: "rtmps://iad05.contribute.live-video.net/app", recommended: true },
+            SocialIngest { id: "2", name: "US West: San Jose", url: "rtmps://sjc01.contribute.live-video.net/app" },
+        ],
+    }
+    conn.accounts[1] = Account {
+        provider: .YouTube, configured: true, connected: true, synced: true,
+        login: "@weeklyshow", name: "Weekly Show", chat_channel: "lc-112", broadcast_id: "yt-112",
+        info: platform.StreamInfo { title: "Weekly Show #112", category_id: "28", category_name: "Science & Technology" },
+        broadcasts: [
+            SocialBroadcast { id: "yt-112", title: "Weekly Show #112", status: "live", live_chat_id: "lc-112" },
+            SocialBroadcast { id: "yt-113", title: "Weekly Show #113", status: "ready", live_chat_id: "lc-113" },
+        ],
+    }
+    conn.accounts[2] = Account { provider: .Kick, configured: false }
+    conn.raw = isocast.proto.setup_patch(conn.raw, jo([("chat", jo([("channels", ja([
+        jo([("site", js("twitch")), ("channel", js("weeklyshow"))]),
+        jo([("site", js("kick")), ("channel", js("weeklyshow"))]),
+    ]))]))]))
+    out.push(("social-connect-live", conn.clone()))
+
+    // 2. Connect > Accounts with Twitch device code waiting.
+    let dev = conn.clone()
+    dev.accounts[0] = Account {
+        provider: .Twitch, configured: true, state: "waiting", flow: "device_code",
+        user_code: "ABCD-EFGH", verify_url: "https://www.twitch.tv/activate?public=true&device-code=ABCDEFGH",
+    }
+    out.push(("social-connect-device", move dev))
+
+    // 3. Connect > Accounts with no OAuth client IDs configured.
+    let empty_acc = after([.Connect])
+    empty_acc.mode = .Live
+    empty_acc.connected = true
+    allow_accounts(mut empty_acc)
+    empty_acc.socialx.accounts_loaded = true
+    empty_acc.accounts = [
+        Account { provider: .Twitch, configured: false },
+        Account { provider: .YouTube, configured: false },
+        Account { provider: .Kick, configured: false },
+    ]
+    out.push(("social-connect-empty", move empty_acc))
+
+    // 4. Chat channels and overlays sheet (populated, dark and daylight).
+    let cs = conn.clone()
+    cs.raw = isocast.proto.setup_patch(cs.raw, jo([
+        ("chat", jo([("channels", ja([
+            jo([("site", js("twitch")), ("channel", js("weeklyshow"))]),
+            jo([("site", js("kick")), ("channel", js("river"))]),
+            jo([("site", js("youtube")), ("channel", js("lc-112"))]),
+        ]))])),
+        ("sources", ja([
+            jo([("id", js("chat-all")), ("kind", js("chat")), ("name", js("Chat (all)")), ("merged", jn(true)), ("show_pinned", jn(true))]),
+            jo([("id", js("chat-tw")), ("kind", js("chat")), ("name", js("Twitch chat")), ("site", js("twitch")), ("channel", js("weeklyshow")), ("show_pinned", jn(false))]),
+            jo([("id", js("chat-pin")), ("kind", js("chat")), ("name", js("Pinned chat")), ("pinned", jn(true))]),
+        ])),
+    ]))
+    let sc = cs.edited()
+    if !sc.is_empty() {
+        cs.raw = isocast.proto.setup_patch(cs.raw, nest("scenes@$sc/items", ja([
+            jo([("source", js("chat-all")), ("visible", jn(true))]),
+            jo([("source", js("chat-pin")), ("visible", jn(true))]),
+        ])))
+    }
+    cs.socialx.sites = [
+        SocialSite { site: "twitch", channel: "weeklyshow", state: "reading" },
+        SocialSite { site: "kick", channel: "river", state: "reading" },
+        SocialSite { site: "youtube", channel: "lc-112", state: "failed", error: "Sign in to YouTube to read live chat" },
+    ]
+    cs.socialx.page = "chat"
+    cs.sheet = .SocialX
+    out.push(("social-chat-sheet", cs.clone()))
+    cs.desk.daylight = true
+    out.push(("social-chat-sheet-daylight", move cs))
+
+    // 5. Chat sheet empty (no sign-in, no channels).
+    let ce = demo()
+    ce.mode = .Live
+    ce.connected = true
+    ce.socialx.page = "chat"
+    ce.sheet = .SocialX
+    out.push(("social-chat-empty", move ce))
+
+    // 6. Account stream-info editor (Twitch with category results + ingest picker).
+    let ed = conn.clone()
+    let _ = update(mut ed, .SocialX(.OpenAccount(0)))
+    ed.socialx.cat_query = "Software"
+    ed.socialx.cat_searched = true
+    ed.socialx.cats = [
+        SocialCategory { id: "1469308723", name: "Software and Game Development" },
+        SocialCategory { id: "509670", name: "Science & Technology" },
+        SocialCategory { id: "509658", name: "Just Chatting" },
+    ]
+    out.push(("social-account-edit", move ed))
+
+    // 7. Account stream-info editor (YouTube with broadcast picker).
+    let yte = conn.clone()
+    let _ = update(mut yte, .SocialX(.OpenAccount(1)))
+    yte.socialx.cat_searched = true
+    yte.socialx.cats = [
+        SocialCategory { id: "28", name: "Science & Technology" },
+        SocialCategory { id: "20", name: "Gaming" },
+    ]
+    out.push(("social-account-youtube", move yte))
+
+    // 8. Empty chat dock in Live mode.
+    let de = demo()
+    de.mode = .Live
+    de.connected = true
+    de.hub = chat.Hub.new(500)
+    sync_chat(mut de)
+    out.push(("social-dock-empty", move de))
+
+    // 9. Workspace with live viewers and pinned chat.
+    let dl = conn.clone()
+    dl.sheet = .None
+    let _ = dl.hub.pin("c5")
+    sync_chat(mut dl)
+    out.push(("social-dock-live", move dl))
+}
+
+test "social screens lay out cleanly at 1100x680 and channel/overlay/pin actions work" {
+    provide { std.sys.Host } {
+        let screens: Vec<(str, Model)> = []
+        social_screens(mut screens)
+        for (name, m) in move screens {
+            let sh = ui.FakeShell {}
+            let w = ui.Scene.open<Msg>(8192, 1100.0, 680.0)
+            settle(mut w, m, mut sh)
+            if findings(w) != 0 { std.sys.Stdio.eprintln("layout finding on $name at 1100x680: ${findings(w)}") }
+            assert findings(w) == 0
+        }
+    }
+    let m = demo()
+    m.mode = .Live
+    m.connected = true
+    m.chat_api = true
+    m.caps = ["chat_read", "chat_pin", "chat_unpin", "account_status", "account_sync", "account_stream_setup", "account_categories"]
+    let _ = update(mut m, .Form(.Put { to: "socialx:site", value: js("kick") }))
+    let _ = update(mut m, .Form(.Typed { to: "socialx:channel", text: "https://kick.com/@River/" }))
+    let add = update(mut m, .SocialX(.AddChannel))
+    assert call_of(add, "apply")
+    let chans = social_channels(m)
+    assert chans.len() == 1 && chans[0].0 == "kick" && chans[0].1 == "river"
+    let pin = update(mut m, .Pin("c5"))
+    assert call_of(pin, "chat_pin") && isocast.proto.text(params_of(pin, "chat_pin"), "message_id", "") == "c5"
+    let pid = m.pending[m.pending.len() - 1].id
+    let _ = update(mut m, .Reply("{\"id\":$pid,\"result\":{\"pinned\":{\"id\":\"c5\",\"site\":\"twitch\",\"channel\":\"weeklyshow\",\"author\":\"Ada\",\"text\":\"hi\"}}}" ))
+    assert m.pinned == "c5"
+    let un = update(mut m, .Unpin)
+    assert call_of(un, "chat_unpin")
+    // UTF-8 safe capitalization never splits a multi-byte scalar.
+    assert social_cap_first("\u{00e9}chec") == "\u{00e9}chec"
+    assert social_cap_first("bad") == "Bad"
+    // Opening the YouTube sheet does not pin an automatic broadcast_id into place;
+    // a user-chosen place is cleared when it disappears from the broadcast list.
+    apply_accounts(mut m, isocast.proto.parse_json(r#"{"provider":"youtube","configured":true,"connected":true,"status":"connected","broadcast_id":"b1","broadcasts":[{"id":"b1","title":"One","status":"live"},{"id":"b2","title":"Two","status":"ready"}]}"#)?)
+    let yi = (m.accounts.find_index { a => a.provider is .YouTube }) ?? 0
+    assert m.accounts[yi].broadcast_id == "b1" && m.accounts[yi].place.is_empty()
+    let _ = update(mut m, .SocialX(.OpenAccount(yi)))
+    assert m.accounts[yi].place.is_empty()
+    let _ = update(mut m, .Form(.Put { to: "socialx:broadcast/$yi", value: js("b2") }))
+    assert m.accounts[yi].place == "b2"
+    apply_accounts(mut m, isocast.proto.parse_json(r#"{"provider":"youtube","configured":true,"connected":true,"status":"connected","broadcast_id":"b2","broadcasts":[{"id":"b2","title":"Two","status":"ready"}]}"#)?)
+    assert m.accounts[yi].place == "b2"
+    apply_accounts(mut m, isocast.proto.parse_json(r#"{"provider":"youtube","configured":true,"connected":true,"status":"connected","broadcast_id":"b3","broadcasts":[{"id":"b3","title":"Three","status":"ready"}]}"#)?)
+    assert m.accounts[yi].place.is_empty()
+    let _ = update(mut m, .Form(.Put { to: "socialx:broadcast/$yi", value: js("b3") }))
+    apply_accounts(mut m, isocast.proto.parse_json(r#"{"provider":"youtube","configured":true,"connected":true,"status":"connected","broadcast_id":"","broadcasts":[]}"#)?)
+    assert m.accounts[yi].place.is_empty()
+}

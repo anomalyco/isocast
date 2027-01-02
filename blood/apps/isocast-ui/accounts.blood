@@ -1,6 +1,6 @@
-/// Signing in to Twitch, YouTube and Kick, and sending them the show's title. The engine
-/// does the signing in and keeps what it's given; the window opens the page it names in the
-/// browser, never keeps that address, and never sees a password or a token.
+/// Signing in to Twitch, YouTube and Kick, and managing their stream metadata. The engine
+/// performs OAuth and stores tokens and stream keys in the secret store; the window never
+/// sees a password, token, device code or stream key.
 namespace isocast_ui
 
 /// The engine's name for a platform, as it's used in its calls.
@@ -13,13 +13,18 @@ pub fn Account.busy(a: Account) -> bool { a.waits() || a.state == "syncing" }
 /// What there is to say about an account, and whether it's something wrong.
 pub fn Account.said(a: Account) -> (str, bool) {
     if !a.failed.is_empty() && !a.busy() { return (a.failed.clone(), true) }
-    if !a.configured { return ("Needs ISOCAST_${std.text.ascii_upper_str(site_key(a.provider))}_CLIENT_ID where the engine starts", false) }
+    if !a.configured { return ("Unavailable in this build", false) }
     match a.state {
-        "opening" => ("Opening the browser…", false)
-        "waiting" => ("Waiting for browser…", false)
-        "exchanging" => ("Finishing sign-in…", false)
-        "syncing" => ("Sending…", false)
-        _ => if a.connected { let who = if a.name.is_empty() { a.login } else { a.name }; (if who.is_empty() { "Signed in" } else { "Signed in as $who" }, false) } else { ("Not signed in", false) }
+        "opening" => ("Opening sign-in\u{2026}", false)
+        "waiting" => if !a.user_code.is_empty() { ("Enter code ${a.user_code}", false) } else { ("Waiting for browser\u{2026}", false) }
+        "exchanging" => ("Finishing sign-in\u{2026}", false)
+        "syncing" => ("Updating\u{2026}", false)
+        _ => if a.connected {
+            let who = if a.name.is_empty() { a.login.clone() } else { a.name.clone() }
+            let base = if who.is_empty() { "Signed in" } else { "Signed in as $who" }
+            if a.info.is_live && a.has_viewers { ("$base \u{00b7} ${social_viewers_text(a.info.viewer_count)}", false) }
+            else { (base, false) }
+        } else { ("Not signed in", false) }
     }
 }
 
@@ -45,13 +50,59 @@ pub fn apply_accounts(mut m: Model, v: std.json.Value) {
         let was = m.accounts[i].clone()
         let state = isocast.proto.text(r, "status", "")
         let on = isocast.proto.flag(r, "connected", false)
+        let err = isocast.proto.text(r, "error", "")
         let failed = was.failed.clone()
         if was.waits() && on { failed = ""; m.note = "Signed in to ${provider_name(was.provider)}" }
-        else if was.waits() && state == "failed" { failed = "That didn't work. Try again" }
+        else if was.waits() && state == "failed" { failed = if err.is_empty() { "That didn't work. Try again" } else { social_cap_first(err) } }
         else if was.waits() && state == "expired" { failed = "Nobody finished signing in. Try again" }
-        // Chat goes by the login; people go by the name.
-        m.accounts[i] = Account { configured: isocast.proto.flag(r, "configured", true), connected: on, state, failed,
-            login: if on { isocast.proto.text(r, "handle", isocast.proto.text(r, "login", "")) } else { "" }, name: if on { isocast.proto.text(r, "name", isocast.proto.text(r, "account", "")) } else { "" }, ..was }
+        else if !err.is_empty() && state == "failed" { failed = social_cap_first(err) }
+        else if on && state == "connected" && err.is_empty() { failed = "" }
+        let waiting = state == "waiting"
+        let user_code = if waiting { isocast.proto.text(r, "user_code", was.user_code) } else { "" }
+        let raw_verify = if waiting { isocast.proto.text(r, "verification_uri", was.verify_url) } else { "" }
+        let verify_url = if raw_verify.starts_with("https://") { raw_verify } else { "" }
+        let info = if on {
+            platform.StreamInfo {
+                title: isocast.proto.text(r, "title", was.info.title),
+                category_id: isocast.proto.text(r, "category_id", was.info.category_id),
+                category_name: isocast.proto.text(r, "category_name", was.info.category_name),
+                is_live: isocast.proto.flag(r, "is_live", was.info.is_live),
+                viewer_count: isocast.proto.number(r, "viewer_count", was.info.viewer_count),
+                ..was.info.clone()
+            }
+        } else { platform.StreamInfo {} }
+        let has_broadcasts = on && r.get_view("broadcasts").is_some()
+        let broadcasts = if !on { [] }
+            else if has_broadcasts { social_parse_broadcasts(isocast.proto.get(r, "broadcasts")) }
+            else { was.broadcasts.clone() }
+        let place = if !on { "" }
+            else if was.provider is .YouTube && has_broadcasts && !was.place.is_empty() &&
+                (!was.broadcasts.is_empty() || !broadcasts.is_empty()) &&
+                !(broadcasts.any { b => b.id == was.place }) { "" }
+            else { was.place.clone() }
+        let ingests = if !on { [] }
+            else if r.get_view("ingests").is_some() { social_parse_ingests(isocast.proto.get(r, "ingests")) }
+            else { was.ingests.clone() }
+        // Chat goes by the login (or live_chat_id on YouTube); people go by the name.
+        m.accounts[i] = Account {
+            configured: isocast.proto.flag(r, "configured", true),
+            connected: on, state, failed,
+            flow: isocast.proto.text(r, "flow", was.flow),
+            user_code, verify_url,
+            login: if on { isocast.proto.text(r, "handle", isocast.proto.text(r, "login", "")) } else { "" },
+            name: if on { isocast.proto.text(r, "name", isocast.proto.text(r, "account", "")) } else { "" },
+            chat_channel: if on { isocast.proto.text(r, "chat_channel", was.chat_channel) } else { "" },
+            broadcast_id: if on { isocast.proto.text(r, "broadcast_id", was.broadcast_id) } else { "" },
+            has_viewers: if on { isocast.proto.flag(r, "has_viewers", was.has_viewers) } else { false },
+            synced: if on { isocast.proto.flag(r, "synced", true) } else { false },
+            stream_ready: if on { isocast.proto.flag(r, "stream_configured", was.stream_ready) } else { false },
+            info, broadcasts, ingests,
+            title: if on { was.title.clone() } else { "" },
+            place,
+            category_id: if on { was.category_id.clone() } else { "" },
+            category_name: if on { was.category_name.clone() } else { "" },
+            ..was
+        }
     }
 }
 
@@ -63,23 +114,39 @@ pub fn press_account(mut m: Model, mut out: Vec<Cmd>, i: u64) {
     if verb.is_empty() || (["account_login_begin", "account_login_cancel", "account_logout"].any { x => asked(m, x) }) { return }
     m.account_at = i
     m.accounts[i].failed = ""
-    if verb == "Connect" { m.accounts[i].state = "opening" }
+    if verb == "Connect" {
+        m.accounts[i].state = "opening"
+        m.accounts[i].user_code = ""
+        m.accounts[i].verify_url = ""
+    }
     call(mut m, mut out, match verb { "Cancel" => "account_login_cancel", "Sign out" => "account_logout", _ => "account_login_begin" }, jo([("provider", js(site_key(a.provider)))]))
 }
 
-/// The engine is ready for the browser, at an address that's used once and not kept.
+/// The engine is ready for the browser, at an address that's used once and not kept
+/// (except a public device-code activation page, which carries no OAuth state or secret).
 pub fn begin_account(mut m: Model, mut out: Vec<Cmd>, v: std.json.Value) {
     if m.account_at >= m.accounts.len() { return }
-    let url = isocast.proto.text(v, "authorization_url", isocast.proto.text(v, "url", ""))
+    let flow = isocast.proto.text(v, "flow", "")
+    let url = isocast.proto.text(v, "authorization_url", isocast.proto.text(v, "url", isocast.proto.text(v, "verification_uri", "")))
     if !url.starts_with("https://") { account_failed(mut m, "The engine gave an address that isn't secure"); return }
     m.accounts[m.account_at].state = "waiting"
+    m.accounts[m.account_at].flow = flow.clone()
+    if flow == "device_code" {
+        m.accounts[m.account_at].user_code = isocast.proto.text(v, "user_code", "")
+        m.accounts[m.account_at].verify_url = url.clone()
+    } else {
+        m.accounts[m.account_at].user_code = ""
+        m.accounts[m.account_at].verify_url = ""
+    }
     out.push(.Browse(url))
 }
 
 pub fn account_failed(mut m: Model, why: str) {
     if m.account_at >= m.accounts.len() { return }
     m.accounts[m.account_at].state = ""
-    m.accounts[m.account_at].failed = if why.is_empty() { "That didn't work" } else { "${std.text.ascii_upper_str(why[0..1].clone())}${why[1..why.len()]}" }
+    m.accounts[m.account_at].user_code = ""
+    m.accounts[m.account_at].verify_url = ""
+    m.accounts[m.account_at].failed = social_cap_first(why)
 }
 
 /// What's typed for a platform: its title, and the category or broadcast it goes with.
@@ -88,14 +155,26 @@ pub fn account_put(mut m: Model, rest: str, value: std.json.Value) {
     if parts.len() < 2 { return }
     let i = std.num.parse_u64(parts[0]) ?? return
     if i >= m.accounts.len() { return }
-    if parts[1] == "title" { m.accounts[i].title = plain(value) } else { m.accounts[i].place = plain(value) }
+    if parts[1] == "title" { m.accounts[i].title = plain(value) }
+    else {
+        let v = plain(value)
+        m.accounts[i].place = v.clone()
+        if !(m.accounts[i].provider is .YouTube) {
+            m.accounts[i].category_id = v
+            m.accounts[i].category_name = ""
+        }
+    }
 }
 
-/// Whether there's enough typed to send. YouTube changes one broadcast, by its id; the others take
-/// a title, a category number, or both.
+/// Whether there's enough typed to send. YouTube edits a broadcast (by typed or active id)
+/// with a title, a category, or both; Twitch and Kick take a title, a category number, or both.
 pub fn Account.can_send(a: Account) -> bool {
     let (title, place) = (a.title.trim(), a.place.trim())
-    if a.provider is .YouTube { return !title.is_empty() && !place.is_empty() }
+    if a.provider is .YouTube {
+        let bid = if !place.is_empty() { place } else { a.broadcast_id.trim() }
+        let cat = a.category_id.trim()
+        return !bid.is_empty() && (!title.is_empty() || !cat.is_empty()) && (std.bytes.of_str(cat).all { b => std.text.is_ascii_digit(b) })
+    }
     (!title.is_empty() || !place.is_empty()) && (std.bytes.of_str(place).all { b => std.text.is_ascii_digit(b) })
 }
 
@@ -106,43 +185,79 @@ pub fn send_account(mut m: Model, mut out: Vec<Cmd>, i: u64) {
     m.accounts[i].failed = ""
     if m.mode is .Demo {
         if !title.is_empty() { m.accounts[i].info.title = title }
+        if !a.category_name.is_empty() { m.accounts[i].info.category_name = a.category_name.clone() }
         m.note = "The sample show has no engine to do that"
         return
     }
     m.account_at = i
+    m.socialx.sync_quiet = false
     m.accounts[i].state = "syncing"
     let p: Vec<(str, std.json.Value)> = [("provider", js(site_key(a.provider)))]
     if !title.is_empty() { p.push(("title", js(title))) }
-    if !place.is_empty() { p.push((if a.provider is .YouTube { "broadcast_id" } else { "category_id" }, js(place))) }
+    if a.provider is .YouTube {
+        let bid = if !place.is_empty() { place } else { a.broadcast_id.trim().clone() }
+        if !bid.is_empty() { p.push(("broadcast_id", js(bid))) }
+        let cat = a.category_id.trim().clone()
+        if !cat.is_empty() { p.push(("category_id", js(cat))) }
+    } else if !place.is_empty() {
+        p.push(("category_id", js(place)))
+    }
     call(mut m, mut out, "account_sync", jo(p))
 }
 
-/// The accounts in Settings: a row each, and under one that's signed in, what to send it.
+/// The accounts in Settings: one row per configured provider, hiding unconfigured ones.
 priv fn account_section(m: Model, mut v: ui.View<Msg>, p: Pal) {
-    if m.accounts.is_empty() { v.row("none", ui.Box { h: .Fixed { pt: LINE }, align: .Center }) { mut v => fill_text(mut v, "t", if m.ready() { "Asking the engine…" } else { "The engine is offline" }, body(), p.dim) } }
+    if !m.socialx.accounts_error.is_empty() {
+        v.row("err", ui.Box { h: .Fixed { pt: LINE }, align: .Center }) { mut v => fill_text(mut v, "t", m.socialx.accounts_error, body(), p.red_ink) }
+        return
+    }
+    if m.accounts.is_empty() {
+        v.row("none", ui.Box { h: .Fixed { pt: LINE }, align: .Center }) { mut v => fill_text(mut v, "t", if m.ready() { "Asking the engine\u{2026}" } else { "The engine is offline" }, body(), p.dim) }
+        return
+    }
     for i in 0..m.accounts.len() {
         let a = m.accounts[i]
+        if !a.configured { continue }
         let (text, bad) = a.said()
         let verb = a.verb()
+        let has_code = a.state == "waiting" && !a.user_code.is_empty()
+        let can_setup = a.connected && m.can("account_stream_setup")
+        let setup_label = if a.stream_ready { "Refresh key" } else { "Use for stream" }
         v.row_at("account", i, ui.Box { h: .Fixed { pt: LINE }, align: .Center, gap: GAP }) { mut v =>
             v.row("who", ui.Box { w: .Fixed { pt: LABEL_W } }) { mut v => one_line(mut v, "t", provider_name(a.provider), LABEL_W, body(), p.dim) }
-            let room = CONTROL_W - (if verb.is_empty() { 0.0 } else { v.measure_text(verb, strong()).ceil() + 34.0 })
-            one_line(mut v, "said", text, room, body(), if bad { p.red_ink } else if a.connected && !a.busy() { p.ink } else { p.dim })
-            if !verb.is_empty() { button(mut v, p, "do", verb, if verb == "Connect" { .Plain } else { .Quiet }, .Hug, FIELD_H, m.ready(), .Account(i)) }
+            let extra = (if verb.is_empty() { 0.0 } else { v.measure_text(verb, strong()).ceil() + 26.0 })
+                + (if has_code { v.measure_text("Copy code", strong()).ceil() + 26.0 } else { 0.0 })
+                + (if can_setup { v.measure_text(setup_label, strong()).ceil() + 26.0 } else { 0.0 })
+            let room = std.num.max(80.0, CONTROL_W - extra)
+            one_line(mut v, "said", text, room, if has_code { strong() } else { body() }, if bad { p.red_ink } else if a.connected && !a.busy() { p.ink } else { p.dim })
+            if has_code { button(mut v, p, "copy", "Copy code", .Plain, .Hug, FIELD_H, true, .SocialX(.CopyCode(i))) }
+            if can_setup {
+                button(mut v, p, "setup", setup_label, .Plain, .Hug, FIELD_H, far_may_local(m) && !a.busy(),
+                    .SocialX(.SetupStream { index: i, dest: "auto", server: "" }))
+            }
+            if !verb.is_empty() { button(mut v, p, "do", verb, if verb == "Connect" { .Plain } else { .Quiet }, .Hug, FIELD_H, far_may_local(m), .Account(i)) }
         }
         if !a.connected { continue }
         let tube = a.provider is .YouTube
         v.row_at("send", i, ui.Box { h: .Fixed { pt: LINE }, align: .Center, gap: GAP }) { mut v =>
             v.row("who", ui.Box { w: .Fixed { pt: LABEL_W } }) { mut v => one_line(mut v, "t", if tube { "Title and broadcast" } else { "Title and category" }, LABEL_W, body(), p.dim) }
             entry(m, mut v, p, "title", if a.info.title.is_empty() { "Title" } else { a.info.title.clone() }, a.title, .Fill, "account:$i/title")
-            entry(m, mut v, p, "place", if tube { "Broadcast ID" } else { "Category number" }, a.place, .Fixed { pt: 116.0 }, "account:$i/place")
-            button(mut v, p, "send", "Sync", .Plain, .Hug, FIELD_H, m.ready() && a.can_send() && !a.busy(), .Set(.Sync(i)))
+            let cat_hint = if tube {
+                if a.broadcast_id.is_empty() { "Broadcast ID" } else { a.broadcast_id.clone() }
+            } else { "Category ID" }
+            entry(m, mut v, p, "place", cat_hint, a.place, .Fixed { pt: 116.0 }, "account:$i/place")
+            button(mut v, p, "edit", "Edit", .Quiet, .Hug, FIELD_H, far_may_local(m), .SocialX(.OpenAccount(i)))
+            button(mut v, p, "send", "Sync", .Plain, .Hug, FIELD_H, far_may_local(m) && a.can_send() && !a.busy(), .Set(.Sync(i)))
         }
     }
 }
 
 /// Has the engine offer accounts.
-priv fn allow_accounts(mut m: Model) { for x in ["account_status", "account_login_begin", "account_login_cancel", "account_logout", "account_sync"] { m.caps.push(x.clone()) } }
+priv fn allow_accounts(mut m: Model) {
+    for x in ["account_status", "account_login_begin", "account_login_cancel", "account_logout", "account_sync", "account_stream_setup", "account_categories"] {
+        m.caps.push(x.clone())
+    }
+}
 
 priv fn accounts_live() -> Model {
     let m = Model { mode: .Live, connected: true, templates: isocast.templates.list(), now_ms: 1000 }
@@ -151,27 +266,29 @@ priv fn accounts_live() -> Model {
     m
 }
 
-test "signing in opens the engine's page once, waits for it, and can be called off" {
+test "signing in opens the engine's page once, shows device codes, and can be called off" {
     let m = accounts_live()
     assert m.accounts.len() == 3 && m.accounts[0].verb() == "Connect" && m.accounts[1].verb() == "Sign out" && m.accounts[2].verb().is_empty()
-    assert m.accounts[2].said().0.contains("ISOCAST_KICK_CLIENT_ID") && update(mut m, .Account(2)).is_empty()
+    assert !m.accounts[2].configured && !m.accounts[2].said().0.contains("ISOCAST_") && update(mut m, .Account(2)).is_empty()
     let go = update(mut m, .Account(0))
     assert params_of(go, "account_login_begin").encode() == "{\"provider\":\"twitch\"}" && m.accounts[0].waits() && update(mut m, .Account(0)).is_empty()
     let one = m.pending[0].id
-    let open = update(mut m, .Reply("{\"id\":$one,\"result\":{\"provider\":\"twitch\",\"url\":\"https://id.example/authorize?state=s3cret\",\"expires_in\":120}}"))
-    assert open.len() == 1 && open[0] is .Browse(url) && url == "https://id.example/authorize?state=s3cret"
-    assert m.accounts[0].said().0 == "Waiting for browser…" && m.accounts[0].verb() == "Cancel" && m.accounts_wait() && !m.note.contains("s3cret")
+    let open = update(mut m, .Reply("{\"id\":$one,\"result\":{\"provider\":\"twitch\",\"flow\":\"device_code\",\"user_code\":\"ABCD-1234\",\"url\":\"https://www.twitch.tv/activate?device-code=ABCD-1234\",\"expires_in\":1800}}"))
+    assert open.len() == 1 && open[0] is .Browse(url) && url == "https://www.twitch.tv/activate?device-code=ABCD-1234"
+    assert m.accounts[0].said().0 == "Enter code ABCD-1234" && m.accounts[0].verb() == "Cancel" && m.accounts_wait()
+    let cp = update(mut m, .SocialX(.CopyCode(0)))
+    assert cp.len() == 1 && cp[0] is .Copy(c) && c == "ABCD-1234"
     let off = update(mut m, .Account(0))
     assert call_of(off, "account_login_cancel")
     let two = m.pending[0].id
     let _ = update(mut m, .Reply("{\"id\":$two,\"result\":{\"provider\":\"twitch\",\"configured\":true,\"connected\":false,\"status\":\"disconnected\"}}"))
-    assert !m.accounts[0].waits() && !m.accounts_wait() && m.accounts[0].said().0 == "Not signed in"
+    assert !m.accounts[0].waits() && !m.accounts_wait() && m.accounts[0].said().0 == "Not signed in" && m.accounts[0].user_code.is_empty()
     // The browser finishes: the next answer says so.
     m.accounts[0].state = "waiting"
     let _ = update(mut m, .Set(.Accounts))
     let three = m.pending[0].id
-    let _ = update(mut m, .Reply("{\"id\":$three,\"result\":{\"accounts\":[{\"provider\":\"twitch\",\"configured\":true,\"connected\":true,\"status\":\"connected\"}]}}"))
-    assert m.accounts[0].connected && m.note == "Signed in to Twitch" && m.accounts[0].said().0 == "Signed in"
+    let _ = update(mut m, .Reply("{\"id\":$three,\"result\":{\"accounts\":[{\"provider\":\"twitch\",\"configured\":true,\"connected\":true,\"status\":\"connected\",\"is_live\":true,\"has_viewers\":true,\"viewer_count\":42}]}}"))
+    assert m.accounts[0].connected && m.note == "Signed in to Twitch" && m.accounts[0].said().0 == "Signed in \u{00b7} 42 viewers"
 }
 
 test "an account that can't sign in says why, and only a secure page is opened" {
@@ -195,7 +312,7 @@ test "a title goes only where there's an account for it, with what that platform
     assert m.accounts[1].title == "Episode 113" && !m.accounts[1].can_send() && update(mut m, .Set(.Sync(1))).is_empty()
     let _ = update(mut m, .Form(.Typed { to: "account:1/place", text: "bX7" }))
     let p = params_of(update(mut m, .Set(.Sync(1))), "account_sync")
-    assert p.encode() == "{\"provider\":\"youtube\",\"title\":\"Episode 113\",\"broadcast_id\":\"bX7\"}" && m.accounts[1].said().0 == "Sending…"
+    assert p.encode() == "{\"provider\":\"youtube\",\"title\":\"Episode 113\",\"broadcast_id\":\"bX7\"}" && m.accounts[1].said().0 == "Updating\u{2026}"
     let one = m.pending[0].id
     let _ = update(mut m, .Reply("{\"id\":$one,\"error\":{\"code\":-32000,\"message\":\"account: provider request failed\"}}"))
     assert m.accounts[1].said().1 && m.accounts[1].connected
