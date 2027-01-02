@@ -198,6 +198,13 @@ priv fn checked_source_edit_deferred(before: isocast.proto.Setup, after: isocast
         if !isocast.proto.json_equal(isocast.proto.get(prev_row, "fps"), isocast.proto.get(next_row, "fps")) { return true }
         if !isocast.proto.json_equal(isocast.proto.get(prev_row, "encoder"), isocast.proto.get(next_row, "encoder")) { return true }
         if !isocast.proto.json_equal(isocast.proto.get(prev_row, "iso"), isocast.proto.get(next_row, "iso")) { return true }
+        // park_camera keeps an ISO camera open while recording (feeds.blood),
+        // so toggling shutdown_when_hidden takes effect only once recording stops.
+        if prev.kind == "camera" && next.kind == "camera" && prev.device == next.device &&
+            isocast.proto.flag(prev_row, "enabled", true) == isocast.proto.flag(next_row, "enabled", true) &&
+            isocast.proto.flag(prev_row, "shutdown_when_hidden", false) != isocast.proto.flag(next_row, "shutdown_when_hidden", false) {
+            return true
+        }
     }
     false
 }
@@ -940,7 +947,7 @@ priv fn start_apply_checked(
     let notes = isocast.proto.strings(isocast.proto.get(result, "notes"))
     if s.ctl.session.is_some() {
         let pn: Vec<std.json.Value> = []
-        chat_pinned_notes(s.room, doc, mut pn)
+        chat_pinned_notes(s.room, new_setup.raw, mut pn)
         for x in pn { if x.as_str() is .Some(t) { notes.push(t.clone()) } }
     }
     let touched = checked_touched_sources(before_setup, new_setup)
@@ -954,9 +961,16 @@ priv fn start_apply_checked(
             let aud = sess.manifest.files.any { f => f.audio.any { a => a.source == id } }
             (vid || aud, vid)
         } else { (false, false) }
-        if pinned_iso && checked_source_edit_deferred(before_setup, new_setup, s.ctl.snapshot.devices, id, video_iso) {
+        let iso_deferred = pinned_iso && checked_source_edit_deferred(before_setup, new_setup, s.ctl.snapshot.devices, id, video_iso)
+        let (chat_deferred, chat_note) = if s.ctl.session.is_some() {
+            chat_source_edit_pinned(s.room, before_setup, new_setup, id)
+        } else { (false, false) }
+        if iso_deferred {
             notes.push("source \"$id\" is pinned by the active recording; ISO setting changes are saved and take effect when the recording stops")
-        } else {
+        } else if chat_note {
+            notes.push("source \"$id\" is pinned by the active recording; chat overlay changes are saved and take effect when the recording stops")
+        }
+        if !iso_deferred && !chat_deferred {
             wait_ids.push(id.clone())
         }
     }
@@ -2138,4 +2152,88 @@ test "apply_checked marks only deferred ISO source edits as pinned during record
     assert checked_source_edit_deferred(base, ch_change, .Null, "mic", false)
     assert checked_source_edit_deferred(base, ch_change, .Null, "cam", true)
     assert !checked_source_edit_deferred(base, ch_change, .Null, "cam", false)
+
+    // Camera shutdown_when_hidden is suppressed for a video ISO during recording,
+    // unless the edit also switches the device or toggles enabled (applied live).
+    let cam_base = isocast.proto.parse_setup(r##"{"version":1,"name":"t","canvas":{"width":320,"height":180,"fps":20},"sources":[{"id":"face","kind":"camera","device":"c0","shutdown_when_hidden":false}],"scenes":[{"id":"live","items":[{"source":"face"}]}]}"##)?
+    let cam_park = isocast.proto.parse_setup(r##"{"version":1,"name":"t","canvas":{"width":320,"height":180,"fps":20},"sources":[{"id":"face","kind":"camera","device":"c0","shutdown_when_hidden":true}],"scenes":[{"id":"live","items":[{"source":"face"}]}]}"##)?
+    let cam_swap = isocast.proto.parse_setup(r##"{"version":1,"name":"t","canvas":{"width":320,"height":180,"fps":20},"sources":[{"id":"face","kind":"camera","device":"c1","shutdown_when_hidden":true}],"scenes":[{"id":"live","items":[{"source":"face"}]}]}"##)?
+    assert checked_source_edit_deferred(cam_base, cam_park, .Null, "face", true)
+    assert !checked_source_edit_deferred(cam_base, cam_park, .Null, "face", false)
+    assert !checked_source_edit_deferred(cam_base, cam_swap, .Null, "face", true)
+}
+
+test "apply_checked skips waiting on pinned chat overlay edits during recording" {
+    provide { Host.Disabled, std.sys.MemFs } {
+        let raw = r##"{"version":1,"name":"t","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"chat","kind":"chat","channel":"Someone","text_size":28}],"scenes":[{"id":"live","items":[{"source":"chat"}]}],"recording":{"folder":"/r","program":{"encoder":{"codec":"h264"}}}}"##
+        let s = deferred_test_server(raw)?
+        defer s.key.wipe()
+        let before = s.ctl.setup.clone()
+        // Empty overlays: the first chat source added mid-recording opens live.
+        let ch_edit = isocast.proto.parse_setup(raw.replace("Someone", "nobody_here"))?
+        assert chat_source_edit_pinned(s.room, before, ch_edit, "chat") == (false, false)
+
+        room_config(mut s)
+        assert s.room.overlays.len() == 1
+        // Channel change is deferred; chat_pinned_notes supplies the note.
+        assert chat_source_edit_pinned(s.room, before, ch_edit, "chat") == (true, false)
+        // Reverting back to the pinned channel skips waiting and adds no extra note.
+        assert chat_source_edit_pinned(s.room, ch_edit, before, "chat") == (true, false)
+        // Style-only change is deferred and requests the overlay pin note.
+        let st_edit = isocast.proto.parse_setup(raw.replace("28", "36"))?
+        assert chat_source_edit_pinned(s.room, before, st_edit, "chat") == (true, true)
+        // Live-only edit (name / filters) is not marked deferred.
+        let name_edit = isocast.proto.parse_setup(raw.replace(r#""text_size":28"#, r#""text_size":28,"name":"Main chat""#))?
+        assert chat_source_edit_pinned(s.room, before, name_edit, "chat") == (false, false)
+        // Newly added second chat source while overlays are pinned is deferred.
+        let add_raw = raw.replace(r#"}],"scenes""#, r#"},{"id":"chat2","kind":"chat","channel":"other"}],"scenes""#)
+        let add_edit = isocast.proto.parse_setup(add_raw)?
+        assert chat_source_edit_pinned(s.room, before, add_edit, "chat2") == (true, true)
+
+        // Invalid-state transition ("" -> "bad!!") is also noted and deferred.
+        let empty_raw = raw.replace("Someone", "")
+        let se = deferred_test_server(empty_raw)?
+        defer se.key.wipe()
+        room_config(mut se)
+        let bad_edit = isocast.proto.parse_setup(raw.replace("Someone", "bad!!"))?
+        assert chat_source_edit_pinned(se.room, se.ctl.setup, bad_edit, "chat") == (true, false)
+        let pn: Vec<std.json.Value> = []
+        chat_pinned_notes(se.room, bad_edit.raw, mut pn)
+        assert pn.len() == 1
+
+        // Non-ISO chat source during an active recording (state == "opening"):
+        // channel edit returns without timed_out and without an ISO pin note.
+        s.ctl.engine_state = .Running
+        s.demand.running = true
+        s.ctl.session = .Some(isocast.control.Session {
+            number: 1,
+            manifest: isocast.proto.Manifest { session: "s1", folder: "/r/s1", take_index: 1, setup: "t", started_at: "2027-01-02T00:00:00Z", host_time_ns: 0 },
+            origin: 0,
+            clock: mediatime.PauseMap.new(0),
+        })
+        let out = isocast.control.Outcome { reply: .Immediate("") }
+        let req = isocast.proto.Request {
+            id: isocast.proto.value(1u64),
+            method: "apply_checked",
+            params: isocast.proto.parse_json(r#"{"pictures":false,"patch":{"sources":[{"id":"chat","channel":"nobody_here"}]}}"#)?,
+        }
+        let rep = start_apply_checked(mut s, mut out, .LocalPerson { by: "local" }, req)?
+        assert isocast.proto.flag(rep, "applied", false)
+        assert !isocast.proto.flag(rep, "timed_out", false)
+        let rnotes = isocast.proto.strings(isocast.proto.get(rep, "notes"))
+        assert rnotes.contains("The chat channel is pinned until recording stops.")
+        assert !(rnotes.any { n => n.contains("ISO setting") })
+
+        // Outside a recording, the same opening chat source is waited on (sync path times out).
+        s.ctl.session = .None
+        let out2 = isocast.control.Outcome { reply: .Immediate("") }
+        let req2 = isocast.proto.Request {
+            id: isocast.proto.value(2u64),
+            method: "apply_checked",
+            params: isocast.proto.parse_json(r#"{"pictures":false,"patch":{"sources":[{"id":"chat","channel":"third"}]}}"#)?,
+        }
+        let rep2 = start_apply_checked(mut s, mut out2, .LocalPerson { by: "local" }, req2)?
+        assert isocast.proto.flag(rep2, "applied", false)
+        assert isocast.proto.flag(rep2, "timed_out", false)
+    }
 }
