@@ -814,6 +814,8 @@ static bool pop(Ring *r, Block *b) {
     return true;
 }
 
+#include "packet_clock.h"
+
 enum {
     MODE_OUTPUT = 0, MODE_INPUT = 1, MODE_LOOPBACK = 2,
     MODE_INCLUDE_PID = 3, MODE_EXCLUDE_PID = 4,
@@ -834,6 +836,7 @@ typedef struct {
     IAudioCaptureClient *capture;
     IAudioRenderClient *render;
     IAudioClock *clock;
+    WpcClock pkt_clock;
 } Stream;
 
 static float clamp(float x) {
@@ -877,6 +880,43 @@ static void render_pcm(Stream *s, float *dst, unsigned n) {
     atomic_fetch_add(&s->frames, n);
 }
 
+static void flush_partial(Stream *s) {
+    if (!s->offset) return;
+    for (unsigned j = s->offset; j < Q; ++j) {
+        s->partial.pcm[j] = 0.0f;
+        s->partial.pcm[Q + j] = 0.0f;
+    }
+    if (!push(&s->ring, &s->partial)) atomic_fetch_add(&s->xruns, 1);
+    s->offset = 0;
+}
+
+static bool partial_fits_before(const Stream *s, uint64_t next_pts) {
+    if (!s->offset || s->partial.pts < 0) return false;
+    uint64_t span = ticks(Q, s->rate);
+    uint64_t start = (uint64_t)s->partial.pts;
+    return start <= UINT64_MAX - span && start + span <= next_pts;
+}
+
+static uint64_t arrival_pts(Stream *s, UINT32 n) {
+    /* Both clock APIs report QPC in 100 ns units. A virtual endpoint may have
+     * no audio clock or report wrapped values near 2^64; validate before use. */
+    UINT64 pos = 0, when = 0;
+    int64_t when_ticks = 0;
+    uint64_t now = (s->clock &&
+                    SUCCEEDED(IAudioClock_GetPosition(s->clock, &pos, &when)) &&
+                    wpc_qpc_to_ticks(when, &when_ticks))
+        ? (uint64_t)when_ticks
+        : blood_wasapi_now();
+    /* Back-date by all unread frames in the capture buffer so a multi-packet
+     * wakeup burst spaces backward from now instead of colliding at now - n. */
+    UINT32 queued = n;
+    if (!s->client || FAILED(IAudioClient_GetCurrentPadding(s->client, &queued)) || queued < n) {
+        queued = n;
+    }
+    uint64_t span = ticks(queued, s->rate);
+    return now > span ? now - span : 0;
+}
+
 static HRESULT read_events(Stream *s) {
     for (;;) {
         UINT32 n;
@@ -884,26 +924,58 @@ static HRESULT read_events(Stream *s) {
         if (FAILED(hr) || !n) return hr;
         BYTE *data = NULL;
         DWORD flags;
-        UINT64 position, qpc = 0;
+        UINT64 position = 0, qpc = 0;
         hr = IAudioCaptureClient_GetBuffer(s->capture, &data, &n, &flags, &position, &qpc);
         if (FAILED(hr) || hr == AUDCLNT_S_BUFFER_EMPTY) return hr;
-        if (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) {
-            s->offset = 0;
-            atomic_fetch_add(&s->xruns, 1);
-        }
-        uint64_t pts;
-        if (qpc && !(flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR)) {
-            pts = ticks(qpc, HNS);
+        bool disc = (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0;
+        uint64_t pts = 0;
+        bool emit = true;
+        if (s->mode < MODE_INCLUDE_PID) {
+            uint64_t gap = 0;
+            bool reanchored = false;
+            if (qpc && !(flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) && !wpc_qpc_to_ticks(qpc, NULL)) {
+                uint64_t approx_hns = 0;
+                if (wpc_mul_div_u64(arrival_pts(s, n), WPC_HNS, WPC_TICKS, false, &approx_hns)) {
+                    qpc = wpc_rebase_qpc(&s->pkt_clock, qpc, flags, approx_hns);
+                }
+            }
+            WpcStatus st = wpc_step(&s->pkt_clock, n, position, qpc, flags, &pts, &gap, &reanchored);
+            (void)reanchored;
+            if (st == WPC_ERR) {
+                IAudioCaptureClient_ReleaseBuffer(s->capture, n);
+                return E_FAIL;
+            }
+            if (st == WPC_SKIP) {
+                if (disc) atomic_fetch_add(&s->xruns, 1);
+                emit = false;
+            } else {
+                if (st == WPC_FALLBACK) {
+                    pts = arrival_pts(s, n);
+                    gap = 0;
+                }
+                /* Never discard already-captured frames in s->partial on a
+                 * re-anchor or sub-2-ms jitter (e.g. virtual drivers reporting
+                 * position == 0). On a real discontinuity, zero-pad and flush
+                 * s->partial only when it fits before the post-gap block. */
+                bool real_gap = gap > (uint64_t)(s->rate / 500u);
+                if (disc || real_gap) {
+                    atomic_fetch_add(&s->xruns, 1);
+                    if (s->offset > 0 &&
+                        (gap >= (uint64_t)(Q - s->offset) || partial_fits_before(s, pts))) {
+                        flush_partial(s);
+                    }
+                }
+            }
         } else {
-            /* Both clock APIs report QPC in 100 ns units. A virtual endpoint
-             * may have no audio clock. Estimate the beginning of this packet. */
-            UINT64 pos, when = 0;
-            if (s->clock && FAILED(IAudioClock_GetPosition(s->clock, &pos, &when))) when = 0;
-            uint64_t now = when ? ticks(when, HNS) : blood_wasapi_now();
-            uint64_t span = ticks(n, s->rate);
-            pts = now > span ? now - span : 0;
+            if (disc) {
+                s->offset = 0;
+                atomic_fetch_add(&s->xruns, 1);
+            }
+            pts = (qpc && !(flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR))
+                ? ticks(qpc, HNS)
+                : arrival_pts(s, n);
         }
-        capture_pcm(s, (flags & AUDCLNT_BUFFERFLAGS_SILENT) ? NULL : (const float *)data, n, pts);
+        if (emit) capture_pcm(s, (flags & AUDCLNT_BUFFERFLAGS_SILENT) ? NULL : (const float *)data, n, pts);
         hr = IAudioCaptureClient_ReleaseBuffer(s->capture, n);
         if (FAILED(hr) || WaitForSingleObject(s->stop, 0) == WAIT_OBJECT_0) return hr;
     }
@@ -1050,7 +1122,15 @@ static int setup(Stream *s) {
         BYTE *data;
         if (FAILED(IAudioRenderClient_GetBuffer(s->render, s->size, &data)) ||
             FAILED(IAudioRenderClient_ReleaseBuffer(s->render, s->size, AUDCLNT_BUFFERFLAGS_SILENT))) goto done;
-    } else if (FAILED(IAudioClient_GetService(s->client, &capture_iid, (void **)&s->capture))) goto done;
+    } else {
+        if (FAILED(IAudioClient_GetService(s->client, &capture_iid, (void **)&s->capture))) goto done;
+        if (s->mode < MODE_INCLUDE_PID) {
+            UINT32 buf_frames = 0;
+            if (FAILED(IAudioClient_GetBufferSize(s->client, &buf_frames))) buf_frames = 0;
+            uint32_t native_rate = mix ? mix->nSamplesPerSec : s->rate;
+            wpc_init(&s->pkt_clock, native_rate, s->rate, buf_frames, s->mode == MODE_INPUT);
+        }
+    }
     IAudioClient_GetService(s->client, &clock_iid, (void **)&s->clock);
     s->ring.cap = ring_cap_for_rate(s->rate);
     s->ring.slots = calloc(s->ring.cap, sizeof(Block));
@@ -1621,6 +1701,7 @@ static DWORD WINAPI producer(void *arg) {
 }
 
 uint32_t blood_wasapi_ring_test(void) {
+    if (!wpc_self_test()) return 0;
     if (ring_cap_for_rate(48000) != 64 || ring_cap_for_rate(96000) != 64 ||
         ring_cap_for_rate(192000) != 256 || ring_cap_for_rate(384000) != 512 ||
         ring_cap_for_rate(768000) != 1024) return 0;
@@ -1653,7 +1734,17 @@ uint32_t blood_wasapi_ring_test(void) {
     s->first = 3;
     s->second = 1;
     s->stereo = true;
-    s->offset = 0;
+    /* Verify flush_partial preserves captured prefix and zero-pads the tail. */
+    s->channels = 2; s->first = 0; s->second = 1; s->offset = 0;
+    float psrc[6] = { 0.25f, -0.25f, 0.5f, -0.5f, 0.75f, -0.75f };
+    capture_pcm(s, psrc, 3, 1000);
+    ok &= s->offset == 3 && !partial_fits_before(s, 1000 + ticks(Q, 48000) - 1) &&
+          partial_fits_before(s, 1000 + ticks(Q, 48000));
+    flush_partial(s);
+    ok &= s->offset == 0 && pop(&s->ring, &b) && b.pts == 1000 &&
+          b.pcm[0] == 0.25f && b.pcm[2] == 0.75f && b.pcm[3] == 0.0f &&
+          b.pcm[Q] == -0.25f && b.pcm[Q + 2] == -0.75f && b.pcm[Q + 3] == 0.0f;
+    s->channels = 4; s->first = 3; s->second = 1; s->offset = 0;
     HANDLE thread = CreateThread(NULL, 0, producer, s, 0, NULL);
     if (!thread) { free(s->ring.slots); _aligned_free(s); return 0; }
     for (unsigned i = 0; i < 10000; ++i) {

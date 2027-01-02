@@ -1,0 +1,1664 @@
+namespace isocastd_core
+
+// Per-canvas replay buffers, on-demand live/replay encoder opening,
+// extra-canvas per-destination stream tracks, and Rust-parity stream
+// refusal / reconnect / last_error handling.
+
+priv const STREAM_STABLE_MS: u64 = 30000
+priv const STREAM_OUTAGE_LIMIT_MS: u64 = 7200000
+priv const SERVER_REFUSAL_MAX_ATTEMPTS: u64 = 3
+priv const DEFAULT_SHORT_LIVED_MAX: u64 = 5
+priv const MAX_STREAM_TRACK: u64 = 60
+
+@inline
+priv fn main_replaying(d: Demand) -> bool {
+    d.replaying && (d.replay_mask == 0u16 || (d.replay_mask & 1u16) != 0u16)
+}
+
+@inline
+priv fn main_streaming(d: Demand) -> bool {
+    (d.stream_tracks & 1u64) != 0u64 || (d.broadcast && d.stream_tracks == 0u64)
+}
+
+@inline
+priv fn extra_replaying(d: Demand) -> bool {
+    (d.replay_mask & 0xfffeu16) != 0u16
+}
+
+@inline
+priv fn live_encoder_sync_needed(d: Demand, previous: Demand) -> bool {
+    d.replay_mask != 0u16 || d.replaying || d.stream_tracks != 0u64 ||
+        previous.replay_mask != d.replay_mask || previous.replaying != d.replaying ||
+        previous.stream_tracks != d.stream_tracks || previous.broadcast != d.broadcast ||
+        previous.portrait != d.portrait
+}
+
+priv fn safe_replay_canvas_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 { return false }
+    for i in 0..id.len() {
+        let ch = id.byte(i)
+        let ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+            (ch >= '0' && ch <= '9') || ch == '-' || ch == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_primary_canvas(setup: isocast.proto.Setup, index: u64) -> bool {
+    if index >= setup.canvases.len() { return false }
+    let id = setup.canvases[index].id
+    if id.is_empty() { return false }
+    (setup.canvases.find_index { c => c.id == id } ?? index) == index
+}
+
+priv fn primary_canvases(setup: isocast.proto.Setup) -> Vec<isocast.proto.Canvas> {
+    let out: Vec<isocast.proto.Canvas> = []
+    for i in 0..setup.canvases.len() {
+        if is_primary_canvas(setup, i) { out.push(setup.canvases[i].clone()) }
+    }
+    out
+}
+
+priv fn canvas_base_track(setup: isocast.proto.Setup, canvas: str) -> Option<u64> {
+    if canvas == "main" { return .Some(0u64) }
+    if canvas == "vertical" {
+        if (setup.canvases.any { c => c.id == "vertical" }) { return .Some(1u64) }
+        return .None
+    }
+    let idx = setup.canvases.find_index { c => c.id == canvas } ?? return .None
+    .Some(2u64 + idx)
+}
+
+priv fn bank_stream_track(bank: u16) -> Option<u64> {
+    if bank == sink_bank(PORTRAIT) { return .Some(1u64) }
+    if bank >= 17040u16 && bank < 17099u16 { return .Some(2u64 + (bank - 17040u16).to_u64()) }
+    .None
+}
+
+/// True only when the specific stream/replay encoder at `bank` has an active
+/// consumer (its own stream track, legacy portrait stream, or its canvas's
+/// base-track replay buffer). Prevents replaying `vertical` from encoding
+/// `v-low` and prevents idle previously-replayed encoders from running.
+priv fn extra_stream_view_wants(setup: isocast.proto.Setup, d: Demand, bank: u16, v: View) -> bool {
+    let .Some(track) = bank_stream_track(bank) else { return false }
+    if track < 64 && (d.stream_tracks & (1u64 << track)) != 0u64 { return true }
+    if d.portrait && d.stream_tracks == 0u64 && track == 1u64 { return true }
+    if d.replay_mask != 0u16 && !v.canvas.is_empty() && canvas_base_track(setup, v.canvas) == .Some(track) {
+        let bit = canvas_bit_for(setup, v.canvas)
+        if bit != 0u16 && (d.replay_mask & bit) != 0u16 { return true }
+    }
+    false
+}
+
+priv fn extra_canvas_replay_or_track(setup: isocast.proto.Setup, d: Demand, cid: str) -> bool {
+    if cid.is_empty() || cid == "main" { return false }
+    if d.replay_mask != 0u16 {
+        let bit = canvas_bit_for(setup, cid)
+        if bit != 0u16 && (d.replay_mask & bit) != 0u16 { return true }
+    }
+    if d.stream_tracks != 0u64 {
+        if canvas_base_track(setup, cid) is .Some(t) && t < 64 && (d.stream_tracks & (1u64 << t)) != 0u64 {
+            return true
+        }
+        for i in 0..setup.canvases.len() {
+            if setup.canvases[i].id == cid && !is_primary_canvas(setup, i) {
+                let t = 2u64 + i
+                if t < 64 && (d.stream_tracks & (1u64 << t)) != 0u64 { return true }
+            }
+        }
+    }
+    false
+}
+
+priv struct StreamProfile {
+    canvas: str,
+    dest_id: str,
+    base_canvas: isocast.proto.Canvas,
+    feed: std.json.Value,
+    spec: isocast.proto.Stream,
+    track: u64,
+    slot_index: u64,
+}
+
+/// Deterministic list of extra-video-profile stream destinations across `main`
+/// and every extra canvas (both enabled and disabled, so `--only` can start a
+/// disabled destination without shifting track indices). Each destination
+/// whose video settings differ from its canvas's base stream gets its own
+/// encoder slot, capped at `MAX_STREAM_TRACK`.
+priv fn stream_extra_profiles(cfg: isocast.proto.Setup) -> Vec<StreamProfile> {
+    let primaries = primary_canvases(cfg)
+    let base_len = primaries.len()
+    let out: Vec<StreamProfile> = []
+    let raw_main = isocast.proto.get(cfg.raw, "stream")
+    if raw_main.is_object() {
+        let main_base = isocast.proto.stream(raw_main, cfg.canvas)
+        for row in isocast.proto.items(isocast.proto.get(raw_main, "destinations")) {
+            let did = isocast.proto.text(row, "id", "")
+            if did.is_empty() || did == "main" { continue }
+            let feed = stream_row(raw_main, row)
+            let spec = isocast.proto.stream(feed, cfg.canvas)
+            if !different_video(main_base, spec) { continue }
+            let slot = base_len + out.len()
+            out.push(StreamProfile { canvas: "main", dest_id: did, base_canvas: cfg.canvas.clone(),
+                feed, spec, track: 2u64 + slot, slot_index: slot })
+        }
+    }
+    for c in primaries {
+        if !c.stream.is_object() { continue }
+        let c_base = isocast.proto.stream(c.stream, c)
+        for row in isocast.proto.items(isocast.proto.get(c.stream, "destinations")) {
+            let did = isocast.proto.text(row, "id", "")
+            if did.is_empty() || did == "main" { continue }
+            let feed = stream_row(c.stream, row)
+            let spec = isocast.proto.stream(feed, c)
+            if !different_video(c_base, spec) { continue }
+            let slot = base_len + out.len()
+            out.push(StreamProfile { canvas: c.id.clone(), dest_id: did, base_canvas: c.clone(),
+                feed, spec, track: 2u64 + slot, slot_index: slot })
+        }
+    }
+    out
+}
+
+priv fn stream_track_for(cfg: isocast.proto.Setup, canvas: str, id: str) -> u64 {
+    if id != "main" {
+        for p in stream_extra_profiles(cfg) {
+            if p.canvas == canvas && p.dest_id == id { return p.track }
+        }
+    }
+    if canvas == "vertical" { return 1u64 }
+    if canvas != "main" { return 2u64 + (cfg.canvases.find_index { c => c.id == canvas } ?? 0u64) }
+    0u64
+}
+
+priv fn active_stream_tracks(routes: [Publish]) -> u64 {
+    let mask = 0u64
+    for r in routes {
+        if r.done || r.track >= 64 { continue }
+        mask |= 1u64 << r.track
+    }
+    mask
+}
+
+/// Expand `cfg.canvases` with graph-local entries for every destination whose
+/// video settings differ from its canvas's base stream. Unused disabled
+/// destinations keep `enabled: false` so `open_outputs` skips them until
+/// started via `--only`, while preserving deterministic `WARM + 2*i` indices.
+priv fn stream_graph_for(mut cfg: isocast.proto.Setup, routes: [Publish]) {
+    let primaries = primary_canvases(cfg)
+    let profiles = stream_extra_profiles(cfg)
+    let active = active_stream_tracks(routes)
+    cfg.canvases = primaries
+    if (active & 1u64) != 0u64 { cfg.stream.enabled = true }
+    let raw_main = isocast.proto.get(cfg.raw, "stream")
+    if raw_main.is_object() {
+        for row in isocast.proto.items(isocast.proto.get(raw_main, "destinations")) {
+            let spec = isocast.proto.stream(stream_row(raw_main, row), cfg.canvas)
+            if spec.enabled { cfg.stream.enabled = true }
+        }
+    }
+    for i in 0..cfg.canvases.len() {
+        if !cfg.canvases[i].stream.is_object() { continue }
+        let base_track = if cfg.canvases[i].id == "vertical" { 1u64 } else { 2u64 + i }
+        let want_active = base_track < 64 && (active & (1u64 << base_track)) != 0u64
+        if isocast.proto.flag(cfg.canvases[i].stream, "enabled", true) { continue }
+        let dests = isocast.proto.items(isocast.proto.get(cfg.canvases[i].stream, "destinations"))
+        let c_base = isocast.proto.stream(cfg.canvases[i].stream, cfg.canvases[i])
+        let shared_enabled = dests.any { d =>
+            let ds = isocast.proto.stream(stream_row(cfg.canvases[i].stream, d), cfg.canvases[i])
+            ds.enabled && !different_video(c_base, ds)
+        }
+        if want_active || shared_enabled {
+            cfg.canvases[i].stream = assigned(cfg.canvases[i].stream, "enabled", isocast.proto.value(true))
+        }
+    }
+    for p in profiles {
+        if p.track >= MAX_STREAM_TRACK { continue }
+        let cv = p.base_canvas.clone()
+        cv.id = if p.canvas == "main" { "" } else { p.canvas.clone() }
+        let want = p.spec.enabled || (p.track < 64 && (active & (1u64 << p.track)) != 0u64)
+        cv.stream = assigned(p.feed, "enabled", isocast.proto.value(want))
+        cv.recording = .Null
+        cfg.canvases.push(cv)
+    }
+}
+
+priv fn extra_canvas_base_stream_enabled(c: isocast.proto.Canvas) -> bool {
+    if !c.stream.is_object() { return false }
+    if isocast.proto.flag(c.stream, "enabled", true) { return true }
+    let base = isocast.proto.stream(c.stream, c)
+    for row in isocast.proto.items(isocast.proto.get(c.stream, "destinations")) {
+        let spec = isocast.proto.stream(stream_row(c.stream, row), c)
+        if spec.enabled && !different_video(base, spec) { return true }
+    }
+    false
+}
+
+priv fn extra_canvas_dest_video_count(c: isocast.proto.Canvas) -> u64 {
+    if !c.stream.is_object() { return 0u64 }
+    let base = isocast.proto.stream(c.stream, c)
+    let count = 0u64
+    for row in isocast.proto.items(isocast.proto.get(c.stream, "destinations")) {
+        let spec = isocast.proto.stream(stream_row(c.stream, row), c)
+        if spec.enabled && different_video(base, spec) { count += 1 }
+    }
+    count
+}
+
+priv fn track_counted_by_enabled_setup(setup: isocast.proto.Setup, track: u64) -> bool {
+    if track == 0 { return true }
+    let primaries = primary_canvases(setup)
+    for i in 0..primaries.len() {
+        let c = primaries[i]
+        let bt = if c.id == "vertical" { 1u64 } else { 2u64 + i }
+        if bt == track { return extra_canvas_base_stream_enabled(c) }
+    }
+    for p in stream_extra_profiles(setup) {
+        if p.track == track { return p.spec.enabled }
+    }
+    false
+}
+
+priv fn disabled_route_video_count(setup: isocast.proto.Setup, existing: [Publish], pending: [Publish]) -> u64 {
+    let seen: Vec<u64> = []
+    for batch in [existing, pending] {
+        for r in batch {
+            if r.done || r.spec.enabled || r.track == 0 || seen.contains(r.track) { continue }
+            if track_counted_by_enabled_setup(setup, r.track) { continue }
+            seen.push(r.track)
+        }
+    }
+    seen.len()
+}
+
+priv fn replay_audio_owner(setup: isocast.proto.Setup, canvas: str, owned_canvases: u16, explicit_vertical: bool) -> Option<u8> {
+    let ci = canvas_index_for(setup, canvas) ?? return .None
+    if ci == 0 { return .Some(0u8) }
+    let follow = !(canvas == "vertical" && explicit_vertical) && isocast.proto.canvas_follow_main(setup, canvas)
+    let owned = ((owned_canvases & canvas_bit(ci)) != 0u16) || !canvas_shares_for(setup, canvas, follow, false)
+    .Some(if owned { ci.to_u8() } else { 0u8 })
+}
+
+/// Extend `count_encoder_sessions` with active (and optional pending) replay
+/// buffers' extra video and AAC encoder sessions without double-counting
+/// encoders already owned by enabled or active stream routes.
+priv fn count_encoder_sessions_for(setup: isocast.proto.Setup, os: str, active_monitors: u64,
+    recording: bool, streaming: bool, replaying: bool, owned_canvases: u16,
+    rec_owned_canvases: u16, rec_failed_canvases: u16, count_pending_rec: bool,
+    explicit_vertical: bool, existing: [Publish], pending: [Publish], legacy_portrait: bool,
+    main_buf: Option<Buffer>, extra_bufs: [Buffer], pending_replay: str, pending_akbps: u16) -> (u64, u64) {
+    let main_rep = main_buf.is_some() || pending_replay == "main" || (replaying && extra_bufs.is_empty() && pending_replay.is_empty())
+    let (video, audio) = count_encoder_sessions(setup, os, active_monitors,
+        recording, streaming, main_rep, owned_canvases,
+        rec_owned_canvases, rec_failed_canvases, count_pending_rec,
+        explicit_vertical, existing, pending, legacy_portrait)
+    let v = video
+    let seen_tracks: Vec<u64> = []
+    for batch in [existing, pending] {
+        for r in batch {
+            if !r.done && !seen_tracks.contains(r.track) { seen_tracks.push(r.track) }
+        }
+    }
+    let rep_items: Vec<(str, u16)> = []
+    if main_buf is .Some(mb) {
+        let k = if mb.audio_kbps > 0 { mb.audio_kbps } else { effective_aac_kbps(os, setup.stream.audio_bitrate_kbps).to_u16() }
+        rep_items.push(("main", k))
+    }
+    for eb in extra_bufs {
+        let k = if eb.audio_kbps > 0 { eb.audio_kbps } else { effective_aac_kbps(os, 160u64).to_u16() }
+        rep_items.push((eb.canvas.clone(), k))
+    }
+    if !pending_replay.is_empty() && !(rep_items.any { it => it.0 == pending_replay }) {
+        rep_items.push((pending_replay.clone(), pending_akbps))
+    }
+    for it in rep_items {
+        if it.0 == "main" { continue }
+        let .Some(t) = canvas_base_track(setup, it.0) else { continue }
+        if seen_tracks.contains(t) || track_counted_by_enabled_setup(setup, t) { continue }
+        seen_tracks.push(t)
+        v += 1
+    }
+    if visual_only(setup) { return (v, 0u64) }
+    let main_kbps = effective_aac_kbps(os, setup.stream.audio_bitrate_kbps).to_u16()
+    let keys: Vec<(u8, bool, u16)> = []
+    for batch in [existing, pending] {
+        for r in batch {
+            if r.done || r.audio_failed { continue }
+            let .Some(owner) = replay_audio_owner(setup, r.canvas, owned_canvases, explicit_vertical) else { continue }
+            let kbps = effective_aac_kbps(os, r.spec.audio_bitrate_kbps).to_u16()
+            let lk = (owner, false, kbps)
+            if !(owner == 0 && kbps == main_kbps) && !keys.contains(lk) { keys.push(lk) }
+        }
+    }
+    if legacy_portrait {
+        if portrait_stream(setup) is .Some(ps) && replay_audio_owner(setup, "vertical", owned_canvases, explicit_vertical) is .Some(owner) {
+            let kbps = effective_aac_kbps(os, ps.audio_bitrate_kbps).to_u16()
+            let lk = (owner, false, kbps)
+            if !(owner == 0 && kbps == main_kbps) && !keys.contains(lk) { keys.push(lk) }
+        }
+    }
+    let extra_a = 0u64
+    for it in rep_items {
+        if it.1 == 0 { continue }
+        let .Some(owner) = replay_audio_owner(setup, it.0, owned_canvases, explicit_vertical) else { continue }
+        let lk = (owner, false, it.1)
+        if !(owner == 0 && it.1 == main_kbps) && !keys.contains(lk) {
+            keys.push(lk)
+            extra_a += 1
+        }
+    }
+    (v, audio + extra_a)
+}
+
+priv fn check_replay_session_budget(s: Server, canvas: str, akbps: u16) fails { isocast.proto.RpcError } {
+    let active_monitors = 0u64
+    for m in s.demand.monitors { if m.viewers > 0 { active_monitors += 1 } }
+    let recording = s.ctl.session.is_some() || s.demand.record
+    let (video, audio) = count_encoder_sessions_for(s.ctl.setup, s.cfg.os, active_monitors,
+        recording, s.demand.broadcast, true, s.net.owned_canvases,
+        s.net.rec_owned_canvases, s.net.rec_failed_canvases, !s.demand.paused,
+        has_explicit_vertical_scene(s.ctl),
+        s.net.routes.view_of(), [], s.portrait.is_some(),
+        s.buffer, s.extra_buffers.view_of(), canvas, akbps)
+    if s.cfg.os == "windows" {
+        let total = video + audio
+        if total > MAX_ENCODER_SESSIONS {
+            fail wrong_state("replay: requires $total encoder sessions (maximum $MAX_ENCODER_SESSIONS on Windows); stop another output first")
+        }
+    } else if audio > MAX_AUDIO_SESSIONS || video > MAX_ENCODER_SESSIONS {
+        fail wrong_state("replay: requires $video video and $audio audio encoder sessions (maximum $MAX_ENCODER_SESSIONS each); stop another output first")
+    }
+}
+
+// --- Per-canvas replay helpers ---
+
+priv fn replay_active(s: Server) -> bool {
+    s.demand.replaying || s.buffer.is_some() || !s.extra_buffers.is_empty()
+}
+
+priv fn replay_active_on(s: Server, canvas: str) -> bool {
+    if canvas == "main" { return s.buffer.is_some() }
+    s.extra_buffers.any { b => b.canvas == canvas }
+}
+
+priv fn replay_stop_hint(s: Server) -> str {
+    let cli: Vec<str> = []
+    if s.buffer.is_some() { cli.push("`isocast replay stop`") }
+    for b in s.extra_buffers { cli.push("`isocast replay stop --canvas ${b.canvas}`") }
+    if cli.is_empty() { return "`isocast replay stop`, or call `replay_stop`" }
+    "${std.text.join(cli, " and ")}, or call `replay_stop`"
+}
+
+priv fn sync_replay_flags(mut s: Server) {
+    let mask = 0u16
+    let names: Vec<str> = []
+    if s.buffer.is_some() {
+        mask |= 1u16
+        names.push("main")
+    }
+    let setup = s.ctl.setup
+    s.extra_buffers.retain { b => canvas_bit_for(setup, b.canvas) != 0u16 }
+    for b in mut s.extra_buffers {
+        let .Some(ci) = canvas_index_for(setup, b.canvas) else { continue }
+        let bit = canvas_bit(ci)
+        b.canvas_idx = ci.to_u8()
+        b.canvas_bit = bit
+        mask |= bit
+        names.push(b.canvas.clone())
+    }
+    s.demand.replay_mask = mask
+    s.demand.replaying = mask != 0u16
+    s.ctl.replay_canvases = names
+    sync_stream_audio_demand(mut s)
+    invalidate_stale_stream_headers(mut s)
+}
+
+priv fn add_replay_audio_needs(s: Server, mut list: [StreamAudioNeed; 16], mut len: u8, mut active_bits: u16) {
+    if s.buffer is .Some(buf) {
+        let kbps = if buf.audio_kbps > 0 { buf.audio_kbps }
+            else { effective_aac_kbps(s.cfg.os, s.ctl.setup.stream.audio_bitrate_kbps).to_u16() }
+        add_stream_audio_need(mut list, mut len, 0u8, kbps, false, true)
+        active_bits |= 1u16
+    } else if s.demand.replaying && s.demand.replay_mask == 0u16 {
+        let kbps = effective_aac_kbps(s.cfg.os, s.ctl.setup.stream.audio_bitrate_kbps).to_u16()
+        add_stream_audio_need(mut list, mut len, 0u8, kbps, false, true)
+        active_bits |= 1u16
+    }
+    for buf in s.extra_buffers {
+        let .Some(ci) = canvas_index_for(s.ctl.setup, buf.canvas) else { continue }
+        let kbps = if buf.audio_kbps > 0 { buf.audio_kbps }
+            else { effective_aac_kbps(s.cfg.os, 160u64).to_u16() }
+        add_stream_audio_need(mut list, mut len, ci.to_u8(), kbps, false, true)
+        active_bits |= canvas_bit(ci)
+    }
+}
+
+/// `(width, height, fps, video_kbps, audio_kbps, keyint_sec)` for a canvas's
+/// replay buffer, matching Rust `replay::canvas_encoder_spec`.
+priv fn canvas_replay_spec(setup: isocast.proto.Setup, canvas: str) -> Option<(u32, u32, u32, u32, u64, u32)> {
+    if canvas == "main" {
+        let (w, h, vkbps) = replay_video_spec(setup)
+        let akbps = if isocast.proto.get(setup.raw, "stream").is_object() { setup.stream.audio_bitrate_kbps } else { 160u64 }
+        let keyint = std.num.max(1u32, setup.stream.keyint_sec)
+        return .Some((w, h, setup.canvas.fps, vkbps, akbps, keyint))
+    }
+    let idx = setup.canvases.find_index { c => c.id == canvas } ?? return .None
+    let c = setup.canvases[idx]
+    let fps = if c.fps > 0 { isocast.control.output_record_fps(c.fps, setup.canvas.fps) } else { setup.canvas.fps }
+    if c.stream.is_object() {
+        let st = isocast.proto.stream(c.stream, c)
+        return .Some((st.width, st.height, setup.canvas.fps, st.video_bitrate_kbps.to_u32(), st.audio_bitrate_kbps, std.num.max(1u32, st.keyint_sec)))
+    }
+    let w = if c.recording.is_object() { isocast.proto.dimension(c.recording, "width", c.width) } else { c.width }
+    let h = if c.recording.is_object() { isocast.proto.dimension(c.recording, "height", c.height) } else { c.height }
+    let vkbps = replay_video_bitrate_kbps(setup, w, h, fps)
+    .Some((w, h, setup.canvas.fps, vkbps, 160u64, 2u32))
+}
+
+priv fn canvas_replay_video_config(setup: isocast.proto.Setup, c: isocast.proto.Canvas, rate: mediatime.Rate) -> codec.VideoConfig {
+    if c.stream.is_object() {
+        let st = isocast.proto.stream(c.stream, c)
+        let cfg = codec.VideoConfig.h264(st.width, st.height, rate)
+        cfg.control = stream_control(st)
+        cfg.keyint = std.num.max(1u32, st.keyint_sec) * setup.canvas.fps
+        cfg.latency = .UltraLow
+        return cfg
+    }
+    let w = if c.recording.is_object() { isocast.proto.dimension(c.recording, "width", c.width) } else { c.width }
+    let h = if c.recording.is_object() { isocast.proto.dimension(c.recording, "height", c.height) } else { c.height }
+    let fps = if c.fps > 0 { isocast.control.output_record_fps(c.fps, setup.canvas.fps) } else { setup.canvas.fps }
+    let vkbps = replay_video_bitrate_kbps(setup, w, h, fps)
+    let cfg = codec.VideoConfig.h264(w, h, rate)
+    cfg.control = .Vbr { target_kbps: vkbps, max_kbps: vkbps }
+    cfg.keyint = 2u32 * setup.canvas.fps
+    cfg.latency = .UltraLow
+    cfg
+}
+
+priv fn sync_live_stream_configs(mut setup: isocast.proto.Setup, next: isocast.proto.Setup) {
+    setup.stream = next.stream.clone()
+    for i in 0..setup.canvases.len() {
+        if !is_primary_canvas(setup, i) { continue }
+        let cid = setup.canvases[i].id
+        if (next.canvases.find_index { c => c.id == cid }) is .Some(ni) {
+            setup.canvases[i].stream = next.canvases[ni].stream.clone()
+        }
+    }
+}
+
+priv fn mix_sig(h: u64, v: u64) -> u64 {
+    (h ^ v).wrapping_mul(0x100000001b3u64)
+}
+
+priv fn stream_spec_sig(w: u32, h: u32, vkbps: u64, keyint: u32, hevc: bool) -> u64 {
+    let s = 0xcbf29ce484222325u64
+    s = mix_sig(s, w.to_u64())
+    s = mix_sig(s, h.to_u64())
+    s = mix_sig(s, vkbps)
+    s = mix_sig(s, keyint.to_u64())
+    mix_sig(s, if hevc { 2u64 } else { 1u64 })
+}
+
+priv fn track_video_sig(setup: isocast.proto.Setup, track: u64) -> u64 {
+    if track == 0 {
+        if isocast.proto.get(setup.raw, "stream").is_object() {
+            let st = setup.stream
+            return stream_spec_sig(st.width, st.height, st.video_bitrate_kbps, std.num.max(1u32, st.keyint_sec), stream_hevc(setup))
+        }
+        let (rw, rh, rk) = replay_video_spec(setup)
+        return stream_spec_sig(rw, rh, rk.to_u64(), std.num.max(1u32, setup.stream.keyint_sec), false)
+    }
+    let primaries = primary_canvases(setup)
+    for i in 0..primaries.len() {
+        let c = primaries[i]
+        let bt = if c.id == "vertical" { 1u64 } else { 2u64 + i }
+        if bt == track {
+            if canvas_replay_spec(setup, c.id) is .Some((w, h, _, vk, _, ki)) {
+                return stream_spec_sig(w, h, vk.to_u64(), ki, false)
+            }
+            return 0u64
+        }
+    }
+    for p in stream_extra_profiles(setup) {
+        if p.track == track {
+            return stream_spec_sig(p.spec.width, p.spec.height, p.spec.video_bitrate_kbps, std.num.max(1u32, p.spec.keyint_sec), false)
+        }
+    }
+    0u64
+}
+
+priv fn record_stream_header_sig(mut s: Server, track: u64) {
+    if track >= s.net.header_sigs.len() {
+        s.net.header_sigs.reserve(track + 1 - s.net.header_sigs.len())
+        while s.net.header_sigs.len() <= track { s.net.header_sigs.push(0u64) }
+    }
+    s.net.header_sigs[track] = track_video_sig(s.ctl.setup, track)
+}
+
+priv fn track_in_use(s: Server, track: u64) -> bool {
+    if (s.net.routes.any { r => !r.done && r.track == track }) { return true }
+    if track == 0 && (s.buffer.is_some() || s.link.is_some()) { return true }
+    if track == 1 && s.portrait.is_some() { return true }
+    s.extra_buffers.any { b => b.track == track }
+}
+
+/// Drop cached H.264/HEVC config headers for idle tracks whose configured
+/// video settings changed, so the next start waits for the reopened encoder's
+/// fresh SPS/PPS instead of sending a stale header.
+priv fn invalidate_stale_stream_headers(mut s: Server) {
+    for track in 0..s.net.headers.len() {
+        if s.net.headers[track].is_empty() || track_in_use(s, track) { continue }
+        let old_sig = if track < s.net.header_sigs.len() { s.net.header_sigs[track] } else { 0u64 }
+        let new_sig = track_video_sig(s.ctl.setup, track)
+        if old_sig != 0u64 && old_sig != new_sig {
+            s.net.headers[track] = []
+            if track < s.net.header_sigs.len() { s.net.header_sigs[track] = 0u64 }
+            if track == 0 { s.header = [] }
+            if track == 1 { s.portrait_header = [] }
+        }
+    }
+}
+
+priv fn note_startup_stream_open_failed(b: Bridge, track: u64, label: str, msg: str) needs { reactor.Reactor } {
+    let wanted = b.desired.with { v => v.stream_tracks }
+    if track < 64 && (wanted & (1u64 << track)) != 0u64 {
+        let bit = 1u64 << track
+        let _ = b.stream_fail_latch.fetch_or(bit, .AcqRel)
+        let _ = b.stream_failed.fetch_or(bit, .AcqRel)
+    }
+    warning_notice(b, "stream ($label): could not open encoder: $msg")
+}
+
+priv fn open_extra_stream_encoders(b: Bridge, setup: isocast.proto.Setup, rate: mediatime.Rate,
+    software: bool, mut route: Router, mut encs: Vec<Encoder>, mut extra: Vec<View>, mut log: str)
+    needs { Host, codec.VideoEncoder, Codecs, Surfaces, reactor.Reactor } {
+    for i in 0..setup.canvases.len() {
+        if 2u64 + i >= MAX_STREAM_TRACK { continue }
+        let c = setup.canvases[i]
+        if !c.stream.is_object() || !isocast.proto.flag(c.stream, "enabled", true) { continue }
+        let st = isocast.proto.stream(c.stream, c)
+        let config = codec.VideoConfig.h264(st.width, st.height, rate)
+        config.control = stream_control(st)
+        config.keyint = std.num.max(1u32, st.keyint_sec) * setup.canvas.fps
+        config.latency = .UltraLow
+        let primary_vert = c.id == "vertical" && is_primary_canvas(setup, i)
+        let sink_id = if primary_vert { PORTRAIT } else { WARM + 2u64 * i }
+        let track = if primary_vert { 1u64 } else { 2u64 + i }
+        let key = codec.VideoKey { config: config.clone(), source: sink_id, privacy_domain: 1, allow_sharing: true, allow_abr_sharing: false }
+        let opened = try {
+            let sid = route.hub.subscribe(key, sink_id, 1) ?? fail fault("canvas stream subscription")
+            let joined = route.hub.subscribe(key, WARM + 2u64 * i + 1, 1) ?? {
+                let _ = route.hub.unsubscribe(sink_id)
+                fail fault("canvas replay warmup")
+            }
+            match try encoder_at(config, sid, sink_bank(sink_id), true, software) {
+                .Ok(e) => {
+                    encs.push_linear(move e)
+                    extra.push(View { width: st.width, height: st.height, canvas: c.id.clone(), stream: true })
+                    log.push("h264 stream session $sid ${st.width}x${st.height} at ${st.video_bitrate_kbps} kb/s\n")
+                    if sid == joined { log.push("the recording's warm encoder shares the program encoder (${st.width}x${st.height} at ${st.video_bitrate_kbps} kb/s)\n") }
+                },
+                .Err(e) => {
+                    let _ = route.hub.unsubscribe(sink_id)
+                    let _ = route.hub.unsubscribe(WARM + 2u64 * i + 1)
+                    fail e
+                },
+            }
+        }
+        if opened is .Err(e) {
+            let label = if c.id.is_empty() { "main" } else { c.id }
+            note_startup_stream_open_failed(b, track, label, e.message)
+        }
+    }
+}
+
+priv fn find_encoder_bank(encs: Vec<Encoder>, bank: u16) -> Option<(u64, u64, bool)> {
+    let v_idx = 0u64
+    for i in 0..encs.len() {
+        if encs[i].bank == bank { return .Some((i, v_idx, encs[i].iso)) }
+        if encs[i].iso { v_idx += 1 }
+    }
+    .None
+}
+
+priv fn has_encoder_bank(encs: Vec<Encoder>, bank: u16) -> bool {
+    find_encoder_bank(encs, bank).is_some()
+}
+
+priv fn encoder_session_matches(encs: Vec<Encoder>, session: u64, cfg: codec.VideoConfig) -> bool {
+    for e in encs {
+        if e.session == session { return e.config == cfg }
+    }
+    false
+}
+
+priv fn encoder_bank_matches(encs: Vec<Encoder>, bank: u16, cfg: codec.VideoConfig) -> bool {
+    for e in encs {
+        if e.bank == bank { return e.config == cfg }
+    }
+    false
+}
+
+priv fn remove_encoder_bank(b: Bridge, mut gpu: compositor.Engine, mut route: Router,
+    mut encs: Vec<Encoder>, mut views: Vec<View>, bank: u16, sink_id: u64, warm_sink: Option<u64>, mut wait_us: u64)
+    needs { Host, compositor.Compositor, codec.VideoEncoder, Codecs, Surfaces, reactor.Reactor } fails { Fault } {
+    let .Some((e_idx, v_idx, is_iso)) = find_encoder_bank(encs, bank) else { return }
+    finish_one(mut gpu, mut encs[e_idx], .Drain, mut wait_us)?
+    collect(b, mut route, mut encs[e_idx], encs[e_idx].pool.live() > 0)?
+    let _ = route.hub.unsubscribe(sink_id)
+    if warm_sink is .Some(ws) { let _ = route.hub.unsubscribe(ws) }
+    dispatch(b, mut route)?
+    let tail = Vec.new_linear<Encoder>()
+    defer close_outputs(move tail)
+    let _ = take_and_close_encoder(mut encs, e_idx, mut tail)
+    while !tail.is_empty() {
+        let last = tail.len() - 1
+        if tail.try_remove(last) is .Some(item) { encs.push_linear(move item) }
+    }
+    if is_iso && v_idx < views.len() { let _ = views.try_remove(v_idx) }
+}
+
+priv fn record_dynamic_open_failure(b: Bridge, label: str, msg: str,
+    want_rep: bool, rep_bit: u16, want_str: bool, track: u64) needs { reactor.Reactor } {
+    if want_rep && rep_bit != 0u16 {
+        let _ = b.replay_fail_latch.fetch_or(rep_bit, .AcqRel)
+        let _ = b.replay_failed.fetch_or(rep_bit, .AcqRel)
+        warning_notice(b, "replay ($label): could not open encoder: $msg")
+    }
+    if want_str && track < 64 {
+        let sbit = 1u64 << track
+        let _ = b.stream_fail_latch.fetch_or(sbit, .AcqRel)
+        let _ = b.stream_failed.fetch_or(sbit, .AcqRel)
+        warning_notice(b, "stream ($label): could not open encoder: $msg")
+    }
+}
+
+/// Open, refresh (when idle and config changed), or close (when unused) any
+/// `STREAM`, extra-canvas replay, or `--only` disabled-destination H.264
+/// encoder after `open_outputs` ran. A failed open sets its bit in
+/// `b.replay_failed` / `b.stream_failed` and warns without aborting a running
+/// recording or unrelated stream.
+priv fn ensure_dynamic_live_encoders(b: Bridge, setup: isocast.proto.Setup, d: Demand, previous: Demand,
+    rate: mediatime.Rate, require_hw: bool, enc_caps: Option<codec.Capabilities>,
+    mut gpu: compositor.Engine, mut route: Router, mut encs: Vec<Encoder>, mut views: Vec<View>, mut wait_us: u64)
+    needs { Host, compositor.Compositor, codec.VideoEncoder, Codecs, Surfaces, reactor.Reactor } fails { Fault } {
+    let software = if enc_caps is .Some(hw) { hw.video.is_empty() && !require_hw }
+        else { !encs.is_empty() && encs[0].software }
+    let cur_rep = if d.replay_mask != 0u16 { d.replay_mask } else if d.replaying { 1u16 } else { 0u16 }
+    // Clear failure latches once the server drops demand for that output.
+    let r_latch = b.replay_fail_latch.load(.Acquire) & cur_rep
+    b.replay_fail_latch.store(r_latch, .Release)
+    let s_latch = b.stream_fail_latch.load(.Acquire) & d.stream_tracks
+    b.stream_fail_latch.store(s_latch, .Release)
+
+    // 1. Main STREAM encoder (track 0).
+    let want_main_rep = main_replaying(d)
+    let want_main_str = (d.stream_tracks & 1u64) != 0u64
+    let want_main_any = want_main_rep || main_streaming(d)
+    let prev_main_any = main_replaying(previous) || main_streaming(previous)
+    let main_cfg = video_config(setup, true, rate)
+    let keep_main_warm = setup.stream.enabled ||
+        isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "replay").is_object()
+    if route.stream != 0 {
+        let close_idle = !want_main_any && !keep_main_warm
+        let close_stale = want_main_any && !prev_main_any && !encoder_session_matches(encs, route.stream, main_cfg)
+        if close_idle || close_stale {
+            if route.stream == 1u64 {
+                let _ = route.hub.unsubscribe(STREAM)
+                dispatch(b, mut route)?
+            } else {
+                remove_encoder_bank(b, mut gpu, mut route, mut encs, mut views, sink_bank(STREAM), STREAM, .None, mut wait_us)?
+            }
+            route.stream = 0
+        }
+    }
+    let try_main_rep = want_main_rep && (r_latch & 1u16) == 0u16
+    let try_main_str = want_main_str && (s_latch & 1u64) == 0u64
+    if (try_main_rep || try_main_str) && route.stream == 0 {
+        let opened = try {
+            let sid = subscribe(mut route, main_cfg, STREAM)?
+            if sid != 1u64 && !has_encoder_bank(encs, sink_bank(STREAM)) {
+                match try encoder_at(main_cfg, sid, sink_bank(STREAM), false, software) {
+                    .Ok(enc) => encs.push_linear(move enc),
+                    .Err(e) => {
+                        let _ = route.hub.unsubscribe(STREAM)
+                        fail e
+                    },
+                }
+            }
+            route.stream = sid
+            dispatch(b, mut route)?
+        }
+        if opened is .Err(e) {
+            record_dynamic_open_failure(b, "main", e.message, try_main_rep, 1u16, try_main_str, 0u64)
+        }
+    }
+
+    // 2. Primary extra-canvas stream / replay encoders.
+    let primaries = primary_canvases(setup)
+    for i in 0..primaries.len() {
+        let c = primaries[i]
+        let bit = canvas_bit_for(setup, c.id)
+        let track = if c.id == "vertical" { 1u64 } else { 2u64 + i }
+        if track >= MAX_STREAM_TRACK { continue }
+        let want_rep = bit != 0u16 && (d.replay_mask & bit) != 0u16
+        let want_str = (d.stream_tracks & (1u64 << track)) != 0u64
+        let want_legacy = d.portrait && d.stream_tracks == 0u64 && track == 1u64
+        let want_any = want_rep || want_str || want_legacy
+        let prev_any = (bit != 0u16 && (previous.replay_mask & bit) != 0u16) ||
+            (previous.stream_tracks & (1u64 << track)) != 0u64 ||
+            (previous.portrait && previous.stream_tracks == 0u64 && track == 1u64)
+        let sink_id = if c.id == "vertical" { PORTRAIT } else { WARM + 2u64 * i }
+        let warm_id = WARM + 2u64 * i + 1u64
+        let bank = sink_bank(sink_id)
+        let cfg = canvas_replay_video_config(setup, c, rate)
+        if has_encoder_bank(encs, bank) {
+            let keep_warm = extra_canvas_base_stream_enabled(c)
+            let close_idle = !want_any && !keep_warm
+            let close_stale = want_any && !prev_any && !encoder_bank_matches(encs, bank, cfg)
+            if close_idle || close_stale {
+                remove_encoder_bank(b, mut gpu, mut route, mut encs, mut views, bank, sink_id, .Some(warm_id), mut wait_us)?
+            } else {
+                continue
+            }
+        }
+        let try_rep = want_rep && (r_latch & bit) == 0u16
+        let try_str = want_str && (s_latch & (1u64 << track)) == 0u64
+        if !try_rep && !try_str { continue }
+        let key = codec.VideoKey { config: cfg.clone(), source: sink_id, privacy_domain: 1, allow_sharing: true, allow_abr_sharing: false }
+        let opened = try {
+            let sid = route.hub.subscribe(key, sink_id, 1) ?? fail fault("canvas stream subscription")
+            match try encoder_at(cfg, sid, bank, true, software) {
+                .Ok(enc) => {
+                    encs.push_linear(move enc)
+                    views.push(View { width: cfg.width, height: cfg.height, canvas: c.id.clone(), stream: true })
+                    route.canvas_count = std.num.max(route.canvas_count, i + 1u64)
+                },
+                .Err(e) => {
+                    let _ = route.hub.unsubscribe(sink_id)
+                    fail e
+                },
+            }
+            dispatch(b, mut route)?
+        }
+        if opened is .Err(e) {
+            record_dynamic_open_failure(b, c.id, e.message, try_rep, bit, try_str, track)
+        }
+    }
+
+    // 3. Extra-video-profile stream destination encoders.
+    let profiles = stream_extra_profiles(setup)
+    for p in profiles {
+        if p.track >= MAX_STREAM_TRACK { continue }
+        let tbit = 1u64 << p.track
+        let want_str = (d.stream_tracks & tbit) != 0u64
+        let prev_str = (previous.stream_tracks & tbit) != 0u64
+        let sink_id = WARM + 2u64 * p.slot_index
+        let warm_id = sink_id + 1u64
+        let bank = sink_bank(sink_id)
+        let cfg = codec.VideoConfig.h264(p.spec.width, p.spec.height, rate)
+        cfg.control = stream_control(p.spec)
+        cfg.keyint = std.num.max(1u32, p.spec.keyint_sec) * setup.canvas.fps
+        cfg.latency = .UltraLow
+        let cid = if p.canvas == "main" { "" } else { p.canvas.clone() }
+        if find_encoder_bank(encs, bank) is .Some((_, v_idx, is_iso)) {
+            let same_canvas = is_iso && v_idx < views.len() && views[v_idx].canvas == cid
+            let close_idle = !want_str && !p.spec.enabled
+            let close_stale = want_str && !prev_str && (!encoder_bank_matches(encs, bank, cfg) || !same_canvas)
+            if close_idle || close_stale {
+                remove_encoder_bank(b, mut gpu, mut route, mut encs, mut views, bank, sink_id, .Some(warm_id), mut wait_us)?
+            } else {
+                continue
+            }
+        }
+        if !want_str || (s_latch & tbit) != 0u64 { continue }
+        let key = codec.VideoKey { config: cfg.clone(), source: sink_id, privacy_domain: 1, allow_sharing: true, allow_abr_sharing: false }
+        let opened = try {
+            let sid = route.hub.subscribe(key, sink_id, 1) ?? fail fault("canvas stream subscription")
+            match try encoder_at(cfg, sid, bank, true, software) {
+                .Ok(enc) => {
+                    encs.push_linear(move enc)
+                    views.push(View { width: cfg.width, height: cfg.height, canvas: cid, stream: true })
+                    route.canvas_count = std.num.max(route.canvas_count, p.slot_index + 1u64)
+                },
+                .Err(e) => {
+                    let _ = route.hub.unsubscribe(sink_id)
+                    fail e
+                },
+            }
+            dispatch(b, mut route)?
+        }
+        if opened is .Err(e) {
+            record_dynamic_open_failure(b, "${p.canvas}:${p.dest_id}", e.message, false, 0u16, true, p.track)
+        }
+    }
+}
+
+/// Align each newly started replay buffer's audio timeline to its own video
+/// encoder's `next_pts` without disturbing any already-running stream or
+/// sibling canvas replay buffer.
+priv fn sync_replay_audio_shifts(b: Bridge, setup: isocast.proto.Setup, d: Demand, previous: Demand,
+    encs: Vec<Encoder>, mut route: Router, broadcast_frames: u64, fps: u32) {
+    let cur_mask = if d.replay_mask != 0u16 { d.replay_mask } else if d.replaying { 1u16 } else { 0u16 }
+    let prev_mask = if previous.replay_mask != 0u16 { previous.replay_mask } else if previous.replaying { 1u16 } else { 0u16 }
+    if cur_mask == 0u16 { return }
+    let added = cur_mask & (0xffffu16 ^ prev_mask)
+    let cur_shifts = b.replay_shifts.with { arr => arr }
+    let audio_now = (samples(broadcast_frames, fps) * 2940).to_i64()
+    let main_gen = d.replay_gen[0]
+    let main_need = (cur_mask & 1u16) != 0u16 && ((added & 1u16) != 0u16 || (main_gen != 0u32 && cur_shifts[0].0 != main_gen))
+    if main_need {
+        for enc in encs {
+            if enc.session != route.stream { continue }
+            if prev_mask == 0u16 && !d.live && !d.portrait_live {
+                route.audio_shift = enc.next_pts - audio_now
+                b.replay_shifts.with { mut arr => arr[0] = (main_gen, 0i64) }
+            } else {
+                let delta = enc.next_pts - audio_now - route.audio_shift
+                b.replay_shifts.with { mut arr => arr[0] = (main_gen, delta) }
+            }
+            break
+        }
+    }
+    let primaries = primary_canvases(setup)
+    for i in 0..primaries.len() {
+        let c = primaries[i]
+        let .Some(ci) = canvas_index_for(setup, c.id) else { continue }
+        if ci >= 9 { continue }
+        let bit = canvas_bit(ci)
+        let gen = d.replay_gen[ci]
+        let need = (cur_mask & bit) != 0u16 && ((added & bit) != 0u16 || (gen != 0u32 && cur_shifts[ci].0 != gen))
+        if !need { continue }
+        let sink_id = if c.id == "vertical" { PORTRAIT } else { WARM + 2u64 * i }
+        let bank = sink_bank(sink_id)
+        for enc in encs {
+            if enc.bank != bank { continue }
+            let delta = enc.next_pts - audio_now - route.audio_shift
+            b.replay_shifts.with { mut arr => arr[ci] = (gen, delta) }
+            break
+        }
+    }
+}
+
+priv fn fail_stream_video_routes(mut s: Server, track_mask: u64) {
+    if track_mask == 0u64 { return }
+    let msg = "could not open video encoder for this destination"
+    for d in mut s.net.routes {
+        if d.done || d.track >= 64 || (track_mask & (1u64 << d.track)) == 0u64 { continue }
+        d.audio_failed = true
+        d.stop = true
+        d.state = "failed"
+        d.last_error = msg.clone()
+        if d.up.take() is .Some(u) {
+            u.failed = true
+            u.error = msg.clone()
+            d.up = .Some(u)
+        }
+    }
+    if (track_mask & 2u64) != 0u64 && s.portrait.is_some() {
+        s.demand.portrait = false
+        s.demand.portrait_live = false
+        if s.portrait.take() is .Some(u) {
+            u.failed = true
+            s.portrait = .Some(u)
+        }
+    }
+    s.demand.stream_tracks &= 0xffff_ffff_ffff_ffffu64 ^ track_mask
+    sync_stream_audio_demand(mut s)
+}
+
+priv fn fail_replay_audio_buffers(mut s: Server, canvas_mask: u16, kbps: u16) {
+    let dropped: Vec<str> = []
+    if (canvas_mask & 1u16) != 0u16 && s.buffer is .Some(buf) {
+        let mk = if buf.audio_kbps > 0 { buf.audio_kbps }
+            else { effective_aac_kbps(s.cfg.os, s.ctl.setup.stream.audio_bitrate_kbps).to_u16() }
+        if mk == kbps {
+            s.buffer = .None
+            dropped.push("main")
+        }
+    }
+    s.extra_buffers.retain { buf =>
+        if (canvas_mask & buf.canvas_bit) != 0u16 && buf.audio_kbps == kbps {
+            dropped.push(buf.canvas.clone())
+            false
+        } else { true }
+    }
+    if dropped.is_empty() { return }
+    sync_replay_flags(mut s)
+    for cid in dropped {
+        let out = isocast.control.Outcome { reply: .Immediate("") }
+        let msg = "replay ($cid): AAC encoder at $kbps kb/s unavailable; replay buffer stopped"
+        isocast.control.emit(s.ctl, mut out, "warning", isocast.proto.object([("message", isocast.proto.string(msg))]))
+        queue_events(mut s, out.events)
+        emit_replay_status(mut s, build_canvas_replay_status(s, cid))
+    }
+}
+
+priv fn sync_server_replay_shifts(mut s: Server, b: Bridge) {
+    let sfailed = b.stream_failed.swap(0u64, .AcqRel)
+    if sfailed != 0u64 { fail_stream_video_routes(mut s, sfailed) }
+    let failed = b.replay_failed.swap(0u16, .AcqRel)
+    if failed != 0u16 {
+        if (failed & 1u16) != 0u16 && s.buffer.is_some() {
+            s.buffer = .None
+            sync_replay_flags(mut s)
+            emit_replay_status(mut s, build_canvas_replay_status(s, "main"))
+        }
+        let dropped: Vec<str> = []
+        s.extra_buffers.retain { buf =>
+            if (failed & buf.canvas_bit) != 0u16 { dropped.push(buf.canvas.clone()); false } else { true }
+        }
+        if !dropped.is_empty() {
+            sync_replay_flags(mut s)
+            for cid in dropped { emit_replay_status(mut s, build_canvas_replay_status(s, cid)) }
+        }
+    }
+    if s.buffer.is_none() && s.extra_buffers.is_empty() { return }
+    let shifts = b.replay_shifts.with { arr => arr }
+    if s.buffer.take() is .Some(buf) {
+        if buf.shift_gen == 0u32 || shifts[0].0 == buf.shift_gen {
+            buf.audio_shift = shifts[0].1
+            buf.shift_ready = true
+        }
+        s.buffer = .Some(buf)
+    }
+    for buf in mut s.extra_buffers {
+        let ci = buf.canvas_idx.to_u64()
+        if ci < 9 && (buf.shift_gen == 0u32 || shifts[ci].0 == buf.shift_gen) {
+            buf.audio_shift = shifts[ci].1
+            buf.shift_ready = true
+        }
+    }
+}
+
+priv fn admit_replay_sample(mut s: Server, item: Sample, bytes: [u8]) {
+    if !s.demand.replaying && s.buffer.is_none() && s.extra_buffers.is_empty() { return }
+    if item.config {
+        if item.audio { return }
+        let track = if item.portrait { item.output } else { 0u64 }
+        if track == 0 {
+            if s.buffer.take() is .Some(buf) { buf.header = bytes.to_vec(); s.buffer = .Some(buf) }
+        } else {
+            for buf in mut s.extra_buffers {
+                if buf.track == track { buf.header = bytes.to_vec() }
+            }
+        }
+        return
+    }
+    if item.archive || item.epoch < s.demand.epoch { return }
+    if s.buffer.take() is .Some(buf) {
+        let m_kbps = if buf.audio_kbps > 0 { buf.audio_kbps.to_u64() }
+            else { effective_aac_kbps(s.cfg.os, s.ctl.setup.stream.audio_bitrate_kbps) }
+        let ok = if item.audio {
+            buf.shift_ready && (item.audio_canvas_mask & 1u16) != 0u16 && item.audio_bitrate_kbps.to_u64() == m_kbps
+        } else { !item.portrait }
+        if ok {
+            let shifted = if item.audio && buf.audio_shift != 0 { Sample { pts: item.pts + buf.audio_shift, ..item } } else { item }
+            let fps = if buf.fps > 0 { buf.fps } else { s.ctl.setup.canvas.fps }
+            buffer_packet(mut buf, shifted, bytes, fps)
+        }
+        s.buffer = .Some(buf)
+    }
+    for buf in mut s.extra_buffers {
+        let ok = if item.audio {
+            buf.shift_ready && (item.audio_canvas_mask & buf.canvas_bit) != 0u16 && item.audio_bitrate_kbps == buf.audio_kbps
+        } else {
+            item.portrait && item.output == buf.track
+        }
+        if ok {
+            let shifted = if item.audio && buf.audio_shift != 0 { Sample { pts: item.pts + buf.audio_shift, ..item } } else { item }
+            let fps = if buf.fps > 0 { buf.fps } else { s.ctl.setup.canvas.fps }
+            buffer_packet(mut buf, shifted, bytes, fps)
+        }
+    }
+}
+
+priv fn replay_no_canvas(canvas: str) -> isocast.proto.RpcError {
+    if canvas == "vertical" {
+        return wrong_state("canvas: the live setup has no vertical canvas; add one with the patch {\"vertical\": {}}, then start its replay buffer")
+    }
+    wrong_state("canvas: unknown canvas \"$canvas\"")
+}
+
+priv fn replay_header_for(s: Server, buf: Buffer) -> Vec<u8> {
+    if !buf.header.is_empty() { return buf.header.clone() }
+    if buf.track == 0 { return s.header.clone() }
+    if buf.track < s.net.headers.len() && !s.net.headers[buf.track].is_empty() {
+        return s.net.headers[buf.track].clone()
+    }
+    if buf.track == 1 { return s.portrait_header.clone() }
+    []
+}
+
+priv fn take_replay_buffer(mut s: Server, canvas: str) -> Option<Buffer> {
+    if canvas == "main" { return s.buffer.take() }
+    let idx = s.extra_buffers.find_index { b => b.canvas == canvas } ?? return .None
+    s.extra_buffers.try_remove(idx)
+}
+
+priv fn put_replay_buffer(mut s: Server, move buf: Buffer) {
+    if buf.canvas == "main" { s.buffer = .Some(move buf); return }
+    s.extra_buffers.push(move buf)
+}
+
+priv fn build_canvas_replay_status(s: Server, canvas_id: str) -> std.json.Value {
+    // Rust uses the profile's shared `recording.replay` settings for every canvas.
+    let replay_cfg = isocast.proto.get(isocast.proto.get(s.ctl.setup.raw, "recording"), "replay")
+    let cfg_seconds = isocast.proto.number(replay_cfg, "seconds", 30)
+    let cfg_mb = isocast.proto.number(replay_cfg, "max_memory_mb", 1024)
+    let cfg_max_bytes = cfg_mb * 1048576u64
+    let on = false
+    let bytes = 0u64
+    let saves = 0u64
+    let seconds = cfg_seconds
+    let limit = cfg_max_bytes
+    let limited = false
+    let buffered = 0.0
+    let since_ms = 0u64
+    let prog_missed = 0u64
+    let last_saved = std.json.Value.Null
+    let w = 0u32
+    let h = 0u32
+    let fps = 0u32
+    let vkbps = 0u64
+    let keyint = 0u32
+    let track = 0u64
+    if canvas_id == "main" {
+        if s.demand.replaying && s.buffer is .Some(buf) {
+            on = true
+            bytes = buf.ring.bytes_used()
+            saves = buf.saves
+            seconds = buf.seconds
+            limit = buf.max_bytes
+            limited = buf.memory_limited
+            buffered = buf.ring.duration_ticks().to_f64() / mediatime.TICKS_PER_SEC.to_f64()
+            since_ms = buf.since_ms
+            prog_missed = s.metrics.shed.saturating_sub(buf.start_shed)
+            last_saved = buf.last_saved.clone()
+            let (rw, rh, rk) = replay_video_spec(s.ctl.setup)
+            w = if buf.width > 0 { buf.width } else if rw > 0 { rw } else { s.ctl.setup.canvas.width }
+            h = if buf.height > 0 { buf.height } else if rh > 0 { rh } else { s.ctl.setup.canvas.height }
+            fps = if buf.fps > 0 { buf.fps } else { s.ctl.setup.canvas.fps }
+            vkbps = if buf.video_kbps > 0 { buf.video_kbps.to_u64() } else { rk.to_u64() }
+            keyint = if buf.keyint_sec > 0 { buf.keyint_sec } else { s.ctl.setup.stream.keyint_sec }
+        }
+    } else if (s.extra_buffers.find_index { b => b.canvas == canvas_id }) is .Some(idx) {
+        let buf = s.extra_buffers[idx]
+        on = true
+        bytes = buf.ring.bytes_used()
+        saves = buf.saves
+        seconds = buf.seconds
+        limit = buf.max_bytes
+        limited = buf.memory_limited
+        buffered = buf.ring.duration_ticks().to_f64() / mediatime.TICKS_PER_SEC.to_f64()
+        since_ms = buf.since_ms
+        prog_missed = s.metrics.shed.saturating_sub(buf.start_shed)
+        last_saved = buf.last_saved.clone()
+        w = buf.width
+        h = buf.height
+        fps = buf.fps
+        vkbps = buf.video_kbps.to_u64()
+        keyint = buf.keyint_sec
+        track = buf.track
+    }
+    let shared = on && ((s.net.routes.any { r => !r.done && r.track == track }) ||
+        (canvas_id == "main" && s.link.is_some() && s.demand.broadcast) ||
+        (canvas_id == "vertical" && s.portrait.is_some()))
+    let out = std.json.object()
+    if canvas_id != "main" { out.push("canvas", isocast.proto.string(canvas_id)) }
+    out.push("state", isocast.proto.string(if on { "running" } else { "off" }))
+    out.push("seconds", isocast.proto.value(seconds))
+    out.push("buffered_seconds", isocast.proto.value(if on { buffered } else { 0.0 }))
+    out.push("memory_bytes", isocast.proto.value(if on { bytes } else { 0u64 }))
+    out.push("max_memory_bytes", isocast.proto.value(limit))
+    out.push("memory_limited", isocast.proto.value(on && limited))
+    out.push("width", isocast.proto.value(w))
+    out.push("height", isocast.proto.value(h))
+    out.push("fps", isocast.proto.value(fps))
+    out.push("video_kbps", isocast.proto.value(vkbps))
+    out.push("keyframe_interval_seconds", isocast.proto.value(keyint))
+    out.push("shared_encoder", isocast.proto.value(shared))
+    out.push("dropped_frames", isocast.proto.value(prog_missed))
+    out.push("program_missed_frames", isocast.proto.value(prog_missed))
+    out.push("saves", isocast.proto.value(saves))
+    if !last_saved.is_null() { out.push("last_saved", last_saved) }
+    if on && since_ms != 0 { out.push("since", isocast.proto.string(iso_timestamp(since_ms))) }
+    out.finish()
+}
+
+priv fn replay_rpc_canvas(mut s: Server, person: bool, name: str, p: std.json.Value) -> std.json.Value
+    needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    let canvas = isocast.proto.text(p, "canvas", "main")
+    let started_now = false
+    if name == "replay_start" {
+        if canvas != "main" && !safe_replay_canvas_id(canvas) {
+            fail isocast.proto.invalid("canvas: expected ASCII letters, digits, dashes or underscores (up to 64 bytes)")
+        }
+        let .Some((w, h, fps, vkbps, raw_akbps, keyint)) = canvas_replay_spec(s.ctl.setup, canvas) else {
+            fail replay_no_canvas(canvas)
+        }
+        if !replay_active_on(s, canvas) {
+            let .Some(ci) = canvas_index_for(s.ctl.setup, canvas) else { fail replay_no_canvas(canvas) }
+            let .Some(track) = canvas_base_track(s.ctl.setup, canvas) else { fail replay_no_canvas(canvas) }
+            if track >= MAX_STREAM_TRACK { fail wrong_state("replay: too many canvases for replay encoder slots") }
+            let akbps = effective_aac_kbps(s.cfg.os, raw_akbps).to_u16()
+            check_replay_session_budget(s, canvas, akbps)?
+            let cfg = isocast.proto.get(isocast.proto.get(s.ctl.setup.raw, "recording"), "replay")
+            let max_bytes = replay_bytes(cfg)?
+            let seconds = isocast.proto.number(p, "seconds", isocast.proto.number(cfg, "seconds", 30))
+            if seconds == 0 || seconds > 600 { fail isocast.proto.invalid("replay.seconds: choose 1..600") }
+            let span = seconds + keyint.to_u64() + 1
+            let rate = mediatime.Rate.new(48000, 1) ?? fail isocast.proto.invalid("replay: invalid clock")
+            let ring = replay.Ring.with_priming(replay.Config { max_duration_ticks: span.to_i64()*mediatime.TICKS_PER_SEC.to_i64(),
+                max_bytes, max_packets: 131072, max_gops: 1024, spill_threshold_bytes: .None }, 4096, rate)
+                ?? fail isocast.proto.invalid("replay: invalid budget")
+            let seed_hdr = if track == 0 { s.header.clone() }
+                else if track < s.net.headers.len() && !s.net.headers[track].is_empty() { s.net.headers[track].clone() }
+                else if track == 1 { s.portrait_header.clone() }
+                else { [] }
+            let next_gen = if ci < 9 {
+                let g = s.demand.replay_gen[ci].wrapping_add(1u32)
+                let nz = if g == 0u32 { 1u32 } else { g }
+                s.demand.replay_gen[ci] = nz
+                nz
+            } else { 0u32 }
+            let buf = Buffer {
+                canvas: canvas.clone(), canvas_idx: ci.to_u8(), canvas_bit: canvas_bit(ci),
+                track, audio_kbps: akbps, width: w, height: h, fps, video_kbps: vkbps, keyint_sec: keyint,
+                shift_gen: next_gen, shift_ready: next_gen == 0u32,
+                header: seed_hdr, ring, seconds, max_bytes, payload: Map.new<u64, Vec<u8>>(),
+                since_ms: Host.wall(), start_shed: s.metrics.shed,
+            }
+            put_replay_buffer(mut s, move buf)
+            sync_replay_flags(mut s)
+            s.engine_retry_at = 0
+            s.engine_retry_step = 0
+            s.engine_warned = ""
+            started_now = true
+        }
+    }
+    if name == "replay_save" {
+        if canvas != "main" && !safe_replay_canvas_id(canvas) {
+            fail isocast.proto.invalid("canvas: expected ASCII letters, digits, dashes or underscores (up to 64 bytes)")
+        }
+        if !replay_active_on(s, canvas) {
+            let label = if canvas == "main" { "replay buffer" } else if canvas == "vertical" { "the vertical replay buffer" } else { "canvas \"$canvas\"'s replay buffer" }
+            fail isocast.proto.invalid("$label isn't running")
+        }
+        let dir = s.ctl.setup.recording.folder.clone()
+        if dir.is_empty() {
+            fail isocast.proto.invalid("replay: missing recording folder or H.264 configuration")
+        }
+        let (canon_dir, pin) = match try open_replay_root_handle(mut s, person, dir) {
+            .Ok((c, root_dir)) => {
+                defer { mediaio.Storage.close_dir(move root_dir) ?? () }
+                let rp = mediaio.Storage.pin_dir(root_dir) ?? fail isocast.proto.invalid("replay: cannot pin folder")
+                (c, rp)
+            },
+            .Err(e) => {
+                if person && is_local_unlistable_dir(s, dir) is .Some(c) { (c, mediaio.DirPin.none()) }
+                else { fail e }
+            },
+        }
+        defer unpin_if_active(pin)
+        let .Some(buf) = take_replay_buffer(mut s, canvas) else { fail isocast.proto.invalid("replay buffer isn't running") }
+        let hdr = replay_header_for(s, buf)
+        let result = try save_replay(mut buf, hdr, s.ctl.setup, pin, canon_dir, person)
+        put_replay_buffer(mut s, move buf)
+        let saved = result?
+        emit_replay_saved(mut s, saved)
+        return saved
+    }
+    if name == "replay_stop" {
+        let taken = take_replay_buffer(mut s, canvas)
+        let was_on = taken.is_some()
+        let saves = if taken is .Some(buf) { buf.saves } else { 0u64 }
+        let last_saved = if taken is .Some(buf) { buf.last_saved.clone() } else { std.json.Value.Null }
+        sync_replay_flags(mut s)
+        let st = build_canvas_replay_status(s, canvas)
+        st = put_field(st, "saves", isocast.proto.value(saves))
+        if !last_saved.is_null() { st = put_field(st, "last_saved", last_saved) }
+        if was_on { emit_replay_status(mut s, st) }
+        return st
+    }
+    let st = build_canvas_replay_status(s, canvas)
+    if started_now { emit_replay_status(mut s, st) }
+    st
+}
+
+// --- Stream refusal, reconnect policy, and last_error (matching Rust) ---
+
+priv fn rtmp_error_info(e: rtmp.Error, was_live: bool) -> (bool, str) {
+    match e {
+        .BadName => (true, if was_live { "the server stopped the stream: NetStream.Publish.BadName" }
+            else { "the server refused to publish: NetStream.Publish.BadName; check the stream key" }),
+        .Refused => (true, if was_live { "the server refused the stream; check the stream key" }
+            else { "the server refused to publish; check the stream key" }),
+        .Codec => (false, "the server does not accept the stream's codec"),
+        .Version | .Handshake => (false, "RTMP handshake failed"),
+        .Timeout => (false, "the connection timed out"),
+        .Disconnected | .Truncated => (false, "the server closed the connection"),
+        .StreamId => (false, "the server returned an invalid RTMP stream id"),
+        _ => (false, "RTMP protocol error"),
+    }
+}
+
+priv fn note_uplink_rtmp_error(mut u: Uplink, e: rtmp.Error) {
+    u.failed = true
+    let (refused, msg) = rtmp_error_info(e, u.live_seen)
+    if refused { u.refused = true }
+    if u.error.is_empty() || refused { u.error = msg }
+}
+
+priv fn redact_stream_error(raw: str, key: [u8], service: str, server: str) -> str {
+    let out = raw.clone()
+    if !key.is_empty() {
+        if (try std.text.from_utf8_slice(key)) is .Ok(k) && !k.is_empty() && out.contains(k) {
+            out = out.replace(k, "<stream key>")
+        }
+    }
+    if isocast.proto.pasted_stream_key(service, server) is .Some(pk) && out.contains(pk) {
+        out = out.replace(pk, "<stream key>")
+    }
+    redact.scrub(out)
+}
+
+priv fn fail_route(mut d: Publish, now: u64, reason: str) {
+    if d.since != 0 { d.stats.outage_seconds += now.saturating_sub(d.since).to_f64()/1000.0 }
+    d.done = true
+    d.retry = 0
+    d.retry_at_us = 0
+    d.state = "failed"
+    if d.reason_code.is_empty() {
+        d.reason_code = if d.audio_failed { "encoder_failed" } else if d.stats.frames_sent > 0 { "disconnected" } else { "connect_failed" }
+    }
+    d.last_error = reason.clone()
+    d.key.wipe()
+}
+
+/// Apply Rust's `ReconnectState` and immediate pre-live refusal rules
+/// (`crates/isocast-engine/src/stream/mod.rs:1244-1330, 1435-1475`).
+priv fn retry_route_with(mut d: Publish, now: u64, refused: bool, stable: bool, raw_error: str, peer_active: bool)
+    needs { Host } {
+    let was_connected_live = d.live
+    d.live = false
+    bitrate_reset(mut d.rate)
+    d.stats.elapsed_seconds = now.saturating_sub(d.start).to_f64()/1000.0
+    if d.stop {
+        if d.since != 0 { d.stats.outage_seconds += now.saturating_sub(d.since).to_f64()/1000.0 }
+        d.done = true
+        d.retry = 0
+        d.retry_at_us = 0
+        let user_stop = !d.abort && !d.audio_failed
+        if user_stop {
+            d.state = "offline"
+            d.last_error = ""
+            d.reason_code = ""
+        } else {
+            d.state = "failed"
+            if d.reason_code.is_empty() {
+                d.reason_code = if d.audio_failed { "encoder_failed" } else if d.stats.frames_sent > 0 { "disconnected" } else { "connect_failed" }
+            }
+        }
+        d.key.wipe()
+        return
+    }
+    if was_connected_live {
+        if stable {
+            d.attempts = 0
+            d.refusals = 0
+            d.short_lived = 0
+            d.was_stable = true
+            d.unreachable = false
+            d.outage_started = 0
+        } else {
+            d.short_lived += 1
+        }
+        d.refusals = if refused { d.refusals + 1 } else { 0u64 }
+    } else if refused {
+        d.refusals += 1
+    } else {
+        d.unreachable = true
+        d.refusals = 0
+    }
+    let fallback = if raw_error.is_empty() {
+        if was_connected_live { "the connection dropped" } else { "failed to connect to the server" }
+    } else { raw_error.clone() }
+    let msg = if was_connected_live && !d.was_stable && !d.unreachable && d.short_lived >= 2 && !refused {
+        let secs = if d.live_at != 0 { now.saturating_sub(d.live_at) / 1000 } else { 0u64 }
+        "the connection dropped $secs s after the server accepted the stream: $fallback (a server that drops each stream it accepts is usually refusing the stream key; check the key, `isocast stream key set`, and stream.server)"
+    } else { fallback }
+    let error = redact_stream_error(msg, d.key.expose(), d.spec.service, d.spec.server)
+    // A refused key always fails at once before going live; a network error on
+    // the first connection is retried only while another destination is active.
+    if refused && d.reason_code.is_empty() { d.reason_code = "rejected" }
+    if !d.was_live && (refused || !peer_active) {
+        fail_route(mut d, now, error)
+        return
+    }
+    let policy = d.spec.reconnect
+    let limit = isocast.proto.get(policy, "max_retries").as_u64()
+    if !isocast.proto.flag(policy, "enabled", true) || limit == .Some(0u64) {
+        fail_route(mut d, now, "$error; not reconnecting (stream.reconnect is off)")
+        return
+    }
+    if d.outage_started == 0 { d.outage_started = now }
+    if refused {
+        let ref_limit = if limit is .Some(n) { std.num.min(n, SERVER_REFUSAL_MAX_ATTEMPTS) } else { SERVER_REFUSAL_MAX_ATTEMPTS }
+        if d.refusals >= ref_limit {
+            fail_route(mut d, now, "the server refused the stream ${d.refusals} times in a row: $error")
+            return
+        }
+    }
+    if limit is .Some(max) {
+        if d.attempts >= max {
+            fail_route(mut d, now, "gave up after ${d.attempts} attempts to reconnect (stream.reconnect.max_retries): $error")
+            return
+        }
+        if d.short_lived >= max {
+            fail_route(mut d, now, "gave up after the server dropped the stream ${d.short_lived} times in a row within 30 s of accepting it (stream.reconnect.max_retries): $error")
+            return
+        }
+    } else {
+        if now.saturating_sub(d.outage_started) >= STREAM_OUTAGE_LIMIT_MS {
+            fail_route(mut d, now, "gave up after 2 hours of continuous outage trying to reconnect: $error")
+            return
+        }
+        if !d.unreachable && d.short_lived >= DEFAULT_SHORT_LIVED_MAX {
+            fail_route(mut d, now, "gave up after the server dropped the stream ${d.short_lived} times in a row within 30 s of accepting it: $error")
+            return
+        }
+    }
+    if d.since == 0 { d.since = now }
+    let delay = if isocast.proto.get(policy, "delay_seconds").as_u64() is .Some(seconds) {
+        1000*std.num.clamp(seconds, 1u64, 300u64)
+    } else { std.num.min(30000u64, 500u64 << std.num.min(d.attempts, 6u64)) }
+    d.attempts += 1
+    d.retry = now+delay
+    d.retry_at_us = micros()+delay*1000
+    d.state = "reconnecting"
+    d.last_error = error
+}
+
+priv fn route_peer_active(routes: [Publish], index: u64) -> bool {
+    for j in 0..routes.len() {
+        if j == index { continue }
+        let r = routes[j]
+        if !r.done && !r.stop && (r.state == "live" || r.state == "connecting") { return true }
+    }
+    false
+}
+
+
+/// Recompute `(complete, active, live, reconnect)` and `s.demand` stream flags
+/// from `s.net.routes` after `finish_start_wait` may have failed orphaned
+/// pre-live `reconnecting` routes.
+priv fn sync_multistream_demand(mut s: Server) -> (bool, bool, bool, bool) {
+    let complete = true
+    let active = false
+    let live = false
+    let reconnect = false
+    let portrait = false
+    for d in s.net.routes {
+        if d.done { continue }
+        complete = false
+        if d.stop { continue }
+        active = true
+        if d.state == "reconnecting" { reconnect = true }
+        if d.track != 0 { portrait = true }
+        if d.live { live = true }
+    }
+    s.demand.live = live
+    s.demand.portrait = portrait
+    s.demand.portrait_live = portrait && live
+    s.demand.stream_tracks = active_stream_tracks(s.net.routes.view_of())
+    (complete, active, live, reconnect)
+}
+
+priv fn complete_start_wait(mut s: Server, w: StreamWait, now: u64) needs { Host } {
+    // Match Rust streams.rs:1153-1177: if nothing on any canvas is live or still
+    // connecting, fail any newly-started destination that only entered
+    // reconnecting while a sibling was connecting.
+    let any_active = s.net.routes.any { d => !d.done && (d.state == "live" || d.state == "connecting") }
+    if !any_active {
+        for d in mut s.net.routes {
+            if d.canvas == w.canvas && w.ids.contains(d.id) && !d.was_live && d.state == "reconnecting" {
+                let why = if !d.last_error.is_empty() { d.last_error.clone() } else { "could not connect to the stream server" }
+                fail_route(mut d, now, why)
+            }
+        }
+    }
+    let failed: Vec<str> = []
+    let notes: Vec<str> = []
+    let reasons: Vec<str> = []
+    let ended_count = 0u64
+    let seen_count = 0u64
+    for id in w.ids {
+        for d in s.net.routes {
+            if d.canvas != w.canvas || d.id != id { continue }
+            seen_count += 1
+            if d.state == "failed" || d.state == "offline" {
+                ended_count += 1
+                let why = if !d.last_error.is_empty() { d.last_error.clone() } else { "the stream stopped" }
+                reasons.push(if w.ids.len() == 1 { why } else { "${d.id}: $why" })
+            }
+            if d.state != "failed" { continue }
+            failed.push(d.id.clone())
+            let stripped = isocast.proto.strip_pasted_stream_key(d.spec.service, d.spec.server)
+            let safe = if (try stripped.split_once("?")) is .Ok(parts) { parts.before.clone() } else { stripped }
+            let address = if safe.contains("@") { "[private endpoint]" } else { safe.clone() }
+            let detail = if !d.last_error.is_empty() { " (${d.last_error})" } else { "" }
+            notes.push("${d.id}: failed to connect: $address$detail")
+            show_push_warning(mut s, "${d.id}: failed to connect", Host.wall())
+        }
+    }
+    let req_id = std.json.Value.parse(w.req_id_json) ?? .Null
+    if seen_count > 0 && ended_count == seen_count {
+        let msg = if reasons.len() == 1 { reasons[0].clone() }
+            else { "no destination went live: ${std.text.join(reasons, "; ")}" }
+        queue_deferred_error(mut s, w.client, req_id, "stream_start", .Null,
+            isocast.proto.RpcError { code: isocast.proto.FAILED, message: msg })
+        return
+    }
+    let base = silence_notes(s, publish_result(s))
+    let all_notes = isocast.proto.items(isocast.proto.get(base, "notes"))
+    for note in notes { all_notes.push(isocast.proto.string(note)) }
+    let reply = isocast.proto.merge_patch(base, isocast.proto.object([
+        ("failed", isocast.proto.value(failed)),
+        ("notes", isocast.proto.array(all_notes)),
+    ]))
+    queue_deferred_result(mut s, w.client, req_id, "stream_start", .Null, reply)
+}
+
+test "stream refusal fails immediately before live and caps post-publish BadName at 3" {
+    provide { Host.Disabled } {
+        let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"S","canvas":{"width":640,"height":360,"fps":30},"stream":{"service":"custom","server":"rtmp://127.0.0.1/live"}}"#)?
+        // 1. Pre-live refusal fails at once even with an active peer and redacts the key.
+        let d1 = Publish { id: "main", canvas: "main", track: 0, spec: setup.stream.clone(),
+            key: secrets.Secret.new(b"my_secret_key"), vod: false, start: 1000 }
+        retry_route_with(mut d1, 1500, true, false, "refused my_secret_key", true)
+        assert d1.done && d1.state == "failed"
+        assert !d1.last_error.contains("my_secret_key") && d1.last_error.contains("<stream key>")
+
+        // 2. Post-publish BadName retries twice and fails on the 3rd refusal.
+        let d2 = Publish { id: "main", canvas: "main", track: 0, spec: setup.stream.clone(),
+            key: secrets.Secret.new(b"k"), vod: false, start: 1000 }
+        route_live(mut d2, 1000)
+        retry_route_with(mut d2, 35000, true, true, "BadName", false)
+        assert !d2.done && d2.state == "reconnecting" && d2.attempts == 1 && d2.refusals == 1
+        assert d2.last_error == "BadName"
+        route_live(mut d2, 36000)
+        assert d2.last_error.is_empty()
+        retry_route_with(mut d2, 37000, true, false, "BadName", false)
+        assert !d2.done && d2.state == "reconnecting" && d2.attempts == 2 && d2.refusals == 2
+        route_live(mut d2, 38000)
+        retry_route_with(mut d2, 39000, true, false, "BadName", false)
+        assert d2.done && d2.state == "failed" && d2.last_error.contains("3 times in a row")
+
+        // 3. Pre-live network error fails alone, retries when a peer is active.
+        let d3 = Publish { id: "main", canvas: "main", track: 0, spec: setup.stream.clone(),
+            key: secrets.Secret.new(b"k"), vod: false, start: 1000 }
+        retry_route_with(mut d3, 1200, false, false, "stream connect", false)
+        assert d3.done && d3.state == "failed" && d3.last_error == "stream connect"
+
+        let d4 = Publish { id: "backup", canvas: "main", track: 0, spec: setup.stream.clone(),
+            key: secrets.Secret.new(b"k"), vod: false, start: 1000 }
+        retry_route_with(mut d4, 1200, false, false, "stream connect", true)
+        assert !d4.done && d4.state == "reconnecting" && d4.last_error == "stream connect"
+        d4.key.wipe()
+    }
+}
+
+test "extra-canvas destinations get distinct tracks and --only preserves disabled slot indices" {
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"M","canvas":{"width":1920,"height":1080,"fps":30},"stream":{"service":"custom","server":"rtmp://127.0.0.1/m","video_bitrate_kbps":6000,"destinations":[{"id":"m_low","server":"rtmp://127.0.0.1/ml","width":1280,"height":720,"enabled":false}]},"vertical":{"width":1080,"height":1920,"fps":30,"stream":{"service":"custom","server":"rtmp://127.0.0.1/v","video_bitrate_kbps":4000,"destinations":[{"id":"v_same","server":"rtmp://127.0.0.1/vs"},{"id":"v_low","server":"rtmp://127.0.0.1/vl","width":720,"height":1280,"video_bitrate_kbps":2500}]}}}"#)?
+    assert stream_track_for(setup, "main", "main") == 0
+    assert stream_track_for(setup, "vertical", "main") == 1
+    assert stream_track_for(setup, "vertical", "v_same") == 1
+    let ml = stream_track_for(setup, "main", "m_low")
+    let vl = stream_track_for(setup, "vertical", "v_low")
+    assert ml == 3 && vl == 4
+    let g = setup.clone()
+    stream_graph_for(mut g, [])
+    assert g.canvases.len() == 3
+    assert is_primary_canvas(g, 0) && g.canvases[0].id == "vertical"
+    assert !is_primary_canvas(g, 1) && g.canvases[1].id.is_empty()
+    assert !isocast.proto.flag(g.canvases[1].stream, "enabled", true)
+    assert !is_primary_canvas(g, 2) && g.canvases[2].id == "vertical"
+    assert isocast.proto.flag(g.canvases[2].stream, "enabled", false)
+    assert named_extra_canvas_count(g) == 1
+}
+
+test "replay edit limits block canvas size/fps changes on active canvases and allow replay/stream notes" {
+    let base = isocast.proto.parse_setup(r#"{"version":1,"name":"R","canvas":{"width":1280,"height":720,"fps":30},"vertical":{"width":720,"height":1280,"fps":30},"recording":{"folder":"/r","program":{"encoder":{"codec":"h264"}},"replay":{"seconds":10}},"sources":[],"scenes":[{"id":"main","items":[]}]}"#)?
+    let c = isocast.control.Controller.new(base)
+    c.replay_canvases = ["vertical"]
+    // Removing or resizing vertical is refused; resizing main (same fps) is allowed when only vertical replays.
+    let v_resize = isocast.proto.from_setup(isocast.proto.merge_patch(c.setup.raw, isocast.proto.parse_json(r#"{"vertical":{"width":360,"height":640}}"#)?))?
+    assert isocast.control.replay_edit_problems(c, v_resize).len() == 1
+    let v_drop = isocast.proto.from_setup(isocast.proto.merge_patch(c.setup.raw, isocast.proto.parse_json(r#"{"vertical":null}"#)?))?
+    assert !isocast.control.replay_edit_problems(c, v_drop).is_empty()
+    let m_resize = isocast.proto.from_setup(isocast.proto.merge_patch(c.setup.raw, isocast.proto.parse_json(r#"{"canvas":{"width":640,"height":360}}"#)?))?
+    assert isocast.control.replay_edit_problems(c, m_resize).is_empty()
+    // When main replays, resizing main is refused.
+    c.replay_canvases = ["main"]
+    assert isocast.control.replay_edit_problems(c, m_resize).len() == 1
+    // Editing recording.replay is allowed and adds a note.
+    let out = isocast.control.handle_rpc(mut c, .LocalPerson { by: "local" },
+        isocast.proto.Request { id: isocast.proto.value(1u64), method: "apply",
+            params: isocast.proto.parse_json(r#"{"revision":0,"patch":{"recording":{"replay":{"seconds":20}}}}"#)? }, 0, 0)
+    assert out.reply is .Immediate(txt) && txt.contains("keeps its current format and length")
+}
+
+test "p109 r2: canvas list edits blocked during replay, safe filenames, and view gating" {
+    let base = isocast.proto.parse_setup(r#"{"version":1,"name":"R","canvas":{"width":640,"height":360,"fps":30},"canvases":[{"id":"a","width":320,"height":320,"fps":30},{"id":"b","width":240,"height":240,"fps":30}],"recording":{"folder":"/r","program":{"encoder":{"codec":"h264"}}},"sources":[],"scenes":[{"id":"main","items":[]}]}"#)?
+    let c = isocast.control.Controller.new(base)
+    c.replay_canvases = ["b"]
+    // Reorder [a, b] -> [b, a], remove inactive a, and add c are all refused.
+    let reordered = isocast.proto.parse_setup(r#"{"version":1,"name":"R","canvas":{"width":640,"height":360,"fps":30},"canvases":[{"id":"b","width":240,"height":240,"fps":30},{"id":"a","width":320,"height":320,"fps":30}],"recording":{"folder":"/r","program":{"encoder":{"codec":"h264"}}},"sources":[],"scenes":[{"id":"main","items":[]}]}"#)?
+    assert isocast.control.replay_edit_problems(c, reordered).any { p => p.path == "canvases" }
+    let removed_a = isocast.proto.parse_setup(r#"{"version":1,"name":"R","canvas":{"width":640,"height":360,"fps":30},"canvases":[{"id":"b","width":240,"height":240,"fps":30}],"recording":{"folder":"/r","program":{"encoder":{"codec":"h264"}}},"sources":[],"scenes":[{"id":"main","items":[]}]}"#)?
+    assert isocast.control.replay_edit_problems(c, removed_a).any { p => p.path == "canvases" }
+    let added_c = isocast.proto.parse_setup(r#"{"version":1,"name":"R","canvas":{"width":640,"height":360,"fps":30},"canvases":[{"id":"a","width":320,"height":320,"fps":30},{"id":"b","width":240,"height":240,"fps":30},{"id":"c","width":180,"height":180,"fps":30}],"recording":{"folder":"/r","program":{"encoder":{"codec":"h264"}}},"sources":[],"scenes":[{"id":"main","items":[]}]}"#)?
+    assert isocast.control.replay_edit_problems(c, added_c).any { p => p.path == "canvases" }
+
+    // Safe replay filename check rejects traversal and Windows-unsafe chars.
+    assert safe_replay_canvas_id("vertical") && safe_replay_canvas_id("sq-1_a")
+    assert !safe_replay_canvas_id("") && !safe_replay_canvas_id("../x") && !safe_replay_canvas_id("a:b")
+    assert !safe_replay_canvas_id("a*b") && !safe_replay_canvas_id("a?b") && !safe_replay_canvas_id("a b")
+
+    // Replaying vertical (track 1) does not drive v-low (track 3, bank 17041).
+    let vs = isocast.proto.parse_setup(r#"{"version":1,"name":"V","canvas":{"width":640,"height":360,"fps":30},"vertical":{"width":360,"height":640,"fps":30,"stream":{"service":"custom","server":"rtmp://127.0.0.1/v","video_bitrate_kbps":1000,"destinations":[{"id":"v-low","server":"rtmp://127.0.0.1/vl","width":180,"height":320,"video_bitrate_kbps":500}]}}}"#)?
+    let d = Demand { replaying: true, replay_mask: canvas_bit_for(vs, "vertical") }
+    let vv = View { width: 360, height: 640, canvas: "vertical", stream: true }
+    assert extra_stream_view_wants(vs, d, sink_bank(PORTRAIT), vv)
+    assert !extra_stream_view_wants(vs, d, sink_bank(WARM + 2u64), vv)
+    // Streaming only v-low (track 3) does not drive main STREAM or vertical base.
+    let ds = Demand { broadcast: true, portrait: true, stream_tracks: 1u64 << 3u64 }
+    assert !main_streaming(ds)
+    assert !extra_stream_view_wants(vs, ds, sink_bank(PORTRAIT), vv)
+    assert extra_stream_view_wants(vs, ds, sink_bank(WARM + 2u64), vv)
+}
+
+test "p109 r2: encoder session accounting avoids double-counting and includes extra replay buffers" {
+    // Vertical base disabled, only v-low (different video) enabled -> 1 vertical stream video, not 2.
+    let s1 = isocast.proto.parse_setup(r#"{"version":1,"name":"E","canvas":{"width":640,"height":360,"fps":30},"vertical":{"width":360,"height":640,"fps":30,"stream":{"service":"custom","server":"rtmp://127.0.0.1/v","enabled":false,"video_bitrate_kbps":1000,"destinations":[{"id":"v-low","server":"rtmp://127.0.0.1/vl","width":180,"height":320,"video_bitrate_kbps":500}]}},"canvases":[{"id":"sq","width":240,"height":240,"fps":30,"follow_main":false}]}"#)?
+    assert !extra_canvas_base_stream_enabled(s1.canvases[0])
+    assert extra_canvas_dest_video_count(s1.canvases[0]) == 1
+    let (v_base, _) = count_encoder_sessions_for(s1, "linux", 0, false, false, false, 0, 0, 0, false, false, [], [], false, .None, [], "", 0)
+    // Adding a pending replay on `sq` (no stream) adds +1 video (and does not count main replay).
+    let (v_sq, _) = count_encoder_sessions_for(s1, "linux", 0, false, false, true, 0, 0, 0, false, false, [], [], false, .None, [], "sq", 160)
+    assert v_sq == v_base + 1
+
+    // Disabled destination sharing an already-enabled vertical base encoder is not double-counted.
+    let s2 = isocast.proto.parse_setup(r#"{"version":1,"name":"E2","canvas":{"width":640,"height":360,"fps":30},"vertical":{"width":360,"height":640,"fps":30,"stream":{"service":"custom","server":"rtmp://127.0.0.1/v","enabled":true,"video_bitrate_kbps":1000,"destinations":[{"id":"v-same","server":"rtmp://127.0.0.1/vs","enabled":false}]}}}"#)?
+    let st = isocast.proto.Stream { enabled: false, ..s2.stream.clone() }
+    let r = Publish { id: "v-same", canvas: "vertical", track: 1, spec: st, key: secrets.Secret.new([]), vod: false, start: 1 }
+    let pending: Vec<Publish> = [move r]
+    assert disabled_route_video_count(s2, [], pending.view_of()) == 0
+    for item in mut pending { item.key.wipe() }
+}
+
+test "p109 r2: sync_multistream_demand clears portrait after orphaned start_wait failure, and audio/video failures isolate outputs" {
+    provide { Host.Disabled } {
+        let s = deferred_test_server(r#"{"version":1,"name":"M","canvas":{"width":640,"height":360,"fps":30},"stream":{"service":"custom","server":"rtmp://127.0.0.1/m","width":640,"height":360,"video_bitrate_kbps":1000},"vertical":{"width":360,"height":640,"fps":30,"stream":{"service":"custom","server":"rtmp://127.0.0.1/v"}}}"#)?
+        defer s.key.wipe()
+        defer clear_network(mut s.net)
+        // d0 (track 1) is reconnecting pre-live, d1 (track 0) just failed.
+        s.net.routes.push(Publish { id: "v1", canvas: "vertical", track: 1, spec: s.ctl.setup.stream.clone(),
+            key: secrets.Secret.new([]), vod: false, start: 1, state: "reconnecting", last_error: "conn refused" })
+        s.net.routes.push(Publish { id: "v2", canvas: "vertical", track: 1, spec: s.ctl.setup.stream.clone(),
+            key: secrets.Secret.new([]), vod: false, start: 1, state: "failed", done: true, last_error: "BadName" })
+        s.demand.portrait = true
+        s.demand.stream_tracks = 2u64
+        s.net.start_wait = .Some(StreamWait { client: 0, req_id_json: "1", canvas: "vertical", ids: ["v1", "v2"], deadline: 0 })
+        finish_start_wait(mut s, false)
+        let (complete, active, live, reconn) = sync_multistream_demand(mut s)
+        assert complete && !active && !live && !reconn
+        assert !s.demand.portrait && !s.demand.portrait_live && !s.demand.live && s.demand.stream_tracks == 0u64
+
+        // fail_stream_video_routes fails only the matching track.
+        clear_network(mut s.net)
+        s.net.routes.push(Publish { id: "main", canvas: "main", track: 0, spec: s.ctl.setup.stream.clone(),
+            key: secrets.Secret.new([]), vod: false, start: 1, state: "live", live: true })
+        s.net.routes.push(Publish { id: "v1", canvas: "vertical", track: 1, spec: s.ctl.setup.stream.clone(),
+            key: secrets.Secret.new([]), vod: false, start: 1, state: "connecting" })
+        s.demand.stream_tracks = 3u64
+        fail_stream_video_routes(mut s, 2u64)
+        assert s.net.routes[0].state == "live" && !s.net.routes[0].stop
+        assert s.net.routes[1].state == "failed" && s.net.routes[1].stop && !s.net.routes[1].last_error.is_empty()
+        assert s.demand.stream_tracks == 1u64
+
+        // fail_replay_audio_buffers stops only the matching extra replay buffer.
+        let rate = mediatime.Rate.new(48000, 1) ?? fail fault("rate")
+        let ring = replay.Ring.with_priming(replay.Config { max_duration_ticks: 5 * mediatime.TICKS_PER_SEC.to_i64(),
+            max_bytes: 1048576, max_packets: 128, max_gops: 16, spill_threshold_bytes: .None }, 4096, rate) ?? fail fault("ring")
+        s.extra_buffers.push(Buffer { canvas: "vertical", canvas_idx: 1, canvas_bit: 2, track: 1, audio_kbps: 160,
+            ring, seconds: 5, max_bytes: 1048576, payload: Map.new<u64, Vec<u8>>() })
+        sync_replay_flags(mut s)
+        assert s.demand.replaying && s.demand.replay_mask == 2u16
+        fail_replay_audio_buffers(mut s, 2u16, 128u16)
+        assert s.extra_buffers.len() == 1
+        fail_replay_audio_buffers(mut s, 2u16, 160u16)
+        assert s.extra_buffers.is_empty() && !s.demand.replaying && s.demand.replay_mask == 0u16
+
+        // sync_replay_flags drops stale extra_buffers whose canvas is gone.
+        let ring2 = replay.Ring.with_priming(replay.Config { max_duration_ticks: 5 * mediatime.TICKS_PER_SEC.to_i64(),
+            max_bytes: 1048576, max_packets: 128, max_gops: 16, spill_threshold_bytes: .None }, 4096, rate) ?? fail fault("ring2")
+        s.extra_buffers.push(Buffer { canvas: "gone", canvas_idx: 2, canvas_bit: 4, track: 3, audio_kbps: 160,
+            ring: ring2, seconds: 5, max_bytes: 1048576, payload: Map.new<u64, Vec<u8>>() })
+        sync_replay_flags(mut s)
+        assert s.extra_buffers.is_empty() && s.demand.replay_mask == 0u16
+
+        // invalidate_stale_stream_headers clears cached SPS/PPS for idle tracks whose config changed.
+        clear_network(mut s.net)
+        s.net.headers = [[1u8, 2u8, 3u8]]
+        s.header = [1u8, 2u8, 3u8]
+        record_stream_header_sig(mut s, 0u64)
+        invalidate_stale_stream_headers(mut s)
+        assert !s.net.headers[0].is_empty()
+        s.ctl.setup.stream.width = 320
+        s.ctl.setup.stream.height = 180
+        invalidate_stale_stream_headers(mut s)
+        assert s.net.headers[0].is_empty() && s.header.is_empty()
+    }
+}

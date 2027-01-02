@@ -262,11 +262,18 @@ priv fn stored_clips(s: Server, doc: std.json.Value, path: str) -> (std.json.Val
     (selected_clips_flags(.Null, doc, s.cfg, s.book.roots.get(), media, images, filters, transitions, texts, true), true)
 }
 
-priv fn collection_doc(s: Server, caller: isocast.proto.Caller, path: str) -> std.json.Value needs { std.sys.Fs } fails { Fault } {
+/// Returns `(raw_unnormalized, normalized)` for a stored collection so
+/// restricted callers are authorized against both forms.
+priv fn collection_doc_pair(s: Server, caller: isocast.proto.Caller, path: str) -> (std.json.Value, std.json.Value) needs { std.sys.Fs } fails { Fault } {
+    if !(caller is .LocalPerson { .. }) {
+        let raw = initial_raw(path)?.raw
+        let norm = isocast.proto.normalize_setup_keys(raw)
+        return (raw, norm)
+    }
     let doc = initial(path)?.raw
-    if s.cfg.os == "windows" || !(caller is .LocalPerson { .. }) { return doc }
+    if s.cfg.os == "windows" { return (doc.clone(), doc) }
     let (selected, _) = stored_clips(s, doc, path)?
-    selected
+    (selected.clone(), selected)
 }
 
 priv fn load_clips(mut s: Server, saved: bool, path: str) needs { std.sys.Fs, mediaio.Storage } fails { Fault } {
@@ -385,7 +392,7 @@ priv fn restore_request_redacted(s: Server, mut req: isocast.proto.Request) fail
     }
     let patch = isocast.proto.get(req.params, "patch")
     if patch.is_object() {
-        let next = restore_redacted_value(s.ctl.setup.raw, patch, "patch", "")?
+        let next = restore_redacted_patch(s.ctl.setup.raw, patch, "patch", "")?
         if next != patch { req.params = assigned(req.params, "patch", next) }
     }
 }
@@ -446,7 +453,17 @@ priv fn prepare_install_with(s: Server, caller: isocast.proto.Caller, mut req: i
         if change && full.is_null() == patch.is_null() { fail isocast.proto.invalid("params: supply exactly one of setup or patch") }
         let kept_hk = false
         doc = if full.is_null() {
+            let rev_v = isocast.proto.get(req.params, "revision")
+            let rev_ok = rev_v.is_null() || rev_v.as_u64() == .Some(s.ctl.revision)
+            if rev_ok {
+                let miss = isocast.proto.missing_removals_limit(s.ctl.setup.raw, patch, 1)
+                if !miss.is_empty() { fail isocast.proto.invalid(miss[0].message) }
+            }
             let patched = isocast.proto.setup_patch(doc, patch)
+            if rev_ok {
+                let key_errs = isocast.proto.check_unique_keys_doc(patched)
+                if !key_errs.is_empty() { fail isocast.proto.invalid(key_errs[0].message) }
+            }
             if patch.get_view("hotkeys") is .Some(v) && v.is_null() {
                 assigned(patched, "hotkeys", isocast.proto.object([]))
             } else { patched }
@@ -542,7 +559,8 @@ priv fn visibility(mut s: Server, mut out: isocast.control.Outcome, caller: isoc
     for src in s.ctl.setup.sources {
         if src.kind != "display" || (!key.is_empty() && key != src.id) { continue }
         if s.cfg.os != "macos" && s.cfg.screen_script.is_empty() && screen_used(s.ctl.setup, src) && s.demand.running { fail isocast.proto.invalid("source: stop screen capture before changing hidden apps") }
-        let apps = isocast.proto.items(src.hidden_apps)
+        let old_apps = isocast.proto.items(src.hidden_apps)
+        let apps = old_apps.clone()
         if hide {
             if (apps.find_index { app => std.text.eq_ignore_ascii_case(isocast.proto.text(app, "id", ""), id) && !isocast.proto.flag(app, "remove", false) }) is .Some(i) {
                 if !resolved_name.is_empty() && isocast.proto.text(apps[i], "name", "").is_empty() {
@@ -561,7 +579,7 @@ priv fn visibility(mut s: Server, mut out: isocast.control.Outcome, caller: isoc
             apps = [app.clone() for app in apps if !(std.text.eq_ignore_ascii_case(isocast.proto.text(app, "id", ""), id) ||
                 (!isocast.proto.text(app, "name", "").is_empty() && std.text.eq_ignore_ascii_case(isocast.proto.text(app, "name", ""), id)))]
         }
-        rows.push(isocast.proto.object([("id", isocast.proto.string(src.id)), ("hidden_apps", isocast.proto.array(apps))]))
+        rows.push(isocast.proto.object([("id", isocast.proto.string(src.id)), ("hidden_apps", isocast.proto.replace_list_patch(old_apps, apps))]))
         changed.push(isocast.proto.object([("source", isocast.proto.string(src.id)), ("hidden_apps", isocast.proto.array(apps))]))
     }
     if rows.is_empty() { fail isocast.proto.invalid(if hide { "source: expected a screen" } else { "app: isn't hidden" }) }

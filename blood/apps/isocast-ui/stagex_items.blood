@@ -252,13 +252,7 @@ pub fn stage_item_key(it: std.json.Value) -> str { isocast.proto.item_key(it) }
 
 /// The `(field, value)` pair that identifies `it` in a keyed `setup_patch`.
 priv fn stage_item_identity(it: std.json.Value) -> (str, str) {
-    let id = isocast.proto.text(it, "id", "")
-    if !id.is_empty() { return ("id", id) }
-    let src = isocast.proto.text(it, "source", "")
-    if !src.is_empty() { return ("source", src) }
-    let sc = isocast.proto.text(it, "scene", "")
-    if !sc.is_empty() { return ("scene", sc) }
-    ("", "")
+    isocast.proto.item_key_entry(it) ?? ("", "")
 }
 
 /// True when the engine sizes this item from its cropped, filtered picture instead of `rect`
@@ -469,14 +463,14 @@ priv fn stage_same_doc(a: std.json.Value, b: std.json.Value) -> bool {
 }
 
 priv fn stage_all_keyed(items: [std.json.Value]) -> bool {
-    items.all { it => !stage_item_key(it).is_empty() }
+    items.all { it => isocast.proto.item_key_opt(it).is_some() }
 }
 
 priv fn stage_uniquely_keyed(items: [std.json.Value]) -> bool {
     let seen: Vec<str> = []
     for it in items {
-        let k = stage_item_key(it)
-        if k.is_empty() || seen.contains(k) { return false }
+        let .Some(k) = isocast.proto.item_key_opt(it) else { return false }
+        if seen.contains(k) { return false }
         seen.push(k)
     }
     true
@@ -484,7 +478,8 @@ priv fn stage_uniquely_keyed(items: [std.json.Value]) -> bool {
 
 /// Builds an `items`/`children` array patch turning `old` into `next` under
 /// `setup_patch`'s first-match keying, or `.None` when both lists are all-keyed
-/// and `next` retains duplicate keys (callers then replace the scene tail).
+/// and `next` contains duplicate keys (the engine normalizes keys on load and
+/// full-setup commit, so live setups are always uniquely keyed).
 priv fn stage_replace_patch(old: [std.json.Value], next: [std.json.Value]) -> Option<Vec<std.json.Value>> {
     if next.len == 0 { return .Some([]) }
     if !stage_all_keyed(old) || !stage_all_keyed(next) {
@@ -585,22 +580,20 @@ priv fn stage_change_list(raw: std.json.Value, scene_id: str, cid: str, parent_p
     let scene = look_up(raw, "scenes@$scene_id")
     if !scene.is_object() { return .None }
     let roots = stage_scene_items(raw, scene_id, cid)
+    let old_sibs = roots.clone()
+    for seg in parent_parts {
+        let .Some(i) = stage_seg_index(old_sibs, seg) else { return .None }
+        old_sibs = rows_of(old_sibs[i], "children")
+    }
     let next_roots = stage_replace_children(roots, parent_parts, 0, next_sibs) ?? return .None
     let expected = stage_replace_doc_items(raw, scene_id, cid, next_roots, extra) ?? return .None
     let is_main = cid.is_empty() || cid == "main"
     let has_own = is_main || stage_has_arrangement(raw, scene_id, cid)
     let patch_opt: Option<Vec<std.json.Value>> = if !has_own {
         .Some(next_roots)
-    } else {
-        let old_sibs = roots.clone()
-        for seg in parent_parts {
-            let .Some(i) = stage_seg_index(old_sibs, seg) else { return .None }
-            old_sibs = rows_of(old_sibs[i], "children")
-        }
-        if stage_replace_patch(old_sibs, next_sibs) is .Some(inner) {
-            stage_wrap_ancestors(roots, parent_parts, inner)
-        } else { .None }
-    }
+    } else if stage_replace_patch(old_sibs, next_sibs) is .Some(inner) {
+        stage_wrap_ancestors(roots, parent_parts, inner)
+    } else { .None }
     if patch_opt is .Some(patch_list) {
         let cand = stage_wrap_items(scene_id, cid, scene, ja(patch_list), !has_own)
         if extra.is_object() { cand = compose(extra, cand, "") }
@@ -678,18 +671,46 @@ pub fn stage_item_patch(m: Model, scene: str, path: str, fields: std.json.Value)
     stage_item_edit(m.raw, scene, stage_edit_canvas(m), path, fields)
 }
 
-/// Appends `item` to `scene_id`'s main `items` list without wiping anonymous siblings
-/// or colliding with an existing `item_key`.
-pub fn stage_append_item(raw: std.json.Value, scene_id: str, item: std.json.Value) -> std.json.Value {
-    let cur = rows_of(look_up(raw, "scenes@$scene_id"), "items")
-    let k = stage_item_key(item)
-    if !k.is_empty() && stage_all_keyed(cur) && !(cur.any { x => stage_item_key(x) == k }) {
-        return jo([("scenes", ja([jo([("id", js(scene_id)), ("items", ja([item.clone()]))])]))])
+priv fn stage_sibling_key_list(rows: [std.json.Value]) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in rows {
+        if isocast.proto.item_key_opt(r) is .Some(k) { out.push(k) }
     }
-    let next = cur
-    next.push(item.clone())
-    stage_change_list(raw, scene_id, "main", [], next, .Null)
-        ?? jo([("scenes", ja([jo([("id", js(scene_id)), ("items", ja([item.clone()]))])]))])
+    out
+}
+
+/// Gives `item` a fresh `id` when its patch key is empty or collides with `taken`
+/// (leaving truly anonymous items untouched), and records the resulting key.
+priv fn stage_unique_in(item: std.json.Value, mut taken: Vec<str>) -> std.json.Value {
+    let .Some(k) = isocast.proto.item_key_opt(item) else { return item.clone() }
+    if k.is_empty() || taken.contains(k) {
+        let id = props_fresh_key(if k.is_empty() { "item" } else { k }, taken)
+        taken.push(id.clone())
+        return stage_set_key(item, "id", js(id), false)
+    }
+    taken.push(k)
+    item.clone()
+}
+
+/// Appends `item` to `scene_id`'s main `items` list without wiping anonymous siblings
+/// or colliding with an existing `item_key`. Returns `{}` if no verified patch can be built.
+pub fn stage_append_item(raw: std.json.Value, scene_id: str, item: std.json.Value) -> std.json.Value {
+    let sc = look_up(raw, "scenes@$scene_id")
+    if !sc.is_object() { return jo([]) }
+    let cur = rows_of(sc, "items")
+    let taken = stage_sibling_key_list(cur)
+    let placed = stage_unique_in(item, mut taken)
+    let next = cur.clone()
+    next.push(placed.clone())
+    if isocast.proto.item_key_opt(placed) is .Some(k) && !k.is_empty() && stage_all_keyed(cur)
+        && !(cur.any { x => isocast.proto.item_key_opt(x) == .Some(k.clone()) }) {
+        let cand = jo([("scenes", ja([jo([("id", js(scene_id)), ("items", ja([placed]))])]))])
+        if stage_replace_doc_items(raw, scene_id, "main", next, .Null) is .Some(expected)
+            && stage_same_doc(isocast.proto.setup_patch(raw, cand), expected) {
+            return cand
+        }
+    }
+    stage_change_list(raw, scene_id, "main", [], next, .Null) ?? jo([])
 }
 
 /// Removes every top-level item with `source == source_id` from each scene in `scene_ids`,
@@ -738,7 +759,7 @@ priv fn stage_commit_opt(mut m: Model, mut out: Vec<Cmd>, move p: std.json.Value
         m.note = if m.engine is .Down { "The engine is offline" } else { "The engine is still starting" }
         return false
     }
-    let next = isocast.proto.setup_patch(m.raw, p)
+    let next = isocast.proto.setup_patch(m.raw, said_to(m, m.raw, p))
     if !force && stage_same_json(m.raw, next) { return false }
     let why = first_problem(m.raw, next)
     if !why.is_empty() {

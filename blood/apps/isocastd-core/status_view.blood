@@ -413,7 +413,7 @@ priv fn build_engine_info(s: Server, reported: [std.json.Value]) -> std.json.Val
     if frame_watchers > 0 || s.idle_until != 0 { outputs.push("frames") }
     if s.demand.broadcast || s.demand.live || s.demand.portrait || !s.net.routes.is_empty() { outputs.push("stream") }
     if vcam_on { outputs.push("virtual_camera") }
-    if s.demand.replaying || s.buffer.is_some() { outputs.push("replay") }
+    if replay_active(s) { outputs.push("replay") }
 
     let wake_pct = percentiles(m.late_p50_us.to_f64(), m.late_p99_us.to_f64())
     let gpu_pct = percentiles(m.gpu_p50_ns.to_f64() / 1000.0, m.gpu_p99_ns.to_f64() / 1000.0)
@@ -502,8 +502,9 @@ priv fn clean_stream_row(row: std.json.Value, canvas_id: str, key_set: bool, key
     if canvas_id != "main" { out.push("canvas", isocast.proto.string(canvas_id)) }
     out.push("enabled", isocast.proto.value(isocast.proto.flag(row, "enabled", true)))
     out.push("state", isocast.proto.string(state))
-    out.push("service", isocast.proto.string(isocast.proto.text(row, "service", "custom")))
-    out.push("server", isocast.proto.string(isocast.proto.text(row, "server", "")))
+    let svc = isocast.proto.text(row, "service", "custom")
+    out.push("service", isocast.proto.string(svc))
+    out.push("server", isocast.proto.string(isocast.proto.strip_pasted_stream_key(svc, isocast.proto.text(row, "server", ""))))
     out.push("key_set", isocast.proto.value(key_set || isocast.proto.flag(row, "key_set", false)))
     let since = isocast.proto.text(row, "since", "")
     if !since.is_empty() { out.push("since", isocast.proto.string(since)) }
@@ -629,62 +630,7 @@ priv fn build_canvas_streams(s: Server, canvas_id: str) -> Vec<std.json.Value> n
 }
 
 priv fn build_replay_status(s: Server, canvas_id: str) -> std.json.Value {
-    let rec_cfg = if canvas_id == "main" {
-        isocast.proto.get(s.ctl.setup.raw, "recording")
-    } else {
-        isocast.proto.get(extra_canvas(s.ctl.setup.raw, canvas_id), "recording")
-    }
-    let replay_cfg = isocast.proto.get(rec_cfg, "replay")
-    let cfg_seconds = isocast.proto.number(replay_cfg, "seconds", 30)
-    let cfg_mb = isocast.proto.number(replay_cfg, "max_memory_mb", 1024)
-    let cfg_max_bytes = cfg_mb * 1048576u64
-    let on = canvas_id == "main" && s.demand.replaying && s.buffer.is_some()
-    let bytes = 0u64
-    let saves = 0u64
-    let seconds = cfg_seconds
-    let limit = cfg_max_bytes
-    let limited = false
-    let buffered = 0.0
-    let since_ms = 0u64
-    let prog_missed = 0u64
-    let last_saved = std.json.Value.Null
-    if on && s.buffer is .Some(buf) {
-        bytes = buf.ring.bytes_used()
-        saves = buf.saves
-        seconds = buf.seconds
-        limit = buf.max_bytes
-        limited = buf.memory_limited
-        buffered = buf.ring.duration_ticks().to_f64() / mediatime.TICKS_PER_SEC.to_f64()
-        since_ms = buf.since_ms
-        prog_missed = s.metrics.shed.saturating_sub(buf.start_shed)
-        last_saved = buf.last_saved.clone()
-    }
-    let (rw, rh, rkbps) = replay_video_spec(s.ctl.setup)
-    let w = if on { if rw > 0 { rw } else { s.ctl.setup.canvas.width } } else { 0u32 }
-    let h = if on { if rh > 0 { rh } else { s.ctl.setup.canvas.height } } else { 0u32 }
-    let fps = if on { s.ctl.setup.canvas.fps } else { 0u32 }
-    let vkbps = if on { rkbps.to_u64() } else { 0u64 }
-    let keyint = if on { s.ctl.setup.stream.keyint_sec } else { 0u32 }
-    let out = std.json.object()
-    if canvas_id != "main" { out.push("canvas", isocast.proto.string(canvas_id)) }
-    out.push("state", isocast.proto.string(if on { "running" } else { "off" }))
-    out.push("seconds", isocast.proto.value(seconds))
-    out.push("buffered_seconds", isocast.proto.value(if on { buffered } else { 0.0 }))
-    out.push("memory_bytes", isocast.proto.value(if on { bytes } else { 0u64 }))
-    out.push("max_memory_bytes", isocast.proto.value(limit))
-    out.push("memory_limited", isocast.proto.value(on && limited))
-    out.push("width", isocast.proto.value(w))
-    out.push("height", isocast.proto.value(h))
-    out.push("fps", isocast.proto.value(fps))
-    out.push("video_kbps", isocast.proto.value(vkbps))
-    out.push("keyframe_interval_seconds", isocast.proto.value(keyint))
-    out.push("shared_encoder", isocast.proto.value(on && s.demand.broadcast))
-    out.push("dropped_frames", isocast.proto.value(prog_missed))
-    out.push("program_missed_frames", isocast.proto.value(prog_missed))
-    out.push("saves", isocast.proto.value(saves))
-    if !last_saved.is_null() { out.push("last_saved", last_saved) }
-    if on && since_ms != 0 { out.push("since", isocast.proto.string(iso_timestamp(since_ms))) }
-    out.finish()
+    build_canvas_replay_status(s, canvas_id)
 }
 
 priv fn build_canvases_status(s: Server) -> Vec<std.json.Value> needs { Host } {
@@ -1717,7 +1663,7 @@ priv fn build_overview_reply(mut s: Server, caller: isocast.proto.Caller) -> std
         }
     }
     if !ov_streams.is_empty() { outputs_obj.push("streams", isocast.proto.array(ov_streams)) }
-    outputs_obj.push("replay", isocast.proto.string(if s.demand.replaying && s.buffer.is_some() { "running" } else { "off" }))
+    outputs_obj.push("replay", isocast.proto.string(if replay_active(s) { "running" } else { "off" }))
     outputs_obj.push("virtual_camera", isocast.proto.string(if s.demand.camera_out.generation != 0 { "running" } else { "stopped" }))
     out.push("outputs", outputs_obj.finish())
 

@@ -405,11 +405,12 @@ priv fn admit_sample(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transpo
     if !b.sent.try_push(item.token) { fail fault("stream return ring overflow") }
     if item.monitor { send_picture(mut s, item, bytes); send_video(mut s, mut io, mut slots, item, bytes); return false }
     fanout(mut s, item, bytes)
-    if item.portrait && item.config { s.portrait_header = move bytes; return false }
+    admit_replay_sample(mut s, item, bytes)
+    if item.portrait && item.config { if item.output == 1 { s.portrait_header = move bytes }; return false }
     let v_bit = canvas_bit_for(s.ctl.setup, "vertical")
     let v_kbps = effective_aac_kbps(s.cfg.os, if portrait_stream(s.ctl.setup) is .Some(ps) { ps.audio_bitrate_kbps } else { s.ctl.setup.stream.audio_bitrate_kbps })
     let portrait_audio_ok = item.audio && !item.archive && (item.audio_canvas_mask & v_bit) != 0u16 && item.audio_bitrate_kbps.to_u64() == v_kbps
-    if (item.portrait || portrait_audio_ok) && item.epoch >= s.demand.epoch {
+    if ((item.portrait && item.output == 1) || portrait_audio_ok) && item.epoch >= s.demand.epoch {
         if s.portrait.take() is .Some(u) {
             if u.close_by == 0 {
                 u.publisher.on_tick(micros())
@@ -424,12 +425,6 @@ priv fn admit_sample(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transpo
     }
     let m_kbps = effective_aac_kbps(s.cfg.os, s.ctl.setup.stream.audio_bitrate_kbps)
     let main_audio_ok = !item.audio || ((item.audio_canvas_mask & 1u16) != 0u16 && item.audio_bitrate_kbps.to_u64() == m_kbps)
-    if s.demand.replaying && main_audio_ok && item.epoch >= s.demand.epoch && !item.config && !item.archive {
-        if s.buffer.take() is .Some(buf) {
-            buffer_packet(mut buf, item, bytes, s.ctl.setup.canvas.fps)
-            s.buffer = .Some(buf)
-        }
-    }
     if item.config { s.header = move bytes; return false }
     if main_audio_ok && s.link.take() is .Some(u) {
         if admitted == 0 { u.publisher.on_tick(micros()) }
@@ -460,6 +455,7 @@ priv fn inbox(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>, b:
         }
     }
     while b.voices.try_recv() is .Ok(p) { if p.epoch >= s.demand.epoch { send_voice(mut io, mut slots, p) } }
+    sync_server_replay_shifts(mut s, b)
     let admitted = 0u32
     let drain_all = b.done.load(.Acquire) || !s.replay_saves.is_empty()
     while b.wire.try_recv() is .Ok(item) {
@@ -561,7 +557,7 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
     let version = s.demand.version
     let published = version
     let published_data = s.demand.data_version
-    if s.demand.replaying { setup.stream.enabled = true }
+    if main_replaying(s.demand) || (s.demand.stream_tracks & 1u64) != 0u64 { setup.stream.enabled = true }
     let cfg = s.cfg.clone()
     let roots_rev = s.demand.roots_rev
     b.data_store.with { mut cur => cur = (s.demand.data_version, s.data.to_json()) }
@@ -583,7 +579,7 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
     publish_wasm(b.wasm, mut s)
     cfg.initial_wasm = s.demand.wasm
     cfg.vst2_filters = enabled_vst2_specs(s)
-    stream_graph(mut setup)
+    stream_graph_for(mut setup, s.net.routes.view_of())
     let video = program_codec(setup.recording.codec)
     publish_mutes_to(b.mutes, mut s)
     sync_stream_audio_demand(mut s)
@@ -695,6 +691,7 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
     if error is .Some(e) { fail e.clone() }
     if s.demand.watching == 0 { s.demand.monitors = [Monitor {}; 6] }
     s.net.headers.clear()
+    s.net.header_sigs.clear()
     s.portrait_header.clear()
     s.rates = Rates {}
     s.header.clear()
