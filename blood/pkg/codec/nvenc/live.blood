@@ -11,7 +11,7 @@ priv struct Settings {
 }
 
 pub shareable extern service Sys {
-    priv fn probe(mut width: u32, mut height: u32) -> u32 = "blood_nvenc_probe"
+    priv fn probe(mut width: u32, mut height: u32, mut h264_min_w: u32, mut h264_min_h: u32, check_session: bool) -> u32 = "blood_nvenc_probe"
     priv fn open(c: Settings, mut id: u64) -> i32 = "blood_nvenc_open"
     priv fn submit(id: u64, token: u64, pts: i64, duration: i64, epoch: u64, track: u32, force: bool) -> i32 = "blood_nvenc_submit"
     priv fn poll(id: u64, mut out: Output) -> i32 = "blood_nvenc_poll"
@@ -146,20 +146,31 @@ pub fn last_config_record(s: codec.VideoSession) -> Vec<u8> needs { Sys, Scope }
     record
 }
 
-priv fn probe() -> codec.Capabilities needs { Sys } {
+/// Return cached hardware capabilities and the confirmed H.264 minimum
+/// `(width, height)` (`(0, 0)` when unconfirmed). When `check_session` is true,
+/// open and close a live session so callers detect slot exhaustion or device loss.
+pub fn probe_with_h264_min(check_session: bool) -> (codec.Capabilities, u32, u32) needs { Sys } {
     let width = 0u32
     let height = 0u32
-    let mask = Sys.probe(mut width, mut height)
+    let min_w = 0u32
+    let min_h = 0u32
+    let mask = Sys.probe(mut width, mut height, mut min_w, mut min_h, check_session)
     let video: Vec<codec.VideoCodec> = []
     if mask & 1 != 0 { video.push(.H264) }
     if mask & 2 != 0 { video.push(.Hevc) }
     if mask & 4 != 0 { video.push(.Av1) }
     let formats: Vec<frame.PixelFormat> = []
     // A CUDA upload or device copy is required for the registered input ring.
-    codec.Capabilities { video, audio: [], engine: .H26x,
+    let caps = codec.Capabilities { video, audio: [], engine: .H26x,
         max_width: width, max_height: height, max_fps: 0, max_sessions: if mask == 0 { 0 } else { 32 },
         ten_bit: mask & 8 != 0, yuv422: false, yuv444: false, alpha: false,
         b_frames: mask & 16 != 0, dynamic_bitrate: mask & 32 != 0, zero_copy: formats }
+    (caps, min_w, min_h)
+}
+
+priv fn probe() -> codec.Capabilities needs { Sys } {
+    let (caps, _, _) = probe_with_h264_min(false)
+    caps
 }
 
 priv fn flag(v: bool) -> u32 { if v { 1 } else { 0 } }
@@ -229,10 +240,13 @@ pub layer Encoder: codec.VideoEncoder needs { Sys, Scope } {
 test "device discovery and invalid configuration are safe without a driver" {
     provide { Sys, Live } {
         let caps = codec.VideoEncoder.capabilities()?
+        let (live_caps, min_w, min_h) = probe_with_h264_min(true)
         if caps.video.is_empty() {
             assert caps.max_width == 0 && caps.max_height == 0 && !caps.ten_bit
+            assert live_caps.video.is_empty() && min_w == 0 && min_h == 0
         } else {
             assert caps.engine == .H26x && caps.max_width > 0 && caps.max_height > 0
+            assert (min_w == 0) == (min_h == 0)
         }
         assert !needs_restart(0)
         let c = codec.VideoConfig.h264(321, 240, mediatime.Rate.new(30, 1)?)

@@ -36,7 +36,7 @@ typedef struct {
     Status (*destroy)(void *);
 } Api;
 enum { CODING_AAC = 8, PARAMS = 0x42211040, FRAMES = 1024, DELAY = 1600, TICK = 2940 };
-enum { SESSIONS = 8, LEASES = 512, QUEUE = 8, INVALID = -1, STALE = -2, BUSY = -3, FAULT = -4, DISABLED = -5 };
+enum { SESSIONS = 16, LEASES = 512, QUEUE = 8, INVALID = -1, STALE = -2, BUSY = -3, FAULT = -4, DISABLED = -5 };
 static Memory mem;
 static Api api;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
@@ -127,7 +127,7 @@ typedef struct {
     uint64_t id, epoch;
     int64_t next;
     void *codec;
-    uint32_t kbps, head, count;
+    uint32_t kbps, channels, head, count;
     bool started;
     Packet q[QUEUE];
 } Session;
@@ -168,7 +168,7 @@ void iso_aac_release(uint64_t token) {
 
 static bool start(Session *s) {
     Init init = {.data = &mem};
-    Params params = {48000, (int)s->kbps * 1000, 2, 0};
+    Params params = {48000, (int)s->kbps * 1000, (short)s->channels, 0};
     if (api.init(&s->codec, CODING_AAC, &init) || !s->codec) return false;
     if (!api.set(s->codec, PARAMS, &params)) return true;
     api.destroy(s->codec);
@@ -176,20 +176,24 @@ static bool start(Session *s) {
     return false;
 }
 
-int32_t iso_aac_open(uint32_t kbps, uint64_t *id) {
+int32_t iso_aac_open_ch(uint32_t kbps, uint32_t channels, uint64_t *id) {
     pthread_once(&once, load);
     if (!available) return DISABLED;
-    if (kbps < 64 || kbps > 320) return INVALID;
+    if ((channels != 1 && channels != 2) || kbps < 64 || kbps > 320) return INVALID;
     for (unsigned i = 0; i < SESSIONS; i++) {
         Session *s = &sessions[i];
         if (s->id) continue;
-        *s = (Session){.kbps = kbps};
+        *s = (Session){.kbps = kbps, .channels = channels};
         if (!start(s)) return INVALID;
         if (!++serial) ++serial;
         *id = s->id = (uint64_t)serial << 32 | i;
         return 0;
     }
     return BUSY;
+}
+
+int32_t iso_aac_open(uint32_t kbps, uint64_t *id) {
+    return iso_aac_open_ch(kbps, 2, id);
 }
 
 static int16_t sample(float x) {
@@ -202,7 +206,7 @@ static int encode(Session *s, int16_t *pcm, int64_t pts, uint64_t epoch) {
     if (s->count == QUEUE) return BUSY;
     if (!s->codec || pts > INT64_MAX - FRAMES*TICK || pts < INT64_MIN + DELAY*TICK) return INVALID;
     uint8_t bytes[2048];
-    Buffer in = {(uint8_t *)pcm, FRAMES * 2 * sizeof(*pcm), 0};
+    Buffer in = {(uint8_t *)pcm, (Status)(FRAMES * s->channels * sizeof(*pcm)), 0};
     Buffer out = {bytes, sizeof bytes, 0};
     Info info = {0};
     if (api.input(s->codec, &in) || api.output(s->codec, &out, &info) ||
@@ -229,11 +233,15 @@ static int encode(Session *s, int16_t *pcm, int64_t pts, uint64_t epoch) {
 int32_t iso_aac_submit(uint64_t id, const float *src, size_t n, int64_t pts, uint64_t epoch) {
     Session *s = find(id);
     if (!s) return STALE;
-    if (n != 2 * FRAMES) return INVALID;
+    if (n != (size_t)s->channels * FRAMES) return INVALID;
     int16_t pcm[2 * FRAMES];
-    for (unsigned i = 0; i < FRAMES; ++i) {
-        pcm[2*i] = sample(src[i]);
-        pcm[2*i+1] = sample(src[i+FRAMES]);
+    if (s->channels == 1) {
+        for (unsigned i = 0; i < FRAMES; ++i) pcm[i] = sample(src[i]);
+    } else {
+        for (unsigned i = 0; i < FRAMES; ++i) {
+            pcm[2*i] = sample(src[i]);
+            pcm[2*i+1] = sample(src[i+FRAMES]);
+        }
     }
     return encode(s, pcm, pts, epoch);
 }

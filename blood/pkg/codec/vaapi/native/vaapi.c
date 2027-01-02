@@ -493,12 +493,25 @@ static int qp_delta(const Settings *c, bool idr) {
     return (int)(idr ? c->qp_i : c->qp_p) - 26;
 }
 
+static uint8_t avc_level(const Settings *c, unsigned mw, unsigned mh) {
+    if (c->level) return (uint8_t)c->level;
+    uint64_t mbs = (uint64_t)mw * mh;
+    uint64_t mbps = 0;
+    if (c->den && mbs) {
+        mbps = c->num > (UINT64_MAX - (c->den - 1)) / mbs ? UINT64_MAX : (mbs * c->num + c->den - 1) / c->den;
+    }
+    uint32_t br = c->peak > c->kbps ? c->peak : c->kbps;
+    if (mbs <= 8704 && mbps <= 522240 && br <= 50000) return 42;
+    if (mbs <= 36864 && mbps <= 2073600 && br <= 240000) return 52;
+    return 62;
+}
+
 static VAStatus avc_params(Driver *d, Job *j, const Settings *c, unsigned cur, unsigned prev) {
     bool idr = !d->frame_num, cabac = c->profile != 66;
     unsigned mw = (c->width + 15) / 16, mh = (c->height + 15) / 16;
     if (idr) {
         VAEncSequenceParameterBufferH264 seq = {
-            .level_idc = c->level ? c->level : mw * mh <= 8704 ? 42 : 52,
+            .level_idc = avc_level(c, mw, mh),
             .intra_period = c->keyint, .intra_idr_period = c->keyint, .ip_period = 1,
             .bits_per_second = c->kbps * 1000, .max_num_ref_frames = 1,
             .picture_width_in_mbs = mw, .picture_height_in_mbs = mh,

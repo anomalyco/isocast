@@ -2,57 +2,69 @@ namespace isocastd_linux
 
 // The leaves seal their issuers. Keep their linear sessions in worker-local
 // slots and use our own issuer for the completion and read-ahead queues.
-priv service Sessions {
-    fn next_bank() -> u16
-    fn store(move inner: codec.VideoSession) -> codec.VideoSession
-    fn borrow(s: codec.VideoSession) -> codec.VideoSession fails { codec.Error }
-    fn restore(s: codec.VideoSession, move inner: codec.VideoSession)
+priv linear struct Slot {
+    driver: Driver,
+    session: codec.VideoSession,
 }
 
-priv fn dispose_sessions(move live: Mutex<Vec<Option<codec.VideoSession>>>, kind: Driver)
-    needs { codec.vaapi.Sys, codec.vaapi.Scope, codec.openh264.Sys, codec.openh264.Scope } {
+priv service Sessions {
+    fn next_bank() -> u16
+    fn store(driver: Driver, move inner: codec.VideoSession) -> codec.VideoSession
+    fn borrow(s: codec.VideoSession) -> Slot fails { codec.Error }
+    fn restore(s: codec.VideoSession, move entry: Slot)
+}
+
+priv fn dispose_sessions(move live: Mutex<Vec<Option<Slot>>>)
+    needs { codec.nvenc.Sys, codec.nvenc.Scope, codec.vaapi.Sys, codec.vaapi.Scope, codec.openh264.Sys, codec.openh264.Scope } {
     let table = Mutex.into_inner(move live)
     let bank = 0u16
     Vec.drain_with(move table) { move entry =>
         bank += 1
         if move entry is .Some(left) {
-            if kind is .Va { provide { codec.vaapi.Encoder } { codec.VideoEncoder.close(move left) } }
-            else {
-                provide { codec.openh264.Encoder } { codec.VideoEncoder.close(move left) }
-                codec.openh264.free_bank(bank) ?? ()
+            let Slot { driver, session } = move left
+            match driver {
+                .Nv => { provide { codec.nvenc.Encoder } { codec.VideoEncoder.close(move session) } },
+                .Va => { provide { codec.vaapi.Encoder } { codec.VideoEncoder.close(move session) } },
+                .Soft => {
+                    provide { codec.openh264.Encoder } { codec.VideoEncoder.close(move session) }
+                    codec.openh264.free_bank(bank) ?? ()
+                },
             }
         }
     }
 }
 
-priv layer Handles(origin: codec.VideoSession.Issuer, kind: Driver): Sessions
-    needs { codec.vaapi.Sys, codec.vaapi.Scope, codec.openh264.Sys, codec.openh264.Scope } {
-    let live: Mutex<Vec<Option<codec.VideoSession>>> = Mutex.new(Vec.new_linear<Option<codec.VideoSession>>())
-    defer dispose_sessions(move live, kind)
+priv layer Handles(origin: codec.VideoSession.Issuer, _kind: Driver): Sessions
+    needs { codec.nvenc.Sys, codec.nvenc.Scope, codec.vaapi.Sys, codec.vaapi.Scope, codec.openh264.Sys, codec.openh264.Scope } {
+    let live: Mutex<Vec<Option<Slot>>> = Mutex.new(Vec.new_linear<Option<Slot>>())
+    defer dispose_sessions(move live)
     fn next_bank() -> u16 { live.with { mut table => (table.len()+1).to_u16() } }
-    fn store(move inner: codec.VideoSession) -> codec.VideoSession {
-        let pending = Option.Some(move inner)
+    fn store(driver: Driver, move inner: codec.VideoSession) -> codec.VideoSession {
+        let pending = Option.Some(Slot { driver, session: move inner })
         let slot = live.with { mut table =>
             table.push_linear(pending.take())
             table.len()-1
         }
-        if move pending is .Some(left) { left.abandon() }
+        if move pending is .Some(left) { let Slot { session, .. } = move left; session.abandon() }
         codec.VideoSession.mint(origin, slot.to_u32(), 1)
     }
-    fn borrow(s: codec.VideoSession) -> codec.VideoSession fails { codec.Error } {
+    fn borrow(s: codec.VideoSession) -> Slot fails { codec.Error } {
         let .Some((slot, _)) = s.parts(origin) else { fail .InvalidSession }
         let entry = live.with { mut table => table[slot.to_u64()].take() }
         let .Some(inner) = move entry else { fail .InvalidSession }
         move inner
     }
-    fn restore(s: codec.VideoSession, move inner: codec.VideoSession) {
-        let pending = Option.Some(move inner)
+    fn restore(s: codec.VideoSession, move entry: Slot) {
+        let pending = Option.Some(move entry)
         if s.parts(origin) is .Some((slot, _)) {
             live.with { mut table =>
-                if std.mem.replace(mut table[slot.to_u64()], pending.take()) is .Some(old) { old.abandon() }
+                if std.mem.replace(mut table[slot.to_u64()], pending.take()) is .Some(old) {
+                    let Slot { session, .. } = move old
+                    session.abandon()
+                }
             }
         }
-        if move pending is .Some(left) { left.abandon() }
+        if move pending is .Some(left) { let Slot { session, .. } = move left; session.abandon() }
     }
 }
 
@@ -88,21 +100,55 @@ priv fn release(token: frame.Token) needs { codec.nvenc.Sys, codec.vaapi.Sys, co
     }
 }
 
+priv fn open_soft(config: codec.VideoConfig) -> codec.VideoSession
+    needs { codec.openh264.Sys, codec.openh264.Scope, Sessions } fails { codec.Error } {
+    // The encoder consumes a single staging slot synchronously.
+    // A passthrough token can belong to a different capture bank.
+    let bank = Sessions.next_bank()
+    codec.openh264.alloc_bank(bank, 1, config.width, config.height)?
+    errdefer { codec.openh264.free_bank(bank) ?? () }
+    codec.openh264.open_with(config, codec.openh264.Config {})?
+}
+
+priv fn open_exact(driver: Driver, config: codec.VideoConfig) -> codec.VideoSession
+    needs { codec.nvenc.Sys, codec.nvenc.Scope, codec.vaapi.Sys, codec.vaapi.Scope,
+        codec.openh264.Sys, codec.openh264.Scope, Sessions } fails { codec.Error } {
+    match driver {
+        .Nv => { provide { codec.nvenc.Encoder } { Sessions.store(.Nv, codec.VideoEncoder.open(config)?) } },
+        .Va => {
+            let va = config.clone()
+            va.control = va_rate(config.control)?
+            provide { codec.vaapi.Encoder } { Sessions.store(.Va, codec.VideoEncoder.open(va)?) }
+        },
+        .Soft => Sessions.store(.Soft, open_soft(config)?),
+    }
+}
+
+priv fn nv_can_fallback(video: codec.VideoCodec, format: frame.PixelFormat, err: codec.Error) -> bool {
+    video == .H264 && format == .Nv12 &&
+        (err is .Disabled | .InvalidConfig | .Backpressure | .Fault)
+}
+
 priv layer Encoders(kind: Driver, audio: codec.AudioSession.Issuer): isocastd_core.Codecs
     needs { codec.VideoEncoder, codec.AudioEncoder, codec.nvenc.Sys, codec.nvenc.Scope, codec.vaapi.Sys,
-        codec.vaapi.Scope, codec.openh264.Sys, capture.v4l2.Sys, capture.pipewire.Sys, Native, Completions, Sessions, isocastd_core.Host } {
+        codec.vaapi.Scope, codec.openh264.Sys, codec.openh264.Scope, capture.v4l2.Sys, capture.pipewire.Sys, Native, Completions, Sessions, isocastd_core.Host } {
     fn open_video(config: codec.VideoConfig, _software: bool, limit: u32) -> codec.VideoSession fails { codec.Error } {
         if limit == 0 || config.b_frames != 0 { fail .InvalidConfig }
         codec.VideoEncoder.open(config)?
     }
+    fn reopen_video(prev: codec.VideoSession, config: codec.VideoConfig, _software: bool, limit: u32) -> codec.VideoSession fails { codec.Error } {
+        if limit == 0 || config.b_frames != 0 { fail .InvalidConfig }
+        let entry = Sessions.borrow(prev)?
+        let driver = entry.driver
+        Sessions.restore(prev, move entry)
+        open_exact(driver, config)?
+    }
     fn released_surface(s: codec.VideoSession) -> Option<frame.Token> {
-        match kind {
-            .Nv => codec.nvenc.released_surface(s),
-            .Va => {
-                let inner = Sessions.borrow(s) ?? return .None
-                defer Sessions.restore(s, move inner)
-                codec.vaapi.released_surface(inner)
-            },
+        let entry = Sessions.borrow(s) ?? return .None
+        defer Sessions.restore(s, move entry)
+        match entry.driver {
+            .Nv => codec.nvenc.released_surface(entry.session),
+            .Va => codec.vaapi.released_surface(entry.session),
             .Soft => Completions.take(s),
         }
     }
@@ -110,11 +156,16 @@ priv layer Encoders(kind: Driver, audio: codec.AudioSession.Issuer): isocastd_co
         isocastd_core.Host.sleep_until(isocastd_core.Host.now_ticks()+141120*std.num.min(ms, 1u32).to_u64())
     }
     fn last_status(s: codec.VideoSession) -> i32 {
-        if kind is .Nv { return codec.nvenc.last_status(s) }
-        if kind is .Soft { return 0 }
-        let inner = Sessions.borrow(s) ?? return 0
-        defer Sessions.restore(s, move inner)
-        codec.vaapi.last_status(inner)
+        let entry = Sessions.borrow(s) ?? return 0
+        defer Sessions.restore(s, move entry)
+        match entry.driver {
+            .Nv => codec.nvenc.last_status(entry.session),
+            .Va => codec.vaapi.last_status(entry.session),
+            .Soft => {
+                let qp = codec.openh264.take_quality_step_qp(entry.session)
+                if qp > 0 { codec.openh264.QUALITY_STEP_BASE + qp } else { 0 }
+            },
+        }
     }
     fn needs_restart(status: i32) -> bool {
         match kind { .Nv => codec.nvenc.needs_restart(status), .Va => codec.vaapi.needs_restart(status), .Soft => false }
@@ -124,7 +175,7 @@ priv layer Encoders(kind: Driver, audio: codec.AudioSession.Issuer): isocastd_co
     fn open_audio(config: codec.AudioConfig) -> codec.AudioSession fails { codec.Error } { codec.AudioEncoder.open(config)? }
     fn priming_frames(_s: codec.AudioSession) -> u32 { 1600 }
     fn submit_pcm(mut s: codec.AudioSession, samples: [f32], frames: u32, channels: u8, pts: i64, epoch: u64) fails { codec.Error } {
-        if frames != 1024 || channels != 2 { fail .InvalidConfig }
+        if frames != 1024 || (channels != 1 && channels != 2) || samples.len() != frames.to_u64() * channels.to_u64() { fail .InvalidConfig }
         checked(Native.aac_submit(handle(s, audio)?, samples, pts, epoch))?
     }
     fn release_audio_packet(token: frame.Token) { Native.aac_release(token.bits()) }
@@ -151,13 +202,34 @@ test "VA-API maps default quality to QP and preserves bitrate modes" {
     checked(if ok { 0 } else { -4 })?
 }
 
+test "NVENC fallback applies only to NV12 H.264 and bank hint selects storage" {
+    assert nv_can_fallback(.H264, .Nv12, .Backpressure)
+    assert nv_can_fallback(.H264, .Nv12, .InvalidConfig)
+    assert nv_can_fallback(.H264, .Nv12, .Disabled)
+    assert nv_can_fallback(.H264, .Nv12, .Fault)
+    assert !nv_can_fallback(.H264, .Nv12, .InvalidSession)
+    assert !nv_can_fallback(.H264, .Bgra8, .Backpressure)
+    assert !nv_can_fallback(.Hevc, .Nv12, .Backpressure)
+    assert nv_uses_opaque(17001, .Nv12, .Nv)
+    assert !nv_uses_opaque(17001, .Nv12, .Soft)
+    assert nv_uses_opaque(17001, .P010, .Nv)
+    assert !nv_uses_opaque(17001, .Bgra8, .Nv)
+    assert nv_uses_opaque(19150, .Bgra8, .Nv)
+    provide { BankHints } {
+        assert BankHint.take().is_none()
+        BankHint.set(.Soft)
+        assert BankHint.take() is .Some(.Soft)
+        assert BankHint.take().is_none()
+    }
+}
+
 // The core requests a reusable drain fence at warmup and split boundaries.
 // The native hardware flush operation is EOS. Keep zero-reorder sessions live
 // and leave EOS to close. VA-API is asynchronous; keep its first ready packet
 // for the next poll, so a boundary is also a fence for that surface.
 priv layer Video(kind: Driver, origin: codec.VideoSession.Issuer): codec.VideoEncoder
     needs { codec.nvenc.Sys, codec.nvenc.Scope, codec.vaapi.Sys, codec.vaapi.Scope,
-        codec.openh264.Sys, codec.openh264.Scope, Native, Completions, Sessions, isocastd_core.Host } {
+        codec.openh264.Sys, codec.openh264.Scope, Native, Completions, Sessions, BankHint, std.sys.Stdio, isocastd_core.Host } {
     let saved: Mutex<Vec<(u32, u32, frame.PacketDesc)>> = Mutex.new(Vec.new<(u32, u32, frame.PacketDesc)>())
     fn capabilities() -> codec.Capabilities fails { codec.Error } {
         match kind {
@@ -168,34 +240,40 @@ priv layer Video(kind: Driver, origin: codec.VideoSession.Issuer): codec.VideoEn
     }
     fn open(config: codec.VideoConfig) -> codec.VideoSession fails { codec.Error } {
         match kind {
-            .Nv => { provide { codec.nvenc.Encoder } { codec.VideoEncoder.open(config)? } },
-            .Va => {
-                let va = config.clone()
-                va.control = va_rate(config.control)?
-                provide { codec.vaapi.Encoder } { Sessions.store(codec.VideoEncoder.open(va)?) }
+            .Nv => {
+                match try { provide { codec.nvenc.Encoder } { codec.VideoEncoder.open(config)? } } {
+                    .Ok(inner) => {
+                        if config.format == .Nv12 || config.format == .P010 { BankHint.set(.Nv) }
+                        Sessions.store(.Nv, move inner)
+                    },
+                    .Err(err) => {
+                        if nv_can_fallback(config.codec, config.format, err) {
+                            if (try open_soft(config)) is .Ok(soft) {
+                                std.sys.Stdio.eprintln("isocastd: NVENC encoder could not open (${config.width}x${config.height}: $err); using OpenH264")
+                                BankHint.set(.Soft)
+                                return Sessions.store(.Soft, move soft)
+                            }
+                        }
+                        fail err
+                    },
+                }
             },
-            .Soft => {
-                // The encoder consumes a single staging slot synchronously.
-                // A passthrough token can belong to a different capture bank.
-                let bank = Sessions.next_bank()
-                codec.openh264.alloc_bank(bank, 1, config.width, config.height)?
-                errdefer { codec.openh264.free_bank(bank) ?? () }
-                Sessions.store(codec.openh264.open_with(config, codec.openh264.Config {})?)
-            },
+            .Va => open_exact(.Va, config)?,
+            .Soft => open_exact(.Soft, config)?,
         }
     }
     fn submit(mut s: codec.VideoSession, surface: frame.SurfaceDesc, options: codec.SubmitOptions) fails { codec.Error } {
-        match kind {
-            .Nv => { provide { codec.nvenc.Encoder } { codec.VideoEncoder.submit(mut s, surface, options)? } },
+        let entry = Sessions.borrow(s)?
+        defer Sessions.restore(s, move entry)
+        match entry.driver {
+            .Nv => { provide { codec.nvenc.Encoder } { codec.VideoEncoder.submit(mut entry.session, surface, options)? } },
             .Va => {
                 let .Some((slot, gen)) = s.parts(origin) else { fail .InvalidSession }
-                let inner = Sessions.borrow(s)?
-                defer Sessions.restore(s, move inner)
                 provide { codec.vaapi.Encoder } {
-                    codec.VideoEncoder.submit(mut inner, surface, options)?
+                    codec.VideoEncoder.submit(mut entry.session, surface, options)?
                     let deadline = isocastd_core.Host.now_ticks()+141120000
                     loop {
-                        if codec.VideoEncoder.poll(mut inner)? is .Some(packet) {
+                        if codec.VideoEncoder.poll(mut entry.session)? is .Some(packet) {
                             saved.with { mut q => q.push((slot, gen, packet)) }
                             break
                         }
@@ -212,16 +290,16 @@ priv layer Video(kind: Driver, origin: codec.VideoSession.Issuer): codec.VideoEn
                 let input = surface
                 let .Some((slot, _)) = s.parts(origin) else { fail .InvalidSession }
                 input.token = codec.openh264.write_nv12(slot.to_u16()+1, 0, bytes)?
-                let inner = Sessions.borrow(s)?
-                defer Sessions.restore(s, move inner)
-                provide { codec.openh264.Encoder } { codec.VideoEncoder.submit(mut inner, input, options)? }
+                provide { codec.openh264.Encoder } { codec.VideoEncoder.submit(mut entry.session, input, options)? }
                 Completions.push(s, token)
             },
         }
     }
     fn poll(mut s: codec.VideoSession) -> Option<frame.PacketDesc> fails { codec.Error } {
-        match kind {
-            .Nv => { provide { codec.nvenc.Encoder } { codec.VideoEncoder.poll(mut s)? } },
+        let entry = Sessions.borrow(s)?
+        defer Sessions.restore(s, move entry)
+        match entry.driver {
+            .Nv => { provide { codec.nvenc.Encoder } { codec.VideoEncoder.poll(mut entry.session)? } },
             .Va => {
                 let .Some((slot, gen)) = s.parts(origin) else { fail .InvalidSession }
                 let next: Option<frame.PacketDesc> = saved.with { mut q =>
@@ -232,15 +310,9 @@ priv layer Video(kind: Driver, origin: codec.VideoSession.Issuer): codec.VideoEn
                     Option.None
                 }
                 if next.is_some() { return next }
-                let inner = Sessions.borrow(s)?
-                defer Sessions.restore(s, move inner)
-                provide { codec.vaapi.Encoder } { codec.VideoEncoder.poll(mut inner)? }
+                provide { codec.vaapi.Encoder } { codec.VideoEncoder.poll(mut entry.session)? }
             },
-            .Soft => {
-                let inner = Sessions.borrow(s)?
-                defer Sessions.restore(s, move inner)
-                provide { codec.openh264.Encoder } { codec.VideoEncoder.poll(mut inner)? }
-            },
+            .Soft => { provide { codec.openh264.Encoder } { codec.VideoEncoder.poll(mut entry.session)? } },
         }
     }
     fn release_packet(token: frame.Token) { release(token) }
@@ -249,31 +321,29 @@ priv layer Video(kind: Driver, origin: codec.VideoSession.Issuer): codec.VideoEn
     fn set_bitrate(mut _s: codec.VideoSession, _kbps: u32) fails { codec.Error } { fail .Disabled }
     fn set_gpu_load_hint(mut _s: codec.VideoSession, _hint: codec.GpuLoadHint) fails { codec.Error } { fail .Disabled }
     fn close(move s: codec.VideoSession) {
-        match kind {
-            .Nv => { provide { codec.nvenc.Encoder } { codec.VideoEncoder.close(move s) } },
-            .Va => {
-                if s.parts(origin) is .Some((slot, gen)) {
-                    saved.with { mut q =>
-                        let i = 0u64
-                        while i < q.len() {
-                            let (k, g, p) = q[i]
-                            if k == slot && g == gen { codec.vaapi.release_packet(p.token); let _ = q.try_remove(i) }
-                            else { i += 1 }
+        if (try Sessions.borrow(s)) is .Ok(entry) {
+            let Slot { driver, session } = move entry
+            match driver {
+                .Nv => { provide { codec.nvenc.Encoder } { codec.VideoEncoder.close(move session) } },
+                .Va => {
+                    if s.parts(origin) is .Some((slot, gen)) {
+                        saved.with { mut q =>
+                            let i = 0u64
+                            while i < q.len() {
+                                let (k, g, p) = q[i]
+                                if k == slot && g == gen { codec.vaapi.release_packet(p.token); let _ = q.try_remove(i) }
+                                else { i += 1 }
+                            }
                         }
                     }
-                }
-                if (try Sessions.borrow(s)) is .Ok(inner) {
-                    provide { codec.vaapi.Encoder } { codec.VideoEncoder.close(move inner) }
-                }
-                s.abandon()
-            },
-            .Soft => {
-                if (try Sessions.borrow(s)) is .Ok(inner) {
-                    provide { codec.openh264.Encoder } { codec.VideoEncoder.close(move inner) }
+                    provide { codec.vaapi.Encoder } { codec.VideoEncoder.close(move session) }
+                },
+                .Soft => {
+                    provide { codec.openh264.Encoder } { codec.VideoEncoder.close(move session) }
                     if s.parts(origin) is .Some((slot, _)) { codec.openh264.free_bank(slot.to_u16()+1) ?? () }
-                }
-                s.abandon()
-            },
+                },
+            }
         }
+        s.abandon()
     }
 }

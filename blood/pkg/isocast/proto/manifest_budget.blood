@@ -1,0 +1,638 @@
+namespace isocast.proto
+
+/// Shared size and collection bounds matching the take manifest readers.
+pub const MAX_MANIFEST_BYTES: u64 = 4_194_304
+pub const MANIFEST_FINAL_RESERVE_BYTES: u64 = 262_144
+pub const MAX_LIVE_MANIFEST_BYTES: u64 = MAX_MANIFEST_BYTES - MANIFEST_FINAL_RESERVE_BYTES
+pub const MAX_MANIFEST_FILES: u64 = 1000
+pub const MAX_MANIFEST_MARKERS: u64 = 65_536
+pub const MAX_MANIFEST_MARKER_BYTES: u64 = 2_097_152
+pub const MAX_MANIFEST_PAUSES: u64 = 4096
+pub const MAX_MANIFEST_PAUSE_BYTES: u64 = 761_856
+pub const MAX_MANIFEST_SCENES: u64 = 4096
+pub const MAX_MANIFEST_SCENE_BYTES: u64 = 393_216
+pub const MAX_MANIFEST_VERTICAL_SCENE_BYTES: u64 = 262_144
+pub const MAX_MANIFEST_TRANSITION_BYTES: u64 = 4096
+pub const MAX_MANIFEST_COVERS: u64 = 1024
+pub const MAX_MANIFEST_COVER_BYTES: u64 = 131_072
+pub const MAX_MANIFEST_COVER_REASON_BYTES: u64 = 200
+pub const MAX_MANIFEST_ZOOMS: u64 = 1024
+pub const MAX_MANIFEST_ZOOM_BYTES: u64 = 131_072
+pub const MAX_MANIFEST_AUDIO_STOPS_PER_FILE: u64 = 1024
+pub const MAX_MANIFEST_AUDIO_STOP_BYTES: u64 = 262_144
+pub const MAX_MANIFEST_WARNINGS_LIVE: u64 = 256
+pub const MAX_MANIFEST_WARNING_BYTES: u64 = 49_152
+pub const MAX_MANIFEST_ERRORS_LIVE: u64 = 256
+pub const MAX_MANIFEST_ERROR_BYTES: u64 = 49_152
+pub const MAX_MANIFEST_WARNINGS_READER: u64 = 32_768
+pub const MAX_MANIFEST_ERRORS_READER: u64 = 32_768
+pub const MAX_MANIFEST_INCIDENTS_READER: u64 = 256
+pub const MAX_MANIFEST_MESSAGE_BYTES: u64 = 1024
+pub const MAX_MANIFEST_INCIDENT_REASON_BYTES: u64 = 512
+
+priv const MANIFEST_TRIM_WARNING: str = "Manifest history was trimmed to fit the 4 MiB limit; final take state and files were preserved"
+priv const MANIFEST_ZOOM_LIMIT_WARNING: str = "Manifest zoom history reached its size limit; later zoom spans were not saved to the manifest"
+priv const MANIFEST_AUDIO_STOP_LIMIT_WARNING: str = "Manifest audio dropout history reached its size limit; later audio stops were not saved to the manifest"
+
+/// Truncate UTF-8 text on a scalar boundary without splitting multi-byte code points.
+pub fn cap_manifest_text(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let cut = max_bytes
+    while cut > 0 && (s.byte(cut) & 0xc0) == 0x80 { cut -= 1 }
+    s[0..cut].clone()
+}
+
+priv fn json_value_len_at(v: std.json.Value, mut total: u64, limit: u64, depth: u64) -> bool {
+    if depth > 64 || total > limit { return false }
+    match v {
+        .Null => { total = total.saturating_add(4) },
+        .Bool { value } => { total = total.saturating_add(if value { 4 } else { 5 }) },
+        .Number { value } => { total = total.saturating_add(value.text.len()) },
+        .Str { value } => { total = total.saturating_add(std.json.str_encoded_len(value)) },
+        .List { items } => {
+            total = total.saturating_add(2)
+            if total > limit { return false }
+            for i in 0..items.len() {
+                if i > 0 { total = total.saturating_add(1) }
+                if total > limit { return false }
+                if !json_value_len_at(items.get(i), mut total, limit, depth + 1) { return false }
+            }
+        },
+        .Object { keys, values } => {
+            total = total.saturating_add(2)
+            if total > limit { return false }
+            for i in 0..keys.len() {
+                if i > 0 { total = total.saturating_add(1) }
+                total = total.saturating_add(std.json.str_encoded_len(keys.get(i))).saturating_add(1)
+                if total > limit { return false }
+                if !json_value_len_at(values.get(i), mut total, limit, depth + 1) { return false }
+            }
+        },
+    }
+    total <= limit
+}
+
+/// Exact JSON-encoded byte count with zero allocations, stopping above `limit`.
+pub fn json_value_encoded_len(v: std.json.Value, limit: u64) -> Option<u64> {
+    let total = 0u64
+    if json_value_len_at(v, mut total, limit, 0) { .Some(total) } else { .None }
+}
+
+/// Keep a scene-change transition compact before storing it in the take manifest.
+pub fn bound_manifest_transition(v: std.json.Value) -> std.json.Value {
+    if v.is_null() { return .Null }
+    if json_value_encoded_len(v, MAX_MANIFEST_TRANSITION_BYTES).is_some() { return v.clone() }
+    let kind = cap_manifest_text(text(v, "kind", "cut"), 64)
+    if kind == "cut" || kind.is_empty() { return .Null }
+    object([("kind", string(kind))])
+}
+
+/// Upper bound on the JSON-encoded bytes of one marker (never underestimates).
+pub fn marker_encoded_bytes(mark: Marker, with_comma: bool) -> u64 {
+    let n = 52u64.saturating_add(std.json.str_encoded_len(mark.label))
+    if with_comma { n.saturating_add(1) } else { n }
+}
+
+priv fn marker_encoded_min_bytes(mark: Marker, with_comma: bool) -> u64 {
+    let n = 27u64.saturating_add(std.json.str_encoded_len(mark.label))
+    if with_comma { n.saturating_add(1) } else { n }
+}
+
+pub fn markers_encoded_bytes(xs: [Marker]) -> u64 {
+    let total = 0u64
+    for i in 0..xs.len() { total = total.saturating_add(marker_encoded_bytes(xs[i], i > 0)) }
+    total
+}
+
+pub fn pause_encoded_bytes(with_comma: bool) -> u64 {
+    if with_comma { 186u64 } else { 185u64 }
+}
+
+pub fn pauses_encoded_bytes(xs: [Pause]) -> u64 {
+    let total = 0u64
+    for i in 0..xs.len() { total = total.saturating_add(pause_encoded_bytes(i > 0)) }
+    total
+}
+
+pub fn scene_change_encoded_bytes(sc: SceneChange, with_comma: bool) -> u64 {
+    let tr = json_value_encoded_len(sc.transition, MAX_MANIFEST_BYTES) ?? MAX_MANIFEST_BYTES
+    let n = 66u64.saturating_add(std.json.str_encoded_len(sc.scene)).saturating_add(tr)
+    if with_comma { n.saturating_add(1) } else { n }
+}
+
+priv fn scene_change_encoded_min_bytes(sc: SceneChange, with_comma: bool) -> u64 {
+    let n = 45u64.saturating_add(std.json.str_encoded_len(sc.scene))
+    if with_comma { n.saturating_add(1) } else { n }
+}
+
+pub fn scenes_encoded_bytes(xs: [SceneChange]) -> u64 {
+    let total = 0u64
+    for i in 0..xs.len() { total = total.saturating_add(scene_change_encoded_bytes(xs[i], i > 0)) }
+    total
+}
+
+pub fn cover_encoded_bytes(span: CoverSpan, with_comma: bool) -> u64 {
+    let n = 95u64.saturating_add(std.json.str_encoded_len(span.reason))
+    if with_comma { n.saturating_add(1) } else { n }
+}
+
+priv fn cover_encoded_min_bytes(span: CoverSpan, with_comma: bool) -> u64 {
+    let n = 45u64.saturating_add(std.json.str_encoded_len(span.reason))
+    if with_comma { n.saturating_add(1) } else { n }
+}
+
+pub fn covers_encoded_bytes(xs: [CoverSpan]) -> u64 {
+    let total = 0u64
+    for i in 0..xs.len() { total = total.saturating_add(cover_encoded_bytes(xs[i], i > 0)) }
+    total
+}
+
+pub fn zoom_encoded_bytes(span: ZoomSpan, with_comma: bool) -> u64 {
+    let n = 95u64.saturating_add(std.json.str_encoded_len(span.source))
+    if with_comma { n.saturating_add(1) } else { n }
+}
+
+priv fn zoom_encoded_min_bytes(span: ZoomSpan, with_comma: bool) -> u64 {
+    let n = 45u64.saturating_add(std.json.str_encoded_len(span.source))
+    if with_comma { n.saturating_add(1) } else { n }
+}
+
+pub fn zooms_encoded_bytes(xs: [ZoomSpan]) -> u64 {
+    let total = 0u64
+    for i in 0..xs.len() { total = total.saturating_add(zoom_encoded_bytes(xs[i], i > 0)) }
+    total
+}
+
+pub fn audio_stop_encoded_bytes(stop: AudioStop, with_comma: bool) -> u64 {
+    let n = 127u64.saturating_add(std.json.str_encoded_len(stop.source)).saturating_add(std.json.str_encoded_len(stop.reason))
+    if with_comma { n.saturating_add(1) } else { n }
+}
+
+priv fn audio_stop_encoded_min_bytes(stop: AudioStop, with_comma: bool) -> u64 {
+    let n = 68u64.saturating_add(std.json.str_encoded_len(stop.source)).saturating_add(std.json.str_encoded_len(stop.reason))
+    if with_comma { n.saturating_add(1) } else { n }
+}
+
+pub fn manifest_audio_stops_encoded_bytes(m: Manifest) -> u64 {
+    let total = 0u64
+    for f in m.files {
+        for i in 0..f.audio_stops.len() {
+            total = total.saturating_add(audio_stop_encoded_bytes(f.audio_stops[i], i > 0))
+        }
+    }
+    total
+}
+
+pub fn str_array_encoded_bytes(xs: [str]) -> u64 {
+    let total = 0u64
+    for i in 0..xs.len() {
+        if i > 0 { total = total.saturating_add(1) }
+        total = total.saturating_add(std.json.str_encoded_len(xs[i]))
+    }
+    total
+}
+
+priv fn manifest_file_encoded_bytes(f: ManifestFile, with_comma: bool) -> u64 {
+    let n = 440u64
+        .saturating_add(std.json.str_encoded_len(f.path))
+        .saturating_add(std.json.str_encoded_len(f.source))
+        .saturating_add(std.json.str_encoded_len(f.kind))
+        .saturating_add(std.json.str_encoded_len(f.codec))
+    for i in 0..f.audio.len() {
+        let a = 35u64.saturating_add(std.json.str_encoded_len(f.audio[i].source))
+        n = n.saturating_add(a)
+    }
+    for i in 0..f.audio_stops.len() {
+        n = n.saturating_add(audio_stop_encoded_bytes(f.audio_stops[i], i > 0))
+    }
+    if with_comma { n.saturating_add(1) } else { n }
+}
+
+priv fn incident_encoded_bytes(inc: Incident, with_comma: bool) -> u64 {
+    let n = 290u64
+        .saturating_add(std.json.str_encoded_len(inc.scope))
+        .saturating_add(std.json.str_encoded_len(inc.owner_id))
+        .saturating_add(std.json.str_encoded_len(inc.fault_kind))
+        .saturating_add(std.json.str_encoded_len(inc.state))
+        .saturating_add(std.json.str_encoded_len(inc.reason))
+    if with_comma { n.saturating_add(1) } else { n }
+}
+
+/// Conservative upper bound on `manifest_json(m).len()` without allocating.
+pub fn manifest_encoded_bytes_bound(m: Manifest) -> u64 {
+    let n = 520u64
+        .saturating_add(std.json.str_encoded_len(m.session))
+        .saturating_add(std.json.str_encoded_len(m.folder))
+        .saturating_add(std.json.str_encoded_len(m.setup))
+        .saturating_add(std.json.str_encoded_len(m.status))
+        .saturating_add(std.json.str_encoded_len(m.started_at))
+    if m.stopped_at is .Some(s) { n = n.saturating_add(std.json.str_encoded_len(s)) }
+    if m.pointer is .Some(p) { n = n.saturating_add(std.json.str_encoded_len(p)) }
+    for i in 0..m.files.len() { n = n.saturating_add(manifest_file_encoded_bytes(m.files[i], i > 0)) }
+    n = n.saturating_add(markers_encoded_bytes(m.markers))
+    n = n.saturating_add(pauses_encoded_bytes(m.pauses))
+    n = n.saturating_add(zooms_encoded_bytes(m.zooms))
+    n = n.saturating_add(covers_encoded_bytes(m.covers))
+    n = n.saturating_add(scenes_encoded_bytes(m.vertical_scenes))
+    n = n.saturating_add(scenes_encoded_bytes(m.scenes))
+    n = n.saturating_add(str_array_encoded_bytes(m.errors))
+    n = n.saturating_add(str_array_encoded_bytes(m.warnings))
+    for i in 0..m.video_recovery.incidents.len() {
+        n = n.saturating_add(incident_encoded_bytes(m.video_recovery.incidents[i], i > 0))
+    }
+    n
+}
+
+/// Append a deduplicated, length-bounded warning within the manifest warning budget.
+pub fn push_manifest_warning(mut m: Manifest, raw: str) -> bool {
+    let text = cap_manifest_text(raw, MAX_MANIFEST_MESSAGE_BYTES)
+    if text.is_empty() || m.warnings.contains(text) { return false }
+    if m.warnings.len() >= MAX_MANIFEST_WARNINGS_LIVE { return false }
+    let add = std.json.str_encoded_len(text).saturating_add(if m.warnings.is_empty() { 0u64 } else { 1u64 })
+    if str_array_encoded_bytes(m.warnings).saturating_add(add) > MAX_MANIFEST_WARNING_BYTES { return false }
+    m.warnings.push(text)
+    true
+}
+
+/// Append a deduplicated, length-bounded error within the manifest error budget.
+pub fn push_manifest_error(mut m: Manifest, raw: str) -> bool {
+    let text = cap_manifest_text(raw, MAX_MANIFEST_MESSAGE_BYTES)
+    if text.is_empty() || m.errors.contains(text) { return false }
+    if m.errors.len() >= MAX_MANIFEST_ERRORS_LIVE { return false }
+    let add = std.json.str_encoded_len(text).saturating_add(if m.errors.is_empty() { 0u64 } else { 1u64 })
+    if str_array_encoded_bytes(m.errors).saturating_add(add) > MAX_MANIFEST_ERROR_BYTES { return false }
+    m.errors.push(text)
+    true
+}
+
+/// Append a mouse-zoom span while staying inside the zoom and live manifest budgets.
+pub fn push_manifest_zoom(mut m: Manifest, source: str, time: f64) -> bool {
+    let span = ZoomSpan { source: cap_manifest_text(source, 128), start_seconds: time }
+    let add = zoom_encoded_bytes(span, !m.zooms.is_empty())
+    let used = zooms_encoded_bytes(m.zooms)
+    if m.zooms.len() >= MAX_MANIFEST_ZOOMS
+        || used.saturating_add(add) > MAX_MANIFEST_ZOOM_BYTES
+        || manifest_encoded_bytes_bound(m).saturating_add(add) > MAX_LIVE_MANIFEST_BYTES {
+        let _ = push_manifest_warning(mut m, MANIFEST_ZOOM_LIMIT_WARNING)
+        return false
+    }
+    m.zooms.push(span)
+    true
+}
+
+/// Append an audio-stop span on file `file_index`, reusing caller-cached byte totals across files.
+pub fn push_manifest_audio_stop_budgeted(
+    mut m: Manifest, file_index: u64, stop: AudioStop, mut stops_bytes: u64, mut total_bytes: u64,
+) -> bool {
+    if file_index >= m.files.len() { return false }
+    if m.files[file_index].audio_stops.len() >= MAX_MANIFEST_AUDIO_STOPS_PER_FILE {
+        let _ = push_manifest_warning(mut m, MANIFEST_AUDIO_STOP_LIMIT_WARNING)
+        return false
+    }
+    let row = AudioStop {
+        source: cap_manifest_text(stop.source, 128),
+        track: stop.track,
+        time_seconds: stop.time_seconds,
+        resumed_seconds: stop.resumed_seconds,
+        reason: cap_manifest_text(stop.reason, 256),
+    }
+    if total_bytes == 0 {
+        stops_bytes = manifest_audio_stops_encoded_bytes(m)
+        total_bytes = manifest_encoded_bytes_bound(m)
+    }
+    let add = audio_stop_encoded_bytes(row, !m.files[file_index].audio_stops.is_empty())
+    if stops_bytes.saturating_add(add) > MAX_MANIFEST_AUDIO_STOP_BYTES
+        || total_bytes.saturating_add(add) > MAX_LIVE_MANIFEST_BYTES {
+        let _ = push_manifest_warning(mut m, MANIFEST_AUDIO_STOP_LIMIT_WARNING)
+        return false
+    }
+    m.files[file_index].audio_stops.push(row)
+    stops_bytes = stops_bytes.saturating_add(add)
+    total_bytes = total_bytes.saturating_add(add)
+    true
+}
+
+/// Append an audio-stop span on file `file_index` within the per-file and total audio-stop budgets.
+pub fn push_manifest_audio_stop(mut m: Manifest, file_index: u64, stop: AudioStop) -> bool {
+    let stops_bytes = 0u64
+    let total_bytes = 0u64
+    push_manifest_audio_stop_budgeted(mut m, file_index, stop, mut stops_bytes, mut total_bytes)
+}
+
+priv fn ensure_trim_warning(mut m: Manifest) {
+    if m.warnings.contains(MANIFEST_TRIM_WARNING) { return }
+    if m.warnings.len() >= MAX_MANIFEST_WARNINGS_READER {
+        if m.warnings.len() > 0 { m.warnings[m.warnings.len() - 1] = MANIFEST_TRIM_WARNING.clone() }
+    } else {
+        m.warnings.push(MANIFEST_TRIM_WARNING.clone())
+    }
+}
+
+priv fn trim_scene_list(mut xs: Vec<SceneChange>, excess: u64) {
+    let freed = 0u64
+    let keep = xs.len()
+    while keep > 0 && freed < excess {
+        keep -= 1
+        freed = freed.saturating_add(scene_change_encoded_min_bytes(xs[keep], keep > 0))
+    }
+    xs.truncate(keep)
+}
+
+priv fn trim_zoom_list(mut xs: Vec<ZoomSpan>, excess: u64) {
+    let freed = 0u64
+    let keep = xs.len()
+    while keep > 0 && freed < excess {
+        keep -= 1
+        freed = freed.saturating_add(zoom_encoded_min_bytes(xs[keep], keep > 0))
+    }
+    xs.truncate(keep)
+}
+
+priv fn trim_cover_list(mut xs: Vec<CoverSpan>, excess: u64) {
+    let freed = 0u64
+    let keep = xs.len()
+    while keep > 0 && freed < excess {
+        keep -= 1
+        freed = freed.saturating_add(cover_encoded_min_bytes(xs[keep], keep > 0))
+    }
+    xs.truncate(keep)
+}
+
+priv fn trim_marker_list(mut xs: Vec<Marker>, excess: u64) {
+    let freed = 0u64
+    let keep = xs.len()
+    while keep > 0 && freed < excess {
+        keep -= 1
+        freed = freed.saturating_add(marker_encoded_min_bytes(xs[keep], keep > 0))
+    }
+    xs.truncate(keep)
+}
+
+priv fn trim_audio_stops(mut files: Vec<ManifestFile>, excess: u64) {
+    let freed = 0u64
+    let fi = files.len()
+    while fi > 0 && freed < excess {
+        fi -= 1
+        let keep = files[fi].audio_stops.len()
+        while keep > 0 && freed < excess {
+            keep -= 1
+            freed = freed.saturating_add(audio_stop_encoded_min_bytes(files[fi].audio_stops[keep], keep > 0))
+        }
+        files[fi].audio_stops.truncate(keep)
+    }
+}
+
+priv fn trim_pause_list(mut xs: Vec<Pause>, excess: u64) {
+    let freed = 0u64
+    let keep = xs.len()
+    while keep > 0 && freed < excess {
+        keep -= 1
+        freed = freed.saturating_add(if keep > 0 { 86u64 } else { 85u64 })
+    }
+    xs.truncate(keep)
+}
+
+priv fn compact_messages(mut xs: Vec<str>, max_each: u64, excess: u64, pin: str) {
+    for i in 0..xs.len() {
+        if xs[i].len() > max_each { xs[i] = cap_manifest_text(xs[i], max_each) }
+    }
+    let freed = 0u64
+    let keep = xs.len()
+    while keep > 0 && freed < excess {
+        keep -= 1
+        freed = freed.saturating_add(std.json.str_encoded_len(xs[keep]).saturating_add(if keep > 0 { 1u64 } else { 0u64 }))
+    }
+    xs.truncate(keep)
+    if !pin.is_empty() && !xs.contains(pin) { xs.push(pin.clone()) }
+}
+
+/// Fit a take manifest within all reader limits (4 MiB and collection caps)
+/// while preserving its final state, timestamps and recorded file list.
+pub fn fit_manifest_for_disk(m: Manifest) -> (Manifest, Option<str>) {
+    let out = m.clone()
+    let trimmed = false
+    if out.pauses.len() > MAX_MANIFEST_PAUSES {
+        out.pauses.truncate(MAX_MANIFEST_PAUSES)
+        trimmed = true
+    }
+    if out.markers.len() > MAX_MANIFEST_MARKERS {
+        out.markers.truncate(MAX_MANIFEST_MARKERS)
+        trimmed = true
+    }
+    if out.video_recovery.incidents.len() > MAX_MANIFEST_INCIDENTS_READER {
+        let drop_n = out.video_recovery.incidents.len() - 64
+        let kept: Vec<Incident> = []
+        for i in drop_n..out.video_recovery.incidents.len() {
+            kept.push(out.video_recovery.incidents[i].clone())
+        }
+        out.video_recovery.incidents = kept
+        out.video_recovery.history_limited = true
+        trimmed = true
+    }
+    if out.warnings.len() > MAX_MANIFEST_WARNINGS_READER {
+        out.warnings.truncate(MAX_MANIFEST_WARNINGS_READER - 1)
+        trimmed = true
+    }
+    if out.errors.len() > MAX_MANIFEST_ERRORS_READER {
+        out.errors.truncate(MAX_MANIFEST_ERRORS_READER)
+        trimmed = true
+    }
+    if trimmed { ensure_trim_warning(mut out) }
+    let json = manifest_json(out)
+    if json.len() <= MAX_MANIFEST_BYTES {
+        return (out, .Some(json))
+    }
+
+    ensure_trim_warning(mut out)
+    // 1. Strip non-null scene transitions before dropping entries.
+    let stripped = false
+    for i in 0..out.scenes.len() {
+        if !out.scenes[i].transition.is_null() {
+            out.scenes[i].transition = .Null
+            stripped = true
+        }
+    }
+    for i in 0..out.vertical_scenes.len() {
+        if !out.vertical_scenes[i].transition.is_null() {
+            out.vertical_scenes[i].transition = .Null
+            stripped = true
+        }
+    }
+    json = manifest_json(out)
+    if stripped && json.len() <= MAX_MANIFEST_BYTES { return (out, .Some(json)) }
+
+    // 2. Trim optional history lists from least critical to most critical,
+    //    re-encoding once per touched list.
+    if json.len() > MAX_MANIFEST_BYTES && !out.vertical_scenes.is_empty() {
+        trim_scene_list(mut out.vertical_scenes, json.len() - MAX_MANIFEST_BYTES)
+        json = manifest_json(out)
+        if json.len() <= MAX_MANIFEST_BYTES { return (out, .Some(json)) }
+    }
+    if json.len() > MAX_MANIFEST_BYTES && !out.scenes.is_empty() {
+        trim_scene_list(mut out.scenes, json.len() - MAX_MANIFEST_BYTES)
+        json = manifest_json(out)
+        if json.len() <= MAX_MANIFEST_BYTES { return (out, .Some(json)) }
+    }
+    if json.len() > MAX_MANIFEST_BYTES && !out.zooms.is_empty() {
+        trim_zoom_list(mut out.zooms, json.len() - MAX_MANIFEST_BYTES)
+        json = manifest_json(out)
+        if json.len() <= MAX_MANIFEST_BYTES { return (out, .Some(json)) }
+    }
+    if json.len() > MAX_MANIFEST_BYTES && !out.covers.is_empty() {
+        trim_cover_list(mut out.covers, json.len() - MAX_MANIFEST_BYTES)
+        json = manifest_json(out)
+        if json.len() <= MAX_MANIFEST_BYTES { return (out, .Some(json)) }
+    }
+    if json.len() > MAX_MANIFEST_BYTES && !out.markers.is_empty() {
+        trim_marker_list(mut out.markers, json.len() - MAX_MANIFEST_BYTES)
+        json = manifest_json(out)
+        if json.len() <= MAX_MANIFEST_BYTES { return (out, .Some(json)) }
+    }
+    if json.len() > MAX_MANIFEST_BYTES {
+        trim_audio_stops(mut out.files, json.len() - MAX_MANIFEST_BYTES)
+        json = manifest_json(out)
+        if json.len() <= MAX_MANIFEST_BYTES { return (out, .Some(json)) }
+    }
+    if json.len() > MAX_MANIFEST_BYTES && !out.pauses.is_empty() {
+        trim_pause_list(mut out.pauses, json.len() - MAX_MANIFEST_BYTES)
+        json = manifest_json(out)
+        if json.len() <= MAX_MANIFEST_BYTES { return (out, .Some(json)) }
+    }
+    if json.len() > MAX_MANIFEST_BYTES && !out.warnings.is_empty() {
+        compact_messages(mut out.warnings, 256, json.len() - MAX_MANIFEST_BYTES, MANIFEST_TRIM_WARNING)
+        json = manifest_json(out)
+        if json.len() <= MAX_MANIFEST_BYTES { return (out, .Some(json)) }
+    }
+    if json.len() > MAX_MANIFEST_BYTES && !out.errors.is_empty() {
+        compact_messages(mut out.errors, 512, json.len() - MAX_MANIFEST_BYTES, "")
+        json = manifest_json(out)
+        if json.len() <= MAX_MANIFEST_BYTES { return (out, .Some(json)) }
+    }
+    if json.len() > MAX_MANIFEST_BYTES && !out.video_recovery.incidents.is_empty() {
+        for i in 0..out.video_recovery.incidents.len() {
+            out.video_recovery.incidents[i].reason = cap_manifest_text(out.video_recovery.incidents[i].reason, 256)
+        }
+        let excess = json.len() - MAX_MANIFEST_BYTES
+        let freed = 0u64
+        let keep = out.video_recovery.incidents.len()
+        while keep > 0 && freed < excess {
+            keep -= 1
+            freed = freed.saturating_add(180u64)
+        }
+        out.video_recovery.incidents.truncate(keep)
+        out.video_recovery.history_limited = true
+        json = manifest_json(out)
+        if json.len() <= MAX_MANIFEST_BYTES { return (out, .Some(json)) }
+    }
+    if json.len() > MAX_MANIFEST_BYTES && !out.warnings.is_empty() {
+        out.warnings.clear()
+        json = manifest_json(out)
+        if json.len() <= MAX_MANIFEST_BYTES { return (out, .Some(json)) }
+    }
+    (out, .None)
+}
+
+/// Encode a take manifest guaranteed to fit within the 4 MiB reader limit.
+pub fn encode_manifest_bounded(m: Manifest) -> Option<str> {
+    let (_, json) = fit_manifest_for_disk(m)
+    json
+}
+
+test "manifest encoded size bound covers escaped fields and nested lists" {
+    let m = Manifest {
+        session: "session-1", folder: "/takes/2026-12-31 Show", take_index: 1,
+        setup: "Desk \"A\" \\ B", status: "complete", started_at: "2026-12-31T12:00:00Z",
+        stopped_at: .Some("2026-12-31T12:05:00Z"), host_time_ns: 9876543210,
+        duration_seconds: .Some(300.123456789), pointer: .Some("take-1.pointer.jsonl"),
+        files: [ManifestFile {
+            path: "program.mov", source: "program", kind: "program", width: 1920, height: 1080, fps: 60,
+            codec: "h264", bit_depth: 8, audio: [Audio { source: "mic", channels: 2 }],
+            start_offset_seconds: .Some(0.0), duration_seconds: .Some(300.123456789),
+            frames: .Some(18000), dropped_frames: .Some(2), repeated_frames: .Some(1), audio_dropouts: .Some(1),
+            audio_stops: [AudioStop { source: "mic", track: 0, time_seconds: 12.5, resumed_seconds: .Some(13.25), reason: "Device \"lost\"" }],
+        }],
+        markers: [Marker { label: "\"quoted\" \\\\ text", time_seconds: 42.125 }],
+        pauses: [Pause { start_seconds: 10.0, end_seconds: .Some(15.0), time_seconds: 10.0, recoverable_seconds_at_pause: .Some(9.5) }],
+        zooms: [ZoomSpan { source: "display", start_seconds: 20.0, end_seconds: .Some(25.0) }],
+        covers: [CoverSpan { start_seconds: 30.0, end_seconds: .Some(32.0), reason: "Break \"1\"" }],
+        vertical_scenes: [SceneChange { scene: "vert", time_seconds: 0.0 }],
+        scenes: [SceneChange { scene: "main", time_seconds: 0.0, transition: object([("kind", string("fade")), ("duration_ms", value(300u64))]) }],
+        errors: ["err \"1\""], warnings: ["warn \"1\""],
+    }
+    m.video_recovery.observe(Incident {
+        incident_id: 1, scope: "output", owner_id: "program", fault_kind: "gpu_timeout",
+        state: "recovered", reason: "slow frame", fps: 60, first_lost_slot: 10, end_slot_exclusive: 12,
+    })
+    let actual = manifest_json(m).len()
+    let bound = manifest_encoded_bytes_bound(m)
+    assert bound >= actual && bound < actual + 1024
+}
+
+test "fit_manifest_for_disk guarantees a readable final manifest under 4 MiB" {
+    let m = Manifest {
+        session: "sess-fit", folder: "/takes/run", take_index: 1,
+        setup: "Desk", status: "complete", started_at: "2026-12-31T12:00:00Z",
+        stopped_at: .Some("2026-12-31T12:01:00Z"), host_time_ns: 1,
+        duration_seconds: .Some(60.0),
+        files: [ManifestFile {
+            path: "program.mov", source: "program", kind: "program", width: 320, height: 180, fps: 30,
+            frames: .Some(1800), duration_seconds: .Some(60.0),
+        }],
+    }
+    let big_label = "\"".repeat(1024)
+    for i in 0u64..2200u64 {
+        m.markers.push(Marker { label: big_label.clone(), time_seconds: i.to_f64() * 0.01 })
+    }
+    assert manifest_json(m).len() > MAX_MANIFEST_BYTES
+    let (fitted, encoded) = fit_manifest_for_disk(m)
+    let .Some(json) = encoded else { assert false; return }
+    assert json.len() <= MAX_MANIFEST_BYTES
+    let decoded = std.json.decode<Manifest>(json)?
+    assert decoded.status == "complete"
+    assert decoded.stopped_at == .Some("2026-12-31T12:01:00Z")
+    assert decoded.duration_seconds == .Some(60.0)
+    assert decoded.files.len() == 1 && decoded.files[0].path == "program.mov" && decoded.files[0].frames == .Some(1800)
+    assert decoded.markers.len() > 1500 && decoded.markers.len() < 2200
+    assert fitted.warnings.any { w => w.contains("4 MiB") }
+    assert decoded.warnings.any { w => w.contains("4 MiB") }
+
+    // Oversized pause counts are also brought within the 4096 reader cap.
+    let mp = Manifest {
+        session: "sess-p", folder: "/takes/p", take_index: 1,
+        setup: "Desk", status: "complete", started_at: "2026-12-31T12:00:00Z", host_time_ns: 1,
+    }
+    for i in 0u64..4200u64 {
+        mp.pauses.push(Pause { start_seconds: i.to_f64(), time_seconds: i.to_f64() })
+    }
+    let (fp, ep) = fit_manifest_for_disk(mp)
+    assert ep is .Some(j) && j.len() <= MAX_MANIFEST_BYTES
+    assert fp.pauses.len() == MAX_MANIFEST_PAUSES
+    assert fp.warnings.any { w => w.contains("4 MiB") }
+}
+
+test "bounded zoom, audio stop, warning and error helpers stay inside live budgets" {
+    let m = Manifest {
+        session: "sess-b", folder: "/takes/b", take_index: 1,
+        setup: "Desk", status: "recording", started_at: "2026-12-31T12:00:00Z", host_time_ns: 1,
+        files: [ManifestFile { path: "program.mov", source: "program", kind: "program", width: 320, height: 180, fps: 30 }],
+    }
+    for i in 0u64..1500u64 { let _ = push_manifest_zoom(mut m, "display", i.to_f64()) }
+    assert m.zooms.len() <= MAX_MANIFEST_ZOOMS
+    assert m.warnings.any { w => w.contains("zoom") }
+    for i in 0u64..1200u64 {
+        let _ = push_manifest_audio_stop(mut m, 0, AudioStop { source: "mic", track: 0, time_seconds: i.to_f64(), reason: "gap" })
+    }
+    assert m.files[0].audio_stops.len() <= MAX_MANIFEST_AUDIO_STOPS_PER_FILE
+    assert manifest_audio_stops_encoded_bytes(m) <= MAX_MANIFEST_AUDIO_STOP_BYTES
+    for i in 0u64..400u64 {
+        let _ = push_manifest_warning(mut m, "w-$i")
+        let _ = push_manifest_error(mut m, "e-$i")
+    }
+    assert m.warnings.len() <= MAX_MANIFEST_WARNINGS_LIVE
+    assert m.errors.len() <= MAX_MANIFEST_ERRORS_LIVE
+    assert manifest_json(m).len() <= MAX_LIVE_MANIFEST_BYTES
+
+    let huge_tr = object([("kind", string("fade")), ("blob", string("\"".repeat(5000)))])
+    let clamped = bound_manifest_transition(huge_tr)
+    assert text(clamped, "kind", "") == "fade" && clamped.encode().len() < 64
+}

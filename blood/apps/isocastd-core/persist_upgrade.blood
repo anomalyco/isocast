@@ -1,0 +1,850 @@
+namespace isocastd_core
+
+// Projector persistence (`projectors.json`), waiting-for-display recovery,
+// remote-control upgrade notice, upgrade warning reporting, and Rust-to-Blood
+// upgrade import of `collections/*.data.json`, `<source>.projectors.json`,
+// and `<source>.remote.json`.
+
+priv const PROJECTORS_FILE_LIMIT: u64 = 262144
+priv const PROJECTORS_MAX_OPEN: u64 = 32
+priv const PROJECTORS_MAX_WAITING: u64 = 16
+priv const PROJECTORS_MAX_PLACEMENTS: u64 = 64
+priv const REMOTE_UPGRADE_NOTICE_TEXT: str = "Remote control was turned off during the upgrade because previous pairings use an older protocol. Enable remote control on this computer and pair controllers again."
+
+priv struct ProjPersist {
+    gen: u64 = 0,
+    dirty: bool = false,
+    touched: bool = false,
+    first_dirty_ms: u64 = 0,
+    save_at: u64 = 0,
+    writing: bool = false,
+    last_written_path: str = "",
+    last_written_hash: str = "",
+}
+
+priv fn persist_path_flavor(os: str) -> std.path.PathFlavor {
+    if os == "windows" { .Windows } else { .Posix }
+}
+
+priv fn sidecar_path_for(os: str, source: str, suffix: str) -> str {
+    if source.is_empty() { return "" }
+    std.path.with_extension_in(persist_path_flavor(os), source, suffix) ?? ""
+}
+
+priv fn projectors_file_path(dir: str) -> str {
+    if dir.is_empty() { return "" }
+    "$dir/projectors.json"
+}
+
+priv fn remote_notice_path(dir: str) -> str {
+    if dir.is_empty() { return "" }
+    "$dir/remote-upgrade-notice.json"
+}
+
+priv fn upgrade_warnings_path(dir: str) -> str {
+    if dir.is_empty() { return "" }
+    "$dir/upgrade-warnings.json"
+}
+
+priv fn mark_projectors_dirty(mut s: Server) {
+    if s.book.dir.is_empty() { return }
+    s.proj_persist.dirty = true
+    s.proj_persist.touched = true
+}
+
+priv fn sanitize_frame_value(v: std.json.Value) -> Option<std.json.Value> {
+    if !v.is_object() { return .None }
+    let x = isocast.proto.get(v, "x").as_f64() ?? return .None
+    let y = isocast.proto.get(v, "y").as_f64() ?? return .None
+    let w = isocast.proto.get(v, "width").as_f64() ?? return .None
+    let h = isocast.proto.get(v, "height").as_f64() ?? return .None
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return .None
+    }
+    .Some(isocast.proto.object([
+        ("x", isocast.proto.value(x)),
+        ("y", isocast.proto.value(y)),
+        ("width", isocast.proto.value(w)),
+        ("height", isocast.proto.value(h)),
+    ]))
+}
+
+priv fn sanitize_placement_value(v: std.json.Value) -> Option<std.json.Value> {
+    if !v.is_object() { return .None }
+    let fs_val = isocast.proto.get(v, "fullscreen")
+    let fullscreen = if fs_val.is_null() { false } else { fs_val.as_bool() ?? return .None }
+    let disp_val = isocast.proto.get(v, "display")
+    let display = std.json.Value.Null
+    if !disp_val.is_null() {
+        let s = disp_val.as_str() ?? return .None
+        if !s.is_empty() && s.len() <= 256 {
+            display = isocast.proto.string(s)
+        }
+    }
+    let frame_val = isocast.proto.get(v, "frame")
+    let frame = std.json.Value.Null
+    if !frame_val.is_null() {
+        frame = sanitize_frame_value(frame_val) ?? return .None
+    }
+    let out = std.json.object()
+    if fullscreen { out.push("fullscreen", isocast.proto.value(true)) }
+    if !display.is_null() { out.push("display", display) }
+    if !frame.is_null() { out.push("frame", frame) }
+    .Some(out.finish())
+}
+
+priv fn parse_projector_id_num(id: str) -> u64 {
+    let rest = id.strip_prefix("projector-") ?? return 0
+    std.num.parse_u64(rest) ?? 0
+}
+
+priv fn sanitize_projector_entry(v: std.json.Value) -> Option<std.json.Value> {
+    if !v.is_object() { return .None }
+    // Remote-owned projectors closed when the engine stopped (decision 24).
+    let owner = isocast.proto.get(v, "owner")
+    if !owner.is_null() && !(owner.as_str() == .Some("")) { return .None }
+
+    let view = isocast.proto.text(v, "view", "")
+    let ok_view = match view {
+        "program" | "preview" | "scene" | "source" | "multiview" => true,
+        _ => false,
+    }
+    if !ok_view { return .None }
+    let canvas = isocast.proto.text(v, "canvas", "main")
+    if canvas.is_empty() || canvas.len() > 128 { return .None }
+    let id = isocast.proto.text(v, "id", "")
+    if id.len() > 128 { return .None }
+
+    let scene = isocast.proto.text(v, "scene", "")
+    if view == "scene" && (scene.is_empty() || scene.len() > 128) { return .None }
+    let source = isocast.proto.text(v, "source", "")
+    if view == "source" && (source.is_empty() || source.len() > 128) { return .None }
+
+    let pl_in = isocast.proto.get(v, "placement")
+    let pl = if pl_in.is_null() {
+        isocast.proto.object([("fullscreen", isocast.proto.value(false)), ("display", .Null), ("frame", .Null)])
+    } else {
+        let clean = sanitize_placement_value(pl_in) ?? return .None
+        isocast.proto.object([
+            ("fullscreen", isocast.proto.value(isocast.proto.flag(clean, "fullscreen", false))),
+            ("display", isocast.proto.get(clean, "display")),
+            ("frame", isocast.proto.get(clean, "frame")),
+        ])
+    }
+
+    let mode_raw = std.text.ascii_lower_str(isocast.proto.text(v, "mode", "live"))
+    let mode = match mode_raw {
+        "live" | "clear" | "blackout" | "freeze" => mode_raw,
+        _ => "live",
+    }
+    let keep_running = isocast.proto.flag(v, "keep_running_when_hidden", false)
+
+    let fields: Vec<(str, std.json.Value)> = [
+        ("id", isocast.proto.string(id)),
+        ("view", isocast.proto.string(view)),
+        ("canvas", isocast.proto.string(canvas)),
+        ("shown", isocast.proto.value(false)),
+        ("placement", pl),
+        ("mode", isocast.proto.string(mode)),
+        ("keep_running_when_hidden", isocast.proto.value(keep_running)),
+    ]
+    if view == "scene" { fields.push(("scene", isocast.proto.string(scene))) }
+    if view == "source" { fields.push(("source", isocast.proto.string(source))) }
+    if view == "multiview" {
+        let lay_in = isocast.proto.text(v, "layout", "top-8")
+        let lay = if multiview_code(lay_in) == 0u8 { "top-8" } else { lay_in }
+        let vert = isocast.proto.flag(v, "vertical", false)
+        let canvases = isocast.proto.strings(isocast.proto.get(v, "canvases"))
+        let clean_c: Vec<std.json.Value> = []
+        for cid in canvases {
+            if !cid.is_empty() && cid != "main" && cid.len() <= 128 && clean_c.len() < 8 {
+                let s_val = isocast.proto.string(cid)
+                if !clean_c.contains(s_val) { clean_c.push(s_val) }
+            }
+        }
+        fields.push(("layout", isocast.proto.string(lay)))
+        fields.push(("vertical", isocast.proto.value(vert)))
+        fields.push(("canvases", isocast.proto.array(clean_c)))
+    }
+    .Some(isocast.proto.object(fields))
+}
+
+priv fn projector_display_missing(os: str, placement: std.json.Value, displays: [std.json.Value]) -> bool {
+    if !isocast.proto.flag(placement, "fullscreen", false) { return false }
+    let did = isocast.proto.text(placement, "display", "")
+    if did.is_empty() { return false }
+    !(displays.any { d => same_display_id(os, isocast.proto.text(d, "id", ""), did) })
+}
+
+priv fn projector_window_display_missing(os: str, placement: std.json.Value, displays: [std.json.Value]) -> bool {
+    if isocast.proto.flag(placement, "fullscreen", false) || displays.is_empty() { return false }
+    let did = isocast.proto.text(placement, "display", "")
+    if did.is_empty() { return false }
+    !(displays.any { d => same_display_id(os, isocast.proto.text(d, "id", ""), did) })
+}
+
+priv struct ParsedProjectors {
+    open: Vec<std.json.Value> = [],
+    waiting: Vec<std.json.Value> = [],
+    placements: Vec<(str, std.json.Value)> = [],
+    next: u64 = 1,
+}
+
+priv fn parse_projectors_saved(text: str) -> Option<ParsedProjectors> {
+    let doc = std.json.Value.parse(text) ?? return .None
+    if !doc.is_object() { return .None }
+    let open_val = isocast.proto.get(doc, "open")
+    let pl_val = isocast.proto.get(doc, "placements")
+    let next_val = isocast.proto.get(doc, "next")
+    let wait_val = isocast.proto.get(doc, "waiting")
+    if !open_val.is_null() && !open_val.is_array() { return .None }
+    if !pl_val.is_null() && !pl_val.is_object() { return .None }
+    if !next_val.is_null() && next_val.as_u64().is_none() { return .None }
+    if !wait_val.is_null() && !wait_val.is_array() { return .None }
+
+    let out = ParsedProjectors {}
+    out.next = std.num.max(1u64, next_val.as_u64() ?? 1u64)
+
+    if pl_val is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if out.placements.len() >= PROJECTORS_MAX_PLACEMENTS { break }
+            let k = keys.get(i)
+            if k.is_empty() || k.len() > 256 { continue }
+            if sanitize_placement_value(values.get(i)) is .Some(clean_pl) {
+                let full_pl = isocast.proto.object([
+                    ("fullscreen", isocast.proto.value(isocast.proto.flag(clean_pl, "fullscreen", false))),
+                    ("display", isocast.proto.get(clean_pl, "display")),
+                    ("frame", isocast.proto.get(clean_pl, "frame")),
+                ])
+                out.placements.push((k.clone(), full_pl))
+            }
+        }
+    }
+
+    let seen_ids: Vec<str> = []
+    let seen_views: Vec<str> = []
+    for row in isocast.proto.items(open_val) {
+        if out.open.len() >= PROJECTORS_MAX_OPEN { break }
+        if sanitize_projector_entry(row) is .Some(entry) {
+            let vk = projector_view_key(entry)
+            if seen_views.contains(vk) { continue }
+            let id = isocast.proto.text(entry, "id", "")
+            let num = parse_projector_id_num(id)
+            if num >= out.next { out.next = num + 1 }
+            if id.is_empty() || seen_ids.contains(id) {
+                id = "projector-${out.next}"
+                out.next += 1
+                entry = assigned(entry, "id", isocast.proto.string(id))
+            }
+            seen_ids.push(id)
+            seen_views.push(vk)
+            out.open.push(entry)
+        }
+    }
+
+    for row in isocast.proto.items(wait_val) {
+        if sanitize_projector_entry(row) is .Some(entry) {
+            let vk = projector_view_key(entry)
+            if seen_views.contains(vk) { continue }
+            let id = isocast.proto.text(entry, "id", "")
+            let num = parse_projector_id_num(id)
+            if num >= out.next { out.next = num + 1 }
+            if id.is_empty() || seen_ids.contains(id) {
+                id = "projector-${out.next}"
+                out.next += 1
+                entry = assigned(entry, "id", isocast.proto.string(id))
+            }
+            seen_ids.push(id)
+            seen_views.push(vk)
+            out.waiting.push(entry)
+            while out.waiting.len() > PROJECTORS_MAX_WAITING {
+                let _ = out.waiting.try_remove(0)
+            }
+        }
+    }
+    .Some(out)
+}
+
+priv fn encode_projectors_doc(open: [std.json.Value], waiting: [std.json.Value], placements: [(str, std.json.Value)], next: u64) -> str {
+    let keys: Vec<str> = [row.0.clone() for row in placements]
+    sort_strings(mut keys)
+    let pl_obj = std.json.object()
+    for k in keys {
+        for row in placements {
+            if row.0 == k {
+                let clean = sanitize_placement_value(row.1) ?? isocast.proto.object([])
+                pl_obj.push(k, clean)
+                break
+            }
+        }
+    }
+    let root = std.json.object()
+    root.push("open", isocast.proto.array(open.to_vec()))
+    root.push("placements", pl_obj.finish())
+    root.push("next", isocast.proto.value(std.num.max(1u64, next)))
+    if !waiting.is_empty() {
+        root.push("waiting", isocast.proto.array(waiting.to_vec()))
+    }
+    let compact = root.finish().encode()
+    "$compact\n"
+}
+
+priv fn encode_projectors_saved(s: Server) -> str {
+    encode_projectors_doc(
+        s.projectors.entries.view_of(),
+        s.projectors.waiting.view_of(),
+        s.projectors.placements.view_of(),
+        s.projectors.next,
+    )
+}
+
+priv fn load_projectors(mut s: Server) needs { Host, std.sys.Fs, std.sys.Stdio } {
+    let path = projectors_file_path(s.book.dir)
+    if path.is_empty() { return }
+    match try std.sys.Fs.lstat(path) {
+        .Err(e) => {
+            if !(e.kind is .NotFound) {
+                std.sys.Stdio.eprintln("isocastd: ignoring $path: cannot inspect file")
+            }
+            return
+        },
+        .Ok(_) => {},
+    }
+    let .Some(text) = read_regular_text_bounded(path, PROJECTORS_FILE_LIMIT) else {
+        std.sys.Stdio.eprintln("isocastd: ignoring $path: unreadable or oversize; preserving damaged copy")
+        preserve_damaged_data_file(path)
+        return
+    }
+    let .Some(parsed) = parse_projectors_saved(text) else {
+        std.sys.Stdio.eprintln("isocastd: ignoring $path: invalid JSON; preserving damaged copy")
+        preserve_damaged_data_file(path)
+        return
+    }
+
+    let displays = projector_displays(mut s, false)
+    let open: Vec<std.json.Value> = []
+    let waiting = parsed.waiting
+    let placements = parsed.placements
+
+    for raw in parsed.open {
+        let entry = raw.clone()
+        let pl = isocast.proto.get(entry, "placement")
+        if projector_window_display_missing(s.cfg.os, pl, displays.view_of()) {
+            let next_pl = isocast.proto.object([
+                ("fullscreen", isocast.proto.value(false)),
+                ("display", .Null),
+                ("frame", .Null),
+            ])
+            entry = assigned(entry, "placement", next_pl)
+            open.push(entry)
+        } else if projector_display_missing(s.cfg.os, pl, displays.view_of()) {
+            let key = projector_view_key(entry)
+            if (placements.find_index { row => row.0 == key }) is .Some(i) {
+                placements[i] = (key, pl)
+            } else {
+                if placements.len() >= PROJECTORS_MAX_PLACEMENTS { let _ = placements.try_remove(0) }
+                placements.push((key, pl))
+            }
+            waiting = [w.clone() for w in waiting if projector_view_key(w) != projector_view_key(entry)]
+            waiting.push(entry)
+            while waiting.len() > PROJECTORS_MAX_WAITING { let _ = waiting.try_remove(0) }
+        } else {
+            open.push(entry)
+        }
+    }
+
+    // Track restored projector IDs so `retained` never starts capture before an app shows them.
+    let restored: Vec<str> = []
+    for e in open {
+        let id = isocast.proto.text(e, "id", "")
+        if !id.is_empty() && !restored.contains(id) { restored.push(id) }
+    }
+    for e in waiting {
+        let id = isocast.proto.text(e, "id", "")
+        if !id.is_empty() && !restored.contains(id) { restored.push(id) }
+    }
+
+    s.projectors.entries = open
+    s.projectors.waiting = waiting
+    s.projectors.restored_ids = restored
+    s.projectors.placements = placements
+    s.projectors.next = parsed.next
+    s.proj_persist.gen += 1
+    s.proj_persist.dirty = false
+    s.proj_persist.touched = false
+    s.proj_persist.first_dirty_ms = 0
+    s.proj_persist.save_at = 0
+    s.proj_persist.last_written_path = path
+    s.proj_persist.last_written_hash = std.enc.hex_32(std.crypto.sha256(text))
+}
+
+priv fn reopen_waiting_projectors(mut s: Server, displays: [std.json.Value]) {
+    if s.projectors.waiting.is_empty() || displays.is_empty() { return }
+    let still_waiting: Vec<std.json.Value> = []
+    let names: Vec<str> = []
+    let changed = false
+    for row in s.projectors.waiting {
+        let pl = isocast.proto.get(row, "placement")
+        if projector_display_missing(s.cfg.os, pl, displays) {
+            still_waiting.push(row.clone())
+            continue
+        }
+        changed = true
+        let vk = projector_view_key(row)
+        if (s.projectors.entries.any { e => projector_view_key(e) == vk }) || s.projectors.entries.len() >= PROJECTORS_MAX_OPEN {
+            continue
+        }
+        let entry = assigned(row, "shown", isocast.proto.value(false))
+        let id = isocast.proto.text(entry, "id", "")
+        if id.is_empty() || (s.projectors.entries.any { e => isocast.proto.text(e, "id", "") == id }) {
+            let next_id = "projector-${s.projectors.next}"
+            s.projectors.next += 1
+            id = next_id.clone()
+            entry = assigned(entry, "id", isocast.proto.string(next_id))
+        }
+        if !id.is_empty() && !s.projectors.restored_ids.contains(id) {
+            s.projectors.restored_ids.push(id)
+        }
+        let did = isocast.proto.text(pl, "display", "")
+        for d in displays {
+            if same_display_id(s.cfg.os, isocast.proto.text(d, "id", ""), did) {
+                let dname = isocast.proto.text(d, "name", did)
+                if !dname.is_empty() && !names.contains(dname) { names.push(dname) }
+                break
+            }
+        }
+        s.projectors.entries.push(entry)
+    }
+    s.projectors.waiting = still_waiting
+    if changed {
+        mark_projectors_dirty(mut s)
+        let ev = isocast.proto.object([
+            ("projectors", isocast.proto.array(s.projectors.entries)),
+        ])
+        if !names.is_empty() {
+            ev = assigned(ev, "reason", isocast.proto.string("the display ${std.text.join(names, ", ")} was connected"))
+        }
+        let out = isocast.control.Outcome { reply: .Immediate("") }
+        isocast.control.emit(s.ctl, mut out, "projectors", ev)
+        queue_events(mut s, out.events)
+    }
+}
+
+priv fn flush_projectors_sync(mut s: Server) needs { std.sys.Fs, mediaio.Storage } {
+    if !s.proj_persist.dirty || s.book.dir.is_empty() { return }
+    let path = projectors_file_path(s.book.dir)
+    if path.is_empty() { return }
+    let bytes = encode_projectors_saved(s)
+    let hash = std.enc.hex_32(std.crypto.sha256(bytes))
+    if !s.proj_persist.writing && s.proj_persist.last_written_path == path && s.proj_persist.last_written_hash == hash {
+        s.proj_persist.dirty = false
+        s.proj_persist.touched = false
+        s.proj_persist.first_dirty_ms = 0
+        s.proj_persist.save_at = 0
+        return
+    }
+    if (try write_bytes_if_changed(path, bytes)).is_ok() {
+        s.proj_persist.dirty = false
+        s.proj_persist.touched = false
+        s.proj_persist.first_dirty_ms = 0
+        s.proj_persist.save_at = 0
+        s.proj_persist.last_written_path = path
+        s.proj_persist.last_written_hash = hash
+    }
+}
+
+// Remote-control upgrade notice: persists across restarts until the user
+// enables or disables remote control on this computer.
+priv fn load_remote_upgrade_notice(mut s: Server) needs { std.sys.Fs, std.sys.Stdio } {
+    let path = remote_notice_path(s.book.dir)
+    if path.is_empty() { return }
+    if s.remote.db.is_enabled() {
+        s.remote.upgrade_notice = ""
+        std.sys.Fs.remove(path) ?? ()
+        return
+    }
+    match try std.sys.Fs.lstat(path) {
+        .Err(_) => return,
+        .Ok(_) => {},
+    }
+    let .Some(text) = read_regular_text_bounded(path, 4096) else {
+        std.sys.Stdio.eprintln("isocastd: ignoring damaged remote upgrade notice at $path")
+        return
+    }
+    let .Ok(doc) = (try std.json.Value.parse(text)) else {
+        std.sys.Stdio.eprintln("isocastd: ignoring invalid remote upgrade notice at $path")
+        return
+    }
+    if isocast.proto.number(doc, "version", 0) != 1 { return }
+    let msg = isocast.proto.text(doc, "notice", "")
+    if !msg.is_empty() && msg.len() <= 512 {
+        s.remote.upgrade_notice = msg
+    }
+}
+
+priv fn clear_remote_upgrade_notice(mut s: Server) needs { std.sys.Fs } {
+    s.remote.upgrade_notice = ""
+    let path = remote_notice_path(s.book.dir)
+    if !path.is_empty() {
+        std.sys.Fs.remove(path) ?? ()
+    }
+}
+
+priv fn emit_upgrade_warnings(s: Server) needs { std.sys.Fs, std.sys.Stdio } {
+    let path = upgrade_warnings_path(s.book.dir)
+    if path.is_empty() { return }
+    let .Some(text) = read_regular_text_bounded(path, 65536) else { return }
+    std.sys.Fs.remove(path) ?? ()
+    if (try std.json.Value.parse(text)) is .Ok(v) && v.is_array() {
+        for msg in isocast.proto.strings(v) {
+            if !msg.is_empty() { std.sys.Stdio.eprintln("isocastd: upgrade warning: $msg") }
+        }
+    }
+}
+
+// Rust-to-Blood upgrade import called from `migrate.blood`.
+// Never fails upgrade on optional or damaged files; records warnings for startup stderr.
+priv fn migrate_collection_data_files(paths: Paths, lib: isocast.library.Library, mut warnings: Vec<str>)
+    needs { std.sys.Fs, mediaio.Storage } fails { Fault } {
+    for entry in lib.list(.Collection) {
+        let id = entry.id
+        let backup_src = "${paths.backup}/collections/$id.data.json"
+        let root_src = "${paths.root}/collections/$id.data.json"
+        let has_backup = if (try std.sys.Fs.lstat(backup_src)) is .Ok(info) { info.kind is .File } else { false }
+        let src = if has_backup { backup_src } else { root_src }
+        match try std.sys.Fs.lstat(src) {
+            .Err(e) => {
+                if !(e.kind is .NotFound) { warnings.push("could not inspect $src; skipped") }
+                continue
+            },
+            .Ok(info) => {
+                if !(info.kind is .File) {
+                    warnings.push("$src is not a regular file; skipped")
+                    continue
+                }
+                if info.len > DATA_FILE_LIMIT {
+                    warnings.push("$src exceeds ${DATA_FILE_LIMIT} byte limit; skipped (original kept)")
+                    continue
+                }
+            },
+        }
+        let .Some(text) = read_regular_text_bounded(src, DATA_FILE_LIMIT) else {
+            warnings.push("could not read $src; skipped (original kept)")
+            continue
+        }
+        let .Some(parsed) = parse_data_file(text) else {
+            warnings.push("$src is damaged; skipped (original kept)")
+            continue
+        }
+        for n in parsed.notes { warnings.push("$src: $n") }
+        let store = isocast.cues.DataStore.new()
+        let kept_keys: Vec<str> = []
+        let dropped = 0u64
+        for row in parsed.values {
+            let trial = store.clone()
+            if (try trial.set(row.0, row.1)).is_err() || trial.to_json().len() > DATA_STORE_LIMIT {
+                dropped += 1
+                continue
+            }
+            store = trial
+            kept_keys.push(row.0.clone())
+        }
+        if dropped > 0 {
+            warnings.push("$src: skipped $dropped key(s) over store limit (original kept)")
+        }
+        sort_strings(mut kept_keys)
+        let vals = std.json.object()
+        for k in kept_keys {
+            if store.get(k) is .Some(enc) && (try std.json.Value.parse(enc)) is .Ok(v) {
+                vals.push(k, v)
+            }
+        }
+        let doc = isocast.proto.object([
+            ("version", isocast.proto.value(1u64)),
+            ("values", vals.finish()),
+        ]).encode()
+        atomic("${paths.dir}/collections/$id.data.json", "$doc\n")?
+    }
+}
+
+priv fn migrate_projectors_file(paths: Paths, cfg: Settings, mut warnings: Vec<str>)
+    needs { std.sys.Fs, mediaio.Storage } fails { Fault } {
+    let src = sidecar_path_for(cfg.os, paths.source, "projectors.json")
+    if src.is_empty() { return }
+    match try std.sys.Fs.lstat(src) {
+        .Err(e) => {
+            if !(e.kind is .NotFound) { warnings.push("could not inspect $src; skipped") }
+            return
+        },
+        .Ok(info) => {
+            if !(info.kind is .File) || info.len > PROJECTORS_FILE_LIMIT {
+                warnings.push("$src is not a valid regular projectors file; skipped")
+                return
+            }
+        },
+    }
+    let .Some(text) = read_regular_text_bounded(src, PROJECTORS_FILE_LIMIT) else {
+        warnings.push("could not read $src; skipped")
+        return
+    }
+    let .Some(parsed) = parse_projectors_saved(text) else {
+        warnings.push("$src is damaged; skipped")
+        return
+    }
+    let clean = encode_projectors_doc(
+        parsed.open.view_of(),
+        parsed.waiting.view_of(),
+        parsed.placements.view_of(),
+        parsed.next,
+    )
+    atomic("${paths.dir}/projectors.json", clean)?
+}
+
+priv fn migrate_remote_notice(paths: Paths, cfg: Settings, mut warnings: Vec<str>)
+    needs { std.sys.Fs, mediaio.Storage } fails { Fault } {
+    let src = sidecar_path_for(cfg.os, paths.source, "remote.json")
+    if src.is_empty() { return }
+    match try std.sys.Fs.lstat(src) {
+        .Err(e) => {
+            if !(e.kind is .NotFound) { warnings.push("could not inspect $src; skipped") }
+            return
+        },
+        .Ok(info) => {
+            if !(info.kind is .File) || info.len > 1048576 {
+                warnings.push("$src is not a valid regular remote settings file; skipped")
+                return
+            }
+        },
+    }
+    let .Some(text) = read_regular_text_bounded(src, 1048576) else {
+        warnings.push("could not read $src; skipped")
+        return
+    }
+    let .Ok(doc) = (try std.json.Value.parse(text)) else {
+        warnings.push("$src is damaged; skipped")
+        return
+    }
+    if !doc.is_object() || !isocast.proto.flag(doc, "enabled", false) { return }
+    let marker = isocast.proto.object([
+        ("version", isocast.proto.value(1u64)),
+        ("notice", isocast.proto.string(REMOTE_UPGRADE_NOTICE_TEXT)),
+    ]).encode()
+    atomic("${paths.dir}/remote-upgrade-notice.json", "$marker\n")?
+}
+
+priv fn migrate_extra_state(paths: Paths, cfg: Settings, lib: isocast.library.Library) needs { std.sys.Fs, mediaio.Storage } fails { Fault } {
+    let warnings: Vec<str> = []
+    migrate_collection_data_files(paths, lib, mut warnings)?
+    migrate_projectors_file(paths, cfg, mut warnings)?
+    migrate_remote_notice(paths, cfg, mut warnings)?
+    if !warnings.is_empty() {
+        atomic(upgrade_warnings_path(paths.dir), "${isocast.proto.value(warnings).encode()}\n")?
+    }
+}
+
+test "projectors persist open windows, remembered placements, waiting displays, stay idle until shown, and recover from damaged files" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, mediaio.Sim, Host.Disabled } {
+        std.sys.Fs.make_dir_all("/book")?
+        let base_doc = r##"{"version":1,"name":"Show","canvas":{"width":1280,"height":720,"fps":30},"sources":[{"id":"bg","kind":"color","color":"#112233"}],"scenes":[{"id":"main","items":[{"source":"bg"}]}]}"##
+        let s = hotkeys_test_server(base_doc)?
+        let disp_both = isocast.proto.parse_json(r#"{"displays":[{"id":"1","name":"Main","main":true,"built_in":true,"width":1920,"height":1080,"refresh_rate":60},{"id":"2","name":"Stage","main":false,"built_in":false,"width":1920,"height":1080,"refresh_rate":60}]}"#)?
+        s.ctl.snapshot.devices = disp_both.clone()
+
+        // Open one fullscreen projector on display 2, one windowed preview projector with keep_running_when_hidden=true,
+        // plus one closed scene projector whose placement is remembered.
+        let p1 = projectors(mut s, "projector_open", isocast.proto.parse_json(r#"{"view":"program","display":"Stage"}"#)?)?
+        assert isocast.proto.text(p1, "id", "") == "projector-1"
+        let _ = projectors(mut s, "projector_place", isocast.proto.parse_json(r#"{"id":"projector-1","placement":{"fullscreen":true,"display":"2"},"shown":true}"#)?)?
+        let p2 = projectors(mut s, "projector_open", isocast.proto.parse_json(r#"{"view":"preview","frame":{"x":80,"y":90,"width":640,"height":360}}"#)?)?
+        assert isocast.proto.text(p2, "id", "") == "projector-2"
+        let _ = projectors(mut s, "projector_set_policy", isocast.proto.parse_json(r#"{"id":"projector-2","keep_running_when_hidden":true}"#)?)?
+        let _ = projectors(mut s, "projector_place", isocast.proto.parse_json(r#"{"id":"projector-2","placement":{"fullscreen":false,"display":"1","frame":{"x":120,"y":140,"width":700,"height":400}},"shown":true}"#)?)?
+        let p3 = projectors(mut s, "projector_open", isocast.proto.parse_json(r#"{"view":"scene","scene":"main","frame":{"x":10,"y":20,"width":320,"height":180}}"#)?)?
+        let _ = projectors(mut s, "projector_close", isocast.proto.object([("id", isocast.proto.get(p3, "id"))]))?
+
+        assert s.proj_persist.dirty
+        flush_projectors_sync(mut s)
+        let saved = mediaio.SimControl.crash_snapshot("/book/projectors.json", [])?
+        std.sys.Fs.write("/book/projectors.json", saved)?
+
+        // B2: Restart with only display 1 connected and NO app window:
+        // restored keep_running_when_hidden projector MUST NOT start the engine or satisfy retained(s)!
+        let s2 = hotkeys_test_server(base_doc)?
+        s2.ctl.snapshot.devices = isocast.proto.parse_json(r#"{"displays":[{"id":"1","name":"Main","main":true,"built_in":true,"width":1920,"height":1080,"refresh_rate":60}]}"#)?
+        load_projectors(mut s2)
+        assert s2.projectors.entries.len() == 1
+        assert isocast.proto.text(s2.projectors.entries[0], "id", "") == "projector-2"
+        assert !isocast.proto.flag(s2.projectors.entries[0], "shown", true)
+        assert !s2.demand.running && !retained(s2)
+        assert s2.projectors.waiting.len() == 1
+        assert isocast.proto.text(s2.projectors.waiting[0], "id", "") == "projector-1"
+        assert s2.projectors.next == 4
+
+        // Once the app shows projector-2 (`shown: true`), retained(s2) activates and stays true when hidden later.
+        let _ = projectors(mut s2, "projector_place", isocast.proto.parse_json(r#"{"id":"projector-2","placement":{"fullscreen":false,"display":"1","frame":{"x":120,"y":140,"width":700,"height":400}},"shown":true}"#)?)?
+        assert retained(s2) && s2.demand.running
+        let _ = projectors(mut s2, "projector_place", isocast.proto.parse_json(r#"{"id":"projector-2","placement":{"fullscreen":false,"display":"1","frame":{"x":120,"y":140,"width":700,"height":400}},"shown":false}"#)?)?
+        assert retained(s2) && s2.demand.running
+
+        // Reopening scene recalls its saved frame across restart.
+        let reopened_scene = projectors(mut s2, "projector_open", isocast.proto.parse_json(r#"{"view":"scene","scene":"main"}"#)?)?
+        assert isocast.proto.get(isocast.proto.get(isocast.proto.get(reopened_scene, "placement"), "frame"), "x").as_f64() == .Some(10.0)
+
+        // When display 2 attaches later, the waiting fullscreen projector reopens automatically (shown=false).
+        s2.ctl.snapshot.devices = disp_both.clone()
+        s2.projectors.displays_at = 0
+        let listed = projectors(mut s2, "projector_list", .Null)?
+        let rows = isocast.proto.items(isocast.proto.get(listed, "projectors"))
+        assert rows.len() == 3 && s2.projectors.waiting.is_empty()
+        assert rows.any { r => isocast.proto.text(r, "view", "") == "program" && isocast.proto.flag(isocast.proto.get(r, "placement"), "fullscreen", false) }
+
+        // Damaged projectors.json never stops startup and is preserved aside.
+        std.sys.write_text("/book/projectors.json", "{corrupt")?
+        let s3 = hotkeys_test_server(base_doc)?
+        load_projectors(mut s3)
+        assert s3.projectors.entries.is_empty()
+        assert std.sys.Fs.exists("/book/projectors.broken.json")? ||
+            std.sys.Fs.exists("/book/projectors.json.damaged-1")?
+    }
+}
+
+test "B1 cover data guard blocks restricted import/create/switch while allowing local person and leaving no files" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, mediaio.Sim, Host.Disabled, secrets.Secrets.Disabled } {
+        std.sys.Fs.make_dir_all("/book/collections")?
+        std.sys.Fs.make_dir_all("/book/profiles")?
+        let base_doc = r##"{"version":1,"name":"Show","canvas":{"width":320,"height":180,"fps":20},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"bg","kind":"color","color":"#112233"},{"id":"lbl","kind":"text","data":"cover.line"}],"scenes":[{"id":"safe","items":[{"source":"bg"},{"source":"lbl"}]}],"cover":{"scene":"safe"}}"##
+        let s = hotkeys_test_server(base_doc)?
+        let person = isocast.proto.Caller.LocalPerson { by: "ctl" }
+        let mcp = isocast.proto.Caller.LocalMcp { client: "mcp" }
+        let remote = isocast.proto.Caller.RemotePeer { id: "peer1", name: "Admin", can_apply: true }
+        let m = isocast.library.PluginManifest.parse(r#"{"id":"imp","name":"Imp","version":"1.0.0","api":1,"permissions":{"methods":["library_import","library_create","library_switch"],"data_read":["cover"]}}"#)?
+        s.extensions.push(Extension { manifest: m, recordings: "", filters: [], enabled: true })
+        let plugin = isocast.proto.Caller.Plugin { id: "imp", scopes: ["library_import", "library_create", "library_switch"], limits: isocast.proto.InstallLimits { data_read: ["cover"] } }
+
+        let _ = data_rpc(mut s, person, "data_set", isocast.proto.parse_json(r#"{"values":{"cover.line":"Stay Safe"},"persist":true}"#)?)?
+        s.ctl.cover.on = true
+        std.sys.write_text("/book/profiles/default.json", r#"{"version":1,"name":"Default","recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}}}"#)?
+
+        let imp_params = isocast.proto.parse_json(r##"{"collection":{"version":1,"name":"Imported","canvas":{"width":320,"height":180},"sources":[{"id":"bg","kind":"color","color":"#112233"},{"id":"lbl","kind":"text","data":"cover.line"}],"scenes":[{"id":"safe","items":[{"source":"bg"},{"source":"lbl"}]}],"cover":{"scene":"safe"}},"switch":true}"##)?
+        let create_params = isocast.proto.parse_json(r#"{"kind":"collection","name":"Fresh","switch":true}"#)?
+
+        for restricted in [mcp, remote, plugin] {
+            let out = isocast.control.Outcome { reply: .Immediate("") }
+            assert (try import_documents(mut s, mut out, restricted, imp_params, false)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+            assert !(std.sys.Fs.exists("/book/collections/imported.toml") ?? true)
+            assert s.data.get("cover.line") == .Some("\"Stay Safe\"")
+
+            assert (try library(mut s, mut out, restricted, "library_create", create_params)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+            assert !(std.sys.Fs.exists("/book/collections/fresh.toml") ?? true)
+            assert s.data.get("cover.line") == .Some("\"Stay Safe\"")
+        }
+
+        // Local person is allowed to switch/import while covered.
+        let out_ok = isocast.control.Outcome { reply: .Immediate("") }
+        let _ = import_documents(mut s, mut out_ok, person, imp_params, false)?
+        assert s.book.collection == "imported"
+        assert s.data.get("cover.line").is_none()
+    }
+}
+
+test "upgrade imports Rust data, projectors, records upgrade warnings, and surfaces remote re-enable notice without enabling remote" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, mediaio.Sim, Host.Disabled, reactor.Reactor.Disabled, secrets.Secrets.Memory } {
+        let cfg = Settings { os: "linux", home: "/home/u", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "/state/setup/blood/live.json",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        std.sys.Fs.make_dir_all("/state/setup/collections")?
+        std.sys.Fs.make_dir_all("/state/setup/blood/collections")?
+        let lib = isocast.library.Library.new()
+        let paths = Paths {
+            source: "/state/setup.toml",
+            root: "/state/setup",
+            dir: "/state/setup/blood",
+            backup: "/state/setup/backups/pre-blood-1",
+            setup: "/state/setup/blood/live.json",
+        }
+        std.sys.write_text("/state/setup/collections/default.data.json", r#"{"version":1,"values":{"score.home":12,"title":"Rust Show"}}"#)?
+        std.sys.write_text("/state/setup.projectors.json", r#"{"open":[{"id":"projector-1","view":"program","canvas":"main","placement":{"fullscreen":false,"frame":{"x":50,"y":60,"width":800,"height":450}},"shown":true},{"id":"projector-9","view":"preview","canvas":"main","placement":{"fullscreen":false},"shown":true,"owner":"remote-peer-1"}],"placements":{"main/scene:intro":{"fullscreen":false,"frame":{"x":12,"y":34,"width":400,"height":225}}},"next":10}"#)?
+        std.sys.write_text("/state/setup.remote.json", r#"{"enabled":true,"port":47470,"bind":null,"identity":{"id":"abc","name":"Studio","spki":"xyz"},"peers":[{"id":"p1","name":"Laptop","spki":"def","paired_at":1,"last_seen":null,"address":null}]}"#)?
+
+        migrate_extra_state(paths, cfg, lib)?
+
+        for p in [
+            "/state/setup/blood/collections/default.data.json",
+            "/state/setup/blood/projectors.json",
+            "/state/setup/blood/remote-upgrade-notice.json",
+        ] {
+            let b = mediaio.SimControl.crash_snapshot(p, [])?
+            std.sys.Fs.write(p, b)?
+        }
+
+        let base_doc = r##"{"version":1,"name":"Rust Show","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"bg","kind":"color","color":"#112233"}],"scenes":[{"id":"intro","items":[{"source":"bg"}]}]}"##
+        let s = hotkeys_test_server(base_doc)?
+        s.book.dir = "/state/setup/blood"
+        load_collection_data(mut s)
+        load_remote_upgrade_notice(mut s)
+        load_projectors(mut s)
+
+        // 1. Imported Rust data loaded and persisted.
+        assert s.data.get("score.home") == .Some("12")
+        assert s.data.get("title") == .Some("\"Rust Show\"")
+        assert is_key_persisted(s.data_persist, "score.home")
+        assert key_writer(s.data_persist, "score.home") is .Some(w) && w.kind == "imported"
+
+        // 2. Imported Rust projectors: local open projector restored with shown=false, remote-owned dropped, placement kept.
+        assert s.projectors.entries.len() == 1
+        assert isocast.proto.text(s.projectors.entries[0], "id", "") == "projector-1"
+        assert !isocast.proto.flag(s.projectors.entries[0], "shown", true)
+        assert s.projectors.next == 10
+        assert s.projectors.placements.len() == 1
+
+        // 3. Remote stays OFF, and notice surfaces in status, remote_status, doctor, and overview.
+        assert !s.remote.db.is_enabled() && s.remote.listener == 0
+        assert !s.remote.upgrade_notice.is_empty()
+        let base_st = isocast.control.status(s.ctl, 0, 1000)
+        let st = build_status_reply(s, base_st)
+        let notices = isocast.proto.strings(isocast.proto.get(st, "notices"))
+        assert notices.len() == 1 && notices[0].contains("Remote control") && notices[0].contains("pair")
+        let st_rem = isocast.proto.get(st, "remote")
+        assert !isocast.proto.flag(st_rem, "enabled", true) && isocast.proto.text(st_rem, "notice", "").contains("Enable remote control")
+        let st_data = isocast.proto.get(st, "data")
+        assert isocast.proto.number(st_data, "persisted", 0) == 2 && isocast.proto.number(st_data, "keys", 0) == 2
+
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let r_st = remote_rpc(mut s, mut io, "remote_status", .Null)?
+        assert !isocast.proto.flag(r_st, "enabled", true)
+        assert isocast.proto.text(r_st, "notice", "").contains("pair")
+        assert isocast.proto.text(r_st, "error", "").contains("pair")
+
+        let doc = build_doctor_reply(mut s, isocast.proto.object([]), isocast.proto.object([("checks", isocast.proto.array([]))]))
+        let checks = isocast.proto.items(isocast.proto.get(doc, "checks"))
+        assert checks.any { c => isocast.proto.text(c, "name", "") == "remote control" && isocast.proto.text(c, "status", "") == "warning" }
+
+        // Explicitly disabling clears the notice and removes its marker file.
+        let r_dis = remote_rpc(mut s, mut io, "remote_disable", .Null)?
+        assert isocast.proto.get(r_dis, "notice").is_null() && isocast.proto.get(r_dis, "error").is_null()
+        assert !(std.sys.Fs.exists("/state/setup/blood/remote-upgrade-notice.json") ?? true)
+        let st_after = build_status_reply(s, base_st)
+        assert isocast.proto.get(st_after, "notices").is_null() && isocast.proto.get(st_after, "remote").is_null()
+
+        // Rust remote.json with enabled=false + damaged projectors/data produces upgrade warnings and never fails upgrade.
+        std.sys.Fs.make_dir_all("/state2/setup/collections")?
+        std.sys.Fs.make_dir_all("/state2/setup/blood/collections")?
+        let paths2 = Paths {
+            source: "/state2/myshow",
+            root: "/state2/setup",
+            dir: "/state2/setup/blood",
+            backup: "/state2/setup/backups/pre-blood-2",
+            setup: "/state2/setup/blood/live.json",
+        }
+        std.sys.write_text("/state2/myshow.remote.json", r#"{"enabled":false}"#)?
+        std.sys.write_text("/state2/myshow.projectors.json", "{damaged")?
+        std.sys.write_text("/state2/setup/collections/default.data.json", "{damaged")?
+        migrate_extra_state(paths2, cfg, lib)?
+        assert !(std.sys.Fs.exists("/state2/setup/blood/remote-upgrade-notice.json") ?? true)
+        let warn_bytes = mediaio.SimControl.crash_snapshot("/state2/setup/blood/upgrade-warnings.json", [])?
+        let warn_text = std.text.from_utf8_slice(warn_bytes.view_of())?
+        assert warn_text.contains("default.data.json") && warn_text.contains("myshow.projectors.json")
+    }
+}

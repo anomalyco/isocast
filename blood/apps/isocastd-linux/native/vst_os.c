@@ -1209,6 +1209,7 @@ typedef struct {
 
 typedef struct Vst3AudioStream {
     bool no_worker;
+    bool cap_wait;
     bool isolated;
     char exe[PATH_MAX];
     uint8_t *roots;
@@ -1496,37 +1497,60 @@ static void *vst3_audio_worker(void *arg) {
     return NULL;
 }
 
+static void vst3_copy_delay_state(Vst3AudioStream *dst, const Vst3AudioStream *src) {
+    if (!dst || !src) return;
+    dst->epoch = src->epoch;
+    dst->next = src->next;
+    dst->serial = src->serial;
+    dst->pos = src->pos;
+    dst->buffered = src->buffered;
+    memcpy(dst->dry, src->dry, sizeof dst->dry);
+    memcpy(dst->playing, src->playing, sizeof dst->playing);
+    memcpy(dst->staging_main, src->staging_main, sizeof dst->staging_main);
+    memcpy(dst->staging_side, src->staging_side, sizeof dst->staging_side);
+}
+
 static void vst3_audio_retire_locked(Vst3AudioStream *s) {
     if (!s) return;
-    if (!s->no_worker) {
-        atomic_store_explicit(&s->retired, true, memory_order_release);
-        pthread_mutex_lock(&s->mu);
-        pthread_cond_broadcast(&s->cv);
-        pthread_cond_broadcast(&s->out_cv);
-        pthread_mutex_unlock(&s->mu);
+    if (s->no_worker) {
+        vst3_audio_free_stream(s);
+        return;
     }
+    atomic_store_explicit(&s->retired, true, memory_order_release);
+    pthread_mutex_lock(&s->mu);
+    pthread_cond_broadcast(&s->cv);
+    pthread_cond_broadcast(&s->out_cv);
+    pthread_mutex_unlock(&s->mu);
     s->next_retired = vst3_retired_head;
     vst3_retired_head = s;
 }
 
-static void vst3_install_failed_stub_locked(uint32_t id, uint32_t bus) {
+static Vst3AudioStream *vst3_install_stub_locked(uint32_t id, uint32_t bus, bool cap_wait, const Vst3AudioStream *carry) {
     Vst3AudioStream *stub = calloc(1, sizeof *stub);
-    if (!stub) return;
+    if (!stub) return NULL;
     stub->no_worker = true;
+    stub->cap_wait = cap_wait;
     atomic_store_explicit(&stub->failed, true, memory_order_release);
     atomic_store_explicit(&stub->done, true, memory_order_release);
+    if (carry) vst3_copy_delay_state(stub, carry);
     vst3_mixers[bus][id] = stub;
+    return stub;
 }
 
 void iso_vst3_audio_fail(uint32_t id, uint32_t bus) {
     if (id >= VST3_MAX_HOSTS || bus >= VST3_BUSES) return;
     pthread_mutex_lock(&vst3_audio_mu);
     vst3_audio_reap_finished();
-    if (vst3_mixers[bus][id]) {
-        vst3_audio_retire_locked(vst3_mixers[bus][id]);
-        vst3_mixers[bus][id] = NULL;
+    Vst3AudioStream *prev = vst3_mixers[bus][id];
+    if (prev && prev->no_worker) {
+        prev->cap_wait = false;
+        atomic_store_explicit(&prev->failed, true, memory_order_release);
+        pthread_mutex_unlock(&vst3_audio_mu);
+        return;
     }
-    vst3_install_failed_stub_locked(id, bus);
+    vst3_mixers[bus][id] = NULL;
+    (void)vst3_install_stub_locked(id, bus, false, prev);
+    if (prev) vst3_audio_retire_locked(prev);
     pthread_mutex_unlock(&vst3_audio_mu);
 }
 
@@ -1544,12 +1568,18 @@ bool iso_vst3_audio_open(uint32_t id, uint32_t bus, const uint8_t *exe, size_t e
 
     pthread_mutex_lock(&vst3_audio_mu);
     vst3_audio_reap_finished();
-    if (vst3_mixers[bus][id]) {
-        vst3_audio_retire_locked(vst3_mixers[bus][id]);
-        vst3_mixers[bus][id] = NULL;
-    }
+    Vst3AudioStream *prev = vst3_mixers[bus][id];
     unsigned cur = atomic_load_explicit(&vst3_audio_workers, memory_order_acquire);
     if (cur >= VST3_MAX_HOSTS) {
+        if (!prev) {
+            (void)vst3_install_stub_locked(id, bus, true, NULL);
+        } else if (!prev->no_worker) {
+            vst3_mixers[bus][id] = NULL;
+            (void)vst3_install_stub_locked(id, bus, true, prev);
+            vst3_audio_retire_locked(prev);
+        } else {
+            prev->cap_wait = true;
+        }
         pthread_mutex_unlock(&vst3_audio_mu);
         return false;
     }
@@ -1573,6 +1603,7 @@ bool iso_vst3_audio_open(uint32_t id, uint32_t bus, const uint8_t *exe, size_t e
     s->roots_len = rlen;
     if (clen) memcpy(s->config, cfg, clen);
     s->config_len = clen;
+    if (prev && prev->no_worker) vst3_copy_delay_state(s, prev);
     s->reset = true;
     s->wait_armed = true;
     pthread_mutex_init(&s->mu, NULL);
@@ -1582,11 +1613,18 @@ bool iso_vst3_audio_open(uint32_t id, uint32_t bus, const uint8_t *exe, size_t e
     if (spawn_normal_thread(&s->thread, vst3_audio_worker, s) != 0) {
         atomic_fetch_sub_explicit(&vst3_audio_workers, 1, memory_order_acq_rel);
         vst3_audio_free_stream(s);
-        vst3_install_failed_stub_locked(id, bus);
+        if (prev && prev->no_worker) {
+            prev->cap_wait = false;
+        } else {
+            vst3_mixers[bus][id] = NULL;
+            (void)vst3_install_stub_locked(id, bus, false, prev);
+            if (prev) vst3_audio_retire_locked(prev);
+        }
         pthread_mutex_unlock(&vst3_audio_mu);
         return false;
     }
     vst3_mixers[bus][id] = s;
+    if (prev) vst3_audio_retire_locked(prev);
     pthread_mutex_unlock(&vst3_audio_mu);
     return true;
 }
@@ -1599,17 +1637,25 @@ int32_t iso_vst3_audio_step(uint32_t id, uint32_t bus, uint64_t epoch, uint64_t 
     if (vst3_retired_head) vst3_audio_reap_finished();
     Vst3AudioStream *s = vst3_mixers[bus][id];
     bool draining = vst3_retired_head != NULL; // still under vst3_audio_mu
-    pthread_mutex_unlock(&vst3_audio_mu);
+    unsigned workers = atomic_load_explicit(&vst3_audio_workers, memory_order_acquire);
     if (!s) {
-        if (atomic_load_explicit(&vst3_audio_workers, memory_order_acquire) < VST3_MAX_HOSTS) return -1;
-        for (unsigned i = 0; i < 256; ++i) block[i] = safe_pcm(block[i]);
-        return draining ? 1 : 0; // busy: retry next quantum; warn only if nothing is draining
+        if (workers < VST3_MAX_HOSTS) {
+            pthread_mutex_unlock(&vst3_audio_mu);
+            return -1;
+        }
+        // Keep the dry delay ring running while all 16 worker slots are busy so
+        // bypassed audio stays aligned with the mixer's VST3 latency compensation.
+        s = vst3_install_stub_locked(id, bus, true, NULL);
+        if (!s) {
+            pthread_mutex_unlock(&vst3_audio_mu);
+            for (unsigned i = 0; i < 256; ++i) block[i] = safe_pcm(block[i]);
+            return draining ? 1 : 0;
+        }
+    } else if (s->cap_wait && workers < VST3_MAX_HOSTS) {
+        pthread_mutex_unlock(&vst3_audio_mu);
+        return -1;
     }
-
-    if (s->no_worker) {
-        for (unsigned i = 0; i < 256; ++i) block[i] = safe_pcm(block[i]);
-        return 0;
-    }
+    pthread_mutex_unlock(&vst3_audio_mu);
 
     if (epoch != s->epoch || at != s->next) {
         s->epoch = epoch;
@@ -1621,80 +1667,84 @@ int32_t iso_vst3_audio_step(uint32_t id, uint32_t bus, uint64_t epoch, uint64_t 
     for (unsigned j = 0; j < 128; ++j) {
         unsigned k = (unsigned)(s->serial % VST3_DELAY);
         if (s->pos == 0 && s->buffered == VST3_DELAY) {
-            uint64_t wanted = s->serial - VST3_DELAY + 1;
-            bool got_wet = false;
-            bool got_bypassed = false;
-            bool did_wait = false;
-            for (unsigned tries = 0; tries <= VST3_DEPTH + 2; ++tries) {
-                Vst3OutItem resp;
-                bool have = false;
-                if (s->has_early) {
-                    resp = s->early;
-                    s->has_early = false;
-                    have = true;
+            if (s->no_worker) {
+                memcpy(s->playing, s->dry[k], sizeof s->playing);
+            } else {
+                uint64_t wanted = s->serial - VST3_DELAY + 1;
+                bool got_wet = false;
+                bool got_bypassed = false;
+                bool did_wait = false;
+                for (unsigned tries = 0; tries <= VST3_DEPTH + 2; ++tries) {
+                    Vst3OutItem resp;
+                    bool have = false;
+                    if (s->has_early) {
+                        resp = s->early;
+                        s->has_early = false;
+                        have = true;
+                    } else {
+                        pthread_mutex_lock(&s->mu);
+                        if (s->out_count == 0 && !did_wait && s->wait_armed &&
+                            atomic_load_explicit(&s->ready, memory_order_acquire) &&
+                            !atomic_load_explicit(&s->failed, memory_order_acquire) &&
+                            !atomic_load_explicit(&s->retired, memory_order_acquire)) {
+                            uint64_t t0 = mono_ns();
+                            uint64_t avail = media_wait_budget_ns(t0);
+                            if (avail > 0) {
+                                did_wait = true;
+                                struct timespec ts;
+                                mono_deadline_ts_ns(&ts, avail);
+                                bool timed_out = false;
+                                while (s->out_count == 0 &&
+                                       !atomic_load_explicit(&s->failed, memory_order_acquire) &&
+                                       !atomic_load_explicit(&s->retired, memory_order_acquire)) {
+                                    if (pthread_cond_timedwait(&s->out_cv, &s->mu, &ts) == ETIMEDOUT) {
+                                        timed_out = true;
+                                        break;
+                                    }
+                                }
+                                media_wait_spent(mono_ns() - t0);
+                                if (timed_out && s->out_count == 0) s->wait_armed = false;
+                            }
+                        }
+                        if (s->out_count > 0) {
+                            resp = s->out_q[s->out_head];
+                            s->out_head = (s->out_head + 1) % VST3_DEPTH;
+                            --s->out_count;
+                            have = true;
+                        }
+                        pthread_mutex_unlock(&s->mu);
+                    }
+                    if (!have) break;
+                    if (resp.number == wanted) {
+                        if (resp.bypassed) {
+                            got_bypassed = true;
+                        } else {
+                            memcpy(s->playing, resp.main, sizeof s->playing);
+                            got_wet = true;
+                        }
+                        break;
+                    }
+                    if (resp.number > wanted) {
+                        s->early = resp;
+                        s->has_early = true;
+                        break;
+                    }
+                }
+                if (got_wet) {
+                    if (!did_wait) s->wait_armed = true;
+                    if (s->missed_score > 0) --s->missed_score;
                 } else {
-                    pthread_mutex_lock(&s->mu);
-                    if (s->out_count == 0 && !did_wait && s->wait_armed &&
-                        atomic_load_explicit(&s->ready, memory_order_acquire) &&
+                    memcpy(s->playing, s->dry[k], sizeof s->playing);
+                    if (!got_bypassed && atomic_load_explicit(&s->ready, memory_order_acquire) &&
                         !atomic_load_explicit(&s->failed, memory_order_acquire) &&
                         !atomic_load_explicit(&s->retired, memory_order_acquire)) {
-                        uint64_t t0 = mono_ns();
-                        uint64_t avail = media_wait_budget_ns(t0);
-                        if (avail > 0) {
-                            did_wait = true;
-                            struct timespec ts;
-                            mono_deadline_ts_ns(&ts, avail);
-                            bool timed_out = false;
-                            while (s->out_count == 0 &&
-                                   !atomic_load_explicit(&s->failed, memory_order_acquire) &&
-                                   !atomic_load_explicit(&s->retired, memory_order_acquire)) {
-                                if (pthread_cond_timedwait(&s->out_cv, &s->mu, &ts) == ETIMEDOUT) {
-                                    timed_out = true;
-                                    break;
-                                }
-                            }
-                            media_wait_spent(mono_ns() - t0);
-                            if (timed_out && s->out_count == 0) s->wait_armed = false;
+                        s->missed_score += 2;
+                        if (s->missed_score >= VST3_MAX_SLOW * 2) {
+                            atomic_store_explicit(&s->failed, true, memory_order_release);
+                            pthread_mutex_lock(&s->mu);
+                            pthread_cond_broadcast(&s->cv);
+                            pthread_mutex_unlock(&s->mu);
                         }
-                    }
-                    if (s->out_count > 0) {
-                        resp = s->out_q[s->out_head];
-                        s->out_head = (s->out_head + 1) % VST3_DEPTH;
-                        --s->out_count;
-                        have = true;
-                    }
-                    pthread_mutex_unlock(&s->mu);
-                }
-                if (!have) break;
-                if (resp.number == wanted) {
-                    if (resp.bypassed) {
-                        got_bypassed = true;
-                    } else {
-                        memcpy(s->playing, resp.main, sizeof s->playing);
-                        got_wet = true;
-                    }
-                    break;
-                }
-                if (resp.number > wanted) {
-                    s->early = resp;
-                    s->has_early = true;
-                    break;
-                }
-            }
-            if (got_wet) {
-                if (!did_wait) s->wait_armed = true;
-                if (s->missed_score > 0) --s->missed_score;
-            } else {
-                memcpy(s->playing, s->dry[k], sizeof s->playing);
-                if (!got_bypassed && atomic_load_explicit(&s->ready, memory_order_acquire) &&
-                    !atomic_load_explicit(&s->failed, memory_order_acquire) &&
-                    !atomic_load_explicit(&s->retired, memory_order_acquire)) {
-                    s->missed_score += 2;
-                    if (s->missed_score >= VST3_MAX_SLOW * 2) {
-                        atomic_store_explicit(&s->failed, true, memory_order_release);
-                        pthread_mutex_lock(&s->mu);
-                        pthread_cond_broadcast(&s->cv);
-                        pthread_mutex_unlock(&s->mu);
                     }
                 }
             }
@@ -1708,7 +1758,7 @@ int32_t iso_vst3_audio_step(uint32_t id, uint32_t bus, uint64_t epoch, uint64_t 
         }
         if (++s->pos == VST3_FRAMES) {
             uint64_t number = ++s->serial;
-            if (atomic_load_explicit(&s->failed, memory_order_acquire)) {
+            if (s->no_worker || atomic_load_explicit(&s->failed, memory_order_acquire)) {
                 s->reset = true;
             } else {
                 uint32_t flags = (count ? 1u : 0u) | (s->reset ? 2u : 0u);
@@ -1731,7 +1781,9 @@ int32_t iso_vst3_audio_step(uint32_t id, uint32_t bus, uint64_t epoch, uint64_t 
             if (s->buffered < VST3_DELAY) ++s->buffered;
         }
     }
-    return (!atomic_load_explicit(&s->failed, memory_order_acquire) &&
+    if (s->cap_wait) return draining ? 1 : 0;
+    return (!s->no_worker &&
+            !atomic_load_explicit(&s->failed, memory_order_acquire) &&
             !atomic_load_explicit(&s->bypassed, memory_order_acquire)) ? 1 : 0;
 }
 

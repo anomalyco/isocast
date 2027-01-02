@@ -14,10 +14,14 @@ priv service Returns {
     fn owns(s: codec.VideoSession) -> bool
     fn push(slot: u32, token: frame.Token)
     fn pop(s: codec.VideoSession) -> Option<frame.Token>
+    fn note_quality_qp(slot: u32, qp: i32)
+    fn take_quality_qp(s: codec.VideoSession) -> i32
+    fn clear_quality_qp(slot: u32)
 }
 
 priv layer Completed(issuer: codec.VideoSession.Issuer): Returns {
     let queue: Mutex<Vec<(u32, frame.Token)>> = Mutex.new([])
+    let stepped: Mutex<Vec<(u32, i32)>> = Mutex.new([])
     fn owns(s: codec.VideoSession) -> bool { s.parts(issuer).is_some() }
     fn push(slot: u32, token: frame.Token) { queue.with { mut q => q.push((slot, token)) } }
     fn pop(s: codec.VideoSession) -> Option<frame.Token> {
@@ -27,6 +31,24 @@ priv layer Completed(issuer: codec.VideoSession.Issuer): Returns {
             let .Some(item) = q.try_remove(i) else { return .None }
             .Some(item.1)
         }
+    }
+    fn note_quality_qp(slot: u32, qp: i32) {
+        if qp <= 0 { return }
+        stepped.with { mut q =>
+            if (q.find_index { item => item.0 == slot }) is .Some(i) { q[i] = (slot, qp) }
+            else { q.push((slot, qp)) }
+        }
+    }
+    fn take_quality_qp(s: codec.VideoSession) -> i32 {
+        let .Some((slot, _)) = s.parts(issuer) else { return 0 }
+        stepped.with { mut q =>
+            let .Some(i) = q.find_index { item => item.0 == slot } else { return 0 }
+            let .Some(item) = q.try_remove(i) else { return 0 }
+            item.1
+        }
+    }
+    fn clear_quality_qp(slot: u32) {
+        stepped.with { mut q => q.retain { item => item.0 != slot } }
     }
 }
 
@@ -86,13 +108,19 @@ priv layer Video(issuer: codec.VideoSession.Issuer): codec.VideoEncoder
     fn submit(mut s: codec.VideoSession, surface: frame.SurfaceDesc, options: codec.SubmitOptions) fails { codec.Error } {
         let .Some((slot, _)) = s.parts(issuer) else { return codec.VideoEncoder.submit(mut s, surface, options)? }
         let copy = copy_nv12(slot, surface)?
+        let qp_warn = 0i32
         let result: Result<(), codec.Error> = sessions.with { mut table =>
             let .Some(inner) = table[slot.to_u64()].take() else { return Result.Err(codec.Error.Fault) }
             let call = provide { codec.openh264.Encoder } { try codec.VideoEncoder.submit(mut inner, copy, options) }
+            if call is .Ok(_) {
+                let qp = codec.openh264.take_quality_step_qp(inner)
+                if qp > 0 { qp_warn = qp }
+            }
             if std.mem.replace(mut table[slot.to_u64()], .Some(move inner)) is .Some(old) { dispose_soft(slot, move old) }
             call
         }
         if result is .Err(err) { fail err }
+        if qp_warn > 0 { Returns.note_quality_qp(slot, qp_warn) }
         Returns.push(slot, surface.token)
     }
     fn poll(mut s: codec.VideoSession) -> Option<frame.PacketDesc> fails { codec.Error } {
@@ -149,6 +177,7 @@ priv layer Video(issuer: codec.VideoSession.Issuer): codec.VideoEncoder
     fn close(move s: codec.VideoSession) {
         match s.into_parts(issuer) {
             .Ok((slot, _)) => {
+                Returns.clear_quality_qp(slot)
                 sessions.with { mut table =>
                     if table[slot.to_u64()].take() is .Some(inner) { dispose_soft(slot, move inner) }
                 }

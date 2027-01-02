@@ -13,9 +13,15 @@ priv fn project_info(dir: str) -> std.json.Value needs { mediaio.Storage } {
     project_info_at(handle)
 }
 
-priv fn project_row_paths(folder: str, id: str, name: str, takes: Vec<str>, files: Vec<str>) -> std.json.Value {
-    isocast.proto.object([("folder", isocast.proto.string(folder)), ("id", isocast.proto.string(id)), ("name", isocast.proto.string(name)),
-        ("takes", isocast.proto.value(takes)), ("files", isocast.proto.value(files))])
+priv fn project_row_paths(folder: str, id: str, name: str, takes: Vec<str>, files: Vec<str>, warnings: Vec<str>) -> std.json.Value {
+    let out = std.json.object()
+    out.push("folder", isocast.proto.string(folder))
+    out.push("id", isocast.proto.string(id))
+    out.push("name", isocast.proto.string(name))
+    out.push("takes", isocast.proto.value(takes))
+    out.push("files", isocast.proto.value(files))
+    if !warnings.is_empty() { out.push("warnings", isocast.proto.value(warnings)) }
+    out.finish()
 }
 
 priv fn plugin_project_row(dir: str) -> Option<std.json.Value> needs { mediaio.Storage } {
@@ -31,12 +37,23 @@ priv fn plugin_project_row(dir: str) -> Option<std.json.Value> needs { mediaio.S
     names.sort()
     let takes: Vec<str> = []
     let files: Vec<str> = []
+    let warnings: Vec<str> = []
     let used = 0u64
     let seen = 0u64
     for fname in names {
         if seen >= MAX_ENDED_SESSIONS { break }
         seen += 1
-        let data = read_bounded_at(handle, fname, MAX_MANIFEST_BYTES, mut used) ?? continue
+        let data = match read_manifest_at_cap(handle, fname, MAX_MANIFEST_BYTES, MAX_TOTAL_METADATA_BYTES, mut used) {
+            .Ok(t) => t,
+            .Oversized(over) => {
+                if !over.session.is_empty() && over.session != project { continue }
+                takes.push("$dir/$fname")
+                if warnings.len() < 16 { warnings.push(oversized_manifest_warning("$dir/$fname", over.size)) }
+                continue
+            },
+            .HitCap => break,
+            .Skip => continue,
+        }
         let doc = std.json.Value.parse(data) ?? continue
         if !doc.is_object() || isocast.proto.get(doc, "version").as_u64() != .Some(1) { continue }
         let sess = isocast.proto.text(doc, "session", "")
@@ -52,7 +69,7 @@ priv fn plugin_project_row(dir: str) -> Option<std.json.Value> needs { mediaio.S
         for f in frows { files.push("$dir/${isocast.proto.text(f, "path", "")}") }
     }
     let name = std.path.file_name_in(std.path.host_flavor(), dir) ?? ""
-    .Some(project_row_paths(dir, project, name, takes, files))
+    .Some(project_row_paths(dir, project, name, takes, files, warnings))
 }
 
 // Sort folders newest-first before applying caller limit or metadata budget.
@@ -62,6 +79,7 @@ priv fn projects_with_budget(
 ) -> std.json.Value needs { std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
     let root = ctl.setup.recording.folder
     let rows: Vec<std.json.Value> = []
+    let list_warnings: Vec<str> = []
     let rename = method == "rename_project"
     let target = isocast.proto.text(p, "project", "")
     let query = std.text.ascii_lower_str(isocast.proto.text(p, "query", ""))
@@ -103,6 +121,7 @@ priv fn projects_with_budget(
                 mnames.sort()
                 let index = isocast.library.Projects.new()
                 let takes: Vec<(str, str, u64, Vec<str>)> = []
+                let proj_warnings: Vec<str> = []
                 let next_legacy = 1_000_000u64
                 let scanned_takes = 0u64
                 let take_cap = if rename { 0u64 } else { meta_cap }
@@ -116,10 +135,35 @@ priv fn projects_with_budget(
                         break
                     }
                     scanned_takes += 1
-                    let hit_cap = false
-                    let bytes_opt = read_bounded_at_cap(proj_dir, mname, MAX_MANIFEST_BYTES, take_cap, mut used, mut hit_cap)
-                    if hit_cap { truncated = true; break }
-                    let .Some(bytes) = bytes_opt else { continue }
+                    let bytes = match read_manifest_at_cap(proj_dir, mname, MAX_MANIFEST_BYTES, take_cap, mut used) {
+                        .Ok(t) => t,
+                        .HitCap => { truncated = true; break },
+                        .Skip => continue,
+                        .Oversized(over) => {
+                            if !over.session.is_empty() && over.session != id { continue }
+                            let take_num = if over.take_index > 0 {
+                                if !over.session.is_empty() && mname != "take-${over.take_index}.session.json" { continue }
+                                over.take_index
+                            } else {
+                                parse_take_num_leaf(mname) ?? { let n = next_legacy; next_legacy += 1; n }
+                            }
+                            let warn = oversized_manifest_warning("$dir/$mname", over.size)
+                            if proj_warnings.len() < 16 { proj_warnings.push(warn.clone()) }
+                            if list_warnings.len() < 64 { list_warnings.push(warn) }
+                            if rename {
+                                let stub = isocast.proto.object([
+                                    ("version", isocast.proto.value(1u64)),
+                                    ("setup", isocast.proto.string(if over.setup.is_empty() { "unknown" } else { over.setup })),
+                                    ("started_at", isocast.proto.string(if over.started_at.is_empty() { "1970-01-01T00:00:00Z" } else { over.started_at })),
+                                    ("status", isocast.proto.string("interrupted")),
+                                    ("files", isocast.proto.array([])),
+                                ]).encode()
+                                index.index_session(stub, isocast.library.SessionInfo { id: id.clone(), folder: dir.clone(), take_index: .Some(take_num) }) ?? continue
+                            }
+                            takes.push((mname.clone(), over.started_at.clone(), take_num, []))
+                            continue
+                        },
+                    }
                     let doc = std.json.Value.parse(bytes) ?? continue
                     if !doc.is_object() || isocast.proto.get(doc, "version").as_u64() != .Some(1) { continue }
                     let sess = isocast.proto.text(doc, "session", "")
@@ -149,7 +193,7 @@ priv fn projects_with_budget(
                     let tpaths = ["$dir/${t.0}" for t in takes]
                     let fpaths: Vec<str> = []
                     for t in takes { for fp in t.3 { fpaths.push("$dir/$fp") } }
-                    rows.push(project_row_paths(dir, id, name, tpaths, fpaths))
+                    rows.push(project_row_paths(dir, id, name, tpaths, fpaths, proj_warnings))
                     continue
                 }
                 let new_name = isocast.proto.text(p, "name", "")
@@ -165,7 +209,7 @@ priv fn projects_with_budget(
                 let tpaths = ["$dest/${t.0}" for t in takes]
                 let fpaths: Vec<str> = []
                 for t in takes { for fp in t.3 { fpaths.push("$dest/$fp") } }
-                let row = project_row_paths(dest, id, new_name, tpaths, fpaths)
+                let row = project_row_paths(dest, id, new_name, tpaths, fpaths, proj_warnings)
                 let result = isocast.proto.object([("project", row), ("old_folder", isocast.proto.string(dir)), ("old_name", isocast.proto.string(name))])
                 isocast.control.emit(ctl, mut out, "project_renamed", result)
                 return result
@@ -175,6 +219,7 @@ priv fn projects_with_budget(
     if rename { fail isocast.proto.invalid("project: unknown id") }
     let res = std.json.object()
     res.push("projects", isocast.proto.array(rows))
+    if !list_warnings.is_empty() { res.push("warnings", isocast.proto.value(list_warnings)) }
     if truncated { res.push("truncated", isocast.proto.value(true)) }
     res.finish()
 }

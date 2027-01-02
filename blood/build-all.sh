@@ -64,6 +64,15 @@ EOF
 
 die() { echo "error: $*" >&2; exit 2; }
 
+# Stamp the same product version into all local handoff participants.
+# ISOCAST_BUILD_VERSION is the separate, monotonically increasing build number.
+product_version() {
+  local v
+  v=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\([^"]*\)".*/\1/p' "$BLOOD_DIR/../Cargo.toml")
+  [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "workspace.package.version must be X.Y.Z"
+  printf '%s' "$v"
+}
+
 add_track() {
   local t="$1"
   case " $ONLY_TRACKS " in
@@ -424,6 +433,8 @@ run_track() {
       rm -f "$dir/pkg/workspace.blood"
       prune_pkg_leaves "$dir/pkg"
       cp -R "$BLOOD_DIR/apps/isocastd-core" "$dir/apps/isocastd-core"
+      version=$(product_version)
+      printf 'namespace isocastd_core\npriv const PRODUCT: str = "%s"\n' "$version" > "$dir/apps/isocastd-core/build.blood"
       cp -R "$BLOOD_DIR/apps/$app_pkg" "$dir/apps/$app_pkg"
       printf 'Workspace {\n    toolchain: "0.0.28"\n    members: ["pkg/**", "apps/*"]\n}\n' > "$dir/workspace.blood"
       if [ -f "$BLOOD_DIR/apps/$app_pkg/package.lock" ]; then
@@ -489,7 +500,9 @@ run_track() {
       if [ "$commit" = unknown ] && [ -n "${ISOCAST_RELEASE_BUILD:-}${ISOCAST_BUILD_VERSION:-}" ]; then
         die "release requires ISOCAST_BUILD_COMMIT"
       fi
-      printf 'namespace isocast_ui\npub const BUILD_COMMIT: str = "%s"\n' "$commit" > "$dir/apps/isocast-ui/build.blood"
+      version=$(product_version)
+      printf 'namespace isocast_ui\npub const VERSION: str = "%s"\npub const BUILD_COMMIT: str = "%s"\n' \
+        "$version" "$commit" > "$dir/apps/isocast-ui/build.blood"
       printf 'Workspace {\n    toolchain: "0.0.28"\n    members: ["pkg/**", "apps/*"]\n}\n' > "$dir/workspace.blood"
       if [ -f "$BLOOD_DIR/apps/isocast-ui/package.lock" ]; then
         cp "$BLOOD_DIR/apps/isocast-ui/package.lock" "$dir/package.lock"
@@ -745,8 +758,9 @@ run_track() {
         if [ "$commit" = unknown ] && [ -n "${ISOCAST_RELEASE_BUILD:-}${ISOCAST_BUILD_VERSION:-}" ]; then
           die "release requires ISOCAST_BUILD_COMMIT"
         fi
-        printf 'namespace isocast_ctl\npriv const BUILD_COMMIT: str = "%s"\npriv bundle Credentials = { secrets.%s.Sys, secrets.%s.Live }\n' \
-          "$commit" "$provider" "$provider" > ctl/build.blood
+        version=$(product_version)
+        printf 'namespace isocast_ctl\npriv const CTL_VERSION: str = "%s"\npriv const BUILD_COMMIT: str = "%s"\npriv bundle Credentials = { secrets.%s.Sys, secrets.%s.Live }\n' \
+          "$version" "$commit" "$provider" "$provider" > ctl/build.blood
         if [ -n "$BLOOD_SRC" ] && [ -d "$BLOOD_SRC/.git" ]; then
           export BLOOD_PKG_OFFICIAL_REPO="$BLOOD_SRC" BLOOD_PKG_ALLOW_LOCAL=1
         fi

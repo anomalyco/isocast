@@ -430,12 +430,7 @@ priv fn advance_clips(mut clips: Vec<Clip>, slot: u64, fps: u32, epoch: u64, pts
 }
 
 priv fn solid(setup: isocast.proto.Setup, id: str) -> compositor.Rgba {
-    for row in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
-        if isocast.proto.text(row, "id", "") == id {
-            return item_color(isocast.proto.text(row, "color", "")) ?? compositor.Rgba.black()
-        }
-    }
-    compositor.Rgba.black()
+    solid_source_color(setup, id)
 }
 
 priv fn raw_layer(mut scene: compositor.Scene, setup: isocast.proto.Setup, src: isocast.proto.Source,
@@ -712,7 +707,7 @@ priv fn item_corners(item: isocast.proto.Item, box: compositor.Rect) -> Option<[
 // Bound in f64 before conversion. Malformed optional values use the
 // protocol default without breaking composition of the rest of the scene.
 priv fn effect_number(row: std.json.Value, name: str, lo: f64, hi: f64, fallback: f64) -> f32 {
-    let n = isocast.proto.get(row, name).as_f64() ?? fallback
+    let n = if row.get_view(name) is .Some(v) && v.as_f64() is .Some(x) { x } else { fallback }
     if !n.is_finite() { return fallback.to_f32() }
     std.num.clamp(n, lo, hi).to_f32()
 }
@@ -773,32 +768,8 @@ priv fn too_large(size: [u32; 2]) -> bool {
     size[0] > compositor.MAX_FILTER_SIDE || size[1] > compositor.MAX_FILTER_SIDE
 }
 
-// Decide once whether the simple correction/key shader can draw this
-// chain, and whether the whole picture has to be hidden.
-priv fn filter_policy(rows: Vec<std.json.Value>, oversized: bool) -> (bool, u32) {
-    let keys = 0u64
-    let corrections = 0u64
-    let canvas = false
-    for f in rows {
-        if !isocast.proto.flag(f, "enabled", true) { continue }
-        match isocast.proto.text(f, "kind", "") {
-            "image_mask" => {
-                if isocast.proto.text(f, "path", "").trim().is_empty() { return (true, IMAGE_MASK_HIDDEN) }
-                canvas = true
-            },
-            "color_correction" => { corrections += 1 },
-            "chroma_key" | "color_key" | "luma_key" => { keys += 1 },
-            "shape_mask" | "gradient_mask" | "crop_pad" | "scaling" | "scroll" |
-            "sharpen" | "lut" | "render_delay" => { canvas = true },
-            _ => (),
-        }
-    }
-    canvas = canvas || keys > 1 || corrections > 1
-    (canvas, if canvas && oversized { FILTER_TOO_LARGE } else { 0u32 })
-}
-
 priv fn filter_problem(src: isocast.proto.Source, oversized: bool) -> u32 {
-    filter_policy(isocast.proto.items(src.filters), oversized || too_large([src.width, src.height])).1
+    filter_policy_view(src.filters, oversized || too_large([src.width, src.height])).1
 }
 
 priv fn source_filters(mut layer: compositor.Layer, src: isocast.proto.Source, time: FilterTime) {
@@ -807,9 +778,8 @@ priv fn source_filters(mut layer: compositor.Layer, src: isocast.proto.Source, t
 
 priv fn source_filters_ctx(mut layer: compositor.Layer, src: isocast.proto.Source, time: FilterTime,
     view: View, clips: [Clip], sub_layer: u64) {
-    let rows = isocast.proto.items(src.filters)
     let size = picture_size(layer, src)
-    let (ext_base, problem) = filter_policy(rows, too_large(size) || too_large([src.width, src.height]))
+    let (ext_base, problem) = filter_policy_view(src.filters, too_large(size) || too_large([src.width, src.height]))
     if problem != 0 { layer.visible = false; return }
     let had_passes = !layer.passes.is_empty()
     let extended = ext_base || had_passes
@@ -817,8 +787,9 @@ priv fn source_filters_ctx(mut layer: compositor.Layer, src: isocast.proto.Sourc
     let mask = false
     let barrier = false
     let seen_delay_keys: Vec<str> = []
-    for raw_idx in 0..rows.len() {
-        let f = rows[raw_idx]
+    if !src.filters.is_array() { return }
+    for raw_idx in 0..src.filters.len() {
+        let f = src.filters.at_view(raw_idx) ?? continue
         if !isocast.proto.flag(f, "enabled", true) { continue }
         let kind = isocast.proto.text(f, "kind", "")
         let bind_opt: Option<compositor.PassBinding> = .None
@@ -1415,13 +1386,7 @@ priv fn cut_x(mut layer: compositor.Layer, left: f32, right: f32) -> bool {
 
 // Static sources do not need a first-draw timestamp.
 priv fn tracked_source(src: isocast.proto.Source) -> bool {
-    if src.filters.len() == 0 { return false }
-    for f in isocast.proto.items(src.filters) {
-        if !isocast.proto.flag(f, "enabled", true) { continue }
-        let kind = isocast.proto.text(f, "kind", "")
-        if kind == "scroll" || ((kind == "shape_mask" || kind == "gradient_mask") && isocast.proto.get(f, "animations").len() != 0) { return true }
-    }
-    false
+    source_has_tracked_filter(src)
 }
 
 priv fn elapsed_slots(fps: u32, due: i64, origin: i64) -> u64 {
@@ -1444,7 +1409,9 @@ priv fn mask_uses_source_visited(setup: isocast.proto.Setup, src_id: str, target
     mut seen_sources: std.BTreeSet<str>, mut seen_scenes: std.BTreeSet<str>) -> bool {
     if !seen_sources.insert(src_id.clone()) { return false }
     let idx = setup.sources.find_index { s => s.id == src_id } ?? return false
-    for f in isocast.proto.items(setup.sources[idx].filters) {
+    if !setup.sources[idx].filters.is_array() { return false }
+    for fi in 0..setup.sources[idx].filters.len() {
+        let f = setup.sources[idx].filters.at_view(fi) ?? continue
         if !isocast.proto.flag(f, "enabled", true) || isocast.proto.text(f, "kind", "") != "source_mask" { continue }
         let ms = isocast.proto.text(f, "mask_source", "")
         if !ms.is_empty() {

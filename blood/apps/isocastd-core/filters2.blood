@@ -9,7 +9,6 @@ priv fn sharpen_pass(f: std.json.Value, size: [u32; 2]) -> compositor.FilterPass
 }
 
 priv fn gradient_pass(f: std.json.Value, size: [u32; 2], time: FilterTime) -> compositor.FilterPass {
-    let a = isocast.proto.items(isocast.proto.get(f, "animations"))
     let shape = match isocast.proto.text(f, "gradient", "linear") {
         "radial" => compositor.GradientShape.Radial, _ => compositor.GradientShape.Linear,
     }
@@ -17,12 +16,14 @@ priv fn gradient_pass(f: std.json.Value, size: [u32; 2], time: FilterTime) -> co
         "add" => compositor.Combine.Add, "subtract" => compositor.Combine.Subtract, _ => compositor.Combine.Intersect,
     }
     let stops: Vec<compositor.GradientStop> = []
-    let raw_stops = isocast.proto.items(isocast.proto.get(f, "stops"))
-    for s in raw_stops {
-        if stops.len() >= 8 { break }
-        let at = effect_number(s, "at", 0.0, 1.0, 0.0)
-        let op = effect_number(s, "opacity", 0.0, 1.0, 1.0)
-        stops.push(compositor.GradientStop { at, opacity: op })
+    if f.get_view("stops") is .Some(raw_stops) && raw_stops.is_array() {
+        for si in 0..raw_stops.len() {
+            if stops.len() >= 8 { break }
+            let s = raw_stops.at_view(si) ?? continue
+            let at = effect_number(s, "at", 0.0, 1.0, 0.0)
+            let op = effect_number(s, "opacity", 0.0, 1.0, 1.0)
+            stops.push(compositor.GradientStop { at, opacity: op })
+        }
     }
     if stops.len() < 2 {
         stops = [
@@ -32,11 +33,11 @@ priv fn gradient_pass(f: std.json.Value, size: [u32; 2], time: FilterTime) -> co
     }
     compositor.FilterPass.gradient(size, compositor.GradientMask {
         shape, combine, stops,
-        x: mask_number(f, a, time, "x", 0, 0.5),
-        y: mask_number(f, a, time, "y", 0, 0.5),
-        angle_rad: item_rotation(mask_number(f, a, time, "angle", 0, 0.0).to_f64()),
-        length: mask_number(f, a, time, "length", 0, 1.0),
-        feather: mask_number(f, a, time, "feather", 0, 0.0),
+        x: mask_number_from(f, time, "x", 0, 0.5),
+        y: mask_number_from(f, time, "y", 0, 0.5),
+        angle_rad: item_rotation(mask_number_from(f, time, "angle", 0, 0.0).to_f64()),
+        length: mask_number_from(f, time, "length", 0, 1.0),
+        feather: mask_number_from(f, time, "feather", 0, 0.0),
         invert: isocast.proto.flag(f, "invert", false),
     })
 }
@@ -135,10 +136,10 @@ priv fn render_delay_pass(f: std.json.Value, size: [u32; 2], src_id: str, raw_id
 priv fn active_delay_ids(setup: isocast.proto.Setup, scene: compositor.Scene) -> Vec<u64> {
     let ids: Vec<u64> = []
     for src in setup.sources {
-        let rows = isocast.proto.items(src.filters)
+        if !src.filters.is_array() { continue }
         let seen: Vec<str> = []
-        for raw_idx in 0..rows.len() {
-            let f = rows[raw_idx]
+        for raw_idx in 0..src.filters.len() {
+            let f = src.filters.at_view(raw_idx) ?? continue
             if !isocast.proto.flag(f, "enabled", true) { continue }
             if isocast.proto.text(f, "kind", "") != "render_delay" { continue }
             if isocast.proto.dimension(f, "delay_ms", 0) == 0 { continue }
@@ -231,25 +232,25 @@ priv fn cover_source_ids(setup: isocast.proto.Setup) -> std.BTreeSet<str> {
     let ids = std.BTreeSet.new<str>()
     let safe = isocast.proto.text(setup.cover, "scene", "")
     if safe.is_empty() { return ids }
-    let raw_scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
     let seen_scenes = std.BTreeSet.new<str>()
     let visits = 0u64
-    collect_cover_scene_ids(setup, raw_scenes.view_of(), safe, mut ids, mut seen_scenes, mut visits)
+    collect_cover_scene_ids(setup, safe, mut ids, mut seen_scenes, mut visits)
     let added = true
     let round = 0u32
     while added && round < 16 {
         added = false
         round += 1
         for src in setup.sources {
-            if !ids.contains(src.id) { continue }
-            for f in isocast.proto.items(src.filters) {
+            if !ids.contains(src.id) || !src.filters.is_array() { continue }
+            for fi in 0..src.filters.len() {
+                let f = src.filters.at_view(fi) ?? continue
                 if isocast.proto.text(f, "kind", "") != "source_mask" { continue }
                 let ms = isocast.proto.text(f, "mask_source", "")
                 if !ms.is_empty() && ids.insert(ms) { added = true }
                 let msc = isocast.proto.text(f, "mask_scene", "")
                 if !msc.is_empty() && !seen_scenes.contains(msc) {
                     let before = ids.len()
-                    collect_cover_scene_ids(setup, raw_scenes.view_of(), msc, mut ids, mut seen_scenes, mut visits)
+                    collect_cover_scene_ids(setup, msc, mut ids, mut seen_scenes, mut visits)
                     if ids.len() > before { added = true }
                 }
             }
@@ -258,40 +259,48 @@ priv fn cover_source_ids(setup: isocast.proto.Setup) -> std.BTreeSet<str> {
     ids
 }
 
-priv fn collect_cover_scene_ids(setup: isocast.proto.Setup, raw_scenes: [std.json.Value], scene_id: str,
+priv fn collect_cover_extra_layouts(setup: isocast.proto.Setup, container: std.json.Value,
     mut ids: std.BTreeSet<str>, mut seen_scenes: std.BTreeSet<str>, mut visits: u64) {
-    if !seen_scenes.insert(scene_id.clone()) || visits >= isocast.proto.MAX_LAYOUT_NODES { return }
-    let idx = setup.scenes.find_index { sc => sc.id == scene_id } ?? return
-    if idx >= raw_scenes.len() { return }
-    let row = raw_scenes[idx]
-    collect_cover_items_ids(setup, raw_scenes, isocast.proto.get(row, "items"), 0, mut ids, mut seen_scenes, mut visits)
-    for layouts in [row.clone(), isocast.proto.get(row, "canvases")] {
-        if layouts is .Object { values, .. } {
-            for j in 0..values.len() {
-                let layout = values.get(j)
-                if !isocast.proto.get(layout, "items").is_null() {
-                    collect_cover_items_ids(setup, raw_scenes, isocast.proto.get(layout, "items"), 0, mut ids, mut seen_scenes, mut visits)
-                }
+    if container is .Object { values, .. } {
+        for j in 0..values.len() {
+            let layout = values.get(j)
+            if layout.get_view("items") is .Some(its) && !its.is_null() {
+                collect_cover_items_ids(setup, its, 0, mut ids, mut seen_scenes, mut visits)
             }
         }
     }
 }
 
-priv fn collect_cover_items_ids(setup: isocast.proto.Setup, raw_scenes: [std.json.Value], rows: std.json.Value, depth: u32,
+priv fn collect_cover_scene_ids(setup: isocast.proto.Setup, scene_id: str,
     mut ids: std.BTreeSet<str>, mut seen_scenes: std.BTreeSet<str>, mut visits: u64) {
-    if depth >= 32 || visits >= isocast.proto.MAX_LAYOUT_NODES { return }
-    for row in isocast.proto.items(rows) {
+    if !seen_scenes.insert(scene_id.clone()) || visits >= isocast.proto.MAX_LAYOUT_NODES { return }
+    let idx = setup.scenes.find_index { sc => sc.id == scene_id } ?? return
+    let raw_scenes = setup.raw.get_view("scenes") ?? return
+    let row = raw_scenes.at_view(idx) ?? return
+    if row.get_view("items") is .Some(its) {
+        collect_cover_items_ids(setup, its, 0, mut ids, mut seen_scenes, mut visits)
+    }
+    collect_cover_extra_layouts(setup, row, mut ids, mut seen_scenes, mut visits)
+    if row.get_view("canvases") is .Some(cs) {
+        collect_cover_extra_layouts(setup, cs, mut ids, mut seen_scenes, mut visits)
+    }
+}
+
+priv fn collect_cover_items_ids(setup: isocast.proto.Setup, rows: std.json.Value, depth: u32,
+    mut ids: std.BTreeSet<str>, mut seen_scenes: std.BTreeSet<str>, mut visits: u64) {
+    if depth >= 32 || visits >= isocast.proto.MAX_LAYOUT_NODES || !rows.is_array() { return }
+    for ri in 0..rows.len() {
         if visits >= isocast.proto.MAX_LAYOUT_NODES { return }
+        let row = rows.at_view(ri) ?? continue
         visits += 1
         let src = isocast.proto.text(row, "source", "")
         if !src.is_empty() { let _ = ids.insert(src) }
         let nested = isocast.proto.text(row, "scene", "")
         if !nested.is_empty() {
-            collect_cover_scene_ids(setup, raw_scenes, nested, mut ids, mut seen_scenes, mut visits)
+            collect_cover_scene_ids(setup, nested, mut ids, mut seen_scenes, mut visits)
         }
-        let kids = isocast.proto.get(row, "children")
-        if kids.is_array() {
-            collect_cover_items_ids(setup, raw_scenes, kids, depth + 1, mut ids, mut seen_scenes, mut visits)
+        if row.get_view("children") is .Some(kids) && kids.is_array() {
+            collect_cover_items_ids(setup, kids, depth + 1, mut ids, mut seen_scenes, mut visits)
         }
     }
 }
@@ -302,8 +311,9 @@ priv fn cover_filter_allowed(setup: isocast.proto.Setup, cov: std.BTreeSet<str>,
     if a.path.is_empty() { return false }
     let want_kind = if a.lut { "lut" } else { "image_mask" }
     for src in setup.sources {
-        if !cov.contains(src.id) { continue }
-        for f in isocast.proto.items(src.filters) {
+        if !cov.contains(src.id) || !src.filters.is_array() { continue }
+        for fi in 0..src.filters.len() {
+            let f = src.filters.at_view(fi) ?? continue
             if !isocast.proto.flag(f, "enabled", true) { continue }
             if isocast.proto.text(f, "kind", "") != want_kind { continue }
             let raw = isocast.proto.text(f, "path", "").trim()

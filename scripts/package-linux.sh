@@ -56,12 +56,14 @@ if [ "${1:-}" = --build-blood ]; then
   echo "c7fea58d1cfe49634cd92e54fc10a9d871f4b275321a4cd8c09e449122caaeb4  $notice" | sha256sum -c -
   LD_BIND_NOW=1 "$ISOCAST_BLOOD_DIR/isocast-browser" --sandbox-status
   LD_BIND_NOW=1 "$ISOCAST_BLOOD_DIR/isocast-ui-blood" --version | grep -F '(blood)'
+  version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
   "$ISOCAST_BLOOD_DIR/isocastd-blood" --build-identity | python3 -c '
 import json, os, sys
 identity = json.load(sys.stdin)
-if identity["commit"] != os.environ["ISOCAST_BUILD_COMMIT"] or (os.getenv("ISOCAST_RELEASE_BUILD") and identity["provenance"] != "release"):
+if (identity["version"] != sys.argv[1] or identity["commit"] != os.environ["ISOCAST_BUILD_COMMIT"]
+        or (os.getenv("ISOCAST_RELEASE_BUILD") and identity["provenance"] != "release")):
     sys.exit(f"Incorrect build identity: {identity}")
-print("Verified build identity:", identity)'
+print("Verified build identity:", identity)' "$version"
   exit 0
 fi
 

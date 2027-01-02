@@ -7,7 +7,7 @@ priv struct Extension {
     vst2_sha256: str = "",
     failures: Vec<u64> = [], retry_at: u64 = 0, began: u64 = 0, check_at: u64 = 0,
     enabled: bool = true, listener: u64 = 0, pid: u32 = 0, root: str = "", project: str = "",
-    roots: Vec<str> = [], grant_gen: u64 = 1,
+    roots: Vec<str> = [], grant_gen: u64 = 1, rust_sha256: str = "",
 }
 
 priv fn valid_sha256(s: str) -> bool {
@@ -402,7 +402,11 @@ priv fn manifest_at(code: str) -> Extension needs { std.sys.Fs } fails { isocast
     let text = std.text.from_utf8_slice(data.view_of()) ?? fail isocast.proto.invalid("manifest: expected UTF-8")
     let doc = toml.parse(text) ?? fail isocast.proto.invalid("manifest: expected TOML")
     let v = isocast.proto.parse_json(toml.encode_json(doc, false))?
+    if !v.is_object() { fail isocast.proto.invalid("manifest: expected a table") }
     let permissions = isocast.proto.get(v, "permissions")
+    if !permissions.is_null() && !permissions.is_object() {
+        fail isocast.proto.invalid("permissions: expected a table")
+    }
     let access = isocast.proto.text(permissions, "recordings", "")
     if !isocast.proto.get(permissions, "recordings").is_null() && access != "read" && access != "write" {
         fail isocast.proto.invalid("permissions.recordings: expected read or write")
@@ -416,9 +420,50 @@ priv fn manifest_at(code: str) -> Extension needs { std.sys.Fs } fails { isocast
         }
         vst2_sha256 = digest.clone()
     }
-    let filters = isocast.proto.items(isocast.proto.get(v, "audio_filters"))
-    let base = isocast.proto.merge_patch(v, isocast.proto.object([("audio_filters", .Null),
-        ("permissions", isocast.proto.object([("recordings", .Null), ("vst2_sha256", .Null)]))]))
+    let raw_filters = isocast.proto.get(v, "audio_filters")
+    if !raw_filters.is_null() && !raw_filters.is_array() {
+        fail isocast.proto.invalid("audio_filters: expected an array")
+    }
+    let filters = isocast.proto.items(raw_filters)
+    if filters.len() > PLUGIN_MAX_AUDIO_FILTERS {
+        fail isocast.proto.invalid("audio_filters: expected at most 64 audio filters per plugin")
+    }
+    let seen_filters: Vec<str> = []
+    for f in filters {
+        if !f.is_object() { fail isocast.proto.invalid("audio_filters: expected a table") }
+        let fid = isocast.proto.text(f, "id", "")
+        isocast.library.validate_plugin_id(fid) catch { err => fail library_error(err) }
+        if seen_filters.contains(fid) { fail isocast.proto.invalid("audio_filters.id: duplicate filter \"$fid\"") }
+        seen_filters.push(fid)
+        let sc = isocast.proto.get(f, "sidechain")
+        if !sc.is_null() && sc.as_bool().is_none() { fail isocast.proto.invalid("audio_filters.sidechain: expected true or false") }
+        let prm = isocast.proto.get(f, "params")
+        if !prm.is_null() && !prm.is_object() { fail isocast.proto.invalid("audio_filters.params: expected a table") }
+        if vst2_sha256.is_empty() {
+            let component = isocast.proto.text(f, "component", "")
+            if !wasm_leaf(component) { fail isocast.proto.invalid("audio_filters.component: expected a local Wasm file") }
+        }
+    }
+    let strip_fields: Vec<(str, std.json.Value)> = [("audio_filters", .Null)]
+    for sec in ["feeds", "nodes", "filters", "transitions", "sources"] {
+        let sv = isocast.proto.get(v, sec)
+        if sv.is_null() { continue }
+        if !sv.is_array() || sv.len() > 0 {
+            fail isocast.proto.invalid("$sec: plugin $sec are not supported by this engine")
+        }
+        strip_fields.push((sec.clone(), .Null))
+    }
+    let strip_perms: Vec<(str, std.json.Value)> = [("recordings", .Null), ("vst2_sha256", .Null)]
+    for pk in ["network", "files"] {
+        let pv = isocast.proto.get(permissions, pk)
+        if pv.is_null() { continue }
+        if !pv.is_array() || pv.len() > 0 {
+            fail isocast.proto.invalid("permissions.$pk: not supported by this engine")
+        }
+        strip_perms.push((pk.clone(), .Null))
+    }
+    strip_fields.push(("permissions", isocast.proto.object(strip_perms)))
+    let base = isocast.proto.merge_patch(v, isocast.proto.object(strip_fields))
     let manifest = isocast.library.PluginManifest.parse(base.encode()) catch { err => fail library_error(err) }
     if !vst2_sha256.is_empty() {
         let ok = manifest.process.is_none() && access.is_empty() &&
@@ -438,17 +483,12 @@ priv fn manifest_at(code: str) -> Extension needs { std.sys.Fs } fails { isocast
                 }
             } else { bad_field = true }
             if comp != "effect.so" || sc || has_params || bad_field { ok = false }
-            else { isocast.library.validate_plugin_id(isocast.proto.text(f, "id", "")) catch { err => fail library_error(err) } }
         }
         if !ok {
             fail isocast.proto.invalid("permissions.vst2_sha256: a VST2 plugin must provide only one [[audio_filters]] with component = \"effect.so\", no params, sidechain, process or other permissions")
         }
-    } else {
-        for f in filters {
-            let component = isocast.proto.text(f, "component", "")
-            if !wasm_leaf(component) { fail isocast.proto.invalid("audio_filters.component: expected a local Wasm file") }
-            isocast.library.validate_plugin_id(isocast.proto.text(f, "id", "")) catch { err => fail library_error(err) }
-        }
+    } else if manifest.process.is_none() && filters.is_empty() {
+        fail isocast.proto.invalid("manifest: plugin provides no process or audio_filters")
     }
     Extension { manifest, recordings: access, filters, vst2_sha256 }
 }
@@ -478,7 +518,10 @@ priv fn check_grant(ext: Extension, grant: std.json.Value) fails { isocast.proto
     if grant is .Object { keys, .. } {
         for i in 0..keys.len() {
             let k = keys.get(i)
-            if k != "methods" && k != "recordings" && k != "data_read" && k != "data_write" && k != "vst2_sha256" { fail denied }
+            if k == "network" || k == "files" {
+                let pv = isocast.proto.get(grant, k)
+                if !pv.is_array() || pv.len() > 0 { fail denied }
+            } else if k != "methods" && k != "recordings" && k != "data_read" && k != "data_write" && k != "vst2_sha256" { fail denied }
         }
     }
     let methods = isocast.proto.get(grant, "methods")
@@ -614,7 +657,9 @@ priv fn refresh_plugins(mut s: Server, mut io: reactor.Loop) needs { Host, react
 }
 
 priv fn save_plugin(base: str, ext: Extension) needs { mediaio.Storage } fails { isocast.proto.RpcError } {
-    let record = isocast.proto.object([("grant", grant_for(ext)), ("enabled", isocast.proto.value(ext.enabled))])
+    let fields: Vec<(str, std.json.Value)> = [("grant", grant_for(ext)), ("enabled", isocast.proto.value(ext.enabled))]
+    if !ext.rust_sha256.is_empty() { fields.push(("rust_install_sha256", isocast.proto.string(ext.rust_sha256))) }
+    let record = isocast.proto.object(fields)
     atomic("$base/${ext.manifest.id}/record.json", record.encode()) ?? fail isocast.proto.invalid("plugin: cannot save grants")
 }
 
@@ -683,34 +728,105 @@ priv fn enabled_vst2_specs(s: Server) -> Vec<Vst2Spec> {
 
 priv fn restore_plugins(mut s: Server, mut io: reactor.Loop) needs { Host, reactor.Reactor, std.sys.Fs, mediaio.Storage } {
     load_recording_roots(mut s)
+    s.plugin_issues.clear()
     let base = s.cfg.plugins.clone()
+    let names: Vec<str> = []
     for entry in mediaio.Storage.list_dir(base) ?? [] {
         if !(entry.kind is .Dir) || (try isocast.library.validate_plugin_id(entry.name)).is_err() { continue }
-        let dir = "$base/${entry.name}"
-        let record = std.json.Value.parse(std.sys.Fs.read_text("$dir/record.json") ?? continue) ?? continue
-        let ext = manifest_at("$dir/code") ?? continue
-        if entry.name != ext.manifest.id || (try check_grant(ext, isocast.proto.get(record, "grant"))).is_err() { continue }
-        ext.enabled = isocast.proto.flag(record, "enabled", false)
-        if ext.enabled && !ext.vst2_sha256.is_empty() {
-            if (try check_vst2_approved(s, ext)).is_err() || (try verify_vst2_image("$dir/code", ext.vst2_sha256)).is_err() {
-                ext.enabled = false
-            }
-        }
-        ext.grant_gen = next_grant_epoch(mut s)
-        s.extensions.push(ext)
-        if (try launch_plugin(mut s, mut io, s.extensions.len()-1)).is_err() { s.extensions[s.extensions.len()-1].enabled = false }
-        if s.extensions.len() >= 128 { break }
+        names.push(entry.name.clone())
     }
+    names.sort()
+    let startup_deadline = std.perf.now_ns().saturating_add(STARTUP_VALIDATE_BUDGET_NS)
+    for id in names {
+        let dir = "$base/$id"
+        let has_install = (try std.sys.Fs.lstat("$dir/install.toml")).is_ok()
+        if (try std.sys.Fs.lstat("$dir/record.json")).is_ok() {
+            let raw = wasm_file("$dir/record.json", 65536) catch { Fault { message } => {
+                s.plugin_issues.push(rust_issue(id, id, "", 0, "$dir/code", false, isocast.proto.object([]),
+                    "plugin record.json: $message"))
+                continue
+            } }
+            let text = std.text.from_utf8_slice(raw.view_of()) ?? {
+                s.plugin_issues.push(rust_issue(id, id, "", 0, "$dir/code", false, isocast.proto.object([]),
+                    "plugin record.json is not valid UTF-8"))
+                continue
+            }
+            let record = std.json.Value.parse(text) ?? {
+                s.plugin_issues.push(rust_issue(id, id, "", 0, "$dir/code", false, isocast.proto.object([]),
+                    "plugin record.json is not valid JSON"))
+                continue
+            }
+            let saved_fp = isocast.proto.text(record, "rust_install_sha256", "")
+            if has_install {
+                let cur_fp = rust_install_fingerprint(dir)
+                if cur_fp != "unknown" && saved_fp != "unknown" && saved_fp != cur_fp {
+                    // Rust's install.toml or plugin/ changed (e.g. after rollback);
+                    // discard stale Blood copies and re-carry over from Rust.
+                    erase_blood_only(dir)
+                    remove_file_if_present("$dir/record.json")
+                    carry_over_rust_plugin(mut s, mut io, base, id, startup_deadline)
+                    continue
+                }
+            }
+            if isocast.proto.flag(record, "removed", false) { continue }
+            let ext = manifest_at("$dir/code") catch { err => {
+                s.plugin_issues.push(rust_issue(id, id, "", 0, "$dir/code", false, isocast.proto.get(record, "grant"), err.message))
+                continue
+            } }
+            if id != ext.manifest.id {
+                s.plugin_issues.push(rust_issue(id, ext.manifest.name, ext.manifest.version, ext.manifest.api, "$dir/code", false,
+                    isocast.proto.get(record, "grant"), "manifest id does not match plugin folder \"$id\""))
+                continue
+            }
+            if (try check_grant(ext, isocast.proto.get(record, "grant"))) is .Err(err) {
+                s.plugin_issues.push(rust_issue(id, ext.manifest.name, ext.manifest.version, ext.manifest.api, "$dir/code", false,
+                    isocast.proto.get(record, "grant"), err.message))
+                continue
+            }
+            if (try validate_wasm_filters("$dir/code", ext, true, startup_deadline)) is .Err(err) {
+                s.plugin_issues.push(rust_issue(id, ext.manifest.name, ext.manifest.version, ext.manifest.api, "$dir/code", false,
+                    grant_for(ext), err.message))
+                continue
+            }
+            if s.extensions.len() >= 128 { break }
+            ext.enabled = isocast.proto.flag(record, "enabled", false)
+            if ext.enabled && !ext.vst2_sha256.is_empty() {
+                if (try check_vst2_approved(s, ext)).is_err() || (try verify_vst2_image("$dir/code", ext.vst2_sha256)).is_err() {
+                    ext.enabled = false
+                }
+            }
+            ext.rust_sha256 = saved_fp
+            ext.grant_gen = next_grant_epoch(mut s)
+            s.extensions.push(ext)
+            if (try launch_plugin(mut s, mut io, s.extensions.len()-1)).is_err() { s.extensions[s.extensions.len()-1].enabled = false }
+        } else if has_install {
+            carry_over_rust_plugin(mut s, mut io, base, id, startup_deadline)
+        }
+    }
+    refresh_binding_views(mut s)
+    seed_missing_filter_warnings(mut s)
 }
 
 priv fn plugin_rpc(mut s: Server, mut io: reactor.Loop, name: str, p: std.json.Value) -> std.json.Value
     needs { Host, std.sys.Fs, mediaio.Storage, reactor.Reactor } fails { isocast.proto.RpcError } {
     let base = s.cfg.plugins.clone()
     if name == "plugin_list" {
-        let rows = [plugin_info(base, item) for item in s.extensions]
+        let ids: Vec<str> = []
+        for item in s.extensions { ids.push(item.manifest.id.clone()) }
+        for issue in s.plugin_issues { if !ids.contains(issue.id) { ids.push(issue.id.clone()) } }
+        ids.sort()
+        let rows: Vec<std.json.Value> = []
+        for pid in ids {
+            if (s.extensions.find_index { item => item.manifest.id == pid }) is .Some(ei) {
+                rows.push(plugin_info(base, s.extensions[ei]))
+            } else if (s.plugin_issues.find_index { it => it.id == pid }) is .Some(ii) {
+                rows.push(plugin_issue_info(base, s.plugin_issues[ii]))
+            }
+        }
         return isocast.proto.object([("folder", isocast.proto.string(base)), ("plugins", isocast.proto.array(rows))])
     }
     let index = s.extensions.len()
+    let action = "added"
     if name == "plugin_add" {
         let path = isocast.proto.text(p, "path", "")
         if !std.path.is_abs_in(std.path.host_flavor(), path) || path.contains("\u{0}") || isocast.proto.flag(p, "link", false) {
@@ -724,45 +840,116 @@ priv fn plugin_rpc(mut s: Server, mut io: reactor.Loop, name: str, p: std.json.V
         check_vst2_approved(s, asked)?
         let dir = "$base/$id"
         std.sys.Fs.make_dir_all(base) ?? fail isocast.proto.invalid("plugins: cannot create directory")
-        std.sys.Fs.create_dir_mode(dir, 0o700) ?? fail isocast.proto.invalid("plugins: cannot create new private directory")
+        let created_dir = false
+        let existing_dir = (try std.sys.Fs.lstat(dir)).is_ok()
+        let prior_record: Option<Vec<u8>> = .None
+        if existing_dir {
+            if !ensure_private_dir(dir) {
+                fail isocast.proto.invalid("plugins: existing folder for \"$id\" is not a private directory")
+            }
+            if (try std.sys.Fs.lstat("$dir/record.json")) is .Ok(rec_st) {
+                if !(rec_st.kind is .File) {
+                    fail isocast.proto.invalid("plugins: existing record.json for \"$id\" is not a regular file")
+                }
+                if (try wasm_file("$dir/record.json", 65536)) is .Ok(prev) {
+                    prior_record = .Some(prev)
+                }
+            }
+            action = "reinstalled"
+        } else {
+            if !make_private_dir(dir) { fail isocast.proto.invalid("plugins: cannot create new private directory") }
+            created_dir = true
+        }
         let keep = false
-        defer { if !keep { erase_code(base, id) } }
-        if !install_code(path, "$dir/code", asked) { fail isocast.proto.invalid("path: cannot copy plugin; links or special files are not allowed") }
-        let ext = manifest_at("$dir/code")?
-        if ext.manifest.id != id { fail isocast.proto.invalid("id: changed during installation") }
+        defer {
+            if !keep {
+                if created_dir { erase_code(base, id) }
+                else { erase_blood_only(dir) }
+            }
+        }
+        let (ext, staging) = stage_plugin_code(path, dir, id, asked, false, 0)?
+        let staged_kept = false
+        defer { if !staged_kept { let _ = remove_dir_if_real(staging) } }
         check_grant(ext, isocast.proto.get(p, "grant"))?
         check_vst2_approved(s, ext)?
-        verify_vst2_image("$dir/code", ext.vst2_sha256)?
-        std.sys.Fs.create_dir_mode("$dir/data", 0o700) ?? fail isocast.proto.invalid("plugins: cannot create data directory")
-        ext.grant_gen = next_grant_epoch(mut s)
+        verify_vst2_image(staging, ext.vst2_sha256)?
+        ensure_data_dir(dir)?
+        promote_staged_code(dir, staging)?
+        staged_kept = true
         let is_vst2 = !ext.vst2_sha256.is_empty()
-        save_plugin(base, ext)?
+        ext.rust_sha256 = rust_install_fingerprint(dir)
+        ext.grant_gen = next_grant_epoch(mut s)
         s.extensions.push(ext)
         if (try launch_plugin(mut s, mut io, index)) is .Err(err) {
             let _ = s.extensions.pop() ?? fail isocast.proto.invalid("plugin: registry changed")
             fail err.clone()
         }
+        if (try save_plugin(base, s.extensions[index])) is .Err(err) {
+            revoke(mut s, mut io, index)
+            let _ = s.extensions.try_remove(index)
+            if !created_dir {
+                if prior_record is .Some(prev) {
+                    mediaio.Storage.write_atomic("$dir/record.json", prev, 0o600) ?? ()
+                } else {
+                    remove_file_if_present("$dir/record.json")
+                }
+            }
+            fail err.clone()
+        }
         keep = true
+        s.plugin_issues.retain { it => it.id != id }
         sound_controls(mut s.demand, s.ctl, wasm_specs(s.ctl.setup, s.extensions))
         if is_vst2 { s.demand.version += 1 }
         refresh_binding_views(mut s)
+        apply_hotkey_holds(mut s)
+        sync_missing_filter_warnings(mut s)
     } else {
         let id = isocast.proto.text(p, "id", "")
-        index = s.extensions.find_index { ext => ext.manifest.id == id } ?? fail isocast.proto.invalid("id: plugin not installed")
+        if (s.extensions.find_index { ext => ext.manifest.id == id }) is .Some(found) {
+            index = found
+        } else if (s.plugin_issues.find_index { it => it.id == id }) is .Some(ii) {
+            if name == "plugin_remove" {
+                let _ = s.plugin_issues.try_remove(ii)
+                let dir = "$base/$id"
+                if has_rust_plugin_files(dir) {
+                    let fp = rust_install_fingerprint(dir)
+                    erase_blood_only(dir)
+                    save_plugin_removed(base, id, fp)?
+                } else {
+                    erase_code(base, id)
+                }
+                refresh_binding_views(mut s)
+                sync_missing_filter_warnings(mut s)
+                return isocast.proto.object([("id", isocast.proto.string(id)), ("removed", isocast.proto.value(true))])
+            }
+            let issue = s.plugin_issues[ii]
+            fail isocast.proto.invalid("id: plugin \"$id\" could not be carried over (${issue.reason}); ${plugin_issue_reinstall_hint(issue)}")
+        } else {
+            fail isocast.proto.invalid("id: plugin not installed")
+        }
         if name == "plugin_remove" {
             let was_vst2 = !s.extensions[index].vst2_sha256.is_empty()
             revoke(mut s, mut io, index)
             let _ = s.extensions.try_remove(index) ?? fail isocast.proto.invalid("id: plugin not installed")
             let _ = next_grant_epoch(mut s)
             cancel_cues_for_plugin(mut s, id, "plugin removed")
-            erase_code(base, id)
+            let dir = "$base/$id"
+            if has_rust_plugin_files(dir) {
+                let fp = rust_install_fingerprint(dir)
+                erase_blood_only(dir)
+                save_plugin_removed(base, id, fp)?
+            } else {
+                erase_code(base, id)
+            }
             sound_controls(mut s.demand, s.ctl, wasm_specs(s.ctl.setup, s.extensions))
             if was_vst2 { s.demand.version += 1 }
             refresh_binding_views(mut s)
             apply_hotkey_holds(mut s)
+            sync_missing_filter_warnings(mut s)
             return isocast.proto.object([("id", isocast.proto.string(id)), ("removed", isocast.proto.value(true))])
         }
         if name == "plugin_grant" {
+            action = "updated"
             check_grant(s.extensions[index], isocast.proto.get(p, "grant"))?
             s.extensions[index].grant_gen = next_grant_epoch(mut s)
             cancel_cues_for_plugin(mut s, id, "plugin grants changed")
@@ -773,6 +960,7 @@ priv fn plugin_rpc(mut s: Server, mut io: reactor.Loop, name: str, p: std.json.V
                 "plugin_set_enabled" => isocast.proto.get(p, "enabled").as_bool() ?? fail isocast.proto.invalid("enabled: expected a boolean"),
                 _ => fail isocast.proto.invalid("method: unknown plugin operation"),
             }
+            action = if enabled { "enabled" } else { "disabled" }
             if enabled != s.extensions[index].enabled {
                 if enabled && !s.extensions[index].vst2_sha256.is_empty() {
                     check_vst2_approved(s, s.extensions[index])?
@@ -795,11 +983,12 @@ priv fn plugin_rpc(mut s: Server, mut io: reactor.Loop, name: str, p: std.json.V
                 if !s.extensions[index].vst2_sha256.is_empty() { s.demand.version += 1 }
                 refresh_binding_views(mut s)
                 apply_hotkey_holds(mut s)
+                sync_missing_filter_warnings(mut s)
             }
         }
         save_plugin(base, s.extensions[index])?
     }
-    isocast.proto.object([("plugin", plugin_info(base, s.extensions[index]))])
+    isocast.proto.object([("action", isocast.proto.string(action)), ("plugin", plugin_info(base, s.extensions[index]))])
 }
 
 priv fn methods() -> Vec<str> {
@@ -851,13 +1040,27 @@ test "recording roots grant only approved folders while hiding stored profile fo
         assert hidden.contains("/takes")
         assert hidden.contains("/shared/inactive-takes")
 
-        let m = isocast.library.PluginManifest.parse(r#"{"id":"browser","name":"Browser","version":"1.0.0","api":1,"permissions":{"methods":["files_list"]}}"#)?
+        for d in ["/plugins/browser/code", "/plugins/browser/data", "/takes/clip"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.write_text("/plugins/browser/data/state.json", "{}")?
+        atomic("/plugins/browser/data/state.json", "{}")?
+        std.sys.write_text("/takes/take.mov", "data")?
+        atomic("/takes/take.mov", "data")?
+        let m = isocast.library.PluginManifest.parse(r#"{"id":"browser","name":"Browser","version":"1.0.0","api":1,"permissions":{"methods":["files_list","files_roots"]}}"#)?
         s.extensions.push(Extension { manifest: m, recordings: "", filters: [], enabled: true })
-        let plugin = isocast.proto.Caller.Plugin { id: "browser", scopes: ["files_list"] }
+        let plugin = isocast.proto.Caller.Plugin { id: "browser", scopes: ["files_list", "files_roots"] }
+        // Remote shared folders and ungranted recordings are both refused for plugins (matching 0.0.19).
         let req = isocast.proto.object([("path", isocast.proto.string("/shared/inactive-takes"))])
         assert (try files(mut s, plugin, "files_list", req)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
-        let parent_list = files(mut s, plugin, "files_list", isocast.proto.object([("path", isocast.proto.string("/shared"))]))?
-        assert isocast.proto.items(isocast.proto.get(parent_list, "entries")).is_empty()
+        assert (try files(mut s, plugin, "files_list", isocast.proto.object([("path", isocast.proto.string("/shared"))]))) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+        assert (try files(mut s, plugin, "files_list", isocast.proto.object([("path", isocast.proto.string("/takes"))]))) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+        let own_list = files(mut s, plugin, "files_list", isocast.proto.object([("path", isocast.proto.string("/plugins/browser/data"))]))?
+        assert isocast.proto.items(isocast.proto.get(own_list, "entries")).len() == 1
+        // With recordings = "read", approved /takes is reachable while /shared and inactive profile folders remain denied.
+        s.extensions[0].recordings = "read"
+        let takes_list = files(mut s, plugin, "files_list", isocast.proto.object([("path", isocast.proto.string("/takes"))]))?
+        assert isocast.proto.text(takes_list, "path", "") == "/takes"
+        assert (try files(mut s, plugin, "files_list", isocast.proto.object([("path", isocast.proto.string("/shared"))]))) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+        assert (try files(mut s, plugin, "files_list", req)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
     }
 }
 
