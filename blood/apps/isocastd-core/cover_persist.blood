@@ -1,7 +1,81 @@
 namespace isocastd_core
 
+priv const COVER_MAX_BYTES: u64 = 65536
+priv const COVER_MAX_TEXT: u64 = 200
+
+priv struct CoverRecord {
+    since: u64 = 0,
+    revision: u64 = 1,
+    reason: str = "",
+    by: str = "",
+    mute: bool = true,
+    valid: bool = false,
+    rust_compat: bool = false,
+}
+
+priv fn same_cover_path(os: str, a: str, b: str) -> bool {
+    if os == "windows" {
+        std.text.ascii_lower_str(a.replace("/", "\\")) == std.text.ascii_lower_str(b.replace("/", "\\"))
+    } else {
+        a == b
+    }
+}
+
 priv fn cover_state_path(s: Server) -> str {
-    "${s.book.dir}.cover.json"
+    if !s.cfg.cover.is_empty() { return s.cfg.cover.clone() }
+    let flavor = path_flavor(s.cfg.os)
+    if !s.cfg.setup.is_empty() {
+        let leaf = std.path.file_name_in(flavor, s.cfg.setup) ?? ""
+        if leaf != "live.json" {
+            if (try sibling_in(flavor, s.cfg.setup, "cover.json")) is .Ok(path) { return path }
+        }
+    }
+    if !s.book.dir.is_empty() {
+        let leaf = std.path.file_name_in(flavor, s.book.dir) ?? ""
+        if leaf == "blood" {
+            if (try std.path.parent_in(flavor, s.book.dir)) is .Ok(parent) && !parent.is_empty() {
+                if s.cfg.setup_dir.is_empty() || !same_cover_path(s.cfg.os, parent, s.cfg.setup_dir) {
+                    return "$parent.cover.json"
+                }
+            }
+        }
+        return "${s.book.dir}.cover.json"
+    }
+    ""
+}
+
+priv fn legacy_cover_path(os: str, book_dir: str, primary: str) -> Option<str> {
+    if book_dir.is_empty() || primary.is_empty() { return .None }
+    let old = "$book_dir.cover.json"
+    if same_cover_path(os, old, primary) { .None } else { .Some(old) }
+}
+
+priv fn legacy_cover_state_path(s: Server) -> Option<str> {
+    legacy_cover_path(s.cfg.os, s.book.dir, cover_state_path(s))
+}
+
+priv fn clean_cover_text(raw: str) -> str {
+    let out = ""
+    let need_space = false
+    let kept = 0u64
+    let it = std.text.chars(raw)
+    while it.next() is .Some(ch) {
+        let cp: u32 = ch
+        if cp == 0x0Du32 || cp == 0x0Au32 || cp == 0x09u32 || std.text.is_whitespace(ch) {
+            if !out.is_empty() { need_space = true }
+        } else if !std.text.is_term_hazard(cp) {
+            if need_space {
+                if kept + 1 >= COVER_MAX_TEXT { break }
+                out.push(" ")
+                kept += 1
+                need_space = false
+            }
+            if kept >= COVER_MAX_TEXT { break }
+            std.text.push_char(mut out, ch)
+            kept += 1
+        }
+    }
+    out
 }
 
 priv fn cover_mediaio_detail(err: mediaio.Error) -> str {
@@ -37,22 +111,174 @@ priv fn remove_cover_path(path: str) -> Option<str> needs { std.sys.Fs } {
     }
 }
 
-priv fn persist_cover(kept: str, c: isocast.control.CoverState) -> Option<str> needs { std.sys.Fs, mediaio.Storage } {
-    if c.on {
-        let body = isocast.proto.object([
-            ("since", isocast.proto.value(c.since)),
-            ("revision", isocast.proto.value(c.revision)),
-            ("reason", isocast.proto.string(c.reason)),
-        ]).encode()
-        return match try mediaio.Storage.write_atomic(kept, body, 0o600) {
-            .Ok(_) => .None,
-            .Err(e) => .Some(cover_save_warning(kept, cover_mediaio_detail(e))),
+priv fn parse_cover_since(v: std.json.Value) -> (bool, bool, u64) {
+    if v.as_str() is .Some(ts) {
+        if (try std.time.parse_rfc3339(ts)) is .Ok(parsed) && parsed.ns >= 0i64 {
+            return (true, true, parsed.ns.to_u64() / 1000000u64)
+        }
+        return (false, false, 0u64)
+    }
+    if v.as_u64() is .Some(ms) {
+        return (true, false, ms)
+    }
+    (false, false, 0u64)
+}
+
+priv fn parse_cover_record(text: str) -> CoverRecord {
+    let .Ok(value) = try std.json.Value.parse(text) else { return CoverRecord {} }
+    if !value.is_object() { return CoverRecord {} }
+    let (since_ok, since_is_str, since_ms) = parse_cover_since(isocast.proto.get(value, "since"))
+    let mute = true
+    let mute_ok = true
+    let has_mute_bool = false
+    let mute_v = isocast.proto.get(value, "mute")
+    if !mute_v.is_null() {
+        if mute_v.as_bool() is .Some(b) {
+            mute = b
+            has_mute_bool = true
+        } else {
+            mute_ok = false
         }
     }
-    for path in ["$kept.partial", kept.clone()] {
-        if remove_cover_path(path) is .Some(msg) { return .Some(msg) }
+    let rev = 1u64
+    let rev_ok = true
+    let rev_v = isocast.proto.get(value, "revision")
+    if !rev_v.is_null() {
+        if rev_v.as_u64() is .Some(n) {
+            rev = if n == 0 { 1u64 } else { n }
+        } else {
+            rev_ok = false
+        }
     }
-    .None
+    let reason = ""
+    let reason_ok = true
+    let reason_v = isocast.proto.get(value, "reason")
+    if !reason_v.is_null() {
+        if reason_v.as_str() is .Some(r) {
+            reason = clean_cover_text(r)
+        } else {
+            reason_ok = false
+        }
+    }
+    let by = ""
+    let by_ok = true
+    let by_v = isocast.proto.get(value, "by")
+    if !by_v.is_null() {
+        if by_v.as_str() is .Some(b) {
+            by = clean_cover_text(b)
+        } else {
+            by_ok = false
+        }
+    }
+    let valid = since_ok && mute_ok && rev_ok && reason_ok && by_ok
+    let rust_compat = valid && since_is_str && has_mute_bool
+    CoverRecord {
+        since: if since_ok { since_ms } else { 0u64 },
+        revision: rev,
+        reason,
+        by,
+        mute: if valid { mute } else { true },
+        valid,
+        rust_compat,
+    }
+}
+
+priv fn encode_cover_record(rec: CoverRecord) -> str {
+    let out = std.json.object()
+    out.push("since", isocast.proto.string(iso_timestamp(rec.since)))
+    out.push("mute", isocast.proto.value(rec.mute))
+    out.push("revision", isocast.proto.value(if rec.revision == 0 { 1u64 } else { rec.revision }))
+    let reason = clean_cover_text(rec.reason)
+    if !reason.is_empty() { out.push("reason", isocast.proto.string(reason)) }
+    let by = clean_cover_text(rec.by)
+    if !by.is_empty() { out.push("by", isocast.proto.string(by)) }
+    out.finish().encode()
+}
+
+priv fn merge_cover_records(primary: CoverRecord, other: CoverRecord) -> CoverRecord {
+    let since = if primary.valid && primary.since != 0 { primary.since }
+        else if other.valid && other.since != 0 { other.since }
+        else if primary.since != 0 { primary.since }
+        else { other.since }
+    let reason = if primary.valid && !primary.reason.is_empty() { primary.reason.clone() }
+        else if other.valid && !other.reason.is_empty() { other.reason.clone() }
+        else if !primary.reason.is_empty() { primary.reason.clone() }
+        else { other.reason.clone() }
+    let by = if primary.valid && !primary.by.is_empty() { primary.by.clone() }
+        else if other.valid && !other.by.is_empty() { other.by.clone() }
+        else if !primary.by.is_empty() { primary.by.clone() }
+        else { other.by.clone() }
+    CoverRecord {
+        since,
+        revision: std.num.max(std.num.max(primary.revision, other.revision), 1u64),
+        reason,
+        by,
+        mute: primary.mute || other.mute,
+        valid: primary.valid && other.valid,
+        rust_compat: false,
+    }
+}
+
+priv fn read_cover_record(path: str) -> Option<CoverRecord> needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(info) => {
+            if !(info.kind is .File) || info.len == 0 || info.len > COVER_MAX_BYTES {
+                return .Some(CoverRecord {})
+            }
+        },
+        .Err(e) => {
+            if e.kind is .NotFound { return .None }
+            return .Some(CoverRecord {})
+        },
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, COVER_MAX_BYTES) ?? return .Some(CoverRecord {})
+    let text = std.text.from_utf8_slice(bytes.view_of()) ?? return .Some(CoverRecord {})
+    .Some(parse_cover_record(text))
+}
+
+priv fn remove_cover_paths(paths: [str]) -> Option<str> needs { std.sys.Fs } {
+    let first: Option<str> = .None
+    for path in paths {
+        if remove_cover_path(path) is .Some(msg) && first.is_none() {
+            first = .Some(msg)
+        }
+    }
+    first
+}
+
+priv fn persist_cover(primary: str, legacy: Option<str>, c: isocast.control.CoverState) -> Option<str>
+    needs { std.sys.Fs, mediaio.Storage } {
+    if primary.is_empty() { return .None }
+    if c.on {
+        let body = encode_cover_record(CoverRecord {
+            since: c.since,
+            revision: if c.revision == 0 { 1u64 } else { c.revision },
+            reason: c.reason.clone(),
+            mute: true,
+            valid: true,
+            rust_compat: true,
+        })
+        if (try mediaio.Storage.write_atomic(primary, body, 0o600)) is .Err(e) {
+            return .Some(cover_save_warning(primary, cover_mediaio_detail(e)))
+        }
+        // Only clean up stale partial or legacy records after canonical write succeeds.
+        let stale: Vec<str> = ["$primary.partial"]
+        if legacy is .Some(old) {
+            stale.push("$old.partial")
+            stale.push(old.clone())
+        }
+        return remove_cover_paths(stale.view_of())
+    }
+    // Remove legacy copies before the canonical record so a crash mid-uncover
+    // never leaves a stale legacy record behind without the canonical file.
+    let targets: Vec<str> = []
+    if legacy is .Some(old) {
+        targets.push("$old.partial")
+        targets.push(old.clone())
+    }
+    targets.push("$primary.partial")
+    targets.push(primary.clone())
+    remove_cover_paths(targets.view_of())
 }
 
 priv fn attach_cover_warning(mut s: Server, mut out: isocast.control.Outcome, msg: str) {
@@ -72,43 +298,65 @@ priv fn attach_cover_warning(mut s: Server, mut out: isocast.control.Outcome, ms
 
 priv fn apply_cover_persist(mut s: Server, mut out: isocast.control.Outcome, c: isocast.control.CoverState)
     needs { std.sys.Fs, mediaio.Storage } {
-    if persist_cover(cover_state_path(s), c) is .Some(msg) {
+    if persist_cover(cover_state_path(s), legacy_cover_state_path(s), c) is .Some(msg) {
         attach_cover_warning(mut s, mut out, msg)
     }
 }
 
-priv fn read_cover_file(path: str) -> (bool, str) needs { std.sys.Fs } {
-    match try std.sys.Fs.read(path) {
-        .Ok(bytes) => (true, std.text.from_utf8_slice(bytes.view_of()) ?? ""),
-        .Err(e) => if e.kind is .NotFound { (false, "") } else { (true, "") },
+priv fn reconcile_cover_paths(primary: str, legacy: Option<str>, now: u64) -> Option<CoverRecord>
+    needs { std.sys.Fs, mediaio.Storage } {
+    if primary.is_empty() { return .None }
+    let p_partial = read_cover_record("$primary.partial")
+    let p_main = read_cover_record(primary)
+    let l_partial: Option<CoverRecord> = if legacy is .Some(old) { read_cover_record("$old.partial") } else { .None }
+    let l_main: Option<CoverRecord> = if legacy is .Some(old) { read_cover_record(old) } else { .None }
+    let has_p_partial = p_partial.is_some()
+    let has_p_main = p_main.is_some()
+    let has_l_partial = l_partial.is_some()
+    let has_l_main = l_main.is_some()
+    let single_compat = p_main is .Some(pm) && pm.rust_compat &&
+        !has_p_partial && !has_l_partial && !has_l_main
+    let merged: Option<CoverRecord> = .None
+    for item in [p_partial, p_main, l_partial, l_main] {
+        if item is .Some(rec) {
+            merged = match merged {
+                .None => .Some(rec.clone()),
+                .Some(prev) => .Some(merge_cover_records(prev, rec)),
+            }
+        }
     }
+    let .Some(rec) = merged else { return .None }
+    if rec.since == 0 && now != 0 { rec.since = now }
+    if rec.revision == 0 { rec.revision = 1 }
+    let has_primary = has_p_main || has_p_partial
+    let defer_timestamp = now == 0 && rec.since == 0 && has_primary
+    if !single_compat && !defer_timestamp {
+        if (try mediaio.Storage.write_atomic(primary, encode_cover_record(rec), 0o600)).is_ok() {
+            let stale: Vec<str> = []
+            if has_p_partial { stale.push("$primary.partial") }
+            if legacy is .Some(old) {
+                if has_l_partial { stale.push("$old.partial") }
+                if has_l_main { stale.push(old.clone()) }
+            }
+            let _ = remove_cover_paths(stale.view_of())
+        }
+    }
+    .Some(rec)
 }
 
-priv fn read_cover_state(path: str) -> Option<str> needs { std.sys.Fs } {
-    let (found_partial, partial_text) = read_cover_file("$path.partial")
-    if found_partial { return .Some(partial_text) }
-    let (found, text) = read_cover_file(path)
-    if found { return .Some(text) }
-    .None
-}
-
-priv fn restore_cover(mut s: Server) needs { Host, std.sys.Fs } {
-    let .Some(raw) = read_cover_state(cover_state_path(s)) else { return }
-    let value = std.json.Value.parse(raw) ?? .Null
-    let since = isocast.proto.number(value, "since", 0)
-    if since == 0 { since = Host.wall() }
-    let rev = isocast.proto.number(value, "revision", 1)
-    if rev == 0 { rev = 1 }
+priv fn restore_cover(mut s: Server) needs { Host, std.sys.Fs, mediaio.Storage } {
+    let .Some(rec) = reconcile_cover_paths(cover_state_path(s), legacy_cover_state_path(s), Host.wall()) else { return }
     s.ctl.cover = isocast.control.CoverState {
         on: true,
         epoch: 1,
         restored: true,
-        since,
-        revision: rev,
-        reason: isocast.proto.text(value, "reason", ""),
+        since: rec.since,
+        revision: rec.revision,
+        reason: rec.reason.clone(),
     }
     s.demand.covered = true
     s.demand.epoch = 2
+    sound_controls(mut s.demand, s.ctl, wasm_specs(s.ctl.setup, s.extensions))
 }
 
 priv fn cover_test_server(setup_json: str) -> Server fails { isocast.proto.RpcError } {
@@ -117,6 +365,18 @@ priv fn cover_test_server(setup_json: str) -> Server fails { isocast.proto.RpcEr
         stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "/book/setup.json",
         cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
     let book = Book { dir: "/book/setup", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(),
+        roots: isocast.library.Roots.new(), ready: true }
+    let setup = isocast.proto.parse_setup(setup_json)?
+    Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+}
+
+priv fn migrated_cover_test_server(setup_json: str, p: Paths) -> Server
+    fails { isocast.proto.RpcError } {
+    let cfg = Settings { os: p.os.clone(), home: "", obs_folder: "", ring_transport: "", ring_service: "",
+        service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+        stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: p.setup.clone(),
+        cover: p.cover.clone(), cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+    let book = Book { dir: p.dir.clone(), log: isocast.history.Journal.new(), lib: isocast.library.Library.new(),
         roots: isocast.library.Roots.new(), ready: true }
     let setup = isocast.proto.parse_setup(setup_json)?
     Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
@@ -149,12 +409,16 @@ test "cover persistence warns without failing live cover, retries on repeat and 
         apply_cover_persist(mut s, mut out2, s.ctl.cover)
         assert out2.reply is .Immediate(r2) && r2.contains("\"changed\":false") && r2.contains("couldn't save cover state")
 
-        // Once storage recovers, repeat On persists cleanly with no warning.
+        // Once storage recovers, repeat On persists cleanly with no warning in cross-engine JSON format.
         mediaio.SimControl.configure(.{})
         let out3 = isocast.control.handle_rpc(mut s.ctl, person, req_retry, 0, 3000)
         apply_cover_persist(mut s, mut out3, s.ctl.cover)
         assert out3.reply is .Immediate(r3) && r3.contains("\"changed\":false") && !r3.contains("warnings")
         let saved = mediaio.SimControl.crash_snapshot(kept, [])?
+        let saved_doc = std.json.Value.parse(std.text.from_utf8_slice(saved.view_of())?)?
+        assert isocast.proto.get(saved_doc, "since").as_str() == .Some("1970-01-01T00:00:01+00:00")
+        assert isocast.proto.get(saved_doc, "mute").as_bool() == .Some(true)
+        assert isocast.proto.get(saved_doc, "reason").as_str() == .Some("private")
         std.sys.Fs.make_dir_all("/book")?
         std.sys.Fs.write(kept, saved)?
 
@@ -172,8 +436,11 @@ test "cover persistence warns without failing live cover, retries on repeat and 
         std.sys.Fs.remove(kept)?
         std.sys.Fs.write("$kept.partial", b"{")?
         let partial = cover_test_server(base)?
+        mediaio.SimControl.configure(.{ no_space_after: .Some(0) })
         restore_cover(mut partial)
         assert partial.ctl.cover.on && partial.ctl.cover.restored && partial.demand.covered
+        assert std.sys.Fs.exists("$kept.partial") ?? false
+        mediaio.SimControl.configure(.{})
 
         // Off clears both partial and main files; failed removal warns until removed.
         let req_off = isocast.proto.Request { id: isocast.proto.value(3u64), method: "cover",
@@ -201,6 +468,96 @@ test "cover persistence warns without failing live cover, retries on repeat and 
         let off_ok = isocast.control.handle_rpc(mut s2.ctl, person, req_off, 0, 8000)
         apply_cover_persist(mut s2, mut off_ok, s2.ctl.cover)
         assert off_ok.reply is .Immediate(rf3) && rf3.contains("\"changed\":false") && !rf3.contains("warnings")
+    }
+}
+
+test "cross-engine cover state reconciles partial/legacy files, preserves strongest mute, handles missing scenes/mics and sticks on Off" {
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled } {
+        let base = r##"{"version":1,"name":"S","canvas":{"width":320,"height":180,"fps":20},"sources":[{"id":"red","kind":"color","color":"#ee2020"},{"id":"blue","kind":"color","color":"#2030ee"},{"id":"tone","kind":"tone"}],"scenes":[{"id":"live","items":[{"source":"red"}]},{"id":"safe","items":[{"source":"blue"}]}],"cover":{"scene":"safe"},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"},"audio":["tone"]}}}"##
+        let person = isocast.proto.Caller.LocalPerson { by: "cli" }
+        std.sys.Fs.make_dir_all("/state/setup/blood")?
+
+        // 1. Canonical record written by the sibling engine survives migrated book layout and parses RFC3339 timestamp.
+        let primary = "/state/setup.cover.json"
+        let legacy = "/state/setup/blood.cover.json"
+        let mig_paths = Paths { os: "linux", dir: "/state/setup/blood", setup: "/state/setup/blood/live.json", cover: primary.clone() }
+        std.sys.write_text(primary, r#"{"since":"2027-01-01T08:13:41.320+00:00","reason":"  .env\u0007\u202e\n opened ","by":"local","mute":true}"#)?
+        let s_fwd = migrated_cover_test_server(base, mig_paths)?
+        restore_cover(mut s_fwd)
+        assert s_fwd.ctl.cover.on && s_fwd.ctl.cover.restored && s_fwd.demand.covered
+        assert s_fwd.ctl.cover.since == 1798791221320u64 && s_fwd.ctl.cover.reason == ".env opened"
+        assert !s_fwd.demand.sounds[0].active
+
+        // Non-UTC RFC3339 offsets (as written by local-time engines) parse to the same UTC instant,
+        // and Windows path comparison normalizes separators and ASCII case before deciding legacy paths.
+        std.sys.write_text(primary, r#"{"since":"2027-01-01T03:13:41.320-05:00","reason":"local tz","mute":true}"#)?
+        let s_tz = migrated_cover_test_server(base, mig_paths)?
+        restore_cover(mut s_tz)
+        assert s_tz.ctl.cover.on && s_tz.ctl.cover.since == 1798791221320u64 && s_tz.ctl.cover.reason == "local tz"
+        assert legacy_cover_path("windows", "C:\\Users\\u\\AppData\\Local\\Isocast\\setup", "c:/users/u/appdata/local/isocast/setup.cover.json").is_none()
+        assert legacy_cover_path("windows", "C:\\Users\\u\\AppData\\Local\\Isocast\\setup/blood", "C:\\Users\\u\\AppData\\Local\\Isocast\\setup.cover.json") == .Some("C:\\Users\\u\\AppData\\Local\\Isocast\\setup/blood.cover.json")
+
+        // 2. Contradictory records (canonical mute:false + truncated partial or legacy mute:true) preserve strongest mute.
+        std.sys.write_text(primary, r#"{"since":"2027-01-01T08:13:41.320+00:00","reason":"call","by":"local","mute":false}"#)?
+        std.sys.write_text("$primary.partial", "{")?
+        let s_contra = migrated_cover_test_server(base, mig_paths)?
+        restore_cover(mut s_contra)
+        assert s_contra.ctl.cover.on && s_contra.ctl.cover.since == 1798791221320u64 && s_contra.ctl.cover.reason == "call"
+        let rec_bytes = mediaio.SimControl.crash_snapshot(primary, [])?
+        let rec_doc = std.json.Value.parse(std.text.from_utf8_slice(rec_bytes.view_of())?)?
+        assert isocast.proto.get(rec_doc, "mute").as_bool() == .Some(true)
+        assert isocast.proto.get(rec_doc, "by").as_str() == .Some("local")
+        assert !(std.sys.Fs.exists("$primary.partial") ?? true)
+
+        // 3. Pre-fix legacy record at blood.cover.json promotes to canonical path and cleans up the legacy file.
+        std.sys.Fs.remove(primary)?
+        std.sys.write_text(legacy, r#"{"since":1798791228388,"revision":3,"reason":"legacy"}"#)?
+        let s_leg = migrated_cover_test_server(base, mig_paths)?
+        restore_cover(mut s_leg)
+        assert s_leg.ctl.cover.on && s_leg.ctl.cover.since == 1798791228388u64 && s_leg.ctl.cover.revision == 3 && s_leg.ctl.cover.reason == "legacy"
+        assert !(std.sys.Fs.exists(legacy) ?? true)
+        let promo = std.json.Value.parse(std.text.from_utf8_slice(mediaio.SimControl.crash_snapshot(primary, [])?.view_of())?)?
+        assert isocast.proto.get(promo, "since").as_str() == .Some("2027-01-01T08:13:48.388+00:00")
+        assert isocast.proto.get(promo, "mute").as_bool() == .Some(true)
+
+        // 4. Crash before canonical write succeeds leaves the legacy record intact rather than dropping Cover.
+        std.sys.write_text(legacy, r#"{"since":1798791228388,"revision":2,"reason":"keep"}"#)?
+        mediaio.SimControl.configure(.{ no_space_after: .Some(0) })
+        let s_crash = migrated_cover_test_server(base, mig_paths)?
+        restore_cover(mut s_crash)
+        assert s_crash.ctl.cover.on && (std.sys.Fs.exists(legacy) ?? false)
+        mediaio.SimControl.configure(.{})
+
+        // 5. Explicit Off clears both legacy and canonical records so Cover never resurrects on either engine.
+        std.sys.write_text(primary, r#"{"since":"2027-01-01T08:13:48.388+00:00","mute":true}"#)?
+        std.sys.write_text("$legacy.partial", "{")?
+        let req_off = isocast.proto.Request { id: isocast.proto.value(4u64), method: "cover",
+            params: isocast.proto.parse_json(r#"{"on":false}"#)? }
+        let out_off = isocast.control.handle_rpc(mut s_crash.ctl, person, req_off, 0, 9000)
+        apply_cover_persist(mut s_crash, mut out_off, s_crash.ctl.cover)
+        assert out_off.reply is .Immediate(r) && !r.contains("warnings")
+        assert !(std.sys.Fs.exists(primary) ?? true) && !(std.sys.Fs.exists("$primary.partial") ?? true)
+        assert !(std.sys.Fs.exists(legacy) ?? true) && !(std.sys.Fs.exists("$legacy.partial") ?? true)
+        let s_after_off = migrated_cover_test_server(base, mig_paths)?
+        restore_cover(mut s_after_off)
+        assert !s_after_off.ctl.cover.on && !s_after_off.demand.covered
+
+        // 6. Missing Cover scene and missing muted audio sources in the target setup still restore covered and render black.
+        let missing_setup = r##"{"version":1,"name":"S","canvas":{"width":320,"height":180,"fps":20},"sources":[{"id":"red","kind":"color","color":"#ee2020"}],"scenes":[{"id":"live","items":[{"source":"red"}]}],"cover":{"scene":"missing_safe"},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}}}"##
+        std.sys.write_text(primary, r#"{"since":"2027-01-01T08:13:41.320+00:00","mute":true,"reason":"no scene"}"#)?
+        let s_missing = migrated_cover_test_server(missing_setup, mig_paths)?
+        restore_cover(mut s_missing)
+        assert s_missing.ctl.cover.on && s_missing.ctl.cover.restored && s_missing.demand.covered
+        let view = View { width: 320, height: 180 }
+        assert compose(s_missing.ctl.setup, s_missing.demand, 0, view, [], []).layers.is_empty()
+
+        // 7. Unreadable non-regular cover file (directory) fails closed on startup.
+        std.sys.Fs.remove(primary)?
+        std.sys.Fs.make_dir_all(primary)?
+        let s_dir = migrated_cover_test_server(base, mig_paths)?
+        restore_cover(mut s_dir)
+        assert s_dir.ctl.cover.on && s_dir.ctl.cover.restored && s_dir.demand.covered
+        std.sys.Fs.remove(primary)?
     }
 }
 

@@ -120,17 +120,21 @@ priv fn local_clips(before: std.json.Value, doc: std.json.Value, cfg: Settings, 
 
 priv fn selected_clips(before: std.json.Value, doc: std.json.Value, cfg: Settings, roots: [str], media: bool)
     -> std.json.Value needs { std.sys.Fs } {
-    selected_clips_flags(before, doc, cfg, roots, media, true, true, true)
+    selected_clips_flags(before, doc, cfg, roots, media, true, true, true, true)
 }
 
 priv fn selected_clips_flags(before: std.json.Value, doc: std.json.Value, cfg: Settings, roots: [str],
-    media: bool, resolve_images: bool, resolve_filters: bool, resolve_transitions: bool) -> std.json.Value needs { std.sys.Fs } {
+    media: bool, resolve_images: bool, resolve_filters: bool, resolve_transitions: bool, resolve_texts: bool) -> std.json.Value needs { std.sys.Fs } {
     if cfg.os != "macos" && cfg.os != "linux" { return doc.clone() }
     let known: Vec<str> = []
     let images: Vec<str> = []
     for row in isocast.proto.items(isocast.proto.get(before, "sources")) {
         let kind = isocast.proto.text(row, "kind", "")
         if resolve_images && kind == "image" { images.push(isocast.proto.text(row, "path", "")) }
+        if resolve_texts && kind == "text" {
+            let tf = isocast.proto.text(row, "file", "")
+            if !tf.is_empty() { images.push(tf) }
+        }
         if resolve_images && kind == "slideshow" {
             for path in isocast.proto.strings(isocast.proto.get(row, "files")) { images.push(path.clone()) }
         }
@@ -163,6 +167,15 @@ priv fn selected_clips_flags(before: std.json.Value, doc: std.json.Value, cfg: S
             changed = true
             continue
         }
+        if resolve_texts && kind == "text" {
+            let raw = isocast.proto.text(row, "file", "")
+            if raw.is_empty() || images.contains(raw) { continue }
+            let target = selected_file(image_path(raw, cfg), cfg, roots, true) ?? continue
+            if target == raw || image_path(target, cfg).is_empty() || !((std.sys.Fs.lstat(target) ?? continue).kind is .File) { continue }
+            row = assigned(row, "file", isocast.proto.string(target))
+            changed = true
+            continue
+        }
         if resolve_images && kind == "slideshow" {
             let files = isocast.proto.items(isocast.proto.get(row, "files"))
             let resolved = false
@@ -192,7 +205,14 @@ priv fn selected_clips_flags(before: std.json.Value, doc: std.json.Value, cfg: S
         if resolved { row = assigned(row, "files", isocast.proto.array(files)); changed = true }
     }
     let out = if changed { assigned(doc, "sources", isocast.proto.array(sources)) } else { doc.clone() }
-    if resolve_transitions { resolve_doc_transitions(before, out, cfg, roots) } else { out }
+    if resolve_transitions { out = resolve_doc_transitions(before, out, cfg, roots) }
+    if resolve_texts {
+        let known_content: Vec<str> = []
+        collect_known_text_files(isocast.proto.get(before, "scenes"), 0, mut known_content)
+        let (next_scenes, sc_changed) = resolve_text_content_files(isocast.proto.get(out, "scenes"), known_content, cfg, roots, 0)
+        if sc_changed { out = assigned(out, "scenes", next_scenes) }
+    }
+    out
 }
 
 // Keep the original markers first. An older marked collection needs only
@@ -201,14 +221,16 @@ priv const RESOLVED_CLIPS: str = "# isocast: resolved clip paths\n"
 priv const RESOLVED_IMAGES: str = "# isocast: resolved image paths\n"
 priv const RESOLVED_FILTERS: str = "# isocast: resolved filter paths\n"
 priv const RESOLVED_TRANSITIONS: str = "# isocast: resolved transition paths\n"
+priv const RESOLVED_TEXTS: str = "# isocast: resolved text paths\n"
 
 priv fn stored_clips(s: Server, doc: std.json.Value, path: str) -> (std.json.Value, bool) needs { std.sys.Fs } fails { Fault } {
     let text = std.sys.Fs.read_text(path) ?? fail fault("collection: cannot read clip paths")
-    if text.starts_with("$RESOLVED_CLIPS$RESOLVED_IMAGES$RESOLVED_FILTERS$RESOLVED_TRANSITIONS") { return (doc.clone(), false) }
+    if text.starts_with("$RESOLVED_CLIPS$RESOLVED_IMAGES$RESOLVED_FILTERS$RESOLVED_TRANSITIONS$RESOLVED_TEXTS") { return (doc.clone(), false) }
     let media = (s.cfg.os == "macos" || s.cfg.os == "linux") && !text.starts_with(RESOLVED_CLIPS)
     let images = !text.starts_with("$RESOLVED_CLIPS$RESOLVED_IMAGES")
     let filters = !text.starts_with("$RESOLVED_CLIPS$RESOLVED_IMAGES$RESOLVED_FILTERS")
-    (selected_clips_flags(.Null, doc, s.cfg, s.book.roots.get(), media, images, filters, true), true)
+    let transitions = !text.starts_with("$RESOLVED_CLIPS$RESOLVED_IMAGES$RESOLVED_FILTERS$RESOLVED_TRANSITIONS")
+    (selected_clips_flags(.Null, doc, s.cfg, s.book.roots.get(), media, images, filters, transitions, true), true)
 }
 
 priv fn collection_doc(s: Server, caller: isocast.proto.Caller, path: str) -> std.json.Value needs { std.sys.Fs } fails { Fault } {
@@ -219,7 +241,8 @@ priv fn collection_doc(s: Server, caller: isocast.proto.Caller, path: str) -> st
 }
 
 priv fn load_clips(mut s: Server, saved: bool, path: str) needs { std.sys.Fs, mediaio.Storage } fails { Fault } {
-    let images = s.ctl.setup.sources.any { row => row.kind == "image" || row.kind == "slideshow" }
+    let images = s.ctl.setup.sources.any { row => row.kind == "image" || row.kind == "slideshow" || row.kind == "text" } ||
+        !isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "scenes")).is_empty()
     let filters = has_filter_files(s.ctl.setup)
     let media = (s.cfg.os == "macos" || s.cfg.os == "linux") && (s.ctl.setup.sources.any { row => row.kind == "media" })
     let trans = has_transition_media(s.ctl.setup.raw)

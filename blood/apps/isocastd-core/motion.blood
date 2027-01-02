@@ -27,8 +27,8 @@ priv struct Tween {
 priv struct LastRect { path: str, rect: layout.Rect }
 
 priv struct Motion {
-    scene: str = "", version: u64 = 0, revision: u64 = 0, started: i64 = 0, epoch: u64 = 0,
-    active: bool = false, items: Vec<Tween> = [], text: Option<frame.SurfaceDesc> = .None,
+    scene: str = "", version: u64 = 0, revision: u64 = 0, file_ver: u64 = 0, started: i64 = 0, epoch: u64 = 0,
+    active: bool = false, items: Vec<Tween> = [], layout_texts: Vec<LayoutTextNeed> = [],
     last_rects: Vec<LastRect> = [],
     failed_scene: str = "", failed_version: u64 = 0, failed_revision: u64 = 0, failed_at: i64 = 0,
     warned_scene: str = "", warned_version: u64 = 0, last_warning: str = "",
@@ -558,23 +558,6 @@ priv fn source_picture_size(sources: [std.json.Value], source_id: str, canvas: i
     (false, .None)
 }
 
-priv fn resolve_text_span(content: std.json.Value, values: std.json.Value) -> Option<typeset.Span> {
-    if !content.is_object() { return .None }
-    if isocast.proto.text(content, "kind", "") != "text" { return .None }
-    let label = isocast.proto.text(content, "text", "")
-    if isocast.proto.get(content, "data").as_str() is .Some(key) {
-        let value = isocast.proto.get(values, key)
-        if !value.is_null() {
-            label = value.as_str() ?? value.encode()
-        } else if label.is_empty() {
-            label = ""
-        }
-    }
-    let sz = isocast.proto.dimension(content, "size", isocast.proto.dimension(content, "text_size", 32))
-    let color = chat.parse_hex_color(isocast.proto.text(content, "color", "#ffffff")) ?? 0xffffff
-    .Some(typeset.Span { text: label, size: sz, color: (color << 8) | 255 })
-}
-
 priv fn item_corner_radius(raw: std.json.Value, style: std.json.Value) -> f64 {
     let rv = isocast.proto.get(style, "radius")
     let r = if rv.is_array() {
@@ -596,7 +579,6 @@ priv struct PlannedNode {
     has_layout: bool,
     has_children: bool,
     opacity: f64,
-    span: Option<typeset.Span>,
 }
 
 priv fn find_last_rect(rects: [LastRect], path: str) -> Option<layout.Rect> {
@@ -616,6 +598,16 @@ priv fn build_layout_items(mut tree: layout.CssTree, mut planned: Vec<PlannedNod
     mut path_bytes: u64, rows: [std.json.Value], sources: [std.json.Value], canvas: isocast.proto.Canvas,
     values: std.json.Value, doc: typeset.Document, parent_path: str, parent_plan: Option<u64>, parent_shown: bool,
     parent_opacity: f64, bound_w: f32, bound_h: f32, depth: u64) -> Vec<u64> needs { typeset.Typeset } {
+    build_layout_items_files(mut tree, mut planned, mut overflow_reason, mut path_bytes,
+        rows, sources, canvas, values, std.BTreeMap.new<str, str>(), doc, parent_path, parent_plan, parent_shown,
+        parent_opacity, bound_w, bound_h, depth)
+}
+
+priv fn build_layout_items_files(mut tree: layout.CssTree, mut planned: Vec<PlannedNode>, mut overflow_reason: str,
+    mut path_bytes: u64, rows: [std.json.Value], sources: [std.json.Value], canvas: isocast.proto.Canvas,
+    values: std.json.Value, file_texts: std.BTreeMap<str, str>, doc: typeset.Document, parent_path: str,
+    parent_plan: Option<u64>, parent_shown: bool, parent_opacity: f64, bound_w: f32, bound_h: f32, depth: u64)
+    -> Vec<u64> needs { typeset.Typeset } {
     let child_ids: Vec<u64> = []
     if depth >= MAX_LAYOUT_DEPTH {
         if overflow_reason.is_empty() { overflow_reason = "depth limit (${MAX_LAYOUT_DEPTH})" }
@@ -668,7 +660,7 @@ priv fn build_layout_items(mut tree: layout.CssTree, mut planned: Vec<PlannedNod
         let src_id = isocast.proto.text(raw, "source", "")
         let scene_id = isocast.proto.text(raw, "scene", "")
         let content_v = text_source(sources, raw)
-        let span = resolve_text_span(content_v, values)
+        let is_text_content = content_v.is_object() && isocast.proto.text(content_v, "kind", "") == "text"
 
         let (bw, bh) = item_bounds(raw, bound_w, bound_h)
         let style = layout.CssStyle {}
@@ -751,17 +743,8 @@ priv fn build_layout_items(mut tree: layout.CssTree, mut planned: Vec<PlannedNod
             } else {
                 leaf = .Picture { has_natural: false }
             }
-        } else if span is .Some(sp) {
-            let tw = 0.0f32
-            let th = 0.0f32
-            if !sp.text.is_empty() {
-                let measured = typeset.Typeset.measure(typeset.Document.single(doc.width, doc.height,
-                    typeset.Paragraph { spans: [sp.clone()] })) ?? typeset.Layout {}
-                if !measured.boxes.is_empty() {
-                    tw = measured.boxes[0].width.to_f32()
-                    th = measured.boxes[0].height.to_f32()
-                }
-            }
+        } else if is_text_content {
+            let (tw, th) = measure_text_for_layout_files(content_v, values, file_texts, bw)
             if has_children && tw > 0.0 && th > 0.0 {
                 style.item_is_replaced = true
                 if !has_layout || isocast.proto.get(spec, "min_width").is_null() { style.min_w = .Px(0.0) }
@@ -785,11 +768,11 @@ priv fn build_layout_items(mut tree: layout.CssTree, mut planned: Vec<PlannedNod
         let kept_path = if has_layout { path.clone() } else { "" }
         planned.push(PlannedNode {
             node_id, parent_idx: parent_plan, raw: raw.clone(), path: kept_path,
-            shown, has_box, has_layout, has_children, opacity: op, span
+            shown, has_box, has_layout, has_children, opacity: op
         })
         if has_children {
-            let sub_ids = build_layout_items(mut tree, mut planned, mut overflow_reason, mut path_bytes,
-                sub_rows, sources, canvas, values, doc, path, .Some(plan_idx), shown, op, bw, bh, depth + 1)
+            let sub_ids = build_layout_items_files(mut tree, mut planned, mut overflow_reason, mut path_bytes,
+                sub_rows, sources, canvas, values, file_texts, doc, path, .Some(plan_idx), shown, op, bw, bh, depth + 1)
             tree.nodes[node_id].children = sub_ids
             if !overflow_reason.is_empty() { break }
         }
@@ -834,7 +817,8 @@ priv fn record_layout_failure(mut m: Motion, scene: str, version: u64, due: i64,
 }
 
 priv fn project_layout_scene(mut m: Motion, before: Motion, moving: bool, d: Demand, due: i64, raw_scene: std.json.Value,
-    canvas: isocast.proto.Canvas, sources: [std.json.Value], values: std.json.Value, mut doc: typeset.Document)
+    canvas: isocast.proto.Canvas, sources: [std.json.Value], values: std.json.Value,
+    file_texts: std.BTreeMap<str, str>, mut doc: typeset.Document)
     -> Vec<isocast.proto.Item> needs { typeset.Typeset } {
     let cw = canvas.width.to_f32()
     let ch = canvas.height.to_f32()
@@ -854,8 +838,8 @@ priv fn project_layout_scene(mut m: Motion, before: Motion, moving: bool, d: Dem
         return []
     }
     let path_bytes = scene_id.len()
-    let top_ids = build_layout_items(mut tree, mut planned, mut overflow_reason, mut path_bytes,
-        rows, sources, canvas, values, doc, scene_id, .None, true, 1.0, cw, ch, 0)
+    let top_ids = build_layout_items_files(mut tree, mut planned, mut overflow_reason, mut path_bytes,
+        rows, sources, canvas, values, file_texts, doc, scene_id, .None, true, 1.0, cw, ch, 0)
     tree.nodes[root].children = top_ids
     if !overflow_reason.is_empty() {
         record_layout_failure(mut m, scene_id, d.version, due, overflow_reason)
@@ -925,18 +909,32 @@ priv fn project_layout_scene(mut m: Motion, before: Motion, moving: bool, d: Dem
         let background = isocast.proto.text(style, "background", "")
         let has_border = isocast.proto.get(style, "border").is_object()
 
-        if p.shown && p.opacity > 0.0 && p.span is .Some(sp) && !sp.text.is_empty() && cx.is_finite() && cy.is_finite() && rel.w.is_finite() && rel.h.is_finite() && cx >= 0.0 && cy >= 0.0 {
-            let tx = cx.to_u32()
-            let ty = cy.to_u32()
-            if tx < doc.width && ty < doc.height {
-                let tw = if rel.w > 0.0 { std.num.min(doc.width - tx, rel.w.to_u32()) } else { 0u32 }
-                let th = if rel.h > 0.0 { std.num.min(doc.height - ty, rel.h.to_u32()) } else { 0u32 }
-                doc.boxes.push(typeset.Paragraph { x: tx, y: ty, width: tw, height: th, spans: [sp.clone()] })
+        let raw_content = isocast.proto.get(p.raw, "content")
+        let is_inline_text = source.is_empty() && nested_scene.is_empty() && raw_content.is_object() &&
+            isocast.proto.text(raw_content, "kind", "") == "text"
+        let text_key = ""
+        if is_inline_text {
+            let base_key = isocast.proto.text_content_key(raw_content, 0, 0)
+            let rw_u = if rel.w.is_finite() && rel.w > 0.0 { rel.w.round().to_u32() } else { 0u32 }
+            let rh_u = if rel.h.is_finite() && rel.h > 0.0 { rel.h.round().to_u32() } else { 0u32 }
+            let is_file = isocast.proto.get(raw_content, "file").is_str()
+            if p.has_layout && ((rw_u > 0 && rh_u > 0) || (p.shown && is_file)) {
+                let bw_u = std.num.max(1u32, rw_u)
+                let bh_u = std.num.max(1u32, rh_u)
+                text_key = isocast.proto.text_content_key(raw_content, bw_u, bh_u)
+                if !(m.layout_texts.any { lt => lt.key == text_key && lt.layout_path == p.path }) {
+                    m.layout_texts.push(LayoutTextNeed {
+                        key: text_key.clone(), base_key, layout_path: p.path.clone(),
+                        content: raw_content.clone(), box_w: bw_u, box_h: bh_u,
+                    })
+                }
+            } else {
+                text_key = base_key
             }
         }
 
         // Pure layout-only wrapper containers without visual styling don't emit a dummy draw item.
-        if p.has_children && source.is_empty() && nested_scene.is_empty() && background.is_empty() && !has_border && p.span is .None {
+        if p.has_children && source.is_empty() && nested_scene.is_empty() && background.is_empty() && !has_border && !is_inline_text {
             continue
         }
 
@@ -944,6 +942,7 @@ priv fn project_layout_scene(mut m: Motion, before: Motion, moving: bool, d: Dem
             style: style.clone(),
             blend: isocast.proto.text(p.raw, "blend", "normal"),
             animations: isocast.proto.get(p.raw, "animations"),
+            text_key,
             source,
             scene: nested_scene,
             x: cx.to_f64(),
@@ -965,12 +964,64 @@ priv fn project_layout_scene(mut m: Motion, before: Motion, moving: bool, d: Dem
     settled
 }
 
-priv fn free_text(mut m: Motion) needs { Surfaces } {
-    if m.text.take() is .Some(surface) {
-        Surfaces.deactivate(surface.token) ?? ()
-        Surfaces.free_bank(19602) ?? ()
+/// Pre-solve a layout scene purely to discover its inline layout text box sizes
+/// so off-air scenes can pre-warm their sized slots without holding duplicate
+/// unsized slots or blinking on scene switch.
+priv fn collect_layout_scene_text_needs(raw_scene: std.json.Value, canvas: isocast.proto.Canvas,
+    sources: [std.json.Value], values: std.json.Value, file_texts: std.BTreeMap<str, str>)
+    -> Vec<LayoutTextNeed> needs { typeset.Typeset } {
+    let out: Vec<LayoutTextNeed> = []
+    if !scene_uses_layout(raw_scene) || canvas.width == 0 || canvas.height == 0 { return out }
+    let scene_id = isocast.proto.text(raw_scene, "id", "")
+    if scene_id.len() > isocast.proto.MAX_ID_BYTES { return out }
+    let cw = canvas.width.to_f32()
+    let ch = canvas.height.to_f32()
+    let tree = layout.CssTree.new()
+    let root_style = layout.CssStyle {}
+    apply_container_style(isocast.proto.get(raw_scene, "layout"), mut root_style, cw, ch)
+    root_style.size_w = .Px(cw)
+    root_style.size_h = .Px(ch)
+    let root = tree.add(layout.CssNode { style: root_style })
+    let planned: Vec<PlannedNode> = []
+    let overflow_reason = ""
+    let rows = isocast.proto.items(isocast.proto.get(raw_scene, "items"))
+    let doc = typeset.Document { width: canvas.width, height: canvas.height, boxes: [] }
+    let path_bytes = scene_id.len()
+    let top_ids = build_layout_items_files(mut tree, mut planned, mut overflow_reason, mut path_bytes,
+        rows, sources, canvas, values, file_texts, doc, scene_id, .None, true, 1.0, cw, ch, 0)
+    tree.nodes[root].children = top_ids
+    if !overflow_reason.is_empty() { return out }
+    let (boxes, _) = match try tree.solve_with_cost(root, cw, ch) {
+        .Ok(pair) => pair,
+        .Err(_) => return out,
     }
+    for p in planned {
+        if !p.has_layout || !p.shown { continue }
+        let source = isocast.proto.text(p.raw, "source", "")
+        let nested_scene = isocast.proto.text(p.raw, "scene", "")
+        let raw_content = isocast.proto.get(p.raw, "content")
+        if !source.is_empty() || !nested_scene.is_empty() || !raw_content.is_object() ||
+            isocast.proto.text(raw_content, "kind", "") != "text" { continue }
+        let rel = boxes[p.node_id]
+        let rw_u = if rel.w.is_finite() && rel.w > 0.0 { rel.w.round().to_u32() } else { 0u32 }
+        let rh_u = if rel.h.is_finite() && rel.h > 0.0 { rel.h.round().to_u32() } else { 0u32 }
+        let is_file = isocast.proto.get(raw_content, "file").is_str()
+        if (rw_u == 0 || rh_u == 0) && !is_file { continue }
+        let bw_u = std.num.max(1u32, rw_u)
+        let bh_u = std.num.max(1u32, rh_u)
+        let base_key = isocast.proto.text_content_key(raw_content, 0, 0)
+        let text_key = isocast.proto.text_content_key(raw_content, bw_u, bh_u)
+        if !(out.any { lt => lt.key == text_key && lt.layout_path == p.path }) {
+            out.push(LayoutTextNeed {
+                key: text_key, base_key, layout_path: p.path.clone(),
+                content: raw_content.clone(), box_w: bw_u, box_h: bh_u,
+            })
+        }
+    }
+    out
 }
+
+priv fn free_text(mut m: Motion) { m.layout_texts.clear() }
 
 // Other views can still read the previous scene after its motion stops.
 // A new setup version has already replaced all of its projected items.
@@ -981,7 +1032,14 @@ priv fn settle(m: Motion, d: Demand, mut setup: isocast.proto.Setup) {
 }
 
 priv fn scene_motion(mut m: Motion, mut setup: isocast.proto.Setup, d: Demand, due: i64)
-    needs { typeset.Typeset, Surfaces } {
+    needs { typeset.Typeset } {
+    let values = std.json.Value.parse(std.text.from_utf8_slice(d.values[0..d.data_len]) ?? "{}") ?? .Null
+    scene_motion_with_data(mut m, mut setup, d, due, values, std.BTreeMap.new<str, str>(), 0u64)
+}
+
+priv fn scene_motion_with_data(mut m: Motion, mut setup: isocast.proto.Setup, d: Demand, due: i64,
+    values: std.json.Value, file_texts: std.BTreeMap<str, str>, file_ver: u64)
+    needs { typeset.Typeset } {
     if d.covered || d.scene >= setup.scenes.len() {
         settle(m, d, mut setup)
         free_text(mut m)
@@ -990,19 +1048,21 @@ priv fn scene_motion(mut m: Motion, mut setup: isocast.proto.Setup, d: Demand, d
     }
     let target_scene = setup.scenes[d.scene].id.clone()
     let switched = m.epoch != d.epoch || m.scene != target_scene
-    let data_only = !switched && m.version == d.version && m.revision != d.data_version
+    let file_changed = m.file_ver != file_ver
+    let data_only = !switched && !file_changed && m.version == d.version && m.revision != d.data_version
     let failed_same = m.failed_scene == target_scene && m.failed_version == d.version
     let failed_fresh = failed_same && due >= m.failed_at && due - m.failed_at < FAILED_RETRY_TICKS
     // The solver is deterministic: retry only once the data has changed.
-    let retry_failed = failed_same && !failed_fresh && m.failed_revision != d.data_version
+    let retry_failed = failed_same && !failed_fresh && (m.failed_revision != d.data_version || file_changed)
     let throttle_data = data_only && !failed_same && m.next_data_solve_at > 0 && due >= m.last_solve_at && due < m.next_data_solve_at
-    if (switched || m.version != d.version || m.revision != d.data_version || retry_failed) && !throttle_data {
+    if (switched || m.version != d.version || m.revision != d.data_version || file_changed || retry_failed) && !throttle_data {
         if failed_fresh {
             if switched { settle(m, d, mut setup) }
             free_text(mut m)
             m.scene = target_scene
             m.version = d.version
             m.revision = d.data_version
+            m.file_ver = file_ver
             m.epoch = d.epoch
             m.active = false
             m.items.clear()
@@ -1015,7 +1075,7 @@ priv fn scene_motion(mut m: Motion, mut setup: isocast.proto.Setup, d: Demand, d
         let keep_warn = m.warned_version == d.version
         let next_m = Motion {
             scene: target_scene.clone(), version: d.version,
-            revision: d.data_version, epoch: d.epoch, started: due,
+            revision: d.data_version, file_ver, epoch: d.epoch, started: due,
             failed_scene: if keep_fail { m.failed_scene.clone() } else { "" },
             failed_version: if keep_fail { m.failed_version } else { 0 },
             failed_revision: if keep_fail { m.failed_revision } else { 0 },
@@ -1033,41 +1093,19 @@ priv fn scene_motion(mut m: Motion, mut setup: isocast.proto.Setup, d: Demand, d
         if d.scene >= raw.len() { return }
         let raw_scene = raw[d.scene]
         let doc = typeset.Document { width: setup.canvas.width, height: setup.canvas.height, boxes: [] }
-        let values = std.json.Value.parse(std.text.from_utf8_slice(d.values[0..d.data_len]) ?? "{}") ?? .Null
         let sources = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
         if scene_uses_layout(raw_scene) {
-            setup.scenes[d.scene].items = project_layout_scene(mut m, before, moving, d, due, raw_scene, setup.canvas, sources, values, mut doc)
+            setup.scenes[d.scene].items = project_layout_scene(mut m, before, moving, d, due, raw_scene, setup.canvas, sources, values, file_texts, mut doc)
         } else {
             let scene = isocast.proto.scene(raw_scene, setup.canvas)
             let rows = isocast.proto.items(isocast.proto.get(raw_scene, "items"))
             for i in 0..scene.items.len() {
                 let row = rows[i]
                 let item = scene.items[i].clone()
-                if item.visible && item.opacity > 0.0 {
-                    let content = text_source(sources, row)
-                    if isocast.proto.text(content, "kind", "") == "text" {
-                        let label = isocast.proto.text(content, "text", "")
-                        if isocast.proto.get(content, "data").as_str() is .Some(key) {
-                            let value = isocast.proto.get(values, key)
-                            label = if value.is_null() { "" } else { value.as_str() ?? value.encode() }
-                        }
-                        add_text(mut doc, content, isocast.proto.get(row, "rect"), label)
-                    }
-                }
                 track_item(mut m, before, moving, d, row, item)
             }
             if moving { apply_move_stagger(mut m, d) }
             setup.scenes[d.scene].items = scene.items.clone()
-        }
-        if !doc.boxes.is_empty() && doc.width.to_u64()*doc.height.to_u64() <= 16777216 {
-            let bitmap = typeset.Typeset.rasterize(doc) ?? return
-            let color = frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() }
-            let token = frame.Token.new(19602, 0, 1)
-            Surfaces.alloc_bank(19602, 1, doc.width, doc.height, .Bgra8, color) ?? return
-            Surfaces.activate(token) ?? { Surfaces.free_bank(19602) ?? (); return }
-            m.text = .Some(frame.SurfaceDesc { width: doc.width, height: doc.height, format: .Bgra8, color, token,
-                pts: 0, duration: 1, epoch: d.epoch, flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } })
-            Surfaces.write_plane(token, 0, bitmap.pixels, bitmap.stride) ?? { free_text(mut m) }
         }
     }
     if !m.active { return }
@@ -1120,10 +1158,12 @@ priv fn freeze(mut pinned: Vec<Clip>, clips: Vec<Clip>, bank: u16) -> Vec<str> n
     for i in 0..clips.len() {
         let copy = clips[i].clone()
         if copy.filter_asset.is_some() { continue }
-        let slot = pinned.len().to_u16()
+        let idx = pinned.len().to_u16()
+        let frame_bank = bank + idx / 64u16
+        let frame_slot = idx % 64u16
         if copy.frame.take() is .Some(desc) {
             let gen = (std.sync.next_unique_id() % 4294967294u64 + 1u64).to_u32()
-            let alias = frame.Token.new(bank, slot, gen)
+            let alias = frame.Token.new(frame_bank, frame_slot, gen)
             if (try Surfaces.alias_external(alias, desc.token)).is_ok() {
                 desc.token = alias
                 copy.frame = .Some(desc)
@@ -1133,7 +1173,7 @@ priv fn freeze(mut pinned: Vec<Clip>, clips: Vec<Clip>, bank: u16) -> Vec<str> n
         }
         if copy.fade_frame.take() is .Some(fdesc) {
             let fgen = (std.sync.next_unique_id() % 4294967294u64 + 1u64).to_u32()
-            let falias = frame.Token.new(bank, slot + 32u16, fgen)
+            let falias = frame.Token.new(bank + 2u16 + idx / 64u16, frame_slot, fgen)
             if (try Surfaces.alias_external(falias, fdesc.token)).is_ok() {
                 fdesc.token = falias
                 copy.fade_frame = .Some(fdesc)
