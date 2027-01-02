@@ -9,6 +9,8 @@
 #import <Security/AuthSession.h>
 #import <SystemExtensions/SystemExtensions.h>
 #import <VideoToolbox/VideoToolbox.h>
+#import <ColorSync/ColorSync.h>
+#include <mach/mach.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <libproc.h>
@@ -20,6 +22,7 @@ extern void iso_relay_write_orig(const char *msg, size_t len);
 extern size_t iso_relay_health_json(char *dst, size_t cap);
 extern void iso_pointer_stop(void);
 extern NSDictionary *iso_pointer_rpc(NSDictionary *args);
+extern size_t blood_vt_health_snapshot(uint64_t *out, size_t max_rows, uint64_t *clock_ns, uint64_t *failures);
 #include <dirent.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
@@ -2506,6 +2509,72 @@ uint64_t iso_os_rpc(const uint8_t *name, size_t n, const uint8_t *json, size_t l
             NSProcessInfoThermalState ts = NSProcessInfo.processInfo.thermalState;
             BOOL throttled = (ts == NSProcessInfoThermalStateSerious || ts == NSProcessInfoThermalStateCritical);
             result = @{@"battery": @NO, @"low_power": low ? @YES : @NO, @"throttled": throttled ? @YES : @NO};
+        }
+        else if ([method isEqual:@"load_sample"]) {
+            static mach_port_t host_port = MACH_PORT_NULL;
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{ host_port = mach_host_self(); });
+            host_cpu_load_info_data_t info;
+            mach_msg_type_number_t count = HOST_CPU_LOAD_INFO_COUNT;
+            id cpu_ticks = [NSNull null];
+            if (host_statistics(host_port, HOST_CPU_LOAD_INFO, (host_info_t)&info, &count) == KERN_SUCCESS &&
+                count == HOST_CPU_LOAD_INFO_COUNT) {
+                cpu_ticks = @[@(info.cpu_ticks[CPU_STATE_USER]), @(info.cpu_ticks[CPU_STATE_SYSTEM]),
+                              @(info.cpu_ticks[CPU_STATE_IDLE]), @(info.cpu_ticks[CPU_STATE_NICE])];
+            }
+            uint64_t rows[32 * 6];
+            uint64_t clock_ns = 0, failures = 0;
+            size_t n = blood_vt_health_snapshot(rows, 32, &clock_ns, &failures);
+            NSMutableArray *encs = [NSMutableArray arrayWithCapacity:n];
+            for (size_t i = 0; i < n; ++i) {
+                const uint64_t *r = rows + i * 6;
+                [encs addObject:@{@"id": @(r[0]), @"frame_ns": @(r[1]), @"pending": @(r[2]),
+                                  @"began": @(r[3]), @"completed": @(r[4]), @"peak_ns": @(r[5])}];
+            }
+            result = @{@"clock_ns": @(clock_ns),
+                       @"thermal_state": @((uint32_t)NSProcessInfo.processInfo.thermalState),
+                       @"failures": @(failures),
+                       @"cpu_ticks": cpu_ticks,
+                       @"encoders": encs};
+        }
+        else if ([method isEqual:@"sleeping_displays"]) {
+            CGDirectDisplayID ids[32];
+            uint32_t count = 0;
+            NSMutableArray *awake = [NSMutableArray array];
+            NSMutableArray *asleep = [NSMutableArray array];
+            if (CGGetOnlineDisplayList(32, ids, &count) == kCGErrorSuccess) {
+                CGDirectDisplayID sleep_ids[32], wake_ids[32];
+                uint32_t sn = 0, wn = 0;
+                for (uint32_t i = 0; i < count && i < 32; ++i) {
+                    if (CGDisplayIsAsleep(ids[i])) sleep_ids[sn++] = ids[i];
+                    else wake_ids[wn++] = ids[i];
+                }
+                for (uint32_t i = 0; i < wn; ++i) {
+                    CGDirectDisplayID did = wake_ids[i];
+                    CFUUIDRef u = CGDisplayCreateUUIDFromDisplayID(did);
+                    NSString *uid = nil;
+                    if (u) { CFStringRef s = CFUUIDCreateString(NULL, u); CFRelease(u); if (s) uid = CFBridgingRelease(s); }
+                    if (!uid.length) uid = [NSString stringWithFormat:@"display-%u", (unsigned)did];
+                    [awake addObject:@{@"id": uid, @"name": [NSString stringWithFormat:@"Display %u", i + 1],
+                                       @"main": CGDisplayIsMain(did) ? @YES : @NO, @"built_in": CGDisplayIsBuiltin(did) ? @YES : @NO}];
+                }
+                for (uint32_t i = 0; i < sn; ++i) {
+                    if (CGDisplayIsMain(sleep_ids[i]) && i > 0) {
+                        CGDirectDisplayID tmp = sleep_ids[0]; sleep_ids[0] = sleep_ids[i]; sleep_ids[i] = tmp;
+                        break;
+                    }
+                }
+                for (uint32_t i = 0; i < sn; ++i) {
+                    CGDirectDisplayID did = sleep_ids[i];
+                    CFUUIDRef u = CGDisplayCreateUUIDFromDisplayID(did);
+                    NSString *uid = nil;
+                    if (u) { CFStringRef s = CFUUIDCreateString(NULL, u); CFRelease(u); if (s) uid = CFBridgingRelease(s); }
+                    if (!uid.length) uid = [NSString stringWithFormat:@"display-%u", (unsigned)did];
+                    [asleep addObject:@{@"id": uid, @"name": [NSString stringWithFormat:@"Display %u", wn + 1 + i],
+                                        @"main": CGDisplayIsMain(did) ? @YES : @NO, @"built_in": CGDisplayIsBuiltin(did) ? @YES : @NO}];
+                }
+            }
+            result = @{@"awake": awake, @"asleep": asleep};
         }
         else if ([method isEqual:@"pointer_sample"]) result = iso_pointer_rpc(args);
         else if ([method isEqual:@"find_app"]) result = findAppCall(args);

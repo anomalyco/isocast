@@ -8,6 +8,11 @@
 #include <os/os_sync_wait_on_address.h>
 #include <stdatomic.h>
 #include <pthread.h>
+#include <errno.h>
+#include <libproc.h>
+#include <sys/resource.h>
+#include <time.h>
+#include <unistd.h>
 
 extern CVPixelBufferRef blood_iosurf_copy_pixel_buffer(uint64_t token_bits);
 
@@ -42,6 +47,7 @@ typedef struct {
     uint64_t token, epoch;
     int64_t pts, duration;
     uint32_t track;
+    uint64_t submitted_ns;
     Packet *picture, *config;
 } Input;
 
@@ -58,8 +64,36 @@ typedef struct {
     _Atomic uint32_t waiting;
     uint64_t completed[INPUTS];
     Packet *queue[SLOTS];
-    unsigned inflight, head, count, first, done;
+    unsigned inflight, head, count, first, done, slot_idx;
 } Session;
+
+typedef struct {
+    _Atomic uint64_t id, frame_ns, pending, began, completed, peak_ns;
+    _Atomic uint32_t protected_enc;
+} VtHealth;
+static VtHealth vt_health[SESSIONS];
+static _Atomic uint64_t vt_failures;
+
+static uint64_t vt_mono_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC_RAW, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static bool vt_fds_exhausted(int saved_errno) {
+    if (saved_errno == EMFILE || saved_errno == ENFILE) return true;
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0 || rl.rlim_cur == RLIM_INFINITY) return false;
+    int bytes = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, NULL, 0);
+    if (bytes <= 0) return errno == EMFILE || errno == ENFILE;
+    uint64_t open_fds = (uint64_t)bytes / (uint64_t)sizeof(struct proc_fdinfo);
+    return open_fds + 16ULL >= (uint64_t)rl.rlim_cur;
+}
+
+static void vt_peak_max(_Atomic uint64_t *dst, uint64_t val) {
+    uint64_t cur = atomic_load_explicit(dst, memory_order_relaxed);
+    while (val > cur && !atomic_compare_exchange_weak_explicit(dst, &cur, val, memory_order_relaxed, memory_order_relaxed)) {}
+}
 
 typedef struct { pthread_mutex_t owner; uint32_t gen; Session *session; } Entry;
 static Entry entries[SESSIONS];
@@ -239,11 +273,20 @@ static void complete(void *ctx, void *source, OSStatus rc, VTEncodeInfoFlags fla
         }
         if (!rc) enqueue(s, in->picture, sample, out);
     }
+    uint64_t submitted_ns = in->submitted_ns;
+    unsigned slot_idx = s->slot_idx;
     if (rc) { s->status = rc; in->picture->state = FREE; }
     if (in->config->state == RESERVED) in->config->state = FREE;
     s->completed[(s->first + s->done++) % INPUTS] = in->token;
     in->picture = NULL;
     --s->inflight;
+    if (slot_idx < SESSIONS) {
+        uint64_t now_ns = vt_mono_ns();
+        VtHealth *h = &vt_health[slot_idx];
+        atomic_store_explicit(&h->completed, now_ns, memory_order_relaxed);
+        if (submitted_ns && now_ns > submitted_ns) vt_peak_max(&h->peak_ns, now_ns - submitted_ns);
+        atomic_fetch_sub_explicit(&h->pending, 1, memory_order_release);
+    }
     if (atomic_load_explicit(&s->waiting, memory_order_relaxed)) {
         atomic_store_explicit(&s->waiting, 0, memory_order_release);
         os_sync_wake_by_address_any(&s->waiting, sizeof s->waiting, OS_SYNC_WAKE_BY_ADDRESS_NONE);
@@ -373,11 +416,27 @@ int32_t blood_vt_open(const Settings *c, const uint8_t *mdcv, size_t mlen, const
             if (!rc) rc = configure(s, mdcv, mlen, clli, clen);
             if (!rc) rc = VTCompressionSessionPrepareToEncodeFrames(s->encoder);
             if (rc) {
+                int saved_errno = errno;
+                if (rc == -12908 && !vt_fds_exhausted(saved_errno))
+                    atomic_fetch_add_explicit(&vt_failures, 1, memory_order_relaxed);
                 if (s->encoder) { VTCompressionSessionInvalidate(s->encoder); CFRelease(s->encoder); }
                 free(s);
             } else {
+                s->slot_idx = i;
                 e->session = s;
-                *id = ((uint64_t)++e->gen << 32) | i;
+                uint64_t sid = ((uint64_t)++e->gen << 32) | i;
+                unsigned __int128 den = c->den > 0 ? (unsigned __int128)c->den : 1u;
+                unsigned __int128 fns128 = c->num > 0 ? ((unsigned __int128)1000000000ULL * den) / (unsigned __int128)c->num : 33333333u;
+                uint64_t fns = fns128 > (unsigned __int128)UINT64_MAX ? UINT64_MAX : (uint64_t)fns128;
+                VtHealth *h = &vt_health[i];
+                atomic_store_explicit(&h->frame_ns, fns ? fns : 1ULL, memory_order_relaxed);
+                atomic_store_explicit(&h->pending, 0, memory_order_relaxed);
+                atomic_store_explicit(&h->began, 0, memory_order_relaxed);
+                atomic_store_explicit(&h->completed, 0, memory_order_relaxed);
+                atomic_store_explicit(&h->peak_ns, 0, memory_order_relaxed);
+                atomic_store_explicit(&h->protected_enc, 1u, memory_order_relaxed);
+                atomic_store_explicit(&h->id, sid, memory_order_release);
+                *id = sid;
             }
             pthread_mutex_unlock(&e->owner);
             return rc == kVTCouldNotFindVideoEncoderErr ? DISABLED : rc ? FAULT : 0;
@@ -411,7 +470,12 @@ int32_t blood_vt_submit(uint64_t id, uint64_t token, int64_t pts, int64_t durati
                 if (config) config->state = FREE;
                 result = BUSY;
             } else {
-                *in = (Input){token, epoch, pts, duration, track, picture, config};
+                uint64_t now_ns = vt_mono_ns();
+                VtHealth *h = &vt_health[s->slot_idx];
+                if (atomic_load_explicit(&h->pending, memory_order_relaxed) == 0)
+                    atomic_store_explicit(&h->began, now_ns, memory_order_relaxed);
+                atomic_fetch_add_explicit(&h->pending, 1, memory_order_release);
+                *in = (Input){token, epoch, pts, duration, track, now_ns, picture, config};
                 ++s->inflight;
             }
         }
@@ -428,6 +492,7 @@ int32_t blood_vt_submit(uint64_t id, uint64_t token, int64_t pts, int64_t durati
                     in->picture->state = in->config->state = FREE;
                     in->picture = NULL;
                     --s->inflight;
+                    atomic_fetch_sub_explicit(&vt_health[s->slot_idx].pending, 1, memory_order_release);
                     result = FAULT;
                 }
                 os_unfair_lock_unlock(&bank_lock);
@@ -509,6 +574,104 @@ uint64_t blood_vt_config(uint64_t id, uint8_t *dst, size_t n) {
     return bytes;
 }
 
+size_t blood_vt_health_snapshot(uint64_t *out, size_t max_rows, uint64_t *clock_ns, uint64_t *failures) {
+    if (clock_ns) *clock_ns = vt_mono_ns();
+    if (failures) *failures = atomic_load_explicit(&vt_failures, memory_order_relaxed);
+    size_t n = 0;
+    for (unsigned i = 0; i < SESSIONS && n < max_rows; ++i) {
+        VtHealth *h = &vt_health[i];
+        uint64_t sid = atomic_load_explicit(&h->id, memory_order_acquire);
+        if (!sid) continue;
+        if (!atomic_load_explicit(&h->protected_enc, memory_order_acquire)) {
+            uint64_t stale = atomic_load_explicit(&h->peak_ns, memory_order_relaxed);
+            if (stale && atomic_load_explicit(&h->id, memory_order_acquire) == sid)
+                (void)atomic_compare_exchange_strong_explicit(&h->peak_ns, &stale, 0,
+                                                              memory_order_relaxed, memory_order_relaxed);
+            continue;
+        }
+        uint64_t fns = atomic_load_explicit(&h->frame_ns, memory_order_relaxed);
+        uint64_t pend = atomic_load_explicit(&h->pending, memory_order_acquire);
+        uint64_t began = atomic_load_explicit(&h->began, memory_order_relaxed);
+        uint64_t comp = atomic_load_explicit(&h->completed, memory_order_relaxed);
+        uint64_t peak = atomic_load_explicit(&h->peak_ns, memory_order_relaxed);
+        if (atomic_load_explicit(&h->id, memory_order_acquire) != sid) continue;
+        if (peak) {
+            uint64_t expected = peak;
+            (void)atomic_compare_exchange_strong_explicit(&h->peak_ns, &expected, 0,
+                                                          memory_order_relaxed, memory_order_relaxed);
+        }
+        if (atomic_load_explicit(&h->id, memory_order_acquire) != sid) continue;
+        uint64_t *row = out + n * 6;
+        row[0] = sid;
+        row[1] = fns;
+        row[2] = pend;
+        row[3] = began;
+        row[4] = comp;
+        row[5] = peak;
+        ++n;
+    }
+    return n;
+}
+
+static int32_t vt_encoder_id_hardware(NSString *enc_id) {
+    static os_unfair_lock cache_lock = OS_UNFAIR_LOCK_INIT;
+    static NSDictionary<NSString *, NSNumber *> *cached = nil;
+    os_unfair_lock_lock(&cache_lock);
+    NSDictionary<NSString *, NSNumber *> *map = cached;
+    os_unfair_lock_unlock(&cache_lock);
+    if (!map) {
+        CFArrayRef list = NULL;
+        OSStatus lrc = VTCopyVideoEncoderList(NULL, &list);
+        if (lrc != 0 && list) { CFRelease(list); list = NULL; }
+        if (lrc == 0 && list) {
+            NSMutableDictionary<NSString *, NSNumber *> *built = [NSMutableDictionary dictionary];
+            for (NSDictionary *row in CFBridgingRelease(list)) {
+                NSString *eid = row[(__bridge NSString *)kVTVideoEncoderList_EncoderID];
+                if (![eid isKindOfClass:[NSString class]]) continue;
+                NSNumber *hw = row[(__bridge NSString *)kVTVideoEncoderList_IsHardwareAccelerated];
+                if ([hw isKindOfClass:[NSNumber class]]) {
+                    built[eid] = @(hw.boolValue);
+                } else if ([eid isEqualToString:@"com.apple.videotoolbox.videoencoder.prores-422"] ||
+                           [eid isEqualToString:@"com.apple.videotoolbox.videoencoder.prores-422hq"] ||
+                           [eid isEqualToString:@"com.apple.videotoolbox.videoencoder.prores-422lt"] ||
+                           [eid isEqualToString:@"com.apple.videotoolbox.videoencoder.prores-422proxy"] ||
+                           [eid isEqualToString:@"com.apple.videotoolbox.videoencoder.prores-4444"]) {
+                    built[eid] = @NO;
+                }
+            }
+            map = [built copy];
+            os_unfair_lock_lock(&cache_lock);
+            if (!cached) cached = map;
+            os_unfair_lock_unlock(&cache_lock);
+        }
+    }
+    NSNumber *hit = map[enc_id];
+    return hit ? (hit.boolValue ? 1 : 0) : -1;
+}
+
+int32_t blood_vt_hardware(uint64_t id) {
+    @autoreleasepool {
+        Entry *e = acquire(id);
+        if (!e) return -1;
+        VTCompressionSessionRef enc = e->session->encoder;
+        int32_t ans = -1;
+        CFTypeRef val = NULL;
+        OSStatus vrc = VTSessionCopyProperty(enc, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, NULL, &val);
+        if (vrc == 0 && val && CFGetTypeID(val) == CFBooleanGetTypeID())
+            ans = CFBooleanGetValue((CFBooleanRef)val) ? 1 : 0;
+        if (val) CFRelease(val);
+        if (ans < 0) {
+            CFTypeRef eid = NULL;
+            OSStatus erc = VTSessionCopyProperty(enc, kVTCompressionPropertyKey_EncoderID, NULL, &eid);
+            if (erc == 0 && eid && CFGetTypeID(eid) == CFStringGetTypeID())
+                ans = vt_encoder_id_hardware((__bridge NSString *)eid);
+            if (eid) CFRelease(eid);
+        }
+        pthread_mutex_unlock(&e->owner);
+        return ans;
+    }
+}
+
 int32_t blood_vt_status(uint64_t id) {
     Entry *e = acquire(id);
     if (!e) return kVTInvalidSessionErr;
@@ -536,6 +699,12 @@ int32_t blood_vt_control(uint64_t id, uint32_t op, uint32_t value) {
             }
             case 2: rc = hint(s, value != 0); break;
             case 3: rc = VTCompressionSessionCompleteFrames(s->encoder, kCMTimeInvalid); break;
+            case 4: {
+                VtHealth *h = &vt_health[s->slot_idx];
+                atomic_store_explicit(&h->protected_enc, value ? 1u : 0u, memory_order_release);
+                if (!value) atomic_store_explicit(&h->peak_ns, 0, memory_order_relaxed);
+                break;
+            }
             default: pthread_mutex_unlock(&e->owner); return INVALID;
         }
         os_unfair_lock_lock(&bank_lock);
@@ -552,6 +721,7 @@ void blood_vt_close(uint64_t id) {
         Entry *e = acquire(id);
         if (!e) return;
         Session *s = e->session;
+        atomic_store_explicit(&vt_health[s->slot_idx].id, 0, memory_order_release);
         VTCompressionSessionCompleteFrames(s->encoder, kCMTimeInvalid);
         VTCompressionSessionInvalidate(s->encoder);
         CFRelease(s->encoder);
