@@ -5,16 +5,36 @@ namespace isocastd_core
 // real-time worker at a time. The media thread never waits on a worker.
 priv struct WasmPlan { revision: u64 = 0, specs: Vec<WasmSpec> = [] }
 
+// Non-zero identity digest matching same_wasm so a mixer can tell whether a
+// published layout route belongs to the current plan's filter binding.
+priv fn wasm_spec_tag(spec: WasmSpec) -> u64 {
+    let key = "${spec.source}\0${spec.source_sig}\0${spec.kind}\0${spec.id}\0${spec.generation}\0${spec.definition.encode()}\0${spec.grant.encode()}"
+    let tag = digest_u64(std.crypto.sha256(key), 0)
+    if tag == 0 { 1u64 } else { tag }
+}
+
+@derive(std.Eq)
+priv struct WasmExpect {
+    source: str, order: u64, tag: u64,
+}
+
 @derive(std.Eq)
 priv struct WasmRoute {
-    source: str, order: u64, side: bool,
-    pub_id: u64 = 0, pub_delay: u64 = 0, pub_off: bool = true,
+    source: str, order: u64, side: bool, tag: u64 = 0,
+    pub_id: u64 = 0, pub_delay: u64 = 0, pub_off: bool = true, pub_pending: bool = false, pub_overflow: bool = false,
     iso_id: u64 = 0, iso_delay: u64 = 0, iso_off: bool = true,
 }
 
 priv struct WasmLayout {
     serial: u64 = 0, revision: u64 = 0, has_active: bool = false,
+    demand: WasmDemand = WasmDemand {},
     routes: Vec<WasmRoute> = [],
+}
+
+priv struct WasmPending {
+    source: str,
+    since_tick: u64,
+    bypassed: bool = false,
 }
 
 @derive(std.Eq)
@@ -112,6 +132,11 @@ priv struct WasmVoiceState {
 // an extra argument through every audio graph call site.
 priv struct WasmMediaState {
     layout: WasmLayout = WasmLayout {},
+    plan_rev: u64 = 0,
+    expected: Vec<WasmExpect> = [],
+    chain_sigs: Vec<(str, u64)> = [],
+    pending: Vec<WasmPending> = [],
+    want_demand: WasmDemand = WasmDemand {},
     caches: Vec<WasmCache> = [],
     staged: Vec<WasmBatch> = [],
     submitted: Vec<WasmSubmitted> = [],
@@ -140,6 +165,7 @@ priv struct WasmBus {
     events: std.sync.Channel<WasmEvent>,
     lines: std.sync.Channel<WasmLine>,
     misses: Atomic<u64>,
+    install_pending: Atomic<bool>,
     shutdown: Atomic<bool>,
 }
 
@@ -158,6 +184,7 @@ priv fn wasm_bus() -> WasmBus {
         events: std.sync.Channel.new<WasmEvent>(64),
         lines: std.sync.Channel.new<WasmLine>(64),
         misses: Atomic.new(0u64),
+        install_pending: Atomic.new(false),
         shutdown: Atomic.new(false),
     }
 }
@@ -190,6 +217,7 @@ priv fn publish_wasm(bus: WasmBus, mut s: Server) {
     }
     s.demand.wasm = revision
     if previous == revision {
+        retry_wasm_install(bus)
         if !s.demand.canvas_audio[0].assigned || (!s.demand.sounds[0].assigned && (s.ctl.setup.sources.any { src => sound_kind(src.kind) })) {
             canvas_sound_controls(mut s.demand, s.ctl, specs)
             apply_hotkey_holds(mut s)
@@ -199,7 +227,18 @@ priv fn publish_wasm(bus: WasmBus, mut s: Server) {
     if specs.is_empty() { s.wasm_status.clear() }
     canvas_sound_controls(mut s.demand, s.ctl, specs)
     apply_hotkey_holds(mut s)
-    let _ = bus.inbox.try_send(.Install)
+    if bus.inbox.try_send(.Install).is_ok() {
+        bus.install_pending.store(false, .Release)
+    } else {
+        bus.install_pending.store(true, .Release)
+    }
+}
+
+priv fn retry_wasm_install(bus: WasmBus) {
+    if !bus.shutdown.load(.Acquire) && bus.install_pending.load(.Acquire) &&
+        bus.inbox.try_send(.Install).is_ok() {
+        bus.install_pending.store(false, .Release)
+    }
 }
 
 priv fn wasm_sides(bus: WasmBus, revision: u64) -> Vec<str> {
@@ -220,6 +259,7 @@ priv fn wasm_key_edges(bus: WasmBus, revision: u64) -> Vec<(str, str)> {
 }
 
 priv fn wasm_events(bus: WasmBus, mut s: Server) {
+    retry_wasm_install(bus)
     bus.status.with { mut snap =>
         if snap.revision == s.demand.wasm { s.wasm_status = snap.rows.clone() }
     }
