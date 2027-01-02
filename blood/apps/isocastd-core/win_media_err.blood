@@ -1,0 +1,161 @@
+namespace isocastd_core
+
+// Path-free Windows Media Foundation clip error formatting, matching
+// crates/isocast-platform-windows/src/media.rs (ASCII only).
+// Wire format from Host.os_rpc("clip_error", slot):
+//   w\t<kind>\t<part>\t<code>\t<hr>
+// Every output string is built from static text plus strictly validated
+// codec tags, FOURCCs, GUIDs, and 0xXXXXXXXX HRESULTs so no host path can
+// appear on any status, warning, or doctor surface.
+
+priv const WIN_MEDIA_FEATURE_PACK: str = "it is part of Windows; on Windows N editions install the Media Feature Pack (Settings > Apps > Optional features)"
+priv const WIN_WEB_MEDIA: str = "install \"Web Media Extensions\" from the Microsoft Store (ms-windows-store://pdp/?ProductId=9N5TDP8VCMHS)"
+priv const WIN_CONVERT_HINT: str = "convert the file to H.264 video with AAC sound in an MP4"
+
+priv fn is_hex_lower(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn valid_hresult(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    if b.len() != 10 || b[0] != 48u8 || b[1] != 120u8 { return false }
+    for i in 2..10u64 {
+        if !is_hex_lower(b[i]) { return false }
+    }
+    true
+}
+
+priv fn valid_fourcc(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    if b.is_empty() || b.len() > 4 { return false }
+    for c in b {
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) ||
+            (c >= 97u8 && c <= 122u8) || c == 95u8 || c == 45u8 || c == 32u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn valid_guid(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    if b.len() != 36 { return false }
+    for i in 0..36u64 {
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b[i] != 45u8 { return false }
+        } else if !is_hex_lower(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn win_codec_info(code: str) -> Option<(str, str)> {
+    match code {
+        "h264" => .Some(("H.264", WIN_MEDIA_FEATURE_PACK)),
+        "hevc" => .Some(("HEVC", "install \"HEVC Video Extensions\" from the Microsoft Store (ms-windows-store://pdp/?ProductId=9NMZLZ57R3T7)")),
+        "vp9" => .Some(("VP9", "install \"VP9 Video Extensions\" from the Microsoft Store (ms-windows-store://pdp/?ProductId=9N4D0MSMP0PT)")),
+        "vp8" => .Some(("VP8", WIN_WEB_MEDIA)),
+        "av1" => .Some(("AV1", "install \"AV1 Video Extension\" from the Microsoft Store (ms-windows-store://pdp/?ProductId=9MVZQVXJBQ9V)")),
+        "mpeg2" => .Some(("MPEG-2", "install \"MPEG-2 Video Extension\" from the Microsoft Store (ms-windows-store://pdp/?ProductId=9N95Q1ZZPMH4)")),
+        "mp4v" => .Some(("MPEG-4 Part 2", WIN_MEDIA_FEATURE_PACK)),
+        "mjpg" => .Some(("Motion JPEG", WIN_MEDIA_FEATURE_PACK)),
+        "wmv3" => .Some(("WMV 9", WIN_MEDIA_FEATURE_PACK)),
+        "aac" => .Some(("AAC", WIN_MEDIA_FEATURE_PACK)),
+        "mp3" => .Some(("MP3", WIN_MEDIA_FEATURE_PACK)),
+        "flac" => .Some(("FLAC", WIN_MEDIA_FEATURE_PACK)),
+        "alac" => .Some(("ALAC", WIN_MEDIA_FEATURE_PACK)),
+        "ac3" => .Some(("Dolby Digital (AC-3)", WIN_MEDIA_FEATURE_PACK)),
+        "opus" => .Some(("Opus", WIN_WEB_MEDIA)),
+        "vorbis" => .Some(("Vorbis", WIN_WEB_MEDIA)),
+        "pcm" => .Some(("PCM", WIN_MEDIA_FEATURE_PACK)),
+        "float" => .Some(("float PCM", WIN_MEDIA_FEATURE_PACK)),
+        _ => {
+            if (try code.strip_prefix("fcc:")) is .Ok(fcc) && valid_fourcc(fcc) {
+                return .Some((fcc.clone(), WIN_CONVERT_HINT))
+            }
+            if (try code.strip_prefix("guid:")) is .Ok(g) && valid_guid(g) {
+                return .Some((g.clone(), WIN_CONVERT_HINT))
+            }
+            .None
+        },
+    }
+}
+
+priv fn format_win_media_error(wire: str) -> str {
+    let bytes = std.bytes.of_str(wire)
+    if bytes.len() < 8 { return "" }
+    let t1 = std.bytes.find_byte(bytes, 0, bytes.len(), 9u8)
+    if t1 != 1 || bytes[0] != 119u8 { return "" }
+    let t2 = std.bytes.find_byte(bytes, t1 + 1, bytes.len(), 9u8)
+    if t2 >= bytes.len() { return "" }
+    let t3 = std.bytes.find_byte(bytes, t2 + 1, bytes.len(), 9u8)
+    if t3 >= bytes.len() { return "" }
+    let t4 = std.bytes.find_byte(bytes, t3 + 1, bytes.len(), 9u8)
+    if t4 >= bytes.len() { return "" }
+    let kind = wire[t1 + 1..t2]
+    let raw_part = wire[t2 + 1..t3]
+    let code = wire[t3 + 1..t4]
+    let hr = wire[t4 + 1..bytes.len()]
+    if !valid_hresult(hr) { return "" }
+
+    if kind == "container" {
+        let fix = if code == "webm" { "$WIN_WEB_MEDIA, or use an MP4 file" }
+            else { "use an MP4, MOV, MKV, WAV or MP3 file" }
+        return media_utf8_truncate("Windows can't open this kind of file ($hr); $fix", MEDIA_ERR_MAX_BYTES)
+    }
+    if kind == "duration" {
+        return "duration unknown; media sources need a seekable file with a known length"
+    }
+    if kind == "open" {
+        return "could not read media file ($hr)"
+    }
+    let part = if raw_part == "audio" { "audio" } else if raw_part == "video" { "video" } else { return "" }
+    if kind == "nodec" {
+        let .Some((name, fix)) = win_codec_info(code) else { return "" }
+        return media_utf8_truncate("Windows has no decoder for its $name $part; $fix, then reopen the source", MEDIA_ERR_MAX_BYTES)
+    }
+    if kind == "decode" {
+        if win_codec_info(code) is .Some((name, _)) {
+            return "could not decode $name $part ($hr)"
+        }
+        return "could not decode $part ($hr)"
+    }
+    ""
+}
+
+test "Windows media error formatter emits Store hints and rejects arbitrary text" {
+    let vp8 = format_win_media_error("w\tnodec\tvideo\tvp8\t0xc00d5212")
+    assert vp8 == "Windows has no decoder for its VP8 video; install \"Web Media Extensions\" from the Microsoft Store (ms-windows-store://pdp/?ProductId=9N5TDP8VCMHS), then reopen the source"
+    let vp9 = format_win_media_error("w\tnodec\tvideo\tvp9\t0xc00d5212")
+    assert vp9.contains("VP9 Video Extensions") && vp9.contains("9N4D0MSMP0PT")
+    let vorb = format_win_media_error("w\tnodec\taudio\tvorbis\t0xc00d5212")
+    assert vorb.contains("Vorbis audio") && vorb.contains("9N5TDP8VCMHS")
+    let opus = format_win_media_error("w\tnodec\taudio\topus\t0xc00d5212")
+    assert opus.contains("Opus audio") && opus.contains("9N5TDP8VCMHS")
+    let hevc = format_win_media_error("w\tnodec\tvideo\thevc\t0xc00d5212")
+    assert hevc.contains("HEVC Video Extensions") && hevc.contains("9NMZLZ57R3T7")
+    let av1 = format_win_media_error("w\tnodec\tvideo\tav1\t0xc00d5212")
+    assert av1.contains("AV1 Video Extension") && av1.contains("9MVZQVXJBQ9V")
+    let mpeg2 = format_win_media_error("w\tnodec\tvideo\tmpeg2\t0xc00d5212")
+    assert mpeg2.contains("MPEG-2 Video Extension") && mpeg2.contains("9N95Q1ZZPMH4")
+    let h264 = format_win_media_error("w\tnodec\tvideo\th264\t0xc00d5212")
+    assert h264.contains("Media Feature Pack")
+
+    let cw = format_win_media_error("w\tcontainer\tinfo\twebm\t0xc00d36c4")
+    assert cw.contains("0xc00d36c4") && cw.contains("Web Media Extensions") && cw.contains("or use an MP4 file")
+    let cm = format_win_media_error("w\tcontainer\tinfo\tother\t0xc00d36c4")
+    assert cm.contains("use an MP4, MOV, MKV, WAV or MP3 file") && !cm.contains("Web Media")
+
+    assert format_win_media_error("w\tduration\tinfo\t-\t0x00000000").contains("duration unknown")
+    assert format_win_media_error("w\topen\tinfo\t-\t0x80004005") == "could not read media file (0x80004005)"
+    assert format_win_media_error("w\tdecode\tvideo\th264\t0xc00d36b4") == "could not decode H.264 video (0xc00d36b4)"
+    assert format_win_media_error("w\tdecode\taudio\t-\t0xc00d36b4") == "could not decode audio (0xc00d36b4)"
+    assert format_win_media_error("w\tnodec\tvideo\tfcc:THEO\t0xc00d5212").contains("THEO video")
+    assert format_win_media_error("w\tnodec\tvideo\tguid:01234567-89ab-cdef-0123-456789abcdef\t0xc00d5212").contains("01234567-89ab-cdef-0123-456789abcdef")
+
+    // Reject path-like or malformed tokens.
+    assert format_win_media_error("w\tnodec\tvideo\tC:\\Users\\secret\t0xc00d5212").is_empty()
+    assert format_win_media_error("w\tnodec\tvideo\tfcc:a/b\t0xc00d5212").is_empty()
+    assert format_win_media_error("w\topen\tinfo\t-\tC:\\secret").is_empty()
+    assert format_win_media_error("1\tinfo\tlinux").is_empty()
+}
