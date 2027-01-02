@@ -10,6 +10,7 @@
 #include <unistd.h>
 #include "../../../pkg/frame/dmabuf/include/blood_dmabuf.h"
 #include "../../../pkg/codec/openh264/native/abi.h"
+#include "../../../pkg/codec/openh264/native/loader.h"
 
 extern uint64_t blood_pw_now(void);
 extern bool iso_unbind(uint64_t);
@@ -46,26 +47,24 @@ typedef struct {
     Decoder *decoder;
 } Backend;
 
-static unsigned open_backend(Backend *b) {
-    const char *path = getenv("BLOOD_OPENH264_PATH");
-    const char *names[] = {"libopenh264.so.8", "libopenh264.so.7", "libopenh264.so"};
-    unsigned n = 3;
-    if (path && *path) { names[0] = path; n = 1; }
-    for (unsigned i = 0; i < n; ++i) {
-        void *lib = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
-        if (!lib) continue;
-        void (*version)(Version *) = dlsym(lib, "WelsGetCodecVersionEx");
-        Version v = {0};
-        if (version) version(&v);
-        b->create = dlsym(lib, "WelsCreateDecoder");
-        b->destroy = dlsym(lib, "WelsDestroyDecoder");
-        if (v.major == 2 && (v.minor == 5 || v.minor == 6) && b->create && b->destroy) {
-            b->lib = lib;
-            return 1u << 1;
-        }
-        dlclose(lib);
+static bool bind_backend(void *ctx, void *lib) {
+    if (!lib) return false;
+    Backend *b = (Backend *)ctx;
+    void (*version)(Version *) = dlsym(lib, "WelsGetCodecVersionEx");
+    Version v = {0};
+    if (version) version(&v);
+    b->create = dlsym(lib, "WelsCreateDecoder");
+    b->destroy = dlsym(lib, "WelsDestroyDecoder");
+    if (v.major == 2 && (v.minor == 5 || v.minor == 6) && b->create && b->destroy) {
+        b->lib = lib;
+        return true;
     }
-    return 0;
+    dlclose(lib);
+    return false;
+}
+
+static unsigned open_backend(Backend *b) {
+    return oh264_load_default_linux(bind_backend, b) ? (1u << 1) : 0;
 }
 
 static void close_backend(Backend *b) {

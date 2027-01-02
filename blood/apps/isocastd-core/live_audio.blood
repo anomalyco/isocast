@@ -8,11 +8,14 @@ priv fn sound_kind(kind: str) -> bool { kind == "tone" || kind == "media" || kin
 
 @derive(std.Eq)
 priv struct SoundPort {
-    id: str, kind: str, query: str, isolated: bool = false, first: u32 = 0, channels: u32 = 0, exclude: Vec<str> = [],
+    id: str, kind: str, query: str, isolated: bool = false,
+    first: u32 = 0, second: u32 = 1, channels: u32 = 0, invalid_channels: bool = false,
+    exclude: Vec<str> = [], invalid_exclude: bool = false,
 }
 
 priv struct InputPcm {
-    graph: audiograph.Engine, rate: u32, epoch: u64, history: Vec<f32>, capacity: u64,
+    graph: audiograph.Engine, rate: u32, decimate: u32 = 1, decimator: HalfBandDecimator = HalfBandDecimator {},
+    epoch: u64, history: Vec<f32>, capacity: u64,
     fifo: [f32; 1024] = [0.0; 1024], count: u64 = 0, pos: f64 = 0.0, ratio: f64,
     first: i64 = 0, end: i64 = 0, anchor: i64 = 0, received: u64 = 0,
     peak: f32 = 0.0, rms: f32 = 0.0,
@@ -34,21 +37,77 @@ priv fn reset_public(mut pair: InputPair, epoch: u64) fails { audiograph.Error }
     pair.program = converter(pair.program.rate, epoch, pair.program.capacity)?
 }
 
+priv fn wanted_history_len(d: Demand, id: str) -> u64 {
+    let length = 32768u64
+    for ctl in d.sounds {
+        if ctl.assigned && ctl.offset > 0 && sound_matches(ctl, id) {
+            let off = std.num.min(ctl.offset.to_u64(), 480000u64)
+            length = std.num.max(length, 32768u64 + off)
+        }
+    }
+    length
+}
+
+priv fn grow_input_pcm(mut pcm: InputPcm, wanted: u64) {
+    if wanted <= pcm.capacity { return }
+    let next = Vec.filled(wanted * 2, 0.0f32)
+    let hi = pcm.end
+    let lo = std.num.max(std.num.max(0i64, pcm.first), hi.saturating_sub(pcm.capacity.to_i64()))
+    if hi > lo && pcm.capacity > 0 {
+        let f = lo
+        while f < hi {
+            let old_k = f.to_u64() % pcm.capacity
+            let new_k = f.to_u64() % wanted
+            next[new_k] = pcm.history[old_k]
+            next[new_k + wanted] = pcm.history[old_k + pcm.capacity]
+            f += 1
+        }
+    }
+    pcm.history = next
+    pcm.capacity = wanted
+}
+
+priv fn grow_input_pair(mut pair: InputPair, wanted: u64) {
+    grow_input_pcm(mut pair.program, wanted)
+    if pair.isolated.take() is .Some(iso_pcm) {
+        grow_input_pcm(mut iso_pcm, wanted)
+        pair.isolated = .Some(iso_pcm)
+    }
+}
+
 priv fn capture_block(mut pair: InputPair, data: audiograph.TimedBlock, origin: i64, edge: i64, covered: bool)
     fails { audiograph.Error } {
+    capture_block_gated(mut pair, data, origin, edge, covered, .None)?
+}
+
+priv fn capture_block_gated(mut pair: InputPair, data: audiograph.TimedBlock, origin: i64, edge: i64, covered: bool,
+    mute: Option<MuteSource>) fails { audiograph.Error } {
     if pair.isolated.take() is .Some(private_pcm) {
         ingest(mut private_pcm, data, origin)?
         pair.isolated = .Some(private_pcm)
     }
     // A delayed provider block can arrive after Uncover. Reject the
     // entire block if its first sample predates the capture cutoff.
-    if !covered && data.pts >= edge { ingest(mut pair.program, data, origin)? }
+    if !covered && data.pts >= edge {
+        let pub_data = data.clone()
+        let (raw_peak, raw_rms, gated) = if mute is .Some(src) {
+            mute_gate_capture_block(src, pair.program.rate, mut pub_data)
+        } else { (0.0f32, 0.0f32, false) }
+        ingest(mut pair.program, pub_data, origin)?
+        if gated {
+            pair.program.peak = std.num.max(pair.program.peak, raw_peak)
+            pair.program.rms = std.num.max(pair.program.rms, raw_rms)
+        }
+    }
 }
 
 priv linear struct Endpoint {
-    spec: SoundPort, device: str = "", pid: u32 = 0, stream: Option<audiograph.Stream> = .None,
+    spec: SoundPort, device: str = "", pinned: str = "",
+    out_uid: str = "", out_rate: u32 = 0, out_known: bool = false,
+    stream: Option<audiograph.Stream> = .None,
     pcm: Option<InputPair> = .None, state: u32 = 0, reported: u32 = 0, retry: u64 = 0,
-    last: u64 = 0, stereo: bool = false, rate: u32 = 0, output: MonitorPcm = MonitorPcm {},
+    last: u64 = 0, stereo: bool = false, first: u32 = 0, second: u32 = 1, rate: u32 = 0,
+    incarnation: u64 = 0, output: MonitorPcm = MonitorPcm {},
 }
 
 priv fn audio_ports(s: isocast.proto.Setup, extras: Vec<str>) -> Vec<SoundPort> {
@@ -67,14 +126,12 @@ priv fn audio_ports(s: isocast.proto.Setup, extras: Vec<str>) -> Vec<SoundPort> 
         let listen = mode == "monitor_only" || mode == "monitor_and_output"
         if listen { monitor = true }
         if !live_sound(src.kind) || (!listen && !program.contains(src.id) && !iso.contains(src.id) && !sides.contains(src.id)) { continue }
-        let selection = isocast.proto.items(isocast.proto.get(row, "channels"))
-        let channel = if selection.is_empty() { 1u64 } else { selection[0].as_u64() ?? 0 }
-        let valid = channel >= 1 && channel <= 65535 && selection.len() <= 2 &&
-            (selection.len() != 2 || (selection[1].as_u64() ?? 0) == channel+1)
+        let ch = parse_channel_selection(row)
+        let ex = parse_exclude_list(row)
         let query = if app_kind(src.kind) { isocast.proto.text(row, "app", src.device) } else { src.device.clone() }
         ports.push(SoundPort { id: src.id.clone(), kind: src.kind.clone(), query, isolated: iso.contains(src.id),
-            first: if valid { (channel-1).to_u32() } else { 65535 }, channels: selection.len().to_u32(),
-            exclude: isocast.proto.strings(isocast.proto.get(row, "exclude")) })
+            first: ch.first, second: ch.second, channels: ch.count, invalid_channels: !ch.valid,
+            exclude: ex.items, invalid_exclude: !ex.valid })
     }
     if monitor {
         let output = isocast.proto.text(isocast.proto.get(s.raw, "audio"), "monitoring_device", "default")
@@ -88,7 +145,13 @@ priv fn detach(mut p: Endpoint) needs { audiograph.AudioIo } {
     p.pcm = .None
     p.output = MonitorPcm {}
     p.device = ""
-    p.pid = 0
+    p.out_uid = ""
+    p.out_rate = 0
+    p.out_known = false
+    p.incarnation = 0
+    // Keep pinned executable identity across restarts for application_audio;
+    // re-resolve system_audio.exclude freshly after a root exit (N4).
+    if !app_kind(p.spec.kind) { p.pinned = "" }
 }
 
 priv fn close_audio(move ports: Vec<Endpoint>) needs { audiograph.AudioIo } {
@@ -100,7 +163,7 @@ priv fn close_audio(move ports: Vec<Endpoint>) needs { audiograph.AudioIo } {
 
 priv fn reconcile_audio(mut ports: Vec<Endpoint>, wanted: Vec<SoundPort>) needs { audiograph.AudioIo } {
     for p in mut ports {
-        if !wanted.contains(p.spec) { detach(mut p); p.spec.id = "" }
+        if !wanted.contains(p.spec) { detach(mut p); p.pinned = ""; p.spec.id = "" }
     }
     for spec in wanted {
         let found = false
@@ -112,6 +175,7 @@ priv fn reconcile_audio(mut ports: Vec<Endpoint>, wanted: Vec<SoundPort>) needs 
         if found { continue }
         if free < ports.len() {
             ports[free].spec = spec.clone()
+            ports[free].pinned = ""
             ports[free].state = 0
             ports[free].reported = 0
             ports[free].retry = 0
@@ -123,40 +187,44 @@ priv fn reconcile_audio(mut ports: Vec<Endpoint>, wanted: Vec<SoundPort>) needs 
 }
 
 priv fn converter(rate: u32, epoch: u64, capacity: u64) -> InputPcm fails { audiograph.Error } {
-    if rate != 44100 && rate != 48000 && rate != 96000 { fail .InvalidConfig }
-    let input = audiograph.Input { locked: false, ..audiograph.Input.new(rate, true) }
+    if rate < AUDIO_MIN_RATE || rate > AUDIO_MAX_RATE { fail .InvalidConfig }
+    let stages = audio_decimate_stages(rate)
+    let decimate = audio_decimate_factor(rate)
+    let eff_rate = audio_effective_rate(rate)
+    let input = audiograph.Input { locked: false, ..audiograph.Input.new(eff_rate, true) }
     let spec = audiograph.Spec { inputs: [input], buses: [audiograph.Bus.new()],
         routes: [audiograph.Route { source: .Input(0), bus: 0, gain: 1.0 }] }
     let graph = audiograph.Engine.new(audiograph.Config { max_inputs: 1, max_buses: 1, ..audiograph.Config.default() })?
     if audiograph.apply_plan(mut graph, audiograph.compile(spec)?) is .Err(_) { fail .Capacity }
-    InputPcm { graph, epoch, rate, ratio: rate.to_f64()/48000.0, capacity, history: Vec.filled(capacity*2, 0.0f32) }
+    InputPcm { graph, epoch, rate, decimate, decimator: HalfBandDecimator { stages },
+        ratio: rate.to_f64()/(decimate.to_f64()*48000.0), capacity, history: Vec.filled(capacity*2, 0.0f32) }
 }
 
 // Provider PTS, never poll time, defines the capture interval. Estimate
 // oscillator error over a long window; restart on an xrun or a clock step.
 priv fn ingest(mut pcm: InputPcm, data: audiograph.TimedBlock, origin: i64) fails { audiograph.Error } {
     let rate = pcm.rate.to_f64()
+    let dec = pcm.decimate.to_f64()
+    let nom = rate/(dec*48000.0)
     let span = data.pts-pcm.anchor
     let expected = (pcm.received.to_f64()*141120000.0/rate).to_i64()
     if pcm.received == 0 || span < expected-188160 || span > expected+188160 {
-        pcm.first = (data.pts-origin)/2940
+        pcm.first = (data.pts-origin)/2940 - audio_extra_delay_frames(pcm.rate)
         pcm.end = pcm.first
         pcm.anchor = data.pts
         pcm.received = 0
         pcm.count = 0
         pcm.pos = 0.0
         pcm.epoch += 1
-        pcm.ratio = rate/48000.0
+        hb_reset(mut pcm.decimator)
+        pcm.ratio = nom
     } else if pcm.received >= pcm.rate.to_u64()/2 && span > 0 {
-        let measured = pcm.received.to_f64()*2940.0/span.to_f64()
-        pcm.ratio = measured.clamp(rate*0.999/48000.0, rate*1.001/48000.0)
+        let measured = pcm.received.to_f64()*2940.0/(span.to_f64()*dec)
+        pcm.ratio = measured.clamp(nom*0.999, nom*1.001)
         if pcm.received >= pcm.rate.to_u64()*2 { pcm.received = 0; pcm.anchor = data.pts }
     }
     pcm.received += 128
-    for ch in 0u64..2 {
-        for j in 0u64..128 { pcm.fifo[ch*512+pcm.count+j] = data.audio.samples[ch*128+j] }
-    }
-    pcm.count += 128
+    pcm.count += hb_push_block(mut pcm.decimator, data.audio, mut pcm.fifo, pcm.count)
     let planes = [0.0f32; 516]
     loop {
         let next = pcm.pos + 128.0*pcm.ratio
@@ -211,19 +279,50 @@ priv fn captured(ports: Vec<Endpoint>, name: str, at: i64, isolated: bool) -> au
 }
 
 priv fn audio_device(spec: SoundPort, os: str, devices: Vec<audiograph.Device>) -> audiograph.Open fails { audiograph.Error } {
+    audio_device_pinned(spec, os, devices, "")?
+}
+
+priv fn audio_device_pinned(spec: SoundPort, os: str, devices: Vec<audiograph.Device>, pinned: str)
+    -> audiograph.Open fails { audiograph.Error } {
     let key = spec.query
     let system = desktop_kind(spec.kind)
     let app = app_kind(spec.kind)
     let output = spec.kind == "output"
-    if !spec.exclude.is_empty() { fail .Disabled }
-    if app && key.is_empty() { fail .InvalidConfig }
+    if spec.invalid_channels || spec.invalid_exclude { fail .InvalidConfig }
+    if !spec.exclude.is_empty() {
+        if !system { fail .InvalidConfig }
+        if !valid_exclude_list(spec.exclude) { fail .InvalidConfig }
+        if os == "macos" {
+            return audiograph.Open { uid: "system:", exclude: spec.exclude.clone(), ..audiograph.Open.default() }
+        }
+        if os == "windows" {
+            if spec.exclude.len() > 1 { fail .Disabled }
+            if !pinned.is_empty() {
+                return audiograph.Open { uid: "exclude-path:$pinned", ..audiograph.Open.default() }
+            }
+            match try resolve_win_app(spec.exclude[0], devices) {
+                .Ok(path) => return audiograph.Open { uid: "exclude-path:$path", ..audiograph.Open.default() },
+                _ => fail .Disabled,
+            }
+        }
+        fail .Disabled
+    }
+    if app && key.trim().is_empty() { fail .InvalidConfig }
     if system && os == "macos" { return audiograph.Open { uid: "system:", ..audiograph.Open.default() } }
     if app && os == "windows" {
-        let pid = std.num.parse_u32(key.strip_prefix("app:") ?? key) ?? fail .InvalidConfig
-        if pid == 0 { fail .InvalidConfig }
-        return audiograph.Open { uid: "app:$pid", ..audiograph.Open.default() }
+        let path = if !pinned.is_empty() { pinned.clone() } else { resolve_win_app(key, devices)? }
+        return audiograph.Open { uid: "app-path:$path", ..audiograph.Open.default() }
+    }
+    if app && os == "macos" {
+        // Forward the trimmed selector so CoreAudio matches bundle_id,
+        // process_bundle_id, localized name, executable, mixes all matching
+        // processes, and opens running apps that have not opened audio yet (N4).
+        let q = key.trim()
+        if q.is_empty() || q.contains("\u{0}") || q.len() > 507 { fail .InvalidConfig }
+        return audiograph.Open { uid: "app:$q", ..audiograph.Open.default() }
     }
     let fallback = key.is_empty() || key == "default"
+    let key_lower = if fallback { "" } else { std.text.lower(key) }
     let choice: Option<u64> = .None
     for i in 0..devices.len() {
         let d = devices[i]
@@ -233,18 +332,28 @@ priv fn audio_device(spec: SoundPort, os: str, devices: Vec<audiograph.Device>) 
             else if output { !d.input }
             else { d.input && !d.uid.starts_with("monitor:") && !d.uid.starts_with("app:") }
         if !target { continue }
-        if d.uid == key || (fallback && d.is_default) { choice = .Some(i); break }
-        if choice.is_none() && ((fallback && os == "linux") || (!fallback && std.text.ascii_lower_str(d.name).contains(std.text.ascii_lower_str(key)))) {
+        if d.uid == key || (app && d.uid == "app:$key") || (fallback && d.is_default) { choice = .Some(i); break }
+        if choice.is_none() && ((fallback && os == "linux") || (!fallback && std.text.lower(d.name).contains(key_lower))) {
             choice = .Some(i)
         }
     }
     let .Some(i) = choice else { fail .Device }
     let d = devices[i]
-    let stereo = spec.channels == 2 || (spec.channels == 0 && d.channels > spec.first+1)
-    if d.channels <= spec.first || (stereo && d.channels <= spec.first+1) { fail .InvalidConfig }
-    let uid = if system && os == "windows" { "monitor:${d.uid}" }
-        else if os == "linux" && fallback && !system && !app { "" } else { d.uid.clone() }
-    audiograph.Open { uid, stereo, first_channel: spec.first }
+    // On Linux, if PipeWire reports no default metadata, let policy pick via
+    // uid="" without clamping or rejecting against an arbitrary first device (S5).
+    if os == "linux" && fallback && !system && !app && !d.is_default {
+        let stereo = spec.channels != 1
+        let first = if spec.channels == 0 { 0u32 } else { spec.first }
+        let second = if spec.channels == 2 { spec.second } else if stereo { 1u32 } else { first }
+        if first >= 64 || (stereo && (second >= 64 || second == first)) { fail .InvalidConfig }
+        return audiograph.Open { uid: "", stereo, first_channel: first, second_channel: if stereo { .Some(second) } else { .None } }
+    }
+    let stereo = spec.channels == 2 || (spec.channels == 0 && d.channels >= 2)
+    let first = if spec.channels == 0 { 0u32 } else { spec.first }
+    let second = if spec.channels == 2 { spec.second } else if stereo { first + 1 } else { first }
+    if d.channels == 0 || d.channels <= first || (stereo && (d.channels <= second || second == first)) { fail .InvalidConfig }
+    let uid = if system && os == "windows" { "monitor:${d.uid}" } else { d.uid.clone() }
+    audiograph.Open { uid, stereo, first_channel: first, second_channel: if stereo { .Some(second) } else { .None } }
 }
 
 priv fn connect_audio(mut p: Endpoint, cfg: audiograph.Open, now: u64, epoch: u64, capacity: u64)
@@ -255,27 +364,70 @@ priv fn connect_audio(mut p: Endpoint, cfg: audiograph.Open, now: u64, epoch: u6
     let .Some(s) = p.stream else { fail .Device }
     let rate = audiograph.AudioIo.stats(s)?.sample_rate
     if !output { p.pcm = .Some(input_pair(rate, epoch, capacity, p.spec.isolated)?) }
-    else if rate != 48000 && rate != 44100 && rate != 96000 { fail .InvalidConfig }
+    else if rate < AUDIO_MIN_RATE || rate > AUDIO_MAX_RATE { fail .InvalidConfig }
     p.rate = rate
     p.device = cfg.uid.clone()
     p.stereo = cfg.stereo
+    p.first = cfg.first_channel
+    p.second = if cfg.stereo { cfg.right_channel() } else { cfg.first_channel }
     p.state = if output { 1 } else { 6 }
     p.last = now
 }
 
 priv fn read_audio(mut p: Endpoint, now: u64, origin: i64, edge: i64, covered: bool)
     needs { audiograph.AudioIo } fails { audiograph.Error } {
+    read_audio_gated(mut p, now, origin, edge, covered, .None)?
+}
+
+priv fn read_audio_gated(mut p: Endpoint, now: u64, origin: i64, edge: i64, covered: bool,
+    mute: Option<MuteSource>) needs { audiograph.AudioIo } fails { audiograph.Error } {
     let .Some(s) = p.stream.take() else { return }
     defer { if std.mem.replace(mut p.stream, .Some(move s)) is .Some(old) { audiograph.AudioIo.close(move old) } }
     let .Some(pcm) = p.pcm.take() else { return }
     defer { p.pcm = .Some(pcm) }
-    for _ in 0..64 {
+    let limit = 64u64 * pcm.program.decimate.to_u64()
+    for _ in 0..limit {
         let data = match try audiograph.AudioIo.read_block(mut s) {
             .Err(.WouldBlock) => break, .Err(e) => fail e, .Ok(v) => v,
         }
         p.last = now
         p.state = 1
-        capture_block(mut pcm, data, origin, edge, covered)?
+        capture_block_gated(mut pcm, data, origin, edge, covered, mute)?
+    }
+    if now.saturating_sub(p.last) > 2*mediatime.TICKS_PER_SEC { fail .Device }
+}
+
+priv fn sync_port_incarnation(mut p: Endpoint, mut pcm: InputPair, mute: Option<MuteSource>) fails { audiograph.Error } {
+    if mute is .Some(src) && src.incarnation != 0 {
+        if p.incarnation != 0 && p.incarnation != src.incarnation {
+            reset_public(mut pcm, pcm.program.epoch + 1)?
+        }
+        p.incarnation = src.incarnation
+    }
+}
+
+priv fn read_audio_live(b: Bridge, mut p: Endpoint, now: u64, origin: i64, edge: i64, covered: bool,
+    wanted: u64, mut snap_rev: u64, mut snap: MuteTimeline) needs { audiograph.AudioIo } fails { audiograph.Error } {
+    let .Some(s) = p.stream.take() else { return }
+    defer { if std.mem.replace(mut p.stream, .Some(move s)) is .Some(old) { audiograph.AudioIo.close(move old) } }
+    let .Some(pcm) = p.pcm.take() else { return }
+    defer { p.pcm = .Some(pcm) }
+    grow_input_pair(mut pcm, wanted)
+    let _ = mute_gate_refresh(b, mut snap_rev, mut snap)
+    let mute = mute_source_for_capture(snap, p.spec.id)
+    sync_port_incarnation(mut p, mut pcm, mute)?
+    let limit = 64u64 * pcm.program.decimate.to_u64()
+    for _ in 0..limit {
+        let data = match try audiograph.AudioIo.read_block(mut s) {
+            .Err(.WouldBlock) => break, .Err(e) => fail e, .Ok(v) => v,
+        }
+        if mute_gate_refresh(b, mut snap_rev, mut snap) {
+            mute = mute_source_for_capture(snap, p.spec.id)
+            sync_port_incarnation(mut p, mut pcm, mute)?
+        }
+        p.last = now
+        p.state = 1
+        capture_block_gated(mut pcm, data, origin, edge, covered, mute)?
     }
     if now.saturating_sub(p.last) > 2*mediatime.TICKS_PER_SEC { fail .Device }
 }
@@ -291,7 +443,16 @@ priv fn pull_audio(b: Bridge, mut ports: Vec<Endpoint>, mut isos: Vec<IsoAudio>,
         if desktop_kind(p.spec.kind) { loopback = true }
     }
     let permissions: std.json.Value = if scan && os != "linux" { permission_report(os, "permissions", .Null) ?? .Null } else { .Null }
-    let devices = if scan { audiograph.AudioIo.list_devices() ?? [] } else { [] }
+    let devices: Vec<audiograph.Device> = []
+    let devices_ok = false
+    if scan {
+        if (try audiograph.AudioIo.list_devices()) is .Ok(rows) {
+            devices = rows
+            devices_ok = true
+        }
+    }
+    let mute_rev = 0u64
+    let mute_snap = MuteTimeline {}
     for p in mut ports {
         if p.spec.id.is_empty() { continue }
         let output = p.spec.kind == "output"
@@ -313,34 +474,56 @@ priv fn pull_audio(b: Bridge, mut ports: Vec<Endpoint>, mut isos: Vec<IsoAudio>,
                 detach(mut p)
                 p.state = 2
             } else {
-                match try audio_device(p.spec, os, devices) {
-                    .Err(e) => { detach(mut p); p.state = if e is .Disabled { 4 } else if e is .InvalidConfig { 5 } else { 3 } },
+                match try audio_device_pinned(p.spec, os, devices, p.pinned) {
+                    .Err(e) => { detach(mut p); p.state = audio_error_state(p.spec, e) },
                     .Ok(cfg) => {
-                        let app = os == "macos" && app_kind(p.spec.kind)
-                        let pid = 0u32
-                        if app {
-                            for v in devices { if v.uid == cfg.uid && (pid == 0 || v.pid < pid) { pid = v.pid } }
+                        let mac_tap = os == "macos" && (desktop_kind(p.spec.kind) || app_kind(p.spec.kind))
+                        let (def_uid, def_rate) = if mac_tap && devices_ok { default_output_info(devices) } else { ("", 0u32) }
+                        // Compare the default output against its own open-time
+                        // baseline, never against the tap-only aggregate's rate (S6).
+                        let changed = false
+                        if mac_tap && devices_ok {
+                            if p.out_known {
+                                changed = def_uid != p.out_uid || def_rate != p.out_rate
+                            } else if p.stream.is_some() {
+                                p.out_uid = def_uid.clone()
+                                p.out_rate = def_rate
+                                p.out_known = true
+                            }
+                        } else if os == "macos" && devices_ok {
+                            changed = devices.any { v => v.uid == cfg.uid && v.input != output && v.sample_rate != p.rate }
                         }
-                        let changed = if app { pid != p.pid } else { os == "macos" &&
-                            (devices.any { v => v.uid == cfg.uid && v.input != output && v.sample_rate != p.rate }) }
+                        let want_second = if cfg.stereo { cfg.right_channel() } else { cfg.first_channel }
                         if p.stream is .Some(s) && (changed || cfg.uid != p.device || cfg.stereo != p.stereo ||
+                            cfg.first_channel != p.first || want_second != p.second ||
                             !((try audiograph.AudioIo.stats(s)) is .Ok(stats) && stats.sample_rate == p.rate)) { detach(mut p) }
                         if p.stream.is_none() {
-                            let length = 32768u64
-                            for ctl in d.sounds { if ctl.assigned && ctl.offset > 0 { length = std.num.max(length, 32768+ctl.offset.to_u64()) } }
+                            let length = wanted_history_len(d, p.spec.id)
                             if (try connect_audio(mut p, cfg, now, d.epoch, length)) is .Err(e) {
                                 detach(mut p)
-                                p.state = if e is .InvalidConfig { 5 } else if output { 8 } else { 3 }
-                            } else { p.pid = pid }
+                                p.state = audio_error_state(p.spec, e)
+                            } else {
+                                if mac_tap && devices_ok {
+                                    p.out_uid = def_uid
+                                    p.out_rate = def_rate
+                                    p.out_known = true
+                                }
+                                if os == "windows" {
+                                    if (try cfg.uid.strip_prefix("app-path:")) is .Ok(path) { p.pinned = path.clone() }
+                                    else if (try cfg.uid.strip_prefix("exclude-path:")) is .Ok(path) { p.pinned = path.clone() }
+                                }
+                            }
                         }
                     },
                 }
             }
         }
-        if !output && p.stream.is_some() && (try read_audio(mut p, now, origin, d.edge, d.covered)).is_err() {
-            detach(mut p)
-            p.state = 3
-            p.retry = now+mediatime.TICKS_PER_SEC
+        if !output && p.stream.is_some() {
+            if (try read_audio_live(b, mut p, now, origin, d.edge, d.covered, wanted_history_len(d, p.spec.id), mut mute_rev, mut mute_snap)) is .Err(e) {
+                detach(mut p)
+                p.state = audio_error_state(p.spec, e)
+                p.retry = now+mediatime.TICKS_PER_SEC
+            }
         }
         let state = p.state
         if !output && state == 1 && d.record {
@@ -352,20 +535,22 @@ priv fn pull_audio(b: Bridge, mut ports: Vec<Endpoint>, mut isos: Vec<IsoAudio>,
     }
 }
 
-// Output hardware may clock its native ring at 44.1 or 96 kHz. Keep
-// fractional phase and partial quanta across writes; discard both on cuts.
+// Output hardware may clock its native ring at any supported rate (8..768 kHz).
+// Keep anti-aliasing state, fractional phase and partial quanta across writes; discard on cuts.
 priv struct MonitorPcm {
     phase: u64 = 0, count: u64 = 0, last_l: f32 = 0.0, last_r: f32 = 0.0,
+    filter: MonitorFilter = MonitorFilter {},
     block: audiograph.Block = audiograph.Block { samples: [0.0; 256] },
 }
 
 priv fn output_pcm(mut s: audiograph.Stream, mut out: MonitorPcm, block: audiograph.Block, rate: u32)
     needs { audiograph.AudioIo } fails { audiograph.Error } {
     if rate == 48000 { return audiograph.AudioIo.write_block(mut s, block)? }
+    if rate < AUDIO_MIN_RATE || rate > AUDIO_MAX_RATE { fail .InvalidConfig }
+    monitor_filter_prepare(mut out.filter, rate)
     let hz = rate.to_u64()
     for j in 0u64..128 {
-        let l = block.samples[j]
-        let r = block.samples[j+128]
+        let (l, r) = monitor_filter_step(mut out.filter, block.samples[j], block.samples[j+128])
         while out.phase < hz {
             let fraction = out.phase.to_f32()/hz.to_f32()
             out.block.samples[out.count] = out.last_l+(l-out.last_l)*fraction

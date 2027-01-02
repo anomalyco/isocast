@@ -1,6 +1,7 @@
 // Trust boundary: the HAL owns its AudioBufferLists only for the duration of
 // io(). No Blood pointer escapes a call. Static slots outlive HAL stop/destroy;
-// a failed destroy quarantines the slot rather than recycling callback state.
+// a failed destroy quarantines the slot (and its ring and tap handle) rather
+// than recycling callback state.
 #include <CoreAudio/CoreAudio.h>
 #include <CoreAudio/AudioHardwareTapping.h>
 #include <unistd.h>
@@ -18,18 +19,29 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { Q = 128, DEPTH = 64, SLOTS = 64, TICKS = 141120000 };
+enum { Q = 128, SLOTS = 64, TICKS = 141120000 };
+enum { CA_OK = 0, CA_STALE = -1, CA_DEVICE = -2, CA_DISABLED = -3, CA_INVALID = -4, CA_CAPACITY = -5 };
 typedef struct { int64_t pts; float pcm[2*Q]; } Block;
 typedef struct {
     _Alignas(128) _Atomic uint64_t head;
     _Alignas(128) _Atomic uint64_t tail;
-    Block data[DEPTH];
+    uint32_t depth; // power of two, fixed before IOProc creation
+    Block *data;
 } Ring;
+
+// Keep ~170 ms of headroom at every supported rate (64 blocks at 48 kHz,
+// 1024 blocks at 768 kHz) without bloating static BSS for unused slots.
+static uint32_t ring_depth_for_rate(uint32_t rate) {
+    if (rate > 384000) return 1024;
+    if (rate > 192000) return 512;
+    if (rate > 96000) return 256;
+    return 64;
+}
 
 static bool blood_ca_ring_push(Ring *r, const Block *b) {
     uint64_t tail = atomic_load_explicit(&r->tail, memory_order_relaxed);
-    if (tail - atomic_load_explicit(&r->head, memory_order_acquire) == DEPTH) return false;
-    r->data[tail % DEPTH] = *b;
+    if (tail - atomic_load_explicit(&r->head, memory_order_acquire) >= r->depth) return false;
+    r->data[tail & (r->depth - 1)] = *b;
     atomic_store_explicit(&r->tail, tail + 1, memory_order_release);
     return true;
 }
@@ -37,7 +49,7 @@ static bool blood_ca_ring_push(Ring *r, const Block *b) {
 static bool blood_ca_ring_pop(Ring *r, Block *b) {
     uint64_t head = atomic_load_explicit(&r->head, memory_order_relaxed);
     if (head == atomic_load_explicit(&r->tail, memory_order_acquire)) return false;
-    *b = r->data[head % DEPTH];
+    *b = r->data[head & (r->depth - 1)];
     atomic_store_explicit(&r->head, head + 1, memory_order_release);
     return true;
 }
@@ -45,9 +57,11 @@ static bool blood_ca_ring_pop(Ring *r, Block *b) {
 typedef struct {
     Ring ring;
     _Atomic uint64_t xruns, frames;
+    _Atomic uint32_t rate;
+    const _Atomic int32_t *tap_broken;
     mach_timebase_info_data_t timebase;
     Block partial;
-    uint32_t offset, rate, first;
+    uint32_t offset, first, second;
     bool input, stereo, hfp;
 } Endpoint;
 
@@ -78,9 +92,13 @@ static OSStatus io(AudioObjectID device, const AudioTimeStamp *now, const AudioB
     for (uint32_t i = 0; out && i < out->mNumberBuffers; i++) {
         if (out->mBuffers[i].mData) memset(out->mBuffers[i].mData, 0, out->mBuffers[i].mDataByteSize);
     }
+    if (e->tap_broken && atomic_load_explicit(e->tap_broken, memory_order_acquire) != 0) {
+        return noErr;
+    }
     const AudioBufferList *list = e->input ? in : out;
-    Plane l = channel(list, e->first), r = e->stereo ? channel(list, e->first+1) : l;
-    if (!l.base || !r.base || l.count != r.count ||
+    Plane l = channel(list, e->first), r = e->stereo ? channel(list, e->second) : l;
+    uint32_t rate = atomic_load_explicit(&e->rate, memory_order_relaxed);
+    if (!l.base || !r.base || l.count != r.count || !rate ||
         (e->input && (!stamp || !(stamp->mFlags & kAudioTimeStampHostTimeValid)))) {
         e->offset = 0;
         atomic_fetch_add_explicit(&e->xruns, 1, memory_order_relaxed);
@@ -90,7 +108,7 @@ static OSStatus io(AudioObjectID device, const AudioTimeStamp *now, const AudioB
     for (uint32_t j = 0; j < l.count; j++) {
         uint32_t k = e->offset;
         if (e->input) {
-            if (!k) e->partial.pts = (int64_t)(start + (uint64_t)j*TICKS/e->rate);
+            if (!k) e->partial.pts = (int64_t)(start + (uint64_t)j*TICKS/rate);
             e->partial.pcm[k] = l.base[j*l.stride];
             e->partial.pcm[Q+k] = r.base[j*r.stride];
             if (k+1 == Q && !blood_ca_ring_push(&e->ring, &e->partial))
@@ -100,8 +118,12 @@ static OSStatus io(AudioObjectID device, const AudioTimeStamp *now, const AudioB
                 atomic_fetch_add_explicit(&e->xruns, 1, memory_order_relaxed);
                 break; // the whole unfilled tail is already silent
             }
-            l.base[j*l.stride] = e->partial.pcm[k];
-            if (e->stereo) r.base[j*r.stride] = e->partial.pcm[Q+k];
+            if (e->stereo) {
+                l.base[j*l.stride] = e->partial.pcm[k];
+                r.base[j*r.stride] = e->partial.pcm[Q+k];
+            } else {
+                l.base[j*l.stride] = 0.5f * (e->partial.pcm[k] + e->partial.pcm[Q+k]);
+            }
         }
         e->offset = (k+1)%Q;
     }
@@ -111,7 +133,7 @@ static OSStatus io(AudioObjectID device, const AudioTimeStamp *now, const AudioB
 
 typedef struct {
     uint32_t channels, rate, transport, input, preferred, hfp, pid, playing;
-    char uid[512], name[512];
+    char uid[512], name[512], bundle_id[512];
 } Device;
 
 static bool get(AudioObjectID id, UInt32 key, UInt32 scope, void *dst, UInt32 size) {
@@ -139,12 +161,21 @@ static bool text(AudioObjectID id, UInt32 key, char *dst) {
     return ok;
 }
 
-static bool describe(AudioObjectID id, bool input, Device *d, bool require_float) {
+static uint32_t valid_rate_u32(double r) {
+    return (r >= 1.0 && r <= 1000000.0) ? (uint32_t)(r + 0.5) : 0u;
+}
+
+static bool describe(AudioObjectID id, bool input, Device *d, bool require_float,
+                     AudioObjectID *first_stream_out, uint32_t *stream_rate_out) {
     const UInt32 global = kAudioObjectPropertyScopeGlobal;
     const UInt32 scope = input ? kAudioDevicePropertyScopeInput : kAudioDevicePropertyScopeOutput;
+    if (first_stream_out) *first_stream_out = kAudioObjectUnknown;
+    if (stream_rate_out) *stream_rate_out = 0;
     size_t n;
     AudioObjectID *streams = ids(id, kAudioDevicePropertyStreams, scope, &n);
     uint64_t channels = 0;
+    AudioObjectID first_stream = kAudioObjectUnknown;
+    uint32_t stream_rate = 0;
     for (size_t j = 0; j < n; j++) {
         AudioStreamBasicDescription f;
         if (!get(streams[j], kAudioStreamPropertyVirtualFormat, global, &f, sizeof(f)) ||
@@ -152,6 +183,10 @@ static bool describe(AudioObjectID id, bool input, Device *d, bool require_float
              !(f.mFormatFlags & kAudioFormatFlagIsFloat) || (f.mFormatFlags & kAudioFormatFlagIsBigEndian) ||
              f.mBytesPerFrame != 4*((f.mFormatFlags & kAudioFormatFlagIsNonInterleaved) ? 1 : f.mChannelsPerFrame)))) {
             free(streams); return false;
+        }
+        if (j == 0) {
+            first_stream = streams[0];
+            stream_rate = valid_rate_u32(f.mSampleRate);
         }
         channels += f.mChannelsPerFrame;
     }
@@ -161,6 +196,8 @@ static bool describe(AudioObjectID id, bool input, Device *d, bool require_float
         !get(id, kAudioDevicePropertyNominalSampleRate, global, &rate, sizeof(rate)) ||
         !(rate >= 1 && rate <= 1000000)) return false;
     *d = (Device){.channels = (uint32_t)channels, .rate = (uint32_t)(rate+0.5), .input = input};
+    if (first_stream_out) *first_stream_out = first_stream;
+    if (stream_rate_out) *stream_rate_out = stream_rate;
     AudioObjectID preferred = kAudioObjectUnknown;
     get(kAudioObjectSystemObject, input ? kAudioHardwarePropertyDefaultInputDevice :
         kAudioHardwarePropertyDefaultOutputDevice, global, &preferred, sizeof(preferred));
@@ -171,64 +208,47 @@ static bool describe(AudioObjectID id, bool input, Device *d, bool require_float
     return text(id, kAudioDevicePropertyDeviceUID, d->uid) && text(id, kAudioObjectPropertyName, d->name);
 }
 
-extern AudioObjectID blood_ca_tap_device(const AudioObjectID *, size_t, bool, AudioObjectID *);
-
-static bool process(AudioObjectID id, pid_t *pid, char *bundle) {
-    return get(id, kAudioProcessPropertyPID, kAudioObjectPropertyScopeGlobal, pid, sizeof(*pid)) &&
-           *pid > 0 && text(id, kAudioProcessPropertyBundleID, bundle) && bundle[0];
-}
-
-static AudioObjectID open_tap(const uint8_t *uid, size_t len, bool system, AudioObjectID *tap) {
-    size_t count, n = 0;
-    AudioObjectID *ids_ = ids(kAudioObjectSystemObject, kAudioHardwarePropertyProcessObjectList,
-                              kAudioObjectPropertyScopeGlobal, &count);
-    for (size_t i = 0; i < count; ++i) {
-        char bundle[512];
-        pid_t pid;
-        if (system) {
-            if (!get(ids_[i], kAudioProcessPropertyPID, kAudioObjectPropertyScopeGlobal, &pid, sizeof(pid)) ||
-                pid != getpid()) continue;
-        } else if (!process(ids_[i], &pid, bundle) || pid == getpid() ||
-                   strlen(bundle) != len-4 || memcmp(bundle, uid+4, len-4)) continue;
-        ids_[n++] = ids_[i];
+// Compare a tap aggregate's live stream/nominal rates against its own
+// post-start baseline so an expected gap between nominal and stream rate
+// never triggers a reopen loop (matching Rust tap.rs format_changed).
+static uint32_t reported_tap_rate(uint32_t cur_rate, uint32_t open_nominal,
+                                  uint32_t live_stream, uint32_t live_nominal) {
+    if (live_stream >= 8000 && live_stream <= 768000 && live_stream != cur_rate) {
+        return live_stream;
     }
-    AudioObjectID device = blood_ca_tap_device(ids_, n, system, tap);
-    free(ids_);
-    return device;
+    if (live_nominal >= 8000 && live_nominal <= 768000 &&
+        live_nominal != open_nominal && live_nominal != cur_rate) {
+        return live_nominal;
+    }
+    return cur_rate;
 }
 
-extern void blood_ca_destroy_tap(AudioObjectID device, AudioObjectID tap);
+extern size_t blood_ca_list_apps(Device *dst, size_t capacity, size_t used);
+extern int32_t blood_ca_tap_open(const uint8_t *uid, size_t len, bool system,
+                                 const uint8_t *exclude, size_t exclude_len,
+                                 AudioObjectID *device, uint32_t *tap_rate_out,
+                                 void **tap_handle, const _Atomic int32_t **broken_ptr);
+extern void blood_ca_tap_close(void *tap_handle);
 
 uint64_t blood_ca_list(Device *dst, size_t capacity) {
     size_t n, used = 0;
     AudioObjectID *v = ids(kAudioObjectSystemObject, kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, &n);
     for (size_t j = 0; j < n; j++) for (int input = 0; input <= 1; input++) {
         Device d;
-        if (!describe(v[j], input, &d, false) || !strncmp(d.uid, "isocast.tap.", 12)) continue;
+        if (!describe(v[j], input, &d, false, NULL, NULL) || !strncmp(d.uid, "isocast.tap.", 12)) continue;
         if (used < capacity) dst[used] = d;
         used++;
     }
     free(v);
-    v = ids(kAudioObjectSystemObject, kAudioHardwarePropertyProcessObjectList, kAudioObjectPropertyScopeGlobal, &n);
-    for (size_t i = 0; i < n; ++i) {
-        Device d = {.input = 1, .channels = 2, .rate = 48000};
-        pid_t pid;
-        if (!process(v[i], &pid, d.name) || pid == getpid() || strlen(d.name) >= sizeof(d.uid)-4) continue;
-        d.pid = (uint32_t)pid;
-        get(v[i], kAudioProcessPropertyIsRunningOutput, kAudioObjectPropertyScopeGlobal,
-            &d.playing, sizeof(d.playing));
-        memcpy(d.uid, "app:", 4);
-        memcpy(d.uid+4, d.name, strlen(d.name));
-        if (used < capacity) dst[used] = d;
-        ++used;
-    }
-    free(v);
+    used = blood_ca_list_apps(dst, capacity, used);
     return used;
 }
 
 typedef struct {
     Endpoint endpoint;
-    AudioObjectID id, tap;
+    AudioObjectID id, stream_id;
+    uint32_t open_nominal_rate;
+    void *tap_handle;
     AudioDeviceIOProcID proc;
     uint32_t generation;
     _Atomic uint64_t tag;
@@ -248,52 +268,131 @@ static Slot *claim(uint64_t h) {
     return atomic_compare_exchange_strong(&s->tag, &want, h|BUSY) ? s : NULL;
 }
 
-uint64_t blood_ca_open(const uint8_t *uid, size_t len, uint32_t first, bool stereo, bool input) {
-    if (len > 511) return 0;
-    size_t n;
-    AudioObjectID *v = ids(kAudioObjectSystemObject, kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, &n);
+int32_t blood_ca_open(const uint8_t *uid, size_t len, uint32_t first, uint32_t second,
+                      bool stereo, bool input, const uint8_t *exclude, size_t exclude_len,
+                      uint64_t *handle) {
+    *handle = 0;
+    if (len > 511) return CA_INVALID;
+    bool system = input && len == 7 && !memcmp(uid, "system:", 7);
+    bool app = input && len > 4 && !memcmp(uid, "app:", 4);
+    if (exclude_len > 0 && !system) return CA_INVALID;
     AudioObjectID id = kAudioObjectUnknown;
-    Device d;
-    for (size_t i = 0; i < n; i++) {
-        if (describe(v[i], input, &d, true) &&
-            (len ? (strlen(d.uid) == len && !memcmp(uid, d.uid, len)) : d.preferred)) { id = v[i]; break; }
+    AudioObjectID stream_id = kAudioObjectUnknown;
+    uint32_t stream_rate = 0, tap_rate = 0, open_nominal = 0, rate = 0;
+    void *tap_handle = NULL;
+    const _Atomic int32_t *tap_broken = NULL;
+    Device d = {0};
+    if (system || app) {
+        int32_t rc = blood_ca_tap_open(uid, len, system, exclude, exclude_len,
+                                       &id, &tap_rate, &tap_handle, &tap_broken);
+        if (rc != CA_OK) return rc;
+        if (!id || !describe(id, true, &d, true, &stream_id, &stream_rate)) {
+            blood_ca_tap_close(tap_handle);
+            return (system && exclude_len > 0) ? CA_DISABLED : CA_DEVICE;
+        }
+        open_nominal = d.rate;
+        // Prefer the aggregate input stream's virtual format, then the tap's
+        // own format, before the aggregate's pre-start nominal sample rate.
+        rate = stream_rate ? stream_rate : (tap_rate ? tap_rate : d.rate);
+    } else {
+        size_t n;
+        AudioObjectID *v = ids(kAudioObjectSystemObject, kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, &n);
+        for (size_t i = 0; i < n; i++) {
+            if (describe(v[i], input, &d, true, NULL, NULL) &&
+                (len ? (strlen(d.uid) == len && !memcmp(uid, d.uid, len)) : d.preferred)) { id = v[i]; break; }
+        }
+        free(v);
+        if (!id) return CA_DEVICE;
+        open_nominal = d.rate;
+        rate = d.rate;
     }
-    free(v);
-    AudioObjectID tap = 0;
-    bool system = len == 7 && !memcmp(uid, "system:", 7);
-    if (input && (system || (len > 4 && !memcmp(uid, "app:", 4)))) {
-        id = open_tap(uid, len, system, &tap);
-        if (!id || !describe(id, true, &d, true)) { blood_ca_destroy_tap(id, tap); return 0; }
+    if (rate < 8000 || rate > 768000 || first >= d.channels ||
+        (stereo && (second >= d.channels || second == first))) {
+        blood_ca_tap_close(tap_handle);
+        return CA_INVALID;
     }
-    if (!id || first >= d.channels || (stereo && d.channels-first < 2)) { blood_ca_destroy_tap(id, tap); return 0; }
+    uint32_t depth = ring_depth_for_rate(rate);
+    Block *ring_data = calloc(depth, sizeof(Block));
+    if (!ring_data) {
+        blood_ca_tap_close(tap_handle);
+        return CA_CAPACITY;
+    }
     uint64_t h = 0;
+    int32_t rc = CA_CAPACITY;
+    bool quarantined = false;
     os_unfair_lock_lock(&control);
     for (uint32_t i = 0; i < SLOTS; i++) {
         Slot *s = &slots[i];
         if (s->proc || s->generation == INT32_MAX) continue;
         s->id = id;
-        s->tap = tap;
+        s->stream_id = stream_id;
+        s->open_nominal_rate = open_nominal;
+        s->tap_handle = tap_handle;
         Endpoint *e = &s->endpoint;
         memset(e, 0, sizeof(*e));
-        e->input = input; e->stereo = stereo; e->first = first; e->rate = d.rate; e->hfp = d.hfp;
+        e->ring.depth = depth;
+        e->ring.data = ring_data;
+        e->input = input; e->stereo = stereo; e->first = first; e->second = stereo ? second : first;
+        atomic_init(&e->rate, rate);
+        e->hfp = d.hfp; e->tap_broken = tap_broken;
         if (mach_timebase_info(&e->timebase) ||
-            AudioDeviceCreateIOProcID(id, io, e, &s->proc)) break;
-        if (AudioDeviceStart(id, s->proc)) {
-            if (!AudioDeviceDestroyIOProcID(id, s->proc)) s->proc = NULL;
+            AudioDeviceCreateIOProcID(id, io, e, &s->proc)) {
+            s->tap_handle = NULL;
+            e->tap_broken = NULL;
+            e->ring.data = NULL;
+            rc = (system && exclude_len > 0) ? CA_DISABLED : CA_DEVICE;
             break;
         }
+        if (AudioDeviceStart(id, s->proc)) {
+            if (!AudioDeviceDestroyIOProcID(id, s->proc)) {
+                s->proc = NULL;
+                s->tap_handle = NULL;
+                e->tap_broken = NULL;
+                e->ring.data = NULL;
+            } else {
+                quarantined = true;
+            }
+            rc = (system && exclude_len > 0) ? CA_DISABLED : CA_DEVICE;
+            break;
+        }
+        if (tap_handle) {
+            // Record the started aggregate's own baseline rates before handing
+            // the handle out so tap auto-start settling cannot look like drift.
+            double nr = 0;
+            if (get(id, kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, &nr, sizeof(nr))) {
+                uint32_t nv = valid_rate_u32(nr);
+                if (nv >= 8000 && nv <= 768000) s->open_nominal_rate = nv;
+            }
+            AudioStreamBasicDescription sf;
+            if (stream_id != kAudioObjectUnknown &&
+                get(stream_id, kAudioStreamPropertyVirtualFormat, kAudioObjectPropertyScopeGlobal, &sf, sizeof(sf))) {
+                uint32_t sv = valid_rate_u32(sf.mSampleRate);
+                if (sv >= 8000 && sv <= 768000) atomic_store_explicit(&e->rate, sv, memory_order_relaxed);
+            }
+        }
+        ring_data = NULL;
         h = ((uint64_t)++s->generation << 32) | (i+1);
         atomic_store(&s->tag, h);
+        rc = CA_OK;
         break;
     }
     os_unfair_lock_unlock(&control);
-    if (!h) blood_ca_destroy_tap(id, tap);
-    return h;
+    if (!h) {
+        if (!quarantined) {
+            free(ring_data);
+            blood_ca_tap_close(tap_handle);
+        }
+        return rc;
+    }
+    *handle = h;
+    return CA_OK;
 }
 
 void blood_ca_close(uint64_t h) {
     uint32_t i = (uint32_t)h;
     if (!i || i > SLOTS || (h & BUSY)) return;
+    void *tap_handle = NULL;
+    Block *ring_data = NULL;
     os_unfair_lock_lock(&control);
     Slot *s = &slots[i-1];
     for (;;) {
@@ -302,8 +401,14 @@ void blood_ca_close(uint64_t h) {
             AudioDeviceStop(s->id, s->proc);
             if (!AudioDeviceDestroyIOProcID(s->id, s->proc)) {
                 s->proc = NULL;
-                blood_ca_destroy_tap(s->id, s->tap);
-                s->tap = 0;
+                s->stream_id = kAudioObjectUnknown;
+                s->open_nominal_rate = 0;
+                s->endpoint.tap_broken = NULL;
+                ring_data = s->endpoint.ring.data;
+                s->endpoint.ring.data = NULL;
+                s->endpoint.ring.depth = 0;
+                tap_handle = s->tap_handle;
+                s->tap_handle = NULL;
             }
             break;
         }
@@ -311,14 +416,17 @@ void blood_ca_close(uint64_t h) {
         sched_yield();
     }
     os_unfair_lock_unlock(&control);
+    free(ring_data);
+    if (tap_handle) blood_ca_tap_close(tap_handle);
 }
 
 int32_t blood_ca_read(uint64_t h, float *dst, size_t n, int64_t *pts) {
-    if (n != 2*Q) return -1;
+    if (n != 2*Q) return CA_STALE;
     Slot *s = claim(h);
-    if (!s) return -1;
+    if (!s) return CA_STALE;
+    int32_t broken = s->endpoint.tap_broken ? atomic_load_explicit(s->endpoint.tap_broken, memory_order_acquire) : 0;
     Block b;
-    int32_t rc = s->endpoint.input ? blood_ca_ring_pop(&s->endpoint.ring, &b) : -1;
+    int32_t rc = broken ? broken : (s->endpoint.input ? blood_ca_ring_pop(&s->endpoint.ring, &b) : CA_STALE);
     if (rc > 0) { memcpy(dst, b.pcm, sizeof(b.pcm)); *pts = b.pts; }
     else { memset(dst, 0, sizeof(b.pcm)); *pts = 0; }
     atomic_store(&s->tag, h);
@@ -326,26 +434,41 @@ int32_t blood_ca_read(uint64_t h, float *dst, size_t n, int64_t *pts) {
 }
 
 int32_t blood_ca_write(uint64_t h, const float *src, size_t n) {
-    if (n != 2*Q) return -1;
+    if (n != 2*Q) return CA_STALE;
     Slot *s = claim(h);
-    if (!s) return -1;
+    if (!s) return CA_STALE;
     Block b = {0};
     for (size_t j = 0; j < n; j++) {
         float x = src[j];
         b.pcm[j] = x >= -1 && x <= 1 ? x : (x > 1 ? 1 : (x < -1 ? -1 : 0));
     }
-    int32_t rc = s->endpoint.input ? -1 : blood_ca_ring_push(&s->endpoint.ring, &b);
+    int32_t rc = s->endpoint.input ? CA_STALE : blood_ca_ring_push(&s->endpoint.ring, &b);
     atomic_store(&s->tag, h);
     return rc;
 }
 
-bool blood_ca_stats(uint64_t h, uint64_t *xruns, uint64_t *frames, uint32_t *rate, bool *hfp) {
+int32_t blood_ca_stats(uint64_t h, uint64_t *xruns, uint64_t *frames, uint32_t *rate, bool *hfp) {
     Slot *s = claim(h);
-    if (!s) return false;
+    if (!s) return CA_STALE;
+    int32_t broken = s->endpoint.tap_broken ? atomic_load_explicit(s->endpoint.tap_broken, memory_order_acquire) : 0;
     *xruns = atomic_load(&s->endpoint.xruns); *frames = atomic_load(&s->endpoint.frames);
-    *rate = s->endpoint.rate; *hfp = s->endpoint.hfp;
+    uint32_t cur = atomic_load_explicit(&s->endpoint.rate, memory_order_relaxed);
+    if (!broken && s->tap_handle) {
+        uint32_t live_stream = 0, live_nominal = 0;
+        AudioStreamBasicDescription sf;
+        if (s->stream_id != kAudioObjectUnknown &&
+            get(s->stream_id, kAudioStreamPropertyVirtualFormat, kAudioObjectPropertyScopeGlobal, &sf, sizeof(sf))) {
+            live_stream = valid_rate_u32(sf.mSampleRate);
+        }
+        double nr = 0;
+        if (get(s->id, kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, &nr, sizeof(nr))) {
+            live_nominal = valid_rate_u32(nr);
+        }
+        cur = reported_tap_rate(cur, s->open_nominal_rate, live_stream, live_nominal);
+    }
+    *rate = cur; *hfp = s->endpoint.hfp;
     atomic_store(&s->tag, h);
-    return true;
+    return broken ? broken : 1;
 }
 
 bool blood_ca_realtime(uint32_t period, uint32_t computation, uint32_t constraint) {
@@ -377,23 +500,25 @@ bool blood_ca_wait(uint64_t deadline) {
 }
 
 // Foreign producer exercises the actual IOProc with two half-Q callbacks,
-// interleaved three-channel input and the second/third channels selected.
+// interleaved four-channel input and non-consecutive reversed channels (4, 2).
 typedef struct { Endpoint e; _Atomic bool stop; } Exercise;
 static void *produce(void *arg) {
     Exercise *x = arg;
-    float samples[3*Q/2];
-    AudioBufferList in = {.mNumberBuffers=1, .mBuffers={{3, sizeof(samples), samples}}};
+    float samples[4*Q/2];
+    AudioBufferList in = {.mNumberBuffers=1, .mBuffers={{4, sizeof(samples), samples}}};
     for (uint32_t n = 0; n < 10000; n++) {
-        while (atomic_load(&x->e.ring.tail)-atomic_load(&x->e.ring.head) == DEPTH) {
+        while (atomic_load(&x->e.ring.tail)-atomic_load(&x->e.ring.head) >= x->e.ring.depth) {
             if (atomic_load(&x->stop)) return NULL;
             sched_yield();
         }
         for (int k = 0; k < Q; k += Q/2) {
             AudioTimeStamp ts = {.mHostTime=(uint64_t)n*10000000+k, .mFlags=kAudioTimeStampHostTimeValid};
             for (int j = 0; j < Q/2; j++) {
-                samples[3*j] = 0;
-                samples[3*j+1] = (float)(n*Q+k+j);
-                samples[3*j+2] = -samples[3*j+1];
+                float v = (float)(n*Q+k+j);
+                samples[4*j] = 999.0f;
+                samples[4*j+1] = -v;
+                samples[4*j+2] = -999.0f;
+                samples[4*j+3] = v;
             }
             io(0, NULL, &in, &ts, NULL, NULL, &x->e);
         }
@@ -402,29 +527,53 @@ static void *produce(void *arg) {
 }
 
 uint32_t blood_ca_ring_test(void) {
+    if (ring_depth_for_rate(48000) != 64 || ring_depth_for_rate(96000) != 64 ||
+        ring_depth_for_rate(192000) != 256 || ring_depth_for_rate(384000) != 512 ||
+        ring_depth_for_rate(768000) != 1024) return 0;
+    // Tap rate baseline comparison (S6): ignore stable gap between nominal and stream rate.
+    if (reported_tap_rate(96000, 48000, 96000, 48000) != 96000) return 0;
+    if (reported_tap_rate(96000, 48000, 96000, 96000) != 96000) return 0;
+    if (reported_tap_rate(96000, 48000, 44100, 48000) != 44100) return 0;
+    if (reported_tap_rate(96000, 48000, 96000, 44100) != 44100) return 0;
+    if (reported_tap_rate(48000, 48000, 0, 0) != 48000) return 0;
+
+    const uint32_t depth = 64;
+    Block *buf = calloc(depth, sizeof(Block));
+    if (!buf) return 0;
     Exercise x = {0};
     Endpoint *e = &x.e;
+    e->ring.depth = depth;
+    e->ring.data = buf;
     float samples[Q*2];
     AudioBufferList out = {.mNumberBuffers=1, .mBuffers={{2, sizeof(samples), samples}}};
-    e->stereo = true;
+    e->stereo = true; e->first = 0; e->second = 1;
+    atomic_init(&e->rate, 48000);
     memset(samples, 1, sizeof(samples));
     io(0, NULL, NULL, NULL, &out, NULL, e);
-    if (atomic_load(&e->xruns) != 1) return 0;
-    for (int i = 0; i < Q*2; i++) if (samples[i] != 0) return 0;
+    uint32_t result = 0;
+    if (atomic_load(&e->xruns) != 1) goto out_free;
+    for (int i = 0; i < Q*2; i++) if (samples[i] != 0) goto out_free;
     Block b = {0};
     b.pcm[0] = 0.25f; b.pcm[Q] = -0.5f;
-    for (int i = 0; i < DEPTH; i++) if (!blood_ca_ring_push(&e->ring, &b)) return 0;
-    if (blood_ca_ring_push(&e->ring, &b)) return 0;
-    e->input = true; e->rate = 48000; e->timebase = (mach_timebase_info_data_t){1,1};
+    for (uint32_t i = 0; i < depth; i++) if (!blood_ca_ring_push(&e->ring, &b)) goto out_free;
+    if (blood_ca_ring_push(&e->ring, &b)) goto out_free;
+    e->input = true; e->timebase = (mach_timebase_info_data_t){1,1};
     AudioTimeStamp stamp = {.mFlags=kAudioTimeStampHostTimeValid};
     io(0, NULL, &out, &stamp, NULL, NULL, e);
-    if (atomic_load(&e->xruns) != 2) return 0;
+    if (atomic_load(&e->xruns) != 2) goto out_free;
     e->input = false;
-    for (int i = 0; i < DEPTH; i++) io(0, NULL, NULL, NULL, &out, NULL, e);
-    if (samples[0] != 0.25f || samples[1] != -0.5f || blood_ca_ring_pop(&e->ring, &b)) return 0;
-    e->input = true; e->first = 1;
+    for (uint32_t i = 0; i < depth; i++) io(0, NULL, NULL, NULL, &out, NULL, e);
+    if (samples[0] != 0.25f || samples[1] != -0.5f || blood_ca_ring_pop(&e->ring, &b)) goto out_free;
+    // Fail-closed broken tap drops audio immediately without pushing to the ring.
+    _Atomic int32_t broken = CA_DISABLED;
+    e->input = true; e->tap_broken = &broken;
+    io(0, NULL, &out, &stamp, NULL, NULL, e);
+    if (blood_ca_ring_pop(&e->ring, &b)) goto out_free;
+    e->tap_broken = NULL;
+    // Non-consecutive reversed channels: [4, 2] -> 0-based first=3, second=1.
+    e->input = true; e->first = 3; e->second = 1; e->stereo = true;
     pthread_t thread;
-    if (pthread_create(&thread, NULL, produce, &x)) return 0;
+    if (pthread_create(&thread, NULL, produce, &x)) goto out_free;
     uint32_t n = 0;
     uint64_t until = blood_ca_now()+10*TICKS;
     while (n < 10000 && blood_ca_now() < until) {
@@ -439,5 +588,8 @@ uint32_t blood_ca_ring_test(void) {
 done:
     atomic_store(&x.stop, true);
     pthread_join(thread, NULL);
-    return atomic_load(&e->xruns) == 2 ? n : 0;
+    result = atomic_load(&e->xruns) == 2 ? n : 0;
+out_free:
+    free(buf);
+    return result;
 }

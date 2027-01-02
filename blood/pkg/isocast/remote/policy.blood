@@ -204,18 +204,97 @@ priv fn decode_percent_strict(raw: str) -> Option<str> {
     .Some(out)
 }
 
-priv fn decode_percent_lossy(raw: str) -> str {
-    if !raw.contains("%") { return raw.clone() }
+pub const URL_NEST_MAX_DEPTH: u64 = 4
+pub const URL_NEST_MAX_WORK: u64 = 64
+pub const URL_MAX_ITEMS: u64 = 1024
+pub const URL_MAX_WORK_BYTES: u64 = 131_072
+
+@derive(Copy)
+pub struct UrlScanBudget {
+    priv nest_left: u64 = URL_NEST_MAX_WORK
+    priv items_left: u64 = URL_MAX_ITEMS
+    priv bytes_left: u64 = URL_MAX_WORK_BYTES
+}
+
+pub fn UrlScanBudget.new() -> UrlScanBudget { UrlScanBudget {} }
+
+pub fn UrlScanBudget.take_item(mut b: UrlScanBudget) -> bool {
+    if b.items_left == 0 { return false }
+    b.items_left -= 1
+    true
+}
+
+pub fn UrlScanBudget.take_nest(mut b: UrlScanBudget, bytes: u64) -> bool {
+    if b.nest_left == 0 || bytes > b.bytes_left { return false }
+    b.nest_left -= 1
+    b.bytes_left -= bytes
+    true
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn starts_with_ascii_ci(s: str, lower_prefix: str) -> bool {
+    if s.len() < lower_prefix.len() { return false }
+    for i in 0..lower_prefix.len() {
+        if ascii_lower_byte(s.byte(i)) != lower_prefix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn is_decodable_percent_byte(c: u8) -> bool {
+    (c >= 32 && c < 127) || c == '\t' || c == '\n' || c == '\r'
+}
+
+pub fn has_encoded_url_delimiter(raw: str) -> bool {
+    if !raw.contains("%") { return false }
+    let i = 0u64
+    let n = raw.len()
+    while i + 2 < n {
+        if raw.byte(i) == '%' {
+            if hex_digit_val(raw.byte(i + 1)) is .Some(hi) && hex_digit_val(raw.byte(i + 2)) is .Some(lo) {
+                let c = (hi << 4) | lo
+                if c is ':' | '/' | '\\' | '?' | '#' | '&' | '=' | ';' | ',' | '@' | '%' {
+                    return true
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn has_decodable_percent(raw: str) -> bool {
+    if !raw.contains("%") { return false }
+    let i = 0u64
+    let n = raw.len()
+    while i + 2 < n {
+        if raw.byte(i) == '%' {
+            if hex_digit_val(raw.byte(i + 1)) is .Some(hi) && hex_digit_val(raw.byte(i + 2)) is .Some(lo) {
+                let c = (hi << 4) | lo
+                if is_decodable_percent_byte(c) { return true }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn decode_percent_once(raw: str) -> (str, bool) {
+    if !raw.contains("%") { return (raw.clone(), false) }
     let out = std.text.with_capacity(raw.len())
     let i = 0u64
     let n = raw.len()
+    let changed = false
     while i < n {
         let b = raw.byte(i)
         if b == '%' && i + 2 < n {
             if hex_digit_val(raw.byte(i + 1)) is .Some(hi) && hex_digit_val(raw.byte(i + 2)) is .Some(lo) {
                 let c = (hi << 4) | lo
-                if c >= 32 && c < 127 {
+                if (c >= 32 && c < 127) || c == '\t' || c == '\n' || c == '\r' {
                     std.text.push_byte(mut out, c)
+                    changed = true
                     i += 3
                     continue
                 }
@@ -231,7 +310,12 @@ priv fn decode_percent_lossy(raw: str) -> str {
             i += width
         }
     }
-    out
+    (if changed { out } else { raw.clone() }, changed)
+}
+
+priv fn decode_percent_lossy(raw: str) -> str {
+    let (decoded, _) = decode_percent_once(raw)
+    decoded
 }
 
 /// Trim leading and trailing Unicode whitespace and ASCII control characters.
@@ -285,7 +369,7 @@ priv fn is_ascii_alnum_b(b: u8) -> bool {
 
 /// Match Twitch-shaped `live_<4+ digits>_<10+ key chars>` tokens without
 /// false-matching ordinary file names such as `live_chat_overlay.html`.
-priv fn matches_live_stream_key(s: str) -> bool {
+pub fn matches_live_stream_key(s: str) -> bool {
     let n = s.len()
     if n < 20 || !s.contains("live_") { return false }
     let i = 0u64
@@ -309,8 +393,7 @@ priv fn matches_live_stream_key(s: str) -> bool {
 /// Match `Basic <base64>` only when the payload decodes to printable ASCII
 /// containing `:`, avoiding ordinary phrases like `Basic Overlay` or `basic blue`.
 priv fn looks_like_basic_auth(val: str) -> bool {
-    let low = std.text.ascii_lower_str(val)
-    if !low.starts_with("basic ") { return false }
+    if !starts_with_ascii_ci(val, "basic ") { return false }
     let tok = trim_url_edges(val[6..val.len()].clone())
     if tok.len() < 4 || tok.len() > 4096 || tok.len() % 4 != 0 { return false }
     let .Ok(decoded) = try std.enc.base64_decode_vec(tok, .Standard) else { return false }
@@ -325,8 +408,7 @@ priv fn looks_like_basic_auth(val: str) -> bool {
 priv fn looks_like_secret_value(raw_val: str) -> bool {
     let val = trim_url_edges(decode_percent_lossy(raw_val))
     if matches_live_stream_key(val) { return true }
-    let low = std.text.ascii_lower_str(val)
-    if low.starts_with("bearer ") && !trim_url_edges(val[7..val.len()].clone()).is_empty() { return true }
+    if starts_with_ascii_ci(val, "bearer ") && !trim_url_edges(val[7..val.len()].clone()).is_empty() { return true }
     if looks_like_basic_auth(val) { return true }
     if val.len() >= 20 && val.starts_with("eyJ") {
         let dots = 0u64
@@ -340,34 +422,72 @@ priv fn looks_like_secret_value(raw_val: str) -> bool {
 
 /// Shared URL query/fragment parameter name classifier built on
 /// `is_stream_credential_field` plus URL-specific session/code names.
+priv fn strip_whatwg_tabs(raw: str) -> str {
+    let has_strip = for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '\t' || b == '\n' || b == '\r' { break true }
+    } else { false }
+    if !has_strip { return raw.clone() }
+    let out = std.text.with_capacity(raw.len())
+    let i = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if b == '\t' || b == '\n' || b == '\r' {
+            i += 1
+        } else if b < 128 {
+            std.text.push_byte(mut out, b)
+            i += 1
+        } else {
+            let width = if b < 224 { 2u64 } else if b < 240 { 3u64 } else { 4u64 }
+            if i + width > n { break }
+            out.push(raw[i..(i + width)])
+            i += width
+        }
+    }
+    out
+}
+
 priv fn is_credential_param_name(raw_key: str) -> bool {
     let cleaned = trim_url_edges(raw_key)
     if cleaned.is_empty() { return false }
-    let .Some(raw_dec) = decode_percent_strict(cleaned) else { return true }
-    let decoded = trim_url_edges(raw_dec)
-    if decoded.is_empty() || decoded.len() > 128 { return true }
-    if is_stream_credential_field(decoded) { return true }
-    let key = std.text.ascii_lower_str(decoded)
-    match key {
+    let decoded = trim_url_edges(strip_whatwg_tabs(decode_percent_lossy(cleaned)))
+    if decoded.is_empty() { return false }
+    if decoded.contains("%00") { return true }
+    let tail = if decoded.len() > 128 {
+        let cut = decoded.len() - 128
+        while cut < decoded.len() && !decoded.is_char_boundary(cut) { cut += 1 }
+        decoded[cut..decoded.len()].clone()
+    } else {
+        decoded.clone()
+    }
+    if is_stream_credential_field(tail) { return true }
+    let tail_key = std.text.ascii_lower_str(tail)
+    match tail_key {
         "session" | "sessionid" | "sid" | "pw" | "idtoken"
         | "access_code" | "auth_code" | "oauth_code"
         | "proxy-authorization" | "sdp" | "ice-pwd" | "ice_pwd"
         | "crashreporterkey" => return true,
         _ => {},
     }
-    if key.ends_with("sessionid") { return true }
+    if tail_key.ends_with("sessionid") { return true }
+    let key = if decoded.len() > 128 { std.text.ascii_lower_str(decoded) } else { tail_key }
     let start = 0u64
     let n = key.len()
-    let last = ""
+    let last_start = 0u64
     for i in 0..(n + 1) {
         let sep = i == n || key.byte(i) == '_' || key.byte(i) == '-' || key.byte(i) == '.'
+            || key.byte(i) == '+' || key.byte(i) == ' '
         if !sep { continue }
-        let seg = key[start..i].clone()
-        last = seg.clone()
-        if seg == "sessionid" { return true }
+        last_start = start
+        if key[start..i] is "token" | "secret" | "password" | "passwd" | "passphrase" | "pwd" | "auth" | "oauth"
+            | "bearer" | "jwt" | "credential" | "credentials" | "cookie" | "cookies"
+            | "signature" | "sig" | "hmac" | "streamid" | "apikey" | "sessionid" {
+            return true
+        }
         start = i + 1
     }
-    last is "pwd" | "pw" | "sid"
+    key[last_start..n] is "key" | "pass" | "pwd" | "pw" | "sid" | "cred" | "creds" | "pin" | "authorization"
 }
 
 priv fn is_setup_credential_key(field: str, in_stream: bool, in_source: bool) -> bool {
@@ -400,13 +520,81 @@ priv fn valid_scheme(s: str) -> bool {
     true
 }
 
-priv fn split_url_components(url: str) -> (str, str, str, Option<str>, Option<str>) {
+priv fn is_special_url_scheme(scheme: str) -> bool {
+    scheme is "http" | "https" | "ws" | "wss" | "ftp"
+}
+
+priv fn is_recognized_nested_scheme(scheme: str) -> bool {
+    scheme is "http" | "https" | "ws" | "wss" | "rtmp" | "rtmps" | "rtsp" | "rtsps" | "srt" | "ftp" | "file"
+}
+
+priv fn starts_with_recognized_scheme_colon(s: str) -> bool {
+    let colon = s.find(":") ?? return false
+    if colon < 2 || colon > 12 { return false }
+    let scheme = std.text.ascii_lower_str(s[0..colon].clone())
+    is_recognized_nested_scheme(scheme)
+}
+
+priv fn is_all_byte(s: str, target: u8) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if s.byte(i) != target { return false }
+    }
+    true
+}
+
+priv fn authority_has_userinfo(authority: str) -> bool {
+    if authority.contains("@") { return true }
+    if authority.contains("%") {
+        let (decoded, changed) = decode_percent_once(authority)
+        if changed && decoded.contains("@") { return true }
+    }
+    false
+}
+
+priv fn authority_has_non_numeric_port(authority: str) -> bool {
+    if authority.is_empty() { return false }
+    let n = authority.len()
+    let port_start = 0u64
+    if authority.byte(0) == '[' {
+        let close = authority.find("]") ?? return true
+        if close + 1 == n { return false }
+        if authority.byte(close + 1) != ':' { return true }
+        port_start = close + 2
+    } else {
+        let colon = authority.find(":") ?? return false
+        port_start = colon + 1
+    }
+    if port_start == n { return false }
+    let val = 0u64
+    for i in port_start..n {
+        let b = authority.byte(i)
+        if b < '0' || b > '9' { return true }
+        val = val * 10 + (b - '0').to_u64()
+        if val > 65535 { return true }
+    }
+    false
+}
+
+priv fn last_subdelim_segment(s: str) -> str {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        let b = s.byte(i)
+        if b == ';' || b == ',' { return s[(i + 1)..s.len()].clone() }
+    }
+    s.clone()
+}
+
+priv fn split_url_components(url: str) -> (str, str, str, Option<str>, Option<str>, bool) {
     let scheme = ""
     let rest = url.clone()
+    let scheme_rel = false
     if (try std.text.split_once(url, "://")) is .Ok(parts) {
         scheme = std.text.ascii_lower_str(parts.before)
         rest = parts.after.clone()
     } else if url.starts_with("//") {
+        scheme_rel = true
         rest = url[2..url.len()].clone()
     } else if (try std.text.split_once(url, ":")) is .Ok(parts) {
         scheme = std.text.ascii_lower_str(parts.before)
@@ -421,10 +609,23 @@ priv fn split_url_components(url: str) -> (str, str, str, Option<str>, Option<st
     let query: Option<str> = if q_pos < before_hash.len() {
         .Some(before_hash[(q_pos + 1)..before_hash.len()].clone())
     } else { .None }
-    let slash = before_q.find("/") ?? before_q.len()
-    let authority = before_q[0..slash].clone()
+    let special = scheme_rel || is_special_url_scheme(scheme)
+    let raw_auth_empty = before_q.is_empty() || before_q.byte(0) == '/' || (special && before_q.byte(0) == '\\')
+    let auth_start = 0u64
+    if special {
+        while auth_start < before_q.len() && (before_q.byte(auth_start) == '/' || before_q.byte(auth_start) == '\\') {
+            auth_start += 1
+        }
+    }
+    let slash = auth_start
+    while slash < before_q.len() {
+        let b = before_q.byte(slash)
+        if b == '/' || (special && b == '\\') { break }
+        slash += 1
+    }
+    let authority = before_q[auth_start..slash].clone()
     let path = before_q[slash..before_q.len()].clone()
-    (scheme, authority, path, query, frag)
+    (scheme, authority, path, query, frag, raw_auth_empty)
 }
 
 priv fn srt_query_has_credentials(query: str, in_source: bool) -> bool {
@@ -467,61 +668,6 @@ priv fn rtmp_query_has_credentials(query: str) -> bool {
     false
 }
 
-priv fn param_item_has_credentials(item: str) -> bool {
-    if item.is_empty() { return false }
-    if (try std.text.split_once(item, "=")) is .Ok(pair) {
-        if is_credential_param_name(pair.before) {
-            return !is_redacted_placeholder(pair.after)
-        }
-        return !is_redacted_placeholder(pair.after) && looks_like_secret_value(pair.after)
-    }
-    looks_like_secret_value(item)
-}
-
-/// Inspect both `&`-delimited and `;`-delimited query/fragment parameters.
-/// Allow exact `[redacted]` placeholders followed by another `;key=val` item
-/// while still refusing bare suffixes after `;` on credential values.
-priv fn params_have_credentials(raw: str) -> bool {
-    for amp in raw.split("&") {
-        if amp.contains(";") {
-            let all_kv = for semi in amp.split(";") {
-                if !semi.is_empty() && !semi.contains("=") { break false }
-            } else { true }
-            if !all_kv && param_item_has_credentials(amp) { return true }
-            for semi in amp.split(";") {
-                if param_item_has_credentials(semi) { return true }
-            }
-        } else if param_item_has_credentials(amp) {
-            return true
-        }
-    }
-    false
-}
-
-priv fn fragment_has_credentials(frag: str) -> bool {
-    if (try std.text.split_once(frag, "?")) is .Ok(pair) {
-        if pair.before.contains("=") && params_have_credentials(pair.before) { return true }
-        return params_have_credentials(pair.after)
-    }
-    if frag.contains("=") { return params_have_credentials(frag) }
-    looks_like_secret_value(frag)
-}
-
-priv fn path_has_secret_segment(path: str, strict_ingest: bool) -> CredHit {
-    if strict_ingest && (path.contains("@") || path.contains("=")) { return .Credentials }
-    let hit = CredHit.None
-    let non_empty = 0u64
-    for seg in path.split("/") {
-        if seg.is_empty() { continue }
-        non_empty += 1
-        if looks_like_secret_value(seg) { return .Credentials }
-        if strict_ingest && non_empty > 1 && !is_redacted_placeholder(seg) {
-            hit = .RtmpExtraPath
-        }
-    }
-    hit
-}
-
 priv fn has_control_or_ws(s: str) -> bool {
     for i in 0..s.len() {
         let b = s.byte(i)
@@ -530,19 +676,333 @@ priv fn has_control_or_ws(s: str) -> bool {
     false
 }
 
+priv fn has_ascii_control(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32 || b == 127 { return true }
+    }
+    false
+}
+
+priv fn last_slash_segment(s: str) -> str {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == '/' { return s[(i + 1)..s.len()].clone() }
+    }
+    s.clone()
+}
+
+priv fn scan_embedded_urls_depth(raw: str, in_source: bool, depth: u64, mut budget: UrlScanBudget) -> CredHit {
+    if !raw.contains("://") { return .None }
+    let hit = CredHit.None
+    let i = 0u64
+    let n = raw.len()
+    while i < n {
+        let found = raw.find_from("://", i) ?? break
+        if !budget.take_item() { return .Credentials }
+        let s = found
+        while s > 0 && is_scheme_byte(raw.byte(s - 1), false) { s -= 1 }
+        let scheme = raw[s..found].clone()
+        if valid_scheme(scheme) {
+            let open_quote: u8 = if s > 0 && (raw.byte(s - 1) == '"' || raw.byte(s - 1) == '\'') {
+                raw.byte(s - 1)
+            } else { 0u8 }
+            let open_paren = s > 0 && raw.byte(s - 1) == '('
+            let open_brace = s > 0 && raw.byte(s - 1) == '{'
+            let end = found + 3
+            while end < n {
+                let b = raw.byte(end)
+                if b <= 32 || b == 127 || b == '<' || b == '>' { break }
+                if open_quote != 0 && b == open_quote { break }
+                if open_quote == 0 && b == '"' { break }
+                if open_paren && b == ')' { break }
+                if open_brace && b == '}' { break }
+                end += 1
+            }
+            let trim_end = end
+            while trim_end > found + 3 && (raw.byte(trim_end - 1) == ',' || raw.byte(trim_end - 1) == '}') {
+                trim_end -= 1
+            }
+            if depth >= URL_NEST_MAX_DEPTH || !budget.take_nest(trim_end - s) {
+                return .Credentials
+            }
+            hit = merge_hit(hit, url_has_credentials_depth(raw[s..trim_end].clone(), in_source, false, depth + 1, mut budget))
+            if hit == .Credentials { return .Credentials }
+            i = end
+        } else {
+            let tail_start = found + 3
+            let tail_len = n - tail_start
+            if depth >= URL_NEST_MAX_DEPTH || !budget.take_nest(tail_len) { return .Credentials }
+            let tail = raw[tail_start..n]
+            if tail.contains("@") || tail.contains("%40") || tail.contains("?") || tail.contains("#") || tail.contains("=") {
+                let slash = tail.find("/") ?? tail_len
+                if authority_has_userinfo(tail[0..slash].clone()) { return .Credentials }
+            }
+            i = tail_start
+        }
+    }
+    hit
+}
+
+/// Inspect a URL value (query/fragment parameter value, path segment, or bare
+/// fragment/query item) for direct or nested credentials, including nested
+/// authorities, query/fragment forms, sub-parameters, and percent-encoded
+/// layers. Fails closed at any depth or work limit while unresolved syntax
+/// remains. Shared between client preflight and shared-view redaction.
+pub fn url_value_has_credentials(raw: str, depth: u64, mut budget: UrlScanBudget) -> bool {
+    if raw.is_empty() || is_redacted_placeholder(raw) { return false }
+    if looks_like_secret_value(raw) { return true }
+    let trimmed = trim_url_edges(raw)
+    if trimmed.is_empty() || is_redacted_placeholder(trimmed) { return false }
+    let has_scheme_sep = raw.contains("://")
+    let has_rel_auth = trimmed.starts_with("//")
+    let has_scheme_colon = !has_scheme_sep && starts_with_recognized_scheme_colon(trimmed)
+    let has_q = raw.contains("?")
+    let has_h = raw.contains("#")
+    let has_eq = raw.contains("=")
+    let has_semi = raw.contains(";")
+    let has_comma = raw.contains(",")
+    let has_pct = raw.contains("%")
+    if raw.contains("/") {
+        for seg in raw.split("/") {
+            if !budget.take_item() { return true }
+            if seg.len() >= 7 && !is_redacted_placeholder(seg) && looks_like_secret_value(seg) {
+                return true
+            }
+        }
+    }
+    if !has_scheme_sep && !has_rel_auth && !has_scheme_colon
+        && !has_q && !has_h && !has_eq && !has_semi && !has_comma && !has_pct {
+        return false
+    }
+    let checked_whole_url = false
+    let decoded_already = false
+    if has_scheme_sep {
+        if (try std.text.split_once(trimmed, "://")) is .Ok(parts) && valid_scheme(parts.before) {
+            if depth >= URL_NEST_MAX_DEPTH || !budget.take_nest(trimmed.len()) { return true }
+            if url_has_credentials_depth(trimmed, false, false, depth + 1, mut budget) != .None { return true }
+            checked_whole_url = true
+        } else {
+            if scan_embedded_urls_depth(raw, false, depth, mut budget) != .None { return true }
+        }
+    } else if has_rel_auth {
+        if depth >= URL_NEST_MAX_DEPTH || !budget.take_nest(trimmed.len()) { return true }
+        if url_has_credentials_depth(trimmed, false, false, depth + 1, mut budget) != .None { return true }
+        checked_whole_url = true
+    } else if has_scheme_colon {
+        if depth >= URL_NEST_MAX_DEPTH || !budget.take_nest(trimmed.len()) { return true }
+        if url_has_credentials_depth(trimmed, false, false, depth + 1, mut budget) != .None { return true }
+        checked_whole_url = true
+    }
+    if !checked_whole_url {
+        if has_q || has_h {
+            if depth >= URL_NEST_MAX_DEPTH || !budget.take_nest(raw.len()) { return true }
+            let n = raw.len()
+            let hash = raw.find("#") ?? n
+            let before_hash = raw[0..hash].clone()
+            let frag: Option<str> = if hash < n { .Some(raw[(hash + 1)..n].clone()) } else { .None }
+            let q_pos = before_hash.find("?") ?? before_hash.len()
+            let rel_path = before_hash[0..q_pos].clone()
+            let query: Option<str> = if q_pos < before_hash.len() {
+                .Some(before_hash[(q_pos + 1)..before_hash.len()].clone())
+            } else { .None }
+            if !rel_path.is_empty() && path_has_secret_segment_depth(rel_path, false, depth + 1, mut budget) != .None {
+                return true
+            }
+            if query is .Some(q) && params_have_credentials_depth(q, depth + 1, mut budget) { return true }
+            if frag is .Some(f) && fragment_has_credentials_depth(f, depth + 1, mut budget) { return true }
+        } else if has_semi || has_comma {
+            if depth >= URL_NEST_MAX_DEPTH { return true }
+            let i = 0u64
+            let n = raw.len()
+            while i < n {
+                if !budget.take_item() { return true }
+                let start = i
+                while i < n && raw.byte(i) != ';' && raw.byte(i) != ',' { i += 1 }
+                let part = raw[start..i].clone()
+                if !part.is_empty() && param_item_has_credentials_depth(part, depth + 1, mut budget) {
+                    return true
+                }
+                if i < n { i += 1 }
+            }
+        } else if has_eq {
+            if raw.contains("&") {
+                if depth >= URL_NEST_MAX_DEPTH || !budget.take_nest(raw.len()) { return true }
+                if params_have_credentials_depth(raw, depth + 1, mut budget) { return true }
+            } else if raw.contains("/") {
+                if depth >= URL_NEST_MAX_DEPTH || !budget.take_nest(raw.len()) { return true }
+                if path_has_secret_segment_depth(raw, false, depth + 1, mut budget) != .None { return true }
+            } else if !is_all_byte(raw, '=') {
+                if depth >= URL_NEST_MAX_DEPTH || !budget.take_nest(raw.len()) { return true }
+                if param_item_has_credentials_depth(raw, depth + 1, mut budget) { return true }
+            }
+        } else if has_pct && has_decodable_percent(raw) {
+            decoded_already = true
+            if depth >= URL_NEST_MAX_DEPTH || !budget.take_nest(raw.len()) { return true }
+            let (decoded, dec_changed) = decode_percent_once(raw)
+            if dec_changed && decoded != raw {
+                if url_value_has_credentials(decoded, depth + 1, mut budget) { return true }
+            }
+        }
+    }
+    if !decoded_already && has_pct && has_encoded_url_delimiter(raw) {
+        if depth >= URL_NEST_MAX_DEPTH || !budget.take_nest(raw.len()) { return true }
+        let (decoded, dec_changed) = decode_percent_once(raw)
+        if dec_changed && decoded != raw {
+            if url_value_has_credentials(decoded, depth + 1, mut budget) { return true }
+        }
+    }
+    false
+}
+
+priv fn param_item_has_credentials_depth(item: str, depth: u64, mut budget: UrlScanBudget) -> bool {
+    if item.is_empty() || is_redacted_placeholder(item) { return false }
+    if (try std.text.split_once(item, "=")) is .Ok(pair) {
+        if pair.before.contains("://") || trim_url_edges(pair.before).starts_with("//") {
+            if url_value_has_credentials(item, depth, mut budget) { return true }
+        }
+        if (pair.before.contains("/") || pair.before.contains(";") || pair.before.contains(",")
+            || (pair.before.contains("%") && has_decodable_percent(pair.before)))
+            && url_value_has_credentials(pair.before, depth, mut budget) {
+            return true
+        }
+        let key_cred = is_credential_param_name(pair.before)
+        if !key_cred && pair.before.contains("/") {
+            let tail_key = last_slash_segment(pair.before)
+            if !tail_key.is_empty() && is_credential_param_name(tail_key) { key_cred = true }
+        }
+        if !key_cred && (pair.before.contains(";") || pair.before.contains(",")) {
+            let sub_key = last_subdelim_segment(pair.before)
+            if !sub_key.is_empty() && is_credential_param_name(sub_key) { key_cred = true }
+        }
+        if key_cred {
+            return !is_redacted_placeholder(pair.after)
+        }
+        if pair.after.is_empty() || is_redacted_placeholder(pair.after) || is_all_byte(pair.after, '=') {
+            return false
+        }
+        return url_value_has_credentials(pair.after, depth, mut budget)
+    }
+    url_value_has_credentials(item, depth, mut budget)
+}
+
+/// Inspect `&`-delimited, `;`-delimited, and `,`-delimited query/fragment
+/// parameters recursively with shared depth and work bounds.
+/// Allow exact `[redacted]` placeholders followed by another `;key=val` item
+/// while still refusing bare suffixes after `;` on credential values.
+priv fn params_have_credentials_depth(raw: str, depth: u64, mut budget: UrlScanBudget) -> bool {
+    for amp in raw.split("&") {
+        if !budget.take_item() { return true }
+        if amp.contains(";") {
+            let all_kv = for semi in amp.split(";") {
+                if semi.is_empty() { continue }
+                let .Ok(sp) = try std.text.split_once(semi, "=") else { break false }
+                if sp.before.contains("?") || sp.before.contains("#") { break false }
+            } else { true }
+            if !all_kv && param_item_has_credentials_depth(amp, depth, mut budget) { return true }
+            for semi in amp.split(";") {
+                if !budget.take_item() { return true }
+                if param_item_has_credentials_depth(semi, depth, mut budget) { return true }
+            }
+        } else if param_item_has_credentials_depth(amp, depth, mut budget) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn fragment_head_has_credentials(head: str, depth: u64, mut budget: UrlScanBudget) -> bool {
+    if head.is_empty() || is_redacted_placeholder(head) { return false }
+    if head.contains("=") || head.contains("&") || head.contains(";") || head.contains(",") {
+        return params_have_credentials_depth(head, depth, mut budget)
+    }
+    if head.contains("://") || trim_url_edges(head).starts_with("//") {
+        return url_value_has_credentials(head, depth, mut budget)
+    }
+    if head.contains("/") {
+        return path_has_secret_segment_depth(head, false, depth, mut budget) != .None
+    }
+    url_value_has_credentials(head, depth, mut budget)
+}
+
+priv fn fragment_has_credentials_depth(frag: str, depth: u64, mut budget: UrlScanBudget) -> bool {
+    if frag.is_empty() || is_redacted_placeholder(frag) { return false }
+    if (try std.text.split_once(frag, "#")) is .Ok(parts) {
+        if depth >= URL_NEST_MAX_DEPTH || !budget.take_nest(frag.len()) { return true }
+        if fragment_has_credentials_depth(parts.before, depth + 1, mut budget) { return true }
+        return fragment_has_credentials_depth(parts.after, depth + 1, mut budget)
+    }
+    if (try std.text.split_once(frag, "?")) is .Ok(pair) {
+        if fragment_head_has_credentials(pair.before, depth, mut budget) { return true }
+        return params_have_credentials_depth(pair.after, depth, mut budget)
+    }
+    fragment_head_has_credentials(frag, depth, mut budget)
+}
+
+priv fn path_has_secret_segment_depth(path: str, strict_ingest: bool, depth: u64, mut budget: UrlScanBudget) -> CredHit {
+    if strict_ingest && (path.contains("@") || path.contains("=")) { return .Credentials }
+    if !strict_ingest && path.contains("://") {
+        if scan_embedded_urls_depth(path, false, depth, mut budget) != .None { return .Credentials }
+    }
+    if !strict_ingest && path.contains("%") && path.contains("//") && has_decodable_percent(path) {
+        if depth >= URL_NEST_MAX_DEPTH || !budget.take_nest(path.len()) { return .Credentials }
+        let (dec, ch) = decode_percent_once(path)
+        if ch && dec.contains("://") && scan_embedded_urls_depth(dec, false, depth + 1, mut budget) != .None {
+            return .Credentials
+        }
+    }
+    let hit = CredHit.None
+    let non_empty = 0u64
+    for seg in path.split("/") {
+        if !budget.take_item() { return .Credentials }
+        if seg.is_empty() { continue }
+        non_empty += 1
+        if is_redacted_placeholder(seg) { continue }
+        if looks_like_secret_value(seg) { return .Credentials }
+        if !strict_ingest && (seg.contains("=") || seg.contains(";") || seg.contains(",") || seg.contains("%")) {
+            if seg.contains("=") || seg.contains(";") || seg.contains(",") {
+                if params_have_credentials_depth(seg, depth, mut budget) { return .Credentials }
+            } else if url_value_has_credentials(seg, depth, mut budget) {
+                return .Credentials
+            }
+        }
+        if strict_ingest && non_empty > 1 && !is_redacted_placeholder(seg) {
+            hit = .RtmpExtraPath
+        }
+    }
+    hit
+}
+
 /// Inspect a normalized URL (leading/trailing whitespace and controls stripped)
 /// across SRT, RTMP(S), RTSP(S), HTTP(S), WS(S), file and other schemes.
-priv fn url_has_credentials(url: str, in_source: bool, is_url_field: bool) -> CredHit {
+priv fn url_has_credentials_depth(url: str, in_source: bool, is_url_field: bool, depth: u64, mut budget: UrlScanBudget) -> CredHit {
     if url.is_empty() { return .None }
-    let (scheme, authority, path, query, frag) = split_url_components(url)
+    let (scheme, authority, path, query, frag, raw_auth_empty) = split_url_components(url)
     let is_ingest = scheme is "srt" | "rtmp" | "rtmps"
-    if has_control_or_ws(url) && (is_ingest || url.contains("@") || url.contains("?") || url.contains("#") || url.contains("=")) {
+    let bad_ws = if depth == 0 {
+        has_control_or_ws(url)
+    } else {
+        has_ascii_control(url) || has_control_or_ws(authority)
+    }
+    if bad_ws && (is_ingest || url.contains("@") || url.contains("?") || url.contains("#") || url.contains("=")) {
         return .Credentials
     }
-    if authority.contains("@") { return .Credentials }
+    if authority_has_userinfo(authority) { return .Credentials }
+    if authority_has_non_numeric_port(authority) && (url.contains("@") || url.contains("%40")) {
+        return .Credentials
+    }
+    if authority.ends_with(":") && path.starts_with("//") {
+        let joined = "$authority$path"
+        if query is .Some(q) { joined.push("?"); joined.push(q) }
+        if frag is .Some(f) { joined.push("#"); joined.push(f) }
+        if scan_embedded_urls_depth(joined, in_source, depth, mut budget) != .None {
+            return .Credentials
+        }
+    }
     if is_ingest && authority.contains("%") { return .Credentials }
     if is_url_field && (scheme is "http" | "https" | "ws" | "wss" | "rtsp" | "rtsps") {
-        if !url.contains("://") || authority.is_empty() { return .Credentials }
+        if !url.contains("://") || raw_auth_empty || authority.is_empty() { return .Credentials }
     }
     if scheme == "srt" {
         if !url.contains("://") { return .Credentials }
@@ -555,12 +1015,12 @@ priv fn url_has_credentials(url: str, in_source: bool, is_url_field: bool) -> Cr
         if !url.contains("://") { return .Credentials }
         if frag.is_some() { return .Credentials }
         if query is .Some(q) && rtmp_query_has_credentials(q) { return .Credentials }
-        return path_has_secret_segment(path, true)
+        return path_has_secret_segment_depth(path, true, depth, mut budget)
     }
-    let hit = path_has_secret_segment(path, false)
+    let hit = path_has_secret_segment_depth(path, false, depth, mut budget)
     if hit != .None { return hit }
-    if query is .Some(q) && params_have_credentials(q) { return .Credentials }
-    if frag is .Some(f) && fragment_has_credentials(f) { return .Credentials }
+    if query is .Some(q) && params_have_credentials_depth(q, depth, mut budget) { return .Credentials }
+    if frag is .Some(f) && fragment_has_credentials_depth(f, depth, mut budget) { return .Credentials }
     .None
 }
 
@@ -569,21 +1029,26 @@ priv fn string_has_url_credentials(raw: str, is_url_field: bool, in_stream: bool
     if trimmed.is_empty() { return .None }
     if in_stream && looks_like_secret_value(trimmed) { return .Credentials }
     let hit = CredHit.None
+    let checked_whole = false
     if is_url_field || !has_control_or_ws(trimmed) {
+        let budget = UrlScanBudget.new()
         if (try std.text.split_once(trimmed, "://")) is .Ok(parts) && valid_scheme(parts.before) {
-            hit = merge_hit(hit, url_has_credentials(trimmed, in_source, is_url_field))
+            hit = merge_hit(hit, url_has_credentials_depth(trimmed, in_source, is_url_field, 0, mut budget))
             if hit == .Credentials { return .Credentials }
+            checked_whole = true
         } else if is_url_field {
             if trimmed.starts_with("//") {
-                hit = merge_hit(hit, url_has_credentials(trimmed, in_source, true))
+                hit = merge_hit(hit, url_has_credentials_depth(trimmed, in_source, true, 0, mut budget))
                 if hit == .Credentials { return .Credentials }
+                checked_whole = true
             } else if (try std.text.split_once(trimmed, ":")) is .Ok(parts) && parts.before.len() >= 2 && valid_scheme(parts.before) {
-                hit = merge_hit(hit, url_has_credentials(trimmed, in_source, true))
+                hit = merge_hit(hit, url_has_credentials_depth(trimmed, in_source, true, 0, mut budget))
                 if hit == .Credentials { return .Credentials }
+                checked_whole = true
             }
         }
     }
-    if !raw.contains("://") { return hit }
+    if checked_whole || !raw.contains("://") { return hit }
     let i = 0u64
     let n = raw.len()
     while i < n {
@@ -611,7 +1076,8 @@ priv fn string_has_url_credentials(raw: str, is_url_field: bool, in_stream: bool
             while trim_end > found + 3 && (raw.byte(trim_end - 1) == ',' || raw.byte(trim_end - 1) == '}') {
                 trim_end -= 1
             }
-            hit = merge_hit(hit, url_has_credentials(raw[s..trim_end].clone(), in_source, false))
+            let url_budget = UrlScanBudget.new()
+            hit = merge_hit(hit, url_has_credentials_depth(raw[s..trim_end].clone(), in_source, false, 0, mut url_budget))
             if hit == .Credentials { return .Credentials }
             i = end
         } else {
@@ -879,7 +1345,7 @@ test "client remote policy normalizes URLs and catches stream, SRT, browser and 
         "{\"patch\":{\"stream\":{\"server\":\"srt://127.0.0.1:9000?latency=75;passphrase=example\"}}}",
         "{\"patch\":{\"stream\":{\"server\":\"rtmps://user:pass@example.invalid/app\"}}}",
         "{\"patch\":{\"stream\":{\"server\":\"rtmp://host.example/app?region=us;token=example\"}}}",
-        "{\"patch\":{\"stream\":{\"server\":\"rtmp://host.example/app/\u{6c}ive_12345678_abcdefABCDEF\"}}}",
+        "{\"patch\":{\"stream\":{\"server\":\"rtmp://host.example/app/live\u{5f}12345678\u{5f}abcdefABCDEF\"}}}",
         "{\"patch\":{\"stream\":{\"server\":\"rtmp:127.0.0.1/app?token=example\"}}}",
         "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"http://user:example@127.0.0.1:9/\"}]}}",
         "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\" http://user:O'Brien@127.0.0.1:9/\"}]}}",
@@ -895,8 +1361,8 @@ test "client remote policy normalizes URLs and catches stream, SRT, browser and 
         "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"http://127.0.0.1:9/overlay#access_token=example\"}]}}",
         "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"https://overlay.test/#/chat?secret=example\"}]}}",
         "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"//user:example@127.0.0.1:9/\"}]}}",
-        "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"http://127.0.0.1:8080/live_12345678_abcdefABCDEF\"}]}}",
-        "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"http://localhost:3000/o?x=live_12345678_abcdefABCDEF\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"http://127.0.0.1:8080/live\u{5f}12345678\u{5f}abcdefABCDEF\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"http://localhost:3000/o?x=live\u{5f}12345678\u{5f}abcdefABCDEF\"}]}}",
         "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"http://localhost:3000/o?x=Basic%20dXNlcjpzZWNyZXQ=\"}]}}",
         "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"http://localhost:3000/o?x=Bearer%20tok123\"}]}}",
         "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"http://localhost:3000/o?x=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig\"}]}}",
@@ -921,4 +1387,164 @@ test "client remote policy normalizes URLs and catches stream, SRT, browser and 
         assert msg.contains("extra path after the app name")
     }
     assert remote_call_denied("import_obs", "{\"collection\":\"{\\\"stream\\\":{\\\"password\\\":\\\"example\\\"}}\"}").is_some()
+}
+
+@budget(max_steps: 50_000_000)
+priv fn bounded_policy_scan(raw: str) -> bool {
+    let budget = UrlScanBudget.new()
+    url_has_credentials_depth(raw, false, true, 0, mut budget) != .None
+}
+
+test "client remote policy catches nested URLs, fragments, authorities, and depth or work limits" {
+    for url in [
+        "http://127.0.0.1:9/?src=http://127.0.0.1:9/?access_token=example",
+        "http://127.0.0.1:9/?src=http%3A%2F%2F127.0.0.1%3A9%2F%3Faccess_token%3Dexample",
+        "http://127.0.0.1:9/?src=http://user:example@127.0.0.1:9/",
+        "http://127.0.0.1:9/?src=http%3A%2F%2Fuser%3Aexample%40127.0.0.1%3A9%2F",
+        "http://127.0.0.1:9/?src=//user:example@127.0.0.1:9/",
+        "http://127.0.0.1:9/?src=%2F%2Fuser%3Aexample%40127.0.0.1%3A9%2F",
+        "http://127.0.0.1:9/?src=https:///user:example@127.0.0.1:9/",
+        "http://127.0.0.1:9/?next=http%3A//user:example@127.0.0.1:9/?a=1",
+        "http://127.0.0.1:9/?src=/overlay?access_token=example",
+        "http://127.0.0.1:9/?next=%2Fend%3Faccess_token%3Dexample",
+        "http://127.0.0.1:9/?next=%2Fend%23access_token%3Dexample",
+        "http://127.0.0.1:9/?next=%2Fend%3Ftab%3D1%23access_token%3Dexample",
+        "http://127.0.0.1:9/?next=%252Fend%2523access_token%253Dexample",
+        "http://127.0.0.1:9/?next=%25252525252Fend%252525252523tab%25252525253D1",
+        "http://127.0.0.1:9/?next=/one?next=/two?next=/end?access_token=example",
+        "http://127.0.0.1:9/?next=/1?next=/2?next=/3?next=/4?next=/5?theme=dark",
+        "http://127.0.0.1:9/#access_token=abc/def&token_type=Bearer&refresh_token=example",
+        "http://127.0.0.1:9/#access_token=[redacted]&token_type=[redacted]&refresh_token=example",
+        "http://127.0.0.1:9/#state=a/b&refresh_token=example",
+        "http://127.0.0.1:9/#/cb/key=example",
+        "http://127.0.0.1:9/#/cb/a=1/token=example",
+        "http://127.0.0.1:9/#next=/end#access_token=example",
+        "http://127.0.0.1:9/#next=%2Fend%23access_token%3Dexample",
+        "http://127.0.0.1:9/#//user:example@127.0.0.1:9/",
+        "http://127.0.0.1:9/proxy/http://user:example@127.0.0.1:9/",
+        "http://127.0.0.1:9/proxy/http%3A%2F%2Fuser%3Aexample%40127.0.0.1%3A9%2F",
+        "http://127.0.0.1:9/proxy/%2Fend%23access_token%3Dexample",
+        "http://127.0.0.1:9/v1/token=example",
+        "http://127.0.0.1:9/a;password=example",
+        "http://127.0.0.1:9/?a=1,token=example",
+        "http://127.0.0.1:9/?http://user:example@127.0.0.1:9/",
+        "http://127.0.0.1:9/?access+token=example",
+        "http://127.0.0.1:9/?next=http://127.0.0.1:9/?access_token=\u{1f34a}example",
+        "http://127.0.0.1:9/?src=rtsp%3A%2F%2Fadmin%3Apa%23example%4010.0.0.5%2F1",
+        "http://127.0.0.1:9/?src=rtsp%3A%2F%2Fadmin%3Apa%3Fexample%4010.0.0.5%2F1",
+        "http://127.0.0.1:9/?src=rtsp%3A%2F%2Fadmin%3Apa%2Fexample%4010.0.0.5%2F1",
+        "http://127.0.0.1:9/?src=rtsp%3A%2F%2Fadmin%3Apa%23example%254010.0.0.5%2F1",
+        "http://127.0.0.1:9/?cams=rtsp%3A%2F%2F10.0.0.5%3A554%2Crtsp%3A%2F%2Fadmin%3Aexample%4010.0.0.6%3A554%2F1",
+        "http://127.0.0.1:9/?cams=http://cam1,http://admin:example@cam2/",
+        "http://127.0.0.1:9/?cams=http://cam1,http://admin:pa%23example@cam2/",
+        "http://127.0.0.1:9/#returnTo=/invite/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig",
+        "http://127.0.0.1:9/#/view/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig&tab=1",
+        "http://127.0.0.1:9/?next=/invite/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig",
+        "http://127.0.0.1:9/?next=%2Finvite%2FeyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig",
+        "http://127.0.0.1:9/#/chat;key=example",
+        "http://127.0.0.1:9/#/chat,key=example",
+        "http://127.0.0.1:9/?u=https://u:example%40host/",
+        "http://127.0.0.1:9/?api_%09key=example",
+        "http://127.0.0.1:9/?next=/x;y?sig=example",
+        "http://127.0.0.1:9/?next=/end%3Fkey=example",
+        "http://127.0.0.1:9/?next=/end%23key=example",
+        "http://127.0.0.1:9/?next=/end%253Fkey=example",
+        "http://127.0.0.1:9/?next=http://127.0.0.1:9/end%3Fkey=example",
+        "http://127.0.0.1:9/?next=http://127.0.0.1:9/end%23key=example",
+        "http://127.0.0.1:9/?next=/return?pwd=example%23notes,asset=%2Fpreview%3Fkey%3DSECOND",
+        "http://127.0.0.1:9/#/invite/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig;tab=1",
+        "http://127.0.0.1:9/#/invite/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig,tab=1",
+        "http://127.0.0.1:9/#/invite/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig,key=[redacted]",
+        "https://h/preview-live\u{5f}12345678\u{5f}example0123456789",
+        "http://127.0.0.1:9/?src=https://h/preview-live\u{5f}12345678\u{5f}example0123456789",
+        "http://127.0.0.1:9/?key%00ignored=example",
+        "http://127.0.0.1:9/?key%2500ignored=example",
+    ] {
+        let patch = "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"$url\"}]}}"
+        assert remote_call_denied("plan", patch).is_some()
+        assert remote_call_denied("apply", patch).is_some()
+    }
+    for ok_url in [
+        "http://127.0.0.1:9/?title=public",
+        "http://127.0.0.1:9/#section1",
+        "http://127.0.0.1:9/#/dashboard/settings",
+        "http://127.0.0.1:9/#/chat?lang=en&tab=2",
+        "http://127.0.0.1:9/?next=%2Fend%3Ftab%3D2",
+        "http://127.0.0.1:9/?next=%2Fend%23section1",
+        "http://127.0.0.1:9/?next=%2Fend%23%2Fchat%3Flang%3Den",
+        "http://127.0.0.1:9/?next=https%3A%2F%2Fexample.com%2Fsearch%3Fq%3Dhello%20world",
+        "http://127.0.0.1:9/?next=http://127.0.0.1:9/page?theme=dark",
+        "http://127.0.0.1:9/?email=alice@example.com&note=100%25%20off&city=caf%C3%A9",
+        "http://127.0.0.1:9/?cursor=YWJjZA==&tags=a,b,c",
+        "http://127.0.0.1:9/?src=http://127.0.0.1:9/?access_token=[redacted]",
+        "http://127.0.0.1:9/?src=http://127.0.0.1:9/?access_token=%5Bredacted%5D",
+        "http://127.0.0.1:9/?src=[private]",
+        "http://127.0.0.1:9/?src=[redacted]",
+        "http://127.0.0.1:9/?next=/1?next=/2?next=/3?next=/4?next=[redacted]",
+        "http://127.0.0.1:9/?next=/1?next=/2?next=/3?next=/4?next=%5Bredacted%5D",
+        "http://127.0.0.1:9/#access_token=[redacted]&token_type=[redacted]&refresh_token=[redacted]",
+        "http://127.0.0.1:9/#/cb/key=[redacted]",
+        "http://127.0.0.1:9/?a=1,token=[redacted]",
+        "http://127.0.0.1:9/?next=http%3A%2F%2F127.0.0.1%3A9%2F%3Faccess_token%3D%5Bredacted%5D",
+        "http://127.0.0.1:9/?next=http://127.0.0.1:9/?x=b12345\u{1f34a}",
+        "http://127.0.0.1:9/proxy/https%3A%2F%2Fexample.com%2Fpage",
+        "http://127.0.0.1:9/?title=Caf%C3%A9%20%3D%20open",
+        "http://127.0.0.1:9/?text=100%25%3Dall",
+        "http://127.0.0.1:9/?next=%2Fa%3Fcaf%C3%A9%3D1",
+        "http://127.0.0.1:9/?next=%2Fa%3Fcaf%25C3%25A9%3D1",
+        "http://[::1]:8080/?email=alice@example.com",
+        "http://[::1]/?email=alice@example.com",
+        "http://127.0.0.1:9/?cams=http://cam1,http://cam2/",
+        "http://127.0.0.1:9/?cams=rtsp://10.0.0.5:554,rtsp://10.0.0.6:554/1",
+        "http://127.0.0.1:9/?cams=http://cam1,[redacted]",
+        "http://127.0.0.1:9/#/chat;key=[redacted]",
+        "http://127.0.0.1:9/#/chat,key=[redacted]",
+        "http://127.0.0.1:9/#[redacted]&tab=1",
+        "http://127.0.0.1:9/?next=/x;y?sig=[redacted]",
+        "http://127.0.0.1:9/?access_token=[redacted];next=/a?b=1",
+        "file:///Users/me/My%20Overlays/index.html?theme=dark",
+    ] {
+        let patch = "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"$ok_url\"}]}}"
+        assert remote_call_denied("plan", patch).is_none()
+        assert remote_call_denied("apply", patch).is_none()
+    }
+    let nested_urls = "https://a?b=1&".repeat(4681)
+    assert bounded_policy_scan(nested_urls)
+    let many_params = "https://a?${"x=1&".repeat(2048)}y=2"
+    assert bounded_policy_scan(many_params)
+    let malformed_big = "https://a/${"://".repeat(1000)}${"a".repeat(200_000)}"
+    assert bounded_policy_scan(malformed_big)
+    let malformed_mid = "https://a/${"://".repeat(1000)}${"a".repeat(60_000)}"
+    assert bounded_policy_scan(malformed_mid)
+    let long_prefix_key = "token_${"x".repeat(144)}"
+    let long_prefix_patch = "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"http://127.0.0.1:9/?${long_prefix_key}=example\"}]}}"
+    assert remote_call_denied("plan", long_prefix_patch).is_some()
+
+    // Long padded base64 overlay settings stay allowed; long keys ending in a credential name stay refused.
+    let b64_cfg = "eyJ0aGVtZSI6ImRhcmsiLCJmb250IjoiSW50ZXIiLCJzaXplIjoyNCwiY29sb3IiOiIjZmZmZmZmIiwiYmciOiIjMDAwMDAwIiwicGFkZGluZyI6MTYsIm1hcmdpbiI6OCwicmFkaXVzIjo0LCJzaG93QmFkZ2VzIjp0cnVlLCJsaW1pdCI6NTB9"
+    for cfg_url in [
+        "https://overlay.example/chat?config=${b64_cfg}AA==",
+        "https://overlay.example/chat?config=${b64_cfg}AAA=",
+        "https://overlay.example/chat#config=${b64_cfg}AA==",
+    ] {
+        let patch = "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"$cfg_url\"}]}}"
+        assert remote_call_denied("plan", patch).is_none()
+    }
+    let long_utf8_key = "${"\u{1f34a}".repeat(40)}_access_token"
+    let long_key_patch = "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"http://127.0.0.1:9/?${long_utf8_key}=example\"}]}}"
+    assert remote_call_denied("plan", long_key_patch).is_some()
+    let long_utf8_ok = "${"\u{1f34a}".repeat(40)}_label"
+    let long_ok_patch = "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"http://127.0.0.1:9/?${long_utf8_ok}=hello\"}]}}"
+    assert remote_call_denied("plan", long_ok_patch).is_none()
+
+    // Many non-overlapping top-level links in one string (e.g. web-font CSS) each get their own budget.
+    let css = std.text.with_capacity(100_000)
+    for idx in 0u64..1200 {
+        css.push("@font-face{src:url(https://fonts.example/s/noto/v52/slice_${idx}.woff2)} ")
+    }
+    let css_patch = "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"css\":\"$css\"}]}}"
+    assert remote_call_denied("plan", css_patch).is_none()
+    let css_bad = "${css}@font-face{src:url(https://fonts.example/s/noto/v52/x.woff2?token=example)}"
+    let css_bad_patch = "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"css\":\"$css_bad\"}]}}"
+    assert remote_call_denied("plan", css_bad_patch).is_some()
 }
