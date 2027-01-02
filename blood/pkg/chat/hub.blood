@@ -13,12 +13,16 @@ priv struct Slot { priv event: Option<Event>, priv size: u64 }
 /// Share one producer. Cursors belong to readers, so idle readers hold no memory here.
 pub struct Hub {
     priv capacity: u64, priv slots: Vec<Slot>, priv last: u64, priv floor: u64, priv bytes: u64,
-    priv recent: Vec<str>, priv recent_set: std.BTreeSet<str>, priv next_id: u64, priv pin: Option<Message>,
+    priv live_chats: u64, priv last_removal: u64,
+    priv recent_seq: std.BTreeMap<str, u64>, priv recent_order: std.BTreeMap<u64, str>,
+    priv recent_tick: u64, priv pin: Option<Message>,
 }
 
 pub fn Hub.new(capacity: u64) -> Hub {
     Hub { capacity: std.num.clamp(capacity, 1, 10000), slots: [], last: 0, floor: 0, bytes: 0,
-          recent: [], recent_set: std.BTreeSet.new<str>(), next_id: 0, pin: .None }
+          live_chats: 0, last_removal: 0,
+          recent_seq: std.BTreeMap.new<str, u64>(), recent_order: std.BTreeMap.new<u64, str>(),
+          recent_tick: 0, pin: .None }
 }
 
 priv fn recent_key(site: Site, id: str) -> str {
@@ -31,15 +35,37 @@ priv fn recent_key(site: Site, id: str) -> str {
     }
 }
 
+priv fn compact_recent(mut h: Hub) {
+    let next_seq = std.BTreeMap.new<str, u64>()
+    let next_order = std.BTreeMap.new<u64, str>()
+    let tick = 0u64
+    while h.recent_order.pop_first() is .Some((_, key)) {
+        tick += 1
+        next_seq.insert(key.clone(), tick)
+        next_order.insert(tick, key)
+    }
+    h.recent_seq = next_seq
+    h.recent_order = next_order
+    h.recent_tick = tick
+}
+
+priv fn insert_recent(mut h: Hub, move key: str) {
+    if h.recent_seq.len() >= h.capacity {
+        if h.recent_order.pop_first() is .Some((_, evicted)) {
+            let _ = h.recent_seq.remove(evicted)
+        }
+    }
+    if h.recent_tick == std.u64.MAX { compact_recent(mut h) }
+    h.recent_tick += 1
+    h.recent_seq.insert(key.clone(), h.recent_tick)
+    h.recent_order.insert(h.recent_tick, key)
+}
+
 priv fn remember(mut h: Hub, site: Site, id: str) -> bool {
     if id.is_empty() { return true }
     let key = recent_key(site, id)
-    if !h.recent_set.insert(key.clone()) { return false }
-    if h.recent.len() < h.capacity { h.recent.push(key) } else {
-        let evicted = std.mem.replace(mut h.recent[h.next_id], key)
-        let _ = h.recent_set.remove(evicted)
-        h.next_id = (h.next_id + 1) % h.capacity
-    }
+    if h.recent_seq.contains(key) { return false }
+    insert_recent(mut h, move key)
     true
 }
 
@@ -62,13 +88,31 @@ priv fn redact(move m: Message, removal: Event) -> Option<Message> {
     .Some(m)
 }
 
+priv fn needs_redact(m: Message, removal: Event) -> bool {
+    let r = removal.header()
+    if r.site != m.site || r.channel != m.channel || r.seq <= m.seq { return false }
+    match removal {
+        .Delete { message_id, .. } =>
+            m.id == message_id || (m.reply is .Some(v) && v.parent_id == message_id),
+        .Clear { user_id, .. } =>
+            user_id.is_none() || (user_id is .Some(id) && id == m.author.id) || m.reply.is_some(),
+        _ => false,
+    }
+}
+
 priv fn moderate(mut h: Hub, e: Event) {
-    if h.pin.take() is .Some(m) { h.pin = redact(move m, e) }
-    for i in 0..h.slots.len() {
-        if h.slots[i].event is .Some(.Chat(_)) {
+    if h.pin is .Some(pm) && needs_redact(pm, e) {
+        if h.pin.take() is .Some(m) { h.pin = redact(move m, e) }
+    }
+    if h.live_chats == 0 { return }
+    let n = h.floor
+    while n < h.last && h.live_chats > 0 {
+        let i = n % h.capacity
+        n += 1
+        if h.slots[i].event is .Some(.Chat(cur)) && needs_redact(cur, e) {
             let .Some(.Chat(m)) = h.slots[i].event.take() else { continue }
             if redact(move m, e) is .Some(kept) { h.slots[i].event = .Some(.Chat(kept)) }
-            else { h.bytes -= h.slots[i].size; h.slots[i].size = 0 }
+            else { h.bytes -= h.slots[i].size; h.slots[i].size = 0; h.live_chats -= 1 }
         }
     }
 }
@@ -91,6 +135,7 @@ priv fn find_message(h: Hub, id: str, room: Option<Header>) -> Option<Message> {
 // Walk backwards only as far as a newer copy of the parent or a removal.
 priv fn guard_quote(h: Hub, move event: Event) -> Event {
     let m = match move event { .Chat(msg) => msg, other => return other }
+    if h.last_removal <= h.floor { return .Chat(m) }
     if m.reply is .Some(r) {
         let n = h.last
         while n > h.floor {
@@ -126,9 +171,12 @@ pub fn Hub.push(mut h: Hub, incoming: Event) -> Option<u64> {
         .Clear { .. } => moderate(mut h, e),
         _ => {},
     }
+    let is_chat = e is .Chat(_)
+    let is_removal = e is .Delete { .. } | .Clear { .. }
     let size = to_json(e).len()
     while h.floor < h.last && (h.last - h.floor == h.capacity || h.bytes + size > 16777216) {
         let i = h.floor % h.capacity
+        if h.slots[i].event is .Some(.Chat(_)) { h.live_chats -= 1 }
         h.bytes -= h.slots[i].size
         h.slots[i] = Slot { size: 0, event: .None }
         h.floor += 1
@@ -136,6 +184,8 @@ pub fn Hub.push(mut h: Hub, incoming: Event) -> Option<u64> {
     let slot = Slot { event: .Some(e), size }
     let i = h.last % h.capacity
     if i == h.slots.len() { h.slots.push(slot) } else { h.slots[i] = slot }
+    if is_chat { h.live_chats += 1 }
+    if is_removal { h.last_removal = seq }
     h.bytes += size
     h.last = seq
     .Some(seq)
@@ -160,32 +210,48 @@ pub fn Hub.apply_removal(mut h: Hub, incoming: Event) -> bool {
 /// evicted immediately.
 pub fn Hub.tombstone(mut h: Hub, site: Site, id: str) {
     if id.is_empty() { return }
-    if remember(mut h, site, id) { return }
     let key = recent_key(site, id)
-    let .Some(pos) = (h.recent.find_index { k => k == key }) else { return }
-    let len = h.recent.len()
-    let newest = if len < h.capacity { len - 1 } else { (h.next_id + h.capacity - 1) % h.capacity }
-    if pos == newest { return }
-    let cur = pos
-    while cur != newest {
-        let nxt = (cur + 1) % len
-        h.recent[cur] = std.mem.replace(mut h.recent[nxt], "")
-        cur = nxt
+    if h.recent_seq.get_cloned(key) is .Some(old) {
+        if old == h.recent_tick { return }
+        let _ = h.recent_order.remove(old)
+        if h.recent_tick == std.u64.MAX { compact_recent(mut h) }
+        h.recent_tick += 1
+        h.recent_seq.insert(key.clone(), h.recent_tick)
+        h.recent_order.insert(h.recent_tick, key)
+        return
     }
-    h.recent[newest] = key
+    insert_recent(mut h, move key)
 }
 
-/// Append distinct non-empty IDs of buffered or pinned messages matching a Clear.
-pub fn Hub.matching_clear_ids(h: Hub, site: Site, channel: str, user_id: Option<str>, mut out: Vec<str>) {
+/// Append non-empty IDs of buffered or pinned messages matching a Clear in
+/// oldest-to-newest order (pinned copy last) without deduplicating against `out`.
+pub fn Hub.append_clear_ids(h: Hub, site: Site, channel: str, user_id: Option<str>, mut out: Vec<str>) {
+    if h.live_chats > 0 {
+        let n = h.floor
+        while n < h.last {
+            if h.slots[n % h.capacity].event is .Some(.Chat(m)) &&
+                m.site == site && m.channel == channel && !m.id.is_empty() &&
+                (user_id.is_none() || user_id is .Some(uid) && uid == m.author.id) {
+                out.push(m.id.clone())
+            }
+            n += 1
+        }
+    }
     if h.pin is .Some(m) && m.site == site && m.channel == channel && !m.id.is_empty() &&
         (user_id.is_none() || user_id is .Some(uid) && uid == m.author.id) {
-        if !out.contains(m.id) { out.push(m.id.clone()) }
+        out.push(m.id.clone())
     }
-    for i in 0..h.slots.len() {
-        if h.slots[i].event is .Some(.Chat(m)) && m.site == site && m.channel == channel && !m.id.is_empty() &&
-            (user_id.is_none() || user_id is .Some(uid) && uid == m.author.id) {
-            if !out.contains(m.id) { out.push(m.id.clone()) }
-        }
+}
+
+/// Append distinct non-empty IDs of buffered or pinned messages matching a Clear,
+/// oldest buffered entries first and any matching pin last.
+pub fn Hub.matching_clear_ids(h: Hub, site: Site, channel: str, user_id: Option<str>, mut out: Vec<str>) {
+    let seen = std.BTreeSet.new<str>()
+    for id in out { let _ = seen.insert(id.clone()) }
+    let raw: Vec<str> = []
+    h.append_clear_ids(site, channel, user_id, mut raw)
+    for id in raw {
+        if seen.insert(id.clone()) { out.push(id.clone()) }
     }
 }
 
@@ -425,4 +491,32 @@ test "find and pin_in disambiguate identical message ids across sites" {
     small.tombstone(.Twitch, "a")
     assert small.push(.Chat(Message { id: "d", site: .Twitch, channel: "ada", author: Author { id: "u4", display_name: "D" }, text: "d" })).is_some()
     assert small.push(.Chat(Message { id: "a", site: .Twitch, channel: "ada", author: Author { id: "u1", display_name: "A" }, text: "dup2" })).is_none()
+}
+
+test "clear id collection is ordered oldest-first and handles full-ring refreshes" {
+    let h = Hub.new(10000)
+    for i in 0..10000 {
+        let uid = if i % 2 == 0 { "u0" } else { "u1" }
+        let _ = h.push(.Chat(Message { id: "m$i", site: .Twitch, channel: "ada",
+            author: Author { id: uid, display_name: "U" }, text: "hi" }))
+    }
+    let user_ids: Vec<str> = []
+    h.matching_clear_ids(.Twitch, "ada", .Some("u0"), mut user_ids)
+    assert user_ids.len() == 5000 && user_ids[0] == "m0" && user_ids[4999] == "m9998"
+    // Refreshing all 5000 cleared user IDs keeps them newer than the untouched entries.
+    for id in user_ids { h.tombstone(.Twitch, id) }
+    assert h.apply_removal(.Clear { seq: 0, site: .Twitch, channel: "ada", user_id: .Some("u0"), ts_ms: 1 })
+    assert h.push(.Chat(Message { id: "fresh", site: .Twitch, channel: "ada",
+        author: Author { id: "u2", display_name: "U" }, text: "new" })).is_some()
+    // "m1" (oldest untouched) was evicted, while refreshed "m0" remains blocked.
+    assert h.push(.Chat(Message { id: "m0", site: .Twitch, channel: "ada",
+        author: Author { id: "u0", display_name: "U" }, text: "dup" })).is_none()
+    let all_ids: Vec<str> = []
+    h.matching_clear_ids(.Twitch, "ada", .None, mut all_ids)
+    assert all_ids.len() == 5001 && all_ids[0] == "m1" && all_ids[5000] == "fresh"
+    // Duplicate calls keep output distinct.
+    h.matching_clear_ids(.Twitch, "ada", .None, mut all_ids)
+    assert all_ids.len() == 5001
+    assert h.apply_removal(.Clear { seq: 0, site: .Twitch, channel: "ada", user_id: .None, ts_ms: 2 })
+    assert !h.apply_removal(.Clear { seq: 0, site: .Twitch, channel: "ada", user_id: .None, ts_ms: 3 })
 }
