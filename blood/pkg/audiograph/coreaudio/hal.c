@@ -132,7 +132,7 @@ static OSStatus io(AudioObjectID device, const AudioTimeStamp *now, const AudioB
 }
 
 typedef struct {
-    uint32_t channels, rate, transport, input, preferred, hfp, pid, playing, rate_count;
+    uint32_t channels, rate, transport, input, preferred, hfp, pid, playing, rate_count, device_screen;
     uint32_t rates[16];
     char uid[512], name[512], bundle_id[512], model[256], manufacturer[256], channel_names[1024];
 } Device;
@@ -303,6 +303,12 @@ extern int32_t blood_ca_tap_open(const uint8_t *uid, size_t len, bool system,
                                  AudioObjectID *device, uint32_t *tap_rate_out,
                                  void **tap_handle, const _Atomic int32_t **broken_ptr);
 extern void blood_ca_tap_close(void *tap_handle);
+extern size_t blood_ca_list_muxed(Device *dst, size_t capacity, size_t used);
+extern int32_t blood_ca_muxed_open(const uint8_t *uid, size_t len, uint32_t first, uint32_t second,
+                                   bool stereo, bool implicit_stereo, void **out_handle);
+extern void blood_ca_muxed_close(void *handle);
+extern int32_t blood_ca_muxed_read(void *handle, float *dst, int64_t *pts);
+extern int32_t blood_ca_muxed_stats(void *handle, uint64_t *xruns, uint64_t *frames, uint32_t *rate);
 
 uint64_t blood_ca_list(Device *dst, size_t capacity) {
     size_t n, used = 0;
@@ -314,6 +320,7 @@ uint64_t blood_ca_list(Device *dst, size_t capacity) {
         used++;
     }
     free(v);
+    used = blood_ca_list_muxed(dst, capacity, used);
     used = blood_ca_list_apps(dst, capacity, used);
     return used;
 }
@@ -323,6 +330,7 @@ typedef struct {
     AudioObjectID id, stream_id;
     uint32_t open_nominal_rate;
     void *tap_handle;
+    void *muxed_handle;
     AudioDeviceIOProcID proc;
     uint32_t generation;
     _Atomic uint64_t tag;
@@ -343,8 +351,8 @@ static Slot *claim(uint64_t h) {
 }
 
 int32_t blood_ca_open(const uint8_t *uid, size_t len, uint32_t first, uint32_t second,
-                      bool stereo, bool input, const uint8_t *exclude, size_t exclude_len,
-                      uint64_t *handle) {
+                      bool stereo, bool implicit_stereo, bool input, const uint8_t *exclude,
+                      size_t exclude_len, uint64_t *handle) {
     *handle = 0;
     if (len > 511) return CA_INVALID;
     bool system = input && len == 7 && !memcmp(uid, "system:", 7);
@@ -376,7 +384,38 @@ int32_t blood_ca_open(const uint8_t *uid, size_t len, uint32_t first, uint32_t s
                 (len ? (strlen(d.uid) == len && !memcmp(uid, d.uid, len)) : d.preferred)) { id = v[i]; break; }
         }
         free(v);
-        if (!id) return CA_DEVICE;
+        if (!id) {
+            if (input && len > 0) {
+                void *muxed = NULL;
+                int32_t mrc = blood_ca_muxed_open(uid, len, first, second, stereo, implicit_stereo, &muxed);
+                if (mrc != CA_OK) return mrc;
+                uint64_t mh = 0;
+                os_unfair_lock_lock(&control);
+                for (uint32_t i = 0; i < SLOTS; i++) {
+                    Slot *s = &slots[i];
+                    if (s->proc || s->muxed_handle || s->generation == INT32_MAX) continue;
+                    memset(&s->endpoint, 0, sizeof(s->endpoint));
+                    s->endpoint.input = true;
+                    s->endpoint.stereo = stereo;
+                    s->id = kAudioObjectUnknown;
+                    s->stream_id = kAudioObjectUnknown;
+                    s->open_nominal_rate = 48000;
+                    s->tap_handle = NULL;
+                    s->muxed_handle = muxed;
+                    mh = ((uint64_t)++s->generation << 32) | (i + 1);
+                    atomic_store(&s->tag, mh);
+                    break;
+                }
+                os_unfair_lock_unlock(&control);
+                if (!mh) {
+                    blood_ca_muxed_close(muxed);
+                    return CA_CAPACITY;
+                }
+                *handle = mh;
+                return CA_OK;
+            }
+            return CA_DEVICE;
+        }
         open_nominal = d.rate;
         rate = d.rate;
     }
@@ -397,7 +436,7 @@ int32_t blood_ca_open(const uint8_t *uid, size_t len, uint32_t first, uint32_t s
     os_unfair_lock_lock(&control);
     for (uint32_t i = 0; i < SLOTS; i++) {
         Slot *s = &slots[i];
-        if (s->proc || s->generation == INT32_MAX) continue;
+        if (s->proc || s->muxed_handle || s->generation == INT32_MAX) continue;
         s->id = id;
         s->stream_id = stream_id;
         s->open_nominal_rate = open_nominal;
@@ -466,23 +505,30 @@ void blood_ca_close(uint64_t h) {
     uint32_t i = (uint32_t)h;
     if (!i || i > SLOTS || (h & BUSY)) return;
     void *tap_handle = NULL;
+    void *muxed_handle = NULL;
     Block *ring_data = NULL;
     os_unfair_lock_lock(&control);
     Slot *s = &slots[i-1];
     for (;;) {
         uint64_t expect = h;
         if (atomic_compare_exchange_strong(&s->tag, &expect, 0)) {
-            AudioDeviceStop(s->id, s->proc);
-            if (!AudioDeviceDestroyIOProcID(s->id, s->proc)) {
-                s->proc = NULL;
-                s->stream_id = kAudioObjectUnknown;
+            if (s->muxed_handle) {
+                muxed_handle = s->muxed_handle;
+                s->muxed_handle = NULL;
                 s->open_nominal_rate = 0;
-                s->endpoint.tap_broken = NULL;
-                ring_data = s->endpoint.ring.data;
-                s->endpoint.ring.data = NULL;
-                s->endpoint.ring.depth = 0;
-                tap_handle = s->tap_handle;
-                s->tap_handle = NULL;
+            } else {
+                AudioDeviceStop(s->id, s->proc);
+                if (!AudioDeviceDestroyIOProcID(s->id, s->proc)) {
+                    s->proc = NULL;
+                    s->stream_id = kAudioObjectUnknown;
+                    s->open_nominal_rate = 0;
+                    s->endpoint.tap_broken = NULL;
+                    ring_data = s->endpoint.ring.data;
+                    s->endpoint.ring.data = NULL;
+                    s->endpoint.ring.depth = 0;
+                    tap_handle = s->tap_handle;
+                    s->tap_handle = NULL;
+                }
             }
             break;
         }
@@ -492,17 +538,24 @@ void blood_ca_close(uint64_t h) {
     os_unfair_lock_unlock(&control);
     free(ring_data);
     if (tap_handle) blood_ca_tap_close(tap_handle);
+    if (muxed_handle) blood_ca_muxed_close(muxed_handle);
 }
 
 int32_t blood_ca_read(uint64_t h, float *dst, size_t n, int64_t *pts) {
     if (n != 2*Q) return CA_STALE;
     Slot *s = claim(h);
     if (!s) return CA_STALE;
-    int32_t broken = s->endpoint.tap_broken ? atomic_load_explicit(s->endpoint.tap_broken, memory_order_acquire) : 0;
-    Block b;
-    int32_t rc = broken ? broken : (s->endpoint.input ? blood_ca_ring_pop(&s->endpoint.ring, &b) : CA_STALE);
-    if (rc > 0) { memcpy(dst, b.pcm, sizeof(b.pcm)); *pts = b.pts; }
-    else { memset(dst, 0, sizeof(b.pcm)); *pts = 0; }
+    int32_t rc;
+    if (s->muxed_handle) {
+        rc = blood_ca_muxed_read(s->muxed_handle, dst, pts);
+        if (rc <= 0) { memset(dst, 0, 2 * Q * sizeof(float)); *pts = 0; }
+    } else {
+        int32_t broken = s->endpoint.tap_broken ? atomic_load_explicit(s->endpoint.tap_broken, memory_order_acquire) : 0;
+        Block b;
+        rc = broken ? broken : (s->endpoint.input ? blood_ca_ring_pop(&s->endpoint.ring, &b) : CA_STALE);
+        if (rc > 0) { memcpy(dst, b.pcm, sizeof(b.pcm)); *pts = b.pts; }
+        else { memset(dst, 0, sizeof(b.pcm)); *pts = 0; }
+    }
     atomic_store(&s->tag, h);
     return rc;
 }
@@ -524,6 +577,12 @@ int32_t blood_ca_write(uint64_t h, const float *src, size_t n) {
 int32_t blood_ca_stats(uint64_t h, uint64_t *xruns, uint64_t *frames, uint32_t *rate, bool *hfp) {
     Slot *s = claim(h);
     if (!s) return CA_STALE;
+    if (s->muxed_handle) {
+        int32_t mrc = blood_ca_muxed_stats(s->muxed_handle, xruns, frames, rate);
+        *hfp = false;
+        atomic_store(&s->tag, h);
+        return mrc;
+    }
     int32_t broken = s->endpoint.tap_broken ? atomic_load_explicit(s->endpoint.tap_broken, memory_order_acquire) : 0;
     *xruns = atomic_load(&s->endpoint.xruns); *frames = atomic_load(&s->endpoint.frames);
     uint32_t cur = atomic_load_explicit(&s->endpoint.rate, memory_order_relaxed);

@@ -328,6 +328,7 @@ priv struct Publish {
     start: u64, connected_by: u64 = 0, retry: u64 = 0, retry_at_us: u64 = 0, attempts: u64 = 0,
     rate: BitrateMonitor = BitrateMonitor {},
     last_live: u64 = 0, since: u64 = 0, live: bool = false, stop: bool = false, done: bool = false, idr: u64 = 0,
+    abort: bool = false, reason_code: str = "", stop_id: str = "",
 }
 priv struct StreamWait {
     client: u64, req_id_json: str, canvas: str, ids: Vec<str>, deadline: u64,
@@ -338,12 +339,13 @@ priv struct Network {
     listener: Option<SrtInput> = .None, controls: ShowInputs = ShowInputs {},
     sampled: u64 = 0, cpu_time: Option<u64> = .None, cpu: Option<f64> = .None, volume: str = "",
     viewers: Vec<ViewerLink> = [],
-    whips: u64 = 0, free: Option<u64> = .None, recording_kbps: f64 = 0.0,
+    whips: u64 = 0, free: Option<u64> = .None, recording_kbps: f64 = 0.0, pipeline_failed: bool = false,
 }
 
 priv fn clear_network(mut n: Network) {
     for dest in mut n.routes { dest.key.wipe() }
     n.routes.clear()
+    n.pipeline_failed = false
 }
 
 priv fn stream_row(st: std.json.Value, extra: std.json.Value) -> std.json.Value {
@@ -420,6 +422,10 @@ priv fn publish_row(d: Publish, fps: u32, now: u64, vod_excluded: bool) -> std.j
     if retry_in is .Some(wait) { result = assigned(result, "next_retry_in_seconds", isocast.proto.value(wait)) }
     if d.state == "live" && !d.rate.warning.is_empty() {
         result = assigned(result, "bitrate_warning", isocast.proto.string(d.rate.warning))
+    }
+    if d.state == "failed" {
+        if !d.reason_code.is_empty() { result = assigned(result, "reason_code", isocast.proto.string(d.reason_code)) }
+        if !d.stop_id.is_empty() { result = assigned(result, "stop_id", isocast.proto.string(d.stop_id)) }
     }
     if d.up is .Some(u) { return assigned(result, "tls", isocast.proto.string(u.tls_version)) }
     if d.srt_out is .Some(link) { return assigned(result, "srt", srt_stats(link.pipe, now)) }
@@ -591,6 +597,10 @@ priv fn publish_rpc(mut s: Server, caller: isocast.proto.Caller, req: isocast.pr
     control.params = .Null
     if start {
         if s.net.routes.is_empty() && s.demand.broadcast { fail wrong_state("stream: already running") }
+        if canvas != "main" {
+            let cscene = isocast.control.canvas_scene_of(s.ctl, canvas)
+            if !cscene.is_empty() { isocast.proto.check_scene_complexity(s.ctl.setup, cscene, canvas, isocast.proto.MAX_SCENE_LAYERS)? }
+        }
         let routes = choose_routes(s, canvas, only)?
         if s.net.routes.is_empty() {
             let enabled = s.ctl.setup.stream.enabled
@@ -845,7 +855,10 @@ priv fn retry_route(mut d: Publish, now: u64) needs { Host } {
         d.done = true
         d.retry = 0
         d.retry_at_us = 0
-        d.state = if d.stop { "offline" } else { "failed" }
+        let user_stop = d.stop && !d.abort
+        d.state = if user_stop { "offline" } else { "failed" }
+        if user_stop { d.reason_code = "" }
+        else if d.reason_code.is_empty() { d.reason_code = if d.stats.frames_sent > 0 { "disconnected" } else { "connect_failed" } }
         d.key.wipe()
         return
     }
@@ -873,6 +886,7 @@ priv fn route_live(mut d: Publish, now: u64) {
     d.live = true
     d.last_live = 0
     d.attempts = 0
+    d.reason_code = ""
     d.state = "live"
 }
 
@@ -911,7 +925,11 @@ priv fn pump_publish(mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut d: Publi
     if d.up.is_none() {
         if d.stop { retry_route(mut d, now); return std.u64.MAX }
         if now < d.retry || header.is_empty() { return std.u64.MAX }
-        let u = connect_publish(mut io, mut tls, d.spec, fps, header, d.key, d.vod) ?? { retry_route(mut d, now); return std.u64.MAX }
+        let u = connect_publish(mut io, mut tls, d.spec, fps, header, d.key, d.vod) ?? {
+            d.reason_code = if d.stats.frames_sent > 0 { "disconnected" } else { "connect_failed" }
+            retry_route(mut d, now)
+            return std.u64.MAX
+        }
         d.connected_by = now+10000
         u.stats = d.stats.clone()
         u.prior_bytes = d.stats.bytes_sent
@@ -946,7 +964,11 @@ priv fn pump_publish(mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut d: Publi
     }
     if done {
         reactor.Reactor.close_handle(mut io, u.fd) ?? ()
-        if !d.stop { u.publisher.close() }
+        if !d.stop {
+            let was_live = d.stats.frames_sent > 0
+            d.reason_code = if was_live { "disconnected" } else if now >= d.connected_by { "timeout" } else if state is .Offline { "rejected" } else { "connect_failed" }
+            u.publisher.close()
+        }
         retry_route(mut d, now)
         return u.tls_slot
     }
@@ -979,6 +1001,9 @@ priv fn multistream(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>
             rate_changed = true
             s.net.routes[i].rate.changed = false
         }
+        if !was_done && s.net.routes[i].done && s.net.routes[i].state == "failed" && s.net.routes[i].stop_id.is_empty() {
+            s.net.routes[i].stop_id = next_stop_id(mut s, "stream")
+        }
         let d = s.net.routes[i]
         if !was_live && d.live { show_route_live(mut s, d, now_wall) }
         if was_state != "reconnecting" && d.state == "reconnecting" { show_route_reconnecting(mut s, d, now_wall) }
@@ -1006,7 +1031,8 @@ priv fn multistream(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>
     let stats = s.net.routes[0].stats.clone()
     if complete {
         for d in s.net.routes { show_route_ended(mut s, d, now_wall) }
-        let final = if s.demand.broadcast { isocast.control.StreamState.Failed } else { isocast.control.StreamState.Idle }
+        let any_abort = s.net.pipeline_failed || (s.net.routes.any { d => d.abort })
+        let final = if s.demand.broadcast || any_abort { isocast.control.StreamState.Failed } else { isocast.control.StreamState.Idle }
         s.demand.broadcast = false
         stats.destinations = publish_rows(s)
         clear_network(mut s.net)
@@ -1019,7 +1045,7 @@ priv fn multistream(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>
             stats.destinations = publish_rows(s)
             notify(mut s, .StreamStateChanged { state: next, stats })?
         } else { s.ctl.stream_stats = stats }
-        if s.net.stop_wait.is_none() { s.net.routes.retain { d => !(d.done && d.stop) } }
+        if s.net.stop_wait.is_none() { s.net.routes.retain { d => !(d.done && d.stop && !d.abort) } }
     }
 }
 

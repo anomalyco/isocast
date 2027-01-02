@@ -24,7 +24,14 @@ pub struct PairWindow {
 }
 impl std.Show for PairWindow { fn show(_p: Self, mut out: str) { out.push("PairWindow([redacted])") } }
 
-pub enum RemoteMsg { Toggle, Pair, CancelPair, CopyInvite, Revoke(str), Role { id: str, role: isocast.remote.Role } }
+pub struct SharedFolder { pub path: str, pub why: str = "chosen", pub read_only: bool = false }
+
+pub enum RemoteMsg {
+    Toggle, Pair, CancelPair, CopyInvite,
+    AskRevoke(str), CancelRevoke, Revoke(str),
+    Role { id: str, role: isocast.remote.Role },
+    AddFolder, RemoveFolder(str), ResetFolders,
+}
 
 pub struct Remote {
     pub enabled: bool = false
@@ -32,7 +39,17 @@ pub struct Remote {
     /// Where else it answers, past the address that's offered first.
     pub others: Vec<str> = []
     pub identity: str = ""
+    /// Full hex identity id, used to hide this computer from LAN discovery.
+    pub identity_id: str = ""
     pub devices: Vec<RemoteDevice> = []
+    /// Stable peer id waiting for inline revoke confirmation; empty when none.
+    pub confirm_revoke: str = ""
+    pub folders: Vec<SharedFolder> = []
+    pub folders_loaded: bool = false
+    pub folders_saving: bool = false
+    pub folders_custom: bool = false
+    pub folders_has_custom: bool = false
+    pub folders_error: str = ""
     pub pair: Option<PairWindow> = .None
     /// A status requested before this window opened cannot close it.
     pub status_from: u64 = 0
@@ -110,14 +127,98 @@ priv fn sample_invitation() -> str {
 }
 
 /// What the Remote tab needs from the daemon when it opens.
+pub fn ask_folder_roots(mut m: Model, mut out: Vec<Cmd>) {
+    if !(m.mode is .Live) || !m.ready() { return }
+    if !m.can("folder_roots") || !far_may_call(m, "folder_roots") { return }
+    ask(mut m, mut out, "folder_roots")
+}
+
+/// What the Remote tab needs from the daemon when it opens.
 pub fn ask_remote(mut m: Model, mut out: Vec<Cmd>) {
+    m.remote.confirm_revoke = ""
+    far_queue_list(mut m)
     if !m.remote_api || !m.ready() { return }
     call(mut m, mut out, "remote_status", no_params())
-    call(mut m, mut out, "remote_clients", no_params())
+    if far_may_call(m, "remote_clients") { call(mut m, mut out, "remote_clients", no_params()) }
+    ask_folder_roots(mut m, mut out)
+}
+
+priv fn chosen_folders(r: Remote) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in r.folders {
+        if !f.read_only && (f.why == "chosen" || f.why == "default" || f.why.is_empty()) {
+            out.push(f.path.clone())
+        }
+    }
+    out
+}
+
+priv fn send_folder_roots(mut m: Model, mut out: Vec<Cmd>, folders: Option<Vec<str>>) {
+    if m.remote.folders_saving { return }
+    if !(m.mode is .Live) {
+        m.remote.folders = match folders {
+            .Some(list) => [SharedFolder { path: p.clone(), why: "chosen" } for p in list]
+            .None => []
+        }
+        m.remote.folders_loaded = true
+        m.remote.folders_custom = false
+        m.remote.folders_error = ""
+        return
+    }
+    if !far_may_local(m) { m.remote.folders_error = far_local_why(); return }
+    m.remote.folders_saving = true
+    m.remote.folders_error = ""
+    let params = match folders {
+        .Some(list) => jo([("folders", ja([js(p) for p in list]))])
+        .None => if m.remote.folders_has_custom { jo([]) } else { jo([("folders", ja([]))]) }
+    }
+    call(mut m, mut out, "folder_roots_set", move params)
+}
+
+pub fn add_shared_folder(mut m: Model, mut out: Vec<Cmd>, path: str) {
+    let clean = path.trim()
+    if clean.is_empty() || m.remote.folders_saving { return }
+    let list = chosen_folders(m.remote)
+    if list.contains(clean) { m.remote.folders_error = ""; return }
+    list.push(clean)
+    send_folder_roots(mut m, mut out, .Some(list))
+}
+
+pub fn apply_folder_roots(mut m: Model, v: std.json.Value) {
+    m.remote.folders_saving = false
+    m.remote.folders_loaded = true
+    m.remote.folders_error = ""
+    let custom_v = isocast.proto.get(v, "custom")
+    m.remote.folders_has_custom = custom_v.as_bool().is_some()
+    m.remote.folders_custom = custom_v.as_bool() ?? false
+    let raw = isocast.proto.get(v, "roots")
+    let items = if raw.is_array() { isocast.proto.items(raw) } else { isocast.proto.items(isocast.proto.get(v, "folders")) }
+    let out: Vec<SharedFolder> = []
+    for item in items {
+        if item.as_str() is .Some(p) {
+            if !p.is_empty() { out.push(SharedFolder { path: p.clone(), why: "chosen" }) }
+        } else if item.is_object() {
+            let p = isocast.proto.text(item, "path", "")
+            if !p.is_empty() {
+                out.push(SharedFolder {
+                    path: p,
+                    why: isocast.proto.text(item, "why", "chosen"),
+                    read_only: isocast.proto.flag(item, "read_only", false),
+                })
+            }
+        }
+    }
+    m.remote.folders = out
+}
+
+pub fn folder_roots_failed(mut m: Model, method: str, message: str) {
+    m.remote.folders_saving = false
+    m.remote.folders_error = message.replace("$method: ", "")
 }
 
 pub fn remote_update(mut m: Model, mut out: Vec<Cmd>, move msg: RemoteMsg) {
-    if !m.remote_api { return }
+    if m.mode is .Live && m.remote_engine { m.note = far_local_why(); return }
+    if !m.remote_api && !(msg is .AddFolder | .RemoveFolder(_) | .ResetFolders) { return }
     let live = m.mode is .Live
     match move msg {
         .Toggle => {
@@ -150,11 +251,25 @@ pub fn remote_update(mut m: Model, mut out: Vec<Cmd>, move msg: RemoteMsg) {
         .CopyInvite => {
             if m.remote.pair is .Some(w) { if w.closing == 0 && !w.stuck && w.is_invitation() { out.push(.CopyInvite(w.code.clone())) } }
         }
+        .AskRevoke(id) => m.remote.confirm_revoke = id
+        .CancelRevoke => m.remote.confirm_revoke = ""
         .Revoke(id) => {
+            m.remote.confirm_revoke = ""
             if live { call(mut m, mut out, "remote_revoke", jo([("client_id", js(id))])); return }
             if (try isocast.remote.Fingerprint.parse(id)) is .Ok(pin) { let _ = m.remote.store.revoke(pin) }
             sync_devices(mut m.remote)
         }
+        .AddFolder => {
+            if m.remote.folders_saving { return }
+            if live { out.push(.Choose { to: "farx:folder", folder: true }); return }
+            add_shared_folder(mut m, mut out, "/Users/Shared/Isocast/Media")
+        }
+        .RemoveFolder(path) => {
+            let list = chosen_folders(m.remote)
+            list.retain { p => p != path }
+            send_folder_roots(mut m, mut out, .Some(list))
+        }
+        .ResetFolders => send_folder_roots(mut m, mut out, .None)
         .Role { id, role } => {
             if live {
                 if (m.remote.devices.find_index { d => d.id == id }) is .Some(i) { m.remote.devices[i].role = role }
@@ -205,6 +320,8 @@ pub fn cancel_refused(mut m: Model, id: u64, err: std.json.Value) {
 
 /// With no engine to ask, a code may still work: its window stays, and one being closed didn't get there.
 pub fn lose_pair(mut m: Model) {
+    m.remote.confirm_revoke = ""
+    m.remote.folders_saving = false
     let .Some(w) = m.remote.pair.clone() else { return }
     if w.closing > 0 { m.remote.pair = .Some(PairWindow { closing: 0, stuck: true, ..w }) }
 }
@@ -236,8 +353,11 @@ pub fn apply_remote_status(mut m: Model, v: std.json.Value) {
     m.remote.enabled = isocast.proto.flag(v, "enabled", m.remote.enabled)
     m.remote.address = pairing_address(v)
     m.remote.others = other_addresses(v)
-    m.remote.identity = short_pin(isocast.proto.text(isocast.proto.get(v, "identity"), "id", ""))
+    let full_id = isocast.proto.text(isocast.proto.get(v, "identity"), "id", "")
+    m.remote.identity_id = full_id.clone()
+    m.remote.identity = short_pin(full_id)
     m.remote.problem = isocast.proto.text(v, "error", "")
+    if !m.remote.enabled { m.remote.confirm_revoke = "" }
     if m.remote.pair is .Some(w) && w.closing > 0 { return }
     if isocast.proto.get(v, "enabled").as_bool() == .Some(false) || isocast.proto.get(v, "pairing_open").as_bool() == .Some(false) { m.remote.pair = .None }
 }
@@ -254,6 +374,9 @@ pub fn apply_remote_clients(mut m: Model, v: std.json.Value) {
             else if ago < 3600 { "Seen ${std.num.max(ago / 60, 1u64)} min ago" } else if ago < 86400 { "Seen ${ago / 3600} h ago" } else { "Seen ${ago / 86400} d ago" }
         m.remote.devices.push(RemoteDevice { id: isocast.proto.text(p, "id", ""), label: isocast.proto.text(p, "name", "Device"),
             pin: short_pin(isocast.proto.text(p, "id", "")), role, seen })
+    }
+    if !m.remote.confirm_revoke.is_empty() && !(m.remote.devices.any { d => d.id == m.remote.confirm_revoke }) {
+        m.remote.confirm_revoke = ""
     }
 }
 
@@ -413,4 +536,26 @@ test "the Remote tab lists every other address the engine answers at, and none i
         redraw(mut w, m, mut sh)
         assert m.remote.others.is_empty() && w.rect_of(also).is_none() && findings(w) == 0
     }
+}
+
+test "shared folders parse both engine shapes and send folder_roots_set arrays" {
+    let m = Model { mode: .Live, connected: true, caps: ["remote_status", "folder_roots", "folder_roots_set"], templates: isocast.templates.list() }
+    let opened = update(mut m, .FarX(.Open("folders:connect")))
+    assert call_of(opened, "folder_roots")
+    let id1 = m.pending[0].id
+    let _ = update(mut m, .Reply("{\"id\":$id1,\"result\":{\"folders\":[\"/srv/media\"],\"roots\":[\"/srv/media\"]}}"))
+    assert m.remote.folders_loaded && m.remote.folders.len() == 1 && m.remote.folders[0].path == "/srv/media" && !m.remote.folders_has_custom
+    let add = update(mut m, .Form(.Put { to: "farx:folder", value: js("/srv/art") }))
+    assert params_of(add, "folder_roots_set").encode() == "{\"folders\":[\"/srv/media\",\"/srv/art\"]}"
+    assert m.remote.folders_saving
+    let id2 = m.pending[0].id
+    let _ = update(mut m, .Reply("{\"id\":$id2,\"error\":{\"code\":-32602,\"message\":\"folders: not found\"}}"))
+    assert !m.remote.folders_saving && m.remote.folders_error == "folders: not found" && m.remote.folders.len() == 1
+    let clr = update(mut m, .Remote(.ResetFolders))
+    assert params_of(clr, "folder_roots_set").encode() == "{\"folders\":[]}"
+    let id3 = m.pending[0].id
+    let _ = update(mut m, .Reply("{\"id\":$id3,\"result\":{\"custom\":true,\"roots\":[{\"path\":\"/Users/x/Movies\",\"why\":\"chosen\",\"read_only\":false},{\"path\":\"/System/Library/Fonts\",\"why\":\"fonts\",\"read_only\":true}]}}"))
+    assert m.remote.folders_has_custom && m.remote.folders_custom && m.remote.folders.len() == 2 && m.remote.folders[1].read_only
+    let rm = update(mut m, .Remote(.RemoveFolder("/Users/x/Movies")))
+    assert params_of(rm, "folder_roots_set").encode() == "{\"folders\":[]}"
 }

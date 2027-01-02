@@ -38,6 +38,8 @@ pub struct ShaderParams {
     pub key_adjust: [f32; 4] = [0.0; 4],
     // 512: per-corner coverage. 2048: the enclosing scene item clip.
     // 1024: sample the last canvas. 4096: render one offscreen operation.
+    // 8192: premultiplied input. Bits 14..16 ((flags >> 14) & 7): layer resample
+    // (0 bilinear, 1 point, 2 bicubic, 3 lanczos, 4 area).
     pub corners: [f32; 4] = [0.0; 4],
     pub stage: FilterPass = FilterPass {},
     pub clip: ParentClip = ParentClip {},
@@ -72,6 +74,9 @@ pub struct FramePlan {
     pub stage_delays: Vec<DelayPassMeta> = [],
     pub time_ns: i64 = 0,
     pub active_delays: Option<Vec<u64>> = .None,
+    pub prune_temporal_feed: u64 = 0,
+    pub active_temporal: Vec<u64> = [],
+    pub active_temporal_feeds: Option<Vec<u64>> = .None,
     pub path: ExecutionPath,
     pub logical_width: u32,
     pub logical_height: u32,
@@ -243,6 +248,10 @@ priv fn shader_params(l: Layer, dst: Rect) -> ShaderParams {
     let p = ShaderParams {}
     if l.blend is .Darken { p.flags = 256 }
     if l.premultiplied { p.flags |= 8192 }
+    let rcode = match l.resample {
+        .Bilinear => 0u32, .Point => 1u32, .Bicubic => 2u32, .Lanczos => 3u32, .Area => 4u32,
+    }
+    p.flags |= rcode << 14
     if l.marker && l.content is .TestPattern { .. } { p.flags |= 64 }
     if l.border is .Some(b) && b.width.is_finite() && b.width > 0.0 && b.color.is_finite() {
         p.flags |= 16
@@ -310,6 +319,11 @@ priv fn mix_params(h: u64, p: ShaderParams, passes: Vec<FilterPass>, bindings: V
     for b in bindings {
         hash = mix_u64(mix_u64(mix_u64(hash, b.pass_index.to_u64()), b.aux_token), b.delay_id)
         hash = mix_u64(mix_u64(mix_u64(hash, b.aux_width.to_u64()), b.aux_height.to_u64()), b.delay_ms.to_u64())
+        if b.history_frames != 0 {
+            hash = mix_u64(mix_u64(mix_u64(hash, b.history_frames.to_u64()), b.temporal_item_id), b.temporal_feed_id)
+            let tf = (if b.temporal_freeze { 1u64 } else { 0u64 }) | (if b.temporal_record_only { 2u64 } else { 0u64 })
+            hash = mix_f32(mix_u64(hash, tf), b.temporal_speed)
+        }
     }
     hash
 }
@@ -493,6 +507,22 @@ pub fn plan(
             },
             .Ramp10Bit | .TestPattern { .. } => (l.dst_rect, l.src_crop),
         }
+        let eff_passes = l.passes.clone()
+        let eff_fx = shader_params(l, eff_dst)
+        // Rasterize Rust-matched test patterns once at native size before
+        // non-bilinear resampling so shaders never inline the glyph generator
+        // inside multi-tap resample loops.
+        if eff_passes.is_empty() && !(l.resample is .Bilinear) {
+            if l.content is .TestPattern { width, height, fps, .. } &&
+               fps > 0 && width > 0 && height > 0 &&
+               width <= MAX_FILTER_SIDE && height <= MAX_FILTER_SIDE &&
+               width <= caps.max_width && height <= caps.max_height &&
+               width.to_u64().saturating_mul(height.to_u64()) <= 16_777_216u64 {
+                eff_passes.push(FilterPass.correction([width, height], ColorCorrection {}))
+                eff_fx.flags |= 1024
+                eff_fx.stage.head = [0.0, width.to_f32(), height.to_f32(), 0.0]
+            }
+        }
         let pl = PlannedLayer {
             id: l.id,
             content: l.content.clone(),
@@ -504,7 +534,7 @@ pub fn plan(
             rotation_rad: l.rotation_rad,
             z: l.z,
             filter_tag: l.filter_tag,
-            fx: shader_params(l, eff_dst), passes: l.passes.clone(), pass_bindings: l.pass_bindings.clone(),
+            fx: eff_fx, passes: eff_passes, pass_bindings: l.pass_bindings.clone(),
             mask: mask_desc, mask_crop: l.mask_crop,
         }
         // Budget once for the whole composed scene, including all sides of
@@ -612,6 +642,9 @@ pub fn plan(
             background: scene.background,
             time_ns: scene.time_ns,
             active_delays: scene.active_delays.clone(),
+            prune_temporal_feed: scene.prune_temporal_feed,
+            active_temporal: scene.active_temporal.clone(),
+            active_temporal_feeds: scene.active_temporal_feeds.clone(),
             epoch: scene.epoch,
             layers,
             outputs: planned_outs,
@@ -691,6 +724,9 @@ pub fn plan(
             background: scene.background,
             time_ns: scene.time_ns,
             active_delays: scene.active_delays.clone(),
+            prune_temporal_feed: scene.prune_temporal_feed,
+            active_temporal: scene.active_temporal.clone(),
+            active_temporal_feeds: scene.active_temporal_feeds.clone(),
             epoch: scene.epoch,
             layers,
             outputs: planned_outputs,
@@ -811,6 +847,9 @@ pub fn plan(
         path, stages, stage_delays,
         time_ns: scene.time_ns,
         active_delays: scene.active_delays.clone(),
+        prune_temporal_feed: scene.prune_temporal_feed,
+        active_temporal: scene.active_temporal.clone(),
+        active_temporal_feeds: scene.active_temporal_feeds.clone(),
         logical_width: scene.logical_width,
         logical_height: scene.logical_height,
         render_width: render_w,

@@ -892,11 +892,120 @@ float4 sample_canvas(float2 st, float2 dims, float4 bounds) {
     return float4(c.rgb / max(c.a, 1e-6), c.a);
 }
 
+float4 decode_yuv_hlsl(float y_s, float2 uv_s) {
+    float multiplier = kind == 3 ? 65535.0 / 64.0 : 255.0;
+    float scale = kind == 3 ? 4.0 : 1.0;
+    float full = kind == 3 ? 1023.0 : 255.0;
+    float y = y_s * multiplier;
+    float2 cc = uv_s * multiplier - 128.0 * scale;
+    y = full_range ? y / full : (y / scale - 16.0) / 219.0;
+    cc /= full_range ? full : 224.0 * scale;
+    return float4(ycbcr_to_rgb(y, cc.x, cc.y, matrix_id), 1.0);
+}
+
+float4 tap_layer_premul(float2 t, float2 size, float2 tap_lo, float2 tap_hi, bool is_canvas, bool src_premul) {
+    float2 tc = clamp(t, tap_lo, tap_hi);
+    float4 out_c = float4(0.0, 0.0, 0.0, 1.0);
+    if (is_canvas) {
+        out_c = canvas_load(tc, size);
+    } else if (kind == 1) {
+        float4 c = source.Load(int3(int2(tc), 0));
+        out_c = src_premul ? c : float4(c.rgb * c.a, c.a);
+    } else {
+        float2 uvt = (tc + 0.5) / size;
+        out_c = decode_yuv_hlsl(source.SampleLevel(linear_clamp, uvt, 0).r,
+                                chroma.SampleLevel(linear_clamp, uvt, 0));
+    }
+    return out_c;
+}
+
+// Resample a filtered canvas or direct texture surface (rcode: 1 point, 2 bicubic,
+// 3 lanczos, 4 area), returning premultiplied RGBA. Single exit path for FXC /WX.
+float4 resample_layer(float2 st, float2 dst_uv, float2 size, float4 bounds, uint rcode, bool is_canvas, bool src_premul) {
+    float4 result = float4(0.0, 0.0, 0.0, 0.0);
+    if (size.x >= 1.0 && size.y >= 1.0) {
+        float2 a = bounds.xy * size;
+        float2 b = (bounds.xy + bounds.zw) * size;
+        float2 tap_lo = clamp(floor(min(a, b) + 0.0001), float2(0.0, 0.0), size - 1.0);
+        float2 tap_hi = clamp(max(tap_lo, ceil(max(a, b) - 0.0001) - 1.0), float2(0.0, 0.0), size - 1.0);
+        float2 at = clamp(st * size, tap_lo + 0.5, tap_hi + 0.5);
+        float2 reach = clamp(0.5 * dst_uv * size, float2(0.0, 0.0), size);
+        if (rcode == 1u) {
+            if (!is_canvas && (kind == 2 || kind == 3)) {
+                uint cw = 1, ch = 1;
+                chroma.GetDimensions(cw, ch);
+                int2 csz = int2(max(cw, 1u), max(ch, 1u));
+                int2 yp = clamp(int2(floor(at)), int2(0, 0), int2(size) - 1);
+                int2 cp = clamp(int2(floor((at / size) * float2(csz))), int2(0, 0), csz - 1);
+                result = decode_yuv_hlsl(source.Load(int3(yp, 0)).r, chroma.Load(int3(cp, 0)));
+            } else {
+                result = tap_layer_premul(floor(at), size, tap_lo, tap_hi, is_canvas, src_premul);
+            }
+        } else if (rcode == 4u && reach.x <= 0.5 && reach.y <= 0.5) {
+            if (is_canvas) {
+                result = canvas_linear(at, size, false);
+            } else {
+                float2 uvt = at / size;
+                if (kind == 1) {
+                    float4 c = source.SampleLevel(linear_clamp, uvt, 0);
+                    result = src_premul ? c : float4(c.rgb * c.a, c.a);
+                } else {
+                    result = decode_yuv_hlsl(source.SampleLevel(linear_clamp, uvt, 0).r,
+                                             chroma.SampleLevel(linear_clamp, uvt, 0));
+                }
+            }
+        } else if (rcode == 4u) {
+            float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+            float weight = 0.0;
+            float2 lo = at - reach, hi = at + reach;
+            float2 first = floor(lo);
+            float2 total = max(ceil(hi) - first, float2(1.0, 1.0));
+            int2 count = clamp(int2(min(total, float2(64.0, 64.0))), int2(1, 1), int2(64, 64));
+            bool wide_x = total.x > 64.0;
+            bool wide_y = total.y > 64.0;
+            float2 stride = max(hi - lo, float2(1e-6, 1e-6)) / float2(count);
+            [loop] for (int j = 0; j < count.y; ++j) {
+                float y = wide_y ? floor(lo.y + (float(j) + 0.5) * stride.y) : (first.y + float(j));
+                float wy = wide_y ? stride.y : (min(y + 1.0, hi.y) - max(y, lo.y));
+                [loop] for (int i = 0; i < count.x; ++i) {
+                    float x = wide_x ? floor(lo.x + (float(i) + 0.5) * stride.x) : (first.x + float(i));
+                    float wx = wide_x ? stride.x : (min(x + 1.0, hi.x) - max(x, lo.x));
+                    float w = wx * wy;
+                    sum += tap_layer_premul(float2(x, y), size, tap_lo, tap_hi, is_canvas, src_premul) * w;
+                    weight += w;
+                }
+            }
+            result = sum / max(weight, 1e-6);
+        } else {
+            float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+            float weight = 0.0;
+            int taps = rcode == 3u ? 3 : 2;
+            float method = rcode == 3u ? 3.0 : 2.0;
+            float2 texels = at - 0.5;
+            float2 base = floor(texels);
+            float2 f = texels - base;
+            [loop] for (int j = 1 - taps; j <= taps; ++j) {
+                float wy = kernel_weight(float(j) - f.y, method);
+                [loop] for (int i = 1 - taps; i <= taps; ++i) {
+                    float w = kernel_weight(float(i) - f.x, method) * wy;
+                    sum += tap_layer_premul(base + float2(float(i), float(j)), size, tap_lo, tap_hi, is_canvas, src_premul) * w;
+                    weight += w;
+                }
+            }
+            float4 c = sum / max(weight, 1e-6);
+            float alpha = clamp(c.a, 0.0, 1.0);
+            result = float4(clamp(c.rgb, 0.0, alpha), alpha);
+        }
+    }
+    return result;
+}
+
 float4 ps_layer(Vertex v) : SV_Target {
     uint flags = layer_fx.flags;
     [branch] if ((flags & 4096u) != 0u) return filter_stage(layer_fx.stage, v.pos.xy);
     float2 local_uv = v.uv;
     float2 dims = dst.zw;
+    float2 raw_pic_uv = local_uv;
     float2 picture_uv = local_uv;
     float inset = 1.0;
     if ((flags & 128u) != 0u) {
@@ -907,14 +1016,34 @@ float4 ps_layer(Vertex v) : SV_Target {
         if ((1.0 - edges.z) * dims.x <= 0.001) edges.z = 1e9;
         if ((1.0 - edges.w) * dims.y <= 0.001) edges.w = 1e9;
         inset = window_coverage(local_uv, edges);
-        picture_uv = clamp((local_uv - rect.xy) / max(rect.zw, 1e-8), 0.0, 1.0);
+        raw_pic_uv = (local_uv - rect.xy) / max(rect.zw, 1e-8);
+        picture_uv = clamp(raw_pic_uv, 0.0, 1.0);
+    }
+    uint rcode = (flags >> 14u) & 7u;
+    float2 dst_uv = float2(0.0, 0.0);
+    [branch] if (rcode == 4u) {
+        dst_uv = fwidth(crop.xy + raw_pic_uv * crop.zw);
     }
     float2 st = crop.xy + picture_uv * crop.zw;
-    float4 col;
-    [branch] if ((flags & 1024u) != 0u) col = sample_canvas(st, layer_fx.stage.head.yz, crop);
-    else col = read_picture(st, v.pos.x);
-
     bool premul_in = (flags & 9216u) == 8192u;
+    float4 col;
+    bool is_canvas = (flags & 1024u) != 0u;
+    [branch] if (rcode != 0u && (is_canvas || kind == 1 || kind == 2 || kind == 3)) {
+        float2 rsize = layer_fx.stage.head.yz;
+        if (!is_canvas) {
+            uint tw = 0, th = 0;
+            source.GetDimensions(tw, th);
+            rsize = float2(float(tw), float(th));
+        }
+        col = inset > 0.0 ? resample_layer(st, dst_uv, rsize, crop, rcode, is_canvas, premul_in) : float4(0.0, 0.0, 0.0, 0.0);
+        premul_in = true;
+    } else {
+        [branch] if (is_canvas) {
+            col = sample_canvas(st, layer_fx.stage.head.yz, crop);
+        } else {
+            col = read_picture(st, v.pos.x);
+        }
+    }
     // Uniform for the draw. Ordinary layers need only the decoded sample
     // and the pipeline's premultiplied blend equation.
     [branch] if ((flags & 3839u) == 0u && radius <= 0.0) {

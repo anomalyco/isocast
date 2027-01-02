@@ -1,0 +1,490 @@
+/// Bounded SVG 1.1 `<marker>` definition parsing, path-vertex tangent/bisector
+/// orientation extraction, and marker instance rendering (`caps: []`, zero `unsafe`).
+namespace svg
+
+priv const MAX_MARKER_DEFS: u64 = 4096
+priv const MAX_MARKER_DEPTH: u64 = 4
+priv const MAX_MARKERS_PER_RENDER: u64 = 4096
+priv const MAX_MARKER_VERTS_PER_SHAPE: u64 = 4096
+
+@derive(Copy, Eq)
+priv enum MarkerUnits {
+    StrokeWidth,
+    UserSpaceOnUse,
+}
+
+@derive(Copy)
+priv enum MarkerOrient {
+    Angle(f64),
+    Auto,
+    AutoStartReverse,
+}
+
+priv struct MarkerDef {
+    priv id: Span,
+    priv start_idx: u64,
+    priv has_children: bool,
+    priv ref_x: FilterDim,
+    priv ref_y: FilterDim,
+    priv marker_w: FilterDim,
+    priv marker_h: FilterDim,
+    priv units: MarkerUnits,
+    priv orient: MarkerOrient,
+    priv has_viewbox: bool,
+    priv vb_x: f64,
+    priv vb_y: f64,
+    priv vb_w: f64,
+    priv vb_h: f64,
+    priv par: Option<Span>,
+    priv overflow: OverflowMode,
+}
+
+priv fn parse_marker_angle(data: [u8], raw: Span) -> f64 {
+    let s = trim_span(data, raw)
+    let .Some(pair) = parse_f64_at(data, s.start, s.end) else { return 0.0 }
+    let rest = trim_span(data, Span { start: pair.1, end: s.end })
+    let deg = if rest.is_empty() || span_eq_ascii_lower(data, rest, "deg") {
+        pair.0
+    } else if span_eq_ascii_lower(data, rest, "rad") {
+        pair.0 * (180.0 / std.f64.PI)
+    } else if span_eq_ascii_lower(data, rest, "grad") {
+        pair.0 * 0.9
+    } else if span_eq_ascii_lower(data, rest, "turn") {
+        pair.0 * 360.0
+    } else {
+        0.0
+    }
+    if deg.is_finite() { deg } else { 0.0 }
+}
+
+priv fn parse_marker_def(data: [u8], attrs: [XmlAttr], start_idx: u64, self_close: bool, events: [XmlEvent]) -> MarkerDef {
+    let id = match find_attr(data, attrs, "id") {
+        .Some(s) => trim_span(data, s)
+        .None => span_empty()
+    }
+    let has_children = if self_close || start_idx + 1u64 >= events.len() {
+        false
+    } else {
+        events[start_idx + 1u64] is .Open
+    }
+    let md = MarkerDef {
+        id,
+        start_idx,
+        has_children,
+        ref_x: filter_dim_unset(0.0, false),
+        ref_y: filter_dim_unset(0.0, false),
+        marker_w: filter_dim_unset(3.0, false),
+        marker_h: filter_dim_unset(3.0, false),
+        units: .StrokeWidth,
+        orient: .Angle(0.0),
+        has_viewbox: false,
+        vb_x: 0.0, vb_y: 0.0, vb_w: 0.0, vb_h: 0.0,
+        par: .None,
+        overflow: .Clip,
+    }
+    for a in attrs {
+        let k = local_name(data, a.name)
+        if span_eq(data, k, "refX") {
+            if parse_filter_dim(data, a.val) is .Some(d) { md.ref_x = d }
+        } else if span_eq(data, k, "refY") {
+            if parse_filter_dim(data, a.val) is .Some(d) { md.ref_y = d }
+        } else if span_eq(data, k, "markerWidth") {
+            if parse_filter_dim(data, a.val) is .Some(d) { md.marker_w = d }
+        } else if span_eq(data, k, "markerHeight") {
+            if parse_filter_dim(data, a.val) is .Some(d) { md.marker_h = d }
+        } else if span_eq(data, k, "markerUnits") {
+            let v = trim_span(data, a.val)
+            if span_eq(data, v, "userSpaceOnUse") { md.units = .UserSpaceOnUse }
+            else if span_eq(data, v, "strokeWidth") { md.units = .StrokeWidth }
+        } else if span_eq(data, k, "orient") {
+            let v = trim_span(data, a.val)
+            if span_eq(data, v, "auto") { md.orient = .Auto }
+            else if span_eq(data, v, "auto-start-reverse") { md.orient = .AutoStartReverse }
+            else { md.orient = .Angle(parse_marker_angle(data, v)) }
+        } else if span_eq(data, k, "viewBox") {
+            if parse_viewbox(data, a.val) is .Some(vb) {
+                md.has_viewbox = true
+                md.vb_x = vb.0; md.vb_y = vb.1; md.vb_w = vb.2; md.vb_h = vb.3
+            }
+        } else if span_eq(data, k, "preserveAspectRatio") {
+            md.par = .Some(a.val)
+        } else if span_eq(data, k, "overflow") {
+            if parse_overflow_val(data, trim_span(data, a.val), .Clip) is .Some(ov) { md.overflow = ov }
+        }
+    }
+    md
+}
+
+priv fn tag_accepts_markers(data: [u8], tag: Span) -> bool {
+    match tag.end - tag.start {
+        4u64 => span_eq(data, tag, "path") || span_eq(data, tag, "line"),
+        7u64 => span_eq(data, tag, "polygon"),
+        8u64 => span_eq(data, tag, "polyline"),
+        _ => false,
+    }
+}
+
+priv fn resolve_marker_ref(doc: [u8], r: Option<Span>, in_css: bool, ctx: Context) -> Option<u64> {
+    let .Some(sp) = r else { return .None }
+    let src: [u8] = if in_css { ctx.css.buf.view_of() } else { doc }
+    if sp.end > src.len { return .None }
+    find_span_index_bytes(doc, ctx.marker_defs.view_of(), ctx.marker_index.view_of(), src[sp.start..sp.end], |m| m.id)
+}
+
+@derive(Copy)
+priv struct MarkerVertex {
+    priv x: f64,
+    priv y: f64,
+    priv in_x: f64,
+    priv in_y: f64,
+    priv out_x: f64,
+    priv out_y: f64,
+    priv has_in: bool,
+    priv has_out: bool,
+}
+
+@inline
+priv fn unit_dir(dx: f64, dy: f64) -> Option<(f64, f64)> {
+    let l = std.f64.sqrt(dx * dx + dy * dy)
+    if !l.is_finite() || l <= 1e-12 { return .None }
+    .Some((dx / l, dy / l))
+}
+
+priv fn first_unit_dir(a: Option<(f64, f64)>, b: Option<(f64, f64)>, c: Option<(f64, f64)>) -> Option<(f64, f64)> {
+    if a is .Some { return a }
+    if b is .Some { return b }
+    c
+}
+
+priv fn marker_vertex_angle_deg(v: MarkerVertex) -> f64 {
+    let (dx, dy): (f64, f64) = if v.has_in && v.has_out {
+        let sx = v.in_x + v.out_x
+        let sy = v.in_y + v.out_y
+        if sx * sx + sy * sy > 1e-18 { (sx, sy) } else { (-v.in_y, v.in_x) }
+    } else if v.has_out {
+        (v.out_x, v.out_y)
+    } else if v.has_in {
+        (v.in_x, v.in_y)
+    } else {
+        (1.0, 0.0)
+    }
+    let rad = vec_angle(1.0, 0.0, dx, dy)
+    let deg = rad * (180.0 / std.f64.PI)
+    if deg.is_finite() { deg } else { 0.0 }
+}
+
+priv fn collect_marker_vertices(path: PathBuf, limit: u64) -> Vec<MarkerVertex> {
+    let out: Vec<MarkerVertex> = []
+    if limit == 0u64 || path.cmds.is_empty() { return out }
+    let sub_start: Option<u64> = .None
+    let cx = 0.0
+    let cy = 0.0
+    let sx = 0.0
+    let sy = 0.0
+    for cmd in path.cmds {
+        if out.len() >= limit { break }
+        match cmd {
+            .Move { x, y } => {
+                sub_start = .Some(out.len())
+                out.push(MarkerVertex { x, y, in_x: 0.0, in_y: 0.0, out_x: 0.0, out_y: 0.0, has_in: false, has_out: false })
+                cx = x; cy = y; sx = x; sy = y
+            }
+            .Line { x, y } => {
+                if out.is_empty() { continue }
+                let d = unit_dir(x - cx, y - cy)
+                if d is .Some((ux, uy)) {
+                    let li = out.len() - 1u64
+                    out[li].out_x = ux; out[li].out_y = uy; out[li].has_out = true
+                    out.push(MarkerVertex { x, y, in_x: ux, in_y: uy, out_x: 0.0, out_y: 0.0, has_in: true, has_out: false })
+                } else {
+                    out.push(MarkerVertex { x, y, in_x: 0.0, in_y: 0.0, out_x: 0.0, out_y: 0.0, has_in: false, has_out: false })
+                }
+                cx = x; cy = y
+            }
+            .Quad { cx: qx, cy: qy, x, y } => {
+                if out.is_empty() { continue }
+                let d_out = first_unit_dir(unit_dir(qx - cx, qy - cy), unit_dir(x - cx, y - cy), .None)
+                let d_in = first_unit_dir(unit_dir(x - qx, y - qy), unit_dir(x - cx, y - cy), .None)
+                if d_out is .Some((ux, uy)) {
+                    let li = out.len() - 1u64
+                    out[li].out_x = ux; out[li].out_y = uy; out[li].has_out = true
+                }
+                let (ix, iy, hi): (f64, f64, bool) = match d_in { .Some((ux, uy)) => (ux, uy, true), .None => (0.0, 0.0, false) }
+                out.push(MarkerVertex { x, y, in_x: ix, in_y: iy, out_x: 0.0, out_y: 0.0, has_in: hi, has_out: false })
+                cx = x; cy = y
+            }
+            .Cubic { c1x, c1y, c2x, c2y, x, y } => {
+                if out.is_empty() { continue }
+                let d_out = first_unit_dir(unit_dir(c1x - cx, c1y - cy), unit_dir(c2x - cx, c2y - cy), unit_dir(x - cx, y - cy))
+                let d_in = first_unit_dir(unit_dir(x - c2x, y - c2y), unit_dir(x - c1x, y - c1y), unit_dir(x - cx, y - cy))
+                if d_out is .Some((ux, uy)) {
+                    let li = out.len() - 1u64
+                    out[li].out_x = ux; out[li].out_y = uy; out[li].has_out = true
+                }
+                let (ix, iy, hi): (f64, f64, bool) = match d_in { .Some((ux, uy)) => (ux, uy, true), .None => (0.0, 0.0, false) }
+                out.push(MarkerVertex { x, y, in_x: ix, in_y: iy, out_x: 0.0, out_y: 0.0, has_in: hi, has_out: false })
+                cx = x; cy = y
+            }
+            .Close => {
+                if sub_start is .Some(si) {
+                    if si < out.len() {
+                        let li = out.len() - 1u64
+                        let d = unit_dir(sx - cx, sy - cy)
+                        let s_out_x = out[si].out_x
+                        let s_out_y = out[si].out_y
+                        let s_has_out = out[si].has_out
+                        if d is .Some((ux, uy)) {
+                            out[li].out_x = ux; out[li].out_y = uy; out[li].has_out = true
+                            out[si].in_x = ux; out[si].in_y = uy; out[si].has_in = true
+                            out.push(MarkerVertex {
+                                x: sx, y: sy,
+                                in_x: ux, in_y: uy,
+                                out_x: s_out_x, out_y: s_out_y,
+                                has_in: true, has_out: s_has_out,
+                            })
+                        } else if li > si {
+                            let l_in_x = out[li].in_x
+                            let l_in_y = out[li].in_y
+                            let l_has_in = out[li].has_in
+                            if l_has_in {
+                                out[si].in_x = l_in_x; out[si].in_y = l_in_y; out[si].has_in = true
+                            }
+                            if s_has_out {
+                                out[li].out_x = s_out_x; out[li].out_y = s_out_y; out[li].has_out = true
+                            }
+                        }
+                    }
+                    cx = sx; cy = sy
+                    sub_start = .None
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn render_one_marker(
+    doc: [u8], events: [XmlEvent], event_attrs: [XmlAttr], vp: Viewport,
+    m_idx: u64, v: MarkerVertex, is_start: bool,
+    shape_ctm: Transform, stroke_width: f64, frame: ViewportFrame,
+    draw_op: f64, use_depth: u64, mut canvas: Canvas, mut ctx: Context,
+) {
+    if use_depth >= MAX_USE_DEPTH || ctx.active_markers.len() >= MAX_MARKER_DEPTH ||
+       ctx.active_markers.contains(m_idx) || ctx.markers_drawn >= MAX_MARKERS_PER_RENDER ||
+       ctx.layer_work_bytes >= MAX_RENDER_LAYER_WORK_BYTES || render_budget_spent(ctx) {
+        return
+    }
+    let md = ctx.marker_defs[m_idx].clone()
+    if !md.has_children { return }
+    if md.has_viewbox && (!(md.vb_w > 0.0) || !(md.vb_h > 0.0) || !md.vb_w.is_finite() || !md.vb_h.is_finite()) {
+        return
+    }
+    let unit_sc = if md.units is .StrokeWidth { stroke_width } else { 1.0 }
+    if !unit_sc.is_finite() || unit_sc <= 1e-9 { return }
+    let mw_raw = resolve_filter_size(md.marker_w, .UserSpaceOnUse, 0.0, frame.ref_w)
+    let mh_raw = resolve_filter_size(md.marker_h, .UserSpaceOnUse, 0.0, frame.ref_h)
+    let mw = mw_raw * unit_sc
+    let mh = mh_raw * unit_sc
+    if !mw.is_finite() || !mh.is_finite() || mw <= 1e-9 || mh <= 1e-9 { return }
+
+    let (m_ref_w, m_ref_h) = if md.has_viewbox { (md.vb_w, md.vb_h) } else { (mw_raw, mh_raw) }
+    let rx = resolve_filter_dim(md.ref_x, .UserSpaceOnUse, 0.0, 0.0, m_ref_w)
+    let ry = resolve_filter_dim(md.ref_y, .UserSpaceOnUse, 0.0, 0.0, m_ref_h)
+    if !rx.is_finite() || !ry.is_finite() { return }
+
+    let vb_tf = if md.has_viewbox {
+        compute_viewbox_tf(doc, md.par, md.vb_x, md.vb_y, md.vb_w, md.vb_h, mw, mh)
+    } else {
+        tf_scale(unit_sc, unit_sc)
+    }
+    let ref_pt = vb_tf.apply(rx, ry)
+    let angle = match md.orient {
+        .Angle(a) => a
+        .Auto => marker_vertex_angle_deg(v)
+        .AutoStartReverse => {
+            let a = marker_vertex_angle_deg(v)
+            if is_start { a + 180.0 } else { a }
+        }
+    }
+    let box_tf = tf_mul(
+        shape_ctm,
+        tf_mul(tf_translate(v.x, v.y), tf_mul(tf_rotate_deg(angle), tf_translate(-ref_pt.x, -ref_pt.y))),
+    )
+    let content_tf = tf_mul(box_tf, vb_tf)
+    if !box_tf.is_finite() || !content_tf.is_finite() { return }
+
+    // Resolve `<marker>` element's own presentation attributes and CSS (including `overflow`).
+    let m_state = default_state()
+    let m_init_meta = StateMeta { overflow: md.overflow, stroke_width_pct: .None, pushed_layer: false }
+    let m_meta = m_init_meta.clone()
+    let m_anc: Vec<CssElemInfo> = []
+    if md.start_idx < events.len() {
+        if events[md.start_idx] is .Open { name: mn, attr_start: mas, attr_len: mal, .. } {
+            let mattrs = event_attrs[mas..mas + mal]
+            ctx.css_matched.clear()
+            if !ctx.css.rules.is_empty() {
+                let minfo = make_css_elem(doc, local_name(doc, mn), mattrs, mas, mal, 1, false, 0)
+                let empty_e: [CssElemInfo] = []
+                collect_matching_css_rules(doc, event_attrs, ctx.css, empty_e, empty_e, minfo, false, false, mut ctx.css_matched)
+                m_anc.push(move minfo)
+            }
+            apply_element_attrs(
+                doc, mattrs, m_init_meta, mut m_state, mut m_meta,
+                ctx.css, ctx.css_matched.view_of(),
+                mut ctx.styles, mut ctx.styles_imp, mut ctx.entity_buf,
+                mut ctx.dash_patterns, mut ctx.dash_index, mut ctx.dash_tmp, mut ctx.path_commands,
+            )
+        }
+    }
+    let ov = m_meta.overflow
+    m_state.transform = content_tf
+    m_state.display_none = false
+    m_state.in_defs = false
+    m_state.group_opacity = 1.0
+    if draw_op < 0.9999 {
+        m_state.fill_opacity *= draw_op
+        m_state.stroke_opacity *= draw_op
+    }
+    m_meta.clip_path = .None; m_meta.clip_path_in_css = false
+    m_meta.mask_ref = .None; m_meta.mask_ref_in_css = false
+    m_meta.filter_ref = .None; m_meta.filter_ref_in_css = false
+    m_meta.pushed_layer = false
+
+    let m_clip = frame.clip
+    let is_aa = std.f64.abs(box_tf.b) <= 1e-6 && std.f64.abs(box_tf.c) <= 1e-6
+    let need_rot_clip = false
+    if ov is .Clip {
+        let p0 = box_tf.apply(0.0, 0.0)
+        let p1 = box_tf.apply(mw, 0.0)
+        let p2 = box_tf.apply(0.0, mh)
+        let p3 = box_tf.apply(mw, mh)
+        let min_x = fmin_fin(fmin_fin(p0.x, p1.x), fmin_fin(p2.x, p3.x))
+        let max_x = fmax_fin(fmax_fin(p0.x, p1.x), fmax_fin(p2.x, p3.x))
+        let min_y = fmin_fin(fmin_fin(p0.y, p1.y), fmin_fin(p2.y, p3.y))
+        let max_y = fmax_fin(fmax_fin(p0.y, p1.y), fmax_fin(p2.y, p3.y))
+        let br = ClipRect {
+            x0: clamp_clip_lo(min_x, canvas.width),
+            y0: clamp_clip_lo(min_y, canvas.height),
+            x1: clamp_clip_hi(max_x, canvas.width),
+            y1: clamp_clip_hi(max_y, canvas.height),
+        }
+        m_clip = intersect_clip_rect(frame.clip, br)
+        if m_clip.x0 >= m_clip.x1 || m_clip.y0 >= m_clip.y1 { return }
+        if !is_aa { need_rot_clip = true }
+    }
+
+    ctx.markers_drawn += 1u64
+    let m_base = ctx.active_markers.len()
+    let vp_base = ctx.vp_stack.len()
+    ctx.active_markers.push(m_idx)
+    let no_use_size = UseSize { width: .None, height: .None }
+
+    if need_rot_clip {
+        // Render rotated clipped marker into a tight bounding-box canvas and clip with a rotated rect mask.
+        let rw = m_clip.x1 - m_clip.x0
+        let rh = m_clip.y1 - m_clip.y0
+        if acquire_canvas_buf(rw, rh, true, mut ctx) is .Some(sub) {
+            let shift = tf_translate(-m_clip.x0.to_f64(), -m_clip.y0.to_f64())
+            m_state.transform = tf_mul(shift, content_tf)
+            let saved_dmin = ctx.dirty_min
+            let saved_dmax = ctx.dirty_max
+            ctx.dirty_min = rh
+            ctx.dirty_max = 0u64
+            let local_clip = ClipRect { x0: 0, y0: 0, x1: rw, y1: rh }
+            ctx.vp_stack.push(ViewportFrame { depth: ctx.state_stack.len(), ref_w: m_ref_w, ref_h: m_ref_h, clip: local_clip })
+            render_subtree(
+                doc, events, event_attrs, md.start_idx + 1u64, false, no_use_size,
+                vp, m_state, m_meta, use_depth + 1u64, m_anc.view_of(), false,
+                mut sub, mut ctx,
+            )
+            let sy0 = std.num.min(ctx.dirty_min, rh)
+            let sy1 = std.num.min(ctx.dirty_max, rh)
+            ctx.dirty_min = saved_dmin
+            ctx.dirty_max = saved_dmax
+            if sy0 < sy1 {
+                if acquire_mask_buf(rw, rh, mut ctx) is .Some(rm) {
+                    build_rect_path(mut ctx.path, 0.0, 0.0, mw, mh, 0.0, 0.0)
+                    raster_fill_mask_union_clipped(mut rm, ctx.path, tf_mul(shift, box_tf), .NonZero, local_clip, mut ctx.raster_sc)
+                    let my0 = std.num.min(ctx.raster_sc.min_y, rh)
+                    let my1 = std.num.min(ctx.raster_sc.max_y, rh)
+                    canvas_apply_alpha_mask_rows(mut sub, rm, sy0, sy1)
+                    release_mask_buf(move rm, my0, my1, mut ctx)
+                }
+                composite_subcanvas_at(mut canvas, sub, m_clip.x0, m_clip.y0, sy0, sy1)
+                if ctx.layers.len() > 0 || !ctx.active_masks.is_empty() || !ctx.active_patterns.is_empty() || !ctx.active_markers.is_empty() {
+                    let dy0 = m_clip.y0 + sy0
+                    let dy1 = m_clip.y0 + sy1
+                    if dy0 < ctx.dirty_min { ctx.dirty_min = dy0 }
+                    if dy1 > ctx.dirty_max { ctx.dirty_max = dy1 }
+                }
+                ctx.layer_work_bytes = ctx.layer_work_bytes.saturating_add((sy1 - sy0).saturating_mul(rw).saturating_mul(4u64))
+            }
+            release_canvas_buf(move sub, sy0, sy1, mut ctx)
+            ctx.vp_stack.truncate(vp_base)
+            ctx.active_markers.truncate(m_base)
+            return
+        }
+    }
+
+    ctx.vp_stack.push(ViewportFrame { depth: ctx.state_stack.len(), ref_w: m_ref_w, ref_h: m_ref_h, clip: m_clip })
+    render_subtree(
+        doc, events, event_attrs, md.start_idx + 1u64, false, no_use_size,
+        vp, m_state, m_meta, use_depth + 1u64, m_anc.view_of(), false,
+        mut canvas, mut ctx,
+    )
+    ctx.vp_stack.truncate(vp_base)
+    ctx.active_markers.truncate(m_base)
+}
+
+priv fn render_shape_markers(
+    doc: [u8], events: [XmlEvent], event_attrs: [XmlAttr], vp: Viewport,
+    ms: Option<u64>, mm: Option<u64>, me: Option<u64>,
+    shape_ctm: Transform, stroke_width: f64, frame: ViewportFrame,
+    draw_op: f64, use_depth: u64, mut canvas: Canvas, mut ctx: Context,
+) {
+    if ctx.markers_drawn >= MAX_MARKERS_PER_RENDER || use_depth >= MAX_USE_DEPTH ||
+       ctx.layer_work_bytes >= MAX_RENDER_LAYER_WORK_BYTES { return }
+    let rem = MAX_MARKERS_PER_RENDER - ctx.markers_drawn
+    let lim = std.num.min(rem, MAX_MARKER_VERTS_PER_SHAPE)
+    let verts = collect_marker_vertices(ctx.path, lim)
+    let vn = verts.len()
+    if vn == 0u64 { return }
+    for i in 0..vn {
+        if ctx.markers_drawn >= MAX_MARKERS_PER_RENDER || ctx.layer_work_bytes >= MAX_RENDER_LAYER_WORK_BYTES || render_budget_spent(ctx) { break }
+        let is_start = i == 0u64
+        let is_end = i + 1u64 == vn
+        let m_opt = if is_start {
+            ms
+        } else if is_end {
+            me
+        } else {
+            mm
+        }
+        if m_opt is .Some(mi) {
+            render_one_marker(
+                doc, events, event_attrs, vp, mi, verts[i], is_start,
+                shape_ctm, stroke_width, frame, draw_op, use_depth,
+                mut canvas, mut ctx,
+            )
+        }
+    }
+}
+
+test "SVG marker renders start/mid/end, auto-start-reverse, and breaks cycles" {
+    let s = render(
+        b"<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'><defs><marker id='m' viewBox='0 0 4 4' refX='2' refY='2' markerWidth='4' markerHeight='4' orient='auto'><rect width='4' height='4' fill='#ff0000'/></marker></defs><line x1='6' y1='10' x2='34' y2='10' stroke='#00ff00' stroke-width='2' marker-start='url(#m)' marker-end='url(#m)'/></svg>",
+        0, 0,
+    )?
+    // Start marker at (6, 10) and end marker at (34, 10) are red.
+    let p0 = (10u64 * 40 + 6) * 4
+    let p1 = (10u64 * 40 + 34) * 4
+    assert s.pixels[p0] == 255u8 && s.pixels[p0 + 1] == 0u8
+    assert s.pixels[p1] == 255u8 && s.pixels[p1 + 1] == 0u8
+
+    // Marker cycle terminates cleanly.
+    let cyc = render(
+        b"<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'><defs><marker id='a' markerWidth='4' markerHeight='4'><line x1='0' y1='0' x2='4' y2='4' stroke='#f00' marker-end='url(#a)'/></marker></defs><line x1='2' y1='2' x2='14' y2='14' stroke='#0f0' marker-end='url(#a)'/></svg>",
+        0, 0,
+    )?
+    assert cyc.width == 16 && cyc.height == 16
+}

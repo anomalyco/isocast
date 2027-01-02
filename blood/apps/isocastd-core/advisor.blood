@@ -74,23 +74,52 @@ priv fn device_list_text(choices: [std.json.Value]) -> str {
     std.text.join(parts, ", ")
 }
 
+priv fn find_mic_row(devices: std.json.Value, choices: [std.json.Value], query: str) -> Option<std.json.Value> {
+    if query.is_empty() || query == "default" { return .None }
+    let real: Vec<std.json.Value> = []
+    let screens: Vec<std.json.Value> = []
+    for dev in choices {
+        let id = isocast.proto.text(dev, "id", "")
+        if is_device_screen_id(devices, id) { screens.push(dev.clone()) }
+        else { real.push(dev.clone()) }
+    }
+    for dev in real {
+        if isocast.proto.text(dev, "id", "") == query { return .Some(dev.clone()) }
+    }
+    for dev in screens {
+        if isocast.proto.text(dev, "id", "") == query { return .Some(dev.clone()) }
+    }
+    if find_device_row(real, query) is .Some(found) { return .Some(found) }
+    let lower = std.text.ascii_lower_str(query)
+    for dev in screens {
+        if std.text.ascii_lower_str(isocast.proto.text(dev, "name", "")) == lower {
+            return .Some(dev.clone())
+        }
+    }
+    .None
+}
+
 priv fn init_device(devices: std.json.Value, group: str, query: str) -> str fails { isocast.proto.RpcError } {
     if query == "none" { return "" }
     let choices = isocast.proto.items(isocast.proto.get(devices, group))
+    let is_mics = group == "microphones"
     if !query.is_empty() && query != "main" && query != "default" {
-        let .Some(found) = find_device_row(choices, query) else {
+        let hit = if is_mics { find_mic_row(devices, choices, query) } else { find_device_row(choices, query) }
+        let .Some(found) = hit else {
             fail isocast.proto.invalid("$group: device not found; choose from ${device_list_text(choices)}, or none")
         }
         return isocast.proto.text(found, "id", "")
     }
-    if !query.is_empty() {
-        if find_device_row(choices, query) is .Some(exact) && isocast.proto.text(exact, "id", "") == query {
+    if !query.is_empty() && (!is_mics || query != "default") {
+        let hit = if is_mics { find_mic_row(devices, choices, query) } else { find_device_row(choices, query) }
+        if hit is .Some(exact) && isocast.proto.text(exact, "id", "") == query {
             return query.clone()
         }
     }
     let fallback = ""
     for dev in choices {
         let id = isocast.proto.text(dev, "id", "")
+        if is_mics && is_device_screen_id(devices, id) { continue }
         let ck = isocast.proto.text(dev, "kind", "")
         if group == "cameras" && (ck == "device_screen" || ck == "desk_view") { continue }
         if fallback.is_empty() || isocast.proto.flag(dev, "main", false) || isocast.proto.flag(dev, "default", false) { fallback = id }
@@ -191,7 +220,7 @@ priv fn starting_fps(machine: std.json.Value) -> u32 {
 
 priv fn init_setup(mut s: Server, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, p: std.json.Value)
     -> std.json.Value needs { Host } fails { isocast.proto.RpcError } {
-    let d = s.ctl.snapshot.devices
+    let d = devices_with_screen_mics(s)
     let perms = isocast.proto.get(d, "permissions")
     let displays = isocast.proto.items(isocast.proto.get(d, "displays"))
     let cameras = isocast.proto.items(isocast.proto.get(d, "cameras"))
@@ -328,15 +357,16 @@ priv fn init_setup(mut s: Server, mut out: isocast.control.Outcome, caller: isoc
     if mic_arg == "none" {
         ()
     } else if mic_arg.is_empty() || mic_arg == "default" {
-        if (mics.find { row => isocast.proto.flag(row, "default", false) }) is .Some(found) {
+        let real_mics = [row.clone() for row in mics if !is_device_screen_id(d, isocast.proto.text(row, "id", ""))]
+        if (real_mics.find { row => isocast.proto.flag(row, "default", false) }) is .Some(found) {
             mic_row = .Some(found)
             mic_dev = "default"
-        } else if !mics.is_empty() {
-            mic_row = .Some(mics[0].clone())
-            mic_dev = isocast.proto.text(mics[0], "id", "default")
+        } else if !real_mics.is_empty() {
+            mic_row = .Some(real_mics[0].clone())
+            mic_dev = isocast.proto.text(real_mics[0], "id", "default")
         }
     } else {
-        let .Some(found) = find_device_row(mics, mic_arg) else {
+        let .Some(found) = find_mic_row(d, mics, mic_arg) else {
             fail isocast.proto.invalid("microphone ${std.json.encode(mic_arg)} matches no microphone; microphones: ${device_list_text(mics)}, \"default\" or \"none\"")
         }
         mic_dev = isocast.proto.text(found, "id", "")
@@ -351,7 +381,7 @@ priv fn init_setup(mut s: Server, mut out: isocast.control.Outcome, caller: isoc
                 else { "Microphone: ${std.json.encode(mname)}." })
             let row = isocast.proto.object([("id", isocast.proto.string("mic")), ("name", isocast.proto.string("Mic")),
                 ("kind", isocast.proto.string("microphone")), ("device", isocast.proto.string(mic_dev))])
-            if mic_dev != "default" {
+            if mic_dev != "default" && !is_device_screen_id(d, mic_dev) {
                 if !mname.is_empty() { row = assigned(row, "device_name", isocast.proto.string(mname)) }
                 if !mmodel.is_empty() { row = assigned(row, "device_model", isocast.proto.string(mmodel)) }
             }
@@ -998,10 +1028,14 @@ priv fn benchmark(mut s: Server, io: reactor.Loop, mut out: isocast.control.Outc
     let applied = if apply {
         let scene = s.ctl.scene.clone()
         let vertical = s.ctl.vertical.clone()
+        let cscenes = s.ctl.canvas_scenes.clone()
+        let cpreviews = s.ctl.canvas_previews.clone()
         let done = isocast.control.apply_document(mut s.ctl, mut out, caller, setup.raw, false)?
         if s.demand.running {
             s.ctl.scene = scene
             s.ctl.vertical = vertical
+            s.ctl.canvas_scenes = cscenes
+            s.ctl.canvas_previews = cpreviews
         }
         done
     } else { std.json.Value.Null }

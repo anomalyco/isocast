@@ -580,7 +580,7 @@ run xcrun actool "$root/assets/Isocast.icon" --compile "$app/Contents/Resources"
     --platform macosx --minimum-deployment-target 14.0 --app-icon Isocast \
     --output-partial-info-plist "$output/work/icon.plist"
 run ditto "$app/Contents/Resources" "$engine/Contents/Resources"
-if [ "$app_target" = isocast-ui-blood ]; then
+if [ "$app_target" = isocast-ui-blood ] || [ "$engine_target" = isocastd-blood ]; then
     run mkdir -p "$app/Contents/Resources/fonts"
     run cp assets/fonts/*.ttf assets/fonts/LICENSE-* "$app/Contents/Resources/fonts/"
 fi
@@ -656,6 +656,7 @@ for name in sys.argv[8:]:
             sys.exit(f"unexpected companion: {p}; check ISOCAST_BLOOD_BUNDLE")
 if ui=="isocast-ui-blood":
     check_blood(app/"Contents/MacOS/isocast-ui")
+if ui=="isocast-ui-blood" or daemon=="isocastd-blood":
     for src in Path("assets/fonts").glob("*.ttf"):
         dst=app/"Contents/Resources/fonts"/src.name
         regular(dst)
@@ -801,7 +802,7 @@ if sys.argv[11]=="isocastd-blood":
     paths.append(f"{engine}/Helpers/isocast-browser")
 if sys.argv[10]=="1":
     paths.extend(str(Path(p).relative_to(app)) for p in sys.argv[13:])
-if target=="isocast-ui-blood":
+if target=="isocast-ui-blood" or sys.argv[11]=="isocastd-blood":
     paths.extend(str(p.relative_to(app)) for p in sorted((app/"Contents/Resources/fonts").glob("*.ttf")))
 hashes={p:hashlib.sha256((app/p).read_bytes()).hexdigest() for p in paths}
 r=dict(schema=1,version=sys.argv[2],signing=sys.argv[3],app_target=target,

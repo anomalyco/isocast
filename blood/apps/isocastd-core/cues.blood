@@ -3,7 +3,7 @@ namespace isocastd_core
 // Queue mutation, guards, scene changes and watch notifications all run on
 // the RPC thread. Nothing with a heap owner is sent to the media worker.
 priv struct CueInfo {
-    id: str, by: str, words: str, guard: str, target: str = "", target_name: str = "",
+    id: str, by: str, words: str, guard: str, target: str = "", target_name: str = "", canvas: str = "",
     source: str = "", scene: str = "", length: u64 = 0, due: u64 = 0,
     caller: isocast.proto.Caller = .LocalPerson { by: "local" },
     grant_gen: u64 = 0, shot_parent: str = "",
@@ -328,16 +328,18 @@ priv fn plan_cue(setup: isocast.proto.Setup, row: std.json.Value, by: str, i: u6
     let id = isocast.proto.text(row, "id", "")
     let guard = isocast.proto.text(row, "only_if_scene", "")
     if !guard.is_empty() && !(setup.scenes.any { sc => sc.id == guard }) { fail isocast.proto.invalid("$path.only_if_scene: unknown scene") }
-    let meta = CueInfo { id: id.clone(), by: by.clone(), words: "", guard, when: when.clone(), what: what.clone() }
+    let verb = isocast.proto.text(what, "action", "")
+    let action_canvas = if verb == "scene.switch" || verb == "transition.take" {
+        parse_cue_canvas(setup, args, path, if verb == "transition.take" { "take a preview on" } else { "switch scenes on" })?
+    } else { "" }
+    let meta = CueInfo { id: id.clone(), by: by.clone(), words: "", guard, canvas: action_canvas.clone(), when: when.clone(), what: what.clone() }
     let trigger = if isocast.proto.get(when, "countdown_ends").as_str() is .Some(source) {
         for src in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
             if isocast.proto.text(src, "id", "") == source && isocast.proto.text(src, "kind", "") == "text" {
                 meta.length = isocast.proto.number(src, "countdown_seconds", 0).saturating_mul(1000)
             }
         }
-        for sc in setup.scenes {
-            if (sc.items.any { it => it.visible && it.source == source }) { meta.scene = sc.id.clone(); break }
-        }
+        meta.scene = cue_countdown_scene(setup, source, action_canvas)
         if meta.length == 0 || meta.scene.is_empty() { fail isocast.proto.invalid("$path.when.countdown_ends: choose a countdown in a scene") }
         meta.source = source.clone()
         meta.words = "When the countdown in \"${scene_label(setup, meta.scene)}\" ends, "
@@ -358,15 +360,19 @@ priv fn plan_cue(setup: isocast.proto.Setup, row: std.json.Value, by: str, i: u6
         meta.words = "In $delay seconds, "
         isocast.cues.Trigger.AfterMs((delay*1000.0).to_u64())
     }
-    let verb = isocast.proto.text(what, "action", "")
+    let on_suffix = if !action_canvas.is_empty() && action_canvas != "main" { " on the $action_canvas canvas" } else { "" }
     let action = match verb {
         "scene.switch" => {
             let dest = isocast.proto.text(args, "scene", "")
             if !(setup.scenes.any { sc => sc.id == dest }) { fail isocast.proto.invalid("$path.do.args.scene: unknown scene") }
             meta.target = dest.clone()
             meta.target_name = scene_label(setup, dest)
-            meta.words.push("switch to \"${meta.target_name}\"")
-            isocast.cues.Action.SwitchScene { scene: dest, canvas: "main" }
+            meta.words.push("switch to \"${meta.target_name}\"$on_suffix")
+            isocast.cues.Action.SwitchScene { scene: dest, canvas: action_canvas.clone() }
+        },
+        "transition.take" => {
+            meta.words.push("put the preview on air$on_suffix")
+            isocast.cues.Action.Take { canvas: action_canvas.clone() }
         },
         "recording.stop" => { meta.words.push("stop recording"); isocast.cues.Action.StopRecord },
         "streaming.stop" => { meta.words.push("stop streaming"); isocast.cues.Action.StopStream },
@@ -386,12 +392,16 @@ priv fn plan_cue(setup: isocast.proto.Setup, row: std.json.Value, by: str, i: u6
             meta.words.push("$label \"$name\"")
             isocast.cues.Action.SetMute { source: id, muted }
         },
-        _ => fail isocast.proto.invalid("$path.do.action: expected scene.switch, program.screenshot, recording.stop, streaming.stop, cover.on, audio.mute or audio.unmute"),
+        _ => fail isocast.proto.invalid("$path.do.action: expected scene.switch, transition.take, program.screenshot, recording.stop, streaming.stop, cover.on, audio.mute or audio.unmute"),
     }
     (isocast.cues.Cue { id, trigger, action }, meta)
 }
 
 priv fn cue_warning(setup: isocast.proto.Setup, info: CueInfo) -> str {
+    if !info.canvas.is_empty() && info.canvas != "main" &&
+        (try isocast.control.check_independent_canvas(setup, info.canvas, "switch scenes on")).is_err() {
+        return "the ${info.canvas} canvas is no longer available for this action"
+    }
     if !info.target.is_empty() && !(setup.scenes.any { sc => sc.id == info.target }) {
         return "\"${info.target_name}\" was removed; the cue will be skipped"
     }
@@ -568,7 +578,22 @@ priv fn cue_deadline(plan: Plan) -> Option<u64> {
 priv fn cue_command(action: isocast.cues.Action, revision: u64) -> isocast.proto.Request {
     let req = isocast.proto.Request { method: "", notification: true }
     match action {
-        .SwitchScene { scene, .. } => { req.method = "switch_scene"; req.params = isocast.proto.object([("scene", isocast.proto.string(scene))]) },
+        .SwitchScene { scene, canvas } => {
+            req.method = "switch_scene"
+            req.params = if canvas.is_empty() || canvas == "main" {
+                isocast.proto.object([("scene", isocast.proto.string(scene))])
+            } else {
+                isocast.proto.object([("scene", isocast.proto.string(scene)), ("canvas", isocast.proto.string(canvas))])
+            }
+        },
+        .Take { canvas } => {
+            req.method = "take"
+            req.params = if canvas.is_empty() || canvas == "main" {
+                isocast.proto.object([])
+            } else {
+                isocast.proto.object([("canvas", isocast.proto.string(canvas))])
+            }
+        },
         .StopRecord => req.method = "request_stop",
         .StopStream => req.method = "stream_stop",
         .Cover { on, .. } => { req.method = "cover"; req.params = isocast.proto.object([("on", isocast.proto.value(on))]) },
@@ -586,12 +611,12 @@ priv fn fire_cues(mut s: Server) needs { Host, std.sys.Fs, mediaio.Storage } fai
     prune_revoked_cues(mut s)
     if s.plan.info.is_empty() || s.ctl.shutdown_requested { return }
     let now = micros()/1000
-    let visible = on_air(s.ctl)
     let moved: Vec<str> = []
     let ends: Vec<str> = []
     for meta in mut s.plan.info {
         if meta.source.is_empty() { continue }
-        if visible == meta.scene {
+        let visible = on_air_on(s.ctl, meta.canvas)
+        if cue_countdown_visible(s.ctl, meta.source, meta.canvas) {
             if meta.due == 0 { meta.due = now.saturating_add(meta.length) }
             if meta.due <= now { ends.push(meta.source.clone()) }
         } else {
@@ -601,8 +626,9 @@ priv fn fire_cues(mut s: Server) needs { Host, std.sys.Fs, mediaio.Storage } fai
     }
     if moved.is_empty() && ends.is_empty() && (s.plan.queue.next_deadline_ms() ?? std.u64.MAX) > now { return }
     for id in moved { let _ = s.plan.queue.cancel(.Id(id.clone())) }
-    s.plan.busy = s.plan.queue.defer_pictures(now, 4u64.saturating_sub(s.shots.len()))
-    let ready = s.plan.queue.on_tick(now, Host.wall())
+    let wall = Host.wall()
+    s.plan.busy = s.plan.queue.defer_pictures(now, wall, 4u64.saturating_sub(s.shots.len()))
+    let ready = s.plan.queue.on_tick(now, wall)
     for source in ends { ready.append_cloned(s.plan.queue.on_countdown_end(source, now)) }
     let i = 0u64
     while i < s.plan.info.len() {
@@ -611,10 +637,13 @@ priv fn fire_cues(mut s: Server) needs { Host, std.sys.Fs, mediaio.Storage } fai
         let .Some(info) = s.plan.info.try_remove(i) else { break }
         let why = cue_warning(s.ctl.setup, info)
         let late = 0u64
-        let air = on_air(s.ctl)
+        let air = on_air_on(s.ctl, info.canvas)
         if moved.contains(id) { why = "the operator moved on" }
         else if s.plan.queue.held_since_ms().is_some() || !(ready.any { f => f.id == id }) { why = "cues were held" }
         else if !info.guard.is_empty() && info.guard != air { why = "\"${scene_label(s.ctl.setup, air)}\" is on air" }
+        else if info.action is .SwitchScene { scene: dest, canvas: cid } && isocast.control.canvas_scene_of(s.ctl, cid) == dest {
+            why = if s.ctl.cover.on { "\"${scene_label(s.ctl.setup, dest)}\" was already selected for the return" } else { "\"${scene_label(s.ctl.setup, dest)}\" was already on air" }
+        }
         if why.is_empty() {
             let .Some(k) = (ready.find_index { f => f.id == id }) else { continue }
             late = ready[k].late_ms
@@ -636,15 +665,22 @@ priv fn fire_cues(mut s: Server) needs { Host, std.sys.Fs, mediaio.Storage } fai
                         let dispatch_caller = if verified_caller is .LocalPerson { .. } {
                             isocast.proto.Caller.LocalPerson { by: info.by.clone() }
                         } else { verified_caller }
-                        let tick = command_tick(mut s, req.method)
-                        let command = isocast.control.handle_rpc(mut s.ctl, dispatch_caller, req, tick, Host.wall())
-                        if command.reply is .Immediate(text) {
-                            let error = isocast.proto.get(std.json.Value.parse(text) ?? .Null, "error")
-                            if !error.is_null() { why = scrub(s, isocast.proto.text(error, "message", "action failed")) }
+                        let prep: Result<(), isocast.proto.RpcError> = if req.method == "switch_scene" || req.method == "take" {
+                            try prepare_switch_transition(s, dispatch_caller, mut req)
+                        } else { .Ok(()) }
+                        if prep is .Err(err) {
+                            why = scrub(s, err.message)
+                        } else {
+                            let tick = command_tick(mut s, req.method)
+                            let command = isocast.control.handle_rpc(mut s.ctl, dispatch_caller, req, tick, Host.wall())
+                            if command.reply is .Immediate(text) {
+                                let error = isocast.proto.get(std.json.Value.parse(text) ?? .Null, "error")
+                                if !error.is_null() { why = scrub(s, isocast.proto.text(error, "message", "action failed")) }
+                            }
+                            if (command.effects.any { e => e is .SaveSetupAtomic { .. } }) { let _ = record_edit(mut s, mut command, dispatch_caller, req.params) }
+                            handle(mut s, 0, command)?
+                            s.scene_tick = 0
                         }
-                        if (command.effects.any { e => e is .SaveSetupAtomic { .. } }) { let _ = record_edit(mut s, mut command, dispatch_caller, req.params) }
-                        handle(mut s, 0, command)?
-                        s.scene_tick = 0
                     }
                 },
             }

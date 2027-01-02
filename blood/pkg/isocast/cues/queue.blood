@@ -11,7 +11,8 @@ pub enum Action {
 pub struct Cue { pub id: str, pub trigger: Trigger, pub action: Action }
 pub struct WaitingCue {
     pub cue: Cue, pub by: str, pub deadline_ms: Option<u64> = .None,
-    pub remaining_ms: Option<u64> = .None, priv released_ms: Option<u64> = .None, priv blocked: Option<u64> = .None
+    pub remaining_ms: Option<u64> = .None, priv released_ms: Option<u64> = .None, priv blocked: Option<u64> = .None,
+    priv retry_ms: Option<u64> = .None
 }
 pub struct FiredCue { pub id: str, pub action: Action, pub by: str, pub fired_ms: u64, pub late_ms: u64 }
 pub enum Outcome { Fired, Succeeded, Failed(str), Cancelled, Replaced, Missed }
@@ -96,6 +97,7 @@ pub fn CueQueue.hold(mut q: CueQueue, on: bool, by: str, now_ms: u64) {
     q.held_since = if on { .Some(now_ms) } else { .None }
     if on {
         for w in mut q.waiting {
+            w.retry_ms = .None
             if w.deadline_ms is .Some(due) {
                 w.remaining_ms = .Some(due.saturating_sub(now_ms))
                 w.deadline_ms = .None
@@ -130,7 +132,8 @@ pub fn CueQueue.next_deadline_ms(q: CueQueue) -> Option<u64> {
             .AfterMs(_) => w.deadline_ms ?? continue,
             .AtUnixMs(target) => {
                 let .Some((mono, unix)) = q.clocks else { return .Some(0) }
-                mono.saturating_add(target.saturating_sub(unix))
+                let base = mono.saturating_add(target.saturating_sub(unix))
+                std.num.max(base, w.retry_ms ?? 0)
             }
         }
         next = .Some(std.num.min(next ?? due, due))
@@ -139,12 +142,24 @@ pub fn CueQueue.next_deadline_ms(q: CueQueue) -> Option<u64> {
 }
 // Leave blocked requests in the cancellable queue. Other actions, especially
 // privacy controls, must not sit behind a slow capture.
-pub fn CueQueue.defer_pictures(mut q: CueQueue, now: u64, available: u64) -> bool {
+pub fn CueQueue.defer_pictures(mut q: CueQueue, now: u64, now_unix_ms: u64, available: u64) -> bool {
     let slots = available
     let busy = false
     if q.held_since.is_some() { return false }
     for w in mut q.waiting {
         if !(w.cue.action is .Screenshot { .. }) { continue }
+        if w.cue.trigger is .AtUnixMs(target) {
+            if target > now_unix_ms { continue }
+            if w.released_ms is .Some(at) { if now_unix_ms - target > now.saturating_sub(at) { continue } }
+            if w.retry_ms is .Some(r) { if r > now { continue } }
+            if slots > 0 { slots -= 1; w.retry_ms = .None; continue }
+            let start = w.blocked ?? now
+            if now.saturating_sub(start) >= 3000 { w.retry_ms = .None; continue }
+            w.blocked = .Some(start)
+            w.retry_ms = .Some(now.saturating_add(25))
+            busy = true
+            continue
+        }
         let due = w.deadline_ms ?? continue
         if due > now { continue }
         if slots > 0 { slots -= 1; continue }
@@ -171,6 +186,7 @@ priv fn collect(mut q: CueQueue, now: u64, event: Option<view str>, unix: u64) -
             },
             (.None, .AtUnixMs(due)) if due <= unix => {
                 if w.released_ms is .Some(at) { if unix - due > now.saturating_sub(at) { missed = true } }
+                if !missed { if w.retry_ms is .Some(r) { if r > now { i += 1; continue } } }
                 unix - due
             },
             (.Some(source), .CountdownEnds { source_id }) if source == source_id => 0u64,
@@ -266,4 +282,18 @@ test "bounded waiting and history, replacement, cancellation, dry runs and atomi
     assert q.list().len() == 64 && q.recent().len() == 2 && q.recent()[1].id == "1" && q.recent()[1].outcome is .Replaced
     assert q.list().any { w => w.cue.id == "2" } && q.list().any { w => w.cue.id == "new" }
     assert q.cancel(.All) == 64 && q.recent().len() == 64 && q.recent()[63].id == "1"
+}
+test "when.at screenshot cues defer while workers are busy and expire after 3s" {
+    let q = CueQueue.new()
+    q.set([Cue { id: "s1", trigger: .AtUnixMs(1000), action: .Screenshot { path: "" } },
+        Cue { id: "s2", trigger: .AtUnixMs(1000), action: .Screenshot { path: "" } }], .Append, false, "desk", 100)?
+    assert q.defer_pictures(100, 1000, 0)
+    assert q.on_tick(100, 1000).len() == 0
+    assert q.next_deadline_ms() == .Some(125)
+    assert q.defer_pictures(125, 1025, 1)
+    let first = q.on_tick(125, 1025)
+    assert first.len() == 1 && first[0].id == "s1"
+    assert !q.defer_pictures(3100, 4000, 0)
+    let second = q.on_tick(3100, 4000)
+    assert second.len() == 1 && second[0].id == "s2"
 }
