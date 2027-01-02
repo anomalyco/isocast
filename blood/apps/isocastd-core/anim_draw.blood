@@ -906,7 +906,7 @@ priv fn emit_eval_draw_layers(
                 return
             }
             if np.sheared {
-                status.incomplete = true
+                mark_cover_unsafe(mut status)
                 if pool.renders_done >= pool.render_limit { status.caller_bound = true }
                 return
             }
@@ -920,7 +920,7 @@ priv fn emit_eval_draw_layers(
                 return
             }
             if pose.sheared {
-                status.incomplete = true
+                mark_cover_unsafe(mut status)
                 if pool.renders_done >= pool.render_limit { status.caller_bound = true }
                 return
             }
@@ -966,7 +966,7 @@ priv fn emit_eval_draw_layers(
             let dummy = dummy_source(dr.item.scene, "scene", nat_size[0], nat_size[1], setup.canvas.fps)
             finalize_picture_layers(mut tmp, 0, dr, use_w, use_h, dummy, use_pose, override_blend, align)
         } else if !dr.is_ghost {
-            status.incomplete = true
+            mark_cover_unsafe(mut status)
         }
     } else if !dr.item.source.is_empty() {
         let src_at = setup.sources.find_index { s => s.id == dr.item.source }
@@ -997,6 +997,9 @@ priv fn emit_eval_draw_layers(
                     }
                     if dr.is_ghost && fst.incomplete { return }
                     merge_status(mut status, fst)
+                } else if !src.filters.is_null() {
+                    if dr.is_ghost { return }
+                    mark_cover_unsafe(mut status)
                 }
                 if dr.is_ghost {
                     if !apply_ghost_temporal(gpu, mut tmp, 0, setup, src, dr.item, selected, layout_name, view, d.epoch, mut lcache, d.version, pool.covered || d.covered, lctx.anim_now_ns) {
@@ -1019,6 +1022,7 @@ priv fn emit_eval_draw_layers(
                 let is_sound_only = src.kind == "media" && (clips.any { c => c.id == src.id && c.sound_only })
                 if !isocast.control.audio_only(src.kind) && !is_sound_only && source_enabled(setup, src.id) {
                     status.incomplete = true
+                    if cover_expects_source_picture(src.kind) { status.cover_unsafe = true }
                 }
             }
         } else if dr.is_ghost && dr.ghost_src is .Some(gm) &&
@@ -1042,7 +1046,7 @@ priv fn emit_eval_draw_layers(
         }
         // Skip the exit draw completely when a ghost source's picture is unavailable.
         if dr.is_ghost && tmp.layers.is_empty() { return }
-        if !dr.is_ghost && src_at.is_none() { status.incomplete = true }
+        if !dr.is_ghost && src_at.is_none() { mark_cover_unsafe(mut status) }
     } else if !dr.item.text_key.is_empty() {
         let surf_opt: Option<frame.SurfaceDesc> = .None
         if (clips.find_index { v => v.id == dr.item.text_key && !v.inline_image }) is .Some(ci) {
@@ -1061,7 +1065,7 @@ priv fn emit_eval_draw_layers(
             let dummy = dummy_source(dr.item.text_key, "text", surface.width, surface.height, 0)
             finalize_picture_layers(mut tmp, 0, dr, use_w, use_h, dummy, use_pose, override_blend, align)
         } else if !dr.is_ghost {
-            status.incomplete = true
+            mark_cover_unsafe(mut status)
         }
     } else if !dr.item.image_key.is_empty() {
         let surf_opt: Option<frame.SurfaceDesc> = .None
@@ -1081,7 +1085,7 @@ priv fn emit_eval_draw_layers(
             let dummy = dummy_source(dr.item.image_key, "image", surface.width, surface.height, 0)
             finalize_picture_layers(mut tmp, 0, dr, use_w, use_h, dummy, use_pose, override_blend, align)
         } else if !dr.is_ghost {
-            status.incomplete = true
+            mark_cover_unsafe(mut status)
         }
     }
 
@@ -1197,6 +1201,7 @@ priv fn emit_eval_draw_svd(
     let sub = compositor.Scene.new(ow, oh, d.epoch)
     sub.background = compositor.Rgba.transparent()
     sub.time_ns = view.time_ns
+    sub.strict = d.covered
     for l in sub_layers {
         let id = sub.layers.len() + 1
         let copy = l.clone()
@@ -1205,6 +1210,8 @@ priv fn emit_eval_draw_svd(
         sub.layers.push(copy)
     }
     let .Some(surf) = render_into_offscreen(mut gpu, caps, mut pool, mut sub, ow, oh, scene_fmt, false) else {
+        mark_cover_unsafe(mut status)
+        if pool.renders_done >= pool.render_limit { status.caller_bound = true }
         return false
     }
     let dw = ow.to_f64() * (s1 / k)
@@ -1255,7 +1262,7 @@ priv fn emit_multiclip_batch(
     let rw = scene.logical_width
     let rh = scene.logical_height
     if rw == 0 || rh == 0 || too_large([rw, rh]) {
-        status.incomplete = true
+        mark_cover_unsafe(mut status)
         return
     }
     let prefer_scene = rw == setup.canvas.width && rh == setup.canvas.height
@@ -1263,9 +1270,11 @@ priv fn emit_multiclip_batch(
     let sub = compositor.Scene.new(rw, rh, d.epoch)
     sub.background = compositor.Rgba.transparent()
     sub.time_ns = view.time_ns
+    sub.strict = d.covered
     for l in layers {
         let .Some(pc) = make_parent_clip(l.dst_rect, l.rotation_rad, boxes[k]) else {
             status.incomplete = true
+            if !boxes[k].empty && boxes[k].w > 0.0 && boxes[k].h > 0.0 { status.cover_unsafe = true }
             continue
         }
         let copy = l.clone()
@@ -1273,7 +1282,8 @@ priv fn emit_multiclip_batch(
         copy.blend = .Normal
         let id = sub.layers.len() + 1
         if id > limit {
-            status.incomplete = true
+            mark_cover_unsafe(mut status)
+            scene.truncated_layers = scene.truncated_layers.saturating_add(1)
             break
         }
         copy.id = id
@@ -1282,7 +1292,7 @@ priv fn emit_multiclip_batch(
     }
     if sub.layers.is_empty() { return }
     let .Some(cur_surf) = render_into_offscreen(mut gpu, caps, mut pool, mut sub, rw, rh, scene_fmt, prefer_scene) else {
-        status.incomplete = true
+        mark_cover_unsafe(mut status)
         if pool.renders_done >= pool.render_limit { status.caller_bound = true }
         return
     }
@@ -1292,25 +1302,33 @@ priv fn emit_multiclip_batch(
     while j > 1 {
         j -= 1
         let .Some(pc) = make_parent_clip(full, 0.0, boxes[j]) else {
+            release_offscreen_slot(mut pool, surf.token)
             status.incomplete = true
+            if !boxes[j].empty && boxes[j].w > 0.0 && boxes[j].h > 0.0 { status.cover_unsafe = true }
             return
         }
         let step = compositor.Scene.new(rw, rh, d.epoch)
         step.background = compositor.Rgba.transparent()
         step.time_ns = view.time_ns
+        step.strict = d.covered
         let sl = compositor.Layer.surface(1, surf, full, 1)
         sl.premultiplied = true
         sl.clip = .Some(pc)
         step.layers.push(sl)
-        let .Some(next_surf) = render_into_offscreen(mut gpu, caps, mut pool, mut step, rw, rh, scene_fmt, prefer_scene) else {
-            status.incomplete = true
+        let next_opt = render_into_offscreen(mut gpu, caps, mut pool, mut step, rw, rh, scene_fmt, prefer_scene)
+        let .Some(next_surf) = next_opt else {
+            mark_cover_unsafe(mut status)
             if pool.renders_done >= pool.render_limit { status.caller_bound = true }
             return
         }
+        // Recycle the prior step's slot only after confirmed completion.
+        release_offscreen_slot(mut pool, surf.token)
         surf = next_surf
     }
     let .Some(outer_pc) = make_parent_clip(full, 0.0, boxes[0]) else {
+        release_offscreen_slot(mut pool, surf.token)
         status.incomplete = true
+        if !boxes[0].empty && boxes[0].w > 0.0 && boxes[0].h > 0.0 { status.cover_unsafe = true }
         return
     }
     let fl = compositor.Layer.surface(1, surf, full, 1)
@@ -1370,14 +1388,14 @@ priv fn draw_eval_scene_resolved(
 
     for dr in ev.draws {
         if pool.visits >= MAX_OFFSCREEN_VISITS {
-            status.incomplete = true
+            mark_cover_unsafe(mut status)
             status.caller_bound = true
             scene.truncated_layers = scene.truncated_layers.saturating_add(1)
             break
         }
         pool.visits += 1
         if scene.layers.len() >= limit {
-            status.incomplete = true
+            mark_cover_unsafe(mut status)
             scene.truncated_layers = scene.truncated_layers.saturating_add(1)
             break
         }
@@ -1387,7 +1405,7 @@ priv fn draw_eval_scene_resolved(
         if cid > 0 {
             let ci = (cid - 1).to_u64()
             if ci >= ev.clips.len() {
-                status.incomplete = true
+                mark_cover_unsafe(mut status)
                 continue
             }
             if clip_cache[ci] is .Some(cached) {
@@ -1397,7 +1415,7 @@ priv fn draw_eval_scene_resolved(
                 rc = finalize_clip_chain(st)
                 clip_cache[ci] = .Some(rc.clone())
             }
-            if rc.incomplete { status.incomplete = true }
+            if rc.incomplete { mark_cover_unsafe(mut status) }
             if rc.empty { continue }
         } else if cid > 0 {
             continue
@@ -1429,7 +1447,7 @@ priv fn draw_eval_scene_resolved(
                     if pending_layers.len() < limit {
                         pending_layers.push(l.clone())
                     } else {
-                        status.incomplete = true
+                        mark_cover_unsafe(mut status)
                         scene.truncated_layers = scene.truncated_layers.saturating_add(1)
                     }
                 } else {
@@ -1454,6 +1472,7 @@ priv fn draw_eval_scene_resolved(
                 if rc.boxes.len() == 1 {
                     let .Some(pc) = make_parent_clip(layer.dst_rect, layer.rotation_rad, rc.boxes[0]) else {
                         status.incomplete = true
+                        if !rc.boxes[0].empty && rc.boxes[0].w > 0.0 && rc.boxes[0].h > 0.0 { status.cover_unsafe = true }
                         continue
                     }
                     layer.clip = .Some(pc)
@@ -1665,7 +1684,7 @@ priv fn render_scene_items_resolved(
             view.canvas.is_empty() && selected == d.scene &&
             lcache.anim.active_scene_id == sid && lcache.anim.active_version == d.version
         if is_active_main && !lcache.anim.active_tree_ok {
-            status.incomplete = true
+            mark_cover_unsafe(mut status)
             status.layout_failed = true
             return false
         }
@@ -1793,6 +1812,11 @@ priv fn render_scene_items_resolved(
             } else {
                 evaluate_still_tree(lcache.anim.cover_compiled[ci].tree, lcache.anim.bank)
             }
+            if ev.anim_incomplete {
+                mark_cover_unsafe(mut status)
+                status.layout_failed = true
+                return false
+            }
             draw_eval_scene_resolved(
                 mut gpu, caps, mut pool, mut lcache, lctx, mut scene, setup, d, ev, canvas,
                 index, live, clips, [], selected, layout_name, view, domain, limit,
@@ -1806,7 +1830,7 @@ priv fn render_scene_items_resolved(
         mut lcache, lctx, setup, d, selected, layout_name, canvas, use_active_motion && !is_priv, is_nested,
     )
     if !ok {
-        status.incomplete = true
+        mark_cover_unsafe(mut status)
         status.layout_failed = true
         return false
     }
@@ -1925,7 +1949,7 @@ priv fn render_scene_items_resolved(
         } else {
             evaluate_still_tree(tree, lcache.anim.bank)
         }
-        if can_cache_cover && lcache.anim.cover_compiled.len() < MAX_COVER_COMPILED {
+        if can_cache_cover && !tree.anim_incomplete && lcache.anim.cover_compiled.len() < MAX_COVER_COMPILED {
             let se: Option<EvalScene> = if is_cov_static { .Some(out_ev.clone()) } else { .None }
             lcache.anim.cover_compiled.push(CachedCoverTree {
                 scene_id: sid.clone(), canvas_id: layout_name.clone(),
@@ -1933,6 +1957,11 @@ priv fn render_scene_items_resolved(
             })
         }
         out_ev
+    }
+    if d.covered && ev.anim_incomplete {
+        mark_cover_unsafe(mut status)
+        status.layout_failed = true
+        return false
     }
     draw_eval_scene_resolved(
         mut gpu, caps, mut pool, mut lcache, lctx, mut scene, setup, d, ev, canvas,
@@ -3067,5 +3096,121 @@ test "exiting items keep evaluated keyframe pose, retire canceled freeze and sha
         assert shown_renders == 2
         assert off.renders_done == shown_renders
         assert mid3.layers.len() == 1
+    }
+}
+
+test "isolated covered extra-canvas snapshot preserves plain-group keyframe and fails closed when missing" {
+    let mock = std.sync.Shared.new_mutex(MockTransState {})
+    defer std.sync.Shared.release_mutex(move mock)
+    let sim = compositor.SimOptions.default()
+    let caps = sim.caps
+    provide { Host.Disabled, MockTransHost(mock), MockTransSurfaces(mock), compositor.Compositor.Sim(sim), typeset.Typeset.Sim } {
+        let gpu = compositor.Compositor.open(compositor.Config.default())?
+        defer compositor.Compositor.close(move gpu)
+        let off = offscreen_pool_new(ENGINE_OFFSCREEN_BASE, ENGINE_MAX_MASK_BANKS, ENGINE_MAX_OFFSCREEN_BYTES)
+        defer release_offscreen_pool(mut off, mut gpu)
+        let screen = StandIn {}
+
+        let kfs: Vec<std.json.Value> = []
+        for i in 0..MAX_KEYFRAME_SETS {
+            kfs.push(isocast.proto.parse_json("{\"id\":\"u$i\",\"frames\":[{\"at\":0,\"opacity\":1}]}")?)
+        }
+        kfs.push(isocast.proto.parse_json(r#"{"id":"hold","frames":[{"at":0,"translate":[-160,0]},{"at":1,"translate":[-160,0]}]}"#)?)
+        let orig = isocast.proto.from_setup(isocast.proto.object([
+            ("canvas", isocast.proto.parse_json(r#"{"width":320,"height":180,"fps":30}"#)?),
+            ("canvases", isocast.proto.parse_json(r#"[{"id":"second","width":320,"height":180,"fps":30}]"#)?),
+            ("sources", isocast.proto.parse_json(r##"[
+                {"id":"bg","kind":"color","color":"#ff0000","width":320,"height":180},
+                {"id":"shield","kind":"color","color":"#000000","width":160,"height":180}
+            ]"##)?),
+            ("scenes", isocast.proto.parse_json(r#"[{
+                "id":"safe",
+                "items":[{"source":"bg","rect":{"x":0,"y":0,"width":320,"height":180}}],
+                "canvases":{"second":{"items":[
+                    {"visible":false,"content":{"kind":"image","path":"/tmp/hidden.png"}},
+                    {"source":"bg","rect":{"x":0,"y":0,"width":320,"height":180}},
+                    {"id":"grp","rect":{"x":0,"y":0,"width":320,"height":180},
+                     "animations":[{"keyframes":"hold","duration_ms":1000,"fill":"both"}],
+                     "children":[{"id":"sh","source":"shield","fit":"stretch","rect":{"x":320,"y":0,"width":160,"height":180}}]}
+                ]}}
+            }]"#)?),
+            ("cover", isocast.proto.parse_json(r#"{"scene":"safe"}"#)?),
+            ("keyframes", isocast.proto.array(kfs)),
+        ]))?
+
+        let d = Demand { version: 7, epoch: 3, covered: true }
+        let hid_content = isocast.proto.parse_json(r#"{"kind":"image","path":"/tmp/hidden.png"}"#)?
+        let hid_key = isocast.proto.image_content_key(hid_content)
+        let hid_surf = frame.SurfaceDesc {
+            width: 32, height: 32, format: .Bgra8, color: frame.ColorInfo.bt709(),
+            token: frame.Token.new(19200, 0, 1), pts: 0, duration: 1, epoch: d.epoch,
+            flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false },
+        }
+        let clips: Vec<Clip> = [Clip {
+            image: true, bank_pic: true, inline_image: true, id: hid_key,
+            restart: false, audio: false, sound_only: false, frame: .Some(hid_surf),
+        }]
+        let orig_sizes = pic_sizes_for_state(orig, true, [], clips.view_of(), d.epoch)
+        let (solved, trees, ok, _) = solve_cover_setup_trees_sized(orig, std.BTreeMap.new<str, str>(), orig_sizes)
+        assert ok
+        let orig_fver = mix_layout_ver(0, orig_sizes.digest)
+        let solved_sizes = pic_sizes_for_state(solved, true, [], clips.view_of(), d.epoch)
+        // The boxless hidden inline image is omitted from the rewritten layout, so digests differ.
+        assert orig_fver != mix_layout_ver(0, solved_sizes.digest)
+        let req = SnapRequest {
+            key: 42, epoch: 3, version: 7, covered: true, cover_sig: "",
+            scene: "safe", source: "", canvas: "second", program: true,
+            jpeg: true, width: 320, after: 0, until: 0, settle: 0,
+            restricted_caller: true,
+        }
+
+        // Seeded from original setup (as engine.blood does via anim_sync_tick): shield is translated to x=160
+        // even though the rewritten setup's picture-size digest and file_ver differ.
+        let shared_lc = LayoutCache {}
+        defer release_anim_pins(mut shared_lc.anim)
+        ensure_keyframe_bank(mut shared_lc.anim, orig, d.version)
+        shared_lc.anim.cover_valid = true
+        shared_lc.anim.cover_version = d.version
+        shared_lc.anim.cover_epoch = d.epoch
+        shared_lc.anim.cover_file_ver = orig_fver
+        shared_lc.anim.cover_scene = "safe"
+        shared_lc.anim.cover_trees = trees.clone()
+        let snap_lc = SnapLayoutCache {}
+        offscreen_begin_tick(mut off, mut gpu, d.epoch, true)
+        let pic = snapshot_scene_resolved(mut gpu, caps, mut off, mut shared_lc, mut snap_lc,
+            req, false, solved, d, 0, 0, [], clips, .Null, std.BTreeMap.new<str, str>(), 99, mut screen, 64)?
+        assert pic.layers.len() == 2
+        assert (pic.layers[1].dst_rect.x - 160.0).abs() < 1e-3
+
+        // Ordinary (non-isolated) covered snapshots on extra and main canvases also render.
+        let ord_extra = SnapRequest { restricted_caller: false, ..req.clone() }
+        let pic_ord = snapshot_scene_resolved(mut gpu, caps, mut off, mut shared_lc, mut snap_lc,
+            ord_extra, false, solved, d, 0, 0, [], clips, .Null, std.BTreeMap.new<str, str>(), 99, mut screen, 64)?
+        assert pic_ord.layers.len() == 2 && (pic_ord.layers[1].dst_rect.x - 160.0).abs() < 1e-3
+        let ord_main = SnapRequest { canvas: "", restricted_caller: false, ..req.clone() }
+        let pic_main = snapshot_scene_resolved(mut gpu, caps, mut off, mut shared_lc, mut snap_lc,
+            ord_main, false, solved, d, 0, 0, [], clips, .Null, std.BTreeMap.new<str, str>(), 99, mut screen, 64)?
+        assert pic_main.layers.len() == 1
+
+        // Missing/stale Cover solve fails closed to black instead of rebuilding from flattened items.
+        shared_lc.anim.cover_valid = false
+        let no_solve = snapshot_scene_resolved(mut gpu, caps, mut off, mut shared_lc, mut snap_lc,
+            req, false, solved, d, 0, 0, [], clips, .Null, std.BTreeMap.new<str, str>(), 0, mut screen, 64)?
+        assert no_solve.layers.is_empty()
+
+        // Unseeded disposable cache (cannot discover plain-group keyframe from rewritten setup): fails closed to black.
+        let unseeded_lc = LayoutCache {}
+        defer release_anim_pins(mut unseeded_lc.anim)
+        unseeded_lc.anim.cover_valid = true
+        unseeded_lc.anim.cover_version = d.version
+        unseeded_lc.anim.cover_epoch = d.epoch
+        unseeded_lc.anim.cover_file_ver = orig_fver
+        unseeded_lc.anim.cover_scene = "safe"
+        unseeded_lc.anim.cover_trees = trees
+        let snap_lc2 = SnapLayoutCache {}
+        offscreen_begin_tick(mut off, mut gpu, d.epoch, true)
+        let blk = snapshot_scene_resolved(mut gpu, caps, mut off, mut unseeded_lc, mut snap_lc2,
+            req, false, solved, d, 0, 0, [], clips, .Null, std.BTreeMap.new<str, str>(), 0, mut screen, 64)?
+        assert blk.layers.is_empty()
     }
 }

@@ -35,9 +35,9 @@ priv const CHG_SHADOW: u8 = 64
 priv const CHG_CROP: u8 = 128
 priv const CHG_ALL: u8 = 255
 
-priv const MAX_KEYFRAME_SETS: u64 = 512
-priv const MAX_STOPS_PER_SET: u64 = 256
-priv const MAX_TOTAL_KEYFRAME_STOPS: u64 = 16384
+priv const MAX_KEYFRAME_SETS: u64 = isocast.proto.MAX_KEYFRAME_SETS
+priv const MAX_STOPS_PER_SET: u64 = isocast.proto.MAX_STOPS_PER_SET
+priv const MAX_TOTAL_KEYFRAME_STOPS: u64 = isocast.proto.MAX_TOTAL_KEYFRAME_STOPS
 priv const MAX_ANIMS_PER_ITEM: u64 = 32
 priv const MAX_ANIM_RUNS_PER_SCENE: u64 = 4096
 priv const MAX_EVAL_TRACKS_PER_SCENE: u64 = 16384
@@ -578,13 +578,17 @@ priv struct CompiledTrack {
 priv struct CompiledSet {
     props: u16 = 0,
     tracks: Vec<CompiledTrack> = [],
+    truncated: bool = false,
 }
 
 priv struct KeyframeBank {
     version: u64 = 0,
     valid: bool = false,
+    cover_scan_truncated: bool = false,
+    builtin_count: u64 = 0,
     sets: Vec<CompiledSet> = [],
     index: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>(),
+    declared: std.BTreeSet<str> = std.BTreeSet.new<str>(),
 }
 
 priv fn stop_value_at(prop: u8, frame: std.json.Value) -> Option<([f32; 7], u8)> {
@@ -708,7 +712,9 @@ priv fn push_builtin_set(mut bank: KeyframeBank, id: str, move set: CompiledSet)
 
 priv fn compile_keyframe_set(seq: std.json.Value, mut frame_budget: u64, mut stop_budget: u64) -> CompiledSet {
     let .Some(frames_v) = seq.get_view("frames") else { return CompiledSet {} }
-    if !frames_v.is_array() || frame_budget == 0 || stop_budget == 0 { return CompiledSet {} }
+    if !frames_v.is_array() || frames_v.len() == 0 { return CompiledSet {} }
+    if frame_budget == 0 { return CompiledSet { truncated: true } }
+    let truncated = frames_v.len() > MAX_STOPS_PER_SET || frames_v.len() > frame_budget
     let count = std.num.min(frames_v.len(), std.num.min(MAX_STOPS_PER_SET, frame_budget))
     frame_budget = frame_budget.saturating_sub(count)
     let ats: Vec<f32> = []
@@ -729,20 +735,20 @@ priv fn compile_keyframe_set(seq: std.json.Value, mut frame_budget: u64, mut sto
         eases.push(ea)
         valid_idx.push(i)
     }
-    if valid_idx.is_empty() { return CompiledSet {} }
+    if valid_idx.is_empty() { return CompiledSet { truncated } }
     // Sort frame order once per set (not once per property track).
     let order: Vec<u64> = [k for k in 0..valid_idx.len()]
     sort_order_by_at(mut order, ats.view_of())
     let tracks: Vec<CompiledTrack> = []
     let props = 0u16
     for p in 0u8..PROP_COUNT {
-        if stop_budget == 0 { break }
+        if stop_budget == 0 && truncated { break }
         let stops: Vec<AnimStop> = []
         for oi in 0..order.len() {
-            if stop_budget == 0 { break }
             let k = order[oi]
             let .Some(fr) = frames_v.at_view(valid_idx[k]) else { continue }
             if stop_value_at(p, fr) is .Some((val, pct_mask)) {
+                if stop_budget == 0 { truncated = true; break }
                 stop_budget -= 1
                 stops.push(AnimStop {
                     at: ats[k], val, pct_mask, has_easing: has_e[k], easing: eases[k],
@@ -754,7 +760,7 @@ priv fn compile_keyframe_set(seq: std.json.Value, mut frame_budget: u64, mut sto
             tracks.push(CompiledTrack { prop: p, stops: move stops })
         }
     }
-    CompiledSet { props, tracks: move tracks }
+    CompiledSet { props, tracks: move tracks, truncated }
 }
 
 priv fn compile_keyframe_bank(setup: isocast.proto.Setup, version: u64) -> KeyframeBank {
@@ -771,21 +777,67 @@ priv fn compile_keyframe_bank(setup: isocast.proto.Setup, version: u64) -> Keyfr
     push_builtin_set(mut bank, "slide-out-right", builtin_slide(0.0, 0.0, 100.0, 0.0))
     push_builtin_set(mut bank, "slide-out-up", builtin_slide(0.0, 0.0, 0.0, -100.0))
     push_builtin_set(mut bank, "slide-out-down", builtin_slide(0.0, 0.0, 0.0, 100.0))
+    bank.builtin_count = bank.sets.len()
     let .Some(raw_kfs) = setup.raw.get_view("keyframes") else { return bank }
     if !raw_kfs.is_array() { return bank }
-    let limit = std.num.min(raw_kfs.len(), MAX_KEYFRAME_SETS)
     let frame_budget = MAX_TOTAL_KEYFRAME_STOPS
     let stop_budget = MAX_TOTAL_KEYFRAME_STOPS
-    for i in 0..limit {
+    let compiled = 0u64
+    // Allocate active Cover-referenced keyframe sets first (last matching
+    // definition wins) so unrelated sets cannot consume their set, frame, or
+    // stop budgets.
+    let has_cover = !isocast.proto.text(setup.cover, "scene", "").is_empty()
+    let cov_kfs = std.BTreeSet.new<str>()
+    if has_cover {
+        match isocast.proto.cover_active_dependency_ids(setup) {
+            .Some((_, _, kfs)) => { for id in kfs { let _ = cov_kfs.insert(id.clone()) } },
+            .None => { bank.cover_scan_truncated = true },
+        }
+        if raw_kfs.len() > isocast.proto.MAX_KEYFRAME_SCAN {
+            bank.cover_scan_truncated = true
+        }
+    }
+    let scan_limit = std.num.min(raw_kfs.len(), isocast.proto.MAX_KEYFRAME_SCAN)
+    if has_cover {
+        let last_row = std.BTreeMap.new<str, u64>()
+        for i in 0..scan_limit {
+            let .Some(seq) = raw_kfs.at_view(i) else { continue }
+            if !seq.is_object() { continue }
+            let id = isocast.proto.text(seq, "id", "")
+            if id.is_empty() || id.len() > isocast.proto.MAX_ID_BYTES { continue }
+            let _ = bank.declared.insert(id.clone())
+            if cov_kfs.contains(id) { let _ = last_row.insert(id, i) }
+        }
+        for (id, ri) in last_row.entries_cloned() {
+            if compiled >= MAX_KEYFRAME_SETS {
+                // Remove any built-in with the same id so an uncompiled override
+                // is reported as missing rather than falling back to the built-in.
+                let _ = bank.index.remove(id)
+                continue
+            }
+            let .Some(seq) = raw_kfs.at_view(ri) else { continue }
+            let set = compile_keyframe_set(seq, mut frame_budget, mut stop_budget)
+            let idx = bank.sets.len()
+            bank.sets.push(move set)
+            bank.index.insert(id.clone(), idx)
+            compiled += 1
+        }
+    }
+    let non_cover_seen = 0u64
+    for i in 0..scan_limit {
+        if compiled >= MAX_KEYFRAME_SETS || non_cover_seen >= MAX_KEYFRAME_SETS { break }
         if frame_budget == 0 || stop_budget == 0 { break }
-        let .Some(seq) = raw_kfs.at_view(i) else { continue }
-        if !seq.is_object() { continue }
+        let .Some(seq) = raw_kfs.at_view(i) else { non_cover_seen += 1; continue }
+        if !seq.is_object() { non_cover_seen += 1; continue }
         let id = isocast.proto.text(seq, "id", "")
+        if !id.is_empty() && cov_kfs.contains(id) { continue }
+        non_cover_seen += 1
         if id.is_empty() || id.len() > isocast.proto.MAX_ID_BYTES { continue }
         let set = compile_keyframe_set(seq, mut frame_budget, mut stop_budget)
         let idx = bank.sets.len()
         bank.sets.push(move set)
         bank.index.insert(id, idx)
+        compiled += 1
     }
     bank
 }
@@ -1657,6 +1709,7 @@ priv struct CompiledTree {
     tree_rev: u64 = 0,
     trivial: bool = true,
     has_any_exit: bool = false,
+    anim_incomplete: bool = false,
     nodes: Vec<CompiledNode> = [],
     runs: Vec<AnimRun> = [],
     ee_sets: Vec<CompiledSet> = [],
@@ -1683,6 +1736,7 @@ priv fn compile_scene_tree(
     }
     let ee_map = std.BTreeMap.new<u64, u32>()
     let ee_budget = if with_ee { ee_budget_in } else { 0u64 }
+    if src_nodes.len() > MAX_LAYOUT_NODES { out.anim_incomplete = true }
     let count = std.num.min(src_nodes.len(), MAX_LAYOUT_NODES)
     for i in 0..count {
         let tn = src_nodes[i]
@@ -1701,24 +1755,49 @@ priv fn compile_scene_tree(
 
         let run_start = out.runs.len().to_u32()
         let anim_props = 0u16
-        if bank.valid && tn.raw_anims.is_array() && out.runs.len() < MAX_ANIM_RUNS_PER_SCENE {
-            let alim = std.num.min(tn.raw_anims.len(), MAX_ANIMS_PER_ITEM)
-            for ai in 0..alim {
-                if out.runs.len() >= MAX_ANIM_RUNS_PER_SCENE { break }
-                let .Some(spec) = tn.raw_anims.at_view(ai) else { continue }
-                if !spec.is_object() { continue }
-                let name = isocast.proto.text(spec, "keyframes", "")
-                if name.is_empty() || name.len() > isocast.proto.MAX_ID_BYTES { continue }
-                let .Some(sidx) = bank.index.get_cloned(name) else { continue }
-                if sidx >= bank.sets.len() { continue }
-                let sp = bank.sets[sidx].props
-                if sp == 0 { continue }
-                anim_props |= sp
-                out.runs.push(AnimRun {
-                    set_idx: sidx.to_u32(),
-                    timing: parse_anim_timing(spec),
-                    easing: easing(isocast.proto.get(spec, "easing")),
-                })
+        if tn.raw_anims.is_array() && tn.raw_anims.len() > 0 {
+            if !bank.valid {
+                if shown { out.anim_incomplete = true }
+            } else {
+                if shown && tn.raw_anims.len() > MAX_ANIMS_PER_ITEM { out.anim_incomplete = true }
+                let alim = std.num.min(tn.raw_anims.len(), MAX_ANIMS_PER_ITEM)
+                for ai in 0..alim {
+                    if out.runs.len() >= MAX_ANIM_RUNS_PER_SCENE {
+                        if shown { out.anim_incomplete = true }
+                        break
+                    }
+                    let .Some(spec) = tn.raw_anims.at_view(ai) else { continue }
+                    if !spec.is_object() { continue }
+                    let name = isocast.proto.text(spec, "keyframes", "")
+                    if name.is_empty() { continue }
+                    if name.len() > isocast.proto.MAX_ID_BYTES {
+                        if shown { out.anim_incomplete = true }
+                        continue
+                    }
+                    if shown && bank.cover_scan_truncated { out.anim_incomplete = true }
+                    let .Some(sidx) = bank.index.get_cloned(name) else {
+                        if shown && (bank.cover_scan_truncated || bank.declared.contains(name)) {
+                            out.anim_incomplete = true
+                        }
+                        continue
+                    }
+                    if sidx >= bank.sets.len() {
+                        if shown { out.anim_incomplete = true }
+                        continue
+                    }
+                    if shown && (bank.sets[sidx].truncated ||
+                        (sidx < bank.builtin_count && bank.declared.contains(name))) {
+                        out.anim_incomplete = true
+                    }
+                    let sp = bank.sets[sidx].props
+                    if sp == 0 { continue }
+                    anim_props |= sp
+                    out.runs.push(AnimRun {
+                        set_idx: sidx.to_u32(),
+                        timing: parse_anim_timing(spec),
+                        easing: easing(isocast.proto.get(spec, "easing")),
+                    })
+                }
             }
         }
         let run_end = out.runs.len().to_u32()
@@ -1980,6 +2059,7 @@ priv struct AnimState {
     active_file_ver: u64 = 0,
     active_nodes: Vec<TreeNode> = [],
     // Cached Cover-only pre-solved and compiled trees (never mixed with uncovered state).
+    cover_valid: bool = false,
     cover_version: u64 = 0,
     cover_epoch: u64 = 0,
     cover_file_ver: u64 = 0,
@@ -2550,6 +2630,7 @@ priv fn anim_sync_tick(
     if d.covered || epoch_changed || cover_changed {
         clear_live_anim_motion(mut st)
         if !d.covered {
+            st.cover_valid = false
             st.cover_trees.clear()
             st.cover_compiled.clear()
             st.cover_starts.clear()
@@ -2568,8 +2649,9 @@ priv fn anim_sync_tick(
     }
 
     if d.covered {
-        if st.cover_version != m.cover_version || st.cover_epoch != d.epoch ||
+        if st.cover_valid != m.cover_valid || st.cover_version != m.cover_version || st.cover_epoch != d.epoch ||
             st.cover_file_ver != m.cover_file_ver || st.cover_scene != m.cover_scene {
+            st.cover_valid = m.cover_valid
             st.cover_trees = m.cover_trees.clone()
             st.cover_compiled.clear()
             st.cover_version = m.cover_version
@@ -3194,6 +3276,7 @@ priv struct EvalDraw {
 priv struct EvalScene {
     draws: Vec<EvalDraw> = [],
     clips: Vec<ClipNode> = [],
+    anim_incomplete: bool = false,
 }
 
 /// O(1) amortized lookup: both `motion_active_looks` and `tree.nodes` are
@@ -3356,7 +3439,7 @@ priv fn evaluate_compiled_tree(
     epoch_ns: i64,
     still: bool,
 ) -> EvalScene {
-    let res = EvalScene {}
+    let res = EvalScene { anim_incomplete: tree.anim_incomplete }
     let n = tree.nodes.len()
     if out_world.len() != n { out_world = Vec.filled(n, Affine2.identity()) }
     if out_opacity.len() != n { out_opacity = Vec.filled(n, 1.0f32) }
@@ -3407,11 +3490,13 @@ priv fn evaluate_compiled_tree(
                 shown_map.get_cloned(nd.path) ?? at_ns
             }
             for ri in nd.run_start.to_u64()..nd.run_end.to_u64() {
-                if budget == 0 { break }
                 if ri >= tree.runs.len() { break }
                 let run = tree.runs[ri]
                 let sidx = run.set_idx.to_u64()
-                if sidx >= bank.sets.len() { continue }
+                if sidx >= bank.sets.len() {
+                    if nd.shown { res.anim_incomplete = true }
+                    continue
+                }
                 let start_ns = match run.timing.clock {
                     .OnAir => on_air_ns,
                     .Shown => shown_ns,
@@ -3419,6 +3504,10 @@ priv fn evaluate_compiled_tree(
                 }
                 let elapsed = std.num.max(0i64, at_ns.saturating_sub(start_ns))
                 if run.timing.progress(elapsed) is .Some(prog) {
+                    if budget < bank.sets[sidx].tracks.len() {
+                        if nd.shown { res.anim_incomplete = true }
+                        if budget == 0 { break }
+                    }
                     eval_set_at_progress(bank.sets[sidx], run.easing, nd.size, prog.to_f32(), mut values, mut budget)
                     applied_kf |= bank.sets[sidx].props
                 }
@@ -4104,4 +4193,121 @@ test "r2: B1 pin expiry and no stale off-air replay, B2/B3/N6 safe pinning, B4 s
 
         release_anim_pins(mut st)
     }
+}
+
+test "compile_keyframe_bank allocates Cover first and flags missing or truncated runs" {
+    // 1. 600 unrelated sets prepended before a Cover set (plus an earlier shadowed duplicate).
+    let kfs: Vec<std.json.Value> = [
+        isocast.proto.parse_json(r#"{"id":"hold","frames":[{"at":0,"translate":[0,0]}]}"#)?,
+    ]
+    for i in 0..600u64 {
+        kfs.push(isocast.proto.parse_json("{\"id\":\"u$i\",\"frames\":[{\"at\":0,\"opacity\":1}]}")?)
+    }
+    kfs.push(isocast.proto.parse_json(r#"{"id":"hold","frames":[{"at":0,"translate":[-160,0]},{"at":1,"translate":[-160,0]}]}"#)?)
+    let doc = isocast.proto.object([
+        ("canvas", isocast.proto.parse_json(r#"{"width":320,"height":180,"fps":30}"#)?),
+        ("sources", isocast.proto.parse_json(r##"[{"id":"b","kind":"color","color":"#000"}]"##)?),
+        ("scenes", isocast.proto.parse_json(r#"[{"id":"safe","items":[{"source":"b","animations":[{"keyframes":"hold","duration_ms":1000}]}]}]"#)?),
+        ("cover", isocast.proto.parse_json(r#"{"scene":"safe"}"#)?),
+        ("keyframes", isocast.proto.array(kfs)),
+    ])
+    let bank = compile_keyframe_bank(isocast.proto.from_setup(doc)?, 1)
+    let hidx = bank.index.get_cloned("hold") ?? fail fault("missing Cover keyframe set")
+    assert !bank.sets[hidx].truncated && bank.sets[hidx].props == BIT_TRANSLATE
+    assert bank.sets[hidx].tracks[0].stops.len() == 2
+    assert bank.sets[hidx].tracks[0].stops[0].val[0] == -160.0f32
+    assert bank.sets.len() <= 10u64 + MAX_KEYFRAME_SETS
+
+    // 2. Unrelated sets exceeding MAX_TOTAL_KEYFRAME_STOPS cannot starve Cover.
+    let dense_frames: Vec<std.json.Value> = []
+    for i in 0..MAX_STOPS_PER_SET {
+        dense_frames.push(isocast.proto.parse_json(
+            "{\"at\":${i.to_f64() / 256.0},\"translate\":[1,2],\"scale\":1,\"rotate\":0,\"opacity\":1,\"background\":\"#000000\",\"border_color\":\"#ffffff\",\"border_width\":1,\"radius\":2,\"shadow\":{\"x\":1},\"crop\":{\"left\":1}}"
+        )?)
+    }
+    let dkfs: Vec<std.json.Value> = []
+    for i in 0..10u64 {
+        dkfs.push(isocast.proto.object([
+            ("id", isocast.proto.string("d$i")),
+            ("frames", isocast.proto.array(dense_frames.clone())),
+        ]))
+    }
+    dkfs.push(isocast.proto.parse_json(r#"{"id":"hold","frames":[{"at":0,"translate":[-160,0]},{"at":1,"translate":[-160,0]}]}"#)?)
+    let ddoc = isocast.proto.object([
+        ("canvas", isocast.proto.parse_json(r#"{"width":320,"height":180,"fps":30}"#)?),
+        ("sources", isocast.proto.parse_json(r##"[{"id":"b","kind":"color","color":"#000"}]"##)?),
+        ("scenes", isocast.proto.parse_json(r#"[{"id":"safe","items":[{"source":"b","animations":[{"keyframes":"hold","duration_ms":1000}]}]}]"#)?),
+        ("cover", isocast.proto.parse_json(r#"{"scene":"safe"}"#)?),
+        ("keyframes", isocast.proto.array(dkfs)),
+    ])
+    let dbank = compile_keyframe_bank(isocast.proto.from_setup(ddoc)?, 2)
+    let didx = dbank.index.get_cloned("hold") ?? fail fault("missing Cover keyframe under stop pressure")
+    assert !dbank.sets[didx].truncated && dbank.sets[didx].tracks[0].stops.len() == 2
+
+    // 3. Truncated (257-frame) or missing keyframe marks shown node incomplete, not hidden node.
+    let big_frames: Vec<std.json.Value> = []
+    for i in 0..(MAX_STOPS_PER_SET + 1) {
+        big_frames.push(isocast.proto.parse_json("{\"at\":${i.to_f64() / 300.0},\"opacity\":1}")?)
+    }
+    let tsetup = isocast.proto.from_setup(isocast.proto.object([
+        ("canvas", isocast.proto.parse_json(r#"{"width":320,"height":180,"fps":30}"#)?),
+        ("sources", isocast.proto.parse_json(r##"[{"id":"b","kind":"color","color":"#000"}]"##)?),
+        ("scenes", isocast.proto.parse_json(r#"[
+            {"id":"shown_bad","items":[{"source":"b","animations":[{"keyframes":"big","duration_ms":1000}]}]},
+            {"id":"hidden_bad","items":[{"source":"b","visible":false,"animations":[{"keyframes":"missing","duration_ms":1000}]}]}
+        ]"#)?),
+        ("cover", isocast.proto.parse_json(r#"{"scene":"shown_bad"}"#)?),
+        ("keyframes", isocast.proto.array([isocast.proto.object([
+            ("id", isocast.proto.string("big")),
+            ("frames", isocast.proto.array(big_frames)),
+        ])])),
+    ]))?
+    let tbank = compile_keyframe_bank(tsetup, 3)
+    let raw_scs = isocast.proto.items(isocast.proto.get(tsetup.raw, "scenes"))
+    let n_shown = build_flat_tree(raw_scs[0], "shown_bad", tsetup.scenes[0].items.view_of())
+    let tr_shown = compile_scene_tree("shown_bad", "", 3, 0, 0, 0, n_shown.view_of(), tbank, false, 0)
+    assert tr_shown.anim_incomplete
+    let n_hid = build_flat_tree(raw_scs[1], "hidden_bad", tsetup.scenes[1].items.view_of())
+    let tr_hid = compile_scene_tree("hidden_bad", "", 3, 0, 0, 0, n_hid.view_of(), tbank, false, 0)
+    assert !tr_hid.anim_incomplete
+
+    // 4. A genuinely nonexistent keyframe ID on a visible legacy Cover item stays a no-op (not incomplete).
+    let legacy = isocast.proto.parse_setup(r##"{
+        "canvas":{"width":320,"height":180,"fps":30},
+        "sources":[{"id":"b","kind":"color","color":"#000"}],
+        "scenes":[{"id":"safe","items":[{"source":"b","animations":[{"keyframes":"deleted","duration_ms":1000}]}]}],
+        "cover":{"scene":"safe"}
+    }"##)?
+    let lbank = compile_keyframe_bank(legacy, 4)
+    let lraw = isocast.proto.items(isocast.proto.get(legacy.raw, "scenes"))[0]
+    let lnodes = build_flat_tree(lraw, "safe", legacy.scenes[0].items.view_of())
+    assert !compile_scene_tree("safe", "", 4, 0, 0, 0, lnodes.view_of(), lbank, false, 0).anim_incomplete
+    assert !compile_scene_tree("safe", "", 4, 0, 0, 0, lnodes.view_of(), tbank, false, 0).anim_incomplete
+
+    // 5. Dense enter/exit sets on Cover do not displace a visible Cover animations set.
+    let ekfs: Vec<std.json.Value> = [
+        isocast.proto.parse_json(r#"{"id":"z","frames":[{"at":0,"translate":[-160,0]}]}"#)?,
+    ]
+    let eitems: Vec<std.json.Value> = []
+    for i in 0..7u64 {
+        ekfs.push(isocast.proto.object([
+            ("id", isocast.proto.string("a$i")),
+            ("frames", isocast.proto.array(dense_frames.clone())),
+        ]))
+        eitems.push(isocast.proto.parse_json("{\"source\":\"b\",\"enter\":{\"keyframes\":\"a$i\",\"duration_ms\":200}}")?)
+    }
+    eitems.push(isocast.proto.parse_json(r#"{"source":"b","animations":[{"keyframes":"z","duration_ms":1000}]}"#)?)
+    let esetup = isocast.proto.from_setup(isocast.proto.object([
+        ("canvas", isocast.proto.parse_json(r#"{"width":320,"height":180,"fps":30}"#)?),
+        ("sources", isocast.proto.parse_json(r##"[{"id":"b","kind":"color","color":"#000"}]"##)?),
+        ("scenes", isocast.proto.array([isocast.proto.object([
+            ("id", isocast.proto.string("safe")),
+            ("items", isocast.proto.array(eitems)),
+        ])])),
+        ("cover", isocast.proto.parse_json(r#"{"scene":"safe"}"#)?),
+        ("keyframes", isocast.proto.array(ekfs)),
+    ]))?
+    let ebank = compile_keyframe_bank(esetup, 5)
+    let zidx = ebank.index.get_cloned("z") ?? fail fault("missing z")
+    assert !ebank.sets[zidx].truncated && ebank.sets[zidx].tracks.len() == 1
 }

@@ -229,13 +229,25 @@ priv fn ingest_check(mut out: Vec<Problem>, s: Setup, before: Setup, edit: bool)
 // Called for every caller except a local person.
 priv fn ingest_authorize(caller: Caller, before: Setup, after: Setup) fails { RpcError } {
     let old_sources = items(get(before.raw, "sources"))
+    let obs_edit = caller is .ObsWebsocket { .. } && !install_limits(caller).stored_collection
     for row in items(get(after.raw, "sources")) {
-        if text(row, "kind", "") != "srt" { continue }
+        let kind = text(row, "kind", "")
+        if !(kind is "srt" | "whip" | "rtmp" | "rtsp") { continue }
         let id = text(row, "id", "")
         let old = std.json.Value.Null
-        if (old_sources.find_index { o => text(o, "id", "") == id && text(o, "kind", "") == "srt" }) is .Some(i) {
+        if (old_sources.find_index { o => text(o, "id", "") == id && text(o, "kind", "") == kind }) is .Some(i) {
             old = old_sources[i].clone()
         }
+        if obs_edit {
+            let old_pick = if old.is_null() { "own" } else { text(old, "audio_source", "own") }
+            let new_pick = text(row, "audio_source", "own")
+            let old_norm = if old_pick.is_empty() { "own" } else { old_pick }
+            let new_norm = if new_pick.is_empty() { "own" } else { new_pick }
+            if old_norm != new_norm {
+                fail denied("sources.$id.audio_source: change network input audio routing in Isocast or the CLI")
+            }
+        }
+        if kind != "srt" { continue }
         let old_bond = if old.is_null() { "none" } else { text(old, "bonding", "none") }
         let new_bond = text(row, "bonding", "none")
         if old_bond != new_bond {
@@ -279,11 +291,17 @@ pub fn ingest_audio_muted(row: std.json.Value) -> bool {
     !pick.is_empty() && pick != "own"
 }
 
-/// Whether an enabled network input in `program_audio` delegates its audio to
-/// `target_id`, using `shown` (from `visible_sources_on`, including groups and
-/// nested scenes on the target canvas) when `follow_scene` is set.
-pub fn ingest_audio_delegated_on(raw_sources: [std.json.Value], program_audio: [str], shown: [str], target_id: str) -> bool {
-    if target_id.is_empty() { return false }
+/// Resolve whether any enabled network input in `program_audio` delegates its
+/// audio to `target_id` on a canvas showing `shown` (from `visible_sources_on`,
+/// including groups and nested scenes). Returns `(live, vod)` for the delegating
+/// routes alone; callers must still intersect the target's own enabled, monitor,
+/// visibility, mute and VOD rules and disable delegation while Cover is on.
+/// `mute_overrides` carries transient `(source_id, muted)` holds (mute wins if
+/// duplicated). `ignore_mute` is only for structural mix-sharing checks.
+pub fn ingest_audio_delegation(raw_sources: [std.json.Value], program_audio: [str],
+    shown: [str], target_id: str, mute_overrides: [(str, bool)], ignore_mute: bool) -> (bool, bool) {
+    if target_id.is_empty() { return (false, false) }
+    let live = false
     for row in raw_sources {
         let kind = text(row, "kind", "")
         if !(kind is "srt" | "whip" | "rtmp" | "rtsp") { continue }
@@ -294,9 +312,75 @@ pub fn ingest_audio_delegated_on(raw_sources: [std.json.Value], program_audio: [
         let routing = get(row, "audio")
         if text(routing, "monitor", "off") == "monitor_only" { continue }
         if flag(routing, "follow_scene", false) && !(shown.any { x => x == id }) { continue }
-        return true
+        if !ignore_mute {
+            let found_ov = false
+            let ov_mute = false
+            for ov in mute_overrides {
+                if ov.0 == id {
+                    found_ov = true
+                    if ov.1 { ov_mute = true }
+                }
+            }
+            let muted = if found_ov { ov_mute } else { flag(routing, "muted", flag(routing, "mute", false)) }
+            if muted { continue }
+        }
+        live = true
+        if !audio_leave_out_of_vod(routing) { return (true, true) }
     }
-    false
+    (live, false)
+}
+
+/// Whether an enabled, unmuted network input in `program_audio` delegates its
+/// audio to `target_id` on the live bus, using `shown` (from
+/// `visible_sources_on`, including groups and nested scenes on the target
+/// canvas) when `follow_scene` is set.
+pub fn ingest_audio_delegated_on(raw_sources: [std.json.Value], program_audio: [str], shown: [str], target_id: str) -> bool {
+    ingest_audio_delegation(raw_sources, program_audio, shown, target_id, [], false).0
+}
+
+/// Eligible network input ids in `program_audio` delegating to `target_id` on a
+/// canvas showing `shown`, ignoring mute so transient push-to-talk/mute holds
+/// cannot cause two differently-delegated canvases to share one audio mix.
+/// Returns `(live_ids, vod_ids)` in `raw_sources` order without duplicates.
+pub fn ingest_audio_delegators(raw_sources: [std.json.Value], program_audio: [str],
+    shown: [str], target_id: str) -> (Vec<str>, Vec<str>) {
+    let live: Vec<str> = []
+    let vod: Vec<str> = []
+    if target_id.is_empty() { return (live, vod) }
+    for row in raw_sources {
+        let kind = text(row, "kind", "")
+        if !(kind is "srt" | "whip" | "rtmp" | "rtsp") { continue }
+        if !flag(row, "enabled", true) { continue }
+        if text(row, "audio_source", "own") != target_id { continue }
+        let id = text(row, "id", "")
+        if id.is_empty() || id == target_id || !(program_audio.any { x => x == id }) { continue }
+        let routing = get(row, "audio")
+        if text(routing, "monitor", "off") == "monitor_only" { continue }
+        if flag(routing, "follow_scene", false) && !(shown.any { x => x == id }) { continue }
+        if !live.contains(id) { live.push(id.clone()) }
+        if !audio_leave_out_of_vod(routing) && !vod.contains(id) { vod.push(id) }
+    }
+    (live, vod)
+}
+
+/// Source ids referenced by `audio_source` on any enabled, non-`monitor_only`
+/// network input listed in `program_audio`. Ignores mute and `follow_scene` so
+/// capture ports, media audio streams and mixer slots stay ready across scene
+/// switches and transient push-to-talk holds; public output is gated separately.
+pub fn ingest_audio_delegation_targets(raw_sources: [std.json.Value], program_audio: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in raw_sources {
+        let kind = text(row, "kind", "")
+        if !(kind is "srt" | "whip" | "rtmp" | "rtsp") { continue }
+        if !flag(row, "enabled", true) { continue }
+        let id = text(row, "id", "")
+        if !(program_audio.any { x => x == id }) { continue }
+        if text(get(row, "audio"), "monitor", "off") == "monitor_only" { continue }
+        let pick = text(row, "audio_source", "own")
+        if pick.is_empty() || pick == "own" || pick == "none" || pick == id { continue }
+        if !out.contains(pick) { out.push(pick) }
+    }
+    out
 }
 
 test "ingest validation checks SRT hosts, bonding, audio_source and failover_rules" {
@@ -353,4 +437,27 @@ test "ingest validation checks SRT hosts, bonding, audio_source and failover_rul
         assert authorize(mcp, m, .Null).is_err()
         assert authorize(Caller.LocalPerson { by: "local" }, m, .Null).is_ok()
     }
+}
+
+test "ingest audio delegation enforces delegator mute, hold overrides, VOD and OBS WebSocket rule" {
+    let doc = parse_setup(r#"{"version":1,"name":"D","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"},"audio":["p_muted","p_vod","p_open","p_legacy"]}},"sources":[{"id":"p_muted","kind":"whip","audio_source":"mic","audio":{"muted":true,"follow_scene":true}},{"id":"p_vod","kind":"rtmp","audio_source":"mic","audio":{"leave_out_of_vod":true,"follow_scene":true}},{"id":"p_open","kind":"rtsp","audio_source":"mic","audio":{"follow_scene":true}},{"id":"p_legacy","kind":"srt","audio_source":"mic","audio":{"mute":true,"vod":false,"follow_scene":true}},{"id":"mic","kind":"mic"}],"scenes":[]}"#)?
+    let rows = items(get(doc.raw, "sources"))
+    let prog: Vec<str> = ["p_muted", "p_vod", "p_open", "p_legacy"]
+    assert ingest_audio_delegation(rows.view_of(), prog.view_of(), ["p_muted"], "mic", [], false) == (false, false)
+    assert ingest_audio_delegation(rows.view_of(), prog.view_of(), ["p_muted"], "mic", [], true) == (true, true)
+    assert ingest_audio_delegation(rows.view_of(), prog.view_of(), ["p_muted"], "mic", [("p_muted", false)], false) == (true, true)
+    assert ingest_audio_delegation(rows.view_of(), prog.view_of(), ["p_muted"], "mic", [("p_muted", false), ("p_muted", true)], false) == (false, false)
+    assert ingest_audio_delegation(rows.view_of(), prog.view_of(), ["p_legacy"], "mic", [], false) == (false, false)
+    assert ingest_audio_delegation(rows.view_of(), prog.view_of(), ["p_legacy"], "mic", [("p_legacy", false)], false) == (true, false)
+    assert ingest_audio_delegation(rows.view_of(), prog.view_of(), ["p_vod"], "mic", [], false) == (true, false)
+    assert ingest_audio_delegation(rows.view_of(), prog.view_of(), ["p_vod", "p_open"], "mic", [], false) == (true, true)
+    assert ingest_audio_delegation(rows.view_of(), prog.view_of(), ["p_vod", "p_open"], "mic", [("p_open", true)], false) == (true, false)
+    assert ingest_audio_delegation(rows.view_of(), prog.view_of(), ["p_open"], "mic", [("p_open", true)], false) == (false, false)
+
+    let w0 = parse_setup(r#"{"version":1,"name":"W","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"p","kind":"whip","audio_source":"none"},{"id":"mic","kind":"mic"}],"scenes":[]}"#)?
+    let w1 = parse_setup(r#"{"version":1,"name":"W","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"p","kind":"whip","audio_source":"mic"},{"id":"mic","kind":"mic"}],"scenes":[]}"#)?
+    assert (try authorize_change(.ObsWebsocket { id: "1" }, w0, w1)) is .Err(e) && e.code == NOT_PERMITTED
+    assert (try authorize_change(.ObsWebsocket { id: "1" }, w1, w1)).is_ok()
+    assert (try authorize_change(.ObsWebsocket { id: "1", limits: InstallLimits { stored_collection: true } }, w0, w1)).is_ok()
+    assert (try authorize_change(.LocalMcp { client: "mcp" }, w0, w1)).is_ok()
 }

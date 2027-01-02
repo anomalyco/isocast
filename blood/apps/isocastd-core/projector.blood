@@ -864,9 +864,41 @@ priv fn cut_y(mut layer: compositor.Layer, top: f32, bottom: f32) -> bool {
     layer.picture = .None
     layer.marker = false
     layer.key = .None
+    layer.passes.clear()
+    layer.pass_bindings.clear()
     layer.correction = .None
     layer.correction_first = false
     true
+}
+
+priv fn rotated_aabb(layer: compositor.Layer) -> (f32, f32, f32, f32) {
+    let r = layer.dst_rect
+    let cx = r.x + r.width * 0.5f32
+    let cy = r.y + r.height * 0.5f32
+    let hw = r.width * 0.5f32
+    let hh = r.height * 0.5f32
+    let c = layer.rotation_rad.to_f64().cos().abs().to_f32()
+    let sn = layer.rotation_rad.to_f64().sin().abs().to_f32()
+    let rx = hw * c + hh * sn
+    let ry = hw * sn + hh * c
+    (cx - rx, cy - ry, cx + rx, cy + ry)
+}
+
+priv fn rotated_layer_needs_cut(layer: compositor.Layer, max_w: f32, max_h: f32) -> bool {
+    if layer.rotation_rad == 0.0f32 { return false }
+    let (x0, y0, x1, y1) = rotated_aabb(layer)
+    if x1 <= 0.0f32 || x0 >= max_w || y1 <= 0.0f32 || y0 >= max_h {
+        return false
+    }
+    !(x0 >= 0.0f32 && x1 <= max_w && y0 >= 0.0f32 && y1 <= max_h)
+}
+
+priv const ROTATED_TILE_EPS: f32 = 0.01f32
+
+priv fn rotated_layer_inside(layer: compositor.Layer, min_x: f32, min_y: f32, max_x: f32, max_y: f32) -> bool {
+    let (x0, y0, x1, y1) = rotated_aabb(layer)
+    x0 >= min_x - ROTATED_TILE_EPS && x1 <= max_x + ROTATED_TILE_EPS &&
+        y0 >= min_y - ROTATED_TILE_EPS && y1 <= max_y + ROTATED_TILE_EPS
 }
 
 priv fn clip_atlas_layer(mut layer: compositor.Layer, max_w: f32, max_h: f32) -> bool {
@@ -898,12 +930,27 @@ priv fn blit_tile(mut atlas: compositor.Scene, mut surfaces: u64, pic: composito
     let smin = std.num.min(sx, sy)
     let tile_layers: Vec<compositor.Layer> = []
     let tile_surfaces = 0u64
+    let strict = pic.strict || atlas.strict
+    // Use one centered uniform scale on strict tiles with rotated layers so
+    // unequal-aspect canvases keep rotated geometry and covering shields aligned.
+    let uniform = strict && (pic.layers.any { l =>
+        l.visible && l.opacity > 0.0f32 && l.dst_rect.width > 0.0f32 && l.dst_rect.height > 0.0f32 &&
+        l.rotation_rad != 0.0f32
+    })
+    let tx = if uniform { smin } else { sx }
+    let ty = if uniform { smin } else { sy }
+    let ox = if uniform { cx + (cw - sw * smin) * 0.5f32 } else { cx }
+    let oy = if uniform { cy + (ch - sh * smin) * 0.5f32 } else { cy }
     for item in pic.layers {
-        if !item.visible { continue }
+        if !item.visible || item.opacity <= 0.0f32 || item.dst_rect.width <= 0.0f32 || item.dst_rect.height <= 0.0f32 { continue }
         let is_surf = item.content is .Surface(_)
         let layer = item.clone()
         // Drop drop-shadows so blur halos never spill into adjacent tiles; keep rotation intact.
         layer.shadow = .None
+        if strict && rotated_layer_needs_cut(layer, sw, sh) {
+            atlas.layers[bg_id - 1] = compositor.Layer.solid(bg_id, compositor.Rgba.black(), compositor.Rect.new(cx, cy, cw, ch), bg_id.to_i32())
+            return
+        }
         if !clip_atlas_layer(mut layer, sw, sh) { continue }
         if atlas.layers.len() + tile_layers.len() + 1 > ATLAS_MAX_LAYERS ||
            (is_surf && surfaces + tile_surfaces + 1 > ATLAS_MAX_SURFACES) {
@@ -911,12 +958,19 @@ priv fn blit_tile(mut atlas: compositor.Scene, mut surfaces: u64, pic: composito
             return
         }
         layer.dst_rect = compositor.Rect.new(
-            cx + layer.dst_rect.x * sx,
-            cy + layer.dst_rect.y * sy,
-            layer.dst_rect.width * sx,
-            layer.dst_rect.height * sy,
+            ox + layer.dst_rect.x * tx,
+            oy + layer.dst_rect.y * ty,
+            layer.dst_rect.width * tx,
+            layer.dst_rect.height * ty,
         )
+        if strict && layer.rotation_rad != 0.0f32 && !rotated_layer_inside(layer, cx, cy, cx + cw, cy + ch) {
+            atlas.layers[bg_id - 1] = compositor.Layer.solid(bg_id, compositor.Rgba.black(), compositor.Rect.new(cx, cy, cw, ch), bg_id.to_i32())
+            return
+        }
         layer.corner_radius *= smin
+        if uniform && layer.corners is .Some(rs) {
+            layer.corners = .Some([rs[0] * smin, rs[1] * smin, rs[2] * smin, rs[3] * smin])
+        }
         if layer.border is .Some(b) { layer.border = .Some(compositor.Border { color: b.color, width: b.width * smin }) }
         tile_layers.push(layer)
         if is_surf { tile_surfaces += 1 }
@@ -935,6 +989,7 @@ priv fn compose_multiview(setup: isocast.proto.Setup, program_scene: compositor.
     slot: u64, time_ns: i64, live: Vec<LivePicture>, clips: Vec<Clip>, mut screen: StandIn) -> compositor.Scene {
     let atlas = compositor.Scene.new(f.width, f.height, d.epoch)
     atlas.time_ns = time_ns
+    atlas.strict = d.covered
     let rects = multiview_rects(f.multiview)
     let extras: Vec<u64> = []
     for k in 0..std.num.min(f.mv_count.to_u64(), 4u64) {
@@ -1033,6 +1088,7 @@ priv fn compose_multiview_resolved(
 ) -> compositor.Scene needs { Host, Surfaces, compositor.Compositor, typeset.Typeset } {
     let atlas = compositor.Scene.new(f.width, f.height, d.epoch)
     atlas.time_ns = time_ns
+    atlas.strict = d.covered
     let rects = multiview_rects(f.multiview)
     let extras: Vec<u64> = []
     for k in 0..std.num.min(f.mv_count.to_u64(), 4u64) {
@@ -1317,6 +1373,72 @@ test "multiview atlas keeps rotation, skips off-tile rotated layers, and recalcu
     assert (yc.y[2] - 25.0f32).abs() < 0.001f32
     assert (yc.y[1] * 0.1f32 + yc.y[2] - 35.0f32).abs() < 0.001f32
     assert (yc.x[1] - 20.0f32).abs() < 0.001f32 && (yc.x[2] - 10.0f32).abs() < 0.001f32
+
+    // 5b) cut_y remaps ParentClip identically to cut_x: a 100 px layer at y=-40 clipped to y=0..20
+    //    keeps y=10 inside (0) and rejects y=30 (20 > half-height 10) after cutting to 0..60.
+    let vcut = compositor.Layer.solid(5, compositor.Rgba.new(1.0, 0.0, 0.0, 1.0), compositor.Rect.new(0.0, -40.0, 100.0, 100.0), 5)
+    vcut.clip = .Some(compositor.ParentClip {
+        x: [100.0, 0.0, 0.0, 50.0], y: [0.0, 100.0, 0.0, 10.0],
+        corners: [0.0; 4], window: [-1.0e6, -1.0e6, 1.0e6, 1.0e6],
+    })
+    assert cut_y(mut vcut, 0.0f32, 60.0f32)
+    let .Some(vc) = vcut.clip else { assert false; return }
+    assert (vc.y[1] - 60.0f32).abs() < 0.001f32 && (vc.y[2] - 20.0f32).abs() < 0.001f32
+    // At tile-local y=30 (centred v = 0), clip_y == 20 > 10 (outside); at y=10 (centred v = -1/3), clip_y == 0 (inside).
+    assert vc.y[2] > vc.y[3] && (vc.y[1] * (-1.0f32 / 3.0f32) + vc.y[2]).abs() < 0.001f32
+
+    // 6) Under Cover (strict), a rotated layer crossing the tile boundary yields a black tile,
+    //    while a wholly inside or wholly outside rotated layer does not.
+    let cov_atlas = compositor.Scene.new(1280, 720, 1)
+    cov_atlas.strict = true
+    let cov_surfs = 0u64
+    let cov_cross = compositor.Scene.new(1280, 720, 1)
+    cov_cross.strict = true
+    cov_cross.background = compositor.Rgba.new(0.2, 0.2, 0.2, 1.0)
+    cov_cross.layers.push(compositor.Layer.solid(1, compositor.Rgba.new(1.0, 0.0, 0.0, 1.0), compositor.Rect.full(1280, 720), 1))
+    let rot_edge = compositor.Layer.solid(2, compositor.Rgba.black(), compositor.Rect.new(1100.0, 200.0, 300.0, 200.0), 2)
+    rot_edge.rotation_rad = 0.3f32
+    cov_cross.layers.push(rot_edge)
+    blit_tile(mut cov_atlas, mut cov_surfs, cov_cross, 0.0, 0.0, 640.0, 360.0)
+    assert cov_atlas.layers.len() == 1
+    assert cov_atlas.layers[0].content is .Solid(bc) && bc.r == 0.0 && bc.g == 0.0 && bc.b == 0.0 && bc.a == 1.0
+
+    let cov_in = compositor.Scene.new(1280, 720, 1)
+    cov_in.strict = true
+    let rot_in = compositor.Layer.solid(1, compositor.Rgba.new(0.0, 0.0, 1.0, 1.0), compositor.Rect.new(400.0, 250.0, 100.0, 100.0), 1)
+    rot_in.rotation_rad = 0.5f32
+    cov_in.layers.push(rot_in)
+    let rot_far = compositor.Layer.solid(2, compositor.Rgba.new(1.0, 0.0, 0.0, 1.0), compositor.Rect.new(2000.0, 100.0, 100.0, 100.0), 2)
+    rot_far.rotation_rad = 0.5f32
+    cov_in.layers.push(rot_far)
+    blit_tile(mut cov_atlas, mut cov_surfs, cov_in, 640.0, 0.0, 640.0, 360.0)
+    assert cov_atlas.layers.len() == 3
+
+    // 7) Unequal-aspect strict tile (90x160 into 80x45 at (80,45)) with a rotated item
+    //    under a covering shield uses one centered scale so the item stays inside both
+    //    the shield and the tile.
+    let eq_atlas = compositor.Scene.new(160, 90, 1)
+    eq_atlas.strict = true
+    let eq_surfs = 0u64
+    let tall = compositor.Scene.new(90, 160, 1)
+    tall.strict = true
+    let rot_red = compositor.Layer.solid(1, compositor.Rgba.new(1.0, 0.0, 0.0, 1.0), compositor.Rect.new(5.0, 55.0, 80.0, 10.0), 1)
+    rot_red.rotation_rad = (80.0f64 * 3.141592653589793 / 180.0).to_f32()
+    tall.layers.push(rot_red)
+    tall.layers.push(compositor.Layer.solid(2, compositor.Rgba.black(), compositor.Rect.new(30.0, 15.0, 30.0, 90.0), 2))
+    blit_tile(mut eq_atlas, mut eq_surfs, tall, 80.0, 45.0, 80.0, 45.0)
+    assert eq_atlas.layers.len() == 3
+    let (rx0, ry0, rx1, ry1) = rotated_aabb(eq_atlas.layers[1])
+    let sr = eq_atlas.layers[2].dst_rect
+    assert rx0 >= 80.0f32 && rx1 <= 160.0f32 && ry0 >= 45.0f32 && ry1 <= 90.0f32
+    assert rx0 >= sr.x && rx1 <= sr.x + sr.width && ry0 >= sr.y && ry1 <= sr.y + sr.height
+
+    // 8) rotated_layer_inside tolerates sub-0.01 px rounding for a layer touching the tile edge.
+    let touch = compositor.Layer.solid(1, compositor.Rgba.black(), compositor.Rect.new(-0.005, 0.0, 100.0, 100.0), 1)
+    touch.rotation_rad = (3.141592653589793f64 * 0.5).to_f32()
+    assert rotated_layer_inside(touch, 0.0f32, 0.0f32, 100.0f32, 100.0f32)
+    touch.dst_rect.x = -0.05f32
+    assert !rotated_layer_inside(touch, 0.0f32, 0.0f32, 100.0f32, 100.0f32)
 }
 
 test "projectors and shared feeds follow scene, source and canvas ids across reorders and close or blank when gone" {
