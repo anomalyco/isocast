@@ -1,0 +1,248 @@
+namespace svg
+
+/// A four-unit stroke extends two units to either side of the centerline.
+priv fn outline(d: [u8], cap: LineCap, join: LineJoin, limit: f64) -> PathBuf {
+    let src = path_data(d)
+    let style = StrokeStyle { width: 4.0, cap, join, miter_limit: limit }
+    let sc = stroke_scratch_new()
+    let out = path_buf_new(0)
+    expand_stroke(src, style, 0.02, mut sc, mut out)
+    out
+}
+
+test "butt caps stop at the endpoints and square caps extend by half the width" {
+    let line = "M3 4H9"
+    check_box(path_bbox(outline(line, .Butt, .Miter, 4.0)), 3.0, 2.0, 9.0, 6.0)
+    check_box(path_bbox(outline(line, .Square, .Miter, 4.0)), 1.0, 2.0, 11.0, 6.0)
+    let round = outline(line, .Round, .Miter, 4.0)
+    let b = path_bbox(round)
+    assert b.min_x < 1.02
+    assert b.max_x > 10.98
+    assert round.cmds[round.cmds.len() - 1] is .Close
+}
+
+test "zero-length segments produce a disk, a square or no outline according to the cap" {
+    let d = "M3 4l0 0"
+    assert outline(d, .Butt, .Miter, 4.0).is_empty()
+    let disk = outline(d, .Round, .Miter, 4.0)
+    assert disk.cmds.len() == 6
+    assert disk.cmds[1] is .Cubic
+    check_box(path_bbox(disk), 1.0, 2.0, 5.0, 6.0)
+    let square = outline(d, .Square, .Miter, 4.0)
+    assert square.cmds == path_data("M1 2V6H5V2Z").cmds
+    assert outline("M3 4", .Round, .Miter, 4.0).is_empty()
+    assert outline("M3 4M5 6", .Round, .Miter, 4.0).is_empty()
+    assert outline("M3 4Z", .Round, .Miter, 4.0).cmds == disk.cmds
+    assert outline("M3 4Z", .Square, .Miter, 4.0).cmds == square.cmds
+    for cap in ["square", "round"] {
+        let path = "<path stroke='red' stroke-width='4' stroke-linecap='${cap}'"
+        let image = scene("${path} d='M1 3H7M4 3l0 0'/>", 8, 6)?
+        assert pixel(image, 4, 3) == RED
+    }
+}
+
+test "sharp turns bevel when the miter limit is too short on either side" {
+    for d in ["M0 0H10L2 2", "M0 0H10L2-2"] {
+        let bevel = outline(d, .Butt, .Bevel, 4.0)
+        let limited = outline(d, .Butt, .Miter, 4.0)
+        let spike = outline(d, .Butt, .Miter, 12.0)
+        let round = outline(d, .Butt, .Round, 4.0)
+        assert limited.cmds == bevel.cmds
+        assert path_bbox(spike).max_x > 25.0
+        assert path_bbox(bevel).max_x < 11.0
+        assert path_bbox(round).max_x > 11.9
+        assert path_bbox(round).max_x <= 12.0
+    }
+}
+
+test "tight curve subdivisions round the apex independently of the corner style" {
+    // At t = 1/2 the quadratic turns through 90 degrees between flattened chords.
+    let quad = "M-.5 0Q0 16 .5 0"
+    let cases: [(str, f64); 3] = [("${quad}Z", 8.0), (quad, 8.0), ("M-.5 0C1 12-1 12 .5 0", 9.0)]
+    for (d, apex) in cases {
+        let round = path_bbox(outline(d, .Butt, .Round, 4.0)).max_y
+        assert round > apex + 1.98
+        assert round <= apex + 2.0
+        assert path_bbox(outline(d, .Butt, .Bevel, 4.0)).max_y == round
+        assert path_bbox(outline(d, .Butt, .Miter, 4.0)).max_y == round
+    }
+}
+
+test "real corners between lines and curves honor the miter limit" {
+    for d in [
+        "M0 0H8Q8 4 12 8", "M0 4Q4 0 8 0V8", "M0 0Q4 0 8 0Q8 4 8 8",
+        "M0 4Q4 0 8 0Q8 4 12 8",
+    ] {
+        let bevel = outline(d, .Butt, .Bevel, 4.0)
+        assert outline(d, .Butt, .Miter, 4.0).cmds.len() == bevel.cmds.len() + 1
+        assert outline(d, .Butt, .Miter, -4.0).cmds == bevel.cmds
+        assert outline(d, .Butt, .Miter, 0.5).cmds == bevel.cmds
+    }
+}
+
+test "closed contours ignore caps and merge a duplicate final point" {
+    let ring = outline("M0 0H8V8H0Z", .Butt, .Miter, 4.0)
+    assert ring.cmds == outline("M0 0H8V8H0V0Z", .Round, .Miter, 4.0).cmds
+    check_box(path_bbox(ring), -2.0, -2.0, 10.0, 10.0)
+    let closed = scene("<polygon points='1,1 7,1 7,7' stroke='red' fill='none'/>", 8, 8)?
+    let open = scene("<polyline points='1,1 7,1 7,7' stroke='red' fill='none'/>", 8, 8)?
+    assert pixel(closed, 4, 4) != 0
+    assert pixel(open, 4, 4) == 0
+    assert pixel(open, 4, 1) != 0
+}
+
+test "invalid stroke widths and tolerances clear a previously populated output" {
+    let p = path_data("M1 2H9")
+    let out = path_data("M0 1")
+    let sc = stroke_scratch_new()
+    let st = StrokeStyle { width: 2.0, cap: .Butt, join: .Miter, miter_limit: 4.0 }
+    let invalid: [f64; 3] = [0.0, -1.0, std.f64.NAN]
+    for value in invalid {
+        out.move_to(0.0, 0.0)
+        expand_stroke(p, StrokeStyle { width: value, ..st }, 0.1, mut sc, mut out)
+        assert out.is_empty()
+        out.move_to(0.0, 0.0)
+        expand_stroke(p, st, value, mut sc, mut out)
+        assert out.is_empty()
+    }
+}
+
+test "nonfinite transformed outlines discard only the affected subpath" {
+    let p = path_data("M0 0H1M1e308 1V2")
+    let st = StrokeStyle { width: 2.0, cap: .Butt, join: .Miter, miter_limit: 4.0 }
+    let sc = stroke_scratch_new()
+    let out = path_buf_new(0)
+    let count = expand_stroke_in(p, st, 0.1, tf_scale(2.0, 1.0), mut sc, mut out)
+    assert count > out.cmds.len()
+    check_box(path_bbox(out), 0.0, -1.0, 1.0, 1.0)
+}
+
+test "huge finite segments retain direction even when subtraction overflows" {
+    let a = Pt { x: 0.0, y: 0.0 }
+    let b = Pt { x: 0.0, y: 1e308 }
+    check_point(seg_normal(a, Pt { x: 0.0, y: 1e200 }), -1.0, 0.0)
+    check_point(seg_normal(Pt { x: 0.0, y: -1e308 }, b), -1.0, 0.0)
+    let n = seg_normal(Pt { x: -1e308, y: 0.0 }, Pt { x: 1e308, y: 1e308 })
+    let u = 1.0 / std.f64.sqrt(5.0)
+    check_point(n, -u, 2.0 * u)
+    check_point(seg_normal(a, Pt { x: std.f64.NAN, y: 1.0 }), 0.0, 1.0)
+}
+
+test "overflowing square caps and offsets leave the next subpath intact" {
+    let attrs = "stroke='red' stroke-width='1e308' stroke-linecap='square' fill='none'"
+    for d in ["M1.7e308 0ZM0 0Z", "M1.7e308 0V2M0 0V2"] {
+        let image = scene("<path ${attrs} d='${d}'/>", 2, 2)?
+        assert pixel(image, 1, 1) == RED
+    }
+}
+
+test "a stroke outline that overflows after scaling leaves earlier subpaths visible" {
+    // Only the far edge of the second stroke overflows: 2 * (7.5e307 + 2.5e307).
+    let group = "<g transform='scale(2)' stroke='red' stroke-width='5e307' fill='none'>"
+    let path = "<path d='M0 0V2M7.5e307 0V2'/>"
+    let image = scene("${group}${path}</g>", 2, 2)?
+    assert pixel(image, 1, 1) == RED
+}
+
+test "scaled lines inherit stroke width and opacity while zero suppresses the stroke" {
+    let group = "<g transform='scale(2)' stroke='blue' stroke-width='2' stroke-opacity='50%'>"
+    for width in ["inherit", "-1", "2"] {
+        let line = "<line y1='2' x2='4' y2='2' stroke-width='${width}'/>"
+        let image = scene("${group}${line}</g>", 8, 8)?
+        assert pixel(image, 3, 1) == 0
+        assert pixel(image, 3, 2) == 0x80FF_0000
+        assert pixel(image, 3, 5) == 0x80FF_0000
+        assert pixel(image, 3, 6) == 0
+    }
+    let zero = scene("${group}<path stroke-width='0' d='M0 2H4'/></g>", 8, 8)?
+    assert pixel(zero, 3, 4) == 0
+}
+
+test "percentage stroke widths use the normalized diagonal of each viewport" {
+    // Both 14 by 2 and a doubled 7 by 1 viewBox give a four-pixel stroke at 40%.
+    let size = "width='14' height='2'"
+    let box = "viewBox='0 0 7 1'"
+    let pct = "stroke-width='40%'"
+    let line = "<path d='M3.5 0V1' stroke-width='bogus'/>"
+    let symbol = "<symbol id='s' ${box}"
+    for body in [
+        "<svg ${size} ${pct}><path d='M7 0V2'/></svg>",
+        "<svg ${size} ${box} ${pct}>${line}</svg>",
+        "<g ${pct}><svg ${size} ${box}><path d='M3.5 0V1' stroke-width='inherit'/></svg></g>",
+        "${symbol} ${pct}>${line}</symbol><use href='#s' ${size}/>",
+        "${symbol}>${line}</symbol><use href='#s' ${size} ${pct}/>",
+        "<g stroke-width='90%'><path d='M7 0V2' stroke-width='4'/></g>",
+    ] {
+        let image = scene("<g stroke='red'>${body}</g>", 20, 4)?
+        for x in 0..14 {
+            let want: u32 = if x >= 5 && x < 9 { RED } else { 0 }
+            assert pixel(image, x, 0) == want
+        }
+    }
+    for width in ["0%", "1e308%"] {
+        let head = "<svg viewBox='0 0 400 400' stroke='red' stroke-width='200'>"
+        let path = "<path d='M200 0V400' stroke-width='${width}'/>"
+        // #6039: an overflowing width must not fall back to either inherited width.
+        let body = if width == "0%" { path } else { "<g stroke-width='20%'>${path}</g>" }
+        assert pixel(scene("${head}${body}</svg>", 4, 4)?, 2, 2) == 0
+    }
+}
+
+test "miter limits reject percentages and lengths" {
+    let name = "stroke-miterlimit"
+    let key = PropKey { span: whole(name), case_mode: .Exact }
+    let base = StateMeta { overflow: .Visible, stroke_width_pct: .None, pushed_layer: false }
+    let meta = base.clone()
+    let st = default_state()
+    let dp: Vec<DashPattern> = []
+    let di = Map.new<u64, u64>()
+    let dt: Vec<DashEntry> = []
+    for s in ["50%", "200%", "2px"] {
+        apply_prop_kv(name, key, s, whole(s), .None, false, default_state(), base, mut st, mut meta, mut dp, mut di, mut dt)
+        assert st.stroke_miter == 4.0
+    }
+}
+
+test "inline cap and join styles override presentation attributes" {
+    let head = "<path d='M3 6H7V2' fill='none'"
+    let attrs = "stroke-linecap='butt' stroke-linejoin='bevel'"
+    let style = "STROKE:red;Stroke-Width:4;stroke-linecap:square;stroke-linejoin:miter;"
+    let miter = scene("${head} ${attrs} style='${style}STROKE-MITERLIMIT:2'/>", 10, 10)?
+    let bevel = scene("${head} ${attrs} style='${style}STROKE-MITERLIMIT:1'/>", 10, 10)?
+    assert pixel(miter, 1, 5) == RED
+    assert pixel(miter, 8, 7) == RED
+    assert pixel(bevel, 8, 7) == 0
+}
+
+test "closed subpaths resume at the start point when built without an explicit move" {
+    let src = path_data("M1 2H6V6Z")
+    src.line_to(1.0, 8.0)
+    let st = StrokeStyle { width: 4.0, cap: .Butt, join: .Miter, miter_limit: 4.0 }
+    let sc = stroke_scratch_new()
+    let out = path_buf_new(0)
+    expand_stroke(src, st, 0.02, mut sc, mut out)
+    let explicit = outline("M1 2H6V6ZM1 2V8", .Butt, .Miter, 4.0)
+    assert !out.is_empty()
+    assert out.cmds == explicit.cmds
+}
+
+test "round caps on zero-length lines partially cover the corners of their bounding box" {
+    let attrs = "stroke='red' stroke-width='6'"
+    let line = "<line x1='4' y1='4' x2='4' y2='4' stroke-linecap='round' ${attrs}/>"
+    let disk = scene(line, 8, 8)?
+    assert pixel(disk, 4, 4) == RED
+    let corner = pixel(disk, 1, 1) >> 24
+    assert corner > 0
+    assert corner < 32
+}
+
+test "dash attributes break the stroke and invalid negative dashes stay continuous" {
+    let attrs = "stroke='red' stroke-width='6' stroke-dasharray='1 3' stroke-dashoffset='2'"
+    let dashed = scene("<path d='M0 4H8' ${attrs}/>", 8, 8)?
+    for x in 0..8 {
+        let expect = if x == 2 || x == 6 { RED } else { 0u32 }
+        assert pixel(dashed, x, 4) == expect
+    }
+    let bad = scene("<path d='M0 4H8' stroke='red' stroke-width='6' stroke-dasharray='-1 3'/>", 8, 8)?
+    for x in 0..8 { assert pixel(bad, x, 4) == RED }
+}

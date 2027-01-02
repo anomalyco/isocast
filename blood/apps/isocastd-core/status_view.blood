@@ -29,24 +29,31 @@ priv fn drop_field(doc: std.json.Value, field: str) -> std.json.Value {
     out.finish()
 }
 
-priv fn media_source_path(setup: isocast.proto.Setup, id: str) -> str {
+priv fn media_source_files(setup: isocast.proto.Setup, id: str) -> Vec<str> {
     for row in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
         if isocast.proto.text(row, "id", "") == id {
-            let files = isocast.proto.strings(isocast.proto.get(row, "files"))
-            if !files.is_empty() { return files[0].clone() }
+            return isocast.proto.strings(isocast.proto.get(row, "files"))
         }
     }
-    ""
+    []
 }
 
 priv fn media_error_detail(s: Server, id: str, code: u32) -> str {
-    let path = media_source_path(s.ctl.setup, id)
+    if code == MEDIA_LIMIT { return "source \"$id\": all 32 local media slots are in use" }
+    if code == MEDIA_AUDIO_LIMIT { return "source \"$id\": audio skipped; all 32 audio input slots are in use" }
+    if code == MEDIA_MEMORY_LIMIT { return "source \"$id\": decoded video frame memory limit (512 MiB) reached" }
+    let files = media_source_files(s.ctl.setup, id)
+    let path = if !files.is_empty() { files[0].clone() } else { "" }
     if code == MEDIA_MISSING {
-        return if path.is_empty() { "source \"$id\": file does not exist" } else { "source \"$id\": $path does not exist" }
+        return if path.is_empty() { "source \"$id\": file does not exist" }
+            else if files.len() > 1 { "source \"$id\": none of the ${files.len()} playlist files exist (first: $path)" }
+            else { "source \"$id\": $path does not exist" }
     }
     if code == MEDIA_OPEN_FAILED {
         let label = if s.cfg.os == "linux" { "isocast-media could not open" } else { "could not open" }
-        return if path.is_empty() { "source \"$id\": $label media file" } else { "source \"$id\": $label $path" }
+        return if path.is_empty() { "source \"$id\": $label media file" }
+            else if files.len() > 1 { "source \"$id\": $label any of the ${files.len()} playlist files (first: $path)" }
+            else { "source \"$id\": $label $path" }
     }
     if code == MEDIA_TIMEOUT { return "isocast-media video decoder timed out" }
     if code == MEDIA_HELPER_FAILED { return "isocast-media video decoder exited unexpectedly" }
@@ -271,9 +278,10 @@ priv fn build_source_row(s: Server, src: isocast.proto.Source, raw_row: std.json
         let code = s.inputs[j].1
         let out = std.json.object()
         out.push("source", isocast.proto.string(src.id))
-        if code == 1 || code == 9 {
+        if code == 1 || code == 9 || code == MEDIA_AUDIO_LIMIT {
             out.push("state", isocast.proto.string("running"))
             if code == 9 { out.push("warning", isocast.proto.string(input_problem(code))) }
+            else if code == MEDIA_AUDIO_LIMIT { out.push("warning", isocast.proto.string(media_error_detail(s, src.id, code))) }
             if source_is_video(src.kind) {
                 let (sw, sh) = s.source_sizes.get_cloned(src.id) ?? (src.width, src.height)
                 if sw > 0 && sh > 0 {
@@ -859,15 +867,14 @@ priv fn build_diagnostics_status(s: Server) -> std.json.Value needs { Host } {
 
 priv fn build_live_levels(s: Server) -> Vec<std.json.Value> {
     let rows: Vec<std.json.Value> = []
-    let j = 0u64
+    let slots = isocast.proto.audio_slot_indices(s.ctl.setup)
     let prog_peak = 0.0f32
     let prog_rms = 0.0f32
     let any_audio = false
-    for src in s.ctl.setup.sources {
-        if !sound_kind(src.kind) { continue }
+    for j in 0..slots.len() {
         if j >= s.levels.len() { break }
+        let src = s.ctl.setup.sources[slots[j]]
         let m = s.levels[j]
-        j += 1
         if !m.present { continue }
         any_audio = true
         if !src.muted {
@@ -1281,10 +1288,23 @@ priv fn build_doctor_reply(mut s: Server, params: std.json.Value, base: std.json
             let files = isocast.proto.strings(isocast.proto.get(raw_row, "files"))
             if files.is_empty() {
                 checks.push(make_check(CheckEntry { name: "source: ${src.id}", status: "problem", detail: "no media file configured", fix: "set sources.${src.id}.files" }))
-            } else if !(std.sys.Fs.exists(files[0]) ?? false) {
-                checks.push(make_check(CheckEntry { name: "source: ${src.id}", status: "problem", detail: "${files[0]} does not exist", fix: "verify the media file path" }))
             } else {
-                checks.push(make_check(CheckEntry { name: "source: ${src.id}", status: "ok", detail: files[0].clone() }))
+                let missing_file: Option<str> = .None
+                for f in files {
+                    let resolved = media_path(f, s.cfg)
+                    if resolved.is_empty() || !(std.sys.Fs.exists(resolved) ?? false) {
+                        missing_file = .Some(f.clone())
+                        break
+                    }
+                }
+                if missing_file is .Some(mf) {
+                    let detail = if mf.trim().is_empty() { "empty media file path in playlist" } else { "$mf does not exist" }
+                    checks.push(make_check(CheckEntry { name: "source: ${src.id}", status: "problem", detail, fix: "verify the media file path" }))
+                } else if files.len() > 1 {
+                    checks.push(make_check(CheckEntry { name: "source: ${src.id}", status: "ok", detail: "${files.len()} files (${files[0]})" }))
+                } else {
+                    checks.push(make_check(CheckEntry { name: "source: ${src.id}", status: "ok", detail: files[0].clone() }))
+                }
             }
         } else if src.kind == "application" && s.cfg.os != "macos" {
             checks.push(make_check(CheckEntry { name: "source: ${src.id}", status: "problem", detail: app_unsupported_message(s.cfg.os), fix: "replace with a display or window source" }))
@@ -1300,7 +1320,8 @@ priv fn build_doctor_reply(mut s: Server, params: std.json.Value, base: std.json
         let reported: Vec<std.json.Value> = []
         for src_st in build_source_statuses(s, reported.view_of()) {
             let sid = isocast.proto.text(src_st, "source", "")
-            let detail = isocast.proto.text(src_st, "error", "")
+            let err = isocast.proto.text(src_st, "error", "")
+            let detail = if !err.is_empty() { err } else { isocast.proto.text(src_st, "warning", "") }
             if !detail.is_empty() && (setup.sources.any { v => v.id == sid && v.kind == "media" }) {
                 checks.push(make_check(CheckEntry { name: "live media source: $sid", status: "warning", detail: detail, fix: "Check the file and media decoder, then reopen the source." }))
             }

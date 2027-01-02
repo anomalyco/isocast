@@ -1,0 +1,289 @@
+/// SVG 1.1 color representation, premultiplication, and parser (hex, rgb/rgba,
+/// hsl/hsla, none, currentColor, and all 148 standard SVG 1.1 named colors via binary search).
+namespace svg
+
+@derive(Copy, Eq)
+pub struct Rgba8 {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+pub fn rgba(r: u8, g: u8, b: u8, a: u8) -> Rgba8 { Rgba8 { r, g, b, a } }
+
+pub fn rgba_black() -> Rgba8 { Rgba8 { r: 0, g: 0, b: 0, a: 255 } }
+pub fn rgba_transparent() -> Rgba8 { Rgba8 { r: 0, g: 0, b: 0, a: 0 } }
+
+/// Exact rounded division by 255 for `x in 0..=65025`.
+@inline
+priv fn div255(x: u32) -> u32 {
+    let t = x + 128
+    (t + (t >> 8)) >> 8
+}
+
+/// Converts straight RGBA8 (scaled by `opacity` in `[0, 1]`) into packed
+/// premultiplied little-endian `0xAABBGGRR`.
+@inline
+pub fn pack_premul(c: Rgba8, opacity: f64) -> u32 {
+    let a = (c.a.to_f64() * clamp_f64(opacity, 0.0, 1.0) + 0.5).to_i32().to_u8()
+    pack_premul_rgba(Rgba8 { a, ..c })
+}
+
+@inline
+pub fn pack_premul_rgba(c: Rgba8) -> u32 {
+    let a = c.a.to_u32()
+    if a == 0 { return 0 }
+    if a == 255 {
+        return c.r.to_u32() | (c.g.to_u32() << 8) | (c.b.to_u32() << 16) | 0xFF00_0000
+    }
+    let pr = div255(c.r.to_u32() * a)
+    let pg = div255(c.g.to_u32() * a)
+    let pb = div255(c.b.to_u32() * a)
+    pr | (pg << 8) | (pb << 16) | (a << 24)
+}
+
+@inline
+priv fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if !(v >= lo) { lo } else if v > hi { hi } else { v }
+}
+
+@derive(Copy, Eq)
+pub enum PaintRef {
+    None,
+    Color(Rgba8),
+    CurrentColor,
+    Url(Span),
+}
+
+/// Non-URL SVG paint used both directly and as the fallback after `url(#id)`.
+@derive(Copy)
+priv enum PaintFallback {
+    Empty,
+    Color(Rgba8),
+    CurrentColor,
+}
+
+/// Converts a `PaintFallback` into the corresponding non-URL `PaintRef`.
+@inline
+priv fn fallback_to_paint(fb: PaintFallback) -> PaintRef {
+    match fb {
+        .Empty => .None
+        .Color(c) => .Color(c)
+        .CurrentColor => .CurrentColor
+    }
+}
+
+/// Parses a non-URL SVG paint token (`none`, `currentColor`, or a color value).
+priv fn parse_solid_paint(data: [u8], s: Span) -> Option<PaintFallback> {
+    if span_eq_ascii_lower(data, s, "none") { return .Some(.Empty) }
+    if span_eq_ascii_lower(data, s, "currentcolor") { return .Some(.CurrentColor) }
+    if parse_color(data, s) is .Some(c) { return .Some(.Color(c)) }
+    .None
+}
+
+/// Parses an SVG `fill` / `stroke` paint value together with any `url(#id)` fallback paint.
+priv fn parse_paint_with_fallback(data: [u8], raw: Span) -> Option<(PaintRef, PaintFallback)> {
+    let s = trim_span(data, raw)
+    if s.is_empty() { return .None }
+    if span_starts_with_lower(data, s, "url(") {
+        let close = std.bytes.find_byte(data, s.start + 4, s.end, ')')
+        if close >= s.end { return .None }
+        let tail = trim_span(data, Span { start: close + 1, end: s.end })
+        let fallback = if tail.is_empty() {
+            PaintFallback.Empty
+        } else {
+            let .Some(fb) = parse_solid_paint(data, tail) else { return .None }
+            fb
+        }
+        let inner = trim_span(data, Span { start: s.start + 4, end: close })
+        if !inner.is_empty() && (data[inner.start] == '"' || data[inner.start] == 39) {
+            let quote = data[inner.start]
+            if inner.len() < 3 || data[inner.end - 1] != quote { return .None }
+            inner = Span { start: inner.start + 1, end: inner.end - 1 }
+        }
+        if inner.len() >= 2 && data[inner.start] == '#' {
+            return .Some((.Url(Span { start: inner.start + 1, end: inner.end }), fallback))
+        }
+        return .None
+    }
+    let .Some(solid) = parse_solid_paint(data, s) else { return .None }
+    .Some((fallback_to_paint(solid), .Empty))
+}
+
+/// Parses an SVG `fill` / `stroke` paint value.
+pub fn parse_paint(data: [u8], raw: Span) -> Option<PaintRef> {
+    let .Some(parsed) = parse_paint_with_fallback(data, raw) else { return .None }
+    .Some(parsed.0)
+}
+
+@inline
+priv fn rgba_from_u32(bits: u32) -> Rgba8 {
+    Rgba8 {
+        r: ((bits >> 24) & 0xFF).to_u8(),
+        g: ((bits >> 16) & 0xFF).to_u8(),
+        b: ((bits >> 8) & 0xFF).to_u8(),
+        a: (bits & 0xFF).to_u8(),
+    }
+}
+
+/// Parses a CSS hue angle (`deg`, `rad`, `grad`, `turn`, or bare degrees) starting at `pos`.
+priv fn parse_hsl_hue(data: [u8], pos: u64, end: u64) -> Option<(f64, u64)> {
+    let p = skip_ws(data, pos, end)
+    let .Some((val, after)) = parse_f64_at(data, p, end) else { return .None }
+    if !val.is_finite() { return .None }
+    let u_end = after
+    while u_end < end && ((data[u_end] >= 'a' && data[u_end] <= 'z') || (data[u_end] >= 'A' && data[u_end] <= 'Z')) {
+        u_end += 1
+    }
+    let unit = Span { start: after, end: u_end }
+    let deg = if unit.is_empty() || span_eq_ascii_lower(data, unit, "deg") {
+        val
+    } else if span_eq_ascii_lower(data, unit, "rad") {
+        val * (180.0 / std.f64.PI)
+    } else if span_eq_ascii_lower(data, unit, "grad") {
+        val * 0.9
+    } else if span_eq_ascii_lower(data, unit, "turn") {
+        val * 360.0
+    } else {
+        return .None
+    }
+    if !deg.is_finite() { return .None }
+    .Some((deg, u_end))
+}
+
+/// Parses a CSS HSL saturation/lightness component (percentage `0%..100%`, or CSS4 number `0..100`).
+priv fn parse_hsl_pct(data: [u8], pos: u64, end: u64, require_pct: bool) -> Option<(f64, u64)> {
+    let p = skip_ws(data, pos, end)
+    let .Some((val, after)) = parse_f64_at(data, p, end) else { return .None }
+    if !val.is_finite() { return .None }
+    if after < end && data[after] == '%' {
+        return .Some((clamp_f64(val, 0.0, 100.0) * 0.01, after + 1))
+    }
+    if require_pct { return .None }
+    .Some((clamp_f64(val, 0.0, 100.0) * 0.01, after))
+}
+
+/// Converts normalized HSL (`h_deg` in degrees, `s` and `l` in `[0, 1]`, `a` in `[0, 255]`) to sRGB.
+priv fn hsl_to_rgba(h_deg: f64, s: f64, l: f64, a: u8) -> Rgba8 {
+    // Wrap hue into [0, 360) without `f64 %` (avoids fmod@GLIBC_2.38).
+    let h = h_deg - 360.0 * std.f64.floor(h_deg / 360.0)
+    if !h.is_finite() || h < 0.0 || h >= 360.0 { h = 0.0 }
+    let c = (1.0 - std.f64.abs(2.0 * l - 1.0)) * s
+    let hp = h / 60.0
+    let hp_mod2 = hp - 2.0 * std.f64.floor(hp * 0.5)
+    let x = c * (1.0 - std.f64.abs(hp_mod2 - 1.0))
+    let m = l - c * 0.5
+    let (r1, g1, b1): (f64, f64, f64) = if hp < 1.0 {
+        (c, x, 0.0)
+    } else if hp < 2.0 {
+        (x, c, 0.0)
+    } else if hp < 3.0 {
+        (0.0, c, x)
+    } else if hp < 4.0 {
+        (0.0, x, c)
+    } else if hp < 5.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    }
+    let ru = (clamp_f64(r1 + m, 0.0, 1.0) * 255.0 + 0.5).to_i32().to_u8()
+    let gu = (clamp_f64(g1 + m, 0.0, 1.0) * 255.0 + 0.5).to_i32().to_u8()
+    let bu = (clamp_f64(b1 + m, 0.0, 1.0) * 255.0 + 0.5).to_i32().to_u8()
+    Rgba8 { r: ru, g: gu, b: bu, a }
+}
+
+/// Parses CSS `hsl(...)` and `hsla(...)` (both legacy comma syntax and CSS Color 4 space/slash syntax).
+pub fn parse_hsl(data: [u8], s: Span) -> Option<Rgba8> {
+    let start = if span_starts_with_lower(data, s, "hsl(") {
+        s.start + 4
+    } else if span_starts_with_lower(data, s, "hsla(") {
+        s.start + 5
+    } else {
+        return .None
+    }
+    if s.end <= start || data[s.end - 1] != ')' { return .None }
+    let close = s.end - 1
+    let .Some((h_deg, i1)) = parse_hsl_hue(data, start, close) else { return .None }
+    let w1 = skip_ws(data, i1, close)
+    let legacy = w1 < close && data[w1] == ','
+    let s1 = if legacy { w1 + 1 } else if w1 > i1 { w1 } else { return .None }
+    let .Some((sat, i2)) = parse_hsl_pct(data, s1, close, legacy) else { return .None }
+    let w2 = skip_ws(data, i2, close)
+    let s2 = if legacy {
+        if w2 >= close || data[w2] != ',' { return .None }
+        w2 + 1
+    } else if w2 > i2 {
+        w2
+    } else {
+        return .None
+    }
+    let .Some((lit, i3)) = parse_hsl_pct(data, s2, close, legacy) else { return .None }
+    let i = skip_ws(data, i3, close)
+    let alpha: u8 = 255
+    if i < close {
+        let sep: u8 = if legacy { ',' } else { '/' }
+        if data[i] != sep { return .None }
+        let a_start = skip_ws(data, i + 1, close)
+        let .Some((av, j0)) = parse_f64_at(data, a_start, close) else { return .None }
+        if !av.is_finite() { return .None }
+        let j = j0
+        let scaled = if j < close && data[j] == '%' {
+            j += 1
+            clamp_f64(av, 0.0, 100.0) * 0.01
+        } else {
+            clamp_f64(av, 0.0, 1.0)
+        }
+        if skip_ws(data, j, close) != close { return .None }
+        alpha = (scaled * 255.0 + 0.5).to_i32().to_u8()
+    }
+    .Some(hsl_to_rgba(h_deg, sat, lit, alpha))
+}
+
+/// Parses an SVG/CSS color value (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()`, `rgba()`, `hsl()`, `hsla()`, named).
+pub fn parse_color(data: [u8], raw: Span) -> Option<Rgba8> {
+    let s = trim_span(data, raw)
+    if s.is_empty() { return .None }
+    let slice = data[s.start..s.end]
+    if slice[0] == '#' {
+        return if color.parse_hex(slice) is .Some(bits) { .Some(rgba_from_u32(bits)) } else { .None }
+    }
+    if span_starts_with_lower(data, s, "rgb(") || span_starts_with_lower(data, s, "rgba(") {
+        return if color.parse_rgb(slice) is .Some(bits) { .Some(rgba_from_u32(bits)) } else { .None }
+    }
+    if span_starts_with_lower(data, s, "hsl(") || span_starts_with_lower(data, s, "hsla(") {
+        return parse_hsl(data, s)
+    }
+    if span_eq_ascii_lower(data, s, "transparent") {
+        return .Some(rgba_transparent())
+    }
+    lookup_named_color(data, s)
+}
+
+/// Binary search over all 148 standard SVG 1.1 / CSS3 named colors (sorted ASCII).
+pub fn lookup_named_color(data: [u8], s: Span) -> Option<Rgba8> {
+    if s.is_empty() { return .None }
+    if color.lookup_named(data[s.start..s.end]) is .Some(bits) { .Some(rgba_from_u32(bits)) } else { .None }
+}
+
+priv fn test_parse_color_str(txt: str) -> Option<Rgba8> {
+    let b: [u8] = txt
+    parse_color(b, Span { start: 0, end: b.len() })
+}
+
+test "hsl and hsla parsing (legacy comma, CSS4 space/slash, angle units, wrapping)" {
+    let parse_s: fn(str) -> Option<Rgba8> = test_parse_color_str
+    assert parse_s("hsl(0, 100%, 50%)") == .Some(rgba(255, 0, 0, 255))
+    assert parse_s("hsl(120, 100%, 50%)") == .Some(rgba(0, 255, 0, 255))
+    assert parse_s("hsl(240, 100%, 50%)") == .Some(rgba(0, 0, 255, 255))
+    assert parse_s("hsl(-120, 100%, 50%)") == .Some(rgba(0, 0, 255, 255))
+    assert parse_s("hsl(480, 100%, 50%)") == .Some(rgba(0, 255, 0, 255))
+    assert parse_s("hsla(180, 100%, 50%, 0.5)") == .Some(rgba(0, 255, 255, 128))
+    assert parse_s("hsl(60deg 100% 50% / 50%)") == .Some(rgba(255, 255, 0, 128))
+    assert parse_s("hsl(0.5turn 100% 50%)") == .Some(rgba(0, 255, 255, 255))
+    assert parse_s("hsl(200grad, 100%, 50%)") == .Some(rgba(0, 255, 255, 255))
+    assert parse_s("hsl(300, 0%, 50%)") == .Some(rgba(128, 128, 128, 255))
+    assert parse_s("hsl(120, 100%, 50% / 0.5)") is .None
+    assert parse_s("hsl(120 100% 50%, 0.5)") is .None
+    assert parse_s("hsl(120, 100, 50%)") is .None
+}

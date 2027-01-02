@@ -1,0 +1,630 @@
+namespace svg
+
+/// Packed little-endian RGBA8 words for straight or opaque pixel comparisons.
+priv const RED: u32 = 0xFF00_00FF
+
+priv const BLUE: u32 = 0xFFFF_0000
+
+priv const BLACK: u32 = 0xFF00_0000
+
+/// Uses one user unit per pixel, independent of the default intrinsic size.
+priv fn scene(body: str, w: u64, h: u64) -> Surface fails { Error } {
+    let doc = "<svg width='${w}' height='${h}'>${body}</svg>"
+    render(doc, 0, 0)?
+}
+
+/// Reads one straight RGBA8 word at a zero-based pixel coordinate.
+priv fn pixel(image: Surface, x: u64, y: u64) -> u32 {
+    std.bytes.load_u32_le(image.pixels, 4 * (y * image.width + x))
+}
+
+/// Reads premultiplied RGBA before surface conversion.
+priv fn canvas_pixel(canvas: Canvas, x: u64, y: u64) -> u32 {
+    std.bytes.load_u32_le(canvas.pixels, 4 * (y * canvas.width + x))
+}
+
+/// Draws at unit scale and checks that only counters and reusable storage survive.
+priv fn draw(doc: [u8], w: u64, h: u64, mut ctx: Context) -> Canvas
+    needs { std.test.Asserts } fails { Error } {
+    let canvas = canvas_try_new(w, h)?
+    render_svg_into(doc, probe_svg_viewport("", w, h)?, 0, true, mut canvas, mut ctx)
+    check_unwound(ctx)
+    canvas
+}
+
+/// No transient drawing state may remain live after a render, including early exits.
+priv fn check_unwound(ctx: Context) needs { std.test.Asserts } {
+    assert ctx.state_stack.is_empty()
+    assert ctx.state_meta.is_empty()
+    assert ctx.vp_stack.is_empty()
+    assert ctx.layers.is_empty()
+    assert ctx.layer_ops.is_empty()
+    assert ctx.layer_effects.is_empty()
+    assert ctx.active_clips.is_empty()
+    assert ctx.active_masks.is_empty()
+    assert ctx.active_filters.is_empty()
+    assert ctx.layer_dirty.is_empty()
+    assert ctx.layer_bytes == 0
+    assert ctx.ancestor_starts.is_empty()
+    assert ctx.ancestor_counts.is_empty()
+}
+
+test "prefixed elements render paths and styles decoded from XML references" {
+    let head = "<?xml version='1.0'?><s:svg xmlns:s='http://www.w3.org/2000/svg'>"
+    let shape = "<s:path d='M0&#32;0H&#50;V1H0Z' style='fill&#58;r&#x65;d'/>"
+    let doc = "${head}<!-- ignored -->${shape}</s:svg>"
+    let ctx = svg_context_new()
+    assert canvas_pixel(draw(doc, 2, 1, mut ctx)?, 1, 0) == RED
+    assert span_eq(doc, ctx.event_attrs[1].val, "M0&#32;0H&#50;V1H0Z")
+    assert span_eq(doc, ctx.event_attrs[2].val, "fill&#58;r&#x65;d")
+}
+
+test "entity decoding is single pass and never expands custom DTD definitions" {
+    let dtd = "<!DOCTYPE svg [<!ENTITY r 'red'>]>"
+    let head = "<svg width='2' height='1' fill='blue'>"
+    let escaped = "<rect width='1' height='1' fill='&amp;#114;ed'/>"
+    let custom = "<rect x='1' width='1' height='1' fill='&r;'/>"
+    let image = render("${dtd}${head}${escaped}${custom}</svg>", 2, 1)?
+    assert pixel(image, 0, 0) == BLUE
+    assert pixel(image, 1, 0) == BLUE
+}
+
+test "decoded gradient IDs and hrefs resolve for paint then revert to source spans" {
+    // #10578
+    let a = "<linearGradient id='&#97;'><stop stop-color='r&#101;d'/></linearGradient>"
+    let b = "<linearGradient id='&#98;' href='#&#97;'/>"
+    let c = "<linearGradient id='a'><stop stop-color='blue'/></linearGradient>"
+    let tail = "<linearGradient id='c' href='&#35;b'/>"
+    let rect = "<rect width='1' height='1' style='fill:url(&quot;#c&quot;)'/>"
+    let extra = ""
+    for i in 0..7 { extra.push("<linearGradient id='x${i}'/>") }
+    let doc = "<svg>${a}${b}${c}${tail}${extra}${rect}</svg>"
+    let ctx = svg_context_new()
+    // The second render must clear occupied slots before reusing the same table size.
+    for id in ["first", "second"] {
+        let plain = "<svg>${extra}${c}<linearGradient id='${id}'/></svg>"
+        let _ = draw(plain, 1, 1, mut ctx)?
+        assert ctx.grad_index.len() == 32
+        assert ctx.id_index.len() == 32
+        let key = ctx.gradients[8].id
+        assert find_grad_index(plain, ctx.gradients, ctx.grad_index, key) == .Some(8)
+        let used: u64 = 0
+        for slot in ctx.grad_index { if slot != 0 { used += 1 } }
+        assert used == 9
+    }
+    assert canvas_pixel(draw(doc, 1, 1, mut ctx)?, 0, 0) == RED
+    assert ctx.gradients.len() == 11
+    assert span_eq(doc, ctx.event_attrs[0].val, "&#97;")
+    assert span_eq(doc, ctx.event_attrs[7].val, "&#35;b")
+    assert ctx.gradients[3].href.is_empty()
+    assert ctx.grad_index.is_empty()
+    assert ctx.id_index.is_empty()
+    for i in 0..3 {
+        let id = ctx.gradients[i].id
+        assert find_grad_index(doc, ctx.gradients, ctx.grad_index, id) == .Some(i)
+    }
+    assert span_eq(doc, ctx.gradients[2].id, "a")
+    assert span_eq(doc, ctx.gradients[0].id, "&#97;")
+    assert span_eq(doc, ctx.gradients[1].id, "&#98;")
+    assert span_eq(doc, ctx.gradients[1].href, "&#97;")
+    assert ctx.styles.is_empty()
+    assert ctx.ids.is_empty()
+}
+
+test "XML separators decode once in points, geometry and affine transforms" {
+    // #10422
+    for sep in ["&#10;", "&#x20;", "&#44;", "&#x2c;", "\n", "\r\n", "\t"] {
+        let tf = "translate(1${sep}0)"
+        for tag in ["polygon", "polyline"] {
+            let pts = "0${sep}0 2${sep}0 2${sep}1 0${sep}1"
+            let img = scene("<${tag} points='${pts}' transform='${tf}'/>", 3, 1)?
+            assert pixel(img, 0, 0) == 0
+            assert pixel(img, 2, 0) == BLACK
+        }
+        let g = "<linearGradient id='g' ${USER} x2='2' gradientTransform='${tf}'>"
+        let r = "<rect width='&#51;' height='1' fill='url(#g)'/>"
+        let img = scene("${g}${STOPS}</linearGradient>${r}", 3, 1)?
+        assert pixel(img, 0, 0) == RED
+        assert pixel(img, 1, 0) == 0xFF40_00BF
+    }
+    let r = "<rect width='1' height='1' transform='translate(1&amp;#10;0)'/>"
+    assert pixel(scene(r, 2, 1)?, 0, 0) == BLACK
+}
+
+test "huge arc radii and near-zero crossings rasterize without corrupting adjacent rows" {
+    let path = "<path stroke='red' d='M0 1A1e200 1e200 0 1 1 4 1'/>"
+    let edge = "<path d='M-1e-6 2L1e-6 3H4V2Z'/>"
+    let img = scene("${path}${edge}", 4, 3)?
+    assert pixel(img, 2, 0) == 0x8000_00FF
+    assert pixel(img, 0, 2) == BLACK
+}
+
+test "malformed XML paints only the prefix and composites unfinished groups" {
+    let head = "<svg><g opacity='.5'><rect width='1' height='1' fill='red'/>"
+    let tail = "<rect width='2' height='1' fill='blue'/></g></svg>"
+    for bad in ["<a x='1' x='2'/>", "<a x=", "<!--"] {
+        let doc = "${head}${bad}${tail}"
+        let ctx = svg_context_new()
+        let canvas = draw(doc, 2, 1, mut ctx)?
+        let image = canvas_into_surface(move canvas)
+        assert pixel(image, 0, 0) == 0x8000_00FF
+        assert pixel(image, 1, 0) == 0
+    }
+}
+
+test "currentColor follows child color overrides and explicit inherit restores the parent" {
+    let group = "<g color='red' fill='currentColor'><a color='blue'>"
+    let a = "<rect width='1' height='1' fill='lime' style='fill:inherit'/>"
+    let b = "<rect x='1' width='1' height='1' color='currentColor'/>"
+    let c = "<rect x='2' width='1' height='1'/>"
+    let d = "<rect x='3' width='1' height='1'/>"
+    let image = scene("${group}${a}${b}</a>${c}</g>${d}", 4, 1)?
+    assert pixel(image, 0, 0) == BLUE
+    assert pixel(image, 1, 0) == BLUE
+    assert pixel(image, 2, 0) == RED
+    assert pixel(image, 3, 0) == BLACK
+    for css in [
+        "currentColor", "currentColor !important;color:lime", "/* comment */ currentColor",
+        "inherit", "bogus !important",
+    ] {
+        let r = "<rect width='1' height='1' color='red' style='color:${css}'/>"
+        let want: u32 = if css == "bogus !important" { RED } else { BLUE }
+        assert pixel(scene("${group}${r}</a></g>", 1, 1)?, 0, 0) == want
+    }
+}
+
+test "children can override visibility while display none and zero opacity hide subtrees" {
+    let r = "<rect width='1' height='1' visibility='visible' display='block'/>"
+    for attrs in ["display='none'", "opacity='0'", "style='display:none!important;display:flex'"] {
+        let image = scene("<g ${attrs}>${r}</g>", 1, 1)?
+        assert pixel(image, 0, 0) == 0
+    }
+    for v in ["hidden", "collapse"] {
+        let other = "<rect x='1' width='1' height='1' visibility='inherit'/>"
+        let image = scene("<g visibility='${v}'>${r}${other}</g>", 2, 1)?
+        assert pixel(image, 0, 0) == BLACK
+        assert pixel(image, 1, 0) == 0
+    }
+}
+
+test "explicit opacity inheritance uses the immediate parent's computed value" {
+    for attrs in [
+        "opacity='inherit'", "style='opacity:inherit'",
+        "opacity='.1' style='OPACITY:inherit!important;opacity:.8'",
+    ] {
+        let r = "<rect ${attrs} width='1' height='1'/>"
+        let defs = "<defs><g id='a' ${attrs}><rect width='1' height='1'/></g></defs>"
+        for body in ["<g opacity='.5'>${r}</g>", "${defs}<use href='#a' opacity='.5'/>"] {
+            assert pixel(scene(body, 1, 1)?, 0, 0) == 0x4000_0000
+        }
+        let root = "<svg width='1' height='1' opacity='.5'>"
+        assert pixel(render("${root}${r}</svg>", 1, 1)?, 0, 0) == 0x4000_0000
+        assert pixel(render("${root}<g>${r}</g></svg>", 1, 1)?, 0, 0) == 0x8000_0000
+    }
+}
+
+test "root opacity isolates overlaps and composites unfinished layers" {
+    let ctx = svg_context_new()
+    let r = "<rect width='1' height='1'/>"
+    for attrs in ["opacity='0'", "display='none' opacity='.5'"] {
+        let img = draw("<svg ${attrs}>${r}</svg>", 1, 1, mut ctx)?
+        assert canvas_pixel(img, 0, 0) == 0
+        assert ctx.layer_alloc_bytes == 0
+    }
+    for body in ["<svg opacity='.5'>${r}${r}</svg>", "<svg><g opacity='.5'>${r}${r}</g></svg>"] {
+        assert canvas_pixel(draw(body, 1, 1, mut ctx)?, 0, 0) == 0x8000_0000
+    }
+    let broken = "<svg opacity='.5'><g opacity='.5'>${r}<bad x="
+    assert canvas_pixel(draw(broken, 1, 1, mut ctx)?, 0, 0) == 0x4000_0000
+}
+
+test "hidden groups retain definitions and valid display overrides restore painting" {
+    let r = "<rect width='1' height='1'/>"
+    let defs = "<defs><rect id='r' width='1' height='1'/></defs>"
+    let hidden = "<g opacity='0'>${defs}<g opacity='.5'>${r}</g></g><svg opacity='0'>${r}</svg>"
+    let ctx = svg_context_new()
+    let doc = "<svg>${hidden}<use href='#r' x='1'/><g opacity='1e-7'>${r}</g></svg>"
+    let img = draw(doc, 2, 1, mut ctx)?
+    assert canvas_pixel(img, 0, 0) == 0
+    assert canvas_pixel(img, 1, 0) == BLACK
+    assert ctx.stats.fills == 1
+    assert ctx.layer_alloc_bytes == 0
+    let group = "<g display='none' opacity='.5' style='opacity:bogus;DISPLAY:"
+    for mode in [
+        "inline", "flex", "table", "compact", "contents", "list-item", "table-cell",
+        "inline-grid", "inline-block", "table-caption", "table-row-group", "table-header-group",
+        "bogus",
+    ] {
+        let want: u32 = if mode == "bogus" { 0 } else { 0x8000_0000 }
+        assert pixel(scene("${group}${mode}'>${r}</g>", 1, 1)?, 0, 0) == want
+    }
+}
+
+test "definition and metadata containers never paint their own children" {
+    let r = "<rect width='1' height='1'/>"
+    for tag in [
+        "defs", "symbol", "mask", "desc", "title", "filter", "marker", "pattern", "clipPath",
+        "style", "metadata", "linearGradient", "radialGradient",
+    ] {
+        let image = scene("<${tag}>${r}</${tag}>", 1, 1)?
+        assert pixel(image, 0, 0) == 0
+    }
+}
+
+test "circles and rounded rectangles share ellipse geometry at maximum radii" {
+    let ellipse = scene("<ellipse cx='4' cy='4' rx='4' ry='4'/>", 8, 8)?
+    assert pixel(ellipse, 3, 3) == BLACK
+    assert pixel(ellipse, 0, 0) == 0
+    for shape in [
+        "<circle cx='&#53;0%' cy='50%' r='50% '/>", "<rect width='8' height='8' rx='20'/>",
+        "<rect width='8' height='8' ry='4'/>",
+    ] {
+        let image = scene(shape, 8, 8)?
+        assert image.pixels == ellipse.pixels
+    }
+}
+
+test "nested viewports round clips outward and restore the parent reference size" {
+    let head = "<svg x='1.2' width='1.2' height='1' viewBox='0 0 1 1'>"
+    let wide = "<rect x='-5' width='10' height='1' fill='red'/>"
+    let end = "<rect x='80%' width='20%' height='100%' fill='blue'/>"
+    let image = scene("${head}${wide}</svg>${end}", 5, 1)?
+    assert pixel(image, 0, 0) == 0
+    assert pixel(image, 1, 0) == RED
+    assert pixel(image, 2, 0) == RED
+    assert pixel(image, 3, 0) == 0
+    assert pixel(image, 4, 0) == BLUE
+}
+
+test "overflow visible and auto escape only the innermost viewport clip" {
+    let outer = "<svg x='1' width='3'>"
+    let r = "<rect x='-5' width='10' height='1'/>"
+    for mode in ["visible", "auto", "hidden", "scroll", "inherit"] {
+        let inner = "<svg width='1' style='overflow:${mode}'>"
+        let image = scene("${outer}${inner}${r}</svg></svg>", 5, 1)?
+        let spill: u32 = if mode == "visible" || mode == "auto" { BLACK } else { 0 }
+        assert pixel(image, 0, 0) == 0
+        assert pixel(image, 1, 0) == BLACK
+        assert pixel(image, 3, 0) == spill
+        assert pixel(image, 4, 0) == 0
+    }
+}
+
+test "overflow inherit distinguishes root, group and nested viewport defaults" {
+    let r = "<rect width='3' height='1'/>"
+    for tag in ["root", "svg", "g", "use"] {
+        for value in ["visible", "hidden", "", "inherit"] {
+            if value == "inherit" && tag != "root" { continue }
+            let attrs = if value == "" { "" } else { "overflow='${value}'" }
+            let spill = value == "visible" || (tag != "svg" && value != "hidden")
+            let other = if spill { "hidden" } else { "visible" }
+            for child in [
+                "overflow='inherit'", "style='overflow:inherit'",
+                "style='overflow:inherit!important;overflow:${other}'", "",
+            ] {
+                let inner = "<svg width='1' ${child}>${r}</svg>"
+                let symbol = "<symbol id='s' ${child}>${r}</symbol>"
+                let doc = if tag == "root" { "<svg ${attrs}>${inner}</svg>" }
+                    else if tag == "use" {
+                        "<svg>${symbol}<use ${attrs} width='1' href='#s'/></svg>"
+                    } else { "<svg><${tag} ${attrs}>${inner}</${tag}></svg>" }
+                let ctx = svg_context_new()
+                let img = draw(doc, 3, 1, mut ctx)?
+                let want: u32 = if spill && child != "" { BLACK } else { 0 }
+                assert canvas_pixel(img, 0, 0) == BLACK
+                std.test.assert_eq(doc, canvas_pixel(img, 2, 0), want)
+            }
+        }
+    }
+}
+
+test "nested opacity composites solid and gradient rows in canvas coordinates" {
+    let head = "<svg x='2' y='3' width='8' height='2' viewBox='0 0 4 1' opacity='.5'>"
+    let g = "<linearGradient id='a' ${USER}>${STOPS}</linearGradient>"
+    let one = "<linearGradient id='b'><stop stop-color='red'/></linearGradient>"
+    for paint in ["red", "url(#a)", "url(#b)"] {
+        let r = "<rect height='1' width='50%' fill='${paint}'/>"
+        let ctx = svg_context_new()
+        let img = draw("<svg>${g}${one}${head}${r}</svg></svg>", 12, 6, mut ctx)?
+        assert ctx.raster_sc.min_y == 3
+        assert ctx.raster_sc.max_y == 5
+        assert canvas_pixel(img, 2, 3) >> 24 == 128
+        assert canvas_pixel(img, 5, 4) >> 24 == 128
+        assert canvas_pixel(img, 6, 4) == 0
+        assert canvas_pixel(img, 1, 3) == 0
+    }
+    let wide = "<rect x='-3' width='12' height='1' fill='url(#b)'/>"
+    let clipped = scene("${one}${head}${wide}</svg>", 12, 6)?
+    assert pixel(clipped, 1, 3) == 0
+    assert pixel(clipped, 10, 3) == 0
+    assert pixel(clipped, 2, 3) == 0x8000_00FF
+}
+
+test "viewport edges tolerate floating point noise without leaking an extra pixel" {
+    let r = "<rect x='-10' y='-10' width='120' height='120'/>"
+    let cases: [(str, u64, u64); 5] = [
+        ("x='29%' width='14%'", 29, 43), ("width='14%'", 0, 14),
+        ("transform='rotate(90)' width='1e11'", 0, 0),
+        ("transform='matrix(6.12e-17 1 -1 6.12e-17 0 0)'", 0, 0),
+        ("transform='translate(4 0) rotate(90)'", 2, 4),
+    ]
+    for (attrs, lo, hi) in cases {
+        let image = scene("<svg ${attrs} height='2'>${r}</svg>", 100, 2)?
+        for x in 0..100 {
+            let inside = x >= lo && x < hi
+            assert (pixel(image, x, 0) == BLACK) == inside
+        }
+    }
+    let inf = std.f64.INFINITY
+    let values: [f64; 6] = [std.f64.NAN, -0.0, -2.0, 1e-6, inf, -inf]
+    for v in values {
+        let want: u64 = if v == inf { 8 } else { 0 }
+        assert clamp_clip_lo(v, 8) == want
+        assert clamp_clip_hi(v, 8) == want
+        assert clamp_clip_lo(v, 0) == 0
+        assert clamp_clip_hi(v, 0) == 0
+    }
+    let parent = ClipRect { x0: 0, y0: 0, x1: 8, y1: 8 }
+    let widths: [f64; 3] = [0.0, 1e-9, std.f64.NAN]
+    for w in widths {
+        let clip = compute_nested_clip(tf_identity(), w, 1.0, parent, 8, 8)
+        assert clip.x0 == clip.x1
+    }
+}
+
+test "zero viewBox dimensions suppress painting and invalid nested sizes skip children" {
+    let r = "<rect width='2' height='1'/>"
+    for attr in ["width='-1'", "height='0'", "viewBox='0 0 1 0'", "viewBox='0 0 0 1'", "x='20'"] {
+        let image = scene("<svg ${attr}>${r}</svg>", 1, 1)?
+        assert pixel(image, 0, 0) == 0
+    }
+    let ctx = svg_context_new()
+    let canvas = canvas_try_new(2, 1)?
+    canvas_clear(mut canvas, BLUE)
+    for vb in ["0 0 0 1", "0 0 10 0", "0 0 0 0", "0 0 -0 1", "0&#32;0 0 10", ""] {
+        let attrs = if vb == "" { "opacity='0'" } else { "opacity='.5' viewBox='${vb}'" }
+        let head = "<svg id='r' width='2' height='1' style='display:inline' ${attrs}>"
+        let doc = "${head}${r}</svg>"
+        let img = render(doc, 0, 0)?
+        assert img.width == 2
+        assert img.height == 1
+        assert pixel(img, 0, 0) == 0
+        render_svg_into(doc, probe_svg_viewport(doc, 0, 0)?, 0, false, mut canvas, mut ctx)
+        assert canvas_pixel(canvas, 0, 0) == BLUE
+        assert ctx.layer_alloc_bytes == 0
+        check_unwound(ctx)
+    }
+}
+
+test "use applies translation before transform and resolves href ahead of xlink" {
+    let a = "<rect id='a' width='1' height='1' fill='currentColor'/>"
+    let b = "<rect id='b' width='1' height='1' fill='blue'/>"
+    let defs = "<defs>${a}${b}</defs>"
+    let u = "<use xlink:href='#b' href=' #a ' color='red' transform='scale(2)' x='1' y='1'/>"
+    let image = scene("${defs}${u}<use xlink:href='#b'/>", 5, 5)?
+    assert pixel(image, 0, 0) == BLUE
+    assert pixel(image, 1, 1) == 0
+    assert pixel(image, 2, 2) == RED
+    assert pixel(image, 3, 3) == RED
+    assert pixel(image, 4, 4) == 0
+}
+
+test "use dimensions override symbol and nested SVG viewports without affecting siblings" {
+    for tag in ["symbol", "svg"] {
+        let head = "<${tag} id='s' width='1' height='1' viewBox='0 0 1 1'>"
+        let shape = "<rect width='100%' height='100%'/>"
+        let defs = "<defs>${head}${shape}</${tag}></defs>"
+        let first = "<use href='#s' width='2' height='2' x='1' fill='red' opacity='.5'/>"
+        let size = if tag == "svg" { "" } else { "width='1' height='1'" }
+        let last = "<use href='#s' x='3' ${size} fill='blue'/>"
+        for zero in ["width='0'", "height='0'"] {
+            assert pixel(scene("${defs}<use href='#s' ${zero}/>", 1, 1)?, 0, 0) == 0
+        }
+        let image = scene("${defs}${first}${last}", 4, 2)?
+        assert pixel(image, 0, 0) == 0
+        assert pixel(image, 1, 0) == 0x8000_00FF
+        assert pixel(image, 2, 1) == 0x8000_00FF
+        assert pixel(image, 3, 0) == BLUE
+        assert pixel(image, 3, 1) == 0
+    }
+}
+
+test "missing, external and cyclic uses terminate without blocking valid siblings" {
+    let a = "<g id='a'><use href='#b'/><rect width='1' height='1'/></g>"
+    let b = "<g id='b'><use href='#a'/></g>"
+    let refs = "<use href='#missing'/><use href='external#a'/><use id='s' href='#s'/>"
+    let refs_to_draw = "<use href='#a' x='1' fill='red'/><use href='#b' x='2' fill='blue'/>"
+    let doc = "<svg><defs>${a}${b}</defs>${refs}${refs_to_draw}</svg>"
+    let ctx = svg_context_new()
+    let canvas = draw(doc, 3, 1, mut ctx)?
+    let image = canvas_into_surface(move canvas)
+    assert ctx.stats.fills == 2
+    assert pixel(image, 0, 0) == 0
+    assert pixel(image, 1, 0) == RED
+    assert pixel(image, 2, 0) == BLUE
+}
+
+test "ancestor indexing counts duplicate pushes and returns to linear scans after draining" {
+    let ctx = svg_context_new()
+    let n = ANCESTOR_SET_THRESHOLD
+    for i in 0..n { ancestor_push(mut ctx, i) }
+    assert ctx.ancestor_counts.capacity() == 0
+    ancestor_push(mut ctx, n - 1)
+    assert ctx.ancestor_counts.capacity() >= n + 1
+    ancestor_pop(mut ctx)
+    assert !ctx.ancestor_counts.is_empty()
+    assert ancestor_contains(ctx, n - 1)
+    ancestor_pop(mut ctx)
+    assert !ancestor_contains(ctx, n - 1)
+    ancestor_truncate(mut ctx, 2)
+    assert ancestor_contains(ctx, 1)
+    assert !ancestor_contains(ctx, 2)
+    ancestor_pop(mut ctx)
+    ancestor_pop(mut ctx)
+    ancestor_push(mut ctx, 9)
+    assert ctx.ancestor_counts.is_empty()
+    assert ancestor_contains(ctx, 9)
+    ancestor_clear(mut ctx)
+    check_unwound(ctx)
+}
+
+test "active references stop at the first back edge at either side of the index threshold" {
+    let r = "<rect width='1' height='1'/>"
+    let pair = "<use id='a' href='#b'/><use id='b' href='#a'/>"
+    let branch = "<g id='g'><use href='#g'/><use href='#g'/></g>"
+    let cases: [(str, u64); 3] = [("<use href='#root'/>", 2), (pair, 5), (branch, 4)]
+    for (body, visits) in cases {
+        let ctx = svg_context_new()
+        let img = draw("<svg id='root'>${body}${r}</svg>", 1, 1, mut ctx)?
+        assert ctx.visit_count == visits
+        assert canvas_pixel(img, 0, 0) == BLACK
+    }
+    let n = ANCESTOR_SET_THRESHOLD
+    for depth in [n, n + 1, 40] {
+        let doc = "<svg>"
+        for i in 0..depth { doc.push("<g id='g${i}'>") }
+        for i in [depth / 2, depth - 1, 0] { doc.push("<use href='#g${i}'/>") }
+        doc.push(std.text.repeat("</g>", depth))
+        let ctx = svg_context_new()
+        let _ = draw("${doc}</svg>", 1, 1, mut ctx)?
+        assert ctx.visit_count == depth + 3
+        let cap = ctx.ancestor_counts.capacity()
+        if depth == n { assert cap == 0 } else { assert cap >= n + 1 }
+    }
+}
+
+test "indexed ancestors release shared targets and retain a reentered outer copy" {
+    let n = ANCESTOR_SET_THRESHOLD + 1
+    let groups = std.text.repeat("<g id='p'>", n)
+    let ends = std.text.repeat("</g>", n)
+    let ctx = svg_context_new()
+    let a = "<defs><rect id='r' width='1' height='1'/><use id='s' href='#r'/></defs>"
+    let refs = "<use href='#s'/><use href='#s' x='1'/>"
+    let reuse = "<g id='deep'>${refs}</g><use href='#deep' x='2'/>"
+    let img = draw("<svg>${a}${groups}${reuse}${ends}</svg>", 4, 1, mut ctx)?
+    assert canvas_pixel(img, 0, 0) == BLACK
+    assert canvas_pixel(img, 1, 0) == BLACK
+    assert canvas_pixel(img, 2, 0) == BLACK
+    assert canvas_pixel(img, 3, 0) == BLACK
+    let inner = "<g id='in'><rect width='1' height='1'/><use href='#out'/></g>"
+    let defs = "<defs><g id='out'>${inner}<use href='#in'/></g></defs>"
+    let doc = "<svg>${defs}${groups}<use href='#in'/>${ends}</svg>"
+    let _ = draw(doc, 1, 1, mut ctx)?
+    assert ctx.stats.fills == 2
+    assert ctx.visit_count == n + 15
+}
+
+test "use follows sixteen references and skips the seventeenth" {
+    let defs = "<rect id='u0' width='1' height='1'/>"
+    for i in 0..16 {
+        defs.push("<use id='u${i + 1}' href='#u${i}'/>")
+    }
+    let refs = "<use href='#u16'/><use href='#u15' x='1'/>"
+    let image = scene("<defs>${defs}</defs>${refs}", 2, 1)?
+    assert pixel(image, 0, 0) == 0
+    assert pixel(image, 1, 0) == BLACK
+}
+
+test "context reuse resets definitions, statistics and layers independently of canvas clearing" {
+    let g = "<linearGradient id='g'><stop stop-color='red'/></linearGradient>"
+    let rect = "<rect id='r' width='1' height='1' fill='url(#g)'/>"
+    let doc = "<svg>${g}<g opacity='.5'>${rect}</g></svg>"
+    let vp = probe_svg_viewport("", 2, 1)?
+    let canvas = canvas_try_new(2, 1)?
+    let ctx = svg_context_new()
+    render_svg_into(doc, vp, 0, true, mut canvas, mut ctx)
+    let first = canvas.pixels.clone()
+    assert ctx.stats.fills == 1
+    assert ctx.gradients.len() == 1
+    let line = "<line x1='1.5' x2='1.5' y2='1' stroke='blue' fill='none'/>"
+    let next = "<svg><use href='#r'/><rect width='1' height='1' fill='url(#g)'/>${line}</svg>"
+    render_svg_into(next, vp, BLACK, false, mut canvas, mut ctx)
+    assert ctx.stats.fills == 0
+    assert ctx.stats.strokes == 1
+    assert ctx.gradients.is_empty()
+    assert canvas_pixel(canvas, 0, 0) == 0x8000_0080
+    assert canvas_pixel(canvas, 1, 0) == BLUE
+    render_svg_into(doc, vp, 0, true, mut canvas, mut ctx)
+    assert canvas.pixels == first
+    assert ctx.stats.strokes == 0
+    check_unwound(ctx)
+}
+
+test "use restores decoded fragments and unwinds ancestors after truncated XML" {
+    let symbol = "<symbol id='&#97;' viewBox='0 0 1 1'><rect width='1' height='1'/></symbol>"
+    let child = "<use id='b' href='&#35;a' fill='blue' opacity='50%'/>"
+    let groups = std.text.repeat("<g id='p'>", ANCESTOR_SET_THRESHOLD + 1)
+    let doc = "<svg><defs>${symbol}</defs>${groups}${child}<broken x="
+    let ctx = svg_context_new()
+    let canvas = draw(doc, 1, 1, mut ctx)?
+    assert ctx.ancestor_counts.capacity() > ANCESTOR_SET_THRESHOLD
+    assert ctx.stats.fills == 1
+    assert canvas_pixel(canvas, 0, 0) == 0x8080_0000
+    assert span_eq(doc, ctx.event_attrs[0].val, "&#97;")
+    let href = ctx.event_attrs[6 + ANCESTOR_SET_THRESHOLD].val
+    assert span_eq(doc, href, "&#35;a")
+    let group = "<g id='p'><rect width='1' height='1'/></g>"
+    let shallow = draw("<svg>${group}<use href='#p' x='1'/></svg>", 2, 1, mut ctx)?
+    assert canvas_pixel(shallow, 0, 0) == BLACK
+    assert canvas_pixel(shallow, 1, 0) == BLACK
+    assert ctx.visit_count == 5
+}
+
+test "growing and shrinking a reused context matches fresh renders with redefined gradients" {
+    let ctx = svg_context_new()
+    let bytes: Vec<u8> = []
+    let sizes: [(u64, str); 3] = [(2, "red"), (3, "blue"), (2, "lime")]
+    for (w, color) in sizes {
+        let g = "<linearGradient id='g'><stop stop-color='${color}'/></linearGradient>"
+        let r = "<g opacity='.5'></g><rect width='1' height='1' fill='url(#g)'/>"
+        let doc = "<svg width='${w}' height='1' opacity='.5'>${g}${r}</svg>"
+        let canvas = draw(doc, w, 1, mut ctx)?
+        canvas_to_rgba8(canvas, mut bytes)
+        assert bytes == render(doc, 0, 0)?.pixels
+        assert canvas_pixel(canvas, w - 1, 0) == 0
+    }
+}
+
+test "href outranks xlink in either order and foreign prefixes never resolve" {
+    let cases: [(str, u32); 7] = [
+        ("href='#a' xlink:href='#b'", RED), ("xlink:href='#b' href='#a'", RED),
+        ("href='' xlink:href='#b'", 0), ("xlink:href='#b' href=''", 0),
+        ("ns:href='#a' xlink:href='#b'", BLUE), ("xlink:href='#b' ns:href='#a'", BLUE),
+        ("ns:href='#a'", 0),
+    ]
+    let a = "<rect id='a' width='1' height='1' fill='red'/>"
+    let b = "<rect id='b' width='1' height='1' fill='blue'/>"
+    let ga = "<linearGradient id='a'><stop stop-color='red'/></linearGradient>"
+    let gb = "<linearGradient id='b'><stop stop-color='blue'/></linearGradient>"
+    let r = "<rect width='1' height='1' fill='url(#g)'/>"
+    for (attrs, want) in cases {
+        let use_doc = "<defs>${a}${b}</defs><use ${attrs}/>"
+        let grad_doc = "${ga}${gb}<linearGradient id='g' ${attrs}/>${r}"
+        assert pixel(scene(use_doc, 1, 1)?, 0, 0) == want
+        assert pixel(scene(grad_doc, 1, 1)?, 0, 0) == want
+    }
+}
+
+test "use isolates target opacity and lets visible descendants override hidden visibility" {
+    let r = "<rect width='1' height='1'"
+    let a = "${r} id='a' fill-opacity='.5'/>"
+    let b = "<g id='b'>${r} fill='red'/>${r} fill='blue'/></g>"
+    let refs = "<use href='#a' opacity='.5'/><use href='#b' x='1' opacity='.5'/>"
+    let image = scene("<defs>${a}${b}</defs>${refs}", 2, 1)?
+    assert pixel(image, 0, 0) == 0x4000_0000
+    assert pixel(image, 1, 0) == 0x80FF_0000
+    let visible = "${r} id='v' visibility='visible'/>"
+    let group = "<g id='g'>${visible}${r} x='1'/></g>"
+    let defs = "<defs>${group}<use id='u' href='#g'/></defs>"
+    for id in ["v", "g", "u"] {
+        for mode in ["hidden", "collapse"] {
+            let head = "${defs}<use href='#${id}' visibility='${mode}'"
+            let img = scene("${head} opacity='.5'/>", 2, 1)?
+            assert pixel(img, 0, 0) == 0x8000_0000
+            assert pixel(img, 1, 0) == 0
+            for hide in ["opacity='0'", "display='none'"] {
+                assert pixel(scene("${head} ${hide}/>", 2, 1)?, 0, 0) == 0
+            }
+        }
+    }
+}

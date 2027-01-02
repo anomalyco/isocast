@@ -1,0 +1,3370 @@
+namespace isocastd_core
+
+// Multi-file media playlist controller.
+// Keeps asynchronous opening, bounded per-source and global work/resource
+// limits, per-file path expansion/normalization/validation, sample-accurate
+// audio handoff, non-fatal per-source failures with skip warnings and
+// bounded retry, and Rust restart_on_activate semantics.
+
+priv const MAX_MEDIA_CLIPS: u64 = 32
+priv const PLAYLIST_PAIR_BASE: u32 = 40
+priv const NO_MEDIA_SLOT: u32 = 65535
+priv const PLAYLIST_MAX_PREFETCH_RESIDENT: u64 = 4
+priv const PLAYLIST_MAX_LIVE_SLOTS: u64 = 36
+priv const PLAYLIST_MAX_OFF_AIR_LIVE: u64 = 8
+priv const PLAYLIST_MAX_OPENING_GLOBAL: u64 = 8
+priv const PLAYLIST_PREFETCH_LEAD_SAMPLES: u64 = 24000
+priv const PLAYLIST_DRAIN_SAMPLES: u64 = 15360
+priv const PLAYLIST_MAX_SKIP_SYNC: u64 = 16
+priv const PLAYLIST_OPEN_WINDOW_TICKS: u64 = mediatime.TICKS_PER_SEC
+priv const PLAYLIST_MAX_OPENS_PER_WINDOW: u32 = 8
+priv const PLAYLIST_GLOBAL_OPENS_PER_WINDOW: u32 = 64
+priv const PLAYLIST_OFF_AIR_OPENS_PER_WINDOW: u32 = 16
+priv const PLAYLIST_BUSY_BACKOFF_MIN: u64 = mediatime.TICKS_PER_SEC / 20
+priv const PLAYLIST_BUSY_BACKOFF_MAX: u64 = mediatime.TICKS_PER_SEC / 2
+priv const PLAYLIST_FAIL_RETRY_MIN: u64 = mediatime.TICKS_PER_SEC * 5
+priv const PLAYLIST_FAIL_RETRY_MAX: u64 = mediatime.TICKS_PER_SEC * 30
+priv const PLAYLIST_MAX_WARNINGS: u64 = 64
+
+priv const CLIP_FLAG_VIDEO: u32 = 1
+priv const CLIP_FLAG_AUDIO_READER: u32 = 2
+priv const CLIP_FLAG_FILE_AUDIO: u32 = 4
+
+priv const CLIP_INFO_BUSY: i32 = -2
+priv const CLIP_INFO_OOM: i32 = -3
+
+@derive(Copy)
+priv struct PlaylistBudget {
+    win_init: bool = false,
+    win_start: u64 = 0,
+    win_count: u32 = 0,
+}
+
+@derive(Copy)
+priv struct PlaylistCounts {
+    live: u64 = 0,
+    opening: u64 = 0,
+    prefetches: u64 = 0,
+}
+
+priv struct PlaylistState {
+    media_slot: u32 = NO_MEDIA_SLOT,
+    files: Vec<str> = [],
+    raw_files: Vec<str> = [],
+    failed: Vec<bool> = [],
+    retry_at: Vec<u64> = [],
+    fail_count: Vec<u32> = [],
+    warned: Vec<bool> = [],
+    speed: f64 = 1.0,
+    repeat: bool = false,
+    want_audio: bool = false,
+    audio_dropped: bool = false,
+    in_a_scene: bool = false,
+    has_any_video: bool = false,
+    restart_cfg: bool = true,
+
+    entry_idx: u64 = 0,
+    pending_wrap: bool = false,
+    active_slot: u32 = NO_MEDIA_SLOT,
+    active_opened: bool = false,
+    active_frozen: bool = false,
+    active_has_video: bool = false,
+    active_has_audio: bool = false,
+    active_file_audio: bool = false,
+    active_length: u64 = 0,
+    active_native_loop: bool = false,
+    entry_start_slot: u64 = 0,
+    entry_start_sample: u64 = 0,
+    played_slots: u64 = 0,
+    pass_played: u64 = 0,
+    pass_duration_samples: u64 = 0,
+    finished: bool = false,
+    ever_opened: bool = false,
+    primed_off_air: bool = false,
+    need_recue: bool = false,
+    oom_parked: bool = false,
+    last_fail_code: u32 = MEDIA_OPEN_FAILED,
+    last_fail_path: str = "",
+
+    primary_used: bool = false,
+    pair_used: bool = false,
+
+    // Held video slot during an audio-only entry, slow transition, or finished tail.
+    hold_slot: Option<u32> = .None,
+    hold_local_slot: u64 = 0,
+    hold_frozen: bool = false,
+
+    // Retiring slot kept open until delayed audio mixers pass handoff_at.
+    drain_slot: Option<u32> = .None,
+    drain_until_sample: u64 = 0,
+
+    // Prefetched next entry in the paired native slot.
+    prefetch_slot: Option<u32> = .None,
+    prefetch_idx: u64 = 0,
+    prefetch_ready: bool = false,
+    prefetch_has_video: bool = false,
+    prefetch_has_audio: bool = false,
+    prefetch_file_audio: bool = false,
+    prefetch_length: u64 = 0,
+    prefetch_wraps: bool = false,
+    prefetch_native_loop: bool = false,
+
+    // Per-source open rate budget (1 s rolling window) and transient busy backoff.
+    open_win_init: bool = false,
+    open_win_start: u64 = 0,
+    open_win_count: u32 = 0,
+    busy_until: u64 = 0,
+    busy_backoff: u64 = 0,
+
+    // Activation tracking for restart_on_activate.
+    was_visible: bool = false,
+    ever_activated: bool = false,
+}
+
+priv fn is_audio_only_media_path(path: str) -> bool {
+    match path_ext_lower(path) {
+        "wav" | "mp3" | "m4a" | "aac" | "aif" | "aiff" | "aifc" | "caf" | "ogg" | "flac" | "opus" => true,
+        _ => false,
+    }
+}
+
+priv fn media_settings(os: str, home: str, setup_dir: str) -> Settings {
+    Settings {
+        setup_dir: setup_dir.clone(), obs_folder: "", home: home.clone(), os: os.clone(), ring_transport: "", ring_service: "",
+        service: "", plugins: "", file_keys: false, report_to: "", twitch: "", youtube: "", kick: "",
+        stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+        cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false,
+    }
+}
+
+priv fn join_media_dir(base: str, rel: str, win: bool) -> str {
+    let end = base.len()
+    while end > 0 && (base.byte(end - 1) == '/' || (win && base.byte(end - 1) == '\\')) {
+        end -= 1
+    }
+    let start = 0u64
+    while start < rel.len() && (rel.byte(start) == '/' || (win && rel.byte(start) == '\\')) {
+        start += 1
+    }
+    let tail = rel[start..rel.len()]
+    if end == 0 {
+        if !win && base.starts_with("/") { return "/$tail" }
+        return ""
+    }
+    let head = base[0..end]
+    "$head/$tail"
+}
+
+priv fn normalize_win_media_path(path: str) -> str {
+    let slash = path.replace("\\", "/")
+    if slash.len() < 3 { return path.clone() }
+    let out = "${slash[0..2]}\\"
+    let tail = slash[3..slash.len()].clone()
+    for part in tail.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if !out.ends_with("\\") { out.push("\\") }
+        out.push(part)
+    }
+    out
+}
+
+/// Expand and lexically normalize/validate one media playlist path (absolute,
+/// ~/..., or setup-dir relative). Never trims non-blank paths so POSIX names
+/// with leading or trailing spaces cannot alias a different file.
+priv fn media_path(raw: str, cfg: Settings) -> str {
+    if raw.trim().is_empty() { return "" }
+    let win = cfg.os == "windows"
+    let flavor: std.path.PathFlavor = if win { .Windows }
+        else if cfg.os == "macos" || cfg.os == "linux" { .Posix }
+        else if raw.starts_with("/") { .Posix }
+        else { std.path.host_flavor() }
+    let path = if raw.starts_with("~/") || (win && raw.starts_with("~\\")) {
+        if cfg.home.is_empty() { return "" }
+        join_media_dir(cfg.home, raw[2..raw.len()], win)
+    } else if std.path.is_abs_in(flavor, raw) {
+        raw.clone()
+    } else if !cfg.setup_dir.is_empty() {
+        join_media_dir(cfg.setup_dir, raw, win)
+    } else {
+        return ""
+    }
+    if path.is_empty() { return "" }
+    let norm = isocast.library.validate_local_path(path, win) ?? return ""
+    if win { normalize_win_media_path(path) } else { norm }
+}
+
+priv fn clip_native_slot(c: Clip, vec_idx: u64) -> u32 {
+    if c.playlist.is_some() { c.native_slot } else { vec_idx.to_u32() }
+}
+
+priv fn playlist_pair_slot(media_slot: u32) -> u32 {
+    PLAYLIST_PAIR_BASE + media_slot
+}
+
+priv fn playlist_other_slot(media_slot: u32, current: u32) -> u32 {
+    if current == media_slot { playlist_pair_slot(media_slot) } else { media_slot }
+}
+
+// Bank 19000 supports 64 surface slots on macOS, Linux and Windows (0..31 primary, 32..63 pair).
+priv fn playlist_surface_slot(media_slot: u32, native_slot: u32) -> u16 {
+    if native_slot == media_slot { media_slot.to_u16() } else { (MAX_MEDIA_CLIPS.to_u32() + media_slot).to_u16() }
+}
+
+priv fn playlist_mark_slot_used(mut pl: PlaylistState, slot_id: u32, used: bool) {
+    if slot_id == pl.media_slot { pl.primary_used = used }
+    else if slot_id == playlist_pair_slot(pl.media_slot) { pl.pair_used = used }
+}
+
+priv fn playlist_close_slot(mut pl: PlaylistState, slot_id: u32) needs { Host } {
+    if pl.media_slot >= MAX_MEDIA_CLIPS.to_u32() { return }
+    if slot_id >= PLAYLIST_PAIR_BASE + MAX_MEDIA_CLIPS.to_u32() { return }
+    let is_prim = slot_id == pl.media_slot
+    let is_pair = slot_id == playlist_pair_slot(pl.media_slot)
+    if (is_prim && pl.primary_used) || (is_pair && pl.pair_used) {
+        let _ = Host.clip_open(slot_id, b"", 0.0, false, false)
+        playlist_mark_slot_used(mut pl, slot_id, false)
+    }
+}
+
+priv fn playlist_close_clip_slot(mut clip: Clip, mut pl: PlaylistState, slot_id: u32) needs { Host } {
+    let clear = pl.media_slot < MAX_MEDIA_CLIPS.to_u32() && clip.frame is .Some(f) &&
+        f.token.bank() == 19000 && f.token.slot() == playlist_surface_slot(pl.media_slot, slot_id)
+    if clear { clip.frame = .None }
+    playlist_close_slot(mut pl, slot_id)
+}
+
+priv fn playlist_close_all(mut pl: PlaylistState) needs { Host } {
+    if pl.media_slot < MAX_MEDIA_CLIPS.to_u32() {
+        playlist_close_slot(mut pl, pl.media_slot)
+        playlist_close_slot(mut pl, playlist_pair_slot(pl.media_slot))
+    }
+    pl.active_opened = false
+    pl.active_frozen = false
+    pl.hold_slot = .None
+    pl.hold_frozen = false
+    pl.drain_slot = .None
+    pl.prefetch_slot = .None
+    pl.prefetch_ready = false
+    pl.prefetch_native_loop = false
+}
+
+priv fn playlist_self_counts(pl: PlaylistState, clip_opening: bool) -> PlaylistCounts {
+    let out = PlaylistCounts {}
+    if pl.active_opened && !pl.active_frozen { out.live += 1 }
+    if clip_opening && pl.active_opened { out.opening += 1 }
+    if pl.prefetch_slot.is_some() {
+        out.live += 1
+        out.prefetches += 1
+        if !pl.prefetch_ready { out.opening += 1 }
+    }
+    if pl.drain_slot is .Some(ds) && ds != pl.active_slot {
+        out.live += 1
+    }
+    if pl.hold_slot is .Some(hs) && !pl.hold_frozen && hs != pl.active_slot && pl.drain_slot != .Some(hs) {
+        out.live += 1
+    }
+    out
+}
+
+priv fn playlist_total_counts(clips: Vec<Clip>) -> PlaylistCounts {
+    let out = PlaylistCounts {}
+    for c in clips {
+        if c.chat || c.offline || c.image || c.bank_pic || c.text_layer || c.id.is_empty() { continue }
+        if c.playlist is .Some(pl) {
+            let sc = playlist_self_counts(pl, c.opening)
+            out.live += sc.live
+            out.opening += sc.opening
+            out.prefetches += sc.prefetches
+        }
+    }
+    out
+}
+
+priv fn playlist_counts_sub(a: PlaylistCounts, b: PlaylistCounts) -> PlaylistCounts {
+    PlaylistCounts {
+        live: a.live.saturating_sub(b.live),
+        opening: a.opening.saturating_sub(b.opening),
+        prefetches: a.prefetches.saturating_sub(b.prefetches),
+    }
+}
+
+priv fn playlist_counts_add(a: PlaylistCounts, b: PlaylistCounts) -> PlaylistCounts {
+    PlaylistCounts {
+        live: a.live.saturating_add(b.live),
+        opening: a.opening.saturating_add(b.opening),
+        prefetches: a.prefetches.saturating_add(b.prefetches),
+    }
+}
+
+priv fn playlist_freeze_hold_if_idle(mut pl: PlaylistState) needs { Host } {
+    if pl.hold_slot is .Some(hs) && !pl.hold_frozen && pl.drain_slot != .Some(hs) && hs != pl.active_slot {
+        Host.clip_hold(hs)
+        pl.hold_frozen = true
+    }
+}
+
+priv fn playlist_budget_peek(pl: PlaylistState, budget: PlaylistBudget, now: u64) -> bool {
+    if now < pl.busy_until { return false }
+    let src_ok = !pl.open_win_init || now < pl.open_win_start ||
+        now - pl.open_win_start >= PLAYLIST_OPEN_WINDOW_TICKS ||
+        pl.open_win_count < PLAYLIST_MAX_OPENS_PER_WINDOW
+    let glob_ok = !budget.win_init || now < budget.win_start ||
+        now - budget.win_start >= PLAYLIST_OPEN_WINDOW_TICKS ||
+        budget.win_count < PLAYLIST_GLOBAL_OPENS_PER_WINDOW
+    src_ok && glob_ok
+}
+
+priv fn playlist_budget_allow(mut pl: PlaylistState, mut budget: PlaylistBudget, now: u64) -> bool {
+    if now < pl.busy_until { return false }
+    if !pl.open_win_init || now < pl.open_win_start || now - pl.open_win_start >= PLAYLIST_OPEN_WINDOW_TICKS {
+        pl.open_win_init = true
+        pl.open_win_start = now
+        pl.open_win_count = 0
+    }
+    if !budget.win_init || now < budget.win_start || now - budget.win_start >= PLAYLIST_OPEN_WINDOW_TICKS {
+        budget.win_init = true
+        budget.win_start = now
+        budget.win_count = 0
+    }
+    if pl.open_win_count >= PLAYLIST_MAX_OPENS_PER_WINDOW || budget.win_count >= PLAYLIST_GLOBAL_OPENS_PER_WINDOW {
+        return false
+    }
+    pl.open_win_count += 1
+    budget.win_count += 1
+    true
+}
+
+priv fn playlist_off_air_budget_ok(budget: PlaylistBudget, now: u64) -> bool {
+    !budget.win_init || now < budget.win_start ||
+        now - budget.win_start >= PLAYLIST_OPEN_WINDOW_TICKS ||
+        budget.win_count < PLAYLIST_OFF_AIR_OPENS_PER_WINDOW
+}
+
+priv fn playlist_is_on_air(pl: PlaylistState, id: str, on_air: std.BTreeSet<str>) -> bool {
+    !(pl.restart_cfg && (pl.has_any_video || pl.active_has_video || pl.in_a_scene)) || on_air.contains(id)
+}
+
+priv fn playlist_note_busy(mut pl: PlaylistState, now: u64) {
+    let next = if pl.busy_backoff == 0 { PLAYLIST_BUSY_BACKOFF_MIN }
+        else { std.num.min(pl.busy_backoff.saturating_mul(2), PLAYLIST_BUSY_BACKOFF_MAX) }
+    pl.busy_backoff = next
+    pl.busy_until = now.saturating_add(next)
+}
+
+priv fn playlist_entry_eligible(pl: PlaylistState, idx: u64, now: u64) -> bool {
+    if idx >= pl.failed.len() { return false }
+    if !pl.failed[idx] { return true }
+    pl.retry_at[idx] != std.u64.MAX && now >= pl.retry_at[idx]
+}
+
+priv fn playlist_eligible_count(pl: PlaylistState, now: u64) -> u64 {
+    let n = 0u64
+    for i in 0..pl.failed.len() {
+        if playlist_entry_eligible(pl, i, now) { n += 1 }
+    }
+    n
+}
+
+priv fn playlist_has_any_playable(pl: PlaylistState) -> bool {
+    for i in 0..pl.failed.len() {
+        if !pl.failed[i] { return true }
+    }
+    false
+}
+
+priv fn playlist_all_permanent_failures(pl: PlaylistState) -> bool {
+    if pl.failed.is_empty() { return true }
+    for i in 0..pl.failed.len() {
+        if !pl.failed[i] || pl.retry_at[i] != std.u64.MAX { return false }
+    }
+    true
+}
+
+// Use the native single-file short-loop cache only when no other entry can
+// ever become playable (so a temporarily missing entry in a 2-file playlist
+// is still retried on a later wrap once its backoff expires).
+priv fn playlist_use_native_loop(pl: PlaylistState, idx: u64) -> bool {
+    if !pl.repeat { return false }
+    if pl.files.len() <= 1 { return true }
+    for i in 0..pl.failed.len() {
+        if i == idx { continue }
+        if !pl.failed[i] || pl.retry_at[i] != std.u64.MAX { return false }
+    }
+    true
+}
+
+priv fn playlist_first_eligible(pl: PlaylistState, now: u64) -> Option<u64> {
+    for i in 0..pl.failed.len() {
+        if playlist_entry_eligible(pl, i, now) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn playlist_next_eligible(pl: PlaylistState, after: u64, allow_wrap: bool, now: u64) -> Option<(u64, bool)> {
+    let len = pl.failed.len()
+    if len == 0 { return .None }
+    for i in (after + 1)..len {
+        if playlist_entry_eligible(pl, i, now) { return .Some((i, false)) }
+    }
+    if !allow_wrap { return .None }
+    for i in 0..len {
+        if playlist_entry_eligible(pl, i, now) { return .Some((i, true)) }
+    }
+    .None
+}
+
+priv fn playlist_clear_entry_failure(mut pl: PlaylistState, idx: u64) {
+    if idx >= pl.failed.len() { return }
+    pl.failed[idx] = false
+    pl.retry_at[idx] = 0
+    pl.fail_count[idx] = 0
+    pl.warned[idx] = false
+}
+
+priv fn playlist_record_entry_failure(mut pl: PlaylistState, source_id: str, idx: u64, code: u32,
+    permanent: bool, now: u64, mut pending: ImageNotices) {
+    if idx >= pl.failed.len() { return }
+    pl.failed[idx] = true
+    pl.last_fail_code = code
+    pl.last_fail_path = pl.raw_files[idx].clone()
+    if permanent {
+        pl.retry_at[idx] = std.u64.MAX
+    } else {
+        let count = pl.fail_count[idx]
+        pl.fail_count[idx] = count.saturating_add(1)
+        let shift = std.num.min(count, 3u32)
+        let delay = std.num.min(PLAYLIST_FAIL_RETRY_MIN << shift, PLAYLIST_FAIL_RETRY_MAX)
+        pl.retry_at[idx] = now.saturating_add(delay)
+    }
+    if pl.files.len() > 1 && !pl.warned[idx] {
+        pl.warned[idx] = true
+        if pending.warnings.len() < PLAYLIST_MAX_WARNINGS {
+            let reason = if code == MEDIA_MISSING { "file does not exist" }
+                else if code == MEDIA_DECODE_FAILED { "decode failed" }
+                else { "could not open" }
+            pending.warnings.push("source \"$source_id\": skipped playlist file ${idx + 1} (${pl.last_fail_path}): $reason")
+        }
+    }
+}
+
+priv fn playlist_set_status(id: str, want: u32, mut pending: ImageNotices) {
+    let cur = pending.changes.get_cloned(id) ?? (pending.sent.get_cloned(id) ?? 0u32)
+    if cur != want { pending.changes.insert(id.clone(), want) }
+}
+
+priv fn playlist_set_healthy_status(id: str, audio_dropped: bool, mut pending: ImageNotices) {
+    playlist_set_status(id, if audio_dropped { MEDIA_AUDIO_LIMIT } else { 0u32 }, mut pending)
+}
+
+/// Sources referenced by any scene layout (including children, canvas overrides
+/// and transitive source_mask filters), computed once in O(V + E).
+priv fn media_placed_sources(setup: isocast.proto.Setup) -> std.BTreeSet<str> {
+    let ids = std.BTreeSet.new<str>()
+    for key in ["scenes", "vertical", "canvases"] {
+        picture_refs(isocast.proto.get(setup.raw, key), 0, mut ids)
+    }
+    if ids.is_empty() { return ids }
+    let source_index = std.BTreeMap.new<str, u64>()
+    for i in 0..setup.sources.len() {
+        let sid = setup.sources[i].id
+        if !sid.is_empty() && !source_index.contains(sid) { source_index.insert(sid.clone(), i) }
+    }
+    let work: Vec<str> = ids.to_vec_cloned()
+    let head = 0u64
+    while head < work.len() {
+        let sid = work[head].clone()
+        head += 1
+        if source_index.get_cloned(sid) is .Some(i) {
+            for f in isocast.proto.items(setup.sources[i].filters) {
+                if isocast.proto.text(f, "kind", "") != "source_mask" { continue }
+                let ms = isocast.proto.text(f, "mask_source", "")
+                if !ms.is_empty() && ids.insert(ms.clone()) { work.push(ms) }
+            }
+        }
+    }
+    ids
+}
+
+/// Return the outgoing scene index still drawn live by an active transition on
+/// this tick, matching program_frame before it mutates TransitionState.
+priv fn clip_outgoing_scene(st: TransitionState, d: Demand, due: i64) -> Option<u64> {
+    if d.covered || d.moving || st.epoch != d.epoch || !st.has_shown { return .None }
+    if d.tr.kind == TR_CUT || d.changed == st.cut_changed { return .None }
+    let dur_ticks = effective_transition_duration(st, d)
+    let pending_stinger = d.tr.kind == TR_STINGER && d.tr.probe_pending && dur_ticks == 0
+    if !pending_stinger && (dur_ticks <= 0 || due - d.changed >= dur_ticks) { return .None }
+    if !st.was_active || st.began != d.changed {
+        return if st.shown_scene == d.scene { .None } else { .Some(st.shown_scene) }
+    }
+    if st.frozen_began == d.changed && st.before_desc.is_some() { return .None }
+    if st.from_scene == d.scene { .None } else { .Some(st.from_scene) }
+}
+
+priv fn feed_shows_canvas(setup: isocast.proto.Setup, f: Feed, i: u64) -> bool {
+    if f.owner == 0 { return false }
+    if f.multiview != 0u8 {
+        for k in 0..std.num.min(f.mv_count.to_u64(), 4u64) {
+            if feed_mv_canvas_index(setup, f, k) == .Some(i) { return true }
+        }
+        return false
+    }
+    !f.preview && f.source.is_none() && f.scene.is_none() && feed_canvas_index(setup, f) == .Some(i)
+}
+
+priv fn canvas_is_live(setup: isocast.proto.Setup, d: Demand, i: u64, cam_canvas: str) -> bool {
+    let c = setup.canvases[i]
+    let streamed = d.portrait && (c.id == "vertical" || (c.stream.is_object() && isocast.proto.flag(c.stream, "enabled", true)))
+    let watched = d.feeds.any { f => feed_shows_canvas(setup, f, i) }
+    (d.record && c.recording.is_object() && isocast.proto.flag(c.recording, "enabled", true)) ||
+        streamed || watched || (!cam_canvas.is_empty() && cam_canvas == c.id)
+}
+
+priv fn demand_camera_canvas(d: Demand) -> str {
+    if d.camera_out.generation != 0 && d.camera_out.view is .Canvas {
+        std.text.from_utf8_slice(d.camera_out.name[0..d.camera_out.len]) ?? ""
+    } else { "" }
+}
+
+/// Visible media sources inside a validated Cover scene across main and live
+/// extra canvases; fails closed to empty if `cover.scene` fails `cover_media`.
+priv fn cover_visible_media(setup: isocast.proto.Setup, d: Demand) -> std.BTreeSet<str> {
+    let out = std.BTreeSet.new<str>()
+    let safe = isocast.proto.text(setup.cover, "scene", "")
+    if safe.is_empty() { return out }
+    let .Ok(allowed) = (try isocast.proto.cover_media(setup)) else { return out }
+    let .Some(ci) = (setup.scenes.find_index { sc => sc.id == safe }) else { return out }
+    let roots: Vec<(u64, str)> = [(ci, "")]
+    let cam_canvas = demand_camera_canvas(d)
+    for i in 0..setup.canvases.len() {
+        if canvas_is_live(setup, d, i, cam_canvas) {
+            roots.push((ci, setup.canvases[i].id.clone()))
+        }
+    }
+    let vis = collect_visible_sources(setup, roots.view_of())
+    for id in allowed {
+        if vis.contains(id) { let _ = out.insert(id.clone()) }
+    }
+    out
+}
+
+/// Visible sources on air across main and all configured extra canvases (used
+/// only for initial open-order priority before a Demand is available).
+priv fn media_on_air_for_scenes(setup: isocast.proto.Setup, main_idx: u64, vert_idx: u64,
+    outgoing: Option<u64>) -> std.BTreeSet<str> {
+    let roots: Vec<(u64, str)> = []
+    if main_idx < setup.scenes.len() { roots.push((main_idx, "")) }
+    if outgoing is .Some(from) && from < setup.scenes.len() && from != main_idx {
+        roots.push((from, ""))
+    }
+    for cv in setup.canvases {
+        let sc = if cv.id == "vertical" { vert_idx } else { main_idx }
+        if sc < setup.scenes.len() { roots.push((sc, cv.id.clone())) }
+    }
+    collect_visible_sources(setup, roots.view_of())
+}
+
+/// Visible sources on air across main, live extra canvases (recorded, streamed,
+/// watched via a non-preview program feed or multiview tile, or sent to the
+/// virtual camera), and an optional outgoing transition scene.
+priv fn media_on_air_for_demand(setup: isocast.proto.Setup, d: Demand, main_idx: u64, vert_idx: u64,
+    outgoing: Option<u64>, include_projected: bool) -> std.BTreeSet<str> {
+    let roots: Vec<(u64, str)> = []
+    if main_idx < setup.scenes.len() { roots.push((main_idx, "")) }
+    if outgoing is .Some(from) && from < setup.scenes.len() && from != main_idx {
+        roots.push((from, ""))
+    }
+    let cam_canvas = demand_camera_canvas(d)
+    for i in 0..setup.canvases.len() {
+        if !canvas_is_live(setup, d, i, cam_canvas) { continue }
+        let cv = setup.canvases[i]
+        let sc = if cv.id == "vertical" { vert_idx } else { main_idx }
+        if sc < setup.scenes.len() { roots.push((sc, cv.id.clone())) }
+    }
+    collect_visible_sources_with(setup, roots.view_of(), include_projected)
+}
+
+priv fn media_on_air_sources(setup: isocast.proto.Setup, d: Demand, outgoing: Option<u64>) -> std.BTreeSet<str> {
+    if d.covered { return cover_visible_media(setup, d) }
+    media_on_air_for_demand(setup, d, d.scene, d.vertical, outgoing, true)
+}
+
+priv fn playlist_refresh_placement(mut clips: Vec<Clip>, setup: isocast.proto.Setup) {
+    let any_media = clips.any { c => !c.chat && !c.image && !c.bank_pic && !c.text_layer && !c.id.is_empty() && c.playlist.is_some() }
+    if !any_media { return }
+    let placed = media_placed_sources(setup)
+    for i in 0..clips.len() {
+        if clips[i].chat || clips[i].image || clips[i].bank_pic || clips[i].text_layer || clips[i].id.is_empty() { continue }
+        if clips[i].playlist.take() is .Some(pl) {
+            pl.in_a_scene = placed.contains(clips[i].id)
+            clips[i].restart = pl.restart_cfg && (pl.has_any_video || pl.active_has_video || pl.in_a_scene)
+            clips[i].playlist = .Some(pl)
+        }
+    }
+}
+
+priv fn free_media_slot(clips: Vec<Clip>) -> Option<u32> {
+    for s in 0u32..MAX_MEDIA_CLIPS.to_u32() {
+        let used = clips.any { c =>
+            !c.chat && !c.image && !c.bank_pic && !c.text_layer && !c.id.is_empty() && c.media_slot == s
+        }
+        if !used { return .Some(s) }
+    }
+    .None
+}
+
+priv fn playlist_store_clip(mut clips: Vec<Clip>, existing: Option<u64>, move entry: Clip) {
+    if existing is .Some(ei) {
+        clips[ei] = move entry
+    } else if (clips.find_index { c => !c.chat && !c.image && !c.bank_pic && !c.text_layer && c.id.is_empty() }) is .Some(vacant) {
+        clips[vacant] = move entry
+    } else {
+        clips.push(move entry)
+    }
+}
+
+// Try to open the next eligible entry starting at `start_idx` into `slot_id`.
+// Every `Host.clip_open` call is gated by global concurrency/live-slot caps
+// and per-source + global open-rate budgets.
+// Returns (status, idx, wrapped, native_loop):
+//   1 = opened async in `slot_id`
+//   0 = paused transiently (sync-skip cap, budget, concurrency, or native busy)
+//  -1 = exhausted all eligible entries (respecting `allow_wrap`)
+priv fn playlist_try_open_from(mut pl: PlaylistState, source_id: str, slot_id: u32,
+    start_idx: u64, allow_wrap: bool, other: PlaylistCounts, self_live_before: u64,
+    self_opening_before: u64, now: u64, mut pending: ImageNotices)
+    -> (i32, u64, bool, bool) needs { Host, std.sys.Fs } {
+    let len = pl.files.len()
+    if len == 0 { return (-1, 0, false, false) }
+    let checked = 0u64
+    let idx = start_idx
+    let wrapped = false
+    let scanned = 0u64
+    while scanned < len && checked < PLAYLIST_MAX_SKIP_SYNC {
+        if idx >= len {
+            if !allow_wrap || wrapped { return (-1, idx, wrapped, false) }
+            idx = 0
+            wrapped = true
+        }
+        if !playlist_entry_eligible(pl, idx, now) {
+            idx += 1
+            scanned += 1
+            continue
+        }
+        let path = pl.files[idx].clone()
+        if path.is_empty() || is_still_media_path(path) {
+            playlist_record_entry_failure(mut pl, source_id, idx, MEDIA_OPEN_FAILED, true, now, mut pending)
+            idx += 1
+            scanned += 1
+            checked += 1
+            continue
+        }
+        if !(std.sys.Fs.exists(path) ?? false) {
+            playlist_record_entry_failure(mut pl, source_id, idx, MEDIA_MISSING, false, now, mut pending)
+            idx += 1
+            scanned += 1
+            checked += 1
+            continue
+        }
+        if other.opening + self_opening_before >= PLAYLIST_MAX_OPENING_GLOBAL ||
+           other.live + self_live_before >= PLAYLIST_MAX_LIVE_SLOTS ||
+           !playlist_budget_allow(mut pl, mut pending.media_budget, now) {
+            return (0, idx, wrapped, false)
+        }
+        let native_loop = playlist_use_native_loop(pl, idx)
+        let opened = Host.clip_open(slot_id, path, pl.speed, native_loop, pl.want_audio)
+        if opened {
+            pl.busy_backoff = 0
+            pl.busy_until = 0
+            playlist_mark_slot_used(mut pl, slot_id, true)
+            return (1, idx, wrapped, native_loop)
+        }
+        let bf = 0u32
+        let bl = 0u64
+        let info = Host.clip_info(slot_id, mut bf, mut bl)
+        if info == CLIP_INFO_BUSY {
+            playlist_note_busy(mut pl, now)
+            return (0, idx, wrapped, false)
+        }
+        playlist_record_entry_failure(mut pl, source_id, idx, MEDIA_OPEN_FAILED, false, now, mut pending)
+        idx += 1
+        scanned += 1
+        checked += 1
+    }
+    if idx >= len && (!allow_wrap || wrapped) { return (-1, idx, wrapped, false) }
+    if scanned >= len || playlist_eligible_count(pl, now) == 0 { return (-1, idx, wrapped, false) }
+    (0, idx, wrapped, false)
+}
+
+priv fn playlist_mark_offline(mut clip: Clip, mut pl: PlaylistState, mut pending: ImageNotices,
+    code: u32, now: u64, permanent: bool) needs { Host } {
+    playlist_close_all(mut pl)
+    pl.media_slot = NO_MEDIA_SLOT
+    pl.active_slot = NO_MEDIA_SLOT
+    pl.pending_wrap = false
+    pl.need_recue = false
+    clip.media_slot = NO_MEDIA_SLOT
+    clip.native_slot = 0
+    clip.opening = false
+    clip.late = false
+    clip.offline = true
+    clip.offline_code = code
+    clip.offline_retry_at = if permanent { std.u64.MAX } else { now.saturating_add(PLAYLIST_FAIL_RETRY_MIN) }
+    clip.audio = false
+    clip.frame = .None
+    clip.audio_rebind = true
+    clip.audio_handoff = false
+    clip.audio_handoff_at = .None
+    clip.audio_began_override = .Some(std.u64.MAX)
+    clip.audio_clear_prev = true
+    playlist_set_status(clip.id, code, mut pending)
+}
+
+// Finish a playlist cleanly when trailing entries are exhausted/broken after an
+// earlier entry already played, keeping any held video frame alive.
+priv fn playlist_finish_or_offline(mut clip: Clip, mut pl: PlaylistState, mut pending: ImageNotices,
+    code: u32, now: u64) needs { Host } {
+    if pl.ever_opened && playlist_has_any_playable(pl) {
+        pl.finished = true
+        pl.pending_wrap = false
+        pl.active_opened = false
+        pl.active_frozen = false
+        pl.active_has_video = false
+        pl.active_has_audio = false
+        pl.active_file_audio = false
+        pl.active_length = 0
+        clip.opening = false
+        clip.audio = false
+        clip.audio_rebind = true
+        clip.audio_began_override = .Some(std.u64.MAX)
+        if pl.drain_slot.is_none() { clip.audio_clear_prev = true }
+        playlist_freeze_hold_if_idle(mut pl)
+        playlist_set_healthy_status(clip.id, pl.audio_dropped, mut pending)
+    } else {
+        let perm = playlist_all_permanent_failures(pl)
+        playlist_mark_offline(mut clip, mut pl, mut pending, code, now, perm)
+    }
+}
+
+priv fn playlist_rebind_hold(mut clip: Clip, pl: PlaylistState, slot: u64, safe_fps: u32,
+    epoch: u64, pts: i64, duration: i64) needs { Host } {
+    if pl.hold_slot is .Some(hs) {
+        let htok = frame.Token.new(19000, playlist_surface_slot(pl.media_slot, hs), (slot % 4294967295 + 1).to_u32())
+        let hw = 0u32
+        let hh = 0u32
+        if Host.clip_frame(hs, htok.bits(), pl.hold_local_slot, safe_fps, mut hw, mut hh) {
+            clip.frame = .Some(frame.SurfaceDesc {
+                width: hw, height: hh, format: .Bgra8, color: frame.ColorInfo.bt709(),
+                token: htok, pts, duration, epoch,
+                flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false },
+            })
+        }
+    } else {
+        clip.frame = .None
+    }
+}
+
+priv fn playlist_apply_ready(mut clip: Clip, mut pl: PlaylistState, flags: u32, length: u64,
+    slot: u64, fps: u32, is_handoff: bool, mut pending: ImageNotices) {
+    let has_v = (flags & CLIP_FLAG_VIDEO) != 0u32
+    let has_a = (flags & CLIP_FLAG_AUDIO_READER) != 0u32
+    let file_a = (flags & CLIP_FLAG_FILE_AUDIO) != 0u32
+    playlist_clear_entry_failure(mut pl, pl.entry_idx)
+    pl.active_frozen = false
+    pl.active_has_video = has_v
+    pl.active_has_audio = has_a
+    pl.active_file_audio = file_a
+    pl.active_length = length
+    pl.pending_wrap = false
+    if has_v { pl.has_any_video = true }
+    pl.ever_opened = true
+    pl.pass_played += 1
+    pl.entry_start_slot = slot
+    pl.entry_start_sample = samples(slot, fps)
+    pl.played_slots = 0
+    clip.opening = false
+    clip.offline_code = 0
+    clip.offline_retry_at = 0
+    clip.native_slot = pl.active_slot
+    clip.sound_only = !pl.has_any_video && !has_v
+    clip.audio = has_a
+    clip.restart = pl.restart_cfg && (pl.has_any_video || has_v || pl.in_a_scene)
+    clip.start = slot
+    clip.audio_rebind = true
+    if is_handoff {
+        clip.late = true
+        clip.audio_began_override = .Some(pl.entry_start_sample)
+        clip.audio_handoff = true
+        clip.audio_handoff_at = .Some(pl.entry_start_sample)
+    } else if clip.restart && !pl.was_visible {
+        clip.late = false
+        clip.audio_began_override = .Some(std.u64.MAX)
+        clip.audio_handoff = false
+        clip.audio_handoff_at = .None
+    } else {
+        clip.late = true
+        clip.audio_began_override = .Some(pl.entry_start_sample)
+        clip.audio_handoff = false
+        clip.audio_handoff_at = .None
+    }
+    playlist_set_healthy_status(clip.id, pl.audio_dropped, mut pending)
+}
+
+priv fn playlist_open_media(mut clips: Vec<Clip>, setup: isocast.proto.Setup, cfg: Settings,
+    update: bool, mut pending: ImageNotices, sides: Vec<str>) -> bool needs { Host, std.sys.Fs } {
+    let program = isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "program")
+    let audio = isocast.proto.strings(isocast.proto.get(program, "audio"))
+    let iso = isocast.control.iso_inputs(setup)
+    let rows = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    let keys = sidechains(rows, sides)
+    let dropped_audio = isocast.proto.dropped_routed_media(setup)
+    let now = Host.now_ticks()
+    let changed = false
+    let freed_any = false
+
+    let active_ids: Vec<str> = [isocast.proto.text(s, "id", "") for s in rows if isocast.proto.text(s, "kind", "") == "media"]
+    let placed = if !active_ids.is_empty() { media_placed_sources(setup) } else { std.BTreeSet.new<str>() }
+
+    if update {
+        for i in 0..clips.len() {
+            if clips[i].chat || clips[i].image || clips[i].bank_pic || clips[i].text_layer || clips[i].id.is_empty() { continue }
+            if !active_ids.contains(clips[i].id) {
+                let old_id = clips[i].id.clone()
+                if clips[i].media_slot < MAX_MEDIA_CLIPS.to_u32() { freed_any = true }
+                if clips[i].playlist.take() is .Some(pl) {
+                    playlist_close_all(mut pl)
+                } else if clips[i].media_slot < MAX_MEDIA_CLIPS.to_u32() {
+                    let _ = Host.clip_open(clips[i].media_slot, b"", 0.0, false, false)
+                }
+                clips[i] = Clip { id: "", offline: true, restart: false, audio: false, sound_only: false, media_slot: NO_MEDIA_SLOT }
+                playlist_set_status(old_id, 0u32, mut pending)
+                changed = true
+            }
+        }
+    }
+
+    let totals = playlist_total_counts(clips)
+    let init_on_air = if !active_ids.is_empty() {
+        let main_idx = setup.scenes.find_index { sc => sc.id == setup.active_scene } ?? 0u64
+        media_on_air_for_scenes(setup, main_idx, main_idx, .None)
+    } else { std.BTreeSet.new<str>() }
+    let row_order: Vec<u64> = []
+    for pass in 0u32..2 {
+        for ri in 0..rows.len() {
+            if isocast.proto.text(rows[ri], "kind", "") != "media" { continue }
+            let rid = isocast.proto.text(rows[ri], "id", "")
+            let is_on = !isocast.proto.flag(rows[ri], "restart_on_activate", true) || init_on_air.contains(rid)
+            if (pass == 0) == is_on { row_order.push(ri) }
+        }
+    }
+
+    for ri in row_order {
+        let s = rows[ri]
+        let id = isocast.proto.text(s, "id", "")
+        let sound = audio.contains(id) || iso.contains(id) || keys.contains(id) ||
+            isocast.proto.text(isocast.proto.get(s, "audio"), "monitor", "off") != "off"
+        let audio_dropped = dropped_audio.contains(id)
+        let raw_files = isocast.proto.strings(isocast.proto.get(s, "files"))
+        let speed = isocast.proto.get(s, "speed").as_f64() ?? 1.0
+        let looping = isocast.proto.flag(s, "loop", false)
+        let restart_cfg = isocast.proto.flag(s, "restart_on_activate", true)
+        let in_scene = placed.contains(id)
+        let any_audio_ext = raw_files.any { f => is_audio_only_media_path(f) }
+        let all_audio_ext = !raw_files.is_empty() && raw_files.all { f => is_audio_only_media_path(f) }
+        let want_audio = sound || any_audio_ext
+        let key = clip_key(s).encode()
+
+        let existing = clips.find_index { c => !c.chat && !c.image && !c.bank_pic && !c.text_layer && c.id == id }
+        if update && existing is .Some(ei) && clips[ei].media_key == key && (clips[ei].need_audio || !want_audio) {
+            if !clips[ei].offline {
+                if clips[ei].playlist.take() is .Some(pl) {
+                    pl.in_a_scene = in_scene
+                    pl.restart_cfg = restart_cfg
+                    pl.audio_dropped = audio_dropped
+                    let next_restart = restart_cfg && (pl.has_any_video || pl.active_has_video || in_scene)
+                    let next_audio = if pl.ever_opened { pl.active_has_audio && (sound || (pl.active_file_audio && !pl.active_has_video)) }
+                        else { sound || all_audio_ext }
+                    if clips[ei].audio != next_audio { clips[ei].audio = next_audio; changed = true }
+                    clips[ei].restart = next_restart
+                    playlist_set_healthy_status(id, audio_dropped, mut pending)
+                    clips[ei].playlist = .Some(pl)
+                } else {
+                    let next_audio = sound || clips[ei].sound_only
+                    if clips[ei].audio != next_audio { clips[ei].audio = next_audio; changed = true }
+                    clips[ei].restart = restart_cfg
+                }
+                continue
+            }
+            // Do not re-probe unchanged offline sources on unrelated edits.
+            let code = clips[ei].offline_code
+            let should_retry = if code == MEDIA_LIMIT {
+                free_media_slot(clips).is_some()
+            } else if code == MEDIA_MEMORY_LIMIT {
+                free_media_slot(clips).is_some() && (freed_any || now >= clips[ei].offline_retry_at)
+            } else {
+                clips[ei].offline_retry_at != std.u64.MAX && now >= clips[ei].offline_retry_at
+            }
+            if !should_retry { continue }
+        }
+
+        // Release any prior native slots owned by this source before re-opening.
+        let reused_slot: Option<u32> = .None
+        if existing is .Some(ei) {
+            if !clips[ei].offline && clips[ei].playlist is .Some(cur_pl) {
+                totals = playlist_counts_sub(totals, playlist_self_counts(cur_pl, clips[ei].opening))
+            }
+            if clips[ei].media_slot < MAX_MEDIA_CLIPS.to_u32() {
+                reused_slot = .Some(clips[ei].media_slot)
+                freed_any = true
+            }
+            if clips[ei].playlist.take() is .Some(old_pl) {
+                playlist_close_all(mut old_pl)
+            } else if clips[ei].media_slot < MAX_MEDIA_CLIPS.to_u32() {
+                let _ = Host.clip_open(clips[ei].media_slot, b"", 0.0, false, false)
+            }
+            clips[ei].media_slot = NO_MEDIA_SLOT
+        }
+
+        // Validate files & speed non-fatally: never stop the engine on a bad media source.
+        if raw_files.is_empty() || !speed.is_finite() || speed <= 0.0 || speed > 8.0 {
+            let entry = Clip {
+                id: id.clone(), media_key: key, need_audio: want_audio, opening: false, offline: true,
+                offline_code: MEDIA_OPEN_FAILED, offline_retry_at: std.u64.MAX,
+                restart: false, audio: false, sound_only: false, media_slot: NO_MEDIA_SLOT,
+                audio_rebind: update, audio_began_override: if update { .Some(std.u64.MAX) } else { .None },
+                audio_clear_prev: update,
+            }
+            playlist_store_clip(mut clips, existing, move entry)
+            playlist_set_status(id, MEDIA_OPEN_FAILED, mut pending)
+            changed = true
+            continue
+        }
+
+        let slot_opt: Option<u32> = if reused_slot is .Some(rs) { .Some(rs) } else { free_media_slot(clips) }
+        let .Some(mslot) = slot_opt else {
+            let entry = Clip {
+                id: id.clone(), media_key: key, need_audio: want_audio, opening: false, offline: true,
+                offline_code: MEDIA_LIMIT, offline_retry_at: 0,
+                restart: false, audio: false, sound_only: false, media_slot: NO_MEDIA_SLOT,
+                audio_rebind: update, audio_began_override: if update { .Some(std.u64.MAX) } else { .None },
+                audio_clear_prev: update,
+            }
+            playlist_store_clip(mut clips, existing, move entry)
+            playlist_set_status(id, MEDIA_LIMIT, mut pending)
+            changed = true
+            continue
+        }
+
+        let expanded: Vec<str> = []
+        let failed: Vec<bool> = []
+        let retry_at: Vec<u64> = []
+        let fail_count: Vec<u32> = []
+        let warned: Vec<bool> = []
+        for f in raw_files {
+            expanded.push(media_path(f, cfg))
+            failed.push(false)
+            retry_at.push(0)
+            fail_count.push(0)
+            warned.push(false)
+        }
+        let pl = PlaylistState {
+            media_slot: mslot,
+            files: expanded,
+            raw_files: raw_files.clone(),
+            failed,
+            retry_at,
+            fail_count,
+            warned,
+            speed,
+            repeat: looping,
+            want_audio,
+            audio_dropped,
+            in_a_scene: in_scene,
+            restart_cfg,
+            active_slot: mslot,
+        }
+
+        let (res, idx, _, nloop) = playlist_try_open_from(mut pl, id, mslot, 0, false, totals, 0, 0, now, mut pending)
+        let opened = res >= 0
+        if res == 1 {
+            pl.entry_idx = idx
+            pl.active_opened = true
+            pl.active_native_loop = nloop
+        } else if res == 0 {
+            pl.entry_idx = idx
+            pl.active_opened = false
+        }
+        let assigned_slot = if opened { mslot } else { NO_MEDIA_SLOT }
+        let off_code = if opened { 0u32 } else { pl.last_fail_code }
+        let off_retry = if opened { 0u64 }
+            else if playlist_all_permanent_failures(pl) { std.u64.MAX }
+            else { now.saturating_add(PLAYLIST_FAIL_RETRY_MIN) }
+        if !opened {
+            playlist_close_all(mut pl)
+            pl.media_slot = NO_MEDIA_SLOT
+            pl.active_slot = NO_MEDIA_SLOT
+            playlist_set_status(id, off_code, mut pending)
+        } else {
+            totals = playlist_counts_add(totals, playlist_self_counts(pl, true))
+            playlist_set_healthy_status(id, audio_dropped, mut pending)
+        }
+
+        let initial_restart = restart_cfg && (!all_audio_ext || in_scene)
+        let entry = Clip {
+            id: id.clone(),
+            media_key: key,
+            need_audio: want_audio,
+            opening: opened,
+            offline: !opened,
+            offline_code: off_code,
+            offline_retry_at: off_retry,
+            restart: initial_restart,
+            audio: opened && (sound || all_audio_ext),
+            sound_only: all_audio_ext,
+            native_slot: if opened { mslot } else { 0u32 },
+            media_slot: assigned_slot,
+            audio_rebind: update,
+            audio_began_override: if update { .Some(std.u64.MAX) } else { .None },
+            audio_clear_prev: update,
+            playlist: .Some(pl),
+        }
+        playlist_store_clip(mut clips, existing, move entry)
+        changed = true
+    }
+    changed
+}
+
+// Bound the start-of-take wait so fast local clips show from frame 0 while
+// slow or failing clips continue opening off the recording loop.
+priv fn playlist_wait_initial(mut clips: Vec<Clip>, mut pending: ImageNotices, halt: Atomic<bool>, fps: u32)
+    needs { Host, std.sys.Fs } {
+    let _ = fps
+    let deadline = Host.now_ticks().saturating_add(INITIAL_CLIP_WAIT_TICKS)
+    while !halt.load(.Acquire) {
+        let now = Host.now_ticks()
+        let totals = playlist_total_counts(clips)
+        let any_opening = false
+        for i in 0..clips.len() {
+            if clips[i].chat || clips[i].image || clips[i].bank_pic || clips[i].text_layer || !clips[i].opening || clips[i].offline { continue }
+            let .Some(pl) = clips[i].playlist.take() else { continue }
+            let other = playlist_counts_sub(totals, playlist_self_counts(pl, clips[i].opening))
+            let sid = clips[i].id.clone()
+            if !pl.active_opened {
+                let (res, idx, _, nloop) = playlist_try_open_from(mut pl, sid, pl.active_slot, pl.entry_idx, false, other, 0, 0, now, mut pending)
+                if res == 1 {
+                    pl.entry_idx = idx
+                    pl.active_opened = true
+                    pl.active_native_loop = nloop
+                    any_opening = true
+                } else if res == 0 {
+                    pl.entry_idx = idx
+                    any_opening = true
+                } else {
+                    let perm = playlist_all_permanent_failures(pl)
+                    playlist_mark_offline(mut clips[i], mut pl, mut pending, pl.last_fail_code, now, perm)
+                }
+            } else {
+                let flags = 0u32
+                let length = 0u64
+                let st = Host.clip_info(pl.active_slot, mut flags, mut length)
+                if st == 0 {
+                    any_opening = true
+                } else if st > 0 {
+                    let has_v = (flags & CLIP_FLAG_VIDEO) != 0u32
+                    let has_a = (flags & CLIP_FLAG_AUDIO_READER) != 0u32
+                    let file_a = (flags & CLIP_FLAG_FILE_AUDIO) != 0u32
+                    playlist_clear_entry_failure(mut pl, pl.entry_idx)
+                    pl.active_has_video = has_v
+                    pl.active_has_audio = has_a
+                    pl.active_file_audio = file_a
+                    pl.active_length = length
+                    if has_v { pl.has_any_video = true }
+                    pl.ever_opened = true
+                    pl.pass_played = 1
+                    pl.entry_start_slot = 0
+                    pl.entry_start_sample = 0
+                    clips[i].opening = false
+                    clips[i].sound_only = !has_v
+                    clips[i].audio = has_a
+                    clips[i].restart = pl.restart_cfg && (has_v || pl.in_a_scene)
+                    playlist_set_healthy_status(sid, pl.audio_dropped, mut pending)
+                } else if st == CLIP_INFO_BUSY {
+                    playlist_close_slot(mut pl, pl.active_slot)
+                    pl.active_opened = false
+                    playlist_note_busy(mut pl, now)
+                    any_opening = true
+                } else if st == CLIP_INFO_OOM {
+                    playlist_mark_offline(mut clips[i], mut pl, mut pending, MEDIA_MEMORY_LIMIT, now, false)
+                } else {
+                    playlist_record_entry_failure(mut pl, sid, pl.entry_idx, MEDIA_OPEN_FAILED, false, now, mut pending)
+                    playlist_close_slot(mut pl, pl.active_slot)
+                    pl.active_opened = false
+                    let next_start = pl.entry_idx + 1
+                    let (res, idx, _, nloop) = playlist_try_open_from(mut pl, sid, pl.active_slot, next_start, false, other, 0, 0, now, mut pending)
+                    if res == 1 {
+                        pl.entry_idx = idx
+                        pl.active_opened = true
+                        pl.active_native_loop = nloop
+                        any_opening = true
+                    } else if res == 0 {
+                        pl.entry_idx = idx
+                        any_opening = true
+                    } else {
+                        let perm = playlist_all_permanent_failures(pl)
+                        playlist_mark_offline(mut clips[i], mut pl, mut pending, pl.last_fail_code, now, perm)
+                    }
+                }
+            }
+            totals = if clips[i].offline { other } else { playlist_counts_add(other, playlist_self_counts(pl, clips[i].opening)) }
+            clips[i].playlist = .Some(pl)
+        }
+        if !any_opening { break }
+        let cur = Host.now_ticks()
+        if cur >= deadline { break }
+        if !Host.sleep_until(cur + mediatime.TICKS_PER_SEC / 500) { break }
+    }
+}
+
+// Begin transitioning to `target_idx` (with optional wrap).
+// Returns:
+//   1 = transition accepted (opened async or paused mid-scan in `opening`)
+//   0 = deferred before touching current active slot (budget/concurrency full)
+//  -1 = exhausted (finished or marked offline)
+priv fn playlist_start_entry(mut clip: Clip, mut pl: PlaylistState, target_idx: u64, allow_wrap: bool,
+    keep_video_hold: bool, keep_audio_drain: bool, now_sample: u64,
+    other: PlaylistCounts, now: u64, mut pending: ImageNotices) -> i32 needs { Host, std.sys.Fs } {
+    let sc_now = playlist_self_counts(pl, clip.opening)
+    if other.opening + sc_now.opening >= PLAYLIST_MAX_OPENING_GLOBAL ||
+       !playlist_budget_peek(pl, pending.media_budget, now) {
+        return 0
+    }
+    // Check live-slot headroom after releasing/freezing the outgoing active slot.
+    let old_slot = pl.active_slot
+    let old_was_live = pl.active_opened && !pl.active_frozen
+    let old_had_video = pl.active_has_video
+    let old_had_audio = pl.active_has_audio
+    let can_pair = pl.hold_slot.is_none() && pl.drain_slot.is_none() && pl.prefetch_slot.is_none()
+    let base_self_live = if old_was_live { sc_now.live.saturating_sub(1) } else { sc_now.live }
+    let want_drain = keep_audio_drain && old_had_audio && can_pair &&
+        (other.live + base_self_live + 2 <= PLAYLIST_MAX_LIVE_SLOTS)
+    let want_hold = keep_video_hold && old_had_video && clip.frame.is_some() && can_pair
+    if other.live + base_self_live + (if want_drain { 1u64 } else { 0u64 }) >= PLAYLIST_MAX_LIVE_SLOTS {
+        return 0
+    }
+
+    let new_slot = if want_hold || want_drain {
+        if want_hold {
+            pl.hold_slot = .Some(old_slot)
+            pl.hold_local_slot = pl.played_slots
+            pl.hold_frozen = pl.active_frozen
+        }
+        if want_drain {
+            pl.drain_slot = .Some(old_slot)
+            pl.drain_until_sample = now_sample.saturating_add(PLAYLIST_DRAIN_SAMPLES)
+        } else if want_hold && !pl.hold_frozen {
+            Host.clip_hold(old_slot)
+            pl.hold_frozen = true
+        }
+        playlist_other_slot(pl.media_slot, old_slot)
+    } else {
+        if pl.drain_slot != .Some(old_slot) && pl.hold_slot != .Some(old_slot) {
+            playlist_close_clip_slot(mut clip, mut pl, old_slot)
+        }
+        if pl.hold_slot == .Some(old_slot) || pl.drain_slot == .Some(old_slot) {
+            playlist_other_slot(pl.media_slot, old_slot)
+        } else {
+            old_slot
+        }
+    }
+
+    pl.active_slot = new_slot
+    pl.active_opened = false
+    pl.active_frozen = false
+    pl.active_has_video = false
+    pl.active_has_audio = false
+    pl.active_file_audio = false
+    pl.active_length = 0
+    pl.active_native_loop = false
+    clip.native_slot = new_slot
+    clip.opening = true
+    clip.audio = false
+    clip.audio_rebind = true
+    clip.audio_began_override = .Some(std.u64.MAX)
+    if want_drain {
+        clip.audio_handoff = true
+        clip.audio_handoff_at = .Some(now_sample)
+    } else if pl.drain_slot.is_none() {
+        clip.audio_clear_prev = true
+    }
+
+    let sc_after = playlist_self_counts(pl, true)
+    let sid = clip.id.clone()
+    let (res, idx, wrapped, nloop) = playlist_try_open_from(
+        mut pl, sid, new_slot, target_idx, allow_wrap, other, sc_after.live, sc_after.opening, now, mut pending)
+    if res == 1 {
+        if wrapped { pl.pass_played = 0; pl.pass_duration_samples = 0 }
+        pl.entry_idx = idx
+        pl.pending_wrap = false
+        pl.active_opened = true
+        pl.active_native_loop = nloop
+        1
+    } else if res == 0 {
+        if wrapped { pl.pass_played = 0; pl.pass_duration_samples = 0 }
+        pl.entry_idx = idx
+        pl.pending_wrap = allow_wrap && !wrapped
+        pl.active_opened = false
+        1
+    } else {
+        playlist_finish_or_offline(mut clip, mut pl, mut pending, pl.last_fail_code, now)
+        -1
+    }
+}
+
+priv fn playlist_resume_pending_open(mut clip: Clip, mut pl: PlaylistState,
+    other: PlaylistCounts, now: u64, mut pending: ImageNotices) needs { Host, std.sys.Fs } {
+    let sc = playlist_self_counts(pl, true)
+    let sid = clip.id.clone()
+    let allow_wrap = pl.pending_wrap
+    let (res, idx, wrapped, nloop) = playlist_try_open_from(
+        mut pl, sid, pl.active_slot, pl.entry_idx, allow_wrap, other, sc.live, sc.opening, now, mut pending)
+    if res == 1 {
+        if wrapped { pl.pass_played = 0; pl.pass_duration_samples = 0 }
+        pl.entry_idx = idx
+        pl.pending_wrap = false
+        pl.active_opened = true
+        pl.active_native_loop = nloop
+    } else if res == 0 {
+        if wrapped { pl.pass_played = 0; pl.pass_duration_samples = 0 }
+        pl.entry_idx = idx
+        pl.pending_wrap = allow_wrap && !wrapped
+    } else {
+        playlist_finish_or_offline(mut clip, mut pl, mut pending, pl.last_fail_code, now)
+    }
+}
+
+priv fn playlist_advance(mut clips: Vec<Clip>, slot: u64, fps: u32, epoch: u64, pts: i64, duration: i64,
+    setup: isocast.proto.Setup, d: Demand, mut pending: ImageNotices) needs { Host, std.sys.Fs } {
+    playlist_advance_with(mut clips, slot, fps, epoch, pts, duration, setup, d, .None, mut pending)
+}
+
+// Close one off-air clip's open native slot(s) to reclaim decoded-frame memory
+// for an on-air clip. Prefers live off-air video, then frozen off-air video.
+priv fn playlist_evict_off_air(mut clips: Vec<Clip>, skip_idx: u64,
+    on_air: std.BTreeSet<str>, mut other: PlaylistCounts) -> bool needs { Host } {
+    for pass in 0u32..3 {
+        for j in 0..clips.len() {
+            if j == skip_idx { continue }
+            if clips[j].chat || clips[j].offline || clips[j].image || clips[j].bank_pic ||
+               clips[j].text_layer || clips[j].id.is_empty() { continue }
+            let match_pass = match clips[j].playlist {
+                .Some(vpl) => {
+                    let has_slot = vpl.active_opened || vpl.primary_used || vpl.pair_used
+                    let off = !playlist_is_on_air(vpl, clips[j].id, on_air)
+                    let is_vid = vpl.has_any_video || vpl.active_has_video || clips[j].frame.is_some()
+                    has_slot && off && match pass {
+                        0 => !vpl.active_frozen && is_vid,
+                        1 => vpl.active_frozen,
+                        _ => !clips[j].sound_only,
+                    }
+                },
+                .None => false,
+            }
+            if !match_pass { continue }
+            let .Some(vpl) = clips[j].playlist.take() else { continue }
+            let before = playlist_self_counts(vpl, clips[j].opening)
+            playlist_close_all(mut vpl)
+            vpl.active_opened = false
+            vpl.active_frozen = false
+            vpl.active_has_audio = false
+            vpl.primed_off_air = false
+            vpl.need_recue = true
+            vpl.oom_parked = true
+            vpl.was_visible = false
+            clips[j].opening = false
+            clips[j].active = false
+            clips[j].audio = false
+            clips[j].frame = .None
+            clips[j].audio_rebind = true
+            clips[j].audio_handoff = false
+            clips[j].audio_handoff_at = .None
+            clips[j].audio_began_override = .Some(std.u64.MAX)
+            clips[j].audio_clear_prev = true
+            clips[j].playlist = .Some(vpl)
+            other = playlist_counts_sub(other, before)
+            return true
+        }
+    }
+    false
+}
+
+// Reclaim memory for an on-air clip that hit CLIP_INFO_OOM or width == 6:
+// drop its own hold_slot (or prefetch_slot) first, else evict one off-air clip.
+priv fn playlist_retry_on_oom(mut clips: Vec<Clip>, i: u64, mut pl: PlaylistState,
+    on_air: std.BTreeSet<str>, mut other: PlaylistCounts, now: u64) -> bool needs { Host } {
+    let freed_own = false
+    if pl.hold_slot is .Some(hs) {
+        playlist_close_clip_slot(mut clips[i], mut pl, hs)
+        if pl.drain_slot == .Some(hs) {
+            pl.drain_slot = .None
+            clips[i].audio_clear_prev = true
+        }
+        pl.hold_slot = .None
+        pl.hold_frozen = false
+        freed_own = true
+    } else if pl.prefetch_slot is .Some(ps) {
+        playlist_close_clip_slot(mut clips[i], mut pl, ps)
+        pl.prefetch_slot = .None
+        pl.prefetch_ready = false
+        pl.prefetch_native_loop = false
+        freed_own = true
+    } else if !playlist_evict_off_air(mut clips, i, on_air, mut other) {
+        return false
+    }
+    playlist_close_clip_slot(mut clips[i], mut pl, pl.active_slot)
+    pl.active_opened = false
+    pl.active_frozen = false
+    pl.active_has_video = false
+    pl.active_has_audio = false
+    pl.active_file_audio = false
+    pl.active_length = 0
+    pl.active_native_loop = false
+    clips[i].opening = true
+    clips[i].audio = false
+    clips[i].audio_rebind = true
+    clips[i].audio_began_override = .Some(std.u64.MAX)
+    if pl.drain_slot.is_none() { clips[i].audio_clear_prev = true }
+    if !freed_own { playlist_note_busy(mut pl, now) }
+    true
+}
+
+priv fn playlist_advance_with(mut clips: Vec<Clip>, slot: u64, fps: u32, epoch: u64, pts: i64, duration: i64,
+    setup: isocast.proto.Setup, d: Demand, outgoing: Option<u64>, mut pending: ImageNotices) needs { Host, std.sys.Fs } {
+    let safe_fps = std.num.max(1u32, fps)
+    let now_sample = samples(slot, safe_fps)
+    let now = Host.now_ticks()
+    let min_pass_samples = (48000u64 + safe_fps.to_u64() - 1u64) / safe_fps.to_u64()
+    let totals = playlist_total_counts(clips)
+
+    let need_vis = clips.any { c =>
+        !c.chat && !c.bank_pic && !c.text_layer && !c.id.is_empty() &&
+            (!c.offline || c.offline_code == MEDIA_MEMORY_LIMIT) &&
+            c.playlist is .Some(pl) && pl.restart_cfg
+    }
+    let target_on_air = if need_vis { media_on_air_sources(setup, d, .None) } else { std.BTreeSet.new<str>() }
+    let on_air = if need_vis && !d.covered && outgoing is .Some(out_sc) && out_sc != d.scene && out_sc < setup.scenes.len() {
+        let merged = target_on_air.clone()
+        for oid in collect_visible_sources_with(setup, [(out_sc, "")], true).to_vec_cloned() {
+            let _ = merged.insert(oid.clone())
+        }
+        merged
+    } else {
+        target_on_air.clone()
+    }
+
+    let order: Vec<u64> = []
+    for pass in 0u32..2 {
+        for idx in 0..clips.len() {
+            let is_on = match clips[idx].playlist {
+                .Some(p) => playlist_is_on_air(p, clips[idx].id, on_air),
+                .None => false,
+            }
+            if (pass == 0) == is_on { order.push(idx) }
+        }
+    }
+    let on_air_waiting = false
+
+    for i in order {
+        if clips[i].chat || clips[i].image || clips[i].bank_pic || clips[i].text_layer || clips[i].id.is_empty() { continue }
+        if clips[i].offline {
+            if clips[i].offline_code != MEDIA_MEMORY_LIMIT { continue }
+            let .Some(pl) = clips[i].playlist.take() else { continue }
+            if !playlist_is_on_air(pl, clips[i].id, on_air) {
+                clips[i].playlist = .Some(pl)
+                continue
+            }
+            let .Some(mslot) = free_media_slot(clips) else {
+                clips[i].playlist = .Some(pl)
+                continue
+            }
+            let ev_other = totals
+            if !playlist_evict_off_air(mut clips, i, on_air, mut ev_other) {
+                clips[i].playlist = .Some(pl)
+                continue
+            }
+            totals = ev_other
+            pl.media_slot = mslot
+            pl.active_slot = mslot
+            pl.active_opened = false
+            pl.active_frozen = false
+            pl.need_recue = false
+            pl.oom_parked = false
+            pl.was_visible = true
+            pl.ever_activated = true
+            pl.finished = false
+            pl.entry_idx = playlist_first_eligible(pl, now) ?? 0
+            pl.pending_wrap = false
+            playlist_note_busy(mut pl, now)
+            clips[i].media_slot = mslot
+            clips[i].native_slot = mslot
+            clips[i].offline = false
+            clips[i].offline_code = 0
+            clips[i].offline_retry_at = 0
+            clips[i].opening = true
+            clips[i].active = true
+            clips[i].playlist = .Some(pl)
+            on_air_waiting = true
+            continue
+        }
+        let .Some(pl) = clips[i].playlist.take() else { continue }
+        if pl.media_slot >= MAX_MEDIA_CLIPS.to_u32() {
+            clips[i].playlist = .Some(pl)
+            continue
+        }
+        let other = playlist_counts_sub(totals, playlist_self_counts(pl, clips[i].opening))
+        let sid = clips[i].id.clone()
+
+        // 1. Retire drained outgoing audio slot once delayed mixers have passed handoff_at.
+        if pl.drain_slot is .Some(ds) && now_sample >= pl.drain_until_sample {
+            pl.drain_slot = .None
+            if pl.hold_slot == .Some(ds) {
+                playlist_freeze_hold_if_idle(mut pl)
+            } else if ds != pl.active_slot {
+                playlist_close_clip_slot(mut clips[i], mut pl, ds)
+            }
+            clips[i].audio_clear_prev = true
+            clips[i].audio_rebind = true
+        }
+
+        // 2. Poll any in-flight prefetch slot (resident count stays charged until promoted or closed).
+        if pl.prefetch_slot is .Some(ps) && !pl.prefetch_ready {
+            let pflags = 0u32
+            let plen = 0u64
+            let pst = Host.clip_info(ps, mut pflags, mut plen)
+            if pst > 0 {
+                playlist_clear_entry_failure(mut pl, pl.prefetch_idx)
+                pl.prefetch_ready = true
+                pl.prefetch_has_video = (pflags & CLIP_FLAG_VIDEO) != 0u32
+                pl.prefetch_has_audio = (pflags & CLIP_FLAG_AUDIO_READER) != 0u32
+                pl.prefetch_file_audio = (pflags & CLIP_FLAG_FILE_AUDIO) != 0u32
+                pl.prefetch_length = plen
+            } else if pst < 0 {
+                if pst == CLIP_INFO_BUSY || pst == CLIP_INFO_OOM {
+                    playlist_note_busy(mut pl, now)
+                } else {
+                    playlist_record_entry_failure(mut pl, sid, pl.prefetch_idx, MEDIA_OPEN_FAILED, false, now, mut pending)
+                }
+                playlist_close_slot(mut pl, ps)
+                pl.prefetch_slot = .None
+                pl.prefetch_ready = false
+                pl.prefetch_native_loop = false
+            }
+        }
+
+        // 3. Handle restart_on_activate visibility transitions.
+        let effective_restart = pl.restart_cfg && (pl.has_any_video || pl.active_has_video || pl.in_a_scene)
+        clips[i].restart = effective_restart
+        let outgoing_only = false
+        if effective_restart {
+            let in_target = target_on_air.contains(sid)
+            let visible = on_air.contains(sid)
+            outgoing_only = visible && !in_target
+            if !visible {
+                if pl.was_visible {
+                    pl.was_visible = false
+                    clips[i].active = false
+                    pl.finished = false
+                    pl.primed_off_air = false
+                    clips[i].audio_rebind = true
+                    clips[i].audio_handoff = false
+                    clips[i].audio_handoff_at = .None
+                    clips[i].audio_began_override = .Some(std.u64.MAX)
+                    clips[i].audio_clear_prev = true
+                    if pl.prefetch_slot is .Some(ps) {
+                        playlist_close_slot(mut pl, ps)
+                        pl.prefetch_slot = .None
+                        pl.prefetch_ready = false
+                        pl.prefetch_native_loop = false
+                    }
+                    if pl.drain_slot is .Some(ds) {
+                        if ds != pl.active_slot { playlist_close_clip_slot(mut clips[i], mut pl, ds) }
+                        pl.drain_slot = .None
+                    }
+                    if pl.hold_slot is .Some(hs) {
+                        if hs != pl.active_slot { playlist_close_clip_slot(mut clips[i], mut pl, hs) }
+                        pl.hold_slot = .None
+                        pl.hold_frozen = false
+                    }
+                    let first = playlist_first_eligible(pl, now)
+                    let need_reopen = match first {
+                        .Some(fi) => fi != pl.entry_idx || !pl.active_opened || pl.active_frozen || (!pl.active_native_loop && pl.played_slots > 0),
+                        .None => false,
+                    }
+                    if need_reopen { pl.need_recue = true }
+                }
+                if pl.need_recue && !pl.oom_parked && !on_air_waiting && !clips[i].opening && !clips[i].offline &&
+                   other.live < PLAYLIST_MAX_OFF_AIR_LIVE && playlist_off_air_budget_ok(pending.media_budget, now) {
+                    if playlist_first_eligible(pl, now) is .Some(fi) {
+                        let sr = playlist_start_entry(mut clips[i], mut pl, fi, false, false, false, now_sample, other, now, mut pending)
+                        if sr != 0 { pl.need_recue = false }
+                    } else {
+                        pl.need_recue = false
+                    }
+                }
+                // While off air, still poll any cued open so frame 0 is ready for previews/snapshots.
+                if clips[i].opening && !clips[i].offline {
+                    if !pl.active_opened {
+                        if !on_air_waiting && !pl.oom_parked && playlist_off_air_budget_ok(pending.media_budget, now) {
+                            playlist_resume_pending_open(mut clips[i], mut pl, other, now, mut pending)
+                        }
+                    } else {
+                        let flags = 0u32
+                        let length = 0u64
+                        let st = Host.clip_info(pl.active_slot, mut flags, mut length)
+                        if st > 0 {
+                            playlist_apply_ready(mut clips[i], mut pl, flags, length, slot, safe_fps, false, mut pending)
+                        } else if st == CLIP_INFO_BUSY {
+                            playlist_close_slot(mut pl, pl.active_slot)
+                            pl.active_opened = false
+                            playlist_note_busy(mut pl, now)
+                        } else if st == CLIP_INFO_OOM {
+                            playlist_mark_offline(mut clips[i], mut pl, mut pending, MEDIA_MEMORY_LIMIT, now, false)
+                        } else if st < 0 {
+                            playlist_record_entry_failure(mut pl, sid, pl.entry_idx, MEDIA_OPEN_FAILED, false, now, mut pending)
+                            playlist_close_slot(mut pl, pl.active_slot)
+                            pl.active_opened = false
+                            pl.entry_idx += 1
+                            pl.pending_wrap = false
+                            if !on_air_waiting && !pl.oom_parked && playlist_off_air_budget_ok(pending.media_budget, now) {
+                                playlist_resume_pending_open(mut clips[i], mut pl, other, now, mut pending)
+                            }
+                        }
+                    }
+                } else if !clips[i].offline && pl.active_opened && pl.active_has_video {
+                    // Keep frame 0 bound for off-air scene snapshots (matching Rust), without advancing.
+                    let need_prime = !pl.primed_off_air || (clips[i].frame is .Some(f) && f.epoch != epoch) || clips[i].frame.is_none()
+                    if need_prime {
+                        let tok = frame.Token.new(19000, playlist_surface_slot(pl.media_slot, pl.active_slot), (slot % 4294967295 + 1).to_u32())
+                        let w = 0u32
+                        let h = 0u32
+                        if Host.clip_frame(pl.active_slot, tok.bits(), 0u64, safe_fps, mut w, mut h) {
+                            pl.primed_off_air = true
+                            clips[i].frame = .Some(frame.SurfaceDesc {
+                                width: w, height: h, format: .Bgra8, color: frame.ColorInfo.bt709(),
+                                token: tok, pts, duration, epoch,
+                                flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false },
+                            })
+                        } else if w == 3u32 {
+                            // Keep the already-bound token within the same epoch for ISO/preview
+                            // while a background rewind is in flight; clear across epoch changes.
+                            let stale_epoch = !(clips[i].frame is .Some(f) && f.epoch == epoch)
+                            if stale_epoch { clips[i].frame = .None }
+                        } else if w == 6u32 {
+                            playlist_close_clip_slot(mut clips[i], mut pl, pl.active_slot)
+                            pl.active_opened = false
+                            pl.active_frozen = false
+                            pl.active_has_audio = false
+                            pl.primed_off_air = false
+                            pl.need_recue = true
+                            pl.oom_parked = true
+                            clips[i].audio = false
+                        }
+                    }
+                    // Release off-air decoders once frame 0 is primed when many sources are live.
+                    if pl.primed_off_air && !pl.active_frozen && other.live + 1 > PLAYLIST_MAX_OFF_AIR_LIVE {
+                        Host.clip_hold(pl.active_slot)
+                        pl.active_frozen = true
+                        pl.active_has_audio = false
+                        pl.need_recue = true
+                        clips[i].audio = false
+                    }
+                } else if !clips[i].offline && pl.active_opened && !pl.active_has_video && !pl.active_frozen &&
+                          other.live + 1 > PLAYLIST_MAX_OFF_AIR_LIVE {
+                    playlist_close_slot(mut pl, pl.active_slot)
+                    pl.active_opened = false
+                    pl.active_has_audio = false
+                    pl.need_recue = true
+                    clips[i].audio = false
+                }
+                totals = if clips[i].offline { other } else { playlist_counts_add(other, playlist_self_counts(pl, clips[i].opening)) }
+                clips[i].playlist = .Some(pl)
+                continue
+            }
+            if outgoing_only {
+                // Keep advancing through the outgoing transition while marking
+                // inactive so cutting back mid-transition restarts from slot 0.
+                clips[i].active = false
+            } else if in_target && (!pl.was_visible || !clips[i].active) {
+                if pl.was_visible && !pl.active_native_loop && (pl.entry_idx != 0 || pl.played_slots > 0) {
+                    pl.need_recue = true
+                }
+                pl.was_visible = true
+                pl.oom_parked = false
+                pl.ever_activated = true
+                clips[i].active = true
+                pl.finished = false
+                pl.pass_played = if pl.ever_opened && !clips[i].opening && !pl.need_recue { 1 } else { 0 }
+                pl.pass_duration_samples = 0
+                pl.entry_start_slot = slot
+                pl.entry_start_sample = now_sample
+                pl.played_slots = 0
+                clips[i].start = slot
+                if !clips[i].opening && !pl.need_recue {
+                    clips[i].late = true
+                    clips[i].audio_rebind = true
+                    clips[i].audio_began_override = .Some(now_sample)
+                    clips[i].audio_clear_prev = true
+                }
+            }
+        } else if !clips[i].active {
+            // Transitioned from off-air restart_on_activate (e.g. audio-only source
+            // removed from every scene) or first tick of an always-playing source.
+            clips[i].active = true
+            pl.oom_parked = false
+            if !clips[i].opening && !pl.need_recue && pl.ever_opened {
+                pl.entry_start_slot = slot
+                pl.entry_start_sample = now_sample
+                clips[i].start = slot
+                clips[i].late = true
+                clips[i].audio_rebind = true
+                clips[i].audio_began_override = .Some(now_sample)
+                clips[i].audio_clear_prev = true
+            }
+        }
+
+        // 3b. Complete a deferred re-cue (from budget-paused off-air exit or frozen off-air park).
+        if pl.need_recue && !clips[i].opening {
+            if playlist_first_eligible(pl, now) is .Some(fi) {
+                let sr = playlist_start_entry(mut clips[i], mut pl, fi, false, pl.active_has_video, false, now_sample, other, now, mut pending)
+                if sr != 0 {
+                    pl.need_recue = false
+                    pl.pass_played = 0
+                    pl.pass_duration_samples = 0
+                } else {
+                    on_air_waiting = true
+                    // Still budget-paused: keep frozen frame 0 bound and retry next tick.
+                    if pl.active_opened && pl.active_has_video {
+                        let tok = frame.Token.new(19000, playlist_surface_slot(pl.media_slot, pl.active_slot), (slot % 4294967295 + 1).to_u32())
+                        let w = 0u32
+                        let h = 0u32
+                        if Host.clip_frame(pl.active_slot, tok.bits(), 0u64, safe_fps, mut w, mut h) {
+                            clips[i].frame = .Some(frame.SurfaceDesc {
+                                width: w, height: h, format: .Bgra8, color: frame.ColorInfo.bt709(),
+                                token: tok, pts, duration, epoch,
+                                flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false },
+                            })
+                        }
+                    }
+                    totals = playlist_counts_add(other, playlist_self_counts(pl, clips[i].opening))
+                    clips[i].playlist = .Some(pl)
+                    continue
+                }
+            } else {
+                pl.need_recue = false
+                let perm = playlist_all_permanent_failures(pl)
+                playlist_mark_offline(mut clips[i], mut pl, mut pending, pl.last_fail_code, now, perm)
+                totals = other
+                clips[i].playlist = .Some(pl)
+                continue
+            }
+        }
+
+        // 4. Poll currently opening entry.
+        if clips[i].opening {
+            if !pl.active_opened {
+                playlist_resume_pending_open(mut clips[i], mut pl, other, now, mut pending)
+                if clips[i].opening && !pl.active_opened { on_air_waiting = true }
+                if !clips[i].offline {
+                    playlist_rebind_hold(mut clips[i], pl, slot, safe_fps, epoch, pts, duration)
+                }
+                totals = if clips[i].offline { other } else { playlist_counts_add(other, playlist_self_counts(pl, clips[i].opening)) }
+                clips[i].playlist = .Some(pl)
+                continue
+            }
+            let flags = 0u32
+            let length = 0u64
+            let st = Host.clip_info(pl.active_slot, mut flags, mut length)
+            if st == 0 {
+                playlist_rebind_hold(mut clips[i], pl, slot, safe_fps, epoch, pts, duration)
+                totals = playlist_counts_add(other, playlist_self_counts(pl, clips[i].opening))
+                clips[i].playlist = .Some(pl)
+                continue
+            }
+            if st == CLIP_INFO_BUSY {
+                playlist_close_slot(mut pl, pl.active_slot)
+                pl.active_opened = false
+                playlist_note_busy(mut pl, now)
+                on_air_waiting = true
+                playlist_rebind_hold(mut clips[i], pl, slot, safe_fps, epoch, pts, duration)
+                totals = playlist_counts_add(other, playlist_self_counts(pl, clips[i].opening))
+                clips[i].playlist = .Some(pl)
+                continue
+            }
+            if st == CLIP_INFO_OOM {
+                if playlist_retry_on_oom(mut clips, i, mut pl, on_air, mut other, now) {
+                    on_air_waiting = true
+                    totals = playlist_counts_add(other, playlist_self_counts(pl, clips[i].opening))
+                } else {
+                    playlist_mark_offline(mut clips[i], mut pl, mut pending, MEDIA_MEMORY_LIMIT, now, false)
+                    totals = other
+                }
+                clips[i].playlist = .Some(pl)
+                continue
+            }
+            if st < 0 {
+                playlist_record_entry_failure(mut pl, sid, pl.entry_idx, MEDIA_OPEN_FAILED, false, now, mut pending)
+                playlist_close_slot(mut pl, pl.active_slot)
+                pl.active_opened = false
+                let can_wrap = pl.repeat && pl.pass_played > 0 && pl.pass_duration_samples >= min_pass_samples
+                pl.entry_idx += 1
+                pl.pending_wrap = can_wrap
+                playlist_resume_pending_open(mut clips[i], mut pl, other, now, mut pending)
+                if clips[i].opening && !pl.active_opened { on_air_waiting = true }
+                if !clips[i].offline {
+                    playlist_rebind_hold(mut clips[i], pl, slot, safe_fps, epoch, pts, duration)
+                }
+                totals = if clips[i].offline { other } else { playlist_counts_add(other, playlist_self_counts(pl, clips[i].opening)) }
+                clips[i].playlist = .Some(pl)
+                continue
+            }
+            playlist_apply_ready(mut clips[i], mut pl, flags, length, slot, safe_fps, false, mut pending)
+        }
+
+        // 5. Multi-file timeline advancement and prefetching.
+        let local_slot = slot.saturating_sub(pl.entry_start_slot)
+        if !pl.active_native_loop && !pl.finished && pl.active_opened && pl.active_length > 0 {
+            let step_samples = 48000.0 * pl.speed / safe_fps.to_f64()
+            let raw_due = (local_slot.to_f64() + 0.5) * step_samples
+            let entry_out = std.num.max(1u64, (pl.active_length.to_f64() / pl.speed).to_u64())
+
+            if raw_due >= pl.active_length.to_f64() {
+                let next_pass_dur = pl.pass_duration_samples.saturating_add(entry_out)
+                let can_wrap = pl.repeat && pl.pass_played > 0 && next_pass_dur >= min_pass_samples
+                if pl.prefetch_slot is .Some(ps) && (!pl.prefetch_wraps || can_wrap) {
+                    let old_slot = pl.active_slot
+                    let old_had_video = pl.active_has_video
+                    let old_had_audio = pl.active_has_audio
+                    let old_frozen = pl.active_frozen
+                    let old_played = pl.played_slots
+                    let p_idx = pl.prefetch_idx
+                    let p_ready = pl.prefetch_ready
+                    let p_v = pl.prefetch_has_video
+                    let p_a = pl.prefetch_has_audio
+                    let p_fa = pl.prefetch_file_audio
+                    let p_len = pl.prefetch_length
+                    let p_wraps = pl.prefetch_wraps
+                    let p_nloop = pl.prefetch_native_loop
+
+                    pl.prefetch_slot = .None
+                    pl.prefetch_ready = false
+                    pl.prefetch_native_loop = false
+
+                    // Preserve outgoing video frame during audio-only next entry or still-opening prefetch.
+                    if old_had_video && clips[i].frame.is_some() && (!p_ready || !p_v) {
+                        if pl.hold_slot is .Some(old_h) && old_h != old_slot && old_h != ps {
+                            playlist_close_slot(mut pl, old_h)
+                        }
+                        pl.hold_slot = .Some(old_slot)
+                        pl.hold_local_slot = old_played
+                        pl.hold_frozen = old_frozen
+                    }
+                    // Preserve outgoing audio reader briefly so delayed mixers drain cleanly across handoff.
+                    let kept_drain = false
+                    if old_had_audio && other.live + 2 <= PLAYLIST_MAX_LIVE_SLOTS {
+                        if pl.drain_slot is .Some(old_d) && old_d != old_slot && old_d != ps && pl.hold_slot != .Some(old_d) {
+                            playlist_close_slot(mut pl, old_d)
+                        }
+                        pl.drain_slot = .Some(old_slot)
+                        let next_out = if p_ready && p_len > 0 { std.num.max(1u64, (p_len.to_f64() / pl.speed).to_u64()) } else { PLAYLIST_DRAIN_SAMPLES * 3 }
+                        let drain_len = std.num.min(PLAYLIST_DRAIN_SAMPLES, next_out.saturating_mul(2) / 5)
+                        pl.drain_until_sample = now_sample.saturating_add(drain_len)
+                        kept_drain = true
+                    } else if pl.hold_slot == .Some(old_slot) {
+                        if !pl.hold_frozen {
+                            Host.clip_hold(old_slot)
+                            pl.hold_frozen = true
+                        }
+                    } else {
+                        playlist_close_clip_slot(mut clips[i], mut pl, old_slot)
+                    }
+
+                    if p_wraps { pl.pass_played = 0; pl.pass_duration_samples = 0 }
+                    else { pl.pass_duration_samples = next_pass_dur }
+                    pl.active_slot = ps
+                    pl.entry_idx = p_idx
+                    pl.active_opened = true
+                    pl.active_frozen = false
+                    pl.active_native_loop = p_nloop
+
+                    if p_ready {
+                        let pflags = (if p_v { CLIP_FLAG_VIDEO } else { 0u32 })
+                            | (if p_a { CLIP_FLAG_AUDIO_READER } else { 0u32 })
+                            | (if p_fa { CLIP_FLAG_FILE_AUDIO } else { 0u32 })
+                        if !kept_drain { clips[i].audio_clear_prev = true }
+                        playlist_apply_ready(mut clips[i], mut pl, pflags, p_len, slot, safe_fps, kept_drain, mut pending)
+                        local_slot = 0
+                    } else {
+                        pl.active_has_video = false
+                        pl.active_has_audio = false
+                        pl.active_file_audio = false
+                        pl.active_length = 0
+                        clips[i].opening = true
+                        clips[i].native_slot = ps
+                        clips[i].audio = false
+                        clips[i].audio_rebind = true
+                        clips[i].audio_began_override = .Some(std.u64.MAX)
+                        if kept_drain {
+                            clips[i].audio_handoff = true
+                            clips[i].audio_handoff_at = .Some(now_sample)
+                        } else {
+                            clips[i].audio_clear_prev = true
+                        }
+                        playlist_rebind_hold(mut clips[i], pl, slot, safe_fps, epoch, pts, duration)
+                        totals = playlist_counts_add(other, playlist_self_counts(pl, clips[i].opening))
+                        clips[i].playlist = .Some(pl)
+                        continue
+                    }
+                } else {
+                    if pl.prefetch_slot is .Some(ps) {
+                        playlist_close_slot(mut pl, ps)
+                        pl.prefetch_slot = .None
+                        pl.prefetch_ready = false
+                        pl.prefetch_native_loop = false
+                    }
+                    if playlist_next_eligible(pl, pl.entry_idx, can_wrap, now) is .Some((ni, wraps)) {
+                        let saved_played = pl.pass_played
+                        let saved_dur = pl.pass_duration_samples
+                        // Commit pass counters only if playlist_start_entry accepts the transition.
+                        let sr = playlist_start_entry(mut clips[i], mut pl, ni, can_wrap && !wraps, true, true, now_sample, other, now, mut pending)
+                        if sr == 1 {
+                            if wraps {
+                                pl.pass_played = 0
+                                pl.pass_duration_samples = 0
+                            } else if pl.pass_played == saved_played && pl.pass_duration_samples == saved_dur {
+                                pl.pass_duration_samples = next_pass_dur
+                            }
+                            playlist_rebind_hold(mut clips[i], pl, slot, safe_fps, epoch, pts, duration)
+                            totals = playlist_counts_add(other, playlist_self_counts(pl, clips[i].opening))
+                            clips[i].playlist = .Some(pl)
+                            continue
+                        }
+                        if sr < 0 {
+                            if !clips[i].offline {
+                                playlist_rebind_hold(mut clips[i], pl, slot, safe_fps, epoch, pts, duration)
+                            }
+                            totals = if clips[i].offline { other } else { playlist_counts_add(other, playlist_self_counts(pl, clips[i].opening)) }
+                            clips[i].playlist = .Some(pl)
+                            continue
+                        }
+                        // sr == 0: budget/concurrency paused; leave pass counters untouched and hold current frame.
+                        on_air_waiting = true
+                    } else {
+                        pl.pass_duration_samples = next_pass_dur
+                        pl.finished = true
+                    }
+                }
+            } else if pl.prefetch_slot.is_none() && pl.hold_slot.is_none() && pl.drain_slot.is_none() &&
+                      pl.files.len() > 1 {
+                let sc = playlist_self_counts(pl, clips[i].opening)
+                if other.prefetches + sc.prefetches < PLAYLIST_MAX_PREFETCH_RESIDENT &&
+                   other.live + sc.live < PLAYLIST_MAX_LIVE_SLOTS &&
+                   other.opening + sc.opening < PLAYLIST_MAX_OPENING_GLOBAL {
+                    let rem_src = if raw_due < pl.active_length.to_f64() { pl.active_length.to_f64() - raw_due } else { 0.0 }
+                    let rem_out = (rem_src / pl.speed).to_u64()
+                    let lead = std.num.min(PLAYLIST_PREFETCH_LEAD_SAMPLES, entry_out / 2)
+                    if rem_out <= lead {
+                        let can_wrap = pl.repeat && (pl.pass_duration_samples.saturating_add(entry_out) >= min_pass_samples)
+                        if playlist_next_eligible(pl, pl.entry_idx, can_wrap, now) is .Some((ni, wraps)) {
+                            let pair = playlist_other_slot(pl.media_slot, pl.active_slot)
+                            let (res, opened_idx, open_wrapped, nloop) = playlist_try_open_from(
+                                mut pl, sid, pair, ni, can_wrap && !wraps, other, sc.live, sc.opening, now, mut pending)
+                            if res == 1 {
+                                pl.prefetch_slot = .Some(pair)
+                                pl.prefetch_idx = opened_idx
+                                pl.prefetch_ready = false
+                                pl.prefetch_wraps = wraps || open_wrapped
+                                pl.prefetch_native_loop = nloop
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6. Render current video frame (or re-bind held video frame during audio-only entry / finished tail).
+        if pl.active_opened && pl.active_has_video {
+            let draw_slot = if pl.finished { pl.played_slots } else { local_slot }
+            let token = frame.Token.new(19000, playlist_surface_slot(pl.media_slot, pl.active_slot), (slot % 4294967295 + 1).to_u32())
+            let width = 0u32
+            let height = 0u32
+            if !Host.clip_frame(pl.active_slot, token.bits(), draw_slot, safe_fps, mut width, mut height) {
+                if width == 3u32 {
+                    // Never show a stale frame while opening or rewinding on air.
+                    if pl.hold_slot.is_some() {
+                        playlist_rebind_hold(mut clips[i], pl, slot, safe_fps, epoch, pts, duration)
+                    } else {
+                        clips[i].frame = .None
+                    }
+                    totals = playlist_counts_add(other, playlist_self_counts(pl, clips[i].opening))
+                    clips[i].playlist = .Some(pl)
+                    continue
+                }
+                if width == 5u32 {
+                    pl.active_has_video = false
+                    clips[i].sound_only = !pl.has_any_video
+                    totals = playlist_counts_add(other, playlist_self_counts(pl, clips[i].opening))
+                    clips[i].playlist = .Some(pl)
+                    continue
+                }
+                if width == 6u32 {
+                    if playlist_retry_on_oom(mut clips, i, mut pl, on_air, mut other, now) {
+                        on_air_waiting = true
+                        totals = playlist_counts_add(other, playlist_self_counts(pl, clips[i].opening))
+                    } else {
+                        playlist_mark_offline(mut clips[i], mut pl, mut pending, MEDIA_MEMORY_LIMIT, now, false)
+                        totals = other
+                    }
+                    clips[i].playlist = .Some(pl)
+                    continue
+                }
+                let code = if width == 1u32 { MEDIA_TIMEOUT }
+                    else if width == 2u32 { MEDIA_HELPER_FAILED }
+                    else if width == 4u32 { MEDIA_OPEN_FAILED }
+                    else { MEDIA_DECODE_FAILED }
+                // Single-file or hard decoder timeout/crash fails immediately (preserves linux_media_faults).
+                if pl.files.len() <= 1 || code == MEDIA_TIMEOUT || code == MEDIA_HELPER_FAILED {
+                    playlist_mark_offline(mut clips[i], mut pl, mut pending, code, now, false)
+                    totals = other
+                    clips[i].playlist = .Some(pl)
+                    continue
+                }
+                // Multi-file mid-stream decode error: close any prefetch, skip this entry, and advance.
+                if pl.prefetch_slot is .Some(ps) {
+                    playlist_close_slot(mut pl, ps)
+                    pl.prefetch_slot = .None
+                    pl.prefetch_ready = false
+                    pl.prefetch_native_loop = false
+                }
+                playlist_record_entry_failure(mut pl, sid, pl.entry_idx, code, false, now, mut pending)
+                let can_wrap = pl.repeat && pl.pass_played > 0 && pl.pass_duration_samples >= min_pass_samples
+                if pl.drain_slot != .Some(pl.active_slot) && pl.hold_slot != .Some(pl.active_slot) {
+                    playlist_close_clip_slot(mut clips[i], mut pl, pl.active_slot)
+                }
+                pl.active_opened = false
+                pl.active_frozen = false
+                pl.active_has_video = false
+                pl.active_has_audio = false
+                pl.active_length = 0
+                pl.entry_idx += 1
+                pl.pending_wrap = can_wrap
+                clips[i].opening = true
+                clips[i].audio = false
+                clips[i].audio_rebind = true
+                clips[i].audio_began_override = .Some(std.u64.MAX)
+                if pl.drain_slot.is_none() { clips[i].audio_clear_prev = true }
+                playlist_resume_pending_open(mut clips[i], mut pl, other, now, mut pending)
+                if clips[i].opening && !pl.active_opened { on_air_waiting = true }
+                if !clips[i].offline {
+                    playlist_rebind_hold(mut clips[i], pl, slot, safe_fps, epoch, pts, duration)
+                }
+                totals = if clips[i].offline { other } else { playlist_counts_add(other, playlist_self_counts(pl, clips[i].opening)) }
+                clips[i].playlist = .Some(pl)
+                continue
+            }
+            if !pl.finished { pl.played_slots = draw_slot }
+            // Once the new video entry renders its first frame, release any held prior video slot.
+            if pl.hold_slot is .Some(hs) {
+                if pl.drain_slot != .Some(hs) && hs != pl.active_slot {
+                    playlist_close_slot(mut pl, hs)
+                }
+                pl.hold_slot = .None
+                pl.hold_frozen = false
+            }
+            playlist_set_healthy_status(sid, pl.audio_dropped, mut pending)
+            clips[i].frame = .Some(frame.SurfaceDesc {
+                width, height, format: .Bgra8, color: frame.ColorInfo.bt709(),
+                token, pts, duration, epoch,
+                flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false },
+            })
+            if outgoing_only && draw_slot > 0 && !pl.active_frozen && pl.active_native_loop {
+                let pw = 0u32
+                let ph = 0u32
+                let _ = Host.clip_frame(pl.active_slot, 0u64, 1u64, 0u32, mut pw, mut ph)
+            }
+            // Once a non-looping video finishes and delayed audio has drained, release its decoders.
+            if pl.finished && !pl.active_frozen && pl.active_length > 0 {
+                let end_out = std.num.max(1u64, (pl.active_length.to_f64() / pl.speed).to_u64())
+                if now_sample >= pl.entry_start_sample.saturating_add(end_out).saturating_add(PLAYLIST_DRAIN_SAMPLES) {
+                    Host.clip_hold(pl.active_slot)
+                    pl.active_frozen = true
+                    pl.active_has_audio = false
+                    clips[i].audio = false
+                }
+            }
+        } else if pl.hold_slot.is_some() {
+            playlist_rebind_hold(mut clips[i], pl, slot, safe_fps, epoch, pts, duration)
+        }
+        totals = if clips[i].offline { other } else { playlist_counts_add(other, playlist_self_counts(pl, clips[i].opening)) }
+        clips[i].playlist = .Some(pl)
+    }
+}
+
+// =========================================================================
+// Inline unit tests for playlist ordering, looping, skipping, limits, paths,
+// restart_on_activate default, mixed A/V playlists, handoff, and S1-S7/N1-N9.
+// =========================================================================
+
+@derive(Copy)
+priv struct MockClipMeta {
+    has_video: bool = true,
+    has_audio: bool = true,
+    length: u64 = 48000,
+    width: u32 = 320,
+    height: u32 = 180,
+    open_fail_sync: bool = false,
+    open_fail_async: bool = false,
+    open_oom: bool = false,
+    mem_bytes: u64 = 0,
+    frame_fail_after: u64 = std.u64.MAX,
+    frame_fail_code: u32 = 0,
+    polls_needed: u32 = 0,
+    tag_val: f32 = 0.5,
+}
+
+priv struct MockSlotRec {
+    path: str = "",
+    looping: bool = false,
+    speed: f64 = 1.0,
+    want_audio: bool = false,
+    polls: u32 = 0,
+    open: bool = false,
+    held: bool = false,
+    busy: bool = false,
+    oom: bool = false,
+    mem_used: u64 = 0,
+}
+
+priv struct MockPlaylistState {
+    catalog: std.BTreeMap<str, MockClipMeta> = std.BTreeMap.new<str, MockClipMeta>(),
+    slots: Vec<MockSlotRec> = [],
+    opens: Vec<(u32, str, bool)> = [],
+    holds: Vec<u32> = [],
+    drawn: Vec<(u32, str, u64)> = [],
+    busy_remaining: u32 = 0,
+    mem_limit: u64 = 0,
+    mem_used: u64 = 0,
+    frame_oom_once: bool = false,
+    max_live_seen: u64 = 0,
+    now: u64 = 1000000,
+}
+
+priv fn mock_live_count(s: MockPlaylistState) -> u64 {
+    let n = 0u64
+    for r in s.slots {
+        if r.open && !r.held { n += 1 }
+    }
+    n
+}
+
+priv layer MockPlaylistHost(st: std.sync.Shared<std.sync.Mutex<MockPlaylistState>>): Host needs { Host } {
+    fn now_ticks() -> u64 {
+        st.with_mutex { s => s.now }
+    }
+    fn sleep_until(target: u64) -> bool {
+        st.with_mutex { mut s => if target > s.now { s.now = target } }
+        true
+    }
+    fn clip_open(i: u32, path: [u8], speed: f64, looping: bool, audio: bool) -> bool {
+        let p = std.text.from_utf8(path.to_vec()) ?? ""
+        st.with_mutex { mut s =>
+            while s.slots.len() <= i.to_u64() { s.slots.push(MockSlotRec {}) }
+            s.mem_used = s.mem_used.saturating_sub(s.slots[i.to_u64()].mem_used)
+            if p.is_empty() {
+                s.slots[i.to_u64()] = MockSlotRec {}
+                return false
+            }
+            s.opens.push((i, p.clone(), looping))
+            if s.busy_remaining > 0 {
+                s.busy_remaining -= 1
+                s.slots[i.to_u64()] = MockSlotRec { busy: true }
+                return false
+            }
+            let .Some(meta) = s.catalog.get_cloned(p) else {
+                s.slots[i.to_u64()] = MockSlotRec {}
+                return false
+            }
+            if meta.open_fail_sync {
+                s.slots[i.to_u64()] = MockSlotRec {}
+                return false
+            }
+            let oom = s.mem_limit > 0 && meta.mem_bytes > 0 && s.mem_used.saturating_add(meta.mem_bytes) > s.mem_limit
+            let charged = if oom { 0u64 } else { meta.mem_bytes }
+            s.mem_used = s.mem_used.saturating_add(charged)
+            s.slots[i.to_u64()] = MockSlotRec { path: p, looping, speed, want_audio: audio, polls: 0, open: true, oom, mem_used: charged }
+            let live = mock_live_count(s)
+            if live > s.max_live_seen { s.max_live_seen = live }
+            true
+        }
+    }
+    fn clip_info(i: u32, mut flags: u32, mut length: u64) -> i32 {
+        st.with_mutex { mut s =>
+            if i.to_u64() >= s.slots.len() { return -1 }
+            if s.slots[i.to_u64()].busy { return CLIP_INFO_BUSY }
+            if !s.slots[i.to_u64()].open { return -1 }
+            let p = s.slots[i.to_u64()].path.clone()
+            let .Some(meta) = s.catalog.get_cloned(p) else { return -1 }
+            if s.slots[i.to_u64()].polls < meta.polls_needed {
+                s.slots[i.to_u64()].polls += 1
+                return 0
+            }
+            if meta.open_oom || s.slots[i.to_u64()].oom { return CLIP_INFO_OOM }
+            if meta.open_fail_async { return -1 }
+            let fl = 0u32
+            if meta.has_video { fl |= CLIP_FLAG_VIDEO }
+            if meta.has_audio && s.slots[i.to_u64()].want_audio && !s.slots[i.to_u64()].held { fl |= CLIP_FLAG_AUDIO_READER }
+            if meta.has_audio { fl |= CLIP_FLAG_FILE_AUDIO }
+            flags = fl
+            length = meta.length
+            1
+        }
+    }
+    fn clip_hold(i: u32) {
+        st.with_mutex { mut s =>
+            if i.to_u64() < s.slots.len() && s.slots[i.to_u64()].open {
+                if !s.slots[i.to_u64()].held && s.slots[i.to_u64()].mem_used > 1 {
+                    let drop = s.slots[i.to_u64()].mem_used / 2
+                    s.slots[i.to_u64()].mem_used -= drop
+                    s.mem_used = s.mem_used.saturating_sub(drop)
+                }
+                s.slots[i.to_u64()].held = true
+                s.holds.push(i)
+            }
+        }
+    }
+    fn clip_frame(i: u32, token: u64, slot: u64, fps: u32, mut width: u32, mut height: u32) -> bool {
+        if token == 0 && fps == 0 { width = 0u32; height = 0u32; return true }
+        st.with_mutex { mut s =>
+            if i.to_u64() >= s.slots.len() || !s.slots[i.to_u64()].open { return false }
+            let p = s.slots[i.to_u64()].path.clone()
+            let .Some(meta) = s.catalog.get_cloned(p) else { return false }
+            if !meta.has_video { width = 5u32; return false }
+            if s.frame_oom_once { s.frame_oom_once = false; width = 6u32; return false }
+            if slot >= meta.frame_fail_after { width = meta.frame_fail_code; return false }
+            width = meta.width
+            height = meta.height
+            s.drawn.push((i, p, slot))
+            true
+        }
+    }
+    fn clip_pcm(i: u32, start: u64, mut dst: [f32]) -> bool {
+        st.with_mutex { s =>
+            if i.to_u64() >= s.slots.len() || !s.slots[i.to_u64()].open || s.slots[i.to_u64()].held { return false }
+            let p = s.slots[i.to_u64()].path.clone()
+            let .Some(meta) = s.catalog.get_cloned(p) else { return false }
+            if !meta.has_audio || !s.slots[i.to_u64()].want_audio { return false }
+            let sp = s.slots[i.to_u64()].speed
+            for k in 0..dst.len() {
+                let idx = if dst.len() == 256 && k >= 128 { k - 128 } else { k }
+                let raw = ((start + idx).to_f64() * sp).to_u64()
+                if !s.slots[i.to_u64()].looping && raw >= meta.length { dst[k] = 0.0f32 }
+                else { dst[k] = meta.tag_val }
+            }
+            true
+        }
+    }
+    ..
+}
+
+test "playlist plays files in order, loops with prefetch, skips broken entries and respects speed" {
+    let raw = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},
+        "sources":[{"id":"pl","kind":"media","files":["/a.mp4","/bad_sync.mp4","/bad_async.mp4","/b.mp4"],"loop":true,"speed":2.0}],
+        "scenes":[{"id":"main","items":[{"source":"pl"}]}],
+        "recording":{"program":{"audio":["pl"]}}}"#
+    let setup = isocast.proto.parse_setup(raw)?
+    let st = std.sync.Shared.new_mutex(MockPlaylistState {})
+    defer std.sync.Shared.release_mutex(move st)
+    st.with_mutex { mut s =>
+        s.catalog.insert("/a.mp4", MockClipMeta { length: 48000, width: 100, height: 100, tag_val: 0.25f32 })
+        s.catalog.insert("/bad_sync.mp4", MockClipMeta { open_fail_sync: true })
+        s.catalog.insert("/bad_async.mp4", MockClipMeta { open_fail_async: true })
+        s.catalog.insert("/b.mp4", MockClipMeta { length: 48000, width: 200, height: 200, tag_val: 0.75f32 })
+    }
+    provide { Host.Disabled, MockPlaylistHost(st), std.sys.MemFs } {
+        std.sys.Fs.write("/a.mp4", b"a".to_vec())?
+        std.sys.Fs.write("/bad_sync.mp4", b"s".to_vec())?
+        std.sys.Fs.write("/bad_async.mp4", b"x".to_vec())?
+        std.sys.Fs.write("/b.mp4", b"b".to_vec())?
+        let pending = ImageNotices {}
+        let halt = Atomic.new(false)
+        let clips = open_clips(setup, media_settings("linux", "", ""), mut pending, [], halt)
+        assert clips.len() == 1 && !clips[0].offline && !clips[0].opening
+        assert clips[0].restart
+
+        let d = Demand { scene: 0 }
+        let widths: Vec<u32> = []
+        for tick in 0u64..45 {
+            st.with_mutex { mut s => s.now += mediatime.TICKS_PER_SEC / 30 }
+            playlist_advance(mut clips, tick, 30, 1, tick.to_i64(), 1, setup, d, mut pending)
+            if clips[0].frame is .Some(f) { widths.push(f.width) } else { widths.push(0) }
+        }
+        assert widths[0] == 100 && widths[14] == 100
+        assert widths[15] == 200 && widths[29] == 200
+        assert widths[30] == 100 && widths[44] == 100
+        assert pending.changes.is_empty()
+        // N4: skipped broken entries emit non-fatal warnings naming the files.
+        assert pending.warnings.any { w => w.contains("/bad_sync.mp4") }
+        assert pending.warnings.any { w => w.contains("/bad_async.mp4") }
+    }
+}
+
+test "playlist restart_on_activate default, offline releases media_slot (N5), and excess fails cleanly" {
+    // 1 broken + 33 valid: broken releases its slot so m0..m31 ALL run, and only m32 gets MEDIA_LIMIT.
+    let src_rows: Vec<std.json.Value> = []
+    src_rows.push(isocast.proto.object([
+        ("id", isocast.proto.string("broken")),
+        ("kind", isocast.proto.string("media")),
+        ("files", isocast.proto.array([isocast.proto.string("/nope1.mp4"), isocast.proto.string("/nope2.mp4")])),
+    ]))
+    for k in 0u64..33 {
+        src_rows.push(isocast.proto.object([
+            ("id", isocast.proto.string("m$k")),
+            ("kind", isocast.proto.string("media")),
+            ("files", isocast.proto.array([isocast.proto.string("/a.mp4"), isocast.proto.string("/b.mp4")])),
+        ]))
+    }
+    let raw = isocast.proto.object([
+        ("version", isocast.proto.value(1u64)),
+        ("canvas", isocast.proto.object([("width", isocast.proto.value(320u32)), ("height", isocast.proto.value(180u32)), ("fps", isocast.proto.value(30u32))])),
+        ("sources", isocast.proto.array(src_rows)),
+        ("scenes", isocast.proto.array([
+            isocast.proto.object([("id", isocast.proto.string("off")), ("items", isocast.proto.array([]))]),
+            isocast.proto.object([("id", isocast.proto.string("on")), ("items", isocast.proto.array([
+                isocast.proto.object([("source", isocast.proto.string("m0"))]),
+            ]))]),
+        ])),
+    ])
+    let setup = isocast.proto.from_setup(raw)?
+    let st = std.sync.Shared.new_mutex(MockPlaylistState {})
+    defer std.sync.Shared.release_mutex(move st)
+    st.with_mutex { mut s =>
+        s.catalog.insert("/a.mp4", MockClipMeta { length: 16000, width: 111, height: 111 })
+        s.catalog.insert("/b.mp4", MockClipMeta { length: 16000, width: 222, height: 222 })
+    }
+    provide { Host.Disabled, MockPlaylistHost(st), std.sys.MemFs } {
+        std.sys.Fs.write("/a.mp4", b"a".to_vec())?
+        std.sys.Fs.write("/b.mp4", b"b".to_vec())?
+        let pending = ImageNotices {}
+        let halt = Atomic.new(false)
+        let clips = open_clips(setup, media_settings("linux", "", ""), mut pending, [], halt)
+        assert pending.changes.get_cloned("broken") == .Some(MEDIA_MISSING)
+        assert pending.changes.get_cloned("m0").is_none()
+        assert pending.changes.get_cloned("m31").is_none()
+        assert pending.changes.get_cloned("m32") == .Some(MEDIA_LIMIT)
+        let bi = clips.find_index { c => c.id == "broken" } ?? { assert false; return }
+        assert clips[bi].media_slot == NO_MEDIA_SLOT
+
+        // Unrelated edit does not re-probe unchanged offline sources within cooldown.
+        let opens_before = st.with_mutex { s => s.opens.len() }
+        let renamed = isocast.proto.from_setup(isocast.proto.setup_patch(raw, isocast.proto.parse_json(r#"{"sources":[{"id":"m5","name":"Five"}]}"#)?))?
+        assert !reconcile_clips_with(mut clips, renamed, media_settings("linux", "", ""), mut pending, [])
+        assert st.with_mutex { s => s.opens.len() } == opens_before
+
+        // Advance > 1s while off air: m0 must NOT advance to /b.mp4, and excess off-air decoders freeze.
+        let m0 = clips.find_index { c => c.id == "m0" } ?? { assert false; return }
+        assert clips[m0].restart
+        for tick in 0u64..35 {
+            st.with_mutex { mut s => s.now += mediatime.TICKS_PER_SEC / 30 }
+            playlist_advance(mut clips, tick, 30, 1, tick.to_i64(), 1, setup, Demand { scene: 0 }, mut pending)
+        }
+        assert st.with_mutex { s => mock_live_count(s) } <= PLAYLIST_MAX_OFF_AIR_LIVE
+
+        // Switch to scene "on" at tick 35: starts at /a.mp4 (111), moves to /b.mp4 (222) at tick 45.
+        st.with_mutex { mut s => s.now += mediatime.TICKS_PER_SEC / 30 }
+        playlist_advance(mut clips, 35, 30, 1, 35, 1, setup, Demand { scene: 1 }, mut pending)
+        assert clips[m0].frame is .Some(f0) && f0.width == 111
+        for tick in 36u64..47 {
+            st.with_mutex { mut s => s.now += mediatime.TICKS_PER_SEC / 30 }
+            playlist_advance(mut clips, tick, 30, 1, tick.to_i64(), 1, setup, Demand { scene: 1 }, mut pending)
+        }
+        assert clips[m0].frame is .Some(f1) && f1.width == 222
+
+        // Switch off air then back on air: restarts at /a.mp4 (111).
+        for tick in 47u64..50 {
+            st.with_mutex { mut s => s.now += mediatime.TICKS_PER_SEC / 30 }
+            playlist_advance(mut clips, tick, 30, 1, tick.to_i64(), 1, setup, Demand { scene: 0 }, mut pending)
+        }
+        st.with_mutex { mut s => s.now += mediatime.TICKS_PER_SEC / 30 }
+        playlist_advance(mut clips, 50, 30, 1, 50, 1, setup, Demand { scene: 1 }, mut pending)
+        assert clips[m0].frame is .Some(f2) && f2.width == 111
+    }
+}
+
+test "S1: 32 media before 1 mic builds mixer cleanly and dropped routed media warns" {
+    let srcs: Vec<std.json.Value> = []
+    for i in 0u64..32 {
+        srcs.push(isocast.proto.object([
+            ("id", isocast.proto.string("m$i")),
+            ("kind", isocast.proto.string("media")),
+            ("files", isocast.proto.array([isocast.proto.string("/a.mp4")])),
+        ]))
+    }
+    srcs.push(isocast.proto.object([("id", isocast.proto.string("mic")), ("kind", isocast.proto.string("microphone"))]))
+    let doc = isocast.proto.object([
+        ("version", isocast.proto.value(1u64)), ("name", isocast.proto.string("s1")),
+        ("canvas", isocast.proto.object([("width", isocast.proto.value(320u32)), ("height", isocast.proto.value(180u32)), ("fps", isocast.proto.value(30u32))])),
+        ("sources", isocast.proto.array(srcs)),
+        ("scenes", isocast.proto.array([isocast.proto.object([("id", isocast.proto.string("main")), ("items", isocast.proto.array([
+            isocast.proto.object([("source", isocast.proto.string("m31"))]),
+        ]))])])),
+        ("recording", isocast.proto.object([("folder", isocast.proto.string("/r")), ("program", isocast.proto.object([
+            ("encoder", isocast.proto.object([("codec", isocast.proto.string("h264"))])),
+            ("audio", isocast.proto.array([isocast.proto.string("m31"), isocast.proto.string("mic")])),
+        ]))])),
+    ])
+    let setup = isocast.proto.from_setup(doc)?
+    let st = std.sync.Shared.new_mutex(MockPlaylistState {})
+    defer std.sync.Shared.release_mutex(move st)
+    st.with_mutex { mut s => s.catalog.insert("/a.mp4", MockClipMeta { length: 48000 }) }
+    provide { Host.Disabled, MockPlaylistHost(st), std.sys.MemFs } {
+        std.sys.Fs.write("/a.mp4", b"a".to_vec())?
+        let pending = ImageNotices {}
+        let clips = open_clips(setup, media_settings("linux", "", ""), mut pending, [], Atomic.new(false))
+        let m = mixer(setup, clips, 0)?
+        assert m.voices.len() == 32
+        assert m.voices.any { v => v.name == "mic" }
+        assert m.voices.any { v => v.name == "m31" }
+        assert !(m.voices.any { v => v.name == "m30" })
+        let d = Demand {}
+        sound_controls(mut d, isocast.control.Controller.new(setup), [])
+        let mic_j = m.voices.find_index { v => v.name == "mic" } ?? { assert false; return }
+        let m31_j = m.voices.find_index { v => v.name == "m31" } ?? { assert false; return }
+        assert voice_control(m, d, mic_j).active && voice_control(m, d, m31_j).active
+        assert pending.changes.is_empty()
+
+        // Routing all 32 media + mic surfaces MEDIA_AUDIO_LIMIT on m31 without aborting mixer.
+        let all_aud: Vec<std.json.Value> = [isocast.proto.string("mic")]
+        for i in 0u64..32 { all_aud.push(isocast.proto.string("m$i")) }
+        let full = isocast.proto.from_setup(isocast.proto.setup_patch(doc, isocast.proto.object([
+            ("recording", isocast.proto.object([("program", isocast.proto.object([("audio", isocast.proto.array(all_aud))]))])),
+        ])))?
+        let _ = reconcile_clips_with(mut clips, full, media_settings("linux", "", ""), mut pending, [])
+        assert pending.changes.get_cloned("m31") == .Some(MEDIA_AUDIO_LIMIT)
+        let mf = mixer(full, clips, 0)?
+        assert mf.voices.any { v => v.name == "mic" }
+    }
+}
+
+test "S2: sync_voice_clip and retained_slots match by source id, never vector index" {
+    let srcs: Vec<std.json.Value> = []
+    for i in 0u64..41 {
+        srcs.push(isocast.proto.object([
+            ("id", isocast.proto.string("m$i")),
+            ("kind", isocast.proto.string("media")),
+            ("files", isocast.proto.array([isocast.proto.string("/a.mp4"), isocast.proto.string("/b.mp4")])),
+        ]))
+    }
+    let doc = isocast.proto.object([
+        ("version", isocast.proto.value(1u64)), ("name", isocast.proto.string("s2")),
+        ("canvas", isocast.proto.object([("width", isocast.proto.value(320u32)), ("height", isocast.proto.value(180u32)), ("fps", isocast.proto.value(30u32))])),
+        ("sources", isocast.proto.array(srcs)),
+        ("scenes", isocast.proto.array([isocast.proto.object([("id", isocast.proto.string("main")), ("items", isocast.proto.array([
+            isocast.proto.object([("source", isocast.proto.string("m0"))]),
+        ]))])])),
+        ("recording", isocast.proto.object([("program", isocast.proto.object([("audio", isocast.proto.array([isocast.proto.string("m0")]))]))])),
+    ])
+    let setup = isocast.proto.from_setup(doc)?
+    let st = std.sync.Shared.new_mutex(MockPlaylistState {})
+    defer std.sync.Shared.release_mutex(move st)
+    st.with_mutex { mut s =>
+        s.catalog.insert("/a.mp4", MockClipMeta { length: 16000, width: 100, height: 100 })
+        s.catalog.insert("/b.mp4", MockClipMeta { length: 48000, width: 200, height: 200 })
+    }
+    provide { Host.Disabled, MockPlaylistHost(st), std.sys.MemFs } {
+        std.sys.Fs.write("/a.mp4", b"a".to_vec())?
+        std.sys.Fs.write("/b.mp4", b"b".to_vec())?
+        let pending = ImageNotices {}
+        let clips = open_clips(setup, media_settings("linux", "", ""), mut pending, [], Atomic.new(false))
+        let local = mixer(setup, clips, 0)?
+        let mix = mixer(setup, clips, 0)?
+        let air = mixer(setup, clips, 0)?
+        let clean = mixer(setup, clips, 0)?
+        let voices = mixer(setup, clips, 0)?
+        let pf = mixer(setup, clips, 0)?
+        let inf = mixer(setup, clips, 0)?
+        // Advance m0 to its second entry (pair slot 40) after rolling past the startup window.
+        st.with_mutex { mut s => s.now += mediatime.TICKS_PER_SEC }
+        for tick in 0u64..12 {
+            st.with_mutex { mut s => s.now += mediatime.TICKS_PER_SEC / 30 }
+            playlist_advance(mut clips, tick, 30, 1, tick.to_i64(), 1, setup, Demand { scene: 0 }, mut pending)
+            sync_late_clips(mut clips, 30, mut local, mut mix, mut air, mut clean, mut voices, mut pf, mut inf)
+        }
+        assert mix.voices[0].name == "m0" && mix.voices[0].clip == .Some(40u32)
+        let began_before = mix.voices[0].began
+        assert began_before != std.u64.MAX
+
+        // Force m40 (at vec_idx 40, MEDIA_LIMIT, playlist: .None) to emit audio_rebind: must NOT silence m0!
+        let m40 = clips.find_index { c => c.id == "m40" } ?? { assert false; return }
+        assert m40 == 40 && clips[m40].offline
+        clips[m40].audio_rebind = true
+        clips[m40].audio_began_override = .Some(std.u64.MAX)
+        sync_late_clips(mut clips, 30, mut local, mut mix, mut air, mut clean, mut voices, mut pf, mut inf)
+        assert mix.voices[0].began == began_before && mix.voices[0].clip == .Some(40u32)
+
+        // retained_slots keeps m0 while it plays from pair slot 40, and also keeps a video-only mixed entry.
+        let ret = retained_slots(mix, setup, clips)
+        assert ret[0] == .Some(0u64)
+        mix.voices[0].clip = .None
+        assert retained_slots(mix, setup, clips)[0] == .Some(0u64)
+
+        // When m0 itself goes offline on pair slot 40, sync_late_clips clears its clip and prev_clip.
+        mix.voices[0].clip = .Some(40u32)
+        mix.voices[0].prev_clip = .Some(0u32)
+        clips[0].offline = true
+        clips[0].playlist = .None
+        clips[0].audio_rebind = true
+        sync_late_clips(mut clips, 30, mut local, mut mix, mut air, mut clean, mut voices, mut pf, mut inf)
+        assert mix.voices[0].clip.is_none() && mix.voices[0].prev_clip.is_none() && mix.voices[0].began == std.u64.MAX
+    }
+}
+
+test "S3 & S4 & N9: visibility covers masks, groups, canvas overrides, vertical, transitions, scene edits, invalid cover, and wide DAGs" {
+    let raw = r##"{"version":1,"name":"s3","canvas":{"width":320,"height":180,"fps":30},
+        "vertical":{"width":180,"height":320,"fps":30,"follow_main":false,"recording":{"enabled":true}},
+        "canvases":[{"id":"tall","width":180,"height":320,"fps":30,"recording":{"enabled":true}}],
+        "sources":[
+            {"id":"fill","kind":"color","color":"#ffffff","filters":[{"kind":"source_mask","mask_source":"mask_m"}]},
+            {"id":"mask_m","kind":"media","files":["/a.mp4"]},
+            {"id":"grp_m","kind":"media","files":["/a.mp4"]},
+            {"id":"ov_m","kind":"media","files":["/a.mp4"]},
+            {"id":"vert_m","kind":"media","files":["/a.mp4"]},
+            {"id":"out_m","kind":"media","files":["/a.mp4"]},
+            {"id":"bed","kind":"media","files":["/b.wav"]},
+            {"id":"cam","kind":"camera","device":"x"}
+        ],
+        "scenes":[
+            {"id":"main","items":[{"source":"fill"},{"children":[{"source":"grp_m"}]}],
+             "canvases":{"tall":{"items":[{"source":"ov_m"}]}}},
+            {"id":"vscene","items":[{"source":"vert_m"}]},
+            {"id":"prev","items":[{"source":"out_m"},{"source":"bed"}]},
+            {"id":"badcov","items":[{"source":"cam"},{"source":"bed"}]}
+        ],
+        "cover":{"scene":"badcov"},
+        "recording":{"program":{"audio":["mask_m","grp_m","ov_m","vert_m","out_m","bed"]}}}"##
+    let setup = isocast.proto.parse_setup(raw)?
+    let d_idle = Demand { scene: 0, vertical: 1 }
+    let vis_idle = media_on_air_sources(setup, d_idle, .None)
+    assert !vis_idle.contains("ov_m") && !vis_idle.contains("vert_m")
+    let d = Demand { scene: 0, vertical: 1, record: true }
+    let vis = media_on_air_sources(setup, d, .Some(2u64))
+    assert vis.contains("mask_m") && vis.contains("grp_m") && vis.contains("ov_m") && vis.contains("vert_m") && vis.contains("out_m")
+    let vis_no_out = media_on_air_sources(setup, d, .None)
+    assert !vis_no_out.contains("out_m") && !vis_no_out.contains("bed")
+
+    // sound_controls matches vertical-only, mask-only, group, and canvas-override media, and fails closed on invalid cover.
+    let ctl = isocast.control.Controller.new(setup)
+    ctl.scene = "main"
+    ctl.vertical = "vscene"
+    let dm = Demand { record: true }
+    sound_controls(mut dm, ctl, [])
+    let m = mixer(setup, [], 0)?
+    for id in ["mask_m", "grp_m", "ov_m", "vert_m"] {
+        let j = m.voices.find_index { v => v.name == id } ?? { assert false; return }
+        assert voice_control(m, dm, j).active
+    }
+    let bed_j = m.voices.find_index { v => v.name == "bed" } ?? { assert false; return }
+    assert !voice_control(m, dm, bed_j).active && !voice_control(m, dm, bed_j).cover_safe
+    ctl.cover.on = true
+    sound_controls(mut dm, ctl, [])
+    assert !voice_control(m, dm, bed_j).active
+
+    // Scene-only edit removing audio-only `bed` from every scene clears in_a_scene and un-pauses it.
+    let st = std.sync.Shared.new_mutex(MockPlaylistState {})
+    defer std.sync.Shared.release_mutex(move st)
+    st.with_mutex { mut s =>
+        s.catalog.insert("/a.mp4", MockClipMeta { length: 48000 })
+        s.catalog.insert("/b.wav", MockClipMeta { has_video: false, has_audio: true, length: 48000 })
+    }
+    provide { Host.Disabled, MockPlaylistHost(st), std.sys.MemFs } {
+        std.sys.Fs.write("/a.mp4", b"a".to_vec())?
+        std.sys.Fs.write("/b.wav", b"b".to_vec())?
+        let pending = ImageNotices {}
+        let clips = open_clips(setup, media_settings("linux", "", ""), mut pending, [], Atomic.new(false))
+        let bi = clips.find_index { c => c.id == "bed" } ?? { assert false; return }
+        assert clips[bi].restart
+        let unplaced = isocast.proto.parse_setup(r#"{"version":1,"name":"s3","canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"bed","kind":"media","files":["/b.wav"]}],
+            "scenes":[{"id":"main","items":[]}]}"#)?
+        playlist_refresh_placement(mut clips, unplaced)
+        assert !clips[bi].restart
+    }
+
+    // S4: 8-level 16-wide nested-scene DAG (286M paths without visited set) finishes immediately in O(V + E).
+    let dag_scenes: Vec<std.json.Value> = []
+    for k in 0u64..8 {
+        let its: Vec<std.json.Value> = []
+        if k < 7 {
+            let nxt = "nest${k + 1}"
+            for _ in 0u64..16 { its.push(isocast.proto.object([("scene", isocast.proto.string(nxt))])) }
+        }
+        dag_scenes.push(isocast.proto.object([("id", isocast.proto.string("nest$k")), ("items", isocast.proto.array(its))]))
+    }
+    let dag = isocast.proto.from_setup(isocast.proto.object([
+        ("version", isocast.proto.value(1u64)), ("name", isocast.proto.string("dag")),
+        ("canvas", isocast.proto.object([("width", isocast.proto.value(320u32)), ("height", isocast.proto.value(180u32)), ("fps", isocast.proto.value(30u32))])),
+        ("sources", isocast.proto.array([isocast.proto.object([("id", isocast.proto.string("m")), ("kind", isocast.proto.string("media")), ("files", isocast.proto.array([isocast.proto.string("/a.mp4")]))])])),
+        ("scenes", isocast.proto.array(dag_scenes)),
+        ("recording", isocast.proto.object([("folder", isocast.proto.string("/r")), ("program", isocast.proto.object([("encoder", isocast.proto.object([("codec", isocast.proto.string("h264"))]))]))])),
+    ]))?
+    let dag_vis = media_on_air_sources(dag, Demand { scene: 0 }, .None)
+    assert dag_vis.is_empty()
+    let dag_d = Demand {}
+    sound_controls(mut dag_d, isocast.control.Controller.new(dag), [])
+}
+
+test "S5: trailing broken entry wraps or finishes without stalling, and async failures obey open budget" {
+    let st = std.sync.Shared.new_mutex(MockPlaylistState {})
+    defer std.sync.Shared.release_mutex(move st)
+    st.with_mutex { mut s =>
+        s.catalog.insert("/a.mp4", MockClipMeta { has_video: true, has_audio: false, length: 16000, width: 101, height: 101 })
+        s.catalog.insert("/b.wav", MockClipMeta { has_video: false, has_audio: true, length: 16000 })
+        for k in 0u64..20 {
+            s.catalog.insert("/corrupt$k.mp4", MockClipMeta { open_fail_async: true })
+        }
+    }
+    provide { Host.Disabled, MockPlaylistHost(st), std.sys.MemFs } {
+        std.sys.Fs.write("/a.mp4", b"a".to_vec())?
+        std.sys.Fs.write("/b.wav", b"b".to_vec())?
+        for k in 0u64..20 { std.sys.Fs.write("/corrupt$k.mp4", b"x".to_vec())? }
+
+        // 1. [a.mp4, b.wav, missing.mp4] with loop: true wraps back to a.mp4 (no prefetch during b.wav hold_slot).
+        let loop_setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"pl","kind":"media","files":["/a.mp4","/b.wav","/missing.mp4"],"loop":true}],
+            "scenes":[{"id":"main","items":[{"source":"pl"}]}]}"#)?
+        let pending = ImageNotices {}
+        let clips = open_clips(loop_setup, media_settings("linux", "", ""), mut pending, [], Atomic.new(false))
+        for tick in 0u64..25 {
+            st.with_mutex { mut s => s.now += mediatime.TICKS_PER_SEC / 30 }
+            playlist_advance(mut clips, tick, 30, 1 + tick / 10, tick.to_i64(), 1, loop_setup, Demand { scene: 0 }, mut pending)
+        }
+        assert !clips[0].opening && !clips[0].offline
+        assert clips[0].playlist is .Some(pl) && pl.entry_idx == 0 && !pl.finished
+        assert clips[0].frame is .Some(f) && f.width == 101 && f.epoch == 3
+
+        // 2. [a.mp4, b.wav, missing.mp4] with loop: false finishes cleanly, keeping held frame on new epoch.
+        let once_setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"pl","kind":"media","files":["/a.mp4","/b.wav","/missing.mp4"],"loop":false}],
+            "scenes":[{"id":"main","items":[{"source":"pl"}]}]}"#)?
+        let p2 = ImageNotices {}
+        let c2 = open_clips(once_setup, media_settings("linux", "", ""), mut p2, [], Atomic.new(false))
+        for tick in 0u64..25 {
+            st.with_mutex { mut s => s.now += mediatime.TICKS_PER_SEC / 30 }
+            playlist_advance(mut c2, tick, 30, 5, tick.to_i64(), 1, once_setup, Demand { scene: 0 }, mut p2)
+        }
+        assert !c2[0].opening && !c2[0].offline
+        assert c2[0].playlist is .Some(pl2) && pl2.finished
+        assert c2[0].frame is .Some(f2) && f2.width == 101 && f2.epoch == 5
+
+        // 3. 20 async-failing entries stay strictly within PLAYLIST_MAX_OPENS_PER_WINDOW (8) in 1 second.
+        let bad_files: Vec<std.json.Value> = []
+        for k in 0u64..20 { bad_files.push(isocast.proto.string("/corrupt$k.mp4")) }
+        let bad_setup = isocast.proto.from_setup(isocast.proto.object([
+            ("version", isocast.proto.value(1u64)),
+            ("canvas", isocast.proto.object([("width", isocast.proto.value(320u32)), ("height", isocast.proto.value(180u32)), ("fps", isocast.proto.value(60u32))])),
+            ("sources", isocast.proto.array([isocast.proto.object([("id", isocast.proto.string("bad")), ("kind", isocast.proto.string("media")), ("files", isocast.proto.array(bad_files))])])),
+            ("scenes", isocast.proto.array([isocast.proto.object([("id", isocast.proto.string("main")), ("items", isocast.proto.array([isocast.proto.object([("source", isocast.proto.string("bad"))])]))])])),
+        ]))?
+        st.with_mutex { mut s => s.opens.clear(); s.now += mediatime.TICKS_PER_SEC * 2 }
+        let p3 = ImageNotices {}
+        let c3: Vec<Clip> = []
+        let _ = playlist_open_media(mut c3, bad_setup, media_settings("linux", "", ""), false, mut p3, [])
+        for tick in 0u64..30 {
+            st.with_mutex { mut s => s.now += mediatime.TICKS_PER_SEC / 60 }
+            playlist_advance(mut c3, tick, 60, 1, tick.to_i64(), 1, bad_setup, Demand { scene: 0 }, mut p3)
+        }
+        assert st.with_mutex { s => s.opens.len() } <= PLAYLIST_MAX_OPENS_PER_WINDOW.to_u64()
+
+        // 4. Budget-paused wrap does NOT set finished = true on a looping playlist.
+        let wrap_setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"w","kind":"media","files":["/a.mp4","/b.wav"],"loop":true}],
+            "scenes":[{"id":"main","items":[{"source":"w"}]}]}"#)?
+        st.with_mutex { mut s => s.now += mediatime.TICKS_PER_SEC * 2 }
+        let p4 = ImageNotices {}
+        let c4 = open_clips(wrap_setup, media_settings("linux", "", ""), mut p4, [], Atomic.new(false))
+        for tick in 0u64..19 {
+            st.with_mutex { mut s => s.now += mediatime.TICKS_PER_SEC / 30 }
+            playlist_advance(mut c4, tick, 30, 1, tick.to_i64(), 1, wrap_setup, Demand { scene: 0 }, mut p4)
+        }
+        // Exhaust global open budget right at the wrap tick (tick 20).
+        p4.media_budget = PlaylistBudget { win_init: true, win_start: st.with_mutex { s => s.now }, win_count: PLAYLIST_GLOBAL_OPENS_PER_WINDOW }
+        playlist_advance(mut c4, 20, 30, 1, 20, 1, wrap_setup, Demand { scene: 0 }, mut p4)
+        playlist_advance(mut c4, 21, 30, 1, 21, 1, wrap_setup, Demand { scene: 0 }, mut p4)
+        assert c4[0].playlist is .Some(pw) && !pw.finished
+        // Once the window rolls over, it wraps cleanly to /a.mp4.
+        st.with_mutex { mut s => s.now += mediatime.TICKS_PER_SEC }
+        playlist_advance(mut c4, 22, 30, 1, 22, 1, wrap_setup, Demand { scene: 0 }, mut p4)
+        playlist_advance(mut c4, 23, 30, 1, 23, 1, wrap_setup, Demand { scene: 0 }, mut p4)
+        assert c4[0].playlist is .Some(pw2) && pw2.entry_idx == 0 && !pw2.finished
+    }
+}
+
+test "S6: global caps on resident prefetches, live decoders, hold_slot freeze, transient busy retry, and OOM" {
+    let srcs: Vec<std.json.Value> = []
+    let its: Vec<std.json.Value> = []
+    for k in 0u64..32 {
+        srcs.push(isocast.proto.object([
+            ("id", isocast.proto.string("m$k")),
+            ("kind", isocast.proto.string("media")),
+            ("files", isocast.proto.array([isocast.proto.string("/a.mp4"), isocast.proto.string("/b.mp4")])),
+            ("loop", isocast.proto.value(true)),
+        ]))
+        its.push(isocast.proto.object([("source", isocast.proto.string("m$k"))]))
+    }
+    let setup = isocast.proto.from_setup(isocast.proto.object([
+        ("version", isocast.proto.value(1u64)),
+        ("canvas", isocast.proto.object([("width", isocast.proto.value(320u32)), ("height", isocast.proto.value(180u32)), ("fps", isocast.proto.value(30u32))])),
+        ("sources", isocast.proto.array(srcs)),
+        ("scenes", isocast.proto.array([isocast.proto.object([("id", isocast.proto.string("main")), ("items", isocast.proto.array(its))])])),
+    ]))?
+    let st = std.sync.Shared.new_mutex(MockPlaylistState {})
+    defer std.sync.Shared.release_mutex(move st)
+    st.with_mutex { mut s =>
+        s.catalog.insert("/a.mp4", MockClipMeta { length: 48000, width: 100, height: 100 })
+        s.catalog.insert("/b.mp4", MockClipMeta { length: 48000, width: 200, height: 200 })
+        s.catalog.insert("/huge.mp4", MockClipMeta { open_oom: true })
+    }
+    provide { Host.Disabled, MockPlaylistHost(st), std.sys.MemFs } {
+        std.sys.Fs.write("/a.mp4", b"a".to_vec())?
+        std.sys.Fs.write("/b.mp4", b"b".to_vec())?
+        std.sys.Fs.write("/huge.mp4", b"h".to_vec())?
+        let pending = ImageNotices {}
+        let clips = open_clips(setup, media_settings("linux", "", ""), mut pending, [], Atomic.new(false))
+        st.with_mutex { mut s => s.now += mediatime.TICKS_PER_SEC }
+        // All 32 equal-length playlists enter the 500 ms prefetch window together (ticks 15..29).
+        for tick in 0u64..35 {
+            st.with_mutex { mut s => s.now += mediatime.TICKS_PER_SEC / 30 }
+            playlist_advance(mut clips, tick, 30, 1, tick.to_i64(), 1, setup, Demand { scene: 0 }, mut pending)
+            let cnt = playlist_total_counts(clips)
+            assert cnt.prefetches <= PLAYLIST_MAX_PREFETCH_RESIDENT
+            assert cnt.live <= PLAYLIST_MAX_LIVE_SLOTS
+            assert cnt.opening <= PLAYLIST_MAX_OPENING_GLOBAL
+        }
+        assert st.with_mutex { s => s.max_live_seen } <= PLAYLIST_MAX_LIVE_SLOTS
+
+        // Transient busy (-2) does NOT poison a valid file; it retries and opens cleanly.
+        let one = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"q","kind":"media","files":["/a.mp4"]}],
+            "scenes":[{"id":"main","items":[{"source":"q"}]}]}"#)?
+        st.with_mutex { mut s => s.slots.clear(); s.busy_remaining = 2; s.now += mediatime.TICKS_PER_SEC * 2 }
+        let pb = ImageNotices {}
+        let cb = open_clips(one, media_settings("linux", "", ""), mut pb, [], Atomic.new(false))
+        assert !cb[0].offline && !cb[0].opening && pb.changes.is_empty()
+
+        // Global video memory cap (-3) marks only that source MEDIA_MEMORY_LIMIT without poisoning the engine.
+        let oom_s = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"big","kind":"media","files":["/huge.mp4"]},{"id":"ok","kind":"media","files":["/a.mp4"]}],
+            "scenes":[{"id":"main","items":[{"source":"big"},{"source":"ok"}]}]}"#)?
+        let po = ImageNotices {}
+        let co = open_clips(oom_s, media_settings("linux", "", ""), mut po, [], Atomic.new(false))
+        assert po.changes.get_cloned("big") == .Some(MEDIA_MEMORY_LIMIT)
+        assert co[0].offline && co[0].media_slot == NO_MEDIA_SLOT && !co[1].offline
+    }
+}
+
+test "S7: react-studio without video, empty OBS ffmpeg_source, and legacy saved collection succeed" {
+    let built = isocast.templates.build("react-studio", isocast.templates.Options { recording_folder: "/recs" })?
+    let rs = isocast.proto.parse_setup(built.setup_json)?
+    assert isocast.proto.validate(rs).is_empty()
+
+    let obs_json = r#"{"name":"OBS","sources":[
+        {"name":"Empty","id":"ffmpeg_source","settings":{"is_local_file":true,"local_file":""}},
+        {"name":"Good","id":"ffmpeg_source","settings":{"is_local_file":true,"local_file":"/a.mp4"}},
+        {"name":"Main","id":"scene","settings":{"items":[{"name":"Empty"},{"name":"Good"}]}}
+    ]}"#
+    let rep = isocast.obs.import_collection(std.bytes.of_str(obs_json), isocast.obs.Options {})?
+    assert rep.skipped.any { sk => sk.obs_type == "ffmpeg_source" && sk.reason.contains("No media file") }
+    let obs_doc = isocast.proto.parse_json(rep.setup_json)?
+    let obs_with_rec = assigned(obs_doc, "recording", isocast.proto.parse_json(r#"{"folder":"/recs","program":{"encoder":{"codec":"h264"}}}"#)?)
+    let obs_setup = isocast.proto.from_setup(obs_with_rec)?
+    assert isocast.proto.validate(obs_setup).is_empty()
+
+    let legacy_doc = isocast.proto.parse_json(r#"{"version":1,"name":"Legacy","canvas":{"width":320,"height":180,"fps":30},
+        "sources":[{"id":"video","kind":"media"},{"id":"fast","kind":"media","files":["/a.mp4"],"speed":6.0,"shuffle":true}],
+        "scenes":[{"id":"main","items":[{"source":"video"}]}],
+        "recording":{"folder":"/recs","program":{"encoder":{"codec":"h264"}}}}"#)?
+    let loaded = saved_collection(legacy_doc, "collection")?
+    assert loaded.sources.len() == 2
+}
+
+priv layer FreezeAliasSpy(seen: std.sync.Shared<std.sync.Mutex<Vec<(u16, u16)>>>): Surfaces needs { Surfaces } {
+    fn alias_external(dst: frame.Token, _src: frame.Token) fails { SurfaceError } {
+        seen.with_mutex { mut v => v.push((dst.bank(), dst.slot())) }
+    }
+    ..
+}
+
+test "N1: freeze skips frameless clips and never collides frame and fade_frame banks past 128 clips" {
+    let seen = std.sync.Shared.new_mutex(Vec.new<(u16, u16)>())
+    defer std.sync.Shared.release_mutex(move seen)
+    let surf = frame.SurfaceDesc {
+        token: frame.Token.new(19000, 0, 1), width: 64, height: 64,
+        format: .Bgra8, color: frame.ColorInfo.bt709(), pts: 0, duration: 1, epoch: 1,
+        flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false },
+    }
+    let clips: Vec<Clip> = []
+    for k in 0u64..150 {
+        clips.push(Clip { id: "off-$k", offline: true, restart: false, audio: false, sound_only: false })
+    }
+    for k in 0u64..140 {
+        clips.push(Clip {
+            id: "pic-$k", restart: false, audio: false, sound_only: false,
+            frame: .Some(surf.clone()), fade_frame: if k < 16 { .Some(surf.clone()) } else { .None },
+        })
+    }
+    let pinned: Vec<Clip> = []
+    provide { Surfaces.Disabled, FreezeAliasSpy(seen) } {
+        let failed = freeze(mut pinned, clips, 19100)
+        assert failed.is_empty()
+    }
+    seen.with_mutex { v =>
+        assert v.len() == 156
+        let uniq = std.BTreeSet.new<u32>()
+        for (bk, sl) in v {
+            assert bk >= 19100u16 && bk < TRANSITION_CANVAS_BANK && sl < 64u16
+            let key = (bk.to_u32() << 16) | sl.to_u32()
+            assert uniq.insert(key)
+        }
+        // 150 offline clips consumed 0 slots, so 156 surfaces fit in banks 19100..19102.
+        assert v[0] == (19100u16, 0u16) && v[155].0 == 19102u16
+    }
+
+    // Vacant slot reuse for invalid/excess entries.
+    let pool: Vec<Clip> = [
+        Clip { id: "", offline: true, restart: false, audio: false, sound_only: false },
+        Clip { id: "keep", restart: false, audio: false, sound_only: false },
+    ]
+    playlist_store_clip(mut pool, .None, Clip { id: "excess", offline: true, restart: false, audio: false, sound_only: false })
+    assert pool.len() == 2 && pool[0].id == "excess"
+}
+test "N2, N3, N8: media_path normalization, no trim, doctor blank entry, and multi-file helpers" {
+    let cfg = media_settings("linux", "/home/u/", "/work/show/")
+    assert media_path("~/clips/./a.mp4", cfg) == "/home/u/clips/a.mp4"
+    assert media_path("./intro.mp4", cfg) == "/work/show/intro.mp4"
+    assert media_path("/abs//b.mp4", cfg) == "/abs/b.mp4"
+    assert media_path("/approved/a.mp4 ", cfg) == "/approved/a.mp4 "
+    assert media_path("../escape.mp4", cfg).is_empty()
+    assert media_path("/abs/../escape.mp4", cfg).is_empty()
+    assert media_path("   ", cfg).is_empty()
+    let root_cfg = media_settings("linux", "/", "/")
+    assert media_path("~/a.mp4", root_cfg) == "/a.mp4"
+    assert media_path("b.mp4", root_cfg) == "/b.mp4"
+    let win_cfg = media_settings("windows", "C:\\Users\\U\\", "C:\\Show\\")
+    assert media_path(".\\Intro.MP4", win_cfg) == "C:\\Show\\Intro.MP4"
+    assert media_path("~\\Clips\\A.mp4", win_cfg) == "C:\\Users\\U\\Clips\\A.mp4"
+    assert playlist_surface_slot(0, 0) == 0 && playlist_surface_slot(0, 40) == 32
+    assert playlist_surface_slot(31, 31) == 31 && playlist_surface_slot(31, 71) == 63
+
+    // N8: source_has_video and is_audio_only_source check all playlist entries.
+    let mixed_row = isocast.proto.parse_json(r#"{"id":"m","kind":"media","files":["/a.wav","/b.mp4"]}"#)?
+    let aud_row = isocast.proto.parse_json(r#"{"id":"a","kind":"media","files":["/a.wav","/b.m4a"]}"#)?
+    let dummy_s = isocast.proto.parse_setup(r#"{"sources":[{"id":"m","kind":"media","files":["/a.wav","/b.mp4"]},{"id":"a","kind":"media","files":["/a.wav","/b.m4a"]}]}"#)?
+    assert source_has_video(dummy_s.sources[0], mixed_row) && !is_audio_only_source(mixed_row)
+    assert !source_has_video(dummy_s.sources[1], aud_row) && is_audio_only_source(aud_row)
+
+    // N3: doctor flags an empty "" entry in files instead of reporting ok.
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, mediaio.Sim, Host.Disabled, secrets.Secrets.Disabled } {
+        std.sys.write_text("/ok.mp4", "x")?
+        let s = migrated_cover_test_server(
+            r#"{"version":1,"name":"D","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"pl","kind":"media","files":["/ok.mp4","","/missing.mp4"]}],"scenes":[{"id":"main","items":[{"source":"pl"}]}],"recording":{"folder":"/r","program":{"encoder":{"codec":"h264"}}}}"#,
+            Paths { os: "linux", dir: "/state", setup: "/state/live.json", cover: "/state.cover.json" },
+        )?
+        let doc = build_doctor_reply(mut s, isocast.proto.object([]), isocast.proto.object([("checks", isocast.proto.array([]))]))
+        let checks = isocast.proto.items(isocast.proto.get(doc, "checks"))
+        assert checks.any { c => isocast.proto.text(c, "name", "") == "source: pl" && isocast.proto.text(c, "status", "") == "problem" && isocast.proto.text(c, "detail", "").contains("empty") }
+    }
+}
+
+test "mixed video and audio-only playlist holds last picture (frozen) during audio track and resumes video" {
+    let raw = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},
+        "sources":[{"id":"mix","kind":"media","files":["/v1.mp4","/a1.wav","/v2.mp4"],"loop":false}],
+        "scenes":[{"id":"main","items":[{"source":"mix"}]}],
+        "recording":{"program":{"audio":["mix"]}}}"#
+    let setup = isocast.proto.parse_setup(raw)?
+    let st = std.sync.Shared.new_mutex(MockPlaylistState {})
+    defer std.sync.Shared.release_mutex(move st)
+    st.with_mutex { mut s =>
+        s.catalog.insert("/v1.mp4", MockClipMeta { has_video: true, has_audio: false, length: 16000, width: 101, height: 101 })
+        s.catalog.insert("/a1.wav", MockClipMeta { has_video: false, has_audio: true, length: 16000, tag_val: 0.6f32 })
+        s.catalog.insert("/v2.mp4", MockClipMeta { has_video: true, has_audio: false, length: 16000, width: 202, height: 202 })
+    }
+    provide { Host.Disabled, MockPlaylistHost(st), std.sys.MemFs } {
+        std.sys.Fs.write("/v1.mp4", b"v1".to_vec())?
+        std.sys.Fs.write("/a1.wav", b"a1".to_vec())?
+        std.sys.Fs.write("/v2.mp4", b"v2".to_vec())?
+        let pending = ImageNotices {}
+        let clips = open_clips(setup, media_settings("linux", "", ""), mut pending, [], Atomic.new(false))
+        let d = Demand { scene: 0 }
+        let widths: Vec<u32> = []
+        let audio_flags: Vec<bool> = []
+        for tick in 0u64..40 {
+            st.with_mutex { mut s => s.now += mediatime.TICKS_PER_SEC / 30 }
+            playlist_advance(mut clips, tick, 30, 1, tick.to_i64(), 1, setup, d, mut pending)
+            if clips[0].frame is .Some(f) { widths.push(f.width) } else { widths.push(0) }
+            audio_flags.push(clips[0].audio)
+        }
+        assert widths[0] == 101 && widths[9] == 101 && !audio_flags[0]
+        assert widths[10] == 101 && widths[15] == 101 && audio_flags[15]
+        assert widths[22] == 202 && widths[35] == 202 && !audio_flags[22]
+        // S6: v1's decoder was released via clip_hold while a1.wav played.
+        assert st.with_mutex { s => s.holds.contains(0u32) }
+        assert pending.changes.is_empty()
+    }
+}
+
+test "sub-frame looping playlist stops and sample-accurate audio handoff handles negative offset" {
+    let raw = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},
+        "sources":[{"id":"tiny","kind":"media","files":["/t1.wav","/t2.wav"],"loop":true}],
+        "scenes":[{"id":"main","items":[{"source":"tiny"}]}],
+        "recording":{"program":{"audio":["tiny"]}}}"#
+    let setup = isocast.proto.parse_setup(raw)?
+    let st = std.sync.Shared.new_mutex(MockPlaylistState {})
+    defer std.sync.Shared.release_mutex(move st)
+    st.with_mutex { mut s =>
+        s.catalog.insert("/t1.wav", MockClipMeta { has_video: false, has_audio: true, length: 10, tag_val: 0.25f32 })
+        s.catalog.insert("/t2.wav", MockClipMeta { has_video: false, has_audio: true, length: 10, tag_val: 0.75f32 })
+    }
+    provide { Host.Disabled, MockPlaylistHost(st), std.sys.MemFs } {
+        std.sys.Fs.write("/t1.wav", b"1".to_vec())?
+        std.sys.Fs.write("/t2.wav", b"2".to_vec())?
+        let pending = ImageNotices {}
+        let clips = open_clips(setup, media_settings("linux", "", ""), mut pending, [], Atomic.new(false))
+        for tick in 0u64..10 {
+            st.with_mutex { mut s => s.now += mediatime.TICKS_PER_SEC / 30 }
+            playlist_advance(mut clips, tick, 30, 1, tick.to_i64(), 1, setup, Demand { scene: 0 }, mut pending)
+        }
+        assert clips[0].playlist is .Some(pl) && pl.finished
+
+        st.with_mutex { mut s =>
+            s.catalog.insert("/old.wav", MockClipMeta { has_video: false, has_audio: true, length: 72000, tag_val: 0.25f32 })
+            s.catalog.insert("/new.wav", MockClipMeta { has_video: false, has_audio: true, length: 72000, tag_val: 0.75f32 })
+        }
+        assert Host.clip_open(0u32, "/old.wav", 1.0, false, true)
+        assert Host.clip_open(40u32, "/new.wav", 1.0, false, true)
+        let ctl = Sound {}
+        let early = sample_media_handoff(.Some(40u32), 72000, .Some(0u32), 0, 72000, ctl, 62400)
+        assert early.samples[0] == 0.25f32 && early.samples[127] == 0.25f32
+        let straddle = sample_media_handoff(.Some(40u32), 72000, .Some(0u32), 0, 72000, ctl, 71936)
+        assert straddle.samples[0] == 0.25f32 && straddle.samples[63] == 0.25f32
+        assert straddle.samples[64] == 0.75f32 && straddle.samples[127] == 0.75f32
+        assert straddle.samples[128 + 63] == 0.25f32 && straddle.samples[128 + 64] == 0.75f32
+        let late = sample_media_handoff(.Some(40u32), 72000, .Some(0u32), 0, 72000, ctl, 72064)
+        assert late.samples[0] == 0.75f32 && late.samples[127] == 0.75f32
+        // Negative offset: start=71900, offset=-200 -> t0=72100 >= began=72000 reads new_clip, not silence.
+        let neg = sample_media_handoff(.Some(40u32), 72000, .Some(0u32), 0, 72000, Sound { offset: -200 }, 71900)
+        assert neg.samples[0] == 0.75f32
+    }
+}
+
+test "restart_on_activate false keeps playlist advancing while off air and N4 retries reappearing files" {
+    let raw = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},
+        "sources":[{"id":"bg","kind":"media","files":["/a.mp4","/b.mp4"],"loop":true,"restart_on_activate":false}],
+        "scenes":[{"id":"off","items":[]},{"id":"on","items":[{"source":"bg"}]}],
+        "recording":{"program":{"audio":["bg"]}}}"#
+    let setup = isocast.proto.parse_setup(raw)?
+    let st = std.sync.Shared.new_mutex(MockPlaylistState {})
+    defer std.sync.Shared.release_mutex(move st)
+    st.with_mutex { mut s =>
+        s.catalog.insert("/a.mp4", MockClipMeta { length: 16000, width: 111, height: 111 })
+        s.catalog.insert("/b.mp4", MockClipMeta { length: 16000, width: 222, height: 222 })
+    }
+    provide { Host.Disabled, MockPlaylistHost(st), std.sys.MemFs } {
+        std.sys.Fs.write("/a.mp4", b"a".to_vec())?
+        let pending = ImageNotices {}
+        let clips = open_clips(setup, media_settings("linux", "", ""), mut pending, [], Atomic.new(false))
+        assert !clips[0].restart
+        let dm = Demand {}
+        sound_controls(mut dm, isocast.control.Controller.new(setup), [])
+        assert dm.sounds[0].active
+        // Initially /b.mp4 is missing -> skipped with warning, wraps to /a.mp4.
+        for tick in 0u64..12 {
+            st.with_mutex { mut s => s.now += mediatime.TICKS_PER_SEC / 30 }
+            playlist_advance(mut clips, tick, 30, 1, tick.to_i64(), 1, setup, Demand { scene: 0 }, mut pending)
+        }
+        assert pending.warnings.any { w => w.contains("/b.mp4") }
+        assert clips[0].frame is .Some(f0) && f0.width == 111
+        // /b.mp4 appears after retry backoff (5 s) -> retried and played automatically!
+        std.sys.Fs.write("/b.mp4", b"b".to_vec())?
+        st.with_mutex { mut s => s.now += PLAYLIST_FAIL_RETRY_MIN + mediatime.TICKS_PER_SEC }
+        for tick in 12u64..22 {
+            st.with_mutex { mut s => s.now += mediatime.TICKS_PER_SEC / 30 }
+            playlist_advance(mut clips, tick, 30, 1, tick.to_i64(), 1, setup, Demand { scene: 0 }, mut pending)
+        }
+        assert clips[0].frame is .Some(f1) && f1.width == 222
+    }
+}
+
+test "playlist path authorization checks every file in multi-file media sources" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, mediaio.Sim, Host.Disabled, secrets.Secrets.Disabled } {
+        std.sys.Fs.make_dir_all("/approved")?
+        std.sys.Fs.make_dir_all("/secret")?
+        std.sys.write_text("/approved/a.mp4", "a")?
+        std.sys.write_text("/approved/b.mp4", "b")?
+        std.sys.write_text("/secret/c.mp4", "c")?
+        let base_json = r#"{"version":1,"name":"S","canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"pl","kind":"media","files":["/approved/a.mp4"]}],
+            "scenes":[{"id":"main","items":[{"source":"pl"}]}],
+            "recording":{"folder":"/recs","program":{"encoder":{"codec":"h264"}}}}"#
+        let s = migrated_cover_test_server(base_json, Paths { os: "linux", dir: "/state", setup: "/state/live.json", cover: "/state.cover.json" })?
+        s.book.roots.set(["/approved"])?
+        let mcp = isocast.proto.Caller.LocalMcp { client: "agent" }
+
+        let ok_doc = isocast.proto.parse_json(r#"{"version":1,"name":"S","canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"pl","kind":"media","files":["/approved/a.mp4","/approved/b.mp4"]}],
+            "scenes":[{"id":"main","items":[{"source":"pl"}]}],
+            "recording":{"folder":"/recs","program":{"encoder":{"codec":"h264"}}}}"#)?
+        let lim_ok = isocast.proto.InstallLimits {}
+        collect_limits(s, mcp, s.ctl.setup.raw, ok_doc, true, mut lim_ok)?
+        assert lim_ok.files == ["/approved/b.mp4"]
+
+        let bad_doc = isocast.proto.parse_json(r#"{"version":1,"name":"S","canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"pl","kind":"media","files":["/approved/a.mp4","/approved/b.mp4","/secret/c.mp4"]}],
+            "scenes":[{"id":"main","items":[{"source":"pl"}]}],
+            "recording":{"folder":"/recs","program":{"encoder":{"codec":"h264"}}}}"#)?
+        let lim_bad = isocast.proto.InstallLimits {}
+        assert (try collect_limits(s, mcp, s.ctl.setup.raw, bad_doc, true, mut lim_bad)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+
+        let trav_doc = isocast.proto.parse_json(r#"{"version":1,"name":"S","canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"pl","kind":"media","files":["/approved/a.mp4","/approved/../secret/c.mp4"]}],
+            "scenes":[{"id":"main","items":[{"source":"pl"}]}],
+            "recording":{"folder":"/recs","program":{"encoder":{"codec":"h264"}}}}"#)?
+        let lim_trav = isocast.proto.InstallLimits {}
+        assert (try collect_limits(s, mcp, s.ctl.setup.raw, trav_doc, true, mut lim_trav)) is .Err(e2) && e2.code == isocast.proto.NOT_PERMITTED
+    }
+}
+
+test "R2-1: closing a native clip slot clears clip.frame on re-cue, hold drop, and decode error" {
+    let st = std.sync.Shared.new_mutex(MockPlaylistState {})
+    defer std.sync.Shared.release_mutex(move st)
+    st.with_mutex { mut s =>
+        s.catalog.insert("/a.mp4", MockClipMeta { length: 48000, width: 100, height: 100, polls_needed: 2 })
+        s.catalog.insert("/err.mp4", MockClipMeta { length: 48000, width: 120, height: 120, frame_fail_after: 2, frame_fail_code: 0 })
+        s.catalog.insert("/b.mp4", MockClipMeta { length: 48000, width: 200, height: 200, polls_needed: 2 })
+        s.catalog.insert("/w.wav", MockClipMeta { has_video: false, has_audio: true, length: 48000 })
+        s.catalog.insert("/v.mp4", MockClipMeta { has_video: true, has_audio: false, length: 16000, width: 150, height: 150 })
+    }
+    provide { Host.Disabled, MockPlaylistHost(st), std.sys.MemFs } {
+        for p in ["/a.mp4", "/err.mp4", "/b.mp4", "/w.wav", "/v.mp4"] {
+            std.sys.Fs.write(p, b"x".to_vec())?
+        }
+        // 1. Single-file non-looping clip: A -> B (re-cues, closing slot 0) -> A while still opening.
+        let s1 = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"m","kind":"media","files":["/a.mp4"],"loop":false}],
+            "scenes":[{"id":"a","items":[{"source":"m"}]},{"id":"b","items":[]}]}"#)?
+        let p1 = ImageNotices {}
+        let c1 = open_clips(s1, media_settings("linux", "", ""), mut p1, [], Atomic.new(false))
+        for tick in 0u64..3 {
+            st.with_mutex { mut s => s.now += mediatime.TICKS_PER_SEC / 30 }
+            playlist_advance(mut c1, tick, 30, 1, tick.to_i64(), 1, s1, Demand { scene: 0 }, mut p1)
+        }
+        assert c1[0].frame is .Some(f0) && f0.width == 100
+        // Cut to B: slot 0 is closed to re-cue; clip.frame must be cleared immediately.
+        st.with_mutex { mut s => s.now += mediatime.TICKS_PER_SEC / 30 }
+        playlist_advance(mut c1, 3, 30, 1, 3, 1, s1, Demand { scene: 1 }, mut p1)
+        assert c1[0].opening && c1[0].frame.is_none()
+        // Cut back to A while still opening (poll 2 of 2): still no dangling token.
+        st.with_mutex { mut s => s.now += mediatime.TICKS_PER_SEC / 30 }
+        playlist_advance(mut c1, 4, 30, 1, 4, 1, s1, Demand { scene: 0 }, mut p1)
+        assert c1[0].opening && c1[0].frame.is_none()
+        // Next tick finishes opening and binds a fresh frame.
+        st.with_mutex { mut s => s.now += mediatime.TICKS_PER_SEC / 30 }
+        playlist_advance(mut c1, 5, 30, 1, 5, 1, s1, Demand { scene: 0 }, mut p1)
+        assert !c1[0].opening && c1[0].frame is .Some(f1) && f1.width == 100
+
+        // 2. Multi-file mid-stream decode error clears clip.frame even though ever_opened is true.
+        let s2 = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"pl","kind":"media","files":["/err.mp4","/b.mp4"],"loop":false}],
+            "scenes":[{"id":"a","items":[{"source":"pl"}]}]}"#)?
+        st.with_mutex { mut s => s.slots.clear(); s.now += mediatime.TICKS_PER_SEC * 2 }
+        let p2 = ImageNotices {}
+        let c2 = open_clips(s2, media_settings("linux", "", ""), mut p2, [], Atomic.new(false))
+        playlist_advance(mut c2, 0, 30, 1, 0, 1, s2, Demand { scene: 0 }, mut p2)
+        playlist_advance(mut c2, 1, 30, 1, 1, 1, s2, Demand { scene: 0 }, mut p2)
+        assert c2[0].frame is .Some(fe) && fe.width == 120
+        playlist_advance(mut c2, 2, 30, 1, 2, 1, s2, Demand { scene: 0 }, mut p2)
+        assert c2[0].opening && c2[0].frame.is_none()
+        for tick in 3u64..6 {
+            playlist_advance(mut c2, tick, 30, 1, tick.to_i64(), 1, s2, Demand { scene: 0 }, mut p2)
+        }
+        assert !c2[0].opening && c2[0].frame is .Some(fb) && fb.width == 200
+
+        // 3. Going off air while hold_slot is active clears clip.frame.
+        let s3 = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"mx","kind":"media","files":["/v.mp4","/w.wav"],"loop":false}],
+            "scenes":[{"id":"a","items":[{"source":"mx"}]},{"id":"b","items":[]}]}"#)?
+        st.with_mutex { mut s => s.slots.clear(); s.now += mediatime.TICKS_PER_SEC * 2 }
+        let p3 = ImageNotices {}
+        let c3 = open_clips(s3, media_settings("linux", "", ""), mut p3, [], Atomic.new(false))
+        for tick in 0u64..12 {
+            playlist_advance(mut c3, tick, 30, 1, tick.to_i64(), 1, s3, Demand { scene: 0 }, mut p3)
+        }
+        assert c3[0].playlist is .Some(pm) && pm.hold_slot.is_some() && c3[0].frame.is_some()
+        // Exhaust off-air open budget so re-cue does not immediately re-prime; hold_slot close must clear frame.
+        p3.media_budget = PlaylistBudget { win_init: true, win_start: st.with_mutex { s => s.now }, win_count: PLAYLIST_OFF_AIR_OPENS_PER_WINDOW }
+        playlist_advance(mut c3, 12, 30, 1, 12, 1, s3, Demand { scene: 1 }, mut p3)
+        assert c3[0].frame.is_none()
+    }
+}
+
+test "R2-2: 512 MiB cap opens on-air first, evicts off-air on scene switch, drops hold_slot, and handles off-air w==6" {
+    let st = std.sync.Shared.new_mutex(MockPlaylistState { mem_limit: 512 })
+    defer std.sync.Shared.release_mutex(move st)
+    st.with_mutex { mut s =>
+        s.catalog.insert("/uhd.mp4", MockClipMeta { length: 48000, width: 3840, height: 2160, mem_bytes: 63 })
+        s.catalog.insert("/hd.mp4", MockClipMeta { length: 48000, width: 1920, height: 1080, mem_bytes: 16 })
+    }
+    provide { Host.Disabled, MockPlaylistHost(st), std.sys.MemFs } {
+        std.sys.Fs.write("/uhd.mp4", b"u".to_vec())?
+        std.sys.Fs.write("/hd.mp4", b"h".to_vec())?
+
+        // 1. 9 x 4K (63 MiB each, 8 fit in 512), active_scene = s8: m8 opens first; m7 is capped, then recovers on switch to s7.
+        let srcs: Vec<std.json.Value> = []
+        let scs: Vec<std.json.Value> = []
+        for k in 0u64..9 {
+            srcs.push(isocast.proto.object([
+                ("id", isocast.proto.string("m$k")),
+                ("kind", isocast.proto.string("media")),
+                ("files", isocast.proto.array([isocast.proto.string("/uhd.mp4")])),
+            ]))
+            scs.push(isocast.proto.object([
+                ("id", isocast.proto.string("s$k")),
+                ("items", isocast.proto.array([isocast.proto.object([("source", isocast.proto.string("m$k"))])])),
+            ]))
+        }
+        let setup = isocast.proto.from_setup(isocast.proto.object([
+            ("version", isocast.proto.value(1u64)),
+            ("canvas", isocast.proto.object([("width", isocast.proto.value(320u32)), ("height", isocast.proto.value(180u32)), ("fps", isocast.proto.value(30u32))])),
+            ("sources", isocast.proto.array(srcs)),
+            ("scenes", isocast.proto.array(scs)),
+            ("active_scene", isocast.proto.string("s8")),
+        ]))?
+        let pending = ImageNotices {}
+        let clips = open_clips(setup, media_settings("linux", "", ""), mut pending, [], Atomic.new(false))
+        let i8 = clips.find_index { c => c.id == "m8" } ?? { assert false; return }
+        let i7 = clips.find_index { c => c.id == "m7" } ?? { assert false; return }
+        assert !clips[i8].offline && !clips[i8].opening
+        assert clips[i7].offline && clips[i7].offline_code == MEDIA_MEMORY_LIMIT
+
+        // Switch to s7: m7 evicts an off-air 4K clip, reclaims a slot, and opens cleanly.
+        for tick in 0u64..8 {
+            st.with_mutex { mut s => s.now += mediatime.TICKS_PER_SEC / 20 }
+            playlist_advance(mut clips, tick, 30, 1, tick.to_i64(), 1, setup, Demand { scene: 7 }, mut pending)
+        }
+        assert !clips[i7].offline && !clips[i7].opening && clips[i7].frame is .Some(f7) && f7.width == 3840
+        assert pending.changes.get_cloned("m7") == .Some(0u32)
+
+        // 2. Re-cueing a frozen clip when hold_slot (8) + new_slot (16) > mem_limit (16) drops hold_slot and succeeds.
+        st.with_mutex { mut s => s.slots.clear(); s.mem_used = 0; s.mem_limit = 16; s.now += mediatime.TICKS_PER_SEC * 2 }
+        let hd_s = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"h","kind":"media","files":["/hd.mp4"]}],
+            "scenes":[{"id":"off","items":[]},{"id":"on","items":[{"source":"h"}]}]}"#)?
+        let ph = ImageNotices {}
+        let ch = open_clips(hd_s, media_settings("linux", "", ""), mut ph, [], Atomic.new(false))
+        playlist_advance(mut ch, 0, 30, 1, 0, 1, hd_s, Demand { scene: 0 }, mut ph)
+        assert ch[0].frame.is_some()
+        // Simulate frozen off-air park (holds 8 of 16 MiB).
+        if ch[0].playlist.take() is .Some(hpl) {
+            Host.clip_hold(hpl.active_slot)
+            hpl.active_frozen = true
+            hpl.need_recue = true
+            ch[0].playlist = .Some(hpl)
+        }
+        assert st.with_mutex { s => s.mem_used } == 8
+        for tick in 1u64..5 {
+            st.with_mutex { mut s => s.now += mediatime.TICKS_PER_SEC / 30 }
+            playlist_advance(mut ch, tick, 30, 1, tick.to_i64(), 1, hd_s, Demand { scene: 1 }, mut ph)
+        }
+        assert !ch[0].offline && !ch[0].opening && ch[0].frame is .Some(fh) && fh.width == 1920
+
+        // 3. Off-air prime returning w == 6 closes active_slot, clears frame, and parks without thrashing.
+        st.with_mutex { mut s => s.slots.clear(); s.mem_used = 0; s.mem_limit = 0; s.frame_oom_once = true; s.now += mediatime.TICKS_PER_SEC * 2 }
+        let po = ImageNotices {}
+        let co = open_clips(hd_s, media_settings("linux", "", ""), mut po, [], Atomic.new(false))
+        let opens_before = st.with_mutex { s => s.opens.len() }
+        playlist_advance(mut co, 0, 30, 1, 0, 1, hd_s, Demand { scene: 0 }, mut po)
+        assert !co[0].offline && co[0].frame.is_none()
+        assert co[0].playlist is .Some(opl) && !opl.active_opened && opl.need_recue && opl.oom_parked
+        // Does not re-open while staying off air, but re-cues once switched on air.
+        st.with_mutex { mut s => s.now += mediatime.TICKS_PER_SEC * 2 }
+        playlist_advance(mut co, 1, 30, 1, 1, 1, hd_s, Demand { scene: 0 }, mut po)
+        assert st.with_mutex { s => s.opens.len() } == opens_before
+        playlist_advance(mut co, 2, 30, 1, 2, 1, hd_s, Demand { scene: 1 }, mut po)
+        assert !co[0].offline && !co[0].opening && co[0].frame.is_some()
+    }
+}
+
+test "R2-3: scene switch opens newly on-air clips before off-air re-cues and preserves first-second switch budget" {
+    let st = std.sync.Shared.new_mutex(MockPlaylistState {})
+    defer std.sync.Shared.release_mutex(move st)
+    st.with_mutex { mut s =>
+        s.catalog.insert("/a.mp4", MockClipMeta { length: 48000, width: 100, height: 100, polls_needed: 1 })
+        s.catalog.insert("/b.mp4", MockClipMeta { length: 48000, width: 200, height: 200, polls_needed: 1 })
+    }
+    provide { Host.Disabled, MockPlaylistHost(st), std.sys.MemFs } {
+        std.sys.Fs.write("/a.mp4", b"a".to_vec())?
+        std.sys.Fs.write("/b.mp4", b"b".to_vec())?
+
+        // 1. 10 clips in A (0..9), 10 clips in B (10..19): switching A -> B opens ONLY B clips, zero wasted A re-cues.
+        let srcs: Vec<std.json.Value> = []
+        let ia: Vec<std.json.Value> = []
+        let ib: Vec<std.json.Value> = []
+        for k in 0u64..10 {
+            srcs.push(isocast.proto.object([("id", isocast.proto.string("a$k")), ("kind", isocast.proto.string("media")),
+                ("files", isocast.proto.array([isocast.proto.string("/a.mp4")])), ("loop", isocast.proto.value(false))]))
+            ia.push(isocast.proto.object([("source", isocast.proto.string("a$k"))]))
+        }
+        for k in 0u64..10 {
+            srcs.push(isocast.proto.object([("id", isocast.proto.string("b$k")), ("kind", isocast.proto.string("media")),
+                ("files", isocast.proto.array([isocast.proto.string("/b.mp4")])), ("loop", isocast.proto.value(false))]))
+            ib.push(isocast.proto.object([("source", isocast.proto.string("b$k"))]))
+        }
+        let setup = isocast.proto.from_setup(isocast.proto.object([
+            ("version", isocast.proto.value(1u64)),
+            ("canvas", isocast.proto.object([("width", isocast.proto.value(320u32)), ("height", isocast.proto.value(180u32)), ("fps", isocast.proto.value(30u32))])),
+            ("sources", isocast.proto.array(srcs)),
+            ("scenes", isocast.proto.array([
+                isocast.proto.object([("id", isocast.proto.string("A")), ("items", isocast.proto.array(ia))]),
+                isocast.proto.object([("id", isocast.proto.string("B")), ("items", isocast.proto.array(ib))]),
+            ])),
+        ]))?
+        let pending = ImageNotices {}
+        let clips = open_clips(setup, media_settings("linux", "", ""), mut pending, [], Atomic.new(false))
+        // Play A for 2 ticks so a0..a9 have played_slots > 0 and b0..b9 are frozen off air.
+        for tick in 0u64..2 {
+            st.with_mutex { mut s => s.now += mediatime.TICKS_PER_SEC / 30 }
+            playlist_advance(mut clips, tick, 30, 1, tick.to_i64(), 1, setup, Demand { scene: 0 }, mut pending)
+        }
+        st.with_mutex { mut s => s.opens.clear(); s.now += mediatime.TICKS_PER_SEC * 2 }
+        // Tick 2: switch A -> B. All 8 opening slots go to /b.mp4; zero /a.mp4 opens.
+        playlist_advance(mut clips, 2, 30, 1, 2, 1, setup, Demand { scene: 1 }, mut pending)
+        st.with_mutex { s =>
+            assert s.opens.len() == PLAYLIST_MAX_OPENING_GLOBAL
+            assert s.opens.all { o => o.1 == "/b.mp4" }
+        }
+        // Ticks 3..5: remaining 2 B clips open and all 10 B clips finish with zero /a.mp4 opens.
+        for tick in 3u64..6 {
+            st.with_mutex { mut s => s.now += mediatime.TICKS_PER_SEC / 30 }
+            playlist_advance(mut clips, tick, 30, 1, tick.to_i64(), 1, setup, Demand { scene: 1 }, mut pending)
+        }
+        st.with_mutex { s =>
+            assert s.opens.len() == 10
+            assert s.opens.all { o => o.1 == "/b.mp4" }
+        }
+
+        // 2. 32-clip setup (16 in A, 16 in B) switched to B within the first second opens all 16 B clips immediately.
+        let s32: Vec<std.json.Value> = []
+        let a16: Vec<std.json.Value> = []
+        let b16: Vec<std.json.Value> = []
+        for k in 0u64..16 {
+            s32.push(isocast.proto.object([("id", isocast.proto.string("a$k")), ("kind", isocast.proto.string("media")),
+                ("files", isocast.proto.array([isocast.proto.string("/a.mp4")]))]))
+            a16.push(isocast.proto.object([("source", isocast.proto.string("a$k"))]))
+        }
+        for k in 0u64..16 {
+            s32.push(isocast.proto.object([("id", isocast.proto.string("b$k")), ("kind", isocast.proto.string("media")),
+                ("files", isocast.proto.array([isocast.proto.string("/b.mp4")]))]))
+            b16.push(isocast.proto.object([("source", isocast.proto.string("b$k"))]))
+        }
+        let setup32 = isocast.proto.from_setup(isocast.proto.object([
+            ("version", isocast.proto.value(1u64)),
+            ("canvas", isocast.proto.object([("width", isocast.proto.value(320u32)), ("height", isocast.proto.value(180u32)), ("fps", isocast.proto.value(30u32))])),
+            ("sources", isocast.proto.array(s32)),
+            ("scenes", isocast.proto.array([
+                isocast.proto.object([("id", isocast.proto.string("A")), ("items", isocast.proto.array(a16))]),
+                isocast.proto.object([("id", isocast.proto.string("B")), ("items", isocast.proto.array(b16))]),
+            ])),
+        ]))?
+        st.with_mutex { mut s => s.slots.clear(); s.opens.clear(); s.now += mediatime.TICKS_PER_SEC * 2 }
+        let t_start = st.with_mutex { s => s.now }
+        let p32 = ImageNotices {}
+        let c32 = open_clips(setup32, media_settings("linux", "", ""), mut p32, [], Atomic.new(false))
+        playlist_advance(mut c32, 0, 30, 1, 0, 1, setup32, Demand { scene: 0 }, mut p32)
+        for tick in 1u64..6 {
+            st.with_mutex { mut s => s.now += mediatime.TICKS_PER_SEC / 30 }
+            playlist_advance(mut c32, tick, 30, 1, tick.to_i64(), 1, setup32, Demand { scene: 1 }, mut p32)
+        }
+        assert st.with_mutex { s => s.now } - t_start < mediatime.TICKS_PER_SEC
+        for c in c32 {
+            if c.id.starts_with("b") {
+                assert !c.opening && !c.offline && c.playlist is .Some(bp) && !bp.active_frozen && !bp.need_recue
+            }
+        }
+    }
+}
+
+priv struct ClipFrameSpyState {
+    calls: Vec<(u64, u64, u32)> = [],
+    rewinding: bool = false,
+}
+
+priv layer ClipFrameSpy(state: std.sync.Shared<std.sync.Mutex<ClipFrameSpyState>>): Host needs { Host } {
+    fn clip_frame(_i: u32, token: u64, slot: u64, fps: u32, mut width: u32, mut height: u32) -> bool {
+        let busy = false
+        state.with_mutex { mut st =>
+            st.calls.push((token, slot, fps))
+            busy = st.rewinding
+        }
+        if token == 0 && fps == 0 {
+            width = 0u32
+            height = 0u32
+            return true
+        }
+        if busy {
+            width = 3u32
+            height = 0u32
+            return false
+        }
+        width = 320u32
+        height = 180u32
+        true
+    }
+    ..
+}
+
+test "restart_on_activate clips park at 0 off air, play through outgoing fade, and clear frame while rewinding" {
+    let setup = isocast.proto.parse_setup(r##"{
+        "version": 1,
+        "canvas": {"width": 320, "height": 180, "fps": 30},
+        "sources": [
+            {"id": "a", "kind": "media", "files": ["/a.mov"], "loop": true},
+            {"id": "b", "kind": "media", "files": ["/b.mov"], "loop": true, "restart_on_activate": true},
+            {"id": "m", "kind": "media", "files": ["/m.mov"], "loop": true, "restart_on_activate": true},
+            {"id": "fill", "kind": "color", "color": "#ffffff", "filters": [{"kind": "source_mask", "mask_source": "m"}]}
+        ],
+        "scenes": [
+            {"id": "sa", "items": [{"source": "a"}, {"source": "fill"}]},
+            {"id": "sb", "items": [{"source": "b"}]},
+            {"id": "flex", "items": [{"children": [{"source": "b"}]}]},
+            {"id": "hidden", "items": [{"visible": false, "children": [{"source": "b"}]}]}
+        ],
+        "cover": {"scene": "sb"}
+    }"##)?
+    assert media_on_air_sources(setup, Demand { scene: 0 }, .None).contains("m")
+    assert !media_on_air_sources(setup, Demand { scene: 0 }, .None).contains("b")
+    assert media_on_air_sources(setup, Demand { scene: 2 }, .None).contains("b")
+    assert !media_on_air_sources(setup, Demand { scene: 3 }, .None).contains("b")
+    assert media_on_air_sources(setup, Demand { scene: 0, covered: true }, .None).contains("b")
+    assert !media_on_air_sources(setup, Demand { scene: 0, covered: true }, .None).contains("m")
+
+    // Outgoing transition scene matches program_frame before it updates state.
+    let st = TransitionState { epoch: 1, has_shown: true, shown_scene: 1 }
+    let fade = Demand { epoch: 1, scene: 0, changed: 1000, duration_ticks: 500, tr: TransitionSpec { kind: TR_FADE } }
+    assert clip_outgoing_scene(st, fade, 1000) == .Some(1u64)
+    assert clip_outgoing_scene(st, fade, 1500).is_none()
+    let cut = Demand { epoch: 1, scene: 0, changed: 1000, tr: TransitionSpec { kind: TR_CUT } }
+    assert clip_outgoing_scene(st, cut, 1000).is_none()
+    let mid = TransitionState { epoch: 1, has_shown: true, was_active: true, shown_scene: 0, from_scene: 1, began: 1000 }
+    assert clip_outgoing_scene(mid, fade, 1200) == .Some(1u64)
+    let frozen = TransitionState {
+        epoch: 1, has_shown: true, was_active: true, shown_scene: 0, from_scene: 1, began: 1000, frozen_began: 1000,
+        before_desc: .Some(frame.SurfaceDesc { width: 320, height: 180, format: .Bgra8, color: frame.ColorInfo.bt709(),
+            token: frame.Token.new(19150, 0, 1), pts: 0, duration: 1, epoch: 1,
+            flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } }),
+    }
+    assert clip_outgoing_scene(frozen, fade, 1200).is_none()
+    let pend = Demand { epoch: 1, scene: 0, changed: 1000, tr: TransitionSpec { kind: TR_STINGER, probe_pending: true } }
+    assert clip_outgoing_scene(st, pend, 1000) == .Some(1u64)
+    assert clip_outgoing_scene(st, Demand { epoch: 1, scene: 0, covered: true, changed: 1000, duration_ticks: 500, tr: TransitionSpec { kind: TR_FADE } }, 1100).is_none()
+    assert clip_outgoing_scene(st, Demand { epoch: 1, scene: 0, moving: true, changed: 1000, duration_ticks: 500, tr: TransitionSpec { kind: TR_MOVE } }, 1100).is_none()
+
+    // Full advance_clips lifecycle for restart_on_activate looping clip b.
+    let spy = std.sync.Shared.new_mutex(ClipFrameSpyState {})
+    defer std.sync.Shared.release_mutex(move spy)
+    provide { Host.Disabled, ClipFrameSpy(spy), std.sys.MemFs } {
+        let pl = PlaylistState {
+            media_slot: 0, active_slot: 0, primary_used: true,
+            files: ["/b.mov"], raw_files: ["/b.mov"], failed: [false], retry_at: [0], fail_count: [0], warned: [false],
+            repeat: true, in_a_scene: true, has_any_video: true, restart_cfg: true,
+            active_opened: true, active_has_video: true, active_length: 48000, active_native_loop: true, ever_opened: true,
+        }
+        let clips: Vec<Clip> = [Clip { id: "b", restart: true, audio: false, sound_only: false, media_slot: 0, native_slot: 0, playlist: .Some(pl) }]
+        let pending = ImageNotices {}
+        let da = Demand { epoch: 1, scene: 0 }
+        let db = Demand { epoch: 1, scene: 1 }
+
+        // Off air at slots 0 and 10: primes frame 0 once and stays parked without advancing.
+        advance_clips(mut clips, 0, 30, 1, 0, 1, setup, da, .None, mut pending)
+        advance_clips(mut clips, 10, 30, 1, 0, 1, setup, da, .None, mut pending)
+        // Cut to b at slot 37, then 38.
+        advance_clips(mut clips, 37, 30, 1, 0, 1, setup, db, .None, mut pending)
+        advance_clips(mut clips, 38, 30, 1, 0, 1, setup, db, .None, mut pending)
+        // Fade b -> a at slot 39: keeps advancing (rel 2) and prefetches rewind (token 0, slot 1, fps 0).
+        advance_clips(mut clips, 39, 30, 1, 0, 1, setup, da, .Some(1u64), mut pending)
+        assert clips[0].frame.is_some()
+        // Fade ends at slot 40 while background rewind is still in flight: off-air bound
+        // token stays for ISO/preview within the same epoch, and clip stays online.
+        spy.with_mutex { mut s => s.rewinding = true }
+        advance_clips(mut clips, 40, 30, 1, 0, 1, setup, da, .None, mut pending)
+        assert clips[0].frame.is_some() && !clips[0].offline
+        // Immediate return to b at slot 41 while still rewinding: cleared on air (no stale frame).
+        advance_clips(mut clips, 41, 30, 1, 0, 1, setup, db, .None, mut pending)
+        assert clips[0].frame.is_none() && !clips[0].offline
+        // Rewind completes at slot 42.
+        spy.with_mutex { mut s => s.rewinding = false }
+        advance_clips(mut clips, 42, 30, 1, 0, 1, setup, db, .None, mut pending)
+        assert clips[0].frame.is_some() && !clips[0].offline
+        // Off-air rewind across an epoch boundary clears the old-epoch frame.
+        spy.with_mutex { mut s => s.rewinding = true }
+        advance_clips(mut clips, 43, 30, 2, 0, 1, setup, Demand { epoch: 2, scene: 0 }, .None, mut pending)
+        assert clips[0].frame.is_none() && !clips[0].offline
+
+        spy.with_mutex { s =>
+            // (slot, fps): prime 0/30, on 0/30, 1/30, fade 2/30, prefetch 1/0, off 0/30, on 0/30, 1/30, off 0/30.
+            assert s.calls.len() == 9
+            assert s.calls[0].1 == 0 && s.calls[0].2 == 30
+            assert s.calls[1].1 == 0 && s.calls[1].2 == 30
+            assert s.calls[2].1 == 1 && s.calls[2].2 == 30
+            assert s.calls[3].1 == 2 && s.calls[3].2 == 30
+            assert s.calls[4].0 == 0 && s.calls[4].1 == 1 && s.calls[4].2 == 0
+            assert s.calls[5].1 == 0 && s.calls[5].2 == 30
+            assert s.calls[6].1 == 0 && s.calls[6].2 == 30
+            assert s.calls[7].1 == 1 && s.calls[7].2 == 30
+            assert s.calls[8].1 == 0 && s.calls[8].2 == 30
+        }
+    }
+
+    // Extra canvases count as on air only when recorded, streamed, watched via a
+    // non-preview program feed or multiview tile, or sent to the virtual camera.
+    let multi = isocast.proto.parse_setup(r#"{
+        "version": 1,
+        "canvas": {"width": 320, "height": 180, "fps": 30},
+        "canvases": [
+            {"id": "audience", "width": 320, "height": 180, "fps": 30,
+             "recording": {"enabled": true}, "stream": {"enabled": true, "server": "rtmp://127.0.0.1/live"}}
+        ],
+        "sources": [
+            {"id": "a", "kind": "media", "files": ["/a.mov"], "loop": true},
+            {"id": "b", "kind": "media", "files": ["/b.mov"], "loop": true, "restart_on_activate": true}
+        ],
+        "scenes": [
+            {"id": "sa", "items": [{"source": "a"}], "audience": {"items": [{"source": "b"}]}}
+        ]
+    }"#)?
+    let aud = multi.canvases.find_index { c => c.id == "audience" } ?? 99
+    assert aud == 0
+    assert !media_on_air_sources(multi, Demand { scene: 0 }, .None).contains("b")
+    assert media_on_air_sources(multi, Demand { scene: 0, record: true }, .None).contains("b")
+    assert media_on_air_sources(multi, Demand { scene: 0, portrait: true }, .None).contains("b")
+    let d_feed = Demand { scene: 0 }
+    d_feed.feeds[0] = Feed { owner: 1, canvas: .Some(aud) }
+    assert media_on_air_sources(multi, d_feed, .None).contains("b")
+    d_feed.feeds[0] = Feed { owner: 1, canvas: .Some(aud), preview: true }
+    assert !media_on_air_sources(multi, d_feed, .None).contains("b")
+    d_feed.feeds[0] = Feed { owner: 1, canvas: .Some(aud), scene: .Some(0u64) }
+    assert !media_on_air_sources(multi, d_feed, .None).contains("b")
+    d_feed.feeds[0] = Feed { owner: 1, canvas: .Some(aud), source: .Some(0u64) }
+    assert !media_on_air_sources(multi, d_feed, .None).contains("b")
+    d_feed.feeds[0] = Feed { owner: 1, multiview: 1u8, mv_canvases: [aud.to_u8(), 255, 255, 255], mv_count: 1u8 }
+    assert media_on_air_sources(multi, d_feed, .None).contains("b")
+    let cam = CameraFeed { generation: 1, view: .Canvas }
+    let cname = b"audience"
+    for k in 0..cname.len() { cam.name[k] = cname[k] }
+    cam.len = cname.len()
+    assert media_on_air_sources(multi, Demand { scene: 0, camera_out: cam }, .None).contains("b")
+}

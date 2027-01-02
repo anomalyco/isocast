@@ -252,9 +252,8 @@ priv fn live_remix_with(mut local: Mixer, mut program: Mixer, mut air: Mixer, mu
 priv fn retained_slots(m: Mixer, next: isocast.proto.Setup, clips: Vec<Clip>) -> Vec<Option<u64>> {
     let raw = isocast.proto.items(isocast.proto.get(next.raw, "sources"))
     let rows: Vec<(str, str, str)> = []
-    for si in 0..next.sources.len() {
+    for si in isocast.proto.audio_slot_indices(next) {
         let s = next.sources[si]
-        if !sound_kind(s.kind) { continue }
         let sig = if si < raw.len() { source_input_sig(raw[si]) } else { "" }
         rows.push((s.id.clone(), s.kind.clone(), sig))
     }
@@ -265,9 +264,13 @@ priv fn retained_slots(m: Mixer, next: isocast.proto.Setup, clips: Vec<Clip>) ->
         if j >= 32 { continue }
         if !v.source_sig.is_empty() && rows[j].2 != v.source_sig { continue }
         let kind = rows[j].1
-        let usable = if v.clip is .Some(k) {
-            let n = k.to_u64()
-            kind == "media" && n < clips.len() && clips[n].id == v.name && !clips[n].offline && (clips[n].audio || clips[n].sound_only)
+        let usable = if v.media {
+            if kind != "media" { false }
+            else if (clips.find_index { c => !c.chat && !c.image && !c.bank_pic && !c.text_layer && c.id == v.name }) is .Some(ci) {
+                if clips[ci].offline { false }
+                else if v.clip is .Some(k) { clip_native_slot(clips[ci], ci) == k && (clips[ci].audio || clips[ci].sound_only) }
+                else { true }
+            } else { false }
         } else if v.external < 32 { kind == "browser" && web_slot(next, v.name) == v.external }
         else if v.external == 32 { kind == "srt" }
         else if v.live { live_sound(kind) } else { kind == "tone" }
@@ -452,7 +455,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
     let text_bank = TextBank {}
     defer { b.text_stop.store(true, .Release); close_texts(mut text_bank) }
     let saved_pages: Vec<PageSpec> = []
-    let clips = open_clips(setup, cfg, mut images, sides, b.halt)?
+    let clips = open_clips(setup, cfg, mut images, sides, b.halt)
     if full_mode {
         report_images(b, mut images)
         sync_pictures(mut pic_bank, b, setup, cfg, true)
@@ -567,7 +570,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
     let monitor_open = [false; 6]
     let monitor_spec = [Monitor {}; 6]
     let monitor_session = [0u64; 6]
-    let clip_anchors = [ClipAnchor {}, ClipAnchor {}, ClipAnchor {}, ClipAnchor {}, ClipAnchor {}, ClipAnchor {}, ClipAnchor {}, ClipAnchor {}]
+    let clip_anchors = new_clip_anchors()
     let voices = mixer_with(setup, clips, 0, vst2_filters)?
     let local = mixer_with(setup, clips, 0, vst2_filters)?
     let pub_feed = mixer_with(setup, clips, 0, vst2_filters)?
@@ -680,10 +683,19 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                 let sources_changed = isocast.proto.get(next.raw, "sources") != isocast.proto.get(setup.raw, "sources")
                 let inputs_changed = media_inputs(setup) != media_inputs(next)
                 let routes_changed = isocast.proto.get(isocast.proto.get(next.raw, "recording"), "program") !=
-                    isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "program")
+                    isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "program") ||
+                    isocast.proto.get(isocast.proto.get(next.raw, "recording"), "iso") !=
+                    isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "iso")
+                let scenes_changed = isocast.proto.get(next.raw, "scenes") != isocast.proto.get(setup.raw, "scenes") ||
+                    isocast.proto.get(next.raw, "cover") != isocast.proto.get(setup.raw, "cover") ||
+                    isocast.proto.get(next.raw, "vertical") != isocast.proto.get(setup.raw, "vertical") ||
+                    isocast.proto.get(next.raw, "canvases") != isocast.proto.get(setup.raw, "canvases")
                 let clips_changed = if inputs_changed || sources_changed || routes_changed || sides != next_sides {
-                    reconcile_clips(mut clips, next, mut images, next_sides)?
-                } else { false }
+                    reconcile_clips_with(mut clips, next, cfg, mut images, next_sides)
+                } else {
+                    if scenes_changed { playlist_refresh_placement(mut clips, next) }
+                    false
+                }
                 if full_mode {
                     report_images(b, mut images)
                     sync_pictures(mut pic_bank, b, next, cfg, false)
@@ -704,7 +716,12 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                         retained = []
                         wasm_remix_with(mut pub_feed, mut iso_feed, next, clips, vst2_filters)?
                         if refresh { Host.vst_close(6); restore_vst_latches(mut mix, mut air, mut clean, mut local, mut voices, latched) }
-                    } else { retained = retained_slots(mix, next, clips) }
+                    } else {
+                        retained = retained_slots(mix, next, clips)
+                        if clips_changed {
+                            sync_late_clips(mut clips, fps, mut local, mut mix, mut air, mut clean, mut voices, mut pub_feed, mut iso_feed)
+                        }
+                    }
                 }
                 if !old_priv.is_empty() {
                     clear_dropped_private_reach(b.wasm, old_priv, d, mut pub_feed, mut mix, mut air, mut clean, mut local, mut voices)

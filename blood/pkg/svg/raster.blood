@@ -1,0 +1,1668 @@
+/// Analytic anti-aliased scanline rasterizer (exact fixed-point signed-area
+/// prefix sum over an L1-resident single-row delta buffer with scanline-bucketed
+/// edge table, AVX2 8-wide SIMD span scanning/blending, and zero-allocation scratch).
+namespace svg
+
+priv const FP_SHIFT: u32 = 16
+priv const FP_ONE: i32 = 65536
+priv const FP_ONE_F: f32 = 65536.0f32
+priv const FP_TWO_MASK: i32 = 131071
+priv const EDGE_NONE: u32 = 0xFFFF_FFFF
+priv const MAX_CANVAS_DIM: u64 = 32768
+priv const MAX_CANVAS_BYTES: u64 = 256 * 1024 * 1024
+priv const MAX_RASTER_EDGES: u64 = 1_048_576
+// Building stops this far below `MAX_RASTER_EDGES`, so the chords that close a cut contour still fit.
+priv const RASTER_EDGE_RESERVE: u64 = 8
+// Curve subdivision steps one fill may take; later curves in that fill become straight chords.
+priv const MAX_FILL_CURVE_STEPS: u64 = 4_194_304
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    CanvasTooLarge { width: u64, height: u64 },
+    InvalidDimension,
+    /// Document exceeds the per-document XML limit (2,097,152 events or 4,194,304 attributes).
+    LimitExceeded,
+}
+
+pub fn error_message(e: Error) -> str {
+    match e {
+        .CanvasTooLarge { width, height } => {
+            if height == 0 {
+                "canvas dimension exceeds limit (${MAX_CANVAS_DIM} max side, ${MAX_CANVAS_BYTES / (1024 * 1024)} MiB RGBA)"
+            } else {
+                "canvas ${width}x${height} exceeds limit (${MAX_CANVAS_DIM} max side, ${MAX_CANVAS_BYTES / (1024 * 1024)} MiB RGBA)"
+            }
+        }
+        .InvalidDimension => "invalid or non-finite canvas dimension"
+        .LimitExceeded => "XML document exceeds event or attribute limit (${MAX_SVG_XML_EVENTS} max events, ${MAX_SVG_XML_ATTRS} max attributes)"
+    }
+}
+
+pub fn validate_canvas_size(width: u64, height: u64) -> u64 fails { Error } {
+    if width == 0 || height == 0 {
+        fail Error.InvalidDimension
+    }
+    if width > MAX_CANVAS_DIM || height > MAX_CANVAS_DIM {
+        fail Error.CanvasTooLarge { width, height }
+    }
+    let bytes = width * height * 4
+    if bytes > MAX_CANVAS_BYTES {
+        fail Error.CanvasTooLarge { width, height }
+    }
+    bytes
+}
+
+@derive(Copy, Eq)
+pub enum FillRule {
+    NonZero,
+    EvenOdd,
+}
+
+/// Inclusive-exclusive device-pixel clip rectangle (`[x0, x1) x [y0, y1)`).
+@derive(Copy, Eq)
+priv struct ClipRect {
+    priv x0: u64,
+    priv y0: u64,
+    priv x1: u64,
+    priv y1: u64,
+}
+
+/// Premultiplied RGBA8 framebuffer stored as tightly packed little-endian `0xAABBGGRR` bytes.
+pub struct Canvas {
+    pub width: u64,
+    pub height: u64,
+    pub pixels: Vec<u8>,
+}
+
+pub fn canvas_try_new(width: u64, height: u64) -> Canvas fails { Error } {
+    let bytes = validate_canvas_size(width, height)?
+    Canvas {
+        width,
+        height,
+        pixels: Vec.filled<u8>(bytes, 0),
+    }
+}
+
+/// Tightly packed straight RGBA8 pixel surface (4 bytes per pixel, top-to-bottom, left-to-right),
+/// compatible with `pkg/image`'s `image.Image` and GPU texture uploads.
+pub struct Surface {
+    pub width: u64,
+    pub height: u64,
+    pub pixels: Vec<u8>,
+}
+
+/// Exact fixed-point reciprocals `ceil((255 << 16) / a)` so `min((c * s + 32768) >> 16, 255)`
+/// equals `min((c * 255 + (a >> 1)) / a, 255)` for all `a in 0..=255, c in 0..=255`.
+priv const UNPREMUL_SCALE: [u32; 256] = [
+    0u32, 16711680u32, 8355840u32, 5570560u32, 4177920u32, 3342336u32, 2785280u32, 2387383u32, 2088960u32, 1856854u32, 1671168u32, 1519244u32, 1392640u32, 1285514u32, 1193692u32, 1114112u32,
+    1044480u32, 983040u32, 928427u32, 879563u32, 835584u32, 795795u32, 759622u32, 726595u32, 696320u32, 668468u32, 642757u32, 618952u32, 596846u32, 576265u32, 557056u32, 539087u32,
+    522240u32, 506415u32, 491520u32, 477477u32, 464214u32, 451668u32, 439782u32, 428505u32, 417792u32, 407602u32, 397898u32, 388644u32, 379811u32, 371371u32, 363298u32, 355568u32,
+    348160u32, 341055u32, 334234u32, 327680u32, 321379u32, 315315u32, 309476u32, 303849u32, 298423u32, 293188u32, 288133u32, 283249u32, 278528u32, 273962u32, 269544u32, 265265u32,
+    261120u32, 257103u32, 253208u32, 249429u32, 245760u32, 242199u32, 238739u32, 235376u32, 232107u32, 228928u32, 225834u32, 222823u32, 219891u32, 217035u32, 214253u32, 211541u32,
+    208896u32, 206318u32, 203801u32, 201346u32, 198949u32, 196608u32, 194322u32, 192089u32, 189906u32, 187772u32, 185686u32, 183645u32, 181649u32, 179696u32, 177784u32, 175913u32,
+    174080u32, 172286u32, 170528u32, 168805u32, 167117u32, 165463u32, 163840u32, 162250u32, 160690u32, 159159u32, 157658u32, 156184u32, 154738u32, 153319u32, 151925u32, 150556u32,
+    149212u32, 147891u32, 146594u32, 145319u32, 144067u32, 142835u32, 141625u32, 140435u32, 139264u32, 138114u32, 136981u32, 135868u32, 134772u32, 133694u32, 132633u32, 131589u32,
+    130560u32, 129548u32, 128552u32, 127571u32, 126604u32, 125652u32, 124715u32, 123791u32, 122880u32, 121984u32, 121100u32, 120228u32, 119370u32, 118523u32, 117688u32, 116865u32,
+    116054u32, 115253u32, 114464u32, 113685u32, 112917u32, 112159u32, 111412u32, 110674u32, 109946u32, 109227u32, 108518u32, 107818u32, 107127u32, 106444u32, 105771u32, 105105u32,
+    104448u32, 103800u32, 103159u32, 102526u32, 101901u32, 101283u32, 100673u32, 100070u32, 99475u32, 98886u32, 98304u32, 97730u32, 97161u32, 96600u32, 96045u32, 95496u32,
+    94953u32, 94417u32, 93886u32, 93362u32, 92843u32, 92330u32, 91823u32, 91321u32, 90825u32, 90334u32, 89848u32, 89368u32, 88892u32, 88422u32, 87957u32, 87496u32,
+    87040u32, 86590u32, 86143u32, 85701u32, 85264u32, 84831u32, 84403u32, 83979u32, 83559u32, 83143u32, 82732u32, 82324u32, 81920u32, 81521u32, 81125u32, 80733u32,
+    80345u32, 79961u32, 79580u32, 79203u32, 78829u32, 78459u32, 78092u32, 77729u32, 77369u32, 77013u32, 76660u32, 76310u32, 75963u32, 75619u32, 75278u32, 74941u32,
+    74606u32, 74275u32, 73946u32, 73620u32, 73297u32, 72977u32, 72660u32, 72345u32, 72034u32, 71724u32, 71418u32, 71114u32, 70813u32, 70514u32, 70218u32, 69924u32,
+    69632u32, 69344u32, 69057u32, 68773u32, 68491u32, 68211u32, 67934u32, 67659u32, 67386u32, 67116u32, 66847u32, 66581u32, 66317u32, 66055u32, 65795u32, 65536u32,
+]
+
+/// Unpremultiplies packed premultiplied `0xAABBGGRR` into packed straight `0xAABBGGRR`.
+@inline
+@overflow(wrap)
+priv fn unpremul_word(px: u32) -> u32 {
+    let a = px >> 24u32
+    let s = UNPREMUL_SCALE[a.to_u64()]
+    let ur = ((px & 0xFFu32) * s + 32768u32) >> 16u32
+    let ug = (((px >> 8u32) & 0xFFu32) * s + 32768u32) >> 16u32
+    let ub = (((px >> 16u32) & 0xFFu32) * s + 32768u32) >> 16u32
+    (if ur > 255u32 { 255u32 } else { ur }) |
+    ((if ug > 255u32 { 255u32 } else { ug }) << 8u32) |
+    ((if ub > 255u32 { 255u32 } else { ub }) << 16u32) |
+    (a << 24u32)
+}
+
+@inline
+@overflow(wrap)
+priv fn unpremul_scalar(mut ps: [u8], start: u64, end: u64) {
+    let i = start
+    while i + 4 <= end {
+        let px = std.bytes.load_u32_le(ps, i)
+        if px != 0u32 && (px >> 24u32) != 255u32 { std.bytes.store_u32_le_slice(mut ps, i, unpremul_word(px)) }
+        i += 4
+    }
+}
+
+@overflow(wrap)
+priv fn unpremul_slice(mut ps: [u8]) {
+    let n = ps.len
+    let vzero = std.simd.u32x8.splat(0u32); let v255 = std.simd.u32x8.splat(255u32); let vhalf = std.simd.u32x8.splat(32768u32)
+    let i: u64 = 0
+    while n >= 32 && i <= n - 32 {
+        let v = std.simd.u32x8.load(ps, i)
+        let av = v >> 24u32
+        if ((v != vzero).bitmask() & (av != v255).bitmask()) != 0u32 {
+            let a0 = std.simd.u32x8.lane(av, 0)
+            let done = false
+            if (av == std.simd.u32x8.splat(a0)).bitmask() == 0xFFu32 {
+                let vs = std.simd.u32x8.splat(UNPREMUL_SCALE[a0.to_u64()])
+                let r = ((v & v255) * vs + vhalf) >> 16u32
+                let g = (((v >> 8u32) & v255) * vs + vhalf) >> 16u32
+                let b = (((v >> 16u32) & v255) * vs + vhalf) >> 16u32
+                if ((r | g | b) > v255).bitmask() == 0u32 {
+                    std.simd.u32x8.store(r | (g << 8u32) | (b << 16u32) | (av << 24u32), mut ps, i)
+                    done = true
+                }
+            }
+            if !done { unpremul_scalar(mut ps, i, i + 32) }
+        }
+        i += 32
+    }
+    unpremul_scalar(mut ps, i, n)
+}
+
+@inline
+priv fn unpremul_pixels_in_place(mut pixels: Vec<u8>) { let n = pixels.len(); if n >= 4 { unpremul_slice(mut pixels.slice_mut(0, n)) } }
+
+/// Converts premultiplied `Canvas` pixels to tightly packed straight RGBA8 bytes,
+/// reusing `out`'s existing allocation when its capacity is already sufficient.
+pub fn canvas_to_rgba8(canvas: Canvas, mut out: Vec<u8>) {
+    let n = canvas.pixels.len()
+    out.clear()
+    out.reserve_u8(n)
+    if n == 0 { return }
+    out.push_bytes(canvas.pixels.view_of())
+    unpremul_pixels_in_place(mut out)
+}
+
+/// Consumes `canvas` and converts its pixels in place from premultiplied to straight RGBA8.
+pub fn canvas_into_surface(move canvas: Canvas) -> Surface {
+    unpremul_pixels_in_place(mut canvas.pixels)
+    Surface { width: canvas.width, height: canvas.height, pixels: move canvas.pixels }
+}
+
+priv fn canvas_empty() -> Canvas {
+    Canvas {
+        width: 0,
+        height: 0,
+        pixels: Vec.with_capacity_u8(0),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fill_u32_slice(mut ps: [u8], start: u64, end: u64, bg: u32) {
+    if start > end || end > ps.len { return }
+    let i = start
+    let v = std.simd.u32x8.splat(bg)
+    while end - i >= 64 { std.simd.u32x8.store(v, mut ps, i); std.simd.u32x8.store(v, mut ps, i + 32); i += 64 }
+    if end - i >= 32 { std.simd.u32x8.store(v, mut ps, i); i += 32 }
+    while end - i >= 4 { std.bytes.store_u32_le_slice(mut ps, i, bg); i += 4 }
+}
+
+priv fn canvas_clear_rows(mut c: Canvas, y0: u64, y1: u64, bg_premul: u32) {
+    if y0 >= y1 || c.width == 0 { return }
+    let start = (y0 * c.width) << 2; let end = (y1 * c.width) << 2
+    let lim = if end < c.pixels.len() { end } else { c.pixels.len() }
+    if start < lim { fill_u32_slice(mut c.pixels.slice_mut(0, lim), start, lim, bg_premul) }
+}
+
+pub fn canvas_clear(mut c: Canvas, bg_premul: u32) {
+    let n = c.pixels.len()
+    if n >= 4 { fill_u32_slice(mut c.pixels.slice_mut(0, n), 0, n, bg_premul) }
+}
+
+@derive(Copy)
+priv struct Edge {
+    priv x: f32,
+    priv dx_dy: f32,
+    priv y0: f32,
+    priv y1: f32,
+    priv dir: f32,
+    priv next: u32,
+}
+
+pub struct RasterScratch {
+    priv edges: Vec<Edge>,
+    pub heads: Vec<u32>,
+    pub active: Vec<u32>,
+    pub delta: Vec<i32>,
+    pub min_y: u64,
+    pub max_y: u64,
+    priv curve_stack: Vec<f64>,
+    /// Curve subdivision steps taken since `render_svg_into` last reset it.
+    priv curve_steps: u64 = 0,
+}
+
+pub fn raster_scratch_new(width: u64, height: u64) -> RasterScratch {
+    RasterScratch {
+        edges: Vec.with_capacity<Edge>(1024),
+        heads: Vec.filled<u32>(height + 1, EDGE_NONE),
+        active: Vec.with_capacity<u32>(256),
+        delta: Vec.filled<i32>(width + 2, 0),
+        min_y: height,
+        max_y: 0,
+        curve_stack: Vec.with_capacity<f64>(0),
+    }
+}
+
+priv fn ensure_filled<T: Copy>(mut v: Vec<T>, target: u64, move val: T) {
+    let cur = v.len()
+    if cur < target {
+        let pad: Vec<T> = Vec.filled<T>(target - cur, move val)
+        if cur == 0u64 { v = move pad } else { v.append_copy(pad) }
+    }
+}
+
+priv fn raster_ensure_size(mut sc: RasterScratch, width: u64, height: u64) {
+    ensure_filled<u32>(mut sc.heads, height + 1, EDGE_NONE)
+    ensure_filled<i32>(mut sc.delta, width + 2, 0i32)
+}
+
+/// Minimum of two finite values (matches `build_edges`'s `.is_finite()` filter; returns `b` on `NaN`).
+@inline(always)
+priv fn fmin_fin(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+
+/// Maximum of two finite values (matches `build_edges`'s `.is_finite()` filter; returns `b` on `NaN`).
+@inline(always)
+priv fn fmax_fin(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+@derive(Copy)
+priv struct EdgePush {
+    priv x0: f32,
+    priv dx_dy: f32,
+    priv y0: f32,
+    priv y1: f32,
+    priv dir: f32,
+    priv h: u64,
+    priv hff: f32,
+}
+
+@derive(Copy)
+priv struct EdgeClip {
+    priv x0: f64,
+    priv y0: f64,
+    priv x1: f64,
+    priv y1: f64,
+    priv dir: f32,
+    priv h: u64,
+    priv hf: f64,
+    priv hff: f32,
+    priv wf_cull: f64,
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn push_edge_f32(mut edges: Vec<Edge>, mut heads: [u32], mut min_y: u64, mut max_y: u64, e: EdgePush) {
+    if !(std.f32.abs(e.x0) <= 1.0e30f32) || !(std.f32.abs(e.dx_dy) <= 1.0e30f32) ||
+        !(e.y0 >= 0.0f32) || !(e.y1 <= e.hff) || !(e.y1 > e.y0) {
+        return
+    }
+    let sy = e.y0.to_i32().to_u64()
+    if sy >= e.h { return }
+    let ey_i = e.y1.to_i32()
+    let ey = (if ey_i.to_f32() < e.y1 { ey_i + 1i32 } else { ey_i }).to_u64()
+    if ey > e.h { ey = e.h }
+    if ey <= sy { return }
+    let idx = edges.len().to_u32()
+    let prev = heads[sy]
+    heads[sy] = idx
+    edges.push(Edge { x: e.x0, dx_dy: e.dx_dy, y0: e.y0, y1: e.y1, dir: e.dir, next: prev })
+    if sy < min_y { min_y = sy }
+    if ey > max_y { max_y = ey }
+}
+
+@cold
+priv fn add_edge_clip_x(mut edges: Vec<Edge>, mut heads: [u32], mut min_y: u64, mut max_y: u64, e: EdgeClip) {
+    if !std.f64.is_finite(e.x0) || !std.f64.is_finite(e.x1) || !std.f64.is_finite(e.y0) || !std.f64.is_finite(e.y1) { return }
+    let hy0 = 0.5 * e.y0
+    let hy1 = 0.5 * e.y1
+    let hdy = hy1 - hy0
+    if !(hdy > 0.0) || !std.f64.is_finite(hdy) { return }
+    let xr = fmin_fin(e.wf_cull, MAX_CANVAS_DIM.to_f64() + 2.0)
+    let hx0 = 0.5 * e.x0
+    let hx1 = 0.5 * e.x1
+    let hdx = hx1 - hx0
+    if hdx == 0.0 || !std.f64.is_finite(hdx) {
+        if e.x0 < xr {
+            let cx = if e.x0 <= 0.0 { 0.0f32 } else { e.x0.to_f32() }
+            let cy0 = fmax_fin(0.0, e.y0).to_f32()
+            let cy1 = fmin_fin(e.hf, e.y1).to_f32()
+            push_edge_f32(mut edges, mut heads, mut min_y, mut max_y, EdgePush { x0: cx, dx_dy: 0.0f32, y0: cy0, y1: cy1, dir: e.dir, h: e.h, hff: e.hff })
+        }
+        return
+    }
+    let ty0 = if e.y0 < 0.0 { -hy0 / hdy } else { 0.0 }
+    let ty1 = if e.y1 > e.hf { (0.5 * e.hf - hy0) / hdy } else { 1.0 }
+    if !(ty1 > ty0) {
+        let cy0 = fmax_fin(0.0, e.y0)
+        let cy1 = fmin_fin(e.hf, e.y1)
+        let slope = hdx / hdy
+        if cy1 > cy0 && std.f64.is_finite(slope) {
+            let xmin = fmin_fin(e.x0, e.x1)
+            let xmax = fmax_fin(e.x0, e.x1)
+            let near1 = (0.5 * cy0 - hy0) > (hy1 - 0.5 * cy0)
+            let (raw_xm, raw_xe): (f64, f64) = if near1 {
+                let xe = e.x1 - (e.y1 - cy1) * slope
+                (xe - (cy1 - cy0) * slope, xe)
+            } else {
+                let xm0 = e.x0 + (cy0 - e.y0) * slope
+                (xm0, xm0 + (cy1 - cy0) * slope)
+            }
+            if !std.f64.is_nan(raw_xm) && !std.f64.is_nan(raw_xe) {
+                let xm = if raw_xm < xmin { xmin } else if raw_xm > xmax { xmax } else { raw_xm }
+                let x_end = if raw_xe < xmin { xmin } else if raw_xe > xmax { xmax } else { raw_xe }
+                if xm <= 0.0 && x_end <= 0.0 {
+                    push_edge_f32(mut edges, mut heads, mut min_y, mut max_y, EdgePush { x0: 0.0f32, dx_dy: 0.0f32, y0: cy0.to_f32(), y1: cy1.to_f32(), dir: e.dir, h: e.h, hff: e.hff })
+                } else if !(xm >= xr && x_end >= xr) {
+                    let xmf = xm.to_f32()
+                    let sf = slope.to_f32()
+                    if std.f32.abs(xmf) <= 1.0e30f32 && std.f32.abs(sf) <= 1.0e30f32 {
+                        push_edge_f32(mut edges, mut heads, mut min_y, mut max_y, EdgePush { x0: xmf, dx_dy: sf, y0: cy0.to_f32(), y1: cy1.to_f32(), dir: e.dir, h: e.h, hff: e.hff })
+                    } else if slope != 0.0 {
+                        let yc = fmin_fin(cy1, fmax_fin(cy0, cy0 - xm / slope))
+                        if xm < 0.0 && yc > cy0 {
+                            push_edge_f32(mut edges, mut heads, mut min_y, mut max_y, EdgePush { x0: 0.0f32, dx_dy: 0.0f32, y0: cy0.to_f32(), y1: yc.to_f32(), dir: e.dir, h: e.h, hff: e.hff })
+                        } else if x_end < 0.0 && yc < cy1 {
+                            push_edge_f32(mut edges, mut heads, mut min_y, mut max_y, EdgePush { x0: 0.0f32, dx_dy: 0.0f32, y0: yc.to_f32(), y1: cy1.to_f32(), dir: e.dir, h: e.h, hff: e.hff })
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+    let t0 = -hx0 / hdx
+    let tr = (0.5 * xr - hx0) / hdx
+    let (l0, l1, m0, m1): (f64, f64, f64, f64) = if hdx > 0.0 {
+        (ty0, fmin_fin(ty1, t0), fmax_fin(ty0, t0), fmin_fin(ty1, tr))
+    } else {
+        (fmax_fin(ty0, t0), ty1, fmax_fin(ty0, tr), fmin_fin(ty1, t0))
+    }
+    if l1 > l0 {
+        let yl0 = fmax_fin(0.0, 2.0 * (hy0 + l0 * hdy))
+        let yl1 = fmin_fin(e.hf, 2.0 * (hy0 + l1 * hdy))
+        if yl1 > yl0 {
+            push_edge_f32(mut edges, mut heads, mut min_y, mut max_y, EdgePush { x0: 0.0f32, dx_dy: 0.0f32, y0: yl0.to_f32(), y1: yl1.to_f32(), dir: e.dir, h: e.h, hff: e.hff })
+        }
+    }
+    if m1 > m0 {
+        let ym0 = fmax_fin(0.0, 2.0 * (hy0 + m0 * hdy))
+        let ym1 = fmin_fin(e.hf, 2.0 * (hy0 + m1 * hdy))
+        if ym1 > ym0 {
+            let xm0 = fmin_fin(xr, fmax_fin(0.0, 2.0 * (hx0 + m0 * hdx)))
+            let xm1 = fmin_fin(xr, fmax_fin(0.0, 2.0 * (hx0 + m1 * hdx)))
+            let mdx = (xm1 - xm0) / (ym1 - ym0)
+            push_edge_f32(mut edges, mut heads, mut min_y, mut max_y, EdgePush { x0: xm0.to_f32(), dx_dy: mdx.to_f32(), y0: ym0.to_f32(), y1: ym1.to_f32(), dir: e.dir, h: e.h, hff: e.hff })
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn add_edge_fast(
+    mut edges: Vec<Edge>, mut heads: [u32], mut min_y: u64, mut max_y: u64,
+    x0_in: f64, y0_in: f64, x1_in: f64, y1_in: f64,
+    h: u64, hf: f64, hff: f32, wf_cull: f64,
+) {
+    let dy = y1_in - y0_in
+    if !(std.f64.abs(dy) >= 1e-6) { return }
+    let x0 = x0_in; let y0 = y0_in; let x1 = x1_in; let y1 = y1_in
+    let dir: f32 = 1.0f32
+    if y1 < y0 { x0 = x1_in; y0 = y1_in; x1 = x0_in; y1 = y0_in; dir = -1.0f32 }
+    if y1 <= 0.0 || y0 >= hf || (x0 > wf_cull && x1 > wf_cull) { return }
+    if !std.f64.is_finite(x0) || !std.f64.is_finite(x1) || !std.f64.is_finite(y0) || !std.f64.is_finite(y1) { return }
+    if x0 <= 0.0 && x1 <= 0.0 {
+        let cy0 = if y0 < 0.0 { 0.0 } else { y0 }
+        let cy1 = if y1 > hf { hf } else { y1 }
+        push_edge_f32(mut edges, mut heads, mut min_y, mut max_y, EdgePush { x0: 0.0f32, dx_dy: 0.0f32, y0: cy0.to_f32(), y1: cy1.to_f32(), dir, h, hff })
+        return
+    }
+    let ox0 = x0; let oy0 = y0; let ox1 = x1; let oy1 = y1
+    let span_y = y1 - y0
+    let dx_dy = (x1 - x0) / span_y
+    // Check finiteness and 1e30 bounds before clipping/collapsing so +/-Inf slopes or endpoints
+    // on extreme single-side y-clipped edges route to scaled f64 clipping instead of collapsing/dropping.
+    if !std.f64.is_finite(span_y) || !std.f64.is_finite(dx_dy) || std.f64.abs(dx_dy) > 1.0e30 {
+        add_edge_clip_x(mut edges, mut heads, mut min_y, mut max_y, EdgeClip { x0: ox0, y0: oy0, x1: ox1, y1: oy1, dir, h, hf, hff, wf_cull })
+        return
+    }
+    if y0 < 0.0 { x0 += -y0 * dx_dy; y0 = 0.0 }
+    if y1 > hf { y1 = hf; x1 = x0 + (y1 - y0) * dx_dy }
+    if !(y1 > y0) { return }
+    let x0f = x0.to_f32(); let dx_dy_f = dx_dy.to_f32()
+    if !std.f64.is_finite(x0) || !std.f64.is_finite(x1) ||
+        !(std.f32.abs(x0f) <= 1.0e30f32) || !(std.f32.abs(dx_dy_f) <= 1.0e30f32) {
+        add_edge_clip_x(mut edges, mut heads, mut min_y, mut max_y, EdgeClip { x0: ox0, y0: oy0, x1: ox1, y1: oy1, dir, h, hf, hff, wf_cull })
+        return
+    }
+    if x0 <= 0.0 && x1 <= 0.0 {
+        push_edge_f32(mut edges, mut heads, mut min_y, mut max_y, EdgePush { x0: 0.0f32, dx_dy: 0.0f32, y0: y0.to_f32(), y1: y1.to_f32(), dir, h, hff })
+        return
+    }
+    if x0 >= wf_cull && x1 >= wf_cull { return }
+    push_edge_f32(mut edges, mut heads, mut min_y, mut max_y, EdgePush { x0: x0f, dx_dy: dx_dy_f, y0: y0.to_f32(), y1: y1.to_f32(), dir, h, hff })
+}
+
+@inline(always)
+priv fn cubic_is_flat(p0x: f64, p0y: f64, p1x: f64, p1y: f64, p2x: f64, p2y: f64, p3x: f64, p3y: f64, limit: f64) -> bool {
+    let ux = (p1x * 0.25 - p0x * 0.25) + (p1x * 0.125 - p3x * 0.125)
+    let uy = (p1y * 0.25 - p0y * 0.25) + (p1y * 0.125 - p3y * 0.125)
+    let vx = (p2x * 0.25 - p3x * 0.25) + (p2x * 0.125 - p0x * 0.125)
+    let vy = (p2y * 0.25 - p3y * 0.25) + (p2y * 0.125 - p0y * 0.125)
+    let d1 = ux * ux + uy * uy; let d2 = vx * vx + vy * vy
+    let scaled = limit * 0.015625
+    !(d1 > scaled) && !(d2 > scaled)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn cubic_push_pair(mut stack: [f64], sp: u64, p0x: f64, p0y: f64, p1x: f64, p1y: f64, p2x: f64, p2y: f64, p3x: f64, p3y: f64) -> u64 {
+    let m01x = p0x * 0.5 + p1x * 0.5; let m01y = p0y * 0.5 + p1y * 0.5
+    let m12x = p1x * 0.5 + p2x * 0.5; let m12y = p1y * 0.5 + p2y * 0.5
+    let m23x = p2x * 0.5 + p3x * 0.5; let m23y = p2y * 0.5 + p3y * 0.5
+    let m012x = m01x * 0.5 + m12x * 0.5; let m012y = m01y * 0.5 + m12y * 0.5
+    let m123x = m12x * 0.5 + m23x * 0.5; let m123y = m12y * 0.5 + m23y * 0.5
+    let mx = m012x * 0.5 + m123x * 0.5; let my = m012y * 0.5 + m123y * 0.5
+    stack[sp] = mx; stack[sp + 1] = my
+    stack[sp + 2] = m123x; stack[sp + 3] = m123y
+    stack[sp + 4] = m23x; stack[sp + 5] = m23y
+    stack[sp + 6] = p3x; stack[sp + 7] = p3y
+    stack[sp + 8] = p0x; stack[sp + 9] = p0y
+    stack[sp + 10] = m01x; stack[sp + 11] = m01y
+    stack[sp + 12] = m012x; stack[sp + 13] = m012y
+    stack[sp + 14] = mx; stack[sp + 15] = my
+    sp + 16
+}
+
+/// Pops one cubic segment at `sp - 8..sp` from `stack`. If its Wang flatness bound does not
+/// exceed `limit` or `stack` has no room to split, stores its chord endpoints in `cx0..cy3` and
+/// returns `true`; otherwise pushes the right and left de Casteljau halves and returns `false`.
+@inline
+@overflow(wrap)
+priv fn cubic_pop_or_split(
+    mut stack: [f64], mut sp: u64, limit: f64,
+    mut cx0: f64, mut cy0: f64, mut cx3: f64, mut cy3: f64,
+) -> bool {
+    sp -= 8
+    let p0x = stack[sp]; let p0y = stack[sp + 1]
+    let p1x = stack[sp + 2]; let p1y = stack[sp + 3]
+    let p2x = stack[sp + 4]; let p2y = stack[sp + 5]
+    let p3x = stack[sp + 6]; let p3y = stack[sp + 7]
+    if sp + 16 > 512 || cubic_is_flat(p0x, p0y, p1x, p1y, p2x, p2y, p3x, p3y, limit) {
+        cx0 = p0x; cy0 = p0y; cx3 = p3x; cy3 = p3y
+        return true
+    }
+    sp = cubic_push_pair(mut stack, sp, p0x, p0y, p1x, p1y, p2x, p2y, p3x, p3y)
+    false
+}
+
+/// Appends the flattened cubic to `edges`. Once `steps` reaches `step_limit` or `edges` is within
+/// `RASTER_EDGE_RESERVE` of `MAX_RASTER_EDGES`, one chord to the curve's end replaces the rest, so
+/// the contour stays connected.
+@overflow(wrap)
+priv fn flatten_cubic_edges_fast(
+    mut edges: Vec<Edge>, mut heads: [u32], mut curve_stack: Vec<f64>, mut steps: u64, step_limit: u64,
+    mut min_y_out: u64, mut max_y_out: u64,
+    x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64,
+    h: u64, hf: f64, hff: f32, wf_cull: f64,
+) {
+    let min_y = fmin_fin(fmin_fin(y0, y1), fmin_fin(y2, y3))
+    let max_y = fmax_fin(fmax_fin(y0, y1), fmax_fin(y2, y3))
+    if max_y <= 0.0 || min_y >= hf { return }
+    if fmin_fin(fmin_fin(x0, x1), fmin_fin(x2, x3)) > wf_cull { return }
+    // Tolerance ~0.18 px -> 16 * tol^2 ~= 0.52.
+    let limit = 0.52
+    if steps >= step_limit || cubic_is_flat(x0, y0, x1, y1, x2, y2, x3, y3, limit) {
+        add_edge_fast(mut edges, mut heads, mut min_y_out, mut max_y_out, x0, y0, x3, y3, h, hf, hff, wf_cull)
+        return
+    }
+    if curve_stack.len() < 512 { curve_stack = Vec.filled<f64>(512, 0.0) }
+    let stack = curve_stack.slice_mut(0, 512)
+    let sp = cubic_push_pair(mut stack, 0, x0, y0, x1, y1, x2, y2, x3, y3)
+    let iters: u64 = 1
+    let cx0: f64 = 0.0; let cy0: f64 = 0.0; let cx3: f64 = 0.0; let cy3: f64 = 0.0
+    let edge_limit = MAX_RASTER_EDGES - RASTER_EDGE_RESERVE
+    while sp >= 8 && iters < 4096 && edges.len() < edge_limit {
+        iters += 1
+        if cubic_pop_or_split(mut stack, mut sp, limit, mut cx0, mut cy0, mut cx3, mut cy3) {
+            add_edge_fast(mut edges, mut heads, mut min_y_out, mut max_y_out, cx0, cy0, cx3, cy3, h, hf, hff, wf_cull)
+        }
+    }
+    steps += iters
+    while sp >= 8 && edges.len() < edge_limit {
+        sp -= 8
+        add_edge_fast(mut edges, mut heads, mut min_y_out, mut max_y_out, stack[sp], stack[sp + 1], stack[sp + 6], stack[sp + 7], h, hf, hff, wf_cull)
+    }
+    if sp >= 8 {
+        add_edge_fast(mut edges, mut heads, mut min_y_out, mut max_y_out, stack[sp - 8], stack[sp - 7], x3, y3, h, hf, hff, wf_cull)
+    }
+}
+
+/// Returns true iff `tf` and every transformed control point of `path` are finite.
+priv fn path_transformed_finite(path: PathBuf, tf: Transform) -> bool {
+    if !tf.is_finite() { return false }
+    for cmd in path.cmds {
+        if !cmd_finite_in(tf, cmd) { return false }
+    }
+    true
+}
+
+priv fn clear_edges(mut sc: RasterScratch, h: u64) {
+    sc.edges.clear()
+    sc.active.clear()
+    sc.min_y = h
+    sc.max_y = 0
+}
+
+/// Resets scanline head links written so far before dropping edges on a mid-path non-finite abort,
+/// keeping `sc.heads` filled with `EDGE_NONE` for the next reused fill without adding hot-path cost.
+@cold
+priv fn abort_edges(mut sc: RasterScratch, h: u64) {
+    let hi = if sc.max_y < sc.heads.len() { sc.max_y } else { sc.heads.len() }
+    let y = sc.min_y
+    while y < hi {
+        sc.heads[y] = EDGE_NONE
+        y += 1
+    }
+    clear_edges(mut sc, h)
+}
+
+/// Fills `sc.edges` from `path`. A path that reaches `MAX_RASTER_EDGES` is cut there and its current
+/// contour closed, like a stroke that reaches `MAX_STROKE_POINTS`.
+priv fn build_edges(path: PathBuf, tf: Transform, w: u64, h: u64, mut sc: RasterScratch) {
+    clear_edges(mut sc, h)
+    if !tf.is_finite() { return }
+    raster_ensure_size(mut sc, w, h)
+    let hf = h.to_i32().to_f64()
+    let hff = hf.to_f32()
+    let wf_cull = w.to_i32().to_f64() + 1.0
+    let heads = sc.heads.slice_mut(0, h)
+    let min_y = h; let max_y: u64 = 0
+    let has_sub = false; let has_closed = false
+    let cx: f64 = 0.0; let cy: f64 = 0.0; let sx: f64 = 0.0; let sy: f64 = 0.0
+    let step_limit = sc.curve_steps.saturating_add(MAX_FILL_CURVE_STEPS)
+
+    for cmd in path.cmds {
+        if sc.edges.len() >= MAX_RASTER_EDGES - RASTER_EDGE_RESERVE { break }
+        match cmd {
+            .Move { x, y } => {
+                let p = tf.apply(x, y)
+                if !p.x.is_finite() || !p.y.is_finite() { sc.min_y = min_y; sc.max_y = max_y; abort_edges(mut sc, h); return }
+                if has_sub { add_edge_fast(mut sc.edges, mut heads, mut min_y, mut max_y, cx, cy, sx, sy, h, hf, hff, wf_cull) }
+                cx = p.x; cy = p.y; sx = p.x; sy = p.y
+                has_sub = true; has_closed = false
+            }
+            .Line { x, y } => {
+                let p = tf.apply(x, y)
+                if !p.x.is_finite() || !p.y.is_finite() { sc.min_y = min_y; sc.max_y = max_y; abort_edges(mut sc, h); return }
+                if !has_sub && has_closed { has_sub = true; has_closed = false; cx = sx; cy = sy }
+                if has_sub { add_edge_fast(mut sc.edges, mut heads, mut min_y, mut max_y, cx, cy, p.x, p.y, h, hf, hff, wf_cull); cx = p.x; cy = p.y }
+            }
+            .Quad { cx: qx, cy: qy, x, y } => {
+                let qp = tf.apply(qx, qy); let ep = tf.apply(x, y)
+                if !qp.x.is_finite() || !qp.y.is_finite() || !ep.x.is_finite() || !ep.y.is_finite() {
+                    sc.min_y = min_y; sc.max_y = max_y; abort_edges(mut sc, h); return
+                }
+                if !has_sub && has_closed { has_sub = true; has_closed = false; cx = sx; cy = sy }
+                if has_sub {
+                    flatten_cubic_edges_fast(mut sc.edges, mut heads, mut sc.curve_stack, mut sc.curve_steps, step_limit, mut min_y, mut max_y, cx, cy, cx + (2.0 / 3.0) * (qp.x - cx), cy + (2.0 / 3.0) * (qp.y - cy), ep.x + (2.0 / 3.0) * (qp.x - ep.x), ep.y + (2.0 / 3.0) * (qp.y - ep.y), ep.x, ep.y, h, hf, hff, wf_cull)
+                    cx = ep.x; cy = ep.y
+                }
+            }
+            .Cubic { c1x, c1y, c2x, c2y, x, y } => {
+                let p1 = tf.apply(c1x, c1y); let p2 = tf.apply(c2x, c2y); let p3 = tf.apply(x, y)
+                if !p1.x.is_finite() || !p1.y.is_finite() || !p2.x.is_finite() || !p2.y.is_finite() || !p3.x.is_finite() || !p3.y.is_finite() {
+                    sc.min_y = min_y; sc.max_y = max_y; abort_edges(mut sc, h); return
+                }
+                if !has_sub && has_closed { has_sub = true; has_closed = false; cx = sx; cy = sy }
+                if has_sub {
+                    flatten_cubic_edges_fast(mut sc.edges, mut heads, mut sc.curve_stack, mut sc.curve_steps, step_limit, mut min_y, mut max_y, cx, cy, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y, h, hf, hff, wf_cull)
+                    cx = p3.x; cy = p3.y
+                }
+            }
+            .Close => {
+                if has_sub {
+                    add_edge_fast(mut sc.edges, mut heads, mut min_y, mut max_y, cx, cy, sx, sy, h, hf, hff, wf_cull)
+                    cx = sx; cy = sy; has_sub = false; has_closed = true
+                }
+            }
+        }
+    }
+    if has_sub { add_edge_fast(mut sc.edges, mut heads, mut min_y, mut max_y, cx, cy, sx, sy, h, hf, hff, wf_cull) }
+    sc.min_y = min_y; sc.max_y = max_y
+}
+
+@inline
+priv fn fp_round(v: f32) -> i32 {
+    // Callers pass values bounded by [-FP_ONE, FP_ONE] after edge finiteness checks.
+    if v >= 0.0f32 { (v + 0.5f32).to_i32() } else { (v - 0.5f32).to_i32() }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn add_cell_delta(mut delta: [i32], ix: u64, a: i32, tot: i32, w: u64, mut rmax: u64) {
+    delta[ix] += a
+    delta[ix + 1] += tot - a
+    let hi = if ix + 2 <= w { ix + 2 } else { w }
+    if hi > rmax { rmax = hi }
+}
+
+@overflow(wrap)
+priv fn accum_row_seg_wide(
+    mut delta: [i32], x0: f32, x1: f32, dy_fp: i32, w: u64, wf: f32,
+    mut left_wind: i32, mut rmin: u64, mut rmax: u64,
+) {
+    if delta.len <= w { return }
+    let dx = x1 - x0
+    if dx < 1e-4f32 {
+        let cx = if x0 < 0.0f32 { 0.0f32 } else { x0 }
+        let ix_i = cx.to_i32()
+        let ix = ix_i.to_u64()
+        if ix >= w { return }
+        if ix < rmin { rmin = ix }
+        add_cell_delta(mut delta, ix, fp_round(dy_fp.to_f32() * (1.0f32 - (cx - ix_i.to_f32()))), dy_fp, w, mut rmax)
+        return
+    }
+    let inv_dx = 1.0f32 / dx
+    let rem_fp = dy_fp
+    let cur_x = x0
+    if cur_x < 0.0f32 {
+        let lw = fp_round(dy_fp.to_f32() * (-cur_x * inv_dx))
+        left_wind += lw; rem_fp -= lw; cur_x = 0.0f32
+    }
+    let clipped_right = x1 > wf
+    let end_x = if clipped_right { wf } else { x1 }
+    let ix_i = cur_x.to_i32()
+    let ix = ix_i.to_u64()
+    if ix >= w { return }
+    if ix < rmin { rmin = ix }
+    let cell_f = ix_i.to_f32()
+    if !clipped_right && end_x < cell_f + 1.0f32 {
+        add_cell_delta(mut delta, ix, fp_round(rem_fp.to_f32() * (1.0f32 - ((cur_x + end_x) * 0.5f32 - cell_f))), rem_fp, w, mut rmax)
+        return
+    }
+    let dy_inv_dx = dy_fp.to_f32() * inv_dx
+    while ix < w && cur_x < end_x {
+        let cell_right = cell_f + 1.0f32
+        let next_x = if end_x < cell_right { end_x } else { cell_right }
+        let seg_fp = if next_x >= end_x && !clipped_right { rem_fp } else { fp_round(dy_inv_dx * (next_x - cur_x)) }
+        rem_fp -= seg_fp
+        let a = fp_round(seg_fp.to_f32() * (1.0f32 - ((cur_x + next_x) * 0.5f32 - cell_f)))
+        delta[ix] += a
+        delta[ix + 1] += seg_fp - a
+        cur_x = next_x; cell_f = cell_right; ix += 1
+    }
+    let hi = if ix + 1 <= w { ix + 1 } else { w }
+    if hi > rmax { rmax = hi }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn accum_row_seg_fp(
+    mut delta: [i32], x0_in: f32, x1_in: f32, dy_fp: i32, w: u64, wf: f32,
+    mut left_wind: i32, mut rmin: u64, mut rmax: u64,
+) {
+    if dy_fp == 0 { return }
+    let x0 = if x1_in < x0_in { x1_in } else { x0_in }
+    let x1 = if x1_in < x0_in { x0_in } else { x1_in }
+    if x1 <= 0.0f32 { left_wind += dy_fp; return }
+    if x0 >= wf { return }
+    if x0 >= 0.0f32 && x1 <= wf {
+        let ix_i = x0.to_i32()
+        let ix = ix_i.to_u64()
+        if ix >= w { return }
+        let cf = ix_i.to_f32()
+        let narrow = x1 - x0 < 1e-4f32
+        if narrow || (x1 < wf && x1 < cf + 1.0f32) {
+            let pos = if narrow { x0 } else { (x0 + x1) * 0.5f32 }
+            if ix < rmin { rmin = ix }
+            add_cell_delta(mut delta, ix, fp_round(dy_fp.to_f32() * (1.0f32 - (pos - cf))), dy_fp, w, mut rmax)
+            return
+        }
+    }
+    accum_row_seg_wide(mut delta, x0, x1, dy_fp, w, wf, mut left_wind, mut rmin, mut rmax)
+}
+
+@inline
+@overflow(wrap)
+priv fn coverage_u32(acc: i32, even_odd: bool) -> u32 {
+    if even_odd {
+        let v = acc & FP_TWO_MASK
+        let tri = if v > FP_ONE { (FP_ONE * 2) - v } else { v }
+        (tri.to_u32() * 255 + 32768) >> FP_SHIFT
+    } else {
+        let v: u32 = if acc < 0 { 0u32 - acc.to_u32() } else { acc.to_u32() }
+        if v >= FP_ONE.to_u32() {
+            255
+        } else {
+            (v * 255 + 32768) >> FP_SHIFT
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn scale_premul(px: u32, cov: u32) -> u32 {
+    let rb = px & 0x00FF_00FF
+    let ag = (px >> 8) & 0x00FF_00FF
+    let rb_t = rb * cov + 0x0080_0080
+    let ag_t = ag * cov + 0x0080_0080
+    let rb_o = ((rb_t + ((rb_t >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF
+    let ag_o = ((ag_t + ((ag_t >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF
+    rb_o | (ag_o << 8)
+}
+
+@inline
+@overflow(wrap)
+priv fn blend_over_inv(dst: u32, src: u32, inv: u32) -> u32 {
+    src + scale_premul(dst, inv)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn scale_premul_8(px: simd<u32, 8>, cov: simd<u32, 8>) -> simd<u32, 8> {
+    let m = std.simd.u32x8.splat(0x00FF_00FFu32)
+    let half = std.simd.u32x8.splat(0x0080_0080u32)
+    let s8 = std.simd.u32x8.splat(8u32)
+    let rb_t = (px & m) * cov + half
+    let ag_t = ((px >> s8) & m) * cov + half
+    let rb_o = ((rb_t + ((rb_t >> s8) & m)) >> s8) & m
+    let ag_o = ((ag_t + ((ag_t >> s8) & m)) >> s8) & m
+    rb_o | (ag_o << s8)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn blend_over_inv_8(dst: simd<u32, 8>, src: simd<u32, 8>, inv: simd<u32, 8>) -> simd<u32, 8> {
+    src + scale_premul_8(dst, inv)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn blend_over_inv_u16x16(dst: simd<u16, 16>, vsrc: simd<u16, 16>, vinv: simd<u16, 16>) -> simd<u16, 16> {
+    let m = std.simd.u16x16.splat(0x00FFu16)
+    let half = std.simd.u16x16.splat(128u16)
+    let s8 = std.simd.u16x16.splat(8u16)
+    let lo_t = (dst & m) * vinv + half
+    let hi_t = (dst >> s8) * vinv + half
+    vsrc + (((lo_t + (lo_t >> s8)) >> s8) | ((hi_t + (hi_t >> s8)) & std.simd.u16x16.splat(0xFF00u16)))
+}
+
+@inline
+@overflow(wrap)
+priv fn blend_over(dst: u32, src: u32) -> u32 {
+    let sa = src >> 24
+    if sa == 0 { return dst }
+    if sa == 255 { return src }
+    blend_over_inv(dst, src, 255 - sa)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn composite_solid_span_slice(mut pixels: [u8], row_off: u64, x0: u64, x1: u64, src: u32) {
+    let sa = src >> 24u32
+    if sa == 0u32 || x0 >= x1 { return }
+    let max_x: u64 = pixels.len >> 2u32
+    if x1 > max_x || row_off > pixels.len - (x1 << 2u32) { return }
+    let i = row_off + (x0 << 2u32)
+    let end = row_off + (x1 << 2u32)
+    if sa == 255u32 { fill_u32_slice(mut pixels, i, end, src); return }
+    let inv = 255u32 - sa
+    if end - i >= 32 {
+        let lo = (src & 0xFFFFu32).to_u16(); let hi = (src >> 16u32).to_u16()
+        let vsrc = std.simd.u16x16.from_array([lo, hi, lo, hi, lo, hi, lo, hi, lo, hi, lo, hi, lo, hi, lo, hi])
+        let vinv = std.simd.u16x16.splat(inv.to_u16())
+        while end - i >= 64 {
+            std.simd.u16x16.store(blend_over_inv_u16x16(std.simd.u16x16.load(pixels, i), vsrc, vinv), mut pixels, i)
+            std.simd.u16x16.store(blend_over_inv_u16x16(std.simd.u16x16.load(pixels, i + 32), vsrc, vinv), mut pixels, i + 32)
+            i += 64
+        }
+        if end - i >= 32 {
+            std.simd.u16x16.store(blend_over_inv_u16x16(std.simd.u16x16.load(pixels, i), vsrc, vinv), mut pixels, i)
+            i += 32
+        }
+    }
+    while i < end {
+        std.bytes.store_u32_le_slice(mut pixels, i, blend_over_inv(std.bytes.load_u32_le(pixels, i), src, inv))
+        i += 4
+    }
+}
+
+@inline(always)
+priv fn fill_solid_span_cov(mut pixels: [u8], row_off: u64, x0: u64, x1: u64, c: u32, cov: u32) {
+    composite_solid_span_slice(mut pixels, row_off, x0, x1, if cov == 255u32 { c } else { scale_premul(c, cov) })
+}
+
+@inline
+@overflow(wrap)
+priv fn step_scanline_edges_fast(
+    mut heads: [u32], mut edges: [Edge], mut active: Vec<u32>, mut delta: [i32],
+    y: u64, w: u64, wf: f32,
+) -> (i32, u64, u64) {
+    if delta.len <= w || y >= heads.len { return (0, w, 0) }
+    let yf = y.to_i32().to_f32()
+    let y1_row = yf + 1.0f32
+    let left_wind: i32 = 0
+    let rmin: u64 = w
+    let rmax: u64 = 0
+    let orig_alen = active.len()
+    if orig_alen > 0 {
+        let act = active.slice_mut(0, orig_alen)
+        let alen = orig_alen
+        let i: u64 = 0
+        while i < alen {
+            let eidx = act[i].to_u64()
+            let e = edges[eidx]
+            if e.y1 > y1_row {
+                let x0 = e.x
+                let x1 = x0 + e.dx_dy
+                let dy_fp = if e.dir > 0.0f32 { FP_ONE } else { 0 - FP_ONE }
+                accum_row_seg_fp(mut delta, x0, x1, dy_fp, w, wf, mut left_wind, mut rmin, mut rmax)
+                edges[eidx].x = x1
+                i += 1
+            } else {
+                let dy = e.y1 - yf
+                if dy > 0.0f32 {
+                    let x0 = e.x
+                    accum_row_seg_fp(mut delta, x0, x0 + dy * e.dx_dy, fp_round((dy * e.dir) * FP_ONE_F), w, wf, mut left_wind, mut rmin, mut rmax)
+                }
+                alen -= 1
+                act[i] = act[alen]
+            }
+        }
+        if alen != orig_alen { active.truncate(alen) }
+    }
+    let head = heads[y]
+    if head != EDGE_NONE {
+        heads[y] = EDGE_NONE
+        while head != EDGE_NONE {
+            let eidx = head.to_u64()
+            let e = edges[eidx]
+            let next = e.next
+            let ey1 = if e.y1 < y1_row { e.y1 } else { y1_row }
+            let dy = ey1 - e.y0
+            let x0 = e.x
+            let x1 = x0 + dy * e.dx_dy
+            if dy > 0.0f32 {
+                accum_row_seg_fp(mut delta, x0, x1, fp_round((dy * e.dir) * FP_ONE_F), w, wf, mut left_wind, mut rmin, mut rmax)
+            }
+            if e.y1 > y1_row {
+                edges[eidx].x = x1
+                active.push(head)
+            }
+            head = next
+        }
+    }
+    delta[w] = 0
+    (left_wind, rmin, rmax)
+}
+
+@inline
+@overflow(wrap)
+priv fn scan_zero_delta(delta: [i32], start: u64, limit: u64) -> u64 {
+    let x = start
+    if start >= limit || limit > delta.len { return x }
+    let zero8 = std.simd.i32x8.splat(0i32)
+    while limit - x >= 16 {
+        let v0 = std.simd.i32x8.load_slice(delta, x)
+        let v1 = std.simd.i32x8.load_slice(delta, x + 8)
+        if std.simd.boolx8.bitmask((v0 | v1) != zero8) != 0 {
+            let m0 = std.simd.boolx8.bitmask(v0 != zero8)
+            if m0 != 0 { return x + m0.trailing_zeros().to_u64() }
+            return x + 8 + std.simd.boolx8.bitmask(v1 != zero8).trailing_zeros().to_u64()
+        }
+        x += 16
+    }
+    if limit - x >= 8 {
+        let m = std.simd.boolx8.bitmask(std.simd.i32x8.load_slice(delta, x) != zero8)
+        if m != 0 { return x + m.trailing_zeros().to_u64() }
+        x += 8
+    }
+    while x < limit && delta[x] == 0 { x += 1 }
+    x
+}
+
+@overflow(wrap)
+priv fn raster_fill_solid_rows(
+    mut pixels: [u8], mut heads: [u32], mut edges: [Edge], mut active: Vec<u32>, mut delta: [i32],
+    min_y: u64, max_y: u64, w: u64, dst_stride: u64, base_off: u64, even_odd: bool, color: u32,
+) {
+    let wf = w.to_i32().to_f32()
+    let opaque = (color >> 24) == 255
+    let row_off = base_off + min_y * dst_stride
+    for y in min_y..max_y {
+        let (left_wind, raw_min, rmax_raw) = step_scanline_edges_fast(mut heads, mut edges, mut active, mut delta, y, w, wf)
+        let rmin = if left_wind != 0 { 0u64 } else { raw_min }
+        let rmax = if rmax_raw <= delta.len { rmax_raw } else { delta.len }
+        if rmin < rmax || left_wind != 0 {
+            let acc = left_wind; let x = rmin
+            let cur_cov = coverage_u32(acc, even_odd)
+            while x < rmax {
+                let d = delta[x]
+                if d == 0 {
+                    let run_start = x
+                    x = scan_zero_delta(delta, x + 1, rmax)
+                    if cur_cov > 0u32 {
+                        fill_solid_span_cov(mut pixels, row_off, run_start, x, color, cur_cov)
+                    }
+                } else {
+                    delta[x] = 0; acc += d
+                    cur_cov = coverage_u32(acc, even_odd)
+                    if cur_cov > 0u32 { write_grad_px(mut pixels, row_off + (x << 2u32), color, cur_cov, opaque) }
+                    x += 1
+                }
+            }
+            if rmax < w && cur_cov > 0u32 { fill_solid_span_cov(mut pixels, row_off, rmax, w, color, cur_cov) }
+        }
+        row_off += dst_stride
+    }
+}
+
+@derive(Copy)
+priv struct ClippedTarget {
+    priv width: u64,
+    priv height: u64,
+    priv dst_stride: u64,
+    priv base_off: u64,
+}
+
+/// Intersects `clip` with `canvas`, shifts `tf` into clip-local coordinates, and builds edges.
+/// Resets `sc.min_y`/`sc.max_y` to an empty span and returns `.None` when nothing can be painted.
+priv fn prepare_clipped_edges(
+    canvas: Canvas, path: PathBuf, tf: Transform, clip: ClipRect, mut sc: RasterScratch,
+) -> Option<ClippedTarget> {
+    let w = canvas.width
+    let h = canvas.height
+    sc.min_y = h
+    sc.max_y = 0
+    if path.cmds.len() == 0 || w == 0 || h == 0 { return .None }
+    let x1 = std.num.min(clip.x1, w)
+    let y1 = std.num.min(clip.y1, h)
+    if clip.x0 >= x1 || clip.y0 >= y1 || w > (canvas.pixels.len() >> 2) / h { return .None }
+    let cw = x1 - clip.x0
+    let ch = y1 - clip.y0
+    let ctf = if clip.x0 == 0 && clip.y0 == 0 {
+        tf
+    } else {
+        Transform { e: tf.e - clip.x0.to_f64(), f: tf.f - clip.y0.to_f64(), ..tf }
+    }
+    build_edges(path, ctf, cw, ch, mut sc)
+    if sc.min_y >= sc.max_y {
+        sc.min_y = h
+        sc.max_y = 0
+        return .None
+    }
+    .Some(ClippedTarget {
+        width: cw,
+        height: ch,
+        dst_stride: w << 2,
+        base_off: (clip.y0 * w + clip.x0) << 2,
+    })
+}
+
+/// Fills `path` transformed by `tf` with `color`, clipped to device-pixel rectangle `clip`.
+priv fn raster_fill_solid_clipped(
+    mut canvas: Canvas,
+    path: PathBuf,
+    tf: Transform,
+    rule: FillRule,
+    color: u32,
+    clip: ClipRect,
+    mut sc: RasterScratch,
+) {
+    if (color >> 24) == 0 { return }
+    let .Some(target) = prepare_clipped_edges(canvas, path, tf, clip, mut sc) else { return }
+    let pixels = canvas.pixels.slice_mut(0, canvas.pixels.len())
+    let heads = sc.heads.slice_mut(0, target.height)
+    let edges = sc.edges.slice_mut(0, sc.edges.len())
+    let delta = sc.delta.slice_mut(0, target.width + 1)
+    raster_fill_solid_rows(
+        mut pixels, mut heads, mut edges, mut sc.active, mut delta,
+        sc.min_y, sc.max_y, target.width, target.dst_stride, target.base_off,
+        rule is .EvenOdd, color,
+    )
+    sc.min_y += clip.y0
+    sc.max_y += clip.y0
+}
+
+/// Fills `path` transformed by `tf` with packed premultiplied solid color `color`.
+pub fn raster_fill_solid(
+    mut canvas: Canvas,
+    path: PathBuf,
+    tf: Transform,
+    rule: FillRule,
+    color: u32,
+    mut sc: RasterScratch,
+) {
+    let clip = ClipRect { x0: 0, y0: 0, x1: canvas.width, y1: canvas.height }
+    raster_fill_solid_clipped(mut canvas, path, tf, rule, color, clip, mut sc)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn write_grad_px(mut pixels: [u8], off: u64, col: u32, cov: u32, opaque_lut: bool) {
+    if opaque_lut && cov == 255u32 {
+        std.bytes.store_u32_le_slice(mut pixels, off, col)
+    } else if (col >> 24u32) > 0u32 {
+        let src = if cov == 255u32 { col } else { scale_premul(col, cov) }
+        let sa = src >> 24u32
+        if sa > 0u32 {
+            std.bytes.store_u32_le_slice(mut pixels, off, blend_over_inv(std.bytes.load_u32_le(pixels, off), src, 255u32 - sa))
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn store_grad_8(mut pixels: [u8], off: u64, sv: simd<u32, 8>, all_opaque: bool, cov: u32) {
+    if all_opaque && cov == 255u32 {
+        std.simd.u32x8.store(sv, mut pixels, off)
+    } else {
+        let sc = if cov == 255u32 { sv } else { scale_premul_8(sv, std.simd.u32x8.splat(cov)) }
+        let dv = std.simd.u32x8.load(pixels, off)
+        std.simd.u32x8.store(blend_over_inv_8(dv, sc, std.simd.u32x8.splat(255u32) - (sc >> 24u32)), mut pixels, off)
+    }
+}
+
+@overflow(wrap)
+priv fn composite_grad_loop(
+    mut pixels: [u8], off_in: u64, count: u64,
+    row_t0: f64, rf_in: f64, gx: f64, spread: SpreadMethod, lut: [u32], all_opaque: bool, cov: u32,
+) {
+    if lut.len < 256 || count == 0 || off_in > pixels.len || count > ((pixels.len - off_in) >> 2u32) { return }
+    let off = off_in; let rf = rf_in; let rem = count
+    while rem >= 8 {
+        let sv = std.simd.u32x8.from_array([
+            lut[grad_lut_index(spread, row_t0 + gx * rf)], lut[grad_lut_index(spread, row_t0 + gx * (rf + 1.0))],
+            lut[grad_lut_index(spread, row_t0 + gx * (rf + 2.0))], lut[grad_lut_index(spread, row_t0 + gx * (rf + 3.0))],
+            lut[grad_lut_index(spread, row_t0 + gx * (rf + 4.0))], lut[grad_lut_index(spread, row_t0 + gx * (rf + 5.0))],
+            lut[grad_lut_index(spread, row_t0 + gx * (rf + 6.0))], lut[grad_lut_index(spread, row_t0 + gx * (rf + 7.0))],
+        ])
+        store_grad_8(mut pixels, off, sv, all_opaque, cov)
+        rf += 8.0; off += 32; rem -= 8
+    }
+    while rem > 0 { write_grad_px(mut pixels, off, lut[grad_lut_index(spread, row_t0 + gx * rf)], cov, all_opaque); rf += 1.0; off += 4; rem -= 1 }
+}
+
+@overflow(wrap)
+priv fn composite_grad_span(
+    mut pixels: [u8], row_off: u64, x0: u64, x1: u64,
+    row_t0: f64, gx: f64, spread: SpreadMethod, lut: [u32], all_opaque: bool, cov: u32,
+) {
+    if lut.len < 256 || x0 >= x1 || cov == 0u32 { return }
+    if gx == 0.0 { fill_solid_span_cov(mut pixels, row_off, x0, x1, lut[grad_lut_index(spread, row_t0)], cov); return }
+    let rx = x0; let rx_end = x1
+    if spread is .Pad {
+        let ta = row_t0 + gx * (rx.to_i32().to_f64() + 0.5)
+        let tb = row_t0 + gx * ((rx_end - 1).to_i32().to_f64() + 0.5)
+        if ta <= 0.0 && tb <= 0.0 { fill_solid_span_cov(mut pixels, row_off, rx, rx_end, lut[0], cov); return }
+        if ta >= 1.0 && tb >= 1.0 { fill_solid_span_cov(mut pixels, row_off, rx, rx_end, lut[255], cov); return }
+        if rx_end - rx >= 16 && gx > 0.0 {
+            let rxf = rx.to_i32().to_f64(); let ref_ = rx_end.to_i32().to_f64()
+            if ta < 0.0 {
+                let cf = (-row_t0) / gx - 1.5
+                let cut = if cf <= rxf { rx } else if cf >= ref_ { rx_end } else { cf.to_i32().to_u64() }
+                if cut > rx && row_t0 + gx * ((cut - 1).to_i32().to_f64() + 0.5) <= 0.0 { fill_solid_span_cov(mut pixels, row_off, rx, cut, lut[0], cov); rx = cut }
+            }
+            if tb > 1.0 && rx < rx_end {
+                let cf = (1.0 - row_t0) / gx + 1.5
+                let cut = if cf >= ref_ { rx_end } else if cf <= rxf { rx } else { cf.to_i32().to_u64() }
+                if cut < rx_end && row_t0 + gx * (cut.to_i32().to_f64() + 0.5) >= 1.0 { fill_solid_span_cov(mut pixels, row_off, cut, rx_end, lut[255], cov); rx_end = cut }
+            }
+        }
+    }
+    if rx < rx_end {
+        composite_grad_loop(mut pixels, row_off + (rx << 2u32), rx_end - rx, row_t0, rx.to_i32().to_f64() + 0.5, gx, spread, lut, all_opaque, cov)
+    }
+}
+
+@overflow(wrap)
+priv fn raster_fill_gradient_rows(
+    mut pixels: [u8], mut heads: [u32], mut edges: [Edge], mut active: Vec<u32>, mut delta: [i32],
+    lut: [u32], min_y: u64, max_y: u64, w: u64, dst_stride: u64, base_off: u64, even_odd: bool,
+    gx: f64, gy: f64, g0: f64, spread: SpreadMethod, all_opaque: bool,
+) {
+    if lut.len() < 256 { return }
+    let wf = w.to_i32().to_f32()
+    let row_off = base_off + min_y * dst_stride
+    for y in min_y..max_y {
+        let (left_wind, raw_min, rmax_raw) = step_scanline_edges_fast(mut heads, mut edges, mut active, mut delta, y, w, wf)
+        let rmin = if left_wind != 0 { 0u64 } else { raw_min }
+        let rmax = if rmax_raw <= delta.len { rmax_raw } else { delta.len }
+        if rmin < rmax || left_wind != 0 {
+            let row_t0 = gy * (y.to_i32().to_f64() + 0.5) + g0
+            let acc = left_wind; let x = rmin
+            let cur_cov = coverage_u32(acc, even_odd)
+            while x < rmax {
+                let d = delta[x]
+                if d != 0 {
+                    delta[x] = 0; acc += d
+                    cur_cov = coverage_u32(acc, even_odd)
+                    if cur_cov > 0u32 {
+                        write_grad_px(mut pixels, row_off + (x << 2u32), lut[grad_lut_index(spread, row_t0 + gx * (x.to_i32().to_f64() + 0.5))], cur_cov, all_opaque)
+                    }
+                    x += 1
+                } else {
+                    let run_end = scan_zero_delta(delta, x + 1, rmax)
+                    if cur_cov > 0u32 { composite_grad_span(mut pixels, row_off, x, run_end, row_t0, gx, spread, lut, all_opaque, cur_cov) }
+                    x = run_end
+                }
+            }
+            if rmax < w && cur_cov > 0u32 {
+                let t = row_t0 + gx * (rmax.to_i32().to_f64() + 0.5)
+                let off = row_off + (rmax << 2u32); let rem = w - rmax
+                if off <= pixels.len && rem <= ((pixels.len - off) >> 2u32) {
+                    while rem >= 8 {
+                        let t1 = t + gx; let t2 = t1 + gx; let t3 = t2 + gx; let t4 = t3 + gx; let t5 = t4 + gx; let t6 = t5 + gx; let t7 = t6 + gx
+                        let sv = std.simd.u32x8.from_array([lut[grad_lut_index(spread, t)], lut[grad_lut_index(spread, t1)], lut[grad_lut_index(spread, t2)], lut[grad_lut_index(spread, t3)], lut[grad_lut_index(spread, t4)], lut[grad_lut_index(spread, t5)], lut[grad_lut_index(spread, t6)], lut[grad_lut_index(spread, t7)]])
+                        store_grad_8(mut pixels, off, sv, all_opaque, cur_cov)
+                        t = t7 + gx; off += 32; rem -= 8
+                    }
+                    while rem > 0 { write_grad_px(mut pixels, off, lut[grad_lut_index(spread, t)], cur_cov, all_opaque); t += gx; off += 4; rem -= 1 }
+                }
+            }
+        }
+        row_off += dst_stride
+    }
+}
+
+@overflow(wrap)
+priv fn raster_fill_radial_gradient_rows(
+    mut pixels: [u8], mut heads: [u32], mut edges: [Edge], mut active: Vec<u32>, mut delta: [i32],
+    lut: [u32], min_y: u64, max_y: u64, w: u64, dst_stride: u64, base_off: u64, even_odd: bool,
+    shader: GradShader, x_off: f64, y_off: f64, all_opaque: bool,
+) {
+    if lut.len() < 256 { return }
+    let wf = w.to_i32().to_f32()
+    let row_off = base_off + min_y * dst_stride
+    let inv = shader.inv
+    let spread = shader.spread
+    for y in min_y..max_y {
+        let (left_wind, raw_min, rmax_raw) = step_scanline_edges_fast(mut heads, mut edges, mut active, mut delta, y, w, wf)
+        let rmin = if left_wind != 0 { 0u64 } else { raw_min }
+        let rmax = if rmax_raw <= delta.len { rmax_raw } else { delta.len }
+        if rmin < rmax || left_wind != 0 {
+            let py_dev = y_off + y.to_i32().to_f64() + 0.5
+            let row_px0 = inv.c * py_dev + inv.e + inv.a * (x_off + 0.5)
+            let row_py0 = inv.d * py_dev + inv.f + inv.b * (x_off + 0.5)
+            let acc = left_wind
+            let x = rmin
+            let cur_cov = coverage_u32(acc, even_odd)
+            while x < rmax {
+                let d = delta[x]
+                if d != 0 {
+                    delta[x] = 0
+                    acc += d
+                    cur_cov = coverage_u32(acc, even_odd)
+                    if cur_cov > 0u32 {
+                        let xf = x.to_i32().to_f64()
+                        if eval_radial_t(shader, row_px0 + inv.a * xf, row_py0 + inv.b * xf) is .Some(t) {
+                            write_grad_px(mut pixels, row_off + (x << 2u32), lut[grad_lut_index(spread, t)], cur_cov, all_opaque)
+                        }
+                    }
+                    x += 1
+                } else {
+                    let run_end = scan_zero_delta(delta, x + 1, rmax)
+                    if cur_cov > 0u32 {
+                        let xf = x.to_i32().to_f64()
+                        let px = row_px0 + inv.a * xf
+                        let py = row_py0 + inv.b * xf
+                        let off = row_off + (x << 2u32)
+                        let rem = run_end - x
+                        if off <= pixels.len && rem <= ((pixels.len - off) >> 2u32) {
+                            while rem > 0 {
+                                if eval_radial_t(shader, px, py) is .Some(t) {
+                                    write_grad_px(mut pixels, off, lut[grad_lut_index(spread, t)], cur_cov, all_opaque)
+                                }
+                                px += inv.a; py += inv.b; off += 4; rem -= 1
+                            }
+                        }
+                    }
+                    x = run_end
+                }
+            }
+            if rmax < w && cur_cov > 0u32 {
+                let xf = rmax.to_i32().to_f64()
+                let px = row_px0 + inv.a * xf
+                let py = row_py0 + inv.b * xf
+                let off = row_off + (rmax << 2u32)
+                let rem = w - rmax
+                if off <= pixels.len && rem <= ((pixels.len - off) >> 2u32) {
+                    while rem > 0 {
+                        if eval_radial_t(shader, px, py) is .Some(t) {
+                            write_grad_px(mut pixels, off, lut[grad_lut_index(spread, t)], cur_cov, all_opaque)
+                        }
+                        px += inv.a; py += inv.b; off += 4; rem -= 1
+                    }
+                }
+            }
+        }
+        row_off += dst_stride
+    }
+}
+
+/// Fills `path` with a linear or radial gradient LUT shader, clipped to device-pixel rectangle `clip`.
+priv fn raster_fill_gradient_lut_clipped(
+    mut canvas: Canvas, path: PathBuf, tf: Transform, rule: FillRule,
+    shader: GradShader, lut: [u32], all_opaque: bool, all_zero: bool,
+    clip: ClipRect, mut sc: RasterScratch,
+) {
+    if !shader.valid {
+        raster_fill_solid_clipped(
+            mut canvas, path, tf, rule, shader.degenerate_color, clip, mut sc,
+        )
+        return
+    }
+    if all_zero || lut.len() < 256 { return }
+    if shader.is_radial {
+        let .Some(target) = prepare_clipped_edges(canvas, path, tf, clip, mut sc) else { return }
+        let pixels = canvas.pixels.slice_mut(0, canvas.pixels.len())
+        let heads = sc.heads.slice_mut(0, target.height)
+        let edges = sc.edges.slice_mut(0, sc.edges.len())
+        let delta = sc.delta.slice_mut(0, target.width + 1)
+        raster_fill_radial_gradient_rows(
+            mut pixels, mut heads, mut edges, mut sc.active, mut delta,
+            lut[0..256], sc.min_y, sc.max_y, target.width, target.dst_stride, target.base_off,
+            rule is .EvenOdd, shader, clip.x0.to_f64(), clip.y0.to_f64(), all_opaque,
+        )
+        sc.min_y += clip.y0
+        sc.max_y += clip.y0
+        return
+    }
+    let g0 = if clip.x0 == 0 && clip.y0 == 0 {
+        shader.g0
+    } else {
+        shader.g0 + shader.gx * clip.x0.to_f64() + shader.gy * clip.y0.to_f64()
+    }
+    if !g0.is_finite() {
+        sc.min_y = canvas.height
+        sc.max_y = 0
+        return
+    }
+    let .Some(target) = prepare_clipped_edges(canvas, path, tf, clip, mut sc) else { return }
+    let pixels = canvas.pixels.slice_mut(0, canvas.pixels.len())
+    let heads = sc.heads.slice_mut(0, target.height)
+    let edges = sc.edges.slice_mut(0, sc.edges.len())
+    let delta = sc.delta.slice_mut(0, target.width + 1)
+    raster_fill_gradient_rows(
+        mut pixels, mut heads, mut edges, mut sc.active, mut delta,
+        lut[0..256], sc.min_y, sc.max_y, target.width, target.dst_stride, target.base_off,
+        rule is .EvenOdd, shader.gx, shader.gy, g0, shader.spread, all_opaque,
+    )
+    sc.min_y += clip.y0
+    sc.max_y += clip.y0
+}
+
+/// Fills `path` transformed by `tf` with a prepared linear gradient shader.
+pub fn raster_fill_gradient(
+    mut canvas: Canvas, path: PathBuf, tf: Transform, rule: FillRule, shader: GradShader, mut sc: RasterScratch,
+) {
+    let clip = ClipRect { x0: 0, y0: 0, x1: canvas.width, y1: canvas.height }
+    raster_fill_gradient_lut_clipped(
+        mut canvas, path, tf, rule, shader, shader.lut.view_of(),
+        shader.all_opaque, shader.all_zero, clip, mut sc,
+    )
+}
+
+@overflow(wrap)
+priv fn composite_layer_slice(mut dst_s: [u8], src_s: [u8], op: u32) {
+    let n = if dst_s.len < src_s.len { dst_s.len } else { src_s.len }
+    let vzero = std.simd.u32x8.splat(0u32)
+    let v255 = std.simd.u32x8.splat(255u32)
+    let vop = std.simd.u32x8.splat(op)
+    let i: u64 = 0
+    while n >= 32 && i <= n - 32 {
+        let sv = std.simd.u32x8.load(src_s, i)
+        let nz: u32 = (sv != vzero).bitmask()
+        if nz != 0u32 {
+            let sc = if op == 255u32 { sv } else { scale_premul_8(sv, vop) }
+            let sa = sc >> 24u32
+            if op == 255u32 && (sa != v255).bitmask() == 0u32 {
+                std.simd.u32x8.store(sv, mut dst_s, i)
+            } else if ((sc != vzero).bitmask() & (sa == vzero).bitmask()) == 0u32 {
+                let dv = std.simd.u32x8.load(dst_s, i)
+                std.simd.u32x8.store(blend_over_inv_8(dv, sc, v255 - sa), mut dst_s, i)
+            } else { composite_layer_scalar(mut dst_s, src_s, i, i + 32, op) }
+        }
+        i += 32
+    }
+    composite_layer_scalar(mut dst_s, src_s, i, n, op)
+}
+
+@inline
+@overflow(wrap)
+priv fn composite_layer_scalar(mut dst_s: [u8], src_s: [u8], start: u64, end: u64, op: u32) {
+    let i = start
+    while i + 4 <= end {
+        let sp = std.bytes.load_u32_le(src_s, i)
+        if sp != 0u32 { std.bytes.store_u32_le_slice(mut dst_s, i, blend_over(std.bytes.load_u32_le(dst_s, i), if op == 255u32 { sp } else { scale_premul(sp, op) })) }
+        i += 4
+    }
+}
+
+priv fn composite_layer_rows(mut dst: Canvas, src: Canvas, opacity: f64, y0: u64, y1: u64) {
+    let op = (clamp_f64(opacity, 0.0, 1.0) * 255.0 + 0.5).to_i32().to_u32()
+    if op == 0u32 || y0 >= y1 || dst.width == 0 { return }
+    let start = (y0 * dst.width) << 2
+    let end = (y1 * dst.width) << 2
+    let lim = if dst.pixels.len() < src.pixels.len() { dst.pixels.len() } else { src.pixels.len() }
+    let stop = if end < lim { end } else { lim }
+    if start < stop {
+        composite_layer_slice(mut dst.pixels.slice_mut(start, stop), src.pixels.view_of()[start..stop], op)
+    }
+}
+
+/// Composites an offscreen premultiplied layer `src` onto `dst` with `opacity in [0, 1]`.
+pub fn composite_layer(mut dst: Canvas, src: Canvas, opacity: f64) {
+    let op = (clamp_f64(opacity, 0.0, 1.0) * 255.0 + 0.5).to_i32().to_u32()
+    if op == 0u32 { return }
+    let n = if dst.pixels.len() < src.pixels.len() { dst.pixels.len() } else { src.pixels.len() }
+    if n >= 4 { composite_layer_slice(mut dst.pixels.slice_mut(0, n), src.pixels.view_of()[0..n], op) }
+}
+
+/// Single-channel 8-bit coverage mask used for `<clipPath>` union/intersection.
+priv struct MaskBuf {
+    priv width: u64,
+    priv height: u64,
+    priv alpha: Vec<u8>,
+}
+
+priv fn mask_empty() -> MaskBuf {
+    MaskBuf { width: 0, height: 0, alpha: Vec.with_capacity<u8>(0) }
+}
+
+priv fn mask_try_new(width: u64, height: u64) -> MaskBuf fails { Error } {
+    let _ = validate_canvas_size(width, height)?
+    MaskBuf { width, height, alpha: Vec.filled<u8>(width * height, 0u8) }
+}
+
+priv fn mask_clear_rows(mut mask: MaskBuf, y0: u64, y1: u64) {
+    if y0 >= y1 || mask.width == 0 { return }
+    let start = y0 * mask.width
+    let end = std.num.min(y1 * mask.width, mask.alpha.len())
+    if start < end {
+        let s = mask.alpha.slice_mut(start, end)
+        for i in 0..s.len { s[i] = 0u8 }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mask_blend_cov(dst: u8, cov: u32) -> u8 {
+    if cov >= 255u32 { return 255u8 }
+    let d = dst.to_u32()
+    if d == 0u32 { return cov.to_u8() }
+    if d == 255u32 { return 255u8 }
+    (cov + div255(d * (255u32 - cov))).to_u8()
+}
+
+@overflow(wrap)
+priv fn raster_fill_mask_union_rows(
+    mut alpha: [u8], mut heads: [u32], mut edges: [Edge], mut active: Vec<u32>, mut delta: [i32],
+    min_y: u64, max_y: u64, w: u64, stride: u64, base_off: u64, even_odd: bool,
+) {
+    let wf = w.to_i32().to_f32()
+    let row_off = base_off + min_y * stride
+    for y in min_y..max_y {
+        let (left_wind, raw_min, rmax_raw) = step_scanline_edges_fast(mut heads, mut edges, mut active, mut delta, y, w, wf)
+        let rmin = if left_wind != 0 { 0u64 } else { raw_min }
+        let rmax = if rmax_raw <= delta.len { rmax_raw } else { delta.len }
+        if rmin < rmax || left_wind != 0 {
+            let acc = left_wind
+            let x = rmin
+            let cur_cov = coverage_u32(acc, even_odd)
+            while x < rmax {
+                let d = delta[x]
+                if d == 0 {
+                    let run_start = x
+                    x = scan_zero_delta(delta, x + 1, rmax)
+                    if cur_cov > 0u32 {
+                        let off = row_off + run_start
+                        let end = std.num.min(row_off + x, alpha.len)
+                        if cur_cov >= 255u32 {
+                            for p in off..end { alpha[p] = 255u8 }
+                        } else {
+                            for p in off..end { alpha[p] = mask_blend_cov(alpha[p], cur_cov) }
+                        }
+                    }
+                } else {
+                    delta[x] = 0
+                    acc += d
+                    cur_cov = coverage_u32(acc, even_odd)
+                    if cur_cov > 0u32 && row_off + x < alpha.len {
+                        alpha[row_off + x] = mask_blend_cov(alpha[row_off + x], cur_cov)
+                    }
+                    x += 1
+                }
+            }
+            if rmax < w && cur_cov > 0u32 {
+                let off = row_off + rmax
+                let end = std.num.min(row_off + w, alpha.len)
+                if cur_cov >= 255u32 {
+                    for p in off..end { alpha[p] = 255u8 }
+                } else {
+                    for p in off..end { alpha[p] = mask_blend_cov(alpha[p], cur_cov) }
+                }
+            }
+        }
+        row_off += stride
+    }
+}
+
+/// Rasterizes `path` into `mask` using `SrcOver` alpha union (exact match to SVG `<clipPath>`).
+priv fn raster_fill_mask_union_clipped(
+    mut mask: MaskBuf, path: PathBuf, tf: Transform, rule: FillRule, clip: ClipRect, mut sc: RasterScratch,
+) {
+    let w = mask.width
+    let h = mask.height
+    sc.min_y = h
+    sc.max_y = 0
+    if path.cmds.len() == 0 || w == 0 || h == 0 { return }
+    let x1 = std.num.min(clip.x1, w)
+    let y1 = std.num.min(clip.y1, h)
+    if clip.x0 >= x1 || clip.y0 >= y1 || mask.alpha.len() < w * h { return }
+    let cw = x1 - clip.x0
+    let ch = y1 - clip.y0
+    let ctf = if clip.x0 == 0 && clip.y0 == 0 {
+        tf
+    } else {
+        Transform { e: tf.e - clip.x0.to_f64(), f: tf.f - clip.y0.to_f64(), ..tf }
+    }
+    build_edges(path, ctf, cw, ch, mut sc)
+    if sc.min_y >= sc.max_y {
+        sc.min_y = h
+        sc.max_y = 0
+        return
+    }
+    let alpha = mask.alpha.slice_mut(0, mask.alpha.len())
+    let heads = sc.heads.slice_mut(0, ch)
+    let edges = sc.edges.slice_mut(0, sc.edges.len())
+    let delta = sc.delta.slice_mut(0, cw + 1)
+    let base_off = clip.y0 * w + clip.x0
+    raster_fill_mask_union_rows(
+        mut alpha, mut heads, mut edges, mut sc.active, mut delta,
+        sc.min_y, sc.max_y, cw, w, base_off, rule is .EvenOdd,
+    )
+    sc.min_y += clip.y0
+    sc.max_y += clip.y0
+}
+
+/// Multiplies `dst` mask by `src` mask over rows `[y0, y1)` (clip intersection).
+priv fn mask_intersect_rows(mut dst: MaskBuf, src: MaskBuf, y0: u64, y1: u64) {
+    if y0 >= y1 || dst.width == 0 || dst.width != src.width || dst.height != src.height { return }
+    let start = y0 * dst.width
+    let end = std.num.min(y1 * dst.width, std.num.min(dst.alpha.len(), src.alpha.len()))
+    if start >= end { return }
+    let d = dst.alpha.slice_mut(start, end)
+    let s = src.alpha.view_of()[start..end]
+    for i in 0..d.len {
+        let m = s[i]
+        if m == 0u8 {
+            d[i] = 0u8
+        } else if m < 255u8 && d[i] != 0u8 {
+            d[i] = div255(d[i].to_u32() * m.to_u32()).to_u8()
+        }
+    }
+}
+
+/// Modulates premultiplied RGBA8 `canvas` rows `[y0, y1)` by 1-byte alpha `mask`.
+priv fn canvas_apply_alpha_mask_rows(mut canvas: Canvas, mask: MaskBuf, y0: u64, y1: u64) {
+    if y0 >= y1 || canvas.width == 0 || canvas.width != mask.width || canvas.height != mask.height { return }
+    let px_start = y0 * canvas.width
+    let px_end = std.num.min(y1 * canvas.width, mask.alpha.len())
+    let byte_end = px_end << 2u32
+    if byte_end > canvas.pixels.len() { return }
+    let dst = canvas.pixels.slice_mut(0, byte_end)
+    let m_s = mask.alpha.view_of()
+    for p in px_start..px_end {
+        let off = p << 2u32
+        let m = m_s[p].to_u32()
+        if m == 0u32 {
+            std.bytes.store_u32_le_slice(mut dst, off, 0u32)
+        } else if m < 255u32 {
+            let cur = std.bytes.load_u32_le(dst, off)
+            if cur != 0u32 {
+                std.bytes.store_u32_le_slice(mut dst, off, scale_premul(cur, m))
+            }
+        }
+    }
+}
+
+/// Modulates premultiplied RGBA8 `canvas` rows `[y0, y1)` by an SVG `<mask>` canvas
+/// (`is_alpha = false` uses SVG 1.1 luminance `ceil(0.2126*pr + 0.7152*pg + 0.0722*pb)`,
+/// `is_alpha = true` uses the mask's alpha channel).
+priv fn canvas_apply_luma_mask_rows(mut canvas: Canvas, mask_canvas: Canvas, is_alpha: bool, y0: u64, y1: u64) {
+    if y0 >= y1 || canvas.width == 0 || canvas.width != mask_canvas.width || canvas.height != mask_canvas.height { return }
+    let start = (y0 * canvas.width) << 2u32
+    let end = std.num.min((y1 * canvas.width) << 2u32, std.num.min(canvas.pixels.len(), mask_canvas.pixels.len()))
+    if start >= end { return }
+    let dst = canvas.pixels.slice_mut(start, end)
+    let src = mask_canvas.pixels.view_of()[start..end]
+    let i: u64 = 0
+    while i + 4 <= dst.len {
+        let cur = std.bytes.load_u32_le(dst, i)
+        if cur != 0u32 {
+            let mp = std.bytes.load_u32_le(src, i)
+            let m: u32 = if mp == 0u32 {
+                0u32
+            } else if is_alpha {
+                (mp >> 24u32) & 0xFFu32
+            } else {
+                let pr = (mp & 0xFFu32).to_f64()
+                let pg = ((mp >> 8u32) & 0xFFu32).to_f64()
+                let pb = ((mp >> 16u32) & 0xFFu32).to_f64()
+                let lf = std.f64.ceil(pr * 0.2126 + pg * 0.7152 + pb * 0.0722)
+                if lf <= 0.0 { 0u32 } else if lf >= 255.0 { 255u32 } else { lf.to_u32() }
+            }
+            if m == 0u32 {
+                std.bytes.store_u32_le_slice(mut dst, i, 0u32)
+            } else if m < 255u32 {
+                std.bytes.store_u32_le_slice(mut dst, i, scale_premul(cur, m))
+            }
+        }
+        i += 4
+    }
+}
+
+/// Clears all pixels in `canvas` rows `[y0, y1)` that lie outside `rect` (zero allocation).
+priv fn canvas_clip_to_rect_rows(mut canvas: Canvas, rect: ClipRect, y0: u64, y1: u64) {
+    let w = canvas.width
+    let h = canvas.height
+    if y0 >= y1 || w == 0 || h == 0 { return }
+    let r_y0 = std.num.min(y0, h)
+    let r_y1 = std.num.min(y1, h)
+    if r_y0 >= r_y1 { return }
+    let rx0 = std.num.min(rect.x0, w)
+    let rx1 = std.num.min(rect.x1, w)
+    let ry0 = std.num.min(rect.y0, h)
+    let ry1 = std.num.min(rect.y1, h)
+    if rx0 >= rx1 || ry0 >= ry1 || ry1 <= r_y0 || ry0 >= r_y1 {
+        canvas_clear_rows(mut canvas, r_y0, r_y1, 0u32)
+        return
+    }
+    if r_y0 < ry0 { canvas_clear_rows(mut canvas, r_y0, ry0, 0u32) }
+    if ry1 < r_y1 { canvas_clear_rows(mut canvas, ry1, r_y1, 0u32) }
+    if rx0 == 0 && rx1 == w { return }
+    let iy0 = std.num.max(r_y0, ry0)
+    let iy1 = std.num.min(r_y1, ry1)
+    let stride = w << 2u32
+    let byte_end = iy1 * stride
+    if byte_end > canvas.pixels.len() { return }
+    let dst = canvas.pixels.slice_mut(0, byte_end)
+    let left_bytes = rx0 << 2u32
+    let right_off = rx1 << 2u32
+    for y in iy0..iy1 {
+        let row = y * stride
+        if left_bytes > 0 {
+            let i: u64 = 0
+            while i + 4 <= left_bytes {
+                std.bytes.store_u32_le_slice(mut dst, row + i, 0u32)
+                i += 4
+            }
+        }
+        if right_off < stride {
+            let i = right_off
+            while i + 4 <= stride {
+                std.bytes.store_u32_le_slice(mut dst, row + i, 0u32)
+                i += 4
+            }
+        }
+    }
+}
+
+/// Modulates premultiplied RGBA8 `canvas` inside `[ox, ox + rw) x [oy, oy + rh)` (intersected
+/// with `[clip_y0, clip_y1)`) using a tight/banded `mask_canvas` whose `(0, 0)` maps to `(ox, oy)`.
+priv fn canvas_apply_luma_mask_rect(
+    mut canvas: Canvas, mask_canvas: Canvas, is_alpha: bool,
+    ox: u64, oy: u64, rw: u64, rh: u64, clip_y0: u64, clip_y1: u64,
+) {
+    let cw = canvas.width
+    let ch = canvas.height
+    if rw == 0 || rh == 0 || ox >= cw || oy >= ch { return }
+    let w = std.num.min(rw, std.num.min(cw - ox, mask_canvas.width))
+    let h = std.num.min(rh, std.num.min(ch - oy, mask_canvas.height))
+    let y_start = std.num.max(oy, clip_y0)
+    let y_end = std.num.min(oy + h, clip_y1)
+    if w == 0 || y_start >= y_end { return }
+    let dst_stride = cw << 2u32
+    let src_stride = mask_canvas.width << 2u32
+    let row_bytes = w << 2u32
+    if y_end * dst_stride > canvas.pixels.len() { return }
+    if (y_end - oy) * src_stride > mask_canvas.pixels.len() { return }
+    let dst = canvas.pixels.slice_mut(0, y_end * dst_stride)
+    let src = mask_canvas.pixels.view_of()
+    for y in y_start..y_end {
+        let doff = y * dst_stride + (ox << 2u32)
+        let soff = (y - oy) * src_stride
+        let i: u64 = 0
+        while i + 4 <= row_bytes {
+            let cur = std.bytes.load_u32_le(dst, doff + i)
+            if cur != 0u32 {
+                let mp = std.bytes.load_u32_le(src, soff + i)
+                let m: u32 = if mp == 0u32 {
+                    0u32
+                } else if is_alpha {
+                    (mp >> 24u32) & 0xFFu32
+                } else {
+                    let pr = (mp & 0xFFu32).to_f64()
+                    let pg = ((mp >> 8u32) & 0xFFu32).to_f64()
+                    let pb = ((mp >> 16u32) & 0xFFu32).to_f64()
+                    let lf = std.f64.ceil(pr * 0.2126 + pg * 0.7152 + pb * 0.0722)
+                    if lf <= 0.0 { 0u32 } else if lf >= 255.0 { 255u32 } else { lf.to_u32() }
+                }
+                if m == 0u32 {
+                    std.bytes.store_u32_le_slice(mut dst, doff + i, 0u32)
+                } else if m < 255u32 {
+                    std.bytes.store_u32_le_slice(mut dst, doff + i, scale_premul(cur, m))
+                }
+            }
+            i += 4
+        }
+    }
+}

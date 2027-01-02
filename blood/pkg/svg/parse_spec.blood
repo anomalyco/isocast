@@ -1,0 +1,235 @@
+namespace svg
+
+/// Covers the complete input, including any whitespace the parser must handle.
+priv fn whole(data: [u8]) -> Span {
+    Span { start: 0, end: data.len() }
+}
+
+test "spans use half-open byte offsets and trim only XML whitespace" {
+    assert span_empty().is_empty()
+    assert span_empty().len() == 0
+    let data: [u8] = "\t \nred\r "
+    let s = trim_span(data, whole(data))
+    assert s.start == 3
+    assert s.len() == 3
+    assert span_eq(data, s, "red")
+    let bytes: [u8; 4] = [11, 12, 0, 160]
+    for b in bytes {
+        let pair = [b, b]
+        assert trim_span(pair, whole(pair)).len() == 2
+    }
+}
+
+prop "premultiplication rounds each scaled channel to the nearest byte" {
+    let c = rgba(std.Gen.any<u8>(), std.Gen.any<u8>(), std.Gen.any<u8>(), std.Gen.any<u8>())
+    let a = c.a.to_u32()
+    let px = pack_premul_rgba(c)
+    assert (px >> 24) == a
+    assert (px & 255) == (c.r.to_u32() * a + 127) / 255
+    assert ((px >> 8) & 255) == (c.g.to_u32() * a + 127) / 255
+    assert ((px >> 16) & 255) == (c.b.to_u32() * a + 127) / 255
+    assert pack_premul(c, -1.0) == 0
+    assert pack_premul(c, 2.0) == px
+}
+
+test "opacity clamps before scaling alpha and premultiplying channels" {
+    assert clamp_f64(std.f64.NAN, 3.0, 5.0) == 3.0
+    assert pack_premul_rgba(rgba(1, 2, 3, 0)) == 0
+    assert pack_premul_rgba(rgba(1, 2, 3, 255)) == 0xFF03_0201
+    assert pack_premul(rgba_black(), std.f64.NAN) == 0
+    assert pack_premul(rgba(255, 128, 0, 128), std.f64.INFINITY) == 0x8000_4080
+    assert pack_premul(rgba(255, 128, 0, 255), 0.5) == 0x8000_4080
+}
+
+test "parse_color expands hex digits and accepts case-insensitive color names" {
+    let cases = [
+        ("#0aF", rgba(0, 170, 255, 255)),
+        ("#aB01", rgba(170, 187, 0, 17)),
+        (" #42Aa0F ", rgba(66, 170, 15, 255)),
+        ("#01234567", rgba(1, 35, 69, 103)),
+        ("transparent", rgba_transparent()),
+        ("AlIceBlue", rgba(240, 248, 255, 255)),
+        ("yellowgreen", rgba(154, 205, 50, 255)),
+        ("rgb(12, 34, 56)", rgba(12, 34, 56, 255)),
+        ("RGB(100%,0%,20%)", rgba(255, 0, 51, 255)),
+        ("rgba(255,0,0,.5)", rgba(255, 0, 0, 128)),
+        ("rgba(120%, -10%, 40%, 25%)", rgba(255, 0, 102, 64)),
+        ("rgb(255,0,0,50%)", rgba(255, 0, 0, 128)),
+        ("rgb(300 40 -1 / 20%)", rgba(255, 40, 0, 51)),
+    ]
+    for (text, color) in cases {
+        assert parse_color(text, whole(text)) == .Some(color)
+    }
+}
+
+test "named color lookup stays inside the supplied span" {
+    assert lookup_named_color(":Grey!", Span { start: 1, end: 5 }) is .Some(c) &&
+        c == rgba(128, 128, 128, 255)
+    assert lookup_named_color("red", span_empty()) is .None
+}
+
+test "malformed colors and extra alpha tokens are rejected" {
+    for text in [
+        "", "unknown", "#12", "#xxx", "#12345", "#fffabcz9", "rgb(1,2)", "hsl(0,0,0)",
+        "rgb(1, 2 3)", "rgb(1 2 3 / inf)", "rgba(1,2,3,nan)", "rgb(1e400,2,3)",
+        "rgb(1,2,3)x", "rgba(1,2,3,1)x", "rgb(1,2,3,)", "rgba(1,2,3,x)", "rgb(1,2,3,1x)",
+        "rgb(1,2,3,1%x)", "rgba(1,2,3,1%%)", "rgb(1,2,3,1 0)", "rgba(1,2,3,1,0)",
+        "rgb(1,2,3 .5)", "rgba(1,2,3,1e400)",
+    ] {
+        assert parse_color(text, whole(text)) is .None
+    }
+}
+
+test "paint distinguishes no paint from transparent color and unresolved currentColor" {
+    assert parse_paint(" NONE ", whole(" NONE ")) is .Some(.None)
+    assert parse_paint("currentColor", whole("currentColor")) is .Some(.CurrentColor)
+    assert parse_paint("#fff0", whole("#fff0")) is .Some(.Color(c)) &&
+        c == rgba(255, 255, 255, 0)
+}
+
+test "local paint URLs keep the fragment span and validate fallback syntax" {
+    for text in ["url(#a)", " URL( '#a' ) none", "url(\"#a\") currentColor", "url(#a) red"] {
+        assert parse_paint(text, whole(text)) is .Some(.Url(id)) && span_eq(text, id, "a")
+    }
+    for text in [
+        " ", "url()", "url(#)", "url(x#a)", "url('#a)", "url(#a", "url(#a) bogus",
+        "url(\"#a')", "url(\"\")", "url(\")", "url(#a) red blue",
+    ] {
+        assert parse_paint(text, whole(text)) is .None
+    }
+}
+
+test "numbers stop before adjacent tokens, units and incomplete exponents" {
+    let cases: [(str, f64, u64); 15] = [
+        ("-.5.3", -0.5, 3), ("+1E-2px", 0.01, 5), ("2e+3-1", 2000.0, 4),
+        ("1e-", 1.0, 1), ("1.25+8", 1.25, 4), ("9007199254740993", 9007199254740992.0, 16),
+        ("5.", 5.0, 2), ("+5.", 5.0, 3), ("-5.", -5.0, 3), ("5.e2", 500.0, 4),
+        (".5e-3", 0.0005, 5), ("1e", 1.0, 1), ("1e+", 1.0, 1), ("1em", 1.0, 1),
+        ("1e-m", 1.0, 1),
+    ]
+    for (text, value, end) in cases {
+        assert parse_f64_at(text, 0, text.len()) == .Some((value, end))
+    }
+    assert parse_f64_at("x1234", 1, 4) == .Some((123.0, 4))
+    for text in [
+        "", ".", "+", "-.", " 1", "nan", "Infinity", "1e309", "-1e9999999", "-", "+.", ".e5",
+        "e5", "-NaN", "+inf", "-inf", "-INFINITY",
+    ] {
+        assert parse_f64_at(text, 0, text.len()) is .None
+    }
+}
+
+test "decimal conversion preserves signed zero and rounds once at binary64 boundaries" {
+    let cases: [(str, f64); 9] = [
+        ("000000000000000000000042.5", 42.5), ("0.00000000000000000000125", 1.25e-21),
+        ("0e999", 0.0), ("5e-324", 5e-324), ("2.2250738585072014e-308", 2.2250738585072014e-308),
+        ("1e-400", 0.0), ("1.7976931348623157e308", std.f64.MAX), ("-0", -0.0),
+        ("1.00000000000000010000", 1.0),
+    ]
+    for (s, want) in cases {
+        let assert .Some(pair) = parse_f64_at(s, 0, s.len())
+        assert pair.0.to_bits() == want.to_bits()
+        assert pair.1 == s.len()
+    }
+}
+
+test "plain float spans allow only XML whitespace around one finite number" {
+    let s = "\t -1.5e1\r\n"
+    assert parse_f64_span(s, whole(s), 7.0) == -15.0
+    for bad in ["", " \t", "2x", "2px", "2%", "1..2", "1e", "1 2", "1e400"] {
+        assert parse_f64_span(bad, whole(bad), 7.0) == 7.0
+    }
+}
+
+test "lengths convert physical units at 96 dpi and reject nonfinite products" {
+    for text in ["96", "96PX", " 72pt ", "6pc", "1in", "2.54cm", "25.4mm", "50%"] {
+        assert std.f64.abs(parse_length(text, whole(text), 192.0, -1.0) - 96.0) < 1e-10
+    }
+    for text in ["", "1q", "1em", "1foo", "1e308in", "1e309", "2px!"] {
+        assert parse_length(text, whole(text), 1.0, -1.0) == -1.0
+    }
+}
+
+test "opacity clamps finite numbers and requires an adjacent percent sign" {
+    // #8670
+    let cases: [(str, f64); 22] = [
+        ("-10%", 0.0), (".5%", 0.005), ("1e308%", 1.0), ("0%", 0.0), ("100%", 1.0),
+        ("", -1.0), ("%", -1.0), ("50%x", -1.0), ("50%%", -1.0),
+        ("50.%", -1.0), ("5.E1%", -1.0), ("1e400%", -1.0),
+        ("-4", 0.0), ("125%", 1.0), (" 2.5e1% ", 0.25), (".5", 0.5), ("+2", 1.0),
+        ("1.", -1.0), ("1.e2", -1.0), ("30 %", -1.0), ("2em", -1.0), ("inf", -1.0),
+    ]
+    for (text, want) in cases {
+        assert parse_opacity_span(text, whole(text), -1.0) == want
+    }
+}
+
+test "scanned XML events preserve source offsets and ignore markup inside text and comments" {
+    let head = "<?p x?><!DOCTYPE svg><s:svg><!--<a/>--><![CDATA[<b/>]]>"
+    let data = "${head}<s:g id='a&amp;b'/>x</s:svg>"
+    let events: Vec<XmlEvent> = []
+    let attrs: Vec<XmlAttr> = []
+    tokenize_xml(data, mut events, mut attrs)?
+    assert events.len() == 3
+    assert events[0] is .Open { self_close: false, attr_len: 0, .. }
+    assert events[1] is .Open { name, self_close: true, attr_start: 0, attr_len: 1 } &&
+        span_eq(data, name, "s:g")
+    assert events[2] is .Close { name } && span_eq(data, name, "s:svg")
+    assert attrs.len() == 1
+    assert span_eq(data, attrs[0].name, "id")
+    assert span_eq(data, attrs[0].val, "a&amp;b")
+}
+
+test "entity decoding preserves surrogate references between valid characters" {
+    let ctx = svg_context_new()
+    let text = "&amp;&#xD800;&#65;&#xDFFF;&#55296;&#57343;&#x42;"
+    decode_entities_into(text, whole(text), mut ctx.entity_buf)
+    let expected = "&&#xD800;A&#xDFFF;&#55296;&#57343;B"
+    assert std.bytes.eq(ctx.entity_buf, expected)
+}
+
+test "inline declarations preserve quoted delimiters and sort important values last" {
+    let data: [u8] = "fill:red!/**/IMPORTANT ; x:'a\\';b';y:url(#a;b);z:f((;));fill:blue"
+    let attrs: Vec<XmlAttr> = []
+    parse_style_into(data, whole(data), mut attrs)
+    assert attrs.len() == 5
+    assert span_eq(data, attrs[0].val, "'a\\';b'")
+    assert span_eq(data, attrs[1].val, "url(#a;b)")
+    assert span_eq(data, attrs[2].val, "f((;))")
+    assert span_eq(data, attrs[3].val, "blue")
+    assert span_eq(data, attrs[4].name, "fill")
+    assert span_eq(data, attrs[4].val, "red")
+    let bad: [u8] = ";; fi/**/ll:x; x y:z; :foo;missing;empty: ;'bad':1; /* unclosed"
+    parse_style_into(bad, whole(bad), mut attrs)
+    assert attrs.is_empty()
+}
+
+test "inline CSS outranks presentation attributes and ignores invalid overrides" {
+    for css in [
+        "FiLl : red", "fill:blue;fill:red;fill:fake", "fill:red !important;fill:blue",
+        "fill:blue!important;fill:red !/**/Important/**/", "fill:rgb(255,/**/0,0)",
+        "fill:red;bad;fill:blue!important junk", "fill:r&#101;d;unknown:blue",
+        "/*;:*/fill/***/:/**/red", "fill:red/* unfinished", "fill:red/*/;fill:blue",
+        "x:\"bad\n;fill:red", "x:\"bad\r;fill:red", "fill:red!important;fill:bad!important",
+        "fill:blue;fill:bad!important;fill:red", "fill:red;fill: !important",
+        "fill:red;fill:blue!important !important", "fill:blue/* !important */;fill:red",
+        "fill:red/**/! important;fill:blue",
+    ] {
+        let body = "<rect style='${css}' fill='lime' width='1' height='1'/>"
+        let image = scene(body, 1, 1)?
+        assert pixel(image, 0, 0) == RED
+    }
+}
+
+test "presentation names are case sensitive while stylesheets select elements" {
+    let plain = scene("<rect FILL='blue' width='1' height='1'/>", 1, 1)?
+    assert pixel(plain, 0, 0) == BLACK
+    let styled = scene("<style>rect {fill:green}</style><rect FILL='blue' width='1' height='1'/>", 1, 1)?
+    assert pixel(styled, 0, 0) == 0xFF00_8000
+}
+
+test "important inherit restores the parent paint over later declarations" {
+    let css = "fill:inherit!important;fill:blue"
+    let rect = "<rect width='1' height='1' fill='lime' style='${css}'/>"
+    assert pixel(scene("<g fill='red'>${rect}</g>", 1, 1)?, 0, 0) == RED
+}

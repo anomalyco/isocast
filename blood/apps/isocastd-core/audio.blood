@@ -43,11 +43,12 @@ priv fn source_input_sig(row: std.json.Value) -> str {
     let sfiles = isocast.proto.get(row, "files").encode()
     let sspeed = isocast.proto.get(row, "speed").encode()
     let sloop = isocast.proto.get(row, "loop").encode()
+    let srst = isocast.proto.value(isocast.proto.flag(row, "restart_on_activate", true)).encode()
     let sdev = isocast.proto.get(row, "device").encode()
     let sapp = isocast.proto.get(row, "app").encode()
     let sch = isocast.proto.get(row, "channels").encode()
     let surl = isocast.proto.get(row, "url").encode()
-    "$skind|$sfiles|$sspeed|$sloop|$sdev|$sapp|$sch|$surl"
+    "$skind|$sfiles|$sspeed|$sloop|$srst|$sdev|$sapp|$sch|$surl"
 }
 
 // Fingerprint the ordered sound-graph topology and media bindings so stale
@@ -60,6 +61,7 @@ priv fn sound_graph_row(k: u64, src: isocast.proto.Source, item: std.json.Value)
         isocast.proto.get(item, "files"),
         isocast.proto.get(item, "speed"),
         isocast.proto.get(item, "loop"),
+        isocast.proto.value(isocast.proto.flag(item, "restart_on_activate", true)),
         isocast.proto.get(item, "device"),
         isocast.proto.get(item, "app"),
         isocast.proto.get(item, "channels"),
@@ -70,18 +72,16 @@ priv fn sound_graph_row(k: u64, src: isocast.proto.Source, item: std.json.Value)
 priv fn sound_graph_gen(setup: isocast.proto.Setup) -> u64 {
     let raw_opt = setup.raw.get_view("sources")
     let rows: Vec<std.json.Value> = []
-    let k = 0u64
-    for i in 0..setup.sources.len() {
+    let slots = isocast.proto.audio_slot_indices(setup)
+    for k in 0..slots.len() {
+        let i = slots[k]
         let src = setup.sources[i]
-        if !sound_kind(src.kind) { continue }
-        if k >= 32 { break }
         let entry = if raw_opt is .Some(raw) && raw.at_view(i) is .Some(item) {
             sound_graph_row(k, src, item)
         } else {
             sound_graph_row(k, src, .Null)
         }
         rows.push(entry)
-        k += 1
     }
     let gen = digest_u64(std.crypto.sha256(isocast.proto.array(rows).encode()), 0)
     if gen == 0 { 1u64 } else { gen }
@@ -130,13 +130,21 @@ priv fn sound_controls(mut d: Demand, c: isocast.control.Controller, filters: Ve
     let names = isocast.proto.strings(isocast.proto.get(program, "audio"))
     let iso = isocast.control.iso_inputs(c.setup)
     let graph_gen = sound_graph_gen(c.setup)
+    let slots = isocast.proto.audio_slot_indices(c.setup)
+    let has_media = slots.any { si => c.setup.sources[si].kind == "media" }
+    let placed_set = if has_media { media_placed_sources(c.setup) } else { std.BTreeSet.new<str>() }
+    let cover_vis = if has_media && !cover_scene.is_empty() { cover_visible_media(c.setup, d) } else { std.BTreeSet.new<str>() }
+    let main_idx = c.setup.scenes.find_index { row => row.id == selected } ?? c.setup.scenes.len()
+    let vert_idx = c.setup.scenes.find_index { row => row.id == c.vertical } ??
+        (if isocast.proto.flag(isocast.proto.get(c.setup.raw, "vertical"), "follow_main", true) { main_idx }
+         else { c.setup.scenes.find_index { row => row.id == c.setup.active_scene } ?? 0 })
+    let visible_set = if has_media && !c.cover.on { media_on_air_for_demand(c.setup, d, main_idx, vert_idx, .None, false) } else { std.BTreeSet.new<str>() }
     d.sounds = [Sound {}; 32]
-    let k = 0u64
-    for i in 0..c.setup.sources.len() {
-        let src = c.setup.sources[i]
-        if !sound_kind(src.kind) { continue }
+    for k in 0..slots.len() {
         if k >= d.sounds.len() { break }
-        let item = raw[i]
+        let i = slots[k]
+        let src = c.setup.sources[i]
+        let item = if i < raw.len() { raw[i].clone() } else { std.json.Value.Null }
         let offset = isocast.proto.get(isocast.proto.get(item, "audio"), "offset_ms").as_f64() ?? 0.0
         let gain_db = src.gain_db
         let slot = if (filters.any { f => f.source == src.id && f.conflict.is_empty() }) { k.to_u32() } else { 32u32 }
@@ -152,21 +160,19 @@ priv fn sound_controls(mut d: Demand, c: isocast.control.Controller, filters: Ve
         let monitor = enabled && !c.cover.on && (mode == "monitor_only" || mode == "monitor_and_output")
         let cover_safe = false
         if src.kind == "media" {
-            let placed = false
-            let visible = false
-            for sc in c.setup.scenes {
-                for it in sc.items {
-                    if it.source == src.id {
-                        placed = true
-                        if sc.id == selected && it.visible { visible = true }
-                        if !cover_scene.is_empty() && sc.id == cover_scene && it.visible { cover_safe = true }
-                    }
-                }
-            }
-            // Under Cover, only a visible item in the safe scene can
+            let placed = placed_set.contains(src.id)
+            let visible = visible_set.contains(src.id)
+            cover_safe = cover_vis.contains(src.id)
+            let media_restart = isocast.proto.flag(item, "restart_on_activate", true)
+            // Under Cover, only a visible item in a valid safe scene can
             // authorize playback. An unplaced media track is private too.
-            active = active && (visible || (!placed && !c.cover.on))
-            monitor = monitor && (visible || !placed)
+            if c.cover.on {
+                active = active && cover_safe
+                monitor = monitor && cover_safe
+            } else if media_restart {
+                active = active && (visible || !placed)
+                monitor = monitor && (visible || !placed)
+            }
         } else if c.cover.on { active = false }
         let (id_lo, id_hi) = sound_id_digest(src.id)
         if id_lo != 0 || id_hi != 0 {
@@ -175,7 +181,6 @@ priv fn sound_controls(mut d: Demand, c: isocast.control.Controller, filters: Ve
                 hz: isocast.proto.get(item, "frequency").as_f64() ?? 1000.0, assigned: true,
                 graph_gen, id_lo, id_hi }
         }
-        k += 1
     }
     resolve_audible_keys(mut d, c.setup, filters, c.cover.on)
 }
@@ -191,21 +196,26 @@ priv fn retarget_scene_sounds(mut d: Demand, setup: isocast.proto.Setup, scene_i
         isocast.proto.strings(aud)
     } else { [] }
     let graph_gen = sound_graph_gen(setup)
-    let k = 0u64
-    for i in 0..setup.sources.len() {
-        let src = setup.sources[i]
-        if !sound_kind(src.kind) { continue }
+    let slots = isocast.proto.audio_slot_indices(setup)
+    let has_media = slots.any { si => setup.sources[si].kind == "media" }
+    let placed_set = if has_media { media_placed_sources(setup) } else { std.BTreeSet.new<str>() }
+    let main_idx = setup.scenes.find_index { sc => sc.id == scene_id } ?? setup.scenes.len()
+    let visible_set = if has_media { media_on_air_for_demand(setup, d, main_idx, d.vertical, .None, false) } else { std.BTreeSet.new<str>() }
+    for k in 0..slots.len() {
         if k >= d.sounds.len() { break }
+        let i = slots[k]
+        let src = setup.sources[i]
         if !sound_matches(d.sounds[k], src.id) || d.sounds[k].graph_gen != graph_gen {
             d.sounds[k] = Sound {}
-            k += 1
             continue
         }
         let mode = "off"
         let follow_scene = false
         let enabled = true
+        let media_restart = true
         if raw_opt is .Some(raw) && raw.at_view(i) is .Some(item) {
             enabled = isocast.proto.flag(item, "enabled", true)
+            media_restart = isocast.proto.flag(item, "restart_on_activate", true)
             if item.get_view("audio") is .Some(routing) {
                 mode = isocast.proto.text(routing, "monitor", "off")
                 follow_scene = isocast.proto.flag(routing, "follow_scene", false)
@@ -217,22 +227,15 @@ priv fn retarget_scene_sounds(mut d: Demand, setup: isocast.proto.Setup, scene_i
         }
         let monitor = enabled && (mode == "monitor_only" || mode == "monitor_and_output")
         if src.kind == "media" {
-            let placed = false
-            let visible = false
-            for sc in setup.scenes {
-                for it in sc.items {
-                    if it.source == src.id {
-                        placed = true
-                        if sc.id == scene_id && it.visible { visible = true }
-                    }
-                }
+            let placed = placed_set.contains(src.id)
+            let visible = visible_set.contains(src.id)
+            if media_restart {
+                active = active && (visible || !placed)
+                monitor = monitor && (visible || !placed)
             }
-            active = active && (visible || !placed)
-            monitor = monitor && (visible || !placed)
         }
         d.sounds[k].active = active
         d.sounds[k].monitor = monitor
-        k += 1
     }
     resolve_retarget_keys(mut d, setup, [])
 }
@@ -420,6 +423,7 @@ priv struct Voice {
     raw_delay: RawDelay = RawDelay {},
     name: str = "", id_lo: u64 = 0, id_hi: u64 = 0, live: bool = false, last: f32 = 0.0, attack: bool = false,
     clip: Option<u32> = .None, media: bool = false, began: u64 = 0, active: bool = false, restart: bool = false, latched: bool = false,
+    prev_clip: Option<u32> = .None, prev_began: u64 = 0, handoff_at: u64 = 0,
     external: u32 = 33,
 }
 
@@ -521,9 +525,11 @@ priv fn mixer(setup: isocast.proto.Setup, clips: Vec<Clip>, delay: u32) -> Mixer
 priv fn mixer_with(setup: isocast.proto.Setup, clips: Vec<Clip>, delay: u32, vst2: Vec<Vst2Spec>) -> Mixer fails { Fault } {
     let spec = audiograph.Spec { inputs: [], buses: [audiograph.Bus.new()], routes: [] }
     let voices: Vec<Voice> = []
-    for src in setup.sources {
-        if !sound_kind(src.kind) { continue }
-        if voices.len() >= 32 { fail fault("audio: at most 32 inputs") }
+    if isocast.proto.non_media_audio_slots(setup) > isocast.proto.MAX_AUDIO_SLOTS {
+        fail fault("audio: at most 32 inputs")
+    }
+    for si in isocast.proto.audio_slot_indices(setup) {
+        let src = setup.sources[si]
         let input = audiograph.Input.new(48000, true)
         input.strip.pan = src.pan.to_f32()
         let external = if src.kind == "browser" { web_slot(setup, src.id) } else if src.kind == "srt" { 32u32 } else { 33u32 }
@@ -531,11 +537,23 @@ priv fn mixer_with(setup: isocast.proto.Setup, clips: Vec<Clip>, delay: u32, vst
         let v = Voice { name: src.id.clone(), id_lo, id_hi, live: live_sound(src.kind) || external <= 32, external }
         if src.kind == "media" {
             v.media = true
-            if (clips.find_index { row => row.id == src.id && !row.offline && (row.audio || row.sound_only) }) is .Some(i) {
-                v.clip = .Some(i.to_u32())
-                v.restart = clips[i].sound_only && media_placed(setup, src.id)
-                v.latched = !clips[i].sound_only && !clips[i].opening
-                if clips[i].opening { v.began = std.u64.MAX }
+            if (clips.find_index { row => row.id == src.id && !row.offline && (row.audio || (row.playlist.is_none() && row.sound_only)) }) is .Some(i) {
+                v.clip = .Some(clip_native_slot(clips[i], i))
+                if clips[i].playlist is .Some(pl) {
+                    v.restart = clips[i].restart
+                    let parked = clips[i].opening || pl.need_recue || (clips[i].restart && !clips[i].active)
+                    if parked {
+                        v.began = std.u64.MAX
+                        v.latched = false
+                    } else {
+                        v.began = pl.entry_start_sample
+                        v.latched = pl.ever_opened
+                    }
+                } else {
+                    v.restart = clips[i].restart || (clips[i].sound_only && media_placed(setup, src.id))
+                    v.latched = !clips[i].sound_only && !clips[i].opening
+                    if clips[i].opening { v.began = std.u64.MAX }
+                }
             }
         }
         spec.routes.push(audiograph.Route { source: .Input(voices.len().to_u16()), bus: 0, gain: 1.0 })
@@ -626,8 +644,63 @@ priv fn audio_floor(mut m: Mixer, d: Demand, due: i64, index: u64, fps: u32) {
     if m.epoch != 0 && m.epoch != d.epoch { m.public_from = at+2048 }
 }
 
+priv fn read_clip_stereo(id: u32, pos: u64) -> audiograph.Block needs { Host } {
+    let block = audiograph.Block.silence()
+    if std.os.windows() {
+        if !Host.clip_pcm(id, pos, mut block.samples) { return audiograph.Block.silence() }
+        return block
+    }
+    if !Host.clip_pcm(id, pos, mut block.samples[0..128]) { return audiograph.Block.silence() }
+    for i in 0u64..128 { block.samples[i + 128] = block.samples[i] }
+    block
+}
+
+priv fn sample_media_handoff(clip: Option<u32>, began: u64, prev_clip: Option<u32>, prev_began: u64, handoff_at: u64,
+    ctl: Sound, start: u64) -> audiograph.Block needs { Host } {
+    let max_i64 = std.i64.MAX.to_u64()
+    if start > max_i64 { return audiograph.Block.silence() }
+    let t0 = start.to_i64().saturating_sub(ctl.offset)
+    if prev_clip is .Some(pid) && prev_began <= max_i64 && handoff_at <= max_i64 {
+        let t1 = t0.saturating_add(128)
+        let cut = handoff_at.to_i64()
+        let pb = prev_began.to_i64()
+        if t1 <= cut {
+            if t0 < pb { return audiograph.Block.silence() }
+            return read_clip_stereo(pid, (t0 - pb).to_u64())
+        }
+        if t0 < cut {
+            let split = (cut - t0).to_u64()
+            let old_blk = if t0 >= pb { read_clip_stereo(pid, (t0 - pb).to_u64()) } else { audiograph.Block.silence() }
+            let new_blk = if clip is .Some(nid) && began <= handoff_at { read_clip_stereo(nid, handoff_at - began) } else { audiograph.Block.silence() }
+            let out = audiograph.Block.silence()
+            for i in 0u64..split {
+                out.samples[i] = old_blk.samples[i]
+                out.samples[128 + i] = old_blk.samples[128 + i]
+            }
+            let rem = 128u64 - split
+            for i in 0u64..rem {
+                out.samples[split + i] = new_blk.samples[i]
+                out.samples[128 + split + i] = new_blk.samples[128 + i]
+            }
+            return out
+        }
+    }
+    if clip is .Some(id) && began <= max_i64 {
+        let b0 = began.to_i64()
+        if t0 < b0 { return audiograph.Block.silence() }
+        return read_clip_stereo(id, (t0 - b0).to_u64())
+    }
+    audiograph.Block.silence()
+}
+
 priv fn sample_block(live: bool, external: u32, clip: Option<u32>, media: bool, began: u64, name: str, ctl: Sound,
     start: u64, running: bool, ports: Vec<Endpoint>) -> audiograph.Block needs { Host } fails { Fault } {
+    sample_block_handoff(live, external, clip, media, began, .None, 0, 0, name, ctl, start, running, ports)
+}
+
+priv fn sample_block_handoff(live: bool, external: u32, clip: Option<u32>, media: bool, began: u64,
+    prev_clip: Option<u32>, prev_began: u64, handoff_at: u64, name: str, ctl: Sound,
+    start: u64, running: bool, ports: Vec<Endpoint>) -> audiograph.Block needs { Host } {
     let block = audiograph.Block.silence()
     if !running { return block }
     let pos = start.saturating_sub(began).to_i64()-ctl.offset
@@ -635,17 +708,8 @@ priv fn sample_block(live: bool, external: u32, clip: Option<u32>, media: bool, 
         Host.browser_pcm(external, pos, mut block.samples)
     } else if live {
         block = captured(ports, name, pos, false)
-    } else if clip is .Some(id) {
-        if start < began || pos < 0 { return block }
-        // The Windows reader supplies both planes. Other readers deliver mono.
-        // Silence a failed media reader instead of terminating the active take.
-        if std.os.windows() {
-            if !Host.clip_pcm(id, pos.to_u64(), mut block.samples) { return audiograph.Block.silence() }
-            return block
-        }
-        if !Host.clip_pcm(id, pos.to_u64(), mut block.samples[0..128]) { return audiograph.Block.silence() }
-    } else if media {
-        return block
+    } else if media || clip.is_some() {
+        return sample_media_handoff(clip, began, prev_clip, prev_began, handoff_at, ctl, start)
     } else {
         for i in 0u64..128 {
             let n = (pos+i.to_i64()+480000)%48000
@@ -665,7 +729,7 @@ priv fn raw_block(mut v: Voice, ctl: Sound, start: u64, running: bool, ports: Ve
         v.latched = true
     }
     v.active = true
-    sample_block(v.live, v.external, v.clip, v.media, v.began, v.name, ctl, start, true, ports)?
+    sample_block_handoff(v.live, v.external, v.clip, v.media, v.began, v.prev_clip, v.prev_began, v.handoff_at, v.name, ctl, start, true, ports)
 }
 
 priv fn cursor_start(v: Voice, origin: u64, tone_base: i64, cursor: u64) -> u64 {
@@ -788,7 +852,7 @@ priv fn read_nonlive_at(v: Voice, ctl: Sound, origin: u64, tone_base: i64, curso
     let active = running && (if end_limit is .Some(lim) { cursor < lim } else { true })
     if !active { return audiograph.Block.silence() }
     let start = cursor_start(v, origin, tone_base, cursor)
-    let block = sample_block(false, v.external, v.clip, v.media, v.began, v.name, ctl, start, true, ports)?
+    let block = sample_block_handoff(false, v.external, v.clip, v.media, v.began, v.prev_clip, v.prev_began, v.handoff_at, v.name, ctl, start, true, ports)
     mask_tail(mut block, cursor, end_limit)
     block
 }
@@ -2533,11 +2597,15 @@ test "turning on monitor_only for an existing unrouted wav delivers sound on the
 }
 
 
-// Shared playback origin for each clip slot so program, stream, archive and
-// monitor mixers read the same position on a shared single-reader clip slot.
+// Shared playback origin for each media slot (0..31) so program, stream,
+// archive and monitor mixers read the same position on a shared single-reader
+// native clip slot across playlist handoffs, re-cues, and revivals.
 priv struct ClipAnchor {
     id: str = "",
     key: str = "",
+    native_slot: u32 = NO_MEDIA_SLOT,
+    entry_start: u64 = 0,
+    playlist: bool = false,
     opening: bool = false,
     latched: bool = false,
     active: bool = false,
@@ -2545,48 +2613,104 @@ priv struct ClipAnchor {
     began: u64 = 0,
 }
 
-priv fn media_placed(setup: isocast.proto.Setup, id: str) -> bool {
-    setup.scenes.any { sc => sc.items.any { it => it.source == id } }
+priv fn new_clip_anchors() -> Vec<ClipAnchor> {
+    let out: Vec<ClipAnchor> = []
+    for _ in 0u64..MAX_MEDIA_CLIPS { out.push(ClipAnchor {}) }
+    out
 }
 
-priv fn reconcile_clip_anchors(mut anchors: [ClipAnchor; 8], clips: Vec<Clip>, setup: isocast.proto.Setup, fps: u32) {
-    for i in 0u64..8 {
-        if i >= clips.len() || clips[i].id.is_empty() || clips[i].offline ||
-            clips[i].chat || clips[i].image || clips[i].bank_pic || clips[i].text_layer {
-            anchors[i] = ClipAnchor {}
-            continue
-        }
-        let restart = clips[i].sound_only && media_placed(setup, clips[i].id)
-        if anchors[i].id != clips[i].id || anchors[i].key != clips[i].media_key ||
-            (!anchors[i].opening && clips[i].opening) {
-            anchors[i] = ClipAnchor {
-                id: clips[i].id.clone(),
-                key: clips[i].media_key.clone(),
-                opening: clips[i].opening,
-                latched: !clips[i].opening && !clips[i].sound_only,
-                active: false,
-                restart,
-                began: samples(clips[i].start, fps),
+priv fn media_placed(setup: isocast.proto.Setup, id: str) -> bool {
+    media_placed_sources(setup).contains(id)
+}
+
+priv fn clip_anchor_index(anchors: Vec<ClipAnchor>, v: Voice) -> Option<u64> {
+    if !v.media || v.name.is_empty() || v.clip.is_none() { return .None }
+    anchors.find_index { a => a.id == v.name }
+}
+
+priv fn reconcile_clip_anchors(mut anchors: Vec<ClipAnchor>, clips: Vec<Clip>, setup: isocast.proto.Setup, fps: u32) {
+    while anchors.len() < MAX_MEDIA_CLIPS { anchors.push(ClipAnchor {}) }
+    let present = [false; 32]
+    let need_placed = clips.any { c =>
+        !c.id.is_empty() && !c.offline && !c.chat && !c.image && !c.bank_pic && !c.text_layer &&
+            c.playlist.is_none() && c.sound_only
+    }
+    let placed = if need_placed { media_placed_sources(setup) } else { std.BTreeSet.new<str>() }
+    for ci in 0..clips.len() {
+        let c = clips[ci]
+        if c.id.is_empty() || c.offline || c.chat || c.image || c.bank_pic || c.text_layer { continue }
+        if c.playlist is .Some(pl) {
+            let s = c.media_slot.to_u64()
+            if s >= MAX_MEDIA_CLIPS { continue }
+            present[s] = true
+            let restart = c.restart
+            let nslot = c.native_slot
+            let estart = pl.entry_start_sample
+            let parked = c.opening || pl.need_recue || (restart && !c.active)
+            if anchors[s].id != c.id || anchors[s].key != c.media_key || !anchors[s].playlist ||
+               anchors[s].native_slot != nslot || anchors[s].entry_start != estart ||
+               (!anchors[s].opening && parked) {
+                anchors[s] = ClipAnchor {
+                    id: c.id.clone(),
+                    key: c.media_key.clone(),
+                    native_slot: nslot,
+                    entry_start: estart,
+                    playlist: true,
+                    opening: parked,
+                    latched: !parked && pl.ever_opened,
+                    active: !parked && pl.ever_opened && c.active,
+                    restart,
+                    began: if parked { std.u64.MAX } else { estart },
+                }
+            } else if anchors[s].opening && !parked {
+                anchors[s].opening = false
+                anchors[s].latched = pl.ever_opened
+                anchors[s].active = pl.ever_opened && c.active
+                anchors[s].restart = restart
+                anchors[s].began = estart
+            } else {
+                anchors[s].restart = restart
+                // Keep video-bearing playlist clips anchored to the video timeline.
+                if !parked && !c.sound_only && c.active { anchors[s].active = true }
             }
-        } else if anchors[i].opening && !clips[i].opening {
-            anchors[i].opening = false
-            anchors[i].latched = true
-            anchors[i].active = false
-            anchors[i].restart = restart
-            anchors[i].began = samples(clips[i].start, fps)
         } else {
-            anchors[i].restart = restart
+            if ci >= MAX_MEDIA_CLIPS { continue }
+            present[ci] = true
+            let restart = c.sound_only && placed.contains(c.id)
+            if anchors[ci].id != c.id || anchors[ci].key != c.media_key || anchors[ci].playlist ||
+               (!anchors[ci].opening && c.opening) {
+                anchors[ci] = ClipAnchor {
+                    id: c.id.clone(),
+                    key: c.media_key.clone(),
+                    native_slot: ci.to_u32(),
+                    opening: c.opening,
+                    latched: !c.opening && !c.sound_only,
+                    active: false,
+                    restart,
+                    began: samples(c.start, fps),
+                }
+            } else if anchors[ci].opening && !c.opening {
+                anchors[ci].opening = false
+                anchors[ci].latched = true
+                anchors[ci].active = false
+                anchors[ci].restart = restart
+                anchors[ci].began = samples(c.start, fps)
+            } else {
+                anchors[ci].restart = restart
+            }
         }
+    }
+    for s in 0u64..MAX_MEDIA_CLIPS {
+        if !present[s] && !anchors[s].id.is_empty() { anchors[s] = ClipAnchor {} }
     }
 }
 
-priv fn apply_clip_anchors(mut m: Mixer, anchors: [ClipAnchor; 8]) {
+priv fn apply_clip_anchors(mut m: Mixer, anchors: Vec<ClipAnchor>) {
     for v in mut m.voices {
-        let .Some(slot) = v.clip else { continue }
-        let i = slot.to_u64()
-        if i >= 8 || anchors[i].id != v.name { continue }
+        let .Some(i) = clip_anchor_index(anchors, v) else { continue }
+        if anchors[i].playlist && v.clip != .Some(anchors[i].native_slot) { continue }
         v.restart = anchors[i].restart
-        if v.began == std.u64.MAX || anchors[i].opening { continue }
+        if v.began == std.u64.MAX || anchors[i].opening || anchors[i].began == std.u64.MAX { continue }
         if anchors[i].latched {
             if !v.restart {
                 v.began = anchors[i].began
@@ -2602,12 +2726,11 @@ priv fn apply_clip_anchors(mut m: Mixer, anchors: [ClipAnchor; 8]) {
     }
 }
 
-priv fn observe_clip_anchors(m: Mixer, mut anchors: [ClipAnchor; 8]) {
+priv fn observe_clip_anchors(m: Mixer, mut anchors: Vec<ClipAnchor>) {
     for v in m.voices {
-        let .Some(slot) = v.clip else { continue }
-        let i = slot.to_u64()
-        if i >= 8 || anchors[i].id != v.name || v.began == std.u64.MAX { continue }
-        if anchors[i].opening { continue }
+        let .Some(i) = clip_anchor_index(anchors, v) else { continue }
+        if v.began == std.u64.MAX || anchors[i].opening { continue }
+        if anchors[i].playlist && v.clip != .Some(anchors[i].native_slot) { continue }
         if v.active && v.latched {
             if !anchors[i].latched || (v.restart && !anchors[i].active) {
                 anchors[i].latched = true
@@ -2618,39 +2741,89 @@ priv fn observe_clip_anchors(m: Mixer, mut anchors: [ClipAnchor; 8]) {
     }
 }
 
-priv fn mark_active_clips(m: Mixer, mut seen: [bool; 8]) {
+priv fn mark_active_clips(m: Mixer, anchors: Vec<ClipAnchor>, mut seen: [bool; 32]) {
     for v in m.voices {
-        let .Some(slot) = v.clip else { continue }
-        let i = slot.to_u64()
-        if i < 8 && v.active && v.began != std.u64.MAX { seen[i] = true }
+        let .Some(i) = clip_anchor_index(anchors, v) else { continue }
+        if i < 32 && v.active && v.began != std.u64.MAX { seen[i] = true }
     }
 }
 
 // Keep a paused recording's placed clips anchored while they remain on air or
 // isolated in d, so resuming on the same scene does not restart them from 0.
-priv fn mark_paused_clips(m: Mixer, d: Demand, mut seen: [bool; 8]) {
+priv fn mark_paused_clips(m: Mixer, d: Demand, anchors: Vec<ClipAnchor>, mut seen: [bool; 32]) {
     for j in 0..m.voices.len() {
         let v = m.voices[j]
-        let .Some(slot) = v.clip else { continue }
-        let i = slot.to_u64()
-        if i >= 8 || v.began == std.u64.MAX { continue }
+        let .Some(i) = clip_anchor_index(anchors, v) else { continue }
+        if i >= 32 || v.began == std.u64.MAX { continue }
         let ctl = voice_control(m, d, j)
         if ctl.assigned && (ctl.active || ctl.key || ctl.isolated) { seen[i] = true }
     }
 }
 
-priv fn finish_clip_anchors(mut anchors: [ClipAnchor; 8], paused: bool, d: Demand,
+priv fn finish_clip_anchors(mut anchors: Vec<ClipAnchor>, paused: bool, d: Demand,
     listening: bool, local: Mixer, remote: bool, voices: Mixer,
     disk: bool, mix: Mixer, vod: bool, clean: Mixer, live: bool, air: Mixer) {
-    let seen = [false; 8]
-    if paused { mark_paused_clips(mix, d, mut seen) }
-    if listening { mark_active_clips(local, mut seen) }
-    if remote { mark_active_clips(voices, mut seen) }
-    if disk { mark_active_clips(mix, mut seen) }
-    if vod { mark_active_clips(clean, mut seen) }
-    if live { mark_active_clips(air, mut seen) }
-    for i in 0u64..8 {
+    let seen = [false; 32]
+    if paused { mark_paused_clips(mix, d, anchors, mut seen) }
+    if listening { mark_active_clips(local, anchors, mut seen) }
+    if remote { mark_active_clips(voices, anchors, mut seen) }
+    if disk { mark_active_clips(mix, anchors, mut seen) }
+    if vod { mark_active_clips(clean, anchors, mut seen) }
+    if live { mark_active_clips(air, anchors, mut seen) }
+    for i in 0u64..std.num.min(anchors.len(), 32u64) {
         if !seen[i] { anchors[i].active = false }
+    }
+}
+
+priv fn copy_voice_clip_state(mut dst: Voice, src: Voice) {
+    dst.clip = src.clip
+    dst.prev_clip = src.prev_clip
+    dst.prev_began = src.prev_began
+    dst.handoff_at = src.handoff_at
+    dst.began = src.began
+    dst.latched = src.latched
+    dst.restart = src.restart
+    dst.active = src.active
+}
+
+priv fn sync_voice_clip(mut v: Voice, clip: Clip, vec_idx: u64, began: u64) {
+    if !v.media || clip.id.is_empty() || v.name != clip.id { return }
+    if clip.offline {
+        v.clip = .None
+        v.prev_clip = .None
+        v.prev_began = 0
+        v.handoff_at = 0
+        v.began = std.u64.MAX
+        v.latched = false
+        v.active = false
+        return
+    }
+    if clip.playlist.is_some() {
+        let next_clip: Option<u32> = if clip.audio { .Some(clip_native_slot(clip, vec_idx)) } else { .None }
+        if clip.audio_clear_prev {
+            v.prev_clip = .None
+            v.prev_began = 0
+            v.handoff_at = 0
+        }
+        if clip.audio_handoff && v.clip.is_some() && v.began != std.u64.MAX {
+            v.prev_clip = v.clip
+            v.prev_began = v.began
+            v.handoff_at = clip.audio_handoff_at ?? began
+        }
+        v.clip = next_clip
+        v.restart = clip.restart
+        if clip.late || clip.audio_began_override.is_some() {
+            let was_silent = v.began == std.u64.MAX
+            v.began = began
+            v.latched = began != std.u64.MAX
+            v.active = began != std.u64.MAX
+            if was_silent && began > 0 && began != std.u64.MAX && !clip.audio_handoff { v.attack = true }
+        }
+    } else {
+        v.began = began
+        v.latched = began != std.u64.MAX
+        v.active = false
+        if began > 0 && began != std.u64.MAX { v.attack = true }
     }
 }
 
@@ -2658,18 +2831,23 @@ priv fn sync_late_clips(mut clips: Vec<Clip>, fps: u32,
     mut local: Mixer, mut mix: Mixer, mut air: Mixer, mut clean: Mixer, mut voices: Mixer,
     mut pub_feed: Mixer, mut iso_feed: Mixer) {
     for i in 0..clips.len() {
-        if !clips[i].late { continue }
+        if clips[i].chat || clips[i].image || clips[i].bank_pic || clips[i].text_layer || clips[i].id.is_empty() { continue }
+        if !clips[i].late && !clips[i].audio_rebind { continue }
+        let began = clips[i].audio_began_override ?? samples(clips[i].start, fps)
+        let snap = clips[i].clone()
         clips[i].late = false
-        let began = samples(clips[i].start, fps)
-        let fade = began > 0
-        let slot_id = i.to_u32()
-        for v in mut local.voices { if v.clip == .Some(slot_id) { v.began = began; v.latched = true; v.active = false; if fade { v.attack = true } } }
-        for v in mut mix.voices { if v.clip == .Some(slot_id) { v.began = began; v.latched = true; v.active = false; if fade { v.attack = true } } }
-        for v in mut air.voices { if v.clip == .Some(slot_id) { v.began = began; v.latched = true; v.active = false; if fade { v.attack = true } } }
-        for v in mut clean.voices { if v.clip == .Some(slot_id) { v.began = began; v.latched = true; v.active = false; if fade { v.attack = true } } }
-        for v in mut voices.voices { if v.clip == .Some(slot_id) { v.began = began; v.latched = true; v.active = false; if fade { v.attack = true } } }
-        for v in mut pub_feed.voices { if v.clip == .Some(slot_id) { v.began = began; v.latched = true; v.active = false; if fade { v.attack = true } } }
-        for v in mut iso_feed.voices { if v.clip == .Some(slot_id) { v.began = began; v.latched = true; v.active = false; if fade { v.attack = true } } }
+        clips[i].audio_rebind = false
+        clips[i].audio_handoff = false
+        clips[i].audio_clear_prev = false
+        clips[i].audio_began_override = .None
+        clips[i].audio_handoff_at = .None
+        for v in mut local.voices { sync_voice_clip(mut v, snap, i, began) }
+        for v in mut mix.voices { sync_voice_clip(mut v, snap, i, began) }
+        for v in mut air.voices { sync_voice_clip(mut v, snap, i, began) }
+        for v in mut clean.voices { sync_voice_clip(mut v, snap, i, began) }
+        for v in mut voices.voices { sync_voice_clip(mut v, snap, i, began) }
+        for v in mut pub_feed.voices { sync_voice_clip(mut v, snap, i, began) }
+        for v in mut iso_feed.voices { sync_voice_clip(mut v, snap, i, began) }
     }
 }
 
@@ -2746,7 +2924,7 @@ test "late stream and archive mixers share wav anchors with program without drif
         let voices = mixer(setup, clips, 0)?
         assert !mix.voices[0].restart && mix.voices[1].restart
 
-        let anchors = [ClipAnchor {}, ClipAnchor {}, ClipAnchor {}, ClipAnchor {}, ClipAnchor {}, ClipAnchor {}, ClipAnchor {}, ClipAnchor {}]
+        let anchors = new_clip_anchors()
         reconcile_clip_anchors(mut anchors, clips, setup, 30)
 
         let c = isocast.control.Controller.new(setup)
@@ -2879,7 +3057,7 @@ test "clip anchors survive pause on the same scene, clear on off-air switch or s
         let voices = mixer(setup, clips, 0)?
         let pub_feed = mixer(setup, clips, 0)?
         let iso_feed = mixer(setup, clips, 0)?
-        let anchors = [ClipAnchor {}, ClipAnchor {}, ClipAnchor {}, ClipAnchor {}, ClipAnchor {}, ClipAnchor {}, ClipAnchor {}, ClipAnchor {}]
+        let anchors = new_clip_anchors()
         reconcile_clip_anchors(mut anchors, clips, setup, 30)
         assert anchors[0].restart && anchors[1].latched && anchors[1].began == 0 && !anchors[1].opening
 

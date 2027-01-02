@@ -197,10 +197,14 @@ print(notice_text("blood/apps/isocast-run/LICENSE-psychoscript"))
 section("Blood packages")
 print("""Blood helper and companion binaries include official Blood v0.0.28 packages
 (https://github.com/anomalyco/blood, pinned at commit
-c3b7430d145ebedb7248e0b92a86780d14c8c211, including pkg/regex, pkg/flac and
-pkg/audio) under the MIT licence below (blood/apps/isocast-run/LICENSE-blood).
+c3b7430d145ebedb7248e0b92a86780d14c8c211, including pkg/regex, pkg/flac,
+pkg/audio, and the extended SVG renderer derived from pkg/svg in
+blood/pkg/svg) under the MIT licence below (blood/apps/isocast-run/LICENSE-blood,
+blood/pkg/svg/LICENSE-blood).
 """)
-print(notice_text("blood/apps/isocast-run/LICENSE-blood"))
+blood_licence = notice_text("blood/apps/isocast-run/LICENSE-blood")
+assert notice_text("blood/pkg/svg/LICENSE-blood") == blood_licence, "blood/pkg/svg/LICENSE-blood differs"
+print(blood_licence)
 
 section("Self-update")
 print("""Released copies of the app update themselves with Sparkle 2.10.0
