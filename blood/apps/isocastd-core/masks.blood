@@ -52,11 +52,11 @@ priv fn mask_progress(a: std.json.Value, time: FilterTime) -> Option<f32> {
     let elapsed = if isocast.proto.text(a, "start", "") == "clock" { time.clock } else { time.shown }
     // Quantize once to the engine's nanosecond clock. A frame exactly on
     // a loop boundary must not sample the end of the previous iteration.
-    let local = (elapsed*1e9).round() - (isocast.proto.get(a, "delay_ms").as_f64() ?? 0.0)*1e6
+    let delay_ms = if a.get_view("delay_ms") is .Some(dv) && dv.as_f64() is .Some(x) { x } else { 0.0 }
+    let local = (elapsed*1e9).round() - delay_ms*1e6
     let duration = isocast.proto.number(a, "duration_ms", 0).to_f64()*1e6
-    let runs = isocast.proto.get(a, "iterations")
-    let infinite = (runs.as_str() ?? "") == "infinite"
-    let count = std.num.max(0.0, runs.as_f64() ?? 1.0)
+    let infinite = isocast.proto.text(a, "iterations", "") == "infinite"
+    let count = if a.get_view("iterations") is .Some(rv) && rv.as_f64() is .Some(x) { std.num.max(0.0, x) } else { 1.0 }
     let fill = isocast.proto.text(a, "fill", "both")
     let cycle: f64 = 0.0
     let t: f64 = 0.0
@@ -103,10 +103,11 @@ priv fn mask_spring(spec: std.json.Value, t: f32) -> f32 {
 
 priv fn mask_ease(spec: std.json.Value, t: f32) -> f32 {
     if spec.is_object() {
-        let points = isocast.proto.items(isocast.proto.get(spec, "cubic_bezier"))
-        if points.len() == 4 {
+        if spec.get_view("cubic_bezier") is .Some(points) && points.is_array() && points.len() == 4 {
             let v = [0.0f32; 4]
-            for i in 0..4 { v[i] = (points[i].as_f64() ?? 0.0).to_f32() }
+            for i in 0..4 {
+                v[i] = if points.at_view(i) is .Some(pv) && pv.as_f64() is .Some(x) { x.to_f32() } else { 0.0f32 }
+            }
             return layout.Easing.CubicBezier(v[0], v[1], v[2], v[3]).sample(t)
         }
         let steps = isocast.proto.number(spec, "steps", 0).to_f32()
@@ -117,8 +118,7 @@ priv fn mask_ease(spec: std.json.Value, t: f32) -> f32 {
             let n = match pos { "both" => steps+1.0, "none" => std.num.max(steps-1.0, 1.0f32), _ => steps }
             return std.num.min(jump/n, 1.0f32)
         }
-        let spring = isocast.proto.get(spec, "spring")
-        if spring.is_object() { return mask_spring(spring, t) }
+        if spec.get_view("spring") is .Some(spring) && spring.is_object() { return mask_spring(spring, t) }
     }
     let u = 1.0f32-t
     match spec.as_str() ?? "" {
@@ -128,29 +128,33 @@ priv fn mask_ease(spec: std.json.Value, t: f32) -> f32 {
 }
 
 priv fn mask_channel(row: std.json.Value, key: str, corner: u64) -> Option<f32> {
-    let value = isocast.proto.get(row, key)
-    if key == "radius" && value.len() == 4 && value.is_array() {
-        value = (value.at_view(corner) ?? return .None).to_owned()
+    let value = row.get_view(key) ?? return .None
+    let num: Option<f64> = if key == "radius" && value.len() == 4 && value.is_array() {
+        if value.at_view(corner) is .Some(el) { el.as_f64() } else { .None }
+    } else {
+        value.as_f64()
     }
-    let n = (value.as_f64() ?? return .None).to_f32()
+    let n = (num ?? return .None).to_f32()
     if n.is_finite() { .Some(n) } else { .None }
 }
 
 // Each property has its own previous and next stop. Missing endpoints
 // inherit the running value from earlier animations, including during fill.
-priv fn mask_number(row: std.json.Value, animations: Vec<std.json.Value>, time: FilterTime, key: str,
+priv fn mask_number_from(row: std.json.Value, time: FilterTime, key: str,
     corner: u64, fallback: f32) -> f32 {
     let value = mask_channel(row, key, corner) ?? fallback
-    for a in animations {
+    let anims = row.get_view("animations") ?? return value
+    if !anims.is_array() { return value }
+    for ai in 0..anims.len() {
+        let a = anims.at_view(ai) ?? continue
         let t = mask_progress(a, time) ?? continue
-        let curve = isocast.proto.get(a, "easing")
         let from = value
         let to = value
         let start = 0.0f32
         let end = 1.0f32
         let found = false
-        let frames = isocast.proto.get(a, "frames")
-        if frames is .List { items: rows } {
+        let ease_idx: Option<u64> = .None
+        if a.get_view("frames") is .Some(frames) && frames is .List { items: rows } {
             for i in 0..rows.len() {
                 let v = mask_channel(rows.get(i), key, corner) ?? continue
                 let at = effect_number(rows.get(i), "at", 0.0, 1.0, 0.0)
@@ -158,21 +162,27 @@ priv fn mask_number(row: std.json.Value, animations: Vec<std.json.Value>, time: 
                 if at > t { end = at; to = v; break }
                 start = at
                 from = v
-                curve = rows.get(i).get("easing") ?? isocast.proto.get(a, "easing")
+                ease_idx = if rows.get(i).get_view("easing").is_some() { .Some(i) } else { .None }
             }
+            if !found { continue }
+            if end <= start { value = from; continue }
+            let frac = (t-start)/(end-start)
+            let u = if ease_idx is .Some(ei) && rows.get(ei).get_view("easing") is .Some(ce) {
+                mask_ease(ce, frac)
+            } else if a.get_view("easing") is .Some(ae) {
+                mask_ease(ae, frac)
+            } else {
+                mask_ease(.Null, frac)
+            }
+            value = from+(to-from)*u
         }
-        if !found { continue }
-        if end <= start { value = from; continue }
-        let u = mask_ease(curve, (t-start)/(end-start))
-        value = from+(to-from)*u
     }
     value
 }
 
 priv fn shape_pass(f: std.json.Value, size: [u32; 2], time: FilterTime) -> compositor.FilterPass {
-    let a = isocast.proto.items(isocast.proto.get(f, "animations"))
     let radii = [0.0f32; 4]
-    for k in 0..4 { radii[k] = mask_number(f, a, time, "radius", k, 0.0) }
+    for k in 0..4 { radii[k] = mask_number_from(f, time, "radius", k, 0.0) }
     let shape = match isocast.proto.text(f, "shape", "rectangle") {
         "circle" => compositor.Shape.Circle, "ellipse" => compositor.Shape.Ellipse,
         "polygon" => compositor.Shape.Polygon, "star" => compositor.Shape.Star,
@@ -183,22 +193,22 @@ priv fn shape_pass(f: std.json.Value, size: [u32; 2], time: FilterTime) -> compo
     }
     compositor.FilterPass.shape(size, compositor.ShapeMask {
         shape, combine, radius: radii, invert: isocast.proto.flag(f, "invert", false),
-        x: mask_number(f, a, time, "x", 0, 0.5), y: mask_number(f, a, time, "y", 0, 0.5),
-        width: mask_number(f, a, time, "width", 0, 0.8), height: mask_number(f, a, time, "height", 0, 0.8),
-        rotation_rad: item_rotation(mask_number(f, a, time, "rotation", 0, 0.0).to_f64()),
-        feather: mask_number(f, a, time, "feather", 0, 0.0),
-        inner_radius: mask_number(f, a, time, "inner_radius", 0, 0.5),
+        x: mask_number_from(f, time, "x", 0, 0.5), y: mask_number_from(f, time, "y", 0, 0.5),
+        width: mask_number_from(f, time, "width", 0, 0.8), height: mask_number_from(f, time, "height", 0, 0.8),
+        rotation_rad: item_rotation(mask_number_from(f, time, "rotation", 0, 0.0).to_f64()),
+        feather: mask_number_from(f, time, "feather", 0, 0.0),
+        inner_radius: mask_number_from(f, time, "inner_radius", 0, 0.5),
         sides: isocast.proto.dimension(f, "sides", 6), points: isocast.proto.dimension(f, "points", 5),
     })
 }
 
 priv fn crop_edge(f: std.json.Value, name: str) -> i64 {
-    std.num.clamp(isocast.proto.get(f, name).as_i64() ?? 0, -2147483648, 2147483647)
+    let n = if f.get_view(name) is .Some(v) && v.as_i64() is .Some(x) { x } else { 0i64 }
+    std.num.clamp(n, -2147483648, 2147483647)
 }
 
 priv fn crop_pass(f: std.json.Value, size: [u32; 2]) -> compositor.FilterPass {
-    let area = isocast.proto.get(f, "area")
-    if area.is_object() {
+    if f.get_view("area") is .Some(area) && area.is_object() {
         let x = crop_edge(area, "x")
         let y = crop_edge(area, "y")
         let w = isocast.proto.dimension(area, "width", 0).to_i64()
@@ -300,12 +310,15 @@ priv fn add_layer_depth(mut scene: compositor.Scene, setup: isocast.proto.Setup,
     }
     if depth >= isocast.proto.MAX_MASK_DEPTH || (visited_sources.any { s => s == src.id }) { return }
     let sm_count = 0u32
-    let sm_row = std.json.Value.Null
-    for f in isocast.proto.items(src.filters) {
-        if !isocast.proto.flag(f, "enabled", true) { continue }
-        if isocast.proto.text(f, "kind", "") == "source_mask" {
-            sm_count += 1
-            sm_row = f.clone()
+    let sm_idx = 0u64
+    if src.filters.is_array() {
+        for fi in 0..src.filters.len() {
+            let f = src.filters.at_view(fi) ?? continue
+            if !isocast.proto.flag(f, "enabled", true) { continue }
+            if isocast.proto.text(f, "kind", "") == "source_mask" {
+                sm_count += 1
+                sm_idx = fi
+            }
         }
     }
     if sm_count > 1 { return }
@@ -315,6 +328,7 @@ priv fn add_layer_depth(mut scene: compositor.Scene, setup: isocast.proto.Setup,
         // nested scenes. Always sample only the requested channel and keep the
         // subject's RGB so the matte's colors never show through.
         if src.kind != "color" && src.kind != "solid" { return }
+        let sm_row = src.filters.at_view(sm_idx) ?? return
         let fill = solid(setup, src.id)
         let channel = source_matte_channel(sm_row)
         let threshold = effect_number(sm_row, "threshold", 0.0, 1.0, 0.5)

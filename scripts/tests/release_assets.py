@@ -6,6 +6,10 @@ from pathlib import Path
 spec = importlib.util.spec_from_file_location("release", Path(__file__).resolve().parents[1] / "release-finalize.py")
 release = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(release)
+assert release.release_title("0.0.19") == "Isocast 0.0.19 Alpha"
+assert release.release_title("0.10.0") == "Isocast 0.10.0 Alpha"
+assert release.release_title("1.0.0") == "Isocast 1.0.0"
+assert release.release_title("10.0.0") == "Isocast 10.0.0"
 import hashlib, os, tempfile
 mac = {"Isocast-1.2.3-arm64.dmg", "Isocast-1.2.3-arm64.dmg.sha256", "appcast.xml"}
 windows = release.windows_asset_names("1.2.3")
@@ -110,15 +114,15 @@ with tempfile.TemporaryDirectory() as tmp:
             return ""
         if args[:5] == ("gh", "api", "--method", "PATCH", "repos/anomalyco/isocast/releases/42"):
             if args[5:] == ("-f", "tag_name=v1.2.3", "-F", "draft=true", "-F", "prerelease=true",
-                            "-f", "name=NOT READY: Isocast 1.2.3 Alpha"):
-                draft_state.update(draft=True, prerelease=True, name="NOT READY: Isocast 1.2.3 Alpha")
+                            "-f", "name=NOT READY: Isocast 1.2.3"):
+                draft_state.update(draft=True, prerelease=True, name="NOT READY: Isocast 1.2.3")
                 return json.dumps(draft_state)
             assert args[5:8] == ("-f", "tag_name=v1.2.3", "-f") and args[8].startswith("body=")
             draft_state["body"] = args[8].removeprefix("body=")
             return json.dumps(draft_state)
         raise AssertionError(f"unexpected gh call: {args}")
     release.command = fake_gh
-    draft_state.update(prerelease=False, name="Isocast 1.2.3 Alpha")
+    draft_state.update(prerelease=False, name="Isocast 1.2.3")
     release.attach_windows(out, "1.2.3", dry_run=False)
     assert draft_state["prerelease"] is True and draft_state["name"].startswith(release.HOLD)
     assert win_unsigned <= {a["name"] for a in draft_state["assets"]}
@@ -149,7 +153,7 @@ with tempfile.TemporaryDirectory() as tmp:
         for i, n in enumerate(sorted(mac | win_unsigned), start=1)
     ]
     draft_state["body"] = "Release notes\n\n**Windows install (unsigned)**\n\nWin note\n\n**Full Changelog**: https://example.test"
-    draft_state.update(prerelease=False, name="Isocast 1.2.3 Alpha")
+    draft_state.update(prerelease=False, name="Isocast 1.2.3")
     release.attach_linux(out, "1.2.3", dry_run=False)
     assert draft_state["prerelease"] is True and draft_state["name"].startswith(release.HOLD)
     assert linux <= {a["name"] for a in draft_state["assets"]}
@@ -169,12 +173,12 @@ def ready_gh(*args, **kwargs):
         return json.dumps({"sha": commit})
     assert args[:5] == ("gh", "api", "--method", "PATCH", "repos/anomalyco/isocast/releases/42"), args
     patched.append(args)
-    held.update(prerelease=False, name="Isocast 1.2.3 Alpha")
+    held.update(prerelease=False, name="Isocast 1.2.3")
     return ""
 
 
 release.command = ready_gh
-held = {"id": 42, "tag_name": "v1.2.3", "draft": True, "prerelease": True, "name": "NOT READY: Isocast 1.2.3 Alpha",
+held = {"id": 42, "tag_name": "v1.2.3", "draft": True, "prerelease": True, "name": "NOT READY: Isocast 1.2.3",
         "html_url": "https://example.test", "assets": []}
 release.all_releases = lambda: [held]
 for names, sha, draft, why in [(mac | linux | win_unsigned, "b" * 40, True, "not the checked"),

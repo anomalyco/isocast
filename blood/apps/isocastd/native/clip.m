@@ -1548,8 +1548,8 @@ bool iso_save_png(const char *path, size_t size, const uint8_t *data, size_t cou
 }
 
 // The input is a borrowed, top-down, premultiplied BGRA bitmap.
-uint64_t iso_png(const uint8_t *pixels, size_t count, uint32_t w, uint32_t h, bool jpeg,
-                 uint8_t *output, size_t capacity) {
+static uint64_t encode_image_b64(const uint8_t *pixels, size_t count, uint32_t w, uint32_t h,
+                                 bool jpeg, double quality, uint8_t *output, size_t capacity) {
     @autoreleasepool {
         if (!w || !h || (uint64_t)w * h > 16777216 || count != (size_t)w * h * 4) return 0;
         CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
@@ -1563,7 +1563,16 @@ uint64_t iso_png(const uint8_t *pixels, size_t count, uint32_t w, uint32_t h, bo
         NSMutableData *data = [NSMutableData data];
         CGImageDestinationRef dst = CGImageDestinationCreateWithData(
             (__bridge CFMutableDataRef)data, jpeg ? CFSTR("public.jpeg") : CFSTR("public.png"), 1, NULL);
-        if (dst) CGImageDestinationAddImage(dst, image, NULL);
+        if (dst) {
+            NSDictionary *props = nil;
+            if (jpeg) {
+                double q = isfinite(quality) ? quality : 0.75;
+                if (q < 0.0) q = 0.0;
+                if (q > 1.0) q = 1.0;
+                props = @{ (__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @(q) };
+            }
+            CGImageDestinationAddImage(dst, image, (__bridge CFDictionaryRef)props);
+        }
         CGImageRelease(image);
         bool ok = dst && CGImageDestinationFinalize(dst);
         if (dst) CFRelease(dst);
@@ -1573,6 +1582,16 @@ uint64_t iso_png(const uint8_t *pixels, size_t count, uint32_t w, uint32_t h, bo
         memcpy(output, encoded.bytes, encoded.length);
         return encoded.length;
     }
+}
+
+uint64_t iso_png(const uint8_t *pixels, size_t count, uint32_t w, uint32_t h, bool jpeg,
+                 uint8_t *output, size_t capacity) {
+    return encode_image_b64(pixels, count, w, h, jpeg, 0.75, output, capacity);
+}
+
+uint64_t iso_jpeg(const uint8_t *pixels, size_t count, uint32_t w, uint32_t h, double quality,
+                  uint8_t *output, size_t capacity) {
+    return encode_image_b64(pixels, count, w, h, true, quality, output, capacity);
 }
 
 // --- Atomic no-follow picture file handles & immutable still surfaces ---

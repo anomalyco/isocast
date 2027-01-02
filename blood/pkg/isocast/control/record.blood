@@ -3,17 +3,59 @@ namespace isocast.control
 // File order and track order are fixed for the take. A source mentioned
 // by several ISOs is captured and encoded once; the writer maps its packet
 // to the selected track in each file.
+/// True when a video source kind carries its own sound in Rust and Blood.
+pub fn source_has_own_audio(kind: str, row: std.json.Value) -> bool {
+    if kind == "media" || kind == "srt" { return true }
+    if kind == "browser" { return isocast.proto.flag(row, "control_audio", false) }
+    false
+}
+
+priv fn mic_source_kind(kind: str) -> bool {
+    kind == "mic" || kind == "microphone" || kind == "audio_input"
+}
+
+/// Channel count (1 mono or 2 stereo) for an ISO audio track source.
+pub fn iso_source_channels(s: isocast.proto.Setup, id: str, devices: std.json.Value) -> u32 {
+    let rows = isocast.proto.items(isocast.proto.get(s.raw, "sources"))
+    for i in 0..s.sources.len() {
+        let src = s.sources[i]
+        if src.id != id { continue }
+        if !mic_source_kind(src.kind) { return 2u32 }
+        let row = if i < rows.len() { rows[i].clone() } else { std.json.Value.Null }
+        let sel = isocast.proto.items(isocast.proto.get(row, "channels"))
+        if sel.len() == 1 { return 1u32 }
+        if sel.len() >= 2 { return 2u32 }
+        let key = src.device
+        let fallback = key.is_empty() || key == "default"
+        let chosen = std.json.Value.Null
+        for d in isocast.proto.items(isocast.proto.get(devices, "microphones")) {
+            let did = isocast.proto.text(d, "id", "")
+            let dname = isocast.proto.text(d, "name", "")
+            if did == key || (fallback && isocast.proto.flag(d, "default", false)) { chosen = d.clone(); break }
+            if chosen.is_null() && !fallback && std.text.ascii_lower_str(dname).contains(std.text.ascii_lower_str(key)) { chosen = d.clone() }
+        }
+        if chosen.is_object() && isocast.proto.number(chosen, "channels", 2) == 1 { return 1u32 }
+        return 2u32
+    }
+    2u32
+}
+
 pub fn iso_tracks(s: isocast.proto.Setup, src: isocast.proto.Source) -> Vec<str> {
     let iso = s.recording.iso
     let per_file = isocast.proto.get(isocast.proto.get(iso, "source_audio"), src.id)
     let listed = if per_file.is_null() { isocast.proto.get(iso, "audio") } else { per_file.clone() }
     let ids: Vec<str> = []
     for id in isocast.proto.strings(listed) { if !ids.contains(id) { ids.push(id.clone()) } }
-    for row in isocast.proto.items(isocast.proto.get(s.raw, "sources")) {
-        if isocast.proto.text(row, "id", "") != src.id { continue }
-        let own = isocast.proto.get(isocast.proto.get(row, "audio"), "iso")
-        if own.as_bool() == .Some(false) { ids = [id.clone() for id in ids if id != src.id] }
-        if src.kind == "media" && (own.as_bool() ?? listed.is_null()) && !ids.contains(src.id) { ids.push(src.id.clone()) }
+    if s.raw.get_view("sources") is .Some(raw_sources) {
+        for i in 0..raw_sources.len() {
+            let row = raw_sources.at_view(i) ?? continue
+            if isocast.proto.text(row, "id", "") != src.id { continue }
+            let own: Option<bool> = if row.get_view("audio") is .Some(aud) && aud.get_view("iso") is .Some(iv) {
+                iv.as_bool()
+            } else { .None }
+            if own == .Some(false) { ids = [id.clone() for id in ids if id != src.id] }
+            if source_has_own_audio(src.kind, row) && (own ?? listed.is_null()) && !ids.contains(src.id) { ids.push(src.id.clone()) }
+        }
     }
     ids
 }
@@ -141,9 +183,11 @@ priv fn recording_path(m: isocast.proto.Manifest, settings: std.json.Value, kind
     path
 }
 
-priv fn add_file(mut m: isocast.proto.Manifest, source: str, kind: str, w: u32, h: u32, fps: u32, format: isocast.proto.Output,
-    settings: std.json.Value, audio: std.json.Value) fails { isocast.proto.RpcError } {
-    let tracks = [isocast.proto.Audio { source: id.clone() } for id in isocast.proto.strings(audio)]
+priv fn add_file(mut m: isocast.proto.Manifest, s: isocast.proto.Setup, devices: std.json.Value, source: str, kind: str,
+    w: u32, h: u32, fps: u32, format: isocast.proto.Output, settings: std.json.Value, audio: std.json.Value) fails { isocast.proto.RpcError } {
+    let tracks = [isocast.proto.Audio { source: id.clone(),
+        channels: if kind == "iso" { iso_source_channels(s, id, devices) } else { 2u32 } }
+        for id in isocast.proto.strings(audio)]
     let suffix = match format.container { "mp4" => "mp4", "mkv" => "mkv", _ => "mov" }
     let path = recording_path(m, settings, kind, source, suffix)?
     m.files.push(isocast.proto.ManifestFile { path, source: source.clone(), kind: kind.clone(), width: w, height: h, fps,
@@ -151,13 +195,17 @@ priv fn add_file(mut m: isocast.proto.Manifest, source: str, kind: str, w: u32, 
 }
 
 priv fn prepare(s: isocast.proto.Setup, id: str, folder: str, take: u64, tick: i64, ms: u64) -> Prepared fails { isocast.proto.RpcError } {
+    prepare_with_devices(s, .Null, id, folder, take, tick, ms)?
+}
+
+priv fn prepare_with_devices(s: isocast.proto.Setup, devices: std.json.Value, id: str, folder: str, take: u64, tick: i64, ms: u64) -> Prepared fails { isocast.proto.RpcError } {
     let host = try { mediatime.rescale(tick, 1000000000, mediatime.TICKS_PER_SEC, .HalfUp, 0)? }
         catch { _ => fail wrong("recording: host timestamp out of range") }
     let m = isocast.proto.Manifest { session: id.clone(), take_index: take, folder: folder.clone(), setup: s.name.clone(),
         started_at: isocast.proto.timestamp(ms), host_time_ns: host }
     let r = s.recording
     let program = isocast.proto.get(isocast.proto.get(s.raw, "recording"), "program")
-    if r.enabled { add_file(mut m, "program", "program", r.width, r.height, s.canvas.fps, r, program, isocast.proto.get(program, "audio"))? }
+    if r.enabled { add_file(mut m, s, devices, "program", "program", r.width, r.height, s.canvas.fps, r, program, isocast.proto.get(program, "audio"))? }
     let ids = isocast.proto.strings(isocast.proto.get(r.iso, "sources"))
     let rows = isocast.proto.items(isocast.proto.get(s.raw, "sources"))
     for i in 0..s.sources.len() {
@@ -168,13 +216,13 @@ priv fn prepare(s: isocast.proto.Setup, id: str, folder: str, take: u64, tick: i
                 fail isocast.proto.invalid("recording.iso.sources: camera ${src.id} is turned off")
             }
             let format = file_output(r, isocast.proto.get(r.iso, "encoder"))?
-            add_file(mut m, src.id, "iso", src.width, src.height, src.fps, format, r.iso, isocast.proto.value(iso_tracks(s, src)))?
+            add_file(mut m, s, devices, src.id, "iso", src.width, src.height, src.fps, format, r.iso, isocast.proto.value(iso_tracks(s, src)))?
         }
     }
     for extra in s.canvases {
         let v = extra.recording
         if v.is_object() && isocast.proto.flag(v, "enabled", true) {
-            add_file(mut m, "${extra.id}-program", "program", isocast.proto.dimension(v, "width", extra.width),
+            add_file(mut m, s, devices, "${extra.id}-program", "program", isocast.proto.dimension(v, "width", extra.width),
                 isocast.proto.dimension(v, "height", extra.height), extra.fps, file_output(r, isocast.proto.get(v, "encoder"))?, v, isocast.proto.get(v, "audio"))?
         }
     }
@@ -240,20 +288,52 @@ priv fn start(mut c: Controller, mut out: Outcome, caller: isocast.proto.Caller,
         id = project.1.clone()
         take = project.2
     }
-    let first = prepare(setup, id, folder, take, tick, ms)?
+    let first = prepare_with_devices(setup, c.snapshot.devices, id, folder, take, tick, ms)?
     if !input.is_null() { install(mut c, mut out, caller, setup)? }
+    let all_take_warns = isocast.proto.warning_messages(isocast.proto.take_warnings(setup).view_of())
+    c.warned_take.retain { w => all_take_warns.contains(w) }
+    let start_warnings: Vec<str> = []
+    for w in all_take_warns {
+        if !c.warned_take.contains(w) {
+            c.warned_take.push(w.clone())
+            start_warnings.push(w.clone())
+        }
+    }
     initial_scenes(mut first.manifest, c)
+    for w in start_warnings {
+        let _ = isocast.proto.push_manifest_warning(mut first.manifest, w)
+        emit(c, mut out, "warning", isocast.proto.object([("message", isocast.proto.string(w))]))
+    }
     let notes: Vec<str> = []
     if !c.interrupted.is_empty() { notes.push("An interrupted take was recovered at startup.") }
+    for w in start_warnings { notes.push(w.clone()) }
     let result = isocast.proto.started(first.manifest, notes, false)
     emit(c, mut out, "project_created", isocast.proto.object([("project", isocast.proto.object([("id", isocast.proto.string(id)), ("folder", isocast.proto.string(first.manifest.folder))]))]))
-    begin_show(mut c, id, ms)
-    remember_scene(mut c, isocast.proto.value(take), isocast.proto.value(0.0f64))
+    let joining_show = c.show is .Some(sh) && sh.ended_at.is_none() && !sh.interrupted
+    let take_offset = 0.0
+    if joining_show {
+        if c.show.take() is .Some(sh) {
+            take_offset = if sh.started_ms > 0 && ms >= sh.started_ms { (ms.saturating_sub(sh.started_ms)).to_f64() / 1000.0 } else { sh.duration }
+            let tid = "take-$take"
+            if !sh.takes.contains(tid) { sh.takes.push(tid) }
+            c.show = .Some(sh)
+        }
+    } else {
+        begin_show(mut c, "session-$ms-$number", ms)
+        if c.show.take() is .Some(sh) {
+            let tid = "take-$take"
+            if !sh.takes.contains(tid) { sh.takes.push(tid) }
+            c.show = .Some(sh)
+        }
+        remember_scene(mut c, isocast.proto.value(take), isocast.proto.value(0.0f64), ms)
+    }
     c.sequence = number
     c.rec_state = .Starting
     if c.engine_state is .Idle { c.engine_state = .Starting }
     out.effects.push(.StartRecording { manifest: first.manifest.clone(), origin: tick, deadline })
-    c.session = .Some(Session { number, manifest: first.manifest, origin: tick, clock: mediatime.PauseMap.new(tick), deadline })
+    let started_session = Session { number, manifest: first.manifest, origin: tick, clock: mediatime.PauseMap.new(tick), show_offset: take_offset, deadline }
+    sync_initial_cover_budget(mut started_session)
+    c.session = .Some(started_session)
     result
 }
 
@@ -271,7 +351,7 @@ priv fn split(mut c: Controller, mut out: Outcome, tick: i64, ms: u64) -> std.js
     } catch { _ => fail wrong("split: invalid frame boundary") }
     let delta = mediatime.rescale(next.saturating_sub(tick), 1000, mediatime.TICKS_PER_SEC, .HalfUp, 0) ?? 0
     if delta < 0 || m.take_index == std.u64.MAX { fail wrong("split: invalid take boundary") }
-    let plan = prepare(c.setup, m.session, m.folder, m.take_index + 1, next, ms.saturating_add(delta.to_u64()))?
+    let plan = prepare_with_devices(c.setup, c.snapshot.devices, m.session, m.folder, m.take_index + 1, next, ms.saturating_add(delta.to_u64()))?
     initial_scenes(mut plan.manifest, c)
     let result = isocast.proto.started(plan.manifest, [], false)
     let .Some(s) = c.session.take() else { fail wrong("split: no recording") }
@@ -287,14 +367,14 @@ priv fn matches(s: Session, id: str, take: u64) -> bool {
 
 priv fn finalize(mut s: Session, report: Report, tick: i64, ms: u64) {
     if s.frozen.is_some() {
-        if (try resume(mut s, tick)) is .Err(_) { s.manifest.errors.push("invalid end of pause") }
+        if (try resume(mut s, tick)) is .Err(_) { let _ = isocast.proto.push_manifest_error(mut s.manifest, "invalid end of pause") }
     }
     let duration = seconds(media_tick(s, tick))
     let m = s.manifest.clone()
     m.duration_seconds = .Some(duration)
     m.stopped_at = .Some(isocast.proto.timestamp(ms))
-    for reason in report.errors { m.errors.push(reason.clone()) }
-    for warning in report.warnings { m.warnings.push(warning.clone()) }
+    for reason in report.errors { let _ = isocast.proto.push_manifest_error(mut m, reason) }
+    for warning in report.warnings { let _ = isocast.proto.push_manifest_warning(mut m, warning) }
     for inc in report.incidents { m.video_recovery.observe(inc) }
     let failed = false
     for inc in m.video_recovery.incidents { if inc.state == "ended_early" || inc.state == "stopped" { failed = true } }
@@ -309,12 +389,14 @@ priv fn finalize(mut s: Session, report: Report, tick: i64, ms: u64) {
             f.duration_seconds = .Some(stats.duration_seconds)
             f.start_offset_seconds = .Some(stats.start_offset_seconds)
         }
-        if f.frames.is_none() { m.errors.push("missing final counts for ${f.source}") }
+        if f.frames.is_none() { let _ = isocast.proto.push_manifest_error(mut m, "missing final counts for ${f.source}") }
         m.files[i] = f
     }
     // An output that timed out before its first key has no movie on disk.
     if failed { m.files = [f.clone() for f in m.files if !(f.frames is .Some(0))] }
     m.status = if failed || !m.errors.is_empty() { "failed" } else { "complete" }
+    let (fitted, _) = isocast.proto.fit_manifest_for_disk(m)
+    m = fitted
     s.takes.push(isocast.proto.manifest_path(m))
     s.manifest = m
 }
@@ -352,7 +434,7 @@ priv fn complete(mut c: Controller, mut out: Outcome, report: Report, splitting:
         carry = next_covers
     }
     out.effects.push(.SaveManifestAtomic(s.manifest.clone()))
-    end_take(mut c, s.manifest, ms, !splitting)
+    end_take(mut c, s.manifest, s.show_offset, ms, !splitting)
     c.last_recovery = s.manifest.video_recovery.clone()
     let part = isocast.proto.stop_report(s.manifest, s.takes, report.disk)
     for f in isocast.proto.items(isocast.proto.get(part, "files")) { s.completed.push(f.clone()) }
@@ -361,11 +443,24 @@ priv fn complete(mut c: Controller, mut out: Outcome, report: Report, splitting:
     finished_event(c, mut out, s.manifest)
     if splitting && s.next.take() is .Some(plan) {
         let next_manifest = plan.manifest.clone()
+        if c.cover.on && (carry.is_empty() || carry[carry.len() - 1].end_seconds.is_some()) {
+            carry.push(isocast.proto.CoverSpan { start_seconds: 0.0, reason: c.cover.reason.clone() })
+        }
         next_manifest.covers = carry
         out.effects.push(.SaveManifestAtomic(next_manifest.clone()))
-        c.session = .Some(Session { number: s.number, origin: plan.at_tick, clock: mediatime.PauseMap.new(plan.at_tick),
-            deadline: s.deadline, manifest: next_manifest, takes: s.takes, completed: s.completed })
-        remember_scene(mut c, isocast.proto.value(plan.manifest.take_index), isocast.proto.value(0.0f64))
+        let next_off = if c.show is .Some(sh) {
+            if sh.started_ms > 0 && ms >= sh.started_ms { (ms.saturating_sub(sh.started_ms)).to_f64() / 1000.0 } else { sh.duration }
+        } else { 0.0 }
+        if c.show.take() is .Some(sh) {
+            let tid = "take-${plan.manifest.take_index}"
+            if !sh.takes.contains(tid) { sh.takes.push(tid) }
+            c.show = .Some(sh)
+        }
+        let split_session = Session { number: s.number, origin: plan.at_tick, clock: mediatime.PauseMap.new(plan.at_tick),
+            show_offset: next_off, deadline: s.deadline, manifest: next_manifest, takes: s.takes, completed: s.completed }
+        sync_initial_cover_budget(mut split_session)
+        c.session = .Some(split_session)
+        remember_scene(mut c, isocast.proto.value(plan.manifest.take_index), isocast.proto.value(0.0f64), ms)
         started_event(c, mut out, "split")
         return
     }
@@ -490,4 +585,27 @@ test "wire defaults and folded collisions stay distinct across splits and projec
     other.append_project = .Some(("out", "session", 3))
     let appended = result(call(mut other, "start", .Null, 0))?
     assert isocast.proto.strings(isocast.proto.get(appended, "files")) == ["out/take-3-program.mov"]
+}
+
+test "ISO tracks include browser own audio when control_audio is true and mark mono mic tracks" {
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":640,"height":360,"fps":30},"sources":[{"kind":"browser","id":"alerts","url":"https://example.com","control_audio":true,"iso":true},{"kind":"browser","id":"muted_page","url":"https://example.com","control_audio":false,"iso":true},{"kind":"browser","id":"optout","url":"https://example.com","control_audio":true,"iso":true,"audio":{"iso":false}},{"kind":"media","id":"clip","files":["/a.mp4"],"iso":true},{"kind":"camera","id":"cam","iso":true},{"kind":"microphone","id":"voice","device":"scarlett","channels":[1]},{"kind":"microphone","id":"keys","device":"scarlett","channels":[3,4]},{"kind":"microphone","id":"usb_mono","device":"usb1"}],"recording":{"folder":"out","iso":{"enabled":true,"sources":["cam"],"source_audio":{"cam":["voice","keys","usb_mono"]}}}}"#)?
+    let devs = isocast.proto.parse_json(r#"{"microphones":[{"id":"usb1","name":"USB Mono","channels":1,"default":false}]}"#)?
+    let plan = prepare_with_devices(setup, devs, "s1", "out", 1, 0, 0)?
+    let .Some(alerts) = (plan.manifest.files.find { f => f.source == "alerts" }) else { assert false; return }
+    assert alerts.audio.len() == 1 && alerts.audio[0].source == "alerts" && alerts.audio[0].channels == 2
+    let .Some(muted_page) = (plan.manifest.files.find { f => f.source == "muted_page" }) else { assert false; return }
+    assert muted_page.audio.is_empty()
+    let .Some(optout) = (plan.manifest.files.find { f => f.source == "optout" }) else { assert false; return }
+    assert optout.audio.is_empty()
+    let .Some(clip) = (plan.manifest.files.find { f => f.source == "clip" }) else { assert false; return }
+    assert clip.audio.len() == 1 && clip.audio[0].source == "clip"
+    let .Some(cam) = (plan.manifest.files.find { f => f.source == "cam" }) else { assert false; return }
+    assert cam.audio.len() == 3
+    assert cam.audio[0].source == "voice" && cam.audio[0].channels == 1
+    assert cam.audio[1].source == "keys" && cam.audio[1].channels == 2
+    assert cam.audio[2].source == "usb_mono" && cam.audio[2].channels == 1
+    // Browser with explicit recording.iso.audio only adds own sound if audio.iso = true
+    let listed = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":640,"height":360,"fps":30},"sources":[{"kind":"browser","id":"b1","url":"https://example.com","control_audio":true,"iso":true},{"kind":"browser","id":"b2","url":"https://example.com","control_audio":true,"iso":true,"audio":{"iso":true}},{"kind":"microphone","id":"mic","channels":[1]}],"recording":{"folder":"out","iso":{"audio":["mic"]}}}"#)?
+    assert iso_tracks(listed, listed.sources[0]) == ["mic"]
+    assert iso_tracks(listed, listed.sources[1]) == ["mic", "b2"]
 }
