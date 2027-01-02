@@ -58,6 +58,7 @@ enum {
 static const uint64_t SLOW_BLOCK_NS = UINT64_C(10000000);
 static const uint64_t WAIT_ONE_NS = UINT64_C(2000000);
 static const uint64_t WAIT_BURST_NS = UINT64_C(8000000);
+static const uint64_t WAIT_MAX_DEBT_NS = UINT64_C(20000000);
 static const uint64_t VST_CAP_GRACE_NS = UINT64_C(300000000);
 // Backoffs total 4.2 s so a remapped replacement keeps retrying past a
 // predecessor's worst-case 2 s launch deadline plus teardown grace (120 ms).
@@ -145,15 +146,28 @@ static _Thread_local uint64_t wait_refill_ns;
 static _Thread_local uint64_t wait_credit_ns;
 
 static uint64_t media_wait_budget_ns(uint64_t now) {
-    uint64_t gained = wait_refill_ns && now > wait_refill_ns ? (now - wait_refill_ns) / 5 : 0;
-    if (!wait_refill_ns || gained > WAIT_BURST_NS - wait_credit_ns) wait_credit_ns = WAIT_BURST_NS;
-    else wait_credit_ns += gained;
-    wait_refill_ns = now;
+    if (!wait_refill_ns) {
+        wait_credit_ns = WAIT_BURST_NS;
+        wait_refill_ns = now;
+    } else if (now > wait_refill_ns) {
+        uint64_t gained = (now - wait_refill_ns) / 5;
+        if (gained > WAIT_BURST_NS - wait_credit_ns) wait_credit_ns = WAIT_BURST_NS;
+        else wait_credit_ns += gained;
+        wait_refill_ns = now;
+    }
     return wait_credit_ns < WAIT_ONE_NS ? wait_credit_ns : WAIT_ONE_NS;
 }
 
-static void media_wait_spent(uint64_t ns) {
-    wait_credit_ns -= ns < wait_credit_ns ? ns : wait_credit_ns;
+static void media_wait_spent(uint64_t end_ns, uint64_t spent_ns) {
+    if (spent_ns <= wait_credit_ns) {
+        wait_credit_ns -= spent_ns;
+        wait_refill_ns = end_ns;
+    } else {
+        uint64_t over = spent_ns - wait_credit_ns;
+        if (over > WAIT_MAX_DEBT_NS) over = WAIT_MAX_DEBT_NS;
+        wait_credit_ns = 0;
+        wait_refill_ns = end_ns + over * 5;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2078,7 +2092,8 @@ int32_t iso_vst3_audio_step(uint32_t id, uint32_t bus, uint64_t epoch, uint64_t 
                                         break;
                                     }
                                 }
-                                media_wait_spent(mono_ns() - t0);
+                                uint64_t t1 = mono_ns();
+                                media_wait_spent(t1, t1 > t0 ? t1 - t0 : 0);
                                 if (timed_out && s->out_count == 0) s->wait_armed = false;
                             }
                         }
@@ -2929,7 +2944,8 @@ int32_t iso_vst2_audio_step(uint32_t id, uint64_t epoch, uint64_t at, float *blo
                                     break;
                                 }
                             }
-                            media_wait_spent(mono_ns() - t0);
+                            uint64_t t1 = mono_ns();
+                            media_wait_spent(t1, t1 > t0 ? t1 - t0 : 0);
                             if (timed_out && s->out_count == 0) s->wait_armed = false;
                         }
                     }

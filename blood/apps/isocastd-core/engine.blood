@@ -233,9 +233,14 @@ priv fn live_remix(mut local: Mixer, mut program: Mixer, mut air: Mixer, mut cle
 
 priv fn live_remix_with(mut local: Mixer, mut program: Mixer, mut air: Mixer, mut clean: Mixer, mut voices: Mixer,
     setup: isocast.proto.Setup, clips: Vec<Clip>, log: str, vst2: Vec<Vst2Spec>) -> bool needs { std.sys.Fs } {
+    live_remix_with_slots(mut local, mut program, mut air, mut clean, mut voices, setup, clips, log, vst2, [])
+}
+
+priv fn live_remix_with_slots(mut local: Mixer, mut program: Mixer, mut air: Mixer, mut clean: Mixer, mut voices: Mixer,
+    setup: isocast.proto.Setup, clips: Vec<Clip>, log: str, vst2: Vec<Vst2Spec>, browser_slots: [(str, u32)]) -> bool needs { std.sys.Fs } {
     let staged = [local.clone(), program.clone(), air.clone(), clean.clone(), voices.clone()]
     for m in mut staged {
-        if (try remix_with(mut m, setup, clips, vst2)) is .Err(e) {
+        if (try remix_with_slots(mut m, setup, clips, vst2, browser_slots)) is .Err(e) {
             let row = isocast.proto.object([("level", isocast.proto.string("warn")), ("component", isocast.proto.string("audio")),
                 ("message", isocast.proto.string("Keeping the previous live mix: ${redact.scrub(e.message)}"))]).encode()
             std.sys.Fs.write("$log/audio-remix.jsonl", std.bytes.of_str("$row\n")) ?? ()
@@ -254,6 +259,10 @@ priv fn live_remix_with(mut local: Mixer, mut program: Mixer, mut air: Mixer, mu
 // The controller may have reordered its sounds even though the worker kept
 // the old voices. Never give a retained voice another source's permissions.
 priv fn retained_slots(m: Mixer, next: isocast.proto.Setup, clips: Vec<Clip>) -> Vec<Option<u64>> {
+    retained_slots_with(m, next, clips, [])
+}
+
+priv fn retained_slots_with(m: Mixer, next: isocast.proto.Setup, clips: Vec<Clip>, browser_slots: [(str, u32)]) -> Vec<Option<u64>> {
     let raw = isocast.proto.items(isocast.proto.get(next.raw, "sources"))
     let rows: Vec<(str, str, str)> = []
     for si in isocast.proto.audio_slot_indices(next) {
@@ -275,7 +284,7 @@ priv fn retained_slots(m: Mixer, next: isocast.proto.Setup, clips: Vec<Clip>) ->
                 else if v.clip is .Some(k) { clip_native_slot(clips[ci], ci) == k && (clips[ci].audio || clips[ci].sound_only) }
                 else { true }
             } else { false }
-        } else if v.external < 32 { kind == "browser" && web_slot(next, v.name) == v.external }
+        } else if v.external < 32 { kind == "browser" && browser_slot_for(browser_slots, next, v.name) == v.external }
         else if v.external == 32 { kind == "srt" }
         else if v.external >= 33 && v.external <= 35 { kind == "whip" && 32u32 + whip_stream(next, v.name) == v.external }
         else if v.external >= 36 && v.external < EXT_NONE { is_netsrc_kind(kind) && netsrc_audio_slot(next, v.name) == v.external }
@@ -473,7 +482,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
     }
     let screen = load_screen(cfg, setup)?
     defer release_screens(mut screen)
-    let external = External {}
+    let external = External { windows: cfg.os == "windows" }
     defer close_external(mut external)
     let measure_input = cfg.hwtest == "devices"
     let feeds = Vec.new_linear<VideoFeed>()
@@ -729,11 +738,20 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                 if tap.pending.is_some() { discard_snapshot_opt(mut tap, mut gpu_slot) }
                 if !full_mode || upgraded { reset_snap_tap(mut tap) }
                 let next_sides = wasm_sides(b.wasm, d.wasm)
+                let slots_changed = external.slots != update.browser_slots
+                external.slots = update.browser_slots.clone()
                 if full_mode {
-                    if (try prepare_external(mut external, next, cfg, update.pages)) is .Err(e) {
+                    let keep_alive = active || d.record || other_output_active(d)
+                    if (try prepare_external_live(b, mut external, next, cfg, update.pages, keep_alive)) is .Err(e) {
                         win_lost = windows_gpu_loss_or_fail(cfg, e)?; break
                     }
-                    if !audio && !visual_only(next) { fail fault("${Host.label(.Audio)} unavailable for new setup") }
+                    if !audio && !visual_only(next) {
+                        if keep_alive {
+                            warning_notice(b, "${Host.label(.Audio)} unavailable for new setup; continuing without audio")
+                        } else {
+                            fail fault("${Host.label(.Audio)} unavailable for new setup")
+                        }
+                    }
                     let next_ports = audio_ports(next, next_sides)
                     for p in ports {
                         if !p.spec.id.is_empty() && !next_ports.contains(p.spec) { input_notice(b, p.spec.id, 0) }
@@ -776,24 +794,25 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                 let filtered = isocast.proto.flag(next.recording.iso, "filtered", false)
                 sides = next_sides
                 let vst2_changed = update.vst2_filters != vst2_filters
-                let refresh = sources_changed || inputs_changed || clips_changed || vst2_changed || !retained.is_empty() || d.wasm != previous.wasm || sound_graph_gen(next) != mix.graph_gen
+                let refresh = sources_changed || inputs_changed || clips_changed || slots_changed || vst2_changed || !retained.is_empty() || d.wasm != previous.wasm || sound_graph_gen(next) != mix.graph_gen
                 let old_priv = if slot != 0 { snapshot_private_voices(mix, previous) } else { [] }
                 if refresh || filtered != mix.filtered || !isocast.proto.json_equal(isocast.proto.get(next.raw, "audio"), isocast.proto.get(setup.raw, "audio")) {
                     old_sigs = [(v.name.clone(), v.source_sig.clone()) for v in mix.voices]
                     let old_vst = if refresh { vst_layout_sig(mix) } else { [] }
                     let latched = if refresh { snapshot_vst_latches(mix, air, clean, local, voices, d.epoch != previous.epoch) } else { [] }
-                    if live_remix_with(mut local, mut mix, mut air, mut clean, mut voices, next, clips, cfg.log, update.vst2_filters) {
+                    let bs = external.slots.view_of()
+                    if live_remix_with_slots(mut local, mut mix, mut air, mut clean, mut voices, next, clips, cfg.log, update.vst2_filters, bs) {
                         vst2_filters = update.vst2_filters.clone()
                         remixed = true
                         idle_meter.needs_remix = true
                         retained = []
-                        wasm_remix_with(mut pub_feed, mut iso_feed, next, clips, vst2_filters)?
+                        wasm_remix_with_slots(mut pub_feed, mut iso_feed, next, clips, vst2_filters, bs)?
                         remap_wasm_voices(b.wasm, mix)
                         let vst_reset = refresh && (vst2_changed || old_vst != vst_layout_sig(mix) || has_dropped_private_reach(old_priv, mix, d))
                         if vst_reset { Host.vst_close(6); restore_vst_latches(mut mix, mut air, mut clean, mut local, mut voices, latched) }
                         on_bank_remix(mut bank, next, mix, air, clean, vst_reset)?
                     } else {
-                        retained = retained_slots(mix, next, clips)
+                        retained = retained_slots_with(mix, next, clips, external.slots.view_of())
                         if clips_changed {
                             sync_late_clips(mut clips, fps, mut local, mut mix, mut air, mut clean, mut voices, mut pub_feed, mut iso_feed)
                         }
@@ -830,6 +849,8 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                     off.cover_delay_gen = off.cover_delay_gen.wrapping_add(1)
                 }
                 setup.raw = next.raw.clone()
+                setup.name = next.name.clone()
+                setup.transition = next.transition.clone()
                 setup.sources = next.sources.clone()
                 setup.cover = next.cover.clone()
                 setup.scenes = next.scenes.clone()
@@ -854,7 +875,9 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         if upgraded && !setup_applied {
             if tap.pending.is_some() { discard_snapshot_opt(mut tap, mut gpu_slot) }
             reset_snap_tap(mut tap)
-            prepare_external(mut external, setup, cfg, saved_pages)?
+            if (try prepare_external_live(b, mut external, setup, cfg, saved_pages, active || d.record || other_output_active(d))) is .Err(e) {
+                win_lost = windows_gpu_loss_or_fail(cfg, e)?; break
+            }
             reconcile_audio(mut ports, audio_ports(setup, sides))
             report_images(b, mut images)
             sync_pictures(mut pic_bank, b, setup, cfg, false)
@@ -967,15 +990,21 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         }
         let has_live = (feeds.any { f => !f.spec.id.is_empty() }) || !external.pages.is_empty() || !external.inputs.is_empty()
         let keep_lease = has_live && snapshot_reading(tap)
+        let pending_start = !active && d.record && d.session > 0 && d.session != session && !gpu_rec.lost
         let ready = if keep_lease { false }
             else if !full_mode {
                 if tap.external && tap.inputs is .Some(inputs) {
-                    match try poll_external(b, mut external, inputs, d, clock.origin, due, !active) {
+                    match try poll_external(b, mut external, inputs, d, clock.origin, due, !active, false) {
                         .Ok(v) => v, .Err(e) => { win_lost = windows_gpu_loss_or_fail(cfg, e)?; break },
                     }
                 } else { true }
             } else {
-                match try poll_external(b, mut external, setup, d, clock.origin, due, !active) {
+                if pending_start && !external.skipped_ids.is_empty() && external.iso_retry_session != d.session {
+                    if (try prepare_external_live(b, mut external, setup, cfg, saved_pages, true)) is .Err(e) {
+                        win_lost = windows_gpu_loss_or_fail(cfg, e)?; break
+                    }
+                }
+                match try poll_external(b, mut external, setup, d, clock.origin, due, !active, pending_start) {
                     .Ok(v) => v, .Err(e) => { win_lost = windows_gpu_loss_or_fail(cfg, e)?; break },
                 }
             }
