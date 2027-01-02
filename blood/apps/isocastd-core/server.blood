@@ -121,6 +121,7 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, l
     }
     timeout = chat_timeout(s.room, timeout, Host.wall())
     timeout = feature_timeout(s, timeout)
+    timeout = netsrc_timeout(s, timeout)
     for reader in s.room.waiters {
         let left = std.num.min(30000u64, reader.until.saturating_sub(Host.wall())).to_i32()
         if timeout < 0 || left < timeout { timeout = left }
@@ -219,6 +220,8 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, l
             continue
         }
         if account_event(mut s.accounts, mut io, event, fd) { continue }
+        if ingest_event(mut s, mut io, event, fd) { continue }
+        if netsrc_event(mut s, mut io, event, fd) { continue }
         if route_event(mut s, mut io, event, fd) { continue }
         if fd != 0 && s.portrait is .Some(link) && link.fd == fd {
             if s.portrait.take() is .Some(u) {
@@ -300,7 +303,7 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, l
     show_pump(mut s, mut io)
     publish_mutes_to(mutes, mut s)
     pump_hotkeys_to(mut s, mut io, mutes)?
-    feature_pump(mut s, mut io)
+    feature_pump(mut s, mut io)?
     fire_cues(mut s)?
     publish_mutes_to(mutes, mut s)
     process_shots(mut s)?
@@ -513,7 +516,7 @@ priv fn stamp_engine_started(mut s: Server) needs { Host } {
     }
 }
 
-priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut slots: Vec<Transport>, mut remote: Vec<RemoteSlot>, links: RemoteNetworks, snaps: SnapBus, routes: RouteBus, b: Bridge)
+priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut slots: Vec<Transport>, mut whip_http: Vec<WhipHttpSlot>, mut remote: Vec<RemoteSlot>, links: RemoteNetworks, snaps: SnapBus, routes: RouteBus, netsrc_dns: NetSrcDnsBus, b: Bridge)
     needs { srt.Associations, Worker, Host, Surfaces, Rtc, secrets.Secrets, typeset.Typeset, compositor.Compositor, reactor.Reactor,
         tlsx.Tls, webrtc.Mac, mediaio.Storage, std.tasks.Tasks, std.sys.Dns, std.sys.TlsRoots,
         std.sys.Env, std.sys.Fs, std.sys.Stdio }
@@ -524,6 +527,9 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
         srt_open = true
     }
     defer { if s.auto_srt { let _ = srt_rpc(mut s, mut io, "srt", stop_listener()) ?? .Null } }
+    let netsrc_tls = Vec.new_linear<tlsx.Conn>()
+    defer { netsrc_close_all(mut s, mut io, mut netsrc_tls); Vec.drain_with(move netsrc_tls) { move c => tlsx.Tls.close(move c) } }
+    netsrc_pump(mut s, mut io, mut netsrc_tls, netsrc_dns)
     // Elevate reactor QoS while media outputs are running so RTMP writes and
     // control RPCs are not preempted behind heavy CPU workloads.
     Host.activity(true)
@@ -542,6 +548,7 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
     clear_vst_bypass(mut s)
     s.inputs.clear()
     s.capture_modes.clear()
+    s.media_errors.clear()
     s.levels = [Level {}; 32]
     s.exclusions = excluded_apps(s.ctl.setup)
     let version = s.demand.version
@@ -597,11 +604,13 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
                 offer_chat(s.room, b.paint, mut next_paint)
                 viewers(mut s, mut io, mut slots, routes)
                 sync_server_iso_channels(mut s, b)
+                whip_http_pump(mut s, mut io, mut slots, mut whip_http, routes)
                 inbox(mut s, mut io, mut slots, b)?
                 sync_server_stinger_meta(mut s, b)
                 check_camera_draw(mut s)
                 refresh_plugins(mut s, mut io)
                 network(mut s, mut io, mut tls)?
+                netsrc_pump(mut s, mut io, mut netsrc_tls, netsrc_dns)
                 queue_manifest(mut s, b)
                 wasm_events(b.wasm, mut s)
                 if grant_epoch != s.plan.grant_epoch {
@@ -770,6 +779,10 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
     }
     restore_websocket(mut s, mut io, platform.paths.source)
     defer { ws_stop(mut s, mut io); s.ws.password.wipe() }
+    let whip_http = Vec.new_linear<WhipHttpSlot>()
+    for _ in 0..WHIP_HTTP_SLOTS { let slot = WhipHttpSlot {}; whip_http.push_linear(move slot) }
+    defer { Vec.drain_with(move whip_http) { move slot => dispose_whip_http_slot(move slot) } }
+    defer whip_http_shutdown(mut s, mut io)
     let text = std.sys.Fs.read_text("${s.book.dir}/calibration.json") ?? ""
     if !text.is_empty() {
         let saved = std.json.Value.parse(text) ?? .Null
@@ -806,12 +819,16 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
     defer release_networks(move links)
     let routes = RouteBus {}
     defer free_routes(move routes)
+    let netsrc_dns = NetSrcDnsBus {}
+    defer netsrc_free_dns(move netsrc_dns)
     let loop_err: Option<Fault> = .None
     scope {
         let link_worker = fork { remote_network_worker(links, snap_wake) }
         defer { links.jobs.close(); link_worker.join_ok() }
         let lookup = fork { route_worker(routes, snap_wake) }
         defer { routes.jobs.close(); lookup.join_ok() }
+        let ns_lookup = fork { netsrc_dns_worker(netsrc_dns, snap_wake) }
+        defer { netsrc_dns.jobs.close(); ns_lookup.join_ok() }
         let dns = fork { browser_worker(snaps, snap_wake) }
         defer { snaps.lookups.close(); dns.join_ok() }
         let chat = fork { feed_worker(snaps.outbound, snap_wake, 0) }
@@ -849,13 +866,14 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
                     let b = bridge(io.waker(), snaps.cover_frames)?
                     defer release_bridge(move b)
                     s.upload.media_active = true
-                    let ran = try active(mut s, mut io, mut tls, mut slots, mut remote, links, snaps, routes, b)
+                    let ran = try active(mut s, mut io, mut tls, mut slots, mut whip_http, mut remote, links, snaps, routes, netsrc_dns, b)
                     s.upload.media_active = false
                     ran?
                 } else {
                     poll(mut s, mut io, mut remote, links, snaps, idle_mutes)?
                     refresh_plugins(mut s, mut io)
                     viewers(mut s, mut io, mut slots, routes)
+                    whip_http_pump(mut s, mut io, mut slots, mut whip_http, routes)
                     network(mut s, mut io, mut tls)?
                     flush_clients(mut s, mut io)
                 }

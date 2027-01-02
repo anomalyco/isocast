@@ -15,6 +15,7 @@ priv struct Server {
     advice_x: AdviceX = AdviceX {},
     social_x: SocialX = SocialX {},
     prefs_x: PrefsX = PrefsX {},
+    netsrc: NetSrcState = NetSrcState {},
     upload: UploadCalls = UploadCalls {},
     run_path: str = "", run: RunStamp = RunStamp { started: 0, pid: 0 },
     engine_started_ms: u64 = 0, governor_steps: u64 = 0, data_writes: u64 = 0,
@@ -23,7 +24,7 @@ priv struct Server {
     previous_abnormal: Vec<std.json.Value> = [], interrupted_streams: Vec<std.json.Value> = [],
     pick: Option<isocast.proto.Request> = .None,
     accounts: Accounts = Accounts {}, auto_srt: bool = false,
-    inputs: Vec<(str, u32)> = [], capture_modes: Vec<(str, u8)> = [], source_sizes: std.BTreeMap<str, (u32, u32)> = std.BTreeMap.new<str, (u32, u32)>(), source_sigs: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>(), exclusions: Vec<(str, str)> = [],
+    inputs: Vec<(str, u32)> = [], capture_modes: Vec<(str, u8)> = [], media_errors: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>(), source_sizes: std.BTreeMap<str, (u32, u32)> = std.BTreeMap.new<str, (u32, u32)>(), source_sigs: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>(), exclusions: Vec<(str, str)> = [],
     vst_bypassed: bool = false, vst_since: u64 = 0, alerts: AlertState = AlertState {}, dirty: bool = false, setup_retry: u64 = 0, progress_at: u64 = 0, idle_until: u64 = 0,
     dns: BrowserDns = BrowserDns {},
     page_files: Vec<BrowserFile> = [], page_files_dirty: bool = false,
@@ -561,6 +562,7 @@ priv fn message(mut s: Server, msg: Notice)
         .Page { bytes, len, epoch, data, size } => page_message(mut s, std.text.from_utf8_lossy(bytes[0..len]), epoch, data[0..size]),
         .Input { bytes, len, state } => input_state(mut s, std.text.from_utf8_lossy(bytes[0..len]), state),
         .CaptureMode { bytes, len, mode } => set_capture_mode(mut s.capture_modes, std.text.from_utf8_lossy(bytes[0..len]), mode),
+        .MediaError { bytes, len, data, size } => note_media_error(mut s, std.text.from_utf8_lossy(bytes[0..len]), std.text.from_utf8_lossy(data[0..size])),
         .SourceSize { bytes, len, width, height } => {
             let sid = std.text.from_utf8_lossy(bytes[0..len])
             if !sid.is_empty() && width > 0 && height > 0 {
@@ -1164,6 +1166,13 @@ priv fn dispatch_request(
         if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, e)) }
         return .Handled { replied: true }
     } }
+    let netsrc_imported: Vec<NetSrcSecret> = []
+    defer netsrc_wipe_secrets(mut netsrc_imported)
+    if (try netsrc_import_request(s, caller, scope, mut req, mut netsrc_imported)) is .Err(e) {
+        if hotkey { return .Failed(e) }
+        if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, e)) }
+        return .Handled { replied: true }
+    }
     if (try validate_browser(mut s, req, caller, supplied_setup)) is .Err(error) {
         if defer_browser(mut s, req_in, line) { return .Deferred }
         let scrubbed = isocast.proto.RpcError { code: error.code, message: scrub(s, error.message) }
@@ -1190,6 +1199,7 @@ priv fn dispatch_request(
         }
     }
     if !hotkey && protocol_dispatch(mut s, mut io, caller, scope, req)? { return .Handled { replied: true } }
+    if !hotkey && netsrc_dispatch(mut s, caller, scope, req) { return .Handled { replied: true } }
     if req.method == "mouse_zoom" {
         match try zoom_rpc(mut s, req.params) {
             .Ok(value) => {
@@ -1276,6 +1286,7 @@ priv fn dispatch_request(
     let prior_srt: Option<isocast.control.Controller> = if !imported.is_empty() { .Some(s.ctl.clone()) } else { .None }
     let prior_modes: Vec<(str, u8)> = if req.method != "plan" && !setup_monitors(s.ctl.setup) { effective_unfiltered_modes(s) } else { [] }
     let prior_mon: Option<isocast.control.Controller> = if !prior_modes.is_empty() { .Some(s.ctl.clone()) } else { .None }
+    let prior_netsrc: Option<isocast.control.Controller> = if !netsrc_imported.is_empty() { .Some(s.ctl.clone()) } else { .None }
     let old_keys = s.ctl.keys.clone()
     let before_pages = if source_edits.is_empty() { [] } else { browser_file_keys(s.book.collection, s.ctl.setup.raw) }
     let before_folder = s.ctl.setup.recording.folder.clone()
@@ -1291,7 +1302,8 @@ priv fn dispatch_request(
         }
     }
     let out = isocast.control.Outcome { reply: .Immediate("") }
-    if PORTABLE_METHODS.split(", ").contains(req.method) || feature_method(req.method) {
+    let canvas = isocast.proto.text(req.params, "canvas", "main")
+    if PORTABLE_METHODS.split(", ").contains(req.method) || (feature_method(req.method) && !(hotkey && feature_has(INGEST_METHODS, req.method))) {
         match try portable_rpc(mut s, mut io, mut out, caller, req) {
             .Ok(v) => {
                 if v.is_null() && (req.method == "speed_test" || req.method == "optimize" || req.method == "tune" || feature_method(req.method)) { return .Handled { replied: true } }
@@ -1367,6 +1379,10 @@ priv fn dispatch_request(
         if req.method == "marker" || req.method == "switch_scene" || req.method == "take" || req.method == "pause" || req.method == "resume" || req.method == "split" {
             if s.ctl.show.is_some() { s.show_dirty = true }
         }
+        if (req.method == "switch_scene" || req.method == "take") && canvas == "main" &&
+            !(out.reply is .Immediate(rt) && rt.contains("\"error\"")) {
+            ingest_note_manual_switch(mut s.ingest_x, s.ctl.scene)
+        }
     }
     if prior_mon is .Some(before) && setup_monitors(s.ctl.setup) {
         if monitor_setup_refusal(before.setup, s.ctl.setup, prior_modes.view_of()) is .Some((path, msg)) {
@@ -1391,6 +1407,16 @@ priv fn dispatch_request(
         for entry in imported { pin_credential(mut s.pins, entry.account, entry.key.expose()) }
         s.account = ""
         s.keys_sig = ""
+    }
+    if prior_netsrc is .Some(before_ns) {
+        let ns_err = netsrc_commit_imported(mut s, req.method, out, netsrc_imported.view_of())
+        if !ns_err.is_empty() {
+            s.ctl = before_ns.clone()
+            let err = wrong_state(ns_err)
+            if hotkey { return .Failed(err) }
+            if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, err)) }
+            return .Handled { replied: true }
+        }
     }
     for effect in out.effects {
         let clear = effect is .ClearSecret(_)
@@ -1528,6 +1554,7 @@ priv fn dispatch_request(
         out.reply = .Immediate(finalize_reply_json(s, !person, raw))
     }
     if (out.effects.any { e => e is .SaveSetupAtomic { .. } }) {
+        netsrc_pin_changed_inline(mut s.pins, before_bindings_col, before_bindings_raw, s.book.collection, s.ctl.setup.raw)
         if remember_browser_files(mut s.page_files, s.book.collection, s.ctl.setup.raw, person, supplied_setup || req.method == "import_obs", source_edits, before_pages) {
             s.page_files_dirty = true
         }

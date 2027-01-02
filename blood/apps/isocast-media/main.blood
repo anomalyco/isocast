@@ -26,6 +26,10 @@ priv extern service Host {
     fn gst_write_audio_slice(handle: u64, head: [u8], offset: u64, len: u64) -> i32 = "isom_gst_write_audio_slice"
     fn gst_copy_audio_slice(handle: u64, offset: u64, mut dst: [u8]) -> i32 = "isom_gst_copy_audio_slice"
     fn gst_release_sample(handle: u64) = "isom_gst_release_sample"
+    fn gst_aac_open() -> i32 = "isom_gst_aac_open"
+    fn gst_aac_push(pts_ns: u64, data: [u8]) -> i32 = "isom_gst_aac_push"
+    fn gst_aac_pull(wait_ms: u32, mut pts_ns: u64, mut out: [u8]) -> i32 = "isom_gst_aac_pull"
+    fn gst_aac_close() = "isom_gst_aac_close"
 }
 
 @derive(Copy, Eq)
@@ -34,6 +38,7 @@ priv enum Op {
     Info
     Video
     Audio
+    Aac
 }
 
 @derive(Copy, Eq)
@@ -65,6 +70,7 @@ priv fn parse_args(args: [str]) -> ParseArgsResult {
         "info" => Op.Info
         "video" => Op.Video
         "audio" => Op.Audio
+        "aac" => Op.Aac
         _ => return .Err("expected check, info, video or audio; got ${args[1]}")
     }
     if args.len() < 3 { return .Err("missing or invalid daemon PID") }
@@ -463,6 +469,54 @@ priv fn handle_audio(path: [u8], shown: str) needs { Host } fails { RunErr } {
     }
 }
 
+priv fn drain_aac(first_wait_ms: u32, mut pcm: [u8]) needs { Host } fails { RunErr } {
+    for i in 0u32..16 {
+        let pts: u64 = 0
+        let wait = if i == 0 { first_wait_ms } else { 0u32 }
+        let n = Host.gst_aac_pull(wait, mut pts, mut pcm)
+        if n < 0 { fail .Msg("AAC decoder failed") }
+        if n == 0 { return }
+        let head = build_audio_head(pts, n.to_u32())
+        if Host.write_rec(head, pcm[0..n.to_u64()]) != 0 {
+            fail .Msg("failed to write audio record")
+        }
+    }
+}
+
+priv fn handle_aac() needs { Host } fails { RunErr } {
+    if Host.gst_aac_open() != 0 {
+        fail .Msg("no AAC decoder available; install gstreamer1.0-libav or gstreamer1.0-plugins-bad")
+    }
+    defer Host.gst_aac_close()
+    send_simple(b"REDY", Vec.new<u8>())?
+    let pcm = std.bytes.Bytes.zeroed(65536)
+    let body = std.bytes.Bytes.zeroed(65544)
+    loop {
+        let h = [0u8; 8]
+        let rc = Host.read_in(mut h)
+        if rc == 0 { return }
+        if rc < 0 { fail .Msg("failed to read AAC request") }
+        let len = std.bytes.load_u32_le(h, 4).to_u64()
+        if std.bytes.eq(h[0..4], b"STOP") && len == 0 { return }
+        if std.bytes.eq(h[0..4], b"POLL") && len == 0 {
+            drain_aac(0, mut pcm.slice_mut(0, 65536))?
+            continue
+        }
+        if !std.bytes.eq(h[0..4], b"ADTS") || len < 15 || len > 65544 {
+            fail .Msg("invalid AAC record")
+        }
+        let brc = Host.read_in(mut body.slice_mut(0, len))
+        if brc == 0 { return }
+        if brc < 0 { fail .Msg("failed to read AAC payload") }
+        let slice = body.view_of()[0..len]
+        let pts = std.bytes.load_u64_le(slice, 0)
+        if Host.gst_aac_push(pts, slice[8..len]) < 0 {
+            fail .Msg("AAC push failed")
+        }
+        drain_aac(2, mut pcm.slice_mut(0, 65536))?
+    }
+}
+
 priv fn serve(op: Op, test_stdout: bool) needs { Host } fails { RunErr } {
     let init_err = [0u8; 512]
     let init_rc = Host.gst_init(mut init_err)
@@ -480,13 +534,17 @@ priv fn serve(op: Op, test_stdout: bool) needs { Host } fails { RunErr } {
         send_simple(b"CHCK", json)?
         return
     }
+    if op == .Aac {
+        handle_aac()?
+        return
+    }
     let path = read_path_bytes()?
     let shown = std.text.from_utf8_lossy(path)
     match op {
         .Info => handle_info(path, shown)?
         .Video => handle_video(path, shown, test_stdout)?
         .Audio => handle_audio(path, shown)?
-        .Check => {}
+        .Check | .Aac => {}
     }
 }
 
@@ -545,6 +603,10 @@ test "startup argument parsing matches rust helper" {
     }
     match parse_args(["media-v3", "audio", "99"]) {
         .Ok(s) => { assert s.op == .Audio && s.parent_pid == 99 }
+        .Err(_) => { assert false }
+    }
+    match parse_args(["media-v3", "aac", "7"]) {
+        .Ok(s) => { assert s.op == .Aac && s.parent_pid == 7 }
         .Err(_) => { assert false }
     }
 }

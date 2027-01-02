@@ -1,6 +1,356 @@
 namespace isocast.proto
 
-priv fn ingest_check(mut _out: Vec<Problem>, _s: Setup, _before: Setup, _edit: bool) { () }
+/// Strip optional RFC 3986 brackets around an IPv6 literal from a parsed URL host.
+pub fn ingest_bare_host(host: str) -> str {
+    if host.len() >= 2 && host.starts_with("[") && host.ends_with("]") {
+        host[1..host.len() - 1].clone()
+    } else {
+        host.clone()
+    }
+}
+
+/// Whether a bare IPv4/IPv6 literal may be used for an SRT ingest socket.
+/// Hostnames, multicast, broadcast, IPv4-mapped IPv6 and scoped/link-local IPv6
+/// are refused so the reactor never performs DNS or loses an interface scope.
+/// Wildcards (0.0.0.0, ::) are accepted only in listener mode.
+pub fn ingest_ip_allowed(host: str, listener: bool) -> bool {
+    let bare = ingest_bare_host(host)
+    if bare.is_empty() || bare.len() > 45 || bare.contains("%") { return false }
+    let ip = std.sys.IpAddr.parse(bare) ?? return false
+    match ip {
+        .V4(v) => {
+            let b = v.octets()
+            if v == std.sys.Ipv4Addr.UNSPECIFIED { return listener }
+            if b[0] == 0 { return false }
+            if b[0] >= 224 { return false } // multicast and reserved/broadcast
+            true
+        },
+        .V6(v) => {
+            if v == std.sys.Ipv6Addr.UNSPECIFIED { return listener }
+            let b = v.octets()
+            if b[0] == 0xff { return false } // multicast
+            if b[0] == 0xfe && (b[1] & 0xc0) == 0x80 { return false } // link-local
+            if std.bytes.load_u64_be(b, 0) == 0 && std.bytes.load_u32_be(b, 8) == 0xffff { return false } // v4-mapped
+            true
+        },
+    }
+}
+
+/// Whether a host string is a loopback IPv4 (127/8) or IPv6 (::1) literal.
+pub fn ingest_is_loopback(host: str) -> bool {
+    let bare = ingest_bare_host(host)
+    let ip = std.sys.IpAddr.parse(bare) ?? return false
+    match ip {
+        .V4(v) => v.octets()[0] == 127,
+        .V6(v) => v == std.sys.Ipv6Addr.LOCALHOST,
+    }
+}
+
+/// Whether a source kind produces audio in the mixer.
+priv fn ingest_sound_kind(kind: str) -> bool {
+    kind is "tone" | "media" | "browser" | "srt" | "whip" | "mic" | "microphone" |
+        "audio_input" | "system_audio" | "desktop_audio" | "desktop" | "application_audio" | "app_audio"
+}
+
+priv fn ingest_uint(mut out: Vec<Problem>, row: std.json.Value, path: str, key: str, lo: u64, hi: u64) {
+    let v = get(row, key)
+    if v.is_null() { return }
+    let .Some(n) = v.as_u64() else {
+        issue(mut out, "$path.$key", "expected an integer in $lo..$hi")
+        return
+    }
+    if n < lo || n > hi {
+        issue(mut out, "$path.$key", "expected an integer in $lo..$hi")
+    }
+}
+
+priv fn ingest_check_sources(mut out: Vec<Problem>, s: Setup, before: Setup, edit: bool) {
+    let old_rows = items(get(before.raw, "sources"))
+    for row in items(get(s.raw, "sources")) {
+        let id = text(row, "id", "")
+        let kind = text(row, "kind", "")
+        let path = "sources.$id"
+        let bond_val = get(row, "bonding")
+        if !bond_val.is_null() {
+            if kind != "srt" {
+                issue(mut out, "$path.bonding", "only supported on srt sources")
+            } else {
+                let b = bond_val.as_str() ?? ""
+                if !(b is "none" | "backup" | "broadcast") {
+                    issue(mut out, "$path.bonding", "expected none, backup or broadcast")
+                }
+            }
+        }
+        let enc_val = get(row, "encrypted")
+        if !enc_val.is_null() {
+            if kind != "srt" {
+                issue(mut out, "$path.encrypted", "only supported on srt sources")
+            } else if !(enc_val is .Bool(_)) {
+                issue(mut out, "$path.encrypted", "expected true or false")
+            }
+        }
+        let audio_val = get(row, "audio_source")
+        if !audio_val.is_null() {
+            if !(kind is "srt" | "whip" | "rtmp" | "rtsp") {
+                issue(mut out, "$path.audio_source", "only supported on network input sources")
+            } else {
+                let a = audio_val.as_str() ?? ""
+                if a.is_empty() {
+                    issue(mut out, "$path.audio_source", "expected own, none or an audio source id")
+                } else if a != "own" && a != "none" {
+                    if a == id {
+                        issue(mut out, "$path.audio_source", "use own to hear this source's audio")
+                    } else if !(s.sources.any { src => src.id == a && ingest_sound_kind(src.kind) }) {
+                        issue(mut out, "$path.audio_source", "unknown audio source $a; expected own, none or an audio source id")
+                    }
+                }
+            }
+        }
+        if kind != "srt" { continue }
+        let raw_url = text(row, "url", "")
+        if raw_url.is_empty() { continue }
+        let unchanged = edit && (old_rows.any { o => text(o, "id", "") == id && text(o, "kind", "") == "srt" && text(o, "url", "") == raw_url && text(o, "bonding", "none") == text(row, "bonding", "none") && flag(o, "encrypted", false) == flag(row, "encrypted", false) })
+        let .Ok(u) = try srt.parse_url(raw_url) else { continue }
+        defer u.wipe()
+        let bonding = text(row, "bonding", "none")
+        if bonding != "none" && u.mode != .Listener {
+            issue(mut out, "$path.bonding", "SRTLA2 bonding requires mode=listener")
+        }
+        if flag(row, "encrypted", false) && u.mode != .Listener {
+            issue(mut out, "$path.encrypted", "encrypted SRT input requires mode=listener")
+        }
+        if unchanged && !flag(row, "enabled", true) { continue }
+        if u.mode == .Rendezvous {
+            issue(mut out, "$path.url", "expected mode=listener or mode=caller (rendezvous is not supported)")
+        } else if u.latency > 4000 {
+            issue(mut out, "$path.url", "expected latency in 0..4000 ms")
+        } else if !ingest_ip_allowed(u.host, u.mode == .Listener) {
+            issue(mut out, "$path.url", if u.mode == .Listener {
+                "expected a bare IPv4 or IPv6 address (or 0.0.0.0 / ::) for listener mode"
+            } else {
+                "expected a unicast IPv4 or IPv6 address for caller mode"
+            })
+        }
+    }
+}
+
+priv fn ingest_check_failover(mut out: Vec<Problem>, s: Setup, before: Setup, edit: bool) {
+    let raw = get(s.raw, "failover_rules")
+    if raw.is_null() { return }
+    if !raw.is_array() {
+        issue(mut out, "failover_rules", "expected a list of failover rules")
+        return
+    }
+    let rows = items(raw)
+    if rows.len() > 16 {
+        issue(mut out, "failover_rules", "expected at most 16 failover rules")
+        return
+    }
+    let old_rows = items(get(before.raw, "failover_rules"))
+    let seen: Vec<str> = []
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let path = "failover_rules[$i]"
+        let .Object { keys, .. } = row else {
+            issue(mut out, path, "expected a failover rule object")
+            continue
+        }
+        let legacy_same = edit && old_rows.contains(row)
+        for k in 0..keys.len() {
+            let key = keys.get(k)
+            if !(key is "source" | "enabled" | "live" | "degraded" | "fallback" | "offline" |
+                "min_bitrate_kbps" | "max_stale_ms" | "max_loss_ppm" |
+                "trip_hold_ms" | "recover_hold_ms" | "min_dwell_ms" | "offline_hold_ms" | "auto_return") {
+                issue(mut out, "$path.$key", "unknown field; expected source, enabled, live, degraded, fallback, offline, min_bitrate_kbps, max_stale_ms, max_loss_ppm, trip_hold_ms, recover_hold_ms, min_dwell_ms, offline_hold_ms or auto_return")
+            }
+        }
+        for flag_key in ["enabled", "auto_return"] {
+            let fv = get(row, flag_key)
+            if !fv.is_null() && fv.as_bool().is_none() {
+                issue(mut out, "$path.$flag_key", "expected true or false")
+            }
+        }
+        let src_v = get(row, "source")
+        let src = src_v.as_str() ?? ""
+        if src.is_empty() {
+            issue(mut out, "$path.source", "expected a source id")
+        } else {
+            if seen.contains(src) {
+                issue(mut out, "$path.source", "duplicate failover rule for source $src")
+            } else {
+                seen.push(src.clone())
+            }
+            if !(s.sources.any { x => x.id == src }) && !legacy_same {
+                issue(mut out, "$path.source", "unknown source $src")
+            }
+        }
+        let fb_v = get(row, "fallback")
+        let fb = if fb_v.is_null() { "" } else { fb_v.as_str() ?? "\u{0}" }
+        if fb == "\u{0}" {
+            issue(mut out, "$path.fallback", "expected a scene id")
+        } else if fb.is_empty() {
+            if !legacy_same && flag(row, "enabled", true) {
+                issue(mut out, "$path.fallback", "expected a fallback scene id")
+            }
+        } else if !(s.scenes.any { sc => sc.id == fb }) && !legacy_same {
+            issue(mut out, "$path.fallback", "unknown scene $fb")
+        }
+        let live = ""
+        for sc_key in ["live", "degraded", "offline"] {
+            let sv = get(row, sc_key)
+            if sv.is_null() { continue }
+            let .Some(name) = sv.as_str() else {
+                issue(mut out, "$path.$sc_key", "expected a scene id")
+                continue
+            }
+            if sc_key == "live" { live = name.clone() }
+            if !name.is_empty() && !(s.scenes.any { sc => sc.id == name }) && !legacy_same {
+                issue(mut out, "$path.$sc_key", "unknown scene $name")
+            }
+        }
+        if !live.is_empty() && !fb.is_empty() && fb != "\u{0}" && live == fb {
+            issue(mut out, "$path.fallback", "fallback scene must differ from live scene")
+        }
+        ingest_uint(mut out, row, path, "min_bitrate_kbps", 0, 100000)
+        ingest_uint(mut out, row, path, "max_stale_ms", 100, 60000)
+        ingest_uint(mut out, row, path, "max_loss_ppm", 0, 1000000)
+        ingest_uint(mut out, row, path, "trip_hold_ms", 0, 120000)
+        ingest_uint(mut out, row, path, "recover_hold_ms", 0, 300000)
+        ingest_uint(mut out, row, path, "min_dwell_ms", 0, 120000)
+        ingest_uint(mut out, row, path, "offline_hold_ms", 0, 600000)
+    }
+}
+
+priv fn ingest_check(mut out: Vec<Problem>, s: Setup, before: Setup, edit: bool) {
+    ingest_check_sources(mut out, s, before, edit)
+    ingest_check_failover(mut out, s, before, edit)
+}
+
 // Called for every caller except a local person.
-priv fn ingest_authorize(_caller: Caller, _before: Setup, _after: Setup) { () }
-priv fn ingest_person_only(_method: str, _params: std.json.Value) -> bool { false }
+priv fn ingest_authorize(caller: Caller, before: Setup, after: Setup) fails { RpcError } {
+    let old_sources = items(get(before.raw, "sources"))
+    for row in items(get(after.raw, "sources")) {
+        if text(row, "kind", "") != "srt" { continue }
+        let id = text(row, "id", "")
+        let old = std.json.Value.Null
+        if (old_sources.find_index { o => text(o, "id", "") == id && text(o, "kind", "") == "srt" }) is .Some(i) {
+            old = old_sources[i].clone()
+        }
+        let old_bond = if old.is_null() { "none" } else { text(old, "bonding", "none") }
+        let new_bond = text(row, "bonding", "none")
+        if old_bond != new_bond {
+            fail denied("sources.$id.bonding: change SRT bonding on the engine computer")
+        }
+        let old_enc = if old.is_null() { false } else { flag(old, "encrypted", false) }
+        let new_enc = flag(row, "encrypted", false)
+        if old_enc != new_enc {
+            fail denied("sources.$id.encrypted: change SRT encryption on the engine computer")
+        }
+        let raw_url = text(row, "url", "")
+        let url_changed = old.is_null() || get(old, "url") != get(row, "url")
+        let enabled_on = flag(row, "enabled", true) && (old.is_null() || !flag(old, "enabled", true))
+        if !raw_url.is_empty() && (url_changed || enabled_on) {
+            let u = srt.parse_url(raw_url) ?? fail denied("sources.$id.url: invalid SRT endpoint")
+            defer u.wipe()
+            if !ingest_is_loopback(u.host) {
+                fail denied("sources.$id.url: non-loopback SRT endpoints require a local person")
+            }
+        }
+    }
+    if get(before.raw, "failover_rules") != get(after.raw, "failover_rules") {
+        if caller is .Plugin { scopes, .. } && !isocast.library.may_call(scopes, "switch_scene") {
+            fail denied("failover_rules: plugin requires switch_scene permission")
+        }
+        if caller is .ObsWebsocket { .. } {
+            fail denied("failover_rules: change failover rules in Isocast or the CLI")
+        }
+    }
+}
+
+priv fn ingest_person_only(method: str, _params: std.json.Value) -> bool {
+    method is "whip_listen_enable" | "whip_listen_disable" | "whip_listen_token" | "srt_key_set" | "srt_key_clear"
+}
+
+/// Whether a network input source suppresses its own audio (audio_source != "own").
+pub fn ingest_audio_muted(row: std.json.Value) -> bool {
+    let kind = text(row, "kind", "")
+    if !(kind is "srt" | "whip" | "rtmp" | "rtsp") { return false }
+    let pick = text(row, "audio_source", "own")
+    !pick.is_empty() && pick != "own"
+}
+
+/// Whether an enabled network input in `program_audio` delegates its audio to
+/// `target_id`, using `shown` (from `visible_sources_on`, including groups and
+/// nested scenes on the target canvas) when `follow_scene` is set.
+pub fn ingest_audio_delegated_on(raw_sources: [std.json.Value], program_audio: [str], shown: [str], target_id: str) -> bool {
+    if target_id.is_empty() { return false }
+    for row in raw_sources {
+        let kind = text(row, "kind", "")
+        if !(kind is "srt" | "whip" | "rtmp" | "rtsp") { continue }
+        if !flag(row, "enabled", true) { continue }
+        if text(row, "audio_source", "own") != target_id { continue }
+        let id = text(row, "id", "")
+        if id == target_id || !(program_audio.any { x => x == id }) { continue }
+        let routing = get(row, "audio")
+        if text(routing, "monitor", "off") == "monitor_only" { continue }
+        if flag(routing, "follow_scene", false) && !(shown.any { x => x == id }) { continue }
+        return true
+    }
+    false
+}
+
+test "ingest validation checks SRT hosts, bonding, audio_source and failover_rules" {
+    assert ingest_ip_allowed("127.0.0.1", true) && ingest_ip_allowed("127.0.0.1", false)
+    assert ingest_ip_allowed("0.0.0.0", true) && !ingest_ip_allowed("0.0.0.0", false)
+    assert ingest_ip_allowed("[::]", true) && !ingest_ip_allowed("::", false)
+    assert ingest_ip_allowed("192.168.1.20", true) && ingest_ip_allowed("[::1]", false)
+    assert !ingest_ip_allowed("example.com", true) && !ingest_ip_allowed("224.0.0.1", true)
+    assert !ingest_ip_allowed("255.255.255.255", true) && !ingest_ip_allowed("fe80::1", true)
+    assert !ingest_ip_allowed("::ffff:127.0.0.1", true) && !ingest_ip_allowed("0.1.2.3", true)
+    assert ingest_is_loopback("127.0.0.1") && ingest_is_loopback("[::1]") && !ingest_is_loopback("192.168.1.20")
+
+    let base = r#"{"version":1,"name":"IRL","canvas":{"width":1280,"height":720,"fps":30},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"phone","kind":"srt","url":"srt://192.168.1.20:9000?mode=listener&latency=250","bonding":"backup","audio_source":"mic"},{"id":"mic","kind":"mic"}],"scenes":[{"id":"live","items":[{"source":"phone"}]},{"id":"brb","items":[]}],"failover_rules":[{"source":"phone","live":"live","fallback":"brb","trip_hold_ms":2000,"recover_hold_ms":3000}]}"#
+    let ok = parse_setup(base)?
+    assert validate(ok).is_empty()
+
+    let bad_bond = parse_setup(base.replace("mode=listener", "mode=caller"))?
+    assert validate(bad_bond).any { p => p.path == "sources.phone.bonding" }
+
+    let bad_audio = parse_setup(base.replace("\"audio_source\":\"mic\"", "\"audio_source\":\"missing\""))?
+    assert validate(bad_audio).any { p => p.path == "sources.phone.audio_source" }
+
+    let enc_ok = parse_setup(base.replace("\"bonding\":\"backup\"", "\"bonding\":\"backup\",\"encrypted\":true"))?
+    assert validate(enc_ok).is_empty()
+    let enc_type = parse_setup(base.replace("\"bonding\":\"backup\"", "\"bonding\":\"backup\",\"encrypted\":\"yes\""))?
+    assert validate(enc_type).any { p => p.path == "sources.phone.encrypted" }
+    let enc_non_srt = parse_setup(base.replace("\"kind\":\"mic\"", "\"kind\":\"mic\",\"encrypted\":true"))?
+    assert validate(enc_non_srt).any { p => p.path == "sources.mic.encrypted" }
+    let enc_caller = parse_setup(base.replace("mode=listener", "mode=caller").replace("\"bonding\":\"backup\"", "\"bonding\":\"none\",\"encrypted\":true"))?
+    assert validate(enc_caller).any { p => p.path == "sources.phone.encrypted" }
+
+    let bad_rule = parse_setup(base.replace("\"fallback\":\"brb\"", "\"fallback\":\"live\""))?
+    assert validate(bad_rule).any { p => p.path == "failover_rules[0].fallback" }
+
+    let bad_key = parse_setup(base.replace("\"trip_hold_ms\":2000", "\"bogus\":1"))?
+    assert validate(bad_key).any { p => p.path == "failover_rules[0].bogus" }
+
+    let legacy = parse_setup(base.replace("\"fallback\":\"brb\"", "\"fallback\":\"\""))?
+    assert validate(legacy).any { p => p.path == "failover_rules[0].fallback" }
+    assert !(validate_edit(legacy, legacy).any { p => p.path == "failover_rules[0].fallback" })
+
+    // Restricted callers cannot add non-loopback SRT or change bonding or call person-only methods.
+    let empty = parse_setup(r#"{"version":1,"name":"IRL","canvas":{"width":1280,"height":720,"fps":30},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"mic","kind":"mic"}],"scenes":[{"id":"live","items":[]},{"id":"brb","items":[]}]}"#)?
+    let mcp = Caller.LocalMcp { client: "t" }
+    assert (try authorize_change(mcp, empty, ok)).is_err()
+    assert (try authorize_change(mcp, ok, ok)).is_ok()
+    assert (try authorize_change(mcp, enc_ok, ok)).is_err()
+    assert (try authorize_change(mcp, ok, enc_ok)).is_err()
+    assert (try authorize_change(mcp, enc_ok, enc_ok)).is_ok()
+    let plug = Caller.Plugin { id: "p", scopes: ["apply"] }
+    let with_rule = parse_setup(r#"{"version":1,"name":"IRL","canvas":{"width":1280,"height":720,"fps":30},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"mic","kind":"mic"}],"scenes":[{"id":"live","items":[]},{"id":"brb","items":[]}],"failover_rules":[{"source":"mic","fallback":"brb"}]}"#)?
+    assert (try authorize_change(plug, empty, with_rule)).is_err()
+    for m in ["whip_listen_enable", "whip_listen_disable", "whip_listen_token", "srt_key_set", "srt_key_clear"] {
+        assert authorize(mcp, m, .Null).is_err()
+        assert authorize(Caller.LocalPerson { by: "local" }, m, .Null).is_ok()
+    }
+}

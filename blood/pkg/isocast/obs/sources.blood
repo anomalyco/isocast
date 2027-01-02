@@ -1,172 +1,746 @@
+/// OBS source conversion, audio settings, and file-path helpers.
 namespace isocast.obs
 
-priv fn filters(mut w: std.json.Writer, n: std.json.DocNode, id: str, mut report: ImportResult, mut total: u64) fails { Error } {
-    w.key("audio_filters")
-    w.begin_array()
-    let array = n.get("filters") ?? n
-    let it = array.elems()
-    while it.next(array) is .Some(f) {
-        total += 1
-        if total > 10000 { fail .CountLimit }
-        let tag = obs_type(f)
-        let kind = match tag {
-            "gain_filter" => "gain",
-            "noise_gate_filter" => "noise_gate",
-            "compressor_filter" => "compressor",
-            "limiter_filter" => "limiter",
-            "expander_filter" => "expander",
-            "basic_eq_filter" => "equalizer",
-            _ => "",
-        }
-        let fid = "$id-f$total"
-        if kind.is_empty() {
-            skip(mut report, fid, tag, "Unsupported filter plugin")
-            continue
-        }
-        w.begin_object()
-        w.field_str("id", fid)
-        w.field_str("kind", kind)
-        w.field_bool("enabled", flag(f, "enabled", true))
-        let s = f.get("settings") ?? f
-        for pair in [("db", "gain_db"), ("open_threshold", "open_threshold_db"), ("close_threshold", "close_threshold_db"),
-                     ("attack_time", "attack_ms"), ("hold_time", "hold_ms"), ("release_time", "release_ms"),
-                     ("ratio", "ratio"), ("threshold", "threshold_db"), ("output_gain", "output_gain_db"),
-                     ("low", "low_db"), ("mid", "mid_db"), ("high", "high_db")] {
-            if s.get(pair.0).is_some() { w.field_f64(pair.1, number(s, pair.0, 0.0)) }
-        }
-        w.end_object()
-    }
-    w.end_array()
+priv const DEFAULT_BROWSER_CSS: str = "body { background-color: rgba(0, 0, 0, 0); margin: 0px auto; overflow: hidden; }"
+priv const MAX_TEXT_CHARS: u64 = 16384
+priv const MAX_LIST_FILES: u64 = 1024
+priv const MAX_BROWSER_CSS: u64 = 524288
+priv const MAX_BROWSER_URL: u64 = 65536
+
+priv struct SourceBuild {
+    priv kind: str = "",
+    priv has_video: bool = false,
+    priv has_audio: bool = false,
+    priv known_size: Option<(u32, u32)> = .None,
+    /// True for text sources without explicit extents (avoid stretching glyphs to the rect).
+    priv natural_text: bool = false,
+    priv text_align: str = "",
+    /// Pre-serialized JSON fields (as a JSON object) for the source's kind-specific settings.
+    priv fields_json: str = "",
+    priv skip_reason: str = "",
 }
 
-priv fn color(s: std.json.DocNode) -> str {
-    let raw = (s.get("color") ?? s).as_i64() ?? 4294967295
+priv fn obs_color(value: i64, alpha: bool) -> str {
     let bytes: Vec<u8> = []
-    bytes.push_u32_le((raw & 4294967295).to_u32())
-    let len = if bytes[3] == 255 { 3u64 } else { 4u64 }
+    bytes.push_u32_le((value & 4294967295).to_u32())
+    let len = if alpha && bytes[3] != 255 { 4u64 } else { 3u64 }
     "#${std.enc.hex_str(bytes.view_of()[0..len])}"
 }
 
-priv fn settings(mut w: std.json.Writer, n: std.json.DocNode, entry: Entry) {
-    let s = n.get("settings") ?? n
-    match entry.kind {
-        "display" => {
-            let disp = text(s, "display_uuid")
-            w.field_str("display", if disp.trim().is_empty() { "main" } else { disp })
-            w.field_bool("cursor", flag(s, "capture_cursor", flag(s, "show_cursor", true)))
-        },
-        "application" => {
-            w.field_str("app", text(s, "application"))
-            let disp = text(s, "display_uuid")
-            w.field_str("display", if disp.trim().is_empty() { "main" } else { disp })
-            w.field_bool("cursor", flag(s, "show_cursor", flag(s, "capture_cursor", true)))
-        },
-        "window" => {
-            let title = text(s, "window")
-            w.field_str("title", if title.is_empty() { text(s, "window_name") } else { title.clone() })
-            w.field_bool("cursor", flag(s, "capture_cursor", true))
-        },
-        "camera" | "microphone" => {
-            let device = text(s, "device_id")
-            if device.is_empty() { device = text(s, "video_device_id") }
-            if device.is_empty() { device = text(s, "device") }
-            w.field_str("device", if device.is_empty() { "default" } else { device.clone() })
-        },
-        "color" => w.field_str("color", color(s)),
-        "image" => w.field_str("path", text(s, "file")),
-        "text" => {
-            w.field_str("text", text(s, "text"))
-            if s.get("font") is .Some(font) {
-                w.field_str("font", text(font, "face"))
-                w.field_u64("size", dimension(font, "size", 36))
+priv fn color_with_opacity(color: i64, opacity: i64) -> str {
+    let rgb = color & 0x00FFFFFF
+    let a = (std.num.clamp(opacity, 0, 100) * 255 + 50) / 100
+    obs_color(rgb | (a << 24), true)
+}
+
+priv fn valid_app_name(app: str) -> bool {
+    let t = app.trim()
+    if t.is_empty() || app.contains("\0") || app.contains("\n") { return false }
+    let low = std.text.ascii_lower_str(t)
+    !low.starts_with("window:") && !low.starts_with("hwnd:")
+}
+
+priv fn has_ctrl_byte(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7f { return true }
+    }
+    false
+}
+
+priv fn path_ext_lower(path: str) -> str {
+    let dot = path.len()
+    let slash = 0u64
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == '/' || c == '\\' { slash = i + 1; dot = path.len() }
+        else if c == '.' { dot = i }
+    }
+    if dot >= path.len() || dot <= slash { return "" }
+    let tail = path[dot + 1..path.len()].clone()
+    std.text.ascii_lower_str(tail)
+}
+
+priv fn is_audio_only_ext(path: str) -> bool {
+    path_ext_lower(path) is "mp3" | "wav" | "m4a" | "flac" | "ogg" | "opus" |
+        "aac" | "aiff" | "aif" | "caf" | "wma" | "alac"
+}
+
+priv fn media_is_audio_only(files: [str]) -> bool {
+    if files.is_empty() { return false }
+    for f in files {
+        if !is_audio_only_ext(f) { return false }
+    }
+    true
+}
+
+priv fn looks_like_image(path: str) -> bool {
+    path_ext_lower(path) is "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tga" | "svg"
+}
+
+priv fn truncate_chars(s: str, limit: u64) -> (str, bool) {
+    if s.char_count() <= limit { return (s.clone(), false) }
+    let out = ""
+    let n = 0u64
+    for ch: u32 in s.chars() {
+        if n >= limit { break }
+        if std.text.Char.check(ch) is .Some(c) { std.text.push_char(mut out, c) }
+        n += 1
+    }
+    (out, true)
+}
+
+priv fn font_face(s: std.json.DocNode) -> str {
+    if s.get("font") is .Some(font) && font.is_object() {
+        let face = text(font, "face")
+        if !face.is_empty() { return face }
+    }
+    "Helvetica"
+}
+
+priv fn font_size(s: std.json.DocNode) -> f64 {
+    if s.get("font") is .Some(font) && font.is_object() {
+        return (raw_number(font, "size") ?? 256.0).clamp(1.0, 1000.0)
+    }
+    256.0
+}
+
+priv fn font_flags(s: std.json.DocNode) -> i64 {
+    if s.get("font") is .Some(font) && font.is_object() {
+        return int_val(font, "flags") ?? 0
+    }
+    0
+}
+
+// Reject any local-file-only value containing `://` (including VLC access/demux
+// forms such as `http/ts://...` and `smb://...`). Normal Windows drive paths
+// (`C:\...` and `C:/...`) do not contain `://`.
+priv fn is_network_uri(raw: str) -> bool {
+    raw.contains("://")
+}
+
+// Estimate the rendered raster size of inline text without explicit extents,
+// matching `text_bank.blood`'s wrap_width and outline/shadow surround rules so
+// `fit: "contain"` does not shrink wrapped text or stretch glyphs.
+priv fn estimate_text_size(body: str, size: f64, wrap_w: u64, outline_w: f64, shadow_x: f64, shadow_y: f64) -> Option<(u32, u32)> {
+    if body.is_empty() || size <= 0.0 { return .None }
+    let outline_px = outline_w.ceil().clamp(0.0, 100.0)
+    let sur_x = 2.0 * outline_px + shadow_x.round().abs()
+    let sur_y = 2.0 * outline_px + shadow_y.round().abs()
+    let max_d = 8192.0
+    let max_inner_w = if max_d > sur_x { max_d - sur_x } else { 1.0 }
+    let eff_wrap = if wrap_w > 0 { std.num.min(wrap_w.to_f64(), max_inner_w) } else { 0.0 }
+    let max_w = 0.0
+    let cur_w = 0.0
+    let lines = 0u64
+    let limit_w = if wrap_w > 0 { eff_wrap } else { max_inner_w }
+    for ch: u32 in body.chars() {
+        if ch == '\r' { continue }
+        if ch == '\n' {
+            if cur_w > limit_w {
+                lines += (cur_w / limit_w).ceil().clamp(1.0, 4096.0).to_u64()
+                if limit_w > max_w { max_w = limit_w }
+            } else {
+                lines += 1
+                if cur_w > max_w { max_w = cur_w }
             }
+            cur_w = 0.0
+            continue
+        }
+        let adv = if ch >= 0x1100 { 1.0 } else if ch == ' ' { 0.3 } else { 0.55 }
+        cur_w += adv * size
+    }
+    if cur_w > limit_w {
+        lines += (cur_w / limit_w).ceil().clamp(1.0, 4096.0).to_u64()
+        if limit_w > max_w { max_w = limit_w }
+    } else {
+        lines += 1
+        if cur_w > max_w { max_w = cur_w }
+    }
+    if lines == 0 { lines = 1 }
+    let line_px = (size * 1.2).round().clamp(1.0, 3000.0)
+    // When wrap_width is set, the renderer's raster width is eff_wrap + surround_x.
+    let inner_w = if wrap_w > 0 { eff_wrap } else { max_w }
+    let w = (inner_w + sur_x).ceil().clamp(1.0, max_d).to_u32()
+    let h = (lines.to_f64() * line_px + sur_y).ceil().clamp(1.0, max_d).to_u32()
+    .Some((w, h))
+}
+
+// Writes either `file` or `text`; returns (inline_text_if_any, is_file).
+priv fn write_text_content(mut w: std.json.Writer, label: str, s: std.json.DocNode, from_key: str, file_key: str, mut report: ImportResult) -> (str, bool) {
+    if flag(s, from_key, false) {
+        let fp = text(s, file_key)
+        if !fp.trim().is_empty() && !fp.contains("\0") {
+            if is_network_uri(fp) {
+                note(mut report, "source", "$label: skipped network URL in text file setting; only local files are supported")
+            } else {
+                w.field_str("file", fp)
+                return ("", true)
+            }
+        }
+    }
+    let raw = text(s, "text")
+    let (body, cut) = truncate_chars(raw, MAX_TEXT_CHARS)
+    if cut {
+        note(mut report, "source", "$label: text exceeded $MAX_TEXT_CHARS characters and was truncated")
+    }
+    w.field_str("text", body)
+    (body, false)
+}
+
+// Returns (local_files, dropped_uri_count).
+priv fn collect_obs_list(s: std.json.DocNode, key: str) -> (Vec<str>, u64) {
+    let out: Vec<str> = []
+    let dropped = 0u64
+    let .Some(arr) = s.get(key) else { return (out, 0) }
+    if !arr.is_array() { return (out, 0) }
+    let it = arr.elems()
+    while it.next(arr) is .Some(item) {
+        if out.len() >= MAX_LIST_FILES { break }
+        if flag(item, "hidden", false) { continue }
+        let val = text(item, "value")
+        if val.trim().is_empty() || val.contains("\0") { continue }
+        if is_network_uri(val) { dropped += 1; continue }
+        out.push(val)
+    }
+    (out, dropped)
+}
+
+priv fn valid_local_browser_url(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > MAX_BROWSER_URL || has_ctrl_byte(raw) { return false }
+    if raw.starts_with("http://") || raw.starts_with("https://") {
+        let .Ok(u) = try std.url.parse(raw) else { return false }
+        return !u.host.is_empty() && u.host.len() <= 255 && u.port != .Some(0)
+    }
+    if raw.starts_with("file://") {
+        let .Ok(u) = try std.url.parse(raw) else { return false }
+        return (u.host.is_empty() || u.host == "localhost") && u.userinfo.is_empty() &&
+            u.port.is_none() && u.query.is_none() && u.fragment.is_none() && !u.path.is_empty()
+    }
+    false
+}
+
+// Compare the last four bytes as ASCII before slicing so `n - 4` is always a
+// valid UTF-8 character boundary (never traps on multi-byte app names).
+priv fn strip_exe_suffix(s: str) -> str {
+    let n = s.len()
+    if n >= 4 && s.byte(n - 4) == '.' &&
+        std.text.ascii_lower(s.byte(n - 3)) == 'e' &&
+        std.text.ascii_lower(s.byte(n - 2)) == 'x' &&
+        std.text.ascii_lower(s.byte(n - 1)) == 'e' {
+        return s[0..n - 4].clone()
+    }
+    s.clone()
+}
+
+priv fn parse_window_capture(label: str, s: std.json.DocNode, mut report: ImportResult) -> (str, str, str) {
+    let owner = text(s, "owner_name")
+    let app = ""
+    let title = ""
+    if !owner.is_empty() {
+        app = owner
+        title = text(s, "window_name")
+    } else {
+        let win = text(s, "window")
+        if (try win.split_once(":")) is .Ok(first) {
+            title = first.before.clone()
+            let exe = if (try first.after.rsplit_once(":")) is .Ok(last) { last.after.clone() } else { first.after.clone() }
+            app = strip_exe_suffix(exe)
+            note(mut report, "source", "$label: a window capture from another system; matched by the app \"$app\"")
+        }
+    }
+    if app.trim().is_empty() { return ("", "", "no window chosen") }
+    if !valid_app_name(app) { return ("", "", "invalid window app name") }
+    (app, title, "")
+}
+
+priv fn finish_fields(move w: std.json.Writer) -> str {
+    w.end_object()
+    w.finish()
+}
+
+priv fn build_source(
+    node: std.json.DocNode,
+    raw_kind: str,
+    base: str,
+    name: str,
+    from_w: u64,
+    from_h: u64,
+    to_w: u64,
+    to_h: u64,
+    fps: u64,
+    keep_browser_urls: bool,
+    devs: Devices,
+    sizes: std.BTreeMap<str, (u32, u32)>,
+    mut report: ImportResult,
+) -> SourceBuild {
+    let s = node.get("settings") ?? node
+    let label = "source \"$name\""
+    let w = std.json.Writer.new()
+    w.begin_object()
+    match base {
+        "screen_capture" => {
+            let cursor = flag(s, "show_cursor", flag(s, "capture_cursor", true))
+            let ty = int_val(s, "type") ?? 0
+            if ty == 1 {
+                let wid = int_val(s, "window") ?? 0
+                let .Some((app, title)) = match_window_by_id(devs, wid) else {
+                    return SourceBuild { skip_reason: "a window capture saves only the window's number ($wid), which changes when its app restarts; add a window source naming the app" }
+                }
+                if !valid_app_name(app) {
+                    return SourceBuild { skip_reason: "invalid window app name" }
+                }
+                w.field_str("app", app)
+                if !title.is_empty() { w.field_str("title", title) }
+                w.field_bool("cursor", cursor)
+                return SourceBuild { kind: "window", has_video: true, fields_json: finish_fields(move w) }
+            }
+            if ty == 2 {
+                let app = text(s, "application")
+                if app.trim().is_empty() {
+                    return SourceBuild { skip_reason: "Application capture with no application chosen" }
+                }
+                if !valid_app_name(app) {
+                    return SourceBuild { skip_reason: "invalid application name" }
+                }
+                let disp = match_display(devs, label, s, mut report)
+                let sz = display_size(devs, disp)
+                w.field_str("app", app)
+                w.field_str("display", disp)
+                w.field_bool("cursor", cursor)
+                return SourceBuild { kind: "application", has_video: true, known_size: sz, fields_json: finish_fields(move w) }
+            }
+            let disp = match_display(devs, label, s, mut report)
+            let sz = display_size(devs, disp)
+            w.field_str("display", disp)
+            w.field_bool("cursor", cursor)
+            SourceBuild { kind: "display", has_video: true, known_size: sz, fields_json: finish_fields(move w) }
         },
-        "media" => {
+        "display_capture" => {
+            let idx = int_val(s, "display") ?? 0
+            if idx != 0 {
+                note(mut report, "source", "$label: OBS chose display number $idx; imported as the main display")
+            }
+            let sz = display_size(devs, "main")
+            w.field_str("display", "main")
+            w.field_bool("cursor", flag(s, "show_cursor", true))
+            SourceBuild { kind: "display", has_video: true, known_size: sz, fields_json: finish_fields(move w) }
+        },
+        "monitor_capture" | "xshm_input" | "pipewire-screen-capture-source" | "pipewire-desktop-capture-source" => {
+            note(mut report, "source", "$label: a screen capture from another system; imported as the main display")
+            let sz = display_size(devs, "main")
+            w.field_str("display", "main")
+            w.field_bool("cursor", flag(s, "capture_cursor", flag(s, "show_cursor", true)))
+            SourceBuild { kind: "display", has_video: true, known_size: sz, fields_json: finish_fields(move w) }
+        },
+        "window_capture" | "xcomposite_input" | "pipewire-window-capture-source" => {
+            let (app, title, err) = parse_window_capture(label, s, mut report)
+            if !err.is_empty() { return SourceBuild { skip_reason: err } }
+            w.field_str("app", app)
+            if !title.is_empty() { w.field_str("title", title) }
+            w.field_bool("cursor", flag(s, "show_cursor", flag(s, "capture_cursor", true)))
+            SourceBuild { kind: "window", has_video: true, fields_json: finish_fields(move w) }
+        },
+        "macos-avcapture" | "macos-avcapture-fast" | "av_capture_input" => {
+            if flag(s, "enable_audio", false) {
+                skip(mut report, label, raw_kind, "a camera's own audio isn't captured; add its microphone as a source")
+            }
+            let fmt = camera_format(s)
+            let cfps: Option<u32> = if fmt.is_some() { camera_fps(s) } else { .None }
+            let .Some((dev, dname, dmodel)) = match_camera(devs, label, text(s, "device"), text(s, "device_name"), mut report) else {
+                return SourceBuild { skip_reason: "no device chosen" }
+            }
+            let sz = if fmt.is_some() { fmt } else { best_camera_size(devs, dev, fps, to_w, to_h) }
+            w.field_str("device", dev)
+            if !dname.is_empty() { w.field_str("device_name", dname) }
+            if !dmodel.is_empty() { w.field_str("device_model", dmodel) }
+            if fmt is .Some((fw, fh)) {
+                w.field_u64("width", fw.to_u64())
+                w.field_u64("height", fh.to_u64())
+            }
+            if cfps is .Some(fr) { w.field_u64("fps", fr.to_u64()) }
+            SourceBuild { kind: "camera", has_video: true, known_size: sz, fields_json: finish_fields(move w) }
+        },
+        "dshow_input" | "v4l2_input" => {
+            let raw_id = text(s, "video_device_id")
+            if raw_id.is_empty() { raw_id = text(s, "device_id") }
+            // Windows writes "Name:\\?\usb#...".
+            let cname = if (try raw_id.split_once(":\\")) is .Ok(sp) { sp.before.clone() } else { raw_id.clone() }
+            let id_arg = if base == "v4l2_input" && has_camera_id(devs, raw_id) { raw_id.clone() } else { "" }
+            if id_arg.is_empty() {
+                note(mut report, "source", "$label: a camera on another system; matched by its name \"$cname\"")
+            }
+            let .Some((dev, dname, dmodel)) = match_camera(devs, label, id_arg, cname, mut report) else {
+                return SourceBuild { skip_reason: "no device chosen" }
+            }
+            let sz = best_camera_size(devs, dev, fps, to_w, to_h)
+            w.field_str("device", dev)
+            if !dname.is_empty() { w.field_str("device_name", dname) }
+            if !dmodel.is_empty() { w.field_str("device_model", dmodel) }
+            SourceBuild { kind: "camera", has_video: true, known_size: sz, fields_json: finish_fields(move w) }
+        },
+        "coreaudio_input_capture" => {
+            let (dev, dname, dmodel) = match_microphone(devs, label, text(s, "device_id"), mut report)
+            w.field_str("device", dev)
+            if dev != "default" {
+                if !dname.is_empty() { w.field_str("device_name", dname) }
+                if !dmodel.is_empty() { w.field_str("device_model", dmodel) }
+            }
+            SourceBuild { kind: "microphone", has_audio: true, fields_json: finish_fields(move w) }
+        },
+        "wasapi_input_capture" | "pulse_input_capture" | "alsa_input_capture" => {
+            // Preserve explicit device IDs on cache miss instead of silently recording the default mic.
+            let (dev, dname, dmodel) = match_microphone(devs, label, text(s, "device_id"), mut report)
+            w.field_str("device", dev)
+            if dev != "default" {
+                if !dname.is_empty() { w.field_str("device_name", dname) }
+                if !dmodel.is_empty() { w.field_str("device_model", dmodel) }
+            }
+            SourceBuild { kind: "microphone", has_audio: true, fields_json: finish_fields(move w) }
+        },
+        "coreaudio_output_capture" | "wasapi_output_capture" | "pulse_output_capture" => {
+            note(mut report, "source", "$label: OBS captured an output device; Isocast records what this computer plays")
+            SourceBuild { kind: "system_audio", has_audio: true, fields_json: finish_fields(move w) }
+        },
+        "sck_audio_capture" => {
+            if (int_val(s, "type") ?? 0) == 1 {
+                let app = text(s, "application")
+                if app.trim().is_empty() || app.contains("\0") {
+                    return SourceBuild { skip_reason: "application audio with no application chosen" }
+                }
+                w.field_str("app", app)
+                return SourceBuild { kind: "application_audio", has_audio: true, fields_json: finish_fields(move w) }
+            }
+            SourceBuild { kind: "system_audio", has_audio: true, fields_json: finish_fields(move w) }
+        },
+        "color_source" => {
+            let rw = int_val(s, "width") ?? 0
+            let rh = int_val(s, "height") ?? 0
+            w.field_str("color", obs_color(int_val(s, "color") ?? 4294967295, true))
+            let sz_w = std.num.clamp(from_w, 1, 8192).to_u32()
+            let sz_h = std.num.clamp(from_h, 1, 8192).to_u32()
+            if rw > 0 || rh > 0 {
+                let cw = if rw > 0 { std.num.min(rw, 8192).to_u32() } else { sz_w }
+                let ch = if rh > 0 { std.num.min(rh, 8192).to_u32() } else { sz_h }
+                w.field_u64("width", cw.to_u64())
+                w.field_u64("height", ch.to_u64())
+                return SourceBuild { kind: "color", has_video: true, known_size: .Some((cw, ch)), fields_json: finish_fields(move w) }
+            }
+            SourceBuild { kind: "color", has_video: true, known_size: .Some((from_w.to_u32(), from_h.to_u32())), fields_json: finish_fields(move w) }
+        },
+        "image_source" => {
+            let file = text(s, "file")
+            if file.trim().is_empty() || file.contains("\0") {
+                return SourceBuild { skip_reason: "no image file chosen" }
+            }
+            if is_network_uri(file) {
+                return SourceBuild { skip_reason: "network URLs aren't supported for image sources; choose a local file" }
+            }
+            let sz = sizes.get_cloned(file)
+            w.field_str("path", file)
+            SourceBuild { kind: "image", has_video: true, known_size: sz, fields_json: finish_fields(move w) }
+        },
+        "slideshow" => {
+            let (files, dropped) = collect_obs_list(s, "files")
+            if dropped > 0 {
+                note(mut report, "source", "$label: skipped $dropped network URL entries; only local image files are supported")
+            }
+            if files.is_empty() { return SourceBuild { skip_reason: "it has no images" } }
+            for f in files {
+                if !looks_like_image(f) {
+                    note(mut report, "source", "$label: an entry looks like a folder; Isocast slide shows list image files")
+                    break
+                }
+            }
+            let slide_ms = std.num.clamp(int_val(s, "slide_time") ?? 8000, 100, 3600000).to_u64()
+            let raw_speed = std.num.max(0i64, int_val(s, "transition_speed") ?? 700).to_u64()
+            let speed = std.num.min(raw_speed, std.num.min(slide_ms - 1, MAX_TRANSITION_MS))
+            let tr_raw = text(s, "transition")
+            let tr_kind = if tr_raw == "cut" {
+                "cut"
+            } else if tr_raw.is_empty() || tr_raw == "fade" {
+                "fade"
+            } else {
+                skip(mut report, label, "slideshow", "the \"$tr_raw\" slide transition isn't available; fades instead")
+                "fade"
+            }
+            if text(s, "slide_mode") == "mode_manual" {
+                skip(mut report, label, "slideshow", "manual slide changes (hotkeys) aren't available; it advances on its own")
+            }
+            let custom = parse_size(text(s, "custom_size"))
+            let sz: Option<(u32, u32)> = if custom is .Some((cw, ch)) {
+                .Some((std.num.min(cw, 8192u32), std.num.min(ch, 8192u32)))
+            } else {
+                sizes.get_cloned(files[0])
+            }
             w.key("files")
             w.begin_array()
-            w.str(text(s, "local_file"))
+            for f in files { w.str(f) }
             w.end_array()
+            w.field_u64("slide_ms", slide_ms)
+            w.key("transition")
+            w.begin_object()
+            w.field_str("kind", tr_kind)
+            if tr_kind == "fade" { w.field_u64("duration_ms", speed) }
+            w.end_object()
+            w.field_bool("loop", flag(s, "loop", true))
+            if flag(s, "randomize", false) { w.field_bool("shuffle", true) }
+            if custom is .Some((cw, ch)) {
+                w.field_u64("width", std.num.min(cw, 8192u32).to_u64())
+                w.field_u64("height", std.num.min(ch, 8192u32).to_u64())
+            }
+            SourceBuild { kind: "slideshow", has_video: true, known_size: sz, fields_json: finish_fields(move w) }
+        },
+        "text_ft2_source" => {
+            let flags = font_flags(s)
+            let top = int_val(s, "color1") ?? 4294967295
+            if (int_val(s, "color2") ?? 4294967295) != top {
+                skip(mut report, label, "text_ft2_source", "gradient text isn't available; drawn in its top colour")
+            }
+            if flag(s, "log_mode", false) {
+                skip(mut report, label, "text_ft2_source", "chat log mode isn't available; shows the whole file")
+            }
+            let (body, is_file) = write_text_content(mut w, label, s, "from_file", "text_file", mut report)
+            let fsz = font_size(s)
+            w.field_str("font", font_face(s))
+            w.field_f64("size", fsz)
+            w.field_u64("weight", if (flags & 1) != 0 { 700 } else { 400 })
+            if (flags & 2) != 0 { w.field_bool("italic", true) }
+            w.field_str("color", obs_color(top, true))
+            let has_outline = flag(s, "outline", false)
+            if has_outline {
+                w.key("outline"); w.begin_object()
+                w.field_f64("width", 2.0); w.field_str("color", "#000000")
+                w.end_object()
+            }
+            if flag(s, "drop_shadow", false) {
+                w.key("shadow"); w.begin_object()
+                w.field_f64("x", 4.0); w.field_f64("y", 4.0); w.field_str("color", "#000000")
+                w.end_object()
+            }
+            w.field_str("align", "left")
+            let wrap_w = 0u64
+            if flag(s, "word_wrap", false) {
+                let cw = int_val(s, "custom_width") ?? 0
+                if cw > 0 {
+                    wrap_w = std.num.clamp(cw, 1, 8192).to_u64()
+                    w.field_u64("wrap_width", wrap_w)
+                }
+            }
+            w.field_u64("padding", 0)
+            w.field_f64("line_height", 1.2)
+            let sh = if flag(s, "drop_shadow", false) { 4.0 } else { 0.0 }
+            let est: Option<(u32, u32)> = if is_file { .None } else { estimate_text_size(body, fsz, wrap_w, if has_outline { 2.0 } else { 0.0 }, sh, sh) }
+            SourceBuild { kind: "text", has_video: true, known_size: est, natural_text: true, text_align: "left", fields_json: finish_fields(move w) }
+        },
+        "text_gdiplus" => {
+            let flags = font_flags(s)
+            if flag(s, "gradient", false) {
+                skip(mut report, label, "text_gdiplus", "gradient text isn't available; drawn in its main colour")
+            }
+            if flag(s, "vertical", false) {
+                skip(mut report, label, "text_gdiplus", "vertical text isn't available")
+            }
+            let opacity = int_val(s, "opacity") ?? 100
+            let (body, is_file) = write_text_content(mut w, label, s, "read_from_file", "file", mut report)
+            let fsz = font_size(s)
+            w.field_str("font", font_face(s))
+            w.field_f64("size", fsz)
+            w.field_u64("weight", if (flags & 1) != 0 { 700 } else { 400 })
+            if (flags & 2) != 0 { w.field_bool("italic", true) }
+            w.field_str("color", color_with_opacity(int_val(s, "color") ?? 0xFFFFFF, opacity))
+            let ow = 0.0
+            if flag(s, "outline", false) {
+                ow = std.num.clamp(int_val(s, "outline_size") ?? 2, 0, 100).to_f64()
+                let oc = color_with_opacity(int_val(s, "outline_color") ?? 0, int_val(s, "outline_opacity") ?? 100)
+                w.key("outline"); w.begin_object()
+                w.field_f64("width", ow); w.field_str("color", oc)
+                w.end_object()
+            }
+            let bk_op = int_val(s, "bk_opacity") ?? 0
+            if bk_op > 0 {
+                w.field_str("background", color_with_opacity(int_val(s, "bk_color") ?? 0, bk_op))
+            }
+            let align = match text(s, "align") { "center" => "center", "right" => "right", _ => "left" }
+            w.field_str("align", align)
+            let extents = flag(s, "extents", false)
+            let ex = if extents { int_val(s, "extents_cx") ?? 0 } else { 0 }
+            let ey = if extents { int_val(s, "extents_cy") ?? 0 } else { 0 }
+            let wrap_w = 0u64
+            if ex > 0 && flag(s, "extents_wrap", true) {
+                wrap_w = std.num.clamp(ex, 1, 8192).to_u64()
+                w.field_u64("wrap_width", wrap_w)
+            }
+            w.field_u64("padding", 0)
+            w.field_f64("line_height", 1.2)
+            let has_ext = ex > 0 && ey > 0
+            let sz: Option<(u32, u32)> = if has_ext {
+                let tw = std.num.clamp(ex, 1, 8192).to_u32()
+                let th = std.num.clamp(ey, 1, 8192).to_u32()
+                w.field_u64("width", tw.to_u64())
+                w.field_u64("height", th.to_u64())
+                .Some((tw, th))
+            } else if !is_file {
+                estimate_text_size(body, fsz, wrap_w, ow, 0.0, 0.0)
+            } else {
+                .None
+            }
+            SourceBuild { kind: "text", has_video: true, known_size: sz, natural_text: !has_ext, text_align: align, fields_json: finish_fields(move w) }
+        },
+        "ffmpeg_source" => {
+            if !flag(s, "is_local_file", true) {
+                return SourceBuild { skip_reason: "it plays a network stream, which Isocast can't open yet" }
+            }
+            let file = text(s, "local_file")
+            if file.trim().is_empty() || file.contains("\0") {
+                return SourceBuild { skip_reason: "No media file chosen" }
+            }
+            if is_network_uri(file) {
+                return SourceBuild { skip_reason: "it plays a network stream, which Isocast can't open yet" }
+            }
+            let pct = raw_number(s, "speed_percent") ?? 100.0
+            let speed = (pct / 100.0).clamp(0.25, 4.0)
+            if (speed - pct / 100.0).abs() > 0.001 {
+                let clamped_pct = (speed * 100.0).round().to_i64()
+                note(mut report, "source", "$label: speed is outside 25-400%; set to $clamped_pct%")
+            }
+            let audio_only = is_audio_only_ext(file)
+            let sz: Option<(u32, u32)> = if audio_only { .None } else { sizes.get_cloned(file) }
+            w.key("files"); w.begin_array(); w.str(file); w.end_array()
             w.field_bool("loop", flag(s, "looping", false))
+            w.field_f64("speed", speed)
+            w.field_bool("restart_on_activate", flag(s, "restart_on_activate", true))
+            SourceBuild { kind: "media", has_video: !audio_only, has_audio: true, known_size: sz, fields_json: finish_fields(move w) }
         },
-        "browser" => {
-            if flag(s, "is_local_file", false) { w.field_str("file", text(s, "local_file")) }
-            else { w.field_str("url", endpoint(text(s, "url"), false)) }
-            if flag(s, "reroute_audio", false) { w.field_bool("control_audio", true) }
+        "vlc_source" => {
+            let (files, dropped) = collect_obs_list(s, "playlist")
+            if dropped > 0 {
+                note(mut report, "source", "$label: skipped $dropped network URL entries; only local media files are supported")
+            }
+            if files.is_empty() { return SourceBuild { skip_reason: "its playlist has no local files" } }
+            if flag(s, "shuffle", false) {
+                skip(mut report, label, raw_kind, "shuffled playlists aren't available; plays in order")
+            }
+            let audio_only = media_is_audio_only(files.view_of())
+            let sz: Option<(u32, u32)> = if audio_only { .None } else { sizes.get_cloned(files[0]) }
+            let pb = text(s, "playback_behavior")
+            let restart = pb.is_empty() || pb == "stop_restart"
+            w.key("files"); w.begin_array()
+            for f in files { w.str(f) }
+            w.end_array()
+            w.field_bool("loop", flag(s, "loop", true))
+            w.field_f64("speed", 1.0)
+            w.field_bool("restart_on_activate", restart)
+            SourceBuild { kind: "media", has_video: !audio_only, has_audio: true, known_size: sz, fields_json: finish_fields(move w) }
         },
-        _ => {},
+        "browser_source" => {
+            let is_local = flag(s, "is_local_file", false)
+            if is_local {
+                let lf = text(s, "local_file")
+                if lf.trim().is_empty() || lf.contains("\0") || is_network_uri(lf) {
+                    return SourceBuild { skip_reason: "a local file page with no valid local file chosen" }
+                }
+                w.field_str("file", lf)
+            } else {
+                let raw_url = text(s, "url").trim().clone()
+                let chosen = if raw_url.is_empty() { "https://obsproject.com/browser-source" } else { raw_url }
+                if keep_browser_urls {
+                    if !valid_local_browser_url(chosen) {
+                        return SourceBuild { skip_reason: "its URL isn't a valid http, https or local file URL" }
+                    }
+                    w.field_str("url", chosen)
+                } else {
+                    let stripped = endpoint(chosen, false)
+                    if stripped.is_empty() || stripped.len() > MAX_BROWSER_URL || has_ctrl_byte(stripped) {
+                        return SourceBuild { skip_reason: "its URL isn't a valid http or https URL" }
+                    }
+                    w.field_str("url", stripped)
+                }
+            }
+            let bw = std.num.clamp(int_val(s, "width") ?? 800, 1, 8192).to_u32()
+            let bh = std.num.clamp(int_val(s, "height") ?? 600, 1, 8192).to_u32()
+            let raw_fps = if flag(s, "fps_custom", false) { int_val(s, "fps") ?? 30 } else { fps.to_i64() }
+            if raw_fps > 60 {
+                note(mut report, "source", "$label: pages render at up to 60 fps in Isocast, not $raw_fps")
+            }
+            let bfps = std.num.clamp(raw_fps, 1, 60).to_u64()
+            w.field_u64("width", bw.to_u64())
+            w.field_u64("height", bh.to_u64())
+            w.field_u64("fps", bfps)
+            if s.get("css") is .Some(cv) && cv.as_str() is .Some(css) {
+                if css.len() <= MAX_BROWSER_CSS {
+                    w.field_str("css", css)
+                } else {
+                    note(mut report, "source", "$label: custom CSS is too large and was replaced with the default")
+                    w.field_str("css", DEFAULT_BROWSER_CSS)
+                }
+            } else {
+                w.field_str("css", DEFAULT_BROWSER_CSS)
+            }
+            let ctrl_audio = flag(s, "reroute_audio", false)
+            if ctrl_audio { w.field_bool("control_audio", true) }
+            if flag(s, "shutdown", false) { w.field_bool("shutdown_when_hidden", true) }
+            if flag(s, "restart_when_active", false) { w.field_bool("refresh_when_shown", true) }
+            SourceBuild { kind: "browser", has_video: true, has_audio: ctrl_audio, known_size: .Some((bw, bh)), fields_json: finish_fields(move w) }
+        },
+        "syphon-input" => SourceBuild { skip_reason: "Syphon sources aren't available yet" },
+        "ndi_source" => SourceBuild { skip_reason: "NDI sources aren't available yet" },
+        "game_capture" => SourceBuild { skip_reason: "Game Capture isn't available yet; add a display or window capture instead" },
+        _ => SourceBuild { skip_reason: "Isocast has no \"$raw_kind\" source (a plugin or another system's kind)" },
     }
-    if entry.kind == "color" || entry.kind == "browser" {
-        w.field_u64("width", entry.width)
-        w.field_u64("height", entry.height)
+}
+
+priv fn write_audio_settings(mut w: std.json.Writer, n: std.json.DocNode, e: Entry, mut report: ImportResult) {
+    let label = "source \"${e.name}\""
+    let volume = raw_number(n, "volume") ?? 1.0
+    let gain = if volume > 0.0 { 20.0 * volume.log10() } else { -60.0 }
+    if gain < -60.0 || gain > 24.0 {
+        note(mut report, "audio", "$label: volume is outside -60 to 24 dB; clamped")
+        gain = gain.clamp(-60.0, 24.0)
     }
-    let volume = number(n, "volume", 1.0)
-    let gain = if volume > 0.0 { (20.0 * volume.log10()).clamp(-60.0, 24.0) } else { -60.0 }
+    let sync_ms = (raw_number(n, "sync") ?? 0.0) / 1000000.0
+    let offset_ms = sync_ms.round().clamp(-2000.0, 2000.0).to_i64()
+    if (sync_ms - offset_ms.to_f64()).abs() >= 1.0 {
+        note(mut report, "audio", "$label: sync offset is outside -2000 to 2000 ms; clamped")
+    }
+    // OBS balance runs 0 (left) to 1 (right), centred at 0.5.
+    let bal_raw = (raw_number(n, "balance") ?? 0.5).clamp(0.0, 1.0)
+    let balance = ((2.0 * bal_raw - 1.0) * 1000.0).round() / 1000.0
+    let mon = match int_val(n, "monitoring_type") ?? 0 {
+        1 => "monitor_only",
+        2 => "monitor_and_output",
+        _ => "off",
+    }
+    if mon != "off" && e.kind == "system_audio" {
+        if mon == "monitor_only" {
+            note(mut report, "audio", "$label: monitoring desktop audio would feed back; left off and excluded from the program mix")
+        } else {
+            note(mut report, "audio", "$label: monitoring desktop audio would feed back; left off")
+        }
+        mon = "off"
+    }
+    let mono = ((int_val(n, "flags") ?? 0) & 2) != 0
+    let muted = flag(n, "muted", false) || flag(n, "push-to-talk", false) || volume <= 0.0
+    let follow = !e.is_global
     w.key("audio")
     w.begin_object()
-    w.field_bool("muted", flag(n, "muted", false) || flag(n, "push-to-talk", false))
+    w.field_bool("muted", muted)
     w.field_f64("gain_db", (gain * 10.0).round() / 10.0)
+    if offset_ms != 0 { w.field_i64("offset_ms", offset_ms) }
+    if balance != 0.0 { w.field_f64("balance", balance) }
+    if mono { w.field_bool("mono", true) }
+    if mon != "off" { w.field_str("monitor", mon) }
+    if follow { w.field_bool("follow_scene", true) }
     w.end_object()
 }
 
-priv fn transition_kind(tag: str) -> str {
-    match tag {
-        "Cut" | "cut" | "cut_transition" => "cut",
-        "Fade" | "fade" | "fade_transition" => "fade",
-        "Slide" | "slide" | "slide_transition" => "slide",
-        "Swipe" | "swipe" | "swipe_transition" => "swipe",
-        _ => "",
-    }
-}
-
-priv fn transition(mut w: std.json.Writer, kind: str, duration: u64, settings: std.json.DocNode) {
-    w.field_str("kind", kind)
-    if kind != "cut" { w.field_u64("duration_ms", std.num.clamp(duration, 1, 10000)) }
-    if kind == "slide" || kind == "swipe" {
-        let dir = text(settings, "direction")
-        w.field_str("direction", match dir { "up" | "down" | "right" => dir.clone(), _ => "left" })
-        if kind == "swipe" { w.field_bool("swipe_in", flag(settings, "swipe_in", false)) }
-    }
-}
-
-priv fn transitions(mut w: std.json.Writer, root: std.json.DocNode, mut report: ImportResult) fails { Error } {
-    let selected = text(root, "current_transition")
-    let ms = dimension(root, "transition_duration", 300)
-    let array = root.get("transitions") ?? root
-    let it = array.elems()
-    let count = 0u64
-    let active = std.json.Writer.new()
-    w.key("transition_presets")
-    w.begin_array()
-    while it.next(array) is .Some(t) {
-        count += 1
-        if count > 256 { fail .CountLimit }
-        let name = text(t, "name")
-        let tag = obs_type(t)
-        let kind = transition_kind(tag)
-        if kind.is_empty() {
-            skip(mut report, "transition-$count", tag, "Unsupported transition plugin")
-            continue
+priv fn write_source_fields(mut w: std.json.Writer, fields_json: str) fails { Error } {
+    if fields_json.is_empty() || fields_json == "{}" { return }
+    let .Ok(val) = try std.json.Value.parse(fields_json) else { fail .InvalidCollection }
+    if val is .Object { keys, values } {
+        for i in 0..keys.len() {
+            w.key(keys.get(i))
+            w.raw(values.get(i).encode()) catch { std.json.Bad { .. } => fail .InvalidCollection }
         }
-        let s = t.get("settings") ?? t
-        let duration = dimension(t, "duration", dimension(t, "transition_duration", ms))
-        w.begin_object()
-        w.field_str("name", name)
-        transition(mut w, kind, duration, s)
-        w.end_object()
-        if name == selected && active.is_empty() {
-            active.begin_object()
-            transition(mut active, kind, duration, s)
-            active.end_object()
-        }
-    }
-    w.end_array()
-    w.key("transition")
-    if active.is_empty() {
-        let kind = transition_kind(selected)
-        w.begin_object()
-        transition(mut w, if kind.is_empty() { "cut" } else { kind.clone() }, ms, root)
-        w.end_object()
-    } else {
-        w.raw(active.finish()) catch { std.json.Bad { .. } => fail .InvalidCollection }
     }
 }
