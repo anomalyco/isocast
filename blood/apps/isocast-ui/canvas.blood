@@ -10,8 +10,8 @@ namespace isocast_ui
 /// A box turned about its middle.
 @derive(Copy, Eq, Show) pub struct Turned { pub at: Area, pub cos: f64 = 1.0, pub sin: f64 = 0.0 }
 
-/// One source's box in the scene being edited.
-pub struct Shape { pub id: str, pub on: Turned, pub visible: bool = true, pub locked: bool = false }
+/// One item's box in the scene and canvas being edited. `id` and `path` name its place in `items`.
+pub struct Shape { pub id: str, pub path: str = "", pub source: str = "", pub on: Turned, pub visible: bool = true, pub locked: bool = false }
 
 /// The lines a drag snaps to, across the canvas and down it, and the ones it's on now.
 pub struct Lines { pub x: Vec<f64> = [], pub y: Vec<f64> = [] }
@@ -20,6 +20,17 @@ pub struct Lines { pub x: Vec<f64> = [], pub y: Vec<f64> = [] }
 /// A source being dragged.
 pub struct Hold {
     pub scene: str, pub id: str
+    pub path: str = ""
+    pub canvas: str = "main"
+    /// Whether an extra canvas already had its own arrangement for `scene` before the drag.
+    pub had_own: bool = true
+    /// The item's unscaled `rect` and transform before the drag.
+    pub raw_rect: Area = Area {}
+    pub scale: f64 = 1.0
+    pub had_scale: std.json.Value = .Null
+    pub tx: f64 = 0.0
+    pub ty: f64 = 0.0
+    pub unbounded: bool = false
     /// The handle that's held; none while the whole of it moves.
     pub side: Option<u64> = .None
     pub from: Spot
@@ -35,6 +46,8 @@ pub struct Hold {
     pub sent: Option<Area> = .None
     /// What's being cut from it, when its edges are and not its size.
     pub crop: Option<Cropping> = .None
+    /// The shape mask being dragged, when the handles belong to one.
+    pub mask: Option<StageMaskDrag> = .None
 }
 
 pub struct Canvas {
@@ -154,13 +167,9 @@ pub fn Turned.resized(t: Turned, by: Spot, i: u64, keep: bool, lines: Lines, rea
 /// Where the canvas's top left is in the monitor, and how many points a pixel of it is.
 @derive(Copy) pub struct Sight { pub x: f64, pub y: f64, pub zoom: f64, pub w: f64, pub h: f64 }
 
-/// The whole canvas inside a monitor `w` by `h`, whatever its shape, as the picture is.
+/// The edited canvas inside a monitor `w` by `h`, fitted or at 100% actual size.
 pub fn sight(m: Model, w: f32, h: f32) -> Sight {
-    let (cw, ch) = canvas_size(m)
-    let (cw, ch) = (std.num.max(cw, 1.0), std.num.max(ch, 1.0))
-    let (pw, ph) = snug(w, h)
-    let zoom = std.num.max(std.num.min(pw.to_f64() / cw, ph.to_f64() / ch), 0.0001)
-    Sight { x: (w.to_f64() - cw * zoom) / 2.0, y: (h.to_f64() - ch * zoom) / 2.0, zoom, w: w.to_f64(), h: h.to_f64() }
+    stage_sight(m, if m.studio { .Preview } else { .Program }, w, h)
 }
 
 pub fn Sight.spot(s: Sight, x: f32, y: f32) -> Spot { Spot { x: (x.to_f64() - s.x) / s.zoom, y: (y.to_f64() - s.y) / s.zoom } }
@@ -179,8 +188,12 @@ priv fn Sight.knob(s: Sight, t: Turned, i: u64) -> Option<(f64, f64)> {
     .Some((std.num.clamp(x, k, std.num.max(s.w - k, k)).floor() + 0.5, std.num.clamp(y, k, std.num.max(s.h - k, k)).floor() + 0.5))
 }
 
-/// The handle of the picked source at `x`, `y` in the monitor. The middle of a small one still moves it.
+/// The handle of the picked item (or its edited mask) at `x`, `y` in the monitor.
 pub fn handle_at(m: Model, s: Sight, x: f32, y: f32) -> Option<u64> {
+    if m.stagex.locked { return .None }
+    if stage_mask_editing(m) is .Some((_, mk)) {
+        return match stage_mask_hit(s, mk.box, x, y) { .Some(k) => if k <= STAGE_MASK_ROTATE { .Some(k) } else { .None }, .None => .None }
+    }
     let .Some(on) = m.held() else { return .None }
     if on.locked || on.on.holds(s.spot(x, y), 0.5) { return .None }
     let best: Option<(u64, f64)> = .None
@@ -194,23 +207,54 @@ pub fn handle_at(m: Model, s: Sight, x: f32, y: f32) -> Option<u64> {
 
 // The scene being edited.
 
-/// Takes the boxes of the sources listed from their scene. One the scene gives no box covers the
-/// canvas; one laid out by its styles has none to drag.
+/// Takes the boxes of the visual items in the edited scene and canvas, addressed by path.
+/// One the scene gives no box covers the canvas; one laid out by its styles has none to drag.
 priv fn measure(mut m: Model, scene: std.json.Value) {
-    let (cw, ch) = canvas_size(m)
+    let cid = stage_edit_canvas(m)
+    let (cw, ch) = stage_canvas_size(m)
+    let items = if !scene.is_object() { [] }
+        else if cid == "main" { rows_of(scene, "items") }
+        else {
+            let arr = stage_arrangement(scene, cid)
+            if arr.is_object() && isocast.proto.get(arr, "items").is_array() { rows_of(arr, "items") }
+            else { stage_fitted_items(m.raw, cid, rows_of(scene, "items")) }
+        }
+    let sources = rows_of(m.raw, "sources")
     let out: Vec<Shape> = []
-    for it in rows_of(scene, "items") {
-        let id = isocast.proto.text(it, "source", "")
-        let .Some(i) = m.find_source(id) else { continue }
-        let r = isocast.proto.get(it, "rect")
-        if !r.is_object() && !isocast.proto.get(it, "layout").is_null() || (out.any { s => s.id == id }) { continue }
-        let at = Area { x: isocast.proto.get(r, "x").as_f64() ?? 0.0, y: isocast.proto.get(r, "y").as_f64() ?? 0.0, w: isocast.proto.get(r, "width").as_f64() ?? cw, h: isocast.proto.get(r, "height").as_f64() ?? ch }
+    for i in 0..items.len() {
+        let it = items[i]
+        let src = isocast.proto.text(it, "source", "")
+        if !src.is_empty() {
+            let .Some(si) = (sources.find_index { r => isocast.proto.text(r, "id", "") == src }) else { continue }
+            if sound_only(isocast.proto.text(sources[si], "kind", "source")) { continue }
+        } else if isocast.proto.text(it, "scene", "").is_empty() && !isocast.proto.get(it, "children").is_array()
+            && !isocast.proto.get(it, "content").is_object() && isocast.proto.text(isocast.proto.get(it, "style"), "background", "").is_empty() {
+            continue
+        }
+        let .Some(raw_at) = stage_item_rect(it, cw, ch) else { continue }
+        let at = stage_effective_rect(m, it, raw_at)
+        let (sc, tx, ty) = stage_item_scale_tr(it)
+        if sc != 1.0 || tx != 0.0 || ty != 0.0 {
+            at = Area { x: at.x + tx + at.w * (1.0 - sc) * 0.5, y: at.y + ty + at.h * (1.0 - sc) * 0.5, w: at.w * sc, h: at.h * sc }
+        }
         if !(at.w > 0.0 && at.h > 0.0 && at.x.is_finite() && at.y.is_finite() && at.w.is_finite() && at.h.is_finite()) { continue }
         let turn = (look_up(it, "style/transform/rotate").as_f64() ?? 0.0) * 0.017453292519943295
         if !turn.is_finite() { turn = 0.0 }
-        out.push(Shape { id, on: Turned { at, cos: std.f64.cos(turn), sin: std.f64.sin(turn) }, visible: m.sources[i].visible, locked: m.sources[i].locked })
+        let path = stage_seg_at(items, i)
+        let vis = isocast.proto.flag(it, "visible", true)
+        let lck = isocast.proto.flag(it, "locked", false)
+        out.push(Shape { id: path.clone(), path, source: src, on: Turned { at, cos: std.f64.cos(turn), sin: std.f64.sin(turn) }, visible: vis, locked: lck })
     }
     m.canvas.shapes = out
+    let sc_id = isocast.proto.text(scene, "id", m.edited())
+    if !m.stagex.sel.is_empty() && m.stagex.sel_scene == sc_id && stage_item_chain(items, m.stagex.sel).is_empty() {
+        m.stagex.sel = ""
+    }
+    // Preserve a non-source/extra-canvas selection when `list_sources` clears `source_sel`.
+    if !m.stagex.sel.is_empty() && m.stagex.sel_scene == sc_id && m.source_sel.is_empty() && !m.stagex.last_source_sel.is_empty() {
+        let cur = stage_item_chain(items, m.stagex.sel)
+        if !cur.is_empty() && m.find_source(m.stagex.last_source_sel).is_none() { m.stagex.last_source_sel = "" }
+    }
 }
 
 /// The monitor sources can be moved in now: the one that shows the scene being edited, while
@@ -220,17 +264,19 @@ pub fn Model.canvas_dock(m: Model) -> Option<Dock> {
     if away || m.studio && m.preview.is_empty() { .None } else if m.studio { .Some(.Preview) } else { .Some(.Program) }
 }
 
-/// The picked source as it's shown now, if it is.
+/// The picked item as it's shown now, if it is.
 pub fn Model.held(m: Model) -> Option<Shape> {
-    let .Some(i) = m.canvas.shapes.find_index { s => s.id == m.source_sel && s.visible } else { return .None }
+    let sel = stage_sel(m)
+    if sel.is_empty() { return .None }
+    let .Some(i) = m.canvas.shapes.find_index { s => (s.path == sel || s.id == sel) && s.visible } else { return .None }
     let s = m.canvas.shapes[i].clone()
-    if m.canvas.grip is .Some(g) && g.id == s.id { s.on.at = g.now }
+    if m.canvas.grip is .Some(g) && g.mask.is_none() && (g.path == s.path && g.id == s.id) { s.on.at = g.now }
     .Some(s)
 }
 
-/// The topmost source at `s`, if there's one. Beside the picture there's nothing to see.
+/// The topmost item path at `s`, if there's one. Beside the picture there's nothing to see.
 pub fn Model.topmost(m: Model, s: Spot) -> str {
-    let (cw, ch) = canvas_size(m)
+    let (cw, ch) = stage_canvas_size(m)
     if s.x < 0.0 || s.y < 0.0 || s.x > cw || s.y > ch { return "" }
     let n = m.canvas.shapes.len()
     for k in 0..n { let x = m.canvas.shapes[n - 1 - k]; if x.visible && x.on.holds(s, 1.0) { return x.id.clone() } }
@@ -239,7 +285,7 @@ pub fn Model.topmost(m: Model, s: Spot) -> str {
 
 /// What a drag of `id` snaps to: the canvas's edges and middle, and those of what else is shown.
 priv fn lines_for(m: Model, id: str) -> Lines {
-    let (cw, ch) = canvas_size(m)
+    let (cw, ch) = stage_canvas_size(m)
     let out = Lines { x: [0.0, cw / 2.0, cw], y: [0.0, ch / 2.0, ch] }
     for s in m.canvas.shapes {
         if !s.visible || s.id == id { continue }
@@ -251,106 +297,179 @@ priv fn lines_for(m: Model, id: str) -> Lines {
 
 /// What the pointer says it would do. The window has no slanted one to ask for, so a corner's comes from `slant`.
 pub fn Model.pointer(m: Model) -> ui.PointerCursor {
+    if m.stagex.locked || m.canvas_dock().is_none() { return .Default }
     let at = if m.canvas.grip is .Some(g) { g.side } else { m.canvas.over }
     let .Some(i) = at else { return .Default }
+    if stage_mask_editing(m) is .Some((_, mk)) { return stage_mask_cursor(mk.box, i) }
+    if i >= SIDES.len { return .Default }
     let .Some(s) = m.held() else { return .Default }
-    if m.canvas_dock().is_none() || s.locked { return .Default }
+    if s.locked { return .Default }
     let d = s.on.along(SIDES[i].0, SIDES[i].1)
     if d.y.abs() < d.x.abs() * 0.4142 { .ResizeEW } else if d.x.abs() < d.y.abs() * 0.4142 { .ResizeNS } else { .Default }
 }
 
-/// Whether the arrows move the picked source.
+/// Whether the arrows move the picked item (or its edited mask).
 pub fn Model.nudges(m: Model) -> bool {
-    m.canvas_dock().is_some() && m.canvas.grip.is_none() && m.pick.is_none() && m.desk.menu is .None && m.ed.naming.is_empty() && m.held() is .Some(s) && !s.locked
+    !m.stagex.locked && m.canvas_dock().is_some() && m.canvas.grip.is_none() && m.pick.is_none() && m.desk.menu is .None && m.ed.naming.is_empty() && m.held() is .Some(s) && !s.locked
 }
 
-priv fn rect_patch(scene: str, id: str, rect: std.json.Value) -> std.json.Value { nest("scenes@$scene/items@$id/rect", rect) }
 pub fn Area.json(a: Area) -> std.json.Value { rect_of(a.x, a.y, a.w, a.h) }
 
 pub fn canvas_update(mut m: Model, mut out: Vec<Cmd>, move msg: CanvasMsg) {
     match move msg {
-        .Over(side) => m.canvas.over = side
+        .Over(side) => m.canvas.over = if m.stagex.locked { .None } else { side }
         .Press { at, side } => {
             let .Some(d) = m.canvas_dock() else { return }
             let t = m.tree()
             if t.leaf_of(d) is .Some(leaf) { m.desk.focus = t.nodes[leaf].id }
             let_go(mut m, mut out, true)
-            let side: Option<u64> = if side.is_some() && m.held() is .Some(s) && !s.locked { side } else { .None }
+            m.stagex.mask_left = false
+            if stage_mask_editing(m) is .Some((key, mk)) {
+                let kind: Option<u64> = if side is .Some(k) && k <= STAGE_MASK_MOVE { .Some(k) }
+                    else if mk.box.contains(at, 1.0) { .Some(STAGE_MASK_MOVE) } else { .None }
+                if kind is .Some(k) && m.held() is .Some(s) {
+                    m.canvas.over = if k <= STAGE_MASK_ROTATE { .Some(k) } else { .None }
+                    m.canvas.grip = stage_mask_begin(m, s, key, mk, k, at)
+                    return
+                }
+                // A press outside the mask leaves mask editing; on the same item or empty space, stop there.
+                let prev = stage_sel(m)
+                let _ = stage_leave_mask(mut m)
+                m.stagex.mask_left = true
+                let hit = m.topmost(at)
+                if hit.is_empty() || hit == prev { return }
+                side = .None
+            }
+            let side: Option<u64> = if !m.stagex.locked && side is .Some(i) && i < SIDES.len && m.held() is .Some(s) && !s.locked { .Some(i) } else { .None }
             m.canvas.over = side
-            if side.is_none() { let id = m.topmost(at); pick_source(mut m, id) }
+            if side.is_none() { let id = m.topmost(at); stage_select(mut m, id) }
+            if m.stagex.locked { return }
             let .Some(s) = m.held() else { return }
             if s.locked { return }
-            let had = look_up(m.raw, "scenes@${m.edited()}/items@${s.id}/rect")
-            m.canvas.grip = .Some(Hold { scene: m.edited(), id: s.id.clone(), side, from: at, was: s.on, had, lines: lines_for(m, s.id), now: s.on.at })
+            let cid = stage_edit_canvas(m)
+            let scene = m.edited()
+            let had_own = cid == "main" || stage_has_arrangement(m.raw, scene, cid)
+            let it = stage_item_at(m, s.path)
+            let (cw, ch) = stage_canvas_size(m)
+            let raw_rect = stage_item_rect(it, cw, ch) ?? s.on.at
+            let had = isocast.proto.get(it, "rect")
+            let (sc, tx, ty) = stage_item_scale_tr(it)
+            let had_scale = look_up(it, "style/transform/scale")
+            let unbounded = stage_is_native(it)
+            raw_rect = stage_effective_rect(m, it, raw_rect)
+            m.canvas.grip = .Some(Hold {
+                scene, id: s.id.clone(), path: s.path.clone(), canvas: cid, had_own,
+                raw_rect, scale: sc, had_scale, tx, ty, unbounded,
+                side, from: at, was: s.on, had, lines: lines_for(m, s.id), now: s.on.at,
+            })
         }
         .Crop { at, side } => {
+            if m.stagex.locked || stage_mask_editing(m).is_some() || side >= SIDES.len { return }
             canvas_update(mut m, mut out, .Press { at, side: .Some(side) })
             let .Some(g) = m.canvas.grip.take() else { return }
-            if g.side.is_none() { m.canvas.grip = .Some(g); return }
-            let was = fitted(m, g.id, g.was)
-            m.canvas.grip = .Some(Hold { crop: .Some(begin_crop(m, g.id, was.at)), was, now: was.at, ..g })
+            if g.side.is_none() || g.mask.is_some() { m.canvas.grip = .Some(g); return }
+            let was = fitted(m, g.path, g.was)
+            m.canvas.grip = .Some(Hold { crop: .Some(begin_crop(m, g.path, was.at)), was, now: was.at, ..g })
         }
         .Drag { at, zoom, shift, free, done } => {
             let .Some(g) = m.canvas.grip.take() else { return }
             let by = Spot { x: at.x - g.from.x, y: at.y - g.from.y }
             if !g.off && std.f64.sqrt(by.x * by.x + by.y * by.y) * zoom >= SLACK { g.off = true }
-            if g.off && by.x.is_finite() && by.y.is_finite() && g.side is .Some(i) && g.crop.clone() is .Some(c) {
+            let reach = if free || !m.prefs.snapping { 0.0 } else { m.prefs.snap_distance.to_f64() / zoom }
+            if g.off && by.x.is_finite() && by.y.is_finite() && g.mask.clone() is .Some(md) {
+                let (nums, guides) = stage_mask_step(m, g, md, at, shift, reach)
+                g.mask = .Some(StageMaskDrag { now: nums, ..md })
+                g.guides = guides
+            } else if g.off && by.x.is_finite() && by.y.is_finite() && g.side is .Some(i) && g.crop.clone() is .Some(c) {
                 let (now, cut) = g.was.cropped(by, i, c)
                 g.now = now
                 g.crop = .Some(Cropping { now: cut, ..c })
             } else if g.off && by.x.is_finite() && by.y.is_finite() {
-                let reach = if free || !m.prefs.snapping { 0.0 } else { m.prefs.snap_distance.to_f64() / zoom }
-                let (now, guides) = if g.side is .Some(i) { g.was.resized(by, i, (i % 2 == 0) != shift, g.lines, reach) } else { g.was.moved(by, shift, g.lines, reach) }
+                let (now, guides) = if g.side is .Some(i) {
+                    let keep = g.unbounded || (i % 2 == 0) != shift
+                    g.was.resized(by, i, keep, g.lines, reach)
+                } else { g.was.moved(by, shift, g.lines, reach) }
                 g.now = now
                 g.guides = guides
             }
             m.canvas.grip = .Some(g)
             if done { let_go(mut m, mut out, true) } else { canvas_step(mut m, mut out) }
         }
-        .Stop => let_go(mut m, mut out, false)
+        .Stop => {
+            if m.canvas.grip.is_some() { let_go(mut m, mut out, false) }
+            else if m.stagex.panning.is_some() { m.stagex.panning = .None }
+            else { let _ = stage_leave_mask(mut m) }
+        }
         .Nudge { x, y } => {
             if !m.nudges() { return }
+            if stage_mask_nudge(mut m, mut out, x, y) { return }
             let .Some(s) = m.held() else { return }
-            if m.canvas.nudged != s.id || m.now_ms.saturating_sub(m.canvas.nudged_ms) >= SETTLE_MS { remember(mut m) }
-            m.canvas.nudged = s.id.clone()
+            let it = stage_item_at(m, s.path)
+            let (cw, ch) = stage_canvas_size(m)
+            let .Some(r) = stage_item_rect(it, cw, ch) else { return }
+            let to = Area { x: r.x + x, y: r.y + y, ..r }
+            let .Some(edit) = stage_item_patch(m, m.edited(), s.path, jo([("rect", to.json())])) else { return }
+            let undo = m.canvas.nudged != s.path || m.now_ms.saturating_sub(m.canvas.nudged_ms) >= SETTLE_MS
+            m.canvas.nudged = s.path.clone()
             m.canvas.nudged_ms = m.now_ms
-            let to = Area { x: s.on.at.x + x, y: s.on.at.y + y, ..s.on.at }
-            patch_live(mut m, mut out, rect_patch(m.edited(), s.id, to.json()), "Move ${kind_label(m, s.id)}", "nudge:${s.id}")
+            let _ = stage_commit(mut m, mut out, move edit, "Move ${stage_item_label(m, it)}", true, "nudge:${s.path}", undo)
         }
     }
 }
 
-/// Sends where the source is by now, once the engine has answered for where it was.
+/// Sends where the item or mask is by now, once the engine has answered for where it was.
 pub fn canvas_step(mut m: Model, mut out: Vec<Cmd>) {
     let .Some(g) = m.canvas.grip.clone() else { return }
     if !(m.mode is .Live) || editing(m) || !m.edits.is_empty() || !grip_moved(g, true) { return }
-    live_apply(mut m, mut out, grip_patch(g, false), grip_words(m, g))
+    let .Some(p) = grip_edit(m, g, false) else { return }
+    live_apply(mut m, mut out, said_to(m, m.raw, p), grip_words(m, g))
     let crop: Option<Cropping> = if g.crop is .Some(c) { .Some(Cropping { sent: .Some(c.now), ..c }) } else { .None }
-    m.canvas.grip = .Some(Hold { sent: .Some(g.now), crop, ..g })
+    let mask: Option<StageMaskDrag> = if g.mask is .Some(md) { .Some(StageMaskDrag { sent: .Some(md.now), ..md }) } else { .None }
+    m.canvas.grip = .Some(Hold { sent: .Some(g.now), crop, mask, ..g })
 }
 
-priv fn grip_words(m: Model, g: Hold) -> str { "${if g.crop.is_some() { "Crop" } else if g.side.is_some() { "Resize" } else { "Move" }} ${kind_label(m, g.id)}" }
+priv fn grip_words(m: Model, g: Hold) -> str {
+    if g.mask is .Some(md) {
+        let verb = if md.kind == STAGE_MASK_ROTATE { "Rotate" } else if md.kind < 8 { "Resize" } else { "Move" }
+        return "$verb mask on ${kind_label(m, md.source)}"
+    }
+    let items = stage_scene_items(m.raw, g.scene, g.canvas)
+    let chain = stage_item_chain(items, g.path)
+    let name = if chain.is_empty() { kind_label(m, g.id) } else { stage_item_label(m, chain[chain.len() - 1]) }
+    "${if g.crop.is_some() { "Crop" } else if g.side.is_some() { "Resize" } else { "Move" }} $name"
+}
 
-/// Ends the drag: the source stays where it is as one edit, or goes back to where it was.
+/// Ends the drag: the item or mask stays where it is as one edit, or goes back to where it was.
 priv fn let_go(mut m: Model, mut out: Vec<Cmd>, stay: bool) {
     let .Some(g) = m.canvas.grip.take() else { return }
     let late = std.mem.take(mut m.canvas.late)
-    let there = m.ready() && !look_up(m.raw, "scenes@${g.scene}/items@${g.id}").is_null()
+    let there = m.ready() && (if g.mask is .Some(md) {
+        let fs = effects_of(m, md.source)
+        stage_mask_index(fs, md.key) is .Some(fi) && isocast.proto.text(fs[fi], "kind", "") == "shape_mask"
+    } else {
+        !stage_item_chain(stage_scene_items(m.raw, g.scene, g.canvas), g.path).is_empty()
+    })
     let moved = stay && grip_moved(g, false)
     let words = grip_words(m, g)
     if there && (moved || g.sent.is_some()) {
-        if moved { remember(mut m) }
-        // After live steps the last is one too, so that all of them are a single version.
-        let p = grip_patch(g, !moved)
-        if g.sent.is_some() { patch_live(mut m, mut out, p, words, "") } else { patch(mut m, mut out, p, words) }
-    } else if late { catch_up(mut m, mut out) }
+        if grip_edit(m, g, !moved) is .Some(edit) {
+            // After live steps the last is one too, so that all of them are a single version.
+            let _ = stage_commit_opt(mut m, mut out, move edit, words, g.sent.is_some(), "", moved, g.sent.is_some())
+            return
+        }
+    }
+    if late { catch_up(mut m, mut out) }
 }
 
-/// Ends a drag that something else has come in front of or taken the source from.
+/// Ends a drag that something else has come in front of or taken the item from.
 pub fn canvas_after(mut m: Model, mut out: Vec<Cmd>) {
-    if m.canvas.over.is_some() && m.canvas_dock().is_none() { m.canvas.over = .None }
+    stage_after(mut m, mut out)
+    if m.canvas.over.is_some() && (m.canvas_dock().is_none() || m.stagex.locked) { m.canvas.over = .None }
     let .Some(g) = m.canvas.grip else { return }
-    if m.canvas_dock().is_none() || g.scene != m.edited() || !(m.canvas.shapes.any { s => s.id == g.id && s.visible && !s.locked }) { let_go(mut m, mut out, true) }
+    let gone = m.canvas_dock().is_none() || m.stagex.locked || g.scene != m.edited() || g.canvas != stage_edit_canvas(m)
+        || !(m.canvas.shapes.any { s => s.id == g.id && s.visible && !s.locked })
+        || (g.mask.is_some() && stage_mask_editing(m).is_none())
+    if gone { let_go(mut m, mut out, true) }
 }
 
 // The monitor.
@@ -358,24 +477,54 @@ pub fn canvas_after(mut m: Model, mut out: Vec<Cmd>) {
 /// Everything over the picture: what's picked, what it's lined up with, and the pointer.
 priv fn canvas_layer(m: Model, mut v: ui.View<Msg>, w: f32, h: f32) {
     let s = sight(m, w, h)
-    v.stack("canvas", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v => canvas_marks(m, mut v, s, w, h) }
-    let mask = ui.InputMask.of(.Down).with(.Move).with(.Up).with(.Cancel).with(.Leave)
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack("canvas", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: clip }) { mut v => canvas_marks(m, mut v, s, w, h) }
+    let mask = ui.InputMask.of(.Down).with(.Move).with(.Up).with(.Cancel).with(.Leave).with(.Wheel)
     v.on_input_masked(mask) { move e => canvas_input(m, s, e) }
+    if stage_mask_editing(m).is_some() { stage_mask_bar(m, mut v, w, h) }
 }
 
 priv fn canvas_input(m: Model, s: Sight, e: ui.InputEvent) -> ui.Reply<Msg> {
+    if m.stagex.panning is .Some(p) && p.ix == 0 {
+        if e.kind is .Move | .Up { .. } { return .Send(.StageX(.PanMove { x: e.x, y: e.y, done: !(e.kind is .Move) })) }
+        if e.kind is .Cancel { return .Send(.StageX(.PanStop)) }
+    }
     let at = s.spot(e.x, e.y)
     let held = m.canvas.grip.is_some()
     if held && (e.kind is .Move | .Up { .. }) { return .Send(.Canvas(.Drag { at, zoom: s.zoom, shift: e.mods.shift, free: e.mods.cmd || e.mods.ctrl, done: !(e.kind is .Move) })) }
     match e.kind {
-        .Down { button, .. } => {
+        .Down { button, clicks } => {
+            if button is .Right {
+                let path = if stage_mask_editing(m) is .Some((_, mk)) && stage_mask_hit(s, mk.box, e.x, e.y).is_some() { stage_sel(m) } else { m.topmost(at) }
+                let page = if path.is_empty() { "view" } else { "item" }
+                return .Send(.StageX(.Menu { page, x: e.rect.x + e.x, y: e.rect.y + e.y, path }))
+            }
+            if button is .Middle {
+                if m.stagex.actual { return .Send(.StageX(.PanStart { ix: 0, x: e.x, y: e.y, w: s.w.to_f32(), h: s.h.to_f32() })) }
+                return .Pass
+            }
             if !(button is .Left) { return .Pass }
+            if stage_mask_editing(m) is .Some((_, mk)) {
+                return .Send(.Canvas(.Press { at, side: stage_mask_hit(s, mk.box, e.x, e.y) }))
+            }
             let side = handle_at(m, s, e.x, e.y)
-            .Send(.Canvas(if side is .Some(i) && e.mods.opt { .Crop { at, side: i } } else { .Press { at, side } }))
+            if clicks == 2u32 && side.is_none() && !e.mods.opt && !m.stagex.locked && !m.stagex.mask_left {
+                let hit = m.topmost(at)
+                if !hit.is_empty() && !stage_mask_choices(m, hit).is_empty() { return .Send(.StageX(.DoubleClick(at))) }
+            }
+            .Send(.Canvas(if side is .Some(i) && i < SIDES.len && e.mods.opt { .Crop { at, side: i } } else { .Press { at, side } }))
         }
         .Move => {
             let over = handle_at(m, s, e.x, e.y)
             if over == m.canvas.over { .Pass } else { .Send(.Canvas(.Over(over))) }
+        }
+        .Wheel { dx, dy, .. } => {
+            if m.stagex.actual {
+                let (w, h) = (s.w.to_f32(), s.h.to_f32())
+                let (ox, oy) = stage_overflow(m, w, h)
+                if ox > 0.0 || oy > 0.0 { return .Send(.StageX(.Pan { ix: 0, dx: dx.to_f64(), dy: dy.to_f64(), w, h })) }
+            }
+            .Pass
         }
         .Cancel => if held { .Send(.Canvas(.Stop)) } else { .Pass }
         .Leave => if !held && m.canvas.over.is_some() { .Send(.Canvas(.Over(.None))) } else { .Pass }
@@ -387,16 +536,19 @@ priv fn canvas_marks(m: Model, mut v: ui.View<Msg>, s: Sight, w: f32, h: f32) {
     let .Some(on) = m.held() else { return }
     // The well is dark in both themes.
     let p = dark()
-    let (cw, ch) = canvas_size(m)
+    let (cw, ch) = stage_canvas_size(m)
     let (left, top) = (s.x.to_f32(), s.y.to_f32())
     let (wide, tall) = ((cw * s.zoom).to_f32(), (ch * s.zoom).to_f32())
     let guides = if m.canvas.grip is .Some(g) { g.guides } else { Guides {} }
     let lit = if m.canvas.grip is .Some(g) { g.side } else { m.canvas.over }
+    let editing_mask = stage_mask_editing(m)
+    let locked = on.locked || m.stagex.locked
     v.canvas_static("marks", ui.Size { w, h }) { mut c =>
         if guides.x is .Some(x) { let at = std.num.min((s.x + x * s.zoom).to_f32().round(), left + wide - 1.0); bar(mut c, at, top, 1.0, tall, p.blue) }
         if guides.y is .Some(y) { let at = std.num.min((s.y + y * s.zoom).to_f32().round(), top + tall - 1.0); bar(mut c, left, at, wide, 1.0, p.blue) }
-        frame(mut c, s, on.on, if on.locked { p.dim } else { p.blue })
-        if on.locked { return }
+        frame(mut c, s, on.on, if locked || editing_mask.is_some() { p.dim } else { p.blue })
+        if editing_mask is .Some((_, mk)) { stage_mask_draw(mut c, p, s, mk.box, lit); return }
+        if locked { return }
         for i in 0..SIDES.len {
             let .Some(k) = s.knob(on.on, i) else { continue }
             // Two strokes, each as long as it's wide, along the box's own side.

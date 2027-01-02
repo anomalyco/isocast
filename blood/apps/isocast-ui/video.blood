@@ -1,6 +1,7 @@
-/// What the monitors show. A native host fills Program and Preview itself; the
-/// sample show, and pictures the daemon doesn't stream, get a card with the
-/// scene's name, which fades and covers the way the picture would.
+/// What the monitors show. A behind-chrome native host fills Program, Preview
+/// and the extra canvas through holes; the Linux image host and the RPC fallback
+/// draw uploaded textures with `View.image`; the sample show and monitors still
+/// waiting for their first frame get a flat card with the scene's name.
 namespace isocast_ui
 
 /// One scene at `w` by `h`.
@@ -13,11 +14,18 @@ priv fn slate(m: Model, mut v: ui.View<Msg>, scene: str, w: f32, h: f32) {
     let size = std.num.max(w * 0.052, 5.0)
     let st = v.style(ui.Style { bg: .Some(rgb(0x17171au32)) })
     v.col("slate", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .Center, gap: size * 0.35, style: st }) { mut v =>
+        if m.sheet is .Wizard && m.find_scene(scene).is_none() { return }
         say(mut v, "name", m.scene_name(scene), font(size, size * 1.25, FACE_MEDIUM), rgb(ON_VIDEO))
-        if w > 150.0 {
-            let left = 299000 - m.now_ms % 299000
-            say(mut v, "sub", if scene == "starting" { countdown(left) } else { m.title.clone() }, font(size * 0.5, size * 0.65, FACE_BODY), rgb(ON_VIDEO_DIM))
+        if w > 150.0 && !m.title.is_empty() {
+            say(mut v, "sub", m.title.clone(), font(size * 0.5, size * 0.65, FACE_BODY), rgb(ON_VIDEO_DIM))
         }
+    }
+}
+
+priv fn covered_slate(mut v: ui.View<Msg>, w: f32, h: f32) {
+    let st = v.style(ui.Style { bg: .Some(rgb(0x17171au32)) })
+    v.col("cover", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .Center, style: st }) { mut v =>
+        say(mut v, "t", "Covered", font(std.num.max(w * 0.03, 9.0), std.num.max(w * 0.04, 12.0), FACE_MEDIUM), rgb(ON_VIDEO_DIM))
     }
 }
 
@@ -26,8 +34,7 @@ priv fn program_picture(m: Model, mut v: ui.View<Msg>, w: f32, h: f32) {
     v.stack("program", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
         let t = m.fade_t()
         if m.covered {
-            let st = v.style(ui.Style { bg: .Some(rgb(0x17171au32)) })
-            v.col("cover", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: st }) { mut v => say(mut v, "t", "Covered", font(std.num.max(w * 0.03, 9.0), std.num.max(w * 0.04, 12.0), FACE_MEDIUM), rgb(ON_VIDEO_DIM)) }
+            covered_slate(mut v, w, h)
             return
         }
         if t < 1.0 { scene_picture(m, mut v, "under", m.leaving, w, h, 1.0) }
@@ -35,9 +42,9 @@ priv fn program_picture(m: Model, mut v: ui.View<Msg>, w: f32, h: f32) {
     }
 }
 
-/// The largest 16:9 picture that fits, filling the pane when it's within a few points of it.
-priv fn snug(w: f32, h: f32) -> (f32, f32) {
-    let (pw, ph) = fit_picture(w, h)
+/// The largest `aw:ah` picture that fits, filling the pane when it's within a few points of it.
+priv fn snug_for(w: f32, h: f32, aw: f32, ah: f32) -> (f32, f32) {
+    let (pw, ph) = fit_aspect(w, h, aw, ah)
     (if w - pw < 8.0 { w } else { pw }, if h - ph < 8.0 { h } else { ph })
 }
 
@@ -47,26 +54,94 @@ priv fn monitor(m: Model, mut v: ui.View<Msg>, p: Pal, d: Dock, w: f32, h: f32) 
     v.stack("monitor", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
         monitor_well(m, mut v, p, d, w, h)
         // Nothing in it has a fill, so the picture behind the window shows through all but its lines.
-        if m.canvas_dock() is .Some(at) && at == d { canvas_layer(m, mut v, w, h) }
+        if m.canvas_dock() is .Some(at) && at == d { canvas_layer(m, mut v, w, h) } else { stage_monitor_layer(m, mut v, d, w, h) }
     }
 }
 
+priv fn extra_canvas_bar(mut v: ui.View<Msg>, p: Pal, extras: [FrameCanvas], active: str, active_name: str, w: f32) {
+    let bar = v.style(ui.Style { bg: .Some(p.bar), clip_children: true })
+    let need = 16.0f32
+    for i in 0..extras.len {
+        need += v.measure_text(extras[i].name, small_strong()).ceil() + 18.0
+        if i + 1 < extras.len { need += 4.0 }
+    }
+    v.row("canvas-bar", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: FRAME_EXTRA_BAR }, align: .Center, gap: 4.0, pad: ui.Insets.xy(8.0, 0.0), style: bar }) { mut v =>
+        if need <= w {
+            for i in 0..extras.len {
+                let c = extras[i]
+                chip(mut v, p, "c$i", c.name, c.id == active, .FrameX(.Canvas(c.id.clone())))
+            }
+        } else {
+            let pw = std.num.clamp(w - 16.0, 64.0, 220.0)
+            let g = glow(mut v, v.scope_id().child("pick"), "hot-pick")
+            let st = v.style(ui.Style { radius: 4.0, bg: .Some(ui.Color.mix_srgb(p.control, p.control_hot, g)) })
+            v.row("pick", ui.Box { w: .Fixed { pt: pw }, h: .Fixed { pt: 22.0 }, align: .Center, gap: 6.0, pad: ui.Insets { left: 8.0, right: 6.0 }, style: st }) { mut v =>
+                one_line(mut v, "t", active_name, std.num.max(pw - 30.0, 20.0), small_strong(), p.ink)
+                icon(mut v, "more", .UpDown, 10.0, p.dim)
+            }
+            opens(mut v, "framex:canvas")
+        }
+    }
+    hairline(mut v, "canvas-line", p.line)
+}
+
 priv fn monitor_well(m: Model, mut v: ui.View<Msg>, p: Pal, d: Dock, w: f32, h: f32) {
+    if stage_monitor_well(m, mut v, p, d, w, h) { return }
     let well = v.style(ui.Style { bg: .Some(p.well) })
+    if d is .Vertical && !m.offline() {
+        let extras = frame_extra_canvases(m)
+        let cur = frame_active_extra(m)
+        let has_bar = extras.len() > 1 && h > FRAME_EXTRA_BAR + 20.0
+        let vh = if has_bar { std.num.max(h - FRAME_EXTRA_BAR - 1.0, 1.0) } else { h }
+        v.col("well", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: well }) { mut v =>
+            if has_bar {
+                let (aid, aname) = if cur is .Some(c) { (c.id.clone(), c.name.clone()) } else { ("", "") }
+                extra_canvas_bar(mut v, p, extras, aid, aname, w)
+            }
+            v.col("stage", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: vh }, align: .Center, justify: .Center }) { mut v =>
+                if cur is .Some(c) {
+                    let (pw, ph) = fit_aspect(w, vh, c.w.to_f32(), c.h.to_f32())
+                    if m.mode is .Demo { program_picture(m, mut v, pw, ph) }
+                    else if m.native { live_picture(mut v, SLOT_VERTICAL, pw, ph) }
+                    else { slot_picture(m, mut v, SLOT_VERTICAL, false, pw, ph) }
+                } else if m.mode is .Demo {
+                    let (pw, ph) = fit_aspect(w, vh, 9.0, 16.0)
+                    program_picture(m, mut v, pw, ph)
+                } else {
+                    say(mut v, "none", "No extra canvas", small(), rgb(ON_VIDEO_DIM))
+                }
+            }
+        }
+        return
+    }
     v.col("well", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .Center, style: well }) { mut v =>
         if m.offline() { if d is .Program { engine_note(m, mut v, w) }; return }
-        if d is .Vertical {
-            let ph = half(std.num.max(std.num.min(h, w * 16.0 / 9.0), 16.0))
-            let pw = half(ph * 9.0 / 16.0)
-            if m.mode is .Demo || !m.native { program_picture(m, mut v, pw, ph) }
-            else if m.has_vertical() { live_picture(mut v, SLOT_VERTICAL, pw, ph) }
-            else { say(mut v, "none", "No vertical canvas", small(), rgb(ON_VIDEO_DIM)) }
-            return
-        }
-        let (pw, ph) = snug(w, h)
-        if m.native { live_picture(mut v, if d is .Preview { SLOT_PREVIEW } else { SLOT_PROGRAM }, pw, ph) }
-        else if d is .Preview { scene_picture(m, mut v, "preview", m.preview, pw, ph, 1.0) } else { program_picture(m, mut v, pw, ph) }
+        let (cw, ch) = canvas_size(m)
+        let (pw, ph) = snug_for(w, h, cw.to_f32(), ch.to_f32())
+        let preview = d is .Preview
+        let slot = if preview { SLOT_PREVIEW } else { SLOT_PROGRAM }
+        if m.native { live_picture(mut v, slot, pw, ph) }
+        else { slot_picture(m, mut v, slot, preview, pw, ph) }
     }
+}
+
+/// An in-window live picture (Linux image host or RPC fallback), or its slate while
+/// waiting for a frame or covered.
+priv fn slot_picture(m: Model, mut v: ui.View<Msg>, slot: u32, preview: bool, w: f32, h: f32) {
+    if !preview && m.covered {
+        covered_slate(mut v, w, h)
+        return
+    }
+    if frame_slot_image(m, slot) is .Some((img, iw, ih)) {
+        let (dw, dh) = fit_aspect(w, h, iw.to_f32(), ih.to_f32())
+        let bg = v.style(ui.Style { bg: .Some(rgb(0x000000u32)), clip_children: true })
+        v.col("img-box", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .Center, style: bg }) { mut v =>
+            v.image("img", ui.Size { w: dw, h: dh }, img)
+        }
+        return
+    }
+    if preview { scene_picture(m, mut v, "preview", m.preview, w, h, 1.0) }
+    else { program_picture(m, mut v, w, h) }
 }
 
 /// A picture the host draws, through a hole.
@@ -84,7 +159,7 @@ priv fn engine_note(m: Model, mut v: ui.View<Msg>, w: f32) {
     let wide = std.num.min(w - 2.0 * PAD, 440.0)
     let down = m.engine is .Down
     v.col("engine", ui.Box { w: .Fixed { pt: wide }, h: .Hug, align: .Center, gap: GAP }) { mut v =>
-        centered(mut v, "title", if down { "Engine offline" } else { "Starting engine…" }, .Fill, heading(), if down { p.ink } else { p.dim })
+        centered(mut v, "title", if down { "Engine offline" } else { "Starting engine\u{2026}" }, .Fill, heading(), if down { p.ink } else { p.dim })
         if !down { return }
         if !m.engine_why.is_empty() { centered(mut v, "why", m.engine_why, .Fill, small(), p.dim) }
         v.spacer("gap", .Fixed { pt: 1.0 }, .Fixed { pt: 2.0 })

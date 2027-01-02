@@ -1,0 +1,487 @@
+namespace isocastd_core
+
+// Cue and hotkey program.screenshot jobs capture the real program frame through
+// the snapshot queue so saved PNGs match program output (including CSS layout,
+// opacity, images, slideshows, media, live capture, browsers, filters, and Cover).
+
+@derive(Copy, std.Eq)
+priv enum SnapSink {
+    Client,
+    Cue,
+    Hotkey,
+}
+
+priv fn has_pending_file_snap(s: Server) -> bool {
+    s.snap_queue.any { j => !(j.sink is .Client) }
+}
+
+priv fn cancel_file_snap(mut s: Server, key: u64) {
+    if key == 0 { return }
+    let before = s.snap_queue.len()
+    s.snap_queue = [j.clone() for j in s.snap_queue if j.request.key != key]
+    if s.snap_queue.len() != before { sync_snap_demand(mut s) }
+}
+
+priv fn file_shot_alive(s: Server, job: SnapJob) -> bool {
+    match job.sink {
+        .Cue => s.shots.any { sh => sh.snap_key == job.request.key },
+        .Hotkey => s.hotkeys.shots.any { sh => sh.snap_key == job.request.key },
+        .Client => false,
+    }
+}
+
+priv fn file_shot_cover_error(sink: SnapSink) -> str {
+    if sink is .Hotkey { "Cover changed during capture; try the screenshot again" }
+    else { "Cover changed during capture" }
+}
+
+priv fn scene_mismatch_reason(setup: isocast.proto.Setup, air: str) -> str {
+    if air.is_empty() { "scene changed during capture" }
+    else { "\"${scene_label(setup, air)}\" is on air" }
+}
+
+priv fn check_remote_shot_caller(s: Server, caller: isocast.proto.Caller, id: str, trigger_method: str, field: str)
+    fails { isocast.proto.RpcError } {
+    if !s.remote.db.is_enabled() {
+        fail isocast.proto.denied("$field: remote access disabled")
+    }
+    let pin = isocast.remote.Fingerprint.parse(id) ?? fail isocast.proto.denied("$field: remote client revoked")
+    let .Some(device) = s.remote.db.get(pin) else {
+        fail isocast.proto.denied("$field: remote client revoked")
+    }
+    if !isocast.remote.Policy.MethodOnly.may_call(device.role, trigger_method) ||
+        !isocast.remote.Policy.MethodOnly.may_call(device.role, "snapshot") {
+        fail isocast.proto.denied("$field: remote client not permitted for $trigger_method and snapshot")
+    }
+    isocast.proto.authorize(caller, trigger_method, .Null)?
+    isocast.proto.authorize(caller, "snapshot", isocast.proto.object([]))?
+}
+
+priv fn hotkey_shot_caller_revoked(s: Server, shot: HotkeyShot) -> str {
+    let snap_params = isocast.proto.object([])
+    match shot.caller {
+        .LocalPerson { .. } => "",
+        .LocalMcp { .. } => {
+            if shot.source is .Focused {
+                if isocast.proto.authorize(shot.caller, "hotkeys_input", .Null) is .Err(e) { return e.message.clone() }
+            }
+            if isocast.proto.authorize(shot.caller, "snapshot", snap_params) is .Err(e) { return e.message.clone() }
+            ""
+        },
+        .RemotePeer { id, .. } => {
+            if (try check_remote_shot_caller(s, shot.caller, id, "hotkeys_input", "program.screenshot")) is .Err(e) {
+                return e.message.clone()
+            }
+            ""
+        },
+        .ObsWebsocket { .. } => {
+            if s.ws.listener == 0 { return "program.screenshot: websocket disabled" }
+            if isocast.proto.authorize(shot.caller, "hotkeys_input", .Null) is .Err(e) { return e.message.clone() }
+            if isocast.proto.authorize(shot.caller, "snapshot", snap_params) is .Err(e) { return e.message.clone() }
+            ""
+        },
+        .Plugin { id, .. } => {
+            let .Some(ext) = live_plugin(s, shot.caller) else { return "plugin $id disabled or removed" }
+            if shot.grant_gen != 0 && ext.grant_gen != shot.grant_gen { return "plugin $id grants changed" }
+            let grants = ext.manifest.permissions.methods
+            if !isocast.library.may_call(grants, "hotkeys_input") || !isocast.library.may_call(grants, "snapshot") {
+                return "program.screenshot: plugin needs grants for hotkeys_input and snapshot"
+            }
+            if ext.recordings != "write" {
+                return "permissions.recordings: plugin $id needs `recordings = \"write\"` for program.screenshot"
+            }
+            ""
+        },
+    }
+}
+
+priv fn authorize_hotkey_shot(s: Server, shot: HotkeyShot)
+    -> (isocast.proto.Caller, str) needs { std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    let revoked = hotkey_shot_caller_revoked(s, shot)
+    if !revoked.is_empty() { fail isocast.proto.denied(revoked) }
+    let (bp, _, _) = validate_hotkey_shot_dest(s, shot.caller, shot.grant_gen, shot.require_shared, shot.path, shot.parent)?
+    if shot.caller is .Plugin { id, .. } {
+        let ext = live_plugin(s, shot.caller) ?? fail isocast.proto.denied("plugin $id disabled or removed")
+        let live = isocast.proto.Caller.Plugin {
+            id: ext.manifest.id.clone(),
+            scopes: ext.manifest.permissions.methods.clone(),
+            limits: isocast.proto.InstallLimits { data_read: ext.manifest.permissions.data_read.clone() },
+        }
+        return (live, bp)
+    }
+    (shot.caller.clone(), bp)
+}
+
+priv fn file_shot_caller_revoked(s: Server, job: SnapJob) -> str {
+    let key = job.request.key
+    match job.sink {
+        .Hotkey => {
+            let .Some(i) = (s.hotkeys.shots.find_index { sh => sh.snap_key == key }) else { return "snapshot: cancelled" }
+            hotkey_shot_caller_revoked(s, s.hotkeys.shots[i])
+        },
+        .Cue => {
+            let .Some(i) = (s.shots.find_index { sh => sh.snap_key == key }) else { return "snapshot: cancelled" }
+            let shot = s.shots[i]
+            let why = caller_revoked_reason(s, shot.caller, shot.grant_gen)
+            if !why.is_empty() { return why }
+            if shot.caller is .RemotePeer { id, .. } {
+                if (try check_remote_shot_caller(s, shot.caller, id, "cue_set", "cues")) is .Err(e) {
+                    return e.message.clone()
+                }
+            } else if shot.caller is .Plugin { id, .. } {
+                let .Some(ext) = live_plugin(s, shot.caller) else { return "plugin $id disabled or removed" }
+                let grants = ext.manifest.permissions.methods
+                if !isocast.library.may_call(grants, "cue_set") || !isocast.library.may_call(grants, "snapshot") {
+                    return "cues: plugin needs a grant for snapshot"
+                }
+            }
+            ""
+        },
+        .Client => "",
+    }
+}
+
+/// Drop pending remote-owned hotkey and cue screenshot rows (for one remote id,
+/// or all remote peers when `remote_id` is empty), regardless of whether the
+/// peer still has an open connection.
+priv fn purge_remote_file_shots(mut s: Server, remote_id: str, reason: str) {
+    let all = remote_id.is_empty()
+    s.hotkeys.shots.retain { sh =>
+        !(sh.caller is .RemotePeer { id, .. } && (all || id == remote_id))
+    }
+    let keep_shots: Vec<Shot> = []
+    for shot in s.shots {
+        if shot.caller is .RemotePeer { id, .. } && (all || id == remote_id) {
+            let _ = s.plan.queue.record_outcome(shot.id, .Failed(reason.clone()))
+            remember_cue(mut s.plan, isocast.proto.object([
+                ("id", isocast.proto.string(shot.id)),
+                ("by", isocast.proto.string(shot.by)),
+                ("outcome", isocast.proto.string("cancelled")),
+                ("why", isocast.proto.string(reason)),
+            ]))
+        } else {
+            keep_shots.push(shot.clone())
+        }
+    }
+    s.shots = keep_shots
+}
+
+priv fn queue_program_shot(mut s: Server, caller: isocast.proto.Caller, sink: SnapSink,
+    cover_epoch: u64, expected_scene: Option<str>) -> u64 needs { Host } {
+    s.snap_next += 1
+    let key = s.snap_next
+    let now = micros()
+    let ms = 8000u64
+    let settle_ms = ms.saturating_sub(500)
+    let peer_key = match caller {
+        .RemotePeer { id, .. } => "remote:$id",
+        .Plugin { id, .. } => "plugin:$id",
+        .ObsWebsocket { id, .. } => "ws:$id",
+        _ => "",
+    }
+    let blocked_text = collect_blocked_text(s, caller)
+    let filter_text = !blocked_text.is_empty() || ((caller is .Plugin { .. }) && !s.ctl.cover.on &&
+        render_setup_raw(s, caller) != render_setup_raw(s, .LocalPerson { by: "local" }))
+    let restricted_caller = caller is .Plugin { .. }
+    let scene = if expected_scene is .Some(want) { want.clone() } else { on_air(s.ctl) }
+    let request = SnapRequest {
+        key,
+        epoch: s.demand.epoch,
+        covered: s.ctl.cover.on,
+        version: s.demand.version,
+        cover_sig: if s.ctl.cover.on { cover_media_sig(s.ctl.setup) } else { "" },
+        scene,
+        source: "",
+        canvas: "",
+        program: true,
+        jpeg: false,
+        width: 8192,
+        after: 0,
+        until: now + ms * 1000,
+        settle: now + settle_ms * 1000,
+        filter_text,
+        blocked_text,
+        restricted_caller,
+        data_read: plugin_data_read(s, caller),
+        expected_scene: expected_scene.clone(),
+    }
+    s.snap_queue.push(SnapJob {
+        client: 0, peer: 0, req_id_json: "", remote: false, peer_key,
+        caller: caller.clone(), cover_epoch, target: "", request, sink,
+    })
+    sync_snap_demand(mut s)
+    key
+}
+
+priv fn fail_file_shot(mut s: Server, job: SnapJob, reason: str, retry_version: bool, skipped: bool) {
+    let key = job.request.key
+    match job.sink {
+        .Cue => {
+            if (s.shots.find_index { sh => sh.snap_key == key }) is .Some(i) {
+                s.shots[i].snap_key = 0
+                let air = on_air(s.ctl)
+                if retry_version && s.shots[i].retries < 2 && air == s.shots[i].scene {
+                    s.shots[i].retries += 1
+                } else if retry_version && air != s.shots[i].scene {
+                    s.shots[i].error = scene_mismatch_reason(s.ctl.setup, air)
+                    s.shots[i].skipped = true
+                } else {
+                    s.shots[i].error = reason.clone()
+                    s.shots[i].skipped = skipped
+                }
+            }
+        },
+        .Hotkey => {
+            if (s.hotkeys.shots.find_index { sh => sh.snap_key == key }) is .Some(i) {
+                s.hotkeys.shots[i].snap_key = 0
+                if retry_version && s.hotkeys.shots[i].retries < 2 {
+                    s.hotkeys.shots[i].retries += 1
+                } else {
+                    s.hotkeys.shots[i].error = reason.clone()
+                }
+            }
+        },
+        .Client => {},
+    }
+}
+
+priv fn deliver_file_shot(mut s: Server, job: SnapJob, move reply: SnapReply) needs { Host } {
+    if !snapshot_valid(s, job) || reply.epoch != s.demand.epoch {
+        fail_file_shot(mut s, job, file_shot_cover_error(job.sink), false, false)
+        return
+    }
+    let revoked = file_shot_caller_revoked(s, job)
+    if !revoked.is_empty() {
+        fail_file_shot(mut s, job, scrub(s, revoked), false, false)
+        return
+    }
+    if job.request.expected_scene is .Some(want) {
+        let air = on_air(s.ctl)
+        if air != want {
+            fail_file_shot(mut s, job, scene_mismatch_reason(s.ctl.setup, air), false, true)
+            return
+        }
+        if reply.error == "snapshot: scene changed during capture" || (reply.error.is_empty() && reply.scene != want) {
+            fail_file_shot(mut s, job, scene_mismatch_reason(s.ctl.setup, reply.scene), false, true)
+            return
+        }
+    }
+    if !snapshot_version_ok(s, job) {
+        fail_file_shot(mut s, job, "snapshot: setup changed during capture", true, false)
+        return
+    }
+    if micros() >= job.request.until {
+        fail_file_shot(mut s, job, "snapshot: timed out waiting for a frame", false, false)
+        return
+    }
+    if !reply.error.is_empty() {
+        fail_file_shot(mut s, job, scrub(s, reply.error), false, false)
+        return
+    }
+    if reply.png_base64.is_empty() {
+        fail_file_shot(mut s, job, "snapshot: empty image", false, false)
+        return
+    }
+    let key = job.request.key
+    match job.sink {
+        .Cue => {
+            if (s.shots.find_index { sh => sh.snap_key == key }) is .Some(i) {
+                s.shots[i].snap_key = 0
+                s.shots[i].image = move reply.png_base64
+            }
+        },
+        .Hotkey => {
+            if (s.hotkeys.shots.find_index { sh => sh.snap_key == key }) is .Some(i) {
+                s.hotkeys.shots[i].snap_key = 0
+                s.hotkeys.shots[i].image = move reply.png_base64
+            }
+        },
+        .Client => {},
+    }
+}
+
+priv fn encode_file_snapshot(bus: SnapBus, work: SnapWork) -> str
+    needs { Host, compositor.Compositor, Surfaces, typeset.Typeset } fails { isocast.proto.RpcError } {
+    let pic = work.image
+    let pixels = {
+        defer release_snapshot(pic)
+        if !(bus.cover_frames.with_mutex { mut slot => slot.encoding == pic.key }) { fail isocast.proto.invalid("snapshot: cancelled") }
+        read_snapshot(work) catch { e => fail isocast.proto.invalid(e.message) }
+    }
+    if !(bus.cover_frames.with_mutex { mut slot => slot.encoding == pic.key }) { fail isocast.proto.invalid("snapshot: cancelled") }
+    let bytes = Vec.zeroed_u8(33554432u64)
+    let n = Host.png(pixels, pic.width, pic.height, false, mut bytes)
+    if n == 0 { fail isocast.proto.invalid("snapshot: image exceeds reply limit") }
+    std.text.from_utf8_slice(bytes[0..n]) ?? fail isocast.proto.invalid("snapshot: invalid image encoding")
+}
+
+test "cue and hotkey program shots enforce Cover, expected scene, remote authority, and cancellation" {
+    let sim = std.sync.Shared.new_mutex(SimHostState {})
+    defer std.sync.Shared.release_mutex(move sim)
+    provide { std.sys.MemFs, mediaio.Sim, SimHost(move sim.share()), Surfaces.Disabled, reactor.Reactor.Disabled, ipc.Shm.Disabled, Worker.Disabled, secrets.Secrets.Memory, srt.Associations.Disabled } {
+        std.sys.Fs.make_dir_all("/book")?
+        std.sys.Fs.make_dir_all("/takes")?
+        atomic("/takes/.dir", "")?
+        let s = hotkeys_test_server(r##"{
+            "version": 1, "name": "FileShot",
+            "canvas": {"width": 320, "height": 180, "fps": 20},
+            "sources": [{"id": "bg", "kind": "color", "color": "#112233"}],
+            "scenes": [
+                {"id": "main", "name": "Main", "items": [{"source": "bg"}]},
+                {"id": "other", "name": "Other", "items": [{"source": "bg"}]}
+            ],
+            "recording": {"folder": "/takes", "program": {"encoder": {"codec": "h264"}}}
+        }"##)?
+        s.book.roots.set(["/takes"])?
+        note_recording_root(mut s, "/takes")
+
+        // Enqueue a cue screenshot; process_shots submits a program SnapJob pinned to its scene.
+        s.shots.push(Shot {
+            id: "c1", by: "ctl", path: "/takes/cue.png", epoch: s.ctl.cover.epoch,
+            scene: "main", covered: s.ctl.cover.on, demand_epoch: s.demand.epoch,
+            caller: .LocalPerson { by: "ctl" }, parent: "/takes",
+        })
+        process_shots(mut s)?
+        assert s.shots.len() == 1 && s.shots[0].snap_key != 0
+        assert s.snap_queue.len() == 1 && s.snap_queue[0].sink is .Cue && s.snap_queue[0].request.program
+        assert s.snap_queue[0].request.expected_scene == .Some("main")
+        assert (s.demand.watching & SNAP_ONLY) != 0 && s.demand.running
+
+        // Delivering a matching PNG for the expected scene writes it on the next pass.
+        let job = s.snap_queue.try_remove(0) ?? fail fault("missing job")
+        deliver_file_shot(mut s, job, SnapReply { key: job.request.key, epoch: s.demand.epoch, scene: "main", png_base64: "iVBORw0KGgo=" })
+        sync_snap_demand(mut s)
+        process_shots(mut s)?
+        assert s.shots.is_empty() && !s.demand.running
+        assert sim.with_mutex { mut st => st.saved_pngs.len() == 1 && st.saved_pngs[0].0 == "/takes/cue.png" }
+
+        // Scene mismatch before enqueue skips without submitting or writing.
+        s.shots.push(Shot {
+            id: "c-moved", by: "ctl", path: "/takes/moved.png", epoch: s.ctl.cover.epoch,
+            scene: "main", covered: s.ctl.cover.on, demand_epoch: s.demand.epoch,
+            caller: .LocalPerson { by: "ctl" }, parent: "/takes",
+        })
+        s.ctl.scene = "other"
+        process_shots(mut s)?
+        assert s.shots.is_empty() && s.snap_queue.is_empty()
+        let last = s.plan.recent[s.plan.recent.len() - 1]
+        assert isocast.proto.text(last, "id", "") == "c-moved"
+        assert isocast.proto.text(last, "outcome", "") == "skipped"
+        assert isocast.proto.text(last, "why", "").contains("Other")
+
+        // Delivering a frame tagged with a different scene is rejected without retrying,
+        // and a setup-version bump concurrent with a scene change does not retry.
+        s.ctl.scene = "main"
+        s.shots.push(Shot {
+            id: "c-wrong-frame", by: "ctl", path: "/takes/wrong.png", epoch: s.ctl.cover.epoch,
+            scene: "main", covered: s.ctl.cover.on, demand_epoch: s.demand.epoch,
+            caller: .LocalPerson { by: "ctl" }, parent: "/takes",
+        })
+        process_shots(mut s)?
+        let wf_job = s.snap_queue.try_remove(0) ?? fail fault("missing wf job")
+        deliver_file_shot(mut s, wf_job, SnapReply { key: wf_job.request.key, epoch: s.demand.epoch, scene: "other", png_base64: "iVBORw0KGgo=" })
+        process_shots(mut s)?
+        assert s.shots.is_empty()
+        assert isocast.proto.text(s.plan.recent[s.plan.recent.len() - 1], "outcome", "") == "skipped"
+
+        s.shots.push(Shot {
+            id: "c-retry-moved", by: "ctl", path: "/takes/retry.png", epoch: s.ctl.cover.epoch,
+            scene: "main", covered: s.ctl.cover.on, demand_epoch: s.demand.epoch,
+            caller: .LocalPerson { by: "ctl" }, parent: "/takes",
+        })
+        process_shots(mut s)?
+        let rm_job = s.snap_queue.try_remove(0) ?? fail fault("missing rm job")
+        s.demand.version += 1
+        s.ctl.scene = "other"
+        fail_file_shot(mut s, rm_job, "snapshot: setup changed during capture", true, false)
+        assert s.shots[0].retries == 0 && s.shots[0].skipped
+        process_shots(mut s)?
+        assert s.shots.is_empty()
+        s.ctl.scene = "main"
+        sync_snap_demand(mut s)
+
+        // cue_cancel cancels both a single pending shot and all remaining shots (including in-flight jobs).
+        s.shots.push(Shot {
+            id: "c-q1", by: "ctl", path: "/takes/q1.png", epoch: s.ctl.cover.epoch,
+            scene: "main", covered: s.ctl.cover.on, demand_epoch: s.demand.epoch,
+            caller: .LocalPerson { by: "ctl" }, parent: "/takes",
+        })
+        s.shots.push(Shot {
+            id: "c-q2", by: "ctl", path: "/takes/q2.png", epoch: s.ctl.cover.epoch,
+            scene: "main", covered: s.ctl.cover.on, demand_epoch: s.demand.epoch,
+            caller: .LocalPerson { by: "ctl" }, parent: "/takes",
+        })
+        process_shots(mut s)?
+        assert s.shots.len() == 2 && s.shots[0].snap_key != 0 && s.shots[1].snap_key == 0 && s.snap_queue.len() == 1
+        let out = isocast.control.Outcome { reply: .Immediate("") }
+        let local = isocast.proto.Caller.LocalPerson { by: "ctl" }
+        let _ = cue_rpc(mut s, mut out, local, "cue_cancel", isocast.proto.parse_json(r#"{"id":"c-q1"}"#)?)?
+        assert s.shots.len() == 1 && s.shots[0].id == "c-q2" && s.snap_queue.is_empty() && !s.demand.running
+        let _ = cue_rpc(mut s, mut out, local, "cue_cancel", isocast.proto.parse_json(r#"{"all":true}"#)?)?
+        assert s.shots.is_empty() && s.snap_queue.is_empty()
+        assert isocast.proto.text(s.plan.recent[s.plan.recent.len() - 1], "outcome", "") == "cancelled"
+
+        // Disconnected remote admin's hotkey shot and file job are purged on drop_all_remote_identities,
+        // and remote permission is rechecked before capture and before publication.
+        s.remote.db.enable("127.0.0.1", false)?
+        let admin_pin = isocast.remote.Fingerprint.from_bytes([9u8; 32])
+        s.remote.db.add(admin_pin, "Admin", .Admin)?
+        let remote_admin = isocast.proto.Caller.RemotePeer { id: admin_pin.hex(), name: "Admin", can_apply: true }
+        s.hotkeys.shots.push(HotkeyShot {
+            binding: "shot", source: .Focused, path: "/takes/rem1.png", parent: "/takes",
+            cover_epoch: s.ctl.cover.epoch, covered: s.ctl.cover.on, demand_epoch: s.demand.epoch,
+            caller: remote_admin.clone(), grant_gen: 0,
+        })
+        process_hotkey_shots(mut s)
+        assert s.hotkeys.shots.len() == 1 && s.snap_queue.len() == 1
+        // No open remote connection in s.clients: listener shutdown must still purge both.
+        drop_all_remote_identities(mut s)
+        assert s.hotkeys.shots.is_empty() && s.snap_queue.is_empty() && !s.demand.running
+
+        // Even without a purge call, disabling remote access blocks both enqueue and write.
+        let pairing = isocast.remote.Pairing.new()
+        s.remote.db.disable(mut pairing)
+        pairing.close()
+        s.hotkeys.shots.push(HotkeyShot {
+            binding: "shot", source: .Focused, path: "/takes/rem2.png", parent: "/takes",
+            cover_epoch: s.ctl.cover.epoch, covered: s.ctl.cover.on, demand_epoch: s.demand.epoch,
+            caller: remote_admin.clone(), grant_gen: 0,
+        })
+        s.hotkeys.shots.push(HotkeyShot {
+            binding: "shot", source: .Focused, path: "/takes/rem3.png", parent: "/takes",
+            cover_epoch: s.ctl.cover.epoch, covered: s.ctl.cover.on, demand_epoch: s.demand.epoch,
+            caller: remote_admin.clone(), grant_gen: 0, image: "iVBORw0KGgo=",
+        })
+        process_hotkey_shots(mut s)
+        assert s.hotkeys.shots.is_empty() && s.snap_queue.is_empty()
+        assert sim.with_mutex { mut st => st.saved_pngs.len() == 1 }
+
+        // A role without hotkeys_input (Operator) is also refused before capture and write.
+        s.remote.db.enable("127.0.0.1", false)?
+        s.remote.db.set_role(admin_pin, .Operator)?
+        s.hotkeys.shots.push(HotkeyShot {
+            binding: "shot", source: .Focused, path: "/takes/rem4.png", parent: "/takes",
+            cover_epoch: s.ctl.cover.epoch, covered: s.ctl.cover.on, demand_epoch: s.demand.epoch,
+            caller: remote_admin, grant_gen: 0, image: "iVBORw0KGgo=",
+        })
+        process_hotkey_shots(mut s)
+        assert s.hotkeys.shots.is_empty()
+        assert sim.with_mutex { mut st => st.saved_pngs.len() == 1 }
+
+        // A Cover change while a hotkey shot is in flight rejects delivery and writes nothing.
+        s.hotkeys.shots.push(HotkeyShot {
+            binding: "shot", source: .Focused, path: "/takes/hk.png", parent: "/takes",
+            cover_epoch: s.ctl.cover.epoch, covered: s.ctl.cover.on, demand_epoch: s.demand.epoch,
+            caller: .LocalPerson { by: "ctl" }, grant_gen: 0,
+        })
+        process_hotkey_shots(mut s)
+        assert s.hotkeys.shots.len() == 1 && s.hotkeys.shots[0].snap_key != 0 && s.snap_queue.len() == 1
+        let hk_job = s.snap_queue.try_remove(0) ?? fail fault("missing hk job")
+        s.ctl.cover.epoch += 1
+        s.demand.epoch += 1
+        deliver_file_shot(mut s, hk_job, SnapReply { key: hk_job.request.key, epoch: hk_job.request.epoch, scene: "main", png_base64: "iVBORw0KGgo=" })
+        process_hotkey_shots(mut s)
+        assert s.hotkeys.shots.is_empty()
+        assert sim.with_mutex { mut st => st.saved_pngs.len() == 1 }
+    }
+}

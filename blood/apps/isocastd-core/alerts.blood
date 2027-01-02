@@ -12,12 +12,17 @@ priv fn program_watch(mut s: Server, measured: bool, audible: bool) needs { Host
     let alarm = s.quiet_from != 0 && now.saturating_sub(s.quiet_from)/1000 >= limit
     if alarm == s.silent { return }
     s.silent = alarm
-    alert(mut s, "silent_program", "program", alarm, now)
+    let since = if alarm { s.silent_since = now; now } else { let was = if s.silent_since > 0 { s.silent_since } else { now }; s.silent_since = 0; was }
+    alert(mut s, "silent_program", "program", alarm, since)
 }
 
-priv fn alert(mut s: Server, kind: str, source: str, alarm: bool, now: u64) {
-    let event = isocast.proto.object([("kind", isocast.proto.string(kind)), ("source", isocast.proto.string(source)),
-        ("state", isocast.proto.string(if alarm { "raised" } else { "cleared" })), ("at", isocast.proto.string(isocast.proto.timestamp(now)))])
+priv fn alert_event(kind: str, source: str, alarm: bool, since_ms: u64) -> std.json.Value {
+    isocast.proto.object([("kind", isocast.proto.string(kind)), ("source", isocast.proto.string(source)),
+        ("state", isocast.proto.string(if alarm { "raised" } else { "cleared" })), ("since", isocast.proto.string(isocast.proto.timestamp(since_ms)))])
+}
+
+priv fn alert(mut s: Server, kind: str, source: str, alarm: bool, since_ms: u64) {
+    let event = alert_event(kind, source, alarm, since_ms)
     if alarm && s.ctl.show.take() is .Some(show) {
         if show.alerts.len() < isocast.control.MAX_SHOW_ALERTS {
             show.alerts.push(isocast.proto.object([("kind", isocast.proto.string("audio_alert")), ("data", event.clone())]))
@@ -39,7 +44,7 @@ priv fn watching_audio(s: Server) -> bool {
 }
 
 priv struct MicWatch {
-    id: str, kind: str = "", since: u64 = 0, last: u64 = 0,
+    id: str, kind: str = "", since: u64 = 0, raised_at: u64 = 0, last: u64 = 0,
     low: f32 = 1.0, high: f32 = 0.0, hits: u32 = 0, muted: bool = false,
 }
 
@@ -87,25 +92,39 @@ priv fn mic_watch(mut s: Server, measured: bool) needs { Host } {
             if !mic_kind(src.kind) || !ctl.active || (eff_muted && (!muted_watch || suppress_muted)) || (measured && !m.present) { continue }
             let i = s.microphones.find_index { w => w.id == src.id && w.muted == eff_muted }
             let w = if i is .Some(k) { s.microphones[k].clone() } else { MicWatch { id: src.id.clone(), muted: eff_muted, since: now } }
-            if measured { w.kind = mic_alarm(mut w, m, eff_muted, now, timeout) }
+            if measured {
+                let prev = w.kind.clone()
+                w.kind = mic_alarm(mut w, m, eff_muted, now, timeout)
+                if w.kind.is_empty() { w.raised_at = 0 }
+                else if w.kind != prev || w.raised_at == 0 { w.raised_at = now }
+            }
             next.push(w)
         }
     }
     let prior = std.mem.replace(mut s.microphones, next.clone())
     for w in prior {
-        if !w.kind.is_empty() && !(next.any { n => n.id == w.id && n.kind == w.kind }) { alert(mut s, w.kind, w.id, false, now) }
+        if !w.kind.is_empty() && !(next.any { n => n.id == w.id && n.kind == w.kind }) {
+            alert(mut s, w.kind, w.id, false, if w.raised_at > 0 { w.raised_at } else { now })
+        }
     }
     for w in next {
-        if !w.kind.is_empty() && !(prior.any { n => n.id == w.id && n.kind == w.kind }) { alert(mut s, w.kind, w.id, true, now) }
+        if !w.kind.is_empty() && !(prior.any { n => n.id == w.id && n.kind == w.kind }) {
+            alert(mut s, w.kind, w.id, true, if w.raised_at > 0 { w.raised_at } else { now })
+        }
     }
+}
+
+priv fn alert_row(kind: str, source: str, since_ms: u64) -> std.json.Value {
+    isocast.proto.object([("kind", isocast.proto.string(kind)), ("source", isocast.proto.string(source)),
+        ("since", isocast.proto.string(isocast.proto.timestamp(since_ms)))])
 }
 
 priv fn audio_status(s: Server, value: std.json.Value) -> std.json.Value {
     let rows: Vec<std.json.Value> = []
-    if s.vst_bypassed { rows.push(isocast.proto.object([("kind", isocast.proto.string("vst3_bypassed")), ("source", isocast.proto.string("program"))])) }
-    if s.silent { rows.push(isocast.proto.object([("kind", isocast.proto.string("silent_program")), ("source", isocast.proto.string("program"))])) }
+    if s.vst_bypassed { rows.push(alert_row("vst3_bypassed", "program", s.vst_since)) }
+    if s.silent { rows.push(alert_row("silent_program", "program", s.silent_since)) }
     for w in s.microphones {
-        if !w.kind.is_empty() { rows.push(isocast.proto.object([("kind", isocast.proto.string(w.kind)), ("source", isocast.proto.string(w.id))])) }
+        if !w.kind.is_empty() { rows.push(alert_row(w.kind, w.id, w.raised_at)) }
     }
     if rows.is_empty() { return value.clone() }
     assigned(value, "audio_alerts", isocast.proto.array(rows))
@@ -121,4 +140,8 @@ test "microphone alarms distinguish actual silence, steady noise, and a varying 
     for i in 0u64..5 { assert mic_alarm(mut w, signal, true, 1200+i*200, 1).is_empty() }
     assert mic_alarm(mut w, Level { rms: 0.1, ..signal }, true, 2200, 1) == "talking_while_muted"
     assert mic_alarm(mut w, silent, true, 3300, 1).is_empty()
+    let ev = alert_event("silent_program", "program", true, 1700000000000u64)
+    assert isocast.proto.text(ev, "since", "") == isocast.proto.timestamp(1700000000000u64)
+    assert isocast.proto.get(ev, "at").is_null()
+    assert isocast.proto.text(alert_row("dead_mic", "voice", 1700000000000u64), "since", "") == isocast.proto.timestamp(1700000000000u64)
 }
