@@ -274,7 +274,7 @@ pub fn fix_patch(m: Model, f: isocast.advisor.Fix) -> Option<std.json.Value> {
 
 /// A daemon line: a reply to one of our calls, or a `watch` event.
 pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
-    let v = isocast.proto.parse_json(text) catch { isocast.proto.RpcError { message, .. } => { m.note = "The engine sent something unreadable: $message"; return } }
+    let v = isocast.proto.parse_json(text) catch { isocast.proto.RpcError { .. } => { board_brief_note(mut m, "Couldn't read engine reply"); return } }
     if isocast.proto.text(v, "method", "") == "event" { on_event(mut m, mut out, isocast.proto.get(v, "params")); return }
     let id = isocast.proto.number(v, "id", 0)
     let .Some(i) = m.pending.find_index { p => p.id == id } else { return }
@@ -328,16 +328,10 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
             if method is "init_setup" | "template_apply" | "library_import_obs" | "apply" { return }
         }
         let quit_stop = m.leaving_app is .Stopping && (method is "stop" | "request_stop" | "stream_stop")
-        if !quit_stop && m.sheet is .Settings { m.set.failed = said; return }
-        if !quit_stop && m.sheet is .Takes | .AddSource | .History { m.ed.failed = if m.sheet is .History { restore_refused(said) } else { said }; if m.sheet is .Takes | .AddSource { return } }
-        let failed = if method == "cover" { if m.cover_want { "Can't cover the program" } else { "Can't uncover the program" } } else { failure(method) }
-        if !failed.is_empty() {
-            // Said until it's seen to: nobody should find out later that it isn't recording.
-            m.problem = "$failed: ${why.replace("$method: ", "")}"
-            if m.leaving_app is .Stopping { m.leaving_app = .Asking }
-            return
-        }
-        if !dropped_full { m.note = if missing { "This engine has no ${method.replace("_", " ")} yet" } else if why.starts_with("$method:") { why } else { "$method: $why" } }
+        let show_stop = method is "start" | "stream_start" | "cover"
+        if !quit_stop && !show_stop && m.sheet is .Settings { m.set.failed = said; return }
+        if !quit_stop && !show_stop && m.sheet is .Takes | .AddSource | .History { m.ed.failed = if m.sheet is .History { restore_refused(said) } else { said }; if m.sheet is .Takes | .AddSource { return } }
+        board_rpc_failed(mut m, method, err, missing, dropped_full)
         return
     }
     let result = isocast.proto.get(v, "result")
@@ -403,6 +397,8 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
             }
             apply_status(mut m, result)
             m.status_raw = result.clone()
+            board_tidy(mut m)
+            board_flush_prefs(mut m, mut out)
             read_zoom(mut m, id, result)
             watch_show(mut m, mut out)
             handoff_on_status(mut m, mut out)
@@ -633,14 +629,6 @@ pub fn chat_event(p: std.json.Value) -> Option<chat.Event> {
 
 priv fn changes_show(method: str) -> bool { method is "start" | "stop" | "request_stop" | "pause" | "resume" | "switch_scene" | "preview" | "clear_preview" | "take" | "cover" | "stream_start" | "stream_stop" }
 
-/// What didn't happen, for the calls whose failure stays on screen.
-priv fn failure(method: str) -> str {
-    match method {
-        "start" => "Can't start recording", "stop" | "request_stop" => "Can't stop recording", "pause" => "Can't pause recording", "resume" => "Can't resume recording"
-        "stream_start" => "Can't go live", "stream_stop" => "Can't end the stream", _ => ""
-    }
-}
-
 /// How long a recording or a stream has run, when it says.
 priv fn told_ms(row: std.json.Value) -> Option<u64> {
     if isocast.proto.get(row, "elapsed_seconds").as_f64() is .Some(s) { .Some(std.num.max(s * 1000.0, 0.0).to_u64()) } else { .None }
@@ -794,7 +782,7 @@ priv fn find_cut(mut m: Model, v: std.json.Value) {
 pub fn cut_seen(mut m: Model) { m.cut = Cut { told: m.cut.told.clone(), ..Cut {} } }
 
 /// What was cut off, if anything still has to be said about it.
-pub fn Model.cut_off(m: Model) -> str {
+priv fn Model.cut_off(m: Model) -> str {
     let c = m.cut
     let takes = if c.takes == 1 { "recording" } else { "${c.takes} recordings" }
     if c.streams > 0 { if c.takes == 0 { "The stream was cut off" } else { "The stream and ${if c.takes == 1 { "a $takes" } else { takes }} were cut off" } }
@@ -950,7 +938,7 @@ test "live mode turns actions into daemon calls and replies into state" {
     let _ = update(mut m, .Reply("{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"scene\"}}"))
     assert m.pending.len() == 1
     let _ = update(mut m, .Reply("not json"))
-    assert m.note.starts_with("The engine sent something unreadable")
+    assert m.note == "Couldn't read engine reply"
 }
 
 test "Starting and Stopping last until the engine says otherwise, and the clock follows its recording" {
@@ -1011,7 +999,7 @@ test "a start or stop that fails puts things back and says why until it's seen t
     m.now_ms = 1000
     let _ = update(mut m, .Record)
     let _ = update(mut m, .Reply("{\"id\":1,\"error\":{\"code\":-32000,\"message\":\"start: the disk is full\"}}"))
-    assert m.rec is .Idle && m.problem == "Can't start recording: the disk is full"
+    assert m.rec is .Idle && m.problem == "Couldn't start recording \u{00b7} disk full"
     m.now_ms += 2 * NOTE_MS
     let _ = update(mut m, .Clock)
     assert !m.problem.is_empty()
@@ -1021,7 +1009,7 @@ test "a start or stop that fails puts things back and says why until it's seen t
     assert m.stream is .Connecting
     let id = m.pending[m.pending.len() - 1].id
     let _ = update(mut m, .Reply("{\"id\":$id,\"error\":{\"code\":-32000,\"message\":\"no stream key\"}}"))
-    assert m.stream is .Offline && m.problem == "Can't go live: no stream key"
+    assert m.stream is .Offline && m.problem == "Couldn't start stream \u{00b7} add a stream key"
     // The next try clears it.
     let _ = update(mut m, .GoLive)
     assert m.problem.is_empty()
@@ -1033,7 +1021,7 @@ test "a start or stop that fails puts things back and says why until it's seen t
     let _ = update(mut m, .Reply("{\"id\":$stop,\"error\":{\"code\":-32000,\"message\":\"stop: busy\"}}"))
     let ask = m.pending[0].id
     let _ = update(mut m, .Reply("{\"id\":$ask,\"result\":{\"state\":\"recording\",\"live\":{\"elapsed_seconds\":4}}}"))
-    assert m.rec is .Recording && m.problem == "Can't stop recording: busy"
+    assert m.rec is .Recording && m.problem == "Can't stop recording"
 }
 
 test "a recording waits for the edits made before it, and goes ahead when one of them fails" {
@@ -1048,7 +1036,7 @@ test "a recording waits for the edits made before it, and goes ahead when one of
     assert call_of(second, "apply") && !call_of(second, "start")
     let next = m.pending[m.pending.len() - 1].id
     let then = update(mut m, .Reply("{\"id\":$next,\"error\":{\"code\":-32000,\"message\":\"apply: no such source\"}}"))
-    assert call_of(then, "start") && m.rec is .Starting && m.note == "apply: no such source"
+    assert call_of(then, "start") && m.rec is .Starting && m.note == "Couldn't save change"
     // Called off before it went out, it never does.
     let n = demo()
     n.mode = .Live
@@ -1137,10 +1125,7 @@ test "what an engine left cut off is said once, until it's seen to, and leads to
         crash.cut.takes = 1
         settle(mut w, crash, mut sh)
         let bar = ui.key("app").child("main").child("status").child("note")
-        assert w.rect_of(bar.child("cut")).is_some() && w.rect_of(bar.child("takes")).is_none() && w.rect_of(bar.child("seen")).is_some()
-        crash.caps = ["list_projects"]
-        redraw(mut w, crash, mut sh)
-        assert w.rect_of(bar.child("takes")).is_some()
+        assert w.rect_of(bar.child("cut")).is_none() && board_alert_line(crash).is_none()
     }
 }
 
@@ -1182,7 +1167,7 @@ test "live edits carry the revision, Take sends a transition object, and missing
     }
     let id = m.next_id - 1
     let _ = update(mut m, .Reply("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"method: expected one of hello\"}}"))
-    assert m.note == "This engine has no cue cancel yet"
+    assert m.note == "Not supported by this engine"
 }
 
 test "chat records from watch events land in the hub, pins and deletes included" {

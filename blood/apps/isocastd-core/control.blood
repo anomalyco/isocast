@@ -24,7 +24,7 @@ priv struct Server {
     pick: Option<isocast.proto.Request> = .None,
     accounts: Accounts = Accounts {}, auto_srt: bool = false,
     inputs: Vec<(str, u32)> = [], source_sizes: std.BTreeMap<str, (u32, u32)> = std.BTreeMap.new<str, (u32, u32)>(), source_sigs: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>(), exclusions: Vec<(str, str)> = [],
-    vst_bypassed: bool = false, vst_since: u64 = 0, dirty: bool = false, setup_retry: u64 = 0, progress_at: u64 = 0, idle_until: u64 = 0,
+    vst_bypassed: bool = false, vst_since: u64 = 0, alerts: AlertState = AlertState {}, dirty: bool = false, setup_retry: u64 = 0, progress_at: u64 = 0, idle_until: u64 = 0,
     dns: BrowserDns = BrowserDns {},
     page_files: Vec<BrowserFile> = [], page_files_dirty: bool = false,
     binding_grants: Vec<BindingGrant> = [], binding_grants_dirty: bool = false, binding_grants_loaded: bool = false,
@@ -159,8 +159,7 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
                 s.engine_retry_at = 0
                 s.engine_retry_step = 0
                 s.engine_warned = ""
-                s.vst_bypassed = false
-                s.vst_since = 0
+                clear_vst_bypass(mut s)
                 s.levels = [Level {}; 32]
                 let filters = excluded_apps(s.ctl.setup)
                 if filters != s.exclusions {
@@ -217,6 +216,7 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
                 // published its first recoverable audio/video fragment.
                 if out.reply is .Immediate(reply) { s.starting = .Some((client, reply.clone())); s.starting_split = false }
                 s.low_space = false
+                note_rec_start(mut s)
                 s.progress_at = Host.wall()
                 s.cover_edges.clear()
                 s.demand.record = true
@@ -494,6 +494,7 @@ priv fn finished(mut s: Server, split: bool, frames: u64, counts: [Counts; 18], 
         if row.state == "ended_early" { row.end_slot_exclusive = std.num.max(frames, row.first_lost_slot+1) }
         report.incidents.push(row)
     }
+    finish_rec_reason(mut s, split, reason, mut report)
     answer_start(mut s, reason.is_empty() && frames > 0, reason)
     s.committed = 0
     s.demand.split_at = 0
@@ -534,6 +535,7 @@ priv fn message(mut s: Server, msg: Notice)
             if s.ctl.session.take() is .Some(current) {
                 if current.manifest.take_index == take {
                     s.demand.record = false
+                    note_disk_limit(mut s, space)
                     let _ = isocast.proto.push_manifest_warning(mut current.manifest, if space { "Recording stopped early: free space limit" }
                         else { "Recording stopped early: storage cannot keep up" })
                 }
@@ -620,14 +622,7 @@ priv fn message(mut s: Server, msg: Notice)
             if changed { emit_governor_changed(mut s) }
         },
         .Warning { bytes, len } => daemon_warning(mut s, std.text.from_utf8_lossy(bytes[0..len])),
-        .VstBypass => {
-            if !s.vst_bypassed { s.vst_since = Host.wall() }
-            s.vst_bypassed = true
-            let out = isocast.control.Outcome { reply: .Immediate("") }
-            isocast.control.emit(s.ctl, mut out, "warning", isocast.proto.object([
-                ("message", isocast.proto.string("VST3 bypassed: helper unavailable, failed or timed out"))]))
-            queue_events(mut s, out.events)
-        },
+        .VstBypass { bytes, len } => note_vst_bypass(mut s, std.text.from_utf8_lossy(bytes[0..len])),
         .Warn { bytes, len } => {
             let text = std.text.from_utf8_lossy(bytes[0..len])
             let out = isocast.control.Outcome { reply: .Immediate("") }
@@ -747,6 +742,7 @@ priv fn message(mut s: Server, msg: Notice)
             if !disk {
                 stop_camera(mut s)
                 s.pinned = false
+                note_pipeline_failed(mut s)?
                 s.demand.broadcast = false
                 s.demand.live = false
                 flush_showing(mut s)
@@ -761,6 +757,7 @@ priv fn message(mut s: Server, msg: Notice)
                     queue_events(mut s, out.events)
                 }
             }
+            if had_session { note_rec_failed(mut s, disk) }
             finished(mut s, false, 0, [Counts {}; 18], detail)?
             if !disk { s.demand.running = false }
         },
