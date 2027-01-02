@@ -173,6 +173,33 @@ priv fn run_tool(r: Run, watch: std.sys.SignalWatcher, tool: str, args: Vec<str>
     run_child(watch, tool, command(r, exe(r.kit, tool), args, seconds))?
 }
 
+priv fn run_vaapi_smoke(r: Run, watch: std.sys.SignalWatcher) -> std.sys.Output
+    needs { std.sys.Process, std.sys.Signals, std.sys.Fs } fails { Problem } {
+    if interrupted(watch) { fail .Interrupted }
+    let cmd = command(r, exe(r.kit, "vaapi-smoke"), ["--4k", "--json", "--out", r.dir.clone()], 40)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture,
+        stderr: .Capture, own_group: true, reset_sigpipe: true }) ?? fail .Failed("vaapi-smoke: could not launch")
+    let polls = 0u32
+    loop {
+        if interrupted(watch) { std.sys.IoChild.abort(move child); fail .Interrupted }
+        snapshot_child_maps(r, "vaapi-smoke", "vaapi-maps.txt")
+        let step_ns = if polls < 20 { 10000000u64 } else { 50000000u64 }
+        polls += 1
+        match try child.wait_within(step_ns) {
+            .Ok(.None) => continue,
+            .Ok(.Some(_)) => break,
+            .Err(e) => {
+                std.sys.IoChild.abort(move child)
+                if e.kind is .TimedOut { fail .Failed("vaapi-smoke: timed out") }
+                fail .Failed("vaapi-smoke: could not wait for child")
+            },
+        }
+    }
+    let out = std.sys.IoChild.close(move child) ?? fail .Failed("vaapi-smoke: output unavailable")
+    if interrupted(watch) { fail .Interrupted }
+    out
+}
+
 priv fn rpc_timeout(method: str) -> u64 {
     match method {
         "hello" => 2,
@@ -186,6 +213,9 @@ priv fn rpc_timeout(method: str) -> u64 {
 }
 
 priv fn rpc(r: Run, watch: std.sys.SignalWatcher, method: str, params: str) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Signals } fails { Problem } {
+    if method is "stop" | "replay_stop" | "stream_stop" | "shutdown" {
+        snapshot_child_maps(r, "isocastd-blood", "maps.txt")
+    }
     let seconds = rpc_timeout(method)
     let out = match try run_tool(r, watch, "isocast-ctl",
         ["--json", "--no-start", "--socket", r.socket.clone(), "call", method.clone(), params.clone()], seconds) {
@@ -258,7 +288,8 @@ priv fn diagnostic(raw: str) -> str {
     for key in ["no compatible encoder", "backpressure", "stalled", "passthrough", "error.disabled",
         "unsupported", "not supported", "not available",
         "permission", "access denied", "invalid", "no such file", "timed out", "timeout", "audio",
-        "disk", "media", "encoder", "failed", "vulkan", "d3d11", "metal", "interrupted", "closed", "error"] {
+        "disk", "media", "encoder", "failed", "vulkan", "d3d11", "metal", "interrupted", "closed", "error",
+        "blood crash", "double free", "corrupted"] {
         if lower.contains(key) { return key.clone() }
     }
     "unclassified"
@@ -620,19 +651,40 @@ priv fn once(r: Run, watch: std.sys.SignalWatcher) -> Verdict
     if r.name == "vaapi" {
         let nodes = std.sys.Fs.list("/dev/dri") ?? fail .Skip("no render node")
         if !(nodes.any { f => f.name.starts_with("renderD") }) { fail .Skip("no render node") }
-        let out = run_tool(r, watch, "vaapi-smoke", ["--4k", "--json", "--out", r.dir.clone()], 40)?
-        let v = std.json.Value.parse(out.stdout) ?? fail .Failed("VA-API probe failed")
-        if text(v, "status") == "unavailable" { fail .Skip("no VA-API encoder") }
+        let out = run_vaapi_smoke(r, watch)?
+        let parsed = try std.json.Value.parse(out.stdout)
+        let .Ok(v) = parsed else {
+            if !out.stderr.is_empty() && out.stderr.len() <= 1048576 {
+                std.sys.Fs.write_atomic(path(r.dir, "vaapi-stderr.log"), std.bytes.of_str(out.stderr).view_of()) ?? ()
+            }
+            if !(out.status is .Code { code: 0 }) {
+                fail .Failed("VA-API probe failed (${exit_label(out.status)})")
+            }
+            fail .Failed("VA-API probe failed")
+        }
+        let drv = format_vaapi_driver(text(v, "driver"))
+        if text(v, "status") == "unavailable" {
+            if text(v, "skip_reason").contains("Intel Gen8") {
+                let tag = if drv.is_empty() { "iHD" } else { drv }
+                fail .Skip("$tag disabled on Gen8 (teardown crash; install i965)")
+            }
+            if !drv.is_empty() { fail .Skip("no VA-API encoder ($drv)") }
+            fail .Skip("no VA-API encoder")
+        }
         if !(out.status is .Code { code: 0 }) || text(v, "status") != "ok" {
             if out.stdout.len() <= 1048576 {
                 std.sys.Fs.write_atomic(path(r.dir, "vaapi.json"), std.bytes.of_str(out.stdout).view_of()) ?? ()
             }
+            if !out.stderr.is_empty() && out.stderr.len() <= 1048576 {
+                std.sys.Fs.write_atomic(path(r.dir, "vaapi-stderr.log"), std.bytes.of_str(out.stderr).view_of()) ?? ()
+            }
             fail .Failed("VA-API encode failed")
         }
         let count = rows(field(v, "results")).len()
+        let drv_part = if drv.is_empty() { "" } else { "; $drv" }
         let timing = format_vaapi_timing(v)
         let suffix = if timing.is_empty() { "" } else { "; $timing" }
-        return ok_verdict("$count profiles$suffix")
+        return ok_verdict("$count profiles$drv_part$suffix")
     }
     let child = launch(r)?
     defer std.sys.IoChild.abort(move child)
