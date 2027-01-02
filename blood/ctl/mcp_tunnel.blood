@@ -1,0 +1,523 @@
+/// Hidden internal subcommand (`isocast --engine=<TARGET> __mcp-tunnel`) used by
+/// sibling `isocast-mcp` on macOS so `isocast` keeps exclusive Keychain ownership
+/// of the client private key. The private key never leaves this process, every
+/// forwarded JSON-RPC line must carry `"by":"mcp"` or `"by":"mcp:*"`, and the
+/// tunnel exits immediately when its parent closes stdin/stdout or dies.
+namespace isocast_ctl
+
+priv const TUNNEL_OUT_BACKPRESSURE: u64 = 262144
+priv const TUNNEL_POLL_SLICE_NS: u64 = 250000000
+
+priv fn tunnel_write_json_line(line: str) -> bool needs { std.os.Libc } {
+    let b = std.bytes.Bytes.with_capacity(line.len() + 1)
+    b.push_str(line)
+    b.push_byte('\n')
+    match write_fd_all(1, b.view_of()) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn tunnel_emit_err(msg: str) -> u8 needs { std.os.Libc } {
+    let out = std.bytes.Bytes.with_capacity(msg.len() + 32)
+    out.push_str("{\"error\":")
+    std.json.push_str(mut out, msg)
+    out.push_str("}\n")
+    let _ = write_fd_all(1, out.view_of())
+    EXIT_ERR
+}
+
+/// Validate one JSON-RPC request line arriving from `isocast-mcp` before
+/// forwarding over mTLS: bounded to 1 MiB, valid JSON object, no duplicate
+/// top-level keys, top-level `"by"` must be `"mcp"` or start with `"mcp:"`,
+/// and the method/params must pass the shared `remote_call_denied` policy.
+priv fn check_mcp_request_line(line: [u8], sip: std.crypto.SipKey) -> bool {
+    if line.len() == 0 || line.len() > isocast.remote_client.MAX_REQUEST_BYTES { return false }
+    let opts = std.json.ParseOptions { max_depth: 128, surrogates: .Reject }
+    let doc = std.json.Doc.parse_bytes_with(line, opts) catch { std.json.Bad { .. } => return false }
+    let root = doc.root()
+    if !root.is_object() { return false }
+    let count = root.len()
+    if count == 0 || count > 64 { return false }
+    let seen = std.SecureMap.with_key_and_capacity<str, u8>(sip, count)
+    let by_ok = false
+    let method = ""
+    let params_raw: [u8] = []
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        let k = f.key_str()
+        if seen.contains_str(k) { return false }
+        if k == "by" {
+            if f.value.as_str() is .Some(v) {
+                by_ok = v == "mcp" || v.starts_with("mcp:")
+            }
+        } else if k == "method" {
+            if f.value.as_str() is .Some(m) { method = m.clone() }
+        } else if k == "params" && !f.value.is_null() {
+            params_raw = f.value.raw_bytes()
+        }
+        seen.insert(move k, 1)
+    }
+    if !by_ok || method.is_empty() { return false }
+    isocast.remote_client.check_remote_call(method, params_raw).is_none()
+}
+
+/// Pull decrypted plaintext already buffered inside `t.tls` up to `TUNNEL_OUT_BACKPRESSURE`.
+/// Returns 0 when TLS has no more buffered plaintext, 1 when stopped at backpressure,
+/// or 2 when the TLS session closed or errored.
+priv fn tunnel_drain_tls_rx(
+    mut tls: tlsx.Conn,
+    mut out_buf: std.bytes.Bytes,
+    out_off: u64,
+    mut scratch: [u8; 16384],
+) -> u8 needs { tlsx.Tls } {
+    while (out_buf.len() - out_off) < TUNNEL_OUT_BACKPRESSURE {
+        let pn = match try tlsx.Tls.read(mut tls, mut scratch) {
+            .Ok(k) => k,
+            .Err(_) => return 2,
+        }
+        if pn == 0 { return 0 }
+        out_buf.push_bytes(scratch[0..pn])
+    }
+    1
+}
+
+priv fn tunnel_drain_wire(mut t: isocast.remote_client.Tunnel, mut wire_tx: std.bytes.Bytes, mut wire_off: u64) -> bool
+    needs { CtlHost }
+{
+    let scratch = [0u8; 16384]
+    loop {
+        while wire_off < wire_tx.len() {
+            let n = std.sys.Net.send_vectored2(t.fd, wire_tx.view_range(wire_off, wire_tx.len()), []) catch {
+                e => {
+                    if e.kind.is_interrupted() { continue }
+                    if e.kind is .WouldBlock { return true }
+                    return false
+                },
+            }
+            if n == 0 { return false }
+            wire_off += n
+        }
+        if wire_tx.len() > 0 {
+            wire_tx.clear()
+            wire_off = 0
+        }
+        let got = tlsx.Tls.take_tx(mut t.tls, mut scratch) ?? return false
+        if got == 0 { return true }
+        wire_tx.push_bytes(scratch[0..got])
+    }
+}
+
+priv fn tunnel_drain_plain(
+    mut t: isocast.remote_client.Tunnel,
+    mut plain_tx: std.bytes.Bytes,
+    mut plain_off: u64,
+    mut wire_tx: std.bytes.Bytes,
+    mut wire_off: u64,
+) -> bool needs { CtlHost } {
+    while plain_off < plain_tx.len() {
+        let end = std.num.min(plain_tx.len(), plain_off + isocast.remote_client.READ_STEP)
+        let n = tlsx.Tls.write(mut t.tls, plain_tx.view_range(plain_off, end)) ?? return false
+        if !tunnel_drain_wire(mut t, mut wire_tx, mut wire_off) { return false }
+        if n == 0 { return true }
+        plain_off += n
+        if wire_off < wire_tx.len() { return true }
+    }
+    if plain_tx.len() > 0 {
+        plain_tx.zeroize()
+        plain_tx.clear()
+        plain_off = 0
+    }
+    tunnel_drain_wire(mut t, mut wire_tx, mut wire_off)
+}
+
+priv fn tunnel_drain_stdout(mut out_buf: std.bytes.Bytes, mut out_off: u64) -> bool needs { std.os.Libc } {
+    while out_off < out_buf.len() {
+        match try std.os.Libc.write(1, out_buf.view_range(out_off, out_buf.len())) {
+            .Ok(n) => {
+                if n <= 0 { return false }
+                out_off += n.to_u64()
+            },
+            .Err(e) => {
+                if e.code == std.os.EINTR { continue }
+                if e.code == std.os.EAGAIN { return true }
+                return false
+            },
+        }
+    }
+    if out_buf.len() > 0 {
+        out_buf.clear()
+        out_off = 0
+    }
+    true
+}
+
+priv fn tunnel_flush_stdout_final(mut out_buf: std.bytes.Bytes, mut out_off: u64) needs { std.os.Libc, std.sys.Poll, std.sys.Clock } {
+    if out_off >= out_buf.len() { return }
+    let deadline = std.sys.Clock.now() + 2000000000
+    let poll = std.sys.Poll.open() ?? return
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    let stdout_fd = std.os.from_raw(1)
+    defer { let _ = std.os.into_raw(move stdout_fd) }
+    if (try std.sys.Poll.register_fd(mut poll, stdout_fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))).is_err() { return }
+    let events: Vec<std.sys.PollEvent> = []
+    while out_off < out_buf.len() {
+        if !tunnel_drain_stdout(mut out_buf, mut out_off) { break }
+        if out_off >= out_buf.len() { break }
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(deadline - now)) ?? break
+    }
+}
+
+priv fn run_mcp_tunnel(engine: str) -> u8
+    needs { CtlHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    if std.os.target() is .Windows {
+        return tunnel_emit_err("__mcp-tunnel is POSIX-only")
+    }
+    if std.sys.Stdio.is_tty(0) || std.sys.Stdio.is_tty(1) {
+        return tunnel_emit_err("__mcp-tunnel requires pipes")
+    }
+    let sip = std.crypto.SipKey.random() catch { std.os.Errno { .. } => return tunnel_emit_err("OS randomness unavailable") }
+    let target = isocast.remote_client.select_target(engine) catch { e => return tunnel_emit_err(e.message) }
+    let id = isocast.remote_client.client_identity(isocast.remote_client.store_path(), target.client, false) catch {
+        e => return tunnel_emit_err(e.message),
+    }
+    let t = isocast.remote_client.open_tunnel(target.address, target.der, move id, CTL_VERSION, BUILD_COMMIT, [], "") catch {
+        e => return tunnel_emit_err(e.message),
+    }
+    defer isocast.remote_client.retire(move t)
+
+    if !tunnel_write_json_line("{\"ready\":true}") {
+        return EXIT_OK
+    }
+
+    if (try std.os.fcntl_nonblocking(0, true)).is_err() || (try std.os.fcntl_nonblocking(1, true)).is_err() {
+        return EXIT_ERR
+    }
+    let init_ppid = Native.ppid()
+
+    let poll = std.sys.Poll.open() ?? return EXIT_ERR
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    let stdin_fd = std.os.from_raw(0)
+    let stdout_fd = std.os.from_raw(1)
+    defer { let _ = std.os.into_raw(move stdin_fd); let _ = std.os.into_raw(move stdout_fd) }
+
+    let reg_in = true
+    let reg_out = false
+    let net_mode: u8 = 1 // bit 0 = Readable, bit 1 = Writable
+    if (try std.sys.Poll.register_fd(mut poll, stdin_fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).is_err() {
+        return EXIT_ERR
+    }
+    if (try std.sys.Poll.register_fd(mut poll, t.fd.borrow(), std.sys.Token { raw: 3 }, std.sys.Interest.of(.Readable))).is_err() {
+        return EXIT_ERR
+    }
+
+    let stdin_buf = std.bytes.Bytes.new()
+    let plain_tx = std.bytes.Bytes.new()
+    let plain_off = 0u64
+    let wire_tx = std.bytes.Bytes.new()
+    let wire_off = 0u64
+    let out_buf = std.bytes.Bytes.new()
+    let out_off = 0u64
+    let rx_scratch = [0u8; 16384]
+    let events: Vec<std.sys.PollEvent> = []
+    let exit_code = EXIT_OK
+
+    loop {
+        if !tunnel_drain_plain(mut t, mut plain_tx, mut plain_off, mut wire_tx, mut wire_off) { break }
+        if !tunnel_drain_stdout(mut out_buf, mut out_off) { break }
+
+        if init_ppid > 1 && Native.ppid() != init_ppid { break }
+
+        // Drain any plaintext already decrypted or buffered inside TLS before
+        // polling the TCP socket: once stdout drops below backpressure, the
+        // tail of a >256 KiB reply may already sit inside TLS with no more
+        // ciphertext arriving on the socket.
+        if (out_buf.len() - out_off) < TUNNEL_OUT_BACKPRESSURE {
+            let drained = tunnel_drain_tls_rx(mut t.tls, mut out_buf, out_off, mut rx_scratch)
+            let _ = tunnel_drain_wire(mut t, mut wire_tx, mut wire_off)
+            if drained == 2 {
+                tunnel_flush_stdout_final(mut out_buf, mut out_off)
+                break
+            }
+            if !tunnel_drain_stdout(mut out_buf, mut out_off) { break }
+            if drained == 1 && (out_buf.len() - out_off) < TUNNEL_OUT_BACKPRESSURE {
+                continue
+            }
+        }
+
+        let want_in = plain_tx.len() < 2 * isocast.remote_client.MAX_REQUEST_BYTES
+        if want_in != reg_in {
+            if want_in {
+                if (try std.sys.Poll.register_fd(mut poll, stdin_fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).is_err() { break }
+            } else {
+                std.sys.Poll.deregister_fd(mut poll, stdin_fd.borrow()) ?? ()
+            }
+            reg_in = want_in
+        }
+        let want_out = out_off < out_buf.len()
+        if want_out != reg_out {
+            if want_out {
+                if (try std.sys.Poll.register_fd(mut poll, stdout_fd.borrow(), std.sys.Token { raw: 2 }, std.sys.Interest.of(.Writable))).is_err() { break }
+            } else {
+                std.sys.Poll.deregister_fd(mut poll, stdout_fd.borrow()) ?? ()
+            }
+            reg_out = want_out
+        }
+        let want_net_r = (out_buf.len() - out_off) < TUNNEL_OUT_BACKPRESSURE
+        let want_net_w = wire_off < wire_tx.len()
+        let want_net: u8 = (if want_net_r { 1u8 } else { 0u8 }) | (if want_net_w { 2u8 } else { 0u8 })
+        if want_net != net_mode {
+            if want_net == 0 {
+                if net_mode != 0 { std.sys.Poll.deregister_fd(mut poll, t.fd.borrow()) ?? () }
+            } else {
+                let intr = if want_net == 3 { std.sys.Interest.of(.Readable).with(.Writable) }
+                    else if want_net == 2 { std.sys.Interest.of(.Writable) }
+                    else { std.sys.Interest.of(.Readable) }
+                if net_mode == 0 {
+                    if (try std.sys.Poll.register_fd(mut poll, t.fd.borrow(), std.sys.Token { raw: 3 }, intr)).is_err() { break }
+                } else {
+                    if (try std.sys.Poll.modify_fd(mut poll, t.fd.borrow(), std.sys.Token { raw: 3 }, intr)).is_err() { break }
+                }
+            }
+            net_mode = want_net
+        }
+
+        let count = std.sys.Poll.wait(mut poll, mut events, .Some(TUNNEL_POLL_SLICE_NS)) catch {
+            e => {
+                if e.kind.is_interrupted() { continue }
+                break
+            },
+        }
+        if count == 0 { continue }
+
+        let check_in = false
+        let check_net = false
+        for ev in events {
+            if ev.token.raw == 1 { check_in = true }
+            if ev.token.raw == 3 { check_net = true }
+        }
+
+        if check_in {
+            let dead_in = false
+            let bad_in = false
+            loop {
+                match try std.os.read(stdin_fd, mut rx_scratch) {
+                    .Ok(n) => {
+                        if n == 0 { dead_in = true; break }
+                        if stdin_buf.len() + n > isocast.remote_client.MAX_REQUEST_BYTES + 1 {
+                            bad_in = true
+                            break
+                        }
+                        stdin_buf.push_bytes(rx_scratch[0..n])
+                    },
+                    .Err(e) => {
+                        if e.code == std.os.EINTR { continue }
+                        if e.code == std.os.EAGAIN { break }
+                        dead_in = true
+                        break
+                    },
+                }
+            }
+            if bad_in {
+                exit_code = EXIT_ERR
+                break
+            }
+            loop {
+                let v = stdin_buf.view_of()
+                let nl = std.bytes.find_byte(v, 0, v.len(), '\n')
+                if nl >= v.len() { break }
+                if !check_mcp_request_line(v[0..nl], sip) {
+                    bad_in = true
+                    break
+                }
+                plain_tx.push_bytes(v[0..(nl + 1)])
+                stdin_buf.consume(nl + 1)
+                if stdin_buf.is_empty() { stdin_buf.zeroize() }
+            }
+            if bad_in {
+                exit_code = EXIT_ERR
+                break
+            }
+            if stdin_buf.len() > isocast.remote_client.MAX_REQUEST_BYTES {
+                exit_code = EXIT_ERR
+                break
+            }
+            if dead_in { break }
+        }
+
+        if check_net && want_net_r {
+            let net_closed = false
+            let net_rx = std.bytes.Bytes.with_capacity(isocast.remote_client.READ_STEP)
+            loop {
+                match try std.sys.Net.recv_upto(t.fd, mut net_rx, isocast.remote_client.READ_STEP) {
+                    .Ok(n) => {
+                        if n == 0 { net_closed = true; break }
+                        if (try tlsx.Tls.feed_rx(mut t.tls, net_rx.view_of())).is_err() {
+                            net_closed = true
+                            break
+                        }
+                        net_rx.clear()
+                        let drained = tunnel_drain_tls_rx(mut t.tls, mut out_buf, out_off, mut rx_scratch)
+                        let _ = tunnel_drain_wire(mut t, mut wire_tx, mut wire_off)
+                        if drained == 2 { net_closed = true; break }
+                        if drained == 1 || (out_buf.len() - out_off) >= TUNNEL_OUT_BACKPRESSURE { break }
+                    },
+                    .Err(e) => {
+                        if e.kind.is_interrupted() { continue }
+                        if e.kind is .WouldBlock { break }
+                        net_closed = true
+                        break
+                    },
+                }
+            }
+            if net_closed {
+                tunnel_flush_stdout_final(mut out_buf, mut out_off)
+                break
+            }
+        }
+    }
+
+    stdin_buf.zeroize()
+    plain_tx.zeroize()
+    tlsx.Tls.close_notify(mut t.tls) ?? ()
+    let _ = tunnel_drain_wire(mut t, mut wire_tx, mut wire_off)
+    if reg_in { std.sys.Poll.deregister_fd(mut poll, stdin_fd.borrow()) ?? () }
+    if reg_out { std.sys.Poll.deregister_fd(mut poll, stdout_fd.borrow()) ?? () }
+    if net_mode != 0 { std.sys.Poll.deregister_fd(mut poll, t.fd.borrow()) ?? () }
+    exit_code
+}
+
+test "mcp tunnel request gate enforces mcp attribution and rejects spoofing or duplicates" {
+    provide { std.sys.Random.Live } {
+        let sip = std.crypto.SipKey.random()?
+        assert check_mcp_request_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"status\",\"by\":\"mcp\"}", sip)
+        assert check_mcp_request_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"status\",\"by\":\"mcp:opencode\"}", sip)
+        assert !check_mcp_request_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"status\"}", sip)
+        assert !check_mcp_request_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"status\",\"by\":\"cli\"}", sip)
+        assert !check_mcp_request_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"status\",\"by\":\"app\"}", sip)
+        assert !check_mcp_request_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"status\",\"by\":\"mcp\",\"by\":\"cli\"}", sip)
+        assert !check_mcp_request_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"status\",\"by\":\"mcpx\"}", sip)
+        assert !check_mcp_request_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"stream_key_set\",\"by\":\"mcp\",\"params\":{\"key\":\"x\"}}", sip)
+        assert !check_mcp_request_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"remote_pair_cancel\",\"by\":\"mcp\",\"params\":{}}", sip)
+        assert !check_mcp_request_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"plan\",\"by\":\"mcp\",\"params\":{\"stream\":{\"passphrase\":\"s\"}}}", sip)
+        assert !check_mcp_request_line("[]", sip)
+    }
+}
+
+test "mcp tunnel drains TLS-buffered replies over 256 KiB up to 3 MiB without hanging" {
+    provide { tlsx.awslc.Sys, tlsx.awslc.Live } {
+        let srv_id = tlsx.awslc.generate_self_signed_ed25519()?
+        let srv_der = srv_id.cert_chain_der[0].clone()
+        let cli_id = tlsx.awslc.generate_client_ed25519() catch { e => { srv_id.wipe(); fail e } }
+        let cli_der = cli_id.cert_chain_der[0].clone()
+        let srv_pin = isocast.remote_client.certificate_pin(srv_der) catch { e => { srv_id.wipe(); cli_id.wipe(); fail e } }
+        let cli_pin = isocast.remote_client.certificate_pin(cli_der) catch { e => { srv_id.wipe(); cli_id.wipe(); fail e } }
+        let srv_cfg = tlsx.ServerConfig {
+            identity: move srv_id,
+            min_version: .Tls13,
+            alpn: [isocast.remote.ALPN],
+            client_auth: .RequirePinnedSpki,
+            client_anchors_der: [cli_der],
+            pinned_client_spki_sha256: .Some(cli_pin.bytes()),
+        }
+        defer srv_cfg.wipe()
+        let cli_cfg = tlsx.ClientConfig {
+            min_version: .Tls13,
+            alpn: [isocast.remote.ALPN],
+            identity: .Some(move cli_id),
+            anchors_der: [srv_der],
+            pinned_spki_sha256: .Some(srv_pin.bytes()),
+        }
+        defer cli_cfg.wipe()
+        let srv = tlsx.Tls.open_server(srv_cfg)?
+        defer tlsx.Tls.close(move srv)
+        let cli = tlsx.Tls.open_client(cli_cfg)?
+        defer tlsx.Tls.close(move cli)
+
+        let wire = [0u8; 65536]
+        let srv_done = false
+        let cli_done = false
+        for _ in 0..64 {
+            if !cli_done {
+                if tlsx.Tls.step(mut cli)? is .Ready { cli_done = true }
+            }
+            loop {
+                let n = tlsx.Tls.take_tx(mut cli, mut wire)?
+                if n == 0 { break }
+                tlsx.Tls.feed_rx(mut srv, wire[0..n])?
+            }
+            if !srv_done {
+                if tlsx.Tls.step(mut srv)? is .Ready { srv_done = true }
+            }
+            loop {
+                let n = tlsx.Tls.take_tx(mut srv, mut wire)?
+                if n == 0 { break }
+                tlsx.Tls.feed_rx(mut cli, wire[0..n])?
+            }
+            if cli_done && srv_done { break }
+        }
+        assert cli_done && srv_done
+
+        // Send 5 replies spanning >256 KiB to 3 MiB through real TLS 1.3 with a
+        // slow 16 KiB/tick stdout consumer and 256 KiB backpressure. When the
+        // simulated TCP buffer empties while TLS still holds buffered tail bytes,
+        // only the top-of-loop `tunnel_drain_tls_rx` call can finish the reply.
+        let out_buf = std.bytes.Bytes.new()
+        let out_off = 0u64
+        let scratch = [0u8; 16384]
+        let chunk = [0x41u8; 16384]
+        for size in [262144u64 + 4096, 524288u64, 1048576u64 + 777, 2097152u64, 3145728u64] {
+            let wire_q = std.bytes.Bytes.new()
+            let sent = 0u64
+            while sent < size {
+                let want = std.num.min(size - sent, 16384u64)
+                let w = tlsx.Tls.write(mut srv, chunk[0..want])?
+                assert w > 0
+                sent += w
+                loop {
+                    let n = tlsx.Tls.take_tx(mut srv, mut wire)?
+                    if n == 0 { break }
+                    wire_q.push_bytes(wire[0..n])
+                }
+            }
+            let wire_off = 0u64
+            let got = 0u64
+            let idle_ticks = 0u64
+            while got < size {
+                // Top-of-loop TLS drain before checking socket readability.
+                if (out_buf.len() - out_off) < TUNNEL_OUT_BACKPRESSURE {
+                    let dr = tunnel_drain_tls_rx(mut cli, mut out_buf, out_off, mut scratch)
+                    assert dr != 2
+                }
+                // Slow stdout sink (16 KiB per tick).
+                let avail = out_buf.len() - out_off
+                if avail > 0 {
+                    let step = std.num.min(avail, 16384u64)
+                    out_off += step
+                    got += step
+                    idle_ticks = 0
+                    if out_off >= out_buf.len() {
+                        out_buf.clear()
+                        out_off = 0
+                    }
+                }
+                // Feed up to 16 KiB of ciphertext only while below backpressure.
+                if (out_buf.len() - out_off) < TUNNEL_OUT_BACKPRESSURE && wire_off < wire_q.len() {
+                    let take = std.num.min(wire_q.len() - wire_off, 16384u64)
+                    tlsx.Tls.feed_rx(mut cli, wire_q.view_range(wire_off, wire_off + take))?
+                    wire_off += take
+                    let dr = tunnel_drain_tls_rx(mut cli, mut out_buf, out_off, mut scratch)
+                    assert dr != 2
+                    idle_ticks = 0
+                } else if avail == 0 {
+                    idle_ticks += 1
+                    assert idle_ticks < 4
+                }
+            }
+            assert got == size
+        }
+    }
+}

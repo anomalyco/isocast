@@ -582,6 +582,136 @@ priv struct Publication {
     hidden: Vec<isocast.proto.HiddenApp> = [], vst2_filters: Vec<Vst2Spec> = [],
 }
 
+priv const MAX_TRACKED_PAGE_PATHS: u64 = 256
+
+priv struct PublishedPluginGrant {
+    id: str,
+    recordings: str,
+    network: Vec<str>,
+    files: Vec<str>,
+    data_read: Vec<str>,
+}
+
+/// Last-authorized browser page paths and plugin grants used to drop compositor
+/// frame history strictly when a grant is actually withdrawn.
+priv struct HistoryGrants {
+    page_paths: Vec<str> = [],
+    pages_overflow: bool = false,
+    plugins: Vec<PublishedPluginGrant> = [],
+}
+
+priv fn reset_published_page_paths(mut g: HistoryGrants) {
+    g.page_paths.clear()
+    g.pages_overflow = false
+}
+
+priv fn record_published_page_path(mut g: HistoryGrants, page: PageSpec) {
+    if !page.owner.is_empty() || page.resolved.is_empty() || page.outside_roots { return }
+    if g.pages_overflow || g.page_paths.contains(page.resolved) { return }
+    if g.page_paths.len() >= MAX_TRACKED_PAGE_PATHS {
+        g.page_paths.clear()
+        g.pages_overflow = true
+        return
+    }
+    g.page_paths.push(page.resolved.clone())
+}
+
+/// Bump `history_gen` when `folder_roots_set` removes or narrows a folder that
+/// covered a browser page published since the last wipe or media-worker start.
+priv fn note_roots_history_revocation(mut s: Server, before: isocast.library.Roots, after: isocast.library.Roots) {
+    let lost = if s.history_grants.pages_overflow {
+        before.get().any { r => !after.allows(r) }
+    } else {
+        s.history_grants.page_paths.any { p => before.allows_file(p) && !after.allows_file(p) }
+    }
+    if lost {
+        s.demand.history_gen += 1
+        reset_published_page_paths(mut s.history_grants)
+    }
+}
+
+priv fn recordings_grant_rank(mode: str) -> u8 {
+    match mode {
+        "write" => 2u8,
+        "read" => 1u8,
+        _ => 0u8,
+    }
+}
+
+priv fn snapshot_plugin_grants(exts: [Extension]) -> Vec<PublishedPluginGrant> {
+    let out: Vec<PublishedPluginGrant> = []
+    for ext in exts {
+        if !ext.enabled { continue }
+        out.push(PublishedPluginGrant {
+            id: ext.manifest.id.clone(),
+            recordings: ext.recordings.clone(),
+            network: ext.manifest.permissions.network.clone(),
+            files: ext.manifest.permissions.files.clone(),
+            data_read: ext.manifest.permissions.data_read.clone(),
+        })
+    }
+    out
+}
+
+/// True only when a previously enabled plugin was disabled, removed, or lost a
+/// network, recordings, files, or data_read permission (ignores `grant_gen`).
+priv fn plugin_grants_reduced(prev: [PublishedPluginGrant], next: [PublishedPluginGrant]) -> bool {
+    for old in prev {
+        let .Some(ni) = (next.find_index { g => g.id == old.id }) else { return true }
+        let cur = next[ni]
+        if recordings_grant_rank(cur.recordings) < recordings_grant_rank(old.recordings) { return true }
+        if (old.network.any { n => !cur.network.contains(n) }) { return true }
+        if (old.files.any { f => !cur.files.contains(f) }) { return true }
+        if (old.data_read.any { d => !cur.data_read.contains(d) }) { return true }
+    }
+    false
+}
+
+priv fn note_plugin_history_revocation(mut s: Server) {
+    let next = snapshot_plugin_grants(s.extensions.view_of())
+    if plugin_grants_reduced(s.history_grants.plugins.view_of(), next.view_of()) {
+        s.demand.history_gen += 1
+    }
+    s.history_grants.plugins = next
+}
+
+/// Drop held compositor frame history, pinned transition clips, transition
+/// canvases, and exit ghosts without advancing the privacy epoch. Returns false
+/// if the GPU delay wipe failed so the caller retries on the next tick.
+priv fn drop_frame_history(
+    mut gpu_slot: Option<compositor.Engine>,
+    caps: compositor.BackendCaps,
+    mut off: OffscreenPool,
+    mut pinned: Vec<Clip>,
+    mut pinned_live: Vec<str>,
+    mut blend: Dissolve,
+    mut trans: TransitionState,
+    mut extra_trans: ExtraTransitions,
+    mut anim: AnimState,
+    d: Demand,
+) -> bool needs { Surfaces, compositor.Compositor } {
+    let ok = if gpu_slot.take() is .Some(gpu) {
+        if off.in_flight_fence != 0 {
+            compositor.Compositor.wait_fence(mut gpu, off.in_flight_fence) ?? ()
+            off.in_flight_fence = 0
+        }
+        let wiped = wipe_gpu_delays_with_caps(mut gpu, caps, d.epoch)
+        put_gpu(mut gpu_slot, move gpu)
+        wiped
+    } else {
+        true
+    }
+    if !pinned.is_empty() {
+        thaw(mut pinned)
+        pinned_live.clear()
+    }
+    blend = Dissolve {}
+    reset_transitions(mut trans, d.scene, d.epoch, d.changed)
+    release_extra_transitions(mut extra_trans)
+    anim_revoke_exit_ghosts(mut anim, d.version, true)
+    ok
+}
+
 priv fn publish_setup(b: Bridge, mut s: Server) needs { std.sys.Fs, std.sys.Stdio } {
     sync_browser_slots(mut s.browser_slots, s.ctl.setup)
     let filtered = filter_plugin_media_raw(s, render_setup_raw(s, .LocalPerson { by: "local" }))
@@ -596,6 +726,7 @@ priv fn publish_setup(b: Bridge, mut s: Server) needs { std.sys.Fs, std.sys.Stdi
         } }
         page.incarnation = mute_source_incarnation(s.mutes, page.id)
         page.slot = browser_slot_for(s.browser_slots.view_of(), s.ctl.setup, page.id)
+        record_published_page_path(mut s.history_grants, page)
         update.pages.push(page)
     }
     b.setup.with { mut current => current = update.clone() }
@@ -1273,5 +1404,82 @@ test "migration-inferred browser file grants stay bound to their migration targe
         let out = isocast.control.Outcome { reply: .Immediate("") }
         assert (try refresh_browser(mut s, mut out, "page")) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
         assert s.demand.roots_rev == prev_rev + 1
+    }
+}
+
+test "frame history generation bumps only on real folder or plugin grant loss" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, mediaio.Sim, Host.Disabled, secrets.Secrets.Disabled } {
+        let cfg = Settings { os: "linux", home: "", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "/plugins", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        let book = Book { dir: "/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+        let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"HG","canvas":{"width":320,"height":180,"fps":20},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[],"scenes":[{"id":"live","items":[]}]}"#)?
+        let s = Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+        for dir in ["/book", "/takes", "/shared", "/shared/sub", "/shared/other", "/unused", "/extra"] {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        let person = isocast.proto.Caller.LocalPerson { by: "local" }
+        let e0 = s.demand.epoch
+        let _ = files(mut s, person, "folder_roots_set", isocast.proto.parse_json(r#"{"folders":["/takes","/shared","/unused"]}"#)?)?
+        assert s.demand.history_gen == 0
+
+        // Record a published page under /shared/sub (kept even if later disabled/removed).
+        let pg = PageSpec { id: "pg", width: 320, height: 180, fps: 20, flags: 0, line: "",
+            unload: false, refresh: false, iso: false, resolved: "/shared/sub/page.html" }
+        record_published_page_path(mut s.history_grants, pg)
+
+        // Adding a folder, removing an unused folder, and narrowing while still covering the page do nothing.
+        let _ = files(mut s, person, "folder_roots_set", isocast.proto.parse_json(r#"{"folders":["/takes","/shared","/unused","/extra"]}"#)?)?
+        assert s.demand.history_gen == 0
+        let _ = files(mut s, person, "folder_roots_set", isocast.proto.parse_json(r#"{"folders":["/takes","/shared"]}"#)?)?
+        assert s.demand.history_gen == 0
+        let _ = files(mut s, person, "folder_roots_set", isocast.proto.parse_json(r#"{"folders":["/takes","/shared/sub"]}"#)?)?
+        assert s.demand.history_gen == 0
+
+        // Narrowing/removing the folder covering the published page bumps history_gen once, not epoch.
+        let _ = files(mut s, person, "folder_roots_set", isocast.proto.parse_json(r#"{"folders":["/takes","/shared/other"]}"#)?)?
+        assert s.demand.history_gen == 1 && s.demand.epoch == e0
+        let _ = files(mut s, person, "folder_roots_set", isocast.proto.parse_json(r#"{"folders":["/takes"]}"#)?)?
+        assert s.demand.history_gen == 1
+
+        // Plugin grants: initial enable, grant_gen bump, and expansion do nothing;
+        // losing network, files, data_read, recordings, or being disabled/removed bumps history_gen.
+        let m_full = isocast.library.PluginManifest.parse(r#"{"id":"p","name":"P","version":"1.0.0","api":1,"permissions":{"network":["https://a.example"],"files":["/f1"],"data_read":["k1"]}}"#)?
+        s.extensions.push(Extension { manifest: m_full, recordings: "read", filters: [], enabled: true, grant_gen: 1 })
+        note_plugin_history_revocation(mut s)
+        assert s.demand.history_gen == 1
+        s.extensions[0].grant_gen = 99
+        note_plugin_history_revocation(mut s)
+        assert s.demand.history_gen == 1
+        s.extensions[0].recordings = "write"
+        note_plugin_history_revocation(mut s)
+        assert s.demand.history_gen == 1
+        s.extensions[0].manifest.permissions.network.clear()
+        note_plugin_history_revocation(mut s)
+        assert s.demand.history_gen == 2
+        s.extensions[0].enabled = false
+        note_plugin_history_revocation(mut s)
+        assert s.demand.history_gen == 3
+        // Already disabled: repeating does nothing.
+        note_plugin_history_revocation(mut s)
+        assert s.demand.history_gen == 3 && s.demand.epoch == e0
+    }
+
+    // Same-epoch wipe_gpu_delays_with_caps uses cached caps and drops rings and frozen cursors.
+    let sim = compositor.SimOptions.default()
+    let caps = sim.caps
+    provide { compositor.Compositor.Sim(sim) } {
+        let gpu = compositor.Compositor.open(compositor.Config.default())?
+        defer compositor.Compositor.close(move gpu)
+        let sc = compositor.Scene.new(32, 32, 7)
+        let l = compositor.Layer.solid(1, compositor.Rgba.black(), compositor.Rect.new(0.0, 0.0, 32.0, 32.0), 1)
+        l.add_temporal([32, 32], 9001, 4, TEMPORAL_FEED_PROG, 42, 0, true, 1.0)
+        sc.layers.push(l)
+        let out = compositor.OutputSpec.new(1, 32, 32, .Bgra8, frame.ColorInfo.bt709(), frame.Token.new(1, 0, 1))
+        let _ = compositor.Compositor.execute(mut gpu, compositor.plan(sc, [out], 7, .None, caps)?)?
+        assert gpu.has_delays() && gpu.has_temporal_cursor(7, 42, 9001, 32, 32, 0, true, 1.0)
+        assert wipe_gpu_delays_with_caps(mut gpu, caps, 7)
+        assert !gpu.has_delays() && !gpu.has_temporal_cursor(7, 42, 9001, 32, 32, 0, true, 1.0)
     }
 }

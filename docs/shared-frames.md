@@ -314,6 +314,12 @@ clears it immediately. A single loss, an ineligible source graph, ordinary
 idle replacement, or developer-mode recovery without the opt-in does not arm
 this cooldown.
 
+> **1.0 note:** On Windows, 1.0 handles D3D11 device loss by cleanly
+> finalizing the active take and replacing the device while idle before the
+> next `start` (reporting any block in `windows_gpu.idle_replacement_block`).
+> The opt-in `ISOCAST_ENABLE_LIVE_GPU_RECOVERY` mid-take recovery path and
+> repeat-loss cooldown described here are not included in 1.0.
+
 Live recovery is **off by default** pending supervised physical TDR qualification.
 To opt in, set `ISOCAST_ENABLE_LIVE_GPU_RECOVERY=1` before starting the daemon.
 Without that exact value, developer mode off means no take-wide recovery;

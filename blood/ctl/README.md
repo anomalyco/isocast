@@ -130,8 +130,10 @@ a local engine.
   remote engines (exit `2`).
 - `debug advertise` runs locally via Bonjour on macOS and refuses remote
   engines (exit `2`); Linux and Windows exit `1`.
-- `mcp --tools all` is retired (exit `2`); remote `mcp` is refused (exit `2`)
-  until native remote MCP lands; missing `isocast-mcp` exits `1`.
+- `mcp --tools all` is retired (exit `2`); remote `mcp` forwards `--engine`
+  directly to sibling `isocast-mcp` (and serves macOS remote tunnels via the
+  internal `__mcp-tunnel` helper so the Keychain identity stays in `isocast`);
+  missing `isocast-mcp` exits `1`.
 
 `stream key set` and `websocket enable --password` accept bounded input
 on stdin. Terminal prompts disable echo and restore the terminal on exit.

@@ -6,8 +6,11 @@ and `virtual_camera_status`. `status.virtual_camera` and `virtual_camera`
 events report state, format, frame counts and failures. The release app
 carries the camera extension and activates it on the first Start (below); a
 development engine never installs anything (use `scripts/vcam-install.sh`).
-Real activation and camera-client qualification wait on Ryan's Developer ID
-provisioning profiles; see `docs/archive/2026-10-22/notes.md`.
+On Linux, the virtual camera writes YUYV frames to a user-configured
+`v4l2loopback` device (Isocast never loads the module or asks for root). On
+Windows, the unsigned preview omits the virtual camera DLLs:
+`virtual_camera_start` returns `-32001` with a reason and status reports
+`stopped` with transport `unsupported`.
 
 ## In the release app (#67)
 

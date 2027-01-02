@@ -15,6 +15,111 @@ priv struct Ingress {
     rate: IngestRate = IngestRate {},
     media_clock: IngestMediaClock = IngestMediaClock {},
     pli_pending: bool = false,
+    pli_deadline_ms: u64 = 0,
+    cut_pending: bool = false,
+    cut_marked: bool = false,
+    cut_deadline_ms: u64 = 0,
+    unmute_gen: u64 = 0,
+    unmute_marked: bool = false,
+    unmute_active: bool = false,
+    unmute_until_ms: u64 = 0,
+    pre_edge_tick: u64 = 0,
+    v_cuts: Vec<WhipSsrcCut> = [],
+    a_cuts: Vec<WhipSsrcCut> = [],
+}
+
+priv const WHIP_PLI_RETRY_MS: u64 = 1000
+priv const WHIP_MAX_CUT_SSRCS: u64 = 16
+priv const WHIP_MAX_CUT_TS: u64 = 64
+// Retire a tainted video timestamp only after a different timestamp has been
+// observed and the extended sequence has moved well past the 64-packet SRTP
+// replay window beyond that boundary.
+priv const WHIP_TS_RETIRE_AHEAD: u64 = 256
+priv const WHIP_CUT_RETIRE_AHEAD: u64 = 16384
+
+@derive(Copy, std.Eq)
+priv struct WhipTaintedTs {
+    ts: u32,
+    seen_ext: u64,
+    after_ext: u64 = 0,
+}
+
+priv struct WhipSsrcCut {
+    ssrc: u32,
+    cut_ext: u64,
+    high_ext: u64,
+    tainted_ts: Vec<WhipTaintedTs> = [],
+}
+
+// Nearest-ROC extended sequence estimate relative to `top`, matching SRTP
+// index tracking. Initial values are offset by 65536 so a reordered packet
+// immediately before seq 0 does not underflow.
+priv fn whip_ext_seq(top: u64, seq: u16) -> u64 {
+    let x = (top & ~65535u64) | seq.to_u64()
+    if x.saturating_add(32768) < top { x.saturating_add(65536) }
+    else if x > top.saturating_add(32768) {
+        if x >= 65536 { x - 65536 } else { 0u64 }
+    } else { x }
+}
+
+priv fn whip_note_covered(mut cuts: Vec<WhipSsrcCut>, ssrc: u32, seq: u16, ts: u32, track_ts: bool) {
+    let idx = match (cuts.find_index { c => c.ssrc == ssrc }) {
+        .Some(i) => i,
+        .None => {
+            if cuts.len() >= WHIP_MAX_CUT_SSRCS { let _ = try cuts.remove(0) }
+            let init = 65536u64 + seq.to_u64()
+            cuts.push(WhipSsrcCut { ssrc, cut_ext: init, high_ext: init })
+            cuts.len() - 1
+        },
+    }
+    let ext = whip_ext_seq(cuts[idx].high_ext, seq)
+    if ext > cuts[idx].cut_ext { cuts[idx].cut_ext = ext }
+    if ext > cuts[idx].high_ext { cuts[idx].high_ext = ext }
+    if track_ts {
+        if (cuts[idx].tainted_ts.find_index { item => item.ts == ts }) is .Some(ti) {
+            if ext > cuts[idx].tainted_ts[ti].seen_ext { cuts[idx].tainted_ts[ti].seen_ext = ext }
+            cuts[idx].tainted_ts[ti].after_ext = 0
+        } else {
+            if cuts[idx].tainted_ts.len() >= WHIP_MAX_CUT_TS { let _ = try cuts[idx].tainted_ts.remove(0) }
+            cuts[idx].tainted_ts.push(WhipTaintedTs { ts, seen_ext: ext })
+        }
+    }
+}
+
+priv fn whip_allow_uncovered(mut cuts: Vec<WhipSsrcCut>, ssrc: u32, seq: u16, ts: u32, check_ts: bool) -> bool {
+    let .Some(idx) = (cuts.find_index { c => c.ssrc == ssrc }) else { return true }
+    let ext = whip_ext_seq(cuts[idx].high_ext, seq)
+    if ext > cuts[idx].high_ext { cuts[idx].high_ext = ext }
+    if ext <= cuts[idx].cut_ext { return false }
+    let high = cuts[idx].high_ext
+    if check_ts && !cuts[idx].tainted_ts.is_empty() {
+        let kept: Vec<WhipTaintedTs> = []
+        let hit = false
+        for item in cuts[idx].tainted_ts {
+            let cur = item
+            // Match tainted timestamps before retiring so a continuation of a
+            // covered frame after heavy packet loss is still dropped.
+            if cur.ts == ts {
+                hit = true
+                if ext > cur.seen_ext { cur.seen_ext = ext }
+                cur.after_ext = 0
+                kept.push(cur)
+                continue
+            }
+            if cur.after_ext == 0 {
+                if ext > cur.seen_ext { cur.after_ext = ext }
+            } else if high.saturating_sub(cur.after_ext) >= WHIP_TS_RETIRE_AHEAD {
+                continue
+            }
+            kept.push(cur)
+        }
+        cuts[idx].tainted_ts = move kept
+        if hit { return false }
+    }
+    if high.saturating_sub(cuts[idx].cut_ext) >= WHIP_CUT_RETIRE_AHEAD && cuts[idx].tainted_ts.is_empty() {
+        let _ = try cuts.remove(idx)
+    }
+    true
 }
 
 priv fn whip_track_seq(mut init: bool, mut ssrc: u32, mut last: u16, p_ssrc: u32, p_seq: u16, mut recv: u64, mut lost: u64) {
@@ -55,15 +160,28 @@ priv fn whip_receive(mut v: Viewer, slot: u64, data: [u8], now: u64, covered: bo
     if (try Rtc.unprotect_rtcp(slot, data)) is .Ok(raw) && (try rtp.parse_rtp(raw)) is .Ok(p) && !p.payload.is_empty() {
         if p.payload_type == v.video.pt && v.video.pt != 0 {
             whip_track_seq(mut rx.v_init, mut rx.v_ssrc, mut rx.v_seq, p.ssrc, p.seq, mut rx.seq_recv, mut rx.seq_lost)
-            if !covered { irl_rtp(mut rx.assembly, p) }
+            if covered {
+                whip_note_covered(mut rx.v_cuts, p.ssrc, p.seq, p.timestamp, true)
+            } else if whip_allow_uncovered(mut rx.v_cuts, p.ssrc, p.seq, p.timestamp, true) {
+                irl_rtp(mut rx.assembly, p)
+            }
             rx.video += 1
             if p.marker { rx.frames += 1 }
             accepted = true
         } else if p.payload_type == v.audio.pt && v.audio.pt != 0 {
             whip_track_seq(mut rx.a_init, mut rx.a_ssrc, mut rx.a_seq, p.ssrc, p.seq, mut rx.seq_recv, mut rx.seq_lost)
-            if !covered && rx.own_audio && rx.assembly.stream >= 1 && rx.assembly.stream <= 3 {
+            if covered {
+                whip_note_covered(mut rx.a_cuts, p.ssrc, p.seq, p.timestamp, false)
+            } else if whip_allow_uncovered(mut rx.a_cuts, p.ssrc, p.seq, p.timestamp, false) &&
+                rx.own_audio && rx.assembly.stream >= 1 && rx.assembly.stream <= 3 {
                 if (try rtp.depacketize_opus(p.payload)) is .Ok(opus) {
-                    let _ = Host.decode(8, rx.assembly.stream, p.timestamp.to_i64(), opus, rx.assembly.epoch)
+                    let rt = if rx.unmute_active {
+                        rx.pre_edge_tick
+                    } else {
+                        let rx_tick = ticks()
+                        if rx_tick > 0 && rx_tick <= DECODE_RX_MAX_TICK { rx_tick.to_u64() } else { 0u64 }
+                    }
+                    let _ = irl_decode_audio(8, rx.assembly.stream, p.timestamp.to_i64(), opus, rt, rt, rx.assembly.epoch)
                 }
             }
             rx.audio += 1
@@ -91,13 +209,12 @@ priv fn whip_pli_packets(sender: u32, media: u32) -> Vec<rtp.Control> {
     ]
 }
 
-priv fn whip_request_keyframe(session: Association, mut io: reactor.Loop, v: Viewer, rx: Ingress, peer: std.sys.SocketAddr) -> bool
+priv fn whip_request_keyframe(session: Association, mut io: reactor.Loop, v: Viewer, rx: Ingress, peer: std.sys.SocketAddr) -> SendOutcome
     needs { reactor.Reactor, Rtc } {
-    if !rx.v_init || rx.video == 0 { return true }
-    let raw = rtp.build_rtcp(whip_pli_packets(v.video.ssrc, rx.v_ssrc)) ?? return false
-    let data = Rtc.protect_rtcp(session.slot, raw) ?? return false
-    outgoing(mut io, v.socket, peer, data)
-    true
+    if !rx.v_init || rx.video == 0 { return .Sent }
+    let raw = rtp.build_rtcp(whip_pli_packets(v.video.ssrc, rx.v_ssrc)) ?? return .Failed
+    let data = Rtc.protect_rtcp(session.slot, raw) ?? return .Failed
+    outgoing_status(mut io, v.socket, peer, data)
 }
 
 priv fn whip_report_health(mut x: IngestX, v: Viewer, mut rx: Ingress, now_ms: u64, paused: bool) needs { Host } {
@@ -259,4 +376,61 @@ test "WHIP keyframe request encodes as a compound RR, SDES and PLI RTCP packet" 
     let pkts = whip_pli_packets(300001, 42)
     let raw = rtp.build_rtcp(pkts)?
     assert rtp.parse_rtcp(raw)? == pkts
+}
+
+test "whip per-SSRC cut retains tainted timestamps across reordering and other SSRCs" {
+    let cuts: Vec<WhipSsrcCut> = []
+    whip_note_covered(mut cuts, 7, 100, 9000, true)
+    // Packets at or behind cut_seq are dropped.
+    assert !whip_allow_uncovered(mut cuts, 7, 100, 9000, true)
+    assert !whip_allow_uncovered(mut cuts, 7, 99, 6000, true)
+    // A newer frame B (seq 102) and another SSRC (8) do not clear frame A's taint.
+    assert whip_allow_uncovered(mut cuts, 7, 102, 12000, true)
+    assert whip_allow_uncovered(mut cuts, 8, 50, 9000, true)
+    // Reordered tail of frame A (seq 101) and a later fragment (seq 103) stay dropped.
+    assert !whip_allow_uncovered(mut cuts, 7, 101, 9000, true)
+    assert !whip_allow_uncovered(mut cuts, 7, 103, 9000, true)
+    // Heavy loss inside frame A: matching timestamp at seq 2200 is still dropped.
+    assert !whip_allow_uncovered(mut cuts, 7, 2200, 9000, true)
+    // First different timestamp (seq 2205) starts the retirement horizon; a
+    // reordered packet of frame A (seq 2204) is still dropped.
+    assert whip_allow_uncovered(mut cuts, 7, 2205, 15000, true)
+    assert !whip_allow_uncovered(mut cuts, 7, 2204, 9000, true)
+    // Past WHIP_TS_RETIRE_AHEAD after a new frame boundary, frame A retires while cut_ext remains.
+    assert whip_allow_uncovered(mut cuts, 7, 2206, 15000, true)
+    assert whip_allow_uncovered(mut cuts, 7, 2500, 16000, true)
+    assert whip_allow_uncovered(mut cuts, 7, 2501, 9000, true)
+    assert !whip_allow_uncovered(mut cuts, 7, 100, 15000, true)
+    // Past WHIP_CUT_RETIRE_AHEAD, the SSRC fence retires cleanly.
+    assert whip_allow_uncovered(mut cuts, 7, 16500, 18000, true)
+    assert cuts.is_empty()
+    // Large forward jump past 16-bit half-space (0 -> 16000 -> 33000) is accepted and retires.
+    whip_note_covered(mut cuts, 11, 0, 1000, false)
+    assert whip_allow_uncovered(mut cuts, 11, 16000, 2000, false)
+    assert whip_allow_uncovered(mut cuts, 11, 33000, 3000, false)
+    assert cuts.is_empty()
+    // Wrap boundary: cut_seq = 65535, seq = 0 is ahead, 65534 is behind.
+    whip_note_covered(mut cuts, 9, 65535, 1000, false)
+    assert !whip_allow_uncovered(mut cuts, 9, 65534, 1000, false)
+    assert whip_allow_uncovered(mut cuts, 9, 0, 1000, false)
+}
+
+test "outgoing_status distinguishes Sent, WouldBlock, and Failed" {
+    provide { reactor.Reactor.Sim(reactor.Faults { block_every: 2 }) } {
+        let l = reactor.Reactor.open(reactor.Config {})?
+        defer reactor.Reactor.close(move l)
+        let a = reactor.Reactor.bind_udp(mut l, "127.0.0.1", 0)?
+        let b = reactor.Reactor.bind_udp(mut l, "127.0.0.1", 0)?
+        let .Ip(peer) = reactor.Reactor.local_addr(l, b)? else { fail fault("expected ip") }
+        let sock = MediaSocket { fd: a, allowed: peer_ip(peer.ip()) }
+        // 1st send (e.g. STUN reply) succeeds; 2nd (PLI) hits WouldBlock; 3rd (retry) succeeds.
+        assert outgoing_status(mut l, sock, peer, b"stun") == .Sent
+        assert outgoing_status(mut l, sock, peer, b"pli") == .WouldBlock
+        assert outgoing_status(mut l, sock, peer, b"pli") == .Sent
+        // Disallowed peer or closed handle reports Failed (not WouldBlock).
+        let other = std.sys.SocketAddr.parse_ip("127.0.0.2", peer.port())?
+        assert outgoing_status(mut l, sock, other, b"pli") == .Failed
+        reactor.Reactor.close_handle(mut l, a)?
+        assert outgoing_status(mut l, sock, peer, b"pli") == .Failed
+    }
 }

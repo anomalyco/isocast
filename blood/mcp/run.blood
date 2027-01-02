@@ -9,6 +9,7 @@
 /// pipelined input.
 namespace isocast_mcp
 
+priv const NS_PER_MS: u64 = 1_000_000
 priv const RUN_MAX_CONCURRENT: u64 = 8
 priv const RUN_MAX_PENDING: u64 = 32
 priv const RUN_MAX_JSON_BYTES: u64 = 16 * 1024 * 1024
@@ -510,16 +511,49 @@ priv struct SourceStateEntry {
     pub json: str
 }
 
-priv fn source_states_upsert(mut states: Vec<SourceStateEntry>, id: str, json: str) {
+priv const WAIT_MAX_LINES_PER_STEP: u64 = 64
+priv const WAIT_MAX_BYTES_PER_STEP: u64 = 256 * 1024
+priv const WAIT_MAX_STATE_BYTES: u64 = 1024 * 1024
+
+priv fn source_states_bytes(states: Vec<SourceStateEntry>) -> u64 {
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < states.len() {
+        total += states[i].id.len() + states[i].json.len()
+        i += 1
+    }
+    total
+}
+
+/// Insert or replace the latest status for `id`, enforcing `WAIT_MAX_STATE_BYTES`
+/// across `states` plus `other_bytes` (so `states` and `buffered_updates` share
+/// one 1 MiB ceiling per wait).
+priv fn source_states_upsert_bounded(
+    mut states: Vec<SourceStateEntry>,
+    id: str,
+    json: str,
+    other_bytes: u64,
+) -> Option<str> {
+    let cur = source_states_bytes(states) + other_bytes
     let i: u64 = 0
     while i < states.len() {
         if states[i].id == id {
+            let old_len = states[i].json.len()
+            let next_total = std.u64.saturating_sub(cur, old_len) + json.len()
+            if next_total > WAIT_MAX_STATE_BYTES {
+                return .Some("wait: source status exceeded 1 MiB memory limit")
+            }
             states[i].json = json.clone()
-            return
+            return .None
         }
         i += 1
     }
+    let add = id.len() + json.len()
+    if cur + add > WAIT_MAX_STATE_BYTES {
+        return .Some("wait: source status exceeded 1 MiB memory limit")
+    }
     states.push(SourceStateEntry { id: id.clone(), json: json.clone() })
+    .None
 }
 
 priv fn source_states_get(states: Vec<SourceStateEntry>, id: str) -> Option<str> {
@@ -697,28 +731,13 @@ priv struct ActiveSlot {
     pub undo_steps_raw: str
 }
 
-priv fn slot_close_handle(mut handle: i32) needs { McpPipe, std.sys.Net } {
-    if std.os.target() is .Windows {
-        if handle >= 1 {
-            McpPipe.close_slot(handle)
-            handle = -1
-        }
-        return
-    }
-    if handle >= 0 {
-        let fd = std.os.from_raw(handle)
-        handle = -1
-        std.sys.Net.close_quiet(move fd)
-    }
-}
-
-priv fn active_slot_close(mut s: ActiveSlot) needs { McpPipe, std.sys.Net } {
+priv fn active_slot_close(mut pool: SlotPool, mut s: ActiveSlot) needs { McpHost } {
     let f1 = s.fd
     s.fd = -1
-    slot_close_handle(mut f1)
+    slot_pool_close_handle(mut pool, mut f1)
     let f2 = s.status_fd
     s.status_fd = -1
-    slot_close_handle(mut f2)
+    slot_pool_close_handle(mut pool, mut f2)
     if s.sensitive {
         s.tx.zeroize()
         s.rx.zeroize()
@@ -727,150 +746,6 @@ priv fn active_slot_close(mut s: ActiveSlot) needs { McpPipe, std.sys.Net } {
     s.rx.clear()
     s.status_tx.clear()
     s.status_rx.clear()
-}
-
-/// Connect one non-blocking daemon handle (Unix socket or Windows named-pipe slot).
-/// Returns `.Err((not_running, message))`.
-priv fn slot_connect(socket_path: str) -> Result<i32, (bool, str)>
-    needs { McpPipe, std.sys.Unix, std.sys.Net }
-{
-    if std.os.target() is .Windows {
-        let pipe = match resolve_windows_pipe(socket_path) {
-            .Ok(p) => p,
-            .Err(pair) => return .Err(pair),
-        }
-        let idx = McpPipe.open_slot(pipe)
-        if idx == -1 {
-            return .Err((true, "isocastd is not running: local pipe absent"))
-        }
-        if idx < 1 {
-            return .Err((false, "cannot connect to authenticated local Isocast pipe"))
-        }
-        return .Ok(idx)
-    }
-    let fd = std.sys.Unix.connect(socket_path) catch {
-        e => {
-            let reason = e.kind.message()
-            return .Err((true, "isocastd is not running or unreachable at $socket_path ($reason); start Isocast or run `isocast status`"))
-        },
-    }
-    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
-        std.sys.Net.close_quiet(move fd)
-        return .Err((false, "failed to configure socket: ${e.kind.message()}"))
-    }
-    .Ok(std.os.into_raw(move fd))
-}
-
-/// 0 = still sending, 1 = flushed, 2 = error
-/// R5: on Windows, a timed-out overlapped pipe write (`-2`) is treated as a
-/// lost connection rather than retried from the old offset, preventing partial
-/// duplicate writes on the wire.
-priv fn slot_flush(
-    handle: i32,
-    mut tx: std.bytes.Bytes,
-    mut off: u64,
-    sensitive: bool,
-    mut progress: bool,
-) -> u8 needs { McpPipe, std.sys.Net } {
-    if std.os.target() is .Windows {
-        while off < tx.len() {
-            let end = std.num.min(off + SLOT_READ_CHUNK, tx.len())
-            let n = McpPipe.write_slot(handle, tx.view_range(off, end), 250)
-            if n <= 0 { return 2 }
-            off += n.to_u64()
-            progress = true
-        }
-        if sensitive { tx.zeroize() }
-        tx.clear()
-        off = 0
-        return 1
-    }
-    while off < tx.len() {
-        let fd = std.os.from_raw(handle)
-        let r = try std.sys.Net.send_from(fd, tx, off)
-        let _ = std.os.into_raw(move fd)
-        match r {
-            .Ok(n) => {
-                if n == 0 { return 2 }
-                off += n
-                progress = true
-            },
-            .Err(e) => {
-                if e.kind is .WouldBlock || e.kind.is_interrupted() {
-                    return 0
-                }
-                return 2
-            },
-        }
-    }
-    if sensitive { tx.zeroize() }
-    tx.clear()
-    off = 0
-    1
-}
-
-priv const SLOT_READ_CHUNK: u64 = 64 * 1024
-
-/// Non-blocking line read with `scan_from` cursor (O(N), zero partial-line rescan).
-/// 0 = pending, 1 = line copied into `line_out`, 2 = eof/error, 3 = line too long.
-/// Sets `progress = true` whenever at least one byte was read from the daemon.
-priv fn slot_read_line(
-    handle: i32,
-    mut rx: std.bytes.Bytes,
-    mut scan_from: u64,
-    mut line_out: std.bytes.Bytes,
-    mut progress: bool,
-) -> u8 needs { McpPipe, std.sys.Net } {
-    loop {
-        let v = rx.view_of()
-        let start = if scan_from <= v.len() { scan_from } else { 0 }
-        let nl = std.bytes.find_byte(v, start, v.len(), '\n')
-        if nl < v.len() {
-            line_out.clear()
-            line_out.reserve(nl)
-            line_out.push_bytes(v[0..nl])
-            rx.consume(nl + 1)
-            scan_from = 0
-            return 1
-        }
-        scan_from = v.len()
-        if rx.len() >= MAX_DAEMON_LINE {
-            return 3
-        }
-        let want = std.num.min(SLOT_READ_CHUNK, MAX_DAEMON_LINE - rx.len())
-        if std.os.target() is .Windows {
-            let prev = rx.len()
-            let end = prev + want
-            rx.resize(end, 0)
-            let n = McpPipe.read_slot(handle, mut rx.slice_mut(prev, end), 0)
-            if n == -3 {
-                rx.truncate(prev)
-                return 0
-            }
-            if n <= 0 {
-                rx.truncate(prev)
-                return 2
-            }
-            rx.truncate(prev + n.to_u64())
-            progress = true
-            continue
-        }
-        let fd = std.os.from_raw(handle)
-        let r = try std.sys.Net.recv_upto(fd, mut rx, want)
-        let _ = std.os.into_raw(move fd)
-        match r {
-            .Ok(n) => {
-                if n == 0 { return 2 }
-                progress = true
-                continue
-            },
-            .Err(e) => {
-                if e.kind is .WouldBlock { return 0 }
-                if e.kind.is_interrupted() { continue }
-                return 2
-            },
-        }
-    }
 }
 
 priv fn encode_daemon_rpc(mut tx: std.bytes.Bytes, id: u64, method: str, params_raw: [u8], caller_by: str) {
@@ -905,18 +780,21 @@ priv fn parse_daemon_rpc_reply(line: [u8], expected_id: u64, compact_status: boo
     if !root.is_object() {
         return .Err { msg: "isocastd sent an unreadable response" }
     }
-    if root.get("id") is .Some(rid) && rid.as_u64() != .Some(expected_id) {
-        return .Err { msg: "isocastd returned a mismatched response id" }
+    let has_error = root.get("error") is .Some(ev) && !ev.is_null()
+    if !isocast.remote_client.valid_response_id(root, expected_id, has_error) {
+        return .Err { msg: "isocastd returned a missing or mismatched response id" }
     }
-    if root.get("error") is .Some(ev) && !ev.is_null() {
-        let msg = if ev.get("message") is .Some(mv) { mv.as_str() ?? "engine error" } else { "engine error" }
+    if has_error {
+        let msg = if root.get("error") is .Some(ev) && ev.get("message") is .Some(mv) { mv.as_str() ?? "engine error" } else { "engine error" }
         return .Err { msg }
     }
     let out = std.bytes.Bytes.new()
     if root.get("result") is .Some(rv) {
         let rb = rv.raw_bytes()
         if compact_status {
-            compact_status_into(rb, mut out)
+            if compact_status_into(rb, mut out) is .Err(em) {
+                return .Err { msg: em }
+            }
         } else {
             out.reserve(rb.len())
             out.push_bytes(rb)
@@ -927,14 +805,26 @@ priv fn parse_daemon_rpc_reply(line: [u8], expected_id: u64, compact_status: boo
     .Ok { json: move out }
 }
 
-priv fn apply_status_snapshot_to_wait(line: [u8], ids: Vec<str>, mut states: Vec<SourceStateEntry>) -> Option<str> {
+priv fn apply_status_snapshot_to_wait(
+    line: [u8],
+    ids: Vec<str>,
+    mut states: Vec<SourceStateEntry>,
+    other_bytes: u64,
+) -> Option<str> {
     let opts = std.json.ParseOptions { max_depth: 128, surrogates: .Reject }
     let doc = std.json.Doc.parse_bytes_with(line, opts) catch {
         std.json.Bad { .. } => return .Some("wait: unreadable status response from isocastd"),
     }
     let root = doc.root()
-    if root.get("error") is .Some(ev) && !ev.is_null() {
-        let msg = if ev.get("message") is .Some(mv) { mv.as_str() ?? "status error" } else { "status error" }
+    if !root.is_object() {
+        return .Some("wait: unreadable status response from isocastd")
+    }
+    let has_error = root.get("error") is .Some(ev) && !ev.is_null()
+    if !isocast.remote_client.valid_response_id(root, 1, has_error) {
+        return .Some("wait: status response had a missing or mismatched id")
+    }
+    if has_error {
+        let msg = if root.get("error") is .Some(ev) && ev.get("message") is .Some(mv) { mv.as_str() ?? "status error" } else { "status error" }
         return .Some(msg)
     }
     if root.get("result") is .Some(res) && res.get("engine") is .Some(eng) && eng.get("sources") is .Some(srcs) && srcs.is_array() {
@@ -942,7 +832,9 @@ priv fn apply_status_snapshot_to_wait(line: [u8], ids: Vec<str>, mut states: Vec
         while it.next(srcs) is .Some(s) {
             if s.get("source") is .Some(sv) && sv.as_str() is .Some(sid) {
                 if str_vec_has(ids, sid) {
-                    source_states_upsert(mut states, sid, std.text.from_utf8_lossy(s.raw_bytes()))
+                    if source_states_upsert_bounded(mut states, sid, std.text.from_utf8_lossy(s.raw_bytes()), other_bytes) is .Some(em) {
+                        return .Some(em)
+                    }
                 }
             }
         }
@@ -952,18 +844,23 @@ priv fn apply_status_snapshot_to_wait(line: [u8], ids: Vec<str>, mut states: Vec
 
 /// Re-open `s.fd` and start sending a fresh daemon RPC (used by `UndoGuarded` phases).
 priv fn slot_start_next_rpc(
+    mut pool: SlotPool,
     mut s: ActiveSlot,
-    socket_path: str,
     caller_by: str,
     method: str,
     params_raw: [u8],
-) -> Option<str> needs { McpPipe, std.sys.Unix, std.sys.Net } {
+) -> Option<str> needs { McpHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if !pool.remote_engine.is_empty() {
+        if isocast.remote_client.check_remote_call(method, params_raw) is .Some(reason) {
+            return .Some(reason)
+        }
+    }
     let f0 = s.fd
     s.fd = -1
-    slot_close_handle(mut f0)
+    slot_pool_close_handle(mut pool, mut f0)
     s.rx.clear()
     s.rx_scan = 0
-    let fd = match slot_connect(socket_path) {
+    let fd = match slot_pool_connect(mut pool, s.wait_deadline_ns) {
         .Ok(f) => f,
         .Err((_, em)) => return .Some(em),
     }
@@ -971,20 +868,58 @@ priv fn slot_start_next_rpc(
     encode_daemon_rpc(mut s.tx, 1, method, params_raw, caller_by)
     s.tx_off = 0
     let flush_p = false
-    if slot_flush(s.fd, mut s.tx, mut s.tx_off, false, mut flush_p) == 2 {
-        return .Some("lost the connection to isocastd")
+    if slot_pool_flush(mut pool, s.fd, mut s.tx, mut s.tx_off, false, mut flush_p) == 2 {
+        return .Some(slot_pool_take_err(mut pool, s.fd, "lost the connection to isocastd"))
     }
     .None
 }
 
 priv fn start_active_slot(
+    mut pool: SlotPool,
     mut op: QueuedOp,
-    socket_path: str,
     caller_by: str,
-) -> Result<ActiveSlot, (bool, str)> needs { McpPipe, std.sys.Unix, std.sys.Net } {
-    let fd = match slot_connect(socket_path) {
+) -> Result<ActiveSlot, (bool, str)> needs { McpHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let tx = std.bytes.Bytes.with_capacity(256)
+    let wire_method = ""
+    let wire_params = std.bytes.Bytes.new()
+    match op.kind {
+        .Rpc => {
+            wire_method = if op.method == "status" { "status" } else { op.method.clone() }
+            if op.method != "status" && op.params_bytes.len() > 0 {
+                wire_params.push_bytes(op.params_bytes.view_of())
+            }
+        },
+        .UndoGuarded => {
+            // Phase 0: query active collection via `status` (C02-07).
+            wire_method = "status"
+        },
+        .WaitEvent => {
+            wire_method = "watch"
+            wire_params.push_str("{\"kinds\":[")
+            std.json.push_str(mut wire_params, op.event_kind)
+            wire_params.push_str("],\"except\":[]}")
+        },
+        .WaitSources => {
+            wire_method = "watch"
+            wire_params.push_str("{\"kinds\":[\"source_changed\"],\"except\":[]}")
+        },
+    }
+    if !pool.remote_engine.is_empty() {
+        if isocast.remote_client.check_remote_call(wire_method, wire_params.view_of()) is .Some(reason) {
+            if op.sensitive { wire_params.zeroize() }
+            queued_op_zeroize(mut op)
+            let prefix = if op.kind is .Rpc || op.kind is .UndoGuarded {
+                "isocast.${op.method}: ${reason}"
+            } else {
+                "wait: ${reason}"
+            }
+            return .Err((false, prefix))
+        }
+    }
+    let fd = match slot_pool_connect(mut pool, op.wait_deadline_ns) {
         .Ok(f) => f,
         .Err((not_running, em)) => {
+            if op.sensitive { wire_params.zeroize() }
             queued_op_zeroize(mut op)
             if op.kind is .Rpc && op.is_shutdown_idle && not_running {
                 // Never launch a stopped daemon for shutdown_if_idle; return null.
@@ -998,39 +933,20 @@ priv fn start_active_slot(
             return .Err((false, prefix))
         },
     }
-    let tx = std.bytes.Bytes.with_capacity(256)
-    match op.kind {
-        .Rpc => {
-            let eff_method = if op.method == "status" { "status" } else { op.method }
-            let eff_params: [u8] = if op.method == "status" { "" } else { op.params_bytes.view_of() }
-            encode_daemon_rpc(mut tx, 1, eff_method, eff_params, caller_by)
-        },
-        .UndoGuarded => {
-            // Phase 0: query active collection via `status` (C02-07).
-            encode_daemon_rpc(mut tx, 1, "status", "", caller_by)
-        },
-        .WaitEvent => {
-            let wp = std.bytes.Bytes.with_capacity(64)
-            wp.push_str("{\"kinds\":[")
-            std.json.push_str(mut wp, op.event_kind)
-            wp.push_str("],\"except\":[]}")
-            encode_daemon_rpc(mut tx, 1, "watch", wp.view_of(), caller_by)
-        },
-        .WaitSources => {
-            encode_daemon_rpc(mut tx, 1, "watch", "{\"kinds\":[\"source_changed\"],\"except\":[]}", caller_by)
-        },
-    }
+    encode_daemon_rpc(mut tx, 1, wire_method, wire_params.view_of(), caller_by)
+    if op.sensitive { wire_params.zeroize() }
     queued_op_zeroize(mut op)
     let tx_off: u64 = 0
     let flush_p = false
-    if slot_flush(fd, mut tx, mut tx_off, op.sensitive, mut flush_p) == 2 {
+    if slot_pool_flush(mut pool, fd, mut tx, mut tx_off, op.sensitive, mut flush_p) == 2 {
+        let why = slot_pool_take_err(mut pool, fd, "lost the connection to isocastd")
         let f0 = fd
-        slot_close_handle(mut f0)
+        slot_pool_close_handle(mut pool, mut f0)
         if op.sensitive { tx.zeroize() }
         let msg = if op.kind is .Rpc || op.kind is .UndoGuarded {
-            "isocast.${op.method}: lost the connection to isocastd"
+            "isocast.${op.method}: ${why}"
         } else {
-            "wait: failed to send watch request to isocastd"
+            "wait: ${why}"
         }
         return .Err((false, msg))
     }
@@ -1068,19 +984,20 @@ priv fn start_active_slot(
 }
 
 priv fn step_active_slot(
+    mut pool: SlotPool,
     mut s: ActiveSlot,
-    socket_path: str,
     caller_by: str,
     now_ns: u64,
     mut progress: bool,
-) -> SlotStep needs { McpPipe, std.sys.Unix, std.sys.Net } {
+) -> SlotStep needs { McpHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if s.tx_off < s.tx.len() {
-        let f_st = slot_flush(s.fd, mut s.tx, mut s.tx_off, s.sensitive, mut progress)
+        let f_st = slot_pool_flush(mut pool, s.fd, mut s.tx, mut s.tx_off, s.sensitive, mut progress)
         if f_st == 2 {
+            let why = slot_pool_take_err(mut pool, s.fd, "lost the connection to isocastd")
             let msg = if s.kind is .Rpc || s.kind is .UndoGuarded {
-                "isocast.${s.method}: lost the connection to isocastd"
+                "isocast.${s.method}: ${why}"
             } else {
-                "wait: lost the connection to isocastd"
+                "wait: ${why}"
             }
             return .Err { msg }
         }
@@ -1089,10 +1006,13 @@ priv fn step_active_slot(
     match s.kind {
         .Rpc => {
             let line = std.bytes.Bytes.new()
-            let r = slot_read_line(s.fd, mut s.rx, mut s.rx_scan, mut line, mut progress)
+            let r = slot_pool_read_line(mut pool, s.fd, mut s.rx, mut s.rx_scan, mut line, mut progress)
             if r == 0 { return .Pending }
             if r == 3 { return .Err { msg: "isocast.${s.method}: isocastd response exceeded 32 MiB limit" } }
-            if r == 2 { return .Err { msg: "isocast.${s.method}: isocastd closed the connection" } }
+            if r == 2 {
+                let why = slot_pool_take_err(mut pool, s.fd, "isocastd closed the connection")
+                return .Err { msg: "isocast.${s.method}: ${why}" }
+            }
             match parse_daemon_rpc_reply(line.view_of(), 1, s.compact_status) {
                 .Ok { json } => .Ok { json },
                 .Err { msg } => .Err { msg: "isocast.${s.method}: ${msg}" },
@@ -1101,10 +1021,13 @@ priv fn step_active_slot(
         },
         .UndoGuarded => {
             let line = std.bytes.Bytes.new()
-            let r = slot_read_line(s.fd, mut s.rx, mut s.rx_scan, mut line, mut progress)
+            let r = slot_pool_read_line(mut pool, s.fd, mut s.rx, mut s.rx_scan, mut line, mut progress)
             if r == 0 { return .Pending }
             if r == 3 { return .Err { msg: "isocast.history_undo: isocastd response exceeded 32 MiB limit" } }
-            if r == 2 { return .Err { msg: "isocast.history_undo: isocastd closed the connection" } }
+            if r == 2 {
+                let why = slot_pool_take_err(mut pool, s.fd, "isocastd closed the connection")
+                return .Err { msg: "isocast.history_undo: ${why}" }
+            }
             if s.undo_phase == 0 {
                 if now_ns >= s.wait_deadline_ns {
                     return .Err { msg: "isocast.history_undo: script timed out" }
@@ -1129,7 +1052,7 @@ priv fn step_active_slot(
                 }
                 lp.push_byte('}')
                 s.undo_phase = 1
-                if slot_start_next_rpc(mut s, socket_path, caller_by, "history_list", lp.view_of()) is .Some(em) {
+                if slot_start_next_rpc(mut pool, mut s, caller_by, "history_list", lp.view_of()) is .Some(em) {
                     return .Err { msg: "isocast.history_undo: ${em}" }
                 }
                 return .Pending
@@ -1144,7 +1067,9 @@ priv fn step_active_slot(
                     .Err { msg } => return .Err { msg: "isocast.history_undo: ${msg}" },
                     .Pending => return .Pending,
                 }
-                let latest = match check_undo_ownership(list_json.view_of(), caller_by, s.undo_steps) {
+                let lim = std.num.clamp(if s.undo_steps > 180 { 200 } else { s.undo_steps + 20 }, 20, 200)
+                let own_by = daemon_history_by(pool.remote_engine, caller_by)
+                let latest = match check_undo_ownership(list_json.view_of(), own_by, s.undo_steps, lim) {
                     .Ok(id) => id.clone(),
                     .Err(em) => return .Err { msg: "isocast.history_undo: ${em}" },
                 }
@@ -1161,7 +1086,7 @@ priv fn step_active_slot(
                 }
                 fp.push_byte('}')
                 s.undo_phase = 2
-                if slot_start_next_rpc(mut s, socket_path, caller_by, "history_undo", fp.view_of()) is .Some(em) {
+                if slot_start_next_rpc(mut pool, mut s, caller_by, "history_undo", fp.view_of()) is .Some(em) {
                     return .Err { msg: "isocast.history_undo: ${em}" }
                 }
                 return .Pending
@@ -1174,26 +1099,42 @@ priv fn step_active_slot(
         },
         .WaitEvent => {
             let line = std.bytes.Bytes.new()
+            let lines_read: u64 = 0
+            let bytes_read: u64 = 0
             loop {
-                let r = slot_read_line(s.fd, mut s.rx, mut s.rx_scan, mut line, mut progress)
+                if std.sys.Clock.now() >= s.wait_deadline_ns {
+                    return .Err { msg: "wait: timed out waiting for event \"${s.event_kind}\"" }
+                }
+                if lines_read >= WAIT_MAX_LINES_PER_STEP || bytes_read >= WAIT_MAX_BYTES_PER_STEP {
+                    progress = true
+                    break
+                }
+                let r = slot_pool_read_line(mut pool, s.fd, mut s.rx, mut s.rx_scan, mut line, mut progress)
                 if r == 0 { break }
                 if r == 3 { return .Err { msg: "wait: event line exceeded limit" } }
-                if r == 2 { return .Err { msg: "wait: isocastd closed watch connection" } }
+                if r == 2 {
+                    let why = slot_pool_take_err(mut pool, s.fd, "isocastd closed watch connection")
+                    return .Err { msg: "wait: ${why}" }
+                }
+                lines_read += 1
+                bytes_read += line.len() + 1
                 let opts = std.json.ParseOptions { max_depth: 128, surrogates: .Reject }
                 let doc = std.json.Doc.parse_bytes_with(line.view_of(), opts) catch {
                     std.json.Bad { .. } => return .Err { msg: "wait: unreadable watch frame" },
                 }
                 let root = doc.root()
+                if !root.is_object() { return .Err { msg: "wait: unreadable watch frame" } }
                 if !s.subscribed {
-                    if root.get("error") is .Some(ev) && !ev.is_null() {
-                        let em = if ev.get("message") is .Some(mv) { mv.as_str() ?? "watch refused" } else { "watch refused" }
+                    let has_error = root.get("error") is .Some(ev) && !ev.is_null()
+                    if !isocast.remote_client.valid_response_id(root, 1, has_error) {
+                        return .Err { msg: "wait: unexpected initial watch response" }
+                    }
+                    if has_error {
+                        let em = if root.get("error") is .Some(ev) && ev.get("message") is .Some(mv) { mv.as_str() ?? "watch refused" } else { "watch refused" }
                         return .Err { msg: em }
                     }
-                    if root.get("id") is .Some(rid) && rid.as_u64() == .Some(1) {
-                        s.subscribed = true
-                        continue
-                    }
-                    return .Err { msg: "wait: unexpected initial watch response" }
+                    s.subscribed = true
+                    continue
                 }
                 if root.get("method") is .Some(mv) && mv.as_str() == .Some("event") {
                     if root.get("params") is .Some(pv) && run_event_matches(pv, s.event_kind, s.filter_json) {
@@ -1205,84 +1146,123 @@ priv fn step_active_slot(
                     }
                 }
             }
-            if now_ns >= s.wait_deadline_ns {
+            if s.rx.is_empty() && s.rx.cap() > SHRINK_THRESHOLD {
+                s.rx = std.bytes.Bytes.new()
+            }
+            if std.sys.Clock.now() >= s.wait_deadline_ns || now_ns >= s.wait_deadline_ns {
                 return .Err { msg: "wait: timed out waiting for event \"${s.event_kind}\"" }
             }
             .Pending
         },
         .WaitSources => {
-            // 1. Drain watch stream (ack first, then source_changed events).
+            // 1. Drain watch stream (bounded per step so floods cannot starve deadlines or cancel).
             let line = std.bytes.Bytes.new()
+            let lines_read: u64 = 0
+            let bytes_read: u64 = 0
             loop {
-                let r = slot_read_line(s.fd, mut s.rx, mut s.rx_scan, mut line, mut progress)
+                if std.sys.Clock.now() >= s.wait_deadline_ns {
+                    let joined = join_str_vec(s.source_ids, ", ")
+                    return .Err { msg: "wait: timed out waiting for sources [${joined}] to reach \"${s.want_state}\"" }
+                }
+                if lines_read >= WAIT_MAX_LINES_PER_STEP || bytes_read >= WAIT_MAX_BYTES_PER_STEP {
+                    progress = true
+                    break
+                }
+                let r = slot_pool_read_line(mut pool, s.fd, mut s.rx, mut s.rx_scan, mut line, mut progress)
                 if r == 0 { break }
                 if r == 3 { return .Err { msg: "wait: watch line exceeded limit" } }
-                if r == 2 { return .Err { msg: "wait: isocastd closed watch connection" } }
+                if r == 2 {
+                    let why = slot_pool_take_err(mut pool, s.fd, "isocastd closed watch connection")
+                    return .Err { msg: "wait: ${why}" }
+                }
+                lines_read += 1
+                bytes_read += line.len() + 1
                 let opts = std.json.ParseOptions { max_depth: 128, surrogates: .Reject }
                 let doc = std.json.Doc.parse_bytes_with(line.view_of(), opts) catch {
                     std.json.Bad { .. } => return .Err { msg: "wait: unreadable watch frame" },
                 }
                 let root = doc.root()
+                if !root.is_object() { return .Err { msg: "wait: unreadable watch frame" } }
                 if !s.subscribed {
-                    if root.get("error") is .Some(ev) && !ev.is_null() {
-                        let em = if ev.get("message") is .Some(mv) { mv.as_str() ?? "watch refused" } else { "watch refused" }
+                    let has_error = root.get("error") is .Some(ev) && !ev.is_null()
+                    if !isocast.remote_client.valid_response_id(root, 1, has_error) {
+                        return .Err { msg: "wait: unexpected initial watch response" }
+                    }
+                    if has_error {
+                        let em = if root.get("error") is .Some(ev) && ev.get("message") is .Some(mv) { mv.as_str() ?? "watch refused" } else { "watch refused" }
                         return .Err { msg: em }
                     }
-                    if root.get("id") is .Some(rid) && rid.as_u64() == .Some(1) {
-                        s.subscribed = true
-                        // Watch is registered; now query `status` so no transition slips.
-                        match slot_connect(socket_path) {
-                            .Ok(sfd) => {
-                                s.status_fd = sfd
-                                encode_daemon_rpc(mut s.status_tx, 1, "status", "", caller_by)
-                                s.status_tx_off = 0
-                                if slot_flush(s.status_fd, mut s.status_tx, mut s.status_tx_off, false, mut progress) == 2 {
-                                    return .Err { msg: "wait: failed to send status query" }
-                                }
-                            },
-                            .Err((_, em)) => return .Err { msg: em },
+                    s.subscribed = true
+                    // Watch is registered; now query `status` so no transition slips.
+                    if !pool.remote_engine.is_empty() {
+                        if isocast.remote_client.check_remote_call("status", []) is .Some(reason) {
+                            return .Err { msg: "wait: ${reason}" }
                         }
-                        continue
                     }
-                    return .Err { msg: "wait: unexpected initial watch response" }
+                    match slot_pool_connect(mut pool, s.wait_deadline_ns) {
+                        .Ok(sfd) => {
+                            s.status_fd = sfd
+                            encode_daemon_rpc(mut s.status_tx, 1, "status", "", caller_by)
+                            s.status_tx_off = 0
+                            if slot_pool_flush(mut pool, s.status_fd, mut s.status_tx, mut s.status_tx_off, false, mut progress) == 2 {
+                                let why = slot_pool_take_err(mut pool, s.status_fd, "failed to send status query")
+                                return .Err { msg: "wait: ${why}" }
+                            }
+                        },
+                        .Err((_, em)) => return .Err { msg: em },
+                    }
+                    continue
                 }
                 if root.get("method") is .Some(mv) && mv.as_str() == .Some("event") {
                     if root.get("params") is .Some(pv) && pv.get("status") is .Some(st) {
                         if st.get("source") is .Some(sv) && sv.as_str() is .Some(sid) {
                             if str_vec_has(s.source_ids, sid) {
                                 let raw_s = std.text.from_utf8_lossy(st.raw_bytes())
-                                if s.status_done {
-                                    source_states_upsert(mut s.states, sid, raw_s)
+                                let err_opt = if s.status_done {
+                                    source_states_upsert_bounded(mut s.states, sid, raw_s, 0)
                                 } else {
-                                    s.buffered_updates.push(SourceStateEntry { id: sid.clone(), json: raw_s })
+                                    source_states_upsert_bounded(mut s.buffered_updates, sid, raw_s, source_states_bytes(s.states))
+                                }
+                                if err_opt is .Some(em) {
+                                    return .Err { msg: em }
                                 }
                             }
                         }
                     }
                 }
             }
+            if s.rx.is_empty() && s.rx.cap() > SHRINK_THRESHOLD {
+                s.rx = std.bytes.Bytes.new()
+            }
             // 2. Drive the one-shot `status` RPC if still in flight.
             if s.subscribed && !s.status_done && s.status_fd >= 0 {
                 if s.status_tx_off < s.status_tx.len() {
-                    if slot_flush(s.status_fd, mut s.status_tx, mut s.status_tx_off, false, mut progress) == 2 {
-                        return .Err { msg: "wait: failed writing status query" }
+                    if slot_pool_flush(mut pool, s.status_fd, mut s.status_tx, mut s.status_tx_off, false, mut progress) == 2 {
+                        let why = slot_pool_take_err(mut pool, s.status_fd, "failed writing status query")
+                        return .Err { msg: "wait: ${why}" }
                     }
                 }
                 let sline = std.bytes.Bytes.new()
-                let sr = slot_read_line(s.status_fd, mut s.status_rx, mut s.status_rx_scan, mut sline, mut progress)
+                let sr = slot_pool_read_line(mut pool, s.status_fd, mut s.status_rx, mut s.status_rx_scan, mut sline, mut progress)
                 if sr == 3 { return .Err { msg: "wait: status response exceeded limit" } }
-                if sr == 2 { return .Err { msg: "wait: isocastd closed status connection" } }
+                if sr == 2 {
+                    let why = slot_pool_take_err(mut pool, s.status_fd, "isocastd closed status connection")
+                    return .Err { msg: "wait: ${why}" }
+                }
                 if sr == 1 {
                     let sfd0 = s.status_fd
                     s.status_fd = -1
-                    slot_close_handle(mut sfd0)
-                    if apply_status_snapshot_to_wait(sline.view_of(), s.source_ids, mut s.states) is .Some(em) {
+                    slot_pool_close_handle(mut pool, mut sfd0)
+                    let buf_bytes = source_states_bytes(s.buffered_updates)
+                    if apply_status_snapshot_to_wait(sline.view_of(), s.source_ids, mut s.states, buf_bytes) is .Some(em) {
                         return .Err { msg: em }
                     }
-                    // Overlay any source_changed events that arrived while status was in flight.
+                    // Overlay the newest source_changed update per source received while status was in flight.
                     let bi: u64 = 0
                     while bi < s.buffered_updates.len() {
-                        source_states_upsert(mut s.states, s.buffered_updates[bi].id, s.buffered_updates[bi].json)
+                        if source_states_upsert_bounded(mut s.states, s.buffered_updates[bi].id, s.buffered_updates[bi].json, 0) is .Some(em) {
+                            return .Err { msg: em }
+                        }
                         bi += 1
                     }
                     s.buffered_updates.clear()
@@ -1301,7 +1281,7 @@ priv fn step_active_slot(
                     .Pending => {},
                 }
             }
-            if now_ns >= s.wait_deadline_ns {
+            if std.sys.Clock.now() >= s.wait_deadline_ns || now_ns >= s.wait_deadline_ns {
                 let joined = join_str_vec(s.source_ids, ", ")
                 return .Err { msg: "wait: timed out waiting for sources [${joined}] to reach \"${s.want_state}\"" }
             }
@@ -1436,6 +1416,24 @@ priv fn handle_child_call_req(
                 }
                 return .None
             }
+        }
+    }
+
+    // Enforce shared remote policy (local-only methods, conditional flags,
+    // server overrides, setup/URL credentials) BEFORE queueing or connecting.
+    if daemon_is_remote(srv.conn) {
+        let chk_params: [u8] = if method == "status" {
+            []
+        } else if eff_params is .Some(pv) {
+            pv.raw_bytes()
+        } else {
+            []
+        }
+        if isocast.remote_client.check_remote_call(method, chk_params) is .Some(reason) {
+            if !enqueue_child_reply_err(mut child_tx, srv.scrub, cid, "isocast.${method}: ${reason}") {
+                return .Some("`isocast-run` stdin buffer limit exceeded")
+            }
+            return .None
         }
     }
 
@@ -1861,7 +1859,7 @@ priv fn run_script_broker(
     timeout_secs: f64,
     active_id_raw: [u8],
     mut out: std.bytes.Bytes,
-) -> bool needs { McpPipe, McpNative, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+) -> bool needs { McpHost, McpNative, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
     // S7 / R4: honour already-pipelined or pre-queued cancellation (or broken stdout)
     // before spawning the helper.
     match poll_mcp_stdin_cancel(mut mcp_in, active_id_raw) {
@@ -1910,7 +1908,8 @@ priv fn run_script_broker(
     let script_deadline_ns = started_ns + timeout_ns
     let kill_deadline_ns = script_deadline_ns + RUN_GRACE_NS
     let next_rss_check_ns = started_ns + RUN_RSS_CHECK_NS
-    let socket_path = resolve_socket_path()
+    let socket_path = if daemon_is_remote(srv.conn) { "" } else { resolve_socket_path() }
+    let pool = slot_pool_new(srv.conn.remote_engine, socket_path)
 
     let rx_buf = std.bytes.Bytes.with_capacity(4096)
     let rx_scan: u64 = 0
@@ -2031,10 +2030,10 @@ priv fn run_script_broker(
                 queue_head = 0
             }
 
-            if op0.method != "shutdown_if_idle" {
+            if !daemon_is_remote(srv.conn) && op0.method != "shutdown_if_idle" {
                 let _ = mcp_ensure_engine(mut srv.conn, op0.method)
             }
-            match start_active_slot(mut op0, socket_path, srv.caller_by) {
+            match start_active_slot(mut pool, mut op0, srv.caller_by) {
                 .Ok(slot) => slots.push(move slot),
                 .Err((is_ok_val, text)) => {
                     let ok = if is_ok_val {
@@ -2052,18 +2051,18 @@ priv fn run_script_broker(
         }
         if finished { break }
 
-        // 6. Step all active non-blocking Unix sockets / Windows pipe slots concurrently.
+        // 6. Step all active non-blocking local or remote slots concurrently.
         if slots.len() > 0 {
             let cur_now = std.sys.Clock.now()
             let keep: Vec<ActiveSlot> = []
             for s in move slots {
-                match step_active_slot(mut s, socket_path, srv.caller_by, cur_now, mut io_progress) {
+                match step_active_slot(mut pool, mut s, srv.caller_by, cur_now, mut io_progress) {
                     .Pending => keep.push(move s),
                     .Ok { json } => {
                         let cid = s.call_id
                         let smethod = s.method.clone()
                         let ssens = s.sensitive
-                        active_slot_close(mut s)
+                        active_slot_close(mut pool, mut s)
                         // S4: oversized daemon reply fails only this call, not the whole script.
                         let ok = if json.len() > RUN_MAX_JSON_BYTES {
                             enqueue_child_reply_err(
@@ -2081,7 +2080,7 @@ priv fn run_script_broker(
                     },
                     .Err { msg } => {
                         let cid = s.call_id
-                        active_slot_close(mut s)
+                        active_slot_close(mut pool, mut s)
                         if !enqueue_child_reply_err(mut child_tx, srv.scrub, cid, msg) {
                             failed_msg = "`isocast-run` stdin buffer limit exceeded"
                             finished = true
@@ -2246,8 +2245,9 @@ priv fn run_script_broker(
 
     // Close all active daemon/watch sockets and zeroize any remaining sensitive buffers.
     for s in move slots {
-        active_slot_close(mut s)
+        active_slot_close(mut pool, mut s)
     }
+    slot_pool_dispose(move pool)
     let qi = queue_head
     while qi < queue.len() {
         queued_op_zeroize(mut queue[qi])
@@ -2311,11 +2311,11 @@ test "event_matches and evaluate_source_wait match js.rs semantics" {
     assert !run_event_matches(scene.root(), "scene_changed", "{\"scene\":\"brb\"}")
 
     let states: Vec<SourceStateEntry> = []
-    source_states_upsert(mut states, "cam", "{\"source\":\"cam\",\"state\":\"opening\"}")
+    assert source_states_upsert_bounded(mut states, "cam", "{\"source\":\"cam\",\"state\":\"opening\"}", 0).is_none()
     assert evaluate_source_wait(["cam"], "settled", states) is .Pending
-    source_states_upsert(mut states, "cam", "{\"source\":\"cam\",\"state\":\"running\"}")
+    assert source_states_upsert_bounded(mut states, "cam", "{\"source\":\"cam\",\"state\":\"running\"}", 0).is_none()
     assert evaluate_source_wait(["cam"], "running", states) is .Ready { .. }
-    source_states_upsert(mut states, "cam", "{\"source\":\"cam\",\"state\":\"failed\",\"error\":\"busy\"}")
+    assert source_states_upsert_bounded(mut states, "cam", "{\"source\":\"cam\",\"state\":\"failed\",\"error\":\"busy\"}", 0).is_none()
     match evaluate_source_wait(["cam"], "running", states) {
         .Failed { msg } => assert msg == "source \"cam\" failed: busy",
         _ => assert false,
@@ -2386,4 +2386,25 @@ test "R3/R4: stdin queue stall preserves complete lines and pre-queued cancel is
         .Some((ov, b)) => assert !ov && b.len() > 0,
         .None => assert false,
     }
+}
+test "source_states_upsert_bounded deduplicates per source and caps wait memory at 1 MiB" {
+    let states: Vec<SourceStateEntry> = []
+    let big = std.text.repeat("x", 60000)
+    // Repeated updates for the same source replace in place without growing total bytes.
+    for _ in 0..50u64 {
+        assert source_states_upsert_bounded(mut states, "cam", big, 0).is_none()
+    }
+    assert states.len() == 1 && source_states_bytes(states) == 60003
+    // Exceeding 1 MiB total across states + other_bytes is rejected.
+    let huge = std.text.repeat("y", 600000)
+    assert source_states_upsert_bounded(mut states, "mic", huge, 500000) is .Some(em) && em.contains("memory limit")
+    // Hostile expanding status reply in parse_daemon_rpc_reply returns Err cleanly.
+    let bomb = std.bytes.Bytes.with_capacity(16384)
+    bomb.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"live\":{\"files\":[")
+    for i in 0..4000u64 {
+        if i > 0 { bomb.push_byte(',') }
+        bomb.push_str("{}")
+    }
+    bomb.push_str("]}}}")
+    assert parse_daemon_rpc_reply(bomb.view_of(), 1, true) is .Err { .. }
 }

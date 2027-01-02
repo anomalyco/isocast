@@ -1,5 +1,19 @@
 # Remote engines: any Isocast app on any Isocast engine
 
+> **Current engine note:** This is the original 2026-10-22 design. The shipped
+> Blood engine uses mutual TLS 1.3 with ALPN `isocast/2` (protocol 2, exact
+> version and commit match in `hello`), one-use `<32 hex>:<base64 DER>`
+> pairing invitations (`isocast remote pair --show --output FILE`), and
+> per-client roles (`viewer`, `operator`, `admin`). Earlier `isocast/1` peers
+> must update to the same build and pair again; upgrading from 0.0.19 leaves
+> remote control off with no imported peers. A fresh `isocast remote enable`
+> listens on `0.0.0.0:47470`; pass `--bind 127.0.0.1` for this computer only,
+> or `--bind 0.0.0.0` to switch a saved loopback bind back to the LAN. In the
+> app, open **File › Remote Engines…** (or pass `--engine` / `ISOCAST_ENGINE`). When a remote
+> engine is selected, the CLI refuses local-only commands and requests
+> carrying stream credentials or credential-like URLs (including SRT/RTMP
+> URLs and browser CSS URLs) before connecting.
+
 Ryan, 2026-10-22: any client should be able to drive any server. Scope now is
 **macOS ↔ Windows** (Mac app on a Windows engine, Windows app on a Mac
 engine, and each on its own kind). Linux comes later, so nothing here may

@@ -1,0 +1,682 @@
+/// Strict public engine settings, peer resolution, legacy default guard,
+/// and per-method remote timeout budgets. Private material lives separately.
+namespace isocast.remote_client
+
+pub const STORE_LIMIT: u64 = 1024 * 1024
+pub const NO_PEER: str = "no paired engine; use remote pair HOST:PORT --code-stdin"
+pub const LEGACY_PEER: str = "engine paired with the older isocast/1 protocol; pair again with an isocast/2 engine using remote pair HOST:PORT --code-stdin"
+
+pub struct Target {
+    pub address: str,
+    pub der: Vec<u8>,
+    pub client: str,
+}
+
+pub struct Trust {
+    pub other: Vec<(str, std.json.Value)> = [],
+    pub peers: Vec<std.json.Value> = [],
+}
+
+pub fn trust_get(t: Trust, key: str) -> std.json.Value {
+    for (k, v) in t.other { if k == key { return v.clone() } }
+    .Null
+}
+
+pub fn trust_put(mut t: Trust, key: str, value: std.json.Value) {
+    for i in 0..t.other.len() {
+        if t.other[i].0 == key { t.other[i].1 = value.clone(); return }
+    }
+    t.other.push((key.clone(), value.clone()))
+}
+
+priv fn js(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+
+priv fn j_object(fields: [(str, std.json.Value)]) -> std.json.Value {
+    let o = std.json.object()
+    for (k, v) in fields { o.push(k, v) }
+    o.finish()
+}
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    match try v.get(key) { .Ok(x) => x, .Err(_) => .Null }
+}
+
+priv fn text(v: std.json.Value, key: str) -> str {
+    match field(v, key).as_str() { .Some(s) => s.clone(), .None => "" }
+}
+
+priv fn j_str(node: std.json.DocNode, key: str) -> str {
+    if node.get(key) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+priv fn j_f64(node: std.json.DocNode, key: str, fb: f64) -> f64 {
+    if node.get(key) is .Some(v) { v.as_f64() ?? fb } else { fb }
+}
+
+priv fn parse_doc(raw: [u8]) -> Result<std.json.Doc, str> {
+    let opts = std.json.ParseOptions { max_depth: 128, surrogates: .Reject }
+    match try std.json.Doc.parse_bytes_with(raw, opts) {
+        .Ok(d) => .Ok(move d),
+        .Err(_) => .Err("invalid JSON"),
+    }
+}
+
+priv fn check_no_dup_keys(node: std.json.DocNode, sip: std.crypto.SipKey, depth: u64) -> Option<str> {
+    if depth > 64 { return .Some("JSON nested too deeply") }
+    if node.is_object() {
+        let count = node.len()
+        if count > 4096 { return .Some("object has too many keys") }
+        if count <= 8 {
+            let keys: Vec<str> = []
+            let it = node.fields()
+            while it.next(node) is .Some(f) {
+                let k = f.key_str()
+                for prev in keys { if prev == k { return .Some("duplicate JSON key `$k`") } }
+                keys.push(move k)
+                if f.value.is_object() || f.value.is_array() {
+                    if check_no_dup_keys(f.value, sip, depth + 1) is .Some(e) { return .Some(e) }
+                }
+            }
+        } else {
+            let seen = std.SecureMap.with_key_and_capacity<str, u8>(sip, count)
+            let it = node.fields()
+            while it.next(node) is .Some(f) {
+                let k = f.key_str()
+                if seen.contains_str(k) { return .Some("duplicate JSON key `$k`") }
+                seen.insert(move k, 1)
+                if f.value.is_object() || f.value.is_array() {
+                    if check_no_dup_keys(f.value, sip, depth + 1) is .Some(e) { return .Some(e) }
+                }
+            }
+        }
+    } else if node.is_array() {
+        let it = node.elems()
+        while it.next(node) is .Some(el) {
+            if el.is_object() || el.is_array() {
+                if check_no_dup_keys(el, sip, depth + 1) is .Some(e) { return .Some(e) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    st.kind is .Dir
+}
+
+priv fn windows_state(home: str) -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var_non_empty("LOCALAPPDATA") ?? std.path.join_in(.Windows, home, "AppData\\Local")
+    std.path.join_in(.Windows, base, "Isocast")
+}
+
+priv fn linux_support(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let legacy = std.path.join(home, ".isocast")
+    if is_dir(legacy) { return legacy }
+    if std.sys.Env.var_non_empty("XDG_DATA_HOME") is .Some(dh) {
+        if dh.starts_with("/") { return std.path.join(dh, "isocast") }
+    }
+    std.path.join(home, ".local/share/isocast")
+}
+
+pub fn default_store(file: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.home_dir() ?? ""
+    let support = if std.os.macos() { std.path.join(home, "Library/Application Support/Isocast") }
+        else if std.os.windows() { windows_state(home) } else { linux_support(home) }
+    let flavor = std.path.host_flavor()
+    std.path.join_in(flavor, std.path.join_in(flavor, support, "remote"), file)
+}
+
+pub fn store_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("ISOCAST_REMOTE_CLIENT") is .Some(path) { return path.clone() }
+    default_store("isocast-v2.json")
+}
+
+priv fn safe_engine_label(raw: str) -> str {
+    let out = ""
+    let limit = std.num.min(raw.len(), 64)
+    for i in 0..limit {
+        let b = raw.byte(i)
+        if b >= 32 && b < 127 && b != '"' && b != '\\' { std.text.push_byte(mut out, b) }
+    }
+    out
+}
+
+// Diagnostics / safety only: inspect legacy isocast.json(.default) so a saved
+// non-local default never silently executes commands on the local engine.
+priv fn legacy_default_name() -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    if std.sys.Env.var_non_empty("ISOCAST_REMOTE_CLIENT").is_some() { return .None }
+    let legacy = default_store("isocast.json")
+    let def_bytes = std.sys.Fs.read_regular_bounded_nofollow("$legacy.default", 65) catch {
+        e => {
+            if !(e.kind is .NotFound) {
+                fail failed("cannot read legacy default engine ($legacy.default: ${e.kind.message()}); pair again or pass --engine local")
+            }
+            std.bytes.Bytes.new()
+        },
+    }
+    if def_bytes.len() > 0 {
+        let id = (def_bytes.to_str() ?? fail failed("invalid legacy default engine; pair again or pass --engine local")).trim()
+        if !id.is_empty() && id != "local" { return .Some(id.clone()) }
+        return .None
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(legacy, STORE_LIMIT) ?? return .None
+    let .Ok(doc) = parse_doc(bytes.view_of()) else { return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    for key in ["default", "default_engine"] {
+        let val = j_str(root, key).trim()
+        if !val.is_empty() && val != "local" { return .Some(val.clone()) }
+    }
+    .None
+}
+
+pub enum SelectorKind {
+    Pin { hex: str },
+    Address,
+    Alias,
+}
+
+pub fn classify_selector(raw: str) -> SelectorKind {
+    if (try isocast.remote.Fingerprint.parse(raw)) is .Ok(pin) {
+        return .Pin { hex: pin.hex() }
+    }
+    if raw.contains("://") || raw.contains(":") || raw.contains(".") || raw.starts_with("[") || raw.ends_with("]")
+        || (try std.sys.IpAddr.parse(raw)).is_ok() {
+        return .Address
+    }
+    .Alias
+}
+
+/// Names reserved for explicit selectors cannot be claimed as engine aliases.
+pub fn is_deceptive_engine_name(name: str) -> bool {
+    let trimmed = name.trim()
+    if std.text.ascii_lower_str(trimmed) == "local" { return true }
+    !(classify_selector(trimmed) is .Alias)
+}
+
+/// Shared remote method preflight for CLI and MCP clients before connecting.
+pub fn check_remote_method(method: str) -> Option<str> {
+    isocast.remote.remote_method_denied(method)
+}
+
+/// Shared remote call policy check (method allowlist, conditional flags,
+/// server overrides, and setup/URL credentials) for CLI and MCP clients
+/// before connecting or sending on the wire.
+pub fn check_remote_call(method: str, params_raw: [u8]) -> Option<str> {
+    isocast.remote.remote_call_denied(method, params_raw)
+}
+
+/// Validate top-level JSON-RPC 2.0 response `id`: reject duplicate `id` keys,
+/// require an exact matching numeric `id` on every non-error response, and
+/// allow `null`/omitted `id` only on JSON-RPC error responses.
+pub fn valid_response_id(root: std.json.DocNode, expected: u64, has_error: bool) -> bool {
+    let seen = 0u64
+    let matched = false
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        if f.key_str() != "id" { continue }
+        seen += 1
+        if seen > 1 { return false }
+        matched = if f.value.is_null() { has_error } else { f.value.as_u64() == .Some(expected) }
+    }
+    if seen == 0 { has_error } else { matched }
+}
+
+priv fn find_v2_peer_id(path: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, STORE_LIMIT) ?? return .None
+    let .Ok(doc) = parse_doc(bytes.view_of()) else { return .None }
+    let peers = doc.root().get("peers") ?? return .None
+    if !peers.is_array() { return .None }
+    let found = ""
+    match classify_selector(name) {
+        .Pin { hex } => {
+            let rows = peers.elems()
+            while rows.next(peers) is .Some(row) {
+                let id = j_str(row, "id")
+                if id == hex {
+                    if !found.is_empty() { return .None }
+                    found = move id
+                }
+            }
+            return if found.is_empty() { .None } else { .Some(move found) }
+        },
+        .Address => {
+            let key = endpoint_key(j_object([("address", js(name))])) ?? return .None
+            if key.is_empty() { return .None }
+            let rows = peers.elems()
+            while rows.next(peers) is .Some(row) {
+                if (endpoint_key(j_object([("address", js(j_str(row, "address")))])) ?? "") == key {
+                    if !found.is_empty() { return .None }
+                    found = j_str(row, "id")
+                }
+            }
+            return if found.is_empty() { .None } else { .Some(move found) }
+        },
+        .Alias => {},
+    }
+    let rows = peers.elems()
+    while rows.next(peers) is .Some(row) {
+        let id = j_str(row, "id")
+        if id == name {
+            if !found.is_empty() { return .None }
+            found = move id
+        }
+    }
+    if !found.is_empty() { return .Some(move found) }
+    let key = endpoint_key(j_object([("address", js(name))])) ?? ""
+    let rows2 = peers.elems()
+    while rows2.next(peers) is .Some(row) {
+        let id = j_str(row, "id")
+        let matches = j_str(row, "name") == name
+            || (!key.is_empty() && (endpoint_key(j_object([("address", js(j_str(row, "address")))])) ?? "") == key)
+        if matches {
+            if !found.is_empty() { return .None }
+            found = move id
+        }
+    }
+    if found.is_empty() { .None } else { .Some(move found) }
+}
+
+pub fn read_v2_default(path: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    // A separate preference file: RemoteSettings rejects unknown fields.
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$path.default", 65) catch {
+        e => {
+            if e.kind is .NotFound { return .None }
+            fail failed("cannot read the default engine: ${e.kind.message()}")
+        },
+    }
+    let id = (bytes.to_str() ?? fail failed("invalid default engine")).trim()
+    if id == "local" { return .Some("local") }
+    if id.len() != 64 { fail failed("expected a pinned engine id or local") }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { fail failed("invalid default engine id") }
+    }
+    .Some(id.clone())
+}
+
+pub fn read_default(path: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    if read_v2_default(path)? is .Some(id) { return id }
+    if legacy_default_name()? is .Some(legacy_id) {
+        if find_v2_peer_id(path, legacy_id) is .Some(v2_id) { return v2_id }
+        let label = safe_engine_label(legacy_id)
+        let who = if label.is_empty() { "a remote engine" } else { "\"$label\"" }
+        fail failed("legacy isocast.json names non-local default $who with no matching isocast/2 pairing; pair again with `remote pair HOST:PORT --code-stdin` (and `engines default NAME`), run `engines default local`, or pass --engine local")
+    }
+    "local"
+}
+
+pub fn require_peer(peer: std.json.DocNode) -> std.json.Value fails { Error } {
+    if !peer.is_object() { fail failed("expected a paired engine object") }
+    let it = peer.fields()
+    while it.next(peer) is .Some(f) {
+        match f.key_str() {
+            "id" | "name" | "spki" | "paired_at" | "last_seen" | "address" | "connections" => {},
+            _ => fail failed("unexpected paired engine field"),
+        }
+    }
+    let v = peer.to_value()
+    let name = text(v, "name")
+    let spki = text(v, "spki")
+    let key = std.enc.base64_decode_vec(spki, .Standard) ?? fail failed("invalid base64 identity")
+    if key.len() != 44 || std.enc.hex_32(std.crypto.sha256(key)) != text(v, "id") {
+        fail failed("paired identity id does not match its pin")
+    }
+    let address = field(v, "address")
+    let seen = field(v, "last_seen")
+    let connections = field(v, "connections")
+    if name.is_empty() || field(v, "paired_at").as_u64().is_none()
+        || (!address.is_null() && !address.is_str()) || (!seen.is_null() && seen.as_u64().is_none())
+        || (!connections.is_null() && (connections.as_u64() ?? std.u64.MAX) > 4294967295) {
+        fail failed("invalid paired engine metadata")
+    }
+    for label in [name, address.as_str() ?? ""] {
+        for i in 0..label.len() {
+            if label.byte(i) < 32 || label.byte(i) == 127 { fail failed("control byte in engine name or address") }
+        }
+    }
+    let _ = endpoint_key(v)?
+    let fields = std.json.object()
+    for k in ["id", "name", "spki", "paired_at", "last_seen", "address"] { fields.push(k, field(v, k)) }
+    if !connections.is_null() { fields.push("connections", connections) }
+    fields.finish()
+}
+
+pub fn load_trust(path: str) -> Trust needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, STORE_LIMIT) catch {
+        e => {
+            if e.kind is .NotFound { return Trust {} }
+            fail failed("cannot open $path: ${e.kind.message()}")
+        },
+    }
+    let d = match parse_doc(bytes.view_of()) {
+        .Ok(doc) => doc,
+        .Err(e) => fail failed("paired engines: $e"),
+    }
+    let sip = std.crypto.SipKey.random() ?? fail failed("OS randomness unavailable")
+    if check_no_dup_keys(d.root(), sip, 0) is .Some(dup) {
+        fail failed("paired engines: $dup")
+    }
+    let root = d.root()
+    if !root.is_object() { fail failed("expected remote settings object") }
+    let config = Trust {}
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        let key = f.key_str()
+        match key {
+            "peers" => {
+                if !f.value.is_array() { fail failed("peers: expected an array") }
+                let rows = f.value.elems()
+                while rows.next(f.value) is .Some(row) { config.peers.push(require_peer(row)?) }
+            },
+            "enabled" | "port" | "bind" | "identity" => {
+                let value = f.value.to_value()
+                if key == "enabled" && value.as_bool().is_none() { fail failed("enabled: expected a Boolean") }
+                if !value.is_null() {
+                    if key == "port" && (value.as_u64() ?? std.u64.MAX) > 65535 { fail failed("invalid engine port") }
+                    if key == "bind" && !value.is_str() { fail failed("bind: expected a string") }
+                    if key == "identity" {
+                        if !value.is_object() { fail failed("expected a public client identity") }
+                        let label = text(value, "name")
+                        for i in 0..label.len() {
+                            if label.byte(i) < 32 || label.byte(i) == 127 { fail failed("invalid client identity name") }
+                        }
+                        let keys = f.value.fields()
+                        while keys.next(f.value) is .Some(part) {
+                            match part.key_str() {
+                                "id" | "name" | "spki" => {},
+                                _ => fail failed("unexpected client identity field"),
+                            }
+                        }
+                        let spki = std.enc.base64_decode_vec(text(value, "spki"), .Standard) ?? fail failed("invalid client identity")
+                        if spki.len() != 44 || label.is_empty() || std.enc.hex_32(std.crypto.sha256(spki)) != text(value, "id") {
+                            fail failed("invalid client identity or pin")
+                        }
+                        for k in ["name", "id", "spki"] {
+                            if !field(value, k).is_str() { fail failed("invalid client identity") }
+                        }
+                    }
+                }
+                trust_put(mut config, key, value)
+            },
+            _ => fail failed("unknown remote settings field; refusing to rewrite"),
+        }
+    }
+    config
+}
+
+pub fn find_peer(config: Trust, name: str, id_only: bool) -> Option<u64> fails { Error } {
+    // Treat pins and explicit addresses as typed selectors; never fall back to aliases.
+    let found: Option<u64> = .None
+    match classify_selector(name) {
+        .Pin { hex } => {
+            for i in 0..config.peers.len() {
+                if text(config.peers[i], "id") == hex {
+                    if found.is_some() { fail failed("duplicate paired engine id") }
+                    found = .Some(i)
+                }
+            }
+            return found
+        },
+        .Address => {
+            if id_only { return .None }
+            let key = endpoint_key(j_object([("address", js(name))]))?
+            if key.is_empty() { return .None }
+            for i in 0..config.peers.len() {
+                if endpoint_key(config.peers[i])? == key {
+                    if found.is_some() { fail failed("ambiguous paired address; give the engine id") }
+                    found = .Some(i)
+                }
+            }
+            return found
+        },
+        .Alias => {},
+    }
+    for i in 0..config.peers.len() {
+        if text(config.peers[i], "id") == name {
+            if found.is_some() { fail failed("duplicate paired engine id") }
+            found = .Some(i)
+        }
+    }
+    if found.is_some() || id_only { return found }
+    let key = endpoint_key(j_object([("address", js(name))])) ?? ""
+    for i in 0..config.peers.len() {
+        let peer = config.peers[i]
+        if text(peer, "name") == name || (!key.is_empty() && endpoint_key(peer)? == key) {
+            if found.is_some() { fail failed("ambiguous paired name; give the engine id") }
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+pub fn select_peer_index(config: Trust, name: str, id_only: bool) -> u64
+    needs { std.sys.Env, std.sys.Fs } fails { Error }
+{
+    find_peer(config, name, id_only)? ?? {
+        if legacy_peer(name) { fail failed(LEGACY_PEER) }
+        fail failed(NO_PEER)
+    }
+}
+
+// Diagnostics only: never import identities, trust or defaults from the legacy store.
+priv fn legacy_peer(name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("ISOCAST_REMOTE_CLIENT").is_some() { return false }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(default_store("isocast.json"), STORE_LIMIT) ?? return false
+    let .Ok(doc) = parse_doc(bytes.view_of()) else { return false }
+    let peers = doc.root().get("peers") ?? return false
+    if !peers.is_array() { return false }
+    let kind = classify_selector(name)
+    let key = endpoint_key(j_object([("address", js(name))])) ?? ""
+    let rows = peers.elems()
+    while rows.next(peers) is .Some(row) {
+        match kind {
+            .Pin { hex } => if j_str(row, "id") == hex { return true },
+            .Address => if !key.is_empty() && (endpoint_key(j_object([("address", js(j_str(row, "address")))])) ?? "") == key { return true },
+            .Alias => {
+                if j_str(row, "id") == name || j_str(row, "name") == name { return true }
+                if !key.is_empty() && (endpoint_key(j_object([("address", js(j_str(row, "address")))])) ?? "") == key { return true }
+            },
+        }
+    }
+    false
+}
+
+pub fn endpoint_key(peer: std.json.Value) -> str fails { Error } {
+    let address = std.text.ascii_lower_str(text(peer, "address"))
+    if address.is_empty() { return "" }
+    let host = address.strip_prefix("tls://") ?? address.clone()
+    let msg = "engine address: expected host[:port], without credentials or a URL path"
+    if host.is_empty() { fail failed(msg) }
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if b <= 32 || b == '/' || b == '@' || b == '?' || b == '#' || b == '\\' { fail failed(msg) }
+    }
+    if (try std.sys.IpAddr.parse(host)) is .Ok(ip) { return std.sys.SocketAddr.from_ip(ip, 47470).text() }
+    let port = 47470u64
+    let name = host.clone()
+    if (try std.text.rsplit_once(host, ":")) is .Ok(parts) && !host.ends_with("]") {
+        port = std.num.parse_u64(parts.after) ?? fail failed(msg)
+        if port == 0 || port > 65535 { fail failed(msg) }
+        name = parts.before.clone()
+    }
+    if name.starts_with("[") && name.ends_with("]") {
+        let ip = std.sys.Ipv6Addr.parse(name[1..(name.len() - 1)]) ?? fail failed(msg)
+        return "[${ip.text()}]:$port"
+    }
+    if name.is_empty() || name.contains(":") || name.contains("[") || name.contains("]") { fail failed(msg) }
+    "$name:$port"
+}
+
+pub fn select_target(name: str) -> Target
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { Error }
+{
+    let path = store_path()
+    let store = load_trust(path)?
+    let index = select_peer_index(store, name, false)?
+    let peer = store.peers[index]
+    let address = endpoint_key(peer)?
+    if address.is_empty() { fail failed("paired engine has no saved address") }
+    let client = text(trust_get(store, "identity"), "id")
+    if client.is_empty() { fail failed("missing client identity; use remote pair") }
+    let pin = text(peer, "id")
+    let data = std.sys.Fs.read_regular_bounded_nofollow("$path.$pin.crt", 4096) ?? fail failed("missing paired certificate; use remote pair")
+    let der = std.enc.base64_decode_vec(data.view_of(), .Standard) ?? fail failed("invalid paired certificate")
+    if certificate_pin(der)?.hex() != pin { fail failed("paired engine pin mismatch") }
+    Target { address, der, client }
+}
+
+pub fn remote_read_ms(method: str, params: [u8]) -> u64 {
+    if method == "start" || method == "stop" || method == "request_stop" { return 180000 }
+    if method == "chat_read" { return 40000 }
+    if method == "apply_checked" {
+        // Allow time to collect pictures after the requested wait.
+        let wait = if parse_doc(params) is .Ok(doc) { j_f64(doc.root(), "wait_seconds", 8.0) } else { 8.0 }
+        if wait >= 60.0 { return 105000 }
+        if wait > 15.0 { return (wait.ceil().to_u64() + 45) * 1000 }
+        return 60000
+    }
+    30000
+}
+
+test "paired identities reject mismatched pins and ambiguous names" {
+    let bad = std.json.Doc.parse("{\"id\":\"not-a-pin\",\"spki\":\"AQID\",\"name\":\"deck\",\"paired_at\":0}")?
+    assert (try require_peer(bad.root())).is_err()
+    let a = j_object([("id", js("one")), ("name", js("deck"))])
+    let b = j_object([("id", js("two")), ("name", js("deck"))])
+    let store = Trust { peers: [a.clone(), b.clone()] }
+    assert (try find_peer(store, "deck", false)).is_err()
+    assert find_peer(store, "two", true)? == .Some(1)
+    let pin = j_object([("id", js("deck")), ("name", js("other"))])
+    let conflict = Trust { peers: [a.clone(), b, pin] }
+    assert find_peer(conflict, "deck", false)? == .Some(2)
+    assert find_peer(conflict, "one", false)? == .Some(0)
+    assert (try find_peer(Trust { peers: [a.clone(), a] }, "one", false)).is_err()
+    assert endpoint_key(j_object([("address", js("tls://Example:047470"))]))? == "example:47470"
+    assert endpoint_key(j_object([("address", js("[::1]:47470"))]))? == endpoint_key(j_object([("address", js("::1"))]))?
+    assert (try endpoint_key(j_object([("address", js("name@host"))]))).is_err()
+}
+
+test "pinned targets match a normalized saved address and reject ambiguity" {
+    let a = j_object([("name", js("deck")), ("id", js("a")), ("address", js("tls://Example:47470"))])
+    let b = j_object([("name", js("Example")), ("id", js("b")), ("address", js("tls://other:47470"))])
+    let store = Trust { peers: [a, b] }
+    assert find_peer(store, "example:047470", false)? == .Some(0)
+    assert find_peer(store, "tls://EXAMPLE", false)? == .Some(0)
+    assert (try find_peer(store, "Example", false)).is_err()
+    assert find_peer(store, "example", true)?.is_none()
+    assert find_peer(store, "other:8080", false)?.is_none()
+}
+
+test "legacy non-local default fails closed unless matched in v2 or overridden" {
+    let env = std.sys.EnvMap.from([("HOME", "/home/demo"), ("XDG_DATA_HOME", "/home/demo/.local/share")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        let v2 = store_path()
+        let v1 = default_store("isocast.json")
+        let dir = std.path.parent_in(std.path.host_flavor(), v1) ?? ""
+        std.sys.Fs.make_dir_all(dir)?
+        assert read_default(v2)? == "local"
+
+        let pin = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        std.sys.Fs.write("$v1.default", std.bytes.of_str(pin).view_of().to_vec())?
+        let err1 = try read_default(v2)
+        assert err1 is .Err(e) && e.message.contains("pair again") && e.message.contains("--engine local")
+
+        std.sys.Fs.write(v2, std.bytes.of_str("{\"peers\":[{\"id\":\"$pin\",\"name\":\"deck\",\"address\":\"tls://127.0.0.1:47470\"}]}").view_of().to_vec())?
+        assert read_default(v2)? == pin
+
+        std.sys.Fs.remove("$v1.default")?
+        std.sys.Fs.remove(v2)?
+        std.sys.Fs.write(v1, std.bytes.of_str("{\"default\":\"deck\",\"peers\":[{\"id\":\"$pin\",\"name\":\"deck\"}]}").view_of().to_vec())?
+        let err2 = try read_default(v2)
+        assert err2 is .Err(e) && e.message.contains("pair again") && e.message.contains("engines default local") && e.message.contains("--engine local")
+        assert read_v2_default(v2)?.is_none()
+
+        let err3 = try select_peer_index(Trust {}, "deck", false)
+        assert err3 is .Err(e) && e.message.contains("isocast/1")
+
+        std.sys.Fs.write("$v2.default", std.bytes.of_str("local").view_of().to_vec())?
+        assert read_default(v2)? == "local"
+    }
+}
+
+test "remote reply budgets include long polls, finalization and picture collection" {
+    for method in ["start", "stop", "request_stop"] { assert remote_read_ms(method, []) == 180000 }
+    assert remote_read_ms("status", []) == 30000
+    assert remote_read_ms("chat_read", []) == 40000
+    assert remote_read_ms("apply_checked", []) == 60000
+    assert remote_read_ms("apply_checked", "{\"wait_seconds\":15.1}") == 61000
+    assert remote_read_ms("apply_checked", "{\"wait_seconds\":500}") == 105000
+}
+
+test "typed selectors never resolve unmatched pins or explicit addresses by alias" {
+    let other_pin = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let own_pin = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    let deceptive_pin = j_object([("id", js(own_pin)), ("name", js(other_pin)), ("address", js("tls://127.0.0.1:47471"))])
+    let deceptive_url = j_object([("id", js("dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd")),
+        ("name", js("tls://localhost:47470")), ("address", js("tls://127.0.0.1:47472"))])
+    let deceptive_host = j_object([("id", js("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")),
+        ("name", js("desk.local")), ("address", js("tls://127.0.0.1:47473"))])
+    let real_host = j_object([("id", js("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")),
+        ("name", js("Desk")), ("address", js("tls://real.local:47470"))])
+    let store = Trust { peers: [deceptive_pin, deceptive_url, deceptive_host, real_host] }
+    assert find_peer(store, other_pin, false)?.is_none()
+    assert find_peer(store, "sha256:$other_pin", false)?.is_none()
+    assert find_peer(store, own_pin, false)? == .Some(0)
+    assert find_peer(store, "sha256:$own_pin", false)? == .Some(0)
+    assert find_peer(store, "tls://localhost:47470", false)?.is_none()
+    assert find_peer(store, "desk.local", false)?.is_none()
+    assert find_peer(store, "real.local", false)? == .Some(3)
+    assert find_peer(store, "127.0.0.1:47471", false)? == .Some(0)
+    assert is_deceptive_engine_name(other_pin)
+    assert is_deceptive_engine_name("sha256:$other_pin")
+    assert is_deceptive_engine_name("tls://localhost:47470")
+    assert is_deceptive_engine_name("desk.local")
+    assert is_deceptive_engine_name("127.0.0.1:47470")
+    assert is_deceptive_engine_name("127.0.0.1")
+    assert is_deceptive_engine_name("local")
+    assert !is_deceptive_engine_name("Desk Mac")
+
+    let env = std.sys.EnvMap.from([("HOME", "/home/demo"), ("XDG_DATA_HOME", "/home/demo/.local/share")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        let v2 = store_path()
+        let v1 = default_store("isocast.json")
+        let dir = std.path.parent_in(std.path.host_flavor(), v1) ?? ""
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write("$v1.default", std.bytes.of_str(other_pin).view_of().to_vec())?
+        std.sys.Fs.write(v2, std.bytes.of_str("{\"peers\":[{\"id\":\"$own_pin\",\"name\":\"$other_pin\",\"address\":\"tls://127.0.0.1:47471\"},{\"id\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"name\":\"desk.local\",\"address\":\"tls://127.0.0.1:47473\"}]}").view_of().to_vec())?
+        assert find_v2_peer_id(v2, other_pin).is_none()
+        assert find_v2_peer_id(v2, "desk.local").is_none()
+        assert (try read_default(v2)).is_err()
+    }
+}
+
+test "shared remote client validates response ids and enforces remote_call_denied" {
+    let ok = std.json.Doc.parse("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}")?
+    assert valid_response_id(ok.root(), 7, false)
+    assert !valid_response_id(ok.root(), 8, false)
+    let missing = std.json.Doc.parse("{\"jsonrpc\":\"2.0\",\"result\":{}}")?
+    assert !valid_response_id(missing.root(), 7, false)
+    assert valid_response_id(missing.root(), 7, true)
+    let nul = std.json.Doc.parse("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600}}")?
+    assert !valid_response_id(nul.root(), 7, false)
+    assert valid_response_id(nul.root(), 7, true)
+    let dup = std.json.Doc.parse("{\"jsonrpc\":\"2.0\",\"id\":7,\"id\":8,\"result\":{}}")?
+    assert !valid_response_id(dup.root(), 7, false)
+
+    assert check_remote_method("status").is_none()
+    assert check_remote_method("stream_key_set").is_some()
+    assert check_remote_call("status", []).is_none()
+    assert check_remote_call("watch", "{\"kinds\":[\"scene_changed\"]}").is_none()
+    assert check_remote_call("chat_read", "{\"limit\":10}").is_none()
+    assert check_remote_call("stream_key_set", "{\"key\":\"secret\"}").is_some()
+    assert check_remote_call("remote_pair_cancel", "{}").is_some()
+    assert check_remote_call("bug_report", "{}").is_some()
+    assert check_remote_call("report_file", "{}").is_some()
+    assert check_remote_call("plan", "{\"stream\":{\"server\":\" srt://127.0.0.1:9000?passphrase=secret\"}}").is_some()
+    assert check_remote_call("apply", "{\"sources\":[{\"id\":\"w\",\"kind\":\"browser\",\"url\":\"http://u:p@127.0.0.1/\"}]}").is_some()
+    assert check_remote_call("plan", "{\"stream\":{\"server\":\"srt://127.0.0.1:9000?latency=75&pbkeylen=16\"}}").is_none()
+}

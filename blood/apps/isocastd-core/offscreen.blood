@@ -108,6 +108,9 @@ priv struct ResolveStatus {
     /// True when a failure depended on the caller's recursion stack, depth, or
     /// per-call visit/render cap; must not be memoized into the shared tick cache.
     caller_bound: bool = false,
+    /// True when a visible picture in this subtree rendered with incomplete SVG
+    /// coverage. Ordinary scenes still display it; `mask_scene` treats it as missing.
+    matte_incomplete: bool = false,
 }
 
 priv fn mark_cover_unsafe(mut st: ResolveStatus) {
@@ -126,6 +129,7 @@ priv fn merge_status(mut dst: ResolveStatus, src: ResolveStatus) {
     if src.layout_failed { dst.layout_failed = true }
     if src.cover_unsafe { dst.cover_unsafe = true }
     if src.caller_bound { dst.caller_bound = true }
+    if src.matte_incomplete { dst.matte_incomplete = true }
 }
 
 @derive(Copy)
@@ -157,6 +161,7 @@ priv struct OffscreenCachedScene {
     incomplete: bool = false,
     layout_failed: bool = false,
     cover_unsafe: bool = false,
+    matte_incomplete: bool = false,
 }
 
 priv struct OffscreenCachedMask {
@@ -1126,7 +1131,7 @@ priv fn resolve_mask_source(
     if (setup.sources.find_index { s => s.id == src_id }) is .Some(at) {
         let msrc = setup.sources[at]
         let oversized = live.any { v => v.id == msrc.id && too_large([v.surface.width, v.surface.height]) }
-        if filter_problem(msrc, oversized) == 0 {
+        if filter_problem(msrc, oversized) == 0 && !source_clip_incomplete(clips.view_of(), msrc.id) {
             let next_sources: Vec<str> = [s.clone() for s in visited_sources]
             next_sources.push(src_id.clone())
             let probe = compositor.Scene.new(std.num.max(1u32, msrc.width), std.num.max(1u32, msrc.height), d.epoch)
@@ -1255,7 +1260,8 @@ priv fn resolve_scene_surface(
     for entry in pool.scene_cache {
         if entry.key == ckey {
             let st = ResolveStatus {
-                incomplete: entry.incomplete, layout_failed: entry.layout_failed, cover_unsafe: entry.cover_unsafe,
+                incomplete: entry.incomplete, layout_failed: entry.layout_failed,
+                cover_unsafe: entry.cover_unsafe, matte_incomplete: entry.matte_incomplete,
             }
             let out: Option<(frame.SurfaceDesc, [u32; 2])> = match entry.surf {
                 .Some(s) => .Some((s.clone(), [cw, ch])),
@@ -1361,7 +1367,8 @@ priv fn resolve_scene_surface(
     if !status.caller_bound {
         pool.scene_cache.push(OffscreenCachedScene {
             key: ckey, surf: .Some(final_surf.clone()),
-            incomplete: status.incomplete, layout_failed: status.layout_failed, cover_unsafe: status.cover_unsafe,
+            incomplete: status.incomplete, layout_failed: status.layout_failed,
+            cover_unsafe: status.cover_unsafe, matte_incomplete: status.matte_incomplete,
         })
     }
     (.Some((final_surf, [cw, ch])), status)
@@ -1408,7 +1415,10 @@ priv fn resolve_mask_scene(
     // Always evaluate mask_scene on the main canvas with on_air = epoch and a
     // fresh scene_depth = 0 (bounded by mask_depth, visited_scenes, and budgets).
     let mask_lctx = LayoutCtx {
-        anim_on_air_ns: if lctx.anim_still { .Some(0i64) } else { .Some(if lcache.anim.has_epoch { lcache.anim.epoch_ns } else { lctx.anim_now_ns }) },
+        anim_on_air_ns: if lctx.anim_still { .Some(0i64) }
+            else if lcache.anim.has_epoch { .Some(lcache.anim.epoch_ns) }
+            else if d.covered { .None }
+            else { .Some(lctx.anim_now_ns) },
         ..lctx.clone()
     }
     let (raw_res, st) = resolve_scene_surface(
@@ -1418,7 +1428,7 @@ priv fn resolve_mask_scene(
     )
     // Every incomplete mask_scene fails closed (returns .None -> source_mask_missing)
     // so invert/subtract can never reveal the target through a partial/transparent matte.
-    let res = if st.incomplete { Option<(frame.SurfaceDesc, [u32; 2])>.None } else { raw_res }
+    let res = if st.incomplete || st.matte_incomplete { Option<(frame.SurfaceDesc, [u32; 2])>.None } else { raw_res }
     let out_st = ResolveStatus {
         incomplete: res.is_none() || st.incomplete,
         layout_failed: st.layout_failed,
@@ -1726,6 +1736,7 @@ priv fn draw_items_resolved(
                     let src = setup.sources[at]
                     raw_layer_ctx(mut scene, setup, src, box, index, view.pattern_slot, opacity, radius, live, clips)
                     if scene.layers.len() > start {
+                        if source_clip_incomplete(clips.view_of(), src.id) { status.matte_incomplete = true }
                         let stime = view_time(setup, src.id, index, view, live)
                         if src.filters.is_array() {
                             for i in start..scene.layers.len() {
@@ -1781,6 +1792,8 @@ priv fn draw_items_resolved(
                 add_image_content_layer(mut scene, item, base, box, opacity, radius, transform, blend, spec, clips, limit)
                 if scene.layers.len() == start {
                     mark_cover_unsafe(mut status)
+                } else if inline_clip_incomplete(clips.view_of(), item.image_key) {
+                    status.matte_incomplete = true
                 }
             }
             if scene.layers.len() == start && scene.layers.len() < limit && item_has_box_style(item) {
@@ -1799,6 +1812,36 @@ priv fn draw_items_resolved(
 /// GPU-backed scene composer handling Cover isolation, restricted snapshots,
 /// text sources and inline text, multi-level scene nesting, CSS layout in nested
 /// scenes and extra canvases, full `source_mask` on any subject, and `scenes[].filters`.
+priv fn filters_have_render_delay(filters: std.json.Value) -> bool {
+    if !filters.is_array() || filters.len() == 0 { return false }
+    for i in 0..filters.len() {
+        let f = filters.at_view(i) ?? continue
+        if !isocast.proto.flag(f, "enabled", true) { continue }
+        if isocast.proto.text(f, "kind", "") == "render_delay" && isocast.proto.dimension(f, "delay_ms", 0) > 0 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cover_reach_time_filters(setup: isocast.proto.Setup, reach: CoverReach) -> (bool, bool) {
+    let tracked = false
+    let delayed = false
+    for src in setup.sources {
+        if !reach.sources.contains(src.id) { continue }
+        if !tracked && filters_have_tracked_filter(src.filters) { tracked = true }
+        if !delayed && filters_have_render_delay(src.filters) { delayed = true }
+        if tracked && delayed { return (true, true) }
+    }
+    for sc in setup.scenes {
+        if !reach.scenes.contains(sc.id) { continue }
+        if !tracked && filters_have_tracked_filter(sc.filters) { tracked = true }
+        if !delayed && filters_have_render_delay(sc.filters) { delayed = true }
+        if tracked && delayed { return (true, true) }
+    }
+    (tracked, delayed)
+}
+
 priv fn compose_resolved(
     mut gpu: compositor.Engine,
     caps: compositor.BackendCaps,
@@ -1825,14 +1868,28 @@ priv fn compose_resolved(
         black.time_ns = view.time_ns
         black.strict = true
         let use_cache = pool.setup_gen != 0 && !(domain is .Snapshot(_) | .CoverSnapshot(_))
-        let safe_opt = if use_cache {
+        let cov_view = view.clone()
+        if cov_view.slot.is_none() && lcache.anim.cover_filter_slot is .Some(fs) {
+            cov_view.slot = .Some(fs)
+            cov_view.starts = lcache.anim.cover_filter_starts.clone()
+        }
+        if cov_view.time_ns == 0 && !lctx.anim_still {
+            cov_view.time_ns = lctx.anim_now_ns
+        }
+        let need_tf = cov_view.slot.is_none() || cov_view.still
+        let (safe_opt, has_tracked, has_delay) = if use_cache {
             sync_cover_reach(mut pool.cover_reach, pool.setup_gen, setup, d, lctx.file_ver)
-            collect_cover_safe_clips(pool.cover_reach.reach, clips, d.epoch)
+            let (tr, dl) = if need_tf { cover_reach_time_filters(setup, pool.cover_reach.reach) } else { (false, false) }
+            (collect_cover_safe_clips(pool.cover_reach.reach, clips, d.epoch), tr, dl)
         } else {
             let reach = build_cover_reach(setup)
-            collect_cover_safe_clips(reach, clips, d.epoch)
+            let (tr, dl) = if need_tf { cover_reach_time_filters(setup, reach) } else { (false, false) }
+            (collect_cover_safe_clips(reach, clips, d.epoch), tr, dl)
         }
         let safe = safe_opt ?? return black
+        if (cov_view.slot.is_none() && has_tracked) || (cov_view.still && has_delay) {
+            return black
+        }
         let cov_dom = cover_cache_domain(domain)
         let cov_lctx = LayoutCtx {
             values: .Null,
@@ -1852,7 +1909,7 @@ priv fn compose_resolved(
         let prev_limit = pool.render_limit
         let per_call = std.num.min(prev_limit, MAX_OFFSCREEN_RENDERS)
         pool.render_limit = pool.renders_done.saturating_add(per_call)
-        let out = compose_resolved_body(mut gpu, caps, mut pool, mut lcache, cov_lctx, setup, d, index, view,
+        let out = compose_resolved_body(mut gpu, caps, mut pool, mut lcache, cov_lctx, setup, d, index, cov_view,
             [], safe, .None, mut screen, decor, false, cov_dom, limit)
         pool.render_limit = prev_limit
         return out
@@ -1985,8 +2042,12 @@ priv fn compose_resolved_body(
     }
     let root_lctx = if lctx.anim_still || lctx.anim_on_air_ns.is_some() {
         lctx.clone()
+    } else if d.covered {
+        LayoutCtx { anim_on_air_ns: anim_find_cover_on_air(lcache.anim, view.canvas, sc.id), ..lctx.clone() }
     } else {
-        let oa = anim_lookup_on_air(mut lcache.anim, view.canvas, sc.id, d.covered, lctx.anim_now_ns, !view.still)
+        // Program on_air starts are owned by anim_sync_tick; composing preview
+        // or named-scene views must never overwrite an extra canvas's start.
+        let oa = anim_lookup_on_air(mut lcache.anim, view.canvas, sc.id, false, lctx.anim_now_ns, false)
         LayoutCtx { anim_on_air_ns: .Some(oa), ..lctx.clone() }
     }
     let (raw_nt, raw_tfeed) = temporal_cache_key(setup, draw_view)

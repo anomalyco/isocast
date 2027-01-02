@@ -234,7 +234,8 @@ pub fn past_reply(mut m: Model, mut out: Vec<Cmd>, method: str, v: std.json.Valu
             // That's from the version to now, and this is about the way back.
             let rows = [jo([("path", isocast.proto.get(x, "path")), ("before", isocast.proto.get(x, "after")), ("after", isocast.proto.get(x, "before"))]) for x in rows_of(result, "changes")]
             let refused = isocast.proto.get(m.past.check, "refused")
-            checked(mut m, mut out, jo([("changes", ja(rows)), ("refused", refused)]))
+            let notes = [js(s) for s in isocast.proto.strings(isocast.proto.get(result, "summary")) if s == isocast.proto.DIFF_SUMMARY_NOTE]
+            checked(mut m, mut out, jo([("changes", ja(rows)), ("refused", refused), ("notes", ja(notes))]))
         }
         // Another list altogether, so nothing of the one before stays.
         "history_scope" => { if !why.is_empty() { m.ed.failed = why; return true }; learn(mut m, "history_list", result); settle_past(mut m, mut out) }
@@ -379,21 +380,28 @@ pub fn changes_by(m: Model, all: Vec<std.json.Value>) -> Vec<Changes> {
     let out: Vec<Changes> = []
     let done: Vec<str> = []
     for x in all {
+        if x.get_view("path").is_none() { continue }
         let path = isocast.proto.text(x, "path", "")
-        if path.is_empty() || done.contains(path) { continue }
+        if !path.is_empty() && done.contains(path) { continue }
         let way = hops(path)
         let (before, after) = (isocast.proto.get(x, "before"), isocast.proto.get(x, "after"))
         let saved = if after.is_null() { before.clone() } else { after.clone() }
-        let (top, id) = (way[0].name.clone(), way[0].id.clone())
+        let (top, id) = if way.is_empty() || way[0].name.is_empty() {
+            ("setup", "")
+        } else {
+            (way[0].name.clone(), way[0].id.clone())
+        }
         let mine = (top is "sources" | "scenes") && !id.is_empty()
         let (place, name) = if mine { ("$top:$id", named_in(m, top, id, if way.len() == 1 { saved.clone() } else { .Null })) }
             else if top == "canvases" && !id.is_empty() { ("canvas:$id", "${title_case(id)} canvas") } else { ("rest:$top", first_up(top.replace("_", " "))) }
         // An item is called what its source is.
         let item = ""
         let at: Vec<Hop> = []
-        for i in 1..way.len() {
-            let s = way[i]
-            if (s.name is "items" | "children") && !s.id.is_empty() { item = named_in(m, "sources", s.id, .Null) } else { at.push(Hop { name: s.name.clone(), id: s.id.clone() }) }
+        if way.len() > 1 {
+            for i in 1..way.len() {
+                let s = way[i]
+                if (s.name is "items" | "children") && !s.id.is_empty() { item = named_in(m, "sources", s.id, .Null) } else { at.push(Hop { name: s.name.clone(), id: s.id.clone() }) }
+            }
         }
         let t = Change { label: "" }
         if at.is_empty() && (mine || !item.is_empty()) {
@@ -403,15 +411,16 @@ pub fn changes_by(m: Model, all: Vec<std.json.Value>) -> Vec<Changes> {
             let last = if at.is_empty() { top.clone() } else { at[at.len() - 1].name.clone() }
             t.label = if at.is_empty() { name.clone() } else { setting_name(at) }
             let listed = !at.is_empty() && counts(at[at.len() - 1].id)
-            if deep(saved) || listed && (before.is_null() || after.is_null()) {
-                let what = if listed && !deep(saved) { " ${said_as(m, last, saved, .Null)}" } else { "" }
+            let omitted = is_diff_omitted(before) || is_diff_omitted(after)
+            if omitted || deep(saved) || listed && (before.is_null() || after.is_null()) {
+                let what = if !omitted && listed && !deep(saved) { " ${said_as(m, last, saved, .Null)}" } else { "" }
                 t.after = "${if after.is_null() { "Removed" } else if before.is_null() { "Added" } else { "Changed" }}$what"
             } else {
                 t.before = said_as(m, last, before, after)
                 t.after = said_as(m, last, after, before)
             }
             let (half, label, between) = other_half(at)
-            let pair = if half.is_empty() { "" } else { "${path[0..(path.len() - last.len())]}$half" }
+            let pair = if omitted || half.is_empty() || path.len() < last.len() { "" } else { "${path[0..(path.len() - last.len())]}$half" }
             if !half.is_empty() && (all.find { c => isocast.proto.text(c, "path", "") == pair }) is .Some(c) {
                 let (b, a) = (isocast.proto.get(c, "before"), isocast.proto.get(c, "after"))
                 t.label = label
@@ -831,4 +840,27 @@ test "history and past shows lay out cleanly at both sizes, and their buttons go
             assert findings(w) == 0 && m.past.show == "s3" && click(mut w, mut m, mut sh, rows.index(2)) && m.past.show == "s1" && findings(w) == 0
         }
     }
+}
+
+test "history preview and fallback comparison handle empty, unparseable and summarized paths" {
+    let m = with_past()
+    let b = isocast.proto.DIFF_OMITTED_BEFORE
+    let a = isocast.proto.DIFF_OMITTED_AFTER
+    let payload = "{\"changes\":[{\"path\":\"[\",\"before\":\"$b\",\"after\":\"$a\"},{\"path\":\"\",\"before\":null,\"after\":\"$a\"},{\"path\":\"[]\",\"before\":\"$b\",\"after\":null},{\"path\":\"scenes\",\"before\":\"$b\",\"after\":\"$a\"}],\"notes\":[\"${isocast.proto.DIFF_SUMMARY_NOTE}\"]}"
+    let _ = answer(mut m, "history_check", payload)
+    let groups = changes_by(m, rows_of(m.past.check, "changes"))
+    assert groups.len() == 2 && groups[0].name == "Setup" && groups[0].rows.len() == 3
+    assert groups[0].rows[0].after == "Changed" && groups[0].rows[1].after == "Added" && groups[0].rows[2].after == "Removed"
+    assert groups[1].name == "Scenes" && groups[1].rows[0].after == "Changed"
+
+    // Refused restore fallback swaps before/after and preserves the summary note.
+    let m2 = with_past()
+    let i = (m2.pending.find_index { p => p.method == "history_check" }) ?? 0
+    let _ = update(mut m2, .Reply("{\"id\":${m2.pending[i].id},\"error\":{\"code\":-32602,\"message\":\"busy\"}}"))
+    let fb = "{\"changes\":[{\"path\":\"[\",\"before\":\"$b\",\"after\":\"$a\"},{\"path\":\"\",\"before\":\"$b\",\"after\":null}],\"summary\":[\"setup\",\"${isocast.proto.DIFF_SUMMARY_NOTE}\"]}"
+    let _ = answer(mut m2, "history_compare", fb)
+    let fg = changes_by(m2, rows_of(m2.past.check, "changes"))
+    assert fg.len() == 1 && fg[0].name == "Setup" && fg[0].rows.len() == 2
+    assert fg[0].rows[0].after == "Changed" && fg[0].rows[1].after == "Added"
+    assert isocast.proto.strings(isocast.proto.get(m2.past.check, "notes")).contains(isocast.proto.DIFF_SUMMARY_NOTE)
 }

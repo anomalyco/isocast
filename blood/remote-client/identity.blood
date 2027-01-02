@@ -1,0 +1,92 @@
+/// Ed25519 SPKI pinning and OS/file credential storage.
+/// The public store contains only SPKIs and display metadata; private material
+/// stays in the OS credential store or explicit ISOCAST_SECRET_STORE=file key.
+namespace isocast.remote_client
+
+pub fn certificate_spki(der: Vec<u8>) -> [u8] from { der } fails { Error } {
+    let cert = tls.Cert.parse(der) ?? fail failed("invalid X.509 certificate")
+    if !(cert.key is .Ed25519 { .. }) { fail failed("expected an Ed25519 certificate") }
+    der.view_span(cert.spki)
+}
+
+pub fn certificate_pin(der: Vec<u8>) -> isocast.remote.Fingerprint fails { Error } {
+    isocast.remote.Fingerprint.from_bytes(std.crypto.sha256(certificate_spki(der)?))
+}
+
+pub fn account_key(path: str) -> secrets.Key needs { std.sys.Fs } fails { Error } {
+    let flavor = std.path.host_flavor()
+    let parent = std.path.parent_in(flavor, path) ?? ""
+    let dir = std.sys.Fs.resolve(if parent.is_empty() { "." } else { parent.clone() }) ?? fail failed("invalid client directory")
+    let name = std.path.file_name_in(flavor, path) ?? fail failed("invalid client path")
+    let account = std.enc.hex_32(std.crypto.sha256(std.path.join_in(flavor, dir, name)))
+    secrets.Key.new("dev.isocast.remote.client.v2", account) ?? fail failed("invalid client key account")
+}
+
+pub fn file_store() -> bool needs { std.sys.Env } fails { Error } {
+    let system = if std.os.windows() { "wincred" } else if std.os.linux() { "secretservice" } else { "keychain" }
+    let store = std.sys.Env.var_non_empty("ISOCAST_SECRET_STORE") ?? system
+    if store == "file" { return true }
+    if store != system { fail failed("ISOCAST_SECRET_STORE must be $system or file") }
+    false
+}
+
+pub fn load_secret(path: str) -> Option<secrets.Secret>
+    needs { KeyNative, std.sys.Env, std.sys.Fs, secrets.Secrets } fails { Error }
+{
+    if file_store()? {
+        let data = Vec.filled(2561, 0u8)
+        defer data.zeroize()
+        let n = KeyNative.key_read("$path.key", mut data.view_of_mut())
+        if n < 0 { fail failed("cannot read client key: expected a private, owner-only regular file") }
+        if n == 0 { return .None }
+        return .Some(secrets.Secret.new(data[0..n.to_u64()]))
+    }
+    let key = account_key(path)?
+    secrets.Secrets.get(key) ?? fail failed("cannot read client key from OS store")
+}
+
+pub fn save_identity(path: str, id: tlsx.Identity)
+    needs { KeyNative, std.sys.Env, std.sys.Fs, secrets.Secrets } fails { Error }
+{
+    let der = id.cert_chain_der[0]
+    let raw = Vec.with_capacity<u8>(2560)
+    defer raw.zeroize()
+    if 2 + der.len() + id.key_pkcs8_der.expose_bytes().len() > 2560 { fail failed("client identity too large") }
+    raw.push_u16_be(der.len().to_u16())
+    raw.push_bytes(der)
+    raw.push_bytes(id.key_pkcs8_der.expose_bytes())
+    if file_store()? {
+        if KeyNative.key_create("$path.key", raw) != 0 { fail failed("cannot create private client key") }
+        return
+    }
+    let secret = secrets.Secret.new(raw)
+    defer secret.wipe()
+    let key = account_key(path)?
+    secrets.Secrets.set(key, secret) ?? fail failed("cannot save client key to OS store")
+}
+
+pub fn client_identity(path: str, expected: str, create: bool) -> tlsx.Identity
+    needs { KeyNative, std.sys.Env, std.sys.Fs, tlsx.awslc.Sys, secrets.Secrets } fails { Error }
+{
+    let saved = load_secret(path)?
+    if move saved is .Some(blob) {
+        defer blob.wipe()
+        let raw = blob.expose()
+        if raw.len() < 4 || raw.len() > 2560 { fail failed("invalid client key") }
+        let end = 2 + std.bytes.load_u16_be(raw, 0).to_u64()
+        if end >= raw.len() { fail failed("invalid client certificate length") }
+        let der = raw[2..end].to_vec()
+        let pin = certificate_pin(der)?
+        if !expected.is_empty() && pin.hex() != expected { fail failed("client key does not match saved identity") }
+        return tlsx.Identity { cert_chain_der: [move der], key_pkcs8_der: std.crypto.Secret.new(raw[end..raw.len()].to_vec()) }
+    }
+    if !create || !expected.is_empty() { fail failed("client key unavailable; no key was replaced") }
+    let id = tlsx.awslc.generate_client_ed25519() ?? fail failed("cannot generate client identity")
+    errdefer id.wipe()
+    save_identity(path, id)?
+    move id
+}
+
+test "certificate_pin rejects invalid DER" {
+    assert (try certificate_pin([1u8, 2, 3])).is_err()
+}

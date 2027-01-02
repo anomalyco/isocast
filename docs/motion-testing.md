@@ -70,7 +70,7 @@ scripts/motion/live.py --selfcheck                 # its arithmetic, on known fr
 The release binaries run as they are, in a real window, against an engine,
 setup and layout in a temporary folder. `--payload` defaults to
 `ISOCAST_RELEASE_PAYLOAD` or `scripts/release-payload.sh`, and `live.py`
-checks `ui --version` so a mixed bin directory cannot pick the other UI:
+checks `ui --version` and `cli --help` so a mixed bin directory cannot pick the other payload:
 `rust` expects `isocast`, `isocastd` and `isocast-rune` (or a non-Blood
 `isocast-ui`); `blood` expects `isocast-ctl` (or `isocast`),
 `isocastd-blood` (or `isocastd`) and `isocast-ui-blood` (or a Blood

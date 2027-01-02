@@ -10837,8 +10837,9 @@ def chat_clients(e, marker, cursor):
         finally:
             follow.terminate()
 
-    ver = subprocess.run([cli, "--version"], capture_output=True, text=True, timeout=10)
-    is_blood_ctl = ver.returncode == 0 and ver.stdout.strip().startswith("isocast-ctl ")
+    # Both CLIs print `isocast <version>`; only the Blood CLI supports ISOCAST_NO_AUTOSTART.
+    cli_help = subprocess.run([cli, "--help"], capture_output=True, text=True, timeout=10)
+    is_blood_ctl = cli_help.returncode == 0 and "ISOCAST_NO_AUTOSTART" in cli_help.stdout
     for mode in ("chat", "all", "compact"):
         if mode == "all" and is_blood_ctl:
             retired = subprocess.run([cli, "mcp", "--tools", "all"], env=e.env, cwd=e.root,

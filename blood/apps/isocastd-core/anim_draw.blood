@@ -754,11 +754,11 @@ priv fn native_item_dims(pic_size: [u32; 2], static_crop: [f32; 4]) -> (f32, f32
     (nw, nh)
 }
 
-priv fn find_ghost_pin(pins: [GhostPin], id: str, epoch: u64) -> Option<frame.SurfaceDesc> {
+priv fn find_ghost_pin(pins: [GhostPin], id: str, epoch: u64) -> Option<(frame.SurfaceDesc, bool)> {
     if id.is_empty() { return .None }
     for p in pins {
         if p.id == id && p.pinned_epoch == epoch && p.desc.epoch == epoch {
-            return .Some(p.desc.clone())
+            return .Some((p.desc.clone(), p.coverage_incomplete))
         }
     }
     .None
@@ -973,18 +973,21 @@ priv fn emit_eval_draw_layers(
         if src_at is .Some(at) {
             let src = setup.sources[at]
             raw_layer_ctx(mut tmp, setup, src, use_pose.box, index, view.pattern_slot, override_opacity, 0.0, live, clips)
+            let pin_inc = false
             if tmp.layers.is_empty() && dr.is_ghost && !ghost_pins.is_empty() &&
                 (match source_row_view(setup, src.id) { .Some(row) => isocast.proto.flag(row, "enabled", true), .None => true }) {
-                if find_ghost_pin(ghost_pins, dr.item.source, d.epoch) is .Some(pdesc) {
+                if find_ghost_pin(ghost_pins, dr.item.source, d.epoch) is .Some((pdesc, pinc)) {
                     let gl = compositor.Layer.surface(1, pdesc, use_pose.box, 1)
                     gl.opacity = override_opacity
                     tmp.layers.push(gl)
+                    pin_inc = pinc
                 }
             }
             if !tmp.layers.is_empty() {
                 if dr.is_ghost && !ghost_source_filters_ready(src, clips.view_of(), view) {
                     return
                 }
+                if pin_inc || source_clip_incomplete(clips.view_of(), src.id) { status.matte_incomplete = true }
                 let stime = view_time(setup, src.id, index, view, live)
                 if src.filters.is_array() {
                     let fst = ResolveStatus {}
@@ -1035,7 +1038,8 @@ priv fn emit_eval_draw_layers(
                 tmp.layers.push(gl)
             } else if gsrc.kind == "test_pattern" || gsrc.kind == "ramp10" {
                 raw_layer_ctx(mut tmp, setup, gsrc, use_pose.box, index, view.pattern_slot, override_opacity, 0.0, [], [])
-            } else if find_ghost_pin(ghost_pins, gsrc.id, d.epoch) is .Some(pdesc) {
+            } else if find_ghost_pin(ghost_pins, gsrc.id, d.epoch) is .Some((pdesc, pinc)) {
+                if pinc { status.matte_incomplete = true }
                 let gl = compositor.Layer.surface(1, pdesc, use_pose.box, 1)
                 gl.opacity = override_opacity
                 tmp.layers.push(gl)
@@ -1055,7 +1059,9 @@ priv fn emit_eval_draw_layers(
             }
         }
         if surf_opt.is_none() && dr.is_ghost && !ghost_pins.is_empty() {
-            surf_opt = find_ghost_pin(ghost_pins, dr.item.text_key, d.epoch)
+            if find_ghost_pin(ghost_pins, dr.item.text_key, d.epoch) is .Some((pdesc, _)) {
+                surf_opt = .Some(pdesc)
+            }
         }
         if surf_opt is .Some(surface) {
             // Inline text content keeps its authored rect on fit="none" (matching Rust native_rects).
@@ -1071,11 +1077,15 @@ priv fn emit_eval_draw_layers(
         let surf_opt: Option<frame.SurfaceDesc> = .None
         if (clips.find_index { v => is_inline_image_clip(v, dr.item.image_key) }) is .Some(ci) {
             if clips[ci].frame is .Some(sd) && sd.epoch == d.epoch {
+                if clips[ci].coverage_incomplete { status.matte_incomplete = true }
                 surf_opt = .Some(sd)
             }
         }
         if surf_opt.is_none() && dr.is_ghost && !ghost_pins.is_empty() {
-            surf_opt = find_ghost_pin(ghost_pins, dr.item.image_key, d.epoch)
+            if find_ghost_pin(ghost_pins, dr.item.image_key, d.epoch) is .Some((pdesc, pinc)) {
+                if pinc { status.matte_incomplete = true }
+                surf_opt = .Some(pdesc)
+            }
         }
         if surf_opt is .Some(surface) {
             // Inline image content keeps its authored rect on fit="none" (matching add_image_content_layer).
@@ -1804,13 +1814,13 @@ priv fn render_scene_items_resolved(
                 return true
             }
             ensure_keyframe_bank(mut lcache.anim, setup, d.version)
-            let ev = if !lctx.anim_still {
-                let at_ns = lctx.anim_now_ns
-                let on_air_ns = lctx.anim_on_air_ns ?? at_ns
-                let ep_ns = if lcache.anim.has_epoch { lcache.anim.epoch_ns } else { on_air_ns }
-                evaluate_stateless_tree(lcache.anim.cover_compiled[ci].tree, lcache.anim.bank, at_ns, on_air_ns, ep_ns)
+            let ev = if !lctx.anim_still && lcache.anim.has_epoch && lcache.anim.initialized &&
+                lcache.anim.shown_version == d.version && lctx.anim_on_air_ns is .Some(on_air_ns) {
+                evaluate_cover_tree(lcache.anim.cover_compiled[ci].tree, lcache.anim.bank,
+                    lcache.anim.cover_shown, lcache.anim.cover_shown_truncated,
+                    lctx.anim_now_ns, on_air_ns, lcache.anim.epoch_ns)
             } else {
-                evaluate_still_tree(lcache.anim.cover_compiled[ci].tree, lcache.anim.bank)
+                EvalScene { anim_incomplete: true }
             }
             if ev.anim_incomplete {
                 mark_cover_unsafe(mut status)
@@ -1941,11 +1951,15 @@ priv fn render_scene_items_resolved(
             compile_scene_tree(sid, layout_name, s_ver, s_dver, s_fver, 0, nodes.view_of(), KeyframeBank {}, false, 0)
         }
         let is_cov_static = tree.runs.is_empty()
-        let out_ev = if d.covered && !lctx.anim_still && !is_cov_static {
-            let at_ns = lctx.anim_now_ns
-            let on_air_ns = lctx.anim_on_air_ns ?? at_ns
-            let ep_ns = if lcache.anim.has_epoch { lcache.anim.epoch_ns } else { on_air_ns }
-            evaluate_stateless_tree(tree, lcache.anim.bank, at_ns, on_air_ns, ep_ns)
+        let out_ev = if d.covered && !is_cov_static {
+            if !lctx.anim_still && lcache.anim.has_epoch && lcache.anim.initialized &&
+                lcache.anim.shown_version == d.version && lctx.anim_on_air_ns is .Some(on_air_ns) {
+                evaluate_cover_tree(tree, lcache.anim.bank,
+                    lcache.anim.cover_shown, lcache.anim.cover_shown_truncated,
+                    lctx.anim_now_ns, on_air_ns, lcache.anim.epoch_ns)
+            } else {
+                EvalScene { anim_incomplete: true }
+            }
         } else {
             evaluate_still_tree(tree, lcache.anim.bank)
         }
@@ -3168,13 +3182,11 @@ test "isolated covered extra-canvas snapshot preserves plain-group keyframe and 
         // even though the rewritten setup's picture-size digest and file_ver differ.
         let shared_lc = LayoutCache {}
         defer release_anim_pins(mut shared_lc.anim)
-        ensure_keyframe_bank(mut shared_lc.anim, orig, d.version)
-        shared_lc.anim.cover_valid = true
-        shared_lc.anim.cover_version = d.version
-        shared_lc.anim.cover_epoch = d.epoch
-        shared_lc.anim.cover_file_ver = orig_fver
-        shared_lc.anim.cover_scene = "safe"
-        shared_lc.anim.cover_trees = trees.clone()
+        let seed_m = Motion {
+            cover_valid: true, cover_version: d.version, cover_file_ver: orig_fver,
+            cover_scene: "safe", cover_trees: trees.clone(),
+        }
+        anim_sync_tick(mut shared_lc.anim, seed_m, orig, d, TransitionState {}, 0, false)
         let snap_lc = SnapLayoutCache {}
         offscreen_begin_tick(mut off, mut gpu, d.epoch, true)
         let pic = snapshot_scene_resolved(mut gpu, caps, mut off, mut shared_lc, mut snap_lc,
@@ -3201,12 +3213,11 @@ test "isolated covered extra-canvas snapshot preserves plain-group keyframe and 
         // Unseeded disposable cache (cannot discover plain-group keyframe from rewritten setup): fails closed to black.
         let unseeded_lc = LayoutCache {}
         defer release_anim_pins(mut unseeded_lc.anim)
-        unseeded_lc.anim.cover_valid = true
-        unseeded_lc.anim.cover_version = d.version
-        unseeded_lc.anim.cover_epoch = d.epoch
-        unseeded_lc.anim.cover_file_ver = orig_fver
-        unseeded_lc.anim.cover_scene = "safe"
-        unseeded_lc.anim.cover_trees = trees
+        let unseed_m = Motion {
+            cover_valid: true, cover_version: d.version, cover_file_ver: orig_fver,
+            cover_scene: "safe", cover_trees: trees,
+        }
+        anim_sync_tick(mut unseeded_lc.anim, unseed_m, solved, d, TransitionState {}, 0, false)
         let snap_lc2 = SnapLayoutCache {}
         offscreen_begin_tick(mut off, mut gpu, d.epoch, true)
         let blk = snapshot_scene_resolved(mut gpu, caps, mut off, mut unseeded_lc, mut snap_lc2,
@@ -3318,5 +3329,457 @@ test "node paths escape delimiters, ignore empty canvas keys and skip ambiguous 
             d_off, Demand { version: 2, scene: 0, epoch: 1, running: true }, 45,
             View { width: 320, height: 180, time_ns: 1500 * NS_PER_MS }, [], [], .None, mut screen, .None, false, .Live, 64)
         assert mid2.layers.is_empty()
+    }
+}
+test "covered item animation clocks continue across Cover and match across snapshots" {
+    let mock = std.sync.Shared.new_mutex(MockTransState {})
+    defer std.sync.Shared.release_mutex(move mock)
+    let sim = compositor.SimOptions.default()
+    let caps = sim.caps
+    provide { Host.Disabled, MockTransHost(mock), MockTransSurfaces(mock), compositor.Compositor.Sim(sim), typeset.Typeset.Sim } {
+        let gpu = compositor.Compositor.open(compositor.Config.default())?
+        defer compositor.Compositor.close(move gpu)
+        let off = offscreen_pool_new(ENGINE_OFFSCREEN_BASE, ENGINE_MAX_MASK_BANKS, ENGINE_MAX_OFFSCREEN_BYTES)
+        defer release_offscreen_pool(mut off, mut gpu)
+        let screen = StandIn {}
+
+        let setup = isocast.proto.parse_setup(r##"{
+            "version": 1, "name": "cov-clocks",
+            "canvas": {"width": 320, "height": 180, "fps": 30},
+            "canvases": [
+                {"id": "second", "width": 320, "height": 180, "fps": 30, "follow_main": true},
+                {"id": "vertical", "width": 320, "height": 180, "fps": 30, "follow_main": false}
+            ],
+            "sources": [
+                {"id": "blk", "kind": "color", "color": "#000000", "width": 100, "height": 180}
+            ],
+            "keyframes": [
+                {"id": "fi", "frames": [{"at": 0, "opacity": 0}, {"at": 1, "opacity": 1}]}
+            ],
+            "scenes": [
+                {"id": "other", "items": []},
+                {"id": "safe", "items": [
+                    {"id": "oa", "source": "blk", "rect": {"x": 0, "y": 0, "width": 100, "height": 180},
+                     "animations": [{"keyframes": "fi", "duration_ms": 500, "fill": "both", "start": "on_air"}]},
+                    {"id": "sh", "source": "blk", "rect": {"x": 100, "y": 0, "width": 100, "height": 180},
+                     "animations": [{"keyframes": "fi", "duration_ms": 500, "fill": "both", "start": "shown"}]},
+                    {"id": "ck", "source": "blk", "rect": {"x": 200, "y": 0, "width": 100, "height": 180},
+                     "animations": [{"keyframes": "fi", "duration_ms": 500, "fill": "both", "start": "clock"}]}
+                ],
+                "second": {"items": [
+                    {"id": "dir_sh", "source": "blk", "rect": {"x": 0, "y": 0, "width": 100, "height": 180},
+                     "animations": [{"keyframes": "fi", "duration_ms": 500, "fill": "both", "start": "shown"}]},
+                    {"id": "dir_oa", "source": "blk", "rect": {"x": 100, "y": 0, "width": 100, "height": 180},
+                     "animations": [{"keyframes": "fi", "duration_ms": 500, "fill": "both", "start": "on_air"}]}
+                ]}}
+            ],
+            "cover": {"scene": "safe"}
+        }"##)?
+
+        let lc = LayoutCache {}
+        defer release_anim_pins(mut lc.anim)
+        let m = Motion {}
+        let tr = TransitionState {}
+        let t0 = 0i64
+        let t1 = mediatime.TICKS_PER_SEC.to_i64() // 1.0 s
+        let t16 = (mediatime.TICKS_PER_SEC.to_i64() * 16) / 10 // 1.6 s
+
+        // t=0: uncovered; main and second are already on `safe` (1), third is on `other` (0).
+        let d0 = Demand { version: 1, epoch: 1, running: true, scene: 1, vertical: 0 }
+        anim_sync_tick(mut lc.anim, m, setup, d0, tr, t0, true)
+        assert lc.anim.cover_shown.get_cloned("safe/sh") == .Some(0i64)
+        assert lc.anim.cover_shown.get_cloned("second:safe/dir_sh") == .Some(0i64)
+
+        // t=1.0s: Cover turns on (epoch 1 -> 2).
+        let (cov_setup, cov_trees, cov_ok, _) = solve_cover_setup_trees(setup, std.BTreeMap.new<str, str>())
+        assert cov_ok
+        m.cover_valid = true
+        m.cover_version = 1
+        m.cover_file_ver = 11
+        m.cover_scene = "safe"
+        m.cover_trees = cov_trees
+        let d1 = Demand { version: 1, epoch: 2, running: true, covered: true, scene: 1, vertical: 0 }
+        anim_sync_tick(mut lc.anim, m, setup, d1, tr, t1, true)
+        assert anim_find_cover_on_air(lc.anim, "", "safe") == .Some(0i64)
+        assert anim_find_cover_on_air(lc.anim, "second", "safe") == .Some(0i64)
+        assert anim_find_cover_on_air(lc.anim, "vertical", "safe") == .Some(due_to_ns(t1))
+        assert lc.anim.epoch_ns == 0i64
+
+        let snap_lc = SnapLayoutCache {}
+        offscreen_begin_tick(mut off, mut gpu, 2, true)
+        // Restricted main PNG, ordinary and restricted second JPEG/PNG all show completed opacity 1.0.
+        for (cid, jpeg, restr, key) in [
+            ("", false, true, 1u64),
+            ("second", true, false, 2u64),
+            ("second", false, false, 3u64),
+            ("second", true, true, 4u64),
+        ] {
+            let req = SnapRequest {
+                key, epoch: 2, version: 1, covered: true, cover_sig: "",
+                scene: "safe", source: "", canvas: cid.clone(), program: true,
+                jpeg, width: 320, after: 0, until: 0, settle: 0, restricted_caller: restr,
+            }
+            let pic = snapshot_scene_resolved(mut gpu, caps, mut off, mut lc, mut snap_lc,
+                req, true, cov_setup, d1, 30, 30, [], [], .Null, std.BTreeMap.new<str, str>(), 11, mut screen, 64)?
+            let want = if cid.is_empty() { 3u64 } else { 2u64 }
+            assert pic.layers.len() == want
+            for l in pic.layers { assert (l.opacity - 1.0f32).abs() < 1e-3f32 }
+        }
+
+        // `third` was not on `safe` before Cover: at t=1.0s its `on_air` shield starts at 0.0
+        // (while `shown` and `clock` are already 1.0), matching live output; at t=1.6s all 3 are 1.0.
+        let r3 = SnapRequest {
+            key: 5, epoch: 2, version: 1, covered: true, cover_sig: "",
+            scene: "safe", source: "", canvas: "vertical", program: true,
+            jpeg: true, width: 320, after: 0, until: 0, settle: 0,
+        }
+        let p3_0 = snapshot_scene_resolved(mut gpu, caps, mut off, mut lc, mut snap_lc,
+            r3, true, cov_setup, d1, 30, 30, [], [], .Null, std.BTreeMap.new<str, str>(), 11, mut screen, 64)?
+        let live_ctx = LayoutCtx { domain: .Live, file_ver: 11, anim_still: false, anim_now_ns: due_to_ns(t1) }
+        let l3_0 = compose_resolved(mut gpu, caps, mut off, mut lc, live_ctx, cov_setup, d1, 30,
+            View { width: 320, height: 180, canvas: "vertical" }, [], [], .None, mut screen, .None, false, .Live, 64)
+        assert p3_0.layers.len() == l3_0.layers.len()
+        let p3_oa_vis = p3_0.layers.any { l => l.dst_rect.x < 50.0 && l.opacity > 0.01 }
+        assert !p3_oa_vis
+
+        anim_sync_tick(mut lc.anim, m, setup, d1, tr, t16, true)
+        offscreen_begin_tick(mut off, mut gpu, 2, true)
+        let p3_1 = snapshot_scene_resolved(mut gpu, caps, mut off, mut lc, mut snap_lc,
+            r3, true, cov_setup, d1, 48, 48, [], [], .Null, std.BTreeMap.new<str, str>(), 11, mut screen, 64)?
+        assert p3_1.layers.len() == 3
+        for l in p3_1.layers { assert (l.opacity - 1.0f32).abs() < 1e-3f32 }
+
+        // Missing/stale or truncated Cover animation state fails closed to strict opaque black.
+        lc.anim.cover_shown_truncated = true
+        offscreen_begin_tick(mut off, mut gpu, 2, true)
+        let p_trunc = snapshot_scene_resolved(mut gpu, caps, mut off, mut lc, mut snap_lc,
+            r3, true, cov_setup, d1, 48, 48, [], [], .Null, std.BTreeMap.new<str, str>(), 11, mut screen, 64)?
+        assert p_trunc.layers.is_empty() && p_trunc.strict
+        lc.anim.cover_shown_truncated = false
+        lc.anim.shown_version = 999
+        let p_stale = snapshot_scene_resolved(mut gpu, caps, mut off, mut lc, mut snap_lc,
+            r3, true, cov_setup, d1, 48, 48, [], [], .Null, std.BTreeMap.new<str, str>(), 11, mut screen, 64)?
+        assert p_stale.layers.is_empty() && p_stale.strict
+        lc.anim.shown_version = 1
+        lc.anim.has_epoch = false
+        let p_noep = snapshot_scene_resolved(mut gpu, caps, mut off, mut lc, mut snap_lc,
+            r3, true, cov_setup, d1, 48, 48, [], [], .Null, std.BTreeMap.new<str, str>(), 11, mut screen, 64)?
+        assert p_noep.layers.is_empty() && p_noep.strict
+
+        // Hiding and re-showing a Cover item while covered resets its `shown` start.
+        lc.anim.has_epoch = true
+        let t2 = mediatime.TICKS_PER_SEC.to_i64() * 2
+        let t25 = (mediatime.TICKS_PER_SEC.to_i64() * 25) / 10
+        let hid_raw = isocast.proto.setup_patch(setup.raw, isocast.proto.parse_json(
+            r#"{"scenes":[{"id":"safe","items":[{"id":"oa","source":"blk"},{"id":"sh","source":"blk","visible":false},{"id":"ck","source":"blk"}]}]}"#)?)
+        let hid_setup = isocast.proto.from_setup(hid_raw)?
+        let d2 = Demand { version: 2, epoch: 2, running: true, covered: true, scene: 1, vertical: 1 }
+        anim_sync_tick(mut lc.anim, m, hid_setup, d2, tr, t2, true)
+        assert lc.anim.cover_shown.get_cloned("safe/sh").is_none()
+        let d3 = Demand { version: 3, epoch: 2, running: true, covered: true, scene: 1, vertical: 1 }
+        anim_sync_tick(mut lc.anim, m, setup, d3, tr, t25, true)
+        assert lc.anim.cover_shown.get_cloned("safe/sh") == .Some(due_to_ns(t25))
+        assert lc.anim.cover_shown.get_cloned("safe/oa") == .Some(0i64)
+
+        // Cold SNAP_ONLY (full_mode=false) drives Cover clocks on the worker's timeline.
+        let cold_lc = LayoutCache {}
+        defer release_anim_pins(mut cold_lc.anim)
+        anim_sync_tick(mut cold_lc.anim, m, setup, d1, tr, t0, false)
+        anim_sync_tick(mut cold_lc.anim, m, setup, d1, tr, t1, false)
+        offscreen_begin_tick(mut off, mut gpu, 2, true)
+        let cold_req = SnapRequest {
+            key: 6, epoch: 2, version: 1, covered: true, cover_sig: "",
+            scene: "safe", source: "", canvas: "", program: true,
+            jpeg: false, width: 320, after: 0, until: 0, settle: 0, restricted_caller: true,
+        }
+        let cold_pic = snapshot_scene_resolved(mut gpu, caps, mut off, mut cold_lc, mut snap_lc,
+            cold_req, false, cov_setup, d1, 30, 30, [], [], .Null, std.BTreeMap.new<str, str>(), 11, mut screen, 64)?
+        assert cold_pic.layers.len() == 3
+        for l in cold_pic.layers { assert (l.opacity - 1.0f32).abs() < 1e-3f32 }
+
+        // Static Cover scene without clocks still renders; animated Cover scene without clocks returns strict black.
+        let static_setup = isocast.proto.parse_setup(r##"{
+            "version": 1, "name": "cov-static",
+            "canvas": {"width": 320, "height": 180, "fps": 30},
+            "sources": [{"id": "blk", "kind": "color", "color": "#0000ff", "width": 320, "height": 180}],
+            "scenes": [{"id": "safe", "items": [{"id": "bg", "source": "blk", "rect": {"x": 0, "y": 0, "width": 320, "height": 180}}]}],
+            "cover": {"scene": "safe"}
+        }"##)?
+        let (st_cov, st_trees, st_ok, _) = solve_cover_setup_trees(static_setup, std.BTreeMap.new<str, str>())
+        assert st_ok
+        let st_lc = LayoutCache {}
+        defer release_anim_pins(mut st_lc.anim)
+        st_lc.anim.cover_valid = true
+        st_lc.anim.cover_version = 1
+        st_lc.anim.cover_epoch = 2
+        st_lc.anim.cover_file_ver = 11
+        st_lc.anim.cover_scene = "safe"
+        st_lc.anim.cover_trees = st_trees
+        let st_pic = snapshot_scene_resolved(mut gpu, caps, mut off, mut st_lc, mut snap_lc,
+            cold_req, false, st_cov, d1, 0, 0, [], [], .Null, std.BTreeMap.new<str, str>(), 11, mut screen, 64)?
+        assert st_pic.layers.len() == 1
+        let no_clk_lc = LayoutCache {}
+        defer release_anim_pins(mut no_clk_lc.anim)
+        let no_clk_anim = compose_resolved(mut gpu, caps, mut off, mut no_clk_lc,
+            LayoutCtx { pre_trees: m.cover_trees.clone(), anim_still: true }, cov_setup, d1, 0,
+            View { width: 320, height: 180, still: true }, [], [], .None, mut screen, .None, false, .Live, 64)
+        assert no_clk_anim.layers.is_empty() && no_clk_anim.strict
+
+        // Covered filter clock: restricted snapshot at reset index=0 inherits monotonic
+        // cover_filter_slot/starts; missing slot or still render_delay fails closed to black.
+        let flt_setup = isocast.proto.parse_setup(r##"{
+            "version": 1, "name": "cov-scroll",
+            "canvas": {"width": 320, "height": 180, "fps": 30},
+            "sources": [{"id": "red", "kind": "color", "color": "#ff0000", "width": 320, "height": 180,
+                "filters": [{"kind": "scroll", "horizontal_speed": 160, "loop": false}]}],
+            "scenes": [{"id": "safe", "items": [{"id": "bg", "source": "red", "rect": {"x": 0, "y": 0, "width": 320, "height": 180}}]}],
+            "cover": {"scene": "safe"}
+        }"##)?
+        let (f_cov, f_trees, f_ok, _) = solve_cover_setup_trees(flt_setup, std.BTreeMap.new<str, str>())
+        assert f_ok
+        let f_m = Motion { cover_valid: true, cover_version: 1, cover_file_ver: 11, cover_scene: "safe", cover_trees: f_trees }
+        let f_lc = LayoutCache {}
+        defer release_anim_pins(mut f_lc.anim)
+        anim_sync_tick(mut f_lc.anim, f_m, flt_setup, d1, tr, t2, true)
+        offscreen_begin_tick(mut off, mut gpu, 2, true)
+        let f_missing = snapshot_scene_resolved(mut gpu, caps, mut off, mut f_lc, mut snap_lc,
+            cold_req, true, f_cov, d1, 0, 60, [], [], .Null, std.BTreeMap.new<str, str>(), 11, mut screen, 64)?
+        assert f_missing.layers.is_empty() && f_missing.strict
+        f_lc.anim.cover_filter_slot = .Some(90u64)
+        f_lc.anim.cover_filter_starts = [FirstDraw { id: "red", slot: 30u64 }]
+        let f_snap = snapshot_scene_resolved(mut gpu, caps, mut off, mut f_lc, mut snap_lc,
+            cold_req, true, f_cov, d1, 0, 90, [], [], .Null, std.BTreeMap.new<str, str>(), 11, mut screen, 64)?
+        let f_live = compose_resolved(mut gpu, caps, mut off, mut f_lc,
+            LayoutCtx { domain: .Live, file_ver: 11, anim_still: false, anim_now_ns: due_to_ns(t2) },
+            f_cov, d1, 0, View { width: 320, height: 180, slot: .Some(90u64),
+                starts: [FirstDraw { id: "red", slot: 30u64 }], time_ns: due_to_ns(t2) },
+            [], [], .None, mut screen, .None, false, .Live, 64)
+        assert f_snap.layers.len() == 1 && f_live.layers.len() == 1
+        assert f_snap.layers[0].passes.len() == 1 && f_live.layers[0].passes.len() == 1
+        let sp = f_snap.layers[0].passes[0]
+        let lp = f_live.layers[0].passes[0]
+        let zp = compositor.FilterPass.scroll([320u32, 180u32], 320u32, 180u32, 0.0, 0.0, false)
+        assert sp.head == lp.head && sp.a == lp.a && sp.b == lp.b && sp.c == lp.c
+        assert sp.a != zp.a || sp.b != zp.b
+
+        let rd_setup = isocast.proto.parse_setup(r##"{
+            "version": 1, "name": "cov-delay",
+            "canvas": {"width": 320, "height": 180, "fps": 30},
+            "sources": [{"id": "red", "kind": "color", "color": "#ff0000", "width": 320, "height": 180,
+                "filters": [{"kind": "render_delay", "delay_ms": 100}]}],
+            "scenes": [{"id": "safe", "items": [{"id": "bg", "source": "red", "rect": {"x": 0, "y": 0, "width": 320, "height": 180}}]}],
+            "cover": {"scene": "safe"}
+        }"##)?
+        let (rd_cov, rd_trees, rd_ok, _) = solve_cover_setup_trees(rd_setup, std.BTreeMap.new<str, str>())
+        assert rd_ok
+        let rd_pic = compose_resolved(mut gpu, caps, mut off, mut f_lc,
+            LayoutCtx { pre_trees: rd_trees, anim_still: false, anim_now_ns: due_to_ns(t2) },
+            rd_cov, d1, 0, View { width: 320, height: 180, slot: .Some(90u64), still: true },
+            [], [], .None, mut screen, .None, false, .Live, 64)
+        assert rd_pic.layers.is_empty() && rd_pic.strict
+
+        // Non-program view on an extra canvas must not overwrite its program on_air start.
+        let np_lc = LayoutCache {}
+        defer release_anim_pins(mut np_lc.anim)
+        let d_unc = Demand { version: 1, epoch: 1, running: true, scene: 1, vertical: 1 }
+        anim_sync_tick(mut np_lc.anim, Motion {}, setup, d_unc, tr, t0, true)
+        assert anim_lookup_on_air(mut np_lc.anim, "vertical", "safe", false, due_to_ns(t1), false) == 0i64
+        let d_named = Demand { version: 1, epoch: 1, running: true, scene: 1, vertical: 0 }
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        let _ = compose_resolved(mut gpu, caps, mut off, mut np_lc,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: due_to_ns(t1) },
+            setup, d_named, 30, View { width: 320, height: 180, canvas: "vertical", still: false },
+            [], [], .None, mut screen, .None, false, .Live, 64)
+        assert anim_lookup_on_air(mut np_lc.anim, "vertical", "safe", false, due_to_ns(t16), false) == 0i64
+
+        // Empty cover.scene (black Cover) clears extra-canvas on_air starts like main.
+        let blk_raw = isocast.proto.setup_patch(setup.raw, isocast.proto.parse_json(r#"{"cover":{"scene":""}}"#)?)
+        let blk_setup = isocast.proto.from_setup(blk_raw)?
+        let d_blk = Demand { version: 2, epoch: 2, running: true, covered: true, scene: 1, vertical: 1 }
+        anim_sync_tick(mut np_lc.anim, Motion {}, blk_setup, d_blk, tr, t1, true)
+        assert np_lc.anim.program_starts.is_empty() && np_lc.anim.canvas_starts.is_empty()
+        let d_after = Demand { version: 2, epoch: 3, running: true, covered: false, scene: 1, vertical: 1 }
+        anim_sync_tick(mut np_lc.anim, Motion {}, blk_setup, d_after, tr, t2, true)
+        assert anim_lookup_on_air(mut np_lc.anim, "", "safe", false, due_to_ns(t2), false) == due_to_ns(t2)
+        assert anim_lookup_on_air(mut np_lc.anim, "vertical", "safe", false, due_to_ns(t2), false) == due_to_ns(t2)
+
+        // Shown-clock keys stay distinct across colon scene IDs, slash item IDs, and `#0` vs index 0;
+        // duplicate sibling keys with a `shown` animation fail closed to strict black under Cover.
+        let al0 = isocast.proto.parse_setup(r##"{
+            "version": 1, "name": "cov-alias",
+            "canvas": {"width": 320, "height": 180, "fps": 30},
+            "canvases": [{"id": "second", "width": 320, "height": 180, "fps": 30}],
+            "sources": [{"id": "blk", "kind": "color", "color": "#000000", "width": 100, "height": 100}],
+            "keyframes": [{"id": "fo", "frames": [{"at": 0, "opacity": 1}, {"at": 1, "opacity": 0}]}],
+            "scenes": [
+                {"id": "second:safe", "items": [
+                    {"id": "shield", "source": "blk", "rect": {"x": 0, "y": 0, "width": 100, "height": 100}}
+                ]},
+                {"id": "safe", "items": [
+                    {"id": "a/b", "source": "blk", "rect": {"x": 0, "y": 0, "width": 10, "height": 10}},
+                    {"id": "a", "children": [{"id": "b", "source": "blk", "visible": false, "rect": {"x": 0, "y": 0, "width": 10, "height": 10}}]},
+                    {"id": "#0", "source": "blk", "rect": {"x": 0, "y": 0, "width": 10, "height": 10}}
+                ], "second": {"items": [
+                    {"id": "shield", "source": "blk", "visible": false, "rect": {"x": 0, "y": 0, "width": 100, "height": 100},
+                     "animations": [{"keyframes": "fo", "duration_ms": 500, "fill": "both", "start": "shown"}]}
+                ]}}
+            ],
+            "cover": {"scene": "safe"}
+        }"##)?
+        let al1 = isocast.proto.parse_setup(r##"{
+            "version": 1, "name": "cov-alias",
+            "canvas": {"width": 320, "height": 180, "fps": 30},
+            "canvases": [{"id": "second", "width": 320, "height": 180, "fps": 30}],
+            "sources": [{"id": "blk", "kind": "color", "color": "#000000", "width": 100, "height": 100}],
+            "keyframes": [{"id": "fo", "frames": [{"at": 0, "opacity": 1}, {"at": 1, "opacity": 0}]}],
+            "scenes": [
+                {"id": "second:safe", "items": [
+                    {"id": "shield", "source": "blk", "rect": {"x": 0, "y": 0, "width": 100, "height": 100}}
+                ]},
+                {"id": "safe", "items": [
+                    {"rect": {"x": 0, "y": 0, "width": 10, "height": 10}},
+                    {"id": "a/b", "source": "blk", "rect": {"x": 0, "y": 0, "width": 10, "height": 10}},
+                    {"id": "a", "children": [{"id": "b", "source": "blk", "visible": true, "rect": {"x": 0, "y": 0, "width": 10, "height": 10}}]},
+                    {"id": "#0", "source": "blk", "rect": {"x": 0, "y": 0, "width": 10, "height": 10}}
+                ], "second": {"items": [
+                    {"id": "shield", "source": "blk", "visible": true, "rect": {"x": 0, "y": 0, "width": 100, "height": 100},
+                     "animations": [{"keyframes": "fo", "duration_ms": 500, "fill": "both", "start": "shown"}]}
+                ]}}
+            ],
+            "cover": {"scene": "safe"}
+        }"##)?
+        let al_lc = LayoutCache {}
+        defer release_anim_pins(mut al_lc.anim)
+        anim_sync_tick(mut al_lc.anim, Motion {}, al0, Demand { version: 1, epoch: 1, running: true, scene: 0 }, tr, t0, true)
+        let (al_cov, al_trees, al_ok, _) = solve_cover_setup_trees(al1, std.BTreeMap.new<str, str>())
+        assert al_ok
+        let al_m = Motion { cover_valid: true, cover_version: 2, cover_file_ver: 22, cover_scene: "safe", cover_trees: al_trees }
+        let d_al = Demand { version: 2, epoch: 2, running: true, covered: true, scene: 0 }
+        anim_sync_tick(mut al_lc.anim, al_m, al1, d_al, tr, t1, true)
+        assert al_lc.anim.shown.get_cloned("second~2safe/shield") == .Some(0i64)
+        assert al_lc.anim.cover_shown.get_cloned("second:safe/shield") == .Some(due_to_ns(t1))
+        assert al_lc.anim.cover_shown.get_cloned("safe/a~1b") == .Some(0i64)
+        assert al_lc.anim.cover_shown.get_cloned("safe/a/b") == .Some(due_to_ns(t1))
+        assert al_lc.anim.cover_shown.get_cloned("safe/~30") == .Some(0i64)
+        assert al_lc.anim.cover_shown.get_cloned("safe/#0") == .Some(due_to_ns(t1))
+        offscreen_begin_tick(mut off, mut gpu, 2, true)
+        let al_pic = compose_resolved(mut gpu, caps, mut off, mut al_lc,
+            LayoutCtx { domain: .Live, file_ver: 22, anim_still: false, anim_now_ns: due_to_ns(t1) },
+            al_cov, d_al, 30, View { width: 320, height: 180, canvas: "second" },
+            [], [], .None, mut screen, .None, false, .Live, 64)
+        assert al_pic.layers.len() == 1 && (al_pic.layers[0].opacity - 1.0f32).abs() < 1e-3f32
+
+        let dup_setup = isocast.proto.parse_setup(r##"{
+            "version": 1, "name": "cov-dup",
+            "canvas": {"width": 320, "height": 180, "fps": 30},
+            "sources": [{"id": "blk", "kind": "color", "color": "#000000", "width": 100, "height": 100}],
+            "keyframes": [{"id": "fo", "frames": [{"at": 0, "opacity": 1}, {"at": 1, "opacity": 0}]}],
+            "scenes": [{"id": "safe", "items": [
+                {"id": "dup", "source": "blk", "rect": {"x": 0, "y": 0, "width": 50, "height": 50}},
+                {"id": "dup", "source": "blk", "rect": {"x": 60, "y": 0, "width": 50, "height": 50},
+                 "animations": [{"keyframes": "fo", "duration_ms": 500, "fill": "both", "start": "shown"}]}
+            ]}],
+            "cover": {"scene": "safe"}
+        }"##)?
+        let (dup_cov, dup_trees, dup_ok, _) = solve_cover_setup_trees(dup_setup, std.BTreeMap.new<str, str>())
+        assert dup_ok
+        let dup_m = Motion { cover_valid: true, cover_version: 1, cover_file_ver: 33, cover_scene: "safe", cover_trees: dup_trees }
+        let dup_lc = LayoutCache {}
+        defer release_anim_pins(mut dup_lc.anim)
+        anim_sync_tick(mut dup_lc.anim, dup_m, dup_setup, d1, tr, t0, true)
+        let dup_pic = compose_resolved(mut gpu, caps, mut off, mut dup_lc,
+            LayoutCtx { domain: .Live, file_ver: 33, anim_still: false, anim_now_ns: due_to_ns(t0) },
+            dup_cov, d1, 0, View { width: 320, height: 180 },
+            [], [], .None, mut screen, .None, false, .Live, 64)
+        assert dup_pic.layers.is_empty() && dup_pic.strict
+
+        // Covered snapshot submission drops delay/temporal scenes to strict black
+        // and clears delay/temporal pruning fields on all snapshot submissions.
+        let plain_sc = compositor.Scene.new(320, 180, 2)
+        plain_sc.layers.push(compositor.Layer.solid(1, compositor.Rgba.black(), compositor.Rect.full(320, 180), 0))
+        plain_sc.active_delays = .Some([7u64])
+        plain_sc.prune_temporal_feed = 3
+        plain_sc.active_temporal = [9u64]
+        plain_sc.active_temporal_feeds = .Some([3u64])
+        let safe_plain = snapshot_safe_scene(plain_sc, true)
+        assert safe_plain.layers.len() == 1 && safe_plain.active_delays.is_none()
+        assert safe_plain.prune_temporal_feed == 0 && safe_plain.active_temporal.is_empty() && safe_plain.active_temporal_feeds.is_none()
+        let delay_sc = plain_sc.clone()
+        delay_sc.layers[0].add_render_delay([320u32, 180u32], 100, 42)
+        let safe_delay = snapshot_safe_scene(delay_sc, true)
+        assert safe_delay.layers.is_empty() && safe_delay.strict
+        let temp_sc = plain_sc.clone()
+        temp_sc.layers[0].add_temporal([320u32, 180u32], 43, 8, 1, 2, 0, true, 1.0)
+        let safe_temp = snapshot_safe_scene(temp_sc, true)
+        assert safe_temp.layers.is_empty() && safe_temp.strict
+
+        // Uncovered-to-uncovered privacy cut resets program/canvas/shown clocks,
+        // while a covered-to-covered epoch bump keeps them.
+        let cut_lc = LayoutCache {}
+        defer release_anim_pins(mut cut_lc.anim)
+        anim_sync_tick(mut cut_lc.anim, Motion {}, setup, Demand { version: 1, epoch: 1, running: true, scene: 1, vertical: 1 }, tr, t0, true)
+        anim_sync_tick(mut cut_lc.anim, Motion {}, setup, Demand { version: 1, epoch: 2, running: true, scene: 1, vertical: 1 }, tr, t1, true)
+        assert anim_lookup_on_air(mut cut_lc.anim, "", "safe", false, due_to_ns(t1), false) == due_to_ns(t1)
+        assert anim_lookup_on_air(mut cut_lc.anim, "vertical", "safe", false, due_to_ns(t1), false) == due_to_ns(t1)
+        assert cut_lc.anim.shown.get_cloned("safe/sh") == .Some(due_to_ns(t1))
+        assert cut_lc.anim.cover_shown.get_cloned("safe/sh") == .Some(due_to_ns(t1))
+        anim_sync_tick(mut cut_lc.anim, m, setup, Demand { version: 1, epoch: 3, running: true, covered: true, scene: 1, vertical: 1 }, tr, t16, true)
+        anim_sync_tick(mut cut_lc.anim, m, setup, Demand { version: 1, epoch: 4, running: true, covered: true, scene: 1, vertical: 1 }, tr, t2, true)
+        assert anim_find_cover_on_air(cut_lc.anim, "", "safe") == .Some(due_to_ns(t1))
+        assert cut_lc.anim.cover_shown.get_cloned("safe/sh") == .Some(due_to_ns(t1))
+
+        // Separate cover_shown budget: 8191 earlier items + 1 program item + 1 trailing Cover item.
+        let pad_scenes: Vec<std.json.Value> = []
+        let rem = MAX_TRACKED_SHOWN - 1
+        let si = 0u64
+        while rem > 0 {
+            let take = std.num.min(rem, 4000u64)
+            let rows: Vec<std.json.Value> = []
+            for j in 0..take {
+                rows.push(isocast.proto.parse_json("{\"id\":\"i$j\",\"source\":\"blk\"}")?)
+            }
+            pad_scenes.push(isocast.proto.object([("id", isocast.proto.parse_json("\"p$si\"")?), ("items", isocast.proto.array(rows))]))
+            rem -= take
+            si += 1
+        }
+        pad_scenes.push(isocast.proto.parse_json(r#"{"id":"prog","items":[{"id":"hero","source":"blk"}]}"#)?)
+        pad_scenes.push(isocast.proto.parse_json(r#"{"id":"safe","items":[{"id":"shield","source":"blk"}]}"#)?)
+        let big_setup = isocast.proto.from_setup(isocast.proto.object([
+            ("canvas", isocast.proto.parse_json(r#"{"width":320,"height":180,"fps":30}"#)?),
+            ("sources", isocast.proto.parse_json(r##"[{"id":"blk","kind":"color","color":"#000000"}]"##)?),
+            ("scenes", isocast.proto.array(pad_scenes)),
+            ("cover", isocast.proto.parse_json(r#"{"scene":"safe"}"#)?),
+        ]))?
+        let big_lc = LayoutCache {}
+        defer release_anim_pins(mut big_lc.anim)
+        anim_sync_tick(mut big_lc.anim, Motion {}, big_setup, Demand { version: 1, epoch: 1, running: true, scene: si }, tr, t0, true)
+        assert big_lc.anim.shown.get_cloned("prog/hero") == .Some(0i64)
+        assert big_lc.anim.shown.get_cloned("safe/shield").is_none()
+        assert big_lc.anim.cover_shown.get_cloned("safe/shield") == .Some(0i64)
+        assert !big_lc.anim.cover_shown_truncated
+        anim_sync_tick(mut big_lc.anim, Motion {}, big_setup, Demand { version: 2, epoch: 1, running: true, scene: si }, tr, t1, true)
+        assert big_lc.anim.cover_shown.get_cloned("safe/shield") == .Some(0i64)
+
+        // Restricted snapshot jobs require exact setup version even when cover_sig matches.
+        let srv = proj_test_server()?
+        srv.ctl.setup = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"img","kind":"image","path":"/tmp/a.png"}],
+            "scenes":[{"id":"safe","items":[{"source":"img"}]}],
+            "cover":{"scene":"safe"}
+        }"##)?
+        srv.demand.version = 2
+        let csig = cover_media_sig(srv.ctl.setup)
+        assert !csig.is_empty()
+        let base_req = SnapRequest {
+            key: 1, epoch: 1, version: 1, covered: true, cover_sig: csig,
+            scene: "safe", source: "", canvas: "", program: true,
+            jpeg: false, width: 320, after: 0, until: 0, settle: 0,
+        }
+        let ord_job = SnapJob { client: 1, peer: 1, req_id_json: "1", remote: false, peer_key: "",
+            caller: .LocalPerson { by: "local" }, cover_epoch: 0, target: "program", request: base_req.clone() }
+        let res_job = SnapJob { request: SnapRequest { restricted_caller: true, ..base_req }, ..ord_job.clone() }
+        assert snapshot_version_ok(srv, ord_job)
+        assert !snapshot_version_ok(srv, res_job)
     }
 }

@@ -7,7 +7,7 @@ priv enum ToolMode {
     Chat
 }
 
-priv struct Server {
+priv linear struct Server {
     pub mode: ToolMode,
     pub sip: std.crypto.SipKey,
     pub client_name: str,
@@ -16,15 +16,20 @@ priv struct Server {
     pub scrub: Scrubber,
 }
 
-priv fn server_new(mode: ToolMode, sip: std.crypto.SipKey) -> Server {
+priv fn server_new(mode: ToolMode, sip: std.crypto.SipKey, remote_engine: str) -> Server {
     Server {
         mode,
         sip,
         client_name: "",
         caller_by: "mcp",
-        conn: daemon_new(),
+        conn: daemon_new(remote_engine),
         scrub: scrubber_new(sip),
     }
+}
+
+priv fn server_dispose(move srv: Server) needs { McpHost } {
+    let Server { conn, .. } = move srv
+    daemon_dispose(move conn)
 }
 
 priv fn server_set_client(mut srv: Server, name: str) {
@@ -41,7 +46,7 @@ priv fn server_err_result(srv: Server, msg: str, mut out: std.bytes.Bytes) {
 }
 
 priv fn handle_overview(mut srv: Server, args: std.json.DocNode, mut out: std.bytes.Bytes)
-    needs { McpPipe, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    needs { McpHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random }
 {
     if reject_unknown_keys(args, []) is .Some(e) {
         server_err_result(srv, e, mut out)
@@ -56,7 +61,7 @@ priv fn handle_overview(mut srv: Server, args: std.json.DocNode, mut out: std.by
 }
 
 priv fn handle_apply(mut srv: Server, args: std.json.DocNode, sens: bool, mut out: std.bytes.Bytes)
-    needs { McpPipe, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    needs { McpHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random }
 {
     let allowed = ["patch", "setup", "revision", "message", "wait_seconds", "pictures", "dry_run"]
     if reject_unknown_keys(args, allowed) is .Some(e) {
@@ -129,7 +134,7 @@ priv fn handle_apply(mut srv: Server, args: std.json.DocNode, sens: bool, mut ou
 }
 
 priv fn handle_snapshot(mut srv: Server, args: std.json.DocNode, mut out: std.bytes.Bytes)
-    needs { McpPipe, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    needs { McpHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random }
 {
     if reject_unknown_keys(args, ["source", "scene", "canvas", "preview", "width"]) is .Some(e) {
         server_err_result(srv, e, mut out)
@@ -236,9 +241,11 @@ priv fn format_snapshot_result(raw: [u8], mut out: std.bytes.Bytes) {
         cap.push("\nNotes:")
         let it = nv.elems()
         while it.next(nv) is .Some(el) {
+            if cap.len() >= 65536 { break }
             if el.as_str() is .Some(ns) {
                 cap.push("\n- ")
-                cap.push(ns)
+                let room = std.u64.saturating_sub(65536, cap.len())
+                cap.push(cap_utf8_bytes(ns, room))
             }
         }
     }
@@ -298,7 +305,7 @@ priv fn handle_search(srv: Server, args: std.json.DocNode, mut out: std.bytes.By
 
 /// Run `history_undo` with C02-07 ownership verification when `expected` is omitted.
 priv fn run_guarded_undo(mut srv: Server, params_raw: [u8]) -> Result<std.bytes.Bytes, str>
-    needs { McpPipe, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    needs { McpHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random }
 {
     let has_expected = false
     let steps: u64 = 1
@@ -346,7 +353,8 @@ priv fn run_guarded_undo(mut srv: Server, params_raw: [u8]) -> Result<std.bytes.
         if !list_rep.ok {
             return .Err(format_history_error("history_list", list_rep))
         }
-        let latest = match check_undo_ownership(list_rep.result_json.view_of(), srv.caller_by, steps) {
+        let own_by = daemon_history_by(srv.conn.remote_engine, srv.caller_by)
+        let latest = match check_undo_ownership(list_rep.result_json.view_of(), own_by, steps, lim) {
             .Ok(id) => id.clone(),
             .Err(em) => return .Err(em.clone()),
         }
@@ -372,7 +380,7 @@ priv fn run_guarded_undo(mut srv: Server, params_raw: [u8]) -> Result<std.bytes.
 }
 
 priv fn handle_history(mut srv: Server, args: std.json.DocNode, mut out: std.bytes.Bytes)
-    needs { McpPipe, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    needs { McpHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random }
 {
     let params = std.bytes.Bytes.with_capacity(128)
     let method = match build_history_rpc(args, mut params) {
@@ -392,8 +400,12 @@ priv fn handle_history(mut srv: Server, args: std.json.DocNode, mut out: std.byt
         return
     }
     if method == "history_list" {
-        let marked = std.bytes.Bytes.with_capacity(rep.result_json.len() + 128)
-        mark_mine_into(rep.result_json.view_of(), srv.caller_by, mut marked)
+        let marked = std.bytes.Bytes.with_capacity(std.num.min(rep.result_json.len() + 128, 65536))
+        let own_by = daemon_history_by(srv.conn.remote_engine, srv.caller_by)
+        if mark_mine_into(rep.result_json.view_of(), own_by, mut marked) is .Err(em) {
+            server_err_result(srv, em, mut out)
+            return
+        }
         write_tool_text(mut out, marked.view_of(), false)
         return
     }
@@ -415,7 +427,7 @@ priv fn is_for_apply_tool(method: str, params: Option<std.json.DocNode>) -> bool
 }
 
 priv fn handle_call(mut srv: Server, args: std.json.DocNode, sens: bool, mut out: std.bytes.Bytes)
-    needs { McpPipe, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    needs { McpHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random }
 {
     if reject_unknown_keys(args, ["method", "params"]) is .Some(e) {
         server_err_result(srv, e, mut out)
@@ -482,7 +494,10 @@ priv fn handle_call(mut srv: Server, args: std.json.DocNode, sens: bool, mut out
             server_err_result(srv, rep.error_msg, mut out)
             return
         }
-        mcp_write_status_result(rep.result_json.view_of(), detail, srv.conn.handoff_warning, mut out)
+        let warn = if daemon_is_remote(srv.conn) { "" } else { srv.conn.handoff_warning }
+        if mcp_write_status_result(rep.result_json.view_of(), detail, warn, mut out) is .Err(em) {
+            server_err_result(srv, em, mut out)
+        }
         return
     }
     // C02-07: guard `call("history_undo")` identically to `history(undo)`.
@@ -541,7 +556,7 @@ priv fn handle_run(
     args: std.json.DocNode,
     active_id_raw: [u8],
     mut out: std.bytes.Bytes,
-) -> bool needs { McpPipe, McpNative, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+) -> bool needs { McpHost, McpNative, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
     if reject_unknown_keys(args, ["code", "timeout_seconds"]) is .Some(e) {
         server_err_result(srv, e, mut out)
         return false
@@ -575,7 +590,7 @@ priv fn handle_run(
 }
 
 priv fn handle_read_chat(mut srv: Server, engine_method: str, args: std.json.DocNode, mut out: std.bytes.Bytes)
-    needs { McpPipe, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    needs { McpHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random }
 {
     if reject_unknown_keys(args, ["after", "limit", "wait_seconds", "sites", "parts"]) is .Some(e) {
         server_err_result(srv, e, mut out)
@@ -630,7 +645,7 @@ priv fn dispatch_tool(
     active_id_raw: [u8],
     mut out: std.bytes.Bytes,
     mut suppressed: bool,
-) -> Option<str> needs { McpPipe, McpNative, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+) -> Option<str> needs { McpHost, McpNative, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
     if srv.mode is .Chat {
         if chat_only_engine_method(name) is .Some(eng) {
             handle_read_chat(mut srv, eng, args, mut out)

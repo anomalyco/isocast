@@ -79,6 +79,8 @@ struct Slot {
     WSABUF src[2], dst;
     DWORD flags, rx_at, rx_len, tx_at, tx_len, split, send_limit;
     int ready, writing;
+    uint64_t rx_epoch, in_epoch, ready_epoch, cut_bytes, cut_pkts;
+    int in_flight, cancelling_rx, cut_need_query, pre_cut;
     Buffers *buf;
 };
 
@@ -299,20 +301,92 @@ static void backlog(Slot *s) {
     if (s->opts.lowat && s->opts.lowat < s->send_limit) s->send_limit = s->opts.lowat;
 }
 
+static int sock_readable(SOCKET fd, int *has) {
+    WSAPOLLFD pfd = {.fd = fd, .events = POLLRDNORM};
+    int pr = WSAPoll(&pfd, 1, 0);
+    if (pr == SOCKET_ERROR) return socket_error();
+    *has = pr > 0 && (pfd.revents & POLLRDNORM) != 0;
+    return 0;
+}
+
+static int udp_has_queued(SOCKET fd, int *has) {
+    u_long avail = 0;
+    if (ioctlsocket(fd, FIONREAD, &avail) == SOCKET_ERROR) return socket_error();
+    if (avail > 0) { *has = 1; return 0; }
+    return sock_readable(fd, has);
+}
+
+/* Snapshot the finite pre-edge boundary while no overlapped input op is in
+ * flight (s->in_flight == 0), avoiding any race between WSARecv/AcceptEx and
+ * FIONREAD/WSAPoll. A failed query leaves cut_need_query set. */
+static int snapshot_cut(Slot *s) {
+    if (!s->family) {
+        s->cut_bytes = s->ready ? (uint64_t)(s->rx_len - s->rx_at) : 0;
+        s->cut_pkts = 0;
+        s->cut_need_query = 0;
+        return 0;
+    }
+    if (s->kind == LISTENER) {
+        int has = 0;
+        int rc = sock_readable(socket_of(s), &has);
+        if (rc) { s->cut_need_query = 1; return rc; }
+        s->cut_pkts = has ? 512u : 0;
+        s->cut_need_query = 0;
+        return 0;
+    }
+    if (s->kind == STREAM) {
+        u_long avail = 0;
+        if (ioctlsocket(socket_of(s), FIONREAD, &avail) == SOCKET_ERROR) {
+            s->cut_need_query = 1;
+            return socket_error();
+        }
+        s->cut_bytes = (s->ready ? (uint64_t)(s->rx_len - s->rx_at) : 0) + (uint64_t)avail;
+        s->cut_pkts = 0;
+        s->cut_need_query = 0;
+        return 0;
+    }
+    if (s->kind == UDP) {
+        int has = 0;
+        int rc = udp_has_queued(socket_of(s), &has);
+        if (rc) { s->cut_need_query = 1; return rc; }
+        if (has) {
+            int rcv = 0, rlen = sizeof(rcv);
+            if (getsockopt(socket_of(s), SOL_SOCKET, SO_RCVBUF, (char *)&rcv, &rlen) == SOCKET_ERROR) {
+                s->cut_need_query = 1;
+                return socket_error();
+            }
+            uint64_t base = rcv > 0 ? (uint64_t)rcv : 65536u;
+            s->cut_bytes = base + 65536u;
+            s->cut_pkts = base / 32u + 64u;
+        } else {
+            s->cut_bytes = 0;
+            s->cut_pkts = 0;
+        }
+        s->cut_need_query = 0;
+        return 0;
+    }
+    return BAD;
+}
+
 static int start_read(Slot *s) {
     OVERLAPPED *ov = &s->input.ov;
     *ov = (OVERLAPPED){0};
+    s->in_epoch = s->rx_epoch;
+    int rc;
     if (!s->family) {
         BOOL ok = ReadFile(s->h, s->buf->rx, BUFFER, NULL, ov);
-        return submitted(s, ok ? 0 : GetLastError());
+        rc = submitted(s, ok ? 0 : GetLastError());
+    } else {
+        s->flags = 0;
+        s->dst = (WSABUF){BUFFER, (char *)s->buf->rx};
+        s->from_len = sizeof(s->from);
+        int wrc = s->kind == UDP
+            ? WSARecvFrom(socket_of(s), &s->dst, 1, NULL, &s->flags, &s->from.sa, &s->from_len, ov, NULL)
+            : WSARecv(socket_of(s), &s->dst, 1, NULL, &s->flags, ov, NULL);
+        rc = submitted(s, wrc == SOCKET_ERROR ? (DWORD)WSAGetLastError() : 0);
     }
-    s->flags = 0;
-    s->dst = (WSABUF){BUFFER, (char *)s->buf->rx};
-    s->from_len = sizeof(s->from);
-    int rc = s->kind == UDP
-        ? WSARecvFrom(socket_of(s), &s->dst, 1, NULL, &s->flags, &s->from.sa, &s->from_len, ov, NULL)
-        : WSARecv(socket_of(s), &s->dst, 1, NULL, &s->flags, ov, NULL);
-    return submitted(s, rc == SOCKET_ERROR ? (DWORD)WSAGetLastError() : 0);
+    if (!rc) s->in_flight = 1;
+    return rc;
 }
 
 static int start_write(Slot *s) {
@@ -374,9 +448,10 @@ static void accept_tcp(Slot *s) {
         if (s->incoming == INVALID_SOCKET) break;
         DWORD bytes, space = sizeof(s->addresses) / 2;
         s->input.ov = (OVERLAPPED){0};
+        s->in_epoch = s->rx_epoch;
         BOOL ok = AcceptEx(socket_of(s), s->incoming, s->addresses, 0, space, space, &bytes, &s->input.ov);
         int rc = submitted(s, ok ? 0 : (DWORD)WSAGetLastError());
-        if (!rc) return;
+        if (!rc) { s->in_flight = 1; return; }
         closesocket(s->incoming);
         s->incoming = INVALID_SOCKET;
         if (rc != RESET) break;
@@ -471,9 +546,26 @@ static void accepted(Slot *s, int result) {
     Loop *q = s->loop;
     HANDLE h;
     int rc;
+    int pre_cut = 0;
+    s->in_flight = 0;
     if (s->family) {
         h = (HANDLE)(uintptr_t)s->incoming;
         s->incoming = INVALID_SOCKET;
+        int was_cancel = s->cancelling_rx;
+        s->cancelling_rx = 0;
+        if (was_cancel && (result == ERROR_OPERATION_ABORTED || result == WSA_OPERATION_ABORTED)) {
+            closesocket((SOCKET)(uintptr_t)h);
+            if (s->cut_need_query) (void)snapshot_cut(s);
+            accept_tcp(s);
+            return;
+        }
+        pre_cut = (s->in_epoch < s->rx_epoch) || s->cut_pkts > 0;
+        if (s->cut_pkts > 0 && s->in_epoch >= s->rx_epoch) --s->cut_pkts;
+        if (s->cut_need_query) (void)snapshot_cut(s);
+        else if (s->cut_pkts > 0) {
+            int has = 0;
+            if (!sock_readable(socket_of(s), &has) && !has) s->cut_pkts = 0;
+        }
         if (result) {
             closesocket((SOCKET)(uintptr_t)h);
             if (result == RESET) accept_tcp(s);
@@ -511,6 +603,11 @@ static void accepted(Slot *s, int result) {
         memcpy(c->path, s->path, sizeof(c->path));
         rc = blood_winipc_verify_client(h, &c->pid, &c->pin) ? 0 : DENIED;
     }
+    if (!rc && s->family && pre_cut) {
+        c->pre_cut = 1;
+        c->rx_epoch = 1;
+        (void)snapshot_cut(c);
+    }
     if (!rc) rc = activate(c, ACCEPTED);
     /* A failed first WSARecv is also a child setup error. */
     if (s->family && c->ended) rc = c->error;
@@ -526,13 +623,26 @@ static void accepted(Slot *s, int result) {
 }
 
 static void received(Slot *s, int rc, DWORD n) {
+    s->in_flight = 0;
+    int was_cancel = s->cancelling_rx;
+    s->cancelling_rx = 0;
+    if (was_cancel && (rc == ERROR_OPERATION_ABORTED || rc == WSA_OPERATION_ABORTED)) {
+        if (s->cut_need_query) (void)snapshot_cut(s);
+        refill(s);
+        return;
+    }
     if (rc || (!n && s->kind != UDP)) {
+        s->cut_need_query = 0;
+        s->cut_bytes = 0;
+        s->cut_pkts = 0;
         finish(s, !s->family && rc == RESET ? 0 : rc);
         return;
     }
     s->rx_at = 0;
     s->rx_len = n;
     s->ready = 1;
+    s->ready_epoch = s->in_epoch;
+    if (s->cut_need_query) (void)snapshot_cut(s);
 }
 
 static void sent(Slot *s, int rc, DWORD n) {
@@ -716,20 +826,137 @@ int blood_iocp_recv(uint64_t key, uint64_t id, int udp, Address *addr, void *dst
     if (!udp && !cap) return 0;
     if (!s->ready) return s->ended ? (s->error ? s->error : END) : BLOCK;
     size_t n = s->rx_len - s->rx_at;
-    if (udp && n > cap) {
+    if (udp) {
+        int too_large = n > cap;
+        if (!too_large) {
+            if (n) memcpy(dst, s->buf->rx + s->rx_at, n);
+            decode(&s->from, addr);
+            *count = n;
+        }
+        if (s->ready_epoch >= s->rx_epoch && s->cut_bytes > 0) {
+            s->cut_bytes = s->cut_bytes > (uint64_t)n ? s->cut_bytes - (uint64_t)n : 0;
+            if (s->cut_pkts) --s->cut_pkts;
+            if (!s->cut_bytes || !s->cut_pkts) { s->cut_bytes = 0; s->cut_pkts = 0; }
+        }
         s->ready = 0;
+        /* Check the kernel queue while no WSARecvFrom is in flight. */
+        if (s->cut_bytes > 0 && s->family) {
+            int has = 0;
+            if (!udp_has_queued(socket_of(s), &has) && !has) { s->cut_bytes = 0; s->cut_pkts = 0; }
+        }
         refill(s);
-        return LARGE;
+        return too_large ? LARGE : 0;
     }
+    if (s->cut_bytes > 0 && n > s->cut_bytes) n = (size_t)s->cut_bytes;
     if (n > cap) n = cap;
     if (n) memcpy(dst, s->buf->rx + s->rx_at, n);
-    if (udp) decode(&s->from, addr);
     *count = n;
     s->rx_at += (DWORD)n;
+    if (s->cut_bytes > 0) s->cut_bytes = s->cut_bytes > (uint64_t)n ? s->cut_bytes - (uint64_t)n : 0;
     if (s->rx_at == s->rx_len) {
         s->ready = 0;
         refill(s);
     }
+    return 0;
+}
+
+static int pump_nonblock(Loop *q) {
+    OVERLAPPED_ENTRY batch[BATCH];
+    for (int round = 0; round < 32; ++round) {
+        ULONG n = 0;
+        if (!GetQueuedCompletionStatusEx(q->port, batch, BATCH, &n, 0, FALSE)) {
+            DWORD e = GetLastError();
+            return e == WAIT_TIMEOUT ? 0 : status(e);
+        }
+        for (ULONG i = 0; i < n; ++i) complete(q, &batch[i]);
+        if (n < BATCH) break;
+    }
+    return 0;
+}
+
+static int slot_rx_pending(Loop *q, Slot *s) {
+    if (s->kind == DIAL) return 0;
+    if (s->kind == LISTENER) {
+        if (s->cut_need_query || s->cut_pkts > 0) return 1;
+        for (uint32_t i = 0; i < q->cap; ++i) {
+            Slot *c = q->slots[i];
+            if (c && c->listener == s->id && c->hello == ACCEPTED && c->pre_cut) return 1;
+        }
+        return 0;
+    }
+    if (s->ended && !s->ready) return 0;
+    if (s->cut_need_query) return 1;
+    if (s->ready && s->ready_epoch < s->rx_epoch) return 1;
+    return s->cut_bytes > 0 ? 1 : 0;
+}
+
+static int cancel_inflight_rx(Slot *s) {
+    if (s->cancelling_rx) return 0;
+    s->cancelling_rx = 1;
+    if (!CancelIoEx(s->h, &s->input.ov)) {
+        DWORD e = GetLastError();
+        if (e != ERROR_NOT_FOUND) {
+            s->cancelling_rx = 0;
+            return status(e);
+        }
+    }
+    return 0;
+}
+
+static int mark_slot(Loop *q, Slot *s) {
+    if (s->kind == DIAL) return 0;
+    if (s->ended && !s->ready) {
+        s->cut_need_query = 0; s->cut_bytes = 0; s->cut_pkts = 0;
+        return 0;
+    }
+    s->rx_epoch++;
+    if (s->kind == LISTENER) {
+        for (uint32_t i = 0; i < q->cap; ++i) {
+            Slot *c = q->slots[i];
+            if (c && c->listener == s->id && c->hello == ACCEPTED) {
+                c->pre_cut = 1;
+                (void)mark_slot(q, c);
+            }
+        }
+    }
+    if (!s->in_flight) return snapshot_cut(s);
+    s->cut_need_query = 1;
+    return cancel_inflight_rx(s);
+}
+
+int blood_iocp_rx_mark(uint64_t key, uint64_t id, int *pending) {
+    Loop *q = lookup(key);
+    Slot *s = lookup_slot(q, id);
+    if (!s) return STALE;
+    if (!pending) return BAD;
+    if (s->kind != DIAL && s->kind != STREAM && s->kind != UDP && s->kind != LISTENER) return BAD;
+    int rc = pump_nonblock(q);
+    if (rc) return rc;
+    rc = mark_slot(q, s);
+    if (rc) return rc;
+    if (s->cut_need_query) {
+        rc = pump_nonblock(q);
+        if (rc) return rc;
+    }
+    *pending = slot_rx_pending(q, s);
+    return 0;
+}
+
+int blood_iocp_rx_pending(uint64_t key, uint64_t id, int *pending) {
+    Loop *q = lookup(key);
+    Slot *s = lookup_slot(q, id);
+    if (!s) return STALE;
+    if (!pending) return BAD;
+    if (s->kind != DIAL && s->kind != STREAM && s->kind != UDP && s->kind != LISTENER) return BAD;
+    if (s->cut_need_query) {
+        int rc = pump_nonblock(q);
+        if (rc) return rc;
+        if (s->cut_need_query) {
+            rc = s->in_flight ? cancel_inflight_rx(s) : snapshot_cut(s);
+            if (rc) return rc;
+        }
+    }
+    *pending = slot_rx_pending(q, s);
     return 0;
 }
 
@@ -740,6 +967,7 @@ static int event(Slot *s, Event *out) {
     if (s->hello) {
         ev.tag = s->hello;
         s->hello = 0;
+        s->pre_cut = 0;
         ev.listener = s->listener;
         ev.local = !s->family;
         ev.pid = s->pid;

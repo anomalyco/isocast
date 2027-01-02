@@ -62,7 +62,7 @@ dependencies and extra checks:
 
 ### macOS
 
-You need an Apple-silicon Mac, macOS 14 or later, and the Xcode command-line
+You need an Apple-silicon Mac, macOS 14.4 or later, and the Xcode command-line
 tools.
 
 ```sh
@@ -124,7 +124,9 @@ If you change the CLI, the setup format or the MCP tools, regenerate the
 reference docs. If you change dependencies, regenerate the notices:
 
 ```sh
-cargo build --release -p isocast-cli && scripts/reference-docs.py
+python3 blood/mcp/gen_openrpc.py
+blood/build-all.sh --only ctl --only mcp --out /tmp/isocast-docs-bin
+python3 scripts/reference-docs.py /tmp/isocast-docs-bin/isocast-ctl
 scripts/third-party-notices.sh
 ```
 

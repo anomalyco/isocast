@@ -145,6 +145,14 @@ def _bin_version(path):
     return out.stdout.strip()
 
 
+def _is_blood_cli(path):
+    """Both CLIs print `isocast <version>`; only the Blood CLI exposes ISOCAST_NO_AUTOSTART."""
+    out = subprocess.run([str(path), "--help"], capture_output=True, text=True, timeout=10)
+    if out.returncode != 0:
+        raise RuntimeError(f"{path} --help exited {out.returncode}: {(out.stderr or out.stdout).strip()}")
+    return "ISOCAST_NO_AUTOSTART" in out.stdout
+
+
 def select_binaries(bin_dir, payload):
     """Pick (cli, daemon, ui) for `payload` only, rejecting the other UI in a mixed directory."""
     bin_dir = Path(bin_dir)
@@ -158,9 +166,8 @@ def select_binaries(bin_dir, payload):
         ver = _bin_version(ui)
         if "(blood)" not in ver:
             raise RuntimeError(f"{ui} is not the Blood UI (got {ver!r}); refusing to run it for payload=blood")
-        cli_ver = _bin_version(cli)
-        if not cli_ver.startswith("isocast-ctl "):
-            raise RuntimeError(f"{cli} is not the Blood CLI (got {cli_ver!r}); refusing to run it for payload=blood")
+        if not _is_blood_cli(cli):
+            raise RuntimeError(f"{cli} is not the Blood CLI; refusing to run it for payload=blood")
         return cli, daemon, ui
     if payload == "rust":
         cli = bin_dir / "isocast"
@@ -171,9 +178,8 @@ def select_binaries(bin_dir, payload):
         ver = _bin_version(ui)
         if "(blood)" in ver:
             raise RuntimeError(f"{ui} is the Blood UI (got {ver!r}); refusing to run it for payload=rust")
-        cli_ver = _bin_version(cli)
-        if cli_ver.startswith("isocast-ctl "):
-            raise RuntimeError(f"{cli} is the Blood CLI (got {cli_ver!r}); refusing to run it for payload=rust")
+        if _is_blood_cli(cli):
+            raise RuntimeError(f"{cli} is the Blood CLI; refusing to run it for payload=rust")
         return cli, daemon, ui
     raise RuntimeError(f"unknown payload {payload!r} (expected rust or blood)")
 
@@ -523,14 +529,15 @@ def selfcheck():
     with tempfile.TemporaryDirectory(prefix="isocast-motion-sel.") as td:
         td = Path(td)
 
-        def stub(name, text):
+        def stub(name, text, help_text="Usage: isocast"):
             p = td / name
-            p.write_text(f"#!/bin/sh\necho '{text}'\n")
+            p.write_text(f"#!/bin/sh\nif [ \"$1\" = --help ]; then echo '{help_text}'; else echo '{text}'; fi\n")
             p.chmod(0o755)
 
+        blood_help = "Usage: isocast --no-start (ISOCAST_NO_AUTOSTART=1)"
         stub("isocast", "isocast 0.0.19")
         stub("isocastd", "isocastd 0.0.19")
-        stub("isocast-ctl", "isocast-ctl 0.0.19")
+        stub("isocast-ctl", "isocast 0.0.19", blood_help)
         stub("isocastd-blood", "isocastd 0.0.19")
         stub("isocast-rune", "Isocast 0.0.19 (Rune)")
         stub("isocast-ui-blood", "isocast-ui 0.0.19 (blood)")
@@ -557,7 +564,7 @@ def selfcheck():
             sel_ok = False
         except RuntimeError:
             pass
-        stub("isocast", "isocast-ctl 0.0.19")
+        stub("isocast", "isocast 0.0.19", blood_help)
         sel_ok = sel_ok and select_binaries(td, "blood")[0].name == "isocast"
         stub("isocast-rune", "Isocast 0.0.19 (Rune)")
         try:

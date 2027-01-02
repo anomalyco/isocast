@@ -5,9 +5,10 @@ patch it, or build it in the app; all three produce the same document.
 This page covers what works today: layout, live data and keyframe
 animations. Every field is in the [setup reference](setup-reference.md).
 
-The longer design, including what is not built yet (TSX authoring, animated
-changes and enter/exit animations, WGSL effects, external APIs, plugin
-nodes), is in [scenes-as-code.md](scenes-as-code.md).
+The longer design, including what is not built yet (TSX authoring, external
+APIs, plugin nodes), is in [scenes-as-code.md](scenes-as-code.md). Custom
+WGSL `shader` filters and transitions are not supported by the Blood engine;
+finite `enter`/`exit` item animations are supported (up to 10 s total).
 
 ## Items
 
@@ -73,8 +74,8 @@ isocast data set score.home 4 --persist   # keep it with the scene collection
 isocast data get                          # every key
 ```
 
-Agents use `get_data` and `set_data`; plugins and scripts call the same
-methods. Watchers get a `data_changed` event.
+Agents, plugins and scripts call `data_get` and `data_set` (via MCP `call`
+or `run`). Watchers get a `data_changed` event.
 
 ## Keyframes
 
@@ -180,7 +181,7 @@ zooms. Its own ISO file, and a projector of the source by itself, stay
 whole. Like Cover, being zoomed is the engine's state, not the setup's:
 it makes no revision, and it is off when the engine starts.
 
-How it moves (`crates/isocast-engine/src/zoom.rs`):
+How it moves:
 
 - In and out on a critically damped spring: 0.4 s, never past its end. A
   press midway turns round from where the picture is.
@@ -242,4 +243,16 @@ isocast plan --patch '{"scenes":[{"id":"talk","items":[{"id":"score","visible":f
 isocast apply --revision 12 --patch '...'
 ```
 
-Over MCP the same steps are `get_setup`, `plan_change` and `apply_change`.
+Over MCP, use `overview` (or `call` with `get` and `plan`) and `apply`.
+
+## Limits
+
+- Setups are capped at 4 MiB, 1,024 visible layers per scene (counting
+  nested scenes, masks and overlays) and 8 levels of scene nesting; circular
+  or deeper scenes are refused.
+- Image, slideshow, text, filter (mask and LUT) and transition file paths
+  are used verbatim without trimming leading or trailing spaces.
+- Still images are refused as `media` sources; use `image` or `slideshow`.
+- Cover scenes refuse active temporal playback (`delay_ms` above 0,
+  `freeze = true`, or `speed` other than 1.0 on a source with
+  `history_frames` above 0).

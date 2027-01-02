@@ -4,6 +4,16 @@ Browser sources (`kind = "browser"`) render a local file or URL at a configured
 `width`, `height` and `fps` with transparent background, optional custom CSS,
 and optional isolated page audio (`control_audio = true`, the default).
 
+> **Current engine note:** In 1.0, browser sources run in a dedicated
+> `isocast-browser` helper on macOS, Linux and Windows. On Windows, the
+> helper and its WebView2 processes are capped at 1,536 MB by default
+> (`ISOCAST_BROWSER_MEMORY_MB`, minimum 128 MB) and restarted with backoff
+> above it. Credential-like URLs in custom `css` (absolute, scheme-relative
+> and relative) are redacted for restricted callers and refused on remote
+> sends. Local plugin browser pages work only on macOS and must stay inside
+> the plugin's own `code` or `data` folder. The implementation notes below
+> describe the original 0.0.19 helpers.
+
 ## Process model per platform
 
 - **macOS (`crates/isocast-platform-macos/src/browser/`):** Each browser source

@@ -1,7 +1,11 @@
 # The desktop app
 
-The app is `crates/isocast-rune`, on Rune. This page has what its code
-doesn't say by itself, then the web app it once was.
+> **Current engine note:** The shipped 1.0 desktop app is
+> `blood/apps/isocast-ui` (installed as `isocast-ui`), covering macOS, Linux
+> and Windows, with `--snapshot` for headless layout checks, unified
+> selection and group editing, **File › Remote Engines…**, and a Linux system tray
+> icon. The notes below describe the earlier `crates/isocast-rune` app and
+> the removed web app.
 
 ## Search
 

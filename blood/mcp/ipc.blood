@@ -1,19 +1,27 @@
-/// Lazy JSON-RPC 2.0 client over a Unix socket or authenticated Windows pipe.
+/// Lazy JSON-RPC 2.0 client over local IPC (Unix socket / authenticated Windows
+/// pipe) or pinned Ed25519 mTLS 1.3 (`isocast/2`).
 ///
-/// Matches `isocast_protocol::api::socket_path()` and `isocast_client::Client`
-/// framing (one JSON-RPC 2.0 object per `\n`-delimited line, optional envelope
-/// `by` label). Opens zero sockets until a tool actually needs the daemon.
+/// On macOS, remote tunnels are opened through the sibling `isocast` binary's
+/// hidden `__mcp-tunnel` subcommand over inherited pipes so `isocast` keeps
+/// exclusive macOS Keychain ownership and the private key never leaves `isocast`.
+/// On Linux and Windows, remote connections use `isocast.remote_client` directly.
+/// Opens zero sockets or helpers until a tool needs the daemon; remote engines
+/// never fall back to local IPC.
 namespace isocast_mcp
 
 priv const MAX_DAEMON_LINE: u64 = 32 * 1024 * 1024
 priv const SHRINK_THRESHOLD: u64 = 256 * 1024
 priv const READ_CHUNK: u64 = 16 * 1024
+priv const SLOT_POOL_MAX: u64 = 24
+priv const MAC_TUNNEL_READY_NS: u64 = 12_000_000_000
 
 priv const RPC_INVALID_REQUEST: i64 = -32600
 priv const RPC_METHOD_NOT_FOUND: i64 = -32601
 priv const RPC_INVALID_PARAMS: i64 = -32602
 priv const RPC_PARSE_ERROR: i64 = -32700
 priv const RPC_RESOURCE_NOT_FOUND: i64 = -32002
+
+priv bundle McpHost = { McpPipe, std.sys.Process, isocast.remote_client.ClientHost }
 
 priv struct RpcReply {
     pub ok: bool,
@@ -58,6 +66,101 @@ priv extern service McpNative {
     fn stdin_poll() -> i32 = "mcp_stdin_poll"
     fn stdout_broken() -> i32 = "mcp_stdout_broken"
     fn proc_rss_bytes(pid: u32) -> u64 = "mcp_proc_rss_bytes"
+}
+
+/// Locate the sibling `isocast` binary strictly in `self_path`'s own directory.
+/// Never consults `PATH` or `ISOCAST_CLI`, and refuses directories or self.
+priv fn find_sibling_ctl_for(flavor: std.path.PathFlavor, self_path: Option<str>) -> Result<str, str>
+    needs { std.sys.Env, std.sys.Fs }
+{
+    let .Some(self_p) = self_path else {
+        return .Err("cannot locate isocast-mcp executable")
+    }
+    let dir = std.path.parent_in(flavor, self_p) catch {
+        _ => return .Err("cannot locate isocast-mcp directory"),
+    }
+    if dir.is_empty() {
+        return .Err("cannot locate isocast-mcp directory")
+    }
+    let sib = std.path.join_in(flavor, dir, "isocast")
+    if sib == self_p {
+        return .Err("remote MCP on macOS requires sibling `isocast` beside `isocast-mcp`")
+    }
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(sib)) catch {
+        _ => return .Err("remote MCP on macOS requires sibling `isocast` beside `isocast-mcp`"),
+    }
+    if st.kind is .Dir {
+        return .Err("remote MCP on macOS requires sibling `isocast` beside `isocast-mcp`")
+    }
+    if std.sys.which_for(flavor, sib, .BinaryOnly).is_none() {
+        return .Err("sibling `isocast` beside `isocast-mcp` is not executable")
+    }
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(self_p))) is .Ok(own)
+        && own.inode != 0 && own.dev == st.dev && own.inode == st.inode
+    {
+        return .Err("remote MCP on macOS requires sibling `isocast` beside `isocast-mcp`")
+    }
+    .Ok(move sib)
+}
+
+priv fn find_sibling_ctl() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let sp: Option<str> = match try std.sys.Process.self_path() {
+        .Ok(p) => .Some(move p),
+        .Err(_) => .None,
+    }
+    find_sibling_ctl_for(std.path.host_flavor(), sp)
+}
+
+priv fn spawn_mac_tunnel(engine: str) -> Result<std.sys.IoChild, str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    let ctl = find_sibling_ctl()?
+    let cmd = std.sys.command(ctl)
+    std.sys.arg(mut cmd, "--engine=$engine")
+    std.sys.arg(mut cmd, "__mcp-tunnel")
+    // Strip local-socket and delegation markers so the tunnel can never see a local socket.
+    let env: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() {
+        if k == "ISOCAST_SOCKET" || k == "ISOCAST_CTL_DELEGATED" || k == "ISOCAST_MCP_DELEGATED" || k == "ISOCAST_CLI" {
+            continue
+        }
+        env.push("$k=$v")
+    }
+    cmd.env = .Some(move env)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let ch = std.sys.spawn_io(cmd, opts) catch {
+        e => return .Err("failed to start sibling `isocast` remote tunnel: ${e.kind.message()}"),
+    }
+    .Ok(move ch)
+}
+
+priv fn close_mac_child(move child: std.sys.IoChild) needs { std.sys.Process } {
+    child.close_stdin()
+    child.abort()
+}
+
+priv fn parse_tunnel_handshake(line: [u8]) -> Result<(), str> {
+    let opts = std.json.ParseOptions { max_depth: 16, surrogates: .Reject }
+    let doc = std.json.Doc.parse_bytes_with(line, opts) catch {
+        std.json.Bad { .. } => return .Err("sibling `isocast` remote tunnel sent an unreadable startup message"),
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        return .Err("sibling `isocast` remote tunnel sent an unreadable startup message")
+    }
+    if root.get("ready") is .Some(rv) && rv.as_bool() == .Some(true) {
+        return .Ok(())
+    }
+    if root.get("error") is .Some(ev) && ev.as_str() is .Some(msg) && !msg.is_empty() {
+        return .Err(msg.clone())
+    }
+    .Err("sibling `isocast` remote tunnel failed to start")
 }
 
 /// Resolve `socket_path` into an authenticated local Windows named pipe path.
@@ -122,9 +225,12 @@ priv fn resolve_socket_path() -> str needs { std.sys.Env, std.sys.Fs } {
     std.path.join(home, ".isocast/isocastd.sock")
 }
 
-/// Holds at most one open Unix socket fd (`-1` when disconnected).
-/// Closed explicitly via `daemon_disconnect` on error, restart, and exit.
-priv struct DaemonConn {
+/// Holds at most one open local Unix socket fd (`-1` when disconnected), one
+/// macOS sibling tunnel child, or one direct pinned mTLS `Tunnel`.
+priv linear struct DaemonConn {
+    pub remote_engine: str,
+    pub tunnel: Option<isocast.remote_client.Tunnel>,
+    pub mac_tunnel: Option<std.sys.IoChild>,
     pub raw_fd: i32,
     pub pipe_open: bool,
     pub next_id: u64,
@@ -138,8 +244,25 @@ priv struct DaemonConn {
     pub probe_cache: isocast.handoff.host.ProbeCache,
 }
 
-priv fn daemon_new() -> DaemonConn {
+/// Expected `by` string recorded by the engine for this MCP client's own
+/// history entries. Remote calls include the authenticated client identity
+/// prefix read from the public trust store (no Keychain/TLS access needed);
+/// returns `""` on store error so ownership checks fail closed.
+priv fn daemon_history_by(remote_engine: str, caller_by: str) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Random }
+{
+    if remote_engine.is_empty() { return caller_by.clone() }
+    let target = isocast.remote_client.select_target(remote_engine) catch {
+        isocast.remote_client.Error { .. } => return "",
+    }
+    isocast.remote.remote_mcp_author(target.client, caller_by)
+}
+
+priv fn daemon_new(remote_engine: str) -> DaemonConn {
     DaemonConn {
+        remote_engine: remote_engine.clone(),
+        tunnel: .None,
+        mac_tunnel: .None,
         raw_fd: -1,
         pipe_open: false,
         next_id: 1,
@@ -154,7 +277,15 @@ priv fn daemon_new() -> DaemonConn {
     }
 }
 
-priv fn daemon_disconnect(mut c: DaemonConn) needs { McpPipe, std.sys.Net } {
+priv fn daemon_is_remote(c: DaemonConn) -> bool { !c.remote_engine.is_empty() }
+
+priv fn daemon_disconnect(mut c: DaemonConn) needs { McpHost } {
+    if c.tunnel.take() is .Some(t) {
+        isocast.remote_client.retire(move t)
+    }
+    if c.mac_tunnel.take() is .Some(ch) {
+        close_mac_child(move ch)
+    }
     if std.os.target() is .Windows && c.pipe_open {
         McpPipe.close()
         c.pipe_open = false
@@ -165,6 +296,22 @@ priv fn daemon_disconnect(mut c: DaemonConn) needs { McpPipe, std.sys.Net } {
         std.sys.Net.close_quiet(move fd)
     }
     c.rx.clear()
+}
+
+priv fn daemon_dispose(move c: DaemonConn) needs { McpHost } {
+    let DaemonConn { tunnel, mac_tunnel, raw_fd, pipe_open, .. } = move c
+    if move tunnel is .Some(t) {
+        isocast.remote_client.retire(move t)
+    }
+    if move mac_tunnel is .Some(ch) {
+        close_mac_child(move ch)
+    }
+    if std.os.target() is .Windows && pipe_open {
+        McpPipe.close()
+    }
+    if raw_fd >= 0 {
+        std.sys.Net.close_quiet(std.os.from_raw(raw_fd))
+    }
 }
 
 priv fn daemon_shrink(mut c: DaemonConn) -> bool {
@@ -179,7 +326,7 @@ priv fn daemon_shrink(mut c: DaemonConn) -> bool {
     big
 }
 
-/// Check whether a reused idle socket was closed (or sent unexpected bytes)
+/// Check whether a reused idle local socket was closed (or sent unexpected bytes)
 /// before we write the next request.
 priv fn daemon_socket_alive(raw: i32) -> bool needs { std.sys.Net } {
     let fd = std.os.from_raw(raw)
@@ -199,6 +346,214 @@ priv fn daemon_socket_alive(raw: i32) -> bool needs { std.sys.Net } {
     alive
 }
 
+priv fn daemon_ensure_mac_tunnel(mut c: DaemonConn) -> Result<bool, str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    if c.mac_tunnel.take() is .Some(child) {
+        let alive = c.rx.is_empty() && match try child.try_wait() {
+            .Ok(.None) => {
+                let probe = std.bytes.Bytes.new()
+                match try child.read_stdout_within(mut probe, 0) {
+                    .Err(e) => e.kind is .TimedOut,
+                    _ => false,
+                }
+            },
+            _ => false,
+        }
+        if alive {
+            if std.mem.replace(mut c.mac_tunnel, .Some(move child)) is .Some(old) {
+                close_mac_child(move old)
+            }
+            return .Ok(true)
+        }
+        close_mac_child(move child)
+        c.rx.clear()
+    }
+    let child = spawn_mac_tunnel(c.remote_engine)?
+    let until = std.sys.Clock.now() + MAC_TUNNEL_READY_NS
+    let buf = std.bytes.Bytes.with_capacity(256)
+    let ready_res: Result<(), str> = .Err("remote engine timed out")
+    loop {
+        let v = buf.view_of()
+        let nl = std.bytes.find_byte(v, 0, v.len(), '\n')
+        if nl < v.len() {
+            ready_res = parse_tunnel_handshake(v[0..nl])
+            break
+        }
+        if buf.len() >= 4096 {
+            ready_res = .Err("sibling `isocast` remote tunnel startup message too large")
+            break
+        }
+        let now = std.sys.Clock.now()
+        if now >= until {
+            ready_res = .Err("remote engine timed out")
+            break
+        }
+        let slice = std.num.min(until - now, 250_000_000)
+        match try child.read_stdout_within(mut buf, slice) {
+            .Ok(n) => {
+                if n == 0 {
+                    ready_res = .Err("sibling `isocast` remote tunnel closed before ready")
+                    break
+                }
+            },
+            .Err(e) => {
+                if e.kind.is_interrupted() || e.kind is .TimedOut { continue }
+                ready_res = .Err("reading sibling `isocast` remote tunnel: ${e.kind.message()}")
+                break
+            },
+        }
+    }
+    if ready_res is .Err(msg) {
+        close_mac_child(move child)
+        return .Err(msg)
+    }
+    if std.mem.replace(mut c.mac_tunnel, .Some(move child)) is .Some(old) {
+        close_mac_child(move old)
+    }
+    .Ok(false)
+}
+
+priv fn daemon_exchange_mac_tunnel(
+    mut c: DaemonConn,
+    method: str,
+    params_raw: [u8],
+    mut nl_out: u64,
+    mut err_out: str,
+) -> u8 needs { std.sys.Process, std.sys.Clock } {
+    if c.tx.len() > isocast.remote_client.MAX_REQUEST_BYTES {
+        err_out = "remote request exceeds 1 MiB"
+        return 3
+    }
+    let .Some(child) = c.mac_tunnel.take() else {
+        err_out = "remote connection closed"
+        return 1
+    }
+    c.rx.clear()
+    let write_until = std.sys.Clock.now() + 10_000_000_000
+    let off = 0u64
+    let write_ok = true
+    while off < c.tx.len() {
+        if std.sys.Clock.now() >= write_until {
+            err_out = "remote engine timed out"
+            write_ok = false
+            break
+        }
+        match try child.write_some(c.tx.view_range(off, c.tx.len())) {
+            .Ok(n) => {
+                if n == 0 {
+                    err_out = "remote engine closed the connection"
+                    write_ok = false
+                    break
+                }
+                off += n
+            },
+            .Err(e) => {
+                if e.kind.is_interrupted() { continue }
+                if e.kind is .WouldBlock {
+                    // Drain stdout briefly to avoid pipe deadlock on large replies.
+                    match try child.read_stdout_within(mut c.rx, 5_000_000) {
+                        .Ok(_) => {},
+                        .Err(re) => {
+                            if !re.kind.is_interrupted() && !(re.kind is .WouldBlock) && !(re.kind is .TimedOut) {
+                                err_out = "lost the connection to remote tunnel: ${re.kind.message()}"
+                                write_ok = false
+                                break
+                            }
+                        },
+                    }
+                    continue
+                }
+                err_out = "lost the connection to remote tunnel: ${e.kind.message()}"
+                write_ok = false
+                break
+            },
+        }
+    }
+    if !write_ok {
+        close_mac_child(move child)
+        return 1
+    }
+    let read_ms = isocast.remote_client.remote_read_ms(method, params_raw)
+    let read_until = std.sys.Clock.now() + read_ms * 1_000_000
+    let scanned = 0u64
+    let status: u8 = 0
+    loop {
+        let view = c.rx.view_of()
+        let pos = std.bytes.find_byte(view, scanned, view.len(), '\n')
+        if pos < view.len() {
+            nl_out = pos
+            status = 0
+            break
+        }
+        scanned = view.len()
+        if c.rx.len() >= MAX_DAEMON_LINE {
+            err_out = "isocastd response exceeded 32 MiB limit"
+            status = 3
+            break
+        }
+        let now = std.sys.Clock.now()
+        if now >= read_until {
+            err_out = "remote engine timed out"
+            status = 3
+            break
+        }
+        let slice = std.num.min(read_until - now, 250_000_000)
+        match try child.read_stdout_within(mut c.rx, slice) {
+            .Ok(n) => {
+                if n == 0 {
+                    err_out = "remote engine closed the connection"
+                    status = if scanned == 0 { 2 } else { 3 }
+                    break
+                }
+            },
+            .Err(e) => {
+                if e.kind.is_interrupted() || e.kind is .TimedOut { continue }
+                err_out = "remote tunnel read failed: ${e.kind.message()}"
+                status = if scanned == 0 { 2 } else { 3 }
+                break
+            },
+        }
+    }
+    if status == 0 {
+        if std.mem.replace(mut c.mac_tunnel, .Some(move child)) is .Some(old) {
+            close_mac_child(move old)
+        }
+    } else {
+        close_mac_child(move child)
+    }
+    status
+}
+
+priv fn daemon_ensure_remote(mut c: DaemonConn) -> Result<bool, str>
+    needs { McpHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    if c.tunnel.take() is .Some(t) {
+        if c.rx.is_empty() && isocast.remote_client.probe_alive(mut t) {
+            if std.mem.replace(mut c.tunnel, .Some(move t)) is .Some(old) {
+                isocast.remote_client.retire(move old)
+            }
+            return .Ok(true)
+        }
+        isocast.remote_client.retire(move t)
+        c.rx.clear()
+    }
+    let target = isocast.remote_client.select_target(c.remote_engine) catch {
+        e => return .Err(e.message),
+    }
+    let id = isocast.remote_client.client_identity(isocast.remote_client.store_path(), target.client, false) catch {
+        e => return .Err(e.message),
+    }
+    let tun = isocast.remote_client.open_tunnel(target.address, target.der, move id, SERVER_VERSION, BUILD_COMMIT, [], "") catch {
+        e => return .Err(e.message),
+    }
+    if std.mem.replace(mut c.tunnel, .Some(move tun)) is .Some(old) {
+        isocast.remote_client.retire(move old)
+    }
+    .Ok(false)
+}
+
+
 
 priv fn is_safe_retry_method(method: str) -> bool {
     match method {
@@ -214,6 +569,74 @@ priv fn is_safe_retry_method(method: str) -> bool {
         | "projector_list" | "chat_read" => true,
         _ => false,
     }
+}
+
+/// 0 = ok (line in c.rx[0..nl]), 1 = send_failed, 2 = eof_empty, 3 = io_or_too_long
+priv fn daemon_exchange_remote(
+    mut c: DaemonConn,
+    method: str,
+    params_raw: [u8],
+    mut nl_out: u64,
+    mut err_out: str,
+) -> u8 needs { McpHost, std.sys.Clock } {
+    if c.tx.len() > isocast.remote_client.MAX_REQUEST_BYTES {
+        err_out = "remote request exceeds 1 MiB"
+        return 3
+    }
+    let .Some(t) = c.tunnel.take() else {
+        err_out = "remote connection closed"
+        return 1
+    }
+    let write_until = std.sys.Clock.now() + 10000000000
+    if (try isocast.remote_client.write_tls(mut t, c.tx.view_of(), write_until)) is .Err(we) {
+        isocast.remote_client.retire(move t)
+        err_out = we.message
+        return 1
+    }
+    c.rx.clear()
+    let read_ms = isocast.remote_client.remote_read_ms(method, params_raw)
+    let read_until = std.sys.Clock.now() + read_ms * 1000000
+    let buf = [0u8; 16384]
+    let status: u8 = 0
+    loop {
+        let prev = c.rx.len()
+        if prev >= MAX_DAEMON_LINE {
+            err_out = "isocastd response exceeded 32 MiB limit"
+            status = 3
+            break
+        }
+        let want = std.num.min(READ_CHUNK, MAX_DAEMON_LINE - prev)
+        match try isocast.remote_client.read_tls(mut t, mut buf[0..want], read_until) {
+            .Err(re) => {
+                err_out = re.message
+                status = if prev == 0 && !re.timed_out { 2 } else { 3 }
+                break
+            },
+            .Ok(n) => {
+                if n <= 0 {
+                    err_out = "remote engine closed the connection"
+                    status = if prev == 0 { 2 } else { 3 }
+                    break
+                }
+                c.rx.push_bytes(buf[0..n.to_u64()])
+                let view = c.rx.view_of()
+                let pos = std.bytes.find_byte(view, prev, view.len(), '\n')
+                if pos < view.len() {
+                    nl_out = pos
+                    status = 0
+                    break
+                }
+            },
+        }
+    }
+    if status == 0 {
+        if std.mem.replace(mut c.tunnel, .Some(move t)) is .Some(old) {
+            isocast.remote_client.retire(move old)
+        }
+    } else {
+        isocast.remote_client.retire(move t)
+    }
+    status
 }
 
 /// 0 = ok (line in c.rx[0..nl]), 1 = send_failed, 2 = eof_empty, 3 = io_or_too_long
@@ -266,29 +689,28 @@ priv fn daemon_exchange_once(mut c: DaemonConn, mut nl_out: u64, mut err_out: st
 }
 
 /// Call one engine JSON-RPC 2.0 method. `params_raw` is empty for omitted
-/// `params`, otherwise a single valid JSON value (already policy-checked).
+/// `params`, otherwise a single valid JSON value (already MCP-policy-checked).
+/// Remote calls also enforce `isocast.remote.remote_call_denied` before any
+/// connection or wire transmission.
 priv fn daemon_call(
     mut c: DaemonConn,
     method: str,
     params_raw: [u8],
     caller_by: str,
     sensitive: bool,
-) -> RpcReply needs { McpPipe, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+) -> RpcReply needs { McpHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    if daemon_is_remote(c) {
+        if isocast.remote_client.check_remote_call(method, params_raw) is .Some(reason) {
+            return rpc_err(-32002, reason, false)
+        }
+    }
     let attempt: u64 = 0
     let nl: u64 = 0
     let err_msg = ""
     let ok_line = false
     let not_running = false
     let id = 0u64
-    while attempt < 2 {
-        let reused = match mcp_ensure_engine(mut c, method) {
-            .Ok(r) => r,
-            .Err(re) => {
-                err_msg = re.error_msg.clone()
-                not_running = re.not_running
-                break
-            },
-        }
+    if daemon_is_remote(c) {
         id = c.next_id
         c.next_id += 1
         c.tx.clear()
@@ -305,20 +727,74 @@ priv fn daemon_call(
             c.tx.push_bytes(params_raw)
         }
         c.tx.push_str("}\n")
-        let st = if std.os.target() is .Windows {
-            let ms = if method == "shutdown_if_idle" { isocast.handoff.SHUTDOWN_TIMEOUT_MS } else { 0u64 }
-            mcp_pipe_exchange_open(mut c, ms, mut nl, mut err_msg)
-        } else {
-            daemon_exchange_once(mut c, mut nl, mut err_msg)
+        while attempt < 2 {
+            let conn_res = if std.os.macos() {
+                daemon_ensure_mac_tunnel(mut c)
+            } else {
+                daemon_ensure_remote(mut c)
+            }
+            let reused = match conn_res {
+                .Ok(r) => r,
+                .Err(em) => {
+                    err_msg = em.clone()
+                    break
+                },
+            }
+            let st = if std.os.macos() {
+                daemon_exchange_mac_tunnel(mut c, method, params_raw, mut nl, mut err_msg)
+            } else {
+                daemon_exchange_remote(mut c, method, params_raw, mut nl, mut err_msg)
+            }
+            if st == 0 {
+                ok_line = true
+                break
+            }
+            daemon_disconnect(mut c)
+            let can_retry = attempt == 0 && reused && (st == 1 || (st == 2 && is_safe_retry_method(method)))
+            if !can_retry { break }
+            attempt += 1
         }
-        if st == 0 {
-            ok_line = true
-            break
+    } else {
+        while attempt < 2 {
+            let reused = match mcp_ensure_engine(mut c, method) {
+                .Ok(r) => r,
+                .Err(re) => {
+                    err_msg = re.error_msg.clone()
+                    not_running = re.not_running
+                    break
+                },
+            }
+            id = c.next_id
+            c.next_id += 1
+            c.tx.clear()
+            c.tx.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+            c.tx.push_u64(id)
+            c.tx.push_str(",\"method\":")
+            std.json.push_str(mut c.tx, method)
+            if !caller_by.is_empty() {
+                c.tx.push_str(",\"by\":")
+                std.json.push_str(mut c.tx, caller_by)
+            }
+            if params_raw.len() > 0 {
+                c.tx.push_str(",\"params\":")
+                c.tx.push_bytes(params_raw)
+            }
+            c.tx.push_str("}\n")
+            let st = if std.os.target() is .Windows {
+                let ms = if method == "shutdown_if_idle" { isocast.handoff.SHUTDOWN_TIMEOUT_MS } else { 0u64 }
+                mcp_pipe_exchange_open(mut c, ms, mut nl, mut err_msg)
+            } else {
+                daemon_exchange_once(mut c, mut nl, mut err_msg)
+            }
+            if st == 0 {
+                ok_line = true
+                break
+            }
+            mcp_close_conn(mut c)
+            let can_retry = attempt == 0 && reused && (st == 1 || (st == 2 && is_safe_retry_method(method)))
+            if !can_retry { break }
+            attempt += 1
         }
-        mcp_close_conn(mut c)
-        let can_retry = attempt == 0 && reused && (st == 1 || (st == 2 && is_safe_retry_method(method)))
-        if !can_retry { break }
-        attempt += 1
     }
     if sensitive {
         c.tx.zeroize()
@@ -343,11 +819,10 @@ priv fn daemon_call(
         daemon_disconnect(mut c)
         return rpc_err(-32000, "isocastd sent an unreadable response", false)
     }
-    if root.get("id") is .Some(rid) {
-        if rid.as_u64() != .Some(id) {
-            daemon_disconnect(mut c)
-            return rpc_err(-32000, "isocastd returned a mismatched response id", false)
-        }
+    let has_error = root.get("error") is .Some(ev) && !ev.is_null()
+    if !isocast.remote_client.valid_response_id(root, id, has_error) {
+        daemon_disconnect(mut c)
+        return rpc_err(-32000, "isocastd returned a missing or mismatched response id", false)
     }
     if root.get("error") is .Some(ev) && !ev.is_null() {
         let code = if ev.get("code") is .Some(cv) { cv.as_i64() ?? -32000 } else { -32000 }
@@ -365,6 +840,659 @@ priv fn daemon_call(
     }
     c.rx.clear()
     RpcReply { ok: true, not_running: false, code: 0, error_msg: "", result_json: move out }
+}
+
+// Cap concurrent unfinished remote handshakes at 3 per pool so `run` stays
+// below the engine's 4-handshake per-IP admission limit and leaves one slot
+// for another client on the same machine.
+priv const MAX_REMOTE_HANDSHAKES: u64 = 3
+priv const SLOT_FREE: u8 = 0
+priv const SLOT_QUEUED: u8 = 1
+priv const SLOT_HANDSHAKING: u8 = 2
+priv const SLOT_READY: u8 = 3
+priv const SLOT_FAILED: u8 = 4
+
+/// Concurrent nonblocking transport pool used by `run.blood`.
+/// Uses local Unix sockets / Windows pipe slots when `remote_engine` is empty,
+/// sibling `isocast __mcp-tunnel` children on macOS, and direct nonblocking
+/// `AsyncTunnel` mTLS sessions on Linux and Windows.
+priv linear struct RemoteSlotEntry {
+    pub used: bool,
+    pub phase: u8,
+    pub queue_seq: u64,
+    pub connect_deadline: u64,
+    pub tun: Option<isocast.remote_client.AsyncTunnel>,
+    pub proc: Option<std.sys.IoChild>,
+    pub proc_ready: bool,
+    pub proc_rx: std.bytes.Bytes,
+    pub proc_deadline: u64,
+    pub last_err: str,
+}
+
+priv linear struct SlotPool {
+    pub remote_engine: str,
+    pub socket_path: str,
+    pub next_seq: u64,
+    pub slots: Vec<RemoteSlotEntry>,
+}
+
+priv fn slot_pool_new(remote_engine: str, socket_path: str) -> SlotPool {
+    let slots = Vec.new_linear<RemoteSlotEntry>()
+    if !remote_engine.is_empty() {
+        for _ in 0..SLOT_POOL_MAX {
+            let entry = RemoteSlotEntry {
+                used: false,
+                phase: SLOT_FREE,
+                queue_seq: 0,
+                connect_deadline: 0,
+                tun: .None,
+                proc: .None,
+                proc_ready: false,
+                proc_rx: std.bytes.Bytes.new(),
+                proc_deadline: 0,
+                last_err: "",
+            }
+            slots.push_linear(move entry)
+        }
+    }
+    SlotPool {
+        remote_engine: remote_engine.clone(),
+        socket_path: socket_path.clone(),
+        next_seq: 0,
+        slots: move slots,
+    }
+}
+
+priv fn slot_pool_active_handshakes(pool: SlotPool) -> u64 {
+    let n = 0u64
+    for i in 0..pool.slots.len() {
+        if pool.slots[i].used && pool.slots[i].phase == SLOT_HANDSHAKING { n += 1 }
+    }
+    n
+}
+
+priv fn slot_pool_next_queued(pool: SlotPool) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_seq = std.u64.MAX
+    for i in 0..pool.slots.len() {
+        if pool.slots[i].used && pool.slots[i].phase == SLOT_QUEUED && pool.slots[i].queue_seq < best_seq {
+            best = .Some(i)
+            best_seq = pool.slots[i].queue_seq
+        }
+    }
+    best
+}
+
+priv fn slot_pool_start_entry(mut pool: SlotPool, idx: u64)
+    needs { McpHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random }
+{
+    let deadline_ns = pool.slots[idx].connect_deadline
+    if deadline_ns != 0 && std.sys.Clock.now() >= deadline_ns {
+        pool.slots[idx].last_err = "remote engine timed out"
+        pool.slots[idx].phase = SLOT_FAILED
+        return
+    }
+    if std.os.macos() {
+        let ch = match spawn_mac_tunnel(pool.remote_engine) {
+            .Ok(c) => move c,
+            .Err(e) => {
+                pool.slots[idx].last_err = e
+                pool.slots[idx].phase = SLOT_FAILED
+                return
+            },
+        }
+        let cap = std.sys.Clock.now() + MAC_TUNNEL_READY_NS
+        let until = if deadline_ns != 0 && deadline_ns < cap { deadline_ns } else { cap }
+        pool.slots[idx].proc_ready = false
+        pool.slots[idx].proc_rx.clear()
+        pool.slots[idx].proc_deadline = until
+        pool.slots[idx].last_err = ""
+        pool.slots[idx].phase = SLOT_HANDSHAKING
+        if std.mem.replace(mut pool.slots[idx].proc, .Some(move ch)) is .Some(old) {
+            close_mac_child(move old)
+        }
+        return
+    }
+    let target = isocast.remote_client.select_target(pool.remote_engine) catch {
+        e => {
+            pool.slots[idx].last_err = e.message
+            pool.slots[idx].phase = SLOT_FAILED
+            return
+        },
+    }
+    let id = isocast.remote_client.client_identity(isocast.remote_client.store_path(), target.client, false) catch {
+        e => {
+            pool.slots[idx].last_err = e.message
+            pool.slots[idx].phase = SLOT_FAILED
+            return
+        },
+    }
+    let tun = isocast.remote_client.open_async(
+        target.address, target.der, move id, SERVER_VERSION, BUILD_COMMIT, deadline_ns,
+    ) catch {
+        e => {
+            pool.slots[idx].last_err = e.message
+            pool.slots[idx].phase = SLOT_FAILED
+            return
+        },
+    }
+    pool.slots[idx].last_err = ""
+    pool.slots[idx].phase = SLOT_HANDSHAKING
+    if std.mem.replace(mut pool.slots[idx].tun, .Some(move tun)) is .Some(old) {
+        isocast.remote_client.retire_async(move old)
+    }
+}
+
+priv fn slot_pool_pump_handshakes(mut pool: SlotPool)
+    needs { McpHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random }
+{
+    if pool.remote_engine.is_empty() { return }
+    while slot_pool_active_handshakes(pool) < MAX_REMOTE_HANDSHAKES {
+        let .Some(idx) = slot_pool_next_queued(pool) else { break }
+        slot_pool_start_entry(mut pool, idx)
+    }
+}
+
+priv fn dispose_remote_slot_entry(move entry: RemoteSlotEntry) needs { McpHost } {
+    let RemoteSlotEntry { tun, proc, .. } = move entry
+    if move tun is .Some(t) {
+        isocast.remote_client.retire_async(move t)
+    }
+    if move proc is .Some(ch) {
+        close_mac_child(move ch)
+    }
+}
+
+priv fn slot_pool_dispose(move pool: SlotPool) needs { McpHost } {
+    let SlotPool { slots, .. } = move pool
+    Vec.drain_with(move slots) { move entry => dispose_remote_slot_entry(move entry) }
+}
+
+priv fn slot_pool_close_handle(mut pool: SlotPool, mut handle: i32) needs { McpHost } {
+    if !pool.remote_engine.is_empty() {
+        if handle >= 0 {
+            let idx = handle.to_u64()
+            handle = -1
+            if idx < pool.slots.len() {
+                if pool.slots[idx].tun.take() is .Some(t) {
+                    isocast.remote_client.retire_async(move t)
+                }
+                if pool.slots[idx].proc.take() is .Some(ch) {
+                    close_mac_child(move ch)
+                }
+                pool.slots[idx].used = false
+                pool.slots[idx].phase = SLOT_FREE
+                pool.slots[idx].queue_seq = 0
+                pool.slots[idx].connect_deadline = 0
+                pool.slots[idx].proc_ready = false
+                pool.slots[idx].proc_rx.clear()
+                pool.slots[idx].proc_deadline = 0
+                pool.slots[idx].last_err = ""
+            }
+        }
+        return
+    }
+    if std.os.target() is .Windows {
+        if handle >= 1 {
+            McpPipe.close_slot(handle)
+            handle = -1
+        }
+        return
+    }
+    if handle >= 0 {
+        let fd = std.os.from_raw(handle)
+        handle = -1
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn slot_pool_take_err(mut pool: SlotPool, handle: i32, fallback: str) -> str {
+    if !pool.remote_engine.is_empty() && handle >= 0 {
+        let idx = handle.to_u64()
+        if idx < pool.slots.len() && !pool.slots[idx].last_err.is_empty() {
+            let msg = pool.slots[idx].last_err.clone()
+            pool.slots[idx].last_err = ""
+            return msg
+        }
+    }
+    fallback.clone()
+}
+
+/// 0 = still handshaking, 1 = ready, 2 = failed (error saved in entry.last_err)
+priv fn mac_slot_step_ready(mut entry: RemoteSlotEntry, mut progress: bool) -> u8
+    needs { std.sys.Process, std.sys.Clock }
+{
+    if entry.proc_ready { return 1 }
+    let .Some(ch) = entry.proc.take() else {
+        if entry.last_err.is_empty() { entry.last_err = "remote tunnel closed" }
+        return 2
+    }
+    let status: u8 = 0
+    loop {
+        let v = entry.proc_rx.view_of()
+        let nl = std.bytes.find_byte(v, 0, v.len(), '\n')
+        if nl < v.len() {
+            match parse_tunnel_handshake(v[0..nl]) {
+                .Ok(()) => {
+                    entry.proc_rx.consume(nl + 1)
+                    entry.proc_ready = true
+                    progress = true
+                    status = 1
+                },
+                .Err(msg) => {
+                    entry.last_err = msg
+                    status = 2
+                },
+            }
+            break
+        }
+        if entry.proc_rx.len() >= 4096 {
+            entry.last_err = "sibling `isocast` remote tunnel startup message too large"
+            status = 2
+            break
+        }
+        match try ch.read_stdout_within(mut entry.proc_rx, 0) {
+            .Ok(n) => {
+                if n == 0 {
+                    entry.last_err = "sibling `isocast` remote tunnel closed before ready"
+                    status = 2
+                    break
+                }
+                progress = true
+                continue
+            },
+            .Err(e) => {
+                if e.kind.is_interrupted() { continue }
+                if e.kind is .TimedOut {
+                    if std.sys.Clock.now() >= entry.proc_deadline {
+                        entry.last_err = "remote engine timed out"
+                        status = 2
+                    } else {
+                        status = 0
+                    }
+                    break
+                }
+                entry.last_err = "reading sibling `isocast` remote tunnel: ${e.kind.message()}"
+                status = 2
+                break
+            },
+        }
+    }
+    if status == 2 {
+        close_mac_child(move ch)
+    } else if std.mem.replace(mut entry.proc, .Some(move ch)) is .Some(old) {
+        close_mac_child(move old)
+    }
+    status
+}
+
+priv fn slot_pool_connect(mut pool: SlotPool, deadline_ns: u64) -> Result<i32, (bool, str)>
+    needs { McpHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Random }
+{
+    if !pool.remote_engine.is_empty() {
+        let slot_idx: Option<u64> = .None
+        for i in 0..pool.slots.len() {
+            if !pool.slots[i].used {
+                slot_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = slot_idx else {
+            return .Err((false, "too many concurrent remote connections"))
+        }
+        pool.slots[idx].used = true
+        pool.slots[idx].phase = SLOT_QUEUED
+        pool.slots[idx].queue_seq = pool.next_seq
+        pool.next_seq += 1
+        pool.slots[idx].connect_deadline = deadline_ns
+        pool.slots[idx].proc_ready = false
+        pool.slots[idx].proc_rx.clear()
+        pool.slots[idx].proc_deadline = 0
+        pool.slots[idx].last_err = ""
+        slot_pool_pump_handshakes(mut pool)
+        if pool.slots[idx].phase == SLOT_FAILED {
+            let msg = pool.slots[idx].last_err.clone()
+            pool.slots[idx].used = false
+            pool.slots[idx].phase = SLOT_FREE
+            pool.slots[idx].queue_seq = 0
+            pool.slots[idx].connect_deadline = 0
+            pool.slots[idx].last_err = ""
+            return .Err((false, msg))
+        }
+        return .Ok(idx.to_i32())
+    }
+    if std.os.target() is .Windows {
+        let pipe = match resolve_windows_pipe(pool.socket_path) {
+            .Ok(p) => p,
+            .Err(pair) => return .Err(pair),
+        }
+        let idx = McpPipe.open_slot(pipe)
+        if idx == -1 {
+            return .Err((true, "isocastd is not running: local pipe absent"))
+        }
+        if idx < 1 {
+            return .Err((false, "cannot connect to authenticated local Isocast pipe"))
+        }
+        return .Ok(idx)
+    }
+    let fd = std.sys.Unix.connect(pool.socket_path) catch {
+        e => {
+            let reason = e.kind.message()
+            return .Err((true, "isocastd is not running or unreachable at ${pool.socket_path} ($reason); start Isocast or run `isocast status`"))
+        },
+    }
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        return .Err((false, "failed to configure socket: ${e.kind.message()}"))
+    }
+    .Ok(std.os.into_raw(move fd))
+}
+
+/// 0 = still sending / handshaking, 1 = flushed, 2 = error
+priv fn slot_pool_flush(
+    mut pool: SlotPool,
+    handle: i32,
+    mut tx: std.bytes.Bytes,
+    mut off: u64,
+    sensitive: bool,
+    mut progress: bool,
+) -> u8 needs { McpHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if !pool.remote_engine.is_empty() {
+        if handle < 0 { return 2 }
+        let idx = handle.to_u64()
+        if idx >= pool.slots.len() { return 2 }
+        slot_pool_pump_handshakes(mut pool)
+        if pool.slots[idx].phase == SLOT_FAILED { return 2 }
+        if pool.slots[idx].phase == SLOT_QUEUED {
+            let dl = pool.slots[idx].connect_deadline
+            if dl != 0 && std.sys.Clock.now() >= dl {
+                pool.slots[idx].last_err = "remote engine timed out"
+                pool.slots[idx].phase = SLOT_FAILED
+                return 2
+            }
+            return 0
+        }
+        if std.os.macos() {
+            if tx.len() > isocast.remote_client.MAX_REQUEST_BYTES {
+                pool.slots[idx].last_err = "remote request exceeds 1 MiB"
+                pool.slots[idx].phase = SLOT_FAILED
+                slot_pool_pump_handshakes(mut pool)
+                return 2
+            }
+            let rdy = mac_slot_step_ready(mut pool.slots[idx], mut progress)
+            if rdy == 2 {
+                pool.slots[idx].phase = SLOT_FAILED
+                slot_pool_pump_handshakes(mut pool)
+                return 2
+            }
+            if rdy == 0 { return 0 }
+            // Keep SLOT_HANDSHAKING until the first post-Hello byte arrives back
+            // from the server so the server has guaranteed cleared its pending
+            // handshake slot before we open another connection.
+            let .Some(ch) = pool.slots[idx].proc.take() else { return 2 }
+            let status: u8 = 1
+            while off < tx.len() {
+                match try ch.write_some(tx.view_range(off, tx.len())) {
+                    .Ok(n) => {
+                        if n == 0 { status = 2; break }
+                        off += n
+                        progress = true
+                    },
+                    .Err(e) => {
+                        if e.kind.is_interrupted() { continue }
+                        if e.kind is .WouldBlock { status = 0; break }
+                        pool.slots[idx].last_err = "lost the connection to remote tunnel: ${e.kind.message()}"
+                        status = 2
+                        break
+                    },
+                }
+            }
+            if status == 2 {
+                close_mac_child(move ch)
+                pool.slots[idx].phase = SLOT_FAILED
+                slot_pool_pump_handshakes(mut pool)
+                return 2
+            }
+            if std.mem.replace(mut pool.slots[idx].proc, .Some(move ch)) is .Some(old) {
+                close_mac_child(move old)
+            }
+            if status == 1 {
+                if sensitive { tx.zeroize() }
+                tx.clear()
+                off = 0
+            }
+            return status
+        }
+        let .Some(t) = pool.slots[idx].tun.take() else { return 2 }
+        let prev_off = off
+        let res = try isocast.remote_client.write_async(mut t, tx.view_of(), mut off)
+        if off > prev_off { progress = true }
+        match res {
+            .Err(e) => {
+                isocast.remote_client.retire_async(move t)
+                pool.slots[idx].last_err = e.message
+                pool.slots[idx].phase = SLOT_FAILED
+                slot_pool_pump_handshakes(mut pool)
+                return 2
+            },
+            .Ok(done) => {
+                if std.mem.replace(mut pool.slots[idx].tun, .Some(move t)) is .Some(old) {
+                    isocast.remote_client.retire_async(move old)
+                }
+                if done || off >= tx.len() {
+                    if sensitive { tx.zeroize() }
+                    tx.clear()
+                    off = 0
+                    progress = true
+                    return 1
+                }
+                return 0
+            },
+        }
+    }
+    if std.os.target() is .Windows {
+        // R5: treat a timed-out overlapped pipe write (-2) as a lost connection.
+        while off < tx.len() {
+            let end = std.num.min(off + 64 * 1024, tx.len())
+            let n = McpPipe.write_slot(handle, tx.view_range(off, end), 250)
+            if n <= 0 { return 2 }
+            off += n.to_u64()
+            progress = true
+        }
+        if sensitive { tx.zeroize() }
+        tx.clear()
+        off = 0
+        return 1
+    }
+    while off < tx.len() {
+        let fd = std.os.from_raw(handle)
+        let r = try std.sys.Net.send_from(fd, tx, off)
+        let _ = std.os.into_raw(move fd)
+        match r {
+            .Ok(n) => {
+                if n == 0 { return 2 }
+                off += n
+                progress = true
+            },
+            .Err(e) => {
+                if e.kind is .WouldBlock || e.kind.is_interrupted() {
+                    return 0
+                }
+                return 2
+            },
+        }
+    }
+    if sensitive { tx.zeroize() }
+    tx.clear()
+    off = 0
+    1
+}
+
+/// Nonblocking line read with `scan_from` cursor (O(N), zero partial-line rescan).
+/// 0 = pending, 1 = line copied into `line_out`, 2 = eof/error, 3 = line too long.
+priv fn slot_pool_read_line(
+    mut pool: SlotPool,
+    handle: i32,
+    mut rx: std.bytes.Bytes,
+    mut scan_from: u64,
+    mut line_out: std.bytes.Bytes,
+    mut progress: bool,
+) -> u8 needs { McpHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if !pool.remote_engine.is_empty() {
+        if handle < 0 { return 2 }
+        let idx = handle.to_u64()
+        if idx >= pool.slots.len() { return 2 }
+        slot_pool_pump_handshakes(mut pool)
+        if pool.slots[idx].phase == SLOT_FAILED { return 2 }
+        if pool.slots[idx].phase == SLOT_QUEUED {
+            let dl = pool.slots[idx].connect_deadline
+            if dl != 0 && std.sys.Clock.now() >= dl {
+                pool.slots[idx].last_err = "remote engine timed out"
+                pool.slots[idx].phase = SLOT_FAILED
+                return 2
+            }
+            return 0
+        }
+        if std.os.macos() {
+            let rdy = mac_slot_step_ready(mut pool.slots[idx], mut progress)
+            if rdy == 2 {
+                pool.slots[idx].phase = SLOT_FAILED
+                slot_pool_pump_handshakes(mut pool)
+                return 2
+            }
+            if rdy == 0 { return 0 }
+            if pool.slots[idx].proc_rx.len() > 0 {
+                rx.push_bytes(pool.slots[idx].proc_rx.view_of())
+                pool.slots[idx].proc_rx.clear()
+                progress = true
+                if pool.slots[idx].phase == SLOT_HANDSHAKING {
+                    pool.slots[idx].phase = SLOT_READY
+                    slot_pool_pump_handshakes(mut pool)
+                }
+            }
+        }
+    }
+    let reads: u64 = 0
+    loop {
+        let v = rx.view_of()
+        let start = if scan_from <= v.len() { scan_from } else { 0 }
+        let nl = std.bytes.find_byte(v, start, v.len(), '\n')
+        if nl < v.len() {
+            line_out.clear()
+            line_out.reserve(nl)
+            line_out.push_bytes(v[0..nl])
+            rx.consume(nl + 1)
+            scan_from = 0
+            return 1
+        }
+        scan_from = v.len()
+        if rx.len() >= MAX_DAEMON_LINE {
+            return 3
+        }
+        if reads >= 4 {
+            return 0
+        }
+        reads += 1
+        let want = std.num.min(64 * 1024, MAX_DAEMON_LINE - rx.len())
+        if !pool.remote_engine.is_empty() {
+            if handle < 0 { return 2 }
+            let idx = handle.to_u64()
+            if idx >= pool.slots.len() { return 2 }
+            if std.os.macos() {
+                let .Some(ch) = pool.slots[idx].proc.take() else { return 2 }
+                let rc: u8 = 0
+                match try ch.read_stdout_within(mut rx, 0) {
+                    .Ok(n) => {
+                        if n == 0 { rc = 2 }
+                        else { progress = true; rc = 1 }
+                    },
+                    .Err(e) => {
+                        if e.kind is .TimedOut { rc = 0 }
+                        else if e.kind.is_interrupted() { rc = 1 }
+                        else {
+                            pool.slots[idx].last_err = "remote tunnel read failed: ${e.kind.message()}"
+                            rc = 2
+                        }
+                    },
+                }
+                if rc == 2 {
+                    close_mac_child(move ch)
+                    pool.slots[idx].phase = SLOT_FAILED
+                    slot_pool_pump_handshakes(mut pool)
+                    return 2
+                }
+                if std.mem.replace(mut pool.slots[idx].proc, .Some(move ch)) is .Some(old) {
+                    close_mac_child(move old)
+                }
+                if rc == 0 { return 0 }
+                if progress && pool.slots[idx].phase == SLOT_HANDSHAKING {
+                    pool.slots[idx].phase = SLOT_READY
+                    slot_pool_pump_handshakes(mut pool)
+                }
+                continue
+            }
+            let .Some(t) = pool.slots[idx].tun.take() else { return 2 }
+            let res = try isocast.remote_client.read_async(mut t, mut rx, want)
+            match res {
+                .Err(e) => {
+                    isocast.remote_client.retire_async(move t)
+                    pool.slots[idx].last_err = e.message
+                    pool.slots[idx].phase = SLOT_FAILED
+                    slot_pool_pump_handshakes(mut pool)
+                    return 2
+                },
+                .Ok(n) => {
+                    if std.mem.replace(mut pool.slots[idx].tun, .Some(move t)) is .Some(old) {
+                        isocast.remote_client.retire_async(move old)
+                    }
+                    if n < 0 { return 0 }
+                    if n == 0 {
+                        pool.slots[idx].phase = SLOT_FAILED
+                        slot_pool_pump_handshakes(mut pool)
+                        return 2
+                    }
+                    if pool.slots[idx].phase == SLOT_HANDSHAKING {
+                        pool.slots[idx].phase = SLOT_READY
+                        slot_pool_pump_handshakes(mut pool)
+                    }
+                    progress = true
+                    continue
+                },
+            }
+        }
+        if std.os.target() is .Windows {
+            let prev = rx.len()
+            let end = prev + want
+            rx.resize(end, 0)
+            let n = McpPipe.read_slot(handle, mut rx.slice_mut(prev, end), 0)
+            if n == -3 {
+                rx.truncate(prev)
+                return 0
+            }
+            if n <= 0 {
+                rx.truncate(prev)
+                return 2
+            }
+            rx.truncate(prev + n.to_u64())
+            progress = true
+            continue
+        }
+        let fd = std.os.from_raw(handle)
+        let r = try std.sys.Net.recv_upto(fd, mut rx, want)
+        let _ = std.os.into_raw(move fd)
+        match r {
+            .Ok(n) => {
+                if n == 0 { return 2 }
+                progress = true
+                continue
+            },
+            .Err(e) => {
+                if e.kind is .WouldBlock { return 0 }
+                if e.kind.is_interrupted() { continue }
+                return 2
+            },
+        }
+    }
 }
 
 /// Match the protocol: existing runtime dir, legacy data, then XDG data.
@@ -419,10 +1547,9 @@ test "Windows logical endpoints, empty path overrides and explicit local pipes" 
         assert windows_endpoint() == pipe && direct_pipe(windows_endpoint())
     }
     assert !direct_pipe("\\\\host\\pipe\\x") && !direct_pipe("\\\\.\\pipe\\") && !direct_pipe("\\\\.\\pipe\\..\\x")
-    let isolated = std.sys.EnvMap.from([("ISOCAST_SOCKET", "C:\\Isolated\\test.sock"), ("ISOCAST_CTL_DELEGATED", "1")])?
+    let isolated = std.sys.EnvMap.from([("ISOCAST_SOCKET", "C:\\Isolated\\test.sock")])?
     provide { std.sys.Env.Fixed(move isolated) } {
         assert windows_endpoint() == "C:\\Isolated\\test.sock" && !direct_pipe(windows_endpoint())
-        assert delegated()
     }
 }
 
@@ -446,5 +1573,74 @@ test "native pipe boundary rejects UNC, other devices and multi-component names"
             assert McpPipe.fields(path, mut sid, mut folded) == 0
             assert McpPipe.connect(path) == -2
         }
+    }
+}
+
+test "find_sibling_ctl_for uses only sibling isocast in same directory, never PATH or ISOCAST_CLI" {
+    let env = std.sys.EnvMap.from([("PATH", "/usr/bin"), ("ISOCAST_CLI", "/usr/bin/isocast")])?
+    provide { std.sys.Env.Fixed(move env), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.Fs.write("/usr/bin/isocast", [1u8])?
+        std.sys.Fs.make_dir_all("/app")?
+        std.sys.Fs.write("/app/isocast-mcp", [1u8])?
+        // Missing sibling fails even when PATH and ISOCAST_CLI have isocast.
+        assert find_sibling_ctl_for(.Posix, .Some("/app/isocast-mcp")) is .Err(_)
+        // Directory named isocast is rejected.
+        std.sys.Fs.make_dir_all("/app/isocast")?
+        assert find_sibling_ctl_for(.Posix, .Some("/app/isocast-mcp")) is .Err(_)
+        // Executable sibling in same dir succeeds (in separate directory).
+        std.sys.Fs.make_dir_all("/app2")?
+        std.sys.Fs.write("/app2/isocast-mcp", [1u8])?
+        std.sys.Fs.write("/app2/isocast", [1u8])?
+        assert find_sibling_ctl_for(.Posix, .Some("/app2/isocast-mcp")) == .Ok("/app2/isocast")
+    }
+}
+
+test "SlotPool caps concurrent remote handshakes at 3 in FIFO order" {
+    provide { McpPipe, std.sys.SystemProcess, isocast.remote_client.KeyNative, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, tlsx.awslc.Sys, tlsx.Disabled, secrets.Secrets.Disabled } {
+        let pool = slot_pool_new("studio", "")
+        defer slot_pool_dispose(move pool)
+        for i in 0..8u64 {
+            pool.slots[i].used = true
+            pool.slots[i].phase = SLOT_QUEUED
+            pool.slots[i].queue_seq = i
+        }
+        let order: Vec<u64> = []
+        let peak = 0u64
+        while order.len() < 8 {
+            while slot_pool_active_handshakes(pool) < MAX_REMOTE_HANDSHAKES {
+                let .Some(idx) = slot_pool_next_queued(pool) else { break }
+                pool.slots[idx].phase = SLOT_HANDSHAKING
+                order.push(idx)
+            }
+            let cur = slot_pool_active_handshakes(pool)
+            if cur > peak { peak = cur }
+            assert cur <= MAX_REMOTE_HANDSHAKES
+            for i in 0..8u64 {
+                if pool.slots[i].phase == SLOT_HANDSHAKING {
+                    pool.slots[i].phase = SLOT_READY
+                    break
+                }
+            }
+        }
+        assert peak == MAX_REMOTE_HANDSHAKES
+        assert order == [0, 1, 2, 3, 4, 5, 6, 7]
+    }
+}
+
+test "remote DaemonConn never falls back to local IPC when unpaired or missing sibling" {
+    let env = std.sys.EnvMap.from([("HOME", "/home/demo"), ("ISOCAST_SOCKET", "/tmp/should-not-connect.sock")])?
+    provide { McpPipe, isocast.remote_client.KeyNative, std.os.Libc, std.sys.Env.Fixed(move env), std.sys.MemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Random.Live, tlsx.awslc.Sys, tlsx.Disabled, secrets.Secrets.Disabled } {
+        let conn = daemon_new("missing-engine")
+        assert daemon_is_remote(conn)
+        let denied1 = daemon_call(mut conn, "remote_pair_cancel", "{}", "mcp:test", false)
+        assert !denied1.ok && denied1.code == -32002 && denied1.error_msg.contains("local-only")
+        let denied2 = daemon_call(mut conn, "bug_report", "{}", "mcp:test", false)
+        assert !denied2.ok && denied2.code == -32002 && denied2.error_msg.contains("local-only")
+        let denied3 = daemon_call(mut conn, "plan", "{\"stream\":{\"server\":\" srt://127.0.0.1:9000?passphrase=secret\"}}", "mcp:test", false)
+        assert !denied3.ok && denied3.code == -32002
+        let rep = daemon_call(mut conn, "status", "", "mcp:test", false)
+        assert !rep.ok && !rep.not_running
+        daemon_dispose(move conn)
     }
 }

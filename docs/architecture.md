@@ -4,16 +4,16 @@
    Isocast.app     isocast (CLI)     isocast mcp     plugins
         │                │                │              │
         └────────────────┴───── JSON-RPC ─┴──────────────┘
-                      over a local Unix socket
+            over a local Unix socket (named pipe on Windows)
                                  │
    ┌─────────────────────────────┴──────────────────────────────┐
    │ isocastd (the engine)                                      │
    │   setup document (revisioned)  ·  one clock  ·  scenes     │
-   │   GPU compositor (wgpu)  ·  audio mixer  ·  plugin host    │
+   │   GPU compositor (Metal/Vulkan/D3D11) · mixer · plugins    │
    └──────────┬───────────────────────────────────┬─────────────┘
      capture: ScreenCaptureKit,          encode and write: VideoToolbox,
-     AVFoundation, Core Audio            NVENC, Media Foundation, OpenH264,
-     (plus Windows/Linux backends)       CrashSafeWriter / isocast-mux, RTMP(S)
+     AVFoundation, Core Audio,           NVENC, VA-API, Media Foundation,
+     PipeWire, WGC, WASAPI               OpenH264, MP4/MOV/MKV, RTMP(S), SRT
 ```
 
 - **One engine, many clients.** `isocastd` does all the work: capture,
@@ -29,36 +29,35 @@
   recording writes a `session.json` that says where every file starts, plus
   scene switches and markers.
 - **Crash-tolerant files.** Recordings are fragmented movies (500 ms fragments
-  by default, via `CrashSafeWriter` on macOS and `isocast-mux` on Windows and
-  Linux), so if `isocastd` or the app crashes or is killed, completed
-  fragments stay playable and are repaired on the next launch; only the
-  trailing fragment is lost, and a file killed before its first fragment may
-  not open. On macOS, `CrashSafeWriter` flushes with `sync_data`
-  (`F_FULLFSYNC`) on pause and Stop, with periodic flushing off by default
-  (`ISOCAST_CRASH_SAFE_FSYNC_SECONDS=0`; `ISOCAST_CRASH_SAFE=0` still selects
-  the legacy 2 s `AVAssetWriter` path). `isocast-mux` likewise calls
-  `sync_data` on pause/commit and Stop (and every 1 s on Linux). Power loss
+  by default, written by the shared `mp4` and `mkv` muxers), so if `isocastd`
+  or the app crashes or is killed, completed fragments stay playable and are
+  repaired on the next launch; only the trailing fragment is lost, and a file
+  killed before its first fragment may not open. Power loss
   and kernel panics are still not covered between flushes: while periodic
   flushing is off during an active recording, what the OS still held in memory
   can be lost, and how much survives isn't guaranteed
   ([crash-safe takes](crash-safe-takes.md)). The engine checks disk space
   before it starts and reports every dropped frame.
 
-## Crates
+## Packages
 
-| Crate | Job |
+The shipped 1.0 release is built from `blood/` (selected by
+`scripts/release-payload.sh`). The earlier 0.0.19 Rust tree remains under
+`crates/`.
+
+| Path | Job |
 |---|---|
-| `isocast-protocol` | The setup document, validation, JSON Schema and API types |
-| `isocast-engine` | Sessions, clock, recording, scenes, compositor, mixer, plugins |
-| `isocast-platform-macos` | macOS capture, encoding, `CrashSafeWriter` (and legacy `AVAssetWriter`), devices |
-| `isocast-platform-windows` | Windows capture, NVENC / Media Foundation encoding, file writing, devices |
-| `isocast-platform-linux` | Linux capture, NVENC / OpenH264 encoding, file writing, devices |
-| `isocast-mux` | Portable crash-safe fragmented MP4/MOV muxer (Windows and Linux) and deleted-file `Keeper` |
-| `isocast-daemon` | `isocastd`: the engine process and its control socket |
-| `isocast-client` | The client side of the socket, used by the CLI and app |
-| `isocast-cli` | The `isocast` command and its MCP server |
-| `isocast-rune` | The app, Isocast.app, in Rune (installed as `isocast-ui`) |
-| `isocast-surfaces` | Shared GPU surfaces between processes |
+| `blood/apps/isocastd-core` | Portable, FFI-free engine core: control loop, sessions, scenes, mixer, streaming, ingest, slides, advisor, plugins |
+| `blood/apps/isocastd` | macOS daemon host (ScreenCaptureKit, AVFoundation, Core Audio, Metal, VideoToolbox) |
+| `blood/apps/isocastd-linux` | Linux daemon host (PipeWire, V4L2, Vulkan, NVENC, VA-API, OpenH264) |
+| `blood/apps/isocastd-win` | Windows daemon host (WGC, WASAPI, D3D11, NVENC, Media Foundation, OpenH264) |
+| `blood/apps/isocast-ui` | Native desktop app (installed as `isocast-ui`) |
+| `blood/ctl` | The `isocast` CLI (local and paired remote engines) |
+| `blood/mcp` | Standalone `isocast-mcp` server (with sandboxed `isocast-run` for `run`) |
+| `blood/projector` | Standalone `isocast-projector` window (macOS, Linux, Windows) |
+| `blood/pkg/` | Shared libraries: protocol, control, layout, compositor, codecs, `mp4`/`mkv`, `rtmp`, `rtsp`, `srt`, `webrtc`, `chat`, `slides`, `wasm`, `reactor`, `secrets` |
 
-Platform code lives in `isocast-platform-macos`, `isocast-platform-windows`
-and `isocast-platform-linux` behind traits defined in the portable crates.
+Browser sources, Linux media decoding, and VST3/VST2 audio plugins run in
+separate helper processes (`isocast-browser`, `isocast-media`, `isocast-vst3`,
+`isocast-vst2`). Platform code stays behind service interfaces in the three
+daemon hosts.

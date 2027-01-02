@@ -60,7 +60,7 @@ The API methods are `bug_report`, `report_file` and `logs`; MCP exposes
 | `status.json`, `diagnostics.json` | Current outputs, last recording/error, prior abnormal launches and logger health |
 | `setup.json`, `profile.json`, `library.json` | Current revisioned setup, current profile document and library inventory |
 | `devices.json`, `permissions.json`, `plugins.json` | Device formats/rates, non-prompting OS permission states, plugin versions/grants/state |
-| `logs/` | Last N launches per process, JSONL segments, launch markers, Rust crash files |
+| `logs/` | Last N launches per process, JSONL segments, launch markers, crash files |
 | `bootstrap.log` | Redacted startup stderr, preserved across launches when available |
 | `plugins/` | Bounded, redacted current/previous process-plugin output |
 | `metrics.jsonl` | Extracted one-second metric records (also present in logs) |
@@ -171,26 +171,25 @@ Background daemons' native `.ips` reports can land in
 both locations are collected when readable. macOS can write these tens of
 seconds after the crash; generating another report later includes them.
 On Linux, native crashes of `isocastd`, `isocast`, `isocast-app`, `isocast-ui`,
-`isocast-rune`, `isocast-browser`, `isocast-media` and `isocast-vst2` are read
+`isocast-rune`, `isocast-browser`, `isocast-media`, `isocast-vst2` and
+`isocast-vst3` are read
 with `coredumpctl` (systemd 248 or newer) when it
 is installed; the backtrace needs the binary's symbols. Like macOS reports,
 they are collected only while the engine is reachable.
 
 For an isolated fault-injection run, set `ISOCAST_DEBUG_PANIC_AFTER=5` on the
-daemon. Release builds honor it **only with an explicit `ISOCAST_SOCKET`**.
-A named diagnostic worker panics and is contained five seconds after startup.
-`ISOCAST_DEBUG_PANIC_MODE=connection` instead faults the next connection;
-`=state` panics mid-change to the control state, marking it broken, to exercise
-emergency finalization; `=state_read` panics while only reading it, which must
-leave the recording and stream running.
-`=native_exit` writes `ISOCAST_DEBUG_NATIVE_LINE` to native stderr and exits
-immediately (71), testing relay durability; it does not invoke a Rust panic.
-Unset the variables before restarting. Use a test Mac for fault injection.
+daemon. The engine honors it **only with a non-empty `ISOCAST_SOCKET`**.
+After that many seconds, `ISOCAST_DEBUG_PANIC_MODE=state` triggers emergency
+finalization and exits; `=state_read` (and the default when unset) emits a
+diagnostic `warning` event while leaving any recording and stream running.
+(The earlier `=connection`, `=native_exit` and `ISOCAST_DEBUG_NATIVE_LINE`
+options are not implemented in the 1.0 engine.) Unset the variables before
+restarting.
 
 ## Developer mode
 
-Developer mode (Settings › Advanced, `isocast debug on`, MCP
-`developer_mode`; see docs/developer-mode.md) adds `level: "debug"`
+Developer mode (Settings › Advanced, `isocast debug on`, MCP `call` with
+`debug_set`; see docs/developer-mode.md) adds `level: "debug"`
 records, every API call, and a frame timing `trace` record each second
 while the engine runs, in each launch's `<launch>-developer-NNNN.jsonl`
 segments. They have their own 200 MiB budget, so they never evict the

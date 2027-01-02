@@ -1,5 +1,14 @@
 # Self-tuning (#110)
 
+> **Current engine note:** `machine_calibrate` stores a schema 2 profile in
+> `setup.machine.json` (replacing `calibration.json`), runs automatically
+> only on an idle Mac, and runs on request on every platform. `tune` saves
+> results in `setup.tune.json`. `estimate_capacity` (`isocast capacity`) uses
+> built-in Apple silicon chip data on macOS (and keeps its estimate on
+> software renderers) and returns unsupported (`-32003`) on Windows and
+> Linux hardware GPUs; use `isocast tune` there. For live setup findings and
+> fixes, see [advisor.md](advisor.md).
+
 This is the target design. T.1a's implemented coverage and measured limits
 are in the lane's scratch `REPORT.md`; T.1b remains open. Calibration prioritizes
 the three concurrent HEVC fit cells, 4K60 HEVC 10-bit and live constant-bitrate
@@ -206,6 +215,12 @@ that workload kept up, not the machine's maximum capacity. Contention and
 thermal episodes never permanently lower an otherwise healthy profile.
 
 ## Live governor (T.2)
+
+> **Current engine note:** In the Blood engine, `[governor] enabled` defaults
+> to `false`. When enabled, encoder pressure caps previews to 15 fps (then
+> 5 fps), thins extra canvases to 50%, and (only with
+> `allow_iso_thinning = true`) thins ISO recordings to 50%. It does not
+> throttle `stream.video_bitrate_kbps` (`stream_bitrate_percent` stays 100).
 
 The first runtime slice implements monitor refresh, vertical encoder
 admission (only while main is protected), shared-stream bitrate ceilings

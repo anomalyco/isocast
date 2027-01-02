@@ -9,11 +9,11 @@ scenes, sources, transitions and an audio mixer, and it also saves each
 screen, window and camera as a separate full-quality file (ISO
 recording), all on one clock. On a Mac it uses
 about half the CPU of OBS for the same recording, imports your OBS scene
-collections, and answers the obs-websocket tools you already use. Written
-in Rust, MIT or Apache 2.0.
+collections, and answers the obs-websocket tools you already use. MIT or
+Apache 2.0.
 [isocast.com](https://isocast.com)
 
-![Isocast recording: the Screen scene shows terminal output with a picture-in-picture photo and a title, above the recording timer, frame rate, dropped frames and CPU; below are the scenes, the sources with their ISO badges, the audio mixer, the transitions and the Controls dock with Cover, Stop, Pause, Marker, Replay Buffer, Virtual Camera and Studio Mode](docs/images/app.png)
+![Isocast recording in the Classic layout. The Program monitor shows the Screen scene with terminal output, a rounded landscape picture-in-picture inset, and a lower-third reading "Recording with Isocast / Episode 12 · scenes, ISO files and agents". Below are eight scenes, the Sources dock with the Lower third group expanded, the Mixer with active Mic and Program meters, the Cues dock with three scheduled scene switches, and the Controls dock showing REC 00:00:10, Go live, Start virtual camera, Cover, Marker, Save replay, Stop, Studio Mode, and Fade 300 ms / Cut. The status bar shows 2 ISOs, 29.8 fps, CPU 4.0%, 0 dropped, 5,669 kb/s, and 62 GB free.](docs/images/app.png)
 
 [Download](https://github.com/anomalyco/isocast/releases) ·
 [Getting started](docs/getting-started.md) ·
@@ -47,7 +47,7 @@ in Rust, MIT or Apache 2.0.
 | | Isocast | OBS Studio |
 |---|---|---|
 | Price and licence | Free, MIT or Apache 2.0 | Free, GPL |
-| Platforms | macOS 14+ on Apple silicon; Linux (Ubuntu 24.04, Debian 12); Windows x64 preview | macOS, Windows, Linux |
+| Platforms | macOS 14.4+ on Apple silicon; Linux (Ubuntu 24.04, Debian 12); Windows x64 preview | macOS, Windows, Linux |
 | Scenes, sources, transitions, Studio Mode | Yes | Yes |
 | Each source as its own file (ISO), on one clock | Built in | Not built in (third-party Source Record plugin) |
 | CPU for the same recording ([benchmarks](docs/benchmarks.md)) | About half of OBS's | Baseline |
@@ -60,14 +60,14 @@ in Rust, MIT or Apache 2.0.
 | Stream Deck | Through obs-websocket (community plugins, Touch Portal); not Elgato's official OBS actions | Official Elgato plugin |
 | Replay buffer | Yes | Yes |
 | Virtual camera | Yes (macOS, Linux via v4l2loopback; omitted from unsigned Windows preview) | Yes, mature |
-| Several stream destinations at once | Built in (RTMP/RTMPS) | Third-party plugin |
-| Per-app audio | Yes (macOS 14.2+) | Yes |
-| Plugins | Early ([process plugins, WebAssembly audio filters](docs/plugins.md)); no OBS plugins | Large ecosystem |
+| Several stream destinations at once | Built in (RTMP/RTMPS, SRT) | Third-party plugin |
+| Per-app audio | Yes (macOS, Linux, Windows) | Yes |
+| Plugins | VST3 audio effects, [process plugins (macOS) and WebAssembly audio filters](docs/plugins.md); no OBS plugins | Large ecosystem |
 | Projectors and multiview | Yes | Yes |
 | Extra canvases (9:16, square…), each with its own scenes and destinations | Built in | Third-party plugins (Aitum Vertical, Multistream) |
 | Shape, gradient and video masks | Built in | Third-party plugin (Advanced Masks) |
-| Adjusts quality live when the machine falls behind | Built in (never the recording) | No |
-| Track record | New, in alpha | Years of polish |
+| Adjusts quality live when the machine falls behind | Opt-in (never the main recording or stream bitrate) | No |
+| Track record | New (1.0) | Years of polish |
 
 OBS is the better choice today if you need a proven Windows app, a specific
 OBS plugin, Elgato's official Stream Deck actions, or years of polish.
@@ -78,7 +78,7 @@ a recorder that they or their agent can script.
 
 Isocast and OBS Studio 32.2.2 recording the same synthetic 1080p60 scene
 (left: MacBook Pro, M4 Max) and 4K60 scene (right: base M2 Mac mini) with
-hardware HEVC, median of 4 interleaved runs, October 2026. On the M2 4K
+hardware HEVC, median of 4 interleaved runs, October 2026, measured on an earlier engine. On the M2 4K
 run, OBS reported 3,904 frames skipped; only 1,645 of 6,292 were distinct.
 Synthetic sources, not real capture: see [docs/benchmarks.md](docs/benchmarks.md).
 
@@ -110,14 +110,25 @@ Synthetic sources, not real capture: see [docs/benchmarks.md](docs/benchmarks.md
   a countdown ends, and a log of every show with chapters to copy.
 - **Leave out of Twitch VOD:** play music live and keep it out of the
   recording Twitch saves.
-- **Read Twitch chat (early):** `isocast chat` and MCP can read a public
-  Twitch channel without signing in ([guide](docs/chat.md)); sending and an
-  in-app panel come later.
+- **Live chat:** read up to 8 channels (public Twitch and Kick without signing
+  in; YouTube with a configured API key or account) in the Chat dock,
+  `isocast chat` or MCP, with up to 8 native overlays and message pinning
+  ([guide](docs/chat.md)).
+- **Network inputs and phone streaming:** stream a phone camera from its
+  browser over HTTPS WHIP (QR code, single-use token), or bring in SRT (with
+  optional SRTLA2 bonding), RTMP/RTMPS and RTSP/RTSPS feeds with automatic
+  scene failover ([guide](docs/network-inputs.md)).
+- **Slides and projection:** store and run per-collection services of songs
+  (ChordPro or plain text), scripture and announcements, with audience,
+  lower-third and stage text and projector outputs ([guide](docs/slides.md)).
+- **Advisor:** checks your setup, hardware, storage and live metrics and
+  offers validated fixes with undo, plus a main-mix peak limiter, size-based
+  auto-splitting and sleep prevention ([guide](docs/advisor.md)).
 - Scenes and sources: screens, windows, cameras, microphones, desktop
-  audio, one app's audio or everything but some apps (macOS 14.2+),
-  pictures, videos (including WebM and MKV), text, countdowns, Twitch chat
-  and web pages, with
-  filters and an audio mixer.
+  audio, one app's audio or everything but some apps (macOS and Windows),
+  pictures (including SVG), videos (including WebM and MKV), text,
+  countdowns, live chat, network inputs and web pages, with filters, VST3
+  audio effects and an audio mixer.
 - Transitions, including stingers with track mattes (WebM in VP8 or VP9,
   with transparency), and Studio Mode.
 - ISO recording: any source as its own file, plus the program, with a
@@ -126,7 +137,7 @@ Synthetic sources, not real capture: see [docs/benchmarks.md](docs/benchmarks.md
   camera with the mic, the screen with desktop audio). Isocast warns
   before and during a take when this Mac can't keep up with every file,
   and suggests the closest setup that fits. Screen ISO files record in
-  8-bit or, with HEVC, 10-bit for smoother gradients (Settings › Recording).
+  8-bit or, with HEVC, 10-bit for smoother gradients (Settings › Output).
 - Crash-safe takes: files are committed every half second, so a crash
   loses about 0.5 s, and they are repaired on the next launch. Pause and
   resume in the same file, and markers.
@@ -136,9 +147,9 @@ Synthetic sources, not real capture: see [docs/benchmarks.md](docs/benchmarks.md
   re-encoding), with markers and each source's audio. The in-app editor
   is removed; existing `.isoprj` files stay untouched but no longer open
   in Isocast.
-- **Remote control (early):** pair with another Mac running Isocast on
-  your network (Settings › Remote Engines) and drive its engine from a window of
-  its own. The desktop app currently shows remote monitors as polled stills
+- **Remote control:** pair with another computer running the same Isocast
+  build on your network (File › Remote Engines…) and drive its engine from the app,
+  CLI or MCP. The desktop app currently shows remote monitors as polled stills
   (up to 5 fps, without sound).
 - **Projectors and multiview:** the program, preview, any scene or any
   source full screen on another display or in a window, and an OBS-style
@@ -163,16 +174,18 @@ Synthetic sources, not real capture: see [docs/benchmarks.md](docs/benchmarks.md
   when you're done with it.
 - Flip Horizontal and Flip Vertical for any source (the ISO file keeps
   the picture as captured).
-- Streaming to Twitch, YouTube, Kick, Facebook or any RTMP/RTMPS server,
-  or to several at once, each with its own key kept in your Keychain.
+- Streaming to Twitch, YouTube, Kick, Facebook, any RTMP/RTMPS server or an
+  SRT endpoint, or to several at once, each with its own AAC bitrate and its
+  own key kept in your system's credential store.
   Starting a stream during a recording no longer drops ISO frames.
 - First launch finds your OBS scene collections and offers to import them,
   then **Optimize** picks settings this Mac can keep up with, for
   recording, streaming or both, from a measured profile of this Mac.
-- **Automatic quality:** while you record or stream, a governor steps down
-  streams, previews and extra canvases when the Mac falls behind and back
-  up when it recovers, never your program or ISO files. Settings you pin
-  stay put.
+- **Automatic quality:** when enabled (`[governor] enabled = true`, off by
+  default), a governor steps down previews (to 15 or 5 fps) and extra
+  canvases (to 50%) under encoder pressure, and ISO frame rates (to 50%)
+  only if `allow_iso_thinning = true`. It leaves the main program and
+  stream bitrate alone, and settings you pin stay put.
 - obs-websocket v5 compatibility (`isocast websocket enable`), so OBS
   remotes, Touch Portal, community Stream Deck plugins and obs-websocket
   scripts (obs-cmd, obsws-python) can drive Isocast.
@@ -188,10 +201,12 @@ Synthetic sources, not real capture: see [docs/benchmarks.md](docs/benchmarks.md
 - Screens and single windows, chosen in your desktop's screen-sharing
   dialog (or with `isocast screen pick`), cameras (including NV12-only
   ones), microphones, desktop audio, media files and web pages, recorded to the program and ISO files.
-- NVENC on NVIDIA GPUs: 1080p60 recording without dropped frames on a
-  tested Tesla T4.
+- NVENC on NVIDIA GPUs (1080p60 recording without dropped frames on a
+  tested Tesla T4), VA-API (with OpenH264 fallback for bitrate-controlled
+  H.264 on CQP-only drivers), and software OpenH264.
 - Previews through shared memory when the app and engine run on the same
-  computer.
+  computer, projectors and multiview (Wayland with X11 fallback), VST3 audio
+  effects, and a system tray icon (StatusNotifierItem/DBusMenu).
 - The virtual camera through a v4l2loopback device you set up; Isocast
   never loads the module or asks for root.
 - OBS import from `~/.config/obs-studio`, a dark title bar, the app's own
@@ -203,10 +218,12 @@ Synthetic sources, not real capture: see [docs/benchmarks.md](docs/benchmarks.md
   window's ISO keeps its last picture until the take stops; window capture
   on GNOME and KDE isn't tested yet.
 
-**On Windows (x64 preview):** scenes and sources, the program and each source
-in its own file with NVENC or Media Foundation, and streaming at a different
-size from the recording. The installer isn't code-signed yet, so it omits the
-virtual camera DLLs.
+**On Windows (x64 preview):** scenes and sources (including WebView2 browser
+sources and Windows Graphics Capture with cursor control), the program and
+each source in its own file with direct NVENC or Media Foundation (including
+10-bit HEVC Main 10 SDR), projectors and multiview, VST3 audio effects, and
+streaming at a different size from the recording. The installer isn't
+code-signed yet, so the virtual camera is omitted and unsupported.
 
 **Coming next** (not in a release yet; see [coming soon](docs/coming.md)):
 
@@ -229,60 +246,61 @@ per source and the session file that lines them up.
 **Studio Mode.** Line up the next scene in the preview while the program
 stays on air, then take it live with a cut, a fade or a stinger.
 
-![Studio Mode while recording: Intro is in preview on the left and Main is live on the right. The Transition button, Cut, Fade and Fade to Black sit between them.](docs/images/studio.png)
+![Isocast in the Studio layout while recording. Intro ("Starting soon / Weekly Stream · Episode 12" over a mountain lake) is staged in Preview on the left with Fade 300 ms, Fade to black, Cut, and Take in its header, and Screen is live in Program on the right. Below are the scene grid with Screen outlined in red and Intro in green, Sources, vertical Mic and Program meters, the Stats dock showing a 4.1 ms frame-time graph, 5,232 kb/s bitrate, 29.8 fps, CPU 4.2%, and 0 dropped frames, and the Controls dock.](docs/images/studio.png)
 
 **Multiview.** The preview, the program and every scene in one window,
 with a red tally on what's on air and green on what's next.
 
-![The Multiview window: the Intro scene in preview with a green border and the live Screen scene in the program with a red border across the top, and below them tiles for the Screen, Intro and Be Right Back scenes, Screen outlined in red and Intro in green](docs/images/multiview.png)
+![The Multiview window in the top-8 layout. Across the top, PVW Intro is outlined in green and PGM Screen is outlined in red. Below them, all eight scene tiles are filled: Screen (outlined in red), Intro (outlined in green), Slides, Hardware, Audio, Demo Reel, Be Right Back, and Ending.](docs/images/multiview.png)
 
 **A vertical canvas beside the main one.** The same sources laid out for
 9:16, recorded and streamed alongside the main canvas.
 
-![The main window with the Screen scene in its 16:9 monitor and, to its right, the Vertical monitor showing the same scene arranged at 1080×1920: the terminal on top, the landscape photo below it and the lower-third title over the photo](docs/images/vertical.png)
+![Isocast in the Dual 9:16 layout with the 16:9 Program monitor showing Screen beside the Vertical 9:16 monitor. The vertical canvas arranges the same show over the mountain landscape with rounded Terminal and Slide Deck cards stacked above the "Recording with Isocast" lower third. Scenes, Sources, vertical Mixer meters, three scheduled Cues, Controls, Stats, and Outputs surround the monitors.](docs/images/vertical.png)
 
 **More canvases, one per platform.** Beyond the vertical one, add canvases
 for Shorts, a square feed or anything else, each with its own size, frame
 rate, scenes and stream destinations. The canvas monitor's menu switches
-between them, and Settings › Video › Extra Canvases sets them up.
+between them, and Settings › Video (More canvases) sets them up.
 
-![The main window with the Screen scene in its 16:9 monitor and, at the right, the canvas monitor labelled YouTube Shorts with its menu open: the YouTube Shorts and Feed canvases, Show Canvas Monitor, Large Canvas Monitor, Edit Main Canvas, Edit YouTube Shorts Canvas, Use Main Layout for This Scene, Record YouTube Shorts Canvas, Set Up YouTube Shorts Stream, Projectors and Multiview, and Canvas Settings](docs/images/canvases-menu.png)
+![Isocast in the Dual 9:16 layout with the extra-canvas monitor titled YouTube Shorts and tabs for YouTube Shorts and Feed. Its context menu is open, showing Canvas: YouTube Shorts (checked), Canvas: Feed, Show canvas monitor (checked), Edit main canvas (checked), Edit YouTube Shorts canvas, Use main layout for this scene, Record YouTube Shorts canvas, Set up YouTube Shorts stream, Projectors and multiview, and Canvas settings.](docs/images/canvases-menu.png)
 
-![Settings, Video page: the main canvas at 1080p and 60 fps, then Extra Canvases with the YouTube Shorts canvas opened at 1080×1920 and 60 fps, Follow main scenes on and Record this canvas off, a Feed canvas at 1080×1080 and 30 fps below it, and Add a canvas with four shapes to choose](docs/images/canvases-settings.png)
+![Settings on the Video page, showing the main canvas set to 1080p60 (1920 by 1080, 60 fps, SDR Rec. 709 blended in 8-bit). Under More canvases are YouTube Shorts at 1080 by 1920 and 60 fps and Feed at 1080 by 1080 and 30 fps, each with Follow main scene on and Record off, plus an Add a canvas menu.](docs/images/canvases-settings.png)
 
 **Masks.** Show a source inside a shape (a circle, star, heart, polygon or
 rounded rectangle) that you can move, size and turn, or let another
 source's live picture, such as a video, decide what shows.
 
-![Properties for the Host picture, Filters tab, with a circle shape mask: the picture cut to a circle at the top, and below it the filter list and the Shape, X, Y, Width, Height, Rotation, Combine, Feather and Invert fields](docs/images/masks-shape.png)
+![The Interview scene with the Host landscape image cropped into a circle and the Image inspector open on the right. Under Effect filters, Shape mask is expanded with Edit on picture, Shape set to Circle, Center x 0.5, Center y 0.5, Width 0.56, Height 1, Rotation 0, Feather 3, Invert off, and Combine set to Intersect.](docs/images/masks-shape.png)
 
-![Properties for the Reveal picture, Filters tab, with a source mask: its Mask source is a looping video called swirl, the channel is Luminance, and Combine and Fit are set below](docs/images/masks-source.png)
+![The Reveal scene with the cozy desk image softly masked by a swirling vignette and the Image inspector open on the right. Under Effect filters, Source mask is expanded with Mask with set to Swirl, Goes by set to Brightness, Fit set to Fill and crop, Turns at 0.5, Softness 1, Scale 1, Center x and y 0.5, Invert off, and Combine set to Intersect.](docs/images/masks-source.png)
 
-**Choose what gets its own file** in Settings › Recording.
+**Choose what gets its own file** in Settings › Output.
 
-![Settings, Recording page, ISO Recording: Record separate ISO files is on, with the encoder, format, color depth and quality for those files, and the Terminal and Slides sources are ticked to get their own files with the mic; a search field and the list of pages are at the left](docs/images/settings.png)
+![Settings on the Output page, scrolled to ISO recording. Record own files is on with file name `{source}`, H.264 codec, MOV file type, High quality, and Record with filters off. Terminal and Slides are switched on with Audio set to Same as others, while the remaining sources are off.](docs/images/settings.png)
 
-**Stream to several places at once.** Settings › Stream lists each
-destination with its own key, on or off.
+**Stream to several places at once.** Settings › Stream configures each
+canvas's stream (and extra destinations under **Also stream to**) with its
+own service, server and key.
 
-![Settings, Stream page, Destinations: Twitch, YouTube and a custom backup server, each with a checkbox to turn it on or off, Twitch opened to its service, server and stream key, and a row of services to add another](docs/images/stream.png)
+![Settings on the Stream page with Canvas tabs for Main, YouTube Shorts, and Feed. Main is set to Twitch with its RTMPS ingest server, an empty Stream key field, Same as the canvas size, 6000 kb/s video, Constant (CBR) rate control, 160 kb/s audio, 2-second keyframe interval, Test and Optimize buttons, Manage chat, and Reconnect turned on.](docs/images/stream.png)
 
 **Bring your OBS scenes:** on first launch Isocast offers the
-scene collections it finds, then **Optimize** picks settings this Mac can
-keep up with.
+scene collections it finds, then **Optimize** picks settings your computer
+can keep up with.
 
-![Import from OBS, Choose scene collections: three OBS scene collections, each with its scenes, sources and its profile's size, frame rate, codec, format and stream settings, the first one ticked, ready to import](docs/images/obs-import.png)
+![The Import from OBS dialog showing three discovered scene collections: Recording (selected, 2 scenes, 3 sources, Current in OBS, 1920x1080, 60 fps, x264, MKV), Streaming (3 scenes, 2 sources, 1920x1080, 30 fps, x264, MP4), and Vertical Shorts (2 scenes, 2 sources, 1080x1920, 30 fps, x264, MOV), with Back, Refresh, Choose OBS file, and Import buttons.](docs/images/obs-import.png)
 
-![The Auto-Configuration Wizard after Optimize: 1080p60, HEVC Medium, 2 ISO files, with room to spare, then each change from the current setup, and Apply Settings](docs/images/optimize.png)
+![The Optimize settings dialog after running a check, summarizing "1080p60, H.264 High" with one recommended change, Program quality from Low to High, and Back and Apply settings buttons.](docs/images/optimize.png)
 
 **Tuned to your Mac.** Isocast measures this Mac once, quietly, and
 Optimize uses that machine profile to choose settings it can keep up with.
-While you record or stream, **Automatic Quality** lowers only what you
-allow (the preview's refresh, the vertical canvas's frame rate, a stream's
-bitrate) when this Mac falls behind, says why in Settings, and puts it all
-back once the load passes.
+When turned on, **Automatic quality** (Settings › Output) lowers only what you allow (the
+preview's refresh, extra canvas frame rates, and ISO frame rates if you opt
+in) when the encoder falls behind, leaving the main program and stream
+bitrate alone, and restores them once the load passes.
 
-![Settings, Advanced page, Automatic Quality: Adjust automatically under load is on, with checkboxes to keep the preview refresh rate, extra canvas frame rates and stream bitrate and to allow ISO frame thinning, and the current state below: At requested quality](docs/images/governor.png)
+![Settings on the Output page, scrolled to Files and "When this computer can't keep up". Automatic quality is on ("Gives up detail before it drops frames"), Own files may skip is off, Keep at full rate is set to Nothing, and the status line reads "Now: At requested quality".](docs/images/governor.png)
 
 **Script it.** The `isocast` command drives the same engine as the app.
 
@@ -298,8 +316,8 @@ back once the load passes.
 3. Isocast updates itself: it checks daily and asks before installing, or
    use **Isocast › Check for Updates…**.
 
-You need a Mac with Apple silicon (M1 or later) and macOS 14 Sonoma or
-later. Intel Macs aren't supported.
+You need a Mac with Apple silicon (M1 or later) and macOS 14.4 or later.
+Intel Macs aren't supported.
 
 ### Linux
 
@@ -316,7 +334,7 @@ sha256sum --ignore-missing -c SHA256SUMS && sudo apt install ./isocast-*-ubuntu2
 ```
 
 **Debian 12 (bookworm):** install the `.deb` on stock bookworm for synthetic
-recording. If [Settings → Diagnostics reports that PipeWire is unavailable](docs/images/pipewire-unavailable.png),
+recording. If [Tools › Diagnostics reports that PipeWire is unavailable](docs/images/pipewire-unavailable.png "The Audio section of Diagnostics showing a Warning row for 'PipeWire capture and playback': 'libpipewire-0.3.so.0 was not found', with the fix 'Install the PipeWire client library, then restart Isocast after your take. Synthetic sources do not need PipeWire.'"),
 only PipeWire capture and playback are affected. For capture, use 1.0.5 or
 later from bookworm-backports:
 
@@ -326,6 +344,10 @@ sudo apt update
 sudo apt install -t bookworm-backports libpipewire-0.3-0 pipewire wireplumber
 sha256sum --ignore-missing -c SHA256SUMS && sudo apt install ./isocast-*-debian12-$(dpkg --print-architecture).deb
 ```
+
+A Vulkan driver is required; a hardware GPU is recommended. On Debian 12
+without a GPU (software Vulkan / lavapipe), Mesa 25 or newer from
+`bookworm-backports` is recommended for heavier scenes.
 
 **Browser sources:** both `.deb` packages include the browser helper. The tarball needs WebKitGTK 6
 and GTK 4's `gtk4-broadwayd`. On Ubuntu, use the `.deb` to install the
@@ -370,10 +392,11 @@ and recordings stay in place.
 2. Run it. The build isn't signed yet, so SmartScreen shows a warning:
    choose **More info**, then **Run anyway**.
 
-You need 64-bit Windows 11 or 10 (build 19045 or later).
+You need 64-bit Windows 11 or 10 (build 19045 or later). To update on
+Windows, download and run the newer installer while Isocast is idle (it
+refuses to replace a running recording).
 
-Isocast is in alpha: expect rough edges, and keep a backup recorder for
-anything you can't redo.
+As with any recorder, keep a backup for anything you can't redo.
 
 ### Run an engine on a server
 
@@ -387,13 +410,14 @@ From the unpacked tarball, run as the user who will own the recordings:
 export PATH="$HOME/.local/bin:$PATH"
 isocast doctor
 isocast remote enable
-isocast remote pair --show
+isocast remote pair --show --output invite.txt
 ```
 
 The CLI starts the daemon. Nothing opens a desktop window, and installation
-alone does not enable network access. On the controlling computer, use the
-same Isocast build, run `isocast remote pair SERVER --code-stdin`, and enter
-the displayed six-digit code within two minutes. Check `isocast --engine SERVER status`.
+alone does not enable network access. Copy the one-use invitation file
+privately to the controlling computer running the same Isocast build and
+run `isocast remote pair HOST:PORT --code-stdin < invite.txt` before it
+expires (then delete the file). Check `isocast --engine NAME status`.
 Allow TCP 47470 only from intended clients on your LAN or VPN. See
 [Remote engines](docs/remote-engines.md) for permissions, keys and revocation.
 
@@ -436,8 +460,10 @@ own OBS plugin rather than obs-websocket, so they don't connect.
 
 **Does it support stingers and WebM?**
 Yes: stinger transitions with track mattes, and WebM (VP8 or VP9, with
-transparency) and MKV files in media sources and stingers, so older OBS
-stingers in VP8 work too. Stingers play their sound.
+transparency on macOS and Linux) and MKV files in media sources and stingers, so older OBS
+stingers in VP8 work too. On Windows, playback uses Media Foundation and
+names the Microsoft Store extension to install (such as Web Media Extensions
+or VP9 Video Extensions) if a decoder is missing. Stingers play their sound.
 
 **Can I edit in Isocast?**
 No, Isocast is a recorder. Export a take to your editor instead:
@@ -457,7 +483,7 @@ several at once, while recording if you like. See [Streaming](docs/streaming.md)
 
 **Where do my recordings go?**
 To `~/Movies/Isocast` on a Mac and `~/Videos/Isocast` on Linux and Windows,
-unless you choose another folder in Settings › Recording, one folder per
+unless you choose another folder in Settings › Output, one folder per
 recording. Each take holds the program video, one
 file per ISO source (`SCREEN-…`, `CAMERA-…`) and a `.session.json`.
 Files are committed every half second, so a crash loses about the last
@@ -476,7 +502,9 @@ Linux, yes: Ubuntu 24.04 and Debian 12. Windows has an early x64 preview
 ## Docs
 
 - [Getting started](docs/getting-started.md),
-  [recording](docs/recording.md), [streaming](docs/streaming.md)
+  [recording](docs/recording.md), [streaming](docs/streaming.md),
+  [network inputs](docs/network-inputs.md), [slides](docs/slides.md),
+  [advisor](docs/advisor.md), [chat](docs/chat.md)
 - [Hotkeys](docs/hotkeys.md), [cues](docs/cues.md),
   [scenes as code](docs/scenes.md), [plugins](docs/plugins.md)
 - [Let an AI agent run Isocast](docs/agents.md), and its

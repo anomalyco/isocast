@@ -101,6 +101,50 @@ typedef struct {
     size_t bytes;
 } VLoopFrame;
 
+enum { MEDIA_VR_SLOTS = 2 };
+
+typedef struct {
+    int fd;
+    uint8_t *map;
+    size_t size;
+} VBuf;
+
+typedef struct {
+    VBuf buf;
+    int64_t pos;
+    uint32_t w;
+    uint32_t h;
+} VSlot;
+
+// Per-clip background video reader. Owns the video Helper while running and
+// reads validated VBGR payloads straight into F_SEAL_SHRINK|F_SEAL_GROW memfds
+// so the media thread never blocks in recv/poll or copies vnext_buf -> memfd.
+typedef struct VReader {
+    pthread_t thread;
+    bool started;
+    pthread_mutex_t mu;
+    pthread_cond_t cond;
+    int cancel_pipe[2];
+    Helper video;
+    bool stop;
+    bool ended;
+    bool failed;
+    bool timed_out;
+    bool oom;
+    uint8_t err_kind;
+    char *err_msg;
+    size_t err_len;
+    bool has_due;
+    bool skipped;
+    int64_t target_due;
+    size_t last_payload;
+    VSlot q[MEDIA_VR_SLOTS];
+    unsigned head;
+    unsigned count;
+    VBuf spare[MEDIA_VR_SLOTS];
+    unsigned spare_count;
+} VReader;
+
 typedef struct ClipJob {
     pthread_mutex_t mu;
     int refs;
@@ -163,6 +207,7 @@ typedef struct {
     int clip_fd;
     int64_t length_samples; // at 48000 Hz
     Helper video;
+    VReader *vr;
     Helper audio;
     ClipJob *open_job;
     ClipJob *v_job;
@@ -636,6 +681,9 @@ static bool helper_start_job(Helper *h, ClipJob *job, const char *op, const char
         job_set_err(job, 2u, "start", "could not start isocast-media", sizeof "could not start isocast-media" - 1u);
         return false;
     }
+    int sock_buf = 4 * 1024 * 1024;
+    (void)setsockopt(sv[0], SOL_SOCKET, SO_RCVBUF, &sock_buf, sizeof sock_buf);
+    (void)setsockopt(sv[1], SOL_SOCKET, SO_SNDBUF, &sock_buf, sizeof sock_buf);
     char pid_str[32];
     snprintf(pid_str, sizeof pid_str, "%ld", (long)getpid());
     pid_t pid = fork();
@@ -1363,140 +1411,6 @@ static int audio_step_nonblock(Clip *c, int64_t raw_pos, bool check_discard) {
     return 1;
 }
 
-static bool video_request_next(Clip *c) {
-    if (c->video.ended || c->vread_stage != 0) return true;
-    uint8_t hdr[8] = { 'N', 'E', 'X', 'T', 0, 0, 0, 0 };
-    if (!io_all(&c->video, true, hdr, 8, now_ms() + 10u)) {
-        helper_stop(&c->video);
-        return false;
-    }
-    c->vread_stage = 1;
-    c->vread_pos = 0;
-    c->vread_need = 8;
-    c->vread_sent_ms = now_ms();
-    return true;
-}
-
-// Non-blocking (bounded by wait_ms) incremental VBGR/END! reader so a frozen
-// (SIGSTOP) media helper never blocks the compositor clock.
-static int video_poll(Clip *c, int wait_ms, size_t *bytes_out) {
-    if (bytes_out) *bytes_out = 0;
-    uint64_t budget_end = now_ms() + 14u;
-    int idle_wait = wait_ms;
-    while (c->vread_stage != 0) {
-        uint8_t *dst = NULL;
-        if (c->vread_stage == 1) dst = c->vread_hdr + c->vread_pos;
-        else if (c->vread_stage == 2) dst = c->vread_meta + c->vread_pos;
-        else dst = c->vnext_buf + c->vread_pos;
-        size_t rem = c->vread_need - c->vread_pos;
-        ssize_t n = recv(c->video.fd, dst, rem, MSG_DONTWAIT);
-        if (n > 0) {
-            c->vread_pos += (size_t)n;
-            uint64_t now = now_ms();
-            c->vread_sent_ms = now;
-            if (now < budget_end) idle_wait = (int)(budget_end - now);
-            if (c->vread_pos < c->vread_need) continue;
-            if (c->vread_stage == 1) {
-                uint32_t len = get_u32_le(c->vread_hdr + 4);
-                if (memcmp(c->vread_hdr, "END!", 4) == 0 && len == 0) {
-                    c->video.ended = true;
-                    c->has_vnext = false;
-                    c->vread_stage = 0;
-                    return 1;
-                }
-                if (memcmp(c->vread_hdr, "VBGR", 4) != 0 || len < 20) {
-                    if (memcmp(c->vread_hdr, "FAIL", 4) == 0 && len <= MEDIA_MAX_TEXT) {
-                        char *tmp = len > 0 ? malloc((size_t)len) : NULL;
-                        ssize_t got = tmp ? recv(c->video.fd, tmp, (size_t)len, MSG_DONTWAIT) : 0;
-                        clip_set_err(c, 1u, "video", tmp, got > 0 ? (size_t)got : 0u, c->path, c->path_len);
-                        free(tmp);
-                    } else {
-                        clip_set_err(c, 2u, "video", NULL, 0u, NULL, 0u);
-                    }
-                    c->video.poisoned = true;
-                    c->vread_stage = 0;
-                    helper_stop(&c->video);
-                    return -1;
-                }
-                c->vread_pkt_len = len;
-                c->vread_stage = 2;
-                c->vread_pos = 0;
-                c->vread_need = 16;
-            } else if (c->vread_stage == 2) {
-                c->vread_ns = get_u64_le(c->vread_meta);
-                uint32_t w = get_u32_le(c->vread_meta + 8);
-                uint32_t h = get_u32_le(c->vread_meta + 12);
-                size_t payload = (size_t)c->vread_pkt_len - 16u;
-                if (w == 0 || w > MEDIA_MAX_SIDE || h == 0 || h > MEDIA_MAX_SIDE ||
-                    payload != (size_t)w * (size_t)h * 4u) {
-                    c->video.poisoned = true;
-                    c->vread_stage = 0;
-                    helper_stop(&c->video);
-                    return -1;
-                }
-                if (payload > c->vnext_cap) {
-                    size_t grow = payload - c->vnext_cap;
-                    if (!video_bytes_reserve(grow)) {
-                        c->open_oom = true;
-                        c->video.poisoned = true;
-                        c->vread_stage = 0;
-                        helper_stop(&c->video);
-                        return -1;
-                    }
-                    uint8_t *nb = realloc(c->vnext_buf, payload);
-                    if (!nb) {
-                        video_bytes_release(grow);
-                        c->open_oom = true;
-                        c->video.poisoned = true;
-                        c->vread_stage = 0;
-                        helper_stop(&c->video);
-                        return -1;
-                    }
-                    c->vnext_buf = nb;
-                    c->vnext_cap = payload;
-                }
-                c->vread_w = w;
-                c->vread_h = h;
-                c->vread_stage = 3;
-                c->vread_pos = 0;
-                c->vread_need = payload;
-            } else {
-                c->vnext_pos = (int64_t)(((__uint128_t)c->vread_ns * 48000u + 500000000u) / 1000000000u);
-                c->vnext_w = c->vread_w;
-                c->vnext_h = c->vread_h;
-                c->has_vnext = true;
-                if (bytes_out) *bytes_out = c->vread_need;
-                c->vread_stage = 0;
-                return 1;
-            }
-            continue;
-        }
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            if (idle_wait > 0) {
-                struct pollfd p = { .fd = c->video.fd, .events = POLLIN, .revents = 0 };
-                int pr = poll(&p, 1, idle_wait);
-                idle_wait = 0;
-                if (pr > 0) continue;
-            }
-            if (now_ms() - c->vread_sent_ms >= 3000u) {
-                c->vread_stage = 0;
-                clip_set_err(c, 3u, "video", NULL, 0u, NULL, 0u);
-                helper_stop(&c->video);
-                c->video.timed_out = true;
-                c->video.poisoned = true;
-                return -1;
-            }
-            return 0;
-        }
-        c->vread_stage = 0;
-        clip_set_err(c, 2u, "video", NULL, 0u, NULL, 0u);
-        helper_stop(&c->video);
-        c->video.poisoned = true;
-        return -1;
-    }
-    return 1;
-}
 
 // --- Persistent background worker pool for async clip opens and restarts ---
 // Keeping worker threads alive preserves thread-scoped parent-death signals on
@@ -1806,6 +1720,320 @@ static ClipJob *bg_submit(const Clip *c, bool is_open, bool restart_audio) {
     return bg_submit_ex(c, is_open, restart_audio, NULL);
 }
 
+static void vbuf_drop(VBuf *b) {
+    if (b->map) {
+        munmap(b->map, b->size);
+        video_bytes_release(b->size);
+        b->map = NULL;
+        b->size = 0;
+    }
+    if (b->fd >= 0) {
+        close(b->fd);
+        b->fd = -1;
+    }
+}
+
+static bool vbuf_ensure(VBuf *b, size_t bytes, bool *oom_out) {
+    if (b->fd >= 0 && b->map && b->size == bytes) return true;
+    vbuf_drop(b);
+    if (!video_bytes_reserve(bytes)) {
+        if (oom_out) *oom_out = true;
+        return false;
+    }
+    int fd = memfd_create("isocast-clip", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (fd < 0) { video_bytes_release(bytes); return false; }
+    int rc;
+    do { rc = ftruncate(fd, (off_t)bytes); } while (rc < 0 && errno == EINTR);
+    int seals = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
+    if (rc < 0 || fcntl(fd, F_ADD_SEALS, seals) < 0) {
+        close(fd);
+        video_bytes_release(bytes);
+        return false;
+    }
+    void *m = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (m == MAP_FAILED) {
+        close(fd);
+        video_bytes_release(bytes);
+        return false;
+    }
+    b->fd = fd;
+    b->map = m;
+    b->size = bytes;
+    return true;
+}
+
+static bool video_bytes_can_fit(size_t bytes) {
+    if (bytes == 0) return true;
+    pthread_mutex_lock(&g_mem_lock);
+    bool ok = bytes <= MEDIA_GLOBAL_VIDEO_MAX_BYTES &&
+              g_video_bytes <= MEDIA_GLOBAL_VIDEO_MAX_BYTES - bytes;
+    pthread_mutex_unlock(&g_mem_lock);
+    return ok;
+}
+
+// Progress-resetting, cancel-aware socket I/O for VReader. Attempts a
+// non-blocking transfer first so already-buffered chunks skip poll().
+static bool vreader_io(Helper *h, bool writing, uint8_t *buf, size_t len, uint64_t stall_ms) {
+    if (h->poisoned || h->fd < 0) return false;
+    size_t pos = 0;
+    uint64_t last = now_ms();
+    while (pos < len) {
+        ssize_t n = writing
+            ? send(h->fd, buf + pos, len - pos, MSG_NOSIGNAL | MSG_DONTWAIT)
+            : recv(h->fd, buf + pos, len - pos, MSG_DONTWAIT);
+        if (n > 0) {
+            pos += (size_t)n;
+            last = now_ms();
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            uint64_t now = now_ms();
+            if (now - last >= stall_ms) {
+                h->timed_out = true;
+                h->poisoned = true;
+                return false;
+            }
+            uint64_t rem = stall_ms - (now - last);
+            int wait_ms = (int)(rem > 500u ? 500u : rem);
+            struct pollfd pfds[2];
+            pfds[0] = (struct pollfd){ .fd = h->fd, .events = writing ? POLLOUT : POLLIN };
+            pfds[1] = (struct pollfd){ .fd = h->cancel_fd, .events = POLLIN };
+            int pr = poll(pfds, 2, wait_ms);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                h->poisoned = true;
+                return false;
+            }
+            if (pr > 0 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+                return false;
+            }
+            continue;
+        }
+        h->poisoned = true;
+        return false;
+    }
+    return true;
+}
+
+static void vreader_fail(VReader *r, uint8_t kind, const char *msg, size_t len, bool timed_out, bool oom) {
+    helper_stop(&r->video);
+    // Keep the full FAIL payload (bounded by MEDIA_MAX_TEXT) so clip_set_err
+    // can strip c->path before truncating to MEDIA_ERR_CAP.
+    char *copy = NULL;
+    size_t copy_len = 0;
+    if (msg && len > 0) {
+        copy = malloc(len + 1u);
+        if (copy) {
+            memcpy(copy, msg, len);
+            copy[len] = '\0';
+            copy_len = len;
+        }
+    }
+    pthread_mutex_lock(&r->mu);
+    if (!r->stop && !r->failed) {
+        r->failed = true;
+        r->timed_out = timed_out;
+        r->oom = oom;
+        r->err_kind = kind;
+        free(r->err_msg);
+        r->err_msg = copy;
+        r->err_len = copy_len;
+        copy = NULL;
+    }
+    pthread_cond_broadcast(&r->cond);
+    pthread_mutex_unlock(&r->mu);
+    free(copy);
+}
+
+static bool vreader_can_skip(const VReader *r) {
+    return r->count == MEDIA_VR_SLOTS && r->has_due &&
+           r->q[(r->head + 1u) % MEDIA_VR_SLOTS].pos <= r->target_due;
+}
+
+static void *vreader_main(void *arg) {
+    VReader *r = (VReader *)arg;
+    for (;;) {
+        pthread_mutex_lock(&r->mu);
+        while (!r->stop && (r->ended || r->failed ||
+               (r->count >= MEDIA_VR_SLOTS && !vreader_can_skip(r)) ||
+               (r->count > 0 && !vreader_can_skip(r) && r->spare_count == 0 &&
+                r->last_payload > 0 && !video_bytes_can_fit(r->last_payload)))) {
+            pthread_cond_wait(&r->cond, &r->mu);
+        }
+        if (r->stop) { pthread_mutex_unlock(&r->mu); break; }
+        VBuf dst = { -1, NULL, 0 };
+        if (r->count >= MEDIA_VR_SLOTS) {
+            // q[head] is superseded by q[head + 1] <= target_due; recycle its
+            // memfd in place so sped-up and high-fps clips keep up without
+            // growing the lookahead ring.
+            dst = r->q[r->head].buf;
+            r->q[r->head] = (VSlot){ .buf = { -1, NULL, 0 } };
+            r->head = (r->head + 1u) % MEDIA_VR_SLOTS;
+            r->count--;
+            r->skipped = true;
+        } else if (r->spare_count > 0) {
+            dst = r->spare[--r->spare_count];
+        }
+        pthread_mutex_unlock(&r->mu);
+
+        uint8_t next_hdr[8] = { 'N', 'E', 'X', 'T', 0, 0, 0, 0 };
+        uint8_t hdr[8];
+        if (!vreader_io(&r->video, true, next_hdr, 8, 3000u) ||
+            !vreader_io(&r->video, false, hdr, 8, 3000u)) {
+            bool to = r->video.timed_out;
+            vbuf_drop(&dst);
+            vreader_fail(r, to ? 3u : 2u, NULL, 0, to, false);
+            break;
+        }
+        uint32_t len = get_u32_le(hdr + 4);
+        if (memcmp(hdr, "END!", 4) == 0 && len == 0) {
+            vbuf_drop(&dst);
+            pthread_mutex_lock(&r->mu);
+            r->ended = true;
+            pthread_cond_broadcast(&r->cond);
+            pthread_mutex_unlock(&r->mu);
+            break;
+        }
+        if (memcmp(hdr, "VBGR", 4) != 0 || len < 20) {
+            vbuf_drop(&dst);
+            if (memcmp(hdr, "FAIL", 4) == 0 && len <= MEDIA_MAX_TEXT) {
+                char *tmp = len > 0 ? malloc((size_t)len) : NULL;
+                size_t got = 0;
+                if (tmp && vreader_io(&r->video, false, (uint8_t *)tmp, (size_t)len, 1000u)) got = (size_t)len;
+                vreader_fail(r, 1u, tmp, got, false, false);
+                free(tmp);
+            } else {
+                vreader_fail(r, 2u, NULL, 0, false, false);
+            }
+            break;
+        }
+        uint8_t meta[16];
+        if (!vreader_io(&r->video, false, meta, 16, 3000u)) {
+            bool to = r->video.timed_out;
+            vbuf_drop(&dst);
+            vreader_fail(r, to ? 3u : 2u, NULL, 0, to, false);
+            break;
+        }
+        uint64_t ns = get_u64_le(meta);
+        uint32_t w = get_u32_le(meta + 8);
+        uint32_t hgt = get_u32_le(meta + 12);
+        size_t payload = (size_t)len - 16u;
+        if (w == 0 || w > MEDIA_MAX_SIDE || hgt == 0 || hgt > MEDIA_MAX_SIDE ||
+            payload != (size_t)w * (size_t)hgt * 4u) {
+            vbuf_drop(&dst);
+            vreader_fail(r, 2u, NULL, 0, false, false);
+            break;
+        }
+        bool oom = false;
+        while (!vbuf_ensure(&dst, payload, &oom)) {
+            if (!oom) {
+                vreader_fail(r, 2u, NULL, 0, false, false);
+                return NULL;
+            }
+            // If a frame is already queued, wait for the media thread to
+            // consume it and return a spare memfd instead of failing OOM.
+            pthread_mutex_lock(&r->mu);
+            if (r->stop) { pthread_mutex_unlock(&r->mu); vbuf_drop(&dst); return NULL; }
+            if (r->count == 0 && r->spare_count == 0) {
+                pthread_mutex_unlock(&r->mu);
+                vreader_fail(r, 2u, NULL, 0, false, true);
+                return NULL;
+            }
+            while (!r->stop && r->count > 0 && r->spare_count == 0) {
+                pthread_cond_wait(&r->cond, &r->mu);
+            }
+            if (r->stop) { pthread_mutex_unlock(&r->mu); vbuf_drop(&dst); return NULL; }
+            if (r->spare_count > 0 && dst.fd < 0) dst = r->spare[--r->spare_count];
+            pthread_mutex_unlock(&r->mu);
+            oom = false;
+        }
+        if (!vreader_io(&r->video, false, dst.map, payload, 3000u)) {
+            bool to = r->video.timed_out;
+            vbuf_drop(&dst);
+            vreader_fail(r, to ? 3u : 2u, NULL, 0, to, false);
+            break;
+        }
+        int64_t pos = (int64_t)(((__uint128_t)ns * 48000u + 500000000u) / 1000000000u);
+        pthread_mutex_lock(&r->mu);
+        if (r->stop) {
+            pthread_mutex_unlock(&r->mu);
+            vbuf_drop(&dst);
+            break;
+        }
+        unsigned idx = (r->head + r->count) % MEDIA_VR_SLOTS;
+        r->q[idx] = (VSlot){ .buf = dst, .pos = pos, .w = w, .h = hgt };
+        r->count++;
+        r->last_payload = payload;
+        pthread_cond_broadcast(&r->cond);
+        pthread_mutex_unlock(&r->mu);
+    }
+    return NULL;
+}
+
+static void vreader_stop(Clip *c) {
+    VReader *r = c->vr;
+    if (!r) return;
+    c->vr = NULL;
+    pthread_mutex_lock(&r->mu);
+    r->stop = true;
+    pthread_cond_broadcast(&r->cond);
+    pthread_mutex_unlock(&r->mu);
+    if (r->cancel_pipe[1] >= 0) {
+        uint8_t b = 1;
+        ssize_t ignored = write(r->cancel_pipe[1], &b, 1);
+        (void)ignored;
+    }
+    if (r->started) pthread_join(r->thread, NULL);
+    helper_stop(&r->video);
+    if (r->cancel_pipe[0] >= 0) close(r->cancel_pipe[0]);
+    if (r->cancel_pipe[1] >= 0) close(r->cancel_pipe[1]);
+    for (unsigned k = 0; k < r->count; ++k) {
+        vbuf_drop(&r->q[(r->head + k) % MEDIA_VR_SLOTS].buf);
+    }
+    for (unsigned k = 0; k < r->spare_count; ++k) {
+        vbuf_drop(&r->spare[k]);
+    }
+    free(r->err_msg);
+    r->err_msg = NULL;
+    pthread_cond_destroy(&r->cond);
+    pthread_mutex_destroy(&r->mu);
+    free(r);
+}
+
+static bool vreader_start(Clip *c, size_t hint_payload) {
+    if (c->vr || c->video.ended || c->video.poisoned || c->video.fd < 0) return true;
+    int cpipe[2] = { -1, -1 };
+    if (pipe2(cpipe, O_CLOEXEC | O_NONBLOCK) != 0) return false;
+    VReader *r = calloc(1, sizeof *r);
+    if (!r) { close(cpipe[0]); close(cpipe[1]); return false; }
+    pthread_mutex_init(&r->mu, NULL);
+    pthread_cond_init(&r->cond, NULL);
+    r->cancel_pipe[0] = cpipe[0];
+    r->cancel_pipe[1] = cpipe[1];
+    for (unsigned k = 0; k < MEDIA_VR_SLOTS; ++k) {
+        r->q[k].buf.fd = -1;
+        r->spare[k].fd = -1;
+    }
+    int64_t saved_last = c->video.last;
+    r->video = c->video;
+    r->video.cancel_fd = cpipe[0];
+    r->last_payload = hint_payload;
+    helper_init(&c->video);
+    c->video.last = saved_last;
+    c->vr = r;
+    if (pthread_create(&r->thread, NULL, vreader_main, r) != 0) {
+        c->video = r->video;
+        c->video.cancel_fd = -1;
+        c->video.last = saved_last;
+        helper_init(&r->video);
+        vreader_stop(c);
+        return false;
+    }
+    r->started = true;
+    return true;
+}
+
 static void drop_memfd(Clip *c) {
     if (c->bound_token) {
         (void)blood_dmabuf_unbind(c->bound_token);
@@ -1868,6 +2096,7 @@ static void clip_clear(Clip *c) {
         job_cancel_and_release(&c->open_job);
         job_cancel_and_release(&c->v_job);
         job_cancel_and_release(&c->a_job);
+        vreader_stop(c);
         helper_stop(&c->video);
         helper_stop(&c->audio);
         drop_memfd(c);
@@ -1896,7 +2125,7 @@ void iso_clips_close(void) {
     for (unsigned i = 0; i < MEDIA_MAX_CLIPS; ++i) {
         if (clips[i].inited && (clips[i].open || clips[i].opening || clips[i].open_failed ||
             clips[i].open_busy || clips[i].open_oom ||
-            clips[i].clip_fd >= 0 || clips[i].path != NULL || clips[i].video.pid > 0 || clips[i].audio.pid > 0 ||
+            clips[i].clip_fd >= 0 || clips[i].path != NULL || clips[i].video.pid > 0 || clips[i].vr != NULL || clips[i].audio.pid > 0 ||
             clips[i].memfd >= 0 || clips[i].open_job || clips[i].v_job || clips[i].a_job)) {
             clip_clear(&clips[i]);
         }
@@ -2191,6 +2420,7 @@ void iso_clip_hold(uint32_t i) {
     if (!c->open || !c->has_vcur || c->memfd < 0) return;
     job_cancel_and_release(&c->v_job);
     job_cancel_and_release(&c->a_job);
+    vreader_stop(c);
     helper_stop(&c->video);
     helper_stop(&c->audio);
     vloop_free(c);
@@ -2281,6 +2511,7 @@ static void vloop_maybe_seal(Clip *c) {
         c->v_single_frame = true;
         vloop_free(c);
         job_cancel_and_release(&c->v_job);
+        vreader_stop(c);
         helper_stop(&c->video);
         return;
     }
@@ -2288,6 +2519,7 @@ static void vloop_maybe_seal(Clip *c) {
         c->vloop_ready = true;
         c->vloop_cur_idx = -1;
         job_cancel_and_release(&c->v_job);
+        vreader_stop(c);
         helper_stop(&c->video);
     }
 }
@@ -2306,6 +2538,7 @@ static void video_maybe_prefetch(Clip *c, int64_t due, bool sub_frame_loop) {
 // Returns 1 if swapped, 0 if still running or waiting cooldown, -1 if failed.
 static int video_try_swap_restart(Clip *c) {
     if (!c->v_job) {
+        if (c->vr) vreader_stop(c);
         if (c->vnext_cap) {
             helper_stop(&c->video);
             c->vread_stage = 0;
@@ -2334,12 +2567,13 @@ static int video_try_swap_restart(Clip *c) {
         c->v_restart_not_before_us = now_us() + cd;
     }
     if (!ok) {
-        c->v_restart_not_before_us = now_us() + ((j->oom && c->vnext_cap) ? 0u : 2000000u);
+        c->v_restart_not_before_us = now_us() + ((j->oom && (c->vnext_cap || c->vr)) ? 0u : 2000000u);
         job_release(j);
         return -1;
     }
 
     c->vread_stage = 0;
+    vreader_stop(c);
     helper_stop(&c->video);
     c->video = j->video;
     helper_init(&j->video);
@@ -2398,17 +2632,46 @@ bool iso_clip_frame(uint32_t i, uint64_t token, uint64_t slot, uint32_t fps, uin
     c->last_raw_due = raw_due;
     c->last_slot = slot;
 
-    if (!c->vloop_ready && c->vread_stage != 0 &&
+    if (!c->vloop_ready && c->vr &&
         (!c->v_wrap_waiting || (c->has_vcur && (c->vloop_ok || c->v_pass_frames == 1u)))) {
-        int pr = video_poll(c, 3, NULL);
-        if (pr < 0) {
+        VReader *r = c->vr;
+        pthread_mutex_lock(&r->mu);
+        if (r->skipped) {
+            r->skipped = false;
+            c->v_pass_incomplete = true;
+            vloop_free(c);
+        }
+        bool vr_ended = (r->count == 0 && r->ended);
+        bool vr_failed = (r->count == 0 && r->failed);
+        bool vr_to = r->timed_out;
+        bool vr_oom = r->oom;
+        uint8_t vr_kind = r->err_kind;
+        char *vr_msg = NULL;
+        size_t vr_len = 0;
+        if (vr_failed) {
+            vr_msg = r->err_msg;
+            vr_len = r->err_len;
+            r->err_msg = NULL;
+            r->err_len = 0;
+        }
+        pthread_mutex_unlock(&r->mu);
+        if (vr_failed) {
+            vreader_stop(c);
             if (!c->v_wrap_waiting && !(rewind && due < c->video.last)) {
-                *w = c->open_oom ? 6u : (c->video.timed_out ? 1u : 2u);
+                if (vr_kind == 1u) clip_set_err(c, 1u, "video", vr_msg, vr_len, c->path, c->path_len);
+                else if (vr_kind != 0u) clip_set_err(c, vr_kind, "video", NULL, 0u, NULL, 0u);
+                free(vr_msg);
+                c->open_oom = vr_oom;
+                c->video.timed_out = vr_to;
+                c->video.poisoned = true;
+                *w = vr_oom ? 6u : (vr_to ? 1u : 2u);
                 return false;
             }
+            free(vr_msg);
             c->open_oom = false;
-            c->vread_stage = 0;
-        } else {
+        } else if (vr_ended) {
+            vreader_stop(c);
+            c->video.ended = true;
             vloop_maybe_seal(c);
             if (c->v_single_frame) return bind_frame(c, token, w, h);
         }
@@ -2456,54 +2719,125 @@ bool iso_clip_frame(uint32_t i, uint64_t token, uint64_t slot, uint32_t fps, uin
     bool has_max_pts = false;
     int64_t max_pts = 0;
 
-    while (c->has_vnext && (c->vnext_pos <= due || !c->has_vcur)) {
-        bool advancing = !has_max_pts || c->vnext_pos >= max_pts + MEDIA_VIDEO_MIN_STEP;
-        if (!advancing && c->has_vcur &&
-            (excess_steps >= MEDIA_VIDEO_EXCESS_STEPS ||
-             excess_bytes >= MEDIA_VIDEO_EXCESS_BYTES ||
-             excess_us >= MEDIA_VIDEO_EXCESS_US)) {
-            c->v_pass_incomplete = true;
-            vloop_free(c);
-            break;
-        }
+    // Consume the initial frame decoded by ClipJob once per open/loop wrap,
+    // release its heap buffer, and start the background VReader for the rest.
+    if (c->has_vnext && (c->vnext_pos <= due || !c->has_vcur)) {
+        size_t bytes = (size_t)c->vnext_w * (size_t)c->vnext_h * 4u;
         if (!ensure_memfd(c, c->vnext_w, c->vnext_h)) { *w = c->open_oom ? 6u : 2u; return false; }
-        memcpy(c->map, c->vnext_buf, (size_t)c->vnext_w * (size_t)c->vnext_h * 4u);
+        memcpy(c->map, c->vnext_buf, bytes);
         c->vcur_w = c->vnext_w;
         c->vcur_h = c->vnext_h;
         c->has_vcur = true;
         if (c->v_pass_frames < 2u) c->v_pass_frames++;
         if (c->vloop_ok) vloop_append(c, c->vnext_pos, c->vnext_w, c->vnext_h, c->vnext_buf);
-        int64_t accepted_pts = c->vnext_pos;
+        max_pts = c->vnext_pos;
+        has_max_pts = true;
         c->has_vnext = false;
-        if (!c->video.ended) {
-            uint64_t t0 = now_us();
-            if (!video_request_next(c)) {
-                *w = c->video.timed_out ? 1u : 2u;
-                return false;
+        if (c->vnext_cap) video_bytes_release(c->vnext_cap);
+        free(c->vnext_buf);
+        c->vnext_buf = NULL;
+        c->vnext_cap = 0;
+        if (!c->video.ended && !vreader_start(c, bytes)) {
+            helper_stop(&c->video);
+            c->video.poisoned = true;
+            *w = 2u;
+            return false;
+        }
+    }
+
+    if (c->vr) {
+        VReader *r = c->vr;
+        VBuf to_drop[MEDIA_VR_SLOTS];
+        unsigned drop_n = 0;
+        bool popped = false;
+        bool vr_ended = false, vr_failed = false, vr_to = false, vr_oom = false;
+        uint8_t vr_kind = 0;
+        char *vr_msg = NULL;
+        size_t vr_len = 0;
+        pthread_mutex_lock(&r->mu);
+        if (r->skipped) {
+            r->skipped = false;
+            c->v_pass_incomplete = true;
+            vloop_free(c);
+        }
+        bool due_changed = (!r->has_due || r->target_due != due);
+        r->target_due = due;
+        r->has_due = true;
+        while (r->count > 0 && (r->q[r->head].pos <= due || !c->has_vcur)) {
+            VSlot vs = r->q[r->head];
+            bool advancing = !has_max_pts || vs.pos >= max_pts + MEDIA_VIDEO_MIN_STEP;
+            if (!advancing && c->has_vcur &&
+                (excess_steps >= MEDIA_VIDEO_EXCESS_STEPS ||
+                 excess_bytes >= MEDIA_VIDEO_EXCESS_BYTES ||
+                 excess_us >= MEDIA_VIDEO_EXCESS_US)) {
+                c->v_pass_incomplete = true;
+                vloop_free(c);
+                break;
             }
-            size_t step_bytes = 0;
-            int pr = video_poll(c, 2, &step_bytes);
-            if (pr < 0) {
-                *w = c->open_oom ? 6u : (c->video.timed_out ? 1u : 2u);
-                return false;
+            r->q[r->head] = (VSlot){ .buf = { -1, NULL, 0 } };
+            r->head = (r->head + 1u) % MEDIA_VR_SLOTS;
+            r->count--;
+            popped = true;
+            if (c->bound_token) {
+                (void)blood_dmabuf_unbind(c->bound_token);
+                c->bound_token = 0;
             }
-            uint64_t t1 = now_us();
+            VBuf old = { c->memfd, c->map, c->map_size };
+            c->memfd = vs.buf.fd;
+            c->map = vs.buf.map;
+            c->map_size = vs.buf.size;
+            c->vcur_w = vs.w;
+            c->vcur_h = vs.h;
+            c->has_vcur = true;
+            if (old.fd >= 0) {
+                if (r->spare_count < MEDIA_VR_SLOTS) r->spare[r->spare_count++] = old;
+                else if (drop_n < MEDIA_VR_SLOTS) to_drop[drop_n++] = old;
+            }
+            if (c->v_pass_frames < 2u) c->v_pass_frames++;
+            if (c->vloop_ok) vloop_append(c, vs.pos, vs.w, vs.h, c->map);
             if (advancing) {
-                max_pts = accepted_pts;
+                max_pts = vs.pos;
                 has_max_pts = true;
             } else {
                 excess_steps++;
-                excess_bytes += step_bytes;
-                if (t1 > t0) excess_us += t1 - t0;
+                excess_bytes += vs.buf.size;
             }
-            if (pr == 0) break;
+        }
+        if (popped || due_changed) pthread_cond_signal(&r->cond);
+        vr_ended = (r->count == 0 && r->ended);
+        vr_failed = (r->count == 0 && r->failed);
+        if (vr_failed) {
+            vr_to = r->timed_out;
+            vr_oom = r->oom;
+            vr_kind = r->err_kind;
+            vr_msg = r->err_msg;
+            vr_len = r->err_len;
+            r->err_msg = NULL;
+            r->err_len = 0;
+        }
+        pthread_mutex_unlock(&r->mu);
+        for (unsigned k = 0; k < drop_n; ++k) vbuf_drop(&to_drop[k]);
+        if (vr_failed) {
+            vreader_stop(c);
+            if (vr_kind == 1u) clip_set_err(c, 1u, "video", vr_msg, vr_len, c->path, c->path_len);
+            else if (vr_kind != 0u) clip_set_err(c, vr_kind, "video", NULL, 0u, NULL, 0u);
+            free(vr_msg);
+            c->open_oom = vr_oom;
+            c->video.timed_out = vr_to;
+            c->video.poisoned = true;
+            *w = vr_oom ? 6u : (vr_to ? 1u : 2u);
+            return false;
+        }
+        if (vr_ended) {
+            vreader_stop(c);
+            c->video.ended = true;
         }
     }
 
     vloop_maybe_seal(c);
     video_maybe_prefetch(c, due, sub_frame_loop);
 
-    if (!c->has_vcur && c->vread_stage != 0) { *w = 3u; return false; }
+    if (!c->has_vcur && c->vr != NULL) { *w = 3u; return false; }
     if (!bind_frame(c, token, w, h)) { *w = 2u; return false; }
     return true;
 }

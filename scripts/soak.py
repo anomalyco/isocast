@@ -1323,7 +1323,9 @@ def scan_logs(root):
         except OSError:
             continue
         for line in text.splitlines():
-            if "panicked at" in line or "fatal runtime error" in line:
+            if any(marker in line for marker in (
+                "panicked at", "fatal runtime error", "blood crash:", "blood trap:",
+            )):
                 hits.append(f"{path.name}: {line[:300]}")
     return hits
 

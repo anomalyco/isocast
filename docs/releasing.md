@@ -84,10 +84,10 @@ are bounded. Nothing is force-terminated. A remaining executable/DLL lock
 blocks replacement. Uninstall removes only packaged files and the shortcut;
 it does not remove `%LOCALAPPDATA%\Isocast` (the engine's existing state root),
 recordings, credentials or unknown files inside the installation directory.
-`isocast engine shutdown --json` and, under `isocast mcp --tools all`,
-`shutdown_idle_daemon` expose that same non-launching idle shutdown for
-maintenance (the default MCP `call` tool accepts `method: "shutdown_if_idle"`,
-though `call` launches the daemon if none is running).
+`isocast engine shutdown --json` exposes that same non-launching idle
+shutdown for maintenance (the MCP `call` tool accepts
+`method: "shutdown_if_idle"`, though `call` launches the daemon if none is
+running).
 
 **Windows updates are manual checks for now.** Settings → General → Check
 for Updates uses pinned **WinSparkle 0.9.4**. Its Ed25519 verifier uses the

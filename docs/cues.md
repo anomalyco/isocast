@@ -34,7 +34,7 @@ isocast cue cancel break         # or --all
 
 ## For agents
 
-The methods, and the MCP tools, are `cue_set`, `cue_list`, `cue_cancel` and
+The engine methods (called via MCP `call` or `run`) are `cue_set`, `cue_list`, `cue_cancel` and
 `cue_hold`. All four return the same thing: the waiting cues in order,
 `text` (the whole plan in words, to read to the person), `notes`, and
 `recent` (the last 64 that fired, failed, were skipped or cancelled).

@@ -510,7 +510,7 @@ priv fn with_limits(caller: isocast.proto.Caller, move limits: isocast.proto.Ins
         .LocalPerson { by, .. } => .LocalPerson { by: by.clone(), limits },
         .LocalMcp { client, .. } => .LocalMcp { client: client.clone(), limits },
         .Plugin { id, scopes, .. } => .Plugin { id: id.clone(), scopes: scopes.clone(), limits },
-        .RemotePeer { id, name, can_apply, .. } => .RemotePeer { id: id.clone(), name: name.clone(), can_apply, limits },
+        .RemotePeer { id, name, can_apply, mcp, mcp_by, .. } => .RemotePeer { id: id.clone(), name: name.clone(), can_apply, mcp, mcp_by: mcp_by.clone(), limits },
         .ObsWebsocket { id, .. } => .ObsWebsocket { id: id.clone(), limits },
     }
 }
@@ -539,41 +539,72 @@ priv fn is_install_method(method: str) -> bool {
     }
 }
 
+priv fn check_restore_params(method: str, params: std.json.Value) fails { isocast.proto.RpcError } {
+    if isocast.proto.parse_method(method) is .Ok(m) {
+        isocast.proto.check_params(m, params)?
+    } else if method is "estimate_capacity" | "tune" | "optimize" | "library_import" {
+        portable_params(method, params)?
+    }
+    if method is "apply" | "apply_checked" | "plan" {
+        let full = isocast.proto.get(params, "setup")
+        let patch = isocast.proto.get(params, "patch")
+        if full.is_null() == patch.is_null() {
+            fail isocast.proto.invalid("params: supply exactly one of setup or patch")
+        }
+    }
+}
+
 priv fn restore_request_redacted(s: Server, mut req: isocast.proto.Request) fails { isocast.proto.RpcError } {
+    check_restore_params(req.method, req.params)?
     let full = isocast.proto.get(req.params, "setup")
     if full.is_object() {
-        let next = restore_redacted_value(s.ctl.setup.raw, full, "setup", "")?
+        let (next, did) = restore_redacted_value_checked(s.ctl.setup.raw, full, "setup", "")?
         check_browser_css_target(s.ctl.setup.raw, next)?
-        if next != full { req.params = assigned(req.params, "setup", next) }
+        if did { req.params = assigned(req.params, "setup", next) }
     }
     let patch = isocast.proto.get(req.params, "patch")
     if patch.is_object() {
-        let next = restore_redacted_patch(s.ctl.setup.raw, patch, "patch", "")?
+        let (next, did) = restore_redacted_patch_checked(s.ctl.setup.raw, patch, "patch", "")?
         if next.get_view("sources").is_some() {
-            check_browser_css_target(s.ctl.setup.raw, isocast.proto.setup_patch(s.ctl.setup.raw, next))?
+            let live_src = if s.ctl.setup.raw.get_view("sources").is_some() {
+                isocast.proto.object([("sources", isocast.proto.get(s.ctl.setup.raw, "sources"))])
+            } else { isocast.proto.object([]) }
+            let merged_src = isocast.proto.setup_patch(live_src, isocast.proto.object([("sources", isocast.proto.get(next, "sources"))]))
+            check_browser_css_target(s.ctl.setup.raw, merged_src)?
         }
-        if next != patch { req.params = assigned(req.params, "patch", next) }
+        if did { req.params = assigned(req.params, "patch", next) }
+    }
+}
+
+priv fn prepare_install_restore(s: Server, caller: isocast.proto.Caller, mut req: isocast.proto.Request) fails { isocast.proto.RpcError } {
+    if caller is .LocalPerson { .. } { return }
+    if req.method is "plan" | "doctor" | "estimate_capacity" | "apply" | "apply_checked" | "start" | "optimize" | "tune" {
+        restore_request_redacted(s, mut req)?
+    } else if req.method == "library_import" {
+        check_restore_params(req.method, req.params)?
     }
 }
 
 // Check the merged document before project allocation or saving.
 priv fn prepare_install(s: Server, caller: isocast.proto.Caller, mut req: isocast.proto.Request, mut notes: Vec<str>)
     -> isocast.proto.Caller needs { std.sys.Fs } fails { isocast.proto.RpcError } {
-    if (req.method is "plan" | "doctor" | "estimate_capacity") && !(caller is .LocalPerson { .. }) {
-        restore_request_redacted(s, mut req)?
+    if req.method is "plan" | "doctor" | "estimate_capacity" {
+        prepare_install_restore(s, caller, mut req)?
         return caller.clone()
     }
     if !is_install_method(req.method) { return caller.clone() }
+    prepare_install_restore(s, caller, mut req)?
     prepare_install_with(s, caller, mut req, mut notes, all_hidden_apps(s), [])?
 }
 
 priv fn prepare_install_live(s: Server, caller: isocast.proto.Caller, mut req: isocast.proto.Request, mut notes: Vec<str>)
     -> isocast.proto.Caller needs { Host, std.sys.Fs } fails { isocast.proto.RpcError } {
-    if (req.method is "plan" | "doctor" | "estimate_capacity") && !(caller is .LocalPerson { .. }) {
-        restore_request_redacted(s, mut req)?
+    if req.method is "plan" | "doctor" | "estimate_capacity" {
+        prepare_install_restore(s, caller, mut req)?
         return caller.clone()
     }
     if !is_install_method(req.method) { return caller.clone() }
+    prepare_install_restore(s, caller, mut req)?
     let (enriched, windows) = resolve_hidden_context(s, caller, req)
     prepare_install_with(s, caller, mut req, mut notes, enriched, windows)?
 }
@@ -581,9 +612,6 @@ priv fn prepare_install_live(s: Server, caller: isocast.proto.Caller, mut req: i
 priv fn prepare_install_with(s: Server, caller: isocast.proto.Caller, mut req: isocast.proto.Request, mut notes: Vec<str>,
     enriched_hidden: Vec<isocast.proto.HiddenApp>, windows: Vec<std.json.Value>)
     -> isocast.proto.Caller needs { std.sys.Fs } fails { isocast.proto.RpcError } {
-    if !(caller is .LocalPerson { .. }) && (req.method is "apply" | "apply_checked" | "start" | "optimize" | "tune") {
-        restore_request_redacted(s, mut req)?
-    }
     let change = req.method == "apply" || req.method == "apply_checked"
     let full = isocast.proto.get(req.params, "setup")
     let patch = isocast.proto.get(req.params, "patch")
@@ -614,11 +642,8 @@ priv fn prepare_install_with(s: Server, caller: isocast.proto.Caller, mut req: i
         doc = if full.is_null() {
             let rev_v = isocast.proto.get(req.params, "revision")
             let rev_ok = rev_v.is_null() || rev_v.as_u64() == .Some(s.ctl.revision)
-            if rev_ok {
-                let miss = isocast.proto.missing_removals_limit(s.ctl.setup.raw, patch, 1)
-                if !miss.is_empty() { fail isocast.proto.invalid(miss[0].message) }
-            }
-            let patched = isocast.proto.setup_patch(doc, patch)
+            let (patched, miss) = isocast.proto.setup_patch_checked(doc, patch, if rev_ok { 1u64 } else { 0u64 })
+            if rev_ok && !miss.is_empty() { fail isocast.proto.invalid(miss[0].message) }
             if rev_ok {
                 let key_errs = isocast.proto.check_unique_keys_doc(patched)
                 if !key_errs.is_empty() { fail isocast.proto.invalid(key_errs[0].message) }
@@ -1055,5 +1080,28 @@ test "local selection rewrites repeated links, skips prior paths, and collect_li
         )?
         assert (try collect_limits(s, mcp, .Null, bad, false, mut bad_limits)) is .Err(e) &&
             e.code == isocast.proto.NOT_PERMITTED && e.message.starts_with("sources[0].files:")
+    }
+}
+
+test "prepare_install rejects unaccepted fields before restoring redacted placeholders" {
+    provide { std.sys.SystemFs } {
+        let s = hotkeys_test_server("{}")?
+        let mcp = isocast.proto.Caller.LocalMcp { client: "mcp" }
+        let notes: Vec<str> = []
+        let bad_cases = [
+            ("start", r#"{"patch":{"x":"[private]"}}"#),
+            ("doctor", r#"{"patch":{"x":"[private]"}}"#),
+            ("estimate_capacity", r#"{"patch":{"x":"[private]"}}"#),
+            ("tune", r#"{"patch":{"x":"[private]"}}"#),
+            ("optimize", r#"{"setup":{"x":"[private]"}}"#),
+            ("optimize", r#"{"patch":{"x":"[private]"}}"#),
+            ("plan", r#"{"setup":{"x":"[private]"},"patch":{"y":"[private]"}}"#),
+            ("apply", r#"{"setup":{"x":"[private]"},"patch":{"y":"[private]"}}"#),
+            ("library_import", r#"{"setup":{"x":"[private]"},"extra":1}"#),
+        ]
+        for (method, body) in bad_cases {
+            let req = isocast.proto.Request { method: method.clone(), params: isocast.proto.parse_json(body)? }
+            assert (try prepare_install(s, mcp, mut req, mut notes)) is .Err(e) && e.code == isocast.proto.INVALID_PARAMS
+        }
     }
 }

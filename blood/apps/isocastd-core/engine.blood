@@ -221,7 +221,7 @@ priv fn elapsed_us(now: i64, origin: i64) -> u64 {
 
 priv fn slot_stale(slot: i64, due: i64, caught: i64, d: Demand, previous: Demand) -> bool {
     slot != 0 && previous.running &&
-        (due < caught || d.epoch < previous.epoch || d.version < previous.version || d.roots_rev < previous.roots_rev)
+        (due < caught || d.epoch < previous.epoch || d.version < previous.version || d.roots_rev < previous.roots_rev || d.history_gen < previous.history_gen)
 }
 
 // Publish the five paths together. A failed rebuild must leave the running
@@ -566,6 +566,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
     }
     let warmed_variants = if !targets.is_empty() { init_variants } else { 0u32 }
     drain_video(b, mut route, mut encs, true)?
+    recover_warmup_encoders(b, cfg, mut encs, 1u64)?
     returns(b, mut route)
     Host.span(3, warm)
     timing.info.warmup_us = Host.quantile(3, 100)
@@ -646,6 +647,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
     let idle_meter = IdleMeter {}
     let win_lost = ""
     let prog_rendered = false
+    let wiped_history_gen = init_d.history_gen
     while !b.halt.load(.Acquire) {
         prog_rendered = false
         let frame = b.slots.recv() ?? fail fault("media deadline queue exhausted")
@@ -812,6 +814,9 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                         retained = []
                         wasm_remix_with_slots(mut pub_feed, mut iso_feed, next, clips, vst2_filters, bs)?
                         remap_wasm_voices(b.wasm, mix)
+                        if b.wasm.has_specs.load(.Acquire) || b.wasm.ready.load(.Acquire) != 0 || b.wasm.revision.load(.Acquire) != 0 {
+                            wasm_refresh(b.wasm, fps, false, true, mut pub_feed, mut iso_feed, mut mix, mut air, mut clean, mut local, mut voices)
+                        }
                         let vst_reset = refresh && (vst2_changed || old_vst != vst_layout_sig(mix) || has_dropped_private_reach(old_priv, mix, d))
                         if vst_reset { Host.vst_close(6); restore_vst_latches(mut mix, mut air, mut clean, mut local, mut voices, latched) }
                         on_bank_remix(mut bank, next, mix, air, clean, vst_reset)?
@@ -943,6 +948,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                 }
             }
             drain_video(b, mut route, mut encs, true)?
+            recover_warmup_encoders(b, cfg, mut encs, std.num.max(1u64, d.epoch))?
             returns(b, mut route)
             dispatch(b, mut route)?
         }
@@ -1034,7 +1040,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         if d.live && !previous.live { notice(b, .StreamOrigin { portrait: false, at: frame_no }) }
         if d.portrait_live && !previous.portrait_live { notice(b, .StreamOrigin { portrait: true, at: frame_no }) }
         let cut = d.portrait_live != previous.portrait_live || d.replaying != previous.replaying || d.replay_mask != previous.replay_mask || d.stream_tracks != previous.stream_tracks || d.epoch != previous.epoch || d.paused != previous.paused || d.live != previous.live
-        if !holding && (split || done || arm || cut || start || !d.running) {
+        if !holding && (split || done || arm || cut || start || !d.running || wiped_history_gen != d.history_gen) {
             match try finish_pictures_opt(mut gpu_slot, mut encs, .Drain, mut warnings.bp_wait_us, gpu_rec.enabled) {
                 .Ok(true) => {
                     gpu_loss_enter(b, mut gpu_rec, mut gpu_slot, mut route, mut rec_state, mut encs, mut off, mut tap, mut blend, mut trans, mut extra_trans, mut warmed_variants, active, take, frame_no, fps, d, "${Host.label(.Gpu)} fence: device lost")?
@@ -1226,7 +1232,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         sync_mixer_capture_floors(mut pub_feed, wasm_d, route.disk || has_live_bus || has_vod_bus || d.remote > 0, floor_frame)
         publish_vst_demand(mix, rec_d, air, live_d, clean, vod_d, local, voices, d,
             audio && route.disk, audio && has_live_bus, audio && has_vod_bus, listening, d.remote > 0)
-        wasm_step(b.wasm, setup, wasm_d, fps, !retained.is_empty(), active, route.disk, has_live_bus, listening, sides,
+        wasm_step(b.wasm, setup, wasm_d, fps, !retained.is_empty(), active, route.disk, has_live_bus || has_vod_bus, listening, sides,
             mut pub_feed, mut iso_feed, mut mix, mut air, mut clean, mut local, mut voices)
         fence_wasm_canvas_privacy_at(b.wasm, mix, d, pub_canvases, listening, mut bank, floor_frame)
         fence_wasm_vod_privacy_at(b.wasm, mut clean, mix, d, pub_canvases, vod_canvases, listening, mut bank, floor_frame)
@@ -1246,6 +1252,10 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                 if (try compositor.Compositor.capabilities()) is .Ok(next_caps) { caps = next_caps }
                 step_recovery(b, mut route, mut rec_state, mut encs, active, take, frame_no, fps, d, false, false, false)?
             }
+        }
+        if !holding && wiped_history_gen != d.history_gen &&
+            drop_frame_history(mut gpu_slot, caps, mut off, mut pinned, mut pinned_live, mut blend, mut trans, mut extra_trans, mut lcache.anim, d) {
+            wiped_history_gen = d.history_gen
         }
         let idle_skip = d.watching == 0 && !d.portrait && !d.replaying && d.replay_mask == 0u16 && d.stream_tracks == 0u64 && !d.broadcast && !has_live_bus && !has_vod_bus && (idle || done)
         if idle_skip && !listening {
@@ -1636,7 +1646,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             domain: .Live,
             pre_solved: false,
             sized_top: full_mode,
-            anim_still: !full_mode,
+            anim_still: !full_mode && !d.covered,
             anim_now_ns: due_to_ns(due),
             active_looks: motion_active_looks(motion, d, due),
             pic_sizes: tick_pic_sizes,
@@ -1669,6 +1679,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                     else { fatal_render = .Some(e) }
                 },
             }
+            let snap_extra_scene: Option<compositor.Scene> = .None
             if lost_reason.is_empty() && fatal_render.is_none() {
                 begin_extra_transitions_tick(mut extra_trans, draw_setup, d, due)
                 for tier in [0u8, 1u8, 2u8] {
@@ -1693,6 +1704,14 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                             compose_resolved(mut gpu, caps, mut off, mut lcache, live_lctx, view_setup, state, index, view, [], clips, .None, mut screen, .Draw, false, ex_dom, max_layers)
                         } else {
                             compose_resolved(mut gpu, caps, mut off, mut lcache, live_lctx, view_setup, state, index, view, live, clips, .None, mut screen, .Draw, false, ex_dom, max_layers)
+                        }
+                        if d.covered && snap_extra_scene.is_none() && view.source.is_empty() && !view.monitor && !view.canvas.is_empty() &&
+                            snapshot is .Some(sr) && sr.program && sr.canvas == view.canvas {
+                            if (draw_setup.canvases.find_index { c => c.id == view.canvas }) is .Some(ci) &&
+                                isolated.logical_width == draw_setup.canvases[ci].width &&
+                                isolated.logical_height == draw_setup.canvases[ci].height {
+                                snap_extra_scene = .Some(isolated.clone())
+                            }
                         }
                         let delta = if view.monitor { mediatime.TICKS_PER_SEC.to_i64()/watch.fps.to_i64() }
                             else if !view.stream { view_frame_ticks(view_fps(view, fps), fps, duration) }
@@ -1726,7 +1745,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                     } else {
                         !d.covered && extra_canvas_wants_transition(extra_trans, d, r.canvas, due)
                     }
-                    draw_snapshot(mut tap, mut gpu, caps, b, mut trans, mut extra_trans, mut off, mut lcache, r, full_mode, draw_setup, d, index, pslot, due, scene, live, clips, pic_bank, text_bank, cfg, feeds, external, mut screen, !cfg.screen_script.is_empty(), transitioning)
+                    draw_snapshot(mut tap, mut gpu, caps, b, mut trans, mut extra_trans, mut off, mut lcache, r, full_mode, draw_setup, d, index, pslot, due, scene, snap_extra_scene, live, clips, pic_bank, text_bank, cfg, feeds, external, mut screen, !cfg.screen_script.is_empty(), transitioning)
                 }
             }
             put_gpu(mut gpu_slot, move gpu)

@@ -7,11 +7,10 @@ atomic load where it would log or trace.
 
 ## Turning it on
 
-- **App:** Settings › Advanced › Developer › Developer Mode, then Apply.
+- **App:** Settings › Advanced › Developer › Developer mode.
 - **CLI:** `isocast debug on [--auto-off-hours N]`, `isocast debug off`,
   `isocast debug status [--json]`.
-- **MCP:** `developer_mode` (no arguments reads it; `enabled`,
-  `auto_off_hours` change it).
+- **MCP:** `call` with `debug_status` or `debug_set`.
 - **API:** `debug_status`, `debug_set {"enabled": true}`.
 
 It is the profile's setting (`[developer]` in the profile, `developer` in

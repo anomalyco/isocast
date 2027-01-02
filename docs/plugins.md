@@ -12,7 +12,10 @@ isocast plugin remove deck
 ```
 
 `--link` runs a plugin from its folder instead of a copy, for developing
-it. Agents use `add_plugin`, `list_plugins` and `remove_plugin`.
+it. Installing a newer version upgrades in place (without a new grant when
+permissions are equal or narrower, except VST2); the same or an older
+version needs `--force`. Only a person on the engine computer can add,
+inspect, enable, disable or remove plugins; MCP agents cannot.
 
 There are two tiers today.
 
@@ -41,7 +44,7 @@ autostart = true
 
 - It may call only the methods in `permissions.methods`; anything else is
   refused. Twenty-four methods can't be granted at all (defined in
-  `UNGRANTABLE` in `crates/isocast-protocol/src/plugin.rs`):
+  `UNGRANTABLE` in `blood/pkg/isocast/library/plugins.blood`):
   - **Plugins:** `plugin_add`, `plugin_set_enabled` (could install or enable
     plugins with broader grants) and `plugin_remove`.
   - **VST3 plugin windows:** `vst3_open_editor` and `vst3_close_editor`.
@@ -76,8 +79,15 @@ autostart = true
   unless granted, cannot open cameras or microphones, and cannot read
   recordings unless granted (below). Linux and Windows refuse a plugin with
   a `[process]` section; use a plugin without a process on those platforms.
+- `permissions.network` and `permissions.files` are supported (except for
+  VST2 plugins). File grants are read-only and bound to the canonical path
+  resolved at grant time, so access ends if the target moves or passes
+  through a symlink. Plugins need `permissions.network` to open HTTP/HTTPS
+  browser pages; local plugin browser pages work only on macOS, must live in
+  the plugin's own `code` or `data` folder, and have no network access
+  without a network grant.
 - If it exits five times in five minutes, it is turned off until you enable
-  it again.
+  it again (restarts back off up to 60 seconds).
 
 Example: [examples/plugins/deck](../examples/plugins/deck), a page on
 `127.0.0.1` with a button per scene plus Record, Marker and Split, in plain
@@ -205,10 +215,9 @@ know.
 
 ## WebAssembly audio filters
 
-A WebAssembly plugin adds audio filters that run inside the engine's mixer,
-next to the built-in ones. They are WebAssembly components (built for
-`wasm32-wasip2`) for the interface in [wit/plugin.wit](../wit/plugin.wit),
-run by Wasmtime.
+A WebAssembly plugin adds 48 kHz stereo audio filters that run inside the
+engine's built-in WebAssembly interpreter on macOS, Linux and Windows, next
+to the built-in ones (interface in [wit/plugin.wit](../wit/plugin.wit)).
 
 ```toml
 [[audio_filters]]
@@ -227,10 +236,15 @@ audio_filters = [{ kind = "gain/gain", gain_db = -6 }]
 ```
 
 A component gets nothing but the plugin interface: no files, network or
-clocks. Each call has a fixed budget of work and 64 MB of memory. A filter
-that crashes, loops or runs out of memory is bypassed for that block and
-restarted fresh, so the recording keeps every sample; after three failures
-in a minute it is turned off until its settings change.
+clocks. Up to 16 instances run at once; each is limited to 64 MiB of memory,
+5 million fuel and 50 ms per call. A filter that traps or exceeds its limit
+passes dry audio for that block; after three failures in 60 seconds it is
+turned off until reconfigured or reinstalled. A WebAssembly filter cannot
+share a source or sidechain key with a VST3 or VST2 filter and is turned off
+with a warning if it does. Native VST3 plugins are hosted separately via
+`isocast-vst3` on macOS, Linux and Windows (up to 16 active filters), and
+Linux also supports opt-in VST2 stereo effects whose SHA-256 matches both an
+explicit grant and `ISOCAST_VST2_SHA256`.
 
 Example: [examples/plugins/gain](../examples/plugins/gain), a gain and a
 sidechain ducker in Rust (`build.sh` rebuilds them; the built `.wasm` files

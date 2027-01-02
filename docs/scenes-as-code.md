@@ -1,5 +1,13 @@
 # Scenes as code and plugins (design)
 
+> **1.0 status:** Isocast 1.0 supports plain TOML/JSON setups edited through
+> `plan` and `apply`, layout, the live data store and data-bound text,
+> keyframe animations, masks, zoom-to-mouse, process plugins, WebAssembly
+> audio filters, and native VST3 effects (see [scenes.md](scenes.md) and
+> [plugins.md](plugins.md)). It does not ship a TSX compiler, live component
+> runtime, or custom WGSL `shader` filters and transitions. The rest of this
+> page is the original design.
+
 Status: design, 2026-10-13. Covers PLAN sections 5 (5.1–5.7) and 7
 (7.1–7.5). Slices 5.0 (compiled scenes), 5.1 (layout), 5.5a (data store,
 content items, bound text), 5.2a (keyframe animations) and 7.1 are built

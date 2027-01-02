@@ -1,0 +1,488 @@
+/// Per-solve memoized text measurement for CSS layout solving.
+///
+/// Rules enforced here:
+/// - Items that do not participate in layout (hidden items and subtrees,
+///   boxless items and subtrees, rect-only items, and `display: none`) are
+///   never shaped. Participating items keep the exact layout and wrap
+///   decisions of `measure_text_plan` / `measure_text_for_layout_files`.
+/// - Font families longer than `MAX_FONT_FAMILY_BYTES` (matching
+///   `typeset.Document.validate`) are rejected before keying or hashing and
+///   return the backend fallback metric without caching.
+/// - Identical `(style, wrap, text)` measurements within a solve are reused in
+///   a bounded FIFO cache keyed by SHA-256. Backend errors are never cached.
+/// - Named sources and `data`/`file`/`countdown` bindings are sanitized and
+///   hashed at most once per solve, retaining the sanitized string per binding
+///   (and per named literal source) for reuse on distinct-style cache misses.
+namespace isocastd_core
+
+priv const MAX_FONT_FAMILY_BYTES: u64 = 1024
+priv const MAX_TEXT_MEASURE_CACHE: u64 = 4096
+
+/// Bounded FIFO cache of successful raw `Typeset.measure` metrics.
+priv struct TextMeasureCache {
+    map: std.BTreeMap<str, (u32, u32, bool)> = std.BTreeMap.new<str, (u32, u32, bool)>(),
+    order: Vec<str> = [],
+    next_evict: u64 = 0,
+}
+
+priv fn tm_cache_get(cache: TextMeasureCache, key: str) -> Option<(u32, u32, bool)> {
+    cache.map.get_cloned(key)
+}
+
+priv fn tm_cache_put(mut cache: TextMeasureCache, key: str, width: u32, height: u32, truncated: bool) {
+    if cache.map.contains(key) {
+        let _ = cache.map.insert(key.clone(), (width, height, truncated))
+        return
+    }
+    if cache.order.len() < MAX_TEXT_MEASURE_CACHE {
+        cache.order.push(key.clone())
+    } else {
+        let slot = if cache.next_evict < cache.order.len() { cache.next_evict } else { 0u64 }
+        let old = cache.order[slot].clone()
+        let _ = cache.map.remove(old)
+        cache.order[slot] = key.clone()
+        cache.next_evict = if slot + 1 < MAX_TEXT_MEASURE_CACHE { slot + 1 } else { 0u64 }
+    }
+    let _ = cache.map.insert(key.clone(), (width, height, truncated))
+}
+
+@derive(Copy)
+priv struct LabelMeta {
+    label_empty: bool = true,
+    text_empty: bool = true,
+    text_digest: [u8; 32] = [0u8; 32],
+}
+
+/// Per-solve metadata for a named source (keeps `spec.text` empty, and clears
+/// `spec.font` when oversized, so large strings are not copied on cache hits).
+priv struct SourceTextMemo {
+    is_text: bool = false,
+    font_too_long: bool = false,
+    spec: TextSpec = TextSpec {},
+    label: LabelMeta = LabelMeta {},
+    text_key: str = "",
+}
+
+priv struct TextMeasureCtx {
+    cache: TextMeasureCache = TextMeasureCache {},
+    src_memo: std.BTreeMap<str, SourceTextMemo> = std.BTreeMap.new<str, SourceTextMemo>(),
+    binding_memo: std.BTreeMap<str, LabelMeta> = std.BTreeMap.new<str, LabelMeta>(),
+    clean_texts: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>(),
+}
+
+priv fn tm_push_u32_le(mut buf: Vec<u8>, v: u32) {
+    buf.push((v & 0xffu32).to_u8())
+    buf.push(((v >> 8) & 0xffu32).to_u8())
+    buf.push(((v >> 16) & 0xffu32).to_u8())
+    buf.push(((v >> 24) & 0xffu32).to_u8())
+}
+
+/// Caller must ensure `spec.font.len() <= MAX_FONT_FAMILY_BYTES`.
+priv fn text_measure_key(spec: TextSpec, font_sz: u32, line_px: u32,
+    no_wrap: bool, wrap_px: u32, text_digest: [u8; 32]) -> str {
+    let align_b: u8 = match spec.align { .Left => 0u8, .Center => 1u8, .Right => 2u8 }
+    let buf = Vec.with_capacity_u8(55 + spec.font.len())
+    tm_push_u32_le(mut buf, font_sz)
+    tm_push_u32_le(mut buf, line_px)
+    tm_push_u32_le(mut buf, spec.weight)
+    buf.push(if spec.italic { 1u8 } else { 0u8 })
+    buf.push(align_b)
+    buf.push(if no_wrap { 1u8 } else { 0u8 })
+    tm_push_u32_le(mut buf, if no_wrap { 0u32 } else { wrap_px })
+    tm_push_u32_le(mut buf, spec.font.len().to_u32())
+    buf.push_bytes(spec.font)
+    buf.push_bytes(text_digest)
+    std.enc.hex_32(std.crypto.sha256(buf.view_of()))
+}
+
+priv fn truncate_text_scalars(s: str) -> str {
+    if s.len() <= MAX_TEXT_CHARS { return s.clone() }
+    let total = 0u64
+    let i = 0u64
+    let n = s.len()
+    while i < n {
+        if total == MAX_TEXT_CHARS { return s[0..i].clone() }
+        let b = s.byte(i)
+        let step = if b < 0x80u8 { 1u64 }
+            else if (b & 0xe0u8) == 0xc0u8 { 2u64 }
+            else if (b & 0xf0u8) == 0xe0u8 { 3u64 }
+            else { 4u64 }
+        total += 1
+        i = std.num.min(n, i + step)
+    }
+    s.clone()
+}
+
+/// Same result as `sanitize_and_truncate_text(raw).0`, stopping as soon as
+/// `MAX_TEXT_CHARS` scalars are reached (layout does not need the total count).
+priv fn sanitize_text_for_measure(raw: str) -> str {
+    if raw.contains("\u{0000}") {
+        return truncate_text_scalars(raw.replace("\u{0000}", ""))
+    }
+    truncate_text_scalars(raw)
+}
+
+priv fn binding_memo_key(spec: TextSpec) -> str {
+    match spec.mode {
+        .Data => "d:${spec.data_key}",
+        .File => "f:${spec.file}",
+        .Countdown => "c:${spec.countdown_seconds}",
+        .Literal => "",
+    }
+}
+
+priv fn resolve_text_label(spec: TextSpec, values: std.json.Value, file_texts: std.BTreeMap<str, str>) -> str {
+    match spec.mode {
+        .Literal => spec.text.clone(),
+        .Data => data_store_text(values, spec.data_key),
+        .Countdown => countdown_text(spec.countdown_seconds.to_u64() * 1_000_000_000u64),
+        .File => file_texts.get_cloned(spec.file) ?? "",
+    }
+}
+
+/// Prepare `(meta, text_key, clean_text, has_text)` for `spec`, reusing
+/// `binding_memo` and `clean_texts` for `data`, `file`, and `countdown`
+/// bindings (and `clean_texts` for named literal sources) within the solve.
+priv fn prepare_text_label(mut tm: TextMeasureCtx, spec: TextSpec, font_too_long: bool,
+    literal_key: str, values: std.json.Value, file_texts: std.BTreeMap<str, str>)
+    -> (LabelMeta, str, str, bool) {
+    let bkey = binding_memo_key(spec)
+    if !bkey.is_empty() {
+        if tm.binding_memo.get_cloned(bkey) is .Some(hit) {
+            return (hit, bkey, "", false)
+        }
+    }
+    let raw = resolve_text_label(spec, values, file_texts)
+    if raw.is_empty() {
+        let empty = LabelMeta {}
+        if !bkey.is_empty() { let _ = tm.binding_memo.insert(bkey.clone(), empty) }
+        return (empty, bkey, "", true)
+    }
+    let clean = sanitize_text_for_measure(raw)
+    let text_empty = clean.is_empty()
+    let need_digest = !text_empty && (!font_too_long || !bkey.is_empty())
+    let digest: [u8; 32] = if need_digest { std.crypto.sha256(clean) } else { [0u8; 32] }
+    let meta = LabelMeta { label_empty: false, text_empty, text_digest: digest }
+    if !bkey.is_empty() {
+        let _ = tm.binding_memo.insert(bkey.clone(), meta)
+        if !text_empty {
+            let _ = tm.clean_texts.insert(bkey.clone(), clean.clone())
+        }
+        return (meta, bkey, clean, true)
+    }
+    if !literal_key.is_empty() && !text_empty && !font_too_long {
+        let _ = tm.clean_texts.insert(literal_key.clone(), clean.clone())
+    }
+    (meta, literal_key.clone(), clean, true)
+}
+
+priv fn shape_metrics_cached(mut tm: TextMeasureCtx, spec: TextSpec, font_too_long: bool,
+    font_sz: u32, line_px: u32, no_wrap: bool, wrap_px: u32, label: LabelMeta,
+    text_key: str, text: str, has_text: bool) -> (u32, u32, bool) needs { typeset.Typeset } {
+    let fallback_w = if no_wrap { 1u32 } else { wrap_px }
+    if font_too_long || spec.font.len() > MAX_FONT_FAMILY_BYTES {
+        return (fallback_w, line_px, false)
+    }
+    let key = text_measure_key(spec, font_sz, line_px, no_wrap, wrap_px, label.text_digest)
+    if tm_cache_get(tm.cache, key) is .Some(hit) { return hit }
+    let body = if has_text {
+        text.clone()
+    } else if !text_key.is_empty() {
+        tm.clean_texts.get_cloned(text_key) ?? ""
+    } else {
+        ""
+    }
+    let max_d = MAX_PICTURE_DIMENSION
+    let span = typeset.Span {
+        text: body, family: spec.font.clone(), size: font_sz,
+        weight: spec.weight, italic: spec.italic, color: spec.color,
+    }
+    let para = if no_wrap {
+        typeset.Paragraph {
+            spans: [span], no_wrap: true, exact_line_height: true,
+            line_height: line_px, horizontal: spec.align,
+        }
+    } else {
+        typeset.Paragraph {
+            spans: [span], wrap_width: wrap_px, no_wrap: false,
+            exact_line_height: true, line_height: line_px, horizontal: spec.align,
+        }
+    }
+    let mdoc = typeset.Document.single(max_d, max_d, para)
+    match try typeset.Typeset.measure(mdoc) {
+        .Ok(lay) if !lay.boxes.is_empty() => {
+            let m = lay.boxes[0]
+            tm_cache_put(mut tm.cache, key, m.width, m.height, m.truncated)
+            (m.width, m.height, m.truncated)
+        },
+        // Never cache backend errors or empty responses.
+        _ => (fallback_w, line_px, false),
+    }
+}
+
+/// Exact size logic of `measure_text_plan` (without building warning strings),
+/// routed through `shape_metrics_cached`.
+priv fn measure_plan_size_cached(mut tm: TextMeasureCtx, spec: TextSpec, font_too_long: bool,
+    wrap_override: Option<u32>, label: LabelMeta, text_key: str,
+    text: str, has_text: bool) -> (u32, u32) needs { typeset.Typeset } {
+    if spec.width is .Some(fw) && spec.height is .Some(fh) {
+        return (fw, fh)
+    }
+    let (surround_x, surround_y, _, _, _) = text_surround(spec)
+    let max_d = MAX_PICTURE_DIMENSION
+    let max_inner_w = if max_d > surround_x { max_d - surround_x } else { 1u32 }
+    let wrap_opt = if wrap_override.is_some() { wrap_override } else { spec.wrap_width }
+    if label.text_empty {
+        let base_w = if wrap_opt is .Some(ww) { std.num.min(ww, max_inner_w) + surround_x } else { std.num.max(1u32, surround_x) }
+        let w = std.num.clamp(base_w, 1u32, max_d)
+        let h = std.num.clamp(std.num.max(1u32, surround_y), 1u32, max_d)
+        return (w, h)
+    }
+    let (font_sz, line_px) = text_font_px(spec)
+    if wrap_opt is .Some(ww) {
+        let eff_wrap = std.num.min(ww, max_inner_w)
+        let (_, mh, trunc) = shape_metrics_cached(mut tm, spec, font_too_long, font_sz, line_px,
+            false, eff_wrap, label, text_key, text, has_text)
+        let nat_w = eff_wrap.to_u64() + surround_x.to_u64()
+        let nat_h = mh.to_u64() + surround_y.to_u64()
+        let w = std.num.clamp(nat_w, 1u64, max_d.to_u64()).to_u32()
+        let h = std.num.clamp(if trunc { max_d.to_u64() } else { nat_h }, 1u64, max_d.to_u64()).to_u32()
+        return (w, h)
+    }
+    let (mw, mh, trunc) = shape_metrics_cached(mut tm, spec, font_too_long, font_sz, line_px,
+        true, 0u32, label, text_key, text, has_text)
+    let nat_w = mw.to_u64() + surround_x.to_u64()
+    let nat_h = mh.to_u64() + surround_y.to_u64()
+    if nat_w > max_d.to_u64() {
+        let (wmw, wmh, wtrunc) = shape_metrics_cached(mut tm, spec, font_too_long, font_sz, line_px,
+            false, max_inner_w, label, text_key, text, has_text)
+        let inner_w = if spec.align is .Left { wmw } else { max_inner_w }
+        let w = std.num.clamp(inner_w.to_u64() + surround_x.to_u64(), 1u64, max_d.to_u64()).to_u32()
+        let new_h = wmh.to_u64() + surround_y.to_u64()
+        let clipped_h = wtrunc || new_h > max_d.to_u64()
+        let h = std.num.clamp(if clipped_h { max_d.to_u64() } else { new_h }, 1u64, max_d.to_u64()).to_u32()
+        return (w, h)
+    }
+    let w = std.num.clamp(nat_w, 1u64, max_d.to_u64()).to_u32()
+    let h = if trunc || nat_h > max_d.to_u64() { max_d } else { std.num.clamp(nat_h, 1u64, max_d.to_u64()).to_u32() }
+    (w, h)
+}
+
+/// Exact size and wrap decision of `measure_text_for_layout_files`.
+priv fn measure_prepared_text(mut tm: TextMeasureCtx, spec: TextSpec, font_too_long: bool,
+    label: LabelMeta, text_key: str, text: str, has_text: bool,
+    bound_w: f32) -> (f32, f32) needs { typeset.Typeset } {
+    if spec.width is .Some(fw) && spec.height is .Some(fh) {
+        return (fw.to_f32(), fh.to_f32())
+    }
+    if label.label_empty && !spec.has_background && spec.padding == 0 && spec.wrap_width.is_none() {
+        return (0.0f32, 0.0f32)
+    }
+    let (w, h) = measure_plan_size_cached(mut tm, spec, font_too_long, .None,
+        label, text_key, text, has_text)
+    if spec.wrap_width.is_none() && bound_w.is_finite() && bound_w > 0.0 && w.to_f32() > bound_w {
+        let (sx, _, _, _, _) = text_surround(spec)
+        let inner = (bound_w - sx.to_f32()).floor()
+        let ww = std.num.clamp(if inner < 1.0 { 1u32 } else { inner.to_u32() }, 1u32, MAX_PICTURE_DIMENSION)
+        let (_, wh) = measure_plan_size_cached(mut tm, spec, font_too_long, .Some(ww),
+            label, text_key, text, has_text)
+        return (bound_w, wh.to_f32())
+    }
+    (w.to_f32(), h.to_f32())
+}
+
+/// Measure a participating layout item if it is a text source or inline text
+/// content. Returns `(is_text, width, height)`.
+priv fn measure_text_item_cached(mut tm: TextMeasureCtx, sources: [std.json.Value],
+    src_id: str, raw: std.json.Value, values: std.json.Value,
+    file_texts: std.BTreeMap<str, str>, bound_w: f32) -> (bool, f32, f32) needs { typeset.Typeset } {
+    if !src_id.is_empty() {
+        if tm.src_memo.get_cloned(src_id) is .Some(memo) {
+            if !memo.is_text { return (false, 0.0f32, 0.0f32) }
+            let (w, h) = measure_prepared_text(mut tm, memo.spec, memo.font_too_long,
+                memo.label, memo.text_key, "", false, bound_w)
+            return (true, w, h)
+        }
+        if (sources.find_index { s => isocast.proto.text(s, "id", "") == src_id }) is .Some(si) {
+            let row = sources[si]
+            if isocast.proto.text(row, "kind", "") != "text" {
+                let _ = tm.src_memo.insert(src_id.clone(), SourceTextMemo { is_text: false })
+                return (false, 0.0f32, 0.0f32)
+            }
+            let spec = parse_text_spec(row, true)
+            let font_too_long = spec.font.len() > MAX_FONT_FAMILY_BYTES
+            if font_too_long { spec.font = "" }
+            if spec.width is .Some(fw) && spec.height is .Some(fh) {
+                let slim = spec.clone()
+                slim.text = ""
+                let _ = tm.src_memo.insert(src_id.clone(), SourceTextMemo {
+                    is_text: true, font_too_long, spec: slim,
+                })
+                return (true, fw.to_f32(), fh.to_f32())
+            }
+            let lit_key = if spec.mode is .Literal { "s:$src_id" } else { "" }
+            let (lm, tkey, clean, has_text) = prepare_text_label(mut tm, spec, font_too_long, lit_key, values, file_texts)
+            let slim = spec.clone()
+            slim.text = ""
+            let _ = tm.src_memo.insert(src_id.clone(), SourceTextMemo {
+                is_text: true, font_too_long, spec: slim, label: lm, text_key: tkey.clone(),
+            })
+            let (w, h) = measure_prepared_text(mut tm, spec, font_too_long, lm,
+                tkey, clean, has_text, bound_w)
+            return (true, w, h)
+        }
+    }
+    let content = isocast.proto.get(raw, "content")
+    if !content.is_object() || isocast.proto.text(content, "kind", "") != "text" {
+        return (false, 0.0f32, 0.0f32)
+    }
+    let spec = parse_text_spec(content, true)
+    let font_too_long = spec.font.len() > MAX_FONT_FAMILY_BYTES
+    if font_too_long { spec.font = "" }
+    if spec.width is .Some(fw) && spec.height is .Some(fh) {
+        return (true, fw.to_f32(), fh.to_f32())
+    }
+    let (lm, tkey, clean, has_text) = prepare_text_label(mut tm, spec, font_too_long, "", values, file_texts)
+    let (w, h) = measure_prepared_text(mut tm, spec, font_too_long, lm,
+        tkey, clean, has_text, bound_w)
+    (true, w, h)
+}
+
+@derive(Copy)
+priv struct MeasureCounter { calls: u64 = 0, fail_next: bool = false, wide_wrap: bool = false }
+
+priv layer CountingTypeset(st: std.sync.Shared<std.sync.Mutex<MeasureCounter>>): typeset.Typeset {
+    fn measure(document: typeset.Document) -> typeset.Layout fails { typeset.Error } {
+        let (should_fail, wide_wrap) = st.with_mutex { mut c =>
+            c.calls += 1
+            let f = c.fail_next
+            c.fail_next = false
+            (f, c.wide_wrap)
+        }
+        if should_fail { fail .Backend }
+        if wide_wrap && !document.boxes.is_empty() {
+            if document.boxes[0].no_wrap {
+                return typeset.Layout {
+                    boxes: [typeset.Metrics { width: 9054, height: 640, lines: 1, truncated: false }],
+                    slots: [],
+                }
+            }
+            return typeset.Layout {
+                boxes: [typeset.Metrics { width: 4444, height: 1280, lines: 2, truncated: false }],
+                slots: [],
+            }
+        }
+        provide { typeset.Typeset.Sim } { typeset.Typeset.measure(document)? }
+    }
+    fn rasterize(document: typeset.Document) -> typeset.Bitmap fails { typeset.Error } {
+        provide { typeset.Typeset.Sim } { typeset.Typeset.rasterize(document)? }
+    }
+    fn register_font(_bytes: [u8]) -> typeset.Font fails { typeset.Error } { fail .Disabled }
+    fn unregister_font(_font: typeset.Font) fails { typeset.Error } { fail .Disabled }
+    fn list_fonts() -> Vec<str> fails { typeset.Error } { [] }
+}
+
+test "layout text measurement skips hidden items, memoizes bindings, preserves wrap, and evicts hidden off-air cache" {
+    let st = std.sync.Shared.new_mutex(MeasureCounter {})
+    defer std.sync.Shared.release_mutex(move st)
+    provide { CountingTypeset(st) } {
+        let canvas = isocast.proto.Canvas {
+            id: "main", width: 320, height: 180, fps: 30,
+            color: .Null, bit_depth: 8, background: .Null, recording: .Null, stream: .Null,
+        }
+        let big_font = "F".repeat(MAX_FONT_FAMILY_BYTES + 1)
+        let sources = isocast.proto.items(std.json.Value.parse(
+            "[{\"id\":\"t1\",\"kind\":\"text\",\"text\":\"hello world from layout\",\"size\":24},{\"id\":\"tpad\",\"kind\":\"text\",\"data\":\"missing\",\"size\":20,\"padding\":24},{\"id\":\"tbigf\",\"kind\":\"text\",\"text\":\"abc\",\"size\":20,\"font\":\"$big_font\"}]"
+        )?)
+        let empty_files = std.BTreeMap.new<str, str>()
+
+        // 1. Hidden, hidden-subtree, boxless, and rect-only items issue 0 calls.
+        let skip_sc = std.json.Value.parse(r##"{
+            "id":"skip","layout":{"display":"flex"},
+            "items":[
+                {"id":"a","source":"t1","layout":{},"visible":false},
+                {"id":"b","layout":{"display":"flex"},"visible":false,"children":[
+                    {"id":"b1","source":"t1","layout":{},"visible":true}
+                ]},
+                {"id":"c","source":"t1"},
+                {"id":"d","source":"t1","rect":{"x":0,"y":0,"width":100,"height":40}}
+            ]
+        }"##)?
+        let r_skip = solve_static_layout_sized(skip_sc, "skip", canvas, sources.view_of(), .Null, empty_files, false, PicSizes {})
+        assert r_skip.ok && (st.with_mutex { c => c.calls }) == 0
+
+        // 2. Repeated identical visible placements reuse cache and binding memo;
+        //    distinct-font misses reuse the retained sanitized binding string.
+        let vals = std.json.Value.parse(r#"{"k":"hello world from layout","nul":"X\u0000\u0000\u0000"}"#)?
+        let rep_sc = std.json.Value.parse(r##"{
+            "id":"rep","layout":{"display":"flex","direction":"column"},
+            "items":[
+                {"id":"r0","source":"t1","layout":{}},
+                {"id":"r1","source":"t1","layout":{}},
+                {"id":"r2","layout":{},"content":{"kind":"text","text":"hello world from layout","size":24}},
+                {"id":"r3","layout":{},"content":{"kind":"text","data":"k","size":24}},
+                {"id":"r4","layout":{},"content":{"kind":"text","data":"k","size":24}}
+            ]
+        }"##)?
+        let tm_rep = TextMeasureCtx {}
+        let r_rep = solve_static_layout_cached(rep_sc, "rep", canvas, sources.view_of(), vals, empty_files, false, PicSizes {}, mut tm_rep)
+        let calls_rep = st.with_mutex { c => c.calls }
+        assert r_rep.ok && calls_rep >= 1 && calls_rep <= 2 && tm_rep.binding_memo.len() == 1
+        let nul_a = std.json.Value.parse(r#"{"content":{"kind":"text","data":"nul","size":24,"font":"FontA"}}"#)?
+        let nul_b = std.json.Value.parse(r#"{"content":{"kind":"text","data":"nul","size":24,"font":"FontB"}}"#)?
+        let (_, na_w, _) = measure_text_item_cached(mut tm_rep, sources.view_of(), "", nul_a, vals, empty_files, 320.0f32)
+        assert (tm_rep.clean_texts.get_cloned("d:nul") ?? "") == "X"
+        let (_, nb_w, _) = measure_text_item_cached(mut tm_rep, sources.view_of(), "", nul_b, .Null, empty_files, 320.0f32)
+        assert na_w > 0.0f32 && nb_w == na_w
+
+        // 3. Backend errors are not cached; subsequent call re-measures and caches.
+        st.with_mutex { mut c => c.calls = 0; c.fail_next = true }
+        let tm_err = TextMeasureCtx {}
+        let _ = measure_text_item_cached(mut tm_err, sources.view_of(), "t1", .Null, .Null, empty_files, 320.0f32)
+        assert tm_err.cache.map.is_empty() && (st.with_mutex { c => c.calls }) == 1
+        let (_, ok_w, _) = measure_text_item_cached(mut tm_err, sources.view_of(), "t1", .Null, .Null, empty_files, 320.0f32)
+        let after_ok = st.with_mutex { c => c.calls }
+        assert ok_w > 1.0f32 && !tm_err.cache.map.is_empty() && after_ok >= 2 && after_ok <= 3
+        let _ = measure_text_item_cached(mut tm_err, sources.view_of(), "t1", .Null, .Null, empty_files, 320.0f32)
+        assert (st.with_mutex { c => c.calls }) == after_ok
+
+        // 4. Oversized font family returns fallback without calling Typeset.measure or caching.
+        st.with_mutex { mut c => c.calls = 0 }
+        let tm_bf = TextMeasureCtx {}
+        let (bf_is, bf_w, _) = measure_text_item_cached(mut tm_bf, sources.view_of(), "tbigf", .Null, .Null, empty_files, 320.0f32)
+        assert bf_is && bf_w == 1.0f32 && (st.with_mutex { c => c.calls }) == 0 && tm_bf.cache.map.is_empty()
+
+        // 5. Exact wrap parity: left-aligned >8192 px wrapping to 4444 px stays 4444 under bound_w=5120;
+        //    empty padded label (48 px) clamps to bound_w=32.
+        st.with_mutex { mut c => c.calls = 0; c.wide_wrap = true }
+        let tm_ww = TextMeasureCtx {}
+        let (_, ww_w, ww_h) = measure_text_item_cached(mut tm_ww, sources.view_of(), "t1", .Null, .Null, empty_files, 5120.0f32)
+        let (ref_w, ref_h) = measure_text_for_layout_files(sources[0], .Null, empty_files, 5120.0f32)
+        assert ww_w == 4444.0f32 && ww_w == ref_w && ww_h == ref_h
+        st.with_mutex { mut c => c.calls = 0; c.wide_wrap = false }
+        let (_, pw, ph) = measure_text_item_cached(mut tm_ww, sources.view_of(), "tpad", .Null, .Null, empty_files, 32.0f32)
+        let (rpw, rph) = measure_text_for_layout_files(sources[1], .Null, empty_files, 32.0f32)
+        assert pw == 32.0f32 && pw == rpw && ph == rph
+
+        // 6. Hiding an off-air scene's inline text evicts its cached needs so
+        //    restoring visibility after a data change recomputes them.
+        let vis_sc = std.json.Value.parse(r##"{
+            "id":"off","layout":{"display":"flex","direction":"column"},
+            "items":[{"id":"lbl","layout":{},"content":{"kind":"text","data":"k","size":20}}]
+        }"##)?
+        let hid_sc = std.json.Value.parse(r##"{
+            "id":"off","layout":{"display":"flex","direction":"column"},
+            "items":[{"id":"lbl","layout":{},"visible":false,"content":{"kind":"text","data":"k","size":20}}]
+        }"##)?
+        let off_cache: Vec<CachedSceneLayoutNeeds> = []
+        let tm_off = TextMeasureCtx {}
+        let n0 = cached_off_air_layout_needs(mut off_cache, vis_sc, canvas, sources.view_of(), .Null, empty_files, mut tm_off)
+        assert n0.is_empty() && off_cache.len() == 1
+        assert !items_have_layout_inline_text(isocast.proto.get(hid_sc, "items"), 0)
+        evict_off_air_layout_needs(mut off_cache, "off")
+        assert off_cache.is_empty()
+        let tm_off2 = TextMeasureCtx {}
+        let n1 = cached_off_air_layout_needs(mut off_cache, vis_sc, canvas, sources.view_of(), vals, empty_files, mut tm_off2)
+        assert n1.len() == 1
+    }
+}

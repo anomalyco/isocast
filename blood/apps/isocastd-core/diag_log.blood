@@ -479,7 +479,8 @@ priv fn abbreviate_home(text: str, home: str) -> str {
     text.replace(trimmed, "~")
 }
 
-priv fn sanitize_log_value(v: std.json.Value, rs: ReportSecrets, home: str, depth: u64) -> std.json.Value {
+priv fn sanitize_log_value(v: std.json.Value, ma: redact.SeedMatcher, mb: redact.SeedMatcher, mut quota: redact.VerifyQuota, home: str, depth: u64) -> std.json.Value {
+    if quota.exhausted() { return isocast.proto.string("[redacted]") }
     if depth > 12 { return isocast.proto.string("[nested value omitted]") }
     if v is .Object { keys, values } {
         let out = std.json.object()
@@ -506,8 +507,15 @@ priv fn sanitize_log_value(v: std.json.Value, rs: ReportSecrets, home: str, dept
             if low is "serial" | "serial_number" | "serialnumber" | "hardware_serial" | "window_title" | "windows" | "hidden_apps" {
                 continue
             }
-            let clean_k = redact_urls(scrub_with_report_secrets(rs, k))
-            out.push(clean_k, sanitize_log_value(child, rs, home, depth + 1))
+            let clean_k = redact_urls(scrub_with_pair_quota(ma, mb, k, mut quota))
+            if is_report_url_key(low) {
+                out.push(clean_k, sanitize_log_url_value(low, isocast.proto.text(v, "kind", ""), child, ma, mb, mut quota, home, depth + 1))
+            } else if is_report_diff_value_key(low) && !report_diff_url_field(isocast.proto.text(v, "path", "")).is_empty() {
+                let dkey = report_diff_url_field(isocast.proto.text(v, "path", ""))
+                out.push(clean_k, sanitize_log_url_value(dkey, "", child, ma, mb, mut quota, home, depth + 1))
+            } else {
+                out.push(clean_k, sanitize_log_value(child, ma, mb, mut quota, home, depth + 1))
+            }
         }
         return out.finish()
     }
@@ -516,13 +524,13 @@ priv fn sanitize_log_value(v: std.json.Value, rs: ReportSecrets, home: str, dept
         let items = isocast.proto.items(v)
         let n = std.num.min(128u64, items.len())
         for i in 0..n {
-            rows.push(sanitize_log_value(items[i], rs, home, depth + 1))
+            rows.push(sanitize_log_value(items[i], ma, mb, mut quota, home, depth + 1))
         }
         return isocast.proto.array(rows)
     }
     if v.as_str() is .Some(text) {
         let capped = if text.len() > 2048 { take_chars(text, 1024) } else { text.clone() }
-        let cleaned = abbreviate_home(redact_urls(scrub_with_report_secrets(rs, capped)), home)
+        let cleaned = abbreviate_home(redact_urls(scrub_with_pair_quota(ma, mb, capped, mut quota)), home)
         return isocast.proto.string(cleaned)
     }
     v.clone()
@@ -642,14 +650,16 @@ priv fn abbreviate_value_home(v: std.json.Value, home: str, depth: u64) -> std.j
 
 priv fn encode_log_line(
     launch: str, pid: u64, now_ms: u64, level: str, component: str,
-    message_in: str, fields_in: std.json.Value, rs: ReportSecrets, home: str,
-    account_home: str,
+    message_in: str, fields_in: std.json.Value,
+    ma: redact.SeedMatcher, mb: redact.SeedMatcher, literal_mask: bool,
+    home: str, account_home: str,
 ) -> str {
     let raw_msg = if message_in.len() > LOG_MAX_MESSAGE_BYTES {
         "${take_chars(message_in, 8000)} [message truncated at 8000 characters]"
     } else { message_in.clone() }
-    let fields0 = sanitize_log_value(fields_in, rs, home, 0)
-    let msg0 = abbreviate_home(redact_urls(scrub_with_report_secrets(rs, raw_msg)), home)
+    let quota = redact.VerifyQuota.new()
+    let fields0 = sanitize_log_value(fields_in, ma, mb, mut quota, home, 0)
+    let msg0 = abbreviate_home(redact_urls(scrub_with_pair_quota(ma, mb, raw_msg, mut quota)), home)
     let (fields, msg) = if !account_home.is_empty() && account_home != home {
         (abbreviate_value_home(fields0, account_home, 0), abbreviate_home(msg0, account_home))
     } else { (fields0, msg0) }
@@ -691,7 +701,7 @@ priv fn encode_log_line(
             ("fields", compact_fields),
         ]).encode()
     }
-    if contains_any_report_secret(rs, line) {
+    if quota.exhausted() || contains_any_pair_quota(ma, mb, literal_mask, line, mut quota) {
         line = isocast.proto.object([
             ("time", isocast.proto.string(ts)),
             ("level", isocast.proto.string(level)),
@@ -727,10 +737,13 @@ priv fn diag_emit_at(mut s: Server, now_ms: u64, developer: bool, level: str, co
         s.diag.dropped = s.diag.dropped.saturating_add(1)
         return
     }
-    let rs = ReportSecrets {}
-    defer wipe_report_secrets(mut rs)
-    collect_live_secrets(s, mut rs)
-    let line = encode_log_line(s.diag.launch, s.diag.pid, now_ms, level, component, message, fields, rs, s.cfg.home, s.cfg.account_home)
+    ensure_pins_matcher(mut s.pins)
+    let extra = ReportSecrets {}
+    defer wipe_report_secrets(mut extra)
+    collect_non_pin_live_secrets(s, mut extra)
+    prepare_report_secrets(mut extra)
+    let lit = s.pins.matcher_literal_mask || extra.literal_mask
+    let line = encode_log_line(s.diag.launch, s.diag.pid, now_ms, level, component, message, fields, s.pins.matcher, extra.matcher, lit, s.cfg.home, s.cfg.account_home)
     diag_push(mut s, .Record { developer: to_dev, error: level == "error", line })
 }
 

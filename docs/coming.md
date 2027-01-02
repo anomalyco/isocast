@@ -10,15 +10,13 @@ be on the API, the CLI and MCP, as well as in the app.
   camera DLLs until the installer is signed.
 - **Linux automatic updates.** Today a Linux update is a manual install of
   the newer `.deb`.
-- **Linux VA-API encoding** for AMD and Intel GPUs. Today Linux hardware
-  encoding supports NVENC H.264, with OpenH264 as the software fallback.
 - **Faster.** More rounds of [benchmarks against OBS](benchmarks.md) and
   the fixes they point to.
 - **More remote control.** Live video and sound for remote monitors (today the
   desktop app shows remote engines as stills at up to 5 fps, without sound),
   and a choice of where its sound plays.
-- **Follow-ups** for canvases (a separate audio mix per canvas, importing
-  OBS 31 canvases), masks and automatic quality.
+- **Follow-ups** for canvases (importing OBS 31 canvases), masks and
+  automatic quality.
 
 ## Ideas
 
@@ -28,9 +26,11 @@ be on the API, the CLI and MCP, as well as in the app.
   Stream Deck works through obs-websocket community plugins).
 - [Scenes as code](scenes-as-code.md): keyframes, shaders, TSX and live
   data; plugin-packaged WGSL shader filters and WebAssembly sources for
-  [plugins](plugins.md) (standalone `kind = "shader"` filters already ship).
-- Later: SRT and WHIP streaming, NDI, Syphon, Audio Unit plugins.
+  [plugins](plugins.md) (custom WGSL `shader` filters and transitions are not
+  supported in the Blood engine; adding them is refused and saved setups warn).
+- Later: NDI, Syphon, Audio Unit plugins (SRT, WHIP, RTMP and RTSP inputs and SRT output already ship in the Blood engine).
 
+In 1.0.0: the Blood engine and app across macOS 14.4+, Linux and Windows x64, network inputs and phone streaming (WHIP, SRT/SRTLA2, RTMP, RTSP) with failover, live slides and projection, the engine-backed advisor, per-canvas audio mixes, and multi-channel chat with pinning.
 In 0.0.19: native VST3 audio effects with sidechain routing, lighter macOS 14.4+ companion helpers, camera and preview controls, and Linux capture fixes.
 In 0.0.18: quieter recording alerts and logs, OBS imports by display name, and a portable Windows zip.
 In 0.0.17: steadier frames on a busy Mac, a smaller and lighter Mac app, and early Twitch chat reading.
