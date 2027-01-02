@@ -32,12 +32,40 @@ priv fn feed_session(job: FeedJob) -> FeedSession fails { Fault } {
     FeedSession { job: job.clone(), tx: ipc.Outbox.new(8192) ?? fail fault("chat send queue") }
 }
 
-// Losing even one moderation event invalidates a feed. On saturation
-// disconnect and resynchronize; never silently drop individual messages.
-priv fn feed_emit(bus: Outbound, wake: reactor.Waker, serial: u64, move item: FeedItem)
-    needs { reactor.Reactor } fails { Fault } {
-    if bus.events.try_send(FeedUpdate { serial, item }).is_err() { fail fault("chat receive queue full") }
-    reactor.Reactor.signal(wake) ?? ()
+priv const FEED_EMIT_WAIT_TICKS: u64 = mediatime.TICKS_PER_SEC * 2
+priv const FEED_EMIT_STEP_TICKS: u64 = mediatime.TICKS_PER_SEC / 1000
+
+// Losing even one moderation event invalidates a feed. When the bounded queue
+// fills during a burst, wake the control loop and apply bounded backpressure on
+// the worker so room_step can drain within its per-turn budget; disconnect only
+// when cancelled, closed, or still full past the deadline. Never silently drop
+// individual messages.
+priv fn feed_emit(bus: Outbound, wake: reactor.Waker, job: FeedJob, move item: FeedItem)
+    needs { Host, reactor.Reactor } fails { Fault } {
+    let msg = FeedUpdate { serial: job.serial, item }
+    let deadline = 0u64
+    loop {
+        match bus.events.try_send(move msg) {
+            .Ok(()) => {
+                reactor.Reactor.signal(wake) ?? ()
+                return
+            },
+            .Err(.Closed { .. }) => fail fault("chat receive queue closed"),
+            .Err(.Full { item: back }) => {
+                msg = move back
+                reactor.Reactor.signal(wake) ?? ()
+                if web_cancelled(bus, job) || bus.events.is_closed() {
+                    fail fault("chat cancelled")
+                }
+                let now = Host.now_ticks()
+                if deadline == 0 { deadline = now.saturating_add(FEED_EMIT_WAIT_TICKS) }
+                if now >= deadline { fail fault("chat receive queue full") }
+                if !Host.sleep_until(std.num.min(deadline, now.saturating_add(FEED_EMIT_STEP_TICKS))) {
+                    fail fault("chat receive queue full")
+                }
+            },
+        }
+    }
 }
 
 priv fn feed_mask() -> [u8; 4] needs { Host } {
@@ -95,9 +123,9 @@ priv fn feed_tick(mut feed: FeedSession, now: u64) needs { Host } fails { Fault 
     }
 }
 
-priv fn feed_join(mut feed: FeedSession, bus: Outbound, wake: reactor.Waker) needs { reactor.Reactor } fails { Fault } {
+priv fn feed_join(mut feed: FeedSession, bus: Outbound, wake: reactor.Waker) needs { Host, reactor.Reactor } fails { Fault } {
     if !feed.joined {
-        feed_emit(bus, wake, feed.job.serial, .Joined)?
+        feed_emit(bus, wake, feed.job, .Joined)?
         feed.joined = true
     }
 }
@@ -121,7 +149,7 @@ priv fn feed_irc(mut feed: FeedSession, text: str, bus: Outbound, wake: reactor.
                 },
                 .Event(event) => {
                     if feed.joined && event.header().channel.to_owned().ascii_lower_str() == feed.job.channel {
-                        feed_emit(bus, wake, feed.job.serial, .Row(event))?
+                        feed_emit(bus, wake, feed.job, .Row(event))?
                     }
                 },
                 .Gap | .Reconnect => { feed_close(mut feed, 1000, "")?; return },
@@ -137,7 +165,7 @@ priv fn feed_page(mut feed: FeedSession, data: [u8], bus: Outbound, wake: reacto
     needs { Host, reactor.Reactor } fails { Fault } {
     let page = chat.youtube.parse_live_chat_response(data, feed.job.channel, Host.wall()) ?? fail fault("invalid live chat response")
     feed_join(mut feed, bus, wake)?
-    for row in page.events { feed_emit(bus, wake, feed.job.serial, .Row(row.clone()))? }
+    for row in page.events { feed_emit(bus, wake, feed.job, .Row(row.clone()))? }
     if feed.accept.is_empty() { feed.end = .Page { cursor: page.next_page_token.clone(), interval: page.poll_interval_ms } }
 }
 
@@ -150,7 +178,7 @@ priv fn feed_text(mut feed: FeedSession, text: str, bus: Outbound, wake: reactor
             .Subscribed => feed_join(mut feed, bus, wake)?,
             .Event(event) => {
                 feed_join(mut feed, bus, wake)?
-                feed_emit(bus, wake, feed.job.serial, .Row(event))?
+                feed_emit(bus, wake, feed.job, .Row(event))?
             },
             _ => {},
         }
@@ -162,7 +190,7 @@ priv fn feed_text(mut feed: FeedSession, text: str, bus: Outbound, wake: reactor
         .Notification(event) => {
             if event.header().channel.to_owned().ascii_lower_str() != feed.job.channel { return }
             feed_join(mut feed, bus, wake)?
-            feed_emit(bus, wake, feed.job.serial, .Row(event))?
+            feed_emit(bus, wake, feed.job, .Row(event))?
         },
         .Welcome { .. } => {},
         .Revocation { .. } => { feed.end = .Denied("Renew Twitch chat access"); feed_close(mut feed, 1000, "")? },
@@ -323,5 +351,34 @@ test "upgrade requires a matching accept, Upgrade and Connection, no extensions"
         head.replace("WebSocket", "http"), "${head}Sec-WebSocket-Accept: abc\r\n", "${head}Sec-WebSocket-Extensions: deflate\r\n"] {
         let reply = WebResponse { limit: 0 }
         assert (try web_head(mut reply, "${h}\r\n", "abc")).is_err()
+    }
+}
+
+test "feed_emit preserves queue bound and reports full, cancelled and closed without dropping" {
+    let bus = outbound()
+    defer free_outbound(move bus)
+    let pipes: [FeedPipe] = bus.feeds.view_of()
+    pipes[0].live.store(7, .Release)
+    let job = FeedJob { serial: 7, slot: 0 }
+    provide { Host.Disabled, reactor.Reactor.Sim(reactor.Faults {}) } {
+        let io = reactor.Reactor.open(reactor.Config { max_conns: 2 })?
+        defer reactor.Reactor.close(move io)
+        let wake = io.waker()
+        for _ in 0u64..256 {
+            feed_emit(bus, wake, job, .Joined)?
+        }
+        assert bus.events.len() == 256
+        let full = try feed_emit(bus, wake, job, .Joined)
+        assert full is .Err(e) && e.message == "chat receive queue full"
+        pipes[0].live.store(0, .Release)
+        let cancelled = try feed_emit(bus, wake, job, .Joined)
+        assert cancelled is .Err(ce) && ce.message == "chat cancelled"
+        pipes[0].live.store(7, .Release)
+        assert bus.events.try_recv().is_ok()
+        feed_emit(bus, wake, job, .Unconfirmed)?
+        assert bus.events.len() == 256
+        bus.events.close()
+        let closed = try feed_emit(bus, wake, job, .Joined)
+        assert closed is .Err(ke) && ke.message == "chat receive queue closed"
     }
 }

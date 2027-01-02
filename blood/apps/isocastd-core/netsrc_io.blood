@@ -25,7 +25,7 @@ priv fn is_netsrc_kind(kind: str) -> bool { isocast.proto.is_netsrc_kind(kind) }
 priv fn netsrc_allow_hevc(os: str) -> bool { os == "macos" || os == "windows" }
 
 priv struct NetSrcDnsBus {
-    jobs: std.sync.Channel<(u64, str)> = std.sync.Channel.new<(u64, str)>(8),
+    jobs: std.sync.Channel<(u64, str, u64)> = std.sync.Channel.new<(u64, str, u64)>(8),
     results: std.sync.Channel<(u64, Option<str>)> = std.sync.Channel.new<(u64, Option<str>)>(16),
 }
 
@@ -45,9 +45,11 @@ priv fn netsrc_resolve_one(host: str) -> Option<str> needs { std.sys.Dns } {
     .None
 }
 
-priv fn netsrc_dns_worker(bus: NetSrcDnsBus, wake: reactor.Waker) needs { std.sys.Dns, reactor.Reactor } {
+priv fn netsrc_dns_worker(bus: NetSrcDnsBus, wake: reactor.Waker) needs { Host, std.sys.Dns, reactor.Reactor } {
     while (try bus.jobs.recv()) is .Ok(job) {
-        let _ = bus.results.try_send((job.0, netsrc_resolve_one(job.1)))
+        if bus.jobs.is_closed() { return }
+        let answer: Option<str> = if netsrc_now_ms() >= job.2 { .None } else { netsrc_resolve_one(job.1) }
+        let _ = bus.results.try_send((job.0, answer))
         reactor.Reactor.signal(wake) ?? ()
     }
 }
@@ -723,7 +725,7 @@ priv fn netsrc_start_slot(mut s: Server, i: u64, mut io: reactor.Loop, mut tls: 
     }
     s.netsrc.dns_seq += 1
     let serial = s.netsrc.dns_seq
-    if dns.jobs.try_send((serial, host.clone())).is_err() {
+    if dns.jobs.try_send((serial, host.clone(), now_ms.saturating_add(NETSRC_CONNECT_TIMEOUT_MS))).is_err() {
         netsrc_schedule_retry(mut s.netsrc.slots[i], now_ms, "DNS resolver busy")
         return
     }
@@ -1210,23 +1212,8 @@ priv fn netsrc_pump(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>
         }
     }
 
-    // Drain completed off-loop DNS lookups.
-    while dns.results.try_recv() is .Ok((serial, answer)) {
-        for i in 0u64..NETSRC_SLOTS {
-            if s.netsrc.slots[i].dns_serial != serial || serial == 0 { continue }
-            let host = s.netsrc.slots[i].dns_host.clone()
-            let port = s.netsrc.slots[i].dns_port
-            let secure = s.netsrc.slots[i].dns_secure
-            s.netsrc.slots[i].dns_serial = 0
-            s.netsrc.slots[i].dns_host = ""
-            if answer is .Some(ip_str) {
-                netsrc_begin_tcp(mut s.netsrc, i, mut io, mut tls, ip_str, host, port, secure, now_ms)
-            } else {
-                netsrc_schedule_retry(mut s.netsrc.slots[i], now_ms, "host lookup failed")
-            }
-        }
-    }
-
+    // Reconcile stopped or changed slots before draining DNS results so stale
+    // answers never open a connection for a previous binding.
     let specs = netsrc_enabled_specs(s.book.collection, s.ctl.setup, s.netsrc)
     for i in 0u64..NETSRC_SLOTS {
         let want = run_ok && !specs[i].id.is_empty() && (!snap_only || netsrc_snap_wants(s, specs[i].id))
@@ -1249,6 +1236,34 @@ priv fn netsrc_pump(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>
             s.netsrc.slots[i].spec = specs[i].clone()
             s.netsrc.slots[i].state = "idle"
         }
+    }
+
+    // Drain completed off-loop DNS lookups.
+    while dns.results.try_recv() is .Ok((serial, answer)) {
+        for i in 0u64..NETSRC_SLOTS {
+            if !s.netsrc.slots[i].active || s.netsrc.slots[i].dns_serial != serial || serial == 0 { continue }
+            let host = s.netsrc.slots[i].dns_host.clone()
+            let port = s.netsrc.slots[i].dns_port
+            let secure = s.netsrc.slots[i].dns_secure
+            s.netsrc.slots[i].dns_serial = 0
+            s.netsrc.slots[i].dns_host = ""
+            if covered {
+                s.netsrc.slots[i].state = "idle"
+            } else if answer is .Some(ip_str) {
+                netsrc_begin_tcp(mut s.netsrc, i, mut io, mut tls, ip_str, host, port, secure, now_ms)
+            } else {
+                let sid = s.netsrc.slots[i].spec.id.clone()
+                diag_emit(mut s, "warn", "capture", "network source host lookup failed", isocast.proto.object([
+                    ("source", isocast.proto.string(if is_safe_ident(sid, 64) { sid } else { "[source]" })),
+                    ("error_message", isocast.proto.string("host lookup failed")),
+                ]))
+                netsrc_schedule_retry(mut s.netsrc.slots[i], now_ms, "host lookup failed")
+            }
+        }
+    }
+
+    for i in 0u64..NETSRC_SLOTS {
+        if !s.netsrc.slots[i].active { continue }
         if s.netsrc.slots[i].dns_serial != 0 {
             if now_ms.saturating_sub(s.netsrc.slots[i].started_ms) >= NETSRC_CONNECT_TIMEOUT_MS {
                 s.netsrc.slots[i].dns_serial = 0
