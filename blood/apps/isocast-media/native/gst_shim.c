@@ -205,16 +205,16 @@ bool isom_gst_has_decoder(const uint8_t *caps_bytes, size_t caps_len) {
     return found;
 }
 
-int32_t isom_gst_decoders_for(const uint8_t *caps_bytes, size_t caps_len,
-                              uint8_t *out, size_t out_cap) {
+static int32_t factories_for(GstElementFactoryListType kind,
+                             const uint8_t *caps_bytes, size_t caps_len,
+                             uint8_t *out, size_t out_cap) {
     if (g_init_state != 1 || !out || out_cap == 0) return 0;
     char *cs = dup_cstr(caps_bytes, caps_len);
     if (!cs) return 0;
     GstCaps *caps = gst_caps_from_string(cs);
     free(cs);
     if (!caps) return 0;
-    GList *list = gst_element_factory_list_get_elements(
-        GST_ELEMENT_FACTORY_TYPE_DECODER, GST_RANK_MARGINAL);
+    GList *list = gst_element_factory_list_get_elements(kind, GST_RANK_MARGINAL);
     size_t pos = 0;
     bool first = true;
     for (GList *it = list; it; it = it->next) {
@@ -240,6 +240,16 @@ int32_t isom_gst_decoders_for(const uint8_t *caps_bytes, size_t caps_len,
     gst_plugin_feature_list_free(list);
     gst_caps_unref(caps);
     return (int32_t)pos;
+}
+
+int32_t isom_gst_decoders_for(const uint8_t *caps_bytes, size_t caps_len,
+                              uint8_t *out, size_t out_cap) {
+    return factories_for(GST_ELEMENT_FACTORY_TYPE_DECODER, caps_bytes, caps_len, out, out_cap);
+}
+
+int32_t isom_gst_demuxers_for(const uint8_t *caps_bytes, size_t caps_len,
+                              uint8_t *out, size_t out_cap) {
+    return factories_for(GST_ELEMENT_FACTORY_TYPE_DEMUXER, caps_bytes, caps_len, out, out_cap);
 }
 
 enum {

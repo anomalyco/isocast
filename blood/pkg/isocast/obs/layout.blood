@@ -1,99 +1,272 @@
+/// OBS scene-item placement, group coordinate spaces, canvas rescaling,
+/// blend modes, item transitions, and cycle/depth checks.
 namespace isocast.obs
 
-priv struct Placement {
-    priv target: u64,
-    priv x: i64, priv y: i64, priv width: u64, priv height: u64,
+priv const MAX_GROUP_NESTING: u64 = 8
+priv const MAX_IMPORTED_ITEMS: u64 = 10000
+priv const MAX_EXPANDED_VISITS: u64 = 40000
+priv const MAX_EXPANDED_BYTES: u64 = 16777216
+
+@derive(Copy)
+priv struct ExpandBudget {
+    priv total: u64 = 0,
+    priv visits: u64 = 0,
+    priv bytes: u64 = 0,
+}
+
+priv fn charge_visit(mut b: ExpandBudget, cost: u64) fails { Error } {
+    b.visits += 1
+    if b.visits > MAX_EXPANDED_VISITS { fail .CountLimit }
+    b.bytes = b.bytes.saturating_add(cost)
+    if b.bytes > MAX_EXPANDED_BYTES { fail .CountLimit }
+}
+
+// Check UTF-8 byte length via `as_str_bytes()` before materializing a string
+// so oversized item fields in repeated groups are never copied or scanned.
+priv fn text_bounded(n: std.json.DocNode, key: str, max_bytes: u64) -> Option<str> {
+    let .Some(v) = n.get(key) else { return .Some("") }
+    let .Some(raw) = v.as_str_bytes() else { return .Some("") }
+    if raw.len() > max_bytes { return .None }
+    .Some(v.as_str() ?? "")
+}
+
+@derive(Copy)
+priv struct Space {
+    priv kx: f64,
+    priv ky: f64,
+    priv ox: f64,
+    priv oy: f64,
+}
+
+priv struct Placed {
+    priv x: i64,
+    priv y: i64,
+    priv width: u64,
+    priv height: u64,
     priv crop: [u64; 4],
-    priv fit: str, priv angle: f64, priv flip_x: bool, priv flip_y: bool,
-    priv visible: bool, priv locked: bool,
+    priv rotate: f64,
+    priv flip_x: bool,
+    priv flip_y: bool,
+    priv raw_w: f64,
+    priv raw_h: f64,
 }
 
-priv fn place(item: std.json.DocNode, index: u64, e: Entry) -> Placement {
-    let pos = item.get("pos") ?? item
-    let scale = item.get("scale") ?? item
-    let bounds = item.get("bounds") ?? item
-    let sx = number(scale, "x", 1.0)
-    let sy = number(scale, "y", 1.0)
-    let crop = [0u64, 0, 0, 0]
+priv fn align_offset(align: i64, start: i64, end: i64, length: f64) -> f64 {
+    if (align & start) != 0 { 0.0 }
+    else if (align & end) != 0 { length }
+    else { length / 2.0 }
+}
+
+priv fn vec2(item: std.json.DocNode, key: str, fallback: f64) -> (f64, f64) {
+    let .Some(v) = item.get(key) else { return (fallback, fallback) }
+    if !v.is_object() { return (fallback, fallback) }
+    (raw_number(v, "x") ?? fallback, raw_number(v, "y") ?? fallback)
+}
+
+// Euclidean remainder modulo 360 without `f64 %` (avoids fmod@GLIBC_2.38).
+priv fn wrap_deg(deg: f64) -> f64 {
+    let shifted = deg + 180.0
+    let r = shifted - 360.0 * (shifted / 360.0).floor()
+    let norm = if r < 0.0 { r + 360.0 } else if r >= 360.0 { r - 360.0 } else { r }
+    let out = norm - 180.0
+    if out == -180.0 { 180.0 } else { out }
+}
+
+priv fn not_right_angle(deg: f64) -> bool {
+    let q = deg / 90.0
+    (q - q.round()).abs() > 0.000000001
+}
+
+priv fn item_blend(item: std.json.DocNode) -> str {
+    match text_bounded(item, "blend_type", 64) ?? "" {
+        "additive" => "additive",
+        "subtract" => "subtract",
+        "screen" => "screen",
+        "multiply" => "multiply",
+        "lighten" => "lighten",
+        "darken" => "darken",
+        _ => "normal",
+    }
+}
+
+priv fn place_item(
+    label: str,
+    item: std.json.DocNode,
+    size_opt: Option<(f64, f64)>,
+    from_w: u64,
+    from_h: u64,
+    space: Space,
+    mut report: ImportResult,
+) -> Placed {
+    let known = size_opt.is_some()
+    let (sw, sh) = size_opt ?? (from_w.to_f64(), from_h.to_f64())
+    let (px, py) = vec2(item, "pos", 0.0)
+    let rot = (raw_number(item, "rot") ?? 0.0).clamp(-360000.0, 360000.0)
+    let (sx_raw, sy_raw) = vec2(item, "scale", 1.0)
+    let sx = sx_raw.clamp(-10000.0, 10000.0)
+    let sy = sy_raw.clamp(-10000.0, 10000.0)
+    let align = int_val(item, "align") ?? 5
+    let crop = [0.0f64, 0.0, 0.0, 0.0]
     let sides = ["crop_left", "crop_top", "crop_right", "crop_bottom"]
-    for i in 0..4 { crop[i] = number(item, sides[i], 0.0).clamp(0.0, 16384.0).to_u64() }
-    let vw = (e.width.to_f64() - (crop[0] + crop[2]).to_f64()).clamp(1.0, 16384.0)
-    let vh = (e.height.to_f64() - (crop[1] + crop[3]).to_f64()).clamp(1.0, 16384.0)
-    let width = vw * sx.abs()
-    let height = vh * sy.abs()
-    let mode = number(item, "bounds_type", 0.0).to_i64()
-    let fit = "stretch"
-    if mode >= 1 && mode <= 6 {
-        width = number(bounds, "x", width)
-        height = number(bounds, "y", height)
-        match mode {
-            2 => fit = "contain",
-            3 => fit = "cover",
-            4 => height = width * vh / vw,
-            5 => width = height * vw / vh,
-            6 => {
-                let factor = (width / vw).clamp(0.0, 1.0)
-                let k = (height / vh).clamp(0.0, factor)
-                width = vw * k
-                height = vh * k
-            },
-            _ => {},
-        }
+    for i in 0..4 {
+        crop[i] = std.num.clamp(int_val(item, sides[i]) ?? 0, 0, 65536).to_f64()
     }
-    width = width.clamp(1.0, 65536.0)
-    height = height.clamp(1.0, 65536.0)
-    let align = number(item, "align", 5.0).to_i64()
-    let angle = number(item, "rot", 0.0)
-    let radians = angle * 0.017453292519943295
-    let dx = if align & 1 != 0 { width / 2.0 } else if align & 2 != 0 { -width / 2.0 } else { 0.0 }
-    let dy = if align & 4 != 0 { height / 2.0 } else if align & 8 != 0 { -height / 2.0 } else { 0.0 }
-    let x = number(pos, "x", 0.0) + dx * radians.cos() - dy * radians.sin() - width / 2.0
-    let y = number(pos, "y", 0.0) + dx * radians.sin() + dy * radians.cos() - height / 2.0
-    Placement {
-        target: index, x: x.round().to_i64(), y: y.round().to_i64(), width: width.round().to_u64(), height: height.round().to_u64(),
-        crop, fit, angle, flip_x: sx < 0.0, flip_y: sy < 0.0,
-        visible: flag(item, "visible", true), locked: flag(item, "locked", false),
-    }
-}
-
-priv fn graph(nodes: Vec<std.json.DocNode>, c: Catalog, mut report: ImportResult) -> Vec<Vec<Placement>> fails { Error } {
-    let edges: Vec<Vec<Placement>> = []
-    let total = 0u64
-    for i in 0..nodes.len() {
-        let items: Vec<Placement> = []
-        let e = c.entries[i]
-        if e.kind == "scene" || e.kind == "group" {
-            let s = nodes[i].get("settings") ?? nodes[i]
-            let list = s.get("items") ?? s
-            let it = list.elems()
-            while it.next(list) is .Some(item) {
-                total += 1
-                if total > 10000 { fail .CountLimit }
-                if flag(item, "group_item_backup", false) { continue }
-                let uuid = text(item, "source_uuid")
-                let target = c.uuids.get_cloned(uuid) ?? c.names.get_cloned(text(item, "name")) ?? nodes.len()
-                if target >= nodes.len() || c.entries[target].kind.is_empty() {
-                    report.warnings.push(Warning { path: "items[$total]", kind: "missing_source", message: "Scene item skipped: no matching source" })
-                    continue
-                }
-                items.push(place(item, target, c.entries[target]))
+    let vw = (sw - crop[0] - crop[2]).clamp(1.0, 65536.0)
+    let vh = (sh - crop[1] - crop[3]).clamp(1.0, 65536.0)
+    let extra = [0.0f64, 0.0, 0.0, 0.0]
+    let btype = int_val(item, "bounds_type") ?? 0
+    let box_w = 0.0
+    let box_h = 0.0
+    let cx = 0.0
+    let cy = 0.0
+    let cw = 0.0
+    let ch = 0.0
+    if btype == 0 {
+        let w = (vw * sx.abs()).clamp(0.0, 65536.0)
+        let h = (vh * sy.abs()).clamp(0.0, 65536.0)
+        box_w = w; box_h = h; cw = w; ch = h
+    } else {
+        let (bx, by) = vec2(item, "bounds", 0.0)
+        let bw = bx.abs().clamp(1.0, 65536.0)
+        let bh = by.abs().clamp(1.0, 65536.0)
+        let rx = bw / vw
+        let ry = bh / vh
+        let fit = if rx < ry { rx } else { ry }
+        let sc: Option<f64> = if !known {
+            .None
+        } else {
+            match btype {
+                2 => .Some(fit),
+                3 => .Some(if rx > ry { rx } else { ry }),
+                4 => .Some(rx),
+                5 => .Some(ry),
+                6 => .Some(if fit < 1.0 { fit } else { 1.0 }),
+                _ => .None,
             }
         }
-        edges.push(move items)
+        let (w, h) = if sc is .Some(k) { (vw * k, vh * k) } else { (bw, bh) }
+        let balign = int_val(item, "bounds_align") ?? 0
+        cx = align_offset(balign, 1, 2, bw - w)
+        cy = align_offset(balign, 4, 8, bh - h)
+        cw = w
+        ch = h
+        if flag(item, "bounds_crop", false) && btype != 1 && w > 0.0 && h > 0.0 {
+            let per_x = vw / w
+            let per_y = vh / h
+            let x0 = if cx > 0.0 { cx } else { 0.0 }
+            let y0 = if cy > 0.0 { cy } else { 0.0 }
+            let x1 = if cx + w < bw { cx + w } else { bw }
+            let y1 = if cy + h < bh { cy + h } else { bh }
+            extra[0] = (x0 - cx) * per_x
+            extra[1] = (y0 - cy) * per_y
+            extra[2] = (cx + w - x1) * per_x
+            extra[3] = (cy + h - y1) * per_y
+            cx = x0
+            cy = y0
+            cw = if x1 - x0 > 1.0 { x1 - x0 } else { 1.0 }
+            ch = if y1 - y0 > 1.0 { y1 - y0 } else { 1.0 }
+        }
+        box_w = bw
+        box_h = bh
     }
-    edges
+    let ax = align_offset(align, 1, 2, box_w)
+    let ay = align_offset(align, 4, 8, box_h)
+    let flip_x = sx < 0.0
+    let flip_y = sy < 0.0
+    let dx = cx + cw / 2.0 - ax
+    let dy = cy + ch / 2.0 - ay
+    if flip_x { dx = -dx }
+    if flip_y { dy = -dy }
+    let rad = rot * DEG_TO_RAD
+    let sin_r = rad.sin()
+    let cos_r = rad.cos()
+    let mx = px + dx * cos_r - dy * sin_r
+    let my = py + dx * sin_r + dy * cos_r
+    let ocx = space.ox + space.kx * mx
+    let ocy = space.oy + space.ky * my
+    let rw = (cw * space.kx).clamp(0.0, 65536.0)
+    let rh = (ch * space.ky).clamp(0.0, 65536.0)
+    if not_right_angle(rot) && (space.kx - space.ky).abs() > 0.000001 {
+        note(mut report, "layout", "$label: rotated inside a group scaled unevenly, which Isocast approximates")
+    }
+    let rotate = wrap_deg(rot + (if flip_x && flip_y { 180.0 } else { 0.0 }))
+    let out_crop = [0u64, 0, 0, 0]
+    for i in 0..4 {
+        out_crop[i] = (crop[i] + extra[i]).round().clamp(0.0, 65536.0).to_u64()
+    }
+    Placed {
+        x: (ocx - rw / 2.0).round().clamp(-1000000.0, 1000000.0).to_i64(),
+        y: (ocy - rh / 2.0).round().clamp(-1000000.0, 1000000.0).to_i64(),
+        width: rw.round().clamp(1.0, 65536.0).to_u64(),
+        height: rh.round().clamp(1.0, 65536.0).to_u64(),
+        crop: out_crop,
+        rotate,
+        flip_x: flip_x && !flip_y,
+        flip_y: flip_y && !flip_x,
+        raw_w: if rw > 0.000001 { rw } else { 1.0 },
+        raw_h: if rh > 0.000001 { rh } else { 1.0 },
+    }
+}
+
+// Build adjacency lists (all edges for cycle/depth checks, and visible-only
+// edges for source_mask cycle checks).
+priv fn build_edges(item_lists: Vec<Option<std.json.DocNode>>, c: Catalog, mut report: ImportResult)
+    -> (Vec<Vec<u64>>, Vec<Vec<u64>>, Vec<Vec<u64>>) fails { Error } {
+    let all: Vec<Vec<u64>> = []
+    let vis: Vec<Vec<u64>> = []
+    let costs: Vec<Vec<u64>> = []
+    let total = 0u64
+    let n_entries = c.entries.len()
+    for i in 0..n_entries {
+        let row: Vec<u64> = []
+        let vrow: Vec<u64> = []
+        let crow: Vec<u64> = []
+        let e = c.entries[i]
+        if e.kind == "scene" || e.kind == "group" {
+            let owner = short_name(e.name)
+            if item_lists[i] is .Some(list) {
+                let it = list.elems()
+                while it.next(list) is .Some(item) {
+                    total += 1
+                    if total > MAX_IMPORTED_ITEMS { fail .CountLimit }
+                    crow.push(item.raw_bytes().len())
+                    if flag(item, "group_item_backup", false) { continue }
+                    // Catalog names are <= 1024 bytes and UUIDs <= 256 bytes; longer values cannot match.
+                    let iname_opt = text_bounded(item, "name", 1024)
+                    let uuid = text_bounded(item, "source_uuid", 256) ?? ""
+                    let by_u: Option<u64> = if !uuid.is_empty() { c.uuids.get_cloned(uuid) } else { .None }
+                    let by_n: Option<u64> = if by_u.is_none() && iname_opt is .Some(nm) && !nm.is_empty() { c.names.get_cloned(nm) } else { .None }
+                    let target = by_u ?? by_n ?? n_entries
+                    if target >= n_entries {
+                        // Report missing-source items once during graph construction, not per group expansion.
+                        let sn = if iname_opt is .Some(nm) { short_name(nm) } else { "(name too long)" }
+                        note_at(mut report, "items[$total]", "missing_source", "${e.kind} \"$owner\" item \"$sn\": its source isn't in the collection")
+                        continue
+                    }
+                    if !c.entries[target].kind.is_empty() {
+                        row.push(target)
+                        if flag(item, "visible", true) { vrow.push(target) }
+                    }
+                }
+            }
+        }
+        all.push(move row)
+        vis.push(move vrow)
+        costs.push(move crow)
+    }
+    (all, vis, costs)
 }
 
 // Cache subtree heights, not just visited bits: a shared subtree may be
 // reached again by a longer path. Reject cycles before expanding any group.
-priv fn height(edges: Vec<Vec<Placement>>, i: u64, depth: u64, mut memo: Vec<u64>) -> u64 fails { Error } {
+priv fn check_height(edges: Vec<Vec<u64>>, i: u64, depth: u64, mut memo: Vec<u64>) -> u64 fails { Error } {
     if depth > 24 { fail .CountLimit }
     if memo[i] == 1 { fail .CyclicScene }
     if memo[i] > 1 { return memo[i] - 2 }
     memo[i] = 1
     let h = 0u64
-    for item in edges[i] {
-        let child = height(edges, item.target, depth + 1, mut memo)?
+    for target in edges[i] {
+        let child = check_height(edges, target, depth + 1, mut memo)?
         h = std.num.max(h, child + 1)
         if h > 24 { fail .CountLimit }
     }
@@ -101,45 +274,197 @@ priv fn height(edges: Vec<Vec<Placement>>, i: u64, depth: u64, mut memo: Vec<u64
     h
 }
 
-priv fn write_items(mut w: std.json.Writer, c: Catalog, edges: Vec<Vec<Placement>>, parent: u64, mut total: u64) fails { Error } {
+priv fn write_item_transition(mut w: std.json.Writer, label: str, item: std.json.DocNode, key: str, mut report: ImportResult) {
+    let .Some(saved) = item.get(key) else { return }
+    if !saved.is_object() { return }
+    let raw_id = text(saved, "id")
+    if raw_id.is_empty() { return }
+    let base = unversioned(raw_id)
+    if base == "cut_transition" { return }
+    let which = if key == "show_transition" { "show" } else { "hide" }
+    let kind = match base {
+        "fade_transition" => "fade",
+        "slide_transition" | "swipe_transition" => "slide",
+        _ => {
+            skip(mut report, label, raw_id, "Isocast's $which transitions fade or slide; this one fades")
+            "fade"
+        },
+    }
+    let raw_dur = int_val(saved, "duration") ?? 300
+    let dur = if raw_dur > 0 { std.num.clamp(raw_dur, 1, MAX_TRANSITION_MS.to_i64()).to_u64() } else { 300u64 }
+    let s = saved.get("settings") ?? saved
+    let dir = valid_direction(text(s, "direction"))
+    w.key(key)
+    w.begin_object()
+    w.field_str("kind", kind)
+    w.field_u64("duration_ms", dur)
+    if kind == "slide" { w.field_str("direction", dir) }
+    w.end_object()
+}
+
+priv fn write_items(
+    mut w: std.json.Writer,
+    item_lists: Vec<Option<std.json.DocNode>>,
+    c: Catalog,
+    costs: Vec<Vec<u64>>,
+    scene_name: str,
+    parent: u64,
+    from_w: u64,
+    from_h: u64,
+    space: Space,
+    group_depth: u64,
+    mut keys: std.BTreeMap<str, u64>,
+    mut eb: ExpandBudget,
+    mut report: ImportResult,
+) fails { Error } {
     w.begin_array()
-    for p in edges[parent] {
-        total += 1
-        if total > 10000 { fail .CountLimit }
-        let e = c.entries[p.target]
-        w.begin_object()
-        w.field_str("id", "item-$total")
-        if e.kind == "group" {
-            w.key("children")
-            write_items(mut w, c, edges, p.target, mut total)?
-        } else {
-            w.field_str(if e.kind == "scene" { "scene" } else { "source" }, e.id)
+    let sc_short = short_name(scene_name)
+    let pcosts = costs[parent]
+    let n_entries = c.entries.len()
+    if item_lists[parent] is .Some(list) {
+        let it = list.elems()
+        let raw_idx = 0u64
+        while it.next(list) is .Some(item) {
+            // Charge both visit count and cached raw byte cost before reading
+            // any field of `item`, so repeated groups cannot amplify work.
+            let cost = if raw_idx < pcosts.len() { pcosts[raw_idx] } else { item.raw_bytes().len() }
+            raw_idx += 1
+            charge_visit(mut eb, cost)?
+            if flag(item, "group_item_backup", false) { continue }
+            let uuid = text_bounded(item, "source_uuid", 256) ?? ""
+            let iname = text_bounded(item, "name", 1024) ?? ""
+            let by_u: Option<u64> = if !uuid.is_empty() { c.uuids.get_cloned(uuid) } else { .None }
+            let by_n: Option<u64> = if by_u.is_none() && !iname.is_empty() { c.names.get_cloned(iname) } else { .None }
+            let target = by_u ?? by_n ?? n_entries
+            if target >= n_entries { continue }
+            let e = c.entries[target]
+            if e.kind.is_empty() { continue }
+            let label = "scene \"$sc_short\" item \"${short_name(iname)}\""
+            eb.total += 1
+            if eb.total > MAX_IMPORTED_ITEMS { fail .CountLimit }
+            report.items_imported += 1
+            let visible = flag(item, "visible", true)
+            let locked = flag(item, "locked", false)
+            // Audio-only source (including audio-only media): keep in scene for follow_scene, without a rect.
+            if e.kind != "scene" && e.kind != "group" && !e.has_video && e.has_audio {
+                let key = claim_id(mut keys, e.id)
+                w.begin_object()
+                if key != e.id { w.field_str("id", key) }
+                w.field_str("source", e.id)
+                if !visible { w.field_bool("visible", false) }
+                if locked { w.field_bool("locked", true) }
+                w.end_object()
+                continue
+            }
+            let is_group = e.kind == "group"
+            let is_scene = e.kind == "scene"
+            let size_opt: Option<(f64, f64)> = if is_scene {
+                .Some((from_w.to_f64(), from_h.to_f64()))
+            } else if is_group {
+                .Some((e.group_w, e.group_h))
+            } else if e.known_size is .Some((kw, kh)) {
+                .Some((kw.to_f64(), kh.to_f64()))
+            } else {
+                let bt = int_val(item, "bounds_type") ?? 0
+                if bt == 0 {
+                    note(mut report, "layout", "$label: the size of \"${e.name}\" isn't known here, so its rect assumes ${from_w}x${from_h}; check it")
+                } else {
+                    note(mut report, "layout", "$label: the size of \"${e.name}\" isn't known here, so it fills its bounding box; check it")
+                }
+                .None
+            }
+            let placed = place_item(label, item, size_opt, from_w, from_h, space, mut report)
+            match text_bounded(item, "blend_method", 64) {
+                .Some(bm) if !bm.is_empty() && bm != "default" => {
+                    skip(mut report, label, "scene_item", "blending method \"$bm\" isn't available")
+                },
+                .None => {
+                    skip(mut report, label, "scene_item", "blending method isn't available")
+                },
+                _ => {},
+            }
+            let natural = if is_group { slug(iname, "group") } else { e.id.clone() }
+            let key = claim_id(mut keys, natural)
+            w.begin_object()
+            if is_group || key != natural { w.field_str("id", key) }
+            if is_group {
+                w.key("children")
+                if group_depth >= MAX_GROUP_NESTING {
+                    let has_kids = false
+                    if item_lists[target] is .Some(kl) {
+                        let kcosts = costs[target]
+                        let kit = kl.elems()
+                        let kidx = 0u64
+                        while kit.next(kl) is .Some(k) {
+                            let kc = if kidx < kcosts.len() { kcosts[kidx] } else { k.raw_bytes().len() }
+                            kidx += 1
+                            charge_visit(mut eb, kc)?
+                            if !flag(k, "group_item_backup", false) { has_kids = true; break }
+                        }
+                    }
+                    if has_kids {
+                        skip(mut report, label, "group", "groups are nested deeper than $MAX_GROUP_NESTING levels; deeper items were left out")
+                    }
+                    w.begin_array()
+                    w.end_array()
+                } else {
+                    let (gw, gh) = size_opt ?? (from_w.to_f64(), from_h.to_f64())
+                    let inner = Space { kx: placed.raw_w / gw, ky: placed.raw_h / gh, ox: 0.0, oy: 0.0 }
+                    write_items(mut w, item_lists, c, costs, scene_name, target, from_w, from_h, inner, group_depth + 1, mut keys, mut eb, mut report)?
+                }
+            } else {
+                w.field_str(if is_scene { "scene" } else { "source" }, e.id)
+            }
+            w.field_bool("visible", visible)
+            if locked { w.field_bool("locked", true) }
+            if !is_group && !is_scene && e.natural_text {
+                let bt = int_val(item, "bounds_type") ?? 0
+                if e.known_size.is_none() && bt == 0 {
+                    // File-backed text without extents keeps its natural rendered size.
+                    w.field_str("fit", "none")
+                    w.field_str("align", "top_left")
+                } else {
+                    // Inline text without extents uses an estimated box; contain avoids stretching glyphs.
+                    w.field_str("fit", "contain")
+                    let al = match e.text_align { "center" => "top", "right" => "top_right", _ => "top_left" }
+                    w.field_str("align", al)
+                }
+            } else {
+                w.field_str("fit", "stretch")
+            }
+            let blend = item_blend(item)
+            if blend != "normal" { w.field_str("blend", blend) }
+            w.key("rect")
+            w.begin_object()
+            w.field_i64("x", placed.x)
+            w.field_i64("y", placed.y)
+            w.field_u64("width", placed.width)
+            w.field_u64("height", placed.height)
+            w.end_object()
+            if !is_group && (placed.crop[0] > 0 || placed.crop[1] > 0 || placed.crop[2] > 0 || placed.crop[3] > 0) {
+                w.key("crop")
+                w.begin_object()
+                w.field_u64("left", placed.crop[0])
+                w.field_u64("top", placed.crop[1])
+                w.field_u64("right", placed.crop[2])
+                w.field_u64("bottom", placed.crop[3])
+                w.end_object()
+            }
+            write_item_transition(mut w, label, item, "show_transition", mut report)
+            write_item_transition(mut w, label, item, "hide_transition", mut report)
+            if placed.rotate != 0.0 || placed.flip_x || placed.flip_y {
+                w.key("style")
+                w.begin_object()
+                w.key("transform")
+                w.begin_object()
+                if placed.rotate != 0.0 { w.field_f64("rotate", placed.rotate) }
+                if placed.flip_x { w.field_bool("flip_horizontal", true) }
+                if placed.flip_y { w.field_bool("flip_vertical", true) }
+                w.end_object()
+                w.end_object()
+            }
+            w.end_object()
         }
-        w.field_bool("visible", p.visible)
-        w.field_bool("locked", p.locked)
-        w.field_str("fit", p.fit)
-        w.key("rect")
-        w.begin_object()
-        w.field_i64("x", p.x)
-        w.field_i64("y", p.y)
-        w.field_u64("width", p.width)
-        w.field_u64("height", p.height)
-        w.end_object()
-        w.key("crop")
-        w.begin_object()
-        let names = ["left", "top", "right", "bottom"]
-        for i in 0..4 { w.field_u64(names[i], p.crop[i]) }
-        w.end_object()
-        w.key("style")
-        w.begin_object()
-        w.key("transform")
-        w.begin_object()
-        w.field_f64("rotate", p.angle)
-        w.field_bool("flip_horizontal", p.flip_x)
-        w.field_bool("flip_vertical", p.flip_y)
-        w.end_object()
-        w.end_object()
-        w.end_object()
     }
     w.end_array()
 }

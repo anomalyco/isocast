@@ -47,6 +47,272 @@ pub fn frame_palette_toggle_allowed(m: Model) -> bool {
     m.desk.palette && m.leaving_app is .None && m.sheet is .None && m.desk.ask is .None
 }
 
+/// Sliding window for ignoring OS key repeats after a blur/click releases a hold.
+/// `pkg/ui` does not expose `UI_MOD_REPEAT` on `View.key` bindings.
+priv const FRAME_HOLD_REPEAT_MS: u64 = 250
+/// Covers the OS initial key-repeat delay when a click/blur lands right after press.
+priv const FRAME_HOLD_INIT_REPEAT_MS: u64 = 650
+priv const FRAME_HOLD_SUPPRESS_CAP: u64 = 16
+
+/// True when `pkg/ui` emits `UI_EV_KEY_UP` for `os` (macOS and Windows; the
+/// Linux X11 and Wayland shells do not yet emit key-release events).
+pub fn frame_supports_key_up(os: std.os.Os) -> bool { !(os is .Linux) }
+
+/// True when `os` and `key` can be held and released in-window via `pkg/ui`.
+/// `pkg/ui` only maps `F1`..`F12` (not `F13`..`F20`, numpad, or media keys).
+pub fn frame_can_bind_hold(os: std.os.Os, key: str) -> bool {
+    if !frame_supports_key_up(os) || spare_name(key).is_some() || key_in(key).is_none() { return false }
+    if fkey(key) is .Some(n) && n > 12u8 { return false }
+    true
+}
+
+/// True when the window may keep an in-window push-to-talk / push-to-mute hold.
+pub fn frame_can_hold(m: Model) -> bool {
+    m.mode is .Live && m.connected && !m.hidden && m.guidex.focused
+        && m.sheet is .None && m.pick.is_none() && m.framex.pick.is_none()
+        && !m.desk.palette && m.leaving_app is .None && m.desk.ask is .None
+        && m.desk.menu is .None && m.framex.menu.is_none()
+        && m.set.recording.is_empty()
+        && m.propsx.naming.is_empty() && m.ed.naming.is_empty() && m.desk.naming is .None
+        && m.propsx.drag.is_empty() && m.propsx.drop.is_none()
+}
+
+pub fn frame_hold_id() -> ui.Id { ui.key("app").child("frame-hold") }
+
+priv fn frame_mods_contain(have: ui.Mods, need: ui.Mods) -> bool {
+    (!need.cmd || have.cmd) && (!need.shift || have.shift)
+        && (!need.opt || have.opt) && (!need.ctrl || have.ctrl)
+}
+
+priv fn frame_same_key(a: ui.KeyIn, b: ui.KeyIn) -> bool {
+    match (a, b) {
+        (.Char { ch: x }, .Char { ch: y }) => {
+            let lx = if x >= 65u32 && x <= 90u32 { x + 32u32 } else { x }
+            let ly = if y >= 65u32 && y <= 90u32 { y + 32u32 } else { y }
+            lx == ly
+        }
+        _ => a == b
+    }
+}
+
+priv fn frame_send_hold(mut m: Model, mut out: Vec<Cmd>, keys: str, phase: str) {
+    if m.mode is .Live && m.connected {
+        call(mut m, mut out, "hotkeys_input", jo([("keys", js(keys)), ("phase", js(phase))]))
+    }
+}
+
+priv fn frame_hold_suppressed(mut m: Model, id: str) -> bool {
+    if m.framex.hold_suppress.is_empty() { return false }
+    let now = m.now_ms
+    let blocked = false
+    let keep: Vec<(str, u64)> = []
+    for (sid, until) in std.mem.take(mut m.framex.hold_suppress) {
+        if now >= until { continue }
+        if sid == id {
+            blocked = true
+            keep.push((sid.clone(), std.num.max(until, now.saturating_add(FRAME_HOLD_REPEAT_MS))))
+        } else {
+            keep.push((sid.clone(), until))
+        }
+    }
+    m.framex.hold_suppress = keep
+    blocked
+}
+
+priv fn frame_suppress_hold(mut m: Model, h: FrameHold) {
+    let until = std.num.max(
+        m.now_ms.saturating_add(FRAME_HOLD_REPEAT_MS),
+        h.started_ms.saturating_add(FRAME_HOLD_INIT_REPEAT_MS),
+    )
+    if (m.framex.hold_suppress.find_index { row => row.0 == h.id }) is .Some(i) {
+        m.framex.hold_suppress[i] = (h.id.clone(), until)
+    } else {
+        if m.framex.hold_suppress.len() >= FRAME_HOLD_SUPPRESS_CAP {
+            let _ = m.framex.hold_suppress.try_remove(0)
+        }
+        m.framex.hold_suppress.push((h.id.clone(), until))
+    }
+}
+
+priv fn frame_finish_hold(mut m: Model, restore: bool) {
+    m.framex.hold_focused = false
+    let prev = m.framex.hold_return
+    m.framex.hold_return = ui.Id.none()
+    if restore && !prev.is_none() && prev != frame_hold_id() && m.desk.focus_at.is_none() {
+        m.desk.focus_at = .Some(prev)
+    }
+}
+
+/// Starts holding a push-to-talk or push-to-mute binding while the window is in front.
+pub fn frame_hold_press(mut m: Model, mut out: Vec<Cmd>, id: str) {
+    if m.mode is .Demo { m.note = "The sample show has no engine to do that"; return }
+    if !frame_can_hold(m) || !far_may_call(m, "hotkeys_input") || engine_owns_global(m, id) { return }
+    if (m.framex.held.any { h => h.id == id }) { return }
+    if frame_hold_suppressed(mut m, id) { return }
+    let raw = isocast.proto.text(isocast.proto.get(parsed_hotkeys(m), id), "keys", "")
+    let keys = plain_chord(raw)
+    if keys.is_empty() { return }
+    let (mods, key_name) = split_chord(raw)
+    if fkey(key_name) is .Some(n) && n > 12u8 { return }
+    let .Some(key) = key_in(key_name) else { return }
+    let was_empty = m.framex.held.is_empty()
+    m.framex.held.push(FrameHold { id: id.clone(), keys: keys.clone(), key, mods, started_ms: m.now_ms })
+    if was_empty {
+        m.framex.hold_focused = false
+        m.framex.hold_return = m.framex.last_focus
+        m.desk.focus_at = .Some(frame_hold_id())
+    }
+    frame_send_hold(mut m, mut out, keys, "press")
+}
+
+/// Releases any held binding whose main key was just released. On Windows,
+/// any key-up releases all holds so dead-key layouts (whose own `WM_KEYUP` is
+/// dropped by `pkg/ui`) cannot leave a hold stuck.
+pub fn frame_hold_key_up_for(mut m: Model, mut out: Vec<Cmd>, key: ui.KeyIn, os: std.os.Os) {
+    if m.framex.held.is_empty() { return }
+    let any_key = os is .Windows
+    let keep: Vec<FrameHold> = []
+    for h in std.mem.take(mut m.framex.held) {
+        if any_key || frame_same_key(h.key, key) { frame_send_hold(mut m, mut out, h.keys, "release") }
+        else { keep.push(h.clone()) }
+    }
+    m.framex.held = keep
+    if m.framex.held.is_empty() { frame_finish_hold(mut m, true) }
+}
+
+pub fn frame_hold_key_up(mut m: Model, mut out: Vec<Cmd>, key: ui.KeyIn) {
+    frame_hold_key_up_for(mut m, mut out, key, here())
+}
+
+/// Releases any held binding whose required modifier is no longer down.
+pub fn frame_hold_mods(mut m: Model, mut out: Vec<Cmd>, mods: ui.Mods) {
+    if m.framex.held.is_empty() { return }
+    let keep: Vec<FrameHold> = []
+    for h in std.mem.take(mut m.framex.held) {
+        if !frame_mods_contain(mods, h.mods) { frame_send_hold(mut m, mut out, h.keys, "release") }
+        else { keep.push(h.clone()) }
+    }
+    m.framex.held = keep
+    if m.framex.held.is_empty() { frame_finish_hold(mut m, true) }
+}
+
+/// Releases every held binding (sending `release` when still connected) without
+/// restoring focus or suppressing future presses.
+pub fn frame_release_holds(mut m: Model, mut out: Vec<Cmd>) {
+    frame_finish_hold(mut m, false)
+    if m.framex.held.is_empty() { return }
+    for h in std.mem.take(mut m.framex.held) {
+        frame_send_hold(mut m, mut out, h.keys, "release")
+    }
+}
+
+/// Releases every held binding after `frame-hold` loses focus to a blur or click,
+/// suppressing immediate OS key repeats so the hold does not steal focus back.
+pub fn frame_release_holds_blur(mut m: Model, mut out: Vec<Cmd>) {
+    frame_finish_hold(mut m, false)
+    if m.framex.held.is_empty() { return }
+    for h in std.mem.take(mut m.framex.held) {
+        frame_suppress_hold(mut m, h)
+        frame_send_hold(mut m, mut out, h.keys, "release")
+    }
+}
+
+/// Drops held bindings whenever focus, modal state, connection or bindings change.
+pub fn frame_sync_holds(mut m: Model, mut out: Vec<Cmd>) {
+    if !m.guidex.focused { m.framex.hold_suppress.clear() }
+    if m.framex.held.is_empty() { m.framex.hold_focused = false; return }
+    if !frame_can_hold(m) { frame_release_holds(mut m, mut out); return }
+    let parsed = parsed_hotkeys(m)
+    let keep: Vec<FrameHold> = []
+    for h in std.mem.take(mut m.framex.held) {
+        let now = plain_chord(isocast.proto.text(isocast.proto.get(parsed, h.id), "keys", ""))
+        if now != h.keys || engine_owns_global(m, h.id) {
+            frame_send_hold(mut m, mut out, h.keys, "release")
+        } else {
+            keep.push(h.clone())
+        }
+    }
+    m.framex.held = keep
+    if m.framex.held.is_empty() { frame_finish_hold(mut m, true) }
+}
+
+/// Tracks the focused widget and releases active holds when `frame-hold` loses
+/// focus, or once `frame-hold` is mounted (`Scene.control` is `.Some`, which
+/// runs after `resolve_pending_focus`) without receiving focus (e.g. a click in
+/// the same poll batch cancelled `pending_focus`).
+pub fn frame_hold_focus_at(mut m: Model, mut out: Vec<Cmd>, at: ui.Id, mounted: bool) -> bool {
+    let hid = frame_hold_id()
+    if m.framex.held.is_empty() {
+        m.framex.hold_focused = false
+        if at != hid { m.framex.last_focus = at }
+        return false
+    }
+    if at == hid { m.framex.hold_focused = true; return false }
+    if !m.framex.hold_focused && !(mounted && m.desk.focus_at != .Some(hid)) { return false }
+    frame_release_holds_blur(mut m, mut out)
+    m.framex.last_focus = at
+    true
+}
+
+/// Invisible 1x1 focus target mounted only while a hold hotkey is active so
+/// `pkg/ui` delivers `KeyUp`, `Mods` and `Blur` events to release it.
+priv fn frame_hold_capture(m: Model, mut v: ui.View<Msg>) {
+    if m.framex.held.is_empty() { return }
+    v.row("frame-hold", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 1.0 } }) { mut _v => }
+    v.on_click(.Nop)
+    v.on_input_masked(ui.InputMask.of(.KeyUp).with(.Mods).with(.Blur)) { move e => match e.kind {
+        .KeyUp { key } => ui.Reply.Send(Msg.FrameX(.HoldKeyUp(key)))
+        .Mods => ui.Reply.Send(Msg.FrameX(.HoldMods(e.mods)))
+        .Blur => ui.Reply.Send(Msg.FrameX(.HoldReleaseAll))
+        _ => .Pass
+    } }
+    v.decorative()
+}
+
+/// True when a virtual camera can be started or stopped from Controls and menus.
+pub fn frame_vcam_available(m: Model) -> bool {
+    if !m.can("virtual_camera_status") { return false }
+    let vc = m.told("virtual_camera_status")
+    if !vc.is_object() { return false }
+    let st = diag_vcam_state(vc)
+    if diag_vcam_on(st) || st == "stopping" { return true }
+    let unavail = diag_vcam_unavailable(m, vc, false)
+    let installable = isocast.proto.flag(vc, "installable", false)
+    let removable = isocast.proto.flag(vc, "removable", false)
+    unavail.is_empty() && (!installable || removable)
+}
+
+pub fn frame_vcam_on(m: Model) -> bool {
+    diag_vcam_on(diag_vcam_state(m.told("virtual_camera_status")))
+}
+
+pub fn frame_vcam_can_toggle(m: Model) -> bool {
+    if !frame_vcam_available(m) || !far_may_operate(m) || diag_vcam_busy(m) { return false }
+    let st = diag_vcam_state(m.told("virtual_camera_status"))
+    if st == "stopping" { return false }
+    let method = if diag_vcam_on(st) { "virtual_camera_stop" } else { "virtual_camera_start" }
+    if !far_may_call(m, method) { return false }
+    if diag_vcam_on(st) { return true }
+    m.raw.is_object() && !editing(m)
+}
+
+pub fn frame_vcam_msg(m: Model) -> Msg {
+    call_msg(if frame_vcam_on(m) { "virtual_camera_stop" } else { "virtual_camera_start" }, no_params())
+}
+
+pub fn frame_vcam_label(m: Model, short: bool) -> str {
+    let st = diag_vcam_state(m.told("virtual_camera_status"))
+    if asked(m, "virtual_camera_start") || st == "starting" {
+        if short { "Starting\u{2026}" } else { "Starting camera\u{2026}" }
+    } else if asked(m, "virtual_camera_stop") || st == "stopping" {
+        if short { "Stopping\u{2026}" } else { "Stopping camera\u{2026}" }
+    } else if diag_vcam_running(st) {
+        if short { "Stop virtual cam" } else { "Stop virtual camera" }
+    } else {
+        if short { "Start virtual cam" } else { "Start virtual camera" }
+    }
+}
+
 /// Width of the 5 in-window menu buttons plus their trailing divider.
 pub fn frame_menubar_width() -> f32 {
     let w = FRAME_MENU_LEFT
@@ -116,15 +382,22 @@ pub fn frame_menu_items(m: Model, ix: u64) -> Vec<FrameMenuItem> {
             frame_sep(),
             frame_mi("dock-vertical", "Extra Canvas", "", t.has(.Vertical), unlocked),
         ]
-        4 => [
-            frame_mi("optimize", "Auto-Configuration Wizard\u{2026}", "", false, far_may_local(m)),
-            frame_mi("add-cue", "Add Cue\u{2026}", "", false, edit && !m.scenes.is_empty()),
-            frame_mi("accounts", "Accounts\u{2026}", "", false, !m.remote_engine),
-            frame_mi("chat", "Chat\u{2026}", "", false, true),
-            frame_mi("permissions", "Permissions\u{2026}", "", false, !m.remote_engine),
-            frame_mi("hotkeys", "Hotkeys\u{2026}", "", false, true),
-            frame_mi("diagnostics", "Diagnostics\u{2026}", "", false, true),
-        ]
+        4 => {
+            let out: Vec<FrameMenuItem> = []
+            if frame_vcam_available(m) {
+                let label = if frame_vcam_on(m) { "Stop Virtual Camera" } else { "Start Virtual Camera" }
+                out.push(frame_mi("vcam", label, "", false, frame_vcam_can_toggle(m)))
+                out.push(frame_sep())
+            }
+            out.push(frame_mi("optimize", "Auto-Configuration Wizard\u{2026}", "", false, far_may_local(m)))
+            out.push(frame_mi("add-cue", "Add Cue\u{2026}", "", false, edit && !m.scenes.is_empty()))
+            out.push(frame_mi("accounts", "Accounts\u{2026}", "", false, !m.remote_engine))
+            out.push(frame_mi("chat", "Chat\u{2026}", "", false, true))
+            out.push(frame_mi("permissions", "Permissions\u{2026}", "", false, !m.remote_engine))
+            out.push(frame_mi("hotkeys", "Hotkeys\u{2026}", "", false, true))
+            out.push(frame_mi("diagnostics", "Diagnostics\u{2026}", "", false, true))
+            out
+        }
         _ => []
     }
 }
@@ -163,9 +436,136 @@ priv fn frame_show_recordings(mut m: Model, mut out: Vec<Cmd>) {
     out.push(.Reveal(folder))
 }
 
+priv fn frame_menu_first(items: [FrameMenuItem], last: bool) -> Option<u64> {
+    let n = items.len()
+    for step in 0..n {
+        let i = if last { n - 1 - step } else { step }
+        if !items[i].sep && items[i].enabled { return .Some(i) }
+    }
+    .None
+}
+
+priv fn frame_menu_open(mut m: Model, ix: u64) {
+    if !frame_menu_allowed(m) || ix >= FRAME_MENUS.len {
+        m.framex.menu = .None
+        m.framex.menu_sel = .None
+        return
+    }
+    m.desk.menu = .None
+    if m.framex.menu == .Some(ix) {
+        m.framex.menu = .None
+        m.framex.menu_sel = .None
+        return
+    }
+    m.framex.menu = .Some(ix)
+    m.framex.menu_sel = frame_menu_first(frame_menu_items(m, ix), false)
+}
+
+priv fn frame_menu_step(mut m: Model, delta: i32) {
+    let .Some(ix) = m.framex.menu else { return }
+    let items = frame_menu_items(m, ix)
+    let n = items.len()
+    if n == 0 { m.framex.menu_sel = .None; return }
+    let .Some(cur) = m.framex.menu_sel else {
+        m.framex.menu_sel = frame_menu_first(items, delta < 0)
+        return
+    }
+    let start = if cur < n { cur } else { 0u64 }
+    for step in 1..=n {
+        let i = if delta < 0 { (start + n - (step % n)) % n } else { (start + step) % n }
+        if !items[i].sep && items[i].enabled {
+            m.framex.menu_sel = .Some(i)
+            return
+        }
+    }
+    m.framex.menu_sel = .None
+}
+
+priv fn frame_menu_move(mut m: Model, delta: i32) {
+    let .Some(ix) = m.framex.menu else { return }
+    let n = FRAME_MENUS.len
+    let next = if delta < 0 { (ix + n - 1) % n } else { (ix + 1) % n }
+    m.framex.menu = .Some(next)
+    m.framex.menu_sel = frame_menu_first(frame_menu_items(m, next), false)
+}
+
+priv fn frame_menu_edge(mut m: Model, last: bool) {
+    let .Some(ix) = m.framex.menu else { return }
+    m.framex.menu_sel = frame_menu_first(frame_menu_items(m, ix), last)
+}
+
+priv fn frame_menu_enter(mut m: Model, mut out: Vec<Cmd>) {
+    let .Some(ix) = m.framex.menu else { return }
+    let .Some(sel) = m.framex.menu_sel else { return }
+    let items = frame_menu_items(m, ix)
+    if sel >= items.len() || items[sel].sep || !items[sel].enabled { return }
+    frame_run_menu(mut m, mut out, items[sel].id)
+}
+
+/// Chords currently owned by the connected engine as active global OS hotkeys.
+/// Reads `hotkeys_get` (registration `keys`, then `bindings[id].keys`) and raw
+/// `m.raw.hotkeys[id].keys` so chords an engine accepted globally (such as
+/// `F10` or `Alt+F` via a portal or older engine) are honored even when the
+/// local chord validator would reject them.
+pub fn frame_engine_global_chords(m: Model) -> Vec<(ui.KeyIn, ui.Mods)> {
+    let out: Vec<(ui.KeyIn, ui.Mods)> = []
+    if !(m.mode is .Live) || !m.connected { return out }
+    let told = m.told("hotkeys_get")
+    let regs = rows_of(told, "registrations")
+    if regs.is_empty() { return out }
+    let bindings = isocast.proto.get(told, "bindings")
+    let cfg = isocast.proto.get(m.raw, "hotkeys")
+    for r in regs {
+        if !isocast.proto.flag(r, "global", false) || !isocast.proto.text(r, "warning", "").is_empty() { continue }
+        let id = isocast.proto.text(r, "binding", "")
+        let raw = isocast.proto.text(r, "keys", "")
+        if raw.is_empty() && !id.is_empty() { raw = isocast.proto.text(isocast.proto.get(bindings, id), "keys", "") }
+        if raw.is_empty() && !id.is_empty() { raw = isocast.proto.text(isocast.proto.get(cfg, id), "keys", "") }
+        let norm = plain_chord(raw)
+        if norm.is_empty() { continue }
+        let (rm, rk) = split_chord(norm)
+        if key_in(rk) is .Some(k) { out.push((k, rm)) }
+    }
+    out
+}
+
+/// Binds keyboard shortcuts for the in-window menu bar (Linux and Windows).
+/// Returns true when a menu is open and owns navigation keys.
+priv fn frame_menu_keys(m: Model, mut v: ui.View<Msg>) -> bool {
+    if !frame_has_menubar(here()) || !frame_menu_allowed(m) || !(m.desk.menu is .None) { return false }
+    let owned = frame_engine_global_chords(m)
+    let alt = ui.Mods { opt: true }
+    for (ch, ix) in [(102u32, 0u64), (101u32, 1u64), (118u32, 2u64), (100u32, 3u64), (116u32, 4u64)] {
+        let k = ui.KeyIn.Char { ch }
+        if !(owned.any { c => c.0 == k && c.1 == alt }) {
+            v.key(k, alt, .FrameX(.MenuOpen(ix)))
+        }
+    }
+    if m.framex.menu.is_none() {
+        let f10 = ui.KeyIn.F { n: 10u8 }
+        let none = ui.Mods {}
+        if !(owned.any { c => c.0 == f10 && c.1 == none }) {
+            v.key(f10, none, .FrameX(.MenuOpen(0)))
+        }
+        return false
+    }
+    let none = ui.Mods {}
+    v.key(.F { n: 10u8 }, none, .FrameX(.CloseMenu))
+    v.key(.Up, none, .FrameX(.MenuStep(-1)))
+    v.key(.Down, none, .FrameX(.MenuStep(1)))
+    v.key(.Left, none, .FrameX(.MenuMove(-1)))
+    v.key(.Right, none, .FrameX(.MenuMove(1)))
+    v.key(.Home, none, .FrameX(.MenuEdge(false)))
+    v.key(.End, none, .FrameX(.MenuEdge(true)))
+    v.key(.Enter, none, .FrameX(.MenuEnter))
+    v.key(.Space, none, .FrameX(.MenuEnter))
+    true
+}
+
 /// Executes one menu action by id for both native macOS and in-window menus.
 pub fn frame_run_menu(mut m: Model, mut out: Vec<Cmd>, id: str) {
     m.framex.menu = .None
+    m.framex.menu_sel = .None
     if id == "palette" && frame_palette_toggle_allowed(m) {
         frame_dispatch(mut m, mut out, .Desk(.Palette))
         return
@@ -200,7 +600,12 @@ pub fn frame_run_menu(mut m: Model, mut out: Vec<Cmd>, id: str) {
             if m.remote_engine { m.note = far_local_why(); return }
             frame_dispatch(mut m, mut out, .Beam(.Show))
         }
-        "status-bar" => m.framex.hide_status = !m.framex.hide_status
+        "status-bar" => {
+            let off = !m.framex.hide_status
+            m.framex.hide_status = off
+            m.desk.hide_status = off
+            keep_desk(mut m, mut out)
+        }
         "edit" => frame_dispatch(mut m, mut out, .Desk(.Edit))
         "daylight" => frame_dispatch(mut m, mut out, .Desk(.Daylight))
         "lock" => frame_dispatch(mut m, mut out, .Desk(.Lock))
@@ -215,6 +620,7 @@ pub fn frame_run_menu(mut m: Model, mut out: Vec<Cmd>, id: str) {
         "dock-controls" => frame_dispatch(mut m, mut out, .Desk(.Toggle(.Controls)))
         "dock-chat" => frame_dispatch(mut m, mut out, .Desk(.Toggle(.Chat)))
         "dock-vertical" => frame_dispatch(mut m, mut out, .Desk(.Toggle(.Vertical)))
+        "vcam" => { if frame_vcam_can_toggle(m) { frame_dispatch(mut m, mut out, frame_vcam_msg(m)) } }
         "optimize" => frame_dispatch(mut m, mut out, .GuideX(.Optimize))
         "add-cue" => frame_dispatch(mut m, mut out, .BoardX(.OpenCue("")))
         "accounts" => {
@@ -271,6 +677,7 @@ priv fn frame_menubar(m: Model, mut v: ui.View<Msg>, p: Pal) {
             }
             if able { v.on_click(.FrameX(.Menu(i))) }
             v.describe_label(label)
+            v.describe((if open { ui.EXPANDED } else { 0u8 }) | (if !able { ui.DISABLED } else { 0u8 }), "")
         }
     }
 }
@@ -307,7 +714,9 @@ priv fn frame_menu_dropdown(m: Model, mut v: ui.View<Msg>, p: Pal, wide: f32, ta
                     continue
                 }
                 let g = if it.enabled { glow(mut v, v.id_at("item", i), "hot$i") } else { 0.0 }
-                let fill = v.style(ui.Style { radius: 4.0, bg: .Some(p.select.scale_alpha(g)), opacity: if it.enabled { 1.0 } else { 0.4 } })
+                let picked = it.enabled && m.framex.menu_sel == .Some(i)
+                let lit = if picked { 1.0 } else { g }
+                let fill = v.style(ui.Style { radius: 4.0, bg: .Some(p.select.scale_alpha(lit)), opacity: if it.enabled { 1.0 } else { 0.4 } })
                 let has_checks = ix == 2 || ix == 3
                 let chk_w = if has_checks { 18.0 } else { 0.0 }
                 let hint_w = if it.hint.is_empty() { 0.0 } else { v.measure_text(it.hint, mono()).ceil() + 6.0 }
@@ -325,6 +734,7 @@ priv fn frame_menu_dropdown(m: Model, mut v: ui.View<Msg>, p: Pal, wide: f32, ta
                 }
                 if it.enabled { v.on_click(.FrameX(.MenuRun(it.id.clone()))) }
                 v.describe_label(it.label)
+                v.describe((if it.checked { ui.CHECKED } else { 0u8 }) | (if !it.enabled { ui.DISABLED } else { 0u8 }) | (if picked { ui.SELECTED } else { 0u8 }), "")
             }
         }
     }
@@ -419,5 +829,300 @@ test "menu bar covers File, Edit, View, Docks and Tools and guards modal sheets"
         let w = ui.Scene.open<Msg>(8192, 1100.0, 680.0)
         settle(mut w, d, mut sh)
         assert findings(w) == 0
+    }
+}
+
+test "menu bar keyboard navigation skips disabled rows and persists status bar" {
+    let m = demo()
+    m.source_sel = ""
+    // Open Edit via keyboard: Undo/Redo are disabled in a fresh show, so History is selected.
+    let _ = update(mut m, .FrameX(.MenuOpen(1)))
+    assert m.framex.menu == .Some(1u64) && m.framex.menu_sel.is_some()
+    let edit_items = frame_menu_items(m, 1)
+    assert edit_items[m.framex.menu_sel ?? 0].id == "history"
+    let _ = update(mut m, .FrameX(.MenuStep(1)))
+    assert edit_items[m.framex.menu_sel ?? 0].id == "audio-props"
+    // Wrap forward past disabled remove-source and undo/redo back to history.
+    let _ = update(mut m, .FrameX(.MenuStep(1)))
+    assert edit_items[m.framex.menu_sel ?? 0].id == "history"
+    let _ = update(mut m, .FrameX(.MenuEdge(true)))
+    assert edit_items[m.framex.menu_sel ?? 0].id == "audio-props"
+    let _ = update(mut m, .FrameX(.MenuEdge(false)))
+    assert edit_items[m.framex.menu_sel ?? 0].id == "history"
+    // Move right to View and left back to Edit, wrapping from File to Tools.
+    let _ = update(mut m, .FrameX(.MenuMove(1)))
+    assert m.framex.menu == .Some(2u64) && frame_menu_items(m, 2)[m.framex.menu_sel ?? 0].id == "palette"
+    let _ = update(mut m, .FrameX(.MenuMove(-1)))
+    let _ = update(mut m, .FrameX(.MenuMove(-1)))
+    let _ = update(mut m, .FrameX(.MenuMove(-1)))
+    assert m.framex.menu == .Some(4u64)
+    // Open View, step to Status Bar, press Enter, and confirm layout persistence.
+    let _ = update(mut m, .FrameX(.MenuOpen(2)))
+    let view_items = frame_menu_items(m, 2)
+    for _ in 0..view_items.len() {
+        if view_items[m.framex.menu_sel ?? 0].id == "status-bar" { break }
+        let _ = update(mut m, .FrameX(.MenuStep(1)))
+    }
+    let saved = update(mut m, .FrameX(.MenuEnter))
+    assert m.framex.menu.is_none() && m.framex.menu_sel.is_none()
+    assert m.framex.hide_status && m.desk.hide_status
+    assert (saved.any { c => c is .Layouts(t) && t.contains("@status\toff\n") })
+    let text = m.desk.text()
+    let again = demo()
+    load_layouts(mut again, text)
+    assert again.framex.hide_status && again.desk.hide_status
+    // Turning it back on omits @status from the layout file.
+    let _ = update(mut again, .FrameX(.MenuRun("status-bar")))
+    assert !again.framex.hide_status && !again.desk.hide_status && !again.desk.text().contains("@status")
+    // Sample/unsample keeps the hidden status bar choice.
+    let lv = live_model()
+    lv.socket = "s"
+    lv.connected = false
+    load_layouts(mut lv, text)
+    let _ = update(mut lv, .Sample)
+    assert lv.framex.hide_status
+    let _ = update(mut lv, .Unsample)
+    assert lv.framex.hide_status
+}
+
+test "virtual camera appears only when available, toggles from menu, and fits at 1100x680" {
+    let m = live_model()
+    m.caps = ["virtual_camera_status", "virtual_camera_start", "virtual_camera_stop"]
+    learn(mut m, "virtual_camera_status", .Null)
+    assert !frame_vcam_available(m) && (menu_look(m) & LOOK_VCAM_AVAIL) == 0u32
+    learn(mut m, "virtual_camera_status", jo([("state", js("stopped")), ("unavailable_reason", js("no v4l2loopback"))]))
+    assert !frame_vcam_available(m)
+    assert !(frame_menu_items(m, 4).any { it => it.id == "vcam" })
+    learn(mut m, "virtual_camera_status", jo([("state", js("stopped")), ("installable", jn(true)), ("removable", jn(false))]))
+    assert !frame_vcam_available(m)
+    learn(mut m, "virtual_camera_status", jo([("state", js("ready")), ("installable", jn(false)), ("removable", jn(true))]))
+    assert frame_vcam_available(m) && !frame_vcam_on(m) && frame_vcam_can_toggle(m)
+    assert (menu_look(m) & (LOOK_VCAM_AVAIL | LOOK_VCAM_CAN)) == (LOOK_VCAM_AVAIL | LOOK_VCAM_CAN)
+    assert frame_menu_items(m, 4)[0].id == "vcam" && frame_menu_items(m, 4)[0].label == "Start Virtual Camera"
+    let start_cmds = update(mut m, .FrameX(.MenuRun("vcam")))
+    assert call_of(start_cmds, "virtual_camera_start")
+    m.pending.clear()
+    learn(mut m, "virtual_camera_status", jo([("state", js("running")), ("installable", jn(false)), ("removable", jn(true))]))
+    assert frame_vcam_on(m) && (menu_look(m) & LOOK_VCAM_ON) != 0u32
+    assert frame_menu_items(m, 4)[0].label == "Stop Virtual Camera"
+    let stop_cmds = update(mut m, .FrameX(.MenuRun("vcam")))
+    assert call_of(stop_cmds, "virtual_camera_stop")
+    // Controls dock fits at 1100x680 with Virtual Camera ready and running in every layout that shows it.
+    provide { std.sys.Host } {
+        for st in ["ready", "running"] {
+            let d = demo()
+            learn(mut d, "virtual_camera_status", jo([("state", js(st)), ("installable", jn(false)), ("removable", jn(true))]))
+            assert frame_vcam_available(d)
+            let sh = ui.FakeShell {}
+            let w = ui.Scene.open<Msg>(8192, 1100.0, 680.0)
+            settle(mut w, d, mut sh)
+            assert findings(w) == 0
+            let box = dock_id(d, .Controls).child("buttons")
+            let .Some(br) = w.rect_of(box) else { assert false; return }
+            let .Some(vr) = w.rect_of(box.child("vcam").child("toggle")) else { assert false; return }
+            let .Some(cr) = w.rect_of(box.child("changes")) else { assert false; return }
+            assert vr.h >= 19.0 && cr.y + cr.h <= br.y + br.h + 0.5
+        }
+    }
+}
+
+test "application capture is offered only on macOS engines" {
+    for (os, want) in [("macos", true), ("linux", false), ("windows", false)] {
+        let m = demo()
+        m.engine_os = os.clone()
+        let groups = props_add_groups(m)
+        assert groups[0].1.contains(2u64) == want
+        let _ = update(mut m, .Ed(.Kind("application")))
+        assert m.ed.kind == (if want { "application" } else { "display" })
+    }
+}
+
+test "push-to-talk and push-to-mute hold, ignore repeats, and release on key up, mods, blur, sheet and disconnect" {
+    assert frame_supports_key_up(.MacOs) && frame_supports_key_up(.Windows) && !frame_supports_key_up(.Linux)
+    let m = live_model()
+    m.raw = merge(m.raw, jo([("hotkeys", jo([
+        ("ptt", jo([("keys", js("ctrl+alt+v")), ("action", js("audio.push_to_talk")), ("args", jo([("source", js("mic"))]))])),
+        ("ptm", jo([("keys", js("ctrl+alt+m")), ("action", js("audio.push_to_mute")), ("args", jo([("source", js("mic"))]))])),
+    ]))]))
+    // Press sends one press; repeat is ignored; matching key_up sends release.
+    let p1 = update(mut m, .FrameX(.HoldPress("ptt")))
+    assert p1.len() == 1 && isocast.proto.text(params_of(p1, "hotkeys_input"), "phase", "") == "press"
+    assert m.framex.held.len() == 1 && m.desk.focus_at == .Some(frame_hold_id())
+    assert update(mut m, .FrameX(.HoldPress("ptt"))).is_empty()
+    assert update(mut m, .FrameX(.HoldKeyUp(.Char { ch: 120u32 }))).is_empty() && m.framex.held.len() == 1
+    let r1 = update(mut m, .FrameX(.HoldKeyUp(.Char { ch: 86u32 })))
+    assert r1.len() == 1 && isocast.proto.text(params_of(r1, "hotkeys_input"), "phase", "") == "release"
+    assert m.framex.held.is_empty()
+    // Modifier release ends a chorded hold.
+    let _ = update(mut m, .FrameX(.HoldPress("ptm")))
+    assert m.framex.held.len() == 1
+    let (ptm_mods, _) = split_chord("ctrl+alt+m")
+    assert update(mut m, .FrameX(.HoldMods(ui.Mods { shift: true, ..ptm_mods }))).is_empty()
+    let r2 = update(mut m, .FrameX(.HoldMods(ui.Mods {})))
+    assert isocast.proto.text(params_of(r2, "hotkeys_input"), "phase", "") == "release" && m.framex.held.is_empty()
+    // Window focus loss releases.
+    let _ = update(mut m, .FrameX(.HoldPress("ptt")))
+    let r3 = update(mut m, .GuideX(.WindowFocus(false)))
+    assert isocast.proto.text(params_of(r3, "hotkeys_input"), "phase", "") == "release" && m.framex.held.is_empty()
+    assert update(mut m, .FrameX(.HoldPress("ptt"))).is_empty()
+    let _ = update(mut m, .GuideX(.WindowFocus(true)))
+    // Opening a sheet releases.
+    let _ = update(mut m, .FrameX(.HoldPress("ptt")))
+    let r4 = update(mut m, .Settings)
+    assert isocast.proto.text(params_of(r4, "hotkeys_input"), "phase", "") == "release" && m.framex.held.is_empty()
+    m.sheet = .None
+    // Disconnect clears held state cleanly.
+    let _ = update(mut m, .FrameX(.HoldPress("ptt")))
+    assert m.framex.held.len() == 1
+    let _ = lose_engine(mut m)
+    assert m.framex.held.is_empty() && !m.framex.hold_focused
+    // Host EV_KEY_UP routes through frame-hold when focused in a Scene.
+    provide { std.sys.Host } {
+        let s = live_model()
+        s.raw = merge(s.raw, jo([("hotkeys", jo([
+            ("ptt", jo([("keys", js("ctrl+alt+v")), ("action", js("audio.push_to_talk")), ("args", jo([("source", js("mic"))]))])),
+        ]))]))
+        let _ = update(mut s, .FrameX(.HoldPress("ptt")))
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(8192, 1100.0, 680.0)
+        settle(mut w, s, mut sh)
+        assert findings(w) == 0
+        // Focus frame-hold (matching take_focus -> Cmds.focus) and dispatch EV_KEY_UP for 'v' (118).
+        let .Some(fid) = take_focus(mut s, ui.key("app")) else { assert false; return }
+        assert fid == frame_hold_id()
+        press(mut w, mut s, mut sh, [ui.Input.Focus { id: fid }])
+        assert w.focused() == frame_hold_id()
+        let up = ui.engine.HostEvent { kind: ui.engine.EV_KEY_UP, mods: 0u32, a: 118, b: 0, t_ns: 2u64 }
+        assert ui.engine.dispatch_host_event_with(up, mut w, mut s, view, on_msg)
+        assert s.framex.held.is_empty()
+    }
+}
+
+test "icon buttons, mixer faders and disabled controls publish accessibility metadata" {
+    provide { std.sys.Host } {
+        let m = demo()
+        let _ = update(mut m, .Record)
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(8192, 1100.0, 680.0)
+        settle(mut w, m, mut sh)
+        let said = std.text.from_utf8_lossy(w.a11y.curr.name_bytes())
+        assert said.contains("Switch to daylight theme")
+        assert said.contains("Search commands")
+        assert said.contains("Add dock tab")
+        let rec_row = dock_id(m, .Controls).child("buttons").child("on-air").child("record")
+        let pause_id = rec_row.child("pause")
+        let split_id = rec_row.child("split")
+        assert w.a11y.speak(pause_id).contains("Pause recording")
+        assert w.a11y.speak(split_id).contains("Split recording file")
+        assert said.contains(" volume")
+        assert said.contains("Mute ")
+        // Disabled button (Edit layout when locked) carries ui.DISABLED ("dimmed").
+        let _ = update(mut m, .Desk(.Lock))
+        redraw(mut w, m, mut sh)
+        let edit_id = at(["app", "main", "title", "right", "edit"])
+        assert w.a11y.speak(edit_id).contains("dimmed")
+    }
+}
+
+test "p107 round 2: hold focus race, menu-open, picker, Windows key-up, repeat guard, focus restore, idle quit, vcam, notes, global menu chords" {
+    let m = live_model()
+    m.now_ms = 1000
+    m.raw = merge(m.raw, jo([("hotkeys", jo([
+        ("ptt", jo([("keys", js("ctrl+alt+v")), ("action", js("audio.push_to_talk")), ("args", jo([("source", js("mic"))]))])),
+        ("ptm", jo([("keys", js("ctrl+alt+m")), ("action", js("audio.push_to_mute")), ("args", jo([("source", js("mic"))]))])),
+        ("f10g", jo([("keys", js("f10")), ("action", js("cover.toggle"))])),
+    ]))]))
+
+    // B1: mounted frame-hold without focus (after take_focus consumed focus_at) releases immediately.
+    let _ = update(mut m, .FrameX(.HoldPress("ptt")))
+    assert take_focus(mut m, ui.key("app")) == .Some(frame_hold_id())
+    let rel0: Vec<Cmd> = []
+    assert !frame_hold_focus_at(mut m, mut rel0, ui.Id.none(), false) && rel0.is_empty()
+    assert frame_hold_focus_at(mut m, mut rel0, ui.key("other"), true)
+    assert isocast.proto.text(params_of(rel0, "hotkeys_input"), "phase", "") == "release" && m.framex.held.is_empty()
+    assert m.desk.focus_at.is_none()
+
+    // NB2: blur/click release suppresses OS key repeats (including initial delay) until a pause.
+    m.now_ms = 1500
+    assert update(mut m, .FrameX(.HoldPress("ptt"))).is_empty()
+    m.now_ms = 1700
+    assert update(mut m, .FrameX(.HoldPress("ptt"))).is_empty()
+    m.now_ms = 1960
+    let fresh = update(mut m, .FrameX(.HoldPress("ptt")))
+    assert isocast.proto.text(params_of(fresh, "hotkeys_input"), "phase", "") == "press" && m.framex.held.len() == 1
+
+    // B2: native macOS menu-open releases active holds without suppressing a later press.
+    let mo = update(mut m, .Desktop("menu-open"))
+    assert isocast.proto.text(params_of(mo, "hotkeys_input"), "phase", "") == "release" && m.framex.held.is_empty()
+    let _ = update(mut m, .FrameX(.HoldPress("ptt")))
+    assert m.framex.held.len() == 1
+    m.framex.pick = .Some(FramePick { id: 1u64, to: "edit:x", kind: 0u32 })
+    assert !frame_can_hold(m)
+    let pk = update(mut m, .Nop)
+    assert isocast.proto.text(params_of(pk, "hotkeys_input"), "phase", "") == "release" && m.framex.held.is_empty()
+    m.framex.pick = .None
+
+    // NB3: normal release restores the previously focused widget; blur does not.
+    let prev = ui.key("app").child("prev-field")
+    let noop: Vec<Cmd> = []
+    assert !frame_hold_focus_at(mut m, mut noop, prev, false) && m.framex.last_focus == prev
+    let _ = update(mut m, .FrameX(.HoldPress("ptt")))
+    assert take_focus(mut m, ui.key("app")) == .Some(frame_hold_id())
+    let _ = update(mut m, .FrameX(.HoldKeyUp(.Char { ch: 118u32 })))
+    assert take_focus(mut m, ui.key("app")) == .Some(prev)
+
+    // NB1: on Windows, any key-up releases all holds (dead-key guard).
+    let _ = update(mut m, .FrameX(.HoldPress("ptt")))
+    let _ = update(mut m, .FrameX(.HoldPress("ptm")))
+    let _ = take_focus(mut m, ui.key("app"))
+    let win_rel: Vec<Cmd> = []
+    frame_hold_key_up_for(mut m, mut win_rel, .Space, .Windows)
+    assert m.framex.held.is_empty() && win_rel.len() == 2
+
+    // NB4: idle quit releases holds before emitting .Quit.
+    let _ = update(mut m, .FrameX(.HoldPress("ptt")))
+    let q = update(mut m, .QuitAsk)
+    assert q.len() == 2 && isocast.proto.text(params_of(q, "hotkeys_input"), "phase", "") == "release" && q[1] is .Quit
+
+    // NB4: F13..F20 stay ONLY_ENGINE on macOS/Windows; Linux strips "use focused input" for holds.
+    let talk = Action { label: "", action: "audio.push_to_talk", msg: .Nop }
+    let reg_plain = jo([("registrations", ja([jo([("binding", js("x")), ("global", jn(false))])]))])
+    for os in [std.os.Os.MacOs, .Windows] {
+        assert keys_note_for(os, reg_plain, talk, "x", "f12").contains("in front")
+        assert keys_note_for(os, reg_plain, talk, "x", "f13") == ONLY_ENGINE
+        assert keys_note_for(os, reg_plain, talk, "x", "f20") == ONLY_ENGINE
+    }
+    let reg_warn = jo([("registrations", ja([
+        jo([("binding", js("x")), ("global", jn(false)), ("warning", js("the desktop's GlobalShortcuts portal did not bind it; use focused input"))]),
+        jo([("binding", js("y")), ("global", jn(false)), ("warning", js("you declined the desktop's shortcut dialog; change a hotkey or restart Isocast to be asked again, or use focused input"))]),
+    ]))])
+    let lx = keys_note_for(.Linux, reg_warn, talk, "x", "ctrl+alt+v")
+    let ly = keys_note_for(.Linux, reg_warn, talk, "y", "ctrl+alt+v")
+    assert !lx.contains("use focused input") && lx.contains(ONLY_ENGINE)
+    assert !ly.contains("use focused input") && ly.contains(ONLY_ENGINE)
+
+    // B3: Windows virtual camera requires windows-directshow and removable=true via diag_vcam_unavailable.
+    let wm = live_model()
+    wm.engine_os = "windows"
+    wm.caps = ["virtual_camera_status", "virtual_camera_start", "virtual_camera_stop"]
+    learn(mut wm, "virtual_camera_status", jo([("state", js("stopped")), ("transport", js("shm-win")), ("removable", jn(true))]))
+    assert !frame_vcam_available(wm)
+    learn(mut wm, "virtual_camera_status", jo([("state", js("stopped")), ("transport", js("windows-directshow")), ("removable", jn(false))]))
+    assert !frame_vcam_available(wm)
+    learn(mut wm, "virtual_camera_status", jo([("state", js("stopped")), ("transport", js("windows-directshow")), ("installable", jn(true)), ("removable", jn(true))]))
+    assert frame_vcam_available(wm)
+
+    // NB5: engine-owned global F10 does not open the in-window menu bar.
+    learn(mut m, "hotkeys_get", jo([("registrations", ja([jo([("binding", js("f10g")), ("global", jn(true)), ("warning", .Null)])]))]))
+    let owned = frame_engine_global_chords(m)
+    assert (owned.any { c => c.0 == ui.KeyIn.F { n: 10u8 } && c.1 == ui.Mods {} })
+    if frame_has_menubar(here()) {
+        provide { std.sys.Host } {
+            let sh = ui.FakeShell {}
+            let w = ui.Scene.open<Msg>(8192, 1100.0, 680.0)
+            settle(mut w, m, mut sh)
+            press(mut w, mut m, mut sh, [ui.Input.Key { key: .F { n: 10u8 }, mods: ui.Mods {} }])
+            assert m.framex.menu.is_none()
+        }
     }
 }

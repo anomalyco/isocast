@@ -62,6 +62,13 @@ priv fn session(mut r: Response, value: str) fails { Error } {
     }
 }
 
+priv fn challenge_rank(c: Challenge) -> u8 {
+    match c {
+        .Basic { .. } => 1,
+        .Digest(d) => if d.algorithm is .Sha256 { 3 } else { 2 },
+    }
+}
+
 priv fn headers(raw: [u8]) -> Response fails { Error } {
     let text = std.bytes.to_str(raw) ?? fail .Header
     let lines = text.split("\r\n")
@@ -91,7 +98,11 @@ priv fn headers(raw: [u8]) -> Response fails { Error } {
             "transport" => r.transport = .Some(parse_transport(v)?),
             "www-authenticate" => {
                 let auth = parse_challenge(v)?
-                if r.challenge is .None || auth is .Digest(_) { r.challenge = .Some(move auth) }
+                let better = match r.challenge {
+                    .None => true,
+                    .Some(cur) => challenge_rank(auth) > challenge_rank(cur),
+                }
+                if better { r.challenge = .Some(move auth) }
             }
             "content-base" => r.content_base = parse_url(v)?.redacted_url(),
             "rtp-info" => r.rtp_info = move v,
@@ -164,6 +175,23 @@ test "bounds and injection" {
     let _ = d.push('R')?
     for _ in 1..16384 { let _ = d.push('a')? }
     assert (try d.push('a')) is .Err(.TooLarge) && (try d.finish()) is .Err(.Truncated)
+    // Prefer Digest SHA-256 over MD5 and Basic regardless of header order.
+    let sha = "WWW-Authenticate: Digest realm=\"c\", nonce=\"n\", algorithm=SHA-256\r\n"
+    let md5 = "WWW-Authenticate: Digest realm=\"c\", nonce=\"n\", algorithm=MD5\r\n"
+    let bas = "WWW-Authenticate: Basic realm=\"c\"\r\n"
+    for hdrs in ["$sha$md5$bas", "$bas$md5$sha", "$md5$sha"] {
+        let resp = unpack(reply(401, 1, hdrs, ""))?
+        assert resp.challenge is .Some(.Digest(dc)) && dc.algorithm is .Sha256
+    }
+    let resp2 = unpack(reply(401, 1, "$md5$bas", ""))?
+    assert resp2.challenge is .Some(.Digest(dc2)) && dc2.algorithm is .Md5
+    // Static and explicit G.711 PCMU/PCMA SDP tracks; AAC preferred when both offered.
+    let g0 = parse_sdp("m=audio 0 RTP/AVP 0\na=control:a0\n", "rtsp://cam/")?
+    assert g0.tracks[0].codec is .Pcmu && g0.tracks[0].clock == 8000 && g0.tracks[0].channels == 1
+    let g8 = parse_sdp("m=audio 0 RTP/AVP 8\na=rtpmap:8 PCMA/8000/1\na=control:a8\n", "rtsp://cam/")?
+    assert g8.tracks[0].codec is .Pcma && g8.tracks[0].payload_type == 8
+    let both = parse_sdp("m=audio 0 RTP/AVP 0 97\na=rtpmap:0 PCMU/8000\na=rtpmap:97 MPEG4-GENERIC/48000/2\n", "rtsp://cam/")?
+    assert both.tracks[0].codec is .Aac
 }
 
 test "fuzz demux URL SDP and challenge" (seed: u64, mut t: std.Tape) {

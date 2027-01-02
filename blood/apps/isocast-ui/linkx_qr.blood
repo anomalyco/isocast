@@ -1,0 +1,416 @@
+/// Clean-room ISO/IEC 18004 QR Code Model 2 encoder (Byte mode, EC level M,
+/// versions 1..10, up to 213 bytes) and flat canvas renderer.
+namespace isocast_ui
+
+pub struct LinkQr {
+    pub size: u32 = 0,
+    pub dark: Vec<bool> = [],
+}
+
+// ISO/IEC 18004 Table 9, EC level M, versions 1..10:
+// (ec_per_block, g1_blocks, g1_data, g2_blocks, g2_data)
+priv const LINK_QR_EC_M: [(u64, u64, u64, u64, u64); 10] = [
+    (10, 1, 16, 0, 0),   // V1:  26 cw,  16 data (14 B)
+    (16, 1, 28, 0, 0),   // V2:  44 cw,  28 data (26 B)
+    (26, 1, 44, 0, 0),   // V3:  70 cw,  44 data (42 B)
+    (18, 2, 32, 0, 0),   // V4: 100 cw,  64 data (62 B)
+    (24, 2, 43, 0, 0),   // V5: 134 cw,  86 data (84 B)
+    (16, 4, 27, 0, 0),   // V6: 172 cw, 108 data (106 B)
+    (18, 4, 31, 0, 0),   // V7: 196 cw, 124 data (122 B)
+    (22, 2, 38, 2, 39),  // V8: 242 cw, 154 data (152 B)
+    (22, 3, 36, 2, 37),  // V9: 292 cw, 182 data (180 B)
+    (26, 4, 43, 1, 44),  // V10: 346 cw, 216 data (213 B)
+]
+
+priv fn link_qr_align(ver: u64) -> Vec<u64> {
+    match ver {
+        2 => [6, 18],
+        3 => [6, 22],
+        4 => [6, 26],
+        5 => [6, 30],
+        6 => [6, 34],
+        7 => [6, 22, 38],
+        8 => [6, 24, 42],
+        9 => [6, 26, 46],
+        10 => [6, 28, 50],
+        _ => [],
+    }
+}
+
+priv fn link_qr_gf_mul(x: u8, y: u8) -> u8 {
+    let z = 0u32
+    let a = x.to_u32()
+    let b = y.to_u32()
+    for _ in 0..8 {
+        if (b & 1) != 0 { z ^= a }
+        let hi = (a & 0x80) != 0
+        a = (a << 1) & 0xff
+        if hi { a ^= 0x1d }
+        b >>= 1
+    }
+    z.to_u8()
+}
+
+priv fn link_qr_rs_divisor(degree: u64) -> Vec<u8> {
+    let res = Vec.filled(degree, 0u8)
+    res[degree - 1] = 1
+    let root = 1u8
+    for _ in 0..degree {
+        for j in 0..degree {
+            res[j] = link_qr_gf_mul(res[j], root)
+            if j + 1 < degree { res[j] ^= res[j + 1] }
+        }
+        root = link_qr_gf_mul(root, 2u8)
+    }
+    res
+}
+
+priv fn link_qr_rs_rem(data: [u8], div: Vec<u8>) -> Vec<u8> {
+    let deg = div.len()
+    let rem = Vec.filled(deg, 0u8)
+    for b in data {
+        let factor = b ^ rem[0]
+        for j in 0..deg - 1 { rem[j] = rem[j + 1] }
+        rem[deg - 1] = 0
+        for j in 0..deg { rem[j] ^= link_qr_gf_mul(div[j], factor) }
+    }
+    rem
+}
+
+priv fn link_qr_push_bits(mut bits: Vec<bool>, val: u64, count: u64) {
+    for i in 0..count {
+        let shift = count - 1 - i
+        bits.push(((val >> shift) & 1) != 0)
+    }
+}
+
+priv fn link_qr_set_fn(mut mod_dark: Vec<bool>, mut is_fn: Vec<bool>, n: u64, r: u64, c: u64, v: bool) {
+    let ix = r * n + c
+    mod_dark[ix] = v
+    is_fn[ix] = true
+}
+
+priv fn link_qr_finder(mut d: Vec<bool>, mut f: Vec<bool>, n: u64, cr: i64, cc: i64) {
+    let ni = n.to_i64()
+    for dy in -4i64..=4 {
+        for dx in -4i64..=4 {
+            let r = cr + dy
+            let c = cc + dx
+            if r < 0 || r >= ni || c < 0 || c >= ni { continue }
+            let ay = if dy < 0 { -dy } else { dy }
+            let ax = if dx < 0 { -dx } else { dx }
+            let dist = if ay > ax { ay } else { ax }
+            link_qr_set_fn(mut d, mut f, n, r.to_u64(), c.to_u64(), dist != 2 && dist != 4)
+        }
+    }
+}
+
+priv fn link_qr_align_box(mut d: Vec<bool>, mut f: Vec<bool>, n: u64, cr: u64, cc: u64) {
+    for dy in -2i64..=2 {
+        for dx in -2i64..=2 {
+            let ay = if dy < 0 { -dy } else { dy }
+            let ax = if dx < 0 { -dx } else { dx }
+            let dist = if ay > ax { ay } else { ax }
+            let r = (cr.to_i64() + dy).to_u64()
+            let c = (cc.to_i64() + dx).to_u64()
+            link_qr_set_fn(mut d, mut f, n, r, c, dist != 1)
+        }
+    }
+}
+
+priv fn link_qr_format(mut d: Vec<bool>, mut f: Vec<bool>, n: u64, mask: u64) {
+    // EC level M has format indicator 0b00.
+    let data = mask & 7
+    let rem = data
+    for _ in 0..10 { rem = (rem << 1) ^ ((rem >> 9) * 0x537) }
+    let bits = ((data << 10) | rem) ^ 0x5412
+    for k in 0u64..=5 { link_qr_set_fn(mut d, mut f, n, k, 8, ((bits >> k) & 1) != 0) }
+    link_qr_set_fn(mut d, mut f, n, 7, 8, ((bits >> 6) & 1) != 0)
+    link_qr_set_fn(mut d, mut f, n, 8, 8, ((bits >> 7) & 1) != 0)
+    link_qr_set_fn(mut d, mut f, n, 8, 7, ((bits >> 8) & 1) != 0)
+    for k in 9u64..15 { link_qr_set_fn(mut d, mut f, n, 8, 14 - k, ((bits >> k) & 1) != 0) }
+    for k in 0u64..8 { link_qr_set_fn(mut d, mut f, n, 8, n - 1 - k, ((bits >> k) & 1) != 0) }
+    for k in 8u64..15 { link_qr_set_fn(mut d, mut f, n, n - 15 + k, 8, ((bits >> k) & 1) != 0) }
+    link_qr_set_fn(mut d, mut f, n, n - 8, 8, true)
+}
+
+priv fn link_qr_version(mut d: Vec<bool>, mut f: Vec<bool>, n: u64, ver: u64) {
+    if ver < 7 { return }
+    let rem = ver
+    for _ in 0..12 { rem = (rem << 1) ^ ((rem >> 11) * 0x1f25) }
+    let bits = (ver << 12) | rem
+    for i in 0u64..18 {
+        let bit = ((bits >> i) & 1) != 0
+        let a = n - 11 + (i % 3)
+        let c = i / 3
+        link_qr_set_fn(mut d, mut f, n, a, c, bit)
+        link_qr_set_fn(mut d, mut f, n, c, a, bit)
+    }
+}
+
+priv fn link_qr_mask_bit(mask: u64, r: u64, c: u64) -> bool {
+    match mask {
+        0 => (r + c) % 2 == 0,
+        1 => r % 2 == 0,
+        2 => c % 3 == 0,
+        3 => (r + c) % 3 == 0,
+        4 => (r / 2 + c / 3) % 2 == 0,
+        5 => (r * c) % 2 + (r * c) % 3 == 0,
+        6 => ((r * c) % 2 + (r * c) % 3) % 2 == 0,
+        _ => ((r + c) % 2 + (r * c) % 3) % 2 == 0,
+    }
+}
+
+priv fn link_qr_penalty(d: Vec<bool>, n: u64) -> u64 {
+    let score = 0u64
+    // Rule 1: runs of 5+ identical modules in rows and columns.
+    for r in 0..n {
+        let run = 1u64
+        for c in 1..n {
+            if d[r * n + c] == d[r * n + c - 1] { run += 1 }
+            else { if run >= 5 { score += 3 + (run - 5) }; run = 1 }
+        }
+        if run >= 5 { score += 3 + (run - 5) }
+    }
+    for c in 0..n {
+        let run = 1u64
+        for r in 1..n {
+            if d[r * n + c] == d[(r - 1) * n + c] { run += 1 }
+            else { if run >= 5 { score += 3 + (run - 5) }; run = 1 }
+        }
+        if run >= 5 { score += 3 + (run - 5) }
+    }
+    // Rule 2: 2x2 blocks of the same color.
+    for r in 0..n - 1 {
+        for c in 0..n - 1 {
+            let v = d[r * n + c]
+            if v == d[r * n + c + 1] && v == d[(r + 1) * n + c] && v == d[(r + 1) * n + c + 1] {
+                score += 3
+            }
+        }
+    }
+    // Rule 3: finder-like 1:1:3:1:1 with 4 light modules on either side.
+    let p1: [bool; 11] = [true, false, true, true, true, false, true, false, false, false, false]
+    let p2: [bool; 11] = [false, false, false, false, true, false, true, true, true, false, true]
+    if n >= 11 {
+        for r in 0..n {
+            for c in 0..=n - 11 {
+                let m1 = true
+                let m2 = true
+                for k in 0u64..11 {
+                    let v = d[r * n + c + k]
+                    if v != p1[k] { m1 = false }
+                    if v != p2[k] { m2 = false }
+                }
+                if m1 || m2 { score += 40 }
+            }
+        }
+        for c in 0..n {
+            for r in 0..=n - 11 {
+                let m1 = true
+                let m2 = true
+                for k in 0u64..11 {
+                    let v = d[(r + k) * n + c]
+                    if v != p1[k] { m1 = false }
+                    if v != p2[k] { m2 = false }
+                }
+                if m1 || m2 { score += 40 }
+            }
+        }
+    }
+    // Rule 4: balance of dark and light modules.
+    let dark = 0u64
+    for v in d { if v { dark += 1 } }
+    let total = n * n
+    let pct = (dark * 100) / total
+    let diff = if pct >= 50 { pct - 50 } else { 50 - pct }
+    score + (diff / 5) * 10
+}
+
+/// Encode `text` (1..213 UTF-8 bytes) as a QR Code (Model 2, EC level M).
+/// Returns an empty `LinkQr` (`size == 0`) if empty or longer than 213 bytes.
+pub fn link_qr_encode(text: str) -> LinkQr {
+    let raw = std.bytes.of_str(text)
+    if raw.is_empty() { return LinkQr {} }
+    let ver = 0u64
+    for v in 1u64..=10 {
+        let (_, g1b, g1d, g2b, g2d) = LINK_QR_EC_M[v - 1]
+        let data_cw = g1b * g1d + g2b * g2d
+        let hdr = if v < 10 { 12u64 } else { 20u64 }
+        if hdr + raw.len() * 8 <= data_cw * 8 { ver = v; break }
+    }
+    if ver == 0 { return LinkQr {} }
+    let (ec_len, g1b, g1d, g2b, g2d) = LINK_QR_EC_M[ver - 1]
+    let data_cw = g1b * g1d + g2b * g2d
+    let cap_bits = data_cw * 8
+
+    let bits: Vec<bool> = []
+    link_qr_push_bits(mut bits, 4, 4) // Byte mode 0100
+    link_qr_push_bits(mut bits, raw.len(), if ver < 10 { 8 } else { 16 })
+    for b in raw { link_qr_push_bits(mut bits, b.to_u64(), 8) }
+    let term = std.num.min(4u64, cap_bits - bits.len())
+    link_qr_push_bits(mut bits, 0, term)
+    while bits.len() % 8 != 0 { bits.push(false) }
+    let pad = 0xecu64
+    while bits.len() < cap_bits {
+        link_qr_push_bits(mut bits, pad, 8)
+        pad = if pad == 0xec { 0x11 } else { 0xec }
+    }
+    let data = Vec.filled(data_cw, 0u8)
+    for i in 0..bits.len() {
+        if bits[i] { data[i / 8] |= (1u8 << (7 - (i % 8)).to_u8()) }
+    }
+
+    // Split into RS blocks and interleave data then EC codewords.
+    let div = link_qr_rs_divisor(ec_len)
+    let blocks: Vec<Vec<u8>> = []
+    let eccs: Vec<Vec<u8>> = []
+    let pos = 0u64
+    let num_blocks = g1b + g2b
+    for bi in 0..num_blocks {
+        let blen = if bi < g1b { g1d } else { g2d }
+        let slice = data[pos..pos + blen]
+        eccs.push(link_qr_rs_rem(slice, div))
+        blocks.push(slice.to_vec())
+        pos += blen
+    }
+    let max_d = if g2d > g1d { g2d } else { g1d }
+    let codewords: Vec<u8> = []
+    for i in 0..max_d {
+        for bi in 0..num_blocks {
+            if i < blocks[bi].len() { codewords.push(blocks[bi][i]) }
+        }
+    }
+    for i in 0..ec_len {
+        for bi in 0..num_blocks { codewords.push(eccs[bi][i]) }
+    }
+
+    // Build function patterns.
+    let n = 17 + 4 * ver
+    let base = Vec.filled(n * n, false)
+    let is_fn = Vec.filled(n * n, false)
+    for i in 0..n {
+        link_qr_set_fn(mut base, mut is_fn, n, 6, i, i % 2 == 0)
+        link_qr_set_fn(mut base, mut is_fn, n, i, 6, i % 2 == 0)
+    }
+    let ni = n.to_i64()
+    link_qr_finder(mut base, mut is_fn, n, 3, 3)
+    link_qr_finder(mut base, mut is_fn, n, 3, ni - 4)
+    link_qr_finder(mut base, mut is_fn, n, ni - 4, 3)
+    let align = link_qr_align(ver)
+    let al = align.len()
+    for i in 0..al {
+        for j in 0..al {
+            if (i == 0 && j == 0) || (i == 0 && j == al - 1) || (i == al - 1 && j == 0) { continue }
+            link_qr_align_box(mut base, mut is_fn, n, align[i], align[j])
+        }
+    }
+    link_qr_format(mut base, mut is_fn, n, 0)
+    link_qr_version(mut base, mut is_fn, n, ver)
+
+    // Place codeword bits in upward/downward 2-column zig-zag.
+    let bit_ix = 0u64
+    let total_bits = codewords.len() * 8
+    let right = n - 1
+    let upward = true
+    loop {
+        if right == 6 { right = 5 }
+        for step in 0..n {
+            let r = if upward { n - 1 - step } else { step }
+            for j in 0u64..2 {
+                let c = right - j
+                if !is_fn[r * n + c] && bit_ix < total_bits {
+                    let b = ((codewords[bit_ix / 8] >> (7 - (bit_ix % 8)).to_u8()) & 1) != 0
+                    base[r * n + c] = b
+                    bit_ix += 1
+                }
+            }
+        }
+        upward = !upward
+        if right < 2 { break }
+        right -= 2
+    }
+
+    // Choose the lowest-penalty mask among 0..7.
+    let best_score = std.u64.MAX
+    let best = base.clone()
+    for mask in 0u64..8 {
+        let cand = base.clone()
+        for r in 0..n {
+            for c in 0..n {
+                if !is_fn[r * n + c] && link_qr_mask_bit(mask, r, c) {
+                    cand[r * n + c] = !cand[r * n + c]
+                }
+            }
+        }
+        let fn_tmp = is_fn.clone()
+        link_qr_format(mut cand, mut fn_tmp, n, mask)
+        let sc = link_qr_penalty(cand, n)
+        if sc < best_score {
+            best_score = sc
+            best = move cand
+        }
+    }
+    LinkQr { size: n.to_u32(), dark: move best }
+}
+
+/// Draw a cached QR code on a flat white square with a 4-module quiet zone.
+/// Uses pixel-snapped solid-fill boxes for coalesced horizontal runs so there
+/// are no anti-aliased stroke seams between adjacent rows and no canvas cap.
+priv fn link_draw_qr(mut v: ui.View<Msg>, key: str, qr: LinkQr, box_pt: f32) {
+    let n = qr.size.to_u64()
+    if n == 0 || qr.dark.len() != n * n { return }
+    let modules = n + 8
+    let cell = std.num.max(2.0f32, (box_pt / modules.to_f32()).floor())
+    let inner = cell * n.to_f32()
+    let quiet = cell * 4.0
+    let white_st = v.style(ui.Style { bg: .Some(rgb(0xffffffu32)) })
+    let black_st = v.style(ui.Style { bg: .Some(rgb(0x000000u32)) })
+    let total = inner + quiet * 2.0
+    let extra = if (total.to_u64() % 2) == 1 { 1.0f32 } else { 0.0f32 }
+    v.col(key, ui.Box {
+        w: .Fixed { pt: total + extra },
+        h: .Fixed { pt: total + extra },
+        pad: ui.Insets { top: quiet, left: quiet, right: quiet + extra, bottom: quiet + extra },
+        style: white_st,
+    }) { mut v =>
+        for r in 0..n {
+            v.row_ix(r, ui.Box { w: .Fixed { pt: inner }, h: .Fixed { pt: cell } }) { mut v =>
+                let col = 0u64
+                let seg = 0u64
+                while col < n {
+                    let is_dark = qr.dark[r * n + col]
+                    let s = col
+                    while col < n && qr.dark[r * n + col] == is_dark { col += 1 }
+                    let w = (col - s).to_f32() * cell
+                    if is_dark {
+                        v.row_ix(seg, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: cell }, style: black_st }) { mut _v => () }
+                    } else if col < n {
+                        v.row_ix(seg, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: cell } }) { mut _v => () }
+                    }
+                    seg += 1
+                }
+            }
+        }
+    }
+}
+
+test "QR encoder selects exact versions, keeps finder patterns and rejects oversize input" {
+    assert link_qr_encode("").size == 0
+    let v1 = link_qr_encode("https://a.b")
+    assert v1.size == 21 && v1.dark.len() == 441
+    // Top-left finder corner (0,0) dark, (1,1) light, (3,3) dark, dark module (13,8) dark.
+    assert v1.dark[0] && !v1.dark[22] && v1.dark[3 * 21 + 3] && v1.dark[13 * 21 + 8]
+    let srt_qr = link_qr_encode("srt://192.168.1.20:9000?mode=caller&latency=120")
+    assert srt_qr.size == 33 // 47 bytes -> V4-M (cap 62)
+    let whip_qr = link_qr_encode("https://192.168.1.20:8443/cam#token=0123456789abcdef0123456789abcdef&source=phone")
+    assert whip_qr.size == 37 // 81 bytes -> V5-M (cap 84)
+    let s7 = ""
+    for _ in 0..120 { s7.push("a") }
+    assert link_qr_encode(s7).size == 45
+    let s10 = ""
+    for _ in 0..213 { s10.push("b") }
+    assert link_qr_encode(s10).size == 57
+    s10.push("c")
+    assert link_qr_encode(s10).size == 0
+}

@@ -62,7 +62,11 @@ static bool bind_handle(Api *api, Library lib) {
 #undef GET
     Version v = {0};
     api->version(&v);
+#ifdef __linux__
+    if (v.major != 2 || v.minor < 6) goto bad;
+#else
     if (v.major != 2 || (v.minor != 5 && v.minor != 6)) goto bad;
+#endif
     // Reject stub libraries such as Fedora's noopenh264, which export the
     // symbols and report version 2.6 but cannot create an encoder.
     Encoder *probe = NULL;
@@ -79,15 +83,19 @@ bad:
     return false;
 }
 
-static bool bind_library(Api *api, const char *name) {
-    return bind_handle(api, load(name));
-}
-
 #ifdef __linux__
 static bool bind_ctx(void *ctx, void *lib) {
     return bind_handle((Api *)ctx, lib);
 }
 #endif
+
+static bool bind_library(Api *api, const char *name) {
+#ifdef __linux__
+    return oh264_bind_supplied(bind_ctx, api, load(name));
+#else
+    return bind_handle(api, load(name));
+#endif
+}
 
 /* An explicit override is authoritative, including when incompatible. */
 static bool resolve(Api *api, const uint8_t *path, size_t len) {

@@ -1,0 +1,959 @@
+/// OBS audio filters, video filters, Advanced Masks, and Source Record to ISO.
+namespace isocast.obs
+
+priv const MAX_FILTERS_CHAIN: u64 = 64
+priv const MAX_PIC_DIM: i64 = 8192
+priv const MAX_MASK_CHAIN: u64 = 16
+priv const PI_F64: f64 = 3.141592653589793
+priv const DEG_TO_RAD: f64 = 0.017453292519943295
+
+priv struct IsoPlan {
+    priv sources: Vec<str> = [],
+    priv audio_pairs: Vec<(str, str)> = [],
+    priv has_encoder: bool = false,
+    priv codec: str = "",
+    priv quality: u64 = 70,
+}
+
+@derive(Copy)
+priv struct FilterCtx {
+    priv from_w: u64,
+    priv from_h: u64,
+    priv to_w: u64,
+    priv to_h: u64,
+    priv prefer_hevc: bool,
+    priv total: u64 = 0,
+}
+
+priv fn is_audio_filter(base: str) -> bool {
+    base is "gain_filter" | "noise_gate_filter" | "noise_suppress_filter" |
+        "compressor_filter" | "limiter_filter" | "expander_filter" |
+        "upward_compressor_filter" | "basic_eq_filter" | "invert_polarity_filter" |
+        "vst_filter" | "vst2_filter" | "vst3_filter"
+}
+
+priv fn is_vst_tag(tag: str) -> bool {
+    std.text.ascii_lower_str(tag).contains("vst")
+}
+
+priv fn filter_opacity(raw_kind: str, s: std.json.DocNode) -> f64 {
+    let v = if raw_kind.ends_with("_v2") {
+        raw_number(s, "opacity") ?? 1.0
+    } else {
+        (raw_number(s, "opacity") ?? 100.0) / 100.0
+    }
+    v.clamp(0.0, 1.0)
+}
+
+priv fn clamped_num(s: std.json.DocNode, key: str, fallback: f64, lo: f64, hi: f64) -> f64 {
+    (raw_number(s, key) ?? fallback).clamp(lo, hi)
+}
+
+priv fn key_color_pair(s: std.json.DocNode, fallback: str) -> (str, str) {
+    let custom = obs_color(int_val(s, "key_color") ?? 0x00FF00, false)
+    let raw = text(s, "key_color_type")
+    let kind = if raw.is_empty() { fallback } else { raw }
+    match kind {
+        "green" => ("green", custom),
+        "blue" => ("blue", custom),
+        "magenta" => ("magenta", custom),
+        "red" => ("custom", "#ff0000"),
+        _ => ("custom", custom),
+    }
+}
+
+priv fn write_audio_filter(
+    mut w: std.json.Writer,
+    where_: str,
+    owner_id: str,
+    f: std.json.DocNode,
+    base: str,
+    enabled: bool,
+    c: Catalog,
+    mut keys: std.BTreeMap<str, u64>,
+    mut inserts: u64,
+    mut report: ImportResult,
+) -> bool {
+    let raw_kind = obs_kind_raw(f)
+    if is_vst_tag(raw_kind) || is_vst_tag(base) {
+        skip(mut report, where_, raw_kind, "VST/VST2/VST3 plugins, paths and saved state cannot be imported")
+        return false
+    }
+    let s = f.get("settings") ?? f
+    let kind = match base {
+        "gain_filter" => "gain",
+        "invert_polarity_filter" => "invert_polarity",
+        "noise_gate_filter" => "noise_gate",
+        "noise_suppress_filter" => "noise_suppression",
+        "compressor_filter" => "compressor",
+        "expander_filter" => "expander",
+        "upward_compressor_filter" => "upward_compressor",
+        "limiter_filter" => "limiter",
+        "basic_eq_filter" => "equalizer",
+        _ => "",
+    }
+    if kind.is_empty() {
+        skip(mut report, where_, raw_kind, "there is no matching audio filter")
+        return false
+    }
+    let cost = 1u64
+    let out_gain = if s.get("output_gain").is_some() { clamped_num(s, "output_gain", 0.0, -32.0, 32.0) } else { 0.0 }
+    if (kind == "expander" || kind == "upward_compressor") && out_gain != 0.0 { cost = 2 }
+    if enabled && inserts + cost > MAX_FILTERS_CHAIN {
+        skip(mut report, where_, raw_kind, "more than 64 enabled audio filter inserts on one source")
+        return false
+    }
+    if enabled { inserts += cost }
+    let fname = text(f, "name")
+    let fallback = slug(kind, "filter")
+    let fid = unique_id(mut keys, fname, fallback)
+    w.begin_object()
+    if fid != kind { w.field_str("id", fid) }
+    if !enabled { w.field_bool("enabled", false) }
+    w.field_str("kind", kind)
+    match kind {
+        "gain" => {
+            if s.get("db").is_some() { w.field_f64("gain_db", clamped_num(s, "db", 0.0, -30.0, 30.0)) }
+        },
+        "noise_gate" => {
+            let has_open = s.get("open_threshold").is_some()
+            let has_close = s.get("close_threshold").is_some()
+            let open = clamped_num(s, "open_threshold", -26.0, -96.0, 0.0)
+            let close = clamped_num(s, "close_threshold", -32.0, -96.0, 0.0)
+            if close > open {
+                note(mut report, "filter", "$where_: close threshold was above open threshold; clamped to match")
+                close = open
+                has_close = true
+            }
+            if has_open { w.field_f64("open_threshold_db", open) }
+            if has_close { w.field_f64("close_threshold_db", close) }
+            if s.get("attack_time").is_some() { w.field_f64("attack_ms", clamped_num(s, "attack_time", 25.0, 1.0, 10000.0)) }
+            if s.get("hold_time").is_some() { w.field_f64("hold_ms", clamped_num(s, "hold_time", 200.0, 0.0, 10000.0)) }
+            if s.get("release_time").is_some() { w.field_f64("release_ms", clamped_num(s, "release_time", 150.0, 1.0, 10000.0)) }
+        },
+        "noise_suppression" => {
+            let method = text(s, "method")
+            if !method.is_empty() && method != "rnnoise" {
+                note(mut report, "filter", "$where_: uses RNNoise, Isocast's noise suppression, instead of \"$method\"")
+            }
+        },
+        "compressor" | "expander" | "upward_compressor" => {
+            let is_comp = kind == "compressor"
+            if s.get("ratio").is_some() { w.field_f64("ratio", clamped_num(s, "ratio", if is_comp { 10.0 } else { 2.0 }, 1.0, if is_comp { 32.0 } else { 20.0 })) }
+            if s.get("threshold").is_some() { w.field_f64("threshold_db", clamped_num(s, "threshold", if is_comp { -18.0 } else { -40.0 }, -60.0, 0.0)) }
+            if s.get("attack_time").is_some() { w.field_f64("attack_ms", clamped_num(s, "attack_time", if is_comp { 6.0 } else { 10.0 }, 1.0, if is_comp { 500.0 } else { 100.0 })) }
+            if s.get("release_time").is_some() { w.field_f64("release_ms", clamped_num(s, "release_time", if is_comp { 60.0 } else { 50.0 }, 1.0, 1000.0)) }
+            if s.get("output_gain").is_some() { w.field_f64("output_gain_db", out_gain) }
+            if !is_comp {
+                let det = text(s, "detector")
+                w.field_str("detection", if det == "peak" || det == "Peak" { "peak" } else { "rms" })
+            } else {
+                let sc_name = text(s, "sidechain_source")
+                if !sc_name.is_empty() && sc_name != "none" {
+                    let found_id = ""
+                    if c.names.get_cloned(sc_name) is .Some(j) {
+                        let se = c.entries[j]
+                        if !se.kind.is_empty() && se.has_audio && se.id != owner_id {
+                            found_id = se.id.clone()
+                        }
+                    }
+                    if !found_id.is_empty() {
+                        w.field_str("sidechain_source", found_id)
+                    } else {
+                        note(mut report, "filter", "$where_: its sidechain \"$sc_name\" isn't another imported audio source; left out")
+                    }
+                }
+            }
+        },
+        "limiter" => {
+            if s.get("threshold").is_some() { w.field_f64("threshold_db", clamped_num(s, "threshold", -6.0, -60.0, 0.0)) }
+            if s.get("release_time").is_some() { w.field_f64("release_ms", clamped_num(s, "release_time", 60.0, 1.0, 1000.0)) }
+        },
+        "equalizer" => {
+            if s.get("low").is_some() { w.field_f64("low_db", clamped_num(s, "low", 0.0, -20.0, 20.0)) }
+            if s.get("mid").is_some() { w.field_f64("mid_db", clamped_num(s, "mid", 0.0, -20.0, 20.0)) }
+            if s.get("high").is_some() { w.field_f64("high_db", clamped_num(s, "high", 0.0, -20.0, 20.0)) }
+        },
+        _ => {},
+    }
+    w.end_object()
+    true
+}
+
+priv fn apply_source_record(
+    where_: str,
+    owner_id: str,
+    has_video: bool,
+    enabled: bool,
+    f: std.json.DocNode,
+    c: Catalog,
+    prefer_hevc: bool,
+    mut iso: IsoPlan,
+    mut report: ImportResult,
+) {
+    let s = f.get("settings") ?? f
+    if !enabled || (int_val(s, "record_mode") ?? 3) == 0 {
+        report.filters_imported += 1
+        return
+    }
+    if !has_video {
+        skip(mut report, where_, obs_kind_raw(f), "ISO files record sources with a picture; this one has none")
+        return
+    }
+    report.filters_imported += 1
+    if !iso.sources.contains(owner_id) { iso.sources.push(owner_id.clone()) }
+    if flag(s, "different_audio", false) {
+        let aname = text(s, "audio_source")
+        if !aname.is_empty() && c.names.get_cloned(aname) is .Some(j) {
+            let ae = c.entries[j]
+            if !ae.kind.is_empty() && ae.has_audio {
+                let replaced = for k in 0..iso.audio_pairs.len() {
+                    if iso.audio_pairs[k].0 == owner_id {
+                        iso.audio_pairs[k] = (owner_id.clone(), ae.id.clone())
+                        break true
+                    }
+                } else { false }
+                if !replaced { iso.audio_pairs.push((owner_id.clone(), ae.id.clone())) }
+            }
+        }
+    }
+    let codec = match int_val(s, "codec_type") {
+        .Some(v) => match (v & 0xFFFFFFFF).to_u32() {
+            0x68766331 => "hevc",            // hvc1
+            0x61766331 => "h264",            // avc1
+            0x6170636f => "prores422_proxy", // apco
+            0x61706373 => "prores422_lt",    // apcs
+            0x6170636e => "prores422",       // apcn
+            0x61706368 => "prores422_hq",    // apch
+            0x61703468 => "prores4444",      // ap4h
+            _ => if prefer_hevc { "hevc" } else { "h264" },
+        },
+        .None => if prefer_hevc { "hevc" } else { "h264" },
+    }
+    let q = std.num.clamp(int_val(s, "quality") ?? 70, 1, 100).to_u64()
+    if !iso.has_encoder {
+        iso.has_encoder = true
+        iso.codec = codec
+        iso.quality = q
+    } else if iso.codec != codec || iso.quality != q {
+        note(mut report, "filter", "$where_: Source Record filters use different encoders; ISO files all use the first one's")
+    }
+    if flag(s, "scale", false) {
+        note(mut report, "filter", "$where_: ISO files are recorded at the source's own size, not scaled")
+    }
+    let pattern = text(s, "filename_formatting")
+    if !pattern.is_empty() {
+        let prefix = if (try pattern.split_once("%")) is .Ok(pp) { pp.before.clone() } else { pattern.clone() }
+        let ours = "${std.text.ascii_upper_str(owner_id)}-"
+        let end = prefix.len()
+        while end > 0 {
+            let b = prefix.byte(end - 1)
+            if b == '-' || b == '_' || b == ' ' { end -= 1 } else { break }
+        }
+        let wanted = prefix[0..end].clone()
+        if !prefix.is_empty() && prefix != ours && !wanted.is_empty() {
+            note(mut report, "filter", "$where_: Source Record used a custom filename pattern; Isocast names ISO files $ours... from the source's id")
+        }
+    }
+}
+
+priv struct MaskGraph {
+    priv is_src: Vec<bool>,
+    priv scene_fwd: Vec<Vec<u64>>,
+    priv scene_rev: Vec<Vec<u64>>,
+    priv mask_fwd: Vec<Vec<u64>>,
+    priv mask_rev: Vec<Vec<u64>>,
+}
+
+priv fn make_mask_graph(c: Catalog, scene_fwd: Vec<Vec<u64>>) -> MaskGraph {
+    let n = c.entries.len()
+    let is_src = Vec.filled<bool>(n, false)
+    let scene_rev: Vec<Vec<u64>> = []
+    let mask_fwd: Vec<Vec<u64>> = []
+    let mask_rev: Vec<Vec<u64>> = []
+    for i in 0..n {
+        let k = c.entries[i].kind
+        is_src[i] = !k.is_empty() && k != "scene" && k != "group"
+        scene_rev.push([])
+        mask_fwd.push([])
+        mask_rev.push([])
+    }
+    for u in 0..n {
+        for v in scene_fwd[u] {
+            if v < n { scene_rev[v].push(u) }
+        }
+    }
+    MaskGraph { is_src, scene_fwd: scene_fwd.clone(), scene_rev, mask_fwd, mask_rev }
+}
+
+// Memoized longest outgoing mask-step count from `u` in the current DAG,
+// matching `scene_limits.blood`: a source -> target edge adds 1 only when
+// `target` reaches at least one source. Returns (reaches_owner, has_src, depth).
+priv fn mask_down(
+    g: MaskGraph,
+    u: u64,
+    owner: u64,
+    rec: u64,
+    mut state: Vec<u8>,
+    mut memo_src: Vec<bool>,
+    mut memo_d: Vec<u64>,
+) -> (bool, bool, u64) {
+    if u == owner || rec > 512 { return (true, true, MAX_MASK_CHAIN + 1) }
+    if state[u] == 1 { return (true, true, MAX_MASK_CHAIN + 1) }
+    if state[u] == 2 { return (false, memo_src[u], memo_d[u]) }
+    state[u] = 1
+    let u_src = g.is_src[u]
+    let has_src = u_src
+    let best = 0u64
+    let cap = MAX_MASK_CHAIN + 1
+    for v in g.mask_fwd[u] {
+        let (cyc, vs, vd) = mask_down(g, v, owner, rec + 1, mut state, mut memo_src, mut memo_d)
+        if cyc { return (true, true, cap) }
+        if vs { has_src = true }
+        let step = if u_src && vs { 1u64 } else { 0u64 }
+        let cand = std.num.min(cap, vd.saturating_add(step))
+        if cand > best { best = cand }
+    }
+    for v in g.scene_fwd[u] {
+        let (cyc, vs, vd) = mask_down(g, v, owner, rec + 1, mut state, mut memo_src, mut memo_d)
+        if cyc { return (true, true, cap) }
+        if vs { has_src = true }
+        if vd > best { best = vd }
+    }
+    state[u] = 2
+    memo_src[u] = has_src
+    memo_d[u] = best
+    (false, has_src, best)
+}
+
+// Memoized longest incoming mask-step count ending at `u` (which is a source,
+// or reaches a source, so every incoming mask edge from a source counts as +1).
+priv fn mask_up(
+    g: MaskGraph,
+    u: u64,
+    rec: u64,
+    mut state: Vec<u8>,
+    mut memo_d: Vec<u64>,
+) -> u64 {
+    let cap = MAX_MASK_CHAIN + 1
+    if rec > 512 || state[u] == 1 { return cap }
+    if state[u] == 2 { return memo_d[u] }
+    state[u] = 1
+    let best = 0u64
+    for p in g.mask_rev[u] {
+        let pd = mask_up(g, p, rec + 1, mut state, mut memo_d)
+        let step = if g.is_src[p] { 1u64 } else { 0u64 }
+        let cand = std.num.min(cap, pd.saturating_add(step))
+        if cand > best { best = cand }
+    }
+    for p in g.scene_rev[u] {
+        let pd = mask_up(g, p, rec + 1, mut state, mut memo_d)
+        if pd > best { best = pd }
+    }
+    state[u] = 2
+    memo_d[u] = best
+    best
+}
+
+// Order-independent check: adding `owner -> target` (owner is a source) is safe
+// iff it introduces no cycle and `up(owner) + step + down(target) <= 16`.
+priv fn mask_edge_try_add(mut g: MaskGraph, owner: u64, target: u64) -> bool {
+    if owner == target { return false }
+    let n = g.is_src.len()
+    let dstate = Vec.filled<u8>(n, 0u8)
+    let dsrc = Vec.filled<bool>(n, false)
+    let dd = Vec.filled<u64>(n, 0u64)
+    let (cyc, t_src, down) = mask_down(g, target, owner, 0, mut dstate, mut dsrc, mut dd)
+    if cyc { return false }
+    let step = if t_src { 1u64 } else { 0u64 }
+    if step + down > MAX_MASK_CHAIN { return false }
+    let ustate = Vec.filled<u8>(n, 0u8)
+    let ud = Vec.filled<u64>(n, 0u64)
+    let up = mask_up(g, owner, 0, mut ustate, mut ud)
+    if up.saturating_add(step).saturating_add(down) > MAX_MASK_CHAIN { return false }
+    g.mask_fwd[owner].push(target)
+    g.mask_rev[target].push(owner)
+    true
+}
+
+priv fn write_filter_head(mut w: std.json.Writer, kind: str, fname: str, enabled: bool, mut keys: std.BTreeMap<str, u64>) {
+    let fallback = slug(kind, "filter")
+    let fid = unique_id(mut keys, fname, fallback)
+    w.begin_object()
+    if fid != kind { w.field_str("id", fid) }
+    if !enabled { w.field_bool("enabled", false) }
+    w.field_str("kind", kind)
+}
+
+priv fn write_advanced_mask(
+    mut w: std.json.Writer,
+    where_: str,
+    owner_idx: u64,
+    is_scene: bool,
+    fname: str,
+    enabled: bool,
+    s: std.json.DocNode,
+    ctx: FilterCtx,
+    c: Catalog,
+    mut mg: MaskGraph,
+    mut keys: std.BTreeMap<str, u64>,
+    mut report: ImportResult,
+) -> str {
+    if (int_val(s, "mask_effect") ?? 1) == 2 {
+        return "it is an adjustment mask (colour changes through a mask), which Isocast doesn't have; only alpha masks are imported"
+    }
+    let mask_type = int_val(s, "mask_type") ?? 1
+    let sw = raw_number(s, "mask_source_width") ?? 0.0
+    let sh = raw_number(s, "mask_source_height") ?? 0.0
+    let (pw, ph) = if sw >= 1.0 && sh >= 1.0 {
+        (sw, sh)
+    } else {
+        if mask_type == 1 || mask_type == 4 {
+            note(mut report, "filter", "$where_: the masked picture's size isn't saved with the mask; its position and size are read against the collection's canvas")
+        }
+        (ctx.from_w.to_f64(), ctx.from_h.to_f64())
+    }
+    if mask_type == 1 && flag(s, "shape_relative", false) {
+        note(mut report, "filter", "$where_: its Scene View Transformation (positions in the scene) isn't imported; the mask is placed on the source's own picture")
+    }
+    if mask_type == 2 {
+        if is_scene {
+            return "live source and scene masks can only be applied to individual sources"
+        }
+        let channel = match int_val(s, "mask_source_mask_properties_list") ?? 1 {
+            1 => "alpha",
+            2 => "luminance",
+            3 => {
+                note(mut report, "filter", "$where_: its greyscale mask uses luminance in Isocast")
+                "luminance"
+            },
+            _ => {
+                note(mut report, "filter", "$where_: its custom channel mix became the mask's luminance")
+                "luminance"
+            },
+        }
+        let mname = text(s, "mask_source")
+        if mname.is_empty() { return "no mask source chosen" }
+        let .Some(ti) = c.names.get_cloned(mname) else {
+            return "its mask source \"$mname\" isn't an imported source or scene with a picture"
+        }
+        let te = c.entries[ti]
+        let is_mask_scene = te.kind == "scene"
+        let is_mask_src = !te.kind.is_empty() && te.kind != "scene" && te.kind != "group" && te.has_video
+        if !is_mask_scene && !is_mask_src {
+            return "its mask source \"$mname\" isn't an imported source or scene with a picture"
+        }
+        if ti == owner_idx {
+            return "a source can't mask itself"
+        }
+        if enabled && !mask_edge_try_add(mut mg, owner_idx, ti) {
+            return "its mask source forms a cycle or exceeds the 16-mask depth limit"
+        }
+        let threshold = 0.5
+        let softness = 1.0
+        if (int_val(s, "mask_source_compression_list") ?? 1) != 1 {
+            note(mut report, "filter", "$where_: its threshold or range compression isn't imported; set the mask's threshold and softness")
+        } else if raw_number(s, "mask_source_filter_multiplier") is .Some(mult) {
+            if mult >= 1.0 {
+                softness = (1.0 / mult).clamp(0.0, 1.0)
+                threshold = (softness / 2.0).clamp(0.0, 1.0)
+            } else {
+                note(mut report, "filter", "$where_: its mask multiplier can't be reproduced by threshold and softness; using the channel unchanged")
+            }
+        }
+        let fit = "stretch"
+        let scale = 1.0
+        let scaling = int_val(s, "mask_source_scaling_type") ?? 1
+        if scaling == 2 && raw_number(s, "mask_source_mask_pct") is .Some(pct) && pct >= 1.0 && pct <= 10000.0 {
+            fit = "none"
+            scale = pct / 100.0
+            note(mut report, "filter", "$where_: the manual mask is centred at $pct% of its own size; check its size and position")
+        } else if scaling != 1 {
+            note(mut report, "filter", "$where_: its manual mask placement isn't imported; the mask is stretched to fit")
+        }
+        write_filter_head(mut w, "source_mask", fname, enabled, mut keys)
+        w.field_str(if is_mask_scene { "mask_scene" } else { "mask_source" }, te.id)
+        w.field_str("channel", channel)
+        w.field_f64("threshold", threshold)
+        w.field_f64("softness", softness)
+        w.field_str("fit", fit)
+        w.field_f64("scale", scale)
+        w.field_f64("x", 0.5)
+        w.field_f64("y", 0.5)
+        w.field_str("combine", "intersect")
+        w.end_object()
+        return ""
+    }
+    if mask_type == 4 {
+        let angle = (raw_number(s, "mask_gradient_rotation") ?? 0.0).clamp(-3600.0, 3600.0)
+        let rad = angle * DEG_TO_RAD
+        let sin_a = rad.sin()
+        let cos_a = rad.cos()
+        let offset = (raw_number(s, "mask_gradient_position") ?? (pw / 2.0)) - pw / 2.0
+        let gw = if raw_number(s, "mask_gradient_width") is .Some(v) {
+            v
+        } else {
+            note(mut report, "filter", "$where_: its gradient width isn't saved; using 500 pixels")
+            500.0
+        }
+        let span = pw * cos_a.abs() + ph * sin_a.abs()
+        let length = if span > 0.0 { gw / span } else { 1.0 }
+        if length < 0.001 || length > 10.0 {
+            note(mut report, "filter", "$where_: the gradient width is outside Isocast's range; using the nearest length")
+        }
+        let inv = opt_flag(s, "gradient_invert") ?? flag(s, "mask_gradient_invert", false)
+        write_filter_head(mut w, "gradient_mask", fname, enabled, mut keys)
+        w.field_str("gradient", "linear")
+        w.field_f64("x", (0.5 + cos_a * offset / pw).clamp(-10.0, 10.0))
+        w.field_f64("y", (0.5 + sin_a * offset / ph).clamp(-10.0, 10.0))
+        w.field_f64("angle", angle)
+        w.field_f64("length", length.clamp(0.001, 10.0))
+        w.key("stops")
+        w.begin_array()
+        w.begin_object(); w.field_f64("at", 0.0); w.field_f64("opacity", 0.0); w.end_object()
+        w.begin_object(); w.field_f64("at", 1.0); w.field_f64("opacity", 1.0); w.end_object()
+        w.end_array()
+        w.field_f64("feather", 0.0)
+        if inv { w.field_bool("invert", true) }
+        w.field_str("combine", "intersect")
+        w.end_object()
+        return ""
+    }
+    if mask_type == 3 {
+        return "its image file couldn't be identified; add an image_mask filter with the mask image"
+    }
+    if mask_type != 1 {
+        return "its mask type $mask_type (BSM alpha wipe or a newer kind) has no Isocast equivalent"
+    }
+    let shape = match int_val(s, "shape_type") ?? 1 {
+        1 => "rectangle",
+        2 => "circle",
+        3 => "ellipse",
+        4 => "polygon",
+        5 => "star",
+        6 => "heart",
+        _ => return "its squircle, superellipse or superformula shape has no Isocast equivalent",
+    }
+    let mx = (raw_number(s, "shape_center_x") ?? (pw / 2.0)) / pw
+    let my = (raw_number(s, "shape_center_y") ?? (ph / 2.0)) / ph
+    let rot = (raw_number(s, "shape_rotation") ?? 0.0).clamp(-3600.0, 3600.0)
+    let inv = flag(s, "shape_invert", false)
+    let points = 5u64
+    let min_side = if pw < ph { pw } else { ph }
+    let (bw, bh) = match shape {
+        "rectangle" => (raw_number(s, "rectangle_width") ?? (pw * 0.8), raw_number(s, "rectangle_height") ?? (ph * 0.8)),
+        "circle" => {
+            let r = raw_number(s, "circle_radius") ?? (min_side * 0.4)
+            (2.0 * r, 2.0 * r)
+        },
+        "ellipse" => (raw_number(s, "shape_ellipse_a") ?? (pw * 0.8), raw_number(s, "shape_ellipse_b") ?? (ph * 0.8)),
+        "heart" => {
+            let sz = raw_number(s, "heart_size") ?? (min_side * 0.8)
+            (sz, sz)
+        },
+        "polygon" => {
+            note(mut report, "filter", "$where_: its polygon size and sides aren't read; Isocast's defaults are used")
+            (pw * 0.8, ph * 0.8)
+        },
+        _ => {
+            if int_val(s, "shape_star_num_points") is .Some(n) {
+                points = std.num.clamp(n, 3, 32).to_u64()
+                if n < 3 || n > 32 {
+                    note(mut report, "filter", "$where_: Isocast stars have 3 to 32 points; using $points instead of $n")
+                }
+            }
+            if s.get("shape_star_inner_radius").is_some() {
+                note(mut report, "filter", "$where_: its star's inner radius isn't imported; check the depth of the notches")
+            }
+            let r_raw = if raw_number(s, "shape_star_outer_radius") is .Some(v) {
+                v
+            } else {
+                note(mut report, "filter", "$where_: its star radius isn't saved; using 400 pixels")
+                400.0
+            }
+            let bottom = if points % 2 == 0 { 1.0 } else { (PI_F64 / points.to_f64()).cos() }
+            let lim_w = 5.0 * pw
+            let lim_h = 10.0 * ph / (1.0 + bottom)
+            let limit = if lim_w < lim_h { lim_w } else { lim_h }
+            if r_raw < 0.0 || r_raw > limit {
+                note(mut report, "filter", "$where_: the star radius is outside Isocast's range; using the nearest size")
+            }
+            let r = r_raw.clamp(0.0, limit)
+            let shift = r * (1.0 - bottom) / 2.0
+            let rad = rot * DEG_TO_RAD
+            mx += rad.sin() * shift / pw
+            my -= rad.cos() * shift / ph
+            (2.0 * r, r * (1.0 + bottom))
+        },
+    }
+    let feather = match int_val(s, "shape_feather_type") ?? 1 {
+        1 => 0.0,
+        fk => {
+            if fk != 3 {
+                note(mut report, "filter", "$where_: its inner or outer feather is centred on the edge in Isocast")
+            }
+            (raw_number(s, "shape_feather_amount") ?? 0.0).clamp(0.0, 1000.0)
+        },
+    }
+    write_filter_head(mut w, "shape_mask", fname, enabled, mut keys)
+    w.field_str("shape", shape)
+    w.field_f64("x", mx.clamp(-10.0, 10.0))
+    w.field_f64("y", my.clamp(-10.0, 10.0))
+    w.field_f64("width", (bw / pw).clamp(0.0, 10.0))
+    w.field_f64("height", (bh / ph).clamp(0.0, 10.0))
+    w.field_f64("rotation", rot)
+    if shape == "rectangle" && (int_val(s, "rectangle_corner_type") ?? 1) == 2 {
+        let tl = (raw_number(s, "rectangle_corner_radius_tl") ?? 0.0).clamp(0.0, 10000.0)
+        let tr = (raw_number(s, "rectangle_corner_radius_tr") ?? 0.0).clamp(0.0, 10000.0)
+        let br = (raw_number(s, "rectangle_corner_radius_br") ?? 0.0).clamp(0.0, 10000.0)
+        let bl = (raw_number(s, "rectangle_corner_radius_bl") ?? 0.0).clamp(0.0, 10000.0)
+        if tl > 0.0 || tr > 0.0 || br > 0.0 || bl > 0.0 {
+            w.key("radius")
+            w.begin_array()
+            w.f64(tl); w.f64(tr); w.f64(br); w.f64(bl)
+            w.end_array()
+        }
+    } else if shape == "rectangle" {
+        let r = (raw_number(s, "rectangle_corner_radius") ?? 0.0).clamp(0.0, 10000.0)
+        if r > 0.0 { w.field_f64("radius", r) }
+    } else if shape == "star" {
+        let r = (raw_number(s, "star_corner_radius") ?? 0.0).clamp(0.0, 10000.0)
+        if r > 0.0 { w.field_f64("radius", r) }
+    }
+    w.field_u64("sides", 6)
+    w.field_u64("points", points)
+    w.field_f64("inner_radius", 0.5)
+    w.field_f64("feather", feather)
+    if inv { w.field_bool("invert", true) }
+    w.field_str("combine", "intersect")
+    w.end_object()
+    ""
+}
+
+priv fn write_video_filter(
+    mut w: std.json.Writer,
+    where_: str,
+    owner_idx: u64,
+    is_scene: bool,
+    f: std.json.DocNode,
+    base: str,
+    enabled: bool,
+    ctx: FilterCtx,
+    c: Catalog,
+    mut mg: MaskGraph,
+    mut keys: std.BTreeMap<str, u64>,
+    mut report: ImportResult,
+) -> bool {
+    let raw_kind = obs_kind_raw(f)
+    if is_vst_tag(raw_kind) {
+        skip(mut report, where_, raw_kind, "VST/VST2/VST3 plugins, paths and saved state cannot be imported")
+        return false
+    }
+    let fname = text(f, "name")
+    let s = f.get("settings") ?? f
+    match base {
+        "color_filter" => {
+            let mult = if raw_kind.ends_with("_v2") { int_val(s, "color_multiply") ?? 0xFFFFFF } else { int_val(s, "color") ?? 0xFFFFFF }
+            write_filter_head(mut w, "color_correction", fname, enabled, mut keys)
+            w.field_f64("gamma", clamped_num(s, "gamma", 0.0, -3.0, 3.0))
+            w.field_f64("contrast", clamped_num(s, "contrast", 0.0, -4.0, 4.0))
+            w.field_f64("brightness", clamped_num(s, "brightness", 0.0, -1.0, 1.0))
+            w.field_f64("saturation", clamped_num(s, "saturation", 0.0, -1.0, 5.0))
+            w.field_f64("hue_shift", clamped_num(s, "hue_shift", 0.0, -180.0, 180.0))
+            w.field_f64("opacity", filter_opacity(raw_kind, s))
+            w.field_str("color_multiply", obs_color(mult, false))
+            w.field_str("color_add", obs_color(int_val(s, "color_add") ?? 0, false))
+            w.end_object()
+            true
+        },
+        "chroma_key_filter" | "color_key_filter" => {
+            let chroma = base == "chroma_key_filter"
+            let (kt, kc) = key_color_pair(s, "green")
+            write_filter_head(mut w, if chroma { "chroma_key" } else { "color_key" }, fname, enabled, mut keys)
+            w.field_str("key_color_type", kt)
+            w.field_str("key_color", kc)
+            w.field_u64("similarity", std.num.clamp(int_val(s, "similarity") ?? (if chroma { 400 } else { 80 }), 1, 1000).to_u64())
+            w.field_u64("smoothness", std.num.clamp(int_val(s, "smoothness") ?? (if chroma { 80 } else { 50 }), 1, 1000).to_u64())
+            if chroma { w.field_u64("spill", std.num.clamp(int_val(s, "spill") ?? 100, 1, 1000).to_u64()) }
+            w.field_f64("opacity", filter_opacity(raw_kind, s))
+            w.field_f64("contrast", clamped_num(s, "contrast", 0.0, -4.0, 4.0))
+            w.field_f64("brightness", clamped_num(s, "brightness", 0.0, -1.0, 1.0))
+            w.field_f64("gamma", clamped_num(s, "gamma", 0.0, -1.0, 1.0))
+            w.end_object()
+            true
+        },
+        "luma_key_filter" => {
+            let lmax = clamped_num(s, "luma_max", 1.0, 0.0, 1.0)
+            let lmin = clamped_num(s, "luma_min", 0.0, 0.0, 1.0)
+            if lmin > lmax {
+                note(mut report, "filter", "$where_: luma_min was above luma_max; clamped to match")
+                lmin = lmax
+            }
+            write_filter_head(mut w, "luma_key", fname, enabled, mut keys)
+            w.field_f64("luma_max", lmax)
+            w.field_f64("luma_max_smooth", clamped_num(s, "luma_max_smooth", 0.0, 0.0, 1.0))
+            w.field_f64("luma_min", lmin)
+            w.field_f64("luma_min_smooth", clamped_num(s, "luma_min_smooth", 0.0, 0.0, 1.0))
+            w.end_object()
+            true
+        },
+        "crop_filter" => {
+            if is_scene {
+                skip(mut report, where_, raw_kind, "scene filters must keep the canvas size; crop or scale a source instead")
+                return false
+            }
+            write_filter_head(mut w, "crop_pad", fname, enabled, mut keys)
+            if flag(s, "relative", true) {
+                w.field_i64("left", std.num.clamp(int_val(s, "left") ?? 0, -MAX_PIC_DIM, MAX_PIC_DIM))
+                w.field_i64("top", std.num.clamp(int_val(s, "top") ?? 0, -MAX_PIC_DIM, MAX_PIC_DIM))
+                w.field_i64("right", std.num.clamp(int_val(s, "right") ?? 0, -MAX_PIC_DIM, MAX_PIC_DIM))
+                w.field_i64("bottom", std.num.clamp(int_val(s, "bottom") ?? 0, -MAX_PIC_DIM, MAX_PIC_DIM))
+            } else {
+                w.field_i64("left", 0); w.field_i64("top", 0); w.field_i64("right", 0); w.field_i64("bottom", 0)
+                w.key("area")
+                w.begin_object()
+                w.field_i64("x", std.num.clamp(int_val(s, "left") ?? 0, -MAX_PIC_DIM, MAX_PIC_DIM))
+                w.field_i64("y", std.num.clamp(int_val(s, "top") ?? 0, -MAX_PIC_DIM, MAX_PIC_DIM))
+                w.field_u64("width", std.num.clamp(int_val(s, "cx") ?? 0, 0, MAX_PIC_DIM).to_u64())
+                w.field_u64("height", std.num.clamp(int_val(s, "cy") ?? 0, 0, MAX_PIC_DIM).to_u64())
+                w.end_object()
+            }
+            w.end_object()
+            true
+        },
+        "scale_filter" => {
+            if is_scene {
+                skip(mut report, where_, raw_kind, "scene filters must keep the canvas size; crop or scale a source instead")
+                return false
+            }
+            let res = text(s, "resolution")
+            let low = std.text.ascii_lower_str(res)
+            let sw = 0u64
+            let sh = 0u64
+            let aspect = ""
+            if parse_size(res) is .Some((pw, ph)) {
+                sw = std.num.clamp(pw.to_u64(), 1, 8192)
+                sh = std.num.clamp(ph.to_u64(), 1, 8192)
+            } else if (try res.split_once(":")) is .Ok(ap) {
+                let ax = std.num.parse_f64(ap.before.trim()) ?? 0.0
+                let ay = std.num.parse_f64(ap.after.trim()) ?? 0.0
+                if !ax.is_finite() || !ay.is_finite() || ax <= 0.0 || ay <= 0.0 || ax / ay < 0.01 || ax / ay > 100.0 {
+                    skip(mut report, where_, raw_kind, "invalid aspect ratio")
+                    return false
+                }
+                aspect = res.trim().clone()
+            } else if low.contains("base") || low.contains("canvas") {
+                sw = std.num.clamp(ctx.to_w, 1, 8192)
+                sh = std.num.clamp(ctx.to_h, 1, 8192)
+            } else {
+                skip(mut report, where_, raw_kind, "it has no target resolution, so it was left out")
+                return false
+            }
+            let samp = match text(s, "sampling") {
+                "point" => "point",
+                "bilinear" => "bilinear",
+                "lanczos" => "lanczos",
+                "area" => "area",
+                _ => "bicubic",
+            }
+            write_filter_head(mut w, "scaling", fname, enabled, mut keys)
+            if !aspect.is_empty() {
+                w.field_str("aspect", aspect)
+            } else {
+                w.field_u64("width", sw)
+                w.field_u64("height", sh)
+            }
+            w.field_str("scale_filter", samp)
+            if flag(s, "undistort", false) { w.field_bool("undistort", true) }
+            w.end_object()
+            true
+        },
+        "scroll_filter" => {
+            let cx = if flag(s, "limit_cx", false) { int_val(s, "cx") ?? 0 } else { 0 }
+            let cy = if flag(s, "limit_cy", false) { int_val(s, "cy") ?? 0 } else { 0 }
+            if is_scene && (cx > 0 || cy > 0) {
+                skip(mut report, where_, raw_kind, "scene scroll must keep the canvas size; remove width and height")
+                return false
+            }
+            write_filter_head(mut w, "scroll", fname, enabled, mut keys)
+            w.field_f64("horizontal_speed", clamped_num(s, "speed_x", 0.0, -10000.0, 10000.0))
+            w.field_f64("vertical_speed", clamped_num(s, "speed_y", 0.0, -10000.0, 10000.0))
+            if cx > 0 { w.field_u64("width", std.num.clamp(cx, 1, MAX_PIC_DIM).to_u64()) }
+            if cy > 0 { w.field_u64("height", std.num.clamp(cy, 1, MAX_PIC_DIM).to_u64()) }
+            w.field_bool("loop", flag(s, "loop", true))
+            w.end_object()
+            true
+        },
+        "sharpness_filter" => {
+            write_filter_head(mut w, "sharpen", fname, enabled, mut keys)
+            w.field_f64("sharpness", clamped_num(s, "sharpness", 0.08, 0.0, 1.0))
+            w.end_object()
+            true
+        },
+        "mask_filter" => {
+            let path = text(s, "image_path")
+            if path.trim().is_empty() || path.contains("\0") {
+                skip(mut report, where_, raw_kind, "no image chosen")
+                return false
+            }
+            if is_network_uri(path) {
+                skip(mut report, where_, raw_kind, "mask image must be a local file")
+                return false
+            }
+            let mt = text(s, "type")
+            let mode = if mt.contains("mask_alpha") { "alpha_mask_alpha" }
+                else if mt.contains("mult") { "blend_multiply" }
+                else if mt.contains("add") { "blend_add" }
+                else if mt.contains("sub") { "blend_subtract" }
+                else { "alpha_mask_color" }
+            write_filter_head(mut w, "image_mask", fname, enabled, mut keys)
+            w.field_str("mode", mode)
+            w.field_str("path", path)
+            w.field_str("color", obs_color(int_val(s, "color") ?? 0xFFFFFF, false))
+            w.field_f64("opacity", filter_opacity(raw_kind, s))
+            if flag(s, "stretch", false) { w.field_bool("stretch", true) }
+            w.end_object()
+            true
+        },
+        "clut_filter" => {
+            let path = text(s, "image_path")
+            if path.trim().is_empty() || path.contains("\0") {
+                skip(mut report, where_, raw_kind, "no lookup table chosen")
+                return false
+            }
+            if is_network_uri(path) {
+                skip(mut report, where_, raw_kind, "lookup table must be a local file")
+                return false
+            }
+            let low = std.text.ascii_lower_str(path)
+            if !low.ends_with(".cube") && !low.ends_with(".png") {
+                skip(mut report, where_, raw_kind, "lookup table isn't a .cube or .png file, which Isocast reads")
+                return false
+            }
+            write_filter_head(mut w, "lut", fname, enabled, mut keys)
+            w.field_str("path", path)
+            w.field_f64("amount", clamped_num(s, "clut_amount", 1.0, 0.0, 1.0))
+            w.end_object()
+            true
+        },
+        "gpu_delay" | "async_delay_filter" => {
+            let raw_d = std.num.max(0i64, int_val(s, "delay_ms") ?? 0)
+            if raw_d > 500 {
+                note(mut report, "filter", "$where_: delay $raw_d ms is more than Isocast's 500 ms; set to 500")
+            }
+            if base == "async_delay_filter" {
+                note(mut report, "filter", "$where_: Video Delay (Async) became a Render Delay, which delays the picture only")
+            }
+            write_filter_head(mut w, "render_delay", fname, enabled, mut keys)
+            w.field_u64("delay_ms", std.num.min(raw_d, 500).to_u64())
+            w.end_object()
+            true
+        },
+        "advanced_masks_filter" => {
+            let err = write_advanced_mask(mut w, where_, owner_idx, is_scene, fname, enabled, s, ctx, c, mut mg, mut keys, mut report)
+            if !err.is_empty() {
+                skip(mut report, where_, raw_kind, err)
+                return false
+            }
+            true
+        },
+        _ => {
+            skip(mut report, where_, raw_kind, "Isocast has no \"$raw_kind\" filter (a plugin or another system's kind)")
+            false
+        },
+    }
+}
+
+// Writes `filters` (and `audio_filters` for audio sources) onto the current JSON
+// object. Returns true if any enabled video filter was written.
+priv fn write_node_filters(
+    mut w: std.json.Writer,
+    node: std.json.DocNode,
+    owner_idx: u64,
+    c: Catalog,
+    mut mg: MaskGraph,
+    mut ctx: FilterCtx,
+    mut iso: IsoPlan,
+    mut report: ImportResult,
+) -> bool fails { Error } {
+    let .Some(arr) = node.get("filters") else { return false }
+    if !arr.is_array() || arr.len() == 0 { return false }
+    let e = c.entries[owner_idx]
+    let is_scene = e.kind == "scene"
+    let label = if is_scene { "scene \"${e.name}\"" } else { "source \"${e.name}\"" }
+    let vw = std.json.Writer.new()
+    vw.begin_array()
+    let aw = std.json.Writer.new()
+    aw.begin_array()
+    let vkeys = std.BTreeMap.new<str, u64>()
+    let akeys = std.BTreeMap.new<str, u64>()
+    let vcount = 0u64
+    let acount = 0u64
+    let ainserts = 0u64
+    let dropped_audio = false
+    let any_enabled_video = false
+    let it = arr.elems()
+    while it.next(arr) is .Some(f) {
+        ctx.total += 1
+        if ctx.total > 10000 { fail .CountLimit }
+        let raw_kind = obs_kind_raw(f)
+        let base = unversioned(raw_kind)
+        let fname = text(f, "name")
+        let where_ = "$label filter \"$fname\""
+        let enabled = flag(f, "enabled", true)
+        if base == "source_record_filter" {
+            if is_scene {
+                skip(mut report, where_, raw_kind, "only individual sources can be recorded as ISOs")
+            } else {
+                apply_source_record(where_, e.id, e.has_video, enabled, f, c, ctx.prefer_hevc, mut iso, mut report)
+            }
+            continue
+        }
+        if is_audio_filter(base) {
+            if is_scene {
+                skip(mut report, where_, raw_kind, "audio filters apply to sources, not a scene mix")
+                continue
+            }
+            if !e.has_audio {
+                if is_vst_tag(raw_kind) {
+                    skip(mut report, where_, raw_kind, "VST/VST2/VST3 plugins, paths and saved state cannot be imported")
+                } else {
+                    dropped_audio = true
+                }
+                continue
+            }
+            if write_audio_filter(mut aw, where_, e.id, f, base, enabled, c, mut akeys, mut ainserts, mut report) {
+                acount += 1
+                report.filters_imported += 1
+            }
+            continue
+        }
+        if !e.has_video && !is_scene {
+            skip(mut report, where_, raw_kind, "Isocast has no such filter for a source without a picture")
+            continue
+        }
+        if vcount >= MAX_FILTERS_CHAIN {
+            skip(mut report, where_, raw_kind, "more than 64 video filters on one chain")
+            continue
+        }
+        if write_video_filter(mut vw, where_, owner_idx, is_scene, f, base, enabled, ctx, c, mut mg, mut vkeys, mut report) {
+            vcount += 1
+            if enabled { any_enabled_video = true }
+            report.filters_imported += 1
+        }
+    }
+    vw.end_array()
+    aw.end_array()
+    if dropped_audio {
+        note(mut report, "filter", "$label: its audio filters were left out, since it has no sound in Isocast")
+    }
+    if vcount > 0 {
+        w.key("filters")
+        w.raw(vw.finish()) catch { std.json.Bad { .. } => fail .InvalidCollection }
+    }
+    if !is_scene && acount > 0 {
+        w.key("audio_filters")
+        w.raw(aw.finish()) catch { std.json.Bad { .. } => fail .InvalidCollection }
+    }
+    any_enabled_video
+}

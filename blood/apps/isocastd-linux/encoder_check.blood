@@ -1,0 +1,322 @@
+/// Pre-start encoder and format check for Linux (P108 gap 14).
+/// Uses only cheap filesystem node checks and positive capabilities already
+/// cached by `select_encoder` (media worker) or `machine_info`. Never opens
+/// CUDA/NVENC or VA-API on the control loop, never caches a failed or empty
+/// probe, and lets `start` proceed whenever hardware capability is unsure.
+namespace isocastd_linux
+
+@derive(Copy)
+priv struct LinuxEncCaps {
+    nv_known: bool = false,
+    nv_unsure: bool = false,
+    nv_h264: bool = false,
+    nv_hevc: bool = false,
+    nv_ten: bool = false,
+    nv_max_w: u32 = 0,
+    nv_max_h: u32 = 0,
+    va_known: bool = false,
+    va_unsure: bool = false,
+    va_h264: bool = false,
+    va_hevc: bool = false,
+    va_ten: bool = false,
+    va_max_w: u32 = 0,
+    va_max_h: u32 = 0,
+    soft_known: bool = false,
+    soft_h264: bool = false,
+}
+
+priv shareable service EncCapsCache {
+    fn get() -> LinuxEncCaps
+    fn record_nv(caps: codec.Capabilities)
+    fn record_va(caps: codec.Capabilities)
+    fn record_soft()
+}
+
+priv layer EncCaps: EncCapsCache {
+    let state: Mutex<LinuxEncCaps> = Mutex.new(LinuxEncCaps {})
+    fn get() -> LinuxEncCaps { state.with { c => c } }
+    fn record_nv(caps: codec.Capabilities) {
+        let h264 = caps.video.contains(.H264)
+        let hevc = caps.video.contains(.Hevc)
+        // Never cache a failed, empty, or incomplete probe (e.g. transient session cap).
+        if (!h264 && !hevc) || caps.max_width == 0 || caps.max_height == 0 { return }
+        state.with { mut c =>
+            c.nv_known = true
+            c.nv_h264 = h264
+            c.nv_hevc = hevc
+            c.nv_ten = caps.ten_bit
+            c.nv_max_w = caps.max_width
+            c.nv_max_h = caps.max_height
+        }
+    }
+    fn record_va(caps: codec.Capabilities) {
+        let h264 = caps.video.contains(.H264)
+        let hevc = caps.video.contains(.Hevc)
+        if !h264 && !hevc { return }
+        state.with { mut c =>
+            c.va_known = true
+            c.va_h264 = h264
+            c.va_hevc = hevc
+            c.va_ten = caps.ten_bit
+            c.va_max_w = caps.max_width
+            c.va_max_h = caps.max_height
+        }
+    }
+    fn record_soft() {
+        state.with { mut c =>
+            c.soft_known = true
+            c.soft_h264 = true
+        }
+    }
+}
+
+priv fn linux_encoder_reply(ok: bool, error: str) -> str {
+    if ok { return isocast.proto.object([("ok", isocast.proto.value(true))]).encode() }
+    isocast.proto.object([("ok", isocast.proto.value(false)), ("error", isocast.proto.string(error))]).encode()
+}
+
+/// Only a confirmed `NotFound` proves a device node is absent; any other error
+/// (such as permission denied) is treated as maybe-present so `start` proceeds.
+priv fn path_maybe_present(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(_) => true,
+        .Err(e) => !(e.kind is .NotFound),
+    }
+}
+
+priv fn has_dri_render_node() -> bool needs { std.sys.Fs } {
+    for i in 128u32..136u32 {
+        if path_maybe_present("/dev/dri/renderD$i") { return true }
+    }
+    false
+}
+
+priv fn load_linux_enc_caps(pref: str, vaapi_dev: str) -> LinuxEncCaps
+    needs { EncCapsCache, std.sys.Fs, codec.openh264.Sys } {
+    let caps = EncCapsCache.get()
+    if (pref == "" || pref == "nvenc") && !caps.nv_known {
+        caps.nv_unsure = path_maybe_present("/dev/nvidiactl") ||
+            path_maybe_present("/dev/nvidia0") || path_maybe_present("/dev/dxg")
+    }
+    if (pref == "" || pref == "vaapi") && !caps.va_known {
+        caps.va_unsure = if !vaapi_dev.is_empty() { path_maybe_present(vaapi_dev) } else { has_dri_render_node() }
+    }
+    if (pref == "" || pref == "openh264") && !caps.soft_known && !caps.nv_unsure && !caps.va_unsure {
+        provide { codec.openh264.Live } {
+            if (try codec.VideoEncoder.capabilities()).is_ok() {
+                caps.soft_known = true
+                caps.soft_h264 = true
+                EncCapsCache.record_soft()
+            }
+        }
+    }
+    caps
+}
+
+priv fn pick_linux_driver(pref: str, caps: LinuxEncCaps, need_h264: bool, need_hevc: bool, need_ten: bool) -> Option<Driver> {
+    if (pref == "" || pref == "nvenc") && (caps.nv_h264 || caps.nv_hevc) &&
+        (!need_h264 || caps.nv_h264) && (!need_hevc || caps.nv_hevc) && (!need_ten || caps.nv_ten) {
+        return .Some(.Nv)
+    }
+    if (pref == "" || pref == "vaapi") && (caps.va_h264 || caps.va_hevc) &&
+        (!need_h264 || caps.va_h264) && (!need_hevc || caps.va_hevc) && (!need_ten || caps.va_ten) {
+        return .Some(.Va)
+    }
+    if (pref == "" || pref == "openh264") && !need_hevc && !need_ten && caps.soft_h264 {
+        return .Some(.Soft)
+    }
+    .None
+}
+
+priv fn check_linux_common(row: std.json.Value) -> Option<str> {
+    let source = isocast.proto.text(row, "source", "program")
+    if isocast.proto.text(row, "codec", "").starts_with("prores") {
+        return .Some("recording $source.encoder.codec: ProRes is not supported on Linux; choose h264 or hevc")
+    }
+    let fps = isocast.proto.dimension(row, "fps", 0)
+    let keyint = isocast.proto.number(row, "keyint", 0)
+    let mode = isocast.proto.text(row, "mode", "quality")
+    let q = isocast.proto.number(row, "quality", 70)
+    if fps == 0 || keyint == 0 {
+        return .Some("recording $source.encoder: expected positive fps and keyint_sec")
+    }
+    if mode == "quality" && q > 100 {
+        return .Some("recording $source.encoder.quality: expected 0..100")
+    }
+    if mode == "unsupported" {
+        return .Some("recording $source.encoder.rate_control: unsupported rate control mode")
+    }
+    .None
+}
+
+priv fn check_linux_item(row: std.json.Value, driver: Driver, caps: LinuxEncCaps) -> Option<str> {
+    if check_linux_common(row) is .Some(err) { return .Some(err) }
+    let source = isocast.proto.text(row, "source", "program")
+    let codec_name = isocast.proto.text(row, "codec", "h264")
+    let bd = isocast.proto.dimension(row, "bit_depth", 8)
+    let auto_size = isocast.proto.flag(row, "auto_size", false)
+    let w = isocast.proto.dimension(row, "width", 0)
+    let h = isocast.proto.dimension(row, "height", 0)
+    let fps = isocast.proto.dimension(row, "fps", 0)
+    let keyint = isocast.proto.number(row, "keyint", 0)
+    let mode = isocast.proto.text(row, "mode", "quality")
+    let kbps = isocast.proto.number(row, "kbps", 6000)
+    let max_kbps = isocast.proto.number(row, "max_kbps", kbps)
+    match driver {
+        .Soft => {
+            if !auto_size && (w < 16 || h < 16 || w > 4096 || h > 4096 || ((w | h) & 1) != 0) {
+                return .Some("recording $source.encoder: OpenH264 requires even dimensions from 16 to 4096")
+            }
+            if fps > 60 {
+                return .Some("recording $source.fps: OpenH264 supports 1..60 fps")
+            }
+            if keyint > 0x7fff_ffff {
+                return .Some("recording $source.encoder.keyint_sec: keyframe interval out of range")
+            }
+            if mode == "cbr" || mode == "vbr" {
+                if kbps == 0 || kbps > max_kbps || max_kbps > 100000 {
+                    return .Some("recording $source.encoder.bitrate_kbps: OpenH264 requires 1..100000 with max_bitrate_kbps >= bitrate_kbps")
+                }
+            } else if mode != "quality" {
+                return .Some("recording $source.encoder.rate_control: OpenH264 supports quality, cbr or vbr")
+            }
+        },
+        .Va => {
+            if !auto_size && (w < 2 || h < 2 || ((w | h) & 1) != 0 ||
+                (caps.va_max_w > 0 && w > caps.va_max_w) || (caps.va_max_h > 0 && h > caps.va_max_h)) {
+                return .Some("recording $source.encoder: VA-API requires even dimensions within adapter limits")
+            }
+            if mode == "qvbr" {
+                return .Some("recording $source.encoder.rate_control: VA-API supports quality, cbr or vbr")
+            }
+        },
+        .Nv => {
+            // NVENC falls back to OpenH264 for 8-bit H.264 (nv_can_fallback).
+            let soft_fb = codec_name == "h264" && bd == 8 && (caps.soft_h264 || !caps.soft_known)
+            let lim_w = if caps.nv_max_w == 0 { 0u32 } else if soft_fb { std.num.max(caps.nv_max_w, 4096u32) } else { caps.nv_max_w }
+            let lim_h = if caps.nv_max_h == 0 { 0u32 } else if soft_fb { std.num.max(caps.nv_max_h, 4096u32) } else { caps.nv_max_h }
+            if !auto_size && (w < 2 || h < 2 || ((w | h) & 1) != 0 ||
+                (lim_w > 0 && w > lim_w) || (lim_h > 0 && h > lim_h)) {
+                return .Some("recording $source.encoder: NVENC requires even dimensions within adapter limits")
+            }
+        },
+    }
+    .None
+}
+
+priv fn check_linux_encoder_static(params: str) -> Option<str> {
+    let doc = std.json.Value.parse(params) ?? .Null
+    let rows = isocast.proto.items(isocast.proto.get(doc, "outputs"))
+    if rows.is_empty() { return .Some(linux_encoder_reply(true, "")) }
+    for row in rows {
+        if check_linux_common(row) is .Some(err) {
+            return .Some(linux_encoder_reply(false, err))
+        }
+    }
+    .None
+}
+
+priv fn check_linux_encoder_with(params: str, pref: str, caps: LinuxEncCaps) -> str {
+    if check_linux_encoder_static(params) is .Some(reply) { return reply }
+    let doc = std.json.Value.parse(params) ?? .Null
+    let rows = isocast.proto.items(isocast.proto.get(doc, "outputs"))
+    let need_h264 = false
+    let need_hevc = false
+    let need_ten = false
+    let first_h264 = ""
+    let first_hevc = ""
+    let first_ten = ""
+    for row in rows {
+        let src = isocast.proto.text(row, "source", "program")
+        let c = isocast.proto.text(row, "codec", "")
+        let bd = isocast.proto.dimension(row, "bit_depth", 8)
+        if c == "h264" {
+            need_h264 = true
+            if first_h264.is_empty() { first_h264 = src.clone() }
+        } else if c == "hevc" {
+            need_hevc = true
+            if first_hevc.is_empty() { first_hevc = src.clone() }
+        }
+        if bd == 10 {
+            need_ten = true
+            if first_ten.is_empty() { first_ten = src }
+        }
+    }
+    let nv_maybe = (pref == "" || pref == "nvenc") && caps.nv_unsure
+    let va_maybe = (pref == "" || pref == "vaapi") && caps.va_unsure
+    let .Some(driver) = pick_linux_driver(pref, caps, need_h264, need_hevc, need_ten) else {
+        if nv_maybe || va_maybe { return linux_encoder_reply(true, "") }
+        if need_ten && pick_linux_driver(pref, caps, need_h264, need_hevc, false).is_some() {
+            let who = if first_ten.is_empty() { "program" } else { first_ten }
+            return linux_encoder_reply(false, "recording $who.encoder.bit_depth: no 10-bit HEVC encoder is available on this machine; choose bit_depth 8 (with quality other than \"incredible\", such as 100, on program or extra canvases) or h264")
+        }
+        if need_hevc && pick_linux_driver(pref, caps, need_h264, false, false).is_some() {
+            let who = if first_hevc.is_empty() { "program" } else { first_hevc }
+            return linux_encoder_reply(false, "recording $who.encoder.codec: no HEVC encoder is available on this machine; choose h264")
+        }
+        let who = if !first_hevc.is_empty() { first_hevc } else if !first_h264.is_empty() { first_h264 } else { "program" }
+        return linux_encoder_reply(false, "recording $who.encoder.codec: no compatible video encoder is available on this machine (nvenc, vaapi or H.264-only openh264)")
+    }
+    // A higher-priority unprobed hardware backend may accept wider settings at start.
+    if (driver is .Soft && (nv_maybe || va_maybe)) || (driver is .Va && nv_maybe) {
+        return linux_encoder_reply(true, "")
+    }
+    for row in rows {
+        if check_linux_item(row, driver, caps) is .Some(err) {
+            return linux_encoder_reply(false, err)
+        }
+    }
+    linux_encoder_reply(true, "")
+}
+
+test "linux encoder_check rejects unsupported codecs and limits, ignores failed probes, and allows unsure HW" {
+    let soft = LinuxEncCaps { soft_known: true, soft_h264: true }
+    let ok_4k = std.json.Value.parse(check_linux_encoder_with(r#"{"outputs":[{"source":"program","codec":"h264","bit_depth":8,"width":4096,"height":2160,"fps":60,"keyint":120,"mode":"quality","quality":70}]}"#, "", soft))?
+    assert isocast.proto.flag(ok_4k, "ok", false)
+    let bad_pro = std.json.Value.parse(check_linux_encoder_with(r#"{"outputs":[{"source":"program","codec":"prores422","bit_depth":10,"width":640,"height":360,"fps":30,"keyint":1}]}"#, "", soft))?
+    assert !isocast.proto.flag(bad_pro, "ok", true) && isocast.proto.text(bad_pro, "error", "").contains("ProRes")
+    let bad_hevc = std.json.Value.parse(check_linux_encoder_with(r#"{"outputs":[{"source":"program","codec":"hevc","bit_depth":8,"width":640,"height":360,"fps":30,"keyint":60}]}"#, "", soft))?
+    assert !isocast.proto.flag(bad_hevc, "ok", true) && isocast.proto.text(bad_hevc, "error", "").contains("no HEVC encoder")
+    let bad_fps = std.json.Value.parse(check_linux_encoder_with(r#"{"outputs":[{"source":"program","codec":"h264","bit_depth":8,"width":640,"height":360,"fps":120,"keyint":240}]}"#, "", soft))?
+    assert !isocast.proto.flag(bad_fps, "ok", true) && isocast.proto.text(bad_fps, "error", "").contains("1..60 fps")
+    let bad_dim = std.json.Value.parse(check_linux_encoder_with(r#"{"outputs":[{"source":"program","codec":"h264","bit_depth":8,"width":5120,"height":2880,"fps":30,"keyint":60}]}"#, "", soft))?
+    assert !isocast.proto.flag(bad_dim, "ok", true) && isocast.proto.text(bad_dim, "error", "").contains("16 to 4096")
+    let bad_qvbr = std.json.Value.parse(check_linux_encoder_with(r#"{"outputs":[{"source":"program","codec":"h264","bit_depth":8,"width":640,"height":360,"fps":30,"keyint":60,"mode":"qvbr","kbps":6000,"max_kbps":6000}]}"#, "", soft))?
+    assert !isocast.proto.flag(bad_qvbr, "ok", true) && isocast.proto.text(bad_qvbr, "error", "").contains("rate_control")
+    let nv8 = LinuxEncCaps { nv_known: true, nv_h264: true, nv_hevc: true, nv_ten: false, nv_max_w: 4096, nv_max_h: 4096, soft_known: true, soft_h264: true }
+    let ok_hevc8 = std.json.Value.parse(check_linux_encoder_with(r#"{"outputs":[{"source":"program","codec":"hevc","bit_depth":8,"width":1920,"height":1080,"fps":60,"keyint":120}]}"#, "", nv8))?
+    assert isocast.proto.flag(ok_hevc8, "ok", false)
+    let bad_hevc10 = std.json.Value.parse(check_linux_encoder_with(r#"{"outputs":[{"source":"program","codec":"hevc","bit_depth":10,"width":1920,"height":1080,"fps":60,"keyint":120}]}"#, "", nv8))?
+    let err10 = isocast.proto.text(bad_hevc10, "error", "")
+    assert !isocast.proto.flag(bad_hevc10, "ok", true) && err10.contains("10-bit HEVC") && err10.contains("incredible")
+
+    // B3: unprobed GPU lets HEVC/10-bit/120fps/qvbr proceed, still refuses ProRes and openh264-pinned limits.
+    let unsure = LinuxEncCaps { nv_unsure: true, soft_known: true, soft_h264: true }
+    assert isocast.proto.flag(std.json.Value.parse(check_linux_encoder_with(r#"{"outputs":[{"source":"program","codec":"hevc","bit_depth":10,"width":1920,"height":1080,"fps":60,"keyint":120}]}"#, "", unsure))?, "ok", false)
+    assert isocast.proto.flag(std.json.Value.parse(check_linux_encoder_with(r#"{"outputs":[{"source":"program","codec":"h264","bit_depth":8,"width":640,"height":360,"fps":120,"keyint":240}]}"#, "", unsure))?, "ok", false)
+    assert !isocast.proto.flag(std.json.Value.parse(check_linux_encoder_with(r#"{"outputs":[{"source":"program","codec":"prores422","bit_depth":10,"width":640,"height":360,"fps":30,"keyint":1}]}"#, "", unsure))?, "ok", true)
+    assert !isocast.proto.flag(std.json.Value.parse(check_linux_encoder_with(r#"{"outputs":[{"source":"program","codec":"h264","bit_depth":8,"width":640,"height":360,"fps":120,"keyint":240}]}"#, "openh264", unsure))?, "ok", true)
+
+    // B3: EncCaps never caches empty/failed/incomplete probes, only positive ones.
+    provide { EncCaps } {
+        let empty = codec.Capabilities { video: [], audio: [], engine: .H26x, max_width: 0, max_height: 0,
+            max_fps: 0, max_sessions: 0, ten_bit: false, yuv422: false, yuv444: false, alpha: false,
+            b_frames: false, dynamic_bitrate: false, zero_copy: [] }
+        EncCapsCache.record_nv(empty)
+        EncCapsCache.record_va(empty)
+        let c0 = EncCapsCache.get()
+        assert !c0.nv_known && !c0.va_known && !c0.soft_known
+        let partial_nv = codec.Capabilities { video: [.H264], audio: [], engine: .H26x, max_width: 0, max_height: 0,
+            max_fps: 0, max_sessions: 32, ten_bit: false, yuv422: false, yuv444: false, alpha: false,
+            b_frames: false, dynamic_bitrate: false, zero_copy: [] }
+        EncCapsCache.record_nv(partial_nv)
+        assert !EncCapsCache.get().nv_known
+        let good_nv = codec.Capabilities { video: [.H264, .Hevc], audio: [], engine: .H26x, max_width: 4096, max_height: 4096,
+            max_fps: 0, max_sessions: 32, ten_bit: true, yuv422: false, yuv444: false, alpha: false,
+            b_frames: false, dynamic_bitrate: false, zero_copy: [] }
+        EncCapsCache.record_nv(good_nv)
+        EncCapsCache.record_nv(empty)
+        let c1 = EncCapsCache.get()
+        assert c1.nv_known && c1.nv_hevc && c1.nv_ten
+    }
+}
