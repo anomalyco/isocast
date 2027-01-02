@@ -43,9 +43,17 @@ static struct {
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static bool available;
 
+static void *open_va_lib(const char *soname, const char *nix_path) {
+    void *h = dlopen(soname, RTLD_NOW | RTLD_LOCAL);
+    if (!h) h = dlopen(nix_path, RTLD_NOW | RTLD_LOCAL);
+    return h;
+}
+
 static void load(void) {
-    void *lib = dlopen("libva.so.2", RTLD_NOW | RTLD_LOCAL);
-    void *drm = dlopen("libva-drm.so.2", RTLD_NOW | RTLD_LOCAL);
+    /* NixOS exposes graphics libraries under /run/opengl-driver/lib, which is
+     * outside glibc's default search path unless added to LD_LIBRARY_PATH. */
+    void *lib = open_va_lib("libva.so.2", "/run/opengl-driver/lib/libva.so.2");
+    void *drm = open_va_lib("libva-drm.so.2", "/run/opengl-driver/lib/libva-drm.so.2");
     if (!lib || !drm) return;
 #define LOAD(f) if (!(va.f = dlsym(lib, "va" #f))) return;
     VA_FUNCTIONS(LOAD)
