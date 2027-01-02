@@ -6,6 +6,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #include <va/va.h>
 #include <va/va_drm.h>
@@ -26,6 +27,12 @@ static struct {
 #define DECLARE(f) __typeof__(&va##f) f;
     VA_FUNCTIONS(DECLARE)
 #undef DECLARE
+    __typeof__(&vaQueryVendorString) QueryVendorString;
+#if VA_CHECK_VERSION(1, 10, 0)
+    __typeof__(&vaGetDisplayAttributes) GetDisplayAttributes;
+    __typeof__(&vaExportSurfaceHandle) ExportSurfaceHandle;
+    __typeof__(&vaCopy) Copy;
+#endif
     __typeof__(&vaGetDisplayDRM) GetDisplayDRM;
 } va;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
@@ -38,11 +45,18 @@ static void load(void) {
 #define LOAD(f) if (!(va.f = dlsym(lib, "va" #f))) return;
     VA_FUNCTIONS(LOAD)
 #undef LOAD
+    va.QueryVendorString = dlsym(lib, "vaQueryVendorString");
+#if VA_CHECK_VERSION(1, 10, 0)
+    va.GetDisplayAttributes = dlsym(lib, "vaGetDisplayAttributes");
+    va.ExportSurfaceHandle = dlsym(lib, "vaExportSurfaceHandle");
+    va.Copy = dlsym(lib, "vaCopy");
+#endif
     va.GetDisplayDRM = dlsym(drm, "vaGetDisplayDRM");
     available = va.GetDisplayDRM != NULL;
 }
 
 enum { RING = 4, RECON = RING + 1, PARAMS = 20 };
+enum { AVC_BRC = 64, HEVC_BRC = 128 };
 enum {
     STEP_NONE, STEP_IMPORT, STEP_UPLOAD, STEP_PARAMS, STEP_BEGIN, STEP_RENDER,
     STEP_END, STEP_QUERY, STEP_SYNC, STEP_MAP, STEP_CODED, STEP_ENQUEUE, STEP_UNMAP
@@ -58,6 +72,23 @@ typedef struct {
     uint32_t coded_w, coded_h, segments, seg_status, bit_offset, coded_bytes;
     uint32_t nal_count;
 } Diag;
+
+enum { UPLOAD_NONE, UPLOAD_DERIVE, UPLOAD_PUT, UPLOAD_COPY, UPLOAD_PRIME };
+typedef struct {
+    uint64_t upload_ns, submit_ns, wait_ns;
+    uint32_t submitted, retired, upload_mode, reserved;
+} Timing;
+
+static uint64_t now_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts)) return 0;
+    return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
+}
+
+static uint64_t elapsed_ns(uint64_t start) {
+    uint64_t end = now_ns();
+    return start && end > start ? end - start : 0;
+}
 
 typedef struct {
     VASurfaceID target;
@@ -78,9 +109,11 @@ typedef struct {
     unsigned format, packed, frame_num, idr_id, head;
     unsigned width, height, ctu_log2, min_cb, min_tb, max_tb, depth_inter, depth_intra;
     bool amp, smoothing, sao, cu_qp_delta, low_delay_b;
-    bool allocated, retune;
+    bool allocated, retune, no_copy, copy_verified;
     Diag diag;
+    Timing timing;
     uint8_t first_nals[DIAG_MAX_NALS];
+    VASurfaceID staging;
     VASurfaceID surfaces[RING + RECON];
     Job jobs[RING];
 } Driver;
@@ -148,8 +181,8 @@ static unsigned discover(Driver *d, const Settings *c, uint32_t *w, uint32_t *h)
                 if (height > *h) *h = height;
                 mask |= j < 3 ? AVC : HEVC;
                 if (j == 4) mask |= TEN_BIT;
-                if (rc & (VA_RC_CBR | VA_RC_VBR)) mask |= DYNAMIC;
-                break;
+                if (rc & (VA_RC_CBR | VA_RC_VBR)) mask |= DYNAMIC | (j < 3 ? AVC_BRC : HEVC_BRC);
+                if (c) break;
             }
         }
         free(entries);
@@ -234,7 +267,7 @@ static int start(Session *s) {
     Driver *d = s->driver = calloc(1, sizeof(*d));
     if (!d) return FAULT;
     d->fd = -1;
-    d->config = d->context = VA_INVALID_ID;
+    d->config = d->context = d->staging = VA_INVALID_ID;
     for (unsigned i = 0; i < RING; ++i) d->jobs[i].coded = VA_INVALID_ID;
     uint32_t w = 0, h = 0;
     if (!discover(d, c, &w, &h)) return DISABLED;
@@ -297,6 +330,7 @@ static void stop(Session *s) {
             if (d->jobs[i].coded != VA_INVALID_ID) va.DestroyBuffer(d->display, d->jobs[i].coded);
         }
         if (d->context != VA_INVALID_ID) va.DestroyContext(d->display, d->context);
+        if (d->staging != VA_INVALID_ID) va.DestroySurfaces(d->display, &d->staging, 1);
         if (d->allocated) va.DestroySurfaces(d->display, d->surfaces, RING + RECON);
         if (d->config != VA_INVALID_ID) va.DestroyConfig(d->display, d->config);
         va.Terminate(d->display);
@@ -345,11 +379,23 @@ static VAStatus import_prime(Driver *d, Job *j, const BloodDmaSurface *v) {
     return rc;
 }
 
-static VAStatus upload_image(Driver *d, Job *j, const BloodDmaSurface *v, bool derive) {
+static bool valid_image(const Driver *d, const VAImage *image, uint32_t fourcc) {
+    if (image->format.fourcc != fourcc || image->num_planes < 2) return false;
+    size_t pixel = fourcc == BLOOD_DRM_P010 ? 2 : 1;
+    size_t row = d->width * pixel;
+    for (unsigned p = 0; p < 2; ++p) {
+        size_t lines = d->height >> p;
+        if (!lines || image->pitches[p] < row ||
+            image->offsets[p] + (lines - 1) * image->pitches[p] + row > image->data_size) return false;
+    }
+    return true;
+}
+
+static VAStatus upload_image(Driver *d, VASurfaceID target, const BloodDmaSurface *v, bool derive) {
     const BloodDmaImport *im = &v->image;
     VAImage image;
     VAStatus rc;
-    if (derive) rc = va.DeriveImage(d->display, j->target, &image);
+    if (derive) rc = va.DeriveImage(d->display, target, &image);
     else {
         int max = va.MaxNumImageFormats(d->display), n = 0;
         if (max <= 0 || max > 4096) return VA_STATUS_ERROR_INVALID_IMAGE_FORMAT;
@@ -370,16 +416,11 @@ static VAStatus upload_image(Driver *d, Job *j, const BloodDmaSurface *v, bool d
     if (rc) return rc;
     void *ptr = NULL;
     rc = VA_STATUS_ERROR_INVALID_IMAGE_FORMAT;
-    if (image.format.fourcc != im->fourcc || image.num_planes < 2) goto done;
+    if (!valid_image(d, &image, im->fourcc)) goto done;
     size_t pixel = im->fourcc == BLOOD_DRM_P010 ? 2 : 1;
     size_t visible = im->width * pixel, row = d->width * pixel;
-    for (unsigned p = 0; p < 2; ++p) {
-        size_t lines = d->height >> p;
-        if (image.pitches[p] < row ||
-            image.offsets[p] + (lines - 1) * image.pitches[p] + row > image.data_size) goto done;
-    }
     rc = va.MapBuffer(d->display, image.buf, &ptr);
-    if (rc) goto done;
+    if (rc || !ptr) { if (!rc) rc = VA_STATUS_ERROR_OPERATION_FAILED; goto done; }
     /* The conformance window hides these samples, but the encoder still
      * reads them. Extend the last luma or interleaved chroma sample. */
     for (unsigned p = 0; p < 2; ++p) {
@@ -388,17 +429,152 @@ static VAStatus upload_image(Driver *d, Job *j, const BloodDmaSurface *v, bool d
         for (size_t y = 0; y < (d->height >> p); ++y) {
             uint8_t *dst = (uint8_t *)ptr + image.offsets[p] + y * image.pitches[p];
             size_t sy = y < lines ? y : lines - 1;
-            memcpy(dst, v->mapping + src.offset + sy * src.stride, visible);
-            for (size_t x = visible; x < row; x += unit) memcpy(dst + x, dst + visible - unit, unit);
+            const uint8_t *line = v->mapping + src.offset + sy * src.stride;
+            memcpy(dst, line, visible);
+            for (size_t x = visible; x < row; x += unit) memcpy(dst + x, line + visible - unit, unit);
         }
     }
     rc = va.UnmapBuffer(d->display, image.buf);
     if (!derive && !rc)
-        rc = va.PutImage(d->display, j->target, image.image_id, 0, 0, d->width, d->height,
+        rc = va.PutImage(d->display, target, image.image_id, 0, 0, d->width, d->height,
                          0, 0, d->width, d->height);
 done:
     va.DestroyImage(d->display, image.image_id);
     return rc;
+}
+
+#if VA_CHECK_VERSION(1, 10, 0)
+/* Uncompressed Intel tiling modifiers (fourcc_mod_code(INTEL, val)). */
+#define INTEL_MOD_Y_TILED UINT64_C(0x0100000000000002)
+#define INTEL_MOD_4_TILED UINT64_C(0x0100000000000009)
+
+static bool has_blt_copy_attr(VADisplay display) {
+    if (!va.GetDisplayAttributes) return false;
+    VADisplayAttribute a = { .type = VADisplayAttribCopy };
+    if (va.GetDisplayAttributes(display, &a, 1)) return false;
+    uint32_t v = (uint32_t)a.value;
+    return (a.flags & VA_DISPLAY_ATTRIB_GETTABLE) && v != VA_ATTRIB_NOT_SUPPORTED &&
+           (v & (1u << VA_EXEC_MODE_POWER_SAVING));
+}
+
+/* Probe a disposable surface with the same format and size as d->surfaces.
+ * Exporting a live ring surface marks it is_exported on xe (forcing syncobj
+ * export on every submit) and non-reusable on i915. Close fds only on success
+ * because legacy iHD closes the exported fd itself on error paths.
+ * Allow uncompressed Tile4 (DG2, MTL/ARL, Xe2, Xe3; softlet caps report 0 for
+ * VADisplayAttribCopy) and uncompressed Tile-Y only when VADisplayAttribCopy
+ * advertises POWER_SAVING (Gen12.0 TGL/ADL/RPL/DG1, excluding Gen9/Gen11). */
+static bool probe_copy_tiling(Driver *d, uint32_t fourcc) {
+    VASurfaceAttrib pixel = { .type = VASurfaceAttribPixelFormat, .flags = VA_SURFACE_ATTRIB_SETTABLE,
+        .value = { .type = VAGenericValueTypeInteger, .value.i = (int)fourcc } };
+    VASurfaceID probe = VA_INVALID_ID;
+    if (va.CreateSurfaces(d->display, d->format, d->width, d->height, &probe, 1, &pixel, 1)) return false;
+    VADRMPRIMESurfaceDescriptor desc = {0};
+    VAStatus rc = va.ExportSurfaceHandle(d->display, probe, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+                                         VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_COMPOSED_LAYERS, &desc);
+    bool ok = false;
+    if (!rc) {
+        uint32_t n = desc.num_objects <= 4 ? desc.num_objects : 4;
+        for (uint32_t i = 0; i < n; ++i) if (desc.objects[i].fd >= 0) close(desc.objects[i].fd);
+        if (desc.num_objects == 1) {
+            uint64_t mod = desc.objects[0].drm_format_modifier;
+            ok = mod == INTEL_MOD_4_TILED || (mod == INTEL_MOD_Y_TILED && has_blt_copy_attr(d->display));
+        }
+    }
+    va.DestroySurfaces(d->display, &probe, 1);
+    return ok;
+}
+
+/* Read back a few luma and chroma rows once on the first copied frame so any
+ * driver pitch, tiling or chroma-offset mismatch falls back cleanly. */
+static bool verify_copy(Driver *d, VASurfaceID target, const BloodDmaSurface *v) {
+    const BloodDmaImport *im = &v->image;
+    VAImage image;
+    if (va.DeriveImage(d->display, target, &image)) return false;
+    bool ok = false;
+    void *ptr = NULL;
+    if (valid_image(d, &image, im->fourcc) && !va.MapBuffer(d->display, image.buf, &ptr) && ptr) {
+        size_t pixel = im->fourcc == BLOOD_DRM_P010 ? 2 : 1;
+        size_t visible = im->width * pixel, row = d->width * pixel;
+        ok = true;
+        for (unsigned p = 0; p < 2 && ok; ++p) {
+            BloodDmaPlane src = im->planes[p];
+            size_t unit = pixel << p, lines = im->height >> p, coded = d->height >> p;
+            if (!lines) { ok = false; break; }
+            size_t picks[5] = { 0, lines > 1 ? 1 : 0, lines / 2, lines - 1, coded - 1 };
+            for (unsigned k = 0; k < 5 && ok; ++k) {
+                size_t y = picks[k];
+                if (k && y == picks[k - 1]) continue;
+                size_t sy = y < lines ? y : lines - 1;
+                const uint8_t *line = v->mapping + src.offset + sy * src.stride;
+                const uint8_t *got = (const uint8_t *)ptr + image.offsets[p] + y * image.pitches[p];
+                if (memcmp(got, line, visible)) { ok = false; break; }
+                for (size_t x = visible; x < row; x += unit) {
+                    if (memcmp(got + x, line + visible - unit, unit)) { ok = false; break; }
+                }
+            }
+        }
+        if (va.UnmapBuffer(d->display, image.buf)) ok = false;
+    }
+    va.DestroyImage(d->display, image.image_id);
+    return ok;
+}
+#endif
+
+/* On Intel iHD Gen12+ GPUs (TGL/ADL/RPL/DG1, DG2, MTL/ARL, Xe2, Xe3), locking a
+ * tiled surface
+ * via vaDeriveImage or vaPutImage reads back and swizzles the entire frame.
+ * Stage into one persistent linear (TILING_NONE) surface and blit one way with
+ * vaCopy in POWER_SAVING mode (fixed-function BCS blitter; avoids DEFAULT
+ * selecting RenderCopy, which lacks EU kernels on free iHD builds). Require
+ * even coded height so gmmlib's __GMM_EVEN_ROW UV offset matches iHeight. */
+static bool upload_copy(Driver *d, VASurfaceID target, const BloodDmaSurface *v, uint64_t *check_ns) {
+#if VA_CHECK_VERSION(1, 10, 0)
+    if (d->no_copy || (d->height & 1) || !va.Copy || !va.QueryVendorString || !va.ExportSurfaceHandle)
+        return false;
+    if (d->staging == VA_INVALID_ID) {
+        const char *vendor = va.QueryVendorString(d->display);
+        if (!vendor || strncmp(vendor, "Intel iHD", 9)) { d->no_copy = true; return false; }
+        uint64_t tp = now_ns();
+        bool supported = probe_copy_tiling(d, v->image.fourcc);
+        *check_ns += elapsed_ns(tp);
+        if (!supported) { d->no_copy = true; return false; }
+        VASurfaceAttribExternalBuffers ext = {
+            .pixel_format = v->image.fourcc, .width = d->width, .height = d->height
+        };
+        VASurfaceAttrib attrs[] = {
+            { .type = VASurfaceAttribPixelFormat, .flags = VA_SURFACE_ATTRIB_SETTABLE,
+              .value = { .type = VAGenericValueTypeInteger, .value.i = (int)v->image.fourcc } },
+            { .type = VASurfaceAttribMemoryType, .flags = VA_SURFACE_ATTRIB_SETTABLE,
+              .value = { .type = VAGenericValueTypeInteger, .value.i = VA_SURFACE_ATTRIB_MEM_TYPE_VA } },
+            { .type = VASurfaceAttribExternalBufferDescriptor, .flags = VA_SURFACE_ATTRIB_SETTABLE,
+              .value = { .type = VAGenericValueTypePointer, .value.p = &ext } }
+        };
+        if (va.CreateSurfaces(d->display, d->format, d->width, d->height, &d->staging, 1, attrs, 3)) {
+            d->staging = VA_INVALID_ID;
+            d->no_copy = true;
+            return false;
+        }
+    }
+    if (!upload_image(d, d->staging, v, true)) {
+        VACopyObject src = { .obj_type = VACopyObjectSurface, .object.surface_id = d->staging };
+        VACopyObject dst = { .obj_type = VACopyObjectSurface, .object.surface_id = target };
+        VACopyOption opt = { .bits = { .va_copy_sync = VA_EXEC_SYNC, .va_copy_mode = VA_EXEC_MODE_POWER_SAVING } };
+        if (!va.Copy(d->display, &dst, &src, opt)) {
+            if (d->copy_verified) return true;
+            uint64_t tv = now_ns();
+            bool ok = verify_copy(d, target, v);
+            *check_ns += elapsed_ns(tv);
+            if (ok) { d->copy_verified = true; return true; }
+        }
+    }
+    va.DestroySurfaces(d->display, &d->staging, 1);
+    d->staging = VA_INVALID_ID;
+    d->no_copy = true;
+#else
+    (void)d; (void)target; (void)v; (void)check_ns;
+#endif
+    return false;
 }
 
 static VAStatus parameter(Driver *d, Job *j, VABufferType type, void *data, unsigned size) {
@@ -807,8 +983,23 @@ static uint32_t frame_index(uint64_t serial) {
 }
 
 static VAStatus encode(Driver *d, Job *j, const Settings *c, const BloodDmaSurface *v, uint32_t *step) {
-    if (!v->mapping) { *step = STEP_IMPORT; TRY(import_prime(d, j, v)); }
-    else if (upload_image(d, j, v, true)) { *step = STEP_UPLOAD; TRY(upload_image(d, j, v, false)); }
+    uint64_t t0 = now_ns(), check_ns = 0;
+    if (!v->mapping) {
+        *step = STEP_IMPORT;
+        TRY(import_prime(d, j, v));
+        d->timing.upload_mode = UPLOAD_PRIME;
+    } else if (upload_copy(d, j->target, v, &check_ns)) {
+        d->timing.upload_mode = UPLOAD_COPY;
+    } else if (!upload_image(d, j->target, v, true)) {
+        d->timing.upload_mode = UPLOAD_DERIVE;
+    } else {
+        *step = STEP_UPLOAD;
+        TRY(upload_image(d, j->target, v, false));
+        d->timing.upload_mode = UPLOAD_PUT;
+    }
+    uint64_t up_ns = elapsed_ns(t0);
+    up_ns = up_ns > check_ns ? up_ns - check_ns : 0;
+    uint64_t t1 = now_ns();
     unsigned idx = (j->in.serial - 1) % RECON;
     unsigned cur = d->surfaces[RING + idx], prev = d->surfaces[RING + (idx + RECON - 1) % RECON];
     *step = STEP_PARAMS;
@@ -818,8 +1009,12 @@ static VAStatus encode(Driver *d, Job *j, const Settings *c, const BloodDmaSurfa
     TRY(va.BeginPicture(d->display, d->context, j->target));
     VAStatus rc = va.RenderPicture(d->display, d->context, j->buffers, j->count);
     VAStatus end = va.EndPicture(d->display, d->context);
+    uint64_t sub_ns = elapsed_ns(t1);
     if (rc) { *step = STEP_RENDER; return rc; }
     if (end) { *step = STEP_END; return end; }
+    d->timing.upload_ns += up_ns;
+    d->timing.submit_ns += sub_ns;
+    ++d->timing.submitted;
     return VA_STATUS_SUCCESS;
 }
 
@@ -918,6 +1113,7 @@ static int retire(Session *s, bool wait) {
     Driver *d = s->driver;
     Job *j = &d->jobs[d->head % RING];
     uint32_t frame = frame_index(j->in.serial);
+    uint64_t t0 = now_ns();
     VAStatus status;
     if (wait) {
         status = va.SyncSurface(d->display, j->target);
@@ -926,7 +1122,7 @@ static int retire(Session *s, bool wait) {
         VASurfaceStatus state;
         status = va.QuerySurfaceStatus(d->display, j->target, &state);
         if (status) return failed(s, status, STEP_QUERY, frame);
-        if (state != VASurfaceReady) return 0;
+        if (state != VASurfaceReady) { d->timing.wait_ns += elapsed_ns(t0); return 0; }
     }
     void *ptr = NULL;
     status = va.MapBuffer(d->display, j->coded, &ptr);
@@ -934,12 +1130,15 @@ static int retire(Session *s, bool wait) {
     uint32_t step = STEP_CODED;
     int rc = copy_coded(s, j, ptr, &step);
     status = va.UnmapBuffer(d->display, j->coded);
+    uint64_t wait_ns = elapsed_ns(t0);
     if (rc) return failed(s, VA_STATUS_ERROR_ENCODING_ERROR, step, frame);
     complete(s, j->in.surface);
     recycle(d, j);
     ++d->head;
     --s->pending;
     if (status) return failed(s, status, STEP_UNMAP, frame);
+    d->timing.wait_ns += wait_ns;
+    ++d->timing.retired;
     return 0;
 }
 
@@ -992,6 +1191,16 @@ uint32_t blood_vaapi_diag(uint64_t id, Diag *out, uint8_t *nals, size_t cap) {
     uint32_t n = d->diag.nal_count;
     if (n > cap) n = (uint32_t)cap;
     if (n && nals) memcpy(nals, d->first_nals, n);
+    put(s, 0);
+    return 1;
+}
+
+uint32_t blood_vaapi_timing(uint64_t id, Timing *out) {
+    Session *s = get(id);
+    if (!s) return 0;
+    Driver *d = s->driver;
+    if (!d || !out) return (uint32_t)put(s, 0);
+    *out = d->timing;
     put(s, 0);
     return 1;
 }
