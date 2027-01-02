@@ -23,6 +23,8 @@
 #include <libproc.h>
 #include <sys/resource.h>
 #include <time.h>
+#include <mach/mach.h>
+#include <mach/task_policy.h>
 
 enum {
     // Keep a power-of-two ring larger than the trailing-reader history window
@@ -790,7 +792,7 @@ static NSDictionary *videoOutputSettings(void) {
 
 static NSDictionary *audioOutputSettings(void) {
     return @{AVFormatIDKey: @(kAudioFormatLinearPCM), AVSampleRateKey: @48000,
-        AVNumberOfChannelsKey: @1, AVLinearPCMIsFloatKey: @YES, AVLinearPCMBitDepthKey: @32,
+        AVNumberOfChannelsKey: @2, AVLinearPCMIsFloatKey: @YES, AVLinearPCMBitDepthKey: @32,
         AVLinearPCMIsBigEndianKey: @NO, AVLinearPCMIsNonInterleaved: @NO};
 }
 
@@ -974,10 +976,10 @@ static int clipPollOpen(IsoClip *c) {
         c->hasAMaxEnd = NO;
         c->aMaxEnd = 0;
         c->aWaitSinceUs = 0;
-        c->cache = calloc(CLIP_CACHE_SAMPLES, sizeof(float));
+        c->cache = calloc(CLIP_CACHE_SAMPLES, 2u * sizeof(float));
         if (!c->cache) { c->openFailed = YES; return -1; }
         if (c->loop && c->length <= CLIP_AUDIO_LOOP_MAX) {
-            c->loopPcm = calloc((size_t)c->length, sizeof(float));
+            c->loopPcm = calloc((size_t)c->length, 2u * sizeof(float));
             if (!c->loopPcm) { c->openFailed = YES; return -1; }
         }
     }
@@ -1407,7 +1409,9 @@ static void clipZeroRange(IsoClip *c, int64_t from, int64_t to) {
     int64_t start = from;
     if (to - start > CLIP_CACHE_SAMPLES) start = to - CLIP_CACHE_SAMPLES;
     for (int64_t p = start; p < to; ++p) {
-        c->cache[(uint64_t)p % CLIP_CACHE_SAMPLES] = 0.0f;
+        size_t idx = (size_t)((uint64_t)p % CLIP_CACHE_SAMPLES) * 2u;
+        c->cache[idx] = 0.0f;
+        c->cache[idx + 1u] = 0.0f;
     }
     if (c->cachedEnd <= c->cachedFrom || start > c->cachedEnd) {
         c->cachedFrom = start;
@@ -1440,14 +1444,15 @@ static bool clipAppendBlock(IsoClip *c, CMBlockBufferRef data, int64_t srcOffset
     int64_t total = uEnd - start;
     size_t idx = (size_t)((uint64_t)start % CLIP_CACHE_SAMPLES);
     size_t first = CLIP_CACHE_SAMPLES - idx;
+    const size_t frameBytes = 2u * sizeof(float);
     if ((size_t)total <= first) {
-        if (CMBlockBufferCopyDataBytes(data, (size_t)srcOffsetSamples * sizeof(float),
-                                       (size_t)total * sizeof(float), c->cache + idx)) return false;
+        if (CMBlockBufferCopyDataBytes(data, (size_t)srcOffsetSamples * frameBytes,
+                                       (size_t)total * frameBytes, c->cache + idx * 2u)) return false;
     } else {
-        if (CMBlockBufferCopyDataBytes(data, (size_t)srcOffsetSamples * sizeof(float),
-                                       first * sizeof(float), c->cache + idx)) return false;
-        if (CMBlockBufferCopyDataBytes(data, ((size_t)srcOffsetSamples + first) * sizeof(float),
-                                       ((size_t)total - first) * sizeof(float), c->cache)) return false;
+        if (CMBlockBufferCopyDataBytes(data, (size_t)srcOffsetSamples * frameBytes,
+                                       first * frameBytes, c->cache + idx * 2u)) return false;
+        if (CMBlockBufferCopyDataBytes(data, ((size_t)srcOffsetSamples + first) * frameBytes,
+                                       ((size_t)total - first) * frameBytes, c->cache)) return false;
     }
     if (c->cachedEnd <= c->cachedFrom) {
         c->cachedFrom = start;
@@ -1508,11 +1513,12 @@ static bool clipLoopRecordSample(IsoClip *c, CMSampleBufferRef sb) {
     CMBlockBufferRef data = CMSampleBufferGetDataBuffer(sb);
     if (!data) return false;
     int64_t count = copyTo - copyFrom;
-    if (CMBlockBufferCopyDataBytes(data, (size_t)(copyFrom - f0) * sizeof(float),
-                                   (size_t)count * sizeof(float), c->loopPcm + copyFrom)) {
+    const size_t frameBytes = 2u * sizeof(float);
+    if (CMBlockBufferCopyDataBytes(data, (size_t)(copyFrom - f0) * frameBytes,
+                                   (size_t)count * frameBytes, c->loopPcm + (size_t)copyFrom * 2u)) {
         return false;
     }
-    for (int64_t p = copyFrom; p < copyTo; ++p) {
+    for (int64_t p = copyFrom * 2; p < copyTo * 2; ++p) {
         if (!isfinite(c->loopPcm[p])) c->loopPcm[p] = 0.0f;
     }
     c->loopFilled = copyTo;
@@ -1576,7 +1582,7 @@ static int clipAudioTrySwapRestart(IsoClip *c, BOOL keepCache, int64_t newEpoch,
     }
     c->audioEpoch = newEpoch;
     if (c->loopPcm && !c->loopReady) {
-        memset(c->loopPcm, 0, (size_t)c->length * sizeof(float));
+        memset(c->loopPcm, 0, (size_t)c->length * 2u * sizeof(float));
         c->loopFilled = 0;
         c->loopDirty = NO;
     }
@@ -1864,10 +1870,21 @@ static int clipAudioStepNonblock(IsoClip *c, IsoTrack *a, int64_t rawPos, bool c
     return 1;
 }
 
+static inline void clipWriteStereo(float *dst, size_t j, float l, float r) {
+    dst[j] = isfinite(l) ? l : 0.0f;
+    dst[128u + j] = isfinite(r) ? r : 0.0f;
+}
+
+static inline void clipWriteLoop(const IsoClip *c, float *dst, size_t j, int64_t rawPos) {
+    size_t idx = (size_t)((uint64_t)rawPos % (uint64_t)c->length) * 2u;
+    clipWriteStereo(dst, j, c->loopPcm[idx], c->loopPcm[idx + 1u]);
+}
+
+// The graph uses two 128-sample planes (L then R); the decoder produces interleaved stereo.
 bool iso_clip_pcm(uint32_t i, uint64_t start, float *dst, size_t n) {
     @autoreleasepool {
         IsoClip *c = clip(i);
-        if (!c || !dst) return false;
+        if (!c || !dst || n != 256 || start > UINT64_C(1000000000000)) return false;
         int openState = clipPollOpen(c);
         if (openState == 0) {
             memset(dst, 0, n * sizeof(float));
@@ -1877,10 +1894,10 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *dst, size_t n) {
             return false;
         }
         if (c->loopReady) {
-            for (size_t j = 0; j < n; ++j) {
+            for (size_t j = 0; j < 128; ++j) {
                 int64_t rawPos = (int64_t)(((double)(start + j)) * c->speed);
                 if (rawPos < 0) rawPos = 0;
-                dst[j] = c->loopPcm[(uint64_t)rawPos % (uint64_t)c->length];
+                clipWriteLoop(c, dst, j, rawPos);
             }
             return true;
         }
@@ -1889,32 +1906,33 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *dst, size_t n) {
         bool readBlocked = false;
         int64_t lastRawPos = 0;
 
-        for (size_t j = 0; j < n; ++j) {
+        for (size_t j = 0; j < 128; ++j) {
             int64_t rawPos = (int64_t)(((double)(start + j)) * c->speed);
             if (rawPos < 0) rawPos = 0;
             lastRawPos = rawPos;
             if (!c->loop && rawPos >= c->length) {
-                dst[j] = 0;
+                clipWriteStereo(dst, j, 0.0f, 0.0f);
                 continue;
             }
             if (c->loopReady) {
-                dst[j] = c->loopPcm[(uint64_t)rawPos % (uint64_t)c->length];
+                clipWriteLoop(c, dst, j, rawPos);
                 continue;
             }
             if (c->aResetPending) {
                 int sr = clipAudioTrySwapRestart(c, NO, c->aResetEpoch, c->aResetPos);
                 if (sr < 0) return false;
-                if (sr == 0) { dst[j] = 0; continue; }
+                if (sr == 0) { clipWriteStereo(dst, j, 0.0f, 0.0f); continue; }
                 a = c->audio;
                 clipLoopFinishOnEof(c, a);
                 if (c->loopReady) {
-                    dst[j] = c->loopPcm[(uint64_t)rawPos % (uint64_t)c->length];
+                    clipWriteLoop(c, dst, j, rawPos);
                     continue;
                 }
             }
             if (rawPos >= c->cachedFrom && rawPos < c->cachedEnd) {
                 if (rawPos > c->audioMax) c->audioMax = rawPos;
-                dst[j] = c->cache[(uint64_t)rawPos % CLIP_CACHE_SAMPLES];
+                size_t idx = (size_t)((uint64_t)rawPos % CLIP_CACHE_SAMPLES) * 2u;
+                clipWriteStereo(dst, j, c->cache[idx], c->cache[idx + 1u]);
                 continue;
             }
             int64_t targetEpoch = c->loop ? (rawPos / c->length) : 0;
@@ -1924,26 +1942,26 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *dst, size_t n) {
                 c->audioMax = rawPos;
                 clipLoopFinishOnEof(c, a);
                 if (c->loopReady) {
-                    dst[j] = c->loopPcm[(uint64_t)rawPos % (uint64_t)c->length];
+                    clipWriteLoop(c, dst, j, rawPos);
                     continue;
                 }
             }
             if (c->audioMax >= 0 && rawPos < c->audioMax) {
                 if (c->audioMax - rawPos <= CLIP_HISTORY_SAMPLES) {
-                    dst[j] = 0;
+                    clipWriteStereo(dst, j, 0.0f, 0.0f);
                     continue;
                 }
-                if (c->aThrottled && clipAudioThrottleExhausted(c)) { dst[j] = 0; continue; }
+                if (c->aThrottled && clipAudioThrottleExhausted(c)) { clipWriteStereo(dst, j, 0.0f, 0.0f); continue; }
                 c->aResetPending = YES;
                 c->aResetPos = rawPos;
                 c->aResetEpoch = targetEpoch;
                 int sr = clipAudioTrySwapRestart(c, NO, targetEpoch, rawPos);
                 if (sr < 0) return false;
-                if (sr == 0) { dst[j] = 0; continue; }
+                if (sr == 0) { clipWriteStereo(dst, j, 0.0f, 0.0f); continue; }
                 a = c->audio;
                 clipLoopFinishOnEof(c, a);
                 if (c->loopReady) {
-                    dst[j] = c->loopPcm[(uint64_t)rawPos % (uint64_t)c->length];
+                    clipWriteLoop(c, dst, j, rawPos);
                     continue;
                 }
             }
@@ -1973,19 +1991,19 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *dst, size_t n) {
                     }
                     if (!c->loopReady) clipLoopFinishOnEof(c, a);
                     if (c->loopReady) {
-                        dst[j] = c->loopPcm[(uint64_t)rawPos % (uint64_t)c->length];
+                        clipWriteLoop(c, dst, j, rawPos);
                         continue;
                     }
-                    if (readBlocked) { dst[j] = 0; continue; }
+                    if (readBlocked) { clipWriteStereo(dst, j, 0.0f, 0.0f); continue; }
                 }
-                if (c->aThrottled && clipAudioThrottleExhausted(c)) { dst[j] = 0; continue; }
+                if (c->aThrottled && clipAudioThrottleExhausted(c)) { clipWriteStereo(dst, j, 0.0f, 0.0f); continue; }
                 int sr = clipAudioTrySwapRestart(c, YES, targetEpoch, rawPos);
                 if (sr < 0) return false;
-                if (sr == 0) { dst[j] = 0; continue; }
+                if (sr == 0) { clipWriteStereo(dst, j, 0.0f, 0.0f); continue; }
                 a = c->audio;
                 clipLoopFinishOnEof(c, a);
                 if (c->loopReady) {
-                    dst[j] = c->loopPcm[(uint64_t)rawPos % (uint64_t)c->length];
+                    clipWriteLoop(c, dst, j, rawPos);
                     continue;
                 }
             }
@@ -2044,7 +2062,7 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *dst, size_t n) {
                 c->aDiscarding = NO;
                 if (rawPos < uBase) {
                     if (uBase - rawPos <= CLIP_HISTORY_SAMPLES / 2) {
-                        int64_t fillTo = rawPos + (int64_t)(n - j);
+                        int64_t fillTo = rawPos + (int64_t)(128u - j);
                         if (fillTo > uBase) fillTo = uBase;
                         int64_t fillFrom = (c->cachedEnd > c->cachedFrom && c->cachedEnd <= rawPos) ? c->cachedEnd : rawPos;
                         clipZeroRange(c, fillFrom, fillTo);
@@ -2082,11 +2100,11 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *dst, size_t n) {
             }
             if (!c->loopReady) clipLoopFinishOnEof(c, a);
             if (c->loopReady) {
-                dst[j] = c->loopPcm[(uint64_t)rawPos % (uint64_t)c->length];
+                clipWriteLoop(c, dst, j, rawPos);
                 continue;
             }
             if ((c->aEnded || c->aEpochDone) && !a->pending && !a->next && rawPos >= c->cachedEnd) {
-                int64_t fillTo = rawPos + (int64_t)(n - j);
+                int64_t fillTo = rawPos + (int64_t)(128u - j);
                 if (c->loop) {
                     int64_t epochEnd = (c->audioEpoch + 1) * c->length;
                     if (fillTo > epochEnd) fillTo = epochEnd;
@@ -2098,8 +2116,12 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *dst, size_t n) {
                     clipZeroRange(c, fillFrom, fillTo);
                 }
             }
-            dst[j] = rawPos >= c->cachedFrom && rawPos < c->cachedEnd
-                ? c->cache[(uint64_t)rawPos % CLIP_CACHE_SAMPLES] : 0;
+            if (rawPos >= c->cachedFrom && rawPos < c->cachedEnd) {
+                size_t idx = (size_t)((uint64_t)rawPos % CLIP_CACHE_SAMPLES) * 2u;
+                clipWriteStereo(dst, j, c->cache[idx], c->cache[idx + 1u]);
+            } else {
+                clipWriteStereo(dst, j, 0.0f, 0.0f);
+            }
         }
         clipAudioMaybePrefetch(c, lastRawPos);
         return true;
@@ -2108,10 +2130,23 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *dst, size_t n) {
 
 // Scope latency-sensitive framework work to active recording / streaming.
 // Blocking encoder IPC stays off the realtime deadline thread.
+static void lift_nonui_task_role(void) {
+    struct task_category_policy pol = {0};
+    mach_msg_type_number_t count = TASK_CATEGORY_POLICY_COUNT;
+    boolean_t get_default = 0;
+    kern_return_t got = task_policy_get(mach_task_self(), TASK_CATEGORY_POLICY,
+                                        (task_policy_t)&pol, &count, &get_default);
+    if (got != KERN_SUCCESS || pol.role != TASK_NONUI_APPLICATION) return;
+    pol.role = TASK_BACKGROUND_APPLICATION;
+    (void)task_policy_set(mach_task_self(), TASK_CATEGORY_POLICY,
+                          (task_policy_t)&pol, TASK_CATEGORY_POLICY_COUNT);
+}
+
 static _Thread_local void *activity;
 void iso_activity(bool start) {
     @autoreleasepool {
         if (start && !activity) {
+            lift_nonui_task_role();
             pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
             id token = [[NSProcessInfo processInfo]
                 beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical

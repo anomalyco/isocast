@@ -308,14 +308,22 @@ priv fn queue_picture(mut s: Server, caller: isocast.proto.Caller, req: isocast.
     let filter_text = !blocked_text.is_empty() || ((caller is .Plugin { .. }) && !s.ctl.cover.on &&
         render_setup_raw(s, caller) != render_setup_raw(s, .LocalPerson { by: "local" }))
     let restricted_caller = caller is .Plugin { .. }
+    let timeout_us = ms * 1000
+    let settle_us = settle_ms * 1000
+    // Match Rust's ensure_engine() before timeout: start a `frame` request's
+    // timeout once the engine reaches .Running (with a 15 s cold-start cap).
+    let wait_running = jpeg && !(s.ctl.engine_state is .Running)
+    let init_until = if wait_running { now.saturating_add(std.num.max(timeout_us, 15_000_000u64)) } else { now.saturating_add(timeout_us) }
+    let init_settle = if wait_running { init_until } else { now.saturating_add(settle_us) }
     let request = SnapRequest { key: s.snap_next, epoch: s.demand.epoch, covered: s.ctl.cover.on,
         version: s.demand.version, cover_sig: if s.ctl.cover.on && v.source.is_empty() { cover_media_sig(s.ctl.setup) } else { "" },
         scene: v.scene.clone(), source: v.source.clone(), canvas: v.canvas.clone(), program: v.program, jpeg, quality: parse_frame_quality(p),
-        width, after: isocast.proto.number(p, "after", 0), until: now+ms*1000, settle: now+settle_ms*1000,
+        width, after: isocast.proto.number(p, "after", 0), until: init_until, settle: init_settle,
         filter_text, blocked_text, restricted_caller, data_read: plugin_data_read(s, caller) }
     if jpeg && !s.ctl.shutdown_requested { s.idle_until = std.num.max(s.idle_until, Host.wall()+FRAME_IDLE_MS) }
     s.snap_queue.push(SnapJob { client: req.client_id, peer: snap_peer, req_id_json: id,
-        remote: is_remote, peer_key, caller: caller.clone(), cover_epoch: s.ctl.cover.epoch, target, request })
+        remote: is_remote, peer_key, caller: caller.clone(), cover_epoch: s.ctl.cover.epoch, target, request,
+        wait_running, timeout_us, settle_us })
     sync_snap_demand(mut s)
     .Null
 }
@@ -471,7 +479,13 @@ priv fn pump_snapshots(mut s: Server, bus: SnapBus) needs { Host, Surfaces } {
     }
     let now = micros()
     let i = 0u64
+    let engine_running = s.ctl.engine_state is .Running
     while i < s.snap_queue.len() {
+        if engine_running && s.snap_queue[i].wait_running {
+            s.snap_queue[i].wait_running = false
+            s.snap_queue[i].request.until = now.saturating_add(s.snap_queue[i].timeout_us)
+            s.snap_queue[i].request.settle = now.saturating_add(s.snap_queue[i].settle_us)
+        }
         let job = s.snap_queue[i]
         if !snapshot_client(s, job) {
             let _ = s.snap_queue.try_remove(i)
@@ -549,7 +563,7 @@ priv fn pump_snapshots(mut s: Server, bus: SnapBus) needs { Host, Surfaces } {
             if ready is .Some(pic) && pic.key == key && pic.epoch == s.demand.epoch {
                 slot.request = .None
                 slot.encoding = key
-            } else if ready.is_none() && slot.request.is_none() {
+            } else if ready.is_none() && (slot.request.is_none() || (slot.request is .Some(r) && r.key == key && r.until != s.snap_queue[0].request.until)) {
                 slot.request = .Some(s.snap_queue[0].request.clone())
             }
         }

@@ -23,6 +23,11 @@ static SRWLOCK submit = SRWLOCK_INIT;
 static ID3D11Device *device;
 static ID3D11DeviceContext *context;
 static uint64_t adapter;
+static SRWLOCK info_lock = SRWLOCK_INIT;
+static uint64_t last_adapter;
+static char last_adapter_name[256];
+static int32_t last_adapter_warp;
+static int32_t last_adapter_opened;
 static unsigned pins;
 static int native_planar_cache[2]; /* 0 = unknown, 1 = no, 2 = yes (NV12, P010) */
 static HANDLE exports[BLOOD_DXGI_MAX_BANKS * BLOOD_DXGI_MAX_SLOTS];
@@ -59,6 +64,9 @@ static void drop_device(void) {
     device = NULL;
     adapter = 0;
     native_planar_cache[0] = native_planar_cache[1] = 0;
+    AcquireSRWLockExclusive(&info_lock);
+    last_adapter_opened = 0;
+    ReleaseSRWLockExclusive(&info_lock);
 }
 
 static int pin(uint64_t requested) {
@@ -83,14 +91,22 @@ static int pin(uint64_t requested) {
         }
         IDXGIFactory1_Release(factory);
     }
-    if (!device && FAILED(make_device(NULL, D3D_DRIVER_TYPE_WARP))) return BLOOD_DXGI_ALLOC;
+    BOOL used_warp = FALSE;
+    if (!device) {
+        if (FAILED(make_device(NULL, D3D_DRIVER_TYPE_WARP))) return BLOOD_DXGI_ALLOC;
+        used_warp = TRUE;
+    }
     IDXGIDevice *dx = NULL;
     IDXGIAdapter *a = NULL;
     DXGI_ADAPTER_DESC desc;
+    BOOL has_desc = FALSE;
     if (SUCCEEDED(ID3D11Device_QueryInterface(device, &IID_IDXGIDevice, (void **)&dx))) {
         IDXGIDevice_SetGPUThreadPriority(dx, 7);
         if (SUCCEEDED(IDXGIDevice_GetAdapter(dx, &a))) {
-            if (SUCCEEDED(IDXGIAdapter_GetDesc(a, &desc))) adapter = pack_luid(desc.AdapterLuid);
+            if (SUCCEEDED(IDXGIAdapter_GetDesc(a, &desc))) {
+                adapter = pack_luid(desc.AdapterLuid);
+                has_desc = TRUE;
+            }
             IDXGIAdapter_Release(a);
         }
         IDXGIDevice_Release(dx);
@@ -100,6 +116,15 @@ static int pin(uint64_t requested) {
         return BLOOD_DXGI_ADAPTER;
     }
     pins = 1;
+    AcquireSRWLockExclusive(&info_lock);
+    last_adapter = adapter;
+    last_adapter_opened = 1;
+    if (has_desc) {
+        last_adapter_warp = (used_warp || (desc.VendorId == 0x1414 && desc.DeviceId == 0x008c)) ? 1 : 0;
+        int wn = WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, last_adapter_name, (int)sizeof(last_adapter_name), NULL, NULL);
+        if (wn <= 0) last_adapter_name[0] = 0;
+    }
+    ReleaseSRWLockExclusive(&info_lock);
     return 0;
 }
 
@@ -132,6 +157,22 @@ uint64_t blood_dxgi_adapter_luid(void) {
     }
     ReleaseSRWLockExclusive(&registry);
     return id;
+}
+
+int32_t blood_dxgi_adapter_info(uint64_t *luid, char *name, size_t cap, int32_t *warp, int32_t *opened) {
+    AcquireSRWLockShared(&info_lock);
+    int32_t has = last_adapter != 0 ? 1 : 0;
+    if (luid) *luid = last_adapter;
+    if (warp) *warp = last_adapter_warp;
+    if (opened) *opened = last_adapter_opened;
+    if (name && cap > 0) {
+        size_t len = strlen(last_adapter_name);
+        if (len >= cap) len = cap - 1;
+        memcpy(name, last_adapter_name, len);
+        name[len] = 0;
+    }
+    ReleaseSRWLockShared(&info_lock);
+    return has;
 }
 
 static BOOL planar(DXGI_FORMAT f) { return f == DXGI_FORMAT_NV12 || f == DXGI_FORMAT_P010; }
