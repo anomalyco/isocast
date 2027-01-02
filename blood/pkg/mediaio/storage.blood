@@ -107,6 +107,43 @@ pub fn Dir.into_parts(move d: Dir, issuer: File.Issuer) -> (u32, u32) fails { Er
     if owner == 0 || owner != issuer.id { fail .InvalidHandle }
     (slot, gen)
 }
+/// Handle to a held directory-scoped lease lock; release via Storage.release_lease.
+/// An inactive Lease (Lease.none()) means no lock is held (including lockless volumes).
+@derive(Copy, Eq)
+pub struct Lease { priv issuer: u64, priv slot: u32, priv gen: u32 }
+
+pub fn Lease.none() -> Lease { Lease { issuer: 0, slot: 0, gen: 0 } }
+
+pub fn Lease.is_active(l: Lease) -> bool { l.issuer != 0 }
+
+pub fn Lease.mint(issuer: File.Issuer, slot: u32, gen: u32) -> Lease {
+    Lease { issuer: issuer.id, slot, gen }
+}
+
+pub fn Lease.parts(l: Lease, issuer: File.Issuer) -> (u32, u32) fails { Error } {
+    if l.issuer == 0 || l.issuer != issuer.id { fail .InvalidHandle }
+    (l.slot, l.gen)
+}
+
+/// Copyable token retaining a pinned directory handle across non-linear state
+/// and worker messages. Release via Storage.unpin_dir; orphaned tokens are
+/// retired when the provider scope exits.
+@derive(Copy, Eq)
+pub struct DirPin { priv issuer: u64, priv slot: u32, priv gen: u32 }
+
+pub fn DirPin.none() -> DirPin { DirPin { issuer: 0, slot: 0, gen: 0 } }
+
+pub fn DirPin.is_active(d: DirPin) -> bool { d.issuer != 0 }
+
+pub fn DirPin.mint(issuer: File.Issuer, slot: u32, gen: u32) -> DirPin {
+    DirPin { issuer: issuer.id, slot, gen }
+}
+
+pub fn DirPin.parts(d: DirPin, issuer: File.Issuer) -> (u32, u32) fails { Error } {
+    if d.issuer == 0 || d.issuer != issuer.id { fail .InvalidHandle }
+    (d.slot, d.gen)
+}
+
 pub shareable service Storage {
     fn open(path: str, options: OpenOptions) -> File fails { Error }
     fn size(f: File) -> u64 fails { Error }
@@ -135,6 +172,30 @@ pub shareable service Storage {
     fn write_atomic_at(dir: Dir, name: str, data: [u8], file_mode: u32) fails { Error }
     fn sync_dir_handle(dir: Dir) fails { Error }
     fn close_dir(move dir: Dir) fails { Error }
+    /// Open an existing canonical directory refusing symlinks/name-surrogate reparse points in any component.
+    fn open_dir_strict(path: str) -> Dir fails { Error }
+    fn pin_dir(dir: Dir) -> DirPin fails { Error }
+    fn open_pinned_dir(pin: DirPin) -> Dir fails { Error }
+    fn unpin_dir(pin: DirPin) fails { Error }
+    fn dir_is_linked(dir: Dir) -> bool fails { Error }
+    /// Whether `name` inside `dir` (without following links) is the same regular file as `f`.
+    fn file_matches_at(dir: Dir, name: str, f: File) -> bool fails { Error }
+    /// Create a new subdirectory relative to a pinned directory without replacing existing entries.
+    fn create_sub_dir_at(dir: Dir, name: str, dir_mode: u32) -> Dir fails { Error }
+    /// Publish atomically relative to a pinned directory only if `name` does not already exist.
+    fn write_atomic_new_at(dir: Dir, name: str, data: [u8], file_mode: u32) fails { Error }
+    /// Rename a single subdirectory relative to a pinned parent, verifying the child handle and refusing replacement.
+    /// When `allow_fallback` is true and the filesystem lacks exclusive rename, checks absence and calls renameat on `dir`.
+    fn rename_dir_at(dir: Dir, child: Dir, from: str, to: str, allow_fallback: bool) fails { Error }
+    /// Publish the exact open temporary file `f` at `from` as `to` inside `dir` without replacing, and close `f`.
+    fn publish_file_at(dir: Dir, move f: File, from: str, to: str, allow_fallback: bool) fails { Error }
+    /// Truncate and remove the exact open file `f` at `name` inside `dir` (when unchanged), and close `f`.
+    fn discard_file_at(dir: Dir, move f: File, name: str) fails { Error }
+    fn probe_volume_at(dir: Dir, label_path: str) -> VolumeInfo fails { Error }
+    /// Acquire an exclusive directory-scoped lease (returns Lease.none() when the volume lacks lock support).
+    fn acquire_dir_lease(dir: Dir, name: str) -> Lease fails { Error }
+    fn release_lease(lease: Lease) fails { Error }
+    fn is_file_locked_at(dir: Dir, name: str) -> bool fails { Error }
 }
 
 /// Fails closed, including attempts to consume a foreign file.
@@ -167,6 +228,27 @@ pub layer Disabled: Storage {
         let Dir { issuer: _, slot: _, gen: _ } = move d
         fail .InvalidHandle
     }
+    fn open_dir_strict(_path: str) -> Dir fails { Error } { fail .NotPermitted }
+    fn pin_dir(_dir: Dir) -> DirPin fails { Error } { fail .NotPermitted }
+    fn open_pinned_dir(_pin: DirPin) -> Dir fails { Error } { fail .NotPermitted }
+    fn unpin_dir(_pin: DirPin) fails { Error } { fail .InvalidHandle }
+    fn dir_is_linked(_dir: Dir) -> bool fails { Error } { fail .NotPermitted }
+    fn file_matches_at(_dir: Dir, _name: str, _f: File) -> bool fails { Error } { fail .NotPermitted }
+    fn create_sub_dir_at(_dir: Dir, _name: str, _dir_mode: u32) -> Dir fails { Error } { fail .NotPermitted }
+    fn write_atomic_new_at(_dir: Dir, _name: str, _data: [u8], _file_mode: u32) fails { Error } { fail .NotPermitted }
+    fn rename_dir_at(_dir: Dir, _child: Dir, _from: str, _to: str, _allow_fallback: bool) fails { Error } { fail .NotPermitted }
+    fn publish_file_at(_dir: Dir, move f: File, _from: str, _to: str, _allow_fallback: bool) fails { Error } {
+        let File { issuer: _, slot: _, gen: _ } = move f
+        fail .NotPermitted
+    }
+    fn discard_file_at(_dir: Dir, move f: File, _name: str) fails { Error } {
+        let File { issuer: _, slot: _, gen: _ } = move f
+        fail .NotPermitted
+    }
+    fn probe_volume_at(_dir: Dir, _label_path: str) -> VolumeInfo fails { Error } { fail .NotPermitted }
+    fn acquire_dir_lease(_dir: Dir, _name: str) -> Lease fails { Error } { fail .NotPermitted }
+    fn release_lease(_lease: Lease) fails { Error } { fail .InvalidHandle }
+    fn is_file_locked_at(_dir: Dir, _name: str) -> bool fails { Error } { fail .NotPermitted }
 }
 
 test "disabled storage fails closed and cloud paths are advisory" {
