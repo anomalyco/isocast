@@ -1,0 +1,2078 @@
+namespace isocastd_core
+
+// Non-blocking structured JSONL daemon logger, exact managed-filename parser,
+// handle-relative rotation/retention, API poll summaries, per-peer rate limit
+// (mutations, errors and parse errors), and 1 Hz developer-mode timing traces.
+// All filesystem I/O runs on log_worker; control and media threads never block.
+// Response bodies and non-allowlisted request/event values are never logged.
+
+priv const LOG_SEGMENT_BYTES: u64 = 4u64 << 20
+priv const LOG_DAEMON_BUDGET: u64 = 40u64 << 20
+priv const LOG_DEVELOPER_BUDGET: u64 = 200u64 << 20
+priv const LOG_CLIENT_BUDGET: u64 = 8u64 << 20
+priv const LOG_MAX_AGE_MS: u64 = 7u64 * 86400u64 * 1000u64
+priv const LOG_MAX_LAUNCHES: u64 = 20
+priv const LOG_MAX_MARKER_BYTES: u64 = 65536
+priv const LOG_MAX_MESSAGE_BYTES: u64 = 32768
+priv const LOG_MAX_LINE_BYTES: u64 = 262144
+priv const LOG_MAX_ENVELOPE_PARSE: u64 = 16384
+priv const LOG_MAX_ERR_CHARS: u64 = 512
+priv const LOG_MAX_PARAM_KEYS: u64 = 64
+priv const LOG_PENDING_CAP: u64 = 512
+priv const LOG_CHANNEL_CAP: u64 = 1024
+priv const LOG_INFLIGHT_CAP: u64 = 64
+priv const LOG_POLL_CAP: u64 = 512
+priv const LOG_POLL_WINDOW_MS: u64 = 60000
+priv const LOG_PRUNE_INTERVAL_MS: u64 = 30000
+priv const LOG_PEER_RATE_PER_SEC: u64 = 20
+priv const LOG_TRACE_INTERVAL_MS: u64 = 1000
+priv const LOG_METRICS_IDLE_MS: u64 = 5000
+priv const LOG_SYNC_COALESCE_MS: u64 = 500
+priv const LOG_ROTATE_RETRY_MS: u64 = 1000
+priv const LOG_ROTATE_SKIP_MAX: u64 = 8
+
+@derive(Copy, Eq)
+priv enum ManagedLogKind { Marker, Structured, Developer, Native, Crash }
+
+priv struct ManagedLogName {
+    launch: str,
+    process: str,
+    pid: u64,
+    stamp_ms: u64,
+    kind: ManagedLogKind,
+}
+
+priv enum LogMsg {
+    Record { developer: bool, error: bool, line: str },
+    CloseDev,
+    Prune { now_ms: u64 },
+}
+
+priv struct LogBus {
+    jobs: std.sync.Channel<LogMsg> = std.sync.Channel.new<LogMsg>(LOG_CHANNEL_CAP),
+    write_errors: Atomic<u64> = Atomic.new(0u64),
+    dev_write_errors: Atomic<u64> = Atomic.new(0u64),
+    jsonl_ok: Atomic<bool> = Atomic.new(false),
+    clean_exit: Atomic<bool> = Atomic.new(false),
+    stop_deadline_ticks: Atomic<u64> = Atomic.new(0u64),
+    sent_seq: Atomic<u64> = Atomic.new(0u64),
+    flushed_seq: Atomic<u64> = Atomic.new(0u64),
+}
+
+priv fn release_log_bus(move bus: LogBus) {
+    let LogBus { jobs, .. } = move bus
+    std.sync.Channel.release(move jobs)
+}
+
+priv struct PollCount {
+    key: str,
+    client: std.json.Value,
+    method: str,
+    started_ms: u64,
+    calls: u64 = 0,
+    bytes: u64 = 0,
+    total_ms: f64 = 0.0,
+    max_ms: f64 = 0.0,
+}
+
+priv struct LogPeerBudget {
+    peer: str,
+    pid: u64 = 0,
+    window_ms: u64 = 0,
+    used: u64 = 0,
+    omitted: u64 = 0,
+}
+
+priv struct ReplyEnvelope {
+    id_json: str,
+    error: bool = false,
+    code: i64 = 0,
+    message: str = "",
+}
+
+priv struct RpcReplyInfo {
+    bytes: u64 = 0,
+    error: bool = false,
+    unsupported: bool = false,
+    code: i64 = 0,
+    message: str = "",
+}
+
+priv struct RpcSpan {
+    fd: u64,
+    id_json: str,
+    method: str,
+    started_us: u64,
+    client: std.json.Value,
+    request: std.json.Value,
+    notification: bool = false,
+    pairing: bool = false,
+    credential: bool = false,
+    chat: bool = false,
+    replied: bool = false,
+    ambiguous: bool = false,
+    reply: RpcReplyInfo = RpcReplyInfo {},
+}
+
+priv struct TraceFilePrev {
+    source: str,
+    frames: u64 = 0,
+    dropped: u64 = 0,
+}
+
+priv struct DiagState {
+    active: bool = false,
+    jsonl_ok: bool = false,
+    launch: str = "",
+    pid: u64 = 0,
+    dev_on: bool = false,
+    write_errors: u64 = 0,
+    dev_write_errors: u64 = 0,
+    dropped: u64 = 0,
+    reply_method: str = "",
+    pending: Vec<LogMsg> = [],
+    in_rpc: Option<RpcSpan> = .None,
+    resume_us: u64 = 0,
+    inflight: Vec<RpcSpan> = [],
+    done_rpc: Vec<RpcSpan> = [],
+    polls: Vec<PollCount> = [],
+    limits: Vec<LogPeerBudget> = [],
+    next_prune_ms: u64 = 0,
+    next_trace_ms: u64 = 0,
+    next_metrics_ms: u64 = 0,
+    last_cpu_us: u64 = 0,
+    last_cpu_wall_us: u64 = 0,
+    last_trace: std.json.Value = .Null,
+    prev_files: Vec<TraceFilePrev> = [],
+    start_order: Vec<str> = [],
+    prev_session: str = "",
+    last_unplugged: bool = false,
+}
+
+// Format epoch milliseconds as YYYYMMDDTHHMMSS.mmm000000Z (matching Rust's
+// `%Y%m%dT%H%M%S%.9fZ` launch prefix and relay_spawn.h).
+priv fn format_launch_stamp(ms: u64) -> str {
+    let ts = isocast.proto.timestamp(ms)
+    let out = std.text.with_capacity(28)
+    let i = 0u64
+    while i < ts.len() {
+        let b = ts.byte(i)
+        if b == '.' || b == 'Z' { break }
+        if b < 128 && b != '-' && b != ':' { std.text.push_byte(mut out, b) }
+        i += 1
+    }
+    let rem = ms % 1000
+    let d0 = rem / 100
+    let d1 = (rem / 10) % 10
+    let d2 = rem % 10
+    out.push(".${d0}${d1}${d2}000000Z")
+    out
+}
+
+priv fn is_digit_run(s: str, min_len: u64, max_len: u64) -> bool {
+    if s.len() < min_len || s.len() > max_len { return false }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn parse_log_suffix(suffix: str) -> Option<ManagedLogKind> {
+    if suffix == ".run" { return .Some(.Marker) }
+    if suffix == ".crash.json" { return .Some(.Crash) }
+    if (try suffix.strip_suffix(".crash.json")) is .Ok(head) {
+        if (try head.strip_prefix("-")) is .Ok(seq) && is_digit_run(seq, 1, 10) {
+            return .Some(.Crash)
+        }
+        return .None
+    }
+    let stem = suffix.strip_suffix(".jsonl") ?? return .None
+    if (try stem.strip_prefix("-developer-")) is .Ok(seg) {
+        return if is_digit_run(seg, 4, 10) { .Some(.Developer) } else { .None }
+    }
+    if (try stem.strip_prefix("-native-")) is .Ok(rest) {
+        let pair = rest.split_once("-") ?? return .None
+        return if is_digit_run(pair.before, 4, 10) && is_digit_run(pair.after, 4, 10) {
+            .Some(.Native)
+        } else { .None }
+    }
+    if (try stem.strip_prefix("-")) is .Ok(seg) {
+        return if is_digit_run(seg, 4, 10) { .Some(.Structured) } else { .None }
+    }
+    .None
+}
+
+// Single exact parser shared by pruning, bundle collection, and `logs` RPC.
+// Grammar: YYYYMMDDTHHMMSS(.d{1,9})?Z-<pid>-<process><suffix>
+// where <process> is an allowlisted Isocast binary and <suffix> is one of
+// .run, -NNNN.jsonl, -developer-NNNN.jsonl, -native-GGGG-NNNN.jsonl,
+// .crash.json, or -<seq>.crash.json.
+priv fn parse_managed_log_name(name: str) -> Option<ManagedLogName> {
+    if name.len() < 26 || name.len() > 160 { return .None }
+    if name.byte(8) != 'T' { return .None }
+    let year = parse_ascii_digits(name, 0, 4)?
+    let month = parse_ascii_digits(name, 4, 2)?
+    let day = parse_ascii_digits(name, 6, 2)?
+    let hour = parse_ascii_digits(name, 9, 2)?
+    let min = parse_ascii_digits(name, 11, 2)?
+    let sec = parse_ascii_digits(name, 13, 2)?
+    if hour > 23 || min > 59 || sec > 60 { return .None }
+    let days = days_from_civil(year.to_i64(), month, day)?
+    let secs = days * 86400 + (hour * 3600 + min * 60 + sec).to_i64()
+    if secs < 0 { return .None }
+    let pos = 15u64
+    let frac_ms = 0u64
+    if pos < name.len() && name.byte(pos) == '.' {
+        pos += 1
+        let fstart = pos
+        let scale = 100u64
+        while pos < name.len() && std.text.is_ascii_digit(name.byte(pos)) {
+            if scale > 0 {
+                frac_ms += (name.byte(pos) - '0').to_u64() * scale
+                scale /= 10
+            }
+            pos += 1
+        }
+        let flen = pos - fstart
+        if flen < 1 || flen > 9 { return .None }
+    }
+    if pos + 2 >= name.len() || name.byte(pos) != 'Z' || name.byte(pos + 1) != '-' { return .None }
+    pos += 2
+    let pstart = pos
+    while pos < name.len() && std.text.is_ascii_digit(name.byte(pos)) { pos += 1 }
+    let plen = pos - pstart
+    if plen < 1 || plen > 10 || pos >= name.len() || name.byte(pos) != '-' { return .None }
+    let pid = parse_ascii_digits(name, pstart, plen)?
+    if pid == 0 { return .None }
+    pos += 1
+    let rest = name[pos..name.len()]
+    // Match longest process names first and require an exact suffix boundary.
+    let procs = ["isocast-media", "isocast-rune", "isocast-vst3", "isocast-app", "isocast-ui", "isocastd", "isocast"]
+    for proc in procs {
+        if !rest.starts_with(proc) { continue }
+        let suffix = rest[proc.len()..rest.len()]
+        if parse_log_suffix(suffix) is .Some(kind) {
+            let launch = name[0..(pos + proc.len())].clone()
+            let stamp_ms = secs.to_u64().saturating_mul(1000).saturating_add(frac_ms)
+            return .Some(ManagedLogName { launch, process: proc.clone(), pid, stamp_ms, kind })
+        }
+    }
+    .None
+}
+
+priv fn is_valid_launch_id(launch: str) -> bool {
+    if launch.is_empty() || launch.len() > 128 { return false }
+    if parse_managed_log_name("$launch.run") is .Some(info) {
+        return info.kind == .Marker && info.launch == launch
+    }
+    false
+}
+
+priv fn managed_family(info: ManagedLogName) -> str {
+    if info.kind == .Developer { return "developer" }
+    match info.process {
+        "isocastd" => "daemon",
+        "isocast-ui" | "isocast-rune" => "ui",
+        "isocast-app" => "app",
+        _ => "cli",
+    }
+}
+
+priv fn log_budget(family: str) -> u64 {
+    match family {
+        "daemon" => LOG_DAEMON_BUDGET,
+        "developer" => LOG_DEVELOPER_BUDGET,
+        _ => LOG_CLIENT_BUDGET,
+    }
+}
+
+priv fn is_poll_method(method: str) -> bool {
+    method is "hello" | "status" | "get" | "chat_read" | "data_get" | "logs" | "frame"
+        | "devices" | "permissions" | "plugin_list" | "vst3_list" | "vst3_params"
+        | "library" | "library_get" | "report_file" | "debug_status"
+        | "ingest_status" | "netsrc_status" | "account_status" | "websocket_status"
+        | "osc_status" | "remote_status" | "virtual_camera_status"
+        | "replay_status" | "stream_status" | "machine_profile" | "estimate_capacity"
+}
+
+priv fn is_pairing_method(method: str) -> bool {
+    redact.starts_with_ascii_ci(method, "remote_pair_")
+}
+
+priv fn is_chat_method(method: str) -> bool {
+    redact.starts_with_ascii_ci(method, "chat_")
+}
+
+priv fn is_credential_method(method: str) -> bool {
+    let low = std.text.ascii_lower_str(method)
+    low is "stream_key_set" | "stream_key_clear" | "websocket_enable" | "whep_offer" | "whip_offer"
+        | "account_login" | "account_login_begin" | "account_login_cancel" | "account_logout"
+        | "account_connect" | "account_callback" | "account_sync"
+        | "whip_listen_enable" | "whip_listen_token" | "srt_key_set" | "srt_key_clear"
+        | "source_credential_set" | "source_credential_clear" | "library_import_obs"
+}
+
+priv fn is_chat_payload_key(low: str) -> bool {
+    low is "chat_messages" | "messages" | "chat_lines" | "chat_text" | "chat_body"
+}
+
+priv fn is_safe_ident(s: str, max_len: u64) -> bool {
+    if s.is_empty() || s.len() > max_len { return false }
+    if s.contains("://") { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && !(b is '_' | '-' | '.' | ':') { return false }
+    }
+    true
+}
+
+priv fn is_safe_param_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && !(b is '_' | '-' | '.') { return false }
+    }
+    true
+}
+
+priv fn is_allowed_bool_param(k: str) -> bool {
+    k is "enabled" | "preview" | "submit" | "hash_paths" | "running" | "paused" | "live"
+        | "dry_run" | "resolved" | "detail" | "all" | "on" | "active" | "muted" | "mute"
+        | "shown" | "follow_main" | "record" | "switch" | "allow_live" | "no_password"
+        | "clear" | "force" | "link" | "covered" | "finalizing" | "apply" | "stream"
+}
+
+priv fn is_allowed_num_param(k: str) -> bool {
+    k is "revision" | "width" | "height" | "max_width" | "max_height" | "fps" | "limit"
+        | "offset" | "launches" | "seconds" | "back_seconds" | "timeout_ms" | "auto_off_hours"
+        | "steps" | "quality" | "after" | "port" | "upload_kbps" | "video_bitrate_kbps"
+        | "audio_bitrate_kbps" | "keyframe_interval_seconds" | "slots" | "duration_ms"
+        | "index" | "take" | "expected" | "frames" | "dropped_frames" | "reconnects" | "code"
+}
+
+priv fn is_allowed_enum_param(method: str, k: str) -> bool {
+    if k == "id" {
+        return !(method is "report_file" | "bug_report") && !method.starts_with("remote_") && !method.starts_with("account_")
+    }
+    k is "canvas" | "scene" | "source" | "target" | "kind" | "level" | "component"
+        | "phase" | "codec" | "service" | "goal" | "layout" | "permission" | "mode"
+        | "policy" | "role" | "profile" | "collection" | "session" | "destination"
+        | "action" | "rate_control" | "state" | "type" | "version" | "reason_code" | "add_iso"
+}
+
+// Allowlist-only request summary: never copies data values, text, titles,
+// URLs, paths, preview IDs, or nested objects/arrays. Everything outside the
+// allowlist is recorded solely by field name in `param_keys` (capped at 64).
+priv fn summarize_rpc_request(req: isocast.proto.Request, pairing: bool, credential: bool, chat: bool) -> std.json.Value {
+    let out = std.json.object()
+    if !req.notification && (req.id.as_u64().is_some() || req.id.as_i64().is_some() || req.id.is_null()) {
+        out.push("id", req.id)
+    }
+    out.push("method", isocast.proto.string(take_chars(req.method, 64)))
+    if chat || pairing || credential { return out.finish() }
+    if req.params is .Object { keys, values } {
+        let kept = std.json.object()
+        let has_kept = false
+        let names: Vec<std.json.Value> = []
+        let n = std.num.min(LOG_MAX_PARAM_KEYS, keys.len())
+        for i in 0..n {
+            let k = keys.get(i)
+            let v = values.get(i)
+            let low = std.text.ascii_lower_str(k)
+            if is_safe_param_name(k) {
+                names.push(isocast.proto.string(k))
+            } else {
+                names.push(isocast.proto.string("[field]"))
+                continue
+            }
+            if is_report_sensitive_key(low) || k == "preview_id" { continue }
+            if is_allowed_bool_param(k) && v.is_bool() {
+                kept.push(k, v)
+                has_kept = true
+            } else if is_allowed_num_param(k) && (v.as_u64().is_some() || v.as_i64().is_some() || v.as_f64().is_some()) {
+                kept.push(k, v)
+                has_kept = true
+            } else if is_allowed_enum_param(req.method, k) && v.as_str() is .Some(sv) && is_safe_ident(sv, 64) {
+                kept.push(k, isocast.proto.string(sv))
+                has_kept = true
+            }
+        }
+        if has_kept { out.push("params", kept.finish()) }
+        if !names.is_empty() { out.push("param_keys", isocast.proto.array(names)) }
+        if keys.len() > LOG_MAX_PARAM_KEYS {
+            out.push("param_count", isocast.proto.value(keys.len()))
+        }
+    }
+    out.finish()
+}
+
+// Same allowlist restraint for event payloads: harmless scalars only, plus
+// field names. Never logs text, titles, data values, URLs, paths or preview IDs.
+priv fn summarize_event_params(kind: str, params: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    let src = if kind == "stream" && isocast.proto.get(params, "stream").is_object() {
+        isocast.proto.get(params, "stream")
+    } else if kind == "replay" && isocast.proto.get(params, "replay").is_object() {
+        isocast.proto.get(params, "replay")
+    } else { params }
+    if src is .Object { keys, values } {
+        let n = std.num.min(LOG_MAX_PARAM_KEYS, keys.len())
+        for i in 0..n {
+            let k = keys.get(i)
+            let v = values.get(i)
+            let low = std.text.ascii_lower_str(k)
+            if is_report_sensitive_key(low) || k == "preview_id" { continue }
+            if is_allowed_bool_param(k) && v.is_bool() {
+                out.push(k, v)
+            } else if is_allowed_num_param(k) && (v.as_u64().is_some() || v.as_i64().is_some() || v.as_f64().is_some()) {
+                out.push(k, v)
+            } else if is_allowed_enum_param(kind, k) && v.as_str() is .Some(sv) && is_safe_ident(sv, 64) {
+                out.push(k, isocast.proto.string(sv))
+            }
+        }
+    }
+    out.finish()
+}
+
+priv fn diag_peer_key(client: std.json.Value) -> str {
+    if isocast.proto.get(client, "pid").as_u64() is .Some(pid) && pid > 0 { return "pid:$pid" }
+    let cid = isocast.proto.text(client, "client_id", "")
+    if !cid.is_empty() { return "tls:$cid" }
+    let plugin = isocast.proto.text(client, "plugin", "")
+    if !plugin.is_empty() { return "plugin:$plugin" }
+    let addr = isocast.proto.text(client, "addr", "")
+    if !addr.is_empty() { return "addr:$addr" }
+    let tr = isocast.proto.text(client, "transport", "")
+    if !tr.is_empty() { return "transport:$tr" }
+    "unknown"
+}
+
+priv fn diag_client_info(s: Server, fd: u64) -> std.json.Value {
+    let .Some(i) = (s.clients.find_index { c => c.fd == fd }) else {
+        return isocast.proto.object([("transport", isocast.proto.string("local"))])
+    }
+    let c = s.clients[i]
+    let out = std.json.object()
+    if c.remote {
+        out.push("transport", isocast.proto.string("tls"))
+        if !c.remote_id.is_empty() { out.push("client_id", isocast.proto.string(c.remote_id)) }
+        if !c.remote_addr.is_empty() { out.push("addr", isocast.proto.string(c.remote_addr)) }
+    } else if c.scope != 0 {
+        out.push("transport", isocast.proto.string("plugin"))
+        if (s.extensions.find_index { e => e.listener == c.scope }) is .Some(k) {
+            out.push("plugin", isocast.proto.string(s.extensions[k].manifest.id))
+        }
+        if c.pid > 0 { out.push("pid", isocast.proto.value(c.pid.to_u64())) }
+    } else {
+        out.push("transport", isocast.proto.string("local"))
+        if c.pid > 0 { out.push("pid", isocast.proto.value(c.pid.to_u64())) }
+    }
+    out.finish()
+}
+
+priv fn abbreviate_home(text: str, home: str) -> str {
+    if home.is_empty() || home == "." || home == "/" || home.len() < 2 { return text.clone() }
+    let trimmed = if home.len() > 1 && (home.ends_with("/") || home.ends_with("\\")) {
+        home[0..home.len()-1].clone()
+    } else { home.clone() }
+    if trimmed.len() < 2 || !text.contains(trimmed) { return text.clone() }
+    text.replace(trimmed, "~")
+}
+
+priv fn sanitize_log_value(v: std.json.Value, rs: ReportSecrets, home: str, depth: u64) -> std.json.Value {
+    if depth > 12 { return isocast.proto.string("[nested value omitted]") }
+    if v is .Object { keys, values } {
+        let out = std.json.object()
+        let n = std.num.min(128u64, keys.len())
+        for i in 0..n {
+            let k = keys.get(i)
+            let low = std.text.ascii_lower_str(k)
+            let child = values.get(i)
+            if low.ends_with("_base64") {
+                if !child.is_null() {
+                    let sz = if child.as_str() is .Some(t) { t.len() } else { 0u64 }
+                    out.push("${k}_bytes", isocast.proto.value(sz))
+                }
+                continue
+            }
+            if is_chat_payload_key(low) && (child.is_array() || child.is_str()) {
+                out.push(k, isocast.proto.string("[chat omitted]"))
+                continue
+            }
+            if is_report_sensitive_key(low) || low == "preview_id" || low == "title" {
+                out.push(k, isocast.proto.string("[redacted]"))
+                continue
+            }
+            if low is "serial" | "serial_number" | "serialnumber" | "hardware_serial" | "window_title" | "windows" | "hidden_apps" {
+                continue
+            }
+            let clean_k = redact_urls(scrub_with_report_secrets(rs, k))
+            out.push(clean_k, sanitize_log_value(child, rs, home, depth + 1))
+        }
+        return out.finish()
+    }
+    if v.is_array() {
+        let rows: Vec<std.json.Value> = []
+        let items = isocast.proto.items(v)
+        let n = std.num.min(128u64, items.len())
+        for i in 0..n {
+            rows.push(sanitize_log_value(items[i], rs, home, depth + 1))
+        }
+        return isocast.proto.array(rows)
+    }
+    if v.as_str() is .Some(text) {
+        let capped = if text.len() > 2048 { take_chars(text, 1024) } else { text.clone() }
+        let cleaned = abbreviate_home(redact_urls(scrub_with_report_secrets(rs, capped)), home)
+        return isocast.proto.string(cleaned)
+    }
+    v.clone()
+}
+
+priv fn is_plugin_safe_message(msg: str) -> bool {
+    msg is "daemon started" | "daemon stopping" | "daemon stopping after error"
+        | "previous daemon launch ended abnormally" | "live engine starting" | "live engine stopped"
+        | "developer mode enabled" | "developer mode disabled" | "sample" | "frame timing"
+        | "source state changed" | "writer started" | "writer finished" | "media worker failed"
+        | "recording disk space low" | "recording stopped early: free space limit"
+        | "recording stopped early: storage cannot keep up" | "recording manifest update failed"
+        | "video recovery incident" | "stream audio encoder failed"
+        | "input device disconnected" | "input device restored" | "recording output retired"
+        | "started" | "stopped" | "paused" | "resumed" | "split" | "stream" | "virtual_camera"
+        | "scene_changed" | "canvas_scene_changed" | "cover_changed" | "source_changed"
+        | "project_created" | "project_renamed" | "audio_alert" | "engine" | "replay"
+        | "library_changed" | "setup_changed" | "data_changed"
+}
+
+priv fn strip_strings_for_plugin(v: std.json.Value, depth: u64) -> std.json.Value {
+    if depth > 8 { return .Null }
+    if v is .Object { keys, values } {
+        let out = std.json.object()
+        for i in 0..std.num.min(64u64, keys.len()) {
+            let k = keys.get(i)
+            let low = std.text.ascii_lower_str(k)
+            if is_report_sensitive_key(low) || (low is "error" | "error_message" | "message" | "title" | "window_title" | "preview_id" | "client") {
+                continue
+            }
+            let child = values.get(i)
+            if child.is_bool() || child.is_null() || child.as_u64().is_some() || child.as_i64().is_some() || child.as_f64().is_some() {
+                out.push(k, child)
+            } else if (k is "state" | "mode" | "outcome" | "os" | "provenance" | "version") && child.as_str() is .Some(sv) && is_safe_ident(sv, 32) {
+                out.push(k, child)
+            } else if child.is_object() || child.is_array() {
+                out.push(k, strip_strings_for_plugin(child, depth + 1))
+            }
+        }
+        return out.finish()
+    }
+    if v.is_array() {
+        let rows: Vec<std.json.Value> = []
+        let items = isocast.proto.items(v)
+        for i in 0..std.num.min(64u64, items.len()) {
+            let it = items[i]
+            if it.is_bool() || it.is_null() || it.as_u64().is_some() || it.as_i64().is_some() || it.as_f64().is_some() {
+                rows.push(it.clone())
+            } else if it.is_object() || it.is_array() {
+                rows.push(strip_strings_for_plugin(it, depth + 1))
+            }
+        }
+        return isocast.proto.array(rows)
+    }
+    if v.is_bool() || v.as_u64().is_some() || v.as_i64().is_some() || v.as_f64().is_some() { return v.clone() }
+    .Null
+}
+
+// Project a log record for a plugin caller so zero free-text content from
+// other callers (or native stderr / panics / chat) is ever exposed.
+priv fn project_log_row_for_plugin(row: std.json.Value, plugin_id: str) -> Option<std.json.Value> {
+    let comp = isocast.proto.text(row, "component", "")
+    if comp.is_empty() || comp.starts_with("chat") || comp == "native" || comp == "panic" {
+        return .None
+    }
+    let fields = isocast.proto.get(row, "fields")
+    if comp == "api" {
+        let owner = isocast.proto.text(isocast.proto.get(fields, "client"), "plugin", "")
+        if owner.is_empty() || owner != plugin_id { return .None }
+        return .Some(row.clone())
+    }
+    if !(comp is "lifecycle" | "engine" | "recording" | "stream" | "capture" | "writer" | "encoder" | "metrics" | "trace" | "developer" | "compositor") {
+        return .None
+    }
+    let raw_msg = isocast.proto.text(row, "message", "")
+    let msg = if is_plugin_safe_message(raw_msg) { raw_msg } else { "[omitted]" }
+    .Some(isocast.proto.object([
+        ("time", isocast.proto.get(row, "time")),
+        ("level", isocast.proto.get(row, "level")),
+        ("process", isocast.proto.get(row, "process")),
+        ("pid", isocast.proto.get(row, "pid")),
+        ("launch", isocast.proto.get(row, "launch")),
+        ("component", isocast.proto.string(comp)),
+        ("message", isocast.proto.string(msg)),
+        ("fields", strip_strings_for_plugin(fields, 0)),
+    ]))
+}
+
+priv fn take_chars(text: str, max_chars: u64) -> str {
+    if text.len() <= max_chars { return text.clone() }
+    let count = 0u64
+    for i in 0..text.len() {
+        if !text.is_char_boundary(i) { continue }
+        if count == max_chars { return text[0..i].clone() }
+        count += 1
+    }
+    text.clone()
+}
+
+priv fn encode_log_line(
+    launch: str, pid: u64, now_ms: u64, level: str, component: str,
+    message_in: str, fields_in: std.json.Value, rs: ReportSecrets, home: str,
+) -> str {
+    let raw_msg = if message_in.len() > LOG_MAX_MESSAGE_BYTES {
+        "${take_chars(message_in, 8000)} [message truncated at 8000 characters]"
+    } else { message_in.clone() }
+    let fields = sanitize_log_value(fields_in, rs, home, 0)
+    let msg = abbreviate_home(redact_urls(scrub_with_report_secrets(rs, raw_msg)), home)
+    let ts = iso_timestamp(now_ms)
+    let rec = isocast.proto.object([
+        ("time", isocast.proto.string(ts)),
+        ("level", isocast.proto.string(level)),
+        ("process", isocast.proto.string("isocastd")),
+        ("pid", isocast.proto.value(pid)),
+        ("launch", isocast.proto.string(launch)),
+        ("thread", isocast.proto.string("control")),
+        ("thread_name", isocast.proto.string("control")),
+        ("component", isocast.proto.string(component)),
+        ("message", isocast.proto.string(msg)),
+        ("fields", fields.clone()),
+    ])
+    let line = rec.encode()
+    if line.len() > LOG_MAX_LINE_BYTES {
+        let req = isocast.proto.get(fields, "request")
+        let method = isocast.proto.text(req, "method", isocast.proto.text(fields, "method", ""))
+        let compact_fields = isocast.proto.object([
+            ("omitted", isocast.proto.string("payload exceeds 256 KiB")),
+            ("bytes", isocast.proto.value(line.len())),
+            ("method", if method.is_empty() { .Null } else { isocast.proto.string(take_chars(method, 64)) }),
+            ("client", isocast.proto.get(fields, "client")),
+            ("duration_ms", isocast.proto.get(fields, "duration_ms")),
+            ("error_code", isocast.proto.get(fields, "error_code")),
+        ])
+        line = isocast.proto.object([
+            ("time", isocast.proto.string(ts)),
+            ("level", isocast.proto.string(level)),
+            ("process", isocast.proto.string("isocastd")),
+            ("pid", isocast.proto.value(pid)),
+            ("launch", isocast.proto.string(launch)),
+            ("thread", isocast.proto.string("control")),
+            ("thread_name", isocast.proto.string("control")),
+            ("component", isocast.proto.string(component)),
+            ("message", isocast.proto.string(take_chars(msg, 512))),
+            ("fields", compact_fields),
+        ]).encode()
+    }
+    if contains_any_report_secret(rs, line) {
+        line = isocast.proto.object([
+            ("time", isocast.proto.string(ts)),
+            ("level", isocast.proto.string(level)),
+            ("process", isocast.proto.string("isocastd")),
+            ("pid", isocast.proto.value(pid)),
+            ("launch", isocast.proto.string(launch)),
+            ("thread", isocast.proto.string("control")),
+            ("thread_name", isocast.proto.string("control")),
+            ("component", isocast.proto.string(component)),
+            ("message", isocast.proto.string("[redacted]")),
+            ("fields", .Null),
+        ]).encode()
+    }
+    line.push("\n")
+    line
+}
+
+priv fn diag_push(mut s: Server, move msg: LogMsg) {
+    if !s.diag.active { return }
+    if s.diag.pending.len() >= LOG_PENDING_CAP {
+        s.diag.dropped = s.diag.dropped.saturating_add(1)
+        return
+    }
+    s.diag.pending.push(move msg)
+}
+
+priv fn diag_emit_at(mut s: Server, now_ms: u64, developer: bool, level: str, component: str, message: str, fields: std.json.Value) {
+    if !s.diag.active { return }
+    let to_dev = developer || level == "debug"
+    if to_dev && !s.ctl.debug.enabled { return }
+    // Check queue capacity before gathering secrets or encoding anything.
+    if s.diag.pending.len() >= LOG_PENDING_CAP {
+        s.diag.dropped = s.diag.dropped.saturating_add(1)
+        return
+    }
+    let rs = ReportSecrets {}
+    defer wipe_report_secrets(mut rs)
+    collect_live_secrets(s, mut rs)
+    let line = encode_log_line(s.diag.launch, s.diag.pid, now_ms, level, component, message, fields, rs, s.cfg.home)
+    diag_push(mut s, .Record { developer: to_dev, error: level == "error", line })
+}
+
+priv fn diag_emit(mut s: Server, level: str, component: str, message: str, fields: std.json.Value) needs { Host } {
+    if !s.diag.active { return }
+    if level == "debug" && !s.ctl.debug.enabled { return }
+    diag_emit_at(mut s, Host.wall(), level == "debug", level, component, message, fields)
+}
+
+priv fn diag_init(mut s: Server) needs { Host } {
+    let pid = Host.pid()
+    let now = Host.wall()
+    let raw = Host.os_rpc("native_relay_status", "{}")
+    let relay: std.json.Value = if !raw.is_empty() { std.json.Value.parse(raw) ?? .Null } else { .Null }
+    let relay_launch = isocast.proto.text(relay, "launch", "")
+    let launch = if is_valid_launch_id(relay_launch) { relay_launch }
+        else { "${format_launch_stamp(now)}-$pid-isocastd" }
+    s.diag.active = true
+    s.diag.launch = launch
+    s.diag.pid = pid
+    s.diag.dev_on = s.ctl.debug.enabled
+    s.diag.next_prune_ms = now.saturating_add(LOG_PRUNE_INTERVAL_MS)
+    s.diag.next_trace_ms = now.saturating_add(LOG_TRACE_INTERVAL_MS)
+    s.diag.next_metrics_ms = now.saturating_add(LOG_TRACE_INTERVAL_MS)
+    let id = identity(s.cfg.stamp)
+    diag_emit_at(mut s, now, false, "info", "lifecycle", "daemon started", isocast.proto.object([
+        ("version", isocast.proto.string(PRODUCT)),
+        ("commit", isocast.proto.get(id, "commit")),
+        ("provenance", isocast.proto.get(id, "provenance")),
+        ("os", isocast.proto.string(s.cfg.os)),
+        ("isolated", isocast.proto.value(s.cfg.isolated)),
+        ("developer", isocast.proto.value(s.ctl.debug.enabled)),
+    ]))
+    for old in s.previous_abnormal {
+        let prev = isocast.proto.text(old, "launch", "")
+        diag_emit_at(mut s, now, false, "warn", "lifecycle", "previous daemon launch ended abnormally",
+            isocast.proto.object([("previous_launch", isocast.proto.string(prev))]))
+    }
+}
+
+priv fn diag_set_developer(mut s: Server, enabled: bool) needs { Host } {
+    if !s.diag.active || s.diag.dev_on == enabled { return }
+    s.diag.dev_on = enabled
+    if enabled {
+        s.diag.next_trace_ms = Host.wall().saturating_add(LOG_TRACE_INTERVAL_MS)
+        diag_emit(mut s, "info", "developer", "developer mode enabled",
+            isocast.proto.object([("auto_off_hours", isocast.proto.value(s.ctl.debug.auto_off_hours))]))
+    } else {
+        s.diag.last_trace = .Null
+        diag_emit(mut s, "info", "developer", "developer mode disabled", .Null)
+        diag_push(mut s, .CloseDev)
+    }
+}
+
+priv fn diag_log_parse_error(mut s: Server, fd: u64, bytes: u64, code: i64) needs { Host } {
+    if !s.diag.active { return }
+    let now_ms = Host.wall()
+    let client = diag_client_info(s, fd)
+    let allowed = diag_peer_permit(mut s, now_ms, client)
+    if !allowed && !s.ctl.debug.enabled { return }
+    let fields = std.json.object()
+    fields.push("request", isocast.proto.object([("invalid_json", isocast.proto.value(true)), ("bytes", isocast.proto.value(bytes))]))
+    fields.push("outcome", isocast.proto.string("error"))
+    fields.push("error_code", isocast.proto.value(code))
+    fields.push("error_message", isocast.proto.string("[malformed request omitted]"))
+    fields.push("response_bytes", isocast.proto.value(0u64))
+    fields.push("duration_ms", isocast.proto.value(0.0f64))
+    fields.push("client", client)
+    if !allowed { fields.push("over_rate", isocast.proto.value(true)) }
+    diag_emit_at(mut s, now_ms, !allowed, if allowed { "error" } else { "debug" }, "api", "request completed", fields.finish())
+}
+
+// Reclaim the parked span for an internal continuation (tune, optimize,
+// speed_test) so re-entering rpc() preserves end-to-end duration and does
+// not mark a multi-step deferral as a duplicate-ID collision.
+priv fn diag_prepare_resume(mut s: Server, fd: u64, req: isocast.proto.Request) {
+    s.diag.resume_us = 0
+    if !s.diag.active || req.notification { return }
+    let id_json = if req.id.as_str() is .Some(sid) && sid.len() > 256 { "" } else { req.id.encode() }
+    if id_json.is_empty() { return }
+    if (s.diag.inflight.find_index { sp => sp.fd == fd && sp.id_json == id_json && sp.method == req.method && !sp.ambiguous }) is .Some(i) {
+        if s.diag.inflight.try_remove(i) is .Some(prev) { s.diag.resume_us = prev.started_us }
+    }
+}
+
+priv fn diag_begin_rpc(mut s: Server, fd: u64, req: isocast.proto.Request) needs { Host } {
+    let chat = is_chat_method(req.method)
+    // Learn eligible credential-field values only from local, non-plugin callers
+    // so plugins and remote peers cannot populate or evict the shared cache.
+    let local_non_plugin = if (s.clients.find_index { c => c.fd == fd }) is .Some(ci) {
+        !s.clients[ci].remote && s.clients[ci].scope == 0
+    } else { false }
+    if local_non_plugin && !chat && !req.params.is_null() {
+        learn_from_request(mut s.pins, req.method, req.params)
+    }
+    if !s.diag.active { return }
+    let pairing = is_pairing_method(req.method)
+    let credential = is_credential_method(req.method)
+    let summary = summarize_rpc_request(req, pairing, credential, chat)
+    let id_json = if req.notification { "" } else if req.id.as_str() is .Some(sid) && sid.len() > 256 { "" } else { req.id.encode() }
+    let started_us = if s.diag.resume_us != 0 { let t = s.diag.resume_us; s.diag.resume_us = 0; t } else { micros() }
+    s.diag.in_rpc = .Some(RpcSpan {
+        fd,
+        id_json,
+        method: req.method.clone(),
+        started_us,
+        client: diag_client_info(s, fd),
+        request: summary,
+        notification: req.notification,
+        pairing,
+        credential,
+        chat,
+    })
+}
+
+// Parse only the top-level JSON-RPC response envelope. Never inspects substring
+// occurrences inside `result`, and never parses payloads larger than 16 KiB.
+priv fn parse_reply_envelope(text: str) -> Option<ReplyEnvelope> {
+    if text.len() > LOG_MAX_ENVELOPE_PARSE {
+        let prefix = "{\"jsonrpc\":\"2.0\",\"id\":"
+        if !text.starts_with(prefix) { return .None }
+        let start = prefix.len()
+        let i = start
+        if i >= text.len() { return .None }
+        if text.byte(i) == '"' {
+            i += 1
+            let esc = false
+            while i < text.len() && i - start <= 260 {
+                let b = text.byte(i)
+                i += 1
+                if esc { esc = false; continue }
+                if b == '\\' { esc = true; continue }
+                if b == '"' { break }
+            }
+            if i - start > 260 || text.byte(i - 1) != '"' { return .None }
+        } else {
+            while i < text.len() && i - start <= 64 && text.byte(i) != ',' { i += 1 }
+            if i == start || i - start > 64 { return .None }
+        }
+        let id_json = text[start..i].clone()
+        if text.matches_at(i, ",\"result\":") {
+            return .Some(ReplyEnvelope { id_json })
+        }
+        if text.matches_at(i, ",\"error\":") {
+            return .Some(ReplyEnvelope { id_json, error: true, message: "[error message omitted: oversized]" })
+        }
+        return .None
+    }
+    let parsed = std.json.Value.parse(text) ?? return .None
+    let .Object { keys, values } = parsed else { return .None }
+    let has_method = false
+    let has_result = false
+    let has_error = false
+    let has_id = false
+    let id_val: std.json.Value = .Null
+    let err_val: std.json.Value = .Null
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        if k == "method" { has_method = true }
+        else if k == "result" { has_result = true }
+        else if k == "error" { has_error = true; err_val = values.get(i).clone() }
+        else if k == "id" { has_id = true; id_val = values.get(i).clone() }
+    }
+    if has_method || !has_id || (!has_result && !has_error) { return .None }
+    let id_json = id_val.encode()
+    if has_error && err_val.is_object() {
+        let code = isocast.proto.get(err_val, "code").as_i64() ?? 0i64
+        let msg = take_chars(isocast.proto.text(err_val, "message", "request failed"), LOG_MAX_ERR_CHARS)
+        return .Some(ReplyEnvelope { id_json, error: true, code, message: msg })
+    }
+    .Some(ReplyEnvelope { id_json })
+}
+
+priv fn build_reply_info(span: RpcSpan, bytes: u64, env: ReplyEnvelope) -> RpcReplyInfo {
+    if !env.error {
+        return RpcReplyInfo { bytes }
+    }
+    let unsupported = env.code == isocast.proto.UNSUPPORTED
+    let msg = if span.chat { "[chat error omitted]" }
+        else if span.credential || span.pairing { "[credential request error omitted]" }
+        else { env.message.clone() }
+    RpcReplyInfo { bytes, error: true, unsupported, code: env.code, message: msg }
+}
+
+// Queue a deferred JSON-RPC reply tagged with its authoritative method name so
+// diag_observe_reply binds the outcome only to the matching request.
+priv fn queue_rpc_reply(mut s: Server, client: u64, method: str, text: str) {
+    let prev = std.mem.replace(mut s.diag.reply_method, method.clone())
+    queue(mut s, client, text)
+    s.diag.reply_method = prev
+}
+
+// Called from queue() (no Host capability needed). Never records response bodies.
+// Deferred outcomes require an authoritative matching method and a unique
+// non-ambiguous (fd, id) span; ambiguous or mismatched spans are dropped.
+priv fn diag_observe_reply(mut s: Server, client: u64, text: str) {
+    if !s.diag.active || text.is_empty() { return }
+    let match_active = s.diag.in_rpc is .Some(cur) && cur.fd == client && !cur.replied && !cur.notification && !cur.id_json.is_empty()
+    let match_inflight = !s.diag.inflight.is_empty() && (s.diag.inflight.any { sp => sp.fd == client })
+    if !match_active && !match_inflight { return }
+    let .Some(env) = parse_reply_envelope(text) else { return }
+    let tag = s.diag.reply_method.clone()
+    if s.diag.in_rpc.take() is .Some(cur) {
+        let same_method = tag.is_empty() || tag == cur.method
+        if cur.fd == client && !cur.replied && !cur.notification && cur.id_json == env.id_json && same_method {
+            cur.reply = build_reply_info(cur, text.len(), env)
+            cur.replied = true
+            s.diag.in_rpc = .Some(cur)
+            return
+        }
+        s.diag.in_rpc = .Some(cur)
+    }
+    let matches = 0u64
+    let first_idx = 0u64
+    for i in 0..s.diag.inflight.len() {
+        if s.diag.inflight[i].fd == client && s.diag.inflight[i].id_json == env.id_json {
+            if matches == 0 { first_idx = i }
+            matches += 1
+        }
+    }
+    if matches == 0 { return }
+    if matches > 1 {
+        // Ambiguous duplicate (fd, id): mark all remaining ambiguous and consume one silently.
+        for i in 0..s.diag.inflight.len() {
+            if s.diag.inflight[i].fd == client && s.diag.inflight[i].id_json == env.id_json {
+                s.diag.inflight[i].ambiguous = true
+            }
+        }
+        let _ = s.diag.inflight.try_remove(first_idx)
+        return
+    }
+    let sp = s.diag.inflight.try_remove(first_idx) ?? return
+    if sp.ambiguous || tag.is_empty() || tag != sp.method {
+        // Untrusted, mismatched, or previously ambiguous deferred reply: drop.
+        return
+    }
+    sp.reply = build_reply_info(sp, text.len(), env)
+    sp.replied = true
+    if s.diag.done_rpc.len() < LOG_INFLIGHT_CAP {
+        s.diag.done_rpc.push(sp)
+    }
+}
+
+priv fn diag_poll_record(mut s: Server, now_ms: u64, method: str, client: std.json.Value, ms: f64, bytes: u64) {
+    let key = "${diag_peer_key(client)}\t$method"
+    for row in mut s.diag.polls {
+        if row.key == key {
+            row.calls = row.calls.saturating_add(1)
+            row.bytes = row.bytes.saturating_add(bytes)
+            row.total_ms += ms
+            if ms > row.max_ms { row.max_ms = ms }
+            return
+        }
+    }
+    if s.diag.polls.len() >= LOG_POLL_CAP {
+        diag_flush_polls(mut s, now_ms, true)
+    }
+    s.diag.polls.push(PollCount {
+        key, client: client.clone(), method: method.clone(), started_ms: now_ms,
+        calls: 1, bytes, total_ms: ms, max_ms: ms,
+    })
+}
+
+priv fn diag_flush_polls(mut s: Server, now_ms: u64, all: bool) {
+    if s.diag.polls.is_empty() { return }
+    let ready: Vec<PollCount> = []
+    let keep: Vec<PollCount> = []
+    let items = std.mem.replace(mut s.diag.polls, [])
+    for row in items {
+        if all || now_ms.saturating_sub(row.started_ms) >= LOG_POLL_WINDOW_MS {
+            ready.push(row.clone())
+        } else {
+            keep.push(row.clone())
+        }
+    }
+    s.diag.polls = keep
+    for c in ready {
+        let denom = if c.calls == 0 { 1.0 } else { c.calls.to_f64() }
+        let win = now_ms.saturating_sub(c.started_ms).to_f64() / 1000.0
+        diag_emit_at(mut s, now_ms, false, "info", "api", "poll summary", isocast.proto.object([
+            ("method", isocast.proto.string(c.method)),
+            ("client", c.client.clone()),
+            ("calls", isocast.proto.value(c.calls)),
+            ("response_bytes", isocast.proto.value(c.bytes)),
+            ("mean_ms", isocast.proto.value(c.total_ms / denom)),
+            ("max_ms", isocast.proto.value(c.max_ms)),
+            ("window_seconds", isocast.proto.value(win)),
+        ]))
+    }
+}
+
+// Per-peer ordinary log write budget (20/s) for mutations, RPC errors, and
+// malformed requests. Engine operations themselves are never rate-limited.
+priv fn diag_peer_permit(mut s: Server, now_ms: u64, client: std.json.Value) -> bool {
+    let peer = diag_peer_key(client)
+    let pid = isocast.proto.number(client, "pid", 0)
+    if s.diag.limits.len() > LOG_POLL_CAP {
+        s.diag.limits.retain { b => now_ms.saturating_sub(b.window_ms) < LOG_POLL_WINDOW_MS }
+    }
+    let key = if s.diag.limits.len() > LOG_POLL_CAP && !(s.diag.limits.any { b => b.peer == peer }) {
+        "overflow"
+    } else { peer.clone() }
+    let idx = s.diag.limits.find_index { b => b.peer == key } ?? {
+        s.diag.limits.push(LogPeerBudget { peer: key.clone(), pid, window_ms: now_ms })
+        s.diag.limits.len() - 1
+    }
+    let flushed = 0u64
+    if now_ms.saturating_sub(s.diag.limits[idx].window_ms) >= 1000 {
+        flushed = s.diag.limits[idx].omitted
+        s.diag.limits[idx].window_ms = now_ms
+        s.diag.limits[idx].used = 0
+        s.diag.limits[idx].omitted = 0
+    }
+    s.diag.limits[idx].used += 1
+    let allowed = if s.diag.limits[idx].used > LOG_PEER_RATE_PER_SEC {
+        s.diag.limits[idx].omitted += 1
+        false
+    } else { true }
+    if flushed > 0 {
+        diag_emit_at(mut s, now_ms, false, "warn", "api", "peer log rate limited", isocast.proto.object([
+            ("peer", isocast.proto.string(peer)),
+            ("pid", if pid > 0 { isocast.proto.value(pid) } else { .Null }),
+            ("omitted", isocast.proto.value(flushed)),
+        ]))
+    }
+    allowed
+}
+
+priv fn span_fields(span: RpcSpan, ms: f64, over_rate: bool) -> std.json.Value {
+    let out = std.json.object()
+    out.push("method", isocast.proto.string(take_chars(span.method, 64)))
+    out.push("request", span.request)
+    let outcome = if span.notification { "notification" } else if span.reply.error { "error" } else { "ok" }
+    out.push("outcome", isocast.proto.string(outcome))
+    if span.reply.error {
+        out.push("error_code", isocast.proto.value(span.reply.code))
+        out.push("error_message", isocast.proto.string(span.reply.message))
+    }
+    out.push("response_bytes", isocast.proto.value(span.reply.bytes))
+    out.push("duration_ms", isocast.proto.value(ms))
+    out.push("client", span.client)
+    if over_rate { out.push("over_rate", isocast.proto.value(true)) }
+    out.finish()
+}
+
+priv fn diag_emit_span(mut s: Server, span: RpcSpan, now_ms: u64, now_us: u64) {
+    let ms = now_us.saturating_sub(span.started_us).to_f64() / 1000.0
+    if !span.reply.error && is_poll_method(span.method) {
+        diag_poll_record(mut s, now_ms, span.method, span.client, ms, span.reply.bytes)
+        if s.ctl.debug.enabled {
+            diag_emit_at(mut s, now_ms, true, "debug", "api", "request completed", span_fields(span, ms, false))
+        }
+        return
+    }
+    if !diag_peer_permit(mut s, now_ms, span.client) {
+        if s.ctl.debug.enabled {
+            diag_emit_at(mut s, now_ms, true, "debug", "api", "request completed", span_fields(span, ms, true))
+        }
+        return
+    }
+    let level = if span.reply.error && !span.reply.unsupported { "error" } else { "info" }
+    diag_emit_at(mut s, now_ms, false, level, "api", "request completed", span_fields(span, ms, false))
+}
+
+priv fn diag_finish_rpc(mut s: Server) needs { Host } {
+    let .Some(span) = s.diag.in_rpc.take() else { return }
+    if !s.diag.active { return }
+    if span.replied || span.notification {
+        diag_emit_span(mut s, span, Host.wall(), micros())
+        return
+    }
+    if span.id_json.is_empty() { return }
+    // If another in-flight request on the same fd already uses this id, mark
+    // both ambiguous so neither can be attributed to the other's reply.
+    let dup = false
+    for i in 0..s.diag.inflight.len() {
+        if s.diag.inflight[i].fd == span.fd && s.diag.inflight[i].id_json == span.id_json {
+            s.diag.inflight[i].ambiguous = true
+            dup = true
+        }
+    }
+    if dup { span.ambiguous = true }
+    if s.diag.inflight.len() >= LOG_INFLIGHT_CAP {
+        let _ = s.diag.inflight.try_remove(0)
+    }
+    s.diag.inflight.push(span)
+}
+
+priv fn diag_peer_closed(mut s: Server, fd: u64) needs { Host } {
+    if !s.diag.active { return }
+    let now_ms = Host.wall()
+    let client = diag_client_info(s, fd)
+    let peer = diag_peer_key(client)
+    let pid = isocast.proto.number(client, "pid", 0)
+    if (s.diag.limits.find_index { b => b.peer == peer }) is .Some(i) {
+        let omitted = s.diag.limits[i].omitted
+        s.diag.limits[i].omitted = 0
+        if omitted > 0 {
+            diag_emit_at(mut s, now_ms, false, "warn", "api", "peer log rate limited", isocast.proto.object([
+                ("peer", isocast.proto.string(peer)),
+                ("pid", if pid > 0 { isocast.proto.value(pid) } else { .Null }),
+                ("omitted", isocast.proto.value(omitted)),
+                ("at", isocast.proto.string("disconnect")),
+            ]))
+        }
+    }
+    s.diag.inflight.retain { sp => sp.fd != fd }
+}
+
+priv fn diag_observe_events(mut s: Server, events: Vec<isocast.control.WatchEvent>) needs { Host } {
+    if !s.diag.active || events.is_empty() { return }
+    let now_ms = Host.wall()
+    for ev in events {
+        let k = ev.kind
+        if k == "levels" || k == "progress" || k == "remote_heartbeat" || k.starts_with("chat") || k == "browser_page" {
+            continue
+        }
+        let is_state = k is "started" | "stopped" | "paused" | "resumed" | "split" | "stream" | "virtual_camera"
+            | "scene_changed" | "canvas_scene_changed" | "cover_changed" | "source_changed"
+            | "project_created" | "project_renamed" | "audio_alert" | "engine" | "replay" | "replay_saved" | "library_changed"
+        let is_dev = (k == "setup_changed" || k == "data_changed") && s.ctl.debug.enabled
+        if k != "warning" && !is_state && !is_dev { continue }
+        if ev.json.len() > LOG_MAX_ENVELOPE_PARSE {
+            let meta = isocast.proto.object([("event", isocast.proto.string(k)), ("bytes", isocast.proto.value(ev.json.len()))])
+            if k == "warning" { diag_emit_at(mut s, now_ms, false, "warn", "engine", "warning", meta) }
+            else if is_dev { diag_emit_at(mut s, now_ms, true, "debug", "compositor", k, meta) }
+            else { diag_emit_at(mut s, now_ms, false, "info", "engine", k, meta) }
+            continue
+        }
+        let doc = std.json.Value.parse(ev.json) ?? .Null
+        let params = isocast.proto.get(doc, "params")
+        let safe = summarize_event_params(k, params)
+        if k == "warning" {
+            let msg = take_chars(isocast.proto.text(params, "message", "warning"), LOG_MAX_ERR_CHARS)
+            if msg.starts_with("previous daemon launch") { continue }
+            diag_emit_at(mut s, now_ms, false, "warn", "engine", msg, safe)
+        } else if is_dev {
+            diag_emit_at(mut s, now_ms, true, "debug", "compositor", k, safe)
+        } else {
+            let comp = if k == "stream" { "stream" }
+                else if k == "source_changed" { "capture" }
+                else if k is "started" | "stopped" | "paused" | "resumed" | "split" { "recording" }
+                else { "engine" }
+            let lvl = if k == "audio_alert" { "warn" } else { "info" }
+            diag_emit_at(mut s, now_ms, false, lvl, comp, k, safe)
+        }
+    }
+}
+
+priv fn diag_observe_notice(mut s: Server, msg: Notice) needs { Host } {
+    if !s.diag.active { return }
+    match msg {
+        .Input { bytes, len, state } => {
+            let id = std.text.from_utf8_lossy(bytes[0..len])
+            let prev = s.inputs.find_index { row => row.0 == id }
+            if prev is .Some(i) && s.inputs[i].1 == state { return }
+            diag_emit(mut s, "info", "capture", "source state changed", isocast.proto.object([
+                ("source", isocast.proto.string(if is_safe_ident(id, 64) { id } else { "[source]" })),
+                ("state", isocast.proto.value(state.to_u64())),
+            ]))
+        },
+        .Started { .. } => {
+            diag_emit(mut s, "info", "recording", "writer started", isocast.proto.object([
+                ("take", isocast.proto.value(s.demand.take)),
+            ]))
+        },
+        .Finished { split, frames, iso, .. } => {
+            diag_emit(mut s, "info", "recording", "writer finished", isocast.proto.object([
+                ("split", isocast.proto.value(split)),
+                ("frames", isocast.proto.value(frames)),
+                ("iso_frames", isocast.proto.value(iso)),
+            ]))
+        },
+        .Failed { bytes, len, disk } => {
+            let text = take_chars(std.text.from_utf8_lossy(bytes[0..len]), LOG_MAX_ERR_CHARS)
+            diag_emit(mut s, "error", if disk { "writer" } else { "engine" }, "media worker failed",
+                isocast.proto.object([("error", isocast.proto.string(text)), ("disk", isocast.proto.value(disk))]))
+        },
+        .DiskLow => {
+            if s.demand.record && !s.low_space {
+                diag_emit(mut s, "warn", "writer", "recording disk space low", .Null)
+            }
+        },
+        .DiskLimit { take, space } => {
+            diag_emit(mut s, "error", "writer",
+                if space { "recording stopped early: free space limit" } else { "recording stopped early: storage cannot keep up" },
+                isocast.proto.object([("take", isocast.proto.value(take))]))
+        },
+        .ManifestFailed(take) => {
+            diag_emit(mut s, "warn", "writer", "recording manifest update failed",
+                isocast.proto.object([("take", isocast.proto.value(take))]))
+        },
+        .PictureWarning { bytes, len } => {
+            diag_emit(mut s, "warn", "capture", take_chars(std.text.from_utf8_lossy(bytes[0..len]), LOG_MAX_ERR_CHARS), .Null)
+        },
+        .Warn { bytes, len } | .Warning { bytes, len } => {
+            diag_emit(mut s, "warn", "engine", take_chars(std.text.from_utf8_lossy(bytes[0..len]), LOG_MAX_ERR_CHARS), .Null)
+        },
+        .Incident { frame, iso, status, injected } => {
+            diag_emit(mut s, "warn", "encoder", "video recovery incident", isocast.proto.object([
+                ("frame", isocast.proto.value(frame)),
+                ("iso", isocast.proto.value(iso)),
+                ("status", isocast.proto.value(status.to_i64())),
+                ("injected", isocast.proto.value(injected)),
+            ]))
+        },
+        .StreamAudioFailed { canvas_mask, kbps, archive } => {
+            diag_emit(mut s, "error", "stream", "stream audio encoder failed", isocast.proto.object([
+                ("canvas_mask", isocast.proto.value(canvas_mask.to_u64())),
+                ("kbps", isocast.proto.value(kbps.to_u64())),
+                ("archive", isocast.proto.value(archive)),
+            ]))
+        },
+        .Unplugged(failed) => {
+            if failed != s.diag.last_unplugged {
+                s.diag.last_unplugged = failed
+                diag_emit(mut s, if failed { "warn" } else { "info" }, "capture",
+                    if failed { "input device disconnected" } else { "input device restored" }, .Null)
+            }
+        },
+        .Retired { take, index, reason, .. } => {
+            diag_emit(mut s, "warn", "writer", "recording output retired", isocast.proto.object([
+                ("take", isocast.proto.value(take)),
+                ("index", isocast.proto.value(index)),
+                ("reason", isocast.proto.value(reason.to_u64())),
+            ]))
+        },
+        _ => {},
+    }
+}
+
+priv fn sample_process_usage(mut s: Server, now_us: u64) -> (Option<f64>, Option<u64>) needs { Host } {
+    let raw = Host.os_rpc("process_usage", "{}")
+    if raw.is_empty() { return (.None, .None) }
+    let info = std.json.Value.parse(raw) ?? return (.None, .None)
+    let mem = isocast.proto.get(info, "memory_bytes").as_u64()
+    let cpu_pct: Option<f64> = .None
+    if isocast.proto.get(info, "cpu_us").as_u64() is .Some(cpu_us) {
+        if s.diag.last_cpu_wall_us > 0 && now_us > s.diag.last_cpu_wall_us && cpu_us >= s.diag.last_cpu_us {
+            let d_cpu = (cpu_us - s.diag.last_cpu_us).to_f64()
+            let d_wall = (now_us - s.diag.last_cpu_wall_us).to_f64()
+            cpu_pct = .Some((d_cpu * 100.0) / d_wall)
+        }
+        s.diag.last_cpu_us = cpu_us
+        s.diag.last_cpu_wall_us = now_us
+    }
+    (cpu_pct, mem)
+}
+
+priv fn build_recording_sample(mut s: Server, now_ms: u64, update_deltas: bool) -> (std.json.Value, Vec<std.json.Value>) {
+    let .Some(session) = s.ctl.session else {
+        if update_deltas {
+            s.diag.prev_files.clear()
+            s.diag.start_order.clear()
+            s.diag.prev_session = ""
+        }
+        return (.Null, [])
+    }
+    if update_deltas && s.diag.prev_session != session.manifest.session {
+        s.diag.prev_files.clear()
+        s.diag.start_order.clear()
+        s.diag.prev_session = session.manifest.session.clone()
+    }
+    let rec_files: Vec<std.json.Value> = []
+    let outputs: Vec<std.json.Value> = []
+    let next_prev: Vec<TraceFilePrev> = []
+    for f in session.manifest.files {
+        let frames = f.frames ?? 0u64
+        let dropped = f.dropped_frames ?? 0u64
+        let dropouts = f.audio_stops.len()
+        rec_files.push(isocast.proto.object([
+            ("source", isocast.proto.string(f.source)),
+            ("frames", isocast.proto.value(frames)),
+            ("dropped", isocast.proto.value(dropped)),
+            ("audio_dropouts", isocast.proto.value(dropouts)),
+        ]))
+        if update_deltas {
+            let prev_f = 0u64
+            let prev_d = 0u64
+            if (s.diag.prev_files.find_index { p => p.source == f.source }) is .Some(pi) {
+                prev_f = s.diag.prev_files[pi].frames
+                prev_d = s.diag.prev_files[pi].dropped
+            }
+            if frames > 0 && !s.diag.start_order.contains(f.source) {
+                s.diag.start_order.push(f.source.clone())
+            }
+            outputs.push(isocast.proto.object([
+                ("source", isocast.proto.string(f.source)),
+                ("frames", isocast.proto.value(frames.saturating_sub(prev_f))),
+                ("dropped", isocast.proto.value(dropped.saturating_sub(prev_d))),
+                ("late", .Null),
+                ("age_us", .Null),
+                ("submit_us", .Null),
+                ("writer_queue_max", .Null),
+            ]))
+            next_prev.push(TraceFilePrev { source: f.source.clone(), frames, dropped })
+        }
+    }
+    if update_deltas { s.diag.prev_files = next_prev }
+    let elapsed = if s.engine_started_ms > 0 { now_ms.saturating_sub(s.engine_started_ms).to_f64() / 1000.0 } else { 0.0 }
+    let rec = isocast.proto.object([
+        ("elapsed_s", isocast.proto.value(elapsed)),
+        ("paused", isocast.proto.value(s.demand.paused)),
+        ("files", isocast.proto.array(rec_files)),
+    ])
+    (rec, outputs)
+}
+
+priv fn diag_emit_trace_and_metrics(mut s: Server, now_ms: u64, now_us: u64) needs { Host } {
+    let running = engine_running(s)
+    let want_trace = s.ctl.debug.enabled && running && now_ms >= s.diag.next_trace_ms
+    let want_metrics = now_ms >= s.diag.next_metrics_ms && (running || !s.clients.is_empty())
+    if !running && !s.diag.last_trace.is_null() {
+        s.diag.last_trace = .Null
+    }
+    if !want_trace && !want_metrics { return }
+    let (cpu_pct, mem_bytes) = sample_process_usage(mut s, now_us)
+    let cpu_val: std.json.Value = if cpu_pct is .Some(v) { isocast.proto.value(v) } else { .Null }
+    let mem_val: std.json.Value = if mem_bytes is .Some(v) { isocast.proto.value(v) } else { .Null }
+    let m = s.metrics
+    let fps_cfg = std.num.max(1u32, s.ctl.setup.canvas.fps)
+    let uptime = if s.engine_started_ms != 0 { now_ms.saturating_sub(s.engine_started_ms).to_f64() / 1000.0 } else { 0.0 }
+    let measured_fps = if running && uptime >= 1.0 && m.frames > 0 { m.frames.to_f64() / uptime } else { 0.0 }
+    let wake_pct = percentiles(m.late_p50_us.to_f64(), m.late_p99_us.to_f64())
+    let draw_pct = percentiles(m.render_p50_us.to_f64(), m.render_p99_us.to_f64())
+    let gpu_pct = percentiles(m.gpu_p50_ns.to_f64() / 1000.0, m.gpu_p99_ns.to_f64() / 1000.0)
+    let (rec_val, outputs) = build_recording_sample(mut s, now_ms, want_trace)
+    if want_trace {
+        s.diag.next_trace_ms = now_ms.saturating_add(LOG_TRACE_INTERVAL_MS)
+        let clock = isocast.proto.object([
+            ("id", isocast.proto.string("program")),
+            ("period_ms", isocast.proto.value(1000.0 / fps_cfg.to_f64())),
+            ("mode", isocast.proto.string(if m.realtime { "critical" } else { "ordinary" })),
+            ("wake_lateness_us", wake_pct.clone()),
+            ("wake_max_us", isocast.proto.value(m.max_late_us.to_f64())),
+            ("late_wakes", isocast.proto.value(m.late_wakes)),
+        ])
+        let program = isocast.proto.object([
+            ("fps", isocast.proto.value(measured_fps)),
+            ("frames", isocast.proto.value(m.frames)),
+            ("missed", isocast.proto.value(m.shed)),
+            ("composite_wall_us", draw_pct.clone()),
+            ("gpu_wait_us", gpu_pct.clone()),
+            ("cpu_us", .Null),
+            ("reused", .Null),
+            ("draws", .Null),
+        ])
+        let trace = isocast.proto.object([
+            ("interval_s", isocast.proto.value(1u64)),
+            ("outputs", isocast.proto.array(outputs)),
+            ("encoder_start_order", isocast.proto.value(s.diag.start_order)),
+            ("program", program),
+            ("pacing", isocast.proto.array([clock])),
+            ("stream_encoders", .Null),
+            ("recording", rec_val.clone()),
+            ("cpu_percent", cpu_val.clone()),
+            ("memory_bytes", mem_val.clone()),
+        ])
+        s.diag.last_trace = trace.clone()
+        diag_emit_at(mut s, now_ms, true, "info", "trace", "frame timing", trace)
+    }
+    if want_metrics {
+        s.diag.next_metrics_ms = now_ms.saturating_add(if running { LOG_TRACE_INTERVAL_MS } else { LOG_METRICS_IDLE_MS })
+        let stream_state = if s.demand.broadcast || s.demand.live || s.demand.portrait_live { "live" } else { "idle" }
+        let sample = isocast.proto.object([
+            ("running", isocast.proto.value(running)),
+            ("system", isocast.proto.object([
+                ("process", isocast.proto.object([
+                    ("cpu_percent", cpu_val),
+                    ("memory_bytes", mem_val),
+                ])),
+            ])),
+            ("engine", if running {
+                isocast.proto.object([
+                    ("fps", isocast.proto.value(measured_fps)),
+                    ("frames", isocast.proto.value(m.frames)),
+                    ("missed_frames", isocast.proto.value(m.shed)),
+                    ("draw_wall_us", draw_pct),
+                    ("gpu_wait_us", gpu_pct),
+                    ("wake_lateness_us", wake_pct),
+                ])
+            } else { .Null }),
+            ("recording", rec_val),
+            ("stream", isocast.proto.object([
+                ("state", isocast.proto.string(stream_state)),
+                ("dropped_frames", isocast.proto.value(s.ctl.stream_stats.dropped_frames)),
+                ("reconnects", isocast.proto.value(s.ctl.stream_stats.reconnects)),
+            ])),
+        ])
+        diag_emit_at(mut s, now_ms, false, "info", "metrics", "sample", sample)
+    }
+}
+
+priv fn diag_timeout(s: Server, timeout: i32) -> i32 needs { Host } {
+    if !s.diag.active { return timeout }
+    let out = timeout
+    let now_ms = Host.wall()
+    if !s.diag.pending.is_empty() || !s.diag.done_rpc.is_empty() { return 0 }
+    if engine_running(s) {
+        let due = if s.ctl.debug.enabled { std.num.min(s.diag.next_trace_ms, s.diag.next_metrics_ms) } else { s.diag.next_metrics_ms }
+        let left = std.num.min(1000u64, due.saturating_sub(now_ms)).to_i32()
+        if out < 0 || left < out { out = left }
+    }
+    if !s.diag.polls.is_empty() && (out < 0 || out > 10000) { out = 10000 }
+    if !s.previews.is_empty() && (out < 0 || out > 30000) { out = 30000 }
+    if s.report_job.active && s.report_job.pending.is_some() { out = 0 }
+    out
+}
+
+priv fn pump_diag_log(mut s: Server, bus: LogBus) needs { Host } {
+    if !s.diag.active { return }
+    let now_ms = Host.wall()
+    let now_us = micros()
+    if !s.diag.done_rpc.is_empty() {
+        for sp in std.mem.replace(mut s.diag.done_rpc, []) {
+            diag_emit_span(mut s, sp, now_ms, now_us)
+        }
+    }
+    expire_report_previews(mut s, now_ms)
+    diag_flush_polls(mut s, now_ms, false)
+    diag_emit_trace_and_metrics(mut s, now_ms, now_us)
+    if now_ms >= s.diag.next_prune_ms {
+        s.diag.next_prune_ms = now_ms.saturating_add(LOG_PRUNE_INTERVAL_MS)
+        diag_push(mut s, .Prune { now_ms })
+    }
+    if !s.diag.pending.is_empty() {
+        let batch = std.mem.replace(mut s.diag.pending, [])
+        for msg in batch {
+            if bus.jobs.try_send(msg.clone()).is_ok() {
+                let _ = bus.sent_seq.fetch_add(1u64, .AcqRel)
+            } else {
+                s.diag.dropped = s.diag.dropped.saturating_add(1)
+            }
+        }
+    }
+    s.diag.jsonl_ok = bus.jsonl_ok.load(.Acquire)
+    s.diag.write_errors = bus.write_errors.load(.Acquire)
+    s.diag.dev_write_errors = bus.dev_write_errors.load(.Acquire)
+}
+
+priv fn diag_shutdown(mut s: Server, bus: LogBus, clean: bool) needs { Host } {
+    if !s.diag.active { return }
+    let now_ms = Host.wall()
+    let now_us = micros()
+    for sp in std.mem.replace(mut s.diag.done_rpc, []) {
+        diag_emit_span(mut s, sp, now_ms, now_us)
+    }
+    diag_flush_polls(mut s, now_ms, true)
+    diag_emit_at(mut s, now_ms, false, if clean { "info" } else { "error" }, "lifecycle",
+        if clean { "daemon stopping" } else { "daemon stopping after error" },
+        isocast.proto.object([("clean", isocast.proto.value(clean)), ("dropped_records", isocast.proto.value(s.diag.dropped))]))
+    for msg in std.mem.replace(mut s.diag.pending, []) {
+        if bus.jobs.try_send(msg.clone()).is_ok() {
+            let _ = bus.sent_seq.fetch_add(1u64, .AcqRel)
+        } else {
+            s.diag.dropped = s.diag.dropped.saturating_add(1)
+        }
+    }
+    bus.clean_exit.store(clean, .Release)
+    // Bound best-effort shutdown draining to 1 second.
+    bus.stop_deadline_ticks.store(Host.now_ticks().saturating_add(mediatime.TICKS_PER_SEC), .Release)
+}
+
+// Create a missing log folder leaf with explicit 0700. Never chmod an existing
+// directory (preserves shared/setgid/read-only modes chosen by the owner) and
+// never fall back to make_dir_all for the leaf.
+priv fn create_log_dir_if_missing(folder: str) needs { std.sys.Fs } {
+    if folder.is_empty() { return }
+    if (try std.sys.Fs.lstat(folder)).is_ok() { return }
+    let parent = std.path.parent_in(std.path.host_flavor(), folder) ?? ""
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) ?? return
+    }
+    std.sys.Fs.create_dir_mode(folder, 0o700) ?? ()
+}
+
+// Open an existing directory through its resolved parent using a no-follow
+// open_sub_dir at the leaf so a symlinked leaf is always refused.
+priv fn open_existing_dir_strict(folder: str, mut slot: Vec<mediaio.Dir>) -> bool
+    needs { std.sys.Fs, mediaio.Storage } {
+    if folder.is_empty() { return false }
+    let flavor = std.path.host_flavor()
+    let parent = std.path.parent_in(flavor, folder) ?? return false
+    let leaf = std.path.file_name_in(flavor, folder) ?? return false
+    if leaf.is_empty() || leaf == "." || leaf == ".." { return false }
+    let parent_canon = std.sys.Fs.resolve(if parent.is_empty() { "." } else { parent }) ?? return false
+    let pdir = mediaio.Storage.open_dir_strict(parent_canon) ?? return false
+    defer mediaio.Storage.close_dir(move pdir) ?? ()
+    let d = mediaio.Storage.open_sub_dir(pdir, leaf) ?? return false
+    slot.push_linear(move d)
+    true
+}
+
+priv fn open_private_log_dir(folder: str, mut slot: Vec<mediaio.Dir>) -> bool
+    needs { std.sys.Fs, mediaio.Storage } {
+    if folder.is_empty() { return false }
+    create_log_dir_if_missing(folder)
+    open_existing_dir_strict(folder, mut slot)
+}
+
+// Verify the configured log path still refers to the same directory holding
+// our currently open log segment (no rebinding; callers simply skip pruning).
+priv fn log_dir_matches_open(
+    folder: str, dir_ino: u64, dir: mediaio.Dir, cur_file: str, open_seg: mediaio.File,
+) -> bool needs { Host, std.sys.Fs, mediaio.Storage } {
+    if folder.is_empty() || cur_file.is_empty() { return false }
+    if !(mediaio.Storage.dir_is_linked(dir) ?? false) { return false }
+    if dir_ino != 0 && Host.inode(folder) != dir_ino { return false }
+    let fresh = Vec.new_linear<mediaio.Dir>()
+    if !open_existing_dir_strict(folder, mut fresh) {
+        Vec.drain_with(move fresh) { move d => mediaio.Storage.close_dir(move d) ?? () }
+        return false
+    }
+    let same = if (try fresh.pop_linear()) is .Ok(fd) {
+        let ok = mediaio.Storage.file_matches_at(fd, cur_file, open_seg) ?? false
+        mediaio.Storage.close_dir(move fd) ?? ()
+        ok
+    } else { false }
+    Vec.drain_with(move fresh) { move d => mediaio.Storage.close_dir(move d) ?? () }
+    same
+}
+
+priv fn read_dir_file_bounded(dir: mediaio.Dir, name: str, limit: u64, lossy: bool) -> Result<str, str>
+    needs { mediaio.Storage } {
+    let fd = mediaio.Storage.open_at(dir, name, .{ mode: .ReadOnly, no_follow: true })
+        ?? return .Err("unreadable or non-regular file")
+    defer mediaio.Storage.close(move fd) ?? ()
+    let sz = mediaio.Storage.size(fd) ?? return .Err("unreadable")
+    if sz > limit { return .Err("exceeds 4 MiB file limit") }
+    let cap = sz.saturating_add(1)
+    let buf = Vec.zeroed_u8(cap)
+    let n = mediaio.Storage.read_at(fd, 0, mut buf) ?? return .Err("unreadable")
+    if n > limit { return .Err("exceeds 4 MiB file limit") }
+    if lossy { return .Ok(std.text.from_utf8_lossy(buf[0..n])) }
+    match try std.text.from_utf8_slice(buf[0..n]) {
+        .Ok(text) => .Ok(text),
+        .Err(_) => .Err("not valid UTF-8"),
+    }
+}
+
+priv fn dir_file_size(dir: mediaio.Dir, name: str) -> Option<u64> needs { mediaio.Storage } {
+    let fd = mediaio.Storage.open_at(dir, name, .{ mode: .ReadOnly, no_follow: true }) ?? return .None
+    defer mediaio.Storage.close(move fd) ?? ()
+    match try mediaio.Storage.size(fd) {
+        .Ok(sz) => .Some(sz),
+        .Err(_) => .None,
+    }
+}
+
+// Fail safe: if lock probing fails, assume the file is held by a live process.
+priv fn is_locked_or_uncertain(dir: mediaio.Dir, name: str) -> bool needs { mediaio.Storage } {
+    match try mediaio.Storage.is_file_locked_at(dir, name) {
+        .Ok(locked) => locked,
+        .Err(_) => true,
+    }
+}
+
+priv fn marker_identity_ok(info: ManagedLogName, first_line: str) -> bool {
+    if first_line.is_empty() { return false }
+    let doc = std.json.Value.parse(first_line) ?? return false
+    let proc = isocast.proto.text(doc, "process", "")
+    if proc != info.process { return false }
+    let pid_v = isocast.proto.get(doc, "pid")
+    if !pid_v.is_null() && pid_v.as_u64() != .Some(info.pid) { return false }
+    let launch_v = isocast.proto.text(doc, "launch", "")
+    if !launch_v.is_empty() && launch_v != info.launch { return false }
+    true
+}
+
+priv fn close_log_slot(mut slot: Vec<mediaio.File>) needs { mediaio.Storage } {
+    while (try slot.pop_linear()) is .Ok(fd) {
+        mediaio.Storage.close(move fd) ?? ()
+    }
+}
+
+@derive(Copy, Eq)
+priv enum WriteOutcome { Written, Rotated, FallbackStderr }
+
+// Advance next_seg past any AlreadyExists collisions so a subsequent retry
+// does not loop on the same exhausted batch of filenames forever.
+priv fn open_next_segment_at(
+    dir: mediaio.Dir, mut slot: Vec<mediaio.File>, prefix: str, mut next_seg: u64,
+) -> Option<u64> needs { mediaio.Storage } {
+    for _ in 0..LOG_ROTATE_SKIP_MAX {
+        let cand = next_seg
+        let name = "$prefix-${padded(cand)}.jsonl"
+        match try mediaio.Storage.open_at(dir, name, .{ mode: .CreateNew, no_follow: true, file_mode: 0o600 }) {
+            .Ok(fd) => {
+                close_log_slot(mut slot)
+                slot.push_linear(move fd)
+                next_seg = cand.saturating_add(1)
+                return .Some(cand)
+            },
+            .Err(.AlreadyExists) => { next_seg = cand.saturating_add(1) },
+            .Err(_) => return .None,
+        }
+    }
+    .None
+}
+
+// Prune using a plain unlink (std.sys.Fs.remove, never discard_file_at, so a
+// failed unlink never truncates an existing log). Callers must invoke this only
+// while a log segment is open and after verifying the configured path still
+// matches the pinned directory.
+priv fn prune_logs_at(
+    dir: mediaio.Dir, folder: str, now_ms: u64, cur_launch: str,
+    cur_seg: u64, cur_dev_open: bool, cur_dev_seg: u64,
+) needs { std.sys.Fs, mediaio.Storage } {
+    let entries: Vec<(str, ManagedLogName)> = []
+    for item in mediaio.Storage.list_dir_at(dir) ?? [] {
+        if !(item.kind is .File) { continue }
+        if parse_managed_log_name(item.name) is .Some(info) {
+            entries.push((item.name.clone(), info))
+        }
+    }
+    if entries.is_empty() { return }
+    entries.sort_by { a, b => a.0.cmp(b.0) }
+
+    let protected = std.BTreeSet.new<str>()
+    let retired = std.BTreeSet.new<str>()
+    let counts = std.BTreeMap.new<str, u64>()
+    let faults = std.BTreeMap.new<str, u64>()
+
+    let ri = entries.len()
+    while ri > 0 {
+        ri -= 1
+        let name = entries[ri].0
+        let info = entries[ri].1
+        if info.kind != .Marker { continue }
+        let is_self = !cur_launch.is_empty() && info.launch == cur_launch
+        let active = is_self || is_locked_or_uncertain(dir, name)
+        let text = match read_dir_file_bounded(dir, name, LOG_MAX_MARKER_BYTES, true) {
+            .Ok(t) => t,
+            .Err(_) => "",
+        }
+        let has_clean = false
+        let first_line = ""
+        for line in text.lines() {
+            let t = line.trim()
+            if first_line.is_empty() && !t.is_empty() { first_line = t.clone() }
+            if t == "{\"clean\":true}" { has_clean = true }
+        }
+        let crashes: Vec<str> = []
+        for cand in entries {
+            if cand.1.kind == .Crash && cand.1.launch == info.launch {
+                crashes.push(cand.0.clone())
+            }
+        }
+        let abnormal = (!active && !has_clean) || !crashes.is_empty()
+        let recent = now_ms.saturating_sub(info.stamp_ms) < LOG_MAX_AGE_MS
+        let fam = managed_family(info)
+        let fcount = faults.get_cloned(fam) ?? 0u64
+        let fcap = if fam == "daemon" { 3u64 } else { 1u64 }
+        let protect_fault = abnormal && recent && fcount < fcap
+        if protect_fault { let _ = faults.insert(fam.clone(), fcount + 1) }
+        if active || protect_fault {
+            let _ = protected.insert(name.clone())
+            for kind in [ManagedLogKind.Native, ManagedLogKind.Developer, ManagedLogKind.Structured] {
+                let ki = entries.len()
+                while ki > 0 {
+                    ki -= 1
+                    if entries[ki].1.kind == kind && entries[ki].1.launch == info.launch {
+                        let _ = protected.insert(entries[ki].0.clone())
+                        break
+                    }
+                }
+            }
+            let kept_c = 0u64
+            let ci = crashes.len()
+            while ci > 0 && kept_c < 3 {
+                ci -= 1
+                let _ = protected.insert(crashes[ci].clone())
+                kept_c += 1
+            }
+        }
+        if !active && (first_line.is_empty() || marker_identity_ok(info, first_line)) {
+            let n = (counts.get_cloned(info.process) ?? 0u64) + 1
+            let _ = counts.insert(info.process.clone(), n)
+            if n > LOG_MAX_LAUNCHES { let _ = retired.insert(info.launch.clone()) }
+        }
+    }
+
+    let totals = std.BTreeMap.new<str, u64>()
+    let sizes = std.BTreeMap.new<str, u64>()
+    for row in entries {
+        let len = dir_file_size(dir, row.0) ?? continue
+        let _ = sizes.insert(row.0.clone(), len)
+        let fam = managed_family(row.1)
+        let prev = totals.get_cloned(fam) ?? 0u64
+        let _ = totals.insert(fam, prev.saturating_add(len))
+    }
+
+    let cur_marker = if cur_launch.is_empty() { "" } else { "$cur_launch.run" }
+    let cur_file = if cur_launch.is_empty() { "" } else { "$cur_launch-${padded(cur_seg)}.jsonl" }
+    let cur_dev_file = if !cur_launch.is_empty() && cur_dev_open {
+        "$cur_launch-developer-${padded(cur_dev_seg)}.jsonl"
+    } else { "" }
+
+    for row in entries {
+        let name = row.0
+        let info = row.1
+        if protected.contains(name) { continue }
+        if name == cur_marker || name == cur_file || (!cur_dev_file.is_empty() && name == cur_dev_file) { continue }
+        let len = sizes.get_cloned(name) ?? continue
+        let old = now_ms.saturating_sub(info.stamp_ms) > LOG_MAX_AGE_MS
+        let is_retired = retired.contains(info.launch)
+        let fam = managed_family(info)
+        let total = totals.get_cloned(fam) ?? 0u64
+        if !old && !is_retired && total <= log_budget(fam) { continue }
+        if is_locked_or_uncertain(dir, name) { continue }
+        let target = "$folder/$name"
+        let st = std.sys.Fs.lstat(target) ?? continue
+        if !(st.kind is .File) { continue }
+        if (try std.sys.Fs.remove(target)).is_ok() {
+            let _ = totals.insert(fam, total.saturating_sub(len))
+        }
+    }
+}
+
+priv fn write_ordinary_record(
+    dir: mediaio.Dir, bus: LogBus, launch: str, line: str, error: bool, now_ms: u64,
+    seg_limit: u64, mut file: Vec<mediaio.File>, mut file_off: u64, mut seg: u64,
+    mut next_seg: u64, mut partial: bool, mut retry_ms: u64, mut need_sync: bool,
+) -> WriteOutcome needs { mediaio.Storage } {
+    let rotated = false
+    let extra = if partial { 1u64 } else { 0u64 }
+    let full = !file.is_empty() && file_off.saturating_add(extra).saturating_add(line.len()) > seg_limit
+    if file.is_empty() || full {
+        if full {
+            // Never keep appending to a full segment if rotation fails.
+            close_log_slot(mut file)
+            file_off = 0
+            partial = false
+            need_sync = false
+        }
+        if now_ms < retry_ms {
+            bus.jsonl_ok.store(false, .Release)
+            let _ = bus.write_errors.fetch_add(1u64, .AcqRel)
+            return .FallbackStderr
+        }
+        if open_next_segment_at(dir, mut file, launch, mut next_seg) is .Some(opened) {
+            seg = opened
+            file_off = 0
+            partial = false
+            retry_ms = 0
+            rotated = true
+            bus.jsonl_ok.store(true, .Release)
+        } else {
+            retry_ms = now_ms.saturating_add(LOG_ROTATE_RETRY_MS)
+            bus.jsonl_ok.store(false, .Release)
+            let _ = bus.write_errors.fetch_add(1u64, .AcqRel)
+            return .FallbackStderr
+        }
+    }
+    if (try file.pop_linear()) is .Ok(lf) {
+        let ok = true
+        if partial {
+            if (try mediaio.Storage.write_at(mut lf, file_off, "\n")).is_ok() {
+                file_off += 1
+                partial = false
+            } else { ok = false }
+        }
+        if ok && (try mediaio.Storage.write_at(mut lf, file_off, line)).is_ok() {
+            file_off += line.len()
+            if error { need_sync = true }
+            file.push_linear(move lf)
+            return if rotated { .Rotated } else { .Written }
+        }
+        partial = true
+        let _ = bus.write_errors.fetch_add(1u64, .AcqRel)
+        file.push_linear(move lf)
+        return .FallbackStderr
+    }
+    .FallbackStderr
+}
+
+priv fn maybe_prune_logs(
+    dir: mediaio.Dir, folder: str, dir_ino: u64, now_ms: u64, launch: str,
+    seg: u64, mut file: Vec<mediaio.File>, dev_open: bool, dev_seg: u64,
+) needs { Host, std.sys.Fs, mediaio.Storage } {
+    // Only prune while a log segment is open and the configured path still
+    // identifies the same folder holding that open segment.
+    let .Ok(lf) = (try file.pop_linear()) else { return }
+    let cur_file = "$launch-${padded(seg)}.jsonl"
+    let same = log_dir_matches_open(folder, dir_ino, dir, cur_file, lf)
+    file.push_linear(move lf)
+    if !same { return }
+    prune_logs_at(dir, folder, now_ms, launch, seg, dev_open, dev_seg)
+}
+
+priv fn log_worker(bus: LogBus, folder: str, launch: str, pid: u64)
+    needs { Host, std.sys.Fs, mediaio.Storage, std.sys.Stdio } {
+    let dir_slot = Vec.new_linear<mediaio.Dir>()
+    let dir_ok = !folder.is_empty() && is_valid_launch_id(launch) && open_private_log_dir(folder, mut dir_slot)
+    let dir_ino = if dir_ok { Host.inode(folder) } else { 0u64 }
+    let marker = Vec.new_linear<mediaio.File>()
+    let marker_off = 0u64
+    let file = Vec.new_linear<mediaio.File>()
+    let file_off = 0u64
+    let seg = 0u64
+    let next_seg = 0u64
+    let retry_ms = 0u64
+    let dev_file = Vec.new_linear<mediaio.File>()
+    let dev_off = 0u64
+    let dev_seg = 0u64
+    let dev_next_seg = 0u64
+    let dev_retry_ms = 0u64
+    let partial = false
+    let need_sync = false
+    let last_sync_ms = 0u64
+
+    if dir_ok {
+        if (try dir_slot.pop_linear()) is .Ok(dir) {
+            if (try mediaio.Storage.open_at(dir, "$launch.run", .{ mode: .CreateNew, no_follow: true, file_mode: 0o600 })) is .Ok(mf) {
+                let head = isocast.proto.object([
+                    ("version", isocast.proto.value(2u64)),
+                    ("launch", isocast.proto.string(launch)),
+                    ("process", isocast.proto.string("isocastd")),
+                    ("pid", isocast.proto.value(pid)),
+                    ("clean", isocast.proto.value(false)),
+                ]).encode()
+                let body = "$head\n{\"ready\":true}\n"
+                if (try mediaio.Storage.write_at(mut mf, 0, body)).is_ok() {
+                    marker_off = body.len()
+                    mediaio.Storage.sync(mut mf, .Barrier) ?? ()
+                    marker.push_linear(move mf)
+                } else {
+                    mediaio.Storage.close(move mf) ?? ()
+                }
+            }
+            if open_next_segment_at(dir, mut file, launch, mut next_seg) is .Some(opened) {
+                seg = opened
+                bus.jsonl_ok.store(true, .Release)
+                maybe_prune_logs(dir, folder, dir_ino, Host.wall(), launch, seg, mut file, false, 0)
+            } else {
+                retry_ms = Host.wall().saturating_add(LOG_ROTATE_RETRY_MS)
+                let _ = bus.write_errors.fetch_add(1u64, .AcqRel)
+            }
+            dir_slot.push_linear(move dir)
+        }
+    } else if !folder.is_empty() {
+        let _ = bus.write_errors.fetch_add(1u64, .AcqRel)
+    }
+
+    while (try bus.jobs.recv()) is .Ok(first_msg) {
+        let dl = bus.stop_deadline_ticks.load(.Acquire)
+        if dl != 0 && Host.now_ticks() >= dl { break }
+        let stopping = dl != 0
+        let batch = Vec.with_capacity<LogMsg>(64)
+        batch.push(first_msg)
+        while batch.len() < 64 {
+            if bus.jobs.try_recv() is .Ok(more) { batch.push(more) } else { break }
+        }
+        let now_ms = Host.wall()
+        let want_prune = false
+        for msg in batch {
+            let cur_dl = bus.stop_deadline_ticks.load(.Acquire)
+            if cur_dl != 0 {
+                stopping = true
+                if Host.now_ticks() >= cur_dl { break }
+            }
+            match msg {
+                .CloseDev => {
+                    close_log_slot(mut dev_file)
+                    dev_off = 0
+                },
+                .Prune { now_ms: pms } => {
+                    if !stopping { now_ms = pms; want_prune = true }
+                },
+                .Record { developer, error, line } => {
+                    if !dir_ok {
+                        if !developer { std.sys.Stdio.eprintln(line.trim()) }
+                    } else if (try dir_slot.pop_linear()) is .Ok(dir) {
+                        if developer {
+                            let full = !dev_file.is_empty() && dev_off.saturating_add(line.len()) > LOG_SEGMENT_BYTES
+                            if dev_file.is_empty() || full {
+                                close_log_slot(mut dev_file)
+                                dev_off = 0
+                                if now_ms >= dev_retry_ms {
+                                    if open_next_segment_at(dir, mut dev_file, "$launch-developer", mut dev_next_seg) is .Some(opened) {
+                                        dev_seg = opened
+                                        dev_retry_ms = 0
+                                        want_prune = true
+                                    } else {
+                                        dev_retry_ms = now_ms.saturating_add(LOG_ROTATE_RETRY_MS)
+                                        let _ = bus.dev_write_errors.fetch_add(1u64, .AcqRel)
+                                    }
+                                } else {
+                                    let _ = bus.dev_write_errors.fetch_add(1u64, .AcqRel)
+                                }
+                            }
+                            if (try dev_file.pop_linear()) is .Ok(df) {
+                                if (try mediaio.Storage.write_at(mut df, dev_off, line)).is_ok() {
+                                    dev_off += line.len()
+                                    dev_file.push_linear(move df)
+                                } else {
+                                    mediaio.Storage.close(move df) ?? ()
+                                    dev_off = 0
+                                    let _ = bus.dev_write_errors.fetch_add(1u64, .AcqRel)
+                                }
+                            }
+                        } else {
+                            match write_ordinary_record(dir, bus, launch, line, error, now_ms, LOG_SEGMENT_BYTES,
+                                mut file, mut file_off, mut seg, mut next_seg, mut partial, mut retry_ms, mut need_sync) {
+                                .Rotated => { want_prune = true },
+                                .FallbackStderr => { std.sys.Stdio.eprintln(line.trim()) },
+                                .Written => {},
+                            }
+                        }
+                        dir_slot.push_linear(move dir)
+                    }
+                },
+            }
+            let _ = bus.flushed_seq.fetch_add(1u64, .AcqRel)
+        }
+        if !stopping && need_sync && now_ms.saturating_sub(last_sync_ms) >= LOG_SYNC_COALESCE_MS {
+            if (try file.pop_linear()) is .Ok(lf) {
+                mediaio.Storage.sync(mut lf, .Barrier) ?? ()
+                file.push_linear(move lf)
+            }
+            need_sync = false
+            last_sync_ms = now_ms
+        }
+        if !stopping && want_prune && dir_ok && !file.is_empty() {
+            if (try dir_slot.pop_linear()) is .Ok(dir) {
+                maybe_prune_logs(dir, folder, dir_ino, now_ms, launch, seg, mut file, !dev_file.is_empty(), dev_seg)
+                dir_slot.push_linear(move dir)
+            }
+        }
+    }
+
+    Vec.drain_with(move dev_file) { move df => mediaio.Storage.close(move df) ?? () }
+    Vec.drain_with(move file) { move lf =>
+        mediaio.Storage.sync(mut lf, .Barrier) ?? ()
+        mediaio.Storage.close(move lf) ?? ()
+    }
+    let clean = bus.clean_exit.load(.Acquire)
+    Vec.drain_with(move marker) { move mf =>
+        if clean {
+            let tail = "{\"clean\":true}\n"
+            if (try mediaio.Storage.write_at(mut mf, marker_off, tail)).is_ok() {
+                mediaio.Storage.sync(mut mf, .Full) ?? ()
+            }
+        }
+        mediaio.Storage.close(move mf) ?? ()
+    }
+    Vec.drain_with(move dir_slot) { move d => mediaio.Storage.close_dir(move d) ?? () }
+}
+
+test "exact managed log parser, envelope matching, allowlist, plugin projection, locked pruning and fail-closed rotation" {
+    let ms = 1767225600123u64
+    let stamp = format_launch_stamp(ms)
+    assert stamp == "20260101T000000.123000000Z"
+    let l = "$stamp-42-isocastd"
+    assert parse_managed_log_name("$l.run") is .Some(m) && m.kind == .Marker && m.pid == 42 && m.process == "isocastd" && m.launch == l
+    assert parse_managed_log_name("$l-0000.jsonl") is .Some(s0) && s0.kind == .Structured && managed_family(s0) == "daemon"
+    assert parse_managed_log_name("$l-developer-0003.jsonl") is .Some(d0) && d0.kind == .Developer && managed_family(d0) == "developer"
+    assert parse_managed_log_name("$l-native-0000-0001.jsonl") is .Some(n0) && n0.kind == .Native
+    assert parse_managed_log_name("$l-1.crash.json") is .Some(c0) && c0.kind == .Crash
+    assert parse_managed_log_name("$stamp-7-isocast-ui-0000.jsonl") is .Some(u0) && u0.process == "isocast-ui" && managed_family(u0) == "ui"
+    // Reject unrelated, empty-prefix, and boundary-violating names.
+    assert parse_managed_log_name(".run").is_none()
+    assert parse_managed_log_name("20200101T120000-backup.jsonl").is_none()
+    assert parse_managed_log_name("$l-SECRET.jsonl").is_none()
+    assert parse_managed_log_name("${l}extra-0000.jsonl").is_none()
+    assert parse_managed_log_name("$l-0000.jsonl.bak").is_none()
+    assert parse_managed_log_name("$stamp-0-isocastd.run").is_none()
+    assert parse_managed_log_name("$stamp-42-evil.run").is_none()
+
+    // Top-level envelope parser ignores nested "method":"event" inside result.
+    let nested = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"metadata\":{\"method\":\"event\"}}}"
+    assert parse_reply_envelope(nested) is .Some(env) && env.id_json == "7" && !env.error
+    assert parse_reply_envelope("{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"type\":\"warning\"}}").is_none()
+    let big = "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":\"${"x".repeat(20000)}\"}"
+    assert parse_reply_envelope(big) is .Some(benv) && benv.id_json == "9" && !benv.error
+
+    // Allowlisted request summary never includes data values, titles, URLs or preview_id.
+    let req = isocast.proto.parse_request(r#"{"jsonrpc":"2.0","id":1,"method":"report_file","params":{"preview_id":"deadbeef0123","file":"ISSUE.md","offset":0,"limit":64}}"#)?
+    let sum = summarize_rpc_request(req, false, false, false).encode()
+    assert !sum.contains("deadbeef0123") && !sum.contains("ISSUE.md") && sum.contains("\"limit\":64")
+    let ds = isocast.proto.parse_request(r#"{"jsonrpc":"2.0","id":2,"method":"data_set","params":{"values":{"private.note":"top-secret-note"}}}"#)?
+    let dsum = summarize_rpc_request(ds, false, false, false).encode()
+    assert !dsum.contains("top-secret-note") && !dsum.contains("private.note") && dsum.contains("values")
+
+    // Plugin log projection hides other callers' API rows, native stderr, and free-text warnings.
+    let other_api = std.json.Value.parse(r#"{"time":"t","level":"info","component":"api","message":"request completed","fields":{"client":{"transport":"local","pid":9}}}"#)?
+    assert project_log_row_for_plugin(other_api, "p1").is_none()
+    let own_api = std.json.Value.parse(r#"{"time":"t","level":"info","component":"api","message":"request completed","fields":{"client":{"transport":"plugin","plugin":"p1"}}}"#)?
+    assert project_log_row_for_plugin(own_api, "p1").is_some()
+    let warn_row = std.json.Value.parse(r#"{"time":"t","level":"warn","component":"engine","message":"user secret prose","fields":{"error":"secret","take":2}}"#)?
+    let proj = project_log_row_for_plugin(warn_row, "p1") ?? fail fault("expected projected row")
+    assert !proj.encode().contains("secret") && isocast.proto.number(isocast.proto.get(proj, "fields"), "take", 0) == 2
+
+    // Handle-relative pruning keeps unrelated files, locked >7d launches, fault launches, and active launch.
+    provide { std.sys.MemFs, mediaio.Sim } {
+        std.sys.Fs.make_dir_all("/logs")?
+        let now = 1768000000000u64
+        let old_l = "${format_launch_stamp(now - 8u64 * 86400u64 * 1000u64)}-1-isocastd"
+        let live_old = "${format_launch_stamp(now - 9u64 * 86400u64 * 1000u64)}-2-isocast-ui"
+        let fault_l = "${format_launch_stamp(now - 500000u64)}-9-isocastd"
+        let cur = "${format_launch_stamp(now)}-999-isocastd"
+        let seed_files: Vec<(str, str)> = [
+            ("/logs/$old_l.run", "{\"version\":2,\"process\":\"isocastd\",\"pid\":1}\n{\"clean\":true}\n"),
+            ("/logs/$old_l-0000.jsonl", "{}\n"),
+            ("/logs/20200101T120000-backup.jsonl", "keep me\n"),
+            ("/logs/$live_old.run", "{\"version\":2,\"process\":\"isocast-ui\",\"pid\":2}\n"),
+            ("/logs/$live_old-0000.jsonl", "{}\n"),
+            ("/logs/$fault_l.run", "{\"version\":2,\"process\":\"isocastd\",\"pid\":9}\n"),
+            ("/logs/$fault_l-0000.jsonl", "{}\n"),
+            ("/logs/$cur.run", "{\"version\":2,\"process\":\"isocastd\",\"pid\":999}\n"),
+        ]
+        for (sp, sb) in seed_files {
+            std.sys.write_text(sp, sb)?
+            atomic(sp, sb)?
+        }
+        let oldest_clean = ""
+        for i in 0u64..22 {
+            let cl = "${format_launch_stamp(now - (400000u64 - i * 1000u64))}-${100 + i}-isocastd"
+            if i == 0 { oldest_clean = cl.clone() }
+            let cb = "{\"version\":2,\"process\":\"isocastd\",\"pid\":${100 + i}}\n{\"clean\":true}\n"
+            std.sys.write_text("/logs/$cl.run", cb)?
+            atomic("/logs/$cl.run", cb)?
+        }
+        let dir = mediaio.Storage.open_dir_strict("/logs")?
+        defer mediaio.Storage.close_dir(move dir) ?? ()
+        // Hold a writable handle on live_old.run to simulate a live >7d client.
+        let held = mediaio.Storage.open_at(dir, "$live_old.run", .{ mode: .ReadWrite, no_follow: true })?
+        defer mediaio.Storage.close(move held) ?? ()
+        prune_logs_at(dir, "/logs", now, cur, 0, false, 0)
+        assert !(std.sys.Fs.exists("/logs/$old_l.run") ?? true)
+        assert !(std.sys.Fs.exists("/logs/$old_l-0000.jsonl") ?? true)
+        assert !(std.sys.Fs.exists("/logs/$oldest_clean.run") ?? true)
+        assert std.sys.Fs.exists("/logs/20200101T120000-backup.jsonl") ?? false
+        assert std.sys.Fs.exists("/logs/$live_old.run") ?? false
+        assert std.sys.Fs.exists("/logs/$live_old-0000.jsonl") ?? false
+        assert std.sys.Fs.exists("/logs/$fault_l.run") ?? false
+        assert std.sys.Fs.exists("/logs/$cur.run") ?? false
+        // Plain unlink never truncates the underlying file (no discard_file_at).
+        assert dir_file_size(dir, "$old_l-0000.jsonl") == .Some(3u64)
+
+        // Fail-closed rotation returns FallbackStderr, never grows segment 0,
+        // and advances next_seg past exhausted 8-collision batch so retry opens 0009.
+        let bus = LogBus {}
+        defer release_log_bus(move bus)
+        let slot = Vec.new_linear<mediaio.File>()
+        defer { Vec.drain_with(move slot) { move f => mediaio.Storage.close(move f) ?? () } }
+        let off = 0u64
+        let seg = 0u64
+        let next_seg = 0u64
+        let partial = false
+        let retry_ms = 0u64
+        let need_sync = false
+        let r0 = write_ordinary_record(dir, bus, cur, "123456789\n", false, now, 16,
+            mut slot, mut off, mut seg, mut next_seg, mut partial, mut retry_ms, mut need_sync)
+        assert r0 == .Rotated && seg == 0 && next_seg == 1 && dir_file_size(dir, "$cur-0000.jsonl") == .Some(10u64)
+        for k in 1u64..9 { atomic("/logs/$cur-${padded(k)}.jsonl", "occupied")? }
+        let r1 = write_ordinary_record(dir, bus, cur, "123456789\n", false, now, 16,
+            mut slot, mut off, mut seg, mut next_seg, mut partial, mut retry_ms, mut need_sync)
+        assert r1 == .FallbackStderr && next_seg == 9
+        assert dir_file_size(dir, "$cur-0000.jsonl") == .Some(10u64)
+        assert bus.write_errors.load(.Acquire) == 1 && !bus.jsonl_ok.load(.Acquire)
+        let r2 = write_ordinary_record(dir, bus, cur, "123456789\n", false, now + LOG_ROTATE_RETRY_MS, 16,
+            mut slot, mut off, mut seg, mut next_seg, mut partial, mut retry_ms, mut need_sync)
+        assert r2 == .Rotated && seg == 9 && next_seg == 10 && bus.jsonl_ok.load(.Acquire)
+        assert dir_file_size(dir, "$cur-0009.jsonl") == .Some(10u64)
+    }
+}
