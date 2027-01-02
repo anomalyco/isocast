@@ -11,6 +11,7 @@ priv struct SoundPort {
     id: str, kind: str, query: str, isolated: bool = false,
     first: u32 = 0, second: u32 = 1, channels: u32 = 0, invalid_channels: bool = false,
     exclude: Vec<str> = [], invalid_exclude: bool = false,
+    device_name: str = "", device_model: str = "",
 }
 
 priv struct InputPcm {
@@ -107,7 +108,7 @@ priv linear struct Endpoint {
     stream: Option<audiograph.Stream> = .None,
     pcm: Option<InputPair> = .None, state: u32 = 0, reported: u32 = 0, retry: u64 = 0,
     last: u64 = 0, stereo: bool = false, first: u32 = 0, second: u32 = 1, rate: u32 = 0,
-    incarnation: u64 = 0, output: MonitorPcm = MonitorPcm {},
+    incarnation: u64 = 0, last_warn: str = "", output: MonitorPcm = MonitorPcm {},
 }
 
 priv fn audio_ports(s: isocast.proto.Setup, extras: Vec<str>) -> Vec<SoundPort> {
@@ -131,7 +132,9 @@ priv fn audio_ports(s: isocast.proto.Setup, extras: Vec<str>) -> Vec<SoundPort> 
         let query = if app_kind(src.kind) { isocast.proto.text(row, "app", src.device) } else { src.device.clone() }
         ports.push(SoundPort { id: src.id.clone(), kind: src.kind.clone(), query, isolated: iso.contains(src.id),
             first: ch.first, second: ch.second, channels: ch.count, invalid_channels: !ch.valid,
-            exclude: ex.items, invalid_exclude: !ex.valid })
+            exclude: ex.items, invalid_exclude: !ex.valid,
+            device_name: isocast.proto.text(row, "device_name", ""),
+            device_model: isocast.proto.text(row, "device_model", "") })
     }
     if monitor {
         let output = isocast.proto.text(isocast.proto.get(s.raw, "audio"), "monitoring_device", "default")
@@ -179,6 +182,7 @@ priv fn reconcile_audio(mut ports: Vec<Endpoint>, wanted: Vec<SoundPort>) needs 
             ports[free].state = 0
             ports[free].reported = 0
             ports[free].retry = 0
+            ports[free].last_warn = ""
         } else if ports.len() < 33 {
             let p = Endpoint { spec: spec.clone() }
             ports.push_linear(move p)
@@ -276,6 +280,23 @@ priv fn captured(ports: Vec<Endpoint>, name: str, at: i64, isolated: bool) -> au
         break
     }
     audiograph.Block.silence()
+}
+
+priv fn audio_device_with(spec: SoundPort, os: str, devices: Vec<audiograph.Device>, pinned: str, setup: isocast.proto.Setup,
+    claimed: [str], mut err_warn: Option<str>) -> (audiograph.Open, Option<str>) fails { audiograph.Error } {
+    if spec.invalid_channels || spec.invalid_exclude { fail .InvalidConfig }
+    let resolved_query = spec.query.clone()
+    let port_warn: Option<str> = .None
+    if mic_kind(spec.kind) && !spec.query.is_empty() && spec.query != "default" {
+        let idents = audio_device_identities(devices.view_of())
+        match resolve_device(.Microphone, DeviceQuery { source_id: spec.id.clone(), query: spec.query.clone(), saved_name: spec.device_name.clone(), saved_model: spec.device_model.clone() }, idents.view_of(), setup, claimed) {
+            .Matched { device_id, warning } => { resolved_query = device_id; port_warn = warning },
+            .Error(msg) => { err_warn = .Some(msg); fail .Device },
+            .Passthrough => {},
+        }
+    }
+    let eff = SoundPort { query: resolved_query, ..spec.clone() }
+    (audio_device_pinned(eff, os, devices, pinned)?, port_warn)
 }
 
 priv fn audio_device(spec: SoundPort, os: str, devices: Vec<audiograph.Device>) -> audiograph.Open fails { audiograph.Error } {
@@ -432,7 +453,7 @@ priv fn read_audio_live(b: Bridge, mut p: Endpoint, now: u64, origin: i64, edge:
     if now.saturating_sub(p.last) > 2*mediatime.TICKS_PER_SEC { fail .Device }
 }
 
-priv fn pull_audio(b: Bridge, mut ports: Vec<Endpoint>, mut isos: Vec<IsoAudio>, os: str, now: u64, origin: i64, d: Demand, reset: bool)
+priv fn pull_audio(b: Bridge, mut ports: Vec<Endpoint>, mut isos: Vec<IsoAudio>, os: str, setup: isocast.proto.Setup, now: u64, origin: i64, d: Demand, reset: bool)
     needs { Host, reactor.Reactor, audiograph.AudioIo } {
     if ports.is_empty() { return }
     let scan = false
@@ -453,6 +474,12 @@ priv fn pull_audio(b: Bridge, mut ports: Vec<Endpoint>, mut isos: Vec<IsoAudio>,
     }
     let mute_rev = 0u64
     let mute_snap = MuteTimeline {}
+    let bound_mics: Vec<(str, str, str)> = []
+    for p in ports {
+        if !p.spec.id.is_empty() && mic_kind(p.spec.kind) && !p.device.is_empty() {
+            bound_mics.push((p.spec.id.clone(), p.spec.query.clone(), p.device.clone()))
+        }
+    }
     for p in mut ports {
         if p.spec.id.is_empty() { continue }
         let output = p.spec.kind == "output"
@@ -474,9 +501,25 @@ priv fn pull_audio(b: Bridge, mut ports: Vec<Endpoint>, mut isos: Vec<IsoAudio>,
                 detach(mut p)
                 p.state = 2
             } else {
-                match try audio_device_pinned(p.spec, os, devices, p.pinned) {
-                    .Err(e) => { detach(mut p); p.state = audio_error_state(p.spec, e) },
-                    .Ok(cfg) => {
+                let claimed: Vec<str> = []
+                if mic_kind(p.spec.kind) {
+                    for (oid, oq, odev) in bound_mics {
+                        if oid != p.spec.id && oq != p.spec.query && !claimed.contains(odev) {
+                            claimed.push(odev.clone())
+                        }
+                    }
+                }
+                let err_warn: Option<str> = .None
+                match try audio_device_with(p.spec, os, devices, p.pinned, setup, claimed.view_of(), mut err_warn) {
+                    .Err(e) => {
+                        detach(mut p)
+                        p.state = audio_error_state(p.spec, e)
+                        if err_warn is .Some(w) && w != p.last_warn {
+                            p.last_warn = w.clone()
+                            warning_notice(b, "${p.spec.id}: $w")
+                        }
+                    },
+                    .Ok((cfg, port_warn)) => {
                         let mac_tap = os == "macos" && (desktop_kind(p.spec.kind) || app_kind(p.spec.kind))
                         let (def_uid, def_rate) = if mac_tap && devices_ok { default_output_info(devices) } else { ("", 0u32) }
                         // Compare the default output against its own open-time
@@ -503,6 +546,7 @@ priv fn pull_audio(b: Bridge, mut ports: Vec<Endpoint>, mut isos: Vec<IsoAudio>,
                                 detach(mut p)
                                 p.state = audio_error_state(p.spec, e)
                             } else {
+                                p.last_warn = ""
                                 if mac_tap && devices_ok {
                                     p.out_uid = def_uid
                                     p.out_rate = def_rate
@@ -512,6 +556,10 @@ priv fn pull_audio(b: Bridge, mut ports: Vec<Endpoint>, mut isos: Vec<IsoAudio>,
                                     if (try cfg.uid.strip_prefix("app-path:")) is .Ok(path) { p.pinned = path.clone() }
                                     else if (try cfg.uid.strip_prefix("exclude-path:")) is .Ok(path) { p.pinned = path.clone() }
                                 }
+                                if mic_kind(p.spec.kind) && !p.device.is_empty() {
+                                    bound_mics.push((p.spec.id.clone(), p.spec.query.clone(), p.device.clone()))
+                                }
+                                if port_warn is .Some(w) { warning_notice(b, "${p.spec.id}: $w") }
                             }
                         }
                     },

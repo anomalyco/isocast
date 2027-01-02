@@ -6,6 +6,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <libproc.h>
+#include <math.h>
 #include <os/lock.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -462,6 +463,11 @@ static void refresh(Device *d, double fps) {
     }
 }
 
+static uint32_t even_dim(uint32_t v, BOOL yuv) {
+    if (!yuv) return v ? v : 2u;
+    return v >= 2u ? (v & ~1u) : 2u;
+}
+
 /* Populate active displays, main display first, with decimal CG display IDs
  * (interchangeable with display.calayer), ColorSync UUIDs, and localized names.
  * Never calls SCShareableContent. */
@@ -492,10 +498,12 @@ static int32_t fill_displays(Device *out, size_t cap) {
             NSString *fallback = [NSString stringWithFormat:@"Display %u", i + 1];
             d->nameLen = text(fallback, d->name, sizeof d->name);
         }
-        d->flags = CGDisplayIsMain(id) ? 1 : 0;
+        d->flags = (CGDisplayIsMain(id) ? 1u : 0u) | (CGDisplayIsBuiltin(id) ? 4u : 0u);
         CGDisplayModeRef mode = CGDisplayCopyDisplayMode(id);
-        d->width = (uint32_t)(mode ? CGDisplayModeGetPixelWidth(mode) : CGDisplayPixelsWide(id));
-        d->height = (uint32_t)(mode ? CGDisplayModeGetPixelHeight(mode) : CGDisplayPixelsHigh(id));
+        if (!native_display_size(id, &d->width, &d->height)) {
+            d->width = (uint32_t)(mode ? CGDisplayModeGetPixelWidth(mode) : CGDisplayPixelsWide(id));
+            d->height = (uint32_t)(mode ? CGDisplayModeGetPixelHeight(mode) : CGDisplayPixelsHigh(id));
+        }
         refresh(d, mode ? CGDisplayModeGetRefreshRate(mode) : 0);
         if (mode) CGDisplayModeRelease(mode);
     }
@@ -1023,8 +1031,11 @@ int32_t blood_sck_open(const uint8_t *device, size_t len, uint32_t width, uint32
                        const uint8_t *pinnedBuf, size_t pinnedLen,
                        uint64_t *key) {
     @autoreleasepool {
+        BOOL exactSize = (mode & 4u) != 0;
+        uint32_t kindMode = mode & 3u;
         if (!key || !len || !num || num > INT32_MAX || !den || !width || !height ||
-            !capacity || capacity > Slots || mode > 2) return -2;
+            !capacity || capacity > Slots || (mode & ~7u) != 0 || kindMode > 2) return -2;
+        mode = kindMode;
         if ((bytes && !excluded) || (expectedOwnerLen && !expectedOwner) ||
             (pinnedLen && !pinnedBuf)) return -2;
         NSDictionary<NSNumber *, BloodPinnedApp *> *pinned = nil;
@@ -1052,16 +1063,43 @@ int32_t blood_sck_open(const uint8_t *device, size_t len, uint32_t width, uint32
         SCContentFilter *filter = filterFor(list, uid, mode, excludeSelf != 0, bundles, ownerStr, expectedPid,
                                             pinned, &appProcs, &appProcCount, &displayId);
         if (!filter) { free(appProcs); return -1; }
+        BOOL yuv = format != kCVPixelFormatType_32BGRA;
         uint32_t outW = width, outH = height;
-        if (mode == 2 && displayId != 0) {
-            uint32_t nw = 0, nh = 0;
-            if (native_display_size(displayId, &nw, &nh)) {
-                if (format != kCVPixelFormatType_32BGRA) {
-                    nw = nw >= 2 ? (nw & ~1u) : 2;
-                    nh = nh >= 2 ? (nh & ~1u) : 2;
+        if (!exactSize) {
+            if (mode == 1) {
+                CGRect rect = filter.contentRect;
+                float scale = filter.pointPixelScale;
+                if (!isfinite(scale) || scale <= 0.0f) scale = 1.0f;
+                double pw = rect.size.width * (double)scale;
+                double ph = rect.size.height * (double)scale;
+                if (isfinite(pw) && isfinite(ph) && pw > 0.0 && ph > 0.0 && pw <= 16384.0 && ph <= 16384.0) {
+                    uint32_t rw = (uint32_t)llround(pw);
+                    uint32_t rh = (uint32_t)llround(ph);
+                    if (rw > 0 && rh > 0 && rw <= 16384 && rh <= 16384) {
+                        outW = even_dim(rw, yuv);
+                        outH = even_dim(rh, yuv);
+                    }
                 }
-                outW = nw;
-                outH = nh;
+            } else {
+                CGDirectDisplayID targetId = displayId;
+                if (targetId == 0) {
+                    for (SCDisplay *d in list.displays) {
+                        if (display_matches_uid(d, uid)) { targetId = d.displayID; break; }
+                    }
+                }
+                if (targetId != 0) {
+                    uint32_t nw = 0, nh = 0;
+                    if (!native_display_size(targetId, &nw, &nh)) {
+                        CGDisplayModeRef dm = CGDisplayCopyDisplayMode(targetId);
+                        nw = (uint32_t)(dm ? CGDisplayModeGetPixelWidth(dm) : CGDisplayPixelsWide(targetId));
+                        nh = (uint32_t)(dm ? CGDisplayModeGetPixelHeight(dm) : CGDisplayPixelsHigh(targetId));
+                        if (dm) CGDisplayModeRelease(dm);
+                    }
+                    if (nw > 0 && nh > 0 && nw <= 16384 && nh <= 16384) {
+                        outW = even_dim(nw, yuv);
+                        outH = even_dim(nh, yuv);
+                    }
+                }
             }
         }
         SCStreamConfiguration *cfg = [SCStreamConfiguration new];

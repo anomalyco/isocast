@@ -38,7 +38,10 @@ bool iso_reserve(uint16_t bank, uint16_t count) {
     return false;
 }
 
+static bool free_alias_bank(uint16_t bank);
+
 bool iso_free_bank(uint16_t bank) {
+    if (bank >= 17100u && bank < 17900u) return free_alias_bank(bank);
     Bank *b = lookup(bank);
     int rc = blood_dmabuf_free_bank(bank);
     if (!b) return rc == 0;
@@ -98,6 +101,15 @@ static Alias *alias_for_locked(uint16_t id) {
     for (unsigned i = 0; i < BLOOD_DMABUF_BANKS; ++i)
         if (aliases[i].id == id) return &aliases[i];
     return NULL;
+}
+
+static bool free_alias_bank(uint16_t bank) {
+    pthread_mutex_lock(&alias_lock);
+    int rc = blood_dmabuf_free_bank(bank);
+    Alias *a = alias_for_locked(bank);
+    if (a) memset(a, 0, sizeof *a);
+    pthread_mutex_unlock(&alias_lock);
+    return rc == 0 || a != NULL;
 }
 
 static bool is_passthrough_bank(uint16_t id) {

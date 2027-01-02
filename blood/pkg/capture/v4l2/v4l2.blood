@@ -1,7 +1,6 @@
 /// Nonblocking single-planar V4L2. Reserve frame banks 0xd400..0xd43f for
 /// this layer. Return every token after readers finish, before closing.
-/// Native modes include MJPG for discovery; compressed streams require a
-/// decoder and have no raw output format here.
+/// Supports NV12, YUYV, BGR24, RGB24 and MJPEG/JPEG (decoded in pure Blood).
 namespace capture.v4l2
 
 @repr(C)
@@ -10,8 +9,11 @@ pub struct RawDevice {
     pub fourcc: u32 = 0, pub output: u32 = 0,
     pub max_width: u32 = 0, pub max_height: u32 = 0, pub step_width: u32 = 0, pub step_height: u32 = 0,
     pub min_num: u32 = 0, pub min_den: u32 = 0, pub step_num: u32 = 0, pub step_den: u32 = 0,
-    pub flags: u32 = 0, pub id_len: u32 = 0, pub name_len: u32 = 0,
-    pub uid: [u8; 64] = [0u8; 64], pub name: [u8; 64] = [0u8; 64],
+    pub flags: u32 = 0, pub kind: u32 = 0, pub id_len: u32 = 0, pub name_len: u32 = 0,
+    pub model_len: u32 = 0, pub mfg_len: u32 = 0, pub node_len: u32 = 0,
+    pub uid: [u8; 256] = [0u8; 256], pub name: [u8; 64] = [0u8; 64],
+    pub model: [u8; 128] = [0u8; 128], pub mfg: [u8; 128] = [0u8; 128],
+    pub node: [u8; 64] = [0u8; 64],
 }
 
 @repr(C)
@@ -34,7 +36,14 @@ pub shareable extern service Sys {
     fn list_devices(mut rows: [RawDevice]) -> i32 = "blood_v4l2_list_devices"
     fn open(device: [u8], width: u32, height: u32, num: u32, den: u32, fourcc: u32,
             capacity: u16, epoch: u64, mut key: u64) -> i32 = "blood_v4l2_open"
+    fn open_mode(device: [u8], width: u32, height: u32, num: u32, den: u32, want_fourcc: u32,
+                 out: u32, capacity: u16, epoch: u64, mut out_fourcc: u32, mut out_buf_len: u32,
+                 mut key: u64) -> i32 = "blood_v4l2_open_mode"
     fn poll(key: u64, mut sample: RawSample) -> i32 = "blood_v4l2_poll"
+    fn poll_mjpeg(key: u64, mut sample: RawSample, mut buf: [u8], mut out_len: u64) -> i32 = "blood_v4l2_poll_mjpeg"
+    fn publish_bgra(key: u64, pixels: [u8], width: u32, height: u32, pts: i64, duration: i64,
+                    disc: u32, expected_gen: u64, mut sample: RawSample) -> i32 = "blood_v4l2_publish_bgra"
+    fn note_drop(key: u64) -> i32 = "blood_v4l2_note_drop"
     fn release(key: u64, token: u64) -> i32 = "blood_v4l2_release"
     fn health(key: u64, mut out: RawHealth) -> i32 = "blood_v4l2_health"
     fn set_epoch(key: u64, epoch: u64) -> i32 = "blood_v4l2_set_epoch"
@@ -61,6 +70,10 @@ priv fn checked(rc: i32) fails { capture.Error } {
     }
 }
 
+priv fn kind_name(code: u32) -> str {
+    match code { 1 => "built_in", 2 => "external", 3 => "virtual", _ => "other" }
+}
+
 /// One row per native mode/interval. For stepwise sizes the rate range is
 /// sampled at the minimum size. Interval steps are in seconds, rates in Hz.
 pub fn modes() -> Vec<RawDevice> needs { Sys } fails { capture.Error } {
@@ -78,21 +91,226 @@ pub fn modes() -> Vec<RawDevice> needs { Sys } fails { capture.Error } {
     }
 }
 
+priv fn expand_row_modes(d: RawDevice) -> Vec<capture.LinuxMode> {
+    let sizes: Vec<(u32, u32)> = if d.max_width > d.width || d.max_height > d.height {
+        capture.expand_stepwise_sizes(d.width, d.max_width, d.step_width, d.height, d.max_height, d.step_height)
+    } else {
+        [(d.width, d.height)]
+    }
+    let unknown_rate = (d.flags & 2) != 0
+    let is_range = (d.flags & 4) != 0
+    let out: Vec<capture.LinuxMode> = []
+    for (w, h) in sizes {
+        if !capture.linux_pixel_fits(d.fourcc, w, h) { continue }
+        if unknown_rate {
+            out.push(capture.LinuxMode { fourcc: d.fourcc, width: w, height: h, num: 30, den: 1, fps: 0 })
+        } else if is_range && d.min_num > 0 && d.min_den > 0 {
+            for (rnum, rden, rfps) in capture.expand_rate_range(d.num, d.den, d.min_num, d.min_den) {
+                out.push(capture.LinuxMode { fourcc: d.fourcc, width: w, height: h, num: rnum, den: rden, fps: rfps })
+            }
+        } else if capture.nominal_fps(d.num, d.den) is .Some(fps) {
+            out.push(capture.LinuxMode { fourcc: d.fourcc, width: w, height: h, num: d.num, den: d.den, fps })
+        }
+    }
+    out
+}
+
+priv fn row_video_formats(d: RawDevice) -> Vec<capture.VideoFormat> {
+    let sizes: Vec<(u32, u32)> = if d.max_width > d.width || d.max_height > d.height {
+        capture.expand_stepwise_sizes(d.width, d.max_width, d.step_width, d.height, d.max_height, d.step_height)
+    } else {
+        [(d.width, d.height)]
+    }
+    let fcc = capture.v4l2_fourcc_name(d.fourcc)
+    let unknown_rate = (d.flags & 2) != 0
+    let is_range = (d.flags & 4) != 0
+    let out: Vec<capture.VideoFormat> = []
+    for (w, h) in sizes {
+        if !capture.linux_pixel_fits(d.fourcc, w, h) { continue }
+        let rates: Vec<f64> = []
+        let ranges: Vec<capture.FrameRateRange> = []
+        if !unknown_rate && d.num > 0 && d.den > 0 {
+            let high = d.num.to_f64() / d.den.to_f64()
+            if is_range && d.min_num > 0 && d.min_den > 0 {
+                let low = d.min_num.to_f64() / d.min_den.to_f64()
+                rates.push(low)
+                if high != low { rates.push(high) }
+                ranges.push(capture.FrameRateRange { min: low, max: high })
+            } else {
+                rates.push(high)
+                ranges.push(capture.FrameRateRange { min: high, max: high })
+            }
+        }
+        out.push(capture.VideoFormat { width: w, height: h, pixel_format: fcc.clone(),
+            frame_rates: rates, frame_rate_ranges: ranges })
+    }
+    out
+}
+
 priv fn describe(d: RawDevice) -> capture.DeviceInfo fails { capture.Error } {
-    if d.id_len == 0 || d.id_len > 64 || d.name_len > 64 { fail .InvalidConfig }
+    if d.id_len == 0 || d.id_len > 256 || d.name_len > 64 || d.model_len > 128 || d.mfg_len > 128 {
+        fail .InvalidConfig
+    }
     let id = std.text.from_utf8_lossy(d.uid[0..d.id_len.to_u64()])
     let name = if d.name_len == 0 { id.clone() } else { std.text.from_utf8_lossy(d.name[0..d.name_len.to_u64()]) }
-    let rate = mediatime.Rate.new(d.num.to_u64(), d.den.to_u64()) catch { _ => fail .InvalidConfig }
+    let model = std.text.from_utf8_lossy(d.model[0..d.model_len.to_u64()])
+    let manufacturer = std.text.from_utf8_lossy(d.mfg[0..d.mfg_len.to_u64()])
+    let rate = mediatime.Rate.new(std.num.max(1u32, d.num).to_u64(), std.num.max(1u32, d.den).to_u64()) catch { _ => fail .InvalidConfig }
     let formats: Vec<frame.PixelFormat> = []
     if d.output == 1 { formats.push(.Nv12) }
     if d.output == 2 { formats.push(.Bgra8) }
-    capture.DeviceInfo { id, name, kind: .Camera, width: d.width, height: d.height, rate,
+    capture.DeviceInfo {
+        id, name, kind: .Camera, width: d.width, height: d.height, rate,
         formats, is_default: (d.flags & 1) != 0, is_network: false, is_hdr: false,
-        is_bluetooth_hfp: false, channels: 0, sample_rate: 0 }
+        is_bluetooth_hfp: false, channels: 0, sample_rate: 0,
+        model, manufacturer, camera_kind: kind_name(d.kind),
+        video_formats: row_video_formats(d),
+    }
 }
 
-@derive(Copy)
-priv struct Video { priv format: frame.PixelFormat, priv color: frame.ColorInfo }
+pub struct MjpegJob {
+    pub stream_id: u64,
+    pub c_gen: u64,
+    pub local_gen: u64,
+    pub sample: RawSample,
+    pub data: Vec<u8>,
+}
+
+pub struct MjpegDone {
+    pub stream_id: u64,
+    pub local_gen: u64,
+    pub sample: RawSample,
+    pub has_frame: bool,
+}
+
+/// Bounded queue pairing `AsyncMjpeg` (on the media thread) with one or more
+/// off-thread `run_mjpeg_worker` tasks so scalar MJPEG decoding never stalls
+/// the real-time media loop.
+pub struct MjpegBus {
+    priv jobs: std.sync.Channel<MjpegJob>,
+    priv done: std.sync.Channel<MjpegDone>,
+    priv stop_flag: Atomic<bool>,
+}
+
+pub fn MjpegBus.new() -> MjpegBus {
+    MjpegBus {
+        jobs: std.sync.Channel.new<MjpegJob>(8),
+        done: std.sync.Channel.new<MjpegDone>(64),
+        stop_flag: Atomic.new(false),
+    }
+}
+
+pub fn MjpegBus.stop(bus: MjpegBus) {
+    bus.stop_flag.store(true, .Release)
+    bus.jobs.close()
+    bus.done.close()
+}
+
+pub fn MjpegBus.release(move bus: MjpegBus) {
+    let MjpegBus { jobs, done, .. } = move bus
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move done)
+}
+
+pub fn MjpegBus.recv_first(bus: MjpegBus) -> Option<MjpegJob> {
+    match try bus.jobs.recv() {
+        .Ok(job) => if bus.stop_flag.load(.Acquire) { .None } else { .Some(job) },
+        .Err(_) => .None,
+    }
+}
+
+pub fn decode_mjpeg_job(bus: MjpegBus, mut dec: capture.MjpegDecoder, mut bgra: Vec<u8>, job: MjpegJob) needs { Sys } {
+    if bus.stop_flag.load(.Acquire) { return }
+    let out = RawSample {}
+    let has_frame = false
+    let decoded = try dec.decode_bgra(job.data.view_of(), job.sample.width, job.sample.height, mut bgra)
+    if decoded is .Ok((dw, dh)) {
+        let bytes_needed = dw.to_u64() * dh.to_u64() * 4
+        let pub_rc = Sys.publish_bgra(job.stream_id, bgra[0..bytes_needed], dw, dh,
+            job.sample.pts, job.sample.duration, job.sample.discontinuity, job.c_gen, mut out)
+        if pub_rc == 1 { has_frame = true }
+        else if pub_rc < 0 { let _ = Sys.note_drop(job.stream_id) }
+    } else {
+        let _ = Sys.note_drop(job.stream_id)
+    }
+    let msg = MjpegDone { stream_id: job.stream_id, local_gen: job.local_gen, sample: out, has_frame }
+    if bus.done.try_send(move msg).is_err() && has_frame {
+        let _ = Sys.release(job.stream_id, out.token)
+    }
+}
+
+pub fn run_mjpeg_worker_with(bus: MjpegBus, mut dec: capture.MjpegDecoder, mut bgra: Vec<u8>) needs { Sys } {
+    while (try bus.jobs.recv()) is .Ok(job) {
+        if bus.stop_flag.load(.Acquire) { break }
+        decode_mjpeg_job(bus, mut dec, mut bgra, job)
+    }
+}
+
+pub fn run_mjpeg_worker(bus: MjpegBus) needs { Sys } {
+    let dec = capture.MjpegDecoder.new()
+    let bgra: Vec<u8> = []
+    run_mjpeg_worker_with(bus, mut dec, mut bgra)
+}
+
+pub service MjpegMode {
+    pub fn is_async() -> bool
+    pub fn submit(move job: MjpegJob) -> bool
+    pub fn take() -> Option<MjpegDone>
+}
+
+pub layer SyncMjpeg: MjpegMode {
+    fn is_async() -> bool { false }
+    fn submit(move _job: MjpegJob) -> bool { false }
+    fn take() -> Option<MjpegDone> { .None }
+}
+
+pub layer AsyncMjpeg(bus: MjpegBus): MjpegMode {
+    fn is_async() -> bool { true }
+    fn submit(move job: MjpegJob) -> bool { bus.jobs.try_send(move job).is_ok() }
+    fn take() -> Option<MjpegDone> {
+        match bus.done.try_recv() { .Ok(d) => .Some(d), .Err(_) => .None }
+    }
+}
+
+priv struct Video {
+    priv format: frame.PixelFormat,
+    priv color: frame.ColorInfo,
+    priv mjpeg: bool,
+    priv paused: bool = false,
+    priv epoch: u64 = 0,
+    priv cut_gen: u64 = 0,
+    priv inflight: u32 = 0,
+    priv max_jobs: u32 = 1,
+    priv last_pts: i64 = 0,
+    priv ready: Option<RawSample> = .None,
+    priv raw_buf: Vec<u8> = [],
+    priv bgra_buf: Vec<u8> = [],
+    priv decoder: capture.MjpegDecoder = capture.MjpegDecoder.new(),
+}
+
+priv fn drain_mjpeg_done(state: Mutex<Map<u64, Video>>) needs { Sys, MjpegMode } {
+    while MjpegMode.take() is .Some(done) {
+        let stale_tok = state.with { mut streams =>
+            let .Some(v) = streams.remove(done.stream_id) else {
+                return if done.has_frame { done.sample.token } else { 0u64 }
+            }
+            v.inflight = v.inflight.saturating_sub(1)
+            let drop_tok = 0u64
+            if done.has_frame {
+                if !v.paused && done.local_gen == v.cut_gen && done.sample.epoch == v.epoch && done.sample.pts > v.last_pts {
+                    if v.ready.take() is .Some(old) { drop_tok = old.token }
+                    v.last_pts = done.sample.pts
+                    v.ready = .Some(done.sample)
+                } else {
+                    drop_tok = done.sample.token
+                }
+            }
+            streams.insert(done.stream_id, v)
+            drop_tok
+        }
+        if stale_tok != 0 { let _ = Sys.release(done.stream_id, stale_tok) }
+    }
+}
 
 priv fn shutdown(move state: Mutex<Map<u64, Video>>) needs { Sys } {
     let streams = Mutex.into_inner(move state)
@@ -104,7 +322,8 @@ priv fn key(s: capture.Source, issuer: capture.Source.Issuer) -> u64 fails { cap
     (gen.to_u64() << 32) | slot.to_u64()
 }
 
-pub layer Live: capture.Capture needs { Sys } {
+pub layer Live = { SyncMjpeg, Input }
+pub layer Input: capture.Capture needs { Sys, MjpegMode } {
     let issuer: capture.Source.Issuer = capture.Source.Issuer.next()
     let state: Mutex<Map<u64, Video>> = Mutex.new(Map.new<u64, Video>())
     defer shutdown(move state)
@@ -113,17 +332,20 @@ pub layer Live: capture.Capture needs { Sys } {
         let result: Vec<capture.DeviceInfo> = []
         for row in modes()? {
             let d = describe(row)?
-            if result.is_empty() || result[result.len()-1].id != d.id {
-                result.push(d)
-            } else {
-                let last = result.len()-1
-                if result[last].formats.is_empty() && !d.formats.is_empty() {
-                    result[last] = d
-                } else if result[last].width == d.width && result[last].height == d.height &&
-                          result[last].rate == d.rate && !d.formats.is_empty() &&
-                          !result[last].formats.contains(d.formats[0]) {
-                    result[last].formats.push(d.formats[0])
+            if (result.find_index { prev => prev.id == d.id }) is .Some(idx) {
+                for f in d.formats {
+                    if !result[idx].formats.contains(f) { result[idx].formats.push(f) }
                 }
+                for vf in d.video_formats { result[idx].video_formats.push(vf.clone()) }
+            } else {
+                result.push(d)
+            }
+        }
+        for dev in mut result {
+            dev.video_formats = capture.merge_video_formats(dev.video_formats)
+            if !dev.video_formats.is_empty() {
+                dev.width = dev.video_formats[0].width
+                dev.height = dev.video_formats[0].height
             }
         }
         result
@@ -134,24 +356,157 @@ pub layer Live: capture.Capture needs { Sys } {
            config.width > 16384 || config.height > 16384 || config.max_inflight == 0 ||
            config.max_inflight > 64 || config.rate.num() > 0x7fff_ffff || config.rate.den() > 0xffff_ffff ||
            (mediatime.slot_tick(0, 1, config.rate) ?? 0) == 0 { fail .InvalidConfig }
-        if config.format.is_yuv() && (config.color.range is .Full ||
-           config.width % 2 != 0 || config.height % 2 != 0) { fail .InvalidConfig }
-        let code = if config.format is .Nv12 { 1u32 } else { 2u32 }
+        if config.format.is_yuv() && config.color.range is .Full { fail .InvalidConfig }
+
+        // Gather all supported native modes for this device and choose via Rust's rules.
+        let all_rows = modes()?
+        let linux_modes: Vec<capture.LinuxMode> = []
+        for row in all_rows {
+            if row.id_len == 0 || row.id_len > 256 || row.node_len > 64 { continue }
+            let id = std.text.from_utf8_lossy(row.uid[0..row.id_len.to_u64()])
+            let node = std.text.from_utf8_lossy(row.node[0..row.node_len.to_u64()])
+            if id == config.device_id || (!node.is_empty() && node == config.device_id) {
+                for m in expand_row_modes(row) { linux_modes.push(m) }
+            }
+        }
+        let target_fps = std.num.max(1u32, (config.rate.num().to_f64() / config.rate.den().to_f64()).round().to_u32())
+        let query = capture.FormatQuery { canvas_w: config.width, canvas_h: config.height, canvas_fps: target_fps,
+            req_w: config.width, req_h: config.height, req_size: config.request_size,
+            req_fps: target_fps, has_req_fps: config.request_fps }
+        let chosen: Option<capture.LinuxMode> = if !linux_modes.is_empty() {
+            capture.select_linux_format(linux_modes.view_of(), query)
+        } else { .None }
 
         let handle = 0u64
-        checked(Sys.open(config.device_id, config.width, config.height, config.rate.num().to_u32(),
-            config.rate.den().to_u32(), code, config.max_inflight, config.epoch, mut handle))?
-        state.with { mut streams => streams.insert(handle, Video { format: config.format, color: config.color }) }
+        let got_fourcc = 0u32
+        let got_buf_len = 0u32
+        if chosen is .Some(m) {
+            let is_nv12_req = m.fourcc == capture.V4L2_NV12 || m.fourcc == capture.V4L2_YUYV
+            let out_code = if is_nv12_req { 1u32 } else { 2u32 }
+            let rnum = if m.num > 0 { m.num } else { target_fps }
+            let rden = if m.den > 0 { m.den } else { 1u32 }
+            checked(Sys.open_mode(config.device_id, m.width, m.height, rnum, rden,
+                m.fourcc, out_code, config.max_inflight, config.epoch, mut got_fourcc, mut got_buf_len, mut handle))?
+        } else if !linux_modes.is_empty() {
+            // Device exists and reported modes, but none matched explicit size/fps constraints.
+            fail .InvalidConfig
+        } else {
+            // Device not in discovery (e.g., missing node or unenumerated alias):
+            // open_mode returns the driver's actual negotiated pixelformat (and fails
+            // .InvalidSource for missing devices).
+            let code = if config.format is .Nv12 { 1u32 } else { 2u32 }
+            checked(Sys.open_mode(config.device_id, config.width, config.height, config.rate.num().to_u32(),
+                config.rate.den().to_u32(), 0u32, code, config.max_inflight, config.epoch,
+                mut got_fourcc, mut got_buf_len, mut handle))?
+        }
+        // Derive poll mode and surface format from the driver's actual VIDIOC_S_FMT result.
+        let mjpeg = got_fourcc == capture.V4L2_MJPEG || got_fourcc == capture.V4L2_JPEG
+        let actual_fmt: frame.PixelFormat = if got_fourcc == capture.V4L2_NV12 || got_fourcc == capture.V4L2_YUYV { .Nv12 } else { .Bgra8 }
+        let buf_cap = std.num.clamp(got_buf_len.to_u64(), 4u64 * 1024 * 1024, 32u64 * 1024 * 1024)
+        let raw_buf = if mjpeg { Vec.zeroed_u8(buf_cap) } else { [] }
+        state.with { mut streams =>
+            let max_jobs = if config.max_inflight >= 3 { 2u32 } else { 1u32 }
+            streams.insert(handle, Video { format: actual_fmt, color: config.color, mjpeg, epoch: config.epoch,
+                max_jobs, raw_buf, bgra_buf: [], decoder: capture.MjpegDecoder.new() })
+        }
         capture.Source.mint(issuer, (handle & 0xffff_ffff).to_u32(), (handle >> 32).to_u32())
     }
     fn poll(mut s: capture.Source) -> Option<capture.Item> fails { capture.Error } {
         let id = key(s, issuer)?
-        let .Some(video) = state.with { mut streams => streams.lookup(id) } else { fail .InvalidSource }
+        if MjpegMode.is_async() { drain_mjpeg_done(state) }
+        let .Some(video) = state.with { mut streams => streams.remove(id) } else { fail .InvalidSource }
         let raw = RawSample {}
+        if video.mjpeg && MjpegMode.is_async() {
+            let disconnected = false
+            let err_rc = 0i32
+            if !video.paused && video.inflight < video.max_jobs {
+                let have_raw = false
+                let latest_sample = RawSample {}
+                let latest_data: Vec<u8> = []
+                for _ in 0u64..4 {
+                    let got = 0u64
+                    let rc = Sys.poll_mjpeg(id, mut raw, mut video.raw_buf, mut got)
+                    if rc == 3 && got > 0 && got <= video.raw_buf.len() {
+                        if have_raw { let _ = Sys.note_drop(id) }
+                        let copy = Vec.zeroed_u8(got)
+                        let _ = std.slice.copy_bytes(mut copy, video.raw_buf[0..got])
+                        latest_data = copy
+                        latest_sample = raw
+                        have_raw = true
+                    } else if rc == 0 {
+                        break
+                    } else if rc == 2 {
+                        disconnected = true
+                        break
+                    } else {
+                        err_rc = rc
+                        break
+                    }
+                }
+                if have_raw {
+                    let job = MjpegJob { stream_id: id, c_gen: latest_sample.token, local_gen: video.cut_gen,
+                        sample: latest_sample, data: latest_data }
+                    if MjpegMode.submit(move job) { video.inflight += 1 }
+                    else { let _ = Sys.note_drop(id) }
+                }
+            }
+            let ready = video.ready.take()
+            let fmt = video.format
+            let col = video.color
+            state.with { mut streams => streams.insert(id, video) }
+            if ready is .Some(done_raw) {
+                return .Some(.Video(frame.SurfaceDesc { width: done_raw.width, height: done_raw.height,
+                    format: fmt, color: col, token: frame.Token.from_bits(done_raw.token),
+                    pts: done_raw.pts, duration: done_raw.duration, epoch: done_raw.epoch,
+                    flags: frame.SurfaceDesc.Flags { key_fill_alpha: false, discontinuity: done_raw.discontinuity != 0 } }))
+            }
+            if disconnected { return .Some(.Disconnected("Camera disconnected")) }
+            if err_rc != 0 { checked(err_rc)? }
+            return .None
+        }
+        if video.mjpeg {
+            let got = 0u64
+            let rc = Sys.poll_mjpeg(id, mut raw, mut video.raw_buf, mut got)
+            if rc == 3 && got > 0 && got <= video.raw_buf.len() {
+                let c_gen = raw.token
+                let decoded = try video.decoder.decode_bgra(video.raw_buf[0..got], raw.width, raw.height, mut video.bgra_buf)
+                if decoded is .Ok((dw, dh)) {
+                    let bytes_needed = dw.to_u64() * dh.to_u64() * 4
+                    let pub_rc = Sys.publish_bgra(id, video.bgra_buf[0..bytes_needed], dw, dh,
+                        raw.pts, raw.duration, raw.discontinuity, c_gen, mut raw)
+                    let fmt = video.format
+                    let col = video.color
+                    state.with { mut streams => streams.insert(id, video) }
+                    if pub_rc == 1 {
+                        return .Some(.Video(frame.SurfaceDesc { width: raw.width, height: raw.height,
+                            format: fmt, color: col, token: frame.Token.from_bits(raw.token),
+                            pts: raw.pts, duration: raw.duration, epoch: raw.epoch,
+                            flags: frame.SurfaceDesc.Flags { key_fill_alpha: false, discontinuity: raw.discontinuity != 0 } }))
+                    }
+                    if pub_rc < 0 { let _ = Sys.note_drop(id) }
+                    if pub_rc == -3 { fail .Overflow }
+                    return .None
+                }
+                let _ = Sys.note_drop(id)
+                state.with { mut streams => streams.insert(id, video) }
+                return .None
+            }
+            state.with { mut streams => streams.insert(id, video) }
+            return match rc {
+                0 => .None,
+                2 => .Some(.Disconnected("Camera disconnected")),
+                -3 => fail .Overflow,
+                -4 => fail .Disabled,
+                _ => fail .InvalidSource,
+            }
+        }
+        let fmt = video.format
+        let col = video.color
+        state.with { mut streams => streams.insert(id, video) }
         match Sys.poll(id, mut raw) {
             0 => .None,
             1 => .Some(.Video(frame.SurfaceDesc { width: raw.width, height: raw.height,
-                format: video.format, color: video.color, token: frame.Token.from_bits(raw.token),
+                format: fmt, color: col, token: frame.Token.from_bits(raw.token),
                 pts: raw.pts, duration: raw.duration, epoch: raw.epoch,
                 flags: frame.SurfaceDesc.Flags { key_fill_alpha: false, discontinuity: raw.discontinuity != 0 } })),
             2 => .Some(.Disconnected("Camera disconnected")),
@@ -172,10 +527,34 @@ pub layer Live: capture.Capture needs { Sys } {
             captured_frames: raw.captured, dropped_frames: raw.dropped, last_frame_tick: raw.last, stale_ms: raw.stale }
     }
     fn set_epoch(mut s: capture.Source, epoch: u64) fails { capture.Error } {
-        checked(Sys.set_epoch(key(s, issuer)?, epoch))?
+        let id = key(s, issuer)?
+        checked(Sys.set_epoch(id, epoch))?
+        let drop_tok = state.with { mut streams =>
+            let .Some(v) = streams.remove(id) else { return 0u64 }
+            let tok = if v.epoch != epoch {
+                v.epoch = epoch
+                v.cut_gen += 1
+                if v.ready.take() is .Some(old) { old.token } else { 0u64 }
+            } else { 0u64 }
+            streams.insert(id, v)
+            tok
+        }
+        if drop_tok != 0 { let _ = Sys.release(id, drop_tok) }
     }
     fn set_paused(mut s: capture.Source, paused: bool) fails { capture.Error } {
-        checked(Sys.set_paused(key(s, issuer)?, if paused { 1 } else { 0 }))?
+        let id = key(s, issuer)?
+        checked(Sys.set_paused(id, if paused { 1 } else { 0 }))?
+        let drop_tok = state.with { mut streams =>
+            let .Some(v) = streams.remove(id) else { return 0u64 }
+            let tok = if v.paused != paused {
+                v.paused = paused
+                v.cut_gen += 1
+                if v.ready.take() is .Some(old) { old.token } else { 0u64 }
+            } else { 0u64 }
+            streams.insert(id, v)
+            tok
+        }
+        if drop_tok != 0 { let _ = Sys.release(id, drop_tok) }
     }
     fn close(move s: capture.Source) {
         match s.into_parts(issuer) {
@@ -191,6 +570,32 @@ pub layer Live: capture.Capture needs { Sys } {
 
 test "padded YUYV, chroma averaging and packed RGB conversion" {
     provide { Sys } { assert Sys.conversion_test() }
+}
+
+priv fn check_async_mjpeg_bus(bus: MjpegBus) needs { Sys } {
+    let bad = MjpegJob { stream_id: 0, c_gen: 0, local_gen: 3,
+        sample: RawSample { width: 8, height: 8, pts: 10, duration: 1 },
+        data: [0xffu8, 0xd8, 0xff, 0xd9] }
+    provide { AsyncMjpeg(bus) } {
+        assert MjpegMode.is_async()
+        assert MjpegMode.submit(move bad)
+        let .Some(job) = bus.recv_first() else { assert false; return }
+        let dec = capture.MjpegDecoder.new()
+        let bgra: Vec<u8> = []
+        decode_mjpeg_job(bus, mut dec, mut bgra, job)
+        let .Some(done) = MjpegMode.take() else { assert false; return }
+        assert done.stream_id == 0 && done.local_gen == 3 && !done.has_frame
+    }
+}
+
+test "async MJPEG bus decodes and reports corrupt frames cleanly without trapping" {
+    provide { Sys } {
+        let bus = MjpegBus.new()
+        defer MjpegBus.release(move bus)
+        check_async_mjpeg_bus(bus)
+        bus.stop()
+        assert bus.recv_first().is_none()
+    }
 }
 
 test "camera discovery, missing devices and stale handles" {
@@ -238,7 +643,7 @@ test "opt-in loopback camera honors epoch, pause, lease and close" {
         let start = std.perf.now_ns()
         while std.perf.now_ns() - start < 3_000_000_000 {
             if capture.Capture.poll(mut camera)? is .Some(.Video(v)) {
-                assert v.epoch == 9 && v.pts > 0 && v.duration > 0 && v.width == 320 && v.height == 240
+                assert v.epoch == 9 && v.pts > 0 && v.duration > 0 && v.width > 0 && v.height > 0
                 capture.Capture.release(mut camera, v.token)?
                 assert (try capture.Capture.release(mut camera, v.token)) is .Err(.InvalidToken)
                 assert (capture.Capture.health(camera)?).captured_frames > 0

@@ -25,8 +25,9 @@ enum { CA_OK = 0, CA_STALE = -1, CA_DEVICE = -2, CA_DISABLED = -3, CA_INVALID = 
 enum { CA_BUNDLE_CACHE_MAX = 256, CA_MAX_SCAN_PIDS = 4096 };
 
 typedef struct {
-    uint32_t channels, rate, transport, input, preferred, hfp, pid, playing;
-    char uid[512], name[512], bundle_id[512];
+    uint32_t channels, rate, transport, input, preferred, hfp, pid, playing, rate_count;
+    uint32_t rates[16];
+    char uid[512], name[512], bundle_id[512], model[256], manufacturer[256], channel_names[1024];
 } Device;
 
 static NSString *const ISOCAST_APP_BUNDLE = @"dev.isocast.app";

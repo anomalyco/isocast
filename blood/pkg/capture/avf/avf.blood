@@ -4,8 +4,19 @@ namespace capture.avf
 @repr(C)
 pub struct RawDevice {
     pub width: u32 = 0, pub height: u32 = 0, pub num: u32 = 0, pub den: u32 = 0,
-    pub flags: u32 = 0, pub id_len: u32 = 0, pub name_len: u32 = 0,
+    pub flags: u32 = 0, pub kind: u32 = 0, pub id_len: u32 = 0, pub name_len: u32 = 0,
+    pub model_len: u32 = 0, pub mfg_len: u32 = 0,
     pub uid: [u8; 512] = [0u8; 512], pub name: [u8; 512] = [0u8; 512],
+    pub model: [u8; 256] = [0u8; 256], pub mfg: [u8; 256] = [0u8; 256],
+}
+
+@repr(C)
+@derive(Copy)
+pub struct RawFormat {
+    pub format_index: u32 = 0, pub width: u32 = 0, pub height: u32 = 0, pub fourcc: u32 = 0,
+    pub min_fps: f64 = 0.0, pub max_fps: f64 = 0.0,
+    pub min_dur_val: i64 = 0, pub max_dur_val: i64 = 0,
+    pub min_dur_scale: i32 = 0, pub max_dur_scale: i32 = 0,
 }
 
 @repr(C)
@@ -26,8 +37,11 @@ pub shareable extern service Sys {
     fn permission_status() -> u32 = "blood_avf_permission_status"
     fn request_permission() -> i32 = "blood_avf_request_permission"
     fn list_devices(mut rows: [RawDevice]) -> i32 = "blood_avf_list_devices"
+    fn list_formats(device: [u8], mut rows: [RawFormat]) -> i32 = "blood_avf_list_formats"
     fn open(device: [u8], width: u32, height: u32, num: u32, den: u32, fourcc: u32,
             capacity: u16, epoch: u64, mut key: u64) -> i32 = "blood_avf_open"
+    fn open_format(device: [u8], format_index: i32, dur_val: i64, dur_scale: i32, fourcc: u32,
+                   capacity: u16, epoch: u64, mut key: u64) -> i32 = "blood_avf_open_format"
     fn poll(key: u64, mut sample: RawSample) -> i32 = "blood_avf_poll"
     fn release(key: u64, token: u64) -> i32 = "blood_avf_release"
     fn health(key: u64, mut out: RawHealth) -> i32 = "blood_avf_health"
@@ -53,6 +67,13 @@ priv fn checked(rc: i32) fails { capture.Error } {
     }
 }
 
+priv fn kind_name(code: u32) -> str {
+    match code {
+        1 => "built_in", 2 => "external", 3 => "continuity",
+        4 => "desk_view", 5 => "device_screen", 6 => "virtual", _ => "other",
+    }
+}
+
 priv fn devices() -> Vec<RawDevice> needs { Sys } fails { capture.Error } {
     let rows = Vec.filled(64, RawDevice {})
     loop {
@@ -68,14 +89,44 @@ priv fn devices() -> Vec<RawDevice> needs { Sys } fails { capture.Error } {
     }
 }
 
-priv fn describe(d: RawDevice) -> capture.DeviceInfo fails { capture.Error } {
-    if d.id_len == 0 || d.id_len > 512 || d.name_len > 512 { fail .InvalidConfig }
+priv fn formats_for(uid: str) -> Vec<RawFormat> needs { Sys } fails { capture.Error } {
+    let rows = Vec.filled(256, RawFormat {})
+    loop {
+        let n = Sys.list_formats(uid, mut rows)
+        if n == -3 && rows.len() < 8192 {
+            rows = Vec.filled(rows.len() * 2, RawFormat {})
+            continue
+        }
+        if n < 0 { checked(n)? }
+        if n.to_u64() > rows.len() { fail .Overflow }
+        rows.truncate(n.to_u64())
+        return rows
+    }
+}
+
+priv fn describe(d: RawDevice, raw_formats: Vec<RawFormat>) -> capture.DeviceInfo fails { capture.Error } {
+    if d.id_len == 0 || d.id_len > 512 || d.name_len > 512 || d.model_len > 256 || d.mfg_len > 256 {
+        fail .InvalidConfig
+    }
     let id = std.text.from_utf8_lossy(d.uid[0..d.id_len.to_u64()])
     let name = if d.name_len == 0 { id.clone() } else { std.text.from_utf8_lossy(d.name[0..d.name_len.to_u64()]) }
+    let model = std.text.from_utf8_lossy(d.model[0..d.model_len.to_u64()])
+    let manufacturer = std.text.from_utf8_lossy(d.mfg[0..d.mfg_len.to_u64()])
     let rate = mediatime.Rate.new(d.num.to_u64(), d.den.to_u64()) catch { _ => fail .InvalidConfig }
-    capture.DeviceInfo { id, name, kind: .Camera, width: d.width, height: d.height, rate,
+    let vfs: Vec<capture.VideoFormat> = []
+    for rf in raw_formats {
+        vfs.push(capture.VideoFormat {
+            width: rf.width, height: rf.height, pixel_format: capture.fourcc_be_name(rf.fourcc),
+            frame_rate_ranges: [capture.FrameRateRange { min: rf.min_fps, max: rf.max_fps }],
+        })
+    }
+    capture.DeviceInfo {
+        id, name, kind: .Camera, width: d.width, height: d.height, rate,
         formats: [.Nv12, .Bgra8], is_default: (d.flags & 1) != 0, is_network: false, is_hdr: false,
-        is_bluetooth_hfp: false, channels: 0, sample_rate: 0 }
+        is_bluetooth_hfp: false, channels: 0, sample_rate: 0,
+        model, manufacturer, camera_kind: kind_name(d.kind),
+        suspended: (d.flags & 2) != 0, video_formats: capture.merge_video_formats(vfs),
+    }
 }
 
 @derive(Copy)
@@ -98,7 +149,12 @@ pub layer Live: capture.Capture needs { Sys } {
 
     fn list_devices() -> Vec<capture.DeviceInfo> fails { capture.Error } {
         let result: Vec<capture.DeviceInfo> = []
-        for row in devices()? { result.push(describe(row)?) }
+        for row in devices()? {
+            if row.id_len == 0 || row.id_len > 512 { fail .InvalidConfig }
+            let id = std.text.from_utf8_lossy(row.uid[0..row.id_len.to_u64()])
+            let fmts = if (row.flags & 4) != 0 { [] } else { formats_for(id) ?? [] }
+            result.push(describe(row, fmts)?)
+        }
         result
     }
     fn open(config: capture.Config) -> capture.Source fails { capture.Error } {
@@ -107,13 +163,49 @@ pub layer Live: capture.Capture needs { Sys } {
            config.width > 32768 || config.height > 32768 || config.max_inflight == 0 ||
            config.max_inflight > 64 || config.rate.num() > 0x7fff_ffff || config.rate.den() > 0xffff_ffff ||
            (mediatime.slot_tick(0, 1, config.rate) ?? 0) == 0 { fail .InvalidConfig }
-        if config.format.is_yuv() && (config.color.range is .Full ||
-           config.width % 2 != 0 || config.height % 2 != 0) { fail .InvalidConfig }
+        if config.format.is_yuv() && config.color.range is .Full { fail .InvalidConfig }
+        if config.format.is_yuv() && config.request_size && (config.width % 2 != 0 || config.height % 2 != 0) {
+            fail .InvalidConfig
+        }
         let code = frame.iosurface.fourcc_for(config.format, config.color.range) catch { _ => fail .InvalidConfig }
 
+        // Check whether this device is a muxed iPhone/iPad screen (no format table).
+        let is_screen = false
+        let found = false
+        for row in devices()? {
+            if row.id_len == 0 || row.id_len > 512 { continue }
+            let uid = std.text.from_utf8_lossy(row.uid[0..row.id_len.to_u64()])
+            if uid == config.device_id {
+                found = true
+                is_screen = (row.flags & 4) != 0
+                break
+            }
+        }
+        if !found { fail .InvalidSource }
+
         let handle = 0u64
-        checked(Sys.open(config.device_id, config.width, config.height, config.rate.num().to_u32(),
-            config.rate.den().to_u32(), code, config.max_inflight, config.epoch, mut handle))?
+        if is_screen {
+            checked(Sys.open_format(config.device_id, -1, config.rate.den().to_i64(),
+                config.rate.num().to_i32(), code, config.max_inflight, config.epoch, mut handle))?
+        } else {
+            let raw_fmts = formats_for(config.device_id)?
+            let candidates: Vec<capture.MacFormat> = []
+            for rf in raw_fmts {
+                candidates.push(capture.MacFormat {
+                    format_index: rf.format_index, width: rf.width, height: rf.height, fourcc: rf.fourcc,
+                    min_fps: rf.min_fps, max_fps: rf.max_fps,
+                    min_dur_val: rf.min_dur_val, min_dur_scale: rf.min_dur_scale,
+                    max_dur_val: rf.max_dur_val, max_dur_scale: rf.max_dur_scale,
+                })
+            }
+            let target_fps = std.num.max(1u32, (config.rate.num().to_f64() / config.rate.den().to_f64()).round().to_u32())
+            let query = capture.FormatQuery { canvas_w: config.width, canvas_h: config.height, canvas_fps: target_fps,
+                req_w: config.width, req_h: config.height, req_size: config.request_size,
+                req_fps: target_fps, has_req_fps: config.request_fps }
+            let .Some(choice) = capture.select_macos_format(candidates.view_of(), query) else { fail .InvalidConfig }
+            checked(Sys.open_format(config.device_id, choice.format_index.to_i32(),
+                choice.dur_val, choice.dur_scale, code, config.max_inflight, config.epoch, mut handle))?
+        }
         state.with { mut streams => streams.insert(handle, Video { format: config.format, color: config.color }) }
         capture.Source.mint(issuer, (handle & 0xffff_ffff).to_u32(), (handle >> 32).to_u32())
     }
@@ -161,7 +253,17 @@ pub layer Live: capture.Capture needs { Sys } {
 }
 
 @target(os: "macos")
-test "avf discovery is passive and rejects invalid capture handles" {
+test "avf discovery is passive, preserves device_screen and metadata, and rejects invalid handles" {
+    let raw = RawDevice { width: 0, height: 0, num: 60, den: 1, flags: 4, kind: 5 }
+    raw.id_len = std.slice.copy_bytes(mut raw.uid, "ios-usb-001").to_u32()
+    raw.name_len = std.slice.copy_bytes(mut raw.name, "Demo iPhone").to_u32()
+    raw.model_len = std.slice.copy_bytes(mut raw.model, "iPhone16,1").to_u32()
+    raw.mfg_len = std.slice.copy_bytes(mut raw.mfg, "Apple Inc.").to_u32()
+    let info = describe(raw, [])?
+    assert info.id == "ios-usb-001" && info.name == "Demo iPhone"
+    assert info.model == "iPhone16,1" && info.manufacturer == "Apple Inc."
+    assert info.camera_kind == "device_screen" && info.video_formats.is_empty()
+
     provide { Sys, Live } {
         let status = permission_status()
         assert status is .Authorized | .Denied | .NotDetermined | .Restricted

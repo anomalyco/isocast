@@ -6,14 +6,17 @@ namespace isocastd_core
 priv struct VideoInput {
     id: str, kind: capture.Kind, device: str, title: str, display: str = "", width: u32, height: u32,
     fps: u32, cursor: bool, ten_bit: bool = false, hidden: Vec<str>,
+    request_size: bool = false, request_fps: bool = false,
+    device_name: str = "", device_model: str = "",
 }
 
 priv linear struct VideoFeed {
     filters: VideoFilters = VideoFilters {}, oversized: bool = false,
     spec: VideoInput, stream: Option<capture.Source> = .None, last: Option<frame.SurfaceDesc> = .None,
-    bound_owner: str = "", bound_app: str = "", resolved_device: str = "",
+    bound_owner: str = "", bound_app: str = "", resolved_device: str = "", bound_device: str = "",
     bound_apps: Vec<RunningApp> = [], bound_excluded: Vec<str> = [],
     bound_display: str = "", bound_w: u32 = 0, bound_h: u32 = 0, app_snap_seq: u64 = 0,
+    reported_w: u32 = 0, reported_h: u32 = 0, last_warn: str = "",
     hidden_since: Option<u64> = .None, unload: bool = false, iso: bool = false,
     check_at: u64 = 0, opened: u64 = 0, retry: u64 = 0, state: u32 = 0, reported: u32 = 0,
 }
@@ -58,9 +61,13 @@ priv fn video_inputs(setup: isocast.proto.Setup, scripted: bool) -> Vec<VideoInp
         let hidden = if kind is .Display {
             [isocast.proto.text(app, "id", "") for app in isocast.proto.items(src.hidden_apps)]
         } else { [] }
+        let req_size = !isocast.proto.get(row, "width").is_null() && !isocast.proto.get(row, "height").is_null()
+        let req_fps = !isocast.proto.get(row, "fps").is_null()
         let spec = VideoInput { id: src.id.clone(), device, kind, title: isocast.proto.text(row, "title", ""),
             display, width: src.width, height: src.height, fps: src.fps,
-            cursor: isocast.proto.flag(row, "cursor", true), ten_bit, hidden }
+            cursor: isocast.proto.flag(row, "cursor", true), ten_bit, hidden,
+            request_size: req_size, request_fps: req_fps,
+            device_name: isocast.proto.text(row, "device_name", ""), device_model: isocast.proto.text(row, "device_model", "") }
         if used { result.push(spec) } else { sleeping.push(spec) }
     }
     for spec in sleeping { result.push(spec.clone()) }
@@ -71,6 +78,7 @@ priv fn stop_feed(mut f: VideoFeed) needs { capture.Capture } {
     f.bound_owner = ""
     f.bound_app = ""
     f.resolved_device = ""
+    f.bound_device = ""
     f.bound_apps = []
     f.bound_excluded = []
     f.bound_display = ""
@@ -113,6 +121,9 @@ priv fn reconcile_video(mut feeds: Vec<VideoFeed>, wanted: Vec<VideoInput>) need
         if (wanted.find_index { v => v == f.spec } ?? limit) >= limit {
             stop_feed(mut f)
             f.spec.id = ""
+            f.reported_w = 0
+            f.reported_h = 0
+            f.last_warn = ""
         }
     }
     for spec in wanted[0..limit] {
@@ -129,6 +140,9 @@ priv fn reconcile_video(mut feeds: Vec<VideoFeed>, wanted: Vec<VideoInput>) need
             feeds[free].retry = 0
             feeds[free].state = 0
             feeds[free].reported = 0
+            feeds[free].reported_w = 0
+            feeds[free].reported_h = 0
+            feeds[free].last_warn = ""
         } else if feeds.len() < 16 {
             let f = VideoFeed { spec: spec.clone() }
             feeds.push_linear(move f)
@@ -136,25 +150,35 @@ priv fn reconcile_video(mut feeds: Vec<VideoFeed>, wanted: Vec<VideoInput>) need
     }
 }
 
-priv fn resolve_video(spec: VideoInput, os: str) -> str needs { Host, std.sys.Fs } {
+priv fn resolve_video_with(spec: VideoInput, os: str, setup: isocast.proto.Setup, claimed: [str]) -> (str, Option<str>)
+    needs { Host, std.sys.Fs } {
     let key = spec.device
     if os == "linux" && !(spec.kind is .Camera) {
         let num: Option<u32> = try std.num.parse_u32(key)
-        if !key.is_empty() && num.is_some() { return key.clone() }
-        return if spec.kind is .Window { "portal:window:${spec.id}" } else { "portal:display:${if key.is_empty() { "main" } else { key.clone() }}" }
+        if !key.is_empty() && num.is_some() { return (key.clone(), .None) }
+        return (if spec.kind is .Window { "portal:window:${spec.id}" } else { "portal:display:${if key.is_empty() { "main" } else { key.clone() }}" }, .None)
     }
     if spec.kind is .Window {
-        let win = resolve_window_feed(spec, [], os) ?? return ""
-        return win.device
+        let win = resolve_window_feed(spec, [], os) ?? return ("", .None)
+        return (win.device, .None)
     }
     let camera = spec.kind is .Camera
     let devices = discover(os, camera, false, !camera)
+    if camera {
+        let idents = identities_from_group(devices, "cameras")
+        let cam_key = canonical_camera_query(os, key, idents.view_of())
+        match resolve_device(.Camera, DeviceQuery { source_id: spec.id.clone(), query: cam_key, saved_name: spec.device_name.clone(), saved_model: spec.device_model.clone() }, idents.view_of(), setup, claimed) {
+            .Matched { device_id, warning } => return (device_id, warning),
+            .Error(msg) => return ("", .Some(msg)),
+            .Passthrough => {},
+        }
+    }
     let found = init_device(devices, if camera { "cameras" } else { "displays" }, key) ?? ""
     // Let WGC resolve case-folded Rust 0.0.19 DISPLAYCONFIG paths and legacy \\.\DISPLAYn IDs.
     if found.is_empty() && !camera && os == "windows" && (key.starts_with("\\\\?\\") || key.starts_with("\\\\.\\")) {
-        return key.clone()
+        return (key.clone(), .None)
     }
-    found
+    (found, .None)
 }
 
 priv fn start_feed_format(mut f: VideoFeed, device: str, excluded: Vec<str>, expected_owner: str, expected_pid: u32,
@@ -165,7 +189,8 @@ priv fn start_feed_format(mut f: VideoFeed, device: str, excluded: Vec<str>, exp
     let config = capture.Config { device_id: device.clone(), kind: spec.kind.clone(), width: spec.width,
         height: spec.height, rate, format, color: frame.ColorInfo.bt709(), epoch,
         excluded_app_ids: excluded.clone(), expected_owner: expected_owner.clone(),
-        expected_pid, show_cursor: spec.cursor }
+        expected_pid, show_cursor: spec.cursor,
+        request_size: spec.request_size, request_fps: spec.request_fps }
     let s = capture.Capture.open(config)?
     f.resolved_device = device.clone()
     if std.mem.replace(mut f.stream, .Some(move s)) is .Some(old) { capture.Capture.close(move old) }
@@ -293,6 +318,12 @@ priv fn park_camera(mut f: VideoFeed, setup: isocast.proto.Setup, d: Demand, now
 priv fn pull_video(b: Bridge, mut feeds: Vec<VideoFeed>, os: str, setup: isocast.proto.Setup, d: Demand, now: u64,
     live_hidden: Vec<isocast.proto.HiddenApp>)
     needs { capture.Capture, Host, std.sys.Fs, Codecs, reactor.Reactor } {
+    let bound_cams: Vec<(str, str, str)> = []
+    for f in feeds {
+        if !f.spec.id.is_empty() && f.spec.kind is .Camera && !f.bound_device.is_empty() {
+            bound_cams.push((f.spec.id.clone(), f.spec.device.clone(), f.bound_device.clone()))
+        }
+    }
     for f in mut feeds {
         if f.spec.id.is_empty() { continue }
         if park_camera(mut f, setup, d, now) {
@@ -326,12 +357,31 @@ priv fn pull_video(b: Bridge, mut feeds: Vec<VideoFeed>, os: str, setup: isocast
                         }
                     } else { f.state = 3 }
                 } else {
-                    let device = resolve_video(f.spec, os)
+                    let claimed: Vec<str> = []
+                    if f.spec.kind is .Camera {
+                        for (oid, oq, odev) in bound_cams {
+                            if oid != f.spec.id && oq != f.spec.device && !claimed.contains(odev) {
+                                claimed.push(odev.clone())
+                            }
+                        }
+                    }
+                    let (device, warn) = resolve_video_with(f.spec, os, setup, claimed.view_of())
                     let excluded = f.spec.hidden.clone()
                     match try start_feed_format(mut f, device, excluded, "", 0, epoch, fmt) {
-                        .Ok(_) => { f.opened = now; f.check_at = now+mediatime.TICKS_PER_SEC/2 },
+                        .Ok(_) => {
+                            f.bound_device = device.clone()
+                            f.last_warn = ""
+                            if f.spec.kind is .Camera { bound_cams.push((f.spec.id.clone(), f.spec.device.clone(), device)) }
+                            f.opened = now
+                            f.check_at = now+mediatime.TICKS_PER_SEC/2
+                            if warn is .Some(w) { warning_notice(b, "${f.spec.id}: $w") }
+                        },
                         .Err(e) => {
                             f.state = if (e is .Disabled) && os == "linux" && device.starts_with("portal:") { NEEDS_PICK } else { 3u32 }
+                            if warn is .Some(w) && w != f.last_warn {
+                                f.last_warn = w.clone()
+                                warning_notice(b, "${f.spec.id}: $w")
+                            }
                         },
                     }
                 }

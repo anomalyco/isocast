@@ -17,7 +17,7 @@ priv struct Server {
     previous_abnormal: Vec<std.json.Value> = [], interrupted_streams: Vec<std.json.Value> = [],
     pick: Option<isocast.proto.Request> = .None,
     accounts: Accounts = Accounts {}, auto_srt: bool = false,
-    inputs: Vec<(str, u32)> = [], exclusions: Vec<(str, str)> = [],
+    inputs: Vec<(str, u32)> = [], source_sizes: std.BTreeMap<str, (u32, u32)> = std.BTreeMap.new<str, (u32, u32)>(), source_sigs: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>(), exclusions: Vec<(str, str)> = [],
     vst_bypassed: bool = false, dirty: bool = false, setup_retry: u64 = 0, progress_at: u64 = 0, idle_until: u64 = 0,
     dns: BrowserDns = BrowserDns {},
     page_files: Vec<BrowserFile> = [], page_files_dirty: bool = false,
@@ -164,6 +164,7 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
                 s.plan.roots_dirty = true
                 cache_volume(mut s.net, s.ctl.setup.recording.folder)
                 if !s.key.expose().is_empty() && !s.ctl.keys.contains("main") { s.ctl.keys.push("main") }
+                prune_source_sizes(mut s.source_sizes, mut s.source_sigs, s.ctl.setup)
                 prune_hotkey_holds(mut s)
                 refresh_hotkeys(mut s, false)
             },
@@ -197,6 +198,7 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
                     for mf in missing_plugin_filters(s.ctl.setup, s.extensions, s.plugin_issues) {
                         let _ = isocast.proto.push_manifest_warning(mut current.manifest, missing_filter_warning(mf))
                     }
+                    apply_manifest_iso_sizes(mut current.manifest, s.ctl.setup, s.ctl.snapshot.devices, s.source_sizes, s.cfg.os)
                     first_manifest = current.manifest.clone()
                     s.ctl.session = .Some(current)
                 }
@@ -245,6 +247,7 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
                         for mf in missing_plugin_filters(s.ctl.setup, s.extensions, s.plugin_issues) {
                             let _ = isocast.proto.push_manifest_warning(mut next_plan.manifest, missing_filter_warning(mf))
                         }
+                        copy_manifest_iso_sizes(mut next_plan.manifest, session.manifest)
                         next_manifest = next_plan.manifest.clone()
                         session.next = .Some(next_plan)
                     }
@@ -536,6 +539,27 @@ priv fn message(mut s: Server, msg: Notice)
         .WebLoss { bytes, len, epoch, from, until } => web_loss(mut s, std.text.from_utf8_lossy(bytes[0..len]), epoch, from, until),
         .Page { bytes, len, epoch, data, size } => page_message(mut s, std.text.from_utf8_lossy(bytes[0..len]), epoch, data[0..size]),
         .Input { bytes, len, state } => input_state(mut s, std.text.from_utf8_lossy(bytes[0..len]), state),
+        .SourceSize { bytes, len, width, height } => {
+            let sid = std.text.from_utf8_lossy(bytes[0..len])
+            if !sid.is_empty() && width > 0 && height > 0 {
+                // Live capture size only; active take manifests come strictly from .TakeSizes.
+                note_server_source_size(mut s, sid, width, height)
+            }
+        },
+        .TakeSizes { take, sizes } => {
+            if s.ctl.session.take() is .Some(current) {
+                if current.manifest.take_index == take && apply_take_manifest_sizes(mut current.manifest, sizes) {
+                    s.dirty = true
+                }
+                if current.next.take() is .Some(next_plan) {
+                    if next_plan.manifest.take_index == take {
+                        let _ = apply_take_manifest_sizes(mut next_plan.manifest, sizes)
+                    }
+                    current.next = .Some(next_plan)
+                }
+                s.ctl.session = .Some(current)
+            }
+        },
         .PictureWarning { bytes, len } => {
             let text = std.text.from_utf8_lossy(bytes[0..len])
             if s.demand.record && s.ctl.session.take() is .Some(current) {
@@ -1224,6 +1248,9 @@ priv fn dispatch_request(
             let params = isocast.proto.merge_patch(req.params, isocast.proto.object([("patch", .Null), ("setup", .Null)]))
             req.params = assigned(params, "setup", clean)
         }
+    }
+    if req.method == "apply" || req.method == "apply_checked" {
+        req.params = enrich_apply_params(s.ctl.setup.raw, req.params, s.cfg.os)
     }
     // A session boundary is transactional: a rejected project or split must
     // leave the previous take usable, including its command waiters.

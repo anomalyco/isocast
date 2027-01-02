@@ -132,8 +132,9 @@ static OSStatus io(AudioObjectID device, const AudioTimeStamp *now, const AudioB
 }
 
 typedef struct {
-    uint32_t channels, rate, transport, input, preferred, hfp, pid, playing;
-    char uid[512], name[512], bundle_id[512];
+    uint32_t channels, rate, transport, input, preferred, hfp, pid, playing, rate_count;
+    uint32_t rates[16];
+    char uid[512], name[512], bundle_id[512], model[256], manufacturer[256], channel_names[1024];
 } Device;
 
 static bool get(AudioObjectID id, UInt32 key, UInt32 scope, void *dst, UInt32 size) {
@@ -153,16 +154,85 @@ static AudioObjectID *ids(AudioObjectID id, UInt32 key, UInt32 scope, size_t *co
     return v;
 }
 
-static bool text(AudioObjectID id, UInt32 key, char *dst) {
+static bool text_cap(AudioObjectID id, UInt32 key, UInt32 scope, UInt32 elem, char *dst, size_t cap) {
+    AudioObjectPropertyAddress a = {key, scope, elem};
     CFStringRef s = NULL;
-    if (!get(id, key, kAudioObjectPropertyScopeGlobal, &s, sizeof(s)) || !s) return false;
-    bool ok = CFStringGetCString(s, dst, 512, kCFStringEncodingUTF8);
+    UInt32 n = sizeof(s);
+    if (AudioObjectGetPropertyData(id, &a, 0, NULL, &n, &s) || n != sizeof(s) || !s) return false;
+    bool ok = CFStringGetCString(s, dst, (CFIndex)cap, kCFStringEncodingUTF8);
+    if (!ok && cap > 0) dst[0] = 0;
     CFRelease(s);
     return ok;
 }
 
 static uint32_t valid_rate_u32(double r) {
     return (r >= 1.0 && r <= 1000000.0) ? (uint32_t)(r + 0.5) : 0u;
+}
+
+static bool text(AudioObjectID id, UInt32 key, char *dst) {
+    return text_cap(id, key, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain, dst, 512);
+}
+
+static void add_rate(Device *d, uint32_t r) {
+    if (!r || r > 1000000) return;
+    for (uint32_t i = 0; i < d->rate_count; ++i) if (d->rates[i] == r) return;
+    if (d->rate_count < 16) d->rates[d->rate_count++] = r;
+}
+
+static void fill_rates(AudioObjectID id, Device *d) {
+    AudioObjectPropertyAddress a = {kAudioDevicePropertyAvailableNominalSampleRates,
+                                    kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    UInt32 bytes = 0;
+    if (!AudioObjectGetPropertyDataSize(id, &a, 0, NULL, &bytes) && bytes && bytes <= 65536) {
+        AudioValueRange *ranges = malloc(bytes);
+        if (ranges) {
+            if (!AudioObjectGetPropertyData(id, &a, 0, NULL, &bytes, ranges)) {
+                size_t count = bytes / sizeof(AudioValueRange);
+                for (size_t i = 0; i < count; ++i) {
+                    if (ranges[i].mMinimum >= 1.0 && ranges[i].mMinimum <= 1000000.0)
+                        add_rate(d, (uint32_t)(ranges[i].mMinimum + 0.5));
+                    if (ranges[i].mMaximum >= 1.0 && ranges[i].mMaximum <= 1000000.0)
+                        add_rate(d, (uint32_t)(ranges[i].mMaximum + 0.5));
+                }
+            }
+            free(ranges);
+        }
+    }
+    if (!d->rate_count && d->rate) add_rate(d, d->rate);
+    for (uint32_t i = 0; i < d->rate_count; ++i) {
+        for (uint32_t j = i + 1; j < d->rate_count; ++j) {
+            if (d->rates[j] < d->rates[i]) {
+                uint32_t t = d->rates[i]; d->rates[i] = d->rates[j]; d->rates[j] = t;
+            }
+        }
+    }
+}
+
+static void fill_channel_names(AudioObjectID id, Device *d) {
+    uint32_t limit = d->channels < 32 ? d->channels : 32;
+    char names[32][64];
+    bool any = false;
+    for (uint32_t ch = 0; ch < limit; ++ch) {
+        names[ch][0] = 0;
+        if (text_cap(id, kAudioObjectPropertyElementName, kAudioObjectPropertyScopeInput, ch + 1, names[ch], sizeof(names[ch]))) {
+            for (const char *p = names[ch]; *p; ++p) {
+                if (*p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') { any = true; break; }
+            }
+        }
+    }
+    if (!any) return;
+    size_t pos = 0;
+    for (uint32_t ch = 0; ch < limit; ++ch) {
+        if (ch && pos + 1 < sizeof(d->channel_names)) d->channel_names[pos++] = '\n';
+        const char *s = names[ch];
+        while (*s == ' ' || *s == '\t') ++s;
+        size_t len = strlen(s);
+        while (len && (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == '\r' || s[len - 1] == '\n')) --len;
+        for (size_t k = 0; k < len && pos + 1 < sizeof(d->channel_names); ++k) {
+            d->channel_names[pos++] = (s[k] == '\n' || s[k] == '\r') ? ' ' : s[k];
+        }
+    }
+    d->channel_names[pos] = 0;
 }
 
 static bool describe(AudioObjectID id, bool input, Device *d, bool require_float,
@@ -205,6 +275,10 @@ static bool describe(AudioObjectID id, bool input, Device *d, bool require_float
     get(id, kAudioDevicePropertyTransportType, global, &d->transport, sizeof(d->transport));
     d->hfp = (d->transport == kAudioDeviceTransportTypeBluetooth ||
               d->transport == kAudioDeviceTransportTypeBluetoothLE) && d->rate <= 16000;
+    text_cap(id, kAudioDevicePropertyModelUID, global, kAudioObjectPropertyElementMain, d->model, sizeof(d->model));
+    text_cap(id, kAudioObjectPropertyManufacturer, global, kAudioObjectPropertyElementMain, d->manufacturer, sizeof(d->manufacturer));
+    fill_rates(id, d);
+    if (input) fill_channel_names(id, d);
     return text(id, kAudioDevicePropertyDeviceUID, d->uid) && text(id, kAudioObjectPropertyName, d->name);
 }
 

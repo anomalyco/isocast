@@ -96,7 +96,7 @@ static bool pop(Ring *r, Block *b) {
 
 typedef struct {
     uint32_t channels, rate, transport, input, preferred, hfp;
-    char uid[512], name[512];
+    char uid[512], name[512], model[256], manufacturer[256];
 } Device;
 
 typedef struct {
@@ -533,8 +533,16 @@ static void describe(Endpoint *e, uint32_t id, const struct spa_dict *props, con
         const char *app = spa_dict_lookup(props, PW_KEY_APP_NAME);
         if (app) label = app;
     }
-    if (!label || !*label) label = name && *name ? name : key;
+    if (!label || !*label) {
+        const char *nick = spa_dict_lookup(props, PW_KEY_NODE_NICK);
+        label = nick && *nick ? nick : (name && *name ? name : key);
+    }
     memcpy(d->name, label, strnlen(label, sizeof(d->name)-1));
+    const char *model = spa_dict_lookup(props, "device.product.name");
+    if (!model || !*model) model = spa_dict_lookup(props, "alsa.card_name");
+    if (model && *model) memcpy(d->model, model, strnlen(model, sizeof(d->model)-1));
+    const char *mfg = spa_dict_lookup(props, "device.vendor.name");
+    if (mfg && *mfg) memcpy(d->manufacturer, mfg, strnlen(mfg, sizeof(d->manufacturer)-1));
 }
 
 static void global(void *data, uint32_t id, uint32_t permissions, const char *type,

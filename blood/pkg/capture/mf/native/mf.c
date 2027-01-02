@@ -15,7 +15,7 @@
 enum { INVALID = -1, CONFIG = -2, FULL = -3, DISABLED = -4, TICKS = 141120000, DEPTH = 4 };
 
 typedef struct {
-    uint32_t width, height, num, den, flags, id_len, name_len;
+    uint32_t width, height, num, den, flags, pixel_code, color_flags, id_len, name_len;
     uint8_t uid[2048], name[512];
 } Device;
 
@@ -135,7 +135,18 @@ static UINT text(IMFActivate *item, const GUID *attr, BYTE *dst, int cap) {
     return (UINT)bytes;
 }
 
-typedef struct { UINT width, height, num, den; GUID subtype; } Mode;
+typedef struct { UINT width, height, num, den, pixel_code, color_flags; GUID subtype; } Mode;
+
+static BOOL classify_subtype(const GUID *sub, UINT *code) {
+    if (IsEqualGUID(sub, &MFVideoFormat_NV12)) { *code = 0; return TRUE; }
+    if (IsEqualGUID(sub, &MFVideoFormat_YUY2)) { *code = 1; return TRUE; }
+    if (IsEqualGUID(sub, &MFVideoFormat_UYVY)) { *code = 2; return TRUE; }
+    if (IsEqualGUID(sub, &MFVideoFormat_RGB32)) { *code = 3; return TRUE; }
+    if (IsEqualGUID(sub, &MFVideoFormat_ARGB32)) { *code = 4; return TRUE; }
+    if (IsEqualGUID(sub, &MFVideoFormat_RGB24)) { *code = 5; return TRUE; }
+    if (IsEqualGUID(sub, &MFVideoFormat_MJPG)) { *code = 6; return TRUE; }
+    return FALSE;
+}
 
 static BOOL mode(IMFMediaType *type, Mode *m) {
     UINT64 size, rate;
@@ -146,6 +157,17 @@ static BOOL mode(IMFMediaType *type, Mode *m) {
     m->height = (UINT)size;
     m->num = (UINT)(rate >> 32);
     m->den = (UINT)rate;
+    m->pixel_code = 7;
+    m->color_flags = 0;
+    if (classify_subtype(&m->subtype, &m->pixel_code) && m->pixel_code == 0) {
+        UINT32 matrix = 0, range = 0;
+        BOOL has_matrix = SUCCEEDED(IMFMediaType_GetUINT32(type, &MF_MT_YUV_MATRIX, &matrix));
+        BOOL has_range = SUCCEEDED(IMFMediaType_GetUINT32(type, &MF_MT_VIDEO_NOMINAL_RANGE, &range));
+        if ((has_matrix && matrix != MFVideoTransferMatrix_BT709) ||
+            (has_range && range == MFNominalRange_0_255)) {
+            m->color_flags = 1;
+        }
+    }
     return m->width && m->height && m->width <= 16384 && m->height <= 16384 &&
            m->num && m->den && (uint64_t)m->den * TICKS >= m->num;
 }
@@ -154,35 +176,47 @@ static BOOL matches(const Mode *m, UINT w, UINT h, UINT num, UINT den) {
     return m->width == w && m->height == h && (uint64_t)m->num * den == (uint64_t)num * m->den;
 }
 
-// Capture.DeviceInfo holds one resolution and rate. Deduplicate equivalent
-// native subtypes and expose the convertible output formats for each mode.
+static BOOL matches_nominal(const Mode *m, UINT w, UINT h, UINT num, UINT den) {
+    if (m->width != w || m->height != h || !den || !m->den) return FALSE;
+    uint64_t a = ((uint64_t)m->num + m->den / 2) / m->den;
+    uint64_t b = ((uint64_t)num + den / 2) / den;
+    return a == b && a > 0;
+}
+
+// Emit every supported native mode so Blood can select the exact Rust-parity
+// format and merge all modes into one inventory Camera entry per device.
 static int describe(IMFActivate *item, Device *rows, size_t cap, int count) {
     Device d = {0};
     d.id_len = text(item, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, d.uid, sizeof(d.uid));
     if (!d.id_len) return count;
     d.name_len = text(item, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, d.name, sizeof(d.name));
+    BOOL first_cam = (count == 0);
     IMFMediaSource *camera = NULL;
     if (FAILED(IMFActivate_ActivateObject(item, &media_source_id, (void **)&camera))) return count;
     IMFSourceReader *reader = NULL;
     if (SUCCEEDED(api.reader(camera, NULL, &reader))) {
         int start = count;
-        for (DWORD i = 0; ; ++i) {
+        for (DWORD i = 0; i < 512; ++i) {
             IMFMediaType *type = NULL;
             if (FAILED(IMFSourceReader_GetNativeMediaType(reader, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
                                                           i, &type))) break;
             Mode m;
-            BOOL valid = mode(type, &m);
+            BOOL valid = mode(type, &m) && m.pixel_code <= 6;
             IMFMediaType_Release(type);
             if (!valid) continue;
             int j = start;
-            while (j < count && !matches(&m, rows[j].width, rows[j].height, rows[j].num, rows[j].den)) ++j;
+            while (j < count && !(matches(&m, rows[j].width, rows[j].height, rows[j].num, rows[j].den) &&
+                                  rows[j].pixel_code == m.pixel_code &&
+                                  rows[j].color_flags == m.color_flags)) ++j;
             if (j < count) continue;
             if ((size_t)count >= cap) { count = FULL; break; }
             d.width = m.width;
             d.height = m.height;
             d.num = m.num;
             d.den = m.den;
-            d.flags = (count == 0) | (((m.width | m.height) & 1) ? 0 : 2);
+            d.pixel_code = m.pixel_code;
+            d.color_flags = m.color_flags;
+            d.flags = (first_cam ? 1u : 0u) | (((m.width | m.height) & 1) ? 0u : 2u);
             rows[count++] = d;
         }
         IMFSourceReader_Release(reader);
@@ -197,6 +231,22 @@ int32_t blood_cap_mf_list_devices(Device *rows, size_t cap) {
     Cameras list = cameras();
     int count = 0;
     for (UINT i = 0; i < list.count && count >= 0; ++i) count = describe(list.items[i], rows, cap, count);
+    clear_cameras(list);
+    return count;
+}
+
+/* Activate only the matching camera so open() never disturbs other streaming cameras. */
+int32_t blood_cap_mf_list_device_modes(const BYTE *id, size_t len, Device *rows, size_t cap) {
+    if (!id || !len || len > 2048 || (cap && !rows)) return CONFIG;
+    Cameras list = cameras();
+    int count = 0;
+    for (UINT i = 0; i < list.count; ++i) {
+        BYTE uid[2048];
+        UINT bytes = text(list.items[i], &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, uid, sizeof(uid));
+        if (bytes != len || memcmp(uid, id, len)) continue;
+        count = describe(list.items[i], rows, cap, 0);
+        break;
+    }
     clear_cameras(list);
     return count;
 }
@@ -531,8 +581,32 @@ static HRESULT STDMETHODCALLTYPE on_read(IMFSourceReaderCallback *self, HRESULT 
     if (!s->closing && !s->health.offline) {
         // All failed reads are terminal, including MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED
         // and MF_E_HW_MFT_FAILED_START_STREAMING. Old leases survive disconnection.
-        if (FAILED(status) || (flags & (MF_SOURCE_READERF_ERROR | MF_SOURCE_READERF_ENDOFSTREAM |
-                                        MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED))) {
+        BOOL type_bad = FALSE;
+        if (SUCCEEDED(status) && (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED)) {
+            /* Decoder MFTs (such as MJPG) may emit CURRENTMEDIATYPECHANGED on the
+             * first frame with identical size/subtype and an updated stride. */
+            IMFMediaType *cur = NULL;
+            GUID sub = {0};
+            UINT64 sz = 0;
+            BOOL rgb = s->format == DXGI_FORMAT_B8G8R8A8_UNORM;
+            const GUID *expect = s->yuy2 ? &MFVideoFormat_YUY2 : (rgb ? &MFVideoFormat_RGB32 : &MFVideoFormat_NV12);
+            if (!s->reader || FAILED(IMFSourceReader_GetCurrentMediaType(s->reader, MF_SOURCE_READER_FIRST_VIDEO_STREAM, &cur))) {
+                type_bad = TRUE;
+            } else {
+                if (FAILED(IMFMediaType_GetGUID(cur, &MF_MT_SUBTYPE, &sub)) ||
+                    FAILED(IMFMediaType_GetUINT64(cur, &MF_MT_FRAME_SIZE, &sz)) ||
+                    !IsEqualGUID(&sub, expect) ||
+                    (UINT)(sz >> 32) != s->width || (UINT)sz != s->height) {
+                    type_bad = TRUE;
+                } else {
+                    UINT stride = 0;
+                    if (SUCCEEDED(IMFMediaType_GetUINT32(cur, &MF_MT_DEFAULT_STRIDE, &stride)))
+                        s->stride = (LONG)stride;
+                }
+                IMFMediaType_Release(cur);
+            }
+        }
+        if (FAILED(status) || type_bad || (flags & (MF_SOURCE_READERF_ERROR | MF_SOURCE_READERF_ENDOFSTREAM))) {
             offline(s);
         } else {
             UINT gap = 0;
@@ -623,18 +697,26 @@ static BOOL configure(Source *s, UINT num, UINT den) {
     BOOL rgb = s->format == DXGI_FORMAT_B8G8R8A8_UNORM;
     const GUID *want = rgb ? &MFVideoFormat_RGB32 : &MFVideoFormat_NV12;
     IMFMediaType *best = NULL;
-    UINT score = 0;
-    for (DWORD i = 0; score < 3; ++i) {
+    UINT best_score = 0;
+    Mode best_mode = {0};
+    for (DWORD i = 0; i < 512; ++i) {
         IMFMediaType *type = NULL;
         if (FAILED(IMFSourceReader_GetNativeMediaType(r, stream, i, &type))) break;
         Mode m;
-        if (mode(type, &m) && matches(&m, s->width, s->height, num, den)) {
-            UINT priority = IsEqualGUID(&m.subtype, want) ? 3 : IsEqualGUID(&m.subtype, &MFVideoFormat_YUY2) ? 2 : 1;
-            if (priority > score) {
-                if (best) IMFMediaType_Release(best);
-                best = type;
-                score = priority;
-                continue;
+        if (mode(type, &m) && m.pixel_code <= 6) {
+            BOOL exact_rate = matches(&m, s->width, s->height, num, den);
+            BOOL nom_rate = exact_rate || matches_nominal(&m, s->width, s->height, num, den);
+            if (nom_rate) {
+                UINT fmt_prio = IsEqualGUID(&m.subtype, want) ? 8u : (7u - m.pixel_code);
+                UINT color_ok = (m.color_flags & 1u) ? 0u : 1u;
+                UINT score = (exact_rate ? 32u : 0u) + fmt_prio * 2u + color_ok;
+                if (score > best_score) {
+                    if (best) IMFMediaType_Release(best);
+                    best = type;
+                    best_score = score;
+                    best_mode = m;
+                    continue;
+                }
             }
         }
         IMFMediaType_Release(type);
@@ -644,18 +726,35 @@ static BOOL configure(Source *s, UINT num, UINT den) {
     IMFMediaType_Release(best);
     if (FAILED(hr)) return FALSE;
     s->yuy2 = FALSE;
+    BOOL direct_want = IsEqualGUID(&best_mode.subtype, want);
+    BOOL direct_yuy2 = IsEqualGUID(&best_mode.subtype, &MFVideoFormat_YUY2);
     // A native YUY2 media type is still selected if the NV12 transform
     // was refused. Avoid renegotiating an incomplete replacement for it.
-    if (score < 3 && !output_type(s, want, num, den)) {
-        if (rgb || (score != 2 && !output_type(s, &MFVideoFormat_YUY2, num, den))) return FALSE;
+    if (!direct_want && !output_type(s, want, best_mode.num, best_mode.den)) {
+        if (rgb || (!direct_yuy2 && !output_type(s, &MFVideoFormat_YUY2, best_mode.num, best_mode.den))) return FALSE;
         s->yuy2 = TRUE;
     }
     IMFMediaType *actual = NULL;
     if (FAILED(IMFSourceReader_GetCurrentMediaType(r, stream, &actual))) return FALSE;
-    Mode m;
+    GUID actual_sub = {0};
+    UINT64 actual_sz = 0, actual_rate = 0;
     UINT stride = 0;
-    BOOL ok = mode(actual, &m) && matches(&m, s->width, s->height, num, den) &&
-              IsEqualGUID(&m.subtype, s->yuy2 ? &MFVideoFormat_YUY2 : want);
+    BOOL ok = SUCCEEDED(IMFMediaType_GetGUID(actual, &MF_MT_SUBTYPE, &actual_sub)) &&
+              SUCCEEDED(IMFMediaType_GetUINT64(actual, &MF_MT_FRAME_SIZE, &actual_sz)) &&
+              (UINT)(actual_sz >> 32) == s->width && (UINT)actual_sz == s->height &&
+              IsEqualGUID(&actual_sub, s->yuy2 ? &MFVideoFormat_YUY2 : want);
+    UINT rnum = best_mode.num, rden = best_mode.den;
+    if (ok && SUCCEEDED(IMFMediaType_GetUINT64(actual, &MF_MT_FRAME_RATE, &actual_rate))) {
+        Mode m = { .width = s->width, .height = s->height,
+                   .num = (UINT)(actual_rate >> 32), .den = (UINT)actual_rate };
+        if (m.num && m.den && matches_nominal(&m, s->width, s->height, best_mode.num, best_mode.den)) {
+            rnum = m.num;
+            rden = m.den;
+        } else {
+            ok = FALSE;
+        }
+    }
+    if (ok && rnum && rden) s->duration = (int64_t)rden * TICKS / rnum;
     if (FAILED(IMFMediaType_GetUINT32(actual, &MF_MT_DEFAULT_STRIDE, &stride)))
         s->stride = rgb ? -(LONG)(s->width * 4) : (LONG)(s->width * (s->yuy2 ? 2 : 1));
     else s->stride = (LONG)stride;

@@ -1,0 +1,245 @@
+/// A separate process for isocastd's X11 chooser (`isocast-ui --x11-pick`),
+/// matching `crates/isocast-rune/src/x11_pick.rs`. The engine retains the live
+/// X connection and accepts only an index into its original list (`-1` cancels).
+namespace isocast_ui
+
+priv const X11_PICK_MAX_BYTES: u64 = 65536
+priv const X11_PICK_MAX_ITEMS: u64 = 4096
+
+@derive(Copy, Eq)
+priv enum PickMsg {
+    Select(u64),
+    Up,
+    Down,
+    Home,
+    End,
+    Record,
+    Cancel,
+}
+
+priv struct PickState {
+    heading: str,
+    labels: Vec<str>,
+    selected: u64 = 0,
+    answer: i64 = -1,
+    done: bool = false,
+    height: f32 = 152.0,
+}
+
+/// Parse `[heading, [label, ...]]` from strict UTF-8 JSON.
+priv fn parse_x11_pick_input(raw: [u8]) -> Result<(str, Vec<str>), str> {
+    if raw.is_empty() || raw.len() > X11_PICK_MAX_BYTES {
+        return .Err("expected a JSON [heading, labels] payload up to 64 KiB")
+    }
+    let .Ok(text) = (try std.text.from_utf8_slice(raw)) else {
+        return .Err("picker input is not valid UTF-8")
+    }
+    let .Ok(doc) = (try std.json.Value.parse(text)) else {
+        return .Err("picker input is not valid JSON")
+    }
+    if !doc.is_array() || doc.len() != 2 {
+        return .Err("expected a two-element [heading, labels] array")
+    }
+    let pair = isocast.proto.items(doc)
+    let .Str(heading) = pair[0] else {
+        return .Err("picker heading must be a string")
+    }
+    if !pair[1].is_array() {
+        return .Err("picker labels must be an array of strings")
+    }
+    let rows = isocast.proto.items(pair[1])
+    if rows.is_empty() {
+        return .Err("no X11 targets to choose from")
+    }
+    if rows.len() > X11_PICK_MAX_ITEMS {
+        return .Err("too many X11 targets")
+    }
+    let labels: Vec<str> = []
+    for row in rows {
+        let .Str(label) = row else {
+            return .Err("every picker label must be a string")
+        }
+        labels.push(label.clone())
+    }
+    .Ok((heading.clone(), labels))
+}
+
+priv fn pick_height(count: u64) -> f32 {
+    let shown = std.num.clamp(count, 1u64, 8u64)
+    152.0 + ROW * (shown - 1).to_f32()
+}
+
+priv fn pick_update(mut s: PickState, msg: PickMsg) -> bool {
+    if s.labels.is_empty() {
+        s.answer = -1
+        s.done = true
+        return true
+    }
+    let last = s.labels.len() - 1
+    match msg {
+        .Select(i) => { if i <= last { s.selected = i }; false },
+        .Up => { s.selected = s.selected.saturating_sub(1); false },
+        .Down => { s.selected = std.num.min(s.selected + 1, last); false },
+        .Home => { s.selected = 0; false },
+        .End => { s.selected = last; false },
+        .Record => { s.answer = s.selected.to_i64(); s.done = true; true },
+        .Cancel => { s.answer = -1; s.done = true; true },
+    }
+}
+
+priv fn pick_truncate(mut v: ui.View<PickMsg>, text: str, max_w: f32, f: ui.Font) -> str {
+    if max_w <= 0.0 || v.measure_text(text, f) <= max_w { return text.clone() }
+    let chars = [x for x in text.chars()]
+    let (lo, hi) = (0u64, chars.len())
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        if v.measure_text("${front(chars, mid)}\u{2026}", f) <= max_w { lo = mid } else { hi = mid - 1 }
+    }
+    "${front(chars, lo)}\u{2026}"
+}
+
+priv fn pick_shell(s: PickState, mut sh: ui.app.Shell<ui.app.Main, PickMsg>) {
+    sh.window_with(ui.app.MAIN, "Isocast \u{2014} ${s.heading}", ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.Size { w: 424.0, h: s.height },
+            min: .Some(ui.Size { w: 320.0, h: 152.0 }),
+            visible: true,
+        },
+    })
+    sh.on_close(PickMsg.Cancel)
+    sh.on_quit(PickMsg.Cancel)
+}
+
+priv fn pick_button(mut v: ui.View<PickMsg>, p: Pal, key: str, label: str, primary: bool, msg: PickMsg) {
+    let f = strong()
+    let h = 28.0f32
+    let (rest, hot, down, ink) = if primary {
+        (p.solid, p.solid_hot, p.solid, p.on_solid)
+    } else {
+        (p.control, p.control_hot, p.press, p.ink)
+    }
+    let st = v.style(ui.Style {
+        radius: 5.0,
+        font: ui.Font { align: .Center, ..f },
+        pad: ui.Insets.xy(12.0, std.num.max((h - f.line_height) / 2.0, 0.0)),
+        bg: .Some(rest), hover_bg: .Some(hot), pressed_bg: .Some(down),
+        color: .Some(ink), scale: 1.0,
+    })
+    v.button_box(key, label, .Hug, .Fixed { pt: h }, st, msg)
+}
+
+priv fn pick_view(s: PickState, mut v: ui.View<PickMsg>) {
+    let p = dark()
+    let wide = v.width()
+    let tall = v.height()
+    let root = v.style(ui.Style { bg: .Some(p.pane), clip_children: true })
+    let list_st = v.style(ui.Style { bg: .Some(p.well), border: .Some(p.line), border_w: 1.0, radius: 6.0, clip_children: true })
+    let title_st = v.style(ui.Style { font: heading(), color: .Some(p.ink) })
+    let label_w = std.num.max(wide - 56.0, 40.0)
+    v.col("picker", ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: tall }, pad: ui.Insets.all(16.0), gap: 12.0, style: root }) { mut v =>
+        v.text_box("title", s.heading, .Fill, .Hug, title_st)
+        v.scroll("choices", ui.Box { h: .Fill, pad: ui.Insets.all(4.0), gap: 2.0, style: list_st }) { mut v =>
+            for i in 0..s.labels.len() {
+                let on = i == s.selected
+                let row_st = v.style(ui.Style {
+                    radius: 4.0,
+                    bg: if on { .Some(p.select) } else { .None },
+                    hover_bg: .Some(if on { p.select } else { p.hover }),
+                    pressed_bg: .Some(p.press),
+                })
+                let f = if on { strong() } else { body() }
+                let txt_st = v.style(ui.Style { font: f, color: .Some(if on { p.ink } else { p.dim }) })
+                let shown = pick_truncate(mut v, s.labels[i], label_w, f)
+                v.row("choice-$i", ui.Box { h: .Fixed { pt: ROW }, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: row_st }) { mut v =>
+                    v.text_box("label", shown, .Fill, .Hug, txt_st)
+                }
+                v.on_click(PickMsg.Select(i))
+            }
+        }
+        v.row("actions", ui.Box { align: .Center, justify: .End, gap: GAP }) { mut v =>
+            pick_button(mut v, p, "cancel", "Cancel", false, PickMsg.Cancel)
+            pick_button(mut v, p, "record", "Record", true, PickMsg.Record)
+        }
+    }
+    v.key(.Escape, ui.Mods {}, PickMsg.Cancel)
+    v.key(.Enter, ui.Mods {}, PickMsg.Record)
+    v.key(.Up, ui.Mods {}, PickMsg.Up)
+    v.key(.Down, ui.Mods {}, PickMsg.Down)
+    v.key(.Home, ui.Mods {}, PickMsg.Home)
+    v.key(.End, ui.Mods {}, PickMsg.End)
+}
+
+priv fn pick_draw(_id: ui.app.Main, s: PickState, mut v: ui.View<PickMsg>) {
+    pick_view(s, mut v)
+}
+
+priv fn run_x11_pick() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, ui.WindowHost, UiDesktop } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        if buf.len() > X11_PICK_MAX_BYTES {
+            std.sys.Stdio.eprintln("isocast-ui: --x11-pick input exceeds 64 KiB")
+            return 1u8
+        }
+        let n = std.sys.Stdio.read_in_max(mut buf, X11_PICK_MAX_BYTES + 1 - buf.len()) catch { e => {
+            std.sys.Stdio.eprintln("isocast-ui: --x11-pick stdin read failed: $e")
+            return 1u8
+        } }
+        if n == 0 { break }
+    }
+    let (title, labels) = match parse_x11_pick_input(buf.view_of()) {
+        .Ok(pair) => pair,
+        .Err(msg) => { std.sys.Stdio.eprintln("isocast-ui: --x11-pick: $msg"); return 1u8 },
+    }
+    let font_dir = fonts_folder(std.sys.Env.var("ISOCAST_FONTS") ?? "", UiDesktop.resources(), UiDesktop.program_folder())
+    let state = PickState { heading: title, height: pick_height(labels.len()), labels }
+    let r = ui.app.Runner.open<ui.app.Main, PickMsg>()
+    defer r.close()
+    r.set_fonts(fonts(font_dir))
+    let opened = false
+    while r.next(mut state, pick_shell, pick_draw, { s, move msg, cmds =>
+        if pick_update(mut s, msg) { cmds.quit() }
+    }) {
+        if r.is_open(ui.app.MAIN) { opened = true }
+    }
+    if !opened && !state.done {
+        std.sys.Stdio.eprintln("isocast-ui: --x11-pick could not open an X11 window")
+        return 1u8
+    }
+    std.sys.Stdio.write_out("${state.answer}\n") ?? return 1u8
+    0u8
+}
+
+test "x11 picker parses strict JSON input, navigates keys and renders cleanly" {
+    let .Ok((h, labels)) = parse_x11_pick_input(std.bytes.of_str(r#"["Choose a window",["Alpha","Beta","Gamma"]]"#).view_of()) else {
+        assert false
+        return
+    }
+    assert h == "Choose a window" && labels.len() == 3 && labels[1] == "Beta"
+    assert parse_x11_pick_input(std.bytes.of_str(r#"["Choose",[]]"#).view_of()).is_err()
+    assert parse_x11_pick_input(std.bytes.of_str(r#"["Choose",[1]]"#).view_of()).is_err()
+    assert parse_x11_pick_input(std.bytes.of_str(r#"["Only"]"#).view_of()).is_err()
+    assert parse_x11_pick_input([0x5bu8, 0x22, 0xff, 0x22, 0x5d]).is_err()
+
+    let s = PickState { heading: h, height: pick_height(labels.len()), labels }
+    assert !pick_update(mut s, .Up) && s.selected == 0
+    assert !pick_update(mut s, .Down) && s.selected == 1
+    assert !pick_update(mut s, .End) && s.selected == 2
+    assert !pick_update(mut s, .Down) && s.selected == 2
+    assert !pick_update(mut s, .Home) && s.selected == 0
+    assert !pick_update(mut s, .Select(99)) && s.selected == 0
+    assert !pick_update(mut s, .Select(1)) && s.selected == 1
+    assert pick_update(mut s, .Record) && s.answer == 1 && s.done
+    assert pick_update(mut s, .Cancel) && s.answer == -1 && s.done
+
+    provide { std.sys.Host } {
+        let s2 = PickState { heading: "Choose a screen to record", labels: ["DP-1 (1920x1080, primary)", "HDMI-1 (1440x900)"], height: pick_height(2) }
+        let sh = ui.FakeShell {}
+        let sc = ui.Scene.open<PickMsg>(1024, 424.0, s2.height)
+        for _i in 0u64..3 {
+            let _ = sc.step_with(s2, mut sh, ui.OutlineText {}, pick_view)
+        }
+        let lints = ui.lint_layout(sc, ui.LayoutLintConfig {})
+        for f in lints { std.sys.Stdio.eprintln("lint ${f.rule.slug()} at ${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h}: ${f.detail}") }
+        assert lints.is_empty()
+    }
+}
