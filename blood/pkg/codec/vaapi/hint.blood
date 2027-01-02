@@ -1,0 +1,256 @@
+/// Pure, allowlisted VA-API driver package hints for Linux when no hardware
+/// encoder is available. Zero I/O and zero FFI: callers pass /etc/os-release,
+/// DRM device uevent contents, VM probe inputs, and DriverInfo.
+namespace codec.vaapi
+
+@derive(Copy, Eq)
+priv enum Distro { Fedora, OpenSuse, Arch, Debian, Ubuntu, Other }
+
+@derive(Copy, Eq)
+priv enum GpuKind { IntelModern, IntelLegacy, Amd }
+
+priv fn kv_value(data: str, key: str) -> str {
+    let prefix = "$key="
+    for line in data.split("\n") {
+        let t = line.trim()
+        if t.starts_with(prefix) {
+            let raw = (t.strip_prefix(prefix) ?? "").trim()
+            return raw.replace("\"", "").replace("'", "").trim()
+        }
+    }
+    ""
+}
+
+priv fn distro_from_id(raw: str) -> Distro {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "fedora" | "nobara" | "bazzite" | "bluefin" | "aurora" => .Fedora,
+        "opensuse" | "opensuse-tumbleweed" | "opensuse-leap" | "opensuse-slowroll" | "opensuse-microos" => .OpenSuse,
+        "arch" | "cachyos" | "endeavouros" | "manjaro" | "garuda" | "artix" | "omarchy" | "steamos" => .Arch,
+        "ubuntu" | "pop" | "linuxmint" | "mint" | "zorin" | "elementary" => .Ubuntu,
+        "debian" | "devuan" | "kali" | "mx" => .Debian,
+        _ => .Other,
+    }
+}
+
+priv fn detect_distro(os_release: str) -> Distro {
+    let id = std.text.ascii_lower_str(kv_value(os_release, "ID"))
+    // Enterprise Linux sets ID_LIKE="rhel centos fedora" but does not use Fedora repos.
+    if id is "rhel" | "centos" | "rocky" | "almalinux" | "ol" | "sles" { return .Other }
+    let direct = distro_from_id(id)
+    if !(direct is .Other) { return direct }
+    let like = kv_value(os_release, "ID_LIKE")
+    // Prefer Ubuntu over Debian when ID_LIKE lists both (e.g. "ubuntu debian").
+    let saw_debian = false
+    for tok in like.split(" ") {
+        let t = std.text.ascii_lower_str(tok.trim())
+        if t.is_empty() { continue }
+        if t == "suse" { return .OpenSuse }
+        match distro_from_id(t) {
+            .Debian => { saw_debian = true },
+            .Other => {},
+            found => return found,
+        }
+    }
+    if saw_debian { .Debian } else { .Other }
+}
+
+priv fn parse_hex16(raw: str) -> Option<u32> {
+    let s = raw.trim()
+    let bytes: [u8] = s
+    if bytes.is_empty() || bytes.len() > 4 { return .None }
+    let v = 0u32
+    for b in bytes {
+        let d = if b >= '0' && b <= '9' { (b - '0').to_u32() }
+            else if b >= 'a' && b <= 'f' { (b - 'a' + 10).to_u32() }
+            else if b >= 'A' && b <= 'F' { (b - 'A' + 10).to_u32() }
+            else { return .None }
+        v = (v << 4) | d
+    }
+    .Some(v)
+}
+
+priv fn classify_intel(dev: u32) -> Option<GpuKind> {
+    let hi = (dev >> 8) & 0xff
+    // Pre-Gen6 (Gen2..Gen5 Ironlake, Poulsbo, Pineview) has no QuickSync encoder.
+    if hi is 0x00 | 0x25 | 0x27 | 0x29 | 0x2a | 0x2e | 0x35 | 0x71 | 0x81 | 0xa0 {
+        return .None
+    }
+    // Broxton (0x0a84) is Gen9 despite sharing the 0x0a prefix with Haswell.
+    if dev == 0x0a84 { return .Some(.IntelModern) }
+    // Gen6..Gen8 (SNB, IVB, HSW, VLV/BYT, BDW, CHV/BSW): use i965 (iHD 20.1+ is
+    // disabled on Gen8 due to intel/media-driver #2128).
+    if (hi is 0x01 | 0x04 | 0x0a | 0x0c | 0x0d | 0x0f) ||
+        (dev & 0xffc0) == 0x1600 || (dev >= 0x22b0 && dev <= 0x22b3) {
+        return .Some(.IntelLegacy)
+    }
+    .Some(.IntelModern)
+}
+
+priv fn classify_amd(dev: u32) -> Option<GpuKind> {
+    // Navi 24 (RX 6300/6400/6500 XT, Pro W6300/W6400/W6500M) is decode-only.
+    if dev >= 0x7420 && dev <= 0x743f { return .None }
+    // Oland and Hainan (GCN 1.0) have no VCE hardware encoder.
+    if (dev >= 0x6600 && dev <= 0x663f) || (dev >= 0x6660 && dev <= 0x666f) { return .None }
+    .Some(.Amd)
+}
+
+/// True when /proc/cpuinfo or DMI sys_vendor/product_name indicates a VM.
+pub fn is_vm_host(cpuinfo: str, dmi_vendor: str, dmi_product: str) -> bool {
+    for line in cpuinfo.split("\n") {
+        let t = line.trim()
+        if !t.starts_with("flags") { continue }
+        if (try std.text.split_once(t, ":")) is .Ok(p) {
+            for flag in p.after.split(" ") {
+                if flag.trim() == "hypervisor" { return true }
+            }
+            break
+        }
+    }
+    let dmi = std.text.ascii_lower_str("$dmi_vendor $dmi_product")
+    for marker in ["qemu", "kvm", "vmware", "virtualbox", "innotek", "xen", "bochs",
+        "parallels", "bhyve", "virtual machine", "amazon ec2", "google compute",
+        "openstack", "apple virtualization"] {
+        if dmi.contains(marker) { return true }
+    }
+    false
+}
+
+priv fn hint_for(distro: Distro, gpu: GpuKind, loaded_vendor: str) -> str {
+    let has_ihd = loaded_vendor.starts_with("Intel iHD")
+    let has_i965 = loaded_vendor.starts_with("Intel i965")
+    let has_mesa = loaded_vendor.starts_with("Mesa Gallium driver")
+    match gpu {
+        .IntelModern => match distro {
+            // Fedora, Debian and Ubuntu ship a free iHD build without non-free encode kernels.
+            .Fedora => "Install intel-media-driver from RPM Fusion nonfree",
+            .Debian => "Install intel-media-va-driver-non-free (non-free)",
+            .Ubuntu => "Install intel-media-va-driver-non-free (multiverse)",
+            // Arch and openSUSE ship the full intel-media-driver; stay silent if already loaded.
+            .OpenSuse | .Arch => if has_ihd { "" } else { "Install intel-media-driver" },
+            .Other => "",
+        },
+        .IntelLegacy => match distro {
+            // Debian and Ubuntu split encode shaders into i965-va-driver-shaders.
+            .Debian => "Install i965-va-driver-shaders (non-free)",
+            .Ubuntu => "Install i965-va-driver-shaders (multiverse)",
+            .Fedora => if has_i965 { "" } else { "Install libva-intel-driver from RPM Fusion" },
+            .OpenSuse => if has_i965 { "" } else { "Install intel-vaapi-driver" },
+            .Arch => if has_i965 { "" } else { "Install libva-intel-driver" },
+            .Other => "",
+        },
+        .Amd => match distro {
+            // Fedora and openSUSE omit H.264/HEVC from their stock Mesa VA-API builds.
+            .Fedora => "Install mesa-va-drivers-freeworld from RPM Fusion",
+            .OpenSuse => "Install Mesa-libva from Packman",
+            // Arch, Debian and Ubuntu include H.264/HEVC in stock Mesa; stay silent if loaded.
+            .Arch => if has_mesa { "" } else { "Install mesa" },
+            .Debian | .Ubuntu => if has_mesa { "" } else { "Install mesa-va-drivers" },
+            .Other => "",
+        },
+    }
+}
+
+/// Return one short, distro-specific package hint when VA-API exposed no encoder,
+/// or "" to stay silent (Gen8 skip already reported, VM, NVIDIA, GPU without an
+/// encoder, full driver already loaded, or unrecognized distribution).
+pub fn missing_driver_hint(info: DriverInfo, os_release: str, uevents: [str], in_vm: bool) -> str {
+    if in_vm || !info.skip_reason.is_empty() { return "" }
+    let distro = detect_distro(os_release)
+    if distro is .Other { return "" }
+    let picked: Option<GpuKind> = .None
+    for ue in uevents {
+        let drv = std.text.ascii_lower_str(kv_value(ue, "DRIVER"))
+        let pci = kv_value(ue, "PCI_ID").split(":")
+        if drv is "nvidia" | "nouveau" { return "" }
+        if pci.len() != 2 { continue }
+        let .Some(ven) = parse_hex16(pci[0]) else { continue }
+        let .Some(dev) = parse_hex16(pci[1]) else { continue }
+        if ven == 0x10de { return "" }
+        let kind: Option<GpuKind> = if ven == 0x8086 && (drv is "i915" | "xe") {
+            classify_intel(dev)
+        } else if ven == 0x1002 && drv == "amdgpu" {
+            classify_amd(dev)
+        } else {
+            .None
+        }
+        if picked.is_none() && kind.is_some() { picked = kind }
+    }
+    let .Some(gpu) = picked else { return "" }
+    hint_for(distro, gpu, info.vendor.trim())
+}
+
+test "missing_driver_hint maps GPU and distro and stays silent when inapplicable" {
+    let empty = DriverInfo { vendor: "", skip_reason: "" }
+    let ihd = DriverInfo { vendor: "Intel iHD driver for Intel(R) Gen Graphics - 26.3.5 ()", skip_reason: "" }
+    let i965 = DriverInfo { vendor: "Intel i965 driver for Intel(R) Haswell - 2.4.5", skip_reason: "" }
+    let mesa = DriverInfo { vendor: "Mesa Gallium driver 26.2.8 for AMD Radeon (radeonsi)", skip_reason: "" }
+    let gen8_skip = DriverInfo { vendor: ihd.vendor.clone(), skip_reason: skip_reason_text(1) }
+
+    let mtl = ["DRIVER=i915\nPCI_ID=8086:7D55\n"]
+    let lnl = ["DRIVER=xe\nPCI_ID=8086:64A0\n"]
+    let bxt = ["DRIVER=i915\nPCI_ID=8086:0A84\n"]
+    let hsw = ["DRIVER=i915\nPCI_ID=8086:0416\n"]
+    let bdw = ["DRIVER=i915\nPCI_ID=8086:1616\n"]
+    let ilk = ["DRIVER=i915\nPCI_ID=8086:0046\n"]
+    let rdna4 = ["DRIVER=amdgpu\nPCI_ID=1002:7590\n"]
+    let navi24 = ["DRIVER=amdgpu\nPCI_ID=1002:743F\n"]
+    let oland = ["DRIVER=amdgpu\nPCI_ID=1002:6610\n"]
+    let hainan = ["DRIVER=amdgpu\nPCI_ID=1002:6660\n"]
+    let old_amd = ["DRIVER=radeon\nPCI_ID=1002:6798\n"]
+    let nv = ["DRIVER=nvidia\nPCI_ID=10DE:2786\n"]
+    let virt = ["DRIVER=virtio-pci\nPCI_ID=1AF4:1050\n"]
+
+    // Fedora (MTL, stock Mesa, and free iHD)
+    assert missing_driver_hint(empty, "ID=fedora\n", mtl, false) == "Install intel-media-driver from RPM Fusion nonfree"
+    assert missing_driver_hint(ihd, "ID=fedora\n", lnl, false) == "Install intel-media-driver from RPM Fusion nonfree"
+    assert missing_driver_hint(empty, "ID=fedora\n", bxt, false) == "Install intel-media-driver from RPM Fusion nonfree"
+    assert missing_driver_hint(empty, "ID=fedora\n", hsw, false) == "Install libva-intel-driver from RPM Fusion"
+    assert missing_driver_hint(i965, "ID=fedora\n", hsw, false) == ""
+    assert missing_driver_hint(mesa, "ID=fedora\n", rdna4, false) == "Install mesa-va-drivers-freeworld from RPM Fusion"
+    assert missing_driver_hint(empty, "ID=rocky\nID_LIKE=\"rhel centos fedora\"\n", mtl, false) == ""
+
+    // openSUSE (RDNA 4 with stock Mesa)
+    let suse = "ID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\"\n"
+    assert missing_driver_hint(mesa, suse, rdna4, false) == "Install Mesa-libva from Packman"
+    assert missing_driver_hint(empty, suse, mtl, false) == "Install intel-media-driver"
+    assert missing_driver_hint(ihd, suse, mtl, false) == ""
+    assert missing_driver_hint(empty, suse, hsw, false) == "Install intel-vaapi-driver"
+    assert missing_driver_hint(i965, suse, hsw, false) == ""
+
+    // Arch and derivatives
+    assert missing_driver_hint(empty, "ID=cachyos\nID_LIKE=arch\n", mtl, false) == "Install intel-media-driver"
+    assert missing_driver_hint(ihd, "ID=arch\n", mtl, false) == ""
+    assert missing_driver_hint(empty, "ID=arch\n", bdw, false) == "Install libva-intel-driver"
+    assert missing_driver_hint(empty, "ID=arch\n", rdna4, false) == "Install mesa"
+    assert missing_driver_hint(mesa, "ID=arch\n", rdna4, false) == ""
+
+    // Debian and Ubuntu (ID_LIKE prefers Ubuntu over Debian)
+    assert missing_driver_hint(ihd, "ID=debian\n", mtl, false) == "Install intel-media-va-driver-non-free (non-free)"
+    assert missing_driver_hint(i965, "ID=debian\n", hsw, false) == "Install i965-va-driver-shaders (non-free)"
+    assert missing_driver_hint(empty, "ID=debian\n", rdna4, false) == "Install mesa-va-drivers"
+    assert missing_driver_hint(mesa, "ID=debian\n", rdna4, false) == ""
+    assert missing_driver_hint(ihd, "ID=custom\nID_LIKE=\"debian ubuntu\"\n", mtl, false) == "Install intel-media-va-driver-non-free (multiverse)"
+    assert missing_driver_hint(i965, "ID=ubuntu\n", hsw, false) == "Install i965-va-driver-shaders (multiverse)"
+    assert missing_driver_hint(empty, "ID=pop\nID_LIKE=\"ubuntu debian\"\n", rdna4, false) == "Install mesa-va-drivers"
+    assert missing_driver_hint(mesa, "ID=ubuntu\n", rdna4, false) == ""
+
+    // Silence cases: Gen8 skip, VM, NVIDIA (solo & hybrid), no-encoder GPUs, virtual GPU, unknown distro
+    assert missing_driver_hint(gen8_skip, "ID=arch\n", bdw, false) == ""
+    assert missing_driver_hint(empty, "ID=fedora\n", mtl, true) == ""
+    assert missing_driver_hint(empty, "ID=fedora\n", nv, false) == ""
+    assert missing_driver_hint(empty, "ID=fedora\n", ["DRIVER=amdgpu\nPCI_ID=1002:164E\n", "DRIVER=nvidia\nPCI_ID=10DE:2786\n"], false) == ""
+    assert missing_driver_hint(empty, "ID=fedora\n", ilk, false) == ""
+    assert missing_driver_hint(empty, "ID=fedora\n", navi24, false) == ""
+    assert missing_driver_hint(empty, "ID=fedora\n", oland, false) == ""
+    assert missing_driver_hint(empty, "ID=fedora\n", hainan, false) == ""
+    assert missing_driver_hint(empty, "ID=fedora\n", old_amd, false) == ""
+    assert missing_driver_hint(empty, "ID=fedora\n", virt, false) == ""
+    assert missing_driver_hint(empty, "ID=nixos\n", mtl, false) == ""
+
+    // VM detection
+    assert is_vm_host("flags\t\t: fpu vme hypervisor avx2\n", "LENOVO", "21JN")
+    assert !is_vm_host("flags\t\t: fpu vme avx2\n", "LENOVO", "21JN")
+    assert is_vm_host("", "QEMU", "Standard PC")
+    assert is_vm_host("", "VMware, Inc.", "VMware20,1")
+    assert !is_vm_host("model name : hypervisor-free\nflags : fpu\n", "Framework", "Laptop 13")
+}
