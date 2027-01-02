@@ -1,0 +1,128 @@
+namespace isocast.proto
+
+priv fn deck_check(mut out: Vec<Problem>, s: Setup, _before: Setup, _edit: bool) {
+    let raw = get(s.raw, "display_outputs")
+    if raw.is_null() { return }
+    if !raw.is_array() {
+        issue(mut out, "display_outputs", "expected an array of up to 16 display outputs")
+        return
+    }
+    let rows = items(raw)
+    if rows.len() > 16 {
+        issue(mut out, "display_outputs", "expected at most 16 display outputs")
+        return
+    }
+    let seen: Vec<str> = []
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let at = "display_outputs[$i]"
+        if !row.is_object() {
+            issue(mut out, at, "expected an object")
+            continue
+        }
+        let cid = get(row, "canvas_id").as_str() ?? ""
+        if cid.is_empty() {
+            issue(mut out, "$at.canvas_id", "expected a canvas id")
+        } else if cid != "main" && !(s.canvases.any { c => c.id == cid }) {
+            let valid: Vec<str> = ["main"]
+            for c in s.canvases { valid.push(c.id.clone()) }
+            issue(mut out, "$at.canvas_id", "unknown canvas '$cid'; expected one of ${std.text.join(valid, ", ")}")
+        } else if seen.contains(cid) {
+            issue(mut out, "$at.canvas_id", "duplicate display output for canvas '$cid'")
+        } else {
+            seen.push(cid.clone())
+        }
+        let scv = get(row, "scene")
+        if !scv.is_null() {
+            if scv.as_str() is .Some(sc) {
+                if !sc.is_empty() && !(s.scenes.any { x => x.id == sc }) {
+                    let valid = [x.id.clone() for x in s.scenes]
+                    issue(mut out, "$at.scene", "unknown scene '$sc'; expected one of ${std.text.join(valid, ", ")}")
+                }
+            } else {
+                issue(mut out, "$at.scene", "expected a scene id string")
+            }
+        }
+        let dv = get(row, "display_id")
+        if !dv.is_null() {
+            if dv.as_str() is .Some(ds) {
+                if ds.len() > 256 { issue(mut out, "$at.display_id", "expected at most 256 bytes") }
+            } else {
+                issue(mut out, "$at.display_id", "expected a string")
+            }
+        }
+        let fv = get(row, "fit")
+        if !fv.is_null() {
+            let f = fv.as_str() ?? ""
+            if f != "contain" {
+                issue(mut out, "$at.fit", "expected contain (projector windows always preserve aspect ratio)")
+            }
+        }
+        let kfv = get(row, "key_fill")
+        if !kfv.is_null() {
+            let kf = kfv.as_str() ?? ""
+            // Keep legacy KeyAlpha setups loading; projector windows render opaque.
+            if !(kf is "None" | "KeyAlpha") {
+                issue(mut out, "$at.key_fill", "expected None or KeyAlpha")
+            }
+        }
+        for field in ["confidence", "captured", "keep_running_when_hidden"] {
+            let bv = get(row, field)
+            if !bv.is_null() && !bv.is_bool() {
+                issue(mut out, "$at.$field", "expected true or false")
+            }
+        }
+    }
+}
+
+// Called for every caller except a local person. Treat missing/null and [] as
+// equal so non-venue templates applied by restricted callers stay permitted.
+priv fn deck_authorize(_caller: Caller, before: Setup, after: Setup) fails { RpcError } {
+    let old_raw = get(before.raw, "display_outputs")
+    let new_raw = get(after.raw, "display_outputs")
+    let old_empty = old_raw.is_null() || (old_raw.is_array() && old_raw.len() == 0)
+    let new_empty = new_raw.is_null() || (new_raw.is_array() && new_raw.len() == 0)
+    if old_empty && new_empty { return }
+    if old_raw != new_raw {
+        fail denied("display_outputs: change display outputs on the engine computer")
+    }
+}
+
+priv fn deck_person_only(method: str, params: std.json.Value) -> bool {
+    match method {
+        "slides_open_outputs" => true,
+        "slides_save" => !get(params, "path").is_null() || !get(params, "folder").is_null(),
+        "slides_load" | "slides_import" => !get(params, "path").is_null(),
+        _ => false,
+    }
+}
+
+test "deck_check validates display_outputs and deck_person_only guards file and projector calls" {
+    let ok = parse_setup(r#"{"version":1,"name":"V","canvas":{"width":1920,"height":1080,"fps":30},"canvases":[{"id":"audience","width":1920,"height":1080,"fps":30}],"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"scenes":[{"id":"live","items":[]},{"id":"audience","items":[]}],"display_outputs":[{"canvas_id":"audience","scene":"audience","display_id":"","confidence":false,"captured":false,"keep_running_when_hidden":false,"key_fill":"None","fit":"contain"}]}"#)?
+    assert validate(ok).is_empty()
+    let bad = parse_setup(r#"{"version":1,"name":"V","canvas":{"width":1920,"height":1080,"fps":30},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"scenes":[{"id":"live","items":[]}],"display_outputs":[{"canvas_id":"nope","scene":"missing","fit":"stretch","key_fill":"Bad","confidence":"yes"}]}"#)?
+    let probs = validate(bad)
+    assert probs.len() >= 5
+    let person = Caller.LocalPerson { by: "ui" }
+    let mcp = Caller.LocalMcp { client: "mcp" }
+    let with_path = parse_json(r#"{"path":"/tmp/a.json"}"#)?
+    let with_folder = parse_json(r#"{"folder":"/tmp","name":"a.json"}"#)?
+    let inline = parse_json(r#"{"text":"Hello"}"#)?
+    for m in ["slides_load", "slides_import", "slides_save"] {
+        assert authorize(person, m, with_path) is .Ok(_)
+        assert authorize(mcp, m, with_path) is .Err(_)
+        assert authorize(mcp, m, inline) is .Ok(_)
+    }
+    assert authorize(mcp, "slides_save", with_folder) is .Err(_)
+    assert authorize(mcp, "slides_open_outputs", .Null) is .Err(_)
+    assert authorize(person, "slides_open_outputs", .Null) is .Ok(_)
+    // B3: restricted callers cannot add or alter display_outputs, though null <-> [] is fine.
+    let plain = parse_setup(r#"{"version":1,"name":"V","canvas":{"width":1920,"height":1080,"fps":30},"canvases":[{"id":"audience","width":1920,"height":1080,"fps":30}],"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"scenes":[{"id":"live","items":[]},{"id":"audience","items":[]}]}"#)?
+    let empty_do = from_setup(merge_patch(plain.raw, parse_json(r#"{"display_outputs":[]}"#)?))?
+    assert (try authorize_change(mcp, plain, empty_do)) is .Ok(_)
+    assert (try authorize_change(mcp, plain, ok)) is .Err(e) && e.code == NOT_PERMITTED
+    assert (try authorize_change(mcp, ok, ok)) is .Ok(_)
+    let flipped = from_setup(merge_patch(ok.raw, parse_json(r#"{"display_outputs":[{"canvas_id":"audience","scene":"audience","display_id":"","confidence":false,"captured":false,"keep_running_when_hidden":true,"key_fill":"None","fit":"contain"}]}"#)?))?
+    assert (try authorize_change(mcp, ok, flipped)) is .Err(e2) && e2.code == NOT_PERMITTED
+    assert (try authorize_change(person, ok, flipped)) is .Ok(_)
+}

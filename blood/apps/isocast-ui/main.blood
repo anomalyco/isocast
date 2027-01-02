@@ -30,6 +30,10 @@ pub struct App {
     pub invite: str = ""
     /// Supervised local projector helper windows.
     pub proj: ProjectorSupervisor = ProjectorSupervisor {}
+    /// True when the behind-chrome layer host is attached (macOS/Windows); bypassed for remote engines.
+    pub layer_host: bool = false
+    /// True when the in-window image-backed surface host is attached (preserved across Sample/Unsample).
+    pub image_host: bool = false
 }
 
 pub enum Wish { Choose { to: str, folder: bool }, Reveal(str), Browse(str) }
@@ -72,7 +76,7 @@ priv fn shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     let m = a.model
     sh.window_with(ui.app.MAIN, "Isocast", ui.app.WindowSpec { kind: .Standard {
         initial_size: ui.Size { w: a.width, h: a.height }, min: .Some(ui.Size { w: 1100.0, h: 680.0 }), visible: !m.hidden } })
-    sh.on_close(if std.os.windows() { Msg.QuitAsk } else { Msg.Hide })
+    sh.on_close(close_msg(here()))
     sh.on_quit(Msg.QuitAsk)
     if std.os.windows() {
         // The Win32 shell has no fd watches. Both pipes are nonblocking.
@@ -111,6 +115,11 @@ priv fn shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     if a.fd >= 0 && m.accounts_wait() { sh.every("accounts", std.time.millis(5000), Msg.Set(.Accounts)) }
     // Nor does any say when it turns a hidden camera off.
     if a.fd >= 0 && !busy && !m.hidden && (m.sources.any { s => s.naps }) { sh.every("cameras", std.time.millis(5000), Msg.Poll) }
+    if a.fd >= 0 { for (name, ms, msg) in move features_timers(m) { sh.every(name, std.time.millis(ms), move msg) } }
+    // Keep the in-window recording/stream clock ticking even without a native clock layer.
+    if !m.native && !m.hidden && (m.rec is .Recording || m.stream is .Live) { sh.every("clock", std.time.millis(1000), Msg.Clock) }
+    // Notice exited projector helpers (and restart backoffs) even when the window is idle.
+    if projector_needs_poll(a.proj) { sh.every("projectors", std.time.millis(500), Msg.Clock) }
     // An answer about Cover that never comes is said, and then asked after until there is one.
     if m.cover_waits() { sh.every("cover", std.time.millis(500), Msg.Clock) }
     else if m.cover is .Unknown && a.fd >= 0 && !busy { sh.every("cover-ask", std.time.millis(1000), Msg.Poll) }
@@ -327,24 +336,57 @@ priv fn read_desktop(mut a: App, mut link: Option<Link>, desktop: Option<Link>) 
     quit
 }
 
+priv fn home_dir() -> str needs { std.sys.Env } {
+    if here() is .Windows { std.sys.Env.var("USERPROFILE") ?? "" } else { std.sys.Env.var("HOME") ?? "" }
+}
+
 /// Asks for the files the reducer wants, and puts what's picked where it goes.
-pub fn grant(mut a: App, mut link: Option<Link>) needs { std.os.Libc, WinPipe, UiDesktop, ui.desktop.Host, ProjectorHost } {
+pub fn grant(mut a: App, mut link: Option<Link>) needs { std.os.Libc, WinPipe, std.sys.Env, std.sys.Fs, UiDesktop, ui.desktop.Host, ProjectorHost } {
+    let os = here()
+    let home = home_dir()
     for x in std.mem.take(mut a.asks) {
         match x {
             .Choose { to, folder } => {
-                let now = if (typed_in(a.model, to)) is .Some(i) { a.model.typing[i].text.clone() } else { "" }
-                let got = try ui.desktop.open_files(ui.desktop.OpenFileOptions { prompt: .Some("Choose"), directory: if now.starts_with("/") { .Some(now) } else { .None }, can_choose_files: !folder, can_choose_directories: folder })
+                let dir = frame_choose_dir(a.model, to, folder, home, os)
+                let exts = frame_choose_exts(a.model, to, folder)
+                let multi = to.ends_with("[]")
+                let got = try ui.desktop.open_files(ui.desktop.OpenFileOptions {
+                    prompt: .Some("Choose"),
+                    directory: dir,
+                    can_choose_files: !folder,
+                    can_choose_directories: folder,
+                    allows_multiple: multi,
+                    allowed_extensions: exts,
+                })
                 match move got {
                     .Ok(files) => {
                         if move files is .Some(all) && !all.is_empty() {
-                            let out = update(mut a.model, .Form(.Put { to: to.clone(), value: js(all[0]) }))
+                            let value = frame_choose_value(to, all)
+                            let out = update(mut a.model, .Form(.Put { to: to.clone(), value }))
                             let _ = send_all(mut a, mut link, move out)
                         }
                     }
-                    .Err(e) => a.model.note = "Can't ask for a file: $e"
+                    .Err(e) => {
+                        let why = if e is .Unsupported { "File picker isn't available on this system; type the path instead" } else { "Can't ask for a file: $e" }
+                        frame_choose_error(mut a.model, to, why)
+                    }
                 }
             }
-            .Reveal(path) => { if (try ui.desktop.reveal_file(path)) is .Err(e) { a.model.note = "Can't show $path: $e" } }
+            .Reveal(path) => {
+                let is_rec = a.model.framex.reveal_recordings
+                a.model.framex.reveal_recordings = false
+                let full = frame_expand_home(path, home, os)
+                if is_rec && !folder_exists(full) {
+                    a.model.note = "The recording folder will be created when recording starts."
+                    a.model.desk.note_ms = std.num.max(a.model.now_ms, 1)
+                    continue
+                }
+                if (try ui.desktop.reveal_file(full)) is .Err(e) {
+                    if e is .Unsupported && UiDesktop.open_dir(full) { continue }
+                    a.model.note = if e is .Unsupported { "Can't open $full (no file manager available)" } else { "Can't show $full: $e" }
+                    a.model.desk.note_ms = std.num.max(a.model.now_ms, 1)
+                }
+            }
             // The address is good for one sign-in, so it isn't repeated anywhere.
             .Browse(url) => { if (try ui.desktop.open_url(url)).is_err() { account_failed(mut a.model, "Can't open the browser"); let _ = send_all(mut a, mut link, update(mut a.model, .Set(.Accounts))) } }
         }
@@ -353,9 +395,12 @@ pub fn grant(mut a: App, mut link: Option<Link>) needs { std.os.Libc, WinPipe, U
 
 priv fn step(mut a: App, mut link: Option<Link>, desktop: Option<Link>, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.os.Libc, WinPipe, std.sys.Clock, std.sys.Env, std.sys.Fs, UiDesktop, ui.desktop.Host, ProjectorHost } {
     a.model.now_ms = wall_ms()
+    let tz_min = a.model.now_ms / 60000
+    if tz_min != a.model.boardx.tz_at_min { a.model.boardx.tz_at_min = tz_min; a.model.boardx.tz_offset_sec = UiDesktop.tz_offset((a.model.now_ms / 1000).to_i64()) }
     // The typing can have gone out with something else before its timer got here.
     if msg is .Form(.Commit) && !a.model.typing_soon() { return }
     let keep = msg is .Keep
+    if msg is .Clock { a.second_at = 0 }
     if msg is .Relink {
         // One that took the call five seconds ago hasn't said a word since.
         if link.is_some() && !a.model.connected && !a.model.replacing { a.model.engine = .Down; a.model.engine_why = "It's running, but it isn't answering" }
@@ -365,6 +410,9 @@ priv fn step(mut a: App, mut link: Option<Link>, desktop: Option<Link>, move msg
         let out = update(mut a.model, move msg)
         send_all(mut a, mut link, move out)
     }
+    a.model.framex.image_host = a.image_host
+    if !frame_menu_allowed(a.model) || !(a.model.desk.menu is .None) { a.model.framex.menu = .None }
+    frame_sync_cover(mut a.model)
     let polled: Vec<Cmd> = []
     poll_projector_exits(mut a.proj, mut a.model, mut polled)
     if !polled.is_empty() { quit = send_all(mut a, mut link, move polled) || quit }
@@ -378,6 +426,7 @@ priv fn step(mut a: App, mut link: Option<Link>, desktop: Option<Link>, move msg
     if quit { cmds.quit() }
     if keep { keep_layouts(mut a) }
     if take_focus(mut a.model, ui.key("app")) is .Some(id) { cmds.focus(id) }
+    if a.model.deckx.want_paste { cmds.after(std.time.millis(1), Msg.Nop) }
     let due = a.model.next_due()
     if due > 0 && due != a.cue_at {
         a.cue_at = due
@@ -439,6 +488,8 @@ priv fn run_app(demo_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
     let eng_env = std.sys.Env.var("ISOCAST_ENGINE") ?? ""
     let is_remote = !eng_env.is_empty() && eng_env != "local"
     let a = App { model: if demo_only { demo_at(wall_ms()) } else { Model { mode: .Live, socket: default_file_path(std.sys.Env.var("ISOCAST_SOCKET"), "isocastd.sock"), explicit_endpoint: std.sys.Env.var_non_empty("ISOCAST_SOCKET").is_some() || std.sys.Env.var_non_empty("ISOCAST_DAEMON").is_some(), engine: .Starting, remote_engine: is_remote, templates: isocast.templates.list(), now_ms: wall_ms() } } }
+    a.model.boardx.tz_at_min = a.model.now_ms / 60000
+    a.model.boardx.tz_offset_sec = UiDesktop.tz_offset((a.model.now_ms / 1000).to_i64())
     if demo_only { prime(mut a.model) }
     a.layouts = layouts_path(!demo_only)
     if !a.layouts.is_empty() { load_layouts(mut a.model, std.sys.Fs.read_text(a.layouts) ?? "") }
@@ -467,8 +518,12 @@ priv fn run_app(demo_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
         if !attached && r.is_open(ui.app.MAIN) {
             attached = true
             clock = .None
-            a.model.native = UiSurfaceHost.attach(r.window_handle(ui.app.MAIN), font_dir)
-            if !a.model.native { std.sys.Stdio.eprintln("isocast-ui: no native layer host here; monitors and meters are drawn as stills") }
+            let kind = UiSurfaceHost.attach(r.window_handle(ui.app.MAIN), font_dir)
+            a.layer_host = kind is .Layers
+            a.model.native = a.layer_host && !(a.model.mode is .Live && a.model.remote_engine)
+            a.image_host = kind is .Images
+            a.model.framex.image_host = a.image_host
+            if kind is .None { std.sys.Stdio.eprintln("isocast-ui: no native layer host here; using RPC preview fallback") }
             if a.model.native && a.model.mode is .Demo { let _ = UiSurfaceHost.meter_source("") }
             let _ = r.with_window(ui.app.MAIN) { w => tabular(mut w) }
             r.invalidate(ui.app.MAIN)
@@ -481,7 +536,9 @@ priv fn run_app(demo_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
         }
         if !a.copy.is_empty() {
             let text = std.mem.take(mut a.copy)
-            let _ = r.with_window(ui.app.MAIN) { w => { if !w.clipboard_write(text) { a.model.set.bug.copied = false; a.model.set.failed = "Can't copy the path" } } }
+            let ok = false
+            let _ = r.with_window(ui.app.MAIN) { w => { ok = w.clipboard_write(text) } }
+            if !ok { frame_copy_failed(mut a.model, text); r.invalidate(ui.app.MAIN) }
         }
         if !a.invite.is_empty() {
             copy_invite(mut a) { code =>
@@ -491,22 +548,61 @@ priv fn run_app(demo_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
             }
             r.invalidate(ui.app.MAIN)
         }
+        let pasted = a.model.deckx.want_paste
+        if pasted {
+            let clip: Option<str> = .None
+            let _ = r.with_window(ui.app.MAIN) { w => clip = w.clipboard_read() }
+            deck_take_paste(mut a.model, clip)
+            r.invalidate(ui.app.MAIN)
+        }
         if r.find_slot(ui.app.MAIN) is .Some(ix) {
             if r.take_slot(ix) is .Some(lw) {
+                a.model.desk.room = lw.session.scene.vp()
                 let moved = follow(mut a.model, { id => lw.session.scene.scroll_of(id) })
                 if keys_at(mut a.model, lw.session.scene.focused()) { moved = true }
+                if !pasted && deck_sync_scene(mut a.model, lw.session.scene) { moved = true }
                 r.restore_slot(ix, move lw)
                 if moved { r.invalidate(ui.app.MAIN) }
             }
         }
         if attached { UiDesktop.listen(a.model.hears_keys()) }
-        if !a.model.native { continue }
-        bind_meters(mut a.model, meters_env, mut bound)
+        a.model.framex.image_host = a.image_host
+        if attached {
+            let want_native = a.layer_host && !(a.model.mode is .Live && a.model.remote_engine)
+            if a.model.native != want_native {
+                a.model.native = want_native
+                if !want_native && a.layer_host {
+                    configure_surfaces(a.model, mut clock)
+                    sync_surfaces([])
+                    placed.clear()
+                }
+                r.invalidate(ui.app.MAIN)
+            }
+        }
+        frame_sync_cover(mut a.model)
+        if !a.model.native {
+            if attached {
+                size_monitors(mut a.model, mut r)
+                let dirty = false
+                if a.image_host {
+                    bind_meters(mut a.model, meters_env, mut bound, false)
+                    configure_surfaces(a.model, mut clock)
+                    a.model.now_ms = wall_ms()
+                    if pump_image_host(mut a.model) { dirty = true }
+                }
+                frame_prune_slots(mut a.model)
+                if flush_fallback_images(mut a.model, mut r) { dirty = true }
+                if dirty { r.invalidate(ui.app.MAIN) }
+            }
+            continue
+        }
+        frame_prune_slots(mut a.model)
+        if flush_fallback_images(mut a.model, mut r) { r.invalidate(ui.app.MAIN) }
+        bind_meters(mut a.model, meters_env, mut bound, true)
         if here() is .Linux { size_monitors(mut a.model, mut r) }
         configure_surfaces(a.model, mut clock)
         if r.find_slot(ui.app.MAIN) is .Some(ix) {
             if r.take_slot(ix) is .Some(lw) {
-                a.model.desk.room = lw.session.scene.vp()
                 let now = [Placement { slot: p.slot_id, x: p.rect.x, y: p.rect.y, w: p.rect.w, h: p.rect.h, radius: p.radii.tl, visible: p.visible }
                     for p in lw.session.scene.surfaces()]
                 if !same_places(now, placed) {
@@ -519,12 +615,112 @@ priv fn run_app(demo_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
     }
     stop_all_projectors(mut a.proj)
     keep_layouts(mut a)
+    frame_reset_link(mut a.model)
+    let _ = flush_fallback_images(mut a.model, mut r)
     UiDesktop.close()
-    if a.model.native { UiSurfaceHost.detach() }
+    if a.layer_host || a.image_host { UiSurfaceHost.detach() }
     close_link(move desktop)
     close_link(move theirs)
     close_link(move link)
     0u8
+}
+
+priv fn apply_host_slot(mut s: FrameSlot, flags: u32, w: u32, h: u32, frames: u32) -> bool {
+    let ready = (flags & HOST_SLOT_IMAGE) != 0u32 && w > 0u32 && h > 0u32
+    let failed = (flags & HOST_SLOT_FAILED) != 0u32
+    let changed = s.host_ready != ready || s.host_w != w || s.host_h != h || s.host_frames != frames || s.host_failed != failed
+    s.host_ready = ready
+    s.host_failed = failed
+    s.host_w = w
+    s.host_h = h
+    s.host_frames = frames
+    changed
+}
+
+/// Uploads staged Linux memfd frames and reads AGM1 shared-memory meters on the UI thread.
+priv fn pump_image_host(mut m: Model) -> bool needs { UiSurfaceHost } {
+    let info: [u32; 12] = [0u32; 12]
+    let bits = UiSurfaceHost.pump(mut info)
+    let dirty = (bits & PUMP_VIDEO) != 0u32
+    if apply_host_slot(mut m.framex.program, info[0], info[1], info[2], info[3]) { dirty = true }
+    if apply_host_slot(mut m.framex.preview, info[4], info[5], info[6], info[7]) { dirty = true }
+    if apply_host_slot(mut m.framex.extra, info[8], info[9], info[10], info[11]) { dirty = true }
+    let live = (bits & PUMP_METERS_LIVE) != 0u32 && m.mode is .Live && !m.remote_engine
+    let was_live = m.framex.shm_meters
+    m.framex.shm_meters = live
+    let tick = m.framex.meter_tick
+    m.framex.meter_tick = false
+    let due = frame_meters_holding(m) && m.now_ms.saturating_sub(m.framex.meters_ms) >= 33
+    if live && ((bits & PUMP_METERS) != 0u32 || !was_live || tick || due) {
+        let fall = frame_meter_fall(mut m)
+        let now = m.now_ms
+        let cov = m.covered
+        let row: [f32; 4] = [-60.0f32; 4]
+        for i in 0..m.channels.len() {
+            let r = m.channels[i].meter_row
+            let (l, ri) = if r != std.u32.MAX && UiSurfaceHost.meter_read(r, mut row) { (row[0], row[1]) } else { (-60.0f32, -60.0f32) }
+            let pk = std.num.max(l, ri)
+            if cov && pk <= -59.9 {
+                let c = m.channels[i]
+                if c.level_db > -60.0 || c.right_db > -60.0 || c.peak_db > -60.0 {
+                    m.channels[i].level_db = -60.0
+                    m.channels[i].right_db = -60.0
+                    m.channels[i].peak_db = -60.0
+                    m.channels[i].peak_ms = 0
+                    dirty = true
+                }
+            } else if frame_push_channel_db(mut m.channels[i], l, ri, pk, now, fall) {
+                dirty = true
+            }
+        }
+    } else if was_live && !live {
+        dirty = true
+    }
+    dirty
+}
+
+priv fn flush_one_slot(mut s: FrameSlot, mut w: ui.Window, blocked: bool, mut count: u64) -> bool needs { ui.WindowHost } {
+    let dirty = false
+    if blocked {
+        s.pending = .None
+        if !s.img.is_none() { s.release = true }
+    }
+    if s.release {
+        s.release = false
+        if !s.img.is_none() {
+            w.release_image(s.img)
+            s.img = ui.ImageId.none()
+            s.w = 0u32
+            s.h = 0u32
+            dirty = true
+        }
+    }
+    if s.pending.take() is .Some(px) {
+        if !blocked && px.w > 0u32 && px.h > 0u32 {
+            let out = w.replace_image(s.img, px.rgba.view_of(), px.w.to_u64(), px.h.to_u64())
+            if !out.is_none() {
+                s.img = out
+                s.w = px.w
+                s.h = px.h
+                count += 1
+                dirty = true
+            }
+        }
+    }
+    dirty
+}
+
+/// Uploads or releases portable RPC fallback preview textures on the UI thread.
+priv fn flush_fallback_images(mut m: Model, mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { ui.WindowHost } {
+    let dirty = false
+    let off = !(m.mode is .Live) || !m.connected || m.hidden
+    let cov = m.covered
+    let _ = r.with_window(ui.app.MAIN) { mut w =>
+        if flush_one_slot(mut m.framex.program, mut w, off || cov, mut m.framex.rpc_frames) { dirty = true }
+        if flush_one_slot(mut m.framex.preview, mut w, off, mut m.framex.rpc_frames) { dirty = true }
+        if flush_one_slot(mut m.framex.extra, mut w, off || cov, mut m.framex.rpc_frames) { dirty = true }
+    }
+    dirty
 }
 
 /// Has each monitor ask for a picture as wide as it's drawn.
@@ -533,19 +729,23 @@ priv fn size_monitors(mut m: Model, mut r: ui.app.Runner<ui.app.Main, Msg>) need
     let _ = r.with_window(ui.app.MAIN) { w => { across = w.pixel_size().w.to_f32() } }
     if r.find_slot(ui.app.MAIN) is .Some(ix) {
         if r.take_slot(ix) is .Some(lw) {
-            let wide = lw.session.scene.vp().w
-            if across > 0.0 && wide > 0.0 { measure_monitors(mut m, lw.session.scene.surfaces(), across / wide) }
+            let vp = lw.session.scene.vp()
+            if across > 0.0 && vp.w > 0.0 {
+                let scale = across / vp.w
+                if m.native { measure_monitors(mut m, lw.session.scene.surfaces(), scale) }
+                else { frame_measure_layout(mut m, vp, scale) }
+            }
             r.restore_slot(ix, move lw)
         }
     }
 }
 
-/// Points the meter layers at the block the engine's status names, or at ISOCAST_METERS
-/// when it names none; once per name. The sample has made-up levels.
-priv fn bind_meters(mut m: Model, env: str, mut bound: str) needs { UiSurfaceHost } {
+/// Points the meter reader at the block the engine's status names, or at ISOCAST_METERS
+/// when it names none; once per name. Behind-chrome hosts animate synthetic levels in Demo.
+priv fn bind_meters(mut m: Model, env: str, mut bound: str, demo_synth: bool) needs { UiSurfaceHost } {
     if m.mode is .Demo {
-        if !bound.is_empty() { let _ = UiSurfaceHost.meter_source("") }
-        bound = ""
+        let want = if demo_synth { "" } else { "/none" }
+        if bound != want { let _ = UiSurfaceHost.meter_source(want); bound = want }
         return
     }
     // Nobody has a block called this, so its meters stay down.
@@ -1111,8 +1311,61 @@ test "an empty setting counts as none, and paths then come from the Library or t
 
 test "every snapshot scenario is a distinct screen" {
     let s = scenarios()
-    assert s.len() == 184
+    assert s.len() == 184 + features_screens().len()
     for i in 0..s.len() { for j in (i + 1)..s.len() { assert s[i].0 != s[j].0 } }
     assert s[4].1.studio && s[5].1.desk.daylight && s[12].1.desk.edit && s[14].1.tree().shows(.Vertical)
     assert s[17].1.desk.palette && s[17].1.desk.at == 2 && s[19].1.covered && s[19].1.rec is .Recording && s[19].1.stream is .Live
+}
+
+test "grant passes directory, extension filters and multi-select, and routes errors to the open sheet" {
+    provide { std.os.Libc, WinPipe, std.sys.Host, UiDesktop.Noop, ProjectorHost.Noop, ui.desktop.Host.Memory } {
+        let a = App { model: demo() }
+        a.model.now_ms = 1000
+        a.model.ed.kind = "image"
+        let link: Option<Link> = .None
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/tmp/a.png", "/tmp/b.png"]))
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/tmp/one.png"]))
+        a.asks.push(.Choose { to: "slides:s/add[]", folder: false })
+        a.asks.push(.Choose { to: "add:text", folder: false })
+        grant(mut a, mut link)
+        let calls = ui.desktop.MemoryDesktopCtrl.open_calls()
+        assert calls.len() == 2
+        assert calls[0].allows_multiple && calls[0].allowed_extensions.contains("png") && calls[0].can_choose_files && !calls[0].can_choose_directories
+        assert !calls[1].allows_multiple && calls[1].allowed_extensions.contains("svg")
+        assert a.model.ed.text == "/tmp/one.png"
+
+        // Multi-select delivers a JSON array to a `[]` target (e.g. set:test_files[]).
+        a.model.sheet = .Settings
+        a.model.set.base = jo([])
+        a.model.set.draft = jo([])
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/tmp/1.png", "/tmp/2.png"]))
+        a.asks.push(.Choose { to: "set:picked[]", folder: false })
+        grant(mut a, mut link)
+        assert look_up(a.model.set.draft, "picked[]") == ja([js("/tmp/1.png"), js("/tmp/2.png")])
+
+        // Windows drive directory is forwarded for folder pickers.
+        a.model.sheet = .Wizard
+        a.model.note = ""
+        a.model.wiz.folder = "C:\\Users\\u\\Videos"
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.None)
+        a.asks.push(.Choose { to: "wiz:folder", folder: true })
+        grant(mut a, mut link)
+        let calls2 = ui.desktop.MemoryDesktopCtrl.open_calls()
+        assert calls2.len() == 4 && calls2[3].directory == .Some("C:\\Users\\u\\Videos") && calls2[3].can_choose_directories && !calls2[3].can_choose_files
+
+        // Unsupported file dialog reports inside the open Wizard sheet, not m.note.
+        ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(.Unsupported))
+        a.asks.push(.Choose { to: "wiz:folder", folder: true })
+        grant(mut a, mut link)
+        assert a.model.wiz.failed.contains("File picker") && a.model.note.is_empty()
+
+        // Show Recordings explains when the folder does not exist yet instead of failing.
+        a.model.sheet = .None
+        a.model.framex.reveal_recordings = true
+        a.asks.push(.Reveal("/tmp/p79-does-not-exist-999999/Isocast"))
+        grant(mut a, mut link)
+        assert !a.model.framex.reveal_recordings && a.model.note.contains("created when recording starts")
+        assert ui.desktop.MemoryDesktopCtrl.revealed_files().is_empty()
+        close_link(move link)
+    }
 }

@@ -231,7 +231,7 @@ priv fn pump_pick(mut s: Server, timeout: i32) -> i32 needs { Host } {
     0
 }
 
-priv fn refresh_browser(mut s: Server, mut out: isocast.control.Outcome, id: str) -> std.json.Value fails { isocast.proto.RpcError } {
+priv fn refresh_browser(mut s: Server, mut out: isocast.control.Outcome, id: str) -> std.json.Value needs { std.sys.Fs } fails { isocast.proto.RpcError } {
     if !s.demand.running || !(s.ctl.engine_state is .Running) {
         fail wrong_state("browser sources run while the live engine does (while recording, streaming or showing frames); it loads their pages fresh when it starts")
     }
@@ -240,6 +240,17 @@ priv fn refresh_browser(mut s: Server, mut out: isocast.control.Outcome, id: str
     if pages.is_empty() { fail os_failed("the recording has no browser sources") }
     if !pages.contains(id) {
         fail os_failed("${std.json.encode(id)} is not a browser source of the recording; browser sources: ${std.text.join(pages, ", ")}")
+    }
+    for row in isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "sources")) {
+        if isocast.proto.text(row, "kind", "") == "browser" && isocast.proto.text(row, "id", "") == id {
+            if !browser_file_key(s.book.collection, row).is_empty() {
+                if (try publish_browser_page(s, row)) is .Err(e) {
+                    s.demand.roots_rev += 1
+                    fail isocast.proto.denied(redact.scrub(e.message))
+                }
+            }
+            break
+        }
     }
     // Browser helpers subscribe via watch. Advancing the generation, even on
     // two consecutive refreshes, leaves the saved page and revision untouched.
@@ -576,18 +587,20 @@ priv fn camera_feed(setup: isocast.proto.Setup, cfg: std.json.Value, fixed: bool
         "program" => {},
         "preview" => f.view = .Preview,
         "scene" => {
-            if !(setup.scenes.any { sc => sc.id == name }) { fail isocast.proto.invalid("virtual_camera.scene: expected a scene id") }
-            f.view = .Scene
+            if (setup.scenes.any { sc => sc.id == name }) { f.view = .Scene } else { name = "" }
         },
         "source" => {
-            let audio: Vec<str> = ["tone", "mic", "microphone", "system_audio", "application_audio"]
-            if !(setup.sources.any { src => src.id == name && !audio.contains(src.kind) }) { fail isocast.proto.invalid("virtual_camera.source: expected a video source id") }
-            f.view = .Source
+            let audio: Vec<str> = ["tone", "mic", "microphone", "audio_input", "system_audio", "desktop_audio", "desktop", "application_audio", "app_audio"]
+            if (setup.sources.find { src => src.id == name }) is .Some(src) {
+                if audio.contains(src.kind) { fail isocast.proto.invalid("virtual_camera.source: expected a video source id") }
+                f.view = .Source
+            } else { name = "" }
         },
         "vertical" | "canvas" => {
-            let k = setup.canvases.find_index { row => row.id == name } ?? fail isocast.proto.invalid("virtual_camera.canvas: missing canvas")
-            canvas = setup.canvases[k].clone()
-            f.view = .Canvas
+            if (setup.canvases.find_index { row => row.id == name }) is .Some(k) {
+                canvas = setup.canvases[k].clone()
+                f.view = .Canvas
+            } else { name = "" }
         },
         _ => fail isocast.proto.invalid("virtual_camera.target: expected program, preview, scene, source, vertical or canvas"),
     }
@@ -723,24 +736,29 @@ priv fn camera_picture(mut gpu: compositor.Engine, caps: compositor.BackendCaps,
         let state = d.clone()
         let name = std.text.from_utf8_slice(f.name[0..f.len]) ?? return
         let view = View { width: setup.canvas.width, height: setup.canvas.height }
+        let found = true
         match f.view {
-            .Scene => state.scene = setup.scenes.find_index { sc => sc.id == name } ?? return,
+            .Scene => if (setup.scenes.find_index { sc => sc.id == name }) is .Some(i) { state.scene = i } else { found = false },
             .Source => {
-                let i = setup.sources.find_index { src => src.id == name } ?? return
-                let (sw, sh) = live_surface_size(name, live, clips) ?? (setup.sources[i].width, setup.sources[i].height)
-                view = View { width: sw, height: sh, source: name.clone(), filtered: .Some(false) }
+                if (setup.sources.find_index { src => src.id == name }) is .Some(i) {
+                    let (sw, sh) = live_surface_size(name, live, clips) ?? (setup.sources[i].width, setup.sources[i].height)
+                    view = View { width: sw, height: sh, source: name.clone(), filtered: .Some(false) }
+                } else { found = false }
             },
             .Canvas => {
-                let i = setup.canvases.find_index { c => c.id == name } ?? return
-                view = View { width: setup.canvases[i].width, height: setup.canvases[i].height, canvas: name.clone() }
+                if (setup.canvases.find_index { c => c.id == name }) is .Some(i) {
+                    view = View { width: setup.canvases[i].width, height: setup.canvases[i].height, canvas: name.clone() }
+                } else { found = false }
             },
             .Preview => state.scene = d.preview ?? d.scene,
             _ => {},
         }
-        view.pattern_slot = .Some(pattern_slot)
-        view.time_ns = pts
-        picture = compose_resolved(mut gpu, caps, mut off, mut lcache, lctx, setup, state, slot, view, live, clips,
-            .None, mut screen, .Draw, false, .Live, caps.max_layers.to_u64())
+        if found {
+            view.pattern_slot = .Some(pattern_slot)
+            view.time_ns = pts
+            picture = compose_resolved(mut gpu, caps, mut off, mut lcache, lctx, setup, state, slot, view, live, clips,
+                .None, mut screen, .Draw, false, .Live, caps.max_layers.to_u64())
+        }
     }
     let w = picture.logical_width.to_f32()
     let h = picture.logical_height.to_f32()
@@ -764,7 +782,7 @@ priv fn camera_picture(mut gpu: compositor.Engine, caps: compositor.BackendCaps,
 }
 
 priv fn os_rpc(mut s: Server, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, mut req: isocast.proto.Request)
-    -> std.json.Value needs { Host } fails { isocast.proto.RpcError } {
+    -> std.json.Value needs { Host, std.sys.Fs } fails { isocast.proto.RpcError } {
     let method = req.method
     let p = req.params
     isocast.proto.authorize(caller, method, p)?

@@ -14,6 +14,7 @@ pub fn call(mut m: Model, mut out: Vec<Cmd>, method: str, move params: std.json.
     let id = m.next_id
     m.next_id += 1
     if edits_setup(method) && !(method is "template_apply" | "init_setup" || method.starts_with("library_")) { m.keep = true }
+    if method == "apply" { m.propsx.apply_rev = isocast.proto.get(params, "revision").as_u64() }
     m.pending.push(Pending { id, method: method.clone() })
     out.push(.Call { id, method: method.clone(), params })
 }
@@ -35,11 +36,12 @@ pub fn start_live(mut m: Model) -> Vec<Cmd> {
     m.past.asking = ""
     m.zoom = Zoom {}
     m.account_told = false
+    board_relink(mut m)
     let out: Vec<Cmd> = []
     call(mut m, mut out, "hello", no_params())
     call(mut m, mut out, "get", no_params())
     call(mut m, mut out, "status", no_params())
-    call(mut m, mut out, "watch", jo([("except", ja([js("progress"), js("telemetry"), js("tick")]))]))
+    call(mut m, mut out, "watch", jo([("except", ja([js("levels"), js("progress"), js("telemetry"), js("tick")]))]))
     call(mut m, mut out, "cue_list", no_params())
     out
 }
@@ -53,11 +55,17 @@ pub fn patch(mut m: Model, mut out: Vec<Cmd>, move p: std.json.Value, message: s
 pub fn patch_live(mut m: Model, mut out: Vec<Cmd>, move p: std.json.Value, message: str, run: str) { queue(mut m, mut out, Edit { patch: p, message: message.clone(), live: true, run: run.clone() }) }
 
 priv fn queue(mut m: Model, mut out: Vec<Cmd>, move e: Edit) {
+    if m.mode is .Live && m.propsx.raw_stale && props_is_scene_snapshot(e.patch) {
+        m.note = "The show changed elsewhere; repeat your last scene edit"
+        ask(mut m, mut out, "get")
+        return
+    }
     m.redo_ids.clear()
     let was = m.raw.clone()
     show_patch(mut m, e.patch)
     if !(m.mode is .Live) { return }
     e.patch = said_to(m, was, e.patch)
+    if props_is_scene_snapshot(e.patch) { e.base_rev = .Some(if editing(m) { m.propsx.apply_rev ?? m.revision } else { m.revision }) }
     let n = m.edits.len()
     if n > 0 && !e.run.is_empty() && m.edits[n - 1].run == e.run { m.edits[n - 1] = move e } else { m.edits.push(move e) }
     next_edit(mut m, mut out)
@@ -66,7 +74,7 @@ priv fn queue(mut m: Model, mut out: Vec<Cmd>, move e: Edit) {
 /// Sends a live edit. One made in Studio Mode is of the preview, which a running engine lets go
 /// of with every edit, so it's asked for again in the same breath and the monitor never blinks.
 pub fn live_apply(mut m: Model, mut out: Vec<Cmd>, p: std.json.Value, message: str) {
-    call(mut m, mut out, "apply", jo([("patch", p.clone()), ("revision", jn(m.revision)), ("message", js(message)), ("live", jn(true))]))
+    call(mut m, mut out, "apply", jo([("patch", p.clone()), ("revision", jn(m.revision)), ("message", js(message)), ("by", js("app")), ("live", jn(true))]))
     if m.studio && !m.preview.is_empty() { call(mut m, mut out, "preview", jo([("scene", js(m.preview))])) }
 }
 
@@ -112,10 +120,35 @@ priv fn next_edit(mut m: Model, mut out: Vec<Cmd>) {
     if editing(m) { return }
     if !m.edits.is_empty() {
         let e = m.edits.remove(0) ?? return
-        if e.live { live_apply(mut m, mut out, e.patch, e.message) } else { call(mut m, mut out, "apply", jo([("patch", e.patch), ("revision", jn(m.revision)), ("message", js(e.message))])) }
+        if e.full {
+            if m.boardx.raw_stale || m.propsx.raw_stale || e.base != m.revision {
+                m.edits = [x.clone() for x in m.edits if !x.full]
+                let _ = props_drop_snapshot_edits(mut m)
+                m.boardx.raw_stale = true
+                m.propsx.raw_stale = true
+                m.note = "The setup changed elsewhere. Your change wasn't applied; try again."
+                ask(mut m, mut out, "get")
+                return
+            }
+            call(mut m, mut out, "apply", jo([("setup", e.patch), ("revision", jn(e.base)), ("message", js(e.message)), ("by", js("app"))]))
+        } else {
+            if e.base_rev is .Some(r) && (r != m.revision || m.propsx.raw_stale) {
+                m.edits.clear()
+                m.boardx.raw_stale = true
+                m.propsx.raw_stale = true
+                m.note = "The show changed elsewhere; repeat your last scene edit"
+                ask(mut m, mut out, "get")
+                return
+            }
+            if e.live { live_apply(mut m, mut out, e.patch, e.message) }
+            else { call(mut m, mut out, "apply", jo([("patch", e.patch), ("revision", jn(m.revision)), ("message", js(e.message)), ("by", js("app"))])) }
+        }
         return
     }
-    for method in std.mem.take(mut m.due) { call(mut m, mut out, method, no_params()) }
+    for method in std.mem.take(mut m.due) {
+        if (try method.strip_prefix("hotkey:")) is .Ok(id) { fire_binding(mut m, mut out, id) }
+        else { call(mut m, mut out, method, no_params()) }
+    }
 }
 
 /// Calls `method` once every edit made before it has landed, so a source switched to
@@ -127,7 +160,7 @@ pub fn after_edits(mut m: Model, mut out: Vec<Cmd>, method: str) {
 
 /// A change to one source's item in the scene being edited.
 pub fn item_patch(m: Model, source: str, fields: std.json.Value) -> std.json.Value {
-    jo([("scenes", ja([jo([("id", js(m.edited())), ("items", ja([merge(jo([("source", js(source))]), fields)]))])]))])
+    props_item_patch(m, m.edited(), source, fields)
 }
 
 priv fn canvas_patch(id: str, fields: std.json.Value) -> std.json.Value {
@@ -249,6 +282,7 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
     let _ = m.pending.remove(i) ?? Pending { id: 0, method: "" }
     if method == "cover" && (id != m.cover_id || !m.cover_waits()) { return }
     if past_reply(mut m, mut out, method, v) { return }
+    if features_reply(mut m, mut out, id, method, v) { return }
     if method == "mouse_zoom" { zoom_reply(mut m, v); return }
     let err = isocast.proto.get(v, "error")
     if !err.is_null() {
@@ -259,7 +293,7 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
         if method == "projector_close" { m.projector_close_failed = true }
         if method.starts_with("projector_") && method != "projector_list" { ask(mut m, mut out, "projector_list") }
         if method.starts_with("replay_") && method != "replay_status" { ask(mut m, mut out, "replay_status") }
-        if edits_setup(method) { ask(mut m, mut out, "get") }
+        let dropped_full = if edits_setup(method) { m.boardx.raw_stale = true; ask(mut m, mut out, "get"); board_drop_full_edits(mut m, mut out) } else { false }
         // The edits left need the revision that brings; a recording needn't wait for it.
         if method == "get" || edits_setup(method) && m.edits.is_empty() { next_edit(mut m, mut out) }
         if method == "status" && !m.cover_waits() && id >= m.cover_id && m.covered { cover_unknown(mut m) }
@@ -280,12 +314,22 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
         let missing = (isocast.proto.get(err, "code").as_i64() ?? 0) == isocast.proto.METHOD_NOT_FOUND
         let why = isocast.proto.text(err, "message", "failed")
         let said = if missing { "This engine can't do that yet" } else if why.contains("stop outputs before") { "Stop recording and streaming to change this" } else { why.replace("$method: ", "") }
-        if looks(method) { if m.told(method).is_null() { learn(mut m, method, jo([])) }; if method != "obs_discover" { return } }
+        if looks(method) {
+            if method != "obs_discover" && m.told(method).is_null() { learn(mut m, method, jo([])) }
+            if method != "obs_discover" && !(m.sheet is .Wizard && (method is "devices" | "permissions")) { return }
+        }
         if edits_setup(method) { draft_refused(mut m, said) }
         wizard_failed(mut m, method, said)
-        if m.sheet is .Wizard { return }
-        if m.sheet is .Settings { m.set.failed = if method == "obs_discover" { "" } else { said }; return }
-        if m.sheet is .Takes | .AddSource | .History { m.ed.failed = if m.sheet is .History { restore_refused(said) } else { said }; if m.sheet is .Takes | .AddSource { return } }
+        if m.sheet is .Wizard {
+            if method is "obs_discover" | "request_permissions" | "open_permission_settings" | "screen_pick" | "devices" | "permissions" | "import_obs" | "speed_test" | "optimize" {
+                m.wiz.failed = said
+                return
+            }
+            if method is "init_setup" | "template_apply" | "library_import_obs" | "apply" { return }
+        }
+        let quit_stop = m.leaving_app is .Stopping && (method is "stop" | "request_stop" | "stream_stop")
+        if !quit_stop && m.sheet is .Settings { m.set.failed = said; return }
+        if !quit_stop && m.sheet is .Takes | .AddSource | .History { m.ed.failed = if m.sheet is .History { restore_refused(said) } else { said }; if m.sheet is .Takes | .AddSource { return } }
         let failed = if method == "cover" { if m.cover_want { "Can't cover the program" } else { "Can't uncover the program" } } else { failure(method) }
         if !failed.is_empty() {
             // Said until it's seen to: nobody should find out later that it isn't recording.
@@ -293,14 +337,16 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
             if m.leaving_app is .Stopping { m.leaving_app = .Asking }
             return
         }
-        m.note = if missing { "This engine has no ${method.replace("_", " ")} yet" } else if why.starts_with("$method:") { why } else { "$method: $why" }
+        if !dropped_full { m.note = if missing { "This engine has no ${method.replace("_", " ")} yet" } else if why.starts_with("$method:") { why } else { "$method: $why" } }
         return
     }
     let result = isocast.proto.get(v, "result")
     // data_set and cover have independent revision counters.
+    let prev_rev = m.revision
     if method == "get" || edits_setup(method) {
         m.revision = isocast.proto.number(result, "revision", m.revision)
     }
+    if edits_setup(method) { board_edit_replied(mut m, mut out, method, prev_rev, result) }
     if method == "apply" { m.set.sent = std.json.Value.Null }
     wizard_done(mut m, mut out, method)
     if settings_reply(mut m, mut out, method, result) {
@@ -333,6 +379,7 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
             if (caps.any { c => c == js("virtual_camera_status") }) { ask(mut m, mut out, "virtual_camera_status") }
             if m.sheet is .Settings { let g = m.set.page; page_calls(mut m, mut out, g) }
             if m.sheet is .Connect && m.connect_tab is .Accounts { ask_accounts(mut m, mut out) }
+            features_hello(mut m, mut out)
         }
         "chat_read" => chat_page(mut m, mut out, result)
         "projector_list" | "projector_close" => projector_list(mut m, result)
@@ -419,13 +466,17 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
                 m.template = m.installing.clone()
                 m.installing = ""
                 m.sheet = .None
-                apply_setup(mut m, result)
+                if isocast.proto.get(result, "setup").is_object() {
+                    apply_setup(mut m, result)
+                }
                 rebase_draft(mut m)
-                m.note = "Using the ${m.collection} template"
+                let col_label = isocast.proto.text(result, "collection", m.collection)
+                m.note = "Using the $col_label template"
+                wonder(mut m, mut out, "library", no_params())
                 ask(mut m, mut out, "status")
             }
             if method == "history_undo" { m.template = ""; m.undid = true; m.note = "Undone" }
-            if method == "history_restore" { m.note = if m.redo_ids.is_empty() { "Restored" } else { "Redone" }; let _ = m.redo_ids.pop() ?? "" }
+            if method == "history_restore" { let said = std.mem.take(mut m.boardx.undo_said); m.note = if !said.is_empty() { said } else if m.redo_ids.is_empty() { "Restored" } else { "Redone" }; let _ = m.redo_ids.pop() ?? "" }
             if method is "history_undo" | "history_restore" { m.redo_at = m.revision }
             next_edit(mut m, mut out)
             // Mid-drag the window is ahead of the engine, so its setup waits.
@@ -439,11 +490,12 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
 priv const REPLAY_SAVED: str = "Replay saved"
 
 priv fn on_event(mut m: Model, mut out: Vec<Cmd>, p: std.json.Value) {
+    if features_event(mut m, mut out, p) { return }
     if chat_event(p) is .Some(e) { let _ = m.hub.push(e); sync_chat(mut m); return }
     let kind = isocast.proto.text(p, "type", "")
     // The 10 Hz status event only carries recording progress. State edges arrive
     // separately, and the window asks for the numbers once a second.
-    if kind == "status" && isocast.proto.get(p, "live").is_object() { return }
+    if kind == "levels" || kind == "refused" || (kind == "status" && isocast.proto.get(p, "live").is_object()) { return }
     if kind == "projectors" { projector_list(mut m, p); return }
     // It names the platform and nothing else; who's signed in is for this window to ask.
     if kind == "account" { m.account_told = true; ask_accounts(mut m, mut out); return }
@@ -457,7 +509,7 @@ priv fn on_event(mut m: Model, mut out: Vec<Cmd>, p: std.json.Value) {
         if kind == "remote_heartbeat" { return }
         // Events lack a window id. Check the current window before removing its code.
         if kind == "remote_paired" || kind == "remote_disabled" { ask(mut m, mut out, "remote_status") }
-        ask(mut m, mut out, "remote_clients")
+        if !m.remote_engine || m.sheet is .Connect { ask(mut m, mut out, "remote_clients") }
         return
     }
     if kind == "hotkey_fired" {
@@ -477,13 +529,15 @@ priv fn on_event(mut m: Model, mut out: Vec<Cmd>, p: std.json.Value) {
         let now = isocast.proto.number(p, "revision", m.revision)
         // The steps of a drag come back as news too. Anybody else's are looked at even so.
         let ours = m.canvas.grip is .Some(g) && g.sent.is_some() && (editing(m) || now <= m.revision)
+        if now > m.revision && !ours { m.boardx.raw_stale = true }
         m.revision = now
         if ours { m.canvas.late = true; return }
         ask(mut m, mut out, "get")
     } else if kind == "virtual_camera" {
         let cam = isocast.proto.get(p, "camera")
         if cam.is_object() { learn(mut m, "virtual_camera_status", cam) }
-    } else if kind.starts_with("cue_") { ask(mut m, mut out, "cue_list") }
+    } else if kind == "library_changed" { wonder(mut m, mut out, "library", no_params()) }
+    else if kind.starts_with("cue_") || kind == "cues_changed" { ask(mut m, mut out, "cue_list") }
     ask(mut m, mut out, "status")
 }
 
@@ -577,12 +631,12 @@ pub fn chat_event(p: std.json.Value) -> Option<chat.Event> {
     }
 }
 
-priv fn changes_show(method: str) -> bool { method is "start" | "stop" | "pause" | "resume" | "switch_scene" | "preview" | "take" | "cover" | "stream_start" | "stream_stop" }
+priv fn changes_show(method: str) -> bool { method is "start" | "stop" | "request_stop" | "pause" | "resume" | "switch_scene" | "preview" | "clear_preview" | "take" | "cover" | "stream_start" | "stream_stop" }
 
 /// What didn't happen, for the calls whose failure stays on screen.
 priv fn failure(method: str) -> str {
     match method {
-        "start" => "Can't start recording", "stop" => "Can't stop recording", "pause" => "Can't pause recording", "resume" => "Can't resume recording"
+        "start" => "Can't start recording", "stop" | "request_stop" => "Can't stop recording", "pause" => "Can't pause recording", "resume" => "Can't resume recording"
         "stream_start" => "Can't go live", "stream_stop" => "Can't end the stream", _ => ""
     }
 }
@@ -632,23 +686,7 @@ priv fn keep_scene(mut m: Model, mut out: Vec<Cmd>, v: std.json.Value) {
 /// Every stream destination row in a status reply across the main canvas and
 /// extra canvases, falling back to `stream` / `stream.destinations` for older
 /// daemon replies.
-priv fn all_stream_rows(v: std.json.Value) -> Vec<std.json.Value> {
-    let rows: Vec<std.json.Value> = []
-    let main_list = isocast.proto.items(isocast.proto.get(v, "streams"))
-    if !main_list.is_empty() {
-        for d in main_list { rows.push(d.clone()) }
-    } else {
-        let row = isocast.proto.get(v, "stream")
-        if row.is_object() {
-            rows.push(row.clone())
-            for d in isocast.proto.items(isocast.proto.get(row, "destinations")) { rows.push(d.clone()) }
-        }
-    }
-    for c in isocast.proto.items(isocast.proto.get(v, "canvases")) {
-        for d in isocast.proto.items(isocast.proto.get(c, "streams")) { rows.push(d.clone()) }
-    }
-    rows
-}
+priv fn all_stream_rows(v: std.json.Value) -> Vec<std.json.Value> { [row.clone() for (_, row) in board_stream_pairs(v)] }
 
 priv fn combined_stream_state(rows: Vec<std.json.Value>) -> Stream {
     let best: Stream = .Offline
@@ -678,13 +716,13 @@ priv fn live_told_ms(rows: Vec<std.json.Value>) -> Option<u64> {
 /// A status written before the engine heard our last command would undo it on screen, so
 /// what that command changes waits for its answer, which asks for the status again.
 pub fn apply_status(mut m: Model, v: std.json.Value) {
-    let waits = m.due.contains("start") || asked(m, "start") || asked(m, "stop") || asked(m, "pause") || asked(m, "resume")
+    let waits = m.due.contains("start") || asked(m, "start") || asked(m, "stop") || asked(m, "request_stop") || asked(m, "pause") || asked(m, "resume")
     if !waits { apply_recording(mut m, v) }
-    if !(m.keep || asked(m, "switch_scene") || asked(m, "take") || asked(m, "preview")) {
+    if !(m.keep || asked(m, "switch_scene") || asked(m, "take") || asked(m, "preview") || asked(m, "clear_preview")) {
         let scene = isocast.proto.text(v, "scene", "")
         if !scene.is_empty() { m.program = scene }
         let preview = isocast.proto.text(v, "preview", "")
-        if isocast.proto.get(v, "preview").is_str() { m.preview = preview }
+        if isocast.proto.get(v, "preview").is_str() { m.preview = preview } else if !m.studio { m.preview = "" }
     }
     if !(asked(m, "stream_key_set") || asked(m, "stream_key_clear")) {
         let row = isocast.proto.get(v, "stream")
@@ -709,6 +747,7 @@ pub fn apply_status(mut m: Model, v: std.json.Value) {
     m.meter_shm = isocast.proto.text(v, "meter_shm", m.meter_shm)
     if !m.replacing { m.connected = true }
     read_numbers(mut m, v)
+    board_read_status(mut m, v)
 }
 
 /// Which cameras are off for now. One that's turned off says so in the setup.
@@ -823,7 +862,9 @@ priv fn trail(mut points: Vec<f32>, x: f32) {
 
 /// Scenes, sources, projectors and the advisor from a `get` reply.
 pub fn apply_setup(mut m: Model, result: std.json.Value) {
+    m.propsx.raw_stale = false
     let setup = if isocast.proto.get(result, "setup").is_object() { isocast.proto.get(result, "setup") } else { result.clone() }
+    m.boardx.raw_stale = false
     apply_show(mut m, setup)
     sync_projectors(mut m)
     m.setup = snapshot_from_setup(setup)
@@ -881,24 +922,8 @@ pub fn snapshot_from_setup(raw: std.json.Value) -> isocast.advisor.Snapshot {
     s
 }
 
-priv fn cue_label(words: str) -> str {
-    if !words.starts_with("In ") { return words.clone() }
-    let at = std.text.find(words, ", ") catch { NotFound => return words.clone() }
-    let rest = words[(at + 2)..words.len()].clone()
-    if rest.is_empty() { return words.clone() }
-    "${std.text.ascii_upper_str(rest[0..1].clone())}${rest[1..rest.len()]}"
-}
-
 /// The daemon's cue view (`cue_list` and every cue call reply with it).
-pub fn apply_cues(mut m: Model, r: std.json.Value) {
-    m.cues_held = isocast.proto.flag(r, "held", false)
-    m.cues = []
-    for c in isocast.proto.items(isocast.proto.get(r, "cues")) {
-        let left = ((isocast.proto.get(c, "seconds_left").as_f64() ?? 0.0) * 1000.0).round().to_u64()
-        let due = if isocast.proto.text(c, "state", "") == "scheduled" { m.now_ms + left } else { 0u64 }
-        m.cues.push(CueRow { id: isocast.proto.text(c, "id", ""), label: cue_label(isocast.proto.text(c, "words", "")), due_ms: due, left_ms: left })
-    }
-}
+pub fn apply_cues(mut m: Model, r: std.json.Value) { board_apply_cues(mut m, r) }
 
 test "live mode turns actions into daemon calls and replies into state" {
     let m = demo()
@@ -1247,7 +1272,7 @@ test "all seven templates build setups that validate cleanly, with plain codec n
 test "the daemon's cue view becomes rows with countdowns" {
     let m = Model { mode: .Live, now_ms: 1000 }
     apply_cues(mut m, isocast.proto.parse_json("{\"held\":false,\"cues\":[{\"id\":\"end\",\"words\":\"In 90 seconds, switch to \\\"Ending\\\"\",\"state\":\"scheduled\",\"seconds_left\":90.0}]}")?)
-    assert m.cues.len() == 1 && m.cues[0].label == "Switch to \"Ending\"" && m.cues[0].due_ms == 91000 && !m.cues[0].local
+    assert m.cues.len() == 1 && m.cues[0].label == "Switch to \u{201c}Ending\u{201d}" && m.cues[0].due_ms == 91000 && !m.cues[0].local
 }
 
 test "every advisor fix becomes a setup patch that adds no validation problems, or says it needs the operator" {
@@ -1273,7 +1298,7 @@ test "every advisor fix becomes a setup patch that adds no validation problems, 
         .SplitVodTrack { output_id: "main" }, .SetInputRate { input_id: mic.clone(), hz: 48000 }, .SetInputGainDelta { input_id: mic.clone(), tenths: 30 },
         .RouteMic { input_id: mic.clone() }, .SetEncoderLoadHint { constrained: true }, .DisableLookaheadAq { output_id: "main" },
         .SetBrowserSourceFps { source_id: src.clone(), fps: 30 }, .UnloadHiddenSource { source_id: src.clone() }, .ShareCapture { source_id: src.clone(), with_id: src.clone() },
-        .SetProjectorPolicy { output_id: "lyrics", keep_running_when_hidden: true }, .FitOutput { output_id: "lyrics" },
+        .SetProjectorPolicy { output_id: "main", keep_running_when_hidden: true }, .FitOutput { output_id: "main" },
         .EnableBackupRecording { canvas_id: "main" }, .InhibitDisplaySleep { enable_dnd: true }, .SetAutoRollover { bytes: 4000000000 },
         .SetUploadBudget { total_kbps: 9000 },
         .SetRefresh { display_id: "screen", refresh: isocast.advisor.Rate {} }, .ExtendDisplay { display_id: "screen" },

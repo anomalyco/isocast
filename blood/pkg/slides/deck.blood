@@ -134,9 +134,8 @@ pub fn ServiceOrder.item(order: ServiceOrder, i: u64) -> Option<view Item> {
     order.items.get_view(i)
 }
 
-pub fn ServiceOrder.push(mut order: ServiceOrder, move item: Item) fails { Error } {
-    if order.items.len() >= MAX_ITEMS { fail .TooManyItems }
-    let seq: Vec<Cue> = match item {
+priv fn item_sequence(item: Item) -> Vec<Cue> fails { Error } {
+    match item {
         .Song(deck, a) => a.expand(deck)?,
         .Header(label) => { check_text(label)?; [] },
         .Scripture(reference, body) => {
@@ -148,8 +147,69 @@ pub fn ServiceOrder.push(mut order: ServiceOrder, move item: Item) fails { Error
         .Announcement(text) => { check_text(text)?; [Cue { section: 0, slide: 0 }] },
         .Blank => [Cue { section: 0, slide: 0 }],
     }
+}
+
+pub fn ServiceOrder.push(mut order: ServiceOrder, move item: Item) fails { Error } {
+    if order.items.len() >= MAX_ITEMS { fail .TooManyItems }
+    let seq = item_sequence(item)?
     order.items.push(item)
     order.sequences.push(seq)
+}
+
+pub fn ServiceOrder.insert(mut order: ServiceOrder, index: u64, move item: Item) fails { Error } {
+    if index > order.items.len() { fail .InvalidPosition }
+    if order.items.len() >= MAX_ITEMS { fail .TooManyItems }
+    let seq = item_sequence(item)?
+    order.items.insert(index, move item) ?? fail .InvalidPosition
+    order.sequences.insert(index, move seq) ?? fail .InvalidPosition
+}
+
+pub fn ServiceOrder.replace(mut order: ServiceOrder, index: u64, move item: Item) fails { Error } {
+    if index >= order.items.len() { fail .InvalidPosition }
+    let seq = item_sequence(item)?
+    order.items[index] = move item
+    order.sequences[index] = move seq
+}
+
+pub fn ServiceOrder.remove(mut order: ServiceOrder, index: u64) fails { Error } {
+    if index >= order.items.len() { fail .InvalidPosition }
+    let _ = order.items.try_remove(index)
+    let _ = order.sequences.try_remove(index)
+}
+
+pub fn ServiceOrder.move_item(mut order: ServiceOrder, from: u64, to: u64) fails { Error } {
+    if from >= order.items.len() || to >= order.items.len() { fail .InvalidPosition }
+    if from == to { return }
+    let .Some(item) = order.items.try_remove(from) else { fail .InvalidPosition }
+    let .Some(seq) = order.sequences.try_remove(from) else { fail .InvalidPosition }
+    order.items.insert(to, move item) ?? fail .InvalidPosition
+    order.sequences.insert(to, move seq) ?? fail .InvalidPosition
+}
+
+pub fn ServiceOrder.slide_count(order: ServiceOrder, i: u64) -> u64 {
+    if i >= order.sequences.len() { 0 } else { order.sequences[i].len() }
+}
+
+pub fn ServiceOrder.slide(order: ServiceOrder, i: u64, s: u64) -> Option<Slide> {
+    if i >= order.sequences.len() || s >= order.sequences[i].len() { return .None }
+    .Some(slide_at(order, i, s))
+}
+
+pub fn ServiceOrder.has_playable(order: ServiceOrder) -> bool {
+    order.sequences.any { seq => !seq.is_empty() }
+}
+
+pub fn ServiceOrder.first_playable_near(order: ServiceOrder, preferred: u64) -> Option<u64> {
+    let start = std.num.min(preferred, order.sequences.len())
+    for i in start..order.sequences.len() {
+        if !order.sequences[i].is_empty() { return .Some(i) }
+    }
+    let i = start
+    while i > 0 {
+        i -= 1
+        if !order.sequences[i].is_empty() { return .Some(i) }
+    }
+    .None
 }
 
 pub fn ServiceOrder.to_json(order: ServiceOrder) -> str { std.json.encode(order.items) }
@@ -293,6 +353,41 @@ pub fn Presenter.set_chords(mut p: Presenter, show: bool, steps: i32) {
 }
 pub fn Presenter.set_stage_message(mut p: Presenter, move msg: Option<str>) { p.message = msg }
 pub fn Presenter.set_timer(mut p: Presenter, move timer: Option<Timer>) { p.timer = timer }
+pub fn Presenter.layer(p: Presenter) -> Layer { p.layer }
+pub fn Presenter.chords(p: Presenter) -> bool { p.chords }
+pub fn Presenter.transpose_steps(p: Presenter) -> i32 { p.transpose_by }
+pub fn Presenter.stage_message(p: Presenter) -> Option<str> { p.message.clone() }
+pub fn Presenter.lower_page(p: Presenter) -> u64 { p.page }
+pub fn Presenter.position(p: Presenter) -> (u64, u64) { (p.item, p.slide) }
+
+pub fn layer_name(l: Layer) -> str {
+    match l { .Live => "live", .ClearText => "clear_text", .ClearAll => "clear_all", .Blackout => "blackout", .Logo => "logo" }
+}
+
+pub fn parse_layer(s: str) -> Option<Layer> {
+    match s {
+        "live" => .Some(.Live),
+        "clear_text" => .Some(.ClearText),
+        "clear_all" => .Some(.ClearAll),
+        "blackout" => .Some(.Blackout),
+        "logo" => .Some(.Logo),
+        _ => .None,
+    }
+}
+
+pub fn footer_name(f: Footer) -> str {
+    match f { .First => "first", .Last => "last", .All => "all", .None => "none" }
+}
+
+pub fn parse_footer(s: str) -> Option<Footer> {
+    match s {
+        "first" => .Some(.First),
+        "last" => .Some(.Last),
+        "all" => .Some(.All),
+        "none" => .Some(.None),
+        _ => .None,
+    }
+}
 
 priv fn footer(p: Presenter) -> str {
     let item = p.order.items[p.item]
@@ -451,4 +546,27 @@ test "order JSON limits apply per item and before decoding excess entries" {
     assert (try ServiceOrder.from_json(extra)) is .Err(.TooManyItems)
     assert (try ServiceOrder.from_json("[]{}")) is .Err(.InvalidJson)
     assert (try Presenter.new(ServiceOrder.new())) is .Err(.InvalidPosition)
+}
+
+test "ServiceOrder insert, replace, move_item, remove and playable helpers" {
+    let order = ServiceOrder.new()
+    assert !order.has_playable() && order.first_playable_near(0).is_none()
+    order.push(.Header("Top"))?
+    assert !order.has_playable()
+    order.insert(1, .Announcement("One"))?
+    order.insert(1, .Scripture("John 1:1", "In the beginning"))?
+    assert order.len() == 3 && order.has_playable() && order.first_playable_near(0) == .Some(1)
+    assert order.slide_count(0) == 0 && order.slide_count(1) == 1
+    order.move_item(2, 1)?
+    assert order.slide(1, 0) is .Some(s) && s.text == "One"
+    order.replace(1, .Announcement("Updated"))?
+    assert order.slide(1, 0) is .Some(u) && u.text == "Updated"
+    assert (try order.move_item(0, 9)) is .Err(.InvalidPosition)
+    assert (try order.insert(9, .Blank)) is .Err(.InvalidPosition)
+    assert (try order.replace(9, .Blank)) is .Err(.InvalidPosition)
+    assert (try order.remove(9)) is .Err(.InvalidPosition)
+    order.remove(1)?
+    assert order.len() == 2 && order.first_playable_near(9) == .Some(1)
+    assert parse_layer(layer_name(.ClearAll)) == .Some(.ClearAll) && parse_layer("nope").is_none()
+    assert parse_footer(footer_name(.First)) == .Some(.First) && parse_footer("nope").is_none()
 }
