@@ -278,7 +278,7 @@ priv fn finalize_sink_at(mut s: Sink, take_samples: Option<u64>) needs { mediaio
     if s.mux.samples < lo || s.mux.samples > hi { fail fault("incomplete audio") }
 }
 
-priv fn write_take(b: Bridge, cfg: Settings, run: u64, take: u64, delay: u32, reserve: f64, audio: bool, sizes: [(u32, u32); 18], main_fps: u32, video: codec.VideoCodec, mut headers: Vec<Vec<u8>>)
+priv fn write_take(b: Bridge, buf: WriterBuffer, cfg: Settings, run: u64, take: u64, delay: u32, reserve: f64, audio: bool, sizes: [(u32, u32); 18], main_fps: u32, video: codec.VideoCodec, mut headers: Vec<Vec<u8>>)
     needs { std.sys.Fs, mediaio.Storage, Host, reactor.Reactor } fails { Fault } {
     let d = b.desired.with { mut v => v.clone() }
     let identify = cfg.os == "linux" && cfg.hwtest == "encoder"
@@ -355,7 +355,8 @@ priv fn write_take(b: Bridge, cfg: Settings, run: u64, take: u64, delay: u32, re
     let warned = false
     let floor_bytes = std.num.max(d.reserve_bytes, reserve+524288.0)
     loop {
-        let msg = b.disk.recv() ?? { salvage_open_sinks(mut sinks); fail fault("writer stopped") }
+        let item = writer_buf_pop(buf) ?? { salvage_open_sinks(mut sinks); fail fault("writer stopped") }
+        let msg = item.msg
         if msg is .Persist {
             if begin_live_manifest_persist(b, run, take, mpath) is .Some(json) {
                 manifest_retry = write_live_manifest(b, cfg, wdirs.proj_pin, run, take, mpath, json, mut manifest_retries)
@@ -478,9 +479,8 @@ priv fn write_take(b: Bridge, cfg: Settings, run: u64, take: u64, delay: u32, re
             continue
         }
         let .Data(p) = msg else { fail fault("overlapping takes") }
-        let _ = b.queued.fetch_sub(1, .AcqRel)
-        let bytes = copy_packet(p)
-        if !b.written.try_push(p.token) { fail fault("writer return ring overflow") }
+        if item.ring_overflow { fail fault("writer return ring overflow") }
+        let bytes = move item.bytes
         if p.output >= sinks.len() { fail fault("unknown output") }
         // The packet bank identifies the encoder that actually delivered video,
         // even when the first choice fell back after probing.
@@ -537,15 +537,17 @@ priv fn write_take(b: Bridge, cfg: Settings, run: u64, take: u64, delay: u32, re
     }
 }
 
-priv fn writer(b: Bridge, video: codec.VideoCodec, cfg: Settings)
+priv fn writer_io(b: Bridge, buf: WriterBuffer, video: codec.VideoCodec, cfg: Settings)
     needs { std.sys.Fs, mediaio.Storage, Host, reactor.Reactor, std.sys.Stdio } {
     Host.activity(true)
     defer Host.activity(false)
+    defer buf.space.close()
     let headers: Vec<Vec<u8>> = []
     for _ in 0..MAX_FILES { headers.push([]) }
-    while (try b.disk.recv()) is .Ok(msg) {
+    while writer_buf_pop(buf) is .Some(item) {
+        let msg = item.msg
         if msg is .Begin { run, take, delay, reserve, audio, sizes, main_fps } {
-            if (try write_take(b, cfg, run, take, delay, reserve, audio, sizes, main_fps, video, mut headers)) is .Err(e) {
+            if (try write_take(b, buf, cfg, run, take, delay, reserve, audio, sizes, main_fps, video, mut headers)) is .Err(e) {
                 std.sys.Stdio.eprintln("writer: ${redact.scrub(e.message)}")
                 if e.message != "writer stopped" { notice(b, failure(e.message, true)) }
             }
@@ -555,9 +557,20 @@ priv fn writer(b: Bridge, video: codec.VideoCodec, cfg: Settings)
         } else if msg is .Persist {
             drop_sealed_manifest_pending(b)
         } else if msg is .Data(p) {
-            let _ = b.queued.fetch_sub(1, .AcqRel)
-            if p.config && !p.audio && p.output < headers.len() { headers[p.output] = copy_packet(p) }
-            let _ = b.written.try_push(p.token)
+            if p.config && !p.audio && p.output < headers.len() { headers[p.output] = move item.bytes }
         }
+    }
+}
+
+priv fn writer(b: Bridge, video: codec.VideoCodec, cfg: Settings)
+    needs { std.sys.Fs, mediaio.Storage, Host, reactor.Reactor, std.sys.Stdio, std.tasks.Tasks } {
+    Host.activity(true)
+    defer Host.activity(false)
+    let buf = writer_buffer()
+    defer release_writer_buffer(move buf)
+    scope {
+        let io = fork { writer_io(b, buf, video, cfg) }
+        writer_intake(b, buf)
+        io.join_ok()
     }
 }

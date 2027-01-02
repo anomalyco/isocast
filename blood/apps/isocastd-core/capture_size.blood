@@ -123,6 +123,22 @@ priv fn same_aspect(w1: u32, h1: u32, w2: u32, h2: u32) -> bool {
     w1.to_u64() * h2.to_u64() == w2.to_u64() * h1.to_u64()
 }
 
+/// Configured native dimensions of the canvas addressed by `view`, falling
+/// back to `view`'s own dimensions when the canvas is absent or zero-sized.
+priv fn view_canvas_size(setup: isocast.proto.Setup, view: View) -> (u32, u32) {
+    let (cw, ch) = if view.canvas.is_empty() {
+        (setup.canvas.width, setup.canvas.height)
+    } else {
+        let w = view.width
+        let h = view.height
+        for c in setup.canvases {
+            if c.id == view.canvas { w = c.width; h = c.height; break }
+        }
+        (w, h)
+    }
+    (if cw > 0 { cw } else { view.width }, if ch > 0 { ch } else { view.height })
+}
+
 /// Uniformly scale and center `scene` into `out_w x out_h`, preserving aspect
 /// ratio with opaque black bars (masking any layers overflowing the logical
 /// canvas) whenever `out_w/out_h` differs from the scene's ratio.
@@ -1481,5 +1497,65 @@ test "native ISO sizing covers media playlists, images, slideshows, network inpu
         // Toggling explicit width/height on (pruned) and back off restores the first playlist entry size.
         report_live_media_sizes(b, setup, mut clips, pb, ext)
         assert (b.source_sizes.with { m => m.get_cloned("vid") }) == .Some((1920u32, 1080u32))
+    }
+}
+
+test "compose_resolved keeps native canvas dimensions for alternate-size views" {
+    let mock = std.sync.Shared.new_mutex(MockOffState {})
+    defer std.sync.Shared.release_mutex(move mock)
+    let sim = compositor.SimOptions.default()
+    let caps = sim.caps
+    provide { Host.Disabled, MockOffSurfaces(mock), compositor.Compositor.Sim(sim), typeset.Typeset.Disabled } {
+        let gpu = compositor.Compositor.open(compositor.Config.default())?
+        defer compositor.Compositor.close(move gpu)
+        let off = offscreen_pool_new(ENGINE_OFFSCREEN_BASE, ENGINE_MAX_MASK_BANKS, ENGINE_MAX_OFFSCREEN_BYTES)
+        defer release_offscreen_pool(mut off, mut gpu)
+        let lcache = LayoutCache {}
+        let screen = StandIn {}
+
+        // 1. Alternate-aspect stream/recording views compose at the canvas's native size.
+        let s_tall = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":180,"height":320,"fps":30},
+            "canvases":[{"id":"second","width":180,"height":320,"fps":30}],
+            "sources":[{"id":"wide","kind":"color","color":"#ff0000","width":360,"height":320}],
+            "scenes":[{"id":"safe","items":[{"source":"wide","rect":{"x":0,"y":0,"width":360,"height":320}}],
+                "canvases":{"second":{"items":[{"source":"wide","rect":{"x":0,"y":0,"width":360,"height":320}}]}}}],
+            "cover":{"scene":"safe"}
+        }"##)?
+        assert view_canvas_size(s_tall, View { width: 180, height: 180, stream: true }) == (180u32, 320u32)
+        assert view_canvas_size(s_tall, View { width: 180, height: 180, canvas: "second", stream: true }) == (180u32, 320u32)
+        assert view_canvas_size(s_tall, View { width: 120, height: 90, canvas: "missing" }) == (120u32, 90u32)
+        for cov in [false, true] {
+            offscreen_begin_tick(mut off, mut gpu, if cov { 2 } else { 1 }, cov)
+            let d = Demand { scene: 0, epoch: if cov { 2 } else { 1 }, covered: cov }
+            for cid in ["", "second"] {
+                let sc = compose_resolved(mut gpu, caps, mut off, mut lcache, LayoutCtx {}, s_tall, d, 0,
+                    View { width: 180, height: 180, canvas: cid.clone(), stream: true }, [], [], .None, mut screen, .None, false, .Live, 64)
+                assert sc.logical_width == 180 && sc.logical_height == 320 && sc.layers.len() == 1
+                let fitted = letterbox_scene(sc, 180, 180, 64)
+                assert fitted.logical_width == 180 && fitted.logical_height == 180 && fitted.layers.len() == 3
+                assert fitted.layers[1].z > fitted.layers[0].z && fitted.layers[2].z > fitted.layers[0].z
+                if cov {
+                    assert fitted.layers[1].dst_rect.width == 40.0f32 && fitted.layers[2].dst_rect.x == 140.0f32
+                }
+            }
+        }
+
+        // 2. Same-aspect downscale stays free of masking bars and plans at the output resolution.
+        let s_hd = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":1920,"height":1080,"fps":30},
+            "sources":[{"id":"red","kind":"color","color":"#ff0000","width":128,"height":128}],
+            "scenes":[{"id":"in","items":[{"source":"red","rect":{"x":0,"y":0,"width":1920,"height":1080}}]}]
+        }"##)?
+        offscreen_begin_tick(mut off, mut gpu, 3, false)
+        let d_hd = Demand { scene: 0, epoch: 3 }
+        let sc_720 = compose_resolved(mut gpu, caps, mut off, mut lcache, LayoutCtx {}, s_hd, d_hd, 0,
+            View { width: 1280, height: 720, stream: true }, [], [], .None, mut screen, .None, false, .Live, 64)
+        assert sc_720.logical_width == 1920 && sc_720.logical_height == 1080 && sc_720.layers.len() == 1
+        assert same_aspect(sc_720.logical_width, sc_720.logical_height, 1280, 720) && off.renders_done == 0
+        let color = frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() }
+        let out_720 = compositor.OutputSpec.new(1, 1280, 720, .Bgra8, color, frame.Token.new(1, 0, 1))
+        let plan_720 = compositor.plan(sc_720, [out_720], 3, .None, caps)?
+        assert plan_720.render_width == 1280 && plan_720.render_height == 720 && plan_720.layers.len() == 1
     }
 }

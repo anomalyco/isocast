@@ -652,12 +652,11 @@ priv fn encode_log_line(
     launch: str, pid: u64, now_ms: u64, level: str, component: str,
     message_in: str, fields_in: std.json.Value,
     ma: redact.SeedMatcher, mb: redact.SeedMatcher, literal_mask: bool,
-    home: str, account_home: str,
+    mut quota: redact.VerifyQuota, home: str, account_home: str,
 ) -> str {
     let raw_msg = if message_in.len() > LOG_MAX_MESSAGE_BYTES {
         "${take_chars(message_in, 8000)} [message truncated at 8000 characters]"
     } else { message_in.clone() }
-    let quota = redact.VerifyQuota.new()
     let fields0 = sanitize_log_value(fields_in, ma, mb, mut quota, home, 0)
     let msg0 = abbreviate_home(redact_urls(scrub_with_pair_quota(ma, mb, raw_msg, mut quota)), home)
     let (fields, msg) = if !account_home.is_empty() && account_home != home {
@@ -729,6 +728,11 @@ priv fn diag_push(mut s: Server, move msg: LogMsg) {
 }
 
 priv fn diag_emit_at(mut s: Server, now_ms: u64, developer: bool, level: str, component: str, message: str, fields: std.json.Value) {
+    let quota = redact.VerifyQuota.new()
+    diag_emit_at_quota(mut s, now_ms, developer, level, component, message, fields, mut quota)
+}
+
+priv fn diag_emit_at_quota(mut s: Server, now_ms: u64, developer: bool, level: str, component: str, message: str, fields: std.json.Value, mut quota: redact.VerifyQuota) {
     if !s.diag.active { return }
     let to_dev = developer || level == "debug"
     if to_dev && !s.ctl.debug.enabled { return }
@@ -737,13 +741,15 @@ priv fn diag_emit_at(mut s: Server, now_ms: u64, developer: bool, level: str, co
         s.diag.dropped = s.diag.dropped.saturating_add(1)
         return
     }
-    ensure_pins_matcher(mut s.pins)
     let extra = ReportSecrets {}
     defer wipe_report_secrets(mut extra)
-    collect_non_pin_live_secrets(s, mut extra)
-    prepare_report_secrets(mut extra)
+    if !quota.exhausted() {
+        ensure_pins_matcher(mut s.pins)
+        collect_non_pin_live_secrets(s, mut extra)
+        prepare_report_secrets(mut extra)
+    }
     let lit = s.pins.matcher_literal_mask || extra.literal_mask
-    let line = encode_log_line(s.diag.launch, s.diag.pid, now_ms, level, component, message, fields, s.pins.matcher, extra.matcher, lit, s.cfg.home, s.cfg.account_home)
+    let line = encode_log_line(s.diag.launch, s.diag.pid, now_ms, level, component, message, fields, s.pins.matcher, extra.matcher, lit, mut quota, s.cfg.home, s.cfg.account_home)
     diag_push(mut s, .Record { developer: to_dev, error: level == "error", line })
 }
 
@@ -839,6 +845,7 @@ priv fn diag_begin_rpc(mut s: Server, fd: u64, req: isocast.proto.Request) needs
     if local_non_plugin && !chat && !req.params.is_null() {
         learn_from_request(mut s.pins, req.method, req.params)
     }
+    ensure_pins_matcher(mut s.pins)
     if !s.diag.active { return }
     let pairing = is_pairing_method(req.method)
     let credential = is_credential_method(req.method)
@@ -1153,7 +1160,7 @@ priv fn diag_peer_closed(mut s: Server, fd: u64) needs { Host } {
     s.diag.inflight.retain { sp => sp.fd != fd }
 }
 
-priv fn diag_observe_events(mut s: Server, events: Vec<isocast.control.WatchEvent>) needs { Host } {
+priv fn diag_observe_events(mut s: Server, events: Vec<isocast.control.WatchEvent>, mut quota: redact.VerifyQuota) needs { Host } {
     if !s.diag.active || events.is_empty() { return }
     let now_ms = Host.wall()
     for ev in events {
@@ -1168,9 +1175,9 @@ priv fn diag_observe_events(mut s: Server, events: Vec<isocast.control.WatchEven
         if k != "warning" && !is_state && !is_dev { continue }
         if ev.json.len() > LOG_MAX_ENVELOPE_PARSE {
             let meta = isocast.proto.object([("event", isocast.proto.string(k)), ("bytes", isocast.proto.value(ev.json.len()))])
-            if k == "warning" { diag_emit_at(mut s, now_ms, false, "warn", "engine", "warning", meta) }
-            else if is_dev { diag_emit_at(mut s, now_ms, true, "debug", "compositor", k, meta) }
-            else { diag_emit_at(mut s, now_ms, false, "info", "engine", k, meta) }
+            if k == "warning" { diag_emit_at_quota(mut s, now_ms, false, "warn", "engine", "warning", meta, mut quota) }
+            else if is_dev { diag_emit_at_quota(mut s, now_ms, true, "debug", "compositor", k, meta, mut quota) }
+            else { diag_emit_at_quota(mut s, now_ms, false, "info", "engine", k, meta, mut quota) }
             continue
         }
         let doc = std.json.Value.parse(ev.json) ?? .Null
@@ -1179,16 +1186,16 @@ priv fn diag_observe_events(mut s: Server, events: Vec<isocast.control.WatchEven
         if k == "warning" {
             let msg = take_chars(isocast.proto.text(params, "message", "warning"), LOG_MAX_ERR_CHARS)
             if msg.starts_with("previous daemon launch") { continue }
-            diag_emit_at(mut s, now_ms, false, "warn", "engine", msg, safe)
+            diag_emit_at_quota(mut s, now_ms, false, "warn", "engine", msg, safe, mut quota)
         } else if is_dev {
-            diag_emit_at(mut s, now_ms, true, "debug", "compositor", k, safe)
+            diag_emit_at_quota(mut s, now_ms, true, "debug", "compositor", k, safe, mut quota)
         } else {
             let comp = if k == "stream" { "stream" }
                 else if k == "source_changed" { "capture" }
                 else if k is "started" | "stopped" | "paused" | "resumed" | "split" { "recording" }
                 else { "engine" }
             let lvl = if k == "audio_alert" { "warn" } else { "info" }
-            diag_emit_at(mut s, now_ms, false, lvl, comp, k, safe)
+            diag_emit_at_quota(mut s, now_ms, false, lvl, comp, k, safe, mut quota)
         }
     }
 }
