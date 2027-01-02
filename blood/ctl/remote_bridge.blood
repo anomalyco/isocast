@@ -1,0 +1,690 @@
+/// Persistent stdio JSON-RPC 2.0 relay over one pinned isocast/2 mTLS tunnel.
+/// Used by isocast-ui so the app and CLI share one trust store, credential
+/// provider, TLS stack and outbound credential preflight without blocking UI.
+namespace isocast_ctl
+
+priv const BRIDGE_REQ_MAX: u64 = 1048576
+/// Encoded-byte ceiling for one inbound reply or event line after
+/// terminal-hazard escaping, matching `isocast.proto.MAX_REPLY_BYTES` (32 MiB).
+priv const BRIDGE_REPLY_MAX: u64 = MAX_MSG_BYTES
+priv const BRIDGE_MAX_DEPTH: u64 = 48
+priv const BRIDGE_MAX_FIELDS: u64 = 256
+priv const BRIDGE_MAX_ITEMS: u64 = 4096
+priv const BRIDGE_BY_MAX: u64 = 128
+priv const BRIDGE_WATCH_IDLE_NS: u64 = 8000000000
+priv const BRIDGE_RX_BUDGET: u64 = 262144
+priv const BRIDGE_IN_BUDGET: u64 = 262144
+priv const BRIDGE_IO_STEPS: u64 = 16
+
+priv enum BridgeCheck {
+    Forward { wire: std.bytes.Bytes, watch_id: Option<u64> }
+    Reject { code: i64, id_raw: str, reason: str }
+    Ignore
+}
+
+/// Reject duplicate decoded member names and oversized containers everywhere in
+/// an outbound request, aligned with `isocast.proto.parse_json` (rpc.blood).
+priv fn bridge_inspect_value(v: std.json.Value) -> Option<(i64, str)> {
+    if v is .Object { keys, values } {
+        if keys.len() > BRIDGE_MAX_FIELDS {
+            return .Some((-32602, "object: at most 256 fields"))
+        }
+        for i in 0..keys.len() {
+            let ki = keys.get(i)
+            for j in 0..i {
+                if ki == keys.get(j) {
+                    return .Some((-32600, "duplicate JSON key: supply each field exactly once"))
+                }
+            }
+            if bridge_inspect_value(values.get(i)) is .Some(err) { return .Some(err) }
+        }
+    } else if v is .List { items: xs } {
+        if xs.len() > BRIDGE_MAX_ITEMS {
+            return .Some((-32602, "array: at most 4096 elements"))
+        }
+        for i in 0..xs.len() {
+            if bridge_inspect_value(xs.get(i)) is .Some(err) { return .Some(err) }
+        }
+    }
+    .None
+}
+
+priv fn bridge_encode_id(v: std.json.Value) -> Option<(str, Option<u64>)> {
+    if v.is_null() { return .Some(("null", .None)) }
+    if v.as_u64() is .Some(n) { return .Some(("$n", .Some(n))) }
+    if v.as_i64() is .Some(n) { return .Some(("$n", .None)) }
+    if v.as_str() is .Some(s) { return .Some((std.json.encode(js(s)), .None)) }
+    .None
+}
+
+/// Validate one outbound JSON-RPC line, reject duplicate keys and unknown
+/// envelope fields, run credential preflight on the canonical `params` bytes,
+/// and return only the freshly serialized canonical request.
+priv fn bridge_check_request(raw: [u8]) -> BridgeCheck {
+    let line = std.bytes.trim_ascii(raw)
+    if line.is_empty() { return .Ignore }
+    if line.len() > BRIDGE_REQ_MAX {
+        return .Reject { code: -32600, id_raw: "null", reason: "remote request exceeds 1 MiB" }
+    }
+    let opts = std.json.ParseOptions { max_depth: BRIDGE_MAX_DEPTH, surrogates: .Reject }
+    let _ = std.json.Doc.parse_bytes_with(line, opts) catch {
+        std.json.Bad { .. } => return .Reject { code: -32700, id_raw: "null", reason: "invalid JSON-RPC request" },
+    }
+    let val = std.json.decode_value_bytes(line, BRIDGE_MAX_DEPTH) catch {
+        std.json.Bad { .. } => return .Reject { code: -32700, id_raw: "null", reason: "invalid JSON-RPC request" },
+    }
+    if bridge_inspect_value(val) is .Some((code, reason)) {
+        return .Reject { code, id_raw: "null", reason }
+    }
+    let .Object { keys, values } = val else {
+        return .Reject { code: -32600, id_raw: "null", reason: "expected a JSON-RPC object" }
+    }
+    // Extract `id` first (already guaranteed unique) so later rejections carry it.
+    let has_id = false
+    let id_raw = ""
+    let id_num: Option<u64> = .None
+    for i in 0..keys.len() {
+        if keys.get(i) == "id" {
+            has_id = true
+            let .Some((enc, num)) = bridge_encode_id(values.get(i)) else {
+                return .Reject { code: -32600, id_raw: "null", reason: "id: expected an integer, string or null" }
+            }
+            id_raw = enc
+            id_num = num
+        }
+    }
+    let reply_id = if has_id { id_raw.clone() } else { "null" }
+    let version = ""
+    let method = ""
+    let has_params = false
+    let params_val = std.json.Value.Null
+    let by = ""
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        let v = values.get(i)
+        match k {
+            "jsonrpc" => {
+                let .Some(s) = v.as_str() else {
+                    return .Reject { code: -32600, id_raw: reply_id, reason: "jsonrpc: expected \"2.0\"" }
+                }
+                version = s.clone()
+            },
+            "id" => {},
+            "method" => {
+                let .Some(s) = v.as_str() else {
+                    return .Reject { code: -32600, id_raw: reply_id, reason: "method: expected a non-empty string" }
+                }
+                method = s.clone()
+            },
+            "params" => {
+                if !v.is_null() {
+                    if !v.is_object() {
+                        return .Reject { code: -32602, id_raw: reply_id, reason: "params: expected a named parameter object" }
+                    }
+                    has_params = true
+                    params_val = v.clone()
+                }
+            },
+            "by" => {
+                if !v.is_null() {
+                    let .Some(s) = v.as_str() else {
+                        return .Reject { code: -32602, id_raw: reply_id, reason: "by: expected a client label string" }
+                    }
+                    let trimmed = s.trim()
+                    if trimmed.len() > BRIDGE_BY_MAX {
+                        return .Reject { code: -32602, id_raw: reply_id, reason: "by: at most 128 bytes" }
+                    }
+                    for b in std.bytes.of_str(trimmed) {
+                        if b < 32u8 || b == 127u8 {
+                            return .Reject { code: -32602, id_raw: reply_id, reason: "by: control characters are not allowed" }
+                        }
+                    }
+                    by = trimmed
+                }
+            },
+            _ => {
+                return .Reject { code: -32600, id_raw: reply_id, reason: "unexpected JSON-RPC envelope field" }
+            },
+        }
+    }
+    if version != "2.0" {
+        return .Reject { code: -32600, id_raw: reply_id, reason: "jsonrpc: expected \"2.0\"" }
+    }
+    if method.is_empty() {
+        return .Reject { code: -32600, id_raw: reply_id, reason: "method: expected a non-empty string" }
+    }
+    let out_id = if has_id { id_raw.clone() } else { "" }
+    if method == "frames" || method == "shared_frames" {
+        return .Reject { code: -32002, id_raw: out_id, reason: "$method cannot run on the JSON-RPC bridge; use `isocast frames`" }
+    }
+    let params_json = if has_params { params_val.encode() } else { "" }
+    if isocast.remote.remote_call_denied(method, params_json) is .Some(reason) {
+        std.text.zeroize(mut params_json)
+        return .Reject { code: -32002, id_raw: out_id, reason }
+    }
+    let wire = std.bytes.Bytes.with_capacity(method.len() + params_json.len() + id_raw.len() + by.len() + 64)
+    wire.push_str("{\"jsonrpc\":\"2.0\"")
+    if has_id {
+        wire.push_str(",\"id\":")
+        wire.push_str(id_raw)
+    }
+    wire.push_str(",\"method\":")
+    std.json.push_str(mut wire, method)
+    if has_params {
+        wire.push_str(",\"params\":")
+        wire.push_str(params_json)
+    }
+    if !by.is_empty() {
+        wire.push_str(",\"by\":")
+        std.json.push_str(mut wire, by)
+    }
+    wire.push_str("}\n")
+    std.text.zeroize(mut params_json)
+    if wire.len() > BRIDGE_REQ_MAX + 1 {
+        wire.zeroize()
+        return .Reject { code: -32600, id_raw: out_id, reason: "remote request exceeds 1 MiB" }
+    }
+    .Forward { wire: move wire, watch_id: if method == "watch" { id_num } else { .None } }
+}
+
+priv fn bridge_error_json(id_raw: str, code: i64, reason: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(reason.len() + id_raw.len() + 64)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id_raw)
+    out.push_str(",\"error\":{\"code\":")
+    out.push_str("$code")
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, reason)
+    out.push_str("}}")
+    out
+}
+
+priv fn bridge_utf8_len(ch: u32) -> u64 {
+    if ch < 0x80 { 1 } else if ch < 0x800 { 2 } else if ch < 0x10000 { 3 } else { 4 }
+}
+
+/// Exact byte length of `src` after `write_json_line(..., false)` escapes
+/// terminal-hazard scalars inside JSON strings, or `.None` if it exceeds `cap`.
+priv fn bridge_escaped_len(src: [u8], cap: u64) -> Option<u64> {
+    if src.len() > cap { return .None }
+    let has_hi = for i in 0..src.len() {
+        if src[i] >= 127 { break true }
+    } else { false }
+    if !has_hi { return .Some(src.len()) }
+    let text = std.bytes.to_str(src) ?? return .None
+    let total = 0u64
+    let in_str = false
+    let esc = false
+    for ch in text.chars() {
+        let add = if in_str {
+            if esc {
+                esc = false
+                bridge_utf8_len(ch)
+            } else if ch == '\\' {
+                esc = true
+                1u64
+            } else if ch == '"' {
+                in_str = false
+                1u64
+            } else if ch >= 127 && is_terminal_control(ch) {
+                if ch <= 0xffff { 6u64 } else { 12u64 }
+            } else {
+                bridge_utf8_len(ch)
+            }
+        } else {
+            if ch == '"' { in_str = true }
+            bridge_utf8_len(ch)
+        }
+        if add > cap - total { return .None }
+        total += add
+    }
+    .Some(total)
+}
+
+/// True only for a duplicate-free JSON-RPC 2.0 reply (`id` + `result` XOR
+/// `error`) or `event` notification (`method: "event"`, `params: { type }`).
+priv fn bridge_valid_envelope(root: std.json.DocNode) -> bool {
+    let seen_ver = false
+    let ver_ok = false
+    let seen_id = false
+    let id_ok = false
+    let seen_result = false
+    let seen_error = false
+    let err_ok = false
+    let seen_method = false
+    let method_ok = false
+    let seen_params = false
+    let params_ok = false
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        match f.key_str() {
+            "jsonrpc" => {
+                if seen_ver { return false }
+                seen_ver = true
+                ver_ok = f.value.as_str() == .Some("2.0")
+            },
+            "id" => {
+                if seen_id { return false }
+                seen_id = true
+                id_ok = f.value.is_null() || f.value.as_u64().is_some()
+                    || f.value.as_i64().is_some() || f.value.as_str().is_some()
+            },
+            "result" => {
+                if seen_result { return false }
+                seen_result = true
+            },
+            "error" => {
+                if seen_error { return false }
+                seen_error = true
+                if f.value.is_object() {
+                    let has_code = f.value.get("code") is .Some(cv) && cv.as_i64().is_some()
+                    let has_msg = f.value.get("message") is .Some(mv) && mv.as_str().is_some()
+                    err_ok = has_code && has_msg
+                }
+            },
+            "method" => {
+                if seen_method { return false }
+                seen_method = true
+                method_ok = f.value.as_str() == .Some("event")
+            },
+            "params" => {
+                if seen_params { return false }
+                seen_params = true
+                if f.value.is_object() {
+                    params_ok = f.value.get("type") is .Some(tv) && tv.as_str() is .Some(ts) && !ts.is_empty()
+                }
+            },
+            _ => return false,
+        }
+    }
+    if !seen_ver || !ver_ok { return false }
+    let is_reply = seen_id && id_ok && !seen_method && !seen_params
+        && ((seen_result && !seen_error) || (seen_error && err_ok && !seen_result))
+    let is_event = !seen_id && !seen_result && !seen_error
+        && seen_method && method_ok && seen_params && params_ok
+    is_reply || is_event
+}
+
+/// Validates one inbound JSON-RPC object line and enforces the post-escaping
+/// byte ceiling without altering content (the engine redacts for remote peers).
+/// Returns `(live, acked)`: `live` is true only for a valid reply or event
+/// envelope; `acked` is true when it acknowledges `watch_id`.
+priv fn bridge_prepare_inbound(line: [u8], watch_id: Option<u64>, mut out: std.bytes.Bytes)
+    -> (bool, bool) fails { CommandError }
+{
+    if line.len() > BRIDGE_REPLY_MAX {
+        fail failed("remote response exceeded 32 MiB limit")
+    }
+    let opts = std.json.ParseOptions { max_depth: 128, surrogates: .Reject }
+    let doc = std.json.Doc.parse_bytes_with(line, opts) catch {
+        std.json.Bad { .. } => fail failed("remote engine sent an unreadable JSON response"),
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail failed("remote engine sent a non-object JSON response")
+    }
+    let live = bridge_valid_envelope(root)
+    let acked = false
+    if live && watch_id is .Some(want) {
+        let has_error = root.get("error") is .Some(ev) && !ev.is_null()
+        if !has_error && valid_response_id(root, want, false) {
+            acked = root.get("result") is .Some(rv) && !rv.is_null()
+        }
+    }
+    // Drop raw CR whitespace outside strings (JSON forbids raw CR inside strings)
+    // so stdout remains strictly LF-delimited; leave all JSON content untouched.
+    out.clear()
+    if std.bytes.find_byte(line, 0, line.len(), '\r') < line.len() {
+        out.reserve(line.len())
+        for i in 0..line.len() {
+            if line[i] != '\r' { out.push_byte(line[i]) }
+        }
+    } else {
+        out.push_bytes(line)
+    }
+    if bridge_escaped_len(out.view_of(), BRIDGE_REPLY_MAX).is_none() {
+        out.clear()
+        fail failed("remote response exceeded 32 MiB limit")
+    }
+    (live, acked)
+}
+
+priv fn bridge_read_stdin(mut dst: [u8]) -> i64 needs { CtlHost, std.os.Libc } {
+    if std.os.target() is .Windows {
+        return Native.stdin_read(mut dst)
+    }
+    for _step in 0u64..4 {
+        match try std.os.Libc.read(0, mut dst) {
+            .Ok(n) => return n,
+            .Err(e) => {
+                if e.code == std.os.EINTR { continue }
+                if e.code == std.os.EAGAIN { return -2 }
+                return -1
+            },
+        }
+    }
+    -2
+}
+
+priv fn bridge_wait(fd: std.os.Fd, wait_ms: u64)
+    needs { std.os.Libc, std.sys.Poll } fails { CommandError }
+{
+    if std.os.target() is .Windows {
+        let slice_ns = std.num.min(wait_ms, 20) * 1000000
+        let poll = std.sys.Poll.open() ?? fail failed("cannot wait for remote engine")
+        defer { std.sys.Poll.close(mut poll) ?? () }
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))
+            ?? fail failed("cannot monitor remote socket")
+        let events: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(slice_ns)) ?? fail failed("remote socket failed")
+        return
+    }
+    let fds = std.os.poll_batch(-1, 0)
+    fds.items[0] = std.os.PollFd { fd: 0, events: std.os.POLLIN, revents: 0 }
+    fds.items[1] = std.os.PollFd { fd: fd.borrow().raw_fd(), events: std.os.POLLIN, revents: 0 }
+    let ms = std.num.min(wait_ms, 2147483647).to_i32()
+    match try std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(2), ms) {
+        .Ok(_) => {},
+        .Err(e) => if e.code != std.os.EINTR { fail failed("waiting for remote bridge: ${e.message()}") },
+    }
+}
+
+priv fn bridge_flush_rx(
+    mut rx: std.bytes.Bytes,
+    mut watch_id: Option<u64>,
+    mut watching: bool,
+    mut last_rx: u64,
+    now: u64,
+) -> bool needs { std.os.Libc } fails { CommandError } {
+    let clean = std.bytes.Bytes.new()
+    loop {
+        let v = rx.view_of()
+        let nl = std.bytes.find_byte(v, 0, v.len(), '\n')
+        if nl >= v.len() {
+            if v.len() > BRIDGE_REPLY_MAX { fail failed("remote response exceeded 32 MiB limit") }
+            return true
+        }
+        let (live, acked) = bridge_prepare_inbound(v[0..nl], watch_id, mut clean)?
+        rx.consume(nl + 1)
+        // Only a valid JSON-RPC reply or event envelope refreshes watch liveness.
+        if live { last_rx = now }
+        if acked {
+            watching = true
+            watch_id = .None
+        }
+        match write_json_line(clean.view_of(), false) {
+            .Ok(true) => {},
+            .Ok(false) => return false,
+            .Err(e) => fail failed(e),
+        }
+    }
+}
+
+priv fn bridge_flush_in(
+    mut ctx: Ctx,
+    mut t: Tunnel,
+    mut inbox: std.bytes.Bytes,
+    mut watch_id: Option<u64>,
+) -> bool needs { CtlHost, std.os.Libc, std.sys.Env, std.sys.Random, std.sys.Clock } fails { CommandError } {
+    loop {
+        let v = inbox.view_of()
+        let nl = std.bytes.find_byte(v, 0, v.len(), '\n')
+        if nl >= v.len() {
+            if v.len() > BRIDGE_REQ_MAX {
+                inbox.zeroize()
+                fail failed("remote request exceeds 1 MiB")
+            }
+            return true
+        }
+        let chunk = std.bytes.Bytes.with_capacity(nl)
+        chunk.push_bytes(v[0..nl])
+        for i in 0..nl { inbox.set(i, 0u8) }
+        inbox.consume(nl + 1)
+        let verdict = bridge_check_request(chunk.view_of())
+        chunk.zeroize()
+        match move verdict {
+            .Ignore => {},
+            .Reject { code, id_raw, reason } => {
+                if !id_raw.is_empty() {
+                    let reply = bridge_error_json(id_raw, code, reason)
+                    match emit_json_raw(mut ctx, reply.view_of(), false, false) {
+                        .Ok(true) => {},
+                        .Ok(false) => return false,
+                        .Err(e) => fail failed(e),
+                    }
+                }
+            },
+            .Forward { wire, watch_id: wid } => {
+                if wid is .Some(id) { watch_id = .Some(id) }
+                let out = move wire
+                let until = std.sys.Clock.now() + 10000000000
+                let sent = try write_tls(mut t, out.view_of(), until)
+                out.zeroize()
+                if sent is .Err(e) { fail e }
+            },
+        }
+    }
+}
+
+priv fn bridge_check_deadline(watching: bool, last_rx: u64, now: u64) -> u64 fails { CommandError } {
+    if !watching { return 1000u64 }
+    let idle = now.saturating_sub(last_rx)
+    if idle >= BRIDGE_WATCH_IDLE_NS { fail failed("remote engine timed out") }
+    std.num.min(1000u64, (BRIDGE_WATCH_IDLE_NS - idle + 999999) / 1000000)
+}
+
+priv fn bridge_drain_plain(
+    mut t: Tunnel,
+    mut rx: std.bytes.Bytes,
+    mut scratch: [u8],
+    mut plain_used: u64,
+    mut watch_id: Option<u64>,
+    mut watching: bool,
+    mut last_rx: u64,
+) -> (bool, bool) needs { CtlHost, std.os.Libc, std.sys.Clock } fails { CommandError } {
+    let made = false
+    while plain_used < BRIDGE_RX_BUDGET {
+        let now = std.sys.Clock.now()
+        let room = std.num.min(scratch.len(), BRIDGE_RX_BUDGET - plain_used)
+        let n = tlsx.Tls.read(mut t.tls, mut scratch[0..room]) catch {
+            tlsx.Error.Closed => fail failed("remote engine closed the connection"),
+            _ => fail failed("remote TLS read failed"),
+        }
+        flush_tls(mut t, now + 10000000000)?
+        if n == 0 { break }
+        if rx.len() + n > BRIDGE_REPLY_MAX + 1 + scratch.len() { fail failed("remote response exceeded 32 MiB limit") }
+        rx.push_bytes(scratch[0..n])
+        plain_used += n
+        made = true
+        if !bridge_flush_rx(mut rx, mut watch_id, mut watching, mut last_rx, now)? {
+            return (false, made)
+        }
+    }
+    (true, made)
+}
+
+priv fn bridge_loop(mut ctx: Ctx, mut t: Tunnel) -> u8
+    needs { CtlHost, std.os.Libc, std.sys.Env, std.sys.Random, std.sys.Clock } fails { CommandError }
+{
+    if std.os.target() != .Windows {
+        std.os.fcntl_nonblocking(0, true) ?? fail failed("cannot configure bridge stdin")
+    }
+    let inbox = std.bytes.Bytes.new()
+    defer inbox.zeroize()
+    let rx = std.bytes.Bytes.new()
+    defer rx.zeroize()
+    let wire = std.bytes.Bytes.with_capacity(READ_STEP)
+    let scratch = [0u8; 16384]
+    let watch_id: Option<u64> = .None
+    let watching = false
+    let last_rx = std.sys.Clock.now()
+    loop {
+        let progress = false
+        // 1. Always enforce watch liveness, even under continuous partial/full RX.
+        let _ = bridge_check_deadline(watching, last_rx, std.sys.Clock.now())?
+
+        // 2. Service stdin first (bounded) so Stop and EOF can never be starved.
+        let in_used = 0u64
+        for _step in 0..BRIDGE_IO_STEPS {
+            if in_used >= BRIDGE_IN_BUDGET { break }
+            let sn = bridge_read_stdin(mut scratch)
+            if sn == 0 { return EXIT_OK }
+            if sn == -1 { fail failed("failed reading bridge stdin") }
+            if sn == -2 { break }
+            let un = sn.to_u64()
+            inbox.push_bytes(scratch[0..un])
+            for i in 0..un { scratch[i] = 0 }
+            in_used += un
+            progress = true
+            if !bridge_flush_in(mut ctx, mut t, mut inbox, mut watch_id)? { return EXIT_OK }
+        }
+
+        // 3. Service TLS inbound within a bounded per-iteration budget.
+        let plain_used = 0u64
+        let (open0, made0) = bridge_drain_plain(mut t, mut rx, mut scratch, mut plain_used, mut watch_id, mut watching, mut last_rx)?
+        if !open0 { return EXIT_OK }
+        if made0 { progress = true }
+
+        let wire_used = 0u64
+        for _step in 0..BRIDGE_IO_STEPS {
+            if wire_used >= BRIDGE_RX_BUDGET || plain_used >= BRIDGE_RX_BUDGET { break }
+            wire.clear()
+            let want = std.num.min(READ_STEP, BRIDGE_RX_BUDGET - wire_used)
+            let got_wire = try std.sys.Net.recv_upto(t.fd, mut wire, want)
+            match got_wire {
+                .Ok(0) => fail failed("remote engine closed the connection"),
+                .Ok(n) => {
+                    wire_used += n
+                    tlsx.Tls.feed_rx(mut t.tls, wire.view_of()) ?? fail failed("TLS input failed")
+                    progress = true
+                    let (open1, _) = bridge_drain_plain(mut t, mut rx, mut scratch, mut plain_used, mut watch_id, mut watching, mut last_rx)?
+                    if !open1 { return EXIT_OK }
+                },
+                .Err(e) => {
+                    if e.kind.is_interrupted() { continue }
+                    if e.kind is .WouldBlock { break }
+                    fail failed("remote socket read failed")
+                },
+            }
+        }
+
+        // 4. Re-check deadline before deciding whether to loop or sleep.
+        let wait_ms = bridge_check_deadline(watching, last_rx, std.sys.Clock.now())?
+        if progress { continue }
+        bridge_wait(t.fd, wait_ms)?
+    }
+}
+
+priv fn bridge_command(mut ctx: Ctx) -> u8
+    needs { CtlHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Process }
+{
+    if std.sys.Stdio.is_tty(0) || std.sys.Stdio.is_tty(1) {
+        return emit_err(mut ctx, "remote bridge is a machine protocol; stdin and stdout must not be a terminal", EXIT_USAGE)
+    }
+    if ctx.conn.target.is_none() {
+        return emit_err(mut ctx, "remote bridge requires --engine TARGET (a paired remote engine)", EXIT_USAGE)
+    }
+    if conn_ensure(mut ctx.conn) is .Err(re) {
+        return emit_err(mut ctx, re.err, if re.unreachable { EXIT_UNREACHABLE } else { EXIT_ERR })
+    }
+    let .Some(t) = ctx.conn.tunnel.take() else {
+        return emit_err(mut ctx, "remote connection unavailable", EXIT_UNREACHABLE)
+    }
+    defer retire(move t)
+    match try bridge_loop(mut ctx, mut t) {
+        .Ok(rc) => rc,
+        .Err(e) => emit_err(mut ctx, e.message, EXIT_UNREACHABLE),
+    }
+}
+
+test "remote bridge preflight canonicalizes requests and blocks duplicates, unknown fields and credentials" {
+    assert bridge_check_request("   ") is .Ignore
+    let ok_h = bridge_check_request(r#"{"jsonrpc":"2.0","id":1,"method":"hello"}"#)
+    assert ok_h is .Forward { watch_id: .None, .. }
+    let ok_w = bridge_check_request(r#"{"by":" isocast-ui ","params":{"except":["tick"]},"method":"watch","id":4,"jsonrpc":"2.0"}"#)
+    let .Forward { wire: w_wire, watch_id } = ok_w else { assert false; return }
+    assert watch_id == .Some(4)
+    assert (w_wire.to_str_range(0, w_wire.len()) ?? "") == "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"watch\",\"params\":{\"except\":[\"tick\"]},\"by\":\"isocast-ui\"}\n"
+    assert bridge_check_request(r#"{"jsonrpc":"2.0","id":5,"method":"switch_scene","params":{"scene":"b"}}"#) is .Forward { .. }
+    assert bridge_check_request(r#"{"jsonrpc":"2.0","id":6,"method":"apply","params":{"patch":{"stream":{"video_bitrate_kbps":4500}}}}"#) is .Forward { .. }
+    for bad in [
+        r#"{"jsonrpc":"2.0","id":7,"method":"stream_key_set","params":{"key":"secret"}}"#,
+        r#"{"jsonrpc":"2.0","id":8,"method":"remote_enable"}"#,
+        r#"{"jsonrpc":"2.0","id":9,"method":"folder_roots_set","params":{"folders":[]}}"#,
+        r#"{"jsonrpc":"2.0","id":10,"method":"shared_frames","params":{}}"#,
+        r#"{"jsonrpc":"2.0","id":11,"method":"frames","params":{}}"#,
+        r#"{"jsonrpc":"2.0","id":12,"method":"projector_list"}"#,
+        r#"{"jsonrpc":"2.0","id":13,"method":"apply","params":{"patch":{"stream":{"password":"x"}}}}"#,
+    ] {
+        assert bridge_check_request(bad) is .Reject { code: -32002, .. }
+    }
+    // Duplicate keys (including escaped and nested), unknown envelope fields, bad version/params/surrogates.
+    for dup in [
+        r#"{"jsonrpc":"2.0","id":1,"method":"apply","params":{},"params":{"patch":{"stream":{"key":"example"}}}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"apply","params":{"patch":{"stream":{"key":"example"}}},"params":{}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"apply","params":{},"pa\u0072ams":{"patch":{"stream":{"key":"example"}}}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"status","method":"shutdown"}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"apply","params":{"patch":{"a":1,"a":2}}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"apply","params":{"patch":{"stream":{"key":{"a":1,"a":2}}}}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"status","extra":"secret"}"#,
+        r#"{"jsonrpc":"1.0","id":1,"method":"status"}"#,
+        r#"{"id":1,"method":"status"}"#,
+        r#"{"jsonrpc":"2.0","id":{},"method":"status"}"#,
+    ] {
+        assert bridge_check_request(dup) is .Reject { code: -32600, .. }
+    }
+    assert bridge_check_request(r#"{"jsonrpc":"2.0","id":1,"method":"status","params":[1,2]}"#) is .Reject { code: -32602, .. }
+    assert bridge_check_request(r#"{"jsonrpc":"2.0","id":1,"method":"status","by":"a\nb"}"#) is .Reject { code: -32602, .. }
+    assert bridge_check_request("{") is .Reject { code: -32700, .. }
+    assert bridge_check_request(r#"{"jsonrpc":"2.0","id":1,"method":"status","params":{"x":"\uD800"}}"#) is .Reject { code: -32700, .. }
+
+    let denied = bridge_check_request(r#"{"jsonrpc":"2.0","id":42,"method":"shutdown"}"#)
+    let .Reject { code, id_raw, reason } = denied else { assert false; return }
+    assert code == -32002 && id_raw == "42"
+    let err_json = bridge_error_json(id_raw, code, reason)
+    let parsed = std.json.Doc.parse_bytes(err_json.view_of())?
+    assert parsed.root().get("id") is .Some(iv) && iv.as_u64() == .Some(42)
+
+    // Inbound validation, lossless passthrough (no content scrubbing), escaped ceiling,
+    // envelope-only liveness, and watch ack.
+    let out = std.bytes.Bytes.new()
+    assert (try bridge_prepare_inbound("\x1b[31mboom", .None, mut out)).is_err()
+    assert (try bridge_prepare_inbound("[1,2,3]", .None, mut out)).is_err()
+    assert (try bridge_prepare_inbound("{\"a\":\"\x1b[2J\"}", .None, mut out)).is_err()
+    let setup_line = r#"{"jsonrpc":"2.0","id":4,"result":{"revision":1,"text":"Answer key=A","transition_presets":{"green-key":{"kind":"cut"}},"url":"rtmp://x/app?region=us&tag=main"}}"#
+    let (live_ok, ack_ok) = bridge_prepare_inbound(setup_line, .Some(4), mut out)?
+    assert live_ok && ack_ok
+    assert (out.to_str_range(0, out.len()) ?? "") == setup_line
+    let (live_err, ack_err) = bridge_prepare_inbound(r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32000,"message":"no"}}"#, .Some(4), mut out)?
+    assert live_err && !ack_err
+    let (live_ev, ack_ev) = bridge_prepare_inbound(r#"{"jsonrpc":"2.0","method":"event","params":{"type":"remote_heartbeat"}}"#, .Some(4), mut out)?
+    assert live_ev && !ack_ev
+    let (live_other, ack_other) = bridge_prepare_inbound(r#"{"jsonrpc":"2.0","id":5,"result":{"revision":1}}"#, .Some(4), mut out)?
+    assert live_other && !ack_other
+    // Non-envelope or malformed JSON objects do NOT refresh liveness or ack watch.
+    for stale in [
+        "{}",
+        r#"{"jsonrpc":"2.0"}"#,
+        r#"{"jsonrpc":"1.0","id":4,"result":{}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"id":5,"result":{"revision":1}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"result":{},"error":{"code":-1,"message":"x"}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"error":"bad"}"#,
+        r#"{"jsonrpc":"2.0","id":4,"result":{},"extra":1}"#,
+        r#"{"jsonrpc":"2.0","method":"ping","params":{"type":"x"}}"#,
+        r#"{"jsonrpc":"2.0","method":"event","params":{}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"event","params":{"type":"x"}}"#,
+    ] {
+        let (lv, ak) = bridge_prepare_inbound(stale, .Some(4), mut out)?
+        assert !lv && !ak
+    }
+    // Escaped-length calculation matches terminal-hazard escaping (DEL 1->6, U+200D 3->6).
+    let del_json = "{\"s\":\"\x7f\"}"
+    assert bridge_escaped_len(del_json, 14) == .Some(14)
+    assert bridge_escaped_len(del_json, 13).is_none()
+    let zwj_json = "{\"s\":\"\u{200d}\"}"
+    assert bridge_escaped_len(zwj_json, 14) == .Some(14)
+    assert bridge_escaped_len(zwj_json, 13).is_none()
+    // Deadline helper fires at 8 s regardless of partial reads.
+    assert bridge_check_deadline(true, 1000, 1000 + 7500000000)? == 500
+    assert (try bridge_check_deadline(true, 1000, 1000 + BRIDGE_WATCH_IDLE_NS)).is_err()
+}
