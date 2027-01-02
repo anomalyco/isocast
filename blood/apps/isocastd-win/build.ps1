@@ -105,6 +105,30 @@ try {
     }
     $origin = if ($env:ISOCAST_RELEASE_BUILD -or $env:ISOCAST_WINDOWS_BUILD_VERSION) { 'release' } else { 'dev' }
     [IO.File]::WriteAllText("$app\native\build.inc", "`"${commit}:${number}:$origin`"`n", [Text.Encoding]::ASCII)
+    $twId = "$env:ISOCAST_BUILD_TWITCH_CLIENT_ID"
+    $ytId = "$env:ISOCAST_BUILD_YOUTUBE_CLIENT_ID"
+    $kkId = "$env:ISOCAST_BUILD_KICK_CLIENT_ID"
+    $ytUrl = "$env:ISOCAST_BUILD_YOUTUBE_TOKEN_URL"
+    $kkUrl = "$env:ISOCAST_BUILD_KICK_TOKEN_URL"
+    foreach ($cid in @($twId, $ytId, $kkId)) {
+        if ($cid -cnotmatch '\A[A-Za-z0-9._:-]{0,256}\z') { throw 'Invalid ISOCAST_BUILD_*_CLIENT_ID' }
+    }
+    foreach ($turl in @($ytUrl, $kkUrl)) {
+        if ($turl -and ($turl.Length -gt 512 -or $turl -cnotmatch '\Ahttps://[A-Za-z0-9._:/-]+\z')) {
+            throw 'Invalid ISOCAST_BUILD_*_TOKEN_URL'
+        }
+    }
+    if ($twId -or $ytId -or $kkId -or $ytUrl -or $kkUrl) {
+        $oauthText = @(
+            'namespace isocastd_core',
+            "priv const BUILD_TWITCH_CLIENT_ID: str = `"$twId`"",
+            "priv const BUILD_YOUTUBE_CLIENT_ID: str = `"$ytId`"",
+            "priv const BUILD_KICK_CLIENT_ID: str = `"$kkId`"",
+            "priv const BUILD_YOUTUBE_TOKEN_URL: str = `"$ytUrl`"",
+            "priv const BUILD_KICK_TOKEN_URL: str = `"$kkUrl`""
+        ) -join "`n"
+        [IO.File]::WriteAllText("$work\apps\isocastd-core\account_build.blood", $oauthText + "`n", [Text.Encoding]::ASCII)
+    }
 
     Push-Location -LiteralPath $work
     try {

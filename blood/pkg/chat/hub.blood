@@ -120,7 +120,7 @@ pub fn Hub.push(mut h: Hub, incoming: Event) -> Option<u64> {
             if h.pin is .Some(m) && m.id == message_id && m.site == site && m.channel == channel { h.pin = .None }
         },
         .Delete { site, message_id, .. } => {
-            let _ = remember(mut h, site, message_id)
+            h.tombstone(site, message_id)
             moderate(mut h, e)
         },
         .Clear { .. } => moderate(mut h, e),
@@ -141,9 +141,78 @@ pub fn Hub.push(mut h: Hub, incoming: Event) -> Option<u64> {
     .Some(seq)
 }
 
+/// Apply a Delete or Clear observed on another link without adding a cursor slot.
+/// Retains deleted message IDs to block delayed duplicates. Returns true when an
+/// existing message or pin was removed.
+pub fn Hub.apply_removal(mut h: Hub, incoming: Event) -> bool {
+    if !(incoming is .Delete { .. } | .Clear { .. }) { return false }
+    let seq = if h.last == std.u64.MAX { h.last } else { h.last + 1 }
+    let e = incoming.sanitized(seq)
+    if e is .Delete { site, message_id, .. } { h.tombstone(site, message_id) }
+    let had_bytes = h.bytes
+    let had_pin = h.pin.is_some()
+    moderate(mut h, e)
+    h.bytes < had_bytes || (had_pin && h.pin.is_none())
+}
+
+/// Record a deleted or cleared message ID so delayed duplicates are dropped.
+/// If the ID is already tracked, move it to the newest slot so it is not
+/// evicted immediately.
+pub fn Hub.tombstone(mut h: Hub, site: Site, id: str) {
+    if id.is_empty() { return }
+    if remember(mut h, site, id) { return }
+    let key = recent_key(site, id)
+    let .Some(pos) = (h.recent.find_index { k => k == key }) else { return }
+    let len = h.recent.len()
+    let newest = if len < h.capacity { len - 1 } else { (h.next_id + h.capacity - 1) % h.capacity }
+    if pos == newest { return }
+    let cur = pos
+    while cur != newest {
+        let nxt = (cur + 1) % len
+        h.recent[cur] = std.mem.replace(mut h.recent[nxt], "")
+        cur = nxt
+    }
+    h.recent[newest] = key
+}
+
+/// Append distinct non-empty IDs of buffered or pinned messages matching a Clear.
+pub fn Hub.matching_clear_ids(h: Hub, site: Site, channel: str, user_id: Option<str>, mut out: Vec<str>) {
+    if h.pin is .Some(m) && m.site == site && m.channel == channel && !m.id.is_empty() &&
+        (user_id.is_none() || user_id is .Some(uid) && uid == m.author.id) {
+        if !out.contains(m.id) { out.push(m.id.clone()) }
+    }
+    for i in 0..h.slots.len() {
+        if h.slots[i].event is .Some(.Chat(m)) && m.site == site && m.channel == channel && !m.id.is_empty() &&
+            (user_id.is_none() || user_id is .Some(uid) && uid == m.author.id) {
+            if !out.contains(m.id) { out.push(m.id.clone()) }
+        }
+    }
+}
+
 pub fn Hub.usage(h: Hub) -> (u64, u64) { (h.last-h.floor, h.bytes) }
 
 pub fn Hub.pinned(h: Hub) -> Option<Message> { h.pin.clone() }
+
+/// Look up the newest matching un-removed chat message, optionally scoped to a site and channel.
+pub fn Hub.find(h: Hub, message_id: str, site: Option<Site>, channel: str) -> Option<Message> {
+    if message_id.is_empty() { return .None }
+    let n = h.last
+    while n > h.floor {
+        let slot = h.slots[(n - 1) % h.capacity]
+        if slot.event is .Some(.Chat(m)) && m.id == message_id {
+            let site_ok = if site is .Some(s) { m.site == s } else { true }
+            let chan_ok = channel.is_empty() || m.channel == channel
+            if site_ok && chan_ok { return .Some(m.clone()) }
+        }
+        n -= 1
+    }
+    .None
+}
+
+pub fn Hub.pin_in(mut h: Hub, message_id: str, site: Option<Site>, channel: str) -> bool {
+    let .Some(m) = h.find(message_id, site, channel) else { return false }
+    h.push(.Pin { seq: 0, site: m.site, channel: m.channel, message_id: m.id, ts_ms: m.ts_ms }).is_some()
+}
 
 pub fn Hub.pin(mut h: Hub, message_id: str) -> bool {
     let .Some(m) = find_message(h, message_id, .None) else { return false }
@@ -325,4 +394,35 @@ test "a cursorless read keeps the latest matching messages and resumes at the he
     assert ring.push(sample("k1")).is_none()
     assert ring.push(sample("k3")) == .Some(3)
     assert ring.push(sample("k1")) == .Some(4)
+}
+
+test "find and pin_in disambiguate identical message ids across sites" {
+    let h = Hub.new(16)
+    let _ = h.push(.Chat(Message { id: "1", site: .Twitch, channel: "ada", author: Author { display_name: "A" }, text: "from twitch" }))
+    let _ = h.push(.Chat(Message { id: "1", site: .Kick, channel: "42", author: Author { display_name: "B" }, text: "from kick" }))
+    assert h.find("1", .Some(.Twitch), "") is .Some(m) && m.text == "from twitch"
+    assert h.find("1", .Some(.Kick), "42") is .Some(k) && k.text == "from kick"
+    assert h.find("1", .Some(.Kick), "99").is_none()
+    assert h.pin_in("1", .Some(.Twitch), "")
+    assert h.pinned() is .Some(p) && p.site == .Twitch && p.text == "from twitch"
+    assert h.apply_removal(.Delete { seq: 0, site: .Twitch, channel: "ada", message_id: "1", ts_ms: 2 })
+    assert h.pinned().is_none() && h.find("1", .Some(.Twitch), "").is_none()
+    // Tombstone blocks a delayed duplicate message without consuming a slot.
+    assert !h.apply_removal(.Delete { seq: 0, site: .Twitch, channel: "ada", message_id: "late", ts_ms: 3 })
+    assert h.push(.Chat(Message { id: "late", site: .Twitch, channel: "ada", author: Author { display_name: "A" }, text: "stale" })).is_none()
+    // Refreshing an existing tombstone protects it from immediate eviction (including wrap-around).
+    let small = Hub.new(2)
+    assert small.push(.Chat(Message { id: "a", site: .Twitch, channel: "ada", author: Author { id: "u1", display_name: "A" }, text: "a" })).is_some()
+    assert small.push(.Chat(Message { id: "b", site: .Twitch, channel: "ada", author: Author { id: "u2", display_name: "B" }, text: "b" })).is_some()
+    let ids: Vec<str> = []
+    small.matching_clear_ids(.Twitch, "ada", .Some("u1"), mut ids)
+    assert ids == ["a"]
+    // "a" is oldest; deleting it refreshes its tombstone so pushing "c" evicts "b", not "a".
+    assert small.apply_removal(.Delete { seq: 0, site: .Twitch, channel: "ada", message_id: "a", ts_ms: 4 })
+    assert small.push(.Chat(Message { id: "c", site: .Twitch, channel: "ada", author: Author { id: "u3", display_name: "C" }, text: "c" })).is_some()
+    assert small.push(.Chat(Message { id: "a", site: .Twitch, channel: "ada", author: Author { id: "u1", display_name: "A" }, text: "dup" })).is_none()
+    // Wrap-around refresh: now next_id == 1 (oldest "a" at 1, newest "c" at 0).
+    small.tombstone(.Twitch, "a")
+    assert small.push(.Chat(Message { id: "d", site: .Twitch, channel: "ada", author: Author { id: "u4", display_name: "D" }, text: "d" })).is_some()
+    assert small.push(.Chat(Message { id: "a", site: .Twitch, channel: "ada", author: Author { id: "u1", display_name: "A" }, text: "dup2" })).is_none()
 }

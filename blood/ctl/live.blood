@@ -17,22 +17,55 @@ priv fn twitch_login(raw: str) -> str fails { CommandError } {
     name
 }
 
-priv fn channel_patch(setup: std.json.Value, add: bool, raw: str) -> std.json.Value fails { CommandError } {
-    let channel = twitch_login(raw)?
+priv fn chat_channel(site: str, raw: str) -> str fails { CommandError } {
+    if site == "twitch" { return twitch_login(raw)? }
+    if site == "kick" {
+        let name = std.text.ascii_lower_str(raw.trim())
+        for prefix in ["https://", "http://", "www.", "m.", "kick.com/"] {
+            if name.starts_with(prefix) { name = name[prefix.len()..name.len()].clone() }
+        }
+        while name.starts_with("@") || name.starts_with("#") { name = name[1..name.len()].clone() }
+        while name.ends_with("/") { name = name[0..(name.len() - 1)].clone() }
+        let err = invalid_arg("channel: expected a Kick channel slug or numeric chatroom ID (1-800 bytes)")
+        if name.is_empty() || name.len() > 800 { fail err }
+        for b in std.bytes.of_str(name) {
+            if b <= 32u8 || b == 127u8 { fail err }
+        }
+        return name
+    }
+    if site == "youtube" {
+        // YouTube live chat IDs are case-sensitive.
+        let id = raw.trim().clone()
+        let err = invalid_arg("channel: expected a YouTube live chat ID (1-800 bytes, no control characters)")
+        if id.is_empty() || id.len() > 800 { fail err }
+        for b in std.bytes.of_str(id) {
+            if b < 32u8 || b == 127u8 { fail err }
+        }
+        return id
+    }
+    fail invalid_arg("site: choose twitch, youtube or kick")
+}
+
+priv fn channel_patch(setup: std.json.Value, add: bool, site_raw: str, raw: str) -> std.json.Value fails { CommandError } {
+    let site = std.text.ascii_lower_str(site_raw.trim())
+    let channel = chat_channel(site, raw)?
     let existing = field(field(setup, "chat"), "channels")
     if !existing.is_null() && !existing.is_array() { fail failed("chat.channels: expected an array") }
     let rows: Vec<std.json.Value> = []
     let found = false
     for row in items(existing) {
-        if !found && text(row, "site") == "twitch" && std.text.eq_ignore_ascii_case(text(row, "channel"), channel) {
+        let rs = if !text(row, "site").is_empty() { text(row, "site") } else { text(row, "service") }
+        let rc = text(row, "channel")
+        let same_ch = if site == "youtube" { rc == channel } else { std.text.eq_ignore_ascii_case(rc, channel) }
+        if !found && std.text.eq_ignore_ascii_case(rs, site) && same_ch {
             found = true
             continue
         }
         rows.push(row.clone())
     }
-    if add && found { fail failed("chat.channels: already reading twitch $channel") }
-    if !add && !found { fail failed("chat.channels: twitch $channel is not listed") }
-    if add { rows.push(object([("site", js("twitch")), ("channel", js(channel))])) }
+    if add && found { fail failed("chat.channels: already reading $site $channel") }
+    if !add && !found { fail failed("chat.channels: $site $channel is not listed") }
+    if add { rows.push(object([("site", js(site)), ("channel", js(channel))])) }
     object([("chat", object([("channels", array(rows.view_of()))]))])
 }
 
@@ -172,7 +205,7 @@ priv fn live_command(mut ctx: Ctx, path: str, mut p: Params) -> u8
         return emit_value(mut ctx, path, iso_rows(setup, limit)?, false)
     }
     let patch = if path.starts_with("chat ") {
-        channel_patch(setup.to_value(), path == "chat add", arg_strval(p, "channel"))?
+        channel_patch(setup.to_value(), path == "chat add", arg_strval(p, "site"), arg_strval(p, "channel"))?
     } else { audio_patch(setup, path == "iso-audio", mut p)? }
     p = Params {}
     arg_put(mut p, "patch", patch)
@@ -188,4 +221,22 @@ priv fn live_command(mut ctx: Ctx, path: str, mut p: Params) -> u8
     let out = "Live setup is now at revision $rev.\n"
     append_lines(mut out, applied.root(), "notes", "note: ")
     emit_text(mut ctx, out)
+}
+
+test "chat channel_patch accepts twitch, youtube and kick" {
+    let empty = object([])
+    let p_tw = channel_patch(empty, true, "twitch", "https://twitch.tv/Ada_1")?
+    assert p_tw.encode() == r#"{"chat":{"channels":[{"site":"twitch","channel":"ada_1"}]}}"#
+    let p_kk = channel_patch(p_tw, true, "kick", "https://kick.com/River_Dev/")?
+    assert p_kk.encode().contains(r#"{"site":"kick","channel":"river_dev"}"#)
+    assert (try channel_patch(p_kk, true, "kick", "RIVER_DEV")).is_err()
+    let p_yt = channel_patch(p_kk, true, "youtube", "Cg0KCxAbCdEf")?
+    assert p_yt.encode().contains(r#"{"site":"youtube","channel":"Cg0KCxAbCdEf"}"#)
+    // YouTube live chat IDs are case-sensitive.
+    assert (try channel_patch(p_yt, false, "youtube", "cg0kcxabcdef")).is_err()
+    let p_rm = channel_patch(p_yt, false, "youtube", "Cg0KCxAbCdEf")?
+    assert !p_rm.encode().contains("Cg0KCxAbCdEf")
+    assert (try channel_patch(empty, true, "kick", "4242")).is_ok()
+    assert (try channel_patch(empty, true, "other", "ada")).is_err()
+    assert (try channel_patch(empty, true, "youtube", "bad\nid")).is_err()
 }
