@@ -51,6 +51,7 @@ enum {
 static NSMenuItem *g_vcam_item;
 static NSMenuItem *g_vcam_sep;
 static id g_menu_obs;
+static id g_motion_obs;
 
 static int g_out = -1;
 static os_unfair_lock g_out_lock = OS_UNFAIR_LOCK_INIT;
@@ -528,9 +529,12 @@ static NSMenu *menu_view(NSArray<NSString *> *layouts) {
     menu_say(menu, @"Projectors and Multiview\u2026", @"menu projectors", @"", 0);
     menu_say(menu, @"Status Bar", @"menu status-bar", @"", 0);
     [menu addItem:NSMenuItem.separatorItem];
+    NSMenu *layout_menu = [[NSMenu alloc] initWithTitle:@"Window Layout"];
     for (NSUInteger i = 0; i < layouts.count && i < 9; i++)
-        menu_say(menu, layouts[i], [NSString stringWithFormat:@"layout %lu", (unsigned long)i], [NSString stringWithFormat:@"%lu", (unsigned long)i + 1], NSEventModifierFlagControl);
-    [menu addItem:NSMenuItem.separatorItem];
+        menu_say(layout_menu, layouts[i], [NSString stringWithFormat:@"layout %lu", (unsigned long)i], [NSString stringWithFormat:@"%lu", (unsigned long)i + 1], NSEventModifierFlagControl);
+    NSMenuItem *layout_item = [[NSMenuItem alloc] initWithTitle:@"Window Layout" action:nil keyEquivalent:@""];
+    layout_item.submenu = layout_menu;
+    [menu addItem:layout_item];
     menu_say(menu, @"Edit Layout", @"menu edit", @"e", NSEventModifierFlagCommand);
     menu_say(menu, @"Toggle Daylight", @"menu daylight", @"", 0);
     [menu addItem:NSMenuItem.separatorItem];
@@ -600,6 +604,18 @@ void ish_desktop_open(int32_t fd) {
                     desk_say(@"menu-open");
                 }];
         }
+        if (!g_motion_obs) {
+            g_motion_obs = [NSWorkspace.sharedWorkspace.notificationCenter
+                addObserverForName:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification
+                object:nil
+                queue:NSOperationQueue.mainQueue
+                usingBlock:^(NSNotification *note) {
+                    (void)note;
+                    desk_say(NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion ? @"motion reduced" : @"motion full");
+                }];
+        }
+        if (NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion)
+            desk_say(@"motion reduced");
     }
 }
 
@@ -610,6 +626,10 @@ void ish_desktop_close(void) {
         if (g_menu_obs) {
             [NSNotificationCenter.defaultCenter removeObserver:g_menu_obs];
             g_menu_obs = nil;
+        }
+        if (g_motion_obs) {
+            [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:g_motion_obs];
+            g_motion_obs = nil;
         }
     }
     ish_proc_stop_all();

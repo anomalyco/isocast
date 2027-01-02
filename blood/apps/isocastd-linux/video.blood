@@ -158,9 +158,34 @@ priv fn va_can_fallback(video: codec.VideoCodec, format: frame.PixelFormat,
         err is .Disabled
 }
 
+priv fn open_va_with_fallback(config: codec.VideoConfig) -> codec.VideoSession
+    needs { codec.nvenc.Sys, codec.nvenc.Scope, codec.vaapi.Sys, codec.vaapi.Scope,
+        codec.openh264.Sys, codec.openh264.Scope, Sessions, std.sys.Stdio } fails { codec.Error } {
+    match try open_exact(.Va, config) {
+        .Ok(session) => move session,
+        .Err(err) => {
+            if va_can_fallback(config.codec, config.format, config.control, err) {
+                match try open_soft(config) {
+                    .Ok(soft) => {
+                        std.sys.Stdio.eprintln("isocastd: VA-API encoder could not open (${config.width}x${config.height}: $err); using OpenH264")
+                        return Sessions.store(.Soft, move soft)
+                    },
+                    .Err(soft_err) => {
+                        std.sys.Stdio.eprintln("isocastd: VA-API encoder could not open (${config.width}x${config.height}: $err); OpenH264 unavailable ($soft_err)")
+                    },
+                }
+            } else if (err is .Disabled) && (config.control is .Cbr { .. } | .Vbr { .. }) && config.codec != .H264 {
+                let cname = if config.codec == .Hevc { "HEVC" } else if config.codec == .Av1 { "AV1" } else { "video" }
+                std.sys.Stdio.eprintln("isocastd: VA-API $cname bitrate control (CBR/VBR) unavailable (${config.width}x${config.height}); use constant quality (CQP) or H.264")
+            }
+            fail err
+        },
+    }
+}
+
 priv layer Encoders(kind: Driver, audio: codec.AudioSession.Issuer): isocastd_core.Codecs
     needs { codec.VideoEncoder, codec.AudioEncoder, codec.nvenc.Sys, codec.nvenc.Scope, codec.vaapi.Sys,
-        codec.vaapi.Scope, codec.openh264.Sys, codec.openh264.Scope, capture.v4l2.Sys, capture.pipewire.Sys, Native, Completions, Sessions, isocastd_core.Host } {
+        codec.vaapi.Scope, codec.openh264.Sys, codec.openh264.Scope, capture.v4l2.Sys, capture.pipewire.Sys, Native, Completions, Sessions, isocastd_core.Host, std.sys.Stdio } {
     fn open_video(config: codec.VideoConfig, _software: bool, limit: u32) -> codec.VideoSession fails { codec.Error } {
         if limit == 0 || config.b_frames != 0 { fail .InvalidConfig }
         codec.VideoEncoder.open(config)?
@@ -185,6 +210,10 @@ priv layer Encoders(kind: Driver, audio: codec.AudioSession.Issuer): isocastd_co
     fn reopen_video(tag: u32, config: codec.VideoConfig, _software: bool, limit: u32) -> codec.VideoSession fails { codec.Error } {
         if limit == 0 || config.b_frames != 0 { fail .InvalidConfig }
         let driver = match tag { 1 => Driver.Nv, 2 => Driver.Va, 3 => Driver.Soft, _ => kind }
+        // Allows a VA-API CBR/VBR session whose frame 0 disabled BRC to fall
+        // back to OpenH264 on reopen (matching Video.open); CQP and verified
+        // mid-stream VA-API sessions never return Disabled and stay on VA-API.
+        if driver is .Va { return open_va_with_fallback(config)? }
         open_exact(driver, config)?
     }
     fn released_surface(s: codec.VideoSession) -> Option<frame.Token> {
@@ -391,25 +420,7 @@ priv layer Video(kind: Driver, origin: codec.VideoSession.Issuer): codec.VideoEn
                     },
                 }
             },
-            .Va => {
-                match try open_exact(.Va, config) {
-                    .Ok(session) => move session,
-                    .Err(err) => {
-                        if va_can_fallback(config.codec, config.format, config.control, err) {
-                            match try open_soft(config) {
-                                .Ok(soft) => {
-                                    std.sys.Stdio.eprintln("isocastd: VA-API encoder could not open (${config.width}x${config.height}: $err); using OpenH264")
-                                    return Sessions.store(.Soft, move soft)
-                                },
-                                .Err(soft_err) => {
-                                    std.sys.Stdio.eprintln("isocastd: VA-API encoder could not open (${config.width}x${config.height}: $err); OpenH264 unavailable ($soft_err)")
-                                },
-                            }
-                        }
-                        fail err
-                    },
-                }
-            },
+            .Va => open_va_with_fallback(config)?,
             .Soft => open_exact(.Soft, config)?,
         }
     }

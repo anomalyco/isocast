@@ -175,6 +175,14 @@ def pack(opts):
             shutil.copyfile(toolchain / name, stage / ("BLOOD-" + name))
         shutil.copyfile(HERE / "README.md", stage / "README.md")
         shutil.copyfile(ROOT / "website/public/media/solstice-loop.mp4", stage / "clip.mp4")
+        fonts = stage / "fonts"
+        fonts.mkdir()
+        for name in [
+            "MonaSans-Regular.ttf", "MonaSans-Light.ttf", "MonaSans-Medium.ttf",
+            "MonaSans-SemiBold.ttf", "HubotSans-Medium.ttf", "MartianMono-ExtraLight.ttf",
+            "LICENSE-mona-sans", "LICENSE-hubot-sans", "LICENSE-martian-mono",
+        ]:
+            shutil.copyfile(ROOT / "assets/fonts" / name, fonts / name)
         # GPU-free smoke for the very same parser and clip shipped in the kit.
         checked = sp.check_output([stage / ("isocast-take-qa" + SUFFIX), "inspect",
                                    stage / "clip.mp4", "--json"], timeout=20)

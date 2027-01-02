@@ -1,0 +1,179 @@
+namespace hwprobe
+
+// Strictly allowlisted doctor warning names so reports never include folder
+// paths, plugin ids, source ids, or free-form warning details.
+priv fn doctor_warning_label(name: str) -> str {
+    match name {
+        "permission: screen recording" | "permission: camera" |
+        "permission: microphone" | "permission: system audio recording" |
+        "hardware encoders" | "codec: OpenH264" |
+        "PipeWire capture and playback" | "ScreenCast portal" |
+        "setup" | "setup history" | "remote control" |
+        "software graphics capacity" | "recording encoder self-test" |
+        "recording video recovery" |
+        "Graphics busy" | "Video memory low" |
+        "Running hot" | "Low Power Mode is on" | "On battery power" |
+        "Low disk space" | "Disk may be too slow" |
+        "Network folder can stall" | "Cloud folder can stall" |
+        "Bitrate too low" | "Too many video encodes" |
+        "Canvas larger than output" | "Output shape differs" |
+        "Recording capped by stream" => name.clone(),
+        _ => {
+            if name.starts_with("disk: ") { "disk space" }
+            else if name.starts_with("recording folder: ") { "recording folder" }
+            else if name.starts_with("setup: ") { "setup" }
+            else if name.starts_with("plugin: ") { "plugin" }
+            else if name.starts_with("audio filter: ") { "audio filter" }
+            else { "other" }
+        },
+    }
+}
+
+priv fn doctor_warning_names(doctor: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for check in rows(field(doctor, "checks")) {
+        let name = text(check, "name")
+        let st = text(check, "status")
+        let is_warn = st == "warning" || (name == "codec: OpenH264" && st == "problem")
+        if !is_warn { continue }
+        let label = doctor_warning_label(name)
+        if !out.contains(label) { out.push(label) }
+    }
+    out
+}
+
+priv fn sample_drops(st: std.json.Value) -> u64 {
+    let total = 0u64
+    for f in rows(field(field(st, "live"), "files")) {
+        total = total.saturating_add(num(f, "dropped_frames"))
+    }
+    std.num.max(total, num(field(st, "metrics"), "shed"))
+}
+
+// Classify cumulative ~1 s drop samples into a fixed label plus active/total
+// interval count. Emits only fixed words and integers.
+priv fn drop_pattern(samples: [u64], total_drops: u64) -> str {
+    let n = samples.len()
+    if total_drops == 0 || n < 3 { return "" }
+    let deltas: Vec<u64> = Vec.with_capacity(n)
+    let prev = 0u64
+    for s in samples {
+        let d = s.saturating_sub(prev)
+        if s > prev { prev = s }
+        deltas.push(d)
+    }
+    if total_drops > prev {
+        deltas[n - 1] = deltas[n - 1].saturating_add(total_drops - prev)
+    }
+    let early_n = std.num.max(1u64, (n + 3) / 4)
+    let half = n / 2
+    let sum_d = 0u64
+    let early = 0u64
+    let late = 0u64
+    let active = 0u64
+    let max_d = 0u64
+    for i in 0..n {
+        let d = deltas[i]
+        sum_d = sum_d.saturating_add(d)
+        if i < early_n { early = early.saturating_add(d) }
+        if i >= half { late = late.saturating_add(d) }
+        if d > 0 { active += 1 }
+        if d > max_d { max_d = d }
+    }
+    if sum_d == 0 { return "" }
+    let label = if early.saturating_mul(100) >= sum_d.saturating_mul(80) { "start burst" }
+        else if late.saturating_mul(100) <= sum_d.saturating_mul(10) && active.saturating_mul(2) <= n { "start burst" }
+        else if active.saturating_mul(100) >= n.saturating_mul(60) { "steady" }
+        else if max_d.saturating_mul(100) >= sum_d.saturating_mul(60) || active.saturating_mul(100) <= n.saturating_mul(30) { "bursty" }
+        else { "intermittent" }
+    "drops $label ($active/${n}s)"
+}
+
+priv fn achieved_fps_text(frames: u64, drops: u64, target_fps: u64, duration_s: f64) -> str {
+    let dur = if duration_s > 0.0 { duration_s }
+        else if target_fps > 0 { frames.saturating_add(drops).to_f64() / target_fps.to_f64() }
+        else { 0.0 }
+    if dur <= 0.0 { return "" }
+    let tenths = ((frames.to_f64() / dur) * 10.0 + 0.5).to_u64()
+    "${tenths / 10}.${tenths % 10} fps"
+}
+
+priv fn pick_metrics(before: std.json.Value, after: std.json.Value) -> std.json.Value {
+    let mb = field(before, "metrics")
+    let ma = field(after, "metrics")
+    if ma.is_object() && num(ma, "frames") >= num(mb, "frames") { ma } else { mb }
+}
+
+// Compact, strictly numeric / allowlisted summary appended to SLOW codec rows.
+priv fn format_slow_facts(file_row: std.json.Value, metrics: std.json.Value, samples: [u64], doc_warns: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    let frames = num(file_row, "frames")
+    let drops = num(file_row, "dropped_frames")
+    let fps = num(file_row, "fps")
+    let dur = field(file_row, "duration_seconds").as_f64() ?? 0.0
+    let rate = achieved_fps_text(frames, drops, fps, dur)
+    if !rate.is_empty() { parts.push(rate) }
+    let pat = drop_pattern(samples, drops)
+    if !pat.is_empty() { parts.push(pat) }
+    if metrics.is_object() {
+        let bp_drop = num(metrics, "bp_dropped")
+        let bp_busy = num(metrics, "bp_busy")
+        let other_shed = num(metrics, "shed").saturating_sub(bp_drop)
+        let waits = num(metrics, "vt_wait_count")
+        let sub_p50 = num(metrics, "vt_submit_p50_us")
+        let sub_p99 = num(metrics, "vt_submit_p99_us")
+        let ren_p99 = num(metrics, "render_p99_us")
+        let gpu_p99_us = num(metrics, "gpu_p99_ns") / 1000
+        let fence_p99 = num(metrics, "fence_p99_us")
+        let late_wakes = num(metrics, "late_wakes")
+        parts.push("bp $bp_drop drop/$bp_busy busy")
+        if other_shed > 0 { parts.push("shed $other_shed") }
+        if waits > 0 { parts.push("pool waits $waits") }
+        parts.push("submit ${fmt_ms_us(sub_p50)}/${fmt_ms_us(sub_p99)} ms")
+        if ren_p99 > 0 || gpu_p99_us > 0 {
+            parts.push("render/gpu p99 ${fmt_ms_us(ren_p99)}/${fmt_ms_us(gpu_p99_us)} ms")
+        }
+        if fence_p99 >= 1000 { parts.push("fence p99 ${fmt_ms_us(fence_p99)} ms") }
+        if late_wakes > 0 { parts.push("late wakes $late_wakes") }
+    }
+    if !doc_warns.is_empty() {
+        parts.push("doctor warn: ${std.text.join(doc_warns, ", ")}")
+    }
+    std.text.join(parts, ", ")
+}
+
+test "slow codec diagnostics classify drop patterns, fps, metrics and allowlisted doctor warnings" {
+    assert doctor_warning_label("permission: camera") == "permission: camera"
+    assert doctor_warning_label("hardware encoders") == "hardware encoders"
+    assert doctor_warning_label("disk: C:\\Users\\alice\\Videos") == "disk space"
+    assert doctor_warning_label("recording folder: /home/alice/secret") == "recording folder"
+    assert doctor_warning_label("plugin: my-private-plugin") == "plugin"
+    assert doctor_warning_label("source: alice-webcam") == "other"
+    assert doctor_warning_label("Over CustomService limits") == "other"
+
+    let doc = std.json.Value.parse(r#"{"checks":[
+        {"name":"setup","status":"ok","detail":"valid"},
+        {"name":"disk: C:\\Users\\alice\\rec","status":"warning","detail":"1 GB free"},
+        {"name":"disk: D:\\other","status":"warning","detail":"1 GB free"},
+        {"name":"codec: OpenH264","status":"problem","detail":"missing"},
+        {"name":"source: secret","status":"warning","detail":"private"}
+    ]}"#)?
+    assert doctor_warning_names(doc) == ["disk space", "codec: OpenH264", "other"]
+
+    // 10-second patterns
+    assert drop_pattern([50u64, 100, 100, 100, 100, 100, 100, 100, 100, 100], 100) == "drops start burst (2/10s)"
+    assert drop_pattern([20u64, 40, 60, 80, 80, 80, 80, 80, 80, 80], 80) == "drops start burst (4/10s)"
+    assert drop_pattern([10u64, 20, 30, 40, 50, 60, 70, 80, 90, 100], 100) == "drops steady (10/10s)"
+    assert drop_pattern([0u64, 0, 0, 0, 50, 100, 100, 100, 100, 100], 100) == "drops bursty (2/10s)"
+    assert drop_pattern([10u64, 10, 20, 20, 20, 30, 30, 40, 40, 40], 40) == "drops intermittent (4/10s)"
+    assert drop_pattern([10u64, 20], 20) == ""
+    assert drop_pattern([0u64, 0, 0], 0) == ""
+
+    assert achieved_fps_text(1033, 780, 60, 30.216) == "34.2 fps"
+    assert achieved_fps_text(1033, 780, 60, 0.0) == "34.2 fps"
+
+    let frow = std.json.Value.parse(r#"{"frames":1033,"dropped_frames":780,"fps":60,"duration_seconds":30.2}"#)?
+    let met = std.json.Value.parse(r#"{"frames":1813,"shed":780,"bp_dropped":770,"bp_busy":912,"vt_wait_count":0,"vt_submit_p50_us":2100,"vt_submit_p99_us":4300,"render_p99_us":800,"gpu_p99_ns":400000,"fence_p99_us":200,"late_wakes":0}"#)?
+    let summary = format_slow_facts(frow, met, [260u64, 520, 780], ["disk space"])
+    assert summary == "34.2 fps, drops steady (3/3s), bp 770 drop/912 busy, shed 10, submit 2.1/4.3 ms, render/gpu p99 0.8/0.4 ms, doctor warn: disk space"
+}

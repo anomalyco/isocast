@@ -3,9 +3,6 @@
 /// window; the daemon never hears about it.
 namespace isocast_ui
 
-/// What an in-place confirmation is asking, and which button asked.
-@derive(Copy, Eq, Show) pub enum Ask { None, Live, EndLive, Stop }
-@derive(Copy, Eq, Show) pub enum Place { Bar, Pane }
 @derive(Copy, Eq, Show) pub enum Menu { None, Layouts, Add }
 /// What the name being typed is for.
 @derive(Copy, Eq, Show) pub enum Naming { None, New, Rename }
@@ -49,8 +46,6 @@ pub struct Desk {
     /// The layout Escape goes back to.
     pub back: u64 = 0
     pub daylight: bool = false
-    pub ask: Ask = .None
-    pub place: Place = .Bar
     pub note_ms: u64 = 0
     /// True when the current status-bar note came from an undoable edit.
     pub note_undo: bool = false
@@ -64,17 +59,29 @@ pub struct Desk {
     pub kept: str = ""
     /// How far each pane's list is scrolled, by dock. A list only builds the rows near there.
     pub scrolled: [f32; 13] = [0.0; 13]
+    /// How the Scenes dock renders scenes (Auto follows pane width).
+    pub scene_view: SceneView = .Auto
+    /// Where the user dragged the Transition popover, in window points.
+    pub change_pos: Option<Hang> = .None
+    /// True while a floating dock is being moved or resized.
+    pub float_held: bool = false
+    /// Whether the OS asked for reduced motion.
+    pub reduce_motion: bool = false
 }
 
 pub enum DeskMsg {
     Show(Dock), Focus(u64),
     Drag { dock: Dock, x: f32, y: f32 }, Drop(Option<Target>),
+    Float { dock: Dock, x: f32, y: f32 }, DockBack(Dock), FloatRaise(Dock),
+    FloatMove { dock: Dock, x: f32, y: f32, done: bool },
+    FloatSize { dock: Dock, w: f32, h: f32, done: bool },
+    MoveChange { x: f32, y: f32 }, SceneView(SceneView),
     Grab { node: u64, at: u64, total: f32 }, Slide(f32), Release,
     Edit, Lock, Layouts, Add { spot: Target, hang: Option<Hang> }, CloseMenu,
     Pick { dock: Dock, share: f32 }, Toggle(Dock), Remove(Dock),
     Open(u64), Save, Revert, Reset, Forget, Name, Rename, Draft(str), Named,
     Palette, Query(str), Step(i64), Run(u64), Enter, Escape,
-    Daylight, Ask { ask: Ask, place: Place }, Never,
+    Daylight,
 }
 
 pub fn new_desk() -> Desk {
@@ -92,12 +99,20 @@ pub fn Desk.text(d: Desk) -> str {
     let out = "@open\t${d.layouts[d.at].name}\n@theme\t${if d.daylight { "daylight" } else { "dark" }}\n"
     if d.locked { out.push("@lock\ton\n") }
     if d.hide_status { out.push("@status\toff\n") }
+    match d.scene_view {
+        .List => out.push("@scenes\tlist\n")
+        .Grid => out.push("@scenes\tgrid\n")
+        .Auto => {}
+    }
     for l in d.layouts {
         let (saved, tree) = (l.saved.text(), l.tree.text())
-        if l.home == saved && tree == saved { continue }
-        out.push("${l.name}\t$saved")
-        if tree != saved { out.push("\t$tree") }
-        out.push("\n")
+        if !(l.home == saved && tree == saved) {
+            out.push("${l.name}\t$saved")
+            if tree != saved { out.push("\t$tree") }
+            out.push("\n")
+        }
+        write_floats(mut out, l.name, "saved", l.saved_floats)
+        write_floats(mut out, l.name, "now", l.floats)
     }
     out
 }
@@ -106,6 +121,7 @@ pub fn Desk.text(d: Desk) -> str {
 /// a damaged or empty file still opens on Classic.
 pub fn load_layouts(mut m: Model, src: str) {
     let open = ""
+    let float_lines: Vec<str> = []
     for line in src.lines() {
         let f = line.split("\t")
         if f.len() < 2 { continue }
@@ -118,18 +134,21 @@ pub fn load_layouts(mut m: Model, src: str) {
                 m.desk.hide_status = off
                 m.framex.hide_status = off
             }
+            "@scenes" => m.desk.scene_view = if f[1] == "list" { .List } else if f[1] == "grid" { .Grid } else { .Auto }
+            "@float" => float_lines.push(line.clone())
             _ => {
                 let name = clean_name(f[0])
                 let .Ok(saved) = try parse_tree(f[1]) else { continue }
                 let tree = if f.len() > 2 { parse_tree(f[2]) ?? saved.clone() } else { saved.clone() }
-                if (m.desk.layouts.find_index { l => l.name == name }) is .Some(i) {
+                if (m.desk.layouts.find_index { l => l.matches(name) }) is .Some(i) {
                     m.desk.layouts[i].saved = saved
                     m.desk.layouts[i].tree = tree
                 } else if !name.is_empty() && m.desk.layouts.len() < LAYOUTS_MAX { m.desk.layouts.push(Layout { name, saved, tree }) }
             }
         }
     }
-    m.desk.at = m.desk.layouts.find_index { l => l.name == open } ?? 0
+    for line in float_lines { read_float(mut m, line.split("\t")) }
+    m.desk.at = m.desk.layouts.find_index { l => l.matches(open) } ?? 0
     m.desk.old = m.tree()
     m.desk.kept = m.desk.text()
     sync_studio(mut m)
@@ -137,7 +156,7 @@ pub fn load_layouts(mut m: Model, src: str) {
 
 /// Writes the layout file when something in it changed, but not mid-gesture.
 pub fn keep_desk(mut m: Model, mut out: Vec<Cmd>) {
-    if m.desk.drag.is_some() || m.desk.grip.is_some() || m.desk.palette { return }
+    if m.desk.drag.is_some() || m.desk.grip.is_some() || m.desk.float_held || m.desk.palette { return }
     let text = m.desk.text()
     if text == m.desk.kept { return }
     m.desk.kept = text.clone()
@@ -166,6 +185,7 @@ priv fn renew(mut m: Model) {
     m.desk.epoch += 1
     m.desk.grip = .None
     m.desk.drag = .None
+    m.desk.float_held = false
 }
 
 priv fn open_layout(mut m: Model, i: u64) {
@@ -221,7 +241,7 @@ priv fn free_name(m: Model, want: str, but: Option<u64>) -> str {
     if base.is_empty() { base = "Layout ${m.desk.layouts.len() + 1}" }
     let name = base.clone()
     let n = 2u64
-    while (m.desk.layouts.find_index { l => l.name == name }) is .Some(i) && but != .Some(i) { name = "$base $n"; n += 1 }
+    while (m.desk.layouts.find_index { l => l.matches(name) }) is .Some(i) && but != .Some(i) { name = "$base $n"; n += 1 }
     name
 }
 
@@ -240,8 +260,10 @@ priv fn named(mut m: Model) {
     } else if m.desk.layouts.len() < LAYOUTS_MAX {
         let name = free_name(m, m.desk.draft, .None)
         let tree = m.tree()
+        let floats = m.desk.layouts[at].floats.clone()
         m.desk.layouts[at].tree = m.desk.layouts[at].saved.clone()
-        m.desk.layouts.push(Layout { name, saved: tree.clone(), tree })
+        m.desk.layouts[at].floats = m.desk.layouts[at].saved_floats.clone()
+        m.desk.layouts.push(Layout { name, saved: tree.clone(), tree, saved_floats: floats.clone(), floats })
         m.desk.at = m.desk.layouts.len() - 1
     } else { m.note = "Delete a layout to make room for another" }
     m.desk.naming = .None
@@ -251,7 +273,7 @@ priv fn named(mut m: Model) {
 pub fn desk_update(mut m: Model, mut out: Vec<Cmd>, move msg: DeskMsg) {
     let fixed = m.desk.locked
     match move msg {
-        .Show(d) => { let _ = change(mut m) { mut t => t.show(d) }; focus_on(mut m, d) }
+        .Show(d) => { if m.is_floating(d) { float_raise(mut m, d) } else { let _ = change(mut m) { mut t => t.show(d) }; focus_on(mut m, d) } }
         .Focus(id) => m.desk.focus = id
         .Drag { dock, x, y } => { if !fixed { m.desk.drag = .Some(Drag { dock, x, y }); m.desk.menu = .None } }
         .Drop(to) => {
@@ -259,6 +281,13 @@ pub fn desk_update(mut m: Model, mut out: Vec<Cmd>, move msg: DeskMsg) {
             m.desk.drag = .None
             if to is .Some(target) && (change(mut m) { mut t => t.land(d.dock, target) }) { focus_on(mut m, d.dock) }
         }
+        .Float { dock, x, y } => { m.desk.drag = .None; if !fixed { float_dock(mut m, dock, x, y) } }
+        .DockBack(d) => { if !fixed { dock_back(mut m, d) } }
+        .FloatRaise(d) => float_raise(mut m, d)
+        .FloatMove { dock, x, y, done } => { if !fixed { float_move(mut m, dock, x, y, done) } else { m.desk.float_held = false } }
+        .FloatSize { dock, w, h, done } => { if !fixed { float_size(mut m, dock, w, h, done) } else { m.desk.float_held = false } }
+        .MoveChange { x, y } => { if x.is_finite() && y.is_finite() { m.desk.change_pos = .Some(Hang { x: x.round(), y: y.round() }) } }
+        .SceneView(sv) => m.desk.scene_view = sv
         .Grab { node, at, total } => {
             let t = m.desk.layouts[m.desk.at].tree
             if !fixed && node < t.nodes.len() && at + 1 < t.nodes[node].sizes.len() {
@@ -271,14 +300,14 @@ pub fn desk_update(mut m: Model, mut out: Vec<Cmd>, move msg: DeskMsg) {
             m.desk.menu = .None
             if fixed { m.note = "The layout is locked" } else { m.desk.edit = !m.desk.edit }
         }
-        .Lock => { m.desk.locked = !fixed; m.desk.edit = false }
+        .Lock => { m.desk.locked = !fixed; m.desk.edit = false; m.desk.drag = .None; m.desk.float_held = false }
         .Layouts => { m.desk.menu = if m.desk.menu is .Layouts { .None } else { .Layouts }; m.desk.palette = false; m.desk.naming = .None }
         .Add { spot, hang } => {
             if fixed { return }
             m.desk.menu = if m.desk.menu is .Add && m.desk.spot == spot { .None } else { .Add }
             m.desk.palette = false
             m.desk.spot = spot
-            m.desk.there = [d for d in DOCKS if m.desk.layouts[m.desk.at].tree.has(d)]
+            m.desk.there = [d for d in DOCKS if m.has_dock(d)]
             m.desk.hang = hang
         }
         .CloseMenu => {
@@ -289,18 +318,28 @@ pub fn desk_update(mut m: Model, mut out: Vec<Cmd>, move msg: DeskMsg) {
         .Pick { dock: d, share } => {
             let spot = Target { share, ..m.desk.spot }
             m.desk.menu = .None
-            let _ = change(mut m) { mut t => t.land(d, spot) }
+            if (change(mut m) { mut t => t.land(d, spot) }) { let _ = float_remove(mut m, d) }
             focus_on(mut m, d)
         }
         .Toggle(d) => { if !fixed { reveal(mut m, d, true) } }
-        .Remove(d) => { if !fixed { let _ = change(mut m) { mut t => t.remove(d) } } }
+        .Remove(d) => { if !fixed && !float_remove(mut m, d) { let _ = change(mut m) { mut t => t.remove(d) } } }
         .Open(i) => { open_layout(mut m, i); m.desk.menu = .None; m.desk.naming = .None; m.desk.palette = false }
-        .Save => m.desk.layouts[m.desk.at].saved = m.tree()
-        .Revert => { m.desk.layouts[m.desk.at].tree = m.desk.layouts[m.desk.at].saved.clone(); renew(mut m) }
+        .Save => {
+            m.desk.layouts[m.desk.at].saved = m.tree()
+            m.desk.layouts[m.desk.at].saved_floats = m.desk.layouts[m.desk.at].floats.clone()
+        }
+        .Revert => {
+            m.desk.layouts[m.desk.at].tree = m.desk.layouts[m.desk.at].saved.clone()
+            m.desk.layouts[m.desk.at].floats = m.desk.layouts[m.desk.at].saved_floats.clone()
+            renew(mut m)
+        }
         .Reset => {
             let home = parse_tree(m.desk.layouts[m.desk.at].home) ?? return
             m.desk.layouts[m.desk.at].saved = home.clone()
             m.desk.layouts[m.desk.at].tree = home
+            m.desk.layouts[m.desk.at].saved_floats.clear()
+            m.desk.layouts[m.desk.at].floats.clear()
+            m.desk.change_pos = .None
             renew(mut m)
         }
         .Forget => {
@@ -343,20 +382,17 @@ pub fn desk_update(mut m: Model, mut out: Vec<Cmd>, move msg: DeskMsg) {
             if n > 0 { m.desk.sel = ((m.desk.sel.to_i64() + by + n) % n).to_u64() }
             try_on(mut m)
         }
-        .Run(i) => { m.desk.sel = i; run_command(mut m, mut out) }
-        .Enter => { if m.desk.naming is .None { run_command(mut m, mut out) } else { named(mut m) } }
+        .Run(i) => { if !m.desk.palette { return }; m.desk.sel = i; run_command(mut m, mut out) }
+        .Enter => { if !(m.desk.naming is .None) { named(mut m) } else if m.desk.palette { run_command(mut m, mut out) } }
         .Escape => {
             if m.desk.drag.is_some() { m.desk.drag = .None }
             else if !(m.desk.naming is .None) { m.desk.naming = .None; m.desk.titling = false; m.desk.focus_next = m.desk.palette }
             else if m.desk.palette { let back = m.desk.back; open_layout(mut m, back); m.desk.palette = false }
             else if !(m.desk.menu is .None) { m.desk.menu = .None }
-            else if !(m.desk.ask is .None) { m.desk.ask = .None }
             else if m.desk.edit { m.desk.edit = false }
             else if !m.source_sel.is_empty() || !m.propsx.marked.is_empty() { pick_source(mut m, "") }
         }
         .Daylight => m.desk.daylight = !m.desk.daylight
-        .Ask { ask, place } => { m.desk.ask = ask; m.desk.place = place }
-        .Never => m.desk.ask = .None
     }
     sync_studio(mut m)
 }
@@ -373,6 +409,11 @@ pub fn take_focus(mut m: Model, app: ui.Id) -> Option<ui.Id> {
 /// Shows a dock wherever it is, or adds it as a tab of the pane in use; with
 /// `toggle`, a dock already on show closes instead.
 pub fn reveal(mut m: Model, d: Dock, toggle: bool) {
+    if m.is_floating(d) {
+        if toggle { let _ = float_remove(mut m, d) } else { float_raise(mut m, d) }
+        sync_studio(mut m)
+        return
+    }
     let t = m.tree()
     let near = if t.leaf(m.desk.focus).is_some() { m.desk.focus } else { t.pane_of(.Program) }
     let _ = change(mut m) { mut t => if !t.has(d) { t.settle(d, near) } else if toggle { t.remove(d) } else { t.show(d) } }
@@ -403,7 +444,8 @@ pub fn commands(m: Model, query: str) -> Vec<Command> {
     let from = if m.desk.palette { m.desk.back } else { m.desk.at }
     for k in 0..count {
         let i = (k + from) % count
-        all.push(Command { title: m.desk.layouts[i].name.clone(), kind: "Layout", keys: if i < 9 { keys_text(here(), layout_mods(here()), "${i + 1}") } else { "" }, layout: .Some(i) })
+        let also = if m.desk.layouts[i].id == "Studio" { "preview program" } else { "" }
+        all.push(Command { title: m.desk.layouts[i].name.clone(), kind: "Window layout", also, keys: if i < 9 { keys_text(here(), layout_mods(here()), "${i + 1}") } else { "" }, layout: .Some(i) })
     }
     let l = m.desk.layouts[from]
     if l.edited() {
@@ -427,7 +469,7 @@ pub fn commands(m: Model, query: str) -> Vec<Command> {
     if recording || m.rec is .Idle { all.push(cmd(if recording { "Stop recording" } else { "Start recording" }, .Record, cmd_text("R"), if recording { .StopRecord } else { .Record })) }
     if recording { all.push(cmd(if m.rec is .Paused { "Resume recording" } else { "Pause recording" }, .Pause, "", .Pause)) }
     let live = m.on_air()
-    if !(m.stream is .Ending) { all.push(cmd(if live { "End stream" } else { "Go live" }, .OnAir, "", .Desk(.Ask { ask: if live { .EndLive } else { .Live }, place: .Bar }))) }
+    if !(m.stream is .Ending) { all.push(Command { also: if live { "end stream" } else { "start streaming" }, ..cmd(if live { "Stop streaming" } else { "Go live" }, .OnAir, "", if live { .EndStream } else { .GoLive }) }) }
     all.push(cmd(if m.cover_next() { "Cover program" } else { "Uncover program" }, .EyeOff, "", .Cover))
     if m.can_replay() { all.push(cmd("Save replay", .Rewind, "", .Replay)) }
     if m.mode is .Live { all.push(cmd(if m.replay_running { "Stop replay buffer" } else { "Start replay buffer" }, .Rewind, "", .ReplayToggle)) }
@@ -439,7 +481,7 @@ pub fn commands(m: Model, query: str) -> Vec<Command> {
         all.push(Command { kind: "Scene", also: "go to", ..cmd("Switch scene: ${m.scenes[i].name}", .Scenes, if i < 9 { cmd_text("${i + 1}") } else { "" }, .Select(m.scenes[i].id.clone())) })
     }
     if !m.desk.locked {
-        for d in DOCKS { if !l.tree.has(d) { all.push(Command { kind: "Pane", ..cmd("Add ${d.title()}", d.symbol(), "", .Desk(.Toggle(d))) }) } }
+        for d in DOCKS { if !l.tree.has(d) && !(l.floats.any { f => f.dock == d }) { all.push(Command { kind: "Pane", ..cmd("Add ${d.title()}", d.symbol(), "", .Desk(.Toggle(d))) }) } }
     }
     let shift_cmd = ui.Mods { cmd: true, shift: true }
     all.push(Command { also: "preferences options configuration", ..cmd("Settings\u{2026}", .Gear, cmd_text(","), .Settings) })
@@ -572,7 +614,7 @@ test "the palette filters as you type, wears the layout you're on, and closes lo
     let _ = update(mut m, .Desk(.Step(1)))
     assert m.desk.at == 1
     // Typing tries on the first layout it finds, and anything else puts the window back as it was.
-    for (typed, at) in [("ven", 5u64), ("str", 1u64), ("start rec", 0u64), ("s", 1u64), ("stud", 2u64), ("zzz", 0u64), ("str", 1u64), ("", 0u64)] {
+    for (typed, at) in [("ven", 5u64), ("str", 1u64), ("start rec", 0u64), ("s", 1u64), ("prod", 2u64), ("stud", 0u64), ("zzz", 0u64), ("str", 1u64), ("", 0u64)] {
         let _ = update(mut m, .Desk(.Query(typed.clone())))
         assert m.desk.at == at && m.desk.back == 0
     }

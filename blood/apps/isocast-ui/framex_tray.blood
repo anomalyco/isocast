@@ -244,36 +244,8 @@ pub fn frame_parse_tray_event(line: str) -> Option<FrameTrayEvent> {
     .None
 }
 
-/// Shows the window and clears non-dirty overlays so an in-place confirmation
-/// (`Ask.Stop`, `Ask.Live`, `Ask.EndLive`) is immediately visible. If an open
-/// sheet cannot be closed cleanly, leaves it untouched and returns `.None` so
-/// the user sees the window without losing edits or hiding a prompt behind it.
-priv fn frame_tray_prepare_ask(mut m: Model, mut out: Vec<Cmd>) -> Option<Place> {
-    m.hidden = false
-    m.framex.menu = .None
-    m.desk.menu = .None
-    m.pick = .None
-    m.boardx.tip = .None
-    if m.desk.palette {
-        for c in move update(mut m, .Desk(.CloseMenu)) { out.push(move c) }
-    }
-    if !(m.sheet is .None) {
-        if m.framex.pick.is_some() { return .None }
-        if m.sheet is .Settings && m.set.dirty { return .None }
-        if m.sheet is .DeckX && m.deckx.page is .EditItem && m.deckx.draft.dirty { return .None }
-        if (m.sheet is .Wizard | .GuideX) && (m.wiz.starting || !m.guidex.busy.is_empty() || m.guidex.restarting || !(m.guidex.page is .Welcome) || !m.typing.is_empty()) { return .None }
-        if m.sheet is .StageX && m.stagex.sheet is .Transform(_) && (!m.typing.is_empty() || !m.stagex.color_to.is_empty()) { return .None }
-        if m.sheet is .FarX && (m.farx.busy || m.farx.step is .Code || !m.farx.invite.is_empty()) { return .None }
-        for c in move update(mut m, .Close) { out.push(move c) }
-        if !(m.sheet is .None) { return .None }
-    }
-    if m.tree().shows(.Controls) { return .Some(.Pane) }
-    if m.framex.hide_status { m.framex.hide_status = false }
-    .Some(.Bar)
-}
-
 /// Handles one tray event on the UI thread, reusing the app's existing `Msg`
-/// commands through `update()` so all checks and confirmations still apply.
+/// commands through `update()` so all access checks and guards still apply.
 pub fn frame_tray_handle(mut m: Model, mut out: Vec<Cmd>, ev: FrameTrayEvent, os: std.os.Os) {
     match ev {
         .Host(on) => {
@@ -301,8 +273,7 @@ pub fn frame_tray_handle(mut m: Model, mut out: Vec<Cmd>, ev: FrameTrayEvent, os
             if act == "rec:stop" {
                 if !far_may_operate(m) { return }
                 if m.recording() {
-                    let .Some(place) = frame_tray_prepare_ask(mut m, mut out) else { return }
-                    for c in move update(mut m, record_msg(m, place)) { out.push(move c) }
+                    for c in move update(mut m, .StopRecord) { out.push(move c) }
                 }
                 return
             }
@@ -323,16 +294,14 @@ pub fn frame_tray_handle(mut m: Model, mut out: Vec<Cmd>, ev: FrameTrayEvent, os
             if act == "stream:start" {
                 if !far_may_operate(m) { return }
                 if !m.on_air() {
-                    let .Some(place) = frame_tray_prepare_ask(mut m, mut out) else { return }
-                    for c in move update(mut m, stream_msg(m, place)) { out.push(move c) }
+                    for c in move update(mut m, .GoLive) { out.push(move c) }
                 }
                 return
             }
             if act == "stream:stop" {
                 if !far_may_operate(m) { return }
                 if m.on_air() && !(m.stream is .Ending) {
-                    let .Some(place) = frame_tray_prepare_ask(mut m, mut out) else { return }
-                    for c in move update(mut m, stream_msg(m, place)) { out.push(move c) }
+                    for c in move update(mut m, .EndStream) { out.push(move c) }
                 }
                 return
             }
@@ -427,9 +396,10 @@ test "tray actions reuse app commands, show window for confirmations, and recove
     frame_tray_handle(mut m, mut out, .Host(false), .Linux)
     assert !m.hidden && !m.docked && frame_close_msg(m, .Linux) is .QuitAsk
 
-    // Re-attach host and hide again; start recording stays hidden, stop & stream show window for confirmation.
+    // Re-attach host and hide again; start and stop recording and streaming run directly without confirmation.
     frame_tray_handle(mut m, mut out, .Host(true), .Linux)
     m.hidden = true
+    m.now_ms = 1000
     out.clear()
     // Stale opposite-direction clicks are ignored (never invert intent).
     frame_tray_handle(mut m, mut out, .Act("rec:stop"), .Linux)
@@ -444,64 +414,35 @@ test "tray actions reuse app commands, show window for confirmations, and recove
     assert out.is_empty()
     frame_tray_handle(mut m, mut out, .Act("pause:on"), .Linux)
     assert m.hidden && call_of(out, "pause")
-    out.clear()
-    frame_tray_handle(mut m, mut out, .Act("rec:stop"), .Linux)
-    assert !m.hidden && m.desk.ask is .Stop && !call_of(out, "stop")
-
-    // Unclosable dirty DeckX draft or starting Wizard just shows the window without discarding or hiding ask.
-    m.desk.ask = .None
-    m.hidden = true
+    // Stopping from the tray fires immediately and leaves a dirty open sheet untouched.
+    m.now_ms += TOGGLE_GUARD_MS
     m.sheet = .DeckX
     m.deckx.page = .EditItem
     m.deckx.draft.dirty = true
-    m.deckx.confirm_discard = true
     out.clear()
     frame_tray_handle(mut m, mut out, .Act("rec:stop"), .Linux)
-    assert !m.hidden && m.sheet is .DeckX && m.deckx.draft.dirty && m.desk.ask is .None
+    assert m.hidden && m.rec is .Stopping && call_of(out, "stop") && m.sheet is .DeckX && m.deckx.draft.dirty
     m.deckx.draft.dirty = false
-    m.deckx.confirm_discard = false
     m.deckx.page = .None
-    m.sheet = .Wizard
-    m.wiz.starting = true
-    m.hidden = true
-    frame_tray_handle(mut m, mut out, .Act("stream:start"), .Linux)
-    assert !m.hidden && m.sheet is .Wizard && m.desk.ask is .None
-    m.wiz.starting = false
-    // p78 Wizard past Welcome or busy, p82 StageX Transform with uncommitted edits, and p95 active file picker stay open.
-    m.guidex.page = .Devices
-    m.hidden = true
-    frame_tray_handle(mut m, mut out, .Act("stream:start"), .Linux)
-    assert !m.hidden && m.sheet is .Wizard && m.desk.ask is .None
-    m.guidex.page = .Welcome
-    m.guidex.busy = "Working"
-    frame_tray_handle(mut m, mut out, .Act("stream:start"), .Linux)
-    assert m.sheet is .Wizard && m.desk.ask is .None
-    m.guidex.busy = ""
-    m.sheet = .StageX
-    m.stagex.sheet = .Transform("camera")
-    m.stagex.color_to = "border"
-    frame_tray_handle(mut m, mut out, .Act("stream:start"), .Linux)
-    assert m.sheet is .StageX && m.desk.ask is .None
-    m.stagex.color_to = ""
-    m.stagex.sheet = .None
-    m.sheet = .AddSource
-    m.framex.pick = .Some(FramePick { id: 1, to: "add:text", kind: 0u32 })
-    frame_tray_handle(mut m, mut out, .Act("stream:start"), .Linux)
-    assert m.sheet is .AddSource && m.desk.ask is .None
-    m.framex.pick = .None
     m.sheet = .None
 
-    // Go live shows window for confirmation; stale stream:stop is ignored while offline.
-    m.desk.ask = .None
-    m.hidden = true
+    // Go live and End stream run directly without closing an open sheet; stale stream:stop is ignored while offline.
     out.clear()
     frame_tray_handle(mut m, mut out, .Act("stream:stop"), .Linux)
-    assert m.hidden && m.desk.ask is .None
+    assert m.hidden && m.stream is .Offline && out.is_empty()
+    m.sheet = .Wizard
+    m.wiz.starting = true
     frame_tray_handle(mut m, mut out, .Act("stream:start"), .Linux)
-    assert !m.hidden && m.desk.ask is .Live && !call_of(out, "stream_start")
+    assert m.hidden && m.stream is .Connecting && call_of(out, "stream_start") && m.sheet is .Wizard
+    m.wiz.starting = false
+    m.sheet = .None
+    m.stream = .Live
+    m.now_ms += TOGGLE_GUARD_MS
+    out.clear()
+    frame_tray_handle(mut m, mut out, .Act("stream:stop"), .Linux)
+    assert m.hidden && m.stream is .Ending && call_of(out, "stream_stop")
 
     // Mic mute and camera off are directional and never invert on a repeated stale click.
-    m.desk.ask = .None
     out.clear()
     frame_tray_handle(mut m, mut out, .Act("mic:mute"), .Linux)
     assert (m.channels.any { c => c.id == "mic" && c.muted }) && call_of(out, "apply")
@@ -578,11 +519,11 @@ test "tray reflects remote engine and enforces Viewer, Operator and Admin roles"
     frame_tray_handle(mut m, mut out, .Act("cam:off"), .Linux)
     assert out.is_empty()
 
-    // Busy/pairing FarX sheet is not auto-closed by tray stream:start.
+    // Busy/pairing FarX sheet is not auto-closed by tray stream:start, which runs directly.
     m.sheet = .FarX
     m.farx.step = .Code
     frame_tray_handle(mut m, mut out, .Act("stream:start"), .Linux)
-    assert m.sheet is .FarX && !m.hidden && out.is_empty()
+    assert m.sheet is .FarX && call_of(out, "stream_start")
 
     // Admin enables mic and camera rows too.
     m.farx.role = .Some(.Admin)
