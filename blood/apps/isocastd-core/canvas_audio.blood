@@ -52,6 +52,7 @@ priv struct VoiceAudience {
     id_lo: u64 = 0,
     id_hi: u64 = 0,
     safe_for: u16 = 0xffffu16,
+    direct_safe: u16 = 0xffffu16,
     wasm_epoch: u64 = 0,
 }
 
@@ -135,7 +136,8 @@ priv struct CanvasAudioBank {
     stream_encs: Vec<StreamAacSlot> = [],
     failed_stream_encs: Vec<FailedStreamAac> = [],
     wasm_epoch: u64 = 0,
-    wasm_aud: Vec<(str, u16, u64)> = [],
+    // (source name, any-audience safe_for, last priv_gen, direct_safe)
+    wasm_aud: Vec<(str, u16, u64, u16)> = [],
 }
 
 @inline
@@ -476,6 +478,14 @@ priv fn voice_key_targets(v: Voice, n: u64) -> u32 {
 /// on every active canvas that hears any of its active consumers.
 priv fn compute_bus_routing(m: Mixer, d: Demand, canvases: u16, archive: bool,
     include_monitor_keys: bool) -> (Demand, [u16; 32]) {
+    let (out, aud, _) = compute_bus_routing_split(m, d, canvases, archive, include_monitor_keys)
+    (out, aud)
+}
+
+/// Like `compute_bus_routing`, also returning each voice's direct (non-sidechain)
+/// canvas audience mask so filter-state fences distinguish key-only from direct use.
+priv fn compute_bus_routing_split(m: Mixer, d: Demand, canvases: u16, archive: bool,
+    include_monitor_keys: bool) -> (Demand, [u16; 32], [u16; 32]) {
     let out = d.clone()
     out.sounds = [Sound {}; 32]
     let direct_aud = [0u16; 32]
@@ -572,7 +582,7 @@ priv fn compute_bus_routing(m: Mixer, d: Demand, canvases: u16, archive: bool,
             }
         }
     }
-    (out, aud)
+    (out, aud, direct_aud)
 }
 
 priv fn active_output_demand(m: Mixer, d: Demand, canvases: u16, archive: bool,
@@ -1177,8 +1187,8 @@ priv fn realized_rec_mask(bank: CanvasAudioBank) -> u16 {
 priv fn revoke_canvas_audience(mut bank: CanvasAudioBank, bits: u16) {
     if bits == 0u16 { return }
     let keep = 0xffffu16 ^ bits
-    for row in mut bank.rec_aud { row.safe_for &= keep }
-    for row in mut bank.wasm_aud { row.1 &= keep }
+    for row in mut bank.rec_aud { row.safe_for &= keep; row.direct_safe &= keep }
+    for row in mut bank.wasm_aud { row.1 &= keep; row.3 &= keep }
 }
 
 priv fn sync_failed_rec_mask(mut bank: CanvasAudioBank) {
@@ -1261,9 +1271,9 @@ priv fn fence_wasm_canvas_privacy_at(bus: WasmBus, m: Mixer, d: Demand, pub_canv
         bank.wasm_aud.clear()
         bank.wasm_epoch = d.epoch
     }
-    let (_, auds) = compute_bus_routing(m, d, pub_canvases, false, false)
+    let (_, auds, directs) = compute_bus_routing_split(m, d, pub_canvases, false, false)
     let n = std.num.min(m.voices.len(), 32u64)
-    let next_aud: Vec<(str, u16, u64)> = []
+    let next_aud: Vec<(str, u16, u64, u16)> = []
     bus.media.with { mut ms =>
         remap_wasm_voices_locked(mut ms, m)
         for j in 0..n {
@@ -1273,20 +1283,21 @@ priv fn fence_wasm_canvas_privacy_at(bus: WasmBus, m: Mixer, d: Demand, pub_canv
             let cur_gen = ms.voices[j].priv_gen
             let ctl = voice_control(m, d, j)
             let aud = auds[j]
+            let direct = directs[j]
             let mon_fed = listening && ctl.assigned && (ctl.monitor || (!d.covered && ctl.key && key_used(m, d, j, true, false)))
             let prior = bank.wasm_aud.find_index { row => row.0 == name }
             if prior is .Some(pi) {
-                let (_, safe_for, last_gen) = bank.wasm_aud[pi]
-                if cur_gen != last_gen {
+                let (_, safe_for, last_gen, direct_safe) = bank.wasm_aud[pi]
+                if cur_gen != last_gen && wasm_gen_unfed(ms, j, d.epoch, cur_gen) {
                     if aud != 0u16 {
                         raise_wasm_pub_floor(mut ms, j, boundary_frame)
-                        next_aud.push((name.clone(), aud, cur_gen))
+                        next_aud.push((name.clone(), aud, cur_gen, direct))
                     } else if mon_fed {
                         ms.voices[j].pub_min_frame = NO_CAPTURE_FLOOR
-                        next_aud.push((name.clone(), 0u16, cur_gen))
+                        next_aud.push((name.clone(), 0u16, cur_gen, 0u16))
                     }
                 } else if aud != 0u16 {
-                    if (aud & (0xffffu16 ^ safe_for)) != 0u16 {
+                    if (aud & (0xffffu16 ^ safe_for)) != 0u16 || (direct & (0xffffu16 ^ direct_safe)) != 0u16 {
                         let bumped = next_wasm_priv_gen(mut ms)
                         ms.voices[j].priv_gen = bumped
                         ms.voices[j].was_mon_only = false
@@ -1295,22 +1306,22 @@ priv fn fence_wasm_canvas_privacy_at(bus: WasmBus, m: Mixer, d: Demand, pub_canv
                         ms.voices[j].pub_audible = false
                         invalidate_wasm_voice_caches(mut ms, m.voices[j])
                         raise_wasm_pub_floor(mut ms, j, boundary_frame)
-                        next_aud.push((name.clone(), aud, bumped))
+                        next_aud.push((name.clone(), aud, bumped, direct))
                     } else {
-                        next_aud.push((name.clone(), safe_for & aud, cur_gen))
+                        next_aud.push((name.clone(), safe_for & aud, cur_gen, direct_safe & direct))
                     }
                 } else if mon_fed {
                     ms.voices[j].pub_min_frame = NO_CAPTURE_FLOOR
-                    next_aud.push((name.clone(), 0u16, cur_gen))
+                    next_aud.push((name.clone(), 0u16, cur_gen, 0u16))
                 } else {
-                    next_aud.push((name.clone(), safe_for, cur_gen))
+                    next_aud.push((name.clone(), safe_for, cur_gen, direct_safe))
                 }
             } else if aud != 0u16 {
                 if boundary_frame > 0 { raise_wasm_pub_floor(mut ms, j, boundary_frame) }
-                next_aud.push((name.clone(), aud, cur_gen))
+                next_aud.push((name.clone(), aud, cur_gen, direct))
             } else if mon_fed {
                 ms.voices[j].pub_min_frame = NO_CAPTURE_FLOOR
-                next_aud.push((name.clone(), 0u16, cur_gen))
+                next_aud.push((name.clone(), 0u16, cur_gen, 0u16))
             }
         }
     }
@@ -1384,12 +1395,21 @@ priv fn snapshot_wasm_priv_gens(bus: WasmBus) -> [u64; 32] {
 /// slots (0..16) whose voice audience expanded and must be retired.
 priv fn fence_bus_filter_privacy_slots(mut m: Mixer, mut tracked: Vec<VoiceAudience>,
     auds: [u16; 32], wasm_gens: [u64; 32], epoch: u64) -> u32 {
+    fence_bus_filter_privacy_slots_split(mut m, mut tracked, auds, auds, wasm_gens, epoch)
+}
+
+/// Like `fence_bus_filter_privacy_slots`, tracking direct waveform audiences
+/// separately from sidechain-only audiences so promoting a canvas from key-only
+/// to direct resets the voice's stateful filters.
+priv fn fence_bus_filter_privacy_slots_split(mut m: Mixer, mut tracked: Vec<VoiceAudience>,
+    auds: [u16; 32], directs: [u16; 32], wasm_gens: [u64; 32], epoch: u64) -> u32 {
     let n = std.num.min(m.voices.len(), 32u64)
     let retire_vst = 0u32
     for j in 0..n {
         if m.voices[j].inserts.is_empty() && m.voices[j].guests.is_empty() { continue }
         let aud = auds[j]
         if aud == 0u16 { continue }
+        let direct = directs[j]
         let lo = m.voices[j].id_lo
         let hi = m.voices[j].id_hi
         if lo == 0 && hi == 0 { continue }
@@ -1400,7 +1420,8 @@ priv fn fence_bus_filter_privacy_slots(mut m: Mixer, mut tracked: Vec<VoiceAudie
         let cur_wep = if has_wasm { wasm_eff_epoch(epoch, wasm_gens[j]) } else { 0u64 }
         if (tracked.find_index { row => row.id_lo == lo && row.id_hi == hi }) is .Some(ti) {
             let safe_for = tracked[ti].safe_for
-            let expanded = (aud & (0xffffu16 ^ safe_for)) != 0u16
+            let direct_safe = tracked[ti].direct_safe
+            let expanded = (aud & (0xffffu16 ^ safe_for)) != 0u16 || (direct & (0xffffu16 ^ direct_safe)) != 0u16
             let gen_changed = has_wasm && tracked[ti].wasm_epoch != cur_wep
             if expanded || gen_changed {
                 reset_voice_public_state(mut m.voices[j], epoch)
@@ -1410,12 +1431,14 @@ priv fn fence_bus_filter_privacy_slots(mut m: Mixer, mut tracked: Vec<VoiceAudie
                     }
                 }
                 tracked[ti].safe_for = if expanded { aud } else { safe_for & aud }
+                tracked[ti].direct_safe = if expanded { direct } else { direct_safe & direct }
             } else {
                 tracked[ti].safe_for = safe_for & aud
+                tracked[ti].direct_safe = direct_safe & direct
             }
             tracked[ti].wasm_epoch = cur_wep
         } else {
-            tracked.push(VoiceAudience { id_lo: lo, id_hi: hi, safe_for: aud, wasm_epoch: cur_wep })
+            tracked.push(VoiceAudience { id_lo: lo, id_hi: hi, safe_for: aud, direct_safe: direct, wasm_epoch: cur_wep })
         }
     }
     retire_vst
@@ -1432,8 +1455,13 @@ priv fn fence_bus_filter_privacy_with(mut m: Mixer, mut tracked: Vec<VoiceAudien
 /// generation changes.
 priv fn fence_bus_filter_privacy(wasm: WasmBus, mut m: Mixer, mut tracked: Vec<VoiceAudience>,
     auds: [u16; 32], bus: u32, epoch: u64) needs { Host } {
+    fence_bus_filter_privacy_split(wasm, mut m, mut tracked, auds, auds, bus, epoch)
+}
+
+priv fn fence_bus_filter_privacy_split(wasm: WasmBus, mut m: Mixer, mut tracked: Vec<VoiceAudience>,
+    auds: [u16; 32], directs: [u16; 32], bus: u32, epoch: u64) needs { Host } {
     let gens = snapshot_wasm_priv_gens(wasm)
-    let retire_mask = fence_bus_filter_privacy_slots(mut m, mut tracked, auds, gens, epoch)
+    let retire_mask = fence_bus_filter_privacy_slots_split(mut m, mut tracked, auds, directs, gens, epoch)
     if retire_mask != 0u32 {
         retire_vst_slots(mut m, bus, retire_mask, epoch)
     }
@@ -1945,8 +1973,8 @@ priv fn encode_rec_bus(b: Bridge, mut route: Router, mut m: Mixer,
     let active_mask = realized_rec_mask(bank)
     let d = if raw_d.covered && (drain || final) { restrict_shared_cover_demand(raw_d, bank.rec_shared_mask) } else { raw_d.clone() }
     if m.epoch != d.epoch { reset_bus_epoch_state(mut m, mut bank.rec_aud, d.epoch) }
-    let (bus_d, auds) = compute_bus_routing(m, d, active_mask, false, false)
-    fence_bus_filter_privacy(b.wasm, mut m, mut bank.rec_aud, auds, 0u32, d.epoch)
+    let (bus_d, auds, directs) = compute_bus_routing_split(m, d, active_mask, false, false)
+    fence_bus_filter_privacy_split(b.wasm, mut m, mut bank.rec_aud, auds, directs, 0u32, d.epoch)
     // Fast path when every recorded canvas shares main (no owned extra outputs).
     if bank.rec_owned_mask == 0u16 {
         route.main_rec_mask = bank.rec_shared_mask & (0xffffu16 ^ bank.rec_failed_mask)
@@ -2275,8 +2303,8 @@ priv fn encode_stream_bus(b: Bridge, mut route: Router, mut m: Mixer,
         st.outs[oi].split_seeds.clear()
         owned_rates.push(rates)
     }
-    let (bus_d, auds) = compute_bus_routing(m, d, active_mask, archive, false)
-    fence_bus_filter_privacy(b.wasm, mut m, mut st.aud, auds, bus, d.epoch)
+    let (bus_d, auds, directs) = compute_bus_routing_split(m, d, active_mask, archive, false)
+    fence_bus_filter_privacy_split(b.wasm, mut m, mut st.aud, auds, directs, bus, d.epoch)
     let target = audio_target(m, bus_d, ports, dest, end, drain, final)
     let end_limit: Option<u64> = if final || drain { .Some(end) } else { .None }
     let any_audible = false
