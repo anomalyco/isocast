@@ -10,8 +10,43 @@ priv const VST3_MAX_PARAMS: u64 = 4096
 priv const VST3_MAX_LATENCY: u64 = 48000
 priv const VST3_MAX_SCAN_DEPTH: u64 = 8
 priv const VST3_MAX_SCAN_BUNDLES: u64 = 1024
+priv const VST3_MAX_SCAN_DIRS: u64 = 4096
+priv const VST3_MAX_SCAN_ENTRIES: u64 = 32768
+priv const VST3_MAX_SCAN_STATS: u64 = 16384
+priv const VST3_MAX_DISCOVER_NS: u64 = 5000000000
+priv const VST3_SORT_KEY_MAX: u64 = 256
+priv const VST3_SORT_PATH_MAX: u64 = 1024
 priv const VST3_MAX_ENV: u64 = 65536
 priv const VST3_BUSES: u32 = 6
+
+priv fn vst3_default_key() -> std.crypto.SipKey {
+    let t = std.perf.now_ns()
+    let b = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut b[..], 0, t ^ 0x9e3779b97f4a7c15u64)
+    std.bytes.store_u64_le_slice(mut b[..], 8, (t << 17) ^ (t >> 13) ^ 0xd1342543de82ef95u64)
+    std.crypto.SipKey.from_bytes(b)
+}
+
+priv fn vst3_sip_key() -> std.crypto.SipKey needs { Native } {
+    let rnd = [0u8; 16]
+    Native.random(mut rnd)
+    std.crypto.SipKey.from_bytes(rnd)
+}
+
+@inline
+priv fn vst3_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn vst3_ends_with_ext(name: str) -> bool {
+    let n = name.len()
+    if n < 5 { return false }
+    name.byte(n - 5) == '.' &&
+        vst3_ascii_lower_byte(name.byte(n - 4)) == 'v' &&
+        vst3_ascii_lower_byte(name.byte(n - 3)) == 's' &&
+        vst3_ascii_lower_byte(name.byte(n - 2)) == 't' &&
+        name.byte(n - 1) == '3'
+}
 priv const MAX_FILTERED_SAMPLE: f32 = 63.095734f32
 
 @inline
@@ -171,7 +206,7 @@ priv fn vst3_is_abs_disk(path: str) -> bool {
 
 priv fn vst3_split_win_paths(raw: str) -> Vec<str> {
     let out: Vec<str> = []
-    let seen: Vec<str> = []
+    let seen = std.SecureMap.with_key<str, ()>(vst3_default_key())
     let in_quote = false
     let cur = ""
     let seg = 0u64
@@ -186,8 +221,8 @@ priv fn vst3_split_win_paths(raw: str) -> Vec<str> {
             seg = i + 1
             if !cur.is_empty() {
                 let low = cur.ascii_lower_str()
-                if !seen.contains(low) {
-                    seen.push(low)
+                if !seen.contains_str(low) {
+                    seen.insert(low, ())
                     out.push(cur.clone())
                 }
                 cur = ""
@@ -197,7 +232,7 @@ priv fn vst3_split_win_paths(raw: str) -> Vec<str> {
     if raw.len() > seg { cur.push(raw[seg..raw.len()]) }
     if !cur.is_empty() {
         let low = cur.ascii_lower_str()
-        if !seen.contains(low) { out.push(cur) }
+        if !seen.contains_str(low) { out.push(cur) }
     }
     out
 }
@@ -249,107 +284,205 @@ priv fn vst3_resolve(path: str) -> Option<str> needs { Native } {
     s
 }
 
-priv fn vst3_path_inside(child: str, root: str) -> bool {
-    let cl = child.ascii_lower_str()
-    let rl = root.ascii_lower_str()
+priv fn vst3_path_inside_low(cl: str, rl: str) -> bool {
     if rl.ends_with("\\") {
         return cl.len() > rl.len() && cl.starts_with(rl)
     }
-    cl.len() > rl.len() + 1 && cl.starts_with(rl) && child.byte(root.len()) == '\\'
+    cl.len() > rl.len() + 1 && cl.starts_with(rl) && cl.byte(rl.len()) == '\\'
+}
+
+priv fn vst3_path_inside(child: str, root: str) -> bool {
+    vst3_path_inside_low(child.ascii_lower_str(), root.ascii_lower_str())
 }
 
 priv fn vst3_canonical_roots(folders: Vec<str>) -> Vec<str> needs { Native, std.sys.Fs } {
     let out: Vec<str> = []
-    let seen: Vec<str> = []
+    let seen = std.SecureMap.with_key<str, ()>(vst3_default_key())
     for folder in folders {
         let canon = vst3_resolve(folder) ?? continue
         let st = std.sys.Fs.stat(canon) ?? continue
         let low = canon.ascii_lower_str()
-        if st.kind is .Dir && !seen.contains(low) {
-            seen.push(low)
+        if st.kind is .Dir && !seen.contains_str(low) {
+            seen.insert(low, ())
             out.push(canon)
         }
     }
     out
 }
 
-priv fn vst3_allowed_bundle(raw: str, folders: Vec<str>) -> Option<str> needs { Native, std.sys.Fs } {
-    if !vst3_is_abs_disk(raw) || !raw.ascii_lower_str().ends_with(".vst3") {
+priv fn vst3_allowed_bundle_in_roots(raw: str, roots_low: Vec<str>) -> Option<str> needs { Native, std.sys.Fs } {
+    if !vst3_is_abs_disk(raw) || !vst3_ends_with_ext(raw) {
         return .None
     }
     let canon = vst3_resolve(raw) ?? return .None
-    if !canon.ascii_lower_str().ends_with(".vst3") { return .None }
+    if !vst3_ends_with_ext(canon) { return .None }
     let st = std.sys.Fs.stat(canon) ?? return .None
     if !(st.kind is .Dir | .File) { return .None }
-    let roots = vst3_canonical_roots(folders)
-    for root in roots {
-        if vst3_path_inside(canon, root) { return .Some(canon) }
+    let clow = canon.ascii_lower_str()
+    for rlow in roots_low {
+        if vst3_path_inside_low(clow, rlow) { return .Some(canon) }
     }
     .None
 }
 
-priv fn vst3_walk(dir: str, roots: Vec<str>, depth: u64, mut visited: Vec<str>, mut seen: Vec<str>, mut found: Vec<str>)
-    needs { Native, std.sys.Fs } {
-    if depth > VST3_MAX_SCAN_DEPTH || found.len() >= VST3_MAX_SCAN_BUNDLES { return }
-    let dlow = dir.ascii_lower_str()
-    if visited.contains(dlow) { return }
-    visited.push(dlow)
-    let entries = std.sys.Fs.list(dir) ?? return
-    let names = [e.name.clone() for e in entries]
-    names.sort()
-    for name in names {
-        if found.len() >= VST3_MAX_SCAN_BUNDLES { break }
-        let full = if dir.ends_with("\\") { "$dir$name" } else { "$dir\\$name" }
-        let is_vst3 = name.ascii_lower_str().ends_with(".vst3")
-        let canon = vst3_resolve(full) ?? continue
-        let inside = for r in roots {
-            if vst3_path_inside(canon, r) { break true }
-        } else { false }
-        if !inside { continue }
-        let st = std.sys.Fs.stat(canon) ?? continue
-        if is_vst3 {
+priv fn vst3_allowed_bundle(raw: str, folders: Vec<str>) -> Option<str> needs { Native, std.sys.Fs } {
+    if !vst3_is_abs_disk(raw) || !vst3_ends_with_ext(raw) {
+        return .None
+    }
+    let roots = vst3_canonical_roots(folders)
+    let roots_low = [r.ascii_lower_str() for r in roots]
+    vst3_allowed_bundle_in_roots(raw, roots_low)
+}
+
+// Breadth-first bounded discovery using keyed hash sets so large legitimate
+// collections list completely while excess directory trees stop within dir,
+// entry, stat and time budgets.
+priv fn vst3_discover_bounded(
+    folders: Vec<str>,
+    key: std.crypto.SipKey,
+    deadline_ns: u64,
+    max_dirs: u64,
+    max_entries: u64,
+    max_stats: u64,
+) -> (Vec<str>, bool) needs { Native, std.sys.Fs } {
+    let roots = vst3_canonical_roots(folders)
+    let roots_low = [r.ascii_lower_str() for r in roots]
+    let visited = std.SecureMap.with_key<str, ()>(key)
+    let seen_bundles = std.SecureMap.with_key<str, ()>(key)
+    let found: Vec<str> = []
+    let queue: Vec<(str, u64)> = []
+    let qhead = 0u64
+    let entries_seen = 0u64
+    let stats_seen = 0u64
+    let truncated = for i in 0..roots.len() {
+        if visited.len() >= max_dirs { break true }
+        if !visited.contains_str(roots_low[i]) {
+            visited.insert(roots_low[i].clone(), ())
+            queue.push((roots[i].clone(), 0u64))
+        }
+    } else { false }
+
+    while qhead < queue.len() {
+        if found.len() >= VST3_MAX_SCAN_BUNDLES || entries_seen >= max_entries || stats_seen >= max_stats {
+            truncated = true
+            break
+        }
+        if std.perf.now_ns() >= deadline_ns || Native.vst_scan_cancelled() { truncated = true; break }
+        let dir = queue[qhead].0.clone()
+        let depth = queue[qhead].1
+        qhead += 1
+        if depth > VST3_MAX_SCAN_DEPTH { continue }
+        let entries = std.sys.Fs.list(dir) ?? continue
+        let vst3_names: Vec<str> = []
+        let sub_names: Vec<str> = []
+        for e in entries {
+            if entries_seen >= max_entries { truncated = true; break }
+            entries_seen += 1
+            if (entries_seen & 63u64) == 0 && (std.perf.now_ns() >= deadline_ns || Native.vst_scan_cancelled()) {
+                truncated = true
+                break
+            }
+            if vst3_ends_with_ext(e.name) {
+                vst3_names.push(e.name.clone())
+            } else if depth < VST3_MAX_SCAN_DEPTH && !(e.kind is .File) {
+                if visited.len() < max_dirs { sub_names.push(e.name.clone()) } else { truncated = true }
+            }
+        }
+        if std.perf.now_ns() >= deadline_ns || Native.vst_scan_cancelled() { truncated = true; break }
+        vst3_names.sort()
+        for name in vst3_names {
+            if found.len() >= VST3_MAX_SCAN_BUNDLES { truncated = true; break }
+            if stats_seen >= max_stats { truncated = true; break }
+            stats_seen += 1
+            if (stats_seen & 63u64) == 0 && (std.perf.now_ns() >= deadline_ns || Native.vst_scan_cancelled()) {
+                truncated = true
+                break
+            }
+            let full = if dir.ends_with("\\") { "$dir$name" } else { "$dir\\$name" }
+            let canon = vst3_resolve(full) ?? continue
+            if !vst3_ends_with_ext(canon) { continue }
             let clow = canon.ascii_lower_str()
-            if clow.ends_with(".vst3") && (st.kind is .Dir | .File) && !seen.contains(clow) {
-                seen.push(clow)
+            let inside = for rlow in roots_low {
+                if vst3_path_inside_low(clow, rlow) { break true }
+            } else { false }
+            if !inside { continue }
+            let st = std.sys.Fs.stat(canon) ?? continue
+            if (st.kind is .Dir | .File) && !seen_bundles.contains_str(clow) {
+                seen_bundles.insert(clow, ())
                 found.push(canon)
             }
-        } else if st.kind is .Dir {
-            vst3_walk(canon, roots, depth + 1, mut visited, mut seen, mut found)
+        }
+        if std.perf.now_ns() >= deadline_ns || Native.vst_scan_cancelled() { truncated = true; break }
+        if found.len() >= VST3_MAX_SCAN_BUNDLES || entries_seen >= max_entries || stats_seen >= max_stats {
+            if !sub_names.is_empty() || qhead < queue.len() { truncated = true }
+            break
+        }
+        if depth >= VST3_MAX_SCAN_DEPTH || visited.len() >= max_dirs {
+            if depth < VST3_MAX_SCAN_DEPTH && !sub_names.is_empty() { truncated = true }
+            continue
+        }
+        sub_names.sort()
+        for name in sub_names {
+            if visited.len() >= max_dirs || stats_seen >= max_stats { truncated = true; break }
+            stats_seen += 1
+            if (stats_seen & 63u64) == 0 && (std.perf.now_ns() >= deadline_ns || Native.vst_scan_cancelled()) {
+                truncated = true
+                break
+            }
+            let full = if dir.ends_with("\\") { "$dir$name" } else { "$dir\\$name" }
+            let canon = vst3_resolve(full) ?? continue
+            let clow = canon.ascii_lower_str()
+            if visited.contains_str(clow) { continue }
+            let inside = for rlow in roots_low {
+                if vst3_path_inside_low(clow, rlow) { break true }
+            } else { false }
+            if !inside { continue }
+            let st = std.sys.Fs.stat(canon) ?? continue
+            if st.kind is .Dir {
+                visited.insert(clow, ())
+                queue.push((canon, depth + 1))
+            }
         }
     }
+    found.sort()
+    (found, truncated)
 }
 
 priv fn vst3_discover(folders: Vec<str>) -> Vec<str> needs { Native, std.sys.Fs } {
-    let roots = vst3_canonical_roots(folders)
-    let visited: Vec<str> = []
-    let seen: Vec<str> = []
-    let found: Vec<str> = []
-    for root in roots {
-        vst3_walk(root, roots, 0, mut visited, mut seen, mut found)
-    }
-    found.sort()
-    found
+    let deadline = std.perf.now_ns() + VST3_MAX_DISCOVER_NS
+    vst3_discover_bounded(folders, vst3_default_key(), deadline, VST3_MAX_SCAN_DIRS, VST3_MAX_SCAN_ENTRIES, VST3_MAX_SCAN_STATS).0
 }
 
-priv fn vst3_bundle_stamp_str(path: str) -> Option<str> needs { std.sys.Fs } {
-    let st = std.sys.Fs.stat(path) ?? return .None
+// Stamp the bundle root and the resolved in-bundle module binary loaded by
+// isocast-vst3. Returns Some("") when a bundle directory exists but its
+// executable cannot be resolved, so callers treat it as changed.
+priv fn vst3_bundle_stamp_str(path: str) -> Option<str> needs { Native, std.sys.Fs } {
+    let root = vst3_resolve(path) ?? return .None
+    let st = std.sys.Fs.stat(root) ?? return .None
     if st.kind is .File {
         return .Some("${st.inode}:${st.modified.ns}:${st.modified.ns}:${st.len}")
     }
-    let best_mtime = 0i64
-    let total_len = 0u64
+    if !(st.kind is .Dir) { return .None }
+    let root_low = root.ascii_lower_str()
+    let stem = vst3_stem(root)
+    let out = "${st.inode}:${st.modified.ns}"
+    let found_bin = false
     for arch in ["x86_64-win", "arm64-win", "arm64ec-win"] {
-        let bin_dir = "$path\\Contents\\$arch"
-        let entries = std.sys.Fs.list(bin_dir) ?? continue
-        for e in entries {
-            let est = std.sys.Fs.stat("$bin_dir\\${e.name}") ?? continue
-            if est.kind is .File {
-                if est.modified.ns > best_mtime { best_mtime = est.modified.ns }
-                total_len = total_len.saturating_add(est.len)
-            }
-        }
+        let bin_path = "$root\\Contents\\$arch\\$stem.vst3"
+        let resolved = vst3_resolve(bin_path) ?? continue
+        if !vst3_path_inside_low(resolved.ascii_lower_str(), root_low) { continue }
+        let tst = std.sys.Fs.stat(resolved) ?? continue
+        if !(tst.kind is .File) { continue }
+        out.push(":$arch:${tst.inode}:${tst.modified.ns}:${tst.len}")
+        found_bin = true
     }
-    .Some("${st.inode}:${st.modified.ns}:$best_mtime:$total_len")
+    if !found_bin { return .Some("") }
+    .Some(out)
+}
+
+@inline
+priv fn vst3_stamp_matches(stamp: str, cached: str) -> bool {
+    !stamp.is_empty() && stamp == cached
 }
 
 priv fn vst3_remaining_ms(deadline_ns: u64) -> i64 {
@@ -415,25 +548,62 @@ priv fn vst3_probe_bundle(exe: str, path: str, timeout_ms: u64) -> (str, Vec<std
     ("", classes)
 }
 
-priv fn vst3_plugin_less(a: std.json.Value, b: std.json.Value) -> bool {
-    for k in ["name", "vendor", "class_id", "path"] {
-        let sa = isocast.proto.text(a, k, "").ascii_lower_str()
-        let sb = isocast.proto.text(b, k, "").ascii_lower_str()
-        if sa != sb { return sa < sb }
-    }
-    false
+priv fn vst3_key_part(s: str, max_bytes: u64) -> str {
+    let n = if s.len() > max_bytes { max_bytes } else { s.len() }
+    while n > 0 && n < s.len() && (s.byte(n) & 0xC0u8) == 0x80u8 { n -= 1 }
+    s[0..n].clone().ascii_lower_str()
 }
 
 priv fn vst3_sort_plugins(mut plugins: Vec<std.json.Value>) {
-    for i in 1..plugins.len() {
-        let j = i
-        while j > 0 && vst3_plugin_less(plugins[j], plugins[j - 1]) {
-            let tmp = plugins[j - 1].clone()
-            plugins[j - 1] = plugins[j].clone()
-            plugins[j] = tmp
-            j -= 1
+    plugins.sort_by_key { row => (
+        vst3_key_part(isocast.proto.text(row, "name", ""), VST3_SORT_KEY_MAX),
+        vst3_key_part(isocast.proto.text(row, "vendor", ""), VST3_SORT_KEY_MAX),
+        isocast.proto.text(row, "class_id", "").ascii_lower_str(),
+        vst3_key_part(isocast.proto.text(row, "path", ""), VST3_SORT_PATH_MAX),
+    ) }
+}
+
+priv fn vst3_stage_fits(count: u64, cache_bytes: u64, staged_classes: u64, entry_len: u64, class_count: u64) -> bool {
+    let sep = if count == 0 { 0u64 } else { 1u64 }
+    count < VST3_MAX_SCAN_BUNDLES &&
+        cache_bytes.saturating_add(sep).saturating_add(entry_len) <= VST3_MAX_FRAME &&
+        staged_classes.saturating_add(class_count) <= VST3_MAX_CLASSES
+}
+
+priv fn vst3_emit_entry(
+    entry: std.json.Value,
+    path: str,
+    classes: Vec<std.json.Value>,
+    mut plugins: Vec<std.json.Value>,
+    mut failed: Vec<std.json.Value>,
+) {
+    let err = isocast.proto.text(entry, "error", "")
+    if !err.is_empty() {
+        failed.push(isocast.proto.object([("path", isocast.proto.string(path)), ("error", isocast.proto.string(err))]))
+    }
+    if !classes.is_empty() {
+        let path_patch = isocast.proto.object([("path", isocast.proto.string(path))])
+        for row in classes {
+            plugins.push(isocast.proto.merge_patch(row, path_patch))
         }
     }
+}
+
+priv fn vst3_list_result(
+    folders: Vec<str>,
+    available: bool,
+    plugins: Vec<std.json.Value>,
+    failed: Vec<std.json.Value>,
+    incomplete: bool,
+) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [
+        ("folders", isocast.proto.value(folders)),
+        ("available", isocast.proto.value(available)),
+        ("plugins", isocast.proto.array(plugins)),
+        ("failed", isocast.proto.array(failed)),
+    ]
+    if incomplete { fields.push(("incomplete", isocast.proto.value(true))) }
+    isocast.proto.object(fields)
 }
 
 priv fn vst3_load_cache() -> Vec<std.json.Value> needs { Native } {
@@ -444,78 +614,256 @@ priv fn vst3_load_cache() -> Vec<std.json.Value> needs { Native } {
     isocast.proto.items(doc)
 }
 
-priv fn vst3_save_cache(entries: Vec<std.json.Value>) needs { Native } {
+priv fn vst3_save_cache(entries: Vec<std.json.Value>) -> bool needs { Native } {
     let encoded = isocast.proto.array(entries).encode()
-    if encoded.len() <= VST3_MAX_FRAME {
-        Native.vst_cache_set(encoded)
+    if encoded.len() > VST3_MAX_FRAME {
+        let _ = Native.vst_cache_set([])
+        return false
     }
+    Native.vst_cache_set(encoded)
 }
 
-priv fn vst3_list(local: bool, rescan: bool) -> std.json.Value needs { Native, std.sys.Fs } {
-    let exe = vst3_helper_exe()
-    let folders = vst3_folders()
-    let cache: Vec<std.json.Value> = if rescan && local { [] } else { vst3_load_cache() }
-    let paths = vst3_discover(folders)
-    let kept: Vec<std.json.Value> = []
-    for entry in cache {
-        if paths.contains(isocast.proto.text(entry, "path", "")) { kept.push(entry.clone()) }
-    }
-    cache = kept
+priv fn vst3_list_in(
+    exe: Option<str>,
+    folders: Vec<str>,
+    local: bool,
+    rescan: bool,
+    max_dirs: u64,
+    max_entries: u64,
+    max_stats: u64,
+    discover_ns: u64,
+    total_ns: u64,
+) -> std.json.Value needs { Native, std.sys.Fs } {
+    if Native.vst_scan_cancelled() { return vst3_failure(-32001, "shutdown: engine is stopping") }
+    let start_ns = std.perf.now_ns()
+    let until = start_ns.saturating_add(total_ns)
+    let sip_key = vst3_sip_key()
+    let prior = vst3_load_cache()
     let plugins: Vec<std.json.Value> = []
     let failed: Vec<std.json.Value> = []
-    let until = std.perf.now_ns() + 30000000000
-    let bytes = 0u64
-    let dirty = rescan && local
-    for path in paths {
+    // Account for the outer JSON array brackets and comma delimiters.
+    let cache_bytes = 2u64
+    let staged_classes = 0u64
+
+    // Non-local callers never probe uncached bundles; validate cached entries
+    // directly without walking search folders.
+    if !local {
+        let incomplete = false
+        if !prior.is_empty() {
+            let roots = vst3_canonical_roots(folders)
+            let roots_low = [r.ascii_lower_str() for r in roots]
+            let seen = std.SecureMap.with_key<str, ()>(sip_key)
+            let emitted = 0u64
+            for entry in prior {
+                if Native.vst_scan_cancelled() { return vst3_failure(-32001, "shutdown: engine is stopping") }
+                if seen.len() >= VST3_MAX_SCAN_BUNDLES || vst3_remaining_ms(until) <= 0 {
+                    incomplete = true
+                    break
+                }
+                let raw_path = isocast.proto.text(entry, "path", "")
+                let .Some(path) = vst3_allowed_bundle_in_roots(raw_path, roots_low) else { continue }
+                let plow = path.ascii_lower_str()
+                if seen.contains_str(plow) { continue }
+                seen.insert(plow, ())
+                let .Some(stamp) = vst3_bundle_stamp_str(path) else { continue }
+                if !vst3_stamp_matches(stamp, isocast.proto.text(entry, "stamp", "")) { continue }
+                let elen = entry.encode().len()
+                let classes = isocast.proto.items(isocast.proto.get(entry, "classes"))
+                if !vst3_stage_fits(emitted, cache_bytes, staged_classes, elen, classes.len()) {
+                    let _ = Native.vst_cache_set([])
+                    return vst3_failure(-32000, "VST3 catalog exceeds 4 MiB or 4096 classes; narrow ISOCAST_VST3_PATH")
+                }
+                cache_bytes += (if emitted == 0 { 0u64 } else { 1u64 }) + elen
+                staged_classes += classes.len()
+                emitted += 1
+                vst3_emit_entry(entry, path, classes, mut plugins, mut failed)
+            }
+            failed.sort_by_key { row => isocast.proto.text(row, "path", "").ascii_lower_str() }
+            vst3_sort_plugins(mut plugins)
+        }
+        return vst3_list_result(folders, exe.is_some(), plugins, failed, incomplete)
+    }
+
+    let discover_until = std.num.min(until, start_ns.saturating_add(discover_ns))
+    let (paths, truncated) = vst3_discover_bounded(
+        folders, sip_key, discover_until, max_dirs, max_entries, max_stats,
+    )
+    if Native.vst_scan_cancelled() { return vst3_failure(-32001, "shutdown: engine is stopping") }
+
+    let path_set = std.SecureMap.with_key<str, ()>(sip_key)
+    for p in paths { path_set.insert(p.ascii_lower_str(), ()) }
+    let prior_idx = std.SecureMap.with_key<str, u64>(sip_key)
+    for i in 0..prior.len() {
+        let elow = isocast.proto.text(prior[i], "path", "").ascii_lower_str()
+        if !elow.is_empty() && !prior_idx.contains_str(elow) { prior_idx.insert(elow, i) }
+    }
+
+    // Stage the replacement cache so a cancelled or truncated scan (including
+    // an explicit rescan) keeps every prior entry not confirmed changed or
+    // invalid, giving known entries priority within the cache bounds.
+    let staged: Vec<std.json.Value> = []
+    let staged_set = std.SecureMap.with_key<str, ()>(sip_key)
+    let incomplete = truncated
+    let dirty = false
+
+    if truncated && !prior.is_empty() {
+        let roots = if vst3_remaining_ms(until) > 0 { vst3_canonical_roots(folders) } else { [] }
+        let roots_low = [r.ascii_lower_str() for r in roots]
+        for prev in prior {
+            if Native.vst_scan_cancelled() { return vst3_failure(-32001, "shutdown: engine is stopping") }
+            let raw_path = isocast.proto.text(prev, "path", "")
+            let rlow = raw_path.ascii_lower_str()
+            if rlow.is_empty() || path_set.contains_str(rlow) || staged_set.contains_str(rlow) {
+                continue
+            }
+            let plen = prev.encode().len()
+            let classes = isocast.proto.items(isocast.proto.get(prev, "classes"))
+            if vst3_remaining_ms(until) <= 0 {
+                incomplete = true
+                if vst3_stage_fits(staged.len(), cache_bytes, staged_classes, plen, classes.len()) {
+                    cache_bytes += (if staged.is_empty() { 0u64 } else { 1u64 }) + plen
+                    staged_classes += classes.len()
+                    staged_set.insert(rlow, ())
+                    staged.push(prev.clone())
+                }
+                continue
+            }
+            let .Some(path) = vst3_allowed_bundle_in_roots(raw_path, roots_low) else {
+                dirty = true
+                continue
+            }
+            let plow = path.ascii_lower_str()
+            if path_set.contains_str(plow) || staged_set.contains_str(plow) { continue }
+            let .Some(stamp) = vst3_bundle_stamp_str(path) else {
+                dirty = true
+                continue
+            }
+            if !vst3_stamp_matches(stamp, isocast.proto.text(prev, "stamp", "")) {
+                dirty = true
+                continue
+            }
+            if !vst3_stage_fits(staged.len(), cache_bytes, staged_classes, plen, classes.len()) {
+                incomplete = true
+                dirty = true
+                continue
+            }
+            cache_bytes += (if staged.is_empty() { 0u64 } else { 1u64 }) + plen
+            staged_classes += classes.len()
+            staged_set.insert(plow, ())
+            vst3_emit_entry(prev, path, classes, mut plugins, mut failed)
+            staged.push(prev.clone())
+        }
+    }
+
+    let ordered_paths: Vec<str> = []
+    for p in paths { if prior_idx.contains_str(p.ascii_lower_str()) { ordered_paths.push(p.clone()) } }
+    for p in paths { if !prior_idx.contains_str(p.ascii_lower_str()) { ordered_paths.push(p.clone()) } }
+
+    for path in ordered_paths {
+        if Native.vst_scan_cancelled() { return vst3_failure(-32001, "shutdown: engine is stopping") }
+        let plow = path.ascii_lower_str()
+        let pidx = prior_idx.get_cloned_str(plow)
+        if vst3_remaining_ms(until) <= 0 {
+            incomplete = true
+            failed.push(isocast.proto.object([
+                ("path", isocast.proto.string(path)),
+                ("error", isocast.proto.string("VST3 scan deadline reached; call vst3_list again")),
+            ]))
+            if pidx is .Some(k) {
+                let prev = prior[k]
+                let plen = prev.encode().len()
+                let pcls = isocast.proto.items(isocast.proto.get(prev, "classes")).len()
+                if vst3_stage_fits(staged.len(), cache_bytes, staged_classes, plen, pcls) {
+                    cache_bytes += (if staged.is_empty() { 0u64 } else { 1u64 }) + plen
+                    staged_classes += pcls
+                    staged_set.insert(plow, ())
+                    staged.push(prev.clone())
+                }
+            }
+            continue
+        }
         let .Some(stamp) = vst3_bundle_stamp_str(path) else { continue }
-        let idx = cache.find_index { e => isocast.proto.text(e, "path", "") == path }
-        let fresh = idx is .Some(k) && isocast.proto.text(cache[k], "stamp", "") == stamp
-        if !fresh {
-            if !local { continue }
+        let fresh = !rescan && pidx is .Some(k) && vst3_stamp_matches(stamp, isocast.proto.text(prior[k], "stamp", ""))
+        let entry = if fresh {
+            let .Some(k) = pidx else { continue }
+            prior[k].clone()
+        } else {
             let .Some(bin) = exe else { continue }
             let rem = vst3_remaining_ms(until)
             if rem <= 0 {
+                incomplete = true
                 failed.push(isocast.proto.object([
                     ("path", isocast.proto.string(path)),
                     ("error", isocast.proto.string("VST3 scan deadline reached; call vst3_list again")),
                 ]))
+                if pidx is .Some(k) && vst3_stamp_matches(stamp, isocast.proto.text(prior[k], "stamp", "")) {
+                    let prev = prior[k]
+                    let plen = prev.encode().len()
+                    let pcls = isocast.proto.items(isocast.proto.get(prev, "classes")).len()
+                    if vst3_stage_fits(staged.len(), cache_bytes, staged_classes, plen, pcls) {
+                        cache_bytes += (if staged.is_empty() { 0u64 } else { 1u64 }) + plen
+                        staged_classes += pcls
+                        staged_set.insert(plow, ())
+                        staged.push(prev.clone())
+                    }
+                }
                 continue
             }
+            if Native.vst_scan_cancelled() { return vst3_failure(-32001, "shutdown: engine is stopping") }
             let probe_ms = if rem > 10000 { 10000u64 } else { rem.to_u64() }
             let (err, classes) = vst3_probe_bundle(bin, path, probe_ms)
-            let entry = isocast.proto.object([
+            if Native.vst_scan_cancelled() { return vst3_failure(-32001, "shutdown: engine is stopping") }
+            vst3_sort_plugins(mut classes)
+            dirty = true
+            isocast.proto.object([
                 ("path", isocast.proto.string(path)),
                 ("stamp", isocast.proto.string(stamp)),
                 ("error", isocast.proto.string(err)),
                 ("classes", isocast.proto.array(classes)),
             ])
-            if idx is .Some(k) { cache[k] = entry } else { cache.push(entry); idx = .Some(cache.len() - 1) }
-            dirty = true
         }
-        let .Some(k) = idx else { continue }
-        let entry = cache[k]
-        bytes += entry.encode().len()
+        let elen = entry.encode().len()
         let classes = isocast.proto.items(isocast.proto.get(entry, "classes"))
-        if bytes > VST3_MAX_FRAME || plugins.len() + classes.len() > VST3_MAX_CLASSES {
-            Native.vst_cache_set([])
+        if !vst3_stage_fits(staged.len(), cache_bytes, staged_classes, elen, classes.len()) {
+            if incomplete && pidx.is_none() {
+                failed.push(isocast.proto.object([
+                    ("path", isocast.proto.string(path)),
+                    ("error", isocast.proto.string("VST3 catalog exceeds 4 MiB or 4096 classes; narrow ISOCAST_VST3_PATH")),
+                ]))
+                continue
+            }
+            let _ = Native.vst_cache_set([])
             return vst3_failure(-32000, "VST3 catalog exceeds 4 MiB or 4096 classes; narrow ISOCAST_VST3_PATH")
         }
-        let err = isocast.proto.text(entry, "error", "")
-        if !err.is_empty() {
-            failed.push(isocast.proto.object([("path", isocast.proto.string(path)), ("error", isocast.proto.string(err))]))
-        }
-        for row in classes {
-            plugins.push(isocast.proto.merge_patch(row, isocast.proto.object([("path", isocast.proto.string(path))])))
-        }
+        cache_bytes += (if staged.is_empty() { 0u64 } else { 1u64 }) + elen
+        staged_classes += classes.len()
+        staged_set.insert(plow, ())
+        vst3_emit_entry(entry, path, classes, mut plugins, mut failed)
+        staged.push(entry)
     }
-    if dirty { vst3_save_cache(cache) }
+
+    if truncated {
+        failed.push(isocast.proto.object([
+            ("path", isocast.proto.string("")),
+            ("error", isocast.proto.string("VST3 discovery budget reached; results may be incomplete")),
+        ]))
+    }
+
+    if !dirty && staged.len() != prior.len() { dirty = true }
+    if dirty && !vst3_save_cache(staged) {
+        return vst3_failure(-32000, "VST3 catalog exceeds 4 MiB or cache update failed; narrow ISOCAST_VST3_PATH")
+    }
+    failed.sort_by_key { row => isocast.proto.text(row, "path", "").ascii_lower_str() }
     vst3_sort_plugins(mut plugins)
-    isocast.proto.object([
-        ("folders", isocast.proto.value(folders)),
-        ("available", isocast.proto.value(exe.is_some())),
-        ("plugins", isocast.proto.array(plugins)),
-        ("failed", isocast.proto.array(failed)),
-    ])
+    vst3_list_result(folders, exe.is_some(), plugins, failed, incomplete)
+}
+
+priv fn vst3_list(local: bool, rescan: bool) -> std.json.Value needs { Native, std.sys.Fs } {
+    vst3_list_in(
+        vst3_helper_exe(), vst3_folders(), local, rescan,
+        VST3_MAX_SCAN_DIRS, VST3_MAX_SCAN_ENTRIES, VST3_MAX_SCAN_STATS,
+        VST3_MAX_DISCOVER_NS, 30000000000,
+    )
 }
 
 priv fn vst3_ctl_read_json(slot: i32, ready: bool) -> std.json.Value needs { Native } {
@@ -848,6 +1196,140 @@ test "vst3 discovery accepts Windows bundles and flat files and rejects outside 
         assert vst3_allowed_bundle("$outside\\Evil.vst3", folders).is_none()
         assert vst3_allowed_bundle("relative.vst3", folders).is_none()
     }
+}
+
+test "vst3 bounded discovery lists large valid trees and enforces dir/entry/time budgets on Windows" {
+    provide { Native, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.test.TempDir.with_prefix("vst3-win-bound-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = tmp.path()
+        let root = "$base\\large"
+        std.sys.Fs.make_dir_all(root)?
+        for v in 0u64..30 {
+            let vdir = "$root\\Vendor$v"
+            std.sys.Fs.make_dir_all(vdir)?
+            for p in 0u64..10 {
+                std.sys.write_text("$vdir\\Plug$p.vst3", "x")?
+            }
+        }
+        let (all_found, all_trunc) = vst3_discover_bounded(
+            [root], vst3_default_key(), std.perf.now_ns() + VST3_MAX_DISCOVER_NS,
+            VST3_MAX_SCAN_DIRS, VST3_MAX_SCAN_ENTRIES, VST3_MAX_SCAN_STATS,
+        )
+        assert !all_trunc && all_found.len() == 300
+
+        let wide = "$base\\wide"
+        std.sys.Fs.make_dir_all(wide)?
+        for i in 0u64..80 {
+            std.sys.Fs.make_dir_all("$wide\\sub-$i")?
+        }
+        std.sys.write_text("$wide\\Top.vst3", "x")?
+        let (capped, was_trunc) = vst3_discover_bounded(
+            [wide.clone()], vst3_default_key(), std.perf.now_ns() + VST3_MAX_DISCOVER_NS,
+            10, 1000, 1000,
+        )
+        assert was_trunc && capped.len() == 1
+
+        let (timed, time_trunc) = vst3_discover_bounded(
+            [wide.clone()], vst3_default_key(), 0,
+            VST3_MAX_SCAN_DIRS, VST3_MAX_SCAN_ENTRIES, VST3_MAX_SCAN_STATS,
+        )
+        assert time_trunc && timed.is_empty()
+
+        // Stamp always tracks the loaded binary even behind >256 earlier sibling files.
+        let zbundle = "$base\\Z.vst3"
+        let zarch = "$zbundle\\Contents\\x86_64-win"
+        std.sys.Fs.make_dir_all(zarch)?
+        for i in 0u64..280 { std.sys.write_text("$zarch\\a$i.dat", "0")? }
+        std.sys.write_text("$zarch\\Z.vst3", "v1")?
+        let s1 = vst3_bundle_stamp_str(zbundle) ?? ""
+        std.sys.write_text("$zarch\\Z.vst3", "v2-longer")?
+        let s2 = vst3_bundle_stamp_str(zbundle) ?? ""
+        assert !s1.is_empty() && s1 != s2
+        let bbundle = "$base\\Broken.vst3"
+        std.sys.Fs.make_dir_all("$bbundle\\Contents\\x86_64-win")?
+        assert vst3_bundle_stamp_str(bbundle) == .Some("")
+        assert !vst3_stamp_matches("", "")
+
+        // Truncated local scans retain still-valid known entries, drop deleted ones,
+        // report incomplete discovery, and honor scan cancellation.
+        let mroot = "$base\\merge"
+        std.sys.Fs.make_dir_all("$mroot\\sub")?
+        let pa = "$mroot\\A.vst3"
+        let pb = "$mroot\\sub\\B.vst3"
+        let pc = "$mroot\\sub\\C.vst3"
+        std.sys.write_text(pa, "a")?
+        std.sys.write_text(pb, "b")?
+        let ca = vst3_resolve(pa) ?? ""
+        let cb = vst3_resolve(pb) ?? ""
+        let sa = vst3_bundle_stamp_str(ca) ?? ""
+        let sb = vst3_bundle_stamp_str(cb) ?? ""
+        let seed: Vec<std.json.Value> = []
+        for (ep, est, enm, ecid) in [
+            (ca, sa, "Alpha", "00000000000000000000000000000001"),
+            (cb, sb, "Beta", "00000000000000000000000000000002"),
+            (pc, "gone", "Gone", "00000000000000000000000000000003"),
+        ] {
+            seed.push(isocast.proto.object([
+                ("path", isocast.proto.string(ep)),
+                ("stamp", isocast.proto.string(est)),
+                ("error", isocast.proto.string("")),
+                ("classes", isocast.proto.array([isocast.proto.object([
+                    ("class_id", isocast.proto.string(ecid)),
+                    ("name", isocast.proto.string(enm)),
+                    ("has_sidechain", isocast.proto.value(false)),
+                    ("main_inputs", isocast.proto.value(2u64)),
+                    ("main_outputs", isocast.proto.value(2u64)),
+                    ("sidechain_inputs", isocast.proto.value(0u64)),
+                ])])),
+            ]))
+        }
+        assert vst3_save_cache(seed)
+        defer { let _ = Native.vst_cache_set([]); Native.vst_scan_cancel(false) }
+        let partial = vst3_list_in(.None, [mroot.clone()], true, false, 1, 100, 100, VST3_MAX_DISCOVER_NS, 30000000000)
+        assert isocast.proto.flag(partial, "incomplete", false)
+        assert isocast.proto.items(isocast.proto.get(partial, "plugins")).len() == 2
+        assert !isocast.proto.items(isocast.proto.get(partial, "failed")).is_empty()
+        assert vst3_load_cache().len() == 2
+
+        let zero_budget = vst3_list_in(.None, [mroot.clone()], true, false, 1, 100, 100, 0, 0)
+        assert isocast.proto.flag(zero_budget, "incomplete", false)
+        assert isocast.proto.items(isocast.proto.get(zero_budget, "plugins")).is_empty()
+        assert vst3_load_cache().len() == 2
+
+        Native.vst_scan_cancel(true)
+        let cancelled = vst3_list_in(.None, [mroot], true, false, 10, 100, 100, VST3_MAX_DISCOVER_NS, 30000000000)
+        assert isocast.proto.get(cancelled, "code").as_i64() == .Some(-32001)
+        assert vst3_load_cache().len() == 2
+        Native.vst_scan_cancel(false)
+
+        let oversized = Vec.zeroed_u8(VST3_MAX_FRAME + 1)
+        assert !Native.vst_cache_set(oversized)
+    }
+}
+
+test "vst3 catalog sort uses precomputed bounded keys in linearithmic order on Windows" {
+    let rows: Vec<std.json.Value> = []
+    let same_name = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    let same_vendor = "VVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV"
+    for i in 0u64..4096 {
+        let rev = 4095u64 - i
+        let cid = "${std.enc.hex_str_in([(rev >> 8).to_u8(), (rev & 255).to_u8()], .Upper)}0000000000000000000000000001"
+        rows.push(isocast.proto.object([
+            ("name", isocast.proto.string(same_name)),
+            ("vendor", isocast.proto.string(same_vendor)),
+            ("class_id", isocast.proto.string(cid)),
+            ("path", isocast.proto.string("C:\\VST3\\Catalog.vst3")),
+        ]))
+    }
+    vst3_sort_plugins(mut rows)
+    assert rows.len() == 4096
+    assert isocast.proto.text(rows[0], "class_id", "") == "00000000000000000000000000000001"
+    assert isocast.proto.text(rows[4095], "class_id", "") == "0FFF0000000000000000000000000001"
+    let utf8_long = ""
+    for _ in 0u64..100 { utf8_long.push("\u{00e9}") }
+    let key = vst3_key_part(utf8_long, 5)
+    assert key.len() == 4
 }
 
 test "vst3 worker remembers failed open off the media thread without retrying per block" {

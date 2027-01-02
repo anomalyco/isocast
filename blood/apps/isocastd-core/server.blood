@@ -153,6 +153,7 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, l
     pump_inventory(mut s, snaps.inventory)
     pump_persist(mut s, snaps.persist)
     pump_data_events(mut s)
+    if pump_vst_list(mut s, snaps.vst_list) { timeout = 0 }
     if (s.snap_inflight > 0 || !s.snap_queue.is_empty()) && (timeout < 0 || timeout > 20) { timeout = 20 }
     timeout = persist_timeout(s, timeout)
     timeout = protocol_timeout(s, timeout)
@@ -264,6 +265,7 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, l
     pump_inventory(mut s, snaps.inventory)
     pump_persist(mut s, snaps.persist)
     pump_data_events(mut s)
+    let _ = pump_vst_list(mut s, snaps.vst_list)
     // Heartbeats are transport liveness, independent of watch event filters.
     let now = micros()
     for i in 0..s.clients.len() {
@@ -365,6 +367,46 @@ priv fn network(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>)
     }
 }
 
+priv fn admit_sample(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>, b: Bridge, item: Sample, admitted: u32) -> bool
+    needs { Rtc, Host, reactor.Reactor } fails { Fault } {
+    let bytes = copy_packet(item)
+    if !b.sent.try_push(item.token) { fail fault("stream return ring overflow") }
+    if item.monitor { send_picture(mut s, item, bytes); send_video(mut s, mut io, mut slots, item, bytes); return false }
+    fanout(mut s, item, bytes)
+    if item.portrait && item.config { s.portrait_header = move bytes; return false }
+    if (item.portrait || (item.audio && !item.archive)) && item.epoch >= s.demand.epoch {
+        if s.portrait.take() is .Some(u) {
+            if u.close_by == 0 {
+                u.publisher.on_tick(micros())
+                enqueue(mut u, item, bytes.clone())
+            }
+            s.portrait = .Some(u)
+        }
+    }
+    if item.portrait {
+        return (!s.net.routes.is_empty() && item.epoch == s.demand.epoch) ||
+            (s.portrait.is_some() && item.epoch >= s.demand.epoch)
+    }
+    if s.demand.replaying && item.epoch >= s.demand.epoch && !item.config && !item.archive {
+        if s.buffer.take() is .Some(buf) {
+            buffer_packet(mut buf, item, bytes, s.ctl.setup.canvas.fps)
+            s.buffer = .Some(buf)
+        }
+    }
+    if item.config { s.header = move bytes; return false }
+    if s.link.take() is .Some(u) {
+        if admitted == 0 { u.publisher.on_tick(micros()) }
+        if u.close_by == 0 && item.epoch >= s.demand.epoch {
+            if !s.demand.broadcast && u.drain_by == 0 { u.drain_by = micros() + 400000 }
+            if u.drain_by == 0 || item.audio { enqueue(mut u, item, move bytes) }
+        }
+        s.link = .Some(u)
+        return item.epoch >= s.demand.epoch
+    }
+    (!s.net.routes.is_empty() && item.epoch == s.demand.epoch) ||
+        (s.portrait.is_some() && item.audio && !item.archive && item.epoch >= s.demand.epoch)
+}
+
 priv fn inbox(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>, b: Bridge)
     needs { Rtc, Host, reactor.Reactor, std.sys.Fs, mediaio.Storage } fails { Fault } {
     // A the encoder or GPU pause is not socket backpressure. Packets arriving after
@@ -382,36 +424,34 @@ priv fn inbox(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>, b:
     }
     while b.voices.try_recv() is .Ok(p) { if p.epoch >= s.demand.epoch { send_voice(mut io, mut slots, p) } }
     let admitted = 0u32
+    let drain_all = b.done.load(.Acquire) || !s.replay_saves.is_empty()
     while b.wire.try_recv() is .Ok(item) {
-        let bytes = copy_packet(item)
-        if !b.sent.try_push(item.token) { fail fault("stream return ring overflow") }
-        if item.monitor { send_picture(mut s, item, bytes); send_video(mut s, mut io, mut slots, item, bytes); continue }
-        fanout(mut s, item, bytes)
-        if item.portrait && item.config { s.portrait_header = move bytes; continue }
-        if (item.portrait || (item.audio && !item.archive)) && item.epoch >= s.demand.epoch {
-            if s.portrait.take() is .Some(u) {
-                u.publisher.on_tick(micros())
-                enqueue(mut u, item, bytes.clone())
-                s.portrait = .Some(u)
-            }
-        }
-        if item.portrait { continue }
-        if s.demand.replaying && item.epoch >= s.demand.epoch && !item.config && !item.archive {
-            if s.buffer.take() is .Some(buf) {
-                buffer_packet(mut buf, item, bytes, s.ctl.setup.canvas.fps)
-                s.buffer = .Some(buf)
-            }
-        }
-        if item.config { s.header = move bytes }
-        else if s.link.take() is .Some(u) {
-            if admitted == 0 { u.publisher.on_tick(micros()) }
-            if u.close_by == 0 && (u.drain_by == 0 || item.audio) && item.epoch >= s.demand.epoch { enqueue(mut u, item, move bytes) }
-            s.link = .Some(u)
+        if admit_sample(mut s, mut io, mut slots, b, item, admitted)? {
             admitted += 1
-            if admitted >= 16 && s.replay_saves.is_empty() {
+            if !drain_all && admitted >= 16 {
                 reactor.Reactor.signal(b.wake) ?? ()
                 break
             }
+        }
+    }
+    let stream_drops = b.stream_audio_drops.swap(0, .AcqRel)
+    let archive_drops = b.archive_audio_drops.swap(0, .AcqRel)
+    if stream_drops > 0 || archive_drops > 0 {
+        for d in mut s.net.routes {
+            record_route_audio_drops(mut d, stream_drops, archive_drops)
+        }
+        if s.link.take() is .Some(u) {
+            if uplink_accepts_audio(u) {
+                let add = stream_drops.saturating_add(if u.vod { archive_drops } else { 0u64 })
+                u.stats.audio_dropouts = u.stats.audio_dropouts.saturating_add(add)
+            }
+            s.link = .Some(u)
+        }
+        if stream_drops > 0 && s.demand.portrait_live && s.portrait.take() is .Some(u) {
+            if uplink_accepts_audio(u) {
+                u.stats.audio_dropouts = u.stats.audio_dropouts.saturating_add(stream_drops)
+            }
+            s.portrait = .Some(u)
         }
     }
     drain_notices(mut s, b)?
@@ -494,6 +534,7 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
         let disk = fork { writer(b, video, cfg) }
         let clock = fork { pace(b) }
         let pics = fork { picture_worker(b, cfg) }
+        let probes = fork { stinger_probe_worker(b) }
         let texts = fork { text_worker(b, cfg) }
         let media = fork { run_owned(b, cfg, setup, version) }
         while !b.done.load(.Acquire) {
@@ -512,6 +553,12 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
                 if grant_epoch != s.plan.grant_epoch {
                     grant_epoch = s.plan.grant_epoch
                     s.demand.version += 1
+                }
+                if (s.demand.watching & SNAP_ONLY) != 0 && full_engine_wanted(s) {
+                    sync_snap_demand(mut s)
+                }
+                if s.demand.running && (s.demand.watching & SNAP_ONLY) == 0 && s.engine_started_ms == 0 {
+                    s.engine_started_ms = Host.wall()
                 }
                 let need_srt = s.demand.running && !s.reopen && !optimize_holding_media(s) && ((s.demand.watching & SNAP_ONLY) == 0 || snap_needs_srt(s))
                 if published != s.demand.version || roots_rev != s.demand.roots_rev || (need_srt && !srt_open) {
@@ -552,7 +599,9 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
         wasm_events(b.wasm, mut s)
         b.pic_stop.store(true, .Release)
         b.pic_reqs.close()
+        b.probe_reqs.close()
         pics.join_ok()
+        probes.join_ok()
         drain_stopped_pictures(b)
         b.text_stop.store(true, .Release)
         b.text_reqs.close()
@@ -701,6 +750,9 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
         defer { snaps.inventory.jobs.close(); inv_worker.join_ok() }
         s.inv.worker_active = true
         s.inv.want_refresh = true
+        let vst_worker = fork { vst_list_worker(snaps.vst_list, snap_wake) }
+        defer { let _ = Host.os_rpc("vst3_list_cancel", "{}"); snaps.vst_list.jobs.close(); vst_worker.join_ok() }
+        s.os_cache.vst_worker_active = true
         let auth = fork { account_worker(snaps.accounts, snap_wake) }
         defer { snaps.accounts.jobs.close(); auth.join_ok() }
         let hk = fork { hotkey_wake_worker(snap_wake) }

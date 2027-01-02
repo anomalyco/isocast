@@ -41,6 +41,7 @@ cbuffer Params : register(b0) {
 Texture2D<float4> source : register(t0);
 Texture2D<float2> chroma : register(t1);
 Texture2D<float4> mask_base : register(t2);
+Texture2D<float4> combine_base : register(t3);
 SamplerState linear_clamp : register(s0);
 
 struct Vertex {
@@ -169,44 +170,212 @@ float3 from_linear(float3 c, uint transfer) {
     return c;
 }
 
-// --- Deterministic TestPattern generator (8 scrolling color bars + 16x4 binary block code + marker) ---
-float3 eval_test_pattern(float2 uv, uint frame_lo, uint frame_hi, uint seed) {
-    static const float3 kBars[8] = {
-        float3(0.75f, 0.75f, 0.75f), // white
-        float3(0.75f, 0.75f, 0.00f), // yellow
-        float3(0.00f, 0.75f, 0.75f), // cyan
-        float3(0.00f, 0.75f, 0.00f), // green
-        float3(0.75f, 0.00f, 0.75f), // magenta
-        float3(0.75f, 0.00f, 0.00f), // red
-        float3(0.00f, 0.00f, 0.75f), // blue
-        float3(0.00f, 0.00f, 0.00f), // black
+uint tp_glyph_row(uint code, uint r) {
+    static const uint kLo[42] = {
+        0x0u, 0x239ace2eu, 0x8421184u, 0x1041062eu, 0x2211105fu, 0x5f928c2u, 0x2210fa1fu,
+        0x231f4106u, 0x1082083fu, 0x2317462eu, 0x417c62eu, 0x231fc62eu, 0x231f463eu, 0x2308422eu,
+        0x2518c65cu, 0x210f421fu, 0x210f421fu, 0x231bc22eu, 0x231fc631u, 0x842108eu, 0x24210847u,
+        0x254c5251u, 0x21084210u, 0x231ad771u, 0x233ae631u, 0x2318c62eu, 0x210f463eu, 0x2558c62eu,
+        0x254f463eu, 0x217420fu, 0x842109fu, 0x2318c631u, 0x1518c631u, 0x2b5ac631u, 0x22a22a31u,
+        0x8454631u, 0x2082083fu, 0x18c03180u, 0x18000000u, 0xf8000u, 0x84f9080u, 0x41062eu
     };
-    float shift = float(frame_lo % 240u) * (1.0f / 240.0f);
-    float sx = frac(uv.x + shift);
-    uint bar = min(uint(sx * 8.0f), 7u);
-    float3 col = kBars[bar];
+    static const uint kHi[42] = {
+        0x0u, 0xeu, 0xeu, 0x1fu, 0xeu, 0x2u, 0xeu,
+        0xeu, 0x8u, 0xeu, 0xcu, 0x11u, 0x1eu, 0xeu,
+        0x1cu, 0x1fu, 0x10u, 0xfu, 0x11u, 0xeu, 0xcu,
+        0x11u, 0x1fu, 0x11u, 0x11u, 0xeu, 0x10u, 0xdu,
+        0x11u, 0x1eu, 0x4u, 0xeu, 0x4u, 0xau, 0x11u,
+        0x4u, 0x1fu, 0x0u, 0xcu, 0x0u, 0x0u, 0x4u
+    };
+    uint idx = min(code, 41u);
+    return (r < 6u) ? ((kLo[idx] >> (r * 5u)) & 31u) : kHi[idx];
+}
 
-    // Bottom 15%: moving marker on black rail
-    if (uv.y >= 0.85f) {
-        float mx = (float(frame_lo % 60u) + 0.5f) / 60.0f;
-        float on = (abs(uv.x - mx) < (1.0f / 60.0f)) ? 0.91f : 0.09f;
-        return on.xxx;
+uint tp_char_at(uint row_i, uint col, uint label_len, uint w0, uint w1, uint w2, uint frame_lo, uint total_ms) {
+    uint ch = 0u;
+    if (row_i == 0u) {
+        if (col < label_len && col < 13u) {
+            if (col < 4u) ch = (w0 >> (col * 6u)) & 63u;
+            else if (col < 8u) ch = (w1 >> ((col - 4u) * 6u)) & 63u;
+            else ch = (w2 >> ((col - 8u) * 6u)) & 63u;
+        }
+    } else if (row_i == 1u) {
+        if (col == 0u) ch = 16u;
+        else if (col == 1u) ch = 28u;
+        else if (col == 2u) ch = 11u;
+        else if (col == 3u) ch = 23u;
+        else if (col == 4u) ch = 15u;
+        else if (col == 5u) ch = 0u;
+        else if (col < 12u) {
+            uint f = frame_lo % 1000000u;
+            uint d = 0u;
+            if (col == 6u) d = (f / 100000u) % 10u;
+            else if (col == 7u) d = (f / 10000u) % 10u;
+            else if (col == 8u) d = (f / 1000u) % 10u;
+            else if (col == 9u) d = (f / 100u) % 10u;
+            else if (col == 10u) d = (f / 10u) % 10u;
+            else d = f % 10u;
+            ch = 1u + d;
+        }
+    } else if (row_i == 2u) {
+        uint hrs = (total_ms / 3600000u) % 100u;
+        uint mins = (total_ms / 60000u) % 60u;
+        uint secs = (total_ms / 1000u) % 60u;
+        uint ms = total_ms % 1000u;
+        if (col == 0u) ch = 30u;
+        else if (col == 1u) ch = 40u;
+        else if (col == 2u) ch = 1u + (hrs / 10u);
+        else if (col == 3u) ch = 1u + (hrs % 10u);
+        else if (col == 4u) ch = 37u;
+        else if (col == 5u) ch = 1u + (mins / 10u);
+        else if (col == 6u) ch = 1u + (mins % 10u);
+        else if (col == 7u) ch = 37u;
+        else if (col == 8u) ch = 1u + (secs / 10u);
+        else if (col == 9u) ch = 1u + (secs % 10u);
+        else if (col == 10u) ch = 38u;
+        else if (col == 11u) ch = 1u + (ms / 100u);
+        else if (col == 12u) ch = 1u + ((ms / 10u) % 10u);
+        else if (col == 13u) ch = 1u + (ms % 10u);
     }
+    return ch;
+}
 
-    // Top-left 16x4 binary block code in [0.04..0.52] x [0.04..0.28]
-    if (uv.x >= 0.04f && uv.x < 0.52f && uv.y >= 0.04f && uv.y < 0.28f) {
-        uint bx = min(uint(((uv.x - 0.04f) / 0.48f) * 16.0f), 15u);
-        uint by = min(uint(((uv.y - 0.04f) / 0.24f) * 4.0f), 3u);
-        uint word = 0u;
-        if (by == 0u)      word = frame_lo & 0xFFFFu;
-        else if (by == 1u) word = (frame_lo >> 16) & 0xFFFFu;
-        else if (by == 2u) word = seed & 0xFFFFu;
-        else               word = ((frame_lo ^ frame_hi ^ seed) & 0xFFu) | (0xA5u << 8);
-        uint bit = (word >> bx) & 1u;
-        float level = (bit != 0u) ? (232.0f / 255.0f) : (24.0f / 255.0f);
-        return level.xxx;
+float3 tp_bar_rgb(uint ix, uint src_w, uint shift) {
+    static const float k75 = 191.0f / 255.0f;
+    static const float3 kBars[8] = {
+        float3(k75, k75, k75),
+        float3(k75, k75, 0.0f),
+        float3(0.0f, k75, k75),
+        float3(0.0f, k75, 0.0f),
+        float3(k75, 0.0f, k75),
+        float3(k75, 0.0f, 0.0f),
+        float3(0.0f, 0.0f, k75),
+        float3(0.0f, 0.0f, 0.0f),
+    };
+    uint bar = min((((ix + shift) % src_w) * 8u) / src_w, 7u);
+    return kBars[bar];
+}
+
+float3 tp_texel(uint ix, uint iy, uint src_w, uint src_h, uint shift, bool flash,
+                uint s, uint orig, uint box_w, uint box_h,
+                uint label_len, uint w0, uint w1, uint w2, uint frame_lo, uint total_ms) {
+    uint band = src_h / 4u;
+    float3 out_rgb = float3(0.0f, 0.0f, 0.0f);
+    if (iy >= src_h - band) {
+        out_rgb = flash ? float3(1.0f, 1.0f, 1.0f) : float3(0.0f, 0.0f, 0.0f);
+    } else if (ix >= orig && ix < orig + box_w && iy >= orig && iy < orig + box_h) {
+        uint pad = 2u * s;
+        if (ix >= orig + pad && iy >= orig + pad) {
+            uint gx = ix - (orig + pad);
+            uint gy = iy - (orig + pad);
+            uint adv = 6u * s;
+            uint lh = 9u * s;
+            uint row_i = gy / lh;
+            uint gy_in = gy - row_i * lh;
+            uint col = gx / adv;
+            uint gx_in = gx - col * adv;
+            if (row_i < 3u && gy_in < 7u * s && gx_in < 5u * s) {
+                uint ch = tp_char_at(row_i, col, label_len, w0, w1, w2, frame_lo, total_ms);
+                uint bits = tp_glyph_row(ch, gy_in / s);
+                if ((bits & (16u >> (gx_in / s))) != 0u) out_rgb = float3(1.0f, 1.0f, 1.0f);
+            }
+        }
+    } else {
+        out_rgb = tp_bar_rgb(ix, src_w, shift);
     }
-    return col;
+    return out_rgb;
+}
+
+float3 eval_test_pattern_rust(float2 uv, uint frame_lo, uint frame_hi, uint seed, float4 meta) {
+    uint p0 = uint(meta.x);
+    uint fps = max((p0 >> 14u) & 511u, 1u);
+    uint src_w = max(p0 & 16383u, 1u);
+    uint p1 = uint(meta.y);
+    uint src_h = max(p1 & 16383u, 1u);
+    uint label_len = (p1 >> 14u) & 31u;
+    bool flash = ((p1 >> 19u) & 1u) != 0u;
+    uint w0 = uint(meta.z);
+    uint w1 = uint(meta.w);
+    uint period = 4u * fps;
+    uint hi_mod = ((0xFFFFFFFFu % period) + 1u) % period;
+    uint phase = ((frame_hi % period) * hi_mod + (frame_lo % period)) % period;
+    uint shift = ((phase * src_w) / period) % src_w;
+    uint s = max(src_h / 120u, 1u);
+    uint longest = max(label_len, 14u);
+    uint orig = 4u * s;
+    uint box_w = longest * (6u * s) + 4u * s - s;
+    uint box_h = 3u * (9u * s) + 4u * s - 2u * s;
+    uint band = src_h / 4u;
+    float2 tc = clamp(uv * float2(float(src_w), float(src_h)) - 0.5f,
+                      float2(0.0f, 0.0f), float2(float(src_w - 1u), float(src_h - 1u)));
+    uint ix0 = uint(floor(tc.x));
+    uint iy0 = uint(floor(tc.y));
+    uint ix1 = min(ix0 + 1u, src_w - 1u);
+    uint iy1 = min(iy0 + 1u, src_h - 1u);
+    float fx = tc.x - float(ix0);
+    float fy = tc.y - float(iy0);
+    float3 out_rgb = float3(0.0f, 0.0f, 0.0f);
+    if (iy0 >= src_h - band) {
+        out_rgb = flash ? float3(1.0f, 1.0f, 1.0f) : float3(0.0f, 0.0f, 0.0f);
+    } else if (iy1 < src_h - band && (iy1 < orig || iy0 >= orig + box_h || ix1 < orig || ix0 >= orig + box_w)) {
+        float3 b0 = tp_bar_rgb(ix0, src_w, shift);
+        out_rgb = (fx < 1e-4f) ? b0 : lerp(b0, tp_bar_rgb(ix1, src_w, shift), fx);
+    } else {
+        uint total_ms = (frame_lo / fps) * 1000u + ((frame_lo % fps) * 1000u) / fps;
+        if (fx < 1e-4f && fy < 1e-4f) {
+            out_rgb = tp_texel(ix0, iy0, src_w, src_h, shift, flash, s, orig, box_w, box_h, label_len, w0, w1, seed, frame_lo, total_ms);
+        } else {
+            float3 c00 = tp_texel(ix0, iy0, src_w, src_h, shift, flash, s, orig, box_w, box_h, label_len, w0, w1, seed, frame_lo, total_ms);
+            float3 c10 = tp_texel(ix1, iy0, src_w, src_h, shift, flash, s, orig, box_w, box_h, label_len, w0, w1, seed, frame_lo, total_ms);
+            float3 c01 = tp_texel(ix0, iy1, src_w, src_h, shift, flash, s, orig, box_w, box_h, label_len, w0, w1, seed, frame_lo, total_ms);
+            float3 c11 = tp_texel(ix1, iy1, src_w, src_h, shift, flash, s, orig, box_w, box_h, label_len, w0, w1, seed, frame_lo, total_ms);
+            out_rgb = lerp(lerp(c00, c10, fx), lerp(c01, c11, fx), fy);
+        }
+    }
+    return out_rgb;
+}
+
+// --- Deterministic TestPattern generator (8 scrolling color bars + 16x4 binary block code + marker) ---
+float3 eval_test_pattern(float2 uv, uint frame_lo, uint frame_hi, uint seed, float4 meta) {
+    float3 out_rgb = float3(0.0f, 0.0f, 0.0f);
+    [branch] if ((uint(meta.x + 0.5f) >> 14u) != 0u) {
+        out_rgb = eval_test_pattern_rust(uv, frame_lo, frame_hi, seed, meta);
+    } else {
+        static const float3 kBars[8] = {
+            float3(0.75f, 0.75f, 0.75f), // white
+            float3(0.75f, 0.75f, 0.00f), // yellow
+            float3(0.00f, 0.75f, 0.75f), // cyan
+            float3(0.00f, 0.75f, 0.00f), // green
+            float3(0.75f, 0.00f, 0.75f), // magenta
+            float3(0.75f, 0.00f, 0.00f), // red
+            float3(0.00f, 0.00f, 0.75f), // blue
+            float3(0.00f, 0.00f, 0.00f), // black
+        };
+        float shift = float(frame_lo % 240u) * (1.0f / 240.0f);
+        float sx = frac(uv.x + shift);
+        uint bar = min(uint(sx * 8.0f), 7u);
+        out_rgb = kBars[bar];
+
+        // Bottom 15%: moving marker on black rail
+        if (uv.y >= 0.85f) {
+            float mx = (float(frame_lo % 60u) + 0.5f) / 60.0f;
+            float on = (abs(uv.x - mx) < (1.0f / 60.0f)) ? 0.91f : 0.09f;
+            out_rgb = on.xxx;
+        } else if (uv.x >= 0.04f && uv.x < 0.52f && uv.y >= 0.04f && uv.y < 0.28f) {
+            // Top-left 16x4 binary block code in [0.04..0.52] x [0.04..0.28]
+            uint bx = min(uint(((uv.x - 0.04f) / 0.48f) * 16.0f), 15u);
+            uint by = min(uint(((uv.y - 0.04f) / 0.24f) * 4.0f), 3u);
+            uint word = 0u;
+            if (by == 0u)      word = frame_lo & 0xFFFFu;
+            else if (by == 1u) word = (frame_lo >> 16) & 0xFFFFu;
+            else if (by == 2u) word = seed & 0xFFFFu;
+            else               word = ((frame_lo ^ frame_hi ^ seed) & 0xFFu) | (0xA5u << 8);
+            uint bit = (word >> bx) & 1u;
+            float level = (bit != 0u) ? (232.0f / 255.0f) : (24.0f / 255.0f);
+            out_rgb = level.xxx;
+        }
+    }
+    return out_rgb;
 }
 
 float box_distance(float2 p, float2 extent, float radius_px) {
@@ -295,7 +464,7 @@ float4 read_picture(float2 st, float screen_x) {
         float grey = saturate((screen_x - 0.5) / max(canvas.x - 1.0, 1.0));
         col = float4(grey.xxx, 1);
     } else if (kind == 5) {
-        col = float4(eval_test_pattern(st, frame_low, frame_high, pattern_seed), 1);
+        col = float4(eval_test_pattern(st, frame_low, frame_high, pattern_seed, solid), 1);
     }
     return col;
 }
@@ -590,6 +759,33 @@ float4 filter_stage(FilterPass op, float2 pos) {
             if (op.a.w > 0.5) m = 1.0 - m;
             float out_a = clamp(op.b.a * m, 0.0, 1.0);
             result = float4(op.b.rgb * out_a, out_a);
+        } else if (code == 15.0) {
+            if (op.c.z > 0.5) {
+                result = float4(0.0, 0.0, 0.0, 0.0);
+            } else {
+                float2 uv_m = (pos - (op.a.xy - op.a.zw)) / max(2.0 * op.a.zw, float2(1e-6, 1e-6));
+                float v = 0.0;
+                if (uv_m.x >= 0.0 && uv_m.y >= 0.0 && uv_m.x <= 1.0 && uv_m.y <= 1.0) {
+                    float4 s = aux_linear(uv_m * op.c.xy, op.c.xy);
+                    int ch = int(op.b.x + 0.5);
+                    v = ch == 0 ? luma709(s.rgb)
+                      : ch == 1 ? s.a
+                      : ch == 2 ? s.r
+                      : ch == 3 ? s.g
+                      : s.b;
+                }
+                float m = v >= op.b.y ? 1.0 : 0.0;
+                if (op.b.z > 0.0) m = clamp((v - (op.b.y - op.b.z * 0.5)) / op.b.z, 0.0, 1.0);
+                if (op.b.w > 0.5) m = 1.0 - m;
+                if (op.head.w == 0.0) {
+                    result = c * m;
+                } else {
+                    int2 p = int2(clamp(at, float2(0.0, 0.0), dims - 1.0));
+                    float4 b = combine_base.Load(int3(p, 0));
+                    float before = b.a > 0.0 ? clamp(c.a / max(b.a, 1e-8), 0.0, 1.0) : 0.0;
+                    result = b * clamp(before + (op.head.w == 1.0 ? m : -m), 0.0, 1.0);
+                }
+            }
         } else if (code == 9.0) {
             float4 around = canvas_load(at + float2(1.0, 0.0), dims)
                           + canvas_load(at - float2(1.0, 0.0), dims)
@@ -718,16 +914,25 @@ float4 ps_layer(Vertex v) : SV_Target {
     [branch] if ((flags & 1024u) != 0u) col = sample_canvas(st, layer_fx.stage.head.yz, crop);
     else col = read_picture(st, v.pos.x);
 
+    bool premul_in = (flags & 9216u) == 8192u;
     // Uniform for the draw. Ordinary layers need only the decoded sample
     // and the pipeline's premultiplied blend equation.
     [branch] if ((flags & 3839u) == 0u && radius <= 0.0) {
-        float alpha = clamp(col.a, 0.0, 1.0) * opacity;
-        col = float4(col.rgb * alpha, alpha);
-        if ((flags & 256u) != 0u) col.rgb += 1.0 - alpha;
+        if (premul_in) {
+            float alpha = clamp(col.a, 0.0, 1.0);
+            col = float4(clamp(col.rgb, 0.0, alpha), alpha) * opacity;
+        } else {
+            float alpha = clamp(col.a, 0.0, 1.0) * opacity;
+            col = float4(col.rgb * alpha, alpha);
+        }
+        if ((flags & 256u) != 0u) col.rgb += 1.0 - col.a;
         return col;
     }
 
     // Source filters operate on straight decoded colour, before item style.
+    if (premul_in && (flags & 7u) != 0u) {
+        col = col.a > 0.0 ? float4(col.rgb / max(col.a, 1e-6), col.a) : float4(0.0, 0.0, 0.0, 0.0);
+    }
     if ((flags & 1088u) == 64u && st.y >= 0.75) col = float4(1.0, 1.0, 1.0, 1.0);
     if ((flags & 7u) != 0u) {
         if ((flags & 8u) != 0u) col = correct_color(col, layer_fx.correction, layer_fx.hue, layer_fx.multiply, layer_fx.add);
@@ -736,7 +941,8 @@ float4 ps_layer(Vertex v) : SV_Target {
         if ((flags & 12u) == 4u) col = correct_color(col, layer_fx.correction, layer_fx.hue, layer_fx.multiply, layer_fx.add);
     }
     col.a = clamp(col.a, 0.0, 1.0);
-    col.rgb *= col.a;
+    if (premul_in && (flags & 7u) == 0u) col.rgb = clamp(col.rgb, 0.0, col.a);
+    else col.rgb *= col.a;
     if ((flags & 128u) != 0u) {
         col *= inset;
         col += layer_fx.background * (1.0 - col.a);

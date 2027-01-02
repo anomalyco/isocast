@@ -241,12 +241,12 @@ uint64_t iso_vst_cache_get(uint8_t *out, size_t cap) {
     return n;
 }
 
-void iso_vst_cache_set(const uint8_t *data, size_t len) {
-    if (len > VST3_MAX_FRAME) return;
+bool iso_vst_cache_set(const uint8_t *data, size_t len) {
+    if (len > VST3_MAX_FRAME) return false;
     uint8_t *copy = NULL;
     if (len > 0) {
         copy = malloc(len);
-        if (!copy) return;
+        if (!copy) return false;
         memcpy(copy, data, len);
     }
     AcquireSRWLockExclusive(&vst_cache_mu);
@@ -254,6 +254,17 @@ void iso_vst_cache_set(const uint8_t *data, size_t len) {
     vst_cache_buf = copy;
     vst_cache_len = len;
     ReleaseSRWLockExclusive(&vst_cache_mu);
+    return true;
+}
+
+static _Atomic bool vst_scan_cancel = false;
+
+void iso_vst_scan_cancel(bool cancel) {
+    atomic_store_explicit(&vst_scan_cancel, cancel, memory_order_release);
+}
+
+bool iso_vst_scan_cancelled(void) {
+    return atomic_load_explicit(&vst_scan_cancel, memory_order_acquire);
 }
 
 /* =========================================================================
@@ -1315,6 +1326,7 @@ uint64_t iso_vst3_probe(const uint8_t *exe, size_t elen, const uint8_t *ctrl_ep,
     memcpy(s_exe, exe, elen); s_exe[elen] = 0;
     memcpy(s_ctrl, ctrl_ep, celen); s_ctrl[celen] = 0;
 
+    if (iso_vst_scan_cancelled()) return 0;
     Vst3Host h;
     vst3_host_init(&h);
     uint64_t got = 0;
