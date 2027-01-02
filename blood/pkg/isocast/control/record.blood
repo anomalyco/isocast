@@ -242,18 +242,48 @@ priv fn start(mut c: Controller, mut out: Outcome, caller: isocast.proto.Caller,
     }
     let first = prepare(setup, id, folder, take, tick, ms)?
     if !input.is_null() { install(mut c, mut out, caller, setup)? }
+    let all_take_warns = isocast.proto.warning_messages(isocast.proto.take_warnings(setup).view_of())
+    c.warned_take.retain { w => all_take_warns.contains(w) }
+    let start_warnings: Vec<str> = []
+    for w in all_take_warns {
+        if !c.warned_take.contains(w) {
+            c.warned_take.push(w.clone())
+            start_warnings.push(w.clone())
+        }
+    }
     initial_scenes(mut first.manifest, c)
+    for w in start_warnings {
+        if !first.manifest.warnings.contains(w) { first.manifest.warnings.push(w.clone()) }
+        emit(c, mut out, "warning", isocast.proto.object([("message", isocast.proto.string(w))]))
+    }
     let notes: Vec<str> = []
     if !c.interrupted.is_empty() { notes.push("An interrupted take was recovered at startup.") }
+    for w in start_warnings { notes.push(w.clone()) }
     let result = isocast.proto.started(first.manifest, notes, false)
     emit(c, mut out, "project_created", isocast.proto.object([("project", isocast.proto.object([("id", isocast.proto.string(id)), ("folder", isocast.proto.string(first.manifest.folder))]))]))
-    begin_show(mut c, id, ms)
-    remember_scene(mut c, isocast.proto.value(take), isocast.proto.value(0.0f64))
+    let joining_show = c.show is .Some(sh) && sh.ended_at.is_none() && !sh.interrupted
+    let take_offset = 0.0
+    if joining_show {
+        if c.show.take() is .Some(sh) {
+            take_offset = if sh.started_ms > 0 && ms >= sh.started_ms { (ms.saturating_sub(sh.started_ms)).to_f64() / 1000.0 } else { sh.duration }
+            let tid = "take-$take"
+            if !sh.takes.contains(tid) { sh.takes.push(tid) }
+            c.show = .Some(sh)
+        }
+    } else {
+        begin_show(mut c, "session-$ms-$number", ms)
+        if c.show.take() is .Some(sh) {
+            let tid = "take-$take"
+            if !sh.takes.contains(tid) { sh.takes.push(tid) }
+            c.show = .Some(sh)
+        }
+        remember_scene(mut c, isocast.proto.value(take), isocast.proto.value(0.0f64), ms)
+    }
     c.sequence = number
     c.rec_state = .Starting
     if c.engine_state is .Idle { c.engine_state = .Starting }
     out.effects.push(.StartRecording { manifest: first.manifest.clone(), origin: tick, deadline })
-    c.session = .Some(Session { number, manifest: first.manifest, origin: tick, clock: mediatime.PauseMap.new(tick), deadline })
+    c.session = .Some(Session { number, manifest: first.manifest, origin: tick, clock: mediatime.PauseMap.new(tick), show_offset: take_offset, deadline })
     result
 }
 
@@ -352,7 +382,7 @@ priv fn complete(mut c: Controller, mut out: Outcome, report: Report, splitting:
         carry = next_covers
     }
     out.effects.push(.SaveManifestAtomic(s.manifest.clone()))
-    end_take(mut c, s.manifest, ms, !splitting)
+    end_take(mut c, s.manifest, s.show_offset, ms, !splitting)
     c.last_recovery = s.manifest.video_recovery.clone()
     let part = isocast.proto.stop_report(s.manifest, s.takes, report.disk)
     for f in isocast.proto.items(isocast.proto.get(part, "files")) { s.completed.push(f.clone()) }
@@ -363,9 +393,17 @@ priv fn complete(mut c: Controller, mut out: Outcome, report: Report, splitting:
         let next_manifest = plan.manifest.clone()
         next_manifest.covers = carry
         out.effects.push(.SaveManifestAtomic(next_manifest.clone()))
+        let next_off = if c.show is .Some(sh) {
+            if sh.started_ms > 0 && ms >= sh.started_ms { (ms.saturating_sub(sh.started_ms)).to_f64() / 1000.0 } else { sh.duration }
+        } else { 0.0 }
+        if c.show.take() is .Some(sh) {
+            let tid = "take-${plan.manifest.take_index}"
+            if !sh.takes.contains(tid) { sh.takes.push(tid) }
+            c.show = .Some(sh)
+        }
         c.session = .Some(Session { number: s.number, origin: plan.at_tick, clock: mediatime.PauseMap.new(plan.at_tick),
-            deadline: s.deadline, manifest: next_manifest, takes: s.takes, completed: s.completed })
-        remember_scene(mut c, isocast.proto.value(plan.manifest.take_index), isocast.proto.value(0.0f64))
+            show_offset: next_off, deadline: s.deadline, manifest: next_manifest, takes: s.takes, completed: s.completed })
+        remember_scene(mut c, isocast.proto.value(plan.manifest.take_index), isocast.proto.value(0.0f64), ms)
         started_event(c, mut out, "split")
         return
     }

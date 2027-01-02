@@ -1,4 +1,8 @@
 #define _GNU_SOURCE
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan.h>
+#include <dlfcn.h>
+#include <pthread.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -366,6 +370,69 @@ uint32_t iso_os_probe(uint32_t action) {
     return !total ? 0 : usable ? 1 : 2;
 }
 
+static pthread_once_t sw_vk_once = PTHREAD_ONCE_INIT;
+static bool sw_vk_cached = false;
+
+static void probe_vk_software(void) {
+    void *lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) return;
+    PFN_vkGetInstanceProcAddr get_proc = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
+    if (!get_proc) { dlclose(lib); return; }
+    PFN_vkCreateInstance create_inst = (PFN_vkCreateInstance)get_proc(VK_NULL_HANDLE, "vkCreateInstance");
+    if (!create_inst) { dlclose(lib); return; }
+    VkApplicationInfo app = {
+        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        .pApplicationName = "isocast",
+        .apiVersion = VK_API_VERSION_1_3,
+    };
+    VkInstanceCreateInfo ci = {
+        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .pApplicationInfo = &app,
+    };
+    VkInstance inst = VK_NULL_HANDLE;
+    if (create_inst(&ci, NULL, &inst) != VK_SUCCESS || !inst) { dlclose(lib); return; }
+    PFN_vkDestroyInstance destroy_inst = (PFN_vkDestroyInstance)get_proc(inst, "vkDestroyInstance");
+    PFN_vkEnumeratePhysicalDevices enum_devs = (PFN_vkEnumeratePhysicalDevices)get_proc(inst, "vkEnumeratePhysicalDevices");
+    PFN_vkGetPhysicalDeviceProperties get_props = (PFN_vkGetPhysicalDeviceProperties)get_proc(inst, "vkGetPhysicalDeviceProperties");
+    PFN_vkGetPhysicalDeviceQueueFamilyProperties get_q = (PFN_vkGetPhysicalDeviceQueueFamilyProperties)get_proc(inst, "vkGetPhysicalDeviceQueueFamilyProperties");
+    uint32_t count = 0;
+    if (enum_devs && get_props && get_q && enum_devs(inst, &count, NULL) == VK_SUCCESS && count > 0) {
+        VkPhysicalDevice *devs = calloc(count, sizeof(*devs));
+        if (devs && enum_devs(inst, &count, devs) == VK_SUCCESS) {
+            unsigned best = 0;
+            for (uint32_t i = 0; i < count; ++i) {
+                VkPhysicalDeviceProperties p;
+                get_props(devs[i], &p);
+                unsigned rank = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3u :
+                                p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ? 1u : 2u;
+                if (rank <= best || p.apiVersion < VK_API_VERSION_1_3) continue;
+                uint32_t qn = 0;
+                get_q(devs[i], &qn, NULL);
+                if (!qn) continue;
+                VkQueueFamilyProperties *q = calloc(qn, sizeof(*q));
+                if (!q) continue;
+                get_q(devs[i], &qn, q);
+                VkQueueFlags need = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+                bool ok = false;
+                for (uint32_t j = 0; j < qn; ++j) {
+                    if (q[j].queueCount && (q[j].queueFlags & need) == need) { ok = true; break; }
+                }
+                free(q);
+                if (ok) best = rank;
+            }
+            sw_vk_cached = (best == 1u);
+        }
+        free(devs);
+    }
+    if (destroy_inst) destroy_inst(inst, NULL);
+    dlclose(lib);
+}
+
+static bool linux_software_renderer(void) {
+    pthread_once(&sw_vk_once, probe_vk_software);
+    return sw_vk_cached;
+}
+
 uint64_t iso_os_info(const uint8_t *name, size_t n, uint8_t *dst, size_t cap) {
     if (!name || !n || !dst || !cap) return 0;
     if (n == 19 && memcmp(name, "native_relay_status", 19) == 0) {
@@ -459,8 +526,8 @@ uint64_t iso_os_info(const uint8_t *name, size_t n, uint8_t *dst, size_t cap) {
         if (!iso_json_esc(chip_esc, sizeof chip_esc, &cp, chip, strlen(chip))) return 0;
         if (!iso_json_esc(os_esc, sizeof os_esc, &op, os_str, strlen(os_str))) return 0;
         int wrote = snprintf((char *)dst, cap,
-            "{\"chip\":\"%s\",\"memory_gb\":%.2f,\"cores\":%ld,\"os\":\"%s\",\"hardware_encoders\":[]}",
-            chip_esc, mem_gb, cores, os_esc);
+            "{\"chip\":\"%s\",\"memory_gb\":%.2f,\"cores\":%ld,\"os\":\"%s\",\"hardware_encoders\":[],\"software_renderer\":%s}",
+            chip_esc, mem_gb, cores, os_esc, linux_software_renderer() ? "true" : "false");
         return (wrote > 0 && (size_t)wrote < cap) ? (uint64_t)wrote : 0;
     }
     return 0;

@@ -151,12 +151,17 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, l
     if !resume.is_empty() { timeout = 0 }
     pump_snapshots(mut s, snaps)
     pump_inventory(mut s, snaps.inventory)
+    pump_persist(mut s, snaps.persist)
+    pump_data_events(mut s)
     if (s.snap_inflight > 0 || !s.snap_queue.is_empty()) && (timeout < 0 || timeout > 20) { timeout = 20 }
+    timeout = persist_timeout(s, timeout)
     timeout = protocol_timeout(s, timeout)
     timeout = pump_browser(mut s, mut io, snaps, timeout)?
     timeout = pump_accounts(mut s, mut io, snaps.accounts, timeout)
     timeout = pump_pick(mut s, timeout)
     timeout = pump_upload(mut s, mut io, snaps.upload, timeout)?
+    pump_show_save(mut s, snaps.shows, false)
+    timeout = show_save_timeout(s, timeout)
     let batch = [reactor.Event.Timeout; 64]
     // A probe or an overloaded peer can vanish between accept and registration.
     let count = reactor.Reactor.poll(mut io, timeout, mut batch) catch {
@@ -257,6 +262,8 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, l
     }
     pump_snapshots(mut s, snaps)
     pump_inventory(mut s, snaps.inventory)
+    pump_persist(mut s, snaps.persist)
+    pump_data_events(mut s)
     // Heartbeats are transport liveness, independent of watch event filters.
     let now = micros()
     for i in 0..s.clients.len() {
@@ -620,8 +627,13 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
         s.ctl = isocast.control.Controller.new(clean)
     }
     open_book(mut s)?
+    for w in isocast.proto.warning_messages(isocast.proto.validate_warnings(s.ctl.setup).view_of()) {
+        std.sys.Stdio.eprintln("warning: saved setup: $w")
+    }
     load_browser_files(mut s)?
     load_binding_grants(mut s)
+    load_collection_data(mut s)
+    emit_upgrade_warnings(s)
     for entry in imported {
         if !persist_secret(s, entry.account, entry.key, false) { fail fault("srt: cannot save passphrase") }
         pin_credential(mut s.pins, entry.account, entry.key.expose())
@@ -635,6 +647,7 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
     defer { Vec.drain_with(move remote) { move slot => dispose_slot(move slot) } }
     defer { cancel_window(mut s.remote); s.remote.key.wipe() }
     restore_remote(mut s, mut io)?
+    load_remote_upgrade_notice(mut s)
     if (cfg.os == "macos" || cfg.os == "linux") && !cfg.executable.is_empty() && !cfg.log.is_empty() {
         let _ = Host.os_rpc("relay_start", isocast.proto.object([("folder", isocast.proto.string(cfg.log)), ("exe", isocast.proto.string(cfg.executable))]).encode())
     }
@@ -649,6 +662,7 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
     // Restoring a collection may replace the controller. Its capture
     // backend belongs to this process, never to the saved collection.
     if platform.devices.is_object() { s.ctl.snapshot.devices = platform.devices.clone() }
+    load_projectors(mut s)
     s.ctl.scripted = !cfg.screen_script.is_empty()
     restore_plugins(mut s, mut io)
     defer stop_plugins(s)
@@ -692,6 +706,9 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
         let anchor = std.sys.Env.var_non_empty("ISOCAST_TLS_CA_DER")
         let upload = fork { upload_worker(snaps.upload, cfg, anchor) }
         defer { stop_uploads(mut s.upload, snaps.upload); upload.join_ok() }
+        let show_io = fork { show_worker(snaps.shows) }
+        defer { pump_show_save(mut s, snaps.shows, true); snaps.shows.wake.close(); show_io.join_ok() }
+        let persist_w = fork { persist_worker(snaps.persist, snap_wake) }
         let snap = fork { snapshot_worker(snaps, snap_wake) }
         refresh_hotkeys(mut s, false)
         let run = try {
@@ -715,6 +732,10 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
             }
         }
         if run is .Err(e) { loop_err = .Some(e) }
+        flush_all_persist(mut s, snaps.persist)
+        snaps.persist.jobs.close()
+        persist_w.join_ok()
+        pump_persist(mut s, snaps.persist)
         snaps.jobs.close()
         snap.join_ok()
     }

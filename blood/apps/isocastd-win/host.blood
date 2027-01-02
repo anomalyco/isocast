@@ -42,6 +42,8 @@ priv shareable extern service Native {
     fn finish() = "iso_finish"
     fn media_budget(pixels: u64) -> bool = "iso_media_budget"
     fn delay(ms: u32) = "iso_delay"
+    fn opus(samples: [f32], mut data: [u8]) -> u32 = "iso_opus"
+    fn opus_close() = "iso_opus_close"
     fn save_png(path: [u8], data: [u8]) -> bool = "iso_save_png"
     fn png(pixels: [u8], w: u32, h: u32, jpeg: bool, mut output: [u8]) -> u64 = "iso_png"
     fn publish(source: [u8], dest: [u8]) -> bool = "iso_publish"
@@ -211,9 +213,8 @@ priv layer Live: isocastd_core.Host needs { Native, std.sys.Fs, frame.dxgi.Sys, 
     fn ring_receive() { Native.ring_receive() }
     // Scripted display injection is separate from live DXGI capture.
     fn screen_bind(_token: u64, _config: [u8], mut _width: u32, mut _height: u32) -> bool { false }
-    // No Opus encoder for viewer audio.
-    fn opus(_samples: [f32], mut _data: [u8]) -> u32 { 0 }
-    fn opus_close() { () }
+    fn opus(samples: [f32], mut data: [u8]) -> u32 { Native.opus(samples, mut data) }
+    fn opus_close() { Native.opus_close() }
     // Wasm filters require a sandboxed guest process.
     fn filter_open(_i: u32, _data: [u8], _params: [u8]) -> bool { false }
     fn filter_guest() -> u8 { 1 }
@@ -430,5 +431,41 @@ test "still pool stages, binds, drops and re-stages all 384 slots without id col
             }
             let _ = round
         }
+    }
+}
+
+test "Windows Opus encoder emits 20 ms packets, sanitizes NaN and resets on close" {
+    provide { Native } {
+        defer Native.opus_close()
+        let out = [0u8; 1276]
+        let packets = 0u32
+        let sample = 0u64
+        for block_idx in 0u64..16 {
+            let pcm = [0.0f32; 256]
+            for i in 0u64..128 {
+                let t = (sample + i).to_f64() * 6.283185307179586 * 440.0 / 48000.0
+                let v = (t.sin() * 0.25).to_f32()
+                pcm[i] = if block_idx == 8 && i == 0 { 0.0f32 / 0.0f32 } else { v }
+                pcm[128 + i] = v
+            }
+            sample += 128
+            let n = Native.opus(pcm, mut out)
+            // 960 frames gather on blocks 7 (1024 frames) and 14 (1920 frames).
+            if block_idx == 7 || block_idx == 14 {
+                assert n > 2 && n <= 1276
+                // Stereo bit (0x04) and single frame code (0x00) for 20 ms CELT/hybrid packet.
+                assert (out[0] & 0x07u8) == 0x04u8
+                packets += 1
+            } else {
+                assert n == 0
+            }
+        }
+        assert packets == 2
+        Native.opus_close()
+        // Short buffer and wrong block length are rejected cleanly.
+        let short_buf = [0u8; 64]
+        let pcm = [0.0f32; 256]
+        assert Native.opus(pcm, mut short_buf) == 0
+        assert Native.opus(pcm[0..128], mut out) == 0
     }
 }
