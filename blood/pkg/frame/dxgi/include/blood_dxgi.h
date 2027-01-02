@@ -20,8 +20,24 @@ enum {
     BLOOD_DXGI_RANGE = -5,
     BLOOD_DXGI_UNSUPPORTED = -6,
     BLOOD_DXGI_ADAPTER = -7,
-    BLOOD_DXGI_TIMEOUT = -8
+    BLOOD_DXGI_TIMEOUT = -8,
+    BLOOD_DXGI_REMOVED = -9
 };
+
+typedef struct BloodDxgiStatus {
+    uint64_t generation;
+    uint64_t luid;
+    int32_t removed_hr;
+    uint32_t retiring;
+    uint32_t replaced;
+    uint32_t pins;
+    uint32_t bank_count;
+    uint32_t external_pins;
+    uint32_t export_count;
+    uint32_t quarantined;
+    uint32_t test_hold;
+    uint32_t first_banks[8];
+} BloodDxgiStatus;
 
 /* Token = bank:16 | slot:16 | generation:32. Generations start at 1 and
  * increase until free_bank; quiesce all consumers before reusing a bank. */
@@ -60,6 +76,24 @@ int32_t blood_dxgi_acquire(uint64_t luid, ID3D11Device **device, ID3D11DeviceCon
 void blood_dxgi_release(void);
 void blood_dxgi_lock_context(void);
 void blood_dxgi_unlock_context(void);
+
+/* Device-loss detection and idle replacement.
+ * blood_dxgi_removed_reason returns 0 when healthy (or when the registry is
+ * busy on a cold open) and latches the failing HRESULT once removed.
+ * blood_dxgi_device_removed checks a caller-held device without taking the
+ * registry lock and latches any failing GetDeviceRemovedReason. Callers must
+ * hold a live DXGI pin on `device` so a stale-generation device cannot
+ * re-latch removal after an idle replacement. */
+int32_t blood_dxgi_removed_reason(void);
+int32_t blood_dxgi_device_removed(ID3D11Device *device);
+int32_t blood_dxgi_is_retiring(void);
+void blood_dxgi_quarantine_pin(void);
+void blood_dxgi_status(BloodDxgiStatus *out);
+int32_t blood_dxgi_replace_idle(uint32_t timeout_ms, BloodDxgiStatus *out);
+/* Isolated test hook (gated by caller on ISOCAST_SOCKET + developer mode):
+ * op 0 = release test hold pin(s), 1 = inject removal, 2 = hold pin + inject
+ * removal, 3 = hold quarantined pin + inject removal. Returns 0 on success. */
+int32_t blood_dxgi_test_inject(uint32_t op);
 
 /* NT handles are process-local. DuplicateHandle for another process and
  * close the original exactly once. Import retains the resource, not the

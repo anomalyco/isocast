@@ -86,6 +86,13 @@ bool iso_ring_open(const char *name, size_t n) {
     return true;
 }
 
+void iso_ring_release_idle(void) {
+    AcquireSRWLockExclusive(&guard);
+    for (unsigned i=0; i<4; i++) clear(&offers[i]);
+    ReleaseSRWLockExclusive(&guard);
+    for (uint16_t b=19800; b<19804; b++) (void)blood_dxgi_free_bank(b);
+}
+
 void iso_ring_close(void) {
     if (server) CloseHandle(server);
     server = NULL;

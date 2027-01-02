@@ -18,6 +18,25 @@
 
 extern uint64_t blood_dxgi_adapter_luid(void);
 extern int32_t blood_dxgi_adapter_info(uint64_t *luid, char *name, size_t cap, int32_t *warp, int32_t *opened);
+extern int32_t blood_dxgi_removed_reason(void);
+extern int32_t blood_dxgi_is_retiring(void);
+extern void iso_ring_release_idle(void);
+extern void iso_still_release_all(void);
+extern void iso_clips_close(void);
+extern int32_t blood_dxgi_free_bank(uint16_t bank);
+extern void iso_camera_stop(void);
+extern void iso_camera_unbind(void);
+extern void iso_decode_release_idle(void);
+
+void iso_gpu_release_idle(void) {
+    iso_ring_release_idle();
+    iso_still_release_all();
+    iso_clips_close();
+    iso_camera_stop();
+    iso_camera_unbind();
+    iso_decode_release_idle();
+    (void)blood_dxgi_free_bank(19192); /* EXIT_GHOST_BANK */
+}
 
 typedef struct { const WCHAR *name; const uint8_t *data; DWORD len; } Shader;
 #if __has_include("shaders.h")
@@ -826,8 +845,9 @@ static uint64_t win_gpu_route_json(bool inventory, char *dst, size_t cap) {
                           (unsigned)lo, (int)hi, esc, warp ? "true" : "false");
         if (aw <= 0 || (size_t)aw >= sizeof ajson) return 0;
     }
-    const char *rjson = (has && opened) ? ajson : "null";
-    const char *scomp = (has && opened) ? "\"fxc (precompiled)\"" : "null";
+    bool lost = blood_dxgi_removed_reason() != 0 || blood_dxgi_is_retiring() != 0;
+    const char *rjson = (has && opened && !lost) ? ajson : "null";
+    const char *scomp = (has && opened && !lost) ? "\"fxc (precompiled)\"" : "null";
     int head = snprintf(dst, cap,
         "{\"session_type\":\"%s\",\"graphics_adapter\":%s,\"render_adapter\":%s,\"shader_compiler\":%s,\"display_devices\":",
         win_session_type(), ajson, rjson, scomp);

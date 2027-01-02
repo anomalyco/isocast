@@ -278,7 +278,7 @@ priv fn finalize_sink_at(mut s: Sink, take_samples: Option<u64>) needs { mediaio
     if s.mux.samples < lo || s.mux.samples > hi { fail fault("incomplete audio") }
 }
 
-priv fn write_take(b: Bridge, cfg: Settings, take: u64, delay: u32, reserve: f64, audio: bool, sizes: [(u32, u32); 18], main_fps: u32, video: codec.VideoCodec, mut headers: Vec<Vec<u8>>)
+priv fn write_take(b: Bridge, cfg: Settings, run: u64, take: u64, delay: u32, reserve: f64, audio: bool, sizes: [(u32, u32); 18], main_fps: u32, video: codec.VideoCodec, mut headers: Vec<Vec<u8>>)
     needs { std.sys.Fs, mediaio.Storage, Host, reactor.Reactor } fails { Fault } {
     let d = b.desired.with { mut v => v.clone() }
     let identify = cfg.os == "linux" && cfg.hwtest == "encoder"
@@ -295,12 +295,16 @@ priv fn write_take(b: Bridge, cfg: Settings, take: u64, delay: u32, reserve: f64
     let m = std.json.decode<isocast.proto.Manifest>(raw) ?? fail fault("manifest decode")
     wdirs.session = m.session.clone()
     if apply_take_manifest_sizes(mut m, sizes) {
-        let ok = if isocast.proto.encode_manifest_bounded(m) is .Some(json) &&
-            (try mediaio.Storage.open_pinned_dir(wdirs.proj_pin)) is .Ok(pd) {
-            defer { mediaio.Storage.close_dir(move pd) ?? () }
-            (try atomic_at(pd, "take-$take.session.json", json)).is_ok()
-        } else { false }
-        if !ok { notice(b, .ManifestFailed(take)) }
+        if isocast.proto.encode_manifest_bounded(m) is .Some(json) {
+            if begin_live_manifest_sizes(b, run, take) {
+                write_live_manifest(b, cfg, wdirs.proj_pin, run, take, json)
+            }
+        } else if !manifest_key_sealed(b, run, take) { notice(b, .ManifestFailed(take)) }
+    }
+    // Drain any update queued for this take before .Begin was consumed (or
+    // preserved by an earlier take) without needing another .Persist wakeup.
+    if begin_live_manifest_persist(b, run, take, isocast.proto.manifest_path(m)) is .Some(json) {
+        write_live_manifest(b, cfg, wdirs.proj_pin, run, take, json)
     }
     if m.files.is_empty() || m.files.len() > headers.len() { fail fault("unsupported output count") }
     let sinks = Vec.new_linear<Sink>()
@@ -350,13 +354,8 @@ priv fn write_take(b: Bridge, cfg: Settings, take: u64, delay: u32, reserve: f64
     loop {
         let msg = b.disk.recv() ?? { salvage_open_sinks(mut sinks); fail fault("writer stopped") }
         if msg is .Persist {
-            if (b.manifest.with { mut slot => slot.take() }) is .Some(update) && update.path == isocast.proto.manifest_path(m) {
-                let ok = if update.json.len() <= isocast.proto.MAX_MANIFEST_BYTES &&
-                    (try mediaio.Storage.open_pinned_dir(wdirs.proj_pin)) is .Ok(pd) {
-                    defer { mediaio.Storage.close_dir(move pd) ?? () }
-                    (try atomic_at(pd, "take-$take.session.json", update.json)).is_ok()
-                } else { false }
-                if !ok { notice(b, .ManifestFailed(take)) }
+            if begin_live_manifest_persist(b, run, take, isocast.proto.manifest_path(m)) is .Some(json) {
+                write_live_manifest(b, cfg, wdirs.proj_pin, run, take, json)
             }
             continue
         }
@@ -536,8 +535,8 @@ priv fn writer(b: Bridge, video: codec.VideoCodec, cfg: Settings)
     let headers: Vec<Vec<u8>> = []
     for _ in 0..MAX_FILES { headers.push([]) }
     while (try b.disk.recv()) is .Ok(msg) {
-        if msg is .Begin { take, delay, reserve, audio, sizes, main_fps } {
-            if (try write_take(b, cfg, take, delay, reserve, audio, sizes, main_fps, video, mut headers)) is .Err(e) {
+        if msg is .Begin { run, take, delay, reserve, audio, sizes, main_fps } {
+            if (try write_take(b, cfg, run, take, delay, reserve, audio, sizes, main_fps, video, mut headers)) is .Err(e) {
                 std.sys.Stdio.eprintln("writer: ${redact.scrub(e.message)}")
                 if e.message != "writer stopped" { notice(b, failure(e.message, true)) }
             }
@@ -545,7 +544,7 @@ priv fn writer(b: Bridge, video: codec.VideoCodec, cfg: Settings)
             let log = b.encoder_log.with { mut text => std.mem.replace(mut text, "") }
             if !log.is_empty() { developer_log(cfg, log) }
         } else if msg is .Persist {
-            b.manifest.with { mut slot => slot = .None }
+            drop_sealed_manifest_pending(b)
         } else if msg is .Data(p) {
             let _ = b.queued.fetch_sub(1, .AcqRel)
             if p.config && !p.audio && p.output < headers.len() { headers[p.output] = copy_packet(p) }
