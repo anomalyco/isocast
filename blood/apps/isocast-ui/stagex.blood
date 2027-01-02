@@ -225,11 +225,8 @@ priv fn stage_reply(mut m: Model, mut out: Vec<Cmd>, id: u64, method: str, v: st
         m.stagex.stream_busy = false
         m.stagex.stream_id = 0
         if !err.is_null() {
-            let why = isocast.proto.text(err, "message", "failed").replace("$method: ", "")
-            m.note = if method == "stream_start" { "Can't start canvas stream: $why" } else { "Can't stop canvas stream: $why" }
-        } else if method == "stream_start" {
-            let notes = isocast.proto.strings(isocast.proto.get(isocast.proto.get(v, "result"), "notes"))
-            if !notes.is_empty() { m.note = notes[0].clone() }
+            let missing = (isocast.proto.get(err, "code").as_i64() ?? 0) == isocast.proto.METHOD_NOT_FOUND
+            board_rpc_failed(mut m, method, err, missing, false)
         }
         ask(mut m, mut out, "status")
         return true
@@ -438,7 +435,8 @@ priv fn stage_monitor_well(m: Model, mut v: ui.View<Msg>, p: Pal, d: Dock, w: f3
             let preview = d is .Preview
             // On the Linux image host (or RPC fallback), draw the live uploaded image at the
             // same panned 100% / extra-canvas placement, clipped to this well.
-            if (preview || !m.covered) && frame_slot_image(m, slot) is .Some((img, iw, ih)) {
+            let live_img = if m.mode is .Live && m.remote_engine { far_slot_image(m, d) } else { frame_slot_image(m, slot) }
+            if (preview || !m.covered) && live_img is .Some((img, iw, ih)) {
                 let fit_k = std.num.min(w / pw, h / ph)
                 let bg = v.style(ui.Style { bg: .Some(rgb(0x000000u32)), clip_children: true })
                 if fit_k >= 1.0 {
@@ -466,7 +464,8 @@ priv fn stage_monitor_well(m: Model, mut v: ui.View<Msg>, p: Pal, d: Dock, w: f3
             // Keep the fallback or covered slate inside the visible region so panning never slices it.
             let st = v.style(ui.Style { clip_children: true })
             put_at(mut v, "frame", vx, vy, vw, vh, st) { mut v =>
-                slot_picture(m, mut v, slot, preview, vw, vh)
+                if m.mode is .Live && m.remote_engine { far_monitor(m, mut v, d, vw, vh) }
+                else { slot_picture(m, mut v, slot, preview, vw, vh) }
             }
             return
         }
@@ -695,7 +694,7 @@ test "extra-canvas layout edits stay off main, cancel cleanly, and route feeds" 
     assert call_of(sc, "stream_start") && m.stagex.stream_busy
     let sid = m.stagex.stream_id
     let _ = update(mut m, .Reply("{\"id\":$sid,\"error\":{\"code\":-32000,\"message\":\"stream_start: no key\"}}"))
-    assert !m.stagex.stream_busy && m.stream is .Live && m.note.contains("no key")
+    assert !m.stagex.stream_busy && m.stream is .Live && board_alert_line(m) is .Some(al) && al.text.contains("add a stream key")
     // Custom canvas edit and reset in demo mode.
     let d = staged(false)
     apply_show(mut d, isocast.proto.setup_patch(d.raw, jo([("canvases", ja([jo([("id", js("square")), ("width", jn(1000u64)), ("height", jn(1000u64))])]))])))
@@ -1013,4 +1012,45 @@ test "application source uses display fallback and re-measures on live capture s
     apply_status(mut m, isocast.proto.parse_json(r#"{"engine":{"sources":[{"source":"app1","state":"running","width":1280,"height":720}]}}"#)?)
     assert stage_source_size(m, "app1") == .Some((1280.0, 720.0))
     assert m.held() is .Some(h1) && h1.on.at == Area { x: 10.0, y: 20.0, w: 1280.0, h: 720.0 }
+}
+
+test "itemui: scale_filter, duration_ms >= 1, CSS layout refuses rect, and duplicate/group keep fit" {
+    let m = demo()
+    // 1. scale_filter sets non-default and clears back to null on bilinear.
+    let _ = update(mut m, .Form(.Put { to: "stagex:scale_filter:camera", value: js("lanczos") }))
+    assert isocast.proto.text(stage_item_at(m, "camera"), "scale_filter", "") == "lanczos"
+    assert (choices(m, "stagex:scale_filter:camera").find { c => c.on }) is .Some(ch) && ch.label == "Lanczos"
+    let _ = update(mut m, .Form(.Put { to: "stagex:scale_filter:camera", value: js("bilinear") }))
+    assert isocast.proto.get(stage_item_at(m, "camera"), "scale_filter").is_null()
+
+    // 2. show_transition duration_ms clamps to >= 1 ms.
+    let _ = update(mut m, .Form(.Put { to: "stagex:show:camera", value: jo([("kind", js("fade"))]) }))
+    let _ = update(mut m, .Form(.Put { to: "stagex:show-ms:camera", value: jn(0i64) }))
+    assert isocast.proto.number(isocast.proto.get(stage_item_at(m, "camera"), "show_transition"), "duration_ms", 0) == 1
+
+    // 3. CSS layout item never gets a rect added by stage or props edits.
+    let raw = isocast.proto.parse_json(r##"{"version":1,"name":"S","canvas":{"width":1920,"height":1080,"fps":30},"recording":{"folder":"/tmp/x","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"bg","kind":"color","color":"#112233"},{"id":"cam","kind":"color","color":"#445566"}],"scenes":[{"id":"a","name":"A","items":[{"source":"bg","layout":{"position":"absolute","left":0,"top":0,"width":1920,"height":1080}},{"source":"cam","rect":{"x":10,"y":20,"width":300,"height":200}}]}]}"##)?
+    let lm = demo()
+    apply_show(mut lm, raw)
+    lm.program = "a"
+    lm.preview = ""
+    let out: Vec<Cmd> = []
+    assert stage_item_at(lm, "bg").is_object()
+    assert stage_item_rect(stage_item_at(lm, "bg"), 1920.0, 1080.0).is_none()
+    assert !stage_edit_item(mut lm, mut out, "bg", jo([("rect", rect_of(0.0, 0.0, 100.0, 100.0))]), "Move")
+    props_edit_item(mut lm, mut out, "bg", jo([("rect", rect_of(0.0, 0.0, 100.0, 100.0))]))
+    assert isocast.proto.get(stage_item_at(lm, "bg"), "rect").is_null()
+    assert isocast.proto.validate(isocast.proto.from_setup(lm.raw)?).is_empty()
+
+    // 4. Duplicating and grouping a legacy-fit (null -> stretch) item pins fit="stretch".
+    let before = isocast.proto.from_setup(lm.raw)?
+    assert stage_item_duplicate(mut lm, mut out, "cam")
+    let dup_it = stage_item_at(lm, lm.stagex.sel)
+    assert isocast.proto.text(dup_it, "fit", "") == "stretch"
+    let normed = isocast.proto.normalize_apply_fits(before, lm.raw, true)
+    let nitems = isocast.proto.items(isocast.proto.get(isocast.proto.items(isocast.proto.get(normed, "scenes"))[0], "items"))
+    assert isocast.proto.text(nitems[2], "fit", "") == "stretch"
+    props_group_item(mut lm, mut out, "cam")
+    let grp_kids = rows_of(stage_item_at(lm, "group"), "children")
+    assert grp_kids.len() == 1 && isocast.proto.text(grp_kids[0], "fit", "") == "stretch"
 }

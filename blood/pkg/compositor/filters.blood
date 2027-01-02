@@ -68,9 +68,15 @@ pub struct PassBinding {
     pub aux_height: u32 = 0,
     pub delay_id: u64 = 0,
     pub delay_ms: u32 = 0,
+    pub history_frames: u32 = 0,
+    pub temporal_item_id: u64 = 0,
+    pub temporal_feed_id: u64 = 0,
+    pub temporal_freeze: bool = false,
+    pub temporal_record_only: bool = false,
+    pub temporal_speed: f32 = 1.0,
 }
 
-@derive(Copy)
+@derive(Copy, std.Eq)
 pub enum Resample { Point, Bilinear, Bicubic, Lanczos, Area }
 
 // head: opcode, input width and height in pixels, sampler mode.
@@ -255,11 +261,44 @@ pub fn Layer.add_lut(mut l: Layer, size: [u32; 2], lut: LutParams, token: frame.
     })
 }
 
+priv fn temporal_pass(size: [u32; 2], delay_ms: u32, history_frames: u32,
+    speed: f32, tag: f32) -> FilterPass {
+    let ms = std.num.min(delay_ms, MAX_TEMPORAL_DELAY_MS)
+    let cap = std.num.clamp(history_frames, 1, MAX_TEMPORAL_HISTORY)
+    let spd = bounded(speed, 0.0, 2.0, 1.0)
+    FilterPass { head: pass_head(13.0, size, 1.0), a: [ms.to_f32(), cap.to_f32(), spd, tag] }
+}
+
 pub fn Layer.add_render_delay(mut l: Layer, size: [u32; 2], delay_ms: u32, delay_id: u64) {
     let idx = l.passes.len().to_u32()
     let ms = std.num.clamp(delay_ms, 1, 500)
     l.passes.push(FilterPass.render_delay(size, ms))
     l.pass_bindings.push(PassBinding { pass_index: idx, delay_id, delay_ms: ms })
+}
+
+pub fn Layer.add_temporal(mut l: Layer, size: [u32; 2], ring_id: u64, history_frames: u32,
+    feed_id: u64, item_id: u64, delay_ms: u32, freeze: bool, speed: f32) {
+    let idx = l.passes.len().to_u32()
+    let ms = std.num.min(delay_ms, MAX_TEMPORAL_DELAY_MS)
+    let cap = std.num.clamp(history_frames, 1, MAX_TEMPORAL_HISTORY)
+    let spd = bounded(speed, 0.0, 2.0, 1.0)
+    let tag = if freeze { 1.0f32 } else { 0.0f32 }
+    l.passes.push(temporal_pass(size, ms, cap, spd, tag))
+    l.pass_bindings.push(PassBinding {
+        pass_index: idx, delay_id: ring_id, delay_ms: ms, history_frames: cap,
+        temporal_item_id: item_id, temporal_feed_id: feed_id,
+        temporal_freeze: freeze, temporal_record_only: false, temporal_speed: spd,
+    })
+}
+
+pub fn Layer.add_temporal_record(mut l: Layer, size: [u32; 2], ring_id: u64, history_frames: u32) {
+    let idx = l.passes.len().to_u32()
+    let cap = std.num.clamp(history_frames, 1, MAX_TEMPORAL_HISTORY)
+    l.passes.push(temporal_pass(size, 0, cap, 1.0, 2.0f32))
+    l.pass_bindings.push(PassBinding {
+        pass_index: idx, delay_id: ring_id, delay_ms: 0, history_frames: cap,
+        temporal_record_only: true, temporal_speed: 1.0,
+    })
 }
 
 /// Extract a single matte channel (0 luminance, 1 alpha, 2 red, 3 green, 4 blue),
@@ -467,7 +506,16 @@ priv fn valid_pass(p: FilterPass) -> bool {
         return p.b[0] < p.c[0] && p.b[1] < p.c[1] && p.b[2] < p.c[2]
     }
     if op == 13.0 {
-        return mode == 0.0 && p.a[0] >= 1.0 && p.a[0] <= 500.0 && p.a[0] == p.a[0].floor()
+        if mode == 0.0 {
+            return p.a[0] >= 1.0 && p.a[0] <= 500.0 && p.a[0] == p.a[0].floor()
+        }
+        if mode == 1.0 {
+            return p.a[0] >= 0.0 && p.a[0] <= MAX_TEMPORAL_DELAY_MS.to_f32() && p.a[0] == p.a[0].floor() &&
+                p.a[1] >= 1.0 && p.a[1] <= MAX_TEMPORAL_HISTORY.to_f32() && p.a[1] == p.a[1].floor() &&
+                p.a[2] >= 0.0 && p.a[2] <= 2.0 &&
+                (p.a[3] == 0.0 || p.a[3] == 1.0 || p.a[3] == 2.0)
+        }
+        return false
     }
     if op == 14.0 {
         return mode == 0.0 && p.a[0] >= 0.0 && p.a[0] <= 4.0 && p.a[0] == p.a[0].floor() &&
@@ -505,7 +553,15 @@ priv fn valid_chain(passes: Vec<FilterPass>, bindings: Vec<PassBinding>, has_mas
             if b.aux_token == 0 || b.aux_width.to_f32() != pass.d[0] || b.aux_height.to_f32() != pass.d[1] { return false }
         } else if op == 13.0 {
             let .Some(b) = find_binding(bindings, i.to_u32()) else { return false }
-            if b.delay_id == 0 || b.delay_ms == 0 || b.delay_ms > 500 { return false }
+            if b.delay_id == 0 { return false }
+            if pass.head[3] == 0.0 {
+                if b.history_frames != 0 || b.delay_ms == 0 || b.delay_ms > 500 { return false }
+            } else {
+                if b.history_frames == 0 || b.history_frames > MAX_TEMPORAL_HISTORY { return false }
+                if b.delay_ms > MAX_TEMPORAL_DELAY_MS { return false }
+                if !b.temporal_speed.is_finite() || b.temporal_speed < 0.0 || b.temporal_speed > 2.0 { return false }
+                if !b.temporal_record_only && b.temporal_item_id == 0 { return false }
+            }
         } else if op == 15.0 && pass.c[2] < 0.5 {
             let .Some(b) = find_binding(bindings, i.to_u32()) else { return false }
             if b.aux_token == 0 || b.aux_width.to_f32() != pass.c[0] || b.aux_height.to_f32() != pass.c[1] { return false }
@@ -591,6 +647,12 @@ priv fn schedule_filters(layers: Vec<PlannedLayer>) -> (Vec<CanvasPass>, Vec<Del
                         delay_ms: b.delay_ms,
                         width: size[0],
                         height: size[1],
+                        history_frames: b.history_frames,
+                        item_id: b.temporal_item_id,
+                        feed_id: b.temporal_feed_id,
+                        freeze: b.temporal_freeze,
+                        record_only: b.temporal_record_only,
+                        speed: b.temporal_speed,
                     })
                 }
             }

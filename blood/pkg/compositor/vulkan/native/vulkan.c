@@ -17,7 +17,7 @@
 
 /* Flat C ABI. No pointers into a Blood call survive submission. */
 enum { INVALID = -1, DISABLED = -2, SHADER = -3, STALE = -4, FAULT = -5, FORMAT = -6 };
-enum { ENGINES = 16, DEPTH = 16, PAGE_DRAWS = 256, LAYERS = 2048, OUTPUTS = 32, MAX_AUX_SURFACES = 512, MAX_DELAY_SLOTS = 512, CACHE_LIMIT = 64 << 20 };
+enum { ENGINES = 16, DEPTH = 16, PAGE_DRAWS = 256, LAYERS = 2048, OUTPUTS = 32, MAX_AUX_SURFACES = 512, MAX_DELAY_SLOTS = 1280, CACHE_LIMIT = 64 << 20 };
 enum { STILLS = 128, STILL_LIMIT = 512 << 20 };
 enum { BGRA = 0, HALF = 2, NV12 = 3, P010 = 4 };
 /* Blood schedules all dependencies and lifetimes. A pass owns exactly
@@ -221,7 +221,11 @@ typedef struct {
     VkCommandPool commands;
     VkDescriptorSetLayout sets[2];
     VkPipelineLayout layouts[2];
-    VkPipeline blends[7], pack;
+    VkShaderModule vert, frag;
+    VkPipelineCache cache;
+    bool cache_dirty;
+    char cache_path[PATH_MAX];
+    VkPipeline blends[2][7], pack;
     VkSampler sampler;
     Buffer dummy;
     Canvas filters[3], blank, delays[MAX_DELAY_SLOTS];
@@ -510,17 +514,19 @@ static int pipeline_layout(Engine *e, unsigned pack) {
     return vkCreatePipelineLayout(e->device, &ci, NULL, &e->layouts[pack]) ? FAULT : 0;
 }
 
-static int pipelines(Engine *e, VkShaderModule *modules, VkPipelineCache cache) {
-    if (pipeline_layout(e, 0) || pipeline_layout(e, 1)) return FAULT;
-    VkPipelineShaderStageCreateInfo stages[3] = {0};
-    for (unsigned i = 0; i < 3; ++i) {
-        stages[i] = (VkPipelineShaderStageCreateInfo){ .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-            .stage = i == 0 ? VK_SHADER_STAGE_VERTEX_BIT : i == 1 ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_COMPUTE_BIT,
-            .module = modules[i], .pName = "main" };
-    }
-    VkComputePipelineCreateInfo compute = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-        .layout = e->layouts[1], .stage = stages[2] };
-    if (vkCreateComputePipelines(e->device, cache, 1, &compute, NULL, &e->pack)) return FAULT;
+static int ensure_blend(Engine *e, unsigned i, uint32_t resample) {
+    if (i >= 7 || resample > 1u) return FAULT;
+    if (e->blends[resample][i]) return 0;
+    VkSpecializationMapEntry spec_entry = { .constantID = 0, .offset = 0, .size = sizeof(resample) };
+    VkSpecializationInfo spec = { .mapEntryCount = 1, .pMapEntries = &spec_entry,
+        .dataSize = sizeof(resample), .pData = &resample };
+    VkPipelineShaderStageCreateInfo stages[2] = {
+        { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+          .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = e->vert, .pName = "main" },
+        { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+          .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = e->frag, .pName = "main",
+          .pSpecializationInfo = &spec },
+    };
     VkFormat format = VK_FORMAT_R16G16B16A16_SFLOAT;
     VkPipelineRenderingCreateInfo rendering = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
         .colorAttachmentCount = 1, .pColorAttachmentFormats = &format };
@@ -536,54 +542,65 @@ static int pipelines(Engine *e, VkShaderModule *modules, VkPipelineCache cache) 
     VkDynamicState dynamic[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
     VkPipelineDynamicStateCreateInfo dyn = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
         .dynamicStateCount = 2, .pDynamicStates = dynamic };
+    /* Blend.code: normal, additive, multiply, subtract, screen, lighten, darken. */
+    bool keep = i == 2 || i == 3 || i == 6;
     VkPipelineColorBlendAttachmentState att = { .blendEnable = VK_TRUE, .colorWriteMask = 15,
-        .alphaBlendOp = VK_BLEND_OP_ADD };
+        .alphaBlendOp = VK_BLEND_OP_ADD,
+        .srcAlphaBlendFactor = keep ? VK_BLEND_FACTOR_ZERO : VK_BLEND_FACTOR_ONE,
+        .dstAlphaBlendFactor = keep ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+        .colorBlendOp = VK_BLEND_OP_ADD,
+        .srcColorBlendFactor = VK_BLEND_FACTOR_ONE,
+        .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA };
+    switch (i) {
+        case 1: att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE; break;
+        case 2: att.srcColorBlendFactor = VK_BLEND_FACTOR_DST_COLOR; break;
+        case 3:
+            att.colorBlendOp = VK_BLEND_OP_REVERSE_SUBTRACT;
+            att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            break;
+        case 4:
+            att.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
+            break;
+        case 5:
+        case 6:
+            att.colorBlendOp = i == 5 ? VK_BLEND_OP_MAX : VK_BLEND_OP_MIN;
+            att.srcColorBlendFactor = att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            break;
+    }
     VkPipelineColorBlendStateCreateInfo blend = { .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
         .attachmentCount = 1, .pAttachments = &att };
     VkGraphicsPipelineCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
         .pNext = &rendering, .stageCount = 2, .pStages = stages, .pVertexInputState = &vertex,
         .pInputAssemblyState = &assembly, .pViewportState = &viewport, .pRasterizationState = &raster,
         .pMultisampleState = &ms, .pColorBlendState = &blend, .pDynamicState = &dyn, .layout = e->layouts[0] };
-    for (unsigned i = 0; i < 7; ++i) {
-        /* Blend.code: normal, additive, multiply, subtract, screen, lighten, darken. */
-        bool keep = i == 2 || i == 3 || i == 6;
-        att.srcAlphaBlendFactor = keep ? VK_BLEND_FACTOR_ZERO : VK_BLEND_FACTOR_ONE;
-        att.dstAlphaBlendFactor = keep ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-        att.colorBlendOp = VK_BLEND_OP_ADD;
-        att.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
-        att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-        switch (i) {
-            case 1: att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE; break;
-            case 2: att.srcColorBlendFactor = VK_BLEND_FACTOR_DST_COLOR; break;
-            case 3:
-                att.colorBlendOp = VK_BLEND_OP_REVERSE_SUBTRACT;
-                att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
-                break;
-            case 4:
-                att.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
-                att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
-                break;
-            case 5:
-            case 6:
-                att.colorBlendOp = i == 5 ? VK_BLEND_OP_MAX : VK_BLEND_OP_MIN;
-                att.srcColorBlendFactor = att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
-                break;
-        }
-        if (vkCreateGraphicsPipelines(e->device, cache, 1, &ci, NULL, &e->blends[i])) return FAULT;
-    }
+    if (vkCreateGraphicsPipelines(e->device, e->cache, 1, &ci, NULL, &e->blends[resample][i])) return FAULT;
+    e->cache_dirty = true;
     return 0;
 }
 
 static int build(Engine *e, const char *dir, const char *path) {
-    static const char *names[] = { "/layer.vert.spv", "/layer.frag.spv", "/pack.comp.spv" };
-    VkShaderModule modules[3] = {0};
-    VkPipelineCache cache = VK_NULL_HANDLE;
-    int rc = cache_open(e, path, &cache);
-    for (unsigned i = 0; !rc && i < 3; ++i) rc = shader(e, dir, names[i], &modules[i]);
-    if (!rc) rc = pipelines(e, modules, cache);
-    if (!rc) cache_save(e, path, cache);
-    for (unsigned i = 0; i < 3; ++i) vkDestroyShaderModule(e->device, modules[i], NULL);
-    vkDestroyPipelineCache(e->device, cache, NULL);
+    VkShaderModule comp = VK_NULL_HANDLE;
+    strcpy(e->cache_path, path);
+    int rc = cache_open(e, path, &e->cache);
+    if (!rc) rc = shader(e, dir, "/layer.vert.spv", &e->vert);
+    if (!rc) rc = shader(e, dir, "/layer.frag.spv", &e->frag);
+    if (!rc) rc = shader(e, dir, "/pack.comp.spv", &comp);
+    if (!rc && (pipeline_layout(e, 0) || pipeline_layout(e, 1))) rc = FAULT;
+    if (!rc) {
+        VkPipelineShaderStageCreateInfo stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = comp, .pName = "main" };
+        VkComputePipelineCreateInfo compute = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            .layout = e->layouts[1], .stage = stage };
+        if (vkCreateComputePipelines(e->device, e->cache, 1, &compute, NULL, &e->pack)) rc = FAULT;
+    }
+    /* Compile only the normal blend pipeline eagerly; software drivers such
+     * as lavapipe re-lower layer.frag per blend pipeline (~167 ms each, ~1.2 s
+     * for all 7). Keeping one full normal pipeline lets the engine's blank
+     * warm-up draw JIT it before recording starts; blends 1..6 build on use. */
+    if (!rc) rc = ensure_blend(e, 0, 0u);
+    if (!rc) { cache_save(e, e->cache_path, e->cache); e->cache_dirty = false; }
+    vkDestroyShaderModule(e->device, comp, NULL);
     return rc;
 }
 
@@ -1221,7 +1238,9 @@ static int draw(Engine *e, Frame *f, Draw *d, const LayerEffects *fx, unsigned b
     if (d->flags & (63u | 128u | 512u | 1024u | 2048u | 4096u))
         ((LayerEffects *)f->page->effects.host)[d->fx_index] = *fx;
     if (bind_set(e, f, src, 0, input, base)) return FAULT;
-    vkCmdBindPipeline(f->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, e->blends[blend]);
+    uint32_t resample = ((d->flags & 4096u) == 0u && ((d->flags >> 14u) & 7u) != 0u) ? 1u : 0u;
+    if (ensure_blend(e, blend, resample)) return FAULT;
+    vkCmdBindPipeline(f->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, e->blends[resample][blend]);
     vkCmdPushConstants(f->cmd, e->layouts[0], DRAW_STAGES, 0, sizeof(*d), d);
     vkCmdDraw(f->cmd, 4, 1, 0, 0);
     return 0;
@@ -1299,6 +1318,10 @@ static int compose(Engine *e, Frame *f, const Header *h, const Layer *layers, si
                                VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                target->canvas, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, p->width, p->height);
+                } else if (p->op[0][3] == 1.0f && p->op[1][3] != 2.0f) {
+                    /* Active temporal item with no buffered frame: clear transparent, never leak live. */
+                    begin_canvas(f, target, p->width, p->height, NULL, false);
+                    end_canvas(f, target, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
                 } else {
                     delay_blit(f, input->canvas, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
@@ -1605,7 +1628,12 @@ static void destroy(Engine *e) {
         buffer_drop(e, &e->dummy);
         vkDestroySampler(e->device, e->sampler, NULL);
         vkDestroyPipeline(e->device, e->pack, NULL);
-        for (unsigned i = 0; i < 7; ++i) vkDestroyPipeline(e->device, e->blends[i], NULL);
+        if (e->cache && e->cache_dirty) cache_save(e, e->cache_path, e->cache);
+        for (unsigned r = 0; r < 2; ++r)
+            for (unsigned i = 0; i < 7; ++i) vkDestroyPipeline(e->device, e->blends[r][i], NULL);
+        vkDestroyShaderModule(e->device, e->vert, NULL);
+        vkDestroyShaderModule(e->device, e->frag, NULL);
+        vkDestroyPipelineCache(e->device, e->cache, NULL);
         for (unsigned i = 0; i < 2; ++i) {
             vkDestroyPipelineLayout(e->device, e->layouts[i], NULL);
             vkDestroyDescriptorSetLayout(e->device, e->sets[i], NULL);

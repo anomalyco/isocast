@@ -327,17 +327,14 @@ priv fn resolve_doc_transitions(
 }
 
 priv fn effective_switch_transition(s: Server, req: isocast.proto.Request) -> std.json.Value {
-    let explicit = isocast.proto.get(req.params, "transition")
-    if explicit.is_object() { return explicit }
-    let target = if req.method == "take" { s.ctl.preview.clone() } else { isocast.proto.text(req.params, "scene", "") }
-    let transition = s.ctl.setup.transition.clone()
-    for sc in isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "scenes")) {
-        if isocast.proto.text(sc, "id", "") != target { continue }
-        if (try sc.get("transition")) is .Ok(v) { transition = v.clone() }
-        let overrides = isocast.proto.get(sc, "transition_from")
-        if (try overrides.get(s.ctl.scene)) is .Ok(v) { transition = v.clone() }
+    let canvas = isocast.proto.text(req.params, "canvas", "main")
+    let target = if req.method == "take" {
+        isocast.control.canvas_preview_of(s.ctl, canvas)
+    } else {
+        isocast.proto.text(req.params, "scene", "")
     }
-    transition
+    let from = isocast.control.canvas_scene_of(s.ctl, canvas)
+    isocast.control.resolve_scene_transition(s.ctl.setup, from, target, isocast.proto.get(req.params, "transition"))
 }
 
 // Authorize and (for local person only) resolve once any per-call transition
@@ -374,7 +371,13 @@ priv fn prepare_switch_transition(
         }
     }
     let canvas = isocast.proto.text(req.params, "canvas", "main")
-    if canvas != "main" { return }
+    if canvas != "main" {
+        // Let handle_rpc report missing/linked canvas or empty preview before checking a resolved stinger.
+        if (try isocast.control.check_independent_canvas(s.ctl.setup, canvas, "switch scenes on")).is_err() { return }
+        let target = if req.method == "take" { isocast.control.canvas_preview_of(s.ctl, canvas) }
+            else { isocast.proto.text(req.params, "scene", "") }
+        if target.is_empty() || !(s.ctl.setup.scenes.any { sc => sc.id == target }) { return }
+    }
     let eff = effective_switch_transition(s, req)
     if eff.is_object() && isocast.proto.text(eff, "kind", "") == "stinger" {
         let raw = isocast.proto.text(eff, "file", "")
@@ -382,7 +385,7 @@ priv fn prepare_switch_transition(
         if path.is_empty() {
             fail isocast.proto.invalid("transition.file: expected a supported local stinger video")
         }
-        if s.stinger_probed.get_cloned(path) == .Some(-1i64) {
+        if !s.ctl.cover.on && s.stinger_probed.get_cloned(path) == .Some(-1i64) {
             fail isocast.proto.invalid("transition.file: stinger video cannot be read")
         }
     }
@@ -855,6 +858,7 @@ priv struct TransitionWipe {
     failed: bool = false,
     in_flight: bool = false,
     bound: bool = false,
+    bound_token: Option<frame.Token> = .None,
     last_used: u64 = 0,
 }
 
@@ -870,7 +874,8 @@ priv struct TransitionState {
     probed_began: i64 = 0,
     probed_dur_ticks: i64 = 0,
 
-    // Offscreen canvas bank (19150, 3 slots: before / after / scratch).
+    // Offscreen canvas bank (19150 for main, 19151..19158 for extra canvases; 3 slots: before / after / scratch).
+    canvas_bank: u16 = TRANSITION_CANVAS_BANK,
     canvases_allocated: bool = false,
     canvas_w: u32 = 0,
     canvas_h: u32 = 0,
@@ -905,6 +910,10 @@ priv struct TransitionState {
     active_stinger_audio: bool = false,
     active_stinger_path: str = "",
     active_wipe_path: str = "",
+    // Paths already bound or requested by extra canvases on the current tick;
+    // populated only during decode_extra_transition_media to block eviction.
+    pinned_stingers: Vec<str> = [],
+    pinned_wipes: Vec<str> = [],
 }
 
 priv fn effective_transition_duration(st: TransitionState, d: Demand) -> i64 {
@@ -925,7 +934,7 @@ priv fn free_transition_canvases(mut st: TransitionState) needs { Surfaces } {
             if st.after_desc is .Some(a) { Surfaces.deactivate(a.token) ?? () }
             st.active_after = false
         }
-        Surfaces.free_bank(TRANSITION_CANVAS_BANK) ?? ()
+        Surfaces.free_bank(st.canvas_bank) ?? ()
         st.canvases_allocated = false
         st.canvas_w = 0
         st.canvas_h = 0
@@ -963,6 +972,7 @@ priv fn drop_wipe_slot(mut w: TransitionWipe, idx: u64) needs { Host } {
         let _ = Host.still_bind((TRANSITION_STILL_BASE + idx.to_u32()), 0u64, 0u64, mut dw, mut dh)
         w.bound = false
     }
+    w.bound_token = .None
     if w.still_id != 0 {
         Host.still_drop(w.still_id)
         w.still_id = 0
@@ -1132,16 +1142,17 @@ priv fn open_transition_stinger(mut st: TransitionState, path: str, allow_evict:
     }
     if pick.is_none() {
         if !allow_evict { return .None }
-        let best = 0u64
+        let best: Option<u64> = .None
         let best_ts = std.u64.MAX
         for i in 0..st.stingers.len() {
             if st.stingers[i].path == st.active_stinger_path && !st.active_stinger_path.is_empty() { continue }
+            if st.pinned_stingers.contains(st.stingers[i].path) { continue }
             if st.stingers[i].last_used < best_ts {
                 best_ts = st.stingers[i].last_used
-                best = i
+                best = .Some(i)
             }
         }
-        pick = .Some(best)
+        pick = best
     }
     let .Some(slot) = pick else { return .None }
     if st.stingers[slot].bound is .Some(tok) {
@@ -1265,16 +1276,17 @@ priv fn request_transition_wipe(mut st: TransitionState, b: Bridge, path: str, a
     }
     if pick.is_none() {
         if !allow_evict { return .None }
-        let best = 0u64
+        let best: Option<u64> = .None
         let best_ts = std.u64.MAX
         for i in 0..st.wipes.len() {
             if st.wipes[i].path == st.active_wipe_path && !st.active_wipe_path.is_empty() { continue }
+            if st.pinned_wipes.contains(st.wipes[i].path) { continue }
             if st.wipes[i].last_used < best_ts {
                 best_ts = st.wipes[i].last_used
-                best = i
+                best = .Some(i)
             }
         }
-        pick = .Some(best)
+        pick = best
     }
     let .Some(slot) = pick else { return .None }
     drop_wipe_slot(mut st.wipes[slot], slot)
@@ -1432,6 +1444,7 @@ priv fn decode_transition_wipe(
         return .None
     }
     st.wipes[idx].bound = true
+    st.wipes[idx].bound_token = .Some(token)
     st.active_wipe_path = path.clone()
     .Some(frame.SurfaceDesc {
         width: w, height: h, format: .Bgra8, color: frame.ColorInfo.bt709(),
@@ -1592,7 +1605,7 @@ priv fn ensure_transition_canvases(mut st: TransitionState, w: u32, h: u32, fmt:
     }
     free_transition_canvases(mut st)
     let color = frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() }
-    if (try Surfaces.alloc_bank(TRANSITION_CANVAS_BANK, 3, w, h, fmt, color)).is_err() {
+    if (try Surfaces.alloc_bank(st.canvas_bank, 3, w, h, fmt, color)).is_err() {
         return false
     }
     st.canvases_allocated = true
@@ -1602,16 +1615,21 @@ priv fn ensure_transition_canvases(mut st: TransitionState, w: u32, h: u32, fmt:
     true
 }
 
-priv fn next_canvas_token(slot: u16, prev: Option<frame.SurfaceDesc>, mut active: bool)
+priv fn next_canvas_token_in(bank: u16, slot: u16, prev: Option<frame.SurfaceDesc>, mut active: bool)
     -> Option<frame.Token> needs { Surfaces } {
     if active {
         if prev is .Some(d) { Surfaces.deactivate(d.token) ?? () }
         active = false
     }
-    let tok = frame.Token.new(TRANSITION_CANVAS_BANK, slot, next_monotonic_gen())
+    let tok = frame.Token.new(bank, slot, next_monotonic_gen())
     if (try Surfaces.activate(tok)).is_err() { return .None }
     active = true
     .Some(tok)
+}
+
+priv fn next_canvas_token(slot: u16, prev: Option<frame.SurfaceDesc>, mut active: bool)
+    -> Option<frame.Token> needs { Surfaces } {
+    next_canvas_token_in(TRANSITION_CANVAS_BANK, slot, prev, mut active)
 }
 
 priv fn render_offscreen(
@@ -2146,6 +2164,8 @@ priv fn program_frame(
             for id in ds { if !merged_delays.contains(id) { merged_delays.push(id) } }
         }
         before_scene.active_delays = .None
+        before_scene.prune_temporal_feed = 0
+        before_scene.active_temporal_feeds = .None
         let .Some(btok) = next_canvas_token(st.slot_before, st.before_desc.clone(), mut st.active_before) else {
             return compose_resolved(mut gpu, caps, mut off, mut lcache, lctx, setup, d, index, view,
                 live, clips, text, mut screen, .Report, true, .Live, max_layers)
@@ -2165,6 +2185,8 @@ priv fn program_frame(
         for id in ds { if !merged_delays.contains(id) { merged_delays.push(id) } }
     }
     after_scene.active_delays = .None
+    after_scene.prune_temporal_feed = 0
+    after_scene.active_temporal_feeds = .None
     let .Some(atok) = next_canvas_token(st.slot_after, st.after_desc.clone(), mut st.active_after) else {
         return after_scene
     }

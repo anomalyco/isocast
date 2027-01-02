@@ -1,6 +1,6 @@
 namespace isocastd_core
 
-priv struct Clip { image: bool = false, bank_pic: bool = false, text_layer: bool = false, holding_old: bool = false, path: str = "", media_key: str = "", need_audio: bool = false, opening: bool = false, late: bool = false, offline: bool = false, chat: bool = false, id: str, restart: bool, active: bool = false, start: u64 = 0, audio: bool, sound_only: bool, frame: Option<frame.SurfaceDesc> = .None, fade_frame: Option<frame.SurfaceDesc> = .None, fade_t: f32 = 0.0, filter_asset: Option<FilterAssetRef> = .None, native_slot: u32 = 0, media_slot: u32 = 65535, audio_rebind: bool = false, audio_handoff: bool = false, audio_clear_prev: bool = false, audio_began_override: Option<u64> = .None, audio_handoff_at: Option<u64> = .None, offline_code: u32 = 0, offline_retry_at: u64 = 0, playlist: Option<PlaylistState> = .None }
+priv struct Clip { image: bool = false, bank_pic: bool = false, inline_image: bool = false, text_layer: bool = false, holding_old: bool = false, path: str = "", media_key: str = "", need_audio: bool = false, opening: bool = false, late: bool = false, offline: bool = false, chat: bool = false, id: str, restart: bool, active: bool = false, start: u64 = 0, audio: bool, sound_only: bool, frame: Option<frame.SurfaceDesc> = .None, fade_frame: Option<frame.SurfaceDesc> = .None, fade_t: f32 = 0.0, filter_asset: Option<FilterAssetRef> = .None, native_slot: u32 = 0, media_slot: u32 = 65535, audio_rebind: bool = false, audio_handoff: bool = false, audio_clear_prev: bool = false, audio_began_override: Option<u64> = .None, audio_handoff_at: Option<u64> = .None, offline_code: u32 = 0, offline_retry_at: u64 = 0, playlist: Option<PlaylistState> = .None }
 
 priv fn clip_key(row: std.json.Value) -> std.json.Value {
     let id = isocast.proto.get(row, "id")
@@ -304,7 +304,7 @@ priv fn raw_layer_ctx(mut scene: compositor.Scene, setup: isocast.proto.Setup, s
         "ramp10" => compositor.Layer.ramp10(id, rect, z),
         "solid" | "color" => compositor.Layer.solid(id, solid(setup, src.id), rect, z),
         "chat" | "media" | "image" | "slideshow" | "text" => {
-            let .Some(i) = (clips.find_index { v => v.id == src.id }) else { return }
+            let .Some(i) = (clips.find_index { v => v.id == src.id && !v.inline_image }) else { return }
             let .Some(surface) = clips[i].frame else { return }
             compositor.Layer.surface(id, surface, rect, z)
         },
@@ -320,7 +320,7 @@ priv fn raw_layer_ctx(mut scene: compositor.Scene, setup: isocast.proto.Setup, s
     // Rust-matched TestPattern draws its bottom-quarter 100ms flash band directly.
     layer.marker = false
     if src.kind == "slideshow" {
-        if (clips.find_index { v => v.id == src.id }) is .Some(ci) && clips[ci].fade_frame is .Some(next_surf) && clips[ci].fade_t > 0.0 {
+        if (clips.find_index { v => v.id == src.id && !v.inline_image }) is .Some(ci) && clips[ci].fade_frame is .Some(next_surf) && clips[ci].fade_t > 0.0 {
             let t = clips[ci].fade_t.clamp(0.0, 1.0)
             let op = layer.opacity
             let denom = 1.0f32 - op * t
@@ -540,6 +540,7 @@ priv fn fit_picture(mut layer: compositor.Layer, item: isocast.proto.Item, src: 
     let (dst, crop) = fitted(item, picture_size(layer, src), layer.dst_rect, align) ?? { layer.visible = false; return }
     layer.dst_rect = dst
     layer.src_crop = crop
+    apply_item_scale_filter(mut layer, item, src)
 }
 
 priv fn transformed_box(item: isocast.proto.Item, box: compositor.Rect) -> compositor.Rect {
@@ -777,7 +778,7 @@ priv fn style_picture(mut layer: compositor.Layer, item: isocast.proto.Item, box
     }
     if layer.border is .None && layer.background is .None && layer.shadow is .None && layer.corner_radius == 0.0 && layer.corners is .None { return }
     if !layer.visible {
-        if layer.border is .None && layer.background is .None { return }
+        if !layer_has_box_style(layer) { return }
         layer.content = .Solid(compositor.Rgba.transparent())
         layer.passes.clear()
         layer.marker = false
@@ -984,16 +985,18 @@ priv fn draw_items(mut scene: compositor.Scene, setup: isocast.proto.Setup, item
                     view_time(setup, src.id, index, view, live), view, clips)
             } else if !item.text_key.is_empty() {
                 add_text_content_layer(mut scene, item, base, box, opacity, radius, transform, blend, spec, clips, limit)
+            } else if !item.image_key.is_empty() {
+                add_image_content_layer(mut scene, item, base, box, opacity, radius, transform, blend, spec, clips, limit)
             }
             // A missing picture or a fill-only item can still have style.
-            if scene.layers.len() == start && scene.layers.len() < limit && (!item.background.is_empty() || isocast.proto.get(item.style, "border").is_object()) {
+            if scene.layers.len() == start && scene.layers.len() < limit && item_has_box_style(item) {
                 let layer = compositor.Layer.solid(start+1, compositor.Rgba.transparent(), box, (start+1).to_i32())
                 layer.opacity = opacity
                 layer.corner_radius = radius
                 layer.blend = blend
                 style_picture(mut layer, item, box)
                 place_part(mut layer, box, angle, flip_x, flip_y)
-                if layer.border is .Some(_) || layer.background is .Some(_) { scene.layers.push(layer) }
+                if layer_has_box_style(layer) { scene.layers.push(layer) }
             }
         }
     }
@@ -1003,11 +1006,11 @@ priv fn extra_scene(setup: isocast.proto.Setup, selected: u64, canvas: isocast.p
     let scenes = setup.raw.get_view("scenes") ?? return .None
     let raw = scenes.at_view(selected) ?? return .None
     let layout = raw.get_view(canvas.id) ?? (raw.get_view("canvases") ?? return .None).get_view(canvas.id) ?? return .None
-    if !isocast.proto.get(layout, "items").is_array() { return .None }
+    if !layout.is_object() { return .None }
     .Some(isocast.proto.scene(layout, canvas))
 }
 
-priv struct View { slot: Option<u64> = .None, pattern_slot: Option<u64> = .None, filtered: Option<bool> = .None, starts: Vec<FirstDraw> = [], watch: u64 = 0, monitor: bool = false, width: u32, height: u32, source: str = "", canvas: str = "", stream: bool = false, time_ns: i64 = 0, still: bool = false }
+priv struct View { slot: Option<u64> = .None, pattern_slot: Option<u64> = .None, filtered: Option<bool> = .None, starts: Vec<FirstDraw> = [], watch: u64 = 0, monitor: bool = false, width: u32, height: u32, source: str = "", canvas: str = "", stream: bool = false, time_ns: i64 = 0, still: bool = false, temporal_feed: u64 = 0, no_temporal: bool = false }
 
 priv fn view_time(setup: isocast.proto.Setup, id: str, index: u64, view: View, live: Vec<LivePicture>) -> FilterTime {
     if view.slot is .Some(slot) { return filter_time(setup, id, slot, view.starts) }
@@ -1028,7 +1031,7 @@ priv fn compose_bounded(setup: isocast.proto.Setup, d: Demand, index: u64, view:
         let media = isocast.proto.cover_media(setup) ?? return black
         let safe: Vec<Clip> = []
         for id in media {
-            let i = clips.find_index { clip => clip.id == id && !clip.chat } ?? return black
+            let i = clips.find_index { clip => clip.id == id && !clip.chat && !clip.inline_image } ?? return black
             if clips[i].sound_only { continue }
             if clips[i].holding_old { return black }
             if !(clips[i].frame is .Some(surface) && surface.epoch == d.epoch) { return black }
@@ -1041,6 +1044,7 @@ priv fn compose_bounded(setup: isocast.proto.Setup, d: Demand, index: u64, view:
             }
         }
         if !cover_safe_text_clips(setup, clips, d.epoch, mut safe) { return black }
+        if !cover_safe_image_clips(setup, clips, d.epoch, mut safe) { return black }
         layout_scene(setup, d, index, view, [], safe, limit)
     } else {
         layout_scene(setup, d, index, view, live, clips, limit)
@@ -1052,7 +1056,7 @@ priv fn compose_bounded(setup: isocast.proto.Setup, d: Demand, index: u64, view:
 
 priv fn layout_scene(setup: isocast.proto.Setup, d: Demand, index: u64, view: View, live: Vec<LivePicture>,
     clips: Vec<Clip>, limit: u64) -> compositor.Scene {
-    let selected = if view.canvas == "vertical" { d.vertical } else { d.scene }
+    let selected = selected_canvas_scene(d, view.canvas)
     let iso = view.source
     let scene = compositor.Scene.new(view.width, view.height, d.epoch)
     if d.covered {
@@ -1275,7 +1279,7 @@ priv fn cut_x(mut layer: compositor.Layer, left: f32, right: f32) -> bool {
         }
     }
     // Only the styled bar remains. Keep its shadow and discard the source.
-    if layer.background is .None && layer.border is .None { return false }
+    if !layer_has_box_style(layer) { return false }
     layer.content = .Solid(compositor.Rgba.transparent())
     layer.src_crop = compositor.Rect.unit()
     layer.picture = .None
@@ -1374,7 +1378,7 @@ priv fn filter_drawn(setup: isocast.proto.Setup, d: Demand, src: isocast.proto.S
         let name = std.text.from_utf8_slice(camera.name[0..camera.len]) ?? ""
         if camera.view is .Canvas {
             for c in setup.canvases {
-                if c.id == name && layout_uses(setup, if name == "vertical" { d.vertical } else { d.scene }, c, src.id) { return true }
+                if c.id == name && layout_uses(setup, selected_canvas_scene(d, name), c, src.id) { return true }
             }
         } else {
             let at = if camera.view is .Preview { d.preview ?? d.scene }
@@ -1397,12 +1401,13 @@ priv fn filter_drawn(setup: isocast.proto.Setup, d: Demand, src: isocast.proto.S
     }
     for i in 0..setup.canvases.len() {
         let c = setup.canvases[i]
-        let selected = if c.id == "vertical" { d.vertical } else { d.scene }
+        let selected = selected_canvas_scene(d, c.id)
         if ((d.record && c.recording.is_object() && isocast.proto.flag(c.recording, "enabled", true)) ||
-            (d.portrait && c.id == "vertical")) && layout_uses(setup, selected, c, src.id) { return true }
+            (d.portrait && (c.id == "vertical" || (c.stream.is_object() && isocast.proto.flag(c.stream, "enabled", true))))) &&
+            layout_uses(setup, selected, c, src.id) { return true }
         for f in d.feeds {
             if f.owner == 0 || feed_canvas_index(setup, f) != .Some(i) || f.source.is_some() { continue }
-            let at_opt: Option<u64> = if f.preview { .Some((if c.id == "vertical" { d.vertical_preview } else { d.preview }) ?? selected) }
+            let at_opt: Option<u64> = if f.preview { .Some(selected_canvas_preview(d, c.id) ?? selected) }
                 else if f.scene.is_some() { feed_scene_index(setup, f) }
                 else { .Some(selected) }
             if at_opt is .Some(at) && layout_uses(setup, at, c, src.id) { return true }
@@ -1443,6 +1448,7 @@ priv fn scene_filter_drawn(setup: isocast.proto.Setup, d: Demand, scene_id: str)
     }
     let seen = std.BTreeSet.new<str>()
     if d.scene < setup.scenes.len() && scene_shown_in(setup, d.scene, scene_id, mut seen) { return true }
+    if extra_scene_filter_drawn(setup, d, scene_id) { return true }
     for m in d.monitors {
         if m.viewers != 0 && !m.program {
             if monitor_scene_index(setup, m) is .Some(ms) && ms < setup.scenes.len() {

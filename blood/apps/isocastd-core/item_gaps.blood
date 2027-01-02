@@ -1,0 +1,639 @@
+/// Remaining SceneItem parity helpers (P97):
+/// - `show_transition` / `hide_transition` tracking in `SceneMotion` (nested
+///   scenes, extra canvases, and `children`, matching Rust `start_item_changes`)
+/// - Shadow-only box-style predicates
+/// - Decoded picture sizes for CSS layout auto-sizing (with Cover isolation)
+/// - `follow_scene` audio visibility across `children` and nested scenes
+/// - In-place overwrite recheck for inline `content.kind = "image"` items
+namespace isocastd_core
+
+// --- Item 2: show_transition / hide_transition on SceneMotion ---
+
+@derive(Copy)
+priv struct ItemVisSpec {
+    duration_ns: i64,
+    ease: layout.Easing,
+    slide: [f32; 2] = [0.0; 2],
+}
+
+@derive(Copy)
+priv struct ActiveVisChange {
+    showing: bool,
+    began_ns: i64,
+    spec: ItemVisSpec,
+}
+
+priv fn parse_vis_spec(raw: std.json.Value, showing: bool) -> Option<ItemVisSpec> {
+    let spec = isocast.proto.get(raw, if showing { "show_transition" } else { "hide_transition" })
+    if !spec.is_object() { return .None }
+    let kind = isocast.proto.text(spec, "kind", "")
+    if kind != "fade" && kind != "slide" { return .None }
+    let ms = std.num.min(10000u64, isocast.proto.number(spec, "duration_ms", 300))
+    if ms == 0 { return .None }
+    let ease = easing(isocast.proto.get(spec, "easing"))
+    let slide = if kind == "slide" {
+        match isocast.proto.text(spec, "direction", "left") {
+            "right" => [1.0f32, 0.0f32],
+            "up" => [0.0f32, -1.0f32],
+            "down" => [0.0f32, 1.0f32],
+            _ => [-1.0f32, 0.0f32],
+        }
+    } else { [0.0f32, 0.0f32] }
+    .Some(ItemVisSpec { duration_ns: ms.to_i64() * NS_PER_MS, ease, slide })
+}
+
+/// Match Rust `Program::start_item_changes` (`crates/isocast-engine/src/record/program.rs:782`):
+/// retain still-present, unexpired transitions; start or clear a transition when
+/// an existing node's `own_visible` flips. Newly added and removed items do not
+/// trigger `show_transition` / `hide_transition` (that is `enter` / `exit`).
+priv fn sync_vis_transitions(
+    mut vis: std.BTreeMap<str, ActiveVisChange>,
+    old_tree: CompiledTree,
+    new_tree: CompiledTree,
+    at_ns: i64,
+    now_ns: i64,
+) {
+    let next = std.BTreeMap.new<str, ActiveVisChange>()
+    for (k, vc) in vis.entries_cloned() {
+        let elapsed = std.num.max(0i64, now_ns.saturating_sub(vc.began_ns))
+        if elapsed < vc.spec.duration_ns && new_tree.by_path.contains(k) {
+            next.insert(k.clone(), vc)
+        }
+    }
+    let age_ns = std.num.max(0i64, now_ns.saturating_sub(at_ns))
+    for nd in new_tree.nodes {
+        if nd.path.is_empty() { continue }
+        let .Some(oi) = old_tree.by_path.get_cloned(nd.path) else { continue }
+        if oi >= old_tree.nodes.len() { continue }
+        if old_tree.nodes[oi].own_visible == nd.own_visible { continue }
+        let spec_opt = if nd.own_visible { nd.show_tr } else { nd.hide_tr }
+        if spec_opt is .Some(spec) && age_ns < spec.duration_ns && next.len() < MAX_LAYOUT_NODES {
+            next.insert(nd.path.clone(), ActiveVisChange { showing: nd.own_visible, began_ns: at_ns, spec })
+        } else {
+            let _ = next.remove(nd.path)
+        }
+    }
+    vis = move next
+}
+
+/// Evaluate an active `show_transition` / `hide_transition` at `at_ns`,
+/// matching Rust `ItemTransition::look` (`transition.rs:419`). Returns `.None`
+/// once finished (caller removes it).
+priv fn eval_vis_look(vc: ActiveVisChange, at_ns: i64) -> Option<(f32, [f32; 2], bool)> {
+    if vc.spec.duration_ns <= 0 { return .None }
+    let elapsed = std.num.max(0i64, at_ns.saturating_sub(vc.began_ns))
+    if elapsed >= vc.spec.duration_ns { return .None }
+    let prog = std.num.clamp(elapsed.to_f64() / vc.spec.duration_ns.to_f64(), 0.0, 1.0).to_f32()
+    let t = if vc.showing { prog } else { 1.0f32 - prog }
+    let shown = std.num.clamp(vc.spec.ease.sample(t), 0.0, 1.0)
+    if vc.spec.slide[0] == 0.0 && vc.spec.slide[1] == 0.0 {
+        .Some((shown, [0.0f32, 0.0f32], shown > 0.0))
+    } else {
+        let out = 1.0f32 - shown
+        .Some((1.0f32, [vc.spec.slide[0] * out, vc.spec.slide[1] * out], true))
+    }
+}
+
+/// Prune expired entries and build an `ActiveLook` lookup for `evaluate_compiled_tree`.
+priv fn sample_vis_change(mut vis: std.BTreeMap<str, ActiveVisChange>, path: str, at_ns: i64) -> Option<ActiveLook> {
+    if vis.is_empty() || path.is_empty() { return .None }
+    let .Some(vc) = vis.get_cloned(path) else { return .None }
+    match eval_vis_look(vc, at_ns) {
+        .Some((op, shift, shown)) => .Some(ActiveLook { item_idx: 0, opacity_factor: op, shift, shown }),
+        .None => {
+            let _ = vis.remove(path)
+            .None
+        },
+    }
+}
+
+// --- Item 3: Shadow-only box-style predicates ---
+
+priv fn item_has_box_style(item: isocast.proto.Item) -> bool {
+    !item.background.is_empty() ||
+        isocast.proto.get(item.style, "border").is_object() ||
+        isocast.proto.get(item.style, "shadow").is_object()
+}
+
+priv fn layer_has_box_style(layer: compositor.Layer) -> bool {
+    layer.border is .Some(_) || layer.background is .Some(_) || layer.shadow is .Some(_)
+}
+
+// --- Item 4: Decoded picture sizes for CSS auto-sizing ---
+
+priv struct PicSizes {
+    src: std.BTreeMap<str, (u32, u32)> = std.BTreeMap.new<str, (u32, u32)>(),
+    inline: std.BTreeMap<str, (u32, u32)> = std.BTreeMap.new<str, (u32, u32)>(),
+    digest: u64 = 0,
+}
+
+priv fn fnv_mix_u64(h: u64, v: u64) -> u64 {
+    let acc = h
+    for i in 0u64..8u64 {
+        acc ^= (v >> (i * 8)) & 0xffu64
+        acc = acc.wrapping_mul(0x100000001b3u64)
+    }
+    acc
+}
+
+priv fn fnv_mix_str(h: u64, s: str) -> u64 {
+    let acc = fnv_mix_u64(h, s.len())
+    for i in 0..s.len() {
+        acc ^= s.byte(i).to_u64()
+        acc = acc.wrapping_mul(0x100000001b3u64)
+    }
+    acc
+}
+
+priv fn finish_pic_sizes(mut ps: PicSizes) {
+    if ps.src.is_empty() && ps.inline.is_empty() {
+        ps.digest = 0
+        return
+    }
+    let h = 0xcbf29ce484222325u64
+    for (k, (w, ht)) in ps.src.entries_cloned() {
+        h = fnv_mix_str(h, k)
+        h = fnv_mix_u64(h, (w.to_u64() << 32) | ht.to_u64())
+    }
+    h = fnv_mix_u64(h, 0xff00ff00u64)
+    for (k, (w, ht)) in ps.inline.entries_cloned() {
+        h = fnv_mix_str(h, k)
+        h = fnv_mix_u64(h, (w.to_u64() << 32) | ht.to_u64())
+    }
+    ps.digest = if h == 0 { 1u64 } else { h }
+}
+
+priv fn collect_pic_sizes(live: [LivePicture], clips: [Clip], epoch: u64) -> PicSizes {
+    let ps = PicSizes {}
+    for lp in live {
+        if !lp.id.is_empty() && lp.surface.epoch == epoch && lp.surface.width > 0 && lp.surface.height > 0 {
+            ps.src.insert(lp.id.clone(), (lp.surface.width, lp.surface.height))
+        }
+    }
+    for cl in clips {
+        if cl.offline || cl.chat || cl.text_layer || cl.filter_asset.is_some() || cl.id.is_empty() { continue }
+        let .Some(sd) = cl.frame else { continue }
+        if sd.epoch != epoch || sd.width == 0 || sd.height == 0 { continue }
+        if cl.inline_image {
+            ps.inline.insert(cl.id.clone(), (sd.width, sd.height))
+        } else {
+            ps.src.insert(cl.id.clone(), (sd.width, sd.height))
+        }
+    }
+    finish_pic_sizes(mut ps)
+    ps
+}
+
+/// Cached Cover-authorized source IDs and inline image keys keyed by `(version, epoch)`
+/// so static covered ticks avoid re-walking `setup.raw` every frame.
+priv struct CoverPicCache {
+    valid: bool = false,
+    version: u64 = 0,
+    epoch: u64 = 0,
+    allowed: std.BTreeSet<str> = std.BTreeSet.new<str>(),
+    inline_keys: std.BTreeSet<str> = std.BTreeSet.new<str>(),
+}
+
+priv fn fill_cover_pic_cache(mut cache: CoverPicCache, setup: isocast.proto.Setup, version: u64, epoch: u64) {
+    let allowed = std.BTreeSet.new<str>()
+    for id in isocast.proto.cover_media(setup) ?? [] { let _ = allowed.insert(id.clone()) }
+    let (cov_inline, truncated) = collect_cover_image_contents_checked(setup)
+    let inline_keys = std.BTreeSet.new<str>()
+    if !truncated {
+        for c in cov_inline { let _ = inline_keys.insert(isocast.proto.image_content_key(c)) }
+    }
+    cache.valid = true
+    cache.version = version
+    cache.epoch = epoch
+    cache.allowed = move allowed
+    cache.inline_keys = move inline_keys
+}
+
+priv fn collect_cover_pic_sizes_from(allowed: std.BTreeSet<str>, inline_keys: std.BTreeSet<str>,
+    clips: [Clip], epoch: u64) -> PicSizes {
+    let ps = PicSizes {}
+    for cl in clips {
+        if cl.offline || cl.holding_old || cl.chat || cl.text_layer || cl.filter_asset.is_some() || cl.id.is_empty() { continue }
+        let .Some(sd) = cl.frame else { continue }
+        if sd.epoch != epoch || sd.width == 0 || sd.height == 0 { continue }
+        if cl.inline_image {
+            if inline_keys.contains(cl.id) { ps.inline.insert(cl.id.clone(), (sd.width, sd.height)) }
+        } else if allowed.contains(cl.id) {
+            ps.src.insert(cl.id.clone(), (sd.width, sd.height))
+        }
+    }
+    finish_pic_sizes(mut ps)
+    ps
+}
+
+/// Cover-safe decoded picture sizes: never inspects `live` captures, private
+/// sources, or `holding_old` clips.
+priv fn collect_cover_pic_sizes(setup: isocast.proto.Setup, clips: [Clip], epoch: u64) -> PicSizes {
+    let cache = CoverPicCache {}
+    fill_cover_pic_cache(mut cache, setup, 0, epoch)
+    collect_cover_pic_sizes_from(cache.allowed, cache.inline_keys, clips, epoch)
+}
+
+priv fn pic_sizes_for_state(setup: isocast.proto.Setup, covered: bool, live: [LivePicture], clips: [Clip], epoch: u64) -> PicSizes {
+    if covered { collect_cover_pic_sizes(setup, clips, epoch) }
+    else { collect_pic_sizes(live, clips, epoch) }
+}
+
+priv fn pic_sizes_for_state_cached(mut cache: CoverPicCache, setup: isocast.proto.Setup, d: Demand,
+    live: [LivePicture], clips: [Clip]) -> PicSizes {
+    if !d.covered {
+        if cache.valid { cache = CoverPicCache {} }
+        return collect_pic_sizes(live, clips, d.epoch)
+    }
+    if !cache.valid || cache.version != d.version || cache.epoch != d.epoch {
+        fill_cover_pic_cache(mut cache, setup, d.version, d.epoch)
+    }
+    collect_cover_pic_sizes_from(cache.allowed, cache.inline_keys, clips, d.epoch)
+}
+
+/// Fold `pic_digest` into `file_ver` (which is only ever compared for equality)
+/// so `Motion`, `LayoutCache`, `SnapLayoutCache`, and `AnimState` invalidate
+/// together whenever a decoded picture's dimensions become available or change.
+priv fn mix_layout_ver(file_ver: u64, pic_digest: u64) -> u64 {
+    if pic_digest == 0 { return file_ver }
+    file_ver ^ pic_digest.wrapping_mul(0x9e3779b97f4a7c15u64) ^ 0x517cc1b727220a95u64
+}
+
+priv fn resolve_source_layout_size(sources: [std.json.Value], src_id: str,
+    canvas: isocast.proto.Canvas, pic_sizes: PicSizes) -> (bool, Option<(f32, f32)>) {
+    let (is_pic, declared) = source_picture_size(sources, src_id, canvas)
+    if !is_pic { return (false, declared) }
+    if declared.is_some() { return (true, declared) }
+    if pic_sizes.src.get_cloned(src_id) is .Some((w, h)) && w > 0 && h > 0 {
+        return (true, .Some((w.to_f32(), h.to_f32())))
+    }
+    (true, .None)
+}
+
+priv fn resolve_inline_image_layout_size(content: std.json.Value, pic_sizes: PicSizes) -> (bool, Option<(f32, f32)>) {
+    let (is_pic, declared) = inline_image_layout_size(content)
+    if declared.is_some() { return (is_pic, declared) }
+    let key = isocast.proto.image_content_key(content)
+    if !key.is_empty() && pic_sizes.inline.get_cloned(key) is .Some((w, h)) && w > 0 && h > 0 {
+        return (true, .Some((w.to_f32(), h.to_f32())))
+    }
+    (is_pic, .None)
+}
+
+// --- Item 6: follow_scene and placed-media audio across children and nested scenes ---
+
+priv fn scan_source_items(
+    rows: std.json.Value,
+    visible_only: bool,
+    depth: u64,
+    mut out: std.BTreeSet<str>,
+    mut nested_out: Vec<str>,
+    mut visits: u64,
+) {
+    if !rows.is_array() || depth >= isocast.proto.MAX_LAYOUT_DEPTH || visits >= isocast.proto.MAX_LAYOUT_NODES {
+        return
+    }
+    for i in 0..rows.len() {
+        if visits >= isocast.proto.MAX_LAYOUT_NODES { return }
+        let .Some(row) = rows.at_view(i) else { continue }
+        visits += 1
+        if visible_only && !isocast.proto.flag(row, "visible", true) { continue }
+        let src = isocast.proto.text(row, "source", "")
+        if !src.is_empty() { let _ = out.insert(src) }
+        if visible_only {
+            let sc = isocast.proto.text(row, "scene", "")
+            if !sc.is_empty() { nested_out.push(sc) }
+        }
+        if row.get_view("children") is .Some(kids) && kids.is_array() {
+            scan_source_items(kids, visible_only, depth + 1, mut out, mut nested_out, mut visits)
+        }
+    }
+}
+
+/// Match Rust `Scene::shown_sources` (`crates/isocast-protocol/src/lib.rs:1190`):
+/// all source IDs appearing on a visible item of `scene_id`, inside visible
+/// `children` groups, or inside visibly nested scenes (bounded and cycle-safe).
+priv fn collect_shown_sources(setup: isocast.proto.Setup, scene_id: str) -> std.BTreeSet<str> {
+    let out = std.BTreeSet.new<str>()
+    if scene_id.is_empty() { return out }
+    let .Some(raw_scenes) = setup.raw.get_view("scenes") else {
+        for sc in setup.scenes {
+            if sc.id != scene_id { continue }
+            for it in sc.items {
+                if it.visible && !it.source.is_empty() { let _ = out.insert(it.source.clone()) }
+            }
+        }
+        return out
+    }
+    if !raw_scenes.is_array() { return out }
+    let seen = std.BTreeSet.new<str>()
+    let queue: Vec<(str, u32)> = [(scene_id.clone(), 0u32)]
+    let qi = 0u64
+    let visits = 0u64
+    while qi < queue.len() && visits < isocast.proto.MAX_LAYOUT_NODES {
+        let sid = queue[qi].0.clone()
+        let sdepth = queue[qi].1
+        qi += 1
+        if !seen.insert(sid.clone()) { continue }
+        let .Some(si) = (setup.scenes.find_index { sc => sc.id == sid }) else { continue }
+        let .Some(sc_v) = raw_scenes.at_view(si) else { continue }
+        let .Some(rows) = sc_v.get_view("items") else { continue }
+        let nested: Vec<str> = []
+        scan_source_items(rows, true, 0, mut out, mut nested, mut visits)
+        if sdepth < isocast.proto.MAX_SCENE_NESTING.to_u32() {
+            for ns in nested {
+                if !seen.contains(ns) { queue.push((ns.clone(), sdepth + 1)) }
+            }
+        }
+    }
+    out
+}
+
+/// All source IDs placed anywhere in any scene layout (including `children` and
+/// extra-canvas arrangements, regardless of `visible`), used so a media source
+/// placed inside a hidden group or nested scene is not treated as unplaced.
+priv fn collect_placed_sources(setup: isocast.proto.Setup) -> std.BTreeSet<str> {
+    let out = std.BTreeSet.new<str>()
+    let .Some(raw_scenes) = setup.raw.get_view("scenes") else {
+        for sc in setup.scenes {
+            for it in sc.items {
+                if !it.source.is_empty() { let _ = out.insert(it.source.clone()) }
+            }
+        }
+        return out
+    }
+    if !raw_scenes.is_array() { return out }
+    let unused: Vec<str> = []
+    for i in 0..raw_scenes.len() {
+        let .Some(sc) = raw_scenes.at_view(i) else { continue }
+        if sc.get_view("items") is .Some(rows) {
+            let v0 = 0u64
+            scan_source_items(rows, false, 0, mut out, mut unused, mut v0)
+        }
+        if sc.get_view("vertical") is .Some(vert) && vert.get_view("items") is .Some(vrows) {
+            let vv = 0u64
+            scan_source_items(vrows, false, 0, mut out, mut unused, mut vv)
+        }
+        if sc.get_view("canvases") is .Some(cvs) && cvs is .Object { values: cvals, .. } {
+            for ci in 0..cvals.len() {
+                if cvals.get(ci).get_view("items") is .Some(crows) {
+                    let vc = 0u64
+                    scan_source_items(crows, false, 0, mut out, mut unused, mut vc)
+                }
+            }
+        }
+        if sc is .Object { keys: skeys, values: svals } {
+            for si in 0..skeys.len() {
+                let sk = skeys.get(si)
+                if sk is "items" | "vertical" | "canvases" { continue }
+                if svals.get(si).get_view("items") is .Some(drows) && drows.is_array() {
+                    let vd = 0u64
+                    scan_source_items(drows, false, 0, mut out, mut unused, mut vd)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn scene_shows_source(setup: isocast.proto.Setup, scene_id: str, source_id: str) -> bool {
+    !source_id.is_empty() && collect_shown_sources(setup, scene_id).contains(source_id)
+}
+
+// --- Item 7: Inline image in-place overwrite recheck (matching Rust content.rs) ---
+
+priv enum InlineLoad {
+    Unchanged,
+    Loaded { pic: LoadedPicture, sha: [u8; 32] },
+    Failed,
+}
+
+/// Read an inline image via Host's atomic no-follow open and compare its
+/// SHA-256 against `prev_sha` when `recheck` is true, skipping decode and
+/// staging when the bytes on disk have not changed.
+priv fn load_inline_image_checked(
+    path: str,
+    size: Option<(u32, u32)>,
+    exe: str,
+    fonts_dir: str,
+    mut font_cache: Option<Vec<u8>>,
+    prev_sha: Option<[u8; 32]>,
+    halt: Atomic<bool>,
+    stop: Atomic<bool>,
+) -> InlineLoad needs { Host } {
+    let ext = path_ext_lower(path)
+    let is_svg = ext == "svg" || ext == "svgz"
+    let cap = if is_svg { MAX_SVG_BYTES } else { MAX_RASTER_FILE_BYTES }
+    // Single atomic no-follow read: hash and decode the exact same bytes.
+    let .Ok(bytes) = (try open_host_bytes(path, cap, halt, stop)) else { return .Failed }
+    let sha = std.crypto.sha256(bytes.view_of())
+    if prev_sha is .Some(old) && old == sha {
+        return .Unchanged
+    }
+    let res = if is_svg {
+        try decode_svg_bytes_via_child(path, bytes.view_of(), size, exe, fonts_dir, mut font_cache, halt, stop)
+    } else if ext == "gif" {
+        try load_gif_bytes_opt(path, bytes.view_of(), MAX_GIF_FRAMES, MAX_GIF_BYTES, true, halt, stop)
+    } else {
+        try load_raster_bytes(path, ext, bytes.view_of())
+    }
+    match res {
+        .Ok(pic) => .Loaded { pic: move pic, sha },
+        .Err(_) => .Failed,
+    }
+}
+
+priv fn queue_inline_recheck(mut s: PictureSlot, idx: u64, reqs: std.sync.Channel<PictureReq>) {
+    if !s.inline_image || s.in_flight || s.needs_send || s.req_path.is_empty() { return }
+    let next_seq = s.seq + 1
+    let req = PictureReq.Image {
+        slot: idx, seq: next_seq, id: s.id.clone(), path: s.req_path.clone(),
+        req_w: s.req_w, req_h: s.req_h, first_only: true, recheck: s.ready,
+    }
+    if reqs.try_send(move req).is_ok() {
+        s.seq = next_seq
+        s.in_flight = true
+        s.busy = true
+    }
+}
+
+priv fn refresh_inline_picture_slots(mut bank: PictureBank, reqs: std.sync.Channel<PictureReq>) {
+    for i in 0..bank.slots.len() {
+        if !bank.slots[i].id.is_empty() && bank.slots[i].inline_image {
+            queue_inline_recheck(mut bank.slots[i], i, reqs)
+        }
+    }
+}
+
+priv fn refresh_cover_inline_picture_slots(mut bank: PictureBank, setup: isocast.proto.Setup, reqs: std.sync.Channel<PictureReq>) {
+    let (cov_inline, truncated) = collect_cover_image_contents_checked(setup)
+    if truncated || cov_inline.is_empty() { return }
+    let keys = std.BTreeSet.new<str>()
+    for c in cov_inline { let _ = keys.insert(isocast.proto.image_content_key(c)) }
+    for i in 0..bank.slots.len() {
+        if bank.slots[i].inline_image && !bank.slots[i].id.is_empty() && keys.contains(bank.slots[i].id) {
+            queue_inline_recheck(mut bank.slots[i], i, reqs)
+        }
+    }
+}
+
+priv fn inline_picture_busy(bank: PictureBank, key: str) -> bool {
+    bank.slots.any { s => s.inline_image && s.id == key && (s.in_flight || s.needs_send) }
+}
+
+// --- Inline unit tests ---
+
+test "scene_shows_source walks visible children and nested scenes and stops on hidden or cyclic branches" {
+    let setup = isocast.proto.parse_setup(r##"{
+        "version": 1, "name": "fs",
+        "canvas": {"width": 320, "height": 180, "fps": 30},
+        "sources": [
+            {"id": "a", "kind": "tone"},
+            {"id": "b", "kind": "tone"},
+            {"id": "c", "kind": "tone"},
+            {"id": "d", "kind": "tone"}
+        ],
+        "scenes": [
+            {"id": "root", "items": [
+                {"id": "g1", "rect": {"x": 0, "y": 0, "width": 10, "height": 10}, "children": [
+                    {"source": "a"},
+                    {"id": "g-off", "visible": false, "children": [{"source": "b"}]}
+                ]},
+                {"scene": "sub"},
+                {"scene": "sub-off", "visible": false}
+            ]},
+            {"id": "sub", "items": [
+                {"id": "sg", "children": [{"source": "c"}]},
+                {"scene": "root"}
+            ]},
+            {"id": "sub-off", "items": [{"source": "d"}]}
+        ]
+    }"##)?
+    assert scene_shows_source(setup, "root", "a")
+    assert !scene_shows_source(setup, "root", "b")
+    assert scene_shows_source(setup, "root", "c")
+    assert !scene_shows_source(setup, "root", "d")
+    assert !scene_shows_source(setup, "missing", "a")
+    let placed = collect_placed_sources(setup)
+    assert placed.contains("a") && placed.contains("b") && placed.contains("c") && placed.contains("d")
+
+    // Blocker 6: nested media is audible on air, hidden-group media is placed (not unplaced)
+    // and silent, and Cover only authorizes visible Cover-allowed media.
+    let msetup = isocast.proto.parse_setup(r##"{
+        "version": 1, "name": "fm",
+        "canvas": {"width": 320, "height": 180, "fps": 30},
+        "recording": {"folder": "out", "program": {"encoder": {"codec": "h264"},
+            "audio": ["m-ns", "m-hid", "m-cov", "m-cov-hid", "m-unp"]}},
+        "sources": [
+            {"id": "m-ns", "kind": "media", "files": ["/tmp/a.wav"], "audio": {"follow_scene": true}},
+            {"id": "m-hid", "kind": "media", "files": ["/tmp/b.wav"]},
+            {"id": "m-cov", "kind": "media", "files": ["/tmp/c.wav"]},
+            {"id": "m-cov-hid", "kind": "media", "files": ["/tmp/d.wav"]},
+            {"id": "m-unp", "kind": "media", "files": ["/tmp/e.wav"]},
+            {"id": "bg", "kind": "color", "color": "#000000"}
+        ],
+        "scenes": [
+            {"id": "main", "items": [
+                {"scene": "sub"},
+                {"id": "gh", "visible": false, "children": [{"source": "m-hid"}]}
+            ]},
+            {"id": "sub", "items": [{"source": "m-ns"}]},
+            {"id": "cov", "items": [
+                {"source": "bg"},
+                {"id": "cg", "children": [{"source": "m-cov"}]},
+                {"id": "cgh", "visible": false, "children": [{"source": "m-cov-hid"}]}
+            ]}
+        ],
+        "active_scene": "main",
+        "cover": {"scene": "cov"}
+    }"##)?
+    let ctl = isocast.control.Controller.new(msetup)
+    let dm = Demand {}
+    canvas_sound_controls(mut dm, ctl, [])
+    assert dm.sounds[0].active && !dm.sounds[1].active && !dm.sounds[2].active && !dm.sounds[3].active && dm.sounds[4].active
+    assert dm.sounds[2].cover_safe && !dm.sounds[3].cover_safe && !dm.sounds[0].cover_safe
+    retarget_canvas_sounds(mut dm, msetup, "main", 0)
+    assert dm.sounds[0].active && !dm.sounds[1].active && dm.sounds[4].active
+    ctl.cover.on = true
+    canvas_sound_controls(mut dm, ctl, [])
+    assert !dm.sounds[0].active && !dm.sounds[1].active && dm.sounds[2].active && !dm.sounds[3].active && !dm.sounds[4].active
+}
+
+test "sync_vis_transitions matches Rust start_item_changes (toggles only, not add/remove)" {
+    let raw1 = isocast.proto.parse_json(r##"{"id":"s","items":[
+        {"id":"k","source":"a","visible":false,"rect":{"x":0,"y":0,"width":100,"height":50},
+         "show_transition":{"kind":"fade","duration_ms":400,"easing":"linear"},
+         "hide_transition":{"kind":"slide","direction":"right","duration_ms":400,"easing":"linear"}},
+        {"id":"gone","source":"a","visible":true,"rect":{"x":0,"y":0,"width":100,"height":50},
+         "hide_transition":{"kind":"fade","duration_ms":400}}
+    ]}"##)?
+    let raw2 = isocast.proto.parse_json(r##"{"id":"s","items":[
+        {"id":"k","source":"a","visible":true,"rect":{"x":0,"y":0,"width":100,"height":50},
+         "show_transition":{"kind":"fade","duration_ms":400,"easing":"linear"},
+         "hide_transition":{"kind":"slide","direction":"right","duration_ms":400,"easing":"linear"}},
+        {"id":"added","source":"a","visible":true,"rect":{"x":0,"y":0,"width":100,"height":50},
+         "show_transition":{"kind":"fade","duration_ms":400}}
+    ]}"##)?
+    let cv = isocast.proto.Canvas { id: "", width: 320, height: 180, fps: 30, color: .Null, bit_depth: 8, background: .Null, recording: .Null, stream: .Null }
+    let n1 = build_flat_tree(raw1, "s", isocast.proto.scene(raw1, cv).items.view_of())
+    let n2 = build_flat_tree(raw2, "s", isocast.proto.scene(raw2, cv).items.view_of())
+    let bank = KeyframeBank {}
+    let t1 = compile_scene_tree("s", "", 1, 0, 0, 0, n1.view_of(), bank, true, 0)
+    let t2 = compile_scene_tree("s", "", 2, 0, 0, 0, n2.view_of(), bank, true, 0)
+    let vis = std.BTreeMap.new<str, ActiveVisChange>()
+    sync_vis_transitions(mut vis, t1, t2, 100 * NS_PER_MS, 100 * NS_PER_MS)
+    assert vis.contains("s/k") && !vis.contains("s/added") && !vis.contains("s/gone")
+    let mid = sample_vis_change(mut vis, "s/k", 300 * NS_PER_MS)
+    assert mid is .Some(lk) && (lk.opacity_factor - 0.5).abs() < 0.001 && lk.shown
+    // Toggle back to hidden -> slide right.
+    sync_vis_transitions(mut vis, t2, t1, 500 * NS_PER_MS, 500 * NS_PER_MS)
+    let hmid = sample_vis_change(mut vis, "s/k", 700 * NS_PER_MS)
+    assert hmid is .Some(hlk) && hlk.opacity_factor == 1.0 && (hlk.shift[0] - 0.5).abs() < 0.001 && hlk.shown
+    assert sample_vis_change(mut vis, "s/k", 900 * NS_PER_MS).is_none()
+    assert vis.is_empty()
+}
+
+test "collect_pic_sizes and collect_cover_pic_sizes isolate Cover and feed CSS layout" {
+    provide { typeset.Typeset.Disabled } {
+        let setup = isocast.proto.parse_setup(r##"{
+            "version": 1, "name": "ps",
+            "canvas": {"width": 400, "height": 200, "fps": 30},
+            "sources": [
+                {"id": "priv", "kind": "image", "path": "/tmp/p.png"},
+                {"id": "safe", "kind": "image", "path": "/tmp/s.png"}
+            ],
+            "scenes": [
+                {"id": "main", "layout": {"display": "flex", "align_items": "start"}, "items": [
+                    {"id": "i1", "source": "safe", "layout": {}},
+                    {"id": "i2", "content": {"kind": "image", "path": "/tmp/in.png"}, "layout": {}}
+                ]},
+                {"id": "cov", "items": [{"source": "safe", "rect": {"x": 0, "y": 0, "width": 10, "height": 10}}]}
+            ],
+            "cover": {"scene": "cov"}
+        }"##)?
+        let ik = isocast.proto.image_content_key(isocast.proto.parse_json(r#"{"kind":"image","path":"/tmp/in.png"}"#)?)
+        let base_sd = frame.SurfaceDesc {
+            width: 1, height: 1, format: .Bgra8, color: frame.ColorInfo.bt709(),
+            token: frame.Token.new(1, 0, 1), pts: 0, duration: 1, epoch: 3,
+            flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false },
+        }
+        let clips: Vec<Clip> = [
+            Clip { image: true, bank_pic: true, id: "priv", restart: false, audio: false, sound_only: false,
+                frame: .Some(frame.SurfaceDesc { width: 99, height: 77, ..base_sd }) },
+            Clip { image: true, bank_pic: true, id: "safe", restart: false, audio: false, sound_only: false,
+                frame: .Some(frame.SurfaceDesc { width: 120, height: 60, ..base_sd }) },
+            Clip { image: true, bank_pic: true, inline_image: true, id: ik, restart: false, audio: false, sound_only: false,
+                frame: .Some(frame.SurfaceDesc { width: 80, height: 40, ..base_sd }) },
+        ]
+        let cov_ps = collect_cover_pic_sizes(setup, clips.view_of(), 3)
+        assert cov_ps.src.contains("safe") && !cov_ps.src.contains("priv") && cov_ps.inline.is_empty()
+        let live_ps = collect_pic_sizes([], clips.view_of(), 3)
+        assert live_ps.digest != 0 && mix_layout_ver(0, live_ps.digest) != 0
+        let raw_sc = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))[0]
+        let raw_srcs = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+        let res = solve_static_layout_sized(raw_sc, "main", setup.canvas, raw_srcs.view_of(), .Null, std.BTreeMap.new<str, str>(), false, live_ps)
+        assert res.ok && res.items.len() == 2
+        assert res.items[0].w == 120.0 && res.items[0].h == 60.0
+        assert res.items[1].w == 80.0 && res.items[1].h == 40.0
+    }
+}

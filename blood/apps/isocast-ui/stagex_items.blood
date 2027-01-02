@@ -18,6 +18,11 @@ priv const STAGE_FITS: [(str, str); 7] = [
     ("None", "none"),
 ]
 
+priv const STAGE_SCALE_FILTERS: [(str, str); 5] = [
+    ("Bilinear", "bilinear"), ("Point", "point"), ("Bicubic", "bicubic"),
+    ("Lanczos", "lanczos"), ("Area", "area"),
+]
+
 priv const STAGE_RESERVED: [str; 4] = ["program", "vertical-program", "edited", "vertical"]
 
 priv fn stage_align_factors(name: str) -> (f64, f64) {
@@ -106,7 +111,7 @@ priv fn stage_fit_level(items: [std.json.Value], from: (f64, f64), factor: f64, 
         let it = raw_it.clone()
         let r = isocast.proto.get(it, "rect")
         let has_layout = !isocast.proto.get(it, "layout").is_null()
-        if !r.is_object() && (has_layout || !top) { out.push(it); continue }
+        if has_layout || (!r.is_object() && !top) { out.push(it); continue }
         let x = isocast.proto.get(r, "x").as_f64() ?? 0.0
         let y = isocast.proto.get(r, "y").as_f64() ?? 0.0
         let w = isocast.proto.get(r, "width").as_f64() ?? from.0
@@ -137,6 +142,9 @@ priv fn stage_fit_level(items: [std.json.Value], from: (f64, f64), factor: f64, 
         let x1 = (ox + factor * (x + w)).round()
         let y1 = (oy + factor * (y + h)).round()
         it = stage_set_key(it, "rect", rect_of(x0, y0, std.num.max(x1 - x0, 1.0), std.num.max(y1 - y0, 1.0)), false)
+        if isocast.proto.get(it, "fit").is_null() && stage_has_picture(it) {
+            it = stage_set_key(it, "fit", js("stretch"), false)
+        }
         if style.is_object() {
             let rad = isocast.proto.get(style, "radius")
             if rad.is_array() {
@@ -210,7 +218,9 @@ pub fn stage_choose_canvas(mut m: Model, mut out: Vec<Cmd>, cid: str, edit: bool
     if before != next {
         if !m.typing.is_empty() { commit_typing(mut m, mut out) }
         let_go(mut m, mut out, true)
-        m.stagex.canvas = next
+        m.stagex.canvas = next.clone()
+        m.scene_canvas = if next != "main" && canvas_independent(m, next) { next } else { "main" }
+        if m.studio && far_may_operate(m) { stage_extra_preview(mut m, mut out) }
         m.stagex.mask = .None
         m.stagex.pan = [Spot {}, Spot {}]
         m.stagex.panning = .None
@@ -321,9 +331,27 @@ pub fn stage_item_label(m: Model, it: std.json.Value) -> str {
     if rows_of(it, "children").is_empty() && isocast.proto.get(it, "content").is_object() { "Box" } else { "Group" }
 }
 
+/// Make an implicit legacy `fit` ("stretch") explicit on copied, duplicated,
+/// reparented, or newly-scaled `rect` items so patch-time fit normalization
+/// does not rewrite them to `"none"` (or `"scale_down"` for inline text).
+priv fn stage_pin_legacy_fit(it: std.json.Value, depth: u64) -> std.json.Value {
+    if !it.is_object() || depth >= isocast.proto.MAX_LAYOUT_DEPTH { return it.clone() }
+    let out = it.clone()
+    let has_layout = !isocast.proto.get(out, "layout").is_null()
+    let has_rect = isocast.proto.get(out, "rect").is_object()
+    if !has_layout && has_rect && isocast.proto.get(out, "fit").is_null() && stage_has_picture(out) {
+        out = stage_set_key(out, "fit", js("stretch"), false)
+    }
+    let kids = isocast.proto.get(out, "children")
+    if kids.is_array() {
+        let next = [stage_pin_legacy_fit(c, depth + 1) for c in isocast.proto.items(kids)]
+        out = stage_set_key(out, "children", ja(next), false)
+    }
+    out
+}
 pub fn stage_item_rect(it: std.json.Value, cw: f64, ch: f64) -> Option<Area> {
+    if !isocast.proto.get(it, "layout").is_null() { return .None }
     let r = isocast.proto.get(it, "rect")
-    if !r.is_object() && !isocast.proto.get(it, "layout").is_null() { return .None }
     let at = Area {
         x: isocast.proto.get(r, "x").as_f64() ?? 0.0,
         y: isocast.proto.get(r, "y").as_f64() ?? 0.0,
@@ -719,13 +747,24 @@ priv fn stage_commit_opt(mut m: Model, mut out: Vec<Cmd>, move p: std.json.Value
     let next = isocast.proto.setup_patch(m.raw, p)
     if !force && stage_same_json(m.raw, next) { return false }
     let why = first_problem(m.raw, next)
-    if !why.is_empty() { m.note = why.clone(); m.ed.failed = why; return false }
+    if !why.is_empty() {
+        let plain_why = board_plain_apply_error(std.text.ascii_lower_str(why))
+        if m.sheet is .None && !m.ed.open.is_empty() { m.boardx.inspector_for = m.ed.open.clone(); m.boardx.inspector_err = plain_why }
+        else { board_brief_note(mut m, plain_why) }
+        m.ed.failed = why
+        return false
+    }
     if undo { remember(mut m) }
     if live { patch_live(mut m, mut out, move p, message, run) } else { patch(mut m, mut out, move p, message) }
     true
 }
 
 priv fn stage_edit_item(mut m: Model, mut out: Vec<Cmd>, path: str, fields: std.json.Value, message: str) -> bool {
+    let was = stage_item_at(m, path)
+    if was.is_object() {
+        let next = merge(was, fields)
+        if isocast.proto.get(next, "rect").is_object() && !isocast.proto.get(next, "layout").is_null() { return false }
+    }
     let .Some(e) = stage_item_patch(m, m.edited(), path, fields) else { return false }
     stage_commit(mut m, mut out, move e, message, false, "", true)
 }
@@ -825,7 +864,7 @@ pub fn stage_item_paste(mut m: Model, mut out: Vec<Cmd>, path: str, duplicate: b
             layer = stage_set_key(stage_set_key(layer, "source", js(new_id), false), "id", .Null, false)
         }
     }
-    layer = stage_rekey(layer, mut taken)
+    layer = stage_pin_legacy_fit(stage_rekey(layer, mut taken), 0)
     let new_key = stage_item_key(layer)
     if new_key.is_empty() { return false }
     let pparts = [p.clone() for p in parent.split("/") if !p.is_empty()]
@@ -1281,6 +1320,10 @@ priv fn stage_transform_choices(m: Model, op: str, path: str) -> Vec<Choice> {
             let now = isocast.proto.text(it, "align", "center")
             [Choice { label: l.clone(), value: js(id), on: id == now } for (l, id) in STAGE_ALIGNS]
         }
+        "scale_filter" => {
+            let now = isocast.proto.text(it, "scale_filter", "bilinear")
+            [Choice { label: l.clone(), value: js(id), on: id == now } for (l, id) in STAGE_SCALE_FILTERS]
+        }
         "blend" => {
             let now = isocast.proto.text(it, "blend", "normal")
             [Choice { label: l.clone(), value: js(id), on: id == now } for (l, id) in BLENDS]
@@ -1320,6 +1363,13 @@ priv fn stage_transform_put(mut m: Model, mut out: Vec<Cmd>, op: str, path: str,
         }
         "fit" | "align" | "blend" => {
             let _ = stage_edit_item(mut m, mut out, path, jo([(op.clone(), js(plain(value)))]), msg)
+        }
+        "scale_filter" => {
+            if !stage_has_picture(it) { return }
+            let pick = plain(value)
+            if !(pick is "point" | "bilinear" | "bicubic" | "lanczos" | "area") { return }
+            let val = if pick == "bilinear" { std.json.Value.Null } else { js(pick) }
+            let _ = stage_edit_item(mut m, mut out, path, jo([("scale_filter", val)]), msg)
         }
         "crop-left" | "crop-right" | "crop-top" | "crop-bottom" => {
             let side = op.strip_prefix("crop-") ?? return
@@ -1389,12 +1439,14 @@ priv fn stage_transform_put(mut m: Model, mut out: Vec<Cmd>, op: str, path: str,
             let now = isocast.proto.get(it, key)
             if op.ends_with("-ms") {
                 if now.is_object() {
-                    let ms = whole(std.num.clamp(value.as_f64() ?? 300.0, 0.0, 10000.0))
+                    let ms = whole(std.num.clamp(value.as_f64() ?? 300.0, 1.0, 10000.0))
                     let _ = stage_edit_item(mut m, mut out, path, jo([(key, jo([("duration_ms", ms)]))]), msg)
                 }
                 return
             }
-            let next = if value.is_object() && isocast.proto.get(now, "duration_ms").is_null() { merge(value, jo([("duration_ms", jn(300u64))])) } else { value.clone() }
+            let next = if value.is_object() && isocast.proto.get(now, "duration_ms").is_null() { merge(value, jo([("duration_ms", jn(300u64))])) }
+                else if value.is_object() && isocast.proto.number(now, "duration_ms", 300) == 0 { merge(value, jo([("duration_ms", jn(1u64))])) }
+                else { value.clone() }
             if next.is_object() && isocast.proto.get(next, "direction").is_null() && !isocast.proto.get(now, "direction").is_null() {
                 next = compose(next, jo([("direction", .Null)]), "")
             }
@@ -1523,6 +1575,11 @@ pub fn stage_transform_path_rows(m: Model, mut v: ui.View<Msg>, p: Pal, path: st
         side_row(mut v, p, "align", "Alignment") { mut v =>
             let now = isocast.proto.text(it, "align", "center")
             pop(mut v, p, "pick", name_in(STAGE_ALIGNS, now, now), SIDE_CONTROL, "stagex:align:$path")
+        }
+        side_row(mut v, p, "scale_filter", "Scaling") { mut v =>
+            let now = isocast.proto.text(it, "scale_filter", "bilinear")
+            let can_edit = !(m.mode is .Live && m.remote_engine) || far_may_edit(m)
+            diag_pop(mut v, p, "pick", name_in(STAGE_SCALE_FILTERS, now, now), SIDE_CONTROL, "stagex:scale_filter:$path", can_edit)
         }
         let cut = crop_of(m, path).json()
         side_row(mut v, p, "crop", "Crop") { mut v =>

@@ -85,6 +85,11 @@ pub struct FrameState {
     pub pick: Option<FramePick> = .None
     /// Active non-blocking Linux external-link open request (latest wins).
     pub browse: Option<FrameBrowse> = .None
+    /// True while a Linux StatusNotifierHost is registered on the session bus.
+    pub tray_host: bool = false
+    /// Scene ids and generation last exported to the Linux tray menu.
+    pub tray_scenes: Vec<str> = []
+    pub tray_scene_gen: u64 = 0
 }
 
 pub enum FrameMsg {
@@ -564,6 +569,7 @@ priv fn frame_meter_fall(mut m: Model) -> f32 {
 /// Applies `status.live.levels` (`[{source, peak_db, rms_db}]`) when `!m.native && !shm_meters`.
 pub fn frame_apply_level_rows(mut m: Model, rows: [std.json.Value]) {
     if m.native || m.framex.shm_meters || !(m.mode is .Live) { return }
+    if m.covered { frame_zero_meters(mut m); return }
     let fall = frame_meter_fall(mut m)
     let now = m.now_ms
     for i in 0..m.channels.len() {
@@ -597,6 +603,7 @@ priv fn frame_apply_overview_levels(mut m: Model, result: std.json.Value) {
 priv fn frame_wants_rpc_meters(m: Model) -> bool {
     if m.native || m.framex.shm_meters || !(m.mode is .Live) || !m.connected || m.hidden { return false }
     if m.covered || m.sheet is .Templates || !m.installing.is_empty() { return false }
+    if m.remote_engine && m.farx.levels_ms != 0 && m.now_ms.saturating_sub(m.farx.levels_ms) < 1500 { return false }
     if !m.tree().shows(.Mixer) || m.channels.is_empty() { return false }
     if m.channels.len() <= 1 && !m.recording() && !m.on_air() { return false }
     m.can("overview") || m.recording()
@@ -690,6 +697,15 @@ pub fn frame_choose_dir(m: Model, to: str, folder: bool, home: str, os: std.os.O
         else if base_to == "deckx:import-file" { m.deckx.import_path.clone() }
         else if base_to == "deckx:save-folder" { m.deckx.save_folder.clone() }
         else if base_to == "deckx:open-file" { m.deckx.open_path.clone() }
+        else if (try std.text.strip_prefix(base_to, "boardx:locate/")) is .Ok(id) {
+            let row = look_up(m.raw, "sources@$id")
+            match isocast.proto.text(row, "kind", "") {
+                "image" => isocast.proto.text(row, "path", ""),
+                "text" => isocast.proto.text(row, "file", ""),
+                "media" => { let fs = isocast.proto.strings(isocast.proto.get(row, "files")); if fs.is_empty() { "" } else { fs[0].clone() } },
+                _ => "",
+            }
+        }
         else if (try std.text.strip_prefix(base_to, "propsx:txt-file/")) is .Ok(id) { plain(look_up(m.raw, "sources@$id/file")) }
         else if (try std.text.strip_prefix(base_to, "propsx:itxt-file/")) is .Ok(path) {
             if props_item_at(m.raw, m.edited(), path) is .Some(it) { isocast.proto.text(isocast.proto.get(it, "content"), "file", "") } else { "" }
@@ -840,7 +856,7 @@ priv fn frame_update(mut m: Model, mut out: Vec<Cmd>, move msg: FrameMsg) {
         .PollMeters => frame_poll_meters(mut m, mut out)
         .DecayMeters => frame_decay_meters(mut m)
         .PollHotkeys => {
-            if isocast.proto.flag(m.told("hotkeys_get"), "pending", false) {
+            if !m.remote_engine && isocast.proto.flag(m.told("hotkeys_get"), "pending", false) {
                 wonder(mut m, mut out, "hotkeys_get", no_params())
             }
         }
@@ -945,7 +961,7 @@ priv fn frame_hello(mut m: Model, mut _out: Vec<Cmd>) {
 }
 
 priv fn frame_timers(m: Model, mut out: Vec<(str, i64, Msg)>) {
-    if m.connected && m.can("hotkeys_get") && isocast.proto.flag(m.told("hotkeys_get"), "pending", false) {
+    if m.connected && !m.remote_engine && m.can("hotkeys_get") && isocast.proto.flag(m.told("hotkeys_get"), "pending", false) {
         out.push(("frame-hotkeys", 1000, Msg.FrameX(.PollHotkeys)))
     }
     if m.connected && m.can("machine_profile") && isocast.proto.flag(m.told("machine_profile"), "running", false) {
@@ -957,7 +973,7 @@ priv fn frame_timers(m: Model, mut out: Vec<(str, i64, Msg)>) {
     if m.handoff_retry_idle && !m.replacing && !m.handoff_pending && m.connected && !handoff_ui_busy(m) {
         out.push(("frame-handoff", 1000, Msg.Clock))
     }
-    if frame_wants_rpc_video(m) {
+    if !m.remote_engine && frame_wants_rpc_video(m) {
         out.push(("frame-video", 100, Msg.FrameX(.PollVideo)))
     }
     if frame_wants_rpc_meters(m) {
@@ -977,6 +993,9 @@ priv fn frame_screens(mut out: Vec<(str, Model)>) {
     out.push(("frame-menu-view-daylight", move mv))
     let ns = after([.FrameX(.MenuRun("status-bar"))])
     out.push(("frame-no-status", move ns))
+    let tr = after([.Settings, .Set(.Page(.General))])
+    tr.framex.tray_host = true
+    out.push(("frame-settings-tray", move tr))
     let ex = after([.Desk(.Add { spot: Target { pane: Dock.Program.ix(), zone: .Right }, hang: .None }), .Desk(.Pick { dock: .Vertical, share: 0.28 })])
     ex.raw = merge(ex.raw, jo([("canvases", ja([
         jo([("id", js("vertical")), ("name", js("Vertical")), ("width", jn(1080u32)), ("height", jn(1920u32))]),
@@ -1121,19 +1140,12 @@ test "fallback RPC preview decodes PNG/JPEG and never lets pre-Cover frames ling
     let _ = update(mut m, .Reply(err5))
     assert m.framex.program.use_png
 
-    // Remote engine waits for a cancelled in-flight picture reply before sending another.
+    // Remote engines stream preview via farx_io's CLI frames feed, not RPC PollVideo.
     m.remote_engine = true
     m.now_ms += 100
-    let _ = update(mut m, .FrameX(.PollVideo))
-    let req6 = m.framex.program.in_flight
-    assert req6 != 0
-    cover_is(mut m, true)
-    frame_sync_cover(mut m)
-    cover_is(mut m, false)
-    frame_sync_cover(mut m)
+    assert !frame_wants_rpc_video(m)
     assert update(mut m, .FrameX(.PollVideo)).is_empty()
-    let _ = update(mut m, .Reply(jo([("jsonrpc", js("2.0")), ("id", jn(req6)), ("error", jo([("code", jn(-32602i64)), ("message", js("cancelled"))]))]).encode()))
-    assert !update(mut m, .FrameX(.PollVideo)).is_empty()
+    assert m.framex.program.in_flight == 0
 
     // Hidden Program dock stops RPC video polling.
     m.remote_engine = false
