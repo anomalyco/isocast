@@ -51,14 +51,8 @@ priv fn report(b: Bridge, timing: Timing, lost: u64) needs { Host, reactor.React
 }
 
 priv fn extra_config(setup: isocast.proto.Setup, view: View, rate: mediatime.Rate) -> codec.VideoConfig fails { Fault } {
-    let output = setup.recording.iso.clone()
-    if !view.canvas.is_empty() {
-        let i = setup.canvases.find_index { c => c.id == view.canvas } ?? fail fault("unknown recording canvas")
-        output = setup.canvases[i].recording.clone()
-    }
-    let enc = isocast.proto.get(output, "encoder")
     let effective = setup.clone()
-    effective.recording = isocast.control.file_output(setup.recording, enc) catch { e => fail fault(e.message) }
+    effective.recording = extra_source_output(setup, view)?
     effective.recording.width = view.width
     effective.recording.height = view.height
     // Start with the codec's own layout, profile and key interval, even
@@ -66,13 +60,16 @@ priv fn extra_config(setup: isocast.proto.Setup, view: View, rate: mediatime.Rat
     video_config(effective, false, rate)
 }
 
-priv fn open_outputs(setup: isocast.proto.Setup, rate: mediatime.Rate, require_hw: bool, b: Bridge, cfg: Settings, mut route: Router, mut encs: Vec<Encoder>, mut log: str)
-    -> Vec<View> needs { Host, codec.VideoEncoder, Codecs, Surfaces, typeset.Typeset, reactor.Reactor } fails { Fault } {
+priv fn open_outputs(setup: isocast.proto.Setup, rate: mediatime.Rate, require_hw: bool, gpu_caps: compositor.BackendCaps,
+    b: Bridge, cfg: Settings, mut route: Router, mut encs: Vec<Encoder>, mut log: str)
+    -> (Vec<View>, codec.Capabilities) needs { Host, codec.VideoEncoder, Codecs, Surfaces, typeset.Typeset, reactor.Reactor } fails { Fault } {
     let hardware = codec.VideoEncoder.capabilities() ?? fail fault("${Host.label(.Video)} discovery")
     let software = hardware.video.is_empty() && !require_hw
+    let iso_lim = encoder_iso_limits(setup, hardware, gpu_caps)
+    let fallback_iso = fit_iso_size(setup.canvas.width, setup.canvas.height, iso_lim)
     let program = video_config(setup, false, rate)
     let id = subscribe(mut route, program, PROGRAM)?
-    let first = encoder(program, id, false, software)?
+    let first = encoder_at(program, id, sink_bank(PROGRAM), false, software)?
     encs.push_linear(move first)
     open_live_encoder(b, setup, video_config(setup, true, rate), id, software, mut route, mut encs, mut log)?
     let iso = setup.recording.iso
@@ -81,7 +78,22 @@ priv fn open_outputs(setup: isocast.proto.Setup, rate: mediatime.Rate, require_h
     for src in setup.sources {
         if isocast.control.audio_only(src.kind) { continue }
         if src.iso || (isocast.proto.flag(iso, "enabled", false) && ids.contains(src.id)) {
-            let (vw, vh) = if src.kind == "text" { text_iso_dimensions(setup, src, b, cfg) } else { (src.width, src.height) }
+            let (vw, vh) = if src.kind == "text" {
+                let (tw, th) = text_iso_dimensions(setup, src, b, cfg)
+                if tw > iso_lim.max_w || th > iso_lim.max_h || (iso_lim.max_mbs > 0 && macroblocks(tw, th) > iso_lim.max_mbs) {
+                    fit_iso_size(tw, th, iso_lim)
+                } else { (tw, th) }
+            } else {
+                let (rw, rh) = if is_capture_kind(src.kind) && !raw_source_has_explicit_size(setup, src.id) {
+                    let known = b.source_sizes.with { m => m.get_cloned(src.id) }
+                    if known is .Some((kw, kh)) && kw > 0 && kh > 0 { (kw, kh) } else { (src.width, src.height) }
+                } else { (src.width, src.height) }
+                let (fw, fh) = fit_iso_size(rw, rh, iso_lim)
+                if (rw & 0xffff_fffeu32) > 0 && (rh & 0xffff_fffeu32) > 0 && (fw != (rw & 0xffff_fffeu32) || fh != (rh & 0xffff_fffeu32)) {
+                    warning_notice(b, "${src.id}: ISO scaled from ${rw}x${rh} to ${fw}x${fh} to fit encoder limits")
+                }
+                (fw, fh)
+            }
             extra.push(View { width: vw, height: vh, source: src.id.clone() })
         }
     }
@@ -92,9 +104,9 @@ priv fn open_outputs(setup: isocast.proto.Setup, rate: mediatime.Rate, require_h
     }
     if extra.len() >= MAX_FILES { fail fault("too many outputs") }
     for i in 0..extra.len() {
-        let config = extra_config(setup, extra[i], rate)?
-        let sid = subscribe(mut route, config, EXTRA+i)?
-        let e = encoder(config, sid, true, software)?
+        let sink_id = EXTRA + i
+        let e = open_iso_with_fallback(b, mut route, setup, mut extra[i], fallback_iso,
+            sink_id, sink_bank(sink_id), rate, software)?
         encs.push_linear(move e)
     }
     route.canvas_count = setup.canvases.len()
@@ -110,14 +122,14 @@ priv fn open_outputs(setup: isocast.proto.Setup, rate: mediatime.Rate, require_h
         let key = codec.VideoKey { config: config.clone(), source: sink_id, privacy_domain: 1, allow_sharing: true, allow_abr_sharing: false }
         let sid = route.hub.subscribe(key, sink_id, 1) ?? fail fault("canvas stream subscription")
         let joined = route.hub.subscribe(key, WARM+2*i+1, 1) ?? fail fault("canvas replay warmup")
-        let e = encoder(config, sid, true, software)?
+        let e = encoder_at(config, sid, sink_bank(sink_id), true, software)?
         encs.push_linear(move e)
         extra.push(View { width: st.width, height: st.height, canvas: c.id.clone(), stream: true })
         log.push("h264 stream session $sid ${st.width}x${st.height} at ${st.video_bitrate_kbps} kb/s\n")
         if sid == joined { log.push("the recording's warm encoder shares the program encoder (${st.width}x${st.height} at ${st.video_bitrate_kbps} kb/s)\n") }
     }
-    let _ = route.hub.drain()
-    extra
+    dispatch(b, mut route)?
+    (extra, hardware)
 }
 
 priv fn close_outputs(move encs: Vec<Encoder>) needs { codec.VideoEncoder, Surfaces } {
@@ -408,12 +420,25 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
     let encs = Vec.new_linear<Encoder>()
     defer close_outputs(move encs)
     let route = Router { program: setup.recording.enabled, hub: codec.hub.Hub.with_keyframe_interval(fps+fps/2), audio: Set.new() }
-    let log = ""
-    let views = open_outputs(setup, rate, cfg.require_hw, b, cfg, mut route, mut encs, mut log)?
-    if isocast.proto.flag(isocast.proto.get(setup.raw, "developer"), "enabled", false) {
-        // The first disk message precedes any take. Keep file I/O off the media thread.
-        b.encoder_log.with { mut text => text = log.clone() }
-        let _ = b.disk.try_send(.EncoderLog)
+    let init_d = b.desired.with { mut v => v.clone() }
+    let full_mode = initial_full_mode(init_d)
+    // Idle SNAP_ONLY workers only render PNG snapshots; defer opening video
+    // encoders until promotion to full_mode so canvases below an encoder's
+    // minimum dimensions can still snapshot.
+    let outputs_open = false
+    let views: Vec<View> = []
+    let enc_caps: Option<codec.Capabilities> = .None
+    if full_mode {
+        let log = ""
+        let (opened_views, opened_caps) = open_outputs(setup, rate, cfg.require_hw, caps, b, cfg, mut route, mut encs, mut log)?
+        views = opened_views
+        enc_caps = .Some(opened_caps)
+        outputs_open = true
+        if isocast.proto.flag(isocast.proto.get(setup.raw, "developer"), "enabled", false) {
+            // The first disk message precedes any take. Keep file I/O off the media thread.
+            b.encoder_log.with { mut text => text = log.clone() }
+            let _ = b.disk.try_send(.EncoderLog)
+        }
     }
     defer Host.clips_close()
     defer Host.vst_close(6)
@@ -426,8 +451,6 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
     defer { b.pic_stop.store(true, .Release); close_pictures(mut pic_bank) }
     let text_bank = TextBank {}
     defer { b.text_stop.store(true, .Release); close_texts(mut text_bank) }
-    let init_d = b.desired.with { mut v => v.clone() }
-    let full_mode = initial_full_mode(init_d)
     let saved_pages: Vec<PageSpec> = []
     let clips = open_clips(setup, cfg, mut images, sides, b.halt)?
     if full_mode {
@@ -498,7 +521,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
     let warnings = RenderWarnings {}
     let blank = compositor.Scene.new(setup.canvas.width, setup.canvas.height, 1)
     blank.layers.push(compositor.Layer.solid(1, compositor.Rgba.black(), compositor.Rect.full(setup.canvas.width, setup.canvas.height), 1))
-    render(b, mut warnings, mut gpu, caps, blank, targets, mut encs, step, true, 0)?
+    let _ = render(b, mut warnings, mut gpu, caps, blank, targets, mut encs, step, true, 0)?
     drain_video(b, mut route, mut encs, true)?
     returns(b, mut route)
     Host.span(3, warm)
@@ -536,10 +559,14 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
     let blend = Dissolve {}
     let trans = TransitionState {}
     defer release_transitions(mut trans)
+    let off = offscreen_pool_new(ENGINE_OFFSCREEN_BASE, ENGINE_MAX_MASK_BANKS, ENGINE_MAX_OFFSCREEN_BYTES)
+    defer release_offscreen_pool(mut off, mut gpu)
+    let lcache = LayoutCache {}
     if full_mode { sync_transition_media(mut trans, b, setup, cfg, true) }
     let monitor_open = [false; 6]
     let monitor_spec = [Monitor {}; 6]
     let monitor_session = [0u64; 6]
+    let clip_anchors = [ClipAnchor {}, ClipAnchor {}, ClipAnchor {}, ClipAnchor {}, ClipAnchor {}, ClipAnchor {}, ClipAnchor {}, ClipAnchor {}]
     let voices = mixer_with(setup, clips, 0, vst2_filters)?
     let local = mixer_with(setup, clips, 0, vst2_filters)?
     let pub_feed = mixer_with(setup, clips, 0, vst2_filters)?
@@ -556,11 +583,12 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
     let retained: Vec<Option<u64>> = []
     let previous = Demand { version, roots_rev: std.u64.MAX }
     let caught = 0i64
+    let iso_wait_since = 0u64
     while !b.halt.load(.Acquire) {
         let frame = b.slots.recv() ?? fail fault("media deadline queue exhausted")
         let slot = frame.slot
         let due = frame.due
-        if slot == 0 { clock.origin = due }
+        if slot == 0 { clock.origin = due; mute_gate_set_origin(b, due) }
         if media_rt && slot%60 == 0 && Host.policy_default() {
             let _ = Host.set_realtime_thread(media_period, std.num.max(2000000u32, media_period/2), media_period)
         }
@@ -665,19 +693,27 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                 sides = next_sides
                 let vst2_changed = update.vst2_filters != vst2_filters
                 let refresh = sources_changed || inputs_changed || clips_changed || vst2_changed || !retained.is_empty() || d.wasm != previous.wasm || sound_graph_gen(next) != mix.graph_gen
+                let old_priv = if slot != 0 { snapshot_private_voices(mix, previous) } else { [] }
                 if refresh || filtered != mix.filtered || isocast.proto.get(next.raw, "audio") != isocast.proto.get(setup.raw, "audio") {
                     old_sigs = [(v.name.clone(), v.source_sig.clone()) for v in mix.voices]
+                    let latched = if refresh { snapshot_vst_latches(mix, air, clean, local, voices, d.epoch != previous.epoch) } else { [] }
                     if live_remix_with(mut local, mut mix, mut air, mut clean, mut voices, next, clips, cfg.log, update.vst2_filters) {
                         vst2_filters = update.vst2_filters.clone()
                         remixed = true
                         retained = []
                         wasm_remix_with(mut pub_feed, mut iso_feed, next, clips, vst2_filters)?
-                        if refresh { Host.vst_close(6) }
+                        if refresh { Host.vst_close(6); restore_vst_latches(mut mix, mut air, mut clean, mut local, mut voices, latched) }
                     } else { retained = retained_slots(mix, next, clips) }
+                }
+                if !old_priv.is_empty() {
+                    clear_dropped_private_reach(b.wasm, old_priv, d, mut pub_feed, mut mix, mut air, mut clean, mut local, mut voices)
                 }
                 let next_inputs: Vec<VideoInput> = if full_mode { video_inputs(next, !cfg.screen_script.is_empty()) } else { [] }
                 for prior in wanted {
-                    if !next_inputs.contains(prior) { input_notice(b, prior.id, 0) }
+                    if !next_inputs.contains(prior) {
+                        input_notice(b, prior.id, 0)
+                        b.source_sizes.with { mut m => let _ = m.remove(prior.id) }
+                    }
                 }
                 wanted = next_inputs
                 live_hidden = update.hidden.clone()
@@ -692,6 +728,11 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                     clear_stinger_cues(mut mix)
                     clear_stinger_cues(mut air)
                     clear_stinger_cues(mut clean)
+                }
+                // Replacing Cover art while covered is a cut: drop old Cover delay history
+                // without letting unrelated restricted edits reset Cover's delay ring.
+                if d.covered && (try isocast.proto.authorize_cover_commit(.LocalMcp { client: "cover-delay" }, true, setup, next)).is_err() {
+                    off.cover_delay_gen = off.cover_delay_gen.wrapping_add(1)
                 }
                 setup.raw = next.raw.clone()
                 setup.sources = next.sources.clone()
@@ -726,6 +767,38 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             for i in 16u64..wanted.len() { input_notice(b, wanted[i].id, 7) }
             if !screen.doc.is_null() { release_screens(mut screen) }
         }
+        if full_mode && !outputs_open {
+            let open_log = ""
+            let (opened_views, opened_caps) = open_outputs(setup, rate, cfg.require_hw, caps, b, cfg, mut route, mut encs, mut open_log)?
+            views = opened_views
+            enc_caps = .Some(opened_caps)
+            outputs_open = true
+            timing.info.sessions = route.hub.sessions()
+            if isocast.proto.flag(isocast.proto.get(setup.raw, "developer"), "enabled", false) {
+                b.encoder_log.with { mut text => text = open_log.clone() }
+                let _ = b.disk.try_send(.EncoderLog)
+            }
+            let promoted_iso_ch: Vec<(str, u8)> = []
+            if audio && (views.any { v => !v.source.is_empty() }) {
+                for id in isocast.control.iso_inputs(setup) {
+                    if mix.isos.len() >= 13 { fail fault("recording.iso.audio: at most 13 independent tracks") }
+                    let ch = iso_channel_count(setup, id, cfg.os)
+                    let session = audio_session_channels(recording_audio_kbps(setup, cfg.os, ch), ch) ?? fail fault("ISO AAC encoder unavailable")
+                    aac.push_linear(move session)
+                    promoted_iso_ch.push((id.clone(), ch))
+                    mix.isos.push(IsoAudio { id: id.clone(), channels: ch, frame: mix.frame.clone(), block: audiograph.Block.silence() })
+                }
+            }
+            b.iso_channels.with { mut slot => slot = promoted_iso_ch }
+            let warm_targets: Vec<compositor.OutputSpec> = []
+            for enc in mut encs { warm_targets.push(target(mut enc)?) }
+            let warm_blank = compositor.Scene.new(setup.canvas.width, setup.canvas.height, std.num.max(1u64, d.epoch))
+            warm_blank.layers.push(compositor.Layer.solid(1, compositor.Rgba.black(), compositor.Rect.full(setup.canvas.width, setup.canvas.height), 1))
+            let _ = render(b, mut warnings, mut gpu, caps, warm_blank, warm_targets, mut encs, step, true, 0)?
+            drain_video(b, mut route, mut encs, true)?
+            returns(b, mut route)
+            dispatch(b, mut route)?
+        }
         report_images(b, mut images)
         report_pictures(b, mut pic_bank)
         report_texts(b, mut text_bank)
@@ -748,6 +821,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                 d.duration_ticks = previous.duration_ticks
                 d.tr = previous.tr.clone()
                 retarget_scene_sounds(mut d, setup, prev_scene_id)
+                resolve_retarget_keys(mut d, setup, wasm_key_edges(b.wasm, d.wasm))
             } else {
                 scene_delayed = false
             }
@@ -771,6 +845,12 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                 if tap.external && tap.inputs is .Some(inputs) { poll_external(b, mut external, inputs, d, clock.origin, due, !active)? } else { true }
             } else { poll_external(b, mut external, setup, d, clock.origin, due, !active)? }
         let start = d.session > 0 && d.session != session && ready
+        if start && d.record {
+            if iso_wait_since == 0 { iso_wait_since = due.to_u64() }
+            if !iso_capture_ready(feeds, views, due.to_u64(), iso_wait_since) { start = false }
+        } else if !d.record {
+            iso_wait_since = 0
+        }
         // The debug incident ends an ISO or restarts the program encoder.
         let arm = d.debug && !cfg.inject.is_empty() && !injected && active && frame_no > 0 && !d.paused && !done && !split
         if d.epoch != previous.epoch && slot > 0 {
@@ -797,7 +877,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         let flush_d = if need_flush { align_flush_demand(previous, d, mix, remixed, old_sigs, retained) } else { previous.clone() }
         let will_flush = need_flush && wasm_on
         if will_flush && !ports.is_empty() {
-            pull_audio(b, mut ports, mut mix.isos, cfg.os, due.to_u64(), clock.origin, flush_d, false)
+            pull_audio(b, mut ports, mut mix.isos, cfg.os, setup, due.to_u64(), clock.origin, flush_d, false)
             pulled_audio = true
         }
         if wasm_on { let _ = wasm_collect(b.wasm) }
@@ -837,12 +917,12 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             }
         }
         if previous.live && !d.live {
-            Host.vst_close(2)
+            Host.vst_close(2); clear_vst_privacy_bus(mut clean)
             clear_stinger_cues(mut clean)
             if !d.replaying && !d.portrait_live { clear_stinger_cues(mut air) }
         }
         if (previous.live || previous.replaying || previous.portrait_live) && !d.live && !d.replaying && !d.portrait_live {
-            Host.vst_close(1)
+            Host.vst_close(1); clear_vst_privacy_bus(mut air)
             clear_stinger_cues(mut air)
         }
         if done || split {
@@ -864,8 +944,8 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             }
             if split { rebase_stinger_cues(mut mix, split_cur, split_next, split_end) }
             if done {
-                Host.vst_close(0)
-                Host.vst_close(3)
+                Host.vst_close(0); clear_vst_privacy_bus(mut mix)
+                Host.vst_close(3); clear_vst_privacy_bus(mut local)
                 Host.vst_close(5)
             }
             finish_path(mut screen, b, previous, take)?
@@ -876,6 +956,14 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         }
         if start || split {
             if start {
+                iso_wait_since = 0
+                let enc_soft = !encs.is_empty() && encs[0].software
+                let iso_lim = match enc_caps {
+                    .Some(ec) => encoder_iso_limits(setup, ec, caps),
+                    .None => codec_iso_limits(setup),
+                }
+                sync_iso_encoders_for_take(b, mut warnings, mut gpu, caps, iso_lim, mut route, mut encs, mut views, mut feeds,
+                    setup, rate, enc_soft, step, d.epoch)?
                 total = 0
                 clear_stinger_cues(mut mix)
                 mix.stinger_last_changed = d.changed
@@ -894,7 +982,9 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             active = true
             ended = false
             let reserve = (isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "keep_free_gb").as_f64() ?? 1.0)*1e9
-            if !enqueue_write(b, .Begin { take, delay: mix.delay, reserve, audio }) { fail fault("take queue") }
+            let locked_sizes = take_iso_sizes(views, route.program)
+            notice(b, .TakeSizes { take, sizes: locked_sizes })
+            if !enqueue_write(b, .Begin { take, delay: mix.delay, reserve, audio, sizes: locked_sizes }) { fail fault("take queue") }
             if !split { notice(b, .Started { origin: due }) }
         }
         if active && d.paused != previous.paused {
@@ -924,17 +1014,22 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                         mix.cursor, tail_end, mix.filtered, mut pub_feed, mut iso_feed, mix, air)?
                 }
                 audio_flush(b, mut route, mut mix, mut aac, mut shm, ports, flush_d, PROGRAM, samples(frame_no, fps))?
+                observe_clip_anchors(mix, mut clip_anchors)
                 route.disk = false
             }
             clear_stinger_cues(mut mix)
             if !enqueue_write(b, .Flush) { fail fault("pause flush queue") }
         }
+        if d.epoch != previous.epoch { retire_all_private_vsts(mut mix, mut air, mut clean, mut local, mut voices, d.epoch) }
         let audio_reset = d.epoch != previous.epoch || d.paused != previous.paused
         if audio && !ports.is_empty() && (!pulled_audio || audio_reset) {
-            pull_audio(b, mut ports, mut mix.isos, cfg.os, due.to_u64(), clock.origin, d, audio_reset)
+            pull_audio(b, mut ports, mut mix.isos, cfg.os, setup, due.to_u64(), clock.origin, d, audio_reset)
         }
+        let floor_frame = if slot == 0 { 0i64 } else { std.num.max(0i64, (std.num.max(due, ticks()) - clock.origin) / 2940) }
+        sync_capture_floors(mut mix, mut air, mut clean, mut voices, mut pub_feed, d, route.disk || route.live || d.remote > 0, floor_frame)
         let listening = false
         for p in ports { if p.spec.kind == "output" && p.stream.is_some() { listening = true } }
+        publish_vst_demand(mix, air, clean, local, voices, d, audio && route.disk, audio && route.live, audio && d.live && d.vod, listening, d.remote > 0)
         wasm_step(b.wasm, setup, d, fps, !retained.is_empty(), active, route.disk, route.live, listening, sides,
             mut pub_feed, mut iso_feed, mut mix, mut air, mut clean, mut local, mut voices)
         let live_extra = std.num.min(MAX_LIVE_COMP, std.num.max(live_lead(mix, d), wasm_live_lead(mix, d, fps)))
@@ -944,7 +1039,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         let latency = std.num.max(live_hold(base_latency, live_extra, fps), wasm_out_hold)
         // After Stop a pinned preview can still need a privacy or cover-media draw.
         let cover_refresh = d.covered && (d.epoch != previous.epoch || d.version != previous.version)
-        let idle = !route.disk && !cover_refresh && (d.paused || (ended && d.epoch == previous.epoch && d.version == previous.version))
+        let idle = !route.disk && !cover_refresh && iso_wait_since == 0 && (d.paused || (ended && d.epoch == previous.epoch && d.version == previous.version))
         if d.watching == 0 && !d.portrait && !d.replaying && !d.broadcast && (idle || done) {
             if active && d.paused && !done {
                 // Keep media clips advancing on the engine clock while paused so
@@ -955,6 +1050,11 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                     setup, d, clip_outgoing_scene(trans, d, due), mut images)
                 sync_late_clips(mut clips, fps, mut local, mut mix, mut air, mut clean, mut voices, mut pub_feed, mut iso_feed)
                 if full_mode { report_images(b, mut images) }
+            }
+            if !route.disk && !route.live && !listening && d.remote == 0 {
+                reconcile_clip_anchors(mut clip_anchors, clips, setup, fps)
+                finish_clip_anchors(mut clip_anchors, audio && active && d.paused, d,
+                    false, local, false, voices, false, mix, false, clean, false, air)
             }
             if d.epoch != previous.epoch {
                 notice(b, .CoverApplied { epoch: d.epoch, drawn: false, active, take, file_slot: frame_no, on: d.covered })
@@ -968,6 +1068,9 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         let outputs: Vec<compositor.OutputSpec> = []
         let extra: Vec<compositor.OutputSpec> = []
         for i in 0..d.monitors.len() {
+            // open_outputs must run before any monitor encoder is subscribed so
+            // program keeps session 1 and views stays aligned with encs.
+            if !outputs_open { break }
             let watch = d.monitors[i]
             if watch.viewers == 0 { continue }
             let changed_spec = monitor_open[i] && (monitor_spec[i].width != watch.width || monitor_spec[i].height != watch.height ||
@@ -989,10 +1092,15 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                         finish_one(mut gpu, mut encs[e_idx], true)?
                         collect(b, mut route, mut encs[e_idx], encs[e_idx].pool.live() > 0)?
                         let _ = route.hub.unsubscribe(MONITOR+i)
-                        let _ = route.hub.drain()
+                        dispatch(b, mut route)?
+                        let tail = Vec.new_linear<Encoder>()
+                        defer close_outputs(move tail)
+                        let prev_bank = take_and_close_encoder(mut encs, e_idx, mut tail)
+                        let mbank = if prev_bank != 0 { prev_bank } else { sink_bank(MONITOR+i) }
                         let session = subscribe(mut route, config, MONITOR+i)?
-                        let next_enc = encoder(config, session, true, !cfg.require_hw)?
-                        dispose(std.mem.replace(mut encs[e_idx], move next_enc))
+                        dispatch(b, mut route)?
+                        let next_enc = encoder_at(config, session, mbank, true, !cfg.require_hw)?
+                        restore_encoder_slot(mut encs, move next_enc, mut tail)
                         for v in mut views {
                             if v.monitor && v.watch == i { v.width = watch.width; v.height = watch.height }
                         }
@@ -1001,7 +1109,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                     }
                 } else {
                     let session = subscribe(mut route, config, MONITOR+i)?
-                    let enc = encoder(config, session, true, !cfg.require_hw)?
+                    let enc = encoder_at(config, session, sink_bank(MONITOR+i), true, !cfg.require_hw)?
                     encs.push_linear(move enc)
                     views.push(View { monitor: true, watch: i, stream: true, width: watch.width, height: watch.height })
                     monitor_open[i] = true
@@ -1014,14 +1122,17 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         let base_monitor = if !external.pages.is_empty() || !external.inputs.is_empty() { 9600u64 } else if ports.is_empty() { 0u64 } else { 3072u64 }
         let monitor_hold = std.num.max(live_hold(base_monitor, live_extra, fps), wasm_hold)
         let monitor_end = samples(slot.to_u64()+1, fps).saturating_sub(monitor_hold)
+        reconcile_clip_anchors(mut clip_anchors, clips, setup, fps)
         if listening {
             let local_end = capture_ready_end(local, d, ports, monitor_end, false, true, false)
             if local.cursor+8192 < local_end || d.epoch != previous.epoch || d.paused != previous.paused {
                 local.cursor = local_end.saturating_sub(samples(1, fps))
             }
+            apply_clip_anchors(mut local, clip_anchors)
             monitor_sound(b, mut local, d, clock.origin, local_end, mut ports, true)?
+            observe_clip_anchors(local, mut clip_anchors)
         }
-        if previous.remote > 0 && d.remote == 0 { Host.vst_close(4) }
+        if previous.remote > 0 && d.remote == 0 { Host.vst_close(4); clear_vst_privacy_bus(mut voices) }
         if d.remote > 0 {
             let voices_end = capture_ready_end(voices, d, ports, monitor_end, false, false, false)
             if previous.remote == 0 || d.epoch != previous.epoch {
@@ -1029,13 +1140,29 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                 voices.cursor = voices_end.saturating_sub(samples(1, fps))
                 voices.opus_cursor = voices.cursor
             }
+            apply_clip_anchors(mut voices, clip_anchors)
             monitor_sound(b, mut voices, d, clock.origin, voices_end, mut ports, false)?
+            observe_clip_anchors(voices, mut clip_anchors)
         }
         let hold = if setup.cover.is_object() { 14400u64 + live_extra } else { latency }
         if audio && b.wasm.has_specs.load(.Acquire) {
-            if route.disk { mix.origin = samples(slot.to_u64(), fps).saturating_sub(samples(frame_no, fps)) }
-            if d.live && d.vod { clean.origin = samples(slot.to_u64(), fps).saturating_sub(samples(vod_frames, fps)) }
-            if route.live { air.origin = samples(slot.to_u64(), fps).saturating_sub(samples(broadcast_frames, fps)) }
+            if route.disk {
+                apply_clip_anchors(mut mix, clip_anchors)
+                mix.origin = samples(slot.to_u64(), fps).saturating_sub(samples(frame_no, fps))
+                mix.tone_base = mix.origin.to_i64()
+            }
+            if d.live && d.vod {
+                apply_clip_anchors(mut clean, clip_anchors)
+                clean.origin = samples(slot.to_u64(), fps).saturating_sub(samples(vod_frames, fps))
+                clean.tone_base = samples(slot.to_u64(), fps).to_i64()-samples(vod_frames, fps).to_i64()
+            }
+            if route.live {
+                apply_clip_anchors(mut air, clip_anchors)
+                air.origin = samples(slot.to_u64(), fps).saturating_sub(samples(broadcast_frames, fps))
+                air.tone_base = samples(slot.to_u64(), fps).to_i64()-samples(broadcast_frames, fps).to_i64()
+            }
+            apply_clip_anchors(mut pub_feed, clip_anchors)
+            apply_clip_anchors(mut iso_feed, clip_anchors)
             let next_fno = if route.disk { frame_no + 1 } else { frame_no }
             let next_tot = if route.disk { total + 1 } else { total }
             let next_vod = if d.live && d.vod { vod_frames + 1 } else { vod_frames }
@@ -1126,6 +1253,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             } else {
                 pull_video(b, mut feeds, cfg.os, setup, d, due.to_u64(), setup_hidden_apps(setup, live_hidden))
             }
+            report_live_capture_sizes(b, mut feeds)
         }
         let live = pictures(feeds, d.epoch)
         external_pictures(external, mut live, d.epoch, duration)
@@ -1138,9 +1266,16 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         }
         if d.idr != previous.idr && d.live { route.forced = route.stream }
         if zoom_active(screen) {
+            let screen_sec = (slot.to_f64()+0.5)/fps.to_f64()
             if !full_mode {
-                if tap.scripted && tap.inputs is .Some(inputs) { refresh_screens(mut screen, inputs, d)? }
-            } else { refresh_screens(mut screen, setup, d)? }
+                if tap.scripted && tap.inputs is .Some(inputs) {
+                    refresh_screens(mut screen, inputs, d)?
+                    sync_scripted_apps(mut screen, b, inputs, d, cfg.os, setup_hidden_apps(inputs, live_hidden), screen_sec)
+                }
+            } else {
+                refresh_screens(mut screen, setup, d)?
+                sync_scripted_apps(mut screen, b, setup, d, cfg.os, setup_hidden_apps(setup, live_hidden), screen_sec)
+            }
             // A pair of toggles between deadlines leaves the desired bit
             // unchanged. Consume one edge per picture so the compositor and
             // take metadata observe the same sequence, even for a rapid tap.
@@ -1163,6 +1298,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         scene_motion_with_data(mut motion, mut setup, d, due, text_values, text_bank.file_texts, text_file_ver)
         advance_clips(mut clips, slot.to_u64(), fps, d.epoch, pts, duration, setup, d, clip_outgoing_scene(trans, d, due), mut images)
         sync_late_clips(mut clips, fps, mut local, mut mix, mut air, mut clean, mut voices, mut pub_feed, mut iso_feed)
+        reconcile_clip_anchors(mut clip_anchors, clips, setup, fps)
         if full_mode { report_images(b, mut images) }
         sync_motion_warning(b, mut warnings, motion.last_warning)
         advance_texts(mut text_bank, mut clips, b, setup, d, motion.layout_texts, cfg, d.epoch, pts, duration, due)
@@ -1181,38 +1317,59 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         }
         let draw_setup = active_render_setup(motion, setup, d)
         let max_layers = caps.max_layers.to_u64()
-        let scene = program_frame(mut gpu, caps, b, mut blend, mut trans, draw_setup, d, due, index,
+        let pslot = slot.to_u64()
+        let live_lctx = LayoutCtx {
+            values: text_values.clone(),
+            file_texts: text_bank.file_texts.clone(),
+            file_ver: text_file_ver,
+            domain: .Live,
+            pre_solved: false,
+            sized_top: full_mode,
+        }
+        offscreen_begin_tick(mut off, mut gpu, d.epoch, d.covered)
+        // Priority order: program -> extra-canvas recordings/streams -> virtual camera
+        // -> monitors -> source ISOs -> shared preview/multiview feeds -> snapshots.
+        let scene = program_frame(mut gpu, caps, b, mut blend, mut trans, mut off, mut lcache, live_lctx, draw_setup, d, due, index, pslot,
             live, clips, outgoing_clips(pinned, clips, pinned_live, d.epoch), .None, mut screen, max_layers)
-        if d.camera_out.generation != 0 {
-            camera_picture(mut gpu, caps, draw_setup, scene, d, index, due, live, clips, mut screen)
+        let prog_fence = render(b, mut warnings, mut gpu, caps, scene, outputs, mut encs, duration, force, route.forced)?
+        offscreen_note_fence(mut off, prog_fence)
+        for tier in [0u8, 1u8, 2u8] {
+            for i in 0..extra.len() {
+                if extra_render_tier(views[view_ids[i]]) != tier { continue }
+                let view = views[view_ids[i]].clone()
+                view.pattern_slot = .Some(pslot)
+                view.time_ns = due_to_ns(due)
+                let state = d.clone()
+                let watch = d.monitors[view.watch]
+                let joining = watch.revision != previous.monitors[view.watch].revision
+                // Local source ISOs stay continuous under Cover. Only this
+                // private recording path bypasses the viewer's cover scene.
+                if !view.source.is_empty() && !view.stream && !view.monitor { state.covered = false }
+                if view.monitor && !watch.program { state.scene = monitor_scene_index(setup, watch) ?? setup.scenes.len() }
+                let view_setup = active_render_setup(motion, setup, state)
+                let ex_dom = if d.covered && !state.covered { CacheDomain.Private } else { CacheDomain.Live }
+                let isolated = if state.covered {
+                    compose_resolved(mut gpu, caps, mut off, mut lcache, live_lctx, view_setup, state, index, view, [], clips, .None, mut screen, .Draw, false, ex_dom, max_layers)
+                } else {
+                    compose_resolved(mut gpu, caps, mut off, mut lcache, live_lctx, view_setup, state, index, view, live, clips, .None, mut screen, .Draw, false, ex_dom, max_layers)
+                }
+                let delta = if view.monitor { mediatime.TICKS_PER_SEC.to_i64()/watch.fps.to_i64() } else { duration }
+                let ex_fence = render(b, mut warnings, mut gpu, caps, isolated, extra[i..i+1], mut encs, delta, force || (view.monitor && joining), route.forced)?
+                offscreen_note_fence(mut off, ex_fence)
+            }
+            if tier == 0u8 && d.camera_out.generation != 0 {
+                camera_picture(mut gpu, caps, mut off, mut lcache, live_lctx, draw_setup, scene, d, index, pslot, due, live, clips, mut screen)
+            }
         }
         if d.watching != 0 || previous.watching != 0 {
             for feed in mut d.feeds { feed.fps = std.num.min(feed.fps, preview_fps) }
-            share_picture(mut gpu, caps, mut rings, b, draw_setup, scene, d, index, due, live, clips, mut screen)
-        }
-        render(b, mut warnings, mut gpu, caps, scene, outputs, mut encs, duration, force, route.forced)?
-        for i in 0..extra.len() {
-            let view = views[view_ids[i]].clone()
-            view.time_ns = due_to_ns(due)
-            let state = d.clone()
-            let watch = d.monitors[view.watch]
-            let joining = watch.revision != previous.monitors[view.watch].revision
-            // Local source ISOs stay continuous under Cover. Only this
-            // private recording path bypasses the viewer's cover scene.
-            if !view.source.is_empty() && !view.stream && !view.monitor { state.covered = false }
-            if view.monitor && !watch.program { state.scene = monitor_scene_index(setup, watch) ?? setup.scenes.len() }
-            let view_setup = active_render_setup(motion, setup, state)
-            let isolated = if state.covered { compose_bounded(view_setup, state, index, view, [], clips, max_layers) }
-                else { compose_bounded(view_setup, state, index, view, live, clips, max_layers) }
-            screens(mut screen, mut isolated, state, view_setup, view, false)
-            let delta = if view.monitor { mediatime.TICKS_PER_SEC.to_i64()/watch.fps.to_i64() } else { duration }
-            render(b, mut warnings, mut gpu, caps, isolated, extra[i..i+1], mut encs, delta, force || (view.monitor && joining), route.forced)?
+            share_picture(mut gpu, caps, mut off, mut lcache, live_lctx, mut rings, b, draw_setup, scene, d, index, pslot, due, live, clips, mut screen)
         }
         if !warnings.tick_warned { warnings.render = "" }
         // Submit only after the recording and live outputs. Let them catch
         // up before spending another GPU pass on a waiting viewer.
         if snapshot is .Some(r) && (!(route.disk || route.live) || (depth == 0 && elapsed_us(ticks(), due) < budget)) {
-            draw_snapshot(mut tap, mut gpu, caps, r, full_mode, draw_setup, d, index, due, scene, live, clips, pic_bank, text_bank, cfg, feeds, external, mut screen, !cfg.screen_script.is_empty())
+            draw_snapshot(mut tap, mut gpu, caps, mut off, mut lcache, r, full_mode, draw_setup, d, index, pslot, due, scene, live, clips, pic_bank, text_bank, cfg, feeds, external, mut screen, !cfg.screen_script.is_empty())
         }
         if route.disk && !source_failed && (view_ids.any { id => !views[id].stream }) { iso_frames += 1 }
         if d.epoch != previous.epoch {
@@ -1244,12 +1401,16 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         }
         if route.disk {
             mix.origin = samples(slot.to_u64(), fps).saturating_sub(samples(frame_no, fps))
-            mix.tone_base = if setup.cover.is_object() { mix.origin.to_i64() } else { 0i64 }
+            mix.tone_base = mix.origin.to_i64()
             audio_floor(mut mix, d, due, frame_no, fps)
             sync_stinger_audio(mut mix, trans, d, due, frame_no, fps)
             frame_no += 1
             total += 1
-            if audio { audio_to(b, mut route, mut mix, mut aac, mut shm, ports, d, PROGRAM, samples(frame_no, fps).saturating_sub(latency), false)? }
+            if audio {
+                apply_clip_anchors(mut mix, clip_anchors)
+                audio_to(b, mut route, mut mix, mut aac, mut shm, ports, d, PROGRAM, samples(frame_no, fps).saturating_sub(latency), false)?
+                observe_clip_anchors(mix, mut clip_anchors)
+            }
             if frame_no%6 == 0 { notice(b, .Audible(mix.audible)); mix.audible = false }
             if frame_no%6 == 0 { notice(b, .Levels { rows: controller_levels(retained, levels(mix, d, mut ports)), version: d.version, epoch: d.epoch }) }
             if frame_no%6 == 0 || (retire_index != 0 && frame_no == 1) {
@@ -1259,21 +1420,29 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         // Both stream tracks need the same privacy window. Reserve the
         // 200 ms mix window, a frame deadline and AAC priming/overlap.
         if audio && d.live && d.vod {
-            clean.tone_base = samples(if setup.cover.is_object() { slot.to_u64() } else { index }, fps).to_i64()-samples(vod_frames, fps).to_i64()
+            clean.tone_base = samples(slot.to_u64(), fps).to_i64()-samples(vod_frames, fps).to_i64()
             audio_floor(mut clean, d, due, vod_frames, fps)
             sync_stinger_audio(mut clean, trans, d, due, vod_frames, fps)
             clean.origin = samples(slot.to_u64(), fps).saturating_sub(samples(vod_frames, fps))
             vod_frames += 1
+            apply_clip_anchors(mut clean, clip_anchors)
             audio_to(b, mut route, mut clean, mut aac, mut shm, ports, d, ARCHIVE, samples(vod_frames, fps).saturating_sub(hold), false)?
+            observe_clip_anchors(clean, mut clip_anchors)
         }
         if audio && (d.live || d.replaying || d.portrait_live) {
-            air.tone_base = samples(if setup.cover.is_object() { slot.to_u64() } else { index }, fps).to_i64()-samples(broadcast_frames, fps).to_i64()
+            air.tone_base = samples(slot.to_u64(), fps).to_i64()-samples(broadcast_frames, fps).to_i64()
             audio_floor(mut air, d, due, broadcast_frames, fps)
             sync_stinger_audio(mut air, trans, d, due, broadcast_frames, fps)
             air.origin = samples(slot.to_u64(), fps).saturating_sub(samples(broadcast_frames, fps))
             broadcast_frames += 1
+            apply_clip_anchors(mut air, clip_anchors)
             audio_to(b, mut route, mut air, mut aac, mut shm, ports, d, STREAM, samples(broadcast_frames, fps).saturating_sub(hold), false)?
+            observe_clip_anchors(air, mut clip_anchors)
         }
+        finish_clip_anchors(mut clip_anchors, audio && active && d.paused, d,
+            listening, local, d.remote > 0, voices,
+            audio && route.disk, mix, audio && d.live && d.vod, clean,
+            audio && (d.live || d.replaying || d.portrait_live), air)
         if !route.disk && slot%6 == 0 {
             if d.live || d.portrait_live { notice(b, .Audible(air.audible)) }
             notice(b, .Levels { rows: controller_levels(retained, levels(air, d, mut ports)), version: d.version, epoch: d.epoch })

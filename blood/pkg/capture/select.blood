@@ -1,0 +1,608 @@
+namespace capture
+
+// Pure, cross-platform camera format selection matching the Rust reference
+// backends on macOS, Linux and Windows, plus shared VideoFormat inventory
+// merging.
+
+@derive(std.Eq, Copy)
+pub struct FormatQuery {
+    pub canvas_w: u32,
+    pub canvas_h: u32,
+    pub canvas_fps: u32,
+    pub req_w: u32 = 0,
+    pub req_h: u32 = 0,
+    pub req_size: bool = false,
+    pub req_fps: u32 = 0,
+    pub has_req_fps: bool = false,
+}
+
+// ---------------------------------------------------------------------------
+// macOS AVFoundation format selection
+
+@derive(std.Eq, Copy)
+pub struct MacFormat {
+    pub format_index: u32,
+    pub width: u32,
+    pub height: u32,
+    pub fourcc: u32,
+    pub min_fps: f64,
+    pub max_fps: f64,
+    pub min_dur_val: i64,
+    pub min_dur_scale: i32,
+    pub max_dur_val: i64,
+    pub max_dur_scale: i32,
+}
+
+@derive(std.Eq, Copy)
+pub struct MacChoice {
+    pub format_index: u32,
+    pub width: u32,
+    pub height: u32,
+    pub dur_val: i64,
+    pub dur_scale: i32,
+    pub fps: u32,
+}
+
+pub const FOURCC_420V: u32 = 0x34323076u32
+pub const FOURCC_420F: u32 = 0x34323066u32
+
+/// Exact 64x64 -> 128-bit unsigned product split as (hi, lo).
+priv fn mul_u128(a: u64, b: u64) -> (u64, u64) {
+    let a0 = a & 0xffff_ffffu64
+    let a1 = a >> 32
+    let b0 = b & 0xffff_ffffu64
+    let b1 = b >> 32
+    let p00 = a0 * b0
+    let p01 = a0 * b1
+    let p10 = a1 * b0
+    let p11 = a1 * b1
+    let mid = (p00 >> 32) + (p01 & 0xffff_ffffu64) + (p10 & 0xffff_ffffu64)
+    let lo = (p00 & 0xffff_ffffu64) | (mid << 32)
+    let hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32)
+    (hi, lo)
+}
+
+/// Exact rational comparison of two positive CMTime durations (a_val/a_scale vs b_val/b_scale).
+priv fn cmp_duration(a_val: i64, a_scale: i32, b_val: i64, b_scale: i32) -> i32 {
+    if a_val <= 0 || a_scale <= 0 || b_val <= 0 || b_scale <= 0 { return 0 }
+    let (lh, ll) = mul_u128(a_val.to_u64(), b_scale.to_u64())
+    let (rh, rl) = mul_u128(b_val.to_u64(), a_scale.to_u64())
+    if lh != rh { if lh < rh { -1 } else { 1 } }
+    else if ll != rl { if ll < rl { -1 } else { 1 } }
+    else { 0 }
+}
+
+/// Clamp `1 / target_fps` into `[min_dur, max_dur]` using exact rational
+/// comparison, preserving the device's own endpoint value and timescale on
+/// fixed-rate ranges (e.g. UVC `1000000/60000240`).
+pub fn clamp_duration(target_fps: u32, min_val: i64, min_scale: i32, max_val: i64, max_scale: i32) -> (i64, i32) {
+    let (lo_v, lo_s, hi_v, hi_s) = if cmp_duration(min_val, min_scale, max_val, max_scale) <= 0 {
+        (min_val, min_scale, max_val, max_scale)
+    } else {
+        (max_val, max_scale, min_val, min_scale)
+    }
+    if cmp_duration(lo_v, lo_s, hi_v, hi_s) == 0 {
+        return (lo_v, lo_s)
+    }
+    let desired_scale = std.num.max(1u32, target_fps).to_i32()
+    if cmp_duration(1, desired_scale, lo_v, lo_s) <= 0 {
+        (lo_v, lo_s)
+    } else if cmp_duration(1, desired_scale, hi_v, hi_s) >= 0 {
+        (hi_v, hi_s)
+    } else {
+        (1, desired_scale)
+    }
+}
+
+priv fn rate_from_duration(val: i64, scale: i32) -> Option<f64> {
+    if val <= 0 || scale <= 0 { return .None }
+    let r = scale.to_f64() / val.to_f64()
+    if r.is_finite() && r > 0.0 { .Some(r) } else { .None }
+}
+
+priv fn mac_score_gt(
+    a_fps: u32, a_fits: bool, a_size: u64, a_orient: bool, a_pix: u8,
+    b_fps: u32, b_fits: bool, b_size: u64, b_orient: bool, b_pix: u8,
+) -> bool {
+    if a_fps != b_fps { return a_fps > b_fps }
+    if a_fits != b_fits { return a_fits }
+    if a_size != b_size { return a_size > b_size }
+    if a_orient != b_orient { return a_orient }
+    a_pix > b_pix
+}
+
+/// Choose a macOS camera format matching `crates/isocast-platform-macos/src/camera.rs:choose_format`.
+/// Without an explicit request: highest frame rate up to the canvas rate, then
+/// largest size that fits on the canvas either way round (else smallest larger
+/// one), same orientation as the canvas, then 420v > 420f > other.
+pub fn select_macos_format(formats: [MacFormat], q: FormatQuery) -> Option<MacChoice> {
+    let canvas_w = q.canvas_w
+    let canvas_h = q.canvas_h
+    let canvas_fps = q.canvas_fps
+    let req_w = q.req_w
+    let req_h = q.req_h
+    let req_size = q.req_size
+    let req_fps = q.req_fps
+    let has_req_fps = q.has_req_fps
+    let target = (if has_req_fps { req_fps } else { canvas_fps }).to_f64()
+    let has_best = false
+    let best_fps = 0u32
+    let best_fits = false
+    let best_size = 0u64
+    let best_orient = false
+    let best_pix = 0u8
+    let best_choice = MacChoice { format_index: 0, width: 0, height: 0, dur_val: 0, dur_scale: 0, fps: 0 }
+
+    let c_max = std.num.max(canvas_w, canvas_h)
+    let c_min = std.num.min(canvas_w, canvas_h)
+    let c_land = canvas_w >= canvas_h
+
+    for f in formats {
+        if f.width == 0 || f.height == 0 { continue }
+        if req_size && (f.width != req_w || f.height != req_h) { continue }
+        if f.min_dur_val <= 0 || f.min_dur_scale <= 0 || f.max_dur_val <= 0 || f.max_dur_scale <= 0 { continue }
+        let (rate, dur_val, dur_scale) = if target >= f.min_fps - 0.01 && target <= f.max_fps + 0.01 {
+            let rounded = std.num.max(1.0, target.round()).to_u32()
+            let (dv, ds) = clamp_duration(rounded, f.min_dur_val, f.min_dur_scale, f.max_dur_val, f.max_dur_scale)
+            (rate_from_duration(dv, ds) ?? target, dv, ds)
+        } else if f.max_fps < target {
+            (f.max_fps, f.min_dur_val, f.min_dur_scale)
+        } else {
+            (f.min_fps, f.max_dur_val, f.max_dur_scale)
+        }
+        if has_req_fps && (rate - target).abs() > 0.5 { continue }
+        let fps = std.num.max(1.0, rate.round()).to_u32()
+        let area = f.width.to_u64() * f.height.to_u64()
+        let fits = std.num.max(f.width, f.height) <= c_max && std.num.min(f.width, f.height) <= c_min
+        let size_key = if fits { area } else { std.u64.MAX - area }
+        let orient = (f.width >= f.height) == c_land
+        let pix: u8 = if f.fourcc == FOURCC_420V { 2 } else if f.fourcc == FOURCC_420F { 1 } else { 0 }
+        let capped_fps = std.num.min(fps, canvas_fps)
+        if !has_best || mac_score_gt(capped_fps, fits, size_key, orient, pix,
+                best_fps, best_fits, best_size, best_orient, best_pix) {
+            has_best = true
+            best_fps = capped_fps
+            best_fits = fits
+            best_size = size_key
+            best_orient = orient
+            best_pix = pix
+            best_choice = MacChoice { format_index: f.format_index, width: f.width, height: f.height,
+                dur_val, dur_scale, fps }
+        }
+    }
+    if has_best { .Some(best_choice) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Linux V4L2 format selection
+
+pub const V4L2_YUYV: u32 = 0x56595559u32
+pub const V4L2_NV12: u32 = 0x3231564eu32
+pub const V4L2_BGR24: u32 = 0x33524742u32
+pub const V4L2_RGB24: u32 = 0x33424752u32
+pub const V4L2_MJPEG: u32 = 0x47504a4du32
+pub const V4L2_JPEG: u32 = 0x4745504au32
+
+pub fn v4l2_fourcc_name(code: u32) -> str {
+    let bytes = [
+        (code & 0xffu32).to_u8(),
+        ((code >> 8) & 0xffu32).to_u8(),
+        ((code >> 16) & 0xffu32).to_u8(),
+        ((code >> 24) & 0xffu32).to_u8(),
+    ]
+    for i in 0u64..4 {
+        if bytes[i] < 0x21u8 || bytes[i] > 0x7eu8 { bytes[i] = '?' }
+    }
+    std.text.from_utf8_lossy(bytes[0..4])
+}
+
+/// Lower rank is preferred at equal size and rate: uncompressed YUYV before
+/// NV12, before packed RGB/BGR, before MJPEG.
+pub fn linux_pixel_rank(fourcc: u32) -> Option<u8> {
+    if fourcc == V4L2_YUYV { .Some(0) }
+    else if fourcc == V4L2_NV12 { .Some(1) }
+    else if fourcc == V4L2_BGR24 || fourcc == V4L2_RGB24 { .Some(2) }
+    else if fourcc == V4L2_MJPEG || fourcc == V4L2_JPEG { .Some(3) }
+    else { .None }
+}
+
+pub fn linux_pixel_fits(fourcc: u32, width: u32, height: u32) -> bool {
+    if width == 0 || height == 0 || width > 8192 || height > 8192 { return false }
+    if fourcc == V4L2_YUYV || fourcc == V4L2_NV12 { ((width | height) & 1u32) == 0 }
+    else { linux_pixel_rank(fourcc).is_some() }
+}
+
+/// Nominal integer rate from `fps_num / fps_den` (within 0.5% of 1..=240).
+pub fn nominal_fps(fps_num: u32, fps_den: u32) -> Option<u32> {
+    if fps_num == 0 || fps_den == 0 { return .None }
+    let num = fps_num.to_u64()
+    let den = fps_den.to_u64()
+    let fps = (num + den / 2) / den
+    if fps < 1 || fps > 240 { return .None }
+    let exact = fps * den
+    let diff = if num >= exact { num - exact } else { exact - num }
+    if diff * 1000 <= exact * 5 { .Some(fps.to_u32()) } else { .None }
+}
+
+pub fn expand_stepwise_sizes(min_w: u32, max_w: u32, step_w: u32, min_h: u32, max_h: u32, step_h: u32) -> Vec<(u32, u32)> {
+    let candidates: Vec<(u32, u32)> = [
+        (320, 240), (640, 360), (640, 480), (800, 600),
+        (960, 540), (1024, 768), (1280, 720), (1280, 960),
+        (1600, 1200), (1920, 1080), (2560, 1440), (3840, 2160),
+        (max_w, max_h), (min_w, min_h),
+    ]
+    let lo_w = std.num.max(1u32, min_w)
+    let hi_w = std.num.min(8192u32, max_w)
+    let lo_h = std.num.max(1u32, min_h)
+    let hi_h = std.num.min(8192u32, max_h)
+    let out: Vec<(u32, u32)> = []
+    for (w, h) in candidates {
+        if w < lo_w || w > hi_w || h < lo_h || h > hi_h { continue }
+        if step_w > 1 && (w - min_w) % step_w != 0 { continue }
+        if step_h > 1 && (h - min_h) % step_h != 0 { continue }
+        if !(out.any { p => p.0 == w && p.1 == h }) { out.push((w, h)) }
+    }
+    out
+}
+
+pub fn expand_rate_range(fast_num: u32, fast_den: u32, slow_num: u32, slow_den: u32) -> Vec<(u32, u32, u32)> {
+    if fast_num == 0 || fast_den == 0 || slow_num == 0 || slow_den == 0 { return [] }
+    let high = fast_num.to_f64() / fast_den.to_f64()
+    let low = slow_num.to_f64() / slow_den.to_f64()
+    let common: [u32; 17] = [1, 2, 5, 10, 15, 20, 24, 25, 30, 48, 50, 60, 90, 100, 120, 144, 240]
+    let out: Vec<(u32, u32, u32)> = []
+    for i in 0u64..17 {
+        let fps = common[i]
+        let v = fps.to_f64()
+        if v >= low - 1e-6 && v <= high + 1e-6 {
+            out.push((fps, 1u32, fps))
+        }
+    }
+    out
+}
+
+@derive(std.Eq, Copy)
+pub struct LinuxMode {
+    pub fourcc: u32,
+    pub width: u32,
+    pub height: u32,
+    pub num: u32,
+    pub den: u32,
+    /// Nominal integer fps, or 0 when driver reports no interval (e.g. v4l2loopback).
+    pub fps: u32,
+}
+
+priv fn u32_diff(a: u32, b: u32) -> u32 { if a >= b { a - b } else { b - a } }
+
+priv fn linux_score_lt(
+    a_size: u64, a_fps: u32, a_rank: u8,
+    b_size: u64, b_fps: u32, b_rank: u8,
+) -> bool {
+    if a_size != b_size { return a_size < b_size }
+    if a_fps != b_fps { return a_fps < b_fps }
+    a_rank < b_rank
+}
+
+/// Choose a Linux V4L2 mode matching `crates/isocast-platform-linux/src/camera.rs:select`.
+pub fn select_linux_format(modes: [LinuxMode], q: FormatQuery) -> Option<LinuxMode> {
+    let req_w = q.req_w
+    let req_h = q.req_h
+    let req_size = q.req_size
+    let req_fps = q.req_fps
+    let has_req_fps = q.has_req_fps
+    let want_w = if req_size { req_w } else { q.canvas_w }
+    let want_h = if req_size { req_h } else { q.canvas_h }
+    let want_fps = if has_req_fps { req_fps } else { q.canvas_fps }
+
+    let has_best = false
+    let best_size = 0u64
+    let best_fps = 0u32
+    let best_rank = 255u8
+    let best_mode = LinuxMode { fourcc: 0, width: 0, height: 0, num: 0, den: 0, fps: 0 }
+
+    for m in modes {
+        let .Some(rank) = linux_pixel_rank(m.fourcc) else { continue }
+        if !linux_pixel_fits(m.fourcc, m.width, m.height) { continue }
+        if req_size && (m.width != req_w || m.height != req_h) { continue }
+        if has_req_fps && m.fps != 0 && m.fps != req_fps { continue }
+        let size_diff = u32_diff(m.width, want_w).to_u64() + u32_diff(m.height, want_h).to_u64()
+        let fps_diff = if m.fps == 0 { 1000u32 } else { u32_diff(m.fps, want_fps) }
+        if !has_best || linux_score_lt(size_diff, fps_diff, rank, best_size, best_fps, best_rank) {
+            has_best = true
+            best_size = size_diff
+            best_fps = fps_diff
+            best_rank = rank
+            best_mode = m
+        }
+    }
+    if has_best { .Some(best_mode) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Windows Media Foundation format selection
+
+pub const WIN_FMT_NV12: u32 = 0
+pub const WIN_FMT_YUY2: u32 = 1
+pub const WIN_FMT_UYVY: u32 = 2
+pub const WIN_FMT_RGB32: u32 = 3
+pub const WIN_FMT_ARGB32: u32 = 4
+pub const WIN_FMT_RGB24: u32 = 5
+pub const WIN_FMT_MJPG: u32 = 6
+
+pub fn win_pixel_name(code: u32) -> str {
+    match code {
+        0 => "NV12", 1 => "YUY2", 2 => "UYVY", 3 => "RGB32",
+        4 => "ARGB32", 5 => "RGB24", 6 => "MJPG", _ => "NV12",
+    }
+}
+
+pub fn win_pixel_rank(code: u32) -> u8 {
+    if code <= 6 { code.to_u8() } else { 7u8 }
+}
+
+@derive(std.Eq, Copy)
+pub struct WinMode {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub rate_num: u32,
+    pub rate_den: u32,
+    pub pixel_code: u32,
+    /// True when NV12 is non-BT.709 or full-range (tie-breaker matching Rust).
+    pub nv12_color_penalty: bool,
+}
+
+priv fn win_score_lt(
+    a_size: u64, a_fps: u32, a_rank: u8, a_exact: u64, a_pen: u8,
+    b_size: u64, b_fps: u32, b_rank: u8, b_exact: u64, b_pen: u8,
+) -> bool {
+    if a_size != b_size { return a_size < b_size }
+    if a_fps != b_fps { return a_fps < b_fps }
+    if a_rank != b_rank { return a_rank < b_rank }
+    if a_exact != b_exact { return a_exact < b_exact }
+    a_pen < b_pen
+}
+
+/// Choose a Windows Media Foundation camera format matching
+/// `crates/isocast-platform-windows/src/camera.rs:select_format`.
+/// Returns the index into `modes`.
+pub fn select_windows_format(modes: [WinMode], q: FormatQuery) -> Option<u64> {
+    let req_w = q.req_w
+    let req_h = q.req_h
+    let req_size = q.req_size
+    let req_fps = q.req_fps
+    let has_req_fps = q.has_req_fps
+    let want_w = if req_size { req_w } else { q.canvas_w }
+    let want_h = if req_size { req_h } else { q.canvas_h }
+    let want_fps = if has_req_fps { req_fps } else { q.canvas_fps }
+
+    let has_best = false
+    let best_idx = 0u64
+    let best_size = 0u64
+    let best_fps = 0u32
+    let best_rank = 255u8
+    let best_exact = 0u64
+    let best_pen = 255u8
+
+    for i in 0..modes.len() {
+        let m = modes[i]
+        if m.width == 0 || m.height == 0 || m.rate_den == 0 { continue }
+        if req_size && (m.width != req_w || m.height != req_h) { continue }
+        if has_req_fps && m.fps != req_fps { continue }
+        let size_diff = u32_diff(m.width, want_w).to_u64() + u32_diff(m.height, want_h).to_u64()
+        let fps_diff = u32_diff(m.fps, want_fps)
+        let rank = win_pixel_rank(m.pixel_code)
+        let target_num = want_fps.to_u64() * m.rate_den.to_u64()
+        let cur_num = m.rate_num.to_u64()
+        let num_diff = if cur_num >= target_num { cur_num - target_num } else { target_num - cur_num }
+        let exact_diff = num_diff.saturating_mul(1_000_000) / m.rate_den.to_u64()
+        let pen: u8 = if m.pixel_code == WIN_FMT_NV12 && m.nv12_color_penalty { 1 } else { 0 }
+        if !has_best || win_score_lt(size_diff, fps_diff, rank, exact_diff, pen,
+                best_size, best_fps, best_rank, best_exact, best_pen) {
+            has_best = true
+            best_idx = i
+            best_size = size_diff
+            best_fps = fps_diff
+            best_rank = rank
+            best_exact = exact_diff
+            best_pen = pen
+        }
+    }
+    if has_best { .Some(best_idx) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Shared VideoFormat merging and sorting for inventory
+
+priv fn round_rate(r: f64) -> f64 { (r * 1000.0).round() / 1000.0 }
+
+/// Merge format observations by `(width, height, pixel_format)`, deduplicate
+/// rates/ranges, and sort largest-first `(width * height, width)` descending.
+pub fn merge_video_formats(entries: Vec<VideoFormat>) -> Vec<VideoFormat> {
+    let merged: Vec<VideoFormat> = []
+    for e in entries {
+        if e.width == 0 || e.height == 0 { continue }
+        let found = merged.find_index { m => m.width == e.width && m.height == e.height && m.pixel_format == e.pixel_format }
+        if found is .Some(idx) {
+            for r in e.frame_rate_ranges {
+                let rr = FrameRateRange { min: round_rate(r.min), max: round_rate(r.max) }
+                if !merged[idx].frame_rate_ranges.contains(rr) { merged[idx].frame_rate_ranges.push(rr) }
+            }
+            for fps in e.frame_rates {
+                let rf = round_rate(fps)
+                if !merged[idx].frame_rates.contains(rf) { merged[idx].frame_rates.push(rf) }
+            }
+        } else {
+            let ranges: Vec<FrameRateRange> = []
+            for r in e.frame_rate_ranges {
+                let rr = FrameRateRange { min: round_rate(r.min), max: round_rate(r.max) }
+                if !ranges.contains(rr) { ranges.push(rr) }
+            }
+            let rates: Vec<f64> = []
+            for fps in e.frame_rates {
+                let rf = round_rate(fps)
+                if !rates.contains(rf) { rates.push(rf) }
+            }
+            merged.push(VideoFormat { width: e.width, height: e.height, pixel_format: e.pixel_format.clone(),
+                frame_rates: rates, frame_rate_ranges: ranges })
+        }
+    }
+    for m in mut merged {
+        // Sort ranges by max descending, min descending.
+        for i in 0..m.frame_rate_ranges.len() {
+            for j in i + 1..m.frame_rate_ranges.len() {
+                let a = m.frame_rate_ranges[i]
+                let b = m.frame_rate_ranges[j]
+                if b.max > a.max || (b.max == a.max && b.min > a.min) {
+                    m.frame_rate_ranges[i] = b
+                    m.frame_rate_ranges[j] = a
+                }
+            }
+        }
+        if m.frame_rates.is_empty() && !m.frame_rate_ranges.is_empty() {
+            for r in m.frame_rate_ranges {
+                if !m.frame_rates.contains(r.max) { m.frame_rates.push(r.max) }
+            }
+        }
+        // Sort frame_rates ascending.
+        for i in 0..m.frame_rates.len() {
+            for j in i + 1..m.frame_rates.len() {
+                if m.frame_rates[j] < m.frame_rates[i] {
+                    let t = m.frame_rates[i]
+                    m.frame_rates[i] = m.frame_rates[j]
+                    m.frame_rates[j] = t
+                }
+            }
+        }
+    }
+    // Sort formats by area descending, width descending, pixel_format ascending.
+    for i in 0..merged.len() {
+        for j in i + 1..merged.len() {
+            let a = merged[i]
+            let b = merged[j]
+            let area_a = a.width.to_u64() * a.height.to_u64()
+            let area_b = b.width.to_u64() * b.height.to_u64()
+            let swap = if area_b != area_a { area_b > area_a }
+                else if b.width != a.width { b.width > a.width }
+                else { b.pixel_format < a.pixel_format }
+            if swap {
+                let tmp = merged[i].clone()
+                merged[i] = merged[j].clone()
+                merged[j] = tmp
+            }
+        }
+    }
+    merged
+}
+
+/// Convert a big-endian FourCC (e.g. macOS CVPixelBuffer OSType) to printable text.
+pub fn fourcc_be_name(code: u32) -> str {
+    let bytes = [
+        ((code >> 24) & 0xffu32).to_u8(),
+        ((code >> 16) & 0xffu32).to_u8(),
+        ((code >> 8) & 0xffu32).to_u8(),
+        (code & 0xffu32).to_u8(),
+    ]
+    let printable = true
+    for i in 0u64..4 {
+        if bytes[i] < 0x20u8 || bytes[i] > 0x7eu8 { printable = false }
+    }
+    if printable { std.text.from_utf8_lossy(bytes[0..4]) } else { "0x${std.enc.hex_str(bytes)}" }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+priv fn mk_mac(idx: u32, w: u32, h: u32, fcc: u32, min_f: f64, max_f: f64, min_v: i64, min_s: i32, max_v: i64, max_s: i32) -> MacFormat {
+    MacFormat {
+        format_index: idx, width: w, height: h, fourcc: fcc, min_fps: min_f, max_fps: max_f,
+        min_dur_val: min_v, min_dur_scale: min_s, max_dur_val: max_v, max_dur_scale: max_s,
+    }
+}
+
+test "macOS camera format selection matches Rust rules" {
+    // 1) 30 fps webcam on a 1080p60 canvas opens at 1080p30 instead of failing.
+    let cam30 = [
+        mk_mac(0, 1280, 720, FOURCC_420V, 30.0, 30.0, 1, 30, 1, 30),
+        mk_mac(1, 1920, 1080, FOURCC_420V, 30.0, 30.0, 1, 30, 1, 30),
+    ]
+    let q1080 = FormatQuery { canvas_w: 1920, canvas_h: 1080, canvas_fps: 60 }
+    let c1 = select_macos_format(cam30, q1080) ?? { assert false; return }
+    assert c1.format_index == 1 && c1.width == 1920 && c1.height == 1080 && c1.fps == 30
+
+    // 2) 1080p60 beats 4K30 and 720p120 on a 1080p60 canvas.
+    let multi = [
+        mk_mac(0, 3840, 2160, FOURCC_420V, 30.0, 30.0, 1, 30, 1, 30),
+        mk_mac(1, 1280, 720, FOURCC_420V, 120.0, 120.0, 1, 120, 1, 120),
+        mk_mac(2, 1920, 1080, FOURCC_420F, 60.0, 60.0, 1, 60, 1, 60),
+        mk_mac(3, 1920, 1080, FOURCC_420V, 60.0, 60.0, 1, 60, 1, 60),
+    ]
+    let c2 = select_macos_format(multi, q1080) ?? { assert false; return }
+    assert c2.format_index == 3 && c2.width == 1920 && c2.height == 1080 && c2.fps == 60
+
+    // 3) No 4:3 1920x1440 on a 1080p canvas when 1920x1080 fits; on vertical 1080x1920 canvas 1920x1080 still fits.
+    let aspect = [
+        mk_mac(0, 1920, 1440, FOURCC_420V, 30.0, 30.0, 1, 30, 1, 30),
+        mk_mac(1, 1920, 1080, FOURCC_420V, 30.0, 30.0, 1, 30, 1, 30),
+        mk_mac(2, 1280, 720, FOURCC_420V, 30.0, 30.0, 1, 30, 1, 30),
+    ]
+    let c3 = select_macos_format(aspect, q1080) ?? { assert false; return }
+    assert c3.format_index == 1
+    let c3v = select_macos_format(aspect, FormatQuery { canvas_w: 1080, canvas_h: 1920, canvas_fps: 60 }) ?? { assert false; return }
+    assert c3v.format_index == 1
+
+    // 4) Discrete UVC interval 1000000/60000240 keeps exact endpoint CMTime.
+    let uvc = [mk_mac(0, 1920, 1080, FOURCC_420V, 60.00024, 60.00024, 1000000, 60000240, 1000000, 60000240)]
+    let c4 = select_macos_format(uvc, q1080) ?? { assert false; return }
+    assert c4.dur_val == 1000000 && c4.dur_scale == 60000240 && c4.fps == 60
+
+    // 5) Explicit size/fps constraints reject mismatches.
+    assert select_macos_format(cam30, FormatQuery { req_w: 3840, req_h: 2160, req_size: true, ..q1080 }).is_none()
+    assert select_macos_format(cam30, FormatQuery { req_w: 1920, req_h: 1080, req_size: true, req_fps: 60, has_req_fps: true, ..q1080 }).is_none()
+    let c5 = select_macos_format(cam30, FormatQuery { req_w: 1280, req_h: 720, req_size: true, req_fps: 30, has_req_fps: true, ..q1080 }) ?? { assert false; return }
+    assert c5.format_index == 0
+}
+
+test "Linux V4L2 camera format selection prefers size, rate, then uncompressed over MJPEG" {
+    assert nominal_fps(30000, 1001) == .Some(30)
+    assert nominal_fps(60000, 1001) == .Some(60)
+    assert v4l2_fourcc_name(V4L2_MJPEG) == "MJPG"
+    assert v4l2_fourcc_name(V4L2_YUYV) == "YUYV"
+
+    let q1080 = FormatQuery { canvas_w: 1920, canvas_h: 1080, canvas_fps: 60 }
+    let modes = [
+        LinuxMode { fourcc: V4L2_MJPEG, width: 1920, height: 1080, num: 30, den: 1, fps: 30 },
+        LinuxMode { fourcc: V4L2_YUYV, width: 640, height: 480, num: 30, den: 1, fps: 30 },
+        LinuxMode { fourcc: V4L2_NV12, width: 1920, height: 1080, num: 30, den: 1, fps: 30 },
+    ]
+    let c1 = select_linux_format(modes, q1080) ?? { assert false; return }
+    assert c1.fourcc == V4L2_NV12 && c1.width == 1920 && c1.height == 1080 && c1.fps == 30
+
+    let mjpeg_only = [
+        LinuxMode { fourcc: V4L2_MJPEG, width: 1920, height: 1080, num: 30, den: 1, fps: 30 },
+        LinuxMode { fourcc: V4L2_YUYV, width: 640, height: 480, num: 30, den: 1, fps: 30 },
+    ]
+    let c2 = select_linux_format(mjpeg_only, q1080) ?? { assert false; return }
+    assert c2.fourcc == V4L2_MJPEG && c2.width == 1920 && c2.height == 1080
+
+    let loop_modes = [LinuxMode { fourcc: V4L2_YUYV, width: 640, height: 360, num: 30, den: 1, fps: 0 }]
+    let c3 = select_linux_format(loop_modes, FormatQuery { req_w: 640, req_h: 360, req_size: true, req_fps: 60, has_req_fps: true, ..q1080 }) ?? { assert false; return }
+    assert c3.width == 640 && c3.height == 360
+}
+
+test "Windows MF camera format selection matches Rust rules" {
+    let q1080 = FormatQuery { canvas_w: 1920, canvas_h: 1080, canvas_fps: 60 }
+    let modes = [
+        WinMode { width: 1920, height: 1080, fps: 30, rate_num: 30, rate_den: 1, pixel_code: WIN_FMT_MJPG, nv12_color_penalty: false },
+        WinMode { width: 1920, height: 1080, fps: 30, rate_num: 30000, rate_den: 1001, pixel_code: WIN_FMT_NV12, nv12_color_penalty: false },
+        WinMode { width: 1920, height: 1080, fps: 30, rate_num: 30, rate_den: 1, pixel_code: WIN_FMT_NV12, nv12_color_penalty: false },
+        WinMode { width: 1280, height: 720, fps: 60, rate_num: 60, rate_den: 1, pixel_code: WIN_FMT_NV12, nv12_color_penalty: false },
+    ]
+    let idx = select_windows_format(modes, q1080) ?? { assert false; return }
+    assert idx == 2
+
+    let idx2 = select_windows_format(modes, FormatQuery { req_fps: 60, has_req_fps: true, ..q1080 }) ?? { assert false; return }
+    assert idx2 == 3
+
+    assert select_windows_format(modes, FormatQuery { req_w: 3840, req_h: 2160, req_size: true, ..q1080 }).is_none()
+}

@@ -4,6 +4,8 @@
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <audioclientactivationparams.h>
+#include <audiopolicy.h>
+#include <tlhelp32.h>
 #include <initguid.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <stdatomic.h>
@@ -11,6 +13,11 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
+
+#ifndef AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+#define AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY 0x08000000
+#endif
 
 /* COM interfaces declared without C UUID definitions in the SDK. */
 static const GUID float_format = {WAVE_FORMAT_IEEE_FLOAT,0,0x0010,{0x80,0,0,0xaa,0,0x38,0x9b,0x71}};
@@ -22,12 +29,14 @@ static const GUID capture_iid = {0xc8adbd64,0xe71e,0x48a0,{0xa4,0xde,0x18,0x5c,0
 static const GUID render_iid = {0xf294acfc,0x3146,0x4483,{0xa7,0xbf,0xad,0xdc,0xa7,0xc2,0x60,0xe2}};
 static const GUID clock_iid = {0xcd63314f,0x3fba,0x4a1b,{0x81,0x2c,0xef,0x96,0x35,0x87,0x28,0xe7}};
 static const GUID completion_iid = {0x41d949ab,0x9862,0x444a,{0x80,0xf6,0xc2,0x61,0x33,0x4d,0xa5,0xeb}};
+static const GUID session_manager2_iid = {0x77aa99a0,0x1bd6,0x484f,{0x8b,0xc7,0x2c,0x65,0x4c,0x9a,0x9b,0x6f}};
+static const GUID session_control2_iid = {0xbfb7ff88,0x7239,0x4fc9,{0x8f,0xa2,0x07,0xc9,0x50,0xbe,0x9c,0x6d}};
 
-enum { Q = 128, CAP = 64, SLOTS = 32, TICKS = 141120000, HNS = 10000000 };
+enum { Q = 128, SLOTS = 32, TICKS = 141120000, HNS = 10000000, MAX_LIST = 4096, MAX_TEXT = 32768 };
 enum { STALE = -1, DEVICE = -2, UNSUPPORTED = -3, INVALID = -4, CAPACITY = -5 };
 typedef struct {
-    uint32_t channels, rate, input, preferred;
-    uint8_t uid[512], name[1024];
+    uint32_t channels, rate, input, preferred, pid, playing;
+    uint8_t uid[2048], name[512], binary[768];
 } Row;
 
 static HRESULT enumerator(IMMDeviceEnumerator **out) {
@@ -43,6 +52,215 @@ static bool unavailable(HRESULT hr) {
 
 static bool utf8(LPCWSTR name, uint8_t *out, int size) {
     return name && WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name, -1, (LPSTR)out, size, NULL, NULL);
+}
+
+static void copy_utf8_trunc(char *dst, size_t cap, const char *src, size_t len) {
+    if (!cap) return;
+    if (len >= cap) {
+        len = cap - 1;
+        while (len > 0 && ((unsigned char)src[len] & 0xC0u) == 0x80u) --len;
+    }
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
+/* Query a process's full Win32 executable path, growing from a 512-unit stack
+ * buffer up to MAX_TEXT (32768) UTF-16 units on ERROR_INSUFFICIENT_BUFFER. */
+static WCHAR *query_image_name_alloc(HANDLE proc) {
+    WCHAR stack[512];
+    DWORD len = 512;
+    if (QueryFullProcessImageNameW(proc, 0, stack, &len)) {
+        if (len == 0 || len >= 512) return NULL;
+        WCHAR *out = malloc(((size_t)len + 1) * sizeof(WCHAR));
+        if (!out) return NULL;
+        memcpy(out, stack, (size_t)len * sizeof(WCHAR));
+        out[len] = 0;
+        return out;
+    }
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) return NULL;
+    WCHAR *heap = malloc((size_t)MAX_TEXT * sizeof(WCHAR));
+    if (!heap) return NULL;
+    len = MAX_TEXT;
+    if (!QueryFullProcessImageNameW(proc, 0, heap, &len) || len == 0 || len >= MAX_TEXT) {
+        free(heap);
+        return NULL;
+    }
+    heap[len] = 0;
+    return heap;
+}
+
+static bool process_path_utf8(DWORD pid, uint8_t *out, int cap) {
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!proc) return false;
+    WCHAR *wbuf = query_image_name_alloc(proc);
+    CloseHandle(proc);
+    if (!wbuf) return false;
+    bool ok = utf8(wbuf, out, cap) && out[0] != 0;
+    free(wbuf);
+    return ok;
+}
+
+static const char *path_basename(const char *path) {
+    const char *slash = strrchr(path, '\\');
+    const char *fslash = strrchr(path, '/');
+    const char *sep = slash && (!fslash || slash > fslash) ? slash : fslash;
+    return sep ? sep + 1 : path;
+}
+
+static int ascii_lower_byte(int c) {
+    return (c >= 'A' && c <= 'Z') ? c + 32 : c;
+}
+
+static int ascii_icmp(const char *a, const char *b) {
+    for (;;) {
+        int ca = ascii_lower_byte((unsigned char)*a++);
+        int cb = ascii_lower_byte((unsigned char)*b++);
+        if (ca != cb) return ca - cb;
+        if (!ca) return 0;
+    }
+}
+
+static void stem_copy(const char *binary, char *dst, size_t cap) {
+    size_t len = strlen(binary);
+    if (len > 4 && ascii_icmp(binary + len - 4, ".exe") == 0) len -= 4;
+    copy_utf8_trunc(dst, cap, binary, len);
+}
+
+static bool is_wspace_ascii(WCHAR c) {
+    return c == L' ' || c == L'\t' || c == L'\r' || c == L'\n' || c == L'\v' || c == L'\f';
+}
+
+static bool clean_display_name(LPCWSTR raw, char *dst, size_t cap) {
+    if (!raw || !cap) return false;
+    size_t total = 0;
+    while (total < MAX_TEXT && raw[total] != 0) ++total;
+    if (total >= MAX_TEXT) return false;
+    size_t start = 0, end = total;
+    while (start < end && is_wspace_ascii(raw[start])) ++start;
+    while (end > start && is_wspace_ascii(raw[end - 1])) --end;
+    if (start == end || raw[start] == L'@') return false;
+    for (size_t i = start; i < end; ++i) {
+        WCHAR c = raw[i];
+        /* Reject C0, DEL and Unicode C1 controls (U+0080..=U+009F). */
+        if (c < 0x20 || (c >= 0x7f && c <= 0x9f)) return false;
+    }
+    int wlen = (int)(end - start);
+    int need = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, raw + start, wlen, NULL, 0, NULL, NULL);
+    if (need <= 0) return false;
+    if ((size_t)need < cap) {
+        if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, raw + start, wlen, dst, need, NULL, NULL))
+            return false;
+        dst[need] = '\0';
+        return true;
+    }
+    char *tmp = malloc((size_t)need + 1);
+    if (!tmp) return false;
+    bool ok = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, raw + start, wlen, tmp, need, NULL, NULL) > 0;
+    if (ok) {
+        tmp[need] = '\0';
+        copy_utf8_trunc(dst, cap, tmp, (size_t)need);
+    }
+    free(tmp);
+    return ok && dst[0] != '\0';
+}
+
+typedef struct {
+    uint32_t pid, playing;
+    bool named;
+    char path[2044];
+    char name[512];
+    char binary[768];
+} AppEntry;
+
+static int cmp_app(const void *pa, const void *pb) {
+    const AppEntry *a = pa, *b = pb;
+    if (a->playing != b->playing) return a->playing ? -1 : 1;
+    int c = ascii_icmp(a->name, b->name);
+    if (c) return c;
+    c = ascii_icmp(a->path, b->path);
+    if (c) return c;
+    return a->pid < b->pid ? -1 : (a->pid > b->pid ? 1 : 0);
+}
+
+static void merge_app(AppEntry **list, size_t *count, size_t *cap,
+                      uint32_t pid, const char *path, const char *disp, bool playing) {
+    for (size_t i = 0; i < *count; ++i) {
+        AppEntry *e = &(*list)[i];
+        if (e->pid == pid && strcmp(e->path, path) == 0) {
+            e->playing |= playing ? 1u : 0u;
+            if (!e->named && disp && disp[0]) {
+                copy_utf8_trunc(e->name, sizeof(e->name), disp, strlen(disp));
+                e->named = true;
+            }
+            return;
+        }
+    }
+    if (*count >= MAX_LIST) return;
+    if (*count == *cap) {
+        size_t ncap = *cap ? *cap * 2 : 32;
+        if (ncap > MAX_LIST) ncap = MAX_LIST;
+        AppEntry *next = realloc(*list, ncap * sizeof *next);
+        if (!next) return;
+        *list = next;
+        *cap = ncap;
+    }
+    AppEntry *e = &(*list)[(*count)++];
+    memset(e, 0, sizeof *e);
+    e->pid = pid;
+    e->playing = playing ? 1u : 0u;
+    copy_utf8_trunc(e->path, sizeof(e->path), path, strlen(path));
+    const char *bin = path_basename(e->path);
+    copy_utf8_trunc(e->binary, sizeof(e->binary), bin, strlen(bin));
+    if (disp && disp[0]) {
+        copy_utf8_trunc(e->name, sizeof(e->name), disp, strlen(disp));
+        e->named = true;
+    } else {
+        stem_copy(e->binary, e->name, sizeof e->name);
+    }
+}
+
+static void collect_device_apps(IMMDevice *device, DWORD own_pid, size_t *budget,
+                                AppEntry **apps, size_t *app_count, size_t *app_cap) {
+    IAudioSessionManager2 *mgr = NULL;
+    IAudioSessionEnumerator *senum = NULL;
+    if (FAILED(IMMDevice_Activate(device, &session_manager2_iid, CLSCTX_ALL, NULL, (void **)&mgr)) || !mgr) return;
+    if (FAILED(IAudioSessionManager2_GetSessionEnumerator(mgr, &senum)) || !senum) goto done;
+    int scount = 0;
+    if (FAILED(IAudioSessionEnumerator_GetCount(senum, &scount)) || scount <= 0) goto done;
+    for (int i = 0; i < scount && *budget > 0; ++i) {
+        --(*budget);
+        IAudioSessionControl *ctrl = NULL;
+        IAudioSessionControl2 *ctrl2 = NULL;
+        if (FAILED(IAudioSessionEnumerator_GetSession(senum, i, &ctrl)) || !ctrl) continue;
+        AudioSessionState state = AudioSessionStateInactive;
+        if (FAILED(IAudioSessionControl_GetState(ctrl, &state)) || state == AudioSessionStateExpired) {
+            IAudioSessionControl_Release(ctrl);
+            continue;
+        }
+        if (SUCCEEDED(IAudioSessionControl_QueryInterface(ctrl, &session_control2_iid, (void **)&ctrl2)) && ctrl2) {
+            if (IAudioSessionControl2_IsSystemSoundsSession(ctrl2) != S_OK) {
+                DWORD pid = 0;
+                if (SUCCEEDED(IAudioSessionControl2_GetProcessId(ctrl2, &pid)) && pid != 0 && pid != own_pid) {
+                    uint8_t path[2044];
+                    if (process_path_utf8(pid, path, sizeof path)) {
+                        LPWSTR wdisp = NULL;
+                        char disp[512] = {0};
+                        if (SUCCEEDED(IAudioSessionControl_GetDisplayName(ctrl, &wdisp)) && wdisp) {
+                            clean_display_name(wdisp, disp, sizeof disp);
+                            CoTaskMemFree(wdisp);
+                        }
+                        merge_app(apps, app_count, app_cap, pid, (const char *)path,
+                                  disp[0] ? disp : NULL, state == AudioSessionStateActive);
+                    }
+                }
+            }
+            IAudioSessionControl2_Release(ctrl2);
+        }
+        IAudioSessionControl_Release(ctrl);
+    }
+done:
+    if (senum) IAudioSessionEnumerator_Release(senum);
+    if (mgr) IAudioSessionManager2_Release(mgr);
 }
 
 static bool describe(IMMDevice *device, LPCWSTR preferred, bool input, Row *r) {
@@ -65,7 +283,9 @@ static bool describe(IMMDevice *device, LPCWSTR preferred, bool input, Row *r) {
         PropVariantClear(&v);
         IPropertyStore_Release(props);
     }
-    if (!r->name[0]) memcpy(r->name, r->uid, sizeof r->uid);
+    if (!r->name[0]) {
+        copy_utf8_trunc((char *)r->name, sizeof(r->name), (const char *)r->uid, strlen((const char *)r->uid));
+    }
     ok = r->rate && r->channels;
 done:
     if (client) IAudioClient_Release(client);
@@ -80,6 +300,9 @@ int32_t blood_wasapi_list(Row *rows, size_t cap) {
     IMMDeviceEnumerator *e = NULL;
     HRESULT hr = enumerator(&e);
     int32_t n = 0;
+    AppEntry *apps = NULL;
+    size_t app_count = 0, app_cap = 0, budget = MAX_LIST;
+    DWORD own_pid = GetCurrentProcessId();
     for (int input = 0; SUCCEEDED(hr) && input <= 1; ++input) {
         EDataFlow flow = input ? eCapture : eRender;
         IMMDeviceCollection *devices = NULL;
@@ -96,6 +319,9 @@ int32_t blood_wasapi_list(Row *rows, size_t cap) {
         for (UINT j = 0; j < count && n < 65537; ++j) {
             IMMDevice *d = NULL;
             if (FAILED(IMMDeviceCollection_Item(devices, j, &d))) continue;
+            if (!input && j < MAX_LIST && budget > 0) {
+                collect_device_apps(d, own_pid, &budget, &apps, &app_count, &app_cap);
+            }
             Row r = {0};
             if (describe(d, id, input != 0, &r)) {
                 if ((size_t)n < cap) rows[n] = r;
@@ -106,6 +332,30 @@ int32_t blood_wasapi_list(Row *rows, size_t cap) {
         CoTaskMemFree(id);
         IMMDeviceCollection_Release(devices);
     }
+    if (app_count > 1) qsort(apps, app_count, sizeof *apps, cmp_app);
+    for (size_t i = 0; i < app_count && n < 65537; ++i) {
+        if ((size_t)n < cap) {
+            Row r = {0};
+            r.input = 1;
+            r.channels = 2;
+            r.rate = 48000;
+            r.pid = apps[i].pid;
+            r.playing = apps[i].playing;
+            memcpy(r.uid, "app:", 4);
+            size_t plen = strnlen(apps[i].path, sizeof(r.uid) - 5);
+            memcpy(r.uid + 4, apps[i].path, plen);
+            r.uid[4 + plen] = 0;
+            size_t nlen = strnlen(apps[i].name, sizeof(r.name) - 1);
+            memcpy(r.name, apps[i].name, nlen);
+            r.name[nlen] = 0;
+            size_t blen = strnlen(apps[i].binary, sizeof(r.binary) - 1);
+            memcpy(r.binary, apps[i].binary, blen);
+            r.binary[blen] = 0;
+            rows[n] = r;
+        }
+        ++n;
+    }
+    free(apps);
     if (e) IMMDeviceEnumerator_Release(e);
     if (SUCCEEDED(co)) CoUninitialize();
     return FAILED(hr) && !unavailable(hr) ? DEVICE : n;
@@ -183,6 +433,239 @@ bool blood_wasapi_wait(uint64_t deadline) {
     return ok;
 }
 
+static bool process_loopback_supported(void) {
+    typedef LONG (WINAPI *RtlGetVersionFn)(PRTL_OSVERSIONINFOW);
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (!ntdll) return false;
+    RtlGetVersionFn fn = (RtlGetVersionFn)GetProcAddress(ntdll, "RtlGetVersion");
+    if (!fn) return false;
+    RTL_OSVERSIONINFOW vi = {0};
+    vi.dwOSVersionInfoSize = sizeof vi;
+    if (fn(&vi) != 0) return false;
+    return vi.dwMajorVersion > 10 || (vi.dwMajorVersion == 10 && vi.dwBuildNumber >= 19041);
+}
+
+static uint64_t ft_to_u64(FILETIME ft) {
+    return ((uint64_t)ft.dwHighDateTime << 32) | (uint64_t)ft.dwLowDateTime;
+}
+
+static uint64_t query_creation_time(DWORD pid, void *ctx) {
+    (void)ctx;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return 0;
+    FILETIME created = {0}, exited = {0}, kernel = {0}, user = {0};
+    bool ok = GetProcessTimes(h, &created, &exited, &kernel, &user) != 0;
+    CloseHandle(h);
+    return ok ? ft_to_u64(created) : 0;
+}
+
+typedef struct { DWORD pid, parent; } ProcEdge;
+typedef struct { DWORD pid; HANDLE handle; } ProcMatch;
+
+/* Keep matches that have no proven matching ancestor. Every traversed edge
+ * must prove both endpoints existed before `taken` and parent < child creation
+ * time, so recycled PIDs never merge unrelated trees. */
+static size_t compute_lineage_roots(const ProcEdge *edges, size_t n_edges,
+                                    const DWORD *matches, size_t n_matches,
+                                    uint64_t taken,
+                                    uint64_t (*created_fn)(DWORD, void *), void *ctx,
+                                    DWORD *out_roots, size_t cap) {
+    size_t out_n = 0;
+    for (size_t i = 0; i < n_matches; ++i) {
+        DWORD pid = matches[i];
+        DWORD cur = pid;
+        uint64_t cur_time = created_fn(pid, ctx);
+        bool is_root = true;
+        if (cur_time != 0 && cur_time < taken) {
+            for (size_t step = 0; step < n_edges; ++step) {
+                DWORD parent = 0;
+                bool found = false;
+                for (size_t j = 0; j < n_edges; ++j) {
+                    if (edges[j].pid == cur) { parent = edges[j].parent; found = true; break; }
+                }
+                if (!found || parent == 0 || parent == cur || parent == pid) break;
+                uint64_t ptime = created_fn(parent, ctx);
+                if (ptime == 0 || ptime >= taken || ptime >= cur_time) break;
+                bool in_matches = false;
+                for (size_t m = 0; m < n_matches; ++m) {
+                    if (matches[m] == parent) { in_matches = true; break; }
+                }
+                if (in_matches) { is_root = false; break; }
+                cur = parent;
+                cur_time = ptime;
+            }
+        }
+        if (is_root && out_n < cap) out_roots[out_n++] = pid;
+    }
+    return out_n;
+}
+
+static bool wcs_eq_ordinal_icase(const WCHAR *a, const WCHAR *b) {
+    return CompareStringOrdinal(a, -1, b, -1, TRUE) == CSTR_EQUAL;
+}
+
+static bool is_unc_path(const WCHAR *p) {
+    if (!p || (p[0] != L'\\' && p[0] != L'/') || (p[1] != L'\\' && p[1] != L'/')) return false;
+    if (p[2] == L'?' && (p[3] == L'\\' || p[3] == L'/')) {
+        return (p[4] == L'U' || p[4] == L'u') &&
+               (p[5] == L'N' || p[5] == L'n') &&
+               (p[6] == L'C' || p[6] == L'c') &&
+               (p[7] == L'\\' || p[7] == L'/');
+    }
+    return true;
+}
+
+/* Verify that a direct exclude:<pid> target is either this process or a
+ * pinned, creation-time-proven ancestor of this process (N3). */
+static int verify_exclude_pid(DWORD pid, HANDLE *out_proc) {
+    *out_proc = NULL;
+    if (!process_loopback_supported()) return UNSUPPORTED;
+    DWORD own = GetCurrentProcessId();
+    if (pid == own) return 0;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
+    if (!h) return UNSUPPORTED;
+    if (WaitForSingleObject(h, 0) != WAIT_TIMEOUT) { CloseHandle(h); return UNSUPPORTED; }
+    FILETIME ft_now = {0};
+    GetSystemTimeAsFileTime(&ft_now);
+    uint64_t taken = ft_to_u64(ft_now);
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) { CloseHandle(h); return UNSUPPORTED; }
+    ProcEdge *edges = calloc(MAX_LIST, sizeof *edges);
+    if (!edges) { CloseHandle(snap); CloseHandle(h); return CAPACITY; }
+    size_t n_edges = 0;
+    bool ok = true;
+    PROCESSENTRY32W pe = {0};
+    pe.dwSize = sizeof pe;
+    BOOL has = Process32FirstW(snap, &pe);
+    while (has) {
+        if (n_edges >= MAX_LIST) { ok = false; break; }
+        edges[n_edges++] = (ProcEdge){pe.th32ProcessID, pe.th32ParentProcessID};
+        has = Process32NextW(snap, &pe);
+    }
+    if (ok && GetLastError() != ERROR_NO_MORE_FILES) ok = false;
+    CloseHandle(snap);
+    if (ok) {
+        DWORD pair[2] = {pid, own};
+        DWORD roots[2] = {0};
+        size_t n_roots = compute_lineage_roots(edges, n_edges, pair, 2, taken,
+                                               query_creation_time, NULL, roots, 2);
+        ok = (n_roots == 1 && roots[0] == pid && WaitForSingleObject(h, 0) == WAIT_TIMEOUT);
+    }
+    free(edges);
+    if (!ok) { CloseHandle(h); return UNSUPPORTED; }
+    *out_proc = h;
+    return 0;
+}
+
+static int resolve_tree(const WCHAR *identity, bool exclude_mode, DWORD *out_pid, HANDLE *out_proc) {
+    *out_pid = 0;
+    *out_proc = NULL;
+    if (!process_loopback_supported()) return UNSUPPORTED;
+    const WCHAR *bs = wcsrchr(identity, L'\\');
+    const WCHAR *fs = wcsrchr(identity, L'/');
+    const WCHAR *sep = bs && (!fs || bs > fs) ? bs : fs;
+    const WCHAR *binary = sep ? sep + 1 : identity;
+    if (!binary[0]) return INVALID;
+
+    FILETIME ft_now = {0};
+    GetSystemTimeAsFileTime(&ft_now);
+    uint64_t taken = ft_to_u64(ft_now);
+
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return exclude_mode ? UNSUPPORTED : DEVICE;
+
+    ProcEdge *edges = calloc(MAX_LIST, sizeof *edges);
+    ProcMatch *matches = calloc(MAX_LIST, sizeof *matches);
+    DWORD *match_pids = calloc(MAX_LIST, sizeof *match_pids);
+    DWORD *roots = calloc(MAX_LIST, sizeof *roots);
+    if (!edges || !matches || !match_pids || !roots) {
+        CloseHandle(snap);
+        free(edges); free(matches); free(match_pids); free(roots);
+        return CAPACITY;
+    }
+
+    size_t n_edges = 0, n_matches = 0;
+    bool denied = false;
+    int rc = 0;
+    PROCESSENTRY32W pe = {0};
+    pe.dwSize = sizeof pe;
+    BOOL has = Process32FirstW(snap, &pe);
+    while (has) {
+        if (n_edges >= MAX_LIST) { rc = exclude_mode ? UNSUPPORTED : CAPACITY; break; }
+        edges[n_edges++] = (ProcEdge){pe.th32ProcessID, pe.th32ParentProcessID};
+        if (wcs_eq_ordinal_icase(pe.szExeFile, binary)) {
+            HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pe.th32ProcessID);
+            if (!h) {
+                DWORD err = GetLastError();
+                if (err == ERROR_ACCESS_DENIED) denied = true;
+                else if (exclude_mode) { rc = UNSUPPORTED; break; }
+            } else if (WaitForSingleObject(h, 0) != WAIT_TIMEOUT) {
+                CloseHandle(h);
+            } else {
+                WCHAR *actual = query_image_name_alloc(h);
+                if (!actual) {
+                    CloseHandle(h);
+                    if (exclude_mode) { rc = UNSUPPORTED; break; }
+                } else {
+                    bool same = wcs_eq_ordinal_icase(actual, identity);
+                    free(actual);
+                    if (same && WaitForSingleObject(h, 0) == WAIT_TIMEOUT) {
+                        if (n_matches >= MAX_LIST - 1) { CloseHandle(h); rc = exclude_mode ? UNSUPPORTED : CAPACITY; break; }
+                        matches[n_matches++] = (ProcMatch){pe.th32ProcessID, h};
+                    } else {
+                        CloseHandle(h);
+                    }
+                }
+            }
+        }
+        has = Process32NextW(snap, &pe);
+    }
+    if (!rc && GetLastError() != ERROR_NO_MORE_FILES) rc = exclude_mode ? UNSUPPORTED : DEVICE;
+    CloseHandle(snap);
+
+    if (!rc && exclude_mode && denied) rc = UNSUPPORTED;
+    if (!rc && n_matches == 0) {
+        if (exclude_mode || denied) {
+            rc = UNSUPPORTED;
+        } else if (is_unc_path(identity)) {
+            /* Avoid blocking the engine thread on an unreachable SMB share. */
+            rc = DEVICE;
+        } else {
+            DWORD attr = GetFileAttributesW(identity);
+            rc = (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) ? DEVICE : INVALID;
+        }
+    }
+    if (!rc && exclude_mode) {
+        DWORD own = GetCurrentProcessId();
+        bool has_own = false;
+        for (size_t i = 0; i < n_matches; ++i) {
+            if (matches[i].pid == own) { has_own = true; break; }
+        }
+        if (!has_own) matches[n_matches++] = (ProcMatch){own, NULL};
+    }
+    if (!rc) {
+        for (size_t i = 0; i < n_matches; ++i) match_pids[i] = matches[i].pid;
+        size_t n_roots = compute_lineage_roots(edges, n_edges, match_pids, n_matches,
+                                               taken, query_creation_time, NULL, roots, MAX_LIST);
+        if (n_roots == 1) {
+            *out_pid = roots[0];
+            for (size_t i = 0; i < n_matches; ++i) {
+                if (matches[i].pid == roots[0] && !*out_proc) {
+                    *out_proc = matches[i].handle;
+                    matches[i].handle = NULL;
+                }
+            }
+        } else {
+            rc = exclude_mode ? UNSUPPORTED : INVALID;
+        }
+    }
+    for (size_t i = 0; i < n_matches; ++i) {
+        if (matches[i].handle) CloseHandle(matches[i].handle);
+    }
+    free(edges); free(matches); free(match_pids); free(roots);
+    return rc;
+}
+
 /* Heap-owned completion, including activation data. The call can time out
  * before the OS completes it. No callback references the opening stack. */
 typedef struct {
@@ -233,6 +716,7 @@ static HRESULT STDMETHODCALLTYPE activated(Completion *cb, IActivateAudioInterfa
 static IActivateAudioInterfaceCompletionHandlerVtbl completion_vtable = {query, add_ref, drop_ref, activated};
 
 static HRESULT process_client(DWORD pid, bool exclude, IAudioClient **out) {
+    if (!process_loopback_supported()) return E_NOTIMPL;
     HMODULE lib = LoadLibraryExW(L"mmdevapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!lib) return E_NOTIMPL;
     typedef HRESULT (WINAPI *Activate)(LPCWSTR, REFIID, PROPVARIANT *, Completion *,
@@ -270,13 +754,21 @@ typedef struct { float pcm[2 * Q]; int64_t pts; } Block;
 typedef struct {
     _Alignas(64) _Atomic unsigned write;
     _Alignas(64) _Atomic unsigned read;
-    Block slots[CAP];
+    unsigned cap; /* power of two, fixed before IAudioClient_Start */
+    Block *slots;
 } Ring;
+
+static unsigned ring_cap_for_rate(unsigned rate) {
+    if (rate > 384000) return 1024;
+    if (rate > 192000) return 512;
+    if (rate > 96000) return 256;
+    return 64;
+}
 
 static bool push(Ring *r, const Block *b) {
     unsigned w = atomic_load_explicit(&r->write, memory_order_relaxed);
-    if (w - atomic_load_explicit(&r->read, memory_order_acquire) == CAP) return false;
-    r->slots[w % CAP] = *b;
+    if (w - atomic_load_explicit(&r->read, memory_order_acquire) >= r->cap) return false;
+    r->slots[w & (r->cap - 1)] = *b;
     atomic_store_explicit(&r->write, w + 1, memory_order_release);
     return true;
 }
@@ -284,23 +776,27 @@ static bool push(Ring *r, const Block *b) {
 static bool pop(Ring *r, Block *b) {
     unsigned i = atomic_load_explicit(&r->read, memory_order_relaxed);
     if (i == atomic_load_explicit(&r->write, memory_order_acquire)) return false;
-    *b = r->slots[i % CAP];
+    *b = r->slots[i & (r->cap - 1)];
     atomic_store_explicit(&r->read, i + 1, memory_order_release);
     return true;
 }
 
-enum { MODE_OUTPUT, MODE_INPUT, MODE_LOOPBACK, MODE_INCLUDE_PID, MODE_EXCLUDE_PID };
+enum {
+    MODE_OUTPUT = 0, MODE_INPUT = 1, MODE_LOOPBACK = 2,
+    MODE_INCLUDE_PID = 3, MODE_EXCLUDE_PID = 4,
+    MODE_INCLUDE_APP = 5, MODE_EXCLUDE_APP = 6
+};
 typedef struct {
     Ring ring;
     Block partial;
     unsigned offset;
     _Atomic uint64_t xruns, frames;
     _Atomic int error;
-    WCHAR uid[512];
-    unsigned mode, first, channels, rate, size;
+    WCHAR *uid;
+    unsigned mode, first, second, channels, rate, size;
     bool stereo;
     DWORD pid;
-    HANDLE thread, stop, ready, event;
+    HANDLE thread, stop, ready, event, target_proc;
     IAudioClient *client;
     IAudioCaptureClient *capture;
     IAudioRenderClient *render;
@@ -315,10 +811,10 @@ static void capture_pcm(Stream *s, const float *src, unsigned n, uint64_t pts) {
     for (unsigned i = 0; i < n; ++i) {
         unsigned j = s->offset;
         if (!j) s->partial.pts = (int64_t)(pts + ticks(i, s->rate));
-        size_t k = (size_t)i * s->channels + s->first;
-        float left = src ? clamp(src[k]) : 0;
+        size_t base = (size_t)i * s->channels;
+        float left = src ? clamp(src[base + s->first]) : 0;
         s->partial.pcm[j] = left;
-        s->partial.pcm[Q + j] = s->stereo && src ? clamp(src[k + 1]) : left;
+        s->partial.pcm[Q + j] = s->stereo ? (src ? clamp(src[base + s->second]) : 0) : left;
         if (++s->offset == Q) {
             if (!push(&s->ring, &s->partial)) atomic_fetch_add(&s->xruns, 1);
             s->offset = 0;
@@ -334,9 +830,15 @@ static void render_pcm(Stream *s, float *dst, unsigned n) {
             atomic_fetch_add(&s->xruns, 1);
             break;
         }
-        size_t k = (size_t)i * s->channels + s->first;
-        dst[k] = s->partial.pcm[s->offset];
-        if (s->stereo) dst[k + 1] = s->partial.pcm[Q + s->offset];
+        size_t base = (size_t)i * s->channels;
+        if (s->stereo) {
+            dst[base + s->first] = s->partial.pcm[s->offset];
+            dst[base + s->second] = s->partial.pcm[Q + s->offset];
+        } else if (s->channels == 1) {
+            dst[base + s->first] = 0.5f * (s->partial.pcm[s->offset] + s->partial.pcm[Q + s->offset]);
+        } else {
+            dst[base + s->first] = s->partial.pcm[s->offset];
+        }
         s->offset = (s->offset + 1) % Q;
     }
     atomic_fetch_add(&s->frames, n);
@@ -387,22 +889,39 @@ static HRESULT write_event(Stream *s) {
 }
 
 static HRESULT initialize(Stream *s, IMMDevice *device, WAVEFORMATEX *f, DWORD flags) {
-    IAudioClient3 *low = NULL;
-    if (device && SUCCEEDED(IAudioClient_QueryInterface(s->client, &client3_iid, (void **)&low))) {
-        UINT32 normal, fundamental, minimum, maximum;
-        HRESULT hr = IAudioClient3_GetSharedModeEnginePeriod(low, f, &normal, &fundamental, &minimum, &maximum);
-        if (SUCCEEDED(hr) && minimum) {
-            hr = IAudioClient3_InitializeSharedAudioStream(low, flags, minimum, f, NULL);
-            IAudioClient3_Release(low);
-            if (SUCCEEDED(hr)) return hr;
-            /* A failed Initialize can leave the instance unusable. */
-            IAudioClient_Release(s->client);
-            s->client = NULL;
-            hr = IMMDevice_Activate(device, &client_iid, CLSCTX_ALL, NULL, (void **)&s->client);
-            if (FAILED(hr)) return hr;
-        } else IAudioClient3_Release(low);
+    if (device && !(flags & AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM)) {
+        IAudioClient3 *low = NULL;
+        if (SUCCEEDED(IAudioClient_QueryInterface(s->client, &client3_iid, (void **)&low))) {
+            UINT32 normal, fundamental, minimum, maximum;
+            HRESULT hr = IAudioClient3_GetSharedModeEnginePeriod(low, f, &normal, &fundamental, &minimum, &maximum);
+            if (SUCCEEDED(hr) && minimum) {
+                hr = IAudioClient3_InitializeSharedAudioStream(low, flags, minimum, f, NULL);
+                IAudioClient3_Release(low);
+                if (SUCCEEDED(hr)) return hr;
+                /* A failed Initialize can leave the instance unusable. */
+                IAudioClient_Release(s->client);
+                s->client = NULL;
+                hr = IMMDevice_Activate(device, &client_iid, CLSCTX_ALL, NULL, (void **)&s->client);
+                if (FAILED(hr)) return hr;
+            } else IAudioClient3_Release(low);
+        }
     }
     return IAudioClient_Initialize(s->client, AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, f, NULL);
+}
+
+static unsigned popcount32(uint32_t x) {
+    unsigned c = 0;
+    while (x) { x &= x - 1; ++c; }
+    return c;
+}
+
+static void fill_float_ext(WAVEFORMATEXTENSIBLE *dst, WORD channels, DWORD rate, DWORD mask) {
+    memset(dst, 0, sizeof *dst);
+    dst->Format = (WAVEFORMATEX){WAVE_FORMAT_EXTENSIBLE, channels, rate,
+        4u * channels * rate, (WORD)(4 * channels), 32, 22};
+    dst->Samples.wValidBitsPerSample = 32;
+    dst->dwChannelMask = popcount32(mask) == channels ? mask : 0;
+    dst->SubFormat = float_format;
 }
 
 static int setup(Stream *s) {
@@ -415,15 +934,32 @@ static int setup(Stream *s) {
     if (s->mode >= MODE_LOOPBACK) flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
     int rc = DEVICE;
     if (s->mode >= MODE_INCLUDE_PID) {
-        HRESULT hr = process_client(s->pid, s->mode == MODE_EXCLUDE_PID, &s->client);
-        if (FAILED(hr)) return unavailable(hr) ? DEVICE : UNSUPPORTED;
+        bool excl = s->mode == MODE_EXCLUDE_PID || s->mode == MODE_EXCLUDE_APP;
+        if (s->mode >= MODE_INCLUDE_APP) {
+            rc = resolve_tree(s->uid, excl, &s->pid, &s->target_proc);
+            if (rc) return rc;
+        } else if (excl) {
+            rc = verify_exclude_pid(s->pid, &s->target_proc);
+            if (rc) return rc;
+        } else {
+            s->target_proc = OpenProcess(SYNCHRONIZE, FALSE, s->pid);
+        }
+        rc = excl ? UNSUPPORTED : DEVICE;
+        HRESULT hr = process_client(s->pid, excl, &s->client);
+        if (FAILED(hr)) return unavailable(hr) ? (excl ? UNSUPPORTED : DEVICE) : UNSUPPORTED;
         /* Process loopback has no physical device mix format. */
         *f = (WAVEFORMATEX){WAVE_FORMAT_IEEE_FLOAT, 2, 48000, 384000, 8, 32, 0};
         flags |= AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
+        s->channels = f->nChannels;
+        s->rate = f->nSamplesPerSec;
+        if (s->first >= s->channels || (s->stereo && (s->second >= s->channels || s->second == s->first))) {
+            rc = INVALID; goto done;
+        }
+        if (FAILED(initialize(s, NULL, f, flags))) { rc = UNSUPPORTED; goto done; }
     } else {
         if (FAILED(enumerator(&e))) goto done;
         EDataFlow direction = s->mode == MODE_INPUT ? eCapture : eRender;
-        if (*s->uid) {
+        if (s->uid && *s->uid) {
             if (FAILED(IMMDeviceEnumerator_GetDevice(e, s->uid, &device))) goto done;
             IMMEndpoint *ep;
             EDataFlow flow;
@@ -437,25 +973,42 @@ static int setup(Stream *s) {
             FAILED(IAudioClient_GetMixFormat(s->client, &mix))) goto done;
         if (!mix->nChannels || mix->nChannels > 64 || mix->nSamplesPerSec > 768000 || !mix->nSamplesPerSec) goto done;
         bool ext = mix->wFormatTag == WAVE_FORMAT_EXTENSIBLE && mix->cbSize >= 22;
-        if (mix->wBitsPerSample == 32 && mix->nBlockAlign == 4 * mix->nChannels &&
+        bool is_float = mix->wBitsPerSample == 32 && mix->nBlockAlign == 4 * mix->nChannels &&
             (mix->wFormatTag == WAVE_FORMAT_IEEE_FLOAT ||
-             (ext && IsEqualGUID(&((WAVEFORMATEXTENSIBLE *)mix)->SubFormat, &float_format)))) {
-            f = mix;
-        } else {
-            *f = (WAVEFORMATEX){WAVE_FORMAT_EXTENSIBLE, mix->nChannels, mix->nSamplesPerSec,
-                4u * mix->nChannels * mix->nSamplesPerSec, (WORD)(4 * mix->nChannels), 32, 22};
-            converted.Samples.wValidBitsPerSample = 32;
-            converted.dwChannelMask = ext ? ((WAVEFORMATEXTENSIBLE *)mix)->dwChannelMask : 0;
-            converted.SubFormat = float_format;
-            flags |= AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
+             (ext && IsEqualGUID(&((WAVEFORMATEXTENSIBLE *)mix)->SubFormat, &float_format)));
+        DWORD mask = ext ? ((WAVEFORMATEXTENSIBLE *)mix)->dwChannelMask : (mix->nChannels == 1 ? 4u : (mix->nChannels == 2 ? 3u : 0u));
+        s->channels = mix->nChannels;
+        if (s->first >= s->channels || (s->stereo && (s->second >= s->channels || s->second == s->first))) {
+            rc = INVALID; goto done;
         }
-    }
-    s->channels = f->nChannels;
-    s->rate = f->nSamplesPerSec;
-    if (s->first >= s->channels || (s->stereo && s->first + 1 >= s->channels)) { rc = INVALID; goto done; }
-    if (FAILED(initialize(s, device, f, flags))) {
-        if (s->mode >= MODE_INCLUDE_PID) rc = UNSUPPORTED;
-        goto done;
+        HRESULT ihr = E_FAIL;
+        if (mix->nSamplesPerSec == 48000 && is_float) {
+            f = mix;
+            s->rate = 48000;
+            ihr = initialize(s, device, f, flags);
+        } else {
+            /* Request 48 kHz float32 with WASAPI's built-in resampler so any
+             * endpoint rate (e.g. 16/24 kHz Bluetooth, 88.2/192/384 kHz DAC)
+             * converts cleanly. Fall back to native float rate if refused. */
+            fill_float_ext(&converted, mix->nChannels, 48000, mask);
+            f = &converted.Format;
+            s->rate = 48000;
+            ihr = initialize(s, device, f, flags | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY);
+            if (FAILED(ihr) && mix->nSamplesPerSec >= 8000 && mix->nSamplesPerSec <= 768000) {
+                IAudioClient_Release(s->client);
+                s->client = NULL;
+                if (SUCCEEDED(IMMDevice_Activate(device, &client_iid, CLSCTX_ALL, NULL, (void **)&s->client))) {
+                    s->rate = mix->nSamplesPerSec;
+                    if (is_float) {
+                        ihr = initialize(s, device, mix, flags);
+                    } else {
+                        fill_float_ext(&converted, mix->nChannels, mix->nSamplesPerSec, mask);
+                        ihr = initialize(s, device, &converted.Format, flags | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM);
+                    }
+                }
+            }
+        }
+        if (FAILED(ihr)) goto done;
     }
     if (FAILED(IAudioClient_SetEventHandle(s->client, s->event))) goto done;
     if (s->mode == MODE_OUTPUT) {
@@ -466,6 +1019,9 @@ static int setup(Stream *s) {
             FAILED(IAudioRenderClient_ReleaseBuffer(s->render, s->size, AUDCLNT_BUFFERFLAGS_SILENT))) goto done;
     } else if (FAILED(IAudioClient_GetService(s->client, &capture_iid, (void **)&s->capture))) goto done;
     IAudioClient_GetService(s->client, &clock_iid, (void **)&s->clock);
+    s->ring.cap = ring_cap_for_rate(s->rate);
+    s->ring.slots = calloc(s->ring.cap, sizeof(Block));
+    if (!s->ring.slots) { rc = CAPACITY; goto done; }
     rc = 0;
 done:
     CoTaskMemFree(mix);
@@ -476,32 +1032,51 @@ done:
 
 static DWORD WINAPI worker(void *arg) {
     Stream *s = arg;
+    bool excl = s->mode == MODE_EXCLUDE_PID || s->mode == MODE_EXCLUDE_APP;
     HRESULT co = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    int rc = SUCCEEDED(co) ? setup(s) : DEVICE;
+    int rc = SUCCEEDED(co) ? setup(s) : (excl ? UNSUPPORTED : DEVICE);
+    if (!rc && s->target_proc && WaitForSingleObject(s->target_proc, 0) != WAIT_TIMEOUT) {
+        rc = excl ? UNSUPPORTED : DEVICE;
+    }
     if (!rc) {
         blood_wasapi_realtime(2666667, 1333333, 2666667);
-        if (FAILED(IAudioClient_Start(s->client))) rc = DEVICE;
+        if (FAILED(IAudioClient_Start(s->client))) rc = excl ? UNSUPPORTED : DEVICE;
     }
     atomic_store(&s->error, rc);
     SetEvent(s->ready);
     if (!rc) {
-        HANDLE waits[2] = {s->stop, s->event};
+        /* In exclude mode check target_proc ahead of event so root exit stops
+         * capture before reading another packet when both are signaled (N2). */
+        HANDLE waits[3] = {s->stop, s->event, s->target_proc};
+        DWORD nwaits = s->target_proc ? 3 : 2;
+        DWORD event_wait = WAIT_OBJECT_0 + 1;
+        DWORD proc_wait = WAIT_OBJECT_0 + 2;
+        if (excl && s->target_proc) {
+            waits[1] = s->target_proc;
+            waits[2] = s->event;
+            proc_wait = WAIT_OBJECT_0 + 1;
+            event_wait = WAIT_OBJECT_0 + 2;
+        }
         for (;;) {
-            DWORD which = WaitForMultipleObjects(2, waits, FALSE, s->mode >= MODE_INCLUDE_PID ? INFINITE : 1000);
+            DWORD which = WaitForMultipleObjects(nwaits, waits, FALSE, s->mode >= MODE_INCLUDE_PID ? INFINITE : 1000);
             if (which == WAIT_OBJECT_0) break;
+            if (s->target_proc && which == proc_wait) {
+                atomic_store(&s->error, excl ? UNSUPPORTED : DEVICE);
+                break;
+            }
             HRESULT hr;
             if (which == WAIT_TIMEOUT) {
                 /* An unplug can also stop event delivery. Check liveness
                  * without advancing a silent loopback endpoint. */
                 UINT32 padding;
                 hr = IAudioClient_GetCurrentPadding(s->client, &padding);
-            } else hr = which == WAIT_OBJECT_0 + 1 ? (s->capture ? read_events(s) : write_event(s)) : E_FAIL;
+            } else hr = which == event_wait ? (s->capture ? read_events(s) : write_event(s)) : E_FAIL;
             if (FAILED(hr)) {
                 /* Invalidated endpoints must be reopened; never synthesize
                  * WouldBlock forever after hot-unplug or a service restart. */
                 if (hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_RESOURCES_INVALIDATED)
                     atomic_fetch_add(&s->xruns, 1);
-                atomic_store(&s->error, DEVICE);
+                atomic_store(&s->error, excl ? UNSUPPORTED : DEVICE);
                 break;
             }
         }
@@ -534,25 +1109,38 @@ static void destroy(Stream *s) {
         WaitForSingleObject(s->thread, INFINITE);
         CloseHandle(s->thread);
     }
+    if (s->target_proc) CloseHandle(s->target_proc);
     if (s->event) CloseHandle(s->event);
     if (s->ready) CloseHandle(s->ready);
     if (s->stop) CloseHandle(s->stop);
+    free(s->ring.slots);
+    free(s->uid);
     _aligned_free(s);
 }
 
-int32_t blood_wasapi_open(const uint8_t *uid, size_t len, uint32_t first, bool stereo,
-                          uint32_t mode, uint32_t pid, uint64_t *handle) {
+int32_t blood_wasapi_open(const uint8_t *uid, size_t len, uint32_t first, uint32_t second,
+                          bool stereo, uint32_t mode, uint32_t pid, uint64_t *handle) {
     *handle = 0;
-    if (len >= 512 || mode > MODE_EXCLUDE_PID || (mode >= MODE_INCLUDE_PID && (!pid || len))) return INVALID;
+    if (len > MAX_TEXT || mode > MODE_EXCLUDE_APP) return INVALID;
+    if ((mode == MODE_INCLUDE_PID || mode == MODE_EXCLUDE_PID) && (!pid || len)) return INVALID;
+    if ((mode == MODE_INCLUDE_APP || mode == MODE_EXCLUDE_APP) && (!len || pid)) return INVALID;
     Stream *s = _aligned_malloc(sizeof *s, 64);
     if (!s) return CAPACITY;
     memset(s, 0, sizeof *s);
-    if (len && (memchr(uid, 0, len) ||
-        !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (LPCCH)uid, (int)len, s->uid, 511))) {
-        destroy(s);
-        return INVALID;
+    if (len) {
+        if (memchr(uid, 0, len)) { destroy(s); return INVALID; }
+        int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (LPCCH)uid, (int)len, NULL, 0);
+        if (wlen <= 0 || wlen >= MAX_TEXT) { destroy(s); return INVALID; }
+        s->uid = malloc(((size_t)wlen + 1) * sizeof(WCHAR));
+        if (!s->uid) { destroy(s); return CAPACITY; }
+        if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (LPCCH)uid, (int)len, s->uid, wlen)) {
+            destroy(s);
+            return INVALID;
+        }
+        s->uid[wlen] = 0;
     }
     s->first = first;
+    s->second = stereo ? second : first;
     s->stereo = stereo;
     s->mode = mode;
     s->pid = pid;
@@ -638,41 +1226,58 @@ int32_t blood_wasapi_stats(uint64_t h, uint64_t *xruns, uint64_t *frames, uint32
 
 static DWORD WINAPI producer(void *arg) {
     Stream *s = arg;
-    float samples[Q * 2];
+    float samples[Q * 4];
     for (unsigned i = 0; i < 10000; ++i) {
         float v = (float)(i + 1) / 10000;
         for (unsigned j = 0; j < Q; ++j) {
-            samples[2 * j] = v;
-            samples[2 * j + 1] = -v;
+            samples[4 * j] = 0.75f;
+            samples[4 * j + 1] = -v;
+            samples[4 * j + 2] = -0.75f;
+            samples[4 * j + 3] = v;
         }
-        while (atomic_load(&s->ring.write) - atomic_load(&s->ring.read) == CAP) SwitchToThread();
+        while (atomic_load(&s->ring.write) - atomic_load(&s->ring.read) >= s->ring.cap) SwitchToThread();
         capture_pcm(s, i & 1 ? NULL : samples, 57, i + 1);
-        capture_pcm(s, i & 1 ? NULL : samples + 114, Q - 57, i + 2);
+        capture_pcm(s, i & 1 ? NULL : samples + 57 * 4, Q - 57, i + 2);
     }
     return 0;
 }
 
 uint32_t blood_wasapi_ring_test(void) {
+    if (ring_cap_for_rate(48000) != 64 || ring_cap_for_rate(96000) != 64 ||
+        ring_cap_for_rate(192000) != 256 || ring_cap_for_rate(384000) != 512 ||
+        ring_cap_for_rate(768000) != 1024) return 0;
     Stream *s = _aligned_malloc(sizeof *s, 64);
     if (!s) return 0;
     memset(s, 0, sizeof *s);
+    const unsigned cap = 64;
+    s->ring.cap = cap;
+    s->ring.slots = calloc(cap, sizeof(Block));
+    if (!s->ring.slots) { _aligned_free(s); return 0; }
     s->rate = 48000;
     s->channels = 2;
+    s->first = 0;
+    s->second = 1;
     s->stereo = true;
     Block b = {0};
     bool ok = !pop(&s->ring, &b);
-    for (unsigned i = 0; i < CAP; ++i) ok &= push(&s->ring, &b);
+    for (unsigned i = 0; i < cap; ++i) ok &= push(&s->ring, &b);
     capture_pcm(s, NULL, Q, 1);
     ok &= atomic_load(&s->xruns) == 1;
-    for (unsigned i = 0; i < CAP; ++i) ok &= pop(&s->ring, &b);
+    for (unsigned i = 0; i < cap; ++i) ok &= pop(&s->ring, &b);
     float dst[2 * Q];
     for (unsigned i = 0; i < Q; ++i) b.pcm[i] = 0.5f;
     ok &= push(&s->ring, &b);
     render_pcm(s, dst, Q - 1);
     render_pcm(s, dst, 2);
     ok &= dst[0] == 0.5f && dst[1] == 0 && dst[2] == 0 && atomic_load(&s->xruns) == 2;
+    // Exercise non-consecutive reversed channels [4, 2] (first=3, second=1) on 4ch input.
+    s->channels = 4;
+    s->first = 3;
+    s->second = 1;
+    s->stereo = true;
+    s->offset = 0;
     HANDLE thread = CreateThread(NULL, 0, producer, s, 0, NULL);
-    if (!thread) { _aligned_free(s); return 0; }
+    if (!thread) { free(s->ring.slots); _aligned_free(s); return 0; }
     for (unsigned i = 0; i < 10000; ++i) {
         while (!pop(&s->ring, &b)) SwitchToThread();
         float v = i & 1 ? 0 : (float)(i + 1) / 10000;
@@ -681,8 +1286,97 @@ uint32_t blood_wasapi_ring_test(void) {
     }
     WaitForSingleObject(thread, INFINITE);
     CloseHandle(thread);
+    free(s->ring.slots);
     _aligned_free(s);
     return ok ? 10000 : 0;
 }
 
+typedef struct { DWORD pid; uint64_t time; } TestTime;
+typedef struct { const TestTime *items; size_t count; } TestTimes;
+static uint64_t lookup_test_time(DWORD pid, void *ctx) {
+    const TestTimes *tt = ctx;
+    for (size_t i = 0; i < tt->count; ++i) {
+        if (tt->items[i].pid == pid) return tt->items[i].time;
+    }
+    return 0;
+}
+
+uint32_t blood_wasapi_tree_test(void) {
+    const ProcEdge edges[] = {{1, 0}, {10, 1}, {15, 10}, {11, 15}, {30, 1}};
+    DWORD roots[8];
+    const DWORD pair[] = {10, 11};
+    // Proven parent chain 10 -> 15 -> 11 collapses to 1 root (10).
+    const TestTime good[] = {{1, 100}, {10, 200}, {15, 300}, {11, 400}, {30, 250}};
+    TestTimes tt = {good, 5};
+    if (compute_lineage_roots(edges, 5, pair, 2, 1000, lookup_test_time, &tt, roots, 8) != 1 || roots[0] != 10) return 0;
+    // Reused parent PID (newer than child) refuses collapse -> 2 roots.
+    const TestTime reused[] = {{1, 100}, {10, 500}, {15, 300}, {11, 400}};
+    tt = (TestTimes){reused, 4};
+    if (compute_lineage_roots(edges, 5, pair, 2, 1000, lookup_test_time, &tt, roots, 8) != 2) return 0;
+    // Tie timestamp refuses collapse -> 2 roots.
+    const TestTime tie[] = {{1, 100}, {10, 200}, {15, 400}, {11, 400}};
+    tt = (TestTimes){tie, 4};
+    if (compute_lineage_roots(edges, 5, pair, 2, 1000, lookup_test_time, &tt, roots, 8) != 2) return 0;
+    // Unreadable intermediate refuses collapse -> 2 roots.
+    const TestTime missing[] = {{1, 100}, {10, 200}, {11, 400}};
+    tt = (TestTimes){missing, 3};
+    if (compute_lineage_roots(edges, 5, pair, 2, 1000, lookup_test_time, &tt, roots, 8) != 2) return 0;
+    // Post-snapshot creation time refuses collapse -> 2 roots.
+    const TestTime late[] = {{1, 100}, {10, 200}, {15, 300}, {11, 1000}};
+    tt = (TestTimes){late, 4};
+    if (compute_lineage_roots(edges, 5, pair, 2, 1000, lookup_test_time, &tt, roots, 8) != 2) return 0;
+    // Independent sibling trees (10 and 30) stay 2 roots (never merge via common launcher 1).
+    const DWORD sib[] = {10, 30};
+    tt = (TestTimes){good, 5};
+    if (compute_lineage_roots(edges, 5, sib, 2, 1000, lookup_test_time, &tt, roots, 8) != 2) return 0;
+    // N1: path_basename handles backslash-only, slash-only, mixed and bare names.
+    if (strcmp(path_basename("C:\\a\\b.exe"), "b.exe") != 0 ||
+        strcmp(path_basename("C:/a/c.exe"), "c.exe") != 0 ||
+        strcmp(path_basename("C:\\a/d.exe"), "d.exe") != 0 ||
+        strcmp(path_basename("C:/a\\e.exe"), "e.exe") != 0 ||
+        strcmp(path_basename("f.exe"), "f.exe") != 0) return 0;
+    // N5: locale-independent ordinal Unicode case-insensitive match.
+    if (!wcs_eq_ordinal_icase(L"\x00dc" L"ber.exe", L"\x00fc" L"ber.exe")) return 0;
+    // N6: clean_display_name rejects @-resources, C0 and C1 controls, and truncates on UTF-8 boundary.
+    char disp[16];
+    if (!clean_display_name(L"  Spotify  ", disp, sizeof disp) || strcmp(disp, "Spotify") != 0) return 0;
+    if (clean_display_name(L"@%SystemRoot%\\AudioSrv.dll,-202", disp, sizeof disp)) return 0;
+    if (clean_display_name(L"a\x0007" L"b", disp, sizeof disp)) return 0;
+    if (clean_display_name(L"a\x0085" L"b", disp, sizeof disp)) return 0;
+    if (clean_display_name(L"a\x009f" L"b", disp, sizeof disp)) return 0;
+    if (!clean_display_name(L"a\x30df", disp, 3) || strcmp(disp, "a") != 0) return 0;
+    // N9: UNC detection avoids blocking GetFileAttributesW on network shares.
+    if (!is_unc_path(L"\\\\server\\share\\app.exe") ||
+        !is_unc_path(L"\\\\?\\UNC\\server\\share\\app.exe") ||
+        is_unc_path(L"\\\\?\\C:\\app.exe") ||
+        is_unc_path(L"C:\\app.exe")) return 0;
+    // N3: verify_exclude_pid accepts self and refuses System PID 4.
+    HANDLE vproc = NULL;
+    int vrc = verify_exclude_pid(GetCurrentProcessId(), &vproc);
+    if (vproc) CloseHandle(vproc);
+    if (vrc != 0 && vrc != UNSUPPORTED) return 0;
+    if (verify_exclude_pid(4, &vproc) != UNSUPPORTED || vproc != NULL) return 0;
+    // Verify self-executable query and fail-closed absent-executable refusal.
+    WCHAR *self_path = query_image_name_alloc(GetCurrentProcess());
+    if (!self_path) return 0;
+    DWORD pid = 0;
+    HANDLE proc = NULL;
+    int rc = resolve_tree(self_path, false, &pid, &proc);
+    free(self_path);
+    if (proc) CloseHandle(proc);
+    if (rc == 0 && pid == 0) return 0;
+    if (rc != 0 && rc != INVALID && rc != UNSUPPORTED) return 0;
+    if (resolve_tree(L"C:\\no-such-dir-p67\\absent.exe", true, &pid, &proc) != UNSUPPORTED) return 0;
+    return 1;
+}
+
 uint32_t blood_wasapi_pid(void) { return GetCurrentProcessId(); }
+
+uint32_t blood_wasapi_self_exe(uint8_t *dst, size_t cap) {
+    if (!cap) return 0;
+    WCHAR *wbuf = query_image_name_alloc(GetCurrentProcess());
+    if (!wbuf) return 0;
+    bool ok = utf8(wbuf, dst, (int)cap);
+    free(wbuf);
+    return ok ? (uint32_t)strnlen((const char *)dst, cap) : 0;
+}

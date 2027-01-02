@@ -1,5 +1,48 @@
 namespace isocastd_core
 
+priv fn each_text(v: std.json.Value, field: str, mut out: Vec<(str, str)>) {
+    match v {
+        .Object { keys, values } => { for i in 0..keys.len() { each_text(values.get(i), keys.get(i), mut out) } },
+        .List { items } => { for i in 0..items.len() { each_text(items.get(i), "", mut out) } },
+        .Str { value } => out.push((value.clone(), field.clone())),
+        _ => {},
+    }
+}
+
+// A placeholder sits where a stored link is, and the new value no longer holds that link.
+priv fn mask_covers_link(live: std.json.Value, incoming: std.json.Value, field: str, kept: std.BTreeSet<str>) -> bool {
+    if incoming is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if mask_covers_link(isocast.proto.get(live, keys.get(i)), values.get(i), keys.get(i), kept) { return true }
+        }
+        return false
+    }
+    if incoming is .List { items: rows } {
+        let live_rows = isocast.proto.items(live)
+        for i in 0..rows.len() {
+            if mask_covers_link(match_live_row(live_rows, rows.get(i), i), rows.get(i), "", kept) { return true }
+        }
+        return false
+    }
+    let text = incoming.as_str() ?? return false
+    let old = live.as_str() ?? return false
+    holds_redacted_placeholder(text, field) && old.contains("://") && !kept.contains(old)
+}
+
+// Also catches a mask that moved to another key or row.
+priv fn mask_drops_link(live: std.json.Value, incoming: std.json.Value, key: str) -> bool {
+    let given: Vec<(str, str)> = []
+    each_text(incoming, key, mut given)
+    let kept = std.BTreeSet.new<str>()
+    for row in given { let _ = kept.insert(normalize_redacted_placeholders(row.0)) }
+    let stored: Vec<(str, str)> = []
+    each_text(live, key, mut stored)
+    for row in stored {
+        if row.0.contains("://") && !kept.contains(row.0) && kept.contains(redact_field_str(row.0, row.1)) { return true }
+    }
+    mask_covers_link(live, incoming, key, kept)
+}
+
 priv fn data_rpc(mut s: Server, caller: isocast.proto.Caller, method: str, p: std.json.Value) -> std.json.Value fails { isocast.proto.RpcError } {
     let plugin_read: Option<Vec<str>> = .None
     let plugin_write: Option<Vec<str>> = .None
@@ -18,6 +61,12 @@ priv fn data_rpc(mut s: Server, caller: isocast.proto.Caller, method: str, p: st
         let persist_opt: Option<bool> = if persist_val.is_null() { .None } else {
             .Some(persist_val.as_bool() ?? fail isocast.proto.invalid("persist: expected true or false"))
         }
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            if key.is_empty() || key.len() > 128 {
+                fail isocast.proto.invalid("values: key must be 1..128 bytes")
+            }
+        }
         if plugin_write is .Some(allowed) {
             if allowed.is_empty() {
                 fail isocast.proto.denied("data_write: $plugin_id has no data_write prefixes")
@@ -29,14 +78,29 @@ priv fn data_rpc(mut s: Server, caller: isocast.proto.Caller, method: str, p: st
                 }
             }
         }
+        let restricted = !(caller is .LocalPerson { .. })
         let cover_keys: Vec<str> = []
         let updates: Vec<(str, bool, DataWriter)> = []
         let persisted_changed = false
         for i in 0..keys.len() {
             let key = keys.get(i)
             if !valid_data_key(key) { fail isocast.proto.invalid("values[$key]: invalid data key") }
-            let encoded = values.get(i).encode()
+            let incoming = values.get(i)
             let prev = store.get(key)
+            let next = if restricted {
+                let live_val = if prev is .Some(raw_live) {
+                    std.json.Value.parse(raw_live) ?? std.json.Value.Null
+                } else {
+                    std.json.Value.Null
+                }
+                match try restore_redacted_value(live_val, incoming, "values.$key", key) {
+                    .Ok(v) => v,
+                    .Err(e) => { if mask_drops_link(live_val, incoming, key) { fail e }; incoming.clone() },
+                }
+            } else {
+                incoming.clone()
+            }
+            let encoded = next.encode()
             let existed = prev.is_some()
             let was_kept = existed && is_key_persisted(s.data_persist, key)
             let keep = persist_opt ?? was_kept
@@ -79,6 +143,11 @@ priv fn data_rpc(mut s: Server, caller: isocast.proto.Caller, method: str, p: st
         let keys = isocast.proto.strings(isocast.proto.get(p, "keys"))
         if isocast.proto.get(p, "key").as_str() is .Some(key) { keys.push(key.clone()) }
         if keys.is_empty() { fail isocast.proto.invalid("keys: expected one or more keys") }
+        for key in keys {
+            if key.is_empty() || key.len() > 128 {
+                fail isocast.proto.invalid("keys: key must be 1..128 bytes")
+            }
+        }
         if plugin_write is .Some(allowed) {
             if allowed.is_empty() {
                 fail isocast.proto.denied("data_write: $plugin_id has no data_write prefixes")
@@ -240,6 +309,7 @@ priv struct SnapBus {
     inventory: InventoryBus = InventoryBus {},
     shows: ShowBus = ShowBus {},
     persist: PersistBus = PersistBus {},
+    vst_list: VstListBus = VstListBus {},
     accounts: AccountBus = account_bus(), outbound: Outbound = outbound(),
     upload: UploadBus,
     jobs: std.sync.Channel<SnapWork>,
@@ -251,12 +321,13 @@ priv fn snap_bus(wake: reactor.Waker) -> SnapBus fails { Fault } {
 }
 
 priv fn release_snaps(move bus: SnapBus) needs { Surfaces } {
-    let SnapBus { jobs, done, accounts, outbound, upload, inventory, shows, persist, lookups, resolved, cover_frames } = move bus
+    let SnapBus { jobs, done, accounts, outbound, upload, inventory, shows, persist, vst_list, lookups, resolved, cover_frames } = move bus
     free_outbound(move outbound)
     release_uploads(move upload)
     release_inventory(move inventory)
     release_show_bus(move shows)
     release_persist(move persist)
+    release_vst_list(move vst_list)
     let left = cover_frames.with_mutex { mut slot => slot.ready.take() }
     if left is .Some(image) { release_snapshot(image) }
     std.sync.Shared.release_mutex(move cover_frames)
@@ -330,14 +401,26 @@ priv fn cover_media_sig(setup: isocast.proto.Setup) -> str {
     let rows: Vec<std.json.Value> = []
     for row in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
         let sid = isocast.proto.text(row, "id", "")
-        if ids.contains(sid) { rows.push(clip_key(row)) }
+        if ids.contains(sid) { rows.push(isocast.proto.array([isocast.proto.string("clip"), clip_key(row)])) }
         if cov_all.contains(sid) {
             for f in isocast.proto.items(isocast.proto.get(row, "filters")) {
                 if !isocast.proto.flag(f, "enabled", true) { continue }
                 let fk = isocast.proto.text(f, "kind", "")
                 if fk == "image_mask" || fk == "lut" {
-                    rows.push(isocast.proto.array([isocast.proto.string(sid), isocast.proto.string(fk), isocast.proto.get(f, "path")]))
+                    rows.push(isocast.proto.array([isocast.proto.string("src_filter"), isocast.proto.string(sid), isocast.proto.string(fk), isocast.proto.get(f, "path")]))
                 }
+            }
+        }
+    }
+    let cov_scenes = cover_scene_ids(setup)
+    for row in isocast.proto.items(isocast.proto.get(setup.raw, "scenes")) {
+        let sid = isocast.proto.text(row, "id", "")
+        if !cov_scenes.contains(sid) { continue }
+        for f in isocast.proto.items(isocast.proto.get(row, "filters")) {
+            if !isocast.proto.flag(f, "enabled", true) { continue }
+            let fk = isocast.proto.text(f, "kind", "")
+            if fk == "image_mask" || fk == "lut" {
+                rows.push(isocast.proto.array([isocast.proto.string("scene_filter"), isocast.proto.string(sid), isocast.proto.string(fk), isocast.proto.get(f, "path")]))
             }
         }
     }
@@ -355,6 +438,13 @@ priv struct SnapTarget { scene: str, source: str, ready_browsers: Vec<str>, clip
 priv fn render_scene_pixels(setup: isocast.proto.Setup, doc: typeset.Document, cache: str, shader: str,
     target_view: SnapTarget, width: u32, height: u32, vertical: bool, covered: bool, epoch: u64, out_bank: u16, text_bank: u16)
     -> Vec<u8> needs { Host, compositor.Compositor, Surfaces, typeset.Typeset } fails { Fault } {
+    render_scene_pixels_values(setup, doc, cache, shader, target_view, width, height, vertical, covered, epoch, out_bank, text_bank, .Null)?
+}
+
+priv fn render_scene_pixels_values(setup: isocast.proto.Setup, doc: typeset.Document, cache: str, shader: str,
+    target_view: SnapTarget, width: u32, height: u32, vertical: bool, covered: bool, epoch: u64, out_bank: u16, text_bank: u16,
+    cue_values: std.json.Value)
+    -> Vec<u8> needs { Host, compositor.Compositor, Surfaces, typeset.Typeset } fails { Fault } {
     let scene = target_view.scene
     let source = target_view.source
     let idx = if !source.is_empty() || covered {
@@ -364,15 +454,55 @@ priv fn render_scene_pixels(setup: isocast.proto.Setup, doc: typeset.Document, c
     let d = Demand { scene: idx, vertical: idx, epoch, covered }
     let view = View { width, height, source: source.clone(), canvas: if vertical { "vertical" } else { "" }, still: true }
     let live = live_browsers(setup, target_view.ready_browsers, covered, epoch)
-    let show_overlay = source.is_empty() && !vertical
-    let layers = if covered {
+    let show_overlay = source.is_empty() && !vertical && !covered
+    let eff_setup = setup.clone()
+    let lctx = LayoutCtx { values: cue_values.clone(), domain: .Cue, pre_solved: false, sized_top: false }
+    if covered {
         let (resolved, ok, _) = solve_cover_setup(setup)
         if !ok { show_overlay = false }
-        compose(resolved, d, 0, view, live, target_view.clips)
-    } else {
-        compose(setup, d, 0, view, live, target_view.clips)
+        eff_setup = resolved
+        lctx = LayoutCtx { values: .Null, domain: .Cover, pre_solved: true, sized_top: false }
     }
-    scene_bitmap(mut layers, doc, cache, shader, show_overlay, width, height, out_bank, text_bank)?
+    let gpu = Surfaces.open_gpu(cache, shader)?
+    defer compositor.Compositor.close(move gpu)
+    let caps = compositor.Compositor.capabilities() ?? fail fault("snapshot: ${Host.label(.Gpu)} unavailable")
+    let off = offscreen_pool_new(CUE_OFFSCREEN_BASE, CUE_MAX_MASK_BANKS, CUE_MAX_OFFSCREEN_BYTES)
+    defer release_offscreen_pool(mut off, mut gpu)
+    let lcache = LayoutCache {}
+    let color = frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() }
+    let text_token = frame.Token.new(text_bank, 0, 1)
+    let overlay = show_overlay && !doc.boxes.is_empty()
+    if overlay {
+        if doc.width.to_u64()*doc.height.to_u64() > 16777216 { fail fault("snapshot: text canvas too large") }
+        Surfaces.alloc_bank(text_bank, 1, doc.width, doc.height, .Bgra8, color) ?? fail fault("snapshot: text surface")
+    }
+    defer { if overlay { Surfaces.free_bank(text_bank) ?? () } }
+    let text_desc: Option<frame.SurfaceDesc> = .None
+    if overlay {
+        let bitmap = rasterize_chat(doc) ?? fail fault("snapshot: invalid text layout")
+        Surfaces.activate(text_token) ?? fail fault("snapshot: text target")
+        Surfaces.write_plane(text_token, 0, bitmap.pixels, bitmap.stride) ?? {
+            Surfaces.deactivate(text_token) ?? ()
+            fail fault("snapshot: text upload")
+        }
+        text_desc = .Some(frame.SurfaceDesc { width: doc.width, height: doc.height, format: .Bgra8, color, token: text_token,
+            pts: 0, duration: 1, epoch, flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } })
+    }
+    defer { if overlay { Surfaces.deactivate(text_token) ?? () } }
+    let no_screen = StandIn {}
+    let layers = compose_resolved(mut gpu, caps, mut off, mut lcache, lctx, eff_setup, d, 0, view, live, target_view.clips,
+        text_desc, mut no_screen, .None, false, .Cue, caps.max_layers.to_u64())
+    Surfaces.alloc_bank(out_bank, 1, width, height, .Bgra8, color) ?? fail fault("snapshot: allocate")
+    defer { Surfaces.free_bank(out_bank) ?? () }
+    let token = frame.Token.new(out_bank, 0, 1)
+    Surfaces.activate(token) ?? fail fault("snapshot: activate")
+    defer { Surfaces.deactivate(token) ?? () }
+    let output = compositor.OutputSpec.new(1, width, height, .Bgra8, color, token)
+    let plan = compositor.plan(layers, [output], layers.epoch, .None, caps) ?? fail fault("snapshot: plan")
+    let result = compositor.Compositor.execute(mut gpu, plan) ?? fail fault("snapshot: execute")
+    if result.fence != 0 { compositor.Compositor.wait_fence(mut gpu, result.fence) ?? fail fault("snapshot: fence") }
+    let target = if plan.outputs[0].route is .Passthrough { source_token } { source_token } else { token }
+    snapshot_pixels(target, width, height)?
 }
 
 priv fn scene_bitmap(mut layers: compositor.Scene, doc: typeset.Document, cache: str, shader: str, overlay: bool,
@@ -466,8 +596,12 @@ priv fn scene_pixels(s: Server, caller: isocast.proto.Caller, scene: str, source
     load_cue_filter_assets(setup, target.clone(), vertical, s.ctl.cover.on, s.cfg, mut clips, mut cue_banks)
     defer free_cue_filter_banks(cue_banks.view_of())
     target.clips = move clips
-    render_scene_pixels(setup, doc, s.cfg.cache, s.cfg.shader, target, width, height, vertical,
-        s.ctl.cover.on, s.demand.epoch, 19600, 19601)?
+    let all_vals = std.json.Value.parse(s.data.to_json()) ?? .Null
+    let cue_vals = if caller is .Plugin { .. } {
+        filter_data_values(all_vals, plugin_data_read(s, caller).view_of())
+    } else { all_vals }
+    render_scene_pixels_values(setup, doc, s.cfg.cache, s.cfg.shader, target, width, height, vertical,
+        s.ctl.cover.on, s.demand.epoch, 19600, 19601, cue_vals)?
 }
 
 priv fn encode_picture(pixels: [u8], scene: str, source: str, width: u32, height: u32, jpeg: bool, file: bool)
@@ -575,4 +709,72 @@ test "duplicate data_get and data_delete keys deduplicate before scanning the st
     let del = data_rpc(mut s, local, "data_delete", isocast.proto.object([("keys", isocast.proto.array(dup))]))?
     assert isocast.proto.strings(isocast.proto.get(del, "changed")) == ["alpha"]
     assert s.data.get("alpha").is_none() && s.data.get("beta").is_some()
+}
+
+test "data_get preserves 400 plain links and data_set enforces placeholder write-back and key length" {
+    let s = deferred_test_server(r#"{"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"bars","kind":"color"}],"scenes":[{"id":"main","items":[{"source":"bars"}]}]}"#)?
+    defer s.key.wipe()
+    let local = isocast.proto.Caller.LocalPerson { by: "local" }
+    let remote = isocast.proto.Caller.RemotePeer { id: "peer", name: "Pad", can_apply: true }
+
+    // 400 plain image links in one data key survive restricted data_get intact.
+    let emotes = std.json.object()
+    for i in 0u64..400 {
+        emotes.push("e$i", isocast.proto.string("https://cdn.example.com/emotes/e_$i.png"))
+    }
+    let _ = data_rpc(mut s, local, "data_set", isocast.proto.object([
+        ("values", isocast.proto.object([
+            ("emotes", emotes.finish()),
+            ("hook", isocast.proto.string("https://127.0.0.1:9/cb?access_token=DATA_SECRET&mode=ok")),
+        ])),
+    ]))?
+    let raw_get = data_rpc(mut s, remote, "data_get", .Null)?
+    let wire_get = finalize_reply_result(true, isocast.proto.value(1u64), raw_get)
+    assert !wire_get.contains("[private]")
+    assert wire_get.contains("https://cdn.example.com/emotes/e_399.png")
+    assert !wire_get.contains("DATA_SECRET") && wire_get.contains("access_token=[redacted]&mode=ok")
+
+    // Restricted data_set refuses [private] and mismatched [redacted] placeholders.
+    assert (try data_rpc(mut s, remote, "data_set", isocast.proto.object([
+        ("values", isocast.proto.object([("emotes", isocast.proto.object([("e0", isocast.proto.string("[private]"))]))])),
+    ]))) is .Err(e1) && e1.code == isocast.proto.NOT_PERMITTED
+    assert (try data_rpc(mut s, remote, "data_set", isocast.proto.object([
+        ("values", isocast.proto.object([("hook", isocast.proto.string("https://evil.test/cb?access_token=[redacted]&mode=ok"))])),
+    ]))) is .Err(e2) && e2.code == isocast.proto.NOT_PERMITTED
+    // New text containing [private] succeeds when no stored link would be lost behind a mask.
+    let _ = data_rpc(mut s, remote, "data_set", isocast.proto.object([
+        ("values", isocast.proto.object([("fresh", isocast.proto.string("[private]"))])),
+    ]))?
+    assert s.data.get("fresh") == .Some("\"[private]\"")
+
+    // A new chat line [private] beside a stored link saves; [private] over a stored plain link is still refused.
+    let _ = data_rpc(mut s, local, "data_set", isocast.proto.object([
+        ("values", isocast.proto.object([("chat", isocast.proto.array([isocast.proto.string("https://example.org/watch")]))])),
+    ]))?
+    let _ = data_rpc(mut s, remote, "data_set", isocast.proto.object([
+        ("values", isocast.proto.object([("chat", isocast.proto.array([
+            isocast.proto.string("https://example.org/watch"),
+            isocast.proto.string("[private]"),
+        ]))])),
+    ]))?
+    assert (s.data.get("chat") ?? "").contains("[private]")
+    assert (try data_rpc(mut s, remote, "data_set", isocast.proto.object([
+        ("values", isocast.proto.object([("chat", isocast.proto.array([isocast.proto.string("[private]")]))])),
+    ]))) is .Err(e3) && e3.code == isocast.proto.NOT_PERMITTED
+
+    // Unchanged redacted value restores the stored secret cleanly alongside another edit.
+    let _ = data_rpc(mut s, remote, "data_set", isocast.proto.object([
+        ("values", isocast.proto.object([
+            ("hook", isocast.proto.string("https://127.0.0.1:9/cb?access_token=[redacted]&mode=ok")),
+            ("note", isocast.proto.string("updated")),
+        ])),
+    ]))?
+    assert (s.data.get("hook") ?? "").contains("DATA_SECRET")
+    assert s.data.get("note") == .Some("\"updated\"")
+
+    // Oversized data_set key fails before echoing the raw key in an error message.
+    let long_key = "k".repeat(200)
+    assert (try data_rpc(mut s, remote, "data_set", isocast.proto.object([
+        ("values", isocast.proto.object([(long_key.clone(), isocast.proto.string("v"))])),
+    ]))) is .Err(e4) && e4.code == isocast.proto.INVALID_PARAMS && !e4.message.contains(long_key)
 }

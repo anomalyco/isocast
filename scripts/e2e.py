@@ -274,9 +274,9 @@ def require(ok, reason):
         raise Failure(reason)
 
 
-def command(args, timeout=60, data=None, check=True):
+def command(args, timeout=60, data=None, check=True, env=None):
     out = subprocess.run([str(a) for a in args], input=data, capture_output=True,
-                         timeout=timeout)
+                         timeout=timeout, env=env)
     if check and out.returncode:
         raise Failure(f"{args[0]} exited {out.returncode}: "
                       f"{out.stderr.decode(errors='replace')[-4000:]}")
@@ -340,7 +340,51 @@ def write_json(path, value):
     Path(path).write_text(json.dumps(value, indent=2) + "\n")
 
 
-def capabilities():
+def linux_hw_encoders(env):
+    """Probe NVENC and VAAPI with a 256x256 frame (above NVENC's 145x49 min)."""
+    chosen = env.get("ISOCAST_VIDEO_ENCODER", "").strip()
+    if chosen in ("nvenc", "vaapi"):
+        backends = (chosen,)
+    elif not chosen:
+        backends = ("nvenc", "vaapi")
+    else:
+        return {"hevc": False, "h264": False}, {}
+    vaapi_override = env.get("BLOOD_VAAPI_DEVICE", "").strip()
+    if vaapi_override:
+        render_nodes = [Path(vaapi_override)] if Path(vaapi_override).exists() else []
+    else:
+        dri = Path("/dev/dri")
+        render_nodes = sorted(dri.glob("renderD*")) if dri.is_dir() else []
+    found = {"hevc": False, "h264": False}
+    used = {}
+    for codec in ("hevc", "h264"):
+        for backend in backends:
+            if backend == "nvenc":
+                out = ffmpeg("-f", "lavfi", "-i", "color=size=256x256:rate=30",
+                             "-frames:v", "2", "-pix_fmt", "yuv420p",
+                             "-c:v", f"{codec}_nvenc", "-f", "null", "-",
+                             check=False, timeout=30, env=env)
+                if out.returncode == 0:
+                    found[codec] = True
+                    used[codec] = "nvenc"
+                    break
+            elif backend == "vaapi":
+                for node in render_nodes:
+                    out = ffmpeg("-vaapi_device", str(node),
+                                 "-f", "lavfi", "-i", "color=size=256x256:rate=30",
+                                 "-frames:v", "2", "-vf", "format=nv12,hwupload",
+                                 "-c:v", f"{codec}_vaapi", "-f", "null", "-",
+                                 check=False, timeout=30, env=env)
+                    if out.returncode == 0:
+                        found[codec] = True
+                        used[codec] = "vaapi"
+                        break
+                if found[codec]:
+                    break
+    return found, used
+
+
+def capabilities(engine_env=None):
     """Actually create an encoder, forbidding FFmpeg's software fallback."""
     result = {"system": platform.platform(), "machine": platform.machine()}
     if WINDOWS:
@@ -353,8 +397,14 @@ def capabilities():
                                "scaled streaming / recording budget integration", "replay buffer"])
         return result
     if LINUX:
-        result.update(cores=os.cpu_count(), gpus=[], hevc=False, h264=False,
+        env = dict(os.environ)
+        if engine_env:
+            env.update(engine_env)
+        found, used = linux_hw_encoders(env)
+        result.update(cores=os.cpu_count(), gpus=[], hevc=found["hevc"], h264=found["h264"],
                       record_codec="h264", platform="linux", software_encoder="OpenH264")
+        if used:
+            result["hardware_encoders"] = used
         return result
     for label, key in (("chip", "machdep.cpu.brand_string"), ("cores", "hw.logicalcpu"),
                        ("physical_cores", "hw.physicalcpu"), ("memory_bytes", "hw.memsize"),
@@ -7599,7 +7649,7 @@ def scenario_oracle_governor(e, cfg, evidence):
     hold with no new program drops). Needs real encoder pressure: a test
     Mac, never a VM or hosted runner."""
     caps = evidence["capabilities"]
-    if caps.get("virtual_machine") or caps.get("hosted") or not caps["hevc"]:
+    if LINUX or caps.get("virtual_machine") or caps.get("hosted") or not caps["hevc"]:
         raise Skip("needs a test Mac's encoders under real pressure (not a VM or hosted runner)")
     cfg = setup(e.root, "hevc", iso=True, fps=30)
     cfg["governor"] = {"enabled": True, "allow_iso_thinning": True}
@@ -12548,7 +12598,7 @@ def pre_engine_skip(name, caps):
         return WINDOWS_ONLY_SKIPS[name]
     if not LINUX and name in LINUX_ONLY_SKIPS:
         return LINUX_ONLY_SKIPS[name]
-    if name == "oracle_governor" and (caps.get("virtual_machine") or caps.get("hosted") or not caps.get("hevc")):
+    if name == "oracle_governor" and (LINUX or caps.get("virtual_machine") or caps.get("hosted") or not caps.get("hevc")):
         return "needs a test Mac's encoders under real pressure (not a VM or hosted runner)"
     return None
 
@@ -12903,7 +12953,8 @@ def main():
                 require(caps.get("system") == platform.platform(), "qualification came from a different OS")
                 require(not args.codec or args.codec == caps["record_codec"], "codec changed since qualification")
             else:
-                caps = capabilities()
+                probe_env = dict(kv.partition("=")[::2] for kv in args.engine_env)
+                caps = capabilities(probe_env)
                 caps["hosted"] = args.hosted
                 caps["profile"] = {"width": 1280, "height": 720, "fps": 30} if args.hosted or LINUX else {
                     "width": 1920, "height": 1080, "fps": 60}

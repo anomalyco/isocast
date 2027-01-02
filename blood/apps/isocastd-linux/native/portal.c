@@ -54,6 +54,7 @@ typedef struct {
 enum {
     DBUS_BUS_SESSION = 0,
     DBUS_MESSAGE_TYPE_METHOD_RETURN = 2,
+    DBUS_MESSAGE_TYPE_ERROR = 3,
     DBUS_TYPE_INVALID = 0,
     DBUS_TYPE_BOOLEAN = 'b',
     DBUS_TYPE_INT32 = 'i',
@@ -84,6 +85,7 @@ static struct {
     const char *(*message_get_sender)(DBusMessage *);
     uint32_t (*message_get_reply_serial)(DBusMessage *);
     int (*message_get_type)(DBusMessage *);
+    const char *(*message_get_error_name)(DBusMessage *);
     dbus_bool_t (*validate_utf8)(const char *, DBusError *);
     dbus_bool_t (*connection_read_write)(DBusConnection *, int);
     DBusMessage *(*connection_pop_message)(DBusConnection *);
@@ -120,6 +122,7 @@ static void load_dbus(void) {
     SYM(message_get_sender, "dbus_message_get_sender");
     SYM(message_get_reply_serial, "dbus_message_get_reply_serial");
     SYM(message_get_type, "dbus_message_get_type");
+    SYM(message_get_error_name, "dbus_message_get_error_name");
     SYM(validate_utf8, "dbus_validate_utf8");
     SYM(connection_read_write, "dbus_connection_read_write");
     SYM(connection_pop_message, "dbus_connection_pop_message");
@@ -145,6 +148,11 @@ static uint64_t portal_now_ms(void) {
 }
 
 extern void iso_random(uint8_t *, size_t);
+extern uint32_t iso_x11_session(void);
+extern int32_t iso_x11_pick(uint32_t is_window, uint32_t cursor, const atomic_bool *cancel,
+                            uint64_t *out_handle, uint32_t *out_w, uint32_t *out_h,
+                            char *err, size_t err_cap);
+extern void iso_x11_drop_handle(uint64_t handle);
 
 enum { PORTAL_MAX = 16, MAX_RESTORES = 4, MAX_FAILED = 256, HANDOFF_MS = 60000 };
 typedef struct {
@@ -153,6 +161,8 @@ typedef struct {
     DBusConnection *conn;
     int pw_fd;
     uint32_t node_id, width, height;
+    bool is_x11;
+    uint64_t x11_handle;
 } PortalSession;
 
 typedef struct {
@@ -166,7 +176,9 @@ typedef struct {
     PortalSession session;
     uint64_t handoff_id;
     int code;
-    char error[192], reply[768];
+    enum { EX_OK, EX_TIMEOUT, EX_CANCEL, EX_ERROR, EX_BAD_REPLY, EX_IO } last_ex;
+    bool user_cancelled, denied, backend_failed;
+    char dbus_err[128], error[192], reply[768];
 } PortalJob;
 
 static const char desktop[] = "org.freedesktop.portal.Desktop";
@@ -215,6 +227,7 @@ static void send_close(PortalSession *s, const char *path, const char *iface) {
 
 static void drop_session(PortalSession *s) {
     if (s->pw_fd >= 0) close(s->pw_fd);
+    if (s->x11_handle) iso_x11_drop_handle(s->x11_handle);
     if (s->conn) {
         send_close(s, s->session_path, "org.freedesktop.portal.Session");
         db.connection_close(s->conn);
@@ -256,11 +269,41 @@ static void append_dict_bool(DBusMessageIter *dict, const char *k, dbus_bool_t v
 // One private connection per flow. Pop messages ourselves: dispatching through
 // libdbus would consume Response, which can even precede the method return.
 // Bound both waits (including AddMatch) and check cancellation on every turn.
+/* Match crates/isocast-platform-linux/src/portal.rs backend_failure():
+ * explicit denial and cancellation never allow an X11 fallback picker. */
+static bool is_denied_dbus_error(const char *name) {
+    if (!name) return false;
+    return !strcmp(name, "org.freedesktop.DBus.Error.AccessDenied") ||
+           !strcmp(name, "org.freedesktop.DBus.Error.AuthFailed") ||
+           !strcmp(name, "org.freedesktop.portal.Error.NotAllowed") ||
+           !strcmp(name, "org.freedesktop.portal.Error.Cancelled");
+}
+
+/* Technical portal/D-Bus errors matching ashpd PortalNotFound, RequiresVersion,
+ * and PortalError::Failed. */
+static bool is_backend_dbus_error(const char *name) {
+    if (!name) return false;
+    return !strcmp(name, "org.freedesktop.DBus.Error.ServiceUnknown") ||
+           !strcmp(name, "org.freedesktop.DBus.Error.NameHasNoOwner") ||
+           !strcmp(name, "org.freedesktop.DBus.Error.UnknownInterface") ||
+           !strcmp(name, "org.freedesktop.DBus.Error.UnknownMethod") ||
+           !strcmp(name, "org.freedesktop.DBus.Error.UnknownObject") ||
+           !strcmp(name, "org.freedesktop.DBus.Error.NotSupported") ||
+           !strcmp(name, "org.freedesktop.portal.Error.Failed");
+}
+
 static DBusMessage *exchange(PortalJob *job, DBusMessage *call, const char *sender,
                              const char *request, int timeout_ms) {
     PortalSession *s = &job->session;
+    job->last_ex = EX_IO;
+    job->dbus_err[0] = 0;
     uint32_t serial = 0;
-    bool sent = !atomic_load(&job->cancel) && db.connection_send(s->conn, call, &serial);
+    if (atomic_load(&job->cancel)) {
+        db.message_unref(call);
+        job->last_ex = EX_CANCEL;
+        return NULL;
+    }
+    bool sent = db.connection_send(s->conn, call, &serial);
     db.message_unref(call);
     if (!sent) return NULL;
 
@@ -269,32 +312,44 @@ static DBusMessage *exchange(PortalJob *job, DBusMessage *call, const char *send
     bool returned = false;
     while (!atomic_load(&job->cancel)) {
         uint64_t now = portal_now_ms();
-        if (now >= deadline) break;
+        if (now >= deadline) { job->last_ex = EX_TIMEOUT; break; }
         DBusMessage *msg = db.connection_pop_message(s->conn);
         if (!msg) {
             int slice = deadline - now > 50 ? 50 : (int)(deadline - now);
-            if (!db.connection_read_write(s->conn, slice)) break;
+            if (!db.connection_read_write(s->conn, slice)) { job->last_ex = EX_IO; break; }
             continue;
         }
         const char *from = db.message_get_sender(msg);
-        if (!from || strcmp(from, sender)) {
+        int mtype = db.message_get_type(msg);
+        bool bus_err = !returned && from && !strcmp(from, bus) &&
+                       mtype == DBUS_MESSAGE_TYPE_ERROR &&
+                       db.message_get_reply_serial(msg) == serial;
+        if (!from || (strcmp(from, sender) && !bus_err)) {
             db.message_unref(msg);
             continue;
         }
         const char *path = db.message_get_path(msg);
         if (!returned && db.message_get_reply_serial(msg) == serial) {
-            if (db.message_get_type(msg) != DBUS_MESSAGE_TYPE_METHOD_RETURN) {
+            if (mtype != DBUS_MESSAGE_TYPE_METHOD_RETURN) {
+                if (mtype == DBUS_MESSAGE_TYPE_ERROR) {
+                    const char *ename = db.message_get_error_name(msg);
+                    if (ename) snprintf(job->dbus_err, sizeof job->dbus_err, "%s", ename);
+                    if (is_denied_dbus_error(ename)) job->denied = true;
+                    job->last_ex = EX_ERROR;
+                } else {
+                    job->last_ex = EX_BAD_REPLY;
+                }
                 db.message_unref(msg);
                 break;
             }
-            if (!request) return msg;
+            if (!request) { job->last_ex = EX_OK; return msg; }
             DBusMessageIter it;
             const char *handle = NULL;
             if (db.message_iter_init(msg, &it) && db.message_iter_get_arg_type(&it) == DBUS_TYPE_OBJECT_PATH)
                 db.message_iter_get_basic(&it, &handle);
             bool valid = handle && object_path(handle) && !strcmp(handle, request);
             db.message_unref(msg);
-            if (!valid) break;
+            if (!valid) { job->last_ex = EX_BAD_REPLY; break; }
             returned = true;
             deadline = portal_now_ms() + (uint64_t)timeout_ms;
         } else if (request && !response && db.message_is_signal(msg, request_iface, "Response") &&
@@ -303,8 +358,9 @@ static DBusMessage *exchange(PortalJob *job, DBusMessage *call, const char *send
         } else {
             db.message_unref(msg);
         }
-        if (returned && response) return response;
+        if (returned && response) { job->last_ex = EX_OK; return response; }
     }
+    if (atomic_load(&job->cancel)) job->last_ex = EX_CANCEL;
     if (response) db.message_unref(response);
     if (request) send_close(s, request, request_iface);
     return NULL;
@@ -327,7 +383,7 @@ static DBusMessage *bus_call(PortalJob *job, const char *method, const char *arg
 // does not auto-activate a stopped portal, so allow one activation and refresh.
 static bool resolve_owner(PortalJob *job) {
     DBusMessage *rep = bus_call(job, "GetNameOwner", desktop);
-    if (!rep && !atomic_load(&job->cancel)) {
+    if (!rep && !job->denied && !atomic_load(&job->cancel)) {
         rep = bus_call(job, "StartServiceByName", desktop);
         if (!rep) return false;
         db.message_unref(rep);
@@ -648,33 +704,68 @@ static DBusMessage *portal_call(PortalJob *job, enum Step step) {
     db.message_iter_close_container(&it, &dict);
     int timeout = step == START ? (*job->token ? 15000 : 180000) : 5000;
     DBusMessage *msg = exchange(job, call, s->owner, step == OPEN_REMOTE ? NULL : request, timeout);
+    if (!msg) {
+        if (job->denied) {
+            strcpy(job->error, "screen sharing denied by desktop portal");
+        } else if (job->last_ex == EX_TIMEOUT) {
+            if (step == START) strcpy(job->error, "sharing dialog timed out");
+        } else if (job->last_ex == EX_ERROR) {
+            /* Rust wraps connect() (CreateSession) and OpenPipeWireRemote in
+             * BackendUnavailable (excluding denials); SelectSources/Start fall
+             * back only on PortalNotFound / RequiresVersion / PortalError::Failed. */
+            if (step == CREATE || step == OPEN_REMOTE || is_backend_dbus_error(job->dbus_err))
+                job->backend_failed = true;
+        } else if (job->last_ex == EX_IO && (step == CREATE || step == OPEN_REMOTE)) {
+            job->backend_failed = true;
+        }
+        return NULL;
+    }
     if (step == OPEN_REMOTE) return msg;
     // Match rules belong to this private connection and die with it.
-    uint32_t code = 2;
-    if (msg && db.message_iter_init(msg, &it) && db.message_iter_get_arg_type(&it) == DBUS_TYPE_UINT32)
-        db.message_iter_get_basic(&it, &code);
-    if (code == 0) return msg;
-    if (msg) db.message_unref(msg);
-    if (code == 1) strcpy(job->error, "sharing dialog cancelled");
+    uint32_t code = UINT32_MAX;
+    bool has_code = db.message_iter_init(msg, &it) && db.message_iter_get_arg_type(&it) == DBUS_TYPE_UINT32;
+    if (has_code) db.message_iter_get_basic(&it, &code);
+    if (has_code && code == 0) return msg;
+    db.message_unref(msg);
+    if (has_code && code == 1) {
+        job->user_cancelled = true;
+        strcpy(job->error, "sharing dialog cancelled");
+    } else if (has_code && code == 2) {
+        /* ashpd ResponseError::Other: portal backend failed to complete the request. */
+        job->backend_failed = true;
+    }
     return NULL;
 }
 
 static void portal_run_flow(PortalJob *job) {
     PortalSession *s = &job->session;
     job->code = -32002;
+    job->backend_failed = false;
+    job->denied = false;
+    job->user_cancelled = false;
     strcpy(job->error, "libdbus-1.so.3 unavailable on this system");
     pthread_once(&db_once, load_dbus);
-    if (!db.ok || atomic_load(&job->cancel)) return;
+    if (atomic_load(&job->cancel)) return;
+    if (!db.ok) { job->backend_failed = true; return; }
     if (*job->token && !db.validate_utf8(job->token, NULL)) return;
 
     DBusError err;
     db.error_init(&err);
     s->conn = db.bus_get_private(DBUS_BUS_SESSION, &err);
+    bool conn_denied = !s->conn && is_denied_dbus_error(err.name);
     db.error_free(&err);
     strcpy(job->error, "desktop ScreenCast portal unavailable");
-    if (!s->conn) return;
+    if (!s->conn) {
+        if (conn_denied) { job->denied = true; strcpy(job->error, "session bus access denied"); }
+        else job->backend_failed = true;
+        return;
+    }
     db.connection_set_exit_on_disconnect(s->conn, 0);
-    if (!resolve_owner(job)) return;
+    if (!resolve_owner(job)) {
+        if (job->denied) strcpy(job->error, "screen sharing denied by desktop portal");
+        else if (!atomic_load(&job->cancel) && job->last_ex != EX_TIMEOUT) job->backend_failed = true;
+        return;
+    }
 
     strcpy(job->error, "ScreenCast CreateSession failed");
     DBusMessage *msg = portal_call(job, CREATE);
@@ -696,6 +787,7 @@ static void portal_run_flow(PortalJob *job) {
     valid = extract_first_stream(msg, &s->node_id, &s->width, &s->height);
     extract_dict_str(msg, "restore_token", job->replacement, sizeof job->replacement);
     db.message_unref(msg);
+    /* An empty/invalid stream list after Start is not a backend failure (no X11 fallback). */
     if (!valid) { strcpy(job->error, "desktop portal returned no PipeWire stream"); return; }
 
     strcpy(job->error, "OpenPipeWireRemote failed");
@@ -705,7 +797,7 @@ static void portal_run_flow(PortalJob *job) {
     if (db.message_iter_init(msg, &it) && db.message_iter_get_arg_type(&it) == DBUS_TYPE_UNIX_FD)
         db.message_iter_get_basic(&it, &s->pw_fd);
     db.message_unref(msg);
-    if (s->pw_fd < 0) return;
+    if (s->pw_fd < 0) { job->backend_failed = true; return; }
     (void)fcntl(s->pw_fd, F_SETFD, FD_CLOEXEC);
     strcpy(s->key, job->key);
     job->code = 0;
@@ -740,6 +832,27 @@ static PortalJob *restoring(const char *key) {
 static void *iso_portal_pick(void *arg) {
     PortalJob *job = arg;
     portal_run_flow(job);
+    /* Fall back to live X11 picker only on portal technical failure during an
+     * interactive pick on an X11 session (never on user cancel or silent restore). */
+    if (job->code != 0 && job == jobs && job->backend_failed && !job->denied &&
+        !job->user_cancelled && !atomic_load(&job->cancel) && iso_x11_session() != 0) {
+        drop_session(&job->session);
+        uint64_t xh = 0;
+        uint32_t xw = 0, xh_px = 0;
+        char xerr[160] = {0};
+        if (iso_x11_pick(job->types == 2u ? 1u : 0u, job->cursor ? 1u : 0u, &job->cancel,
+                         &xh, &xw, &xh_px, xerr, sizeof(xerr)) == 0 && xh != 0) {
+            strcpy(job->session.key, job->key);
+            job->session.is_x11 = true;
+            job->session.x11_handle = xh;
+            job->session.width = xw;
+            job->session.height = xh_px;
+            job->replacement[0] = 0;
+            job->code = 0;
+        } else if (xerr[0]) {
+            snprintf(job->error, sizeof(job->error), "%s", xerr);
+        }
+    }
     pthread_mutex_lock(&portal_lock);
     job->state = DONE;
     pthread_cond_signal(&changed);
@@ -752,7 +865,7 @@ static PortalSession *handoff_slot(const char *key) {
     for (int i = 0; i < PORTAL_MAX; ++i) {
         PortalSession *s = &sessions[i];
         if (!s->id) slot = s;
-        else if (s->pw_fd >= 0 && !strcmp(s->key, key)) return s;
+        else if ((s->pw_fd >= 0 || s->x11_handle != 0) && !strcmp(s->key, key)) return s;
     }
     return slot;
 }
@@ -874,7 +987,7 @@ static void *supervise(void *unused) {
             if (jobs[0].state == REPLY && jobs[0].handoff_id == expired->id)
                 strcpy(jobs[0].reply, "{\"code\":-32000,\"message\":\"screen_pick: handoff expired\"}");
             PortalSession old = *expired;
-            *expired = (PortalSession){0};
+            *expired = (PortalSession){ .pw_fd = -1 };
             pthread_mutex_unlock(&portal_lock);
             drop_session(&old);
             pthread_mutex_lock(&portal_lock);
@@ -968,12 +1081,18 @@ void iso_portal_pick_cancel(void) {
     pthread_mutex_unlock(&portal_lock);
 }
 
-bool iso_portal_claim(const uint8_t *key_b, size_t klen, uint32_t kind, bool cursor,
-                      const uint8_t *dir_b, size_t dlen,
-                      int32_t *out_fd, uint32_t *out_node, uint64_t *out_session) {
+bool iso_portal_claim_ex(const uint8_t *key_b, size_t klen, uint32_t kind, bool cursor,
+                         const uint8_t *dir_b, size_t dlen,
+                         int32_t *out_fd, uint32_t *out_node, uint64_t *out_session,
+                         uint32_t *out_is_x11, uint64_t *out_x11_handle) {
     if (!key_b || !klen || klen >= 160 || memchr(key_b, 0, klen) ||
         !dir_b || dlen >= PATH_MAX || memchr(dir_b, 0, dlen) ||
-        !out_fd || !out_node || !out_session) return false;
+        !out_fd || !out_node || !out_session || !out_is_x11 || !out_x11_handle) return false;
+    *out_fd = -1;
+    *out_node = 0;
+    *out_session = 0;
+    *out_is_x11 = 0;
+    *out_x11_handle = 0;
     char key[160], dir[PATH_MAX];
     memcpy(key, key_b, klen);
     key[klen] = 0;
@@ -985,11 +1104,17 @@ bool iso_portal_claim(const uint8_t *key_b, size_t klen, uint32_t kind, bool cur
     if (stopping || (jobs[0].state != IDLE && !strcmp(jobs[0].key, key)) || restoring(key)) goto done;
     for (int i = 0; i < PORTAL_MAX; ++i) {
         PortalSession *s = &sessions[i];
-        if (!s->id || s->pw_fd < 0 || strcmp(s->key, key) || s->expires <= portal_now_ms()) continue;
-        *out_fd = s->pw_fd;
-        *out_node = s->node_id;
+        if (!s->id || (s->pw_fd < 0 && !s->x11_handle) || strcmp(s->key, key) || s->expires <= portal_now_ms()) continue;
         *out_session = s->id;
-        s->pw_fd = -1; // caller closes the FD after PipeWire duplicates it
+        if (s->is_x11 && s->x11_handle) {
+            *out_is_x11 = 1u;
+            *out_x11_handle = s->x11_handle;
+            s->x11_handle = 0;
+        } else {
+            *out_fd = s->pw_fd;
+            *out_node = s->node_id;
+            s->pw_fd = -1; // caller closes the FD after PipeWire duplicates it
+        }
         s->expires = UINT64_MAX;
         claimed = true;
         goto done;
@@ -1004,6 +1129,24 @@ bool iso_portal_claim(const uint8_t *key_b, size_t klen, uint32_t kind, bool cur
 done:
     pthread_mutex_unlock(&portal_lock);
     return claimed;
+}
+
+void iso_portal_release(uint64_t id);
+
+bool iso_portal_claim(const uint8_t *key_b, size_t klen, uint32_t kind, bool cursor,
+                      const uint8_t *dir_b, size_t dlen,
+                      int32_t *out_fd, uint32_t *out_node, uint64_t *out_session) {
+    uint32_t is_x11 = 0;
+    uint64_t xh = 0;
+    bool ok = iso_portal_claim_ex(key_b, klen, kind, cursor, dir_b, dlen,
+                                  out_fd, out_node, out_session, &is_x11, &xh);
+    if (ok && is_x11) {
+        iso_x11_drop_handle(xh);
+        iso_portal_release(*out_session);
+        *out_session = 0;
+        return false;
+    }
+    return ok;
 }
 
 void iso_portal_release(uint64_t id) {

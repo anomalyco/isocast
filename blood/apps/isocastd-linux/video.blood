@@ -37,16 +37,34 @@ priv fn dispose_sessions(move live: Mutex<Vec<Option<Slot>>>)
 priv layer Handles(origin: codec.VideoSession.Issuer, _kind: Driver): Sessions
     needs { codec.nvenc.Sys, codec.nvenc.Scope, codec.vaapi.Sys, codec.vaapi.Scope, codec.openh264.Sys, codec.openh264.Scope } {
     let live: Mutex<Vec<Option<Slot>>> = Mutex.new(Vec.new_linear<Option<Slot>>())
+    let next_gen: Mutex<u32> = Mutex.new(1u32)
     defer dispose_sessions(move live)
-    fn next_bank() -> u16 { live.with { mut table => (table.len()+1).to_u16() } }
+    fn next_bank() -> u16 {
+        live.with { mut table =>
+            for i in 0..table.len() {
+                if table[i].is_none() { return (i + 1).to_u16() }
+            }
+            (table.len() + 1).to_u16()
+        }
+    }
     fn store(driver: Driver, move inner: codec.VideoSession) -> codec.VideoSession {
         let pending = Option.Some(Slot { driver, session: move inner })
         let slot = live.with { mut table =>
+            for i in 0..table.len() {
+                if table[i].is_none() {
+                    if std.mem.replace(mut table[i], pending.take()) is .Some(old) {
+                        let Slot { session, .. } = move old
+                        session.abandon()
+                    }
+                    return i
+                }
+            }
             table.push_linear(pending.take())
-            table.len()-1
+            table.len() - 1
         }
         if move pending is .Some(left) { let Slot { session, .. } = move left; session.abandon() }
-        codec.VideoSession.mint(origin, slot.to_u32(), 1)
+        let gen = next_gen.with { mut g => let v = g; g = if g >= 0xffff_fffeu32 { 1u32 } else { g + 1u32 }; v }
+        codec.VideoSession.mint(origin, slot.to_u32(), gen)
     }
     fn borrow(s: codec.VideoSession) -> Slot fails { codec.Error } {
         let .Some((slot, _)) = s.parts(origin) else { fail .InvalidSession }
@@ -180,7 +198,7 @@ priv layer Encoders(kind: Driver, audio: codec.AudioSession.Issuer): isocastd_co
     }
     fn release_audio_packet(token: frame.Token) { Native.aac_release(token.bits()) }
     fn camera_allowed() -> bool { capture.v4l2.permission_status() is .Granted }
-    fn screen_allowed(_window: bool) -> bool { capture.pipewire.permission_status() }
+    fn screen_allowed(_window: bool) -> bool { capture.pipewire.permission_status() || Native.x11_session() != 0 }
 }
 
 // VA-API offers constant QP instead of the core's default quality scale.
@@ -339,6 +357,7 @@ priv layer Video(kind: Driver, origin: codec.VideoSession.Issuer): codec.VideoEn
                     provide { codec.vaapi.Encoder } { codec.VideoEncoder.close(move session) }
                 },
                 .Soft => {
+                    while Completions.take(s).is_some() {}
                     provide { codec.openh264.Encoder } { codec.VideoEncoder.close(move session) }
                     if s.parts(origin) is .Some((slot, _)) { codec.openh264.free_bank(slot.to_u16()+1) ?? () }
                 },

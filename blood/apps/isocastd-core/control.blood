@@ -17,7 +17,7 @@ priv struct Server {
     previous_abnormal: Vec<std.json.Value> = [], interrupted_streams: Vec<std.json.Value> = [],
     pick: Option<isocast.proto.Request> = .None,
     accounts: Accounts = Accounts {}, auto_srt: bool = false,
-    inputs: Vec<(str, u32)> = [], exclusions: Vec<(str, str)> = [],
+    inputs: Vec<(str, u32)> = [], source_sizes: std.BTreeMap<str, (u32, u32)> = std.BTreeMap.new<str, (u32, u32)>(), source_sigs: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>(), exclusions: Vec<(str, str)> = [],
     vst_bypassed: bool = false, dirty: bool = false, setup_retry: u64 = 0, progress_at: u64 = 0, idle_until: u64 = 0,
     dns: BrowserDns = BrowserDns {},
     page_files: Vec<BrowserFile> = [], page_files_dirty: bool = false,
@@ -46,6 +46,7 @@ priv struct Server {
     held: Vec<str> = [], hotkeys: GlobalHotkeysState = GlobalHotkeysState {}, book: Book, cfg: Settings, ctl: isocast.control.Controller, clients: Vec<Client> = [], demand: Demand = Demand {},
     splitting: Option<(u64, str)> = .None,
     stinger_probed: std.BTreeMap<str, i64> = std.BTreeMap.new<str, i64>(), stinger_rev: u64 = 0,
+    mutes: MuteTimeline = MuteTimeline {},
     low_space: bool = false, index_bytes: u64 = 0, committed: u64 = 0, starting: Option<(u64, str)> = .None,
     starting_split: bool = false, starting_setup: bool = false,
     pinned: bool = false, exit: bool = false, metrics: Metrics = Metrics {}, header: Vec<u8> = [],
@@ -136,6 +137,7 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
     for effect in out.effects {
         match effect {
             .SaveSetupAtomic { json, .. } => {
+                record_mute_state(mut s)
                 persist_setup(mut s, json)
                 setup_failed = s.setup_retry != 0
                 let _ = Host.os_rpc("sync_vst3", json)
@@ -162,6 +164,7 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
                 s.plan.roots_dirty = true
                 cache_volume(mut s.net, s.ctl.setup.recording.folder)
                 if !s.key.expose().is_empty() && !s.ctl.keys.contains("main") { s.ctl.keys.push("main") }
+                prune_source_sizes(mut s.source_sizes, mut s.source_sigs, s.ctl.setup)
                 prune_hotkey_holds(mut s)
                 refresh_hotkeys(mut s, false)
             },
@@ -195,6 +198,7 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
                     for mf in missing_plugin_filters(s.ctl.setup, s.extensions, s.plugin_issues) {
                         let _ = isocast.proto.push_manifest_warning(mut current.manifest, missing_filter_warning(mf))
                     }
+                    apply_manifest_iso_sizes(mut current.manifest, s.ctl.setup, s.ctl.snapshot.devices, s.source_sizes, s.cfg.os)
                     first_manifest = current.manifest.clone()
                     s.ctl.session = .Some(current)
                 }
@@ -243,6 +247,7 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
                         for mf in missing_plugin_filters(s.ctl.setup, s.extensions, s.plugin_issues) {
                             let _ = isocast.proto.push_manifest_warning(mut next_plan.manifest, missing_filter_warning(mf))
                         }
+                        copy_manifest_iso_sizes(mut next_plan.manifest, session.manifest)
                         next_manifest = next_plan.manifest.clone()
                         session.next = .Some(next_plan)
                     }
@@ -356,6 +361,7 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
     sync_target_views(mut s)
     sound_controls(mut s.demand, s.ctl, wasm_specs(s.ctl.setup, s.extensions))
     apply_hotkey_holds(mut s)
+    record_mute_state(mut s)
     sync_missing_filter_warnings(mut s)
     program_watch(mut s, false, false)
     mic_watch(mut s, false)
@@ -533,6 +539,27 @@ priv fn message(mut s: Server, msg: Notice)
         .WebLoss { bytes, len, epoch, from, until } => web_loss(mut s, std.text.from_utf8_lossy(bytes[0..len]), epoch, from, until),
         .Page { bytes, len, epoch, data, size } => page_message(mut s, std.text.from_utf8_lossy(bytes[0..len]), epoch, data[0..size]),
         .Input { bytes, len, state } => input_state(mut s, std.text.from_utf8_lossy(bytes[0..len]), state),
+        .SourceSize { bytes, len, width, height } => {
+            let sid = std.text.from_utf8_lossy(bytes[0..len])
+            if !sid.is_empty() && width > 0 && height > 0 {
+                // Live capture size only; active take manifests come strictly from .TakeSizes.
+                note_server_source_size(mut s, sid, width, height)
+            }
+        },
+        .TakeSizes { take, sizes } => {
+            if s.ctl.session.take() is .Some(current) {
+                if current.manifest.take_index == take && apply_take_manifest_sizes(mut current.manifest, sizes) {
+                    s.dirty = true
+                }
+                if current.next.take() is .Some(next_plan) {
+                    if next_plan.manifest.take_index == take {
+                        let _ = apply_take_manifest_sizes(mut next_plan.manifest, sizes)
+                    }
+                    current.next = .Some(next_plan)
+                }
+                s.ctl.session = .Some(current)
+            }
+        },
         .PictureWarning { bytes, len } => {
             let text = std.text.from_utf8_lossy(bytes[0..len])
             if s.demand.record && s.ctl.session.take() is .Some(current) {
@@ -787,8 +814,16 @@ priv fn validate_start(mut s: Server, req: isocast.proto.Request, caller: isocas
             // fixed 10-bit output, then validate the actual mux targets.
             for f in manifest.files {
                 let enc = r.encoder.clone()
-                if f.kind == "iso" { enc = isocast.proto.get(r.iso, "encoder") }
-                else if f.source != "program" {
+                if f.kind == "iso" {
+                    enc = isocast.proto.get(r.iso, "encoder")
+                    let src_row = std.json.Value.Null
+                    for row in isocast.proto.items(isocast.proto.get(preview.setup.raw, "sources")) {
+                        if isocast.proto.text(row, "id", "") == f.source { src_row = row.clone(); break }
+                    }
+                    let _ = isocast.control.file_output_for_source(r, enc, src_row) catch { err =>
+                        fail fault("recording ${f.source}.${err.message}")
+                    }
+                } else if f.source != "program" {
                     for c in preview.setup.canvases {
                         if f.source == "${c.id}-program" { enc = isocast.proto.get(c.recording, "encoder") }
                     }
@@ -798,14 +833,16 @@ priv fn validate_start(mut s: Server, req: isocast.proto.Request, caller: isocas
                     let value = isocast.proto.get(enc, field)
                     if !value.is_null() && !value.is_str() { fail fault("recording ${f.source}.encoder.$field: expected a string") }
                 }
-                let depth = isocast.proto.dimension(enc, "bit_depth", f.bit_depth)
-                if depth != 8 && depth != 10 { fail fault("recording ${f.source}.encoder.bit_depth: choose 8 or 10") }
+                let raw_bd = isocast.proto.get(enc, "bit_depth")
+                let depth = if !raw_bd.is_null() { isocast.proto.exact_bit_depth(raw_bd) ?? 0u32 } else { f.bit_depth }
+                if (depth != 8 && depth != 10) || (f.bit_depth != 8 && f.bit_depth != 10) { fail fault("recording ${f.source}.encoder.bit_depth: choose 8 or 10") }
                 let prores = f.codec.starts_with("prores")
                 if !prores && f.codec != "h264" && f.codec != "hevc" { fail fault("recording ${f.source}.encoder.codec: choose h264, hevc or ProRes") }
                 if f.codec == "h264" && f.bit_depth != 8 { fail fault("recording ${f.source}.encoder.bit_depth: H.264 requires 8") }
                 if prores && !f.path.ends_with(".mov") { fail fault("recording ${f.source}.encoder.container: use mov for ProRes") }
                 if f.fps != preview.setup.canvas.fps { fail fault("recording.iso: use the canvas frame rate") }
             }
+            if s.cfg.os == "windows" { check_hevc10_start(preview.setup, manifest)? }
             let dir = std.path.parent_in(std.path.host_flavor(), manifest.folder) ?? fail fault("invalid recording folder")
             if manifest.folder.len() > 960 { fail fault("recording folder too long") }
             let seconds = isocast.proto.get(req.params, "seconds").as_f64() ?? 0.0
@@ -874,7 +911,8 @@ priv fn output_spec_with(setup: isocast.proto.Setup, devices: std.json.Value) ->
     for src in setup.sources {
         if isocast.control.audio_only(src.kind) || !(src.iso || (on && ids.contains(src.id))) { continue }
         isos.push(isocast.proto.array([isocast.proto.string(src.id), isocast.proto.value(src.width),
-            isocast.proto.value(src.height), isocast.proto.value(isocast.control.iso_tracks(setup, src))]))
+            isocast.proto.value(src.height), isocast.proto.value(isocast.proto.iso_source_bit_depth(setup, src.id)),
+            isocast.proto.value(isocast.control.iso_tracks(setup, src))]))
     }
     isocast.proto.object([
         ("canvas", isocast.proto.get(raw, "canvas")),
@@ -1186,6 +1224,7 @@ priv fn dispatch_request(
         output_spec_with(s.ctl.setup, s.ctl.snapshot.devices)
     } else { std.json.Value.Null }
     if req.method == "devices" && dispatch_devices(mut s, id, req, !(caller is .LocalPerson { .. } | .LocalMcp { .. })) { return .Handled { replied: true } }
+    if !hotkey && req.method == "vst3_list" && dispatch_vst3_list(mut s, id, caller, req) { return .Handled { replied: true } }
     if req.method == "init_setup" { refresh_inventory_if_stale(mut s) }
     let tick = command_tick(mut s, req.method)
     let imported: Vec<SrtSecret> = []
@@ -1209,6 +1248,9 @@ priv fn dispatch_request(
             let params = isocast.proto.merge_patch(req.params, isocast.proto.object([("patch", .Null), ("setup", .Null)]))
             req.params = assigned(params, "setup", clean)
         }
+    }
+    if req.method == "apply" || req.method == "apply_checked" {
+        req.params = enrich_apply_params(s.ctl.setup.raw, req.params, s.cfg.os)
     }
     // A session boundary is transactional: a rejected project or split must
     // leave the previous take usable, including its command waiters.
@@ -1466,6 +1508,7 @@ priv fn dispatch_request(
     if (try handle_for(mut s, id, req.method, out, person, chose_folder)) is .Err(e) {
         let .Some(before) = checkpoint else { fail e.clone() }
         s.ctl = before
+        record_mute_state(mut s)
         if !same_binding_grants(s.binding_grants.view_of(), before_grants.view_of()) {
             s.binding_grants = before_grants
             save_binding_grants(mut s)

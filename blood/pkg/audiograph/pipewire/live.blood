@@ -6,12 +6,12 @@ namespace audiograph.pipewire
 @repr(C)
 priv struct Row {
     channels: u32, rate: u32, transport: u32, input: u32, preferred: u32, hfp: u32,
-    uid: [u8; 512], name: [u8; 512],
+    uid: [u8; 512], name: [u8; 512], model: [u8; 256], manufacturer: [u8; 256],
 }
 
 pub shareable extern service Sys {
     priv fn list(mut rows: [Row]) -> u64 = "blood_pw_list"
-    priv fn open(uid: [u8], first: u32, stereo: bool, input: bool) -> u64 = "blood_pw_open"
+    priv fn open(uid: [u8], first: u32, second: u32, stereo: bool, input: bool) -> u64 = "blood_pw_open"
     priv fn close(handle: u64) = "blood_pw_close"
     priv fn read(handle: u64, mut audio: [f32], mut pts: i64) -> i32 = "blood_pw_read"
     priv fn write(handle: u64, audio: [f32]) -> i32 = "blood_pw_write"
@@ -28,31 +28,37 @@ priv fn string(data: [u8]) -> str {
     std.text.from_utf8_lossy(data[0..n])
 }
 
+priv fn empty_row() -> Row {
+    Row { channels: 0, rate: 0, transport: 0, input: 0, preferred: 0, hfp: 0, uid: [0; 512], name: [0; 512], model: [0; 256], manufacturer: [0; 256] }
+}
+
 priv fn devices() -> Vec<audiograph.Device> needs { Sys } fails { audiograph.Error } {
-    let rows: Vec<Row> = []
-    let count = Sys.list(mut rows)
-    for _ in 0u64..3 {
+    // Pre-size for ordinary hosts so discovery normally connects once.
+    let rows = Vec.filled(32u64, empty_row())
+    for _ in 0u64..4 {
+        let count = Sys.list(mut rows)
         if count > 65536 { fail .Capacity }
-        rows = Vec.filled(count, Row { channels: 0, rate: 0, transport: 0, input: 0,
-                                       preferred: 0, hfp: 0, uid: [0; 512], name: [0; 512] })
-        count = Sys.list(mut rows)
         if count <= rows.len() {
             let result = Vec.with_capacity<audiograph.Device>(count)
             for i in 0..count {
                 let d = rows[i]
                 result.push(audiograph.Device { uid: string(d.uid), name: string(d.name), input: d.input != 0,
                     channels: d.channels, sample_rate: d.rate, is_default: d.preferred != 0,
-                    transport: d.transport, is_bluetooth_hfp: d.hfp != 0 })
+                    transport: d.transport, is_bluetooth_hfp: d.hfp != 0,
+                    model: string(d.model), manufacturer: string(d.manufacturer), sample_rates: [if d.rate > 0 { d.rate } else { 48000u32 }] })
             }
             return result
         }
+        rows = Vec.filled(count, empty_row())
     }
     fail .Device
 }
 
 priv fn open(issuer: audiograph.Stream.Issuer, config: audiograph.Open, input: bool)
     -> audiograph.Stream needs { Sys } fails { audiograph.Error } {
-    let handle = Sys.open(config.uid, config.first_channel, config.stereo, input)
+    if !config.exclude.is_empty() { fail .Disabled }
+    let second = if config.stereo { config.right_channel() } else { config.first_channel }
+    let handle = Sys.open(config.uid, config.first_channel, second, config.stereo, input)
     if handle == 0 { fail .Device }
     audiograph.Stream.mint(issuer, handle, input)
 }
@@ -119,10 +125,14 @@ test "enumeration and foreign handle rejection without starting devices" {
         let result = try audiograph.AudioIo.read_block(mut s)
         audiograph.AudioIo.close(move s)
         assert result is .Err(.Stale)
+        match try audiograph.AudioIo.open_input(audiograph.Open { uid: "", exclude: ["Firefox"], ..audiograph.Open.default() }) {
+            .Ok(stream) => { audiograph.AudioIo.close(move stream); assert false },
+            .Err(e) => assert e == .Disabled,
+        }
     }
 }
 
-test "foreign pthread through bounded audio ring and split buffer paths" {
+test "foreign pthread through bounded audio ring, split buffer paths and port layout policy" {
     provide { Sys } { assert Sys.exercise() == 10000 }
 }
 

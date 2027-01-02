@@ -23,19 +23,23 @@ priv fn nv_uses_opaque(bank: u16, format: frame.PixelFormat, chosen: Driver) -> 
 
 priv fn select_encoder(name: str, setup: isocast.proto.Setup) -> Driver
     needs { codec.nvenc.Sys, codec.vaapi.Sys, codec.openh264.Sys } fails { isocastd_core.Fault } {
-    let video = if setup.recording.codec == "hevc" { codec.VideoCodec.Hevc } else { codec.VideoCodec.H264 }
+    let (need_h264, need_hevc, need_ten) = isocastd_core.setup_encoder_needs(setup)?
     if name == "" || name == "nvenc" {
         let (caps, _, _) = codec.nvenc.probe_with_h264_min(name == "")
-        if caps.video.contains(video) && (setup.recording.bit_depth != 10 || caps.ten_bit) { return .Nv }
+        if (!need_h264 || caps.video.contains(.H264)) &&
+            (!need_hevc || caps.video.contains(.Hevc)) &&
+            (!need_ten || caps.ten_bit) { return .Nv }
     }
     if name == "" || name == "vaapi" {
         provide { codec.vaapi.Live } {
             if (try codec.VideoEncoder.capabilities()) is .Ok(caps) {
-                if caps.video.contains(video) && (setup.recording.bit_depth != 10 || caps.ten_bit) { return .Va }
+                if (!need_h264 || caps.video.contains(.H264)) &&
+                    (!need_hevc || caps.video.contains(.Hevc)) &&
+                    (!need_ten || caps.ten_bit) { return .Va }
             }
         }
     }
-    if (name == "" || name == "openh264") && video == .H264 {
+    if (name == "" || name == "openh264") && !need_hevc && !need_ten {
         provide { codec.openh264.Live } {
             if (try codec.VideoEncoder.capabilities()).is_ok() { return .Soft }
         }
@@ -53,15 +57,17 @@ priv layer PortalConn: capture.pipewire.Connection needs { Native } {
 
 priv linear struct PortalEntry {
     key: u64,
-    inner: capture.Source,
+    inner: Option<capture.Source>,
+    x11_key: u64 = 0,
     session: u64,
 }
 
 priv fn portal_shutdown(move live: Mutex<Vec<PortalEntry>>) needs { capture.Capture, Native } {
     let rows = Mutex.into_inner(move live)
     Vec.drain_with(move rows) { move entry =>
-        let PortalEntry { inner, session, .. } = move entry
-        capture.Capture.close(move inner)
+        let PortalEntry { inner, x11_key, session, .. } = move entry
+        if move inner is .Some(src) { capture.Capture.close(move src) }
+        if x11_key != 0 { Native.x11_close(x11_key) }
         if session != 0 { Native.portal_release(session) }
     }
 }
@@ -85,16 +91,33 @@ priv layer PortalCapture(state_dir: str): capture.Capture needs { capture.Captur
         capture.Capture.list_devices()?
     }
     fn open(config: capture.Config) -> capture.Source fails { capture.Error } {
-        let cfg = config.clone()
+        if !(config.kind is .Display | .Window) { fail .InvalidConfig }
+        let cfg = capture.Config { format: .Bgra8, ..config.clone() }
         let session = 0u64
         let claimed_fd = -1i32
+        let x11_handle = 0u64
         if cfg.device_id.starts_with("portal:") {
             let kind = if cfg.kind is .Window { 1u32 } else { 0u32 }
             let node = 0u32
-            // No FD yet: leave the feed waiting. Its normal retry takes the
-            // completed handoff; only the native worker touches the portal.
-            if !Native.portal_claim(cfg.device_id, kind, cfg.show_cursor, state_dir, mut claimed_fd, mut node, mut session) {
+            let is_x11 = 0u32
+            // No FD or X11 handle yet: leave the feed waiting for screen_pick or restore.
+            if !Native.portal_claim_ex(cfg.device_id, kind, cfg.show_cursor, state_dir,
+                    mut claimed_fd, mut node, mut session, mut is_x11, mut x11_handle) {
                 fail .Disabled
+            }
+            if is_x11 != 0 && x11_handle != 0 {
+                let xkey = 0u64
+                let cap_slots = std.num.min(cfg.max_inflight, 4u16)
+                let rc = Native.x11_open_handle(x11_handle, cfg.rate.num().to_u32(), cfg.rate.den().to_u32(),
+                    cap_slots, cfg.epoch, mut xkey)
+                if rc != 0 {
+                    if session != 0 { Native.portal_release(session) }
+                    x11_checked(rc)?
+                }
+                let slot = next_id.with { mut n => let v = n; n = if n == 0xffff_fffe { 1u32 } else { n + 1u32 }; v }
+                let key = (1u64 << 32) | slot.to_u64()
+                live.with { mut rows => rows.push_linear(PortalEntry { key, inner: .None, x11_key: xkey, session }) }
+                return capture.Source.mint(issuer, slot, 1u32)
             }
             cfg.device_id = "$node"
             Native.portal_stage_fd(claimed_fd)
@@ -113,56 +136,127 @@ priv layer PortalCapture(state_dir: str): capture.Capture needs { capture.Captur
         }
         let slot = next_id.with { mut n => let v = n; n = if n == 0xffff_fffe { 1u32 } else { n + 1u32 }; v }
         let key = (1u64 << 32) | slot.to_u64()
-        live.with { mut rows => rows.push_linear(PortalEntry { key, inner: move inner, session }) }
+        live.with { mut rows => rows.push_linear(PortalEntry { key, inner: .Some(move inner), x11_key: 0, session }) }
         capture.Source.mint(issuer, slot, 1u32)
     }
     fn poll(mut s: capture.Source) -> Option<capture.Item> fails { capture.Error } {
         let .Some((slot, gen)) = s.parts(issuer) else { fail .InvalidSource }
         let key = (gen.to_u64() << 32) | slot.to_u64()
         let .Some(entry) = take_entry(live, key) else { fail .InvalidSource }
-        let res = try capture.Capture.poll(mut entry.inner)
-        live.with { mut rows => rows.push_linear(move entry) }
-        res?
+        let PortalEntry { key: ekey, inner, x11_key, session } = move entry
+        if x11_key != 0 {
+            live.with { mut rows => rows.push_linear(PortalEntry { key: ekey, inner: move inner, x11_key, session }) }
+            return x11_poll_sample(x11_key)?
+        }
+        match move inner {
+            .Some(src) => {
+                let r = try capture.Capture.poll(mut src)
+                live.with { mut rows => rows.push_linear(PortalEntry { key: ekey, inner: .Some(move src), x11_key, session }) }
+                r?
+            },
+            .None => {
+                live.with { mut rows => rows.push_linear(PortalEntry { key: ekey, inner: .None, x11_key, session }) }
+                fail .InvalidSource
+            },
+        }
     }
     fn release(mut s: capture.Source, token: frame.Token) fails { capture.Error } {
         let .Some((slot, gen)) = s.parts(issuer) else { fail .InvalidSource }
         let key = (gen.to_u64() << 32) | slot.to_u64()
         let .Some(entry) = take_entry(live, key) else { fail .InvalidSource }
-        let res = try capture.Capture.release(mut entry.inner, token)
-        live.with { mut rows => rows.push_linear(move entry) }
-        res?
+        let PortalEntry { key: ekey, inner, x11_key, session } = move entry
+        if x11_key != 0 {
+            live.with { mut rows => rows.push_linear(PortalEntry { key: ekey, inner: move inner, x11_key, session }) }
+            let rc = Native.x11_release(x11_key, token.bits())
+            if rc == -2 { fail .InvalidToken }
+            x11_checked(rc)?
+            return
+        }
+        match move inner {
+            .Some(src) => {
+                let r = try capture.Capture.release(mut src, token)
+                live.with { mut rows => rows.push_linear(PortalEntry { key: ekey, inner: .Some(move src), x11_key, session }) }
+                r?
+            },
+            .None => {
+                live.with { mut rows => rows.push_linear(PortalEntry { key: ekey, inner: .None, x11_key, session }) }
+                fail .InvalidSource
+            },
+        }
     }
     fn health(s: capture.Source) -> capture.Health fails { capture.Error } {
         let .Some((slot, gen)) = s.parts(issuer) else { fail .InvalidSource }
         let key = (gen.to_u64() << 32) | slot.to_u64()
         let .Some(entry) = take_entry(live, key) else { fail .InvalidSource }
-        let res = try capture.Capture.health(entry.inner)
-        live.with { mut rows => rows.push_linear(move entry) }
-        res?
+        let PortalEntry { key: ekey, inner, x11_key, session } = move entry
+        if x11_key != 0 {
+            live.with { mut rows => rows.push_linear(PortalEntry { key: ekey, inner: move inner, x11_key, session }) }
+            return x11_health(x11_key)?
+        }
+        match move inner {
+            .Some(src) => {
+                let r = try capture.Capture.health(src)
+                live.with { mut rows => rows.push_linear(PortalEntry { key: ekey, inner: .Some(move src), x11_key, session }) }
+                r?
+            },
+            .None => {
+                live.with { mut rows => rows.push_linear(PortalEntry { key: ekey, inner: .None, x11_key, session }) }
+                fail .InvalidSource
+            },
+        }
     }
     fn set_epoch(mut s: capture.Source, epoch: u64) fails { capture.Error } {
         let .Some((slot, gen)) = s.parts(issuer) else { fail .InvalidSource }
         let key = (gen.to_u64() << 32) | slot.to_u64()
         let .Some(entry) = take_entry(live, key) else { fail .InvalidSource }
-        let res = try capture.Capture.set_epoch(mut entry.inner, epoch)
-        live.with { mut rows => rows.push_linear(move entry) }
-        res?
+        let PortalEntry { key: ekey, inner, x11_key, session } = move entry
+        if x11_key != 0 {
+            live.with { mut rows => rows.push_linear(PortalEntry { key: ekey, inner: move inner, x11_key, session }) }
+            x11_checked(Native.x11_set_epoch(x11_key, epoch))?
+            return
+        }
+        match move inner {
+            .Some(src) => {
+                let r = try capture.Capture.set_epoch(mut src, epoch)
+                live.with { mut rows => rows.push_linear(PortalEntry { key: ekey, inner: .Some(move src), x11_key, session }) }
+                r?
+            },
+            .None => {
+                live.with { mut rows => rows.push_linear(PortalEntry { key: ekey, inner: .None, x11_key, session }) }
+                fail .InvalidSource
+            },
+        }
     }
     fn set_paused(mut s: capture.Source, paused: bool) fails { capture.Error } {
         let .Some((slot, gen)) = s.parts(issuer) else { fail .InvalidSource }
         let key = (gen.to_u64() << 32) | slot.to_u64()
         let .Some(entry) = take_entry(live, key) else { fail .InvalidSource }
-        let res = try capture.Capture.set_paused(mut entry.inner, paused)
-        live.with { mut rows => rows.push_linear(move entry) }
-        res?
+        let PortalEntry { key: ekey, inner, x11_key, session } = move entry
+        if x11_key != 0 {
+            live.with { mut rows => rows.push_linear(PortalEntry { key: ekey, inner: move inner, x11_key, session }) }
+            x11_checked(Native.x11_set_paused(x11_key, if paused { 1u32 } else { 0u32 }))?
+            return
+        }
+        match move inner {
+            .Some(src) => {
+                let r = try capture.Capture.set_paused(mut src, paused)
+                live.with { mut rows => rows.push_linear(PortalEntry { key: ekey, inner: .Some(move src), x11_key, session }) }
+                r?
+            },
+            .None => {
+                live.with { mut rows => rows.push_linear(PortalEntry { key: ekey, inner: .None, x11_key, session }) }
+                fail .InvalidSource
+            },
+        }
     }
     fn close(move s: capture.Source) {
         match s.into_parts(issuer) {
             .Ok((slot, gen)) => {
                 let key = (gen.to_u64() << 32) | slot.to_u64()
                 if take_entry(live, key) is .Some(entry) {
-                    let PortalEntry { inner, session, .. } = move entry
-                    capture.Capture.close(move inner)
+                    let PortalEntry { inner, x11_key, session, .. } = move entry
+                    if move inner is .Some(src) { capture.Capture.close(move src) }
+                    if x11_key != 0 { Native.x11_close(x11_key) }
                     if session != 0 { Native.portal_release(session) }
                 }
             },
@@ -171,27 +265,57 @@ priv layer PortalCapture(state_dir: str): capture.Capture needs { capture.Captur
     }
 }
 
-priv layer Devices(encoder: str): isocastd_core.Worker
+priv fn mjpeg_supervisor(bus: capture.v4l2.MjpegBus) needs { capture.v4l2.Sys, std.tasks.Tasks } {
+    // Stay parked with one idle task until an MJPEG camera actually delivers a frame,
+    // then run two decoders off the media thread so 1080p MJPEG never stalls pacing.
+    let .Some(first) = bus.recv_first() else { return }
+    scope {
+        let helper = fork { capture.v4l2.run_mjpeg_worker(bus) }
+        let dec = capture.MjpegDecoder.new()
+        let bgra: Vec<u8> = []
+        capture.v4l2.decode_mjpeg_job(bus, mut dec, mut bgra, first)
+        capture.v4l2.run_mjpeg_worker_with(bus, mut dec, mut bgra)
+        helper.join_ok()
+    }
+}
+
+priv fn run_media_with_mjpeg(mjpeg: capture.v4l2.MjpegBus, kind: Driver, b: isocastd_core.Bridge,
+    cfg: isocastd_core.Settings, setup: isocast.proto.Setup, version: u64)
     needs { isocastd_core.Host, std.sys.Fs, std.sys.Stdio, reactor.Reactor, ipc.Shm, Native, typeset.pango.Sys, compositor.vulkan.Sys,
-        frame.dmabuf.Sys, codec.nvenc.Sys, codec.vaapi.Sys, codec.openh264.Sys, capture.pipewire.Sys, capture.v4l2.Sys, audiograph.pipewire.Sys } {
-    fn media(b: isocastd_core.Bridge, cfg: isocastd_core.Settings, setup: isocast.proto.Setup, version: u64) fails { isocastd_core.Fault } {
-        let kind = select_encoder(encoder, setup)?
-        defer Native.clear_aliases()
-        let issuer = compositor.Engine.Issuer.next()
-        let audio = codec.AudioSession.Issuer.next()
-        let video = codec.VideoSession.Issuer.next()
-        provide { typeset.pango.Live, frame.dmabuf.Live, BankHints, Direct(issuer), Gpu(issuer, kind),
-            codec.nvenc.Sessions, codec.vaapi.Sessions, codec.openh264.Sessions, Handles(video, kind), Returns(video),
-            Video(kind, video), Audio(audio), Encoders(kind, audio) } {
-            provide { capture.v4l2.Live, capture.CameraPort } {
-                provide { PortalConn, capture.pipewire.Input } {
-                    provide { PortalCapture(cfg.cache), capture.WindowPort } {
-                        provide { capture.Multiplex, audiograph.pipewire.Live } {
-                            isocastd_core.run_media(b, cfg, setup, version)?
-                        }
+        frame.dmabuf.Sys, codec.nvenc.Sys, codec.vaapi.Sys, codec.openh264.Sys, capture.pipewire.Sys, capture.v4l2.Sys, audiograph.pipewire.Sys }
+    fails { isocastd_core.Fault } {
+    let issuer = compositor.Engine.Issuer.next()
+    let audio = codec.AudioSession.Issuer.next()
+    let video = codec.VideoSession.Issuer.next()
+    provide { typeset.pango.Live, frame.dmabuf.Live, BankHints, Direct(issuer), Gpu(issuer, kind),
+        codec.nvenc.Sessions, codec.vaapi.Sessions, codec.openh264.Sessions, Handles(video, kind), Returns(video),
+        Video(kind, video), Audio(audio), Encoders(kind, audio) } {
+        provide { capture.v4l2.AsyncMjpeg(mjpeg), capture.v4l2.Input, capture.CameraPort } {
+            provide { PortalConn, capture.pipewire.Input } {
+                provide { PortalCapture(cfg.cache), capture.WindowPort } {
+                    provide { capture.Multiplex, audiograph.pipewire.Live } {
+                        isocastd_core.run_media(b, cfg, setup, version)?
                     }
                 }
             }
         }
+    }
+}
+
+priv layer Devices(encoder: str): isocastd_core.Worker
+    needs { isocastd_core.Host, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, reactor.Reactor, ipc.Shm, Native, typeset.pango.Sys, compositor.vulkan.Sys,
+        frame.dmabuf.Sys, codec.nvenc.Sys, codec.vaapi.Sys, codec.openh264.Sys, capture.pipewire.Sys, capture.v4l2.Sys, audiograph.pipewire.Sys } {
+    fn media(b: isocastd_core.Bridge, cfg: isocastd_core.Settings, setup: isocast.proto.Setup, version: u64) fails { isocastd_core.Fault } {
+        let kind = select_encoder(encoder, setup)?
+        defer Native.clear_aliases()
+        let mjpeg = capture.v4l2.MjpegBus.new()
+        defer capture.v4l2.MjpegBus.release(move mjpeg)
+        let outcome: Result<(), isocastd_core.Fault> = .Ok(())
+        scope {
+            let mj = fork { mjpeg_supervisor(mjpeg) }
+            defer { mjpeg.stop(); mj.join_ok() }
+            outcome = try run_media_with_mjpeg(mjpeg, kind, b, cfg, setup, version)
+        }
+        outcome?
     }
 }

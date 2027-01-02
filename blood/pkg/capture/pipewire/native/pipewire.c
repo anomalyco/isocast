@@ -50,7 +50,13 @@ typedef struct {
     Sample sample;
     struct pw_buffer *held;
     bool borrowed, imported;
+    uint8_t shm_idx;
 } Slot;
+
+typedef struct {
+    bool allocated;
+    uint32_t width, height;
+} ShmBank;
 
 typedef struct {
     struct pw_thread_loop *thread;
@@ -61,16 +67,19 @@ typedef struct {
     struct pw_stream *stream;
     struct spa_hook core_hook, registry_hook, stream_hook;
     struct spa_source *timer;
-    bool started, synced, found, allocated, imported, gap, modifier, closing;
+    bool started, synced, found, imported, gap, modifier, closing;
     bool saw_dma, got_frame;
     int sync;
-    uint32_t node, width, height, fourcc, format, capacity, buffers;
+    uint32_t node, width, height, req_width, req_height;
+    uint32_t fps_num, fps_den, fourcc, format, capacity, buffers;
+    unsigned stream_idx, active_shm;
+    ShmBank shm[2];
     uint16_t bank;
     uint64_t epoch;
     int64_t duration, cutoff_ns;
     char target[128];
     Device *devices;
-    size_t count, capacity_devices;
+    size_t count, capacity_devices, packed_cap;
     Health health;
     Slot slots[SLOTS];
     uint8_t *packed;
@@ -219,9 +228,62 @@ static void destroy(Capture *c) {
     if (c->core) pw.core_disconnect(c->core);
     if (c->context) pw.context_destroy(c->context);
     if (c->thread) pw.thread_loop_destroy(c->thread);
-    if (c->allocated) blood_dmabuf_free_bank(c->bank);
-    if (c->imported) blood_dmabuf_free_bank(c->bank + 1);
+    for (unsigned k = 0; k < 2; ++k) {
+        if (c->shm[k].allocated) blood_dmabuf_free_bank((uint16_t)(c->bank + k));
+    }
+    if (c->imported) blood_dmabuf_free_bank((uint16_t)(c->bank + 2));
     free(c->packed);
+}
+
+static bool shm_in_use(const Capture *c, unsigned k) {
+    for (unsigned i = 0; i < c->capacity; ++i) {
+        const Slot *s = &c->slots[i];
+        if (s->sample.token && !s->imported && s->shm_idx == k) return true;
+    }
+    return false;
+}
+
+/* Free any retired or mismatched SHM bank once no queued or borrowed slot refers to it. */
+static void reap_shm(Capture *c) {
+    for (unsigned k = 0; k < 2; ++k) {
+        if (!c->shm[k].allocated || shm_in_use(c, k)) continue;
+        bool keep = (k == c->active_shm && c->shm[k].width == c->width && c->shm[k].height == c->height);
+        if (!keep) {
+            blood_dmabuf_free_bank((uint16_t)(c->bank + k));
+            c->shm[k] = (ShmBank){0};
+        }
+    }
+}
+
+/* Pick or allocate an SHM bank matching (c->width, c->height) without blocking on
+ * a single borrowed frame from the previous size (two alternating banks per stream). */
+static int select_shm_bank(Capture *c) {
+    unsigned cur = c->active_shm;
+    unsigned alt = 1u - cur;
+    if (c->shm[cur].allocated && c->shm[cur].width == c->width && c->shm[cur].height == c->height) {
+        return (int)cur;
+    }
+    if (c->shm[alt].allocated && c->shm[alt].width == c->width && c->shm[alt].height == c->height) {
+        c->active_shm = alt;
+        reap_shm(c);
+        return (int)alt;
+    }
+    unsigned order[2] = { cur, alt };
+    for (unsigned n = 0; n < 2; ++n) {
+        unsigned k = order[n];
+        if (shm_in_use(c, k)) continue;
+        if (c->shm[k].allocated) {
+            blood_dmabuf_free_bank((uint16_t)(c->bank + k));
+            c->shm[k] = (ShmBank){0};
+        }
+        if (blood_dmabuf_alloc_bank((uint16_t)(c->bank + k), c->capacity, c->width, c->height, c->fourcc)) {
+            return -1;
+        }
+        c->shm[k] = (ShmBank){ true, c->width, c->height };
+        c->active_shm = k;
+        return (int)k;
+    }
+    return -1;
 }
 
 int32_t blood_pwcap_list_devices(int32_t fd, Device *rows, size_t cap) {
@@ -239,14 +301,18 @@ uint32_t blood_pwcap_permission_status(void) {
 }
 
 static unsigned row_bytes(const Capture *c) {
-    return c->width * (c->fourcc == BLOOD_DRM_NV12 ? 1 : c->fourcc == BLOOD_DRM_P010 ? 2 : 4);
+    if (c->fourcc == BLOOD_DRM_NV12) return c->width;
+    if (c->fourcc == BLOOD_DRM_P010) return c->width * 2;
+    if (c->format == SPA_VIDEO_FORMAT_RGB || c->format == SPA_VIDEO_FORMAT_BGR) return c->width * 3;
+    return c->width * 4;
 }
 
 static bool compatible(const Capture *c, uint32_t format) {
     if (c->fourcc == BLOOD_DRM_NV12) return format == SPA_VIDEO_FORMAT_NV12;
     if (c->fourcc == BLOOD_DRM_P010) return format == SPA_VIDEO_FORMAT_P010_10LE;
     return format == SPA_VIDEO_FORMAT_BGRA || format == SPA_VIDEO_FORMAT_BGRx ||
-           format == SPA_VIDEO_FORMAT_RGBA || format == SPA_VIDEO_FORMAT_RGBx;
+           format == SPA_VIDEO_FORMAT_RGBA || format == SPA_VIDEO_FORMAT_RGBx ||
+           format == SPA_VIDEO_FORMAT_RGB || format == SPA_VIDEO_FORMAT_BGR;
 }
 
 typedef struct {
@@ -292,9 +358,15 @@ static bool publish(Capture *c, struct pw_buffer *buffer, unsigned index, bool d
     for (unsigned i = 0; i < planes; ++i) {
         if (!describe(c, b, i, &p[i]) || dma == (p[i].data != NULL)) return false;
     }
-    unsigned source = (c->bank - 0xd500) / 2;
+    unsigned source = c->stream_idx;
     if (serials[source] == UINT32_MAX) { c->health.offline = 1; return false; }
-    uint64_t token = (uint64_t)(c->bank + dma) << 48 | (uint64_t)index << 32 | ++serials[source];
+    int shm_idx = 0;
+    if (!dma) {
+        shm_idx = select_shm_bank(c);
+        if (shm_idx < 0) return false;
+    }
+    uint16_t bank_id = (uint16_t)(c->bank + (dma ? 2u : (unsigned)shm_idx));
+    uint64_t token = (uint64_t)bank_id << 48 | (uint64_t)index << 32 | ++serials[source];
     if (dma) {
         if (c->health.retries || (planes == 1 && c->format != SPA_VIDEO_FORMAT_BGRA)) return false;
         BloodDmaImport image = { .width = c->width, .height = c->height, .fourcc = c->fourcc,
@@ -302,22 +374,34 @@ static bool publish(Capture *c, struct pw_buffer *buffer, unsigned index, bool d
         if (blood_dmabuf_import_dmabuf(token, &image)) return false;
         c->imported = true;
     } else {
-        if (!c->allocated && blood_dmabuf_alloc_bank(c->bank, c->capacity, c->width,
-                                                      c->height, c->fourcc)) return false;
-        c->allocated = true;
         if (planes == 1 && c->format != SPA_VIDEO_FORMAT_BGRA) {
             size_t length = (size_t)c->width * 4 * c->height;
-            if (!c->packed) c->packed = malloc(length);
-            if (!c->packed) return false;
-            bool swap = c->format != SPA_VIDEO_FORMAT_BGRx;
+            if (length > c->packed_cap) {
+                uint8_t *grown = realloc(c->packed, length);
+                if (!grown) return false;
+                c->packed = grown;
+                c->packed_cap = length;
+            }
+            bool packed3 = c->format == SPA_VIDEO_FORMAT_RGB || c->format == SPA_VIDEO_FORMAT_BGR;
+            bool swap = c->format == SPA_VIDEO_FORMAT_RGBA || c->format == SPA_VIDEO_FORMAT_RGBx ||
+                        c->format == SPA_VIDEO_FORMAT_RGB;
             for (unsigned y = 0; y < c->height; ++y) {
                 const uint8_t *src = p[0].data + (size_t)y * p[0].plane.stride;
                 uint8_t *dst = c->packed + (size_t)y * c->width * 4;
-                for (unsigned x = 0; x < c->width; ++x, src += 4, dst += 4) {
-                    dst[0] = src[swap ? 2 : 0];
-                    dst[1] = src[1];
-                    dst[2] = src[swap ? 0 : 2];
-                    dst[3] = c->format == SPA_VIDEO_FORMAT_RGBA ? src[3] : 255;
+                if (packed3) {
+                    for (unsigned x = 0; x < c->width; ++x, src += 3, dst += 4) {
+                        dst[0] = src[swap ? 2 : 0];
+                        dst[1] = src[1];
+                        dst[2] = src[swap ? 0 : 2];
+                        dst[3] = 255;
+                    }
+                } else {
+                    for (unsigned x = 0; x < c->width; ++x, src += 4, dst += 4) {
+                        dst[0] = src[swap ? 2 : 0];
+                        dst[1] = src[1];
+                        dst[2] = src[swap ? 0 : 2];
+                        dst[3] = c->format == SPA_VIDEO_FORMAT_RGBA ? src[3] : 255;
+                    }
                 }
             }
             p[0].data = c->packed;
@@ -337,6 +421,7 @@ static bool publish(Capture *c, struct pw_buffer *buffer, unsigned index, bool d
     Slot *s = &c->slots[index];
     s->sample = (Sample){ token, c->epoch, pts, c->duration, c->width, c->height, c->gap };
     s->imported = dma;
+    s->shm_idx = dma ? 0u : (uint8_t)shm_idx;
     s->held = dma ? buffer : NULL;
     c->health.last = pts;
     ++c->health.captured;
@@ -439,9 +524,22 @@ static void param_changed(void *data, uint32_t id, const struct spa_pod *param) 
     uint32_t type, subtype;
     if (spa_format_parse(param, &type, &subtype) < 0 || type != SPA_MEDIA_TYPE_video ||
         subtype != SPA_MEDIA_SUBTYPE_raw || spa_format_video_raw_parse(param, &info) < 0 ||
-        !compatible(c, info.format) || info.size.width != c->width || info.size.height != c->height) {
+        !compatible(c, info.format) || !info.size.width || !info.size.height ||
+        info.size.width > 16384 || info.size.height > 16384 ||
+        (uint64_t)info.size.width * info.size.height > 67108864 ||
+        (c->fourcc != BLOOD_DRM_AR24 && ((info.size.width | info.size.height) & 1))) {
         c->health.offline = 1;
         return;
+    }
+    if (info.size.width != c->width || info.size.height != c->height) {
+        discard(c);
+        c->width = info.size.width;
+        c->height = info.size.height;
+        unsigned alt = 1u - c->active_shm;
+        if (c->shm[alt].allocated && c->shm[alt].width == c->width && c->shm[alt].height == c->height) {
+            c->active_shm = alt;
+        }
+        reap_shm(c);
     }
     c->modifier = (info.flags & SPA_VIDEO_FLAG_MODIFIER) != 0;
     /* Format may change to SHM before the DMA allocation error arrives. */
@@ -456,7 +554,7 @@ static void param_changed(void *data, uint32_t id, const struct spa_pod *param) 
         else arm(c, 0, 1);
         return;
     }
-    if (c->modifier) arm(c, 2, 0);
+    if (c->modifier && !c->got_frame) arm(c, 2, 0);
     /* SHM on a modifier format gives black frames on COSMIC. */
     int mask = c->modifier ? (1 << SPA_DATA_DmaBuf) :
                              (1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr);
@@ -492,6 +590,44 @@ static const struct pw_stream_events stream_events = {
     .process = process, .add_buffer = add_buffer, .remove_buffer = remove_buffer
 };
 
+static const struct spa_pod *build_offer(struct spa_pod_builder *b, const Capture *c,
+                                         bool with_modifier, bool capped) {
+    struct spa_rectangle def_sz = SPA_RECTANGLE(c->req_width > 8192 ? 8192 : c->req_width,
+                                                c->req_height > 8192 ? 8192 : c->req_height);
+    struct spa_rectangle min_sz = SPA_RECTANGLE(1, 1);
+    struct spa_rectangle max_sz = SPA_RECTANGLE(8192, 8192);
+    struct spa_fraction def_fr = SPA_FRACTION(c->fps_num, c->fps_den);
+    struct spa_fraction min_fr = SPA_FRACTION(0, 1);
+    struct spa_fraction max_fr = capped ? SPA_FRACTION(c->fps_num, c->fps_den) : SPA_FRACTION(1000, 1);
+    struct spa_pod_frame f;
+    spa_pod_builder_push_object(b, &f, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
+    spa_pod_builder_add(b,
+        SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
+        SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+        0);
+    if (c->fourcc == BLOOD_DRM_NV12) {
+        spa_pod_builder_add(b, SPA_FORMAT_VIDEO_format, SPA_POD_Id(SPA_VIDEO_FORMAT_NV12), 0);
+    } else if (c->fourcc == BLOOD_DRM_P010) {
+        spa_pod_builder_add(b, SPA_FORMAT_VIDEO_format, SPA_POD_Id(SPA_VIDEO_FORMAT_P010_10LE), 0);
+    } else if (with_modifier) {
+        spa_pod_builder_add(b, SPA_FORMAT_VIDEO_format, SPA_POD_Id(SPA_VIDEO_FORMAT_BGRA), 0);
+    } else {
+        spa_pod_builder_add(b, SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(7,
+            SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_BGRx,
+            SPA_VIDEO_FORMAT_RGBA, SPA_VIDEO_FORMAT_RGBx,
+            SPA_VIDEO_FORMAT_RGB, SPA_VIDEO_FORMAT_BGR), 0);
+    }
+    if (with_modifier) {
+        spa_pod_builder_prop(b, SPA_FORMAT_VIDEO_modifier, SPA_POD_PROP_FLAG_MANDATORY);
+        spa_pod_builder_long(b, 0); /* DRM_FORMAT_MOD_LINEAR */
+    }
+    spa_pod_builder_add(b,
+        SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&def_sz, &min_sz, &max_sz),
+        SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&def_fr, &min_fr, &max_fr),
+        0);
+    return spa_pod_builder_pop(b, &f);
+}
+
 static bool start_stream(Capture *c) {
     c->saw_dma = c->got_frame = false;
     struct pw_properties *props = pw.properties_new(PW_KEY_MEDIA_TYPE, "Video",
@@ -501,27 +637,16 @@ static bool start_stream(Capture *c) {
     c->stream = pw.stream_new(c->core, "Screen capture", props);
     if (!c->stream) return false;
     pw.stream_add_listener(c->stream, &c->stream_hook, &stream_events, c);
-    uint8_t storage[2048];
+    uint8_t storage[4096];
     struct spa_pod_builder builder = SPA_POD_BUILDER_INIT(storage, sizeof(storage));
-    const struct spa_pod *params[5];
+    const struct spa_pod *params[4];
     unsigned n = 0;
-    struct spa_video_info_raw info = { .size = SPA_RECTANGLE(c->width, c->height) };
-    info.format = c->fourcc == BLOOD_DRM_NV12 ? SPA_VIDEO_FORMAT_NV12 :
-                  c->fourcc == BLOOD_DRM_P010 ? SPA_VIDEO_FORMAT_P010_10LE : SPA_VIDEO_FORMAT_BGRA;
     if (!c->health.retries) {
-        info.flags = SPA_VIDEO_FLAG_MODIFIER;
-        info.modifier = 0; /* DRM_FORMAT_MOD_LINEAR */
-        params[n++] = spa_format_video_raw_build(&builder, SPA_PARAM_EnumFormat, &info);
+        params[n++] = build_offer(&builder, c, true, true);
+        params[n++] = build_offer(&builder, c, true, false);
     }
-    info.flags = 0;
-    params[n++] = spa_format_video_raw_build(&builder, SPA_PARAM_EnumFormat, &info);
-    if (c->fourcc == BLOOD_DRM_AR24) {
-        const uint32_t rgb[] = { SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_RGBA, SPA_VIDEO_FORMAT_RGBx };
-        for (unsigned i = 0; i < 3; ++i) {
-            info.format = rgb[i];
-            params[n++] = spa_format_video_raw_build(&builder, SPA_PARAM_EnumFormat, &info);
-        }
-    }
+    params[n++] = build_offer(&builder, c, false, true);
+    params[n++] = build_offer(&builder, c, false, false);
     enum pw_stream_flags flags = PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS |
                                  PW_STREAM_FLAG_DONT_RECONNECT;
     if (c->health.paused) flags |= PW_STREAM_FLAG_INACTIVE;
@@ -546,15 +671,21 @@ static void retry_shm(void *data, uint64_t expirations) {
 int32_t blood_pwcap_open(int32_t fd, uint32_t node, uint32_t width, uint32_t height,
                          uint32_t num, uint32_t den, uint32_t fourcc, uint16_t capacity,
                          uint64_t epoch, uint64_t *key) {
-    if (!key || fd < -1 || node == PW_ID_ANY || !width || !height || width > 16384 || height > 16384 ||
-        (uint64_t)width * height > 67108864 || !num || !den || !capacity || capacity > SLOTS ||
+    bool any_size = (width == 0 && height == 0);
+    if (!key || fd < -1 || node == PW_ID_ANY || (!any_size && (!width || !height)) ||
+        width > 16384 || height > 16384 || (uint64_t)width * height > 67108864 ||
+        !num || !den || !capacity || capacity > SLOTS ||
         (fourcc != BLOOD_DRM_AR24 && fourcc != BLOOD_DRM_NV12 && fourcc != BLOOD_DRM_P010) ||
-        (fourcc != BLOOD_DRM_AR24 && ((width | height) & 1))) return BAD;
+        (!any_size && fourcc != BLOOD_DRM_AR24 && ((width | height) & 1))) return BAD;
     Capture *c = calloc(1, sizeof(*c));
     if (!c) return FULL;
     c->node = node;
-    c->width = width;
-    c->height = height;
+    c->req_width = any_size ? 1920u : width;
+    c->req_height = any_size ? 1080u : height;
+    c->width = c->req_width;
+    c->height = c->req_height;
+    c->fps_num = num;
+    c->fps_den = den;
     c->fourcc = fourcc;
     c->duration = ((int64_t)TICKS * den + num / 2) / num;
     c->capacity = capacity;
@@ -572,7 +703,8 @@ int32_t blood_pwcap_open(int32_t fd, uint32_t node, uint32_t width, uint32_t hei
         if (!c->found || c->health.offline) rc = INVALID;
         else if (i == STREAMS) rc = FULL;
         else {
-            c->bank = 0xd500 + 2 * i;
+            c->stream_idx = i;
+            c->bank = (uint16_t)(0xd500 + 3 * i);
             c->timer = pw_loop_add_timer(c->loop, retry_shm, c);
             if (!c->timer || !start_stream(c)) rc = DISABLED;
             else {
@@ -618,7 +750,9 @@ int32_t blood_pwcap_release(uint64_t key, uint64_t token) {
     unsigned i = (uint16_t)(token >> 32);
     int rc = BAD;
     if (i < c->capacity && c->slots[i].borrowed && c->slots[i].sample.token == token) {
+        bool was_shm = !c->slots[i].imported;
         recycle(c, c->slots + i);
+        if (was_shm) reap_shm(c);
         rc = 0;
     }
     pw.thread_loop_unlock(c->thread);

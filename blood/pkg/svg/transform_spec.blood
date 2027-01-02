@@ -1,0 +1,178 @@
+namespace svg
+
+/// Absolute tolerance for small coordinates after rotations and inversions.
+priv fn near(actual: f64, expected: f64) needs { std.test.Asserts } {
+    assert std.f64.abs(actual - expected) < 1e-9
+}
+
+/// Checks both coordinates in output space.
+priv fn check_point(p: Pt, x: f64, y: f64) needs { std.test.Asserts } {
+    near(p.x, x)
+    near(p.y, y)
+}
+
+test "parse_transform composes matrices in SVG order" {
+    let cases: [(str, f64, f64); 12] = [
+        ("translate(2+3)", 4.0, 6.0),
+        (" \n scale ( 2 , 3 ) \t, \r translate(1 2) ", 6.0, 15.0),
+        ("matrix(1,2,3,4,5,6)", 16.0, 22.0),
+        ("translate(3) scale(2)", 7.0, 6.0),
+        ("scale(2,3), translate(3-2)", 10.0, 3.0),
+        ("translate(.5.25)", 2.5, 3.25),
+        ("rotate(90)", -3.0, 2.0),
+        ("rotate(-90 1 2)", 2.0, 1.0),
+        ("rotate(180)", -2.0, -3.0),
+        ("rotate(720)", 2.0, 3.0),
+        ("skewX (45)", 5.0, 3.0),
+        ("skewY(-45)", 2.0, 1.0),
+    ]
+    for (text, x, y) in cases {
+        check_point(parse_transform(text, whole(text)).apply(2.0, 3.0), x, y)
+    }
+}
+
+test "quadrant rotations have exact zero coefficients" {
+    let angles: [f64; 4] = [90.0, -90.0, 180.0, 720.0]
+    for deg in angles {
+        let t = tf_rotate_deg(deg)
+        if deg.abs() == 90.0 {
+            assert t.a == 0.0
+            assert t.d == 0.0
+        } else {
+            assert t.b == 0.0
+            assert t.c == 0.0
+        }
+    }
+}
+
+test "a malformed or overflowing component discards the entire transform list" {
+    for suffix in [
+        "scale()", "rotate(1 2)", "skewZ(2)", "matrix(1 2 3 4 5)", "matrix(1 2 3 4 5 6 7)",
+        "scale(2,)", "scale(1,,2)", "translate(1px)", "?", "rotate(", "scale(NaN)",
+        "translate(,5)", "matrix(,0,0,0,0,0,0)", "translate(2--3)", "scale(2-)", "scale(.25.)",
+        "translate()", "translate(1 2 3)", "scale(1 2 3)", "skewX(1 2)", "rotate(180 1e308 0)",
+        "translate(Inf)", "turn(3)", "scale(1e309)", "scale(1e300)scale(1e300)",
+    ] {
+        let text = "translate(4 5) ${suffix}"
+        let t = parse_transform(text, whole(text))
+        check_point(t.apply(0.0, 0.0), 0.0, 0.0)
+        check_point(t.apply(1.0, 0.0), 1.0, 0.0)
+        check_point(t.apply(0.0, 1.0), 0.0, 1.0)
+    }
+}
+
+prop "affine composition agrees with successive application and inverts both ways" {
+    let x = std.Gen.range_i64(-100, 100).to_f64()
+    let y = std.Gen.range_i64(-100, 100).to_f64()
+    let tx = std.Gen.range_i64(-100, 100).to_f64()
+    let a = tf_translate(tx, std.Gen.range_i64(-100, 100).to_f64())
+    let b = tf_rotate_deg(std.Gen.range_i64(-720, 720).to_f64())
+    let sy = std.Gen.range(1, 10).to_f64()
+    let c = tf_scale(std.Gen.range(1, 10).to_f64(), if std.Gen.any<bool>() { sy } else { -sy })
+    let p = c.apply(x, y)
+    let q = b.apply(p.x, p.y)
+    let r = a.apply(q.x, q.y)
+    let t = tf_mul(tf_mul(a, b), c)
+    check_point(t.apply(x, y), r.x, r.y)
+    check_point(tf_mul(a, tf_mul(b, c)).apply(x, y), r.x, r.y)
+    let assert .Some(inv) = t.invert()
+    check_point(tf_mul(inv, t).apply(x, y), x, y)
+    check_point(inv.apply(r.x, r.y), x, y)
+    check_point(tf_mul(t, inv).apply(x, y), x, y)
+}
+
+test "inversion rejects singular, nonfinite and unrepresentable results" {
+    for t in [
+        tf_scale(1.0, 0.0), tf_scale(1e-10, 1e-10), tf_scale(1e300, 1e300),
+        tf_translate(std.f64.NAN, 0.0), tf_mul(tf_translate(1e308, 0.0), tf_scale(0.1, 1.0)),
+    ] {
+        assert t.invert() is .None
+    }
+    assert !tf_translate(0.0, std.f64.NAN).is_finite()
+    assert tf_scale(0.0, 0.0).is_finite()
+}
+
+test "maximum scale ignores translation and bounds extreme singular values" {
+    near(tf_rotate_deg(32.0).max_scale(), 1.0)
+    assert tf_scale(std.f64.INFINITY, 1.0).max_scale() == std.f64.MAX
+    near(tf_scale(3.0, 2.0).max_scale(), 3.0)
+    let rank_one = Transform { c: 1.0, d: 0.0, ..tf_identity() }
+    near(rank_one.max_scale(), std.f64.sqrt(2.0))
+    near(tf_skew_x_deg(45.0).max_scale(), (1.0 + std.f64.sqrt(5.0)) * 0.5)
+    near(tf_skew_y_deg(-45.0).max_scale(), tf_skew_x_deg(45.0).max_scale())
+    assert tf_translate(1e308, -1e308).max_scale() == 1.0
+    assert tf_scale(-1e200, 2.0).max_scale() == 1e200
+    assert tf_scale(0.0, 0.0).max_scale() == 1e-6
+    assert tf_scale(1e-9, 0.0).max_scale() == 1e-6
+    assert tf_scale(std.f64.NAN, 1.0).max_scale() == 1e-6
+    let huge = Transform { a: std.f64.MAX, c: std.f64.MAX, ..tf_identity() }
+    assert huge.max_scale() == std.f64.MAX
+}
+
+test "viewport sizing infers missing dimensions before rounding to whole pixels" {
+    let cases: [(str, u64, u64, u64, u64); 16] = [
+        ("<svg width='auto' height='auto'/>", 0, 0, 100, 100),
+        ("<svg width='auto' height='auto' viewBox='0 0 3 4 '/>", 0, 0, 3, 4),
+        ("<svg viewBox=',0 0 3 4'/>", 0, 0, 100, 100),
+        ("<svg viewBox='0 0 3 4,'/>", 0, 0, 100, 100),
+        ("<svg data-x='&amp;' width='&unknown;' viewBox='0 0 3 4'/>", 0, 0, 3, 4),
+        ("<svg viewBox='0 0 50000 50000'/>", 8, 8, 8, 8),
+        ("", 0, 0, 100, 100),
+        ("<svg/>", 80, 0, 80, 80),
+        ("<svg width='0' height='-1'/>", 0, 0, 100, 100),
+        ("<svg width='0.1' height='1.5'/>", 0, 0, 1, 2),
+        ("<svg viewBox='1,2 8 4' width='90%'/>", 0, 0, 7, 4),
+        ("<svg viewBox='1 2 8 4' height='3in'/>", 0, 0, 576, 288),
+        ("<svg viewBox='1 2 8 4' width='10'/>", 0, 3, 6, 3),
+        ("<svg width='&#52;' height='&#x32;'/>", 0, 0, 4, 2),
+        ("<svg viewBox='0 0 8 3 junk'/>", 0, 0, 100, 100),
+        ("<svg viewBox='0 0 -2 2'/>", 0, 0, 100, 100),
+    ]
+    for (doc, w, h, width, height) in cases {
+        let vp = probe_svg_viewport(doc, w, h)?
+        assert vp.width == width
+        assert vp.height == height
+    }
+}
+
+test "all nine viewBox anchors distribute meet margins and slice cropping on either axis" {
+    let anchors: [(str, f64, f64); 9] = [
+        ("xMinYMin", 0.0, 0.0), ("xMidYMin", 1.0, 0.0), ("xMaxYMin", 2.0, 0.0),
+        ("xMinYMid", 0.0, 1.0), ("xMidYMid", 1.0, 1.0), ("xMaxYMid", 2.0, 1.0),
+        ("xMinYMax", 0.0, 2.0), ("xMidYMax", 1.0, 2.0), ("xMaxYMax", 2.0, 2.0),
+    ]
+    for (anchor, x, y) in anchors {
+        let head = "<svg viewBox='1 -1 2 2' preserveAspectRatio='${anchor}"
+        let meet = "${head} meet'/>"
+        let slice = "${head} slice'/>"
+        let wide = probe_svg_viewport(meet, 6, 4)?
+        let tall = probe_svg_viewport(meet, 4, 6)?
+        let crop_y = probe_svg_viewport(slice, 6, 4)?
+        let crop_x = probe_svg_viewport(slice, 4, 6)?
+        check_point(wide.root_tf.apply(1.0, -1.0), x, 0.0)
+        check_point(tall.root_tf.apply(1.0, -1.0), 0.0, y)
+        check_point(crop_y.root_tf.apply(3.0, 1.0), 6.0, 6.0 - y)
+        check_point(crop_x.root_tf.apply(3.0, 1.0), 6.0 - x, 6.0)
+    }
+}
+
+test "preserveAspectRatio none stretches the decoded viewBox independently on both axes" {
+    let doc = "<svg viewBox='1 2 &#52; 4' preserveAspectRatio='n&#111;ne'/>"
+    let vp = probe_svg_viewport(doc, 8, 12)?
+    assert vp.ref_w == 4.0
+    assert vp.ref_h == 4.0
+    check_point(vp.root_tf.apply(1.0, 2.0), 0.0, 0.0)
+    check_point(vp.root_tf.apply(5.0, 6.0), 8.0, 12.0)
+}
+
+test "a width request scales intrinsic geometry over a straight RGBA background" {
+    let doc = "<svg width='2' height='1'><rect width='1' height='1' fill='red'/></svg>"
+    let vp = probe_svg_viewport(doc, 4, 0)?
+    check_point(vp.root_tf.apply(1.0, 1.0), 2.0, 2.0)
+    let image = render_with_background(doc, 4, 0, rgba(1, 2, 3, 255))?
+    assert image.width == 4
+    assert image.height == 2
+    assert image.pixels.len() == 32
+    assert pixel(image, 1, 1) == RED
+    assert pixel(image, 2, 1) == 0xFF03_0201
+}

@@ -1,0 +1,243 @@
+namespace isocast.proto
+
+/// Whether a source kind produces audio only and has no ISO video file.
+pub fn is_audio_only_kind(kind: str) -> bool {
+    kind is "tone" | "mic" | "microphone" | "audio_input" | "system_audio" |
+        "application_audio" | "desktop_audio" | "desktop" | "app_audio"
+}
+
+/// Platform default codec for an omitted recording.iso.encoder: HEVC on macOS
+/// (where VideoToolbox always provides it), H.264 on Windows and Linux.
+pub fn default_iso_codec() -> str {
+    if std.os.target() is .MacOs { "hevc" } else { "h264" }
+}
+
+/// Default recording.iso.encoder when omitted (null), matching Rust's
+/// IsoEncoder::default(). An explicit object without `codec` (such as `{}`)
+/// preserves Blood's follow-program contract.
+pub fn default_iso_encoder() -> std.json.Value {
+    object([
+        ("codec", string(default_iso_codec())),
+        ("quality", string("high")),
+        ("container", string("mov")),
+    ])
+}
+
+/// Exact non-negative integer bit depth from JSON (rejects floats, strings, booleans).
+pub fn exact_bit_depth(v: std.json.Value) -> Option<u32> {
+    match v {
+        .Number { value } => {
+            if value.text.contains(".") || value.text.contains("e") || value.text.contains("E") {
+                return .None
+            }
+            let n = v.as_u64() ?? return .None
+            if n <= 255 { .Some(n.to_u32()) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+/// Effective codec for ISO files:
+/// - omitted (`null`) recording.iso.encoder uses default_iso_codec() (Rust's IsoEncoder::default()).
+/// - explicit object uses recording.iso.encoder.codec if set, else recording.program.encoder.codec.
+pub fn iso_effective_codec(s: Setup) -> str {
+    let iso_enc = get(s.recording.iso, "encoder")
+    if iso_enc.is_null() { return default_iso_codec() }
+    text(iso_enc, "codec", s.recording.codec)
+}
+
+/// Default bit depth for ISO files without their own sources[].encoder.bit_depth.
+/// An omitted (`null`) recording.iso.encoder resolves to 8 (matching Rust's IsoEncoder::default()),
+/// even when recording.program.encoder is 10-bit.
+pub fn iso_default_bit_depth(s: Setup) -> u32 {
+    let iso_enc = get(s.recording.iso, "encoder")
+    if iso_enc.is_null() { return 8u32 }
+    let codec = iso_effective_codec(s)
+    if codec.starts_with("prores") { return 10u32 }
+    if iso_enc.is_object() {
+        let bd = get(iso_enc, "bit_depth")
+        if !bd.is_null() { return dimension(iso_enc, "bit_depth", 8) }
+        if codec == "hevc" && text(iso_enc, "quality", "") == "incredible" { return 10u32 }
+        if !get(iso_enc, "codec").is_null() { return 8u32 }
+    }
+    s.recording.bit_depth
+}
+
+/// Per-source ISO bit_depth override if explicitly set to 8 or 10 on sources[].encoder.
+pub fn source_encoder_bit_depth(row: std.json.Value) -> Option<u32> {
+    let enc = get(row, "encoder")
+    if !enc.is_object() { return .None }
+    let bd = get(enc, "bit_depth")
+    if bd.is_null() { return .None }
+    match exact_bit_depth(bd) {
+        .Some(8) => .Some(8),
+        .Some(10) => .Some(10),
+        _ => .None,
+    }
+}
+
+/// Effective ISO bit depth for source `source_id`.
+/// ProRes is always 10-bit; an explicit 8 on sources[].encoder.bit_depth holds even at incredible HEVC.
+pub fn iso_source_bit_depth(s: Setup, source_id: str) -> u32 {
+    let codec = iso_effective_codec(s)
+    if codec.starts_with("prores") { return 10u32 }
+    for row in items(get(s.raw, "sources")) {
+        if text(row, "id", "") == source_id {
+            if source_encoder_bit_depth(row) is .Some(d) { return d }
+            break
+        }
+    }
+    iso_default_bit_depth(s)
+}
+
+/// Whether a video source has an ISO recording enabled.
+pub fn source_iso_enabled(s: Setup, src: Source) -> bool {
+    if is_audio_only_kind(src.kind) { return false }
+    src.iso || (flag(s.recording.iso, "enabled", false) && strings(get(s.recording.iso, "sources")).contains(src.id))
+}
+
+/// Whether a screen source (display, window, application) should capture in 10 bits.
+pub fn captures_ten_bit(s: Setup, src: Source) -> bool {
+    source_iso_enabled(s, src) && iso_source_bit_depth(s, src.id) == 10
+}
+
+/// Validate sources[].encoder (only bit_depth: 8 | 10, video sources only, compatible with ISO codec).
+pub fn validate_source_encoder(mut out: Vec<Problem>, s: Setup, row: std.json.Value, id: str, kind: str) {
+    let enc = get(row, "encoder")
+    if enc.is_null() { return }
+    let base = "sources.$id.encoder"
+    if !enc.is_object() {
+        issue(mut out, base, "expected an object with optional bit_depth (8 or 10)")
+        return
+    }
+    if enc is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            if k != "bit_depth" {
+                issue(mut out, "$base.$k", "unknown field; only bit_depth is supported")
+            }
+        }
+    }
+    let bd = get(enc, "bit_depth")
+    if bd.is_null() { return }
+    if is_audio_only_kind(kind) {
+        issue(mut out, base, "only video sources have an ISO file to encode, and this is a $kind source; remove encoder")
+        return
+    }
+    let .Some(depth) = exact_bit_depth(bd) else {
+        issue(mut out, "$base.bit_depth", "expected 8 or 10, or leave it out to follow recording.iso.encoder.bit_depth")
+        return
+    }
+    if depth != 8 && depth != 10 {
+        issue(mut out, "$base.bit_depth", "$depth is not supported; use 8 or 10, or leave it out to follow recording.iso.encoder.bit_depth")
+    } else if depth == 10 && iso_effective_codec(s) == "h264" {
+        issue(mut out, "$base.bit_depth", "h264 can only be 8-bit here; set recording.iso.encoder.codec to hevc (or a prores codec) for a 10-bit ISO file, or use 8")
+    }
+}
+
+test "per-source ISO bit_depth overrides recording.iso.encoder and drives 10-bit screen capture" {
+    let base = r#"{"version":1,"name":"iso","canvas":{"width":1920,"height":1080,"fps":60},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264","bit_depth":8}},"iso":{"enabled":true,"sources":["screen","app","cam"],"encoder":ISO_ENC}},"sources":[{"id":"screen","kind":"display"SRC_ENC},{"id":"app","kind":"application","app":"Safari"},{"id":"cam","kind":"camera"},{"id":"beep","kind":"tone"}],"scenes":[{"id":"main","items":[{"source":"screen"},{"source":"app"},{"source":"cam"}]}]}"#
+
+    // Own 8 under a set 10: only screen is 8-bit and does not capture 10-bit.
+    let s1 = parse_setup(base.replace("ISO_ENC", r#"{"codec":"hevc","bit_depth":10}"#).replace("SRC_ENC", r#","encoder":{"bit_depth":8}"#))?
+    assert validate(s1).is_empty()
+    assert iso_source_bit_depth(s1, "screen") == 8
+    assert iso_source_bit_depth(s1, "app") == 10
+    assert iso_source_bit_depth(s1, "cam") == 10
+    assert !captures_ten_bit(s1, s1.sources[0])
+    assert captures_ten_bit(s1, s1.sources[1])
+
+    // Own 10 over default 8: only screen is 10-bit.
+    let s2 = parse_setup(base.replace("ISO_ENC", r#"{"codec":"hevc"}"#).replace("SRC_ENC", r#","encoder":{"bit_depth":10}"#))?
+    assert validate(s2).is_empty()
+    assert iso_source_bit_depth(s2, "screen") == 10
+    assert iso_source_bit_depth(s2, "app") == 8
+    assert captures_ten_bit(s2, s2.sources[0])
+    assert !captures_ten_bit(s2, s2.sources[1])
+
+    // Own 8 holds under incredible HEVC preset while others promote to 10.
+    let s3 = parse_setup(base.replace("ISO_ENC", r#"{"codec":"hevc","quality":"incredible"}"#).replace("SRC_ENC", r#","encoder":{"bit_depth":8}"#))?
+    assert validate(s3).is_empty()
+    assert iso_source_bit_depth(s3, "screen") == 8
+    assert iso_source_bit_depth(s3, "app") == 10
+    assert !captures_ten_bit(s3, s3.sources[0])
+    assert captures_ten_bit(s3, s3.sources[1])
+
+    // ProRes is always 10-bit even if source specifies 8.
+    let s4 = parse_setup(base.replace("ISO_ENC", r#"{"codec":"prores422","container":"mov"}"#).replace("SRC_ENC", r#","encoder":{"bit_depth":8}"#))?
+    assert validate(s4).is_empty()
+    assert iso_source_bit_depth(s4, "screen") == 10
+    assert captures_ten_bit(s4, s4.sources[0])
+
+    // Without ISO enabled, captures_ten_bit is false.
+    let s5 = parse_setup(base.replace("ISO_ENC", r#"{"codec":"hevc"}"#).replace("SRC_ENC", r#","encoder":{"bit_depth":10}"#).replace(r#""enabled":true"#, r#""enabled":false"#))?
+    assert !captures_ten_bit(s5, s5.sources[0])
+
+    // Validation rejects odd depth, 10-bit on h264, unknown field, audio source encoder, blank/newline application.app.
+    let odd = parse_setup(base.replace("ISO_ENC", r#"{"codec":"hevc"}"#).replace("SRC_ENC", r#","encoder":{"bit_depth":12}"#))?
+    assert (validate(odd).any { p => p.path == "sources.screen.encoder.bit_depth" })
+    let h264_10 = parse_setup(base.replace("ISO_ENC", r#"{"codec":"h264"}"#).replace("SRC_ENC", r#","encoder":{"bit_depth":10}"#))?
+    assert (validate(h264_10).any { p => p.path == "sources.screen.encoder.bit_depth" && p.message.contains("h264") })
+    let h264_8 = parse_setup(base.replace("ISO_ENC", r#"{"codec":"h264"}"#).replace("SRC_ENC", r#","encoder":{"bit_depth":8}"#))?
+    assert validate(h264_8).is_empty()
+    let unknown = parse_setup(base.replace("ISO_ENC", r#"{"codec":"hevc"}"#).replace("SRC_ENC", r#","encoder":{"depth":10}"#))?
+    assert (validate(unknown).any { p => p.path == "sources.screen.encoder.depth" })
+    let on_audio = parse_setup(base.replace("ISO_ENC", r#"{"codec":"hevc"}"#).replace("SRC_ENC", "").replace(r#"{"id":"beep","kind":"tone"}"#, r#"{"id":"beep","kind":"tone","encoder":{"bit_depth":8}}"#))?
+    assert (validate(on_audio).any { p => p.path == "sources.beep.encoder" })
+    let blank_app = parse_setup(base.replace("ISO_ENC", r#"{"codec":"hevc"}"#).replace("SRC_ENC", "").replace(r#""app":"Safari""#, r#""app":"   ""#))?
+    assert (validate(blank_app).any { p => p.path == "sources.app.app" })
+    let nl_app = parse_setup(base.replace("ISO_ENC", r#"{"codec":"hevc"}"#).replace("SRC_ENC", "").replace(r#""app":"Safari""#, r#""app":"Saf\nari""#))?
+    assert (validate(nl_app).any { p => p.path == "sources.app.app" })
+}
+
+test "omitted recording.iso.encoder matches Rust IsoEncoder::default and legacy saved setups still load" {
+    // Scenario A: program = h264, recording.iso.encoder omitted, source encoder bit_depth = 10.
+    let omitted_a = parse_setup(r#"{"version":1,"name":"rust-a","canvas":{"width":640,"height":360,"fps":30},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}},"iso":{"enabled":true,"sources":["s"]}},"sources":[{"id":"s","kind":"display","encoder":{"bit_depth":10}}],"scenes":[{"id":"main","items":[{"source":"s"}]}]}"#)?
+    if !(std.os.target() is .MacOs) {
+        assert iso_effective_codec(omitted_a) == "h264"
+        assert (validate(omitted_a).any { p => p.path == "sources.s.encoder.bit_depth" })
+    } else {
+        assert iso_effective_codec(omitted_a) == "hevc"
+        assert validate(omitted_a).is_empty()
+        assert iso_source_bit_depth(omitted_a, "s") == 10
+        // setup_result round-trips as valid HEVC without freezing bit_depth.
+        let rt = from_setup(setup_result(omitted_a))?
+        assert validate(rt).is_empty() && iso_effective_codec(rt) == "hevc"
+    }
+    // Even on Linux, an already-saved collection loads cleanly via validate_edit(s, s).
+    assert validate_edit(omitted_a, omitted_a).is_empty()
+
+    // Scenario C: program = hevc 10-bit, recording.iso.encoder omitted -> ISO defaults to 8-bit (no P010 capture).
+    let omitted_c = parse_setup(r#"{"version":1,"name":"rust-c","canvas":{"width":640,"height":360,"fps":30},"recording":{"folder":"/takes","program":{"encoder":{"codec":"hevc","bit_depth":10}},"iso":{"enabled":true,"sources":["s"]}},"sources":[{"id":"s","kind":"display"}],"scenes":[{"id":"main","items":[{"source":"s"}]}]}"#)?
+    assert iso_default_bit_depth(omitted_c) == 8
+    assert !captures_ten_bit(omitted_c, omitted_c.sources[0])
+
+    // Explicit empty object {} preserves Blood's follow-program contract.
+    let follow = parse_setup(r#"{"version":1,"name":"follow","canvas":{"width":640,"height":360,"fps":30},"recording":{"folder":"/takes","program":{"encoder":{"codec":"hevc","bit_depth":10}},"iso":{"enabled":true,"sources":["s"],"encoder":{}}},"sources":[{"id":"s","kind":"display"}],"scenes":[{"id":"main","items":[{"source":"s"}]}]}"#)?
+    assert iso_effective_codec(follow) == "hevc" && iso_default_bit_depth(follow) == 10
+    assert captures_ten_bit(follow, follow.sources[0])
+    let follow_rt = from_setup(setup_result(follow))?
+    assert iso_effective_codec(follow_rt) == "hevc" && iso_default_bit_depth(follow_rt) == 10
+    assert iso_source_bit_depth(follow_rt, "s") == 10
+
+    // Scenario B: saved legacy collections with invalid encoder/h264-10/blank-app load and allow unrelated edits,
+    // while validate/validate_shown (start) and new invalid edits are rejected.
+    let legacy = parse_setup(r#"{"version":1,"name":"old","canvas":{"width":640,"height":360,"fps":30},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264","bit_depth":10}},"iso":{"enabled":false,"encoder":{"codec":"h264","bit_depth":10}}},"sources":[{"id":"s","kind":"display","encoder":{"bit_depth":10,"extra":1}},{"id":"beep","kind":"tone","encoder":{"bit_depth":8}},{"id":"app","kind":"application","app":""}],"scenes":[{"id":"main","items":[{"source":"s"}]}]}"#)?
+    assert validate_edit(legacy, legacy).is_empty()
+    let renamed = from_setup(setup_patch(legacy.raw, parse_json(r#"{"name":"renamed"}"#)?))?
+    assert validate_edit(legacy, renamed).is_empty()
+    let shown = validate_shown(legacy, [("main", "main")])
+    assert (shown.any { p => p.path == "recording.program.encoder.bit_depth" })
+    assert (shown.any { p => p.path == "recording.iso.encoder.bit_depth" })
+    assert (shown.any { p => p.path == "sources.s.encoder.extra" })
+    assert (shown.any { p => p.path == "sources.beep.encoder" })
+    assert (shown.any { p => p.path == "sources.app.app" })
+
+    // Switching ISO codec from hevc to h264 with an existing 10-bit source override is rejected in validate_edit.
+    let valid_hevc = parse_setup(r#"{"version":1,"name":"ok","canvas":{"width":640,"height":360,"fps":30},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}},"iso":{"enabled":true,"sources":["s"],"encoder":{"codec":"hevc"}}},"sources":[{"id":"s","kind":"display","encoder":{"bit_depth":10}}],"scenes":[{"id":"main","items":[{"source":"s"}]}]}"#)?
+    let to_h264 = from_setup(setup_patch(valid_hevc.raw, parse_json(r#"{"recording":{"iso":{"encoder":{"codec":"h264"}}}}"#)?))?
+    assert (validate_edit(valid_hevc, to_h264).any { p => p.path == "sources.s.encoder.bit_depth" })
+    // Adding a brand-new invalid h264 10-bit ISO encoder is rejected in validate_edit.
+    let to_h264_10 = from_setup(setup_patch(valid_hevc.raw, parse_json(r#"{"recording":{"iso":{"encoder":{"codec":"h264","bit_depth":10}}},"sources":[{"id":"s","encoder":null}]}"#)?))?
+    assert (validate_edit(valid_hevc, to_h264_10).any { p => p.path == "recording.iso.encoder.bit_depth" })
+}
