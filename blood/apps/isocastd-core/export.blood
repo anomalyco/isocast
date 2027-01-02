@@ -18,7 +18,6 @@ priv fn take_path(s: Server, request: str) -> str needs { std.sys.Fs, mediaio.St
 
 priv fn export_take(s: Server, caller: isocast.proto.Caller, p: std.json.Value) -> std.json.Value needs { std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
     let raw_take = isocast.proto.text(p, "take", "")
-    let plugin_out_roots: Vec<str> = []
     let allowed_in: Vec<str> = []
     let check_in = false
     let denied_in = "take: outside allowed folders"
@@ -27,15 +26,9 @@ priv fn export_take(s: Server, caller: isocast.proto.Caller, p: std.json.Value) 
         if ext.recordings != "read" && ext.recordings != "write" {
             fail isocast.proto.denied("take_export_nle: plugin needs recordings read or write grant")
         }
-        let rec_roots = all_recording_roots(s)
-        allowed_in = rec_roots.clone()
+        allowed_in = all_recording_roots(s)
         check_in = true
         denied_in = "take: outside recording folders"
-        let pdata = plugin_data_dir(s, ext.manifest.id)
-        if !pdata.is_empty() { plugin_out_roots.push(pdata) }
-        if ext.recordings == "write" {
-            for r in rec_roots { plugin_out_roots.push(r.clone()) }
-        }
     } else if !(caller is .LocalPerson { .. }) {
         allowed_in = [r.clone() for r in s.book.roots.get()]
         if caller is .LocalMcp { .. } {
@@ -51,6 +44,9 @@ priv fn export_take(s: Server, caller: isocast.proto.Caller, p: std.json.Value) 
     let dir = std.path.parent_in(std.path.host_flavor(), path) ?? fail isocast.proto.invalid("take: missing folder")
     if check_in && (!isocast.library.is_within(path, allowed_in) || !isocast.library.is_within(dir, allowed_in)) {
         fail isocast.proto.denied(denied_in)
+    }
+    if !((std.sys.Fs.lstat(path) ?? fail isocast.proto.invalid("take: file not found")).kind is .File) {
+        fail isocast.proto.invalid("take: expected a regular manifest file")
     }
     let m = std.json.decode<isocast.proto.Manifest>(std.sys.Fs.read_text(path) ?? "") ?? fail isocast.proto.invalid("take: unreadable manifest")
     if m.files.is_empty() || m.status == "recording" { fail isocast.proto.invalid("take: expected a finished recording") }
@@ -116,7 +112,15 @@ priv fn export_take(s: Server, caller: isocast.proto.Caller, p: std.json.Value) 
         std.sys.Fs.make_dir_all(raw_parent) ?? fail isocast.proto.invalid("path: cannot create folder")
         resolve_local_path(s, raw_parent, "path")?
     } else if caller is .Plugin { .. } {
-        authorize_output_dir(s, raw_parent, plugin_out_roots, "path", false)?
+        let fresh_out: Vec<str> = []
+        if live_plugin(s, caller) is .Some(ext) {
+            let pdata = plugin_data_dir(s, ext.manifest.id)
+            if !pdata.is_empty() { fresh_out.push(pdata) }
+            if ext.recordings == "write" {
+                for r in all_recording_roots(s) { fresh_out.push(r.clone()) }
+            }
+        }
+        authorize_output_dir(s, raw_parent, fresh_out, "path", false)?
     } else {
         let allowed = [r.clone() for r in s.book.roots.get()]
         if caller is .LocalMcp { .. } {
@@ -179,5 +183,80 @@ test "take_export_nle refuses paths outside allowed roots uniformly before inspe
         }
         assert (try authorize_output_dir(s, "/private/note.txt/sub", ["/takes"], "path", true)) is .Err(e) &&
             e.code == isocast.proto.NOT_PERMITTED && e.message == "path: outside allowed folders"
+
+        // Shared bare roots (e.g. D:\ on Windows or / on POSIX) remain honoured by export.
+        let win_cfg = Settings { os: "windows", ..s.cfg.clone() }
+        let win_book = Book { dir: "/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+        win_book.roots.set(["D:\\"])?
+        let ws = Server { local: 1, book: win_book, cfg: win_cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+        let shared_roots = [r.clone() for r in ws.book.roots.get()]
+        assert shared_roots == ["d:/"]
+        assert isocast.library.is_within("D:\\Edits\\out.otio", shared_roots)
+        assert !isocast.library.is_within("C:\\Private\\out.otio", shared_roots)
+
+        // POSIX shared root "/" also remains honoured for export_take (not filtered out as a bare recording root).
+        let root_book = Book { dir: "/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+        root_book.roots.set(["/"])?
+        let rs = Server { local: 1, book: root_book, cfg: s.cfg.clone(), key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+        let manifest_json = r#"{"version":1,"session":"s1","folder":"/private","take_index":1,"setup":"Shared","status":"complete","started_at":"2026-01-01T00:00:00Z","host_time_ns":1,"duration_seconds":1.0,"files":[{"path":"program.mov","source":"program","kind":"program","width":320,"height":180,"fps":20,"audio":[]}],"errors":[]}"#
+        std.sys.write_text("/private/shared.session.json", manifest_json)?
+        std.sys.write_text("/private/program.mov", "ok")?
+        let ok_root = isocast.proto.object([("take", isocast.proto.string("/private/shared.session.json")),
+            ("path", isocast.proto.string("/private/out.otio")), ("format", isocast.proto.string("otio"))])
+        let _ = export_take(rs, isocast.proto.Caller.ObsWebsocket { id: "obs" }, ok_root)?
+    }
+}
+
+test "take_export_nle refuses a rebound historical recording root for both read and write" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, mediaio.Sim, Host.Disabled } {
+        let d = std.r#test.TempDir.with_prefix("isocast-export-rebind")?
+        defer d.close()?
+        let base = std.sys.Fs.resolve(d.path())?
+        let os_name = if std.os.target() is .MacOs { "macos" } else { "linux" }
+        let old_dir = "$base/old"
+        let takes_dir = "$base/takes"
+        let priv_dir = "$base/private"
+        for p in [old_dir.clone(), takes_dir.clone(), priv_dir.clone(), "$base/book"] {
+            std.sys.Fs.make_dir_all(p)?
+        }
+        let manifest_json = r#"{"version":1,"session":"s1","folder":"__DIR__","take_index":1,"setup":"PRIVATE TITLE","status":"complete","started_at":"2026-01-01T00:00:00Z","host_time_ns":1,"duration_seconds":1.0,"files":[{"path":"program.mov","source":"program","kind":"program","width":320,"height":180,"fps":20,"audio":[]}],"errors":[]}"#
+        std.sys.write_text("$takes_dir/take-1.session.json", manifest_json.replace("__DIR__", takes_dir))?
+        std.sys.write_text("$takes_dir/program.mov", "ok")?
+        std.sys.write_text("$priv_dir/secret.session.json", manifest_json.replace("__DIR__", priv_dir))?
+        std.sys.write_text("$priv_dir/program.mov", "secret")?
+
+        let cfg = Settings { os: os_name, home: "$base/home", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "$base/plugins", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        let book = Book { dir: "$base/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+        let setup = isocast.proto.parse_setup("{\"version\":1,\"name\":\"Desk\",\"canvas\":{\"width\":320,\"height\":180,\"fps\":20},\"recording\":{\"folder\":\"$takes_dir\",\"program\":{\"encoder\":{\"codec\":\"h264\"}}},\"sources\":[{\"id\":\"tone\",\"kind\":\"tone\"}],\"scenes\":[{\"id\":\"live\",\"items\":[]}]}")?
+        let s = Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+        s.book.roots.set([takes_dir.clone()])?
+        note_recording_root(mut s, old_dir)
+        note_recording_root(mut s, takes_dir)
+
+        // Replace old historical root with a symlink pointing to private.
+        std.sys.Fs.rename(old_dir, "$base/old-original")?
+        std.sys.Fs.symlink(priv_dir, old_dir)?
+
+        let mcp = isocast.proto.Caller.LocalMcp { client: "lane" }
+        for bad_in in ["$priv_dir/secret.session.json", "$old_dir/secret.session.json"] {
+            let args = isocast.proto.object([("take", isocast.proto.string(bad_in)),
+                ("path", isocast.proto.string("$takes_dir/out.otio")), ("format", isocast.proto.string("otio"))])
+            assert (try export_take(s, mcp, args)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED &&
+                e.message == "take: outside allowed folders"
+        }
+        for bad_out in ["$priv_dir/out.otio", "$old_dir/out.otio"] {
+            let args = isocast.proto.object([("take", isocast.proto.string("$takes_dir/take-1.session.json")),
+                ("path", isocast.proto.string(bad_out)), ("format", isocast.proto.string("otio"))])
+            assert (try export_take(s, mcp, args)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED &&
+                e.message == "path: outside allowed folders"
+        }
+        // Legitimate export inside the active approved root still works.
+        let ok_args = isocast.proto.object([("take", isocast.proto.string("$takes_dir/take-1.session.json")),
+            ("path", isocast.proto.string("$takes_dir/ok.otio")), ("format", isocast.proto.string("otio"))])
+        let _ = export_take(s, mcp, ok_args)?
     }
 }

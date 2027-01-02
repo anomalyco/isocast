@@ -9,12 +9,14 @@ pub struct RequestInfo {
     pub incoming: u64 = 0
     pub outgoing: u64 = 0
     pub last_replay_path: Option<str> = .None
+    pub response_budget: u64 = MAX_RESPONSE_BYTES
 }
 
 pub enum Step {
     Call { method: str, params: std.json.Value },
     SleepMs(u64),
     BroadcastCustom(str),
+    Yield,
     Done(obsws.Reply),
 }
 
@@ -122,6 +124,7 @@ priv enum Phase {
     PatchGet { kind: PatchKind, attempt: u64, live: bool, after_toggle: Option<str> },
     PatchApply { kind: PatchKind, attempt: u64, live: bool, after_toggle: Option<str> },
     FinishReply { reply: std.json.Value },
+    ItemListBuild(ItemListState),
 }
 
 priv enum PatchKind {
@@ -139,13 +142,59 @@ pub struct RequestTask {
     priv info: RequestInfo = RequestInfo {}
     priv budget_ms: u64 = MAX_SLEEP_MS
     priv phase: Phase = .Idle
+    priv list_rev: Option<u64> = .None
+    priv list_restarts: u8 = 0
 }
 
 pub fn RequestTask.sleep_budget_ms(task: RequestTask) -> u64 { task.budget_ms }
+pub fn RequestTask.is_screenshot(task: RequestTask) -> bool { task.req_type == "GetSourceScreenshot" }
+pub fn RequestTask.completed_list_revision(task: RequestTask) -> Option<u64> { task.list_rev }
+pub fn RequestTask.restart_list_once(mut task: RequestTask) -> Option<Step> {
+    if task.list_restarts != 0 || task.list_rev.is_none() { return .None }
+    task.list_restarts = 1
+    task.list_rev = .None
+    let step = task.begin(.None) catch { f => return .Some(done_fail(f)) }
+    .Some(step)
+}
+
+priv fn RequestTask.data_budget(t: RequestTask) -> u64 {
+    std.num.min(MAX_DATA_RESPONSE_BYTES, t.info.response_budget)
+}
+
+priv fn RequestTask.media_budget(t: RequestTask) -> u64 {
+    std.num.min(MAX_RESPONSE_BYTES, t.info.response_budget)
+}
+
+priv fn RequestTask.done_ok(t: RequestTask, val: std.json.Value) -> Step fails { Fail } {
+    if val.is_null() { return Step.Done(obsws.Reply {}) }
+    let encoded = encode_value_bounded(val, t.data_budget())?
+    Step.Done(obsws.Reply.success(encoded))
+}
 
 priv fn done_ok(val: std.json.Value) -> Step {
     if val.is_null() { Step.Done(obsws.Reply {}) }
-    else { Step.Done(obsws.Reply.success(val.encode())) }
+    else {
+        let encoded = encode_value_bounded(val, MAX_DATA_RESPONSE_BYTES) catch { f => return done_fail(f) }
+        Step.Done(obsws.Reply.success(encoded))
+    }
+}
+
+pub fn RequestTask.resume_yield(mut t: RequestTask) -> Step {
+    t.step_yield() catch { f => { t.phase = .Idle; done_fail(f) } }
+}
+
+priv fn RequestTask.step_yield(mut t: RequestTask) -> Step fails { Fail } {
+    let phase = std.mem.replace(mut t.phase, .Idle)
+    if phase is .ItemListBuild(st) {
+        let rev = st.revision()
+        if st.step_chunk()? is .Some(raw) {
+            t.list_rev = .Some(rev)
+            return Step.Done(obsws.Reply.success(raw))
+        }
+        t.phase = .ItemListBuild(move st)
+        return Step.Yield
+    }
+    fail Fail { code: CODE_REQUEST_PROCESSING_FAILED, comment: "Unexpected yield resume." }
 }
 
 priv fn done_fail(f: Fail) -> Step { Step.Done(f.to_reply()) }
@@ -182,12 +231,13 @@ priv fn RequestTask.begin(mut t: RequestTask, batch_exec: Option<u8>) -> Step fa
                 ("platform", isocast.proto.string(t.info.platform)),
                 ("platformDescription", isocast.proto.string("Isocast ${t.info.isocast_version} (obs-websocket compatibility)")),
             ])
-            done_ok(reply)
+            t.done_ok(reply)?
         },
         "GetStats" => { t.phase = .Stats; call_step("status", .Null) },
         "BroadcastCustomEvent" => {
             let event = data_need_object(d, "eventData")?
-            Step.BroadcastCustom(event.encode())
+            let encoded = encode_value_bounded(event, MAX_EVENT_BYTES - 128)?
+            Step.BroadcastCustom(encoded)
         },
         "GetHotkeyList" => { t.phase = .Hotkeys; call_step("hotkeys_get", .Null) },
         "Sleep" => {
@@ -221,6 +271,7 @@ priv fn RequestTask.begin(mut t: RequestTask, batch_exec: Option<u8>) -> Step fa
         },
         "CreateSceneCollection" => {
             let name = data_need_str(d, "sceneCollectionName")?
+            check_new_name("sceneCollectionName", name.trim())?
             t.phase = .CreateLibRead { is_profile: false, name }
             call_step("library", .Null)
         },
@@ -232,6 +283,7 @@ priv fn RequestTask.begin(mut t: RequestTask, batch_exec: Option<u8>) -> Step fa
         },
         "CreateProfile" => {
             let name = data_need_str(d, "profileName")?
+            check_new_name("profileName", name.trim())?
             t.phase = .CreateLibRead { is_profile: true, name }
             call_step("library", .Null)
         },
@@ -310,20 +362,21 @@ priv fn RequestTask.begin(mut t: RequestTask, batch_exec: Option<u8>) -> Step fa
                     kinds.push(if unv { unversioned(k) } else { k.clone() })
                 }
             }
-            done_ok(isocast.proto.object([("inputKinds", isocast.proto.value(kinds))]))
+            t.done_ok(isocast.proto.object([("inputKinds", isocast.proto.value(kinds))]))?
         },
         "GetSpecialInputs" => { t.phase = .SpecialInputsGet; call_step("get", .Null) },
         "CreateInput" => { t.phase = .InputCreateGet; call_step("get", .Null) },
         "RemoveInput" => { t.phase = .InputRemoveGet; call_step("get", .Null) },
         "SetInputName" => {
             let new_name = data_need_str(d, "newInputName")?
+            check_new_name("newInputName", new_name)?
             t.phase = .InputNameGet { new_name }
             call_step("get", .Null)
         },
         "GetInputDefaultSettings" => {
             let kind = data_need_str(d, "inputKind")?
             let defaults = inputs_defaults(kind)?
-            done_ok(isocast.proto.object([("defaultInputSettings", defaults)]))
+            t.done_ok(isocast.proto.object([("defaultInputSettings", defaults)]))?
         },
         "GetInputSettings" => { t.phase = .InputSettingsGet; call_step("get", .Null) },
         "SetInputSettings" => {
@@ -393,7 +446,7 @@ priv fn RequestTask.begin(mut t: RequestTask, batch_exec: Option<u8>) -> Step fa
         // --- Transitions ---
         "GetTransitionKindList" => {
             let kinds = [spec.kind.clone() for spec in transition_specs()]
-            done_ok(isocast.proto.object([("transitionKinds", isocast.proto.value(kinds))]))
+            t.done_ok(isocast.proto.object([("transitionKinds", isocast.proto.value(kinds))]))?
         },
         "GetSceneTransitionList" => { t.phase = .TransitionListGet; call_step("get", .Null) },
         "GetCurrentSceneTransition" => { t.phase = .TransitionCurrentGet; call_step("get", .Null) },
@@ -424,12 +477,12 @@ priv fn RequestTask.begin(mut t: RequestTask, batch_exec: Option<u8>) -> Step fa
             t.phase = .ScreenshotGet { width }
             call_step("get", .Null)
         },
-        "GetSourceFilterKindList" => done_ok(isocast.proto.object([("sourceFilterKinds", isocast.proto.value(filter_kinds()))])),
+        "GetSourceFilterKindList" => t.done_ok(isocast.proto.object([("sourceFilterKinds", isocast.proto.value(filter_kinds()))]))?,
         "GetSourceFilterList" => { t.phase = .FilterListGet; call_step("get", .Null) },
         "GetSourceFilterDefaultSettings" => {
             let kind = data_need_str(d, "filterKind")?
             let defaults = filter_defaults(kind)?
-            done_ok(isocast.proto.object([("defaultFilterSettings", defaults)]))
+            t.done_ok(isocast.proto.object([("defaultFilterSettings", defaults)]))?
         },
         "GetSourceFilter" => {
             let name = data_need_str(d, "filterName")?
@@ -461,6 +514,7 @@ priv fn RequestTask.begin(mut t: RequestTask, batch_exec: Option<u8>) -> Step fa
         "SplitRecordFile" => { t.phase = .RecordSplitStatus; call_step("status", .Null) },
         "CreateRecordChapter" => {
             let label = data_opt_str(d, "chapterName")? ?? "Chapter"
+            check_chapter_name("chapterName", label)?
             t.phase = .RecordChapterStatus { label }
             call_step("status", .Null)
         },
@@ -624,7 +678,7 @@ priv fn RequestTask.step_rpc(mut t: RequestTask, res: Result<std.json.Value, iso
     }
 
     match phase {
-        .FinishReply { reply } => done_ok(reply),
+        .FinishReply { reply } => t.done_ok(reply)?,
 
         .Stats => {
             let eng = isocast.proto.get(val, "engine")
@@ -658,12 +712,19 @@ priv fn RequestTask.step_rpc(mut t: RequestTask, res: Result<std.json.Value, iso
         },
 
         .Hotkeys => {
+            let b = SizeBudget.new(t.data_budget())
+            b.charge(16u64)?
             let names: Vec<str> = []
             let bindings = isocast.proto.get(val, "bindings")
             if bindings is .Object { keys, .. } {
-                for i in 0..keys.len() { names.push(keys.get(i).clone()) }
+                for i in 0..keys.len() {
+                    let k = keys.get(i)
+                    let sep = if names.is_empty() { 0u64 } else { 1u64 }
+                    b.charge(sep + std.json.str_encoded_len(k))?
+                    names.push(k.clone())
+                }
             }
-            done_ok(isocast.proto.object([("hotkeys", isocast.proto.value(names))]))
+            t.done_ok(isocast.proto.object([("hotkeys", isocast.proto.value(names))]))?
         },
 
         .SleepFrameGet { frames } => {
@@ -686,33 +747,49 @@ priv fn RequestTask.step_rpc(mut t: RequestTask, res: Result<std.json.Value, iso
         },
 
         .CollectionList => {
+            let b = SizeBudget.new(t.data_budget())
+            b.charge(64u64)?
             let cols = isocast.proto.items(isocast.proto.get(val, "collections"))
             let cur: std.json.Value = .Null
             let list: Vec<str> = []
             for c in cols {
                 let nm = isocast.proto.text(c, "name", "")
-                list.push(nm.clone())
-                if isocast.proto.flag(c, "current", false) { cur = isocast.proto.string(nm) }
+                let nlen = std.json.str_encoded_len(nm)
+                let sep = if list.is_empty() { 0u64 } else { 1u64 }
+                b.charge(sep + nlen)?
+                if isocast.proto.flag(c, "current", false) {
+                    b.charge(nlen)?
+                    cur = isocast.proto.string(nm)
+                }
+                list.push(nm)
             }
-            done_ok(isocast.proto.object([
+            t.done_ok(isocast.proto.object([
                 ("currentSceneCollectionName", cur),
                 ("sceneCollections", isocast.proto.value(list)),
-            ]))
+            ]))?
         },
 
         .ProfileList => {
+            let b = SizeBudget.new(t.data_budget())
+            b.charge(48u64)?
             let profs = isocast.proto.items(isocast.proto.get(val, "profiles"))
             let cur: std.json.Value = .Null
             let list: Vec<str> = []
             for p in profs {
                 let nm = isocast.proto.text(p, "name", "")
-                list.push(nm.clone())
-                if isocast.proto.flag(p, "current", false) { cur = isocast.proto.string(nm) }
+                let nlen = std.json.str_encoded_len(nm)
+                let sep = if list.is_empty() { 0u64 } else { 1u64 }
+                b.charge(sep + nlen)?
+                if isocast.proto.flag(p, "current", false) {
+                    b.charge(nlen)?
+                    cur = isocast.proto.string(nm)
+                }
+                list.push(nm)
             }
-            done_ok(isocast.proto.object([
+            t.done_ok(isocast.proto.object([
                 ("currentProfileName", cur),
                 ("profiles", isocast.proto.value(list)),
-            ]))
+            ]))?
         },
 
         .SwitchLibrary { is_profile, name } => {
@@ -817,7 +894,7 @@ priv fn RequestTask.step_rpc(mut t: RequestTask, res: Result<std.json.Value, iso
             let w = World.new(val, .None)
             if !w.has_setup() { fail no_setup_fail() }
             let folder = isocast.proto.text(isocast.proto.get(w.setup, "recording"), "folder", "")
-            done_ok(isocast.proto.object([("recordDirectory", isocast.proto.string(folder))]))
+            t.done_ok(isocast.proto.object([("recordDirectory", isocast.proto.string(folder))]))?
         },
 
         .RecordDirStatus { folder } => {
@@ -828,6 +905,8 @@ priv fn RequestTask.step_rpc(mut t: RequestTask, res: Result<std.json.Value, iso
         .CanvasList => {
             let w = World.new(val, .None)
             if !w.has_setup() { fail no_setup_fail() }
+            let b = SizeBudget.new(t.data_budget())
+            b.charge(20u64)?
             let out: Vec<std.json.Value> = []
             for cid in setup_canvas_ids(w.setup) {
                 let .Some((cw, ch, fps)) = setup_canvas_of(w.setup, cid) else { continue }
@@ -836,6 +915,8 @@ priv fn RequestTask.step_rpc(mut t: RequestTask, res: Result<std.json.Value, iso
                 let cname = if extra is .Some(e) {
                     isocast.proto.text(e, "name", if cid == "vertical" { "Vertical" } else { cid.clone() })
                 } else { "Main" }
+                let sep = if out.is_empty() { 0u64 } else { 1u64 }
+                b.charge(sep + 340u64 + std.json.str_encoded_len(cname) + std.json.str_encoded_len(cid))?
                 let (ow, oh) = if extra is .Some(e) {
                     let r = isocast.proto.get(e, "recording")
                     let rw = isocast.proto.dimension(r, "width", 0)
@@ -855,7 +936,7 @@ priv fn RequestTask.step_rpc(mut t: RequestTask, res: Result<std.json.Value, iso
                     ("canvasVideoSettings", video_settings(cw, ch, fps, ow, oh)),
                 ]))
             }
-            done_ok(isocast.proto.object([("canvases", isocast.proto.array(out))]))
+            t.done_ok(isocast.proto.object([("canvases", isocast.proto.array(out))]))?
         },
 
         .VendorGet { vendor, req, vdata } => {
@@ -892,13 +973,20 @@ priv fn RequestTask.step_rpc(mut t: RequestTask, res: Result<std.json.Value, iso
                 return call_step("switch_scene", isocast.proto.object([("scene", isocast.proto.string(sid)), ("canvas", isocast.proto.string(first))]))
             }
             if req == "get_scenes" {
-                let scenes: Vec<std.json.Value> = if matching.is_empty() { [] } else {
-                    [isocast.proto.object([("name", isocast.proto.string(w.scene_name(isocast.proto.text(s, "id", ""))))]) for s in w.scenes()]
+                let b = SizeBudget.new(t.data_budget())
+                b.charge(128u64)?
+                let scenes: Vec<std.json.Value> = []
+                if !matching.is_empty() {
+                    for sname in w.scene_names_all() {
+                        let sep = if scenes.is_empty() { 0u64 } else { 1u64 }
+                        b.charge(sep + 12u64 + std.json.str_encoded_len(sname))?
+                        scenes.push(isocast.proto.object([("name", isocast.proto.string(sname))]))
+                    }
                 }
-                return done_ok(vendor_wrap(vendor, req, isocast.proto.object([
+                return t.done_ok(vendor_wrap(vendor, req, isocast.proto.object([
                     ("scenes", isocast.proto.array(scenes)),
                     ("success", isocast.proto.value(true)),
-                ])))
+                ])))?
             }
             if matching.is_empty() {
                 return done_ok(vendor_wrap(vendor, req, isocast.proto.object([("success", isocast.proto.value(false))])))
@@ -947,10 +1035,10 @@ priv fn RequestTask.step_rpc(mut t: RequestTask, res: Result<std.json.Value, iso
                         if s.is_empty() { .None } else { .Some(s) }
                     } else { .None }
                     let (nm, _) = world.scene_ref(sc)
-                    done_ok(vendor_wrap(vendor, req, isocast.proto.object([
+                    t.done_ok(vendor_wrap(vendor, req, isocast.proto.object([
                         ("scene", isocast.proto.string(nm.as_str() ?? "")),
                         ("success", isocast.proto.value(true)),
-                    ])))
+                    ])))?
                 },
                 "status" => {
                     let rec = if extra_st is .Some(c) {
@@ -1019,23 +1107,30 @@ priv fn RequestTask.step_rpc(mut t: RequestTask, res: Result<std.json.Value, iso
             if !main && (!w.has_setup() || !setup_has_canvas(w.setup, canvas_id)) {
                 fail Fail { code: CODE_RESOURCE_NOT_FOUND, comment: "No canvas `$canvas_id`." }
             }
+            let b = SizeBudget.new(t.data_budget())
+            b.charge(220u64)?
+            if main && w.program is .Some(pid) { b.charge(w.scene_name_len(pid))? }
+            if main && w.preview is .Some(vid) { b.charge(w.scene_name_len(vid))? }
+            let rows = w.scene_list_bounded(mut b)?
             let (pn, pu) = w.scene_ref(if main { w.program } else { .None })
             let (vn, vu) = w.scene_ref(if main { w.preview } else { .None })
-            done_ok(isocast.proto.object([
+            t.done_ok(isocast.proto.object([
                 ("currentProgramSceneName", pn), ("currentProgramSceneUuid", pu),
                 ("currentPreviewSceneName", vn), ("currentPreviewSceneUuid", vu),
-                ("scenes", isocast.proto.array(w.scene_list())),
-            ]))
+                ("scenes", isocast.proto.array(rows)),
+            ]))?
         },
         .ProgramSceneGet => { t.phase = .ProgramSceneStatus { live: val }; call_step("status", .Null) },
         .ProgramSceneStatus { live } => {
             let w = World.new(live, .Some(val))
             let .Some(prog) = w.program else { fail Fail { code: CODE_INVALID_RESOURCE_STATE, comment: "There is no program scene yet." } }
+            let name_len = w.scene_name_len(prog)
+            if name_len.saturating_mul(2u64).saturating_add(180u64) > t.data_budget() { fail response_too_large() }
             let (nm, u) = w.scene_ref(.Some(prog.clone()))
-            done_ok(isocast.proto.object([
+            t.done_ok(isocast.proto.object([
                 ("sceneName", nm.clone()), ("sceneUuid", u.clone()),
                 ("currentProgramSceneName", nm), ("currentProgramSceneUuid", u),
-            ]))
+            ]))?
         },
         .SetProgramSceneGet => {
             let w = World.new(val, .None)
@@ -1050,11 +1145,13 @@ priv fn RequestTask.step_rpc(mut t: RequestTask, res: Result<std.json.Value, iso
         .PreviewSceneStatus { live } => {
             let w = World.new(live, .Some(val))
             let .Some(prev) = w.preview else { fail Fail { code: CODE_STUDIO_MODE_NOT_ACTIVE, comment: "Studio mode is not enabled." } }
+            let name_len = w.scene_name_len(prev)
+            if name_len.saturating_mul(2u64).saturating_add(180u64) > t.data_budget() { fail response_too_large() }
             let (nm, u) = w.scene_ref(.Some(prev.clone()))
-            done_ok(isocast.proto.object([
+            t.done_ok(isocast.proto.object([
                 ("sceneName", nm.clone()), ("sceneUuid", u.clone()),
                 ("currentPreviewSceneName", nm), ("currentPreviewSceneUuid", u),
-            ]))
+            ]))?
         },
         .SetPreviewSceneGet => { t.phase = .SetPreviewSceneStatus { live: val }; call_step("status", .Null) },
         .SetPreviewSceneStatus { live } => {
@@ -1108,28 +1205,39 @@ priv fn RequestTask.step_rpc(mut t: RequestTask, res: Result<std.json.Value, iso
         // --- Inputs ---
         .InputListGet { kind } => {
             let w = World.new(val, .None)
+            let b = SizeBudget.new(t.data_budget())
+            b.charge(16u64)?
             let list: Vec<std.json.Value> = []
             for src in w.sources() {
                 if kind is .Some(k) && input_kind(src) != k { continue }
+                let sep = if list.is_empty() { 0u64 } else { 1u64 }
+                b.charge(sep + w.input_entry_bytes(src))?
                 list.push(w.input_entry(src))
             }
-            done_ok(isocast.proto.object([("inputs", isocast.proto.array(list))]))
+            t.done_ok(isocast.proto.object([("inputs", isocast.proto.array(list))]))?
         },
         .SpecialInputsGet => {
             let w = World.new(val, .None)
+            let b = SizeBudget.new(t.data_budget())
+            b.charge(128u64)?
             let desk: Vec<str> = []
             let mics: Vec<str> = []
             for src in w.sources() {
                 let k = isocast.proto.text(src, "kind", "")
                 let id = isocast.proto.text(src, "id", "")
-                if k == "system_audio" { desk.push(w.input_name(id)) }
-                else if k == "microphone" || k == "mic" { mics.push(w.input_name(id)) }
+                if k == "system_audio" && desk.len() < 2 {
+                    b.charge(w.input_name_len(id))?
+                    desk.push(w.input_name(id))
+                } else if (k == "microphone" || k == "mic") && mics.len() < 4 {
+                    b.charge(w.input_name_len(id))?
+                    mics.push(w.input_name(id))
+                }
             }
-            done_ok(isocast.proto.object([
+            t.done_ok(isocast.proto.object([
                 ("desktop1", opt_str_at(desk, 0)), ("desktop2", opt_str_at(desk, 1)),
                 ("mic1", opt_str_at(mics, 0)), ("mic2", opt_str_at(mics, 1)),
                 ("mic3", opt_str_at(mics, 2)), ("mic4", opt_str_at(mics, 3)),
-            ]))
+            ]))?
         },
         .InputCreateGet => {
             let w = World.new(val, .None)
@@ -1171,6 +1279,8 @@ priv fn RequestTask.step_rpc(mut t: RequestTask, res: Result<std.json.Value, iso
             let w = World.new(val, .None)
             let src = resolve_input(w, t.data)?
             let kind = input_kind(src)
+            let b = SizeBudget.new(t.data_budget())
+            b.charge(48u64 + std.json.str_encoded_len(kind))?
             let defaults = inputs_defaults(kind)?
             let raw = settings_of(src)
             let out = std.json.object()
@@ -1180,13 +1290,15 @@ priv fn RequestTask.step_rpc(mut t: RequestTask, res: Result<std.json.Value, iso
                     let v = values.get(i)
                     let dv = isocast.proto.get(defaults, k)
                     if !dv.is_null() && json_value_eq(dv, v) { continue }
+                    b.charge(2u64 + std.json.str_encoded_len(k))?
+                    b.charge_value(v)?
                     out.push(k, v)
                 }
             }
-            done_ok(isocast.proto.object([
+            t.done_ok(isocast.proto.object([
                 ("inputSettings", out.finish()),
                 ("inputKind", isocast.proto.string(kind)),
-            ]))
+            ]))?
         },
         .InputMuteGet => {
             let w = World.new(val, .None)
@@ -1277,7 +1389,7 @@ priv fn RequestTask.step_rpc(mut t: RequestTask, res: Result<std.json.Value, iso
             t.phase = .InputPropsDevices { source: src, property }
             call_step("devices", .Null)
         },
-        .InputPropsDevices { source, property } => done_ok(inputs_properties_reply(source, property, val)?),
+        .InputPropsDevices { source, property } => t.done_ok(inputs_properties_reply(source, property, val, t.data_budget())?)?,
         .InputPressGet { property } => {
             let w = World.new(val, .None)
             let src = resolve_input(w, t.data)?
@@ -1295,37 +1407,49 @@ priv fn RequestTask.step_rpc(mut t: RequestTask, res: Result<std.json.Value, iso
             let tr = isocast.proto.get(w.setup, "transition")
             let cur = current_transition(tr)
             let name = preset_name(w.setup, tr)
+            let b = SizeBudget.new(t.data_budget())
+            b.charge(200u64 + std.json.str_encoded_len(name) + std.json.str_encoded_len(cur.kind))?
             let presets = isocast.proto.get(w.setup, "transition_presets")
             let list: Vec<std.json.Value> = []
             for spec in transition_specs() {
                 if !(spec.bare || spec.name == name) { continue }
                 if json_has_key(presets, spec.name) { continue }
+                let sep = if list.is_empty() { 0u64 } else { 1u64 }
+                b.charge(sep + 180u64 + std.json.str_encoded_len(spec.name) + std.json.str_encoded_len(spec.kind))?
                 list.push(spec.entry(spec.name))
             }
             if presets is .Object { keys, values } {
                 for i in 0..keys.len() {
                     let pname = keys.get(i)
                     let pval = values.get(i)
-                    list.push(current_transition(pval).entry(pname))
+                    let pspec = current_transition(pval)
+                    let sep = if list.is_empty() { 0u64 } else { 1u64 }
+                    b.charge(sep + 180u64 + std.json.str_encoded_len(pname) + std.json.str_encoded_len(pspec.kind))?
+                    list.push(pspec.entry(pname))
                 }
             }
-            done_ok(isocast.proto.object([
+            t.done_ok(isocast.proto.object([
                 ("currentSceneTransitionName", isocast.proto.string(name)),
                 ("currentSceneTransitionUuid", isocast.proto.string(uuid("transition", name))),
                 ("currentSceneTransitionKind", isocast.proto.string(cur.kind)),
                 ("transitions", isocast.proto.array(list)),
-            ]))
+            ]))?
         },
         .TransitionCurrentGet => {
             let w = World.new(val, .None)
             if !w.has_setup() { fail no_setup_fail() }
             let tr = isocast.proto.get(w.setup, "transition")
             let spec = current_transition(tr)
-            let entry = spec.entry(preset_name(w.setup, tr))
+            let pname = preset_name(w.setup, tr)
+            let b = SizeBudget.new(t.data_budget())
+            b.charge(240u64 + std.json.str_encoded_len(pname))?
+            let tset = transition_settings(tr)
+            b.charge_value(tset)?
+            let entry = spec.entry(pname)
             let dur: std.json.Value = if spec.fixed() { .Null } else { isocast.proto.value(transition_duration(tr)) }
             entry = json_set(entry, "transitionDuration", dur)
-            entry = json_set(entry, "transitionSettings", transition_settings(tr))
-            done_ok(entry)
+            entry = json_set(entry, "transitionSettings", tset)
+            t.done_ok(entry)?
         },
         .TransitionSetGet { wanted } => {
             let w = World.new(val, .None)
@@ -1441,25 +1565,35 @@ priv fn RequestTask.step_rpc(mut t: RequestTask, res: Result<std.json.Value, iso
             if isocast.proto.flag(cov, "on", false) || isocast.proto.number(cov, "revision", 0) != cover_rev {
                 fail Fail { code: CODE_CANNOT_ACT, comment: "Cover changed during capture; ask again." }
             }
-            done_ok(isocast.proto.object([("imageData", isocast.proto.string("data:image/png;base64,$png_base64"))]))
+            let est = 40u64.saturating_add(std.json.str_encoded_len(png_base64))
+            if est > t.media_budget() { fail response_too_large() }
+            let encoded = "{\"imageData\":${std.json.encode("data:image/png;base64,$png_base64")}}"
+            if encoded.len() > t.media_budget() { fail response_too_large() }
+            Step.Done(obsws.Reply { status: .Success, data_json: move encoded, picture: true })
         },
 
         .FilterListGet => {
             let w = World.new(val, .None)
             let src = resolve_filter_source(w, t.data)?
             let filters = isocast.proto.items(isocast.proto.get(src, "filters"))
+            let b = SizeBudget.new(t.data_budget())
+            b.charge(16u64)?
             let list: Vec<std.json.Value> = []
             for i in 0..filters.len() {
+                let fkey = filter_key(filters[i])
+                let sep = if list.is_empty() { 0u64 } else { 1u64 }
+                b.charge(sep + 16u64 + std.json.str_encoded_len(fkey))?
                 let entry = filter_entry(filters[i], i)
-                list.push(json_set(entry, "filterName", isocast.proto.string(filter_key(filters[i]))))
+                b.charge_value(entry)?
+                list.push(json_set(entry, "filterName", isocast.proto.string(fkey)))
             }
-            done_ok(isocast.proto.object([("filters", isocast.proto.array(list))]))
+            t.done_ok(isocast.proto.object([("filters", isocast.proto.array(list))]))?
         },
         .FilterGet { name } => {
             let w = World.new(val, .None)
             let src = resolve_filter_source(w, t.data)?
             let (idx, flt) = find_filter(src, name)?
-            done_ok(filter_entry(flt, idx))
+            t.done_ok(filter_entry(flt, idx))?
         },
         .FilterEditGet => {
             let w = World.new(val, .None)
@@ -1512,7 +1646,7 @@ priv fn RequestTask.step_rpc(mut t: RequestTask, res: Result<std.json.Value, iso
             let .Some(saved) = chosen else {
                 fail Fail { code: CODE_RESOURCE_NOT_FOUND, comment: "The replay buffer hasn't saved a replay yet." }
             }
-            done_ok(isocast.proto.object([("savedReplayPath", isocast.proto.string(saved))]))
+            t.done_ok(isocast.proto.object([("savedReplayPath", isocast.proto.string(saved))]))?
         },
         .StreamStatusGet => {
             let rows = status_streams(val)
@@ -1616,7 +1750,7 @@ priv fn RequestTask.step_rpc(mut t: RequestTask, res: Result<std.json.Value, iso
         // --- UI Projectors ---
         .MonitorListGet => {
             let displays = isocast.proto.items(isocast.proto.get(val, "displays"))
-            done_ok(isocast.proto.object([("monitors", isocast.proto.array(monitor_list(displays)))]))
+            t.done_ok(isocast.proto.object([("monitors", isocast.proto.array(monitor_list(displays, t.data_budget())?))]))?
         },
         .ProjectorSourceGet { monitor } => {
             let w = World.new(val, .None)
@@ -1710,14 +1844,23 @@ priv fn RequestTask.finish_scenes(mut t: RequestTask, canvas_id: str, live: std.
         if !t.req_type.starts_with("Get") {
             fail Fail { code: CODE_RESOURCE_NOT_CONFIGURABLE, comment: "Scene edits require the main canvas." }
         }
-        w.setup = setup_for_canvas(w.setup, canvas_id) ?? .Null
+        w.set_setup(setup_for_canvas(w.setup, canvas_id) ?? .Null)
     }
-    let (reply, apply) = scenes_plan(w, t.req_type, t.data, resolved, status)?
+    let budget = t.data_budget()
+    if t.req_type == "GetSceneItemList" || t.req_type == "GetGroupSceneItemList" {
+        let st = scenes_start_item_list(w, t.req_type, t.data, resolved, status, budget)?
+        if st.step_chunk()? is .Some(raw) {
+            return Step.Done(obsws.Reply.success(raw))
+        }
+        t.phase = .ItemListBuild(move st)
+        return Step.Yield
+    }
+    let (reply, apply) = scenes_plan(w, t.req_type, t.data, resolved, status, budget)?
     if apply is .Some(params) {
         t.phase = .FinishReply { reply }
         return call_step("apply", params)
     }
-    done_ok(reply)
+    t.done_ok(reply)?
 }
 
 // --- Inline unit tests for request state machine, events, transforms & error codes ---
@@ -1790,4 +1933,141 @@ test "scenes, items, transform, filters and world diff produce expected RPCs and
     // Diff detects mute state change
     let events = diff_worlds(World.new(live, .None), World.new(live2, .None))
     assert events.len() == 1 && events[0].kind == "InputMuteStateChanged" && events[0].subscription == obsws.INPUTS
+}
+test "new edit name caps reject overlong names while existing long names stay lookupable and budgeted" {
+    let info = RequestInfo { platform: "linux", isocast_version: "0.0.19" }
+    // New OBS mutations reject names > MAX_OBS_NAME_BYTES.
+    let too_long = "n".repeat(MAX_OBS_NAME_BYTES + 1)
+    let (_, bad_in) = RequestTask.start("SetInputName", isocast.proto.object([
+        ("inputName", isocast.proto.string("Background")),
+        ("newInputName", isocast.proto.string(too_long)),
+    ]), .None, MAX_SLEEP_MS, info)
+    assert bad_in is .Done(r) && r.status.code() == 400
+    let (_, bad_col) = RequestTask.start("CreateSceneCollection", isocast.proto.object([
+        ("sceneCollectionName", isocast.proto.string(too_long)),
+    ]), .None, MAX_SLEEP_MS, info)
+    assert bad_col is .Done(rc) && rc.status.code() == 400
+
+    let live = isocast.proto.object([("revision", isocast.proto.value(1u64)), ("setup", mock_setup())])
+    let (ct, cs) = RequestTask.start("CreateScene", isocast.proto.object([("sceneName", isocast.proto.string(too_long))]), .None, MAX_SLEEP_MS, info)
+    assert cs is .Call { method: "get", .. }
+    let assert .Done(cre) = ct.resume_rpc(.Ok(live.clone()), 0)
+    assert cre.status.code() == 400
+
+    // Legacy setup with a 60 KiB input name referenced 100 times (~6 MiB expanded)
+    // must be rejected BEFORE constructing the scene item list, while still allowing
+    // a rename back to a short name and small lookups.
+    let big_name = "x".repeat(60000)
+    let items: Vec<std.json.Value> = []
+    for k in 0..100u64 {
+        items.push(isocast.proto.object([("id", isocast.proto.string("i-$k")), ("source", isocast.proto.string("bg"))]))
+    }
+    let legacy_setup = isocast.proto.object([
+        ("version", isocast.proto.value(1u64)), ("name", isocast.proto.string("Legacy")),
+        ("canvas", isocast.proto.object([("width", isocast.proto.value(320u64)), ("height", isocast.proto.value(180u64)), ("fps", isocast.proto.value(30u64))])),
+        ("sources", isocast.proto.array([isocast.proto.object([("id", isocast.proto.string("bg")), ("name", isocast.proto.string(big_name)), ("kind", isocast.proto.string("color")), ("color", isocast.proto.string("#112233"))])])),
+        ("scenes", isocast.proto.array([isocast.proto.object([("id", isocast.proto.string("s1")), ("name", isocast.proto.string("Main")), ("items", isocast.proto.array(items))])])),
+    ])
+    let legacy_live = isocast.proto.object([("revision", isocast.proto.value(1u64)), ("setup", legacy_setup)])
+    let status = isocast.proto.object([("state", isocast.proto.string("idle")), ("scene", isocast.proto.string("s1")), ("preview", isocast.proto.string(""))])
+    let (lt, ls) = RequestTask.start("GetSceneItemList", isocast.proto.object([("sceneName", isocast.proto.string("Main"))]), .None, MAX_SLEEP_MS, info)
+    assert ls is .Call { method: "get", .. }
+    let ls2 = lt.resume_rpc(.Ok(legacy_live.clone()), 0)
+    assert ls2 is .Call { method: "status", .. }
+    let assert .Done(over) = lt.resume_rpc(.Ok(status.clone()), 0)
+    assert over.status.code() == 702
+
+    // Renaming the legacy long-named input down to a short name still works.
+    let (rt, rs) = RequestTask.start("SetInputName", isocast.proto.object([
+        ("inputName", isocast.proto.string(big_name)),
+        ("newInputName", isocast.proto.string("ShortBg")),
+    ]), .None, MAX_SLEEP_MS, info)
+    assert rs is .Call { method: "get", .. }
+    let rs2 = rt.resume_rpc(.Ok(legacy_live.clone()), 0)
+    assert rs2 is .Call { method: "get", .. }
+    let rs3 = rt.resume_rpc(.Ok(legacy_live.clone()), 0)
+    assert rs3 is .Call { method: "apply", .. }
+
+    // Repeated sceneName in GetCurrentProgramScene also respects response_budget.
+    let tight = RequestInfo { platform: "linux", isocast_version: "0.0.19", response_budget: 500 }
+    let big_sc_setup = isocast.proto.object([
+        ("version", isocast.proto.value(1u64)), ("name", isocast.proto.string("BigSc")),
+        ("canvas", isocast.proto.object([("width", isocast.proto.value(320u64)), ("height", isocast.proto.value(180u64)), ("fps", isocast.proto.value(30u64))])),
+        ("sources", isocast.proto.array([])),
+        ("scenes", isocast.proto.array([isocast.proto.object([("id", isocast.proto.string("s1")), ("name", isocast.proto.string("q".repeat(220))), ("items", isocast.proto.array([]))])])),
+    ])
+    let (pt, ps) = RequestTask.start("GetCurrentProgramScene", .Null, .None, MAX_SLEEP_MS, tight)
+    assert ps is .Call { method: "get", .. }
+    let ps2 = pt.resume_rpc(.Ok(isocast.proto.object([("revision", isocast.proto.value(1u64)), ("setup", big_sc_setup)])), 0)
+    assert ps2 is .Call { method: "status", .. }
+    let assert .Done(pover) = pt.resume_rpc(.Ok(status.clone()), 0)
+    assert pover.status.code() == 702
+
+    // Large valid list (> LIST_CHUNK_ITEMS) yields incrementally and produces valid JSON.
+    let ok_items: Vec<std.json.Value> = []
+    for k in 0..140u64 {
+        ok_items.push(isocast.proto.object([("id", isocast.proto.string("ok-$k")), ("source", isocast.proto.string("bg"))]))
+    }
+    let ok_setup = isocast.proto.object([
+        ("version", isocast.proto.value(1u64)), ("name", isocast.proto.string("Chunked")),
+        ("canvas", isocast.proto.object([("width", isocast.proto.value(320u64)), ("height", isocast.proto.value(180u64)), ("fps", isocast.proto.value(30u64))])),
+        ("sources", isocast.proto.array([isocast.proto.object([("id", isocast.proto.string("bg")), ("name", isocast.proto.string("BG")), ("kind", isocast.proto.string("color")), ("color", isocast.proto.string("#112233"))])])),
+        ("scenes", isocast.proto.array([isocast.proto.object([("id", isocast.proto.string("s1")), ("name", isocast.proto.string("Main")), ("items", isocast.proto.array(ok_items))])])),
+    ])
+    let ok_live = isocast.proto.object([("revision", isocast.proto.value(1u64)), ("setup", ok_setup)])
+    let (yt, ys) = RequestTask.start("GetSceneItemList", isocast.proto.object([("sceneName", isocast.proto.string("Main"))]), .None, MAX_SLEEP_MS, info)
+    assert ys is .Call { method: "get", .. }
+    let ys2 = yt.resume_rpc(.Ok(ok_live), 0)
+    assert ys2 is .Call { method: "status", .. }
+    let step_y = yt.resume_rpc(.Ok(status), 0)
+    let yields = 0u64
+    while step_y is .Yield {
+        yields += 1
+        step_y = yt.resume_yield()
+    }
+    assert yields == 2
+    let assert .Done(ok_list) = step_y
+    assert ok_list.status.code() == 100
+    let parsed = std.json.Value.parse(ok_list.data_json)?
+    assert isocast.proto.items(isocast.proto.get(parsed, "sceneItems")).len() == 140
+}
+
+test "chunked list tracks revision for single restart and 1024 anonymous groups stay linear" {
+    let info = RequestInfo { platform: "linux", isocast_version: "0.0.19" }
+    let ok_items: Vec<std.json.Value> = []
+    for k in 0..80u64 {
+        ok_items.push(isocast.proto.object([("id", isocast.proto.string("it-$k")), ("source", isocast.proto.string("bg"))]))
+    }
+    let setup = isocast.proto.object([
+        ("version", isocast.proto.value(1u64)), ("name", isocast.proto.string("Rev")),
+        ("canvas", isocast.proto.object([("width", isocast.proto.value(320u64)), ("height", isocast.proto.value(180u64)), ("fps", isocast.proto.value(30u64))])),
+        ("sources", isocast.proto.array([isocast.proto.object([("id", isocast.proto.string("bg")), ("name", isocast.proto.string("BG")), ("kind", isocast.proto.string("color")), ("color", isocast.proto.string("#112233"))])])),
+        ("scenes", isocast.proto.array([isocast.proto.object([("id", isocast.proto.string("s1")), ("name", isocast.proto.string("Main")), ("items", isocast.proto.array(ok_items))])])),
+    ])
+    let live = isocast.proto.object([("revision", isocast.proto.value(7u64)), ("setup", setup)])
+    let status = isocast.proto.object([("state", isocast.proto.string("idle")), ("scene", isocast.proto.string("s1")), ("preview", isocast.proto.string(""))])
+    let (task, s1) = RequestTask.start("GetSceneItemList", isocast.proto.object([("sceneName", isocast.proto.string("Main"))]), .None, MAX_SLEEP_MS, info)
+    assert s1 is .Call { method: "get", .. }
+    assert task.resume_rpc(.Ok(live.clone()), 0) is .Call { method: "status", .. }
+    assert task.resume_rpc(.Ok(status.clone()), 0) is .Yield
+    assert task.resume_yield() is .Done(r) && r.status.code() == 100
+    assert task.completed_list_revision() == .Some(7u64)
+    assert task.restart_list_once() is .Some(.Call { method: "get", .. })
+    assert task.restart_list_once().is_none()
+
+    // 1024 anonymous groups get distinct sequential names in linear time.
+    let gitems: Vec<std.json.Value> = []
+    let leaf = isocast.proto.array([isocast.proto.object([("source", isocast.proto.string("bg"))])])
+    for _ in 0..1024u64 {
+        gitems.push(isocast.proto.object([("children", leaf.clone())]))
+    }
+    let gsetup = isocast.proto.object([
+        ("version", isocast.proto.value(1u64)), ("name", isocast.proto.string("Groups")),
+        ("canvas", isocast.proto.object([("width", isocast.proto.value(320u64)), ("height", isocast.proto.value(180u64)), ("fps", isocast.proto.value(30u64))])),
+        ("sources", isocast.proto.array([isocast.proto.object([("id", isocast.proto.string("bg")), ("kind", isocast.proto.string("color")), ("color", isocast.proto.string("#112233"))])])),
+        ("scenes", isocast.proto.array([isocast.proto.object([("id", isocast.proto.string("s1")), ("name", isocast.proto.string("Main")), ("items", isocast.proto.array(gitems))])])),
+    ])
+    let gw = World.new(isocast.proto.object([("revision", isocast.proto.value(1u64)), ("setup", gsetup)]), .None)
+    let gs = find_groups(gw)
+    assert gs.len() == 1024 && gs[0].name == "group" && gs[1].name == "group [2]" && gs[1023].name == "group [1024]"
 }
