@@ -1,7 +1,7 @@
 namespace hwprobe
 
 priv enum Problem { Cisco, Failed(str), Skip(str), Interrupted }
-priv struct Verdict { detail: str, slow: bool = false }
+priv struct Verdict { detail: str, slow: bool = false, sw_fallback: bool = false }
 priv fn ok_verdict(detail: str) -> Verdict { Verdict { detail: detail.clone() } }
 
 priv fn safe_abs_path(s: str) -> bool {
@@ -235,7 +235,8 @@ priv fn discard(r: Run) needs { Meter, std.sys.Fs } {
 // Only fixed categories can appear in device reports.
 priv fn diagnostic(raw: str) -> str {
     let lower = std.text.ascii_lower_str(raw)
-    for key in ["no compatible encoder", "error.disabled", "unsupported", "not supported", "not available",
+    for key in ["no compatible encoder", "backpressure", "stalled", "passthrough", "error.disabled",
+        "unsupported", "not supported", "not available",
         "permission", "access denied", "invalid", "no such file", "timed out", "timeout", "audio",
         "disk", "media", "encoder", "failed", "vulkan", "d3d11", "metal", "interrupted", "closed", "error"] {
         if lower.contains(key) { return key.clone() }
@@ -576,7 +577,18 @@ priv fn execute_check(r: Run, watch: std.sys.SignalWatcher) -> Verdict
     let take = check_take(r, watch, text(stopped, "manifest"), false)?
     if codec_check(r.name) {
         let cpu = if field(current, "cpu_percent").as_f64() is .Some(n) { "${(n*10.0).to_u64()/10}.${(n*10.0).to_u64()%10}% CPU" } else { "CPU n/a" }
-        return Verdict { detail: "${backend(r)?}; $cpu; ${take.detail}", slow: take.slow }
+        let be = backend(r)?
+        let sw_fallback = false
+        if win() && be == "MF software" {
+            let man = read_json(text(stopped, "manifest")) ?? .Null
+            let fs = rows(field(man, "files"))
+            let why = if !fs.is_empty() { text(field(fs[0], "encoder"), "reason") } else { "" }
+            if !why.is_empty() {
+                be = "MF software (fell back from hardware: ${clean_fallback_reason(why, r.seeds, 220)})"
+                sw_fallback = true
+            }
+        }
+        return Verdict { detail: "$be; $cpu; ${take.detail}", slow: take.slow, sw_fallback }
     }
     let detail = if note.is_empty() { take.detail } else { "$note; ${take.detail}" }
     Verdict { detail, slow: take.slow }
@@ -618,6 +630,11 @@ priv fn once(r: Run, watch: std.sys.SignalWatcher) -> Verdict
     }
     let outcome = try execute_check(r, watch)
     if outcome is .Err(.Interrupted) || interrupted(watch) { fail .Interrupted }
+    if outcome is .Err(.Failed(_)) && device(r.name) {
+        if (child.try_wait() ?? .None) is .Some(st) {
+            fail .Failed("daemon exited (${exit_label(st)})")
+        }
+    }
     let ended = try end_daemon(r, watch, mut child)
     if ended is .Err(.Interrupted) { fail .Interrupted }
     let verdict = outcome?

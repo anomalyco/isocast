@@ -16,7 +16,8 @@ enum {
     BLOOD_METAL_ERR_ENGINE     = -4,
     BLOOD_METAL_ERR_SURFACE    = -5,
     BLOOD_METAL_ERR_FORMAT     = -6,
-    BLOOD_METAL_ERR_GPU        = -7
+    BLOOD_METAL_ERR_GPU         = -7,
+    BLOOD_METAL_ERR_DEVICE_LOST = -8
 };
 
 typedef struct {

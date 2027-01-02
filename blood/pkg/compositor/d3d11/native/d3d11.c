@@ -631,7 +631,18 @@ static int composite(Engine *e, const Plan *p, Views *canvas, const Layer *layer
                     if (p->delay_read > 0u) {
                         if (p->delay_read > MAX_DELAY_SLOTS) return INVALID;
                         rtex = &e->delays[p->delay_read - 1];
-                        if (!rtex->srv[0] || p->width > rtex->width || p->height > rtex->height) return INVALID;
+                        if (!rtex->srv[0] || !rtex->width || !rtex->height) return INVALID;
+                        if (rtex->width != p->width || rtex->height != p->height) {
+                            /* Resample a held frame whose source resized using bilinear scale (opcode 7). */
+                            memset(op.fx.stage, 0, sizeof(op.fx.stage));
+                            op.fx.stage[0][0] = 7.0f;
+                            op.fx.stage[0][1] = (float)rtex->width;
+                            op.fx.stage[0][2] = (float)rtex->height;
+                            op.fx.stage[0][3] = 1.0f;
+                            op.fx.stage[1][0] = (float)p->width;
+                            op.fx.stage[1][1] = (float)p->height;
+                            op.fx.stage[1][2] = 1.0f;
+                        }
                     }
                     int rc = draw(e, &op, rtex, NULL, NULL, target, PS_LAYER, 0);
                     if (rc) return rc;
