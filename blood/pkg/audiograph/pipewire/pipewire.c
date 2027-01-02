@@ -6,9 +6,11 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 #include <pipewire/pipewire.h>
 #include <pipewire/extensions/metadata.h>
 #include <spa/param/audio/raw-utils.h>
@@ -20,11 +22,12 @@
     X(thread_loop_stop) X(thread_loop_lock) X(thread_loop_unlock) \
     X(thread_loop_signal) X(thread_loop_get_time) X(thread_loop_timed_wait_full) \
     X(thread_loop_destroy) X(context_new) X(context_destroy) X(context_connect) \
-    X(core_disconnect) X(proxy_destroy) X(properties_new) X(properties_new_string) \
+    X(core_disconnect) X(proxy_destroy) X(proxy_get_id) X(proxy_add_listener) \
+    X(properties_new) X(properties_new_string) \
     X(properties_get) X(properties_set) \
     X(properties_free) X(stream_new) X(stream_destroy) X(stream_add_listener) \
     X(stream_connect) X(stream_disconnect) X(stream_dequeue_buffer) \
-    X(stream_queue_buffer) X(stream_get_time_n)
+    X(stream_queue_buffer) X(stream_get_time_n) X(stream_get_node_id)
 #define DECLARE(name) __typeof__(&pw_##name) name;
 static struct { PW_API(DECLARE) } pw;
 #undef DECLARE
@@ -109,7 +112,111 @@ typedef struct {
     PortEntry out_list[SPA_AUDIO_MAX_CHANNELS];
 } PortCount;
 
+/* Per-process tag stamped on playback streams so desktop-exclude-own: and app:
+ * identify our own monitoring even when PIDs are absent or namespaced. */
+static pthread_once_t instance_once = PTHREAD_ONCE_INIT;
+static char instance_tag[96];
+
+static void init_instance_tag(void) {
+    struct timespec wall = {0}, mono = {0};
+    clock_gettime(CLOCK_REALTIME, &wall);
+    clock_gettime(CLOCK_MONOTONIC, &mono);
+    unsigned long long w = (unsigned long long)wall.tv_sec * 1000000000ULL + (unsigned long long)wall.tv_nsec;
+    unsigned long long m = (unsigned long long)mono.tv_sec * 1000000000ULL + (unsigned long long)mono.tv_nsec;
+    snprintf(instance_tag, sizeof(instance_tag), "%u-%llx-%llx", (unsigned)getpid(), w, m);
+}
+
+static const char *pw_instance_id(void) {
+    pthread_once(&instance_once, init_instance_tag);
+    return instance_tag;
+}
+
+static uint64_t mono_ns(void) {
+    struct timespec ts = {0};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+enum {
+    PW_WARN_SKIPPED_FILTER = 1u << 0,
+    PW_WARN_UNSUPPORTED_SINK = 1u << 1,
+    PW_WARN_LINK_LOSS = 1u << 2,
+    PW_WARN_GRAPH_OVERFLOW = 1u << 3,
+};
+
+struct Endpoint;
+typedef struct Endpoint Endpoint;
+
 typedef struct {
+    uint32_t id, client_id, pid, proxy_id, n_input_ports;
+    bool is_sink, is_virtual, informed, has_instance, own_instance, n_input_known, listening;
+    char name[256], serial[64], link_group[128], group[128];
+    struct pw_proxy *proxy;
+    struct spa_hook hook;
+    Endpoint *owner;
+} DgNode;
+
+typedef struct {
+    uint32_t id, pid, proxy_id;
+    bool informed, has_instance, own_instance, listening;
+    struct pw_proxy *proxy;
+    struct spa_hook hook;
+    Endpoint *owner;
+} DgClient;
+
+typedef struct {
+    uint32_t id, node_id;
+    bool input, is_monitor;
+    char channel[16];
+} DgPort;
+
+typedef struct {
+    uint32_t id, out_node, out_port, in_node, in_port;
+} DgRoute;
+
+typedef struct {
+    uint32_t out_node, out_port, in_node, in_port, proxy_id;
+    bool failed, negotiated, listening, link_listening;
+    uint64_t created_ns;
+    struct pw_proxy *proxy;
+    struct spa_hook hook, link_hook;
+    Endpoint *owner;
+} DgOwnedLink;
+
+typedef struct {
+    uint32_t out_node, out_port, in_node, in_port, count;
+    uint64_t next_ns;
+} DgLinkFail;
+
+enum {
+    DG_MAX_NODES = 1024,
+    DG_MAX_CLIENTS = 1024,
+    DG_MAX_PORTS = 4096,
+    DG_MAX_ROUTES = 4096,
+    DG_MAX_LINKS = 512,
+    DG_MAX_RETIRED = 8192,
+    DG_WALK_VISITED = 128,
+    DG_WALK_STACK = 256,
+    DG_LINK_WARN_AFTER = 5,
+};
+static const uint64_t DG_UNLINK_HOLD_NS = 500000000ULL; /* 500 ms bound (< 2 s read watchdog) */
+
+typedef struct {
+    DgNode **nodes; size_t n_nodes, cap_nodes;
+    DgClient **clients; size_t n_clients, cap_clients;
+    DgPort *ports; size_t n_ports, cap_ports;
+    DgRoute *routes; size_t n_routes, cap_routes;
+    DgOwnedLink **owned; size_t n_owned, cap_owned;
+    DgLinkFail *fails; size_t n_fails, cap_fails;
+    uint32_t *retired; size_t n_retired, cap_retired;
+    struct spa_source *retry_timer;
+    bool in_reconcile, started, graph_ready, unsupported_sink, overflow, unlink_hold;
+    int unlink_seq;
+    uint64_t unlink_deadline_ns;
+    uint32_t metadata_id;
+} DesktopGraph;
+
+struct Endpoint {
     struct pw_thread_loop *loop;
     struct pw_context *context;
     struct pw_core *core;
@@ -117,8 +224,9 @@ typedef struct {
     struct pw_metadata *metadata;
     struct pw_stream *stream;
     struct spa_hook core_hook, registry_hook, metadata_hook, stream_hook;
-    bool started, synced, scan_done, streaming, metadata_listening;
-    bool want_ports, want_defaults;
+    bool started, synced, scan_done, streaming, paused, filtered_ready, metadata_listening;
+    bool want_ports, want_defaults, want_app_id, filtered_desktop;
+    DesktopGraph *dg;
     int seq;
     Device *rows;
     uint32_t *row_nodes;
@@ -135,14 +243,18 @@ typedef struct {
     uint32_t first, second, channels, target_channels;
     bool have_target_pos;
     uint32_t target_pos[SPA_AUDIO_MAX_CHANNELS];
-    _Atomic bool broken;
+    _Atomic bool broken, dg_safe;
+    _Atomic uint32_t warnings;
+    _Atomic uint64_t flush_gen;
     _Atomic uint64_t xruns, frames;
+    uint64_t read_flush_gen; /* guarded by control mutex in blood_pw_read */
     Ring ring;
     /* Below this point only the data thread accesses state while active. */
     Block partial;
     uint32_t offset;
+    uint64_t rt_flush_gen;
     int64_t next_pts;
-} Endpoint;
+};
 
 static void xrun(Endpoint *e) { atomic_fetch_add_explicit(&e->xruns, 1, memory_order_relaxed); }
 
@@ -247,7 +359,13 @@ static void process(void *data) {
     Endpoint *e = data;
     struct pw_buffer *b = pw.stream_dequeue_buffer(e->stream);
     if (!b) { xrun(e); return; }
-    if (!buffers(e, b, e->input ? capture_time(e) : 0)) {
+    if (e->filtered_desktop) {
+        uint64_t fg = atomic_load_explicit(&e->flush_gen, memory_order_acquire);
+        if (fg != e->rt_flush_gen) { e->offset = 0; e->rt_flush_gen = fg; }
+    }
+    if (e->filtered_desktop && !atomic_load_explicit(&e->dg_safe, memory_order_acquire)) {
+        e->offset = 0;
+    } else if (!buffers(e, b, e->input ? capture_time(e) : 0)) {
         e->offset = 0;
         xrun(e);
     }
@@ -259,19 +377,32 @@ static void signal_error(Endpoint *e) {
     pw.thread_loop_signal(e->loop, false);
 }
 
+static void dg_reconcile(Endpoint *e);
+static bool dg_is_proxy(const DesktopGraph *dg, uint32_t proxy_id);
+
 static void state(void *data, enum pw_stream_state old, enum pw_stream_state current, const char *error) {
     (void)error;
     Endpoint *e = data;
     e->streaming = current == PW_STREAM_STATE_STREAMING;
+    e->paused = current == PW_STREAM_STATE_PAUSED;
     if (current == PW_STREAM_STATE_ERROR ||
-        (current == PW_STREAM_STATE_UNCONNECTED && old != PW_STREAM_STATE_UNCONNECTED))
+        (current == PW_STREAM_STATE_UNCONNECTED && old != PW_STREAM_STATE_UNCONNECTED)) {
         signal_error(e);
-    else pw.thread_loop_signal(e->loop, false);
+    } else {
+        if (e->filtered_desktop && (e->streaming || e->paused)) dg_reconcile(e);
+        pw.thread_loop_signal(e->loop, false);
+    }
 }
 
 static void core_error(void *data, uint32_t id, int seq, int res, const char *message) {
     (void)seq; (void)message;
-    if (id == PW_ID_CORE || res == -EPIPE || res == -ENODEV) signal_error(data);
+    Endpoint *e = data;
+    if (e->filtered_desktop) {
+        /* Benign removal race on vanished globals/proxies (matches Rust fatal_capture_error). */
+        if (res == -ENOENT) return;
+        if (id != PW_ID_CORE && dg_is_proxy(e->dg, id)) return;
+    }
+    if (id == PW_ID_CORE || res == -EPIPE || res == -ENODEV) signal_error(e);
 }
 
 static void done(void *data, uint32_t id, int seq) {
@@ -279,6 +410,12 @@ static void done(void *data, uint32_t id, int seq) {
     if (id == PW_ID_CORE && e->seq == seq) {
         e->synced = true;
         pw.thread_loop_signal(e->loop, false);
+    }
+    if (id == PW_ID_CORE && e->filtered_desktop && e->dg && e->dg->unlink_hold && e->dg->unlink_seq == seq) {
+        e->dg->unlink_hold = false;
+        /* Drop any block pushed concurrently as dg_safe flipped to false. */
+        atomic_fetch_add_explicit(&e->flush_gen, 1, memory_order_acq_rel);
+        dg_reconcile(e);
     }
 }
 
@@ -465,14 +602,876 @@ static bool plan_stream_layout(Endpoint *e, struct spa_audio_info_raw *info, boo
     return true;
 }
 
+static void dg_copy_str(char *dst, size_t cap, const char *src) {
+    if (!cap) return;
+    dst[0] = '\0';
+    if (!src) return;
+    size_t n = strnlen(src, cap - 1);
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+static void dg_retire_proxy(DesktopGraph *dg, uint32_t proxy_id) {
+    if (!dg || !proxy_id || proxy_id == PW_ID_ANY) return;
+    for (size_t i = 0; i < dg->n_retired; ++i)
+        if (dg->retired[i] == proxy_id) return;
+    if (dg->n_retired >= DG_MAX_RETIRED) return;
+    if (dg->n_retired == dg->cap_retired) {
+        size_t ncap = dg->cap_retired ? dg->cap_retired * 2 : 64;
+        if (ncap > DG_MAX_RETIRED) ncap = DG_MAX_RETIRED;
+        uint32_t *next = realloc(dg->retired, ncap * sizeof(*next));
+        if (!next) return;
+        dg->retired = next;
+        dg->cap_retired = ncap;
+    }
+    dg->retired[dg->n_retired++] = proxy_id;
+}
+
+static bool dg_is_proxy(const DesktopGraph *dg, uint32_t proxy_id) {
+    if (!dg || !proxy_id || proxy_id == PW_ID_ANY) return false;
+    for (size_t i = 0; i < dg->n_owned; ++i)
+        if (dg->owned[i]->proxy_id == proxy_id) return true;
+    for (size_t i = 0; i < dg->n_nodes; ++i)
+        if (dg->nodes[i]->proxy_id == proxy_id) return true;
+    for (size_t i = 0; i < dg->n_clients; ++i)
+        if (dg->clients[i]->proxy_id == proxy_id) return true;
+    for (size_t i = 0; i < dg->n_retired; ++i)
+        if (dg->retired[i] == proxy_id) return true;
+    return false;
+}
+
+static DgNode *dg_find_node(const DesktopGraph *dg, uint32_t id) {
+    for (size_t i = 0; i < dg->n_nodes; ++i)
+        if (dg->nodes[i]->id == id) return dg->nodes[i];
+    return NULL;
+}
+
+static DgClient *dg_find_client(const DesktopGraph *dg, uint32_t id) {
+    for (size_t i = 0; i < dg->n_clients; ++i)
+        if (dg->clients[i]->id == id) return dg->clients[i];
+    return NULL;
+}
+
+static const DgPort *dg_find_port(const DesktopGraph *dg, uint32_t id) {
+    for (size_t i = 0; i < dg->n_ports; ++i)
+        if (dg->ports[i].id == id) return &dg->ports[i];
+    return NULL;
+}
+
+static bool dg_node_is_own(const DgNode *n, const DgClient *c, uint32_t self_pid) {
+    if (n->has_instance) return n->own_instance;
+    if (c && c->has_instance) return c->own_instance;
+    uint32_t pid = n->pid ? n->pid : (c ? c->pid : 0);
+    return pid != 0 && pid == self_pid;
+}
+
+/* Full Node/Client identity check for app: enumeration and open (fail closed). */
+static bool dg_app_node_allowed(const DesktopGraph *dg, uint32_t node_id, uint32_t self_pid) {
+    if (!dg || dg->overflow) return false;
+    const DgNode *n = dg_find_node(dg, node_id);
+    if (!n || !n->informed) return false;
+    const DgClient *c = (n->client_id != PW_ID_ANY) ? dg_find_client(dg, n->client_id) : NULL;
+    if (n->client_id != PW_ID_ANY && (!c || !c->informed)) return false;
+    return !dg_node_is_own(n, c, self_pid);
+}
+
+static void dg_push_unique(uint32_t *stack, size_t *sp, const uint32_t *visited, size_t n_vis,
+                           uint32_t id, bool *pending) {
+    for (size_t i = 0; i < n_vis; ++i)
+        if (visited[i] == id) return;
+    for (size_t i = 0; i < *sp; ++i)
+        if (stack[i] == id) return;
+    if (*sp >= DG_WALK_STACK) { *pending = true; return; }
+    stack[(*sp)++] = id;
+}
+
+/* Walk routes AND paired loopback/filter-chain nodes (node.link-group and
+ * virtual node.group) upstream from `start`. Missing nodes, uninformed nodes
+ * or clients, registry overflow, and walk-bound truncation all return
+ * `pending = true` (unknown, never external). */
+static void dg_upstream_ownership(const DesktopGraph *dg, uint32_t start, uint32_t self_pid,
+                                  bool *out_own, bool *out_pending) {
+    if (!dg || dg->overflow) { *out_own = false; *out_pending = true; return; }
+    uint32_t visited[DG_WALK_VISITED];
+    uint32_t stack[DG_WALK_STACK];
+    size_t n_vis = 0, sp = 0;
+    bool pending = false;
+    stack[sp++] = start;
+    while (sp > 0) {
+        uint32_t id = stack[--sp];
+        bool seen = false;
+        for (size_t i = 0; i < n_vis; ++i) {
+            if (visited[i] == id) { seen = true; break; }
+        }
+        if (seen) continue;
+        if (n_vis >= DG_WALK_VISITED) { pending = true; continue; }
+        visited[n_vis++] = id;
+        const DgNode *n = dg_find_node(dg, id);
+        if (!n) {
+            pending = true;
+        } else {
+            const DgClient *c = (n->client_id != PW_ID_ANY) ? dg_find_client(dg, n->client_id) : NULL;
+            if (!n->informed || (n->client_id != PW_ID_ANY && (!c || !c->informed))) {
+                pending = true;
+            } else if (dg_node_is_own(n, c, self_pid)) {
+                *out_own = true;
+                *out_pending = false;
+                return;
+            }
+            /* Follow split loopback/filter-chain/remap-sink halves. */
+            if (n->informed && (n->link_group[0] || (n->is_virtual && n->group[0]))) {
+                for (size_t i = 0; i < dg->n_nodes; ++i) {
+                    const DgNode *m = dg->nodes[i];
+                    if (m->id == n->id) continue;
+                    if (!m->informed) { pending = true; continue; }
+                    bool same_lg = n->link_group[0] && !strcmp(m->link_group, n->link_group);
+                    bool same_vg = n->is_virtual && n->group[0] && m->is_virtual && !strcmp(m->group, n->group);
+                    if (same_lg || same_vg) {
+                        dg_push_unique(stack, &sp, visited, n_vis, m->id, &pending);
+                    }
+                }
+            }
+        }
+        for (size_t i = 0; i < dg->n_routes; ++i) {
+            if (dg->routes[i].in_node != id) continue;
+            dg_push_unique(stack, &sp, visited, n_vis, dg->routes[i].out_node, &pending);
+        }
+    }
+    *out_own = false;
+    *out_pending = pending;
+}
+
+static bool dg_sink_layout_ok(const DgPort *const *ports, size_t count) {
+    if (count == 0) return false;
+    bool standard = true;
+    for (size_t i = 0; i < count; ++i) {
+        const char *ch = ports[i]->channel;
+        if (strcmp(ch, "MONO") && strcmp(ch, "FL") && strcmp(ch, "FR")) { standard = false; break; }
+    }
+    if (standard) return true;
+    if (count > 2) return false;
+    for (size_t i = 0; i < count; ++i) {
+        const char *ch = ports[i]->channel;
+        if (strcmp(ch, "AUX0") && strcmp(ch, "AUX1")) return false;
+    }
+    return true;
+}
+
+static void dg_destroy_owned(DesktopGraph *dg, DgOwnedLink *ol) {
+    if (!ol) return;
+    if (ol->proxy) {
+        dg_retire_proxy(dg, ol->proxy_id);
+        if (ol->link_listening) spa_hook_remove(&ol->link_hook);
+        if (ol->listening) spa_hook_remove(&ol->hook);
+        pw.proxy_destroy(ol->proxy);
+    }
+    free(ol);
+}
+
+static void dg_drop_all_owned(DesktopGraph *dg) {
+    for (size_t i = 0; i < dg->n_owned; ++i) dg_destroy_owned(dg, dg->owned[i]);
+    dg->n_owned = 0;
+}
+
+static void dg_destroy(DesktopGraph *dg, struct pw_thread_loop *loop) {
+    if (!dg) return;
+    if (dg->retry_timer && loop) {
+        pw_loop_destroy_source(pw.thread_loop_get_loop(loop), dg->retry_timer);
+        dg->retry_timer = NULL;
+    }
+    dg_drop_all_owned(dg);
+    free(dg->owned);
+    for (size_t i = 0; i < dg->n_nodes; ++i) {
+        DgNode *n = dg->nodes[i];
+        if (n->proxy) {
+            if (n->listening) spa_hook_remove(&n->hook);
+            pw.proxy_destroy(n->proxy);
+        }
+        free(n);
+    }
+    free(dg->nodes);
+    for (size_t i = 0; i < dg->n_clients; ++i) {
+        DgClient *c = dg->clients[i];
+        if (c->proxy) {
+            if (c->listening) spa_hook_remove(&c->hook);
+            pw.proxy_destroy(c->proxy);
+        }
+        free(c);
+    }
+    free(dg->clients);
+    free(dg->ports);
+    free(dg->routes);
+    free(dg->fails);
+    free(dg->retired);
+    free(dg);
+}
+
+static void dg_timer_cb(void *data, uint64_t expirations) {
+    (void)expirations;
+    Endpoint *e = data;
+    if (e && e->filtered_desktop) dg_reconcile(e);
+}
+
+static void dg_schedule_retry_ms(Endpoint *e, uint64_t delay_ms) {
+    DesktopGraph *dg = e ? e->dg : NULL;
+    if (!dg || !e->loop || atomic_load(&e->broken)) return;
+    struct pw_loop *l = pw.thread_loop_get_loop(e->loop);
+    if (!l) return;
+    if (!dg->retry_timer) {
+        dg->retry_timer = pw_loop_add_timer(l, dg_timer_cb, e);
+        if (!dg->retry_timer) return;
+    }
+    if (delay_ms == 0) delay_ms = 1;
+    struct timespec val = {
+        .tv_sec = (time_t)(delay_ms / 1000u),
+        .tv_nsec = (long)((delay_ms % 1000u) * 1000000u),
+    };
+    pw_loop_update_timer(l, dg->retry_timer, &val, NULL, false);
+}
+
+static uint64_t dg_backoff_ns(uint32_t count) {
+    if (count <= 1) return 100000000ULL;
+    if (count == 2) return 200000000ULL;
+    if (count == 3) return 400000000ULL;
+    if (count == 4) return 800000000ULL;
+    return 2000000000ULL;
+}
+
+static DgLinkFail *dg_find_fail(DesktopGraph *dg, uint32_t on, uint32_t op, uint32_t in_n, uint32_t ip) {
+    for (size_t i = 0; i < dg->n_fails; ++i) {
+        DgLinkFail *f = &dg->fails[i];
+        if (f->out_node == on && f->out_port == op && f->in_node == in_n && f->in_port == ip) return f;
+    }
+    return NULL;
+}
+
+static uint64_t dg_note_fail(DesktopGraph *dg, uint32_t on, uint32_t op, uint32_t in_n, uint32_t ip, uint64_t now_ns) {
+    DgLinkFail *f = dg_find_fail(dg, on, op, in_n, ip);
+    if (!f) {
+        if (dg->n_fails >= DG_MAX_LINKS) return now_ns + 500000000ULL;
+        if (dg->n_fails == dg->cap_fails) {
+            size_t ncap = dg->cap_fails ? dg->cap_fails * 2 : 16;
+            if (ncap > DG_MAX_LINKS) ncap = DG_MAX_LINKS;
+            DgLinkFail *next = realloc(dg->fails, ncap * sizeof(*next));
+            if (!next) return now_ns + 500000000ULL;
+            dg->fails = next;
+            dg->cap_fails = ncap;
+        }
+        f = &dg->fails[dg->n_fails++];
+        *f = (DgLinkFail){ .out_node = on, .out_port = op, .in_node = in_n, .in_port = ip };
+    }
+    if (f->count < UINT32_MAX) ++f->count;
+    f->next_ns = now_ns + dg_backoff_ns(f->count);
+    return f->next_ns;
+}
+
+static void dg_clear_fail(DesktopGraph *dg, uint32_t on, uint32_t op, uint32_t in_n, uint32_t ip) {
+    for (size_t i = 0; i < dg->n_fails; ++i) {
+        DgLinkFail *f = &dg->fails[i];
+        if (f->out_node == on && f->out_port == op && f->in_node == in_n && f->in_port == ip) {
+            dg->fails[i] = dg->fails[--dg->n_fails];
+            return;
+        }
+    }
+}
+
+static void dg_link_error(void *data, int seq, int res, const char *message) {
+    (void)seq; (void)res; (void)message;
+    DgOwnedLink *ol = data;
+    ol->failed = true;
+    ol->negotiated = false;
+    dg_schedule_retry_ms(ol->owner, 10);
+}
+
+static void dg_link_removed(void *data) {
+    DgOwnedLink *ol = data;
+    ol->failed = true;
+    ol->negotiated = false;
+    dg_schedule_retry_ms(ol->owner, 10);
+}
+
+static const struct pw_proxy_events dg_link_proxy_events = {
+    .version = PW_VERSION_PROXY_EVENTS,
+    .removed = dg_link_removed,
+    .error = dg_link_error,
+};
+
+static void dg_link_info(void *data, const struct pw_link_info *info) {
+    DgOwnedLink *ol = data;
+    if (!info) return;
+    if (info->state == PW_LINK_STATE_ERROR) {
+        ol->failed = true;
+        ol->negotiated = false;
+        dg_schedule_retry_ms(ol->owner, 10);
+        return;
+    }
+    bool neg = (info->state == PW_LINK_STATE_PAUSED || info->state == PW_LINK_STATE_ACTIVE);
+    if (neg != ol->negotiated) {
+        ol->negotiated = neg;
+        dg_schedule_retry_ms(ol->owner, 1);
+    }
+}
+
+static const struct pw_link_events dg_link_events = {
+    .version = PW_VERSION_LINK_EVENTS,
+    .info = dg_link_info,
+};
+
+static void dg_invalidate(Endpoint *e, uint32_t warn_mask) {
+    DesktopGraph *dg = e->dg;
+    atomic_store_explicit(&e->dg_safe, false, memory_order_release);
+    if (dg->n_owned > 0) atomic_fetch_add_explicit(&e->flush_gen, 1, memory_order_acq_rel);
+    dg_drop_all_owned(dg);
+    dg->graph_ready = false;
+    e->filtered_ready = false;
+    atomic_store_explicit(&e->warnings, warn_mask, memory_order_relaxed);
+}
+
+static void dg_reconcile(Endpoint *e) {
+    DesktopGraph *dg = e->dg;
+    if (!e->filtered_desktop || !dg || dg->in_reconcile || !e->stream || !e->core || atomic_load(&e->broken)) return;
+    uint32_t cap_id = pw.stream_get_node_id(e->stream);
+    if (cap_id == PW_ID_ANY || cap_id == 0) return;
+    dg->in_reconcile = true;
+
+    if (dg->overflow) {
+        dg_invalidate(e, PW_WARN_GRAPH_OVERFLOW);
+        dg->in_reconcile = false;
+        if (!dg->started) signal_error(e);
+        return;
+    }
+
+    const DgNode *sink = NULL;
+    for (size_t i = 0; i < dg->n_nodes; ++i) {
+        const DgNode *n = dg->nodes[i];
+        if (!n->is_sink) continue;
+        if (e->target[0]) {
+            if (!strcmp(n->name, e->target) || (n->serial[0] && !strcmp(n->serial, e->target))) {
+                sink = n;
+                break;
+            }
+        } else if (e->default_sink[0] && !strcmp(n->name, e->default_sink)) {
+            sink = n;
+            break;
+        }
+    }
+    if (!sink) {
+        dg_invalidate(e, 0);
+        dg->in_reconcile = false;
+        return;
+    }
+
+    const DgPort *sink_ports[SPA_AUDIO_MAX_CHANNELS];
+    size_t n_sink_ports = 0;
+    const DgPort *cap_ports[8];
+    size_t n_cap_ports = 0;
+    for (size_t i = 0; i < dg->n_ports; ++i) {
+        const DgPort *p = &dg->ports[i];
+        if (!p->input || p->is_monitor) continue;
+        if (p->node_id == sink->id && n_sink_ports < SPA_AUDIO_MAX_CHANNELS)
+            sink_ports[n_sink_ports++] = p;
+        else if (p->node_id == cap_id && n_cap_ports < 8)
+            cap_ports[n_cap_ports++] = p;
+    }
+    /* Drop any stale links from a previous sink while the new sink is incomplete. */
+    if (n_sink_ports == 0 || !sink->n_input_known || n_sink_ports < sink->n_input_ports) {
+        dg_invalidate(e, 0);
+        dg->in_reconcile = false;
+        return;
+    }
+    if (!dg_sink_layout_ok(sink_ports, n_sink_ports)) {
+        dg->unsupported_sink = true;
+        dg_invalidate(e, PW_WARN_UNSUPPORTED_SINK);
+        dg->in_reconcile = false;
+        if (!dg->started) signal_error(e);
+        return;
+    }
+    dg->unsupported_sink = false;
+
+    uint32_t warn_mask = 0;
+    DgRoute desired[DG_MAX_LINKS];
+    size_t n_desired = 0;
+    bool all_informed = true;
+    uint32_t self_pid = (uint32_t)getpid();
+    for (size_t i = 0; i < dg->n_routes; ++i) {
+        const DgRoute *r = &dg->routes[i];
+        if (r->in_node != sink->id || r->out_node == cap_id) continue;
+        const DgNode *out_n = dg_find_node(dg, r->out_node);
+        if (!out_n) { all_informed = false; continue; }
+        bool own = false, pending = false;
+        dg_upstream_ownership(dg, r->out_node, self_pid, &own, &pending);
+        if (own) {
+            const DgClient *out_c = (out_n->client_id != PW_ID_ANY) ? dg_find_client(dg, out_n->client_id) : NULL;
+            if (!dg_node_is_own(out_n, out_c, self_pid)) warn_mask |= PW_WARN_SKIPPED_FILTER;
+            continue;
+        }
+        if (pending) { all_informed = false; continue; }
+        const DgPort *sp = dg_find_port(dg, r->in_port);
+        if (!sp) { all_informed = false; continue; }
+        for (size_t k = 0; k < n_cap_ports; ++k) {
+            const DgPort *cp = cap_ports[k];
+            bool matched = false;
+            if (!strcmp(sp->channel, "MONO")) matched = true;
+            else if (!strcmp(sp->channel, "AUX0")) matched = (n_sink_ports == 1 || !strcmp(cp->channel, "FL"));
+            else if (!strcmp(sp->channel, "AUX1")) matched = !strcmp(cp->channel, "FR");
+            else matched = !strcmp(sp->channel, cp->channel);
+            if (!matched) continue;
+            bool dup = false;
+            for (size_t d = 0; d < n_desired; ++d) {
+                if (desired[d].out_node == r->out_node && desired[d].out_port == r->out_port &&
+                    desired[d].in_node == cap_id && desired[d].in_port == cp->id) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                if (n_desired < DG_MAX_LINKS) {
+                    desired[n_desired++] = (DgRoute){
+                        .id = 0, .out_node = r->out_node, .out_port = r->out_port,
+                        .in_node = cap_id, .in_port = cp->id,
+                    };
+                } else {
+                    warn_mask |= PW_WARN_LINK_LOSS;
+                }
+            }
+        }
+    }
+
+    uint64_t now_ns = mono_ns();
+    uint64_t next_retry_ns = 0;
+    if (dg->unlink_hold && now_ns >= dg->unlink_deadline_ns) {
+        dg->unlink_hold = false;
+        atomic_fetch_add_explicit(&e->flush_gen, 1, memory_order_acq_rel);
+    }
+    bool dropped_unsafe = false;
+    /* Drop timed-out, failed, or no-longer-desired owned links. */
+    size_t keep = 0;
+    for (size_t i = 0; i < dg->n_owned; ++i) {
+        DgOwnedLink *ol = dg->owned[i];
+        if (!ol->failed && !ol->negotiated && now_ns > ol->created_ns &&
+            now_ns - ol->created_ns > 1500000000ULL) {
+            ol->failed = true;
+        }
+        bool in_desired = false;
+        for (size_t d = 0; d < n_desired; ++d) {
+            if (ol->out_node == desired[d].out_node && ol->out_port == desired[d].out_port &&
+                ol->in_node == desired[d].in_node && ol->in_port == desired[d].in_port) {
+                in_desired = true;
+                break;
+            }
+        }
+        if (in_desired && !ol->failed) {
+            if (ol->negotiated) dg_clear_fail(dg, ol->out_node, ol->out_port, ol->in_node, ol->in_port);
+            dg->owned[keep++] = ol;
+        } else {
+            if (in_desired && ol->failed) {
+                uint64_t due = dg_note_fail(dg, ol->out_node, ol->out_port, ol->in_node, ol->in_port, now_ns);
+                if (!next_retry_ns || due < next_retry_ns) next_retry_ns = due;
+            } else if (!in_desired) {
+                bool u_own = false, u_pend = false;
+                dg_upstream_ownership(dg, ol->out_node, self_pid, &u_own, &u_pend);
+                if (u_own || u_pend) dropped_unsafe = true;
+            }
+            dg_destroy_owned(dg, ol);
+        }
+    }
+    dg->n_owned = keep;
+    if (dropped_unsafe) {
+        /* Hold delivery and discard buffered blocks until the server confirms
+         * the link destruction (bounded by DG_UNLINK_HOLD_NS). */
+        atomic_store_explicit(&e->dg_safe, false, memory_order_release);
+        atomic_fetch_add_explicit(&e->flush_gen, 1, memory_order_acq_rel);
+        int seq = pw_core_sync(e->core, PW_ID_CORE, 0);
+        if (seq >= 0) {
+            dg->unlink_hold = true;
+            dg->unlink_seq = seq;
+            dg->unlink_deadline_ns = now_ns + DG_UNLINK_HOLD_NS;
+        }
+    }
+    if (dg->unlink_hold && (!next_retry_ns || dg->unlink_deadline_ns < next_retry_ns)) {
+        next_retry_ns = dg->unlink_deadline_ns;
+    }
+
+    /* Prune failure records for links no longer desired. */
+    size_t fkeep = 0;
+    for (size_t i = 0; i < dg->n_fails; ++i) {
+        const DgLinkFail *f = &dg->fails[i];
+        bool in_desired = false;
+        for (size_t d = 0; d < n_desired; ++d) {
+            if (f->out_node == desired[d].out_node && f->out_port == desired[d].out_port &&
+                f->in_node == desired[d].in_node && f->in_port == desired[d].in_port) {
+                in_desired = true;
+                break;
+            }
+        }
+        if (in_desired) dg->fails[fkeep++] = *f;
+    }
+    dg->n_fails = fkeep;
+
+    /* Create missing desired links with bounded backoff. */
+    bool all_negotiated = true;
+    for (size_t d = 0; d < n_desired; ++d) {
+        const DgOwnedLink *existing = NULL;
+        for (size_t i = 0; i < dg->n_owned; ++i) {
+            const DgOwnedLink *ol = dg->owned[i];
+            if (ol->out_node == desired[d].out_node && ol->out_port == desired[d].out_port &&
+                ol->in_node == desired[d].in_node && ol->in_port == desired[d].in_port) {
+                existing = ol;
+                break;
+            }
+        }
+        if (existing) {
+            if (!existing->negotiated) {
+                all_negotiated = false;
+                uint64_t due = now_ns + 200000000ULL;
+                if (!next_retry_ns || due < next_retry_ns) next_retry_ns = due;
+            }
+            continue;
+        }
+        all_negotiated = false;
+        DgLinkFail *fl = dg_find_fail(dg, desired[d].out_node, desired[d].out_port,
+                                      desired[d].in_node, desired[d].in_port);
+        if (fl && fl->count >= DG_LINK_WARN_AFTER) warn_mask |= PW_WARN_LINK_LOSS;
+        if (fl && now_ns < fl->next_ns) {
+            if (!next_retry_ns || fl->next_ns < next_retry_ns) next_retry_ns = fl->next_ns;
+            continue;
+        }
+        if (dg->n_owned >= DG_MAX_LINKS) { warn_mask |= PW_WARN_LINK_LOSS; continue; }
+        if (dg->n_owned == dg->cap_owned) {
+            size_t ncap = dg->cap_owned ? dg->cap_owned * 2 : 16;
+            if (ncap > DG_MAX_LINKS) ncap = DG_MAX_LINKS;
+            DgOwnedLink **next = realloc(dg->owned, ncap * sizeof(*next));
+            if (!next) {
+                uint64_t due = dg_note_fail(dg, desired[d].out_node, desired[d].out_port,
+                                            desired[d].in_node, desired[d].in_port, now_ns);
+                if (!next_retry_ns || due < next_retry_ns) next_retry_ns = due;
+                continue;
+            }
+            dg->owned = next;
+            dg->cap_owned = ncap;
+        }
+        char s_on[16], s_op[16], s_in[16], s_ip[16];
+        snprintf(s_on, sizeof(s_on), "%u", desired[d].out_node);
+        snprintf(s_op, sizeof(s_op), "%u", desired[d].out_port);
+        snprintf(s_in, sizeof(s_in), "%u", desired[d].in_node);
+        snprintf(s_ip, sizeof(s_ip), "%u", desired[d].in_port);
+        struct pw_properties *lp = pw.properties_new(
+            PW_KEY_LINK_OUTPUT_NODE, s_on,
+            PW_KEY_LINK_OUTPUT_PORT, s_op,
+            PW_KEY_LINK_INPUT_NODE, s_in,
+            PW_KEY_LINK_INPUT_PORT, s_ip,
+            PW_KEY_OBJECT_LINGER, "false",
+            PW_KEY_LINK_PASSIVE, "true",
+            NULL);
+        struct pw_proxy *proxy = lp ? pw_core_create_object(
+            e->core, "link-factory", PW_TYPE_INTERFACE_Link, PW_VERSION_LINK, &lp->dict, 0) : NULL;
+        if (lp) pw.properties_free(lp);
+        DgOwnedLink *ol = proxy ? calloc(1, sizeof(*ol)) : NULL;
+        if (!proxy || !ol) {
+            if (proxy) { dg_retire_proxy(dg, pw.proxy_get_id(proxy)); pw.proxy_destroy(proxy); }
+            free(ol);
+            uint64_t due = dg_note_fail(dg, desired[d].out_node, desired[d].out_port,
+                                        desired[d].in_node, desired[d].in_port, now_ns);
+            if (!next_retry_ns || due < next_retry_ns) next_retry_ns = due;
+            continue;
+        }
+        ol->out_node = desired[d].out_node;
+        ol->out_port = desired[d].out_port;
+        ol->in_node = desired[d].in_node;
+        ol->in_port = desired[d].in_port;
+        ol->created_ns = now_ns;
+        ol->proxy = proxy;
+        ol->proxy_id = pw.proxy_get_id(proxy);
+        ol->owner = e;
+        pw.proxy_add_listener(proxy, &ol->hook, &dg_link_proxy_events, ol);
+        ol->listening = true;
+        if (pw_link_add_listener((struct pw_link *)proxy, &ol->link_hook, &dg_link_events, ol) >= 0)
+            ol->link_listening = true;
+        dg->owned[dg->n_owned++] = ol;
+        uint64_t due = now_ns + 200000000ULL;
+        if (!next_retry_ns || due < next_retry_ns) next_retry_ns = due;
+    }
+
+    if (next_retry_ns) {
+        uint64_t delay_ms = next_retry_ns > now_ns ? (next_retry_ns - now_ns + 999999ULL) / 1000000ULL : 1u;
+        dg_schedule_retry_ms(e, delay_ms);
+    }
+
+    atomic_store_explicit(&e->warnings, warn_mask, memory_order_relaxed);
+    atomic_store_explicit(&e->dg_safe, !dg->unlink_hold, memory_order_release);
+    dg->graph_ready = (n_cap_ports == 2 && all_informed && all_negotiated);
+    if (dg->graph_ready && (e->streaming || e->paused)) {
+        e->filtered_ready = true;
+        pw.thread_loop_signal(e->loop, false);
+    }
+    dg->in_reconcile = false;
+}
+
+static void dg_apply_node_props(DgNode *n, const struct spa_dict *props) {
+    if (!props) return;
+    const char *inst = spa_dict_lookup(props, "isocast.instance");
+    if (inst && *inst) {
+        n->has_instance = true;
+        n->own_instance = strcmp(inst, pw_instance_id()) == 0;
+    }
+    uint32_t pid = number(spa_dict_lookup(props, PW_KEY_APP_PROCESS_ID), 0, UINT32_MAX);
+    if (pid) n->pid = pid;
+    const char *cid_s = spa_dict_lookup(props, PW_KEY_CLIENT_ID);
+    if (cid_s && *cid_s) {
+        uint32_t cid = parse_port_id(cid_s);
+        if (cid != UINT32_MAX) n->client_id = cid;
+    }
+    const char *name = spa_dict_lookup(props, PW_KEY_NODE_NAME);
+    if (name && *name) dg_copy_str(n->name, sizeof(n->name), name);
+    const char *serial = spa_dict_lookup(props, PW_KEY_OBJECT_SERIAL);
+    if (serial && *serial) dg_copy_str(n->serial, sizeof(n->serial), serial);
+    const char *lg = spa_dict_lookup(props, PW_KEY_NODE_LINK_GROUP);
+    if (lg && *lg) dg_copy_str(n->link_group, sizeof(n->link_group), lg);
+    const char *grp = spa_dict_lookup(props, PW_KEY_NODE_GROUP);
+    if (grp && *grp) dg_copy_str(n->group, sizeof(n->group), grp);
+    const char *virt = spa_dict_lookup(props, "node.virtual");
+    if (virt && !strcmp(virt, "true")) n->is_virtual = true;
+    const char *cls = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
+    if (cls && !strcmp(cls, "Audio/Sink")) n->is_sink = true;
+}
+
+static void dg_node_info(void *data, const struct pw_node_info *info) {
+    DgNode *n = data;
+    if (!info) return;
+    n->n_input_ports = info->n_input_ports;
+    n->n_input_known = true;
+    if (info->props) dg_apply_node_props(n, info->props);
+    n->informed = true;
+    if (n->owner->filtered_desktop) dg_reconcile(n->owner);
+}
+
+static const struct pw_node_events dg_node_events = {
+    .version = PW_VERSION_NODE_EVENTS, .info = dg_node_info,
+};
+
+static void dg_client_info(void *data, const struct pw_client_info *info) {
+    DgClient *c = data;
+    if (!info) return;
+    if (info->props) {
+        const char *inst = spa_dict_lookup(info->props, "isocast.instance");
+        if (inst && *inst) {
+            c->has_instance = true;
+            c->own_instance = strcmp(inst, pw_instance_id()) == 0;
+        }
+        uint32_t pid = number(spa_dict_lookup(info->props, PW_KEY_APP_PROCESS_ID), 0, UINT32_MAX);
+        if (pid) c->pid = pid;
+    }
+    c->informed = true;
+    if (c->owner->filtered_desktop) dg_reconcile(c->owner);
+}
+
+static const struct pw_client_events dg_client_events = {
+    .version = PW_VERSION_CLIENT_EVENTS, .info = dg_client_info,
+};
+
+static void dg_mark_overflow(Endpoint *e) {
+    if (!e->dg) return;
+    e->dg->overflow = true;
+    if (e->filtered_desktop) dg_reconcile(e);
+}
+
+static void dg_add_client(Endpoint *e, uint32_t id, const struct spa_dict *props) {
+    DesktopGraph *dg = e->dg;
+    if (!dg || dg_find_client(dg, id)) return;
+    if (dg->n_clients >= DG_MAX_CLIENTS) { dg_mark_overflow(e); return; }
+    if (dg->n_clients == dg->cap_clients) {
+        size_t ncap = dg->cap_clients ? dg->cap_clients * 2 : 32;
+        if (ncap > DG_MAX_CLIENTS) ncap = DG_MAX_CLIENTS;
+        DgClient **next = realloc(dg->clients, ncap * sizeof(*next));
+        if (!next) { dg_mark_overflow(e); return; }
+        dg->clients = next;
+        dg->cap_clients = ncap;
+    }
+    DgClient *c = calloc(1, sizeof(*c));
+    if (!c) { dg_mark_overflow(e); return; }
+    c->id = id;
+    c->owner = e;
+    if (props) {
+        const char *inst = spa_dict_lookup(props, "isocast.instance");
+        if (inst && *inst) { c->has_instance = true; c->own_instance = strcmp(inst, pw_instance_id()) == 0; }
+        c->pid = number(spa_dict_lookup(props, PW_KEY_APP_PROCESS_ID), 0, UINT32_MAX);
+    }
+    struct pw_client *bound = pw_registry_bind(e->registry, id, PW_TYPE_INTERFACE_Client, PW_VERSION_CLIENT, 0);
+    if (!bound) { free(c); dg_mark_overflow(e); return; }
+    c->proxy = (struct pw_proxy *)bound;
+    c->proxy_id = pw.proxy_get_id(c->proxy);
+    if (pw_client_add_listener(bound, &c->hook, &dg_client_events, c) >= 0) c->listening = true;
+    else { dg_retire_proxy(dg, c->proxy_id); pw.proxy_destroy(c->proxy); free(c); dg_mark_overflow(e); return; }
+    dg->clients[dg->n_clients++] = c;
+}
+
+static void dg_add_node(Endpoint *e, uint32_t id, const struct spa_dict *props) {
+    DesktopGraph *dg = e->dg;
+    if (!dg || dg_find_node(dg, id)) return;
+    if (dg->n_nodes >= DG_MAX_NODES) { dg_mark_overflow(e); return; }
+    if (dg->n_nodes == dg->cap_nodes) {
+        size_t ncap = dg->cap_nodes ? dg->cap_nodes * 2 : 32;
+        if (ncap > DG_MAX_NODES) ncap = DG_MAX_NODES;
+        DgNode **next = realloc(dg->nodes, ncap * sizeof(*next));
+        if (!next) { dg_mark_overflow(e); return; }
+        dg->nodes = next;
+        dg->cap_nodes = ncap;
+    }
+    DgNode *n = calloc(1, sizeof(*n));
+    if (!n) { dg_mark_overflow(e); return; }
+    n->id = id;
+    n->client_id = PW_ID_ANY;
+    n->owner = e;
+    dg_apply_node_props(n, props);
+    struct pw_node *bound = pw_registry_bind(e->registry, id, PW_TYPE_INTERFACE_Node, PW_VERSION_NODE, 0);
+    if (!bound) { free(n); dg_mark_overflow(e); return; }
+    n->proxy = (struct pw_proxy *)bound;
+    n->proxy_id = pw.proxy_get_id(n->proxy);
+    if (pw_node_add_listener(bound, &n->hook, &dg_node_events, n) >= 0) n->listening = true;
+    else { dg_retire_proxy(dg, n->proxy_id); pw.proxy_destroy(n->proxy); free(n); dg_mark_overflow(e); return; }
+    dg->nodes[dg->n_nodes++] = n;
+}
+
+static void dg_global(Endpoint *e, uint32_t id, const char *type, const struct spa_dict *props) {
+    DesktopGraph *dg = e->dg;
+    if (!dg) return;
+    if (!strcmp(type, PW_TYPE_INTERFACE_Client)) {
+        dg_add_client(e, id, props);
+        return;
+    }
+    if (!strcmp(type, PW_TYPE_INTERFACE_Node)) {
+        dg_add_node(e, id, props);
+        dg_reconcile(e);
+        return;
+    }
+    if (!strcmp(type, PW_TYPE_INTERFACE_Port)) {
+        if (!props || !is_audio_dsp(spa_dict_lookup(props, PW_KEY_FORMAT_DSP))) return;
+        uint32_t nid = number(spa_dict_lookup(props, PW_KEY_NODE_ID), 0, UINT32_MAX);
+        const char *dir = spa_dict_lookup(props, PW_KEY_PORT_DIRECTION);
+        if (!nid || !dir) return;
+        if (dg->n_ports >= DG_MAX_PORTS) { dg_mark_overflow(e); return; }
+        if (dg->n_ports == dg->cap_ports) {
+            size_t ncap = dg->cap_ports ? dg->cap_ports * 2 : 64;
+            if (ncap > DG_MAX_PORTS) ncap = DG_MAX_PORTS;
+            DgPort *next = realloc(dg->ports, ncap * sizeof(*next));
+            if (!next) { dg_mark_overflow(e); return; }
+            dg->ports = next;
+            dg->cap_ports = ncap;
+        }
+        const char *mon = spa_dict_lookup(props, PW_KEY_PORT_MONITOR);
+        DgPort p = {
+            .id = id, .node_id = nid,
+            .input = !strcmp(dir, "in"),
+            .is_monitor = mon && !strcmp(mon, "true"),
+        };
+        dg_copy_str(p.channel, sizeof(p.channel), spa_dict_lookup(props, PW_KEY_AUDIO_CHANNEL));
+        dg->ports[dg->n_ports++] = p;
+        dg_reconcile(e);
+        return;
+    }
+    if (!strcmp(type, PW_TYPE_INTERFACE_Link)) {
+        if (!props) return;
+        uint32_t on = number(spa_dict_lookup(props, PW_KEY_LINK_OUTPUT_NODE), 0, UINT32_MAX);
+        uint32_t op = number(spa_dict_lookup(props, PW_KEY_LINK_OUTPUT_PORT), 0, UINT32_MAX);
+        uint32_t in_n = number(spa_dict_lookup(props, PW_KEY_LINK_INPUT_NODE), 0, UINT32_MAX);
+        uint32_t ip = number(spa_dict_lookup(props, PW_KEY_LINK_INPUT_PORT), 0, UINT32_MAX);
+        if (!on || !op || !in_n || !ip) return;
+        if (dg->n_routes >= DG_MAX_ROUTES) { dg_mark_overflow(e); return; }
+        if (dg->n_routes == dg->cap_routes) {
+            size_t ncap = dg->cap_routes ? dg->cap_routes * 2 : 64;
+            if (ncap > DG_MAX_ROUTES) ncap = DG_MAX_ROUTES;
+            DgRoute *next = realloc(dg->routes, ncap * sizeof(*next));
+            if (!next) { dg_mark_overflow(e); return; }
+            dg->routes = next;
+            dg->cap_routes = ncap;
+        }
+        dg->routes[dg->n_routes++] = (DgRoute){ .id = id, .out_node = on, .out_port = op, .in_node = in_n, .in_port = ip };
+        dg_reconcile(e);
+    }
+}
+
+static void dg_removed(Endpoint *e, uint32_t id) {
+    DesktopGraph *dg = e->dg;
+    if (!dg) return;
+    bool changed = false;
+    if (dg->metadata_id == id && e->metadata) {
+        if (e->metadata_listening) { spa_hook_remove(&e->metadata_hook); e->metadata_listening = false; }
+        pw.proxy_destroy((struct pw_proxy *)e->metadata);
+        e->metadata = NULL;
+        dg->metadata_id = 0;
+        changed = true;
+    }
+    for (size_t i = 0; i < dg->n_nodes; ++i) {
+        if (dg->nodes[i]->id == id) {
+            DgNode *n = dg->nodes[i];
+            if (n->proxy) {
+                dg_retire_proxy(dg, n->proxy_id);
+                if (n->listening) spa_hook_remove(&n->hook);
+                pw.proxy_destroy(n->proxy);
+            }
+            free(n);
+            dg->nodes[i] = dg->nodes[--dg->n_nodes];
+            changed = true;
+            break;
+        }
+    }
+    for (size_t i = 0; i < dg->n_clients; ++i) {
+        if (dg->clients[i]->id == id) {
+            DgClient *c = dg->clients[i];
+            if (c->proxy) {
+                dg_retire_proxy(dg, c->proxy_id);
+                if (c->listening) spa_hook_remove(&c->hook);
+                pw.proxy_destroy(c->proxy);
+            }
+            free(c);
+            dg->clients[i] = dg->clients[--dg->n_clients];
+            changed = true;
+            break;
+        }
+    }
+    for (size_t i = 0; i < dg->n_ports; ++i) {
+        if (dg->ports[i].id == id) {
+            dg->ports[i] = dg->ports[--dg->n_ports];
+            changed = true;
+            break;
+        }
+    }
+    for (size_t i = 0; i < dg->n_routes; ++i) {
+        if (dg->routes[i].id == id) {
+            dg->routes[i] = dg->routes[--dg->n_routes];
+            changed = true;
+            break;
+        }
+    }
+    if (changed && e->filtered_desktop) dg_reconcile(e);
+}
+
+static void filter_own_app_rows(Endpoint *e) {
+    if (!e->dg || !e->rows || !e->row_nodes || !e->row_kinds || e->count > e->cap) return;
+    uint32_t self_pid = (uint32_t)getpid();
+    size_t keep = 0;
+    for (size_t i = 0; i < e->count; ++i) {
+        if (e->row_kinds[i] == RK_APP && !dg_app_node_allowed(e->dg, e->row_nodes[i], self_pid)) continue;
+        if (keep != i) {
+            e->rows[keep] = e->rows[i];
+            e->row_nodes[keep] = e->row_nodes[i];
+            e->row_kinds[keep] = e->row_kinds[i];
+            if (e->row_names) memcpy(e->row_names + keep * 512, e->row_names + i * 512, 512);
+        }
+        ++keep;
+    }
+    e->count = keep;
+}
+
 static int metadata_property(void *data, uint32_t subject, const char *key,
                              const char *type, const char *value) {
     (void)type;
     Endpoint *e = data;
-    if (subject != 0 || e->scan_done) return 0;
+    if (subject != 0 || (e->scan_done && !e->filtered_desktop)) return 0;
     if (!key) {
         e->default_source[0] = '\0';
         e->default_sink[0] = '\0';
+        if (e->filtered_desktop) dg_reconcile(e);
         return 0;
     }
     char *dst = NULL;
@@ -494,6 +1493,7 @@ static int metadata_property(void *data, uint32_t subject, const char *key,
             pw.properties_free(p);
         }
     }
+    if (e->filtered_desktop) dg_reconcile(e);
     return 0;
 }
 
@@ -549,17 +1549,26 @@ static void global(void *data, uint32_t id, uint32_t permissions, const char *ty
                    uint32_t version, const struct spa_dict *props) {
     (void)permissions; (void)version;
     Endpoint *e = data;
-    if (!props || e->scan_done) return;
     if (!strcmp(type, PW_TYPE_INTERFACE_Metadata)) {
-        if (!e->want_defaults || e->metadata) return;
+        if (!props || (!e->filtered_desktop && e->scan_done) || !e->want_defaults || e->metadata) return;
         const char *mname = spa_dict_lookup(props, PW_KEY_METADATA_NAME);
         if (!mname || strcmp(mname, "default")) return;
         e->metadata = pw_registry_bind(e->registry, id, type, PW_VERSION_METADATA, 0);
         if (e->metadata && pw_metadata_add_listener(e->metadata, &e->metadata_hook, &metadata_events, e) >= 0) {
             e->metadata_listening = true;
+            if (e->dg) e->dg->metadata_id = id;
         }
         return;
     }
+    if (e->filtered_desktop) {
+        dg_global(e, id, type, props);
+        return;
+    }
+    if (e->want_app_id && !e->scan_done && !strcmp(type, PW_TYPE_INTERFACE_Client)) {
+        dg_add_client(e, id, props);
+        return;
+    }
+    if (!props || e->scan_done) return;
     if (!strcmp(type, PW_TYPE_INTERFACE_Port)) {
         if (!e->want_ports) return;
         if (!is_audio_dsp(spa_dict_lookup(props, PW_KEY_FORMAT_DSP))) return;
@@ -594,11 +1603,15 @@ static void global(void *data, uint32_t id, uint32_t permissions, const char *ty
     else if (!strcmp(cls, "Audio/Sink")) {
         describe(e, id, props, "sink:");
         describe(e, id, props, "monitor:");
-    } else if (!strcmp(cls, "Stream/Output/Audio")) describe(e, id, props, "app:");
+    } else if (!strcmp(cls, "Stream/Output/Audio")) {
+        if (e->want_app_id) dg_add_node(e, id, props);
+        describe(e, id, props, "app:");
+    }
 }
 
 static void removed(void *data, uint32_t id) {
     Endpoint *e = data;
+    if (e->filtered_desktop) { dg_removed(e, id); return; }
     if (e->kind && id == e->target_id) signal_error(e);
 }
 
@@ -648,6 +1661,7 @@ static bool connect_graph(Endpoint *e) {
 
 static void destroy(Endpoint *e) {
     if (e->started) pw.thread_loop_stop(e->loop);
+    if (e->dg) { dg_destroy(e->dg, e->loop); e->dg = NULL; }
     if (e->stream) {
         pw.stream_disconnect(e->stream);
         pw.stream_destroy(e->stream);
@@ -675,20 +1689,26 @@ uint64_t blood_pw_list(Device *rows, size_t capacity) {
     if (e->cap > 0) {
         e->want_ports = true;
         e->want_defaults = true;
+        e->want_app_id = true;
+        e->dg = calloc(1, sizeof(*e->dg));
         e->row_nodes = calloc(e->cap, sizeof(*e->row_nodes));
         e->row_kinds = calloc(e->cap, sizeof(*e->row_kinds));
         e->row_names = calloc(e->cap, 512);
-        if (!e->row_nodes || !e->row_kinds || !e->row_names) { destroy(e); return 0; }
+        if (!e->dg || !e->row_nodes || !e->row_kinds || !e->row_names) { destroy(e); return 0; }
     }
     size_t n = 0;
     if (connect_graph(e)) {
         pw.thread_loop_lock(e->loop);
         /* First barrier discovers globals (including the "default" metadata
-         * object); second barrier flushes its initial property events. */
-        if (await_state(e, &e->synced) && (!e->metadata_listening || sync_roundtrip(e))) {
-            e->scan_done = true;
-            apply_port_counts(e);
-            n = e->count;
+         * object and app Node/Client binds); second flushes initial info events. */
+        if (await_state(e, &e->synced)) {
+            bool need_sync = e->metadata_listening || (e->dg && (e->dg->n_nodes > 0 || e->dg->n_clients > 0));
+            if (!need_sync || sync_roundtrip(e)) {
+                e->scan_done = true;
+                apply_port_counts(e);
+                filter_own_app_rows(e);
+                n = e->count;
+            }
         }
         e->scan_done = true;
         e->cap = 0;
@@ -701,6 +1721,15 @@ uint64_t blood_pw_list(Device *rows, size_t capacity) {
 static bool route(Endpoint *e, const uint8_t *uid, size_t n) {
     if (!n) return true;
     if (!uid || n >= sizeof(e->target) || memchr(uid, 0, n)) return false;
+    static const char excl_prefix[] = "desktop-exclude-own:";
+    size_t excl_len = sizeof(excl_prefix) - 1;
+    if (n >= excl_len && !memcmp(excl_prefix, uid, excl_len)) {
+        if (!e->input) return false;
+        e->filtered_desktop = true;
+        e->kind = excl_prefix;
+        if (n > excl_len) memcpy(e->target, uid + excl_len, n - excl_len);
+        return true;
+    }
     const char *kinds[] = { "source:", "monitor:", "app:", "sink:" };
     for (unsigned i = 0; i < 4; ++i) {
         size_t len = strlen(kinds[i]);
@@ -714,7 +1743,12 @@ static bool route(Endpoint *e, const uint8_t *uid, size_t n) {
 }
 
 static bool link_stream(Endpoint *e) {
-    if (!await_state(e, &e->synced) || (e->kind && e->target_id == PW_ID_ANY)) return false;
+    if (!await_state(e, &e->synced)) return false;
+    if (!e->filtered_desktop && e->kind && e->target_id == PW_ID_ANY) return false;
+    if (!e->filtered_desktop && e->kind && !strcmp(e->kind, "app:")) {
+        if (!sync_roundtrip(e) || !dg_app_node_allowed(e->dg, e->target_id, (uint32_t)getpid())) return false;
+    }
+    if (e->filtered_desktop && (!e->stereo || e->first != 0 || e->second != 1)) return false;
     e->scan_done = true;
     apply_port_counts(e);
     free(e->port_counts);
@@ -726,9 +1760,21 @@ static bool link_stream(Endpoint *e) {
     struct pw_properties *props = pw.properties_new(
         PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CATEGORY, e->input ? "Capture" : "Playback",
         PW_KEY_MEDIA_ROLE, "Production", PW_KEY_NODE_LATENCY, "128/48000",
-        PW_KEY_NODE_NAME, e->input ? "blood.capture" : "blood.render", NULL);
+        PW_KEY_NODE_NAME, e->input ? "isocast.capture" : "isocast.monitor", NULL);
     if (!props) return false;
-    if (e->kind && (pw.properties_set(props, PW_KEY_TARGET_OBJECT, e->target) < 0 ||
+    if (!e->input && pw.properties_set(props, "isocast.instance", pw_instance_id()) < 0) {
+        pw.properties_free(props);
+        return false;
+    }
+    if (e->filtered_desktop) {
+        if (pw.properties_set(props, "node.autoconnect", "false") < 0 ||
+            pw.properties_set(props, "node.passive", "true") < 0 ||
+            pw.properties_set(props, "node.always-process", "true") < 0 ||
+            pw.properties_set(props, "stream.dont-remix", "true") < 0) {
+            pw.properties_free(props);
+            return false;
+        }
+    } else if (e->kind && (pw.properties_set(props, PW_KEY_TARGET_OBJECT, e->target) < 0 ||
                     pw.properties_set(props, "node.dont-fallback", "true") < 0 ||
                     (dont_remix && pw.properties_set(props, "stream.dont-remix", "true") < 0) ||
                     (!strcmp(e->kind, "monitor:") &&
@@ -745,11 +1791,20 @@ static bool link_stream(Endpoint *e) {
     params[0] = spa_format_audio_raw_build(&builder, SPA_PARAM_EnumFormat, &info);
     info.format = SPA_AUDIO_FORMAT_F32;
     params[1] = spa_format_audio_raw_build(&builder, SPA_PARAM_EnumFormat, &info);
-    enum pw_stream_flags flags = PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS |
-                                 PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_DONT_RECONNECT;
+    enum pw_stream_flags flags = PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS;
+    if (!e->filtered_desktop) flags |= PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_DONT_RECONNECT;
     if (!params[0] || !params[1] ||
         pw.stream_connect(e->stream, e->input ? PW_DIRECTION_INPUT : PW_DIRECTION_OUTPUT,
                           PW_ID_ANY, flags, params, 2) < 0) return false;
+    if (e->filtered_desktop) {
+        /* Clear any pre-stream retired IDs so the stream's own proxy ID can never match. */
+        if (e->dg) e->dg->n_retired = 0;
+        if (!sync_roundtrip(e)) return false;
+        dg_reconcile(e);
+        if (!await_state(e, &e->filtered_ready)) return false;
+        if (e->dg) e->dg->started = true;
+        return true;
+    }
     return await_state(e, &e->streaming);
 }
 
@@ -774,6 +1829,16 @@ uint64_t blood_pw_open(const uint8_t *uid, size_t n, uint32_t first, uint32_t se
     e->channels = max_ch + 1;
     if (!route(e, uid, n)) { destroy(e); return 0; }
     e->want_ports = e->input && e->kind && !strcmp(e->kind, "source:");
+    atomic_init(&e->dg_safe, !e->filtered_desktop);
+    if (e->filtered_desktop) {
+        e->want_defaults = true;
+        e->dg = calloc(1, sizeof(*e->dg));
+        if (!e->dg) { destroy(e); return 0; }
+    } else if (e->input && e->kind && !strcmp(e->kind, "app:")) {
+        e->want_app_id = true;
+        e->dg = calloc(1, sizeof(*e->dg));
+        if (!e->dg) { destroy(e); return 0; }
+    }
     if (!connect_graph(e)) { destroy(e); return 0; }
     pw.thread_loop_lock(e->loop);
     bool linked = link_stream(e);
@@ -806,7 +1871,24 @@ int32_t blood_pw_read(uint64_t h, float *dst, size_t n, int64_t *pts) {
     if (pthread_mutex_trylock(&control)) return 0;
     Endpoint *e = lookup(h);
     Block b;
-    int rc = !e || !e->input ? STALE : atomic_load(&e->broken) ? DEVICE : (int)pop(&e->ring, &b);
+    int rc = 0;
+    if (!e || !e->input) {
+        rc = STALE;
+    } else if (atomic_load(&e->broken)) {
+        rc = DEVICE;
+    } else {
+        bool held = false;
+        if (e->filtered_desktop) {
+            uint64_t fg = atomic_load_explicit(&e->flush_gen, memory_order_acquire);
+            bool safe = atomic_load_explicit(&e->dg_safe, memory_order_acquire);
+            if (fg != e->read_flush_gen || !safe) {
+                while (pop(&e->ring, &b)) {}
+                e->read_flush_gen = fg;
+                held = !safe;
+            }
+        }
+        rc = held ? 0 : (int)pop(&e->ring, &b);
+    }
     pthread_mutex_unlock(&control);
     if (rc == 1) { memcpy(dst, b.pcm, sizeof(b.pcm)); *pts = b.pts; }
     return rc;
@@ -826,7 +1908,7 @@ int32_t blood_pw_write(uint64_t h, const float *src, size_t n) {
     return rc;
 }
 
-int32_t blood_pw_stats(uint64_t h, uint64_t *xruns, uint64_t *frames, uint32_t *rate, bool *hfp) {
+int32_t blood_pw_stats(uint64_t h, uint64_t *xruns, uint64_t *frames, uint32_t *rate, bool *hfp, uint32_t *warnings) {
     pthread_mutex_lock(&control);
     Endpoint *e = lookup(h);
     int rc = !e ? STALE : atomic_load(&e->broken) ? DEVICE : 1;
@@ -835,6 +1917,7 @@ int32_t blood_pw_stats(uint64_t h, uint64_t *xruns, uint64_t *frames, uint32_t *
         *frames = atomic_load_explicit(&e->frames, memory_order_relaxed);
         *rate = RATE;
         *hfp = false;
+        *warnings = atomic_load_explicit(&e->warnings, memory_order_relaxed);
     }
     pthread_mutex_unlock(&control);
     return rc;
@@ -977,8 +2060,97 @@ static bool check_buffers(void) {
     return true;
 }
 
+static bool check_desktop_graph_policy(void) {
+    /* Sink layout policy: MONO, FL/FR, AUX0, AUX0/AUX1 accepted; 5.1 and 3-ch AUX rejected. */
+    DgPort p_mono = { .channel = "MONO" }, p_fl = { .channel = "FL" }, p_fr = { .channel = "FR" };
+    DgPort p_fc = { .channel = "FC" }, p_a0 = { .channel = "AUX0" }, p_a1 = { .channel = "AUX1" }, p_a2 = { .channel = "AUX2" };
+    const DgPort *l_mono[] = { &p_mono };
+    const DgPort *l_st[] = { &p_fl, &p_fr };
+    const DgPort *l_a1[] = { &p_a0 };
+    const DgPort *l_a2[] = { &p_a0, &p_a1 };
+    const DgPort *l_a3[] = { &p_a0, &p_a1, &p_a2 };
+    const DgPort *l_sur[] = { &p_fl, &p_fr, &p_fc };
+    if (!dg_sink_layout_ok(l_mono, 1) || !dg_sink_layout_ok(l_st, 2) ||
+        !dg_sink_layout_ok(l_a1, 1) || !dg_sink_layout_ok(l_a2, 2)) return false;
+    if (dg_sink_layout_ok(NULL, 0) || dg_sink_layout_ok(l_a3, 3) || dg_sink_layout_ok(l_sur, 3)) return false;
+
+    /* Upstream ownership: instance tag beats PID, filter chain propagates own,
+     * uninformed node/client stays pending (fail closed), cycles terminate. */
+    DgNode n_own_inst = { .id = 1, .client_id = PW_ID_ANY, .informed = true, .has_instance = true, .own_instance = true, .pid = 999 };
+    DgNode n_other_inst = { .id = 2, .client_id = PW_ID_ANY, .informed = true, .has_instance = true, .own_instance = false, .pid = 42 };
+    DgNode n_own_pid = { .id = 3, .client_id = PW_ID_ANY, .informed = true, .pid = 42 };
+    DgNode n_filter = { .id = 4, .client_id = PW_ID_ANY, .informed = true, .pid = 77 };
+    DgNode n_ext = { .id = 5, .client_id = 10, .informed = true, .pid = 88 };
+    DgNode n_uninf = { .id = 6, .client_id = PW_ID_ANY, .informed = false };
+    DgNode n_cyc_a = { .id = 7, .client_id = PW_ID_ANY, .informed = true, .pid = 88 };
+    DgNode n_cyc_b = { .id = 8, .client_id = PW_ID_ANY, .informed = true, .pid = 89 };
+    DgNode *nodes[] = { &n_own_inst, &n_other_inst, &n_own_pid, &n_filter, &n_ext, &n_uninf, &n_cyc_a, &n_cyc_b };
+    DgClient c_uninf = { .id = 10, .informed = false, .pid = 88 };
+    DgClient *clients[] = { &c_uninf };
+    DgRoute routes[] = {
+        { .id = 100, .out_node = 1, .out_port = 1, .in_node = 4, .in_port = 1 },
+        { .id = 101, .out_node = 7, .out_port = 1, .in_node = 8, .in_port = 1 },
+        { .id = 102, .out_node = 8, .out_port = 1, .in_node = 7, .in_port = 1 },
+    };
+    DesktopGraph dg = {
+        .nodes = nodes, .n_nodes = 8,
+        .clients = clients, .n_clients = 1,
+        .routes = routes, .n_routes = 3,
+    };
+    bool own = false, pend = false;
+    dg_upstream_ownership(&dg, 1, 42, &own, &pend); if (!own || pend) return false;
+    dg_upstream_ownership(&dg, 2, 42, &own, &pend); if (own || pend) return false;
+    dg_upstream_ownership(&dg, 3, 42, &own, &pend); if (!own || pend) return false;
+    dg_upstream_ownership(&dg, 4, 42, &own, &pend); if (!own || pend) return false;
+    dg_upstream_ownership(&dg, 5, 42, &own, &pend); if (own || !pend) return false;
+    c_uninf.informed = true;
+    dg_upstream_ownership(&dg, 5, 42, &own, &pend); if (own || pend) return false;
+    dg_upstream_ownership(&dg, 6, 42, &own, &pend); if (own || !pend) return false;
+    dg_upstream_ownership(&dg, 7, 42, &own, &pend); if (own || pend) return false;
+
+    /* Split loopback/filter-chain pairing via node.link-group (no explicit link between halves). */
+    DgNode n_lb_in = { .id = 20, .client_id = PW_ID_ANY, .informed = true, .is_virtual = true, .pid = 77, .link_group = "loopback-1" };
+    DgNode n_lb_out = { .id = 21, .client_id = PW_ID_ANY, .informed = true, .is_virtual = true, .pid = 77, .link_group = "loopback-1" };
+    DgNode n_vg_in = { .id = 22, .client_id = PW_ID_ANY, .informed = true, .is_virtual = true, .pid = 77, .group = "fc-1" };
+    DgNode n_vg_out = { .id = 23, .client_id = PW_ID_ANY, .informed = true, .is_virtual = true, .pid = 77, .group = "fc-1" };
+    DgNode *lb_nodes[] = { &n_own_inst, &n_lb_in, &n_lb_out, &n_vg_in, &n_vg_out };
+    DgRoute lb_routes[] = {
+        { .id = 200, .out_node = 1, .out_port = 1, .in_node = 20, .in_port = 1 },
+        { .id = 201, .out_node = 1, .out_port = 1, .in_node = 22, .in_port = 1 },
+        { .id = 202, .out_node = 999, .out_port = 1, .in_node = 21, .in_port = 1 }, /* missing node 999 */
+    };
+    DesktopGraph dg_lb = { .nodes = lb_nodes, .n_nodes = 5, .routes = lb_routes, .n_routes = 3 };
+    dg_upstream_ownership(&dg_lb, 21, 42, &own, &pend); if (!own) return false;
+    dg_upstream_ownership(&dg_lb, 23, 42, &own, &pend); if (!own) return false;
+    /* Missing upstream node and overflow are unknown (pending), never external. */
+    dg_upstream_ownership(&dg_lb, 999, 42, &own, &pend); if (own || !pend) return false;
+    dg_lb.overflow = true;
+    dg_upstream_ownership(&dg_lb, 21, 42, &own, &pend); if (own || !pend) return false;
+    /* Full-identity app: guard rejects own, uninformed, missing, and overflow. */
+    if (dg_app_node_allowed(&dg, 1, 42) || dg_app_node_allowed(&dg, 3, 42) ||
+        dg_app_node_allowed(&dg, 6, 42) || dg_app_node_allowed(&dg, 999, 42)) return false;
+    if (!dg_app_node_allowed(&dg, 2, 42) || !dg_app_node_allowed(&dg, 5, 42)) return false;
+    /* 300 duplicate external edges + 1 own edge must not drop the own edge. */
+    DgRoute many[301];
+    for (uint32_t i = 0; i < 300; ++i) many[i] = (DgRoute){ .id = 300 + i, .out_node = 5, .out_port = 1, .in_node = 4, .in_port = 1 };
+    many[300] = (DgRoute){ .id = 999, .out_node = 1, .out_port = 1, .in_node = 4, .in_port = 1 };
+    DesktopGraph dg_many = { .nodes = nodes, .n_nodes = 8, .clients = clients, .n_clients = 1, .routes = many, .n_routes = 301 };
+    dg_upstream_ownership(&dg_many, 4, 42, &own, &pend); if (!own) return false;
+    /* 300 distinct missing upstream nodes overflow the walk stack -> pending=true, never external. */
+    for (uint32_t i = 0; i < 300; ++i) many[i] = (DgRoute){ .id = 300 + i, .out_node = 1000 + i, .out_port = 1, .in_node = 4, .in_port = 1 };
+    dg_many.n_routes = 300;
+    dg_upstream_ownership(&dg_many, 4, 42, &own, &pend); if (own || !pend) return false;
+
+    /* route() parses desktop-exclude-own: only for input. */
+    Endpoint ei = { .input = true }, eo = { .input = false };
+    const char *u = "desktop-exclude-own:";
+    if (!route(&ei, (const uint8_t *)u, strlen(u)) || !ei.filtered_desktop || ei.target[0] != '\0') return false;
+    if (route(&eo, (const uint8_t *)u, strlen(u))) return false;
+    return true;
+}
+
 uint32_t blood_pw_ring_test(void) {
-    if (!check_buffers() || !check_port_policy()) return 0;
+    if (!check_buffers() || !check_port_policy() || !check_desktop_graph_policy()) return 0;
     Exercise x = {0};
     Block b = {0};
     for (unsigned i = 0; i < DEPTH; ++i) if (!push(&x.ring, &b)) return 0;

@@ -1,0 +1,530 @@
+/// Additional bounded SVG 1.1 / Filter Effects Level 1 primitives:
+/// `feComponentTransfer` (`feFuncR`/`feFuncG`/`feFuncB`/`feFuncA`),
+/// `feMorphology` (O(1)-per-pixel separable monotonic deque), and
+/// `feTurbulence` (W3C SVG 1.1 Perlin turbulence / fractalNoise with optional tile stitching).
+namespace svg
+
+priv const MAX_TRANSFER_TABLE_VALUES: u64 = 1024
+priv const MAX_TRANSFER_TABLE_SCAN_BYTES: u64 = 65_536
+priv const MAX_MORPH_RADIUS: u64 = 512
+priv const MAX_TURBULENCE_OCTAVES: u32 = 9
+
+@derive(Copy, Eq)
+priv enum TransferKind {
+    Identity,
+    Table,
+    Discrete,
+    Linear,
+    Gamma,
+}
+
+@derive(Copy)
+priv struct TransferFunc {
+    priv kind: TransferKind,
+    priv slope: f64,
+    priv intercept: f64,
+    priv amplitude: f64,
+    priv exponent: f64,
+    priv offset: f64,
+    priv table_span: Span,
+}
+
+priv fn transfer_func_identity() -> TransferFunc {
+    TransferFunc {
+        kind: .Identity,
+        slope: 1.0,
+        intercept: 0.0,
+        amplitude: 1.0,
+        exponent: 1.0,
+        offset: 0.0,
+        table_span: span_empty(),
+    }
+}
+
+priv fn parse_transfer_func(data: [u8], attrs: [XmlAttr]) -> TransferFunc {
+    let tf = transfer_func_identity()
+    for a in attrs {
+        let k = local_name(data, a.name)
+        if span_eq(data, k, "type") {
+            let v = trim_span(data, a.val)
+            if span_eq(data, v, "table") { tf.kind = .Table }
+            else if span_eq(data, v, "discrete") { tf.kind = .Discrete }
+            else if span_eq(data, v, "linear") { tf.kind = .Linear }
+            else if span_eq(data, v, "gamma") { tf.kind = .Gamma }
+            else { tf.kind = .Identity }
+        } else if span_eq(data, k, "tableValues") {
+            tf.table_span = trim_span(data, a.val)
+        } else if span_eq(data, k, "slope") {
+            tf.slope = parse_f64_span(data, a.val, 1.0)
+        } else if span_eq(data, k, "intercept") {
+            tf.intercept = parse_f64_span(data, a.val, 0.0)
+        } else if span_eq(data, k, "amplitude") {
+            tf.amplitude = parse_f64_span(data, a.val, 1.0)
+        } else if span_eq(data, k, "exponent") {
+            tf.exponent = parse_f64_span(data, a.val, 1.0)
+        } else if span_eq(data, k, "offset") {
+            tf.offset = parse_f64_span(data, a.val, 0.0)
+        }
+    }
+    tf
+}
+
+priv fn parse_transfer_table(doc: [u8], sp: Span, mut path_commands: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if sp.is_empty() || sp.end > doc.len { return out }
+    let end = std.num.min(sp.end, sp.start.saturating_add(MAX_TRANSFER_TABLE_SCAN_BYTES))
+    let cost = std.num.max(1u64, attr_bytes_cost(end - sp.start))
+    if !charge_path_commands(mut path_commands, cost) { return out }
+    let i = sp.start
+    while i < end && out.len() < MAX_TRANSFER_TABLE_VALUES {
+        while i < end && (is_xml_ws(doc[i]) || doc[i] == ',') { i += 1u64 }
+        if i >= end { break }
+        let .Some(pair) = parse_f64_at(doc, i, end) else { break }
+        if !pair.0.is_finite() { break }
+        out.push(pair.0)
+        i = pair.1
+    }
+    out
+}
+
+priv fn build_transfer_lut(doc: [u8], tf: TransferFunc, mut path_commands: u64) -> [u8; 256] {
+    let lut = [0u8; 256]
+    match tf.kind {
+        .Identity => {
+            for i in 0..256u64 { lut[i] = i.to_u8() }
+        }
+        .Linear => {
+            for i in 0..256u64 {
+                let c = i.to_f64() / 255.0
+                let v = clamp_f64(tf.slope * c + tf.intercept, 0.0, 1.0)
+                lut[i] = std.f64.floor(v * 255.0 + 0.5).to_u8()
+            }
+        }
+        .Gamma => {
+            for i in 0..256u64 {
+                let c = i.to_f64() / 255.0
+                let pw = if c == 0.0 {
+                    if tf.exponent == 0.0 { 1.0 } else { 0.0 }
+                } else {
+                    let r = std.f64.pow(c, clamp_f64(tf.exponent, -64.0, 64.0))
+                    if r.is_finite() { r } else { 0.0 }
+                }
+                let v = clamp_f64(tf.amplitude * pw + tf.offset, 0.0, 1.0)
+                lut[i] = std.f64.floor(v * 255.0 + 0.5).to_u8()
+            }
+        }
+        .Table => {
+            let vals = parse_transfer_table(doc, tf.table_span, mut path_commands)
+            let n = vals.len()
+            if n == 0u64 {
+                for i in 0..256u64 { lut[i] = i.to_u8() }
+            } else if n == 1u64 {
+                let b = std.f64.floor(clamp_f64(vals[0], 0.0, 1.0) * 255.0 + 0.5).to_u8()
+                for i in 0..256u64 { lut[i] = b }
+            } else {
+                let nm1 = (n - 1u64).to_f64()
+                for i in 0..256u64 {
+                    let c = i.to_f64() / 255.0
+                    let v = if i == 255u64 {
+                        vals[n - 1u64]
+                    } else {
+                        let kf = std.f64.floor(c * nm1)
+                        let k = std.num.min(kf.to_u64(), n - 2u64)
+                        let t = c * nm1 - k.to_f64()
+                        vals[k] + t * (vals[k + 1u64] - vals[k])
+                    }
+                    lut[i] = std.f64.floor(clamp_f64(v, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+                }
+            }
+        }
+        .Discrete => {
+            let vals = parse_transfer_table(doc, tf.table_span, mut path_commands)
+            let n = vals.len()
+            if n == 0u64 {
+                for i in 0..256u64 { lut[i] = i.to_u8() }
+            } else {
+                let nf = n.to_f64()
+                for i in 0..256u64 {
+                    let c = i.to_f64() / 255.0
+                    let k = std.num.min(std.f64.floor(c * nf).to_u64(), n - 1u64)
+                    lut[i] = std.f64.floor(clamp_f64(vals[k], 0.0, 1.0) * 255.0 + 0.5).to_u8()
+                }
+            }
+        }
+    }
+    lut
+}
+
+priv fn filter_component_transfer(doc: [u8], mut img: FilterImg, funcs: [TransferFunc], mut path_commands: u64) {
+    if funcs.len < 4u64 { return }
+    let lr = build_transfer_lut(doc, funcs[0], mut path_commands)
+    let lg = build_transfer_lut(doc, funcs[1], mut path_commands)
+    let lb = build_transfer_lut(doc, funcs[2], mut path_commands)
+    let la = build_transfer_lut(doc, funcs[3], mut path_commands)
+    let s = img.pixels.slice_mut(0, img.pixels.len())
+    let i: u64 = 0
+    while i + 4u64 <= s.len {
+        let up = unpremul_word(std.bytes.load_u32_le(s, i))
+        let r = lr[(up & 0xffu32).to_u64()]
+        let g = lg[((up >> 8) & 0xffu32).to_u64()]
+        let b = lb[((up >> 16) & 0xffu32).to_u64()]
+        let a = la[((up >> 24) & 0xffu32).to_u64()]
+        std.bytes.store_u32_le_slice(mut s, i, pack_premul_rgba(Rgba8 { r, g, b, a }))
+        i += 4u64
+    }
+}
+
+// --- feMorphology (O(1) per pixel separable monotonic deque) ---
+
+priv fn morph_1d_h(src: [u8], mut dst: [u8], w: u64, h: u64, r_in: u64, dilate: bool, mut dq: [u32]) {
+    let r = std.num.min(r_in, w - 1u64)
+    let stride = w * 4u64
+    for y in 0..h {
+        let row = y * stride
+        for ch in 0..4u64 {
+            let head: u64 = 0
+            let tail: u64 = 0
+            let next_push: u64 = 0
+            for x in 0..w {
+                let hi = std.num.min(x + r, w - 1u64)
+                while next_push <= hi {
+                    let v = src[row + next_push * 4u64 + ch]
+                    while tail > head {
+                        let bi = dq[tail - 1u64].to_u64()
+                        let bv = src[row + bi * 4u64 + ch]
+                        let pop = if dilate { bv <= v } else { bv >= v }
+                        if pop { tail -= 1u64 } else { break }
+                    }
+                    dq[tail] = next_push.to_u32()
+                    tail += 1u64
+                    next_push += 1u64
+                }
+                let lo = if x > r { x - r } else { 0u64 }
+                while head < tail && dq[head].to_u64() < lo { head += 1u64 }
+                let best = dq[head].to_u64()
+                dst[row + x * 4u64 + ch] = src[row + best * 4u64 + ch]
+            }
+        }
+    }
+}
+
+priv fn morph_1d_v(src: [u8], mut dst: [u8], w: u64, h: u64, r_in: u64, dilate: bool, mut dq: [u32]) {
+    let r = std.num.min(r_in, h - 1u64)
+    let stride = w * 4u64
+    for x in 0..w {
+        let col = x * 4u64
+        for ch in 0..4u64 {
+            let head: u64 = 0
+            let tail: u64 = 0
+            let next_push: u64 = 0
+            for y in 0..h {
+                let hi = std.num.min(y + r, h - 1u64)
+                while next_push <= hi {
+                    let v = src[next_push * stride + col + ch]
+                    while tail > head {
+                        let bi = dq[tail - 1u64].to_u64()
+                        let bv = src[bi * stride + col + ch]
+                        let pop = if dilate { bv <= v } else { bv >= v }
+                        if pop { tail -= 1u64 } else { break }
+                    }
+                    dq[tail] = next_push.to_u32()
+                    tail += 1u64
+                    next_push += 1u64
+                }
+                let lo = if y > r { y - r } else { 0u64 }
+                while head < tail && dq[head].to_u64() < lo { head += 1u64 }
+                let best = dq[head].to_u64()
+                dst[y * stride + col + ch] = src[best * stride + col + ch]
+            }
+        }
+    }
+}
+
+priv fn filter_morphology_with_tmp(mut img: FilterImg, rx: u64, ry: u64, dilate: bool, mut tmp: Vec<u8>) {
+    let w = img.w
+    let h = img.h
+    if w == 0u64 || h == 0u64 || (rx == 0u64 && ry == 0u64) { return }
+    let dq_len = std.num.max(w, h)
+    let dq_buf = Vec.filled<u32>(dq_len, 0u32)
+    let dq = dq_buf.slice_mut(0, dq_len)
+    if rx > 0u64 && ry > 0u64 {
+        morph_1d_h(img.pixels.view_of(), mut tmp.slice_mut(0, tmp.len()), w, h, rx, dilate, mut dq)
+        morph_1d_v(tmp.view_of(), mut img.pixels.slice_mut(0, img.pixels.len()), w, h, ry, dilate, mut dq)
+    } else if rx > 0u64 {
+        morph_1d_h(img.pixels.view_of(), mut tmp.slice_mut(0, tmp.len()), w, h, rx, dilate, mut dq)
+        let _ = std.slice.copy_bytes(mut img.pixels.slice_mut(0, img.pixels.len()), tmp.view_of())
+    } else {
+        morph_1d_v(img.pixels.view_of(), mut tmp.slice_mut(0, tmp.len()), w, h, ry, dilate, mut dq)
+        let _ = std.slice.copy_bytes(mut img.pixels.slice_mut(0, img.pixels.len()), tmp.view_of())
+    }
+}
+
+// --- feTurbulence (W3C SVG 1.1 Section 15.24) ---
+
+priv const TURB_B_SIZE: u64 = 256
+priv const TURB_BM: i64 = 255
+priv const TURB_PERLIN_N: i64 = 4096
+priv const TURB_RAND_M: i64 = 2_147_483_647
+priv const TURB_RAND_A: i64 = 16_807
+priv const TURB_RAND_Q: i64 = 127_773
+priv const TURB_RAND_R: i64 = 2_836
+
+@inline
+priv fn rem_i64(a: i64, b: i64) -> i64 {
+    a - (a / b) * b
+}
+
+priv fn turb_setup_seed(seed_in: i64) -> i64 {
+    let m1 = TURB_RAND_M - 1i64
+    let s = seed_in
+    if s <= 0i64 { s = -rem_i64(s, m1) + 1i64 }
+    if s > m1 { s = rem_i64(s, m1) }
+    s
+}
+
+@inline
+priv fn turb_random(seed: i64) -> i64 {
+    let r = TURB_RAND_A * rem_i64(seed, TURB_RAND_Q) - TURB_RAND_R * (seed / TURB_RAND_Q)
+    if r <= 0i64 { r + TURB_RAND_M } else { r }
+}
+
+@derive(Copy)
+priv struct StitchInfo {
+    priv width: i64,
+    priv height: i64,
+    priv wrap_x: i64,
+    priv wrap_y: i64,
+}
+
+priv fn turb_init(seed_in: i64, mut lattice: Vec<u16>, mut grad: Vec<f64>) {
+    let seed = turb_setup_seed(seed_in)
+    let stride = 514u64 * 2u64
+    for k in 0..TURB_B_SIZE {
+        lattice[k] = k.to_u16()
+    }
+    // Channel-outer, lattice-inner order matches resvg 0.48.1 `turbulence.rs`.
+    for ch in 0..4u64 {
+        for k in 0..TURB_B_SIZE {
+            let base = ch * stride + k * 2u64
+            seed = turb_random(seed)
+            let g0 = (rem_i64(seed, 512i64) - 256i64).to_f64() / 256.0
+            seed = turb_random(seed)
+            let g1 = (rem_i64(seed, 512i64) - 256i64).to_f64() / 256.0
+            let s = std.f64.sqrt(g0 * g0 + g1 * g1)
+            if s > 0.0 {
+                grad[base] = g0 / s
+                grad[base + 1u64] = g1 / s
+            } else {
+                grad[base] = 0.0
+                grad[base + 1u64] = 0.0
+            }
+        }
+    }
+    let i = TURB_B_SIZE - 1u64
+    while i > 0u64 {
+        let k = lattice[i]
+        seed = turb_random(seed)
+        let j = rem_i64(seed, 256i64).to_u64()
+        lattice[i] = lattice[j]
+        lattice[j] = k
+        i -= 1u64
+    }
+    for k in 0..(TURB_B_SIZE + 2u64) {
+        lattice[TURB_B_SIZE + k] = lattice[k]
+        for ch in 0..4u64 {
+            let sb = ch * stride + k * 2u64
+            let db = ch * stride + (TURB_B_SIZE + k) * 2u64
+            grad[db] = grad[sb]
+            grad[db + 1u64] = grad[sb + 1u64]
+        }
+    }
+}
+
+@inline
+priv fn turb_s_curve(t: f64) -> f64 { t * t * (3.0 - 2.0 * t) }
+
+@inline
+priv fn turb_lerp(t: f64, a: f64, b: f64) -> f64 { a + t * (b - a) }
+
+@inline
+priv fn turb_noise2(
+    lattice: [u16], grad: [f64], ch_base: u64,
+    vx: f64, vy: f64, do_stitch: bool, st: StitchInfo,
+) -> f64 {
+    let tx = vx + 4096.0
+    let ty = vy + 4096.0
+    // Guard against huge/non-finite coordinates overflowing i64.
+    let (bx0_i, rx0): (i64, f64) = if tx.is_finite() && tx >= -1e12 && tx <= 1e12 {
+        let bi = std.f64.floor(tx).to_i64()
+        (bi, tx - bi.to_f64())
+    } else {
+        (0i64, 0.0)
+    }
+    let (by0_i, ry0): (i64, f64) = if ty.is_finite() && ty >= -1e12 && ty <= 1e12 {
+        let bi = std.f64.floor(ty).to_i64()
+        (bi, ty - bi.to_f64())
+    } else {
+        (0i64, 0.0)
+    }
+    let bx0 = bx0_i
+    let bx1 = bx0 + 1i64
+    let by0 = by0_i
+    let by1 = by0 + 1i64
+    let rx1 = rx0 - 1.0
+    let ry1 = ry0 - 1.0
+    if do_stitch {
+        if bx0 >= st.wrap_x { bx0 -= st.width }
+        if bx1 >= st.wrap_x { bx1 -= st.width }
+        if by0 >= st.wrap_y { by0 -= st.height }
+        if by1 >= st.wrap_y { by1 -= st.height }
+    }
+    let ix0 = (bx0 & TURB_BM).to_u64()
+    let ix1 = (bx1 & TURB_BM).to_u64()
+    let iy0 = (by0 & TURB_BM).to_u64()
+    let iy1 = (by1 & TURB_BM).to_u64()
+    let i = lattice[ix0].to_u64()
+    let j = lattice[ix1].to_u64()
+    let b00 = ch_base + lattice[i + iy0].to_u64() * 2u64
+    let b10 = ch_base + lattice[j + iy0].to_u64() * 2u64
+    let b01 = ch_base + lattice[i + iy1].to_u64() * 2u64
+    let b11 = ch_base + lattice[j + iy1].to_u64() * 2u64
+    let sx = turb_s_curve(rx0)
+    let sy = turb_s_curve(ry0)
+    let u0 = rx0 * grad[b00] + ry0 * grad[b00 + 1u64]
+    let v0 = rx1 * grad[b10] + ry0 * grad[b10 + 1u64]
+    let a = turb_lerp(sx, u0, v0)
+    let u1 = rx0 * grad[b01] + ry1 * grad[b01 + 1u64]
+    let v1 = rx1 * grad[b11] + ry1 * grad[b11 + 1u64]
+    let b = turb_lerp(sx, u1, v1)
+    turb_lerp(sy, a, b)
+}
+
+priv fn turb_adjust_stitch_freq(freq: f64, tile_len: f64) -> f64 {
+    if freq <= 0.0 || tile_len <= 0.0 { return freq }
+    let lo = std.f64.floor(tile_len * freq) / tile_len
+    let hi = std.f64.ceil(tile_len * freq) / tile_len
+    if lo > 0.0 && freq / lo < hi / freq { lo } else { hi }
+}
+
+priv fn filter_turbulence_into(
+    mut out_px: Vec<u8>, fw: u64, fh: u64,
+    fx0: u64, fy0: u64, ctm_sx: f64, ctm_sy: f64,
+    bfx_in: f64, bfy_in: f64, num_octaves: u32,
+    seed: i64, fractal_sum: bool, do_stitch: bool,
+    tile_x: f64, tile_y: f64, tile_w: f64, tile_h: f64,
+) {
+    let dst = out_px.slice_mut(0, out_px.len())
+    if !bfx_in.is_finite() || !bfy_in.is_finite() || bfx_in < 0.0 || bfy_in < 0.0 {
+        fill_u32_slice(mut dst, 0u64, dst.len, 0u32)
+        return
+    }
+    let bfx = if do_stitch { turb_adjust_stitch_freq(bfx_in, tile_w) } else { bfx_in }
+    let bfy = if do_stitch { turb_adjust_stitch_freq(bfy_in, tile_h) } else { bfy_in }
+    let octs = std.num.min(num_octaves, MAX_TURBULENCE_OCTAVES)
+    if octs == 0u32 {
+        let c = if fractal_sum { pack_premul_rgba(Rgba8 { r: 128, g: 128, b: 128, a: 128 }) } else { 0u32 }
+        fill_u32_slice(mut dst, 0u64, dst.len, c)
+        return
+    }
+    let lattice = Vec.filled<u16>(514u64, 0u16)
+    let grad = Vec.filled<f64>(4u64 * 514u64 * 2u64, 0.0)
+    turb_init(seed, mut lattice, mut grad)
+    let lv = lattice.view_of()
+    let gv = grad.view_of()
+
+    let base_st = if do_stitch {
+        let sw = clamp_f64(tile_w * bfx + 0.5, 1.0, 1e9).to_i64()
+        let sh = clamp_f64(tile_h * bfy + 0.5, 1.0, 1e9).to_i64()
+        let wx = clamp_f64(tile_x * bfx, -1e9, 1e9).to_i64() + TURB_PERLIN_N + sw
+        let wy = clamp_f64(tile_y * bfy, -1e9, 1e9).to_i64() + TURB_PERLIN_N + sh
+        StitchInfo { width: sw, height: sh, wrap_x: wx, wrap_y: wy }
+    } else {
+        StitchInfo { width: 0, height: 0, wrap_x: 0, wrap_y: 0 }
+    }
+
+    let inv_sx = if ctm_sx > 1e-9 { 1.0 / ctm_sx } else { 1.0 }
+    let inv_sy = if ctm_sy > 1e-9 { 1.0 / ctm_sy } else { 1.0 }
+    let stride = 514u64 * 2u64
+    let off: u64 = 0
+    for y in 0..fh {
+        let py = (fy0 + y).to_f64() * inv_sy
+        let vy0 = py * bfy
+        for x in 0..fw {
+            let px = (fx0 + x).to_f64() * inv_sx
+            let vx0 = px * bfx
+            let s0 = 0.0; let s1 = 0.0; let s2 = 0.0; let s3 = 0.0
+            let vx = vx0; let vy = vy0
+            let ratio = 1.0
+            let st = base_st
+            for _ in 0..octs {
+                let n0 = turb_noise2(lv, gv, 0u64, vx, vy, do_stitch, st)
+                let n1 = turb_noise2(lv, gv, stride, vx, vy, do_stitch, st)
+                let n2 = turb_noise2(lv, gv, stride * 2u64, vx, vy, do_stitch, st)
+                let n3 = turb_noise2(lv, gv, stride * 3u64, vx, vy, do_stitch, st)
+                if fractal_sum {
+                    s0 += n0 / ratio; s1 += n1 / ratio; s2 += n2 / ratio; s3 += n3 / ratio
+                } else {
+                    s0 += std.f64.abs(n0) / ratio; s1 += std.f64.abs(n1) / ratio
+                    s2 += std.f64.abs(n2) / ratio; s3 += std.f64.abs(n3) / ratio
+                }
+                vx *= 2.0; vy *= 2.0; ratio *= 2.0
+                if do_stitch {
+                    st.width = st.width.saturating_mul(2i64)
+                    st.height = st.height.saturating_mul(2i64)
+                    st.wrap_x = st.wrap_x.saturating_mul(2i64).saturating_sub(TURB_PERLIN_N)
+                    st.wrap_y = st.wrap_y.saturating_mul(2i64).saturating_sub(TURB_PERLIN_N)
+                }
+            }
+            let (r, g, b, a) = if fractal_sum {
+                (
+                    clamp_f64((s0 * 255.0 + 255.0) * 0.5 + 0.5, 0.0, 255.0).to_u8(),
+                    clamp_f64((s1 * 255.0 + 255.0) * 0.5 + 0.5, 0.0, 255.0).to_u8(),
+                    clamp_f64((s2 * 255.0 + 255.0) * 0.5 + 0.5, 0.0, 255.0).to_u8(),
+                    clamp_f64((s3 * 255.0 + 255.0) * 0.5 + 0.5, 0.0, 255.0).to_u8(),
+                )
+            } else {
+                (
+                    clamp_f64(s0 * 255.0 + 0.5, 0.0, 255.0).to_u8(),
+                    clamp_f64(s1 * 255.0 + 0.5, 0.0, 255.0).to_u8(),
+                    clamp_f64(s2 * 255.0 + 0.5, 0.0, 255.0).to_u8(),
+                    clamp_f64(s3 * 255.0 + 0.5, 0.0, 255.0).to_u8(),
+                )
+            }
+            std.bytes.store_u32_le_slice(mut dst, off, pack_premul_rgba(Rgba8 { r, g, b, a }))
+            off += 4u64
+        }
+    }
+}
+
+test "feComponentTransfer, feMorphology, and feTurbulence work and stay bounded" {
+    // feComponentTransfer linear invert on sRGB
+    let ct = render(
+        b"<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'><defs><filter id='f' color-interpolation-filters='sRGB'><feComponentTransfer><feFuncR type='linear' slope='-1' intercept='1'/><feFuncG type='table' tableValues='0 0.5 1'/><feFuncB type='discrete' tableValues='0 1'/></feComponentTransfer></filter></defs><rect width='8' height='8' fill='#ff80c0' filter='url(#f)'/></svg>",
+        0, 0,
+    )?
+    assert ct.pixels[0] == 0u8
+    assert ct.pixels[1] >= 127u8 && ct.pixels[1] <= 129u8
+    assert ct.pixels[2] == 255u8
+
+    // feMorphology dilate grows a 2x2 square by radius 2
+    let mo = render(
+        b"<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'><defs><filter id='d' x='0' y='0' width='16' height='16' filterUnits='userSpaceOnUse'><feMorphology operator='dilate' radius='2'/></filter></defs><rect x='7' y='7' width='2' height='2' fill='#ff0000' filter='url(#d)'/></svg>",
+        0, 0,
+    )?
+    assert mo.pixels[(7u64 * 16 + 5) * 4 + 3] == 255u8
+    assert mo.pixels[(7u64 * 16 + 4) * 4 + 3] == 0u8
+
+    // feTurbulence with huge numOctaves and negative seed stays bounded and produces non-empty output
+    let tb = render(
+        b"<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'><defs><filter id='t' x='0' y='0' width='16' height='16' filterUnits='userSpaceOnUse'><feTurbulence type='fractalNoise' baseFrequency='0.1' numOctaves='999999' seed='-42'/></filter></defs><rect width='16' height='16' filter='url(#t)'/></svg>",
+        0, 0,
+    )?
+    assert tb.pixels[(8u64 * 16 + 8) * 4 + 3] > 0u8
+
+    // Nested <filter> inside <feComponentTransfer> must not trap (B1-style guard).
+    let nb = render(
+        b"<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'><filter id='a'><feComponentTransfer><filter id='b'><feFuncR type='linear' slope='0'/></filter></feComponentTransfer></filter><rect width='8' height='8' fill='#f00' filter='url(#a)'/></svg>",
+        0, 0,
+    )?
+    assert nb.pixels[0] == 255u8
+}

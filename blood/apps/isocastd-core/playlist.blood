@@ -513,7 +513,8 @@ priv fn feed_shows_canvas(setup: isocast.proto.Setup, f: Feed, i: u64) -> bool {
 
 priv fn canvas_is_live(setup: isocast.proto.Setup, d: Demand, i: u64, cam_canvas: str) -> bool {
     let c = setup.canvases[i]
-    let streamed = d.portrait && (c.id == "vertical" || (c.stream.is_object() && isocast.proto.flag(c.stream, "enabled", true)))
+    let streamed = (d.portrait && (c.id == "vertical" || (c.stream.is_object() && isocast.proto.flag(c.stream, "enabled", true)))) ||
+        (active_stream_canvas_mask(d, false) & canvas_bit_for(setup, c.id)) != 0u16
     let watched = d.feeds.any { f => feed_shows_canvas(setup, f, i) }
     (d.record && c.recording.is_object() && isocast.proto.flag(c.recording, "enabled", true)) ||
         streamed || watched || (!cam_canvas.is_empty() && cam_canvas == c.id)
@@ -577,7 +578,9 @@ priv fn media_on_air_for_demand(setup: isocast.proto.Setup, d: Demand, main_idx:
     for i in 0..setup.canvases.len() {
         if !canvas_is_live(setup, d, i, cam_canvas) { continue }
         let cv = setup.canvases[i]
-        let sc = if cv.id == "vertical" { vert_idx } else { main_idx }
+        let sc = if find_extra_scene_slot(d, cv.id) is .Some(si) {
+            if d.extra_scenes[si].follow_main { main_idx } else { d.extra_scenes[si].scene }
+        } else if cv.id == "vertical" { vert_idx } else { main_idx }
         if sc < setup.scenes.len() { roots.push((sc, cv.id.clone())) }
     }
     collect_visible_sources_with(setup, roots.view_of(), include_projected)
@@ -652,6 +655,7 @@ priv fn playlist_try_open_from(mut pl: PlaylistState, source_id: str, slot_id: u
         }
         let path = pl.files[idx].clone()
         if path.is_empty() || is_still_media_path(path) {
+            playlist_clear_error(source_id, mut pending)
             playlist_record_entry_failure(mut pl, source_id, idx, MEDIA_OPEN_FAILED, true, now, mut pending)
             idx += 1
             scanned += 1
@@ -685,6 +689,7 @@ priv fn playlist_try_open_from(mut pl: PlaylistState, source_id: str, slot_id: u
             playlist_note_busy(mut pl, now)
             return (0, idx, wrapped, false)
         }
+        playlist_capture_error(slot_id, source_id, pl, idx, mut pending)
         playlist_record_entry_failure(mut pl, source_id, idx, MEDIA_OPEN_FAILED, false, now, mut pending)
         idx += 1
         scanned += 1
@@ -934,6 +939,7 @@ priv fn playlist_open_media(mut clips: Vec<Clip>, setup: isocast.proto.Setup, cf
                 audio_clear_prev: update,
             }
             playlist_store_clip(mut clips, existing, move entry)
+            playlist_clear_error(id, mut pending)
             playlist_set_status(id, MEDIA_OPEN_FAILED, mut pending)
             changed = true
             continue
@@ -1095,6 +1101,7 @@ priv fn playlist_wait_initial(mut clips: Vec<Clip>, mut pending: ImageNotices, h
                 } else if st == CLIP_INFO_OOM {
                     playlist_mark_offline(mut clips[i], mut pl, mut pending, MEDIA_MEMORY_LIMIT, now, false)
                 } else {
+                    playlist_capture_error(pl.active_slot, sid, pl, pl.entry_idx, mut pending)
                     playlist_record_entry_failure(mut pl, sid, pl.entry_idx, MEDIA_OPEN_FAILED, false, now, mut pending)
                     playlist_close_slot(mut pl, pl.active_slot)
                     pl.active_opened = false
@@ -1450,6 +1457,7 @@ priv fn playlist_advance_with(mut clips: Vec<Clip>, slot: u64, fps: u32, epoch: 
                 if pst == CLIP_INFO_BUSY || pst == CLIP_INFO_OOM {
                     playlist_note_busy(mut pl, now)
                 } else {
+                    playlist_capture_error(ps, sid, pl, pl.prefetch_idx, mut pending)
                     playlist_record_entry_failure(mut pl, sid, pl.prefetch_idx, MEDIA_OPEN_FAILED, false, now, mut pending)
                 }
                 playlist_close_slot(mut pl, ps)
@@ -1528,6 +1536,7 @@ priv fn playlist_advance_with(mut clips: Vec<Clip>, slot: u64, fps: u32, epoch: 
                         } else if st == CLIP_INFO_OOM {
                             playlist_mark_offline(mut clips[i], mut pl, mut pending, MEDIA_MEMORY_LIMIT, now, false)
                         } else if st < 0 {
+                            playlist_capture_error(pl.active_slot, sid, pl, pl.entry_idx, mut pending)
                             playlist_record_entry_failure(mut pl, sid, pl.entry_idx, MEDIA_OPEN_FAILED, false, now, mut pending)
                             playlist_close_slot(mut pl, pl.active_slot)
                             pl.active_opened = false
@@ -1710,6 +1719,7 @@ priv fn playlist_advance_with(mut clips: Vec<Clip>, slot: u64, fps: u32, epoch: 
                 continue
             }
             if st < 0 {
+                playlist_capture_error(pl.active_slot, sid, pl, pl.entry_idx, mut pending)
                 playlist_record_entry_failure(mut pl, sid, pl.entry_idx, MEDIA_OPEN_FAILED, false, now, mut pending)
                 playlist_close_slot(mut pl, pl.active_slot)
                 pl.active_opened = false
@@ -1929,6 +1939,7 @@ priv fn playlist_advance_with(mut clips: Vec<Clip>, slot: u64, fps: u32, epoch: 
                     else if width == 2u32 { MEDIA_HELPER_FAILED }
                     else if width == 4u32 { MEDIA_OPEN_FAILED }
                     else { MEDIA_DECODE_FAILED }
+                playlist_capture_error(pl.active_slot, sid, pl, pl.entry_idx, mut pending)
                 // Single-file or hard decoder timeout/crash fails immediately (preserves linux_media_faults).
                 if pl.files.len() <= 1 || code == MEDIA_TIMEOUT || code == MEDIA_HELPER_FAILED {
                     playlist_mark_offline(mut clips[i], mut pl, mut pending, code, now, false)
@@ -3367,4 +3378,27 @@ test "restart_on_activate clips park at 0 off air, play through outgoing fade, a
     for k in 0..cname.len() { cam.name[k] = cname[k] }
     cam.len = cname.len()
     assert media_on_air_sources(multi, Demand { scene: 0, camera_out: cam }, .None).contains("b")
+
+    // Independent extra canvas uses its own selected scene for playlist visibility.
+    let sq_setup = isocast.proto.parse_setup(r##"{
+        "version": 1,
+        "canvas": {"width": 320, "height": 180, "fps": 30},
+        "canvases": [{"id": "square", "width": 180, "height": 180, "fps": 30, "follow_main": false,
+                      "recording": {"encoder": {"codec": "h264"}}}],
+        "sources": [{"id": "a", "kind": "media", "files": ["/a.mov"]},
+                    {"id": "b", "kind": "media", "files": ["/b.mov"], "restart_on_activate": true}],
+        "scenes": [
+            {"id": "sa", "items": [{"source": "a"}]},
+            {"id": "sb", "items": [{"source": "b"}]}
+        ]
+    }"##)?
+    let d_sq = Demand { scene: 0, record: true }
+    assert !media_on_air_sources(sq_setup, d_sq, .None).contains("b")
+    let sq_entry = CanvasSceneDemand { scene: 1, follow_main: false }
+    set_canvas_demand_id(mut sq_entry, "square")
+    d_sq.extra_scenes[0] = sq_entry
+    d_sq.extra_scene_count = 1u8
+    assert media_on_air_sources(sq_setup, d_sq, .None).contains("b")
+    d_sq.record = false
+    assert !media_on_air_sources(sq_setup, d_sq, .None).contains("b")
 }

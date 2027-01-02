@@ -4,10 +4,12 @@
 #include <dlfcn.h>
 #include <pthread.h>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -22,6 +24,7 @@
 #include <sys/un.h>
 #include <sys/utsname.h>
 #include "../../isocastd-core/native/relay_spawn.h"
+#include "../../isocastd-core/native/obs_probe_posix.h"
 #include <time.h>
 #include <unistd.h>
 #include <dlfcn.h>
@@ -758,6 +761,307 @@ static uint64_t iso_oh_poll(uint8_t *dst, size_t cap) {
     return iso_oh_error(dst, cap, -32000, msg);
 }
 
+// Lazy libdbus-1 sleep inhibitor: session ScreenSaver first, then logind fd.
+// Zero compile-time header dependency and zero DT_NEEDED entries.
+typedef uint32_t iso_dbus_bool_t;
+typedef struct IsoDBusConn IsoDBusConn;
+typedef struct IsoDBusMsg IsoDBusMsg;
+typedef struct {
+    const char *name;
+    const char *message;
+    unsigned int d1 : 1, d2 : 1, d3 : 1, d4 : 1, d5 : 1;
+    void *pad;
+} IsoDBusErr;
+
+static struct {
+    bool tried;
+    bool ok;
+    void *lib;
+    void (*error_init)(IsoDBusErr *);
+    void (*error_free)(IsoDBusErr *);
+    IsoDBusConn *(*bus_get_private)(int, IsoDBusErr *);
+    void (*conn_set_exit)(IsoDBusConn *, iso_dbus_bool_t);
+    void (*conn_close)(IsoDBusConn *);
+    void (*conn_unref)(IsoDBusConn *);
+    void (*conn_flush)(IsoDBusConn *);
+    IsoDBusMsg *(*msg_new_call)(const char *, const char *, const char *, const char *);
+    void (*msg_unref)(IsoDBusMsg *);
+    iso_dbus_bool_t (*msg_append_args)(IsoDBusMsg *, int, ...);
+    iso_dbus_bool_t (*msg_get_args)(IsoDBusMsg *, IsoDBusErr *, int, ...);
+    IsoDBusMsg *(*send_block)(IsoDBusConn *, IsoDBusMsg *, int, IsoDBusErr *);
+    iso_dbus_bool_t (*send)(IsoDBusConn *, IsoDBusMsg *, uint32_t *);
+    iso_dbus_bool_t (*threads_init)(void);
+} iso_adb;
+
+static IsoDBusConn *iso_awake_conn = NULL;
+static uint32_t iso_awake_cookie = 0;
+static bool iso_awake_has_cookie = false;
+static int iso_awake_fd = -1;
+
+static bool iso_load_awake_dbus(void) {
+    if (iso_adb.tried) return iso_adb.ok;
+    iso_adb.tried = true;
+    iso_adb.lib = dlopen("libdbus-1.so.3", RTLD_NOW | RTLD_LOCAL);
+    if (!iso_adb.lib) return false;
+#define ISO_AS(field, sym) do { *(void **)(&iso_adb.field) = dlsym(iso_adb.lib, sym); if (!iso_adb.field) return false; } while (0)
+    ISO_AS(error_init, "dbus_error_init");
+    ISO_AS(error_free, "dbus_error_free");
+    ISO_AS(bus_get_private, "dbus_bus_get_private");
+    ISO_AS(conn_set_exit, "dbus_connection_set_exit_on_disconnect");
+    ISO_AS(conn_close, "dbus_connection_close");
+    ISO_AS(conn_unref, "dbus_connection_unref");
+    ISO_AS(conn_flush, "dbus_connection_flush");
+    ISO_AS(msg_new_call, "dbus_message_new_method_call");
+    ISO_AS(msg_unref, "dbus_message_unref");
+    ISO_AS(msg_append_args, "dbus_message_append_args");
+    ISO_AS(msg_get_args, "dbus_message_get_args");
+    ISO_AS(send_block, "dbus_connection_send_with_reply_and_block");
+    ISO_AS(send, "dbus_connection_send");
+    *(void **)(&iso_adb.threads_init) = dlsym(iso_adb.lib, "dbus_threads_init_default");
+    if (iso_adb.threads_init) (void)iso_adb.threads_init();
+#undef ISO_AS
+    iso_adb.ok = true;
+    return true;
+}
+
+static void iso_keep_awake_off_sync(void) {
+    if (iso_awake_conn && iso_adb.ok) {
+        if (iso_awake_has_cookie) {
+            IsoDBusMsg *m = iso_adb.msg_new_call(
+                "org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver",
+                "org.freedesktop.ScreenSaver", "UnInhibit");
+            if (m) {
+                uint32_t c = iso_awake_cookie;
+                if (iso_adb.msg_append_args(m, 'u', &c, 0)) {
+                    (void)iso_adb.send(iso_awake_conn, m, NULL);
+                    iso_adb.conn_flush(iso_awake_conn);
+                }
+                iso_adb.msg_unref(m);
+            }
+        }
+        iso_adb.conn_close(iso_awake_conn);
+        iso_adb.conn_unref(iso_awake_conn);
+    }
+    iso_awake_conn = NULL;
+    iso_awake_cookie = 0;
+    iso_awake_has_cookie = false;
+    if (iso_awake_fd >= 0) {
+        close(iso_awake_fd);
+        iso_awake_fd = -1;
+    }
+}
+
+static bool iso_keep_awake_on_sync(char *reason, size_t rcap) {
+    reason[0] = '\0';
+    if (iso_awake_has_cookie || iso_awake_fd >= 0) return true;
+    if (!iso_load_awake_dbus()) {
+        snprintf(reason, rcap, "libdbus-1.so.3 is unavailable for sleep inhibition.");
+        return false;
+    }
+    const char *who = "Isocast";
+    const char *why = "Isocast is active";
+    const char *sess = getenv("DBUS_SESSION_BUS_ADDRESS");
+    if (sess && sess[0]) {
+        IsoDBusErr err;
+        iso_adb.error_init(&err);
+        IsoDBusConn *conn = iso_adb.bus_get_private(0, &err);
+        if (conn) {
+            iso_adb.conn_set_exit(conn, 0);
+            IsoDBusMsg *m = iso_adb.msg_new_call(
+                "org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver",
+                "org.freedesktop.ScreenSaver", "Inhibit");
+            if (m && iso_adb.msg_append_args(m, 's', &who, 's', &why, 0)) {
+                IsoDBusMsg *rep = iso_adb.send_block(conn, m, 250, &err);
+                if (rep) {
+                    uint32_t cookie = 0;
+                    if (iso_adb.msg_get_args(rep, &err, 'u', &cookie, 0)) {
+                        iso_adb.msg_unref(rep);
+                        iso_adb.msg_unref(m);
+                        iso_adb.error_free(&err);
+                        iso_awake_conn = conn;
+                        iso_awake_cookie = cookie;
+                        iso_awake_has_cookie = true;
+                        return true;
+                    }
+                    iso_adb.msg_unref(rep);
+                }
+            }
+            if (m) iso_adb.msg_unref(m);
+            iso_adb.conn_close(conn);
+            iso_adb.conn_unref(conn);
+        }
+        iso_adb.error_free(&err);
+    }
+    IsoDBusErr err;
+    iso_adb.error_init(&err);
+    IsoDBusConn *sys = iso_adb.bus_get_private(1, &err);
+    if (sys) {
+        iso_adb.conn_set_exit(sys, 0);
+        const char *what = "sleep:idle";
+        const char *mode = "block";
+        IsoDBusMsg *m = iso_adb.msg_new_call(
+            "org.freedesktop.login1", "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager", "Inhibit");
+        if (m && iso_adb.msg_append_args(m, 's', &what, 's', &who, 's', &why, 's', &mode, 0)) {
+            IsoDBusMsg *rep = iso_adb.send_block(sys, m, 250, &err);
+            if (rep) {
+                int fd = -1;
+                if (iso_adb.msg_get_args(rep, &err, 'h', &fd, 0) && fd >= 0) {
+                    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+                    iso_awake_fd = fd;
+                    iso_adb.msg_unref(rep);
+                    iso_adb.msg_unref(m);
+                    iso_adb.conn_close(sys);
+                    iso_adb.conn_unref(sys);
+                    iso_adb.error_free(&err);
+                    return true;
+                }
+                iso_adb.msg_unref(rep);
+            }
+        }
+        if (m) iso_adb.msg_unref(m);
+        iso_adb.conn_close(sys);
+        iso_adb.conn_unref(sys);
+    }
+    if (err.message && err.message[0]) {
+        snprintf(reason, rcap, "D-Bus sleep inhibitor unavailable: %s", err.message);
+    } else {
+        snprintf(reason, rcap, "No desktop ScreenSaver or logind sleep inhibitor is available.");
+    }
+    iso_adb.error_free(&err);
+    return false;
+}
+
+// Run D-Bus inhibit/uninhibit on a dedicated background thread so a wedged
+// session or system bus can never stall the reactor thread beyond 15 ms.
+static pthread_mutex_t iso_aw_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t iso_aw_cv = PTHREAD_COND_INITIALIZER;
+static bool iso_aw_started = false;
+static bool iso_aw_want = false;
+static bool iso_aw_active = false;
+static uint64_t iso_aw_gen = 0;
+static uint64_t iso_aw_done = 0;
+static char iso_aw_reason[256] = {0};
+
+static void *iso_awake_worker(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&iso_aw_mu);
+    for (;;) {
+        while (iso_aw_done == iso_aw_gen) {
+            pthread_cond_wait(&iso_aw_cv, &iso_aw_mu);
+        }
+        uint64_t target = iso_aw_gen;
+        bool want = iso_aw_want;
+        pthread_mutex_unlock(&iso_aw_mu);
+
+        char reason[256] = {0};
+        bool ok = false;
+        if (want) {
+            ok = iso_keep_awake_on_sync(reason, sizeof reason);
+        } else {
+            iso_keep_awake_off_sync();
+        }
+
+        pthread_mutex_lock(&iso_aw_mu);
+        iso_aw_active = ok;
+        snprintf(iso_aw_reason, sizeof iso_aw_reason, "%s", reason);
+        iso_aw_done = target;
+        pthread_cond_broadcast(&iso_aw_cv);
+    }
+    return NULL;
+}
+
+static uint64_t iso_awake_format(uint8_t *dst, size_t cap, bool active, bool pending, const char *reason) {
+    char esc[512] = {0};
+    size_t ep = 0;
+    if (!iso_json_esc(esc, sizeof esc, &ep, reason, strlen(reason))) esc[0] = '\0';
+    int wrote = snprintf((char *)dst, cap,
+                         "{\"active\":%s,\"pending\":%s,\"reason\":\"%s\"}",
+                         active ? "true" : "false", pending ? "true" : "false", esc);
+    return (wrote > 0 && (size_t)wrote < cap) ? (uint64_t)wrote : 0;
+}
+
+static uint64_t iso_awake_request(bool set, bool want, uint8_t *dst, size_t cap) {
+    pthread_mutex_lock(&iso_aw_mu);
+    if (set) {
+        if (!want && !iso_aw_started && !iso_aw_active) {
+            pthread_mutex_unlock(&iso_aw_mu);
+            return iso_awake_format(dst, cap, false, false, "");
+        }
+        iso_aw_want = want;
+        iso_aw_gen += 1;
+        if (!iso_aw_started) {
+            pthread_t th;
+            pthread_attr_t attr;
+            pthread_attr_init(&attr);
+            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+            if (pthread_create(&th, &attr, iso_awake_worker, NULL) == 0) {
+                iso_aw_started = true;
+            } else {
+                iso_aw_done = iso_aw_gen;
+                snprintf(iso_aw_reason, sizeof iso_aw_reason, "Could not start sleep inhibitor thread.");
+            }
+            pthread_attr_destroy(&attr);
+        }
+        uint64_t target = iso_aw_gen;
+        pthread_cond_broadcast(&iso_aw_cv);
+        if (iso_aw_started && iso_aw_done < target) {
+            struct timespec ts;
+            if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+                ts.tv_nsec += 15000000L;
+                if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }
+                while (iso_aw_done < target) {
+                    if (pthread_cond_clockwait(&iso_aw_cv, &iso_aw_mu, CLOCK_MONOTONIC, &ts) != 0) break;
+                }
+            }
+        }
+    }
+    bool active = iso_aw_active;
+    bool pending = iso_aw_done != iso_aw_gen;
+    char reason[256];
+    snprintf(reason, sizeof reason, "%s", iso_aw_reason);
+    pthread_mutex_unlock(&iso_aw_mu);
+    return iso_awake_format(dst, cap, active, pending, reason);
+}
+
+static bool iso_on_battery(void) {
+    DIR *d = opendir("/sys/class/power_supply");
+    if (!d) return false;
+    bool discharging = false;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        char path[512];
+        char buf[64];
+        int pn = snprintf(path, sizeof path, "/sys/class/power_supply/%s/type", ent->d_name);
+        if (pn <= 0 || (size_t)pn >= sizeof path) continue;
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        bool is_bat = fgets(buf, sizeof buf, f) && strncmp(buf, "Battery", 7) == 0;
+        fclose(f);
+        if (!is_bat) continue;
+        // Ignore peripheral batteries (wireless mice, keyboards, headsets).
+        pn = snprintf(path, sizeof path, "/sys/class/power_supply/%s/scope", ent->d_name);
+        if (pn > 0 && (size_t)pn < sizeof path) {
+            f = fopen(path, "r");
+            if (f) {
+                bool is_dev = fgets(buf, sizeof buf, f) && strncmp(buf, "Device", 6) == 0;
+                fclose(f);
+                if (is_dev) continue;
+            }
+        }
+        pn = snprintf(path, sizeof path, "/sys/class/power_supply/%s/status", ent->d_name);
+        if (pn <= 0 || (size_t)pn >= sizeof path) continue;
+        f = fopen(path, "r");
+        if (!f) continue;
+        bool dis = fgets(buf, sizeof buf, f) && strncmp(buf, "Discharging", 11) == 0;
+        fclose(f);
+        if (dis) { discharging = true; break; }
+    }
+    closedir(d);
+    return discharging;
+}
+
 uint64_t iso_os_info(const uint8_t *name, size_t n, uint8_t *dst, size_t cap) {
     if (!name || !n || !dst || !cap) return 0;
     if (n == 12 && memcmp(name, "linux_checks", 12) == 0) {
@@ -802,8 +1106,29 @@ uint64_t iso_os_info(const uint8_t *name, size_t n, uint8_t *dst, size_t cap) {
         int wrote = snprintf((char *)dst, cap, "{\"ok\":true}");
         return (wrote > 0 && (size_t)wrote < cap) ? (uint64_t)wrote : 0;
     }
+    if (n > 15 && memcmp(name, "obs_probe_read:", 15) == 0) {
+        return iso_obs_probe_read(name + 15, n - 15, dst, cap);
+    }
+    if (n == 14 && memcmp(name, "obs_probe_stop", 14) == 0) {
+        iso_obs_probe_stop();
+        return 0;
+    }
     if (n == 19 && memcmp(name, "native_relay_status", 19) == 0) {
         return (uint64_t)iso_relay_health_json((char *)dst, cap);
+    }
+    if (n == 13 && memcmp(name, "keep_awake_on", 13) == 0) {
+        return iso_awake_request(true, true, dst, cap);
+    }
+    if (n == 14 && memcmp(name, "keep_awake_off", 14) == 0) {
+        return iso_awake_request(true, false, dst, cap);
+    }
+    if (n == 15 && memcmp(name, "keep_awake_poll", 15) == 0) {
+        return iso_awake_request(false, false, dst, cap);
+    }
+    if (n == 11 && memcmp(name, "power_state", 11) == 0) {
+        int wrote = snprintf((char *)dst, cap, "{\"battery\":%s,\"low_power\":false,\"throttled\":false}",
+                             iso_on_battery() ? "true" : "false");
+        return (wrote > 0 && (size_t)wrote < cap) ? (uint64_t)wrote : 0;
     }
     if (n == 13 && memcmp(name, "process_usage", 13) == 0) {
         struct timespec cpu;

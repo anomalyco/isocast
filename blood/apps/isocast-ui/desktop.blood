@@ -19,6 +19,8 @@ pub const LOOK_CONTROLS: u32 = 2048u32
 pub const LOOK_VERTICAL: u32 = 4096u32
 pub const LOOK_READY: u32 = 8192u32
 pub const LOOK_PALETTE: u32 = 16384u32
+pub const LOOK_CHAT: u32 = 32768u32
+pub const LOOK_REMOTE: u32 = 65536u32
 
 /// Only macOS keeps a Dock icon that can reopen a closed window.
 pub fn outlives_window(os: std.os.Os) -> bool { os is .MacOs }
@@ -64,6 +66,8 @@ pub service UiDesktop {
     fn pick_cancel()
     /// Non-blocking Linux `http`/`https` link opener (OpenURI portal, else xdg-open).
     fn open_url(url: str) -> u64
+    /// Updates the Linux StatusNotifierItem tray icon, tooltip, and DBusMenu snapshot.
+    fn tray_sync(spec: str)
 }
 
 pub layer UiDesktop.Noop: UiDesktop {
@@ -84,6 +88,7 @@ pub layer UiDesktop.Noop: UiDesktop {
     fn pick_take(_id: u64, mut _out: [u8]) -> u64 { 0u64 }
     fn pick_cancel() {}
     fn open_url(_url: str) -> u64 { 0u64 }
+    fn tray_sync(_spec: str) {}
 }
 
 pub extern service MacDesktop {
@@ -111,6 +116,7 @@ pub extern service MacDesktop {
     @target(os: "linux") fn pick_take(id: u64, mut out: [u8]) -> u64 = "ish_linux_pick_take"
     @target(os: "linux") fn pick_cancel() = "ish_linux_pick_cancel"
     @target(os: "linux") fn open_url(url: [u8]) -> u64 = "ish_linux_open_url"
+    @target(os: "linux") fn tray_sync(spec: [u8]) = "ish_linux_tray_sync"
 }
 
 priv fn mac_folder(which: u32) -> str needs { MacDesktop } {
@@ -145,6 +151,7 @@ pub layer UiDesktop.Mac: UiDesktop needs { MacDesktop } {
     fn open_url(url: str) -> u64 {
         if std.os.target() is .Linux { MacDesktop.open_url(url) } else { 0u64 }
     }
+    fn tray_sync(spec: str) { if std.os.target() is .Linux { MacDesktop.tray_sync(spec) } }
 }
 
 /// What the View menu lists: the version for About, then the layouts ⌃1 to ⌃9 open.
@@ -174,6 +181,8 @@ pub fn menu_look(m: Model) -> u32 {
         | (if t.has(.Mixer) { LOOK_MIXER } else { 0u32 })
         | (if m.ed.open == CHANGE { LOOK_TRANSITIONS } else { 0u32 })
         | (if t.has(.Controls) { LOOK_CONTROLS } else { 0u32 })
+        | (if t.has(.Chat) { LOOK_CHAT } else { 0u32 })
+        | (if m.remote_engine { LOOK_REMOTE } else { 0u32 })
         | (if t.has(.Vertical) { LOOK_VERTICAL } else { 0u32 })
         | (if m.ready() { LOOK_READY } else { 0u32 })
         | (if frame_palette_toggle_allowed(m) { LOOK_PALETTE } else { 0u32 })
@@ -203,7 +212,7 @@ pub fn desktop_event(mut m: Model, mut out: Vec<Cmd>, line: str) {
 }
 
 priv fn engine_event(mut m: Model, mut out: Vec<Cmd>, what: str) {
-    if !(m.mode is .Live) || m.connected { return }
+    if !(m.mode is .Live) || m.connected || m.remote_engine { return }
     if what == "starting" { m.engine = .Starting; m.engine_why = "" }
     else if what == "up" { out.push(.Link) }
     else if (try std.text.strip_prefix(what, "down ")) is .Ok(why) { m.engine = .Down; m.engine_why = why; m.replacing = false; m.guidex.restarting = false }
@@ -323,7 +332,7 @@ pub fn handoff_on_hello(mut m: Model, mut out: Vec<Cmd>) {
         match isocast.handoff.check_replacement_build(VERSION, BUILD_COMMIT, running) {
             .Match => {},
             .KeepWarn(w) => set_handoff_notice(mut m, .None, w),
-            .Fail(msg) => m.problem = msg,
+            .Fail(msg) => { m.problem = msg; board_brief_note(mut m, "Engine version mismatch \u{00b7} reopen Isocast") },
         }
         return
     }
@@ -469,10 +478,10 @@ pub fn handoff_on_shutdown_error(mut m: Model, code: i64, msg: str) {
             m.replacing = false
             m.handoff_pending = false
         },
-        .Fail(why) => {
+        .Fail(_why) => {
             m.replacing = false
             m.handoff_pending = false
-            m.note = "shutdown_if_idle: $why"
+            board_brief_note(mut m, "Couldn't restart engine")
         },
     }
 }
@@ -487,8 +496,12 @@ pub fn lose_engine(mut m: Model) -> bool {
     let live = m.on_air()
     let handoff = m.replacing || m.handoff_pending
     if m.replacing { m.replaced_once = true }
-    let again = handoff || m.up_ms == 0 || m.now_ms.saturating_sub(m.up_ms) >= STEADY_MS
-    if !handoff && (running || live) { m.problem = "The engine stopped ${if running { "during a recording" } else { "while live" }}" }
+    let again = !m.remote_engine && (handoff || m.up_ms == 0 || m.now_ms.saturating_sub(m.up_ms) >= STEADY_MS)
+    if !handoff && (running || live) {
+        let what = if running { "during a recording" } else { "while live" }
+        m.problem = if m.remote_engine { "Lost connection to ${far_engine_label(m)} $what" } else { "The engine stopped $what" }
+        board_engine_lost(mut m, running, live)
+    }
     if m.leaving_app is .Stopping | .Asking { m.leaving_app = .None }
     m.pending.clear()
     m.edits.clear()
@@ -770,7 +783,7 @@ test "quitting with a show running asks; stopping first waits until the engine s
     let _ = update(mut n, .QuitStop)
     let bad = n.pending[0].id
     let _ = update(mut n, .Reply("{\"id\":$bad,\"error\":{\"code\":-32000,\"message\":\"stop: disk full\"}}"))
-    assert n.leaving_app is .Asking && n.problem == "Can't stop recording: disk full"
+    assert n.leaving_app is .Asking && n.problem == "Can't stop recording \u{00b7} disk full"
     let keep = update(mut n, .QuitKeep)
     assert keep.len() == 1 && keep[0] is .Quit
     // If recording stops externally while the quit card is open, a second close request quits.

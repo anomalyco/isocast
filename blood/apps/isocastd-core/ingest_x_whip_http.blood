@@ -1,0 +1,1506 @@
+namespace isocastd_core
+
+// Opt-in HTTPS listener for phone browser cameras and standard WHIP (RFC 9725)
+// publishers. Off by default, enabled only by a local person, and never saved
+// across restarts. Serves a minimal capture page at / and /cam, the public leaf
+// certificate at /cert.pem, and WHIP POST/DELETE/OPTIONS under /whip.
+//
+// Security model follows P36:
+// - Accepts only loopback, private, CGNAT, ULA or on-link peers (lan_peer).
+// - Reserves 2 of 8 HTTPS slots for loopback; caps each LAN group at 4.
+// - Constant-time one-time Bearer token (192-bit, TTL 30..3600 s), passed in
+//   the URL fragment (#token=...) to /cam so it never appears in GET lines.
+// - Same-origin check when Origin is present; duplicate headers rejected.
+// - Per-address and LAN-wide auth backoff via WsLogins.
+// - UDP media is pinned to the kernel TCP peer IP by rtc_offer/MediaSocket.
+// - Tokens, resource IDs, Authorization headers, SDPs and keys are never logged.
+
+priv const WHIP_HTTP_SLOTS: u64 = 8
+priv const WHIP_HTTP_LAN_SLOTS: u64 = 6
+priv const WHIP_HTTP_GROUP_SLOTS: u64 = 4
+priv const WHIP_HTTP_MAX_HEAD: u64 = 8192
+priv const WHIP_HTTP_MAX_BODY: u64 = 65536
+priv const WHIP_HTTP_MAX_ENC: u64 = 131072
+priv const WHIP_HTTP_HEAD_MS: u64 = 5000
+priv const WHIP_HTTP_BODY_MS: u64 = 10000
+priv const WHIP_HTTP_WRITE_MS: u64 = 5000
+priv const WHIP_HTTP_ROUTE_MS: u64 = 2000
+priv const WHIP_HTTP_DEFAULT_PORT: u16 = 8443
+priv const WHIP_HTTP_DEFAULT_TTL: u64 = 300
+
+priv linear struct WhipHttpSlot {
+    fd: u64 = 0,
+    tls: Option<tlsx.Conn> = .None,
+}
+
+priv fn dispose_whip_http_slot(move slot: WhipHttpSlot) needs { tlsx.Tls } {
+    let WhipHttpSlot { tls, .. } = move slot
+    if move tls is .Some(c) { tlsx.Tls.close(move c) }
+}
+
+priv fn close_whip_http_slot(mut slot: WhipHttpSlot) needs { tlsx.Tls } {
+    slot.fd = 0
+    if slot.tls.take() is .Some(c) { tlsx.Tls.close(move c) }
+}
+
+priv struct WhipPendingEnable {
+    client: u64,
+    req_id: std.json.Value,
+    bind: str,
+    port: u16,
+    source: str,
+    ttl: u64,
+    issue_token: bool,
+    custom_chain: Vec<Vec<u8>> = [],
+    custom_key: secrets.Secret = secrets.Secret.new([]),
+}
+
+priv struct WhipHttpConn {
+    fd: u64,
+    peer: std.sys.IpAddr,
+    born_ms: u64,
+    due_ms: u64,
+    ready: bool = false,
+    readable: bool = true,
+    drop: bool = false,
+    responded: bool = false,
+    sent_close: bool = false,
+    pending_write: bool = false,
+    header_end: u64 = 0,
+    rx: Vec<u8> = [],
+    tx: Vec<u8> = [],
+    tx_pos: u64 = 0,
+    enc: Vec<u8> = [],
+    enc_pos: u64 = 0,
+    route_serial: u64 = 0,
+    route_done: bool = false,
+    route_src: Option<std.sys.IpAddr> = .None,
+    pending_source: str = "",
+    pending_sdp: str = "",
+    pending_token_gen: u64 = 0,
+}
+
+priv struct WhipHttp {
+    enabled: bool = false,
+    listener: u64 = 0,
+    gen: u64 = 1,
+    bind: str = "127.0.0.1",
+    port: u16 = WHIP_HTTP_DEFAULT_PORT,
+    source: str = "phone",
+    custom_tls: bool = false,
+    cert_chain: Vec<Vec<u8>> = [],
+    key: secrets.Secret = secrets.Secret.new([]),
+    fingerprint: str = "",
+    token: secrets.Secret = secrets.Secret.new([]),
+    token_source: str = "",
+    token_until_ms: u64 = 0,
+    token_expires_at: u64 = 0,
+    token_gen: u64 = 1,
+    token_held_by: u64 = 0,
+    token_used: bool = false,
+    error: str = "",
+    networks: Vec<(std.sys.IpAddr, u8)> = [],
+    logins: WsLogins = WsLogins {},
+    conns: Vec<WhipHttpConn> = [],
+    accepted: Vec<u64> = [],
+    pending_enable: Vec<WhipPendingEnable> = [],
+    closing: Vec<str> = [],
+    publishers: u64 = 0,
+}
+
+priv fn whip_http_wipe_token(mut h: WhipHttp) {
+    h.token.wipe()
+    h.token = secrets.Secret.new([])
+    h.token_until_ms = 0
+    h.token_expires_at = 0
+    h.token_held_by = 0
+    h.token_gen = h.token_gen.wrapping_add(1)
+}
+
+priv fn whip_http_expire_token(mut h: WhipHttp, now_ms: u64) {
+    if h.token_until_ms != 0 && now_ms >= h.token_until_ms {
+        whip_http_wipe_token(mut h)
+    }
+}
+
+priv fn whip_http_token_active(h: WhipHttp, now_ms: u64) -> bool {
+    !h.token.expose().is_empty() && h.token_until_ms != 0 && now_ms < h.token_until_ms
+}
+
+priv fn whip_http_mint_token(mut s: Server, source: str, ttl: u64) -> str
+    needs { Host } fails { isocast.proto.RpcError } {
+    let raw = [0u8; 24]
+    defer std.mem.volatile_zero(mut raw)
+    Host.random(mut raw)
+    if raw == [0u8; 24] { fail wrong_state("whip: secure random unavailable") }
+    let tok = std.enc.base64_str(raw, .UrlNoPad)
+    whip_http_wipe_token(mut s.ingest_x.http)
+    let now_ms = micros() / 1000
+    s.ingest_x.http.token = secrets.Secret.new(std.bytes.of_str(tok))
+    s.ingest_x.http.token_source = source.clone()
+    s.ingest_x.http.token_until_ms = now_ms.saturating_add(ttl.saturating_mul(1000))
+    s.ingest_x.http.token_expires_at = Host.wall().saturating_add(ttl.saturating_mul(1000))
+    s.ingest_x.http.token_used = false
+    pin_credential(mut s.pins, "whip-token", std.bytes.of_str(tok))
+    tok
+}
+
+/// Cancel and fail every queued `whip_listen_enable` request (wiping any
+/// staged custom key) before an explicit disable completes. Kept separate from
+/// `whip_http_stop`, which runs internally during reconfiguration.
+priv fn whip_http_cancel_pending(mut s: Server, reason: str) {
+    let jobs = std.mem.take(mut s.ingest_x.http.pending_enable)
+    for job in move jobs {
+        job.custom_key.wipe()
+        queue_deferred_error(mut s, job.client, job.req_id, "whip_listen_enable", .Null, wrong_state(reason))
+    }
+}
+
+priv fn whip_http_stop(mut s: Server, mut io: reactor.Loop) needs { reactor.Reactor } {
+    if s.ingest_x.http.listener != 0 {
+        reactor.Reactor.close_handle(mut io, s.ingest_x.http.listener) ?? ()
+        s.ingest_x.http.listener = 0
+    }
+    for fd in std.mem.take(mut s.ingest_x.http.accepted) {
+        reactor.Reactor.close_handle(mut io, fd) ?? ()
+    }
+    for c in mut s.ingest_x.http.conns {
+        c.rx.zeroize()
+        std.text.zeroize(mut c.pending_sdp)
+        c.drop = true
+    }
+    s.ingest_x.http.enabled = false
+    s.ingest_x.http.gen = s.ingest_x.http.gen.wrapping_add(1)
+    whip_http_wipe_token(mut s.ingest_x.http)
+    s.ingest_x.http.key.wipe()
+    s.ingest_x.http.key = secrets.Secret.new([])
+    s.ingest_x.http.cert_chain.clear()
+    s.ingest_x.http.fingerprint = ""
+    s.ingest_x.http.custom_tls = false
+    s.ingest_x.http.closing.clear()
+    s.ingest_x.http.publishers = 0
+}
+
+priv fn whip_http_shutdown(mut s: Server, mut io: reactor.Loop) needs { reactor.Reactor } {
+    for p in mut s.ingest_x.http.pending_enable { p.custom_key.wipe() }
+    s.ingest_x.http.pending_enable.clear()
+    whip_http_stop(mut s, mut io)
+    for c in std.mem.take(mut s.ingest_x.http.conns) {
+        reactor.Reactor.close_handle(mut io, c.fd) ?? ()
+    }
+}
+
+priv fn whip_http_der_to_pem(der: [u8]) -> str {
+    let b64 = std.enc.base64_str(der, .Standard)
+    let out = "-----BEGIN CERTIFICATE-----\n"
+    let i = 0u64
+    while i < b64.len() {
+        let end = std.num.min(i + 64, b64.len())
+        out.push(b64[i..end])
+        out.push("\n")
+        i = end
+    }
+    out.push("-----END CERTIFICATE-----\n")
+    out
+}
+
+priv fn whip_http_parse_pem(bytes: [u8], want_key: bool) -> Vec<Vec<u8>> fails { isocast.proto.RpcError } {
+    let field = if want_key { "key_file" } else { "cert_file" }
+    if bytes.is_empty() { fail isocast.proto.invalid("$field: file is empty") }
+    if bytes[0] == 0x30 {
+        return [bytes.to_vec()]
+    }
+    let text = std.text.from_utf8_slice(bytes) ?? fail isocast.proto.invalid("$field: expected PEM or DER")
+    defer { if want_key { std.text.zeroize(mut text) } }
+    let blocks: Vec<Vec<u8>> = []
+    let in_block = false
+    let cur = ""
+    defer { if want_key { std.text.zeroize(mut cur) } }
+    let want_label = if want_key { "PRIVATE KEY" } else { "CERTIFICATE" }
+    let active_label = ""
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        if !in_block {
+            if line.starts_with("-----BEGIN ") && line.ends_with("-----") && line.len() > 16 {
+                let label = line[11..line.len() - 5].clone()
+                if want_key && label == "ENCRYPTED PRIVATE KEY" {
+                    fail isocast.proto.invalid("key_file: expected an unencrypted PKCS#8 key")
+                }
+                if label == want_label {
+                    in_block = true
+                    active_label = label
+                    cur = ""
+                } else if want_key {
+                    fail isocast.proto.invalid("key_file: expected an unencrypted PKCS#8 PEM or DER key")
+                }
+            }
+        } else if line.starts_with("-----END ") && line.ends_with("-----") && line.len() > 14 {
+            let label = line[9..line.len() - 5]
+            if label != active_label { fail isocast.proto.invalid("$field: mismatched PEM footer") }
+            let der = std.enc.base64_decode_vec(cur, .Standard) ?? fail isocast.proto.invalid("$field: invalid PEM base64")
+            if der.is_empty() { fail isocast.proto.invalid("$field: empty PEM block") }
+            blocks.push(move der)
+            if want_key { std.text.zeroize(mut cur) }
+            cur = ""
+            in_block = false
+            if blocks.len() > 10 { fail isocast.proto.invalid("$field: at most 10 certificates in chain") }
+        } else {
+            cur.push(line)
+        }
+    }
+    if in_block || blocks.is_empty() {
+        fail isocast.proto.invalid(if want_key { "key_file: no unencrypted PKCS#8 key found" } else { "cert_file: no certificate found" })
+    }
+    if want_key && blocks.len() != 1 {
+        fail isocast.proto.invalid("key_file: expected a single key")
+    }
+    blocks
+}
+
+priv fn whip_http_add_san(ip: std.sys.IpAddr, mut list: Vec<str>) {
+    if ip == .V4(std.sys.Ipv4Addr.UNSPECIFIED) || ip == .V6(std.sys.Ipv6Addr.UNSPECIFIED) { return }
+    if ip is .V6(v) && v.octets()[0] == 0xfe && (v.octets()[1] & 0xc0) == 0x80 { return }
+    let entry = "IP:${ip.text()}"
+    if !list.contains(entry) && list.len() < 16 { list.push(entry) }
+}
+
+priv fn whip_http_san_list(bind: str, networks: [(std.sys.IpAddr, u8)]) -> str {
+    let items: Vec<str> = ["DNS:localhost", "IP:127.0.0.1", "IP:::1"]
+    if (try std.sys.IpAddr.parse(bind)) is .Ok(ip) { whip_http_add_san(ip, mut items) }
+    for (ip, _) in networks { whip_http_add_san(ip, mut items) }
+    let out = ""
+    for entry in items {
+        let extra = if out.is_empty() { entry.len() } else { entry.len() + 1 }
+        if out.len() + extra > 500 { break }
+        if !out.is_empty() { out.push(",") }
+        out.push(entry)
+    }
+    out
+}
+
+priv fn whip_http_endpoints(h: WhipHttp) -> Vec<str> {
+    if !h.enabled || h.listener == 0 { return [] }
+    let bound = std.sys.SocketAddr.parse_ip(h.bind, h.port) ?? return []
+    isocast.remote.endpoints(bound, h.networks)
+}
+
+priv fn whip_http_bind_warning(bind: str) -> str {
+    if isocast.proto.ingest_is_loopback(bind) { return "" }
+    "Listening on $bind: devices on your local network can reach the WHIP listener. Publishing still requires the one-time token."
+}
+
+priv fn whip_http_tls_note(h: WhipHttp) -> str {
+    if h.custom_tls { return "Using your TLS certificate." }
+    if isocast.proto.ingest_is_loopback(h.bind) {
+        return "Self-signed HTTPS (P-256, 24 h) on loopback only. Only this computer or a local HTTPS proxy can reach it."
+    }
+    "Self-signed HTTPS (P-256, 24 h). Your phone browser will warn once; check the SHA-256 fingerprint before continuing, or choose a trusted certificate (such as mkcert or Tailscale)."
+}
+
+priv fn whip_http_status_json(h: WhipHttp, now_ms: u64, include_addresses: bool) -> std.json.Value {
+    let active = whip_http_token_active(h, now_ms)
+    let left_s = if active { (h.token_until_ms.saturating_sub(now_ms) + 999) / 1000 } else { 0u64 }
+    let b = std.json.object()
+    b.push("enabled", isocast.proto.value(h.enabled))
+    b.push("running", isocast.proto.value(h.enabled && h.listener != 0))
+    b.push("bind", isocast.proto.string(h.bind))
+    b.push("port", isocast.proto.value(h.port))
+    b.push("source", isocast.proto.string(h.source))
+    b.push("tls", isocast.proto.string(if h.custom_tls { "custom" } else { "self_signed" }))
+    b.push("fingerprint_sha256", isocast.proto.string(h.fingerprint))
+    b.push("token_active", isocast.proto.value(active))
+    b.push("token_used", isocast.proto.value(h.token_used))
+    b.push("token_expires_at", isocast.proto.value(if active { h.token_expires_at } else { 0u64 }))
+    b.push("token_expires_in_seconds", isocast.proto.value(left_s))
+    b.push("publishers", isocast.proto.value(h.publishers))
+    b.push("error", if h.error.is_empty() { .Null } else { isocast.proto.string(h.error) })
+    if include_addresses {
+        let eps = whip_http_endpoints(h)
+        b.push("addresses", isocast.proto.value(eps))
+        b.push("endpoint_urls", isocast.proto.value(["https://$ep/whip/${h.source}" for ep in eps]))
+        b.push("tls_note", isocast.proto.string(whip_http_tls_note(h)))
+        let bw = whip_http_bind_warning(h.bind)
+        if !bw.is_empty() && h.enabled { b.push("bind_warning", isocast.proto.string(bw)) }
+    }
+    b.finish()
+}
+
+priv fn whip_http_token_reply(h: WhipHttp, tok: str, now_ms: u64, include_cert: bool) -> std.json.Value {
+    let base = whip_http_status_json(h, now_ms, true)
+    let eps = whip_http_endpoints(h)
+    let src = if h.token_source.is_empty() { h.source.clone() } else { h.token_source.clone() }
+    let extra = std.json.object()
+    if !tok.is_empty() {
+        let caps = ["https://$ep/cam#token=$tok&source=$src" for ep in eps]
+        extra.push("token", isocast.proto.string(tok))
+        extra.push("capture_url", if caps.is_empty() { .Null } else { isocast.proto.string(caps[0]) })
+        extra.push("capture_urls", isocast.proto.value(caps))
+    }
+    extra.push("endpoint_url", if eps.is_empty() { .Null } else { isocast.proto.string("https://${eps[0]}/whip/$src") })
+    if include_cert && !h.cert_chain.is_empty() {
+        extra.push("cert_pem", isocast.proto.string(whip_http_der_to_pem(h.cert_chain[0].view_of())))
+    }
+    isocast.proto.merge_patch(base, extra.finish())
+}
+
+priv fn whip_http_valid_source_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' { return false }
+    }
+    true
+}
+
+priv fn whip_http_queue_enable(mut s: Server, req: isocast.proto.Request)
+    needs { std.sys.Fs } fails { isocast.proto.RpcError } {
+    let p = req.params
+    let bind = s.ingest_x.http.bind.clone()
+    let port = s.ingest_x.http.port
+    let source = s.ingest_x.http.source.clone()
+    let ttl = WHIP_HTTP_DEFAULT_TTL
+    let issue_token = true
+    let cert_path = ""
+    let key_path = ""
+    if !p.is_null() {
+        let .Object { keys, values } = p else {
+            fail isocast.proto.invalid("params: expected an object")
+        }
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            let v = values.get(i)
+            if v.is_null() { continue }
+            match k {
+                "bind" => {
+                    bind = v.as_str() ?? fail isocast.proto.invalid("bind: expected a bare IPv4 or IPv6 address")
+                },
+                "port" => {
+                    let n = v.as_u64() ?? 0
+                    if n == 0 || n > 65535 { fail isocast.proto.invalid("port: expected 1..65535") }
+                    port = n.to_u16()
+                },
+                "source" => {
+                    source = v.as_str() ?? fail isocast.proto.invalid("source: expected a source id")
+                },
+                "ttl_seconds" => {
+                    let n = v.as_u64() ?? 0
+                    if n < 30 || n > 3600 { fail isocast.proto.invalid("ttl_seconds: expected 30..3600") }
+                    ttl = n
+                },
+                "issue_token" => {
+                    issue_token = v.as_bool() ?? fail isocast.proto.invalid("issue_token: expected true or false")
+                },
+                "cert_file" => {
+                    cert_path = v.as_str() ?? fail isocast.proto.invalid("cert_file: expected a file path")
+                },
+                "key_file" => {
+                    key_path = v.as_str() ?? fail isocast.proto.invalid("key_file: expected a file path")
+                },
+                _ => fail isocast.proto.invalid("$k: unknown field; expected bind, port, source, ttl_seconds, issue_token, cert_file or key_file"),
+            }
+        }
+    }
+    if bind.starts_with("[") || !isocast.proto.ingest_ip_allowed(bind, true) {
+        fail isocast.proto.invalid("bind: expected a bare IPv4 or IPv6 address (such as 127.0.0.1, 0.0.0.0 or a LAN IP)")
+    }
+    if !whip_http_valid_source_id(source) {
+        fail isocast.proto.invalid("source: expected 1..64 ASCII letters, digits, '-', '_' or '.'")
+    }
+    if cert_path.is_empty() != key_path.is_empty() {
+        fail isocast.proto.invalid("cert_file: supply both cert_file and key_file, or omit both for self-signed HTTPS")
+    }
+    let custom_chain: Vec<Vec<u8>> = []
+    let custom_key = secrets.Secret.new([])
+    errdefer custom_key.wipe()
+    if !cert_path.is_empty() {
+        let rc = resolve_local_path(s, cert_path, "cert_file")?
+        let rk = resolve_local_path(s, key_path, "key_file")?
+        let cb = std.sys.Fs.read_regular_bounded_nofollow(rc, 65536) ?? fail isocast.proto.invalid("cert_file: cannot read regular file (max 64 KiB)")
+        let kb = std.sys.Fs.read_regular_bounded_nofollow(rk, 65536) ?? fail isocast.proto.invalid("key_file: cannot read regular file (max 64 KiB)")
+        defer kb.zeroize()
+        custom_chain = whip_http_parse_pem(cb.view_of(), false)?
+        let keys = whip_http_parse_pem(kb.view_of(), true)?
+        custom_key = secrets.Secret.new(keys[0].view_of())
+        for item in mut keys { item.zeroize() }
+    }
+    if s.ingest_x.http.pending_enable.len() >= 4 {
+        fail wrong_state("whip_listen_enable: busy")
+    }
+    s.ingest_x.http.pending_enable.push(WhipPendingEnable {
+        client: req.client_id, req_id: req.id.clone(), bind, port, source, ttl, issue_token,
+        custom_chain, custom_key,
+    })
+}
+
+priv fn whip_http_token_rpc(mut s: Server, p: std.json.Value) -> std.json.Value
+    needs { Host } fails { isocast.proto.RpcError } {
+    if !s.ingest_x.http.enabled || s.ingest_x.http.listener == 0 {
+        fail wrong_state("whip_listen_token: enable the WHIP listener first")
+    }
+    let source = s.ingest_x.http.source.clone()
+    let ttl = WHIP_HTTP_DEFAULT_TTL
+    let revoke = false
+    if !p.is_null() {
+        let .Object { keys, values } = p else { fail isocast.proto.invalid("params: expected an object") }
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            let v = values.get(i)
+            if v.is_null() { continue }
+            match k {
+                "source" => source = v.as_str() ?? fail isocast.proto.invalid("source: expected a source id"),
+                "ttl_seconds" => {
+                    let n = v.as_u64() ?? 0
+                    if n < 30 || n > 3600 { fail isocast.proto.invalid("ttl_seconds: expected 30..3600") }
+                    ttl = n
+                },
+                "revoke" => revoke = v.as_bool() ?? fail isocast.proto.invalid("revoke: expected true or false"),
+                _ => fail isocast.proto.invalid("$k: unknown field; expected source, ttl_seconds or revoke"),
+            }
+        }
+    }
+    if !whip_http_valid_source_id(source) {
+        fail isocast.proto.invalid("source: expected 1..64 ASCII letters, digits, '-', '_' or '.'")
+    }
+    let now_ms = micros() / 1000
+    if revoke {
+        whip_http_wipe_token(mut s.ingest_x.http)
+        return whip_http_status_json(s.ingest_x.http, now_ms, true)
+    }
+    s.ingest_x.http.source = source.clone()
+    let tok = whip_http_mint_token(mut s, source, ttl)?
+    defer std.text.zeroize(mut tok)
+    whip_http_token_reply(s.ingest_x.http, tok, now_ms, false)
+}
+
+priv fn whip_http_open_tls(chain: Vec<Vec<u8>>, key_bytes: [u8]) -> tlsx.Conn
+    needs { tlsx.Tls } fails { Fault } {
+    let id = tlsx.Identity {
+        cert_chain_der: chain.clone(),
+        key_pkcs8_der: std.crypto.Secret.new(key_bytes.to_vec()),
+    }
+    let cfg = tlsx.ServerConfig {
+        identity: move id,
+        min_version: .Tls12,
+        max_version: .Tls13,
+        alpn: [],
+        client_auth: .None,
+        max_bio_bytes: 65536,
+    }
+    defer cfg.wipe()
+    tlsx.Tls.open_server(cfg) ?? fail fault("whip: TLS server configuration failed")
+}
+
+priv fn whip_http_apply_enable(mut s: Server, mut io: reactor.Loop, move job: WhipPendingEnable) -> std.json.Value
+    needs { Host, reactor.Reactor, tlsx.Tls, Rtc } fails { isocast.proto.RpcError } {
+    defer job.custom_key.wipe()
+    let networks = reactor.Reactor.interfaces()
+    let is_custom = !job.custom_chain.is_empty()
+    let chain: Vec<Vec<u8>> = []
+    let key = secrets.Secret.new([])
+    defer key.wipe()
+    if is_custom {
+        chain = job.custom_chain.clone()
+        key = secrets.Secret.new(job.custom_key.expose())
+        // Validate cert chain and private-key match before stopping any active listener.
+        let probe = whip_http_open_tls(chain, key.expose()) ?? fail isocast.proto.invalid("cert_file: certificate and key_file do not match or are invalid")
+        tlsx.Tls.close(move probe)
+    } else {
+        let sans = whip_http_san_list(job.bind, networks)
+        let id = Rtc.server_identity(sans) ?? fail wrong_state("whip: cannot generate TLS certificate")
+        defer id.wipe()
+        chain = id.cert_chain_der.clone()
+        key = secrets.Secret.new(id.key_pkcs8_der.expose_bytes())
+        let probe = whip_http_open_tls(chain, key.expose()) ?? fail wrong_state("whip: TLS server unavailable")
+        tlsx.Tls.close(move probe)
+    }
+    let fp = webrtc.format_fingerprint(std.crypto.sha256(chain[0].view_of()))
+    whip_http_stop(mut s, mut io)
+    let fd = reactor.Reactor.listen_tcp(mut io, job.bind, job.port) ?? {
+        s.ingest_x.http.error = "Cannot listen on ${job.bind}:${job.port}"
+        fail wrong_state("bind: cannot listen on ${job.bind}:${job.port}")
+    }
+    errdefer { reactor.Reactor.close_handle(mut io, fd) ?? () }
+    let .Ip(bound) = (reactor.Reactor.local_addr(io, fd) ?? fail wrong_state("whip: listener address unavailable"))
+        else { fail wrong_state("whip: expected TCP listener") }
+    s.ingest_x.http.listener = fd
+    s.ingest_x.http.enabled = true
+    s.ingest_x.http.bind = bound.ip().text()
+    s.ingest_x.http.port = bound.port()
+    s.ingest_x.http.source = job.source.clone()
+    s.ingest_x.http.custom_tls = is_custom
+    s.ingest_x.http.cert_chain = move chain
+    s.ingest_x.http.key = secrets.Secret.new(key.expose())
+    s.ingest_x.http.fingerprint = fp
+    s.ingest_x.http.networks = networks
+    s.ingest_x.http.error = ""
+    s.ingest_x.http.logins = WsLogins {}
+    let tok = if job.issue_token { whip_http_mint_token(mut s, job.source, job.ttl)? } else { "" }
+    defer std.text.zeroize(mut tok)
+    whip_http_token_reply(s.ingest_x.http, tok, micros() / 1000, true)
+}
+
+priv fn whip_http_event(mut s: Server, mut io: reactor.Loop, event: reactor.Event, fd: u64) -> bool
+    needs { reactor.Reactor } {
+    let listener = s.ingest_x.http.listener
+    if event is .Accepted { listener: l, conn, .. } && listener != 0 && l == listener {
+        if s.ingest_x.http.accepted.len() + s.ingest_x.http.conns.len() >= WHIP_HTTP_SLOTS * 2 {
+            reactor.Reactor.close_handle(mut io, conn) ?? ()
+        } else {
+            s.ingest_x.http.accepted.push(conn)
+        }
+        return true
+    }
+    if fd != 0 && listener != 0 && fd == listener {
+        if event is .Closed { .. } {
+            whip_http_stop(mut s, mut io)
+            s.ingest_x.http.error = "whip: listener stopped"
+        }
+        return true
+    }
+    if fd != 0 && (s.ingest_x.http.conns.find_index { c => c.fd == fd }) is .Some(i) {
+        if event is .Closed { .. } { s.ingest_x.http.conns[i].drop = true }
+        if event is .Readable { .. } { s.ingest_x.http.conns[i].readable = true }
+        return true
+    }
+    false
+}
+
+priv fn whip_http_route(mut s: Server, serial: u64, src: Option<std.sys.IpAddr>) {
+    if (s.ingest_x.http.conns.find_index { c => c.route_serial == serial && serial != 0 }) is .Some(i) {
+        s.ingest_x.http.conns[i].route_done = true
+        s.ingest_x.http.conns[i].route_src = src
+    }
+}
+
+priv fn whip_http_admit(h: WhipHttp, peer: std.sys.IpAddr) -> bool {
+    if h.conns.len() >= WHIP_HTTP_SLOTS { return false }
+    if loopback_ip(peer) { return true }
+    let group = address_group(peer)
+    let lan = 0u64
+    let same = 0u64
+    for c in h.conns {
+        if !loopback_ip(c.peer) {
+            lan += 1
+            if address_group(c.peer) == group { same += 1 }
+        }
+    }
+    lan < WHIP_HTTP_LAN_SLOTS && same < WHIP_HTTP_GROUP_SLOTS
+}
+
+priv struct WhipHttpReq {
+    method: str,
+    path: str,
+    host: str,
+    origin: str,
+    has_origin: bool,
+    content_type: str,
+    bearer: str,
+    body: str,
+}
+
+priv enum WhipHttpParsed {
+    NeedMore,
+    Bad(u16, str),
+    Ok(WhipHttpReq),
+}
+
+priv fn whip_http_find_head_end(data: [u8]) -> Option<u64> {
+    if data.len() < 4 { return .None }
+    for i in 0..=data.len() - 4 {
+        if data[i] == 13 && data[i + 1] == 10 && data[i + 2] == 13 && data[i + 3] == 10 {
+            return .Some(i + 4)
+        }
+    }
+    .None
+}
+
+priv fn whip_http_ascii_token(bytes: [u8]) -> bool {
+    if bytes.is_empty() { return false }
+    for b in bytes {
+        if b <= 32 || b >= 127 { return false }
+    }
+    true
+}
+
+priv fn whip_http_ascii_printable(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b < 32 || b >= 127 { return false }
+    }
+    true
+}
+
+/// Compare the first 7 raw bytes against "bearer " (ASCII case-insensitive)
+/// before taking any string slice, so a multi-byte UTF-8 character straddling
+/// offset 7 can never trigger a string-boundary trap.
+priv fn whip_http_has_bearer(vb: [u8]) -> bool {
+    vb.len() > 7 &&
+        (vb[0] == 'b' || vb[0] == 'B') &&
+        (vb[1] == 'e' || vb[1] == 'E') &&
+        (vb[2] == 'a' || vb[2] == 'A') &&
+        (vb[3] == 'r' || vb[3] == 'R') &&
+        (vb[4] == 'e' || vb[4] == 'E') &&
+        (vb[5] == 'r' || vb[5] == 'R') &&
+        vb[6] == ' '
+}
+
+priv fn whip_http_parse(data: [u8], mut header_end: u64) -> WhipHttpParsed {
+    if header_end == 0 {
+        let .Some(end) = whip_http_find_head_end(data) else {
+            if data.len() > WHIP_HTTP_MAX_HEAD { return .Bad(431, "Header too large") }
+            return .NeedMore
+        }
+        if end > WHIP_HTTP_MAX_HEAD { return .Bad(431, "Header too large") }
+        header_end = end
+    }
+    let head_bytes = data[0..header_end - 4]
+    for b in head_bytes {
+        if (b < 32 && b != '\r' && b != '\n' && b != '\t') || b == 127 {
+            return .Bad(400, "Invalid request")
+        }
+    }
+    let head_str = std.text.from_utf8_slice(head_bytes) ?? return .Bad(400, "Invalid request")
+    defer std.text.zeroize(mut head_str)
+    let lines = head_str.split("\r\n")
+    if lines.is_empty() || lines.len() > 64 { return .Bad(400, "Invalid request") }
+    if lines[0].contains("\r") || lines[0].contains("\n") { return .Bad(400, "Invalid request line") }
+    let req_parts = lines[0].split(" ")
+    if req_parts.len() != 3 { return .Bad(400, "Invalid request line") }
+    let method = req_parts[0].clone()
+    let target = req_parts[1].clone()
+    let ver = req_parts[2]
+    if !whip_http_ascii_token(std.bytes.of_str(method)) { return .Bad(400, "Invalid method") }
+    if ver != "HTTP/1.1" && ver != "HTTP/1.0" { return .Bad(505, "HTTP version not supported") }
+    if !target.starts_with("/") || target.len() > 512 || !whip_http_ascii_token(std.bytes.of_str(target)) {
+        return .Bad(400, "Invalid target")
+    }
+    let path = if (try target.split_once("?")) is .Ok(pair) { pair.before.clone() } else { target.clone() }
+    let host = ""
+    let has_host = false
+    let origin = ""
+    let has_origin = false
+    let content_type = ""
+    let has_ct = false
+    let bearer = ""
+    let has_auth = false
+    let content_len = 0u64
+    let has_cl = false
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.contains("\n") || line.contains("\r") { return .Bad(400, "Invalid header") }
+        let .Ok(pair) = try line.split_once(":") else { return .Bad(400, "Invalid header") }
+        if !whip_http_ascii_token(std.bytes.of_str(pair.before)) { return .Bad(400, "Invalid header") }
+        let name = std.text.ascii_lower_str(pair.before)
+        let val = pair.after.trim()
+        if name == "transfer-encoding" { return .Bad(501, "Transfer-Encoding not supported") }
+        if name == "host" {
+            if has_host || val.is_empty() || !whip_http_ascii_token(std.bytes.of_str(val)) {
+                return .Bad(400, "Invalid Host")
+            }
+            has_host = true
+            host = val.clone()
+        } else if name == "origin" {
+            if has_origin { return .Bad(403, "Duplicate Origin") }
+            if !whip_http_ascii_token(std.bytes.of_str(val)) { return .Bad(403, "Invalid Origin") }
+            has_origin = true
+            origin = val.clone()
+        } else if name == "content-type" {
+            if has_ct { return .Bad(400, "Duplicate Content-Type") }
+            has_ct = true
+            let media = if (try val.split_once(";")) is .Ok(p) { p.before.trim() } else { val }
+            if !whip_http_ascii_printable(std.bytes.of_str(media)) { return .Bad(400, "Invalid Content-Type") }
+            content_type = std.text.ascii_lower_str(media)
+        } else if name == "authorization" {
+            if has_auth { return .Bad(400, "Duplicate Authorization") }
+            has_auth = true
+            let vb = std.bytes.of_str(val)
+            if whip_http_has_bearer(vb) && whip_http_ascii_printable(vb[7..]) {
+                bearer = val[7..].trim().clone()
+            }
+        } else if name == "content-length" {
+            if has_cl || val.is_empty() || val.len() > 10 { return .Bad(400, "Invalid Content-Length") }
+            for j in 0..val.len() {
+                let b = val.byte(j)
+                if b < '0' || b > '9' { return .Bad(400, "Invalid Content-Length") }
+            }
+            content_len = std.num.parse_u64(val) ?? return .Bad(400, "Invalid Content-Length")
+            if content_len > WHIP_HTTP_MAX_BODY { return .Bad(413, "Payload too large") }
+            has_cl = true
+        }
+    }
+    if ver == "HTTP/1.1" && !has_host { return .Bad(400, "Missing Host") }
+    if data.len() < header_end + content_len { return .NeedMore }
+    let body = if content_len == 0 { "" } else {
+        std.text.from_utf8_slice(data[header_end..header_end + content_len]) ?? return .Bad(400, "Invalid UTF-8 body")
+    }
+    .Ok(WhipHttpReq { method, path, host, origin, has_origin, content_type, bearer, body })
+}
+
+priv fn whip_http_reason(code: u16) -> str {
+    match code {
+        200 => "OK", 201 => "Created", 204 => "No Content",
+        400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden",
+        404 => "Not Found", 405 => "Method Not Allowed", 409 => "Conflict",
+        413 => "Payload Too Large", 415 => "Unsupported Media Type",
+        429 => "Too Many Requests", 431 => "Request Header Fields Too Large",
+        501 => "Not Implemented", 503 => "Service Unavailable", 505 => "HTTP Version Not Supported",
+        _ => "Error",
+    }
+}
+
+priv fn whip_http_response(code: u16, content_type: str, extra: str, body: str) -> Vec<u8> {
+    let head = "HTTP/1.1 $code ${whip_http_reason(code)}\r\n"
+    head.push("Connection: close\r\n")
+    head.push("Cache-Control: no-store\r\n")
+    head.push("X-Content-Type-Options: nosniff\r\n")
+    head.push("Referrer-Policy: no-referrer\r\n")
+    if !content_type.is_empty() { head.push("Content-Type: $content_type\r\n") }
+    if !extra.is_empty() { head.push(extra) }
+    head.push("Content-Length: ${body.len()}\r\n\r\n")
+    let out = Vec.new<u8>()
+    out.push_bytes(head)
+    out.push_bytes(body)
+    out
+}
+
+priv fn whip_http_page() -> str {
+    r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Isocast Phone Camera</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;background:#121214;color:#f4f4f5;font:15px/1.4 -apple-system,BlinkMacSystemFont,system-ui,sans-serif}
+main{display:flex;flex-direction:column;height:100%;padding:12px;gap:12px}
+#stage{position:relative;flex:1;min-height:0;background:#0b0b0c;border:1px solid #232327;border-radius:6px;overflow:hidden;display:flex;align-items:center;justify-content:center}
+video{width:100%;height:100%;object-fit:contain;background:#0b0b0c}
+#status{font-size:13px;color:#9a9aa2;min-height:20px;text-align:center}
+#status.err{color:#f87171}
+#status.live{color:#4ade80}
+#bar{display:flex;gap:8px;justify-content:center;padding-bottom:env(safe-area-inset-bottom)}
+button{appearance:none;border:1px solid #34343a;background:#212125;color:#f4f4f5;border-radius:6px;padding:10px 16px;font:inherit;font-size:14px;cursor:pointer}
+button.primary{background:#f4f4f5;color:#121214;border-color:#f4f4f5;font-weight:600}
+button:disabled{opacity:.45;cursor:default}
+</style>
+</head>
+<body>
+<main>
+<div id="stage"><video id="v" playsinline muted autoplay></video></div>
+<div id="status">Checking link...</div>
+<div id="bar">
+<button id="flip" type="button">Flip</button>
+<button id="mic" type="button">Mic on</button>
+<button id="go" type="button" class="primary">Start</button>
+</div>
+</main>
+<script>
+(function(){
+  var params = new URLSearchParams(location.hash.replace(/^#/, ""));
+  var token = params.get("token") || "";
+  var source = params.get("source") || "";
+  if (location.hash) { try { history.replaceState(null, "", location.pathname); } catch (_) {} }
+  var v = document.getElementById("v");
+  var st = document.getElementById("status");
+  var bFlip = document.getElementById("flip");
+  var bMic = document.getElementById("mic");
+  var bGo = document.getElementById("go");
+  var facing = "environment", activeFacing = "environment", micOn = true, stream = null, pc = null, resource = "";
+  var live = false, starting = false, flipping = false, gen = 0, flipSeq = 0;
+  function say(msg, cls) { st.textContent = msg; st.className = cls || ""; }
+  function stopTracks(s) {
+    if (!s) return;
+    s.getTracks().forEach(function(t){ try { t.stop(); } catch (_) {} });
+  }
+  function deleteResource(loc) {
+    if (!loc) return;
+    try {
+      var p = fetch(loc, { method: "DELETE", keepalive: true });
+      if (p && p.catch) p.catch(function(){});
+    } catch (_) {}
+  }
+  function releaseStream() {
+    var cur = stream; stream = null;
+    v.srcObject = null;
+    stopTracks(cur);
+  }
+  function cleanup(sendDel) {
+    gen++;
+    flipSeq++;
+    live = false;
+    starting = false;
+    flipping = false;
+    releaseStream();
+    var p = pc; pc = null;
+    if (p) {
+      p.onconnectionstatechange = null;
+      try { p.close(); } catch (_) {}
+    }
+    var loc = resource; resource = "";
+    if (sendDel) deleteResource(loc);
+    bGo.textContent = "Start";
+    bGo.disabled = !token;
+  }
+  if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    say("Camera access requires HTTPS. Open the link from Isocast.", "err");
+    bFlip.disabled = bMic.disabled = bGo.disabled = true;
+    return;
+  }
+  if (!token) {
+    say("Scan the code in Isocast to connect.", "err");
+    bGo.disabled = true;
+  } else {
+    say("Ready. Tap Start to send camera and mic.");
+  }
+  async function openCam(targetFacing, myGen, myFlip) {
+    var next = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: targetFacing }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+    });
+    if (myGen !== gen || myFlip !== flipSeq) {
+      stopTracks(next);
+      return null;
+    }
+    var vt = next.getVideoTracks()[0];
+    if (!vt) {
+      stopTracks(next);
+      throw new Error("No camera track available.");
+    }
+    var prev = stream;
+    stream = next;
+    stopTracks(prev);
+    stream.getAudioTracks().forEach(function(t){ t.enabled = micOn; });
+    v.srcObject = stream;
+    if (pc) {
+      var at = stream.getAudioTracks()[0];
+      pc.getSenders().forEach(function(s){
+        try {
+          var rp = null;
+          if (s.track && s.track.kind === "video") rp = s.replaceTrack(vt);
+          else if (s.track && s.track.kind === "audio" && at) rp = s.replaceTrack(at);
+          if (rp && rp.catch) rp.catch(function(){});
+        } catch (_) {}
+      });
+    }
+    return stream;
+  }
+  async function runFlip(myGen) {
+    flipping = true;
+    try {
+      while (myGen === gen && live && pc && facing !== activeFacing) {
+        var target = facing;
+        var prevFacing = activeFacing;
+        var myFlip = ++flipSeq;
+        // Release the current camera before requesting the replacement so
+        // single-camera mobile devices do not fail with NotReadableError.
+        releaseStream();
+        var got = null, err = null;
+        try {
+          got = await openCam(target, myGen, myFlip);
+        } catch (e) {
+          err = e;
+        }
+        if (myGen !== gen || !live || !pc) return;
+        if (got) {
+          activeFacing = target;
+          continue;
+        }
+        var restored = null;
+        try {
+          restored = await openCam(prevFacing, myGen, ++flipSeq);
+        } catch (_) {}
+        if (myGen !== gen || !live || !pc) return;
+        if (restored) {
+          activeFacing = prevFacing;
+          facing = prevFacing;
+          say(err && err.message ? err.message : "Could not switch camera.", "err");
+          return;
+        }
+        cleanup(true);
+        say(err && err.message ? err.message : "Could not switch camera.", "err");
+        return;
+      }
+    } finally {
+      if (myGen === gen) flipping = false;
+    }
+  }
+  function preferH264(tx) {
+    if (!tx.setCodecPreferences || typeof RTCRtpSender === "undefined" || !RTCRtpSender.getCapabilities) return;
+    var caps = RTCRtpSender.getCapabilities("video");
+    if (!caps || !caps.codecs) return;
+    var h264 = caps.codecs.filter(function(c){ return c.mimeType.toLowerCase() === "video/h264"; });
+    if (!h264.length) return;
+    h264.sort(function(a, b){
+      var sa = (a.sdpFmtpLine || "").indexOf("42e01f") >= 0 ? 0 : 1;
+      var sb = (b.sdpFmtpLine || "").indexOf("42e01f") >= 0 ? 0 : 1;
+      return sa - sb;
+    });
+    var rest = caps.codecs.filter(function(c){ return c.mimeType.toLowerCase() !== "video/h264"; });
+    try { tx.setCodecPreferences(h264.concat(rest)); } catch (_) {}
+  }
+  function stopSend() {
+    cleanup(true);
+    say(token ? "Stopped." : "Stopped. Create a new link in Isocast to reconnect.");
+  }
+  async function startSend() {
+    if (!token || starting || live) return;
+    var myGen = ++gen;
+    var myFlip = ++flipSeq;
+    starting = true;
+    bGo.disabled = true;
+    say("Opening camera...");
+    try {
+      var startFacing = facing;
+      var s = await openCam(startFacing, myGen, myFlip);
+      if (!s || myGen !== gen) return;
+      activeFacing = startFacing;
+      say("Connecting...");
+      var peer = new RTCPeerConnection({ bundlePolicy: "max-bundle", rtcpMuxPolicy: "require", iceServers: [] });
+      pc = peer;
+      var vt = s.getVideoTracks()[0];
+      var at = s.getAudioTracks()[0];
+      if (!vt) throw new Error("No camera track available.");
+      var vtx = peer.addTransceiver(vt, { direction: "sendonly", streams: [s] });
+      preferH264(vtx);
+      if (at) peer.addTransceiver(at, { direction: "sendonly", streams: [s] });
+      peer.onconnectionstatechange = function(){
+        if (myGen !== gen || pc !== peer) return;
+        if (peer.connectionState === "connected") say("Live", "live");
+        else if (peer.connectionState === "failed" || peer.connectionState === "disconnected" || peer.connectionState === "closed") {
+          if (live || starting) {
+            cleanup(true);
+            say("Connection lost. Create a new link in Isocast.", "err");
+          }
+        }
+      };
+      var offer = await peer.createOffer();
+      if (myGen !== gen) return;
+      await peer.setLocalDescription(offer);
+      if (myGen !== gen) return;
+      var path = source ? "/whip/" + encodeURIComponent(source) : "/whip";
+      var res = await fetch(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/sdp", "Authorization": "Bearer " + token },
+        body: offer.sdp
+      });
+      if (myGen !== gen) {
+        if (res && res.ok) deleteResource(res.headers.get("Location") || "");
+        return;
+      }
+      if (!res.ok) {
+        var msg = (await res.text()).trim() || ("HTTP " + res.status);
+        if (myGen !== gen) return;
+        if (res.status === 401) { token = ""; msg = "Link expired or already used. Create a new one in Isocast."; }
+        throw new Error(msg);
+      }
+      token = "";
+      resource = res.headers.get("Location") || "";
+      var answer = await res.text();
+      if (myGen !== gen) return;
+      await peer.setRemoteDescription({ type: "answer", sdp: answer });
+      if (myGen !== gen) return;
+      starting = false;
+      live = true;
+      bGo.textContent = "Stop";
+      bGo.disabled = false;
+      say("Connecting media...");
+    } catch (e) {
+      if (myGen !== gen) return;
+      cleanup(true);
+      say(e && e.message ? e.message : "Could not start camera.", "err");
+    }
+  }
+  bFlip.addEventListener("click", function(){
+    facing = facing === "environment" ? "user" : "environment";
+    if (!live || !pc || flipping) return;
+    runFlip(gen);
+  });
+  bMic.addEventListener("click", function(){
+    micOn = !micOn;
+    bMic.textContent = micOn ? "Mic on" : "Mic muted";
+    if (stream) stream.getAudioTracks().forEach(function(t){ t.enabled = micOn; });
+  });
+  bGo.addEventListener("click", function(){ if (live || starting) stopSend(); else startSend(); });
+  window.addEventListener("pagehide", function(){ cleanup(true); });
+})();
+</script>
+</body>
+</html>
+"#
+}
+
+priv fn whip_http_finish_offer(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>,
+    fd: u64, peer: std.sys.IpAddr, src: std.sys.IpAddr, source: str, sdp: str, token_gen: u64) -> Vec<u8>
+    needs { Host, reactor.Reactor, tlsx.Tls, Rtc } {
+    if s.ingest_x.http.token_held_by == fd { s.ingest_x.http.token_held_by = 0 }
+    let now_ms = micros() / 1000
+    whip_http_expire_token(mut s.ingest_x.http, now_ms)
+    if s.ingest_x.http.token_gen != token_gen || !whip_http_token_active(s.ingest_x.http, now_ms) {
+        return whip_http_response(401, "text/plain; charset=utf-8", "WWW-Authenticate: Bearer\r\n", "Token expired or already used\n")
+    }
+    let .Ip(live_peer) = (reactor.Reactor.peer_addr(io, fd) ?? return whip_http_response(403, "text/plain; charset=utf-8", "", "Peer unavailable\n"))
+        else { return whip_http_response(403, "text/plain; charset=utf-8", "", "Peer unavailable\n") }
+    if peer_ip(live_peer.ip()) != peer {
+        return whip_http_response(403, "text/plain; charset=utf-8", "", "Peer changed\n")
+    }
+    match try whip_open_http(mut s, mut io, mut slots, source, sdp, peer, src) {
+        .Ok((session_id, resource_id, answer_sdp)) => {
+            whip_http_wipe_token(mut s.ingest_x.http)
+            s.ingest_x.http.token_used = true
+            pin_credential(mut s.pins, "whip-session", std.bytes.of_str(resource_id))
+            let extra = "Location: /whip/sessions/$resource_id\r\nETag: \"$session_id\"\r\n"
+            whip_http_response(201, "application/sdp", extra, answer_sdp)
+        },
+        .Err(e) => {
+            let code = if e.message.contains("already publishing") { 409u16 }
+                else if e.message.contains("three RTC transports") { 503u16 }
+                else if e.code == isocast.proto.WRONG_STATE { 409u16 }
+                else { 400u16 }
+            whip_http_response(code, "text/plain; charset=utf-8", "", "${e.message}\n")
+        },
+    }
+}
+
+priv fn whip_http_send(mut conn: WhipHttpConn, now_ms: u64, move bytes: Vec<u8>) {
+    conn.tx = move bytes
+    conn.tx_pos = 0
+    conn.responded = true
+    conn.due_ms = now_ms + WHIP_HTTP_WRITE_MS
+    conn.rx.zeroize()
+    conn.rx.clear()
+}
+
+priv fn whip_http_handle(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>, routes: RouteBus,
+    mut c: WhipHttpConn, move req: WhipHttpReq, now_ms: u64)
+    needs { Host, reactor.Reactor, tlsx.Tls, Rtc } {
+    defer std.text.zeroize(mut req.bearer)
+    if req.has_origin {
+        let expected = "https://${req.host}"
+        if req.host.is_empty() || !std.text.eq_ignore_ascii_case(req.origin, expected) {
+            whip_http_send(mut c, now_ms, whip_http_response(403, "text/plain; charset=utf-8", "", "Cross-origin request refused\n"))
+            return
+        }
+    }
+    if req.path == "/" || req.path == "/cam" {
+        if req.method != "GET" && req.method != "HEAD" {
+            whip_http_send(mut c, now_ms, whip_http_response(405, "text/plain; charset=utf-8", "Allow: GET, HEAD\r\n", "Method not allowed\n"))
+            return
+        }
+        let csp = "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; media-src 'self' blob: mediastream:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\n"
+        let page = if req.method == "HEAD" { "" } else { whip_http_page() }
+        whip_http_send(mut c, now_ms, whip_http_response(200, "text/html; charset=utf-8", csp, page))
+        return
+    }
+    if req.path == "/cert.pem" {
+        if req.method != "GET" {
+            whip_http_send(mut c, now_ms, whip_http_response(405, "text/plain; charset=utf-8", "Allow: GET\r\n", "Method not allowed\n"))
+            return
+        }
+        let pem = if s.ingest_x.http.cert_chain.is_empty() { "" } else { whip_http_der_to_pem(s.ingest_x.http.cert_chain[0].view_of()) }
+        whip_http_send(mut c, now_ms, whip_http_response(200, "application/x-pem-file", "", pem))
+        return
+    }
+    if req.path.starts_with("/whip/sessions/") {
+        let res_id = req.path[15..].clone()
+        defer std.text.zeroize(mut res_id)
+        if req.method == "OPTIONS" {
+            whip_http_send(mut c, now_ms, whip_http_response(204, "", "Allow: DELETE, OPTIONS\r\n", ""))
+            return
+        }
+        if req.method == "PATCH" {
+            whip_http_send(mut c, now_ms, whip_http_response(405, "text/plain; charset=utf-8", "Allow: DELETE, OPTIONS\r\n", "Trickle ICE is not required; server is ICE-lite\n"))
+            return
+        }
+        if req.method != "DELETE" {
+            whip_http_send(mut c, now_ms, whip_http_response(405, "text/plain; charset=utf-8", "Allow: DELETE, OPTIONS\r\n", "Method not allowed\n"))
+            return
+        }
+        if whip_close_http(mut s, mut io, mut slots, res_id, c.peer) {
+            whip_http_send(mut c, now_ms, whip_http_response(200, "text/plain; charset=utf-8", "", "Closed\n"))
+        } else {
+            whip_http_send(mut c, now_ms, whip_http_response(404, "text/plain; charset=utf-8", "", "Session not found\n"))
+        }
+        return
+    }
+    if req.path == "/whip" || req.path.starts_with("/whip/") {
+        let path_src = if req.path == "/whip" { "" } else { req.path[6..].clone() }
+        if !path_src.is_empty() && !whip_http_valid_source_id(path_src) {
+            whip_http_send(mut c, now_ms, whip_http_response(404, "text/plain; charset=utf-8", "", "Not found\n"))
+            return
+        }
+        if req.method == "OPTIONS" {
+            whip_http_send(mut c, now_ms, whip_http_response(204, "", "Allow: POST, OPTIONS\r\nAccept-Post: application/sdp\r\n", ""))
+            return
+        }
+        if req.method != "POST" {
+            whip_http_send(mut c, now_ms, whip_http_response(405, "text/plain; charset=utf-8", "Allow: POST, OPTIONS\r\nAccept-Post: application/sdp\r\n", "Method not allowed\n"))
+            return
+        }
+        let group = address_group(c.peer)
+        if !ws_allowed(s.ingest_x.http.logins, group, req.has_origin, now_ms) {
+            whip_http_send(mut c, now_ms, whip_http_response(429, "text/plain; charset=utf-8", "Retry-After: 5\r\n", "Too many failed attempts\n"))
+            return
+        }
+        whip_http_expire_token(mut s.ingest_x.http, now_ms)
+        let ok = whip_http_token_active(s.ingest_x.http, now_ms) &&
+            !req.bearer.is_empty() &&
+            std.crypto.ct_eq(s.ingest_x.http.token.expose(), std.bytes.of_str(req.bearer))
+        ws_login(mut s.ingest_x.http.logins, group, req.has_origin, now_ms, ok)
+        if !ok {
+            whip_http_send(mut c, now_ms, whip_http_response(401, "text/plain; charset=utf-8", "WWW-Authenticate: Bearer\r\n", "Invalid, expired or already used token\n"))
+            return
+        }
+        if req.content_type != "application/sdp" {
+            whip_http_send(mut c, now_ms, whip_http_response(415, "text/plain; charset=utf-8", "Accept-Post: application/sdp\r\n", "Expected Content-Type: application/sdp\n"))
+            return
+        }
+        let bound_src = s.ingest_x.http.token_source.clone()
+        if !path_src.is_empty() && !bound_src.is_empty() && path_src != bound_src {
+            whip_http_send(mut c, now_ms, whip_http_response(403, "text/plain; charset=utf-8", "", "Token is bound to a different source\n"))
+            return
+        }
+        let source = if !path_src.is_empty() { path_src } else { bound_src }
+        if s.ingest_x.http.token_held_by != 0 {
+            whip_http_send(mut c, now_ms, whip_http_response(409, "text/plain; charset=utf-8", "", "Offer already in progress\n"))
+            return
+        }
+        let tgen = s.ingest_x.http.token_gen
+        if loopback_ip(c.peer) {
+            let reply = whip_http_finish_offer(mut s, mut io, mut slots, c.fd, c.peer, c.peer, source, req.body, tgen)
+            whip_http_send(mut c, now_ms, move reply)
+            return
+        }
+        let serial = std.sync.next_unique_id()
+        if routes.jobs.try_send((serial, c.peer)).is_err() {
+            whip_http_send(mut c, now_ms, whip_http_response(503, "text/plain; charset=utf-8", "", "Route lookup busy\n"))
+            return
+        }
+        s.ingest_x.http.token_held_by = c.fd
+        c.route_serial = serial
+        c.route_done = false
+        c.route_src = .None
+        c.pending_source = source
+        c.pending_sdp = req.body.clone()
+        c.pending_token_gen = tgen
+        c.due_ms = now_ms + WHIP_HTTP_ROUTE_MS
+        c.rx.zeroize()
+        c.rx.clear()
+        return
+    }
+    whip_http_send(mut c, now_ms, whip_http_response(404, "text/plain; charset=utf-8", "", "Not found\n"))
+}
+
+priv fn whip_http_flush_enc(mut io: reactor.Loop, mut c: WhipHttpConn) -> bool
+    needs { reactor.Reactor } fails { Fault } {
+    while c.enc_pos < c.enc.len() {
+        let r = reactor.Reactor.write(mut io, c.fd, c.enc[c.enc_pos..]) ?? fail fault("whip write")
+        match r {
+            .Bytes(n) => {
+                if n == 0 { return false }
+                c.enc_pos += n
+            },
+            .WouldBlock => return false,
+            .Eof => fail fault("whip closed"),
+        }
+    }
+    c.enc.clear()
+    c.enc_pos = 0
+    true
+}
+
+priv fn whip_http_step(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>, routes: RouteBus,
+    mut c: WhipHttpConn, mut slot: WhipHttpSlot, now_ms: u64) -> bool
+    needs { Host, reactor.Reactor, tlsx.Tls, Rtc } fails { Fault } {
+    if c.drop || now_ms >= c.due_ms { return false }
+    if c.route_serial != 0 && c.route_done {
+        let src_opt = c.route_src
+        let source = std.mem.take(mut c.pending_source)
+        let sdp = std.mem.take(mut c.pending_sdp)
+        let tgen = c.pending_token_gen
+        c.route_serial = 0
+        c.route_done = false
+        c.pending_token_gen = 0
+        let reply = if src_opt is .Some(src) {
+            whip_http_finish_offer(mut s, mut io, mut slots, c.fd, c.peer, src, source, sdp, tgen)
+        } else {
+            if s.ingest_x.http.token_held_by == c.fd { s.ingest_x.http.token_held_by = 0 }
+            whip_http_response(403, "text/plain; charset=utf-8", "", "A loopback or LAN route is required\n")
+        }
+        c.tx = move reply
+        c.tx_pos = 0
+        c.responded = true
+        c.due_ms = now_ms + WHIP_HTTP_WRITE_MS
+    }
+    let .Some(tls) = slot.tls.take() else { return false }
+    errdefer tlsx.Tls.close(move tls)
+    let buf = [0u8; 4096]
+    defer std.mem.volatile_zero(mut buf)
+    if c.readable && !c.responded && c.route_serial == 0 {
+        c.readable = false
+        for _ in 0..8 {
+            let st = reactor.Reactor.read(mut io, c.fd, mut buf) ?? fail fault("whip read")
+            match st {
+                .Bytes(n) => {
+                    if n == 0 { break }
+                    tlsx.Tls.feed_rx(mut tls, buf[0..n]) ?? fail fault("whip tls rx")
+                },
+                .WouldBlock => break,
+                .Eof => {
+                    if !c.responded { tlsx.Tls.close(move tls); return false }
+                    break
+                },
+            }
+        }
+    }
+    let keep = true
+    for _ in 0..64 {
+        if !whip_http_flush_enc(mut io, mut c)? { break }
+        let out_n = tlsx.Tls.take_tx(mut tls, mut buf) ?? fail fault("whip tls tx")
+        if out_n > 0 {
+            if c.enc.len() + out_n > WHIP_HTTP_MAX_ENC { fail fault("whip tls tx limit") }
+            c.enc.push_bytes(buf[0..out_n])
+            continue
+        }
+        if !c.ready {
+            let step = tlsx.Tls.step(mut tls) ?? fail fault("whip tls handshake")
+            if step is .Closed { keep = false; break }
+            if step is .WantWrite { continue }
+            if step is .WantRead {
+                let more = tlsx.Tls.take_tx(mut tls, mut buf) ?? fail fault("whip tls tx")
+                if more == 0 { break }
+                c.enc.push_bytes(buf[0..more])
+                continue
+            }
+            c.ready = true
+            continue
+        }
+        if c.responded {
+            if c.tx_pos < c.tx.len() {
+                let w = tlsx.Tls.write(mut tls, c.tx[c.tx_pos..]) ?? fail fault("whip tls write")
+                if w == 0 { break }
+                c.tx_pos += w
+                continue
+            }
+            if !c.sent_close {
+                c.sent_close = true
+                tlsx.Tls.close_notify(mut tls) ?? ()
+                continue
+            }
+            keep = false
+            break
+        }
+        if c.route_serial != 0 { break }
+        let got = tlsx.Tls.read(mut tls, mut buf) ?? fail fault("whip tls read")
+        if got == 0 { break }
+        if c.rx.len() + got > WHIP_HTTP_MAX_HEAD + WHIP_HTTP_MAX_BODY {
+            c.tx = whip_http_response(413, "text/plain; charset=utf-8", "", "Payload too large\n")
+            c.tx_pos = 0
+            c.responded = true
+            c.due_ms = now_ms + WHIP_HTTP_WRITE_MS
+            c.rx.zeroize()
+            c.rx.clear()
+            continue
+        }
+        let had_head = c.header_end != 0
+        c.rx.push_bytes(buf[0..got])
+        match whip_http_parse(c.rx.view_of(), mut c.header_end) {
+            .NeedMore => {
+                if !had_head && c.header_end != 0 { c.due_ms = now_ms + WHIP_HTTP_BODY_MS }
+            },
+            .Bad(code, msg) => {
+                c.tx = whip_http_response(code, "text/plain; charset=utf-8", "", "$msg\n")
+                c.tx_pos = 0
+                c.responded = true
+                c.due_ms = now_ms + WHIP_HTTP_WRITE_MS
+                c.rx.zeroize()
+                c.rx.clear()
+            },
+            .Ok(req) => {
+                whip_http_handle(mut s, mut io, mut slots, routes, mut c, move req, now_ms)
+            },
+        }
+    }
+    if keep {
+        let want_write = c.enc_pos < c.enc.len() || (c.responded && c.tx_pos < c.tx.len())
+        if want_write != c.pending_write {
+            reactor.Reactor.set_interest(mut io, c.fd, if want_write { .Write } else { .Read }) ?? fail fault("whip interest")
+            c.pending_write = want_write
+        }
+    }
+    if std.mem.replace(mut slot.tls, .Some(move tls)) is .Some(old) { tlsx.Tls.close(move old) }
+    keep
+}
+
+priv fn whip_http_pump(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>,
+    mut http_slots: Vec<WhipHttpSlot>, routes: RouteBus)
+    needs { Host, reactor.Reactor, tlsx.Tls, Rtc } {
+    // 1. Fulfill deferred whip_listen_enable calls (needs Rtc + tlsx.Tls).
+    if !s.ingest_x.http.pending_enable.is_empty() {
+        let jobs = std.mem.take(mut s.ingest_x.http.pending_enable)
+        for job in move jobs {
+            let client = job.client
+            let req_id = job.req_id.clone()
+            match deferred_authorize(s, client, "whip_listen_enable", .Null, false) {
+                .Dead => { job.custom_key.wipe(); continue },
+                .Denied(err) => {
+                    job.custom_key.wipe()
+                    queue(mut s, client, finalize_reply_error(s, true, req_id, err))
+                    continue
+                },
+                .Allowed { restricted } => {
+                    if restricted || s.ctl.shutdown_requested {
+                        job.custom_key.wipe()
+                        queue(mut s, client, finalize_reply_error(s, true, req_id, isocast.proto.denied("whip_listen_enable: requires a local person")))
+                        continue
+                    }
+                },
+            }
+            match try whip_http_apply_enable(mut s, mut io, move job) {
+                .Ok(val) => queue_deferred_result(mut s, client, req_id, "whip_listen_enable", .Null, val),
+                .Err(err) => queue_deferred_error(mut s, client, req_id, "whip_listen_enable", .Null, err),
+            }
+        }
+    }
+    let now_ms = micros() / 1000
+    whip_http_expire_token(mut s.ingest_x.http, now_ms)
+
+    // 2. Admit newly accepted TCP connections.
+    if !s.ingest_x.http.accepted.is_empty() {
+        let incoming = std.mem.take(mut s.ingest_x.http.accepted)
+        for fd in incoming {
+            if !s.ingest_x.http.enabled || s.ctl.shutdown_requested {
+                reactor.Reactor.close_handle(mut io, fd) ?? ()
+                continue
+            }
+            let .Ip(addr) = (reactor.Reactor.peer_addr(io, fd) ?? { reactor.Reactor.close_handle(mut io, fd) ?? (); continue })
+                else { reactor.Reactor.close_handle(mut io, fd) ?? (); continue }
+            let raw_ip = peer_ip(addr.ip())
+            let .Some(peer) = isocast.remote.lan_peer(raw_ip, s.ingest_x.http.networks) else {
+                reactor.Reactor.close_handle(mut io, fd) ?? ()
+                continue
+            }
+            if !whip_http_admit(s.ingest_x.http, peer) {
+                reactor.Reactor.close_handle(mut io, fd) ?? ()
+                continue
+            }
+            let free = WHIP_HTTP_SLOTS
+            for k in 0..http_slots.len() { if http_slots[k].fd == 0 { free = k; break } }
+            if free >= http_slots.len() {
+                reactor.Reactor.close_handle(mut io, fd) ?? ()
+                continue
+            }
+            let .Ok(tls) = try whip_http_open_tls(s.ingest_x.http.cert_chain, s.ingest_x.http.key.expose()) else {
+                reactor.Reactor.close_handle(mut io, fd) ?? ()
+                continue
+            }
+            http_slots[free].fd = fd
+            if std.mem.replace(mut http_slots[free].tls, .Some(move tls)) is .Some(old) { tlsx.Tls.close(move old) }
+            s.ingest_x.http.conns.push(WhipHttpConn { fd, peer, born_ms: now_ms, due_ms: now_ms + WHIP_HTTP_HEAD_MS })
+        }
+    }
+
+    // 3. Step active HTTPS connections.
+    if !s.ingest_x.http.conns.is_empty() {
+        let cur = std.mem.take(mut s.ingest_x.http.conns)
+        let kept: Vec<WhipHttpConn> = []
+        for c in move cur {
+            let slot_ix = http_slots.len()
+            for k in 0..http_slots.len() { if http_slots[k].fd == c.fd { slot_ix = k; break } }
+            let alive = if slot_ix < http_slots.len() && s.ingest_x.http.enabled && !s.ctl.shutdown_requested {
+                whip_http_step(mut s, mut io, mut slots, routes, mut c, mut http_slots[slot_ix], now_ms) ?? false
+            } else { false }
+            if alive {
+                kept.push(move c)
+            } else {
+                if s.ingest_x.http.token_held_by == c.fd { s.ingest_x.http.token_held_by = 0 }
+                c.rx.zeroize()
+                std.text.zeroize(mut c.pending_sdp)
+                if slot_ix < http_slots.len() { close_whip_http_slot(mut http_slots[slot_ix]) }
+                reactor.Reactor.close_handle(mut io, c.fd) ?? ()
+            }
+        }
+        s.ingest_x.http.conns = move kept
+    }
+
+    // 4. Count active HTTP-owned WHIP publishers.
+    let pubs = 0u64
+    for t in slots {
+        if t.viewer is .Some(v) && v.ingress is .Some(rx) && rx.http { pubs += 1 }
+    }
+    s.ingest_x.http.publishers = pubs
+}
+
+test "WHIP HTTP parser validates headers, duplicates, content length and bearer token" {
+    let raw = "POST /whip/phone HTTP/1.1\r\nHost: 127.0.0.1:8443\r\nOrigin: https://127.0.0.1:8443\r\nContent-Type: application/sdp; charset=utf-8\r\nAuthorization: Bearer tok123\r\nContent-Length: 5\r\n\r\nv=0\r\n"
+    let end = 0u64
+    let .Ok(req) = whip_http_parse(std.bytes.of_str(raw), mut end) else { assert false; return }
+    assert req.method == "POST" && req.path == "/whip/phone" && req.host == "127.0.0.1:8443"
+    assert req.has_origin && req.content_type == "application/sdp" && req.bearer == "tok123" && req.body == "v=0\r\n"
+
+    let dup_origin = "GET /cam HTTP/1.1\r\nHost: 127.0.0.1:8443\r\nOrigin: https://a\r\nOrigin: https://b\r\n\r\n"
+    end = 0
+    assert whip_http_parse(std.bytes.of_str(dup_origin), mut end) is .Bad(403, _)
+
+    let te = "POST /whip HTTP/1.1\r\nHost: 127.0.0.1:8443\r\nTransfer-Encoding: chunked\r\n\r\n"
+    end = 0
+    assert whip_http_parse(std.bytes.of_str(te), mut end) is .Bad(501, _)
+
+    let big = "POST /whip HTTP/1.1\r\nHost: 127.0.0.1:8443\r\nContent-Length: 70000\r\n\r\n"
+    end = 0
+    assert whip_http_parse(std.bytes.of_str(big), mut end) is .Bad(413, _)
+
+    let partial = "GET /cam HTTP/1.1\r\nHost: 127.0.0.1:8443\r\n"
+    end = 0
+    assert whip_http_parse(std.bytes.of_str(partial), mut end) is .NeedMore
+
+    // Multi-byte UTF-8 straddling byte offset 7 of Authorization must never trap.
+    for auth in ["aaaaaa\u{00e9}", "\u{00e9}\u{00e9}\u{00e9}\u{00e9}", "Bearer aaaaaa\u{00e9}", "beare\u{00e9}x"] {
+        let u = "POST /whip/phone HTTP/1.1\r\nHost: 127.0.0.1:8443\r\nAuthorization: $auth\r\n\r\n"
+        end = 0
+        let .Ok(ur) = whip_http_parse(std.bytes.of_str(u), mut end) else { assert false; return }
+        assert ur.bearer.is_empty()
+    }
+    // Non-ASCII header name, Host, Origin, and control bytes are rejected cleanly.
+    end = 0
+    assert whip_http_parse(std.bytes.of_str("GET /cam HTTP/1.1\r\nHost: 127.0.0.1\r\nX-\u{00e9}: 1\r\n\r\n"), mut end) is .Bad(400, _)
+    end = 0
+    assert whip_http_parse(std.bytes.of_str("GET /cam HTTP/1.1\r\nHost: 127.0.0.1\r\nX-A: a\u{0}b\r\n\r\n"), mut end) is .Bad(400, _)
+    end = 0
+    assert whip_http_parse(std.bytes.of_str("GET /cam HTTP/1.1\r\nHost: h\u{00e9}\r\n\r\n"), mut end) is .Bad(400, _)
+    end = 0
+    assert whip_http_parse(std.bytes.of_str("GET /cam HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://\u{00e9}\r\n\r\n"), mut end) is .Bad(403, _)
+    end = 0
+    let .Ok(ct_ok) = whip_http_parse(std.bytes.of_str("POST /whip HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/sdp; note=\u{00e9}\r\n\r\n"), mut end) else { assert false; return }
+    assert ct_ok.content_type == "application/sdp"
+    end = 0
+    assert whip_http_parse(std.bytes.of_str("POST /whip HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: app/\u{00e9}\r\n\r\n"), mut end) is .Bad(400, _)
+
+    // PEM round-trip for public certificate, and DER acceptance.
+    let der: Vec<u8> = [0x30u8, 0x03, 0x02, 0x01, 0x01]
+    let pem = whip_http_der_to_pem(der.view_of())
+    let parsed = whip_http_parse_pem(std.bytes.of_str(pem), false)?
+    assert parsed.len() == 1 && std.bytes.eq(parsed[0], der)
+    assert whip_http_parse_pem(der.view_of(), false)?.len() == 1
+    assert (try whip_http_parse_pem(std.bytes.of_str(pem), true)).is_err()
+
+    // SAN list keeps localhost + loopback + LAN IP and excludes wildcard and link-local v6.
+    let nets: Vec<(std.sys.IpAddr, u8)> = [
+        (std.sys.IpAddr.parse("192.168.1.42")?, 24u8),
+        (std.sys.IpAddr.parse("fe80::1")?, 64u8),
+        (std.sys.IpAddr.parse("0.0.0.0")?, 0u8),
+    ]
+    let sans = whip_http_san_list("0.0.0.0", nets)
+    assert sans.contains("IP:192.168.1.42") && !sans.contains("fe80") && !sans.contains("0.0.0.0")
+
+    // Admission reserves 2 slots for loopback and caps one LAN group at 4.
+    let h = WhipHttp {}
+    let lan_a = std.sys.IpAddr.parse("192.168.1.10")?
+    let lan_b = std.sys.IpAddr.parse("192.168.1.11")?
+    let lo = std.sys.IpAddr.parse("127.0.0.1")?
+    for i in 0u64..4 { assert whip_http_admit(h, lan_a); h.conns.push(WhipHttpConn { fd: i + 1, peer: lan_a, born_ms: 0, due_ms: 1000 }) }
+    assert !whip_http_admit(h, lan_a)
+    for i in 0u64..2 { assert whip_http_admit(h, lan_b); h.conns.push(WhipHttpConn { fd: i + 10, peer: lan_b, born_ms: 0, due_ms: 1000 }) }
+    assert !whip_http_admit(h, lan_b)
+    assert whip_http_admit(h, lo)
+}

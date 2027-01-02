@@ -55,6 +55,11 @@ pub struct Model {
     pub scenes: Vec<Scene> = []
     pub program: str = ""
     pub preview: str = ""
+    /// The canvas the Scenes dock and Studio Mode switch (`"main"` or an independent extra canvas).
+    pub scene_canvas: str = "main"
+    /// Each extra canvas's scene on air and staged preview, by canvas id.
+    pub canvas_scenes: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+    pub canvas_previews: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
     pub studio: bool = false
     pub sources: Vec<Source> = []
     pub source_sel: str = ""
@@ -415,6 +420,7 @@ pub fn demo_chat() -> Vec<chat.Event> {
 }
 
 pub fn refresh_advisor(mut m: Model) {
+    if m.mode is .Live && m.advicex.api { return }
     let r = isocast.advisor.analyze(m.setup, isocast.advisor.Options {})
     m.findings = [f.clone() for f in r.findings if !m.dismissed.contains(key_of(f))]
 }
@@ -456,16 +462,7 @@ priv fn has_change(m: Model, from: str, to: str) -> bool {
 }
 
 /// Puts the preview on program: by a cut when that's what was pressed, otherwise the way the show says.
-priv fn take(mut m: Model, mut out: Vec<Cmd>, cut: bool) {
-    if m.preview.is_empty() || m.preview == m.program { return }
-    let old = m.program.clone()
-    let tr = transition(m, !cut && m.fades)
-    let to = if !cut && (has_change(m, old, m.preview) || isocast.proto.unsupported_transition(tr).is_some()) { jo([]) } else { jo([("transition", tr)]) }
-    m.program = m.preview.clone()
-    if !cut { leave(mut m, old) }
-    m.preview = old
-    call(mut m, mut out, "take", to)
-}
+priv fn take(mut m: Model, mut out: Vec<Cmd>, cut: bool) { take_scene(mut m, mut out, cut) }
 
 /// Saves the show for Undo, keeping the last twenty edits.
 pub fn remember(mut m: Model) {
@@ -575,7 +572,7 @@ priv fn set_channel(mut m: Model, mut out: Vec<Cmd>, id: str, gain: Option<f32>,
 /// Whether a message changes the show, which takes an engine to hear it.
 priv fn for_engine(msg: Msg) -> bool {
     msg is .Record | .GoLive | .Select(_) | .Take | .Cut | .Cover | .Marker | .Replay | .ReplayToggle | .AddScene | .AddSource | .RemoveSource
-        | .Visible(_) | .Lock(_) | .Opacity { .. } | .Mute(_) | .Set(.MuteKey { .. }) | .Set(.RecordKey(_)) | .Gain { .. } | .Fades(_) | .Fix { .. } | .UseTemplate(_) | .ScreenMode { .. } | .Projector(_) | .ProjectorOpen { .. } | .ProjectorClose(_)
+        | .Visible(_) | .Lock(_) | .Opacity { .. } | .Mute(_) | .Set(.MuteKey { .. }) | .Set(.RecordKey(_)) | .Gain { .. } | .Fades(_) | .Fix { .. } | .Dismiss(_) | .UseTemplate(_) | .ScreenMode { .. } | .Projector(_) | .ProjectorOpen { .. } | .ProjectorClose(_)
         | .KeepRunning | .CueHold | .CueCancel(_) | .Account(_) | .AccountChat(_) | .IrlAdd | .Undo | .Redo | .Remote(_) | .Zoom(_)
 }
 
@@ -587,7 +584,13 @@ pub fn update(mut m: Model, move msg: Msg) -> Vec<Cmd> {
     // With nobody listening, a clock that runs for no recording is worse than a plain no.
     if !m.ready() && for_engine(msg) {
         m.desk.ask = .None
-        m.note = if m.engine is .Down { "The engine is offline" } else { "The engine is still starting" }
+        m.note = if m.engine is .Down { "The engine is offline" } else if m.remote_engine { "Connecting to the remote engine" } else { "The engine is still starting" }
+        m.desk.note_ms = std.num.max(m.now_ms, 1)
+        return []
+    }
+    if far_blocked(m, msg) is .Some(why) {
+        m.desk.ask = .None
+        m.note = why
         m.desk.note_ms = std.num.max(m.now_ms, 1)
         return []
     }
@@ -611,6 +614,7 @@ pub fn update(mut m: Model, move msg: Msg) -> Vec<Cmd> {
         if m.studio && !studio && !m.preview.is_empty() && m.preview != m.program && !asked(m, "preview") { call(mut m, mut out, "preview", jo([("scene", js(m.preview))])) }
         else if !m.studio && studio && !asked(m, "clear_preview") { m.preview = ""; call(mut m, mut out, "clear_preview", no_params()) }
     }
+    if m.studio != studio && m.ready() { stage_extra_preview(mut m, mut out) }
     // A new note shows for a while, then clears itself.
     if m.note != note { m.desk.note_ms = std.num.max(m.now_ms, 1) }
     if shapes { keep_desk(mut m, mut out) }
@@ -634,21 +638,7 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
     match move msg {
         .Studio => toggle_studio(mut m)
         .Desk(d) => desk_update(mut m, mut out, move d)
-        .Select(id) => {
-            if m.find_scene(id).is_none() { return out }
-            if m.studio {
-                m.preview = id.clone()
-                call(mut m, mut out, "preview", jo([("scene", js(id))]))
-            } else if id != m.program {
-                let old = m.program.clone()
-                leave(mut m, old)
-                m.program = id.clone()
-                let to = jo([("scene", js(id))])
-                let tr = transition(m, m.fades)
-                if !has_change(m, old, id) && isocast.proto.unsupported_transition(tr).is_none() { to = merge(to, jo([("transition", tr)])) }
-                call(mut m, mut out, "switch_scene", to)
-            }
-        }
+        .Select(id) => choose_scene(mut m, mut out, id)
         .Take => take(mut m, mut out, false)
         .Cut => take(mut m, mut out, true)
         .Fades(on) => {
@@ -696,12 +686,13 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
         .AdviceX(x) => advice_update(mut m, mut out, move x)
         .SocialX(x) => social_update(mut m, mut out, move x)
         .FarX(x) => far_update(mut m, mut out, move x)
-        .ConnectPhone => { m.sheet = .Connect; m.connect_tab = .Phone }
+        .ConnectPhone => { m.sheet = .Connect; m.connect_tab = .Phone; link_ask(mut m, mut out) }
         .Mute(id) => set_channel(mut m, mut out, id, .None, true, true)
         .Gain { id, db, commit } => set_channel(mut m, mut out, id, .Some(db), false, commit)
         .Record => {
             if !(m.rec is .Idle) { return out }
             m.problem = ""
+            board_began(mut m, BOARD_RECORDING)
             m.rec = if m.mode is .Live { .Starting } else { .Recording }
             m.rec_ms = 0
             m.rec_since_ms = m.now_ms
@@ -731,6 +722,7 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
             m.desk.ask = .None
             if m.on_air() { return out }
             m.problem = ""
+            board_began(mut m, BOARD_STREAMS)
             m.stream = if m.mode is .Live { .Connecting } else { .Live }
             m.live_since_ms = m.now_ms
             after_edits(mut m, mut out, "stream_start")
@@ -753,6 +745,8 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
             m.cover = if on { .PendingOn } else { .PendingOff }
             m.cover_want = on
             m.cover_ms = m.now_ms
+            m.boardx.cover_failed = false
+            m.boardx.cover_dismissed = false
             m.problem = if m.problem.contains("cover the program") { "" } else { m.problem.clone() }
             call(mut m, mut out, "cover", jo([("on", jn(on))]))
         }
@@ -762,13 +756,14 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
             if m.mode is .Live { call(mut m, mut out, "replay_save", no_params()) } else { m.replays += 1; m.note = "Replay saved, last 30 seconds"; m.desk.note_ms = std.num.max(m.now_ms, 1) }
         }
         .Undo => undo(mut m, mut out)
-        .Advisor => reveal(mut m, .Advisor, false)
+        .Advisor => { reveal(mut m, .Advisor, false); advice_ask(mut m, mut out) }
         .Templates => m.sheet = if m.sheet is .Templates { .None } else { .Templates }
         .Outputs => reveal(mut m, .Outputs, false)
         .Connect => {
             m.sheet = if m.sheet is .Connect { .None } else { .Connect }
             if m.sheet is .Connect && m.connect_tab is .Remote { ask_remote(mut m, mut out) }
             if m.sheet is .Connect && m.connect_tab is .Accounts { ask_accounts(mut m, mut out) }
+            if m.sheet is .Connect && m.connect_tab is .Phone { link_ask(mut m, mut out) }
         }
         .Slides => {
             open_service(mut m)
@@ -779,16 +774,14 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
             m.connect_tab = t
             if t is .Remote { ask_remote(mut m, mut out) }
             if t is .Accounts { ask_accounts(mut m, mut out) }
+            if t is .Phone { link_ask(mut m, mut out) }
         }
         .Remote(r) => remote_update(mut m, mut out, move r)
         .Slide(s) => slide_update(mut m, mut out, move s)
         .Close => { close_sheet(mut m, mut out); board_poll_heard(mut m, mut out) }
         .Nop | .Readable | .Relink | .Keep | .Wake => {}
         .Fix { key, option } => apply_fix(mut m, mut out, key, option)
-        .Dismiss(key) => {
-            if !m.dismissed.contains(key) { m.dismissed.push(key.clone()) }
-            refresh_advisor(mut m)
-        }
+        .Dismiss(key) => advice_dismiss_key(mut m, mut out, key)
         .UseTemplate(id) => {
             match try isocast.templates.build(id, isocast.templates.Options {}) {
                 .Ok(built) => { remember(mut m); use_template(mut m, mut out, move built) }
@@ -802,8 +795,8 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
             if m.sheet is .Settings && m.set.page is .Hotkeys && isocast.proto.flag(m.told("hotkeys_get"), "pending", false) { wonder(mut m, mut out, "hotkeys_get", no_params()) }
         }
         .Chat(e) => { let _ = m.hub.push(e); sync_chat(mut m) }
-        .Pin(id) => { let _ = m.hub.pin(id); sync_chat(mut m) }
-        .Unpin => { let _ = m.hub.unpin(); sync_chat(mut m) }
+        .Pin(id) => social_pin(mut m, mut out, id)
+        .Unpin => social_unpin(mut m, mut out)
         .ScreenMode { id, mode } => projector_action(mut m, mut out, id, .Some(mode))
         .Projector(id) => projector_action(mut m, mut out, id, .None)
         .ProjectorOpen { view, canvas, layout } => open_projector_view(mut m, mut out, view, canvas, layout)
@@ -814,11 +807,11 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
         .CueCancel(id) => cancel_cue(mut m, mut out, id)
         .Account(i) => toggle_account(mut m, mut out, i)
         .AccountChat(i) => toggle_chat(mut m, mut out, i)
-        .Latency(ms) => { m.irl.latency = ms; m.irl.url = srt_url(m.irl) }
-        .Bond(s) => m.irl.bond = s
-        .IrlAudio => m.irl.audio = cycle(audio_choices(m), m.irl.audio)
-        .Fallback => m.irl.fallback = cycle([s.id.clone() for s in m.scenes], m.irl.fallback)
-        .IrlUrl(text) => m.irl.url = text.clone()
+        .Latency(ms) => link_set_latency(mut m, mut out, ms)
+        .Bond(s) => link_set_bond(mut m, mut out, .Some(s))
+        .IrlAudio => link_cycle_audio(mut m, mut out)
+        .Fallback => link_cycle_fallback(mut m, mut out)
+        .IrlUrl(text) => link_set_url(mut m, text)
         .IrlAdd => add_phone(mut m, mut out)
         .Clock => {
             if m.desk.note_ms > 0 && m.now_ms.saturating_sub(m.desk.note_ms) >= NOTE_MS { m.desk.note_ms = 0; m.note = "" }
@@ -838,7 +831,7 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
         .Settings => { if !(m.sheet is .Settings) { open_settings(mut m, mut out) } }
         .Seen => { if !m.problem.is_empty() { m.problem = "" } else if !m.handoff_notice.is_empty() { m.handoff_notice = "" } else { cut_seen(mut m) } }
         .Desktop(line) => desktop_event(mut m, mut out, line)
-        .Retry => { if m.offline() { m.engine = .Starting; m.engine_why = ""; out.push(.Engine) } }
+        .Retry => { if m.offline() { if m.remote_engine { far_retry(mut m) } else { m.engine = .Starting; m.engine_why = ""; out.push(.Engine) } } }
         .Sample => show_sample(mut m)
         .Unsample => leave_sample(mut m, mut out)
         .Hide => { if m.docked { m.hidden = true } else { ask_to_leave(mut m, mut out) } }
@@ -866,7 +859,7 @@ priv fn close_sheet(mut m: Model, mut out: Vec<Cmd>) {
         .DeckX => deck_update(mut m, mut out, .Away)
         .Wizard => guide_close(mut m, mut out)
         .PropsX => props_update(mut m, mut out, .CloseAudio)
-        _ => { m.sheet = .None; m.pick = .None; m.ed.failed = ""; m.propsx.export_try = .None; m.propsx.proj_id = "" }
+        _ => { if m.sheet is .FarX | .Connect { far_close(mut m) }; m.sheet = .None; m.pick = .None; m.ed.failed = ""; m.propsx.export_try = .None; m.propsx.proj_id = "" }
     }
 }
 
@@ -875,6 +868,7 @@ priv fn ask_to_leave(mut m: Model, mut out: Vec<Cmd>) {
     if m.leaving_app is .Asking && m.busy() { m.hidden = false; return }
     if m.busy() {
         m.leaving_app = .Asking
+        m.problem = ""
         m.hidden = false
         m.desk.menu = .None
         m.desk.ask = .None
@@ -907,19 +901,26 @@ priv fn leave_when_done(mut m: Model, mut out: Vec<Cmd>) {
 /// Shows the sample in a live window that has no engine; its layouts stay as they are.
 priv fn show_sample(mut m: Model) {
     if !(m.mode is .Live) || m.connected { return }
-    let next = Model { away_from: m.socket.clone(), desk: m.desk.clone(), prefs: m.prefs.clone(), monitor_px: m.monitor_px, native: m.native, docked: m.docked, ..demo_at(m.now_ms) }
+    let away_t = if m.remote_engine { m.farx.target.clone() } else { "" }
+    let away_p = if m.remote_engine { m.farx.pin.clone() } else { "" }
+    let next = Model { away_from: m.socket.clone(), farx: FarState { away_target: away_t, away_pin: away_p, saved_name: m.farx.saved_name.clone(), saved_addr: m.farx.saved_addr.clone(), paired: m.farx.paired.clone(), paired_loaded: m.farx.paired_loaded }, desk: m.desk.clone(), prefs: m.prefs.clone(), monitor_px: m.monitor_px, native: m.native, docked: m.docked, ..demo_at(m.now_ms) }
     prime(mut next)
     m = next
     sync_studio(mut m)
 }
 
 priv fn leave_sample(mut m: Model, mut out: Vec<Cmd>) {
-    if m.away_from.is_empty() { return }
-    let next = Model { mode: .Live, socket: m.away_from.clone(), engine: .Starting, desk: m.desk.clone(), prefs: m.prefs.clone(), monitor_px: m.monitor_px, native: m.native, docked: m.docked,
+    let target = m.farx.away_target.clone()
+    let pin = m.farx.away_pin.clone()
+    let is_remote = !target.is_empty() || !pin.is_empty()
+    if m.away_from.is_empty() && !is_remote { return }
+    let next = Model { mode: .Live, socket: m.away_from.clone(), engine: .Starting, remote_engine: is_remote,
+        farx: FarState { target, pin: pin.clone(), engine_id: pin, saved_name: if is_remote { m.farx.saved_name.clone() } else { "" }, saved_addr: if is_remote { m.farx.saved_addr.clone() } else { "" }, want_link: is_remote, paired: m.farx.paired.clone(), paired_loaded: m.farx.paired_loaded },
+        desk: m.desk.clone(), prefs: m.prefs.clone(), monitor_px: m.monitor_px, native: m.native, docked: m.docked,
         templates: m.templates.clone(), now_ms: m.now_ms }
     m = next
     sync_studio(mut m)
-    out.push(.Engine)
+    if !is_remote { out.push(.Engine) }
 }
 
 pub fn Model.finding_key(m: Model, i: u64) -> str { key_of(m.findings[i]) }
@@ -927,18 +928,7 @@ pub fn Model.finding_key(m: Model, i: u64) -> str { key_of(m.findings[i]) }
 priv fn key_of(f: isocast.advisor.Finding) -> str { "${f.id}@${f.subject_id}" }
 
 priv fn apply_fix(mut m: Model, mut out: Vec<Cmd>, key: str, option: u64) {
-    let .Some(i) = m.findings.find_index { f => key_of(f) == key } else { return }
-    if option >= m.findings[i].fixes.len() { return }
-    let choice = m.findings[i].fixes[option].clone()
-    remember(mut m)
-    let change = fix_patch(m, choice.fix)
-    m.note = match isocast.advisor.apply(mut m.setup, choice.fix) {
-        .Applied => "Applied: ${tidy(choice.label)}"
-        .NeedsControl => "${tidy(choice.label)} needs a change outside Isocast"
-        .Stale => "That fix no longer matches the setup"
-    }
-    if change is .Some(p) { patch(mut m, mut out, p, "Advisor: ${choice.label}") }
-    refresh_advisor(mut m)
+    advice_apply_fix(mut m, mut out, key, option)
 }
 
 priv fn use_template(mut m: Model, mut out: Vec<Cmd>, move built: isocast.templates.BuiltTemplate) {
@@ -1175,8 +1165,8 @@ test "the 5K canvases rank 85.9 percent above 43.8 percent and their fixes clear
     assert m.findings.len() == 2
     let first = m.findings[0].clone()
     let second = m.findings[1].clone()
-    assert first.id == "canvas.oversized" && first.subject_id == "clips" && first.why.contains("85.9%")
-    assert second.subject_id == "main" && second.why.contains("43.8%") && second.fixes.len() == 2
+    assert first.id == "canvas.oversized" && first.subject_id == "clips" && first.why.contains("86%")
+    assert second.subject_id == "main" && second.why.contains("44%") && second.fixes.len() == 2
     assert first.score > second.score
     for option in 0u64..2 {
         let n = demo()
@@ -1196,7 +1186,7 @@ test "a bare 5K canvas streaming 1080p reports 85.9 percent" {
     refresh_advisor(mut m)
     assert m.findings.len() == 1
     let f = m.findings[0].clone()
-    assert "${f.why} ${f.fixes[0].label} ${f.fixes[0].tradeoff}".contains("85.9%")
+    assert "${f.why} ${f.fixes[0].label} ${f.fixes[0].tradeoff}".contains("86%")
 }
 
 test "dismiss hides one card without changing the setup" {
@@ -1359,7 +1349,7 @@ test "a Cover that's turned down or loses its engine is never shown as on" {
     let _ = update(mut m, .Cover)
     let one = m.pending[0].id
     let back = update(mut m, .Reply("{\"id\":$one,\"error\":{\"code\":-32000,\"message\":\"cover: no picture\"}}"))
-    assert !m.covered && m.cover is .Unknown && m.problem == "Can't cover the program: no picture" && call_of(back, "status")
+    assert !m.covered && m.cover is .Unknown && m.problem == "Can't cover the program" && call_of(back, "status")
     let two = m.pending[0].id
     let _ = update(mut m, .Reply("{\"id\":$two,\"result\":{\"cover\":{\"on\":false}}}"))
     // What the engine says now is certain; that it wasn't done stays until it's seen to.

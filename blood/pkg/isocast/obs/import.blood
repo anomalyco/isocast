@@ -1,7 +1,6 @@
 /// Import a collection and optional profile from caller-owned bytes.
 namespace isocast.obs
 
-@derive(Copy)
 pub struct Options {
     pub include_stream_key: bool = false,
     pub service_json: Option<[u8]> = .None,
@@ -9,6 +8,20 @@ pub struct Options {
     pub default_width: u32 = 1920,
     pub default_height: u32 = 1080,
     pub default_fps: u32 = 30,
+    /// Optional target canvas size (both > 0 to rescale about the centre by height).
+    pub canvas_width: u32 = 0,
+    pub canvas_height: u32 = 0,
+    /// Optional frame-rate override (1..240); 0 keeps the profile or default.
+    pub fps: u32 = 0,
+    /// Keep full browser URLs (including query and fragment) for a local person.
+    /// When false, userinfo, query and fragment are stripped and only http/https stay.
+    pub keep_browser_urls: bool = false,
+    /// Optional cached engine `devices` JSON snapshot for matching and sizes.
+    pub devices_json: Option<[u8]> = .None,
+    /// Optional JSON object mapping raw file path -> [width, height] probed by the engine.
+    pub sizes_json: Option<[u8]> = .None,
+    /// Default ISO codec for Source Record when omitted (true = hevc, false = h264).
+    pub prefer_hevc: bool = false,
 }
 
 /// Errors never carry input, file names or parser excerpts.
@@ -33,6 +46,18 @@ pub struct ImportResult {
     pub obs_service: str = "",
     pub has_canvas: bool = false,
     pub has_fps: bool = false,
+    pub filters_imported: u32 = 0,
+    pub items_imported: u32 = 0,
+    priv diag_bytes: u64 = 0,
+}
+
+priv const MAX_DIAG_BYTES: u64 = 262144
+priv const MAX_DIAG_NAME_CHARS: u64 = 96
+priv const MAX_DIAG_MSG_CHARS: u64 = 384
+
+priv fn short_name(s: str) -> str {
+    let (out, _) = truncate_chars(s, MAX_DIAG_NAME_CHARS)
+    out
 }
 
 priv fn text(n: std.json.DocNode, key: str) -> str {
@@ -40,17 +65,35 @@ priv fn text(n: std.json.DocNode, key: str) -> str {
     ""
 }
 
+priv fn raw_number(n: std.json.DocNode, key: str) -> Option<f64> {
+    let .Some(v) = n.get(key) else { return .None }
+    let .Some(x) = v.as_f64() else { return .None }
+    if x.is_finite() { .Some(x) } else { .None }
+}
+
 priv fn number(n: std.json.DocNode, key: str, fallback: f64) -> f64 {
-    if n.get(key) is .Some(v) {
-        let x = v.as_f64() ?? fallback
-        if x >= -1000000.0 && x <= 1000000.0 { return x }
-    }
+    if raw_number(n, key) is .Some(x) && x >= -1000000.0 && x <= 1000000.0 { return x }
     fallback
 }
 
+priv fn int_val(n: std.json.DocNode, key: str) -> Option<i64> {
+    let .Some(v) = n.get(key) else { return .None }
+    if v.as_i64() is .Some(i) { return .Some(i) }
+    if v.as_f64() is .Some(x) && x.is_finite() {
+        let r = x.round()
+        if r >= -9007199254740992.0 && r <= 9007199254740992.0 { return .Some(r.to_i64()) }
+        return .Some(if r < 0.0 { -9007199254740992i64 } else { 9007199254740992i64 })
+    }
+    .None
+}
+
+priv fn opt_flag(n: std.json.DocNode, key: str) -> Option<bool> {
+    let .Some(v) = n.get(key) else { return .None }
+    v.as_bool()
+}
+
 priv fn flag(n: std.json.DocNode, key: str, fallback: bool) -> bool {
-    if n.get(key) is .Some(v) { return v.as_bool() ?? fallback }
-    fallback
+    opt_flag(n, key) ?? fallback
 }
 
 priv fn dimension(n: std.json.DocNode, key: str, fallback: u64) -> u64 {
@@ -58,48 +101,68 @@ priv fn dimension(n: std.json.DocNode, key: str, fallback: u64) -> u64 {
     if x >= 1.0 && x <= 16384.0 { x.to_u64() } else { fallback }
 }
 
-priv fn obs_type(node: std.json.DocNode) -> str {
+priv fn unversioned(raw: str) -> str {
+    if (try raw.rsplit_once("_v")) is .Ok(parts) {
+        if !parts.after.is_empty() {
+            let digits = for i in 0..parts.after.len() {
+                if !std.text.is_ascii_digit(parts.after.byte(i)) { break false }
+            } else { true }
+            if digits { return parts.before.clone() }
+        }
+    }
+    raw.clone()
+}
+
+priv fn obs_kind_raw(node: std.json.DocNode) -> str {
     let raw = text(node, "versioned_id")
     if raw.is_empty() { raw = text(node, "id") }
     if raw.len() > 128 { return "unknown" }
-    if (try raw.rsplit_once("_v")) is .Ok(parts) {
-        let version: Option<u64> = try std.num.parse_u64(parts.after)
-        if version.is_some() { return parts.before.clone() }
-    }
     raw
 }
 
-priv fn source_kind(tag: str, s: std.json.DocNode) -> str {
-    match tag {
-        "screen_capture" if number(s, "type", 0.0) == 1.0 => "window",
-        "screen_capture" if number(s, "type", 0.0) == 2.0 => "application",
-        "screen_capture" | "display_capture" | "monitor_capture" | "xshm_input"
-        | "pipewire-screen-capture-source" | "pipewire-desktop-capture-source" => "display",
-        "window_capture" | "xcomposite_input" | "pipewire-window-capture-source" => "window",
-        "macos-avcapture" | "macos-avcapture-fast" | "av_capture_input" | "dshow_input" | "v4l2_input" => "camera",
-        "coreaudio_input_capture" | "wasapi_input_capture" | "pulse_input_capture" | "alsa_input_capture" => "microphone",
-        "coreaudio_output_capture" | "wasapi_output_capture" | "pulse_output_capture" | "sck_audio_capture" => "system_audio",
-        "color_source" => "color",
-        "image_source" => "image",
-        "text_ft2_source" | "text_gdiplus" => "text",
-        "ffmpeg_source" => "media",
-        "browser_source" => "browser",
-        "scene" | "group" => tag.clone(),
-        _ => "",
-    }
+priv fn obs_type(node: std.json.DocNode) -> str {
+    unversioned(obs_kind_raw(node))
+}
+
+priv fn note_at(mut report: ImportResult, path: str, kind: str, message: str) {
+    if report.warnings.len() >= 4096 { return }
+    let (msg, _) = truncate_chars(message, MAX_DIAG_MSG_CHARS)
+    let add = path.len().saturating_add(kind.len()).saturating_add(msg.len())
+    if report.diag_bytes.saturating_add(add) > MAX_DIAG_BYTES { return }
+    report.diag_bytes += add
+    report.warnings.push(Warning { path: path.clone(), kind: kind.clone(), message: msg })
+}
+
+priv fn note(mut report: ImportResult, kind: str, message: str) {
+    note_at(mut report, "", kind, message)
 }
 
 priv fn skip(mut report: ImportResult, id: str, tag: str, reason: str) {
+    if report.skipped.len() >= 4096 { return }
     let vst = std.text.ascii_lower_str(tag).contains("vst")
-    report.skipped.push(Skipped {
-        id: id.clone(), obs_type: tag.clone(),
-        reason: if vst { "VST/VST2/VST3 plugins, paths and saved state cannot be imported" } else { reason.clone() },
-    })
+    let (sid, _) = truncate_chars(id, MAX_DIAG_NAME_CHARS + 32)
+    let (stag, _) = truncate_chars(tag, 128)
+    let raw_why = if vst { "VST/VST2/VST3 plugins, paths and saved state cannot be imported" } else { reason }
+    let (why, _) = truncate_chars(raw_why, MAX_DIAG_MSG_CHARS)
+    let add = sid.len().saturating_add(stag.len()).saturating_add(why.len())
+    if report.diag_bytes.saturating_add(add) > MAX_DIAG_BYTES { return }
+    report.diag_bytes += add
+    report.skipped.push(Skipped { id: sid, obs_type: stag, reason: why })
 }
 
 priv struct Entry {
-    priv name: str, priv id: str, priv kind: str,
-    priv width: u64, priv height: u64,
+    priv name: str,
+    priv id: str,
+    priv kind: str,
+    priv has_video: bool = false,
+    priv has_audio: bool = false,
+    priv is_global: bool = false,
+    priv known_size: Option<(u32, u32)> = .None,
+    priv group_w: f64 = 0.0,
+    priv group_h: f64 = 0.0,
+    priv natural_text: bool = false,
+    priv text_align: str = "",
+    priv fields_json: str = "",
 }
 
 priv struct Catalog {
@@ -108,9 +171,7 @@ priv struct Catalog {
     priv uuids: std.BTreeMap<str, u64>,
 }
 
-// The per-stem counter makes even thousands of identical names cheap. All
-// emitted IDs, including suffixed and fallback IDs, share one namespace.
-priv fn unique(mut ids: std.BTreeMap<str, u64>, name: str) -> str {
+priv fn slug(name: str, fallback: str) -> str {
     let base = ""
     for i in 0..name.len() {
         let c = std.text.ascii_lower(name.byte(i))
@@ -119,162 +180,369 @@ priv fn unique(mut ids: std.BTreeMap<str, u64>, name: str) -> str {
         if base.len() == 48 { break }
     }
     if base.ends_with("-") { base = base[0..base.len() - 1].clone() }
-    if base.is_empty() { base = "source" }
+    if base.is_empty() { fallback.clone() } else { base }
+}
+
+// The per-stem counter makes even thousands of identical names cheap.
+priv fn claim_id(mut ids: std.BTreeMap<str, u64>, base: str) -> str {
     let count = ids.get_cloned(base) ?? 0
     let id = base.clone()
     while ids.contains(id) {
         count += 1
         id = "$base-${count + 1}"
     }
-    ids.insert(base.clone(), count)
-    if id != base { ids.insert(id.clone(), 0) }
+    let _ = ids.insert(base.clone(), count)
+    if id != base { let _ = ids.insert(id.clone(), 0) }
     id
 }
 
-priv fn objects(root: std.json.DocNode, list: std.json.DocNode, groups: std.json.DocNode) -> Vec<std.json.DocNode> from { root, list, groups } fails { Error } {
-    if !list.is_array() { fail .InvalidCollection }
-    let out: Vec<std.json.DocNode> = []
-    let sources = list.elems()
-    while sources.next(list) is .Some(node) {
-        if out.len() >= 4096 { fail .CountLimit }
-        out.push(node)
-    }
-    let it = groups.elems()
-    while it.next(groups) is .Some(node) {
-        if out.len() >= 4096 { fail .CountLimit }
-        out.push(node)
-    }
-    let fields = root.fields()
-    while fields.next(root) is .Some(f) {
-        match f.key_str() {
-            "DesktopAudioDevice1" | "DesktopAudioDevice2" | "AuxAudioDevice1" | "AuxAudioDevice2" | "AuxAudioDevice3" | "AuxAudioDevice4" => {
-                if out.len() >= 4096 { fail .CountLimit }
-                if f.value.is_object() { out.push(f.value) }
+priv fn unique_id(mut ids: std.BTreeMap<str, u64>, name: str, fallback: str) -> str {
+    claim_id(mut ids, slug(name, fallback))
+}
+
+priv fn is_global_audio_key(k: str) -> bool {
+    k is "DesktopAudioDevice1" | "DesktopAudioDevice2" |
+        "AuxAudioDevice1" | "AuxAudioDevice2" | "AuxAudioDevice3" | "AuxAudioDevice4"
+}
+
+/// Return up to `max_paths` unique local image/media file paths whose header
+/// dimensions help place items in `json_bytes`. Pure and I/O-free.
+pub fn media_paths_to_probe(json_bytes: [u8], max_paths: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if max_paths == 0 || json_bytes.is_empty() || json_bytes.len() > 16777216 { return out }
+    let .Ok(doc) = try std.json.Doc.parse_bytes_with(json_bytes, std.json.ParseOptions { max_depth: 48 }) else { return out }
+    let root = doc.root()
+    let .Some(list) = root.get("sources") else { return out }
+    if !list.is_array() { return out }
+    let seen = std.BTreeSet.new<str>()
+    let it = list.elems()
+    let scanned = 0u64
+    while it.next(list) is .Some(node) {
+        scanned += 1
+        if scanned > 4096 || out.len() >= max_paths { break }
+        let s = node.get("settings") ?? node
+        let base = obs_type(node)
+        let cand = match base {
+            "image_source" => text(s, "file"),
+            "slideshow" => {
+                if parse_size(text(s, "custom_size")).is_some() { "" }
+                else {
+                    let (fs, _) = collect_obs_list(s, "files")
+                    if fs.is_empty() { "" } else { fs[0].clone() }
+                }
             },
-            _ => {},
+            "ffmpeg_source" => {
+                if !flag(s, "is_local_file", true) { "" }
+                else {
+                    let lf = text(s, "local_file")
+                    if is_audio_only_ext(lf) { "" } else { lf }
+                }
+            },
+            "vlc_source" => {
+                let (fs, _) = collect_obs_list(s, "playlist")
+                if fs.is_empty() || media_is_audio_only(fs.view_of()) { "" } else { fs[0].clone() }
+            },
+            _ => "",
+        }
+        if !cand.trim().is_empty() && !cand.contains("\0") && !is_network_uri(cand) && cand.len() <= 4096 && seen.insert(cand.clone()) {
+            out.push(cand)
         }
     }
     out
 }
 
-priv fn catalog(nodes: Vec<std.json.DocNode>, globals: u64, p: Profile, mut report: ImportResult) -> Catalog fails { Error } {
-    let c = Catalog { entries: [], names: std.BTreeMap.new<str, u64>(), uuids: std.BTreeMap.new<str, u64>() }
-    let ids = std.BTreeMap.new<str, u64>()
-    for n in nodes {
-        let i = c.entries.len()
-        let s = n.get("settings") ?? n
-        let name = text(n, "name")
-        let uuid = text(n, "uuid")
-        if name.len() > 1024 || uuid.len() > 256 { fail .SizeLimit }
-        let tag = obs_type(n)
-        let kind = source_kind(tag, s)
-        let id = unique(mut ids, name)
-        if kind.is_empty() { skip(mut report, id, tag, "Unsupported source plugin") }
-        if kind == "application" && text(s, "application").trim().is_empty() {
-            skip(mut report, id, tag, "Application capture with no application chosen")
-            kind = ""
-        }
-        if kind == "media" && !flag(s, "is_local_file", true) {
-            skip(mut report, id, tag, "Network media sources are unavailable")
-            kind = ""
-        } else if kind == "media" && text(s, "local_file").trim().is_empty() {
-            skip(mut report, id, tag, "No media file chosen")
-            kind = ""
-        }
-        if i >= globals && ((!uuid.is_empty() && c.uuids.contains(uuid)) || (uuid.is_empty() && c.names.contains(name))) {
-            kind = ""
-        }
-        if !uuid.is_empty() && !c.uuids.contains(uuid) { c.uuids.insert(uuid.clone(), i) }
-        if !name.is_empty() && !c.names.contains(name) { c.names.insert(name.clone(), i) }
-        c.entries.push(Entry { name, id, kind, width: dimension(s, "width", p.width), height: dimension(s, "height", p.height) })
+priv fn collect_objects(root: std.json.DocNode, list: std.json.DocNode, groups: std.json.DocNode)
+    -> (Vec<std.json.DocNode>, Vec<bool>) from { root, list, groups } fails { Error } {
+    if !list.is_array() { fail .InvalidCollection }
+    let out: Vec<std.json.DocNode> = []
+    let is_glob: Vec<bool> = []
+    let sources = list.elems()
+    while sources.next(list) is .Some(node) {
+        if out.len() >= 4096 { fail .CountLimit }
+        out.push(node)
+        is_glob.push(false)
     }
-    c
+    if groups.is_array() {
+        let it = groups.elems()
+        while it.next(groups) is .Some(node) {
+            if out.len() >= 4096 { fail .CountLimit }
+            out.push(node)
+            is_glob.push(false)
+        }
+    }
+    let fields = root.fields()
+    while fields.next(root) is .Some(f) {
+        if !is_global_audio_key(f.key_str()) || !f.value.is_object() { continue }
+        let dev = f.value
+        let du = text(dev, "uuid")
+        let dn = text(dev, "name")
+        let db = obs_type(dev)
+        let matched = out.len()
+        for i in 0..out.len() {
+            let ou = text(out[i], "uuid")
+            if !du.is_empty() && !ou.is_empty() {
+                if du == ou { matched = i; break }
+            } else if !dn.is_empty() && dn == text(out[i], "name") && db == obs_type(out[i]) {
+                matched = i
+                break
+            }
+        }
+        if matched < out.len() {
+            is_glob[matched] = true
+        } else {
+            if out.len() >= 4096 { fail .CountLimit }
+            out.push(dev)
+            is_glob.push(true)
+        }
+    }
+    (out, is_glob)
 }
 
-priv fn scene_order(root: std.json.DocNode, c: Catalog) -> Vec<u64> fails { Error } {
+priv fn scene_order_raw(root: std.json.DocNode, nodes: Vec<std.json.DocNode>) -> Vec<u64> fails { Error } {
+    let by_name = std.BTreeMap.new<str, u64>()
+    for i in 0..nodes.len() {
+        if obs_type(nodes[i]) == "scene" {
+            let nm = text(nodes[i], "name")
+            if !nm.is_empty() && !by_name.contains(nm) { let _ = by_name.insert(nm, i) }
+        }
+    }
     let order: Vec<u64> = []
-    let seen = Vec.filled<bool>(c.entries.len(), false)
-    if root.get("scene_order") is .Some(array) {
-        let it = array.elems()
+    let seen = Vec.filled<bool>(nodes.len(), false)
+    if root.get("scene_order") is .Some(arr) && arr.is_array() {
+        let it = arr.elems()
         let count = 0u64
-        while it.next(array) is .Some(row) {
+        while it.next(arr) is .Some(row) {
             count += 1
             if count > 4096 { fail .CountLimit }
-            if c.names.get_cloned(text(row, "name")) is .Some(i) {
-                if !seen[i] && c.entries[i].kind == "scene" {
-                    order.push(i)
-                    seen[i] = true
-                }
+            if by_name.get_cloned(text(row, "name")) is .Some(i) && !seen[i] {
+                order.push(i)
+                seen[i] = true
             }
         }
     }
-    for i in 0..c.entries.len() {
-        if !seen[i] && c.entries[i].kind == "scene" { order.push(i) }
+    for i in 0..nodes.len() {
+        if !seen[i] && obs_type(nodes[i]) == "scene" { order.push(i) }
     }
     order
 }
 
-priv fn write_collection(mut w: std.json.Writer, root: std.json.DocNode, p: Profile, mut report: ImportResult) -> Vec<str> fails { Error } {
+priv fn build_catalog(
+    nodes: Vec<std.json.DocNode>,
+    is_glob: Vec<bool>,
+    s_order: Vec<u64>,
+    from_w: u64,
+    from_h: u64,
+    to_w: u64,
+    to_h: u64,
+    fps: u64,
+    keep_browser_urls: bool,
+    devs: Devices,
+    sizes: std.BTreeMap<str, (u32, u32)>,
+    mut report: ImportResult,
+) -> Catalog fails { Error } {
+    let c = Catalog { entries: [], names: std.BTreeMap.new<str, u64>(), uuids: std.BTreeMap.new<str, u64>() }
+    let scene_ids = std.BTreeMap.new<str, u64>()
+    let assigned_scene_id = Vec.filled<str>(nodes.len(), "")
+    for idx in s_order {
+        let nm = text(nodes[idx], "name")
+        if nm.len() > 1024 { fail .SizeLimit }
+        assigned_scene_id[idx] = unique_id(mut scene_ids, nm, "scene")
+    }
+    let src_ids = std.BTreeMap.new<str, u64>()
+    for reserved in ["program", "vertical-program", "preview", "vertical-preview"] {
+        let _ = src_ids.insert(reserved.clone(), 0)
+    }
+    for i in 0..nodes.len() {
+        let n = nodes[i]
+        let name = text(n, "name")
+        let uuid = text(n, "uuid")
+        if name.len() > 1024 || uuid.len() > 256 { fail .SizeLimit }
+        if !uuid.is_empty() && !c.uuids.contains(uuid) { let _ = c.uuids.insert(uuid.clone(), i) }
+        if !name.is_empty() && !c.names.contains(name) { let _ = c.names.insert(name.clone(), i) }
+        let raw_kind = obs_kind_raw(n)
+        let base = unversioned(raw_kind)
+        if base == "scene" {
+            c.entries.push(Entry { name, id: assigned_scene_id[i].clone(), kind: "scene", has_video: true })
+            continue
+        }
+        if base == "group" {
+            // Read each group's cx and cy once so expansion never rescans its keys.
+            let gs = n.get("settings") ?? n
+            let gx = (raw_number(gs, "cx") ?? from_w.to_f64()).clamp(1.0, 65536.0)
+            let gy = (raw_number(gs, "cy") ?? from_h.to_f64()).clamp(1.0, 65536.0)
+            c.entries.push(Entry { name, id: "", kind: "group", has_video: true, group_w: gx, group_h: gy })
+            continue
+        }
+        let built = build_source(n, raw_kind, base, name, from_w, from_h, to_w, to_h, fps, keep_browser_urls, devs, sizes, mut report)
+        if built.kind.is_empty() {
+            skip(mut report, "source \"$name\"", raw_kind, built.skip_reason)
+            c.entries.push(Entry { name, id: "", kind: "" })
+            continue
+        }
+        let id = unique_id(mut src_ids, name, "source")
+        let label = "source \"$name\""
+        if opt_flag(n, "enabled") is .Some(false) {
+            skip(mut report, label, raw_kind, "it is disabled in OBS; imported as an ordinary source")
+        }
+        if (int_val(n, "deinterlace_mode") ?? 0) != 0 {
+            skip(mut report, label, raw_kind, "deinterlacing isn't available; the picture comes through as captured")
+        }
+        c.entries.push(Entry {
+            name, id, kind: built.kind,
+            has_video: built.has_video, has_audio: built.has_audio,
+            is_global: is_glob[i], known_size: built.known_size,
+            natural_text: built.natural_text, text_align: built.text_align,
+            fields_json: built.fields_json,
+        })
+    }
+    c
+}
+
+priv fn saved_resolution(root: std.json.DocNode) -> Option<(u64, u64)> {
+    let .Some(r) = root.get("resolution") else { return .None }
+    if !r.is_object() { return .None }
+    let x = int_val(r, "x") ?? 0
+    let y = int_val(r, "y") ?? 0
+    if x >= 1 && x <= 16384 && y >= 1 && y <= 16384 { .Some((x.to_u64(), y.to_u64())) } else { .None }
+}
+
+priv fn write_collection(
+    mut w: std.json.Writer,
+    root: std.json.DocNode,
+    p: Profile,
+    from_w: u64,
+    from_h: u64,
+    to_w: u64,
+    to_h: u64,
+    fps: u64,
+    options: Options,
+    mut report: ImportResult,
+) -> (Vec<str>, IsoPlan) fails { Error } {
     let .Some(list) = root.get("sources") else { fail .InvalidCollection }
     let groups = root.get("groups") ?? root
-    let nodes = objects(root, list, groups)?
-    let c = catalog(nodes, list.len() + (if groups.is_array() { groups.len() } else { 0 }), p, mut report)?
-    let edges = graph(nodes, c, mut report)?
+    let (nodes, is_glob) = collect_objects(root, list, groups)?
+    let devs = parse_devices(options.devices_json)
+    let sizes = parse_sizes(options.sizes_json)
+    let s_order = scene_order_raw(root, nodes)?
+    let c = build_catalog(nodes, is_glob, s_order, from_w, from_h, to_w, to_h, fps, options.keep_browser_urls, devs, sizes, mut report)?
+    // Cache each scene/group's settings and items array once so expansion never rescans its keys.
+    let settings_nodes: Vec<std.json.DocNode> = []
+    for i in 0..nodes.len() {
+        if c.entries[i].kind == "scene" || c.entries[i].kind == "group" {
+            settings_nodes.push(nodes[i].get("settings") ?? nodes[i])
+        } else {
+            settings_nodes.push(nodes[i])
+        }
+    }
+    let item_lists: Vec<Option<std.json.DocNode>> = []
+    for i in 0..nodes.len() {
+        if (c.entries[i].kind == "scene" || c.entries[i].kind == "group") &&
+            settings_nodes[i].get("items") is .Some(arr) && arr.is_array() {
+            item_lists.push(.Some(arr))
+        } else {
+            item_lists.push(.None)
+        }
+    }
+    let (edges, vis_edges, item_costs) = build_edges(item_lists, c, mut report)?
     let memo = Vec.filled<u64>(nodes.len(), 0)
-    let count = 0u64
+    for i in 0..nodes.len() {
+        let _ = check_height(edges, i, 0, mut memo)?
+    }
+    let mg = make_mask_graph(c, vis_edges)
+    let fctx = FilterCtx { from_w, from_h, to_w, to_h, prefer_hevc: options.prefer_hevc }
+    let iso = IsoPlan {}
     let program_audio: Vec<str> = []
     let track = if p.track > 0 { p.track } else { 1i64 }
     w.key("sources")
     w.begin_array()
     for i in 0..nodes.len() {
-        let _ = height(edges, i, 0, mut memo)?
         let e = c.entries[i]
         if e.kind == "group" {
-            if nodes[i].get("filters") is .Some(array) {
-                let it = array.elems()
-                while it.next(array) is .Some(f) {
-                    count += 1
-                    if count > 10000 { fail .CountLimit }
-                    skip(mut report, "${e.id}-f$count", obs_type(f), "Group filters have no equivalent")
+            if nodes[i].get("filters") is .Some(arr) && arr.is_array() {
+                let it = arr.elems()
+                while it.next(arr) is .Some(f) {
+                    fctx.total += 1
+                    if fctx.total > 10000 { fail .CountLimit }
+                    let fnm = text(f, "name")
+                    skip(mut report, "group \"${e.name}\" filter \"$fnm\"", obs_kind_raw(f),
+                        "groups become items with children, without a separate picture to filter")
                 }
             }
             continue
         }
         if e.kind.is_empty() || e.kind == "scene" { continue }
-        let s = nodes[i].get("settings") ?? nodes[i]
-        let has_audio = e.kind == "microphone" || e.kind == "system_audio" || e.kind == "media" ||
-            (e.kind == "browser" && flag(s, "reroute_audio", false))
-        if has_audio {
-            let mixers = if nodes[i].get("mixers") is .Some(mv) { mv.as_i64() ?? 255i64 } else { 255i64 }
-            if (mixers & track) != 0 { program_audio.push(e.id.clone()) }
+        if e.has_audio {
+            // Monitor-only desktop audio is forced to monitor=off to avoid feedback;
+            // keep it out of the program mix so it does not unexpectedly go live.
+            let mon_only_desktop = e.kind == "system_audio" && (int_val(nodes[i], "monitoring_type") ?? 0) == 1
+            let mixers = int_val(nodes[i], "mixers") ?? 255i64
+            if !mon_only_desktop && (mixers & track) != 0 { program_audio.push(e.id.clone()) }
         }
         w.begin_object()
         w.field_str("id", e.id)
         w.field_str("name", e.name)
         w.field_str("kind", e.kind)
-        settings(mut w, nodes[i], e)
-        filters(mut w, nodes[i], e.id, mut report, mut count)?
+        write_source_fields(mut w, e.fields_json)?
+        if e.has_audio { write_audio_settings(mut w, nodes[i], e, mut report) }
+        let _ = write_node_filters(mut w, nodes[i], i, c, mut mg, mut fctx, mut iso, mut report)?
         w.end_object()
         report.sources_imported += 1
     }
     w.end_array()
-    let total = 0u64
+
+    let tbl = build_transitions(root, mut report)?
+    let k = to_h.to_f64() / from_h.to_f64()
+    let canvas_space = Space {
+        kx: k, ky: k,
+        ox: to_w.to_f64() / 2.0 - k * from_w.to_f64() / 2.0,
+        oy: to_h.to_f64() / 2.0 - k * from_h.to_f64() / 2.0,
+    }
+    let eb = ExpandBudget {}
+    let has_filtered_scene = false
+    let first_scene_id = ""
     w.key("scenes")
     w.begin_array()
-    for index in scene_order(root, c)? {
+    for index in s_order {
         let e = c.entries[index]
+        if first_scene_id.is_empty() { first_scene_id = e.id.clone() }
+        let label = "scene \"${e.name}\""
+        let ss = nodes[index].get("settings") ?? nodes[index]
+        if flag(ss, "custom_size", false) {
+            skip(mut report, label, "scene", "a custom scene size isn't available; it is drawn at the canvas size")
+        }
+        let tr_opt = scene_transition(label, nodes[index], tbl, mut report)
         w.begin_object()
         w.field_str("id", e.id)
         w.field_str("name", e.name)
         w.key("items")
-        write_items(mut w, c, edges, index, mut total)?
-        filters(mut w, nodes[index], e.id, mut report, mut count)?
+        let item_keys = std.BTreeMap.new<str, u64>()
+        write_items(mut w, item_lists, c, item_costs, e.name, index, from_w, from_h, canvas_space, 0, mut item_keys, mut eb, mut report)?
+        if tr_opt is .Some(tr) {
+            w.key("transition")
+            write_transition_spec(mut w, tr)
+        }
+        if write_node_filters(mut w, nodes[index], index, c, mut mg, mut fctx, mut iso, mut report)? {
+            has_filtered_scene = true
+        }
         w.end_object()
         report.scenes_imported += 1
     }
     w.end_array()
-    transitions(mut w, root, mut report)?
-    program_audio
+    write_transitions(mut w, root, tbl, has_filtered_scene, mut report)
+    if root.get("canvases") is .Some(ca) && ca.is_array() && ca.len() > 0 {
+        skip(mut report, "canvases", "canvas", "OBS's own extra canvases aren't imported; add one with `isocast canvas add ID --size WxH`")
+    }
+    let on_air_name = text(root, "current_program_scene")
+    if on_air_name.is_empty() { on_air_name = text(root, "current_scene") }
+    if !on_air_name.is_empty() && !first_scene_id.is_empty() {
+        if c.names.get_cloned(on_air_name) is .Some(ai) && c.entries[ai].kind == "scene" {
+            let aid = c.entries[ai].id
+            if aid != first_scene_id {
+                note(mut report, "scene", "OBS had scene \"$on_air_name\" on air; Isocast starts on the first scene, \"$first_scene_id\": put \"$aid\" on air with `isocast scene $aid`")
+            }
+        }
+    }
+    (program_audio, iso)
 }
 
 /// A malformed or over-limit document fails atomically. Only allowlisted
@@ -290,13 +558,37 @@ pub fn import_collection(json_bytes: [u8], options: Options) -> ImportResult fai
     let report = ImportResult { name, setup_json: "", sources_imported: 0, scenes_imported: 0, warnings: [], skipped: [], stream_key: .None,
         profile_name: p.name.clone(), obs_encoder: p.encoder.clone(), obs_container: p.raw_container.clone(),
         has_canvas: p.has_canvas, has_fps: p.has_fps }
+    let saved = saved_resolution(root)
+    let want_canvas = options.canvas_width > 0 && options.canvas_height > 0
+    let target_w = if want_canvas { std.num.clamp(options.canvas_width.to_u64(), 1, 16384) } else { 0u64 }
+    let target_h = if want_canvas { std.num.clamp(options.canvas_height.to_u64(), 1, 16384) } else { 0u64 }
+    let (from_w, from_h) = if saved is .Some(sr) {
+        sr
+    } else if p.has_canvas {
+        (p.width, p.height)
+    } else if want_canvas {
+        (target_w, target_h)
+    } else {
+        (p.width, p.height)
+    }
+    if saved is .Some((sw, sh)) && p.has_canvas && !want_canvas && (sw != p.width || sh != p.height) {
+        note(mut report, "canvas", "the collection was last saved on a ${sw}x${sh} canvas and the profile's is ${p.width}x${p.height}; imported at ${sw}x${sh}")
+    }
+    let (to_w, to_h) = if want_canvas { (target_w, target_h) } else { (from_w, from_h) }
+    if to_w != from_w || to_h != from_h {
+        note(mut report, "canvas", "scaled from the collection's ${from_w}x${from_h} canvas to ${to_w}x${to_h}, about the centre by the change in height, as OBS does")
+        if from_w * to_h != to_w * from_h {
+            note(mut report, "canvas", "the new canvas has another shape: items keep their proportions, so check the edges")
+        }
+    }
+    let fps = if options.fps > 0 { std.num.clamp(options.fps.to_u64(), 1, 240) } else { p.fps }
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_u64("version", 1)
     w.field_str("name", report.name)
-    let program_audio = write_collection(mut w, root, p, mut report)?
+    let (program_audio, iso) = write_collection(mut w, root, p, from_w, from_h, to_w, to_h, fps, options, mut report)?
     let obs_service = ""
-    let key = write_profile(mut w, p, options, program_audio, mut obs_service)?
+    let key = write_profile(mut w, p, to_w, to_h, fps, options, program_audio, iso, mut obs_service)?
     defer std.text.zeroize(mut key)
     report.obs_service = obs_service
     w.end_object()
@@ -305,11 +597,15 @@ pub fn import_collection(json_bytes: [u8], options: Options) -> ImportResult fai
         // A pasted key in a label, URL or other public field is also unsafe.
         let escaped = std.json.encode(key)
         defer std.text.zeroize(mut escaped)
-        if report.setup_json.contains(key) || report.setup_json.contains(escaped[1..escaped.len() - 1]) { fail .EmbeddedKey }
+        let esc_inner = escaped[1..escaped.len() - 1]
+        if report.setup_json.contains(key) || report.setup_json.contains(esc_inner) { fail .EmbeddedKey }
         if report.profile_name.contains(key) || report.obs_encoder.contains(key) ||
             report.obs_container.contains(key) || report.obs_service.contains(key) { fail .EmbeddedKey }
         for item in report.skipped {
-            if item.id.contains(key) || item.obs_type.contains(key) { fail .EmbeddedKey }
+            if item.id.contains(key) || item.obs_type.contains(key) || item.reason.contains(key) { fail .EmbeddedKey }
+        }
+        for warn in report.warnings {
+            if warn.message.contains(key) || warn.path.contains(key) || warn.kind.contains(key) { fail .EmbeddedKey }
         }
         if options.include_stream_key { report.stream_key = .Some(std.bytes.of_str(key)) }
     }
@@ -321,22 +617,22 @@ priv const COLLECTION: str = """
       {"name":"Cam!","uuid":"a","id":"av_capture_input","settings":{"device":"USB"}},
       {"name":"Cam!","uuid":"b","id":"color_source","versioned_id":"color_source_v3","settings":{"width":500,"height":300,"color":4278190335}},
       {"name":"Cam?","id":"screen_capture"},
-      {"name":"🎙","id":"wasapi_input_capture","volume":0.5,"muted":true,"filters":[
+      {"name":"\u{1f399}","id":"wasapi_input_capture","volume":0.5,"muted":true,"filters":[
         {"id":"gain_filter","settings":{"db":2}},{"id":"noise_gate_filter","settings":{"open_threshold":-12}},
         {"id":"compressor_filter"},{"id":"limiter_filter"},{"id":"expander_filter"},{"id":"basic_eq_filter","settings":{"mid":3}},
         {"id":"vst_filter","settings":{"path":"/avoid","chunk_data":"never-copy"}},{"id":"vst2_filter"},{"id":"vst3_filter"},{"id":"custom_filter"}]},
       {"name":"Logo","id":"image_source","settings":{"file":"logo.png"}},
       {"name":"Title","id":"text_gdiplus","settings":{"text":"On air"}},
       {"name":"Clip","id":"ffmpeg_source","settings":{"local_file":"clip.mp4"}},
-      {"name":"Web","id":"browser_source","settings":{"url":"https://u:p@example.org/page?key=hidden"}},
-      {"name":"Window","id":"window_capture","settings":{"window":"Editor"}},
+      {"name":"Web","id":"browser_source","settings":{"url":"https://u:p@example.org/page?key=hidden#frag"}},
+      {"name":"Window","id":"window_capture","settings":{"window":"Editor:MainWnd:editor.exe"}},
       {"name":"FX","id":"third_party_plugin"},
       {"name":"Cards","id":"scene","settings":{"items":[{"name":"Group"},{"name":"Logo","group_item_backup":true}]}},
       {"name":"Live","id":"scene","settings":{"items":[{"name":"Cards"},{"source_uuid":"b","pos":{"x":10,"y":20},
         "crop_left":20,"scale":{"x":-0.5,"y":2},"visible":false,"rot":90},{"name":"absent"}]}}],
      "groups":[{"name":"Group","id":"group","settings":{"items":[{"name":"Logo","bounds_type":2,"bounds":{"x":320,"y":200}}]}}],
      "scene_order":[{"name":"Live"},{"name":"Cards"}],
-     "AuxAudioDevice1":{"name":"🎙","id":"wasapi_input_capture"},
+     "AuxAudioDevice1":{"name":"\u{1f399}","id":"wasapi_input_capture"},
      "DesktopAudioDevice1":{"name":"Desktop","id":"coreaudio_output_capture"},
      "current_transition":"Push","transition_duration":550,
      "transitions":[{"id":"cut_transition","name":"Cut"},{"id":"fade_transition","name":"Fade"},
@@ -382,7 +678,7 @@ test "import scenes, transforms, source kinds, filters and profile with gated ke
         let stream = root.get("stream") ?? root
         assert text(stream, "service") == "twitch" && text(stream, "server") == "rtmps://video.example/app"
         assert number(stream, "video_bitrate_kbps", 0.0) == 4500.0 && number(stream, "audio_bitrate_kbps", 0.0) == 160.0
-        assert !setup.contains("mock-secret-42") && !setup.contains("pwd") && !setup.contains("hidden")
+        assert !setup.contains("mock-secret-42") && !setup.contains("pwd") && !setup.contains("key=hidden") && !setup.contains("#frag")
         assert !setup.contains("never-copy") && !setup.contains("/avoid") && !setup.contains("third_party")
         assert result.skipped.len() == 5
         let vst = 0u64
@@ -393,14 +689,15 @@ test "import scenes, transforms, source kinds, filters and profile with gated ke
             }
         }
         assert vst == 3
-        assert result.warnings.len() == 1
+        assert result.warnings.any { w => w.kind == "missing_source" }
         for warning in result.warnings {
             assert !warning.message.contains("mock-secret-42") && !warning.path.contains("mock-secret-42") && !warning.kind.contains("mock-secret-42")
         }
+        assert (root.get("transition_presets") ?? root).is_object()
         for term in ["\"sample_rate\":44100", "\"width\":1280", "\"height\":720", "\"container\":\"mp4\"",
                      "\"kind\":\"microphone\"", "system_audio", "display", "camera", "image", "window", "browser", "media", "On air", "#ff0000",
-                     "\"scene\":\"cards\"", "\"source\":\"cam-2\"", "\"children\":[{", "\"width\":240", "\"height\":600", "\"left\":20",
-                     "\"visible\":false", "\"rotate\":90", "\"fit\":\"contain\"", "\"flip_horizontal\":true", "\"muted\":true", "\"gain_db\":-6",
+                     "\"app\":\"editor\"", "\"scene\":\"cards\"", "\"source\":\"cam-2\"", "\"children\":[{", "\"width\":240", "\"height\":600", "\"left\":20",
+                     "\"visible\":false", "\"rotate\":90", "\"fit\":\"stretch\"", "\"flip_horizontal\":true", "\"muted\":true", "\"gain_db\":-6",
                      "noise_gate", "compressor", "limiter", "expander", "equalizer", "slide", "swipe", "fade", "cut", "\"duration_ms\":550"] {
             std.r#test.assert_msg(setup.contains(term), term)
         }
@@ -410,6 +707,10 @@ test "import scenes, transforms, source kinds, filters and profile with gated ke
         assert result.obs_container == "fragmented_mp4" && result.obs_service == "Twitch"
         assert result.has_canvas && result.has_fps
     }
+    // Local person keeps full browser URL (query + fragment).
+    let local_res = import_collection(COLLECTION, Options { keep_browser_urls: true })?
+    assert local_res.setup_json.contains("https://u:p@example.org/page?key=hidden#frag")
+
     let routed = import_collection(
         "{\"sources\":[{\"name\":\"Mic1\",\"id\":\"pulse_input_capture\",\"mixers\":1},{\"name\":\"Mic2\",\"id\":\"pulse_input_capture\",\"mixers\":2},{\"name\":\"Desk\",\"id\":\"pulse_output_capture\"}]}",
         Options { basic_ini: .Some("\u{feff}[General]\nName=Main\n[SimpleOutput]\nFilePath=/tmp/obs-rec\nRecEncoder=obs_x264\nRecFormat2=mkv\n") })?
@@ -417,13 +718,10 @@ test "import scenes, transforms, source kinds, filters and profile with gated ke
     assert routed.setup_json.contains("\"folder\":\"/tmp/obs-rec\"")
     assert routed.profile_name == "Main" && routed.obs_encoder == "obs_x264" && routed.obs_container == "mkv"
     let two_mics = "{\"sources\":[{\"name\":\"Mic1\",\"id\":\"pulse_input_capture\",\"mixers\":1},{\"name\":\"Mic2\",\"id\":\"pulse_input_capture\",\"mixers\":2}]}"
-    // Simple mode ignores stale [AdvOut] RecTracks and ignores [SimpleOutput] RecTracks when RecQuality=Stream.
     let s_stale = import_collection(two_mics, Options { basic_ini: .Some("[Output]\nMode=Simple\n[SimpleOutput]\nRecQuality=Stream\nRecTracks=2\n[AdvOut]\nRecTracks=2\n") })?
     assert s_stale.setup_json.contains("\"audio\":[\"mic1\"]")
-    // Simple mode with its own quality honors [SimpleOutput] RecTracks.
     let s_own = import_collection(two_mics, Options { basic_ini: .Some("[Output]\nMode=Simple\n[SimpleOutput]\nRecQuality=Small\nRecTracks=2\n") })?
     assert s_own.setup_json.contains("\"audio\":[\"mic2\"]")
-    // Advanced mode honors [AdvOut] RecTracks even if [SimpleOutput] appears later.
     let a_own = import_collection(two_mics, Options { basic_ini: .Some("[Output]\nMode=Advanced\n[AdvOut]\nRecTracks=2\n[SimpleOutput]\nRecQuality=Small\nRecTracks=1\n") })?
     assert a_own.setup_json.contains("\"audio\":[\"mic2\"]")
 }
@@ -492,4 +790,262 @@ test "OBS macOS screen_capture type 2 imports as application and skips when blan
     assert result.skipped.len() == 2
     assert result.skipped[0].reason.contains("no application chosen")
     assert result.skipped[1].reason.contains("no application chosen")
+}
+
+test "OBS layout, bounds, flips, groups, canvas rescale, blend modes and item transitions" {
+    let raw = r#"{"name":"Layout","resolution":{"x":1920,"y":1080},"sources":[
+      {"name":"Pic","uuid":"p","id":"image_source","settings":{"file":"/img/pic.png"}},
+      {"name":"Song","id":"ffmpeg_source","settings":{"local_file":"/snd/bed.mp3"}},
+      {"name":"Program","id":"color_source","settings":{"width":100,"height":50,"color":4278255360}},
+      {"name":"Main","id":"scene","settings":{"items":[
+        {"source_uuid":"p","pos":{"x":100,"y":200},"scale":{"x":0.5,"y":0.5},"align":5,"blend_type":"screen","scale_filter":"lanczos",
+         "show_transition":{"id":"fade_transition","duration":250},
+         "hide_transition":{"id":"swipe_transition","duration":400,"settings":{"direction":"right"}}},
+        {"source_uuid":"p","pos":{"x":0,"y":0},"bounds_type":2,"bounds":{"x":200,"y":200},"bounds_align":0},
+        {"source_uuid":"p","pos":{"x":0,"y":0},"bounds_type":3,"bounds":{"x":200,"y":200},"bounds_crop":true},
+        {"name":"Program","pos":{"x":100,"y":100},"scale":{"x":-1,"y":-1},"rot":0},
+        {"name":"Song","visible":true},
+        {"name":"Grp","pos":{"x":100,"y":50},"scale":{"x":2,"y":2}}
+      ]}}
+    ],"groups":[
+      {"name":"Grp","id":"group","settings":{"cx":400,"cy":200,"items":[
+        {"source_uuid":"p","pos":{"x":20,"y":10},"scale":{"x":0.25,"y":0.25}}
+      ]}}
+    ]}"#
+    let sizes = r#"{"/img/pic.png":[400,200]}"#
+    let res = import_collection(raw, Options { sizes_json: .Some(sizes) })?
+    assert !res.setup_json.contains("\"scale_filter\"")
+    assert res.setup_json.contains("\"id\":\"program-2\"") // reserved source id avoided
+    let v = std.json.Value.parse(res.setup_json)?
+    let sc0 = v.get("scenes")?.at(0)?
+    let items = sc0.get("items")?
+    // 0: 400x200 * 0.5 at (100,200) -> 200x100, blend screen, show fade 250, hide slide right 400.
+    let i0 = items.at(0)?
+    assert i0.get("rect")?.get("x")?.as_i64() == .Some(100) && i0.get("rect")?.get("width")?.as_u64() == .Some(200) && i0.get("rect")?.get("height")?.as_u64() == .Some(100)
+    assert i0.get("blend")?.as_str() == .Some("screen")
+    assert i0.get("show_transition")?.get("kind")?.as_str() == .Some("fade")
+    assert i0.get("hide_transition")?.get("kind")?.as_str() == .Some("slide")
+    assert i0.get("hide_transition")?.get("direction")?.as_str() == .Some("right")
+    // 1: bounds_type 2 (contain) in 200x200 -> 200x100 centered at y=50.
+    let i1 = items.at(1)?
+    assert i1.get("rect")?.get("x")?.as_i64() == .Some(0) && i1.get("rect")?.get("y")?.as_i64() == .Some(50)
+    assert i1.get("rect")?.get("width")?.as_u64() == .Some(200) && i1.get("rect")?.get("height")?.as_u64() == .Some(100)
+    // 2: bounds_type 3 (cover) + bounds_crop in 200x200 -> 200x200 with crop left=100, right=100.
+    let i2 = items.at(2)?
+    assert i2.get("rect")?.get("width")?.as_u64() == .Some(200) && i2.get("rect")?.get("height")?.as_u64() == .Some(200)
+    assert i2.get("crop")?.get("left")?.as_u64() == .Some(100) && i2.get("crop")?.get("right")?.as_u64() == .Some(100)
+    // 3: flip both axes becomes rotate 180 with neither flip flag.
+    let i3 = items.at(3)?
+    let tr3 = i3.get("style")?.get("transform")?
+    assert tr3.get("rotate")?.as_f64() == .Some(180.0)
+    assert tr3.get_view("flip_horizontal").is_none() && tr3.get_view("flip_vertical").is_none()
+    // 4: audio-only media has no rect.
+    let i4 = items.at(4)?
+    assert i4.get("source")?.as_str() == .Some("song") && i4.get_view("rect").is_none()
+    // 5: group 400x200 * 2 -> 800x400; child at (20,10) 100x50 -> (40,20) 200x100 inside group.
+    let i5 = items.at(5)?
+    assert i5.get("rect")?.get("width")?.as_u64() == .Some(800) && i5.get("rect")?.get("height")?.as_u64() == .Some(400)
+    let kid = i5.get("children")?.at(0)?
+    assert kid.get("rect")?.get("x")?.as_i64() == .Some(40) && kid.get("rect")?.get("y")?.as_i64() == .Some(20)
+    assert kid.get("rect")?.get("width")?.as_u64() == .Some(200) && kid.get("rect")?.get("height")?.as_u64() == .Some(100)
+
+    // Canvas rescaling about centre by height: 1920x1080 -> 1080x540 (k=0.5, ox=540-480=60, oy=0).
+    let scaled = import_collection(raw, Options { sizes_json: .Some(sizes), canvas_width: 1080, canvas_height: 540 })?
+    let sv = std.json.Value.parse(scaled.setup_json)?
+    let si0 = sv.get("scenes")?.at(0)?.get("items")?.at(0)?
+    assert si0.get("rect")?.get("x")?.as_i64() == .Some(110) && si0.get("rect")?.get("y")?.as_i64() == .Some(100)
+    assert si0.get("rect")?.get("width")?.as_u64() == .Some(100) && si0.get("rect")?.get("height")?.as_u64() == .Some(50)
+    // Group child is NOT shifted by canvas ox (stays at 20,10 inside 400x200 group).
+    let skid = sv.get("scenes")?.at(0)?.get("items")?.at(5)?.get("children")?.at(0)?
+    assert skid.get("rect")?.get("x")?.as_i64() == .Some(20) && skid.get("rect")?.get("y")?.as_i64() == .Some(10)
+}
+
+test "OBS audio settings, device matching, filters, advanced masks, Source Record and transitions" {
+    let devs = r#"{
+      "displays":[{"id":"DISP-1","width":2560,"height":1440,"main":true}],
+      "cameras":[{"id":"cam-uid","name":"Studio Cam","model":"SC1","formats":[{"width":1280,"height":720,"frame_rates":[30,60]},{"width":3840,"height":2160,"frame_rates":[30]}]}],
+      "microphones":[{"id":"mic-uid","name":"USB Mic","model":"M1"}],
+      "windows":[{"id":42,"app":"Terminal","title":"zsh"}]
+    }"#
+    let raw = r#"{"name":"Rich","resolution":{"x":1920,"y":1080},"sources":[
+      {"name":"Cam","id":"macos-avcapture","settings":{"device":"cam-uid"},"filters":[
+        {"name":"CC","id":"color_filter","versioned_id":"color_filter_v2","settings":{"gamma":9.0,"opacity":0.5,"color_multiply":16711680}},
+        {"name":"Key","id":"chroma_key_filter","settings":{"key_color_type":"blue","similarity":350,"opacity":80}},
+        {"name":"LUT","id":"clut_filter","settings":{"image_path":"/luts/film.cube","clut_amount":0.75}},
+        {"name":"BadLUT","id":"clut_filter","settings":{"image_path":"/luts/bad.txt"}},
+        {"name":"Shape","id":"advanced_masks_filter","settings":{"mask_type":1,"shape_type":1,"mask_source_width":1000,"mask_source_height":500,"rectangle_width":500,"rectangle_height":250,"rectangle_corner_type":2,"rectangle_corner_radius_tl":10,"rectangle_corner_radius_br":20,"shape_feather_type":3,"shape_feather_amount":8}},
+        {"name":"Grad","id":"advanced_masks_filter","settings":{"mask_type":4,"mask_source_width":1000,"mask_source_height":500,"mask_gradient_width":500,"gradient_invert":true}},
+        {"name":"SelfMask","id":"advanced_masks_filter","settings":{"mask_type":2,"mask_source":"Cam"}},
+        {"name":"Rec","id":"source_record_filter","settings":{"record_mode":3,"different_audio":true,"audio_source":"SceneMic","codec_type":1635148593,"quality":85}}
+      ]},
+      {"name":"Win","id":"screen_capture","settings":{"type":1,"window":42}},
+      {"name":"SceneMic","id":"coreaudio_input_capture","settings":{"device_id":"mic-uid"},
+       "sync":150000000,"balance":0.25,"flags":2,"monitoring_type":2,"filters":[
+         {"name":"NS","id":"noise_suppress_filter","settings":{"method":"speex"}},
+         {"name":"Gate","id":"noise_gate_filter","settings":{"open_threshold":-30,"close_threshold":-10}},
+         {"name":"Inv","id":"invert_polarity_filter"},
+         {"name":"Up","id":"upward_compressor_filter","settings":{"detector":"Peak","ratio":50}}
+       ]},
+      {"name":"AppAud","id":"sck_audio_capture","settings":{"type":1,"application":"Spotify"}},
+      {"name":"Slides","id":"slideshow","settings":{"files":[{"value":"/s/1.png"},{"value":"/s/2.png","hidden":true}],"slide_time":500,"transition_speed":900,"randomize":true}},
+      {"name":"List","id":"vlc_source","settings":{"playlist":[{"value":"/v/a.mp4"},{"value":"/v/b.mp4"}],"shuffle":true,"playback_behavior":"always_play"}},
+      {"name":"S1","id":"scene","private_settings":{"transition":"Sting","transition_duration":700},
+       "settings":{"items":[{"name":"Cam"},{"name":"SceneMic"}]},
+       "filters":[
+         {"name":"Sharp","id":"sharpness_filter","settings":{"sharpness":0.3}},
+         {"name":"Crop","id":"crop_filter","settings":{"left":10}}
+       ]}
+    ],
+    "DesktopAudioDevice1":{"name":"Desk","id":"coreaudio_output_capture","monitoring_type":2},
+    "current_transition":"Wipe","transition_duration":400,
+    "transitions":[
+      {"name":"Wipe","id":"wipe_transition","settings":{"luma_image":"barndoor-v.png","luma_softness":0.1,"luma_invert":true}},
+      {"name":"Dip","id":"fade_to_color_transition","settings":{"color":4278190335,"switch_point":30}},
+      {"name":"Sting","id":"obs_stinger_transition","settings":{"path":"/t/sting.mov","transition_point":350}},
+      {"name":"BadSting","id":"obs_stinger_transition","settings":{"path":""}}
+    ]}"#
+    let res = import_collection(raw, Options { devices_json: .Some(devs), fps: 60 })?
+    let v = std.json.Value.parse(res.setup_json)?
+    // Camera matched by id, format picked 1280x720@60 (not 4K@30), gamma clamped to 3, v1 opacity 80 -> 0.8, self-mask skipped.
+    let cam = v.get("sources")?.at(0)?
+    assert cam.get("device")?.as_str() == .Some("Studio Cam") && cam.get("device_model")?.as_str() == .Some("SC1")
+    let cflts = cam.get("filters")?
+    assert cflts.len() == 5 // CC, Key, LUT, Shape, Grad (BadLUT + SelfMask skipped, Rec -> ISO)
+    assert cflts.at(0)?.get("gamma")?.as_f64() == .Some(3.0) && cflts.at(0)?.get("opacity")?.as_f64() == .Some(0.5)
+    assert cflts.at(1)?.get("opacity")?.as_f64() == .Some(0.8)
+    assert cflts.at(2)?.get("kind")?.as_str() == .Some("lut")
+    assert cflts.at(3)?.get("kind")?.as_str() == .Some("shape_mask") && cflts.at(3)?.get("width")?.as_f64() == .Some(0.5)
+    assert cflts.at(4)?.get("kind")?.as_str() == .Some("gradient_mask") && cflts.at(4)?.get("invert")?.as_bool() == .Some(true)
+    // Window matched by id 42.
+    let win = v.get("sources")?.at(1)?
+    assert win.get("app")?.as_str() == .Some("Terminal") && win.get("title")?.as_str() == .Some("zsh")
+    // SceneMic audio settings + follow_scene=true; Desk global has follow_scene omitted & monitor forced off.
+    let mic = v.get("sources")?.at(2)?
+    let ma = mic.get("audio")?
+    assert ma.get("offset_ms")?.as_i64() == .Some(150) && ma.get("balance")?.as_f64() == .Some(-0.5)
+    assert ma.get("mono")?.as_bool() == .Some(true) && ma.get("monitor")?.as_str() == .Some("monitor_and_output")
+    assert ma.get("follow_scene")?.as_bool() == .Some(true)
+    let maf = mic.get("audio_filters")?
+    assert maf.len() == 4
+    assert maf.at(0)?.get("kind")?.as_str() == .Some("noise_suppression")
+    assert maf.at(1)?.get("close_threshold_db")?.as_f64() == .Some(-30.0) // clamped to open_threshold
+    assert maf.at(3)?.get("ratio")?.as_f64() == .Some(20.0) && maf.at(3)?.get("detection")?.as_str() == .Some("peak")
+    let desk = v.get("sources")?.at(6)?
+    assert desk.get("audio")?.get_view("follow_scene").is_none() && desk.get("audio")?.get_view("monitor").is_none()
+    // Slideshow transition duration clamped < slide_ms; VLC playlist drops shuffle field.
+    let sl = v.get("sources")?.at(4)?
+    assert sl.get("files")?.len() == 1 && sl.get("transition")?.get("duration_ms")?.as_u64() == .Some(499) && sl.get("shuffle")?.as_bool() == .Some(true)
+    let vl = v.get("sources")?.at(5)?
+    assert vl.get("files")?.len() == 2 && vl.get_view("shuffle").is_none() && vl.get("restart_on_activate")?.as_bool() == .Some(false)
+    // Source Record -> recording.iso.
+    let iso = v.get("recording")?.get("iso")?
+    assert iso.get("enabled")?.as_bool() == .Some(true) && iso.get("sources")?.at(0)?.as_str() == .Some("cam")
+    assert iso.get("encoder")?.get("codec")?.as_str() == .Some("h264") && iso.get("encoder")?.get("quality")?.as_u64() == .Some(85)
+    assert iso.get("source_audio")?.get("cam")?.at(0)?.as_str() == .Some("scenemic")
+    // Scene item Cam uses 1280x720 from matched device format; scene filter keeps sharpen, drops crop; scene transition override is stinger 700ms.
+    let s1 = v.get("scenes")?.at(0)?
+    assert s1.get("items")?.at(0)?.get("rect")?.get("width")?.as_u64() == .Some(1280)
+    assert s1.get("filters")?.len() == 1 && s1.get("filters")?.at(0)?.get("kind")?.as_str() == .Some("sharpen")
+    assert s1.get("transition")?.get("kind")?.as_str() == .Some("stinger") && s1.get("transition")?.get("duration_ms")?.as_u64() == .Some(700)
+    assert s1.get("transition")?.get("cut_point_ms")?.as_u64() == .Some(350)
+    // Active transition is luma_wipe barn_door_vertical; presets is an object with Wipe, Dip, Sting (BadSting skipped).
+    assert v.get("transition")?.get("kind")?.as_str() == .Some("luma_wipe")
+    assert v.get("transition")?.get("pattern")?.as_str() == .Some("barn_door_vertical")
+    let presets = v.get("transition_presets")?
+    assert presets.get("Dip")?.get("kind")?.as_str() == .Some("fade_to_color")
+    assert presets.get_view("BadSting").is_none()
+    // media_paths_to_probe returns slideshow first file and vlc first file.
+    let mp = media_paths_to_probe(raw, 16)
+    assert mp == ["/s/1.png", "/v/a.mp4"]
+}
+
+test "OBS round 2: UTF-8 window, URI stripping, group-bomb bound, ambiguous devices, mask depth order, zero-vol, monitor-only desktop, text size" {
+    // 1. Multi-byte UTF-8 window app name (6 bytes, len-4 is a continuation byte) does not trap.
+    let u8_raw = "{\"sources\":[{\"name\":\"W\",\"id\":\"window_capture\",\"settings\":{\"window\":\"T:C:\\u7a97\\u53e3\"}},{\"name\":\"W2\",\"id\":\"window_capture\",\"settings\":{\"window\":\"T:C:\\u7a97\\u53e3.EXE\"}}]}"
+    let u8_res = import_collection(u8_raw, Options {})?
+    let u8_v = std.json.Value.parse(u8_res.setup_json)?
+    assert u8_v.get("sources")?.at(0)?.get("app")?.as_str() == .Some("\u{7a97}\u{53e3}")
+    assert u8_v.get("sources")?.at(1)?.get("app")?.as_str() == .Some("\u{7a97}\u{53e3}")
+
+    // 2. Network URIs with credentials are dropped from local-file fields and never echoed in reasons/notes.
+    let uri_raw = r#"{"sources":[
+      {"name":"V","id":"vlc_source","settings":{"playlist":[{"value":"smb://alice:canary@192.0.2.1/share/a.mp4"},{"value":"/ok/b.mp4"}]}},
+      {"name":"I","id":"image_source","settings":{"file":"http://bob:canary@192.0.2.1/x.png"}},
+      {"name":"C","id":"color_source","filters":[{"name":"L","id":"clut_filter","settings":{"image_path":"/secret/canary/bad.txt"}}]},
+      {"name":"N","id":"ffmpeg_source","settings":{"is_local_file":false,"input":"rtmp://u:canary@192.0.2.1/live"}}
+    ]}"#
+    let uri_res = import_collection(uri_raw, Options {})?
+    assert !uri_res.setup_json.contains("canary") && !uri_res.setup_json.contains("192.0.2.1")
+    assert uri_res.setup_json.contains("/ok/b.mp4")
+    for sk in uri_res.skipped { assert !sk.reason.contains("canary") && !sk.reason.contains("/secret") && !sk.reason.contains("192.0.2.1") }
+    for wn in uri_res.warnings { assert !wn.message.contains("canary") && !wn.message.contains("192.0.2.1") }
+
+    // 3. Repeated group of missing-source items hits MAX_EXPANDED_VISITS (CountLimit) instead of quadratic warnings.
+    let refs = "{\"name\":\"G\"},"
+    let miss = "{\"name\":\"nope\"},"
+    let bomb = "{\"sources\":[{\"name\":\"S\",\"id\":\"scene\",\"settings\":{\"items\":[${refs.repeat(400)}{\"name\":\"G\"}]}}],\"groups\":[{\"name\":\"G\",\"id\":\"group\",\"settings\":{\"items\":[${miss.repeat(400)}{\"name\":\"nope\"}]}}]}"
+    assert (try import_collection(bomb, Options {})) is .Err(.CountLimit)
+
+    // 4. Ambiguous camera names keep exact ID; explicit pulse/wasapi mic ID preserved on cache miss.
+    let devs = r#"{"cameras":[{"id":"c-1","name":"USB Cam","model":"A"},{"id":"c-2","name":"usb cam","model":"B"}],"microphones":[{"id":"m-1","name":"Desk"}]}"#
+    let dev_raw = r#"{"sources":[
+      {"name":"Cam","id":"macos-avcapture","settings":{"device":"c-2"}},
+      {"name":"Mic","id":"pulse_input_capture","settings":{"device_id":"alsa_input.unplugged"}}
+    ]}"#
+    let dev_res = import_collection(dev_raw, Options { devices_json: .Some(devs) })?
+    let dv = std.json.Value.parse(dev_res.setup_json)?
+    assert dv.get("sources")?.at(0)?.get("device")?.as_str() == .Some("c-2")
+    assert dv.get("sources")?.at(0)?.get("device_name")?.as_str() == .Some("usb cam")
+    assert dv.get("sources")?.at(1)?.get("device")?.as_str() == .Some("alsa_input.unplugged")
+
+    // 5. Mask chain m0 -> m1 -> ... -> m17 in forward AND reverse order keeps at most 16 edges.
+    let fwd = "{\"sources\":["
+    for i in 0u64..18 {
+        if i > 0 { fwd.push(",") }
+        if i < 17 {
+            fwd.push("{\"name\":\"m$i\",\"id\":\"color_source\",\"filters\":[{\"id\":\"advanced_masks_filter\",\"settings\":{\"mask_type\":2,\"mask_source\":\"m${i + 1}\"}}]}")
+        } else {
+            fwd.push("{\"name\":\"m$i\",\"id\":\"color_source\"}")
+        }
+    }
+    fwd.push("]}")
+    let fr = import_collection(fwd, Options {})?
+    assert fr.filters_imported == 16 && fr.skipped.len() == 1
+
+    // 6. Zero volume -> muted; monitor-only desktop audio excluded from program.audio; un-extented text estimated & contain.
+    let aud_raw = r#"{"resolution":{"x":1920,"y":1080},"sources":[
+      {"name":"Zero","id":"coreaudio_input_capture","volume":0.0},
+      {"name":"Hello","id":"text_ft2_source","settings":{"text":"Hi","font":{"size":100}}},
+      {"name":"S","id":"scene","settings":{"items":[{"name":"Hello","pos":{"x":10,"y":20}}]}}
+    ],"DesktopAudioDevice1":{"name":"Desk","id":"coreaudio_output_capture","monitoring_type":1}}"#
+    let ar = import_collection(aud_raw, Options {})?
+    let av = std.json.Value.parse(ar.setup_json)?
+    assert av.get("sources")?.at(0)?.get("audio")?.get("muted")?.as_bool() == .Some(true)
+    assert av.get("recording")?.get("program")?.get("audio")?.len() == 1
+    assert av.get("recording")?.get("program")?.get("audio")?.at(0)?.as_str() == .Some("zero")
+    let hi = av.get("scenes")?.at(0)?.get("items")?.at(0)?
+    assert hi.get("fit")?.as_str() == .Some("contain")
+    let hw = hi.get("rect")?.get("width")?.as_u64() ?? 0
+    let hh = hi.get("rect")?.get("height")?.as_u64() ?? 0
+    assert hw > 50 && hw < 300 && hh == 120
+
+    // 7. Round 2b: VLC access/demux URI rejected, wrapped FT2 text uses wrap_width + surround, byte-amplification bomb rejected.
+    let vlc_raw = r#"{"sources":[{"name":"V","id":"vlc_source","settings":{"playlist":[{"value":"http/ts://alice:canary@192.0.2.1/feed"},{"value":"/ok/c.mp4"}]}}]}"#
+    let vr = import_collection(vlc_raw, Options {})?
+    assert !vr.setup_json.contains("canary") && !vr.setup_json.contains("http/ts") && vr.setup_json.contains("/ok/c.mp4")
+
+    let wt_raw = r#"{"resolution":{"x":1920,"y":1080},"sources":[
+      {"name":"W","id":"text_ft2_source","settings":{"text":"Hi","font":{"size":16},"word_wrap":true,"custom_width":1200,"outline":true,"drop_shadow":true}},
+      {"name":"S","id":"scene","settings":{"items":[{"name":"W"}]}}
+    ]}"#
+    let wr = import_collection(wt_raw, Options {})?
+    let wv = std.json.Value.parse(wr.setup_json)?
+    let wrect = wv.get("scenes")?.at(0)?.get("items")?.at(0)?.get("rect")?
+    // 1200 + 2*2 (outline) + 4 (shadow) = 1208; round(16*1.2)=19 + 4 + 4 = 27.
+    assert wrect.get("width")?.as_u64() == .Some(1208) && wrect.get("height")?.as_u64() == .Some(27)
+
+    let big_name = "a".repeat(2000000)
+    let gref = "{\"name\":\"G\"},"
+    let bbomb = "{\"sources\":[{\"name\":\"S\",\"id\":\"scene\",\"settings\":{\"items\":[${gref.repeat(10)}{\"name\":\"G\"}]}}],\"groups\":[{\"name\":\"G\",\"id\":\"group\",\"settings\":{\"items\":[{\"name\":\"$big_name\"}]}}]}"
+    assert (try import_collection(bbomb, Options {})) is .Err(.CountLimit)
 }

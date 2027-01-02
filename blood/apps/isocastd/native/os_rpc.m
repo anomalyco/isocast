@@ -12,6 +12,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <libproc.h>
+#include "../../isocastd-core/native/obs_probe_posix.h"
 
 extern bool iso_relay_start(const char *folder, size_t folder_len, const char *exe, size_t exe_len);
 extern void iso_relay_stop(void);
@@ -2361,14 +2362,24 @@ static NSDictionary *findAppCall(NSDictionary *args) {
     return @{};
 }
 
+static id awakeActivity = nil;
+
 uint64_t iso_os_rpc(const uint8_t *name, size_t n, const uint8_t *json, size_t len, uint8_t *dst, size_t capacity) {
     @autoreleasepool {
         NSString *method = [[NSString alloc] initWithBytes:name length:n encoding:NSUTF8StringEncoding];
+        if ([method isEqual:@"obs_probe_read"]) {
+            return iso_obs_probe_read(json, len, dst, capacity);
+        }
         if ([method isEqual:@"vst3_list_cancel"]) {
             atomic_store_explicit(&vstScanCancel, true, memory_order_release);
             return 0;
         }
         if ([method isEqual:@"os_close"]) {
+            if (awakeActivity) {
+                [NSProcessInfo.processInfo endActivity:awakeActivity];
+                awakeActivity = nil;
+            }
+            iso_obs_probe_stop();
             iso_pointer_stop();
             iso_relay_stop();
             stopCamera();
@@ -2475,6 +2486,26 @@ uint64_t iso_os_rpc(const uint8_t *name, size_t n, const uint8_t *json, size_t l
                 usage[@"memory_bytes"] = @(ri.ri_phys_footprint);
             }
             result = usage;
+        }
+        else if ([method isEqual:@"keep_awake"]) {
+            BOOL on = [args[@"on"] isKindOfClass:NSNumber.class] && [args[@"on"] boolValue];
+            if (on && !awakeActivity) {
+                awakeActivity = [NSProcessInfo.processInfo
+                    beginActivityWithOptions:(NSActivityIdleDisplaySleepDisabled | NSActivityIdleSystemSleepDisabled)
+                    reason:@"Isocast is active"];
+            } else if (!on && awakeActivity) {
+                [NSProcessInfo.processInfo endActivity:awakeActivity];
+                awakeActivity = nil;
+            }
+            result = @{@"active": awakeActivity ? @YES : @NO,
+                       @"reason": (on && !awakeActivity) ? @"macOS did not grant a display sleep assertion." : @""};
+        }
+        else if ([method isEqual:@"power_state"]) {
+            BOOL low = NO;
+            if (@available(macOS 12.0, *)) low = NSProcessInfo.processInfo.lowPowerModeEnabled;
+            NSProcessInfoThermalState ts = NSProcessInfo.processInfo.thermalState;
+            BOOL throttled = (ts == NSProcessInfoThermalStateSerious || ts == NSProcessInfoThermalStateCritical);
+            result = @{@"battery": @NO, @"low_power": low ? @YES : @NO, @"throttled": throttled ? @YES : @NO};
         }
         else if ([method isEqual:@"pointer_sample"]) result = iso_pointer_rpc(args);
         else if ([method isEqual:@"find_app"]) result = findAppCall(args);

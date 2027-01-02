@@ -11,6 +11,7 @@
 #import <dispatch/dispatch.h>
 #include <libproc.h>
 #include <os/lock.h>
+#include <time.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -25,7 +26,7 @@ enum { CA_OK = 0, CA_STALE = -1, CA_DEVICE = -2, CA_DISABLED = -3, CA_INVALID = 
 enum { CA_BUNDLE_CACHE_MAX = 256, CA_MAX_SCAN_PIDS = 4096 };
 
 typedef struct {
-    uint32_t channels, rate, transport, input, preferred, hfp, pid, playing, rate_count;
+    uint32_t channels, rate, transport, input, preferred, hfp, pid, playing, rate_count, device_screen;
     uint32_t rates[16];
     char uid[512], name[512], bundle_id[512], model[256], manufacturer[256], channel_names[1024];
 } Device;
@@ -508,6 +509,12 @@ size_t blood_ca_list_apps(Device *dst, size_t capacity, size_t used) {
 @interface BloodCaTap : NSObject {
 @public
     _Atomic int32_t broken;
+    _Atomic bool listening;
+    _Atomic bool closed;
+    _Atomic bool refresh_pending;
+    _Atomic uint64_t self_safe_epoch;
+    _Atomic uint64_t self_want_epoch;
+    _Atomic uint64_t next_check_ns;
 }
 @property (nonatomic) AudioObjectID tap;
 @property (nonatomic) AudioObjectID aggregate;
@@ -518,8 +525,7 @@ size_t blood_ca_list_apps(Device *dst, size_t capacity, size_t used) {
 @property (nonatomic, copy) NSArray<NSString *> *queries;
 @property (nonatomic, strong) dispatch_queue_t queue;
 @property (nonatomic, copy) AudioObjectPropertyListenerBlock listener;
-@property (nonatomic) BOOL listening;
-@property (nonatomic) BOOL closed;
+@property (nonatomic) BOOL selfExcluded;
 @end
 
 @implementation BloodCaTap
@@ -564,14 +570,27 @@ static void refresh_tap_with(BloodCaTap *t,
                              NSArray<BloodCaProc *> *(^fetch)(void),
                              BOOL (^apply)(CATapDescription *),
                              BOOL (^app_alive)(NSString *)) {
-    if (t.closed) return;
+    if (atomic_load_explicit(&t->closed, memory_order_acquire)) return;
     NSArray<BloodCaProc *> *all = fetch();
     if (!all) {
+        t.selfExcluded = NO;
+        atomic_store_explicit(&t->self_safe_epoch, 0, memory_order_release);
         if (t.strictExclude) atomic_store_explicit(&t->broken, CA_DISABLED, memory_order_release);
         return;
     }
+    BOOL sawOwn = NO;
+    if (t.system) {
+        pid_t own = getpid();
+        for (BloodCaProc *p in all) {
+            if (p.pid == own) { sawOwn = YES; break; }
+        }
+    }
     NSArray<NSNumber *> *next = ca_chosen(all, t.system, t.queries);
-    if ([next isEqualToArray:t.lastObjects]) return;
+    if ([next isEqualToArray:t.lastObjects]) {
+        t.selfExcluded = t.system && sawOwn;
+        if (!t.selfExcluded) atomic_store_explicit(&t->self_safe_epoch, 0, memory_order_release);
+        return;
+    }
     if (!t.system && next.count == 0 && !(t.queries.count && app_alive(t.queries[0]))) {
         atomic_store_explicit(&t->broken, CA_DEVICE, memory_order_release);
         return;
@@ -579,11 +598,15 @@ static void refresh_tap_with(BloodCaTap *t,
     CATapDescription *desc = make_description(t.system, next);
     desc.UUID = t.descriptionObj.UUID;
     if (!apply(desc)) {
+        t.selfExcluded = NO;
+        atomic_store_explicit(&t->self_safe_epoch, 0, memory_order_release);
         if (t.strictExclude) atomic_store_explicit(&t->broken, CA_DISABLED, memory_order_release);
         return;
     }
     t.descriptionObj = desc;
     t.lastObjects = next;
+    t.selfExcluded = t.system && sawOwn;
+    if (!t.selfExcluded) atomic_store_explicit(&t->self_safe_epoch, 0, memory_order_release);
 }
 
 static void refresh_tap(BloodCaTap *t) {
@@ -601,11 +624,85 @@ static void refresh_tap(BloodCaTap *t) {
         ^BOOL(NSString *q) { return ca_has_running_app(q); });
 }
 
+void *blood_ca_tap_retain(void *tap_handle) {
+    if (!tap_handle) return NULL;
+    CFRetain(tap_handle);
+    return tap_handle;
+}
+
+void blood_ca_tap_release(void *tap_handle) {
+    if (tap_handle) CFRelease(tap_handle);
+}
+
+/* Nonblocking barrier before the first non-silent monitor write for `epoch`:
+ * returns true only when a strict system tap is actively listening, unbroken,
+ * and has already published `self_safe_epoch >= epoch` (meaning this process's
+ * CoreAudio process object was applied to its exclusion list). Otherwise
+ * coalesces an asynchronous refresh on the tap queue and returns false so
+ * `blood_ca_write` returns 0 (WouldBlock) without blocking or scanning. */
+bool blood_ca_tap_check_self(void *tap_handle, uint64_t epoch) {
+    if (!tap_handle || epoch == 0) return true;
+    BloodCaTap *t = (__bridge BloodCaTap *)tap_handle;
+    if (atomic_load_explicit(&t->closed, memory_order_acquire) || !t.system) return true;
+    if (!t.strictExclude ||
+        !atomic_load_explicit(&t->listening, memory_order_acquire) ||
+        atomic_load_explicit(&t->broken, memory_order_acquire) != 0) {
+        return false;
+    }
+    if (atomic_load_explicit(&t->self_safe_epoch, memory_order_acquire) >= epoch) {
+        return true;
+    }
+    uint64_t prev = atomic_load_explicit(&t->self_want_epoch, memory_order_relaxed);
+    bool newer = epoch > prev;
+    while (prev < epoch &&
+           !atomic_compare_exchange_weak_explicit(&t->self_want_epoch, &prev, epoch,
+                                                  memory_order_release, memory_order_relaxed)) {
+        newer = epoch > prev;
+    }
+    if (!t.queue) return false;
+    if (!newer) {
+        uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (now_ns < atomic_load_explicit(&t->next_check_ns, memory_order_relaxed)) return false;
+    }
+    if (!atomic_exchange_explicit(&t->refresh_pending, true, memory_order_acq_rel)) {
+        dispatch_async(t.queue, ^{
+            @autoreleasepool {
+                for (;;) {
+                    uint64_t want = atomic_load_explicit(&t->self_want_epoch, memory_order_acquire);
+                    if (!atomic_load_explicit(&t->closed, memory_order_acquire) &&
+                        t.system && t.strictExclude &&
+                        atomic_load_explicit(&t->listening, memory_order_acquire) &&
+                        atomic_load_explicit(&t->broken, memory_order_acquire) == 0) {
+                        refresh_tap(t);
+                        if (atomic_load_explicit(&t->broken, memory_order_acquire) == 0 &&
+                            atomic_load_explicit(&t->listening, memory_order_acquire) &&
+                            !atomic_load_explicit(&t->closed, memory_order_acquire) &&
+                            t.selfExcluded) {
+                            atomic_store_explicit(&t->self_safe_epoch, want, memory_order_release);
+                        } else {
+                            atomic_store_explicit(&t->self_safe_epoch, 0, memory_order_release);
+                            uint64_t retry_at = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 20000000ULL;
+                            atomic_store_explicit(&t->next_check_ns, retry_at, memory_order_relaxed);
+                        }
+                    }
+                    atomic_store_explicit(&t->refresh_pending, false, memory_order_release);
+                    uint64_t latest = atomic_load_explicit(&t->self_want_epoch, memory_order_acquire);
+                    if (latest <= want ||
+                        atomic_exchange_explicit(&t->refresh_pending, true, memory_order_acq_rel)) {
+                        break;
+                    }
+                }
+            }
+        });
+    }
+    return false;
+}
+
 void blood_ca_tap_close(void *tap_handle) {
     if (!tap_handle) return;
     @autoreleasepool {
         BloodCaTap *t = CFBridgingRelease(tap_handle);
-        if (t.listening) {
+        if (atomic_exchange_explicit(&t->listening, false, memory_order_acq_rel)) {
             AudioObjectPropertyAddress listAddr = {
                 kAudioHardwarePropertyProcessObjectList,
                 kAudioObjectPropertyScopeGlobal,
@@ -613,12 +710,12 @@ void blood_ca_tap_close(void *tap_handle) {
             };
             AudioObjectRemovePropertyListenerBlock(
                 kAudioObjectSystemObject, &listAddr, t.queue, t.listener);
-            t.listening = NO;
         }
+        atomic_store_explicit(&t->self_safe_epoch, 0, memory_order_release);
         if (t.queue) {
-            dispatch_sync(t.queue, ^{ t.closed = YES; });
+            dispatch_sync(t.queue, ^{ atomic_store_explicit(&t->closed, true, memory_order_release); });
         } else {
-            t.closed = YES;
+            atomic_store_explicit(&t->closed, true, memory_order_release);
         }
         if (t.aggregate != kAudioObjectUnknown) {
             AudioHardwareDestroyAggregateDevice(t.aggregate);
@@ -631,7 +728,7 @@ void blood_ca_tap_close(void *tap_handle) {
     }
 }
 
-int32_t blood_ca_tap_open(const uint8_t *uid, size_t len, bool system,
+int32_t blood_ca_tap_open(const uint8_t *uid, size_t len, bool system, bool strict_self,
                           const uint8_t *exclude, size_t exclude_len,
                           AudioObjectID *device, uint32_t *tap_rate_out,
                           void **tap_handle, const _Atomic int32_t **broken_ptr) {
@@ -643,7 +740,10 @@ int32_t blood_ca_tap_open(const uint8_t *uid, size_t len, bool system,
         int32_t rc = CA_OK;
         NSArray<NSString *> *queries = parse_queries(uid, len, system, exclude, exclude_len, &rc);
         if (!queries) return rc;
-        BOOL strictExclude = system && queries.count > 0;
+        // Keep ordinary monitoring-off system taps (no named exclusions)
+        // tolerant of transient tracking errors; enforce strict fail-closed
+        // tracking for named exclusions and monitoring ("system-strict:").
+        BOOL strictExclude = system && (strict_self || queries.count > 0);
         NSArray<BloodCaProc *> *all = ca_processes();
         if (!all) return strictExclude ? CA_DISABLED : CA_DEVICE;
         NSArray<NSNumber *> *items = ca_chosen(all, system ? YES : NO, queries);
@@ -721,7 +821,7 @@ int32_t blood_ca_tap_open(const uint8_t *uid, size_t len, bool system,
                 return strictExclude ? CA_DISABLED : CA_DEVICE;
             }
         } else {
-            t.listening = YES;
+            atomic_store_explicit(&t->listening, true, memory_order_release);
             // Close the TOCTOU window between the initial ca_processes() scan
             // and listener registration before returning and starting IO (S1).
             dispatch_sync(t.queue, ^{ refresh_tap(t); });
@@ -850,7 +950,53 @@ uint32_t blood_ca_tap_test(void) {
             ^NSArray<BloodCaProc *> *{ return all; },
             ^BOOL(CATapDescription *d) { (void)d; return NO; },
             ^BOOL(NSString *q) { (void)q; return NO; });
-        if (atomic_load(&sim->broken) != CA_DISABLED) return 0;
+        if (atomic_load(&sim->broken) != CA_DISABLED || sim.selfExcluded) return 0;
+
+        // Relaxed system tap (monitoring off, no named exclusions) preserves base
+        // tolerance on transient fetch/apply failure while clearing selfExcluded.
+        BloodCaTap *rel = [BloodCaTap new];
+        atomic_init(&rel->broken, 0);
+        rel.system = YES;
+        rel.strictExclude = NO;
+        rel.queries = @[];
+        rel.lastObjects = @[];
+        rel.descriptionObj = make_description(YES, @[]);
+        refresh_tap_with(rel,
+            ^NSArray<BloodCaProc *> *{ return nil; },
+            ^BOOL(CATapDescription *d) { (void)d; return YES; },
+            ^BOOL(NSString *q) { (void)q; return NO; });
+        if (atomic_load(&rel->broken) != 0 || rel.selfExcluded) return 0;
+        // Strict self-exclusion tap reports selfExcluded only once own PID is present and applied.
+        BloodCaTap *st = [BloodCaTap new];
+        atomic_init(&st->broken, 0);
+        st.system = YES;
+        st.strictExclude = YES;
+        st.queries = @[];
+        st.lastObjects = @[];
+        st.descriptionObj = make_description(YES, @[]);
+        refresh_tap_with(st,
+            ^NSArray<BloodCaProc *> *{ return @[]; },
+            ^BOOL(CATapDescription *d) { (void)d; return YES; },
+            ^BOOL(NSString *q) { (void)q; return NO; });
+        if (atomic_load(&st->broken) != 0 || st.selfExcluded) return 0;
+        refresh_tap_with(st,
+            ^NSArray<BloodCaProc *> *{ return all; },
+            ^BOOL(CATapDescription *d) { (void)d; return YES; },
+            ^BOOL(NSString *q) { (void)q; return NO; });
+        if (atomic_load(&st->broken) != 0 || !st.selfExcluded) return 0;
+        // Nonblocking check_self: relaxed/unlistening/unready/broken return false;
+        // matching safe epoch and closed return true without blocking.
+        if (blood_ca_tap_check_self((__bridge void *)rel, 1)) return 0;
+        if (blood_ca_tap_check_self((__bridge void *)st, 1)) return 0; /* !listening */
+        atomic_store(&st->listening, true);
+        if (blood_ca_tap_check_self((__bridge void *)st, 1)) return 0; /* epoch not yet safe */
+        atomic_store(&st->self_safe_epoch, 1);
+        if (!blood_ca_tap_check_self((__bridge void *)st, 1)) return 0;
+        if (blood_ca_tap_check_self((__bridge void *)st, 2)) return 0; /* newer epoch */
+        atomic_store(&st->broken, CA_DISABLED);
+        if (blood_ca_tap_check_self((__bridge void *)st, 1)) return 0;
+        atomic_store(&st->closed, true);
+        if (!blood_ca_tap_check_self((__bridge void *)st, 2)) return 0;
 
         // S2: localized InfoPlist.loctable (including Music.app when present) and flat bundle.
         NSFileManager *fm = NSFileManager.defaultManager;

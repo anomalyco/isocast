@@ -3,7 +3,6 @@
 namespace isocast_ui
 
 @derive(Copy, Eq, Show) pub enum BoardPage { AddCue, Marker }
-@derive(Copy, Eq, Show) pub enum BoardStopKind { Failed, Permission, NoFrames, Black, Frozen }
 
 @derive(Eq)
 pub struct BoardAudioAlert {
@@ -16,12 +15,7 @@ pub struct BoardAudioAlert {
 pub struct BoardEnded {
     pub id: str,
     pub text: str,
-}
-
-@derive(Eq)
-pub struct BoardLetGo {
-    pub source: str,
-    pub kind: BoardStopKind,
+    pub page: str = "",
 }
 
 @derive(Eq)
@@ -67,9 +61,9 @@ pub struct BoardState {
     pub dismissed_alerts: Vec<str> = [],
     pub alert_from: u64 = 0,
     pub alert_seq: u64 = 0,
-    // Running source statuses and dismissed stopped-source banners.
+    // Running source statuses (for in-place source and mixer icons).
     pub running: Vec<std.json.Value> = [],
-    pub let_go: Vec<BoardLetGo> = [],
+    pub tip: Option<BoardTip> = .None,
     // Outputs that ended without being asked, plus `video_recovery` tracking.
     pub ended: Vec<BoardEnded> = [],
     pub ended_session: str = "",
@@ -81,14 +75,17 @@ pub struct BoardState {
     pub was_rec: bool = false,
     pub was_stream: bool = false,
     pub check_lost: bool = false,
-    // `status.notices`, `status.warnings` and source warnings, plus dismissals.
-    pub notices: Vec<str> = [],
-    pub warnings: Vec<str> = [],
-    pub dismissed_notes: Vec<str> = [],
-    /// A `warning` event held longer than a 4 s toast, dismissible in the status bar.
-    pub warn_text: str = "",
-    pub warn_until: u64 = 0,
-    pub last_cue_warn: str = "",
+    // Remaining real-alert state (engine loss, unconfirmed Cover, low disk).
+    pub engine_lost: str = "",
+    pub cover_failed: bool = false,
+    pub cover_dismissed: bool = false,
+    pub disk_mins: Option<u64> = .None,
+    pub disk_dismissed: bool = false,
+    pub seen_stops: Vec<str> = [],
+    pub rec_stop_seen: bool = false,
+    pub prefs_dirty: bool = false,
+    pub inspector_err: str = "",
+    pub inspector_for: str = "",
     // External-edit notices (matching history/notice.rs).
     pub own_versions: Vec<str> = [],
     pub own_name: str = "",
@@ -122,10 +119,16 @@ pub enum BoardMsg {
     // Alerts and notices.
     DismissAlert(str),
     DismissEnded(str),
-    DismissLost { source: str, kind: BoardStopKind },
-    DismissNote(str),
-    DismissWarn,
+    DismissEngine,
+    DismissCover,
+    DismissDisk,
+    RetryCover,
     Unmute(str),
+    TipHover { key: str, x: f32, y: f32, h: f32 },
+    TipPin { key: str, x: f32, y: f32, h: f32 },
+    TipLeave(str),
+    TipClose,
+    RunFix(BoardFix),
     PollHeard,
     OfferUndo,
     OfferDismiss,
@@ -159,16 +162,28 @@ priv fn board_update(mut m: Model, mut out: Vec<Cmd>, move msg: BoardMsg) {
         }
         .DismissEnded(id) => {
             m.boardx.ended = [r.clone() for r in m.boardx.ended if r.id != id]
+            m.problem = ""
+            board_flush_prefs(mut m, mut out)
         }
-        .DismissLost { source, kind } => {
-            let item = BoardLetGo { source, kind }
-            if !m.boardx.let_go.contains(item) { m.boardx.let_go.push(item) }
-        }
-        .DismissNote(text) => {
-            if !m.boardx.dismissed_notes.contains(text) { m.boardx.dismissed_notes.push(text) }
-        }
-        .DismissWarn => { m.boardx.warn_text = ""; m.boardx.warn_until = 0 }
+        .DismissEngine => { m.boardx.engine_lost = ""; m.problem = "" }
+        .DismissCover => { m.boardx.cover_failed = false; m.boardx.cover_dismissed = true; m.problem = "" }
+        .DismissDisk => m.boardx.disk_dismissed = true,
+        .RetryCover => board_retry_cover(mut m, mut out),
         .Unmute(id) => board_unmute(mut m, mut out, id),
+        .TipHover { key, x, y, h } => {
+            if !(m.boardx.tip is .Some(t) && t.pinned) {
+                m.boardx.tip = .Some(BoardTip { key, x, y, h, pinned: false })
+            }
+        }
+        .TipPin { key, x, y, h } => {
+            if m.boardx.tip is .Some(t) && t.pinned && t.key == key { m.boardx.tip = .None }
+            else { m.boardx.tip = .Some(BoardTip { key, x, y, h, pinned: true }) }
+        }
+        .TipLeave(key) => {
+            if m.boardx.tip is .Some(t) && !t.pinned && t.key == key { m.boardx.tip = .None }
+        }
+        .TipClose => m.boardx.tip = .None,
+        .RunFix(fix) => board_run_fix(mut m, mut out, move fix),
         .PollHeard => board_poll_heard(mut m, mut out),
         .OfferUndo => board_offer_undo(mut m, mut out),
         .OfferDismiss => {
@@ -213,6 +228,9 @@ pub fn board_relink(mut m: Model) {
     m.boardx.check_lost = m.boardx.was_rec || m.boardx.was_stream
     m.boardx.audio_alerts.clear()
     m.boardx.running.clear()
+    m.boardx.tip = .None
+    m.boardx.disk_mins = .None
+    m.boardx.disk_dismissed = false
     m.boardx.streams.clear()
     m.boardx.alert_from = 0
     m.boardx.heard_asking = false
@@ -233,10 +251,6 @@ pub fn board_relink(mut m: Model) {
 
 /// Runs on every `.Clock` tick (and after closing a sheet).
 pub fn board_clock(mut m: Model, mut out: Vec<Cmd>) {
-    if m.boardx.warn_until > 0 && m.now_ms >= m.boardx.warn_until {
-        m.boardx.warn_text = ""
-        m.boardx.warn_until = 0
-    }
     if m.boardx.offer is .Some(o) && o.until_ms > 0 && m.now_ms >= o.until_ms {
         m.boardx.offer = .None
         if m.boardx.heard_due == 0 && !m.boardx.heard_asking { m.boardx.heard_ids.clear() }
@@ -281,8 +295,7 @@ priv fn board_reply(mut m: Model, mut out: Vec<Cmd>, id: u64, method: str, v: st
     if method == "cue_hold" && !err.is_null() {
         let code = isocast.proto.get(err, "code").as_i64() ?? 0
         if code != isocast.proto.METHOD_NOT_FOUND {
-            let why = isocast.proto.text(err, "message", "failed").replace("cue_hold: ", "")
-            m.problem = "Couldn't change the cues: $why"
+            board_brief_note(mut m, "Couldn't update cues")
             ask(mut m, mut out, "cue_list")
             return true
         }
@@ -301,9 +314,9 @@ priv fn board_reply(mut m: Model, mut out: Vec<Cmd>, id: u64, method: str, v: st
             m.boardx.asked_stop = false
         } else {
             let errs = isocast.proto.strings(isocast.proto.get(result, "errors"))
-            if !errs.is_empty() {
-                m.problem = "Recording finished with errors: ${std.text.join(errs, "; ")}"
-                if m.leaving_app is .Stopping { m.leaving_app = .Asking }
+            if !errs.is_empty() && m.leaving_app is .Stopping {
+                m.problem = "Recording finished with errors"
+                m.leaving_app = .Asking
             }
         }
         return false
@@ -315,6 +328,14 @@ priv fn board_reply(mut m: Model, mut out: Vec<Cmd>, id: u64, method: str, v: st
     if method == "history_restore" && !err.is_null() {
         m.boardx.undo_said = ""
         return false
+    }
+    if err.is_null() && method == "library_switch" {
+        m.boardx.ended.clear()
+        m.boardx.engine_lost = ""
+        m.boardx.inspector_err = ""
+    }
+    if err.is_null() && (method is "apply" | "apply_checked") {
+        m.boardx.inspector_err = ""
     }
     if err.is_null() && (edits_setup(method) || method == "history_checkpoint") {
         let ver = isocast.proto.text(result, "version", "")
@@ -351,10 +372,12 @@ priv fn board_event(mut m: Model, mut out: Vec<Cmd>, p: std.json.Value) -> bool 
         }
         "stopped" => {
             board_on_stopped(mut m, p)
+            board_flush_prefs(mut m, mut out)
             return false
         }
         "stream" => {
             board_on_stream_event(mut m, p)
+            board_flush_prefs(mut m, mut out)
             return false
         }
         "status" => {
@@ -365,16 +388,7 @@ priv fn board_event(mut m: Model, mut out: Vec<Cmd>, p: std.json.Value) -> bool 
             }
             return false
         }
-        "warning" => {
-            board_on_warning(mut m, isocast.proto.text(p, "message", ""))
-            return false
-        }
-        "encoder_overload" => {
-            let ov = isocast.proto.get(p, "overload")
-            let why = isocast.proto.text(ov, "reason", isocast.proto.text(p, "reason", "Encoder overloaded"))
-            if !why.is_empty() { m.problem = why }
-            return false
-        }
+        "warning" | "encoder_overload" => return false,
         "setup_changed" => {
             let ver = isocast.proto.text(p, "version", "")
             let by = isocast.proto.text(p, "by", "")
@@ -413,7 +427,7 @@ priv fn board_timers(m: Model, mut out: Vec<(str, i64, Msg)>) {
     if m.mode is .Live && !m.cues_held && !m.hidden && (m.cues.any { c => c.due_ms > 0 }) {
         out.push(("board-cues", 1000, .Clock))
     }
-    if m.boardx.warn_until > 0 || (m.boardx.offer is .Some(o) && o.until_ms > 0) {
+    if m.boardx.offer is .Some(o) && o.until_ms > 0 {
         out.push(("board-notes", 1000, .Clock))
     }
 }
@@ -422,6 +436,10 @@ priv fn board_timers(m: Model, mut out: Vec<(str, i64, Msg)>) {
 priv fn board_put(mut m: Model, mut out: Vec<Cmd>, rest: str, value: std.json.Value) {
     if rest.starts_with("scene/") {
         board_scene_put(mut m, mut out, rest[6..rest.len()].clone(), plain(value))
+        return
+    }
+    if rest.starts_with("locate/") {
+        board_locate_put(mut m, mut out, rest[7..rest.len()].clone(), plain(value))
         return
     }
     match rest {
@@ -502,7 +520,7 @@ pub fn board_strips(m: Model, mut v: ui.View<Msg>, p: Pal, wide: f32, tall: f32,
 
 /// Snapshot scenarios for visual and layout-lint verification.
 priv fn board_screens(mut out: Vec<(str, Model)>) {
-    // 1. Alert strip (ended output + talking-while-muted with Unmute + lost source) and mixer mark.
+    // 1. Single quiet alert line (talking while muted + Unmute) and in-place icons.
     let alerts = live_model()
     alerts.cues = []
     alerts.now_ms = 1767294000000u64
@@ -510,14 +528,84 @@ priv fn board_screens(mut out: Vec<(str, Model)>) {
     alerts.rec_since_ms = alerts.now_ms - 42000
     if (alerts.channels.find_index { c => c.id == "mic" }) is .Some(i) { alerts.channels[i].muted = true }
     alerts.raw = isocast.proto.setup_patch(alerts.raw, jo([("sources", ja([jo([("id", js("mic")), ("audio", jo([("muted", jn(true))]))])]))]))
-    alerts.boardx.ended = [BoardEnded { id: "stream:vertical:main", text: "Your Vertical stream ended at 19:00: connection dropped" }]
     alerts.boardx.audio_alerts = [
         BoardAudioAlert { kind: "talking_while_muted", source: "mic", since: "1" },
         BoardAudioAlert { kind: "dead_mic", source: "desktop", since: "2" },
     ]
+    alerts.boardx.running = [
+        jo([("source", js("camera")), ("state", js("failed")), ("code", js("disconnected")), ("error", js("Device unavailable or disconnected. Retrying."))]),
+        jo([("source", js("display")), ("state", js("waiting_for_permission")), ("code", js("permission_required")), ("error", js("Permission required."))]),
+    ]
     out.push(("board-alerts", alerts.clone()))
     alerts.desk.daylight = true
     out.push(("board-alerts-daylight", move alerts))
+
+    // 1b. Other real alert lines (one at a time) + icon popover + reconnecting.
+    let rec_stop = live_model()
+    rec_stop.cues = []
+    rec_stop.boardx.ended = [BoardEnded { id: BOARD_RECORDING, text: "Recording stopped \u{00b7} disk full", page: "output" }]
+    out.push(("board-alert-rec-stopped", move rec_stop))
+
+    let str_stop = live_model()
+    str_stop.cues = []
+    str_stop.boardx.ended = [BoardEnded { id: "stream:main:main", text: "Stream stopped \u{00b7} connection lost", page: "stream" }]
+    out.push(("board-alert-stream-stopped", move str_stop))
+
+    let disk = live_model()
+    disk.cues = []
+    disk.rec = .Recording
+    disk.stats.disk_free_gb = .Some(1u32)
+    disk.boardx.disk_mins = .Some(4u64)
+    out.push(("board-alert-disk-low", move disk))
+
+    let cov = live_model()
+    cov.cues = []
+    cov.cover = .Unknown
+    cov.cover_want = true
+    cov.boardx.cover_failed = true
+    out.push(("board-alert-cover", move cov))
+
+    let eng = live_model()
+    eng.cues = []
+    eng.connected = false
+    eng.engine = .Down
+    eng.boardx.engine_lost = "Engine stopped during recording"
+    out.push(("board-alert-engine", move eng))
+
+    let silent = live_model()
+    silent.cues = []
+    silent.stream = .Live
+    silent.boardx.audio_alerts = [BoardAudioAlert { kind: "silent_program", source: "program", since: "1" }]
+    out.push(("board-alert-silent", move silent))
+
+    let icons = live_model()
+    icons.cues = []
+    icons.boardx.running = [
+        jo([("source", js("camera")), ("state", js("failed")), ("code", js("disconnected")), ("error", js("Device unavailable"))]),
+        jo([("source", js("display")), ("state", js("waiting_for_permission")), ("code", js("permission_required")), ("error", js("Permission required"))]),
+    ]
+    icons.boardx.audio_alerts = [
+        BoardAudioAlert { kind: "vst3_bypassed", source: "mic", since: "1" },
+        BoardAudioAlert { kind: "dead_mic", source: "desktop", since: "2" },
+    ]
+    icons.status_raw = jo([("state", js("idle")), ("stream", jo([("id", js("main")), ("enabled", jn(true)), ("service", js("twitch")), ("server", js("rtmps://live.twitch.tv/app")), ("key_set", jn(false)), ("state", js("offline"))]))])
+    icons.boardx.tip = .Some(BoardTip { key: "source:camera", x: 358.0, y: 676.0, h: 18.0, pinned: true })
+    let insp = live_model()
+    insp.cues = []
+    insp.ed.open = "camera"
+    insp.boardx.inspector_for = "camera"
+    insp.boardx.inspector_err = "Value isn't valid"
+    out.push(("board-inspector-err", move insp))
+
+    out.push(("board-icons-tip", move icons))
+
+    let recon = live_model()
+    recon.cues = []
+    recon.stream = .Reconnecting
+    recon.stats.dropped = .Some(42u32)
+    recon.stats.kbps = .Some(8400u32)
+    recon.status_raw = jo([("state", js("idle")), ("stream", jo([("id", js("main")), ("enabled", jn(true)), ("state", js("live")), ("target_video_kbps", jn(6000u64)), ("video_kbps", jn(8400u64)), ("bitrate_warning", js("over 130%"))]))])
+    out.push(("board-reconnecting", move recon))
 
     // 2. Cue strip in Classic (Cues dock hidden behind Chat) with live cues.
     let strip = live_model()
@@ -595,100 +683,130 @@ test "board alerts: audio alerts respect stale status, dismissals, re-raise, unm
     m.pending.push(Pending { id: 9, method: "status" })
     let _ = update(mut m, .Reply(r#"{"jsonrpc":"2.0","method":"event","params":{"type":"audio_alert","kind":"talking_while_muted","source":"mic","state":"raised","at":"2027-01-01T12:00:00Z"}}"#))
     assert m.boardx.audio_alerts.len() == 1
-    assert board_mixer_mark(m, "mic") == .Some(("You're talking", "Talking"))
+    assert board_mixer_issue(m, "mic") is .Some(mi) && mi.code == "talking_while_muted" && mi.action == "Unmute"
     let _ = update(mut m, .Reply(r#"{"id":9,"result":{"state":"recording"}}"#))
     assert m.boardx.audio_alerts.len() == 1
-    let lines = board_alert_lines(m)
-    assert lines.len() == 1 && lines[0].text.contains("You're talking") && lines[0].unmute == "mic"
-    // Dismissing survives a newer Blood-shaped status that omits `since`.
-    let _ = update(mut m, .BoardX(lines[0].dismiss.clone()))
-    assert board_alert_lines(m).is_empty()
+    let .Some(line) = board_alert_line(m) else { assert false; return }
+    assert line.code == "talking_while_muted" && line.text.contains("You're talking") && line.action_label == "Unmute"
+    // Dismissing survives a newer status that omits `since`.
+    let .Some(dm) = line.dismiss else { assert false; return }
+    let _ = update(mut m, .BoardX(dm))
+    assert board_alert_line(m).is_none()
     m.pending.push(Pending { id: 10, method: "status" })
     m.next_id = 11
     let _ = update(mut m, .Reply(r#"{"id":10,"result":{"state":"recording","audio_alerts":[{"kind":"talking_while_muted","source":"mic"}]}}"#))
-    assert board_alert_lines(m).is_empty()
+    assert board_alert_line(m).is_none()
     // Clearing and re-raising shows it again.
     let _ = update(mut m, .Reply(r#"{"jsonrpc":"2.0","method":"event","params":{"type":"audio_alert","kind":"talking_while_muted","source":"mic","state":"cleared"}}"#))
     assert m.boardx.audio_alerts.is_empty() && m.boardx.dismissed_alerts.is_empty()
     let _ = update(mut m, .Reply(r#"{"jsonrpc":"2.0","method":"event","params":{"type":"audio_alert","kind":"talking_while_muted","source":"mic","state":"raised","since":"2027-01-01T12:05:00Z"}}"#))
-    assert board_alert_lines(m).len() == 1
-    // Unmute sends an apply only while muted.
+    assert board_alert_line(m).is_some()
+    // Unmute is blocked on a remote engine and under Cover.
+    m.remote_engine = true
+    assert !board_can_unmute(m, "mic") && update(mut m, .BoardX(.Unmute("mic"))).is_empty()
+    assert board_alert_line(m) is .Some(rl) && rl.action_label.is_empty()
+    m.remote_engine = false
+    cover_is(mut m, true)
+    assert !board_can_unmute(m, "mic") && update(mut m, .BoardX(.Unmute("mic"))).is_empty()
+    assert board_alert_line(m).is_none()
+    cover_is(mut m, false)
+    // Unmute sends an apply only while muted, and clears the alert immediately.
     let un = update(mut m, .BoardX(.Unmute("mic")))
     assert call_of(un, "apply") && !board_source_muted(m, "mic")
+    assert board_alert_line(m).is_none()
     assert update(mut m, .BoardX(.Unmute("mic"))).is_empty()
-    // silent_program wording tracks recording vs on air; vst3_bypassed is shown.
-    m.boardx.audio_alerts = [BoardAudioAlert { kind: "silent_program", source: "program", since: "a" }, BoardAudioAlert { kind: "vst3_bypassed", source: "program", since: "b" }]
-    assert board_alert_lines(m)[0].text == "The recording has no sound"
-    assert board_alert_lines(m)[1].text == "A VST3 audio plugin was bypassed"
-    assert board_mixer_mark(m, "program").is_none()
+    // silent_program wording tracks recording vs on air; vst3_bypassed is an icon only.
+    m.boardx.audio_alerts = [BoardAudioAlert { kind: "silent_program", source: "program", since: "a" }, BoardAudioAlert { kind: "vst3_bypassed", source: "mic", since: "b" }]
+    assert board_alert_line(m) is .Some(sl) && sl.text == "Recording has no sound"
+    assert board_mixer_issue(m, "mic") is .Some(vi) && vi.code == "vst3_bypassed"
     m.stream = .Live
-    assert board_alert_lines(m)[0].text == "Viewers hear nothing"
-    // Offline hides live audio alerts and mixer marks.
+    assert board_alert_line(m) is .Some(sl2) && sl2.text == "No audio going out"
+    // Stopping recording and stream clears silent_program automatically.
+    m.rec = .Idle
+    m.stream = .Offline
+    assert board_alert_line(m).is_none()
+    // Offline hides live audio alerts and mixer icons.
+    m.rec = .Recording
     m.connected = false
-    assert board_alert_lines(m).is_empty() && board_mixer_mark(m, "mic").is_none()
+    assert board_alert_line(m).is_none() && board_mixer_issue(m, "mic").is_none()
 }
 
-test "board alerts: ended outputs, video_recovery, audio_stops, lost sources, notices and warnings" {
+test "board alerts: single line for the six real alerts; demoted items stay icons or quiet" {
     let m = live_model()
     m.cues = []
     m.now_ms = 1767294000000u64
-    // Recording sorts before streams; streams sort newest first; capped at 3.
-    board_ended(mut m, "stream:main:1", "Stream 1", "")
-    board_ended(mut m, "stream:main:2", "Stream 2", "")
-    board_ended(mut m, BOARD_RECORDING, "Your recording", "disk full")
-    board_ended(mut m, "stream:main:3", "Stream 3", "")
-    let top = board_alert_lines(m)
-    assert top.len() == 3 && top[0].text.starts_with("Your recording ended") && top[1].text.starts_with("Stream 3") && top[2].text.starts_with("Stream 2")
+    // Recording sorts before streams; streams sort newest first; strictly one line at a time.
+    board_set_ended(mut m, "stream:main:1", "Stream 1 stopped", "stream")
+    board_set_ended(mut m, "stream:main:2", "Stream 2 stopped", "stream")
+    board_set_ended(mut m, BOARD_RECORDING, "Recording stopped \u{00b7} disk full", "output")
+    board_set_ended(mut m, "stream:main:3", "Stream 3 stopped", "stream")
+    assert board_alerts_h(m) == BOARD_ALERT_ROW
+    assert board_alert_line(m) is .Some(t0) && t0.text == "Recording stopped \u{00b7} disk full"
+    let _ = update(mut m, .BoardX(.DismissEnded(BOARD_RECORDING)))
+    assert board_alert_line(m) is .Some(t1) && t1.text == "Stream 3 stopped"
     m.boardx.ended.clear()
 
     // video_recovery output incident persists across repeated status polls in the same session.
     let rec_st = isocast.proto.parse_json(r#"{"state":"recording","session":"s1","live":{"elapsed_seconds":5,"files":[{"source":"program"}],"video_recovery":{"incidents":[{"incident_id":7,"scope":"output","owner_id":"program","state":"ended_early","reason":"encoder fault"}]}}}"#)?
     apply_status(mut m, rec_st)
     apply_status(mut m, rec_st)
-    assert m.boardx.ended.len() == 1 && m.boardx.ended[0].text.contains("Program file ended") && m.boardx.ended[0].text.contains("encoder fault")
-    // Dismissing does not re-add the same incident_id in the same session.
+    assert m.boardx.ended.len() == 1 && m.boardx.ended[0].text == "Recording stopped"
     let _ = update(mut m, .BoardX(.DismissEnded("recording:file:program")))
     apply_status(mut m, rec_st)
     assert m.boardx.ended.is_empty()
 
-    // Lost/holding source: frozen -> dismissed -> failed re-surfaces.
-    let frozen = isocast.proto.parse_json(r#"{"state":"recording","session":"s1","live":{"files":[{"source":"program"}]},"engine":{"sources":[{"source":"display","state":"running","warning":"still holding the last picture (1)"}]}}"#)?
-    apply_status(mut m, frozen)
-    m.status_raw = frozen
-    let lost = board_alert_lines(m)
-    assert lost.len() == 1 && lost[0].text.contains("is frozen until a hidden app can be left out")
-    let _ = update(mut m, .BoardX(lost[0].dismiss.clone()))
-    assert board_alert_lines(m).is_empty()
-    let failed = isocast.proto.parse_json(r#"{"state":"recording","session":"s1","live":{"files":[{"source":"program"}]},"engine":{"sources":[{"source":"display","state":"failed","error":"Device unavailable or disconnected. Retrying."}]}}"#)?
+    // Source problems stay an icon on the source, even while recording -- never a strip.
+    let failed = isocast.proto.parse_json(r#"{"state":"recording","session":"s1","live":{"files":[{"source":"program"}]},"engine":{"sources":[{"source":"display","state":"failed","code":"disconnected","error":"Device unavailable or disconnected. Retrying."},{"source":"camera","state":"off","detail":"off while not shown"}]}}"#)?
     apply_status(mut m, failed)
     m.status_raw = failed
-    let again = board_alert_lines(m)
-    assert again.len() == 1 && again[0].text.contains("is disconnected") && !again[0].text.contains("Trying again")
+    assert board_alert_line(m).is_none()
+    assert board_source_issue(m, "display") is .Some(di) && di.code == "disconnected" && di.text == "Disconnected"
+    assert board_source_issue(m, "camera").is_none()
 
-    // status.notices, status.warnings, and warning/encoder_overload events.
+    // status.notices, status.warnings, warning and encoder_overload events get no strip and no m.problem.
     let nw = isocast.proto.parse_json(r#"{"state":"idle","notices":["Remote access was turned off"],"warnings":["Plugin foo needs reinstall"]}"#)?
     apply_status(mut m, nw)
     m.status_raw = nw
-    let rows = board_alert_lines(m)
-    assert rows.len() == 2 && rows[0].text == "Plugin foo needs reinstall" && rows[1].text == "Remote access was turned off"
-    let _ = update(mut m, .BoardX(.DismissNote("Plugin foo needs reinstall")))
-    assert board_alert_lines(m).len() == 1
+    assert board_alert_line(m).is_none()
     let _ = update(mut m, .Reply(r#"{"jsonrpc":"2.0","method":"event","params":{"type":"warning","message":"Excluded audio IS going into the VOD"}}"#))
-    assert m.boardx.warn_text == "Excluded audio IS going into the VOD"
-    let _ = update(mut m, .Reply(r#"{"jsonrpc":"2.0","method":"event","params":{"type":"encoder_overload","overload":{"reason":"GPU overloaded"}}}"#))
-    assert m.problem == "GPU overloaded"
+    for ev in [
+        r#"{"jsonrpc":"2.0","method":"event","params":{"type":"encoder_overload","overload":{"reason":"GPU overloaded"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"event","params":{"type":"refused","method":"cover","reason":"denied"}}"#,
+        r#"{"jsonrpc":"2.0","method":"event","params":{"type":"governor_changed","governor":{"reason":"encoder pressure"}}}"#,
+        r#"{"jsonrpc":"2.0","method":"event","params":{"type":"plugin_changed","id":"fx","action":"failed","state":"failed"}}"#,
+        r#"{"jsonrpc":"2.0","method":"event","params":{"type":"device_changed","kind":"camera","action":"removed","id":"c1"}}"#,
+    ] {
+        let _ = update(mut m, .Reply(ev.clone()))
+    }
+    assert board_alert_line(m).is_none() && m.problem.is_empty()
 
-    // stopped event with audio_stops and by_itself.
+    // disk_low from status.alerts shows while recording and clears itself when gone.
+    let low = isocast.proto.parse_json(r#"{"state":"recording","session":"s2","alerts":[{"code":"disk_low","subject":"recording","minutes_left":4,"message":"Under 10 minutes of disk space left"}]}"#)?
+    apply_status(mut m, low)
+    assert board_alert_line(m) is .Some(dl) && dl.code == "disk_low" && dl.text == "4 min of disk left"
+    apply_status(mut m, isocast.proto.parse_json(r#"{"state":"recording","session":"s2"}"#)?)
+    assert board_alert_line(m).is_none()
+
+    // stopped event with by_itself + reason_code sets a plain alert; audio_stops do not spam m.problem.
     m.problem = ""
-    let _ = update(mut m, .Reply(r#"{"jsonrpc":"2.0","method":"event","params":{"type":"stopped","by_itself":true,"report":{"folder":"/r/s1","errors":[],"files":[{"take":2,"audio_stops":[{"source":"mic","time_seconds":0.0,"reason":"it stopped before this take began"},{"source":"mic","time_seconds":12.5,"reason":"device lost"}]}]}}}"#))
-    assert m.boardx.ended.any { r => r.id == BOARD_RECORDING }
-    assert m.problem.contains("take 2 at 12.5 s: device lost") && !m.problem.contains("before this take")
+    let _ = update(mut m, .Reply(r#"{"jsonrpc":"2.0","method":"event","params":{"type":"stopped","by_itself":true,"reason_code":"disk_slow","report":{"folder":"/r/s1","errors":[],"files":[{"take":2,"audio_stops":[{"source":"mic","time_seconds":12.5,"reason":"device lost"}]}]}}}"#))
+    assert board_alert_line(m) is .Some(rs) && rs.text == "Recording stopped \u{00b7} disk too slow"
+    assert m.problem.is_empty()
 
-    // Stream live -> failed records ended banner; reconnect reports lost outputs.
+    // Stream live -> reconnecting is silent (Go live control only); -> failed uses reason_code.
     m.boardx.ended.clear()
+    m.note = ""
     let _ = update(mut m, .Reply(r#"{"jsonrpc":"2.0","method":"event","params":{"type":"stream","stream":{"id":"main","canvas":"vertical","state":"live"}}}"#))
-    let _ = update(mut m, .Reply(r#"{"jsonrpc":"2.0","method":"event","params":{"type":"stream","stream":{"id":"main","canvas":"vertical","state":"failed","last_error":"reset"}}}"#))
-    assert m.boardx.ended.len() == 1 && m.boardx.ended[0].text.contains("Your Vertical stream ended") && m.boardx.ended[0].text.contains("reset")
+    let _ = update(mut m, .Reply(r#"{"jsonrpc":"2.0","method":"event","params":{"type":"stream","stream":{"id":"main","canvas":"vertical","state":"reconnecting"}}}"#))
+    assert m.note.is_empty() && board_alert_line(m).is_none()
+    let _ = update(mut m, .Reply(r#"{"jsonrpc":"2.0","method":"event","params":{"type":"stream","stream":{"id":"main","canvas":"vertical","state":"failed","reason_code":"disconnected","last_error":"raw tcp reset"}}}"#))
+    assert m.boardx.ended.len() == 1 && m.boardx.ended[0].text == "Vertical stream stopped \u{00b7} connection lost"
+    assert !m.boardx.ended[0].text.contains("raw tcp")
+    // Cover unconfirmed beats everything and RetryCover only sends on: true.
+    m.boardx.cover_failed = true
+    assert board_alert_line(m) is .Some(cl) && cl.code == "cover_unconfirmed"
+    let rc = update(mut m, .BoardX(.RetryCover))
+    assert call_of(rc, "cover") && isocast.proto.flag(params_of(rc, "cover"), "on", false)
     m.boardx.ended.clear()
     m.boardx.was_rec = true
     m.boardx.was_stream = true
@@ -756,7 +874,7 @@ test "board multi-canvas stop ends every active canvas and waits before quitting
     // A stop returning errors keeps the window open and asks again.
     let sid = q.pending[0].id
     let _ = update(mut q, .Reply("{\"id\":$sid,\"result\":{\"errors\":[\"truncated iso\"]}}"))
-    assert q.leaving_app is .Asking && q.problem.contains("truncated iso")
+    assert q.leaving_app is .Asking && q.problem == "Recording finished with errors"
 
     // Normal StopRecord uses request_stop when supported and falls back on -32601.
     let r = live_model()
@@ -955,7 +1073,7 @@ test "board scenes, Studio Mode clear_preview, modal shortcut gate, scene keys a
         let _ = update(mut d, .Ed(.Unname))
         d.rec = .Recording
         let _ = update(mut d, .BoardX(.SceneAskDrop(d.program.clone())))
-        assert d.ed.ask.is_empty() && d.problem.contains("is on air")
+        assert d.ed.ask.is_empty() && d.note.starts_with("Switch off")
         d.rec = .Idle
         d.problem = ""
         let _ = update(mut d, .Ed(.Unname))
@@ -1096,8 +1214,8 @@ test "board r2: timers, atomic countdown replace, stream_stop race, quit, dirty 
     assert board_local_hhmm(base, 19800i32) == "06:35"
     m.now_ms = base
     m.boardx.tz_offset_sec = -18000i32
-    board_ended(mut m, BOARD_RECORDING, "Your recording", "disk full")
-    assert m.boardx.ended[0].text == "Your recording ended at 20:05: disk full"
+    board_set_ended(mut m, BOARD_RECORDING, "Recording stopped \u{00b7} disk full", "output")
+    assert m.boardx.ended[0].text == "Recording stopped \u{00b7} disk full"
     let _ = update(mut m, .BoardX(.OpenCue("camera")))
     assert m.boardx.cue_draft.time == "20:15"
     m.sheet = .None
@@ -1166,7 +1284,7 @@ test "board r2: timers, atomic countdown replace, stream_stop race, quit, dirty 
     m.sheet = .Settings
     m.pending.push(Pending { id: 88, method: "stop" })
     let _ = update(mut m, .Reply(r#"{"id":88,"error":{"code":-32000,"message":"stop: disk error"}}"#))
-    assert m.leaving_app is .Asking && m.problem.contains("disk error")
+    assert m.leaving_app is .Asking && m.problem.starts_with("Can't stop recording")
     m.leaving_app = .None
     m.stream = .Offline
     m.rec = .Stopping
