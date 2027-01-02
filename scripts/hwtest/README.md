@@ -58,6 +58,72 @@ and verify both the compressed and extracted hashes. This needs `curl`,
 See [Cisco's license](https://github.com/anomalyco/isocast/blob/main/packaging/linux/CISCO_H264_LICENSE.txt). Use
 `--no-cisco` to skip that download. No codec is installed.
 
+## Hands-on desktop test (`--hands-on`)
+
+To try the real desktop app with your own screen, window, webcam, mic, desktop
+audio, global hotkeys, projector and browser source, pass `--hands-on`. It
+skips the automatic checks, downloads a second hash-pinned archive containing
+the desktop app and its helpers, and opens a private, throwaway session.
+
+```sh
+curl -fsSL https://github.com/anomalyco/isocast/releases/download/edge/hwtest.sh | sh -s -- --hands-on
+```
+
+```powershell
+& ([scriptblock]::Create((irm https://github.com/anomalyco/isocast/releases/download/edge/hwtest.ps1))) --hands-on
+```
+
+The session uses the same isolated home, socket or pipe, setup, cache, logs and
+file-based secret store as the rest of the kit. It never reads or imports an
+installed Isocast or OBS setup, skips first-run setup, disables update checks,
+and blocks virtual camera installation (no camera extension or updater is
+shipped). Unlike the automatic checks, it enables normal device discovery and
+hot-plug polling so newly connected cameras and mics appear.
+
+A prepared two-scene setup loads automatically (`Main` with Screen, Window,
+Webcam, Microphone and Desktop audio; `Browser` with a bundled local HTML page
+in its own subfolder; and `Ctrl+Alt+Shift+J` / `Ctrl+Alt+Shift+K` --
+`Ctrl+Option+Shift+J` / `K` on macOS -- bound to switch scenes). Follow the
+bar at the bottom of the app window through eight skippable steps (about five
+minutes): screen and window (`Edit -> Source Properties...`), webcam, mic and
+desktop audio, a short recording (`Start recording` / `Stop`, validated with
+`isocast-take-qa`), a global hotkey (or focused hotkey on Linux when no
+`GlobalShortcuts` portal is available), opening and closing a projector
+(opened automatically, or `View -> Projectors and Multiview... -> Program`),
+the browser source (switched to automatically), and an optional phone camera
+via the QR code flow (**Open Phone & IRL** in the bar, or
+`Tools -> Accounts...` -> `Phone & IRL`). Answer **Yes**, **No** or **Skip**
+in the bar; no terminal input is needed.
+
+Closing the app or clicking **Finish** stops the daemon, deletes the entire
+temporary session (including recordings and logs), prints the report, and saves
+`isocast-handson.md` in your current directory. Ctrl-C stops and deletes
+everything without writing a report. The report uses only fixed vocabulary and
+numbers (no device names, window titles, paths, pixels or audio), with the same
+allowlisted failure categories as `--devices`.
+
+OS-level notes:
+- **macOS:** The ad-hoc signed bundle uses distinct bundle IDs
+  (`dev.isocast.hwtest.app` and `dev.isocast.hwtest.engine`) with camera and
+  microphone entitlements. TCC grants remain in System Settings -> Privacy &
+  Security (and each new ad-hoc build has a new CDHash, so it re-prompts).
+  AppKit/`cfprefsd` and LaunchServices ignore `HOME` and may leave separate
+  `dev.isocast.hwtest.app` preferences or a stale LaunchServices entry
+  (separate from `dev.isocast.app`). If granting Screen Recording asks to
+  **Quit & Reopen** the engine, the kit restarts it once with the same setup
+  and continues from the same step; if prompted again, choose **Later** or
+  rerun.
+- **Linux:** Global hotkeys register with the `GlobalShortcuts` portal under
+  the separate app ID `dev.isocast.hwtest` so they do not overwrite an
+  installed Isocast's shortcuts; portal-stored entries live under that ID.
+  The browser source needs `gtk4-broadwayd` (`libgtk-4-bin` on Debian/Ubuntu)
+  and uses `XDG_RUNTIME_DIR` for temporary `isocast-browser-<pid>` and
+  `broadway*.socket` entries (cleaning stale ones there). On hosts that
+  restrict unprivileged user namespaces (such as Ubuntu 24.04 without the
+  `.deb` AppArmor profile), the portable browser helper refuses to run without
+  its WebKit sandbox and reports `browser sandbox blocked (userns restricted)`;
+  click **Skip** on that step.
+
 ## Reproduce a failure
 
 ```sh
@@ -102,6 +168,7 @@ builder is for CI and maintainers only. After building `isocastd`, `ctl` and
 
 ```sh
 python3 scripts/hwtest/kit.py pack kits --bin "$dist" --blood scripts/b --licenses "$toolchain"
+python3 scripts/hwtest/kit.py pack-app kits --bin "$dist"
 python3 scripts/hwtest/kit.py smoke kits
 ```
 
@@ -109,7 +176,7 @@ Use an empty `kits` directory and the pinned Blood toolchain root. Linux also
 requires `ISOCAST_PACKAGED_BUILD=1`, `isocast-media` and `vaapi-smoke`. On
 Windows use `python` and pass the path to `blood.exe`. Smoke serves only the
 kit and launcher on a temporary loopback port and checks the saved report.
-It needs no physical GPU. `render` expects the four archives for one commit;
+It needs no physical GPU. `pack-app` also needs `isocast-ui`, `projector` and the platform browser helper (plus `ISOCAST_APP_TARGET=isocast-ui-blood` on Linux, and `scripts/windows/stage-dxc.ps1` plus `--crt DIR` on Windows). `render` expects all eight archives (four default kits and four hands-on app archives) for one commit;
 it writes both launchers with the public download URLs and full hashes.
 The release notes and the report identify the tested commit. The permanent
 `edge` tag points to the first publication.

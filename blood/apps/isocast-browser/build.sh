@@ -7,7 +7,7 @@ cd "$(dirname "$0")"
 : "${BLOOD:=blood}"
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.4}"
 "$BLOOD" load .
-"$BLOOD" build --release --opt z --lto full isocast_browser.main -o "$bin"
+"$BLOOD" build --release --opt z --lto "${BLOOD_LTO:-full}" isocast_browser.main -o "$bin"
 strip "$bin"
 codesign --force --sign - --options runtime "$bin"
 codesign --verify --strict "$bin"
