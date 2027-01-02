@@ -13,6 +13,7 @@ uint word(uint i) {
     return uint(pixels[i]) | (uint(pixels[i + 1]) << 8);
 }
 
+#ifdef ISO_SOFT_HALF
 // Decode IEEE-754 binary16 in integer/float32 math instead of unpackHalf2x16.
 // Mesa 22.3 lavapipe on aarch64 (LLVM 15) miscompiles or aborts in JIT
 // instruction selection (fp_extend of v4i16) when lowering unpackHalf2x16.
@@ -30,6 +31,7 @@ float half_to_float(uint h) {
     }
     return uintBitsToFloat(s | ((e + 112u) << 23) | (m << 13));
 }
+#endif
 
 vec4 fetchPixel(ivec2 xy, ivec2 size, bool second) {
     uvec2 q = uvec2(clamp(xy, ivec2(0), size - 1));
@@ -48,8 +50,14 @@ vec4 fetchPixel(ivec2 xy, ivec2 size, bool second) {
     }
     if (l.kind == 6) {
         i += q.x * 8;
+#ifdef ISO_SOFT_HALF
         return vec4(half_to_float(word(i)), half_to_float(word(i + 2)),
                     half_to_float(word(i + 4)), half_to_float(word(i + 6)));
+#else
+        // The software decoder slows lavapipe's JIT on x86_64.
+        return vec4(unpackHalf2x16(word(i) | (word(i + 2) << 16)),
+                    unpackHalf2x16(word(i + 4) | (word(i + 6) << 16)));
+#endif
     }
     return vec4(ten ? float(word(i + q.x * 2)) / 64.0 : float(uint(pixels[i + q.x])));
 }
@@ -76,7 +84,162 @@ vec3 decodeYuv(vec2 st) {
     return clamp(v.x + vec3(m.x * v.z, dot(m.yz, v.yz), m.w * v.y), 0.0, 1.0);
 }
 
+const uint kTpGlyphLo[42] = uint[42](
+        0x0u, 0x239ace2eu, 0x8421184u, 0x1041062eu, 0x2211105fu, 0x5f928c2u, 0x2210fa1fu,
+        0x231f4106u, 0x1082083fu, 0x2317462eu, 0x417c62eu, 0x231fc62eu, 0x231f463eu, 0x2308422eu,
+        0x2518c65cu, 0x210f421fu, 0x210f421fu, 0x231bc22eu, 0x231fc631u, 0x842108eu, 0x24210847u,
+        0x254c5251u, 0x21084210u, 0x231ad771u, 0x233ae631u, 0x2318c62eu, 0x210f463eu, 0x2558c62eu,
+        0x254f463eu, 0x217420fu, 0x842109fu, 0x2318c631u, 0x1518c631u, 0x2b5ac631u, 0x22a22a31u,
+        0x8454631u, 0x2082083fu, 0x18c03180u, 0x18000000u, 0xf8000u, 0x84f9080u, 0x41062eu
+    );
+const uint kTpGlyphHi[42] = uint[42](
+        0x0u, 0xeu, 0xeu, 0x1fu, 0xeu, 0x2u, 0xeu,
+        0xeu, 0x8u, 0xeu, 0xcu, 0x11u, 0x1eu, 0xeu,
+        0x1cu, 0x1fu, 0x10u, 0xfu, 0x11u, 0xeu, 0xcu,
+        0x11u, 0x1fu, 0x11u, 0x11u, 0xeu, 0x10u, 0xdu,
+        0x11u, 0x1eu, 0x4u, 0xeu, 0x4u, 0xau, 0x11u,
+        0x4u, 0x1fu, 0x0u, 0xcu, 0x0u, 0x0u, 0x4u
+    );
+uint tp_glyph_row(uint code, uint r) {
+    uint idx = min(code, 41u);
+    return (r < 6u) ? ((kTpGlyphLo[idx] >> (r * 5u)) & 31u) : kTpGlyphHi[idx];
+}
+
+uint tp_char_at(uint line, uint col, uint label_len, uint w0, uint w1, uint w2, uint frame_lo, uint total_ms) {
+    if (line == 0u) {
+        if (col >= label_len || col >= 13u) return 0u;
+        if (col < 4u) return (w0 >> (col * 6u)) & 63u;
+        if (col < 8u) return (w1 >> ((col - 4u) * 6u)) & 63u;
+        return (w2 >> ((col - 8u) * 6u)) & 63u;
+    }
+    if (line == 1u) {
+        if (col == 0u) return 16u;
+        if (col == 1u) return 28u;
+        if (col == 2u) return 11u;
+        if (col == 3u) return 23u;
+        if (col == 4u) return 15u;
+        if (col == 5u) return 0u;
+        if (col < 12u) {
+            uint f = frame_lo % 1000000u;
+            uint d = 0u;
+            if (col == 6u) d = (f / 100000u) % 10u;
+            else if (col == 7u) d = (f / 10000u) % 10u;
+            else if (col == 8u) d = (f / 1000u) % 10u;
+            else if (col == 9u) d = (f / 100u) % 10u;
+            else if (col == 10u) d = (f / 10u) % 10u;
+            else d = f % 10u;
+            return 1u + d;
+        }
+        return 0u;
+    }
+    if (line == 2u) {
+        uint hrs = (total_ms / 3600000u) % 100u;
+        uint mins = (total_ms / 60000u) % 60u;
+        uint secs = (total_ms / 1000u) % 60u;
+        uint ms = total_ms % 1000u;
+        if (col == 0u) return 30u;
+        if (col == 1u) return 40u;
+        if (col == 2u) return 1u + (hrs / 10u);
+        if (col == 3u) return 1u + (hrs % 10u);
+        if (col == 4u) return 37u;
+        if (col == 5u) return 1u + (mins / 10u);
+        if (col == 6u) return 1u + (mins % 10u);
+        if (col == 7u) return 37u;
+        if (col == 8u) return 1u + (secs / 10u);
+        if (col == 9u) return 1u + (secs % 10u);
+        if (col == 10u) return 38u;
+        if (col == 11u) return 1u + (ms / 100u);
+        if (col == 12u) return 1u + ((ms / 10u) % 10u);
+        if (col == 13u) return 1u + (ms % 10u);
+    }
+    return 0u;
+}
+
+vec3 tp_bar_rgb(uint ix, uint src_w, uint shift, float inv_w) {
+    uint x = ix + shift;
+    if (x >= src_w) x -= src_w;
+    uint x8 = x * 8u;
+    uint bar = min(uint(float(x8) * inv_w), 7u);
+    if (bar < 7u && (bar + 1u) * src_w <= x8) bar += 1u;
+    return (191.0 / 255.0) * vec3(equal(uvec3(bar) & uvec3(2u, 4u, 1u), uvec3(0u)));
+}
+
+vec3 tp_texel(uint ix, uint iy, uint src_w, uint src_h, uint shift, bool flash,
+              uint s, uint orig, uint box_w, uint box_h,
+              uint label_len, uint w0, uint w1, uint w2, uint frame_lo, uint total_ms) {
+    uint band = src_h / 4u;
+    if (iy >= src_h - band) return flash ? vec3(1.0) : vec3(0.0);
+    if (ix >= orig && ix < orig + box_w && iy >= orig && iy < orig + box_h) {
+        uint pad = 2u * s;
+        if (ix >= orig + pad && iy >= orig + pad) {
+            uint gx = ix - (orig + pad);
+            uint gy = iy - (orig + pad);
+            uint adv = 6u * s;
+            uint lh = 9u * s;
+            uint line = gy / lh;
+            uint gy_in = gy - line * lh;
+            uint col = gx / adv;
+            uint gx_in = gx - col * adv;
+            if (line < 3u && gy_in < 7u * s && gx_in < 5u * s) {
+                uint ch = tp_char_at(line, col, label_len, w0, w1, w2, frame_lo, total_ms);
+                uint bits = tp_glyph_row(ch, gy_in / s);
+                if ((bits & (16u >> (gx_in / s))) != 0u) return vec3(1.0);
+            }
+        }
+        return vec3(0.0);
+    }
+    return tp_bar_rgb(ix, src_w, shift, 1.0 / float(src_w));
+}
+
+vec3 pattern_rust(vec2 st) {
+    uint p0 = uint(l.solid.x);
+    uint fps = max((p0 >> 14u) & 511u, 1u);
+    uint src_w = max(p0 & 16383u, 1u);
+    uint p1 = uint(l.solid.y);
+    uint src_h = max(p1 & 16383u, 1u);
+    uint label_len = (p1 >> 14u) & 31u;
+    bool flash = ((p1 >> 19u) & 1u) != 0u;
+    uint w0 = uint(l.solid.z);
+    uint w1 = uint(l.solid.w);
+    uint band = src_h >> 2u;
+    vec2 tc = clamp(st * vec2(float(src_w), float(src_h)) - 0.5,
+                    vec2(0.0), vec2(float(src_w - 1u), float(src_h - 1u)));
+    uint ix0 = uint(floor(tc.x));
+    uint iy0 = uint(floor(tc.y));
+    if (iy0 >= src_h - band) return flash ? vec3(1.0) : vec3(0.0);
+    uint ix1 = min(ix0 + 1u, src_w - 1u);
+    uint iy1 = min(iy0 + 1u, src_h - 1u);
+    float fx = tc.x - float(ix0);
+    float fy = tc.y - float(iy0);
+    uint period = fps << 2u;
+    uint phase = (l.hi == 0u) ? (l.lo % period)
+        : (((l.hi % period) * (((0xFFFFFFFFu % period) + 1u) % period) + (l.lo % period)) % period);
+    uint shift = (phase * src_w) / period;
+    if (shift >= src_w) shift -= src_w;
+    uint s = max(src_h / 120u, 1u);
+    uint longest = max(label_len, 14u);
+    uint orig = s << 2u;
+    uint box_w = longest * (6u * s) + 3u * s;
+    uint box_h = 29u * s;
+    if (iy1 < src_h - band && (iy1 < orig || iy0 >= orig + box_h || ix1 < orig || ix0 >= orig + box_w)) {
+        float inv_w = 1.0 / float(src_w);
+        vec3 b0 = tp_bar_rgb(ix0, src_w, shift, inv_w);
+        if (fx < 1e-4) return b0;
+        return mix(b0, tp_bar_rgb(ix1, src_w, shift, inv_w), fx);
+    }
+    uint total_ms = (l.lo / fps) * 1000u + ((l.lo % fps) * 1000u) / fps;
+    if (fx < 1e-4 && fy < 1e-4) {
+        return tp_texel(ix0, iy0, src_w, src_h, shift, flash, s, orig, box_w, box_h, label_len, w0, w1, l.seed, l.lo, total_ms);
+    }
+    vec3 c00 = tp_texel(ix0, iy0, src_w, src_h, shift, flash, s, orig, box_w, box_h, label_len, w0, w1, l.seed, l.lo, total_ms);
+    vec3 c10 = tp_texel(ix1, iy0, src_w, src_h, shift, flash, s, orig, box_w, box_h, label_len, w0, w1, l.seed, l.lo, total_ms);
+    vec3 c01 = tp_texel(ix0, iy1, src_w, src_h, shift, flash, s, orig, box_w, box_h, label_len, w0, w1, l.seed, l.lo, total_ms);
+    vec3 c11 = tp_texel(ix1, iy1, src_w, src_h, shift, flash, s, orig, box_w, box_h, label_len, w0, w1, l.seed, l.lo, total_ms);
+    return mix(mix(c00, c10, fx), mix(c01, c11, fx), fy);
+}
+
 vec3 pattern(vec2 st) {
+    if ((uint(l.solid.x + 0.5) >> 14u) != 0u) return pattern_rust(st);
     if (st.y >= .85) {
         float marker = (float(l.lo % 60) + .5) / 60.0;
         return vec3(abs(st.x - marker) < 1.0 / 60.0 ? .91 : .09);
@@ -439,6 +602,28 @@ vec4 filter_stage(FilterPass op, vec2 pos) {
         float out_a = clamp(op.b.a * m, 0.0, 1.0);
         return vec4(op.b.rgb * out_a, out_a);
     }
+    if (code == 15.0) {
+        if (op.c.z > 0.5) return vec4(0.0, 0.0, 0.0, 0.0);
+        vec2 uv_m = (pos - (op.a.xy - op.a.zw)) / max(2.0 * op.a.zw, vec2(1e-6));
+        float v = 0.0;
+        if (uv_m.x >= 0.0 && uv_m.y >= 0.0 && uv_m.x <= 1.0 && uv_m.y <= 1.0) {
+            vec4 s = aux_linear(uv_m * op.c.xy, op.c.xy);
+            int ch = int(op.b.x + 0.5);
+            v = ch == 0 ? luma709(s.rgb)
+              : ch == 1 ? s.a
+              : ch == 2 ? s.r
+              : ch == 3 ? s.g
+              : s.b;
+        }
+        float m = v >= op.b.y ? 1.0 : 0.0;
+        if (op.b.z > 0.0) m = clamp((v - (op.b.y - op.b.z * 0.5)) / op.b.z, 0.0, 1.0);
+        if (op.b.w > 0.5) m = 1.0 - m;
+        if (op.head.w == 0.0) return c * m;
+        ivec2 p = ivec2(clamp(at, vec2(0.0, 0.0), dims - 1.0));
+        vec4 b = texelFetch(maskBase, p, 0);
+        float before = b.a > 0.0 ? clamp(c.a / max(b.a, 1e-8), 0.0, 1.0) : 0.0;
+        return b * clamp(before + (op.head.w == 1.0 ? m : -m), 0.0, 1.0);
+    }
     if (code == 9.0) {
         vec4 around = canvas_load(at + vec2(1.0, 0.0), dims)
                     + canvas_load(at - vec2(1.0, 0.0), dims)
@@ -570,17 +755,26 @@ void main() {
     if ((flags & 1024u) != 0u) col = sample_canvas(st, effects[l.fxIndex].stage.head.yz, l.crop);
     else col = read_picture(st, gl_FragCoord.x);
 
+    bool premul_in = (flags & 9216u) == 8192u;
     // Uniform for the draw. Ordinary layers need only the decoded sample
     // and the pipeline's premultiplied blend equation.
     if ((flags & 3839u) == 0u && l.radius <= 0.0) {
-        float alpha = clamp(col.a, 0.0, 1.0) * l.opacity;
-        col = vec4(col.rgb * alpha, alpha);
-        if ((flags & 256u) != 0u) col.rgb += 1.0 - alpha;
+        if (premul_in) {
+            float alpha = clamp(col.a, 0.0, 1.0);
+            col = vec4(clamp(col.rgb, 0.0, alpha), alpha) * l.opacity;
+        } else {
+            float alpha = clamp(col.a, 0.0, 1.0) * l.opacity;
+            col = vec4(col.rgb * alpha, alpha);
+        }
+        if ((flags & 256u) != 0u) col.rgb += 1.0 - col.a;
         color = col;
         return;
     }
 
     // Source filters operate on straight decoded colour, before item style.
+    if (premul_in && (flags & 7u) != 0u) {
+        col = col.a > 0.0 ? vec4(col.rgb / max(col.a, 1e-6), col.a) : vec4(0.0);
+    }
     if ((flags & 1088u) == 64u && st.y >= 0.75) col = vec4(1.0, 1.0, 1.0, 1.0);
     if ((flags & 7u) != 0u) {
         if ((flags & 8u) != 0u) col = correct_color(col, effects[l.fxIndex].correction, effects[l.fxIndex].hue, effects[l.fxIndex].multiply, effects[l.fxIndex].add);
@@ -589,7 +783,8 @@ void main() {
         if ((flags & 12u) == 4u) col = correct_color(col, effects[l.fxIndex].correction, effects[l.fxIndex].hue, effects[l.fxIndex].multiply, effects[l.fxIndex].add);
     }
     col.a = clamp(col.a, 0.0, 1.0);
-    col.rgb *= col.a;
+    if (premul_in && (flags & 7u) == 0u) col.rgb = clamp(col.rgb, 0.0, col.a);
+    else col.rgb *= col.a;
     if ((flags & 128u) != 0u) {
         col *= inset;
         col += effects[l.fxIndex].background * (1.0 - col.a);

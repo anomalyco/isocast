@@ -17,6 +17,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+extern uint64_t blood_ca_now(void);
 
 enum {
     ISO_HK_MAX_KEYS = 256,
@@ -40,6 +43,7 @@ typedef struct {
 typedef struct {
     char binding[128];
     uint64_t generation;
+    uint64_t at_ticks;
     bool press;
 } IsoHkEdge;
 
@@ -96,7 +100,37 @@ static void wake_waiter_locked(void) {
     pthread_cond_broadcast(&g_cv);
 }
 
-static void push_edge(const char *binding, uint64_t generation, bool press, bool cover, bool cover_on) {
+static uint64_t carbon_event_ticks(EventRef event) {
+    uint64_t now = blood_ca_now();
+    EventTime et = GetEventTime(event);
+    EventTime cur = GetCurrentEventTime();
+    if (et > 0.0 && cur >= et) {
+        double age = cur - et;
+        if (age <= 30.0) {
+            uint64_t delta = (uint64_t)(age * 141120000.0);
+            if (delta < now) return now - delta;
+        }
+    }
+    return now;
+}
+
+static uint64_t cg_event_ticks(CGEventRef event) {
+    uint64_t now = blood_ca_now();
+    uint64_t ts = (uint64_t)CGEventGetTimestamp(event);
+    uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (ts > 0 && now_ns >= ts) {
+        uint64_t age_ns = now_ns - ts;
+        if (age_ns <= UINT64_C(30000000000)) {
+            uint64_t delta = age_ns / UINT64_C(1000000000) * UINT64_C(141120000)
+                           + age_ns % UINT64_C(1000000000) * UINT64_C(141120000) / UINT64_C(1000000000);
+            if (delta < now) return now - delta;
+        }
+    }
+    return now;
+}
+
+static void push_edge(const char *binding, uint64_t generation, bool press, bool cover, bool cover_on, uint64_t at_ticks) {
+    if (at_ticks == 0) at_ticks = blood_ca_now();
     pthread_mutex_lock(&g_mu);
     uint64_t cur = atomic_load_explicit(&g_current_gen, memory_order_acquire);
     bool is_live_cover_on = press && cover_on && generation == cur;
@@ -113,6 +147,7 @@ static void push_edge(const char *binding, uint64_t generation, bool press, bool
         IsoHkEdge *slot = &ring->items[idx];
         strlcpy(slot->binding, binding, sizeof(slot->binding));
         slot->generation = generation;
+        slot->at_ticks = at_ticks;
         slot->press = press;
         ring->count += 1;
     }
@@ -215,7 +250,7 @@ static OSStatus carbon_event(EventHandlerCallRef next, EventRef event, void *use
     bool press = (GetEventKind(event) == kEventHotKeyPressed);
     for (size_t i = 0; i < g_entry_count; ++i) {
         if (g_entries[i].id == hkid.id) {
-            push_edge(g_entries[i].binding, g_main_gen, press, g_entries[i].cover, g_entries[i].cover_on);
+            push_edge(g_entries[i].binding, g_main_gen, press, g_entries[i].cover, g_entries[i].cover_on, carbon_event_ticks(event));
             break;
         }
     }
@@ -227,7 +262,7 @@ static CGEventRef media_event(CGEventTapProxy proxy, CGEventType type, CGEventRe
     (void)user_data;
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
         for (size_t i = 0; i < g_media_count; ++i) {
-            push_edge(g_media[i].binding, g_main_gen, false, g_media[i].cover, g_media[i].cover_on);
+            push_edge(g_media[i].binding, g_main_gen, false, g_media[i].cover, g_media[i].cover_on, 0);
         }
         if (g_tap) CGEventTapEnable(g_tap, true);
         return event;
@@ -244,7 +279,7 @@ static CGEventRef media_event(CGEventTapProxy proxy, CGEventType type, CGEventRe
     for (size_t i = 0; i < g_media_count; ++i) {
         // Release even if modifiers were lifted before the media key.
         if (code == g_media[i].media_code && (state == 0x0b || mods == g_media[i].modifiers)) {
-            push_edge(g_media[i].binding, g_main_gen, state == 0x0a, g_media[i].cover, g_media[i].cover_on);
+            push_edge(g_media[i].binding, g_main_gen, state == 0x0a, g_media[i].cover, g_media[i].cover_on, cg_event_ticks(event));
         }
     }
     return event;
@@ -477,6 +512,7 @@ static NSArray *drain_ring(IsoHkRing *ring) {
             @"binding": [NSString stringWithUTF8String:e->binding],
             @"generation": @(e->generation),
             @"phase": e->press ? @"press" : @"release",
+            @"at_ticks": @(e->at_ticks),
         }];
     }
     ring->head = 0;

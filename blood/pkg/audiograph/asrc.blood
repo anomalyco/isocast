@@ -24,12 +24,12 @@ priv fn capture() -> Capture fails { Error } {
     Capture { dll, previous: 0.0, predicted: 0.0, position: 0.0, epoch: 0, count: 0, warm: false }
 }
 
-// Unit-DC Blackman phases plus the interpolation endpoint. The half-band
-// converter uses a four-term Nuttall window for lower passband ripple.
+// Unit-DC Blackman phases plus the interpolation endpoint for <=48 kHz, and
+// four-term Nuttall lowpass banks for 48..64 kHz and 64..96 kHz downsampling.
 priv fn banks() -> Vec<f32> {
-    let h = Vec.filled(2*BANK_SIZE, 0.0f32)
-    for p in 0u64..514 {
-        let cutoff = if p < 257 { 0.94f64 } else { 0.47f64 }
+    let h = Vec.filled(3*BANK_SIZE, 0.0f32)
+    for p in 0u64..771 {
+        let cutoff = if p < 257 { 0.94f64 } else if p < 514 { 0.68f64 } else { 0.47f64 }
         let sum = 0.0f64
         for k in 0u64..128 {
             let x = std.f64.PI * (k.to_f64() - 63.0 - (p%257).to_f64()/256.0)
@@ -104,8 +104,11 @@ priv fn convert(mut s: Capture, h: [f32], mut history: [f32], pcm: [f32], i: u64
     // Suppress observation jitter without integrating absolute media time.
     let error = (s.predicted-pos).clamp(-8.0, 8.0)
     let delta = ratio - error/2048.0
-    let t = 1024.0 + (first&1023).to_f64() + (pos-first.to_f64()) + error - FIR_DELAY.to_f64()*ratio
-    let bank = if rate > 48000.0 { BANK_SIZE } else { 0u64 }
+    // Keep at least 80 input samples of causal lookback so the 128-tap window
+    // (+64 ahead + 8 error clamp) never reads unwritten ring slots at low rates.
+    let delay_in = std.num.max(FIR_DELAY.to_f64()*ratio, 80.0)
+    let t = 1024.0 + (first&1023).to_f64() + (pos-first.to_f64()) + error - delay_in
+    let bank = if rate > 64000.0 { 2*BANK_SIZE } else if rate > 48000.0 { BANK_SIZE } else { 0u64 }
     for j in 0u64..128 {
         let (l, r) = pair(h, history, i, bank, t)
         block.samples[j] = clean(l)
@@ -124,7 +127,9 @@ priv fn score(rate: u32, ppm: f64) -> f64 fails { Error } {
     let e = Engine.new(Config.default())?
     let spec = Spec { inputs: [Input { locked: false, ..Input.new(rate, false) }], buses: [Bus.new()],
                       routes: [Route { source: .Input(0), bus: 0, gain: 1.0 }] }
-    assert apply_plan(mut e, compile(spec)?).is_ok()
+    let plan = compile(spec)?
+    assert plan.latency(0) == .Some(asrc_delay_frames(rate))
+    assert apply_plan(mut e, move plan).is_ok()
     let actual = rate.to_f64() * (1.0+ppm*1e-6)
     let data: [f32; 258] = [0.0; 258]
     let signal = 0.0f64
@@ -138,8 +143,9 @@ priv fn score(rate: u32, ppm: f64) -> f64 fails { Error } {
         e.push_input(0, 0, pos, data[0..n])?
         e.process(0, 0)
         if q >= quanta-750 {
+            let delay_out = std.num.max(FIR_DELAY.to_f64(), 80.0*48000.0/actual)
             for j in 0u64..128 {
-                let ideal = tone(q*128+j-FIR_DELAY, 48000.0)
+                let ideal = 0.8 * std.f64.sin(2.0*std.f64.PI*1000.0*((q*128+j).to_f64()-delay_out)/48000.0)
                 let diff = e.outputs[0].samples[j].to_f64() - ideal
                 signal += ideal*ideal
                 noise += diff*diff
@@ -155,5 +161,13 @@ test "ASRC tracks device time and preserves a 1 kHz reference" {
 }
 test "ASRC follows a +200 ppm source" { assert score(48000, 200.0)? >= 120.0 }
 test "ASRC downsamples 96 kHz" { assert score(96000, 0.0)? >= 120.0 }
+test "ASRC handles Bluetooth and studio rates from 8 to 88.2 kHz" {
+    assert asrc_delay_frames(48000) == 96 && asrc_delay_frames(44100) == 96 && asrc_delay_frames(40000) == 96
+    assert asrc_delay_frames(32000) == 120 && asrc_delay_frames(24000) == 160
+    assert asrc_delay_frames(16000) == 240 && asrc_delay_frames(8000) == 480
+    for rate in [8000u32, 16000, 24000, 32000, 64000, 88200] {
+        assert score(rate, 0.0)? >= 115.0
+    }
+}
 test "ASRC at the positive tracking limit" { assert score(48000, 1000.0)? >= 120.0 }
 test "ASRC at the negative tracking limit" { assert score(48000, -1000.0)? >= 120.0 }

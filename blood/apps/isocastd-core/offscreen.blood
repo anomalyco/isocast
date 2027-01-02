@@ -1,0 +1,2414 @@
+/// Unified offscreen sub-renderer for `scenes[].filters` (top-level and nested),
+/// multi-level scene nesting (up to MAX_SCENE_NESTING), full `source_mask` on any
+/// subject with all Rust options, and cached CSS layout in nested scenes and extra
+/// canvases (sharing motion.blood's single layout solver). Allocates offscreen
+/// surfaces on demand under a hard byte budget, uses structured cache and delay
+/// keys, bounds CPU/GPU work on diamond DAGs, and fails closed on every
+/// incomplete mask while preserving Cover, restricted snapshot, and text isolation.
+namespace isocastd_core
+
+priv const ENGINE_OFFSCREEN_BASE: u16 = 19180
+priv const ENGINE_MAX_MASK_BANKS: u64 = 8
+priv const ENGINE_MAX_OFFSCREEN_BYTES: u64 = 512 * 1024 * 1024
+
+priv const CUE_OFFSCREEN_BASE: u16 = 21220
+priv const CUE_MAX_MASK_BANKS: u64 = 4
+priv const CUE_MAX_OFFSCREEN_BYTES: u64 = 256 * 1024 * 1024
+
+priv const MAX_OFFSCREEN_RENDERS: u32 = 32
+priv const MAX_OFFSCREEN_VISITS: u64 = 8192
+priv const MAX_OFFSCREEN_SCENE_SLOTS: u16 = 32
+priv const MAX_OFFSCREEN_MASK_SLOTS: u16 = 32
+priv const SCENE_BUCKET_IDLE_TICKS: u32 = 60
+priv const SCENE_BUCKET_SHRINK_TICKS: u32 = 60
+priv const MASK_BUCKET_IDLE_TICKS: u32 = 8
+priv const MAX_LAYOUT_CACHE_ENTRIES: u64 = 64
+
+/// Disjoint privacy/visibility domain for offscreen surface and layout caches.
+@derive(Copy, std.Eq)
+priv enum CacheDomain {
+    Live,
+    Outgoing,
+    Private,
+    Cover,
+    CoverSnapshot(u64),
+    Snapshot(u64),
+    Cue,
+}
+
+/// Whether `compose_resolved` draws scripted `StandIn` displays and whether it
+/// records zoom marks (only the primary live program scene reports marks).
+@derive(Copy, std.Eq)
+priv enum ScreenDecor {
+    None,
+    Draw,
+    Report,
+}
+
+@derive(std.Eq)
+priv struct SceneCacheKey {
+    domain: CacheDomain,
+    scene_id: str,
+    canvas_id: str,
+    w: u32,
+    h: u32,
+    fmt: frame.PixelFormat,
+    still: bool,
+}
+
+@derive(std.Eq)
+priv struct MaskCacheKey {
+    domain: CacheDomain,
+    id: str,
+    still: bool,
+}
+
+@derive(std.Eq)
+priv struct LayoutCacheKey {
+    domain: CacheDomain,
+    scene_id: str,
+    canvas_id: str,
+    w: u32,
+    h: u32,
+    sized: bool,
+}
+
+/// Active scene layout on the recursion stack. `canvas` is non-empty only when
+/// drawing an explicit extra-canvas override (so `s.vertical -> mask_scene: s`
+/// resolves `s`'s main layout without falsely tripping a cycle).
+priv struct ActiveScene {
+    id: str,
+    canvas: str,
+}
+
+@derive(Copy)
+priv struct ResolveStatus {
+    /// True when any visible child, nested scene, or mask could not be drawn
+    /// completely (missing/loading asset, failed mask, truncation, layout error,
+    /// filter cap, or offscreen budget/allocation failure).
+    incomplete: bool = false,
+    /// True when a CSS layout solve failed (causes Cover to fail closed to black).
+    layout_failed: bool = false,
+    /// True when a failure depended on the caller's recursion stack, depth, or
+    /// per-call visit/render cap; must not be memoized into the shared tick cache.
+    caller_bound: bool = false,
+}
+
+priv fn merge_status(mut dst: ResolveStatus, src: ResolveStatus) {
+    if src.incomplete { dst.incomplete = true }
+    if src.layout_failed { dst.layout_failed = true }
+    if src.caller_bound { dst.caller_bound = true }
+}
+
+@derive(Copy)
+priv struct ShapeHint {
+    w: u32,
+    h: u32,
+    fmt: frame.PixelFormat,
+    slots: u16,
+}
+
+priv struct OffscreenBucket {
+    bank: u16,
+    allocated: bool = false,
+    w: u32 = 0,
+    h: u32 = 0,
+    fmt: frame.PixelFormat = .Bgra8,
+    cap: u16 = 0,
+    used: u16 = 0,
+    peak: u16 = 0,
+    idle_ticks: u32 = 0,
+    under_ticks: u32 = 0,
+    free_slots: Vec<u16> = [],
+    active: Vec<frame.Token> = [],
+}
+
+priv struct OffscreenCachedScene {
+    key: SceneCacheKey,
+    surf: Option<frame.SurfaceDesc>,
+    incomplete: bool = false,
+    layout_failed: bool = false,
+}
+
+priv struct OffscreenCachedMask {
+    key: MaskCacheKey,
+    result: Option<(frame.SurfaceDesc, [u32; 2])>,
+    layout_failed: bool = false,
+}
+
+priv struct OffscreenPool {
+    base_bank: u16 = ENGINE_OFFSCREEN_BASE,
+    max_mask_banks: u64 = ENGINE_MAX_MASK_BANKS,
+    max_bytes: u64 = ENGINE_MAX_OFFSCREEN_BYTES,
+    epoch: u64 = 0,
+    covered: bool = false,
+    cover_delay_gen: u64 = 0,
+    in_flight_fence: u64 = 0,
+    scene_bucket: OffscreenBucket = OffscreenBucket { bank: ENGINE_OFFSCREEN_BASE },
+    mask_buckets: Vec<OffscreenBucket> = [],
+    hints: Vec<ShapeHint> = [],
+    byte_pressure: bool = false,
+    renders_done: u32 = 0,
+    render_limit: u32 = MAX_OFFSCREEN_RENDERS,
+    visits: u64 = 0,
+    scene_cache: Vec<OffscreenCachedScene> = [],
+    raw_scene_cache: Vec<OffscreenCachedScene> = [],
+    mask_source_cache: Vec<OffscreenCachedMask> = [],
+    mask_scene_cache: Vec<OffscreenCachedMask> = [],
+}
+
+priv struct LayoutCtx {
+    values: std.json.Value = .Null,
+    file_texts: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>(),
+    file_ver: u64 = 0,
+    domain: CacheDomain = .Live,
+    pre_solved: bool = false,
+    sized_top: bool = false,
+}
+
+priv struct ResolvedLayoutEntry {
+    key: LayoutCacheKey,
+    ok: bool,
+    items: Vec<isocast.proto.Item>,
+}
+
+priv struct LayoutCache {
+    version: u64 = 0,
+    data_version: u64 = 0,
+    file_ver: u64 = 0,
+    entries: Vec<ResolvedLayoutEntry> = [],
+}
+
+/// Priority tier for `engine.blood`'s extra outputs so public outputs always
+/// claim offscreen pool budget ahead of monitors and private source ISOs.
+priv fn extra_render_tier(v: View) -> u8 {
+    if v.monitor { 1u8 }
+    else if v.source.is_empty() { 0u8 }
+    else { 2u8 }
+}
+
+priv fn cover_cache_domain(domain: CacheDomain) -> CacheDomain {
+    match domain {
+        .Snapshot(k) | .CoverSnapshot(k) => .CoverSnapshot(k),
+        _ => .Cover,
+    }
+}
+
+priv fn delay_domain_of(domain: CacheDomain, covered: bool) -> DelayDomain {
+    if domain is .Private { .Private }
+    else if covered { .Covered }
+    else { .Live }
+}
+
+priv fn scene_view_time(setup: isocast.proto.Setup, scene_id: str, index: u64, view: View) -> FilterTime {
+    if view.slot is .Some(slot) { return filter_time_owner(setup, true, scene_id, slot, view.starts) }
+    filter_time_owner(setup, true, scene_id, index, [])
+}
+
+priv fn filter_data_values(values: std.json.Value, allowed: [str]) -> std.json.Value {
+    let .Object { keys, values: vals } = values else { return .Null }
+    let kept: Vec<(str, std.json.Value)> = []
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        if isocast.library.data_prefix_allows(allowed, k) {
+            kept.push((k.clone(), vals.get(i).clone()))
+        }
+    }
+    isocast.proto.object(kept)
+}
+
+priv fn offscreen_pool_new(base_bank: u16, max_mask_banks: u64, max_bytes: u64) -> OffscreenPool {
+    OffscreenPool {
+        base_bank,
+        max_mask_banks,
+        max_bytes,
+        scene_bucket: OffscreenBucket { bank: base_bank },
+    }
+}
+
+priv fn offscreen_slot_bytes(w: u32, h: u32, fmt: frame.PixelFormat) -> u64 {
+    let bpp = if fmt is .Rgba16Float { 8u64 } else { 4u64 }
+    w.to_u64().saturating_mul(h.to_u64()).saturating_mul(bpp)
+}
+
+priv fn bucket_bytes(b: OffscreenBucket) -> u64 {
+    if !b.allocated { 0u64 }
+    else { offscreen_slot_bytes(b.w, b.h, b.fmt).saturating_mul(b.cap.to_u64()) }
+}
+
+priv fn pool_allocated_bytes(pool: OffscreenPool) -> u64 {
+    let total = bucket_bytes(pool.scene_bucket)
+    for b in pool.mask_buckets {
+        total = total.saturating_add(bucket_bytes(b))
+    }
+    total
+}
+
+priv fn bucket_matches(b: OffscreenBucket, w: u32, h: u32, fmt: frame.PixelFormat) -> bool {
+    b.allocated && b.w == w && b.h == h && b.fmt == fmt
+}
+
+priv fn bucket_has_free(b: OffscreenBucket) -> bool {
+    !b.free_slots.is_empty() || b.used < b.cap
+}
+
+priv fn deactivate_bucket(mut b: OffscreenBucket) needs { Surfaces } {
+    for tok in b.active {
+        Surfaces.deactivate(tok) ?? ()
+    }
+    b.active.clear()
+    b.free_slots.clear()
+    b.used = 0
+}
+
+priv fn free_bucket(mut b: OffscreenBucket) needs { Surfaces } {
+    deactivate_bucket(mut b)
+    if b.allocated {
+        Surfaces.free_bank(b.bank) ?? ()
+        b.allocated = false
+        b.w = 0
+        b.h = 0
+        b.cap = 0
+        b.peak = 0
+        b.idle_ticks = 0
+        b.under_ticks = 0
+    }
+}
+
+priv fn free_offscreen_banks(mut pool: OffscreenPool) needs { Surfaces } {
+    free_bucket(mut pool.scene_bucket)
+    for b in mut pool.mask_buckets {
+        free_bucket(mut b)
+    }
+    pool.mask_buckets.clear()
+    pool.hints.clear()
+}
+
+priv fn push_shape_hint(mut hints: Vec<ShapeHint>, w: u32, h: u32, fmt: frame.PixelFormat, slots: u16) {
+    if slots == 0 { return }
+    for i in 0..hints.len() {
+        if hints[i].w == w && hints[i].h == h && hints[i].fmt == fmt {
+            hints[i].slots = slots
+            return
+        }
+    }
+    if hints.len() < 16 {
+        hints.push(ShapeHint { w, h, fmt, slots })
+    }
+}
+
+priv fn take_shape_hint(mut pool: OffscreenPool, w: u32, h: u32, fmt: frame.PixelFormat) -> u16 {
+    for i in 0..pool.hints.len() {
+        if pool.hints[i].w == w && pool.hints[i].h == h && pool.hints[i].fmt == fmt {
+            let slots = pool.hints[i].slots
+            let _ = pool.hints.try_remove(i)
+            return slots
+        }
+    }
+    0u16
+}
+
+priv fn offscreen_note_fence(mut pool: OffscreenPool, fence: u64) {
+    if pool.renders_done > 0 && fence != 0 {
+        pool.in_flight_fence = fence
+    }
+}
+
+priv fn age_bucket(mut b: OffscreenBucket, mut hints: Vec<ShapeHint>, idle_limit: u32, pressure: bool) needs { Surfaces } {
+    if !b.allocated { return }
+    if b.peak == 0 {
+        b.idle_ticks += 1
+        b.under_ticks = 0
+        if b.idle_ticks >= idle_limit {
+            free_bucket(mut b)
+        }
+        return
+    }
+    b.idle_ticks = 0
+    let under = b.cap >= 4 && b.peak.to_u32() * 4 <= b.cap.to_u32()
+    b.under_ticks = if under { b.under_ticks + 1 } else { 0 }
+    if (pressure && b.cap > b.peak) || b.under_ticks >= SCENE_BUCKET_SHRINK_TICKS {
+        push_shape_hint(mut hints, b.w, b.h, b.fmt, b.peak)
+        free_bucket(mut b)
+    } else {
+        b.peak = 0
+    }
+}
+
+/// Wait on any previous tick's consumer fence before reusing or freeing offscreen
+/// slots. Wipes all banks immediately across Cover or privacy epoch transitions,
+/// consolidates same-shape spill banks into one bank, and frees idle banks early.
+priv fn offscreen_begin_tick(mut pool: OffscreenPool, mut gpu: compositor.Engine, epoch: u64, covered: bool)
+    needs { Surfaces, compositor.Compositor } {
+    if pool.in_flight_fence != 0 {
+        compositor.Compositor.wait_fence(mut gpu, pool.in_flight_fence) ?? ()
+        pool.in_flight_fence = 0
+    }
+    pool.scene_cache.clear()
+    pool.raw_scene_cache.clear()
+    pool.mask_source_cache.clear()
+    pool.mask_scene_cache.clear()
+    pool.renders_done = 0
+    pool.render_limit = MAX_OFFSCREEN_RENDERS
+    pool.visits = 0
+    let pressure = pool.byte_pressure
+    pool.byte_pressure = false
+    if pool.epoch != epoch || pool.covered != covered {
+        free_offscreen_banks(mut pool)
+        pool.cover_delay_gen = pool.cover_delay_gen.wrapping_add(1)
+        pool.epoch = epoch
+        pool.covered = covered
+        return
+    }
+    deactivate_bucket(mut pool.scene_bucket)
+    for b in mut pool.mask_buckets {
+        deactivate_bucket(mut b)
+    }
+    pool.hints.clear()
+
+    // Consolidate scene_bucket with any same-shape overflow mask_buckets so
+    // steady-state rendering uses a single bank instead of keeping spill banks.
+    if pool.scene_bucket.allocated && pool.scene_bucket.peak > 0 {
+        let sw = pool.scene_bucket.w
+        let sh = pool.scene_bucket.h
+        let sfmt = pool.scene_bucket.fmt
+        let extra_peak = 0u16
+        let spilled = false
+        for b in pool.mask_buckets {
+            if bucket_matches(b, sw, sh, sfmt) && b.peak > 0 {
+                extra_peak = extra_peak.saturating_add(b.peak)
+                spilled = true
+            }
+        }
+        if spilled {
+            let total = std.num.min(pool.scene_bucket.peak.saturating_add(extra_peak), MAX_OFFSCREEN_SCENE_SLOTS)
+            push_shape_hint(mut pool.hints, sw, sh, sfmt, total)
+            free_bucket(mut pool.scene_bucket)
+            for b in mut pool.mask_buckets {
+                if bucket_matches(b, sw, sh, sfmt) { free_bucket(mut b) }
+            }
+        }
+    }
+
+    // Consolidate any duplicate same-shape mask_buckets into one bank.
+    for i in 0..pool.mask_buckets.len() {
+        if !pool.mask_buckets[i].allocated { continue }
+        let mw = pool.mask_buckets[i].w
+        let mh = pool.mask_buckets[i].h
+        let mfmt = pool.mask_buckets[i].fmt
+        let dup = false
+        let total = pool.mask_buckets[i].peak
+        for j in (i + 1)..pool.mask_buckets.len() {
+            if bucket_matches(pool.mask_buckets[j], mw, mh, mfmt) {
+                dup = true
+                total = total.saturating_add(pool.mask_buckets[j].peak)
+            }
+        }
+        if dup {
+            let want = std.num.min(total, MAX_OFFSCREEN_MASK_SLOTS)
+            if want > 0 { push_shape_hint(mut pool.hints, mw, mh, mfmt, want) }
+            for j in i..pool.mask_buckets.len() {
+                if bucket_matches(pool.mask_buckets[j], mw, mh, mfmt) {
+                    free_bucket(mut pool.mask_buckets[j])
+                }
+            }
+        }
+    }
+
+    // Per-bucket idle eviction and shrink-after-spike.
+    age_bucket(mut pool.scene_bucket, mut pool.hints, SCENE_BUCKET_IDLE_TICKS, pressure)
+    for b in mut pool.mask_buckets {
+        age_bucket(mut b, mut pool.hints, MASK_BUCKET_IDLE_TICKS, pressure)
+    }
+    pool.mask_buckets.retain { b => b.allocated }
+}
+
+priv fn release_offscreen_pool(mut pool: OffscreenPool, mut gpu: compositor.Engine)
+    needs { Surfaces, compositor.Compositor } {
+    if pool.in_flight_fence != 0 {
+        compositor.Compositor.wait_fence(mut gpu, pool.in_flight_fence) ?? ()
+        pool.in_flight_fence = 0
+    }
+    free_offscreen_banks(mut pool)
+    pool.scene_cache.clear()
+    pool.raw_scene_cache.clear()
+    pool.mask_source_cache.clear()
+    pool.mask_scene_cache.clear()
+}
+
+priv fn take_bucket_slot(mut b: OffscreenBucket) -> Option<frame.Token> needs { Surfaces } {
+    let from_free = !b.free_slots.is_empty()
+    let slot = if from_free {
+        b.free_slots.pop() ?? return .None
+    } else {
+        if b.used >= b.cap { return .None }
+        b.used
+    }
+    let tok = frame.Token.new(b.bank, slot, next_monotonic_gen())
+    if (try Surfaces.activate(tok)).is_err() {
+        if from_free { b.free_slots.push(slot) }
+        return .None
+    }
+    if !from_free { b.used += 1 }
+    b.active.push(tok)
+    let cur = b.active.len().to_u16()
+    if cur > b.peak { b.peak = cur }
+    b.idle_ticks = 0
+    .Some(tok)
+}
+
+priv fn alloc_fresh_bucket(mut b: OffscreenBucket, w: u32, h: u32, fmt: frame.PixelFormat, slots: u16)
+    -> Option<frame.Token> needs { Surfaces } {
+    if slots == 0 || w == 0 || h == 0 || w > compositor.MAX_FILTER_SIDE || h > compositor.MAX_FILTER_SIDE {
+        return .None
+    }
+    if b.allocated {
+        if !b.active.is_empty() { return .None }
+        free_bucket(mut b)
+    }
+    let color = frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() }
+    if (try Surfaces.alloc_bank(b.bank, slots, w, h, fmt, color)).is_err() {
+        return .None
+    }
+    b.allocated = true
+    b.w = w
+    b.h = h
+    b.fmt = fmt
+    b.cap = slots
+    b.used = 0
+    b.peak = 0
+    b.idle_ticks = 0
+    b.under_ticks = 0
+    let .Some(tok) = take_bucket_slot(mut b) else {
+        // Never leak a freshly allocated bank when activating its first slot fails.
+        free_bucket(mut b)
+        return .None
+    }
+    .Some(tok)
+}
+
+priv fn release_bucket_slot(mut b: OffscreenBucket, tok: frame.Token) -> bool needs { Surfaces } {
+    if !b.allocated || b.bank != tok.bank() { return false }
+    let .Some(idx) = (b.active.find_index { t => t == tok }) else { return false }
+    let _ = b.active.try_remove(idx)
+    Surfaces.deactivate(tok) ?? ()
+    b.free_slots.push(tok.slot())
+    true
+}
+
+/// Recycle an intermediate offscreen slot once the GPU has finished reading it
+/// (e.g. a scene's pre-filter surface after `render_into_offscreen` waited on
+/// the filtered pass, or a slot whose render failed).
+priv fn release_offscreen_slot(mut pool: OffscreenPool, tok: frame.Token) needs { Surfaces } {
+    if release_bucket_slot(mut pool.scene_bucket, tok) { return }
+    for b in mut pool.mask_buckets {
+        if release_bucket_slot(mut b, tok) { return }
+    }
+}
+
+priv fn shape_existing_cap(pool: OffscreenPool, w: u32, h: u32, fmt: frame.PixelFormat) -> u16 {
+    let total = if bucket_matches(pool.scene_bucket, w, h, fmt) { pool.scene_bucket.cap } else { 0u16 }
+    for b in pool.mask_buckets {
+        if bucket_matches(b, w, h, fmt) { total = total.saturating_add(b.cap) }
+    }
+    total
+}
+
+priv fn evict_inactive_for(mut pool: OffscreenPool, need_bytes: u64, skip_scene: bool) needs { Surfaces } {
+    let cur = pool_allocated_bytes(pool)
+    if pool.max_bytes.saturating_sub(cur) >= need_bytes { return }
+    for b in mut pool.mask_buckets {
+        if pool.max_bytes.saturating_sub(cur) >= need_bytes { break }
+        if b.allocated && b.active.is_empty() {
+            let freed = bucket_bytes(b)
+            free_bucket(mut b)
+            cur = cur.saturating_sub(freed)
+        }
+    }
+    pool.mask_buckets.retain { b => b.allocated }
+    if !skip_scene && pool.max_bytes.saturating_sub(cur) < need_bytes &&
+        pool.scene_bucket.allocated && pool.scene_bucket.active.is_empty() {
+        free_bucket(mut pool.scene_bucket)
+    }
+}
+
+priv fn next_free_mask_bank(pool: OffscreenPool) -> Option<u16> {
+    for k in 1u64..(pool.max_mask_banks + 1) {
+        let bank = (pool.base_bank.to_u64() + k).to_u16()
+        if !(pool.mask_buckets.any { b => b.bank == bank }) {
+            return .Some(bank)
+        }
+    }
+    .None
+}
+
+priv fn alloc_offscreen_surface(mut pool: OffscreenPool, w: u32, h: u32, fmt: frame.PixelFormat, prefer_scene: bool)
+    -> Option<frame.Token> needs { Surfaces } {
+    if w == 0 || h == 0 || w > compositor.MAX_FILTER_SIDE || h > compositor.MAX_FILTER_SIDE { return .None }
+    let slot_bytes = offscreen_slot_bytes(w, h, fmt)
+    if slot_bytes == 0 || slot_bytes > pool.max_bytes { return .None }
+
+    // 1. Reuse an existing matching bucket with free capacity (including scene_bucket for matching masks).
+    if prefer_scene && bucket_matches(pool.scene_bucket, w, h, fmt) && bucket_has_free(pool.scene_bucket) {
+        return take_bucket_slot(mut pool.scene_bucket)
+    }
+    for i in 0..pool.mask_buckets.len() {
+        if bucket_matches(pool.mask_buckets[i], w, h, fmt) && bucket_has_free(pool.mask_buckets[i]) {
+            return take_bucket_slot(mut pool.mask_buckets[i])
+        }
+    }
+    if !prefer_scene && bucket_matches(pool.scene_bucket, w, h, fmt) && bucket_has_free(pool.scene_bucket) {
+        return take_bucket_slot(mut pool.scene_bucket)
+    }
+
+    // 2. Grow on demand: seed prefer_scene up to 4 slots within 32 MiB (or last
+    //    tick's consolidated hint), then double geometrically across spill banks
+    //    capped at 64 MiB per spill bank, remaining renders, and the byte budget.
+    let existing = shape_existing_cap(pool, w, h, fmt)
+    let hint = if existing == 0 { take_shape_hint(mut pool, w, h, fmt) } else { 0u16 }
+    let rem_renders = std.num.max(1u32, MAX_OFFSCREEN_RENDERS.saturating_sub(pool.renders_done)).to_u16()
+    let init_slots = if prefer_scene { std.num.clamp((32u64 * 1024 * 1024) / slot_bytes, 1u64, 4u64).to_u16() } else { 1u16 }
+    let spill_cap = std.num.clamp((64u64 * 1024 * 1024) / slot_bytes, 1u64, MAX_OFFSCREEN_SCENE_SLOTS.to_u64()).to_u16()
+    let raw_want = if existing == 0 {
+        if hint > 0 { hint } else { init_slots }
+    } else {
+        std.num.min(std.num.min(existing.saturating_add(1), spill_cap), rem_renders)
+    }
+    let want = std.num.clamp(raw_want, 1u16, MAX_OFFSCREEN_SCENE_SLOTS)
+
+    // 3. Allocate or replace scene_bucket whenever it is empty this tick (no pinned stale 4K bank).
+    if prefer_scene && (!pool.scene_bucket.allocated || pool.scene_bucket.active.is_empty()) {
+        if pool.scene_bucket.allocated { free_bucket(mut pool.scene_bucket) }
+        evict_inactive_for(mut pool, slot_bytes.saturating_mul(want.to_u64()), true)
+        let avail = pool.max_bytes.saturating_sub(pool_allocated_bytes(pool))
+        let fit = std.num.min(want.to_u64(), avail / slot_bytes)
+        if fit == 0 {
+            pool.byte_pressure = true
+            return .None
+        }
+        return alloc_fresh_bucket(mut pool.scene_bucket, w, h, fmt, fit.to_u16())
+    }
+
+    // 4. Allocate a mask/overflow bank, evicting inactive buckets for bytes or a bank slot.
+    let mask_want = std.num.min(want, MAX_OFFSCREEN_MASK_SLOTS)
+    evict_inactive_for(mut pool, slot_bytes.saturating_mul(mask_want.to_u64()), false)
+    let bank_opt = next_free_mask_bank(pool)
+    if bank_opt.is_none() {
+        if (pool.mask_buckets.find_index { b => b.active.is_empty() }) is .Some(ei) {
+            free_bucket(mut pool.mask_buckets[ei])
+            let _ = pool.mask_buckets.try_remove(ei)
+            bank_opt = next_free_mask_bank(pool)
+        }
+    }
+    let .Some(bank) = bank_opt else {
+        if !pool.scene_bucket.allocated || pool.scene_bucket.active.is_empty() {
+            if pool.scene_bucket.allocated { free_bucket(mut pool.scene_bucket) }
+            evict_inactive_for(mut pool, slot_bytes.saturating_mul(want.to_u64()), true)
+            let avail = pool.max_bytes.saturating_sub(pool_allocated_bytes(pool))
+            let fit = std.num.min(want.to_u64(), avail / slot_bytes)
+            if fit == 0 {
+                pool.byte_pressure = true
+                return .None
+            }
+            return alloc_fresh_bucket(mut pool.scene_bucket, w, h, fmt, fit.to_u16())
+        }
+        return .None
+    }
+    let avail = pool.max_bytes.saturating_sub(pool_allocated_bytes(pool))
+    let fit = std.num.min(mask_want.to_u64(), avail / slot_bytes)
+    if fit == 0 {
+        pool.byte_pressure = true
+        return .None
+    }
+    let b = OffscreenBucket { bank }
+    let .Some(tok) = alloc_fresh_bucket(mut b, w, h, fmt, fit.to_u16()) else {
+        free_bucket(mut b)
+        return .None
+    }
+    pool.mask_buckets.push(move b)
+    .Some(tok)
+}
+
+priv fn render_into_offscreen(
+    mut gpu: compositor.Engine,
+    caps: compositor.BackendCaps,
+    mut pool: OffscreenPool,
+    mut scene: compositor.Scene,
+    w: u32,
+    h: u32,
+    fmt: frame.PixelFormat,
+    prefer_scene: bool,
+) -> Option<frame.SurfaceDesc> needs { Surfaces, compositor.Compositor } {
+    if pool.renders_done >= pool.render_limit { return .None }
+    let tok = alloc_offscreen_surface(mut pool, w, h, fmt, prefer_scene) ?? return .None
+    pool.renders_done += 1
+    // Inner offscreen passes must never prune delay rings held for sibling layers or outer scenes.
+    scene.active_delays = .None
+    let color = frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() }
+    let out = compositor.OutputSpec.new(9002, w, h, fmt, color, tok)
+    // Always execute a real render pass so straight-alpha RGB surfaces (text, chat)
+    // are premultiplied and `tok` is never returned unwritten with stale pixels.
+    out.allow_passthrough = false
+    let .Ok(plan) = (try compositor.plan(scene, [out], scene.epoch, .None, caps)) else {
+        release_offscreen_slot(mut pool, tok)
+        return .None
+    }
+    if (plan.path is .Passthrough | .SkipStatic) || plan.outputs.is_empty() ||
+        (plan.outputs[0].route is .Passthrough { .. }) {
+        release_offscreen_slot(mut pool, tok)
+        return .None
+    }
+    let .Ok(res) = (try compositor.Compositor.execute(mut gpu, plan)) else {
+        release_offscreen_slot(mut pool, tok)
+        return .None
+    }
+    if res.fence != 0 {
+        if (try compositor.Compositor.wait_fence(mut gpu, res.fence)).is_err() {
+            release_offscreen_slot(mut pool, tok)
+            return .None
+        }
+    }
+    .Some(frame.SurfaceDesc {
+        width: w, height: h, format: fmt, color, token: tok,
+        pts: 0, duration: 1, epoch: scene.epoch,
+        flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false },
+    })
+}
+
+// --- Cached CSS layout resolution (reusing motion.blood's single solver) ---
+
+priv fn extra_layout_raw(setup: isocast.proto.Setup, selected: u64, canvas_id: str) -> Option<std.json.Value> {
+    if canvas_id.is_empty() { return .None }
+    let scenes = setup.raw.get_view("scenes") ?? return .None
+    let raw = scenes.at_view(selected) ?? return .None
+    let layout = raw.get_view(canvas_id) ?? (raw.get_view("canvases") ?? return .None).get_view(canvas_id) ?? return .None
+    if !isocast.proto.get(layout, "items").is_array() { return .None }
+    .Some(layout.to_owned())
+}
+
+priv fn raw_scene_at(setup: isocast.proto.Setup, selected: u64) -> Option<std.json.Value> {
+    let scenes = setup.raw.get_view("scenes") ?? return .None
+    let raw = scenes.at_view(selected) ?? return .None
+    .Some(raw.to_owned())
+}
+
+priv fn raw_scene_uses_layout(setup: isocast.proto.Setup, selected: u64) -> bool {
+    let .Some(scenes) = setup.raw.get_view("scenes") else { return false }
+    let .Some(raw) = scenes.at_view(selected) else { return false }
+    scene_uses_layout(raw)
+}
+
+priv fn cached_scene_items(
+    mut lcache: LayoutCache,
+    lctx: LayoutCtx,
+    setup: isocast.proto.Setup,
+    d: Demand,
+    selected: u64,
+    canvas_id: str,
+    canvas: isocast.proto.Canvas,
+    use_active_motion: bool,
+    is_nested: bool,
+) -> (Vec<isocast.proto.Item>, bool) needs { typeset.Typeset } {
+    if selected >= setup.scenes.len() { return ([], true) }
+    if lcache.version != d.version || lcache.data_version != d.data_version || lcache.file_ver != lctx.file_ver {
+        lcache.version = d.version
+        lcache.data_version = d.data_version
+        lcache.file_ver = lctx.file_ver
+        lcache.entries.clear()
+    }
+    let sid = setup.scenes[selected].id.clone()
+    let extra_raw = extra_layout_raw(setup, selected, canvas_id)
+    let has_extra = extra_raw.is_some()
+    let raw_uses_css = !has_extra && !canvas_id.is_empty() && raw_scene_uses_layout(setup, selected)
+    let reflow_extra = !canvas_id.is_empty() && (has_extra || raw_uses_css)
+    // When setup was already solved by motion.blood (Cover via solve_cover_setup_files,
+    // restricted snapshot via resolve_filtered_snap_setup, or active uncovered scene via
+    // scene_motion_with_data), use the pre-solved items directly instead of re-solving.
+    if !reflow_extra {
+        if d.covered || lctx.pre_solved {
+            return (setup.scenes[selected].items.clone(), true)
+        }
+        if use_active_motion && selected == d.scene && canvas_id.is_empty() {
+            return (setup.scenes[selected].items.clone(), true)
+        }
+    } else if (d.covered || lctx.pre_solved) && !is_nested && has_extra {
+        // solve_scene_layout_setup_files already materialized root extra-canvas solved items into raw_layout.
+        if extra_raw is .Some(v) {
+            return (isocast.proto.scene(v, canvas).items, true)
+        }
+    }
+    let layout_canvas = if reflow_extra { canvas } else { setup.canvas }
+    let eff_canvas_id = if reflow_extra { canvas_id.clone() } else { "" }
+    let sized_inline = !d.covered && !lctx.pre_solved && !is_nested && eff_canvas_id.is_empty() && lctx.sized_top
+    let eff_domain = if d.covered { cover_cache_domain(lctx.domain) } else { lctx.domain }
+    let key = LayoutCacheKey {
+        domain: eff_domain,
+        scene_id: sid.clone(),
+        canvas_id: eff_canvas_id,
+        w: layout_canvas.width,
+        h: layout_canvas.height,
+        sized: sized_inline,
+    }
+    for e in lcache.entries {
+        if e.key == key {
+            return (e.items.clone(), e.ok)
+        }
+    }
+    let raw_layout = match extra_raw {
+        .Some(v) => v.clone(),
+        .None => match raw_scene_at(setup, selected) {
+            .Some(v) => v,
+            .None => return (setup.scenes[selected].items.clone(), true),
+        },
+    }
+    let sources = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    // Cover never reads runtime bound data; uncovered/restricted callers use lctx.values
+    // (already stripped to allowed prefixes for restricted snapshots).
+    let eff_values = if d.covered { std.json.Value.Null } else { lctx.values.clone() }
+    let (resolved_items, ok) = if scene_uses_layout(raw_layout) {
+        let res = solve_static_layout_files(raw_layout, sid, layout_canvas, sources.view_of(),
+            eff_values, lctx.file_texts, sized_inline)
+        if res.ok { (res.items, true) } else { (Vec.new<isocast.proto.Item>(), false) }
+    } else {
+        (isocast.proto.scene(raw_layout, layout_canvas).items, true)
+    }
+    if lcache.entries.len() >= MAX_LAYOUT_CACHE_ENTRIES {
+        let _ = lcache.entries.try_remove(0)
+    }
+    lcache.entries.push(ResolvedLayoutEntry { key, ok, items: resolved_items.clone() })
+    (resolved_items, ok)
+}
+
+// --- Scene filters & full source_mask evaluation ---
+
+priv fn has_enabled_scene_filters(filters: std.json.Value) -> bool {
+    if filters.is_array() && filters.len() > isocast.proto.MAX_FILTERS_PER_CHAIN { return true }
+    for f in isocast.proto.items(filters) {
+        if !isocast.proto.flag(f, "enabled", true) { continue }
+        let kind = isocast.proto.text(f, "kind", "")
+        if kind is "color_correction" | "chroma_key" | "color_key" | "luma_key" |
+            "scroll" | "sharpen" | "lut" | "shape_mask" | "gradient_mask" | "image_mask" | "render_delay" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn scene_filters_ctx(
+    mut layer: compositor.Layer,
+    scene_id: str,
+    canvas_id: str,
+    delay_dom: DelayDomain,
+    delay_gen: u64,
+    filters: std.json.Value,
+    size0: [u32; 2],
+    time: FilterTime,
+    view: View,
+    clips: [Clip],
+) {
+    let rows = isocast.proto.items(filters)
+    if rows.is_empty() { return }
+    if rows.len() > isocast.proto.MAX_FILTERS_PER_CHAIN { layer.visible = false; return }
+    let size = [std.num.max(1u32, size0[0]), std.num.max(1u32, size0[1])]
+    let (ext_base, problem) = filter_policy(rows, too_large(size))
+    if problem != 0 { layer.visible = false; return }
+    let extended = ext_base || !layer.passes.is_empty()
+    if extended { materialize_fast_filters(mut layer, size) }
+    let mask = false
+    let barrier = false
+    let seen_delay_keys: Vec<str> = []
+    for raw_idx in 0..rows.len() {
+        let f = rows[raw_idx]
+        if !f.is_object() { layer.visible = false; return }
+        if !isocast.proto.flag(f, "enabled", true) { continue }
+        let kind = isocast.proto.text(f, "kind", "")
+        let bind_opt: Option<compositor.PassBinding> = .None
+        let pass = match kind {
+            "shape_mask" => shape_pass(f, size, time),
+            "gradient_mask" => gradient_pass(f, size, time),
+            "sharpen" => sharpen_pass(f, size),
+            "image_mask" => {
+                let .Some((p, b)) = image_mask_pass(f, size, clips) else {
+                    layer.visible = false
+                    return
+                }
+                bind_opt = .Some(b)
+                p
+            },
+            "lut" => {
+                match lut_pass(f, size, clips) {
+                    .Some((p, b)) => { bind_opt = .Some(b); p },
+                    .None => { barrier = mask; continue },
+                }
+            },
+            "render_delay" => {
+                match render_delay_pass_key(f, size, .Scene, delay_dom, delay_gen, scene_id, canvas_id,
+                    raw_idx, 0, mut seen_delay_keys, view.still) {
+                    .Some((p, b)) => { bind_opt = .Some(b); p },
+                    .None => { barrier = mask; continue },
+                }
+            },
+            "scroll" => {
+                if !isocast.proto.get(f, "width").is_null() || !isocast.proto.get(f, "height").is_null() {
+                    barrier = mask
+                    continue
+                }
+                compositor.FilterPass.scroll(size, size[0], size[1],
+                    effect_number(f, "horizontal_speed", -10000.0, 10000.0, 0.0).to_f64() * time.shown,
+                    effect_number(f, "vertical_speed", -10000.0, 10000.0, 0.0).to_f64() * time.shown,
+                    isocast.proto.flag(f, "loop", true))
+            },
+            "color_correction" => {
+                let cc = read_correction(f)
+                if !extended {
+                    layer.correction_first = layer.key is .None
+                    layer.correction = .Some(cc)
+                    continue
+                }
+                compositor.FilterPass.correction(size, cc)
+            },
+            "chroma_key" | "color_key" | "luma_key" => {
+                let key = read_key(f, kind)
+                if !extended { layer.key = .Some(key); continue }
+                compositor.FilterPass.key(size, key)
+            },
+            _ => {
+                barrier = mask
+                continue
+            },
+        }
+        mask = kind == "shape_mask" || kind == "gradient_mask"
+        let need_barrier = barrier && mask
+        let add_n = if need_barrier { 2u64 } else { 1u64 }
+        if layer.passes.len() + add_n > compositor.MAX_FILTER_PASSES {
+            layer.visible = false
+            return
+        }
+        if need_barrier {
+            layer.passes.push(compositor.FilterPass.correction(size, compositor.ColorCorrection {}))
+        }
+        barrier = false
+        size = pass.size()
+        if bind_opt is .Some(b0) {
+            let b = b0
+            b.pass_index = layer.passes.len().to_u32()
+            layer.pass_bindings.push(b)
+        }
+        layer.passes.push(pass)
+    }
+}
+
+priv fn parse_source_mask_params(f: std.json.Value, time: FilterTime) -> compositor.SourceMaskParams {
+    let channel = match isocast.proto.text(f, "channel", "luminance") {
+        "alpha" => compositor.MaskChannel.Alpha,
+        "red" => compositor.MaskChannel.Red,
+        "green" => compositor.MaskChannel.Green,
+        "blue" => compositor.MaskChannel.Blue,
+        _ => compositor.MaskChannel.Luminance,
+    }
+    let fit = match isocast.proto.text(f, "fit", "stretch") {
+        "contain" => compositor.MaskFit.Contain,
+        "cover" => compositor.MaskFit.Cover,
+        "none" => compositor.MaskFit.None,
+        _ => compositor.MaskFit.Stretch,
+    }
+    let combine = match isocast.proto.text(f, "combine", "intersect") {
+        "add" => compositor.Combine.Add,
+        "subtract" => compositor.Combine.Subtract,
+        _ => compositor.Combine.Intersect,
+    }
+    compositor.SourceMaskParams {
+        channel,
+        threshold: mask_number_from(f, time, "threshold", 0, 0.5).clamp(0.0, 1.0),
+        softness: mask_number_from(f, time, "softness", 0, 1.0).clamp(0.0, 1.0),
+        fit,
+        scale: std.num.max(0.0001f32, mask_number_from(f, time, "scale", 0, 1.0)),
+        x: mask_number_from(f, time, "x", 0, 0.5),
+        y: mask_number_from(f, time, "y", 0, 0.5),
+        invert: isocast.proto.flag(f, "invert", false),
+        combine,
+    }
+}
+
+priv fn resolve_mask_source(
+    mut gpu: compositor.Engine,
+    caps: compositor.BackendCaps,
+    mut pool: OffscreenPool,
+    mut lcache: LayoutCache,
+    lctx: LayoutCtx,
+    setup: isocast.proto.Setup,
+    d: Demand,
+    index: u64,
+    view: View,
+    live: Vec<LivePicture>,
+    clips: Vec<Clip>,
+    domain: CacheDomain,
+    src_id: str,
+    visited_sources: [str],
+    visited_scenes: [ActiveScene],
+    mask_depth: u32,
+) -> (Option<(frame.SurfaceDesc, [u32; 2])>, ResolveStatus) needs { Host, Surfaces, compositor.Compositor, typeset.Typeset } {
+    if src_id.is_empty() {
+        return (.None, ResolveStatus { incomplete: true })
+    }
+    if mask_depth >= isocast.proto.MAX_MASK_DEPTH || (visited_sources.any { s => s == src_id }) {
+        return (.None, ResolveStatus { incomplete: true, caller_bound: true })
+    }
+    let ckey = MaskCacheKey { domain, id: src_id.clone(), still: view.still }
+    for entry in pool.mask_source_cache {
+        if entry.key == ckey {
+            let st = ResolveStatus { incomplete: entry.result.is_none(), layout_failed: entry.layout_failed }
+            return (entry.result.clone(), st)
+        }
+    }
+    if pool.renders_done >= pool.render_limit || pool.visits >= MAX_OFFSCREEN_VISITS {
+        return (.None, ResolveStatus { incomplete: true, caller_bound: true })
+    }
+    pool.visits += 1
+    let result: Option<(frame.SurfaceDesc, [u32; 2])> = .None
+    let status = ResolveStatus {}
+    if (setup.sources.find_index { s => s.id == src_id }) is .Some(at) {
+        let msrc = setup.sources[at]
+        let oversized = live.any { v => v.id == msrc.id && too_large([v.surface.width, v.surface.height]) }
+        if filter_problem(msrc, oversized) == 0 {
+            let next_sources: Vec<str> = [s.clone() for s in visited_sources]
+            next_sources.push(src_id.clone())
+            let probe = compositor.Scene.new(std.num.max(1u32, msrc.width), std.num.max(1u32, msrc.height), d.epoch)
+            probe.background = compositor.Rgba.transparent()
+            probe.time_ns = view.time_ns
+            raw_layer_ctx(mut probe, setup, msrc, compositor.Rect.full(probe.logical_width, probe.logical_height),
+                index, view.pattern_slot, 1.0, 0.0, live, clips)
+            if !probe.layers.is_empty() {
+                let nat = picture_size(probe.layers[0], msrc)
+                if nat[0] > 0 && nat[1] > 0 && !too_large(nat) {
+                    probe.logical_width = nat[0]
+                    probe.logical_height = nat[1]
+                    for li in 0..probe.layers.len() {
+                        probe.layers[li].dst_rect = compositor.Rect.full(nat[0], nat[1])
+                    }
+                    let mtime = view_time(setup, msrc.id, index, view, live)
+                    let mview = View {
+                        width: nat[0], height: nat[1],
+                        slot: view.slot, pattern_slot: view.pattern_slot,
+                        starts: view.starts.clone(), time_ns: view.time_ns, still: view.still,
+                    }
+                    if msrc.filters.is_array() {
+                        for li in 0..probe.layers.len() {
+                            source_filters_resolved(
+                                mut gpu, caps, mut pool, mut lcache, lctx, setup, d, index, mview,
+                                live, clips, domain, mut probe.layers[li], msrc, mtime, li, true,
+                                next_sources.view_of(), visited_scenes, mask_depth + 1, mut status,
+                            )
+                        }
+                    }
+                    // Fail closed if any inner mask/filter was incomplete (e.g. A -> B -> C
+                    // where C is missing, oversized, or exhausted mask_buckets).
+                    let any_vis = probe.layers.any { l => l.visible }
+                    if any_vis && !status.incomplete {
+                        let out_size = picture_size(probe.layers[0], msrc)
+                        if out_size[0] > 0 && out_size[1] > 0 && !too_large(out_size) {
+                            probe.logical_width = out_size[0]
+                            probe.logical_height = out_size[1]
+                            for li in 0..probe.layers.len() {
+                                probe.layers[li].dst_rect = compositor.Rect.full(out_size[0], out_size[1])
+                            }
+                            if render_into_offscreen(mut gpu, caps, mut pool, mut probe, out_size[0], out_size[1], .Bgra8, false) is .Some(surf) {
+                                result = .Some((surf, out_size))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if result.is_none() { status.incomplete = true }
+    if !status.caller_bound {
+        pool.mask_source_cache.push(OffscreenCachedMask {
+            key: ckey, result: result.clone(), layout_failed: status.layout_failed,
+        })
+    }
+    (result, status)
+}
+
+priv fn resolve_scene_surface(
+    mut gpu: compositor.Engine,
+    caps: compositor.BackendCaps,
+    mut pool: OffscreenPool,
+    mut lcache: LayoutCache,
+    lctx: LayoutCtx,
+    setup: isocast.proto.Setup,
+    d: Demand,
+    index: u64,
+    view: View,
+    live: Vec<LivePicture>,
+    clips: Vec<Clip>,
+    domain: CacheDomain,
+    scene_id: str,
+    canvas_id: str,
+    fmt: frame.PixelFormat,
+    visited_sources: [str],
+    visited_scenes: [ActiveScene],
+    mask_depth: u32,
+    scene_depth: u32,
+    limit: u64,
+) -> (Option<(frame.SurfaceDesc, [u32; 2])>, ResolveStatus) needs { Host, Surfaces, compositor.Compositor, typeset.Typeset } {
+    if scene_id.is_empty() {
+        return (.None, ResolveStatus { incomplete: true })
+    }
+    if scene_depth >= isocast.proto.MAX_SCENE_NESTING.to_u32() ||
+        mask_depth > isocast.proto.MAX_MASK_DEPTH {
+        return (.None, ResolveStatus { incomplete: true, caller_bound: true })
+    }
+    let .Some(at) = (setup.scenes.find_index { sc => sc.id == scene_id }) else {
+        return (.None, ResolveStatus { incomplete: true })
+    }
+    let has_extra = !canvas_id.is_empty() && extra_layout_raw(setup, at, canvas_id).is_some()
+    let active_canvas = if has_extra { canvas_id.clone() } else { "" }
+    if (visited_scenes.any { s => s.id == scene_id && s.canvas == active_canvas }) {
+        return (.None, ResolveStatus { incomplete: true, caller_bound: true })
+    }
+    let raw_uses_css = !has_extra && !canvas_id.is_empty() && raw_scene_uses_layout(setup, at)
+    let use_extra = !canvas_id.is_empty() && (has_extra || raw_uses_css)
+    let target_canvas = setup.canvas.clone()
+    let eff_cid = ""
+    if use_extra {
+        eff_cid = canvas_id.clone()
+        for c in setup.canvases {
+            if c.id == canvas_id { target_canvas = c.clone(); break }
+        }
+    }
+    let cw = target_canvas.width
+    let ch = target_canvas.height
+    if cw == 0 || ch == 0 || too_large([cw, ch]) {
+        return (.None, ResolveStatus { incomplete: true })
+    }
+    let prefer_scene = cw == setup.canvas.width && ch == setup.canvas.height && eff_cid.is_empty()
+    let ckey = SceneCacheKey {
+        domain, scene_id: scene_id.clone(), canvas_id: eff_cid.clone(),
+        w: cw, h: ch, fmt, still: view.still,
+    }
+    for entry in pool.scene_cache {
+        if entry.key == ckey {
+            let st = ResolveStatus { incomplete: entry.incomplete, layout_failed: entry.layout_failed }
+            let out: Option<(frame.SurfaceDesc, [u32; 2])> = match entry.surf {
+                .Some(s) => .Some((s.clone(), [cw, ch])),
+                .None => .None,
+            }
+            return (out, st)
+        }
+    }
+    // Stop immediately before recursing when the render or visit budget is spent.
+    if pool.renders_done >= pool.render_limit || pool.visits >= MAX_OFFSCREEN_VISITS {
+        return (.None, ResolveStatus { incomplete: true, caller_bound: true })
+    }
+    pool.visits += 1
+
+    let next_scenes: Vec<ActiveScene> = [ActiveScene { id: s.id.clone(), canvas: s.canvas.clone() } for s in visited_scenes]
+    next_scenes.push(ActiveScene { id: scene_id.clone(), canvas: active_canvas })
+
+    let status = ResolveStatus {}
+    let (items, ok) = cached_scene_items(mut lcache, lctx, setup, d, at, eff_cid, target_canvas, false, true)
+    if !ok {
+        status.incomplete = true
+        status.layout_failed = true
+        pool.scene_cache.push(OffscreenCachedScene { key: ckey, surf: .None, incomplete: true, layout_failed: true })
+        return (.None, status)
+    }
+    let sub_view = View {
+        width: cw, height: ch, canvas: eff_cid.clone(),
+        slot: view.slot, pattern_slot: view.pattern_slot,
+        starts: view.starts.clone(), time_ns: view.time_ns, still: view.still,
+    }
+    let sub = compositor.Scene.new(cw, ch, d.epoch)
+    sub.background = compositor.Rgba.transparent()
+    sub.time_ns = view.time_ns
+    draw_items_resolved(
+        mut gpu, caps, mut pool, mut lcache, lctx, mut sub, setup, d, items, target_canvas,
+        index, live, clips, at, eff_cid, sub_view, domain, limit,
+        visited_sources, next_scenes.view_of(), mask_depth, scene_depth + 1, mut status,
+    )
+    if sub.truncated_layers > 0 || (d.covered && status.layout_failed) {
+        status.incomplete = true
+        if !status.caller_bound {
+            pool.scene_cache.push(OffscreenCachedScene {
+                key: ckey, surf: .None, incomplete: true, layout_failed: status.layout_failed,
+            })
+        }
+        return (.None, status)
+    }
+    let .Some(raw_surf) = render_into_offscreen(mut gpu, caps, mut pool, mut sub, cw, ch, fmt, prefer_scene) else {
+        status.incomplete = true
+        if !status.caller_bound {
+            pool.scene_cache.push(OffscreenCachedScene {
+                key: ckey, surf: .None, incomplete: true, layout_failed: status.layout_failed,
+            })
+        }
+        return (.None, status)
+    }
+    let final_surf = raw_surf
+    let sc_filters = setup.scenes[at].filters
+    if has_enabled_scene_filters(sc_filters) {
+        let filt_scene = compositor.Scene.new(cw, ch, d.epoch)
+        filt_scene.background = compositor.Rgba.transparent()
+        filt_scene.time_ns = view.time_ns
+        let flayer = compositor.Layer.surface(1, raw_surf, compositor.Rect.full(cw, ch), 1)
+        flayer.premultiplied = true
+        let sc_time = scene_view_time(setup, scene_id, index, sub_view)
+        let delay_dom = delay_domain_of(domain, d.covered)
+        let delay_gen = if delay_dom == .Covered { pool.cover_delay_gen } else { 0u64 }
+        scene_filters_ctx(mut flayer, scene_id, eff_cid, delay_dom, delay_gen, sc_filters, [cw, ch], sc_time, sub_view, clips.view_of())
+        if !flayer.visible {
+            release_offscreen_slot(mut pool, raw_surf.token)
+            status.incomplete = true
+            if !status.caller_bound {
+                pool.scene_cache.push(OffscreenCachedScene {
+                    key: ckey, surf: .None, incomplete: true, layout_failed: status.layout_failed,
+                })
+            }
+            return (.None, status)
+        }
+        filt_scene.layers.push(flayer)
+        let filt_opt = render_into_offscreen(mut gpu, caps, mut pool, mut filt_scene, cw, ch, fmt, prefer_scene)
+        // `render_into_offscreen` waits on its fence, so `raw_surf` is safe to recycle immediately.
+        release_offscreen_slot(mut pool, raw_surf.token)
+        let .Some(fs) = filt_opt else {
+            status.incomplete = true
+            if !status.caller_bound {
+                pool.scene_cache.push(OffscreenCachedScene {
+                    key: ckey, surf: .None, incomplete: true, layout_failed: status.layout_failed,
+                })
+            }
+            return (.None, status)
+        }
+        final_surf = fs
+    }
+    if !status.caller_bound {
+        pool.scene_cache.push(OffscreenCachedScene {
+            key: ckey, surf: .Some(final_surf.clone()),
+            incomplete: status.incomplete, layout_failed: status.layout_failed,
+        })
+    }
+    (.Some((final_surf, [cw, ch])), status)
+}
+
+priv fn resolve_mask_scene(
+    mut gpu: compositor.Engine,
+    caps: compositor.BackendCaps,
+    mut pool: OffscreenPool,
+    mut lcache: LayoutCache,
+    lctx: LayoutCtx,
+    setup: isocast.proto.Setup,
+    d: Demand,
+    index: u64,
+    view: View,
+    live: Vec<LivePicture>,
+    clips: Vec<Clip>,
+    domain: CacheDomain,
+    scene_id: str,
+    visited_sources: [str],
+    visited_scenes: [ActiveScene],
+    mask_depth: u32,
+    limit: u64,
+) -> (Option<(frame.SurfaceDesc, [u32; 2])>, ResolveStatus) needs { Host, Surfaces, compositor.Compositor, typeset.Typeset } {
+    if scene_id.is_empty() {
+        return (.None, ResolveStatus { incomplete: true })
+    }
+    if mask_depth >= isocast.proto.MAX_MASK_DEPTH ||
+        (visited_scenes.any { s => s.id == scene_id && s.canvas.is_empty() }) {
+        return (.None, ResolveStatus { incomplete: true, caller_bound: true })
+    }
+    let ckey = MaskCacheKey { domain, id: scene_id.clone(), still: view.still }
+    for entry in pool.mask_scene_cache {
+        if entry.key == ckey {
+            let st = ResolveStatus { incomplete: entry.result.is_none(), layout_failed: entry.layout_failed }
+            return (entry.result.clone(), st)
+        }
+    }
+    if pool.renders_done >= pool.render_limit || pool.visits >= MAX_OFFSCREEN_VISITS {
+        return (.None, ResolveStatus { incomplete: true, caller_bound: true })
+    }
+    // Always evaluate mask_scene on the main canvas (matching Rust snapshot.rs / oracle_masks B5)
+    // with a fresh scene_depth = 0 (recursion is bounded by mask_depth, visited_scenes, and budgets).
+    let (raw_res, st) = resolve_scene_surface(
+        mut gpu, caps, mut pool, mut lcache, lctx, setup, d, index, view, live, clips,
+        domain, scene_id, "", .Bgra8, visited_sources, visited_scenes,
+        mask_depth + 1, 0u32, limit,
+    )
+    // Every incomplete mask_scene fails closed (returns .None -> source_mask_missing)
+    // so invert/subtract can never reveal the target through a partial/transparent matte.
+    let res = if st.incomplete { Option<(frame.SurfaceDesc, [u32; 2])>.None } else { raw_res }
+    let out_st = ResolveStatus {
+        incomplete: res.is_none() || st.incomplete,
+        layout_failed: st.layout_failed,
+        caller_bound: st.caller_bound,
+    }
+    if !out_st.caller_bound {
+        pool.mask_scene_cache.push(OffscreenCachedMask {
+            key: ckey, result: res.clone(), layout_failed: out_st.layout_failed,
+        })
+    }
+    (res, out_st)
+}
+
+priv fn source_filters_resolved(
+    mut gpu: compositor.Engine,
+    caps: compositor.BackendCaps,
+    mut pool: OffscreenPool,
+    mut lcache: LayoutCache,
+    lctx: LayoutCtx,
+    setup: isocast.proto.Setup,
+    d: Demand,
+    index: u64,
+    view: View,
+    live: Vec<LivePicture>,
+    clips: Vec<Clip>,
+    domain: CacheDomain,
+    mut layer: compositor.Layer,
+    src: isocast.proto.Source,
+    time: FilterTime,
+    sub_layer: u64,
+    allow_source_mask: bool,
+    visited_sources: [str],
+    visited_scenes: [ActiveScene],
+    mask_depth: u32,
+    mut status: ResolveStatus,
+) needs { Host, Surfaces, compositor.Compositor, typeset.Typeset } {
+    let rows = isocast.proto.items(src.filters)
+    if rows.is_empty() { return }
+    if rows.len() > isocast.proto.MAX_FILTERS_PER_CHAIN {
+        layer.visible = false
+        status.incomplete = true
+        return
+    }
+    let size = picture_size(layer, src)
+    let (ext_base, problem) = filter_policy(rows, too_large(size) || too_large([src.width, src.height]))
+    if problem != 0 {
+        layer.visible = false
+        status.incomplete = true
+        return
+    }
+    let extended = ext_base || !layer.passes.is_empty()
+    if extended { materialize_fast_filters(mut layer, size) }
+    let mask = false
+    let barrier = false
+    let seen_delay_keys: Vec<str> = []
+    let next_sources: Vec<str> = [s.clone() for s in visited_sources]
+    if !(next_sources.any { s => s == src.id }) { next_sources.push(src.id.clone()) }
+    let limit = caps.max_layers.to_u64()
+    let delay_dom = delay_domain_of(domain, d.covered)
+    let delay_gen = if delay_dom == .Covered { pool.cover_delay_gen } else { 0u64 }
+    for raw_idx in 0..rows.len() {
+        let f = rows[raw_idx]
+        if !f.is_object() {
+            layer.visible = false
+            status.incomplete = true
+            return
+        }
+        if !isocast.proto.flag(f, "enabled", true) { continue }
+        let kind = isocast.proto.text(f, "kind", "")
+        let bind_opt: Option<compositor.PassBinding> = .None
+        let pass = match kind {
+            "shape_mask" => shape_pass(f, size, time),
+            "gradient_mask" => gradient_pass(f, size, time),
+            "source_mask" => {
+                // Standalone source previews and ISO files skip source_mask (matching Rust Filters::use_masks).
+                if !allow_source_mask {
+                    continue
+                }
+                let params = parse_source_mask_params(f, time)
+                let ms = isocast.proto.text(f, "mask_source", "")
+                let msc = isocast.proto.text(f, "mask_scene", "")
+                let (resolved, mst) = if ms.is_empty() == msc.is_empty() {
+                    (Option<(frame.SurfaceDesc, [u32; 2])>.None, ResolveStatus { incomplete: true })
+                } else if !ms.is_empty() {
+                    resolve_mask_source(
+                        mut gpu, caps, mut pool, mut lcache, lctx, setup, d, index, view, live, clips,
+                        domain, ms, next_sources.view_of(), visited_scenes, mask_depth,
+                    )
+                } else {
+                    resolve_mask_scene(
+                        mut gpu, caps, mut pool, mut lcache, lctx, setup, d, index, view, live, clips,
+                        domain, msc, next_sources.view_of(), visited_scenes, mask_depth, limit,
+                    )
+                }
+                merge_status(mut status, mst)
+                match resolved {
+                    .Some((msurf, mlogical)) => {
+                        bind_opt = .Some(compositor.PassBinding {
+                            aux_token: msurf.token.bits(),
+                            aux_width: msurf.width,
+                            aux_height: msurf.height,
+                        })
+                        compositor.FilterPass.source_mask(size, mlogical, [msurf.width, msurf.height], params)
+                    },
+                    .None => {
+                        status.incomplete = true
+                        compositor.FilterPass.source_mask_missing(size, params.combine)
+                    },
+                }
+            },
+            "sharpen" => sharpen_pass(f, size),
+            "image_mask" => {
+                let .Some((p, b)) = image_mask_pass(f, size, clips.view_of()) else {
+                    layer.visible = false
+                    status.incomplete = true
+                    return
+                }
+                bind_opt = .Some(b)
+                p
+            },
+            "lut" => {
+                match lut_pass(f, size, clips.view_of()) {
+                    .Some((p, b)) => { bind_opt = .Some(b); p },
+                    .None => { barrier = mask; continue },
+                }
+            },
+            "render_delay" => {
+                match render_delay_pass_key(f, size, .Source, delay_dom, delay_gen, src.id, "",
+                    raw_idx, sub_layer, mut seen_delay_keys, view.still) {
+                    .Some((p, b)) => { bind_opt = .Some(b); p },
+                    .None => { barrier = mask; continue },
+                }
+            },
+            "crop_pad" => crop_pass(f, size),
+            "scaling" => scaling_pass(f, size) ?? continue,
+            "scroll" => compositor.FilterPass.scroll(size, isocast.proto.dimension(f, "width", size[0]),
+                isocast.proto.dimension(f, "height", size[1]),
+                effect_number(f, "horizontal_speed", -10000.0, 10000.0, 0.0).to_f64() * time.shown,
+                effect_number(f, "vertical_speed", -10000.0, 10000.0, 0.0).to_f64() * time.shown,
+                isocast.proto.flag(f, "loop", true)),
+            "color_correction" => {
+                let cc = read_correction(f)
+                if !extended {
+                    layer.correction_first = layer.key is .None
+                    layer.correction = .Some(cc)
+                    continue
+                }
+                compositor.FilterPass.correction(size, cc)
+            },
+            "chroma_key" | "color_key" | "luma_key" => {
+                let key = read_key(f, kind)
+                if !extended { layer.key = .Some(key); continue }
+                compositor.FilterPass.key(size, key)
+            },
+            _ => {
+                barrier = mask
+                continue
+            },
+        }
+        mask = kind == "shape_mask" || kind == "gradient_mask" || kind == "source_mask"
+        let need_barrier = barrier && mask
+        let add_n = if need_barrier { 2u64 } else { 1u64 }
+        if layer.passes.len() + add_n > compositor.MAX_FILTER_PASSES {
+            layer.visible = false
+            status.incomplete = true
+            return
+        }
+        if need_barrier {
+            layer.passes.push(compositor.FilterPass.correction(size, compositor.ColorCorrection {}))
+        }
+        barrier = false
+        size = pass.size()
+        if bind_opt is .Some(b0) {
+            let b = b0
+            b.pass_index = layer.passes.len().to_u32()
+            layer.pass_bindings.push(b)
+        }
+        layer.passes.push(pass)
+    }
+}
+
+priv fn draw_items_resolved(
+    mut gpu: compositor.Engine,
+    caps: compositor.BackendCaps,
+    mut pool: OffscreenPool,
+    mut lcache: LayoutCache,
+    lctx: LayoutCtx,
+    mut scene: compositor.Scene,
+    setup: isocast.proto.Setup,
+    d: Demand,
+    items: Vec<isocast.proto.Item>,
+    canvas: isocast.proto.Canvas,
+    index: u64,
+    live: Vec<LivePicture>,
+    clips: Vec<Clip>,
+    selected: u64,
+    layout_name: str,
+    view: View,
+    domain: CacheDomain,
+    limit: u64,
+    visited_sources: [str],
+    visited_scenes: [ActiveScene],
+    mask_depth: u32,
+    scene_depth: u32,
+    mut status: ResolveStatus,
+) needs { Host, Surfaces, compositor.Compositor, typeset.Typeset } {
+    if canvas.width == 0 || canvas.height == 0 { return }
+    let scale = std.num.min(scene.logical_width.to_f64() / canvas.width.to_f64(), scene.logical_height.to_f64() / canvas.height.to_f64())
+    let dx = (scene.logical_width.to_f64() - scale * canvas.width.to_f64()) / 2.0
+    let dy = (scene.logical_height.to_f64() - scale * canvas.height.to_f64()) / 2.0
+    let scene_fmt = if setup.canvas.bit_depth > 8 && caps.supports_fp16 { frame.PixelFormat.Rgba16Float } else { frame.PixelFormat.Bgra8 }
+    for row in 0..items.len() {
+        let item = items[row]
+        if !item.visible || item.opacity <= 0.0 || item.w <= 0.0 || item.h <= 0.0 { continue }
+        if pool.visits >= MAX_OFFSCREEN_VISITS {
+            status.incomplete = true
+            status.caller_bound = true
+            scene.truncated_layers = scene.truncated_layers.saturating_add(1)
+            break
+        }
+        pool.visits += 1
+        if scene.layers.len() >= limit {
+            status.incomplete = true
+            scene.truncated_layers = scene.truncated_layers.saturating_add(1)
+            break
+        }
+        let ax = item.x + animated(setup, item.animations, "x", index, 0.0)
+        let ay = item.y + animated(setup, item.animations, "y", index, 0.0)
+        let base = compositor.Rect.new((dx + scale * ax).to_f32(), (dy + scale * ay).to_f32(),
+            (scale * item.w).to_f32(), (scale * item.h).to_f32())
+        let spec = item_placement(setup, selected, layout_name, row, items.len(), item)
+        let box = transformed_box(item, base)
+        let transform = item_transform(item)
+        let (angle, flip_x, flip_y) = transform
+        let blend = item_blend(item.blend)
+        if !box.is_finite() || box.width <= 0.0 || box.height <= 0.0 || !item.opacity.is_finite() { continue }
+        if !(box.x.abs() + box.width).is_finite() || !(box.y.abs() + box.height).is_finite() { continue }
+        let opacity = std.num.clamp(item.opacity, 0.0, 1.0).to_f32()
+        let radius = if item.corner_radius.is_finite() {
+            std.num.clamp((box.width.to_f64() / item.w) * item.corner_radius, 0.0, 65536.0).to_f32()
+        } else { 0.0f32 }
+
+        if !item.scene.is_empty() {
+            let start = scene.layers.len()
+            let (child_opt, child_st) = resolve_scene_surface(
+                mut gpu, caps, mut pool, mut lcache, lctx, setup, d, index, view, live, clips,
+                domain, item.scene, layout_name, scene_fmt, visited_sources,
+                visited_scenes, mask_depth, scene_depth, limit,
+            )
+            merge_status(mut status, child_st)
+            if child_opt is .Some((surf, nat_size)) {
+                let id = scene.layers.len() + 1
+                let layer = compositor.Layer.surface(id, surf, box, id.to_i32())
+                layer.premultiplied = true
+                layer.opacity = opacity
+                layer.corner_radius = radius
+                scene.layers.push(layer)
+                let dummy = isocast.proto.Source {
+                    id: item.scene.clone(), name: "", kind: "scene", device: "",
+                    width: nat_size[0], height: nat_size[1], fps: setup.canvas.fps,
+                    gain_db: 0.0, muted: false, pan: 0.0, mono: false,
+                    tracks: .Null, vod: false, iso: false, hidden_apps: .Null,
+                }
+                let final_box = box
+                if spec.native {
+                    let natural = item.clone()
+                    final_box = native_box(mut natural, base, nat_size)
+                    if !final_box.is_finite() || final_box.width <= 0.0 || final_box.height <= 0.0 {
+                        scene.layers[start].visible = false
+                    } else {
+                        scene.layers[start].dst_rect = final_box
+                        fit_picture(mut scene.layers[start], natural, dummy, spec.align)
+                        style_picture(mut scene.layers[start], natural, final_box)
+                    }
+                } else {
+                    fit_picture(mut scene.layers[start], item, dummy, spec.align)
+                    style_picture(mut scene.layers[start], item, final_box)
+                }
+                scene.layers[start].blend = blend
+                place_part(mut scene.layers[start], final_box, angle, flip_x, flip_y)
+            } else {
+                status.incomplete = true
+                if scene.layers.len() < limit && (!item.background.is_empty() || isocast.proto.get(item.style, "border").is_object()) {
+                    let layer = compositor.Layer.solid(start + 1, compositor.Rgba.transparent(), box, (start + 1).to_i32())
+                    layer.opacity = opacity
+                    layer.corner_radius = radius
+                    layer.blend = blend
+                    style_picture(mut layer, item, box)
+                    place_part(mut layer, box, angle, flip_x, flip_y)
+                    if layer.border is .Some(_) || layer.background is .Some(_) { scene.layers.push(layer) }
+                }
+            }
+        } else {
+            let start = scene.layers.len()
+            if !item.source.is_empty() {
+                if (setup.sources.find_index { s => s.id == item.source }) is .Some(at) {
+                    let src = setup.sources[at]
+                    raw_layer_ctx(mut scene, setup, src, box, index, view.pattern_slot, opacity, radius, live, clips)
+                    if scene.layers.len() > start {
+                        let stime = view_time(setup, src.id, index, view, live)
+                        if src.filters.is_array() {
+                            for i in start..scene.layers.len() {
+                                source_filters_resolved(
+                                    mut gpu, caps, mut pool, mut lcache, lctx, setup, d, index, view, live, clips,
+                                    domain, mut scene.layers[i], src, stime, i - start, true,
+                                    visited_sources, visited_scenes, mask_depth, mut status,
+                                )
+                            }
+                        }
+                        let final_box = box
+                        if spec.native {
+                            let natural = item.clone()
+                            final_box = native_box(mut natural, base, picture_size(scene.layers[start], src))
+                            if !final_box.is_finite() || final_box.width <= 0.0 || final_box.height <= 0.0 {
+                                for i in start..scene.layers.len() { scene.layers[i].visible = false }
+                            } else {
+                                for i in start..scene.layers.len() {
+                                    scene.layers[i].dst_rect = final_box
+                                    fit_picture(mut scene.layers[i], natural, src, spec.align)
+                                    style_picture(mut scene.layers[i], natural, final_box)
+                                }
+                            }
+                        } else {
+                            for i in start..scene.layers.len() {
+                                fit_picture(mut scene.layers[i], item, src, spec.align)
+                                style_picture(mut scene.layers[i], item, final_box)
+                            }
+                        }
+                        for i in start..scene.layers.len() {
+                            scene.layers[i].blend = blend
+                            place_part(mut scene.layers[i], final_box, angle, flip_x, flip_y)
+                        }
+                    } else {
+                        let is_sound_only = src.kind == "media" && (clips.any { c => c.id == src.id && c.sound_only })
+                        if !isocast.control.audio_only(src.kind) && !is_sound_only && source_enabled(setup, src.id) {
+                            status.incomplete = true
+                        }
+                    }
+                } else {
+                    status.incomplete = true
+                }
+            } else if !item.text_key.is_empty() {
+                add_text_content_layer(mut scene, item, base, box, opacity, radius, transform, blend, spec, clips, limit)
+                if scene.layers.len() == start {
+                    status.incomplete = true
+                }
+            }
+            if scene.layers.len() == start && scene.layers.len() < limit && (!item.background.is_empty() || isocast.proto.get(item.style, "border").is_object()) {
+                let layer = compositor.Layer.solid(start + 1, compositor.Rgba.transparent(), box, (start + 1).to_i32())
+                layer.opacity = opacity
+                layer.corner_radius = radius
+                layer.blend = blend
+                style_picture(mut layer, item, box)
+                place_part(mut layer, box, angle, flip_x, flip_y)
+                if layer.border is .Some(_) || layer.background is .Some(_) { scene.layers.push(layer) }
+            }
+        }
+    }
+}
+
+/// GPU-backed scene composer handling Cover isolation, restricted snapshots,
+/// text sources and inline text, multi-level scene nesting, CSS layout in nested
+/// scenes and extra canvases, full `source_mask` on any subject, and `scenes[].filters`.
+priv fn compose_resolved(
+    mut gpu: compositor.Engine,
+    caps: compositor.BackendCaps,
+    mut pool: OffscreenPool,
+    mut lcache: LayoutCache,
+    lctx: LayoutCtx,
+    setup: isocast.proto.Setup,
+    d: Demand,
+    index: u64,
+    view: View,
+    live: Vec<LivePicture>,
+    clips: Vec<Clip>,
+    overlay: Option<frame.SurfaceDesc>,
+    mut screen: StandIn,
+    decor: ScreenDecor,
+    use_active_motion: bool,
+    domain: CacheDomain,
+    limit: u64,
+) -> compositor.Scene needs { Host, Surfaces, compositor.Compositor, typeset.Typeset } {
+    // Give each top-level output its own bounded CPU visit budget.
+    pool.visits = 0
+    if d.covered {
+        let black = compositor.Scene.new(view.width, view.height, d.epoch)
+        black.time_ns = view.time_ns
+        let media = isocast.proto.cover_media(setup) ?? return black
+        let safe: Vec<Clip> = []
+        for id in media {
+            let i = clips.find_index { clip => clip.id == id && !clip.chat } ?? return black
+            if clips[i].sound_only { continue }
+            if clips[i].holding_old { return black }
+            if !(clips[i].frame is .Some(surface) && surface.epoch == d.epoch) { return black }
+            safe.push(clips[i].clone())
+        }
+        let (cov_ids, cov_scenes) = cover_reachable_ids(setup)
+        for c in clips {
+            if c.filter_asset is .Some(fa) && cover_filter_allowed_all(setup, cov_ids, cov_scenes, fa) {
+                safe.push(c.clone())
+            }
+        }
+        if !cover_safe_text_clips(setup, clips, d.epoch, mut safe) { return black }
+        let cov_dom = cover_cache_domain(domain)
+        let cov_lctx = LayoutCtx {
+            values: .Null,
+            file_texts: lctx.file_texts.clone(),
+            file_ver: lctx.file_ver,
+            domain: cov_dom,
+            pre_solved: true,
+            sized_top: false,
+        }
+        return compose_resolved_body(mut gpu, caps, mut pool, mut lcache, cov_lctx, setup, d, index, view,
+            [], safe, .None, mut screen, decor, false, cov_dom, limit)
+    }
+    compose_resolved_body(mut gpu, caps, mut pool, mut lcache, lctx, setup, d, index, view,
+        live, clips, overlay, mut screen, decor, use_active_motion, domain, limit)
+}
+
+priv fn compose_resolved_body(
+    mut gpu: compositor.Engine,
+    caps: compositor.BackendCaps,
+    mut pool: OffscreenPool,
+    mut lcache: LayoutCache,
+    lctx: LayoutCtx,
+    setup: isocast.proto.Setup,
+    d: Demand,
+    index: u64,
+    view: View,
+    eff_live: Vec<LivePicture>,
+    eff_clips: Vec<Clip>,
+    overlay: Option<frame.SurfaceDesc>,
+    mut screen: StandIn,
+    decor: ScreenDecor,
+    use_active_motion: bool,
+    domain: CacheDomain,
+    limit: u64,
+) -> compositor.Scene needs { Host, Surfaces, compositor.Compositor, typeset.Typeset } {
+    let selected = if view.canvas == "vertical" { d.vertical } else { d.scene }
+    let iso = view.source
+    let scene = compositor.Scene.new(view.width, view.height, d.epoch)
+    scene.time_ns = view.time_ns
+    if d.covered {
+        let safe_name = isocast.proto.text(setup.cover, "scene", "")
+        if safe_name.is_empty() || !iso.is_empty() { return scene }
+        selected = setup.scenes.find_index { row => row.id == safe_name } ?? return scene
+    }
+
+    if !iso.is_empty() {
+        for src in setup.sources {
+            if src.id == iso {
+                let rect = compositor.Rect.full(view.width, view.height)
+                let still = view.filtered.is_none() && !d.running && !d.record && index == 0
+                let iso_filtered = isocast.proto.flag(setup.recording.iso, "filtered", false)
+                raw_layer_ctx(mut scene, setup, src, rect, index, view.pattern_slot, 1.0, 0.0, eff_live, eff_clips)
+                if still || (view.filtered ?? iso_filtered) {
+                    let sview = view.clone()
+                    if still { sview.still = true }
+                    let time = view_time(setup, src.id, index, sview, eff_live)
+                    let iso_st = ResolveStatus {}
+                    for li in 0..scene.layers.len() {
+                        // Standalone source ISOs and previews skip source_mask (matching Rust).
+                        source_filters_resolved(
+                            mut gpu, caps, mut pool, mut lcache, lctx, setup, d, index, sview,
+                            eff_live, eff_clips, domain, mut scene.layers[li], src, time, li, false,
+                            [], [], 0, mut iso_st,
+                        )
+                    }
+                }
+            }
+        }
+        if !(decor is .None) {
+            screens(mut screen, mut scene, d, setup, view, false)
+        }
+        if !view.still { scene.active_delays = .Some(active_delay_ids_for(setup, scene, pool.covered || d.covered, pool.cover_delay_gen)) }
+        return scene
+    }
+
+    if selected >= setup.scenes.len() { return scene }
+    let sc = setup.scenes[selected]
+    let sc_filters = sc.filters
+    let has_sc_filters = has_enabled_scene_filters(sc_filters)
+
+    let target_canvas = setup.canvas.clone()
+    let layout_name = ""
+    let has_root_extra = false
+    if !view.canvas.is_empty() {
+        target_canvas.id = view.canvas.clone()
+        target_canvas.width = view.width
+        target_canvas.height = view.height
+        for c in setup.canvases { if c.id == view.canvas { target_canvas = c.clone(); break } }
+        has_root_extra = extra_layout_raw(setup, selected, view.canvas).is_some()
+        let raw_uses_css = !has_root_extra && raw_scene_uses_layout(setup, selected)
+        if has_root_extra || raw_uses_css {
+            layout_name = view.canvas.clone()
+        } else {
+            target_canvas = setup.canvas.clone()
+        }
+    }
+
+    // When scene filters are active, compose onto a transparent canvas at the
+    // canvas's logical size first, then apply the scene's filter chain over black.
+    let render_w = if has_sc_filters {
+        if view.canvas.is_empty() { setup.canvas.width } else {
+            let cw = view.width
+            for c in setup.canvases { if c.id == view.canvas { cw = c.width; break } }
+            cw
+        }
+    } else { view.width }
+    let render_h = if has_sc_filters {
+        if view.canvas.is_empty() { setup.canvas.height } else {
+            let ch = view.height
+            for c in setup.canvases { if c.id == view.canvas { ch = c.height; break } }
+            ch
+        }
+    } else { view.height }
+
+    let scene_fmt = if setup.canvas.bit_depth > 8 && caps.supports_fp16 { frame.PixelFormat.Rgba16Float } else { frame.PixelFormat.Bgra8 }
+    let draw_view = View { width: render_w, height: render_h, ..view.clone() }
+    let can_cache_raw = has_sc_filters && overlay.is_none() && screen.screens.is_empty() && !use_active_motion
+    let raw_key = SceneCacheKey {
+        domain, scene_id: sc.id.clone(), canvas_id: view.canvas.clone(),
+        w: render_w, h: render_h, fmt: scene_fmt, still: view.still,
+    }
+    if can_cache_raw {
+        for entry in pool.raw_scene_cache {
+            if entry.key == raw_key {
+                let out = compositor.Scene.new(render_w, render_h, d.epoch)
+                out.time_ns = view.time_ns
+                if d.covered && entry.layout_failed { return scene }
+                let .Some(cached_surf) = entry.surf else { return out }
+                let flayer = compositor.Layer.surface(1, cached_surf.clone(), compositor.Rect.full(render_w, render_h), 1)
+                flayer.premultiplied = true
+                let sc_time = scene_view_time(setup, sc.id, index, draw_view)
+                let delay_dom = delay_domain_of(domain, d.covered)
+                scene_filters_ctx(mut flayer, sc.id, view.canvas, delay_dom, if delay_dom == .Covered { pool.cover_delay_gen } else { 0u64 }, sc_filters, [render_w, render_h], sc_time, draw_view, eff_clips.view_of())
+                if flayer.visible { out.layers.push(flayer) }
+                if !view.still { out.active_delays = .Some(active_delay_ids_for(setup, out, pool.covered || d.covered, pool.cover_delay_gen)) }
+                return out
+            }
+        }
+    }
+
+    let work = compositor.Scene.new(render_w, render_h, d.epoch)
+    work.time_ns = view.time_ns
+    if has_sc_filters { work.background = compositor.Rgba.transparent() }
+
+    let (items, ok) = if use_active_motion && layout_name.is_empty() && view.canvas.is_empty() && !d.covered && !lctx.pre_solved && selected == d.scene {
+        (setup.scenes[selected].items.clone(), true)
+    } else {
+        cached_scene_items(mut lcache, lctx, setup, d, selected, layout_name, target_canvas, use_active_motion, false)
+    }
+    if !ok && d.covered { return scene }
+    let root_scenes: Vec<ActiveScene> = [ActiveScene {
+        id: sc.id.clone(),
+        canvas: if has_root_extra { view.canvas.clone() } else { "" },
+    }]
+    let status = ResolveStatus { incomplete: !ok, layout_failed: !ok }
+    draw_items_resolved(
+        mut gpu, caps, mut pool, mut lcache, lctx, mut work, setup, d, items, target_canvas,
+        index, eff_live, eff_clips, selected, layout_name, draw_view, domain, limit,
+        [], root_scenes.view_of(), 0, 0, mut status,
+    )
+    // Any nested extra-canvas CSS layout failure under Cover fails closed to full black.
+    if d.covered && status.layout_failed {
+        if can_cache_raw && !status.caller_bound {
+            pool.raw_scene_cache.push(OffscreenCachedScene {
+                key: raw_key, surf: .None, incomplete: true, layout_failed: true,
+            })
+        }
+        return scene
+    }
+    if work.truncated_layers > 0 { work.layers.clear() }
+
+    if !d.covered && overlay is .Some(tsurf) && view.canvas.is_empty() {
+        let tid = work.layers.len() + 1
+        let trect = compositor.Rect.new(0.0, 0.0, tsurf.width.to_f32(), tsurf.height.to_f32())
+        work.layers.push(compositor.Layer.surface(tid, tsurf, trect, tid.to_i32()))
+    }
+    if !(decor is .None) {
+        let sview = View { width: render_w, height: render_h, canvas: view.canvas.clone() }
+        let report = (decor is .Report) && view.canvas.is_empty()
+        if !d.covered && !screen.screens.is_empty() && !view.canvas.is_empty() &&
+            extra_layout_raw(setup, selected, view.canvas) is .Some(lay) {
+            display_items(mut screen, mut work, d, setup, isocast.proto.get(lay, "items"),
+                compositor.Rect.full(render_w, render_h), 1.0, 1.0, "", 0, report)
+        } else {
+            screens(mut screen, mut work, d, setup, sview, report)
+        }
+    }
+
+    if !has_sc_filters {
+        if !view.still { work.active_delays = .Some(active_delay_ids_for(setup, work, pool.covered || d.covered, pool.cover_delay_gen)) }
+        return work
+    }
+
+    let out = compositor.Scene.new(render_w, render_h, d.epoch)
+    out.time_ns = view.time_ns
+    if render_w == 0 || render_h == 0 || too_large([render_w, render_h]) {
+        return out
+    }
+    let prefer_scene = render_w == setup.canvas.width && render_h == setup.canvas.height && view.canvas.is_empty()
+    let .Some(composed_surf) = render_into_offscreen(mut gpu, caps, mut pool, mut work, render_w, render_h, scene_fmt, prefer_scene) else {
+        if can_cache_raw && !status.caller_bound {
+            pool.raw_scene_cache.push(OffscreenCachedScene {
+                key: raw_key, surf: .None, incomplete: true, layout_failed: status.layout_failed,
+            })
+        }
+        return out
+    }
+    if can_cache_raw && !status.caller_bound {
+        pool.raw_scene_cache.push(OffscreenCachedScene {
+            key: raw_key, surf: .Some(composed_surf.clone()),
+            incomplete: status.incomplete, layout_failed: status.layout_failed,
+        })
+    }
+    let flayer = compositor.Layer.surface(1, composed_surf, compositor.Rect.full(render_w, render_h), 1)
+    flayer.premultiplied = true
+    let sc_time = scene_view_time(setup, sc.id, index, draw_view)
+    let delay_dom = delay_domain_of(domain, d.covered)
+    scene_filters_ctx(mut flayer, sc.id, view.canvas, delay_dom, if delay_dom == .Covered { pool.cover_delay_gen } else { 0u64 }, sc_filters, [render_w, render_h], sc_time, draw_view, eff_clips.view_of())
+    if flayer.visible { out.layers.push(flayer) }
+    if !view.still { out.active_delays = .Some(active_delay_ids_for(setup, out, pool.covered || d.covered, pool.cover_delay_gen)) }
+    out
+}
+
+@derive(Copy)
+priv struct MockOffBank {
+    bank: u16,
+    slots: u16,
+    w: u32,
+    h: u32,
+    fmt: frame.PixelFormat,
+}
+
+priv struct MockOffState {
+    banks: Vec<MockOffBank> = [],
+    active: Vec<(u16, u16)> = [],
+    peak_bytes: u64 = 0,
+    peak_banks: u64 = 0,
+    fail_activate_bank: Option<u16> = .None,
+}
+
+priv layer MockOffSurfaces(st: std.sync.Shared<std.sync.Mutex<MockOffState>>): Surfaces {
+    fn open_gpu(_cache: str, _shader: str) -> compositor.Engine fails { Fault } { fail fault("unused") }
+    fn alloc_bank(bank: u16, slots: u16, w: u32, h: u32, fmt: frame.PixelFormat, _color: frame.ColorInfo) fails { SurfaceError } {
+        let dup = st.with_mutex { mut s =>
+            if (s.banks.any { b => b.bank == bank }) { return true }
+            s.banks.push(MockOffBank { bank, slots, w, h, fmt })
+            let bytes = 0u64
+            for b in s.banks { bytes = bytes.saturating_add(offscreen_slot_bytes(b.w, b.h, b.fmt).saturating_mul(b.slots.to_u64())) }
+            if bytes > s.peak_bytes { s.peak_bytes = bytes }
+            if s.banks.len() > s.peak_banks { s.peak_banks = s.banks.len() }
+            false
+        }
+        if dup { fail .Unavailable }
+    }
+    fn free_bank(bank: u16) fails { SurfaceError } {
+        st.with_mutex { mut s =>
+            s.banks.retain { b => b.bank != bank }
+            s.active.retain { p => p.0 != bank }
+        }
+    }
+    fn activate(token: frame.Token) fails { SurfaceError } {
+        let key = (token.bank(), token.slot())
+        let bad = st.with_mutex { mut s =>
+            if s.fail_activate_bank == .Some(key.0) { return true }
+            let .Some(bi) = (s.banks.find_index { b => b.bank == key.0 }) else { return true }
+            if key.1 >= s.banks[bi].slots { return true }
+            if s.active.contains(key) { return true }
+            s.active.push(key)
+            false
+        }
+        if bad { fail .Unavailable }
+    }
+    fn deactivate(token: frame.Token) fails { SurfaceError } {
+        let key = (token.bank(), token.slot())
+        st.with_mutex { mut s => s.active.retain { p => p != key } }
+    }
+    fn alias_external(_dst: frame.Token, _src: frame.Token) fails { SurfaceError } {}
+    fn unbind(_token: frame.Token) fails { SurfaceError } {}
+    fn stride(_token: frame.Token, _plane: u32) -> u32 fails { SurfaceError } { 0 }
+    fn read_plane(_token: frame.Token, _plane: u32, mut _dst: [u8]) fails { SurfaceError } {}
+    fn write_plane(_token: frame.Token, _plane: u32, _src: [u8], _stride: u32) fails { SurfaceError } {}
+    fn ring_offer(_index: u32, _pid: u64, _ticket: [u8], _bank: u16, _slots: u16) fails { Fault } {}
+    fn stats(_gpu: compositor.Engine) -> GpuStats fails { compositor.Error } { fail .Disabled }
+}
+
+test "compose_resolved applies scenes[].filters, nesting, full source_mask, text, Cover and restricted snapshot isolation" {
+    let mock = std.sync.Shared.new_mutex(MockOffState {})
+    defer std.sync.Shared.release_mutex(move mock)
+    let sim = compositor.SimOptions.default()
+    let caps = sim.caps
+    provide { Host.Disabled, MockOffSurfaces(mock), compositor.Compositor.Sim(sim), typeset.Typeset.Sim } {
+        let gpu = compositor.Compositor.open(compositor.Config.default())?
+        defer compositor.Compositor.close(move gpu)
+        let off = offscreen_pool_new(ENGINE_OFFSCREEN_BASE, ENGINE_MAX_MASK_BANKS, ENGINE_MAX_OFFSCREEN_BYTES)
+        defer release_offscreen_pool(mut off, mut gpu)
+        let lcache = LayoutCache {}
+        let screen = StandIn {}
+
+        let setup = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":320,"height":180,"fps":30},
+            "vertical":{"width":180,"height":320,"fps":30},
+            "sources":[
+                {"id":"red","kind":"color","color":"#ff0000","width":320,"height":180},
+                {"id":"green","kind":"color","color":"#00ff00","width":320,"height":180},
+                {"id":"bars","kind":"test_pattern","width":320,"height":180,"fps":30},
+                {"id":"sec_txt","kind":"text","text":"SECRET","size":32,"color":"#ffffff","width":120,"height":40},
+                {"id":"masked","kind":"test_pattern","width":320,"height":180,"fps":30,"filters":[
+                    {"kind":"source_mask","id":"m1","mask_source":"red","channel":"red","threshold":0.5,"softness":0.0},
+                    {"kind":"source_mask","id":"m2","mask_source":"green","channel":"green","combine":"add"}
+                ]},
+                {"id":"missing-mask","kind":"test_pattern","width":320,"height":180,"fps":30,"filters":[
+                    {"kind":"source_mask","mask_source":"gone","invert":true}
+                ]},
+                {"id":"gone","kind":"image","path":"/no/such/file.png"}
+            ],
+            "scenes":[
+                {"id":"leaf","layout":{"display":"flex","direction":"row","gap":10},"items":[
+                    {"source":"red","layout":{"flex_grow":1,"height":"100%"}},
+                    {"source":"green","layout":{"flex_grow":1,"height":"100%"}}
+                ],"filters":[{"kind":"color_correction","brightness":0.1},{"kind":"shape_mask","shape":"circle"}]},
+                {"id":"mid","items":[{"scene":"leaf"}]},
+                {"id":"top","items":[{"scene":"mid"}],"filters":[{"kind":"sharpen","sharpness":0.2}]},
+                {"id":"sm-scene","items":[{"source":"masked"},{"source":"missing-mask"}]},
+                {"id":"vert-css","items":[{"source":"red"}],"vertical":{
+                    "layout":{"display":"flex","direction":"column","gap":20},
+                    "items":[
+                        {"source":"red","layout":{"flex_grow":1,"width":"100%"}},
+                        {"source":"green","layout":{"flex_grow":1,"width":"100%"}}
+                    ]
+                }},
+                {"id":"text-child","items":[
+                    {"source":"sec_txt","rect":{"x":10,"y":10,"width":120,"height":40}},
+                    {"id":"in1","content":{"kind":"text","text":"INLINE","size":24,"color":"#00ff00"},"rect":{"x":10,"y":60,"width":120,"height":40}}
+                ]},
+                {"id":"text-parent","items":[{"scene":"text-child"}]}
+            ],
+            "cover":{"scene":"leaf"}
+        }"##)?
+
+        // 1. Top-level & nested scenes[].filters + multi-level nesting (top -> mid -> leaf).
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        let d_top = Demand { scene: 2, epoch: 1 }
+        let s_top = compose_resolved(mut gpu, caps, mut off, mut lcache, LayoutCtx {}, setup, d_top, 0,
+            View { width: 320, height: 180 }, [], [], .None, mut screen, .None, false, .Live, 64)
+        assert s_top.layers.len() == 1 && s_top.layers[0].premultiplied && s_top.layers[0].passes.len() == 1
+        assert s_top.layers[0].passes[0].head[0] == 9.0 && off.renders_done >= 4
+        // Second tick consolidates same-shape spill banks back into a single scene bank.
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        let _ = compose_resolved(mut gpu, caps, mut off, mut lcache, LayoutCtx {}, setup, d_top, 1,
+            View { width: 320, height: 180 }, [], [], .None, mut screen, .None, false, .Live, 64)
+        assert off.mask_buckets.is_empty() && off.scene_bucket.allocated && off.scene_bucket.cap <= 4
+
+        // 2. Full source_mask on test_pattern (non-solid!) with multiple masks + fail-closed missing mask.
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        let d_sm = Demand { scene: 3, epoch: 1 }
+        let s_sm = compose_resolved(mut gpu, caps, mut off, mut lcache, LayoutCtx {}, setup, d_sm, 0,
+            View { width: 320, height: 180 }, [], [], .None, mut screen, .None, false, .Live, 64)
+        assert s_sm.layers.len() == 2
+        assert s_sm.layers[0].passes.len() == 2 && s_sm.layers[0].passes[0].head[0] == 15.0 && s_sm.layers[0].passes[0].c[2] == 0.0
+        assert s_sm.layers[0].passes[1].head[0] == 15.0 && s_sm.layers[0].passes[1].head[3] == 1.0 && s_sm.layers[0].pass_bindings.len() == 2
+        assert s_sm.layers[1].passes.len() == 1 && s_sm.layers[1].passes[0].head[0] == 15.0 && s_sm.layers[1].passes[0].c[2] == 1.0
+
+        // 3. CSS layout on extra canvas (vertical 180x320, column gap 20 -> two 180x150 items at y=0 and y=170).
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        let d_vc = Demand { scene: 4, vertical: 4, epoch: 1 }
+        let s_vc = compose_resolved(mut gpu, caps, mut off, mut lcache, LayoutCtx {}, setup, d_vc, 0,
+            View { width: 180, height: 320, canvas: "vertical" }, [], [], .None, mut screen, .None, false, .Live, 64)
+        assert s_vc.layers.len() == 2
+        assert (s_vc.layers[0].dst_rect.y - 0.0).abs() < 0.5 && (s_vc.layers[0].dst_rect.height - 150.0).abs() < 0.5
+        assert (s_vc.layers[1].dst_rect.y - 170.0).abs() < 0.5 && (s_vc.layers[1].dst_rect.height - 150.0).abs() < 0.5
+
+        // 4. Nested scene with text source + inline text: restricted snapshot (.Snapshot(7))
+        //    never reuses the unfiltered live offscreen cached surface from the same tick.
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        let in_key = isocast.proto.text_content_key(
+            isocast.proto.parse_json(r##"{"kind":"text","text":"INLINE","size":24,"color":"#00ff00"}"##)?, 0, 0)
+        let rgb = frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() }
+        let txt_sd = frame.SurfaceDesc {
+            width: 120, height: 40, format: .Bgra8, color: rgb,
+            token: frame.Token.new(TEXT_BANK_ID, 0, 1), pts: 0, duration: 1, epoch: 1,
+            flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false },
+        }
+        let in_sd = frame.SurfaceDesc {
+            width: 120, height: 40, format: .Bgra8, color: rgb,
+            token: frame.Token.new(TEXT_BANK_ID, 1, 1), pts: 0, duration: 1, epoch: 1,
+            flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false },
+        }
+        let full_clips: Vec<Clip> = [
+            Clip { text_layer: true, id: "sec_txt", restart: false, audio: false, sound_only: false, frame: .Some(txt_sd) },
+            Clip { text_layer: true, id: in_key.clone(), restart: false, audio: false, sound_only: false, frame: .Some(in_sd.clone()) },
+        ]
+        let d_tp = Demand { scene: 6, epoch: 1 }
+        let s_live = compose_resolved(mut gpu, caps, mut off, mut lcache, LayoutCtx { domain: .Live }, setup, d_tp, 0,
+            View { width: 320, height: 180 }, [], full_clips, .None, mut screen, .None, false, .Live, 64)
+        let renders_after_live = off.renders_done
+        let restricted_clips: Vec<Clip> = [
+            Clip { text_layer: true, id: in_key, restart: false, audio: false, sound_only: false, frame: .Some(in_sd) },
+        ]
+        let s_plug = compose_resolved(mut gpu, caps, mut off, mut lcache, LayoutCtx { domain: .Snapshot(7) }, setup, d_tp, 0,
+            View { width: 320, height: 180 }, [], restricted_clips, .None, mut screen, .None, false, .Snapshot(7), 64)
+        assert s_live.layers.len() == 1 && s_plug.layers.len() == 1 && off.renders_done > renders_after_live
+        assert s_live.layers[0].content is .Surface(ls) && s_plug.layers[0].content is .Surface(ps) && ls.token != ps.token
+
+        // 5. Cover epoch transition wipes offscreen banks, respects solve_cover_setup, and fails closed on missing/held Cover text.
+        offscreen_begin_tick(mut off, mut gpu, 2, true)
+        assert !off.scene_bucket.allocated && off.mask_buckets.is_empty()
+        let (cov_solved, cov_ok, _) = solve_cover_setup(setup)
+        assert cov_ok
+        let d_cov = Demand { scene: 3, epoch: 2, covered: true }
+        let s_cov = compose_resolved(mut gpu, caps, mut off, mut lcache, LayoutCtx {}, cov_solved, d_cov, 0,
+            View { width: 320, height: 180 }, [], [], .None, mut screen, .None, false, .Live, 64)
+        assert s_cov.layers.len() == 1 && s_cov.layers[0].premultiplied && s_cov.layers[0].passes.len() == 2
+
+        let cov_text_setup = setup.clone()
+        cov_text_setup.cover = isocast.proto.parse_json(r#"{"scene":"text-parent"}"#)?
+        cov_text_setup.raw = assigned(cov_text_setup.raw, "cover", cov_text_setup.cover)
+        let (ct_solved, ct_ok, _) = solve_cover_setup(cov_text_setup)
+        assert ct_ok
+        let held_clip = Clip { text_layer: true, holding_old: true, id: "sec_txt", restart: false, audio: false, sound_only: false,
+            frame: .Some(frame.SurfaceDesc { width: 120, height: 40, format: .Bgra8, color: rgb,
+                token: frame.Token.new(TEXT_BANK_ID, 0, 2), pts: 0, duration: 1, epoch: 2,
+                flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } }) }
+        let s_cov_held = compose_resolved(mut gpu, caps, mut off, mut lcache, LayoutCtx {}, ct_solved, d_cov, 0,
+            View { width: 320, height: 180 }, [], [held_clip], .None, mut screen, .None, false, .Live, 64)
+        assert s_cov_held.layers.is_empty()
+    }
+}
+
+test "p60 r3: structured keys, no passthrough, fail-closed masks, byte budget, DAG bounds, ISO skip and mixed-fps pattern" {
+    let mock = std.sync.Shared.new_mutex(MockOffState {})
+    defer std.sync.Shared.release_mutex(move mock)
+    let sim = compositor.SimOptions.default()
+    let caps = sim.caps
+    provide { Host.Disabled, MockOffSurfaces(mock), compositor.Compositor.Sim(sim), typeset.Typeset.Sim } {
+        let gpu = compositor.Compositor.open(compositor.Config.default())?
+        defer compositor.Compositor.close(move gpu)
+        let screen = StandIn {}
+        let rgb = frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() }
+
+        // S1: unfiltered full-canvas straight-alpha RGB text surface never takes Passthrough in render_into_offscreen.
+        let off = offscreen_pool_new(ENGINE_OFFSCREEN_BASE, ENGINE_MAX_MASK_BANKS, ENGINE_MAX_OFFSCREEN_BYTES)
+        defer release_offscreen_pool(mut off, mut gpu)
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        let t_scene = compositor.Scene.new(220, 80, 1)
+        t_scene.background = compositor.Rgba.transparent()
+        let t_sd = frame.SurfaceDesc {
+            width: 220, height: 80, format: .Bgra8, color: rgb,
+            token: frame.Token.new(TEXT_BANK_ID, 0, 1), pts: 0, duration: 1, epoch: 1,
+            flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false },
+        }
+        t_scene.layers.push(compositor.Layer.surface(1, t_sd, compositor.Rect.full(220, 80), 1))
+        let rendered_t = render_into_offscreen(mut gpu, caps, mut off, mut t_scene, 220, 80, .Bgra8, false)
+        assert rendered_t is .Some(rt) && rt.token.bank() != TEXT_BANK_ID
+
+        // S2: structured DelayKey separates Source("scene:safe") vs Scene("safe"), domains, and canvases.
+        let k_src_priv = delay_key_id(DelayKey { kind: .Source, domain: .Private, owner_id: "scene:safe", canvas_id: "", filter_key: "render_delay", sub_layer: 0 })
+        let k_src_live = delay_key_id(DelayKey { kind: .Source, domain: .Live, owner_id: "scene:safe", canvas_id: "", filter_key: "render_delay", sub_layer: 0 })
+        let k_sc_cov = delay_key_id(DelayKey { kind: .Scene, domain: .Covered, owner_id: "safe", canvas_id: "", filter_key: "render_delay", sub_layer: 0 })
+        let k_sc_cov_v = delay_key_id(DelayKey { kind: .Scene, domain: .Covered, owner_id: "safe", canvas_id: "vertical", filter_key: "render_delay", sub_layer: 0 })
+        let k_sc_live = delay_key_id(DelayKey { kind: .Scene, domain: .Live, owner_id: "safe", canvas_id: "", filter_key: "render_delay", sub_layer: 0 })
+        assert (k_src_priv >> 60) != (k_sc_cov >> 60) && (k_src_live >> 60) != (k_sc_live >> 60)
+        assert (k_sc_cov >> 60) != (k_sc_live >> 60) && k_sc_cov != k_sc_cov_v
+        assert k_src_priv != k_src_live && k_src_priv != 0
+        let k_sc_cov_g1 = delay_key_id(DelayKey { kind: .Scene, domain: .Covered, owner_id: "safe", canvas_id: "", filter_key: "render_delay", sub_layer: 0, generation: 1 })
+        assert k_sc_cov_g1 != k_sc_cov
+
+        // S3: "snap:7:foo" in Live never collides with "foo" in Snapshot(7); 10-bit Rgba16Float never collides with Bgra8 mask_scene.
+        let s3_setup = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":64,"height":64,"fps":30,"bit_depth":10},
+            "sources":[
+                {"id":"red","kind":"color","color":"#ff0000","width":64,"height":64},
+                {"id":"blue","kind":"color","color":"#0000ff","width":64,"height":64},
+                {"id":"m","kind":"color","color":"#ffffff","width":64,"height":64,"filters":[{"kind":"source_mask","mask_scene":"shared"}]}
+            ],
+            "scenes":[
+                {"id":"snap:7:foo","items":[{"source":"red"}]},
+                {"id":"foo","items":[{"source":"blue"}]},
+                {"id":"live-wrap","items":[{"scene":"snap:7:foo"}]},
+                {"id":"snap-wrap","items":[{"scene":"foo"}]},
+                {"id":"shared","items":[{"source":"red"}]},
+                {"id":"tenbit","items":[{"scene":"shared"},{"source":"m"}]}
+            ]
+        }"##)?
+        let lc3 = LayoutCache {}
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        let r_live = compose_resolved(mut gpu, caps, mut off, mut lc3, LayoutCtx { domain: .Live }, s3_setup,
+            Demand { scene: 2, epoch: 1 }, 0, View { width: 64, height: 64 }, [], [], .None, mut screen, .None, false, .Live, 64)
+        let r_snap = compose_resolved(mut gpu, caps, mut off, mut lc3, LayoutCtx { domain: .Snapshot(7) }, s3_setup,
+            Demand { scene: 3, epoch: 1 }, 0, View { width: 64, height: 64 }, [], [], .None, mut screen, .None, false, .Snapshot(7), 64)
+        assert r_live.layers[0].content is .Surface(sl) && r_snap.layers[0].content is .Surface(ss) && sl.token != ss.token
+
+        let fp16_caps = caps
+        fp16_caps.supports_fp16 = true
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        let r_10 = compose_resolved(mut gpu, fp16_caps, mut off, mut lc3, LayoutCtx {}, s3_setup,
+            Demand { scene: 5, epoch: 1 }, 0, View { width: 64, height: 64 }, [], [], .None, mut screen, .None, false, .Live, 64)
+        assert r_10.layers.len() == 2
+        assert r_10.layers[0].content is .Surface(ns) && ns.format is .Rgba16Float
+        let mask_tok_bits = r_10.layers[1].pass_bindings[0].aux_token
+        assert r_10.layers[0].content is .Surface(ns2) && mask_tok_bits != ns2.token.bits()
+        assert off.mask_scene_cache.any { e => e.key.id == "shared" && e.result is .Some((ms, _)) && ms.format is .Bgra8 }
+
+        // S4 + N7: missing scene image_mask on mask_scene, chained A->B->C missing mask, and
+        //          extra-canvas-only mask_scene self-ref (b6-vert).
+        let s4_setup = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":64,"height":64,"fps":30},
+            "vertical":{"width":32,"height":64,"fps":30},
+            "sources":[
+                {"id":"white","kind":"color","color":"#ffffff","width":64,"height":64},
+                {"id":"gone","kind":"image","path":"/no/such.png"},
+                {"id":"b","kind":"color","color":"#ffffff","width":64,"height":64,"filters":[{"kind":"source_mask","mask_source":"gone"}]},
+                {"id":"a-chain","kind":"color","color":"#ff0000","width":64,"height":64,"filters":[{"kind":"source_mask","mask_source":"b","invert":true}]},
+                {"id":"a-scimg","kind":"color","color":"#ff0000","width":64,"height":64,"filters":[{"kind":"source_mask","mask_scene":"ms-bad","invert":true}]},
+                {"id":"a-self","kind":"color","color":"#ff0000","width":64,"height":64,"filters":[{"kind":"source_mask","mask_scene":"b6"}]}
+            ],
+            "scenes":[
+                {"id":"ms-bad","items":[{"source":"white"}],"filters":[{"kind":"image_mask","path":"/no/mask.png"}]},
+                {"id":"check","items":[{"source":"a-chain"},{"source":"a-scimg"}]},
+                {"id":"b6","items":[{"source":"white"}],"vertical":{"items":[{"source":"a-self"}]}}
+            ]
+        }"##)?
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        let r_s4 = compose_resolved(mut gpu, caps, mut off, mut lc3, LayoutCtx {}, s4_setup,
+            Demand { scene: 1, epoch: 1 }, 0, View { width: 64, height: 64 }, [], [], .None, mut screen, .None, false, .Live, 64)
+        assert r_s4.layers.len() == 2
+        assert r_s4.layers[0].passes[0].head[0] == 15.0 && r_s4.layers[0].passes[0].c[2] == 1.0
+        assert r_s4.layers[1].passes[0].head[0] == 15.0 && r_s4.layers[1].passes[0].c[2] == 1.0
+        // b6.vertical -> mask_scene: b6 (main) succeeds (c[2] == 0.0).
+        let r_b6 = compose_resolved(mut gpu, caps, mut off, mut lc3, LayoutCtx {}, s4_setup,
+            Demand { scene: 2, vertical: 2, epoch: 1 }, 0, View { width: 32, height: 64, canvas: "vertical" }, [], [], .None, mut screen, .None, false, .Live, 64)
+        assert r_b6.layers.len() == 1 && r_b6.layers[0].passes[0].c[2] == 0.0
+
+        // S7: standalone source ISO skips source_mask and uses 0 offscreen renders.
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        let r_iso = compose_resolved(mut gpu, caps, mut off, mut lc3, LayoutCtx {}, s4_setup,
+            Demand { running: true, record: true, epoch: 1 }, 1,
+            View { width: 64, height: 64, source: "a-self", filtered: .Some(true) }, [], [], .None, mut screen, .None, false, .Private, 64)
+        assert r_iso.layers.len() == 1 && r_iso.layers[0].passes.is_empty() && off.renders_done == 0
+        assert extra_render_tier(View { width: 32, height: 64, canvas: "vertical" }) == 0u8
+        assert extra_render_tier(View { width: 32, height: 64, monitor: true, stream: true }) == 1u8
+        assert extra_render_tier(View { width: 64, height: 64, source: "a-self" }) == 2u8
+
+        // S5: on-demand 1-slot 4K allocation, stale 4K -> 1080p replacement, hard byte cap, and no bank leak on activate failure.
+        let p5 = offscreen_pool_new(22000, 3, 100 * 1024 * 1024)
+        defer release_offscreen_pool(mut p5, mut gpu)
+        offscreen_begin_tick(mut p5, mut gpu, 1, false)
+        let tok4k = alloc_offscreen_surface(mut p5, 3840, 2160, .Bgra8, true)
+        assert tok4k.is_some() && p5.scene_bucket.cap == 1 && pool_allocated_bytes(p5) == 3840u64 * 2160u64 * 4u64
+        // 8192x8192 (256 MiB) exceeds 100 MiB budget -> refused without allocating.
+        assert alloc_offscreen_surface(mut p5, 8192, 8192, .Bgra8, false).is_none()
+        // Activate failure on a fresh mask bank must free the bank immediately (zero leak).
+        mock.with_mutex { mut s => s.fail_activate_bank = .Some(22001u16) }
+        assert alloc_offscreen_surface(mut p5, 160, 90, .Bgra8, false).is_none()
+        assert mock.with_mutex { s => !(s.banks.any { b => b.bank == 22001u16 }) }
+        mock.with_mutex { mut s => s.fail_activate_bank = .None }
+        // Next tick: resizing 4K -> 1080p replaces scene_bucket instead of pinning 4K.
+        offscreen_begin_tick(mut p5, mut gpu, 1, false)
+        let tok1080 = alloc_offscreen_surface(mut p5, 1920, 1080, .Bgra8, true)
+        assert tok1080.is_some() && p5.scene_bucket.w == 1920 && p5.scene_bucket.h == 1080 && p5.mask_buckets.is_empty()
+
+        // S6: 8-level 10-wide diamond DAG terminates immediately under exhausted render cap and allocation failure,
+        //     and 17-source 4-way mask diamond DAG terminates immediately in collect_inline_items_for_scene.
+        let dag_sc = "[{\"id\":\"d0\",\"items\":[{\"source\":\"red\"}]}"
+        for lv in 1u32..9u32 {
+            dag_sc.push(",{\"id\":\"d$lv\",\"items\":[")
+            for c in 0u32..10u32 {
+                if c > 0 { dag_sc.push(",") }
+                dag_sc.push("{\"scene\":\"d${lv - 1}\"}")
+            }
+            dag_sc.push("]}")
+        }
+        dag_sc.push("]")
+        let dag_setup = isocast.proto.parse_setup("{\"canvas\":{\"width\":64,\"height\":64,\"fps\":30},\"sources\":[{\"id\":\"red\",\"kind\":\"color\",\"color\":\"#ff0000\"}],\"scenes\":$dag_sc}")?
+        let tiny_pool = offscreen_pool_new(22010, 2, 16)
+        defer release_offscreen_pool(mut tiny_pool, mut gpu)
+        offscreen_begin_tick(mut tiny_pool, mut gpu, 1, false)
+        let _ = compose_resolved(mut gpu, caps, mut tiny_pool, mut lc3, LayoutCtx {}, dag_setup,
+            Demand { scene: 8, epoch: 1 }, 0, View { width: 64, height: 64 }, [], [], .None, mut screen, .None, false, .Live, 64)
+        assert tiny_pool.visits < 200
+        tiny_pool.renders_done = MAX_OFFSCREEN_RENDERS
+        let _ = compose_resolved(mut gpu, caps, mut tiny_pool, mut lc3, LayoutCtx {}, dag_setup,
+            Demand { scene: 8, epoch: 1 }, 0, View { width: 64, height: 64 }, [], [], .None, mut screen, .None, false, .Live, 64)
+        assert tiny_pool.visits < 50
+
+        let m_srcs = "[{\"id\":\"m0\",\"kind\":\"color\"}"
+        for lv in 1u32..17u32 {
+            m_srcs.push(",{\"id\":\"m$lv\",\"kind\":\"color\",\"filters\":[")
+            for c in 0u32..4u32 {
+                if c > 0 { m_srcs.push(",") }
+                m_srcs.push("{\"kind\":\"source_mask\",\"id\":\"k$c\",\"mask_source\":\"m${lv - 1}\"}")
+            }
+            m_srcs.push("]}")
+        }
+        m_srcs.push("]")
+        let mdag = isocast.proto.parse_setup("{\"canvas\":{\"width\":64,\"height\":64,\"fps\":30},\"sources\":$m_srcs,\"scenes\":[{\"id\":\"s\",\"items\":[{\"source\":\"m16\"}]}]}")?
+        let cfg = Settings { os: "macos", home: "", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        let seen_sc = std.BTreeSet.new<str>()
+        let wants: Vec<WantedText> = []
+        collect_inline_items_for_scene(mdag, isocast.proto.get(isocast.proto.items(isocast.proto.get(mdag.raw, "scenes"))[0], "items"),
+            cfg, 2u8, false, mut seen_sc, 0, mut wants)
+        assert wants.is_empty()
+
+        // S8: 30 fps test_pattern on a 60 fps canvas flashes at 1 Hz (slot 0 and 60, NOT slot 30) and rescales frame index.
+        let s8_setup = isocast.proto.parse_setup(r#"{"canvas":{"width":320,"height":180,"fps":60},"sources":[{"id":"tp","kind":"test_pattern","width":320,"height":180,"fps":30}],"scenes":[{"id":"s","items":[{"source":"tp"}]}]}"#)?
+        let p0 = compose(s8_setup, Demand {}, 0, View { width: 320, height: 180 }, [], [])
+        let p30 = compose(s8_setup, Demand {}, 30, View { width: 320, height: 180 }, [], [])
+        let p60 = compose(s8_setup, Demand {}, 60, View { width: 320, height: 180 }, [], [])
+        assert p0.layers[0].content is .TestPattern { frame_index: 0, fps: 30, flash: true, .. }
+        assert p30.layers[0].content is .TestPattern { frame_index: 15, fps: 30, flash: false, .. }
+        assert p60.layers[0].content is .TestPattern { frame_index: 30, fps: 30, flash: true, .. }
+
+        // S4.2: 7-level nested scene calling mask_scene that nests m_leaf succeeds (fresh scene_depth=0),
+        //       and a 16-step mask_scene chain succeeds (no off-by-one at mask_depth == 16).
+        let deep_ms = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":64,"height":64,"fps":30},
+            "sources":[
+                {"id":"white","kind":"color","color":"#ffffff","width":64,"height":64},
+                {"id":"cam","kind":"color","color":"#ff0000","width":64,"height":64,"filters":[{"kind":"source_mask","mask_scene":"m-top","invert":true}]}
+            ],
+            "scenes":[
+                {"id":"m-leaf","items":[{"source":"white"}]},
+                {"id":"m-top","items":[{"scene":"m-leaf"}]},
+                {"id":"s0","items":[{"source":"cam"}]},
+                {"id":"s1","items":[{"scene":"s0"}]},
+                {"id":"s2","items":[{"scene":"s1"}]},
+                {"id":"s3","items":[{"scene":"s2"}]},
+                {"id":"s4","items":[{"scene":"s3"}]},
+                {"id":"s5","items":[{"scene":"s4"}]},
+                {"id":"s6","items":[{"scene":"s5"}]},
+                {"id":"s7","items":[{"scene":"s6"}]}
+            ]
+        }"##)?
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        let r_d7 = compose_resolved(mut gpu, caps, mut off, mut lc3, LayoutCtx {}, deep_ms,
+            Demand { scene: 9, epoch: 1 }, 0, View { width: 64, height: 64 }, [], [], .None, mut screen, .None, false, .Live, 64)
+        assert r_d7.layers.len() == 1
+        assert off.mask_scene_cache.any { e => e.key.id == "m-top" && e.result.is_some() }
+
+        let ch16_srcs = "[{\"id\":\"w\",\"kind\":\"color\",\"color\":\"#ffffff\",\"width\":16,\"height\":16}"
+        let ch16_scs = "[{\"id\":\"ms0\",\"items\":[{\"source\":\"w\"}]}"
+        for k in 1u32..17u32 {
+            ch16_srcs.push(",{\"id\":\"c$k\",\"kind\":\"color\",\"color\":\"#ffffff\",\"width\":16,\"height\":16,\"filters\":[{\"kind\":\"source_mask\",\"mask_scene\":\"ms${k - 1}\"}]}")
+            if k < 16 {
+                ch16_scs.push(",{\"id\":\"ms$k\",\"items\":[{\"source\":\"c$k\"}]}")
+            } else {
+                ch16_scs.push(",{\"id\":\"root\",\"items\":[{\"source\":\"c16\"}]}")
+            }
+        }
+        ch16_srcs.push("]")
+        ch16_scs.push("]")
+        let ch16 = isocast.proto.parse_setup("{\"canvas\":{\"width\":16,\"height\":16,\"fps\":30},\"sources\":$ch16_srcs,\"scenes\":$ch16_scs}")?
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        let r_ch16 = compose_resolved(mut gpu, caps, mut off, mut lc3, LayoutCtx {}, ch16,
+            Demand { scene: 16, epoch: 1 }, 0, View { width: 16, height: 16 }, [], [], .None, mut screen, .None, false, .Live, 64)
+        assert r_ch16.layers.len() == 1 && r_ch16.layers[0].passes[0].c[2] == 0.0
+
+        // S4.3: mask_buckets exhaustion in A -> B -> C where B's size has a free slot in an existing
+        //       bank and C needs a new bank -> A MUST get source_mask_missing (c[2] == 1.0), not fail open.
+        let s43 = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":64,"height":64,"fps":30},
+            "sources":[
+                {"id":"c","kind":"color","color":"#ffffff","width":48,"height":48},
+                {"id":"b","kind":"color","color":"#ffffff","width":32,"height":32,"filters":[{"kind":"source_mask","mask_source":"c"}]},
+                {"id":"a","kind":"color","color":"#ff0000","width":64,"height":64,"filters":[{"kind":"source_mask","mask_source":"b","invert":true}]}
+            ],
+            "scenes":[{"id":"main","items":[{"source":"a"}]}]
+        }"##)?
+        let p43 = offscreen_pool_new(22020, 1, 16 * 1024 * 1024)
+        defer release_offscreen_pool(mut p43, mut gpu)
+        offscreen_begin_tick(mut p43, mut gpu, 1, false)
+        // Occupy scene_bucket (so fallback cannot absorb C) and pre-seed the single mask bank with 32x32
+        // (cap 2, 1 active, 1 free) so B would fit while C (48x48) cannot.
+        assert alloc_offscreen_surface(mut p43, 64, 64, .Bgra8, true).is_some()
+        push_shape_hint(mut p43.hints, 32, 32, .Bgra8, 2)
+        assert alloc_offscreen_surface(mut p43, 32, 32, .Bgra8, false).is_some()
+        let r_43 = compose_resolved(mut gpu, caps, mut p43, mut lc3, LayoutCtx {}, s43,
+            Demand { scene: 0, epoch: 1 }, 0, View { width: 64, height: 64 }, [], [], .None, mut screen, .None, false, .Live, 64)
+        assert r_43.layers.len() == 1 && r_43.layers[0].passes[0].c[2] == 1.0
+
+        // S4.4: nested mid.vertical referencing mask_scene with CSS flex children is solved in
+        //       solve_scene_layout_setup and its image is collected by snapshot_refs.
+        let s44 = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":64,"height":64,"fps":30},
+            "vertical":{"width":32,"height":64,"fps":30},
+            "sources":[
+                {"id":"white","kind":"color","color":"#ffffff","width":64,"height":64},
+                {"id":"vimg","kind":"image","path":"/tmp/vimg.png"},
+                {"id":"masked","kind":"color","color":"#ff0000","width":32,"height":64,"filters":[{"kind":"source_mask","mask_scene":"ms-flex","invert":true}]}
+            ],
+            "scenes":[
+                {"id":"ms-flex","layout":{"display":"flex","direction":"row"},"items":[
+                    {"id":"grp","layout":{"display":"flex","flex_grow":1,"height":"100%"},"children":[
+                        {"source":"white","layout":{"flex_grow":1,"height":"100%"}},
+                        {"source":"vimg","layout":{"flex_grow":1,"height":"100%"}}
+                    ]}
+                ]},
+                {"id":"mid","items":[],"vertical":{"items":[{"source":"masked"}]}},
+                {"id":"root","items":[{"scene":"mid"}],"vertical":{"items":[{"scene":"mid"}]}}
+            ]
+        }"##)?
+        let (s44_solved, s44_ok, _) = solve_scene_layout_setup(s44, "root", .Some("vertical"), .Null)
+        assert s44_ok && s44_solved.scenes[0].items.len() == 2
+        let r_v = SnapRequest { key: 99, epoch: 1, version: 1, covered: false, cover_sig: "",
+            scene: "root", source: "", canvas: "vertical", program: false, jpeg: false, width: 32,
+            after: 0, until: 1000, settle: 500, restricted_caller: true }
+        let vrefs = snapshot_refs(s44, r_v, Demand {})
+        assert vrefs.contains("vimg") && vrefs.contains("masked")
+
+        // N5: isolated (restricted) snapshot never inserts entries into the shared LayoutCache.
+        let shared_lc = LayoutCache {}
+        let snap_lc = SnapLayoutCache {}
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        let _ = snapshot_scene_resolved(mut gpu, caps, mut off, mut shared_lc, mut snap_lc,
+            r_v, false, s44, Demand { epoch: 1, version: 1 }, 0, 0, [], [], .Null,
+            std.BTreeMap.new<str, str>(), 0, mut screen, 64)?
+        assert shared_lc.entries.is_empty()
+
+        // N2: Cover nested extra-canvas CSS layout failure returns full black (not sibling items).
+        let n2_setup = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":64,"height":64,"fps":30},
+            "vertical":{"width":32,"height":64,"fps":30},
+            "sources":[{"id":"blue","kind":"color","color":"#0000ff","width":64,"height":64}],
+            "scenes":[
+                {"id":"bad-child","items":[{"source":"blue"}],"vertical":{"layout":{"display":"flex"},"items":[{"source":"blue"}]}},
+                {"id":"safe","items":[{"source":"blue"},{"scene":"bad-child"}],"vertical":{"items":[{"source":"blue"},{"scene":"bad-child"}]}}
+            ],
+            "cover":{"scene":"safe"}
+        }"##)?
+        let (n2_solved, n2_ok, _) = solve_cover_setup(n2_setup)
+        assert n2_ok
+        let n2_lc = LayoutCache { version: 1, data_version: 0, file_ver: 0 }
+        n2_lc.entries.push(ResolvedLayoutEntry {
+            key: LayoutCacheKey { domain: .Cover, scene_id: "bad-child", canvas_id: "vertical", w: 32, h: 64, sized: false },
+            ok: false, items: [],
+        })
+        offscreen_begin_tick(mut off, mut gpu, 3, true)
+        let r_n2 = compose_resolved(mut gpu, caps, mut off, mut n2_lc, LayoutCtx {}, n2_solved,
+            Demand { scene: 1, vertical: 1, epoch: 3, version: 1, covered: true }, 0,
+            View { width: 32, height: 64, canvas: "vertical" }, [], [], .None, mut screen, .None, false, .Live, 64)
+        assert r_n2.layers.is_empty()
+
+        // S2: cover_media_sig, start_filters (FirstDraw.is_scene), and filter_bank (is_scene) never confuse
+        //     a source named "scene:safe" with a scene named "safe".
+        let s2_src = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":64,"height":64,"fps":30},
+            "sources":[{"id":"scene:safe","kind":"color","filters":[{"kind":"lut","path":"/tmp/a.cube"},{"kind":"scroll","horizontal_speed":10}]}],
+            "scenes":[{"id":"safe","items":[{"source":"scene:safe"}],"filters":[{"kind":"scroll","horizontal_speed":20}]}],
+            "cover":{"scene":"safe"}
+        }"##)?
+        let s2_sc = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":64,"height":64,"fps":30},
+            "sources":[{"id":"scene:safe","kind":"color"}],
+            "scenes":[{"id":"safe","items":[{"source":"scene:safe"}],"filters":[{"kind":"lut","path":"/tmp/a.cube"}]}],
+            "cover":{"scene":"safe"}
+        }"##)?
+        assert cover_media_sig(s2_src) != cover_media_sig(s2_sc)
+        let mix2 = Dissolve {}
+        start_filters(mut mix2, s2_src, Demand { scene: 0, epoch: 1 }, 10, [], [])
+        assert mix2.starts.len() == 2
+        assert (mix2.starts.any { r => !r.is_scene && r.id == "scene:safe" }) &&
+               (mix2.starts.any { r => r.is_scene && r.id == "safe" })
+        let only_src = std.BTreeSet.new<str>()
+        let _ = only_src.insert("scene:safe")
+        assert sources_have_filter_assets(s2_src, only_src) && !sources_have_filter_assets(s2_sc, only_src)
+        let only_sc = std.BTreeSet.new<str>()
+        let _ = only_sc.insert("safe")
+        assert scenes_have_filter_assets(s2_sc, only_sc) && !scenes_have_filter_assets(s2_src, only_sc)
+    }
+}

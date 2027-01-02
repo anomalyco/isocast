@@ -11,6 +11,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+extern uint64_t blood_wasapi_now(void);
+
 #ifndef MOD_NOREPEAT
 #define MOD_NOREPEAT 0x4000
 #endif
@@ -46,6 +48,7 @@ typedef struct {
 typedef struct {
     char binding[128];
     uint64_t generation;
+    uint64_t at_ticks;
     bool press;
 } IsoWinEdge;
 
@@ -385,6 +388,7 @@ static void wake_waiter_locked(void) {
 }
 
 static void push_edge(const char *binding, uint64_t generation, bool press, bool cover, bool cover_on) {
+    uint64_t at_ticks = blood_wasapi_now();
     EnterCriticalSection(&g_cs);
     bool is_live_cover_on = press && cover_on && generation == g_current_gen;
     IsoWinRing *ring = cover ? &g_urgent : &g_ordinary;
@@ -400,6 +404,7 @@ static void push_edge(const char *binding, uint64_t generation, bool press, bool
         IsoWinEdge *slot = &ring->items[idx];
         snprintf(slot->binding, sizeof(slot->binding), "%s", binding);
         slot->generation = generation;
+        slot->at_ticks = at_ticks;
         slot->press = press;
         ring->count += 1;
     }
@@ -802,6 +807,8 @@ static void jb_ring(JsonBuf *jb, const IsoWinRing *ring) {
         jb_u64(jb, e->generation);
         jb_lit(jb, ",\"phase\":");
         jb_lit(jb, e->press ? "\"press\"" : "\"release\"");
+        jb_lit(jb, ",\"at_ticks\":");
+        jb_u64(jb, e->at_ticks);
         jb_lit(jb, "}");
     }
     jb_lit(jb, "]");
