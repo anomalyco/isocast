@@ -3526,7 +3526,7 @@ test "covered item animation clocks continue across Cover and match across snaps
         assert no_clk_anim.layers.is_empty() && no_clk_anim.strict
 
         // Covered filter clock: restricted snapshot at reset index=0 inherits monotonic
-        // cover_filter_slot/starts; missing slot or still render_delay fails closed to black.
+        // tick_filter_slot/starts; missing slot or still render_delay fails closed to black.
         let flt_setup = isocast.proto.parse_setup(r##"{
             "version": 1, "name": "cov-scroll",
             "canvas": {"width": 320, "height": 180, "fps": 30},
@@ -3545,8 +3545,8 @@ test "covered item animation clocks continue across Cover and match across snaps
         let f_missing = snapshot_scene_resolved(mut gpu, caps, mut off, mut f_lc, mut snap_lc,
             cold_req, true, f_cov, d1, 0, 60, [], [], .Null, std.BTreeMap.new<str, str>(), 11, mut screen, 64)?
         assert f_missing.layers.is_empty() && f_missing.strict
-        f_lc.anim.cover_filter_slot = .Some(90u64)
-        f_lc.anim.cover_filter_starts = [FirstDraw { id: "red", slot: 30u64 }]
+        f_lc.anim.tick_filter_slot = .Some(90u64)
+        f_lc.anim.tick_filter_starts = [FirstDraw { id: "red", slot: 30u64 }]
         let f_snap = snapshot_scene_resolved(mut gpu, caps, mut off, mut f_lc, mut snap_lc,
             cold_req, true, f_cov, d1, 0, 90, [], [], .Null, std.BTreeMap.new<str, str>(), 11, mut screen, 64)?
         let f_live = compose_resolved(mut gpu, caps, mut off, mut f_lc,
@@ -3781,5 +3781,232 @@ test "covered item animation clocks continue across Cover and match across snaps
         let res_job = SnapJob { request: SnapRequest { restricted_caller: true, ..base_req }, ..ord_job.clone() }
         assert snapshot_version_ok(srv, ord_job)
         assert !snapshot_version_ok(srv, res_job)
+    }
+}
+
+test "animated filters share one monotonic clock, track mask_scene transitively, and survive resets" {
+    let mock = std.sync.Shared.new_mutex(MockTransState {})
+    defer std.sync.Shared.release_mutex(move mock)
+    let sim = compositor.SimOptions.default()
+    let caps = sim.caps
+    provide { Host.Disabled, MockTransHost(mock), MockTransSurfaces(mock), compositor.Compositor.Sim(sim), typeset.Typeset.Sim } {
+        let gpu = compositor.Compositor.open(compositor.Config.default())?
+        defer compositor.Compositor.close(move gpu)
+        let off = offscreen_pool_new(ENGINE_OFFSCREEN_BASE, ENGINE_MAX_MASK_BANKS, ENGINE_MAX_OFFSCREEN_BYTES)
+        defer release_offscreen_pool(mut off, mut gpu)
+        let screen = StandIn {}
+
+        // 1. Uncovered alternate/secondary view with slot=.None and reset index=0
+        //    inherits the canonical tick filter clock and first-draw table for scene filters.
+        let sc_setup = isocast.proto.parse_setup(r##"{
+            "version": 1, "name": "flt-shared",
+            "canvas": {"width": 320, "height": 180, "fps": 30},
+            "sources": [{"id": "red", "kind": "color", "color": "#ff0000", "width": 320, "height": 180}],
+            "scenes": [{"id": "main",
+                "filters": [{"kind": "scroll", "horizontal_speed": 160, "loop": false}],
+                "items": [{"id": "bg", "source": "red", "rect": {"x": 0, "y": 0, "width": 320, "height": 180}}]}]
+        }"##)?
+        let lc = LayoutCache {}
+        defer release_anim_pins(mut lc.anim)
+        lc.anim.tick_filter_slot = .Some(90u64)
+        lc.anim.tick_filter_starts = [FirstDraw { is_scene: true, id: "main", slot: 30u64 }]
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        let d_unc = Demand { version: 1, epoch: 1, running: true, scene: 0 }
+        let main_pic = compose_resolved(mut gpu, caps, mut off, mut lc, LayoutCtx { domain: .Live },
+            sc_setup, d_unc, 0, View { width: 320, height: 180, slot: .Some(90u64),
+                starts: [FirstDraw { is_scene: true, id: "main", slot: 30u64 }] },
+            [], [], .None, mut screen, .None, false, .Live, 64)
+        let alt_pic = compose_resolved(mut gpu, caps, mut off, mut lc, LayoutCtx { domain: .Live },
+            sc_setup, d_unc, 0, View { width: 256, height: 144, stream: true },
+            [], [], .None, mut screen, .None, false, .Live, 64)
+        assert main_pic.layers.len() == 1 && alt_pic.layers.len() == 1
+        assert main_pic.layers[0].passes.len() == 1 && alt_pic.layers[0].passes.len() == 1
+        let mp = main_pic.layers[0].passes[0]
+        let ap = alt_pic.layers[0].passes[0]
+        let zp = compositor.FilterPass.scroll([320u32, 180u32], 320u32, 180u32, 0.0, 0.0, false)
+        assert mp.head == ap.head && mp.a == ap.a && mp.b == ap.b
+        assert ap.a != zp.a || ap.b != zp.b
+
+        // 2. start_filters records scenes reached via mask_source -> mask_scene,
+        //    inside grouped children, and on an active extra-canvas layout of the
+        //    same scene; waits for a non-synthetic source's current-epoch frame;
+        //    and does not rewind when a named monitor opens later.
+        let ms_setup = isocast.proto.parse_setup(r##"{
+            "version": 1, "name": "flt-mask-scene",
+            "canvas": {"width": 320, "height": 180, "fps": 30},
+            "canvases": [{"id": "second", "width": 320, "height": 180, "fps": 30, "recording": {"enabled": true}}],
+            "sources": [
+                {"id": "white", "kind": "color", "color": "#ffffff", "width": 320, "height": 180},
+                {"id": "mid", "kind": "color", "color": "#ffffff", "width": 320, "height": 180,
+                 "filters": [{"kind": "source_mask", "mask_scene": "matte"}]},
+                {"id": "art", "kind": "media", "files": ["/tmp/a.mp4"],
+                 "filters": [{"kind": "source_mask", "mask_source": "mid"}]},
+                {"id": "ex_src", "kind": "color", "color": "#ffffff", "width": 320, "height": 180,
+                 "filters": [{"kind": "source_mask", "mask_scene": "ex_matte"}]}
+            ],
+            "scenes": [
+                {"id": "main",
+                 "items": [{"id": "grp", "children": [{"id": "a", "source": "art", "opacity": 0,
+                     "animations": [{"keyframes": "fade-in", "duration_ms": 500}]}]}],
+                 "second": {"items": [{"id": "e", "source": "ex_src"}]}},
+                {"id": "matte", "items": [{"source": "white"}],
+                 "filters": [{"kind": "scroll", "horizontal_speed": 10}]},
+                {"id": "ex_matte", "items": [{"source": "white"}],
+                 "filters": [{"kind": "scroll", "horizontal_speed": 10}]}
+            ]
+        }"##)?
+        let mix = Dissolve {}
+        let d_ms = Demand { version: 1, epoch: 2, running: true, record: true, scene: 0 }
+        // `art` has no frame yet: `matte` waits, while `ex_matte` (on color `ex_src`) starts at 10.
+        start_filters(mut mix, ms_setup, d_ms, 10, [], [])
+        assert !has_first_draw(mix.starts, true, "matte")
+        assert has_first_draw(mix.starts, true, "ex_matte")
+        let art_surf = frame.SurfaceDesc {
+            width: 320, height: 180, format: .Bgra8, color: frame.ColorInfo.bt709(),
+            token: frame.Token.new(19300, 0, 1), pts: 0, duration: 1, epoch: 2,
+            flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false },
+        }
+        let art_clip = Clip { id: "art", restart: false, audio: false, sound_only: false, frame: .Some(art_surf) }
+        // Base opacity 0 is never drawn even with a fade-in animation and ready frame,
+        // including when style.opacity is non-numeric and falls back to item opacity.
+        start_filters(mut mix, ms_setup, d_ms, 25, [], [art_clip.clone()])
+        assert !has_first_draw(mix.starts, true, "matte")
+        let ms_inh = isocast.proto.from_setup(isocast.proto.setup_patch(ms_setup.raw,
+            isocast.proto.parse_json(r#"{"scenes":[{"id":"main","items":[{"id":"grp","children":[{"id":"a","source":"art","opacity":0,"style":{"opacity":"inherit"}}]}]}]}"#)?))?
+        start_filters(mut mix, ms_inh, d_ms, 27, [], [art_clip.clone()])
+        assert !has_first_draw(mix.starts, true, "matte")
+        let ms_vis = isocast.proto.from_setup(isocast.proto.setup_patch(ms_setup.raw,
+            isocast.proto.parse_json(r#"{"scenes":[{"id":"main","items":[{"id":"grp","children":[{"id":"a","source":"art","opacity":1}]}]}]}"#)?) )?
+        // With opacity 1 and no frame yet, `matte` still waits for `art`'s picture.
+        start_filters(mut mix, ms_vis, d_ms, 30, [], [])
+        assert !has_first_draw(mix.starts, true, "matte")
+        start_filters(mut mix, ms_vis, d_ms, 40, [], [art_clip.clone()])
+        let m_idx = mix.starts.find_index { r => r.is_scene && r.id == "matte" } ?? 999
+        assert m_idx < mix.starts.len() && mix.starts[m_idx].slot == 40
+        // Opening a monitor on `matte` at slot 120 keeps slot 40.
+        d_ms.monitors[0].viewers = 1
+        d_ms.monitors[0].program = false
+        d_ms.monitors[0].scene = 1
+        start_filters(mut mix, ms_vis, d_ms, 120, [], [art_clip])
+        assert mix.starts[m_idx].slot == 40
+
+        // 3. Covered output refuses unresolved first-draw times for drawn shown/scroll
+        //    filters, while allowing clock-only filters and hidden scroll items.
+        let cov_setup = isocast.proto.parse_setup(r##"{
+            "version": 1, "name": "flt-cov-guard",
+            "canvas": {"width": 320, "height": 180, "fps": 30},
+            "sources": [
+                {"id": "clk", "kind": "color", "color": "#0000ff", "width": 320, "height": 180,
+                 "filters": [{"kind": "shape_mask", "shape": "rectangle", "animations": [
+                     {"start": "clock", "duration_ms": 1000, "frames": [{"at": 0, "width": 1}, {"at": 1, "width": 0.5}]}]}]},
+                {"id": "hid", "kind": "color", "color": "#ff0000", "width": 320, "height": 180,
+                 "filters": [{"kind": "scroll", "horizontal_speed": 50}]}
+            ],
+            "scenes": [{"id": "safe", "items": [
+                {"id": "c", "source": "clk", "rect": {"x": 0, "y": 0, "width": 320, "height": 180}},
+                {"id": "h", "source": "hid", "visible": false, "rect": {"x": 0, "y": 0, "width": 320, "height": 180}}
+            ]}],
+            "cover": {"scene": "safe"}
+        }"##)?
+        let (cs_ok, ct_ok, ok1, _) = solve_cover_setup_trees(cov_setup, std.BTreeMap.new<str, str>())
+        assert ok1
+        let clc = LayoutCache {}
+        defer release_anim_pins(mut clc.anim)
+        offscreen_begin_tick(mut off, mut gpu, 3, true)
+        let d_cov = Demand { version: 1, epoch: 3, running: true, covered: true, scene: 0 }
+        let ok_pic = compose_resolved(mut gpu, caps, mut off, mut clc, LayoutCtx { pre_trees: ct_ok },
+            cs_ok, d_cov, 0, View { width: 320, height: 180, slot: .Some(60u64), starts: [] },
+            [], [], .None, mut screen, .None, false, .Live, 64)
+        assert ok_pic.layers.len() == 1
+        let bad_setup = isocast.proto.from_setup(isocast.proto.setup_patch(
+            sc_setup.raw, isocast.proto.parse_json(r#"{"cover":{"scene":"main"}}"#)?))?
+        let (bs, bt, ok2, _) = solve_cover_setup_trees(bad_setup, std.BTreeMap.new<str, str>())
+        assert ok2
+        let bad_pic = compose_resolved(mut gpu, caps, mut off, mut clc, LayoutCtx { pre_trees: bt },
+            bs, d_cov, 0, View { width: 320, height: 180, slot: .Some(60u64), starts: [] },
+            [], [], .None, mut screen, .None, false, .Live, 64)
+        assert bad_pic.layers.is_empty() && bad_pic.strict
+
+        // 4. reset_dissolve_steps and drop_frame_history preserve filter clock & starts.
+        let _ = filter_slot(mut mix, 30, 1000, 40)
+        mix.count = 2
+        mix.steps[0] = BlendStep { scene: 1, amount: 0.5 }
+        mix.start = 500
+        mix.epoch = 2
+        let saved_len = mix.starts.len()
+        let no_gpu: Option<compositor.Engine> = .None
+        defer close_gpu_opt(move no_gpu)
+        let pinned: Vec<Clip> = []
+        let pinned_live: Vec<str> = []
+        let tr = TransitionState {}
+        let et = ExtraTransitions {}
+        assert drop_frame_history(mut no_gpu, caps, mut off, mut pinned, mut pinned_live, mut mix, mut tr, mut et, mut clc.anim, d_cov)
+        assert mix.count == 0 && mix.start == 0 && mix.epoch == 0 && mix.steps[0].scene == 0
+        assert mix.origin == .Some(1000i64) && mix.initial == 40 && mix.starts.len() == saved_len
+
+        // 5. Nested extra-canvas fallback: a rect-only `bridge` without an override
+        //    drops `second` to main so `cards.main` (not `cards.second`) is registered
+        //    and secondary Cover renders instead of failing closed to black.
+        let br_setup = isocast.proto.parse_setup(r##"{
+            "version": 1, "name": "flt-bridge",
+            "canvas": {"width": 320, "height": 180, "fps": 30},
+            "canvases": [{"id": "second", "width": 320, "height": 180, "fps": 30}],
+            "sources": [
+                {"id": "bg", "kind": "color", "color": "#0000ff", "width": 320, "height": 180},
+                {"id": "cm", "kind": "color", "color": "#00ff00", "width": 320, "height": 180,
+                 "filters": [{"kind": "scroll", "horizontal_speed": 20}]},
+                {"id": "cs", "kind": "color", "color": "#ff0000", "width": 320, "height": 180,
+                 "filters": [{"kind": "scroll", "horizontal_speed": 20}]}
+            ],
+            "scenes": [
+                {"id": "safe",
+                 "items": [{"id": "b", "source": "bg", "rect": {"x": 0, "y": 0, "width": 320, "height": 180}}],
+                 "second": {"items": [{"id": "br", "scene": "bridge", "rect": {"x": 0, "y": 0, "width": 320, "height": 180}}]}},
+                {"id": "bridge",
+                 "items": [{"id": "cd", "scene": "cards", "rect": {"x": 0, "y": 0, "width": 320, "height": 180}}]},
+                {"id": "cards",
+                 "items": [{"id": "m", "source": "cm", "rect": {"x": 0, "y": 0, "width": 320, "height": 180}}],
+                 "second": {"items": [{"id": "s", "source": "cs", "rect": {"x": 0, "y": 0, "width": 320, "height": 180}}]}}
+            ],
+            "cover": {"scene": "safe"}
+        }"##)?
+        let (br_cov, br_trees, br_ok, _) = solve_cover_setup_trees(br_setup, std.BTreeMap.new<str, str>())
+        assert br_ok
+        let br_mix = Dissolve {}
+        start_filters(mut br_mix, br_cov, d_cov, 50, [], [])
+        assert has_first_draw(br_mix.starts, false, "cm") && !has_first_draw(br_mix.starts, false, "cs")
+        let br_lc = LayoutCache {}
+        defer release_anim_pins(mut br_lc.anim)
+        offscreen_begin_tick(mut off, mut gpu, 3, true)
+        let br_pic = compose_resolved(mut gpu, caps, mut off, mut br_lc, LayoutCtx { pre_trees: br_trees },
+            br_cov, d_cov, 0, View { width: 320, height: 180, canvas: "second",
+                slot: .Some(50u64), starts: br_mix.starts.clone() },
+            [], [], .None, mut screen, .None, false, .Live, 64)
+        assert !br_pic.layers.is_empty()
+        // When `bridge` uses CSS layout, `second` stays active into `cards.second`.
+        let br_css = isocast.proto.from_setup(isocast.proto.setup_patch(br_setup.raw,
+            isocast.proto.parse_json(r#"{"scenes":[{"id":"bridge","layout":{"display":"flex"}}]}"#)?) )?
+        let css_mix = Dissolve {}
+        start_filters(mut css_mix, br_css, d_cov, 55, [], [])
+        assert has_first_draw(css_mix.starts, false, "cs") && !has_first_draw(css_mix.starts, false, "cm")
+
+        // 6. prune_filter_starts drops removed owners on setup apply (even while paused)
+        //    so re-adding the same ID starts fresh while unrelated owners stay intact.
+        let p_mix = Dissolve { starts: [FirstDraw { id: "cm", slot: 10 }, FirstDraw { id: "gone", slot: 12 }] }
+        prune_filter_starts(mut p_mix, br_setup)
+        assert has_first_draw(p_mix.starts, false, "cm") && !has_first_draw(p_mix.starts, false, "gone")
+        let p_re = isocast.proto.parse_setup(r##"{
+            "version": 1, "name": "flt-prune",
+            "canvas": {"width": 320, "height": 180, "fps": 30},
+            "sources": [
+                {"id": "cm", "kind": "color", "color": "#00ff00", "filters": [{"kind": "scroll", "horizontal_speed": 1}]},
+                {"id": "gone", "kind": "color", "color": "#ff0000", "filters": [{"kind": "scroll", "horizontal_speed": 1}]}
+            ],
+            "scenes": [{"id": "main", "items": [{"source": "cm"}, {"source": "gone"}]}]
+        }"##)?
+        start_filters(mut p_mix, p_re, d_unc, 200, [], [])
+        let cm_i = p_mix.starts.find_index { r => !r.is_scene && r.id == "cm" } ?? 999
+        let gn_i = p_mix.starts.find_index { r => !r.is_scene && r.id == "gone" } ?? 999
+        assert p_mix.starts[cm_i].slot == 10 && p_mix.starts[gn_i].slot == 200
     }
 }

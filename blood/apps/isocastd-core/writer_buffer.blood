@@ -1,0 +1,278 @@
+namespace isocastd_core
+
+// Byte- and age-bounded buffer between the media thread's token-carrying
+// b.disk channel and the disk I/O thread.
+//
+// writer_intake copies each Sample's bytes out of the encoder packet pool,
+// returns p.token to b.written and decrements b.queued immediately, before any
+// filesystem write or barrier runs. That keeps the 512-slot encoder pools and
+// b.written free during multi-second fdatasync / FlushFileBuffers stalls and
+// multi-file 60 fps fragment-sync bursts without blocking the media thread or
+// dropping video or audio frames.
+//
+// Message order and all existing MP4/MKV barriers are preserved. Once the
+// buffer reaches the soft limit (128 MiB once the oldest item is at least
+// 3 s old so brief high-bitrate ProRes flushes spill into b.disk, 65,536
+// items, or 10 s oldest-item
+// age), writer_intake emits Notice.DiskLimit { space: false } so the active
+// recording stops cleanly. A 16 MiB / 2,048-item tail reserve absorbs the
+// in-flight frames, delayed AAC and .End without stalling the media thread;
+// beyond that hard cap writer_intake waits for the disk thread to drain (with
+// engine.blood's existing b.queued >= 352 check as the final safety net).
+
+priv const WRITER_BUF_MAX_BYTES: u64 = 128 * 1024 * 1024
+priv const WRITER_BUF_TAIL_BYTES: u64 = 16 * 1024 * 1024
+priv const WRITER_BUF_HARD_BYTES: u64 = WRITER_BUF_MAX_BYTES + WRITER_BUF_TAIL_BYTES
+priv const WRITER_BUF_ENTRY_OVERHEAD: u64 = 256
+priv const WRITER_BUF_MAX_ITEMS: u64 = 65536
+priv const WRITER_BUF_HARD_ITEMS: u64 = WRITER_BUF_MAX_ITEMS + 2048
+priv const WRITER_BUF_MAX_AGE_MS: u64 = 10000
+priv const WRITER_BUF_BYTE_GRACE_MS: u64 = 3000
+priv const WRITER_BUF_NOTIFY_COOLDOWN_MS: u64 = 250
+priv const WRITER_BUF_WAIT_STEP_MS: u64 = 5
+
+priv struct BufferedWrite {
+    msg: Write,
+    bytes: Vec<u8> = [],
+    queued_at_ticks: u64 = 0,
+    cost: u64 = 0,
+    ring_overflow: bool = false,
+}
+
+priv struct WriterQueue {
+    items: std.VecDeque<BufferedWrite> = std.VecDeque.new<BufferedWrite>(),
+    bytes: u64 = 0,
+    closed: bool = false,
+}
+
+priv struct WriterBuffer {
+    queue: std.sync.Shared<std.sync.Mutex<WriterQueue>>,
+    ready: std.sync.Channel<bool>,
+    space: std.sync.Channel<bool>,
+}
+
+priv fn writer_buffer() -> WriterBuffer {
+    WriterBuffer {
+        queue: std.sync.Shared.new_mutex(WriterQueue {}),
+        ready: std.sync.Channel.new<bool>(1),
+        space: std.sync.Channel.new<bool>(1),
+    }
+}
+
+priv fn release_writer_buffer(move buf: WriterBuffer) {
+    let WriterBuffer { queue, ready, space } = move buf
+    queue.with_mutex { mut q =>
+        q.items = std.VecDeque.new<BufferedWrite>()
+        q.bytes = 0
+    }
+    std.sync.Shared.release_mutex(move queue)
+    std.sync.Channel.release(move ready)
+    std.sync.Channel.release(move space)
+}
+
+priv fn writer_buf_close(buf: WriterBuffer) {
+    buf.queue.with_mutex { mut q => q.closed = true }
+    buf.ready.close()
+}
+
+priv fn writer_entry_cost(payload_len: u64) -> u64 {
+    payload_len.saturating_add(WRITER_BUF_ENTRY_OVERHEAD)
+}
+
+priv fn writer_queue_soft_over(q: WriterQueue, now_ticks: u64, max_bytes: u64, max_items: u64,
+    max_age_ticks: u64, byte_grace_ticks: u64) -> bool {
+    if q.items.len() >= max_items { return true }
+    let age = if q.items.front() is .Some(head) { now_ticks.saturating_sub(head.queued_at_ticks) } else { 0u64 }
+    age >= max_age_ticks || (q.bytes >= max_bytes && age >= byte_grace_ticks)
+}
+
+priv fn writer_queue_hard_full(q: WriterQueue, cost: u64, hard_bytes: u64, hard_items: u64) -> bool {
+    // Always admit into an empty queue so one oversized frame cannot deadlock.
+    !q.items.is_empty() && (q.bytes.saturating_add(cost) > hard_bytes || q.items.len() >= hard_items)
+}
+
+// Push one item (single-producer). Returns true when the queue is at or past
+// its soft limit after pushing.
+priv fn writer_buf_push(buf: WriterBuffer, move item: BufferedWrite, now_ticks: u64,
+    max_bytes: u64, max_items: u64, max_age_ticks: u64, byte_grace_ticks: u64) -> bool {
+    let cost = item.cost
+    let over = buf.queue.with_mutex { mut q =>
+        q.bytes = q.bytes.saturating_add(cost)
+        q.items.push_back(move item)
+        writer_queue_soft_over(q, now_ticks, max_bytes, max_items, max_age_ticks, byte_grace_ticks)
+    }
+    let _ = buf.ready.try_send(true)
+    over
+}
+
+priv fn writer_buf_pop(buf: WriterBuffer) -> Option<BufferedWrite> {
+    loop {
+        let (next, closed) = buf.queue.with_mutex { mut q =>
+            if q.items.pop_front() is .Some(item) {
+                q.bytes = q.bytes.saturating_sub(item.cost)
+                (Option<BufferedWrite>.Some(item), false)
+            } else {
+                (Option<BufferedWrite>.None, q.closed)
+            }
+        }
+        if next is .Some(item) {
+            let _ = buf.space.try_send(true)
+            return .Some(item)
+        }
+        if closed { return .None }
+        if (try buf.ready.recv()).is_err() {
+            // Producer closed ready; loop once more to drain any item pushed
+            // just before close (q.closed is set before ready.close()).
+            continue
+        }
+    }
+}
+
+priv fn return_written_token(b: Bridge, token: frame.Token) -> bool needs { Host } {
+    if b.written.try_push(token) { return true }
+    let deadline = Host.now_ticks().saturating_add(mediatime.TICKS_PER_SEC)
+    let step = mediatime.TICKS_PER_SEC / 1000u64
+    while !b.halt.load(.Acquire) && !b.done.load(.Acquire) {
+        let now = Host.now_ticks()
+        if now >= deadline { break }
+        if !Host.sleep_until(std.num.min(deadline, now.saturating_add(step))) { break }
+        if b.written.try_push(token) { return true }
+    }
+    false
+}
+
+priv fn maybe_notify_disk_limit(b: Bridge, active_take: u64, now_ticks: u64,
+    mut limited_take: u64, mut last_limit_ticks: u64) needs { reactor.Reactor } {
+    if active_take == 0 { return }
+    let cooldown = WRITER_BUF_NOTIFY_COOLDOWN_MS * (mediatime.TICKS_PER_SEC / 1000u64)
+    let target = b.desired.with { v => if v.record { v.take } else { 0u64 } }
+    if target == 0 { return }
+    if limited_take == target && now_ticks.saturating_sub(last_limit_ticks) < cooldown { return }
+    limited_take = target
+    last_limit_ticks = now_ticks
+    notice(b, .DiskLimit { take: target, space: false })
+}
+
+priv fn writer_intake(b: Bridge, buf: WriterBuffer) needs { Host, reactor.Reactor } {
+    defer writer_buf_close(buf)
+    let tick_ms = mediatime.TICKS_PER_SEC / 1000u64
+    let max_age_ticks = WRITER_BUF_MAX_AGE_MS * tick_ms
+    let byte_grace_ticks = WRITER_BUF_BYTE_GRACE_MS * tick_ms
+    let wait_step = WRITER_BUF_WAIT_STEP_MS * tick_ms
+    let active_take = 0u64
+    let limited_take = 0u64
+    let last_limit_ticks = 0u64
+    while (try b.disk.recv()) is .Ok(msg) {
+        if msg is .Begin { take, .. } { active_take = take }
+        let bytes: Vec<u8> = []
+        let ring_overflow = false
+        if msg is .Data(p) {
+            if active_take != 0 || (p.config && !p.audio) { bytes = copy_packet(p) }
+            ring_overflow = !return_written_token(b, p.token)
+            let _ = b.queued.fetch_sub(1, .AcqRel)
+            if active_take == 0 && !(p.config && !p.audio) { continue }
+        }
+        let cost = writer_entry_cost(bytes.len())
+        let now = Host.now_ticks()
+        // Wait only when the hard cap (including the finalization tail reserve)
+        // is exhausted, so normal traffic and the stop tail never stall here.
+        loop {
+            let (hard_full, soft_over) = buf.queue.with_mutex { q =>
+                (writer_queue_hard_full(q, cost, WRITER_BUF_HARD_BYTES, WRITER_BUF_HARD_ITEMS),
+                 writer_queue_soft_over(q, now, WRITER_BUF_MAX_BYTES, WRITER_BUF_MAX_ITEMS, max_age_ticks, byte_grace_ticks))
+            }
+            if !hard_full { break }
+            if soft_over {
+                maybe_notify_disk_limit(b, active_take, now, mut limited_take, mut last_limit_ticks)
+            }
+            if b.halt.load(.Acquire) || buf.space.is_closed() { return }
+            if buf.space.try_recv().is_err() {
+                if !Host.sleep_until(now.saturating_add(wait_step)) { break }
+            }
+            now = Host.now_ticks()
+        }
+        let item = BufferedWrite { msg, bytes: move bytes, queued_at_ticks: now, cost, ring_overflow }
+        let over = writer_buf_push(buf, move item, now, WRITER_BUF_MAX_BYTES, WRITER_BUF_MAX_ITEMS, max_age_ticks, byte_grace_ticks)
+        if over {
+            maybe_notify_disk_limit(b, active_take, now, mut limited_take, mut last_limit_ticks)
+        }
+        if msg is .End { .. } { active_take = 0 }
+    }
+}
+
+test "writer buffer preserves FIFO order, tracks bytes and drains on close" {
+    let buf = writer_buffer()
+    defer release_writer_buffer(move buf)
+    let tok = frame.Token.new(1, 0, 1)
+    let s1 = Sample { slot: 0, token: tok, len: 4, pts: 0, epoch: 1, output: 0, key: true, config: false, audio: false }
+    let s2 = Sample { slot: 1, token: tok, len: 3, pts: 10, epoch: 1, output: 0, key: false, config: false, audio: false }
+    let max_b = 1024u64 * 1024u64
+    assert !writer_buf_push(buf, BufferedWrite { msg: .Begin { take: 1, delay: 0, reserve: 0.0, audio: true, sizes: [(0u32, 0u32); 18] }, queued_at_ticks: 100, cost: writer_entry_cost(0) }, 100, max_b, 64, 1000, 0)
+    assert !writer_buf_push(buf, BufferedWrite { msg: .Data(s1), bytes: [1u8, 2, 3, 4], queued_at_ticks: 110, cost: writer_entry_cost(4) }, 110, max_b, 64, 1000, 0)
+    assert !writer_buf_push(buf, BufferedWrite { msg: .Flush, queued_at_ticks: 120, cost: writer_entry_cost(0) }, 120, max_b, 64, 1000, 0)
+    assert !writer_buf_push(buf, BufferedWrite { msg: .Data(s2), bytes: [5u8, 6, 7], queued_at_ticks: 130, cost: writer_entry_cost(3) }, 130, max_b, 64, 1000, 0)
+    assert !writer_buf_push(buf, BufferedWrite { msg: .End { split: false, frames: 2, iso_frames: 0 }, queued_at_ticks: 140, cost: writer_entry_cost(0) }, 140, max_b, 64, 1000, 0)
+    assert buf.queue.with_mutex({ q => q.bytes }) == 5 * WRITER_BUF_ENTRY_OVERHEAD + 7
+    writer_buf_close(buf)
+    let assert .Some(i0) = writer_buf_pop(buf)
+    assert i0.msg is .Begin { take: 1, .. }
+    let assert .Some(i1) = writer_buf_pop(buf)
+    assert i1.msg is .Data(_) && i1.bytes == [1u8, 2, 3, 4]
+    let assert .Some(i2) = writer_buf_pop(buf)
+    assert i2.msg is .Flush
+    let assert .Some(i3) = writer_buf_pop(buf)
+    assert i3.msg is .Data(_) && i3.bytes == [5u8, 6, 7]
+    let assert .Some(i4) = writer_buf_pop(buf)
+    assert i4.msg is .End { split: false, frames: 2, .. }
+    assert writer_buf_pop(buf).is_none()
+    assert buf.queue.with_mutex({ q => q.bytes }) == 0
+}
+
+test "writer buffer enforces byte, item and oldest-age limits with tail reserve" {
+    let q = WriterQueue {}
+    // Empty queue always admits even an oversized item so it cannot deadlock.
+    assert !writer_queue_hard_full(q, 5000, 1000, 4)
+    assert !writer_queue_soft_over(q, 10000, 800, 4, 500, 0)
+    q.items.push_back(BufferedWrite { msg: .Flush, queued_at_ticks: 100, cost: 400 })
+    q.bytes = 400
+    assert !writer_queue_soft_over(q, 599, 800, 4, 500, 0)
+    // Oldest-item age limit triggers at 100 + 500 = 600.
+    assert writer_queue_soft_over(q, 600, 800, 4, 500, 0)
+    // Second newer item does not mask the older head's age, and hits soft bytes (800)
+    // while still staying inside the hard cap (1000).
+    assert !writer_queue_hard_full(q, 400, 1000, 4)
+    q.items.push_back(BufferedWrite { msg: .Flush, queued_at_ticks: 550, cost: 400 })
+    q.bytes = 800
+    assert writer_queue_soft_over(q, 560, 800, 4, 500, 0)
+    assert writer_queue_soft_over(q, 600, 2000, 4, 500, 0)
+    // Tail reserve allows up to 1000, rejects 800 + 201 = 1001.
+    assert !writer_queue_hard_full(q, 200, 1000, 4)
+    assert writer_queue_hard_full(q, 201, 1000, 4)
+    // Item-count soft and hard limits.
+    assert writer_queue_soft_over(q, 560, 2000, 2, 500, 0)
+    assert writer_queue_hard_full(q, 1, 2000, 2)
+    // Popping the old head clears the age and byte triggers.
+    let _ = q.items.pop_front()
+    q.bytes -= 400
+    assert !writer_queue_soft_over(q, 600, 800, 4, 500, 0)
+}
+
+test "writer buffer byte limit waits for grace period while hard cap still pauses intake" {
+    let q = WriterQueue {}
+    // Brief high-bitrate burst (e.g. 4K60 ProRes during a sub-3 s flush):
+    // at or above max_bytes (800) and hard-full (1000), but oldest item is
+    // younger than byte_grace_ticks (300), so DiskLimit must not fire yet.
+    q.items.push_back(BufferedWrite { msg: .Flush, queued_at_ticks: 1000, cost: 900 })
+    q.bytes = 900
+    assert writer_queue_hard_full(q, 200, 1000, 16)
+    assert !writer_queue_soft_over(q, 1000, 800, 16, 1000, 300)
+    assert !writer_queue_soft_over(q, 1299, 800, 16, 1000, 300)
+    // Once the oldest item reaches byte_grace_ticks (1000 + 300), soft_over fires.
+    assert writer_queue_soft_over(q, 1300, 800, 16, 1000, 300)
+    // Below max_bytes, byte_grace_ticks alone does not trigger; max_age_ticks still does.
+    q.bytes = 799
+    assert !writer_queue_soft_over(q, 1300, 800, 16, 1000, 300)
+    assert writer_queue_soft_over(q, 2000, 800, 16, 1000, 300)
+    // Item-count limit still fires immediately regardless of byte_grace_ticks.
+    assert writer_queue_soft_over(q, 1000, 800, 1, 1000, 300)
+}
