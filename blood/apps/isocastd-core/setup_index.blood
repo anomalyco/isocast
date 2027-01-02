@@ -90,9 +90,12 @@ priv fn wasm_demand_from_index(idx: WasmDemandIndex, m: Mixer, d: Demand, active
     let iso_sources: Vec<str> = []
     let has_out = active || live || d.remote > 0
     for row in idx.rows {
-        if !(m.voices.any { v => v.name == row.name && !v.guests.is_empty() }) { continue }
-        let pub_routed = row.pub_program || row.static_key || sides.contains(row.name)
-        if (has_out && pub_routed) || (listening && row.mon_routed) {
+        let .Some(j) = (m.voices.find_index { v => v.name == row.name && !v.guests.is_empty() }) else { continue }
+        let direct_pub = has_out && row.pub_program
+        let direct_mon = listening && row.mon_routed
+        let key_pub = has_out && wasm_key_demanded(m, d, j, false, sides)
+        let key_mon = listening && wasm_key_demanded(m, d, j, true, sides)
+        if direct_pub || direct_mon || key_pub || key_mon {
             if !pub_sources.contains(row.name) { pub_sources.push(row.name.clone()) }
         }
         if active && m.filtered && row.iso_routed {
@@ -108,6 +111,7 @@ priv fn filter_policy_view(filters: std.json.Value, oversized: bool) -> (bool, u
     let corrections = 0u64
     let canvas = false
     if filters.is_array() {
+        if filters.len() > isocast.proto.MAX_FILTERS_PER_CHAIN { return (true, FILTER_TOO_LARGE) }
         for i in 0..filters.len() {
             let f = filters.at_view(i) ?? continue
             if !isocast.proto.flag(f, "enabled", true) { continue }
@@ -118,7 +122,7 @@ priv fn filter_policy_view(filters: std.json.Value, oversized: bool) -> (bool, u
                 },
                 "color_correction" => { corrections += 1 },
                 "chroma_key" | "color_key" | "luma_key" => { keys += 1 },
-                "shape_mask" | "gradient_mask" | "crop_pad" | "scaling" | "scroll" |
+                "shape_mask" | "gradient_mask" | "source_mask" | "crop_pad" | "scaling" | "scroll" |
                 "sharpen" | "lut" | "render_delay" => { canvas = true },
                 _ => (),
             }
@@ -128,21 +132,27 @@ priv fn filter_policy_view(filters: std.json.Value, oversized: bool) -> (bool, u
     (canvas, if canvas && oversized { FILTER_TOO_LARGE } else { 0u32 })
 }
 
-/// Whether a source has any enabled time-tracked video filter, without cloning
-/// its filter list.
-priv fn source_has_tracked_filter(src: isocast.proto.Source) -> bool {
-    if !src.filters.is_array() || src.filters.len() == 0 { return false }
-    for i in 0..src.filters.len() {
-        let f = src.filters.at_view(i) ?? continue
+/// Whether a filter chain has any enabled time-tracked video filter, without
+/// cloning its filter list.
+priv fn filters_have_tracked_filter(filters: std.json.Value) -> bool {
+    if !filters.is_array() || filters.len() == 0 { return false }
+    for i in 0..filters.len() {
+        let f = filters.at_view(i) ?? continue
         if !isocast.proto.flag(f, "enabled", true) { continue }
         let kind = isocast.proto.text(f, "kind", "")
         if kind == "scroll" { return true }
-        if (kind == "shape_mask" || kind == "gradient_mask") &&
+        if (kind == "shape_mask" || kind == "gradient_mask" || kind == "source_mask") &&
             f.get_view("animations") is .Some(a) && a.len() != 0 {
             return true
         }
     }
     false
+}
+
+/// Whether a source has any enabled time-tracked video filter, without cloning
+/// its filter list.
+priv fn source_has_tracked_filter(src: isocast.proto.Source) -> bool {
+    filters_have_tracked_filter(src.filters)
 }
 
 /// Whether `src` has a `source_mask` filter targeting `target_id`, without
@@ -196,11 +206,21 @@ test "solid color lookup, cover filter check and Wasm demand index avoid copying
     let idx = build_wasm_demand_index(setup, 7, true)
     assert idx.pinned && idx.version == 7
     let d = Demand { version: 7, record: true }
+    // Dormant sidechain consumer ("ducked" not active) must not demand "key" or "mon".
     let dm_out = wasm_demand_from_index(idx, m, d, true, false, false, [], 30)
-    assert dm_out.pub_sources.contains("tone") && dm_out.pub_sources.contains("key") && !dm_out.pub_sources.contains("mon")
+    assert dm_out.pub_sources.contains("tone") && !dm_out.pub_sources.contains("key") && !dm_out.pub_sources.contains("mon")
     assert dm_out.iso_sources.contains("tone") && dm_out.any_output
     let dm_mon = wasm_demand_from_index(idx, m, d, false, false, true, ["mon"], 30)
     assert dm_mon.pub_sources.contains("mon") && !dm_mon.pub_sources.contains("tone") && dm_mon.iso_sources.is_empty()
-    let dm_dyn = wasm_demand_from_index(idx, m, d, true, false, false, ["mon"], 30)
-    assert dm_dyn.pub_sources.contains("mon")
+    // Once "ducked" is actively audible and "key" is an enabled key, "key" is demanded.
+    let d_act = Demand { version: 7, record: true }
+    for j in 0..m.voices.len() {
+        let v = m.voices[j]
+        let is_ducked = v.name == "ducked"
+        let is_key = v.name == "key"
+        d_act.sounds[j] = Sound { assigned: true, graph_gen: m.graph_gen, id_lo: v.id_lo, id_hi: v.id_hi,
+            active: is_ducked || v.name == "tone", key: is_key, gain: 1.0f32 }
+    }
+    let dm_key = wasm_demand_from_index(idx, m, d_act, true, false, false, [], 30)
+    assert dm_key.pub_sources.contains("key") && !dm_key.pub_sources.contains("mon")
 }

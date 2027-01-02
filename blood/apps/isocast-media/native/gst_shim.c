@@ -661,6 +661,7 @@ void isom_gst_close(uint64_t handle) {
 }
 
 int32_t isom_gst_open(const uint8_t *path, size_t path_len, uint32_t mode,
+                      const uint8_t *sink_caps, size_t sink_caps_len,
                       uint64_t deadline_ns,
                       uint64_t *out_info, size_t out_info_len,
                       uint8_t *out_text, size_t out_text_cap, uint32_t *out_text_len) {
@@ -738,6 +739,17 @@ int32_t isom_gst_open(const uint8_t *path, size_t path_len, uint32_t mode,
     }
     gst_object_ref_sink(decode);
     h->decode = decode;
+    if (mode != MODE_SCAN && sink_caps && sink_caps_len > 0 && sink_caps_len < 64u &&
+        memchr(sink_caps, 0, sink_caps_len) == NULL) {
+        char caps_buf[64];
+        memcpy(caps_buf, sink_caps, sink_caps_len);
+        caps_buf[sink_caps_len] = '\0';
+        GstCaps *forced = gst_caps_from_string(caps_buf);
+        if (forced) {
+            g_object_set(decode, "sink-caps", forced, (void *)NULL);
+            gst_caps_unref(forced);
+        }
+    }
 
     if (!gst_bin_add(GST_BIN(h->pipeline), source)) {
         drop_floating(source);
