@@ -293,7 +293,7 @@ if [ "$here" != "$(cd "$lib" && pwd -P)" ]; then
     install -m 755 "$here/lib/libvo-aacenc.so.0" "$lib/lib/"
     install -m 644 "$here/lib/NOTICE-vo-aacenc" "$lib/lib/"
   fi
-  if [ "$engine_only" = 0 ] && [ -d "$here/fonts" ]; then
+  if { [ "$engine_only" = 0 ] || [ -f "$here/isocastd-blood" ]; } && [ -d "$here/fonts" ]; then
     mkdir -p "$lib/fonts"
     install -m 644 "$here"/fonts/* "$lib/fonts/"
   fi

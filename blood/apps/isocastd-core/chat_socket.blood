@@ -3,10 +3,18 @@ namespace isocastd_core
 priv struct FeedJob {
     serial: u64 = 0, slot: u64 = 0, endpoint: str = "", site: str = "", channel: str = "",
     eventsub: bool = false, cursor: Option<str> = .None,
+    kick_api: str = "",
+    bearer: secrets.Secret = secrets.Secret.new([]),
+    api_key: secrets.Secret = secrets.Secret.new([]),
+}
+
+priv fn wipe_feed_job(mut job: FeedJob) {
+    job.bearer.wipe()
+    job.api_key.wipe()
 }
 
 priv enum FeedItem {
-    Joined, Row(chat.Event), Lost, Unconfirmed, Denied(str),
+    Joined, Row(chat.Event), Lost, Unconfirmed, AuthExpired, Denied(str),
     Page { cursor: Option<str>, interval: u64 },
 }
 
@@ -17,7 +25,7 @@ priv struct FeedSession {
     decoder: obsws.Framer = obsws.Framer.new(.Client, 65536),
     irc: chat.twitch.IrcClient = chat.twitch.IrcClient.new(),
     joined: bool = false, welcome: bool = false, asked: bool = false, heard: u64 = 0,
-    join_by: u64 = 0, closing: u64 = 0, end: FeedItem = .Lost,
+    join_by: u64 = 0, closing: u64 = 0, kick_room: u64 = 0, end: FeedItem = .Lost,
 }
 
 priv fn feed_session(job: FeedJob) -> FeedSession fails { Fault } {
@@ -62,7 +70,8 @@ priv fn feed_open(mut feed: FeedSession) needs { Host } fails { Fault } {
         feed_send(mut feed, 1, "NICK justinfan$guest")?
         feed_send(mut feed, 1, join[0..join.len()-2])?
     } else if feed.job.site == "kick" {
-        let room = std.num.parse_u64(feed.job.channel) ?? 0
+        let room = if feed.kick_room != 0 { feed.kick_room } else { std.num.parse_u64(feed.job.channel) ?? 0 }
+        if room == 0 { fail fault("invalid Kick chatroom ID") }
         feed_send(mut feed, 1, chat.kick.build_subscribe(room))?
     }
 }
@@ -195,23 +204,92 @@ priv fn feed_request(mut feed: FeedSession, target: WebTarget) -> str needs { Ho
         let query = chat.youtube.build_list_query(feed.job.channel, feed.job.cursor, 200) ?? fail fault("invalid live chat ID")
         path.push(if path.contains("?") { "&" } else { "?" })
         path.push(query)
+        headers.push("Accept: application/json\r\n")
+        let bearer = feed.job.bearer.expose()
+        let api_key = feed.job.api_key.expose()
+        if !bearer.is_empty() {
+            for b in bearer { if b < 33 || b > 126 { fail fault("invalid chat token") } }
+            let tok = std.text.from_utf8_slice(bearer) ?? fail fault("invalid chat token")
+            defer std.text.zeroize(mut tok)
+            headers.push("Authorization: Bearer $tok\r\n")
+        } else if !api_key.is_empty() {
+            for b in api_key { if b < 33 || b > 126 { fail fault("invalid chat API key") } }
+            let key = std.text.from_utf8_slice(api_key) ?? fail fault("invalid chat API key")
+            defer std.text.zeroize(mut key)
+            headers.push("X-Goog-Api-Key: $key\r\n")
+        }
     }
-    "GET $path HTTP/1.1\r\nHost: ${target.authority}\r\n${headers}\r\n"
+    let out = "GET $path HTTP/1.1\r\nHost: ${target.authority}\r\n${headers}\r\n"
+    std.text.zeroize(mut headers)
+    out
+}
+
+priv fn resolve_kick_room(mut feed: FeedSession, bus: Outbound, wake: reactor.Waker) -> bool
+    needs { Host, reactor.Reactor, tlsx.Tls, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs } {
+    let direct = std.num.parse_u64(feed.job.channel) ?? 0
+    if direct > 0 { feed.kick_room = direct; return true }
+    if feed.job.kick_api.is_empty() {
+        feed.end = .Denied("Enter the numeric Kick chatroom ID")
+        return false
+    }
+    let slug = chat.kick.normalize_channel(feed.job.channel)
+    if slug.is_empty() {
+        feed.end = .Denied("Invalid Kick channel name")
+        return false
+    }
+    let base = feed.job.kick_api.trim_matches("/")
+    let .Ok(lt) = (try web_target("$base/api/v2/channels/$slug/chatroom")) else {
+        feed.end = .Denied("Invalid Kick lookup endpoint")
+        return false
+    }
+    if lt.websocket {
+        feed.end = .Denied("Invalid Kick lookup endpoint")
+        return false
+    }
+    let req = "GET ${lt.path} HTTP/1.1\r\nHost: ${lt.authority}\r\nAccept: application/json\r\nUser-Agent: Isocast/$PRODUCT\r\nConnection: close\r\n\r\n"
+    let .Ok(r) = (try web_exchange(bus, wake, lt, req, mut feed)) else {
+        feed.end = .Denied("Could not look up Kick channel; enter its numeric chatroom ID")
+        return false
+    }
+    if r.status == 200 && chat.kick.parse_chatroom_id(r.body) is .Some(rid) {
+        feed.kick_room = rid
+        return true
+    }
+    feed.end = .Denied("Could not look up Kick channel; enter its numeric chatroom ID")
+    false
 }
 
 priv fn feed_read(mut feed: FeedSession, bus: Outbound, wake: reactor.Waker)
     needs { Host, reactor.Reactor, tlsx.Tls, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs } fails { Fault } {
+    if feed.job.site == "kick" && !resolve_kick_room(mut feed, bus, wake) { return }
     let target = web_target(feed.job.endpoint)?
     let request = feed_request(mut feed, target)?
+    defer std.text.zeroize(mut request)
     let r = web_exchange(bus, wake, target, request, mut feed)?
-    if !target.websocket && r.status == 200 { feed_page(mut feed, r.body, bus, wake)? }
+    if !target.websocket {
+        if r.status == 200 { feed_page(mut feed, r.body, bus, wake)? }
+        else if r.status == 401 { feed.end = .AuthExpired }
+        else if r.status == 403 {
+            if platform.parse_oauth_error(r.body) == .Some("quota_exceeded") {
+                feed.end = .Denied("YouTube API quota exceeded; try again later")
+            } else if feed.job.bearer.expose().is_empty() && feed.job.api_key.expose().is_empty() {
+                feed.end = .AuthExpired
+            } else {
+                feed.end = .Denied("YouTube live chat access denied")
+            }
+        } else if r.status == 404 {
+            feed.end = .Denied("YouTube live chat not found or ended")
+        }
+    }
 }
 
-priv fn read_one_feed(bus: Outbound, wake: reactor.Waker, job: FeedJob)
+priv fn read_one_feed(bus: Outbound, wake: reactor.Waker, move job: FeedJob)
     needs { Host, reactor.Reactor, tlsx.Tls, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs } {
+    defer wipe_feed_job(mut job)
     if web_cancelled(bus, job) { return }
     let end = FeedItem.Lost
     if (try feed_session(job)) is .Ok(feed) {
+        defer wipe_feed_job(mut feed.job)
         if (try feed_read(mut feed, bus, wake)).is_err() && feed.closing == 0 { feed.end = .Lost }
         end = feed.end.clone()
     }
@@ -230,8 +308,8 @@ priv fn feed_worker(bus: Outbound, wake: reactor.Waker, slot: u64)
     let first = pipes[slot].jobs.recv() ?? return
     scope {
         let next = fork { if slot+1 < bus.feeds.len() { feed_worker(bus, wake, slot+1) } }
-        read_one_feed(bus, wake, first)
-        while (try pipes[slot].jobs.recv()) is .Ok(job) { read_one_feed(bus, wake, job) }
+        read_one_feed(bus, wake, move first)
+        while (try pipes[slot].jobs.recv()) is .Ok(job) { read_one_feed(bus, wake, move job) }
         next.join_ok()
     }
 }

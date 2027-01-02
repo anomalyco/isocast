@@ -54,6 +54,8 @@ priv struct SceneCacheKey {
     h: u32,
     fmt: frame.PixelFormat,
     still: bool,
+    anim_still: bool = true,
+    anim_on_air_ns: Option<i64> = .None,
 }
 
 @derive(std.Eq)
@@ -61,6 +63,7 @@ priv struct MaskCacheKey {
     domain: CacheDomain,
     id: str,
     still: bool,
+    anim_still: bool = true,
 }
 
 @derive(std.Eq)
@@ -164,12 +167,18 @@ priv struct LayoutCtx {
     domain: CacheDomain = .Live,
     pre_solved: bool = false,
     sized_top: bool = false,
+    anim_still: bool = true,
+    anim_now_ns: i64 = 0,
+    anim_on_air_ns: Option<i64> = .None,
+    pre_trees: Vec<SolvedSceneTree> = [],
+    active_looks: Vec<ActiveLook> = [],
 }
 
 priv struct ResolvedLayoutEntry {
     key: LayoutCacheKey,
     ok: bool,
     items: Vec<isocast.proto.Item>,
+    nodes: Vec<TreeNode> = [],
 }
 
 priv struct LayoutCache {
@@ -177,6 +186,7 @@ priv struct LayoutCache {
     data_version: u64 = 0,
     file_ver: u64 = 0,
     entries: Vec<ResolvedLayoutEntry> = [],
+    anim: AnimState = AnimState {},
 }
 
 /// Priority tier for `engine.blood`'s extra outputs so public outputs always
@@ -686,97 +696,10 @@ priv fn extra_layout_raw(setup: isocast.proto.Setup, selected: u64, canvas_id: s
     .Some(layout.to_owned())
 }
 
-priv fn raw_scene_at(setup: isocast.proto.Setup, selected: u64) -> Option<std.json.Value> {
-    let scenes = setup.raw.get_view("scenes") ?? return .None
-    let raw = scenes.at_view(selected) ?? return .None
-    .Some(raw.to_owned())
-}
-
 priv fn raw_scene_uses_layout(setup: isocast.proto.Setup, selected: u64) -> bool {
     let .Some(scenes) = setup.raw.get_view("scenes") else { return false }
     let .Some(raw) = scenes.at_view(selected) else { return false }
-    scene_uses_layout(raw)
-}
-
-priv fn cached_scene_items(
-    mut lcache: LayoutCache,
-    lctx: LayoutCtx,
-    setup: isocast.proto.Setup,
-    d: Demand,
-    selected: u64,
-    canvas_id: str,
-    canvas: isocast.proto.Canvas,
-    use_active_motion: bool,
-    is_nested: bool,
-) -> (Vec<isocast.proto.Item>, bool) needs { typeset.Typeset } {
-    if selected >= setup.scenes.len() { return ([], true) }
-    if lcache.version != d.version || lcache.data_version != d.data_version || lcache.file_ver != lctx.file_ver {
-        lcache.version = d.version
-        lcache.data_version = d.data_version
-        lcache.file_ver = lctx.file_ver
-        lcache.entries.clear()
-    }
-    let sid = setup.scenes[selected].id.clone()
-    let extra_raw = extra_layout_raw(setup, selected, canvas_id)
-    let has_extra = extra_raw.is_some()
-    let raw_uses_css = !has_extra && !canvas_id.is_empty() && raw_scene_uses_layout(setup, selected)
-    let reflow_extra = !canvas_id.is_empty() && (has_extra || raw_uses_css)
-    // When setup was already solved by motion.blood (Cover via solve_cover_setup_files,
-    // restricted snapshot via resolve_filtered_snap_setup, or active uncovered scene via
-    // scene_motion_with_data), use the pre-solved items directly instead of re-solving.
-    if !reflow_extra {
-        if d.covered || lctx.pre_solved {
-            return (setup.scenes[selected].items.clone(), true)
-        }
-        if use_active_motion && selected == d.scene && canvas_id.is_empty() {
-            return (setup.scenes[selected].items.clone(), true)
-        }
-    } else if (d.covered || lctx.pre_solved) && !is_nested && has_extra {
-        // solve_scene_layout_setup_files already materialized root extra-canvas solved items into raw_layout.
-        if extra_raw is .Some(v) {
-            return (isocast.proto.scene(v, canvas).items, true)
-        }
-    }
-    let layout_canvas = if reflow_extra { canvas } else { setup.canvas }
-    let eff_canvas_id = if reflow_extra { canvas_id.clone() } else { "" }
-    let sized_inline = !d.covered && !lctx.pre_solved && !is_nested && eff_canvas_id.is_empty() && lctx.sized_top
-    let eff_domain = if d.covered { cover_cache_domain(lctx.domain) } else { lctx.domain }
-    let key = LayoutCacheKey {
-        domain: eff_domain,
-        scene_id: sid.clone(),
-        canvas_id: eff_canvas_id,
-        w: layout_canvas.width,
-        h: layout_canvas.height,
-        sized: sized_inline,
-    }
-    for e in lcache.entries {
-        if e.key == key {
-            return (e.items.clone(), e.ok)
-        }
-    }
-    let raw_layout = match extra_raw {
-        .Some(v) => v.clone(),
-        .None => match raw_scene_at(setup, selected) {
-            .Some(v) => v,
-            .None => return (setup.scenes[selected].items.clone(), true),
-        },
-    }
-    let sources = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
-    // Cover never reads runtime bound data; uncovered/restricted callers use lctx.values
-    // (already stripped to allowed prefixes for restricted snapshots).
-    let eff_values = if d.covered { std.json.Value.Null } else { lctx.values.clone() }
-    let (resolved_items, ok) = if scene_uses_layout(raw_layout) {
-        let res = solve_static_layout_files(raw_layout, sid, layout_canvas, sources.view_of(),
-            eff_values, lctx.file_texts, sized_inline)
-        if res.ok { (res.items, true) } else { (Vec.new<isocast.proto.Item>(), false) }
-    } else {
-        (isocast.proto.scene(raw_layout, layout_canvas).items, true)
-    }
-    if lcache.entries.len() >= MAX_LAYOUT_CACHE_ENTRIES {
-        let _ = lcache.entries.try_remove(0)
-    }
-    lcache.entries.push(ResolvedLayoutEntry { key, ok, items: resolved_items.clone() })
-    (resolved_items, ok)
+    scene_has_css_layout(raw)
 }
 
 // --- Scene filters & full source_mask evaluation ---
@@ -954,7 +877,7 @@ priv fn resolve_mask_source(
     if mask_depth >= isocast.proto.MAX_MASK_DEPTH || (visited_sources.any { s => s == src_id }) {
         return (.None, ResolveStatus { incomplete: true, caller_bound: true })
     }
-    let ckey = MaskCacheKey { domain, id: src_id.clone(), still: view.still }
+    let ckey = MaskCacheKey { domain, id: src_id.clone(), still: view.still, anim_still: lctx.anim_still }
     for entry in pool.mask_source_cache {
         if entry.key == ckey {
             let st = ResolveStatus { incomplete: entry.result.is_none(), layout_failed: entry.layout_failed }
@@ -1086,6 +1009,8 @@ priv fn resolve_scene_surface(
     let ckey = SceneCacheKey {
         domain, scene_id: scene_id.clone(), canvas_id: eff_cid.clone(),
         w: cw, h: ch, fmt, still: view.still,
+        anim_still: lctx.anim_still,
+        anim_on_air_ns: if lctx.anim_still { .None } else { lctx.anim_on_air_ns },
     }
     for entry in pool.scene_cache {
         if entry.key == ckey {
@@ -1107,13 +1032,6 @@ priv fn resolve_scene_surface(
     next_scenes.push(ActiveScene { id: scene_id.clone(), canvas: active_canvas })
 
     let status = ResolveStatus {}
-    let (items, ok) = cached_scene_items(mut lcache, lctx, setup, d, at, eff_cid, target_canvas, false, true)
-    if !ok {
-        status.incomplete = true
-        status.layout_failed = true
-        pool.scene_cache.push(OffscreenCachedScene { key: ckey, surf: .None, incomplete: true, layout_failed: true })
-        return (.None, status)
-    }
     let sub_view = View {
         width: cw, height: ch, canvas: eff_cid.clone(),
         slot: view.slot, pattern_slot: view.pattern_slot,
@@ -1122,11 +1040,17 @@ priv fn resolve_scene_surface(
     let sub = compositor.Scene.new(cw, ch, d.epoch)
     sub.background = compositor.Rgba.transparent()
     sub.time_ns = view.time_ns
-    draw_items_resolved(
-        mut gpu, caps, mut pool, mut lcache, lctx, mut sub, setup, d, items, target_canvas,
-        index, live, clips, at, eff_cid, sub_view, domain, limit,
+    let ok = render_scene_items_resolved(
+        mut gpu, caps, mut pool, mut lcache, lctx, mut sub, setup, d, target_canvas,
+        index, live, clips, at, eff_cid, sub_view, domain, false, true, limit,
         visited_sources, next_scenes.view_of(), mask_depth, scene_depth + 1, mut status,
     )
+    if !ok {
+        status.incomplete = true
+        status.layout_failed = true
+        pool.scene_cache.push(OffscreenCachedScene { key: ckey, surf: .None, incomplete: true, layout_failed: true })
+        return (.None, status)
+    }
     if sub.truncated_layers > 0 || (d.covered && status.layout_failed) {
         status.incomplete = true
         if !status.caller_bound {
@@ -1217,7 +1141,7 @@ priv fn resolve_mask_scene(
         (visited_scenes.any { s => s.id == scene_id && s.canvas.is_empty() }) {
         return (.None, ResolveStatus { incomplete: true, caller_bound: true })
     }
-    let ckey = MaskCacheKey { domain, id: scene_id.clone(), still: view.still }
+    let ckey = MaskCacheKey { domain, id: scene_id.clone(), still: view.still, anim_still: lctx.anim_still }
     for entry in pool.mask_scene_cache {
         if entry.key == ckey {
             let st = ResolveStatus { incomplete: entry.result.is_none(), layout_failed: entry.layout_failed }
@@ -1227,10 +1151,14 @@ priv fn resolve_mask_scene(
     if pool.renders_done >= pool.render_limit || pool.visits >= MAX_OFFSCREEN_VISITS {
         return (.None, ResolveStatus { incomplete: true, caller_bound: true })
     }
-    // Always evaluate mask_scene on the main canvas (matching Rust snapshot.rs / oracle_masks B5)
-    // with a fresh scene_depth = 0 (recursion is bounded by mask_depth, visited_scenes, and budgets).
+    // Always evaluate mask_scene on the main canvas with on_air = epoch and a
+    // fresh scene_depth = 0 (bounded by mask_depth, visited_scenes, and budgets).
+    let mask_lctx = LayoutCtx {
+        anim_on_air_ns: if lctx.anim_still { .Some(0i64) } else { .Some(if lcache.anim.has_epoch { lcache.anim.epoch_ns } else { lctx.anim_now_ns }) },
+        ..lctx.clone()
+    }
     let (raw_res, st) = resolve_scene_surface(
-        mut gpu, caps, mut pool, mut lcache, lctx, setup, d, index, view, live, clips,
+        mut gpu, caps, mut pool, mut lcache, mask_lctx, setup, d, index, view, live, clips,
         domain, scene_id, "", .Bgra8, visited_sources, visited_scenes,
         mask_depth + 1, 0u32, limit,
     )
@@ -1648,6 +1576,9 @@ priv fn compose_resolved(
             domain: cov_dom,
             pre_solved: true,
             sized_top: false,
+            anim_still: lctx.anim_still,
+            anim_now_ns: lctx.anim_now_ns,
+            pre_trees: lctx.pre_trees.clone(),
         }
         return compose_resolved_body(mut gpu, caps, mut pool, mut lcache, cov_lctx, setup, d, index, view,
             [], safe, .None, mut screen, decor, false, cov_dom, limit)
@@ -1757,10 +1688,18 @@ priv fn compose_resolved_body(
 
     let scene_fmt = if setup.canvas.bit_depth > 8 && caps.supports_fp16 { frame.PixelFormat.Rgba16Float } else { frame.PixelFormat.Bgra8 }
     let draw_view = View { width: render_w, height: render_h, ..view.clone() }
+    let root_lctx = if lctx.anim_still || lctx.anim_on_air_ns.is_some() {
+        lctx.clone()
+    } else {
+        let oa = anim_lookup_on_air(mut lcache.anim, view.canvas, sc.id, d.covered, lctx.anim_now_ns, !view.still)
+        LayoutCtx { anim_on_air_ns: .Some(oa), ..lctx.clone() }
+    }
     let can_cache_raw = has_sc_filters && overlay.is_none() && screen.screens.is_empty() && !use_active_motion
     let raw_key = SceneCacheKey {
         domain, scene_id: sc.id.clone(), canvas_id: view.canvas.clone(),
         w: render_w, h: render_h, fmt: scene_fmt, still: view.still,
+        anim_still: root_lctx.anim_still,
+        anim_on_air_ns: if root_lctx.anim_still { .None } else { root_lctx.anim_on_air_ns },
     }
     if can_cache_raw {
         for entry in pool.raw_scene_cache {
@@ -1785,22 +1724,18 @@ priv fn compose_resolved_body(
     work.time_ns = view.time_ns
     if has_sc_filters { work.background = compositor.Rgba.transparent() }
 
-    let (items, ok) = if use_active_motion && layout_name.is_empty() && view.canvas.is_empty() && !d.covered && !lctx.pre_solved && selected == d.scene {
-        (setup.scenes[selected].items.clone(), true)
-    } else {
-        cached_scene_items(mut lcache, lctx, setup, d, selected, layout_name, target_canvas, use_active_motion, false)
-    }
-    if !ok && d.covered { return scene }
     let root_scenes: Vec<ActiveScene> = [ActiveScene {
         id: sc.id.clone(),
         canvas: if has_root_extra { view.canvas.clone() } else { "" },
     }]
-    let status = ResolveStatus { incomplete: !ok, layout_failed: !ok }
-    draw_items_resolved(
-        mut gpu, caps, mut pool, mut lcache, lctx, mut work, setup, d, items, target_canvas,
-        index, eff_live, eff_clips, selected, layout_name, draw_view, domain, limit,
+    let status = ResolveStatus {}
+    let ok = render_scene_items_resolved(
+        mut gpu, caps, mut pool, mut lcache, root_lctx, mut work, setup, d, target_canvas,
+        index, eff_live, eff_clips, selected, layout_name, draw_view, domain,
+        use_active_motion && view.canvas.is_empty(), false, limit,
         [], root_scenes.view_of(), 0, 0, mut status,
     )
+    if !ok && d.covered { return scene }
     // Any nested extra-canvas CSS layout failure under Cover fails closed to full black.
     if d.covered && status.layout_failed {
         if can_cache_raw && !status.caller_bound {

@@ -180,7 +180,7 @@ priv fn collect_request_secrets(raw: [u8], mut rs: ReportSecrets) {
             let start = i
             while i < body.len() && body.byte(i) != '&' { i += 1 }
             if (try body[start..i].split_once("=")) is .Ok(pair) {
-                if pair.before is "code" | "code_verifier" | "client_secret" | "refresh_token" | "access_token" {
+                if pair.before is "code" | "code_verifier" | "client_secret" | "refresh_token" | "access_token" | "device_code" {
                     if !pair.after.is_empty() {
                         push_report_seed(mut rs, pair.after)
                         let decoded = std.text.with_capacity(pair.after.len())
@@ -201,7 +201,14 @@ priv fn collect_live_secrets(s: Server, mut rs: ReportSecrets) {
         mark_incomplete(mut rs, "credential pin capacity was exceeded")
     }
     for entry in s.pins.accounts {
-        for v in entry.values { push_report_seed(mut rs, v.expose()) }
+        let is_code = entry.account.ends_with(":user_code")
+        for v in entry.values {
+            push_report_seed(mut rs, v.expose())
+            if is_code && (try std.text.from_utf8_slice(v.expose())) is .Ok(code) {
+                defer std.text.zeroize(mut code)
+                push_ci_seed(mut rs, code)
+            }
+        }
     }
     for entry in s.pins.live_rtc {
         push_report_seed(mut rs, entry.value.expose())
@@ -253,7 +260,15 @@ priv fn collect_live_secrets(s: Server, mut rs: ReportSecrets) {
     if s.upload.pending is .Some(call) && call.job is .Some(.Upload(job)) {
         push_report_seed(mut rs, job.key)
     }
-    for cfg in s.accounts.providers { push_report_seed(mut rs, cfg.secret.expose()) }
+    for cfg in s.accounts.providers {
+        push_report_seed(mut rs, cfg.secret.expose())
+        push_report_seed(mut rs, cfg.api_key.expose())
+    }
+    if s.accounts.device is .Some(d) {
+        push_report_seed(mut rs, d.device_code.expose())
+        push_report_seed(mut rs, d.user_code)
+        push_ci_seed(mut rs, d.user_code)
+    }
     if s.accounts.login is .Some(v) {
         push_report_seed(mut rs, v.state)
         push_report_seed(mut rs, v.verifier)
@@ -620,4 +635,29 @@ test "credential pins, live WebRTC tracking, destination accounts and mask-safe 
     assert accounts.any { p => p.0 == "canvas:vertical:main:twitch" }
     assert accounts.any { p => p.0 == "canvas:square:yt:youtube" }
     assert !(accounts.any { p => p.0.contains("twitch:rtmps://x.example.invalid") })
+}
+
+test "device-code activation user_code is redacted while active and after cancel" {
+    provide { Host.Disabled } {
+        let s = deferred_test_server(r#"{"canvas":{"width":320,"height":180,"fps":30},"sources":[],"scenes":[{"id":"main","items":[]}]}"#)?
+        defer { s.key.wipe(); wipe_pins(mut s.pins); end_device(mut s.accounts) }
+        s.accounts.device = .Some(DeviceLogin {
+            device_code: secrets.Secret.new("DEV-OPAQUE-9999"),
+            user_code: "WXYZ-1234",
+            verification_uri: "https://www.twitch.tv/activate?device-code=WXYZ-1234",
+            scopes: [], interval_us: 5000000, next_poll_us: 5000000, expires_us: 60000000,
+        })
+        pin_credential(mut s.pins, "oauth.twitch.test:user_code", "WXYZ-1234")
+        let rs = ReportSecrets {}
+        defer wipe_report_secrets(mut rs)
+        collect_live_secrets(s, mut rs)
+        let active = scrub_with_report_secrets(rs, "code WXYZ-1234 / wxyz-1234 / DEV-OPAQUE-9999 failed")
+        assert !active.contains("WXYZ-1234") && !active.contains("wxyz-1234") && !active.contains("DEV-OPAQUE-9999")
+        end_device(mut s.accounts)
+        let rs2 = ReportSecrets {}
+        defer wipe_report_secrets(mut rs2)
+        collect_live_secrets(s, mut rs2)
+        let after = scrub_with_report_secrets(rs2, "cancelled WXYZ-1234 and wxyz-1234")
+        assert !after.contains("WXYZ-1234") && !after.contains("wxyz-1234")
+    }
 }

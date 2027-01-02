@@ -905,3 +905,201 @@ test "Windows app and exclude selectors pin resolved paths and map Disabled stat
         assert ports[0].stream.is_none() && ports[0].state == 4 && ports[0].pinned.is_empty()
     }
 }
+
+priv layer CameraPermAudioHost(camera_granted: bool): Host needs { Host } {
+    fn os_rpc(method: str, _params: str) -> str {
+        if method == "permissions" {
+            let cam = if camera_granted { "granted" } else { "denied" }
+            return "{\"microphone\":\"granted\",\"camera\":\"$cam\",\"system_audio\":\"granted\"}"
+        }
+        ""
+    }
+    ..
+}
+
+test "macOS muxed iPhone/iPad screen audio matches only by id or whole name and requires camera permission" {
+    let mac_mic = audiograph.Device { uid: "mac", name: "MacBook Mic", input: true, channels: 1, sample_rate: 48000,
+        is_default: false, transport: 0, is_bluetooth_hfp: false }
+    let phone_mic = audiograph.Device { uid: "mic", name: "Ryan iPhone Microphone", input: true, channels: 1, sample_rate: 48000,
+        is_default: false, transport: 0, is_bluetooth_hfp: false }
+    let phone_screen = audiograph.Device { uid: "screen", name: "Ryan iPhone", input: true, channels: 2, sample_rate: 48000,
+        is_default: false, transport: 0, is_bluetooth_hfp: false, is_device_screen: true }
+    let all: Vec<audiograph.Device> = [mac_mic.clone(), phone_mic, phone_screen.clone()]
+    assert audio_device(SoundPort { id: "m", kind: "microphone", query: "iPhone" }, "macos", all)?.uid == "mic"
+    assert audio_device(SoundPort { id: "m", kind: "microphone", query: "Ryan iPhone" }, "macos", all)?.uid == "mic"
+    assert audio_device(SoundPort { id: "m", kind: "microphone", query: "screen" }, "macos", all)?.uid == "screen"
+    let no_pm: Vec<audiograph.Device> = [mac_mic, phone_screen.clone()]
+    assert (try audio_device(SoundPort { id: "m", kind: "microphone", query: "iPhone" }, "macos", no_pm)).is_err()
+    assert audio_device(SoundPort { id: "m", kind: "microphone", query: "ryan iphone" }, "macos", no_pm)?.uid == "screen"
+    let only_screen: Vec<audiograph.Device> = [audiograph.Device { is_default: true, ..phone_screen.clone() }]
+    assert (try audio_device(SoundPort { id: "m", kind: "microphone", query: "default" }, "macos", only_screen)).is_err()
+
+    // init_device matches Rust Devices::find_microphone (never default or substring for device_screen).
+    let inv = isocast.proto.parse_json(r#"{"cameras":[{"id":"screen","name":"Ryan iPhone","kind":"device_screen"}],"microphones":[{"id":"screen","name":"Ryan iPhone","default":false},{"id":"mac","name":"MacBook Mic","default":false}]}"#)?
+    assert init_device(inv, "microphones", "default")? == "mac"
+    assert (try init_device(inv, "microphones", "iPhone")).is_err()
+    assert init_device(inv, "microphones", "ryan iphone")? == "screen"
+    assert init_device(inv, "microphones", "screen")? == "screen"
+
+    // pull_audio blocks a device_screen mic with state=2 when camera permission is denied, and opens when granted.
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30}}"#)?
+    let sec = mediatime.TICKS_PER_SEC
+    let d = Demand { epoch: 1 }
+    let st_denied = std.sync.Shared.new_mutex(FakeAudioState { devices: [phone_screen.clone()] })
+    defer std.sync.Shared.release_mutex(move st_denied)
+    provide { Host.Disabled, CameraPermAudioHost(false), FakeAudioIo(st_denied), reactor.Reactor.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+        let ports = Vec.new_linear<Endpoint>()
+        defer close_audio(move ports)
+        let isos: Vec<IsoAudio> = []
+        reconcile_audio(mut ports, [SoundPort { id: "ios", kind: "microphone", query: "screen" }])
+        pull_audio(b, mut ports, mut isos, "macos", setup, 1 * sec, 0, d, false)
+        assert st_denied.with_mutex { s => s.opens } == 0 && ports[0].state == 2
+    }
+    let st_ok = std.sync.Shared.new_mutex(FakeAudioState { devices: [phone_screen] })
+    defer std.sync.Shared.release_mutex(move st_ok)
+    provide { Host.Disabled, CameraPermAudioHost(true), FakeAudioIo(st_ok), reactor.Reactor.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+        let ports = Vec.new_linear<Endpoint>()
+        defer close_audio(move ports)
+        let isos: Vec<IsoAudio> = []
+        reconcile_audio(mut ports, [SoundPort { id: "ios", kind: "microphone", query: "screen" }])
+        pull_audio(b, mut ports, mut isos, "macos", setup, 1 * sec, 0, d, false)
+        assert st_ok.with_mutex { s => s.opens } == 1 && ports[0].state == 1 && ports[0].stereo
+    }
+}
+
+priv struct ScreenWarmState {
+    devices: Vec<audiograph.Device> = [],
+    warming: bool = false,
+}
+
+priv layer ScreenInvHost(state: std.sync.Shared<std.sync.Mutex<ScreenWarmState>>): Host needs { Host } {
+    fn inventory(_cameras: bool, sound: bool, _screens: bool) -> std.json.Value {
+        // Intentionally omit camera rows to verify the audio-row screen flag is authoritative.
+        let devs = if sound { state.with_mutex { s => s.devices.clone() } } else { [] }
+        inventory([], devs)
+    }
+    fn os_rpc(method: str, _params: str) -> str {
+        if method == "device_screens_warming" {
+            return if (state.with_mutex { s => s.warming }) { "1" } else { "0" }
+        }
+        if method == "permissions" {
+            return r#"{"microphone":"granted","camera":"granted","system_audio":"granted"}"#
+        }
+        ""
+    }
+    ..
+}
+
+test "macOS screen audio stays excluded from implicit match, enrich, saved fallback and default, and honors cold-start wait" {
+    let studio_screen = audiograph.Device { uid: "ios-1", name: "Studio iPhone", model: "iPhone", input: true,
+        channels: 2, sample_rate: 48000, is_default: false, transport: 0, is_bluetooth_hfp: false, is_device_screen: true }
+    let default_named_screen = audiograph.Device { uid: "ios-def", name: "Default", model: "iPhone", input: true,
+        channels: 2, sample_rate: 48000, is_default: false, transport: 0, is_bluetooth_hfp: false, is_device_screen: true }
+    let mac_mic = audiograph.Device { uid: "mac", name: "MacBook Mic", model: "BuiltIn", input: true,
+        channels: 1, sample_rate: 48000, is_default: true, transport: 0, is_bluetooth_hfp: false }
+
+    // Implicit default stereo keeps second_channel = None; explicit [1, 2] sets Some(1).
+    let imp_open = audio_device(SoundPort { id: "m", kind: "microphone", query: "ios-1" }, "macos", [studio_screen.clone()])?
+    assert imp_open.stereo && imp_open.first_channel == 0 && imp_open.second_channel.is_none() && imp_open.right_channel() == 1
+    let exp_open = audio_device(SoundPort { id: "m", kind: "microphone", query: "ios-1", first: 0, second: 1, channels: 2 }, "macos", [studio_screen.clone()])?
+    assert exp_open.stereo && exp_open.first_channel == 0 && exp_open.second_channel == .Some(1u32)
+
+    // 1. Microphone-only apply/enrich (no camera rows) -> live resolver must not save metadata or open the screen.
+    let hs = std.sync.Shared.new_mutex(ScreenWarmState { devices: [studio_screen.clone()] })
+    defer std.sync.Shared.release_mutex(move hs)
+    let prev_raw = isocast.proto.parse_json(r#"{"version":1,"name":"t","canvas":{"width":640,"height":360,"fps":30},"sources":[],"scenes":[{"id":"main","items":[]}],"recording":{"folder":"/tmp/t","program":{"encoder":{"codec":"h264"}}}}"#)?
+    let apply_params = isocast.proto.parse_json(r#"{"setup":{"version":1,"name":"t","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"m","kind":"microphone","device":"iPhone"}],"scenes":[{"id":"main","items":[]}],"recording":{"folder":"/tmp/t","program":{"encoder":{"codec":"h264"},"audio":["m"]}}}}"#)?
+    let enriched = provide { Host.Disabled, ScreenInvHost(hs), std.sys.MemFs } {
+        enrich_apply_params(prev_raw, apply_params, "macos")
+    }
+    let en_setup_raw = isocast.proto.get(enriched, "setup")
+    let en_src = isocast.proto.items(isocast.proto.get(en_setup_raw, "sources"))[0]
+    assert isocast.proto.get(en_src, "device_name").is_null() && isocast.proto.get(en_src, "device_model").is_null()
+    let en_setup = isocast.proto.from_setup(en_setup_raw)?
+    let wanted = audio_ports(en_setup, [])
+    assert wanted.len() == 1
+    let warn: Option<str> = .None
+    assert (try audio_device_with(wanted[0], "macos", [studio_screen.clone()], "", en_setup, [], mut warn)).is_err()
+
+    // 2. Pre-existing saved name/model must never substitute a screen for a missing ordinary mic.
+    let stale_port = SoundPort { id: "m", kind: "microphone", query: "missing-uid", device_name: "Studio iPhone", device_model: "iPhone" }
+    assert (try audio_device_with(stale_port, "macos", [studio_screen.clone()], "", en_setup, [], mut warn)).is_err()
+
+    // 3. apply_inventory strips the internal marker from public devices JSON while preserving it for init_setup.
+    provide { Host.Disabled, std.sys.MemFs } {
+        let s = hotkeys_test_server(r##"{"version":1,"name":"S","canvas":{"width":640,"height":360,"fps":30},"sources":[],"scenes":[{"id":"main","items":[]}],"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}}}"##)?
+        let raw_inv = inventory([], [default_named_screen.clone(), mac_mic.clone()])
+        apply_inventory(mut s, raw_inv, 100)
+        assert isocast.proto.get(cached_devices_value(s), "_device_screen_mics").is_null()
+        let out = isocast.control.Outcome { reply: .Immediate("") }
+        let res = init_setup(mut s, mut out, .LocalPerson { by: "local" }, isocast.proto.parse_json(r#"{"apply":false}"#)?)?
+        let srcs = isocast.proto.items(isocast.proto.get(isocast.proto.get(res, "setup"), "sources"))
+        let mic_rows = [r.clone() for r in srcs if isocast.proto.text(r, "kind", "") == "microphone"]
+        let init_notes = isocast.proto.strings(isocast.proto.get(res, "notes"))
+        assert mic_rows.len() == 1 && isocast.proto.text(mic_rows[0], "device", "") == "default"
+        assert init_notes.any { n => n.contains("MacBook Mic") }
+
+        // With only a screen literally named "Default", default/empty selects nothing.
+        apply_inventory(mut s, inventory([], [default_named_screen]), 200)
+        assert init_device(devices_with_screen_mics(s), "microphones", "default")? == ""
+        assert init_device(devices_with_screen_mics(s), "microphones", "")? == ""
+        let out_only = isocast.control.Outcome { reply: .Immediate("") }
+        let res_only = init_setup(mut s, mut out_only, .LocalPerson { by: "local" }, isocast.proto.parse_json(r#"{"apply":false}"#)?)?
+        let srcs_only = isocast.proto.items(isocast.proto.get(isocast.proto.get(res_only, "setup"), "sources"))
+        assert !(srcs_only.any { r => isocast.proto.text(r, "kind", "") == "microphone" })
+    }
+
+    // 4. pull_audio polls every 200 ms while warming for an explicit screen (both missing on
+    //    list and transient .Device on open), opens once ready, and fails once warming ends
+    //    without blocking ordinary mics.
+    let sec = mediatime.TICKS_PER_SEC
+    let d = Demand { epoch: 1 }
+    let base_setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30}}"#)?
+    let ps = std.sync.Shared.new_mutex(ScreenWarmState { warming: true })
+    defer std.sync.Shared.release_mutex(move ps)
+    let ast = std.sync.Shared.new_mutex(FakeAudioState { devices: [mac_mic] })
+    defer std.sync.Shared.release_mutex(move ast)
+    provide { Host.Disabled, ScreenInvHost(ps), FakeAudioIo(ast), reactor.Reactor.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+        let ports = Vec.new_linear<Endpoint>()
+        defer close_audio(move ports)
+        let isos: Vec<IsoAudio> = []
+        reconcile_audio(mut ports, [
+            SoundPort { id: "ord", kind: "microphone", query: "mac" },
+            SoundPort { id: "ios", kind: "microphone", query: "Studio iPhone" },
+            SoundPort { id: "gone", kind: "microphone", query: "missing-screen" },
+        ])
+        pull_audio(b, mut ports, mut isos, "macos", base_setup, 1 * sec, 0, d, false)
+        assert ports[0].state == 1
+        assert ports[1].state == 0 && ports[1].retry == 1 * sec + sec / 5
+        assert ports[2].state == 0 && ports[2].retry == 1 * sec + sec / 5
+        // Screen appears in list_devices, then open transiently returns .Device while warming.
+        ast.with_mutex { mut s => s.devices.push(studio_screen); s.open_err = .Some(.Device) }
+        pull_audio(b, mut ports, mut isos, "macos", base_setup, 1 * sec + sec / 5, 0, d, false)
+        assert ports[1].stream.is_none() && ports[1].state == 0 && ports[1].retry == 1 * sec + 2 * (sec / 5)
+        // Next 200 ms tick succeeds once open stops failing.
+        ast.with_mutex { mut s => s.open_err = .None; s.emit_block = true }
+        pull_audio(b, mut ports, mut isos, "macos", base_setup, 1 * sec + 2 * (sec / 5), 0, d, false)
+        assert ports[1].stream.is_some() && ports[1].state == 6 && ports[1].device == "ios-1" && (ast.with_mutex { s => s.opens }) == 2
+        ps.with_mutex { mut s => s.warming = false }
+        pull_audio(b, mut ports, mut isos, "macos", base_setup, 1 * sec + 3 * (sec / 5), 0, d, false)
+        assert ports[2].state == 3
+    }
+}
