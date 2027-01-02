@@ -613,7 +613,10 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
     let lcache = LayoutCache {}
     defer { release_anim_pins(mut lcache.anim); Surfaces.free_bank(EXIT_GHOST_BANK) ?? () }
     sync_temporal_sig_cache(mut lcache.temporal_sigs, setup, version)
-    if full_mode { sync_transition_media(mut trans, b, setup, cfg, true) }
+    if full_mode {
+        sync_transition_media(mut trans, b, setup, cfg, true)
+        flush_stinger_warnings(mut trans, b)
+    }
     let monitor_open = [false; 6]
     let monitor_spec = [Monitor {}; 6]
     let monitor_session = [0u64; 6]
@@ -628,6 +631,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
     defer Host.opus_close()
     let delay = completion_delay(cfg.gpu_fault)
     let gpu_rec = gpu_recovery_new(cfg.os, cfg.gpu_fault)
+    let lag_ticks = parse_media_lag_ticks(cfg.gpu_fault)
     let born = Host.wall()
     let holding = false
     let mon_pub = MonitorPub {}
@@ -944,6 +948,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         report_images(b, mut images)
         report_pictures(b, mut pic_bank)
         report_texts(b, mut text_bank)
+        flush_stinger_warnings(mut trans, b)
         if !reverted && scene_delayed {
             let held_scene: Option<u64> = if setup_applied {
                 setup.scenes.find_index { sc => sc.id == prev_scene_id }
@@ -1439,6 +1444,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         }
         let view_ids: Vec<u64> = []
         let view_forces: Vec<bool> = []
+        apply_test_media_lag(lag_ticks, d.debug && (route.disk || route.live), due, b)
         let lateness = elapsed_us(ticks(), due)
         let budget = 1000000u64/fps.to_u64()
         // finish_pictures just submitted one picture per active encoder.
@@ -1468,7 +1474,9 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         // admission at the split as usual so it can refill its own queue.
         let reset_pressure = start || cut || lateness <= budget*8
         if reset_pressure || !route.disk { split_wait_us = 0 }
-        let skip_program = !protect && shed_program(index, lateness, budget, split_wait_us)
+        let main_stride = program_shed_stride(index, lateness, budget, split_wait_us)
+        let skip_program = !protect && main_stride > 1 && index%main_stride != 0
+        let has_main = has_main_output(encs, route.program, d)
         if reset_pressure || split { iso_late = 0 } else { iso_late += 1 }
         let preview_fps = preview_limit(current, pins.preview)
         let next_view = 0u64
@@ -1511,18 +1519,23 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                 if rec_v && force && !due_rec { enc.force_next = true }
                 let v_force = rec_v && (force || enc.force_next)
                 let percent = admission(current, pins, v.source, v.canvas)
-                // Source ISOs yield before program under GPU pressure; stagger
-                // surviving pictures and retain original disk slots for exact
-                // gap accounting.
-                let behind = (iso_late >= 6 || lateness > budget*20) && (!route.program || !v.source.is_empty())
-                let iso_stride = if lateness > budget*30 { 16u64 } else if lateness > budget*15 { 8u64 } else { 4u64 }
-                let slot_for_admit = out_slot ?? frame_no
-                let thin = !protect && !v_force && !enc.bp.force_next && !admit_frame(slot_for_admit, next_view, percent, if behind { iso_stride } else { 1u64 })
+                // Source ISOs yield first, then unpinned extra canvases and
+                // extra stream encoders, before main program/stream. Once main
+                // sheds, pinned extra canvases also shed.
+                let d_stride = view_shed_stride(v, pins, index, lateness, budget, split_wait_us, iso_late, main_stride, has_main)
+                let slot_for_admit = if rec_v { out_slot ?? frame_no } else { index }
+                let want_stream = v.stream && !v.monitor && extra_stream_view_wants(setup, d, enc.bank, v)
+                let thin = !protect && !v_force && !enc.bp.force_next && !admit_frame(slot_for_admit, next_view, if rec_v { percent } else { 100u32 }, d_stride)
                 if thin && due_rec && !stalled && route.disk && !enc.rec.sink_retired && !source_failed && !disabled {
                     enc.next_pts += v_delta
                     route.lost += 1
                 }
-                if !stalled && ((v.monitor && draw_monitor) || (v.stream && !v.monitor && extra_stream_view_wants(setup, d, enc.bank, v)) ||
+                if thin && want_stream && !stalled {
+                    enc.next_pts += v_delta
+                    route.lost += 1
+                    if d.portrait_live && bank_stream_track(enc.bank) is .Some(tr) { note_stream_video_drop(b, tr, 1u64) }
+                }
+                if !stalled && ((v.monitor && draw_monitor) || (want_stream && !thin) ||
                     (due_rec && route.disk && !enc.rec.sink_retired && !source_failed && !disabled && !thin)) {
                     if rec_v { enc.force_next = false }
                     view_ids.push(next_view)
@@ -1531,8 +1544,13 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                 }
                 next_view += 1
             } else if !stalled && ((enc.session == 1 && route.program && !enc.rec.sink_retired) || main_streaming(d) || main_replaying(d)) {
-                if skip_program && !enc.bp.force_next { enc.next_pts += duration; route.lost += 1 }
-                else { outputs.push(target(mut enc)?) }
+                if skip_program && !enc.bp.force_next {
+                    enc.next_pts += duration
+                    route.lost += 1
+                    if d.live && main_streaming(d) && route.stream != 0 && enc.session == route.stream {
+                        note_stream_video_drop(b, 0u64, 1u64)
+                    }
+                } else { outputs.push(target(mut enc)?) }
             }
         }
         if !keep_lease {
@@ -1708,6 +1726,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             }
             put_gpu(mut gpu_slot, move gpu)
         }
+        flush_stinger_warnings(mut trans, b)
         if fatal_render is .Some(e) { win_lost = windows_gpu_loss_or_fail(cfg, e)?; break }
         let tick_lost = !lost_reason.is_empty()
         if tick_lost {
@@ -1771,7 +1790,10 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                 notice(b, .CoverApplied { epoch: d.epoch, drawn, active, take, file_slot: frame_no, on: d.covered })
             }
         }
-        for enc in mut encs { route.lost += take_bp_drops(mut enc) }
+        for enc in mut encs {
+            let bp = take_bp_drops(mut enc)
+            if bp > 0 { route.lost += bp; note_bp_stream_drop(b, enc, d, bp) }
+        }
         step_recovery(b, mut route, mut rec_state, mut encs, active, take, frame_no, fps, d, false, false, route.disk && frame_no%6 == 0)?
         route.forced = 0
         let audio_start = Host.mark()

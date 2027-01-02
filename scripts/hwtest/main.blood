@@ -173,9 +173,29 @@ priv fn run_tool(r: Run, watch: std.sys.SignalWatcher, tool: str, args: Vec<str>
     run_child(watch, tool, command(r, exe(r.kit, tool), args, seconds))?
 }
 
+priv fn rpc_timeout(method: str) -> u64 {
+    match method {
+        "hello" => 2,
+        "shutdown" => 10,
+        // Cold Vulkan/Mesa shader compilation and finalization can exceed 15 s
+        // on older or heavily throttled CPUs while the control loop stays idle.
+        "start" | "stop" => 45,
+        "screen_pick" => 190,
+        _ => 15,
+    }
+}
+
 priv fn rpc(r: Run, watch: std.sys.SignalWatcher, method: str, params: str) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Signals } fails { Problem } {
-    let out = run_tool(r, watch, "isocast-ctl", ["--json", "--no-start", "--socket", r.socket.clone(), "call", method.clone(), params.clone()],
-        if method == "hello" { 2 } else if method == "shutdown" { 3 } else if method == "screen_pick" { 190 } else { 15 })?
+    let seconds = rpc_timeout(method)
+    let out = match try run_tool(r, watch, "isocast-ctl",
+        ["--json", "--no-start", "--socket", r.socket.clone(), "call", method.clone(), params.clone()], seconds) {
+        .Ok(o) => o,
+        .Err(.Failed(why)) => {
+            if why == "isocast-ctl: timed out" { fail .Failed("$method: timed out (${seconds}s)") }
+            fail .Failed(why)
+        },
+        .Err(e) => fail e,
+    }
     if !(out.status is .Code { code: 0 }) {
         let raw = "${out.stdout} ${out.stderr}"
         fail issue(raw, method, r)
@@ -327,7 +347,7 @@ priv fn issue(raw: str, method: str, r: Run) -> Problem {
 
 priv fn end_daemon(r: Run, watch: std.sys.SignalWatcher, mut child: std.sys.IoChild) needs { std.sys.Process, std.sys.Fs, std.sys.Signals } fails { Problem } {
     let _ = call(r, watch, "shutdown")?
-    for _ in 0..60 {
+    for _ in 0..200 {
         if interrupted(watch) { fail .Interrupted }
         let exit = child.wait_within(50000000) ?? fail .Failed("daemon wait failed")
         if exit is .Some(.Code { code: 0 }) { return }
