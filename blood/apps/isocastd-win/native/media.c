@@ -2723,7 +2723,8 @@ void iso_still_drop(uint64_t still_id) {
 
 enum {
     SVG_PROC_SLOTS = 8,
-    SVG_MAX_INPUT = 16u * 1024u * 1024u,
+    // 16 MiB SVG/SVGZ + up to 4 MiB parent-supplied bundled fonts + ISV2 framing.
+    SVG_MAX_INPUT = 20u * 1024u * 1024u + 4096u,
     SVG_WALL_MS = 5000ULL,
     SVG_MAX_MEM = 768ULL * 1024ULL * 1024ULL,
     SVG_REPLY_PIPE_BUF = 1024u * 1024u,

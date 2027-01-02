@@ -1,0 +1,592 @@
+/// Linux system tray (StatusNotifierItem + com.canonical.dbusmenu) state,
+/// label escaping, menu serialization, and action dispatch.
+/// All actions reuse the app's existing `Msg` commands through `update()`.
+namespace isocast_ui
+
+pub const FRAME_TRAY_IDLE: u32 = 0u32
+pub const FRAME_TRAY_RECORDING: u32 = 1u32
+pub const FRAME_TRAY_PAUSED: u32 = 2u32
+pub const FRAME_TRAY_LIVE: u32 = 3u32
+
+priv const FRAME_TRAY_MAX_SCENES: u64 = 64u64
+priv const FRAME_TRAY_LABEL_CHARS: u64 = 64u64
+priv const FRAME_TRAY_LABEL_BYTES: u64 = 240u64
+
+/// Parsed wake line from `native/tray_linux.c`.
+@derive(Eq, Show)
+pub enum FrameTrayEvent {
+    Host(bool),
+    Act(str),
+}
+
+/// True when the "Keep in tray when closed" setting should be shown in Settings > General.
+pub fn frame_tray_setting_shown(m: Model, os: std.os.Os) -> bool {
+    os is .Linux && m.framex.tray_host
+}
+
+/// True when closing the window should hide it to the Linux system tray.
+pub fn frame_tray_keeps_window(m: Model, os: std.os.Os) -> bool {
+    os is .Linux && m.framex.tray_host && m.prefs.keep_in_tray
+}
+
+/// Window-close message honoring the Linux keep-in-tray preference when a tray host exists.
+pub fn frame_close_msg(m: Model, os: std.os.Os) -> Msg {
+    if frame_tray_keeps_window(m, os) { Msg.Hide } else { close_msg(os) }
+}
+
+/// Icon state shown in the tray: Live takes precedence over Recording/Paused.
+pub fn frame_tray_state(m: Model) -> u32 {
+    if m.stream is .Live { FRAME_TRAY_LIVE }
+    else if m.rec is .Recording { FRAME_TRAY_RECORDING }
+    else if m.rec is .Paused { FRAME_TRAY_PAUSED }
+    else { FRAME_TRAY_IDLE }
+}
+
+/// Tooltip text showing current state and elapsed time (no tabs/newlines).
+priv fn frame_tray_clean_text(raw: str) -> str {
+    frame_tray_escape_label(raw).replace("__", "_")
+}
+
+pub fn frame_tray_tooltip(m: Model) -> str {
+    let head = if m.remote_engine { "Isocast (${frame_tray_clean_text(far_engine_label(m))})" } else { "Isocast" }
+    if m.offline() {
+        if m.engine is .Down { return "$head - Offline" }
+        if m.remote_engine { return if m.farx.was_up { "$head - Reconnecting..." } else { "$head - Connecting..." } }
+        return "$head - Starting..."
+    }
+    let parts: Vec<str> = []
+    match m.stream {
+        .Live => parts.push("Live ${clock_text(m.now_ms.saturating_sub(m.live_since_ms))}")
+        .Connecting => parts.push("Connecting...")
+        .Reconnecting => parts.push("Reconnecting...")
+        .Ending => parts.push("Ending stream...")
+        _ => {}
+    }
+    match m.rec {
+        .Recording => parts.push("Recording ${clock_text(m.elapsed_ms())}")
+        .Paused => parts.push("Paused ${clock_text(m.elapsed_ms())}")
+        .Starting => parts.push("Starting recording...")
+        .Stopping => parts.push("Stopping recording...")
+        .Idle => {}
+    }
+    if parts.is_empty() { return "$head - Idle" }
+    let out = "$head - "
+    for i in 0..parts.len() {
+        if i > 0 { out.push(", ") }
+        out.push(parts[i])
+    }
+    out
+}
+
+/// Sanitizes a DBusMenu label: replaces ASCII controls with spaces, bounds to
+/// `FRAME_TRAY_LABEL_CHARS` UTF-8 code points (and `FRAME_TRAY_LABEL_BYTES` bytes)
+/// on code-point boundaries, and escapes `_` as `__` so DBusMenu does not strip it
+/// as a mnemonic.
+pub fn frame_tray_escape_label(raw: str) -> str {
+    let n = raw.len()
+    let out: Vec<u8> = []
+    let i = 0u64
+    let chars = 0u64
+    let cut = false
+    while i < n {
+        let b = raw.byte(i)
+        let clen = if b < 0x80u8 { 1u64 }
+            else if (b & 0xe0u8) == 0xc0u8 { 2u64 }
+            else if (b & 0xf0u8) == 0xe0u8 { 3u64 }
+            else if (b & 0xf8u8) == 0xf0u8 { 4u64 }
+            else { i += 1u64; continue }
+        if i + clen > n { break }
+        let need = if b == 95u8 { 2u64 } else { clen }
+        if chars >= FRAME_TRAY_LABEL_CHARS || out.len() + need + 3u64 > FRAME_TRAY_LABEL_BYTES {
+            cut = true
+            break
+        }
+        if b < 0x20u8 || b == 0x7fu8 {
+            out.push(32u8)
+        } else if b == 95u8 {
+            out.push(95u8)
+            out.push(95u8)
+        } else {
+            for k in 0..clen { out.push(raw.byte(i + k)) }
+        }
+        chars += 1u64
+        i += clen
+    }
+    if cut {
+        out.push(46u8); out.push(46u8); out.push(46u8)
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+priv fn frame_tray_mics(m: Model) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    for r in all_mics(m.raw) {
+        let id = isocast.proto.text(r, "id", "")
+        if id.is_empty() { continue }
+        if (m.channels.find_index { c => c.id == id }) is .Some(i) {
+            out.push((id, m.channels[i].muted))
+        }
+    }
+    out
+}
+
+priv fn frame_tray_cameras(m: Model) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    for r in rows_of(m.raw, "sources") {
+        if isocast.proto.text(r, "kind", "") != "camera" { continue }
+        let id = isocast.proto.text(r, "id", "")
+        if !id.is_empty() { out.push((id, isocast.proto.flag(r, "enabled", true))) }
+    }
+    out
+}
+
+priv fn frame_tray_row(mut out: str, id: u32, parent: u32, kind: str, enabled: bool, toggle: bool, action: str, label: str) {
+    let en = if enabled { "1" } else { "0" }
+    let tg = if toggle { "1" } else { "0" }
+    out.push("I\t$id\t$parent\t$kind\t$en\t$tg\t$action\t$label\n")
+}
+
+/// Updates the cached scene-id snapshot and returns the serialized tray spec
+/// for `ish_linux_tray_sync`.
+pub fn frame_tray_spec(mut m: Model) -> str {
+    let ids: Vec<str> = []
+    let count = std.num.min(m.scenes.len(), FRAME_TRAY_MAX_SCENES)
+    for i in 0..count { ids.push(m.scenes[i].id.clone()) }
+    if ids != m.framex.tray_scenes {
+        m.framex.tray_scenes = ids
+        m.framex.tray_scene_gen += 1u64
+        if m.framex.tray_scene_gen == 0u64 { m.framex.tray_scene_gen = 1u64 }
+    }
+    let gen = m.framex.tray_scene_gen
+    let state = frame_tray_state(m)
+    let tip = frame_tray_tooltip(m)
+    let out = "S\t$state\t$tip\n"
+
+    let able = far_may_operate(m) && m.leaving_app is .None
+    let can_edit = far_may_edit(m) && m.leaving_app is .None
+    frame_tray_row(mut out, 1u32, 0u32, "n", true, false, "open", "Open Isocast")
+    if m.remote_engine {
+        let role_tag = if far_role(m) is .Some(r) && m.connected { " (${far_role_label(r)})" } else { "" }
+        let eng_lbl = frame_tray_escape_label("Engine: ${far_engine_label(m)}$role_tag")
+        frame_tray_row(mut out, 26u32, 0u32, "n", false, false, "-", eng_lbl)
+    }
+    frame_tray_row(mut out, 2u32, 0u32, "s", false, false, "-", "")
+
+    // Every action direction gets its own DBusMenu ID and token so a stale click
+    // from an unrefreshed popup can never execute the opposite action.
+    let (rec_id, rec_act, rec_lbl, rec_en) = match m.rec {
+        .Idle => (3u32, "rec:start", "Start Recording", able)
+        .Starting => (23u32, "-", "Starting Recording...", false)
+        .Stopping => (24u32, "-", "Stopping Recording...", false)
+        .Recording | .Paused => (13u32, "rec:stop", "Stop Recording", able)
+    }
+    frame_tray_row(mut out, rec_id, 0u32, "n", rec_en, false, rec_act, rec_lbl)
+
+    let (p_id, p_act, p_lbl, p_en) = if m.rec is .Paused {
+        (14u32, "pause:off", "Resume Recording", able)
+    } else {
+        (4u32, "pause:on", "Pause Recording", able && m.rec is .Recording)
+    }
+    frame_tray_row(mut out, p_id, 0u32, "n", p_en, false, p_act, p_lbl)
+
+    let (st_id, st_act, st_lbl, st_en) = if m.stream is .Ending {
+        (25u32, "-", "Ending Stream...", false)
+    } else if m.on_air() {
+        (15u32, "stream:stop", "End Stream", able)
+    } else {
+        (5u32, "stream:start", "Go Live", able)
+    }
+    frame_tray_row(mut out, st_id, 0u32, "n", st_en, false, st_act, st_lbl)
+
+    frame_tray_row(mut out, 6u32, 0u32, "s", false, false, "-", "")
+    frame_tray_row(mut out, 7u32, 0u32, "m", able && count > 0u64, false, "-", "Scenes")
+    let active_scene = if m.studio { m.preview } else { m.program }
+    let scene_base = 1000u32 + (gen & 0xffffu64).to_u32() * 64u32
+    for i in 0..count {
+        let sc = m.scenes[i]
+        let raw_name = if sc.name.is_empty() { sc.id } else { sc.name }
+        let lbl = frame_tray_escape_label(raw_name)
+        let on = sc.id == active_scene
+        frame_tray_row(mut out, scene_base + i.to_u32(), 7u32, "r", able, on, "scene:$gen:$i", lbl)
+    }
+
+    frame_tray_row(mut out, 8u32, 0u32, "s", false, false, "-", "")
+    let mics = frame_tray_mics(m)
+    let any_mic_live = mics.any { x => !x.1 }
+    let (mic_id, mic_act, mic_lbl) = if !mics.is_empty() && !any_mic_live {
+        (19u32, "mic:unmute", "Unmute Microphone")
+    } else {
+        (9u32, "mic:mute", "Mute Microphone")
+    }
+    frame_tray_row(mut out, mic_id, 0u32, "n", can_edit && !mics.is_empty(), false, mic_act, mic_lbl)
+
+    let cams = frame_tray_cameras(m)
+    let any_cam_on = cams.any { x => x.1 }
+    let (cam_id, cam_act, cam_lbl) = if !cams.is_empty() && !any_cam_on {
+        (20u32, "cam:on", "Turn Camera On")
+    } else {
+        (10u32, "cam:off", "Turn Camera Off")
+    }
+    frame_tray_row(mut out, cam_id, 0u32, "n", can_edit && !cams.is_empty(), false, cam_act, cam_lbl)
+
+    frame_tray_row(mut out, 11u32, 0u32, "s", false, false, "-", "")
+    frame_tray_row(mut out, 12u32, 0u32, "n", true, false, "quit", "Quit Isocast")
+    out
+}
+
+/// Parses a `tray host 0|1` or `tray act <token>` wake line.
+pub fn frame_parse_tray_event(line: str) -> Option<FrameTrayEvent> {
+    if line == "tray host 1" { return .Some(.Host(true)) }
+    if line == "tray host 0" { return .Some(.Host(false)) }
+    if (try std.text.strip_prefix(line, "tray act ")) is .Ok(act) {
+        if !act.is_empty() { return .Some(.Act(act)) }
+    }
+    .None
+}
+
+/// Shows the window and clears non-dirty overlays so an in-place confirmation
+/// (`Ask.Stop`, `Ask.Live`, `Ask.EndLive`) is immediately visible. If an open
+/// sheet cannot be closed cleanly, leaves it untouched and returns `.None` so
+/// the user sees the window without losing edits or hiding a prompt behind it.
+priv fn frame_tray_prepare_ask(mut m: Model, mut out: Vec<Cmd>) -> Option<Place> {
+    m.hidden = false
+    m.framex.menu = .None
+    m.desk.menu = .None
+    m.pick = .None
+    m.boardx.tip = .None
+    if m.desk.palette {
+        for c in move update(mut m, .Desk(.CloseMenu)) { out.push(move c) }
+    }
+    if !(m.sheet is .None) {
+        if m.framex.pick.is_some() { return .None }
+        if m.sheet is .Settings && m.set.dirty { return .None }
+        if m.sheet is .DeckX && m.deckx.page is .EditItem && m.deckx.draft.dirty { return .None }
+        if (m.sheet is .Wizard | .GuideX) && (m.wiz.starting || !m.guidex.busy.is_empty() || m.guidex.restarting || !(m.guidex.page is .Welcome) || !m.typing.is_empty()) { return .None }
+        if m.sheet is .StageX && m.stagex.sheet is .Transform(_) && (!m.typing.is_empty() || !m.stagex.color_to.is_empty()) { return .None }
+        if m.sheet is .FarX && (m.farx.busy || m.farx.step is .Code || !m.farx.invite.is_empty()) { return .None }
+        for c in move update(mut m, .Close) { out.push(move c) }
+        if !(m.sheet is .None) { return .None }
+    }
+    if m.tree().shows(.Controls) { return .Some(.Pane) }
+    if m.framex.hide_status { m.framex.hide_status = false }
+    .Some(.Bar)
+}
+
+/// Handles one tray event on the UI thread, reusing the app's existing `Msg`
+/// commands through `update()` so all checks and confirmations still apply.
+pub fn frame_tray_handle(mut m: Model, mut out: Vec<Cmd>, ev: FrameTrayEvent, os: std.os.Os) {
+    match ev {
+        .Host(on) => {
+            m.framex.tray_host = on
+            m.docked = outlives_window(os) || frame_tray_keeps_window(m, os)
+            // Never leave the window stranded hidden after the tray host disappears.
+            if !on && m.hidden && !m.docked { m.hidden = false }
+        }
+        .Act(act) => {
+            if act == "open" { m.hidden = false; return }
+            if act == "quit" {
+                for c in move update(mut m, .QuitAsk) { out.push(move c) }
+                if m.leaving_app is .Asking | .Stopping { m.hidden = false }
+                return
+            }
+            if !(m.leaving_app is .None) { m.hidden = false; return }
+            if !m.ready() { return }
+            if act == "rec:start" {
+                if !far_may_operate(m) { return }
+                if m.rec is .Idle {
+                    for c in move update(mut m, .Record) { out.push(move c) }
+                }
+                return
+            }
+            if act == "rec:stop" {
+                if !far_may_operate(m) { return }
+                if m.recording() {
+                    let .Some(place) = frame_tray_prepare_ask(mut m, mut out) else { return }
+                    for c in move update(mut m, record_msg(m, place)) { out.push(move c) }
+                }
+                return
+            }
+            if act == "pause:on" {
+                if !far_may_operate(m) { return }
+                if m.rec is .Recording {
+                    for c in move update(mut m, .Pause) { out.push(move c) }
+                }
+                return
+            }
+            if act == "pause:off" {
+                if !far_may_operate(m) { return }
+                if m.rec is .Paused {
+                    for c in move update(mut m, .Pause) { out.push(move c) }
+                }
+                return
+            }
+            if act == "stream:start" {
+                if !far_may_operate(m) { return }
+                if !m.on_air() {
+                    let .Some(place) = frame_tray_prepare_ask(mut m, mut out) else { return }
+                    for c in move update(mut m, stream_msg(m, place)) { out.push(move c) }
+                }
+                return
+            }
+            if act == "stream:stop" {
+                if !far_may_operate(m) { return }
+                if m.on_air() && !(m.stream is .Ending) {
+                    let .Some(place) = frame_tray_prepare_ask(mut m, mut out) else { return }
+                    for c in move update(mut m, stream_msg(m, place)) { out.push(move c) }
+                }
+                return
+            }
+            if act == "mic:mute" || act == "mic:unmute" {
+                if !far_may_edit(m) { return }
+                let want_mute = act == "mic:mute"
+                for (id, muted) in frame_tray_mics(m) {
+                    if muted != want_mute {
+                        for c in move update(mut m, .Mute(id.clone())) { out.push(move c) }
+                    }
+                }
+                return
+            }
+            if act == "cam:off" || act == "cam:on" {
+                if !far_may_edit(m) { return }
+                let want_on = act == "cam:on"
+                for (id, on) in frame_tray_cameras(m) {
+                    if on != want_on {
+                        for c in move update(mut m, .Form(.Put { to: "edit:sources@$id/enabled", value: jn(want_on) })) {
+                            out.push(move c)
+                        }
+                    }
+                }
+                return
+            }
+            if (try std.text.strip_prefix(act, "scene:")) is .Ok(rest) {
+                if !far_may_operate(m) { return }
+                let parts = rest.split(":")
+                if parts.len() != 2 { return }
+                let gen = std.num.parse_u64(parts[0]) ?? return
+                let idx = std.num.parse_u64(parts[1]) ?? return
+                if gen != m.framex.tray_scene_gen || idx >= m.framex.tray_scenes.len() { return }
+                let sid = m.framex.tray_scenes[idx].clone()
+                for c in move update(mut m, .Select(sid)) { out.push(move c) }
+            }
+        }
+    }
+}
+
+test "tray label escaping, bounding, icon state and tooltip formatting" {
+    assert frame_tray_escape_label("Main_Scene_1") == "Main__Scene__1"
+    assert frame_tray_escape_label("a\tb\nc") == "a b c"
+    let long = ""
+    for _ in 0..80 { long.push("x") }
+    let cut = frame_tray_escape_label(long)
+    assert cut.len() == 67 && cut.ends_with("...")
+    let utf = ""
+    for _ in 0..70 { utf.push("\u{00e9}") }
+    let ucut = frame_tray_escape_label(utf)
+    assert ucut.ends_with("...") && ucut.len() == 64 * 2 + 3
+    let many_us = ""
+    for _ in 0..200 { many_us.push("_") }
+    let us_cut = frame_tray_escape_label(many_us)
+    assert us_cut.len() <= FRAME_TRAY_LABEL_BYTES && us_cut.ends_with("...")
+
+    let m = live_model()
+    m.now_ms = 100000
+    assert frame_tray_state(m) == FRAME_TRAY_IDLE && frame_tray_tooltip(m) == "Isocast - Idle"
+    m.rec = .Recording
+    m.rec_ms = 0
+    m.rec_since_ms = 100000 - 65000
+    assert frame_tray_state(m) == FRAME_TRAY_RECORDING && frame_tray_tooltip(m) == "Isocast - Recording 00:01:05"
+    m.rec = .Paused
+    m.rec_ms = 65000
+    assert frame_tray_state(m) == FRAME_TRAY_PAUSED && frame_tray_tooltip(m) == "Isocast - Paused 00:01:05"
+    m.stream = .Live
+    m.live_since_ms = 100000 - 12000
+    assert frame_tray_state(m) == FRAME_TRAY_LIVE && frame_tray_tooltip(m) == "Isocast - Live 00:00:12, Paused 00:01:05"
+}
+
+test "tray actions reuse app commands, show window for confirmations, and recover on host loss" {
+    let m = live_model()
+    m.scenes[0].name = "Intro_1"
+    let spec = frame_tray_spec(mut m)
+    assert spec.contains("Intro__1") && spec.contains("Mute Microphone") && spec.contains("Turn Camera Off")
+
+    // Setting is off by default and shown only on Linux when a tray host exists.
+    assert !m.prefs.keep_in_tray
+    assert !frame_tray_setting_shown(m, .Linux) && !frame_tray_setting_shown(m, .MacOs)
+    assert frame_close_msg(m, .Linux) is .QuitAsk
+    let out: Vec<Cmd> = []
+    frame_tray_handle(mut m, mut out, .Host(true), .Linux)
+    assert frame_tray_setting_shown(m, .Linux) && !frame_tray_setting_shown(m, .MacOs) && !frame_tray_setting_shown(m, .Windows)
+    assert frame_close_msg(m, .Linux) is .QuitAsk // still off by default
+    m.prefs.keep_in_tray = true
+    m.docked = frame_tray_keeps_window(m, .Linux)
+    assert frame_close_msg(m, .Linux) is .Hide && frame_close_msg(m, .Windows) is .QuitAsk
+    let _ = update(mut m, .Hide)
+    assert m.hidden
+
+    // Host disappearing while hidden restores the window immediately.
+    frame_tray_handle(mut m, mut out, .Host(false), .Linux)
+    assert !m.hidden && !m.docked && frame_close_msg(m, .Linux) is .QuitAsk
+
+    // Re-attach host and hide again; start recording stays hidden, stop & stream show window for confirmation.
+    frame_tray_handle(mut m, mut out, .Host(true), .Linux)
+    m.hidden = true
+    out.clear()
+    // Stale opposite-direction clicks are ignored (never invert intent).
+    frame_tray_handle(mut m, mut out, .Act("rec:stop"), .Linux)
+    assert m.hidden && m.rec is .Idle && out.is_empty()
+    frame_tray_handle(mut m, mut out, .Act("rec:start"), .Linux)
+    assert m.hidden && m.rec is .Starting && call_of(out, "start")
+    m.rec = .Recording
+    let rec_spec = frame_tray_spec(mut m)
+    assert rec_spec.contains("I\t13\t0\tn\t1\t0\trec:stop\tStop Recording")
+    out.clear()
+    frame_tray_handle(mut m, mut out, .Act("pause:off"), .Linux)
+    assert out.is_empty()
+    frame_tray_handle(mut m, mut out, .Act("pause:on"), .Linux)
+    assert m.hidden && call_of(out, "pause")
+    out.clear()
+    frame_tray_handle(mut m, mut out, .Act("rec:stop"), .Linux)
+    assert !m.hidden && m.desk.ask is .Stop && !call_of(out, "stop")
+
+    // Unclosable dirty DeckX draft or starting Wizard just shows the window without discarding or hiding ask.
+    m.desk.ask = .None
+    m.hidden = true
+    m.sheet = .DeckX
+    m.deckx.page = .EditItem
+    m.deckx.draft.dirty = true
+    m.deckx.confirm_discard = true
+    out.clear()
+    frame_tray_handle(mut m, mut out, .Act("rec:stop"), .Linux)
+    assert !m.hidden && m.sheet is .DeckX && m.deckx.draft.dirty && m.desk.ask is .None
+    m.deckx.draft.dirty = false
+    m.deckx.confirm_discard = false
+    m.deckx.page = .None
+    m.sheet = .Wizard
+    m.wiz.starting = true
+    m.hidden = true
+    frame_tray_handle(mut m, mut out, .Act("stream:start"), .Linux)
+    assert !m.hidden && m.sheet is .Wizard && m.desk.ask is .None
+    m.wiz.starting = false
+    // p78 Wizard past Welcome or busy, p82 StageX Transform with uncommitted edits, and p95 active file picker stay open.
+    m.guidex.page = .Devices
+    m.hidden = true
+    frame_tray_handle(mut m, mut out, .Act("stream:start"), .Linux)
+    assert !m.hidden && m.sheet is .Wizard && m.desk.ask is .None
+    m.guidex.page = .Welcome
+    m.guidex.busy = "Working"
+    frame_tray_handle(mut m, mut out, .Act("stream:start"), .Linux)
+    assert m.sheet is .Wizard && m.desk.ask is .None
+    m.guidex.busy = ""
+    m.sheet = .StageX
+    m.stagex.sheet = .Transform("camera")
+    m.stagex.color_to = "border"
+    frame_tray_handle(mut m, mut out, .Act("stream:start"), .Linux)
+    assert m.sheet is .StageX && m.desk.ask is .None
+    m.stagex.color_to = ""
+    m.stagex.sheet = .None
+    m.sheet = .AddSource
+    m.framex.pick = .Some(FramePick { id: 1, to: "add:text", kind: 0u32 })
+    frame_tray_handle(mut m, mut out, .Act("stream:start"), .Linux)
+    assert m.sheet is .AddSource && m.desk.ask is .None
+    m.framex.pick = .None
+    m.sheet = .None
+
+    // Go live shows window for confirmation; stale stream:stop is ignored while offline.
+    m.desk.ask = .None
+    m.hidden = true
+    out.clear()
+    frame_tray_handle(mut m, mut out, .Act("stream:stop"), .Linux)
+    assert m.hidden && m.desk.ask is .None
+    frame_tray_handle(mut m, mut out, .Act("stream:start"), .Linux)
+    assert !m.hidden && m.desk.ask is .Live && !call_of(out, "stream_start")
+
+    // Mic mute and camera off are directional and never invert on a repeated stale click.
+    m.desk.ask = .None
+    out.clear()
+    frame_tray_handle(mut m, mut out, .Act("mic:mute"), .Linux)
+    assert (m.channels.any { c => c.id == "mic" && c.muted }) && call_of(out, "apply")
+    out.clear()
+    frame_tray_handle(mut m, mut out, .Act("mic:mute"), .Linux)
+    assert (m.channels.any { c => c.id == "mic" && c.muted }) && out.is_empty()
+    out.clear()
+    frame_tray_handle(mut m, mut out, .Act("cam:off"), .Linux)
+    assert !isocast.proto.flag(look_up(m.raw, "sources@camera"), "enabled", true)
+    out.clear()
+    frame_tray_handle(mut m, mut out, .Act("cam:off"), .Linux)
+    assert !isocast.proto.flag(look_up(m.raw, "sources@camera"), "enabled", true) && out.is_empty()
+
+    // Scene IDs fold generation into the DBusMenu ID.
+    let sbase = 1000u32 + (m.framex.tray_scene_gen & 0xffffu64).to_u32() * 64u32
+    assert spec.contains("I\t$sbase\t7\tr\t")
+
+    // Scene switch checks generation so stale clicks after reorder are ignored.
+    let gen = m.framex.tray_scene_gen
+    let target = m.scenes[0].id.clone()
+    out.clear()
+    frame_tray_handle(mut m, mut out, .Act("scene:${gen + 99}:0"), .Linux)
+    assert out.is_empty()
+    frame_tray_handle(mut m, mut out, .Act("scene:$gen:0"), .Linux)
+    assert m.program == target
+
+    // Quit while recording shows the window with the quit confirmation card.
+    m.hidden = true
+    out.clear()
+    frame_tray_handle(mut m, mut out, .Act("quit"), .Linux)
+    assert !m.hidden && m.leaving_app is .Asking && out.is_empty()
+
+    // Prefs persistence: keep_in_tray is written only on Linux.
+    let lp = write_prefs(Prefs { keep_in_tray: true }, "{}", .Linux)?
+    assert read_prefs(lp).keep_in_tray
+    assert !write_prefs(Prefs { keep_in_tray: true }, "{}", .MacOs)?.contains("keep_in_tray")
+    assert !write_prefs(Prefs { keep_in_tray: true }, "{}", .Windows)?.contains("keep_in_tray")
+}
+
+test "tray reflects remote engine and enforces Viewer, Operator and Admin roles" {
+    let m = live_model()
+    m.remote_engine = true
+    m.farx.target = "Stage_PC"
+    m.farx.role = .Some(.Viewer)
+    m.raw = isocast.proto.parse_json(r#"{"sources":[{"id":"mic","kind":"microphone"},{"id":"cam","kind":"camera","enabled":true}]}"#) ?? .Null
+    m.channels = [Channel { id: "mic", name: "Mic" }]
+    m.scenes = [Scene { id: "a", name: "A" }, Scene { id: "b", name: "B" }]
+    m.program = "a"
+    assert frame_tray_tooltip(m) == "Isocast (Stage_PC) - Idle"
+    let vs = frame_tray_spec(mut m)
+    let gen = m.framex.tray_scene_gen
+    assert vs.contains("I\t26\t0\tn\t0\t0\t-\tEngine: Stage__PC (Viewer)")
+    assert vs.contains("I\t3\t0\tn\t0\t0\trec:start\tStart Recording")
+    assert vs.contains("I\t5\t0\tn\t0\t0\tstream:start\tGo Live")
+    assert vs.contains("I\t7\t0\tm\t0\t0\t-\tScenes")
+    assert vs.contains("I\t9\t0\tn\t0\t0\tmic:mute\tMute Microphone")
+    assert vs.contains("I\t10\t0\tn\t0\t0\tcam:off\tTurn Camera Off")
+    m.hidden = true
+    let out: Vec<Cmd> = []
+    for act in ["rec:start", "stream:start", "mic:mute", "cam:off", "scene:$gen:1"] {
+        frame_tray_handle(mut m, mut out, .Act(act.clone()), .Linux)
+    }
+    assert out.is_empty() && m.hidden && m.program == "a"
+    assert far_blocked(m, .BoardX(.RetryCover)).is_some()
+
+    // Operator can operate (record/stream/scene) but cannot edit (mic/cam).
+    m.farx.role = .Some(.Operator)
+    let ospec = frame_tray_spec(mut m)
+    assert ospec.contains("I\t3\t0\tn\t1\t0\trec:start\tStart Recording")
+    assert ospec.contains("I\t7\t0\tm\t1\t0\t-\tScenes")
+    assert ospec.contains("I\t9\t0\tn\t0\t0\tmic:mute\tMute Microphone")
+    assert ospec.contains("I\t10\t0\tn\t0\t0\tcam:off\tTurn Camera Off")
+    frame_tray_handle(mut m, mut out, .Act("mic:mute"), .Linux)
+    frame_tray_handle(mut m, mut out, .Act("cam:off"), .Linux)
+    assert out.is_empty()
+
+    // Busy/pairing FarX sheet is not auto-closed by tray stream:start.
+    m.sheet = .FarX
+    m.farx.step = .Code
+    frame_tray_handle(mut m, mut out, .Act("stream:start"), .Linux)
+    assert m.sheet is .FarX && !m.hidden && out.is_empty()
+
+    // Admin enables mic and camera rows too.
+    m.farx.role = .Some(.Admin)
+    let aspec = frame_tray_spec(mut m)
+    assert aspec.contains("I\t9\t0\tn\t1\t0\tmic:mute\tMute Microphone")
+    assert aspec.contains("I\t10\t0\tn\t1\t0\tcam:off\tTurn Camera Off")
+}

@@ -344,7 +344,9 @@ priv fn audio_device_pinned(spec: SoundPort, os: str, devices: Vec<audiograph.De
     }
     let fallback = key.is_empty() || key == "default"
     let key_lower = if fallback { "" } else { std.text.lower(key) }
+    let is_mic = !system && !app && !output
     let choice: Option<u64> = .None
+    let screen_choice: Option<u64> = .None
     for i in 0..devices.len() {
         let d = devices[i]
         let target = if system && os == "windows" { !d.input }
@@ -353,12 +355,19 @@ priv fn audio_device_pinned(spec: SoundPort, os: str, devices: Vec<audiograph.De
             else if output { !d.input }
             else { d.input && !d.uid.starts_with("monitor:") && !d.uid.starts_with("app:") }
         if !target { continue }
+        if is_mic && d.is_device_screen {
+            // A muxed iPhone/iPad screen is never the default mic and matches only
+            // by exact id or exact whole name, after every real microphone.
+            if !fallback && d.uid == key { choice = .Some(i); break }
+            if !fallback && screen_choice.is_none() && std.text.lower(d.name) == key_lower { screen_choice = .Some(i) }
+            continue
+        }
         if d.uid == key || (app && d.uid == "app:$key") || (fallback && d.is_default) { choice = .Some(i); break }
         if choice.is_none() && ((fallback && os == "linux") || (!fallback && std.text.lower(d.name).contains(key_lower))) {
             choice = .Some(i)
         }
     }
-    let .Some(i) = choice else { fail .Device }
+    let .Some(i) = (if choice.is_some() { choice } else { screen_choice }) else { fail .Device }
     let d = devices[i]
     // On Linux, if PipeWire reports no default metadata, let policy pick via
     // uid="" without clamping or rejecting against an arbitrary first device (S5).
@@ -374,7 +383,7 @@ priv fn audio_device_pinned(spec: SoundPort, os: str, devices: Vec<audiograph.De
     let second = if spec.channels == 2 { spec.second } else if stereo { first + 1 } else { first }
     if d.channels == 0 || d.channels <= first || (stereo && (d.channels <= second || second == first)) { fail .InvalidConfig }
     let uid = if system && os == "windows" { "monitor:${d.uid}" } else { d.uid.clone() }
-    audiograph.Open { uid, stereo, first_channel: first, second_channel: if stereo { .Some(second) } else { .None } }
+    audiograph.Open { uid, stereo, first_channel: first, second_channel: if spec.channels == 2 { .Some(second) } else { .None } }
 }
 
 priv fn connect_audio(mut p: Endpoint, cfg: audiograph.Open, now: u64, epoch: u64, capacity: u64)
@@ -513,13 +522,30 @@ priv fn pull_audio(b: Bridge, mut ports: Vec<Endpoint>, mut isos: Vec<IsoAudio>,
                 match try audio_device_with(p.spec, os, devices, p.pinned, setup, claimed.view_of(), mut err_warn) {
                     .Err(e) => {
                         detach(mut p)
-                        p.state = audio_error_state(p.spec, e)
+                        if os == "macos" && e is .Device && err_warn.is_none() && mic_kind(p.spec.kind) &&
+                            !p.spec.query.is_empty() && p.spec.query != "default" && p.state == 0 &&
+                            Host.os_rpc("device_screens_warming", "") == "1" {
+                            p.retry = now + mediatime.TICKS_PER_SEC / 5
+                        } else {
+                            p.state = audio_error_state(p.spec, e)
+                        }
                         if err_warn is .Some(w) && w != p.last_warn {
                             p.last_warn = w.clone()
                             warning_notice(b, "${p.spec.id}: $w")
                         }
                     },
                     .Ok((cfg, port_warn)) => {
+                        let is_screen_mic = os == "macos" && mic_kind(p.spec.kind) &&
+                            (devices.any { v => v.input && v.uid == cfg.uid && v.is_device_screen })
+                        if is_screen_mic && isocast.proto.text(permissions, "camera", "") != "granted" {
+                            detach(mut p)
+                            p.state = 2
+                            let w = "camera permission is required to capture an iPhone or iPad's sound; allow Camera access in System Settings"
+                            if w != p.last_warn {
+                                p.last_warn = w.clone()
+                                warning_notice(b, "${p.spec.id}: $w")
+                            }
+                        } else {
                         let mac_tap = os == "macos" && (desktop_kind(p.spec.kind) || app_kind(p.spec.kind))
                         let (def_uid, def_rate) = if mac_tap && devices_ok { default_output_info(devices) } else { ("", 0u32) }
                         // Compare the default output against its own open-time
@@ -533,7 +559,7 @@ priv fn pull_audio(b: Bridge, mut ports: Vec<Endpoint>, mut isos: Vec<IsoAudio>,
                                 p.out_rate = def_rate
                                 p.out_known = true
                             }
-                        } else if os == "macos" && devices_ok {
+                        } else if os == "macos" && devices_ok && !is_screen_mic {
                             changed = devices.any { v => v.uid == cfg.uid && v.input != output && v.sample_rate != p.rate }
                         }
                         let want_second = if cfg.stereo { cfg.right_channel() } else { cfg.first_channel }
@@ -544,7 +570,12 @@ priv fn pull_audio(b: Bridge, mut ports: Vec<Endpoint>, mut isos: Vec<IsoAudio>,
                             let length = wanted_history_len(d, p.spec.id)
                             if (try connect_audio(mut p, cfg, now, d.epoch, length)) is .Err(e) {
                                 detach(mut p)
-                                p.state = audio_error_state(p.spec, e)
+                                if is_screen_mic && e is .Device && p.state == 0 &&
+                                    Host.os_rpc("device_screens_warming", "") == "1" {
+                                    p.retry = now + mediatime.TICKS_PER_SEC / 5
+                                } else {
+                                    p.state = if is_screen_mic && (e is .Disabled) { 2u32 } else { audio_error_state(p.spec, e) }
+                                }
                             } else {
                                 p.last_warn = ""
                                 if mac_tap && devices_ok {
@@ -561,6 +592,7 @@ priv fn pull_audio(b: Bridge, mut ports: Vec<Endpoint>, mut isos: Vec<IsoAudio>,
                                 }
                                 if port_warn is .Some(w) { warning_notice(b, "${p.spec.id}: $w") }
                             }
+                        }
                         }
                     },
                 }

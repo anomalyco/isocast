@@ -714,12 +714,20 @@ priv fn prepare_checked_tiles(
     let selected: Vec<(str, str)> = []
     let omitted: Vec<str> = []
     if pics.len() > MAX_CONTACT_SHEET_SCENES {
-        // Prioritize the on-air main scene first.
+        // Prioritize the on-air main scene first, then on-air extra-canvas scenes.
         for pair in pics {
             if pair.0.is_empty() && pair.1 == on_air_scene { selected.push(pair.clone()) }
         }
         for pair in pics {
-            if pair.0.is_empty() && pair.1 == on_air_scene { continue }
+            if !pair.0.is_empty() && pair.1 == isocast.control.canvas_scene_of(s.ctl, pair.0) {
+                if selected.len() < MAX_CONTACT_SHEET_SCENES { selected.push(pair.clone()) }
+                else { omitted.push(pictured_scene_id(pair.0, pair.1)) }
+            }
+        }
+        for pair in pics {
+            let was_air = if pair.0.is_empty() { pair.1 == on_air_scene }
+                else { pair.1 == isocast.control.canvas_scene_of(s.ctl, pair.0) }
+            if was_air { continue }
             if selected.len() < MAX_CONTACT_SHEET_SCENES { selected.push(pair.clone()) }
             else { omitted.push(pictured_scene_id(pair.0, pair.1)) }
         }
@@ -733,7 +741,8 @@ priv fn prepare_checked_tiles(
     for (canvas, sid) in selected {
         let (cw, ch) = canvas_dims_for(after, canvas)
         let req_w = contact_sheet_tile_max_width(cw, ch, selected.len())
-        let is_air = canvas.is_empty() && sid == on_air_scene
+        let is_air = if canvas.is_empty() { sid == on_air_scene }
+            else { sid == isocast.control.canvas_scene_of(s.ctl, canvas) }
         let sname = isocast.proto.text(scene_raw_by_id(after, sid), "name", "")
         let label = if !sname.is_empty() && sname != sid { "$sname ($sid)" } else { sid.clone() }
         if !canvas.is_empty() { label.push(", $canvas") }
@@ -754,7 +763,7 @@ priv fn checked_sources_settled(s: Server, wait_ids: [str]) -> bool {
     if wait_ids.is_empty() { return true }
     if s.reopen || !engine_running(s) || !(s.ctl.engine_state is .Running) { return false }
     let reported: Vec<std.json.Value> = []
-    if !s.room.channel.is_empty() && !s.room.source.is_empty() { reported.push(source_state(s.room)) }
+    for st in source_states(s.room) { reported.push(st.clone()) }
     let statuses = build_source_statuses(s, reported.view_of())
     for id in wait_ids {
         let .Some(row) = (statuses.find { r => isocast.proto.text(r, "source", "") == id }) else { return false }
@@ -828,7 +837,7 @@ priv fn start_apply_checked(
         let notes = isocast.proto.strings(isocast.proto.get(planned, "notes"))
         let changes = isocast.proto.items(isocast.proto.get(planned, "changes"))
         let reported: Vec<std.json.Value> = []
-        if !s.room.channel.is_empty() && !s.room.source.is_empty() { reported.push(source_state(s.room)) }
+        for st in source_states(s.room) { reported.push(st.clone()) }
         let sources = if engine_running(s) { build_source_statuses(s, reported.view_of()) } else { [] }
         let levels = build_live_levels(s)
         let problems = collect_overview_problems(mut s, caller)
@@ -857,12 +866,10 @@ priv fn start_apply_checked(
     let applied_rev = s.ctl.revision
     let changes = isocast.proto.items(isocast.proto.get(result, "changes"))
     let notes = isocast.proto.strings(isocast.proto.get(result, "notes"))
-    if !s.room.source.is_empty() && s.ctl.session.is_some() {
-        for row in isocast.proto.items(isocast.proto.get(doc, "sources")) {
-            if isocast.proto.text(row, "id", "") == s.room.source && isocast.proto.text(row, "channel", "").ascii_lower_str() != s.room.channel {
-                notes.push("The chat channel is pinned until recording stops.")
-            }
-        }
+    if s.ctl.session.is_some() {
+        let pn: Vec<std.json.Value> = []
+        chat_pinned_notes(s.room, doc, mut pn)
+        for x in pn { if x.as_str() is .Some(t) { notes.push(t.clone()) } }
     }
     let touched = checked_touched_sources(before_setup, new_setup)
     let needed = checked_needed_sources(new_setup)
@@ -900,7 +907,7 @@ priv fn start_apply_checked(
     let needs_async = can_defer && ((!wait_ids.is_empty() && wait_seconds > 0.0) || want_levels || (want_pictures && !tiles.is_empty()))
     if !needs_async {
         let reported: Vec<std.json.Value> = []
-        if !s.room.channel.is_empty() && !s.room.source.is_empty() { reported.push(source_state(s.room)) }
+        for st in source_states(s.room) { reported.push(st.clone()) }
         let sources = if engine_running(s) { build_source_statuses(s, reported.view_of()) } else { [] }
         let levels: Vec<std.json.Value> = if priv_cut { [] } else { build_live_levels(s) }
         let after_problems = collect_overview_problems(mut s, caller)
@@ -1334,7 +1341,7 @@ priv fn finalize_checked_job(mut s: Server, job: ApplyCheckedJob, sheet: Option<
         (job.snapshot_sources.clone(), job.snapshot_levels.clone(), job.snapshot_problems.clone(), job.snapshot_resolved.clone(), job.snapshot_other_count)
     } else {
         let reported: Vec<std.json.Value> = []
-        if !s.room.channel.is_empty() && !s.room.source.is_empty() { reported.push(source_state(s.room)) }
+        for st in source_states(s.room) { reported.push(st.clone()) }
         let srcs = if engine_running(s) { build_source_statuses(s, reported.view_of()) } else { [] }
         let lvls = build_live_levels(s)
         let after_p = collect_overview_problems(mut s, job.caller)
@@ -1477,7 +1484,7 @@ priv fn capture_checked_snapshot_at(mut s: Server, idx: u64) needs { Host, std.s
     let touched = s.checked_jobs[idx].touched.clone()
     let priv_changed = checked_privacy_changed(s, s.checked_jobs[idx])
     let reported: Vec<std.json.Value> = []
-    if !s.room.channel.is_empty() && !s.room.source.is_empty() { reported.push(source_state(s.room)) }
+    for st in source_states(s.room) { reported.push(st.clone()) }
     let srcs = if engine_running(s) { build_source_statuses(s, reported.view_of()) } else { [] }
     let lvls: Vec<std.json.Value> = if priv_changed { [] } else { build_live_levels(s) }
     let after_p = collect_overview_problems(mut s, caller)

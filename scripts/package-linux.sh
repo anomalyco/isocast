@@ -112,11 +112,21 @@ stage_blood() {
   if [ "$cli" = isocast-ctl ]; then stage_exe "$cli" "$1" isocast; fi
   if [ "$ui" = isocast-ui-blood ]; then
     stage_exe "$ui" "$1" isocast-ui
+  fi
+  if [ "$ui" = isocast-ui-blood ] || [ "$engine" = isocastd-blood ]; then
+    req_fonts="MonaSans-Regular.ttf MonaSans-Light.ttf MonaSans-Medium.ttf MonaSans-SemiBold.ttf HubotSans-Medium.ttf MartianMono-ExtraLight.ttf"
     fonts=$ISOCAST_BLOOD_DIR/fonts
-    if [ ! -d "$fonts" ]; then fonts=assets/fonts; fi
-    if [ "${ISOCAST_RELEASE_PAYLOAD:-}" = blood ]; then
-      set -- "$1" "$2" "$fonts"/*.ttf
-      [ -s "$3" ] || die "missing Blood app fonts in $fonts"
+    fonts_ok=1
+    for rf in $req_fonts; do
+      if [ ! -s "$fonts/$rf" ]; then fonts_ok=0; break; fi
+    done
+    if [ "$fonts_ok" -ne 1 ]; then fonts=assets/fonts; fi
+    if [ "${ISOCAST_RELEASE_PAYLOAD:-}" = blood ] || [ "$engine" = isocastd-blood ]; then
+      for rf in $req_fonts; do
+        [ -s "$fonts/$rf" ] || die "missing bundled font $rf in $fonts"
+      done
+    fi
+    if [ "${ISOCAST_RELEASE_PAYLOAD:-}" = blood ] && [ "$ui" = isocast-ui-blood ]; then
       mkdir -p "$2"
       install -m 644 "$ISOCAST_BLOOD_DIR/LICENSE-wgpu-native" "$2/"
     fi

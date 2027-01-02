@@ -180,12 +180,16 @@ priv fn voice_needs_privacy_reset(m: Mixer, j: u64, d: Demand, local: bool, vod_
 // Enforce a per-source capture-time floor (in 48 kHz frames since clock.origin)
 // on direct public reads of live sources, including positive sync offsets.
 @inline
-priv fn capture_floor_ok(m: Mixer, j: u64, offset: i64) -> bool {
-    if j >= 32 || j >= m.voices.len() { return true }
-    let floor = m.privacy.voice_capture_floor[j]
-    if floor == NO_CAPTURE_FLOOR { return true }
+priv fn capture_at_ok(m: Mixer, j: u64, offset: i64, floor: i64) -> bool {
+    if floor == NO_CAPTURE_FLOOR || j >= 32 || j >= m.voices.len() { return true }
     let start = (m.origin + m.cursor).saturating_sub(m.voices[j].began).to_i64()
     start - offset >= floor
+}
+
+@inline
+priv fn capture_floor_ok(m: Mixer, j: u64, offset: i64) -> bool {
+    if j >= 32 || j >= m.voices.len() { return true }
+    capture_at_ok(m, j, offset, m.privacy.voice_capture_floor[j])
 }
 
 priv fn sync_mixer_capture_floors(mut m: Mixer, d: Demand, has_out: bool, now_frame: i64) {
@@ -318,11 +322,12 @@ priv fn vst_bus_demand_mask(m: Mixer, d: Demand, bus: u32, enabled: bool) -> u32
     mask
 }
 
-priv fn publish_vst_demand(mix: Mixer, air: Mixer, clean: Mixer, local: Mixer, voices: Mixer,
-    d: Demand, disk: bool, live: bool, vod: bool, listening: bool, remote: bool) needs { Host } {
-    Host.vst_demand(0, vst_bus_demand_mask(mix, d, 0, disk))
-    Host.vst_demand(1, vst_bus_demand_mask(air, d, 1, live))
-    Host.vst_demand(2, vst_bus_demand_mask(clean, d, 2, vod))
+priv fn publish_vst_demand(mix: Mixer, rec_d: Demand, air: Mixer, live_d: Demand,
+    clean: Mixer, vod_d: Demand, local: Mixer, voices: Mixer, d: Demand,
+    disk: bool, live: bool, vod: bool, listening: bool, remote: bool) needs { Host } {
+    Host.vst_demand(0, vst_bus_demand_mask(mix, rec_d, 0, disk))
+    Host.vst_demand(1, vst_bus_demand_mask(air, live_d, 1, live))
+    Host.vst_demand(2, vst_bus_demand_mask(clean, vod_d, 2, vod))
     Host.vst_demand(3, vst_bus_demand_mask(local, d, 3, listening))
     Host.vst_demand(4, vst_bus_demand_mask(voices, d, 4, remote))
 }
@@ -563,10 +568,17 @@ priv fn resolve_audible_keys_edges(mut d: Demand, setup: isocast.proto.Setup,
     }
     let frontier = 0u32
     let visited = 0u32
+    let climit = std.num.min(d.canvas_count.to_u64(), MAX_CANVASES)
     for u in 0u64..count {
         let ctl = d.sounds[u]
-        if ctl.assigned && enabled[u] && (ctl.active || ctl.monitor) && ctl.gain != 0.0 {
-            let bit = 1u32 << u.to_u32()
+        let bit = 1u32 << u.to_u32()
+        let on_canvas = ctl.active || (for ci in 0u64..climit {
+            let ca = d.canvas_audio[ci]
+            if ca.assigned && ca.graph_gen == ctl.graph_gen && (ca.active_mask & bit) != 0u32 {
+                break true
+            }
+        } else { false })
+        if ctl.assigned && enabled[u] && (on_canvas || ctl.monitor) && ctl.gain != 0.0 {
             frontier |= bit
             visited |= bit
         }
@@ -675,22 +687,60 @@ priv fn wasm_audible_demand(m: Mixer, setup: isocast.proto.Setup, d: Demand,
 // direct exposure if already primed). An already-direct source that was merely
 // idle (off-scene or paused with no monitor/key feed) keeps its warm VM and
 // uses the ordinary discontinuity reset on return.
+// Align per-slot WasmVoiceState to `m.voices` by stable source name before any
+// flush, audience fence, or feeder indexes `ms.voices[j]`.
+priv fn remap_wasm_voices_locked(mut ms: WasmMediaState, m: Mixer) {
+    let n = std.num.min(m.voices.len(), 32u64)
+    if ms.voice_names.len() == 32 {
+        let same = for j in 0u64..32 {
+            let want = if j < n && !m.voices[j].guests.is_empty() { m.voices[j].name } else { "" }
+            if ms.voice_names[j] != want { break false }
+        } else { true }
+        if same { return }
+    }
+    let old_names = ms.voice_names.clone()
+    let old_voices = ms.voices
+    let next_names = Vec.filled(32, "")
+    let next_voices = [WasmVoiceState {}; 32]
+    for j in 0u64..n {
+        if m.voices[j].guests.is_empty() { continue }
+        let name = m.voices[j].name
+        if name.is_empty() { continue }
+        let st = if (old_names.find_index { prior => prior == name }) is .Some(prev_idx) && prev_idx < 32 {
+            old_voices[prev_idx]
+        } else {
+            WasmVoiceState { priv_gen: next_wasm_priv_gen(mut ms) }
+        }
+        next_names[j] = name.clone()
+        next_voices[j] = st
+    }
+    ms.voice_names = next_names
+    ms.voices = next_voices
+}
+
+priv fn remap_wasm_voices(bus: WasmBus, m: Mixer) {
+    if !bus.has_specs.load(.Acquire) && bus.ready.load(.Acquire) == 0 { return }
+    bus.media.with { mut ms => remap_wasm_voices_locked(mut ms, m) }
+}
+
+priv fn invalidate_wasm_voice_caches(mut ms: WasmMediaState, v: Voice) {
+    for tap in v.guests {
+        if tap.pub_id == 0 { continue }
+        if (ms.caches.find_index { c => c.id == tap.pub_id }) is .Some(ci) {
+            ms.caches[ci].valid_start = 0
+            ms.caches[ci].valid_end = 0
+        }
+    }
+}
+
 priv fn wasm_update_privacy(bus: WasmBus, m: Mixer, d: Demand, disk: bool, live: bool, listening: bool) {
     let has_out = disk || live || d.remote > 0
     let n = std.num.min(m.voices.len(), 32u64)
     bus.media.with { mut ms =>
-        let old_names = ms.voice_names.clone()
-        let old_voices = ms.voices
-        let next_names = Vec.filled(32, "")
-        let next_voices = [WasmVoiceState {}; 32]
+        remap_wasm_voices_locked(mut ms, m)
         for j in 0u64..n {
-            if m.voices[j].guests.is_empty() { continue }
-            let name = m.voices[j].name
-            let st = if (old_names.find_index { prior => prior == name }) is .Some(prev_idx) && prev_idx < 32 {
-                old_voices[prev_idx]
-            } else {
-                WasmVoiceState { priv_gen: next_wasm_priv_gen(mut ms) }
-            }
+            if m.voices[j].guests.is_empty() || m.voices[j].name.is_empty() { continue }
+            let st = ms.voices[j]
             let ctl = voice_control(m, d, j)
             let is_direct = has_out && ctl.active && !d.covered
             let is_mon_only = listening && ctl.monitor && ctl.gain != 0.0 && !is_direct
@@ -701,13 +751,7 @@ priv fn wasm_update_privacy(bus: WasmBus, m: Mixer, d: Demand, disk: bool, live:
                     st.priv_gen = next_wasm_priv_gen(mut ms)
                     st.pub_primed = false
                     st.pub_audible = false
-                    for tap in m.voices[j].guests {
-                        if tap.pub_id == 0 { continue }
-                        if (ms.caches.find_index { c => c.id == tap.pub_id }) is .Some(ci) {
-                            ms.caches[ci].valid_start = 0
-                            ms.caches[ci].valid_end = 0
-                        }
-                    }
+                    invalidate_wasm_voice_caches(mut ms, m.voices[j])
                 }
                 st.was_mon_only = false
                 st.was_non_direct = false
@@ -716,11 +760,8 @@ priv fn wasm_update_privacy(bus: WasmBus, m: Mixer, d: Demand, disk: bool, live:
                 if is_mon_only { st.was_mon_only = true }
                 if is_mon_only || is_key_only { st.was_non_direct = true }
             }
-            next_names[j] = name.clone()
-            next_voices[j] = st
+            ms.voices[j] = st
         }
-        ms.voice_names = next_names
-        ms.voices = next_voices
     }
 }
 

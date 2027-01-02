@@ -1,0 +1,1885 @@
+/// Compositor draw path for evaluated scene trees: inherited 2D affine group
+/// transforms (including 2x2 SVD offscreen fallback for mid-flip shear or
+/// decorated non-uniform scale), fractional animated crops, zero-JSON style
+/// application, `overflow = "hidden"` rounded-rect clipping (single-pass
+/// `ParentClip` with sharp-clip merging, plus bounded `OffscreenPool` passes
+/// for nested rounded/rotated clips), and `exit` ghost surface lookup.
+namespace isocastd_core
+
+priv const MAX_SVD_SIDE: u32 = 2048
+priv const CLIP_FAR: f64 = 1e9
+
+// --- Clip chain reduction & ParentClip construction ---
+
+priv struct ClipBox {
+    world: Affine2 = Affine2 {},
+    inv: Affine2 = Affine2 {},
+    w: f64 = 0.0,
+    h: f64 = 0.0,
+    radii: [f32; 4] = [0.0; 4],
+    // Axis-aligned window in clip-centred-local coordinates [x0, y0, x1, y1].
+    window: [f64; 4] = [-1e9, -1e9, 1e9, 1e9],
+    empty: bool = false,
+}
+
+priv fn ClipBox.has_radius(c: ClipBox) -> bool {
+    c.radii[0] > 0.0 || c.radii[1] > 0.0 || c.radii[2] > 0.0 || c.radii[3] > 0.0
+}
+
+priv fn build_clip_box(cn: ClipNode, view_xform: Affine2) -> ClipBox {
+    if !cn.w.is_finite() || !cn.h.is_finite() || cn.w <= 0.0 || cn.h <= 0.0 {
+        return ClipBox { empty: true }
+    }
+    let world = aff_after(view_xform, cn.world)
+    let .Some(inv) = aff_inv(world) else {
+        return ClipBox { empty: true }
+    }
+    let r = [
+        if cn.radii[0].is_finite() && cn.radii[0] > 0.0 { cn.radii[0] } else { 0.0f32 },
+        if cn.radii[1].is_finite() && cn.radii[1] > 0.0 { cn.radii[1] } else { 0.0f32 },
+        if cn.radii[2].is_finite() && cn.radii[2] > 0.0 { cn.radii[2] } else { 0.0f32 },
+        if cn.radii[3].is_finite() && cn.radii[3] > 0.0 { cn.radii[3] } else { 0.0f32 },
+    ]
+    ClipBox { world, inv, w: cn.w, h: cn.h, radii: r, window: [-CLIP_FAR, -CLIP_FAR, CLIP_FAR, CLIP_FAR], empty: false }
+}
+
+priv fn rounded_box_sdf(px: f64, py: f64, hw: f64, hh: f64, radii: [f32; 4]) -> f64 {
+    let rc = if py < 0.0 {
+        if px < 0.0 { radii[0] } else { radii[1] }
+    } else {
+        if px < 0.0 { radii[3] } else { radii[2] }
+    }
+    let r = std.num.min(rc.to_f64(), std.num.min(hw, hh))
+    let qx = px.abs() - hw + r
+    let qy = py.abs() - hh + r
+    let mx = std.num.max(qx, 0.0)
+    let my = std.num.max(qy, 0.0)
+    std.num.min(std.num.max(qx, qy), 0.0) + std.f64.hypot(mx, my) - r
+}
+
+/// True when `outer` (convex rounded rect intersected with its window)
+/// strictly contains all four corners of `inner` with an antialiasing margin.
+priv fn clip_contains(outer: ClipBox, inner: ClipBox) -> bool {
+    let rel = aff_after(outer.inv, inner.world)
+    if !aff_finite(rel) { return false }
+    let px_scale = std.num.max(
+        std.f64.hypot(outer.inv.a, outer.inv.b),
+        std.f64.hypot(outer.inv.c, outer.inv.d),
+    )
+    if !px_scale.is_finite() { return false }
+    let margin = 1.5 * px_scale
+    let ohw = outer.w * 0.5
+    let ohh = outer.h * 0.5
+    let ihw = inner.w * 0.5
+    let ihh = inner.h * 0.5
+    let ix0 = std.num.max(-ihw, inner.window[0]) + ihw
+    let iy0 = std.num.max(-ihh, inner.window[1]) + ihh
+    let ix1 = std.num.min(ihw, inner.window[2]) + ihw
+    let iy1 = std.num.min(ihh, inner.window[3]) + ihh
+    let pts = [(ix0, iy0), (ix1, iy0), (ix1, iy1), (ix0, iy1)]
+    for (ux, uy) in pts {
+        let (lx, ly) = aff_pt(rel, ux, uy)
+        let cx = lx - ohw
+        let cy = ly - ohh
+        if !cx.is_finite() || !cy.is_finite() { return false }
+        if rounded_box_sdf(cx, cy, ohw, ohh, outer.radii) > -margin { return false }
+        if cx < outer.window[0] + margin || cx > outer.window[2] - margin { return false }
+        if cy < outer.window[1] + margin || cy > outer.window[3] - margin { return false }
+    }
+    true
+}
+
+/// Try to fold a sharp-cornered `other` clip that is axis-aligned (mod 90 deg)
+/// with `primary` into `primary.window`. Returns `(merged, now_empty)`.
+priv fn try_merge_sharp_clip(mut primary: ClipBox, other: ClipBox) -> (bool, bool) {
+    if other.has_radius() { return (false, false) }
+    let rel = aff_after(primary.inv, other.world)
+    if !aff_finite(rel) { return (false, false) }
+    let s0 = std.f64.hypot(rel.a, rel.c)
+    let s1 = std.f64.hypot(rel.b, rel.d)
+    if !s0.is_finite() || !s1.is_finite() || s0 <= 1e-12 || s1 <= 1e-12 { return (false, false) }
+    let aligned_0 = rel.b.abs() <= 1e-5 * s1 && rel.c.abs() <= 1e-5 * s0
+    let aligned_90 = rel.a.abs() <= 1e-5 * s0 && rel.d.abs() <= 1e-5 * s1
+    if !aligned_0 && !aligned_90 { return (false, false) }
+
+    let ohw = other.w * 0.5
+    let ohh = other.h * 0.5
+    let ox0 = std.num.max(-ohw, other.window[0]) + ohw
+    let oy0 = std.num.max(-ohh, other.window[1]) + ohh
+    let ox1 = std.num.min(ohw, other.window[2]) + ohw
+    let oy1 = std.num.min(ohh, other.window[3]) + ohh
+    if ox0 >= ox1 || oy0 >= oy1 { return (true, true) }
+
+    let phw = primary.w * 0.5
+    let phh = primary.h * 0.5
+    let (p0x, p0y) = aff_pt(rel, ox0, oy0)
+    let (p1x, p1y) = aff_pt(rel, ox1, oy1)
+    let min_x = std.num.min(p0x, p1x) - phw
+    let max_x = std.num.max(p0x, p1x) - phw
+    let min_y = std.num.min(p0y, p1y) - phh
+    let max_y = std.num.max(p0y, p1y) - phh
+    if !min_x.is_finite() || !max_x.is_finite() || !min_y.is_finite() || !max_y.is_finite() {
+        return (false, false)
+    }
+
+    let eff_x0 = std.num.max(std.num.max(-phw, primary.window[0]), min_x)
+    let eff_y0 = std.num.max(std.num.max(-phh, primary.window[1]), min_y)
+    let eff_x1 = std.num.min(std.num.min(phw, primary.window[2]), max_x)
+    let eff_y1 = std.num.min(std.num.min(phh, primary.window[3]), max_y)
+    if eff_x0 >= eff_x1 || eff_y0 >= eff_y1 { return (true, true) }
+
+    if min_x > -phw + 0.001 { primary.window[0] = std.num.max(primary.window[0], min_x) }
+    if min_y > -phh + 0.001 { primary.window[1] = std.num.max(primary.window[1], min_y) }
+    if max_x < phw - 0.001 { primary.window[2] = std.num.min(primary.window[2], max_x) }
+    if max_y < phh - 0.001 { primary.window[3] = std.num.min(primary.window[3], max_y) }
+    (true, false)
+}
+
+priv struct ReducedClips {
+    boxes: Vec<ClipBox> = [], // outermost to innermost
+    empty: bool = false,
+}
+
+/// Collect up to `MAX_CLIP_DEPTH` (16) innermost clips (matching Rust
+/// `render.rs:147`), drop strictly enclosing ones, and merge axis-aligned
+/// sharp-cornered clips into `ParentClip.window`.
+priv fn reduce_clip_chain(clips: [ClipNode], clip_id: u32, view_xform: Affine2) -> ReducedClips {
+    if clip_id == 0 { return ReducedClips {} }
+    let rev: Vec<ClipBox> = []
+    let cur = clip_id
+    let depth = 0u64
+    while cur > 0 && depth < MAX_CLIP_DEPTH {
+        let idx = (cur - 1).to_u64()
+        if idx >= clips.len() { break }
+        let cn = clips[idx]
+        let cb = build_clip_box(cn, view_xform)
+        if cb.empty { return ReducedClips { empty: true } }
+        rev.push(cb)
+        cur = cn.parent
+        depth += 1
+    }
+    if rev.is_empty() { return ReducedClips {} }
+    let list: Vec<ClipBox> = []
+    let k = rev.len()
+    while k > 0 {
+        k -= 1
+        list.push(rev[k].clone())
+    }
+    if list.len() == 1 { return ReducedClips { boxes: move list } }
+
+    // Drop any clip that strictly contains another remaining clip.
+    let alive = Vec.filled(list.len(), true)
+    for i in 0..list.len() {
+        for j in 0..list.len() {
+            if i == j || !alive[j] { continue }
+            if clip_contains(list[i], list[j]) {
+                alive[i] = false
+                break
+            }
+        }
+    }
+
+    // Fold sharp-cornered clips into an axis-aligned partner (prefer rounded,
+    // then innermost).
+    for i in 0..list.len() {
+        if !alive[i] || list[i].has_radius() { continue }
+        let merged = false
+        let j = list.len()
+        while j > 0 {
+            j -= 1
+            if j == i || !alive[j] || !list[j].has_radius() { continue }
+            let target = list[j].clone()
+            let (ok, now_empty) = try_merge_sharp_clip(mut target, list[i])
+            if ok {
+                if now_empty { return ReducedClips { empty: true } }
+                list[j] = target
+                alive[i] = false
+                merged = true
+                break
+            }
+        }
+        if merged { continue }
+        let j2 = list.len()
+        while j2 > 0 {
+            j2 -= 1
+            if j2 == i || !alive[j2] { continue }
+            let target = list[j2].clone()
+            let (ok, now_empty) = try_merge_sharp_clip(mut target, list[i])
+            if ok {
+                if now_empty { return ReducedClips { empty: true } }
+                list[j2] = target
+                alive[i] = false
+                break
+            }
+        }
+    }
+
+    let kept: Vec<ClipBox> = []
+    for i in 0..list.len() {
+        if alive[i] { kept.push(list[i].clone()) }
+    }
+    ReducedClips { boxes: move kept }
+}
+
+/// Build a `compositor.ParentClip` mapping a layer's centred UV `(uv - 0.5)`
+/// (including expanded AA and shadow margins) into `clip`'s centred-local space.
+priv fn make_parent_clip(dst: compositor.Rect, rot: f32, clip: ClipBox) -> Option<compositor.ParentClip> {
+    if clip.empty || !dst.is_finite() || !rot.is_finite() { return .None }
+    let rw = dst.width.to_f64()
+    let rh = dst.height.to_f64()
+    let cx = dst.x.to_f64() + rw * 0.5
+    let cy = dst.y.to_f64() + rh * 0.5
+    let (sn, cs) = rot.to_f64().sin_cos()
+    let layer_to_target = Affine2 { a: cs * rw, b: -sn * rh, tx: cx, c: sn * rw, d: cs * rh, ty: cy }
+    let m = aff_after(aff_after(aff_translate(-clip.w * 0.5, -clip.h * 0.5), clip.inv), layer_to_target)
+    if !aff_finite(m) { return .None }
+    let hw = (clip.w * 0.5).to_f32()
+    let hh = (clip.h * 0.5).to_f32()
+    if !hw.is_finite() || !hh.is_finite() || hw <= 0.0 || hh <= 0.0 { return .None }
+    let x = [m.a.to_f32(), m.b.to_f32(), m.tx.to_f32(), hw]
+    let y = [m.c.to_f32(), m.d.to_f32(), m.ty.to_f32(), hh]
+    let win = [
+        std.num.clamp(clip.window[0], -CLIP_FAR, CLIP_FAR).to_f32(),
+        std.num.clamp(clip.window[1], -CLIP_FAR, CLIP_FAR).to_f32(),
+        std.num.clamp(clip.window[2], -CLIP_FAR, CLIP_FAR).to_f32(),
+        std.num.clamp(clip.window[3], -CLIP_FAR, CLIP_FAR).to_f32(),
+    ]
+    for row in [x, y, clip.radii, win] {
+        for v in row {
+            if !v.is_finite() { return .None }
+        }
+    }
+    .Some(compositor.ParentClip { x, y, corners: clip.radii, window: win })
+}
+
+// --- Fractional crop, fit, and style application ---
+
+/// Matches `crates/isocast-engine/src/render.rs:cropped` (fractional `f32` px).
+priv fn picture_crop_f32(crop: [f32; 4], w: u32, h: u32) -> Option<compositor.Rect> {
+    if w == 0 || h == 0 { return .None }
+    let fw = w.to_f32()
+    let fh = h.to_f32()
+    let x0 = crop[0] / fw
+    let y0 = crop[1] / fh
+    let x1 = 1.0f32 - crop[2] / fw
+    let y1 = 1.0f32 - crop[3] / fh
+    if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() { return .None }
+    if x0 >= x1 || y0 >= y1 { return .None }
+    let r = compositor.Rect.new(x0, y0, x1 - x0, y1 - y0)
+    if r.is_crop() { .Some(r) } else { .None }
+}
+
+priv fn fit_enum(name: str) -> compositor.Fit {
+    match name {
+        "contain" => .Contain,
+        "cover" => .Cover,
+        "width" => .Width,
+        "height" => .Height,
+        "scale_down" => .ScaleDown,
+        "none" => .None,
+        _ => .Stretch,
+    }
+}
+
+/// Returns `(fitted_dst_and_uv, crop_empty)`.
+priv fn fitted_eval(
+    fit_name: str,
+    align: [f32; 2],
+    item_w: f32,
+    item_h: f32,
+    shift: [f32; 2],
+    st: EvalStyle,
+    pic_size: [u32; 2],
+    box: compositor.Rect,
+) -> (Option<(compositor.Rect, compositor.Rect)>, bool) {
+    if !st.has_crop && fit_name == "stretch" && shift[0] == 0.0 && shift[1] == 0.0 {
+        return (.Some((box, compositor.Rect.unit())), false)
+    }
+    if pic_size[0] == 0 || pic_size[1] == 0 { return (.None, true) }
+    let .Some(crop) = picture_crop_f32(st.crop, pic_size[0], pic_size[1]) else {
+        return (.None, true)
+    }
+    if !item_w.is_finite() || !item_h.is_finite() || item_w <= 0.0 || item_h <= 0.0 {
+        return (.None, false)
+    }
+    let r = compositor.place(
+        fit_enum(fit_name), align, item_w, item_h,
+        crop.width * pic_size[0].to_f32(), crop.height * pic_size[1].to_f32(),
+    )
+    let dx = box.width / item_w
+    let dy = box.height / item_h
+    let dst = compositor.Rect.new(box.x + r.x * dx, box.y + r.y * dy, r.width * dx, r.height * dy)
+    if !dst.is_finite() || dst.width <= 0.0 || dst.height <= 0.0 || !crop.is_crop() {
+        return (.None, false)
+    }
+    if shift[0] != 0.0 || shift[1] != 0.0 || r.x < 0.0 || r.y < 0.0 ||
+        r.x + r.width > item_w || r.y + r.height > item_h {
+        return (slide_picture(dst, crop, box, shift), false)
+    }
+    (.Some((dst, crop)), false)
+}
+
+priv fn apply_eval_style(
+    mut layer: compositor.Layer,
+    st: EvalStyle,
+    item_w: f32,
+    item_h: f32,
+    box: compositor.Rect,
+    crop_empty: bool,
+) {
+    let scale = std.num.min(box.width.to_f64() / item_w.to_f64(), box.height.to_f64() / item_h.to_f64())
+    if !scale.is_finite() || scale <= 0.0 {
+        layer.visible = false
+        return
+    }
+    let raw_r = [0.0f32; 4]
+    for i in 0..4u64 {
+        let rv = st.radius[i].to_f64() * scale
+        raw_r[i] = if rv.is_finite() { std.num.clamp(rv, 0.0, 65536.0).to_f32() } else { 0.0f32 }
+    }
+    let rs = compositor.fit_corners(raw_r, box.width, box.height)
+    if rs[0] == rs[1] && rs[1] == rs[2] && rs[2] == rs[3] {
+        layer.corner_radius = rs[0]
+        layer.corners = .None
+    } else {
+        layer.corner_radius = rs[0]
+        layer.corners = .Some(rs)
+    }
+
+    if st.shadow is .Some(sh) && sh.color.is_finite() && sh.color.a > 0.0 {
+        let sx = std.num.clamp(sh.x.to_f64() * scale, -65536.0, 65536.0).to_f32()
+        let sy = std.num.clamp(sh.y.to_f64() * scale, -65536.0, 65536.0).to_f32()
+        let sb = std.num.clamp(sh.blur.to_f64() * scale, 0.0, 65536.0).to_f32()
+        if sx.is_finite() && sy.is_finite() && sb.is_finite() {
+            layer.shadow = .Some(compositor.Shadow { color: sh.color, x: sx, y: sy, blur: sb })
+        }
+    }
+
+    // Matches Rust `draw_list.rs:1830`: when crop leaves nothing of a picture,
+    // the picture/fill draw is skipped while its separate shadow draw remains.
+    if crop_empty {
+        if layer.shadow is .Some(_) {
+            layer.content = .Solid(compositor.Rgba.transparent())
+            layer.passes.clear()
+            layer.pass_bindings.clear()
+            layer.mask = .None
+            layer.premultiplied = false
+            layer.marker = false
+            layer.background = .None
+            layer.border = .None
+            layer.picture = .None
+            layer.dst_rect = box
+            layer.src_crop = compositor.Rect.unit()
+            layer.visible = true
+        } else {
+            layer.visible = false
+        }
+        return
+    }
+
+    if st.background is .Some(bg) && bg.is_finite() && bg.a > 0.0 {
+        layer.background = .Some(bg)
+    }
+    if st.border is .Some(bd) && bd.color.is_finite() && bd.width.is_finite() && bd.width > 0.0 {
+        let bw = std.num.clamp(bd.width.to_f64() * scale, 0.0, 65536.0).to_f32()
+        if bw.is_finite() && bw > 0.0 {
+            layer.border = .Some(compositor.Border { color: bd.color, width: bw })
+        }
+    }
+
+    if !layer.visible {
+        if layer.border is .None && layer.background is .None && layer.shadow is .None { return }
+        layer.content = .Solid(compositor.Rgba.transparent())
+        layer.passes.clear()
+        layer.pass_bindings.clear()
+        layer.mask = .None
+        layer.premultiplied = false
+        layer.marker = false
+        layer.visible = true
+        layer.dst_rect = box
+        layer.src_crop = compositor.Rect.unit()
+        return
+    }
+    if layer.border is .None && layer.background is .None && layer.shadow is .None &&
+        layer.corner_radius == 0.0 && layer.corners is .None {
+        return
+    }
+    let r = layer.dst_rect
+    if r.x == box.x && r.y == box.y && r.width == box.width && r.height == box.height { return }
+    let x = std.num.clamp((r.x - box.x) / box.width, 0.0, 1.0)
+    let y = std.num.clamp((r.y - box.y) / box.height, 0.0, 1.0)
+    let w = std.num.min(r.width / box.width, 1.0 - x)
+    let h = std.num.min(r.height / box.height, 1.0 - y)
+    if w <= 0.0 || h <= 0.0 { layer.visible = false; return }
+    layer.picture = .Some(compositor.Rect.new(x, y, w, h))
+    layer.dst_rect = box
+}
+
+priv fn native_item_dims(pic_size: [u32; 2], static_crop: [f32; 4]) -> (f32, f32) {
+    let cl = if static_crop[0].is_finite() && static_crop[0] > 0.0 { static_crop[0].to_u64() } else { 0u64 }
+    let ct = if static_crop[1].is_finite() && static_crop[1] > 0.0 { static_crop[1].to_u64() } else { 0u64 }
+    let cr = if static_crop[2].is_finite() && static_crop[2] > 0.0 { static_crop[2].to_u64() } else { 0u64 }
+    let cb = if static_crop[3].is_finite() && static_crop[3] > 0.0 { static_crop[3].to_u64() } else { 0u64 }
+    let nw = std.num.max(1u64, pic_size[0].to_u64().saturating_sub(cl).saturating_sub(cr)).to_f32()
+    let nh = std.num.max(1u64, pic_size[1].to_u64().saturating_sub(ct).saturating_sub(cb)).to_f32()
+    (nw, nh)
+}
+
+priv fn find_ghost_pin(pins: [GhostPin], id: str, epoch: u64) -> Option<frame.SurfaceDesc> {
+    if id.is_empty() { return .None }
+    for p in pins {
+        if p.id == id && p.pinned_epoch == epoch && p.desc.epoch == epoch {
+            return .Some(p.desc.clone())
+        }
+    }
+    .None
+}
+
+priv fn finalize_picture_layers(
+    mut tmp: compositor.Scene,
+    start: u64,
+    dr: EvalDraw,
+    item_w: f32,
+    item_h: f32,
+    src: isocast.proto.Source,
+    pose: DecomposedPose,
+    blend: compositor.Blend,
+    align: [f32; 2],
+) {
+    for i in start..tmp.layers.len() {
+        tmp.layers[i].dst_rect = pose.box
+        let crop_empty = false
+        if tmp.layers[i].visible {
+            let psize = picture_size(tmp.layers[i], src)
+            let (fit_res, ce) = fitted_eval(dr.item.fit, align, item_w, item_h, dr.shift, dr.style, psize, pose.box)
+            crop_empty = ce
+            if fit_res is .Some((dst, crop)) {
+                tmp.layers[i].dst_rect = dst
+                tmp.layers[i].src_crop = crop
+                apply_item_scale_filter(mut tmp.layers[i], dr.item, src)
+            } else {
+                tmp.layers[i].visible = false
+            }
+        }
+        apply_eval_style(mut tmp.layers[i], dr.style, item_w, item_h, pose.box, crop_empty)
+        tmp.layers[i].blend = blend
+        if tmp.layers[i].visible {
+            place_part(mut tmp.layers[i], pose.box, pose.angle, pose.flip_x, pose.flip_y)
+        }
+    }
+}
+
+priv fn dummy_source(id: str, kind: str, w: u32, h: u32, fps: u32) -> isocast.proto.Source {
+    isocast.proto.Source {
+        id: id.clone(), name: "", kind: kind.clone(), device: "", width: w, height: h, fps,
+        gain_db: 0.0, muted: false, pan: 0.0, mono: false,
+        tracks: .Null, vod: false, iso: false, hidden_apps: .Null,
+    }
+}
+
+priv fn peek_native_size(
+    setup: isocast.proto.Setup,
+    dr: EvalDraw,
+    live: [LivePicture],
+    clips: [Clip],
+    epoch: u64,
+    layout_name: str,
+) -> Option<[u32; 2]> {
+    if !dr.item.scene.is_empty() {
+        if !layout_name.is_empty() {
+            for c in setup.canvases {
+                if c.id == layout_name && c.width > 0 && c.height > 0 {
+                    return .Some([c.width, c.height])
+                }
+            }
+        }
+        return if setup.canvas.width > 0 && setup.canvas.height > 0 {
+            .Some([setup.canvas.width, setup.canvas.height])
+        } else { .None }
+    }
+    if !dr.item.source.is_empty() {
+        if (clips.find_index { c => c.id == dr.item.source && c.filter_asset.is_none() && !c.inline_image }) is .Some(ci) {
+            if clips[ci].frame is .Some(sd) && sd.epoch == epoch && sd.width > 0 && sd.height > 0 {
+                return .Some([sd.width, sd.height])
+            }
+        }
+        if (live.find_index { lp => lp.id == dr.item.source && lp.surface.epoch == epoch }) is .Some(li) {
+            let sd = live[li].surface
+            if sd.width > 0 && sd.height > 0 { return .Some([sd.width, sd.height]) }
+        }
+        if (setup.sources.find_index { s => s.id == dr.item.source }) is .Some(si) {
+            let s = setup.sources[si]
+            if s.width > 0 && s.height > 0 { return .Some([s.width, s.height]) }
+        }
+        return .None
+    }
+    if !dr.item.text_key.is_empty() {
+        if (clips.find_index { c => c.id == dr.item.text_key && !c.inline_image }) is .Some(ci) {
+            if clips[ci].frame is .Some(sd) && sd.epoch == epoch && sd.width > 0 && sd.height > 0 {
+                return .Some([sd.width, sd.height])
+            }
+        }
+    }
+    .None
+}
+
+/// Emit the unclipped `compositor.Layer`(s) for one `EvalDraw` at `target_world`.
+priv fn emit_eval_draw_layers(
+    mut gpu: compositor.Engine,
+    caps: compositor.BackendCaps,
+    mut pool: OffscreenPool,
+    mut lcache: LayoutCache,
+    lctx: LayoutCtx,
+    setup: isocast.proto.Setup,
+    d: Demand,
+    dr: EvalDraw,
+    view_xform: Affine2,
+    target_world: Affine2,
+    override_opacity: f32,
+    override_blend: compositor.Blend,
+    index: u64,
+    live: Vec<LivePicture>,
+    clips: Vec<Clip>,
+    ghost_pins: [GhostPin],
+    selected: u64,
+    layout_name: str,
+    view: View,
+    domain: CacheDomain,
+    scene_fmt: frame.PixelFormat,
+    limit: u64,
+    visited_sources: [str],
+    visited_scenes: [ActiveScene],
+    mask_depth: u32,
+    scene_depth: u32,
+    allow_svd: bool,
+    mut out: Vec<compositor.Layer>,
+    mut status: ResolveStatus,
+) needs { Host, Surfaces, compositor.Compositor, typeset.Typeset } {
+    let item_w = dr.size[0]
+    let item_h = dr.size[1]
+    if item_w <= 0.0 || item_h <= 0.0 || override_opacity <= 0.0 { return }
+    let .Some(pose) = decompose_affine(target_world, item_w.to_f64(), item_h.to_f64()) else { return }
+    let align = align_factors(dr.item.align)
+
+    // Non-uniform scale with decoration, or shear (mid-flip parent + rotated
+    // child): rasterize once under a pure similarity transform via 2x2 SVD and
+    // blit with exact non-uniform scaling and rotation.
+    if allow_svd && (pose.sheared || (!pose.uniform && style_has_decoration(dr.style))) {
+        if dr.item.native_fit && !dr.is_ghost &&
+            peek_native_size(setup, dr, live.view_of(), clips.view_of(), d.epoch, layout_name) is .Some(nat_sz) {
+            let (nw, nh) = native_item_dims(nat_sz, dr.static_crop)
+            let ns = dr.snap.clone()
+            ns.layout[2] = nw; ns.layout[3] = nh
+            let nw_mat = aff_after(view_xform, aff_after(dr.parent_world,
+                snap_place_kf(ns, dr.kf_pose[0], dr.kf_pose[1], dr.kf_pose[2], dr.kf_pose[3])))
+            let .Some(np) = decompose_affine(nw_mat, nw.to_f64(), nh.to_f64()) else { return }
+            let ndr = dr.clone()
+            ndr.size = [nw, nh]
+            if emit_eval_draw_svd(
+                mut gpu, caps, mut pool, mut lcache, lctx, setup, d, ndr, np, nw_mat,
+                override_opacity, override_blend, index, live, clips, ghost_pins,
+                selected, layout_name, view, domain, scene_fmt, limit,
+                visited_sources, visited_scenes, mask_depth, scene_depth, mut out, mut status,
+            ) {
+                return
+            }
+            if np.sheared {
+                status.incomplete = true
+                if pool.renders_done >= pool.render_limit { status.caller_bound = true }
+                return
+            }
+        } else {
+            if emit_eval_draw_svd(
+                mut gpu, caps, mut pool, mut lcache, lctx, setup, d, dr, pose, target_world,
+                override_opacity, override_blend, index, live, clips, ghost_pins,
+                selected, layout_name, view, domain, scene_fmt, limit,
+                visited_sources, visited_scenes, mask_depth, scene_depth, mut out, mut status,
+            ) {
+                return
+            }
+            if pose.sheared {
+                status.incomplete = true
+                if pool.renders_done >= pool.render_limit { status.caller_bound = true }
+                return
+            }
+        }
+    }
+
+    let tmp = compositor.Scene.new(std.num.max(1u32, view.width), std.num.max(1u32, view.height), d.epoch)
+    tmp.time_ns = view.time_ns
+    let root_scenes: Vec<ActiveScene> = [ActiveScene { id: s.id.clone(), canvas: s.canvas.clone() } for s in visited_scenes]
+    if root_scenes.is_empty() && selected < setup.scenes.len() {
+        root_scenes.push(ActiveScene { id: setup.scenes[selected].id.clone(), canvas: "" })
+    }
+    let use_pose = pose
+    let use_w = item_w
+    let use_h = item_h
+
+    if !dr.item.scene.is_empty() {
+        let (child_opt, child_st) = resolve_scene_surface(
+            mut gpu, caps, mut pool, mut lcache, lctx, setup, d, index, view, live, clips,
+            domain, dr.item.scene, layout_name, scene_fmt, visited_sources,
+            root_scenes.view_of(), mask_depth, scene_depth, limit,
+        )
+        merge_status(mut status, child_st)
+        if child_opt is .Some((surf, nat_size)) {
+            if allow_svd && dr.item.native_fit && !dr.is_ghost {
+                let (nw, nh) = native_item_dims(nat_size, dr.static_crop)
+                let ns = dr.snap.clone()
+                ns.layout[2] = nw; ns.layout[3] = nh
+                let nw_mat = aff_after(view_xform, aff_after(dr.parent_world,
+                    snap_place_kf(ns, dr.kf_pose[0], dr.kf_pose[1], dr.kf_pose[2], dr.kf_pose[3])))
+                let .Some(np) = decompose_affine(nw_mat, nw.to_f64(), nh.to_f64()) else { return }
+                use_pose = np; use_w = nw; use_h = nh
+            }
+            let layer = compositor.Layer.surface(1, surf, use_pose.box, 1)
+            layer.premultiplied = true
+            layer.opacity = override_opacity
+            tmp.layers.push(layer)
+            let dummy = dummy_source(dr.item.scene, "scene", nat_size[0], nat_size[1], setup.canvas.fps)
+            finalize_picture_layers(mut tmp, 0, dr, use_w, use_h, dummy, use_pose, override_blend, align)
+        } else if !dr.is_ghost {
+            status.incomplete = true
+        }
+    } else if !dr.item.source.is_empty() {
+        let src_opt: Option<isocast.proto.Source> = match (setup.sources.find_index { s => s.id == dr.item.source }) {
+            .Some(at) => .Some(setup.sources[at].clone()),
+            .None => .None,
+        }
+        if src_opt is .Some(src) {
+            raw_layer_ctx(mut tmp, setup, src, use_pose.box, index, view.pattern_slot, override_opacity, 0.0, live, clips)
+            if tmp.layers.is_empty() && dr.is_ghost && !ghost_pins.is_empty() &&
+                isocast.proto.flag(source_row(setup, src.id), "enabled", true) {
+                if find_ghost_pin(ghost_pins, dr.item.source, d.epoch) is .Some(pdesc) {
+                    let gl = compositor.Layer.surface(1, pdesc, use_pose.box, 1)
+                    gl.opacity = override_opacity
+                    tmp.layers.push(gl)
+                }
+            }
+            if !tmp.layers.is_empty() {
+                let stime = view_time(setup, src.id, index, view, live)
+                if src.filters.is_array() {
+                    for i in 0..tmp.layers.len() {
+                        source_filters_resolved(
+                            mut gpu, caps, mut pool, mut lcache, lctx, setup, d, index, view, live, clips,
+                            domain, mut tmp.layers[i], src, stime, i, true,
+                            visited_sources, root_scenes.view_of(), mask_depth, mut status,
+                        )
+                    }
+                }
+                if !dr.is_ghost {
+                    apply_item_temporal(mut tmp, 0, setup, src, dr.item, selected, layout_name, view)
+                }
+                if allow_svd && dr.item.native_fit && !dr.is_ghost {
+                    let (nw, nh) = native_item_dims(picture_size(tmp.layers[0], src), dr.static_crop)
+                    let ns = dr.snap.clone()
+                    ns.layout[2] = nw; ns.layout[3] = nh
+                    let nw_mat = aff_after(view_xform, aff_after(dr.parent_world,
+                        snap_place_kf(ns, dr.kf_pose[0], dr.kf_pose[1], dr.kf_pose[2], dr.kf_pose[3])))
+                    let .Some(np) = decompose_affine(nw_mat, nw.to_f64(), nh.to_f64()) else { return }
+                    use_pose = np; use_w = nw; use_h = nh
+                }
+                finalize_picture_layers(mut tmp, 0, dr, use_w, use_h, src, use_pose, override_blend, align)
+            } else if !dr.is_ghost {
+                let is_sound_only = src.kind == "media" && (clips.any { c => c.id == src.id && c.sound_only })
+                if !isocast.control.audio_only(src.kind) && !is_sound_only && source_enabled(setup, src.id) {
+                    status.incomplete = true
+                }
+            }
+        } else if dr.is_ghost && dr.ghost_src is .Some(gm) &&
+            !source_has_enabled_filters(gm.src) && !source_is_protected_live(gm.src.kind) {
+            let gsrc = gm.src
+            if gsrc.kind == "color" || gsrc.kind == "solid" {
+                let gl = compositor.Layer.solid(1, gm.solid_color, use_pose.box, 1)
+                gl.opacity = override_opacity
+                tmp.layers.push(gl)
+            } else if gsrc.kind == "test_pattern" || gsrc.kind == "ramp10" {
+                raw_layer_ctx(mut tmp, setup, gsrc, use_pose.box, index, view.pattern_slot, override_opacity, 0.0, [], [])
+            } else if find_ghost_pin(ghost_pins, gsrc.id, d.epoch) is .Some(pdesc) {
+                let gl = compositor.Layer.surface(1, pdesc, use_pose.box, 1)
+                gl.opacity = override_opacity
+                tmp.layers.push(gl)
+            }
+            if !tmp.layers.is_empty() {
+                finalize_picture_layers(mut tmp, 0, dr, use_w, use_h, gsrc, use_pose, override_blend, align)
+            }
+        }
+        // Skip the exit draw completely when a ghost source's picture is unavailable.
+        if dr.is_ghost && tmp.layers.is_empty() { return }
+        if !dr.is_ghost && src_opt.is_none() { status.incomplete = true }
+    } else if !dr.item.text_key.is_empty() {
+        let surf_opt: Option<frame.SurfaceDesc> = .None
+        if (clips.find_index { v => v.id == dr.item.text_key && !v.inline_image }) is .Some(ci) {
+            if clips[ci].frame is .Some(sd) && sd.epoch == d.epoch {
+                surf_opt = .Some(sd)
+            }
+        }
+        if surf_opt.is_none() && dr.is_ghost && !ghost_pins.is_empty() {
+            surf_opt = find_ghost_pin(ghost_pins, dr.item.text_key, d.epoch)
+        }
+        if surf_opt is .Some(surface) {
+            if allow_svd && dr.item.native_fit && !dr.is_ghost {
+                let (nw, nh) = native_item_dims([surface.width, surface.height], dr.static_crop)
+                let ns = dr.snap.clone()
+                ns.layout[2] = nw; ns.layout[3] = nh
+                let nw_mat = aff_after(view_xform, aff_after(dr.parent_world,
+                    snap_place_kf(ns, dr.kf_pose[0], dr.kf_pose[1], dr.kf_pose[2], dr.kf_pose[3])))
+                let .Some(np) = decompose_affine(nw_mat, nw.to_f64(), nh.to_f64()) else { return }
+                use_pose = np; use_w = nw; use_h = nh
+            }
+            let layer = compositor.Layer.surface(1, surface, use_pose.box, 1)
+            layer.opacity = override_opacity
+            tmp.layers.push(layer)
+            let dummy = dummy_source(dr.item.text_key, "text", surface.width, surface.height, 0)
+            finalize_picture_layers(mut tmp, 0, dr, use_w, use_h, dummy, use_pose, override_blend, align)
+        } else if !dr.is_ghost {
+            status.incomplete = true
+        }
+    } else if !dr.item.image_key.is_empty() {
+        let surf_opt: Option<frame.SurfaceDesc> = .None
+        if (clips.find_index { v => is_inline_image_clip(v, dr.item.image_key) }) is .Some(ci) {
+            if clips[ci].frame is .Some(sd) && sd.epoch == d.epoch {
+                surf_opt = .Some(sd)
+            }
+        }
+        if surf_opt.is_none() && dr.is_ghost && !ghost_pins.is_empty() {
+            surf_opt = find_ghost_pin(ghost_pins, dr.item.image_key, d.epoch)
+        }
+        if surf_opt is .Some(surface) {
+            // Inline image content keeps its authored rect on fit="none" (matching add_image_content_layer).
+            let layer = compositor.Layer.surface(1, surface, use_pose.box, 1)
+            layer.opacity = override_opacity
+            tmp.layers.push(layer)
+            let dummy = dummy_source(dr.item.image_key, "image", surface.width, surface.height, 0)
+            finalize_picture_layers(mut tmp, 0, dr, use_w, use_h, dummy, use_pose, override_blend, align)
+        } else if !dr.is_ghost {
+            status.incomplete = true
+        }
+    }
+
+    // Missing picture or fill/border/shadow-only item (including animated-in styles).
+    if tmp.layers.is_empty() && style_has_fill_or_shadow(dr.style) {
+        let layer = compositor.Layer.solid(1, compositor.Rgba.transparent(), use_pose.box, 1)
+        layer.opacity = override_opacity
+        layer.blend = override_blend
+        apply_eval_style(mut layer, dr.style, use_w, use_h, use_pose.box, false)
+        if layer.visible && (layer.background is .Some(_) || layer.border is .Some(_) || layer.shadow is .Some(_)) {
+            place_part(mut layer, use_pose.box, use_pose.angle, use_pose.flip_x, use_pose.flip_y)
+            tmp.layers.push(layer)
+        }
+    }
+
+    for l in tmp.layers {
+        if l.visible && l.opacity > 0.0 && l.dst_rect.is_finite() &&
+            l.dst_rect.width > 0.0 && l.dst_rect.height > 0.0 {
+            out.push(l.clone())
+        }
+    }
+}
+
+priv fn emit_eval_draw_svd(
+    mut gpu: compositor.Engine,
+    caps: compositor.BackendCaps,
+    mut pool: OffscreenPool,
+    mut lcache: LayoutCache,
+    lctx: LayoutCtx,
+    setup: isocast.proto.Setup,
+    d: Demand,
+    dr: EvalDraw,
+    pose: DecomposedPose,
+    target_world: Affine2,
+    opacity: f32,
+    blend: compositor.Blend,
+    index: u64,
+    live: Vec<LivePicture>,
+    clips: Vec<Clip>,
+    ghost_pins: [GhostPin],
+    selected: u64,
+    layout_name: str,
+    view: View,
+    domain: CacheDomain,
+    scene_fmt: frame.PixelFormat,
+    limit: u64,
+    visited_sources: [str],
+    visited_scenes: [ActiveScene],
+    mask_depth: u32,
+    scene_depth: u32,
+    mut out: Vec<compositor.Layer>,
+    mut status: ResolveStatus,
+) -> bool needs { Host, Surfaces, compositor.Compositor, typeset.Typeset } {
+    // Keep orthogonal non-uniform scales (e.g. mid-flip cards) unrotated in
+    // the offscreen buffer so pixel edges stay aligned without a 90-deg swap.
+    let (phi, s1, s2, theta, fx_b, fy_b) = if !pose.sheared {
+        (pose.angle.to_f64(), pose.sx, pose.sy, 0.0f64, pose.flip_x, pose.flip_y)
+    } else {
+        let .Some(sv) = svd_2x2(target_world) else { return false }
+        (sv.phi, sv.s1, sv.s2, sv.theta, sv.flip_x, false)
+    }
+    let w = dr.size[0].to_f64()
+    let h = dr.size[1].to_f64()
+    let (cx, cy) = aff_pt(target_world, w * 0.5, h * 0.5)
+    if !cx.is_finite() || !cy.is_finite() { return false }
+    let pad = match dr.style.shadow {
+        .Some(sh) => if sh.color.a > 0.0 {
+            1.5 * std.num.max(0.0, sh.blur.to_f64()) + std.num.max(sh.x.to_f64().abs(), sh.y.to_f64().abs()) + 2.0
+        } else { 2.0 },
+        .None => 2.0,
+    }
+    let pad_c = std.num.min(pad.ceil(), 512.0)
+    let (sn, cs) = theta.sin_cos()
+    let ew = w + 2.0 * pad_c
+    let eh = h + 2.0 * pad_c
+    let bw = ew * cs.abs() + eh * sn.abs()
+    let bh = ew * sn.abs() + eh * cs.abs()
+    if !bw.is_finite() || !bh.is_finite() || bw <= 0.0 || bh <= 0.0 { return false }
+    let max_side_u = std.num.min(MAX_SVD_SIDE, compositor.MAX_FILTER_SIDE)
+    let max_side = max_side_u.to_f64()
+    let k = std.num.max(s1, s2)
+    if bw * k > max_side { k = max_side / bw }
+    if bh * k > max_side { k = max_side / bh }
+    if !k.is_finite() || k <= 1e-6 { return false }
+    let ow = std.num.clamp((bw * k - 1e-6).ceil(), 1.0, max_side).to_u32()
+    let oh = std.num.clamp((bh * k - 1e-6).ceil(), 1.0, max_side).to_u32()
+    // Bucket rotating sheared surfaces to 64 px multiples so OffscreenPool
+    // reuses one mask bucket instead of reallocating on every angle change.
+    if pose.sheared {
+        ow = std.num.min(max_side_u, (ow.saturating_add(63u32) / 64u32).saturating_mul(64u32))
+        oh = std.num.min(max_side_u, (oh.saturating_add(63u32) / 64u32).saturating_mul(64u32))
+    }
+    if too_large([ow, oh]) { return false }
+
+    let sub_world = aff_after(
+        aff_after(
+            aff_after(
+                aff_after(aff_translate(ow.to_f64() * 0.5, oh.to_f64() * 0.5), aff_rotate_rad(theta)),
+                aff_scale(k),
+            ),
+            aff_scale_xy(if fx_b { -1.0 } else { 1.0 }, if fy_b { -1.0 } else { 1.0 }),
+        ),
+        aff_translate(-w * 0.5, -h * 0.5),
+    )
+    let sub_layers: Vec<compositor.Layer> = []
+    emit_eval_draw_layers(
+        mut gpu, caps, mut pool, mut lcache, lctx, setup, d, dr,
+        aff_id(), sub_world, 1.0, .Normal, index, live, clips, ghost_pins,
+        selected, layout_name, view, domain, scene_fmt, limit,
+        visited_sources, visited_scenes, mask_depth, scene_depth, false, mut sub_layers, mut status,
+    )
+    if sub_layers.is_empty() { return true }
+    let sub = compositor.Scene.new(ow, oh, d.epoch)
+    sub.background = compositor.Rgba.transparent()
+    sub.time_ns = view.time_ns
+    for l in sub_layers {
+        let id = sub.layers.len() + 1
+        let copy = l.clone()
+        copy.id = id
+        copy.z = id.to_i32()
+        sub.layers.push(copy)
+    }
+    let .Some(surf) = render_into_offscreen(mut gpu, caps, mut pool, mut sub, ow, oh, scene_fmt, false) else {
+        return false
+    }
+    let dw = ow.to_f64() * (s1 / k)
+    let dh = oh.to_f64() * (s2 / k)
+    let dst = compositor.Rect.new((cx - dw * 0.5).to_f32(), (cy - dh * 0.5).to_f32(), dw.to_f32(), dh.to_f32())
+    let phi_f = phi.to_f32()
+    if !dst.is_finite() || !phi_f.is_finite() || dst.width <= 0.0 || dst.height <= 0.0 { return true }
+    let bl = compositor.Layer.surface(1, surf, dst, 1)
+    bl.premultiplied = true
+    bl.rotation_rad = phi_f
+    bl.opacity = opacity
+    bl.blend = blend
+    out.push(bl)
+    true
+}
+
+priv fn push_scene_layer(mut scene: compositor.Scene, move layer: compositor.Layer, limit: u64) {
+    if scene.layers.len() >= limit {
+        scene.truncated_layers = scene.truncated_layers.saturating_add(1)
+        return
+    }
+    let id = scene.layers.len() + 1
+    let l = move layer
+    l.id = id
+    l.z = id.to_i32()
+    scene.layers.push(move l)
+}
+
+/// Apply 2+ non-mergeable clips (outermost `boxes[0]` to innermost `boxes[k]`)
+/// via bounded `OffscreenPool` passes. Fails closed (draws nothing) if the
+/// offscreen budget is exhausted or a clip transform is non-finite.
+priv fn emit_multiclip_batch(
+    mut gpu: compositor.Engine,
+    caps: compositor.BackendCaps,
+    mut pool: OffscreenPool,
+    mut scene: compositor.Scene,
+    setup: isocast.proto.Setup,
+    d: Demand,
+    view: View,
+    scene_fmt: frame.PixelFormat,
+    boxes: [ClipBox],
+    layers: [compositor.Layer],
+    final_blend: compositor.Blend,
+    limit: u64,
+    mut status: ResolveStatus,
+) needs { Surfaces, compositor.Compositor } {
+    if layers.is_empty() || boxes.len() < 2 { return }
+    let rw = scene.logical_width
+    let rh = scene.logical_height
+    if rw == 0 || rh == 0 || too_large([rw, rh]) {
+        status.incomplete = true
+        return
+    }
+    let prefer_scene = rw == setup.canvas.width && rh == setup.canvas.height
+    let k = boxes.len() - 1
+    let sub = compositor.Scene.new(rw, rh, d.epoch)
+    sub.background = compositor.Rgba.transparent()
+    sub.time_ns = view.time_ns
+    for l in layers {
+        let .Some(pc) = make_parent_clip(l.dst_rect, l.rotation_rad, boxes[k]) else { continue }
+        let copy = l.clone()
+        copy.clip = .Some(pc)
+        copy.blend = .Normal
+        let id = sub.layers.len() + 1
+        if id > limit { break }
+        copy.id = id
+        copy.z = id.to_i32()
+        sub.layers.push(move copy)
+    }
+    if sub.layers.is_empty() { return }
+    let .Some(cur_surf) = render_into_offscreen(mut gpu, caps, mut pool, mut sub, rw, rh, scene_fmt, prefer_scene) else {
+        status.incomplete = true
+        if pool.renders_done >= pool.render_limit { status.caller_bound = true }
+        return
+    }
+    let surf = cur_surf
+    let full = compositor.Rect.full(rw, rh)
+    let j = k
+    while j > 1 {
+        j -= 1
+        let .Some(pc) = make_parent_clip(full, 0.0, boxes[j]) else { return }
+        let step = compositor.Scene.new(rw, rh, d.epoch)
+        step.background = compositor.Rgba.transparent()
+        step.time_ns = view.time_ns
+        let sl = compositor.Layer.surface(1, surf, full, 1)
+        sl.premultiplied = true
+        sl.clip = .Some(pc)
+        step.layers.push(sl)
+        let .Some(next_surf) = render_into_offscreen(mut gpu, caps, mut pool, mut step, rw, rh, scene_fmt, prefer_scene) else {
+            status.incomplete = true
+            if pool.renders_done >= pool.render_limit { status.caller_bound = true }
+            return
+        }
+        surf = next_surf
+    }
+    let .Some(outer_pc) = make_parent_clip(full, 0.0, boxes[0]) else { return }
+    let fl = compositor.Layer.surface(1, surf, full, 1)
+    fl.premultiplied = true
+    fl.blend = final_blend
+    fl.clip = .Some(outer_pc)
+    push_scene_layer(mut scene, move fl, limit)
+}
+
+priv fn draw_eval_scene_resolved(
+    mut gpu: compositor.Engine,
+    caps: compositor.BackendCaps,
+    mut pool: OffscreenPool,
+    mut lcache: LayoutCache,
+    lctx: LayoutCtx,
+    mut scene: compositor.Scene,
+    setup: isocast.proto.Setup,
+    d: Demand,
+    ev: EvalScene,
+    canvas: isocast.proto.Canvas,
+    index: u64,
+    live: Vec<LivePicture>,
+    clips: Vec<Clip>,
+    ghost_pins: [GhostPin],
+    selected: u64,
+    layout_name: str,
+    view: View,
+    domain: CacheDomain,
+    limit: u64,
+    visited_sources: [str],
+    visited_scenes: [ActiveScene],
+    mask_depth: u32,
+    scene_depth: u32,
+    mut status: ResolveStatus,
+) needs { Host, Surfaces, compositor.Compositor, typeset.Typeset } {
+    if canvas.width == 0 || canvas.height == 0 { return }
+    let scale = std.num.min(
+        scene.logical_width.to_f64() / canvas.width.to_f64(),
+        scene.logical_height.to_f64() / canvas.height.to_f64(),
+    )
+    let dx = (scene.logical_width.to_f64() - scale * canvas.width.to_f64()) * 0.5
+    let dy = (scene.logical_height.to_f64() - scale * canvas.height.to_f64()) * 0.5
+    let view_xform = aff_after(aff_translate(dx, dy), aff_scale(scale))
+    let scene_fmt = if setup.canvas.bit_depth > 8 && caps.supports_fp16 {
+        frame.PixelFormat.Rgba16Float
+    } else {
+        frame.PixelFormat.Bgra8
+    }
+
+    // Reduce each distinct clip node at most once per scene draw.
+    let clip_cache: Vec<Option<ReducedClips>> = []
+    for _ in 0..ev.clips.len() { clip_cache.push(.None) }
+
+    let pending_cid = 0u32
+    let pending_boxes: Vec<ClipBox> = []
+    let pending_layers: Vec<compositor.Layer> = []
+
+    for dr in ev.draws {
+        if pool.visits >= MAX_OFFSCREEN_VISITS {
+            status.incomplete = true
+            status.caller_bound = true
+            scene.truncated_layers = scene.truncated_layers.saturating_add(1)
+            break
+        }
+        pool.visits += 1
+        if scene.layers.len() >= limit {
+            status.incomplete = true
+            scene.truncated_layers = scene.truncated_layers.saturating_add(1)
+            break
+        }
+        let cid = dr.clip_id
+        let rc = ReducedClips {}
+        if cid > 0 && (cid - 1).to_u64() < ev.clips.len() {
+            let ci = (cid - 1).to_u64()
+            if clip_cache[ci] is .Some(cached) {
+                rc = cached.clone()
+            } else {
+                rc = reduce_clip_chain(ev.clips.view_of(), cid, view_xform)
+                clip_cache[ci] = .Some(rc.clone())
+            }
+            if rc.empty { continue }
+        }
+
+        let target_world = aff_after(view_xform, dr.world)
+        let blend = item_blend(dr.item.blend)
+        let emitted: Vec<compositor.Layer> = []
+        emit_eval_draw_layers(
+            mut gpu, caps, mut pool, mut lcache, lctx, setup, d, dr,
+            view_xform, target_world, dr.opacity, blend, index, live, clips, ghost_pins,
+            selected, layout_name, view, domain, scene_fmt, limit,
+            visited_sources, visited_scenes, mask_depth, scene_depth, true, mut emitted, mut status,
+        )
+        if emitted.is_empty() { continue }
+
+        if rc.boxes.len() >= 2 {
+            for l in emitted {
+                if l.blend is .Normal {
+                    if !pending_layers.is_empty() && pending_cid != cid {
+                        emit_multiclip_batch(mut gpu, caps, mut pool, mut scene, setup, d, view,
+                            scene_fmt, pending_boxes.view_of(), pending_layers.view_of(), .Normal, limit, mut status)
+                        pending_layers.clear()
+                    }
+                    if pending_layers.is_empty() {
+                        pending_cid = cid
+                        pending_boxes = rc.boxes.clone()
+                    }
+                    if pending_layers.len() < limit {
+                        pending_layers.push(l.clone())
+                    } else {
+                        scene.truncated_layers = scene.truncated_layers.saturating_add(1)
+                    }
+                } else {
+                    if !pending_layers.is_empty() {
+                        emit_multiclip_batch(mut gpu, caps, mut pool, mut scene, setup, d, view,
+                            scene_fmt, pending_boxes.view_of(), pending_layers.view_of(), .Normal, limit, mut status)
+                        pending_layers.clear()
+                    }
+                    let lb = l.blend
+                    emit_multiclip_batch(mut gpu, caps, mut pool, mut scene, setup, d, view,
+                        scene_fmt, rc.boxes.view_of(), [l.clone()], lb, limit, mut status)
+                }
+            }
+        } else {
+            if !pending_layers.is_empty() {
+                emit_multiclip_batch(mut gpu, caps, mut pool, mut scene, setup, d, view,
+                    scene_fmt, pending_boxes.view_of(), pending_layers.view_of(), .Normal, limit, mut status)
+                pending_layers.clear()
+            }
+            for l in emitted {
+                let layer = l.clone()
+                if rc.boxes.len() == 1 {
+                    let .Some(pc) = make_parent_clip(layer.dst_rect, layer.rotation_rad, rc.boxes[0]) else {
+                        continue
+                    }
+                    layer.clip = .Some(pc)
+                }
+                push_scene_layer(mut scene, move layer, limit)
+            }
+        }
+    }
+    if !pending_layers.is_empty() {
+        emit_multiclip_batch(mut gpu, caps, mut pool, mut scene, setup, d, view,
+            scene_fmt, pending_boxes.view_of(), pending_layers.view_of(), .Normal, limit, mut status)
+    }
+}
+
+// --- Cache key & unified entry point for offscreen.blood ---
+
+priv fn domain_is_isolated(domain: CacheDomain) -> bool {
+    domain is .Private | .Cover | .CoverSnapshot(_) | .Snapshot(_) | .Cue
+}
+
+priv fn iso_bank_key_for(domain: CacheDomain, lctx_domain: CacheDomain) -> str {
+    match domain {
+        .Private => "priv:",
+        .Snapshot(k) => "snap:${k}:",
+        .CoverSnapshot(k) => "covsnap:${k}:",
+        .Cue => "cue:",
+        _ => match lctx_domain {
+            .Private => "priv:",
+            .Snapshot(k) => "snap:${k}:",
+            .CoverSnapshot(k) => "covsnap:${k}:",
+            .Cue => "cue:",
+            _ => "",
+        },
+    }
+}
+
+priv fn find_pre_tree(trees: [SolvedSceneTree], scene_id: str, canvas_id: str) -> Option<Vec<TreeNode>> {
+    for t in trees {
+        if t.scene_id == scene_id && t.canvas_id == canvas_id {
+            return .Some(t.nodes.clone())
+        }
+    }
+    .None
+}
+
+priv fn resolve_scene_items_and_nodes(
+    mut lcache: LayoutCache,
+    lctx: LayoutCtx,
+    setup: isocast.proto.Setup,
+    d: Demand,
+    selected: u64,
+    canvas_id: str,
+    canvas: isocast.proto.Canvas,
+    use_active_motion: bool,
+    is_nested: bool,
+) -> (Vec<isocast.proto.Item>, Vec<TreeNode>, bool, u64, u64, u64) needs { typeset.Typeset } {
+    if selected >= setup.scenes.len() { return ([], [], true, d.version, d.data_version, lctx.file_ver) }
+    if lcache.version != d.version || lcache.data_version != d.data_version || lcache.file_ver != lctx.file_ver {
+        lcache.version = d.version
+        lcache.data_version = d.data_version
+        lcache.file_ver = lctx.file_ver
+        lcache.entries.clear()
+    }
+    let sid = setup.scenes[selected].id
+    let is_isolated = d.covered || lcache.anim.covered || lctx.pre_solved || domain_is_isolated(lctx.domain)
+
+    // Active scene fast path: reuse `motion.blood`'s already-solved tree and
+    // respect its data-solve throttle and failed-layout cooldown.
+    let can_use_active = use_active_motion && !is_nested && !is_isolated &&
+        canvas_id.is_empty() && selected == d.scene &&
+        (!lctx.anim_still || (d.watching & SNAP_ONLY) != 0) &&
+        lcache.anim.active_scene_id == sid && lcache.anim.active_version == d.version
+    if can_use_active {
+        let ok = lcache.anim.active_tree_ok
+        let items = if ok { setup.scenes[selected].items.clone() } else { Vec.new<isocast.proto.Item>() }
+        let nodes = if ok { lcache.anim.active_nodes.clone() } else { Vec.new<TreeNode>() }
+        return (items, nodes, ok, lcache.anim.active_version, lcache.anim.active_data_version, lcache.anim.active_file_ver)
+    }
+
+    let extra_raw = extra_layout_raw(setup, selected, canvas_id)
+    let has_extra = extra_raw.is_some()
+    let raw_layout = match extra_raw {
+        .Some(v) => v.clone(),
+        .None => {
+            let .Some(scenes_v) = setup.raw.get_view("scenes") else {
+                return (setup.scenes[selected].items.clone(), [], true, d.version, d.data_version, lctx.file_ver)
+            }
+            let .Some(sc_v) = scenes_v.at_view(selected) else {
+                return (setup.scenes[selected].items.clone(), [], true, d.version, d.data_version, lctx.file_ver)
+            }
+            sc_v.to_owned()
+        },
+    }
+    let reflow_extra = !canvas_id.is_empty() && (has_extra || scene_has_css_layout(raw_layout))
+    let eff_cid = if reflow_extra { canvas_id } else { "" }
+    let layout_canvas = if reflow_extra { canvas } else { setup.canvas }
+
+    // Pre-solved Cover and restricted snapshot trees (zero re-solve, zero data leak).
+    if d.covered || lctx.pre_solved {
+        let pre_opt = find_pre_tree(lctx.pre_trees.view_of(), sid, eff_cid)
+        if pre_opt.is_none() && d.covered &&
+            lcache.anim.cover_version == d.version && lcache.anim.cover_epoch == d.epoch &&
+            lcache.anim.cover_file_ver == lctx.file_ver {
+            pre_opt = find_pre_tree(lcache.anim.cover_trees.view_of(), sid, eff_cid)
+        }
+        if pre_opt is .Some(pnodes) {
+            let pitems = if !reflow_extra {
+                setup.scenes[selected].items.clone()
+            } else if !is_nested && has_extra {
+                isocast.proto.scene(raw_layout, canvas).items
+            } else {
+                [nd.item.clone() for nd in pnodes if nd.item_idx.is_some()]
+            }
+            return (pitems, pnodes, true, d.version, d.data_version, lctx.file_ver)
+        }
+        if !reflow_extra && !scene_uses_layout(raw_layout) {
+            let pitems = setup.scenes[selected].items.clone()
+            let pnodes = build_flat_tree(raw_layout, sid, pitems.view_of())
+            return (pitems, pnodes, true, d.version, d.data_version, lctx.file_ver)
+        }
+        if reflow_extra && !is_nested && has_extra && !scene_uses_layout(raw_layout) {
+            let pitems = isocast.proto.scene(raw_layout, canvas).items
+            let pnodes = build_flat_tree(raw_layout, sid, pitems.view_of())
+            return (pitems, pnodes, true, d.version, d.data_version, lctx.file_ver)
+        }
+    }
+
+    let sized_inline = !d.covered && !lctx.pre_solved && !is_nested && eff_cid.is_empty() && lctx.sized_top
+    let eff_domain = if d.covered { cover_cache_domain(lctx.domain) } else { lctx.domain }
+    let key = LayoutCacheKey {
+        domain: eff_domain,
+        scene_id: sid.clone(),
+        canvas_id: eff_cid.clone(),
+        w: layout_canvas.width,
+        h: layout_canvas.height,
+        sized: sized_inline,
+    }
+    for e in lcache.entries {
+        if e.key == key {
+            return (e.items.clone(), e.nodes.clone(), e.ok, d.version, d.data_version, lctx.file_ver)
+        }
+    }
+
+    let sources = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    let eff_values = if d.covered { std.json.Value.Null } else { lctx.values.clone() }
+    let (resolved_items, resolved_nodes, ok) = if scene_uses_layout(raw_layout) {
+        let res = solve_static_layout_files(raw_layout, sid, layout_canvas, sources.view_of(),
+            eff_values, lctx.file_texts, sized_inline)
+        if res.ok {
+            (res.items, res.nodes, true)
+        } else {
+            (Vec.new<isocast.proto.Item>(), Vec.new<TreeNode>(), false)
+        }
+    } else {
+        let it = isocast.proto.scene(raw_layout, layout_canvas).items
+        let nd = build_flat_tree(raw_layout, sid, it.view_of())
+        (it, nd, true)
+    }
+    if lcache.entries.len() >= MAX_LAYOUT_CACHE_ENTRIES {
+        let _ = lcache.entries.try_remove(0)
+    }
+    lcache.entries.push(ResolvedLayoutEntry {
+        key, ok, items: resolved_items.clone(), nodes: resolved_nodes.clone(),
+    })
+    (resolved_items, resolved_nodes, ok, d.version, d.data_version, lctx.file_ver)
+}
+
+/// Resolve, animate, and draw one scene's items (top-level, nested, or extra
+/// canvas). Returns `false` only when layout resolution failed.
+priv fn render_scene_items_resolved(
+    mut gpu: compositor.Engine,
+    caps: compositor.BackendCaps,
+    mut pool: OffscreenPool,
+    mut lcache: LayoutCache,
+    lctx: LayoutCtx,
+    mut scene: compositor.Scene,
+    setup: isocast.proto.Setup,
+    d: Demand,
+    canvas: isocast.proto.Canvas,
+    index: u64,
+    live: Vec<LivePicture>,
+    clips: Vec<Clip>,
+    selected: u64,
+    layout_name: str,
+    view: View,
+    domain: CacheDomain,
+    use_active_motion: bool,
+    is_nested: bool,
+    limit: u64,
+    visited_sources: [str],
+    visited_scenes: [ActiveScene],
+    mask_depth: u32,
+    scene_depth: u32,
+    mut status: ResolveStatus,
+) -> bool needs { Host, Surfaces, compositor.Compositor, typeset.Typeset } {
+    if selected >= setup.scenes.len() { return true }
+    let sid = setup.scenes[selected].id
+    let is_priv = domain is .Private
+    let is_isolated = d.covered || lcache.anim.covered || lctx.pre_solved ||
+        domain_is_isolated(domain) || domain_is_isolated(lctx.domain)
+    let use_live_motion = !lctx.anim_still && !is_isolated
+    let sized = !is_nested && layout_name.is_empty() && lctx.sized_top
+    let cw = canvas.width
+    let ch = canvas.height
+
+    // Live steady-state fast path: structured key lookup (zero string alloc),
+    // zero `Vec<TreeNode>` / `Vec<Item>` cloning for both main and non-main
+    // trivial scenes, and cached `static_eval` for static grouped/clipped scenes.
+    if use_live_motion {
+        let is_active_main = use_active_motion && !is_nested && layout_name.is_empty() &&
+            view.canvas.is_empty() && selected == d.scene &&
+            lcache.anim.active_scene_id == sid && lcache.anim.active_version == d.version
+        if is_active_main && !lcache.anim.active_tree_ok {
+            status.incomplete = true
+            status.layout_failed = true
+            return false
+        }
+        let want_ver = if is_active_main { lcache.anim.active_version } else { d.version }
+        let want_dver = if is_active_main { lcache.anim.active_data_version } else { d.data_version }
+        let want_fver = if is_active_main { lcache.anim.active_file_ver } else { lctx.file_ver }
+        if (lcache.anim.scenes.find_index { sm => scene_motion_matches(sm, sid, layout_name, cw, ch, sized) }) is .Some(midx) {
+            let cur = lcache.anim.scenes[midx].tree.version == want_ver &&
+                lcache.anim.scenes[midx].tree.data_version == want_dver &&
+                lcache.anim.scenes[midx].tree.file_ver == want_fver
+            if cur {
+                let at_ns = lctx.anim_now_ns
+                lcache.anim.scenes[midx].last_used_ns = at_ns
+                let no_motion = lcache.anim.scenes[midx].changes.is_empty() &&
+                    lcache.anim.scenes[midx].enters.is_empty() &&
+                    lcache.anim.scenes[midx].exits.is_empty()
+                if lcache.anim.scenes[midx].tree.trivial && no_motion {
+                    if is_active_main {
+                        draw_items_resolved(
+                            mut gpu, caps, mut pool, mut lcache, lctx, mut scene, setup, d,
+                            setup.scenes[selected].items, canvas,
+                            index, live, clips, selected, layout_name, view, domain, limit,
+                            visited_sources, visited_scenes, mask_depth, scene_depth, mut status,
+                        )
+                        return true
+                    }
+                    if !lcache.anim.scenes[midx].trivial_items.is_empty() || lcache.anim.scenes[midx].tree.nodes.is_empty() {
+                        let t_items = std.mem.replace(mut lcache.anim.scenes[midx].trivial_items, [])
+                        draw_items_resolved(
+                            mut gpu, caps, mut pool, mut lcache, lctx, mut scene, setup, d,
+                            t_items, canvas,
+                            index, live, clips, selected, layout_name, view, domain, limit,
+                            visited_sources, visited_scenes, mask_depth, scene_depth, mut status,
+                        )
+                        if midx < lcache.anim.scenes.len() &&
+                            scene_motion_matches(lcache.anim.scenes[midx], sid, layout_name, cw, ch, sized) &&
+                            lcache.anim.scenes[midx].tree.version == want_ver &&
+                            lcache.anim.scenes[midx].tree.data_version == want_dver &&
+                            lcache.anim.scenes[midx].tree.file_ver == want_fver {
+                            lcache.anim.scenes[midx].trivial_items = move t_items
+                        }
+                        return true
+                    }
+                } else {
+                    let has_looks = is_active_main && !lctx.active_looks.is_empty()
+                    if has_looks { lcache.anim.scenes[midx].static_eval = .None }
+                    let is_static = no_motion && !has_looks && lcache.anim.scenes[midx].tree.runs.is_empty()
+                    if is_static {
+                        let ev = match lcache.anim.scenes[midx].static_eval.take() {
+                            .Some(cached) => cached,
+                            .None => {
+                                init_scene_motion_arrays(mut lcache.anim.scenes[midx])
+                                evaluate_still_tree(lcache.anim.scenes[midx].tree, KeyframeBank {})
+                            },
+                        }
+                        draw_eval_scene_resolved(
+                            mut gpu, caps, mut pool, mut lcache, lctx, mut scene, setup, d, ev, canvas,
+                            index, live, clips, [], selected, layout_name, view, domain, limit,
+                            visited_sources, visited_scenes, mask_depth, scene_depth, mut status,
+                        )
+                        if midx < lcache.anim.scenes.len() &&
+                            scene_motion_matches(lcache.anim.scenes[midx], sid, layout_name, cw, ch, sized) &&
+                            lcache.anim.scenes[midx].tree.version == want_ver &&
+                            lcache.anim.scenes[midx].tree.data_version == want_dver &&
+                            lcache.anim.scenes[midx].tree.file_ver == want_fver {
+                            lcache.anim.scenes[midx].static_eval = .Some(move ev)
+                        }
+                        return true
+                    }
+                    ensure_keyframe_bank(mut lcache.anim, setup, d.version)
+                    let on_air_ns = lctx.anim_on_air_ns ?? at_ns
+                    let empty_looks: Vec<ActiveLook> = []
+                    let ev = if has_looks {
+                        evaluate_live_motion(mut lcache.anim, midx, lctx.active_looks.view_of(), at_ns, on_air_ns)
+                    } else {
+                        evaluate_live_motion(mut lcache.anim, midx, empty_looks.view_of(), at_ns, on_air_ns)
+                    }
+                    let pins: Vec<GhostPin> = if !lcache.anim.scenes[midx].exits.is_empty() && !lcache.anim.ghost_pins.is_empty() {
+                        lcache.anim.ghost_pins.clone()
+                    } else { [] }
+                    draw_eval_scene_resolved(
+                        mut gpu, caps, mut pool, mut lcache, lctx, mut scene, setup, d, ev, canvas,
+                        index, live, clips, pins.view_of(), selected, layout_name, view, domain, limit,
+                        visited_sources, visited_scenes, mask_depth, scene_depth, mut status,
+                    )
+                    return true
+                }
+            }
+        }
+    }
+
+    // Cached compiled Cover tree fast path (avoids per-frame `compile_scene_tree`
+    // and `TreeNode` cloning on non-trivial Cover scenes).
+    let can_cache_cover = d.covered && lctx.pre_trees.is_empty() &&
+        lcache.anim.cover_version == d.version && lcache.anim.cover_epoch == d.epoch &&
+        lcache.anim.cover_file_ver == lctx.file_ver
+    if can_cache_cover {
+        if (lcache.anim.cover_compiled.find_index { cc =>
+            cc.width == cw && cc.height == ch && cc.scene_id == sid && cc.canvas_id == layout_name
+        }) is .Some(ci) {
+            if lcache.anim.cover_compiled[ci].tree.runs.is_empty() {
+                let ev = match lcache.anim.cover_compiled[ci].static_eval.take() {
+                    .Some(cached) => cached,
+                    .None => evaluate_still_tree(lcache.anim.cover_compiled[ci].tree, KeyframeBank {}),
+                }
+                draw_eval_scene_resolved(
+                    mut gpu, caps, mut pool, mut lcache, lctx, mut scene, setup, d, ev, canvas,
+                    index, live, clips, [], selected, layout_name, view, domain, limit,
+                    visited_sources, visited_scenes, mask_depth, scene_depth, mut status,
+                )
+                if ci < lcache.anim.cover_compiled.len() &&
+                    lcache.anim.cover_compiled[ci].width == cw && lcache.anim.cover_compiled[ci].height == ch &&
+                    lcache.anim.cover_compiled[ci].scene_id == sid && lcache.anim.cover_compiled[ci].canvas_id == layout_name {
+                    lcache.anim.cover_compiled[ci].static_eval = .Some(move ev)
+                }
+                return true
+            }
+            ensure_keyframe_bank(mut lcache.anim, setup, d.version)
+            let ev = if !lctx.anim_still {
+                let at_ns = lctx.anim_now_ns
+                let on_air_ns = lctx.anim_on_air_ns ?? at_ns
+                let ep_ns = if lcache.anim.has_epoch { lcache.anim.epoch_ns } else { on_air_ns }
+                evaluate_stateless_tree(lcache.anim.cover_compiled[ci].tree, lcache.anim.bank, at_ns, on_air_ns, ep_ns)
+            } else {
+                evaluate_still_tree(lcache.anim.cover_compiled[ci].tree, lcache.anim.bank)
+            }
+            draw_eval_scene_resolved(
+                mut gpu, caps, mut pool, mut lcache, lctx, mut scene, setup, d, ev, canvas,
+                index, live, clips, [], selected, layout_name, view, domain, limit,
+                visited_sources, visited_scenes, mask_depth, scene_depth, mut status,
+            )
+            return true
+        }
+    }
+
+    let (items, nodes, ok, s_ver, s_dver, s_fver) = resolve_scene_items_and_nodes(
+        mut lcache, lctx, setup, d, selected, layout_name, canvas, use_active_motion && !is_priv, is_nested,
+    )
+    if !ok {
+        status.incomplete = true
+        status.layout_failed = true
+        return false
+    }
+
+    if use_live_motion {
+        ensure_keyframe_bank(mut lcache.anim, setup, d.version)
+        let at_ns = lctx.anim_now_ns
+        let on_air_ns = lctx.anim_on_air_ns ?? at_ns
+        let is_active_main = use_active_motion && !is_nested && layout_name.is_empty() && view.canvas.is_empty() && selected == d.scene
+        let midx = get_or_adopt_scene_motion(
+            mut lcache.anim, sid, layout_name, cw, ch, sized, s_ver, s_dver, s_fver, 0,
+            nodes.view_of(), setup, at_ns,
+        )
+        let no_motion = lcache.anim.scenes[midx].changes.is_empty() &&
+            lcache.anim.scenes[midx].enters.is_empty() &&
+            lcache.anim.scenes[midx].exits.is_empty()
+        if lcache.anim.scenes[midx].tree.trivial && no_motion {
+            if !is_active_main {
+                lcache.anim.scenes[midx].trivial_items = items.clone()
+            }
+            draw_items_resolved(
+                mut gpu, caps, mut pool, mut lcache, lctx, mut scene, setup, d, items, canvas,
+                index, live, clips, selected, layout_name, view, domain, limit,
+                visited_sources, visited_scenes, mask_depth, scene_depth, mut status,
+            )
+            return true
+        }
+        let has_looks = is_active_main && !lctx.active_looks.is_empty()
+        let is_static = no_motion && !has_looks && lcache.anim.scenes[midx].tree.runs.is_empty()
+        if is_static {
+            let ev = evaluate_still_tree(lcache.anim.scenes[midx].tree, KeyframeBank {})
+            draw_eval_scene_resolved(
+                mut gpu, caps, mut pool, mut lcache, lctx, mut scene, setup, d, ev, canvas,
+                index, live, clips, [], selected, layout_name, view, domain, limit,
+                visited_sources, visited_scenes, mask_depth, scene_depth, mut status,
+            )
+            if midx < lcache.anim.scenes.len() &&
+                scene_motion_matches(lcache.anim.scenes[midx], sid, layout_name, cw, ch, sized) &&
+                lcache.anim.scenes[midx].tree.version == s_ver &&
+                lcache.anim.scenes[midx].tree.data_version == s_dver &&
+                lcache.anim.scenes[midx].tree.file_ver == s_fver {
+                lcache.anim.scenes[midx].static_eval = .Some(move ev)
+            }
+            return true
+        }
+        let empty_looks: Vec<ActiveLook> = []
+        let ev = if has_looks {
+            evaluate_live_motion(mut lcache.anim, midx, lctx.active_looks.view_of(), at_ns, on_air_ns)
+        } else {
+            evaluate_live_motion(mut lcache.anim, midx, empty_looks.view_of(), at_ns, on_air_ns)
+        }
+        let pins: Vec<GhostPin> = if !lcache.anim.scenes[midx].exits.is_empty() && !lcache.anim.ghost_pins.is_empty() {
+            lcache.anim.ghost_pins.clone()
+        } else { [] }
+        draw_eval_scene_resolved(
+            mut gpu, caps, mut pool, mut lcache, lctx, mut scene, setup, d, ev, canvas,
+            index, live, clips, pins.view_of(), selected, layout_name, view, domain, limit,
+            visited_sources, visited_scenes, mask_depth, scene_depth, mut status,
+        )
+        return true
+    }
+
+    // Still, Cover, priv: ISO, or restricted snapshot path: never touches live
+    // `SceneMotion` or `ghost_pins`, and never compiles `enter`/`exit` `ee_sets`.
+    if nodes_are_trivial(nodes.view_of()) {
+        draw_items_resolved(
+            mut gpu, caps, mut pool, mut lcache, lctx, mut scene, setup, d, items, canvas,
+            index, live, clips, selected, layout_name, view, domain, limit,
+            visited_sources, visited_scenes, mask_depth, scene_depth, mut status,
+        )
+        return true
+    }
+
+    let has_anims = nodes_have_anims(nodes.view_of())
+    let ev = if is_isolated && !d.covered {
+        if !has_anims {
+            let empty_bank = KeyframeBank {}
+            let tree = compile_scene_tree(sid, layout_name, s_ver, s_dver, s_fver, 0, nodes.view_of(), empty_bank, false, 0)
+            evaluate_still_tree(tree, empty_bank)
+        } else {
+            let iso_key = iso_bank_key_for(domain, lctx.domain)
+            if !iso_key.is_empty() {
+                ensure_iso_keyframe_bank(mut lcache.anim, setup, iso_key, d.version)
+                let tree = compile_scene_tree(sid, layout_name, s_ver, s_dver, s_fver, 0, nodes.view_of(), lcache.anim.iso_bank, false, 0)
+                if is_priv && !lctx.anim_still {
+                    let at_ns = lctx.anim_now_ns
+                    let on_air_ns = lctx.anim_on_air_ns ?? at_ns
+                    let ep_ns = if lcache.anim.has_epoch { lcache.anim.epoch_ns } else { on_air_ns }
+                    evaluate_stateless_tree(tree, lcache.anim.iso_bank, at_ns, on_air_ns, ep_ns)
+                } else {
+                    evaluate_still_tree(tree, lcache.anim.iso_bank)
+                }
+            } else {
+                let local_bank = compile_keyframe_bank(setup, d.version)
+                let tree = compile_scene_tree(sid, layout_name, s_ver, s_dver, s_fver, 0, nodes.view_of(), local_bank, false, 0)
+                evaluate_still_tree(tree, local_bank)
+            }
+        }
+    } else {
+        if has_anims { ensure_keyframe_bank(mut lcache.anim, setup, d.version) }
+        let tree = if has_anims {
+            compile_scene_tree(sid, layout_name, s_ver, s_dver, s_fver, 0, nodes.view_of(), lcache.anim.bank, false, 0)
+        } else {
+            compile_scene_tree(sid, layout_name, s_ver, s_dver, s_fver, 0, nodes.view_of(), KeyframeBank {}, false, 0)
+        }
+        let is_cov_static = tree.runs.is_empty()
+        let out_ev = if d.covered && !lctx.anim_still && !is_cov_static {
+            let at_ns = lctx.anim_now_ns
+            let on_air_ns = lctx.anim_on_air_ns ?? at_ns
+            let ep_ns = if lcache.anim.has_epoch { lcache.anim.epoch_ns } else { on_air_ns }
+            evaluate_stateless_tree(tree, lcache.anim.bank, at_ns, on_air_ns, ep_ns)
+        } else {
+            evaluate_still_tree(tree, lcache.anim.bank)
+        }
+        if can_cache_cover && lcache.anim.cover_compiled.len() < MAX_COVER_COMPILED {
+            let se: Option<EvalScene> = if is_cov_static { .Some(out_ev.clone()) } else { .None }
+            lcache.anim.cover_compiled.push(CachedCoverTree {
+                scene_id: sid.clone(), canvas_id: layout_name.clone(),
+                width: cw, height: ch, tree: move tree, static_eval: se,
+            })
+        }
+        out_ev
+    }
+    draw_eval_scene_resolved(
+        mut gpu, caps, mut pool, mut lcache, lctx, mut scene, setup, d, ev, canvas,
+        index, live, clips, [], selected, layout_name, view, domain, limit,
+        visited_sources, visited_scenes, mask_depth, scene_depth, mut status,
+    )
+    true
+}
+
+// --- Inline unit tests ---
+
+test "clip chain reduction merges sharp axis-aligned clips, drops enclosing ones, caps at 16 and detects empty" {
+    let id = aff_id()
+    // Outer sharp [0..200, 0..200], inner rounded [50..250, 20..180] -> merges into 1 ParentClip with window!
+    let c1 = ClipNode { parent: 0, world: aff_translate(0.0, 0.0), w: 200.0, h: 200.0, radii: [0.0; 4] }
+    let c2 = ClipNode { parent: 1, world: aff_translate(50.0, 20.0), w: 200.0, h: 160.0, radii: [16.0; 4] }
+    let r = reduce_clip_chain([c1, c2], 2, id)
+    assert !r.empty && r.boxes.len() == 1
+    assert r.boxes[0].has_radius()
+    // Inner centre is x=150 (half=100); outer right edge is x=200 => +50 in inner centred coords.
+    assert (r.boxes[0].window[2] - 50.0).abs() < 1e-6
+
+    // Disjoint sharp clips -> empty.
+    let d1 = ClipNode { parent: 0, world: aff_translate(0.0, 0.0), w: 50.0, h: 50.0 }
+    let d2 = ClipNode { parent: 1, world: aff_translate(60.0, 0.0), w: 50.0, h: 50.0 }
+    assert reduce_clip_chain([d1, d2], 2, id).empty
+
+    // Two overlapping rounded clips stay separate (2 boxes -> offscreen path).
+    let rr1 = ClipNode { parent: 0, world: aff_translate(0.0, 0.0), w: 100.0, h: 100.0, radii: [20.0; 4] }
+    let rr2 = ClipNode { parent: 1, world: aff_translate(40.0, 40.0), w: 100.0, h: 100.0, radii: [20.0; 4] }
+    let rr = reduce_clip_chain([rr1, rr2], 2, id)
+    assert !rr.empty && rr.boxes.len() == 2
+
+    // Enclosing outer clip is dropped.
+    let big = ClipNode { parent: 0, world: aff_translate(0.0, 0.0), w: 500.0, h: 500.0, radii: [10.0; 4] }
+    let small = ClipNode { parent: 1, world: aff_translate(100.0, 100.0), w: 50.0, h: 50.0, radii: [8.0; 4] }
+    let bs = reduce_clip_chain([big, small], 2, id)
+    assert !bs.empty && bs.boxes.len() == 1 && (bs.boxes[0].w - 50.0).abs() < 1e-6
+
+    // 20 rotated clips cap at MAX_CLIP_DEPTH (16).
+    let many: Vec<ClipNode> = []
+    for i in 0..20u64 {
+        many.push(ClipNode {
+            parent: i.to_u32(),
+            world: aff_after(aff_after(aff_translate(100.0, 100.0), aff_rotate_deg((i * 7).to_f64())), aff_translate(-50.0, -50.0)),
+            w: 100.0, h: 100.0, radii: [12.0; 4],
+        })
+    }
+    let mr = reduce_clip_chain(many.view_of(), 20, id)
+    assert !mr.empty && mr.boxes.len() <= MAX_CLIP_DEPTH
+
+    // Flipped parent clip maps target top-right corner back to clip-local top-left.
+    let flip_w = aff_after(aff_after(aff_translate(100.0, 50.0), aff_scale_xy(-1.0, 1.0)), aff_translate(-50.0, -25.0))
+    let fcb = build_clip_box(ClipNode { world: flip_w, w: 100.0, h: 50.0, radii: [20.0, 0.0, 0.0, 0.0] }, id)
+    let pc = make_parent_clip(compositor.Rect.new(50.0, 25.0, 100.0, 50.0), 0.0, fcb) ?? { assert false; compositor.ParentClip {} }
+    // uv = (1, 0) => v = (0.5, -0.5) => target (150, 25) => clip-local (0, 0) => centred (-50, -25).
+    let px = pc.x[0] * 0.5 + pc.x[1] * (-0.5) + pc.x[2]
+    let py = pc.y[0] * 0.5 + pc.y[1] * (-0.5) + pc.y[2]
+    assert (px - (-50.0)).abs() < 1e-4 && (py - (-25.0)).abs() < 1e-4
+}
+
+test "compose_resolved applies group transforms, overflow hidden, multi-clip fail-closed, nested/extra animations and isolation" {
+    let mock = std.sync.Shared.new_mutex(MockTransState {})
+    defer std.sync.Shared.release_mutex(move mock)
+    let sim = compositor.SimOptions.default()
+    let caps = sim.caps
+    provide { Host.Disabled, MockTransHost(mock), MockTransSurfaces(mock), compositor.Compositor.Sim(sim), typeset.Typeset.Sim } {
+        let gpu = compositor.Compositor.open(compositor.Config.default())?
+        defer compositor.Compositor.close(move gpu)
+        let off = offscreen_pool_new(ENGINE_OFFSCREEN_BASE, ENGINE_MAX_MASK_BANKS, ENGINE_MAX_OFFSCREEN_BYTES)
+        defer release_offscreen_pool(mut off, mut gpu)
+        let lcache = LayoutCache {}
+        defer release_anim_pins(mut lcache.anim)
+        let screen = StandIn {}
+
+        let setup = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":320,"height":180,"fps":30},
+            "vertical":{"width":180,"height":320,"fps":30},
+            "sources":[
+                {"id":"red","kind":"color","color":"#ff0000","width":320,"height":180},
+                {"id":"blue","kind":"color","color":"#0000ff","width":320,"height":180}
+            ],
+            "keyframes":[
+                {"id":"move_x","frames":[{"at":0,"translate":[0,0]},{"at":1,"translate":[100,0]}]}
+            ],
+            "scenes":[
+                {"id":"grp","items":[
+                    {"id":"card","layout":{"position":"absolute","left":20,"top":20,"width":100,"height":60,"overflow":"hidden"},
+                     "style":{"background":"#222222","radius":12,"transform":{"translate":[10,0],"scale":2.0,"rotate":90}},
+                     "children":[
+                        {"id":"kid","source":"red","layout":{"position":"absolute","left":10,"top":10,"width":40,"height":20}}
+                     ]}
+                ]},
+                {"id":"dbl","items":[
+                    {"id":"o","layout":{"position":"absolute","left":0,"top":0,"width":120,"height":120,"overflow":"hidden"},
+                     "style":{"radius":24},
+                     "children":[
+                        {"id":"i","layout":{"position":"absolute","left":40,"top":40,"width":120,"height":120,"overflow":"hidden"},
+                         "style":{"radius":24},
+                         "children":[
+                            {"id":"leaf","source":"blue","layout":{"position":"absolute","left":0,"top":0,"width":120,"height":120}}
+                         ]}
+                     ]}
+                ]},
+                {"id":"anim_sc","items":[
+                    {"id":"bx","source":"red","rect":{"x":10,"y":10,"width":40,"height":40},
+                     "animations":[{"keyframes":"move_x","duration_ms":1000,"easing":"linear"}]}
+                ]},
+                {"id":"nest_sc","items":[{"scene":"anim_sc","rect":{"x":0,"y":0,"width":320,"height":180}}]}
+            ],
+            "cover":{"scene":"grp"}
+        }"##)?
+
+        // 1. Group transform + overflow=hidden: card is NOT clipped, kid IS clipped and scaled 2x + rotated 90 deg.
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        let sg = compose_resolved(mut gpu, caps, mut off, mut lcache, LayoutCtx {}, setup, Demand { version: 1, scene: 0, epoch: 1 }, 0,
+            View { width: 320, height: 180, still: true }, [], [], .None, mut screen, .None, false, .Live, 64)
+        assert sg.layers.len() == 2
+        assert sg.layers[0].clip.is_none()
+        assert sg.layers[1].clip.is_some()
+        assert (sg.layers[1].dst_rect.width - 80.0).abs() < 1e-3
+        assert (sg.layers[1].dst_rect.height - 40.0).abs() < 1e-3
+        assert (sg.layers[1].rotation_rad - 1.5707963).abs() < 1e-3
+        assert off.renders_done == 0 // single-clip uses zero offscreen passes!
+
+        // 2. Nested rounded overflow=hidden uses 1 offscreen pass; fails closed when budget is exhausted.
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        let sd = compose_resolved(mut gpu, caps, mut off, mut lcache, LayoutCtx {}, setup, Demand { version: 1, scene: 1, epoch: 1 }, 0,
+            View { width: 320, height: 180, still: true }, [], [], .None, mut screen, .None, false, .Live, 64)
+        assert sd.layers.len() == 1 && sd.layers[0].premultiplied && sd.layers[0].clip.is_some()
+        assert off.renders_done == 1
+
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        off.renders_done = MAX_OFFSCREEN_RENDERS
+        let sd_blocked = compose_resolved(mut gpu, caps, mut off, mut lcache, LayoutCtx {}, setup, Demand { version: 1, scene: 1, epoch: 1 }, 0,
+            View { width: 320, height: 180, still: true }, [], [], .None, mut screen, .None, false, .Live, 64)
+        assert sd_blocked.layers.is_empty()
+
+        // 3. Live nested scene and still snapshot in the same tick do not share offscreen cache.
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        let d_nest = Demand { version: 1, scene: 3, epoch: 1, running: true }
+        let live_ctx = LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: 500 * NS_PER_MS, anim_on_air_ns: .Some(0i64) }
+        let _ = compose_resolved(mut gpu, caps, mut off, mut lcache, live_ctx, setup, d_nest, 15,
+            View { width: 320, height: 180, time_ns: 500 * NS_PER_MS }, [], [], .None, mut screen, .None, false, .Live, 64)
+        let _ = compose_resolved(mut gpu, caps, mut off, mut lcache, LayoutCtx { domain: .Live, anim_still: true }, setup, d_nest, 15,
+            View { width: 320, height: 180, still: true }, [], [], .None, mut screen, .None, false, .Live, 64)
+        assert off.scene_cache.len() == 2
+
+        // 4. Restricted snapshot does not read live motion or exit ghosts.
+        let s_live = compose_resolved(mut gpu, caps, mut off, mut lcache, live_ctx, setup, Demand { version: 1, scene: 2, epoch: 1, running: true }, 15,
+            View { width: 320, height: 180, time_ns: 500 * NS_PER_MS }, [], [], .None, mut screen, .None, false, .Live, 64)
+        assert (s_live.layers[0].dst_rect.x - 60.0).abs() < 1e-3
+        let s_snap = compose_resolved(mut gpu, caps, mut off, mut lcache, LayoutCtx { domain: .Snapshot(9), pre_solved: true, anim_still: true }, setup,
+            Demand { version: 1, scene: 2, epoch: 1, running: true }, 15,
+            View { width: 320, height: 180, still: true }, [], [], .None, mut screen, .None, false, .Snapshot(9), 64)
+        assert (s_snap.layers[0].dst_rect.x - 10.0).abs() < 1e-3
+
+        // 5. Cover preserves group transform and overflow=hidden via pre-solved trees.
+        offscreen_begin_tick(mut off, mut gpu, 2, true)
+        let (cov_setup, cov_trees, cov_ok, _) = solve_cover_setup_trees(setup, std.BTreeMap.new<str, str>())
+        assert cov_ok
+        let scov = compose_resolved(mut gpu, caps, mut off, mut lcache, LayoutCtx { pre_trees: cov_trees }, cov_setup,
+            Demand { version: 1, scene: 0, epoch: 2, covered: true }, 0,
+            View { width: 320, height: 180, still: true }, [], [], .None, mut screen, .None, false, .Live, 64)
+        assert scov.layers.len() == 2 && scov.layers[1].clip.is_some()
+        assert (scov.layers[1].dst_rect.width - 80.0).abs() < 1e-3
+
+        // 6. N3: priv: render while lcache.anim.covered is true never inserts into lcache.anim.scenes.
+        lcache.anim.scenes.clear()
+        lcache.anim.covered = true
+        let _ = compose_resolved(mut gpu, caps, mut off, mut lcache,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: 100 * NS_PER_MS }, setup,
+            Demand { version: 1, scene: 2, epoch: 2, running: true, covered: false }, 3,
+            View { width: 320, height: 180, time_ns: 100 * NS_PER_MS }, [], [], .None, mut screen, .None, false, .Private, 64)
+        assert lcache.anim.scenes.is_empty()
+
+        // 7. N4: static grouped scene caches static_eval; non-main trivial scene caches trivial_items.
+        lcache.anim.covered = false
+        let _ = compose_resolved(mut gpu, caps, mut off, mut lcache,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: 200 * NS_PER_MS }, setup,
+            Demand { version: 1, scene: 0, epoch: 2, running: true }, 6,
+            View { width: 320, height: 180, time_ns: 200 * NS_PER_MS }, [], [], .None, mut screen, .None, false, .Live, 64)
+        assert (lcache.anim.scenes.any { sm => sm.scene_id == "grp" && sm.static_eval.is_some() })
+        let _ = compose_resolved(mut gpu, caps, mut off, mut lcache,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: 200 * NS_PER_MS }, setup,
+            Demand { version: 1, scene: 3, epoch: 2, running: true }, 6,
+            View { width: 320, height: 180, time_ns: 200 * NS_PER_MS }, [], [], .None, mut screen, .None, false, .Live, 64)
+        assert (lcache.anim.scenes.any { sm => sm.scene_id == "nest_sc" && !sm.trivial_items.is_empty() })
+    }
+}
+
+test "r2b: hiding a still-present camera plays its exit while removing a camera does not" {
+    let mock = std.sync.Shared.new_mutex(MockTransState {})
+    defer std.sync.Shared.release_mutex(move mock)
+    let sim = compositor.SimOptions.default()
+    let caps = sim.caps
+    provide { Host.Disabled, MockTransHost(mock), MockTransSurfaces(mock), compositor.Compositor.Sim(sim), typeset.Typeset.Sim } {
+        let gpu = compositor.Compositor.open(compositor.Config.default())?
+        defer compositor.Compositor.close(move gpu)
+        let off = offscreen_pool_new(ENGINE_OFFSCREEN_BASE, ENGINE_MAX_MASK_BANKS, ENGINE_MAX_OFFSCREEN_BYTES)
+        defer release_offscreen_pool(mut off, mut gpu)
+        let screen = StandIn {}
+
+        assert source_is_protected_live("application")
+        assert source_is_protected_live("rtmp")
+        assert source_is_protected_live("rtsp")
+
+        let cam_sd = frame.SurfaceDesc {
+            width: 320, height: 180, format: .Bgra8, color: frame.ColorInfo.bt709(),
+            token: frame.Token.new(32000, 0, 1), pts: 0, duration: 1, epoch: 1,
+            flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false },
+        }
+        let live_on: Vec<LivePicture> = [
+            LivePicture { id: "cam", surface: cam_sd.clone() },
+        ]
+        let s_on = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"cam","kind":"camera","device":"dev0","width":320,"height":180,
+                        "filters":[{"kind":"color_correction","brightness":0.1}]}],
+            "scenes":[{"id":"s","items":[
+                {"id":"ci","source":"cam","rect":{"x":0,"y":0,"width":160,"height":90},
+                 "exit":{"keyframes":"fade-out","duration_ms":1000,"easing":"linear"}}
+            ]}]
+        }"##)?
+        let s_hide = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"cam","kind":"camera","device":"dev0","width":320,"height":180,
+                        "filters":[{"kind":"color_correction","brightness":0.1}]}],
+            "scenes":[{"id":"s","items":[
+                {"id":"ci","source":"cam","visible":false,"rect":{"x":0,"y":0,"width":160,"height":90},
+                 "exit":{"keyframes":"fade-out","duration_ms":1000,"easing":"linear"}}
+            ]}]
+        }"##)?
+        let s_rem = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":320,"height":180,"fps":30},
+            "sources":[],
+            "scenes":[{"id":"s","items":[]}]
+        }"##)?
+
+        // 1. Hiding a still-present, unchanged, enabled camera (even filtered) pins its
+        //    last live frame and renders the exit ghost with its filter after the feed stops.
+        let lc_h = LayoutCache {}
+        defer release_anim_pins(mut lc_h.anim)
+        lc_h.anim.has_epoch = true
+        lc_h.anim.privacy_epoch = 1
+        lc_h.anim.shown_version = 1
+        lc_h.anim.initialized = true
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        let _ = compose_resolved(mut gpu, caps, mut off, mut lc_h,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: 0, anim_on_air_ns: .Some(0i64) },
+            s_on, Demand { version: 1, scene: 0, epoch: 1, running: true }, 0,
+            View { width: 320, height: 180 }, live_on, [], .None, mut screen, .None, false, .Live, 64)
+
+        let t_upd = 1000 * NS_PER_MS
+        anim_pin_exit_candidates(mut lc_h.anim, s_on, s_hide, Demand { version: 2, epoch: 1 }, t_upd, [], live_on.view_of(), true)
+        assert lc_h.anim.ghost_pins.len() == 1 && lc_h.anim.ghost_pins[0].id == "cam"
+        lc_h.anim.prev_version = 1
+        lc_h.anim.shown_version = 2
+        lc_h.anim.version_changed_ns = t_upd
+        lc_h.anim.has_version_changed = true
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        let mid_h = compose_resolved(mut gpu, caps, mut off, mut lc_h,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: t_upd + 500 * NS_PER_MS, anim_on_air_ns: .Some(0i64) },
+            s_hide, Demand { version: 2, scene: 0, epoch: 1, running: true }, 45,
+            View { width: 320, height: 180, time_ns: t_upd + 500 * NS_PER_MS }, [], [], .None, mut screen, .None, false, .Live, 64)
+        assert mid_h.layers.len() == 1
+        assert (mid_h.layers[0].opacity - 0.5).abs() < 1e-3
+        assert mid_h.layers[0].correction.is_some() || !mid_h.layers[0].passes.is_empty()
+
+        // 2. Removing an unfiltered camera source does not pin or draw an exit ghost.
+        let s_plain = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"cam","kind":"camera","device":"dev0","width":320,"height":180}],
+            "scenes":[{"id":"s","items":[
+                {"id":"ci","source":"cam","rect":{"x":0,"y":0,"width":160,"height":90},
+                 "exit":{"keyframes":"fade-out","duration_ms":1000,"easing":"linear"}}
+            ]}]
+        }"##)?
+        let lc_r = LayoutCache {}
+        defer release_anim_pins(mut lc_r.anim)
+        lc_r.anim.has_epoch = true
+        lc_r.anim.privacy_epoch = 1
+        lc_r.anim.shown_version = 1
+        lc_r.anim.initialized = true
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        let _ = compose_resolved(mut gpu, caps, mut off, mut lc_r,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: 0, anim_on_air_ns: .Some(0i64) },
+            s_plain, Demand { version: 1, scene: 0, epoch: 1, running: true }, 0,
+            View { width: 320, height: 180 }, live_on, [], .None, mut screen, .None, false, .Live, 64)
+
+        anim_pin_exit_candidates(mut lc_r.anim, s_plain, s_rem, Demand { version: 2, epoch: 1 }, t_upd, [], live_on.view_of(), true)
+        assert lc_r.anim.ghost_pins.is_empty()
+        lc_r.anim.prev_version = 1
+        lc_r.anim.shown_version = 2
+        lc_r.anim.version_changed_ns = t_upd
+        lc_r.anim.has_version_changed = true
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        let mid_r = compose_resolved(mut gpu, caps, mut off, mut lc_r,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: t_upd + 500 * NS_PER_MS, anim_on_air_ns: .Some(0i64) },
+            s_rem, Demand { version: 2, scene: 0, epoch: 1, running: true }, 45,
+            View { width: 320, height: 180, time_ns: t_upd + 500 * NS_PER_MS }, [], [], .None, mut screen, .None, false, .Live, 64)
+        assert mid_r.layers.is_empty()
+    }
+}

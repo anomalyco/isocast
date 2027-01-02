@@ -1036,3 +1036,25 @@ int32_t ctl_spawn_daemon(const char *exe, size_t exe_len, const char *sock, size
     CloseHandle(nul_inh);
     return rc;
 }
+
+int64_t ctl_stdin_read(uint8_t *data, size_t len) {
+    if (!data || len == 0) return -2;
+    HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
+    if (!h || h == INVALID_HANDLE_VALUE) return 0;
+    DWORD avail = 0;
+    if (!PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL)) {
+        DWORD err = GetLastError();
+        if (err == ERROR_BROKEN_PIPE || err == ERROR_HANDLE_EOF || err == ERROR_PIPE_NOT_CONNECTED) return 0;
+        return -1;
+    }
+    if (avail == 0) return -2;
+    DWORD want = (DWORD)(len > 65536u ? 65536u : len);
+    if (want > avail) want = avail;
+    DWORD got = 0;
+    if (!ReadFile(h, data, want, &got, NULL)) {
+        DWORD err = GetLastError();
+        if (err == ERROR_BROKEN_PIPE || err == ERROR_HANDLE_EOF) return 0;
+        return -1;
+    }
+    return (int64_t)got;
+}

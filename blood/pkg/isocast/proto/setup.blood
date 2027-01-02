@@ -15,20 +15,30 @@ pub struct Stream {
     pub video_bitrate_kbps: u64, pub audio_bitrate_kbps: u64, pub keyint_sec: u32,
     pub reconnect: std.json.Value, pub destinations: Vec<std.json.Value>,
 }
+pub const MAX_HISTORY_FRAMES: u32 = 600
+pub const MAX_TOTAL_HISTORY_FRAMES: u32 = 1200
+pub const MAX_TEMPORAL_DELAY_MS: u32 = 10000
+pub const MAX_TEMPORAL_SPEED: f64 = 2.0
+
 pub struct Source {
     pub filters: std.json.Value = .Null,
     pub color: str = "",
+    pub history_frames: u32 = 0,
     pub id: str, pub name: str, pub kind: str, pub device: str,
     pub width: u32, pub height: u32, pub fps: u32, pub gain_db: f64, pub muted: bool,
-    pub pan: f64, pub mono: bool, pub tracks: std.json.Value, pub vod: bool, pub iso: bool, pub hidden_apps: std.json.Value,
+    pub pan: f64, pub mono: bool, pub tracks: std.json.Value, pub leave_out_of_vod: bool = false, pub vod: bool = true, pub iso: bool, pub hidden_apps: std.json.Value,
 }
 pub struct Item {
     // The render projection follows an item through flex expansion and motion.
     // Picture shift is transient; setup_json always serializes the original document.
+    pub id: str = "",
     pub style: std.json.Value = .Null, pub blend: str = "normal", pub shift: [f32; 2] = [0.0; 2],
     pub animations: std.json.Value = .Null,
     pub align: str = "center", pub native_fit: bool = false,
+    pub scale_filter: str = "bilinear",
+    pub temporal: std.json.Value = .Null,
     pub text_key: str = "",
+    pub image_key: str = "",
     pub source: str, pub scene: str, pub x: f64, pub y: f64, pub w: f64, pub h: f64,
     pub background: str = "", pub crop: std.json.Value, pub fit: str, pub corner_radius: f64, pub opacity: f64, pub visible: bool, pub z: f64,
 }
@@ -58,11 +68,13 @@ priv fn canvas(v: std.json.Value, id: str, fps: u32) -> Canvas {
 
 priv fn source(s: std.json.Value, c: Canvas) -> Source {
     let a = get(s, "audio")
-    Source { filters: get(s, "filters"), color: text(s, "color", ""), id: text(s, "id", ""), name: text(s, "name", ""), kind: text(s, "kind", ""), device: text(s, "device", ""),
+    let hf_raw = get(s, "history_frames").as_u64() ?? 0u64
+    let history_frames = std.num.min(hf_raw, MAX_HISTORY_FRAMES.to_u64()).to_u32()
+    Source { filters: get(s, "filters"), color: text(s, "color", ""), history_frames, id: text(s, "id", ""), name: text(s, "name", ""), kind: text(s, "kind", ""), device: text(s, "device", ""),
         width: dimension(s, "width", c.width), height: dimension(s, "height", c.height), fps: dimension(s, "fps", c.fps),
         gain_db: real(a, "gain_db", real(a, "gain", 0.0)), muted: flag(a, "muted", flag(a, "mute", false)),
         pan: real(a, "balance", real(a, "pan", 0.0)), mono: flag(a, "mono", false), tracks: get(a, "tracks"),
-        vod: flag(a, "vod", !flag(a, "leave_out_of_vod", false)), iso: flag(s, "iso", false),
+        leave_out_of_vod: audio_leave_out_of_vod(a), vod: !audio_leave_out_of_vod(a), iso: flag(s, "iso", false),
         hidden_apps: get(s, "hidden_apps") }
 }
 
@@ -73,6 +85,42 @@ pub fn text_content_key(content: std.json.Value, box_w: u32, box_h: u32) -> str 
     let digest = std.enc.hex_32(std.crypto.sha256(encoded))
     if box_w > 0 && box_h > 0 { "\u{0001}text:$digest@${box_w}x${box_h}" }
     else { "\u{0001}text:$digest" }
+}
+
+/// Encode `v` with deterministic object key order. Falls back to raw encoding
+/// if the canonicalization node/depth budget is hit so distinct large values
+/// never collapse to the same string.
+pub fn canonical_json_str(v: std.json.Value) -> str {
+    let work = 0u64
+    let truncated = false
+    let c = canonical_json_checked(v, 0, mut work, mut truncated)
+    if truncated { v.encode() } else { c.encode() }
+}
+
+/// Deterministic synthetic key for an inline image content item (never collides
+/// with valid source ids or inline text keys). Items with identical image
+/// settings share one decoded picture slot.
+pub fn image_content_key(content: std.json.Value) -> str {
+    let pv = get(content, "path")
+    let norm_path = if pv.as_str() is .Some(s) { string(s.trim()) } else { pv }
+    let norm = object([
+        ("kind", string("image")),
+        ("path", norm_path),
+        ("width", get(content, "width")),
+        ("height", get(content, "height")),
+    ])
+    let digest = std.enc.hex_32(std.crypto.sha256(canonical_json(norm, 0).encode()))
+    "\u{0001}img:$digest"
+}
+
+pub fn is_image_content_key(id: str) -> bool { id.starts_with("\u{0001}img:") }
+
+pub fn item_image_key(raw: std.json.Value) -> str {
+    if !text(raw, "source", "").is_empty() || !text(raw, "scene", "").is_empty() { return "" }
+    let content = get(raw, "content")
+    if content.is_object() && text(content, "kind", "") == "image" {
+        image_content_key(content)
+    } else { "" }
 }
 
 pub fn scene(v: std.json.Value, c: Canvas) -> Scene {
@@ -87,11 +135,14 @@ pub fn scene(v: std.json.Value, c: Canvas) -> Scene {
         let text_key = if src_id.is_empty() && sc_id.is_empty() && content.is_object() && text(content, "kind", "") == "text" {
             text_content_key(content, 0, 0)
         } else { "" }
-        rows.push(Item { style: style.clone(), blend: text(it, "blend", "normal"),
+        let image_key = item_image_key(it)
+        rows.push(Item { id: text(it, "id", ""), style: style.clone(), blend: text(it, "blend", "normal"),
             animations: get(it, "animations"),
             align: text(it, "align", "center"),
             native_fit: fit == "none" && rect.is_object() && !get(it, "layout").is_object(),
-            text_key, source: src_id, scene: sc_id,
+            scale_filter: text(it, "scale_filter", "bilinear"),
+            temporal: get(it, "temporal"),
+            text_key, image_key, source: src_id, scene: sc_id,
             x: real(rect, "x", real(it, "x", 0.0)), y: real(rect, "y", real(it, "y", 0.0)),
             w: real(rect, "width", real(it, "w", c.width.to_f64())), h: real(rect, "height", real(it, "h", c.height.to_f64())),
             background: text(style, "background", ""), crop: get(it, "crop"), fit, visible: flag(it, "visible", true),
@@ -228,18 +279,19 @@ pub fn from_setup(v: std.json.Value) -> Setup fails { RpcError } {
     for row in items(get(v, "sources")) {
         if unsafe_srt_source(row) { fail invalid("sources.srt: use a plaintext URL or the separate local listener") }
     }
-    let c = canvas(get(v, "canvas"), "main", 0)
+    let doc = normalize_setup_vod(v)
+    let c = canvas(get(doc, "canvas"), "main", 0)
     let extras: Vec<Canvas> = []
-    if get(v, "vertical").is_object() { extras.push(canvas(get(v, "vertical"), "vertical", c.fps)) }
-    for item in items(get(v, "canvases")) { extras.push(canvas(item, "", c.fps)) }
-    let r = v.get("recording") ?? v.get("record") ?? get(v, "output")
-    let scenes = [scene(row, c) for row in items(get(v, "scenes"))]
+    if get(doc, "vertical").is_object() { extras.push(canvas(get(doc, "vertical"), "vertical", c.fps)) }
+    for item in items(get(doc, "canvases")) { extras.push(canvas(item, "", c.fps)) }
+    let r = doc.get("recording") ?? doc.get("record") ?? get(doc, "output")
+    let scenes = [scene(row, c) for row in items(get(doc, "scenes"))]
     let first = if scenes.is_empty() { "" } else { scenes[0].id.clone() }
-    Setup { raw: v.clone(), version: number(v, "version", 0), name: text(v, "name", ""),
-        recording: output(r, c), stream: stream(get(v, "stream"), c), canvases: extras,
-        sources: [source(row, c) for row in items(get(v, "sources"))], scenes,
-        active_scene: text(v, "active_scene", first), preview_scene: text(v, "preview_scene", ""),
-        transition: get(v, "transition"), cover: get(v, "cover"), canvas: c }
+    Setup { raw: doc.clone(), version: number(doc, "version", 0), name: text(doc, "name", ""),
+        recording: output(r, c), stream: stream(get(doc, "stream"), c), canvases: extras,
+        sources: [source(row, c) for row in items(get(doc, "sources"))], scenes,
+        active_scene: text(doc, "active_scene", first), preview_scene: text(doc, "preview_scene", ""),
+        transition: get(doc, "transition"), cover: get(doc, "cover"), canvas: c }
 }
 
 /// Check that every number in a setup fits TOML's signed 64-bit integer or

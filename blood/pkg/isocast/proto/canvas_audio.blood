@@ -1,0 +1,587 @@
+namespace isocast.proto
+
+/// Canonical VOD exclusion: accept the legacy `vod` alias, and let exclusion
+/// win whenever both `leave_out_of_vod` and `vod` are present and disagree.
+/// Any present non-null, non-boolean value fails closed to excluded so an
+/// unvalidated document can never silently permit archiving.
+pub fn audio_leave_out_of_vod(a: std.json.Value) -> bool {
+    if !a.is_object() { return false }
+    if a.get_view("leave_out_of_vod") is .Some(lv) && !lv.is_null() {
+        if lv.as_bool() is .Some(ex) {
+            if ex { return true }
+        } else {
+            return true
+        }
+    }
+    if a.get_view("vod") is .Some(vv) && !vv.is_null() {
+        if vv.as_bool() is .Some(in_vod) {
+            if !in_vod { return true }
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+/// Migrate legacy `audio.vod` into canonical `audio.leave_out_of_vod`,
+/// removing the legacy key so replies and saved setups expose one setting.
+/// If both keys are present as booleans in the same object, exclusion wins.
+/// If either key is present with a non-null, non-boolean value, the object is
+/// returned untouched so validation rejects the malformed field.
+pub fn normalize_audio_vod(a: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = a else { return a.clone() }
+    let .Some(vod_val) = a.get_view("vod") else { return a.clone() }
+    if !vod_val.is_null() && !vod_val.is_bool() { return a.clone() }
+    if a.get_view("leave_out_of_vod") is .Some(lv) && !lv.is_null() && !lv.is_bool() {
+        return a.clone()
+    }
+    let set_lov: Option<bool> = if vod_val.is_null() {
+        .None
+    } else {
+        let in_vod = vod_val.as_bool() ?? false
+        let ex = if a.get_view("leave_out_of_vod") is .Some(lv) { lv.as_bool() ?? false } else { false }
+        .Some(ex || !in_vod)
+    }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        if k == "vod" { continue }
+        if k == "leave_out_of_vod" && set_lov.is_some() { continue }
+        out.push(k, values.get(i))
+    }
+    if set_lov is .Some(excluded) { out.push("leave_out_of_vod", value(excluded)) }
+    out.finish()
+}
+
+/// Normalize every source's `audio.vod` alias in a setup or patch document.
+pub fn normalize_setup_vod(doc: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = doc else { return doc.clone() }
+    let .Some(raw_sources) = doc.get_view("sources") else { return doc.clone() }
+    if !raw_sources.is_array() { return doc.clone() }
+    let rows = items(raw_sources)
+    let changed = false
+    let next_rows: Vec<std.json.Value> = []
+    for row in rows {
+        if row is .Object { keys: rk, values: rv } && row.get_view("audio") is .Some(aud) && aud.get_view("vod").is_some() {
+            let norm = normalize_audio_vod(aud)
+            if norm != aud {
+                let rebuilt = std.json.object()
+                for j in 0..rk.len() {
+                    let fk = rk.get(j)
+                    if fk != "audio" { rebuilt.push(fk, rv.get(j)) }
+                }
+                rebuilt.push("audio", norm)
+                next_rows.push(rebuilt.finish())
+                changed = true
+                continue
+            }
+        }
+        next_rows.push(row.clone())
+    }
+    if !changed { return doc.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        if k != "sources" { out.push(k, values.get(i)) }
+    }
+    out.push("sources", array(next_rows))
+    out.finish()
+}
+
+/// Supported stream AAC-LC bitrates in kb/s (matches the 64..320 kb/s backend range;
+/// Windows maps values to the nearest of 96, 128, 160 or 192 kb/s).
+pub fn valid_stream_audio_bitrate(kbps: u64) -> bool {
+    kbps >= 64 && kbps <= 320
+}
+
+/// Map an AAC-LC bitrate to the nearest rate supported by the Windows Media
+/// Foundation AAC encoder (96, 128, 160 or 192 kb/s).
+pub fn nearest_windows_aac_kbps(kbps: u64) -> u64 {
+    if kbps <= 112 { 96 }
+    else if kbps <= 144 { 128 }
+    else if kbps <= 176 { 160 }
+    else { 192 }
+}
+
+/// Return the explicit layout override object for `canvas_id` on `sc`, if any.
+/// Presence of an override object is authoritative even when `items` is absent.
+/// An explicit direct non-object member (such as `null`) shadows
+/// `sc.canvases.<canvas_id>` to match picture rendering and Cover checks.
+pub fn scene_canvas_override(sc: std.json.Value, canvas_id: str) -> Option<std.json.Value> {
+    if canvas_id.is_empty() || canvas_id == "main" || !sc.is_object() { return .None }
+    if sc.get_view(canvas_id) is .Some(direct) {
+        return if direct.is_object() { .Some(direct.to_owned()) } else { .None }
+    }
+    if sc.get_view("canvases") is .Some(canvases) {
+        if canvases.get_view(canvas_id) is .Some(nested) && nested.is_object() {
+            return .Some(nested.to_owned())
+        }
+    }
+    .None
+}
+
+/// Return the effective item array for `sc` on `canvas_id` (`main`, `vertical`,
+/// or any named extra canvas). A present override object without `items` yields
+/// an empty list; fallback to the main layout happens only when no override
+/// object is present.
+pub fn scene_canvas_items(sc: std.json.Value, canvas_id: str) -> std.json.Value {
+    if scene_canvas_override(sc, canvas_id) is .Some(layout) {
+        let rows = get(layout, "items")
+        return if rows.is_array() { rows } else { array([]) }
+    }
+    get(sc, "items")
+}
+
+/// True when `sc` defines an explicit arrangement object for `canvas_id`.
+pub fn scene_has_canvas_override(sc: std.json.Value, canvas_id: str) -> bool {
+    scene_canvas_override(sc, canvas_id).is_some()
+}
+
+/// True when `canvas_id` tracks the main canvas's scene switches.
+pub fn canvas_follow_main(setup: Setup, canvas_id: str) -> bool {
+    if canvas_id.is_empty() || canvas_id == "main" { return true }
+    if canvas_id == "vertical" {
+        let top = get(setup.raw, "vertical")
+        if top.is_object() { return flag(top, "follow_main", true) }
+    }
+    for row in items(get(setup.raw, "canvases")) {
+        if text(row, "id", "") == canvas_id {
+            return flag(row, "follow_main", true)
+        }
+    }
+    true
+}
+
+priv fn find_raw_scene(raw_scenes: [std.json.Value], scene_id: str) -> Option<std.json.Value> {
+    for sc in raw_scenes {
+        if text(sc, "id", "") == scene_id { return .Some(sc.clone()) }
+    }
+    .None
+}
+
+/// Matches `animate.blood:items_have_css_layout` / Rust `Scene::letterboxed_on`:
+/// true only when an item or descendant sets `layout` (rect-only `children`
+/// groups still letterbox on extra canvases).
+priv fn raw_items_use_css_layout(list: std.json.Value, depth: u64, mut seen: u64) -> bool {
+    if depth >= MAX_LAYOUT_DEPTH || seen > MAX_LAYOUT_NODES { return false }
+    if !list.is_array() { return false }
+    for i in 0..list.len() {
+        let row = list.at_view(i) ?? continue
+        seen += 1
+        if seen > MAX_LAYOUT_NODES { return false }
+        if row.get_view("layout") is .Some(lay) && lay.is_object() { return true }
+        if row.get_view("children") is .Some(ch) && ch.is_array() && ch.len() > 0 {
+            if raw_items_use_css_layout(ch, depth + 1, mut seen) { return true }
+        }
+    }
+    false
+}
+
+priv fn raw_scene_uses_css_layout(sc: std.json.Value) -> bool {
+    if sc.get_view("layout") is .Some(lay) && lay.is_object() { return true }
+    let seen = 0u64
+    if sc.get_view("items") is .Some(its) {
+        return raw_items_use_css_layout(its, 0, mut seen)
+    }
+    false
+}
+
+/// Effective canvas id inherited by nested scenes inside `sc`, matching the
+/// compositor's offscreen renderer: a scene without an explicit override and
+/// without CSS layout is letterboxed from `main`, so its nested scenes also
+/// evaluate their `main` layout.
+priv fn effective_nested_canvas(sc: std.json.Value, canvas_id: str) -> str {
+    if canvas_id.is_empty() || canvas_id == "main" { return "main" }
+    if scene_has_canvas_override(sc, canvas_id) || raw_scene_uses_css_layout(sc) {
+        canvas_id.clone()
+    } else {
+        "main"
+    }
+}
+
+priv fn walk_visible_items_on(raw_scenes: [std.json.Value], list: std.json.Value, canvas_id: str,
+    mut seen_main: std.BTreeSet<str>, mut seen_extra: std.BTreeSet<str>,
+    scene_depth: u64, item_depth: u64, mut out: Vec<str>) {
+    if item_depth > MAX_LAYOUT_DEPTH || !list.is_array() { return }
+    for it in items(list) {
+        if !flag(it, "visible", true) { continue }
+        let src = text(it, "source", "")
+        if !src.is_empty() && !out.contains(src) { out.push(src) }
+        let nested_sc = text(it, "scene", "")
+        if !nested_sc.is_empty() && scene_depth < MAX_SCENE_NESTING {
+            if find_raw_scene(raw_scenes, nested_sc) is .Some(sc) {
+                let is_extra = !canvas_id.is_empty() && canvas_id != "main"
+                let fresh = if is_extra { seen_extra.insert(nested_sc) } else { seen_main.insert(nested_sc) }
+                if fresh {
+                    let next_cid = effective_nested_canvas(sc, canvas_id)
+                    walk_visible_items_on(raw_scenes, scene_canvas_items(sc, canvas_id), next_cid,
+                        mut seen_main, mut seen_extra, scene_depth + 1, 0, mut out)
+                }
+            }
+        }
+        let kids = get(it, "children")
+        if kids.is_array() {
+            walk_visible_items_on(raw_scenes, kids, canvas_id, mut seen_main, mut seen_extra,
+                scene_depth, item_depth + 1, mut out)
+        }
+    }
+}
+
+/// Every source id visibly reachable from `scene_id` on `canvas_id`, honouring
+/// inherited parent visibility across groups (`children`), nested scenes
+/// (`item.scene` up to `MAX_SCENE_NESTING`), and per-canvas layout overrides
+/// (including letterboxed fallback to `main` for nested scenes).
+pub fn visible_sources_on(setup: Setup, scene_id: str, canvas_id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if scene_id.is_empty() { return out }
+    let raw_scenes = items(get(setup.raw, "scenes"))
+    let .Some(sc) = find_raw_scene(raw_scenes.view_of(), scene_id) else { return out }
+    let seen_main = std.BTreeSet.new<str>()
+    let seen_extra = std.BTreeSet.new<str>()
+    let is_extra = !canvas_id.is_empty() && canvas_id != "main"
+    if is_extra { let _ = seen_extra.insert(scene_id.clone()) }
+    else { let _ = seen_main.insert(scene_id.clone()) }
+    let next_cid = effective_nested_canvas(sc, canvas_id)
+    walk_visible_items_on(raw_scenes.view_of(), scene_canvas_items(sc, canvas_id), next_cid,
+        mut seen_main, mut seen_extra, 0, 0, mut out)
+    out
+}
+
+priv fn walk_all_items(list: std.json.Value, depth: u64, mut out: Vec<str>) {
+    if depth > MAX_LAYOUT_DEPTH || !list.is_array() { return }
+    for it in items(list) {
+        let src = text(it, "source", "")
+        if !src.is_empty() && !out.contains(src) { out.push(src) }
+        let kids = get(it, "children")
+        if kids.is_array() { walk_all_items(kids, depth + 1, mut out) }
+    }
+}
+
+/// Every source id placed anywhere in any scene or canvas override, visible or
+/// hidden, including nested group children. A media source absent from this
+/// list is truly unplaced.
+pub fn placed_sources_anywhere(setup: Setup) -> Vec<str> {
+    let out: Vec<str> = []
+    for sc in items(get(setup.raw, "scenes")) {
+        walk_all_items(get(sc, "items"), 0, mut out)
+        if sc is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                let v = values.get(i)
+                if k == "items" { continue }
+                if k == "canvases" && v is .Object { values: cvals, .. } {
+                    for j in 0..cvals.len() {
+                        let cv = cvals.get(j)
+                        if cv.is_object() { walk_all_items(get(cv, "items"), 0, mut out) }
+                    }
+                } else if v.is_object() && get(v, "items").is_array() {
+                    walk_all_items(get(v, "items"), 0, mut out)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn is_stinger_transition(v: std.json.Value) -> bool {
+    v.is_object() && text(v, "kind", "") == "stinger" && !text(v, "file", "").is_empty()
+}
+
+/// True when any configured default, per-scene, override, or preset transition
+/// uses a stinger file.
+pub fn setup_has_stingers(setup: Setup) -> bool {
+    if is_stinger_transition(setup.transition) { return true }
+    for sc in items(get(setup.raw, "scenes")) {
+        if is_stinger_transition(get(sc, "transition")) { return true }
+        let overrides = get(sc, "transition_from")
+        if overrides is .Object { values, .. } {
+            for i in 0..values.len() {
+                if is_stinger_transition(values.get(i)) { return true }
+            }
+        }
+    }
+    let presets = get(setup.raw, "transition_presets")
+    if presets is .Object { values, .. } {
+        for i in 0..values.len() {
+            if is_stinger_transition(values.get(i)) { return true }
+        }
+    }
+    false
+}
+
+priv fn canvas_scene_audio_mask(setup: Setup, scene_id: str, canvas_id: str,
+    placed: [str], names: [str], raw_sources: [std.json.Value], covered: bool) -> (u32, u32) {
+    let shown = visible_sources_on(setup, scene_id, canvas_id)
+    let cov_allowed: Vec<str> = if covered && (try cover_media(setup)) is .Ok(v) { v } else { [] }
+    let slots = audio_slot_indices(setup)
+    let active_mask = 0u32
+    let on_air_mask = 0u32
+    for k in 0..slots.len() {
+        if k >= MAX_AUDIO_SLOTS { break }
+        let i = slots[k]
+        let src = setup.sources[i]
+        let routing = if i < raw_sources.len() { get(raw_sources[i], "audio") } else { std.json.Value.Null }
+        let mode = text(routing, "monitor", "off")
+        let enabled = if i < raw_sources.len() { flag(raw_sources[i], "enabled", true) } else { true }
+        let follows = flag(routing, "follow_scene", false)
+        let is_visible = shown.contains(src.id)
+        let on_air = !follows || is_visible
+        if src.kind == "media" {
+            let is_placed = placed.any { id => id == src.id }
+            let media_restart = if i < raw_sources.len() { flag(raw_sources[i], "restart_on_activate", true) } else { true }
+            if covered {
+                on_air = on_air && is_visible && cov_allowed.contains(src.id)
+            } else if media_restart {
+                on_air = on_air && (is_visible || !is_placed)
+            }
+        } else if covered {
+            on_air = false
+        }
+        let active = enabled && mode != "monitor_only" && on_air && (names.any { id => id == src.id })
+        let bit = 1u32 << k.to_u32()
+        if active { active_mask |= bit }
+        if enabled && on_air { on_air_mask |= bit }
+    }
+    (active_mask, on_air_mask)
+}
+
+/// True when `canvas_id` always sounds identical to `main` across every scene,
+/// Cover, and stinger transition in `setup`, so both can share one audio mix.
+/// Every canvas uses `recording.program.audio` as its source list.
+pub fn canvas_shares_main_audio(setup: Setup, canvas_id: str) -> bool {
+    canvas_shares_main_audio_with(setup, canvas_id, false)
+}
+
+/// Like `canvas_shares_main_audio`, also treating an in-flight one-shot stinger
+/// on `main` as diverging any independent (`follow_main: false`) canvas.
+pub fn canvas_shares_main_audio_with(setup: Setup, canvas_id: str, live_stinger: bool) -> bool {
+    canvas_shares_main_audio_for(setup, canvas_id, canvas_follow_main(setup, canvas_id), live_stinger)
+}
+
+/// Like `canvas_shares_main_audio_with` for a canvas currently acting
+/// independently of `main` (for example when `vertical` holds an explicit scene).
+pub fn independent_canvas_shares_main_audio(setup: Setup, canvas_id: str, live_stinger: bool) -> bool {
+    canvas_shares_main_audio_for(setup, canvas_id, false, live_stinger)
+}
+
+priv fn canvas_shares_main_audio_for(setup: Setup, canvas_id: str, follow_main: bool, live_stinger: bool) -> bool {
+    if canvas_id.is_empty() || canvas_id == "main" { return true }
+    let raw_sources = items(get(setup.raw, "sources"))
+    let placed = placed_sources_anywhere(setup)
+    let has_scene_audio = for i in audio_slot_indices(setup) {
+        let src = setup.sources[i]
+        let follows = i < raw_sources.len() && flag(get(raw_sources[i], "audio"), "follow_scene", false)
+        if follows || (src.kind == "media" && placed.contains(src.id)) {
+            break true
+        }
+    } else { false }
+    let has_stingers = live_stinger || setup_has_stingers(setup)
+    if !has_scene_audio && !has_stingers { return true }
+    if !follow_main { return false }
+    let program = get(get(setup.raw, "recording"), "program")
+    let main_names = strings(get(program, "audio"))
+    for sc in setup.scenes {
+        let m_main = canvas_scene_audio_mask(setup, sc.id, "main", placed.view_of(), main_names.view_of(), raw_sources.view_of(), false)
+        let m_other = canvas_scene_audio_mask(setup, sc.id, canvas_id, placed.view_of(), main_names.view_of(), raw_sources.view_of(), false)
+        if m_main != m_other { return false }
+    }
+    let cov = text(setup.cover, "scene", "")
+    if !cov.is_empty() {
+        let c_main = canvas_scene_audio_mask(setup, cov, "main", placed.view_of(), main_names.view_of(), raw_sources.view_of(), true)
+        let c_other = canvas_scene_audio_mask(setup, cov, canvas_id, placed.view_of(), main_names.view_of(), raw_sources.view_of(), true)
+        if c_main != c_other { return false }
+    }
+    true
+}
+
+test "canonical VOD exclusion accepts legacy vod alias, lets exclusion win, and rejects malformed values" {
+    assert !audio_leave_out_of_vod(.Null)
+    assert !audio_leave_out_of_vod(parse_json(r#"{"leave_out_of_vod":false}"#)?)
+    assert audio_leave_out_of_vod(parse_json(r#"{"leave_out_of_vod":true}"#)?)
+    assert !audio_leave_out_of_vod(parse_json(r#"{"vod":true}"#)?)
+    assert audio_leave_out_of_vod(parse_json(r#"{"vod":false}"#)?)
+    // Conflicting legacy and canonical flags in the same object: exclusion wins both ways.
+    assert audio_leave_out_of_vod(parse_json(r#"{"vod":true,"leave_out_of_vod":true}"#)?)
+    assert audio_leave_out_of_vod(parse_json(r#"{"vod":false,"leave_out_of_vod":false}"#)?)
+    // Malformed non-boolean values fail closed to excluded and are preserved for validation.
+    for bad in [
+        r#"{"leave_out_of_vod":"true","vod":true}"#,
+        r#"{"leave_out_of_vod":"false","vod":true}"#,
+        r#"{"leave_out_of_vod":1,"vod":true}"#,
+        r#"{"leave_out_of_vod":0,"vod":false}"#,
+        r#"{"leave_out_of_vod":[],"vod":null}"#,
+        r#"{"leave_out_of_vod":{}}"#,
+        r#"{"leave_out_of_vod":false,"vod":"true"}"#,
+        r#"{"vod":1}"#,
+    ] {
+        let obj = parse_json(bad)?
+        assert audio_leave_out_of_vod(obj)
+        assert normalize_audio_vod(obj) == obj
+        let doc = parse_setup("{\"version\":1,\"canvas\":{\"width\":320,\"height\":180,\"fps\":30},\"recording\":{\"folder\":\"out\",\"program\":{\"encoder\":{\"codec\":\"h264\"}}},\"sources\":[{\"id\":\"p\",\"kind\":\"tone\",\"audio\":$bad}],\"scenes\":[]}")?
+        assert doc.sources[0].leave_out_of_vod && !doc.sources[0].vod
+        let probs = validate(doc)
+        assert probs.any { pr => pr.path == "sources.p.audio.leave_out_of_vod" || pr.path == "sources.p.audio.vod" }
+    }
+
+    let migrated = parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"a","kind":"tone","audio":{"vod":true,"leave_out_of_vod":true}},{"id":"b","kind":"tone","audio":{"vod":false}},{"id":"c","kind":"tone","audio":{"vod":true}}]}"#)?
+    assert migrated.sources[0].leave_out_of_vod && !migrated.sources[0].vod
+    assert migrated.sources[1].leave_out_of_vod && !migrated.sources[1].vod
+    assert !migrated.sources[2].leave_out_of_vod && migrated.sources[2].vod
+    let out = setup_result(migrated).encode()
+    assert !out.contains("\"vod\":")
+    assert out.contains("\"leave_out_of_vod\":true")
+
+    // Separate sequential patches: each side normalizes independently before merge.
+    let base = parse_json(r#"{"sources":[{"id":"p","kind":"tone","audio":{"vod":true}}]}"#)?
+    let patched = setup_patch(base, parse_json(r#"{"sources":[{"id":"p","audio":{"leave_out_of_vod":true}}]}"#)?)
+    let p_audio = get(items(get(patched, "sources"))[0], "audio")
+    assert p_audio.get_view("vod").is_none() && flag(p_audio, "leave_out_of_vod", false)
+    // A subsequent canonical false clears a stored legacy exclusion.
+    let base_ex = parse_json(r#"{"sources":[{"id":"p","kind":"tone","audio":{"vod":false}}]}"#)?
+    let unex = setup_patch(base_ex, parse_json(r#"{"sources":[{"id":"p","audio":{"leave_out_of_vod":false}}]}"#)?)
+    let u_audio = get(items(get(unex, "sources"))[0], "audio")
+    assert u_audio.get_view("vod").is_none() && !flag(u_audio, "leave_out_of_vod", true)
+    // A subsequent legacy-only patch normalizes to a canonical update; vod:null keeps the stored setting.
+    let canon_ex = parse_json(r#"{"sources":[{"id":"p","kind":"tone","audio":{"leave_out_of_vod":true}}]}"#)?
+    let cleared_null = setup_patch(canon_ex, parse_json(r#"{"sources":[{"id":"p","audio":{"vod":null}}]}"#)?)
+    assert flag(get(items(get(cleared_null, "sources"))[0], "audio"), "leave_out_of_vod", false)
+    let legacy_on = setup_patch(canon_ex, parse_json(r#"{"sources":[{"id":"p","audio":{"vod":true}}]}"#)?)
+    let lo_audio = get(items(get(legacy_on, "sources"))[0], "audio")
+    assert lo_audio.get_view("vod").is_none() && !flag(lo_audio, "leave_out_of_vod", true)
+    // A malformed canonical value in a patch is never erased by a sibling legacy vod:true.
+    let bad_patch = setup_patch(canon_ex, parse_json(r#"{"sources":[{"id":"p","audio":{"leave_out_of_vod":"true","vod":true}}]}"#)?)
+    let bp_audio = get(items(get(bad_patch, "sources"))[0], "audio")
+    assert get(bp_audio, "leave_out_of_vod").is_str() && audio_leave_out_of_vod(bp_audio)
+}
+
+test "recursive placement, empty overrides, extra recording audio, canvas count and bitrate mapping" {
+    let raw = r#"{
+        "version":1,
+        "canvas":{"width":320,"height":180,"fps":30},
+        "vertical":{"width":180,"height":320,"fps":30,"follow_main":true},
+        "canvases":[{"id":"square","width":320,"height":320,"fps":30,"follow_main":false}],
+        "sources":[
+            {"id":"mic","kind":"mic","audio":{"follow_scene":true}},
+            {"id":"nested_wav","kind":"media","files":["/tmp/a.wav"]},
+            {"id":"vert_only","kind":"media","files":["/tmp/b.wav"]},
+            {"id":"global_wav","kind":"media","files":["/tmp/c.wav"]},
+            {"id":"sub_mic","kind":"mic","audio":{"follow_scene":true}}
+        ],
+        "scenes":[
+            {"id":"live","items":[
+                {"source":"mic"},
+                {"id":"hidden_grp","visible":false,"children":[{"source":"nested_wav"}]},
+                {"id":"vis_grp","visible":true,"children":[{"scene":"sub"}]}
+            ],"vertical":{"items":[{"id":"vis_grp","visible":true,"children":[{"source":"vert_only"}]}]}},
+            {"id":"sub","items":[{"source":"sub_mic"}],"vertical":{"items":[]}},
+            {"id":"off","items":[{"id":"g2","visible":true,"children":[{"source":"nested_wav"}]}]}
+        ],
+        "recording":{"program":{"audio":["mic","nested_wav","vert_only","global_wav","sub_mic"]}}
+    }"#
+    let s = parse_setup(raw)?
+    let placed = placed_sources_anywhere(s)
+    assert placed.contains("mic") && placed.contains("nested_wav") && placed.contains("vert_only") && placed.contains("sub_mic")
+    assert !placed.contains("global_wav")
+    let main_vis = visible_sources_on(s, "live", "main")
+    assert main_vis.contains("mic") && main_vis.contains("sub_mic")
+    assert !main_vis.contains("nested_wav") && !main_vis.contains("vert_only")
+    let vert_vis = visible_sources_on(s, "live", "vertical")
+    assert vert_vis.contains("vert_only")
+    assert !vert_vis.contains("mic") && !vert_vis.contains("sub_mic") && !vert_vis.contains("nested_wav")
+    assert !canvas_shares_main_audio(s, "vertical")
+    assert !canvas_shares_main_audio(s, "square")
+
+    // Present empty or layout-only override objects do NOT fall back to main items.
+    let empty_ov = parse_setup(r#"{
+        "version":1,
+        "canvas":{"width":320,"height":180,"fps":30},
+        "vertical":{"width":180,"height":320,"fps":30,"follow_main":true},
+        "canvases":[{"id":"square","width":320,"height":320,"fps":30,"follow_main":true},
+                    {"id":"wide","width":320,"height":180,"fps":30,"follow_main":true}],
+        "sources":[{"id":"mic","kind":"mic","audio":{"follow_scene":true}}],
+        "scenes":[{"id":"live","items":[{"source":"mic"}],
+            "vertical":{},
+            "wide":null,
+            "canvases":{"square":{"layout":{"display":"flex"}},"wide":{}}}],
+        "recording":{"folder":"out","program":{"encoder":{"codec":"h264"},"audio":["mic"]}}
+    }"#)?
+    assert visible_sources_on(empty_ov, "live", "main") == ["mic"]
+    assert visible_sources_on(empty_ov, "live", "vertical").is_empty()
+    assert visible_sources_on(empty_ov, "live", "square").is_empty()
+    // Explicit direct null shadows canvases.wide and falls back to main.
+    assert visible_sources_on(empty_ov, "live", "wide") == ["mic"]
+    assert !canvas_shares_main_audio(empty_ov, "vertical")
+    assert !canvas_shares_main_audio(empty_ov, "square")
+    assert canvas_shares_main_audio(empty_ov, "wide")
+
+    // Explicit empty extra recording.audio is accepted and still shares recording.program.audio;
+    // nonempty or non-array extra recording.audio is rejected.
+    let shared_raw = r##"{
+        "version":1,"name":"s",
+        "canvas":{"width":320,"height":180,"fps":30},
+        "vertical":{"width":180,"height":320,"fps":30,"follow_main":true,"recording":{"audio":[]}},
+        "sources":[{"id":"mic","kind":"mic","audio":{"follow_scene":true}},{"id":"cam","kind":"color","color":"#ff0000"}],
+        "scenes":[{"id":"live","items":[{"source":"cam"},{"source":"mic"}],"vertical":{"items":[{"source":"cam","rect":{"x":0,"y":0,"width":180,"height":320}},{"source":"mic"}]}}],
+        "recording":{"folder":"out","program":{"encoder":{"codec":"h264"},"audio":["mic"]}}
+    }"##
+    let shared = parse_setup(shared_raw)?
+    assert validate(shared).is_empty()
+    assert canvas_shares_main_audio(shared, "vertical")
+    let bad_extra_aud = parse_setup(shared_raw.replace("\"audio\":[]", "\"audio\":[\"mic\"]"))?
+    assert validate(bad_extra_aud).any { pr => pr.path == "vertical.recording.audio" }
+    let bad_extra_type = parse_setup(shared_raw.replace("\"audio\":[]", "\"audio\":\"mic\""))?
+    assert validate(bad_extra_type).any { pr => pr.path == "vertical.recording.audio" }
+
+    // Eight extra canvases (vertical + 7, or 8 named) are valid; nine are rejected.
+    for with_vert in [true, false] {
+        for total in [8u64, 9u64] {
+            let named = if with_vert { total - 1 } else { total }
+            let rows: Vec<str> = []
+            for i in 0..named { rows.push("{\"id\":\"c$i\",\"width\":320,\"height\":180}") }
+            let vpart = if with_vert { "\"vertical\":{\"width\":180,\"height\":320}," } else { "" }
+            let doc = parse_setup("{\"version\":1,\"name\":\"s\",\"canvas\":{\"width\":320,\"height\":180,\"fps\":30},$vpart\"canvases\":[${std.text.join(rows, ",")}],\"recording\":{\"folder\":\"out\",\"program\":{\"encoder\":{\"codec\":\"h264\"}}},\"sources\":[],\"scenes\":[]}")?
+            let probs = validate(doc)
+            if total == 8 { assert probs.is_empty() }
+            else { assert probs.any { pr => pr.path == "canvases" } }
+        }
+    }
+
+    // Windows AAC bitrate mapping picks nearest supported rate in {96, 128, 160, 192}.
+    assert nearest_windows_aac_kbps(64) == 96
+    assert nearest_windows_aac_kbps(96) == 96
+    assert nearest_windows_aac_kbps(128) == 128
+    assert nearest_windows_aac_kbps(160) == 160
+    assert nearest_windows_aac_kbps(192) == 192
+    assert nearest_windows_aac_kbps(256) == 192
+    assert nearest_windows_aac_kbps(320) == 192
+}
+test "vertical follow_main reads either form and stream audio bitrate keeps 64..320 kbps" {
+    let arr_vert = parse_setup(r#"{
+        "version":1,"name":"s",
+        "canvas":{"width":320,"height":180,"fps":30},
+        "canvases":[{"id":"vertical","width":180,"height":320,"fps":30,"follow_main":false}],
+        "sources":[{"id":"mic","kind":"mic","audio":{"follow_scene":true}}],
+        "scenes":[{"id":"live","items":[{"source":"mic"}]},{"id":"away","items":[]}],
+        "recording":{"folder":"out","program":{"encoder":{"codec":"h264"},"audio":["mic"]}},
+        "stream":{"service":"custom","server":"rtmp://127.0.0.1:1935/live","audio_bitrate_kbps":224}
+    }"#)?
+    assert validate(arr_vert).is_empty()
+    assert !canvas_follow_main(arr_vert, "vertical")
+    assert !canvas_shares_main_audio(arr_vert, "vertical")
+
+    let top_vert = parse_setup(r#"{
+        "version":1,"name":"s",
+        "canvas":{"width":320,"height":180,"fps":30},
+        "vertical":{"width":180,"height":320,"fps":30,"follow_main":true},
+        "sources":[{"id":"mic","kind":"mic","audio":{"follow_scene":true}}],
+        "scenes":[{"id":"live","items":[{"source":"mic"}]},{"id":"away","items":[]}],
+        "recording":{"folder":"out","program":{"encoder":{"codec":"h264"},"audio":["mic"]}}
+    }"#)?
+    assert canvas_follow_main(top_vert, "vertical")
+    assert canvas_shares_main_audio_with(top_vert, "vertical", false)
+    assert !independent_canvas_shares_main_audio(top_vert, "vertical", false)
+
+    assert valid_stream_audio_bitrate(64) && valid_stream_audio_bitrate(224) && valid_stream_audio_bitrate(320)
+    assert !valid_stream_audio_bitrate(0) && !valid_stream_audio_bitrate(63) && !valid_stream_audio_bitrate(321)
+    assert nearest_windows_aac_kbps(224) == 192
+}

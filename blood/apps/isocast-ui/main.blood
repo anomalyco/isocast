@@ -34,15 +34,22 @@ pub struct App {
     pub layer_host: bool = false
     /// True when the in-window image-backed surface host is attached (preserved across Sample/Unsample).
     pub image_host: bool = false
+    /// True while a Linux tray host is registered (preserved across Sample/Unsample).
+    pub tray_host: bool = false
+    /// Monotonic tray scene-menu generation (preserved across Sample/Unsample).
+    pub tray_scene_gen: u64 = 0
+    /// Remote engine CLI bridge, discovery, pairing jobs and preview feeds.
+    pub far: FarRuntime = FarRuntime {}
 }
 
 pub enum Wish { Choose { to: str, folder: bool }, Reveal(str), Browse(str) }
 
-priv const USAGE: str = "Usage: isocast-ui [--demo] [--snapshot DIR] [--version] [--help]
+priv const USAGE: str = "Usage: isocast-ui [--engine TARGET] [--demo] [--snapshot DIR] [--version] [--help]
 
 Opens the Isocast window on the engine listening at ISOCAST_SOCKET, starting
 one when none is. With --demo it shows a sample show you can click through.
 
+  --engine TARGET  Control a paired remote engine (name, id or address), or local.
   --demo           Sample show, no engine.
   --snapshot DIR   Render the main screens in both themes at 1280x800 and 1440x900 to DIR as PNG,
                    check their layout, list native layer holes in .surfaces
@@ -51,6 +58,8 @@ one when none is. With --demo it shows a sample show you can click through.
   --help           Print this help.
 
 Environment (an empty value counts as unset):
+  ISOCAST_ENGINE   Paired remote engine to control, or local (--engine overrides).
+  ISOCAST_CLI      Path to the isocast CLI used for remote engines.
   ISOCAST_SOCKET   Path of the engine's control socket. Defaults to
                    isocastd.sock in ~/Library/Application Support/Isocast on macOS,
                    $$XDG_RUNTIME_DIR/isocast on Linux and %LOCALAPPDATA%\\Isocast
@@ -76,7 +85,7 @@ priv fn shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     let m = a.model
     sh.window_with(ui.app.MAIN, "Isocast", ui.app.WindowSpec { kind: .Standard {
         initial_size: ui.Size { w: a.width, h: a.height }, min: .Some(ui.Size { w: 1100.0, h: 680.0 }), visible: !m.hidden } })
-    sh.on_close(close_msg(here()))
+    sh.on_close(frame_close_msg(m, here()))
     sh.on_quit(Msg.QuitAsk)
     sh.on_change { info => Msg.GuideX(.WindowFocus(info.focused)) }
     if std.os.windows() {
@@ -87,13 +96,15 @@ priv fn shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
         if a.wake >= 0 { sh.fd(a.wake, Msg.Wake) }
         if a.fd >= 0 { sh.fd(a.fd, Msg.Readable) }
     }
+    let linked = a.fd >= 0 || a.far.bridge > 0
+    far_shell(a, mut sh)
     // Looks for an engine that something else started, and notices one that never says hello.
-    if m.mode is .Live && !m.connected && !m.replacing {
+    if m.mode is .Live && !m.remote_engine && !m.connected && !m.replacing {
         sh.every("relink", std.time.millis(if a.fd < 0 && m.engine is .Starting { 1000 } else { 5000 }), Msg.Relink)
     }
     if !a.outbox.is_empty() { sh.every("send", std.time.millis(8), Msg.Readable) }
     // Without a chat source the daemon idles a quiet reader after one minute.
-    if a.fd >= 0 && m.chat_api && !isocast.proto.items(isocast.proto.get(isocast.proto.get(m.raw, "chat"), "channels")).is_empty() {
+    if linked && m.chat_api && !isocast.proto.items(isocast.proto.get(isocast.proto.get(m.raw, "chat"), "channels")).is_empty() {
         sh.every("chat", std.time.millis(45000), Msg.ChatRefresh)
     }
     if m.typing_soon() {
@@ -104,7 +115,7 @@ priv fn shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     }
     if m.chat_late { sh.every("chat-soon", std.time.millis(CHAT_MS.to_i64()), Msg.ChatRefresh) }
     let busy = !(m.rec is .Idle) || m.on_air()
-    if a.fd >= 0 && busy && !m.hidden { sh.every("numbers", std.time.millis(1000), Msg.Poll) }
+    if linked && busy && !m.hidden { sh.every("numbers", std.time.millis(1000), Msg.Poll) }
     if m.rec is .Starting || m.leaving_app is .Stopping | .Saving { sh.every("waiting", std.time.millis(250), Msg.Clock) }
     if !a.unsaved.is_empty() { sh.every("keep", std.time.millis(600), Msg.Keep) }
     if m.moving() { sh.every("moving", std.time.millis(16), Msg.Clock) }
@@ -113,17 +124,17 @@ priv fn shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     if due > 0 && a.cue_at != due { sh.every("cues", std.time.millis(1000), Msg.Clock) }
     if m.sheet is .Connect && m.remote.pair.is_some() { sh.every("pair", std.time.millis(1000), Msg.Clock) }
     // An older engine doesn't say when the browser has finished signing in.
-    if a.fd >= 0 && m.accounts_wait() { sh.every("accounts", std.time.millis(5000), Msg.Set(.Accounts)) }
+    if linked && !m.remote_engine && m.accounts_wait() { sh.every("accounts", std.time.millis(5000), Msg.Set(.Accounts)) }
     // Nor does any say when it turns a hidden camera off.
-    if a.fd >= 0 && !busy && !m.hidden && (m.sources.any { s => s.naps }) { sh.every("cameras", std.time.millis(5000), Msg.Poll) }
-    if a.fd >= 0 { for (name, ms, msg) in move features_timers(m) { sh.every(name, std.time.millis(ms), move msg) } }
+    if linked && !busy && !m.hidden && (m.sources.any { s => s.naps }) { sh.every("cameras", std.time.millis(5000), Msg.Poll) }
+    if linked { for (name, ms, msg) in move features_timers(m) { sh.every(name, std.time.millis(ms), move msg) } }
     // Keep the in-window recording/stream clock ticking even without a native clock layer.
-    if !m.native && !m.hidden && (m.rec is .Recording || m.stream is .Live) { sh.every("clock", std.time.millis(1000), Msg.Clock) }
+    if !m.native && (!m.hidden || m.framex.tray_host) && (m.rec is .Recording || m.stream is .Live) { sh.every("clock", std.time.millis(1000), Msg.Clock) }
     // Notice exited projector helpers (and restart backoffs) even when the window is idle.
     if projector_needs_poll(a.proj) { sh.every("projectors", std.time.millis(500), Msg.Clock) }
     // An answer about Cover that never comes is said, and then asked after until there is one.
     if m.cover_waits() { sh.every("cover", std.time.millis(500), Msg.Clock) }
-    else if m.cover is .Unknown && a.fd >= 0 && !busy { sh.every("cover-ask", std.time.millis(1000), Msg.Poll) }
+    else if m.cover is .Unknown && linked && !busy { sh.every("cover-ask", std.time.millis(1000), Msg.Poll) }
 }
 
 priv fn draw(_id: ui.app.Main, a: App, mut v: ui.View<Msg>) { view(a.model, mut v) }
@@ -136,12 +147,12 @@ priv fn drop_link(mut a: App, mut link: Option<Link>) needs { std.os.Libc, WinPi
     stop_projectors_async(mut a.proj)
     let again = lose_engine(mut a.model)
     close_link(move link.take())
-    if again { UiDesktop.start_engine(a.model.socket) }
+    if again && !a.model.remote_engine && !a.model.socket.is_empty() { UiDesktop.start_engine(a.model.socket) }
 }
 
 /// Connects to an engine that's listening by now: one just started, or one this window outlived.
 pub fn relink(mut a: App, mut link: Option<Link>) needs { std.os.Libc, WinPipe, UiDesktop, ProjectorHost } {
-    if link.is_some() || !(a.model.mode is .Live) || a.model.socket.is_empty() { return }
+    if link.is_some() || !(a.model.mode is .Live) || a.model.remote_engine || a.model.socket.is_empty() { return }
     let .Ok(l) = try connect(a.model.socket) else { return }
     a.fd = l.raw()
     let none = move link
@@ -167,20 +178,31 @@ pub fn send_all(mut a: App, mut link: Option<Link>, move out: Vec<Cmd>) -> bool 
     for c in move out {
         match move c {
             .Call { id, method, params } => {
-                if link.is_some() { a.outbox.push_str(request_line(id, method, move params)) }
+                if link.is_some() || (a.model.remote_engine && a.far.bridge > 0) { a.outbox.push_str(request_line(id, method, move params)) }
             }
             .Layouts(text) => { if !a.layouts.is_empty() { a.unsaved = text } }
             .Prefs => a.prefs_due = true
             .Copy(text) => a.copy = text
-            .CopyInvite(code) => a.invite = code
-            .Engine => UiDesktop.start_engine(a.model.socket)
+            .CopyInvite(code) => {
+                if a.model.remote_engine { let s = move code; std.text.zeroize(mut s) } else { a.invite = code }
+            }
+            .Engine => { if !a.model.remote_engine && !a.model.socket.is_empty() { UiDesktop.start_engine(a.model.socket) } }
             .Link => relink(mut a, mut link)
-            .Identity => UiDesktop.ask_identity()
+            .Identity => { if !a.model.remote_engine { UiDesktop.ask_identity() } }
             // Both wait for the person, so they're left for the loop to do between frames.
-            .Choose { to, folder } => a.asks.push(Wish.Choose { to, folder })
-            .Reveal(path) => a.asks.push(Wish.Reveal(path))
-            .Browse(url) => a.asks.push(Wish.Browse(url))
-            .Updates(ask) => read_updates(mut a.model, UiDesktop.updates(ask))
+            .Choose { to, folder } => {
+                let w = Wish.Choose { to, folder }
+                match far_allow_wish(a.model, w) { .Ok(_) => a.asks.push(move w), .Err(why) => far_refuse_wish(mut a.model, why) }
+            }
+            .Reveal(path) => {
+                let w = Wish.Reveal(path)
+                match far_allow_wish(a.model, w) { .Ok(_) => a.asks.push(move w), .Err(why) => far_refuse_wish(mut a.model, why) }
+            }
+            .Browse(url) => {
+                let w = Wish.Browse(url)
+                match far_allow_wish(a.model, w) { .Ok(_) => a.asks.push(move w), .Err(why) => far_refuse_wish(mut a.model, why) }
+            }
+            .Updates(ask) => { if !a.model.remote_engine || ask == 0u32 { read_updates(mut a.model, UiDesktop.updates(ask)) } }
             .Quit => quit = true
         }
     }
@@ -192,6 +214,7 @@ priv const OUTBOX_MAX: u64 = 8388608
 
 /// Sends what's waiting. A daemon too busy to read never holds up a frame: the rest waits its turn.
 pub fn flush(mut a: App, mut link: Option<Link>) needs { std.os.Libc, WinPipe, UiDesktop, ProjectorHost } {
+    if a.model.remote_engine { return }
     while !a.outbox.is_empty() {
         let sent: Result<u64, std.os.Errno> = if link is .Some(l) { try local_send(l.fd, a.outbox.view_of()) } else { .Ok(a.outbox.len()) }
         match sent {
@@ -322,7 +345,7 @@ pub fn read_link(mut a: App, mut link: Option<Link>) -> bool needs { std.os.Libc
 
 /// The same for what the menus, the Dock and an engine being started had to say.
 priv fn read_desktop(mut a: App, mut link: Option<Link>, desktop: Option<Link>) -> bool needs { std.os.Libc, WinPipe, UiDesktop, ProjectorHost } {
-    if drain(mut a.events, desktop) { a.wake = -1 }
+    if drain(mut a.events, desktop) { a.wake = -1; a.tray_host = false }
     let quit = false
     for line in move take_lines(mut a.events) {
         if parse_projector_exit(line) is .Some((h, code)) {
@@ -337,9 +360,17 @@ priv fn read_desktop(mut a: App, mut link: Option<Link>, desktop: Option<Link>) 
             quit = send_all(mut a, mut link, move out) || quit
             continue
         }
+        if frame_parse_tray_event(line) is .Some(ev) {
+            if ev is .Host(on) { a.tray_host = on }
+            let out: Vec<Cmd> = []
+            frame_tray_handle(mut a.model, mut out, ev, here())
+            quit = send_all(mut a, mut link, move out) || quit
+            continue
+        }
         let out = update(mut a.model, .Desktop(line))
         quit = send_all(mut a, mut link, move out) || quit
     }
+    if a.wake < 0 { a.tray_host = false }
     quit
 }
 
@@ -352,9 +383,10 @@ pub fn grant(mut a: App, mut link: Option<Link>) needs { std.os.Libc, WinPipe, s
     let os = here()
     let home = home_dir()
     for x in std.mem.take(mut a.asks) {
+        if far_allow_wish(a.model, x) is .Err(why) { far_refuse_wish(mut a.model, why); continue }
         match x {
             .Choose { to, folder } => {
-                let dir = frame_choose_dir(a.model, to, folder, home, os)
+                let dir: Option<str> = if a.model.remote_engine { .None } else { frame_choose_dir(a.model, to, folder, home, os) }
                 let exts = frame_choose_exts(a.model, to, folder)
                 let multi = to.ends_with("[]")
                 let got = try ui.desktop.open_files(ui.desktop.OpenFileOptions {
@@ -411,7 +443,7 @@ pub fn grant(mut a: App, mut link: Option<Link>) needs { std.os.Libc, WinPipe, s
     }
 }
 
-priv fn step(mut a: App, mut link: Option<Link>, desktop: Option<Link>, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.os.Libc, WinPipe, std.sys.Clock, std.sys.Env, std.sys.Fs, UiDesktop, ui.desktop.Host, ProjectorHost } {
+priv fn step(mut a: App, mut link: Option<Link>, desktop: Option<Link>, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.os.Libc, WinPipe, std.sys.Clock, std.sys.Env, std.sys.Fs, UiDesktop, ui.desktop.Host, ProjectorHost, FarCli } {
     a.model.now_ms = wall_ms()
     let tz_min = a.model.now_ms / 60000
     if tz_min != a.model.boardx.tz_at_min { a.model.boardx.tz_at_min = tz_min; a.model.boardx.tz_offset_sec = UiDesktop.tz_offset((a.model.now_ms / 1000).to_i64()) }
@@ -419,7 +451,7 @@ priv fn step(mut a: App, mut link: Option<Link>, desktop: Option<Link>, move msg
     if msg is .Form(.Commit) && !a.model.typing_soon() { return }
     let keep = msg is .Keep
     if msg is .Clock { a.second_at = 0 }
-    if msg is .Relink {
+    if msg is .Relink && !a.model.remote_engine {
         // One that took the call five seconds ago hasn't said a word since.
         if link.is_some() && !a.model.connected && !a.model.replacing { a.model.engine = .Down; a.model.engine_why = "It's running, but it isn't answering" }
         relink(mut a, mut link)
@@ -435,6 +467,10 @@ priv fn step(mut a: App, mut link: Option<Link>, desktop: Option<Link>, move msg
         UiDesktop.pick_cancel()
     }
     a.model.framex.image_host = a.image_host
+    a.model.framex.tray_host = a.wake >= 0 && a.tray_host
+    if a.model.framex.tray_scene_gen < a.tray_scene_gen { a.model.framex.tray_scene_gen = a.tray_scene_gen }
+    a.model.docked = a.wake >= 0 && (outlives_window(here()) || frame_tray_keeps_window(a.model, here()))
+    if a.model.hidden && !a.model.docked { a.model.hidden = false }
     if !frame_menu_allowed(a.model) || !(a.model.desk.menu is .None) { a.model.framex.menu = .None }
     frame_sync_cover(mut a.model)
     let polled: Vec<Cmd> = []
@@ -447,6 +483,7 @@ priv fn step(mut a: App, mut link: Option<Link>, desktop: Option<Link>, move msg
     sync_projector_windows(mut a.proj, mut a.model, mut proj_cmds, a.prefs, false)
     if !proj_cmds.is_empty() { quit = send_all(mut a, mut link, move proj_cmds) || quit }
     flush(mut a, mut link)
+    quit = far_step(mut a, mut link) || quit
     if quit { cmds.quit() }
     if keep { keep_layouts(mut a) }
     if take_focus(mut a.model, ui.key("app")) is .Some(id) { cmds.focus(id) }
@@ -490,7 +527,7 @@ priv fn desktop_pair() -> (Option<Link>, Option<Link>) needs { std.os.Libc, WinP
 
 /// Has the bound keys work with another app in front, and only those: a change lets go of the old ones first.
 priv fn bind_keys(m: Model, mut w: ui.Window, mut held: Vec<Global>) needs { ui.WindowHost } {
-    let want = if m.mode is .Live && m.connected { global_hotkeys(m) } else { [] }
+    let want = if m.mode is .Live && m.connected && !m.remote_engine { global_hotkeys(m) } else { [] }
     let same = want.len() == held.len()
     for i in 0..std.num.min(want.len(), held.len()) { if want[i].id != held[i].id || want[i].code != held[i].code || want[i].mods != held[i].mods { same = false } }
     if same { return }
@@ -507,11 +544,11 @@ priv fn copy_invite(mut a: App, put: |str| -> bool) {
     std.text.zeroize(mut code)
 }
 
-priv fn run_app(demo_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, WinPipe, ui.WindowHost, UiSurfaceHost, UiDesktop, ui.desktop.Host, ProjectorHost } {
+priv fn run_app(demo_only: bool, engine_arg: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, WinPipe, ui.WindowHost, UiSurfaceHost, UiDesktop, ui.desktop.Host, ProjectorHost, FarCli } {
     let font_dir = fonts_folder(std.sys.Env.var("ISOCAST_FONTS") ?? "", UiDesktop.resources(), UiDesktop.program_folder())
-    let eng_env = std.sys.Env.var("ISOCAST_ENGINE") ?? ""
-    let is_remote = !eng_env.is_empty() && eng_env != "local"
-    let a = App { model: if demo_only { demo_at(wall_ms()) } else { Model { mode: .Live, socket: default_file_path(std.sys.Env.var("ISOCAST_SOCKET"), "isocastd.sock"), explicit_endpoint: std.sys.Env.var_non_empty("ISOCAST_SOCKET").is_some() || std.sys.Env.var_non_empty("ISOCAST_DAEMON").is_some(), engine: .Starting, remote_engine: is_remote, templates: isocast.templates.list(), now_ms: wall_ms() } } }
+    let target = if demo_only { "" } else { far_initial_target(engine_arg, std.sys.Env.var("ISOCAST_ENGINE")) }
+    let is_remote = !target.is_empty()
+    let a = App { model: if demo_only { demo_at(wall_ms()) } else { Model { mode: .Live, socket: default_file_path(std.sys.Env.var("ISOCAST_SOCKET"), "isocastd.sock"), explicit_endpoint: std.sys.Env.var_non_empty("ISOCAST_SOCKET").is_some() || std.sys.Env.var_non_empty("ISOCAST_DAEMON").is_some(), engine: .Starting, remote_engine: is_remote, farx: FarState { target }, templates: isocast.templates.list(), now_ms: wall_ms() } } }
     a.model.boardx.tz_at_min = a.model.now_ms / 60000
     a.model.boardx.tz_offset_sec = UiDesktop.tz_offset((a.model.now_ms / 1000).to_i64())
     if demo_only { prime(mut a.model) }
@@ -521,13 +558,24 @@ priv fn run_app(demo_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
     if !a.prefs.is_empty() { a.model.prefs = read_prefs(std.sys.Fs.read_text(a.prefs) ?? "") }
     let (desktop, theirs) = desktop_pair()
     if desktop is .Some(l) { a.wake = l.raw() }
-    if theirs is .Some(l) { a.model.docked = UiDesktop.open(l.raw()) }
+    let tray_spec = ""
+    if theirs is .Some(l) {
+        a.model.docked = UiDesktop.open(l.raw())
+        if here() is .Linux && a.wake >= 0 {
+            tray_spec = frame_tray_spec(mut a.model)
+            a.tray_scene_gen = a.model.framex.tray_scene_gen
+            UiDesktop.tray_sync(tray_spec)
+        }
+    }
     let link: Option<Link> = .None
     // Before the window opens, so a cold start waits for the slower of the two and not for both.
-    relink(mut a, mut link)
     if demo_only { a.model.note = "Sample show" }
-    else if a.model.socket.is_empty() { a.model.engine = .Down; a.model.engine_why = "Set ISOCAST_SOCKET to the local engine endpoint" }
-    else if link.is_none() { UiDesktop.start_engine(a.model.socket) }
+    else if a.model.remote_engine { far_start(mut a) }
+    else {
+        relink(mut a, mut link)
+        if a.model.socket.is_empty() { a.model.engine = .Down; a.model.engine_why = "Set ISOCAST_SOCKET to the local engine endpoint" }
+        else if link.is_none() { UiDesktop.start_engine(a.model.socket) }
+    }
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     r.set_fonts(fonts(font_dir))
@@ -556,6 +604,12 @@ priv fn run_app(demo_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
             let now = menu_words(a.model)
             if now != words { UiDesktop.menus(now); words = now; read_updates(mut a.model, UiDesktop.updates(UPDATES_ASK)) }
             UiDesktop.look(menu_look(a.model), a.model.desk.at.to_u32())
+            if here() is .Linux && a.wake >= 0 {
+                if a.model.framex.tray_scene_gen < a.tray_scene_gen { a.model.framex.tray_scene_gen = a.tray_scene_gen }
+                let ts = frame_tray_spec(mut a.model)
+                a.tray_scene_gen = a.model.framex.tray_scene_gen
+                if ts != tray_spec { UiDesktop.tray_sync(ts); tray_spec = ts }
+            }
             let _ = r.with_window(ui.app.MAIN) { mut w => { bind_keys(a.model, mut w, mut held); UiDesktop.slant(a.model.slant()); let _ = w.set_cursor(a.model.pointer()) } }
         }
         if !a.copy.is_empty() {
@@ -589,7 +643,7 @@ priv fn run_app(demo_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
                 if moved { r.invalidate(ui.app.MAIN) }
             }
         }
-        if attached { UiDesktop.listen(a.model.hears_keys()) }
+        if attached { UiDesktop.listen(a.model.hears_keys()); far_sync_window(mut a, mut r) }
         a.model.framex.image_host = a.image_host
         if attached {
             let want_native = a.layer_host && !(a.model.mode is .Live && a.model.remote_engine)
@@ -608,7 +662,7 @@ priv fn run_app(demo_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
             if attached {
                 size_monitors(mut a.model, mut r)
                 let dirty = false
-                if a.image_host {
+                if a.image_host && !(a.model.mode is .Live && a.model.remote_engine) {
                     bind_meters(mut a.model, meters_env, mut bound, false)
                     configure_surfaces(a.model, mut clock)
                     a.model.now_ms = wall_ms()
@@ -637,6 +691,7 @@ priv fn run_app(demo_only: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
             }
         }
     }
+    far_stop_all(mut a.far)
     stop_all_projectors(mut a.proj)
     keep_layouts(mut a)
     frame_reset_link(mut a.model)
@@ -774,7 +829,7 @@ priv fn bind_meters(mut m: Model, env: str, mut bound: str, demo_synth: bool) ne
         return
     }
     // Nobody has a block called this, so its meters stay down.
-    let name = if !m.meter_shm.is_empty() { m.meter_shm.clone() } else if env.is_empty() { "/none" } else { env.clone() }
+    let name = if m.remote_engine { "/none" } else if !m.meter_shm.is_empty() { m.meter_shm.clone() } else if env.is_empty() { "/none" } else { env.clone() }
     if name == bound { return }
     bound = name.clone()
     if !UiSurfaceHost.meter_source(name) { m.note = "Can't read meters at $name (needs a private /name owned by you)" }
@@ -1125,6 +1180,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
     }
     let snapshot = ""
     let demo_only = false
+    let engine_arg: Option<str> = .None
     {
         let i = 0u64
         while i < args.len() {
@@ -1132,12 +1188,25 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
                 "--version" => { std.sys.Stdio.write_out("isocast-ui $VERSION (blood)\n") ?? return 1u8; return 0u8 }
                 "--help" | "-h" => { std.sys.Stdio.write_out(USAGE) ?? return 1u8; return 0u8 }
                 "--demo" => demo_only = true
+                "--engine" => {
+                    if i + 1 >= args.len() || !far_valid_selector(args[i + 1]) { std.sys.Stdio.eprintln("isocast-ui: --engine needs a paired engine name, id, address, or local"); return 2u8 }
+                    engine_arg = .Some(args[i + 1].clone())
+                    i += 1
+                }
                 "--snapshot" => {
                     if i + 1 >= args.len() { std.sys.Stdio.eprintln("isocast-ui: --snapshot needs a folder"); return 2u8 }
                     snapshot = args[i + 1].clone()
                     i += 1
                 }
-                other => { std.sys.Stdio.eprintln("isocast-ui: unknown option '$other'. Options: --demo, --snapshot DIR, --version, --help"); return 2u8 }
+                other => {
+                    if (try other.strip_prefix("--engine=")) is .Ok(val) {
+                        if !far_valid_selector(val) { std.sys.Stdio.eprintln("isocast-ui: --engine needs a paired engine name, id, address, or local"); return 2u8 }
+                        engine_arg = .Some(val.clone())
+                    } else {
+                        std.sys.Stdio.eprintln("isocast-ui: unknown option '$other'. Options: --engine TARGET, --demo, --snapshot DIR, --version, --help")
+                        return 2u8
+                    }
+                }
             }
             i += 1
         }
@@ -1145,7 +1214,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
     if !snapshot.is_empty() {
         return provide { ui.WindowHost, MacDesktop, UiDesktop.Mac } { snapshots(snapshot) }
     }
-    provide { std.os.Libc, WinPipe, ui.WindowHost, MacSurfaces, UiSurfaceHost.Mac, MacDesktop, UiDesktop.Mac, ProjectorHost.Native, ui.desktop.DesktopSys, ui.desktop.Host.Live } { run_app(demo_only) }
+    provide { std.os.Libc, WinPipe, ui.WindowHost, MacSurfaces, UiSurfaceHost.Mac, MacDesktop, UiDesktop.Mac, ProjectorHost.Native, CliSys, FarCli.Native, ui.desktop.DesktopSys, ui.desktop.Host.Live } { run_app(demo_only, engine_arg) }
 }
 
 test "request lines are JSON-RPC 2.0 with an id and one newline" {

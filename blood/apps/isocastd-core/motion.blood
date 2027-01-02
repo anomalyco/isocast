@@ -36,6 +36,10 @@ priv struct Motion {
     last_solve_at: i64 = 0, next_data_solve_at: i64 = 0,
     cover_version: u64 = 0, cover_file_ver: u64 = 0, cover_scene: str = "", cover_valid: bool = false,
     cover_setup: Option<isocast.proto.Setup> = .None,
+    cover_trees: Vec<SolvedSceneTree> = [],
+    tree: Vec<TreeNode> = [],
+    tree_rev: u64 = 0,
+    tree_ok: bool = true,
 }
 
 priv struct RenderWarnings {
@@ -120,17 +124,6 @@ priv fn easing(spec: std.json.Value) -> layout.Easing {
     }
 }
 
-priv fn animation_time(spec: std.json.Value) -> i64 {
-    (std.num.min(60000u64, isocast.proto.number(spec, "duration_ms", 0))*141120).to_i64()
-}
-
-priv fn animation_includes(spec: std.json.Value, prop: str) -> bool {
-    let props = isocast.proto.get(spec, "properties")
-    if !props.is_array() { return true }
-    let list = isocast.proto.strings(props)
-    if list.is_empty() { return true }
-    list.contains(prop)
-}
 
 // Matches crates/isocast-engine/src/transition.rs:stagger_window.
 priv fn stagger_window(index: u64, count: u64, duration: i64, stagger: i64) -> (i64, i64) {
@@ -229,8 +222,6 @@ priv fn track_item(mut m: Motion, before: Motion, moving: bool, d: Demand, raw: 
     let row = Tween { id: id.clone(), item: item.clone(), from: to, to, current: to }
     if !id.is_empty() && (before.items.find_index { x => x.id == id }) is .Some(i) {
         let old = before.items[i]
-        let anim_layout = true
-        let anim_opacity = true
         let vis_edge = item.visible != old.item.visible
         if moving {
             row.duration = d.duration_ticks
@@ -246,28 +237,13 @@ priv fn track_item(mut m: Motion, before: Motion, moving: bool, d: Demand, raw: 
                     row.change = old.change
                 }
             }
-            if row.change.is_some() {
-                m.active = true
-            } else {
-                let key = if !vis_edge { "animate_changes" } else if item.visible { "enter" } else { "exit" }
-                let options = isocast.proto.get(raw, key)
-                row.duration = animation_time(options)
-                row.ease = easing(isocast.proto.get(options, "easing"))
-                if key == "animate_changes" {
-                    anim_layout = animation_includes(options, "layout")
-                    anim_opacity = animation_includes(options, "opacity")
-                }
-            }
+            // `animate_changes`, `enter`, and `exit` are evaluated on the full
+            // scene tree in `animate.blood` (all properties and keyframe sets).
+            if row.change.is_some() { m.active = true }
         }
         if row.duration > 0 {
-            let from_rect = if !anim_layout { to.rect }
-                else if !moving && vis_edge && item.visible && old.current.rect.w == 0.0 && old.current.rect.h == 0.0 { to.rect }
-                else { old.current.rect }
-            let from_op = if anim_opacity { old.current.opacity } else { to.opacity }
-            let to_rect = if !moving && vis_edge && !item.visible && to.rect.w == 0.0 && to.rect.h == 0.0 { old.current.rect }
-                else { to.rect }
-            let from_pose = layout.Pose { rect: from_rect, opacity: from_op }
-            let to_pose = layout.Pose { rect: to_rect, opacity: to.opacity }
+            let from_pose = old.current
+            let to_pose = to
             if from_pose != to_pose {
                 row.from = from_pose
                 row.to = to_pose
@@ -626,11 +602,13 @@ priv fn build_layout_items_files(mut tree: layout.CssTree, mut planned: Vec<Plan
         // Bound id and cumulative path storage before materializing the item path.
         let raw_id = isocast.proto.text(raw, "id", "")
         let raw_src = isocast.proto.text(raw, "source", "")
-        if raw_id.len() > isocast.proto.MAX_ID_BYTES || raw_src.len() > isocast.proto.MAX_ID_BYTES {
+        let raw_sc = isocast.proto.text(raw, "scene", "")
+        if raw_id.len() > isocast.proto.MAX_ID_BYTES || raw_src.len() > isocast.proto.MAX_ID_BYTES ||
+            raw_sc.len() > isocast.proto.MAX_ID_BYTES {
             overflow_reason = "item id limit (${isocast.proto.MAX_ID_BYTES} bytes)"
             break
         }
-        let key = if !raw_id.is_empty() { raw_id } else { raw_src }
+        let key = if !raw_id.is_empty() { raw_id } else if !raw_src.is_empty() { raw_src } else { raw_sc }
         let seg_len = if !key.is_empty() { key.len() } else { 1 + isocast.proto.decimal_len(idx) }
         let next_len = parent_path.len().saturating_add(1).saturating_add(seg_len)
         if next_len > isocast.proto.MAX_ITEM_PATH_BYTES {
@@ -725,7 +703,7 @@ priv fn build_layout_items_files(mut tree: layout.CssTree, mut planned: Vec<Plan
         } else if !scene_id.is_empty() {
             (true, .Some((canvas.width.to_f32(), canvas.height.to_f32())))
         } else if isocast.proto.text(isocast.proto.get(raw, "content"), "kind", "") == "image" {
-            (true, .None)
+            inline_image_layout_size(isocast.proto.get(raw, "content"))
         } else {
             (false, .None)
         }
@@ -768,9 +746,8 @@ priv fn build_layout_items_files(mut tree: layout.CssTree, mut planned: Vec<Plan
 
         let node_id = tree.add(layout.CssNode { style, leaf })
         let plan_idx = planned.len()
-        let kept_path = if has_layout { path.clone() } else { "" }
         planned.push(PlannedNode {
-            node_id, parent_idx: parent_plan, raw: raw.clone(), path: kept_path,
+            node_id, parent_idx: parent_plan, raw: raw.clone(), path: path.clone(),
             shown, has_box, has_layout, has_children, opacity: op
         })
         if has_children {
@@ -811,6 +788,8 @@ priv fn report_layout_rejection(mut m: Motion, scene: str, version: u64, limit: 
 
 priv fn record_layout_failure(mut m: Motion, scene: str, version: u64, due: i64, limit: str) {
     m.active = false
+    m.tree_ok = false
+    m.tree.clear()
     m.failed_scene = scene.clone()
     m.failed_version = version
     m.failed_revision = m.revision
@@ -876,6 +855,7 @@ priv fn project_layout_scene(mut m: Motion, before: Motion, moving: bool, d: Dem
         if !p.has_box {
             abs_x[i] = px
             abs_y[i] = py
+            m.tree.push(make_tree_node(p.parent_idx, p.path, p.raw, [0.0; 4], p.shown, false, p.has_children, .None, blank_proto_item(p.raw, "")))
             continue
         }
         let rel = if p.has_layout {
@@ -936,19 +916,24 @@ priv fn project_layout_scene(mut m: Motion, before: Motion, moving: bool, d: Dem
             }
         }
 
+        let image_key = isocast.proto.item_image_key(p.raw)
         // Pure layout-only wrapper containers without visual styling don't emit a dummy draw item.
-        if p.has_children && source.is_empty() && nested_scene.is_empty() && background.is_empty() && !has_border && !is_inline_text {
+        if p.has_children && source.is_empty() && nested_scene.is_empty() && background.is_empty() && !has_border && !is_inline_text && image_key.is_empty() {
+            m.tree.push(make_tree_node(p.parent_idx, p.path, p.raw, [rel.x, rel.y, rel.w, rel.h], p.shown, true, p.has_children, .None, blank_proto_item(p.raw, text_key)))
             continue
         }
 
         let fit = isocast.proto.text(p.raw, "fit", "stretch")
         let item = isocast.proto.Item {
+            id: isocast.proto.text(p.raw, "id", ""),
             style: style.clone(),
             blend: isocast.proto.text(p.raw, "blend", "normal"),
             animations: isocast.proto.get(p.raw, "animations"),
             align: isocast.proto.text(p.raw, "align", "center"),
             native_fit: fit == "none" && !p.has_layout && isocast.proto.get(p.raw, "rect").is_object(),
-            text_key,
+            scale_filter: isocast.proto.text(p.raw, "scale_filter", "bilinear"),
+            temporal: isocast.proto.get(p.raw, "temporal"),
+            text_key, image_key,
             source,
             scene: nested_scene,
             x: cx.to_f64(),
@@ -963,7 +948,9 @@ priv fn project_layout_scene(mut m: Motion, before: Motion, moving: bool, d: Dem
             visible: p.shown,
             z: m.items.len().to_f64(),
         }
+        let iidx = settled.len()
         settled.push(item.clone())
+        m.tree.push(make_tree_node(p.parent_idx, p.path, p.raw, [rel.x, rel.y, rel.w, rel.h], p.shown, true, p.has_children, .Some(iidx), item))
         track_item(mut m, before, moving, d, p.raw, item)
     }
     if moving { apply_move_stagger(mut m, d) }
@@ -1040,6 +1027,7 @@ priv struct StaticLayoutResult {
     cost: u64 = 0,
     items: Vec<isocast.proto.Item> = [],
     entries: Vec<SolvedItem> = [],
+    nodes: Vec<TreeNode> = [],
 }
 
 priv fn finite_or_zero(v: f64) -> f64 {
@@ -1087,6 +1075,7 @@ priv fn solve_static_layout_files(raw_layout: std.json.Value, scene_id: str, can
     let abs_y = Vec.filled(planned.len(), 0.0f32)
     let settled: Vec<isocast.proto.Item> = []
     let entries: Vec<SolvedItem> = []
+    let nodes: Vec<TreeNode> = []
     let blank_item = isocast.proto.Item {
         source: "", scene: "", x: 0.0, y: 0.0, w: 0.0, h: 0.0,
         crop: .Null, fit: "stretch", corner_radius: 0.0, opacity: 0.0, visible: false, z: 0.0,
@@ -1102,6 +1091,7 @@ priv fn solve_static_layout_files(raw_layout: std.json.Value, scene_id: str, can
                 !isocast.proto.get(p.raw, "filters").is_null() {
                 entries.push(SolvedItem { item: blank_item.clone(), raw: p.raw.clone(), has_layout: false, placeholder: true })
             }
+            nodes.push(make_tree_node(p.parent_idx, p.path, p.raw, [0.0; 4], p.shown, false, p.has_children, .None, blank_proto_item(p.raw, "")))
             continue
         }
         let rel = if p.has_layout {
@@ -1145,21 +1135,26 @@ priv fn solve_static_layout_files(raw_layout: std.json.Value, scene_id: str, can
             }
         }
 
-        if p.has_children && source.is_empty() && nested_scene.is_empty() && background.is_empty() && !has_border && !is_inline_text {
+        let image_key = isocast.proto.item_image_key(p.raw)
+        if p.has_children && source.is_empty() && nested_scene.is_empty() && background.is_empty() && !has_border && !is_inline_text && image_key.is_empty() {
             if !isocast.proto.get(p.raw, "filters").is_null() {
                 entries.push(SolvedItem { item: blank_item.clone(), raw: p.raw.clone(), has_layout: false, placeholder: true })
             }
+            nodes.push(make_tree_node(p.parent_idx, p.path, p.raw, [rel.x, rel.y, rel.w, rel.h], p.shown, true, p.has_children, .None, blank_proto_item(p.raw, text_key)))
             continue
         }
 
         let fit = isocast.proto.text(p.raw, "fit", "stretch")
         let item = isocast.proto.Item {
+            id: isocast.proto.text(p.raw, "id", ""),
             style: style.clone(),
             blend: isocast.proto.text(p.raw, "blend", "normal"),
             animations: isocast.proto.get(p.raw, "animations"),
             align: isocast.proto.text(p.raw, "align", "center"),
             native_fit: fit == "none" && !p.has_layout && isocast.proto.get(p.raw, "rect").is_object(),
-            text_key,
+            scale_filter: isocast.proto.text(p.raw, "scale_filter", "bilinear"),
+            temporal: isocast.proto.get(p.raw, "temporal"),
+            text_key, image_key,
             source,
             scene: nested_scene,
             x: cx.to_f64(),
@@ -1174,10 +1169,12 @@ priv fn solve_static_layout_files(raw_layout: std.json.Value, scene_id: str, can
             visible: p.shown,
             z: settled.len().to_f64(),
         }
+        let iidx = settled.len()
         settled.push(item.clone())
+        nodes.push(make_tree_node(p.parent_idx, p.path, p.raw, [rel.x, rel.y, rel.w, rel.h], p.shown, true, p.has_children, .Some(iidx), item))
         entries.push(SolvedItem { item, raw: p.raw.clone(), has_layout: p.has_layout, placeholder: false })
     }
-    StaticLayoutResult { ok: true, reason: "", cost: solve_cost, items: settled, entries }
+    StaticLayoutResult { ok: true, reason: "", cost: solve_cost, items: settled, entries, nodes }
 }
 
 priv fn solved_entry_json(e: SolvedItem) -> std.json.Value {
@@ -1243,11 +1240,11 @@ priv fn solved_entry_json(e: SolvedItem) -> std.json.Value {
 
 priv fn resolve_extra_canvas_slot(raw_scene: std.json.Value, cid: str) -> Option<(std.json.Value, bool)> {
     if raw_scene.get_view(cid) is .Some(direct) {
-        if isocast.proto.get(direct, "items").is_array() { return .Some((direct.to_owned(), false)) }
+        if direct.is_object() { return .Some((direct.to_owned(), false)) }
         return .None
     }
     if raw_scene.get_view("canvases") is .Some(canvases) {
-        if canvases.get_view(cid) is .Some(nested_c) && isocast.proto.get(nested_c, "items").is_array() {
+        if canvases.get_view(cid) is .Some(nested_c) && nested_c.is_object() {
             return .Some((nested_c.to_owned(), true))
         }
     }
@@ -1369,14 +1366,22 @@ priv fn solve_scene_layout_setup(setup: isocast.proto.Setup, root_scene: str,
 priv fn solve_scene_layout_setup_files(setup: isocast.proto.Setup, root_scene: str,
     canvas_filter: Option<str>, values: std.json.Value, file_texts: std.BTreeMap<str, str>, sized_inline: bool)
     -> (isocast.proto.Setup, bool, str) needs { typeset.Typeset } {
+    let (out, _, ok, reason) = solve_scene_layout_setup_trees(setup, root_scene, canvas_filter, values, file_texts, sized_inline)
+    (out, ok, reason)
+}
+
+priv fn solve_scene_layout_setup_trees(setup: isocast.proto.Setup, root_scene: str,
+    canvas_filter: Option<str>, values: std.json.Value, file_texts: std.BTreeMap<str, str>, sized_inline: bool)
+    -> (isocast.proto.Setup, Vec<SolvedSceneTree>, bool, str) needs { typeset.Typeset } {
+    let trees: Vec<SolvedSceneTree> = []
     let .Some(root_idx) = (setup.scenes.find_index { sc => sc.id == root_scene }) else {
-        return (setup.clone(), false, "unknown scene")
+        return (setup.clone(), trees, false, "unknown scene")
     }
     let out = setup.clone()
     let raw_scenes = isocast.proto.items(isocast.proto.get(out.raw, "scenes"))
     let raw_sources = isocast.proto.items(isocast.proto.get(out.raw, "sources"))
     if root_idx >= raw_scenes.len() {
-        return (out, false, "missing scene layout")
+        return (out, trees, false, "missing scene layout")
     }
     let scene_indices: Vec<u64> = []
     let seen_sources: Vec<str> = []
@@ -1399,21 +1404,22 @@ priv fn solve_scene_layout_setup_files(setup: isocast.proto.Setup, root_scene: s
         }
     }
     if overflow {
-        return (out, false, "scene dependency limit")
+        return (out, trees, false, "scene dependency limit")
     }
     let total_cost = 0u64
     for idx in scene_indices {
         if idx >= raw_scenes.len() || idx >= out.scenes.len() {
-            return (out, false, "missing scene layout")
+            return (out, trees, false, "missing scene layout")
         }
         let raw_sc = raw_scenes[idx]
         if scene_uses_layout(raw_sc) {
-            if total_cost >= MAX_LAYOUT_WORK_BUDGET { return (out, false, "work budget") }
+            if total_cost >= MAX_LAYOUT_WORK_BUDGET { return (out, trees, false, "work budget") }
             let res = solve_static_layout_files(raw_sc, out.scenes[idx].id, out.canvas, raw_sources.view_of(), values, file_texts, sized_inline && idx == root_idx)
-            if !res.ok { return (out, false, res.reason) }
+            if !res.ok { return (out, trees, false, res.reason) }
             total_cost = total_cost.saturating_add(res.cost)
-            if total_cost > MAX_LAYOUT_WORK_BUDGET { return (out, false, "work budget") }
+            if total_cost > MAX_LAYOUT_WORK_BUDGET { return (out, trees, false, "work budget") }
             out.scenes[idx].items = res.items
+            trees.push(SolvedSceneTree { scene_id: out.scenes[idx].id.clone(), canvas_id: "", nodes: res.nodes })
         } else {
             out.scenes[idx].items = isocast.proto.scene(raw_sc, out.canvas).items
         }
@@ -1423,11 +1429,12 @@ priv fn solve_scene_layout_setup_files(setup: isocast.proto.Setup, root_scene: s
     for c in target_extra_canvases(out, canvas_filter) {
         if resolve_extra_canvas_slot(root_raw, c.id) is .Some((layout_obj, in_canvases)) {
             if scene_uses_layout(layout_obj) {
-                if total_cost >= MAX_LAYOUT_WORK_BUDGET { return (out, false, "work budget") }
+                if total_cost >= MAX_LAYOUT_WORK_BUDGET { return (out, trees, false, "work budget") }
                 let res = solve_static_layout_files(layout_obj, out.scenes[root_idx].id, c, raw_sources.view_of(), values, file_texts, false)
-                if !res.ok { return (out, false, res.reason) }
+                if !res.ok { return (out, trees, false, res.reason) }
                 total_cost = total_cost.saturating_add(res.cost)
-                if total_cost > MAX_LAYOUT_WORK_BUDGET { return (out, false, "work budget") }
+                if total_cost > MAX_LAYOUT_WORK_BUDGET { return (out, trees, false, "work budget") }
+                trees.push(SolvedSceneTree { scene_id: out.scenes[root_idx].id.clone(), canvas_id: c.id.clone(), nodes: res.nodes })
                 let json_items = [solved_entry_json(e) for e in res.entries]
                 let next_layout = assigned(assigned(layout_obj, "layout", .Null), "items", isocast.proto.array(json_items))
                 if in_canvases {
@@ -1444,7 +1451,7 @@ priv fn solve_scene_layout_setup_files(setup: isocast.proto.Setup, root_scene: s
         raw_scenes[root_idx] = root_raw
         out.raw = assigned(out.raw, "scenes", isocast.proto.array(raw_scenes))
     }
-    (out, true, "")
+    (out, trees, true, "")
 }
 
 priv fn black_cover_setup(setup: isocast.proto.Setup) -> isocast.proto.Setup {
@@ -1462,17 +1469,23 @@ priv fn solve_cover_setup(setup: isocast.proto.Setup)
 
 priv fn solve_cover_setup_files(setup: isocast.proto.Setup, file_texts: std.BTreeMap<str, str>)
     -> (isocast.proto.Setup, bool, str) needs { typeset.Typeset } {
+    let (solved, _, ok, reason) = solve_cover_setup_trees(setup, file_texts)
+    (solved, ok, reason)
+}
+
+priv fn solve_cover_setup_trees(setup: isocast.proto.Setup, file_texts: std.BTreeMap<str, str>)
+    -> (isocast.proto.Setup, Vec<SolvedSceneTree>, bool, str) needs { typeset.Typeset } {
     let safe = isocast.proto.text(setup.cover, "scene", "")
-    if safe.is_empty() { return (setup.clone(), true, "") }
+    if safe.is_empty() { return (setup.clone(), [], true, "") }
     if (try isocast.proto.cover_media(setup)).is_err() {
-        return (black_cover_setup(setup), false, "unsafe cover dependencies")
+        return (black_cover_setup(setup), [], false, "unsafe cover dependencies")
     }
-    let (solved, ok, reason) = solve_scene_layout_setup_files(setup, safe, .None, .Null, file_texts, false)
-    if !ok { return (black_cover_setup(setup), false, reason) }
+    let (solved, trees, ok, reason) = solve_scene_layout_setup_trees(setup, safe, .None, .Null, file_texts, false)
+    if !ok { return (black_cover_setup(setup), [], false, reason) }
     if (try isocast.proto.cover_media(solved)).is_err() {
-        return (black_cover_setup(setup), false, "unsafe cover dependencies")
+        return (black_cover_setup(setup), [], false, "unsafe cover dependencies")
     }
-    (solved, true, "")
+    (solved, trees, true, "")
 }
 
 priv fn active_render_setup(m: Motion, setup: isocast.proto.Setup, d: Demand) -> view isocast.proto.Setup from { m, setup } {
@@ -1505,6 +1518,8 @@ priv fn scene_motion_with_data(mut m: Motion, mut setup: isocast.proto.Setup, d:
         let safe = isocast.proto.text(setup.cover, "scene", "")
         let need_cover = !m.cover_valid || m.cover_version != d.version || m.cover_scene != safe || m.cover_file_ver != file_ver
         let cover_setup = m.cover_setup.take()
+        let cover_trees = std.mem.replace(mut m.cover_trees, [])
+        let next_rev = m.tree_rev.saturating_add(1)
         let keep_warn = m.warned_version == d.version
         let warned_scene = if keep_warn { m.warned_scene.clone() } else { "" }
         let warned_version = if keep_warn { m.warned_version } else { 0 }
@@ -1513,11 +1528,12 @@ priv fn scene_motion_with_data(mut m: Motion, mut setup: isocast.proto.Setup, d:
             epoch: d.epoch,
             warned_scene, warned_version, last_warning,
             cover_version: d.version, cover_file_ver: file_ver, cover_scene: safe.clone(), cover_valid: true,
-            cover_setup,
+            cover_setup, cover_trees, tree_rev: next_rev,
         }
         if need_cover {
-            let (solved, ok, reason) = solve_cover_setup_files(setup, file_texts)
+            let (solved, trees, ok, reason) = solve_cover_setup_trees(setup, file_texts)
             m.cover_setup = .Some(solved)
+            m.cover_trees = if ok { trees } else { [] }
             if !ok && !reason.is_empty() && !safe.is_empty() {
                 report_layout_rejection(mut m, safe, d.version, reason)
             }
@@ -1526,6 +1542,7 @@ priv fn scene_motion_with_data(mut m: Motion, mut setup: isocast.proto.Setup, d:
     }
     m.cover_valid = false
     m.cover_setup = .None
+    m.cover_trees.clear()
     if d.scene >= setup.scenes.len() {
         settle(m, d, mut setup)
         free_text(mut m)
@@ -1552,6 +1569,9 @@ priv fn scene_motion_with_data(mut m: Motion, mut setup: isocast.proto.Setup, d:
             m.epoch = d.epoch
             m.active = false
             m.items.clear()
+            m.tree.clear()
+            m.tree_ok = false
+            m.tree_rev = m.tree_rev.saturating_add(1)
             setup.scenes[d.scene].items = []
             return
         }
@@ -1562,6 +1582,7 @@ priv fn scene_motion_with_data(mut m: Motion, mut setup: isocast.proto.Setup, d:
         let next_m = Motion {
             scene: target_scene.clone(), version: d.version,
             revision: d.data_version, file_ver, epoch: d.epoch, started: due,
+            tree_rev: m.tree_rev.saturating_add(1),
             failed_scene: if keep_fail { m.failed_scene.clone() } else { "" },
             failed_version: if keep_fail { m.failed_version } else { 0 },
             failed_revision: if keep_fail { m.failed_revision } else { 0 },
@@ -1591,6 +1612,7 @@ priv fn scene_motion_with_data(mut m: Motion, mut setup: isocast.proto.Setup, d:
                 track_item(mut m, before, moving, d, row, item)
             }
             if moving { apply_move_stagger(mut m, d) }
+            m.tree = build_flat_tree(raw_scene, target_scene, scene.items.view_of())
             setup.scenes[d.scene].items = scene.items.clone()
         }
     }
