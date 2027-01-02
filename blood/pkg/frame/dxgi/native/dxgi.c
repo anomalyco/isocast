@@ -2,6 +2,7 @@
 #define COBJMACROS
 #include <initguid.h>
 #include "blood_dxgi.h"
+#include <stdatomic.h>
 #include <string.h>
 
 typedef struct {
@@ -28,12 +29,78 @@ static uint64_t last_adapter;
 static char last_adapter_name[256];
 static int32_t last_adapter_warp;
 static int32_t last_adapter_opened;
+/* Lock order: replace_lock -> submit -> registry -> info_lock. */
+static SRWLOCK replace_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE retired_cv = CONDITION_VARIABLE_INIT;
 static unsigned pins;
+static uint64_t generation = 1;
+static uint64_t pinned_adapter;
+static _Atomic int32_t removed_hr;
+static _Atomic int32_t retiring;
+static _Atomic int32_t quarantined_pins;
+static uint32_t test_hold_pins;
 static int native_planar_cache[2]; /* 0 = unknown, 1 = no, 2 = yes (NV12, P010) */
 static HANDLE exports[BLOOD_DXGI_MAX_BANKS * BLOOD_DXGI_MAX_SLOTS];
 
 void blood_dxgi_lock_context(void) { AcquireSRWLockExclusive(&submit); }
 void blood_dxgi_unlock_context(void) { ReleaseSRWLockExclusive(&submit); }
+
+static int32_t latch_removed(HRESULT hr) {
+    if (SUCCEEDED(hr)) return 0;
+    int32_t expected = 0;
+    if (atomic_compare_exchange_strong_explicit(&removed_hr, &expected, (int32_t)hr,
+                                                memory_order_acq_rel, memory_order_acquire)) {
+        return (int32_t)hr;
+    }
+    return expected;
+}
+
+/* Caller holds registry (shared or exclusive). */
+static int32_t removed_locked(void) {
+    int32_t hr = atomic_load_explicit(&removed_hr, memory_order_acquire);
+    if (hr) return hr;
+    if (device) {
+        HRESULT r = ID3D11Device_GetDeviceRemovedReason(device);
+        if (FAILED(r)) return latch_removed(r);
+    }
+    return 0;
+}
+
+static BOOL admission_closed_locked(void) {
+    return atomic_load_explicit(&retiring, memory_order_acquire) != 0 || removed_locked() != 0;
+}
+
+int32_t blood_dxgi_removed_reason(void) {
+    int32_t hr = atomic_load_explicit(&removed_hr, memory_order_acquire);
+    if (hr) return hr;
+    /* Contention (e.g. a cold open) is not evidence of removal, and trying
+     * avoids blocking callers that already hold other locks. */
+    if (!TryAcquireSRWLockShared(&registry)) return 0;
+    int32_t out = removed_locked();
+    ReleaseSRWLockShared(&registry);
+    return out;
+}
+
+int32_t blood_dxgi_device_removed(ID3D11Device *d) {
+    int32_t hr = atomic_load_explicit(&removed_hr, memory_order_acquire);
+    if (hr) return hr;
+    if (d) {
+        HRESULT r = ID3D11Device_GetDeviceRemovedReason(d);
+        if (FAILED(r)) return latch_removed(r);
+    }
+    return 0;
+}
+
+int32_t blood_dxgi_is_retiring(void) {
+    return atomic_load_explicit(&retiring, memory_order_acquire) != 0 ? 1 : 0;
+}
+
+void blood_dxgi_quarantine_pin(void) {
+    AcquireSRWLockExclusive(&registry);
+    atomic_fetch_add_explicit(&quarantined_pins, 1, memory_order_acq_rel);
+    WakeAllConditionVariable(&retired_cv);
+    ReleaseSRWLockExclusive(&registry);
+}
 
 static uint64_t pack_luid(LUID id) {
     return ((uint64_t)(uint32_t)id.HighPart << 32) | id.LowPart;
@@ -69,12 +136,8 @@ static void drop_device(void) {
     ReleaseSRWLockExclusive(&info_lock);
 }
 
-static int pin(uint64_t requested) {
-    if (pins) {
-        if (requested && requested != adapter) return BLOOD_DXGI_ADAPTER;
-        ++pins;
-        return 0;
-    }
+static int open_device_locked(uint64_t requested) {
+    if (!requested && generation > 1 && pinned_adapter) requested = pinned_adapter;
     IDXGIFactory1 *factory = NULL;
     if (SUCCEEDED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory))) {
         IDXGIAdapter1 *a;
@@ -116,6 +179,7 @@ static int pin(uint64_t requested) {
         return BLOOD_DXGI_ADAPTER;
     }
     pins = 1;
+    if (!pinned_adapter) pinned_adapter = adapter;
     AcquireSRWLockExclusive(&info_lock);
     last_adapter = adapter;
     last_adapter_opened = 1;
@@ -128,8 +192,195 @@ static int pin(uint64_t requested) {
     return 0;
 }
 
+static int pin(uint64_t requested) {
+    if (admission_closed_locked()) return BLOOD_DXGI_REMOVED;
+    if (pins) {
+        if (requested && requested != adapter) return BLOOD_DXGI_ADAPTER;
+        ++pins;
+        return 0;
+    }
+    return open_device_locked(requested);
+}
+
 static void unpin(void) {
-    if (--pins == 0) drop_device();
+    if (pins && --pins == 0) {
+        drop_device();
+        WakeAllConditionVariable(&retired_cv);
+    }
+}
+
+static uint32_t count_exports_locked(void) {
+    uint32_t n = 0;
+    for (size_t i = 0; i < ARRAYSIZE(exports); ++i) {
+        if (exports[i]) ++n;
+    }
+    return n;
+}
+
+static void fill_status_locked(BloodDxgiStatus *out, uint32_t replaced) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->generation = generation;
+    out->luid = adapter ? adapter : (pinned_adapter ? pinned_adapter : last_adapter);
+    out->removed_hr = atomic_load_explicit(&removed_hr, memory_order_acquire);
+    out->retiring = atomic_load_explicit(&retiring, memory_order_acquire) != 0 ? 1u : 0u;
+    out->replaced = replaced;
+    out->pins = pins;
+    uint32_t bc = 0;
+    for (unsigned i = 0; i < BLOOD_DXGI_MAX_BANKS; ++i) {
+        if (banks[i].count) {
+            if (bc < 8) out->first_banks[bc] = banks[i].name;
+            ++bc;
+        }
+    }
+    out->bank_count = bc;
+    out->export_count = count_exports_locked();
+    out->test_hold = test_hold_pins;
+    uint32_t accounted = bc + test_hold_pins;
+    out->external_pins = pins > accounted ? pins - accounted : 0u;
+    int32_t q = atomic_load_explicit(&quarantined_pins, memory_order_acquire);
+    out->quarantined = q > 0 ? (uint32_t)q : 0u;
+}
+
+void blood_dxgi_status(BloodDxgiStatus *out) {
+    if (!out) return;
+    AcquireSRWLockShared(&registry);
+    (void)removed_locked();
+    fill_status_locked(out, 0);
+    ReleaseSRWLockShared(&registry);
+}
+
+/* Caller holds replace_lock, submit and registry with retiring == 1 and a
+ * freshly opened candidate device. Releases registry while sleeping so
+ * read-only status queries do not block; retiring == 1 keeps admission closed. */
+static int verify_fresh_fence_locked(ULONGLONG deadline) {
+    D3D11_QUERY_DESC qd = { D3D11_QUERY_EVENT, 0 };
+    ID3D11Query *q = NULL;
+    if (FAILED(ID3D11Device_CreateQuery(device, &qd, &q)) || !q) return BLOOD_DXGI_ALLOC;
+    ID3D11DeviceContext_End(context, (ID3D11Asynchronous *)q);
+    ID3D11DeviceContext_Flush(context);
+    BOOL done = FALSE;
+    int rc = BLOOD_DXGI_TIMEOUT;
+    for (;;) {
+        if (FAILED(ID3D11Device_GetDeviceRemovedReason(device))) { rc = BLOOD_DXGI_REMOVED; break; }
+        HRESULT hr = ID3D11DeviceContext_GetData(context, (ID3D11Asynchronous *)q, &done, sizeof(done), 0);
+        if (FAILED(hr)) { rc = BLOOD_DXGI_REMOVED; break; }
+        if (hr == S_OK && done) {
+            rc = SUCCEEDED(ID3D11Device_GetDeviceRemovedReason(device)) ? 0 : BLOOD_DXGI_REMOVED;
+            break;
+        }
+        if (GetTickCount64() >= deadline) break;
+        ReleaseSRWLockExclusive(&registry);
+        Sleep(1);
+        AcquireSRWLockExclusive(&registry);
+    }
+    ID3D11Query_Release(q);
+    return rc;
+}
+
+int32_t blood_dxgi_replace_idle(uint32_t timeout_ms, BloodDxgiStatus *out) {
+    AcquireSRWLockExclusive(&replace_lock);
+    AcquireSRWLockExclusive(&registry);
+    if (!admission_closed_locked()) {
+        fill_status_locked(out, 0);
+        ReleaseSRWLockExclusive(&registry);
+        ReleaseSRWLockExclusive(&replace_lock);
+        return 0;
+    }
+    atomic_store_explicit(&retiring, 1, memory_order_release);
+    ULONGLONG deadline = GetTickCount64() + timeout_ms;
+    while ((pins > 0 || count_exports_locked() > 0) &&
+           atomic_load_explicit(&quarantined_pins, memory_order_acquire) == 0) {
+        ULONGLONG now = GetTickCount64();
+        if (now >= deadline) break;
+        DWORD wait = (DWORD)(deadline - now);
+        if (wait > 50) wait = 50;
+        SleepConditionVariableSRW(&retired_cv, &registry, wait, 0);
+    }
+    if (pins > 0 || count_exports_locked() > 0 ||
+        atomic_load_explicit(&quarantined_pins, memory_order_acquire) > 0) {
+        fill_status_locked(out, 0);
+        ReleaseSRWLockExclusive(&registry);
+        ReleaseSRWLockExclusive(&replace_lock);
+        return BLOOD_DXGI_IN_USE;
+    }
+    ReleaseSRWLockExclusive(&registry);
+
+    /* Respect lock order replace_lock -> submit -> registry while qualifying. */
+    blood_dxgi_lock_context();
+    AcquireSRWLockExclusive(&registry);
+    if (!admission_closed_locked()) {
+        fill_status_locked(out, 0);
+        ReleaseSRWLockExclusive(&registry);
+        blood_dxgi_unlock_context();
+        ReleaseSRWLockExclusive(&replace_lock);
+        return 0;
+    }
+    if (pins > 0 || count_exports_locked() > 0 ||
+        atomic_load_explicit(&quarantined_pins, memory_order_acquire) > 0) {
+        fill_status_locked(out, 0);
+        ReleaseSRWLockExclusive(&registry);
+        blood_dxgi_unlock_context();
+        ReleaseSRWLockExclusive(&replace_lock);
+        return BLOOD_DXGI_IN_USE;
+    }
+    if (device) drop_device();
+    uint64_t want = pinned_adapter ? pinned_adapter : last_adapter;
+    int rc = open_device_locked(want);
+    if (!rc) {
+        rc = verify_fresh_fence_locked(deadline);
+        if (rc) {
+            pins = 0;
+            drop_device();
+        }
+    }
+    if (!rc) {
+        uint64_t new_luid = adapter;
+        ++generation;
+        atomic_store_explicit(&removed_hr, 0, memory_order_release);
+        atomic_store_explicit(&retiring, 0, memory_order_release);
+        /* Release the temporary qualification pin so pins == 0 <=> device == NULL. */
+        unpin();
+        fill_status_locked(out, 1);
+        if (out) out->luid = new_luid;
+    } else {
+        fill_status_locked(out, 0);
+    }
+    ReleaseSRWLockExclusive(&registry);
+    blood_dxgi_unlock_context();
+    ReleaseSRWLockExclusive(&replace_lock);
+    return rc;
+}
+
+int32_t blood_dxgi_test_inject(uint32_t op) {
+    AcquireSRWLockExclusive(&registry);
+    int32_t rc = 0;
+    if (op == 0) {
+        while (test_hold_pins > 0) {
+            --test_hold_pins;
+            unpin();
+        }
+    } else if (op == 1) {
+        (void)latch_removed(DXGI_ERROR_DEVICE_REMOVED);
+    } else if (op == 2 || op == 3) {
+        if (!pins && !admission_closed_locked()) {
+            rc = open_device_locked(pinned_adapter ? pinned_adapter : 0);
+        } else if (pins && !atomic_load_explicit(&retiring, memory_order_acquire)) {
+            ++pins;
+        } else {
+            rc = BLOOD_DXGI_REMOVED;
+        }
+        if (!rc) {
+            if (op == 2) ++test_hold_pins;
+            else atomic_fetch_add_explicit(&quarantined_pins, 1, memory_order_acq_rel);
+            (void)latch_removed(DXGI_ERROR_DEVICE_REMOVED);
+            WakeAllConditionVariable(&retired_cv);
+        }
+    } else {
+        rc = BLOOD_DXGI_INVALID;
+    }
+    ReleaseSRWLockExclusive(&registry);
+    return rc;
 }
 
 int32_t blood_dxgi_acquire(uint64_t luid, ID3D11Device **d, ID3D11DeviceContext **c) {
@@ -267,7 +518,7 @@ int32_t blood_dxgi_native_format(uint32_t format) {
                 rc = SUCCEEDED(hr);
                 ID3D11Texture2D_Release(tex);
             }
-            if (slot >= 0 && hr != E_OUTOFMEMORY) native_planar_cache[slot] = rc ? 2 : 1;
+            if (slot >= 0 && hr != E_OUTOFMEMORY && !removed_locked()) native_planar_cache[slot] = rc ? 2 : 1;
         }
         unpin();
     }
@@ -436,15 +687,21 @@ static int bind_texture(uint64_t t, ID3D11Texture2D *tex) {
 int32_t blood_dxgi_bind_external(uint64_t t, ID3D11Texture2D *tex) {
     if (!tex) return BLOOD_DXGI_INVALID;
     AcquireSRWLockExclusive(&registry);
-    int rc = device ? bind_texture(t, tex) : BLOOD_DXGI_ADAPTER;
+    int rc = admission_closed_locked() ? BLOOD_DXGI_REMOVED
+           : (device ? bind_texture(t, tex) : BLOOD_DXGI_ADAPTER);
     ReleaseSRWLockExclusive(&registry);
     return rc;
 }
 
 int32_t blood_dxgi_alias_external(uint64_t dst, uint64_t src) {
     AcquireSRWLockExclusive(&registry);
-    Slot *s = lookup(src);
-    int rc = s ? bind(dst, s->surface) : BLOOD_DXGI_STALE;
+    int rc;
+    if (admission_closed_locked()) {
+        rc = BLOOD_DXGI_REMOVED;
+    } else {
+        Slot *s = lookup(src);
+        rc = s ? bind(dst, s->surface) : BLOOD_DXGI_STALE;
+    }
     ReleaseSRWLockExclusive(&registry);
     return rc;
 }
@@ -482,6 +739,10 @@ int32_t blood_dxgi_create_shared_handle(uint64_t t, uint64_t *out) {
     if (!out) return BLOOD_DXGI_INVALID;
     *out = 0;
     AcquireSRWLockExclusive(&registry);
+    if (admission_closed_locked()) {
+        ReleaseSRWLockExclusive(&registry);
+        return BLOOD_DXGI_REMOVED;
+    }
     Slot *s = lookup(t);
     int rc = !s ? BLOOD_DXGI_STALE : BLOOD_DXGI_UNSUPPORTED;
     IDXGIResource1 *r = NULL;
@@ -509,6 +770,7 @@ int32_t blood_dxgi_close_shared_handle(uint64_t h) {
         if ((uintptr_t)exports[i] == h) {
             rc = CloseHandle(exports[i]) ? 0 : BLOOD_DXGI_INVALID;
             exports[i] = NULL;
+            WakeAllConditionVariable(&retired_cv);
             break;
         }
     }
@@ -539,6 +801,7 @@ int32_t blood_dxgi_import_shared_handle(uint64_t t, uint64_t h) {
 }
 
 static int sync_key(uint64_t t, uint64_t key, BOOL acquire, UINT timeout) {
+    if (blood_dxgi_removed_reason() != 0) return BLOOD_DXGI_REMOVED;
     BloodDxgiSurface s;
     int rc = blood_dxgi_copy_surface(t, &s);
     if (rc) return rc;
@@ -584,6 +847,7 @@ int32_t blood_dxgi_plane_info(uint64_t t, uint32_t p, uint32_t *w, uint32_t *h, 
 
 static int transfer(uint64_t t, UINT p, uint8_t *dst, const uint8_t *src, size_t len,
                     UINT stride, UINT *pitch, UINT *height) {
+    if (removed_locked() != 0) return BLOOD_DXGI_REMOVED;
     Slot *slot = lookup(t);
     UINT w;
     int rc = layout(slot, p, &w, height, pitch);

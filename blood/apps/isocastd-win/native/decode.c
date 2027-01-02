@@ -967,6 +967,32 @@ static BOOL CALLBACK probe_aac_once(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     return TRUE;
 }
 
+void iso_decode_release_idle(void) {
+    for (unsigned i = 0; i < STREAMS; ++i) {
+        Channel *c = &channels[i];
+        Frame retired[DEPTH + 1];
+        uint8_t *pending[QUEUE];
+        lock(c);
+        c->enabled = false;
+        ++c->generation;
+        unsigned n = c->count;
+        for (unsigned k = 0; k < n; ++k) pending[k] = c->queue[(c->head + k) % QUEUE].data;
+        c->count = c->head = c->bytes = 0;
+        memcpy(retired, c->frames, sizeof c->frames);
+        retired[DEPTH] = c->shown;
+        c->shown = (Frame){0};
+        memset(c->frames, 0, sizeof c->frames);
+        wake(c);
+        unlock(c);
+        for (unsigned k = 0; k < n; ++k) free(pending[k]);
+        for (unsigned k = 0; k <= DEPTH; ++k) release_frame(retired[k]);
+    }
+    AcquireSRWLockExclusive(&leases);
+    (void)blood_dxgi_free_bank(BANK);
+    memset(bound, 0, sizeof bound);
+    ReleaseSRWLockExclusive(&leases);
+}
+
 uint64_t iso_decode(uint32_t op, uint32_t stream, int64_t stamp, const uint8_t *data,
                     size_t n, uint64_t token) {
     bool has_rx = (op & 0x100u) != 0u;

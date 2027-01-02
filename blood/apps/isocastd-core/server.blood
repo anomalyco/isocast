@@ -499,6 +499,7 @@ priv fn inbox(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>, b:
         }
     }
     sync_server_parity(mut s, b)
+    sync_manifest_busy(mut s, b)
     drain_notices(mut s, b)?
     pump_replay_saves(mut s)
 }
@@ -511,14 +512,9 @@ priv fn queue_manifest(mut s: Server, b: Bridge) {
     let .Some(session) = s.ctl.session else { return }
     let m = session.manifest
     let .Some(json) = isocast.proto.encode_manifest_bounded(m) else { return }
-    let item = ManifestUpdate { path: isocast.proto.manifest_path(m), json }
-    let wake = b.manifest.with { mut slot =>
-        let empty = slot.is_none()
-        slot = .Some(item.clone())
-        empty
-    }
-    if wake && b.disk.try_send(.Persist).is_err() {
-        b.manifest.with { mut slot => slot = .None }
+    let item = ManifestUpdate { run: session.number, session: m.session.clone(), take: m.take_index, path: isocast.proto.manifest_path(m), json }
+    if queue_manifest_update(b, item) && b.disk.try_send(.Persist).is_err() {
+        cancel_queued_manifest(b, session.number, m.take_index)
         s.dirty = true
     }
 }
@@ -616,6 +612,7 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
         provide { MutePublishHost(b.mutes) } {
         while !b.done.load(.Acquire) {
             let result = try {
+                sync_manifest_busy(mut s, b)
                 poll(mut s, mut io, mut remote, links, snaps, b.mutes)?
                 publish_mutes_to(b.mutes, mut s)
                 offer_chat(s.room, b.paint, mut next_paint)
@@ -645,6 +642,7 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
                 if published != s.demand.version || roots_rev != s.demand.roots_rev || (need_srt && !srt_open) {
                     if need_srt {
                         if !sync_listener(mut s, mut io) {
+                            seal_session_manifests(mut s, b, false)
                             message(mut s, failure("sources.srt.url: cannot switch listener", false))?
                             b.halt.store(true, .Release)
                             continue
@@ -710,6 +708,7 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
         clock.join_ok()
         disk.join_ok()
     }
+    clear_manifest_busy(mut s)
     inbox(mut s, mut io, mut slots, b)?
     if error.is_some() || s.exit || s.ctl.shutdown_requested { flush_showing(mut s) }
     else { undrawn(mut s, false) }

@@ -337,6 +337,12 @@ struct Encoder {
         const ULONGLONG deadline = GetTickCount64() + timeout_ms;
         for (unsigned i = 0; i < SLOTS_COUNT; ++i) {
             while (slots[i].copying) {
+                if (device && FAILED(device->GetDeviceRemovedReason())) {
+                    (void)blood_dxgi_device_removed(device);
+                    snprintf(error, sizeof(error), "D3D11 device removed during NVENC GPU input copy");
+                    last_status = INTERNAL_ERROR;
+                    return INTERNAL_ERROR;
+                }
                 int result = copy_ready(slots[i]);
                 if (result != AGAIN) {
                     if (result) return result;
@@ -842,8 +848,20 @@ struct Encoder {
         return 0;
     }
 
-    int close() {
-        if (count || (submitted && !flushed)) {
+    bool has_outstanding_work() const {
+        if (count || need_more || flushing) return true;
+        for (unsigned i = 0; i < SLOTS_COUNT; ++i) {
+            if (slots[i].copying || slots[i].input.mapped || slots[i].locked) return true;
+        }
+        return false;
+    }
+
+    int close(bool device_removed = false) {
+        // On a natively removed D3D11 device, EOS can never complete. With no
+        // B-frames, no lookahead and zeroReorderDelay=1, a session with zero
+        // outstanding work has already completed, unlocked and unmapped every
+        // frame; attempt release() and still quarantine if any NVENC call fails.
+        if (count || (submitted && !flushed && !(device_removed && !has_outstanding_work()))) {
             snprintf(error, sizeof(error),
                      "encoder still owns GPU inputs or has not completed its flush");
             return INTERNAL_ERROR;
@@ -998,13 +1016,27 @@ int pump(Session *s, uint32_t wait_ms, bool discard) {
         uint32_t kind = 0;
         HANDLE ev = s->enc->wait_event(&kind);
         if (ev) {
+            if (s->enc->device && FAILED(s->enc->device->GetDeviceRemovedReason())) {
+                (void)blood_dxgi_device_removed(s->enc->device);
+                mark_fault(s, INTERNAL_ERROR);
+                return RC_FAULT;
+            }
             DWORD timeout = 0;
             if (first && wait_ms > 0) {
                 ULONGLONG now = GetTickCount64();
                 timeout = now < deadline ? static_cast<DWORD>(deadline - now) : 0;
+                if (timeout > 20) timeout = 20;
             }
             DWORD wr = WaitForSingleObject(ev, timeout);
-            if (wr == WAIT_TIMEOUT) return RC_OK;
+            if (wr == WAIT_TIMEOUT) {
+                if (s->enc->device && FAILED(s->enc->device->GetDeviceRemovedReason())) {
+                    (void)blood_dxgi_device_removed(s->enc->device);
+                    mark_fault(s, INTERNAL_ERROR);
+                    return RC_FAULT;
+                }
+                if (first && wait_ms > 0 && GetTickCount64() < deadline) continue;
+                return RC_OK;
+            }
             if (wr != WAIT_OBJECT_0) {
                 mark_fault(s, INTERNAL_ERROR);
                 return RC_FAULT;
@@ -1094,18 +1126,29 @@ bool finish_eos(Encoder *enc, uint32_t timeout_ms) {
     if (!enc->submitted || enc->flushed) return true;
     const ULONGLONG deadline = GetTickCount64() + timeout_ms;
     while (!enc->flushing) {
+        if (enc->device && FAILED(enc->device->GetDeviceRemovedReason())) {
+            (void)blood_dxgi_device_removed(enc->device);
+            return false;
+        }
         int rc = enc->send_eos();
         if (rc == 0) break;
         if (rc != AGAIN || GetTickCount64() >= deadline) return false;
         Sleep(BUSY_RETRY_MS);
     }
     while (!enc->flushed) {
+        if (enc->device && FAILED(enc->device->GetDeviceRemovedReason())) {
+            (void)blood_dxgi_device_removed(enc->device);
+            return false;
+        }
         uint32_t kind = 0;
         HANDLE ev = enc->wait_event(&kind);
         if (!ev || kind != 2) return false;
         ULONGLONG now = GetTickCount64();
         DWORD rem = now < deadline ? static_cast<DWORD>(deadline - now) : 0;
-        if (WaitForSingleObject(ev, rem) != WAIT_OBJECT_0) return false;
+        DWORD slice = rem > 20 ? 20 : rem;
+        DWORD wr = WaitForSingleObject(ev, slice);
+        if (wr == WAIT_TIMEOUT && GetTickCount64() < deadline) continue;
+        if (wr != WAIT_OBJECT_0) return false;
         if (enc->event_ready(2) != 0) return false;
     }
     return true;
@@ -1121,10 +1164,14 @@ uint32_t remaining_ms(ULONGLONG deadline) {
 bool teardown_encoder(Session *s) {
     if (!s->enc) return true;
     Encoder *enc = s->enc;
-    if (!s->fault) {
-        // Aborted sessions get a short bounded drain so responsive sessions
-        // release their NVENC slot instead of being quarantined until exit.
-        const uint32_t budget = s->aborted ? ABORT_WAIT_MS : FINISH_WAIT_MS;
+    const bool native_removed = enc->device && FAILED(enc->device->GetDeviceRemovedReason());
+    if (native_removed) (void)blood_dxgi_device_removed(enc->device);
+    const bool dxgi_removed = native_removed || blood_dxgi_removed_reason() != 0;
+    if (!native_removed && !s->fault) {
+        // Aborted or logically removed sessions get a short bounded drain so
+        // responsive sessions release their NVENC slot instead of quarantining.
+        // A natively removed D3D11 device is never waited on.
+        const uint32_t budget = (s->aborted || dxgi_removed) ? ABORT_WAIT_MS : FINISH_WAIT_MS;
         const ULONGLONG deadline = GetTickCount64() + budget;
         if (enc->need_more && enc->count > 0) {
             // Send EOS first if the driver ever requested more input.
@@ -1136,14 +1183,13 @@ bool teardown_encoder(Session *s) {
         }
         drain_inflight(s, remaining_ms(deadline), true);
         if (!s->fault && enc->count == 0) finish_eos(enc, remaining_ms(deadline));
-    } else if (s->aborted && enc->count == 0 && enc->device &&
-               SUCCEEDED(enc->device->GetDeviceRemovedReason())) {
+    } else if (!native_removed && s->aborted && enc->count == 0 && enc->device) {
         const ULONGLONG deadline = GetTickCount64() + ABORT_WAIT_MS;
         if (enc->wait_copy(remaining_ms(deadline)) == 0) {
             finish_eos(enc, remaining_ms(deadline));
         }
     }
-    if (enc->close() == 0) {
+    if (enc->close(native_removed) == 0) {
         free(enc);
         s->enc = nullptr;
         return true;
@@ -1274,8 +1320,9 @@ uint32_t blood_nvencwin_probe(AdapterInfo *out_info, uint8_t *name, size_t name_
         if (destroyed) {
             FreeLibrary(lib);
             blood_dxgi_release();
-        } else if (transient) {
-            *transient = 1;
+        } else {
+            blood_dxgi_quarantine_pin();
+            if (transient) *transient = 1;
         }
         return 0;
     }
@@ -1342,6 +1389,7 @@ uint32_t blood_nvencwin_probe(AdapterInfo *out_info, uint8_t *name, size_t name_
         blood_dxgi_release();
     } else {
         // Keep library, DXGI pin and g_sessions count if destroy failed.
+        blood_dxgi_quarantine_pin();
         if (transient) *transient = 1;
     }
     if (max_w) *max_w = wmax;
@@ -1418,6 +1466,7 @@ int32_t blood_nvencwin_open(const Settings *cfg, uint64_t *id, int32_t *status_o
             free(enc);
             blood_dxgi_release();
         } else {
+            blood_dxgi_quarantine_pin();
             retained = true;
         }
         free(s);
@@ -1458,6 +1507,13 @@ int32_t blood_nvencwin_submit(uint64_t id, uint64_t bits, int64_t pts, int64_t d
     Session *s = lookup(id);
     if (!s) { ReleaseSRWLockExclusive(&g_guard); return RC_STALE; }
     if (s->fault || s->aborted || !s->enc) { ReleaseSRWLockExclusive(&g_guard); return RC_FAULT; }
+    if (int32_t rhr = blood_dxgi_device_removed(s->enc->device)) {
+        s->aborted = true;
+        s->status = rhr;
+        if (s->enc->device && FAILED(s->enc->device->GetDeviceRemovedReason())) s->fault = true;
+        ReleaseSRWLockExclusive(&g_guard);
+        return RC_FAULT;
+    }
     if (s->started && epoch < s->epoch) { ReleaseSRWLockExclusive(&g_guard); return RC_EPOCH; }
 
     // Privacy cut: latch the new epoch and forced-IDR fence immediately so a
@@ -1497,7 +1553,7 @@ int32_t blood_nvencwin_submit(uint64_t id, uint64_t bits, int64_t pts, int64_t d
     if (s->eos_sent) {
         ID3D11Device *dev = s->enc->device;
         if (!teardown_encoder(s)) {
-            s->pinned = false;
+            if (s->pinned) { blood_dxgi_quarantine_pin(); s->pinned = false; }
             mark_fault(s, INTERNAL_ERROR);
             ReleaseSRWLockExclusive(&g_guard);
             return RC_FAULT;
@@ -1506,7 +1562,7 @@ int32_t blood_nvencwin_submit(uint64_t id, uint64_t bits, int64_t pts, int64_t d
         bool disabled = false;
         if (!next || next->open(dev, s->cfg, &disabled) != 0) {
             if (next && next->release() == 0) free(next);
-            else if (next) s->pinned = false;
+            else if (next && s->pinned) { blood_dxgi_quarantine_pin(); s->pinned = false; }
             mark_fault(s, INTERNAL_ERROR);
             ReleaseSRWLockExclusive(&g_guard);
             return RC_FAULT;
@@ -1622,7 +1678,8 @@ bool blood_nvencwin_wait(uint64_t id, uint32_t ms) {
     Session *s = lookup(id);
     bool ready = false;
     if (s) {
-        if (s->d_count == 0 && s->enc && s->enc->count > 0 && !s->fault) {
+        if (s->d_count == 0 && s->enc && s->enc->count > 0 && !s->fault &&
+            !blood_dxgi_device_removed(s->enc->device)) {
             pump(s, ms, false);
         }
         ready = s->d_count > 0;
@@ -1672,6 +1729,13 @@ int32_t blood_nvencwin_control(uint64_t id, uint32_t op, uint32_t value) {
         (void)value;
         rc = RC_OK;
     } else if (op == 3) {
+        if (int32_t rhr = blood_dxgi_device_removed(s->enc->device)) {
+            s->aborted = true;
+            s->status = rhr;
+            if (s->enc->device && FAILED(s->enc->device->GetDeviceRemovedReason())) s->fault = true;
+            ReleaseSRWLockExclusive(&g_guard);
+            return RC_FAULT;
+        }
         // Warm-up, arm, split and pause flush without ending the session.
         // With no B-frames, no lookahead and zeroReorderDelay=1, every
         // submitted picture completes without EOS.
@@ -1767,9 +1831,11 @@ void blood_nvencwin_close(uint64_t id) {
     bool clean = teardown_encoder(s);
     clear_queue(s);
     bool unpin = clean && s->pinned;
+    bool quarantine = !clean && s->pinned;
     free(s);
     ReleaseSRWLockExclusive(&g_guard);
     if (unpin) blood_dxgi_release();
+    else if (quarantine) blood_dxgi_quarantine_pin();
 }
 
 } // extern "C"

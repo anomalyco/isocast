@@ -2054,6 +2054,7 @@ priv struct PendingManifest {
 priv struct PendingManifests {
     items: Vec<PendingManifest> = [],
     deferred_stops: Vec<DeferredStop> = [],
+    busy: Vec<ManifestKey> = [],
     retry_at: u64 = 0,
     backoff_ms: u64 = FINAL_MANIFEST_RETRY_MS,
     cursor: u64 = 0,
@@ -2135,7 +2136,8 @@ priv fn save_final_manifest(mut s: Server, m: isocast.proto.Manifest) -> bool ne
         flush_ready_deferred_stops(mut s)
         return false
     }
-    if write_final_manifest_at(s, m.session, path, json) {
+    let busy = manifest_is_busy(s.pending_manifests, m.session, m.take_index)
+    if !busy && write_final_manifest_at(s, m.session, path, json) {
         let released: Vec<isocast.control.WatchEvent> = []
         if (s.pending_manifests.items.find_index { row => row.path == path }) is .Some(i) {
             if s.pending_manifests.items[i].finished_event is .Some(ev) { released.push(ev.clone()) }
@@ -2151,7 +2153,7 @@ priv fn save_final_manifest(mut s: Server, m: isocast.proto.Manifest) -> bool ne
     // Persist the durable `.final` sidecar before exposing metadata_pending so
     // an abrupt kill or graceful shutdown while the primary is held preserves
     // the exact terminal outcome for startup recovery.
-    let sidecar_saved = write_final_sidecar_at(s, m.session, path, json)
+    let sidecar_saved = !busy && write_final_sidecar_at(s, m.session, path, json)
     remember_final_manifest(mut s.pending_manifests, path, json, m.session, m.take_index, Host.wall(), false, sidecar_saved)
     retain_pending_pin(mut s, m.session, path)
     flush_ready_deferred_stops(mut s)
@@ -2175,7 +2177,8 @@ priv fn retry_one_final_manifest(mut s: Server) needs { Host, std.sys.Fs, mediai
     let wrapped = false
     for step in 0..n {
         let idx = (start + step) % n
-        if s.pending_manifests.items[idx].abandoned { continue }
+        let cand = s.pending_manifests.items[idx]
+        if cand.abandoned || manifest_is_busy(s.pending_manifests, cand.session, cand.take) { continue }
         if start + step >= n { wrapped = true }
         chosen = idx
         break
@@ -2233,6 +2236,10 @@ priv fn retry_final_manifests(mut s: Server) needs { Host, std.sys.Fs, mediaio.S
     let released: Vec<isocast.control.WatchEvent> = []
     let saved_any = false
     for item in s.pending_manifests.items {
+        if manifest_is_busy(s.pending_manifests, item.session, item.take) {
+            kept.push(item.clone())
+            continue
+        }
         if item.json.is_empty() || item.json.len() > MAX_MANIFEST_BYTES || !pending_parent_available(s, item.session, item.path) {
             let dead = item.clone()
             dead.abandoned = true

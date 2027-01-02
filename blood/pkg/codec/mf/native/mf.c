@@ -234,6 +234,7 @@ uint32_t blood_mf_probe(void) {
     }
     uint32_t mask = 0;
     if (ok) {
+        bool healthy = !blood_dxgi_removed_reason() && !blood_dxgi_is_retiring();
         bool pinned = false;
         for (unsigned codec = AAC; codec <= AV1; ++codec) {
             for (int hw = codec != AAC; hw >= 0; --hw) {
@@ -257,8 +258,10 @@ uint32_t blood_mf_probe(void) {
             }
         }
         if (pinned) blood_dxgi_release();
-        probe_mask = mask;
-        InterlockedExchange(&probe_ready, 1);
+        if (healthy && !blood_dxgi_removed_reason() && !blood_dxgi_is_retiring()) {
+            probe_mask = mask;
+            InterlockedExchange(&probe_ready, 1);
+        }
     }
     ReleaseSRWLockExclusive(&probe_lock);
     return mask;
@@ -635,8 +638,18 @@ static void wait_step(HANDLE *timer, uint32_t us) {
  * Every caller holds guard exclusively; release it across each sleep so
  * packet readers do not stall (including while blood_mf_open waits on an
  * unpublished session with id == 0), then re-verify published sessions. */
+static bool gpu_lost(Session *s) {
+    if (!s->pinned) return false;
+    int32_t hr = blood_dxgi_removed_reason();
+    if (!hr) return false;
+    s->last_hr = (HRESULT)hr;
+    s->fault = true;
+    return true;
+}
+
 static int wait_credit(Session *s, uint64_t id, uint32_t timeout_ms) {
     if (!s->events) return 0;
+    if (gpu_lost(s)) return FAULT;
     if (pump(s)) return FAULT;
     if (s->credits) return 0;
     if (!timeout_ms) return BUSY;
@@ -644,6 +657,7 @@ static int wait_credit(Session *s, uint64_t id, uint32_t timeout_ms) {
     HANDLE timer = NULL;
     int rc = BUSY;
     while (!s->credits) {
+        if (gpu_lost(s)) { rc = FAULT; break; }
         uint64_t now = now_us();
         if (now >= deadline) break;
         uint64_t left = deadline - now;
@@ -652,7 +666,7 @@ static int wait_credit(Session *s, uint64_t id, uint32_t timeout_ms) {
         wait_step(&timer, step ? step : 1);
         AcquireSRWLockExclusive(&guard);
         if (id && session(id) != s) { rc = STALE; break; }
-        if (pump(s)) { rc = FAULT; break; }
+        if (gpu_lost(s) || pump(s)) { rc = FAULT; break; }
         if (s->credits) { rc = 0; break; }
     }
     if (timer) CloseHandle(timer);
@@ -866,7 +880,7 @@ int32_t blood_mf_open(const Settings *cfg, uint64_t *id) {
  * does not race COMMAND_FLUSH / ShutdownObject. Caller holds guard or owns
  * the unpublished session exclusively (packets[] uses packet_lock). */
 static void drain_discard(Session *s) {
-    if (!s->mft || !s->events || !s->streaming || !s->started || s->drained || s->fault) return;
+    if (!s->mft || !s->events || !s->streaming || !s->started || s->drained || s->fault || gpu_lost(s)) return;
     clear_queue(s);
     if (!s->draining) {
         if (FAILED(IMFTransform_ProcessMessage(s->mft, MFT_MESSAGE_NOTIFY_END_OF_STREAM, s->input)) ||
@@ -880,7 +894,7 @@ static void drain_discard(Session *s) {
     ULONGLONG end = GetTickCount64() + 2000;
     while (!s->drained) {
         clear_queue(s);
-        if (pump(s) || s->drained || GetTickCount64() > end) break;
+        if (gpu_lost(s) || pump(s) || s->drained || GetTickCount64() > end) break;
         Sleep(1);
     }
     clear_queue(s);
@@ -1065,7 +1079,7 @@ broken:
  * references or previously signalled asynchronous output events. */
 static int ready(Session *s, uint64_t id, uint64_t epoch) {
     if (epoch < s->epoch) return EPOCH;
-    if ((s->draining && !s->drained) || s->fault) return FAULT;
+    if ((s->draining && !s->drained) || s->fault || gpu_lost(s)) return FAULT;
     /* Warm-up and split are fences, not the end of the session. A drained
      * MFT cannot take another sample until it has been restarted. Keep
      * queued output unless a privacy cut invalidates the old epoch. */
@@ -1325,7 +1339,7 @@ int32_t blood_mf_video(uint64_t id, uint64_t bits, int64_t pts, int64_t duration
 }
 
 static int drain(Session *s) {
-    if (s->fault) return FAULT;
+    if (s->fault || gpu_lost(s)) return FAULT;
     if (s->drained) return 0;
     if (!s->started) { s->drained = s->draining = true; return 0; }
     if (!s->draining) {
@@ -1349,7 +1363,7 @@ static int drain(Session *s) {
     }
     ULONGLONG end = GetTickCount64() + 5000;
     while (!s->drained) {
-        if (pump(s)) return FAULT;
+        if (gpu_lost(s) || pump(s)) return FAULT;
         if (s->drained) break;
         if (s->count + 2 > DEPTH) return BUSY;
         if (GetTickCount64() > end) { s->last_hr = HRESULT_FROM_WIN32(WAIT_TIMEOUT); return FAULT; }

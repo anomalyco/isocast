@@ -234,6 +234,7 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
                 // published its first recoverable audio/video fragment.
                 if out.reply is .Immediate(reply) { s.starting = .Some((client, reply.clone())); s.starting_split = false }
                 s.low_space = false
+                s.recovery.gpu_lost = ""
                 note_rec_start(mut s)
                 s.progress_at = Host.wall()
                 s.cover_edges.clear()
@@ -343,7 +344,7 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
                     }
                 }
                 apply_cover_persist(mut s, mut delivery, c)
-                if c.on && s.demand.running && delivery.reply is .Immediate(text) && !text.is_empty() {
+                if c.on && s.demand.running && (s.upload.media_active || s.engine_retry_at == 0) && delivery.reply is .Immediate(text) && !text.is_empty() {
                     await_draw(mut s, client, text, "cover")
                 }
                 s.levels = [Level {}; 32]
@@ -800,17 +801,30 @@ priv fn message(mut s: Server, msg: Notice)
             let sig = isocast.control.Signal.EncoderIncident { session: m.session.clone(), take: m.take_index, incident: row }
             notify(mut s, sig)?
         },
-        .Finished { split, frames, rows, .. } => finished(mut s, split, frames, rows, "")?,
+        .GpuLost { bytes, len } => handle_gpu_lost(mut s, bytes, len)?,
+        .GpuReplaced { bytes, len } => handle_gpu_replaced(mut s, bytes, len),
+        .Finished { split, frames, rows, .. } => {
+            let lost = if !split { std.mem.replace(mut s.recovery.gpu_lost, "") } else { "" }
+            finished(mut s, split, frames, rows, lost)?
+            if !lost.is_empty() { s.idle_until = 0; s.demand.running = false }
+        },
         .Failed { bytes, len, disk } => {
-            let reason = scrub(s, std.text.from_utf8_slice(bytes[0..len]) ?? "")
+            let lost = std.mem.replace(mut s.recovery.gpu_lost, "")
+            let reason = if !lost.is_empty() { lost.clone() } else { scrub(s, std.text.from_utf8_slice(bytes[0..len]) ?? "") }
             let detail = if reason.is_empty() { "media pipeline failed; inspect the daemon log" } else { reason.clone() }
             let had_session = s.ctl.session.is_some()
             // A disk failure ends only the take. Keep the encoder graph and
             // packet return path alive while another output still owns them.
             if !disk {
+                if lost.is_empty() && !windows_gpu_loss_reason(s.cfg).is_empty() {
+                    s.calibration.self_test.cache.clear()
+                    cancel_self_test(mut s, "Not tested: GPU device was removed")
+                    diag_emit(mut s, "error", "gpu", detail, .Null)
+                }
                 stop_camera(mut s)
                 s.pinned = false
                 note_pipeline_failed(mut s)?
+                fail_pipeline_streams(mut s, detail)
                 s.demand.broadcast = false
                 s.demand.live = false
                 flush_showing(mut s)
@@ -830,7 +844,7 @@ priv fn message(mut s: Server, msg: Notice)
                 (s.recovery.last_frames, s.recovery.last_counts)
             } else { (0u64, [Counts {}; 18]) }
             finished(mut s, false, fail_frames, fail_rows, detail)?
-            if !disk { s.demand.running = false }
+            if !disk || !lost.is_empty() { s.demand.running = false }
         },
     }
 }
