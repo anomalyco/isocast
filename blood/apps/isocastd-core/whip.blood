@@ -1,21 +1,48 @@
 namespace isocastd_core
 
-// WHIP publishers own a signalling connection and share the three ICE/DTLS
+// WHIP publishers either own a local JSON-RPC signalling connection or were
+// created through the opt-in HTTPS WHIP listener. All share the three ICE/DTLS
 // slots with viewers. Each publisher retains at most one partial video unit.
 priv struct Ingress {
     binding: Binding, assembly: VideoAssembly,
     session: str, video: u64 = 0, audio: u64 = 0, bytes: u64 = 0,
     rejected: u64 = 0, frames: u64 = 0, last_media: u64 = 0,
+    http: bool = false, http_gen: u64 = 0, resource: str = "",
+    own_audio: bool = true,
+    v_init: bool = false, v_ssrc: u32 = 0, v_seq: u16 = 0,
+    a_init: bool = false, a_ssrc: u32 = 0, a_seq: u16 = 0,
+    seq_recv: u64 = 0, seq_lost: u64 = 0,
+    rate: IngestRate = IngestRate {},
+}
+
+priv fn whip_track_seq(mut init: bool, mut ssrc: u32, mut last: u16, p_ssrc: u32, p_seq: u16, mut recv: u64, mut lost: u64) {
+    recv = recv.saturating_add(1)
+    if !init || ssrc != p_ssrc {
+        init = true
+        ssrc = p_ssrc
+        last = p_seq
+        return
+    }
+    let delta = ((p_seq.to_u32() + 65536 - last.to_u32()) & 65535).to_u16()
+    if delta > 0 && delta < 32768 {
+        if delta > 1 { lost = lost.saturating_add((delta - 1).to_u64()) }
+        last = p_seq
+    }
 }
 
 priv fn whip_status(v: Viewer, rx: Ingress, now: u64) -> std.json.Value needs { Host } {
     let decoded = if rx.assembly.stream == 0 { 0u64 } else { Host.decode(6, rx.assembly.stream, 0, [], 0) }
+    let decoded_audio = if rx.assembly.stream == 0 { 0u64 } else { Host.decode(9, rx.assembly.stream, 0, [], 0) }
+    let ready = if rx.assembly.stream == 0 { 0u64 } else { Host.decode(10, rx.assembly.stream, 0, [], 0) }
     isocast.proto.object([("session", isocast.proto.string(rx.session)), ("source", isocast.proto.string(rx.binding.source_id)),
         ("connected", isocast.proto.value(v.ready && v.peer.is_some())),
         ("ice", isocast.proto.value(v.peer.is_some())), ("elapsed_ms", isocast.proto.value(now.saturating_sub(v.born))),
         ("video_packets", isocast.proto.value(rx.video)), ("audio_packets", isocast.proto.value(rx.audio)),
         ("video_markers", isocast.proto.value(rx.frames)), ("payload_bytes", isocast.proto.value(rx.bytes)),
-        ("rejected", isocast.proto.value(rx.rejected)), ("decoded_frames", isocast.proto.value(decoded)), ("decoded", isocast.proto.value(decoded > 0))])
+        ("rejected", isocast.proto.value(rx.rejected)), ("decoded_frames", isocast.proto.value(decoded)),
+        ("decoded_audio", isocast.proto.value(decoded_audio)), ("audio_ready", isocast.proto.value((ready & (1u64 << 8)) != 0)),
+        ("bitrate_kbps", isocast.proto.value(rx.rate.kbps)), ("loss_ppm", isocast.proto.value(rx.rate.loss_ppm)),
+        ("decoded", isocast.proto.value(decoded > 0))])
 }
 
 priv fn whip_receive(mut v: Viewer, slot: u64, data: [u8], now: u64, covered: bool) needs { Host, Rtc } {
@@ -25,11 +52,18 @@ priv fn whip_receive(mut v: Viewer, slot: u64, data: [u8], now: u64, covered: bo
     let accepted = false
     if (try Rtc.unprotect_rtcp(slot, data)) is .Ok(raw) && (try rtp.parse_rtp(raw)) is .Ok(p) && !p.payload.is_empty() {
         if p.payload_type == v.video.pt && v.video.pt != 0 {
+            whip_track_seq(mut rx.v_init, mut rx.v_ssrc, mut rx.v_seq, p.ssrc, p.seq, mut rx.seq_recv, mut rx.seq_lost)
             if !covered { irl_rtp(mut rx.assembly, p) }
             rx.video += 1
             if p.marker { rx.frames += 1 }
             accepted = true
         } else if p.payload_type == v.audio.pt && v.audio.pt != 0 {
+            whip_track_seq(mut rx.a_init, mut rx.a_ssrc, mut rx.a_seq, p.ssrc, p.seq, mut rx.seq_recv, mut rx.seq_lost)
+            if !covered && rx.own_audio && rx.assembly.stream >= 1 && rx.assembly.stream <= 3 {
+                if (try rtp.depacketize_opus(p.payload)) is .Ok(opus) {
+                    let _ = Host.decode(8, rx.assembly.stream, p.timestamp.to_i64(), opus, rx.assembly.epoch)
+                }
+            }
             rx.audio += 1
             accepted = true
         }
@@ -39,11 +73,127 @@ priv fn whip_receive(mut v: Viewer, slot: u64, data: [u8], now: u64, covered: bo
     v.ingress = .Some(rx)
 }
 
+priv fn whip_alive(s: Server, v: Viewer) -> bool {
+    if v.ingress is .Some(rx) && rx.http {
+        return s.ingest_x.http.enabled && s.ingest_x.http.gen == rx.http_gen &&
+            !s.ingest_x.http.closing.contains(rx.session)
+    }
+    s.clients.any { c => c.fd == v.owner && !c.drop }
+}
+
+priv fn whip_report_health(mut x: IngestX, v: Viewer, mut rx: Ingress, now_ms: u64) needs { Host } {
+    if rx.binding.source_id.is_empty() { return }
+    let connected = v.ready && v.peer.is_some()
+    let has_media = rx.last_media != 0
+    let stale = if has_media { now_ms.saturating_sub(rx.last_media) } else { now_ms.saturating_sub(v.born) }
+    ingest_rate_sample(mut rx.rate, now_ms, rx.bytes, rx.seq_recv, rx.seq_lost, if has_media { stale } else { 0u64 })
+    let decoded = if rx.assembly.stream == 0 { 0u64 } else { Host.decode(6, rx.assembly.stream, 0, [], 0) }
+    let decoded_audio = if rx.assembly.stream == 0 { 0u64 } else { Host.decode(9, rx.assembly.stream, 0, [], 0) }
+    let ready = if rx.assembly.stream == 0 { 0u64 } else { Host.decode(10, rx.assembly.stream, 0, [], 0) }
+    let state = ingest_classify_state(connected, has_media, stale, rx.rate.loss_ppm)
+    let loss_pm = std.num.min(1000u64, (rx.rate.loss_ppm.to_u64() + 500) / 1000).to_u16()
+    let paths: Vec<IngestPathHealth> = if connected {
+        [IngestPathHealth {
+            name: "WebRTC", active: true, rtt_ms: 0, loss_permille: loss_pm,
+            bitrate_kbps: rx.rate.kbps, bytes: rx.bytes, packets: rx.video.saturating_add(rx.audio),
+        }]
+    } else { [] }
+    ingest_report_link(mut x, IngestLinkReport {
+        source: rx.binding.source_id.clone(),
+        kind: "whip",
+        enabled: true,
+        connected,
+        health: capture.Health {
+            state,
+            bitrate_kbps: rx.rate.kbps,
+            loss_ppm: rx.rate.loss_ppm,
+            stale_ms: std.num.min(if has_media { stale } else { 0u64 }, std.u32.MAX.to_u64()).to_u32(),
+            captured_frames: decoded,
+            dropped_frames: rx.seq_lost,
+        },
+        encrypted: true,
+        audio_ready: (ready & (1u64 << 8)) != 0,
+        bytes: rx.bytes,
+        video_units: rx.frames,
+        audio_units: rx.audio,
+        decoded_frames: decoded,
+        decoded_audio,
+        paths,
+    }, now_ms)
+}
+
+priv fn whip_note_closed(mut x: IngestX, source_id: str, now_ms: u64) {
+    if source_id.is_empty() { return }
+    ingest_report_link(mut x, IngestLinkReport {
+        source: source_id.clone(),
+        kind: "whip",
+        enabled: x.http.enabled,
+        connected: false,
+        encrypted: true,
+    }, now_ms)
+}
+
+priv fn whip_open_http(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>,
+    source: str, sdp: str, peer: std.sys.IpAddr, src: std.sys.IpAddr)
+    -> (str, str, str) needs { Host, reactor.Reactor, tlsx.Tls, Rtc } fails { isocast.proto.RpcError } {
+    let req = isocast.proto.Request {
+        method: "whip_offer",
+        client_id: 0,
+        params: isocast.proto.object([
+            ("source", isocast.proto.string(source)),
+            ("sdp", isocast.proto.string(sdp)),
+        ]),
+    }
+    check_publisher(s.ctl.setup, slots, req)?
+    if s.net.viewers.len() + s.net.whips >= 3 { fail wrong_state("whip: three RTC transports already in use") }
+    let raw = [0u8; 24]
+    defer std.mem.volatile_zero(mut raw)
+    Host.random(mut raw)
+    if raw == [0u8; 24] { fail wrong_state("whip: secure random unavailable") }
+    let resource = std.enc.base64_str(raw, .UrlNoPad)
+    for t in mut slots {
+        if t.viewer.is_some() { continue }
+        let val = rtc_offer(mut s, mut io, mut t, req, peer, src)?
+        let session = isocast.proto.text(val, "session", "")
+        let answer = isocast.proto.text(val, "sdp", "")
+        if t.viewer.take() is .Some(v) {
+            if v.ingress.take() is .Some(rx) {
+                rx.http = true
+                rx.http_gen = s.ingest_x.http.gen
+                rx.resource = resource.clone()
+                rx.own_audio = ingest_source_own_audio(s.ctl.setup, rx.binding.source_id)
+                v.ingress = .Some(rx)
+            }
+            t.viewer = .Some(v)
+        }
+        return (session, resource, answer)
+    }
+    fail wrong_state("whip: three RTC transports already in use")
+}
+
+priv fn whip_close_http(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>,
+    resource: str, peer: std.sys.IpAddr) -> bool
+    needs { Host, reactor.Reactor, tlsx.Tls, Rtc } {
+    if resource.is_empty() { return false }
+    let found = slots.len()
+    for i in 0..slots.len() {
+        if slots[i].viewer is .Some(v) && v.ingress is .Some(rx) && rx.http &&
+            v.socket.allowed == peer && !rx.resource.is_empty() &&
+            std.crypto.ct_eq(std.bytes.of_str(rx.resource), std.bytes.of_str(resource)) {
+            found = i
+            break
+        }
+    }
+    if found >= slots.len() { return false }
+    disconnect(mut s, mut io, mut slots[found])
+    true
+}
+
 priv fn whip_rpc(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>, req: isocast.proto.Request)
     -> std.json.Value needs { Host, reactor.Reactor, tlsx.Tls, Rtc } fails { isocast.proto.RpcError } {
     let requested = isocast.proto.text(req.params, "session", "")
     for t in mut slots {
-        if t.viewer is .Some(v) && v.owner == req.client_id && v.ingress is .Some(rx) {
+        if t.viewer is .Some(v) && v.owner == req.client_id && v.ingress is .Some(rx) && !rx.http {
             if req.method == "whip_offer" { fail wrong_state("whip: publisher already open") }
             if !requested.is_empty() && requested != rx.session { fail wrong_state("whip: unknown session") }
             let status = whip_status(v, rx, micros()/1000)
@@ -58,4 +208,18 @@ priv fn whip_rpc(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>,
     let local = std.sys.SocketAddr.localhost(0).ip()
     for t in mut slots { if t.viewer.is_none() { return rtc_offer(mut s, mut io, mut t, req, local, local)? } }
     fail wrong_state("whip: three RTC transports already in use")
+}
+
+test "WHIP RTP sequence tracking counts forward gaps across 16-bit wrap" {
+    let init = false
+    let ssrc = 0u32
+    let last = 0u16
+    let recv = 0u64
+    let lost = 0u64
+    whip_track_seq(mut init, mut ssrc, mut last, 7, 65534, mut recv, mut lost)
+    whip_track_seq(mut init, mut ssrc, mut last, 7, 1, mut recv, mut lost)
+    assert recv == 2 && lost == 2 && last == 1
+    // Late/reordered packet does not add fake loss.
+    whip_track_seq(mut init, mut ssrc, mut last, 7, 0, mut recv, mut lost)
+    assert recv == 3 && lost == 2 && last == 1
 }

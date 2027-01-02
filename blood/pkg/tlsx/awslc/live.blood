@@ -22,6 +22,8 @@ pub shareable extern service Sys {
     priv fn release(owner: u64) = "blood_tlsx_release"
     priv fn generate(ed: bool, ca: bool, lifetime: i32, issuer: [u8], secret: [u8],
         mut cert: [u8], mut key: [u8], mut written: u32) -> i32 = "blood_tlsx_generate"
+    priv fn generate_san(lifetime: i32, san: [u8],
+        mut cert: [u8], mut key: [u8], mut written: u32) -> i32 = "blood_tlsx_generate_san"
 }
 
 priv fn checked(rc: i32) -> u64 fails { tlsx.Error } {
@@ -70,6 +72,20 @@ pub fn generate_client_ed25519() -> tlsx.Identity needs { Sys } fails { tlsx.Err
 /// One-day self-signed identity suitable for DTLS with a signalled fingerprint.
 pub fn generate_self_signed_p256() -> tlsx.Identity needs { Sys } fails { tlsx.Error } {
     issue(false, false, 86400, [], [])?
+}
+
+/// One-day self-signed P-256 HTTPS server leaf with serverAuth EKU and the
+/// caller's validated comma-separated `DNS:localhost` / `IP:<literal>` SAN list.
+pub fn generate_server_p256(sans: str) -> tlsx.Identity needs { Sys } fails { tlsx.Error } {
+    let cert = Vec.filled(4096, 0u8)
+    let key = Vec.filled(512, 0u8)
+    errdefer key.zeroize()
+    let written = 0u32
+    let n = checked(Sys.generate_san(86400, std.bytes.of_str(sans),
+        mut cert.view_of_mut(), mut key.view_of_mut(), mut written))?
+    cert.truncate(n)
+    key.truncate_zeroize(written.to_u64())
+    tlsx.Identity { cert_chain_der: [move cert], key_pkcs8_der: std.crypto.Secret.new(move key) }
 }
 
 priv fn text(data: [u8]) -> str fails { tlsx.Error } {
@@ -510,5 +526,21 @@ test "TLS 1.1 ServerHello refused on the wire; stream and generation bounds" {
         let written = 0u32
         assert Sys.generate(true, false, 3600, [], [], mut buf, mut key, mut written) < 0
         for x in key { assert x == 0 }
+    }
+}
+
+test "generate_server_p256 emits LAN IP SANs and rejects arbitrary DNS names" {
+    provide { Sys, Live } {
+        let id = generate_server_p256("DNS:localhost,IP:127.0.0.1,IP:192.168.1.42,IP:::1")?
+        let server = tlsx.ServerConfig { identity: move id }
+        defer server.wipe()
+        let conn = tlsx.Tls.open_server(server)?
+        tlsx.Tls.close(move conn)
+        for bad in ["DNS:example.com", "IP:127.0.0.1,", "IP:not-an-ip"] {
+            match try generate_server_p256(bad) {
+                .Ok(unexpected) => { unexpected.wipe(); assert false },
+                .Err(_) => {},
+            }
+        }
     }
 }

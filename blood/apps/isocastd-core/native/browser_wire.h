@@ -322,13 +322,9 @@ bool iso_browser_open(uint32_t i,uint32_t w,uint32_t h,uint32_t fps,uint32_t fla
     return true;
 }
 
-#ifdef __APPLE__
-extern int64_t iso_decode_pcm_arrived(uint8_t *,size_t);
-#endif
+extern int64_t iso_decode_pcm_arrived(uint32_t,uint8_t *,size_t);
 int64_t iso_browser_frame(uint32_t i,uint32_t op,uint8_t *pixels,size_t size) {
-#ifdef __APPLE__
-    if (i==WEB_COUNT && op==WEB_LAG) return iso_decode_pcm_arrived(pixels,size);
-#endif
+    if (i>=WEB_COUNT && i<WEB_COUNT+8 && op==WEB_LAG) return iso_decode_pcm_arrived(i-WEB_COUNT,pixels,size);
     if (i>=WEB_COUNT || !pages[i].started) return -1;
     Web *p=&pages[i];
     if (op==WEB_STOP) {
@@ -393,13 +389,9 @@ int64_t iso_browser_frame(uint32_t i,uint32_t op,uint8_t *pixels,size_t size) {
     return at;
 }
 
-#ifdef __APPLE__
-extern void iso_decode_pcm(int64_t,float *,size_t);
-#endif
+extern void iso_decode_pcm(uint32_t,int64_t,float *,size_t);
 void iso_browser_pcm(uint32_t i,int64_t pos,float *dst,size_t n) {
-#ifdef __APPLE__
-    if (i==WEB_COUNT) { iso_decode_pcm(pos,dst,n); return; }
-#endif
+    if (i>=WEB_COUNT && i<WEB_COUNT+8) { iso_decode_pcm(i-WEB_COUNT,pos,dst,n); return; }
     if (i>=WEB_COUNT || !pages[i].started || !pages[i].pcm || n!=256) return;
     Web *p=&pages[i];
     web_lock(p);
