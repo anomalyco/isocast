@@ -90,6 +90,8 @@ pub struct Model {
     pub markers: u64 = 0
     pub splits: u64 = 0
     pub replay_running: bool = false
+    /// Earliest RPC id whose status or replay_status reply may update replay_running.
+    pub replay_id: u64 = 0
     pub replays: u64 = 0
     pub added: u64 = 0
     pub stats: Stats = Stats {}
@@ -466,6 +468,7 @@ priv fn take(mut m: Model, mut out: Vec<Cmd>, cut: bool) { take_scene(mut m, mut
 
 /// Saves the show for Undo, keeping the last twenty edits.
 pub fn remember(mut m: Model) {
+    m.desk.note_undo = true
     if m.history_api { return }
     m.redo.clear()
     if m.undo.len() == 20 { let _ = m.undo.remove(0) ?? return }
@@ -509,6 +512,7 @@ priv fn redo(mut m: Model, mut out: Vec<Cmd>) {
     m.undo.push(backup(m))
     put_back(mut m, b)
     m.note = "Redone"
+    m.desk.note_undo = true
 }
 
 priv fn put_back(mut m: Model, b: Backup) {
@@ -584,23 +588,28 @@ priv fn for_engine(msg: Msg) -> bool {
 pub fn update(mut m: Model, move msg: Msg) -> Vec<Cmd> {
     let studio = if m.desk.palette { m.desk.layouts[m.desk.back].tree.has(.Preview) } else { m.studio }
     let note = m.note.clone()
+    let was_note_ms = m.desk.note_ms
+    let was_note_undo = m.desk.note_undo
     let shapes = msg is .Desk(_) | .Studio | .Advisor | .Outputs | .Desktop(_)
     // With nobody listening, a clock that runs for no recording is worse than a plain no.
     if !m.ready() && for_engine(msg) {
         m.desk.ask = .None
         m.note = if m.engine is .Down { "The engine is offline" } else if m.remote_engine { "Connecting to the remote engine" } else { "The engine is still starting" }
         m.desk.note_ms = std.num.max(m.now_ms, 1)
+        m.desk.note_undo = false
         return []
     }
     if far_blocked(m, msg) is .Some(why) {
         m.desk.ask = .None
         m.note = why
         m.desk.note_ms = std.num.max(m.now_ms, 1)
+        m.desk.note_undo = false
         return []
     }
     let out: Vec<Cmd> = []
     // A drag that hasn't ended isn't an edit to go back on yet.
     if m.canvas.grip.is_some() && (msg is .Undo | .Redo) { return out }
+    m.desk.note_undo = false
     // A number typed for this scene has to land before the scene changes.
     if !m.typing.is_empty() && (msg is .Select(_) | .Take | .Cut | .Studio | .Record | .Set(.RecordKey(_)) | .GoLive | .Undo | .Redo | .PickSource(_) | .Canvas(.Press { .. }) | .Canvas(.Crop { .. }) | .Canvas(.Nudge { .. }) | .Cover | .QuitAsk | .Hide || props_commits_before(msg)) { commit_typing(mut m, mut out) }
     if !m.ed.naming.is_empty() && (msg is .Select(_) | .PickSource(_) | .Canvas(.Press { .. }) | .Canvas(.Crop { .. }) | .AddSource | .Record | .Set(.RecordKey(_))) { editor_update(mut m, mut out, .Named) }
@@ -621,7 +630,11 @@ pub fn update(mut m: Model, move msg: Msg) -> Vec<Cmd> {
     }
     if m.studio != studio && m.ready() { stage_extra_preview(mut m, mut out) }
     // A new note shows for a while, then clears itself.
-    if m.note != note { m.desk.note_ms = std.num.max(m.now_ms, 1) }
+    if m.note != note {
+        m.desk.note_ms = std.num.max(m.now_ms, 1)
+    } else if m.desk.note_ms == was_note_ms {
+        m.desk.note_undo = was_note_undo
+    }
     if shapes { keep_desk(mut m, mut out) }
     leave_when_done(mut m, mut out)
     out
@@ -636,7 +649,9 @@ pub fn Model.note_left(m: Model) -> f32 {
 }
 
 /// Whether the window needs a frame clock: a timed note or a transition is running.
-pub fn Model.moving(m: Model) -> bool { m.desk.note_ms > 0 || !m.leaving.is_empty() }
+pub fn Model.moving(m: Model) -> bool {
+    m.desk.note_ms > 0 || (!m.leaving.is_empty() && !(m.mode is .Live && m.native) && !m.framex.program.host_ready)
+}
 
 priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
     let out: Vec<Cmd> = []
@@ -819,7 +834,7 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
         .IrlUrl(text) => link_set_url(mut m, text)
         .IrlAdd => add_phone(mut m, mut out)
         .Clock => {
-            if m.desk.note_ms > 0 && m.now_ms.saturating_sub(m.desk.note_ms) >= NOTE_MS { m.desk.note_ms = 0; m.note = "" }
+            if m.desk.note_ms > 0 && m.now_ms.saturating_sub(m.desk.note_ms) >= NOTE_MS { m.desk.note_ms = 0; m.desk.note_undo = false; m.note = "" }
             if m.now_ms.saturating_sub(m.fade_ms) >= m.fade_len { m.leaving = "" }
             tick_cues(mut m)
             expire_pair(mut m)
@@ -1004,25 +1019,33 @@ priv fn in_mixer(setup: std.json.Value, row: std.json.Value, kind: str) -> bool 
 pub fn apply_sources(mut m: Model, setup: std.json.Value) {
     let rows = isocast.proto.items(isocast.proto.get(setup, "sources"))
     let had = std.mem.take(mut m.channels)
+    let audio_count = 0u64
+    for row in rows { if sound_kind(isocast.proto.text(row, "kind", "")) { audio_count += 1 } }
+    let slots: Option<Vec<u64>> = if audio_count > 32 && (try isocast.proto.from_setup(setup)) is .Ok(parsed) { .Some(isocast.proto.audio_slot_indices(parsed)) } else { .None }
     let row_index = 0u32
     m.raw = setup.clone()
-    for row in rows {
+    for si in 0..rows.len() {
+        let row = rows[si]
         let id = isocast.proto.text(row, "id", "")
         let kind = isocast.proto.text(row, "kind", "source")
         let audio = isocast.proto.get(row, "audio")
-        // The engine keeps a row of meters for each of these in setup order, heard or not.
+        // The engine orders AGM1 input rows by audio_slot_indices (up to 32 rows).
         let measured = sound_kind(kind)
+        let meter_row = if slots is .Some(list) {
+            if (list.find_index { x => x == si }) is .Some(pos) { pos.to_u32() } else { std.u32.MAX }
+        } else if measured && row_index < 32u32 { row_index } else { std.u32.MAX }
         if !id.is_empty() && in_mixer(setup, row, kind) {
             let was = if (had.find_index { c => c.id == id }) is .Some(i) { had[i].clone() } else { Channel { id: id.clone(), name: "" } }
-            m.channels.push(Channel { name: isocast.proto.text(row, "name", title_case(id)), meter_row: if measured { row_index } else { std.u32.MAX },
+            m.channels.push(Channel { name: isocast.proto.text(row, "name", title_case(id)), meter_row,
                 muted: isocast.proto.flag(audio, "muted", isocast.proto.flag(row, "muted", false)),
                 gain_db: (isocast.proto.get(audio, "gain_db").as_f64() ?? isocast.proto.get(row, "gain_db").as_f64() ?? 0.0).to_f32(), ..was })
         }
-        if measured { row_index += 1 }
+        if measured && row_index < 32u32 { row_index += 1 }
     }
     // Program comes after them; with none, the engine keeps one silent row in their place.
+    let inputs = if slots is .Some(list) { list.len().to_u32() } else { row_index }
     let last = if (had.find_index { c => c.id == "program" }) is .Some(i) { had[i].clone() } else { Channel { id: "program", name: "Program" } }
-    m.channels.push(Channel { meter_row: std.num.max(1u32, row_index), ..last })
+    m.channels.push(Channel { meter_row: std.num.max(1u32, inputs), ..last })
     list_sources(mut m)
     if !m.ed.open.is_empty() && m.ed.open != CHANGE && !props_open_exists(m, setup, m.ed.open) { m.ed.open = ""; m.propsx.open_source = false; m.propsx.srt_sid.wipe() }
     know_change(mut m, setup)

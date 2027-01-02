@@ -585,6 +585,14 @@ pub fn Reconciler.on_hello(mut r: Reconciler, outcome: RpcOutcome, result_bytes:
             r.phase = .Finished
             return .Done { connected: true, warning: "", pending: .None }
         }
+        // Another client may have already started idle shutdown on an older
+        // daemon that refuses hello while stopping; wait for EOF and join the
+        // replacement without claiming we stopped it.
+        if outcome.is_rpc_error && outcome.code == RPC_WRONG_STATE && is_shutting_down_message(outcome.message) {
+            r.stopped_by_us = false
+            r.phase = .WaitHangup
+            return .WaitHangup { timeout_ms: SHUTDOWN_TIMEOUT_MS }
+        }
         if !outcome.is_rpc_error && outcome.peer_hung_up {
             r.hangup_err = outcome.message.clone()
             r.phase = .WaitReplacementConnect
@@ -893,9 +901,16 @@ test "Reconciler drives idle replacement, busy warning, reverse handoff, missing
     let diff = r5.on_status(ok_rpc, idle_st, .Some("/opt/other/isocastd"))
     assert diff is .Done { connected: true, warning, pending: .None } && warning.contains("different installation")
 
-    // 7. Peer hangup during hello joins replacement.
+    // 7. Peer hangup or shutting-down refusal during hello joins replacement.
     let r6 = Reconciler.new("0.0.19", new_c, true)
     assert r6.on_hello(RpcOutcome { ok: false, peer_hung_up: true, code: -32000, message: "closed" }, []) == .ConnectReplacement { allow_launch: true }
+    let r6b = Reconciler.new("0.0.19", new_c, true)
+    let stopping = RpcOutcome { ok: false, is_rpc_error: true, code: RPC_WRONG_STATE, message: "shutdown: engine is stopping" }
+    assert r6b.on_hello(stopping, []) == .WaitHangup { timeout_ms: SHUTDOWN_TIMEOUT_MS }
+    assert r6b.on_hangup(true) == .ConnectReplacement { allow_launch: true }
+    let r6c = Reconciler.new("0.0.19", new_c, false)
+    assert r6c.on_hello(stopping, []) == .WaitHangup { timeout_ms: SHUTDOWN_TIMEOUT_MS }
+    assert r6c.on_hangup(true) == .ConnectReplacement { allow_launch: false }
 
     // 8. Timeout on shutdown_if_idle fails without launching replacement.
     let r7 = Reconciler.new("0.0.19", new_c, true)

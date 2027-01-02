@@ -51,6 +51,24 @@ priv fn wanted_history_len(d: Demand, id: str) -> u64 {
     length
 }
 
+priv fn demand_routes_public_source(d: Demand, id: str) -> bool {
+    let climit = std.num.min(d.canvas_count.to_u64(), MAX_CANVASES)
+    for i in 0u64..32 {
+        let ctl = d.sounds[i]
+        if !ctl.assigned || !sound_matches(ctl, id) { continue }
+        if ctl.active || ctl.key { return true }
+        let bit = 1u32 << i.to_u32()
+        for ci in 0..climit {
+            let ca = d.canvas_audio[ci]
+            if ca.assigned && ca.graph_gen == ctl.graph_gen && (ca.active_mask & bit) != 0u32 {
+                return true
+            }
+        }
+        return false
+    }
+    false
+}
+
 priv fn grow_input_pcm(mut pcm: InputPcm, wanted: u64) {
     if wanted <= pcm.capacity { return }
     let next = Vec.filled(wanted * 2, 0.0f32)
@@ -285,9 +303,14 @@ priv fn audio_device_with(spec: SoundPort, os: str, devices: Vec<audiograph.Devi
     let resolved_query = spec.query.clone()
     let port_warn: Option<str> = .None
     if mic_kind(spec.kind) && !spec.query.is_empty() && spec.query != "default" {
-        let idents = audio_device_identities(devices.view_of())
-        match resolve_device(.Microphone, DeviceQuery { source_id: spec.id.clone(), query: spec.query.clone(), saved_name: spec.device_name.clone(), saved_model: spec.device_model.clone() }, idents.view_of(), setup, claimed) {
-            .Matched { device_id, warning } => { resolved_query = device_id; port_warn = warning },
+        let idents = audio_device_identities(os, devices.view_of())
+        let mic_query = if os == "linux" { normalize_mic_selector(idents.view_of(), spec.query) } else { spec.query.clone() }
+        let norm_claimed: Vec<str> = [public_audio_id(os, true, cid) for cid in claimed]
+        match resolve_device(.Microphone, DeviceQuery { source_id: spec.id.clone(), query: mic_query, saved_name: spec.device_name.clone(), saved_model: spec.device_model.clone() }, idents.view_of(), setup, norm_claimed.view_of()) {
+            .Matched { device_id, warning } => {
+                resolved_query = if os == "linux" { "source:$device_id" } else { device_id }
+                port_warn = warning
+            },
             .Error(msg) => { err_warn = .Some(msg); fail .Device },
             .Passthrough => {},
         }
@@ -357,6 +380,8 @@ priv fn audio_device_pinned(spec: SoundPort, os: str, devices: Vec<audiograph.De
     let key_lower = if fallback { "" } else { std.text.lower(key) }
     let is_mic = !system && !app && !output
     let choice: Option<u64> = .None
+    let bare_choice: Option<u64> = .None
+    let exact = false
     let screen_choice: Option<u64> = .None
     for i in 0..devices.len() {
         let d = devices[i]
@@ -369,16 +394,20 @@ priv fn audio_device_pinned(spec: SoundPort, os: str, devices: Vec<audiograph.De
         if is_mic && d.is_device_screen {
             // A muxed iPhone/iPad screen is never the default mic and matches only
             // by exact id or exact whole name, after every real microphone.
-            if !fallback && d.uid == key { choice = .Some(i); break }
+            if !fallback && d.uid == key { choice = .Some(i); exact = true; break }
             if !fallback && screen_choice.is_none() && std.text.lower(d.name) == key_lower { screen_choice = .Some(i) }
             continue
         }
-        if d.uid == key || (app && d.uid == "app:$key") || (fallback && d.is_default) { choice = .Some(i); break }
+        if d.uid == key || (app && d.uid == "app:$key") || (fallback && d.is_default) { choice = .Some(i); exact = true; break }
+        let bare_linux = os == "linux" && !fallback && ((is_mic && d.uid == "source:$key") ||
+            (output && d.uid == "sink:$key") || (system && d.uid == "monitor:$key"))
+        if bare_linux && bare_choice.is_none() { bare_choice = .Some(i) }
         if choice.is_none() && ((fallback && os == "linux") || (!fallback && std.text.lower(d.name).contains(key_lower))) {
             choice = .Some(i)
         }
     }
-    let .Some(i) = (if choice.is_some() { choice } else { screen_choice }) else { fail .Device }
+    let picked = if exact { choice } else if bare_choice.is_some() { bare_choice } else if choice.is_some() { choice } else { screen_choice }
+    let .Some(i) = picked else { fail .Device }
     let d = devices[i]
     // On Linux, if PipeWire reports no default metadata, let policy pick via
     // uid="" without clamping or rejecting against an arbitrary first device (S5).
@@ -546,6 +575,10 @@ priv fn pull_audio(b: Bridge, mut ports: Vec<Endpoint>, mut isos: Vec<IsoAudio>,
             if output && any_mode_flip && monitor_active && !unfiltered_desktop && p.stream.is_none() { p.retry = 0 }
             if output && (!monitor_active || unfiltered_desktop) {
                 detach(mut p)
+                if monitor_active && unfiltered_desktop {
+                    p.output.attempted = true
+                    p.output.error = "audio.monitoring_device: monitor output blocked to prevent desktop audio feedback"
+                }
                 p.state = if unfiltered_desktop { 8 } else { 0 }
                 p.retry = if unfiltered_desktop { now + mediatime.TICKS_PER_SEC } else { 0 }
             } else if now >= p.retry {
@@ -567,6 +600,10 @@ priv fn pull_audio(b: Bridge, mut ports: Vec<Endpoint>, mut isos: Vec<IsoAudio>,
                     match try audio_device_with(eff_spec, os, devices, p.pinned, setup, claimed.view_of(), mut err_warn) {
                         .Err(e) => {
                             detach(mut p)
+                            if output {
+                                p.output.attempted = true
+                                p.output.error = monitor_select_error(p.spec.query, devices, devices_ok)
+                            }
                             if os == "macos" && e is .Device && err_warn.is_none() && mic_kind(p.spec.kind) &&
                                 !p.spec.query.is_empty() && p.spec.query != "default" && p.state == 0 &&
                                 Host.os_rpc("device_screens_warming", "") == "1" {
@@ -618,6 +655,10 @@ priv fn pull_audio(b: Bridge, mut ports: Vec<Endpoint>, mut isos: Vec<IsoAudio>,
                                     let length = wanted_history_len(d, p.spec.id)
                                     if (try connect_audio(mut p, cfg, now, d.epoch, length)) is .Err(e) {
                                         detach(mut p)
+                                        if output {
+                                            p.output.attempted = true
+                                            p.output.error = monitor_open_error(e)
+                                        }
                                         if is_screen_mic && e is .Device && p.state == 0 &&
                                             Host.os_rpc("device_screens_warming", "") == "1" {
                                             p.retry = now + mediatime.TICKS_PER_SEC / 5
@@ -626,6 +667,11 @@ priv fn pull_audio(b: Bridge, mut ports: Vec<Endpoint>, mut isos: Vec<IsoAudio>,
                                         }
                                     } else {
                                         p.last_warn = ""
+                                        if output {
+                                            p.output.attempted = true
+                                            p.output.error = ""
+                                            p.output.name = monitor_output_name(devices, cfg.uid)
+                                        }
                                         if is_desktop {
                                             p.excludes_own = desktop_open_excludes_own(os, cfg)
                                             p.capture_mode = capture_mode_code_for_open(os, cfg)
@@ -650,8 +696,18 @@ priv fn pull_audio(b: Bridge, mut ports: Vec<Endpoint>, mut isos: Vec<IsoAudio>,
                     }
                 }
             }
+            let linux_app = os == "linux" && app_kind(p.spec.kind)
+            if linux_app && p.stream is .Some(ds) && (try audiograph.AudioIo.stats(ds)) is .Ok(dst) {
+                if dst.warnings != p.reported_warnings {
+                    emit_app_warnings(b, p.spec.id, p.reported_warnings, dst.warnings)
+                    p.reported_warnings = dst.warnings
+                }
+                // Keep a monitor-blocked app stream attached and silent without
+                // tripping the 2 s read watchdog as a disconnected device.
+                if dst.warnings != 0 { p.last = now }
+            }
             if !output && p.stream.is_some() {
-                let port_covered = d.covered && (d.cover_mute || !mic_kind(p.spec.kind))
+                let port_covered = d.covered && (d.cover_mute || !mic_kind(p.spec.kind) || !demand_routes_public_source(d, p.spec.id))
                 if (try read_audio_live(b, mut p, now, origin, d.edge, port_covered, wanted_history_len(d, p.spec.id), mut mute_rev, mut mute_snap)) is .Err(e) {
                     detach(mut p)
                     p.state = audio_error_state(eff_spec, e)
@@ -685,6 +741,8 @@ priv struct MonitorPcm {
     phase: u64 = 0, count: u64 = 0, last_l: f32 = 0.0, last_r: f32 = 0.0,
     filter: MonitorFilter = MonitorFilter {},
     block: audiograph.Block = audiograph.Block { samples: [0.0; 256] },
+    attempted: bool = false, name: str = "", error: str = "",
+    meter: MeterAcc = MeterAcc {},
 }
 
 priv fn output_pcm(mut s: audiograph.Stream, mut out: MonitorPcm, block: audiograph.Block, rate: u32)
@@ -713,14 +771,20 @@ priv fn output_pcm(mut s: audiograph.Stream, mut out: MonitorPcm, block: audiogr
 }
 
 priv fn write_monitor(mut ports: Vec<Endpoint>, block: audiograph.Block) needs { audiograph.AudioIo } {
+    write_monitor_with(mut ports, block, false)
+}
+
+priv fn write_monitor_with(mut ports: Vec<Endpoint>, block: audiograph.Block, silent: bool) needs { audiograph.AudioIo } {
     if has_unfiltered_desktop_port(ports) { return }
     for p in mut ports {
         if p.spec.kind != "output" { continue }
         let .Some(s) = p.stream.take() else { continue }
-        let status = try output_pcm(mut s, mut p.output, block, p.rate)
+        meter_acc_block(mut p.output.meter, block)
+        let played = if silent { audiograph.Block { samples: [0.0; 256] } } else { block }
+        let status = try output_pcm(mut s, mut p.output, played, p.rate)
         if status is .Err(e) && !(e is .WouldBlock) {
             audiograph.AudioIo.close(move s)
-            p.output = MonitorPcm {}
+            p.output = MonitorPcm { attempted: true, error: "audio.monitoring_device: output device disconnected" }
             p.state = 8
         } else if std.mem.replace(mut p.stream, .Some(move s)) is .Some(old) { audiograph.AudioIo.close(move old) }
     }

@@ -184,7 +184,7 @@ priv fn commit_video(mut s: Sink, raw_slot: u64, key: bool, move data: Vec<u8>)
     // The high bits of the encoder submission tag carry the recording slot.
     // Restore wraparound without truncating long takes.
     let slot = relative_slot(s, raw_slot)
-    if slot-s.mux.frames > 16*s.format.fps.to_u64() { fail fault("invalid recording slot") }
+    if slot-s.mux.frames > REC_MAX_SLOT_GAP_SECS*s.format.fps.to_u64() { s.reason = RETIRE_GAP_OVERFLOW; return }
     s.mux.frames = slot
     s.mux.pictures += 1
     let t = samples(s.mux.frames, s.format.fps)
@@ -208,7 +208,12 @@ priv fn drain_video_queued(mut s: Sink, final: bool) needs { mediaio.Storage, Ho
             if avail < need { break }
         }
         let .Some(item) = s.mux.video_queued.pop_front() else { break }
+        let before = s.mux.pictures
         commit_video(mut s, item.slot, item.key, move item.data)?
+        if s.mux.pictures == before && s.reason == RETIRE_GAP_OVERFLOW {
+            s.mux.video_queued = std.VecDeque.new<PendingVideo>()
+            break
+        }
         if !final { catch_up(mut s, false)? }
     }
 }
@@ -216,21 +221,28 @@ priv fn drain_video_queued(mut s: Sink, final: bool) needs { mediaio.Storage, Ho
 priv fn accept_sample(mut s: Sink, p: Sample, move data: Vec<u8>)
     needs { mediaio.Storage, Host } fails { Fault } {
     if s.sealed || (p.audio && s.mux.tracks == 0) { return }
+    if s.reason >= RETIRE_ENCODER_FAILED && (!p.audio || sink_audio_covers(s, pending_frames(s))) { return }
     if data.is_empty() { fail fault("empty encoder packet") }
     if p.audio {
         if !p.config {
             if s.format.kind != "iso" {
                 if p.track != 0u32 || (p.audio_canvas_mask & s.canvas_bit) == 0u16 { return }
-                if s.mux.queued[0].len() >= 544 { fail fault("AAC queue overflow") }
+                if s.mux.queued[0].len() >= REC_AAC_QUEUE_LIMIT { s.reason = RETIRE_GAP_OVERFLOW; return }
                 s.mux.queued[0].push_back(move data)
             } else {
                 let .Some(track) = (s.routes.find_index { id => id == p.track.to_u64() }) else { return }
                 if track >= s.mux.tracks { fail fault("unknown audio track") }
-                if s.mux.queued[track].len() >= 544 { fail fault("AAC queue overflow") }
+                if s.mux.queued[track].len() >= REC_AAC_QUEUE_LIMIT { s.reason = RETIRE_GAP_OVERFLOW; return }
                 s.mux.queued[track].push_back(move data)
             }
         }
-    } else if p.config { s.mux.header = move data }
+    } else if p.config {
+        if (s.mux.movie.is_some() || s.mux.matroska.is_some() || !s.mux.video_queued.is_empty()) && !s.mux.header.is_empty() && !std.bytes.eq(data, s.mux.header) {
+            s.reason = RETIRE_CONFIG_CHANGED
+            return
+        }
+        s.mux.header = move data
+    }
     else if s.mux.hold_video && s.mux.tracks != 0 {
         s.mux.video_queued.push_back(PendingVideo { slot: p.slot, key: p.key, data })
     } else {
@@ -336,7 +348,7 @@ priv fn write_take(b: Bridge, cfg: Settings, take: u64, delay: u32, reserve: f64
     let warned = false
     let floor_bytes = std.num.max(d.reserve_bytes, reserve+524288.0)
     loop {
-        let msg = b.disk.recv() ?? fail fault("writer stopped")
+        let msg = b.disk.recv() ?? { salvage_open_sinks(mut sinks); fail fault("writer stopped") }
         if msg is .Persist {
             if (b.manifest.with { mut slot => slot.take() }) is .Some(update) && update.path == isocast.proto.manifest_path(m) {
                 let ok = if update.json.len() <= isocast.proto.MAX_MANIFEST_BYTES &&
@@ -392,7 +404,7 @@ priv fn write_take(b: Bridge, cfg: Settings, take: u64, delay: u32, reserve: f64
             let primary = sinks[0].format.kind != "iso"
             for i in 0..sinks.len() {
                 if !sinks[i].sealed {
-                    if primary && sinks[i].format.kind == "iso" && sinks[i].mux.frames == 0 && sinks[i].mux.video_queued.is_empty() {
+                    if ((primary && sinks[i].format.kind == "iso") || sinks[i].reason != 0) && sinks[i].mux.frames == 0 && sinks[i].mux.video_queued.is_empty() {
                         sinks[i].sealed = true
                     } else {
                         let eff_main = if main_fps > 0 { main_fps } else { sinks[0].format.fps }
@@ -407,7 +419,7 @@ priv fn write_take(b: Bridge, cfg: Settings, take: u64, delay: u32, reserve: f64
             notice(b, .Finished { split, frames, iso: iso_frames, rows })
             return
         }
-        if msg is .Pulse { frames, pending, failed } {
+        if msg is .Pulse { frames, pending, failed, recovering } {
             // Probe free space off the video clock and socket loop. Let the
             // normal stop drain pending packets and finalize all files.
             let now = micros()
@@ -427,16 +439,14 @@ priv fn write_take(b: Bridge, cfg: Settings, take: u64, delay: u32, reserve: f64
                 let seen = pending_frames(sinks[i])
                 let eff_main = if main_fps > 0 { main_fps } else { sinks[0].format.fps }
                 let gap = output_slots_for(frames, sinks[i].format.fps, eff_main).saturating_sub(seen+sinks[i].mux.head)
-                if !sinks[i].sealed && sinks[i].format.kind == "iso" && !iso_done {
+                let in_rec = i < 32 && (recovering & (1u32 << i.to_u32())) != 0
+                if !sinks[i].sealed && sinks[i].format.kind == "iso" && !iso_done && sinks[i].reason < RETIRE_ENCODER_FAILED {
                     if failed == i+1 { sinks[i].reason = 1 }
-                    if pending && gap > fps { sinks[i].reason = 2 }
-                    if gap > 10*fps { sinks[i].reason = 3 }
-                    let why = sinks[i].reason
-                    let ready = sinks[i].mux.samples+available(sinks[i].mux)*1024
-                    if why != 0 && (seen == 0 || sinks[i].mux.tracks == 0 ||
-                                    ready >= samples(seen, sinks[i].format.fps)+sinks[i].mux.delay) {
-                        retire(b, mut sinks[i], take, i, why)?
-                    }
+                    if !in_rec && pending && gap > fps { sinks[i].reason = 2 }
+                    if !in_rec && gap > 10*fps { sinks[i].reason = 3 }
+                    try_retire_sink(b, mut sinks[i], take, i)?
+                } else if !sinks[i].sealed && sinks[i].reason >= RETIRE_ENCODER_FAILED {
+                    try_retire_sink(b, mut sinks[i], take, i)?
                 }
                 rows[i] = counts(sinks[i])
             }
@@ -444,6 +454,13 @@ priv fn write_take(b: Bridge, cfg: Settings, take: u64, delay: u32, reserve: f64
             continue
         }
         if msg is .IsoEnded { iso_done = true; continue }
+        if msg is .RetireOutput { index, reason } {
+            if index < sinks.len() && !sinks[index].sealed {
+                sinks[index].reason = reason
+                try_retire_sink(b, mut sinks[index], take, index)?
+            }
+            continue
+        }
         if msg is .RetireCanvas { canvas_bit } {
             for i in 0..sinks.len() {
                 if !sinks[i].sealed && sinks[i].format.kind != "iso" && sinks[i].canvas_bit == canvas_bit {
@@ -466,14 +483,16 @@ priv fn write_take(b: Bridge, cfg: Settings, take: u64, delay: u32, reserve: f64
         if p.config && !p.audio { headers[p.output] = bytes.clone() }
         if !p.audio {
             accept_sample(mut sinks[p.output], p, move bytes)?
+            if sinks[p.output].reason >= RETIRE_ENCODER_FAILED { try_retire_sink(b, mut sinks[p.output], take, p.output)? }
         } else if sinks.len() == 1 {
             accept_sample(mut sinks[0], p, move bytes)?
+            if sinks[0].reason >= RETIRE_ENCODER_FAILED { try_retire_sink(b, mut sinks[0], take, 0)? }
         } else {
-            for s in mut sinks {
-                let seen = pending_frames(s)
-                let queued = s.mux.samples+available(s.mux)*1024
-                if iso_done && s.format.kind == "iso" && queued >= samples(seen, s.format.fps)+s.mux.delay { continue }
-                accept_sample(mut s, p, bytes.clone())?
+            for i in 0..sinks.len() {
+                let seen = pending_frames(sinks[i])
+                if iso_done && sinks[i].format.kind == "iso" && sink_audio_covers(sinks[i], seen) { continue }
+                accept_sample(mut sinks[i], p, bytes.clone())?
+                if sinks[i].reason >= RETIRE_ENCODER_FAILED { try_retire_sink(b, mut sinks[i], take, i)? }
             }
         }
         if cfg.fsync_every_us > 0 {

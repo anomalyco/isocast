@@ -1,0 +1,1207 @@
+namespace isocastd_core
+
+// Visual-dependency signatures for per-source temporal rings.
+//
+// Computed once per setup change by borrowing `setup.raw` without cloning JSON
+// trees. Reachability matches the renderer's `source_mask` and nested-scene
+// semantics (skipping hidden items and disabled filters, keeping `mask_depth`
+// and `scene_depth` separate, and resetting `scene_depth` on `mask_scene`).
+// Any traversal or hashing budget overflow returns `.None` so callers drop and
+// blank held temporal content instead of reusing a partial signature.
+
+priv const SIG_CHUNK_BYTES: u64 = 16384
+priv const MAX_SIG_VIS_NODES: u64 = isocast.proto.MAX_LAYOUT_NODES
+priv const MAX_SIG_EDGE_STEPS: u64 = 16384
+priv const MAX_SIG_SCENE_RAW_ROWS: u64 = 65536
+priv const MAX_SIG_TOTAL_RAW_ROWS: u64 = 262144
+priv const MAX_SIG_JSON_DEPTH: u64 = 320
+priv const MAX_SIG_JSON_WORK: u64 = 262144
+priv const MAX_SIG_NODE_BYTES: u64 = 8 * 1024 * 1024
+
+@derive(Copy)
+priv struct TemporalSigEntry {
+    ok: bool = false,
+    has_mask_scenes: bool = false,
+    digest: [u8; 32] = [0u8; 32],
+    id0: u64 = 0,
+    id1: u64 = 0,
+}
+
+priv struct TemporalSigCache {
+    valid: bool = false,
+    pinned: bool = false,
+    version: u64 = 0,
+    install_seq: u64 = 1,
+    entries: std.BTreeMap<str, TemporalSigEntry> = std.BTreeMap.new<str, TemporalSigEntry>(),
+    mask_scenes: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new<str, Vec<str>>(),
+}
+
+priv struct SigHasher {
+    buf: Vec<u8> = [],
+    state: [u8; 32] = [0u8; 32],
+    total_bytes: u64 = 0,
+    work: u64 = 0,
+    raw_rows: u64 = 0,
+    overflow: bool = false,
+}
+
+priv fn sig_compress_block(mut h: SigHasher, block: [u8]) {
+    let frame_buf = Vec.with_capacity_u8(1 + 32 + block.len())
+    frame_buf.push(0u8)
+    frame_buf.push_bytes(h.state)
+    frame_buf.push_bytes(block)
+    h.state = std.crypto.sha256(frame_buf.view_of())
+}
+
+priv fn sig_bytes(mut h: SigHasher, data: [u8]) {
+    if h.overflow { return }
+    let next = h.total_bytes.saturating_add(data.len())
+    if next > MAX_SIG_NODE_BYTES {
+        h.overflow = true
+        return
+    }
+    h.total_bytes = next
+    let pos = 0u64
+    while pos < data.len() {
+        let room = SIG_CHUNK_BYTES - h.buf.len()
+        let take = std.num.min(room, data.len() - pos)
+        if h.buf.is_empty() && take == SIG_CHUNK_BYTES {
+            sig_compress_block(mut h, data[pos..pos + take])
+        } else {
+            h.buf.push_bytes(data[pos..pos + take])
+            if h.buf.len() == SIG_CHUNK_BYTES {
+                let full = std.mem.take(mut h.buf)
+                sig_compress_block(mut h, full.view_of())
+            }
+        }
+        pos += take
+    }
+}
+
+priv fn sig_byte(mut h: SigHasher, b: u8) {
+    let one: [u8; 1] = [b]
+    sig_bytes(mut h, one)
+}
+
+priv fn sig_u64(mut h: SigHasher, v: u64) {
+    let out = [0u8; 8]
+    let x = v
+    for i in 0..8 {
+        out[i] = (x & 0xffu64).to_u8()
+        x >>= 8
+    }
+    sig_bytes(mut h, out)
+}
+
+priv fn sig_str(mut h: SigHasher, s: str) {
+    let bytes: [u8] = s
+    sig_u64(mut h, bytes.len())
+    sig_bytes(mut h, bytes)
+}
+
+priv fn sig_finish(h: SigHasher) -> [u8; 32] {
+    let frame_buf = Vec.with_capacity_u8(1 + 32 + 8 + h.buf.len())
+    frame_buf.push(1u8)
+    frame_buf.push_bytes(h.state)
+    push_delay_u64(mut frame_buf, h.total_bytes)
+    frame_buf.push_bytes(h.buf.view_of())
+    std.crypto.sha256(frame_buf.view_of())
+}
+
+priv fn sort_key_indices(obj: std.json.Value, mut order: Vec<u64>) {
+    if order.len() <= 1 { return }
+    let .Object { keys, .. } = obj else { return }
+    order.sort_by { a, b =>
+        let ka = keys.get(a)
+        let kb = keys.get(b)
+        if ka == kb { a.cmp(b) } else { ka.cmp(kb) }
+    }
+}
+
+priv fn hash_json_value(mut h: SigHasher, v: std.json.Value, depth: u64) {
+    if h.overflow { return }
+    h.work += 1
+    if depth > MAX_SIG_JSON_DEPTH || h.work > MAX_SIG_JSON_WORK {
+        h.overflow = true
+        return
+    }
+    match v {
+        .Null => sig_byte(mut h, 0u8),
+        .Bool { value } => sig_byte(mut h, if value { 2u8 } else { 1u8 }),
+        .Number { value } => {
+            sig_byte(mut h, 3u8)
+            sig_str(mut h, value.text)
+        },
+        .Str { value } => {
+            sig_byte(mut h, 4u8)
+            sig_str(mut h, value)
+        },
+        .List { items } => {
+            sig_byte(mut h, 5u8)
+            sig_u64(mut h, items.len())
+            for i in 0..items.len() {
+                hash_json_value(mut h, items.get(i), depth + 1)
+                if h.overflow { return }
+            }
+        },
+        .Object { keys, values } => {
+            sig_byte(mut h, 6u8)
+            let n = keys.len()
+            sig_u64(mut h, n)
+            let order: Vec<u64> = []
+            for i in 0..n { order.push(i) }
+            sort_key_indices(v, mut order)
+            for idx in order {
+                sig_str(mut h, keys.get(idx))
+                hash_json_value(mut h, values.get(idx), depth + 1)
+                if h.overflow { return }
+            }
+        },
+    }
+}
+
+priv fn is_non_visual_source_key(k: str) -> bool {
+    k is "name" | "audio" | "audio_filters" | "history_frames" | "iso" | "vod" |
+        "encoder" | "device_name" | "device_model" | "shutdown_when_hidden"
+}
+
+priv fn is_ignored_mask_scene_key(setup: isocast.proto.Setup, k: str, val: std.json.Value) -> bool {
+    if k is "name" | "vertical" | "canvases" | "transition" | "transition_from" {
+        return true
+    }
+    if !isocast.proto.is_direct_scene_layout_name(k) || (k is "background" | "enter" | "exit" | "animate_changes") {
+        return false
+    }
+    val.is_object() && (setup.canvases.any { c => !c.id.is_empty() && c.id == k })
+}
+
+/// Hash only the effective part of a source or scene filter chain, matching
+/// `source_filters_resolved`, `scene_filters_ctx`, and `filter_policy_view`.
+priv fn hash_filter_chain(mut h: SigHasher, filters: std.json.Value, depth: u64) {
+    if h.overflow { return }
+    h.work += 1
+    if depth > MAX_SIG_JSON_DEPTH || h.work > MAX_SIG_JSON_WORK {
+        h.overflow = true
+        return
+    }
+    let .List { items } = filters else {
+        sig_byte(mut h, 0u8)
+        hash_json_value(mut h, filters, depth + 1)
+        return
+    }
+    if items.len() > isocast.proto.MAX_FILTERS_PER_CHAIN {
+        sig_byte(mut h, 1u8)
+        return
+    }
+    sig_byte(mut h, 2u8)
+    for raw_idx in 0..items.len() {
+        let f = items.get(raw_idx)
+        if !f.is_object() {
+            sig_byte(mut h, 3u8)
+            break
+        }
+        if !isocast.proto.flag(f, "enabled", true) { continue }
+        sig_byte(mut h, 4u8)
+        if isocast.proto.text(f, "kind", "") == "render_delay" {
+            sig_byte(mut h, 1u8)
+            sig_u64(mut h, raw_idx)
+        } else {
+            sig_byte(mut h, 0u8)
+        }
+        hash_json_value(mut h, f, depth + 1)
+        if h.overflow { return }
+    }
+    sig_byte(mut h, 5u8)
+}
+
+priv fn push_unique_str(mut out: Vec<str>, mut seen: std.BTreeSet<str>, s: str) {
+    if !s.is_empty() && seen.insert(s.clone()) {
+        out.push(s.clone())
+    }
+}
+
+priv fn collect_enabled_mask_edges(filters: std.json.Value,
+    mut mask_sources: Vec<str>, mut mask_scenes: Vec<str>) {
+    if !filters.is_array() || filters.len() > isocast.proto.MAX_FILTERS_PER_CHAIN { return }
+    let seen_ms = std.BTreeSet.new<str>()
+    let seen_msc = std.BTreeSet.new<str>()
+    for i in 0..filters.len() {
+        let .Some(f) = filters.at_view(i) else { continue }
+        if !f.is_object() { break }
+        if !isocast.proto.flag(f, "enabled", true) { continue }
+        if isocast.proto.text(f, "kind", "") != "source_mask" { continue }
+        let ms = isocast.proto.text(f, "mask_source", "")
+        let msc = isocast.proto.text(f, "mask_scene", "")
+        if ms.is_empty() == msc.is_empty() { continue }
+        if !ms.is_empty() {
+            push_unique_str(mut mask_sources, mut seen_ms, ms)
+        } else {
+            push_unique_str(mut mask_scenes, mut seen_msc, msc)
+        }
+    }
+}
+
+priv fn row_has_hide_transition(row: std.json.Value) -> bool {
+    if row.get_view("hide_transition") is .Some(spec) && spec.is_object() {
+        let kind = isocast.proto.text(spec, "kind", "")
+        if (kind == "fade" || kind == "slide") && isocast.proto.number(spec, "duration_ms", 300) > 0 {
+            return true
+        }
+    }
+    row.get_view("exit") is .Some(ex) && ex.is_object()
+}
+
+priv fn hash_and_scan_scene_items(
+    mut h: SigHasher,
+    rows: std.json.Value,
+    parent_follow: bool,
+    item_depth: u64,
+    json_depth: u64,
+    mut src_refs: Vec<str>,
+    mut seen_src: std.BTreeSet<str>,
+    mut sc_refs: Vec<str>,
+    mut seen_sc: std.BTreeSet<str>,
+    mut has_anim: bool,
+    mut vis_nodes: u64,
+) {
+    if h.overflow { return }
+    let .List { items } = rows else {
+        sig_byte(mut h, 0u8)
+        hash_json_value(mut h, rows, json_depth + 1)
+        return
+    }
+    if item_depth >= isocast.proto.MAX_LAYOUT_DEPTH {
+        if items.len() > 0 { h.overflow = true }
+        return
+    }
+    if json_depth > MAX_SIG_JSON_DEPTH {
+        h.overflow = true
+        return
+    }
+    sig_byte(mut h, 1u8)
+    sig_u64(mut h, items.len())
+    for i in 0..items.len() {
+        h.raw_rows += 1
+        if h.raw_rows > MAX_SIG_SCENE_RAW_ROWS {
+            h.overflow = true
+            return
+        }
+        h.work += 1
+        if h.work > MAX_SIG_JSON_WORK {
+            h.overflow = true
+            return
+        }
+        let row = items.get(i)
+        let .Object { keys, values } = row else { continue }
+        let own_vis = isocast.proto.flag(row, "visible", true)
+        let follow = parent_follow && (own_vis || row_has_hide_transition(row))
+        if follow {
+            vis_nodes += 1
+            if vis_nodes > MAX_SIG_VIS_NODES {
+                h.overflow = true
+                return
+            }
+            let sc_id = isocast.proto.text(row, "scene", "")
+            if !sc_id.is_empty() {
+                push_unique_str(mut sc_refs, mut seen_sc, sc_id)
+            } else {
+                let src_id = isocast.proto.text(row, "source", "")
+                if !src_id.is_empty() {
+                    push_unique_str(mut src_refs, mut seen_src, src_id)
+                }
+            }
+        }
+        // Hidden rows can still toggle flat-vs-CSS layout and consume shared
+        // animation budgets, so always record their own content and animation
+        // presence while only following dependencies when `follow` is true.
+        if !has_anim {
+            let a = row.get_view("animations") is .Some(av) && av.is_array() && av.len() > 0
+            let en = row.get_view("enter") is .Some(ev) && ev.is_object()
+            let ex = row.get_view("exit") is .Some(xv) && xv.is_object()
+            if a || en || ex { has_anim = true }
+        }
+        sig_byte(mut h, 2u8)
+        sig_u64(mut h, i)
+        let n = keys.len()
+        let order: Vec<u64> = []
+        for ki in 0..n { order.push(ki) }
+        sort_key_indices(row, mut order)
+        sig_u64(mut h, n)
+        for idx in order {
+            let k = keys.get(idx)
+            sig_str(mut h, k)
+            if k == "children" {
+                hash_and_scan_scene_items(
+                    mut h, values.get(idx), follow, item_depth + 1, json_depth + 2,
+                    mut src_refs, mut seen_src, mut sc_refs, mut seen_sc,
+                    mut has_anim, mut vis_nodes,
+                )
+            } else {
+                hash_json_value(mut h, values.get(idx), json_depth + 2)
+            }
+            if h.overflow { return }
+        }
+    }
+    sig_byte(mut h, 3u8)
+}
+
+priv struct SigSourceNode {
+    ok: bool = true,
+    found: bool = false,
+    history_frames: u32 = 0,
+    digest: [u8; 32] = [0u8; 32],
+    mask_sources: Vec<str> = [],
+    mask_scenes: Vec<str> = [],
+}
+
+priv struct SigSceneNode {
+    ok: bool = true,
+    found: bool = false,
+    has_anim: bool = false,
+    vis_nodes: u64 = 0,
+    raw_rows: u64 = 0,
+    digest: [u8; 32] = [0u8; 32],
+    src_refs: Vec<str> = [],
+    sc_refs: Vec<str> = [],
+}
+
+priv struct SigBuildCtx {
+    src_raw_idx: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>(),
+    sc_raw_idx: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>(),
+    src_memo: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>(),
+    sc_memo: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>(),
+    src_nodes: Vec<SigSourceNode> = [],
+    sc_nodes: Vec<SigSceneNode> = [],
+    kf_done: bool = false,
+    kf_ok: bool = true,
+    kf_digest: [u8; 32] = [0u8; 32],
+}
+
+priv fn sig_build_ctx_new(setup: isocast.proto.Setup) -> SigBuildCtx {
+    let ctx = SigBuildCtx {}
+    if setup.raw.get_view("sources") is .Some(rows) && rows.is_array() {
+        for i in 0..rows.len() {
+            let .Some(row) = rows.at_view(i) else { continue }
+            let id = isocast.proto.text(row, "id", "")
+            if !id.is_empty() && ctx.src_raw_idx.get_cloned(id).is_none() {
+                let _ = ctx.src_raw_idx.insert(id, i)
+            }
+        }
+    }
+    if setup.raw.get_view("scenes") is .Some(rows) && rows.is_array() {
+        for i in 0..rows.len() {
+            let .Some(row) = rows.at_view(i) else { continue }
+            let id = isocast.proto.text(row, "id", "")
+            if !id.is_empty() && ctx.sc_raw_idx.get_cloned(id).is_none() {
+                let _ = ctx.sc_raw_idx.insert(id, i)
+            }
+        }
+    }
+    ctx
+}
+
+priv fn get_source_node(mut ctx: SigBuildCtx, setup: isocast.proto.Setup, sid: str) -> u64 {
+    if ctx.src_memo.get_cloned(sid) is .Some(ni) { return ni }
+    let node = SigSourceNode {}
+    if ctx.src_raw_idx.get_cloned(sid) is .Some(ri) &&
+        setup.raw.get_view("sources") is .Some(rows) &&
+        rows.at_view(ri) is .Some(row) {
+        node.found = true
+        let hf_raw = if row.get_view("history_frames") is .Some(hv) { hv.as_u64() ?? 0u64 } else { 0u64 }
+        node.history_frames = std.num.min(hf_raw, isocast.proto.MAX_HISTORY_FRAMES.to_u64()).to_u32()
+        let h = SigHasher {}
+        sig_str(mut h, "\u{0001}tsrc")
+        if row is .Object { keys, values } {
+            let order: Vec<u64> = []
+            for i in 0..keys.len() {
+                if !is_non_visual_source_key(keys.get(i)) { order.push(i) }
+            }
+            sort_key_indices(row, mut order)
+            sig_u64(mut h, order.len())
+            for idx in order {
+                let k = keys.get(idx)
+                sig_str(mut h, k)
+                if k == "filters" {
+                    hash_filter_chain(mut h, values.get(idx), 1)
+                } else {
+                    hash_json_value(mut h, values.get(idx), 1)
+                }
+                if h.overflow { break }
+            }
+        } else {
+            hash_json_value(mut h, row, 0)
+        }
+        if h.overflow {
+            node.ok = false
+        } else {
+            node.digest = sig_finish(h)
+            if row.get_view("filters") is .Some(flts) {
+                collect_enabled_mask_edges(flts, mut node.mask_sources, mut node.mask_scenes)
+            }
+        }
+    }
+    let ni = ctx.src_nodes.len()
+    ctx.src_nodes.push(node)
+    let _ = ctx.src_memo.insert(sid.clone(), ni)
+    ni
+}
+
+priv fn get_scene_node(mut ctx: SigBuildCtx, setup: isocast.proto.Setup, scid: str) -> u64 {
+    if ctx.sc_memo.get_cloned(scid) is .Some(ni) { return ni }
+    let node = SigSceneNode {}
+    if ctx.sc_raw_idx.get_cloned(scid) is .Some(ri) &&
+        setup.raw.get_view("scenes") is .Some(rows) &&
+        rows.at_view(ri) is .Some(sc) {
+        node.found = true
+        let h = SigHasher {}
+        sig_str(mut h, "\u{0001}tsc")
+        let seen_src = std.BTreeSet.new<str>()
+        let seen_sc = std.BTreeSet.new<str>()
+        if sc is .Object { keys, values } {
+            let order: Vec<u64> = []
+            for i in 0..keys.len() {
+                if !is_ignored_mask_scene_key(setup, keys.get(i), values.get(i)) { order.push(i) }
+            }
+            sort_key_indices(sc, mut order)
+            sig_u64(mut h, order.len())
+            for idx in order {
+                let k = keys.get(idx)
+                sig_str(mut h, k)
+                if k == "items" {
+                    hash_and_scan_scene_items(
+                        mut h, values.get(idx), true, 0, 1,
+                        mut node.src_refs, mut seen_src,
+                        mut node.sc_refs, mut seen_sc,
+                        mut node.has_anim, mut node.vis_nodes,
+                    )
+                } else if k == "filters" {
+                    hash_filter_chain(mut h, values.get(idx), 1)
+                } else {
+                    hash_json_value(mut h, values.get(idx), 1)
+                }
+                if h.overflow { break }
+            }
+        } else {
+            hash_json_value(mut h, sc, 0)
+        }
+        node.raw_rows = h.raw_rows
+        if h.overflow {
+            node.ok = false
+        } else {
+            node.digest = sig_finish(h)
+        }
+    }
+    let ni = ctx.sc_nodes.len()
+    ctx.sc_nodes.push(node)
+    let _ = ctx.sc_memo.insert(scid.clone(), ni)
+    ni
+}
+
+priv fn get_keyframes_digest(mut ctx: SigBuildCtx, setup: isocast.proto.Setup) -> Option<[u8; 32]> {
+    if !ctx.kf_done {
+        ctx.kf_done = true
+        let h = SigHasher {}
+        sig_str(mut h, "\u{0001}tkf")
+        if setup.raw.get_view("keyframes") is .Some(kfs) {
+            hash_json_value(mut h, kfs, 0)
+        } else {
+            sig_byte(mut h, 0u8)
+        }
+        if h.overflow {
+            ctx.kf_ok = false
+        } else {
+            ctx.kf_ok = true
+            ctx.kf_digest = sig_finish(h)
+        }
+    }
+    if ctx.kf_ok { .Some(ctx.kf_digest) } else { .None }
+}
+
+/// Compute the transitive visual-identity digest for `root_id`, or `.None` if
+/// any reachable dependency cannot be completely inspected within budget.
+///
+/// Traverses in strictly increasing `mask_depth` (`0..=MAX_MASK_DEPTH`), and
+/// within each `mask_depth` drains scenes in increasing `scene_depth`
+/// (`0..MAX_SCENE_NESTING`) before draining sources at that `mask_depth`.
+/// Every source is therefore expanded at most once at its minimum `mask_depth`,
+/// and a scene is re-expanded only when reached at a strictly smaller
+/// `scene_depth` (so a deeper path can never mask a shallower path).
+priv fn compute_source_temporal_digest(mut ctx: SigBuildCtx, setup: isocast.proto.Setup,
+    root_id: str) -> Option<([u8; 32], Vec<str>)> {
+    let max_md = isocast.proto.MAX_MASK_DEPTH
+    let max_sd = isocast.proto.MAX_SCENE_NESTING.to_u32()
+    let seen_src = std.BTreeMap.new<str, u32>()
+    let best_sc_sd = std.BTreeMap.new<str, u32>()
+    let reach_src: Vec<(str, u32, u64)> = []
+    let reach_sc: Vec<(str, u64)> = []
+    let cur_src: Vec<str> = [root_id.clone()]
+    let cur_sc_sd0: Vec<str> = []
+    let vis_nodes = 0u64
+    let raw_rows = 0u64
+    let edge_steps = 0u64
+    let has_anim = false
+
+    for md in 0u32..(max_md + 1u32) {
+        if cur_src.is_empty() && cur_sc_sd0.is_empty() { break }
+        let level = std.mem.take(mut cur_sc_sd0)
+        for sd in 0u32..max_sd {
+            if level.is_empty() { break }
+            let next_level: Vec<str> = []
+            for scid in level {
+                edge_steps += 1
+                if edge_steps > MAX_SIG_EDGE_STEPS { return .None }
+                let prev = best_sc_sd.get_cloned(scid)
+                if prev is .Some(prev_sd) && prev_sd <= sd { continue }
+                let first_time = prev.is_none()
+                let _ = best_sc_sd.insert(scid.clone(), sd)
+                let ni = get_scene_node(mut ctx, setup, scid)
+                if !ctx.sc_nodes[ni].ok { return .None }
+                if first_time {
+                    vis_nodes = vis_nodes.saturating_add(1).saturating_add(ctx.sc_nodes[ni].vis_nodes)
+                    raw_rows = raw_rows.saturating_add(ctx.sc_nodes[ni].raw_rows)
+                    if vis_nodes > MAX_SIG_VIS_NODES || raw_rows > MAX_SIG_TOTAL_RAW_ROWS { return .None }
+                    if ctx.sc_nodes[ni].has_anim { has_anim = true }
+                    reach_sc.push((scid.clone(), ni))
+                    for sref in ctx.sc_nodes[ni].src_refs {
+                        edge_steps += 1
+                        if edge_steps > MAX_SIG_EDGE_STEPS { return .None }
+                        if seen_src.get_cloned(sref).is_none() {
+                            cur_src.push(sref.clone())
+                        }
+                    }
+                }
+                if sd + 1u32 < max_sd {
+                    for nsc in ctx.sc_nodes[ni].sc_refs {
+                        edge_steps += 1
+                        if edge_steps > MAX_SIG_EDGE_STEPS { return .None }
+                        if best_sc_sd.get_cloned(nsc) is .Some(p) && p <= sd + 1u32 { continue }
+                        next_level.push(nsc.clone())
+                    }
+                }
+            }
+            level = move next_level
+        }
+
+        let next_src: Vec<str> = []
+        let next_sc_sd0: Vec<str> = []
+        for sid in cur_src {
+            edge_steps += 1
+            if edge_steps > MAX_SIG_EDGE_STEPS { return .None }
+            if seen_src.get_cloned(sid).is_some() { continue }
+            let _ = seen_src.insert(sid.clone(), md)
+            let ni = get_source_node(mut ctx, setup, sid)
+            if !ctx.src_nodes[ni].ok { return .None }
+            vis_nodes = vis_nodes.saturating_add(1)
+            if vis_nodes > MAX_SIG_VIS_NODES { return .None }
+            reach_src.push((sid.clone(), md, ni))
+            if md < max_md {
+                for ms in ctx.src_nodes[ni].mask_sources {
+                    edge_steps += 1
+                    if edge_steps > MAX_SIG_EDGE_STEPS { return .None }
+                    if seen_src.get_cloned(ms).is_none() {
+                        next_src.push(ms.clone())
+                    }
+                }
+                for msc in ctx.src_nodes[ni].mask_scenes {
+                    edge_steps += 1
+                    if edge_steps > MAX_SIG_EDGE_STEPS { return .None }
+                    if best_sc_sd.get_cloned(msc) is .Some(p) && p == 0u32 { continue }
+                    next_sc_sd0.push(msc.clone())
+                }
+            }
+        }
+        cur_src = move next_src
+        cur_sc_sd0 = move next_sc_sd0
+    }
+
+    let kf_opt: Option<[u8; 32]> = if has_anim {
+        let .Some(kd) = get_keyframes_digest(mut ctx, setup) else { return .None }
+        .Some(kd)
+    } else { .None }
+
+    reach_src.sort_by { a, b => a.0.cmp(b.0) }
+    reach_sc.sort_by { a, b => a.0.cmp(b.0) }
+
+    let h = SigHasher {}
+    sig_str(mut h, "\u{0001}tsig-v2")
+    sig_str(mut h, root_id)
+    sig_u64(mut h, reach_src.len())
+    for (sid, md, ni) in reach_src {
+        sig_str(mut h, sid)
+        sig_u64(mut h, md.to_u64())
+        if ctx.src_nodes[ni].found {
+            sig_byte(mut h, 1u8)
+            sig_bytes(mut h, ctx.src_nodes[ni].digest)
+            if sid != root_id {
+                sig_u64(mut h, ctx.src_nodes[ni].history_frames.to_u64())
+            }
+        } else {
+            sig_byte(mut h, 0u8)
+        }
+    }
+    sig_u64(mut h, reach_sc.len())
+    for (scid, ni) in reach_sc {
+        sig_str(mut h, scid)
+        if ctx.sc_nodes[ni].found {
+            sig_byte(mut h, 1u8)
+            sig_bytes(mut h, ctx.sc_nodes[ni].digest)
+        } else {
+            sig_byte(mut h, 0u8)
+        }
+    }
+    if !reach_sc.is_empty() {
+        sig_u64(mut h, setup.canvas.width.to_u64())
+        sig_u64(mut h, setup.canvas.height.to_u64())
+        sig_u64(mut h, setup.canvas.bit_depth.to_u64())
+    }
+    if kf_opt is .Some(kd) {
+        sig_byte(mut h, 1u8)
+        sig_bytes(mut h, kd)
+    } else {
+        sig_byte(mut h, 0u8)
+    }
+    if h.overflow { return .None }
+    let sc_ids: Vec<str> = [scid.clone() for (scid, _) in reach_sc]
+    .Some((sig_finish(h), sc_ids))
+}
+
+priv fn temporal_ring_id_from_digest(src_id: str, digest: [u8; 32], sub_layer: u64, motion_tag: u64) -> u64 {
+    let buf = Vec.with_capacity_u8(72 + src_id.len())
+    push_delay_str(mut buf, "\u{0001}tring")
+    push_delay_str(mut buf, src_id)
+    buf.push_bytes(digest)
+    push_delay_u64(mut buf, sub_layer)
+    push_delay_u64(mut buf, motion_tag)
+    let out: [u8; 32] = std.crypto.sha256(buf.view_of())
+    let low = 0u64
+    for i in 0..8 {
+        low |= out[i].to_u64() << (i * 8)
+    }
+    (0x4u64 << 60) | (low & 0x0fff_ffff_ffff_ffffu64)
+}
+
+priv fn next_install_seq(prev: u64) -> u64 {
+    let n = prev.wrapping_add(1u64)
+    if n == 0u64 { 1u64 } else { n }
+}
+
+priv fn build_temporal_sig_cache(setup: isocast.proto.Setup, version: u64, pinned: bool, install_seq: u64) -> TemporalSigCache {
+    let seq = if install_seq == 0u64 { 1u64 } else { install_seq }
+    let cache = TemporalSigCache { valid: true, pinned, version, install_seq: seq }
+    if !setup_has_temporal(setup) { return cache }
+    let ctx = sig_build_ctx_new(setup)
+    for src in setup.sources {
+        if src.history_frames == 0 || cache.entries.get_cloned(src.id).is_some() { continue }
+        let entry = match compute_source_temporal_digest(mut ctx, setup, src.id) {
+            .Some((d, sc_ids)) => {
+                let has_ms = !sc_ids.is_empty()
+                if has_ms { let _ = cache.mask_scenes.insert(src.id.clone(), sc_ids) }
+                TemporalSigEntry {
+                    ok: true,
+                    has_mask_scenes: has_ms,
+                    digest: d,
+                    id0: temporal_ring_id_from_digest(src.id, d, 0, 0),
+                    id1: if src.kind == "slideshow" { temporal_ring_id_from_digest(src.id, d, 1, 0) } else { 0u64 },
+                }
+            },
+            .None => TemporalSigEntry { ok: false },
+        }
+        let _ = cache.entries.insert(src.id.clone(), entry)
+    }
+    cache
+}
+
+/// Rebuild and pin the temporal signature cache when the media thread installs
+/// a new setup (including initial version 0).
+priv fn sync_temporal_sig_cache(mut cache: TemporalSigCache, setup: isocast.proto.Setup, version: u64) {
+    let seq = next_install_seq(cache.install_seq)
+    cache = build_temporal_sig_cache(setup, version, true, seq)
+}
+
+/// Ensure `cache` matches `version`. Unpinned callers with default `version == 0`
+/// always rebuild so callers reusing a `LayoutCache` across distinct unversioned
+/// setups never observe a stale signature.
+priv fn ensure_temporal_sig_cache(mut cache: TemporalSigCache, setup: isocast.proto.Setup, version: u64) {
+    if cache.valid && cache.version == version && (cache.pinned || version != 0) { return }
+    let pinned = cache.pinned
+    let seq = next_install_seq(cache.install_seq)
+    cache = build_temporal_sig_cache(setup, version, pinned, seq)
+}
+
+priv fn scene_has_edit_motion(sm: SceneMotion, at_ns: i64) -> bool {
+    if !sm.vis_changes.is_empty() {
+        for (_, vc) in sm.vis_changes.entries_cloned() {
+            if eval_vis_look(vc, at_ns).is_some() { return true }
+        }
+    }
+    if !sm.enters.is_empty() {
+        for (_, en) in sm.enters.entries_cloned() {
+            let elapsed = std.num.max(0i64, at_ns.saturating_sub(en.began_ns))
+            if !owned_anim_finished(en.anim, elapsed) { return true }
+        }
+    }
+    if !sm.exits.is_empty() {
+        for ex in sm.exits {
+            let elapsed = std.num.max(0i64, at_ns.saturating_sub(ex.began_ns))
+            if !owned_anim_finished(ex.anim, elapsed) { return true }
+        }
+    }
+    if !sm.changes.is_empty() {
+        for (path, ch) in sm.changes.entries_cloned() {
+            let target = if sm.tree.by_path.get_cloned(path) is .Some(ni) && ni < sm.tree.nodes.len() {
+                sm.tree.nodes[ni].snap.clone()
+            } else {
+                ItemSnap {}
+            }
+            if node_change_active(ch, target, at_ns) { return true }
+        }
+    }
+    false
+}
+
+/// Non-zero tag while any reachable main-canvas mask scene still has unexpired
+/// edit-induced motion at `at_ns` (including scenes no longer drawn whose maps
+/// have not been swept). Keyed on `install_seq` and the sorted set of still-
+/// active reachable scene IDs so both mid-transition installs and settlement of
+/// any individual scene invalidate the ring, returning `0` once all motion ends.
+priv fn mask_motion_tag(lcache: LayoutCache, src_id: str, has_mask_scenes: bool, covered: bool, at_ns: i64) -> u64 {
+    if covered || lcache.anim.covered || !has_mask_scenes || lcache.anim.scenes.is_empty() { return 0u64 }
+    let any_nonempty = lcache.anim.scenes.any { sm =>
+        sm.canvas_id.is_empty() && !sm.sized &&
+            (!sm.changes.is_empty() || !sm.enters.is_empty() || !sm.exits.is_empty() || !sm.vis_changes.is_empty())
+    }
+    if !any_nonempty { return 0u64 }
+    let .Some(sc_ids) = lcache.temporal_sigs.mask_scenes.get_cloned(src_id) else { return 0u64 }
+    let active: Vec<str> = []
+    for sm in lcache.anim.scenes {
+        if sm.canvas_id.is_empty() && !sm.sized && sc_ids.contains(sm.scene_id) &&
+            !active.contains(sm.scene_id) && scene_has_edit_motion(sm, at_ns) {
+            active.push(sm.scene_id.clone())
+        }
+    }
+    if active.is_empty() { return 0u64 }
+    active.sort_by { a, b => a.cmp(b) }
+    let seq = if lcache.temporal_sigs.install_seq == 0u64 { 1u64 } else { lcache.temporal_sigs.install_seq }
+    let buf = Vec.with_capacity_u8(32 + active.len() * 16)
+    push_delay_str(mut buf, "\u{0001}tmotion")
+    push_delay_u64(mut buf, seq)
+    push_delay_u64(mut buf, active.len())
+    for sid in active { push_delay_str(mut buf, sid) }
+    let digest: [u8; 32] = std.crypto.sha256(buf.view_of())
+    let tag = 0u64
+    for i in 0..8 {
+        tag |= digest[i].to_u64() << (i * 8)
+    }
+    if tag == 0u64 { 1u64 } else { tag }
+}
+
+priv fn lookup_temporal_ring_id(cache: TemporalSigCache, src_id: str, sub_layer: u64) -> Option<u64> {
+    let .Some(e) = cache.entries.get_cloned(src_id) else { return .None }
+    if !e.ok { return .None }
+    if sub_layer == 0 { return .Some(e.id0) }
+    if sub_layer == 1 && e.id1 != 0 { return .Some(e.id1) }
+    .Some(temporal_ring_id_from_digest(src_id, e.digest, sub_layer, 0))
+}
+
+priv fn lookup_temporal_ring_id_live(lcache: LayoutCache, src_id: str, sub_layer: u64, covered: bool, at_ns: i64) -> Option<u64> {
+    let .Some(e) = lcache.temporal_sigs.entries.get_cloned(src_id) else { return .None }
+    if !e.ok { return .None }
+    let tag = mask_motion_tag(lcache, src_id, e.has_mask_scenes, covered, at_ns)
+    if tag == 0u64 {
+        if sub_layer == 0 { return .Some(e.id0) }
+        if sub_layer == 1 && e.id1 != 0 { return .Some(e.id1) }
+    }
+    .Some(temporal_ring_id_from_digest(src_id, e.digest, sub_layer, tag))
+}
+
+priv fn temporal_ring_id(setup: isocast.proto.Setup, src: isocast.proto.Source, sub_layer: u64) -> Option<u64> {
+    let ctx = sig_build_ctx_new(setup)
+    let .Some((d, _)) = compute_source_temporal_digest(mut ctx, setup, src.id) else { return .None }
+    .Some(temporal_ring_id_from_digest(src.id, d, sub_layer, 0))
+}
+
+test "temporal dependency signature follows rendered mask graph and fails closed on overflow" {
+    // 1. Hidden long chain and visible long chain cannot shadow a shorter visible path;
+    //    scene_depth and mask_depth are tracked separately and scene_depth resets on mask_scene.
+    let chain_srcs: Vec<str> = [
+        r##"{"id":"gate","kind":"color","color":"#ffffff"}"##,
+        r##"{"id":"join","kind":"color","color":"#ffffff","filters":[{"kind":"source_mask","mask_source":"gate"}]}"##,
+        r##"{"id":"front","kind":"color","color":"#ffffff","filters":[{"kind":"source_mask","mask_scene":"f2"}]}"##,
+        r##"{"id":"fmid","kind":"color","color":"#ffffff","filters":[{"kind":"source_mask","mask_scene":"f3"}]}"##,
+        r##"{"id":"hmid","kind":"color","color":"#ffffff","filters":[{"kind":"source_mask","mask_scene":"t0"}]}"##,
+        r##"{"id":"subj","kind":"color","color":"#ff0000","history_frames":10,"filters":[{"kind":"source_mask","mask_scene":"matte"}]}"##,
+    ]
+    let chain_scs: Vec<str> = [
+        r#"{"id":"main","items":[]}"#,
+        r#"{"id":"matte","items":[{"scene":"h1","visible":false},{"source":"front"}]}"#,
+        r#"{"id":"f2","items":[{"source":"fmid"}]}"#,
+        r#"{"id":"f3","items":[{"source":"join"}]}"#,
+    ]
+    for i in 1..8 {
+        let row = if i < 7 { "{\"scene\":\"h${i + 1}\"}" } else { "{\"source\":\"hmid\"}" }
+        chain_scs.push("{\"id\":\"h$i\",\"items\":[$row]}")
+    }
+    for i in 0..8 {
+        let row = if i < 7 { "{\"scene\":\"t${i + 1}\"}" } else { "{\"source\":\"join\"}" }
+        chain_scs.push("{\"id\":\"t$i\",\"items\":[$row]}")
+    }
+    let ch_json = "{\"version\":1,\"canvas\":{\"width\":160,\"height\":90,\"fps\":30},\"sources\":[${std.text.join(chain_srcs, ",")}],\"scenes\":[${std.text.join(chain_scs, ",")}]}"
+    let ch_a = isocast.proto.parse_setup(ch_json)?
+    let ch_b = isocast.proto.from_setup(isocast.proto.setup_patch(ch_a.raw,
+        isocast.proto.parse_json(r##"{"sources":[{"id":"gate","color":"#000000"}]}"##)?))?
+    let ch_si = ch_a.sources.find_index { s => s.id == "subj" } ?? 0
+    let r_a = temporal_ring_id(ch_a, ch_a.sources[ch_si], 0)
+    let r_b = temporal_ring_id(ch_b, ch_b.sources[ch_si], 0)
+    assert r_a.is_some() && r_b.is_some() && r_a != r_b
+
+    // 2. Non-dominated 2D (mask_depth, scene_depth) revisit: `shared` is first reached
+    //    at (md=1, sd=7) where its nested `leaf` cannot expand, then via a visible
+    //    mask hop at (md=2, sd=0) where `leaf` -> `gate` IS rendered.
+    let p_scs: Vec<str> = [
+        r#"{"id":"m1","items":[{"scene":"d1"},{"source":"hop"}]}"#,
+        r#"{"id":"d1","items":[{"scene":"d2"}]}"#,
+        r#"{"id":"d2","items":[{"scene":"d3"}]}"#,
+        r#"{"id":"d3","items":[{"scene":"d4"}]}"#,
+        r#"{"id":"d4","items":[{"scene":"d5"}]}"#,
+        r#"{"id":"d5","items":[{"scene":"d6"}]}"#,
+        r#"{"id":"d6","items":[{"scene":"shared"}]}"#,
+        r#"{"id":"shared","items":[{"scene":"leaf"}]}"#,
+        r#"{"id":"leaf","items":[{"source":"gate"}]}"#,
+    ]
+    let p_srcs: Vec<str> = [
+        r##"{"id":"gate","kind":"color","color":"#ffffff"}"##,
+        r##"{"id":"hop","kind":"color","color":"#ffffff","filters":[{"kind":"source_mask","mask_scene":"shared"}]}"##,
+        r##"{"id":"subj","kind":"color","color":"#ff0000","history_frames":10,"filters":[{"kind":"source_mask","mask_scene":"m1"}]}"##,
+    ]
+    let p_json = "{\"version\":1,\"canvas\":{\"width\":160,\"height\":90,\"fps\":30},\"sources\":[${std.text.join(p_srcs, ",")}],\"scenes\":[${std.text.join(p_scs, ",")}]}"
+    let p_a = isocast.proto.parse_setup(p_json)?
+    let p_b = isocast.proto.from_setup(isocast.proto.setup_patch(p_a.raw,
+        isocast.proto.parse_json(r##"{"sources":[{"id":"gate","color":"#000000"}]}"##)?))?
+    let p_si = p_a.sources.find_index { s => s.id == "subj" } ?? 0
+    assert temporal_ring_id(p_a, p_a.sources[p_si], 0).is_some()
+    assert temporal_ring_id(p_a, p_a.sources[p_si], 0) != temporal_ring_id(p_b, p_b.sources[p_si], 0)
+
+    // 3. Exact MAX_MASK_DEPTH (16) boundary: step 16 is included, step 17 is not drawn.
+    let d_srcs: Vec<str> = [r##"{"id":"s17","kind":"color","color":"#ffffff"}"##]
+    let k = 16u32
+    while true {
+        let hf = if k == 0 { ",\"history_frames\":4" } else { "" }
+        d_srcs.push("{\"id\":\"s$k\",\"kind\":\"color\",\"color\":\"#ffffff\"$hf,\"filters\":[{\"kind\":\"source_mask\",\"mask_source\":\"s${k + 1}\"}]}")
+        if k == 0 { break }
+        k -= 1
+    }
+    let d_a = isocast.proto.parse_setup("{\"version\":1,\"canvas\":{\"width\":64,\"height\":64,\"fps\":30},\"sources\":[${std.text.join(d_srcs, ",")}],\"scenes\":[{\"id\":\"main\",\"items\":[]}]}")?
+    let d_16 = isocast.proto.from_setup(isocast.proto.setup_patch(d_a.raw,
+        isocast.proto.parse_json(r##"{"sources":[{"id":"s16","color":"#000000"}]}"##)?))?
+    let d_17 = isocast.proto.from_setup(isocast.proto.setup_patch(d_a.raw,
+        isocast.proto.parse_json(r##"{"sources":[{"id":"s17","color":"#000000"}]}"##)?))?
+    let d_si = d_a.sources.find_index { s => s.id == "s0" } ?? 0
+    let id_da = temporal_ring_id(d_a, d_a.sources[d_si], 0)
+    assert id_da.is_some()
+    assert id_da != temporal_ring_id(d_16, d_16.sources[d_si], 0)
+    assert id_da == temporal_ring_id(d_17, d_17.sources[d_si], 0)
+
+    // 4. Hidden rows do not exhaust the visible-node budget; visible rows over
+    //    MAX_LAYOUT_NODES fail closed (.None), blank active temporal layers, and
+    //    are omitted from active delay ring IDs.
+    let hid_rows: Vec<str> = [r#"{"id":"g","source":"gate"}"#]
+    for i in 0..4093 {
+        hid_rows.push("{\"id\":\"h$i\",\"source\":\"gate\",\"visible\":false}")
+    }
+    let hid_srcs = r##"{"id":"gate","kind":"color","color":"#ffffff"},{"id":"subj","kind":"color","color":"#ff0000","history_frames":10,"filters":[{"kind":"source_mask","mask_scene":"matte"}]}"##
+    let hid_a = isocast.proto.parse_setup("{\"version\":1,\"canvas\":{\"width\":64,\"height\":64,\"fps\":30},\"sources\":[$hid_srcs],\"scenes\":[{\"id\":\"matte\",\"items\":[${std.text.join(hid_rows, ",")}]}]}")?
+    let hid_b = isocast.proto.from_setup(isocast.proto.setup_patch(hid_a.raw,
+        isocast.proto.parse_json(r##"{"sources":[{"id":"gate","color":"#000000"}]}"##)?))?
+    let ha = temporal_ring_id(hid_a, hid_a.sources[1], 0)
+    let hb = temporal_ring_id(hid_b, hid_b.sources[1], 0)
+    assert ha.is_some() && hb.is_some() && ha != hb
+
+    let vis_rows: Vec<str> = []
+    for i in 0..4096 {
+        vis_rows.push("{\"id\":\"v$i\",\"source\":\"gate\"}")
+    }
+    let ov_srcs = r##"{"id":"gate","kind":"color","color":"#ffffff"},{"id":"subj","kind":"color","color":"#ff0000","width":64,"height":64,"history_frames":10,"filters":[{"kind":"source_mask","mask_scene":"matte"}]}"##
+    let ov_main = r#"{"id":"fz","source":"subj","rect":{"x":0,"y":0,"width":32,"height":64},"temporal":{"freeze":true}},{"id":"lv","source":"subj","rect":{"x":32,"y":0,"width":32,"height":64}}"#
+    let ov = isocast.proto.parse_setup("{\"version\":1,\"canvas\":{\"width\":64,\"height\":64,\"fps\":30},\"sources\":[$ov_srcs],\"scenes\":[{\"id\":\"main\",\"items\":[$ov_main]},{\"id\":\"matte\",\"items\":[${std.text.join(vis_rows, ",")}]}]}")?
+    assert temporal_ring_id(ov, ov.sources[1], 0).is_none()
+    let ov_lc = LayoutCache {}
+    sync_temporal_sig_cache(mut ov_lc.temporal_sigs, ov, 1)
+    let ov_ids: Vec<u64> = []
+    append_temporal_ring_ids(ov, mut ov_lc, 1, 0, mut ov_ids)
+    assert ov_ids.is_empty()
+    let ov_sc = compositor.Scene.new(64, 64, 1)
+    ov_sc.layers.push(compositor.Layer.solid(1, compositor.Rgba.black(), compositor.Rect.new(0.0, 0.0, 32.0, 64.0), 1))
+    let ov_st = ResolveStatus {}
+    let ov_view = View { width: 64, height: 64, slot: .Some(0u64) }
+    apply_item_temporal(mut ov_sc, 0, ov, ov.sources[1], ov.scenes[0].items[0], 0, "", ov_view, mut ov_lc, 1, false, 0, mut ov_st)
+    assert !ov_sc.layers[0].visible && ov_st.incomplete && ov_sc.layers[0].pass_bindings.is_empty()
+    ov_sc.layers.push(compositor.Layer.solid(2, compositor.Rgba.black(), compositor.Rect.new(32.0, 0.0, 32.0, 64.0), 2))
+    let lv_st = ResolveStatus {}
+    apply_item_temporal(mut ov_sc, 1, ov, ov.sources[1], ov.scenes[0].items[1], 0, "", ov_view, mut ov_lc, 1, false, 0, mut lv_st)
+    assert ov_sc.layers[1].visible && !lv_st.incomplete && ov_sc.layers[1].pass_bindings.is_empty()
+
+    // 5. Disabled filters, unrelated scenes, extra-canvas layouts on a mask_scene,
+    //    and keyframes for non-animated mask scenes do not reset the ring;
+    //    keyframes DO reset the ring when a visible mask_scene item animates;
+    //    cycles terminate and adding a previously missing mask_source resets.
+    let u_a = isocast.proto.parse_setup(r##"{
+        "version": 1,
+        "canvas": {"width": 64, "height": 64, "fps": 30},
+        "canvases": [{"id": "sq", "width": 64, "height": 64}],
+        "keyframes": [{"id": "kf", "frames": [{"at": 0, "x": 0}, {"at": 1, "x": 10}]}],
+        "sources": [
+            {"id": "gate", "kind": "color", "color": "#ffffff"},
+            {"id": "plain", "kind": "color", "color": "#ff0000", "history_frames": 4,
+             "filters": [{"kind": "shape_mask", "enabled": false, "shape": "circle"},
+                         {"kind": "source_mask", "mask_scene": "ms"}]},
+            {"id": "anim", "kind": "color", "color": "#ff0000", "history_frames": 4,
+             "filters": [{"kind": "source_mask", "mask_scene": "msa"}]},
+            {"id": "cyc", "kind": "color", "color": "#ff0000", "history_frames": 4,
+             "filters": [{"kind": "source_mask", "mask_source": "cyc"}]},
+            {"id": "miss", "kind": "color", "color": "#ff0000", "history_frames": 4,
+             "filters": [{"kind": "source_mask", "mask_source": "later"}]}
+        ],
+        "scenes": [
+            {"id": "ms", "items": [{"source": "gate"}], "sq": {"items": []}},
+            {"id": "msa", "items": [{"source": "gate", "animations": [{"keyframes": "kf", "duration_ms": 500}]}]},
+            {"id": "other", "items": []}
+        ]
+    }"##)?
+    let u_b = isocast.proto.from_setup(isocast.proto.setup_patch(u_a.raw,
+        isocast.proto.parse_json(r##"{
+            "keyframes": [{"id": "kf", "frames": [{"at": 0, "x": 0}, {"at": 1, "x": 50}]}],
+            "sources": [{"id": "plain", "filters": [
+                {"kind": "shape_mask", "enabled": false, "shape": "rect"},
+                {"kind": "source_mask", "mask_scene": "ms"}
+            ]}],
+            "scenes": [
+                {"id": "ms", "name": "Renamed", "sq": {"items": [{"source": "gate"}]}},
+                {"id": "other", "items": [{"source": "gate"}]}
+            ]
+        }"##)?))?
+    assert temporal_ring_id(u_a, u_a.sources[1], 0) == temporal_ring_id(u_b, u_b.sources[1], 0)
+    assert temporal_ring_id(u_a, u_a.sources[2], 0) != temporal_ring_id(u_b, u_b.sources[2], 0)
+    assert temporal_ring_id(u_a, u_a.sources[3], 0).is_some()
+    let u_c = isocast.proto.from_setup(isocast.proto.setup_patch(u_a.raw,
+        isocast.proto.parse_json(r##"{"sources":[{"id":"later","kind":"color","color":"#000000"}]}"##)?))?
+    assert temporal_ring_id(u_a, u_a.sources[4], 0) != temporal_ring_id(u_c, u_c.sources[4], 0)
+
+    // 6. Unpinned cache rebuilds at version 0; pinned cache holds until sync or version bump.
+    let unpinned = TemporalSigCache {}
+    ensure_temporal_sig_cache(mut unpinned, ch_a, 0)
+    let u0 = lookup_temporal_ring_id(unpinned, "subj", 0)
+    ensure_temporal_sig_cache(mut unpinned, ch_b, 0)
+    let u1 = lookup_temporal_ring_id(unpinned, "subj", 0)
+    assert u0 == r_a && u1 == r_b
+    let pinned = TemporalSigCache {}
+    sync_temporal_sig_cache(mut pinned, ch_a, 0)
+    ensure_temporal_sig_cache(mut pinned, ch_b, 0)
+    assert lookup_temporal_ring_id(pinned, "subj", 0) == r_a
+    sync_temporal_sig_cache(mut pinned, ch_b, 1)
+    assert lookup_temporal_ring_id(pinned, "subj", 0) == r_b
+
+    // 7. Visible children nested past MAX_LAYOUT_DEPTH fail closed (.None), and
+    //    crossing MAX_FILTERS_PER_CHAIN via disabled filters changes the signature.
+    let deep_item = isocast.proto.object([
+        ("id", isocast.proto.string("leaf")),
+        ("source", isocast.proto.string("gate")),
+    ])
+    for _ in 0..isocast.proto.MAX_LAYOUT_DEPTH {
+        deep_item = isocast.proto.object([("children", isocast.proto.array([deep_item]))])
+    }
+    let deep_doc = isocast.proto.object([
+        ("version", isocast.proto.value(1u64)),
+        ("canvas", isocast.proto.object([
+            ("width", isocast.proto.value(64u64)),
+            ("height", isocast.proto.value(64u64)),
+            ("fps", isocast.proto.value(30u64)),
+        ])),
+        ("sources", isocast.proto.parse_json("[$hid_srcs]")?),
+        ("scenes", isocast.proto.array([isocast.proto.object([
+            ("id", isocast.proto.string("matte")),
+            ("items", isocast.proto.array([deep_item])),
+        ])])),
+    ])
+    let deep_s = isocast.proto.from_setup(deep_doc)?
+    assert temporal_ring_id(deep_s, deep_s.sources[1], 0).is_none()
+
+    let flts64: Vec<str> = []
+    for _ in 0..isocast.proto.MAX_FILTERS_PER_CHAIN {
+        flts64.push(r#"{"kind":"sharpen","enabled":false}"#)
+    }
+    let flts65 = flts64.clone()
+    flts65.push(r#"{"kind":"sharpen","enabled":false}"#)
+    let s64 = isocast.proto.parse_setup("{\"version\":1,\"canvas\":{\"width\":64,\"height\":64,\"fps\":30},\"sources\":[{\"id\":\"s\",\"kind\":\"color\",\"color\":\"#ff0000\",\"history_frames\":4,\"filters\":[${std.text.join(flts64, ",")}]}],\"scenes\":[{\"id\":\"main\",\"items\":[]}]}")?
+    let s65 = isocast.proto.parse_setup("{\"version\":1,\"canvas\":{\"width\":64,\"height\":64,\"fps\":30},\"sources\":[{\"id\":\"s\",\"kind\":\"color\",\"color\":\"#ff0000\",\"history_frames\":4,\"filters\":[${std.text.join(flts65, ",")}]}],\"scenes\":[{\"id\":\"main\",\"items\":[]}]}")?
+    assert temporal_ring_id(s64, s64.sources[0], 0) != temporal_ring_id(s65, s65.sources[0], 0)
+
+    // 8. Hidden rows' own content (equal row count: layout mode toggle and
+    //    animation-budget runs) is hashed into the mask scene digest without
+    //    following their dependencies; hidden rows with hide_transition or exit
+    //    DO follow their dependencies.
+    let hr_a = isocast.proto.parse_setup(r##"{
+        "version": 1,
+        "canvas": {"width": 64, "height": 64, "fps": 30},
+        "sources": [
+            {"id": "white", "kind": "color", "color": "#ffffff"},
+            {"id": "dormant", "kind": "color", "color": "#ffffff"},
+            {"id": "fading", "kind": "color", "color": "#ffffff"},
+            {"id": "subj", "kind": "color", "color": "#ff0000", "history_frames": 8,
+             "filters": [{"kind": "source_mask", "mask_scene": "matte"}]}
+        ],
+        "scenes": [{"id": "matte", "items": [
+            {"id": "gate", "source": "white", "fit": "stretch"},
+            {"id": "hid", "source": "dormant", "visible": false},
+            {"id": "htr", "source": "fading", "visible": false, "hide_transition": {"kind": "fade", "duration_ms": 1000}}
+        ]}]
+    }"##)?
+    let hr_lay = isocast.proto.from_setup(isocast.proto.setup_patch(hr_a.raw,
+        isocast.proto.parse_json(r#"{"scenes":[{"id":"matte","items":[{"id":"hid","layout":{}}]}]}"#)?))?
+    let hr_anim = isocast.proto.from_setup(isocast.proto.setup_patch(hr_a.raw,
+        isocast.proto.parse_json(r#"{"scenes":[{"id":"matte","items":[{"id":"hid","animations":[{"keyframes":"fade-in","duration_ms":500}]}]}]}"#)?))?
+    let hr_dorm = isocast.proto.from_setup(isocast.proto.setup_patch(hr_a.raw,
+        isocast.proto.parse_json(r##"{"sources":[{"id":"dormant","color":"#000000"}]}"##)?))?
+    let hr_fade = isocast.proto.from_setup(isocast.proto.setup_patch(hr_a.raw,
+        isocast.proto.parse_json(r##"{"sources":[{"id":"fading","color":"#000000"}]}"##)?))?
+    let hr_id = temporal_ring_id(hr_a, hr_a.sources[3], 0)
+    assert hr_id.is_some()
+    assert hr_id != temporal_ring_id(hr_lay, hr_lay.sources[3], 0)
+    assert hr_id != temporal_ring_id(hr_anim, hr_anim.sources[3], 0)
+    assert hr_id == temporal_ring_id(hr_dorm, hr_dorm.sources[3], 0)
+    assert hr_id != temporal_ring_id(hr_fade, hr_fade.sources[3], 0)
+
+    // 9. Active edit-induced motion on a reachable mask scene isolates the ring
+    //    without blanking, advances on mid-transition setup installs (covering
+    //    removed exit rows), and resets again to the settled ring once motion ends.
+    let m_lc = LayoutCache {}
+    sync_temporal_sig_cache(mut m_lc.temporal_sigs, hr_a, 1)
+    let m_settled = lookup_temporal_ring_id_live(m_lc, "subj", 0, false, 0)
+    assert m_settled == hr_id
+    let sm = empty_scene_motion()
+    sm.scene_id = "matte"
+    sm.canvas_id = ""
+    sm.sized = false
+    let _ = sm.vis_changes.insert("matte/htr", ActiveVisChange {
+        showing: false, began_ns: 0,
+        spec: ItemVisSpec { duration_ns: 1000 * NS_PER_MS, ease: .Linear },
+    })
+    m_lc.anim.scenes.push(sm)
+    let m_mid1 = lookup_temporal_ring_id_live(m_lc, "subj", 0, false, 200 * NS_PER_MS)
+    assert m_mid1.is_some() && m_mid1 != m_settled
+    // An unrelated setup install while matte is still animating gets a fresh ring
+    // (e.g. an edited source referenced only by a removed exit ghost).
+    sync_temporal_sig_cache(mut m_lc.temporal_sigs, hr_dorm, 2)
+    let m_mid2 = lookup_temporal_ring_id_live(m_lc, "subj", 0, false, 400 * NS_PER_MS)
+    assert m_mid2.is_some() && m_mid2 != m_mid1 && m_mid2 != m_settled
+    // Cover ignores live SceneMotion.
+    assert lookup_temporal_ring_id_live(m_lc, "subj", 0, true, 400 * NS_PER_MS) == m_settled
+    // Advancing past duration settles the ring WITHOUT clearing vis_changes
+    // (e.g. an undrawn scene whose motion map was never swept).
+    let m_after = lookup_temporal_ring_id_live(m_lc, "subj", 0, false, 1000 * NS_PER_MS)
+    assert !m_lc.anim.scenes[0].vis_changes.is_empty()
+    assert m_after == m_settled && m_after != m_mid2
+    sync_temporal_sig_cache(mut m_lc.temporal_sigs, hr_a, 3)
+    assert lookup_temporal_ring_id_live(m_lc, "subj", 0, false, 1200 * NS_PER_MS) == m_settled
+
+    // 9b. Undrawn opacity-0 nested scene with stale vis_changes and property
+    //     interpolation: settling `matte` while `sub` is still active changes
+    //     the ring, and once `sub` also expires (without clearing its maps) the
+    //     ring returns to the settled ID.
+    let mn = isocast.proto.parse_setup(r##"{
+        "version": 1,
+        "canvas": {"width": 64, "height": 64, "fps": 30},
+        "sources": [
+            {"id": "white", "kind": "color", "color": "#ffffff"},
+            {"id": "black", "kind": "color", "color": "#000000"},
+            {"id": "subj", "kind": "color", "color": "#ff0000", "history_frames": 8,
+             "filters": [{"kind": "source_mask", "mask_scene": "matte"}]}
+        ],
+        "scenes": [
+            {"id": "sub", "items": [{"id": "b", "source": "black", "visible": false, "hide_transition": {"kind": "fade", "duration_ms": 2000}}]},
+            {"id": "matte", "items": [
+                {"id": "ns", "scene": "sub", "opacity": 0.0},
+                {"id": "g", "source": "white", "visible": false, "hide_transition": {"kind": "fade", "duration_ms": 500}}
+            ]}
+        ]
+    }"##)?
+    let mn_lc = LayoutCache {}
+    sync_temporal_sig_cache(mut mn_lc.temporal_sigs, mn, 1)
+    let mn_settled = lookup_temporal_ring_id_live(mn_lc, "subj", 0, false, 0)
+    let sm_m = empty_scene_motion()
+    sm_m.scene_id = "matte"
+    let _ = sm_m.vis_changes.insert("matte/g", ActiveVisChange {
+        showing: false, began_ns: 0,
+        spec: ItemVisSpec { duration_ns: 500 * NS_PER_MS, ease: .Linear },
+    })
+    let sm_s = empty_scene_motion()
+    sm_s.scene_id = "sub"
+    let _ = sm_s.vis_changes.insert("sub/b", ActiveVisChange {
+        showing: false, began_ns: 0,
+        spec: ItemVisSpec { duration_ns: 1500 * NS_PER_MS, ease: .Linear },
+    })
+    let ch_s = NodeChangeState {
+        opacity: .Some(ChangeTrack {
+            len: 1, from: pack1(1.0), vel: [0.0f32; 7], to: pack1(0.0),
+            began_ns: 0, duration_ns: 2000 * NS_PER_MS, easing: .Linear,
+        }),
+    }
+    let _ = sm_s.changes.insert("sub/b", ch_s)
+    mn_lc.anim.scenes.push(sm_m)
+    mn_lc.anim.scenes.push(sm_s)
+    let mn_both = lookup_temporal_ring_id_live(mn_lc, "subj", 0, false, 200 * NS_PER_MS)
+    let mn_sub_only = lookup_temporal_ring_id_live(mn_lc, "subj", 0, false, 800 * NS_PER_MS)
+    let mn_chg_only = lookup_temporal_ring_id_live(mn_lc, "subj", 0, false, 1700 * NS_PER_MS)
+    let mn_done = lookup_temporal_ring_id_live(mn_lc, "subj", 0, false, 2000 * NS_PER_MS)
+    assert mn_both.is_some() && mn_both != mn_settled
+    assert mn_sub_only.is_some() && mn_sub_only != mn_both && mn_sub_only != mn_settled
+    assert mn_chg_only == mn_sub_only
+    assert mn_done == mn_settled
+
+    // 10. Non-root reachable source history_frames is part of the outer digest,
+    //     while the root source's own history_frames remains excluded.
+    let hf_a = isocast.proto.parse_setup(r##"{
+        "version": 1,
+        "canvas": {"width": 64, "height": 64, "fps": 30},
+        "sources": [
+            {"id": "gate", "kind": "color", "color": "#ffffff", "history_frames": 60},
+            {"id": "subj", "kind": "color", "color": "#ff0000", "history_frames": 60,
+             "filters": [{"kind": "source_mask", "mask_scene": "matte"}]}
+        ],
+        "scenes": [{"id": "matte", "items": [{"id": "g", "source": "gate", "temporal": {"delay_ms": 1000}}]}]
+    }"##)?
+    let hf_gate = isocast.proto.from_setup(isocast.proto.setup_patch(hf_a.raw,
+        isocast.proto.parse_json(r#"{"sources":[{"id":"gate","history_frames":1}]}"#)?))?
+    let hf_root = isocast.proto.from_setup(isocast.proto.setup_patch(hf_a.raw,
+        isocast.proto.parse_json(r#"{"sources":[{"id":"subj","history_frames":10}]}"#)?))?
+    assert temporal_ring_id(hf_a, hf_a.sources[1], 0) != temporal_ring_id(hf_gate, hf_gate.sources[1], 0)
+    assert temporal_ring_id(hf_a, hf_a.sources[1], 0) == temporal_ring_id(hf_root, hf_root.sources[1], 0)
+
+    // 11. Legacy extra canvases named after reserved main-scene fields (items,
+    //     filters, layout) never hide the main mask scene's fields or dependencies.
+    let lc_a = isocast.proto.parse_setup(r##"{
+        "version": 1,
+        "canvas": {"width": 64, "height": 64, "fps": 30},
+        "canvases": [
+            {"id": "items", "width": 64, "height": 64},
+            {"id": "filters", "width": 64, "height": 64},
+            {"id": "layout", "width": 64, "height": 64}
+        ],
+        "sources": [
+            {"id": "gate", "kind": "color", "color": "#ffffff"},
+            {"id": "subj", "kind": "color", "color": "#ff0000", "history_frames": 8,
+             "filters": [{"kind": "source_mask", "mask_scene": "matte"}]}
+        ],
+        "scenes": [{"id": "matte", "items": [{"id": "g", "source": "gate"}]}]
+    }"##)?
+    let lc_gate = isocast.proto.from_setup(isocast.proto.setup_patch(lc_a.raw,
+        isocast.proto.parse_json(r##"{"sources":[{"id":"gate","color":"#000000"}]}"##)?))?
+    let lc_flt = isocast.proto.from_setup(isocast.proto.setup_patch(lc_a.raw,
+        isocast.proto.parse_json(r#"{"scenes":[{"id":"matte","filters":[{"kind":"shape_mask","shape":"circle"}]}]}"#)?))?
+    let lc_lay = isocast.proto.from_setup(isocast.proto.setup_patch(lc_a.raw,
+        isocast.proto.parse_json(r#"{"scenes":[{"id":"matte","layout":{"display":"flex"}}]}"#)?))?
+    let lc_id = temporal_ring_id(lc_a, lc_a.sources[1], 0)
+    assert lc_id.is_some()
+    assert lc_id != temporal_ring_id(lc_gate, lc_gate.sources[1], 0)
+    assert lc_id != temporal_ring_id(lc_flt, lc_flt.sources[1], 0)
+    assert lc_id != temporal_ring_id(lc_lay, lc_lay.sources[1], 0)
+}

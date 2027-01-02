@@ -501,6 +501,46 @@ pub fn Engine.has_delays(e: Engine) -> bool {
     !e.delays.queues.is_empty() || !e.delays.deferred_free.is_empty() || !e.delays.cursors.is_empty()
 }
 
+/// True when `e` already holds a matching temporal cursor in `epoch` whose
+/// frozen slot (for frozen/zero-speed items) or history ring (for delayed or
+/// speed-scaled items) is present and matches `(width, height)`.
+pub fn Engine.has_temporal_cursor(e: Engine, epoch: u64, item_id: u64, ring_id: u64,
+    width: u32, height: u32, delay_ms: u32, freeze: bool, speed: f32) -> bool {
+    if !e.delays.initialized || e.delays.epoch != epoch || item_id == 0 || width == 0 || height == 0 {
+        return false
+    }
+    let spd_bits = f32_canon_bits(speed)
+    let .Some(ci) = (e.delays.cursors.find_index { c => c.item_id == item_id }) else { return false }
+    if e.delays.cursors[ci].ring_id != ring_id || e.delays.cursors[ci].delay_ms != delay_ms ||
+        e.delays.cursors[ci].freeze != freeze || e.delays.cursors[ci].speed_bits != spd_bits {
+        return false
+    }
+    if freeze || speed == 0.0f32 {
+        return e.delays.cursors[ci].frozen_slot != 0 && !e.delays.cursors[ci].freeze_failed &&
+            e.delays.cursors[ci].frozen_w == width && e.delays.cursors[ci].frozen_h == height
+    }
+    let .Some(qi) = (e.delays.queues.find_index { q => q.delay_id == ring_id }) else { return false }
+    let held = e.delays.queues[qi].held.view_of()
+    !held.is_empty() && !(held.any { f => f.width != width || f.height != height })
+}
+
+/// Remove the temporal cursor `item_id` (if present) and defer releasing its
+/// frozen slot until the next `prepare_delays` once no cursor or ring holds it.
+/// Other cursors and rings are untouched.
+pub fn Engine.retire_temporal_cursor(mut e: Engine, item_id: u64) {
+    if item_id == 0 || e.delays.cursors.is_empty() { return }
+    let .Some(ci) = (e.delays.cursors.find_index { c => c.item_id == item_id }) else { return }
+    let .Ok(old) = (try e.delays.cursors.swap_remove(ci)) else { return }
+    if old.frozen_slot != 0 && dec_frozen(mut e.delays, old.frozen_slot) && !is_held_slot(e.delays, old.frozen_slot) {
+        if !(e.delays.deferred_free.any { d => d.slot == old.frozen_slot }) {
+            e.delays.deferred_free.push(DeferredSlot {
+                slot: old.frozen_slot,
+                bytes: delay_bytes(old.frozen_w, old.frozen_h),
+            })
+        }
+    }
+}
+
 /// Update `render_delay` and temporal ring state for `plan`, returning backend
 /// slot allocation/release instructions and stages with `delay_write`/`delay_read`
 /// filled in. Epoch changes wipe all held history and frozen snapshots

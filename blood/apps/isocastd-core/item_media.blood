@@ -70,50 +70,77 @@ priv fn inline_image_wanted(content: std.json.Value, cfg: Settings) -> WantedPic
     }
 }
 
-priv fn scene_layout_objects(sc: std.json.Value) -> Vec<std.json.Value> {
-    let layouts: Vec<std.json.Value> = [sc.clone()]
-    if sc is .Object { keys, values } {
-        for j in 0..keys.len() {
-            let k = keys.get(j)
-            let v = values.get(j)
-            if k == "vertical" && v.is_object() {
-                layouts.push(v.clone())
-            } else if k == "canvases" && v is .Object { values: cvals, .. } {
-                for ci in 0..cvals.len() {
-                    let cv = cvals.get(ci)
-                    if cv.is_object() { layouts.push(cv.clone()) }
-                }
-            } else if k != "items" && v.is_object() && isocast.proto.get(v, "items").is_array() {
-                layouts.push(v.clone())
-            }
-        }
-    }
-    layouts
-}
-
-priv fn scan_inline_image_items(rows: std.json.Value, depth: u64, visible_only: bool,
-    mut seen_keys: std.BTreeSet<str>, mut out: Vec<std.json.Value>,
-    mut sc_queue: Vec<str>, mut src_queue: Vec<str>, mut visits: u64, mut truncated: bool) {
+priv fn scan_inline_image_items_into(rows: std.json.Value, depth: u64, visible_only: bool,
+    want_contents: bool, mut seen_keys: std.BTreeSet<str>, mut out_keys: Vec<str>,
+    mut out: Vec<std.json.Value>, mut sc_queue: Vec<str>, mut src_queue: Vec<str>,
+    mut visits: u64, mut truncated: bool) {
     if depth >= isocast.proto.MAX_LAYOUT_DEPTH {
         if rows.is_array() && rows.len() > 0 { truncated = true }
         return
     }
-    for row in isocast.proto.items(rows) {
+    if !rows.is_array() { return }
+    for ri in 0..rows.len() {
+        let row = rows.at_view(ri) ?? continue
         if visits >= isocast.proto.MAX_LAYOUT_NODES { truncated = true; return }
         visits += 1
         if visible_only && !isocast.proto.flag(row, "visible", true) { continue }
         let src = isocast.proto.text(row, "source", "")
         let nested_sc = isocast.proto.text(row, "scene", "")
-        if !src.is_empty() { src_queue.push(src) }
-        if !nested_sc.is_empty() { sc_queue.push(nested_sc) }
-        let k = isocast.proto.item_image_key(row)
-        if !k.is_empty() && seen_keys.insert(k) {
-            out.push(isocast.proto.get(row, "content").clone())
+        if !src.is_empty() { src_queue.push(src.clone()) }
+        if !nested_sc.is_empty() { sc_queue.push(nested_sc.clone()) }
+        if src.is_empty() && nested_sc.is_empty() && row.get_view("content") is .Some(content) &&
+            content.is_object() && isocast.proto.text(content, "kind", "") == "image" {
+            let k = isocast.proto.image_content_key(content)
+            if !k.is_empty() && seen_keys.insert(k.clone()) {
+                out_keys.push(k)
+                if want_contents { out.push(content.to_owned()) }
+            }
         }
-        let kids = isocast.proto.get(row, "children")
-        if kids.is_array() {
-            scan_inline_image_items(kids, depth + 1, visible_only, mut seen_keys, mut out,
-                mut sc_queue, mut src_queue, mut visits, mut truncated)
+        if row.get_view("children") is .Some(kids) && kids.is_array() {
+            scan_inline_image_items_into(kids, depth + 1, visible_only, want_contents,
+                mut seen_keys, mut out_keys, mut out, mut sc_queue, mut src_queue,
+                mut visits, mut truncated)
+        }
+    }
+}
+
+priv fn scan_inline_image_items(rows: std.json.Value, depth: u64, visible_only: bool,
+    mut seen_keys: std.BTreeSet<str>, mut out: Vec<std.json.Value>,
+    mut sc_queue: Vec<str>, mut src_queue: Vec<str>, mut visits: u64, mut truncated: bool) {
+    let keys: Vec<str> = []
+    scan_inline_image_items_into(rows, depth, visible_only, true,
+        mut seen_keys, mut keys, mut out, mut sc_queue, mut src_queue, mut visits, mut truncated)
+}
+
+priv fn scan_scene_inline_images(sc: std.json.Value, canvas_ids: [str], want_contents: bool,
+    mut seen_keys: std.BTreeSet<str>, mut out_keys: Vec<str>, mut out: Vec<std.json.Value>,
+    mut sc_queue: Vec<str>, mut src_queue: Vec<str>, mut visits: u64, mut truncated: bool) {
+    if sc.get_view("items") is .Some(its) {
+        scan_inline_image_items_into(its, 0, false, want_contents,
+            mut seen_keys, mut out_keys, mut out, mut sc_queue, mut src_queue, mut visits, mut truncated)
+    }
+    if sc is .Object { keys, values } {
+        let n = std.num.min(keys.len(), values.len())
+        for j in 0..n {
+            let k = keys.get(j)
+            let v = values.get(j)
+            if k == "vertical" && v.is_object() {
+                if v.get_view("items") is .Some(its) {
+                    scan_inline_image_items_into(its, 0, false, want_contents,
+                        mut seen_keys, mut out_keys, mut out, mut sc_queue, mut src_queue, mut visits, mut truncated)
+                }
+            } else if k == "canvases" && v is .Object { values: cvals, .. } {
+                for ci in 0..cvals.len() {
+                    let cv = cvals.get(ci)
+                    if cv.is_object() && cv.get_view("items") is .Some(its) {
+                        scan_inline_image_items_into(its, 0, false, want_contents,
+                            mut seen_keys, mut out_keys, mut out, mut sc_queue, mut src_queue, mut visits, mut truncated)
+                    }
+                }
+            } else if isocast.proto.is_direct_scene_canvas_key(k, canvas_ids) && v.is_object() && v.get_view("items") is .Some(its) && its.is_array() {
+                scan_inline_image_items_into(its, 0, false, want_contents,
+                    mut seen_keys, mut out_keys, mut out, mut sc_queue, mut src_queue, mut visits, mut truncated)
+            }
         }
     }
 }
@@ -127,31 +154,40 @@ priv fn collect_all_inline_images(setup: isocast.proto.Setup) -> Vec<std.json.Va
         let k = isocast.proto.image_content_key(c)
         if seen.insert(k) { out.push(c.clone()) }
     }
+    let .Some(raw_scenes) = setup.raw.get_view("scenes") else { return out }
+    if !raw_scenes.is_array() { return out }
+    let keys: Vec<str> = []
     let sc_q: Vec<str> = []
     let src_q: Vec<str> = []
     let visits = 0u64
     let truncated = false
-    for sc in isocast.proto.items(isocast.proto.get(setup.raw, "scenes")) {
-        for lay in scene_layout_objects(sc) {
-            scan_inline_image_items(isocast.proto.get(lay, "items"), 0, false,
-                mut seen, mut out, mut sc_q, mut src_q, mut visits, mut truncated)
-            sc_q.clear()
-            src_q.clear()
-        }
+    let canvas_ids = isocast.proto.scene_canvas_ids(setup.raw)
+    for si in 0..raw_scenes.len() {
+        let sc = raw_scenes.at_view(si) ?? continue
+        scan_scene_inline_images(sc, canvas_ids.view_of(), true, mut seen, mut keys, mut out,
+            mut sc_q, mut src_q, mut visits, mut truncated)
+        keys.clear()
+        sc_q.clear()
+        src_q.clear()
     }
     out
 }
 
-/// Collect every inline image content reachable from `cover.scene`, including
-/// hidden items, secondary canvas layouts, nested scenes, and `source_mask`
-/// `mask_scene` references (matching `isocast.proto.cover_media`).
-priv fn collect_cover_image_contents_checked(setup: isocast.proto.Setup) -> (Vec<std.json.Value>, bool) {
+/// Collect every inline image reachable from `cover.scene`, including hidden
+/// items, secondary canvas layouts, nested scenes, and `source_mask`
+/// `mask_scene` references (matching `isocast.proto.cover_media`), without
+/// cloning raw scene or filter arrays.
+priv fn collect_cover_images_walk(setup: isocast.proto.Setup, want_contents: bool)
+    -> (Vec<str>, Vec<std.json.Value>, bool) {
     let cover_scene = isocast.proto.text(setup.cover, "scene", "")
-    if cover_scene.is_empty() { return ([], false) }
-    let raw_scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
+    if cover_scene.is_empty() { return ([], [], false) }
+    let .Some(raw_scenes) = setup.raw.get_view("scenes") else { return ([], [], false) }
+    if !raw_scenes.is_array() { return ([], [], false) }
+    let canvas_ids = isocast.proto.scene_canvas_ids(setup.raw)
     let seen_sc = std.BTreeSet.new<str>()
     let seen_src = std.BTreeSet.new<str>()
     let seen_keys = std.BTreeSet.new<str>()
+    let out_keys: Vec<str> = []
     let out: Vec<std.json.Value> = []
     let sc_queue: Vec<str> = [cover_scene]
     let src_queue: Vec<str> = []
@@ -164,12 +200,11 @@ priv fn collect_cover_image_contents_checked(setup: isocast.proto.Setup) -> (Vec
             let sid = sc_queue[sc_i].clone()
             sc_i += 1
             if !seen_sc.insert(sid.clone()) { continue }
-            for sc in raw_scenes {
+            for si in 0..raw_scenes.len() {
+                let sc = raw_scenes.at_view(si) ?? continue
                 if isocast.proto.text(sc, "id", "") != sid { continue }
-                for lay in scene_layout_objects(sc) {
-                    scan_inline_image_items(isocast.proto.get(lay, "items"), 0, false,
-                        mut seen_keys, mut out, mut sc_queue, mut src_queue, mut visits, mut truncated)
-                }
+                scan_scene_inline_images(sc, canvas_ids.view_of(), want_contents, mut seen_keys, mut out_keys, mut out,
+                    mut sc_queue, mut src_queue, mut visits, mut truncated)
                 break
             }
         }
@@ -179,18 +214,31 @@ priv fn collect_cover_image_contents_checked(setup: isocast.proto.Setup) -> (Vec
             if !seen_src.insert(src_id.clone()) { continue }
             for s in setup.sources {
                 if s.id != src_id { continue }
-                for f in isocast.proto.items(s.filters) {
-                    if isocast.proto.text(f, "kind", "") != "source_mask" { continue }
-                    let ms = isocast.proto.text(f, "mask_source", "")
-                    if !ms.is_empty() && !seen_src.contains(ms) { src_queue.push(ms) }
-                    let msc = isocast.proto.text(f, "mask_scene", "")
-                    if !msc.is_empty() && !seen_sc.contains(msc) { sc_queue.push(msc) }
+                if s.filters.is_array() {
+                    for fi in 0..s.filters.len() {
+                        let f = s.filters.at_view(fi) ?? continue
+                        if isocast.proto.text(f, "kind", "") != "source_mask" { continue }
+                        let ms = isocast.proto.text(f, "mask_source", "")
+                        if !ms.is_empty() && !seen_src.contains(ms) { src_queue.push(ms) }
+                        let msc = isocast.proto.text(f, "mask_scene", "")
+                        if !msc.is_empty() && !seen_sc.contains(msc) { sc_queue.push(msc) }
+                    }
                 }
                 break
             }
         }
     }
+    (out_keys, out, truncated)
+}
+
+priv fn collect_cover_image_contents_checked(setup: isocast.proto.Setup) -> (Vec<std.json.Value>, bool) {
+    let (_, out, truncated) = collect_cover_images_walk(setup, true)
     (out, truncated)
+}
+
+priv fn collect_cover_image_keys_checked(setup: isocast.proto.Setup) -> (Vec<str>, bool) {
+    let (keys, _, truncated) = collect_cover_images_walk(setup, false)
+    (keys, truncated)
 }
 
 priv fn collect_cover_image_contents(setup: isocast.proto.Setup) -> Vec<std.json.Value> {
@@ -198,7 +246,7 @@ priv fn collect_cover_image_contents(setup: isocast.proto.Setup) -> Vec<std.json
 }
 
 priv fn collect_cover_image_keys(setup: isocast.proto.Setup) -> Vec<str> {
-    [isocast.proto.image_content_key(c) for c in collect_cover_image_contents(setup)]
+    collect_cover_image_keys_checked(setup).0
 }
 
 /// Append deduplicated inline image items to `wanted_pictures`, keeping
@@ -226,17 +274,20 @@ priv fn append_inline_wanted_pictures(setup: isocast.proto.Setup, cfg: Settings,
 /// Fail-closed: append only Cover-owned, non-held inline image clips matching
 /// `epoch`. Returns false if the walk truncates or any Cover inline image is
 /// missing, stale, or held.
-priv fn cover_safe_image_clips(setup: isocast.proto.Setup, clips: Vec<Clip>, epoch: u64, mut safe: Vec<Clip>) -> bool {
-    let (contents, truncated) = collect_cover_image_contents_checked(setup)
+priv fn cover_safe_image_clips_for_keys(keys: [str], truncated: bool, clips: Vec<Clip>, epoch: u64, mut safe: Vec<Clip>) -> bool {
     if truncated { return false }
-    for c in contents {
-        let k = isocast.proto.image_content_key(c)
+    for k in keys {
         let .Some(i) = (clips.find_index { cl => is_inline_image_clip(cl, k) }) else { return false }
         if clips[i].holding_old { return false }
         if !(clips[i].frame is .Some(surface) && surface.epoch == epoch) { return false }
         safe.push(clips[i].clone())
     }
     true
+}
+
+priv fn cover_safe_image_clips(setup: isocast.proto.Setup, clips: Vec<Clip>, epoch: u64, mut safe: Vec<Clip>) -> bool {
+    let (keys, truncated) = collect_cover_image_keys_checked(setup)
+    cover_safe_image_clips_for_keys(keys.view_of(), truncated, clips, epoch, mut safe)
 }
 
 priv fn cover_inline_image_sig_rows(setup: isocast.proto.Setup, mut rows: Vec<std.json.Value>) {
@@ -249,11 +300,12 @@ priv fn cover_inline_image_sig_rows(setup: isocast.proto.Setup, mut rows: Vec<st
 priv fn collect_snapshot_inline_images(setup: isocast.proto.Setup, r: SnapRequest, d: Demand) -> Vec<std.json.Value> {
     if r.covered { return collect_cover_image_contents(setup) }
     let raw_scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
-    let seen_sc = std.BTreeSet.new<str>()
+    let seen_sc_main = std.BTreeSet.new<str>()
+    let seen_sc_extra = std.BTreeSet.new<str>()
     let seen_src = std.BTreeSet.new<str>()
     let seen_keys = std.BTreeSet.new<str>()
     let out: Vec<std.json.Value> = []
-    let sc_queue: Vec<(str, u32)> = []
+    let sc_queue: Vec<(str, str, u32)> = []
     let src_queue: Vec<(str, u32)> = []
     let visits = 0u64
     let truncated = false
@@ -263,16 +315,24 @@ priv fn collect_snapshot_inline_images(setup: isocast.proto.Setup, r: SnapReques
         let i = if r.program { selected_canvas_scene(d, r.canvas) }
             else { setup.scenes.find_index { sc => sc.id == r.scene } ?? return out }
         if i >= raw_scenes.len() { return out }
-        let _ = seen_sc.insert(isocast.proto.text(raw_scenes[i], "id", ""))
-        let root_items = isocast.proto.get(raw_scenes[i], "items")
+        let root_sc = raw_scenes[i]
+        let root_id = isocast.proto.text(root_sc, "id", "")
+        let root_items = isocast.proto.get(root_sc, "items")
+        let has_extra = false
         if !r.canvas.is_empty() {
-            let lay = snapshot_layout(raw_scenes[i], r.canvas)
-            if lay.is_object() { root_items = isocast.proto.get(lay, "items") }
+            let lay = snapshot_layout(setup, root_sc, r.canvas)
+            if lay.is_object() {
+                has_extra = true
+                root_items = isocast.proto.get(lay, "items")
+            }
         }
+        let eff_cid = if !r.canvas.is_empty() && (has_extra || scene_has_css_layout(root_sc)) { r.canvas.clone() } else { "" }
+        if !eff_cid.is_empty() { let _ = seen_sc_extra.insert(root_id) }
+        else { let _ = seen_sc_main.insert(root_id) }
         let next_sc: Vec<str> = []
         let next_src: Vec<str> = []
         scan_inline_image_items(root_items, 0, true, mut seen_keys, mut out, mut next_sc, mut next_src, mut visits, mut truncated)
-        for s in next_sc { sc_queue.push((s.clone(), 1u32)) }
+        for s in next_sc { sc_queue.push((s.clone(), eff_cid.clone(), 1u32)) }
         for s in next_src { src_queue.push((s.clone(), 0u32)) }
     }
     let sc_i = 0u64
@@ -280,20 +340,29 @@ priv fn collect_snapshot_inline_images(setup: isocast.proto.Setup, r: SnapReques
     while (sc_i < sc_queue.len() || src_i < src_queue.len()) && !truncated {
         while sc_i < sc_queue.len() && !truncated {
             let sid = sc_queue[sc_i].0.clone()
-            let depth = sc_queue[sc_i].1
+            let cid = sc_queue[sc_i].1.clone()
+            let depth = sc_queue[sc_i].2
             sc_i += 1
-            if depth > isocast.proto.MAX_SCENE_NESTING.to_u32() || !seen_sc.insert(sid.clone()) { continue }
+            if depth > isocast.proto.MAX_SCENE_NESTING.to_u32() { continue }
+            let fresh = if !cid.is_empty() { seen_sc_extra.insert(sid.clone()) } else { seen_sc_main.insert(sid.clone()) }
+            if !fresh { continue }
             for sc in raw_scenes {
                 if isocast.proto.text(sc, "id", "") != sid { continue }
                 let rows = isocast.proto.get(sc, "items")
-                if !r.canvas.is_empty() {
-                    let lay = snapshot_layout(sc, r.canvas)
-                    if lay.is_object() { rows = isocast.proto.get(lay, "items") }
+                let has_extra = false
+                if !cid.is_empty() {
+                    let lay = snapshot_layout(setup, sc, cid)
+                    if lay.is_object() {
+                        has_extra = true
+                        rows = isocast.proto.get(lay, "items")
+                    }
                 }
+                let next_cid = if !cid.is_empty() && (has_extra || scene_has_css_layout(sc)) { cid.clone() } else { "" }
+                if !cid.is_empty() && next_cid.is_empty() && !seen_sc_main.insert(sid.clone()) { break }
                 let next_sc: Vec<str> = []
                 let next_src: Vec<str> = []
                 scan_inline_image_items(rows, 0, true, mut seen_keys, mut out, mut next_sc, mut next_src, mut visits, mut truncated)
-                for s in next_sc { sc_queue.push((s.clone(), depth + 1)) }
+                for s in next_sc { sc_queue.push((s.clone(), next_cid.clone(), depth + 1)) }
                 for s in next_src { src_queue.push((s.clone(), 0u32)) }
                 break
             }
@@ -310,7 +379,7 @@ priv fn collect_snapshot_inline_images(setup: isocast.proto.Setup, r: SnapReques
                     let ms = isocast.proto.text(f, "mask_source", "")
                     if !ms.is_empty() && !seen_src.contains(ms) { src_queue.push((ms, mdepth + 1)) }
                     let msc = isocast.proto.text(f, "mask_scene", "")
-                    if !msc.is_empty() && !seen_sc.contains(msc) { sc_queue.push((msc, 0u32)) }
+                    if !msc.is_empty() && !seen_sc_main.contains(msc) { sc_queue.push((msc, "", 0u32)) }
                 }
                 break
             }
@@ -341,15 +410,15 @@ priv fn snap_inline_image_scenes(contents: [std.json.Value]) -> std.json.Value {
     ])])
 }
 
-priv fn collect_known_image_content_files(v: std.json.Value, depth: u64, mut out: Vec<str>) {
+priv fn collect_known_image_content_files(v: std.json.Value, depth: u64, mut out: std.BTreeSet<str>) {
     if depth >= MAX_INLINE_JSON_DEPTH { return }
     if v is .List { items: rows } {
         for i in 0..rows.len() { collect_known_image_content_files(rows.get(i), depth + 1, mut out) }
     } else if v is .Object { keys, values } {
-        let content = isocast.proto.get(v, "content")
-        if content.is_object() && isocast.proto.text(content, "kind", "") == "image" {
+        if v.get_view("content") is .Some(content) && content.is_object() &&
+            isocast.proto.text(content, "kind", "") == "image" {
             let p = isocast.proto.text(content, "path", "")
-            if !p.is_empty() && !out.contains(p) { out.push(p) }
+            if !p.is_empty() { let _ = out.insert(p) }
         }
         for i in 0..keys.len() {
             let child = values.get(i)
@@ -360,32 +429,36 @@ priv fn collect_known_image_content_files(v: std.json.Value, depth: u64, mut out
     }
 }
 
-priv fn resolve_image_content_files(v: std.json.Value, known: Vec<str>, cfg: Settings, roots: [str], depth: u64)
-    -> (std.json.Value, bool) needs { std.sys.Fs } {
-    if depth >= MAX_INLINE_JSON_DEPTH { return (v.clone(), false) }
+priv fn resolve_image_content_files(v: std.json.Value, known: std.BTreeSet<str>, cfg: Settings, roots: [str],
+    depth: u64, mut cache: std.BTreeMap<str, str>) -> Option<std.json.Value> needs { std.sys.Fs } {
+    if depth >= MAX_INLINE_JSON_DEPTH { return .None }
     if v is .List { items: rows } {
         let out: Vec<std.json.Value> = []
         let changed = false
         for i in 0..rows.len() {
-            let (nv, ch) = resolve_image_content_files(rows.get(i), known, cfg, roots, depth + 1)
-            if ch { changed = true }
-            out.push(nv)
+            if resolve_image_content_files(rows.get(i), known, cfg, roots, depth + 1, mut cache) is .Some(nv) {
+                if !changed {
+                    for j in 0..i { out.push(rows.get(j).clone()) }
+                    changed = true
+                }
+                out.push(nv)
+            } else if changed {
+                out.push(rows.get(i).clone())
+            }
         }
-        return if changed { (isocast.proto.array(out), true) } else { (v.clone(), false) }
+        return if changed { .Some(isocast.proto.array(out)) } else { .None }
     }
     if v is .Object { keys, values } {
-        let cur = v.clone()
+        let cur = std.json.Value.Null
         let changed = false
-        let content = isocast.proto.get(cur, "content")
-        if content.is_object() && isocast.proto.text(content, "kind", "") == "image" {
+        if v.get_view("content") is .Some(content) && content.is_object() &&
+            isocast.proto.text(content, "kind", "") == "image" {
             let raw = isocast.proto.text(content, "path", "")
             if !raw.is_empty() && !known.contains(raw) {
-                if selected_file(picture_path(raw, cfg), cfg, roots, true) is .Some(target) {
-                    if target != raw && !picture_path(target, cfg).is_empty() &&
-                        ((try std.sys.Fs.lstat(target)) is .Ok(st) && (st.kind is .File)) {
-                        cur = assigned(cur, "content", assigned(content, "path", isocast.proto.string(target)))
-                        changed = true
-                    }
+                let target = resolve_picture_cached(raw, cfg, roots, true, mut cache)
+                if !target.is_empty() {
+                    cur = assigned(v, "content", assigned(content, "path", isocast.proto.string(target)))
+                    changed = true
                 }
             }
         }
@@ -394,16 +467,15 @@ priv fn resolve_image_content_files(v: std.json.Value, known: Vec<str>, cfg: Set
             if k == "content" { continue }
             let child = values.get(i)
             if child.is_object() || child.is_array() {
-                let (nv, ch) = resolve_image_content_files(child, known, cfg, roots, depth + 1)
-                if ch {
-                    cur = assigned(cur, k, nv)
+                if resolve_image_content_files(child, known, cfg, roots, depth + 1, mut cache) is .Some(nv) {
+                    cur = assigned(if changed { cur } else { v }, k, nv)
                     changed = true
                 }
             }
         }
-        return (cur, changed)
+        return if changed { .Some(cur) } else { .None }
     }
-    (v.clone(), false)
+    .None
 }
 
 priv fn add_image_content_layer(mut scene: compositor.Scene, item: isocast.proto.Item,
@@ -479,115 +551,6 @@ priv fn temporal_feed_can_prune(view: View) -> bool {
     !view.still && !view.no_temporal && view.source.is_empty() && temporal_feed_id(view) != TEMPORAL_FEED_AUX
 }
 
-priv fn strip_non_visual_source(row: std.json.Value) -> std.json.Value {
-    let .Object { keys, values } = row else { return row.clone() }
-    let pairs: Vec<(str, std.json.Value)> = []
-    for i in 0..keys.len() {
-        let k = keys.get(i)
-        if k is "name" | "audio" | "audio_filters" | "history_frames" | "iso" | "vod" |
-                "encoder" | "device_name" | "device_model" | "shutdown_when_hidden" {
-            continue
-        }
-        pairs.push((k.clone(), values.get(i).clone()))
-    }
-    isocast.proto.object(pairs)
-}
-
-priv fn enqueue_enabled_masks(filters: std.json.Value, depth: u32,
-    mut src_q: Vec<(str, u32)>, mut sc_q: Vec<(str, u32)>) {
-    if depth >= isocast.proto.MAX_MASK_DEPTH { return }
-    for f in isocast.proto.items(filters) {
-        if !isocast.proto.flag(f, "enabled", true) || isocast.proto.text(f, "kind", "") != "source_mask" { continue }
-        let ms = isocast.proto.text(f, "mask_source", "")
-        if !ms.is_empty() { src_q.push((ms, depth + 1)) }
-        let msc = isocast.proto.text(f, "mask_scene", "")
-        if !msc.is_empty() { sc_q.push((msc, depth + 1)) }
-    }
-}
-
-priv fn scan_mask_scene_refs(rows: std.json.Value, depth: u64, mdepth: u32,
-    mut src_q: Vec<(str, u32)>, mut sc_q: Vec<(str, u32)>, mut visits: u64) {
-    if depth >= isocast.proto.MAX_LAYOUT_DEPTH || visits >= isocast.proto.MAX_LAYOUT_NODES { return }
-    for row in isocast.proto.items(rows) {
-        if visits >= isocast.proto.MAX_LAYOUT_NODES { return }
-        visits += 1
-        let s = isocast.proto.text(row, "source", "")
-        if !s.is_empty() { src_q.push((s, mdepth)) }
-        let sc = isocast.proto.text(row, "scene", "")
-        if !sc.is_empty() && mdepth < isocast.proto.MAX_MASK_DEPTH { sc_q.push((sc, mdepth + 1)) }
-        let kids = isocast.proto.get(row, "children")
-        if kids.is_array() { scan_mask_scene_refs(kids, depth + 1, mdepth, mut src_q, mut sc_q, mut visits) }
-    }
-}
-
-/// Visual-identity signature for a source's temporal ring. Matches Rust's
-/// `definition_of` (any change to source kind/target/settings reopens the slot
-/// and resets history, while runtime `data_set` updates to a bound `data` key
-/// keep flowing) and also includes `filters` plus transitive enabled
-/// `source_mask` targets so adding or tightening a mask never replays old
-/// unmasked frames.
-priv fn temporal_source_sig(setup: isocast.proto.Setup, src: isocast.proto.Source) -> str {
-    let raw_sources = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
-    let raw_scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
-    let parts: Vec<std.json.Value> = []
-    let seen_src = std.BTreeSet.new<str>()
-    let seen_sc = std.BTreeSet.new<str>()
-    let src_q: Vec<(str, u32)> = [(src.id.clone(), 0u32)]
-    let sc_q: Vec<(str, u32)> = []
-    let si = 0u64
-    let sci = 0u64
-    let visits = 0u64
-    while (si < src_q.len() || sci < sc_q.len()) && visits < isocast.proto.MAX_LAYOUT_NODES {
-        while si < src_q.len() && visits < isocast.proto.MAX_LAYOUT_NODES {
-            let sid = src_q[si].0.clone()
-            let md = src_q[si].1
-            si += 1
-            if !seen_src.insert(sid.clone()) { continue }
-            visits += 1
-            let found = for row in raw_sources {
-                if isocast.proto.text(row, "id", "") == sid {
-                    parts.push(isocast.proto.array([
-                        isocast.proto.string("src"),
-                        isocast.proto.string(sid),
-                        strip_non_visual_source(row),
-                    ]))
-                    enqueue_enabled_masks(isocast.proto.get(row, "filters"), md, mut src_q, mut sc_q)
-                    break true
-                }
-            } else { false }
-            if !found {
-                parts.push(isocast.proto.array([isocast.proto.string("src"), isocast.proto.string(sid), .Null]))
-            }
-        }
-        while sci < sc_q.len() && visits < isocast.proto.MAX_LAYOUT_NODES {
-            let scid = sc_q[sci].0.clone()
-            let md = sc_q[sci].1
-            sci += 1
-            if !seen_sc.insert(scid.clone()) { continue }
-            visits += 1
-            let found = for sc in raw_scenes {
-                if isocast.proto.text(sc, "id", "") == scid {
-                    parts.push(isocast.proto.array([
-                        isocast.proto.string("sc"),
-                        isocast.proto.string(scid),
-                        sc.clone(),
-                    ]))
-                    scan_mask_scene_refs(isocast.proto.get(sc, "items"), 0, md, mut src_q, mut sc_q, mut visits)
-                    break true
-                }
-            } else { false }
-            if !found {
-                parts.push(isocast.proto.array([isocast.proto.string("sc"), isocast.proto.string(scid), .Null]))
-            }
-        }
-    }
-    isocast.proto.canonical_json_str(isocast.proto.array(parts))
-}
-
-priv fn temporal_ring_id(setup: isocast.proto.Setup, src: isocast.proto.Source, sub_layer: u64) -> u64 {
-    temporal_key_hash("\u{0001}tring:${src.id}", temporal_source_sig(setup, src), sub_layer)
-}
-
 priv fn temporal_item_id(feed_id: u64, scope: str, sub_layer: u64, item_key: str) -> u64 {
     temporal_key_hash("\u{0001}titem:$feed_id:$scope", item_key, sub_layer)
 }
@@ -618,19 +581,27 @@ priv fn scene_binds_temporal_ring(scene: compositor.Scene, end: u64, ring_id: u6
 }
 
 priv fn apply_item_temporal(mut scene: compositor.Scene, start: u64, setup: isocast.proto.Setup,
-    src: isocast.proto.Source, item: isocast.proto.Item, selected: u64, layout_name: str, view: View) {
+    src: isocast.proto.Source, item: isocast.proto.Item, selected: u64, layout_name: str, view: View,
+    mut lcache: LayoutCache, version: u64, covered: bool, at_ns: i64, mut status: ResolveStatus) {
     if view.still || view.no_temporal || src.history_frames == 0 || scene.layers.len() <= start { return }
     let (delay_ms, freeze, speed, active) = parse_item_temporal(item.temporal)
     let feed_id = temporal_feed_id(view)
     let cap = std.num.clamp(src.history_frames, 1u32, compositor.MAX_TEMPORAL_HISTORY)
     let scope = if active && selected < setup.scenes.len() { "${setup.scenes[selected].id}:$layout_name" } else { ":$layout_name" }
     let ik = if active { temporal_item_key(item.id, src.id) } else { "" }
+    ensure_temporal_sig_cache(mut lcache.temporal_sigs, setup, version)
     for i in start..scene.layers.len() {
         if !scene.layers[i].visible { continue }
         let size = picture_size(scene.layers[i], src)
         if size[0] == 0 || size[1] == 0 || too_large(size) { continue }
         let sub = i - start
-        let ring_id = temporal_ring_id(setup, src, sub)
+        let .Some(ring_id) = lookup_temporal_ring_id_live(lcache, src.id, sub, covered, at_ns) else {
+            if active {
+                scene.layers[i].visible = false
+                status.incomplete = true
+            }
+            continue
+        }
         if active {
             materialize_fast_filters(mut scene.layers[i], size)
             let iid = temporal_item_id(feed_id, scope, sub, ik)
@@ -644,26 +615,27 @@ priv fn apply_item_temporal(mut scene: compositor.Scene, start: u64, setup: isoc
     }
 }
 
-priv fn append_temporal_ring_ids(setup: isocast.proto.Setup, mut ids: Vec<u64>) {
+priv fn append_temporal_ring_ids(setup: isocast.proto.Setup, mut lcache: LayoutCache, version: u64, at_ns: i64, mut ids: Vec<u64>) {
+    if !setup_has_temporal(setup) { return }
+    ensure_temporal_sig_cache(mut lcache.temporal_sigs, setup, version)
     for src in setup.sources {
         if src.history_frames == 0 { continue }
-        let id0 = temporal_ring_id(setup, src, 0)
-        if !ids.contains(id0) { ids.push(id0) }
+        if lookup_temporal_ring_id_live(lcache, src.id, 0, false, at_ns) is .Some(id0) && !ids.contains(id0) { ids.push(id0) }
         if src.kind == "slideshow" {
-            let id1 = temporal_ring_id(setup, src, 1)
-            if !ids.contains(id1) { ids.push(id1) }
+            if lookup_temporal_ring_id_live(lcache, src.id, 1, false, at_ns) is .Some(id1) && !ids.contains(id1) { ids.push(id1) }
         }
     }
 }
 
-priv fn append_temporal_ring_ids_in(setup: isocast.proto.Setup, allowed: std.BTreeSet<str>, mut ids: Vec<u64>) {
+priv fn append_temporal_ring_ids_in(setup: isocast.proto.Setup, allowed: std.BTreeSet<str>,
+    mut lcache: LayoutCache, version: u64, at_ns: i64, mut ids: Vec<u64>) {
+    if !setup_has_temporal(setup) { return }
+    ensure_temporal_sig_cache(mut lcache.temporal_sigs, setup, version)
     for src in setup.sources {
         if src.history_frames == 0 || !allowed.contains(src.id) { continue }
-        let id0 = temporal_ring_id(setup, src, 0)
-        if !ids.contains(id0) { ids.push(id0) }
+        if lookup_temporal_ring_id_live(lcache, src.id, 0, true, at_ns) is .Some(id0) && !ids.contains(id0) { ids.push(id0) }
         if src.kind == "slideshow" {
-            let id1 = temporal_ring_id(setup, src, 1)
-            if !ids.contains(id1) { ids.push(id1) }
+            if lookup_temporal_ring_id_live(lcache, src.id, 1, true, at_ns) is .Some(id1) && !ids.contains(id1) { ids.push(id1) }
         }
     }
 }
@@ -720,8 +692,9 @@ priv fn active_temporal_feed_ids(setup: isocast.proto.Setup, d: Demand, current_
 priv fn scan_active_temporal_items(rows: std.json.Value, setup: isocast.proto.Setup, feed_id: u64,
     scene_id: str, layout_name: str, depth: u64, mut nested_out: Vec<str>,
     mut src_out: Vec<str>, mut ids: Vec<u64>, mut visits: u64) {
-    if depth >= isocast.proto.MAX_LAYOUT_DEPTH || visits >= isocast.proto.MAX_LAYOUT_NODES { return }
-    for row in isocast.proto.items(rows) {
+    if depth >= isocast.proto.MAX_LAYOUT_DEPTH || visits >= isocast.proto.MAX_LAYOUT_NODES || !rows.is_array() { return }
+    for ri in 0..rows.len() {
+        let row = rows.at_view(ri) ?? continue
         if visits >= isocast.proto.MAX_LAYOUT_NODES { return }
         visits += 1
         if !isocast.proto.flag(row, "visible", true) { continue }
@@ -730,7 +703,9 @@ priv fn scan_active_temporal_items(rows: std.json.Value, setup: isocast.proto.Se
         if !sc_id.is_empty() {
             nested_out.push(sc_id)
         } else if !src_id.is_empty() {
-            let (_, _, _, active) = parse_item_temporal(isocast.proto.get(row, "temporal"))
+            let (_, _, _, active) = if row.get_view("temporal") is .Some(tv) {
+                parse_item_temporal(tv)
+            } else { parse_item_temporal(.Null) }
             if active {
                 if (setup.sources.find_index { s => s.id == src_id && s.history_frames > 0 }) is .Some(si) {
                     let scope = "$scene_id:$layout_name"
@@ -745,8 +720,7 @@ priv fn scan_active_temporal_items(rows: std.json.Value, setup: isocast.proto.Se
             }
             src_out.push(src_id)
         }
-        let kids = isocast.proto.get(row, "children")
-        if kids.is_array() {
+        if row.get_view("children") is .Some(kids) && kids.is_array() {
             scan_active_temporal_items(kids, setup, feed_id, scene_id, layout_name,
                 depth + 1, mut nested_out, mut src_out, mut ids, mut visits)
         }
@@ -755,14 +729,16 @@ priv fn scan_active_temporal_items(rows: std.json.Value, setup: isocast.proto.Se
 
 priv fn collect_active_temporal_for_roots(setup: isocast.proto.Setup, feed_id: u64,
     roots: [(u64, str)]) -> Vec<u64> {
-    let raw_scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
     let ids: Vec<u64> = []
+    let .Some(raw_scenes) = setup.raw.get_view("scenes") else { return ids }
+    if !raw_scenes.is_array() { return ids }
+    let raw_len = raw_scenes.len()
     let seen = std.BTreeSet.new<str>()
     let seen_src = std.BTreeSet.new<str>()
     let queue: Vec<(u64, str, u32)> = []
     let src_queue: Vec<(str, u32)> = []
     for (ri, rlay) in roots {
-        if ri < setup.scenes.len() && ri < raw_scenes.len() {
+        if ri < setup.scenes.len() && ri < raw_len {
             queue.push((ri, rlay.clone(), 0u32))
         }
     }
@@ -775,27 +751,26 @@ priv fn collect_active_temporal_for_roots(setup: isocast.proto.Setup, feed_id: u
             let lay_name = queue[qi].1.clone()
             let depth = queue[qi].2
             qi += 1
-            if at >= setup.scenes.len() || at >= raw_scenes.len() { continue }
+            if at >= setup.scenes.len() || at >= raw_len { continue }
+            let .Some(sc_row) = raw_scenes.at_view(at) else { continue }
             let sid = setup.scenes[at].id
             let skey = "$sid@$lay_name"
             if !seen.insert(skey) { continue }
-            let rows = if !lay_name.is_empty() && extra_layout_raw(setup, at, lay_name) is .Some(ex) {
-                isocast.proto.get(ex, "items")
-            } else {
-                isocast.proto.get(raw_scenes[at], "items")
-            }
+            let lay_row = if !lay_name.is_empty() { extra_layout_view(setup, at, lay_name) ?? sc_row } else { sc_row }
             let nested_out: Vec<str> = []
             let src_out: Vec<str> = []
-            scan_active_temporal_items(rows, setup, feed_id, sid, lay_name, 0,
-                mut nested_out, mut src_out, mut ids, mut visits)
+            if lay_row.get_view("items") is .Some(rows) {
+                scan_active_temporal_items(rows, setup, feed_id, sid, lay_name, 0,
+                    mut nested_out, mut src_out, mut ids, mut visits)
+            }
             for s in src_out {
                 if !seen_src.contains(s) { src_queue.push((s.clone(), 0u32)) }
             }
             if depth < isocast.proto.MAX_SCENE_NESTING.to_u32() {
                 for ns in nested_out {
                     if (setup.scenes.find_index { sc => sc.id == ns }) is .Some(ni) {
-                        let raw_css = ni < raw_scenes.len() && scene_uses_layout(raw_scenes[ni])
-                        let eff = if !lay_name.is_empty() && (extra_layout_raw(setup, ni, lay_name).is_some() || raw_css) {
+                        let raw_css = raw_scenes.at_view(ni) is .Some(nsc) && scene_uses_layout(nsc)
+                        let eff = if !lay_name.is_empty() && (extra_layout_view(setup, ni, lay_name).is_some() || raw_css) {
                             lay_name.clone()
                         } else { "" }
                         queue.push((ni, eff, depth + 1))
@@ -812,14 +787,17 @@ priv fn collect_active_temporal_for_roots(setup: isocast.proto.Setup, feed_id: u
             if mdepth >= isocast.proto.MAX_MASK_DEPTH || !seen_src.insert(src_id.clone()) { continue }
             for s in setup.sources {
                 if s.id != src_id { continue }
-                for f in isocast.proto.items(s.filters) {
-                    if !isocast.proto.flag(f, "enabled", true) || isocast.proto.text(f, "kind", "") != "source_mask" { continue }
-                    let ms = isocast.proto.text(f, "mask_source", "")
-                    if !ms.is_empty() && !seen_src.contains(ms) { src_queue.push((ms, mdepth + 1)) }
-                    let msc = isocast.proto.text(f, "mask_scene", "")
-                    if !msc.is_empty() {
-                        if (setup.scenes.find_index { sc => sc.id == msc }) is .Some(mi) {
-                            queue.push((mi, "", 0u32))
+                if s.filters.is_array() {
+                    for fi in 0..s.filters.len() {
+                        let f = s.filters.at_view(fi) ?? continue
+                        if !isocast.proto.flag(f, "enabled", true) || isocast.proto.text(f, "kind", "") != "source_mask" { continue }
+                        let ms = isocast.proto.text(f, "mask_source", "")
+                        if !ms.is_empty() && !seen_src.contains(ms) { src_queue.push((ms, mdepth + 1)) }
+                        let msc = isocast.proto.text(f, "mask_scene", "")
+                        if !msc.is_empty() {
+                            if (setup.scenes.find_index { sc => sc.id == msc }) is .Some(mi) {
+                                queue.push((mi, "", 0u32))
+                            }
                         }
                     }
                 }
@@ -869,6 +847,195 @@ priv fn set_multiview_temporal_prune(mut atlas: compositor.Scene, setup: isocast
     atlas.active_temporal = ids
 }
 
+/// Attach an exiting ghost's existing temporal cursor without creating or
+/// re-anchoring one. Returns false when the item has active temporal playback
+/// that cannot be preserved on this view and epoch.
+priv fn apply_ghost_temporal(gpu: compositor.Engine, mut scene: compositor.Scene, start: u64,
+    setup: isocast.proto.Setup, src: isocast.proto.Source, item: isocast.proto.Item,
+    selected: u64, layout_name: str, view: View, epoch: u64,
+    mut lcache: LayoutCache, version: u64, covered: bool, at_ns: i64) -> bool {
+    let (delay_ms, freeze, speed, active) = parse_item_temporal(item.temporal)
+    if !active { return true }
+    if view.still || view.no_temporal || src.history_frames == 0 { return false }
+    let feed_id = temporal_feed_id(view)
+    let cap = std.num.clamp(src.history_frames, 1u32, compositor.MAX_TEMPORAL_HISTORY)
+    let scope = if selected < setup.scenes.len() { "${setup.scenes[selected].id}:$layout_name" } else { ":$layout_name" }
+    let ik = temporal_item_key(item.id, src.id)
+    ensure_temporal_sig_cache(mut lcache.temporal_sigs, setup, version)
+    for i in start..scene.layers.len() {
+        if !scene.layers[i].visible { continue }
+        let size = picture_size(scene.layers[i], src)
+        if size[0] == 0 || size[1] == 0 || too_large(size) { return false }
+        let sub = i - start
+        let .Some(ring_id) = lookup_temporal_ring_id_live(lcache, src.id, sub, covered, at_ns) else { return false }
+        let iid = temporal_item_id(feed_id, scope, sub, ik)
+        if !gpu.has_temporal_cursor(epoch, iid, ring_id, size[0], size[1], delay_ms, freeze, speed) {
+            return false
+        }
+        materialize_fast_filters(mut scene.layers[i], size)
+        if scene.layers[i].passes.len() >= compositor.MAX_FILTER_PASSES { return false }
+        scene.layers[i].add_temporal(size, ring_id, cap, feed_id, iid, delay_ms, freeze, speed)
+    }
+    true
+}
+
+/// True when enabled source filters that `source_filters_resolved` would
+/// otherwise skip silently (missing LUT asset, or `render_delay` on a still
+/// view) can all be applied to an exiting ghost.
+priv fn ghost_source_filters_ready(src: isocast.proto.Source, clips: [Clip], view: View) -> bool {
+    if !src.filters.is_array() { return true }
+    for i in 0..src.filters.len() {
+        let .Some(f) = src.filters.at_view(i) else { continue }
+        if !f.is_object() { return false }
+        if !isocast.proto.flag(f, "enabled", true) { continue }
+        let kind = isocast.proto.text(f, "kind", "")
+        if kind == "lut" {
+            if find_filter_asset_in_clips(clips, true, isocast.proto.text(f, "path", "")).is_none() {
+                return false
+            }
+        } else if kind == "render_delay" && view.still {
+            if isocast.proto.dimension(f, "delay_ms", 0) > 0 { return false }
+        }
+    }
+    true
+}
+
+priv fn nested_temporal_layout(setup: isocast.proto.Setup, ni: u64, layout_name: str) -> str {
+    if layout_name.is_empty() { return "" }
+    if extra_layout_view(setup, ni, layout_name).is_some() || raw_scene_uses_layout(setup, ni) {
+        layout_name.clone()
+    } else { "" }
+}
+
+priv fn scene_uses_active_temporal(setup: isocast.proto.Setup, scene_id: str, layout_name: str) -> bool {
+    if !setup_has_temporal(setup) { return false }
+    let .Some(ni) = (setup.scenes.find_index { sc => sc.id == scene_id }) else { return false }
+    let eff = nested_temporal_layout(setup, ni, layout_name)
+    !collect_active_temporal_for_roots(setup, TEMPORAL_FEED_AUX, [(ni, eff)]).is_empty()
+}
+
+priv fn note_motion_temporal_item(setup: isocast.proto.Setup,
+    feed_id: u64, scene_id: str, layout_name: str, item: isocast.proto.Item,
+    mut ids: Vec<u64>, mut extra_roots: Vec<(u64, str)>, mut mask_srcs: Vec<(str, u32)>) {
+    if !item.scene.is_empty() {
+        if (setup.scenes.find_index { sc => sc.id == item.scene }) is .Some(ni) {
+            let eff = nested_temporal_layout(setup, ni, layout_name)
+            extra_roots.push((ni, eff))
+        }
+        return
+    }
+    if item.source.is_empty() { return }
+    let .Some(si) = (setup.sources.find_index { s => s.id == item.source }) else { return }
+    let (_, _, _, active) = parse_item_temporal(item.temporal)
+    if active && setup.sources[si].history_frames > 0 {
+        let scope = "$scene_id:$layout_name"
+        let ik = temporal_item_key(item.id, item.source)
+        let id0 = temporal_item_id(feed_id, scope, 0, ik)
+        if !ids.contains(id0) { ids.push(id0) }
+        if setup.sources[si].kind == "slideshow" {
+            let id1 = temporal_item_id(feed_id, scope, 1, ik)
+            if !ids.contains(id1) { ids.push(id1) }
+        }
+    }
+    if source_has_enabled_source_mask(setup.sources[si]) {
+        mask_srcs.push((item.source.clone(), 0u32))
+    }
+}
+
+/// Keep temporal cursors alive for unexpired `exit` ghosts and hiding
+/// `hide_transition` items, including those rendered into offscreen passes
+/// (scene filters, nested scenes, multi-clip, SVD) or temporarily at 0 opacity.
+priv fn retain_motion_temporal(mut scene: compositor.Scene, setup: isocast.proto.Setup,
+    anim: AnimState, now_ns: i64) {
+    let feed_id = scene.prune_temporal_feed
+    if feed_id == 0 || anim.covered || anim.scenes.is_empty() || !setup_has_temporal(setup) { return }
+    let has_any = anim.scenes.any { sm => !sm.exits.is_empty() || !sm.vis_changes.is_empty() }
+    if !has_any { return }
+    let ids = std.mem.take(mut scene.active_temporal)
+    let extra_roots: Vec<(u64, str)> = []
+    let mask_srcs: Vec<(str, u32)> = []
+    for sm in anim.scenes {
+        for ex in sm.exits {
+            let elapsed = std.num.max(0i64, now_ns.saturating_sub(ex.began_ns))
+            if owned_anim_finished(ex.anim, elapsed) { continue }
+            for gd in ex.draws {
+                note_motion_temporal_item(setup, feed_id,
+                    sm.scene_id, sm.canvas_id, gd.item, mut ids, mut extra_roots, mut mask_srcs)
+            }
+        }
+        if !sm.vis_changes.is_empty() {
+            let n = sm.tree.nodes.len()
+            for (path, vc) in sm.vis_changes.entries_cloned() {
+                if vc.showing { continue }
+                let elapsed = std.num.max(0i64, now_ns.saturating_sub(vc.began_ns))
+                if elapsed >= vc.spec.duration_ns { continue }
+                let .Some(ni) = sm.tree.by_path.get_cloned(path) else { continue }
+                if ni >= n { continue }
+                let di = ni
+                while di < n {
+                    if di > ni {
+                        if !(sm.tree.nodes[di].parent is .Some(p) && p >= ni && p < di) { break }
+                        if !sm.tree.nodes[di].own_visible {
+                            di += 1
+                            continue
+                        }
+                    }
+                    note_motion_temporal_item(setup, feed_id,
+                        sm.scene_id, sm.canvas_id, sm.tree.nodes[di].item, mut ids, mut extra_roots, mut mask_srcs)
+                    di += 1
+                }
+            }
+        }
+    }
+    if !mask_srcs.is_empty() {
+        let seen_src = std.BTreeSet.new<str>()
+        let sc_q: Vec<(str, u32)> = []
+        let sqi = 0u64
+        while sqi < mask_srcs.len() && sqi < isocast.proto.MAX_LAYOUT_NODES {
+            let sid = mask_srcs[sqi].0.clone()
+            let md = mask_srcs[sqi].1
+            sqi += 1
+            if md >= isocast.proto.MAX_MASK_DEPTH || !seen_src.insert(sid.clone()) { continue }
+            if (setup.sources.find_index { s => s.id == sid }) is .Some(si) {
+                let ms_out: Vec<str> = []
+                let msc_out: Vec<str> = []
+                collect_enabled_mask_edges(setup.sources[si].filters, mut ms_out, mut msc_out)
+                for ms in ms_out { mask_srcs.push((ms.clone(), md + 1)) }
+                for msc in msc_out { sc_q.push((msc.clone(), md + 1)) }
+            }
+        }
+        for (msc, _) in sc_q {
+            if (setup.scenes.find_index { sc => sc.id == msc }) is .Some(mi) {
+                extra_roots.push((mi, ""))
+            }
+        }
+    }
+    if !extra_roots.is_empty() {
+        let nested_ids = collect_active_temporal_for_roots(setup, feed_id, extra_roots.view_of())
+        for nid in nested_ids {
+            if !ids.contains(nid) { ids.push(nid) }
+        }
+    }
+    scene.active_temporal = ids
+}
+
+/// Retire temporal cursors retained by exit ghosts that were canceled when
+/// their placement became visible again, before the new live placement samples.
+priv fn retire_canceled_ghost_temporal(mut gpu: compositor.Engine, mut anim: AnimState,
+    setup: isocast.proto.Setup, d: Demand, view: View) {
+    let pending = std.mem.take(mut anim.canceled_temporal)
+    if pending.is_empty() || !gpu.has_delays() { return }
+    let feeds = active_temporal_feed_ids(setup, d, temporal_feed_id(view))
+    if !feeds.contains(TEMPORAL_FEED_AUX) { feeds.push(TEMPORAL_FEED_AUX) }
+    if !feeds.contains(TEMPORAL_FEED_VCAM) { feeds.push(TEMPORAL_FEED_VCAM) }
+    for c in pending {
+        for fid in feeds {
+            gpu.retire_temporal_cursor(temporal_item_id(fid, c.scope, 0, c.item_key))
+            gpu.retire_temporal_cursor(temporal_item_id(fid, c.scope, 1, c.item_key))
+        }
+    }
+}
+
 /// Immediately release all held `render_delay` and temporal GPU slots on a
 /// Cover or privacy-epoch transition, even when no output renders that tick.
 /// Cap extra `(resample, blend)` pipelines warmed up front (beyond normal +
@@ -908,26 +1075,14 @@ priv fn setup_variant_mask(setup: isocast.proto.Setup) -> u32 {
     let mask = 1u32
     let .Some(scenes) = setup.raw.get_view("scenes") else { return mask }
     if !scenes.is_array() { return mask }
+    let canvas_ids = isocast.proto.scene_canvas_ids(setup.raw)
     let visits = 0u64
     for i in 0..scenes.len() {
         if visits >= isocast.proto.MAX_LAYOUT_NODES { break }
         let .Some(sc) = scenes.at_view(i) else { continue }
         if sc.get_view("items") is .Some(its) { collect_item_variants(its, 0, mut visits, mut mask) }
-        if sc.get_view("vertical") is .Some(v) && v.get_view("items") is .Some(its) {
-            collect_item_variants(its, 0, mut visits, mut mask)
-        }
-        if sc.get_view("canvases") is .Some(cvs) && cvs is .Object { values, .. } {
-            if cvs.get_view("items") is .Some(its) { collect_item_variants(its, 0, mut visits, mut mask) }
-            for ci in 0..values.len() {
-                let cv = values.get(ci)
-                if cv.is_object() && cv.get_view("items") is .Some(its) {
-                    collect_item_variants(its, 0, mut visits, mut mask)
-                }
-            }
-        }
-        for c in setup.canvases {
-            if c.id.is_empty() || c.id == "vertical" || c.id == "canvases" { continue }
-            if sc.get_view(c.id) is .Some(cv) && cv.get_view("items") is .Some(its) {
+        for lay in isocast.proto.scene_extra_layouts(sc, canvas_ids.view_of()) {
+            if lay.get_view("items") is .Some(its) {
                 collect_item_variants(its, 0, mut visits, mut mask)
             }
         }
@@ -1232,6 +1387,7 @@ test "inline image collection, Cover fail-closed, scale_filter and temporal wiri
     }"##)?
     let sig_meta = isocast.proto.from_setup(isocast.proto.setup_patch(sig_base.raw,
         isocast.proto.parse_json(r#"{"sources":[{"id":"w","name":"Renamed","history_frames":20,"iso":true,"audio":{"muted":true}}]}"#)?) )?
+    assert temporal_ring_id(sig_base, sig_base.sources[0], 0).is_some()
     assert temporal_ring_id(sig_base, sig_base.sources[0], 0) == temporal_ring_id(sig_meta, sig_meta.sources[0], 0)
     let sig_win = isocast.proto.from_setup(isocast.proto.setup_patch(sig_base.raw,
         isocast.proto.parse_json(r#"{"sources":[{"id":"w","title":"T2"}]}"#)?) )?
@@ -1289,4 +1445,150 @@ test "inline image collection, Cover fail-closed, scale_filter and temporal wiri
     assert wsc.layers.len() == 2
     assert (wsc.layers.any { l => l.blend is .Screen && l.resample is .Bilinear })
     assert (wsc.layers.any { l => l.blend is .Normal && l.resample is .Point })
+}
+
+test "inline image discovery and picture prewarm ignore reserved and unconfigured direct scene keys" {
+    let setup = isocast.proto.parse_setup(r##"{
+        "version": 1, "name": "InlineDirectKeys",
+        "canvas": {"width": 320, "height": 180, "fps": 20},
+        "canvases": [
+            {"id": "square", "width": 180, "height": 180, "fps": 20},
+            {"id": "transition_from", "width": 180, "height": 180, "fps": 20},
+            {"id": "layout", "width": 180, "height": 180, "fps": 20},
+            {"id": "canvases", "width": 180, "height": 180, "fps": 20},
+            {"id": "transitions", "width": 180, "height": 180, "fps": 20},
+            {"id": "arrangements", "width": 180, "height": 180, "fps": 20}
+        ],
+        "sources": [
+            {"id": "bg", "kind": "color", "color": "#000000"},
+            {"id": "live_pic", "kind": "image", "path": "/live/src.png"},
+            {"id": "inert_pic", "kind": "image", "path": "/inert/src.png"}
+        ],
+        "scenes": [{
+            "id": "live",
+            "items": [],
+            "vertical": {"items": [{"content": {"kind": "image", "path": "/live/vert.png"}}]},
+            "canvases": {
+                "items": [{"content": {"kind": "image", "path": "/inert/cv-direct.png"}}],
+                "transition_from": {"items": [{"content": {"kind": "image", "path": "/live/nested-tf.png"}}]}
+            },
+            "square": {"items": [
+                {"source": "live_pic"},
+                {"content": {"kind": "image", "path": "/live/square.png"}},
+                {"source": "bg", "content": {"kind": "image", "path": "/inert/sq-shadow.png"}}
+            ]},
+            "transition_from": {"items": [
+                {"source": "inert_pic"},
+                {"content": {"kind": "image", "path": "/inert/tf.png"}}
+            ]},
+            "layout": {"items": [{"content": {"kind": "image", "path": "/inert/layout.png"}}]},
+            "transitions": {"items": [{"content": {"kind": "image", "path": "/inert/trs.png"}}]},
+            "arrangements": {"items": [{"content": {"kind": "image", "path": "/inert/arr.png"}}]},
+            "unused-layout": {"items": [
+                {"source": "inert_pic"},
+                {"content": {"kind": "image", "path": "/inert/unused.png"}}
+            ]}
+        }],
+        "cover": {"scene": "live"}
+    }"##)?
+    let all_paths = [isocast.proto.text(c, "path", "") for c in collect_all_inline_images(setup)]
+    assert all_paths.len() == 3
+    assert all_paths.contains("/live/vert.png")
+    assert all_paths.contains("/live/nested-tf.png")
+    assert all_paths.contains("/live/square.png")
+    let cov_paths = [isocast.proto.text(c, "path", "") for c in collect_cover_image_contents(setup)]
+    assert cov_paths.len() == 3
+    for cid in ["layout", "canvases", "transitions", "arrangements", "unused-layout"] {
+        let req = SnapRequest { key: 1, epoch: 1, version: 1, covered: false, cover_sig: "",
+            scene: "live", source: "", canvas: cid.clone(), program: false, jpeg: false, width: 180,
+            after: 0, until: 1, settle: 1 }
+        assert collect_snapshot_inline_images(setup, req, Demand { scene: 0 }).is_empty()
+    }
+    let tf_req = SnapRequest { key: 2, epoch: 1, version: 1, covered: false, cover_sig: "",
+        scene: "live", source: "", canvas: "transition_from", program: false, jpeg: false, width: 180,
+        after: 0, until: 1, settle: 1 }
+    let tf_paths = [isocast.proto.text(c, "path", "") for c in collect_snapshot_inline_images(setup, tf_req, Demand { scene: 0 })]
+    assert tf_paths == ["/live/nested-tf.png"]
+    let used = picture_inputs(setup)
+    assert used.contains("live_pic") && !used.contains("inert_pic")
+    let (cov_srcs, _) = cover_reachable_ids(setup)
+    assert cov_srcs.contains("live_pic") && !cov_srcs.contains("inert_pic")
+    let placed = media_placed_sources(setup)
+    assert placed.contains("live_pic") && !placed.contains("inert_pic")
+    let vid_used = used_video_sources(setup)
+    assert vid_used.contains("live_pic") && !vid_used.contains("inert_pic")
+    let chk_used = checked_needed_sources(setup)
+    assert chk_used.contains("live_pic") && !chk_used.contains("inert_pic")
+
+    // Snapshot inline image discovery propagates the effective canvas only through
+    // explicit overrides or CSS layout, and always walks mask_scene on main.
+    let nest = isocast.proto.parse_setup(r##"{
+        "version": 1, "name": "SnapEffCanvas",
+        "canvas": {"width": 320, "height": 180, "fps": 20},
+        "canvases": [{"id": "transition_from", "width": 180, "height": 180, "fps": 20}],
+        "sources": [
+            {"id": "masked", "kind": "color", "color": "#ffffff", "filters": [{"kind": "source_mask", "mask_scene": "child"}]}
+        ],
+        "scenes": [
+            {"id": "rect_root", "items": [{"scene": "child", "rect": {"x": 0, "y": 0, "width": 320, "height": 180}}],
+             "transition_from": {"items": [{"scene": "child"}]}},
+            {"id": "css_root", "layout": {"display": "flex"}, "items": [{"scene": "child"}]},
+            {"id": "ov_root", "items": [], "canvases": {"transition_from": {"items": [{"scene": "child"}, {"source": "masked"}]}}},
+            {"id": "child",
+             "items": [{"content": {"kind": "image", "path": "/a.png"}}],
+             "canvases": {"transition_from": {"items": [{"content": {"kind": "image", "path": "/b.png"}}]}} }
+        ]
+    }"##)?
+    let r_rect = SnapRequest { key: 1, epoch: 1, version: 1, covered: false, cover_sig: "",
+        scene: "rect_root", source: "", canvas: "transition_from", program: false, jpeg: false, width: 180,
+        after: 0, until: 1, settle: 1 }
+    assert [isocast.proto.text(c, "path", "") for c in collect_snapshot_inline_images(nest, r_rect, Demand {})] == ["/a.png"]
+    let r_css = SnapRequest { key: 2, epoch: 1, version: 1, covered: false, cover_sig: "",
+        scene: "css_root", source: "", canvas: "transition_from", program: false, jpeg: false, width: 180,
+        after: 0, until: 1, settle: 1 }
+    assert [isocast.proto.text(c, "path", "") for c in collect_snapshot_inline_images(nest, r_css, Demand {})] == ["/b.png"]
+    let r_ov = SnapRequest { key: 3, epoch: 1, version: 1, covered: false, cover_sig: "",
+        scene: "ov_root", source: "", canvas: "transition_from", program: false, jpeg: false, width: 180,
+        after: 0, until: 1, settle: 1 }
+    let ov_paths = [isocast.proto.text(c, "path", "") for c in collect_snapshot_inline_images(nest, r_ov, Demand {})]
+    assert ov_paths.len() == 2 && ov_paths.contains("/a.png") && ov_paths.contains("/b.png")
+
+    // A rect-only child reached on an extra canvas and again on main is scanned once.
+    let shared_items: Vec<std.json.Value> = Vec.with_capacity(2048)
+    for k in 0u64..2048 {
+        shared_items.push(isocast.proto.object([
+            ("id", isocast.proto.string("s$k")),
+            ("source", isocast.proto.string("bg")),
+            ("visible", isocast.proto.value(k == 0)),
+        ]))
+    }
+    let dedup_raw = isocast.proto.object([
+        ("version", isocast.proto.value(1u64)),
+        ("canvas", isocast.proto.object([("width", isocast.proto.value(320u64)), ("height", isocast.proto.value(180u64)), ("fps", isocast.proto.value(20u64))])),
+        ("canvases", isocast.proto.array([isocast.proto.object([("id", isocast.proto.string("square")), ("width", isocast.proto.value(180u64)), ("height", isocast.proto.value(180u64)), ("fps", isocast.proto.value(20u64))])])),
+        ("sources", isocast.proto.array([isocast.proto.object([("id", isocast.proto.string("bg")), ("kind", isocast.proto.string("color")), ("color", isocast.proto.string("#112233"))])])),
+        ("scenes", isocast.proto.array([
+            isocast.proto.object([
+                ("id", isocast.proto.string("root")),
+                ("items", isocast.proto.array([])),
+                ("square", isocast.proto.object([("items", isocast.proto.array([
+                    isocast.proto.object([("scene", isocast.proto.string("shared"))]),
+                    isocast.proto.object([("scene", isocast.proto.string("via"))]),
+                ]))])),
+            ]),
+            isocast.proto.object([("id", isocast.proto.string("shared")), ("items", isocast.proto.array(shared_items))]),
+            isocast.proto.object([("id", isocast.proto.string("via")), ("items", isocast.proto.array([
+                isocast.proto.object([("scene", isocast.proto.string("shared"))]),
+                isocast.proto.object([("scene", isocast.proto.string("img"))]),
+            ]))]),
+            isocast.proto.object([("id", isocast.proto.string("img")), ("items", isocast.proto.array([
+                isocast.proto.object([("content", isocast.proto.object([("kind", isocast.proto.string("image")), ("path", isocast.proto.string("/after.png"))]))]),
+            ]))]),
+        ])),
+    ])
+    let dedup_setup = isocast.proto.from_setup(dedup_raw)?
+    let r_dedup = SnapRequest { key: 4, epoch: 1, version: 1, covered: false, cover_sig: "",
+        scene: "root", source: "", canvas: "square", program: false, jpeg: false, width: 180,
+        after: 0, until: 1, settle: 1 }
+    assert [isocast.proto.text(c, "path", "") for c in collect_snapshot_inline_images(dedup_setup, r_dedup, Demand {})] == ["/after.png"]
 }
