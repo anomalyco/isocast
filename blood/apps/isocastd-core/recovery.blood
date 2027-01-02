@@ -398,6 +398,7 @@ priv fn parse_encoder_faults(spec: str) -> Vec<FaultRule> {
 priv struct RecoveryState {
     rec: RecoveryLedger = RecoveryLedger {},
     faults: Vec<FaultRule> = [],
+    gpu_lost: bool = false,
 }
 
 priv fn recovery_state_new(fault_spec: str) -> RecoveryState {
@@ -416,6 +417,7 @@ priv enum RecPhase {
 }
 
 priv struct PendingFault {
+    kind: RecoveryFault = .EncoderFailed,
     retryable: bool = false,
     poll_fault: bool = false,
     config_mismatch: bool = false,
@@ -666,7 +668,10 @@ priv fn open_replacement_session(mut e: Encoder, fail_open: bool) -> Result<(), 
         },
     }
     e.rec.reopen_tag = Codecs.video_tag(next)
-    e.rec.backend = Codecs.encoder_provider(next)
+    e.rec.backend = if std.os.target() is .Windows { Codecs.encoder_provider(next) } else { "" }
+    let (ap, fb) = take_windows_encoder_meta()
+    e.applied_preset = ap
+    e.fallbacks = fb
     if e.rec.is_monitor { Codecs.set_load_protected(next, false) }
     put_video_session(mut e, move next)
     e.hw_dirty = true
@@ -713,7 +718,17 @@ priv fn record_encoder_fault(
     mut e: Encoder, retryable: bool, poll_fault: bool, config_mismatch: bool,
     slot: u64, reason: str,
 ) needs { Host } {
-    if e.rec.phase is .Faulted | .Waiting | .Dead { return }
+    record_encoder_fault_kind(mut e, .EncoderFailed, retryable, poll_fault, config_mismatch, slot, reason)
+}
+
+priv fn record_encoder_fault_kind(
+    mut e: Encoder, kind: RecoveryFault, retryable: bool, poll_fault: bool, config_mismatch: bool,
+    slot: u64, reason: str,
+) needs { Host } {
+    if e.rec.phase is .Faulted | .Waiting | .Dead {
+        if kind == .DeviceLost && e.rec.retry.active { retry_open(mut e.rec.retry, ticks(), .DeviceLost) }
+        return
+    }
     e.rec.phase = .Faulted
     e.rec.gen = e.rec.gen.wrapping_add(1)
     e.rec.revive_deadline = 0
@@ -721,7 +736,7 @@ priv fn record_encoder_fault(
         e.rec.resume_min_epoch = e.rec.current_epoch
     }
     e.rec.pending_fault = .Some(PendingFault {
-        retryable, poll_fault, config_mismatch, slot, at: ticks(), reason: reason.clone(),
+        kind, retryable, poll_fault, config_mismatch, slot, at: ticks(), reason: reason.clone(),
     })
 }
 
@@ -1190,9 +1205,24 @@ priv fn open_rec_incident(
     b: Bridge, mut ledger: RecoveryLedger, mut e: Encoder,
     take: u64, first_slot: u64, reason: str,
 ) needs { reactor.Reactor } {
-    if e.rec.rec_incident_id != 0 || e.rec.sink_retired || e.rec.file_index.is_none() { return }
+    open_rec_incident_kind(b, mut ledger, mut e, take, first_slot, .EncoderFailed, reason)
+}
+
+priv fn open_rec_incident_kind(
+    b: Bridge, mut ledger: RecoveryLedger, mut e: Encoder,
+    take: u64, first_slot: u64, kind: RecoveryFault, reason: str,
+) needs { reactor.Reactor } {
+    if e.rec.sink_retired || e.rec.file_index.is_none() { return }
     let fps = encoder_fps(e)
-    if ledger_open(mut ledger, true, e.rec.owner_id, fps, first_slot, .EncoderFailed, reason) is .Some(id) {
+    if e.rec.rec_incident_id != 0 {
+        if kind == .DeviceLost && e.rec.rec_incident_take == take {
+            let _ = ledger_open(mut ledger, true, e.rec.owner_id, fps, first_slot, .DeviceLost, reason)
+            e.rec.rec_needs_resume_pkt = true
+            emit_rec_note(b, ledger, mut e, take, std.num.max(e.rec.reported_end_slot, first_slot.saturating_add(1)))
+        }
+        return
+    }
+    if ledger_open(mut ledger, true, e.rec.owner_id, fps, first_slot, kind, reason) is .Some(id) {
         e.rec.rec_incident_id = id
         e.rec.rec_incident_take = take
         e.rec.rec_incident_attempts = 0
@@ -1326,6 +1356,8 @@ priv fn begin_take_recovery(
             open_rec_incident(b, mut st.rec, mut enc, take, 0, why)
         } else if enc.rec.phase is .AwaitingKey {
             enc.bp.force_next = true
+        } else if st.gpu_lost {
+            open_rec_incident_kind(b, mut st.rec, mut enc, take, 0, .DeviceLost, "GPU device recovering at take start")
         }
     }
 }
@@ -1474,6 +1506,10 @@ priv fn step_one_encoder(
         }
     }
     // 2. Publish a completed recording-take incident once a recording closed IDR arrived.
+    if st.gpu_lost && e.rec.rec_resumed_slot.is_some() {
+        e.rec.rec_resumed_slot = .None
+        e.rec.rec_needs_resume_pkt = true
+    }
     if e.rec.rec_resumed_slot.take() is .Some(slot) {
         if active && e.rec.rec_incident_id != 0 && e.rec.rec_incident_take == take {
             let attempts = std.num.max(e.rec.rec_incident_attempts, e.rec.retry.attempts)
@@ -1510,12 +1546,12 @@ priv fn step_one_encoder(
                 .Some(last) => last.saturating_add(1),
                 .None => if pf.poll_fault { 0u64 } else { pf.slot },
             }
-            open_rec_incident(b, mut st.rec, mut e, take, first, pf.reason)
+            open_rec_incident_kind(b, mut st.rec, mut e, take, first, pf.kind, pf.reason)
         }
         if e.rec.retry.active {
             retry_fail_attempt(mut e.rec.retry, std.num.max(now, pf.at))
         } else {
-            retry_open(mut e.rec.retry, pf.at, .EncoderFailed)
+            retry_open(mut e.rec.retry, pf.at, pf.kind)
         }
         e.rec.first_attempt_slot = .None
         e.rec.first_attempt_epoch = 0
@@ -1527,7 +1563,7 @@ priv fn step_one_encoder(
     }
 
     // 4. Expire a replacement session that produced no closed IDR within 5 s.
-    if e.rec.phase is .AwaitingKey {
+    if !st.gpu_lost && (e.rec.phase is .AwaitingKey) {
         let deadline = if e.rec.retry.active && e.rec.retry.attempts > 0 { e.rec.retry.attempt_deadline }
             else { e.rec.revive_deadline }
         if deadline > 0 && now >= deadline {
@@ -1573,7 +1609,7 @@ priv fn step_one_encoder(
             }
             return
         }
-        let admitted = !e.rec.hold_admission
+        let admitted = !e.rec.hold_admission && !st.gpu_lost
         match retry_begin(mut e.rec.retry, now, admitted) {
             .Ok(.Some(num)) => {
                 let fail_open = consume_open_fault(mut st, e.rec, d.debug)
@@ -1711,6 +1747,7 @@ priv struct ServerRecovery {
     last_take: u64 = 0,
     last_frames: u64 = 0,
     last_counts: [Counts; 18] = [Counts {}; 18],
+    gpu_lost: str = "",
     emergency: bool = false,
     emergency_reason: str = "",
     emergency_deadline_ms: u64 = 0,
@@ -2510,6 +2547,7 @@ priv layer RecSpySurfaces(st: std.sync.Shared<std.sync.Mutex<RecSpyState>>): Sur
     fn ring_offer(_i: u32, _pid: u64, _tk: [u8], _b: u16, _sl: u16) fails { Fault } {}
     fn open_gpu(_c: str, _s: str) -> compositor.Engine fails { Fault } { fail fault("unused") }
     fn stats(_g: compositor.Engine) -> GpuStats fails { compositor.Error } { fail .Disabled }
+    fn reset_device() -> bool { false }
 }
 
 priv layer RecSpyVideo(st: std.sync.Shared<std.sync.Mutex<RecSpyState>>, issuer: codec.VideoSession.Issuer): codec.VideoEncoder {

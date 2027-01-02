@@ -542,6 +542,44 @@ priv fn advice_machine(mut s: Server) -> isocast.advisor.Machine needs { Host } 
     isocast.advisor.Machine { h264, hevc, av1, ten_bit, max_hw_sessions, uhd60, mix_hz: 48000, independent_stream_fps: false }
 }
 
+priv fn advice_canvas_vod_mask(s: Server, setup: isocast.proto.Setup, live_setup: bool, canvas_id: str) -> u32 {
+    let raw_sources = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    let placed = isocast.proto.placed_sources_anywhere(setup)
+    let names = program_audio_list(setup)
+    let mutes = if live_setup { held_sources_list(s) } else { [] }
+    let cover_scene = isocast.proto.text(setup.cover, "scene", "")
+    let covered = live_setup && s.ctl.cover.on
+    let cover_mute = live_setup && s.ctl.cover.mute
+    let scene_idx = if live_setup {
+        let uncovered = canvas_uncovered_scene(s.ctl, canvas_id)
+        setup.scenes.find_index { sc => sc.id == uncovered } ?? 0
+    } else {
+        setup.scenes.find_index { sc => sc.id == setup.active_scene } ?? 0
+    }
+    let drawn_id = if scene_idx < setup.scenes.len() { setup.scenes[scene_idx].id } else { "" }
+    let eff_scene = if covered { cover_scene } else { drawn_id }
+    compute_canvas_masks(setup, raw_sources.view_of(), placed.view_of(), names.view_of(),
+        eff_scene, cover_scene, canvas_id, covered, cover_mute, mutes.view_of()).1
+}
+
+/// Enabled, effectively unmuted desktop/application audio source ids routed
+/// into `canvas_id`'s VOD track (directly or via network delegation) that do
+/// not already have `leave_out_of_vod` set.
+priv fn advice_desktop_vod_targets(s: Server, setup: isocast.proto.Setup, live_setup: bool, canvas_id: str) -> Vec<str> {
+    let vm = advice_canvas_vod_mask(s, setup, live_setup, canvas_id)
+    let out: Vec<str> = []
+    let slots = isocast.proto.audio_slot_indices(setup)
+    for k in 0..slots.len() {
+        if k >= isocast.proto.MAX_AUDIO_SLOTS { break }
+        if (vm & (1u32 << k.to_u32())) == 0u32 { continue }
+        let src = setup.sources[slots[k]]
+        if !(desktop_kind(src.kind) || app_kind(src.kind)) || src.leave_out_of_vod { continue }
+        let eff_muted = if live_setup { effective_source_muted(s, src.id, src.muted) } else { src.muted }
+        if !eff_muted { out.push(src.id.clone()) }
+    }
+    out
+}
+
 priv fn advice_snapshot(mut s: Server, setup: isocast.proto.Setup, live_setup: bool) -> isocast.advisor.Snapshot
     needs { Host, std.sys.Fs, mediaio.Storage } {
     if live_setup { advice_refresh_power(mut s) }
@@ -610,10 +648,14 @@ priv fn advice_snapshot(mut s: Server, setup: isocast.proto.Setup, live_setup: b
     }
     let iso_on = isocast.proto.flag(setup.recording.iso, "enabled", false)
     let iso_ids = isocast.proto.strings(isocast.proto.get(setup.recording.iso, "sources"))
-    let prog_audio = isocast.proto.strings(isocast.proto.get(isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "program"), "audio"))
     let monitor_dev = isocast.proto.text(isocast.proto.get(setup.raw, "audio"), "monitoring_device", "default")
     if monitor_dev.is_empty() { monitor_dev = "default" }
     let monitor_blocked = live_setup && (s.inputs.any { row => row.0 == "audio.monitoring_device" && row.1 == 8 })
+    // Decide advisor `routed` from configuration alone (direct route or a
+    // configured delegation) so Cover, off-scene follow_scene, holds, or an
+    // idle/output-less setup do not trigger a spurious "Mic not in mix".
+    let prog_audio = isocast.proto.strings(isocast.proto.get(isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "program"), "audio"))
+    let deleg_targets = isocast.proto.ingest_audio_delegation_targets(raw_sources.view_of(), prog_audio.view_of())
     let any_monitored = false
     let any_live_mic = false
     for i in 0..setup.sources.len() {
@@ -621,10 +663,11 @@ priv fn advice_snapshot(mut s: Server, setup: isocast.proto.Setup, live_setup: b
         let row = if i < raw_sources.len() { raw_sources[i].clone() } else { std.json.Value.Null }
         if !mic_kind(src.kind) || !isocast.proto.flag(row, "enabled", true) { continue }
         let mode = isocast.proto.text(isocast.proto.get(row, "audio"), "monitor", "off")
-        if mode != "monitor_only" && prog_audio.contains(src.id) && !src.muted { any_live_mic = true }
+        let eff_muted = if live_setup { effective_source_muted(s, src.id, src.muted) } else { src.muted }
+        let routed = mode != "monitor_only" && (prog_audio.contains(src.id) || deleg_targets.contains(src.id))
+        if routed && !eff_muted { any_live_mic = true }
     }
     let first_mic = true
-    let desktop_in_vod = false
     let now = Host.wall()
     let peaks_ok = live_setup && !s.ctl.cover.on && s.demand.running &&
         s.advice_x.peak_version == s.demand.version && s.advice_x.peak_epoch == s.demand.epoch
@@ -639,12 +682,13 @@ priv fn advice_snapshot(mut s: Server, setup: isocast.proto.Setup, live_setup: b
             if enabled {
                 let mode = isocast.proto.text(isocast.proto.get(row, "audio"), "monitor", "off")
                 if mode == "monitor_only" || mode == "monitor_and_output" { any_monitored = true }
-                let routed = mode != "monitor_only" && prog_audio.contains(src.id)
+                let suppressed = isocast.proto.ingest_audio_muted(row)
+                let routed = !suppressed && mode != "monitor_only" && (prog_audio.contains(src.id) || deleg_targets.contains(src.id))
+                let eff_muted = if live_setup { effective_source_muted(s, src.id, src.muted) } else { src.muted }
                 let akind: isocast.advisor.AudioKind = if mic_kind(src.kind) { .Mic }
                     else if desktop_kind(src.kind) || app_kind(src.kind) { .Desktop }
                     else { .Other }
-                let primary = if akind is .Mic && first_mic { first_mic = false; !any_live_mic || (routed && !src.muted) } else { false }
-                if akind is .Desktop && routed && !src.muted && src.vod { desktop_in_vod = true }
+                let primary = if akind is .Mic && first_mic { first_mic = false; !any_live_mic || (routed && !eff_muted) } else { false }
                 let sr = if akind is .Mic { advice_device_rate(devices_with_screen_mics(s), "microphones", src.device) }
                     else if desktop_kind(src.kind) { advice_device_rate(s.ctl.snapshot.devices, "audio_outputs", src.device) }
                     else { 0u32 }
@@ -682,7 +726,7 @@ priv fn advice_snapshot(mut s: Server, setup: isocast.proto.Setup, live_setup: b
                 let active_in = if akind is .Mic { true } else { routed }
                 snap.audio_inputs.push(isocast.advisor.AudioInput {
                     id: src.id.clone(), kind: akind, active: active_in, device_id: dev_id,
-                    sample_rate: sr, primary, muted: src.muted, silent,
+                    sample_rate: sr, primary, muted: eff_muted, silent,
                     speech: akind is .Mic, stereo: !src.mono, live_channels: live_ch,
                     exclude_self: !desktop_kind(src.kind), routed, monitor_only: mode == "monitor_only", levels: lv,
                 })
@@ -827,7 +871,7 @@ priv fn advice_snapshot(mut s: Server, setup: isocast.proto.Setup, live_setup: b
         snap.outputs.push(isocast.advisor.Output {
             id: oid, canvas_id: cid.clone(), kind: .Stream, encoder_id: enc_id,
             hardware: advice_has_hw(machine, codec), audio_kbps: spec.audio_bitrate_kbps,
-            split_vod: !desktop_in_vod,
+            split_vod: advice_desktop_vod_targets(s, setup, live_setup, cid).is_empty(),
             ingest: isocast.advisor.Ingest {
                 service: advice_service_of(spec.service), rtmp,
                 codec: if !rtmp { codec } else { .H264 },
@@ -958,7 +1002,10 @@ priv fn advice_plan_sig(s: Server, caller: isocast.proto.Caller) -> str {
     let wait = s.projectors.waiting.len()
     let feeds = 0u64
     for f in s.demand.feeds { if f.owner != 0 { feeds = feeds.saturating_add(f.generation.saturating_add(1)) } }
-    "${s.ctl.revision}|${s.demand.version}|${s.book.collection}|$rec|$live|${s.ctl.cover.on}|${s.demand.camera_out.generation}|$proj|$wait|$feeds|${s.plan.info.len()}|${s.zoomed_ids.len()}|${s.advice_x.upload_kbps}|${advice_caller_tag(caller)}"
+    let scenes: Vec<str> = ["$cid=${canvas_uncovered_scene(s.ctl, cid)}" for cid in logical_canvas_ids(s.ctl.setup)]
+    let scene_sig = isocast.proto.value(scenes).encode()
+    let hold_sig = held_sources_json(s).encode()
+    "${s.ctl.revision}|${s.demand.version}|${s.book.collection}|$rec|$live|${s.ctl.cover.on}|${s.ctl.cover.mute}|$scene_sig|$hold_sig|${s.demand.camera_out.generation}|$proj|$wait|$feeds|${s.plan.info.len()}|${s.zoomed_ids.len()}|${s.advice_x.upload_kbps}|${advice_caller_tag(caller)}"
 }
 
 priv fn advice_cached_plan(mut s: Server, caller: isocast.proto.Caller, key: str, j: u64, opt: isocast.advisor.FixOption) -> (bool, str)

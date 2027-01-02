@@ -2717,6 +2717,21 @@ void iso_still_drop(uint64_t still_id) {
     if (tex) ID3D11Texture2D_Release(tex);
 }
 
+void iso_still_release_all(void) {
+    ID3D11Texture2D *drop[STILL_POOL_SLOTS];
+    unsigned n = 0;
+    AcquireSRWLockExclusive(&still_lock);
+    for (unsigned i = 0; i < STILL_POOL_SLOTS; ++i) {
+        if (still_pool[i].tex) drop[n++] = still_pool[i].tex;
+        still_pool[i] = (StillSlot){0};
+    }
+    ReleaseSRWLockExclusive(&still_lock);
+    for (unsigned i = 0; i < n; ++i) ID3D11Texture2D_Release(drop[i]);
+    (void)blood_dxgi_free_bank(19170);
+    (void)blood_dxgi_free_bank(19200);
+    (void)blood_dxgi_free_bank(19201);
+}
+
 // --- Out-of-process `--svg-render` child runner (Windows) ---
 // Job Object memory cap (768 MiB) + KILL_ON_JOB_CLOSE, explicit PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
 // 1 MiB overlapped named reply pipe (wakes immediately on data; zero 10 ms sleeps per chunk),

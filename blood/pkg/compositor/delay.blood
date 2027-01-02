@@ -336,23 +336,6 @@ priv fn clear_cursors_for_ring(mut cache: DelayCache, ring_id: u64, mut specs: V
     for (slot, w, h) in dropped { drop_frozen_ref(mut cache, mut specs, pinned, slot, w, h) }
 }
 
-priv fn clear_mismatched_freezes(mut cache: DelayCache, ring_id: u64, w: u32, h: u32,
-    mut specs: Vec<DelaySpec>, pinned: [bool]) {
-    let dropped: Vec<(u32, u32, u32)> = []
-    for i in 0..cache.cursors.len() {
-        let slot = cache.cursors[i].frozen_slot
-        let fw = cache.cursors[i].frozen_w
-        let fh = cache.cursors[i].frozen_h
-        if cache.cursors[i].ring_id == ring_id && slot != 0 && (fw != w || fh != h) {
-            dropped.push((slot, fw, fh))
-            cache.cursors[i].frozen_slot = 0
-            cache.cursors[i].frozen_w = 0
-            cache.cursors[i].frozen_h = 0
-        }
-    }
-    for (slot, fw, fh) in dropped { drop_frozen_ref(mut cache, mut specs, pinned, slot, fw, fh) }
-}
-
 priv fn clear_queue(mut cache: DelayCache, qi: u64, mut specs: Vec<DelaySpec>, pinned: [bool]) {
     let held = cache.queues[qi].held.clone()
     let spare = cache.queues[qi].spare.clone()
@@ -517,7 +500,7 @@ pub fn Engine.has_temporal_cursor(e: Engine, epoch: u64, item_id: u64, ring_id: 
     }
     if freeze || speed == 0.0f32 {
         return e.delays.cursors[ci].frozen_slot != 0 && !e.delays.cursors[ci].freeze_failed &&
-            e.delays.cursors[ci].frozen_w == width && e.delays.cursors[ci].frozen_h == height
+            e.delays.cursors[ci].frozen_w > 0 && e.delays.cursors[ci].frozen_h > 0
     }
     let .Some(qi) = (e.delays.queues.find_index { q => q.delay_id == ring_id }) else { return false }
     let held = e.delays.queues[qi].held.view_of()
@@ -658,9 +641,6 @@ pub fn Engine.prepare_delays(mut e: Engine, plan: FramePlan) -> (Vec<DelaySpec>,
         }
         e.delays.queues[qi].temporal = is_temporal
 
-        if is_temporal {
-            clear_mismatched_freezes(mut e.delays, dm.delay_id, w, h, mut specs, pinned.view_of())
-        }
         let size_mismatch = e.delays.queues[qi].held.any { f => f.width != w || f.height != h }
         if size_mismatch {
             clear_queue(mut e.delays, qi, mut specs, pinned.view_of())
@@ -846,7 +826,11 @@ priv fn sim_native_step(mut slots: Vec<(u32, u32)>, specs: [DelaySpec], stages: 
         if st.delay_read != 0 {
             assert st.delay_read <= MAX_DELAY_SLOTS
             let (sw, sh) = slots[(st.delay_read - 1).to_u64()]
-            assert sw == st.width && sh == st.height
+            if st.op.head[3] == 1.0 {
+                assert sw > 0 && sh > 0
+            } else {
+                assert sw == st.width && sh == st.height
+            }
         }
     }
 }
@@ -1192,4 +1176,44 @@ test "temporal rings support record-only, delay, half-speed, freeze past wrap, p
     sim_native_step(mut slots5, spn.view_of(), stn.view_of())
     assert stn[1].delay_write != 0 && stn[1].delay_read == stn[1].delay_write
     assert total_delay_bytes(e5.delays) <= MAX_DELAY_BYTES
+}
+
+test "held frozen frame survives source grow, shrink, and return until epoch cut" {
+    let issuer = Engine.Issuer.next()
+    let caps = BackendCaps.apple_metal()
+    let out = OutputSpec.new(1, 32, 32, .Bgra8, frame.ColorInfo.bt709(), frame.Token.new(1, 0, 1))
+    let e = Engine.mint(issuer, 12, 1)
+    defer e.abandon()
+    let slots = Vec.filled(MAX_DELAY_SLOTS.to_u64(), (0u32, 0u32))
+    let held_fz = 0u32
+    let sizes: [(u32, u32, i64); 4] = [
+        (16u32, 16u32, 100_000_000i64),
+        (32u32, 32u32, 200_000_000i64),
+        (8u32, 8u32, 300_000_000i64),
+        (16u32, 16u32, 400_000_000i64),
+    ]
+    for (sw, sh, t) in sizes {
+        let sz = Scene.new(32, 32, 1)
+        sz.time_ns = t
+        sz.active_delays = .Some([4000])
+        let lfz = Layer.solid(1, Rgba.black(), Rect.new(0.0, 0.0, 16.0, 16.0), 0)
+        lfz.add_temporal([sw, sh], 4000, 4, 1, 1, 0, true, 1.0)
+        let lmv = Layer.solid(2, Rgba.black(), Rect.new(16.0, 0.0, 16.0, 16.0), 1)
+        lmv.add_temporal([sw, sh], 4000, 4, 1, 2, 100, false, 1.0)
+        sz.layers.push(lfz); sz.layers.push(lmv)
+        let (spsz, stsz) = e.prepare_delays(plan(sz, [out.clone()], 1, .None, caps)?)
+        sim_native_step(mut slots, spsz.view_of(), stsz.view_of())
+        if held_fz == 0 { held_fz = stsz[1].delay_read }
+        assert held_fz != 0 && stsz[1].delay_read == held_fz
+        assert slots[(held_fz - 1).to_u64()] == (16u32, 16u32)
+        assert e.has_temporal_cursor(1, 1, 4000, sw, sh, 0, true, 1.0)
+        if t > 100_000_000i64 {
+            assert stsz[1].delay_write != held_fz
+            assert stsz[3].delay_read == stsz[1].delay_write
+        }
+    }
+    let cut = Scene.new(32, 32, 2)
+    let (spcut, _) = e.prepare_delays(plan(cut, [out], 2, .None, caps)?)
+    sim_native_step(mut slots, spcut.view_of(), [])
+    assert slots[(held_fz - 1).to_u64()] == (0u32, 0u32) && !e.has_delays()
 }

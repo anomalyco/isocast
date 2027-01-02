@@ -415,6 +415,19 @@ priv fn cover_filters(s: Setup, mut g: CoverGraph, filters: std.json.Value) fail
     }
 }
 
+/// True when an item's `temporal` object requests non-identity playback
+/// (`delay_ms > 0`, `freeze: true`, or `speed != 1.0`). Checks both `f64` and
+/// `f32` tolerance so validation never disagrees with the renderer.
+pub fn item_temporal_active(tv: std.json.Value) -> bool {
+    if !tv.is_object() { return false }
+    if (get(tv, "delay_ms").as_u64() ?? 0u64) > 0 { return true }
+    if get(tv, "freeze").as_bool() ?? false { return true }
+    let s_raw = get(tv, "speed").as_f64() ?? 1.0
+    if !s_raw.is_finite() { return false }
+    let clamped = std.num.clamp(s_raw, 0.0, MAX_TEMPORAL_SPEED)
+    (clamped - 1.0).abs() >= 1.0e-6 || (clamped.to_f32() - 1.0f32).abs() >= 1.0e-6f32
+}
+
 priv fn cover_items(s: Setup, mut g: CoverGraph, rows: std.json.Value, depth: u64) fails { RpcError } {
     if depth > 64 { fail invalid("items nested too deeply") }
     if !rows.is_array() { return }
@@ -422,7 +435,13 @@ priv fn cover_items(s: Setup, mut g: CoverGraph, rows: std.json.Value, depth: u6
         let row = rows.at_view(j) ?? continue
         let source = text(row, "source", "")
         let scene = text(row, "scene", "")
-        if !source.is_empty() { cover_node(s, mut g, source, false)? }
+        if !source.is_empty() {
+            cover_node(s, mut g, source, false)?
+            if row.get_view("temporal") is .Some(tv) && item_temporal_active(tv) &&
+                (s.sources.any { r => r.id == source && r.history_frames > 0 }) {
+                fail invalid("temporal playback (delay_ms, freeze, or speed) on source $source is not allowed in a cover scene")
+            }
+        }
         if !scene.is_empty() { cover_node(s, mut g, scene, true)? }
         if row.get_view("filters") is .Some(flt) { cover_filters(s, mut g, flt)? }
         if row.get_view("children") is .Some(children) && !children.is_null() { cover_items(s, mut g, children, depth+1)? }
@@ -2093,5 +2112,54 @@ test "inline image content, scale_filter, history_frames and temporal validation
         "scenes.main.items[5].temporal.bogus",
     ] {
         assert paths.contains(want)
+    }
+}
+
+test "cover scenes reject active temporal playback on sources with history_frames" {
+    let base_ok = parse_setup(r##"{
+        "version": 1, "name": "cov-t",
+        "canvas": {"width": 320, "height": 180, "fps": 30},
+        "recording": {"folder": "out", "program": {"encoder": {"codec": "h264"}}},
+        "sources": [
+            {"id": "h", "kind": "color", "color": "#0000ff", "history_frames": 10},
+            {"id": "z", "kind": "color", "color": "#00ff00", "history_frames": 0}
+        ],
+        "scenes": [{"id": "safe", "items": [
+            {"id": "h1", "source": "h"},
+            {"id": "h2", "source": "h", "temporal": {"delay_ms": 0, "freeze": false, "speed": 1.0}},
+            {"id": "z1", "source": "z"}
+        ]}],
+        "cover": {"scene": "safe"}
+    }"##)?
+    assert validate(base_ok).is_empty()
+    let _ = cover_media(base_ok)?
+
+    // Source with history_frames == 0 is not rejected by cover_media itself.
+    let zero_hf = parse_setup(r##"{
+        "version": 1, "name": "cov-z",
+        "canvas": {"width": 160, "height": 90, "fps": 10},
+        "sources": [{"id": "z", "kind": "color", "color": "#00ff00", "history_frames": 0}],
+        "scenes": [{"id": "safe", "items": [{"source": "z", "temporal": {"freeze": true}}]}],
+        "cover": {"scene": "safe"}
+    }"##)?
+    let _ = cover_media(zero_hf)?
+
+    let cases: [str; 9] = [
+        r#"{"version":1,"name":"c","canvas":{"width":320,"height":180,"fps":30},"vertical":{"width":180,"height":320,"fps":30},"sources":[{"id":"h","kind":"color","history_frames":5}],"scenes":[{"id":"safe","items":[],"vertical":{"items":[{"source":"h","temporal":{"freeze":true}}]}}],"cover":{"scene":"safe"}}"#,
+        r#"{"version":1,"name":"c","canvas":{"width":160,"height":90,"fps":10},"sources":[{"id":"h","kind":"color","history_frames":5}],"scenes":[{"id":"safe","items":[{"source":"h","temporal":{"freeze":true}}]}],"cover":{"scene":"safe"}}"#,
+        r#"{"version":1,"name":"c","canvas":{"width":160,"height":90,"fps":10},"sources":[{"id":"h","kind":"color","history_frames":5}],"scenes":[{"id":"safe","items":[{"source":"h","temporal":{"delay_ms":1}}]}],"cover":{"scene":"safe"}}"#,
+        r#"{"version":1,"name":"c","canvas":{"width":160,"height":90,"fps":10},"sources":[{"id":"h","kind":"color","history_frames":5}],"scenes":[{"id":"safe","items":[{"source":"h","temporal":{"speed":0.5}}]}],"cover":{"scene":"safe"}}"#,
+        r#"{"version":1,"name":"c","canvas":{"width":160,"height":90,"fps":10},"sources":[{"id":"h","kind":"color","history_frames":5}],"scenes":[{"id":"safe","items":[{"source":"h","visible":false,"temporal":{"speed":0.0}}]}],"cover":{"scene":"safe"}}"#,
+        r#"{"version":1,"name":"c","canvas":{"width":160,"height":90,"fps":10},"sources":[{"id":"h","kind":"color","history_frames":5}],"scenes":[{"id":"safe","items":[{"id":"g","children":[{"source":"h","temporal":{"freeze":true}}]}]}],"cover":{"scene":"safe"}}"#,
+        r#"{"version":1,"name":"c","canvas":{"width":160,"height":90,"fps":10},"sources":[{"id":"h","kind":"color","history_frames":5}],"scenes":[{"id":"safe","items":[{"scene":"sub"}]},{"id":"sub","items":[{"source":"h","temporal":{"freeze":true}}]}],"cover":{"scene":"safe"}}"#,
+        r#"{"version":1,"name":"c","canvas":{"width":160,"height":90,"fps":10},"canvases":[{"id":"sq","width":90,"height":90,"fps":10}],"sources":[{"id":"h","kind":"color","history_frames":5}],"scenes":[{"id":"safe","items":[],"canvases":{"sq":{"items":[{"source":"h","temporal":{"delay_ms":100}}]}}}],"cover":{"scene":"safe"}}"#,
+        r#"{"version":1,"name":"c","canvas":{"width":160,"height":90,"fps":10},"sources":[{"id":"h","kind":"color","history_frames":5},{"id":"m","kind":"color","filters":[{"kind":"source_mask","mask_scene":"ms"}]}],"scenes":[{"id":"safe","items":[{"source":"m"}]},{"id":"ms","items":[{"source":"h","temporal":{"freeze":true}}]}],"cover":{"scene":"safe"}}"#,
+    ]
+    for doc in cases {
+        let s = parse_setup(doc)?
+        let .Err(err) = (try cover_media(s)) else { assert false; continue }
+        assert err.message.contains("temporal playback")
+        let probs = validate(s)
+        assert (probs.any { p => p.path == "cover.scene" && p.message.contains("temporal playback") })
     }
 }

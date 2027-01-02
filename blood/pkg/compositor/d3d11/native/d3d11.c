@@ -400,14 +400,17 @@ static HRESULT data(Engine *e, ID3D11Query *q, void *out, UINT size) {
  * establishes completion; a disjoint clock invalidates only the duration. */
 static int collect(Engine *e, uint64_t fence, BOOL wait) {
     if (fence > e->stats.submissions) return INVALID;
+    if (blood_dxgi_device_removed(e->device)) return GPU;
     ULONGLONG begin = GetTickCount64();
     while (e->completed < fence) {
+        if (blood_dxgi_device_removed(e->device)) return GPU;
         Timing *q = &e->queue[e->completed % e->depth];
         BOOL done = FALSE;
         HRESULT hr = data(e, q->event, &done, sizeof(done));
-        if (FAILED(hr)) return GPU;
+        if (FAILED(hr)) { (void)blood_dxgi_device_removed(e->device); return GPU; }
         if (hr == S_FALSE || !done) {
             if (!wait) break;
+            if (blood_dxgi_device_removed(e->device)) return GPU;
             if (GetTickCount64() - begin > 30000) return GPU;
             Sleep(1);
             continue;
@@ -631,7 +634,18 @@ static int composite(Engine *e, const Plan *p, Views *canvas, const Layer *layer
                     if (p->delay_read > 0u) {
                         if (p->delay_read > MAX_DELAY_SLOTS) return INVALID;
                         rtex = &e->delays[p->delay_read - 1];
-                        if (!rtex->srv[0] || p->width > rtex->width || p->height > rtex->height) return INVALID;
+                        if (!rtex->srv[0] || !rtex->width || !rtex->height) return INVALID;
+                        if (rtex->width != p->width || rtex->height != p->height) {
+                            /* Resample a held frame whose source resized using bilinear scale (opcode 7). */
+                            memset(op.fx.stage, 0, sizeof(op.fx.stage));
+                            op.fx.stage[0][0] = 7.0f;
+                            op.fx.stage[0][1] = (float)rtex->width;
+                            op.fx.stage[0][2] = (float)rtex->height;
+                            op.fx.stage[0][3] = 1.0f;
+                            op.fx.stage[1][0] = (float)p->width;
+                            op.fx.stage[1][1] = (float)p->height;
+                            op.fx.stage[1][2] = 1.0f;
+                        }
                     }
                     int rc = draw(e, &op, rtex, NULL, NULL, target, PS_LAYER, 0);
                     if (rc) return rc;
@@ -778,7 +792,7 @@ static int submit(Engine *e, const Plan *p, const Layer *layers, size_t nl,
     ID3D11DeviceContext_ClearState(c);
     ID3D11DeviceContext_Flush(c);
     ++e->stats.submissions;
-    if (FAILED(ID3D11Device_GetDeviceRemovedReason(e->device))) return GPU;
+    if (blood_dxgi_device_removed(e->device)) return GPU;
     return rc;
 }
 

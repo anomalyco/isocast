@@ -583,7 +583,7 @@ priv fn scene_binds_temporal_ring(scene: compositor.Scene, end: u64, ring_id: u6
 priv fn apply_item_temporal(mut scene: compositor.Scene, start: u64, setup: isocast.proto.Setup,
     src: isocast.proto.Source, item: isocast.proto.Item, selected: u64, layout_name: str, view: View,
     mut lcache: LayoutCache, version: u64, covered: bool, at_ns: i64, mut status: ResolveStatus) {
-    if view.still || view.no_temporal || src.history_frames == 0 || scene.layers.len() <= start { return }
+    if covered || view.still || view.no_temporal || src.history_frames == 0 || scene.layers.len() <= start { return }
     let (delay_ms, freeze, speed, active) = parse_item_temporal(item.temporal)
     let feed_id = temporal_feed_id(view)
     let cap = std.num.clamp(src.history_frames, 1u32, compositor.MAX_TEMPORAL_HISTORY)
@@ -598,7 +598,7 @@ priv fn apply_item_temporal(mut scene: compositor.Scene, start: u64, setup: isoc
         let .Some(ring_id) = lookup_temporal_ring_id_live(lcache, src.id, sub, covered, at_ns) else {
             if active {
                 scene.layers[i].visible = false
-                status.incomplete = true
+                mark_cover_unsafe(mut status)
             }
             continue
         }
@@ -769,7 +769,7 @@ priv fn collect_active_temporal_for_roots(setup: isocast.proto.Setup, feed_id: u
             if depth < isocast.proto.MAX_SCENE_NESTING.to_u32() {
                 for ns in nested_out {
                     if (setup.scenes.find_index { sc => sc.id == ns }) is .Some(ni) {
-                        let raw_css = raw_scenes.at_view(ni) is .Some(nsc) && scene_uses_layout(nsc)
+                        let raw_css = raw_scene_uses_layout(setup, ni)
                         let eff = if !lay_name.is_empty() && (extra_layout_view(setup, ni, lay_name).is_some() || raw_css) {
                             lay_name.clone()
                         } else { "" }
@@ -856,7 +856,7 @@ priv fn apply_ghost_temporal(gpu: compositor.Engine, mut scene: compositor.Scene
     mut lcache: LayoutCache, version: u64, covered: bool, at_ns: i64) -> bool {
     let (delay_ms, freeze, speed, active) = parse_item_temporal(item.temporal)
     if !active { return true }
-    if view.still || view.no_temporal || src.history_frames == 0 { return false }
+    if covered || view.still || view.no_temporal || src.history_frames == 0 { return false }
     let feed_id = temporal_feed_id(view)
     let cap = std.num.clamp(src.history_frames, 1u32, compositor.MAX_TEMPORAL_HISTORY)
     let scope = if selected < setup.scenes.len() { "${setup.scenes[selected].id}:$layout_name" } else { ":$layout_name" }
@@ -1591,4 +1591,90 @@ test "inline image discovery and picture prewarm ignore reserved and unconfigure
         scene: "root", source: "", canvas: "square", program: false, jpeg: false, width: 180,
         after: 0, until: 1, settle: 1 }
     assert [isocast.proto.text(c, "path", "") for c in collect_snapshot_inline_images(dedup_setup, r_dedup, Demand {})] == ["/after.png"]
+}
+
+test "covered temporal refusal, nested pruner layout match, and single-layer history slideshow" {
+    let saved_bad = isocast.proto.parse_setup(r##"{
+        "version": 1, "name": "saved-bad",
+        "canvas": {"width": 160, "height": 90, "fps": 10},
+        "sources": [{"id": "c", "kind": "color", "color": "#0000ff", "width": 160, "height": 90, "history_frames": 10}],
+        "scenes": [{"id": "safe", "items": [{"id": "f0", "source": "c", "rect": {"x": 0, "y": 0, "width": 160, "height": 90}, "temporal": {"freeze": true}}]}],
+        "cover": {"scene": "safe"}
+    }"##)?
+    let live_ok = isocast.proto.parse_setup(r##"{
+        "version": 1, "name": "live-ok",
+        "canvas": {"width": 160, "height": 90, "fps": 10},
+        "sources": [{"id": "c", "kind": "color", "color": "#0000ff", "width": 160, "height": 90, "history_frames": 10}],
+        "scenes": [{"id": "safe", "items": [{"id": "l0", "source": "c", "rect": {"x": 0, "y": 0, "width": 160, "height": 90}}]}],
+        "cover": {"scene": "safe"}
+    }"##)?
+    // Nested scene with a rect-only children group (no CSS layout, no extra override)
+    // is rendered on layout "" by the extra canvas; the pruner must retain the same ID.
+    let nested_sq = isocast.proto.parse_setup(r##"{
+        "version": 1, "name": "nested-sq",
+        "canvas": {"width": 160, "height": 90, "fps": 10},
+        "canvases": [{"id": "sq", "width": 90, "height": 90, "fps": 10}],
+        "sources": [{"id": "c", "kind": "color", "color": "#0000ff", "width": 160, "height": 90, "history_frames": 10}],
+        "scenes": [
+            {"id": "root", "items": [], "canvases": {"sq": {"items": [
+                {"id": "ns", "scene": "child", "rect": {"x": 0, "y": 0, "width": 90, "height": 90}}
+            ]}}},
+            {"id": "child", "items": [
+                {"id": "fz", "source": "c", "rect": {"x": 0, "y": 0, "width": 80, "height": 90}, "temporal": {"freeze": true}},
+                {"id": "grp", "rect": {"x": 80, "y": 0, "width": 80, "height": 90}, "children": [
+                    {"id": "kid", "source": "c", "rect": {"x": 0, "y": 0, "width": 10, "height": 10}}
+                ]}
+            ]}
+        ]
+    }"##)?
+    let sq_feed = temporal_key_hash("\u{0001}tfeed", "canvas:sq", 0)
+    let kept = collect_active_temporal_for_roots(nested_sq, sq_feed, [(0u64, "sq")])
+    assert kept.contains(temporal_item_id(sq_feed, "child:", 0, "id:fz"))
+    assert !kept.contains(temporal_item_id(sq_feed, "child:sq", 0, "id:fz"))
+
+    // History-enabled slideshow never draws a separate fade_frame layer (even from a pinned clip).
+    let sl_setup = isocast.proto.parse_setup(r##"{
+        "version": 1, "name": "sl",
+        "canvas": {"width": 160, "height": 90, "fps": 10},
+        "sources": [
+            {"id": "s0", "kind": "slideshow", "files": ["/a.png", "/b.png"]},
+            {"id": "s1", "kind": "slideshow", "files": ["/a.png", "/b.png"], "history_frames": 4}
+        ],
+        "scenes": [
+            {"id": "a", "items": [{"id": "i0", "source": "s0"}]},
+            {"id": "b", "items": [{"id": "i1", "source": "s1"}]}
+        ]
+    }"##)?
+    let color = frame.ColorInfo.bt709()
+    let sf = frame.SurfaceDesc { width: 160, height: 90, format: .Bgra8, color, token: frame.Token.new(1, 0, 1),
+        pts: 0, duration: 1, epoch: 1, flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } }
+    let sl_clips: Vec<Clip> = [
+        Clip { id: "s0", image: true, bank_pic: true, restart: false, audio: false, sound_only: false, frame: .Some(sf.clone()), fade_frame: .Some(sf.clone()), fade_t: 0.5 },
+        Clip { id: "s1", image: true, bank_pic: true, restart: false, audio: false, sound_only: false, frame: .Some(sf.clone()), fade_frame: .Some(sf), fade_t: 0.5 },
+    ]
+    assert compose(sl_setup, Demand { scene: 0, epoch: 1 }, 0, View { width: 160, height: 90 }, [], sl_clips).layers.len() == 2
+    assert compose(sl_setup, Demand { scene: 1, epoch: 1 }, 0, View { width: 160, height: 90 }, [], sl_clips).layers.len() == 1
+
+    let mock = std.sync.Shared.new_mutex(MockTransState {})
+    defer std.sync.Shared.release_mutex(move mock)
+    let sim = compositor.SimOptions.default()
+    let caps = sim.caps
+    provide { Host.Disabled, MockTransHost(mock), MockTransSurfaces(mock), compositor.Compositor.Sim(sim), typeset.Typeset.Sim } {
+        let gpu = compositor.Compositor.open(compositor.Config.default())?
+        defer compositor.Compositor.close(move gpu)
+        let off = offscreen_pool_new(ENGINE_OFFSCREEN_BASE, 4, ENGINE_MAX_OFFSCREEN_BYTES)
+        defer release_offscreen_pool(mut off, mut gpu)
+        let lcache = LayoutCache {}
+        let scr = StandIn {}
+        let d = Demand { running: true, record: true, covered: true, epoch: 2, version: 1 }
+        let view = View { width: 160, height: 90, slot: .Some(0u64), time_ns: 100_000_000 }
+        offscreen_begin_tick(mut off, mut gpu, 2, true)
+        let bad_sc = compose_resolved(mut gpu, caps, mut off, mut lcache, LayoutCtx {}, saved_bad, d, 0, view,
+            [], [], .None, mut scr, .None, false, .Live, 64)
+        assert bad_sc.layers.is_empty() && bad_sc.background.r == 0.0 && bad_sc.background.g == 0.0 &&
+            bad_sc.background.b == 0.0 && bad_sc.background.a == 1.0
+        let ok_sc = compose_resolved(mut gpu, caps, mut off, mut lcache, LayoutCtx {}, live_ok, d, 0, view,
+            [], [], .None, mut scr, .None, false, .Live, 64)
+        assert ok_sc.layers.len() == 1 && ok_sc.layers[0].pass_bindings.is_empty()
+    }
 }

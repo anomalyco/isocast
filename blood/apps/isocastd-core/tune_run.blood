@@ -25,6 +25,35 @@ priv const CAL_POLL_MS: i32 = 50
 
 priv const CAL_MAX_REQ_BYTES: u64 = 16384
 
+priv const SELF_TEST_LIMIT_US: u64 = 8000000
+priv const SELF_TEST_CACHE_US: u64 = 30000000
+priv const SELF_TEST_CACHE_MAX: u64 = 8
+priv const SELF_TEST_MAX_WAITERS: u64 = 8
+priv const SELF_TEST_POLL_MS: i32 = 20
+priv const SELF_TEST_MAX_BYTES: u64 = 4096
+priv const SELF_TEST_NAME: str = "recording encoder self-test"
+
+priv struct SelfTestWaiter {
+    client: u64 = 0,
+    req_id: std.json.Value = .Null,
+    doc: std.json.Value = .Null,
+}
+
+priv struct SelfTestCache {
+    key: str = "",
+    expires_us: u64 = 0,
+    check: std.json.Value = .Null,
+}
+
+priv struct SelfTestState {
+    handle: i64 = -1,
+    start: u64 = 0,
+    key: str = "",
+    out_buf: Vec<u8> = [],
+    waiters: Vec<SelfTestWaiter> = [],
+    cache: Vec<SelfTestCache> = [],
+}
+
 priv struct Calibration {
     start: u64 = 0,
     handle: i64 = -1,
@@ -40,6 +69,8 @@ priv struct Calibration {
     pixels: f64 = 0.0,
     uhd60: bool = false,
     max_hw_sessions: u32 = 0,
+    software_ref_warned: bool = false,
+    self_test: SelfTestState = SelfTestState {},
 }
 
 priv fn default_calibration_summary(os: str) -> str {
@@ -173,6 +204,9 @@ priv fn machine_status(s: Server) -> std.json.Value needs { Host } {
 // Synchronously kill and reap any active calibration child before returning,
 // so a subsequent output, tune, or immediate recalibrate never overlaps it.
 priv fn cancel_calibration(mut s: Server, reason: str) needs { Host, std.sys.Fs } {
+    if s.exit || s.ctl.shutdown_requested || reason.contains("shutdown") || reason.contains("deferred") {
+        cancel_self_test(mut s, "Not tested: hardware encoder sessions are in use")
+    }
     let handle = s.calibration.handle
     let probe = std.mem.take(mut s.calibration.probe_file)
     let was_running = s.calibration.start != 0 || handle >= 0
@@ -203,6 +237,9 @@ priv fn machine_cancel_rpc(mut s: Server) -> std.json.Value needs { Host, std.sy
 }
 
 priv fn preempt_calibration_for_media(mut s: Server) needs { Host, std.sys.Fs } {
+    if s.calibration.self_test.handle >= 0 && self_test_encoders_busy(s) {
+        cancel_self_test(mut s, "Not tested: hardware encoder sessions are in use")
+    }
     if s.calibration.start == 0 { return }
     if calibration_output_busy(s) || optimizer_busy(s) {
         let was_bg = s.calibration.background
@@ -265,6 +302,7 @@ priv fn begin_calibration(mut s: Server, automatic: bool)
     if req.len() > CAL_MAX_REQ_BYTES {
         fail speed_failed("machine calibration: request too large")
     }
+    cancel_self_test(mut s, "Not tested: hardware encoder sessions are in use")
     let handle = Host.cal_spawn(s.cfg.executable, req)
     if handle < 0 {
         fail speed_failed("machine calibration: could not start calibration helper")
@@ -282,16 +320,17 @@ priv fn begin_calibration(mut s: Server, automatic: bool)
 }
 
 priv fn calibration_timeout(s: Server, timeout: i32) -> i32 needs { Host } {
+    let t = if s.calibration.self_test.handle >= 0 && (timeout < 0 || SELF_TEST_POLL_MS < timeout) { SELF_TEST_POLL_MS } else { timeout }
     if s.calibration.start != 0 {
-        return if timeout < 0 || CAL_POLL_MS < timeout { CAL_POLL_MS } else { timeout }
+        return if t < 0 || CAL_POLL_MS < t { CAL_POLL_MS } else { t }
     }
     if s.calibration.automatic && !s.calibration.inherited && s.cfg.os == "macos" && !s.exit && !s.ctl.shutdown_requested {
         let now = micros()
         let rem_us = s.calibration.next_auto_us.saturating_sub(now)
         let ms = std.num.min(60000u64, (rem_us + 999) / 1000).to_i32()
-        return if timeout < 0 || ms < timeout { ms } else { timeout }
+        return if t < 0 || ms < t { ms } else { t }
     }
-    timeout
+    t
 }
 
 priv fn finish_calibration_output(mut s: Server, raw: [u8]) needs { Host, std.sys.Fs, mediaio.Storage } {
@@ -336,6 +375,7 @@ priv fn calibration_child_error_detail(raw: [u8]) -> str {
 }
 
 priv fn pump_calibration(mut s: Server) needs { Host, std.sys.Fs, mediaio.Storage } {
+    pump_self_test(mut s)
     if s.exit || s.ctl.shutdown_requested {
         if s.calibration.start != 0 || s.calibration.handle >= 0 {
             cancel_calibration(mut s, "Calibration cancelled by shutdown")
@@ -415,6 +455,254 @@ priv fn cal_child_fail(msg: str) -> u8 needs { std.sys.Stdio } {
 // 28 s + parent-death watchdog, reads one bounded `ICAL` JSON request from
 // stdin (leaving stdin open for parent-death detection), opens no socket,
 // setup state, or credentials, and writes a bounded MachineProfile JSON to stdout.
+priv fn self_test_encoders_busy(s: Server) -> bool {
+    // Exclude shared_frames previews and PNG-only snapshots (s.demand.watching);
+    // only encoded frames/WHEP monitors, active outputs, tune, or calibration hold encoders.
+    calibration_output_busy(s) || optimizer_busy(s) || s.calibration.start != 0 ||
+        (s.demand.monitors.any { m => m.viewers > 0 }) || !s.parity.media.enc_routes.is_empty()
+}
+
+priv fn self_test_check(status: str, detail: str) -> std.json.Value {
+    make_check(CheckEntry { name: SELF_TEST_NAME, status: status.clone(), detail: detail.clone(), fix: "" })
+}
+
+priv fn append_doctor_check(doc: std.json.Value, check: std.json.Value) -> std.json.Value {
+    let checks = isocast.proto.items(isocast.proto.get(doc, "checks"))
+    checks.push(check.clone())
+    put_field(doc, "checks", isocast.proto.array(checks))
+}
+
+priv fn finish_self_test(mut s: Server, check: std.json.Value, cache_it: bool) needs { Host } {
+    let handle = s.calibration.self_test.handle
+    let key = std.mem.take(mut s.calibration.self_test.key)
+    let waiters = std.mem.take(mut s.calibration.self_test.waiters)
+    s.calibration.self_test.handle = -1
+    s.calibration.self_test.start = 0
+    s.calibration.self_test.out_buf.clear()
+    if handle >= 0 { Host.cal_close(handle) }
+    if cache_it && !key.is_empty() {
+        let now = micros()
+        s.calibration.self_test.cache.retain { e => e.expires_us > now && e.key != key }
+        s.calibration.self_test.cache.push(SelfTestCache { key, expires_us: now + SELF_TEST_CACHE_US, check: check.clone() })
+        if s.calibration.self_test.cache.len() > SELF_TEST_CACHE_MAX {
+            let drop_n = s.calibration.self_test.cache.len() - SELF_TEST_CACHE_MAX
+            let kept: Vec<SelfTestCache> = []
+            for i in drop_n..s.calibration.self_test.cache.len() { kept.push(s.calibration.self_test.cache[i].clone()) }
+            s.calibration.self_test.cache = kept
+        }
+    }
+    for w in waiters {
+        let updated = append_doctor_check(w.doc, check)
+        queue_deferred_json(mut s, w.client, "doctor", .Null, isocast.proto.success(w.req_id, updated))
+    }
+}
+
+priv fn cancel_self_test(mut s: Server, detail: str) needs { Host } {
+    if s.calibration.self_test.handle < 0 && s.calibration.self_test.waiters.is_empty() { return }
+    finish_self_test(mut s, self_test_check("warning", detail), false)
+}
+
+priv fn pump_self_test(mut s: Server) needs { Host } {
+    if s.calibration.self_test.handle < 0 { return }
+    if s.exit || s.ctl.shutdown_requested {
+        cancel_self_test(mut s, "Not tested: encoder self-test cancelled by shutdown")
+        return
+    }
+    if s.calibration.self_test.waiters.is_empty() {
+        cancel_self_test(mut s, "Not tested: caller disconnected")
+        return
+    }
+    if self_test_encoders_busy(s) {
+        cancel_self_test(mut s, "Not tested: hardware encoder sessions are in use")
+        return
+    }
+    if micros().saturating_sub(s.calibration.self_test.start) >= SELF_TEST_LIMIT_US {
+        finish_self_test(mut s, self_test_check("problem", "encoder self-test timed out after 8 seconds"), false)
+        return
+    }
+    let handle = s.calibration.self_test.handle
+    let chunk = [0u8; 4096]
+    for _ in 0..4 {
+        let got = Host.cal_poll(handle, mut chunk)
+        if got == 0 { return }
+        if got > 0 {
+            let n = got.to_u64()
+            if s.calibration.self_test.out_buf.len() + n > SELF_TEST_MAX_BYTES {
+                finish_self_test(mut s, self_test_check("problem", "encoder self-test output exceeded size limit"), false)
+                return
+            }
+            s.calibration.self_test.out_buf.push_bytes(chunk[0..n])
+            continue
+        }
+        if got == -1 {
+            let text = std.text.from_utf8_slice(s.calibration.self_test.out_buf.view_of()) ?? ""
+            let doc: std.json.Value = if !text.is_empty() { std.json.Value.parse(text) ?? .Null } else { .Null }
+            let status = isocast.proto.text(doc, "status", "")
+            let detail = isocast.proto.text(doc, "detail", "")
+            if (status == "ok" || status == "warning" || status == "problem") && !detail.is_empty() {
+                finish_self_test(mut s, self_test_check(status, detail), status == "ok" || status == "problem")
+            } else {
+                finish_self_test(mut s, self_test_check("problem", "encoder self-test returned invalid output"), false)
+            }
+            return
+        }
+        if got == -3 {
+            finish_self_test(mut s, self_test_check("problem", "encoder self-test timed out after 8 seconds"), false)
+            return
+        }
+        let extra = calibration_child_error_detail(s.calibration.self_test.out_buf.view_of()).trim()
+        let detail = if extra.is_empty() { "encoder self-test helper failed" } else { extra.clone() }
+        finish_self_test(mut s, self_test_check("problem", detail), !extra.is_empty())
+        return
+    }
+}
+
+priv fn self_test_size_ok(w: u32, h: u32, fps: u32) -> bool {
+    w >= 16 && h >= 16 && w <= 8192 && h <= 8192 && ((w | h) & 1) == 0 && fps >= 1 && fps <= 240
+}
+
+// Attach (from cache or synchronously on busy/invalid) or defer the Windows
+// `recording encoder self-test` check onto a single killable helper child
+// polled from `pump_calibration`. Plugins and remote callers only receive
+// cached results and never spawn a child. Skipped under ISOCAST_HWTEST.
+priv fn maybe_defer_doctor_self_test(mut s: Server, client: u64, caller: isocast.proto.Caller,
+    req: isocast.proto.Request, mut out: isocast.control.Outcome) needs { Host } {
+    if s.cfg.os != "windows" || !s.cfg.hwtest.is_empty() || s.cfg.executable.is_empty() || req.notification { return }
+    let .Immediate(text) = out.reply else { return }
+    if text.is_empty() { return }
+    let msg = std.json.Value.parse(text) ?? return
+    if !isocast.proto.get(msg, "error").is_null() { return }
+    let result = isocast.proto.get(msg, "result")
+    if !result.is_object() { return }
+    let raw_setup = isocast.proto.get(req.params, "setup")
+    let setup = if raw_setup.is_object() {
+        isocast.proto.from_setup(raw_setup) ?? s.ctl.setup.clone()
+    } else { s.ctl.setup.clone() }
+    let r = setup.recording
+    let enc = tune_enc_from_json(r.encoder, r.codec, r.bit_depth, r.container)
+    let w = r.width
+    let h = r.height
+    let fps = setup.canvas.fps
+    let key = "$w:$h:$fps:${enc.codec}:${enc.bit_depth}:${enc.quality_val}:${enc.rate_mode}:${enc.bitrate_kbps}:${enc.max_kbps}:${enc.keyint_sec}:${s.cfg.require_hw}"
+    let now = micros()
+    s.calibration.self_test.cache.retain { e => e.expires_us > now }
+    if (s.calibration.self_test.cache.find_index { e => e.key == key }) is .Some(ci) {
+        let hit = s.calibration.self_test.cache[ci].check.clone()
+        out.reply = .Immediate(isocast.proto.success(req.id, append_doctor_check(result, hit)))
+        return
+    }
+    if !(caller is .LocalPerson { .. } | .LocalMcp { .. }) { return }
+    if !windows_gpu_loss_reason(s.cfg).is_empty() {
+        let chk = self_test_check("warning", "Not tested: GPU device was removed; start the engine to replace it")
+        out.reply = .Immediate(isocast.proto.success(req.id, append_doctor_check(result, chk)))
+        return
+    }
+    if s.exit || s.ctl.shutdown_requested || self_test_encoders_busy(s) {
+        let chk = self_test_check("warning", "Not tested: hardware encoder sessions are in use")
+        out.reply = .Immediate(isocast.proto.success(req.id, append_doctor_check(result, chk)))
+        return
+    }
+    if is_prores_codec(enc.codec) {
+        let chk = self_test_check("problem", "ProRes encoding is only supported on macOS")
+        out.reply = .Immediate(isocast.proto.success(req.id, append_doctor_check(result, chk)))
+        return
+    }
+    if !self_test_size_ok(w, h, fps) {
+        let chk = self_test_check("problem", "recording program.encoder: requires even dimensions in 16..8192 and fps in 1..240")
+        out.reply = .Immediate(isocast.proto.success(req.id, append_doctor_check(result, chk)))
+        return
+    }
+    if s.calibration.self_test.handle >= 0 {
+        if s.calibration.self_test.key == key && s.calibration.self_test.waiters.len() < SELF_TEST_MAX_WAITERS {
+            s.calibration.self_test.waiters.push(SelfTestWaiter { client, req_id: req.id.clone(), doc: result })
+            out.reply = .Immediate("")
+        } else {
+            let chk = self_test_check("warning", "Not tested: encoder self-test is already running")
+            out.reply = .Immediate(isocast.proto.success(req.id, append_doctor_check(result, chk)))
+        }
+        return
+    }
+    let payload = isocast.proto.object([
+        ("mode", isocast.proto.string("self_test")),
+        ("width", isocast.proto.value(w)),
+        ("height", isocast.proto.value(h)),
+        ("fps", isocast.proto.value(fps)),
+        ("codec", isocast.proto.string(enc.codec)),
+        ("bit_depth", isocast.proto.value(enc.bit_depth)),
+        ("quality", isocast.proto.value(enc.quality_val)),
+        ("rate_mode", isocast.proto.string(enc.rate_mode)),
+        ("bitrate_kbps", isocast.proto.value(enc.bitrate_kbps)),
+        ("max_kbps", isocast.proto.value(enc.max_kbps)),
+        ("keyint_sec", isocast.proto.value(enc.keyint_sec)),
+        ("require_hw", isocast.proto.value(s.cfg.require_hw)),
+    ]).encode()
+    if payload.len() > CAL_MAX_REQ_BYTES {
+        let chk = self_test_check("problem", "self-test request too large")
+        out.reply = .Immediate(isocast.proto.success(req.id, append_doctor_check(result, chk)))
+        return
+    }
+    let handle = Host.cal_spawn(s.cfg.executable, payload)
+    if handle < 0 {
+        let chk = self_test_check("problem", "could not start encoder self-test helper")
+        out.reply = .Immediate(isocast.proto.success(req.id, append_doctor_check(result, chk)))
+        return
+    }
+    s.calibration.self_test.handle = handle
+    s.calibration.self_test.start = if now == 0 { 1u64 } else { now }
+    s.calibration.self_test.key = key
+    s.calibration.self_test.out_buf.clear()
+    s.calibration.self_test.waiters.push(SelfTestWaiter { client, req_id: req.id.clone(), doc: result })
+    out.reply = .Immediate("")
+}
+
+priv fn self_test_worker_child(platform: Platform, req: std.json.Value) -> u8
+    needs { Worker, reactor.Reactor, std.sys.Stdio } {
+    let w = isocast.proto.dimension(req, "width", 0)
+    let h = isocast.proto.dimension(req, "height", 0)
+    let fps = isocast.proto.dimension(req, "fps", 0)
+    if !self_test_size_ok(w, h, fps) {
+        return cal_child_fail("recording program.encoder: requires even dimensions in 16..8192 and fps in 1..240")
+    }
+    let codec = isocast.proto.text(req, "codec", "h264")
+    let bd = isocast.proto.dimension(req, "bit_depth", 8)
+    let q = std.num.clamp(isocast.proto.dimension(req, "quality", 70), 1u32, 100u32)
+    let mode = isocast.proto.text(req, "rate_mode", "quality")
+    let br = isocast.proto.number(req, "bitrate_kbps", 0).to_u32()
+    let pk = isocast.proto.number(req, "max_kbps", 0).to_u32()
+    let ki = std.num.clamp(isocast.proto.dimension(req, "keyint_sec", 2), 1u32, 300u32)
+    let require_hw = isocast.proto.flag(req, "require_hw", platform.require_hw)
+    let load = ProbeLoad {
+        width: w, height: h, fps, codec, bit_depth: bd, quality: q,
+        rate_mode: mode, bitrate_kbps: br, max_kbps: pk, keyint_sec: ki,
+    }
+    let dummy_json = "{\"version\":1,\"name\":\"SelfTest\",\"canvas\":{\"width\":$w,\"height\":$h,\"fps\":$fps},\"sources\":[{\"id\":\"b0\",\"kind\":\"test_pattern\",\"width\":$w,\"height\":$h,\"fps\":$fps}],\"scenes\":[{\"id\":\"main\",\"items\":[{\"source\":\"b0\"}]}],\"recording\":{\"program\":{\"enabled\":true,\"encoder\":{\"codec\":\"h264\"}}}}"
+    let dummy = isocast.proto.parse_setup(dummy_json) ?? return cal_child_fail("internal self-test setup")
+    let io = reactor.Reactor.open(reactor.Config { max_conns: 1 }) ?? return cal_child_fail("cannot open probe waker")
+    defer reactor.Reactor.close(move io)
+    let frames = std.sync.Shared.new_mutex(CoverFrames {})
+    defer std.sync.Shared.release_mutex(move frames)
+    let b = bridge(io.waker(), frames) ?? return cal_child_fail("cannot open probe bridge")
+    defer release_bridge(move b)
+    let cfg = Settings {
+        probe: true, stamp: platform.stamp.clone(), os: platform.os.clone(),
+        home: "", obs_folder: "", ring_transport: "", ring_service: "", service: "",
+        plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+        stalled: "", no_picture: false, gpu_fault: "", screen_script: "",
+        socket: "", setup: "", cache: "", meter: "", shader: platform.shader.clone(),
+        inject: "", hold: "", log: "", require_hw,
+    }
+    b.probe_out.with { mut slot => slot = .None }
+    b.probe_cmd.with { mut slot => slot = .Some(.SelfTest { load }) }
+    if (try Worker.media(b, cfg, dummy, 0)) is .Err(e) {
+        return cal_child_fail(e.message)
+    }
+    let out_opt = b.probe_out.with { mut slot => slot.take() }
+    let .Some(.SelfTest(encoded)) = out_opt else { return cal_child_fail("no self-test result returned") }
+    if encoded.len() > SELF_TEST_MAX_BYTES { return cal_child_fail("self-test output exceeded size limit") }
+    std.sys.Stdio.write_out_no_sigpipe(encoded) ?? return 1u8
+    0u8
+}
+
 priv fn calibration_worker_child(platform: Platform) -> u8
     needs { Host, Worker, reactor.Reactor, mediaio.Storage, std.sys.Stdio } {
     Host.cal_child_guard()
@@ -426,6 +714,9 @@ priv fn calibration_worker_child(platform: Platform) -> u8
     let req_text = std.text.from_utf8_slice(req_bytes.view_of()) ?? return cal_child_fail("invalid request encoding")
     let req = std.json.Value.parse(req_text) ?? return cal_child_fail("invalid request JSON")
     if !req.is_object() { return cal_child_fail("invalid request object") }
+    if isocast.proto.text(req, "mode", "") == "self_test" {
+        return self_test_worker_child(platform, req)
+    }
     let dir = isocast.proto.text(req, "dir", "")
     let probe_file = isocast.proto.text(req, "probe_file", "")
     let machine = isocast.proto.get(req, "machine")
@@ -562,6 +853,7 @@ priv fn tune_load_to_probe(l: TuneLoad) -> ProbeLoad {
         codec: l.encoder.codec.clone(), bit_depth: l.encoder.bit_depth, quality: l.encoder.quality_val,
         rate_mode: l.encoder.rate_mode.clone(), bitrate_kbps: l.encoder.bitrate_kbps,
         max_kbps: l.encoder.max_kbps, keyint_sec: l.encoder.keyint_sec,
+        iso: !l.is_program,
     }
 }
 
@@ -1371,7 +1663,62 @@ priv fn finish_optimize(mut s: Server, mut out: isocast.control.Outcome, caller:
     optimized
 }
 
+priv fn append_starting_note(mut s: Server, mut delivery: isocast.control.Outcome, note: str) {
+    let .Some((client, text)) = s.starting.take() else { return }
+    let updated = text.clone()
+    if (try std.json.Value.parse(text)) is .Ok(doc) {
+        let res = isocast.proto.get(doc, "result")
+        if res.is_object() {
+            let notes = isocast.proto.items(isocast.proto.get(res, "notes"))
+            notes.push(isocast.proto.string(note))
+            let next_res = put_field(res, "notes", isocast.proto.array(notes))
+            updated = put_field(doc, "result", next_res).encode()
+        }
+    }
+    // Keep delivery.reply equal to s.starting so handle_for still defers it.
+    if delivery.reply is .Immediate(cur) && cur == text {
+        delivery.reply = .Immediate(updated.clone())
+    }
+    s.starting = .Some((client, updated))
+}
+
+priv fn emit_software_start_warning(mut s: Server, mut delivery: isocast.control.Outcome) -> bool needs { Host } {
+    if s.cfg.os != "windows" { return false }
+    let (sw, chip) = cached_software_info(mut s)
+    if !sw { return false }
+    let setup = s.ctl.setup
+    let rows = measured_outputs(setup, s.demand.broadcast, s.ctl.snapshot.devices, s.source_sizes, s.cfg.os)
+    if rows.is_empty() { return true }
+    let est = software_capacity(setup, isocast.proto.object([]), s.demand.broadcast, true, chip, rows) ?? return true
+    let sugs = isocast.proto.items(isocast.proto.get(est, "suggestions"))
+    let within = rows.len() == 1 && sugs.is_empty() &&
+        isocast.proto.text(rows[0], "kind", "") == "program" &&
+        isocast.proto.text(rows[0], "output", "") == "program" &&
+        isocast.proto.text(rows[0], "codec", "") == "h264" &&
+        software_within(isocast.proto.dimension(rows[0], "width", 0),
+            isocast.proto.dimension(rows[0], "height", 0),
+            isocast.proto.dimension(rows[0], "fps", 0))
+    if within {
+        if s.calibration.software_ref_warned { return true }
+        s.calibration.software_ref_warned = true
+    }
+    let msg = isocast.proto.text(est, "summary", "")
+    if within {
+        msg.push("; said once while isocastd runs, `isocast capacity` shows it again")
+    }
+    if !sugs.is_empty() {
+        let desc = isocast.proto.text(sugs[0], "description", "")
+        if !desc.is_empty() { msg.push("; suggestion, $desc") }
+    }
+    if !msg.is_empty() {
+        isocast.control.emit(s.ctl, mut delivery, "warning", isocast.proto.object([("message", isocast.proto.string(msg))]))
+        append_starting_note(mut s, mut delivery, msg)
+    }
+    true
+}
+
 priv fn emit_tune_start_warning(mut s: Server, mut delivery: isocast.control.Outcome) needs { Host, std.sys.Fs } {
+    if emit_software_start_warning(mut s, mut delivery) { return }
     if s.software_renderer == .Some(true) { return }
     let mpath = tune_memory_path(s.cfg)
     if mpath.is_empty() || !(std.sys.Fs.exists(mpath) ?? false) { return }
@@ -1550,6 +1897,72 @@ test "calibration auto rules, inherited guard, child cancel-recalibrate, crash/t
             let auto_env3 = std.sys.EnvPatch.new().unset("ISOCAST_MACHINE_PROFILE").set("ISOCAST_CALIBRATION", "on")?
             provide { std.sys.Env.Overlay(move auto_env3) } { load_machine(mut s) }
             assert s.calibration.automatic
+        }
+    }
+}
+
+test "doctor self-test defers, caches, gates callers, skips hwtest, ignores shared_frames and preempts on output" {
+    assert self_test_size_ok(640, 360, 30) && self_test_size_ok(8192, 8192, 240)
+    assert !self_test_size_ok(8, 8, 30) && !self_test_size_ok(641, 360, 30) && !self_test_size_ok(8194, 360, 30) && !self_test_size_ok(640, 360, 0)
+    let fst = std.sync.Shared.new_mutex(FakeCalState {})
+    defer std.sync.Shared.release_mutex(move fst)
+    provide { std.sys.MemFs, std.sys.Env.Empty, mediaio.Sim, Host.Disabled, secrets.Secrets.Disabled } {
+        provide { FakeCalHost(fst) } {
+            let cfg = Settings { os: "windows", home: "C:/h", obs_folder: "", ring_transport: "", ring_service: "",
+                service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+                stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "",
+                setup: "C:/s/setup.toml", executable: "C:/bin/isocastd.exe",
+                cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+            let book = Book { dir: "C:/s", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new() }
+            let s = Server { local: 1, book, cfg: cfg.clone(), key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(default_setup(cfg)?) }
+            let base_reply = isocast.proto.success(isocast.proto.value(1u32), isocast.proto.object([("checks", isocast.proto.array([]))]))
+            let req = isocast.proto.Request { id: isocast.proto.value(1u32), method: "doctor", params: isocast.proto.object([]) }
+
+            // Plugin and remote callers never spawn a child on a cache miss.
+            let o_plug = isocast.control.Outcome { reply: .Immediate(base_reply.clone()) }
+            maybe_defer_doctor_self_test(mut s, 2, .Plugin { id: "p", scopes: [] }, req, mut o_plug)
+            assert s.calibration.self_test.handle == -1
+            assert o_plug.reply is .Immediate(t) && !t.contains(SELF_TEST_NAME)
+            let o_rem = isocast.control.Outcome { reply: .Immediate(base_reply.clone()) }
+            maybe_defer_doctor_self_test(mut s, 3, .RemotePeer { id: "r", name: "r", can_apply: true }, req, mut o_rem)
+            assert s.calibration.self_test.handle == -1
+
+            // ISOCAST_HWTEST skips the self-test completely.
+            s.cfg.hwtest = "encoder"
+            let o_hw = isocast.control.Outcome { reply: .Immediate(base_reply.clone()) }
+            maybe_defer_doctor_self_test(mut s, 1, .LocalPerson { by: "app" }, req, mut o_hw)
+            assert s.calibration.self_test.handle == -1 && (o_hw.reply is .Immediate(t) && !t.contains(SELF_TEST_NAME))
+            s.cfg.hwtest = ""
+
+            // shared_frames / snapshot watching does NOT block; encoded monitor DOES.
+            s.demand.watching = 1
+            assert !self_test_encoders_busy(s)
+            s.demand.monitors[0].viewers = 1
+            assert self_test_encoders_busy(s)
+            s.demand.monitors[0].viewers = 0
+
+            // Local caller defers and spawns 1 child; second identical call coalesces.
+            let o1 = isocast.control.Outcome { reply: .Immediate(base_reply.clone()) }
+            maybe_defer_doctor_self_test(mut s, 1, .LocalPerson { by: "app" }, req, mut o1)
+            assert s.calibration.self_test.handle == 10 && (o1.reply is .Immediate(t) && t.is_empty())
+            let o2 = isocast.control.Outcome { reply: .Immediate(base_reply.clone()) }
+            maybe_defer_doctor_self_test(mut s, 4, .LocalMcp { client: "c" }, req, mut o2)
+            assert s.calibration.self_test.handle == 10 && s.calibration.self_test.waiters.len() == 2
+
+            // Preemption by an output kills and reaps the child.
+            s.starting = .Some((1u64, ""))
+            preempt_calibration_for_media(mut s)
+            assert s.calibration.self_test.handle == -1 && s.calibration.self_test.waiters.is_empty()
+            assert fst.with_mutex { v => v.last_closed == 10 && v.live_handle == -1 }
+            s.starting = .None
+
+            // Cached result IS served to a plugin caller without spawning.
+            let o3 = isocast.control.Outcome { reply: .Immediate(base_reply.clone()) }
+            maybe_defer_doctor_self_test(mut s, 1, .LocalPerson { by: "app" }, req, mut o3)
+            finish_self_test(mut s, self_test_check("ok", "cached ok"), true)
+            let o_plug2 = isocast.control.Outcome { reply: .Immediate(base_reply) }
+            maybe_defer_doctor_self_test(mut s, 2, .Plugin { id: "p", scopes: [] }, req, mut o_plug2)
+            assert s.calibration.self_test.handle == -1 && (o_plug2.reply is .Immediate(t) && t.contains("cached ok"))
         }
     }
 }

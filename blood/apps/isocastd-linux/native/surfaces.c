@@ -52,6 +52,26 @@ bool iso_free_bank(uint16_t bank) {
     return true; // A never-rendered bank has no registry entry.
 }
 
+// Drop cached Vulkan opaque-FD allocations after device loss while keeping
+// bank reservations and per-slot generation counters so the next render
+// re-exports fresh memory from the replacement VkDevice.
+bool iso_reset_opaque(void) {
+    bool any = false;
+    for (unsigned i = 0; i < BLOOD_DMABUF_BANKS; ++i) {
+        Bank *b = &banks[i];
+        if (!b->count) continue;
+        any = true;
+        (void)blood_dmabuf_free_bank(b->id);
+        for (unsigned j = 0; j < b->count; ++j) {
+            if (b->row[j].storage) {
+                blood_dmabuf_release(b->row[j].storage);
+                b->row[j].storage = NULL;
+            }
+        }
+    }
+    return any;
+}
+
 bool iso_activate(uint64_t token) {
     Bank *b = lookup(token >> 48);
     if (!b) return blood_dmabuf_activate(token) == 0;

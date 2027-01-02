@@ -89,6 +89,7 @@ pub struct FramePlan {
     pub outputs: Vec<PlannedOutput>,
     pub direct_output_id: Option<u32>,
     pub dropped_stale_layers: u32,
+    pub dropped_invalid_layers: u32 = 0,
     pub culled_layers: u32,
     pub truncated_layers: u32 = 0,
     pub digest: u64,
@@ -458,6 +459,7 @@ pub fn plan(
 
     // 1. Validate, filter invisible / stale-epoch layers, and resolve fit geometry.
     let dropped_stale = 0u32
+    let dropped_invalid = 0u32
     let max_layers = caps.max_layers.to_u64()
     let decor_cap = if max_layers > 16 { max_layers - 16 } else { max_layers }
     let shadow_room = decor_cap.saturating_sub(scene.layers.len())
@@ -465,7 +467,7 @@ pub fn plan(
     let indexed: Vec<(i32, u64, PlannedLayer)> = []
     for i in 0..scene.layers.len() {
         let l = scene.layers[i]
-        if excess > 0 && l.border_overlay { excess -= 1; continue }
+        if !scene.strict && excess > 0 && l.border_overlay { excess -= 1; continue }
         if !l.src_crop.is_crop() || !l.dst_rect.is_finite() ||
            !l.corner_radius.is_finite() || !l.opacity.is_finite() || !l.rotation_rad.is_finite() ||
            l.corner_radius < 0.0f32 {
@@ -483,14 +485,14 @@ pub fn plan(
             if md.width == 0 || md.height == 0 || !l.mask_crop.is_crop() { fail .InvalidScene }
             mask_desc = .Some(md.clone())
         }
-        if !valid_chain(l.passes, l.pass_bindings, mask_desc.is_some()) { continue }
+        if !valid_chain(l.passes, l.pass_bindings, mask_desc.is_some()) { dropped_invalid += 1; continue }
         if l.clip is .Some(c) {
             let valid = for row in [c.x, c.y, c.corners, c.window] {
                 if (row.any { v => !v.is_finite() }) { break false }
             } else { true }
-            if !valid { continue }
+            if !valid { dropped_invalid += 1; continue }
         }
-        if l.corners is .Some(radii) && (radii.any { r => !r.is_finite() || r < 0.0 }) { continue }
+        if l.corners is .Some(radii) && (radii.any { r => !r.is_finite() || r < 0.0 }) { dropped_invalid += 1; continue }
         let (eff_dst, eff_uv) = match l.content {
             .Surface(desc) => {
                 if !frame.is_current(desc.epoch, min_epoch) {
@@ -507,6 +509,7 @@ pub fn plan(
             },
             .Ramp10Bit | .TestPattern { .. } => (l.dst_rect, l.src_crop),
         }
+        if !eff_dst.is_finite() || !eff_uv.is_finite() { dropped_invalid += 1; continue }
         let eff_passes = l.passes.clone()
         let eff_fx = shader_params(l, eff_dst)
         // Rasterize Rust-matched test patterns once at native size before
@@ -616,9 +619,12 @@ pub fn plan(
     let avail = n - start_idx
     let truncated = 0u32
     let layers: Vec<PlannedLayer> = []
-    if avail > max_layers {
-        // Fail closed: never draw a partial layer stack that omits top overlays.
-        truncated = (avail - max_layers).to_u32()
+    let strict_drops = if scene.strict { dropped_invalid.saturating_add(dropped_stale) } else { 0u32 }
+    if avail > max_layers || strict_drops > 0 {
+        // Fail closed: never draw a partial layer stack that omits top overlays
+        // or unexpectedly dropped layers in a strict scene.
+        let over = if avail > max_layers { (avail - max_layers).to_u32() } else { 0u32 }
+        truncated = over.saturating_add(strict_drops)
     } else {
         for i in start_idx..n {
             layers.push(indexed[order[i]].2.clone())
@@ -650,6 +656,7 @@ pub fn plan(
             outputs: planned_outs,
             direct_output_id: .None,
             dropped_stale_layers: dropped_stale,
+            dropped_invalid_layers: dropped_invalid,
             culled_layers: culled,
             truncated_layers: truncated,
             digest,
@@ -732,6 +739,7 @@ pub fn plan(
             outputs: planned_outputs,
             direct_output_id: .None,
             dropped_stale_layers: dropped_stale,
+            dropped_invalid_layers: dropped_invalid,
             culled_layers: culled,
             truncated_layers: truncated,
             digest,
@@ -861,6 +869,7 @@ pub fn plan(
         outputs: planned_outputs,
         direct_output_id,
         dropped_stale_layers: dropped_stale,
+        dropped_invalid_layers: dropped_invalid,
         culled_layers: culled,
         truncated_layers: truncated,
         digest,
@@ -922,4 +931,69 @@ test "planner fails closed over max_layers after occlusion culling and stably so
     assert sorted_plan.layers[1].z == 1 && sorted_plan.layers[1].id == 1000
     assert sorted_plan.layers[998].z == 500 && sorted_plan.layers[998].id == 1
     assert sorted_plan.layers[999].z == 500 && sorted_plan.layers[999].id == 2
+}
+
+test "strict scenes treat invalid chains, invalid clips/corners and stale layers as truncation" {
+    let caps = BackendCaps.apple_metal()
+    let bg = Layer.solid(1, Rgba.new(1.0, 0.0, 0.0, 1.0), Rect.full(160, 90), 1)
+
+    // Intentional invisibility and occlusion do not trigger strict truncation.
+    let ok_sc = Scene.new(160, 90, 2)
+    ok_sc.strict = true
+    ok_sc.layers.push(bg.clone())
+    let hidden = Layer.solid(2, Rgba.black(), Rect.full(160, 90), 2)
+    hidden.visible = false
+    ok_sc.layers.push(hidden)
+    let zero_op = Layer.solid(3, Rgba.black(), Rect.full(160, 90), 3)
+    zero_op.opacity = 0.0
+    ok_sc.layers.push(zero_op)
+    ok_sc.layers.push(Layer.solid(4, Rgba.black(), Rect.full(160, 90), 4))
+    let ok_p = plan(ok_sc, [], 2, .None, caps)?
+    assert ok_p.layers.len() == 1 && ok_p.culled_layers == 1 && ok_p.dropped_invalid_layers == 0 && ok_p.truncated_layers == 0
+
+    // Overflowing filter pass: non-strict skips only that layer; strict clears the stack.
+    let bad_pass = Layer.solid(2, Rgba.black(), Rect.full(160, 90), 2)
+    bad_pass.passes.push(FilterPass.shape([160, 90], ShapeMask {
+        shape: .Rectangle, width: 1.0e38, height: 1.0,
+    }))
+    let sc = Scene.new(160, 90, 2)
+    sc.layers.push(bg.clone())
+    sc.layers.push(bad_pass)
+    let loose_p = plan(sc, [], 2, .None, caps)?
+    assert loose_p.layers.len() == 1 && loose_p.dropped_invalid_layers == 1 && loose_p.truncated_layers == 0
+    sc.strict = true
+    let strict_p = plan(sc, [], 2, .None, caps)?
+    assert strict_p.layers.is_empty() && strict_p.dropped_invalid_layers == 1 && strict_p.truncated_layers == 1
+
+    // Non-finite clip and negative corner radius also clear strict scenes.
+    let bad_clip = Layer.solid(2, Rgba.black(), Rect.full(160, 90), 2)
+    bad_clip.clip = .Some(ParentClip { x: [std.f32.INFINITY, 0.0, 0.0, 10.0], y: [0.0, 1.0, 0.0, 10.0], corners: [0.0; 4], window: [-100.0, -100.0, 100.0, 100.0] })
+    let sc_c = Scene.new(160, 90, 2)
+    sc_c.strict = true
+    sc_c.layers.push(bg.clone())
+    sc_c.layers.push(bad_clip)
+    let pc = plan(sc_c, [], 2, .None, caps)?
+    assert pc.layers.is_empty() && pc.dropped_invalid_layers == 1 && pc.truncated_layers == 1
+
+    let bad_rad = Layer.solid(2, Rgba.black(), Rect.full(160, 90), 2)
+    bad_rad.corners = .Some([-1.0, 0.0, 0.0, 0.0])
+    let sc_r = Scene.new(160, 90, 2)
+    sc_r.strict = true
+    sc_r.layers.push(bg.clone())
+    sc_r.layers.push(bad_rad)
+    let pr = plan(sc_r, [], 2, .None, caps)?
+    assert pr.layers.is_empty() && pr.dropped_invalid_layers == 1 && pr.truncated_layers == 1
+
+    // Stale surface clears strict scenes.
+    let stale_sd = frame.SurfaceDesc {
+        width: 160, height: 90, format: .Bgra8, color: frame.ColorInfo.bt709(),
+        token: frame.Token.new(1, 0, 1), pts: 0, duration: 1, epoch: 1,
+        flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false },
+    }
+    let sc_s = Scene.new(160, 90, 2)
+    sc_s.strict = true
+    sc_s.layers.push(bg)
+    sc_s.layers.push(Layer.surface(2, stale_sd, Rect.full(160, 90), 2))
+    let ps = plan(sc_s, [], 2, .None, caps)?
+    assert ps.layers.is_empty() && ps.dropped_stale_layers == 1 && ps.truncated_layers == 1
 }

@@ -342,7 +342,7 @@ priv fn raw_layer_ctx(mut scene: compositor.Scene, setup: isocast.proto.Setup, s
     layer.corner_radius = if radius.is_finite() { radius.clamp(0.0, 65536.0) } else { 0.0f32 }
     // Rust-matched TestPattern draws its bottom-quarter 100ms flash band directly.
     layer.marker = false
-    if src.kind == "slideshow" {
+    if src.kind == "slideshow" && src.history_frames == 0 {
         if (clips.find_index { v => v.id == src.id && !v.inline_image }) is .Some(ci) && clips[ci].fade_frame is .Some(next_surf) && clips[ci].fade_t > 0.0 {
             let t = clips[ci].fade_t.clamp(0.0, 1.0)
             let op = layer.opacity
@@ -1109,11 +1109,16 @@ priv fn finish_one(mut gpu: compositor.Engine, mut enc: Encoder, mode: FinishMod
         let fence_id = head.fence
         if fence_id != 0 {
             if mode is .Pipeline && enc.pending.len() < 3 {
-                let ready = compositor.Compositor.poll_fence(mut gpu, fence_id) ?? fail fault("${Host.label(.Gpu)} fence")
+                let ready = match try compositor.Compositor.poll_fence(mut gpu, fence_id) {
+                    .Ok(r) => r,
+                    .Err(err) => fail gpu_op_fault(err, "${Host.label(.Gpu)} fence"),
+                }
                 if !ready { break }
             } else {
                 let fence = Host.mark()
-                compositor.Compositor.wait_fence(mut gpu, fence_id) ?? fail fault("${Host.label(.Gpu)} fence")
+                if (try compositor.Compositor.wait_fence(mut gpu, fence_id)) is .Err(err) {
+                    fail gpu_op_fault(err, "${Host.label(.Gpu)} fence")
+                }
                 Host.span(10, fence)
             }
         }
@@ -1176,7 +1181,7 @@ priv fn render_submit(b: Bridge, mut warnings: RenderWarnings, mut gpu: composit
             },
             .Err(err) => {
                 if scene.layers.is_empty() || !(err is .InvalidScene | .InvalidConfig | .UnsupportedFormat) {
-                    fail fault("${Host.label(.Gpu)} submit")
+                    fail gpu_op_fault(err, "${Host.label(.Gpu)} submit")
                 }
             },
         }
@@ -1185,7 +1190,10 @@ priv fn render_submit(b: Bridge, mut warnings: RenderWarnings, mut gpu: composit
     let safe = compositor.Scene.new(scene.logical_width, scene.logical_height, scene.epoch)
     safe.background = if scene.background.is_finite() { scene.background } else { compositor.Rgba.black() }
     let safe_plan = compositor.plan(safe, outputs, safe.epoch, .None, caps) ?? fail fault("invalid render plan")
-    let safe_result = compositor.Compositor.execute(mut gpu, safe_plan) ?? fail fault("${Host.label(.Gpu)} submit")
+    let safe_result = match try compositor.Compositor.execute(mut gpu, safe_plan) {
+        .Ok(r) => r,
+        .Err(err) => fail gpu_op_fault(err, "${Host.label(.Gpu)} submit"),
+    }
     sync_render_warning(b, mut warnings,
         "Scene could not be rendered on ${Host.label(.Gpu)}; kept the take running with a blank frame")
     (safe_plan, safe_result)
@@ -1214,14 +1222,26 @@ priv fn render_batch(b: Bridge, mut warnings: RenderWarnings, mut gpu: composito
         return 0u64
     }
     let rendering = Host.mark()
-    let (plan, result) = render_submit(b, mut warnings, mut gpu, caps, scene, outputs)?
+    let (plan, result) = match try render_submit(b, mut warnings, mut gpu, caps, scene, outputs) {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            if e.device_lost { release_output_targets(mut encs, outputs, duration) }
+            fail e
+        },
+    }
     if result.fence != 0 && force {
         let fence = Host.mark()
-        compositor.Compositor.wait_fence(mut gpu, result.fence) ?? fail fault("${Host.label(.Gpu)} fence")
+        if (try compositor.Compositor.wait_fence(mut gpu, result.fence)) is .Err(err) {
+            let f = gpu_op_fault(err, "${Host.label(.Gpu)} fence")
+            if f.device_lost { release_output_targets(mut encs, outputs, duration) }
+            fail f
+        }
         Host.span(10, fence)
     }
     Host.span(3, rendering)
-    for out in plan.outputs {
+    for oi in 0..plan.outputs.len() {
+        let out = plan.outputs[oi]
+        let drain_err: Option<Fault> = .None
         for enc in mut encs {
             if enc.session != out.spec.id.to_u64() { continue }
             let token = out.spec.target_token
@@ -1239,13 +1259,22 @@ priv fn render_batch(b: Bridge, mut warnings: RenderWarnings, mut gpu: composito
             } else {
                 if !enc.pending.is_empty() {
                     let saved_dest = enc.destinations
-                    finish_one(mut gpu, mut enc, .Drain, mut warnings.bp_wait_us)?
+                    if (try finish_one(mut gpu, mut enc, .Drain, mut warnings.bp_wait_us)) is .Err(e) {
+                        enc.destinations = saved_dest
+                        if e.device_lost { release_encoder_surface(mut enc, token) }
+                        drain_err = .Some(e)
+                        break
+                    }
                     enc.destinations = saved_dest
                 }
                 let submission = Host.mark()
                 submit_or_drop(mut enc, token, pts, duration, scene.epoch, force || forced == enc.session, mut warnings.bp_wait_us)?
                 Host.span(4, submission)
             }
+        }
+        if drain_err is .Some(e) {
+            if e.device_lost { release_planned_targets(mut encs, plan.outputs.view_of(), oi + 1, duration) }
+            fail e
         }
     }
     if force || (plan.path is .SkipStatic | .Passthrough) { 0u64 } else { result.fence }

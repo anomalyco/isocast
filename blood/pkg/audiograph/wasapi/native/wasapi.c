@@ -41,6 +41,15 @@ static const GUID session_control2_iid = {0xbfb7ff88,0x7239,0x4fc9,{0x8f,0xa2,0x
 
 enum { Q = 128, SLOTS = 32, TICKS = 141120000, HNS = 10000000, MAX_LIST = 4096, MAX_TEXT = 32768 };
 enum { STALE = -1, DEVICE = -2, UNSUPPORTED = -3, INVALID = -4, CAPACITY = -5 };
+enum {
+    EXCL_OK = 0,
+    EXCL_UNSUPPORTED = 1,
+    EXCL_INVALID = 2,
+    EXCL_NOT_RUNNING = 3,
+    EXCL_DENIED = 4,
+    EXCL_MULTI_TREE = 5,
+    EXCL_SNAPSHOT_ERR = 6,
+};
 typedef struct {
     uint32_t channels, rate, input, preferred, pid, playing;
     uint8_t uid[2048], name[512], binary[768];
@@ -440,7 +449,9 @@ bool blood_wasapi_wait(uint64_t deadline) {
     return ok;
 }
 
-static bool process_loopback_supported(void) {
+static bool process_loopback_version(uint32_t *out_major, uint32_t *out_build) {
+    if (out_major) *out_major = 0;
+    if (out_build) *out_build = 0;
     typedef LONG (WINAPI *RtlGetVersionFn)(PRTL_OSVERSIONINFOW);
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
     if (!ntdll) return false;
@@ -449,7 +460,13 @@ static bool process_loopback_supported(void) {
     RTL_OSVERSIONINFOW vi = {0};
     vi.dwOSVersionInfoSize = sizeof vi;
     if (fn(&vi) != 0) return false;
+    if (out_major) *out_major = (uint32_t)vi.dwMajorVersion;
+    if (out_build) *out_build = (uint32_t)vi.dwBuildNumber;
     return vi.dwMajorVersion > 10 || (vi.dwMajorVersion == 10 && vi.dwBuildNumber >= 19041);
+}
+
+static bool process_loopback_supported(void) {
+    return process_loopback_version(NULL, NULL);
 }
 
 static uint64_t ft_to_u64(FILETIME ft) {
@@ -564,22 +581,33 @@ static int verify_exclude_pid(DWORD pid, HANDLE *out_proc) {
     return 0;
 }
 
-static int resolve_tree(const WCHAR *identity, bool exclude_mode, DWORD *out_pid, HANDLE *out_proc) {
+static int resolve_tree_ex(const WCHAR *identity, bool exclude_mode, DWORD *out_pid,
+                           HANDLE *out_proc, int *out_reason) {
     *out_pid = 0;
     *out_proc = NULL;
-    if (!process_loopback_supported()) return UNSUPPORTED;
+    int reason = EXCL_SNAPSHOT_ERR;
+    if (!process_loopback_supported()) {
+        if (out_reason) *out_reason = EXCL_UNSUPPORTED;
+        return UNSUPPORTED;
+    }
     const WCHAR *bs = wcsrchr(identity, L'\\');
     const WCHAR *fs = wcsrchr(identity, L'/');
     const WCHAR *sep = bs && (!fs || bs > fs) ? bs : fs;
     const WCHAR *binary = sep ? sep + 1 : identity;
-    if (!binary[0]) return INVALID;
+    if (!binary[0]) {
+        if (out_reason) *out_reason = EXCL_INVALID;
+        return INVALID;
+    }
 
     FILETIME ft_now = {0};
     GetSystemTimePreciseAsFileTime(&ft_now);
     uint64_t taken = ft_to_u64(ft_now);
 
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return exclude_mode ? UNSUPPORTED : DEVICE;
+    if (snap == INVALID_HANDLE_VALUE) {
+        if (out_reason) *out_reason = EXCL_SNAPSHOT_ERR;
+        return exclude_mode ? UNSUPPORTED : DEVICE;
+    }
 
     ProcEdge *edges = calloc(MAX_LIST, sizeof *edges);
     ProcMatch *matches = calloc(MAX_LIST, sizeof *matches);
@@ -588,6 +616,7 @@ static int resolve_tree(const WCHAR *identity, bool exclude_mode, DWORD *out_pid
     if (!edges || !matches || !match_pids || !roots) {
         CloseHandle(snap);
         free(edges); free(matches); free(match_pids); free(roots);
+        if (out_reason) *out_reason = EXCL_SNAPSHOT_ERR;
         return CAPACITY;
     }
 
@@ -630,10 +659,11 @@ static int resolve_tree(const WCHAR *identity, bool exclude_mode, DWORD *out_pid
     if (!rc && GetLastError() != ERROR_NO_MORE_FILES) rc = exclude_mode ? UNSUPPORTED : DEVICE;
     CloseHandle(snap);
 
-    if (!rc && exclude_mode && denied) rc = UNSUPPORTED;
+    if (!rc && exclude_mode && denied) { rc = UNSUPPORTED; reason = EXCL_DENIED; }
     if (!rc && n_matches == 0) {
         if (exclude_mode || denied) {
             rc = UNSUPPORTED;
+            reason = denied ? EXCL_DENIED : EXCL_NOT_RUNNING;
         } else if (is_unc_path(identity)) {
             /* Avoid blocking the engine thread on an unreachable SMB share. */
             rc = DEVICE;
@@ -656,6 +686,7 @@ static int resolve_tree(const WCHAR *identity, bool exclude_mode, DWORD *out_pid
                                                taken, query_creation_time, NULL, roots, MAX_LIST);
         if (n_roots == 1) {
             *out_pid = roots[0];
+            reason = EXCL_OK;
             for (size_t i = 0; i < n_matches; ++i) {
                 if (matches[i].pid == roots[0] && !*out_proc) {
                     *out_proc = matches[i].handle;
@@ -664,13 +695,54 @@ static int resolve_tree(const WCHAR *identity, bool exclude_mode, DWORD *out_pid
             }
         } else {
             rc = exclude_mode ? UNSUPPORTED : INVALID;
+            reason = EXCL_MULTI_TREE;
         }
     }
     for (size_t i = 0; i < n_matches; ++i) {
         if (matches[i].handle) CloseHandle(matches[i].handle);
     }
     free(edges); free(matches); free(match_pids); free(roots);
+    if (out_reason) *out_reason = reason;
     return rc;
+}
+
+static int resolve_tree(const WCHAR *identity, bool exclude_mode, DWORD *out_pid, HANDLE *out_proc) {
+    return resolve_tree_ex(identity, exclude_mode, out_pid, out_proc, NULL);
+}
+
+/* Read-only process-tree preflight for a single system_audio.exclude[0] target.
+ * Performs no COM, no audio stream open, and no filesystem/UNC lookup.
+ * Empty path (len == 0) checks OS process-loopback support only. */
+int32_t blood_wasapi_check_exclude(const uint8_t *path, size_t len,
+                                   uint32_t *out_pid, uint32_t *out_major, uint32_t *out_build) {
+    if (out_pid) *out_pid = 0;
+    uint32_t major = 0, build = 0;
+    bool ok = process_loopback_version(&major, &build);
+    if (out_major) *out_major = major;
+    if (out_build) *out_build = build;
+    if (!ok) return EXCL_UNSUPPORTED;
+    if (len == 0) {
+        if (out_pid) *out_pid = (uint32_t)GetCurrentProcessId();
+        return EXCL_OK;
+    }
+    if (!path || len > MAX_TEXT || memchr(path, 0, len)) return EXCL_INVALID;
+    int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (LPCCH)path, (int)len, NULL, 0);
+    if (wlen <= 0 || wlen >= MAX_TEXT) return EXCL_INVALID;
+    WCHAR *wpath = malloc(((size_t)wlen + 1) * sizeof(WCHAR));
+    if (!wpath) return EXCL_SNAPSHOT_ERR;
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (LPCCH)path, (int)len, wpath, wlen)) {
+        free(wpath);
+        return EXCL_INVALID;
+    }
+    wpath[wlen] = 0;
+    DWORD pid = 0;
+    HANDLE proc = NULL;
+    int reason = EXCL_SNAPSHOT_ERR;
+    (void)resolve_tree_ex(wpath, true, &pid, &proc, &reason);
+    if (proc) CloseHandle(proc);
+    free(wpath);
+    if (reason == EXCL_OK && out_pid) *out_pid = (uint32_t)pid;
+    return (int32_t)reason;
 }
 
 /* Heap-owned completion, including activation data. The call can time out
@@ -1836,6 +1908,22 @@ uint32_t blood_wasapi_tree_test(void) {
     if (rc == 0 && pid == 0) return 0;
     if (rc != 0 && rc != INVALID && rc != UNSUPPORTED) return 0;
     if (resolve_tree(L"C:\\no-such-dir-p67\\absent.exe", true, &pid, &proc) != UNSUPPORTED) return 0;
+    // Read-only exclude preflight reason codes.
+    uint32_t epid = 0, emaj = 0, ebld = 0;
+    int32_t erc = blood_wasapi_check_exclude(NULL, 0, &epid, &emaj, &ebld);
+    if (erc == EXCL_OK) {
+        if (epid != (uint32_t)GetCurrentProcessId() || emaj < 10) return 0;
+        const char *absent = "C:\\no-such-dir-p153\\absent.exe";
+        if (blood_wasapi_check_exclude((const uint8_t *)absent, strlen(absent), &epid, &emaj, &ebld) != EXCL_NOT_RUNNING || epid != 0) return 0;
+        const char *trail = "C:\\no-such-dir-p153\\";
+        if (blood_wasapi_check_exclude((const uint8_t *)trail, strlen(trail), &epid, &emaj, &ebld) != EXCL_INVALID) return 0;
+        const uint8_t nul_path[5] = {'a', 0, 'b', '.', 'e'};
+        if (blood_wasapi_check_exclude(nul_path, sizeof nul_path, &epid, &emaj, &ebld) != EXCL_INVALID) return 0;
+        const char *unc = "\\\\127.0.0.1\\no-such-share-p153\\absent.exe";
+        if (blood_wasapi_check_exclude((const uint8_t *)unc, strlen(unc), &epid, &emaj, &ebld) != EXCL_NOT_RUNNING) return 0;
+    } else if (erc != EXCL_UNSUPPORTED) {
+        return 0;
+    }
     return 1;
 }
 
