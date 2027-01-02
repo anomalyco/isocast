@@ -315,18 +315,54 @@ priv fn scene_has_css_layout(raw_scene: std.json.Value) -> bool {
     items_have_css_layout(rows, 0, mut seen)
 }
 
-/// Matches Rust `SceneItem::key()` = `id.or(source).or(scene)`, else `#idx`.
+/// Escape a node-path segment so `/` (hierarchy), `:` (canvas prefix), `~`
+/// (escape), and a leading `#` (unnamed-index marker) cannot collide with
+/// another segment or path structure. Plain IDs are returned unchanged.
+priv fn escape_path_seg(s: str) -> str {
+    let n = s.len()
+    let needs = for i in 0..n {
+        let b = s.byte(i)
+        if b == 126u8 || b == 47u8 || b == 58u8 || (i == 0 && b == 35u8) {
+            break true
+        }
+    } else { false }
+    if !needs { return s.clone() }
+    let out = Vec.with_capacity<u8>(n.saturating_mul(2))
+    for i in 0..n {
+        let b = s.byte(i)
+        if b == 126u8 { out.push(126u8); out.push(48u8) }
+        else if b == 47u8 { out.push(126u8); out.push(49u8) }
+        else if b == 58u8 { out.push(126u8); out.push(50u8) }
+        else if i == 0 && b == 35u8 { out.push(126u8); out.push(51u8) }
+        else { out.push(b) }
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+priv fn make_canvas_prefix(canvas_id: str) -> str {
+    if canvas_id.is_empty() { "" } else { "${escape_path_seg(canvas_id)}:" }
+}
+
+priv fn with_canvas_prefix(prefix: str, path: str) -> str {
+    if prefix.is_empty() { path.clone() } else { "${prefix}${path}" }
+}
+
+/// Matches Rust `SceneItem::key()` = `id.or(source).or(scene)`, else `#idx`,
+/// with each segment escaped so delimiters inside IDs stay distinct from
+/// hierarchy separators.
 priv fn item_node_path(parent_path: str, raw: std.json.Value, idx: u64) -> str {
     let id = isocast.proto.text(raw, "id", "")
     let src = isocast.proto.text(raw, "source", "")
     let sc = isocast.proto.text(raw, "scene", "")
     let key = if !id.is_empty() { id } else if !src.is_empty() { src } else { sc }
     let seg = if !key.is_empty() && key.len() <= isocast.proto.MAX_ID_BYTES {
-        key
+        escape_path_seg(key)
     } else {
         "#${idx}"
     }
-    if parent_path.len().saturating_add(1).saturating_add(seg.len()) > isocast.proto.MAX_ITEM_PATH_BYTES {
+    // Escaping expands each byte at most 2x; keep valid raw paths representable.
+    let max_enc = isocast.proto.MAX_ITEM_PATH_BYTES.saturating_mul(2)
+    if parent_path.len().saturating_add(1).saturating_add(seg.len()) > max_enc {
         return ""
     }
     "${parent_path}/${seg}"
@@ -1638,6 +1674,7 @@ priv fn build_flat_tree(
     if !rows.is_array() { return [] }
     let n = std.num.min(std.num.min(rows.len(), items.len()), MAX_LAYOUT_NODES)
     let out: Vec<TreeNode> = []
+    let root_path = escape_path_seg(scene_id)
     for i in 0..n {
         let .Some(raw) = rows.at_view(i) else { continue }
         let it = items[i]
@@ -1651,7 +1688,7 @@ priv fn build_flat_tree(
             if rw.is_finite() && rw >= 0.0 { rw } else { 0.0f32 },
             if rh.is_finite() && rh >= 0.0 { rh } else { 0.0f32 },
         ]
-        let path = item_node_path(scene_id, raw, i)
+        let path = item_node_path(root_path, raw, i)
         out.push(make_tree_node(.None, path, raw, rel, it.visible, true, false, .Some(i), it))
     }
     out
@@ -1703,6 +1740,7 @@ priv struct CompiledNode {
 priv struct CompiledTree {
     scene_id: str = "",
     canvas_id: str = "",
+    canvas_prefix: str = "",
     version: u64 = 0,
     data_version: u64 = 0,
     file_ver: u64 = 0,
@@ -1715,6 +1753,7 @@ priv struct CompiledTree {
     ee_sets: Vec<CompiledSet> = [],
     ee_stops: u64 = 0,
     by_path: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>(),
+    dup_paths: std.BTreeSet<str> = std.BTreeSet.new<str>(),
 }
 
 priv fn compile_scene_tree(
@@ -1731,6 +1770,7 @@ priv fn compile_scene_tree(
 ) -> CompiledTree {
     let out = CompiledTree {
         scene_id: scene_id.clone(), canvas_id: canvas_id.clone(),
+        canvas_prefix: make_canvas_prefix(canvas_id),
         version, data_version, file_ver, tree_rev,
         trivial: nodes_are_trivial(src_nodes),
     }
@@ -1806,8 +1846,12 @@ priv fn compile_scene_tree(
             compile_exit_run(tn.raw_exit, bank, mut out.ee_sets, mut ee_map, mut out.ee_stops, mut ee_budget)
         } else { .None }
         if exit.is_some() { out.has_any_exit = true }
-        if !tn.path.is_empty() && !out.by_path.contains(tn.path) {
-            out.by_path.insert(tn.path.clone(), i)
+        if !tn.path.is_empty() {
+            if out.by_path.contains(tn.path) {
+                let _ = out.dup_paths.insert(tn.path.clone())
+            } else {
+                out.by_path.insert(tn.path.clone(), i)
+            }
         }
         out.nodes.push(CompiledNode {
             parent, path: tn.path.clone(), own_visible: tn.own_visible, shown,
@@ -2163,19 +2207,20 @@ priv fn walk_shown_items(
     mut visits: u64,
     mut path_bytes: u64,
 ) {
-    if depth >= MAX_LAYOUT_DEPTH || visits >= MAX_TRACKED_SHOWN || path_bytes >= isocast.proto.MAX_SETUP_PATH_BYTES {
+    let max_bytes = isocast.proto.MAX_SETUP_PATH_BYTES.saturating_mul(2)
+    if depth >= MAX_LAYOUT_DEPTH || visits >= MAX_TRACKED_SHOWN || path_bytes >= max_bytes {
         return
     }
     for i in 0..rows.len() {
-        if visits >= MAX_TRACKED_SHOWN || path_bytes >= isocast.proto.MAX_SETUP_PATH_BYTES { return }
+        if visits >= MAX_TRACKED_SHOWN || path_bytes >= max_bytes { return }
         visits += 1
         let row = rows[i]
         if !row.is_object() { continue }
         let vis = parent_shown && isocast.proto.flag(row, "visible", true)
         let path = item_node_path(parent_path, row, i)
         if path.is_empty() { continue }
-        if path_bytes.saturating_add(path.len()) > isocast.proto.MAX_SETUP_PATH_BYTES {
-            path_bytes = isocast.proto.MAX_SETUP_PATH_BYTES
+        if path_bytes.saturating_add(path.len()) > max_bytes {
+            path_bytes = max_bytes
             return
         }
         path_bytes += path.len()
@@ -2199,27 +2244,31 @@ priv fn collect_shown_map(
     let next_shown = std.BTreeMap.new<str, i64>()
     let visits = 0u64
     let path_bytes = 0u64
+    let max_bytes = isocast.proto.MAX_SETUP_PATH_BYTES.saturating_mul(2)
     let raw_scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
     for sc in raw_scenes {
-        if visits >= MAX_TRACKED_SHOWN || path_bytes >= isocast.proto.MAX_SETUP_PATH_BYTES { break }
+        if visits >= MAX_TRACKED_SHOWN || path_bytes >= max_bytes { break }
         let sid = isocast.proto.text(sc, "id", "")
         if sid.is_empty() || sid.len() > isocast.proto.MAX_ID_BYTES { continue }
+        let esid = escape_path_seg(sid)
         let rows = isocast.proto.items(isocast.proto.get(sc, "items"))
-        walk_shown_items(rows.view_of(), sid, true, 0, now_ns, old_shown, mut next_shown, mut visits, mut path_bytes)
+        walk_shown_items(rows.view_of(), esid, true, 0, now_ns, old_shown, mut next_shown, mut visits, mut path_bytes)
         let vert = isocast.proto.get(sc, "vertical")
         if vert.is_object() {
             let vrows = isocast.proto.items(isocast.proto.get(vert, "items"))
-            walk_shown_items(vrows.view_of(), "vertical:${sid}", true, 0, now_ns, old_shown, mut next_shown, mut visits, mut path_bytes)
+            walk_shown_items(vrows.view_of(), "vertical:${esid}", true, 0, now_ns, old_shown, mut next_shown, mut visits, mut path_bytes)
         }
         let cvs = isocast.proto.get(sc, "canvases")
         if cvs is .Object { keys, values } {
             for ki in 0..keys.len() {
-                if visits >= MAX_TRACKED_SHOWN || path_bytes >= isocast.proto.MAX_SETUP_PATH_BYTES { break }
+                if visits >= MAX_TRACKED_SHOWN || path_bytes >= max_bytes { break }
                 let cid = keys.get(ki)
                 let cv = values.get(ki)
-                if cv.is_object() && cid.len() <= isocast.proto.MAX_ID_BYTES {
+                // Match extra_layout_view: ignore empty and "main" keys so they
+                // never alias the main-canvas namespace.
+                if !cid.is_empty() && cid != "main" && cv.is_object() && cid.len() <= isocast.proto.MAX_ID_BYTES {
                     let crows = isocast.proto.items(isocast.proto.get(cv, "items"))
-                    walk_shown_items(crows.view_of(), "${cid}:${sid}", true, 0, now_ns, old_shown, mut next_shown, mut visits, mut path_bytes)
+                    walk_shown_items(crows.view_of(), "${escape_path_seg(cid)}:${esid}", true, 0, now_ns, old_shown, mut next_shown, mut visits, mut path_bytes)
                 }
             }
         }
@@ -2528,7 +2577,7 @@ priv fn anim_pin_exit_candidates(
             if anc {
                 exiting[i] = true
             } else if nd.exit.is_some() && !nd.path.is_empty() {
-                let lookup_key = if sm.canvas_id.is_empty() { nd.path.clone() } else { "${sm.canvas_id}:${nd.path}" }
+                let lookup_key = with_canvas_prefix(sm.tree.canvas_prefix, nd.path)
                 if !next_shown.contains(lookup_key) && !next_shown.contains(nd.path) {
                     exiting[i] = true
                 }
@@ -2825,7 +2874,7 @@ priv fn cancel_reshown_exits(mut st: AnimState) {
             let reshown = if sm.canvas_id.is_empty() {
                 st.shown.contains(ex.path)
             } else {
-                st.shown.contains("${sm.canvas_id}:${ex.path}")
+                st.shown.contains("${sm.tree.canvas_prefix}${ex.path}")
             }
             if reshown {
                 record_canceled_exit_temporal(mut canceled, sm.scene_id, sm.canvas_id, ex)
@@ -2943,7 +2992,8 @@ priv fn adopt_into_scene_motion(
         while oi < on {
             let was_shown = oi < sm.shown.len() && sm.shown[oi]
             let ond = old_tree.nodes[oi]
-            if !was_shown || ond.path.is_empty() || still[oi] {
+            if !was_shown || ond.path.is_empty() || still[oi] ||
+                old_tree.dup_paths.contains(ond.path) || sm.tree.dup_paths.contains(ond.path) {
                 oi += 1
                 continue
             }
@@ -2959,7 +3009,7 @@ priv fn adopt_into_scene_motion(
                 } else { break }
             }
             let was_in_prev = if skipped_versions {
-                let lk = if sm.canvas_id.is_empty() { ond.path.clone() } else { "${sm.canvas_id}:${ond.path}" }
+                let lk = with_canvas_prefix(sm.tree.canvas_prefix, ond.path)
                 st_view.prev_shown.contains(lk) || st_view.prev_shown.contains(ond.path)
             } else { true }
             if was_in_prev && exit_run.timing.capped_duration_ns() > age_ns && !(sm.exits.any { e => e.path == ond.path }) {
@@ -3061,8 +3111,11 @@ priv fn adopt_into_scene_motion(
                 .Some(p) => if p < ri { old_world[p] } else { Affine2.identity() },
                 .None => Affine2.identity(),
             }
+            let clip_ambig = outer_clips.any { oc => !oc.path.is_empty() && old_tree.dup_paths.contains(oc.path) }
             let parent_path = match ond.parent {
-                .Some(p) => if p < ri { old_tree.nodes[p].path.clone() } else { "" },
+                .Some(p) => if p < ri && !clip_ambig && !old_tree.dup_paths.contains(old_tree.nodes[p].path) {
+                    old_tree.nodes[p].path.clone()
+                } else { "" },
                 .None => "",
             }
             let (center, own) = old_snap[ri].center_and_own()
@@ -3106,7 +3159,7 @@ priv fn adopt_into_scene_motion(
             let nd = sm.tree.nodes[ni]
             if !nd.shown || nd.path.is_empty() { continue }
             let was_shown = if skipped_versions {
-                let lk = if sm.canvas_id.is_empty() { nd.path.clone() } else { "${sm.canvas_id}:${nd.path}" }
+                let lk = with_canvas_prefix(sm.tree.canvas_prefix, nd.path)
                 st_view.prev_shown.contains(lk) || st_view.prev_shown.contains(nd.path)
             } else {
                 match old_tree.by_path.get_cloned(nd.path) {
@@ -3220,7 +3273,7 @@ priv fn get_or_adopt_scene_motion(
             if sm.enters.len() >= MAX_ACTIVE_ENTERS || enter_stop_budget == 0 { break }
             if !nd.shown || nd.path.is_empty() { continue }
             let .Some(en_run) = nd.enter else { continue }
-            let lk = if canvas_id.is_empty() { nd.path.clone() } else { "${canvas_id}:${nd.path}" }
+            let lk = with_canvas_prefix(sm.tree.canvas_prefix, nd.path)
             let was = st.prev_shown.contains(lk) || st.prev_shown.contains(nd.path)
             if !was {
                 let began = st.shown.get_cloned(lk) ?? st.shown.get_cloned(nd.path) ?? at_ns
@@ -3483,8 +3536,8 @@ priv fn evaluate_compiled_tree(
         if nd.run_end > nd.run_start {
             let shown_ns = if still {
                 at_ns
-            } else if !tree.canvas_id.is_empty() {
-                let lk = "${tree.canvas_id}:${nd.path}"
+            } else if !tree.canvas_prefix.is_empty() {
+                let lk = "${tree.canvas_prefix}${nd.path}"
                 shown_map.get_cloned(lk) ?? shown_map.get_cloned(nd.path) ?? at_ns
             } else {
                 shown_map.get_cloned(nd.path) ?? at_ns
@@ -3625,7 +3678,11 @@ priv fn evaluate_compiled_tree(
         for ex in old_exits {
             let elapsed = std.num.max(0i64, at_ns.saturating_sub(ex.began_ns))
             if ex.anim.is_finished(elapsed) { continue }
-            let (pw, parent_live) = if !ex.parent_path.is_empty() {
+            let anc_ambig = !tree.dup_paths.is_empty() && (
+                tree.dup_paths.contains(ex.parent_path) ||
+                (ex.outer_clips.any { oc => !oc.path.is_empty() && tree.dup_paths.contains(oc.path) })
+            )
+            let (pw, parent_live) = if !ex.parent_path.is_empty() && !anc_ambig {
                 match tree.by_path.get_cloned(ex.parent_path) {
                     .Some(pi) => if pi < n && eff_shown[pi] { (out_world[pi], true) } else { (ex.outer, false) },
                     .None => (ex.outer, false),
