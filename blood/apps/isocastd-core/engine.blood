@@ -523,9 +523,12 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
     let targets: Vec<compositor.OutputSpec> = []
     for enc in mut encs { targets.push(target(mut enc)?) }
     let warnings = RenderWarnings {}
+    let init_variants = cap_warmup_variants(setup_variant_mask(setup), MAX_WARMUP_EXTRA_VARIANTS)
     let blank = compositor.Scene.new(setup.canvas.width, setup.canvas.height, 1)
     blank.layers.push(compositor.Layer.solid(1, compositor.Rgba.black(), compositor.Rect.full(setup.canvas.width, setup.canvas.height), 1))
+    append_warmup_variants(mut blank, init_variants, false)
     let _ = render(b, mut warnings, mut gpu, caps, blank, targets, mut encs, step, true, 0)?
+    let warmed_variants = if !targets.is_empty() { init_variants } else { 0u32 }
     drain_video(b, mut route, mut encs, true)?
     returns(b, mut route)
     Host.span(3, warm)
@@ -566,6 +569,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
     let off = offscreen_pool_new(ENGINE_OFFSCREEN_BASE, ENGINE_MAX_MASK_BANKS, ENGINE_MAX_OFFSCREEN_BYTES)
     defer release_offscreen_pool(mut off, mut gpu)
     let lcache = LayoutCache {}
+    defer release_anim_pins(mut lcache.anim)
     if full_mode { sync_transition_media(mut trans, b, setup, cfg, true) }
     let monitor_open = [false; 6]
     let monitor_spec = [Monitor {}; 6]
@@ -682,16 +686,27 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                     }
                     reconcile_audio(mut ports, next_ports)
                 } else { close_external(mut external) }
-                let sources_changed = isocast.proto.get(next.raw, "sources") != isocast.proto.get(setup.raw, "sources")
+                let sources_changed = !isocast.proto.json_equal(isocast.proto.get(next.raw, "sources"), isocast.proto.get(setup.raw, "sources"))
                 let inputs_changed = media_inputs(setup) != media_inputs(next)
-                let routes_changed = isocast.proto.get(isocast.proto.get(next.raw, "recording"), "program") !=
-                    isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "program") ||
-                    isocast.proto.get(isocast.proto.get(next.raw, "recording"), "iso") !=
-                    isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "iso")
-                let scenes_changed = isocast.proto.get(next.raw, "scenes") != isocast.proto.get(setup.raw, "scenes") ||
-                    isocast.proto.get(next.raw, "cover") != isocast.proto.get(setup.raw, "cover") ||
-                    isocast.proto.get(next.raw, "vertical") != isocast.proto.get(setup.raw, "vertical") ||
-                    isocast.proto.get(next.raw, "canvases") != isocast.proto.get(setup.raw, "canvases")
+                let routes_changed = !isocast.proto.json_equal(isocast.proto.get(isocast.proto.get(next.raw, "recording"), "program"),
+                    isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "program")) ||
+                    !isocast.proto.json_equal(isocast.proto.get(isocast.proto.get(next.raw, "recording"), "iso"),
+                    isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "iso"))
+                let scenes_changed = !isocast.proto.json_equal(isocast.proto.get(next.raw, "scenes"), isocast.proto.get(setup.raw, "scenes")) ||
+                    !isocast.proto.json_equal(isocast.proto.get(next.raw, "cover"), isocast.proto.get(setup.raw, "cover")) ||
+                    !isocast.proto.json_equal(isocast.proto.get(next.raw, "vertical"), isocast.proto.get(setup.raw, "vertical")) ||
+                    !isocast.proto.json_equal(isocast.proto.get(next.raw, "canvases"), isocast.proto.get(setup.raw, "canvases"))
+                let next_hidden = setup_hidden_apps(next, update.hidden)
+                let hidden_changed = next_hidden != setup_hidden_apps(setup, live_hidden)
+                let roots_changed = d.roots_rev != previous.roots_rev && previous.roots_rev != std.u64.MAX
+                enforce_window_hidden(mut feeds, next_hidden, cfg.os)
+                if roots_changed || hidden_changed {
+                    anim_revoke_exit_ghosts(mut lcache.anim, d.version, roots_changed)
+                }
+                if full_mode && !d.covered && d.epoch == previous.epoch {
+                    let live_now: Vec<LivePicture> = if !hidden_changed { pictures(feeds, d.epoch) } else { [] }
+                    anim_pin_exit_candidates(mut lcache.anim, setup, next, d, due_to_ns(due), clips.view_of(), live_now.view_of(), !roots_changed)
+                }
                 let clips_changed = if inputs_changed || sources_changed || routes_changed || sides != next_sides {
                     reconcile_clips_with(mut clips, next, cfg, mut images, next_sides)
                 } else {
@@ -709,7 +724,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                 let vst2_changed = update.vst2_filters != vst2_filters
                 let refresh = sources_changed || inputs_changed || clips_changed || vst2_changed || !retained.is_empty() || d.wasm != previous.wasm || sound_graph_gen(next) != mix.graph_gen
                 let old_priv = if slot != 0 { snapshot_private_voices(mix, previous) } else { [] }
-                if refresh || filtered != mix.filtered || isocast.proto.get(next.raw, "audio") != isocast.proto.get(setup.raw, "audio") {
+                if refresh || filtered != mix.filtered || !isocast.proto.json_equal(isocast.proto.get(next.raw, "audio"), isocast.proto.get(setup.raw, "audio")) {
                     old_sigs = [(v.name.clone(), v.source_sig.clone()) for v in mix.voices]
                     let latched = if refresh { snapshot_vst_latches(mix, air, clean, local, voices, d.epoch != previous.epoch) } else { [] }
                     if live_remix_with(mut local, mut mix, mut air, mut clean, mut voices, next, clips, cfg.log, update.vst2_filters) {
@@ -1316,6 +1331,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             sync_texts(mut text_bank, b, setup, d, cfg, false)
         }
         scene_motion_with_data(mut motion, mut setup, d, due, text_values, text_bank.file_texts, text_file_ver)
+        anim_sync_tick(mut lcache.anim, motion, setup, d, trans, due, full_mode)
         advance_clips(mut clips, slot.to_u64(), fps, d.epoch, pts, duration, setup, d, clip_outgoing_scene(trans, d, due), mut images)
         sync_late_clips(mut clips, fps, mut local, mut mix, mut air, mut clean, mut voices, mut pub_feed, mut iso_feed)
         reconcile_clip_anchors(mut clip_anchors, clips, setup, fps)
@@ -1345,8 +1361,18 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             domain: .Live,
             pre_solved: false,
             sized_top: full_mode,
+            anim_still: !full_mode,
+            anim_now_ns: due_to_ns(due),
+            active_looks: motion_active_looks(motion, d, due),
         }
         offscreen_begin_tick(mut off, mut gpu, d.epoch, d.covered)
+        if full_mode && (start || (!active && (setup_applied || warmed_variants == 0u32))) {
+            let want_v = cap_warmup_variants(setup_variant_mask(setup), MAX_WARMUP_EXTRA_VARIANTS)
+            let need_v = want_v & (warmed_variants ^ 0x3fffu32)
+            if need_v != 0u32 && warm_gpu_variants(mut gpu, caps, mut off, need_v, d.epoch) {
+                warmed_variants |= need_v
+            }
+        }
         // Priority order: program -> extra-canvas recordings/streams -> virtual camera
         // -> monitors -> source ISOs -> shared preview/multiview feeds -> snapshots.
         let scene = program_frame(mut gpu, caps, b, mut blend, mut trans, mut off, mut lcache, live_lctx, draw_setup, d, due, index, pslot,
@@ -1392,6 +1418,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             let transitioning = program_transition_active(trans, motion, d, due)
             draw_snapshot(mut tap, mut gpu, caps, mut off, mut lcache, r, full_mode, draw_setup, d, index, pslot, due, scene, live, clips, pic_bank, text_bank, cfg, feeds, external, mut screen, !cfg.screen_script.is_empty(), transitioning)
         }
+        if !d.covered { anim_prune_pins(mut lcache.anim, d.version, d.epoch) }
         if route.disk && !source_failed && (view_ids.any { id => !views[id].stream }) { iso_frames += 1 }
         if d.epoch != previous.epoch {
             // Private source ISOs bypass Cover. Shared frames count only

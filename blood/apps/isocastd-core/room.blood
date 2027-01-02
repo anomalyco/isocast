@@ -4,20 +4,33 @@ priv struct Reader {
     client: u64, id: std.json.Value, query: chat.Query, until: u64, latest: bool, remote: bool, owner: str,
 }
 
+@derive(std.Eq)
+priv struct ChatTarget { site: str, channel: str, eventsub: bool = false }
+
+priv struct ChatOverlay {
+    id: str, slot: u64 = 0, style: ChatStyle = ChatStyle {},
+    targets: Vec<ChatTarget> = [], invalid: str = "",
+    screen: chat.Hub = chat.Hub.new(200), paint: u64 = 0, paint_floor: u64 = 0,
+}
+
 priv struct ChatLink {
     site: str = "twitch", channel: str = "", overlay: bool = false, eventsub: bool = false,
     rest: bool = false, cursor: Option<str> = .None, next_poll: u64 = 0,
-    gap_by: u64 = 0, backoff: u64 = 1000, retry: u64 = 0, active: u64 = 0,
-    state: str = "idle", joined: bool = false, changed: bool = false, notice: str = "",
+    gap_by: u64 = 0, gap_seq: u64 = 0, reading_seq: u64 = 0, backoff: u64 = 1000, retry: u64 = 0, active: u64 = 0,
+    state: str = "idle", joined: bool = false, changed: bool = false,
+    auth_wait: bool = false, notice: str = "",
     messages: u64 = 0, second: u64 = 0, rate: u64 = 0,
 }
 
 priv struct Room {
-    // The overlay never reads the private feed, even for the same login.
-    links: Vec<ChatLink> = [], serial: u64 = 0, activity: u64 = 0, more: bool = false,
+    // Overlays never read the private feed unless a source explicitly sets merged: true
+    // (which still opens separate overlay links) or a caller explicitly pins one message.
+    links: Vec<ChatLink> = [], overlays: Vec<ChatOverlay> = [],
+    slot_floor: [u64; 8] = [0; 8], slot_clear: [u64; 8] = [0; 8],
+    pinned: Option<chat.Message> = .None, yt_refresh: bool = false,
+    serial: u64 = 0, cov_seq: u64 = 0, activity: u64 = 0, more: bool = false,
     log: ChatLog = ChatLog {}, waiters: Vec<Reader> = [], last_emit: u64 = 0, shown: u64 = 0,
-    source: str = "", channel: str = "", style: ChatStyle = ChatStyle {},
-    screen: chat.Hub = chat.Hub.new(200), paint: u64 = 0, paint_floor: u64 = 0,
+    source: str = "", channel: str = "", paint: u64 = 0,
 }
 
 priv fn twitch_login(raw: str) -> str {
@@ -36,19 +49,80 @@ priv fn twitch_login(raw: str) -> str {
     name[start..end].clone()
 }
 
-priv fn link_config(value: std.json.Value, overlay: bool) -> ChatLink {
-    let site = isocast.proto.text(value, "site", "twitch")
+priv fn chat_site_of(value: std.json.Value) -> str {
+    let s = isocast.proto.text(value, "site", "")
+    if !s.is_empty() { s } else { isocast.proto.text(value, "service", "twitch") }
+}
+
+priv fn parse_chat_target(value: std.json.Value) -> Option<ChatTarget> {
+    let site = chat_site_of(value)
     let name = isocast.proto.text(value, "channel", "")
-    let channel = if site == "twitch" { twitch_login(name) } else { name.trim() }
+    let channel = match site {
+        "twitch" => twitch_login(name),
+        "kick" => chat.kick.normalize_channel(name),
+        "youtube" => name.trim().clone(),
+        _ => "",
+    }
     let eventsub = site == "twitch" && isocast.proto.text(value, "transport", "") == "eventsub"
-    if channel.is_empty() || channel.len() > 800 || !(site is "twitch" | "kick" | "youtube") {
+    if channel.is_empty() || channel.len() > 800 || !(site is "twitch" | "kick" | "youtube") { return .None }
+    .Some(ChatTarget { site, channel, eventsub })
+}
+
+priv fn link_config(value: std.json.Value, overlay: bool) -> ChatLink {
+    let .Some(t) = parse_chat_target(value) else {
         return ChatLink { site: "unknown", overlay, state: "failed", changed: true, notice: "Invalid chat channel" }
     }
-    ChatLink { site, channel, overlay, eventsub, changed: true }
+    ChatLink { site: t.site, channel: t.channel, overlay, eventsub: t.eventsub, changed: true }
 }
 
 priv fn same_link(a: ChatLink, b: ChatLink) -> bool {
     a.site == b.site && a.channel == b.channel && a.eventsub == b.eventsub && a.overlay == b.overlay
+}
+
+priv fn push_target(mut out: Vec<ChatTarget>, t: ChatTarget) {
+    if out.len() >= 8 { return }
+    if !(out.any { o => o == t }) { out.push(t.clone()) }
+}
+
+priv fn overlay_targets(row: std.json.Value, feed_channels: [std.json.Value]) -> (Vec<ChatTarget>, str) {
+    let out: Vec<ChatTarget> = []
+    if isocast.proto.flag(row, "pinned", false) { return (out, "") }
+    let merged = isocast.proto.flag(row, "merged", false)
+    let listed = isocast.proto.items(isocast.proto.get(row, "channels"))
+    let bad = false
+    if !listed.is_empty() {
+        for item in listed {
+            if parse_chat_target(item) is .Some(t) { push_target(mut out, t) } else { bad = true }
+        }
+    } else {
+        let raw = isocast.proto.text(row, "channel", "").trim().clone()
+        if !raw.is_empty() {
+            if parse_chat_target(row) is .Some(t) { push_target(mut out, t) } else { bad = true }
+        }
+    }
+    if merged {
+        for item in feed_channels {
+            if parse_chat_target(item) is .Some(t) { push_target(mut out, t) }
+        }
+    }
+    let invalid = if out.is_empty() && !merged {
+        if bad { "Invalid chat channel" } else { "Choose a chat channel" }
+    } else { "" }
+    (out, invalid)
+}
+
+priv fn bump_overlay(mut room: Room, i: u64, urgent: bool) {
+    room.paint += 1
+    room.overlays[i].paint = room.paint
+    if urgent {
+        room.overlays[i].paint_floor = room.paint
+        let slot = room.overlays[i].slot
+        if slot < MAX_CHAT_SOURCES { room.slot_floor[slot] = room.paint }
+    }
+}
+
+priv fn bump_all_overlays(mut room: Room, urgent: bool) {
+    for i in 0..room.overlays.len() { bump_overlay(mut room, i, urgent) }
 }
 
 priv fn room_config(mut s: Server) needs { Host } {
@@ -59,51 +133,201 @@ priv fn room_config(mut s: Server) needs { Host } {
         s.room.shown = s.room.log.next
     }
     let old = std.mem.take(mut s.room.links)
-    // Source edits are pinned through a take. Private feed edits apply now.
-    if !s.room.source.is_empty() && s.ctl.session.is_some() {
-        s.room.links.push(old.try_remove(0) ?? return)
-    } else {
-        let source = ""
-        for row in isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "sources")) {
-            if isocast.proto.text(row, "kind", "") != "chat" { continue }
-            source = isocast.proto.text(row, "id", "")
-            let link = link_config(row, true)
-            let style = chat_style(row)
-            if !old.is_empty() && same_link(link, old[0]) && s.room.source == source {
-                link = old.try_remove(0) ?? return
-                if s.room.style != style { s.room.paint += 1; s.room.paint_floor = s.room.paint }
-            } else {
-                s.room.screen = chat.Hub.new(200)
-                s.room.paint += 1
-                s.room.paint_floor = s.room.paint
-            }
-            s.room.style = style
-            s.room.channel = link.channel.clone()
-            s.room.links.push(link)
-            break
-        }
-        if source.is_empty() && !s.room.source.is_empty() {
-            s.room.screen = chat.Hub.new(200)
-            s.room.paint += 1
-            s.room.paint_floor = s.room.paint
-            s.room.channel = ""
-        }
-        s.room.source = source
-    }
     let channels = isocast.proto.items(isocast.proto.get(isocast.proto.get(s.ctl.setup.raw, "chat"), "channels"))
+    // Source edits are pinned through a take. Private feed edits apply now.
+    if !s.room.overlays.is_empty() && s.ctl.session.is_some() {
+        let i = 0u64
+        while i < old.len() {
+            if old[i].overlay {
+                if old.try_remove(i) is .Some(link) { s.room.links.push(link) }
+            } else { i += 1 }
+        }
+    } else {
+        let prev = std.mem.take(mut s.room.overlays)
+        let taken = [false; 8]
+        let rows: Vec<std.json.Value> = []
+        for row in isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "sources")) {
+            if isocast.proto.text(row, "kind", "") == "chat" && rows.len() < MAX_CHAT_SOURCES {
+                rows.push(row.clone())
+            }
+        }
+        // Reserve slots of surviving overlays first so their GPU banks stay put.
+        for row in rows {
+            let id = isocast.proto.text(row, "id", "")
+            if (prev.find_index { o => o.id == id }) is .Some(k) && prev[k].slot < MAX_CHAT_SOURCES {
+                taken[prev[k].slot] = true
+            }
+        }
+        for row in rows {
+            let id = isocast.proto.text(row, "id", "")
+            let (targets, invalid) = overlay_targets(row, channels.view_of())
+            let style = chat_style(row, targets.len())
+            if (prev.find_index { o => o.id == id }) is .Some(k) {
+                let ov = prev.try_remove(k) ?? continue
+                let same_targets = ov.targets == targets && ov.invalid == invalid
+                let same_style = ov.style == style
+                if !same_targets { ov.screen = chat.Hub.new(200) }
+                ov.targets = targets
+                ov.invalid = invalid
+                ov.style = style
+                if !same_targets || !same_style {
+                    s.room.paint += 1
+                    ov.paint = s.room.paint
+                    ov.paint_floor = s.room.paint
+                    s.room.slot_floor[ov.slot] = s.room.paint
+                }
+                s.room.overlays.push(ov)
+            } else {
+                let slot = 0u64
+                while slot < MAX_CHAT_SOURCES && taken[slot] { slot += 1 }
+                if slot >= MAX_CHAT_SOURCES { continue }
+                taken[slot] = true
+                s.room.paint += 1
+                s.room.slot_floor[slot] = s.room.paint
+                s.room.overlays.push(ChatOverlay {
+                    id, slot, style, targets, invalid,
+                    paint: s.room.paint, paint_floor: s.room.paint,
+                })
+            }
+        }
+        for gone in prev {
+            if gone.slot < MAX_CHAT_SOURCES && !taken[gone.slot] {
+                s.room.paint += 1
+                s.room.slot_floor[gone.slot] = s.room.paint
+                s.room.slot_clear[gone.slot] = s.room.paint
+            }
+        }
+        // Deduplicate overlay sockets across all chat sources (up to 8).
+        let ov_count = 0u64
+        for ov in s.room.overlays {
+            for t in ov.targets {
+                if ov_count >= 8 { break }
+                let link = ChatLink { site: t.site.clone(), channel: t.channel.clone(), overlay: true, eventsub: t.eventsub, changed: true }
+                if s.room.links.any({ other => same_link(link, other) }) { continue }
+                if (old.find_index { other => same_link(link, other) }) is .Some(i) {
+                    if old.try_remove(i) is .Some(kept) { link = kept }
+                }
+                s.room.links.push(link)
+                ov_count += 1
+            }
+        }
+        if s.room.overlays.is_empty() {
+            s.room.source = ""
+            s.room.channel = ""
+        } else {
+            s.room.source = s.room.overlays[0].id.clone()
+            s.room.channel = if s.room.overlays[0].targets.is_empty() { "" } else { s.room.overlays[0].targets[0].channel.clone() }
+        }
+    }
     let count = 0u64
     for row in channels {
         if count == 8 { break }
         let link = link_config(row, false)
         if s.room.links.any({ other => same_link(link, other) }) { continue }
         if (old.find_index { other => same_link(link, other) && other.state != "failed" }) is .Some(i) {
-            link = old.try_remove(i) ?? return
+            if old.try_remove(i) is .Some(kept) { link = kept }
         }
         s.room.links.push(link)
         count += 1
     }
     for link in mut old {
-        if !link.overlay && (link.state == "reading" || link.gap_by != 0) { chat_gap(mut s.room, mut link, now) }
+        if !link.overlay && (link.state == "reading" || link.gap_by != 0) {
+            chat_gap(mut s.room, mut link, now)
+        } else if link.overlay && (link.state == "reading" || link.gap_by != 0) {
+            // Clear any remaining overlay still referencing the dropped link;
+            // enforce_pin_coverage below drops the pin if no monitored link remains.
+            if !channel_monitored(s.room, link.site, link.channel, now) {
+                chat_gap(mut s.room, mut link, now)
+            }
+        }
+    }
+    enforce_pin_coverage(mut s.room, now)
+}
+
+priv fn chat_pinned_notes(room: Room, doc: std.json.Value, mut notes: Vec<std.json.Value>) {
+    if room.overlays.is_empty() { return }
+    let channels = isocast.proto.items(isocast.proto.get(isocast.proto.get(doc, "chat"), "channels"))
+    for row in isocast.proto.items(isocast.proto.get(doc, "sources")) {
+        if isocast.proto.text(row, "kind", "") != "chat" { continue }
+        let id = isocast.proto.text(row, "id", "")
+        if (room.overlays.find_index { o => o.id == id }) is .Some(i) {
+            let (next, _) = overlay_targets(row, channels.view_of())
+            if next != room.overlays[i].targets {
+                notes.push(isocast.proto.string("The chat channel is pinned until recording stops."))
+                return
+            }
+        }
+    }
+}
+
+priv fn channel_monitored(room: Room, site: str, channel: str, now: u64) -> bool {
+    room.links.any { l =>
+        l.site == site && l.channel == channel && l.joined &&
+            (l.state == "reading" ||
+             ((l.state == "retrying" || l.state == "connecting") && l.gap_by != 0 && now < l.gap_by))
+    }
+}
+
+// True when another link stayed continuously reading on the same channel from
+// before this link's outage started through now.
+priv fn other_link_covered(room: Room, link: ChatLink) -> bool {
+    room.links.any { l =>
+        l.site == link.site && l.channel == link.channel && !same_link(l, link) &&
+            l.joined && l.state == "reading" &&
+            (link.gap_seq == 0 || l.reading_seq < link.gap_seq)
+    }
+}
+
+priv fn enforce_pin_coverage(mut room: Room, now: u64) {
+    let .Some(pm) = room.pinned else { return }
+    if !channel_monitored(room, pm.site.label(), pm.channel, now) {
+        let _ = unpin_chat(mut room, now)
+    }
+}
+
+// Cancel in-flight YouTube polls and gap/clear buffered YouTube messages and
+// pins when signing out. Clearing link.active fences off any late worker reply
+// and causes room_step to cancel the pipe slot.
+priv fn revoke_youtube_chat(mut room: Room, now: u64, has_api_key: bool) {
+    room.yt_refresh = false
+    for i in 0..room.links.len() {
+        if room.links[i].site != "youtube" { continue }
+        let link = std.mem.replace(mut room.links[i], ChatLink {})
+        link.active = 0
+        if link.joined || link.gap_by != 0 { chat_gap(mut room, mut link, now) }
+        link.joined = false
+        link.reading_seq = 0
+        link.cursor = .None
+        link.next_poll = 0
+        link.retry = 0
+        link.backoff = 1000
+        link.changed = true
+        if has_api_key {
+            link.state = "idle"
+            link.auth_wait = false
+            link.notice = ""
+        } else {
+            link.state = "failed"
+            link.auth_wait = true
+            link.notice = "Sign in to YouTube to read live chat"
+        }
+        room.links[i] = link
+    }
+    if room.pinned is .Some(pm) && pm.site == .YouTube { let _ = unpin_chat(mut room, now) }
+    enforce_pin_coverage(mut room, now)
+}
+
+priv fn wake_youtube_chat(mut room: Room) {
+    for link in mut room.links {
+        if link.site == "youtube" && link.auth_wait {
+            link.state = "idle"
+            link.auth_wait = false
+            link.notice = ""
+            link.retry = 0
+            link.next_poll = 0
+            link.backoff = 1000
+            link.changed = true
+        }
     }
 }
 
@@ -111,10 +335,14 @@ priv fn sites(room: Room) -> std.json.Value {
     let rows: Vec<std.json.Value> = []
     for link in room.links {
         if link.overlay { continue }
-        let state = if link.state == "failed" { "retrying" } else { link.state.clone() }
         let error = if link.notice.is_empty() { std.json.Value.Null } else { isocast.proto.string(link.notice) }
-        rows.push(isocast.proto.object([("site", isocast.proto.string(link.site)), ("channel", isocast.proto.string(link.channel)),
-            ("messages_per_second", isocast.proto.value(link.rate)), ("state", isocast.proto.string(state)), ("last_error", error)]))
+        rows.push(isocast.proto.object([
+            ("site", isocast.proto.string(link.site)),
+            ("channel", isocast.proto.string(link.channel)),
+            ("messages_per_second", isocast.proto.value(link.rate)),
+            ("state", isocast.proto.string(link.state)),
+            ("last_error", error),
+        ]))
     }
     isocast.proto.array(rows)
 }
@@ -133,29 +361,131 @@ test "Twitch login accepts profile URLs but never arbitrary IRC arguments" {
     assert twitch_login("a,b").is_empty() && twitch_login("a\r\nJOIN #b").is_empty()
 }
 
-priv fn source_state(room: Room) -> std.json.Value {
-    let link = room.links[0]
-    let state = if link.state == "failed" { "failed" } else if link.joined { "running" } else { "opening" }
-    isocast.proto.object([("source", isocast.proto.string(room.source)), ("state", isocast.proto.string(state)),
-        ("received_fps", isocast.proto.value(0u64)), ("warning", isocast.proto.string(link.notice)),
-        ("detail", isocast.proto.string(if state == "opening" { "Waiting for ${site_label(link.site)} to confirm the channel" } else { "" })),
-        ("error", isocast.proto.string(if state == "failed" { "Channel ${room.channel} did not join" } else { "" }))])
+priv fn overlay_state(room: Room, ov: ChatOverlay) -> std.json.Value {
+    if ov.style.pinned_only {
+        return isocast.proto.object([
+            ("source", isocast.proto.string(ov.id)), ("state", isocast.proto.string("running")),
+            ("received_fps", isocast.proto.value(0u64)), ("warning", isocast.proto.string("")),
+            ("detail", isocast.proto.string("")), ("error", isocast.proto.string("")), ("code", isocast.proto.string("")),
+        ])
+    }
+    if !ov.invalid.is_empty() {
+        return isocast.proto.object([
+            ("source", isocast.proto.string(ov.id)), ("state", isocast.proto.string("failed")),
+            ("received_fps", isocast.proto.value(0u64)), ("warning", isocast.proto.string(ov.invalid)),
+            ("detail", isocast.proto.string("")), ("error", isocast.proto.string(ov.invalid)), ("code", isocast.proto.string("chat_failed")),
+        ])
+    }
+    if ov.targets.is_empty() {
+        return isocast.proto.object([
+            ("source", isocast.proto.string(ov.id)), ("state", isocast.proto.string("running")),
+            ("received_fps", isocast.proto.value(0u64)),
+            ("warning", isocast.proto.string("Add a chat channel to show messages")),
+            ("detail", isocast.proto.string("")), ("error", isocast.proto.string("")), ("code", isocast.proto.string("chat_warning")),
+        ])
+    }
+    let any_joined = false
+    let all_failed = true
+    let warning = ""
+    let first_site = ov.targets[0].site.clone()
+    let first_chan = ov.targets[0].channel.clone()
+    for t in ov.targets {
+        if (room.links.find_index { l => l.overlay && l.site == t.site && l.channel == t.channel && l.eventsub == t.eventsub }) is .Some(i) {
+            let l = room.links[i]
+            if l.joined { any_joined = true }
+            if l.state != "failed" { all_failed = false }
+            if warning.is_empty() && !l.notice.is_empty() { warning = l.notice.clone() }
+        }
+    }
+    let state = if any_joined { "running" } else if all_failed { "failed" } else { "opening" }
+    isocast.proto.object([
+        ("source", isocast.proto.string(ov.id)), ("state", isocast.proto.string(state)),
+        ("received_fps", isocast.proto.value(0u64)), ("warning", isocast.proto.string(warning)),
+        ("detail", isocast.proto.string(if state == "opening" { "Waiting for ${site_label(first_site)} to confirm the channel" } else { "" })),
+        ("error", isocast.proto.string(if state == "failed" { "Channel $first_chan did not join" } else { "" })),
+        ("code", isocast.proto.string(if state == "failed" { "chat_failed" } else if !warning.is_empty() { "chat_warning" } else { "" })),
+    ])
+}
+
+priv fn source_states(room: Room) -> Vec<std.json.Value> {
+    [overlay_state(room, ov) for ov in room.overlays]
 }
 
 priv fn room_status(s: Server, value: std.json.Value) -> std.json.Value {
-    if s.room.links.is_empty() { return value.clone() }
+    if s.room.links.is_empty() && s.room.overlays.is_empty() { return value.clone() }
     let patch = isocast.proto.object([])
     if s.room.links.any({ link => !link.overlay }) {
         let (entries, bytes) = s.room.log.hub.usage()
-        let status = isocast.proto.object([("sites", sites(s.room)), ("entries", isocast.proto.value(entries)),
-            ("bytes", isocast.proto.value(bytes)), ("waiting", isocast.proto.value(s.room.waiters.len()))])
+        let status = isocast.proto.object([
+            ("sites", sites(s.room)), ("entries", isocast.proto.value(entries)),
+            ("bytes", isocast.proto.value(bytes)), ("waiting", isocast.proto.value(s.room.waiters.len())),
+        ])
         patch = isocast.proto.object([("chat", status)])
     }
-    if !s.room.source.is_empty() {
-        let engine = isocast.proto.object([("sources", isocast.proto.array([source_state(s.room)]))])
+    if !s.room.overlays.is_empty() {
+        let engine = isocast.proto.object([("sources", isocast.proto.array(source_states(s.room)))])
         patch = isocast.proto.merge_patch(patch, isocast.proto.object([("engine", engine)]))
     }
     isocast.proto.merge_patch(value, patch)
+}
+
+priv fn pinned_json(pin: Option<chat.Message>) -> std.json.Value {
+    let .Some(m) = pin else { return .Null }
+    let name = if m.author.display_name.is_empty() { m.author.login.clone() } else { m.author.display_name.clone() }
+    isocast.proto.object([
+        ("id", isocast.proto.string(m.id)),
+        ("site", isocast.proto.string(m.site.label())),
+        ("channel", isocast.proto.string(m.channel)),
+        ("author", isocast.proto.string(name)),
+        ("text", isocast.proto.string(m.text)),
+    ])
+}
+
+priv fn pin_chat(mut room: Room, message_id: str, site: Option<chat.Site>, channel: str, now: u64)
+    -> chat.Message fails { isocast.proto.RpcError } {
+    let found = room.log.hub.find(message_id, site, channel)
+    if found.is_none() {
+        for ov in room.overlays {
+            found = ov.screen.find(message_id, site, channel)
+            if found.is_some() { break }
+        }
+    }
+    let .Some(msg) = found else {
+        fail isocast.proto.invalid("message_id: message not found in recent chat")
+    }
+    if !channel_monitored(room, msg.site.label(), msg.channel, now) {
+        fail wrong_state("chat_pin: channel is no longer connected for moderation")
+    }
+    room.pinned = .Some(msg.clone())
+    record_chat(mut room.log, .Pin {
+        seq: 0, site: msg.site.clone(), channel: msg.channel.clone(), message_id: msg.id.clone(), ts_ms: now,
+    }, now, false)
+    bump_all_overlays(mut room, true)
+    msg
+}
+
+priv fn unpin_chat(mut room: Room, now: u64) -> bool {
+    let .Some(msg) = room.pinned.take() else { return false }
+    record_chat(mut room.log, .Unpin {
+        seq: 0, site: msg.site.clone(), channel: msg.channel.clone(), message_id: msg.id.clone(), ts_ms: now,
+    }, now, false)
+    bump_all_overlays(mut room, true)
+    true
+}
+
+priv fn moderate_pin(mut room: Room, event: chat.Event) {
+    let .Some(pm) = room.pinned else { return }
+    let drop = match event {
+        .Delete { site, channel, message_id, .. } =>
+            pm.site == site && pm.channel == channel && pm.id == message_id,
+        .Clear { site, channel, user_id, .. } =>
+            pm.site == site && pm.channel == channel && (user_id.is_none() || user_id is .Some(uid) && uid == pm.author.id),
+        _ => false,
+    }
+    if drop {
+        room.pinned = .None
+        bump_all_overlays(mut room, true)
+    }
 }
 
 priv fn page_json(room: Room, query: chat.Query, latest: bool) -> std.json.Value {
@@ -202,6 +532,8 @@ priv fn page_json(room: Room, query: chat.Query, latest: bool) -> std.json.Value
             let why = if user_id.is_some() { "user" } else if mark.gap { "gap" } else { "cleared" }
             row = isocast.proto.merge_patch(row, isocast.proto.object([("type", isocast.proto.string("removed")),
                 ("why", isocast.proto.string(why)), ("author", isocast.proto.value(user_id)), ("all", isocast.proto.value(user_id.is_none()))]))
+        } else if e is .Pin { .. } | .Unpin { .. } {
+            // chat.to_json already sets type, site, channel and message_id.
         } else { continue }
         row = isocast.proto.merge_patch(row, isocast.proto.object([("seq", isocast.proto.value(mark.cursor))]))
         // The RPC representation adds names, roles and timestamps. Reserve
@@ -215,9 +547,19 @@ priv fn page_json(room: Room, query: chat.Query, latest: bool) -> std.json.Value
         rows.push(row)
     }
     if latest { rows.reverse() }
-    isocast.proto.object([("entries", isocast.proto.array(rows)), ("note", isocast.proto.string(page.note)),
+    isocast.proto.object([
+        ("entries", isocast.proto.array(rows)), ("note", isocast.proto.string(page.note)),
         ("next", isocast.proto.value(next)), ("missed", isocast.proto.value(missed)),
-        ("sites", sites(room)), ("more", isocast.proto.value(page.has_more)), ("has_more", isocast.proto.value(page.has_more))])
+        ("sites", sites(room)), ("pinned", pinned_json(room.pinned)),
+        ("more", isocast.proto.value(page.has_more)), ("has_more", isocast.proto.value(page.has_more)),
+    ])
+}
+
+priv fn read_chat_for(mut s: Server, caller: isocast.proto.Caller, req: isocast.proto.Request) -> std.json.Value needs { Host } fails { isocast.proto.RpcError } {
+    let restricted = social_is_restricted(s, caller, req.client_id)
+    let page = read_chat(mut s.room, caller, req)?
+    if page.is_null() || !restricted { return page }
+    redact_shared_value(page)
 }
 
 priv fn read_chat(mut room: Room, caller: isocast.proto.Caller, req: isocast.proto.Request) -> std.json.Value needs { Host } fails { isocast.proto.RpcError } {
@@ -267,16 +609,73 @@ priv fn read_chat(mut room: Room, caller: isocast.proto.Caller, req: isocast.pro
 }
 
 priv fn insert_chat(mut room: Room, link: ChatLink, event: chat.Event, now: u64, gap: bool) {
-    if !link.overlay { record_chat(mut room.log, event, now, gap); return }
-    if event is .Chat(m) {
-        if m.text.trim().is_empty() { return }
-        if room.style.hide_commands && m.text.len() > 1 && m.text.byte(0) == '!' &&
-            std.text.is_alphanumeric(std.text.decode_char(m.text, 1).c) { return }
-    } else if !(event is .Delete { .. } | .Clear { .. }) { return }
     let removed = event is .Delete { .. } | .Clear { .. }
-    if room.screen.push(event).is_some() {
-        room.paint += 1
-        if removed { room.paint_floor = room.paint }
+    if removed {
+        if !gap && event is .Clear { .. } {
+            let clean = event.sanitized(0)
+            if clean is .Clear { site, channel, user_id, .. } {
+                let ids: Vec<str> = []
+                if room.pinned is .Some(pm) && pm.site == site && pm.channel == channel && !pm.id.is_empty() &&
+                    (user_id.is_none() || user_id is .Some(uid) && uid == pm.author.id) {
+                    ids.push(pm.id.clone())
+                }
+                room.log.hub.matching_clear_ids(site, channel, user_id, mut ids)
+                for i in 0..room.overlays.len() {
+                    if room.overlays[i].style.pinned_only { continue }
+                    if !(room.overlays[i].targets.any { t => t.site == link.site && t.channel == link.channel }) { continue }
+                    room.overlays[i].screen.matching_clear_ids(site, channel, user_id, mut ids)
+                }
+                for id in ids {
+                    room.log.hub.tombstone(site, id)
+                    for i in 0..room.overlays.len() {
+                        if room.overlays[i].style.pinned_only { continue }
+                        if !(room.overlays[i].targets.any { t => t.site == link.site && t.channel == link.channel }) { continue }
+                        room.overlays[i].screen.tombstone(site, id)
+                    }
+                }
+            }
+        }
+        if !gap || !other_link_covered(room, link) {
+            moderate_pin(mut room, event)
+        }
+        // Provider deletions and clears apply to every matching private and
+        // overlay hub regardless of which link or transport observed them, so
+        // a stalled peer cannot resurrect a deleted message via pin_chat or a
+        // delayed duplicate. Link-local disconnect gaps stay on their own side.
+        if !link.overlay {
+            record_chat(mut room.log, event, now, gap)
+        } else if !gap {
+            if room.log.hub.apply_removal(event) {
+                record_chat(mut room.log, event, now, false)
+            }
+        }
+        if link.overlay || !gap {
+            for i in 0..room.overlays.len() {
+                if room.overlays[i].style.pinned_only { continue }
+                let matches = if gap {
+                    room.overlays[i].targets.any { t => t.site == link.site && t.channel == link.channel && t.eventsub == link.eventsub }
+                } else {
+                    room.overlays[i].targets.any { t => t.site == link.site && t.channel == link.channel }
+                }
+                if !matches { continue }
+                if room.overlays[i].screen.push(event).is_some() {
+                    bump_overlay(mut room, i, true)
+                }
+            }
+        }
+        return
+    }
+    if !link.overlay { record_chat(mut room.log, event, now, gap); return }
+    let .Chat(m) = event else { return }
+    if m.text.trim().is_empty() { return }
+    for i in 0..room.overlays.len() {
+        if room.overlays[i].style.pinned_only { continue }
+        if !(room.overlays[i].targets.any { t => t.site == link.site && t.channel == link.channel && t.eventsub == link.eventsub }) { continue }
+        if room.overlays[i].style.hide_commands && m.text.len() > 1 && m.text.byte(0) == '!' &&
+            std.text.is_alphanumeric(std.text.decode_char(m.text, 1).c) { continue }
+        if room.overlays[i].screen.push(event).is_some() {
+            bump_overlay(mut room, i, false)
+        }
     }
 }
 
@@ -285,6 +684,7 @@ priv fn chat_gap(mut room: Room, mut link: ChatLink, now: u64) {
     let clear = chat.Event.Clear { seq: 0, site, channel: link.channel.clone(), user_id: .None, ts_ms: now }
     insert_chat(mut room, link, clear, now, true)
     link.gap_by = 0
+    link.gap_seq = 0
 }
 
 priv fn chat_endpoint(room: ChatLink, cfg: Settings) -> str {
@@ -302,8 +702,24 @@ priv fn chat_endpoint(room: ChatLink, cfg: Settings) -> str {
     }
 }
 
-priv fn room_lost(mut link: ChatLink, now: u64, jitter: u64) {
-    if link.state == "reading" && link.gap_by == 0 { link.gap_by = now+30000 }
+priv fn kick_lookup_base(cfg: Settings, override: str) -> str {
+    if !override.is_empty() {
+        let t = web_target(override) ?? return ""
+        if t.local && !t.websocket && t.port != 0 { return override.clone() }
+        return ""
+    }
+    // Never touch the public internet when Kick chat is pointed at a loopback test server.
+    if !cfg.kick.is_empty() { return "" }
+    "https://kick.com"
+}
+
+priv fn room_lost(mut link: ChatLink, mut cov_seq: u64, now: u64, jitter: u64) {
+    if link.state == "reading" && link.gap_by == 0 {
+        link.gap_by = now+30000
+        cov_seq += 1
+        link.gap_seq = cov_seq
+    }
+    link.reading_seq = 0
     link.state = "retrying"
     link.notice = if link.rest { "Check YouTube Live Chat access and the live chat ID" }
         else { "${site_label(link.site)} connection interrupted" }
@@ -319,10 +735,16 @@ priv fn room_lost(mut link: ChatLink, now: u64, jitter: u64) {
 priv fn room_update(mut room: Room, mut link: ChatLink, item: FeedItem, now: u64, jitter: u64) {
     match item {
         .Joined => {
+            let was_reading = link.joined && link.state == "reading"
             if link.gap_by != 0 { chat_gap(mut room, mut link, now) }
             link.joined = true
             link.state = "reading"
+            if !was_reading {
+                room.cov_seq += 1
+                link.reading_seq = room.cov_seq
+            }
             link.notice = ""
+            link.auth_wait = false
             link.backoff = 1000
             link.changed = true
         },
@@ -335,17 +757,32 @@ priv fn room_update(mut room: Room, mut link: ChatLink, item: FeedItem, now: u64
             link.next_poll = now+interval
             link.active = 0
         },
-        .Lost => room_lost(mut link, now, jitter),
+        .Lost => room_lost(mut link, mut room.cov_seq, now, jitter),
         .Unconfirmed => {
             if !link.joined && link.overlay {
                 link.state = "failed"
                 link.notice = "${site_label(link.site)} chat did not confirm the channel"
                 link.changed = true
                 link.active = 0
-            } else { room_lost(mut link, now, jitter) }
+            } else { room_lost(mut link, mut room.cov_seq, now, jitter) }
+        },
+        .AuthExpired => {
+            if link.joined || link.gap_by != 0 { chat_gap(mut room, mut link, now) }
+            link.joined = false
+            link.reading_seq = 0
+            link.cursor = .None
+            link.state = "failed"
+            link.auth_wait = true
+            link.notice = "Sign in to YouTube to read live chat"
+            link.changed = true
+            link.active = 0
+            if link.site == "youtube" { room.yt_refresh = true }
         },
         .Denied(reason) => {
-            if link.joined { chat_gap(mut room, mut link, now) }
+            if link.joined || link.gap_by != 0 { chat_gap(mut room, mut link, now) }
+            link.joined = false
+            link.reading_seq = 0
+            link.cursor = .None
             link.state = "failed"
             link.notice = reason.clone()
             link.changed = true
@@ -354,50 +791,75 @@ priv fn room_update(mut room: Room, mut link: ChatLink, item: FeedItem, now: u64
     }
 }
 
-priv fn dial_chat(mut link: ChatLink, cfg: Settings, bus: Outbound, mut serial: u64, now: u64) {
-    if link.state == "failed" || link.active != 0 || now < link.retry || now < link.next_poll { return }
+priv struct ChatDialAuth {
+    yt_bearer: secrets.Secret = secrets.Secret.new([]),
+    yt_key: secrets.Secret = secrets.Secret.new([]),
+    kick_api: str = "",
+}
+
+priv fn dial_chat(mut link: ChatLink, cfg: Settings, auth: ChatDialAuth, bus: Outbound, mut serial: u64, mut yt_refresh: bool, now: u64) -> bool {
+    if link.state == "failed" || link.active != 0 || now < link.retry || now < link.next_poll { return false }
     let endpoint = chat_endpoint(link, cfg)
-    if link.site == "kick" && cfg.kick.is_empty() && (std.num.parse_u64(link.channel) ?? 0) == 0 {
+    let kick_api = if link.site == "kick" { kick_lookup_base(cfg, auth.kick_api) } else { "" }
+    if link.site == "kick" && (std.num.parse_u64(link.channel) ?? 0) == 0 && kick_api.is_empty() {
         link.state = "failed"
         link.notice = "Enter the numeric Kick chatroom ID"
         link.changed = true
-        return
+        return false
     }
     if endpoint.is_empty() {
         link.state = "failed"
         link.notice = "Invalid ${site_label(link.site)} chat endpoint"
         link.changed = true
-        return
+        return false
     }
     link.rest = endpoint.starts_with("https://") || endpoint.starts_with("http://")
+    if link.site == "youtube" && cfg.youtube.is_empty() && auth.yt_bearer.expose().is_empty() && auth.yt_key.expose().is_empty() {
+        let need_gap = link.joined || link.gap_by != 0
+        link.joined = false
+        link.reading_seq = 0
+        link.cursor = .None
+        link.active = 0
+        link.state = "failed"
+        link.auth_wait = true
+        link.notice = "Sign in to YouTube to read live chat"
+        link.changed = true
+        yt_refresh = true
+        return need_gap
+    }
     let pipes: [FeedPipe] = bus.feeds.view_of()
     for i in 0..pipes.len {
         if pipes[i].live.load(.Acquire) != 0 { continue }
         serial += 1
-        let job = FeedJob { serial, slot: i, endpoint, site: link.site.clone(), channel: link.channel.clone(),
-            eventsub: link.eventsub, cursor: link.cursor.clone() }
+        let bearer = if link.site == "youtube" { secrets.Secret.new(auth.yt_bearer.expose()) } else { secrets.Secret.new([]) }
+        let api_key = if link.site == "youtube" { secrets.Secret.new(auth.yt_key.expose()) } else { secrets.Secret.new([]) }
+        let job = FeedJob {
+            serial, slot: i, endpoint, site: link.site.clone(), channel: link.channel.clone(),
+            eventsub: link.eventsub, cursor: link.cursor.clone(), kick_api, bearer, api_key,
+        }
         pipes[i].live.store(serial, .Release)
         if pipes[i].jobs.try_send(job).is_err() {
             pipes[i].live.store(0, .Release)
-            return
+            return false
         }
         link.active = serial
         if link.state != "reading" { link.state = "connecting" }
         link.next_poll = 0
-        return
+        return false
     }
+    false
 }
 
 priv fn chat_timeout(room: Room, timeout: i32, now: u64) -> i32 {
     if room.more { return 0 }
-    let wait = if !room.source.is_empty() { 10i32 } else if room.shown < room.log.next { 100i32 }
+    let wait = if !room.overlays.is_empty() { 10i32 } else if room.shown < room.log.next { 100i32 }
         else if room.activity != 0 && now.saturating_sub(room.activity) < 60000 ||
             (room.links.any { link => link.state != "idle" && link.state != "failed" }) { 250i32 }
         else { return timeout }
     if timeout < 0 { wait } else { std.num.min(wait, timeout) }
 }
 
-priv fn room_step(mut room: Room, cfg: Settings, bus: Outbound, streaming: bool, now: u64) needs { Host } {
+priv fn room_step(mut room: Room, cfg: Settings, auth: ChatDialAuth, bus: Outbound, streaming: bool, now: u64) needs { Host } {
     let reading = streaming || (room.activity != 0 && now.saturating_sub(room.activity) < 60000)
     room.more = true
     for _ in 0..64 {
@@ -430,9 +892,16 @@ priv fn room_step(mut room: Room, cfg: Settings, bus: Outbound, streaming: bool,
         let live = pipes[i].live.load(.Acquire)
         if live != 0 && !(room.links.any { link => link.active == live }) { pipes[i].live.store(0, .Release) }
     }
-    for link in mut room.links {
-        if link.overlay || reading { dial_chat(mut link, cfg, bus, mut room.serial, now) }
+    for i in 0..room.links.len() {
+        if room.links[i].overlay || reading {
+            let link = std.mem.replace(mut room.links[i], ChatLink {})
+            if dial_chat(mut link, cfg, auth, bus, mut room.serial, mut room.yt_refresh, now) {
+                chat_gap(mut room, mut link, now)
+            }
+            room.links[i] = link
+        }
     }
+    enforce_pin_coverage(mut room, now)
 }
 
 test "one gap per outage, on rejoin or after thirty seconds, with bounded jittered backoff" {
@@ -453,14 +922,30 @@ test "one gap per outage, on rejoin or after thirty seconds, with bounded jitter
     assert room.log.last == 2 && room.log.marks[1].gap
 }
 
-priv fn pump_chat(mut s: Server, bus: Outbound) needs { Host } {
+priv fn pump_chat(mut s: Server, bus: Outbound) needs { Host, std.sys.Fs, secrets.Secrets } {
     let now = Host.wall()
-    room_step(mut s.room, s.cfg, bus, s.demand.broadcast || s.demand.portrait_live, now)
-    if s.room.links.is_empty() && s.room.waiters.is_empty() && s.room.shown == s.room.log.next { return }
+    let streaming = s.demand.broadcast || s.demand.portrait_live
+    let reading = streaming || (s.room.activity != 0 && now.saturating_sub(s.room.activity) < 60000)
+    let auth = ChatDialAuth { kick_api: kick_chat_api(s) }
+    if s.room.links.any({ l => l.site == "youtube" && (l.overlay || reading) && l.state != "failed" && l.active == 0 && now >= l.retry && now >= l.next_poll }) {
+        let (b, k) = youtube_chat_auth(s)
+        auth.yt_bearer = move b
+        auth.yt_key = move k
+    }
+    defer { auth.yt_bearer.wipe(); auth.yt_key.wipe() }
+    room_step(mut s.room, s.cfg, auth, bus, streaming, now)
+    if s.room.links.is_empty() && s.room.overlays.is_empty() && s.room.waiters.is_empty() && s.room.shown == s.room.log.next { return }
     let out = isocast.control.Outcome { reply: .Immediate("") }
-    if !s.room.source.is_empty() && s.room.links[0].changed {
-        isocast.control.emit(s.ctl, mut out, "source_changed", isocast.proto.object([("status", source_state(s.room))]))
-        s.room.links[0].changed = false
+    if !s.room.overlays.is_empty() {
+        for ov in s.room.overlays {
+            let dirty = ov.targets.any { t =>
+                s.room.links.any { l => l.overlay && l.changed && l.site == t.site && l.channel == t.channel && l.eventsub == t.eventsub }
+            }
+            if dirty {
+                isocast.control.emit(s.ctl, mut out, "source_changed", isocast.proto.object([("status", overlay_state(s.room, ov))]))
+            }
+        }
+        for link in mut s.room.links { if link.overlay { link.changed = false } }
     }
     if s.room.shown < s.room.log.next && now.saturating_sub(s.room.last_emit) >= 101 {
         s.room.last_emit = now
@@ -484,8 +969,25 @@ priv fn pump_chat(mut s: Server, bus: Outbound) needs { Host } {
     }
 }
 
-test "read_chat collapses duplicate site filters and waited replies redact URLs and recheck authority" {
+test "multiple chat sources, merged targets and pinned-only source coexist and share overlay sockets" {
     provide { Host.Disabled } {
+        let s = deferred_test_server(r#"{"canvas":{"width":640,"height":360,"fps":30},"chat":{"channels":[{"site":"twitch","channel":"ada"},{"site":"kick","channel":"42"}]},"sources":[{"id":"c1","kind":"chat","site":"twitch","channel":"ada"},{"id":"c2","kind":"chat","merged":true},{"id":"pin","kind":"chat","pinned":true}],"scenes":[{"id":"main","items":[{"source":"c1"},{"source":"c2"},{"source":"pin"}]}]}"#)?
+        defer s.key.wipe()
+        room_config(mut s)
+        assert s.room.overlays.len() == 3
+        let ov_links = [l.clone() for l in s.room.links if l.overlay]
+        let priv_links = [l.clone() for l in s.room.links if !l.overlay]
+        assert ov_links.len() == 2 && priv_links.len() == 2
+        assert s.room.overlays[0].slot == 0 && s.room.overlays[1].slot == 1 && s.room.overlays[2].slot == 2
+        assert s.room.overlays[1].style.show_site && !s.room.overlays[0].style.show_site
+        assert s.room.overlays[2].style.pinned_only && s.room.overlays[2].targets.is_empty()
+        let states = source_states(s.room)
+        assert states.len() == 3 && isocast.proto.text(states[2], "state", "") == "running"
+    }
+}
+
+test "read_chat collapses duplicate site filters and waited replies redact URLs and recheck authority" {
+    provide { Host.Disabled, std.sys.MemFs, secrets.Secrets.Memory } {
         let s = deferred_test_server(r#"{"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"bars","kind":"color"}],"scenes":[{"id":"main","items":[{"source":"bars"}]}]}"#)?
         defer s.key.wipe()
         let db = isocast.remote.TrustStore.new()
@@ -555,5 +1057,141 @@ test "read_chat collapses duplicate site filters and waited replies redact URLs 
         pump_chat(mut s, bus)
         let denied = std.text.from_utf8_slice(s.clients[0].out.peek()) ?? ""
         assert denied.contains("\"id\":4") && denied.contains("-32002") && !denied.contains("POST-CHANGE")
+    }
+}
+
+test "cross-hub deletions, pin moderation coverage and YouTube auth loss" {
+    provide { Host.Disabled } {
+        let priv_link = ChatLink { site: "twitch", channel: "ada", overlay: false, joined: true, state: "reading" }
+        let ov_link = ChatLink { site: "twitch", channel: "ada", overlay: true, eventsub: true, joined: true, state: "reading" }
+        let room = Room {
+            links: [priv_link.clone(), ov_link.clone()],
+            overlays: [
+                ChatOverlay { id: "c", slot: 0, targets: [ChatTarget { site: "twitch", channel: "ada", eventsub: true }] },
+                ChatOverlay { id: "pin", slot: 1, style: ChatStyle { pinned_only: true } },
+            ],
+        }
+        let m1 = chat.Event.Chat(chat.Message { id: "m1", site: .Twitch, channel: "ada", author: chat.Author { id: "u1", display_name: "A" }, text: "one" })
+        let m2 = chat.Event.Chat(chat.Message { id: "m2", site: .Twitch, channel: "ada", author: chat.Author { id: "u2", display_name: "B" }, text: "two" })
+        insert_chat(mut room, priv_link, m1, 1, false)
+        insert_chat(mut room, ov_link, m1, 1, false)
+        insert_chat(mut room, priv_link, m2, 2, false)
+        insert_chat(mut room, ov_link, m2, 2, false)
+        // Overlay-observed deletion clears private hub too (cannot be re-pinned).
+        let _ = pin_chat(mut room, "m1", .Some(.Twitch), "ada", 3)?
+        insert_chat(mut room, ov_link, .Delete { seq: 0, site: .Twitch, channel: "ada", message_id: "m1", ts_ms: 4 }, 4, false)
+        assert room.pinned.is_none()
+        assert (try pin_chat(mut room, "m1", .Some(.Twitch), "ada", 5)).is_err()
+        // Private-observed deletion clears overlay hub across transports and bumps its paint floor.
+        let before_floor = room.slot_floor[0]
+        insert_chat(mut room, priv_link, .Delete { seq: 0, site: .Twitch, channel: "ada", message_id: "m2", ts_ms: 6 }, 6, false)
+        assert room.slot_floor[0] > before_floor
+        assert (try pin_chat(mut room, "m2", .Some(.Twitch), "ada", 7)).is_err()
+        // Delayed duplicate after deletion is blocked on the other hub.
+        insert_chat(mut room, ov_link, .Delete { seq: 0, site: .Twitch, channel: "ada", message_id: "m3", ts_ms: 8 }, 8, false)
+        let m3 = chat.Event.Chat(chat.Message { id: "m3", site: .Twitch, channel: "ada", author: chat.Author { id: "u3", display_name: "C" }, text: "late" })
+        insert_chat(mut room, priv_link, m3, 9, false)
+        assert (try pin_chat(mut room, "m3", .Some(.Twitch), "ada", 10)).is_err()
+
+        // Removing the last monitored link clears the pin and bumps the pinned-only overlay floor.
+        let m4 = chat.Event.Chat(chat.Message { id: "m4", site: .Twitch, channel: "ada", author: chat.Author { id: "u4", display_name: "D" }, text: "keep" })
+        insert_chat(mut room, ov_link, m4, 11, false)
+        let _ = pin_chat(mut room, "m4", .Some(.Twitch), "ada", 12)?
+        let pin_floor = room.slot_floor[1]
+        room.links.clear()
+        enforce_pin_coverage(mut room, 13)
+        assert room.pinned.is_none() && room.slot_floor[1] > pin_floor
+
+        // YouTube revoke and unauthenticated dial_chat gap already-joined links and cancel active serials.
+        let yt_link = ChatLink { site: "youtube", channel: "lc1", overlay: true, joined: true, state: "reading", active: 77 }
+        room.links.push(yt_link.clone())
+        room.overlays[0].targets = [ChatTarget { site: "youtube", channel: "lc1" }]
+        let ym = chat.Event.Chat(chat.Message { id: "y1", site: .YouTube, channel: "lc1", author: chat.Author { id: "uy", display_name: "Y" }, text: "yt" })
+        insert_chat(mut room, yt_link, ym, 14, false)
+        let _ = pin_chat(mut room, "y1", .Some(.YouTube), "lc1", 15)?
+        revoke_youtube_chat(mut room, 16, false)
+        assert room.links[0].active == 0 && !room.links[0].joined && room.links[0].state == "failed" && room.links[0].auth_wait
+        assert room.pinned.is_none() && room.overlays[0].screen.find("y1", .Some(.YouTube), "lc1").is_none()
+        // dial_chat without credentials on a previously joined live YouTube link requests a gap.
+        let s = deferred_test_server(r#"{"canvas":{"width":320,"height":180,"fps":30},"sources":[],"scenes":[{"id":"main","items":[]}]}"#)?
+        defer s.key.wipe()
+        let bus = outbound()
+        defer free_outbound(move bus)
+        let joined_yt = ChatLink { site: "youtube", channel: "lc2", overlay: false, joined: true, state: "reading" }
+        let ser = 0u64
+        let ref_flag = false
+        assert dial_chat(mut joined_yt, s.cfg, ChatDialAuth {}, bus, mut ser, mut ref_flag, 20)
+        assert !joined_yt.joined && joined_yt.state == "failed" && joined_yt.auth_wait && ref_flag
+    }
+}
+
+test "provider clear tombstones lagging hubs and reconnect grace preserves covered pins" {
+    provide { Host.Disabled } {
+        let room = Room {
+            links: [
+                ChatLink { site: "twitch", channel: "ada", overlay: false },
+                ChatLink { site: "twitch", channel: "ada", overlay: true },
+            ],
+            overlays: [ChatOverlay { id: "c", slot: 0, targets: [ChatTarget { site: "twitch", channel: "ada" }] }],
+        }
+        for i in 0..2 {
+            let l = std.mem.replace(mut room.links[i], ChatLink {})
+            room_update(mut room, mut l, .Joined, 10, 0)
+            room.links[i] = l
+        }
+        // Overlay receives and pins m1 while private link lags; provider user clear removes it.
+        let m1 = chat.Event.Chat(chat.Message { id: "m1", site: .Twitch, channel: "ada", author: chat.Author { id: "u1", display_name: "A" }, text: "gone" })
+        insert_chat(mut room, room.links[1], m1, 20, false)
+        let _ = pin_chat(mut room, "m1", .Some(.Twitch), "ada", 21)?
+        insert_chat(mut room, room.links[1], .Clear { seq: 0, site: .Twitch, channel: "ada", user_id: .Some("u1"), ts_ms: 22 }, 22, false)
+        assert room.pinned.is_none()
+        // Delayed copy on the lagging private link must be dropped and unpinnable.
+        insert_chat(mut room, room.links[0], m1, 23, false)
+        assert (try pin_chat(mut room, "m1", .Some(.Twitch), "ada", 24)).is_err()
+
+        // Dual-link continuous coverage: dropping and rejoining link 0 keeps the pin while link 1 stays reading.
+        let m2 = chat.Event.Chat(chat.Message { id: "m2", site: .Twitch, channel: "ada", author: chat.Author { id: "u2", display_name: "B" }, text: "stay" })
+        insert_chat(mut room, room.links[0], m2, 30, false)
+        insert_chat(mut room, room.links[1], m2, 30, false)
+        let _ = pin_chat(mut room, "m2", .Some(.Twitch), "ada", 31)?
+        let l0 = std.mem.replace(mut room.links[0], ChatLink {})
+        room_update(mut room, mut l0, .Lost, 100, 0)
+        l0.state = "connecting"
+        room.links[0] = l0
+        enforce_pin_coverage(mut room, 1200)
+        assert room.pinned.is_some()
+        let l0b = std.mem.replace(mut room.links[0], ChatLink {})
+        room_update(mut room, mut l0b, .Joined, 1500, 0)
+        room.links[0] = l0b
+        assert room.pinned.is_some()
+        // Link 0's own buffer was still gapped.
+        assert room.log.hub.find("m2", .Some(.Twitch), "ada").is_none()
+
+        // Overlapping outage (both links drop before either rejoins) clears the pin on rejoin.
+        let a0 = std.mem.replace(mut room.links[0], ChatLink {})
+        room_update(mut room, mut a0, .Lost, 2000, 0)
+        room.links[0] = a0
+        let a1 = std.mem.replace(mut room.links[1], ChatLink {})
+        room_update(mut room, mut a1, .Lost, 2100, 0)
+        room.links[1] = a1
+        let a1b = std.mem.replace(mut room.links[1], ChatLink {})
+        room_update(mut room, mut a1b, .Joined, 2500, 0)
+        room.links[1] = a1b
+        assert room.pinned.is_none()
+
+        // Sole joined link in `connecting` with unexpired gap_by keeps pin until rejoin or expiry.
+        let _ = room.links.try_remove(0)
+        let m3 = chat.Event.Chat(chat.Message { id: "m3", site: .Twitch, channel: "ada", author: chat.Author { id: "u3", display_name: "C" }, text: "solo" })
+        insert_chat(mut room, room.links[0], m3, 3000, false)
+        let _ = pin_chat(mut room, "m3", .Some(.Twitch), "ada", 3001)?
+        let s0 = std.mem.replace(mut room.links[0], ChatLink {})
+        room_update(mut room, mut s0, .Lost, 3100, 0)
+        s0.state = "connecting"
+        room.links[0] = s0
+        enforce_pin_coverage(mut room, 4100)
+        assert room.pinned.is_some()
+        // Expiry clears the pin even while still connecting.
+        enforce_pin_coverage(mut room, 33100)
+        assert room.pinned.is_none()
     }
 }

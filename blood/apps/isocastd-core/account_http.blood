@@ -7,7 +7,7 @@ priv struct AccountJob {
     serial: u64, url: str, request: Vec<u8>,
 }
 priv struct AccountReply {
-    serial: u64, status: u16 = 0, body: Vec<u8> = [],
+    serial: u64, status: u16 = 0, body: Vec<u8> = [], oauth_error: str = "",
 }
 priv struct AccountBus {
     jobs: std.sync.Channel<AccountJob>, done: std.sync.Channel<AccountReply>,
@@ -85,7 +85,7 @@ priv fn account_exchange(job: AccountJob) -> AccountReply
             let .Bytes(n) = status else { break }
             if secure { tlsx.Tls.feed_rx(mut connections[0], buf[0..n]) ?? fail bad }
             else { response.push_bytes(buf[0..n]) }
-            if response.len() > 81920 { fail bad }
+            if response.len() > 262144 { fail bad }
         }
         if !ready {
             let step = tlsx.Tls.step(mut connections[0]) ?? fail bad
@@ -97,7 +97,7 @@ priv fn account_exchange(job: AccountJob) -> AccountReply
                 let n = tlsx.Tls.read(mut connections[0], mut buf) ?? fail bad
                 if n == 0 { break }
                 response.push_bytes(buf[0..n])
-                if response.len() > 81920 { fail bad }
+                if response.len() > 262144 { fail bad }
             }
         }
         if !response.is_empty() && account_response(job.serial, response, eof) is .Some(reply) { return reply }
@@ -159,24 +159,40 @@ priv fn account_response(serial: u64, data: [u8], eof: bool) -> Option<AccountRe
         at = end+2
     }
     let reply = AccountReply { serial, status: code.to_u16() }
-    if code == 204 || code < 200 || code >= 300 { return .Some(reply) }
+    if code == 204 { return .Some(reply) }
+    let inspect_err = code == 400 || code == 403
+    if (code < 200 || code >= 300) && !inspect_err { return .Some(reply) }
+    if inspect_err && ((size ?? 0) > 4096 || data.len() - at > 8192) { return .Some(reply) }
+    let body: Vec<u8> = []
     if chunked {
-        if size.is_some() { return .None }
+        if size.is_some() { return if inspect_err { .Some(reply) } else { .None } }
+        let cap = if inspect_err { 4096u64 } else { 262144u64 }
         loop {
-            let end = http_break(data, at) ?? return .None
-            let digits = std.text.from_utf8_slice(data[at..end]) ?? return .None
-            let n = std.num.parse_u64_radix(digits, 16) ?? return .None
+            let end = http_break(data, at) ?? return if inspect_err && eof { .Some(reply) } else { .None }
+            let digits = std.text.from_utf8_slice(data[at..end]) ?? return if inspect_err { .Some(reply) } else { .None }
+            let n = std.num.parse_u64_radix(digits, 16) ?? return if inspect_err { .Some(reply) } else { .None }
             at = end+2
-            if n > 65536 || at+n+2 > data.len() || data[at+n] != 13 || data[at+n+1] != 10 { return .None }
+            if n > cap || body.len() + n > cap { return if inspect_err { .Some(reply) } else { .None } }
+            if at+n+2 > data.len() { return if inspect_err && eof { .Some(reply) } else { .None } }
+            if data[at+n] != 13 || data[at+n+1] != 10 { return if inspect_err { .Some(reply) } else { .None } }
             if n == 0 { break }
-            reply.body.push_bytes(data[at..at+n])
+            body.push_bytes(data[at..at+n])
             at += n+2
         }
     } else {
         if size.is_none() && !eof { return .None }
-        if (size ?? data.len()-at) != data.len()-at { return .None }
-        reply.body = data[at..].to_vec()
+        let want = size ?? (data.len() - at)
+        if want != data.len() - at {
+            return if inspect_err && (eof || data.len() - at > want) { .Some(reply) } else { .None }
+        }
+        body = data[at..].to_vec()
     }
+    if inspect_err {
+        defer body.zeroize()
+        reply.oauth_error = platform.parse_oauth_error(body) ?? ""
+        return .Some(reply)
+    }
+    reply.body = move body
     .Some(reply)
 }
 
@@ -190,5 +206,12 @@ test "HTTP response waits for whole bodies and withholds provider errors" {
     assert account_response(4, "${fixed}Content-Length: 2\r\n\r\n{}", true).is_none()
     assert account_response(5, "${fixed}Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n", true).is_none()
     let .Some(denied) = account_response(6, "HTTP/1.1 401 Unauthorized\r\n\r\nuntrusted body", true) else { assert false; return }
-    assert denied.status == 401 && denied.body.is_empty()
+    assert denied.status == 401 && denied.body.is_empty() && denied.oauth_error.is_empty()
+    let pending_body = r#"{"status":400,"message":"authorization_pending"}"#
+    let pending_head = "HTTP/1.1 400 Bad Request\r\nContent-Length: ${pending_body.len()}\r\n\r\n"
+    assert account_response(7, "${pending_head}{\"status\":400", false).is_none()
+    let .Some(pending) = account_response(7, "$pending_head$pending_body", false) else { assert false; return }
+    assert pending.status == 400 && pending.body.is_empty() && pending.oauth_error == "authorization_pending"
+    let .Some(other) = account_response(8, "HTTP/1.1 400 Bad Request\r\n\r\n{\"error\":\"secret\"}", true) else { assert false; return }
+    assert other.status == 400 && other.body.is_empty() && other.oauth_error.is_empty()
 }

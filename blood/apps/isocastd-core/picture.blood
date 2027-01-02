@@ -419,9 +419,11 @@ priv fn open_host_bytes(path: str, max_bytes: u64, halt: Atomic<bool>, stop: Ato
 
 // --- SVG plug-in seam (disabled in raster-only build; implemented by p29b-svg) ---
 
-priv fn decode_svg_host(path: str, size: Option<(u32, u32)>, exe: str, halt: Atomic<bool>, stop: Atomic<bool>) -> LoadedPicture
-    needs { Host } fails { Fault } {
-    decode_svg_via_child(path, size, exe, halt, stop)?
+priv fn decode_svg_host(
+    path: str, size: Option<(u32, u32)>, exe: str, fonts_dir: str,
+    mut font_cache: Option<Vec<u8>>, halt: Atomic<bool>, stop: Atomic<bool>,
+) -> LoadedPicture needs { Host } fails { Fault } {
+    decode_svg_via_child(path, size, exe, fonts_dir, mut font_cache, halt, stop)?
 }
 
 priv fn decode_svg_file(path: str, size: Option<(u32, u32)>) -> LoadedPicture
@@ -432,6 +434,10 @@ priv fn decode_svg_file(path: str, size: Option<(u32, u32)>) -> LoadedPicture
 // --- Animated GIF decoding (checks stop flag between frames) ---
 
 priv fn load_gif_bytes_stop(path: str, bytes: [u8], max_frames: u64, max_bytes: u64, halt: Atomic<bool>, stop: Atomic<bool>) -> LoadedPicture fails { Fault } {
+    load_gif_bytes_opt(path, bytes, max_frames, max_bytes, false, halt, stop)?
+}
+
+priv fn load_gif_bytes_opt(path: str, bytes: [u8], max_frames: u64, max_bytes: u64, first_only: bool, halt: Atomic<bool>, stop: Atomic<bool>) -> LoadedPicture fails { Fault } {
     let caps = picture_caps()
     let hdr = image.inspect(bytes, caps) catch {
         e => match e {
@@ -473,6 +479,7 @@ priv fn load_gif_bytes_stop(path: str, bytes: [u8], max_frames: u64, max_bytes: 
             move raw_pic
         }
         frames.push(DecodedFrame { picture: move picture, delay_ms })
+        if first_only { break }
     }
     if halt.load(.Acquire) || stop.load(.Acquire) { fail fault("$path: cancelled") }
     if frames.is_empty() { fail fault("$path: it has no frames") }
@@ -597,12 +604,26 @@ pub fn load_raster_bytes(path: str, ext: str, bytes: [u8]) -> LoadedPicture fail
     LoadedPicture { frames: [DecodedFrame { picture: move final_pic, delay_ms: 0 }], warning }
 }
 
-/// Load a picture file via Host's atomic no-follow open (used by the daemon picture worker).
-priv fn load_picture_host(path: str, size: Option<(u32, u32)>, exe: str, halt: Atomic<bool>, stop: Atomic<bool>) -> LoadedPicture
+/// Load only the first frame of a picture file (avoids decoding frames 1..N of
+/// animated GIFs for inline image content items).
+priv fn load_picture_host_first(path: str, size: Option<(u32, u32)>, exe: str, halt: Atomic<bool>, stop: Atomic<bool>) -> LoadedPicture
     needs { Host } fails { Fault } {
+    if path_ext_lower(path) == "gif" {
+        let bytes = open_host_bytes(path, MAX_RASTER_FILE_BYTES, halt, stop)?
+        return load_gif_bytes_opt(path, bytes.view_of(), MAX_GIF_FRAMES, MAX_GIF_BYTES, true, halt, stop)?
+    }
+    let font_cache: Option<Vec<u8>> = .None
+    load_picture_host_cached(path, size, exe, "", mut font_cache, halt, stop)?
+}
+
+/// Load a picture file via Host's atomic no-follow open (used by the daemon picture worker).
+priv fn load_picture_host_cached(
+    path: str, size: Option<(u32, u32)>, exe: str, fonts_dir: str,
+    mut font_cache: Option<Vec<u8>>, halt: Atomic<bool>, stop: Atomic<bool>,
+) -> LoadedPicture needs { Host } fails { Fault } {
     let ext = path_ext_lower(path)
     if ext == "svg" || ext == "svgz" {
-        return decode_svg_host(path, size, exe, halt, stop)?
+        return decode_svg_host(path, size, exe, fonts_dir, mut font_cache, halt, stop)?
     }
     if ext == "gif" {
         let bytes = open_host_bytes(path, MAX_RASTER_FILE_BYTES, halt, stop)?

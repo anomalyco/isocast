@@ -1885,3 +1885,159 @@ test "source_mask opcode 15, premultiplied input and Rust test_pattern pixels on
         }
     }
 }
+
+test "layer resample filters and temporal freeze/delay/Cover wipe on Metal" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, frame.iosurface.Sys, frame.iosurface.Live, Sys } {
+        if !test_device()? { return }
+        let issuer = compositor.Engine.Issuer.next()
+        provide { LiveIssued(issuer) } {
+            let cfg = compositor.Config { shader_library_path: ensure_test_metallib()?, ..compositor.Config.default() }
+            let eng = compositor.Compositor.open(cfg)?
+            defer compositor.Compositor.close(move eng)
+            let caps = compositor.Compositor.capabilities()?
+            let rgb = frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() }
+            // 1. Layer.resample: point, bilinear, bicubic, lanczos on an 8x4 step edge (60 -> 200) scaled to 32x16.
+            frame.iosurface.Registry.alloc_bank(frame.iosurface.BankSpec.new(69, 1, 8, 4, .Bgra8, rgb))?
+            defer { frame.iosurface.Registry.free_bank(69) ?? () }
+            frame.iosurface.Registry.alloc_bank(frame.iosurface.BankSpec.new(70, 1, 32, 16, .Bgra8, rgb))?
+            defer { frame.iosurface.Registry.free_bank(70) ?? () }
+            let src_tok = frame.Token.new(69, 0, 1)
+            let dst_tok = frame.Token.new(70, 0, 1)
+            frame.iosurface.Registry.activate(src_tok)?
+            frame.iosurface.Registry.activate(dst_tok)?
+            let sstride = frame.iosurface.Registry.plane_info(src_tok, 0)?.bytes_per_row
+            let spix = Vec.filled<u8>(sstride.to_u64() * 4u64, 255u8)
+            for y in 0u64..4u64 {
+                for x in 0u64..8u64 {
+                    let o = y * sstride.to_u64() + 4 * x
+                    let v = if x < 4 { 60u8 } else { 200u8 }
+                    spix[o] = v; spix[o + 1] = v; spix[o + 2] = v; spix[o + 3] = 255u8
+                }
+            }
+            let _ = frame.iosurface.Registry.write_plane(src_tok, 0, spix.view_of(), sstride)?
+            let sdesc = frame.SurfaceDesc { width: 8, height: 4, format: .Bgra8, color: rgb, token: src_tok,
+                pts: 0, duration: 1, epoch: 1, flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } }
+            let out = compositor.OutputSpec.new(1, 32, 16, .Bgra8, rgb, dst_tok)
+            let dstride = frame.iosurface.Registry.plane_info(dst_tok, 0)?.bytes_per_row.to_u64()
+            let dbuf = Vec.filled<u8>(dstride * 16u64, 0u8)
+            let row8 = 8u64 * dstride
+
+            for (mode, filtered) in [
+                (compositor.Resample.Point, false),
+                (compositor.Resample.Point, true),
+                (compositor.Resample.Bilinear, false),
+                (compositor.Resample.Bicubic, false),
+                (compositor.Resample.Lanczos, false),
+            ] {
+                let sc = compositor.Scene.new(32, 16, 1)
+                let l = compositor.Layer.surface(1, sdesc.clone(), compositor.Rect.full(32, 16), 0)
+                l.resample = mode
+                if filtered { l.passes.push(compositor.FilterPass.correction([8, 4], compositor.ColorCorrection {})) }
+                sc.layers.push(l)
+                let res = compositor.Compositor.execute(mut eng, compositor.plan(sc, [out.clone()], 1, .None, caps)?)?
+                compositor.Compositor.wait_fence(mut eng, res.fence)?
+                let _ = frame.iosurface.Registry.read_plane(dst_tok, 0, mut dbuf.view_of_mut())?
+                let r8 = dbuf[row8 + 4 * 8 + 2].to_i32()
+                let r12 = dbuf[row8 + 4 * 12 + 2].to_i32()
+                let r15 = dbuf[row8 + 4 * 15 + 2].to_i32()
+                let r16 = dbuf[row8 + 4 * 16 + 2].to_i32()
+                let r19 = dbuf[row8 + 4 * 19 + 2].to_i32()
+                match mode {
+                    .Point => assert (r15 - 60).abs() <= 1 && (r16 - 200).abs() <= 1,
+                    .Bilinear => assert (r12 - 60).abs() <= 1 && (r15 - 112).abs() <= 2,
+                    .Bicubic => assert (r8 - 60).abs() <= 1 && (r12 - 50).abs() <= 2 && (r19 - 210).abs() <= 2,
+                    .Lanczos => assert (r8 - 64).abs() <= 2 && (r12 - 44).abs() <= 2 && (r19 - 216).abs() <= 2,
+                    .Area => {},
+                }
+            }
+
+            // 2. Area downscale: 16x16 checkerboard (0/200) -> 4x4 averages to 100.
+            frame.iosurface.Registry.alloc_bank(frame.iosurface.BankSpec.new(71, 1, 16, 16, .Bgra8, rgb))?
+            defer { frame.iosurface.Registry.free_bank(71) ?? () }
+            frame.iosurface.Registry.alloc_bank(frame.iosurface.BankSpec.new(72, 1, 4, 4, .Bgra8, rgb))?
+            defer { frame.iosurface.Registry.free_bank(72) ?? () }
+            let chk_tok = frame.Token.new(71, 0, 1)
+            let adst_tok = frame.Token.new(72, 0, 1)
+            frame.iosurface.Registry.activate(chk_tok)?
+            frame.iosurface.Registry.activate(adst_tok)?
+            let cstride = frame.iosurface.Registry.plane_info(chk_tok, 0)?.bytes_per_row
+            let cpix = Vec.filled<u8>(cstride.to_u64() * 16u64, 255u8)
+            for y in 0u64..16u64 {
+                for x in 0u64..16u64 {
+                    let o = y * cstride.to_u64() + 4 * x
+                    let v = if ((x + y) % 2) == 0 { 0u8 } else { 200u8 }
+                    cpix[o] = v; cpix[o + 1] = v; cpix[o + 2] = v; cpix[o + 3] = 255u8
+                }
+            }
+            let _ = frame.iosurface.Registry.write_plane(chk_tok, 0, cpix.view_of(), cstride)?
+            let cdesc = frame.SurfaceDesc { width: 16, height: 16, format: .Bgra8, color: rgb, token: chk_tok,
+                pts: 0, duration: 1, epoch: 1, flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } }
+            let aout = compositor.OutputSpec.new(2, 4, 4, .Bgra8, rgb, adst_tok)
+            let asc = compositor.Scene.new(4, 4, 1)
+            let al = compositor.Layer.surface(1, cdesc, compositor.Rect.full(4, 4), 0)
+            al.resample = .Area
+            asc.layers.push(al)
+            let ares = compositor.Compositor.execute(mut eng, compositor.plan(asc, [aout], 1, .None, caps)?)?
+            compositor.Compositor.wait_fence(mut eng, ares.fence)?
+            let astride = frame.iosurface.Registry.plane_info(adst_tok, 0)?.bytes_per_row.to_u64()
+            let abuf = Vec.filled<u8>(astride * 4u64, 0u8)
+            let _ = frame.iosurface.Registry.read_plane(adst_tok, 0, mut abuf.view_of_mut())?
+            assert (abuf[astride + 4 + 2].to_i32() - 100).abs() <= 2
+
+            // 3. Temporal delay + freeze past ring wrap (cap=2) + Cover epoch wipe.
+            let frames = [
+                (1u64, 0i64, compositor.Rgba.new(200.0 / 255.0, 0.0, 0.0, 1.0)),
+                (1u64, 100_000_000i64, compositor.Rgba.new(0.0, 200.0 / 255.0, 0.0, 1.0)),
+                (1u64, 200_000_000i64, compositor.Rgba.new(0.0, 0.0, 200.0 / 255.0, 1.0)),
+                (2u64, 300_000_000i64, compositor.Rgba.new(240.0 / 255.0, 240.0 / 255.0, 240.0 / 255.0, 1.0)),
+            ]
+            for fi in 0u64..4u64 {
+                let (ep, tns, col) = frames[fi]
+                let tsc = compositor.Scene.new(32, 16, ep)
+                tsc.time_ns = tns
+                tsc.active_delays = .Some([7700])
+                let lfz = compositor.Layer.solid(1, col, compositor.Rect.new(0.0, 0.0, 16.0, 16.0), 0)
+                lfz.add_temporal([16, 16], 7700, 2, 1, 10, 0, true, 1.0)
+                let ldl = compositor.Layer.solid(2, col, compositor.Rect.new(16.0, 0.0, 16.0, 16.0), 1)
+                ldl.add_temporal([16, 16], 7700, 2, 1, 11, 100, false, 1.0)
+                tsc.layers.push(lfz); tsc.layers.push(ldl)
+                let tres = compositor.Compositor.execute(mut eng, compositor.plan(tsc, [out.clone()], ep, .None, caps)?)?
+                compositor.Compositor.wait_fence(mut eng, tres.fence)?
+                let _ = frame.iosurface.Registry.read_plane(dst_tok, 0, mut dbuf.view_of_mut())?
+                let fz_b = dbuf[row8 + 4 * 8].to_i32()
+                let fz_g = dbuf[row8 + 4 * 8 + 1].to_i32()
+                let fz_r = dbuf[row8 + 4 * 8 + 2].to_i32()
+                let dl_b = dbuf[row8 + 4 * 24].to_i32()
+                let dl_g = dbuf[row8 + 4 * 24 + 1].to_i32()
+                let dl_r = dbuf[row8 + 4 * 24 + 2].to_i32()
+                if fi == 2 {
+                    // Ring wrapped past red, yet frozen left half stays red; delayed right half shows green.
+                    assert (fz_r - 200).abs() <= 2 && fz_g <= 2 && fz_b <= 2
+                    assert dl_r <= 2 && (dl_g - 200).abs() <= 2 && dl_b <= 2
+                } else if fi == 3 {
+                    // Epoch 2 (Cover cut): neither half may show any pre-cut red/green/blue frame.
+                    assert (fz_r - 240).abs() <= 2 && (fz_g - 240).abs() <= 2 && (fz_b - 240).abs() <= 2
+                    assert (dl_r - 240).abs() <= 2 && (dl_g - 240).abs() <= 2 && (dl_b - 240).abs() <= 2
+                }
+            }
+
+            // 4. Empty temporal read (delay_read == 0) draws transparent for active temporal
+            //    items (never leaking the live red input), while record_only passes live through.
+            let esc = compositor.Scene.new(32, 16, 2)
+            esc.background = compositor.Rgba.new(0.0, 0.0, 200.0 / 255.0, 1.0)
+            let red = compositor.Rgba.new(220.0 / 255.0, 0.0, 0.0, 1.0)
+            let lact = compositor.Layer.solid(1, red, compositor.Rect.new(0.0, 0.0, 16.0, 16.0), 0)
+            lact.add_temporal([16, 16], 7701, 2, 1, 12, 100, false, 1.0)
+            let lrec = compositor.Layer.solid(2, red, compositor.Rect.new(16.0, 0.0, 16.0, 16.0), 1)
+            lrec.add_temporal_record([16, 16], 7701, 2)
+            esc.layers.push(lact); esc.layers.push(lrec)
+            let eplan = compositor.plan(esc, [out.clone()], 2, .None, caps)?
+            eplan.stage_delays.clear()
+            let eres = compositor.Compositor.execute(mut eng, eplan)?
+            compositor.Compositor.wait_fence(mut eng, eres.fence)?
+            let _ = frame.iosurface.Registry.read_plane(dst_tok, 0, mut dbuf.view_of_mut())?
+            assert dbuf[row8 + 4 * 8 + 2] <= 2 && dbuf[row8 + 4 * 8 + 1] <= 2 && (dbuf[row8 + 4 * 8].to_i32() - 200).abs() <= 2
+            assert (dbuf[row8 + 4 * 24 + 2].to_i32() - 220).abs() <= 2 && dbuf[row8 + 4 * 24 + 1] <= 2 && dbuf[row8 + 4 * 24] <= 2
+        }
+    }
+}

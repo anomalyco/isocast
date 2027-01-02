@@ -224,6 +224,7 @@ priv fn scan_items_iter(mut w: CoverWalk, root_rows: std.json.Value) {
                 if get(content, "data").as_str() is .Some(key) { record_data_key(mut w, key) }
                 if text(content, "kind", "") == "slides" { record_data_key(mut w, "slides.index") }
                 if text(content, "kind", "") == "text" { w.has_text = true }
+                if text(content, "kind", "") == "image" { w.has_picture = true }
                 let csrc = text(content, "source", "")
                 let csc = text(content, "scene", "")
                 if !csrc.is_empty() { enqueue_source(mut w, csrc) }
@@ -523,30 +524,57 @@ priv fn total_text_slots_checked(setup: Setup, mut work: u64, mut truncated: boo
     count + content_keys.len()
 }
 
-priv fn total_picture_slots(setup: Setup) -> u64 {
-    let has_picture = setup.sources.any { src => src.kind == "image" || src.kind == "slideshow" }
-    if !has_picture { return 0 }
-    let refs = std.BTreeSet.new<str>()
-    let work = 0u64
-    let truncated = false
-    for key in ["scenes", "vertical", "canvases", "cover"] {
-        collect_picture_refs_checked(get(setup.raw, key), 0, mut work, mut truncated, mut refs)
-    }
-    for src in setup.sources {
-        collect_picture_refs_checked(src.filters, 0, mut work, mut truncated, mut refs)
-        if src.iso && !src.id.is_empty() { let _ = refs.insert(src.id.clone()) }
-    }
-    let iso = get(get(setup.raw, "recording"), "iso")
-    if flag(iso, "enabled", false) {
-        for id in strings(get(iso, "sources")) {
-            if !id.is_empty() { let _ = refs.insert(id.clone()) }
+priv fn collect_image_content_keys_checked(v: std.json.Value, depth: u64, mut work: u64,
+    mut truncated: bool, mut keys: std.BTreeSet<str>) {
+    if truncated { return }
+    if depth > MAX_COVER_JSON_DEPTH { truncated = true; return }
+    work += 1
+    if work > MAX_COVER_JSON_WORK { truncated = true; return }
+    if v is .List { items: rows } {
+        for i in 0..rows.len() {
+            collect_image_content_keys_checked(rows.get(i), depth + 1, mut work, mut truncated, mut keys)
+            if truncated { return }
+        }
+    } else if v is .Object { keys: ks, values: vs } {
+        let k = item_image_key(v)
+        if !k.is_empty() { let _ = keys.insert(k) }
+        for i in 0..ks.len() {
+            let child = vs.get(i)
+            if child.is_object() || child.is_array() {
+                collect_image_content_keys_checked(child, depth + 1, mut work, mut truncated, mut keys)
+                if truncated { return }
+            }
         }
     }
+}
+
+priv fn total_picture_slots_checked(setup: Setup, mut work: u64, mut truncated: bool) -> u64 {
     let picture_count = 0u64
-    for src in setup.sources {
-        if (src.kind == "image" || src.kind == "slideshow") && refs.contains(src.id) { picture_count += 1 }
+    if (setup.sources.any { src => src.kind == "image" || src.kind == "slideshow" }) {
+        let refs = std.BTreeSet.new<str>()
+        for key in ["scenes", "vertical", "canvases", "cover"] {
+            collect_picture_refs_checked(get(setup.raw, key), 0, mut work, mut truncated, mut refs)
+            if truncated { return 0 }
+        }
+        for src in setup.sources {
+            collect_picture_refs_checked(src.filters, 0, mut work, mut truncated, mut refs)
+            if truncated { return 0 }
+            if src.iso && !src.id.is_empty() { let _ = refs.insert(src.id.clone()) }
+        }
+        let iso = get(get(setup.raw, "recording"), "iso")
+        if flag(iso, "enabled", false) {
+            for id in strings(get(iso, "sources")) {
+                if !id.is_empty() { let _ = refs.insert(id.clone()) }
+            }
+        }
+        for src in setup.sources {
+            if (src.kind == "image" || src.kind == "slideshow") && refs.contains(src.id) { picture_count += 1 }
+        }
     }
-    picture_count
+    let content_keys = std.BTreeSet.new<str>()
+    collect_image_content_keys_checked(get(setup.raw, "scenes"), 0, mut work, mut truncated, mut content_keys)
+    if truncated { return 0 }
+    picture_count + content_keys.len()
 }
 
 priv const MAX_SLIDESHOW_WORK: u64 = 262144
@@ -1376,7 +1404,9 @@ priv fn cover_projection(setup: Setup) -> Option<std.json.Value> {
         std.json.Value.Null
     }
     let picture_ok = if deps.has_picture {
-        value(total_picture_slots(setup) <= 16)
+        let n = total_picture_slots_checked(setup, mut json_work, mut truncated)
+        if truncated { return .None }
+        value(n <= 16)
     } else {
         std.json.Value.Null
     }
@@ -2288,5 +2318,43 @@ test "cover guard protects scene filter edits and counts scene filter asset slot
     let head = r##"{"version":1,"name":"cov-sf","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"out","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"blue","kind":"color","color":"#2030ee"}],"scenes":[{"id":"live","items":[{"source":"blue"}],"filters":"##
     let tail = r##"},{"id":"safe","items":[{"source":"blue"}],"filters":[{"kind":"image_mask","path":"/tmp/m0.png"}]}],"cover":{"scene":"safe"}}"##
     let flooded = parse_setup("${head}${extra_f}${tail}")?
+    assert (try authorize_cover_commit(mcp, true, base, flooded)).is_err()
+}
+
+test "cover guard protects inline images and counts them against the 16-slot picture pool" {
+    let base = parse_setup(r##"{
+        "version": 1, "name": "cov-img",
+        "canvas": {"width": 320, "height": 180, "fps": 30},
+        "recording": {"folder": "out", "program": {"encoder": {"codec": "h264"}}},
+        "sources": [{"id": "blue", "kind": "color", "color": "#2030ee"}],
+        "scenes": [
+            {"id": "live", "items": [{"source": "blue"}]},
+            {"id": "safe", "items": [{"id": "card", "content": {"kind": "image", "path": "/tmp/cover.png"}}]}
+        ],
+        "cover": {"scene": "safe"}
+    }"##)?
+    let edited = parse_setup(r##"{
+        "version": 1, "name": "cov-img",
+        "canvas": {"width": 320, "height": 180, "fps": 30},
+        "recording": {"folder": "out", "program": {"encoder": {"codec": "h264"}}},
+        "sources": [{"id": "blue", "kind": "color", "color": "#2030ee"}],
+        "scenes": [
+            {"id": "live", "items": [{"source": "blue"}]},
+            {"id": "safe", "items": [{"id": "card", "content": {"kind": "image", "path": "/tmp/other.png"}}]}
+        ],
+        "cover": {"scene": "safe"}
+    }"##)?
+    let mcp = Caller.LocalMcp { client: "agent" }
+    assert (try authorize_cover_commit(mcp, true, base, edited)).is_err()
+
+    let extra = "["
+    for k in 1u32..17u32 {
+        if k > 1 { extra.push(",") }
+        extra.push("{\"id\":\"p$k\",\"content\":{\"kind\":\"image\",\"path\":\"/tmp/p$k.png\"}}")
+    }
+    extra.push("]")
+    let head = r##"{"version":1,"name":"cov-img","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"out","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"blue","kind":"color","color":"#2030ee"}],"scenes":[{"id":"live","items":"##
+    let tail = r##"},{"id":"safe","items":[{"id":"card","content":{"kind":"image","path":"/tmp/cover.png"}}]}],"cover":{"scene":"safe"}}"##
+    let flooded = parse_setup("${head}${extra}${tail}")?
     assert (try authorize_cover_commit(mcp, true, base, flooded)).is_err()
 }

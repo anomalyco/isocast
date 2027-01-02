@@ -1,19 +1,38 @@
 namespace isocastd_core
 
+priv const MAX_CHAT_SOURCES: u64 = 8
+
+// Slot 0 keeps the original 19608 bank; slots 1..7 sit at 19680..19686,
+// clear of snapshot banks (19600..19606), sync text (19610..19673) and browser (19700+).
+priv fn chat_bank(slot: u64) -> u16 {
+    if slot == 0 { 19608u16 } else { (19680u64 + slot - 1).to_u16() }
+}
+
 @derive(std.Eq, Copy)
 priv struct ChatStyle {
     width: u32 = 480, height: u32 = 720, size: u32 = 28, limit: u64 = 50,
     colors: bool = true, hide_commands: bool = true, align: typeset.Horizontal = .Left,
+    pinned_only: bool = false, show_pinned: bool = true, show_site: bool = false, merged: bool = false,
 }
 
-priv fn chat_style(row: std.json.Value) -> ChatStyle {
+priv fn chat_style(row: std.json.Value, target_count: u64) -> ChatStyle {
     let align = match isocast.proto.text(row, "align", "") {
         "right" => typeset.Horizontal.Right, "center" => typeset.Horizontal.Center, _ => typeset.Horizontal.Left,
     }
-    ChatStyle { align, width: isocast.proto.dimension(row, "width", 480), height: isocast.proto.dimension(row, "height", 720),
+    let pinned_only = isocast.proto.flag(row, "pinned", false)
+    let merged = isocast.proto.flag(row, "merged", false)
+    let show_pinned = isocast.proto.flag(row, "show_pinned", true)
+    let show_site = isocast.proto.flag(row, "show_site", merged || target_count > 1)
+    ChatStyle {
+        align,
+        width: isocast.proto.dimension(row, "width", 480),
+        height: isocast.proto.dimension(row, "height", 720),
         size: std.num.clamp(isocast.proto.dimension(row, "text_size", 28), 8u32, 400u32),
         limit: std.num.clamp(isocast.proto.number(row, "max_messages", 50), 1u64, 200u64),
-        colors: isocast.proto.flag(row, "name_colors", true), hide_commands: isocast.proto.flag(row, "hide_commands", true) }
+        colors: isocast.proto.flag(row, "name_colors", true),
+        hide_commands: isocast.proto.flag(row, "hide_commands", true),
+        pinned_only, show_pinned, show_site, merged,
+    }
 }
 
 // The same sRGB luminance floor and eight-colour fallback as the chat page.
@@ -25,7 +44,8 @@ priv fn chat_color(author: chat.Author) -> u32 {
     let rgb = author.color_rgb ?? {
         let palette = [0xff7f7fu32, 0xffb86b, 0xf2d55c, 0x8fdc7a, 0x5fd6c4, 0x7cb8ff, 0xb9a3ff, 0xff94cf]
         let hash = 0u64
-        for b in std.bytes.of_str(author.login.ascii_lower_str()) { hash = (hash*31+b.to_u64())%8 }
+        let key = if author.login.is_empty() { author.display_name.ascii_lower_str() } else { author.login.ascii_lower_str() }
+        for b in std.bytes.of_str(key) { hash = (hash*31+b.to_u64())%8 }
         palette[hash]
     }
     let r = ((rgb >> 16)&255).to_f64()/255.0
@@ -39,9 +59,41 @@ priv fn chat_color(author: chat.Author) -> u32 {
     ((r*255.0+0.5).to_u32()<<24) | ((g*255.0+0.5).to_u32()<<16) | ((b*255.0+0.5).to_u32()<<8) | 255
 }
 
-priv fn chat_lines(mut doc: typeset.Document, room: Room, x: u32, y: u32) {
+priv fn chat_site_tag(site: chat.Site) -> str {
+    match site {
+        .Twitch => "TW ",
+        .YouTube => "YT ",
+        .Kick => "K ",
+        .X => "X ",
+        .Custom(_) => "",
+    }
+}
+
+priv fn overlay_watches(ov: ChatOverlay, site: str, channel: str) -> bool {
+    ov.targets.any { t => t.site == site && t.channel == channel }
+}
+
+priv fn overlay_shows_pin(room: Room, ov: ChatOverlay, msg: chat.Message) -> bool {
+    if ov.style.pinned_only { return true }
+    if !ov.style.show_pinned { return false }
+    if ov.style.merged || ov.targets.is_empty() { return true }
+    let site = msg.site.label()
+    if overlay_watches(ov, site, msg.channel) { return true }
+    // If another regular overlay explicitly watches this channel (or is merged),
+    // show the pin there instead of duplicating it across unrelated overlays.
+    !(room.overlays.any { other =>
+        other.id != ov.id && !other.style.pinned_only && other.style.show_pinned &&
+            (other.style.merged || overlay_watches(other, site, msg.channel))
+    })
+}
+
+priv fn chat_author_name(a: chat.Author) -> str {
+    if a.display_name.is_empty() { chat.sanitize(a.login, 40) } else { chat.sanitize(a.display_name, 40) }
+}
+
+priv fn chat_lines_overlay(mut doc: typeset.Document, room: Room, ov: ChatOverlay, x: u32, y: u32) {
     if x >= doc.width || y >= doc.height { return }
-    let style = room.style
+    let style = ov.style
     let height = std.num.min(style.height, doc.height-y)
     let width = std.num.min(style.width, doc.width-x)
     // Match the page's 1.32 line height. Fixed extra pixels lose the
@@ -49,20 +101,56 @@ priv fn chat_lines(mut doc: typeset.Document, room: Room, x: u32, y: u32) {
     let line = (style.size*132+99)/100
     let count = std.num.min(style.limit, (height/line).to_u64())
     if count == 0 || width == 0 { return }
-    let page = room.screen.newest(chat.Query { limit: count, include_events: false })
+    let tag_size = std.num.max(8u32, (style.size*75)/100)
+    if room.pinned is .Some(pm) && overlay_shows_pin(room, ov, pm) {
+        let pad = if width > 48 && height > line + 24 { std.num.clamp(style.size/3, 6u32, 16u32) } else { 0u32 }
+        let radius = if pad > 0 { 6u32 } else { 0u32 }
+        let color = if style.colors { chat_color(pm.author) } else { 0xffffffffu32 }
+        let name = chat_author_name(pm.author)
+        let spans: Vec<typeset.Span> = [
+            typeset.Span { text: "PINNED ", color: 0xd4d4d8ffu32, weight: 700, size: tag_size },
+        ]
+        if style.show_site || style.pinned_only {
+            let tag = chat_site_tag(pm.site)
+            if !tag.is_empty() { spans.push(typeset.Span { text: tag, color: 0xa1a1aaffu32, weight: 600, size: tag_size }) }
+        }
+        spans.push(typeset.Span { text: "$name: ", color, weight: 700, size: style.size })
+        spans.push(typeset.Span { text: pm.text.clone(), size: style.size })
+        doc.boxes.push(typeset.Paragraph {
+            x, y, width, height, line_height: line, horizontal: style.align,
+            max_lines: if style.pinned_only { 0u32 } else { 3u32 },
+            ellipsis: !style.pinned_only,
+            background: 0x18181be6u32, padding: pad, corner_radius: radius, spans,
+        })
+    }
+    if style.pinned_only { return }
+    let page = ov.screen.newest(chat.Query { limit: count, include_events: false })
     for i in 0..page.entries.len() {
         let .Chat(m) = page.entries[i] else { continue }
         let color = if style.colors { chat_color(m.author) } else { 0xffffffffu32 }
-        let name = if m.author.display_name.is_empty() { m.author.login.clone() } else { chat.sanitize(m.author.display_name, 40) }
-        doc.boxes.push(typeset.Paragraph { x, y, width, height, line_height: line, horizontal: style.align,
-            spans: [typeset.Span { text: "$name: ", color, weight: 700, size: style.size }, typeset.Span { text: m.text.clone(), size: style.size }] })
+        let name = chat_author_name(m.author)
+        let spans: Vec<typeset.Span> = []
+        if style.show_site {
+            let tag = chat_site_tag(m.site)
+            if !tag.is_empty() { spans.push(typeset.Span { text: tag, color: 0xa1a1aaffu32, weight: 600, size: tag_size }) }
+        }
+        spans.push(typeset.Span { text: "$name: ", color, weight: 700, size: style.size })
+        spans.push(typeset.Span { text: m.text.clone(), size: style.size })
+        doc.boxes.push(typeset.Paragraph { x, y, width, height, line_height: line, horizontal: style.align, spans })
+    }
+}
+
+priv fn chat_lines_for(mut doc: typeset.Document, room: Room, source: str, x: u32, y: u32) {
+    if source.is_empty() { return }
+    for ov in room.overlays {
+        if ov.id == source { chat_lines_overlay(mut doc, room, ov, x, y); return }
     }
 }
 
 // Chat paragraphs initially share the available rectangle and set a
 // minimum line height. Scene labels keep their own boxes (line_height 0).
-// Use the backend's actual wrapped heights, on the painter or snapshot
-// worker. Fit newest first, retaining a clipped newest message if necessary.
+// A leading paragraph with a non-zero background is a pinned banner and
+// anchors to the top; remaining messages fit newest-first from the bottom.
 priv fn fit_chat(mut doc: typeset.Document, metrics: typeset.Layout) {
     let end = doc.boxes.len()
     while end > 0 {
@@ -76,8 +164,30 @@ priv fn fit_chat(mut doc: typeset.Document, metrics: typeset.Layout) {
         }
         let top = row.y
         let remaining = row.height
+        let body_start = start
+        let drop_pin = false
+        if doc.boxes[start].background != 0 {
+            let pm = metrics.boxes[start]
+            let pad = doc.boxes[start].padding
+            let border = pad * 2
+            let has_more = start + 1 < end
+            let min_pin = std.num.min(remaining, doc.boxes[start].line_height.saturating_add(border))
+            let max_pin = if has_more { std.num.max(remaining / 2, min_pin) } else { remaining }
+            let want = pm.height.saturating_add(border)
+            let ph = std.num.min(want, std.num.min(max_pin, remaining))
+            if pm.height == 0 || ph <= border {
+                drop_pin = true
+            } else {
+                doc.boxes[start].y = top
+                doc.boxes[start].height = ph
+                let gap = if has_more { std.num.min(6u32, remaining - ph) } else { 0u32 }
+                top += ph + gap
+                remaining -= ph + gap
+            }
+            body_start = start + 1
+        }
         let visible = end
-        while visible > start {
+        while visible > body_start {
             let m = metrics.boxes[visible-1]
             if m.height == 0 || m.height > remaining || (m.truncated && visible < end) { break }
             remaining -= m.height
@@ -85,10 +195,11 @@ priv fn fit_chat(mut doc: typeset.Document, metrics: typeset.Layout) {
             doc.boxes[visible].height = m.height
             doc.boxes[visible].y = top+remaining
         }
-        while visible > start {
+        while visible > body_start {
             visible -= 1
             let _ = doc.boxes.try_remove(visible)
         }
+        if drop_pin { let _ = doc.boxes.try_remove(start) }
         end = start
     }
 }
@@ -102,18 +213,27 @@ priv fn rasterize_chat(doc: typeset.Document) -> typeset.Bitmap needs { typeset.
     typeset.Typeset.rasterize(fitted)?
 }
 
-test "private channels do not paint; the moderated source bottom-aligns large names" {
-    let room = Room { source: "s", style: ChatStyle { width: 400, height: 240, size: 36 } }
-    let link = ChatLink { channel: "one" }
+test "private channels do not paint; the moderated source bottom-aligns large names and pins on top" {
+    let room = Room {
+        source: "s",
+        links: [ChatLink { site: "twitch", channel: "one", overlay: true, joined: true, state: "reading" }],
+        overlays: [
+            ChatOverlay { id: "s", slot: 0, style: ChatStyle { width: 400, height: 240, size: 36 },
+                targets: [ChatTarget { site: "twitch", channel: "one", eventsub: false }] },
+            ChatOverlay { id: "pin", slot: 1, style: ChatStyle { width: 400, height: 160, size: 32, pinned_only: true },
+                targets: [] },
+        ],
+    }
+    let link = ChatLink { site: "twitch", channel: "one" }
     let event = chat.Event.Chat(chat.Message { site: .Twitch, channel: "one", id: "1", text: "hello",
         author: chat.Author { id: "p", display_name: "name", color_rgb: .Some(0xff6060) } })
     insert_chat(mut room, link, event, 5, false)
     let doc = typeset.Document { width: 400, height: 240, boxes: [] }
-    chat_lines(mut doc, room, 0, 0)
+    chat_lines_for(mut doc, room, "s", 0, 0)
     assert doc.boxes.is_empty() && room.paint == 0 && room.log.next == 5000
     link.overlay = true
     insert_chat(mut room, link, event, 6, false)
-    chat_lines(mut doc, room, 0, 0)
+    chat_lines_for(mut doc, room, "s", 0, 0)
     assert doc.boxes.len() == 1 && doc.boxes[0].line_height == 48
     assert doc.boxes[0].spans[0].color.to_u64() == 0xff6060ffu64
     let row = doc.boxes[0].clone()
@@ -123,26 +243,66 @@ test "private channels do not paint; the moderated source bottom-aligns large na
     let triple = typeset.Metrics { width: 300, height: 144, lines: 3, truncated: false }
     fit_chat(mut doc, typeset.Layout { boxes: [pair, pair, triple] })
     assert doc.boxes.len() == 2 && doc.boxes[0].y == 0 && doc.boxes[1].y == 96
-    chat_gap(mut room, mut link, 7)
+    // Pinning shows on both the regular overlay (top) and the pinned-only overlay.
+    let _ = pin_chat(mut room, "1", .Some(.Twitch), "", 7)?
+    let pdoc = typeset.Document { width: 400, height: 240, boxes: [] }
+    chat_lines_for(mut pdoc, room, "s", 0, 0)
+    assert pdoc.boxes.len() == 2 && pdoc.boxes[0].background != 0 && pdoc.boxes[1].background == 0
+    let one = typeset.Metrics { width: 300, height: 48, lines: 1, truncated: false }
+    fit_chat(mut pdoc, typeset.Layout { boxes: [one, one] })
+    assert pdoc.boxes.len() == 2 && pdoc.boxes[0].y == 0 && pdoc.boxes[1].y == 192
+    let only = typeset.Document { width: 400, height: 160, boxes: [] }
+    chat_lines_for(mut only, room, "pin", 0, 0)
+    assert only.boxes.len() == 1 && only.boxes[0].background != 0
+    // A moderation gap clears both the scrolling line and the pinned message.
+    chat_gap(mut room, mut link, 8)
+    assert room.pinned.is_none()
     doc.boxes.clear()
-    chat_lines(mut doc, room, 0, 0)
-    assert doc.boxes.is_empty() && room.log.next == 5000
+    chat_lines_for(mut doc, room, "s", 0, 0)
+    only.boxes.clear()
+    chat_lines_for(mut only, room, "pin", 0, 0)
+    assert doc.boxes.is_empty() && only.boxes.is_empty()
 }
 
-// A single outstanding layout and a single finished bitmap. The control
-// task samples the moderated hub, the painter owns text shaping, and only
+// Bounded paint queues across up to MAX_CHAT_SOURCES overlays. The control
+// task samples each moderated hub, the painter owns text shaping, and only
 // the media task ever leases or writes a surface.
-priv struct ChatDraw { version: u64, source: str, doc: typeset.Document }
-priv struct ChatPicture { version: u64, source: str, image: Option<typeset.Bitmap> }
+priv struct ChatDraw { slot: u64 = 0, version: u64, source: str, doc: typeset.Document }
+priv struct ChatPicture { slot: u64 = 0, version: u64, source: str, image: Option<typeset.Bitmap> }
 priv struct ChatPaint {
-    jobs: std.sync.Channel<ChatDraw> = std.sync.Channel.new<ChatDraw>(1),
-    images: std.sync.Channel<ChatPicture> = std.sync.Channel.new<ChatPicture>(1),
-    wanted: Atomic<u64> = Atomic.new(0u64),
-    floor: Atomic<u64> = Atomic.new(0u64),
+    jobs: std.sync.Channel<ChatDraw> = std.sync.Channel.new<ChatDraw>(8),
+    images: std.sync.Channel<ChatPicture> = std.sync.Channel.new<ChatPicture>(8),
+    f0: Atomic<u64> = Atomic.new(0u64), f1: Atomic<u64> = Atomic.new(0u64),
+    f2: Atomic<u64> = Atomic.new(0u64), f3: Atomic<u64> = Atomic.new(0u64),
+    f4: Atomic<u64> = Atomic.new(0u64), f5: Atomic<u64> = Atomic.new(0u64),
+    f6: Atomic<u64> = Atomic.new(0u64), f7: Atomic<u64> = Atomic.new(0u64),
 }
-priv struct ChatSurface {
+
+priv fn paint_floor_get(bus: ChatPaint, slot: u64) -> u64 {
+    match slot {
+        0 => bus.f0.load(.Acquire), 1 => bus.f1.load(.Acquire),
+        2 => bus.f2.load(.Acquire), 3 => bus.f3.load(.Acquire),
+        4 => bus.f4.load(.Acquire), 5 => bus.f5.load(.Acquire),
+        6 => bus.f6.load(.Acquire), _ => bus.f7.load(.Acquire),
+    }
+}
+
+priv fn paint_floor_set(bus: ChatPaint, slot: u64, value: u64) {
+    match slot {
+        0 => bus.f0.store(value, .Release), 1 => bus.f1.store(value, .Release),
+        2 => bus.f2.store(value, .Release), 3 => bus.f3.store(value, .Release),
+        4 => bus.f4.store(value, .Release), 5 => bus.f5.store(value, .Release),
+        6 => bus.f6.store(value, .Release), _ => bus.f7.store(value, .Release),
+    }
+}
+
+priv struct ChatSlot {
     source: str = "", frame: Option<frame.SurfaceDesc> = .None, generation: u32 = 0,
     slot: u16 = 0, version: u64 = 0, stale_ticks: i64 = 0,
+}
+
+priv struct ChatSurface {
+    slots: Vec<ChatSlot> = [],
 }
 
 priv fn free_paint(move paint: ChatPaint) {
@@ -153,65 +313,82 @@ priv fn free_paint(move paint: ChatPaint) {
 
 priv fn paint_chat(bus: ChatPaint) needs { typeset.Typeset } {
     while (try bus.jobs.recv()) is .Ok(job) {
-        if job.version < bus.floor.load(.Acquire) { continue }
+        if job.slot >= MAX_CHAT_SOURCES || job.version < paint_floor_get(bus, job.slot) { continue }
         let image: Option<typeset.Bitmap> = .None
         if !job.doc.boxes.is_empty() && (try rasterize_chat(job.doc)) is .Ok(bitmap) {
             image = .Some(bitmap)
         }
-        if job.version < bus.floor.load(.Acquire) { continue }
-        if bus.images.send(ChatPicture { version: job.version, source: job.source, image }).is_err() { break }
+        if job.version < paint_floor_get(bus, job.slot) { continue }
+        if bus.images.send(ChatPicture { slot: job.slot, version: job.version, source: job.source, image }).is_err() { break }
     }
 }
 
-@derive(Copy) priv struct ChatOffer { sent: u64 = 0, due: u64 = 0 }
+priv struct ChatOffer { sent: [u64; 8] = [0; 8], due: [u64; 8] = [0; 8] }
 
 priv fn offer_chat(room: Room, bus: ChatPaint, mut last: ChatOffer) needs { Host } {
-    // Publish moderation/removal floor immediately so an in-flight pre-deletion
+    // Publish moderation/removal floors immediately so an in-flight pre-deletion
     // paint can never land on screen after a message was removed or cleared.
-    bus.floor.store(room.paint_floor, .Release)
-    if last.sent == room.paint || (last.sent == 0 && room.source.is_empty()) { return }
-    let now = micros()
-    let urgent = room.paint_floor > last.sent
-    if !urgent && now < last.due { return }
-    let doc = typeset.Document { width: room.style.width, height: room.style.height, boxes: [] }
-    if !room.source.is_empty() && doc.width.to_u64()*doc.height.to_u64() <= 4194304 {
-        chat_lines(mut doc, room, 0, 0)
+    for slot in 0..MAX_CHAT_SOURCES {
+        paint_floor_set(bus, slot, room.slot_floor[slot])
     }
-    let job = ChatDraw { version: room.paint, source: room.source.clone(), doc }
-    bus.wanted.store(room.paint, .Release)
-    if bus.jobs.try_send(job).is_ok() {
-        last.sent = room.paint
-        last.due = now+100000
-    } else if !urgent {
-        last.due = now+10000
+    let now = micros()
+    let used = [false; 8]
+    for ov in room.overlays {
+        if ov.slot >= MAX_CHAT_SOURCES { continue }
+        used[ov.slot] = true
+        if last.sent[ov.slot] == ov.paint { continue }
+        let urgent = ov.paint_floor > last.sent[ov.slot]
+        if !urgent && now < last.due[ov.slot] { continue }
+        let doc = typeset.Document { width: ov.style.width, height: ov.style.height, boxes: [] }
+        if doc.width.to_u64()*doc.height.to_u64() <= 4194304 {
+            chat_lines_overlay(mut doc, room, ov, 0, 0)
+        }
+        let job = ChatDraw { slot: ov.slot, version: ov.paint, source: ov.id.clone(), doc }
+        if bus.jobs.try_send(job).is_ok() {
+            last.sent[ov.slot] = ov.paint
+            last.due[ov.slot] = now + 100000
+        } else if !urgent {
+            last.due[ov.slot] = now + 10000
+        }
+    }
+    for slot in 0..MAX_CHAT_SOURCES {
+        if used[slot] { continue }
+        let clear = room.slot_clear[slot]
+        if clear == 0 || last.sent[slot] >= clear { continue }
+        let job = ChatDraw { slot, version: clear, source: "", doc: typeset.Document { width: 1, height: 1, boxes: [] } }
+        if bus.jobs.try_send(job).is_ok() { last.sent[slot] = clear }
     }
 }
 
-priv fn free_chat(mut cache: ChatSurface) needs { Surfaces } {
+priv fn free_chat_slot(mut cache: ChatSlot) needs { Surfaces } {
     if cache.frame.take() is .Some(surface) {
         Surfaces.deactivate(surface.token) ?? ()
         Surfaces.free_bank(surface.token.bank()) ?? ()
     }
 }
 
-priv fn upload_chat(mut cache: ChatSurface, picture: ChatPicture, pinned: bool) needs { Surfaces } {
-    let .Some(image) = picture.image else { free_chat(mut cache); return }
+priv fn free_chat(mut cache: ChatSurface) needs { Surfaces } {
+    for i in 0..cache.slots.len() { free_chat_slot(mut cache.slots[i]) }
+    cache.slots.clear()
+}
+
+priv fn upload_chat(mut cache: ChatSlot, bank: u16, picture: ChatPicture, pinned: bool) needs { Surfaces } {
+    let .Some(image) = picture.image else { free_chat_slot(mut cache); cache.source = picture.source.clone(); return }
     // A transition alias may retain the old backing store on macOS/Windows.
     // Reallocate while pinned or on size change; otherwise double-buffer across
     // two slots so CPU upload never races an in-flight GPU read.
     if cache.frame is .Some(old) && (pinned || image.width != old.width || image.height != old.height) {
-        free_chat(mut cache)
+        free_chat_slot(mut cache)
     }
-    let bank = 19608u16
     let color = frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() }
     if cache.frame is .Some(old) {
         let next_slot = if cache.slot == 0 { 1u16 } else { 0u16 }
         cache.generation = if cache.generation >= 4294967294 { 1 } else { cache.generation+1 }
         let token = frame.Token.new(bank, next_slot, cache.generation)
-        Surfaces.activate(token) ?? { free_chat(mut cache); return }
+        Surfaces.activate(token) ?? { free_chat_slot(mut cache); return }
         Surfaces.write_plane(token, 0, image.pixels, image.stride) ?? {
             Surfaces.deactivate(token) ?? ()
-            free_chat(mut cache)
+            free_chat_slot(mut cache)
             return
         }
         Surfaces.deactivate(old.token) ?? ()
@@ -239,53 +416,93 @@ priv fn accept_picture(version: u64, current: u64, floor: u64) -> bool {
     version > current && version >= floor
 }
 
+priv fn ensure_chat_slots(mut cache: ChatSurface) {
+    if cache.slots.len() < MAX_CHAT_SOURCES {
+        let need = MAX_CHAT_SOURCES - cache.slots.len()
+        cache.slots.reserve(need)
+        for _ in 0..need { cache.slots.push(ChatSlot {}) }
+    }
+}
+
 priv fn apply_chat(mut cache: ChatSurface, bus: ChatPaint, mut clips: Vec<Clip>, pinned: bool,
     epoch: u64, pts: i64, duration: i64) needs { Surfaces } {
-    let floor = bus.floor.load(.Acquire)
-    let latest: Option<ChatPicture> = .None
+    let latest: Vec<Option<ChatPicture>> = []
     while bus.images.try_recv() is .Ok(picture) {
-        if accept_picture(picture.version, cache.version, floor) {
-            if latest is .Some(prev) && picture.version <= prev.version { continue }
-            latest = .Some(picture)
+        if picture.slot >= MAX_CHAT_SOURCES { continue }
+        ensure_chat_slots(mut cache)
+        if latest.is_empty() { latest = Vec.filled(MAX_CHAT_SOURCES, Option<ChatPicture>.None) }
+        let s = picture.slot
+        let floor = paint_floor_get(bus, s)
+        if accept_picture(picture.version, cache.slots[s].version, floor) {
+            if latest[s] is .Some(prev) && picture.version <= prev.version { continue }
+            latest[s] = .Some(picture)
         }
     }
-    if latest is .Some(picture) {
-        let ver = picture.version
-        upload_chat(mut cache, picture, pinned)
-        cache.version = ver
-        cache.stale_ticks = 0
-    } else if cache.frame.is_some() && cache.version < floor {
-        // Sustained bursts of bans/deletions can keep superseding in-flight
-        // paints; hide the stale picture after ~250 ms rather than leaving
-        // moderated text on screen.
-        cache.stale_ticks += std.num.max(0i64, duration)
-        if cache.stale_ticks >= (mediatime.TICKS_PER_SEC / 4).to_i64() {
-            free_chat(mut cache)
-            cache.stale_ticks = 0
+    for s in 0..cache.slots.len() {
+        let floor = paint_floor_get(bus, s)
+        if s < latest.len() && latest[s].take() is .Some(picture) {
+            let ver = picture.version
+            upload_chat(mut cache.slots[s], chat_bank(s), picture, pinned)
+            cache.slots[s].version = ver
+            cache.slots[s].stale_ticks = 0
+        } else if cache.slots[s].frame.is_some() && cache.slots[s].version < floor {
+            // Sustained bursts of bans/deletions can keep superseding in-flight
+            // paints; hide the stale picture after ~250 ms rather than leaving
+            // moderated text on screen.
+            cache.slots[s].stale_ticks += std.num.max(0i64, duration)
+            if cache.slots[s].stale_ticks >= (mediatime.TICKS_PER_SEC / 4).to_i64() {
+                free_chat_slot(mut cache.slots[s])
+                cache.slots[s].stale_ticks = 0
+            }
+        } else {
+            cache.slots[s].stale_ticks = 0
         }
-    } else {
-        cache.stale_ticks = 0
+        let sid = cache.slots[s].source.clone()
+        if cache.slots[s].frame.is_some() && (sid.is_empty() || !(clips.any { c => c.chat && c.id == sid })) {
+            free_chat_slot(mut cache.slots[s])
+        }
     }
     for clip in mut clips {
         if !clip.chat { continue }
         clip.frame = .None
-        if clip.id == cache.source && cache.frame is .Some(current) {
-            let surface = current
-            surface.pts = pts
-            surface.duration = duration
-            surface.epoch = epoch
-            clip.frame = .Some(surface)
+        if clip.id.is_empty() { continue }
+        for s in 0..cache.slots.len() {
+            if cache.slots[s].source == clip.id && cache.slots[s].frame is .Some(current) {
+                let surface = current
+                surface.pts = pts
+                surface.duration = duration
+                surface.epoch = epoch
+                clip.frame = .Some(surface)
+                break
+            }
         }
     }
 }
 
+// Keep non-chat clip indices unchanged because media indices address mixer voices.
 priv fn sync_chat_clip(mut clips: Vec<Clip>, setup: isocast.proto.Setup) {
-    let source = ""
-    for src in setup.sources { if src.kind == "chat" { source = src.id.clone(); break } }
-    for clip in mut clips {
-        if clip.chat { clip.id = source; clip.frame = .None; return }
+    let want: Vec<str> = []
+    for src in setup.sources {
+        if src.kind == "chat" && want.len() < MAX_CHAT_SOURCES { want.push(src.id.clone()) }
     }
-    if !source.is_empty() { clips.push(Clip { chat: true, id: source, audio: false, sound_only: false, restart: false }) }
+    let at = 0u64
+    for clip in mut clips {
+        if !clip.chat { continue }
+        if at < want.len() {
+            if clip.id != want[at] { clip.id = want[at].clone(); clip.frame = .None }
+            at += 1
+        } else {
+            clip.id = ""
+            clip.frame = .None
+        }
+    }
+    while at < want.len() {
+        clips.push(Clip { chat: true, id: want[at].clone(), audio: false, sound_only: false, restart: false })
+        at += 1
+    }
+    while !clips.is_empty() && clips[clips.len()-1].chat && clips[clips.len()-1].id.is_empty() {
+        let _ = clips.try_remove(clips.len() - 1)
+    }
 }
 
 test "busy chat accepts newer paints while a deletion floor rejects stale ones and hides after 250 ms" {
@@ -294,21 +511,31 @@ test "busy chat accepts newer paints while a deletion floor rejects stale ones a
     assert !accept_picture(2, 2, 0)
     assert !accept_picture(4, 1, 5)
     assert accept_picture(5, 1, 5)
+    assert chat_bank(0) == 19608 && chat_bank(1) == 19680 && chat_bank(7) == 19686
     let paint = ChatPaint {}
     defer free_paint(move paint)
-    paint.floor.store(3, .Release)
+    paint_floor_set(paint, 0, 3)
     let surface = frame.SurfaceDesc { token: frame.Token.new(19608, 0, 1), width: 320, height: 180,
         format: .Bgra8, color: frame.ColorInfo.bt709(), pts: 0, duration: 1, epoch: 1,
         flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } }
-    let cache = ChatSurface { source: "chat", frame: .Some(surface), version: 2 }
-    let clips: Vec<Clip> = [Clip { chat: true, id: "chat", audio: false, sound_only: false, restart: false }]
+    let surface2 = frame.SurfaceDesc { token: frame.Token.new(19680, 0, 1), ..surface }
+    let cache = ChatSurface { slots: [
+        ChatSlot { source: "chat", frame: .Some(surface), version: 2 },
+        ChatSlot { source: "chat2", frame: .Some(surface2), version: 2 },
+    ] }
+    let clips: Vec<Clip> = [
+        Clip { chat: true, id: "chat", audio: false, sound_only: false, restart: false },
+        Clip { chat: true, id: "chat2", audio: false, sound_only: false, restart: false },
+    ]
     let step = (mediatime.TICKS_PER_SEC / 10).to_i64()
     provide { Surfaces.Disabled } {
         apply_chat(mut cache, paint, mut clips, false, 1, step, step)
-        assert cache.frame.is_some() && clips[0].frame.is_some()
+        assert cache.slots[0].frame.is_some() && clips[0].frame.is_some() && clips[1].frame.is_some()
         apply_chat(mut cache, paint, mut clips, false, 1, step*2, step)
-        assert cache.frame.is_some()
+        assert cache.slots[0].frame.is_some()
         apply_chat(mut cache, paint, mut clips, false, 1, step*3, step)
-        assert cache.frame.is_none() && clips[0].frame.is_none()
+        assert cache.slots[0].frame.is_none() && clips[0].frame.is_none()
+        // Slot 1's independent floor keeps the second overlay visible.
+        assert cache.slots[1].frame.is_some() && clips[1].frame.is_some()
     }
 }

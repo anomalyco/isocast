@@ -922,6 +922,119 @@ float4 sample_canvas(float2 st, float2 dims, float4 bounds, texture2d<float> tex
     return float4(c.rgb / max(c.a, 1e-6), c.a);
 }
 
+static inline float4 decode_yuv_sample(float y_s, float2 uv_s, constant LayerUniforms &u) {
+    float y, cb, cr;
+    if (u.kind == 3u) {
+        float y_code = y_s * (65535.0f / 64.0f);
+        float2 uv_code = uv_s * (65535.0f / 64.0f);
+        if (u.range == 1u) {
+            y = y_code * (1.0f / 1023.0f);
+            cb = (uv_code.x - 512.0f) * (1.0f / 1023.0f);
+            cr = (uv_code.y - 512.0f) * (1.0f / 1023.0f);
+        } else {
+            y = (y_code - 64.0f) * (1.0f / 876.0f);
+            cb = (uv_code.x - 512.0f) * (1.0f / 896.0f);
+            cr = (uv_code.y - 512.0f) * (1.0f / 896.0f);
+        }
+    } else {
+        float y_raw = y_s * 255.0f;
+        float2 uv_raw = uv_s * 255.0f;
+        if (u.range == 1u) {
+            y = y_raw * (1.0f / 255.0f);
+            cb = (uv_raw.x - 128.0f) * (1.0f / 255.0f);
+            cr = (uv_raw.y - 128.0f) * (1.0f / 255.0f);
+        } else {
+            y = (y_raw - 16.0f) * (1.0f / 219.0f);
+            cb = (uv_raw.x - 128.0f) * (1.0f / 224.0f);
+            cr = (uv_raw.y - 128.0f) * (1.0f / 224.0f);
+        }
+    }
+    return float4(ycbcr_to_rgb(y, cb, cr, u.matrix), 1.0f);
+}
+
+static inline float4 tap_layer_premul(float2 t, float2 size, float2 tap_lo, float2 tap_hi,
+    bool is_canvas, bool src_premul, constant LayerUniforms &u, texture2d<float> tex0, texture2d<float> tex1) {
+    float2 tc = clamp(t, tap_lo, tap_hi);
+    if (is_canvas) return canvas_load(tc, size, tex0);
+    if (u.kind == 1u) {
+        float4 c = tex0.read(uint2(tc));
+        return src_premul ? c : float4(c.rgb * c.a, c.a);
+    }
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float2 uv = (tc + 0.5f) / size;
+    return decode_yuv_sample(tex0.sample(s, uv, level(0)).r, tex1.sample(s, uv, level(0)).rg, u);
+}
+
+// Resample a filtered canvas or direct texture surface (rcode: 1 point, 2 bicubic,
+// 3 lanczos, 4 area), returning premultiplied RGBA.
+float4 resample_layer(float2 st, float2 dst_uv, float2 size, float4 bounds, uint rcode,
+    bool is_canvas, bool src_premul, constant LayerUniforms &u, texture2d<float> tex0, texture2d<float> tex1) {
+    if (size.x < 1.0f || size.y < 1.0f) return float4(0.0f);
+    float2 a = bounds.xy * size;
+    float2 b = (bounds.xy + bounds.zw) * size;
+    float2 tap_lo = clamp(floor(min(a, b) + 0.0001f), float2(0.0f), size - 1.0f);
+    float2 tap_hi = clamp(max(tap_lo, ceil(max(a, b) - 0.0001f) - 1.0f), float2(0.0f), size - 1.0f);
+    float2 at = clamp(st * size, tap_lo + 0.5f, tap_hi + 0.5f);
+    if (rcode == 1u) {
+        if (!is_canvas && (u.kind == 2u || u.kind == 3u)) {
+            constexpr sampler sn(filter::nearest, address::clamp_to_edge);
+            float2 uv = at / size;
+            return decode_yuv_sample(tex0.sample(sn, uv, level(0)).r, tex1.sample(sn, uv, level(0)).rg, u);
+        }
+        return tap_layer_premul(floor(at), size, tap_lo, tap_hi, is_canvas, src_premul, u, tex0, tex1);
+    }
+    float2 reach = clamp(0.5f * dst_uv * size, float2(0.0f), size);
+    if (rcode == 4u && reach.x <= 0.5f && reach.y <= 0.5f) {
+        if (is_canvas) return canvas_linear(at, size, false, tex0);
+        constexpr sampler sl(filter::linear, address::clamp_to_edge);
+        float2 uv = at / size;
+        if (u.kind == 1u) {
+            float4 c = tex0.sample(sl, uv, level(0));
+            return src_premul ? c : float4(c.rgb * c.a, c.a);
+        }
+        return decode_yuv_sample(tex0.sample(sl, uv, level(0)).r, tex1.sample(sl, uv, level(0)).rg, u);
+    }
+    float4 sum = float4(0.0f);
+    float weight = 0.0f;
+    if (rcode == 4u) {
+        float2 lo = at - reach, hi = at + reach;
+        float2 first = floor(lo);
+        float2 total = max(ceil(hi) - first, float2(1.0f));
+        int2 count = clamp(int2(min(total, float2(64.0f))), int2(1), int2(64));
+        bool wide_x = total.x > 64.0f;
+        bool wide_y = total.y > 64.0f;
+        float2 stride = max(hi - lo, float2(1e-6f)) / float2(count);
+        for (int j = 0; j < count.y; ++j) {
+            float y = wide_y ? floor(lo.y + (float(j) + 0.5f) * stride.y) : (first.y + float(j));
+            float wy = wide_y ? stride.y : (min(y + 1.0f, hi.y) - max(y, lo.y));
+            for (int i = 0; i < count.x; ++i) {
+                float x = wide_x ? floor(lo.x + (float(i) + 0.5f) * stride.x) : (first.x + float(i));
+                float wx = wide_x ? stride.x : (min(x + 1.0f, hi.x) - max(x, lo.x));
+                float w = wx * wy;
+                sum += tap_layer_premul(float2(x, y), size, tap_lo, tap_hi, is_canvas, src_premul, u, tex0, tex1) * w;
+                weight += w;
+            }
+        }
+        return sum / max(weight, 1e-6f);
+    }
+    int taps = rcode == 3u ? 3 : 2;
+    float method = rcode == 3u ? 3.0f : 2.0f;
+    float2 texels = at - 0.5f;
+    float2 base = floor(texels);
+    float2 f = texels - base;
+    for (int j = 1 - taps; j <= taps; ++j) {
+        float wy = kernel_weight(float(j) - f.y, method);
+        for (int i = 1 - taps; i <= taps; ++i) {
+            float w = kernel_weight(float(i) - f.x, method) * wy;
+            sum += tap_layer_premul(base + float2(float(i), float(j)), size, tap_lo, tap_hi, is_canvas, src_premul, u, tex0, tex1) * w;
+            weight += w;
+        }
+    }
+    float4 c = sum / max(weight, 1e-6f);
+    float alpha = clamp(c.a, 0.0f, 1.0f);
+    return float4(clamp(c.rgb, 0.0f, alpha), alpha);
+}
+
 constant bool ordered_filters [[function_constant(0)]];
 
 fragment half4 fs_layer(
@@ -936,6 +1049,7 @@ fragment half4 fs_layer(
         return half4(filter_stage(u.fx.stage, in.pos.xy, tex0, tex1, tex2));
     float2 local_uv = in.uv;
     float2 dims = u.dst_px.zw;
+    float2 raw_pic_uv = local_uv;
     float2 picture_uv = local_uv;
     float inset = 1.0f;
     if ((flags & 128u) != 0u) {
@@ -946,14 +1060,26 @@ fragment half4 fs_layer(
         if ((1.0 - edges.z) * dims.x <= 0.001) edges.z = 1e9;
         if ((1.0 - edges.w) * dims.y <= 0.001) edges.w = 1e9;
         inset = window_coverage(local_uv, edges);
-        picture_uv = clamp((local_uv - rect.xy) / max(rect.zw, 1e-8f), 0.0f, 1.0f);
+        raw_pic_uv = (local_uv - rect.xy) / max(rect.zw, 1e-8f);
+        picture_uv = clamp(raw_pic_uv, 0.0f, 1.0f);
+    }
+    uint rcode = (flags >> 14u) & 7u;
+    float2 dst_uv = float2(0.0f);
+    if (rcode == 4u) {
+        dst_uv = fwidth(u.src_uv.xy + raw_pic_uv * u.src_uv.zw);
     }
     float2 st = u.src_uv.xy + picture_uv * u.src_uv.zw;
-    float4 col;
-    if (ordered_filters) col = sample_canvas(st, u.fx.stage.head.yz, u.src_uv, tex0);
-    else col = read_picture(st, in.pos.x, u, tex0, tex1);
-
     bool premul_in = (flags & 9216u) == 8192u;
+    float4 col;
+    if (rcode != 0u && (ordered_filters || u.kind == 1u || u.kind == 2u || u.kind == 3u)) {
+        float2 rsize = ordered_filters ? u.fx.stage.head.yz : float2(float(tex0.get_width()), float(tex0.get_height()));
+        col = inset > 0.0f ? resample_layer(st, dst_uv, rsize, u.src_uv, rcode, ordered_filters, premul_in, u, tex0, tex1) : float4(0.0f);
+        premul_in = true;
+    } else if (ordered_filters) {
+        col = sample_canvas(st, u.fx.stage.head.yz, u.src_uv, tex0);
+    } else {
+        col = read_picture(st, in.pos.x, u, tex0, tex1);
+    }
     // Uniform for the draw. Ordinary layers need only the decoded sample
     // and the pipeline's premultiplied blend equation.
     if ((flags & 3839u) == 0u && u.corner_radius <= 0.0f) {

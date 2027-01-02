@@ -14,6 +14,7 @@ priv struct SnapLayoutCache {
     ok: bool = false,
     solves: u64 = 0,
     setup: Option<isocast.proto.Setup> = .None,
+    trees: Vec<SolvedSceneTree> = [],
 }
 
 priv struct SnapTap {
@@ -454,7 +455,8 @@ priv fn snap_only_setup(setup: isocast.proto.Setup, d: Demand, refs: std.BTreeSe
 
 // Build a picture-selection projection keeping only `keep_ids` images and
 // slideshows so an idle snapshot never decodes unrelated scenes.
-priv fn snap_picture_setup(setup: isocast.proto.Setup, keep_ids: std.BTreeSet<str>, keep_scenes: std.BTreeSet<str>) -> isocast.proto.Setup {
+priv fn snap_picture_setup(setup: isocast.proto.Setup, keep_ids: std.BTreeSet<str>,
+    keep_scenes: std.BTreeSet<str>, inline_images: [std.json.Value]) -> isocast.proto.Setup {
     let pic_setup = setup.clone()
     pic_setup.recording.iso = isocast.proto.object([("enabled", isocast.proto.value(false))])
     for i in 0..pic_setup.sources.len() {
@@ -470,7 +472,7 @@ priv fn snap_picture_setup(setup: isocast.proto.Setup, keep_ids: std.BTreeSet<st
     for i in 0..pic_setup.scenes.len() {
         if !keep_scenes.contains(pic_setup.scenes[i].id) { pic_setup.scenes[i].filters = .Null }
     }
-    pic_setup.raw = assigned(pic_setup.raw, "scenes", isocast.proto.array([]))
+    pic_setup.raw = assigned(pic_setup.raw, "scenes", snap_inline_image_scenes(inline_images))
     pic_setup.raw = assigned(pic_setup.raw, "vertical", .Null)
     pic_setup.raw = assigned(pic_setup.raw, "canvases", isocast.proto.array([]))
     pic_setup.raw = assigned(pic_setup.raw, "cover", .Null)
@@ -499,7 +501,7 @@ priv fn snapshot_inputs(mut tap: SnapTap, request: Option<SnapRequest>, full_mod
     let .Some(r) = request else {
         if had_images {
             if full_mode { sync_pictures(mut pic_bank, b, setup, cfg, false) }
-            else { sync_pictures(mut pic_bank, b, snap_picture_setup(setup, std.BTreeSet.new<str>(), std.BTreeSet.new<str>()), cfg, false) }
+            else { sync_pictures(mut pic_bank, b, snap_picture_setup(setup, std.BTreeSet.new<str>(), std.BTreeSet.new<str>(), []), cfg, false) }
         }
         if had_texts {
             if full_mode { sync_texts(mut text_bank, b, setup, d, cfg, false) }
@@ -515,11 +517,12 @@ priv fn snapshot_inputs(mut tap: SnapTap, request: Option<SnapRequest>, full_mod
         }
         let (cover_ids, cover_scenes) = cover_reachable_ids(setup)
         for id in isocast.proto.cover_media(setup) ?? [] { let _ = cover_ids.insert(id.clone()) }
-        let has_cover_pic = (setup.sources.any { src =>
+        let cover_inline_imgs = collect_cover_image_contents(setup)
+        let has_cover_pic = !cover_inline_imgs.is_empty() || (setup.sources.any { src =>
             (src.kind == "image" || src.kind == "slideshow") && cover_ids.contains(src.id) && source_enabled(setup, src.id)
         }) || sources_have_filter_assets(setup, cover_ids) || scenes_have_filter_assets(setup, cover_scenes)
         if has_cover_pic || had_images {
-            sync_pictures(mut pic_bank, b, snap_picture_setup(setup, cover_ids, cover_scenes), cfg, false)
+            sync_pictures(mut pic_bank, b, snap_picture_setup(setup, cover_ids, cover_scenes, cover_inline_imgs.view_of()), cfg, false)
             tap.images = has_cover_pic
         }
         let cover_texts = collect_snapshot_text_wants(setup, r, d, cfg)
@@ -600,9 +603,11 @@ priv fn snapshot_inputs(mut tap: SnapTap, request: Option<SnapRequest>, full_mod
     }
     let sc_refs = snapshot_scene_refs(setup, r, d)
     let need_scene_fa = scenes_have_filter_assets(setup, sc_refs)
-    if !pic_refs.is_empty() || need_scene_fa || had_images {
-        sync_pictures(mut pic_bank, b, snap_picture_setup(setup, pic_refs, sc_refs), cfg, false)
-        tap.images = !pic_refs.is_empty() || need_scene_fa
+    let inline_imgs = collect_snapshot_inline_images(setup, r, d)
+    let need_pics = !pic_refs.is_empty() || need_scene_fa || !inline_imgs.is_empty()
+    if need_pics || had_images {
+        sync_pictures(mut pic_bank, b, snap_picture_setup(setup, pic_refs, sc_refs, inline_imgs.view_of()), cfg, false)
+        tap.images = need_pics
     }
     let text_wants = collect_snapshot_text_wants(setup, r, d, cfg)
     if !text_wants.is_empty() || had_texts {
@@ -691,7 +696,7 @@ priv fn resolve_filtered_snap_setup(mut cache: SnapLayoutCache, r: SnapRequest, 
     } else {
         std.json.Value.parse(std.text.from_utf8_slice(d.values[0..d.data_len]) ?? "{}") ?? .Null
     }
-    let (solved, ok, _) = solve_scene_layout_setup_files(filtered, r.scene, .Some(r.canvas.clone()), values, file_texts, false)
+    let (solved, trees, ok, _) = solve_scene_layout_setup_trees(filtered, r.scene, .Some(r.canvas.clone()), values, file_texts, false)
     cache.valid = true
     cache.version = d.version
     cache.data_version = d.data_version
@@ -702,6 +707,7 @@ priv fn resolve_filtered_snap_setup(mut cache: SnapLayoutCache, r: SnapRequest, 
     cache.ok = ok
     cache.solves += 1
     cache.setup = if ok { .Some(solved) } else { .None }
+    cache.trees = if ok { trees } else { [] }
     ok
 }
 
@@ -826,6 +832,14 @@ priv fn snapshot_scene_resolved(mut gpu: compositor.Engine, caps: compositor.Bac
     let eff_vals = if use_filtered || r.restricted_caller {
         filter_data_values(raw_vals, r.data_read.view_of())
     } else { raw_vals }
+    let live_anim = !use_filtered && r.jpeg && full_mode && !isolate_cache && !d.covered
+    let snap_pre_trees: Vec<SolvedSceneTree> = if use_filtered {
+        cache.trees.clone()
+    } else if d.covered && isolate_cache &&
+        lcache.anim.cover_version == d.version && lcache.anim.cover_epoch == d.epoch &&
+        lcache.anim.cover_file_ver == file_ver {
+        lcache.anim.cover_trees.clone()
+    } else { [] }
     let lctx = LayoutCtx {
         values: eff_vals,
         file_texts: file_texts.clone(),
@@ -833,6 +847,9 @@ priv fn snapshot_scene_resolved(mut gpu: compositor.Engine, caps: compositor.Bac
         domain: snap_domain,
         pre_solved: use_filtered,
         sized_top: !use_filtered && full_mode,
+        anim_still: !live_anim,
+        anim_now_ns: if live_anim { lcache.anim.now_ns } else { 0i64 },
+        pre_trees: snap_pre_trees,
     }
     // Isolated snapshots use a disposable LayoutCache so repeated restricted
     // requests can never pin or evict the engine's shared live/Cover cache.
@@ -910,7 +927,7 @@ priv fn feed_reason(feeds: Vec<VideoFeed>, id: str, kind: str, full_mode: bool) 
 // failure or slot exhaustion.
 priv fn picture_reason(bank: PictureBank, id: str) -> str {
     for s in bank.slots {
-        if s.id != id { continue }
+        if s.inline_image || s.id != id { continue }
         if s.in_flight || s.needs_send { return "" }
         if s.failed { return "could not open or decode image" }
         if !s.ready { return "" }
@@ -957,6 +974,8 @@ priv fn draw_snapshot(mut tap: SnapTap, mut gpu: compositor.Engine, caps: compos
             if picture_reason(pic_bank, id).is_empty() && now < r.settle { return }
         }
         let (cov_watch, cov_sc) = cover_reachable_ids(setup)
+        let cov_inline = collect_cover_image_contents(setup)
+        if snapshot_inline_images_waiting(pic_bank, clips, cov_inline.view_of()) && now < r.settle { return }
         if filter_assets_pending_all(pic_bank, cov_watch, cov_sc) && now < r.settle { return }
         if snapshot_texts_waiting(text_bank, clips, setup, r, d, cfg) && now < r.settle { return }
     } else {
@@ -1049,6 +1068,10 @@ priv fn draw_snapshot(mut tap: SnapTap, mut gpu: compositor.Engine, caps: compos
             }
         }
         let sc_r = snapshot_scene_refs(setup, r, d)
+        if !waiting && now < r.settle {
+            let snap_inline = collect_snapshot_inline_images(setup, r, d)
+            if snapshot_inline_images_waiting(pic_bank, clips, snap_inline.view_of()) { waiting = true }
+        }
         if filter_assets_pending_all(pic_bank, refs, sc_r) && now < r.settle { waiting = true }
         if !waiting && snapshot_texts_waiting(text_bank, clips, setup, r, d, cfg) && now < r.settle { waiting = true }
         if waiting { return }
